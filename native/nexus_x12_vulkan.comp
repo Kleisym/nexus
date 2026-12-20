@@ -1,0 +1,107 @@
+#version 450
+/*
+ * KOLITI-NEXUS OMNI-HAL Universal Vulkan Compute Shader (BF16-X12 Exact & Core GEMM)
+ *
+ * Runs bit-exact BF16-X12 (12.01 bpw Exact, 8.00 bpw Core) on ANY Vulkan 1.1+ GPU:
+ *   - Intel UHD / Arc integrated GPUs (e.g. Mini-PC N100 24 EU UMA)
+ *   - AMD Radeon RDNA2 / RDNA3 / RDNA4 GPUs
+ *   - NVIDIA GeForce / RTX GPUs (without CUDA lock-in)
+ *   - Android Adreno / Mali mobile GPUs & Apple Silicon (via MoltenVK)
+ *
+ * Layout matches nexus_xplane.cpp (G=32, split-half 4-bit Plane B, CSR raw-exp escapes).
+ */
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform PushArgs {
+    uint rows;
+    uint cols;
+    uint n_blocks_row;
+    uint M;
+    uint core_only;   // 1 = Plane A only (8 bpw), 0 = Exact BF16 (Plane A + Plane B)
+} pc;
+
+layout(std430, binding = 0) readonly buffer PlaneABuf { uint plane_a_u32[]; };
+layout(std430, binding = 1) readonly buffer PlaneBBuf { uint b_low_u32[]; };
+layout(std430, binding = 2) readonly buffer EscOffBuf { uint esc_row_off[]; };
+layout(std430, binding = 3) readonly buffer EscDatBuf { uint esc_delta_u32[]; };
+layout(std430, binding = 4) readonly buffer LutBuf    { uint exp_lut_u32[4]; };
+layout(std430, binding = 5) readonly buffer XBuf      { float x_f32[]; };
+layout(std430, binding = 6) writeonly buffer YBuf     { float y_f32[]; };
+
+shared uint s_lut[16];
+
+uint load_u8_pa(uint byte_idx) {
+    return (plane_a_u32[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+}
+uint load_u8_bl(uint byte_idx) {
+    return (b_low_u32[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+}
+uint load_u8_esc(uint byte_idx) {
+    return (esc_delta_u32[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    uint flat_tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+    if (flat_tid < 16u) {
+        s_lut[flat_tid] = (exp_lut_u32[flat_tid >> 2] >> ((flat_tid & 3u) * 8u)) & 0xFFu;
+    }
+    barrier();
+
+    uint r = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (r >= pc.rows) return;
+
+    uint pa_row_base = r * pc.n_blocks_row * 32u;
+    uint bl_row_base = r * pc.n_blocks_row * 16u;
+    uint esc_cur = (pc.core_only == 0u) ? esc_row_off[r] : 0u;
+    uint lane_lt_mask = (1u << lane) - 1u;
+
+    for (uint m = 0u; m < pc.M; ++m) {
+        float acc = 0.0;
+        uint cur_e = esc_cur;
+        for (uint b = 0u; b < pc.n_blocks_row; ++b) {
+            uint col = b * 32u + lane;
+            uint c = load_u8_pa(pa_row_base + b * 32u + lane);
+            uint eidx = (c >> 3) & 0x0Fu;
+            float w = 0.0;
+
+            if (pc.core_only != 0u) {
+                if (col < pc.cols && eidx < 15u) {
+                    uint s = (c >> 7) << 31;
+                    uint e = s_lut[eidx] << 23;
+                    uint mv = (((c & 7u) << 4) | 8u) << 16;
+                    w = uintBitsToFloat(s | e | mv);
+                }
+            } else {
+                bool is_esc = (eidx == 15u);
+                uvec4 bmask = subgroupBallot(is_esc);
+                uint emask = bmask.x;
+                uint e_val = s_lut[eidx];
+                if (emask != 0u) {
+                    if (is_esc) {
+                        uint rank = bitCount(emask & lane_lt_mask);
+                        e_val = load_u8_esc(cur_e + rank);
+                    }
+                    cur_e += bitCount(emask);
+                }
+                if (col < pc.cols) {
+                    uint pb = load_u8_bl(bl_row_base + b * 16u + (lane & 15u));
+                    uint m_lo = (lane < 16u) ? (pb & 0x0Fu) : (pb >> 4);
+                    uint s = (c >> 7) << 31;
+                    uint mv = (((c & 7u) << 4) | m_lo) << 16;
+                    w = uintBitsToFloat(s | (e_val << 23) | mv);
+                }
+            }
+            if (col < pc.cols) {
+                acc = fma(w, x_f32[m * pc.cols + col], acc);
+            }
+        }
+        float sum = subgroupAdd(acc);
+        if (lane == 0u) {
+            y_f32[m * pc.rows + r] = sum;
+        }
+    }
+}

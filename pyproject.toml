@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "koliti-nexus"
+version = "24.1.0"
+description = "Bit-exact lossless heterogeneous local-cloud inference runtime (OpenCL 2.0 + AVX2+FMA + SSD Vault)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+models = [
+    "torch>=2.1",
+    "transformers>=4.40",
+    "safetensors>=0.4",
+]

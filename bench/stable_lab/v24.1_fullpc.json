@@ -1,0 +1,47 @@
+{
+  "tag": "v24.1_fullpc",
+  "ts": "2026-12-21 01:39:53",
+  "engine": "NEXUS v24.1 Singularity-Omega",
+  "hardware": {
+    "gpu": "AMD Radeon RX 590 8 GB (Polaris GCN4 / Ellesmere, OpenCL 2.0)",
+    "cpu": "Intel Core i5-9600K (6c AVX2+FMA)",
+    "ram_gb": 16,
+    "storage": "SATA-III SSD (QD=8 OVERLAPPED NCQ vault)"
+  },
+  "auto_budget_mb": {
+    "gpu_req": 4200,
+    "gpu_safe_arena": 3249,
+    "gpu_used_mb": 3239,
+    "cpu_req": 6000,
+    "cpu_tuned_mb": 6000,
+    "vram_experts": 690,
+    "nv_gpu": 608,
+    "mx_gpu": 82,
+    "wddm_budget_mb": 7402,
+    "desktop_used_mb": 1667,
+    "gtt_spill_pct": 0
+  },
+  "diffs_k12_vs_m1": 0,
+  "workloads": {
+    "m1_14": {
+      "tok_s": 1.87, "sil_tok_s": 4.54, "gpu_exp": 690, "cpu_exp": 1245, "cpu_mb": 5998,
+      "pf": 376, "acc": 0.0, "tok_rd": 0.0, "wall_s": 28.55,
+      "prof": {"dense_ms": 642.8, "moe_ms": 1802.0, "ssd_ms": 4016.0, "other_ms": 350.1, "head_ms": 67.2, "draft_ms": 0.0}
+    },
+    "k12_14": {
+      "tok_s": 2.80, "sil_tok_s": 5.93, "gpu_exp": 690, "cpu_exp": 1245, "cpu_mb": 5998,
+      "pf": 430, "acc": 0.909, "tok_rd": 6.0, "wall_s": 11.44,
+      "prof": {"dense_ms": 184.0, "moe_ms": 1159.5, "ssd_ms": 2440.4, "other_ms": 143.8, "head_ms": 23.5, "draft_ms": 683.2}
+    },
+    "py_32": {
+      "tok_s": 3.13, "sil_tok_s": 6.75, "peak_round_tok_s": 3.88, "gpu_exp": 690, "cpu_exp": 1245, "cpu_mb": 5998,
+      "pf": 482, "acc": 0.974, "tok_rd": 7.17, "wall_s": 16.21,
+      "prof": {"dense_ms": 361.3, "moe_ms": 2397.5, "ssd_ms": 5289.0, "other_ms": 246.2, "head_ms": 40.1, "draft_ms": 1547.7}
+    },
+    "ru_24": {
+      "tok_s": 1.96, "sil_tok_s": 2.68, "peak_round_tok_s": 5.59, "gpu_exp": 690, "cpu_exp": 1263, "cpu_mb": 5996,
+      "pf": 549, "acc": 0.607, "tok_rd": 4.4, "wall_s": 20.81,
+      "prof": {"dense_ms": 652.4, "moe_ms": 4387.6, "ssd_ms": 3119.4, "other_ms": 532.1, "head_ms": 83.4, "draft_ms": 2942.1}
+    }
+  }
+}

@@ -1,0 +1,45 @@
+# Compiled binaries & build artifacts
+*.dll
+*.exe
+*.so
+*.dylib
+*.lib
+*.exp
+*.obj
+*.o
+*.pdb
+*.map
+*.ilk
+native/bin/
+omni_cloud/build/
+build/
+out/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Model weights, caches, and local vaults (never commit!)
+models/
+cache/
+kv_vault/
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+*.klt
+*.nxv
+*.nxkv
+*.nxcube
+*.nex
+*.tmp
+
+# Secrets & local env
+.env
+.env.*
+*.pem
+*.key
+secrets.*
