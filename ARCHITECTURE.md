@@ -1,6 +1,6 @@
-# NEXUS Architecture (`v25.0 x nexter v4.1`)
+# NEXUS Architecture (`v26.0` — Unified Single Technology)
 
-NEXUS eliminates unnecessary quantization and ad-hoc cluster glue by uniting **bit-exact structural codecs**, **zero-SDK heterogeneous compute kernels**, the formal **`nexter v4.1` resource unit (`NexterCat_4`)**, and the **`NXC2` Local Cloud Cube**.
+NEXUS unites **resource virtualization (`NexusUnit` / `NexterCat_4`)**, **zero-loss algorithmic dispatch (`NexusRuntime`)**, **bit-exact neural codecs (`BF16-X12`, `BF16-X8`, `ZEXP-SM`)**, **entropy-gated SSD/RAM Vault (`NexusVaultHypervisor`)**, and the **`NXC2` Local Cloud Cube** behind **one single API (`from koliti_nexus import Nexus`)**, one 48-byte `NexusBlock` descriptor table, one `object_catalog`, and one convergent `CvRDT` state plane.
 
 ```mermaid
 flowchart TD

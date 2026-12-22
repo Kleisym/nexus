@@ -1,0 +1,98 @@
+{
+  "model_source": "model.safetensors",
+  "layers_tested": [
+    "L0.q_proj (1536x1536, X12)",
+    "L0.o_proj (1536x1536, X8)",
+    "L0.mlp.{gate,up,down} (8960x1536x3, X8)"
+  ],
+  "bit_exact_roundtrip": {
+    "q_proj_x12_bpw": 12.0338,
+    "q_proj_x12_memcmp_0": true,
+    "gate_proj_x8_bpw": 11.5556,
+    "gate_proj_x8_memcmp_0": true
+  },
+  "distributed_inference": {
+    "upload_r2_s": 4.296,
+    "linear_q_ms": 11.408,
+    "linear_q_max_abs_err": 5.4e-07,
+    "linear_q_cos_sim": 1.0,
+    "moe_swiglu_ms": 462.478,
+    "moe_swiglu_max_abs_err": 3e-07,
+    "moe_swiglu_cos_sim": 1.0,
+    "wire_reduction_x_before_nexter_blocks": 0.7,
+    "equiv_weight_ship_mb": 83.25,
+    "wire_total_kb_before_blocks": 130001.35
+  },
+  "nexter_v4_1_same_cluster": {
+    "q_proj_raw_zstd_ratio_x": 1.2768,
+    "q_proj_raw_codec": "ZSTD_CHUNK",
+    "q_proj_raw_failover_sha256_ok": true,
+    "urandom_codec": "RAW_BYPASS",
+    "urandom_bloat_bytes": 0,
+    "radix_sort_mode": "LSD_RADIX_8_FUSED_ALLOC",
+    "radix_sort_exact": true,
+    "spmv_mode": "CSR_CONVERTED",
+    "spmv_max_err": 8.881784197001252e-16,
+    "elias_fano_mode": "ELIAS_FANO_SUCCINCT",
+    "elias_fano_vs_u64_x": 2.997,
+    "elias_fano_exact": true
+  },
+  "failover_after_killing_nx_node_0": {
+    "linear_q_failover_max_diff": 0.0,
+    "moe_swiglu_failover_max_diff": 0.0,
+    "failover_events": [
+      {
+        "op": "OP_LINEAR_BF16",
+        "key": "qwen25.L0.q_proj",
+        "failed_node": "nx-node-0",
+        "detect_ms": 1.3,
+        "fallback": "nx-node-1"
+      }
+    ]
+  },
+  "crdt_sync": {
+    "converged": true,
+    "digest": "c26ccb0a3a8149ba",
+    "peers": {
+      "nx-node-1": "c26ccb0a3a8149ba",
+      "nx-node-2": "c26ccb0a3a8149ba"
+    },
+    "summary": {
+      "node_id": "cube-coord",
+      "digest": "c26ccb0a3a8149ba",
+      "jobs_completed": 10,
+      "bytes_saved": 2152656,
+      "failovers": 1,
+      "nodes": 3,
+      "blocks": 2
+    }
+  },
+  "pooled_nexter_unit_surviving": {
+    "label": "nx-node-1+nx-node-2",
+    "c_fp_tflops": 3.2,
+    "c_int_tops": 0.64,
+    "b_rw_gb_s": 57.1,
+    "m_cap_gib": 1.5,
+    "effective_cap_gib": 1.5,
+    "l_lat_ns": 80.0,
+    "e_op_pj": 39.0625,
+    "h_rep_bpb": 8.0,
+    "tau_sync_ns": 50000.0,
+    "power_w": 150.0,
+    "nx_per_joule": 25600000000.000004,
+    "orders_to_landauer_300k": 10.1337,
+    "orders_to_ml": 23.3726,
+    "tags": {
+      "cpu_cores": "MEASURED",
+      "ram": "MEASURED",
+      "ram_slice": "TRACKED_ENFORCED",
+      "disk": "MEASURED",
+      "disk_slice": "TRACKED_ENFORCED",
+      "vram": "UNAVAILABLE",
+      "compute_tflops": "ESTIMATED",
+      "platform": "Windows-10-10.0.26200-SP0"
+    }
+  },
+  "total_elapsed_s": 18.76,
+  "all_assertions_passed": true
+}

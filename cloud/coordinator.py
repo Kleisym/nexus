@@ -116,8 +116,12 @@ class NexusCloudCoordinator:
         self.linear_placement: dict[str, list[str]] = {}
         self.moe_placement: dict[tuple[int, int], list[str]] = {}
         self.block_placement: dict[str, list[str]] = {}
+        # Single unified registry across ALL objects (linear_bf16, moe_expert, block)
+        self.object_catalog: dict[str, dict[str, Any]] = {}
         self.total_wire_tx_bytes: int = 0
         self.total_wire_rx_bytes: int = 0
+        self.infer_wire_tx_bytes: int = 0
+        self.infer_wire_rx_bytes: int = 0
         self.equivalent_weight_ship_bytes: int = 0
         self.failover_events: list[dict[str, Any]] = []
         self.expert_bytes_catalog: dict[tuple[int, int], int] = {}
@@ -229,7 +233,11 @@ class NexusCloudCoordinator:
                 await peer.writer.drain()
             peer.wire_tx_bytes += wire_out
             self.total_wire_tx_bytes += wire_out
+            if op in (OP_LINEAR_BF16, OP_MOE_BATCH):
+                self.infer_wire_tx_bytes += wire_out
             rsp_hdr, rsp_body = await asyncio.wait_for(fut, timeout=timeout)
+            if op in (OP_LINEAR_BF16, OP_MOE_BATCH):
+                self.infer_wire_rx_bytes += 64 + len(rsp_body)
             if rsp_hdr.flags & FLAG_ERR:
                 raise RuntimeError(f"Peer {peer.node_id} returned err={rsp_hdr.aux_dim}: {rsp_body[:160]!r}")
             return rsp_hdr, rsp_body
@@ -339,8 +347,17 @@ class NexusCloudCoordinator:
         )
         self.block_placement[block_id] = list(targets)
         first_rsp, _ = unpack_signed_envelope(results[0][1])
+        phys_b = int(first_rsp["descriptor"]["physical_size_bytes"])
+        self.object_catalog[block_id] = {
+            "kind": "block",
+            "replicas": list(targets),
+            "raw_bytes": len(raw),
+            "physical_bytes": phys_b,
+            "codec": first_rsp["descriptor"]["codec"],
+            "descriptor_hex": first_rsp.get("descriptor_hex", ""),
+        }
         for nid in targets:
-            self.crdt.add_block_owner(block_id, nid, meta={"raw_bytes": len(raw), "stored_bytes": first_rsp["descriptor"]["physical_size_bytes"]})
+            self.crdt.add_block_owner(block_id, nid, meta={"kind": "block", "raw_bytes": len(raw), "stored_bytes": phys_b})
         self.crdt.record_job(1, bytes_saved=int(first_rsp.get("bytes_saved", 0)))
         first_rsp["replicas"] = list(targets)
         return first_rsp
@@ -527,6 +544,19 @@ class NexusCloudCoordinator:
             *(self._rpc(self.peers[nid], op=OP_SHARD_PUT, payload=payload, flags=flags, shard_id=sid, timeout=60.0) for nid in replica_nodes)
         )
         self.linear_placement[key] = list(replica_nodes)
+        raw_b = rows * cols * 2
+        phys_b = len(raw_body)
+        saved_b = max(0, raw_b - phys_b)
+        self.object_catalog[key] = {
+            "kind": "linear_bf16",
+            "replicas": list(replica_nodes),
+            "raw_bytes": raw_b,
+            "physical_bytes": phys_b,
+            "codec": f"BF16-X{mode}" if send_xplane else "RAW_BF16",
+        }
+        for nid in replica_nodes:
+            self.crdt.add_block_owner(key, nid, meta={"kind": "linear_bf16", "raw_bytes": raw_b, "stored_bytes": phys_b})
+        self.crdt.record_job(1, bytes_saved=saved_b)
 
     async def upload_moe_expert(
         self,
@@ -717,12 +747,17 @@ class NexusCloudCoordinator:
 
     def wire_stats(self) -> dict[str, Any]:
         tot_wire = self.total_wire_tx_bytes + self.total_wire_rx_bytes
+        infer_wire = self.infer_wire_tx_bytes + self.infer_wire_rx_bytes
         return {
             "wire_tx_kb": round(self.total_wire_tx_bytes / 1024.0, 2),
             "wire_rx_kb": round(self.total_wire_rx_bytes / 1024.0, 2),
             "wire_total_kb": round(tot_wire / 1024.0, 2),
+            "infer_wire_kb": round(infer_wire / 1024.0, 2),
             "equiv_weight_ship_mb": round(self.equivalent_weight_ship_bytes / (1024.0 * 1024.0), 2),
-            "wire_reduction_x": round(self.equivalent_weight_ship_bytes / max(1, tot_wire), 1),
+            "infer_wire_reduction_x": round(self.equivalent_weight_ship_bytes / max(1, infer_wire), 1) if infer_wire > 0 else 0.0,
+            "total_wire_reduction_x": round(self.equivalent_weight_ship_bytes / max(1, tot_wire), 2) if tot_wire > 0 else 0.0,
+            "wire_reduction_x": round(self.equivalent_weight_ship_bytes / max(1, infer_wire), 1) if infer_wire > 0 else 0.0,
+            "unified_objects": len(self.object_catalog),
             "failover_events": list(self.failover_events),
             "alive_peers": sum(1 for p in self.peers.values() if p.alive),
             "total_peers": len(self.peers),

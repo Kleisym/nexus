@@ -244,6 +244,27 @@ class NexusHypercubeEngine:
             out["cpu_exact_mb"] = round(st.exact_weight_bytes / 1e6, 2)
         return out
 
+    def nexter_unit(self):
+        """Expose this GPU LLM engine directly as a unified NexterVector object."""
+        from ..nexter.spec import MeasurementTag, NexterVector
+
+        st = self.get_stats()
+        vram_gib = (float(st.get("gpu_exact_mb", 0.0)) + float(st.get("gpu_draft_mb", 0.0))) / 1024.0
+        ram_gib = float(st.get("cpu_exact_mb", 0.0)) / 1024.0
+        return NexterVector(
+            c_fp_tflops=3.3 if self.ocl_h else 0.0,
+            c_int_tops=0.0,
+            b_rw_gb_s=194.9 if self.ocl_h else 18.0,
+            m_cap_gib=vram_gib + ram_gib,
+            l_lat_ns=200.0 if self.ocl_h else 80.0,
+            e_op_pj=53.0 if self.ocl_h else 45.0,
+            h_rep_bpb=6.01,  # BF16-X12 ~12.02 bpw = 6.01 bits/byte exact!
+            tau_sync_ns=2000.0,
+            power_w=175.0 if self.ocl_h else 75.0,
+            label=f"nexus-qwen2-{self.mode}",
+            tags={"vram": MeasurementTag.MEASURED.value if self.ocl_h else MeasurementTag.UNAVAILABLE.value},
+        )
+
     def _sync_exact_kv_cpu_to_gpu(self, pos0: int, count: int) -> None:
         if count <= 0:
             return

@@ -30,9 +30,12 @@ from typing import Any, Generator, Optional
 
 import numpy as np
 
-DEFAULT_MODEL_DIR = r"./models/inkling-2-mini"
-DEFAULT_DLL_PATH = r".\native\bin\koliti_nexus_ink2.dll"
-DEFAULT_SSD_CACHE_DIR = r"./cache/inkling2_ssd"
+DEFAULT_MODEL_DIR = os.environ.get("NEXUS_INKLING_MODEL_DIR", "./models/inkling-2-mini")
+DEFAULT_DLL_PATH = os.environ.get(
+    "NEXUS_INKLING_DLL_PATH",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "native", "bin", "koliti_nexus_ink2.dll"),
+)
+DEFAULT_SSD_CACHE_DIR = os.environ.get("NEXUS_INKLING_SSD_DIR", "./cache/inkling2_ssd")
 
 
 class _DirectSF:
@@ -780,6 +783,27 @@ class NexusInkling2Engine:
             "model_dir": self.model_dir,
         })
         return st
+
+    def nexter_unit(self):
+        """Expose this MoE LLM engine directly as a unified NexterVector object."""
+        from ..nexter.spec import MeasurementTag, NexterVector
+
+        st = self.native.get_stats()
+        gpu_gib = float(st.get("gpu_used_mb", 0.0)) / 1024.0
+        ram_gib = float(st.get("cpu_used_mb", 0.0)) / 1024.0
+        return NexterVector(
+            c_fp_tflops=3.3 if gpu_gib > 0.0 else 0.0,
+            c_int_tops=0.0,
+            b_rw_gb_s=170.0 if gpu_gib > 0.0 else 13.18,
+            m_cap_gib=gpu_gib + ram_gib,
+            l_lat_ns=200.0 if gpu_gib > 0.0 else 80.0,
+            e_op_pj=53.0 if gpu_gib > 0.0 else 50.0,
+            h_rep_bpb=7.5,
+            tau_sync_ns=2000.0,
+            power_w=175.0 if gpu_gib > 0.0 else 75.0,
+            label="nexus-inkling2-26b",
+            tags={"vram": MeasurementTag.MEASURED.value if gpu_gib > 0.0 else MeasurementTag.UNAVAILABLE.value},
+        )
 
 
 def run_v13_parity_and_speed_test() -> int:

@@ -1,13 +1,37 @@
-"""KOLITI-NEXUS v25.0 (x nexter v4.1): Bit-Exact Local-Cloud Cube & Inference Runtime.
+"""NEXUS v26.0: Single Unified Local Cloud Cube, Resource Unit & Lossless AI Runtime.
 
-Combines:
-  1. BF16-XPLANE / ZEXP-SM (bit-exact progressive BF16 codecs, memcmp == 0).
-  2. NEXUS-VERIFY & NEXUS-TREE (strict KL == 0 self-speculative verification).
-  3. NEXUS-HEAD (certified exact branch-and-bound vocabulary pruning).
-  4. nexter v4.1 Unified Resource Unit (NexterCat_4, coupling kappa, 48B descriptors,
-     zero-loss NexterV4Runtime, CRDTs, Ed25519/HMAC auth, convex LP + thermal planners).
-  5. NXC2 Local Cloud Cube (multi-worker multiplexed binary TCP fabric, Po2C scheduling,
-     R=2 content-addressed replication, sub-2ms failover, live dashboard).
+One cohesive technology uniting:
+  - `Nexus` / `NexusLocalCloudCube` : unified Local Cloud Cube & AI fabric (`put`/`get`/`linear`/`moe`/`exec`/`sync`/`plan`/`unit`)
+  - `NexusUnit` (`NexterVector`)    : typed 8-component NexterCat_4 resource unit
+  - `NexusBlock`                    : 48-byte binary block descriptor across RAM/NVMe/Cloud/BF16 shards
+  - `NexusPolicy` (`TierPolicy`)    : entropy & compression admission policy
+  - `NexusRuntime`                  : zero-loss structure-probing runtime dispatchers
+  - `NexusCRDT`                     : lock-free convergent cluster state
+  - `NexusIdentity`                 : Ed25519 / HMAC-SHA256 signing & anti-replay
 """
+from __future__ import annotations
 
-__version__ = "25.0.0"
+from .cloud.cube import NexusLocalCloudCube
+from .nexus import Nexus
+from .nexter.crdt import ClusterStateCRDT as NexusCRDT
+from .nexter.runtime import NexterV4Runtime as NexusRuntime
+from .nexter.security import NodeIdentity as NexusIdentity
+from .nexter.spec import (
+    NexterBlockDescriptor as NexusBlock,
+    NexterVector as NexusUnit,
+    TierPolicy as NexusPolicy,
+)
+
+__version__ = "26.0.0"
+
+__all__ = [
+    "Nexus",
+    "NexusBlock",
+    "NexusCRDT",
+    "NexusIdentity",
+    "NexusLocalCloudCube",
+    "NexusPolicy",
+    "NexusRuntime",
+    "NexusUnit",
+    "__version__",
+]

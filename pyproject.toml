@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "koliti-nexus"
-version = "25.0.0"
-description = "Bit-exact lossless heterogeneous Local Cloud Cube & nexter v4.1 runtime (NXC2 + OpenCL 2.0 + AVX2+FMA + SSD Vault)"
+version = "26.0.0"
+description = "NEXUS v26.0: Single unified bit-exact Local Cloud Cube, NexterCat_4 resource unit, zero-loss runtime & AI inference fabric"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

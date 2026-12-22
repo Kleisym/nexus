@@ -1,0 +1,103 @@
+{
+  "version": "NEXUS v26.0 (Unified)",
+  "vault_unified": {
+    "q_proj_ratio_x": 1.4611,
+    "q_proj_codec_id": 3,
+    "random_bf16_bypassed": true,
+    "entropy_bypass_count": 1,
+    "vault_bytes_saved": 1489044
+  },
+  "unified_put_results": {
+    "q_proj_replicas": [
+      "nx-node-0",
+      "nx-node-1"
+    ],
+    "moe_replicas": [
+      "nx-node-0",
+      "nx-node-1"
+    ],
+    "blob_ratio_x": 1.2768,
+    "urandom_codec": "RAW_BYPASS",
+    "urandom_bloat_bytes": 0
+  },
+  "inference_parity": {
+    "linear_q_max_abs_err": 5.4e-07,
+    "moe_swiglu_max_abs_err": 3e-07,
+    "linear_q_failover_diff": 0.0,
+    "infer_wire_reduction_x": 745.7,
+    "total_wire_reduction_x_incl_upload": 0.65,
+    "infer_wire_kb": 120.5,
+    "equiv_weight_ship_mb": 87.75
+  },
+  "radix_sort_mode": "LSD_RADIX_8_FUSED_ALLOC",
+  "unified_catalog_count": 6,
+  "crdt_sync": {
+    "converged": true,
+    "digest": "8b4e2a3287fc97db",
+    "peers": {
+      "nx-node-1": "8b4e2a3287fc97db",
+      "nx-node-2": "8b4e2a3287fc97db"
+    },
+    "summary": {
+      "node_id": "cube-coord",
+      "digest": "8b4e2a3287fc97db",
+      "jobs_completed": 9,
+      "bytes_saved": 26225004,
+      "failovers": 1,
+      "nodes": 3,
+      "blocks": 6
+    }
+  },
+  "planner": {
+    "lp_tier_plan": {
+      "p_vram": 0.157895,
+      "p_ram": 0.842105,
+      "p_nvme": 0.0,
+      "amat_ns_val": 98.9474,
+      "energy_j_per_gb": 0.052895,
+      "dual_gap": 0.0,
+      "kkt_lambda_vram_left": 0.0,
+      "kkt_lambda_vram_right": 0.0,
+      "is_degenerate_kink": false,
+      "solver": "scipy-highs"
+    },
+    "sigma_nx_phase": {
+      "nodes": 2,
+      "link": "10G_ETH",
+      "ai_flop_per_byte": 64.0,
+      "compression_ratio": 1.33,
+      "sigma_nx": 0.0062,
+      "p_max_usl": 14.0,
+      "ai_r_product": 85.12,
+      "ai_r_barrier_unity": 26785.714,
+      "mode_recommendation": "LOCAL_OR_MOE_EXPERT_PIN"
+    },
+    "thermal_guard": {
+      "regime": "sic_nf20nm_K75",
+      "r_th_k_per_w": 0.11111,
+      "p_static_w": 40.0,
+      "v_dd_v": 0.45,
+      "t_junction_k": 305.249,
+      "converged": true,
+      "status": "STABLE_SAFE"
+    },
+    "moe_spec_gate": {
+      "allow_spec": false,
+      "residency_frac": 0.2246,
+      "expected_emit_tok": 1.053,
+      "t_beta_over_emit": 2.7043,
+      "reason": "GATE_BLOCKED_SSD_THRASH"
+    }
+  },
+  "failover_events": [
+    {
+      "op": "OP_LINEAR_BF16",
+      "key": "qwen25.L0.q_proj",
+      "failed_node": "nx-node-0",
+      "detect_ms": 1.103,
+      "fallback": "nx-node-1"
+    }
+  ],
+  "elapsed_s": 7.56,
+  "all_assertions_passed": true
+}

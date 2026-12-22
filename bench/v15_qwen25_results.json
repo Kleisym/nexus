@@ -1,0 +1,175 @@
+{
+  "version": "KOLITI-NEXUS v15 OMNI-HYPERDRIVE",
+  "v15_bf16_x12_fused_m16": {
+    "stats": {
+      "mode": "full_gpu",
+      "load_s": 41.82,
+      "loaded_from_cube": false,
+      "gpu_device": "OpenCL v20 (Ellesmere, 36 CUs, 8.0 GB)",
+      "gpu_exact_mb": 2328.81,
+      "gpu_draft_mb": 820.02,
+      "gpu_last_head_ms": 0.0,
+      "gpu_last_head_survivors": 0
+    },
+    "total_diffs_vs_m1": 0,
+    "total_diffs_vs_pytorch": 0,
+    "workloads": {
+      "cold_ru_systems": {
+        "m1_tok_s": 9.64,
+        "sam_m16_tok_s": 29.82,
+        "sam_tau": 2.86,
+        "sam_waves": 22,
+        "sam_hits": 41,
+        "diffs_sam_vs_m1": 0,
+        "diffs_m1_vs_pytorch": 0,
+        "sam_x4_m16_tok_s": 16.73,
+        "sam_x4_tau": 5.25,
+        "sam_x4_waves": 12,
+        "sam_x4_hits": "sam=38,x4=13",
+        "diffs_x4_vs_m1": 0
+      },
+      "cold_en_tech": {
+        "m1_tok_s": 7.37,
+        "sam_m16_tok_s": 29.65,
+        "sam_tau": 1.57,
+        "sam_waves": 40,
+        "sam_hits": 23,
+        "diffs_sam_vs_m1": 0,
+        "diffs_m1_vs_pytorch": 0,
+        "sam_x4_m16_tok_s": 16.07,
+        "sam_x4_tau": 2.25,
+        "sam_x4_waves": 28,
+        "sam_x4_hits": "sam=21,x4=14",
+        "diffs_x4_vs_m1": 0
+      },
+      "cold_code": {
+        "m1_tok_s": 12.42,
+        "sam_m16_tok_s": 17.47,
+        "sam_tau": 1.43,
+        "sam_waves": 44,
+        "sam_hits": 19,
+        "diffs_sam_vs_m1": 0,
+        "diffs_m1_vs_pytorch": 0,
+        "sam_x4_m16_tok_s": 23.15,
+        "sam_x4_tau": 3.15,
+        "sam_x4_waves": 20,
+        "sam_x4_hits": "sam=13,x4=30",
+        "diffs_x4_vs_m1": 0
+      },
+      "cold_code_refactor": {
+        "m1_tok_s": 12.47,
+        "sam_m16_tok_s": 65.1,
+        "sam_tau": 6.3,
+        "sam_waves": 10,
+        "sam_hits": 53,
+        "diffs_sam_vs_m1": 0,
+        "diffs_m1_vs_pytorch": 0,
+        "sam_x4_m16_tok_s": 65.81,
+        "sam_x4_tau": 7.0,
+        "sam_x4_waves": 9,
+        "sam_x4_hits": "sam=52,x4=2",
+        "diffs_x4_vs_m1": 0
+      },
+      "agent_code_edit": {
+        "m1_tok_s": 12.7,
+        "sam_m16_tok_s": 147.58,
+        "sam_tau": 15.75,
+        "sam_waves": 4,
+        "sam_hits": 59,
+        "diffs_sam_vs_m1": 0,
+        "diffs_m1_vs_pytorch": 0,
+        "sam_x4_m16_tok_s": 142.99,
+        "sam_x4_tau": 15.75,
+        "sam_x4_waves": 4,
+        "sam_x4_hits": "sam=59,x4=0",
+        "diffs_x4_vs_m1": 0
+      }
+    }
+  },
+  "v15_turbo_bf16_fused_m16": {
+    "stats": {
+      "mode": "full_gpu",
+      "load_s": 48.66,
+      "loaded_from_cube": false,
+      "gpu_device": "OpenCL v20 (Ellesmere, 36 CUs, 8.0 GB)",
+      "gpu_exact_mb": 2976.41,
+      "gpu_draft_mb": 820.02,
+      "gpu_last_head_ms": 0.0,
+      "gpu_last_head_survivors": 0
+    },
+    "total_diffs_vs_m1": 0,
+    "total_diffs_vs_pytorch": 0,
+    "workloads": {
+      "cold_ru_systems": {
+        "m1_tok_s": 13.05,
+        "sam_m16_tok_s": 35.1,
+        "sam_tau": 2.86,
+        "sam_waves": 22,
+        "sam_hits": 41,
+        "diffs_sam_vs_m1": 0,
+        "diffs_m1_vs_pytorch": 0,
+        "sam_x4_m16_tok_s": 22.17,
+        "sam_x4_tau": 3.32,
+        "sam_x4_waves": 19,
+        "sam_x4_hits": "sam=40,x4=4",
+        "diffs_x4_vs_m1": 0
+      },
+      "cold_en_tech": {
+        "m1_tok_s": 12.37,
+        "sam_m16_tok_s": 19.82,
+        "sam_tau": 1.57,
+        "sam_waves": 40,
+        "sam_hits": 23,
+        "diffs_sam_vs_m1": 0,
+        "diffs_m1_vs_pytorch": 0,
+        "sam_x4_m16_tok_s": 16.26,
+        "sam_x4_tau": 1.75,
+        "sam_x4_waves": 36,
+        "sam_x4_hits": "sam=23,x4=4",
+        "diffs_x4_vs_m1": 0
+      },
+      "cold_code": {
+        "m1_tok_s": 11.77,
+        "sam_m16_tok_s": 14.84,
+        "sam_tau": 1.43,
+        "sam_waves": 44,
+        "sam_hits": 19,
+        "diffs_sam_vs_m1": 0,
+        "diffs_m1_vs_pytorch": 0,
+        "sam_x4_m16_tok_s": 20.01,
+        "sam_x4_tau": 2.62,
+        "sam_x4_waves": 24,
+        "sam_x4_hits": "sam=14,x4=25",
+        "diffs_x4_vs_m1": 0
+      },
+      "cold_code_refactor": {
+        "m1_tok_s": 10.81,
+        "sam_m16_tok_s": 55.93,
+        "sam_tau": 6.3,
+        "sam_waves": 10,
+        "sam_hits": 53,
+        "diffs_sam_vs_m1": 0,
+        "diffs_m1_vs_pytorch": 0,
+        "sam_x4_m16_tok_s": 67.93,
+        "sam_x4_tau": 7.0,
+        "sam_x4_waves": 9,
+        "sam_x4_hits": "sam=52,x4=2",
+        "diffs_x4_vs_m1": 0
+      },
+      "agent_code_edit": {
+        "m1_tok_s": 12.18,
+        "sam_m16_tok_s": 152.0,
+        "sam_tau": 15.75,
+        "sam_waves": 4,
+        "sam_hits": 59,
+        "diffs_sam_vs_m1": 0,
+        "diffs_m1_vs_pytorch": 0,
+        "sam_x4_m16_tok_s": 165.73,
+        "sam_x4_tau": 15.75,
+        "sam_x4_waves": 4,
+        "sam_x4_hits": "sam=59,x4=0",
+        "diffs_x4_vs_m1": 0
+      }
+    }
+  }
+}

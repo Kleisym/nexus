@@ -116,3 +116,24 @@ Measured live on `Windows-10-10.0.26200-SP0` (Python `3.11.7`, pure-Python `NXC2
 | `plan` coupled thermal (`3C-SiC K=75`, `0.45 V`) | **`305.249 K`** | `STABLE_SAFE` (`P_static=40 W`) |
 
 *(Note: `peers[i].ops` in `v25_cloud_cube_demo.json` reflects the initial capability snapshot captured at join time before jobs ran; live totals are tracked accurately via the convergent CRDT summary.)*
+
+---
+
+## 7. `v26.0` Unified Engine + Real `Qwen2.5-1.5B` Live Verification (`bench/v26_unified_nexus_results.json` & RX 590 Run)
+
+### A. Single Unified `Nexus` API + `NexusVaultHypervisor` + 3 Native `NXC2` Nodes (`7.56 s`, `V26_RC=0`)
+- **Unified `NexusVaultHypervisor` (`48B` descriptor + `EntropyGate` + `ThrashGuardFSM`):** real `Qwen2.5-1.5B L0.q_proj` -> **`1.4611x`** (`1,489,044 B` saved); random BF16 matrix negative control -> **`RAW_BYPASS` (`0 B` bloat)**.
+- **Unified `nx.put` / `nx.linear` / `nx.moe` / `nx.exec` / `nx.sync`:**
+  - `q_proj` (`BF16-X12`): `max_abs_err = 5.4e-7`; `moe.L0.E0` (`BF16-X8` SwiGLU): `max_abs_err = 3e-7`.
+  - **Inference activation wire cut:** **`745.7x`** (`120.5 KiB` vs `87.75 MiB` weights); `total_wire_reduction_x_incl_upload`: `0.65x`.
+  - **Node-kill failover (`nx-node-0` stopped):** **`1.103 ms`** detect, **`diff = 0.0`**, raw blob `SHA-256` exact.
+  - **Unified `object_catalog` + `CvRDT`:** `6` objects, **`converged: true`** (`8b4e2a3287fc97db`, `26,225,004 B` saved, `9` jobs, `1` failover).
+  - **`pytest tests/`:** **`10/10 passed` (`12.12 s`)**.
+
+### B. Live Full 28-Layer `Qwen2.5-1.5B-Instruct` on AMD Radeon RX 590 (2026-12-22, `bench_qwen25_v15.py`)
+*(Measured under active desktop load — `0/320` token diffs vs exact `M=1` AND `0/320` vs PyTorch BF16 reference!)*
+
+| Mode (VRAM) | `cold_ru` (`M1/SAM/X4`) | `cold_en` (`M1/SAM/X4`) | `cold_code` (`M1/SAM/X4`) | `refactor` (`M1/SAM/X4`) | `agent_edit` (`M1/SAM/X4`) | Diffs (`M1/PT`) |
+|---|---:|---:|---:|---:|---:|:---:|
+| `BF16-X12` (`2328.8 MB`) | `9.64 / 29.82 / 16.73` | `7.37 / 29.65 / 16.07` | `12.42 / 17.47 / 23.15` | `12.47 / 65.10 / 65.81` | `12.70 /` **`147.58`** `/ 142.99` | **`0/0`** |
+| `Turbo RawBF16` (`2976.4 MB`) | `13.05 / 35.10 / 22.17` | `12.37 / 19.82 / 16.26` | `11.77 / 14.84 / 20.01` | `10.81 / 55.93 / 67.93` | `12.18 / 152.00 /` **`165.73`** | **`0/0`** |
