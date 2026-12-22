@@ -838,6 +838,17 @@ class NexusWorkerServer:
             flush=True,
         )
 
+    def warmup(self) -> None:
+        """Pre-warm disk-cached Numba JIT kernels so first NXC2 job hits sub-ms latency."""
+        try:
+            tiny_u32 = np.arange(4096, 0, -1, dtype=np.uint32)
+            self.sorter.dispatch(tiny_u32)
+            tiny_mat = np.zeros((16, 16), dtype=np.float64)
+            tiny_mat[0, 0] = 1.0
+            self.sparse.spmv(tiny_mat, np.ones(16, dtype=np.float64))
+        except Exception:
+            pass
+
     async def serve_forever(self) -> None:
         assert self._server is not None
         async with self._server:

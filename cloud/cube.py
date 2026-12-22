@@ -94,6 +94,8 @@ class NexusLocalCloudCube:
                 fetch_caps=True,
             )
         await self.coordinator.sync_crdt_all()
+        if self.workers:
+            self.workers[0].warmup()
         return self.snapshot()
 
     async def kill_worker(self, node_id: str) -> bool:

@@ -58,7 +58,7 @@ from .protocol import (
 )
 
 try:
-    from ..core.native_ffi import NEXUS_MODE_X8, NexusMatrix, swiglu_exact
+    from ..core.native_ffi import NEXUS_MODE_X12, NexusMatrix, swiglu_exact
     from .vault_hypervisor import NexusVaultHypervisor
 except Exception:  # pragma: no cover
     NEXUS_MODE_X8 = 8
@@ -515,7 +515,7 @@ class NexusCloudCoordinator:
         w_bf16_u16: np.ndarray,
         replica_nodes: Sequence[str],
         *,
-        mode: int = NEXUS_MODE_X8,
+        mode: int = NEXUS_MODE_X12,
         send_xplane: bool = True,
         pin_hot: bool = True,
     ) -> None:
@@ -567,7 +567,7 @@ class NexusCloudCoordinator:
         w_down_u16: np.ndarray,
         replica_nodes: Sequence[str],
         *,
-        mode: int = NEXUS_MODE_X8,
+        mode: int = NEXUS_MODE_X12,
         pin_hot: bool = True,
     ) -> None:
         prefix = f"moe.L{layer_id}.E{expert_id}"

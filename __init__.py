@@ -22,7 +22,7 @@ from .nexter.spec import (
     TierPolicy as NexusPolicy,
 )
 
-__version__ = "26.0.0"
+__version__ = "27.0.0"
 
 __all__ = [
     "Nexus",

@@ -85,7 +85,7 @@ def _shannon_entropy_u8(sample: np.ndarray) -> float:
 # ---------------------------------------------------------------------------
 # W1: CSR SpMV (1T)
 # ---------------------------------------------------------------------------
-@njit(cache=False)
+@njit(cache=True)
 def _csr_spmv_f64_1t(
     indptr: np.ndarray,
     indices: np.ndarray,
@@ -104,7 +104,7 @@ def _csr_spmv_f64_1t(
     return y
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _csr_spmv_i64_1t(
     indptr: np.ndarray,
     indices: np.ndarray,
@@ -126,7 +126,7 @@ def _csr_spmv_i64_1t(
 # ---------------------------------------------------------------------------
 # W2: Bitpacked Bitmap + 512-bit Rank Directory + SWAR popcount/select
 # ---------------------------------------------------------------------------
-@njit(cache=False, inline="always")
+@njit(cache=True, inline="always")
 def popcount64_swar(x: np.uint64) -> np.uint64:
     """Exact branchless 64-bit Hamming weight (SWAR popcount)."""
     m1 = np.uint64(0x5555555555555555)
@@ -139,7 +139,7 @@ def popcount64_swar(x: np.uint64) -> np.uint64:
     return (v * h01) >> np.uint64(56)
 
 
-@njit(cache=False, inline="always")
+@njit(cache=True, inline="always")
 def select_in_word64(word: np.uint64, k_zero_based: np.uint32) -> np.uint64:
     """Return bit index [0..63] of the ``k_zero_based``-th set bit in ``word``."""
     rem = k_zero_based
@@ -160,7 +160,7 @@ def select_in_word64(word: np.uint64, k_zero_based: np.uint32) -> np.uint64:
     return np.uint64(63)
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _bitmap_build_from_keys(
     keys: np.ndarray, universe: int
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -183,7 +183,7 @@ def _bitmap_build_from_keys(
     return words, rank_dir
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _bitmap_batch_contains(
     words: np.ndarray, queries: np.ndarray, out: np.ndarray
 ) -> np.ndarray:
@@ -194,7 +194,7 @@ def _bitmap_batch_contains(
     return out
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _bitmap_batch_contains_and_rank(
     words: np.ndarray,
     rank_dir: np.ndarray,
@@ -220,7 +220,7 @@ def _bitmap_batch_contains_and_rank(
         out_rank[i] = res
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _bitmap_batch_select(
     words: np.ndarray,
     rank_dir: np.ndarray,
@@ -258,7 +258,7 @@ def _bitmap_batch_select(
 # ---------------------------------------------------------------------------
 # W3: Zero-Bitrev DIF-DIT Shoup uint32 3-Prime CRT-NTT (1T & 3T)
 # ---------------------------------------------------------------------------
-@njit(cache=False, inline="always")
+@njit(cache=True, inline="always")
 def _shoup_mul_u32(x: np.uint32, w: np.uint32, wp: np.uint32, mod: np.uint32) -> np.uint32:
     q = np.uint32((np.uint64(x) * np.uint64(wp)) >> np.uint64(32))
     r = np.uint64(x) * np.uint64(w) - np.uint64(q) * np.uint64(mod)
@@ -267,7 +267,7 @@ def _shoup_mul_u32(x: np.uint32, w: np.uint32, wp: np.uint32, mod: np.uint32) ->
     return np.uint32(r)
 
 
-@njit(cache=False, inline="always")
+@njit(cache=True, inline="always")
 def _barrett_mod_u64_to_u32(p: np.uint64, mod: np.uint32, mu: np.uint64) -> np.uint32:
     q = ((p >> np.uint64(29)) * mu) >> np.uint64(31)
     m64 = np.uint64(mod)
@@ -277,12 +277,12 @@ def _barrett_mod_u64_to_u32(p: np.uint64, mod: np.uint32, mu: np.uint64) -> np.u
     return np.uint32(r)
 
 
-@njit(cache=False, inline="always")
+@njit(cache=True, inline="always")
 def _mul_mod_u32(x: np.uint32, y: np.uint32, mod: np.uint32, mu: np.uint64) -> np.uint32:
     return _barrett_mod_u64_to_u32(np.uint64(x) * np.uint64(y), mod, mu)
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _ntt_dif_u32(a: np.ndarray, w: np.ndarray, wp: np.ndarray, mod: np.uint32) -> None:
     n = a.shape[0]
     h = n >> 1
@@ -311,7 +311,7 @@ def _ntt_dif_u32(a: np.ndarray, w: np.ndarray, wp: np.ndarray, mod: np.uint32) -
             a[i + 1] = d
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _intt_dit_u32(
     a: np.ndarray,
     wi: np.ndarray,
@@ -349,7 +349,7 @@ def _intt_dit_u32(
         a[i] = _shoup_mul_u32(a[i], n_inv, n_inv_p, mod)
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _convolve_1prime_u32(
     a: np.ndarray,
     b: np.ndarray,
@@ -385,7 +385,7 @@ def _convolve_1prime_u32(
     _intt_dit_u32(fa, wi, wip, mod, n_inv, n_inv_p)
 
 
-@njit(cache=False, inline="always")
+@njit(cache=True, inline="always")
 def _mul_u64_to_u128(x: np.uint64, y: np.uint64) -> Tuple[np.uint64, np.uint64]:
     mask = np.uint64(0xFFFFFFFF)
     x0 = x & mask
@@ -402,7 +402,7 @@ def _mul_u64_to_u128(x: np.uint64, y: np.uint64) -> Tuple[np.uint64, np.uint64]:
     return hi, lo
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _garner_3prime_u128(
     r1: np.ndarray,
     r2: np.ndarray,
@@ -441,7 +441,7 @@ def _garner_3prime_u128(
         out_lo[i] = new_lo
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _crt_ntt_convolve_u128_1t(
     a: np.ndarray,
     b: np.ndarray,
@@ -467,7 +467,7 @@ def _crt_ntt_convolve_u128_1t(
     return out_hi, out_lo
 
 
-@njit(cache=False, parallel=True)
+@njit(cache=True, parallel=True)
 def _crt_ntt_convolve_u128_3t(
     a: np.ndarray,
     b: np.ndarray,
@@ -492,7 +492,7 @@ def _crt_ntt_convolve_u128_3t(
     return out_hi, out_lo
 
 
-@njit(cache=False)
+@njit(cache=True)
 def schoolbook_convolve_u128_1t(a: np.ndarray, b: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Exact O(N^2) schoolbook convolution returning 128-bit ``(hi, lo)`` limbs."""
     na = a.shape[0]
@@ -513,7 +513,7 @@ def schoolbook_convolve_u128_1t(a: np.ndarray, b: np.ndarray) -> Tuple[np.ndarra
     return out_hi, out_lo
 
 
-@njit(cache=False, parallel=True)
+@njit(cache=True, parallel=True)
 def schoolbook_convolve_u128_par(a: np.ndarray, b: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Parallel exact O(N^2) schoolbook convolution returning ``(hi, lo)`` limbs."""
     na = a.shape[0]
@@ -540,7 +540,7 @@ def schoolbook_convolve_u128_par(a: np.ndarray, b: np.ndarray) -> Tuple[np.ndarr
 # ---------------------------------------------------------------------------
 # W4a: Cache-Tiled Hong-Kung GEMM
 # ---------------------------------------------------------------------------
-@njit(cache=False)
+@njit(cache=True)
 def gemm_naive_ijk_1t(A: np.ndarray, B: np.ndarray, C: np.ndarray) -> np.ndarray:
     m, k_dim = A.shape
     n = B.shape[1]
@@ -553,7 +553,7 @@ def gemm_naive_ijk_1t(A: np.ndarray, B: np.ndarray, C: np.ndarray) -> np.ndarray
     return C
 
 
-@njit(cache=False, fastmath={"contract"})
+@njit(cache=True, fastmath={"contract"})
 def gemm_hong_kung_4x8_1t(
     A: np.ndarray, B: np.ndarray, C: np.ndarray, BM: int = 64, BN: int = 128, BK: int = 128
 ) -> np.ndarray:
@@ -634,7 +634,7 @@ def gemm_hong_kung_4x8_1t(
     return C
 
 
-@njit(cache=False, fastmath={"contract"}, parallel=True)
+@njit(cache=True, fastmath={"contract"}, parallel=True)
 def gemm_hong_kung_4x4_par(
     A: np.ndarray, B: np.ndarray, C: np.ndarray, BM: int = 64, BN: int = 64, BK: int = 64
 ) -> np.ndarray:
@@ -701,7 +701,7 @@ def gemm_hong_kung_4x4_par(
 # ---------------------------------------------------------------------------
 # W4b: 2D 5-Point Stencil Kernels
 # ---------------------------------------------------------------------------
-@njit(cache=False)
+@njit(cache=True)
 def _stencil_col_major(a: np.ndarray, out: np.ndarray) -> np.ndarray:
     rows, cols = a.shape
     for j in range(1, cols - 1):
@@ -710,7 +710,7 @@ def _stencil_col_major(a: np.ndarray, out: np.ndarray) -> np.ndarray:
     return out
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _stencil_row_major(a: np.ndarray, out: np.ndarray) -> np.ndarray:
     rows, cols = a.shape
     for i in range(1, rows - 1):
@@ -719,7 +719,7 @@ def _stencil_row_major(a: np.ndarray, out: np.ndarray) -> np.ndarray:
     return out
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _stencil_tiled(a: np.ndarray, out: np.ndarray, tile: int = 64) -> np.ndarray:
     rows, cols = a.shape
     for i0 in range(1, rows - 1, tile):
@@ -735,7 +735,7 @@ def _stencil_tiled(a: np.ndarray, out: np.ndarray, tile: int = 64) -> np.ndarray
 # ---------------------------------------------------------------------------
 # W5: Fused Deinterleave + Mod-2^w Delta + Byte-Plane Telemetry Kernels
 # ---------------------------------------------------------------------------
-@njit(cache=False)
+@njit(cache=True)
 def _encode_bp_i16(arr: np.ndarray, out: np.ndarray) -> np.ndarray:
     n_frames, n_ch = arr.shape
     total = n_frames * n_ch
@@ -752,7 +752,7 @@ def _encode_bp_i16(arr: np.ndarray, out: np.ndarray) -> np.ndarray:
     return out
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _decode_bp_i16(bp: np.ndarray, n_frames: int, n_ch: int, out: np.ndarray) -> np.ndarray:
     total = n_frames * n_ch
     for c in range(n_ch):
@@ -766,7 +766,7 @@ def _decode_bp_i16(bp: np.ndarray, n_frames: int, n_ch: int, out: np.ndarray) ->
     return out
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _encode_bp_u32(arr: np.ndarray, out: np.ndarray) -> np.ndarray:
     n_frames, n_ch = arr.shape
     total = n_frames * n_ch
@@ -787,7 +787,7 @@ def _encode_bp_u32(arr: np.ndarray, out: np.ndarray) -> np.ndarray:
     return out
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _decode_bp_u32(bp: np.ndarray, n_frames: int, n_ch: int, out: np.ndarray) -> np.ndarray:
     total = n_frames * n_ch
     t2 = total * 2
@@ -811,7 +811,7 @@ def _decode_bp_u32(bp: np.ndarray, n_frames: int, n_ch: int, out: np.ndarray) ->
 # ---------------------------------------------------------------------------
 # W6: Single-Read Fused-Histogram LSD Radix-8 (1T & parallel)
 # ---------------------------------------------------------------------------
-@njit(cache=False)
+@njit(cache=True)
 def _lsd_radix8_fused_hist_1t(src: np.ndarray, buf: np.ndarray, dst: np.ndarray) -> np.ndarray:
     n = src.shape[0]
     if n == 0:
@@ -923,7 +923,7 @@ def _lsd_radix8_fused_hist_1t(src: np.ndarray, buf: np.ndarray, dst: np.ndarray)
     return dst
 
 
-@njit(cache=False, parallel=True)
+@njit(cache=True, parallel=True)
 def _lsd_radix8_par(src: np.ndarray, buf: np.ndarray, dst: np.ndarray, nt: int = 6) -> np.ndarray:
     n = src.shape[0]
     if n == 0:
@@ -970,7 +970,7 @@ def _lsd_radix8_par(src: np.ndarray, buf: np.ndarray, dst: np.ndarray, nt: int =
 # ---------------------------------------------------------------------------
 # W7b: Elias-Fano Succinct Monotone Sequence (true uint64 with base offset)
 # ---------------------------------------------------------------------------
-@njit(cache=False)
+@njit(cache=True)
 def _ef_build_u64(
     arr: np.ndarray, low_bits: int, sel1_step: int, sel0_step: int
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, np.uint64, np.uint64]:
@@ -1034,7 +1034,7 @@ def _ef_build_u64(
     return low_words, high_words, sel1, sel0, hb_len, base, span
 
 
-@njit(cache=False, inline="always")
+@njit(cache=True, inline="always")
 def _ef_get_low(low_words: np.ndarray, idx: np.int64, low_bits: int, low_mask: np.uint64) -> np.uint64:
     if low_bits == 0:
         return np.uint64(0)
@@ -1047,7 +1047,7 @@ def _ef_get_low(low_words: np.ndarray, idx: np.int64, low_bits: int, low_mask: n
     return val & low_mask
 
 
-@njit(cache=False, inline="always")
+@njit(cache=True, inline="always")
 def _ef_select1(
     high_words: np.ndarray, sel1: np.ndarray, idx: np.int64, sel1_step: np.int64
 ) -> np.int64:
@@ -1073,7 +1073,7 @@ def _ef_select1(
         cur = high_words[w]
 
 
-@njit(cache=False, inline="always")
+@njit(cache=True, inline="always")
 def _ef_select0(
     high_words: np.ndarray, sel0: np.ndarray, h: np.int64, sel0_step: np.int64
 ) -> np.int64:
@@ -1099,7 +1099,7 @@ def _ef_select0(
         cur = ~high_words[w]
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _ef_batch_access_u64(
     low_words: np.ndarray,
     high_words: np.ndarray,
@@ -1122,7 +1122,7 @@ def _ef_batch_access_u64(
     return out
 
 
-@njit(cache=False)
+@njit(cache=True)
 def _ef_batch_next_geq_u64(
     low_words: np.ndarray,
     high_words: np.ndarray,

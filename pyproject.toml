@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "koliti-nexus"
-version = "26.0.0"
+version = "27.0.0"
 description = "NEXUS v26.0: Single unified bit-exact Local Cloud Cube, NexterCat_4 resource unit, zero-loss runtime & AI inference fabric"
 readme = "README.md"
 license = { file = "LICENSE" }

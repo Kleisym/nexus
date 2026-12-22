@@ -1,11 +1,11 @@
 {
   "version": "NEXUS v26.0 (Unified)",
   "vault_unified": {
-    "q_proj_ratio_x": 1.4611,
-    "q_proj_codec_id": 3,
+    "q_proj_ratio_x": 1.4808,
+    "q_proj_codec_id": 5,
     "random_bf16_bypassed": true,
     "entropy_bypass_count": 1,
-    "vault_bytes_saved": 1489044
+    "vault_bytes_saved": 1532004
   },
   "unified_put_results": {
     "q_proj_replicas": [
@@ -21,28 +21,32 @@
     "urandom_bloat_bytes": 0
   },
   "inference_parity": {
+    "linear_q_ms": 1.628,
     "linear_q_max_abs_err": 5.4e-07,
+    "moe_swiglu_ms": 10.713,
     "moe_swiglu_max_abs_err": 3e-07,
     "linear_q_failover_diff": 0.0,
     "infer_wire_reduction_x": 745.7,
-    "total_wire_reduction_x_incl_upload": 0.65,
+    "total_wire_reduction_x_incl_upload": 0.63,
     "infer_wire_kb": 120.5,
     "equiv_weight_ship_mb": 87.75
   },
   "radix_sort_mode": "LSD_RADIX_8_FUSED_ALLOC",
+  "radix_sort_exec_ms": 0.2783,
+  "radix_sort_rtt_ms": 1.97,
   "unified_catalog_count": 6,
   "crdt_sync": {
     "converged": true,
-    "digest": "8b4e2a3287fc97db",
+    "digest": "ad7816695ba9f621",
     "peers": {
-      "nx-node-1": "8b4e2a3287fc97db",
-      "nx-node-2": "8b4e2a3287fc97db"
+      "nx-node-1": "ad7816695ba9f621",
+      "nx-node-2": "ad7816695ba9f621"
     },
     "summary": {
       "node_id": "cube-coord",
-      "digest": "8b4e2a3287fc97db",
+      "digest": "ad7816695ba9f621",
       "jobs_completed": 9,
-      "bytes_saved": 26225004,
+      "bytes_saved": 23755048,
       "failovers": 1,
       "nodes": 3,
       "blocks": 6
@@ -94,10 +98,10 @@
       "op": "OP_LINEAR_BF16",
       "key": "qwen25.L0.q_proj",
       "failed_node": "nx-node-0",
-      "detect_ms": 1.103,
+      "detect_ms": 1.113,
       "fallback": "nx-node-1"
     }
   ],
-  "elapsed_s": 7.56,
+  "elapsed_s": 2.84,
   "all_assertions_passed": true
 }

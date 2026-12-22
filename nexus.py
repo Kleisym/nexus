@@ -116,7 +116,7 @@ class Nexus:
         replicas: int = 2,
         channels: int = 1,
         dtype: str = "u8",
-        mode: int = 8,
+        mode: int = 12,
         layer_id: int = 0,
         expert_id: int = 0,
     ) -> dict[str, Any]:

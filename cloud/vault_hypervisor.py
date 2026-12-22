@@ -28,12 +28,15 @@ import numpy as np
 from ..core.native_ffi import (
     NEXUS_MODE_X12,
     NexusMatrix,
+    rans_lohi_decode,
+    rans_lohi_encode,
     zexp_sm_decode,
     zexp_sm_encode,
 )
 from ..nexter.runtime import EntropyGate, ThrashGuardFSM, sha256_bytes
 from ..nexter.spec import (
     CODEC_ANS_EXP_PLANE,
+    CODEC_RANS_LOHI,
     CODEC_RAW,
     FLAG_COMPRESSED,
     FLAG_IMMUTABLE,
@@ -72,6 +75,7 @@ class NexusVaultHypervisor:
         *,
         ram_budget_mb: float = 512.0,
         default_mode: int = NEXUS_MODE_X12,
+        cold_codec: str = "auto",
         remote_vault_base_url: str = "",
         prefetch_workers: int = 2,
         on_evict: Callable[[str], None] | None = None,
@@ -83,6 +87,7 @@ class NexusVaultHypervisor:
 
         self.ram_budget_bytes = int(max(16.0, ram_budget_mb) * 1024 * 1024)
         self.default_mode = int(default_mode)
+        self.cold_codec = str(cold_codec)  # "auto" (prefers NXAR rANS(lo|hi) > ZXSM > RAW) | "rans_lohi" | "zexp_sm"
         self.remote_vault_base_url = remote_vault_base_url.rstrip("/")
         self.on_evict = on_evict
 
@@ -169,10 +174,24 @@ class NexusVaultHypervisor:
         flags = FLAG_IMMUTABLE
 
         if decision == "COMPRESS":
-            z_blob = zexp_sm_encode(arr)
-            if self.policy.accepts_compressed(raw_len, len(z_blob)):
-                stored = z_blob
-                codec_id = CODEC_ANS_EXP_PLANE
+            chosen_blob: bytes | None = None
+            chosen_codec = CODEC_RAW
+            if self.cold_codec in ("auto", "rans_lohi"):
+                try:
+                    rb = rans_lohi_encode(arr)
+                except Exception:
+                    rb = None
+                if rb is not None and self.policy.accepts_compressed(raw_len, len(rb)):
+                    chosen_blob = rb
+                    chosen_codec = CODEC_RANS_LOHI
+            if chosen_blob is None and self.cold_codec in ("auto", "zexp_sm"):
+                z_blob = zexp_sm_encode(arr)
+                if self.policy.accepts_compressed(raw_len, len(z_blob)):
+                    chosen_blob = z_blob
+                    chosen_codec = CODEC_ANS_EXP_PLANE
+            if chosen_blob is not None:
+                stored = chosen_blob
+                codec_id = chosen_codec
                 flags |= FLAG_COMPRESSED
             else:
                 self.bypass_count += 1
@@ -294,6 +313,8 @@ class NexusVaultHypervisor:
         td0 = time.perf_counter()
         if meta.codec_id == CODEC_RAW:
             u16 = np.frombuffer(z_blob, dtype=np.uint16).reshape(meta.rows, meta.cols).copy()
+        elif meta.codec_id == CODEC_RANS_LOHI:
+            u16 = rans_lohi_decode(z_blob, meta.rows, meta.cols)
         else:
             u16 = zexp_sm_decode(z_blob)
         mat = NexusMatrix.from_bf16_u16(

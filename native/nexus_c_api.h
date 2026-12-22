@@ -206,6 +206,39 @@ NEXUS_API int32_t nexus_kv_compact_inplace(
     uint32_t accept_len
 );
 
+/* Fast AVX2 BF16 <-> (exp8, sm8) split/merge for wire-compatible ZEXP-SM ("ZXSM") */
+NEXUS_API int32_t nexus_zexp_split_bf16(
+    const uint16_t* src_bf16,
+    uint64_t count,
+    uint8_t* out_exp,
+    uint8_t* out_sm
+);
+NEXUS_API int32_t nexus_zexp_merge_bf16(
+    const uint8_t* src_exp,
+    const uint8_t* src_sm,
+    uint64_t count,
+    uint16_t* out_bf16
+);
+
+/* C++20 Multi-Threaded 4-Way Interleaved Conditional rANS(lo | hi) Codec ("NXAR"):
+ * Exploits empirical BF16 mutual information I(hi; lo) with sparse-top-K conditioning.
+ * Returns exact byte size written on success (>0), 0 if incompressible (caller should RAW_BYPASS),
+ * or negative error code. Guarantees memcmp == 0 across all 65,536 IEEE-754 BF16 patterns!
+ */
+NEXUS_API int64_t nexus_rans_lohi_encode_bf16(
+    const uint16_t* src_bf16,
+    uint64_t count,
+    uint8_t* out_buf,
+    uint64_t out_cap
+);
+NEXUS_API int32_t nexus_rans_lohi_decode_bf16(
+    const uint8_t* src_buf,
+    uint64_t src_len,
+    uint16_t* out_bf16,
+    uint64_t out_count_cap,
+    uint64_t* out_count
+);
+
 #ifdef __cplusplus
 }
 #endif

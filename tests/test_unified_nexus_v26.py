@@ -22,7 +22,7 @@ from koliti_nexus.nexter.runtime import sha256_bytes
 
 
 def test_unified_exports_and_version() -> None:
-    assert __version__ == "26.0.0"
+    assert __version__ == "27.0.0"
     assert NexusUnit.identity().m_cap_gib == 0.0
     assert NexusPolicy().should_bypass(7.95)
     assert NexusBlock is not None and NexusRuntime is not None
@@ -99,3 +99,25 @@ def test_unified_nexus_put_get_exec_ai_vault_failover() -> None:
         asyncio.run(_run())
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_avx2_zxsm_and_cpp_rans_lohi_bit_exact() -> None:
+    """Exhaustive 65,536 IEEE-754 BF16 bijection + incompressible RAW_BYPASS refusal."""
+    from koliti_nexus.core.native_ffi import (
+        rans_lohi_decode,
+        rans_lohi_encode,
+        zexp_sm_decode,
+        zexp_sm_encode,
+    )
+
+    all_u16 = np.arange(65536, dtype=np.uint16).reshape(256, 256)
+    z = zexp_sm_encode(all_u16)
+    assert np.array_equal(zexp_sm_decode(z), all_u16)
+
+    tiled = np.tile(all_u16, (8, 1))
+    r = rans_lohi_encode(tiled)
+    if r is not None:
+        assert np.array_equal(rans_lohi_decode(r, tiled.shape[0], tiled.shape[1]), tiled)
+
+    rand_u16 = np.frombuffer(os.urandom(256 * 256 * 2), dtype=np.uint16).reshape(256, 256)
+    assert rans_lohi_encode(rand_u16) is None

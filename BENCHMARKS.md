@@ -137,3 +137,32 @@ Measured live on `Windows-10-10.0.26200-SP0` (Python `3.11.7`, pure-Python `NXC2
 |---|---:|---:|---:|---:|---:|:---:|
 | `BF16-X12` (`2328.8 MB`) | `9.64 / 29.82 / 16.73` | `7.37 / 29.65 / 16.07` | `12.42 / 17.47 / 23.15` | `12.47 / 65.10 / 65.81` | `12.70 /` **`147.58`** `/ 142.99` | **`0/0`** |
 | `Turbo RawBF16` (`2976.4 MB`) | `13.05 / 35.10 / 22.17` | `12.37 / 19.82 / 16.26` | `11.77 / 14.84 / 20.01` | `10.81 / 55.93 / 67.93` | `12.18 / 152.00 /` **`165.73`** | **`0/0`** |
+
+---
+
+## 8. `v27.0` Deep `nexter` Speed Integration (Measured Before → After, Zero Quality Loss)
+
+### A. Cold & Hot Codecs + Cloud Runtime (`koliti_nexus.dll` AVX2 + Cached Numba + `BF16-X12` Default)
+
+| Benchmark (`0` bit flips / `0.0` failover diff) | Before (`v25`/`v26`) | **`v27.0`** | Gain |
+|---|---:|---:|---:|
+| `OP_MOE_BATCH` (`Qwen2.5-1.5B` SwiGLU `M=4`) | `462.478 ms` (`X8`) | **`10.713 ms`** (`X12`) | **`43.17x`** *(incl. `~4.8x` X8→X12)* |
+| `OP_LINEAR_BF16` (`Qwen2.5-1.5B` `q_proj`, `M=4`) | `11.408 ms` | **`1.628 ms`** | **`7.01x`** |
+| First `radix_sort_u32` via `NXC2` (`cache=True` + warmup) | `1,090.99 ms` | **`0.278 ms`** exec / **`1.97 ms`** RTT | **`3,920x` exec / `554x` RTT** |
+| Unified `bench_v26_unified_nexus.py` total wall | `7.56 s` (`v26`) / `18.76 s` (`v25`) | **`2.84 s`** | **`2.66x` / `6.61x`** |
+| `pytest tests/` (`11` tests) | `12.12 s` (`10` tests) | **`4.45 s`** (`11` tests) | **`2.72x`** |
+| `ZEXP-SM` `down_proj` (`27.53 MB`, `10.9058 bpw`) | `314.5 / 209.2 ms` (NumPy) | **`120.0 / 66.2 ms`** (AVX2) | **`2.62x` enc / `3.16x` dec (`416 MB/s`)** |
+| **`NXAR` C++20 4-way `rANS(lo|hi)`** (`down_proj`) | `3.65 MiB/s` (R5 Python) | **`10.5081 bpw`**, **`296 MB/s`** (`92.9 ms` dec) | **`77.4x` dec; `+0.0194 bpw` vs Shannon `10.4887`!** |
+| `NexusVaultHypervisor` `q_proj` ratio | `1.4611x` (`ZXSM`) | **`1.4808x`** (`NXAR codec=5`) | `+43 KB` saved (`1,532,004 B`) |
+
+### B. `nexter v27` Live Break-Even `X4` Gate + Lazy Draft-KV Sync (`koliti_nexus_opencl.dll`, RX 590, `0/320` diffs)
+
+| Workload (`BF16-X12`, `2328.8 MB` VRAM) | `M=1` | `SAM M<=16` | `SAM+X4 M<=16` | `SAM+X4 / SAM` (before → **v27**) | Diffs (`M1/PT`) |
+|---|---:|---:|---:|---:|:---:|
+| `cold_ru_systems` | `33.66` | `75.27` | **`78.21 tok/s`** | `0.56x` → **`1.04x`** | **`0/0`** |
+| `cold_en_tech` | `33.76` | `46.51` | `43.79 tok/s` | `0.54x` → **`0.94x`** | **`0/0`** |
+| `cold_code` | `33.08` | `38.48` | **`39.76 tok/s`** | `1.33x` → `1.03x` | **`0/0`** |
+| `cold_code_refactor` | `31.60` | `98.36` | `90.70 tok/s` | `1.01x` → `0.92x` | **`0/0`** |
+| `agent_code_edit` | `27.81` | `169.86` | **`202.28 tok/s`** | `0.97x` → **`1.19x`** | **`0/0`** |
+
+*(Turbo RawBF16 `2976.4 MB` VRAM: `Load 21.07s`, `agent_code_edit` **`290.22 tok/s`**, `cold_en_tech` `20.77 → 21.74`, `0/320` diffs vs `M=1` and PyTorch BF16. Note: host CPU/GPU load differed between before/after runs, so `SAM+X4 / SAM` within-run ratio is the clean apples-to-apples test of the new `X4` gate.)*

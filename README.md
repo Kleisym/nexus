@@ -1,4 +1,4 @@
-# NEXUS (`v26.0` — Unified Resource Unit, Local Cloud Cube & Bit-Exact AI Runtime)
+# NEXUS (`v27.0` — Deep `nexter` Integration: C++20 `rANS(lo|hi)`, AVX2 `ZEXP-SM`, Lazy GPU Gate & Unified Cloud)
 
 **One single unified, zero-degradation (`KL == 0`, `SHA-256` exact, `0` bit errors) technology combining a typed resource unit (`NexusUnit` / `NexterCat_4`), zero-loss runtime (`NexusRuntime`), `NXC2` Local Cloud Cube, entropy-gated SSD/RAM Vault, and OpenCL 2.0 / AVX2+FMA AI inference.**
 

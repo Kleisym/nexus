@@ -5481,10 +5481,10 @@ NEXUS_HYP_API int32_t nexus_ocl_qwen2_generate_omega(
 
     int32_t batch[16];
     int32_t preds[16];
-    double ema_x4_alpha = 0.65;
+    double ema_x4_alpha = 0.55;
     double ema_t_x4_tok = 4.2;
-    double ema_t_m1 = 22.0;
-    double ema_t_ver6 = 28.0;
+    double ema_t_m1 = 0.0;      // nexter v27: seed from live measured M=1 latency!
+    double ema_t_ver6 = 0.0;    // nexter v27: seed from live measured M>=2 latency!
     uint32_t waves_since_x4_probe = 0u;
     auto t_dec0 = std::chrono::high_resolution_clock::now();
     while (gen_n < max_new_tokens) {
@@ -5499,33 +5499,46 @@ NEXUS_HYP_API int32_t nexus_ocl_qwen2_generate_omega(
             else draft.clear();
         }
         if (draft.empty() && use_x4_draft && h->lm_head_x4.d_pa_t && rem > 1u) {
-            // v19 Measured Dynamic Break-Even Gate: fire X4 only when tau / (k*T_x4 + T_ver(k+1)) > 1 / T_m1!
+            // nexter v27 Live Break-Even Gate (N_BE + ThrashGuard cooldown):
+            // Fire X4 ONLY when live measured tau / (k*T_x4 + T_ver(k+1)) > 1 / T_m1!
             uint32_t max_k_lim = std::min<uint32_t>(draft_k, std::min<uint32_t>(8u, rem - 1u));
-            double t_m1_safe = (std::max)(1.0, ema_t_m1);
-            double t_x4_safe = (std::max)(0.5, ema_t_x4_tok);
-            double ver_extra = (std::max)(0.0, ema_t_ver6 - t_m1_safe);
-            double tps_base = 1.0 / t_m1_safe;
-            double best_tps = tps_base;
-            uint32_t best_k = 0u;
-            for (uint32_t k = 1u; k <= max_k_lim; ++k) {
-                double tau = (ema_x4_alpha >= 0.999)
-                    ? static_cast<double>(k + 1u)
-                    : ((1.0 - std::pow((std::max)(0.0, ema_x4_alpha), static_cast<double>(k + 1u))) / (1.0 - ema_x4_alpha));
-                double t_ver = t_m1_safe + ver_extra * (static_cast<double>(k) / 5.0);
-                double tps_k = tau / (static_cast<double>(k) * t_x4_safe + t_ver);
-                if (tps_k > best_tps) { best_tps = tps_k; best_k = k; }
-            }
             uint32_t k_cur = 0u;
-            if (best_k > 0u) {
-                k_cur = best_k;
-                waves_since_x4_probe = 0u;
-            } else if (max_k_lim > 0u && waves_since_x4_probe >= 12u) {
-                k_cur = std::min<uint32_t>(max_k_lim, 2u);
+            uint32_t probe_cd = (ema_x4_alpha < 0.45) ? 24u : 12u;
+            if (ema_t_m1 <= 0.0) {
+                // First cold wave: measure baseline M=1 cleanly before risking X4 speculation
                 waves_since_x4_probe = 0u;
             } else {
-                ++waves_since_x4_probe;
+                double t_m1_safe = (std::max)(1.0, ema_t_m1);
+                double t_x4_safe = (std::max)(0.5, ema_t_x4_tok);
+                double t_ver6_safe = (ema_t_ver6 > 0.0) ? ema_t_ver6 : (t_m1_safe * 1.25);
+                double ver_extra = (std::max)(0.0, t_ver6_safe - t_m1_safe);
+                double tps_base = 1.0 / t_m1_safe;
+                double best_tps = tps_base;
+                uint32_t best_k = 0u;
+                for (uint32_t k = 1u; k <= max_k_lim; ++k) {
+                    double tau = (ema_x4_alpha >= 0.999)
+                        ? static_cast<double>(k + 1u)
+                        : ((1.0 - std::pow((std::max)(0.0, ema_x4_alpha), static_cast<double>(k + 1u))) / (1.0 - ema_x4_alpha));
+                    double t_ver = t_m1_safe + ver_extra * (static_cast<double>(k) / 5.0);
+                    double tps_k = tau / (static_cast<double>(k) * t_x4_safe + t_ver);
+                    if (tps_k > best_tps * 1.04) { best_tps = tps_k; best_k = k; } // 4% hysteresis defeats noise churn
+                }
+                if (best_k > 0u) {
+                    k_cur = best_k;
+                    waves_since_x4_probe = 0u;
+                } else if (max_k_lim > 0u && waves_since_x4_probe >= probe_cd) {
+                    k_cur = std::min<uint32_t>(max_k_lim, 2u);
+                    waves_since_x4_probe = 0u;
+                } else {
+                    ++waves_since_x4_probe;
+                }
             }
             if (k_cur > 0u) {
+                // nexter v27 Lazy Draft-KV Sync: sync ONLY right before firing X4!
+                if (pos > synced_pos) {
+                    h->sync_draft_kv_range(synced_pos, pos - synced_pos);
+                    synced_pos = pos;
+                }
                 auto& cl = ocl();
                 const uint32_t D = h->cfg.hidden_size;
                 const uint32_t V = h->cfg.vocab_size;
@@ -5580,11 +5593,11 @@ NEXUS_HYP_API int32_t nexus_ocl_qwen2_generate_omega(
         double ver_ms = h->last_forward_ms;
         if (ver_ms > 0.0) {
             if (M == 1u) {
-                ema_t_m1 = 0.70 * ema_t_m1 + 0.30 * ver_ms;
-            } else if (M >= 4u) {
+                ema_t_m1 = (ema_t_m1 <= 0.0) ? ver_ms : (0.70 * ema_t_m1 + 0.30 * ver_ms);
+            } else if (M >= 2u && ema_t_m1 > 0.0) {
                 double est6 = ema_t_m1 + (std::max)(0.0, ver_ms - ema_t_m1) * (5.0 / static_cast<double>(M - 1u));
-                est6 = (std::max)(ema_t_m1, (std::min)(ema_t_m1 * 4.0, est6));
-                ema_t_ver6 = 0.70 * ema_t_ver6 + 0.30 * est6;
+                est6 = (std::max)(ema_t_m1, (std::min)(ema_t_m1 * 4.5, est6));
+                ema_t_ver6 = (ema_t_ver6 <= 0.0) ? est6 : (0.70 * ema_t_ver6 + 0.30 * est6);
             }
         }
         ++waves;
@@ -5615,12 +5628,7 @@ NEXUS_HYP_API int32_t nexus_ocl_qwen2_generate_omega(
             hist.push_back(bonus);
         }
         pos += (n_acc + 1u);
-        if (use_x4_draft && h->lm_head_x4.d_pa_t && (used_sam || draft.empty() || n_acc < draft.size())) {
-            if (pos > synced_pos) {
-                h->sync_draft_kv_range(synced_pos, pos - synced_pos);
-                synced_pos = pos;
-            }
-        }
+        // Lazy Draft-KV Sync: synced_pos advances on-demand right before the next X4 draft fires!
     }
     auto t_dec1 = std::chrono::high_resolution_clock::now();
 

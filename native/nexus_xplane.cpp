@@ -27,6 +27,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -2002,6 +2003,506 @@ NEXUS_API int32_t nexus_kv_compact_inplace(
             std::memcpy(dst, src, static_cast<size_t>(slot_stride_bytes));
         }
     }
+    return 0;
+}
+
+// ===========================================================================
+// nexter x NEXUS v27.0: AVX2 ZEXP-SM split/merge + Multi-Threaded 4-Way rANS(lo|hi)
+// ===========================================================================
+
+NEXUS_API int32_t nexus_zexp_split_bf16(
+    const uint16_t* src_bf16,
+    uint64_t count,
+    uint8_t* out_exp,
+    uint8_t* out_sm
+) {
+    if (!src_bf16 || !out_exp || !out_sm) return -1;
+    uint64_t i = 0;
+#ifdef NEXUS_ISA_AVX2
+    const __m256i mask_ff = _mm256_set1_epi16(0x00FF);
+    const __m256i mask_7f = _mm256_set1_epi16(0x007F);
+    const __m256i mask_80 = _mm256_set1_epi16(0x0080);
+    for (; i + 16u <= count; i += 16u) {
+        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_bf16 + i));
+        __m256i e16 = _mm256_and_si256(_mm256_srli_epi16(v, 7), mask_ff);
+        __m256i s16 = _mm256_and_si256(_mm256_srli_epi16(v, 8), mask_80);
+        __m256i m16 = _mm256_and_si256(v, mask_7f);
+        __m256i sm16 = _mm256_or_si256(s16, m16);
+        __m256i ep = _mm256_packus_epi16(e16, e16);
+        ep = _mm256_permute4x64_epi64(ep, _MM_SHUFFLE(3, 1, 2, 0));
+        __m256i sp = _mm256_packus_epi16(sm16, sm16);
+        sp = _mm256_permute4x64_epi64(sp, _MM_SHUFFLE(3, 1, 2, 0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_exp + i), _mm256_castsi256_si128(ep));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_sm + i), _mm256_castsi256_si128(sp));
+    }
+#endif
+    for (; i < count; ++i) {
+        uint16_t w = src_bf16[i];
+        out_exp[i] = static_cast<uint8_t>((w >> 7) & 0xFFu);
+        out_sm[i] = static_cast<uint8_t>(((w >> 8) & 0x80u) | (w & 0x7Fu));
+    }
+    return 0;
+}
+
+NEXUS_API int32_t nexus_zexp_merge_bf16(
+    const uint8_t* src_exp,
+    const uint8_t* src_sm,
+    uint64_t count,
+    uint16_t* out_bf16
+) {
+    if (!src_exp || !src_sm || !out_bf16) return -1;
+    uint64_t i = 0;
+#ifdef NEXUS_ISA_AVX2
+    const __m256i mask_80 = _mm256_set1_epi16(0x0080);
+    const __m256i mask_7f = _mm256_set1_epi16(0x007F);
+    for (; i + 16u <= count; i += 16u) {
+        __m128i eb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_exp + i));
+        __m128i sb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_sm + i));
+        __m256i e16 = _mm256_cvtepu8_epi16(eb);
+        __m256i s16 = _mm256_cvtepu8_epi16(sb);
+        __m256i sign = _mm256_slli_epi16(_mm256_and_si256(s16, mask_80), 8);
+        __m256i exp = _mm256_slli_epi16(e16, 7);
+        __m256i mant = _mm256_and_si256(s16, mask_7f);
+        __m256i out = _mm256_or_si256(_mm256_or_si256(sign, exp), mant);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_bf16 + i), out);
+    }
+#endif
+    for (; i < count; ++i) {
+        uint16_t e = src_exp[i];
+        uint16_t sm = src_sm[i];
+        out_bf16[i] = static_cast<uint16_t>(((sm & 0x80u) << 8) | (e << 7) | (sm & 0x7Fu));
+    }
+    return 0;
+}
+
+namespace {
+
+constexpr uint32_t kRansBits = 12u;
+constexpr uint32_t kRansM = 1u << kRansBits;      // 4096
+constexpr uint32_t kRansMask = kRansM - 1u;       // 4095
+constexpr uint32_t kRansL = 1u << 22;             // 4194304 (strictly overflow-free in uint32_t!)
+constexpr uint32_t kRansMaxCtx = 32u;             // top-32 hi values + 1 fallback bucket = 33 contexts
+constexpr uint32_t kRansBlockElems = 262144u;     // 256K BF16 elems = 512 KiB per parallel chunk
+
+struct RansSymTable {
+    uint16_t freq[256] = {};
+    uint16_t start[256] = {};
+    uint32_t rcp[256] = {};       // fast uint32 divide helper? We use exact uint64 reciprocal
+    uint8_t  lut[kRansM] = {};    // O(1) decode lookup table slot -> sym
+};
+
+static void rans_normalize_counts(const uint64_t counts[256], uint16_t freq[256], uint16_t start[256]) {
+    uint64_t total = 0;
+    for (int s = 0; s < 256; ++s) total += counts[s];
+    std::memset(freq, 0, 256 * sizeof(uint16_t));
+    std::memset(start, 0, 256 * sizeof(uint16_t));
+    if (total == 0) {
+        freq[0] = static_cast<uint16_t>(kRansM);
+        return;
+    }
+    int32_t sum = 0;
+    int max_s = 0;
+    uint64_t max_c = 0;
+    for (int s = 0; s < 256; ++s) {
+        if (counts[s] == 0) continue;
+        uint32_t f = static_cast<uint32_t>((counts[s] * kRansM + total / 2u) / total);
+        if (f == 0) f = 1u;
+        freq[s] = static_cast<uint16_t>(f);
+        sum += static_cast<int32_t>(f);
+        if (counts[s] > max_c) { max_c = counts[s]; max_s = s; }
+    }
+    while (sum > static_cast<int32_t>(kRansM)) {
+        // Prefer reducing the largest frequency with freq > 1
+        int best = max_s;
+        if (freq[best] <= 1) {
+            best = -1;
+            for (int s = 0; s < 256; ++s) {
+                if (freq[s] > 1 && (best < 0 || freq[s] > freq[best])) best = s;
+            }
+        }
+        if (best < 0) break;
+        freq[best] -= 1;
+        sum -= 1;
+    }
+    while (sum < static_cast<int32_t>(kRansM)) {
+        freq[max_s] += 1;
+        sum += 1;
+    }
+    uint32_t acc = 0;
+    for (int s = 0; s < 256; ++s) {
+        start[s] = static_cast<uint16_t>(acc);
+        acc += freq[s];
+    }
+}
+
+static void rans_build_lut(const uint16_t freq[256], const uint16_t start[256], uint8_t lut[kRansM]) {
+    for (int s = 0; s < 256; ++s) {
+        if (freq[s] == 0) continue;
+        std::memset(lut + start[s], static_cast<uint8_t>(s), freq[s]);
+    }
+}
+
+static void rans_write_sparse_table(std::vector<uint8_t>& out, const uint16_t freq[256]) {
+    uint16_t nnz = 0;
+    for (int s = 0; s < 256; ++s) if (freq[s] > 0) ++nnz;
+    out.push_back(static_cast<uint8_t>(nnz & 0xFFu));
+    out.push_back(static_cast<uint8_t>((nnz >> 8) & 0xFFu));
+    for (int s = 0; s < 256; ++s) {
+        if (freq[s] > 0) {
+            out.push_back(static_cast<uint8_t>(s));
+            out.push_back(static_cast<uint8_t>(freq[s] & 0xFFu));
+            out.push_back(static_cast<uint8_t>((freq[s] >> 8) & 0xFFu));
+        }
+    }
+}
+
+static bool rans_read_sparse_table(const uint8_t* data, uint64_t len, uint64_t& off, RansSymTable& tbl) {
+    if (off + 2u > len) return false;
+    uint16_t nnz = static_cast<uint16_t>(data[off] | (uint16_t(data[off + 1u]) << 8));
+    off += 2u;
+    if (nnz == 0 || nnz > 256u || off + uint64_t(nnz) * 3u > len) return false;
+    std::memset(tbl.freq, 0, sizeof(tbl.freq));
+    uint32_t sum = 0;
+    for (uint16_t i = 0; i < nnz; ++i) {
+        uint8_t s = data[off++];
+        uint16_t f = static_cast<uint16_t>(data[off] | (uint16_t(data[off + 1u]) << 8));
+        off += 2u;
+        if (f == 0) return false;
+        tbl.freq[s] = f;
+        sum += f;
+    }
+    if (sum != kRansM) return false;
+    uint32_t acc = 0;
+    for (int s = 0; s < 256; ++s) {
+        tbl.start[s] = static_cast<uint16_t>(acc);
+        acc += tbl.freq[s];
+    }
+    rans_build_lut(tbl.freq, tbl.start, tbl.lut);
+    return true;
+}
+
+static inline void rans_put(uint32_t& x, uint16_t freq, uint16_t start, uint8_t*& ptr_rev) {
+    const uint32_t x_max = ((kRansL >> kRansBits) << 8) * uint32_t(freq);
+    while (x >= x_max) {
+        *(--ptr_rev) = static_cast<uint8_t>(x & 0xFFu);
+        x >>= 8;
+    }
+    x = ((x / uint32_t(freq)) << kRansBits) + (x % uint32_t(freq)) + uint32_t(start);
+}
+
+static inline uint8_t rans_get(uint32_t& x, const RansSymTable& tbl, const uint8_t*& ptr, const uint8_t* end, bool& ok) {
+    const uint32_t slot = x & kRansMask;
+    const uint8_t sym = tbl.lut[slot];
+    x = uint32_t(tbl.freq[sym]) * (x >> kRansBits) + (slot - uint32_t(tbl.start[sym]));
+    while (x < kRansL) {
+        if (ptr >= end) { ok = false; return 0; }
+        x = (x << 8) | uint32_t(*ptr++);
+    }
+    return sym;
+}
+
+static uint32_t crc32_ieee(const uint8_t* data, uint64_t len) {
+    static uint32_t tab[256];
+    static std::once_flag once;
+    std::call_once(once, []() {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            tab[i] = c;
+        }
+    });
+    uint32_t c = 0xFFFFFFFFu;
+    for (uint64_t i = 0; i < len; ++i) c = tab[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
+    return ~c;
+}
+
+static inline void push_u32_le(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back(static_cast<uint8_t>(x & 0xFFu));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+    v.push_back(static_cast<uint8_t>((x >> 16) & 0xFFu));
+    v.push_back(static_cast<uint8_t>((x >> 24) & 0xFFu));
+}
+
+static inline void push_u64_le(std::vector<uint8_t>& v, uint64_t x) {
+    push_u32_le(v, static_cast<uint32_t>(x & 0xFFFFFFFFu));
+    push_u32_le(v, static_cast<uint32_t>((x >> 32) & 0xFFFFFFFFu));
+}
+
+static inline uint32_t read_u32_le(const uint8_t* p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+static inline uint64_t read_u64_le(const uint8_t* p) {
+    return uint64_t(read_u32_le(p)) | (uint64_t(read_u32_le(p + 4)) << 32);
+}
+
+} // namespace
+
+NEXUS_API int64_t nexus_rans_lohi_encode_bf16(
+    const uint16_t* src_bf16,
+    uint64_t count,
+    uint8_t* out_buf,
+    uint64_t out_cap
+) {
+    if (!src_bf16 || !out_buf || count == 0) return -1;
+    const uint64_t raw_bytes = count * 2u;
+
+    // 1. Histogram of hi bytes (parallelized when large)
+    uint64_t hi_counts[256] = {};
+    const uint32_t hw = (std::max)(1u, (std::min)(6u, static_cast<uint32_t>(std::thread::hardware_concurrency())));
+    const uint32_t n_threads = (count >= kRansBlockElems * 2u) ? hw : 1u;
+
+    if (n_threads == 1u) {
+        for (uint64_t i = 0; i < count; ++i) hi_counts[(src_bf16[i] >> 8) & 0xFFu]++;
+    } else {
+        std::vector<std::array<uint64_t, 256>> local_hc(n_threads);
+        std::vector<std::thread> ths;
+        for (uint32_t t = 0; t < n_threads; ++t) {
+            local_hc[t].fill(0);
+            uint64_t b0 = (count * t) / n_threads;
+            uint64_t b1 = (count * (t + 1u)) / n_threads;
+            ths.emplace_back([&, t, b0, b1]() {
+                auto& hc = local_hc[t];
+                for (uint64_t i = b0; i < b1; ++i) hc[(src_bf16[i] >> 8) & 0xFFu]++;
+            });
+        }
+        for (auto& th : ths) th.join();
+        for (uint32_t t = 0; t < n_threads; ++t) {
+            for (int s = 0; s < 256; ++s) hi_counts[s] += local_hc[t][s];
+        }
+    }
+
+    // 2. Choose top-K frequent hi values as conditional contexts (must represent >= 0.5% of mass)
+    int order[256];
+    for (int s = 0; s < 256; ++s) order[s] = s;
+    std::sort(order, order + 256, [&](int a, int b) { return hi_counts[a] > hi_counts[b]; });
+    uint32_t n_top = 0;
+    const uint64_t min_ctx_cnt = (std::max<uint64_t>)(256u, count / 256u);
+    for (uint32_t k = 0; k < kRansMaxCtx; ++k) {
+        if (hi_counts[order[k]] < min_ctx_cnt) break;
+        ++n_top;
+    }
+    const uint32_t n_ctx = n_top + 1u; // last bucket is fallback for rare hi
+    uint8_t hi_to_ctx[256];
+    std::memset(hi_to_ctx, static_cast<uint8_t>(n_top), sizeof(hi_to_ctx));
+    for (uint32_t k = 0; k < n_top; ++k) hi_to_ctx[order[k]] = static_cast<uint8_t>(k);
+
+    // 3. Conditional lo histograms per context
+    std::vector<std::array<uint64_t, 256>> lo_counts(n_ctx);
+    for (auto& a : lo_counts) a.fill(0);
+    if (n_threads == 1u) {
+        for (uint64_t i = 0; i < count; ++i) {
+            uint16_t w = src_bf16[i];
+            lo_counts[hi_to_ctx[w >> 8]][w & 0xFFu]++;
+        }
+    } else {
+        std::vector<std::vector<std::array<uint64_t, 256>>> loc_lc(n_threads, std::vector<std::array<uint64_t, 256>>(n_ctx));
+        std::vector<std::thread> ths;
+        for (uint32_t t = 0; t < n_threads; ++t) {
+            for (auto& a : loc_lc[t]) a.fill(0);
+            uint64_t b0 = (count * t) / n_threads;
+            uint64_t b1 = (count * (t + 1u)) / n_threads;
+            ths.emplace_back([&, t, b0, b1]() {
+                auto& lc = loc_lc[t];
+                for (uint64_t i = b0; i < b1; ++i) {
+                    uint16_t w = src_bf16[i];
+                    lc[hi_to_ctx[w >> 8]][w & 0xFFu]++;
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+        for (uint32_t t = 0; t < n_threads; ++t) {
+            for (uint32_t c = 0; c < n_ctx; ++c) {
+                for (int s = 0; s < 256; ++s) lo_counts[c][s] += loc_lc[t][c][s];
+            }
+        }
+    }
+
+    // 4. Normalize tables
+    RansSymTable hi_tbl;
+    rans_normalize_counts(hi_counts, hi_tbl.freq, hi_tbl.start);
+    std::vector<RansSymTable> lo_tbls(n_ctx);
+    for (uint32_t c = 0; c < n_ctx; ++c) {
+        rans_normalize_counts(lo_counts[c].data(), lo_tbls[c].freq, lo_tbls[c].start);
+    }
+
+    // 5. Encode independent blocks in parallel (4-way interleaved rANS per block!)
+    const uint32_t n_blocks = static_cast<uint32_t>((count + kRansBlockElems - 1u) / kRansBlockElems);
+    struct EncBlock {
+        uint32_t n_elems = 0;
+        uint32_t st[4] = {kRansL, kRansL, kRansL, kRansL};
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<EncBlock> blocks(n_blocks);
+
+    auto enc_one_block = [&](uint32_t bi) {
+        uint64_t b0 = uint64_t(bi) * kRansBlockElems;
+        uint64_t b1 = (std::min)(count, b0 + kRansBlockElems);
+        uint32_t n = static_cast<uint32_t>(b1 - b0);
+        blocks[bi].n_elems = n;
+        const size_t cap = static_cast<size_t>(n) * 3u + 64u;
+        std::vector<uint8_t> scratch(cap);
+        uint8_t* ptr = scratch.data() + cap;
+        uint32_t st[4] = {kRansL, kRansL, kRansL, kRansL};
+
+        for (uint32_t k = n; k > 0u; --k) {
+            uint32_t idx = k - 1u;
+            uint32_t lane = idx & 3u;
+            uint16_t w = src_bf16[b0 + idx];
+            uint8_t hi = static_cast<uint8_t>(w >> 8);
+            uint8_t lo = static_cast<uint8_t>(w & 0xFFu);
+            const RansSymTable& lt = lo_tbls[hi_to_ctx[hi]];
+            // LIFO: encode lo FIRST, then hi, so forward decode reads hi FIRST -> ctx -> lo!
+            rans_put(st[lane], lt.freq[lo], lt.start[lo], ptr);
+            rans_put(st[lane], hi_tbl.freq[hi], hi_tbl.start[hi], ptr);
+        }
+        size_t sz = static_cast<size_t>((scratch.data() + cap) - ptr);
+        for (int l = 0; l < 4; ++l) blocks[bi].st[l] = st[l];
+        blocks[bi].bytes.assign(ptr, ptr + sz);
+    };
+
+    if (n_threads == 1u || n_blocks == 1u) {
+        for (uint32_t bi = 0; bi < n_blocks; ++bi) enc_one_block(bi);
+    } else {
+        std::atomic<uint32_t> next_b{0};
+        std::vector<std::thread> ths;
+        for (uint32_t t = 0; t < (std::min)(n_threads, n_blocks); ++t) {
+            ths.emplace_back([&]() {
+                for (;;) {
+                    uint32_t bi = next_b.fetch_add(1u);
+                    if (bi >= n_blocks) break;
+                    enc_one_block(bi);
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+    }
+
+    // 6. Assemble NXAR container:
+    //    [magic(4)="NXAR", count(u64), n_top(u8), n_blocks(u32), crc32(u32), payload_len(u64)] (29 B)
+    //    [top_hi_syms[n_top], hi_sparse_table, lo_sparse_table[n_top + 1], blocks...]
+    std::vector<uint8_t> body;
+    body.reserve(static_cast<size_t>(count) * 2u);
+    for (uint32_t k = 0; k < n_top; ++k) body.push_back(static_cast<uint8_t>(order[k]));
+    rans_write_sparse_table(body, hi_tbl.freq);
+    for (uint32_t c = 0; c < n_ctx; ++c) rans_write_sparse_table(body, lo_tbls[c].freq);
+    for (uint32_t bi = 0; bi < n_blocks; ++bi) {
+        push_u32_le(body, blocks[bi].n_elems);
+        for (int l = 0; l < 4; ++l) push_u32_le(body, blocks[bi].st[l]);
+        push_u32_le(body, static_cast<uint32_t>(blocks[bi].bytes.size()));
+        body.insert(body.end(), blocks[bi].bytes.begin(), blocks[bi].bytes.end());
+    }
+
+    const uint64_t total_sz = 29u + static_cast<uint64_t>(body.size());
+    if (total_sz >= raw_bytes) return 0; // incompressible -> caller uses RAW_BYPASS!
+    if (total_sz > out_cap) return -2;
+
+    std::memcpy(out_buf, "NXAR", 4);
+    uint64_t off = 4u;
+    std::vector<uint8_t> hdr;
+    hdr.reserve(25u);
+    push_u64_le(hdr, count);
+    hdr.push_back(static_cast<uint8_t>(n_top));
+    push_u32_le(hdr, n_blocks);
+    push_u32_le(hdr, crc32_ieee(body.data(), body.size()));
+    push_u64_le(hdr, static_cast<uint64_t>(body.size()));
+    std::memcpy(out_buf + off, hdr.data(), 25u);
+    std::memcpy(out_buf + 29u, body.data(), body.size());
+    return static_cast<int64_t>(total_sz);
+}
+
+NEXUS_API int32_t nexus_rans_lohi_decode_bf16(
+    const uint8_t* src_buf,
+    uint64_t src_len,
+    uint16_t* out_bf16,
+    uint64_t out_count_cap,
+    uint64_t* out_count
+) {
+    if (!src_buf || !out_bf16 || src_len < 29u) return -1;
+    if (std::memcmp(src_buf, "NXAR", 4) != 0) return -2;
+    uint64_t count = read_u64_le(src_buf + 4u);
+    uint32_t n_top = src_buf[12u];
+    uint32_t n_blocks = read_u32_le(src_buf + 13u);
+    uint32_t crc_exp = read_u32_le(src_buf + 17u);
+    uint64_t body_len = read_u64_le(src_buf + 21u);
+    if (count > out_count_cap || n_top > kRansMaxCtx || 29u + body_len > src_len) return -3;
+    const uint8_t* body = src_buf + 29u;
+    if (crc32_ieee(body, body_len) != crc_exp) return -4;
+
+    uint64_t off = 0u;
+    if (off + n_top > body_len) return -5;
+    uint8_t hi_to_ctx[256];
+    std::memset(hi_to_ctx, static_cast<uint8_t>(n_top), sizeof(hi_to_ctx));
+    for (uint32_t k = 0; k < n_top; ++k) hi_to_ctx[body[off++]] = static_cast<uint8_t>(k);
+
+    RansSymTable hi_tbl;
+    if (!rans_read_sparse_table(body, body_len, off, hi_tbl)) return -6;
+    uint32_t n_ctx = n_top + 1u;
+    std::vector<RansSymTable> lo_tbls(n_ctx);
+    for (uint32_t c = 0; c < n_ctx; ++c) {
+        if (!rans_read_sparse_table(body, body_len, off, lo_tbls[c])) return -7;
+    }
+
+    struct DecJob {
+        uint64_t out_off = 0;
+        uint32_t n_elems = 0;
+        uint32_t st[4] = {};
+        const uint8_t* ptr = nullptr;
+        const uint8_t* end = nullptr;
+    };
+    std::vector<DecJob> jobs(n_blocks);
+    uint64_t cursor = 0u;
+    for (uint32_t bi = 0; bi < n_blocks; ++bi) {
+        if (off + 24u > body_len) return -8;
+        uint32_t n = read_u32_le(body + off); off += 4u;
+        for (int l = 0; l < 4; ++l) { jobs[bi].st[l] = read_u32_le(body + off); off += 4u; }
+        uint32_t bsz = read_u32_le(body + off); off += 4u;
+        if (off + bsz > body_len || cursor + n > count) return -9;
+        jobs[bi].out_off = cursor;
+        jobs[bi].n_elems = n;
+        jobs[bi].ptr = body + off;
+        jobs[bi].end = body + off + bsz;
+        off += bsz;
+        cursor += n;
+    }
+    if (cursor != count) return -10;
+
+    std::atomic<bool> all_ok{true};
+    auto dec_one = [&](uint32_t bi) {
+        const DecJob& jb = jobs[bi];
+        uint32_t st[4] = {jb.st[0], jb.st[1], jb.st[2], jb.st[3]};
+        const uint8_t* ptr = jb.ptr;
+        const uint8_t* end = jb.end;
+        uint16_t* dst = out_bf16 + jb.out_off;
+        bool ok = true;
+        for (uint32_t idx = 0; idx < jb.n_elems; ++idx) {
+            uint32_t lane = idx & 3u;
+            uint8_t hi = rans_get(st[lane], hi_tbl, ptr, end, ok);
+            uint8_t lo = rans_get(st[lane], lo_tbls[hi_to_ctx[hi]], ptr, end, ok);
+            if (!ok) { all_ok.store(false); return; }
+            dst[idx] = static_cast<uint16_t>((uint16_t(hi) << 8) | uint16_t(lo));
+        }
+    };
+
+    const uint32_t hw = (std::max)(1u, (std::min)(6u, static_cast<uint32_t>(std::thread::hardware_concurrency())));
+    if (n_blocks == 1u || hw == 1u) {
+        for (uint32_t bi = 0; bi < n_blocks; ++bi) dec_one(bi);
+    } else {
+        std::atomic<uint32_t> next_b{0};
+        std::vector<std::thread> ths;
+        for (uint32_t t = 0; t < (std::min)(hw, n_blocks); ++t) {
+            ths.emplace_back([&]() {
+                for (;;) {
+                    uint32_t bi = next_b.fetch_add(1u);
+                    if (bi >= n_blocks) break;
+                    dec_one(bi);
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+    }
+    if (!all_ok.load()) return -11;
+    if (out_count) *out_count = count;
     return 0;
 }
 

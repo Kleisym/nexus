@@ -135,6 +135,26 @@ def load_nexus_dll(dll_path: str = _DLL_DEFAULT) -> ctypes.CDLL:
     ]
     lib.nexus_kv_compact_inplace.restype = ctypes.c_int32
 
+    if hasattr(lib, "nexus_zexp_split_bf16"):
+        lib.nexus_zexp_split_bf16.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p
+        ]
+        lib.nexus_zexp_split_bf16.restype = ctypes.c_int32
+        lib.nexus_zexp_merge_bf16.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p
+        ]
+        lib.nexus_zexp_merge_bf16.restype = ctypes.c_int32
+
+    if hasattr(lib, "nexus_rans_lohi_encode_bf16"):
+        lib.nexus_rans_lohi_encode_bf16.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64
+        ]
+        lib.nexus_rans_lohi_encode_bf16.restype = ctypes.c_int64
+        lib.nexus_rans_lohi_decode_bf16.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)
+        ]
+        lib.nexus_rans_lohi_decode_bf16.restype = ctypes.c_int32
+
     lib.nexus_swiglu_exact_f32.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
@@ -425,10 +445,27 @@ def _get_zstd_d() -> zstd.ZstdDecompressor:
 
 
 def zexp_sm_encode(w_bf16_u16: np.ndarray) -> bytes:
-    """Encode BF16 uint16[R, C] into Cold-Tier ZEXP-SM (~10.87 bpw, bit-exact)."""
+    """Encode BF16 uint16[R, C] into Cold-Tier ZEXP-SM (~10.9 bpw, bit-exact, AVX2-accelerated)."""
     arr = np.ascontiguousarray(w_bf16_u16, dtype=np.uint16)
     rows, cols = (arr.shape[0], arr.shape[1]) if arr.ndim == 2 else (1, arr.size)
+    count = int(rows) * int(cols)
     flat = arr.ravel()
+    lib = None
+    try:
+        lib = load_nexus_dll()
+    except Exception:
+        lib = None
+    if lib is not None and hasattr(lib, "nexus_zexp_split_bf16"):
+        exp_buf = np.empty(count, dtype=np.uint8)
+        sm_buf = np.empty(count, dtype=np.uint8)
+        rc = lib.nexus_zexp_split_bf16(flat.ctypes.data, count, exp_buf.ctypes.data, sm_buf.ctypes.data)
+        if rc == 0:
+            z_exp = _get_zstd_c().compress(memoryview(exp_buf))
+            sm_b = sm_buf.tobytes()
+            payload = z_exp + sm_b
+            crc = zlib.crc32(payload) & 0xFFFFFFFF
+            hdr = _ZEXP_HDR.pack(b"ZXSM", int(rows), int(cols), len(z_exp), len(sm_b), crc, 0)
+            return hdr + payload
     exp_b = ((flat >> 7) & 0xFF).astype(np.uint8).tobytes()
     sm_b = (((flat >> 8) & 0x80) | (flat & 0x7F)).astype(np.uint8).tobytes()
     z_exp = _get_zstd_c().compress(exp_b)
@@ -439,7 +476,7 @@ def zexp_sm_encode(w_bf16_u16: np.ndarray) -> bytes:
 
 
 def zexp_sm_decode(blob: bytes | memoryview) -> np.ndarray:
-    """Bit-exact decode ZEXP-SM back into BF16 uint16[R, C]."""
+    """Bit-exact decode ZEXP-SM back into BF16 uint16[R, C] (AVX2-accelerated)."""
     magic, rows, cols, z_len, sm_len, crc_exp, _ = _ZEXP_HDR.unpack_from(blob, 0)
     if magic != b"ZXSM":
         raise ValueError(f"Bad ZEXP-SM magic {magic!r}")
@@ -447,8 +484,62 @@ def zexp_sm_decode(blob: bytes | memoryview) -> np.ndarray:
     payload = blob[off : off + z_len + sm_len]
     if (zlib.crc32(payload) & 0xFFFFFFFF) != crc_exp:
         raise ValueError("ZEXP-SM CRC32 mismatch")
-    exp_raw = _get_zstd_d().decompress(payload[:z_len], max_output_size=rows * cols)
+    count = int(rows) * int(cols)
+    exp_raw = _get_zstd_d().decompress(payload[:z_len], max_output_size=count)
+    sm_slice = payload[z_len : z_len + sm_len]
+    lib = None
+    try:
+        lib = load_nexus_dll()
+    except Exception:
+        lib = None
+    if lib is not None and hasattr(lib, "nexus_zexp_merge_bf16"):
+        e_u8 = np.frombuffer(exp_raw, dtype=np.uint8)
+        s_u8 = np.frombuffer(sm_slice, dtype=np.uint8)
+        out_u16 = np.empty(count, dtype=np.uint16)
+        rc = lib.nexus_zexp_merge_bf16(e_u8.ctypes.data, s_u8.ctypes.data, count, out_u16.ctypes.data)
+        if rc == 0:
+            return out_u16.reshape(rows, cols)
     e = np.frombuffer(exp_raw, dtype=np.uint8).astype(np.uint16)
-    sm = np.frombuffer(payload[z_len : z_len + sm_len], dtype=np.uint8).astype(np.uint16)
+    sm = np.frombuffer(sm_slice, dtype=np.uint8).astype(np.uint16)
     u16 = ((sm & 0x80) << 8) | (e << 7) | (sm & 0x7F)
     return u16.reshape(rows, cols)
+
+
+def rans_lohi_encode(w_bf16_u16: np.ndarray) -> bytes | None:
+    """Multi-threaded C++20 4-way interleaved conditional rANS(lo|hi) encoder ("NXAR").
+
+    Returns compressed bytes on success, or None if incompressible (caller should RAW_BYPASS)
+    or if native DLL is unavailable. Guarantees memcmp == 0 across all 65,536 BF16 patterns!
+    """
+    lib = load_nexus_dll()
+    if not hasattr(lib, "nexus_rans_lohi_encode_bf16"):
+        return None
+    arr = np.ascontiguousarray(w_bf16_u16, dtype=np.uint16)
+    count = int(arr.size)
+    if count == 0:
+        return None
+    out_cap = int(count * 2 + 65536)
+    out_buf = np.empty(out_cap, dtype=np.uint8)
+    n_bytes = int(lib.nexus_rans_lohi_encode_bf16(arr.ctypes.data, count, out_buf.ctypes.data, out_cap))
+    if n_bytes == 0:
+        return None  # incompressible
+    if n_bytes < 0:
+        raise RuntimeError(f"nexus_rans_lohi_encode_bf16 failed rc={n_bytes}")
+    return out_buf[:n_bytes].tobytes()
+
+
+def rans_lohi_decode(blob: bytes | memoryview, rows: int, cols: int) -> np.ndarray:
+    """Bit-exact decode NXAR conditional rANS(lo|hi) back into BF16 uint16[R, C]."""
+    lib = load_nexus_dll()
+    if not hasattr(lib, "nexus_rans_lohi_decode_bf16"):
+        raise RuntimeError("Native DLL lacks nexus_rans_lohi_decode_bf16; rebuild koliti_nexus.dll")
+    b_arr = np.frombuffer(blob, dtype=np.uint8)
+    count = int(rows) * int(cols)
+    out_u16 = np.empty(count, dtype=np.uint16)
+    got_cnt = ctypes.c_uint64(0)
+    rc = int(lib.nexus_rans_lohi_decode_bf16(
+        b_arr.ctypes.data, int(b_arr.size), out_u16.ctypes.data, count, ctypes.byref(got_cnt)
+    ))
+    if rc != 0 or int(got_cnt.value) != count:
+        raise RuntimeError(f"nexus_rans_lohi_decode_bf16 failed rc={rc} got={got_cnt.value} expected={count}")
+    return out_u16.reshape(rows, cols)

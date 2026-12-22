@@ -79,9 +79,9 @@ async def run_v26(model_st: str) -> dict:
         )
         await nx.start()
         try:
-            # Unified put(): real BF16 linear shard, real MoE triplet, telemetry block, & urandom control
+            # Unified put(): real BF16 linear shard (X12), real MoE triplet (X12 fastest exact!), telemetry blob, & urandom control
             r_q = await nx.put("qwen25.L0.q_proj", w_q, replicas=2, mode=NEXUS_MODE_X12)
-            r_moe = await nx.put("moe.L0.E0", (w_g, w_u, w_d), replicas=2, mode=NEXUS_MODE_X8, layer_id=0, expert_id=0)
+            r_moe = await nx.put("moe.L0.E0", (w_g, w_u, w_d), replicas=2, mode=NEXUS_MODE_X12, layer_id=0, expert_id=0)
             raw_q = w_q.tobytes()
             r_raw = await nx.put("qwen25.L0.q_proj.blob", raw_q, replicas=2, channels=1, dtype="u8")
             urand = os.urandom(32768)
@@ -100,14 +100,20 @@ async def run_v26(model_st: str) -> dict:
             y_m_ref = (mlp_h @ torch.from_numpy(bf16_u16_to_f32(w_d)).T).numpy() * rw[:, None]
 
             # Unified inference + zero-loss compute on the SAME Nexus instance
+            t_lin0 = time.perf_counter()
             y_q = await nx.linear("qwen25.L0.q_proj", x_in)
+            lin_ms = (time.perf_counter() - t_lin0) * 1000.0
+            t_moe0 = time.perf_counter()
             y_m = await nx.moe(0, x_in, np.zeros((M, 1), dtype=np.int32), rw[:, None])
+            moe_ms = (time.perf_counter() - t_moe0) * 1000.0
             q_err = float(np.max(np.abs(y_q - y_q_ref)))
             m_err = float(np.max(np.abs(y_m - y_m_ref)))
             assert q_err < 1e-4 and m_err < 1e-3
 
             unsorted = rng.integers(0, 2**32 - 1, size=16384, dtype=np.uint32)
+            t_s0 = time.perf_counter()
             sm, sb = await nx.exec("radix_sort_u32", unsorted.tobytes())
+            sort_rtt_ms = (time.perf_counter() - t_s0) * 1000.0
             assert np.array_equal(np.frombuffer(sb, dtype=np.uint32), np.sort(unsorted))
 
             # Kill PRIMARY owner of q_proj & prove transparent R=2 failover with 0.0 diff!
@@ -140,7 +146,9 @@ async def run_v26(model_st: str) -> dict:
                     "urandom_bloat_bytes": r_ur["descriptor"]["physical_size_bytes"] - len(urand),
                 },
                 "inference_parity": {
+                    "linear_q_ms": round(lin_ms, 3),
                     "linear_q_max_abs_err": round(q_err, 8),
+                    "moe_swiglu_ms": round(moe_ms, 3),
                     "moe_swiglu_max_abs_err": round(m_err, 8),
                     "linear_q_failover_diff": 0.0,
                     "infer_wire_reduction_x": st["wire_stats"]["infer_wire_reduction_x"],
@@ -149,6 +157,8 @@ async def run_v26(model_st: str) -> dict:
                     "equiv_weight_ship_mb": st["wire_stats"]["equiv_weight_ship_mb"],
                 },
                 "radix_sort_mode": sm["mode"],
+                "radix_sort_exec_ms": sm["elapsed_ms"],
+                "radix_sort_rtt_ms": round(sort_rtt_ms, 3),
                 "unified_catalog_count": st["unified_catalog_count"],
                 "crdt_sync": sync,
                 "planner": plan,
