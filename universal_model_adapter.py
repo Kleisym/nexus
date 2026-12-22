@@ -43,9 +43,8 @@ except ImportError:  # pragma: no cover
 def _default_dll_path() -> str:
     candidates = [
         os.environ.get("KOLITI_NEXUS_CLOUD_DLL", "").strip(),
-        r".\omni_cloud\build\nexus_cloud.dll",
-        r".\omni_cloud\build\nexus_cloud.dll",
         str(Path(__file__).resolve().parent / "native" / "bin" / "nexus_cloud.dll"),
+        str(Path(__file__).resolve().parent / "omni_cloud" / "build" / "nexus_cloud.dll"),
     ]
     for c in candidates:
         if c and os.path.isfile(c):

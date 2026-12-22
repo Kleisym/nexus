@@ -17,7 +17,9 @@ NEXUS_MODE_X6 = 6
 NEXUS_MODE_X8 = 8
 NEXUS_MODE_X12 = 12
 
-_DLL_DEFAULT = r".\native\bin\koliti_nexus.dll"
+_DLL_DEFAULT = str(
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "native", "bin", "koliti_nexus.dll")
+)
 _LIB: Optional[ctypes.CDLL] = None
 
 

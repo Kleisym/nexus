@@ -13,9 +13,9 @@ import struct
 import sys
 import time
 
-MODEL_ST = r"./models/inkling-2-mini\model-00001-of-00001.safetensors"
-SSD_DIR = r"./cache/inkling2_ssd"
-VAULT_PATH = r"./cache/inkling2_vault.nxv"
+MODEL_ST = os.environ.get("NEXUS_INKLING_MODEL_ST", "./models/inkling-2-mini/model-00001-of-00001.safetensors")
+SSD_DIR = os.environ.get("NEXUS_INKLING_SSD_DIR", "./cache/inkling2_ssd")
+VAULT_PATH = os.environ.get("NEXUS_INKLING_VAULT_PATH", "./cache/inkling2_vault.nxv")
 VAULT_TMP = VAULT_PATH + ".tmp"
 
 NV_W13, NV_S13, NV_W2, NV_S2 = 2654208, 331776, 1327104, 165888

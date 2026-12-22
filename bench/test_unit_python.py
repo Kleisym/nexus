@@ -4,7 +4,8 @@ from __future__ import annotations
 import sys
 import numpy as np
 
-sys.path.insert(0, r".")
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from koliti_nexus.cloud.protocol import (
     NXC1_HDR,

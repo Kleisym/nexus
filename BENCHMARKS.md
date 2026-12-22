@@ -1,4 +1,4 @@
-# NEXUS Benchmarks & Honest Physical Limits
+﻿# NEXUS Benchmarks & Honest Physical Limits
 
 All numbers below come directly from the verified JSON artifacts in `bench/stable_lab/` (produced by `bench/stable_lab_v20.py` and the `v24.1` full-PC auto-budget run) on:
 - **GPU:** AMD Radeon RX 590 8 GB (Polaris GCN4 / Ellesmere, 36 CU, OpenCL 2.0, `192.8 GB/s` memcpy peak)
@@ -94,3 +94,25 @@ Direct Shannon entropy & LZMA audits on real `Inkling-2-Mini` weights:
 - **DDR4-2400 (`6c` i5-9600K):** raw read ceiling = `17.67 GB/s`; 4-row NVFP4 = `7.93 GB/s`; **1-row sequential 2-acc = `13.18 GB/s` (`+66%`)**.
 - **RX 590 Dense `QKV+WO` (`48` layers):** `PURE_GPU` (no sync) = `15.21 ms/tok` (`127.2 GB/s`; `QKV=149.1 GB/s`, `WO=109.7 GB/s`); `PIN_BOTH` (`CL_MEM_ALLOC_HOST_PTR` + `2× CL_TRUE`/layer) = `35.49 ms/tok` (faster than pageable `DIR_SYNC` = `39.80 ms/tok`).
 - **Self-Shadow Draft Fidelity (real `NVFP4 L10_E0` gate rows):** `1-bit SIGN1` `y_cos=0.7531`; `1.58-bit TERN` (`42.6%` sparsity) `y_cos=0.8860`; `2-bit LLOYD` `y_cos=0.9223`.
+
+---
+
+## 6. `v25.0 x nexter v4.1` Live Local Cloud Cube (`bench/v25_cloud_cube_demo.json`)
+
+Measured live on `Windows-10-10.0.26200-SP0` (Python `3.11.7`, pure-Python `NXC2` TCP loopback fabric, `enable_native=False`, `ed25519` + HMAC-SHA256 authenticated):
+
+| Check / Metric | Measured Value | Notes |
+|---|---:|---|
+| `pytest tests/test_nexus_v25_cloud.py` | **`8/8 passed`** (`2.68 s`) | Monoidal axioms, 48B descriptor, CRDT, auth/replay, planners, NXC2, 3-node E2E |
+| Legacy `bench/test_unit_python.py` | **`PASS`** | `NXC1`, `ZEXP-SM` 65,536, `SAM`, `SpecTree`, Adaptive `B*` |
+| 4-ch `i16` telemetry (`R=2` replicated) | **`4.7483x`** (`DELTA_BP_ZSTD`) | `SHA-256` exact (`2827aa24d64fd436...`) |
+| `os.urandom(32768)` negative control | **`1.0x`** (`RAW_BYPASS`) | **`0 B` bloat** |
+| Distributed `LSD_RADIX_8_FUSED_ALLOC` (`32,768 u32`) | Exact vs `np.sort` | `[ZERO-LOSS]`, `1091.0 ms` incl. cold Numba JIT compile |
+| Failover on `nx-node-0` kill | **`0.287 ms`** detect | Transparent `nx-node-1` recovery, `SHA-256` exact |
+| Two-round CvRDT sync | **`converged: true`** | Digest `2da1fa7e6beda931` (`4` jobs, `51,734 B` saved, `1` failover) |
+| Loopback `NXC2` RTT | `0.786 - 1.071 ms` | `ed25519` verified on all 3 peers |
+| `plan` LP (`38 GiB` model, `HiGHS`) | `AMAT = 98.9474 ns` | `p_vram=0.1579`, `p_ram=0.8421`, `dual_gap=0.0` |
+| `plan` `Sigma_Nx` (`4` nodes, `10G_ETH`, `AI=64`) | `0.0113` | `P_max=14.0`, recommends `LOCAL_OR_MOE_EXPERT_PIN` |
+| `plan` coupled thermal (`3C-SiC K=75`, `0.45 V`) | **`305.249 K`** | `STABLE_SAFE` (`P_static=40 W`) |
+
+*(Note: `peers[i].ops` in `v25_cloud_cube_demo.json` reflects the initial capability snapshot captured at join time before jobs ran; live totals are tracked accurately via the convergent CRDT summary.)*

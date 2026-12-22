@@ -1,0 +1,221 @@
+{
+  "telemetry_block": {
+    "ratio_x": 4.7483,
+    "codec": "DELTA_BP_ZSTD",
+    "replicas": [
+      "nx-node-0",
+      "nx-node-1"
+    ],
+    "sha256_exact": true,
+    "get_sha256": "2827aa24d64fd436"
+  },
+  "urandom_negative_control": {
+    "codec": "RAW_BYPASS",
+    "ratio_x": 1.0,
+    "bloat_bytes": 0
+  },
+  "distributed_sort": {
+    "elapsed_ms": 1090.9938,
+    "epistemic_tag": "[ZERO-LOSS]",
+    "job_type": "radix_sort_u32",
+    "mode": "LSD_RADIX_8_FUSED_ALLOC",
+    "n": 32768,
+    "node_id": "nx-node-0",
+    "out_sha256": "06a4e804e76c6ed231a05956974d3ce23d493eb80776f95e8fbf24454ec5e9c1"
+  },
+  "failover_after_node_kill_exact": true,
+  "crdt_sync": {
+    "converged": true,
+    "digest": "2da1fa7e6beda931",
+    "peers": {
+      "nx-node-1": "2da1fa7e6beda931",
+      "nx-node-2": "2da1fa7e6beda931"
+    },
+    "summary": {
+      "node_id": "cube-coord",
+      "digest": "2da1fa7e6beda931",
+      "jobs_completed": 4,
+      "bytes_saved": 51734,
+      "failovers": 1,
+      "nodes": 3,
+      "blocks": 2
+    }
+  },
+  "cube_snapshot": {
+    "cloud_name": "NEXUS x nexter v4.1 Local Cloud Cube",
+    "protocol": "NXC2",
+    "uptime_s": 2.65,
+    "alive_nodes": 2,
+    "total_nodes": 3,
+    "pooled_nexter_unit": {
+      "label": "nx-node-1+nx-node-2",
+      "c_fp_tflops": 3.2,
+      "c_int_tops": 0.64,
+      "b_rw_gb_s": 57.1,
+      "m_cap_gib": 0.75,
+      "effective_cap_gib": 0.75,
+      "l_lat_ns": 80.0,
+      "e_op_pj": 39.0625,
+      "h_rep_bpb": 8.0,
+      "tau_sync_ns": 50000.0,
+      "power_w": 150.0,
+      "nx_per_joule": 25600000000.000004,
+      "orders_to_landauer_300k": 10.1337,
+      "orders_to_ml": 23.3726,
+      "tags": {
+        "cpu_cores": "MEASURED",
+        "ram": "MEASURED",
+        "ram_slice": "TRACKED_ENFORCED",
+        "disk": "MEASURED",
+        "disk_slice": "TRACKED_ENFORCED",
+        "vram": "UNAVAILABLE",
+        "compute_tflops": "ESTIMATED",
+        "platform": "Windows-10-10.0.26200-SP0"
+      }
+    },
+    "wire_stats": {
+      "wire_tx_kb": 233.92,
+      "wire_rx_kb": 208.14,
+      "wire_total_kb": 442.06,
+      "equiv_weight_ship_mb": 0.0,
+      "wire_reduction_x": 0.0,
+      "failover_events": [
+        {
+          "op": "OP_BLOCK_GET",
+          "block_id": "demo-telemetry-4ch",
+          "failed_node": "nx-node-0",
+          "detect_ms": 0.287,
+          "fallback": "nx-node-1"
+        }
+      ],
+      "alive_peers": 2,
+      "total_peers": 3,
+      "crdt": {
+        "node_id": "cube-coord",
+        "digest": "2da1fa7e6beda931",
+        "jobs_completed": 4,
+        "bytes_saved": 51734,
+        "failovers": 1,
+        "nodes": 3,
+        "blocks": 2
+      }
+    },
+    "crdt": {
+      "node_id": "cube-coord",
+      "digest": "2da1fa7e6beda931",
+      "jobs_completed": 4,
+      "bytes_saved": 51734,
+      "failovers": 1,
+      "nodes": 3,
+      "blocks": 2
+    },
+    "blocks_tracked": 2,
+    "planner": {
+      "lp_38gib_model": {
+        "p_vram": 0.157895,
+        "p_ram": 0.842105,
+        "p_nvme": 0.0,
+        "amat_ns_val": 98.9474,
+        "energy_j_per_gb": 0.052895,
+        "dual_gap": 0.0,
+        "kkt_lambda_vram_left": 0.0,
+        "kkt_lambda_vram_right": 0.0,
+        "is_degenerate_kink": false,
+        "solver": "scipy-highs"
+      },
+      "sigma_nx_10g": {
+        "nodes": 2,
+        "link": "10G_ETH",
+        "ai_flop_per_byte": 64.0,
+        "compression_ratio": 1.33,
+        "sigma_nx": 0.0062,
+        "p_max_usl": 14.0,
+        "ai_r_product": 85.12,
+        "ai_r_barrier_unity": 26785.714,
+        "mode_recommendation": "LOCAL_OR_MOE_EXPERT_PIN"
+      },
+      "thermal_sic_k75": {
+        "regime": "sic_nf20nm_K75",
+        "r_th_k_per_w": 0.11111,
+        "p_static_w": 40.0,
+        "v_dd_v": 0.45,
+        "t_junction_k": 305.249,
+        "converged": true,
+        "status": "STABLE_SAFE"
+      }
+    },
+    "canonical_links": {
+      "1G_LAN": {
+        "name": "1G_LAN",
+        "bw_gb_s": 0.115,
+        "lat_us": 50.0,
+        "energy_j_per_gb": 0.5
+      },
+      "10G_ETH": {
+        "name": "10G_ETH",
+        "bw_gb_s": 1.12,
+        "lat_us": 12.0,
+        "energy_j_per_gb": 0.2
+      },
+      "40G_USB4": {
+        "name": "40G_USB4",
+        "bw_gb_s": 3.6,
+        "lat_us": 5.5,
+        "energy_j_per_gb": 0.12
+      },
+      "100G_RDMA": {
+        "name": "100G_RDMA",
+        "bw_gb_s": 11.5,
+        "lat_us": 2.0,
+        "energy_j_per_gb": 0.08
+      },
+      "400G_OPT": {
+        "name": "400G_OPT",
+        "bw_gb_s": 46.0,
+        "lat_us": 1.0,
+        "energy_j_per_gb": 0.04
+      }
+    },
+    "peers": [
+      {
+        "node_id": "nx-node-0",
+        "host": "127.0.0.1",
+        "port": 4807,
+        "alive": false,
+        "authenticated": true,
+        "auth_scheme": "ed25519",
+        "rtt_ms": 0.786,
+        "inflight": 0,
+        "ops": 0,
+        "native_dll": false,
+        "nx_cap_gib": 0.375
+      },
+      {
+        "node_id": "nx-node-1",
+        "host": "127.0.0.1",
+        "port": 4825,
+        "alive": true,
+        "authenticated": true,
+        "auth_scheme": "ed25519",
+        "rtt_ms": 1.071,
+        "inflight": 0,
+        "ops": 0,
+        "native_dll": false,
+        "nx_cap_gib": 0.375
+      },
+      {
+        "node_id": "nx-node-2",
+        "host": "127.0.0.1",
+        "port": 4828,
+        "alive": true,
+        "authenticated": true,
+        "auth_scheme": "ed25519",
+        "rtt_ms": 0.789,
+        "inflight": 0,
+        "ops": 0,
+        "native_dll": false,
+        "nx_cap_gib": 0.375
+      }
+    ]
+  }
+}

@@ -1,38 +1,42 @@
-"""NXC1: Zero-Copy 64-Byte Cache-Line Aligned Multiplexed Binary Wire Protocol.
+"""NXC2: Zero-Copy 64-Byte Cache-Line Aligned Multiplexed Binary Wire Protocol.
 
-Replaces HTTP/1.1 framing + JSON/base64 with raw full-duplex multiplexed TCP frames:
+Backward-compatible evolution of NXC1 (v1) adding NXC2 (v2) opcodes & flags for
+unified Nexter Local Cloud execution:
   - 64-byte aligned header (<4sBBHQIIQIIIIIfQ)
-  - Full-duplex out-of-order request multiplexing via u64 req_id
-  - BF16 wire activations (2 B/elem) + optional FP32 deterministic partial reduction
-  - OP_MOE_BATCH: batch-coalesced token routing with worker-side local expert reduction
-  - OP_SHARD_STATUS: explicit worker cache eviction/residency deltas (zero silent 404s)
-  - OP_PREFETCH_HINT: non-blocking layer-ahead Tier-3 NVMe -> Tier-1 RAM prefetching
+  - Full-duplex out-of-order multiplexing via u64 req_id
+  - OP_NEXTER_CAPS    (0x10): advertise NexterVector, NodeIdentity pubkey, & runtime caps
+  - OP_NEXTER_JOB     (0x11): execute zero-loss NexterV4Runtime jobs (archive/spmv/ntt/sort/bitmap/ef/landau)
+  - OP_CRDT_SYNC      (0x12): commutative/associative/idempotent CvRDT state gossip merge
+  - OP_AUTH_CHALLENGE (0x13): nonce + Ed25519/HMAC-SHA256 anti-replay handshake
+  - OP_BLOCK_PUT      (0x14): store content-addressed block with 48B NexterBlockDescriptor
+  - OP_BLOCK_GET      (0x15): fetch content-addressed block (raw or compressed + descriptor)
+  - OP_HEARTBEAT      (0x16): lightweight liveness & live queue-depth telemetry (for Po2C)
+  - Legacy NXC1 BF16/MoE opcodes (0x01..0x08) remain 100% compatible!
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 import struct
 import zlib
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
 NXC1_REQ_MAGIC = b"NXC1"
 NXC1_RSP_MAGIC = b"NXR1"
+NXC2_REQ_MAGIC = b"NXC2"
+NXC2_RSP_MAGIC = b"NXR2"
 NXC1_VERSION = 1
+NXC2_VERSION = 2
 
-# Exact 64-byte cache-line aligned struct:
-# magic(4s), ver(B), op(B), flags(H), req_id(Q),
-# layer_id(I), shard_hash_lo(I), shard_id_or_tag(Q),
-# M(I), hidden_dim(I), aux_dim(I), payload_len(I),
-# payload_crc32(I), metric_f32(f), aux_u64(Q)
-# Total: 4+1+1+2+8 + 4+4+8 + 4+4+4+4 + 4+4+8 = 64 bytes!
+# Exact 64-byte cache-line aligned struct
 NXC1_HDR = struct.Struct("<4sBBHQIIQIIIIIfQ")
-assert NXC1_HDR.size == 64, f"Expected 64-byte NXC1 header, got {NXC1_HDR.size}"
+assert NXC1_HDR.size == 64, f"Expected 64-byte NXC header, got {NXC1_HDR.size}"
 
-# Opcodes
+# Legacy NXC1 opcodes (100% backward compatible)
 OP_PING = 0x01
 OP_LINEAR_BF16 = 0x02
 OP_MOE_BATCH = 0x03
@@ -41,6 +45,15 @@ OP_SHARD_PUT = 0x05
 OP_SHARD_STATUS = 0x06
 OP_PREFETCH_HINT = 0x07
 OP_SHARD_PULL = 0x08
+
+# NXC2 Unified Nexter Local Cloud opcodes
+OP_NEXTER_CAPS = 0x10
+OP_NEXTER_JOB = 0x11
+OP_CRDT_SYNC = 0x12
+OP_AUTH_CHALLENGE = 0x13
+OP_BLOCK_PUT = 0x14
+OP_BLOCK_GET = 0x15
+OP_HEARTBEAT = 0x16
 
 # Flags
 FLAG_BF16_X = 1 << 0
@@ -51,6 +64,8 @@ FLAG_PREFETCH_TRAILER = 1 << 4
 FLAG_XPLANE_SHARD = 1 << 5
 FLAG_REDUCE_LOCAL = 1 << 6
 FLAG_ERR = 1 << 7
+FLAG_SIGNED = 1 << 8
+FLAG_NEXTER_JSON = 1 << 9
 
 # Error codes returned in aux_dim when FLAG_ERR is set
 ERR_OK = 0
@@ -58,10 +73,16 @@ ERR_SHARD_NOT_FOUND = 1
 ERR_SHARD_EVICTED = 2
 ERR_BAD_PAYLOAD = 3
 ERR_INTERNAL = 4
+ERR_AUTH_FAILED = 5
+ERR_REPLAY_DETECTED = 6
+ERR_BLOCK_NOT_FOUND = 7
 
 # Route entry in OP_MOE_BATCH: local_tok_slot(u16), local_expert_idx(u16), router_weight(f32) = 8 bytes
 MOE_ROUTE_STRUCT = struct.Struct("<HHf")
 assert MOE_ROUTE_STRUCT.size == 8
+
+# Safety cap preventing OOM DoS from corrupted/malicious payload_len headers (256 MiB)
+MAX_FRAME_PAYLOAD_BYTES = 256 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -119,7 +140,6 @@ def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
     """Round-to-nearest-even FP32 -> BF16 uint16 (matches IEEE-754 / PyTorch bfloat16)."""
     a = np.ascontiguousarray(arr, dtype=np.float32)
     u32 = a.view(np.uint32)
-    # Round-to-nearest-even: add 0x7FFF + LSB of upper 16 bits, preserve NaN
     is_nan = (u32 & 0x7FFFFFFF) > 0x7F800000
     lsb = (u32 >> 16) & 1
     rounded = u32 + np.uint32(0x7FFF) + lsb
@@ -135,6 +155,24 @@ def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
     return u32.view(np.float32)
 
 
+def pack_signed_envelope(meta: dict[str, Any], raw_body: bytes = b"") -> bytes:
+    """Pack a length-prefixed JSON metadata envelope + optional raw binary body."""
+    meta_b = json.dumps(meta, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return struct.pack("<II", len(meta_b), len(raw_body)) + meta_b + raw_body
+
+
+def unpack_signed_envelope(payload: bytes | memoryview) -> tuple[dict[str, Any], bytes]:
+    """Unpack envelope produced by pack_signed_envelope."""
+    if len(payload) < 8:
+        raise ValueError("Envelope payload too short (< 8 bytes)")
+    meta_len, body_len = struct.unpack_from("<II", payload, 0)
+    if 8 + meta_len + body_len > len(payload):
+        raise ValueError("Truncated envelope payload")
+    meta_bytes = bytes(payload[8 : 8 + meta_len])
+    raw_body = bytes(payload[8 + meta_len : 8 + meta_len + body_len])
+    return json.loads(meta_bytes.decode("utf-8")), raw_body
+
+
 def pack_moe_batch_payload(
     token_ids: np.ndarray,
     routes_tok_slot: np.ndarray,
@@ -142,14 +180,7 @@ def pack_moe_batch_payload(
     routes_weight: np.ndarray,
     x_bf16_u16: np.ndarray,
 ) -> bytes:
-    """Pack cache-line aligned OP_MOE_BATCH wire body.
-
-    Layout:
-      [0 .. tok_bytes)         : token_ids[M_w] (uint16, padded to 8B)
-      [tok_bytes .. meta_end)  : routes[R_w] (<HHf = 8B each)
-      [meta_end .. x_off)      : 0..63B zero pad so X_unique starts on 64B boundary
-      [x_off .. end)           : X_unique[M_w, H] (uint16 BF16)
-    """
+    """Pack cache-line aligned OP_MOE_BATCH wire body."""
     tids = np.ascontiguousarray(token_ids, dtype=np.uint16).ravel()
     m_w = int(tids.size)
     tok_raw = tids.tobytes()
@@ -224,14 +255,16 @@ def make_frame(
     metric_f32: float = 0.0,
     aux_u64: int = 0,
     compute_crc: bool = False,
+    version: int | None = None,
 ) -> tuple[bytes, bytes | memoryview]:
+    ver = version if version is not None else (NXC2_VERSION if magic in (NXC2_REQ_MAGIC, NXC2_RSP_MAGIC) else NXC1_VERSION)
     crc = 0
     if compute_crc and len(payload) > 0:
         crc = zlib.crc32(payload) & 0xFFFFFFFF
         flags |= FLAG_CRC32_VALID
     hdr = Nxc1Header(
         magic=magic,
-        ver=NXC1_VERSION,
+        ver=ver,
         op=op,
         flags=flags,
         req_id=req_id,
@@ -250,16 +283,20 @@ def make_frame(
 
 
 async def read_frame(reader: asyncio.StreamReader) -> tuple[Nxc1Header, bytes]:
-    """Read one exact NXC1/NXR1 frame from an asyncio StreamReader."""
+    """Read one exact NXC1/NXR1/NXC2/NXR2 frame from an asyncio StreamReader."""
     raw_hdr = await reader.readexactly(64)
     hdr = Nxc1Header.unpack(raw_hdr)
-    if hdr.magic not in (NXC1_REQ_MAGIC, NXC1_RSP_MAGIC) or hdr.ver != NXC1_VERSION:
-        raise ValueError(f"Invalid NXC1 header magic={hdr.magic!r} ver={hdr.ver}")
+    valid_v1 = hdr.magic in (NXC1_REQ_MAGIC, NXC1_RSP_MAGIC) and hdr.ver == NXC1_VERSION
+    valid_v2 = hdr.magic in (NXC2_REQ_MAGIC, NXC2_RSP_MAGIC) and hdr.ver == NXC2_VERSION
+    if not (valid_v1 or valid_v2):
+        raise ValueError(f"Invalid NXC header magic={hdr.magic!r} ver={hdr.ver}")
+    if hdr.payload_len > MAX_FRAME_PAYLOAD_BYTES:
+        raise ValueError(f"NXC payload_len {hdr.payload_len} exceeds limit {MAX_FRAME_PAYLOAD_BYTES}")
     payload = await reader.readexactly(hdr.payload_len) if hdr.payload_len > 0 else b""
     if (hdr.flags & FLAG_CRC32_VALID) and hdr.payload_len > 0:
         got = zlib.crc32(payload) & 0xFFFFFFFF
         if got != hdr.payload_crc32:
-            raise ValueError(f"NXC1 CRC32 mismatch req_id={hdr.req_id}: {got:#x} != {hdr.payload_crc32:#x}")
+            raise ValueError(f"NXC CRC32 mismatch req_id={hdr.req_id}: {got:#x} != {hdr.payload_crc32:#x}")
     return hdr, payload
 
 

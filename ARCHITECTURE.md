@@ -1,80 +1,61 @@
-# NEXUS Architecture (`v24.1 Singularity-Omega`)
+# NEXUS Architecture (`v25.0 x nexter v4.1`)
 
-NEXUS eliminates unnecessary quantization and external draft models by combining **bit-exact structural codecs**, **zero-SDK heterogeneous compute kernels**, **low-overhead multi-tier memory management**, and **exact-verified speculative execution**.
+NEXUS eliminates unnecessary quantization and ad-hoc cluster glue by uniting **bit-exact structural codecs**, **zero-SDK heterogeneous compute kernels**, the formal **`nexter v4.1` resource unit (`NexterCat_4`)**, and the **`NXC2` Local Cloud Cube**.
 
 ```mermaid
-flowchart LR
-    U["Model Request / Token Stream"] --> S["Lossless Control Plane<br/>(3-Tier SAM + Self-Draft + T^beta Gate)"]
-    S --> D["Dense & LM-Head Slab<br/>(Bit-Exact BF16-X12 / ZEXP12, VRAM)"]
-    S --> M["Heterogeneous MoE / Linear Fabric"]
-    M --> G["Tier 0: GPU VRAM<br/>(OpenCL 2.0 T-ColMajor / W_blk)"]
-    M --> C["Tier 1: Host DDR4<br/>(InkSpinPool + 1-Row 2-Acc AVX2)"]
-    M --> N["Tier 2: SHM / TCP Peers"]
-    M --> V["Tier 3: SSD Vault<br/>(QD=8 OVERLAPPED NCQ + Buffer Recycle)"]
+flowchart TD
+    U["Client Request / CLI / Dashboard"] --> P["Control Plane & Physics Planner<br/>(HiGHS LP + KKT / Sigma_Nx / Thermal brentq / T^beta Gate)"]
+    P --> S["Auth & State Layer<br/>(Ed25519 + HMAC-SHA256 + ReplayGuard + CvRDT Gossip)"]
+    S --> C["NXC2 Coordinator<br/>(Po2C Queue-Aware Scheduler + R=2 Failover + NexterVector Pool)"]
+    C --> W0["NXC2 Worker Node 0<br/>(NexterV4Runtime + 48B Block Vault + Optional C++20/OpenCL)"]
+    C --> W1["NXC2 Worker Node 1<br/>(NexterV4Runtime + 48B Block Vault + Optional C++20/OpenCL)"]
+    C --> W2["NXC2 Worker Node N<br/>(NexterV4Runtime + 48B Block Vault + Optional C++20/OpenCL)"]
 ```
 
 ---
 
-## 1. Bit-Exact Lossless Codecs (`KL == 0`, 0 Bit Flips)
+## 1. `nexter v4.1` Unified Resource Unit (`nexter/spec.py`)
 
-### `BF16-X12` & `ZEXP12-Contig`
-Every BF16 weight (16 bits: `[1s | 8e | 7m]`) is decomposed bijectively:
-- **Plane A (8 bpw):** `[1s | 4e_lut | 3m_hi]`, mapping the top-15 exponents to a per-matrix palette (sentinel `15` represents exact `+0.0f`).
-- **Plane B (4 bpw):** Split-nibble `m_lo` packed across 4 weights per `uint16_t` (or `uint2` per 16 weights in Row-Major kernels).
-- **CSR Sparse Escapes:** Any weight whose exponent lies outside the top-15 palette is stored verbatim in `(row_ptr, col, bf16)` CSR arrays and patched inline.
+Every node, slice, or cluster pool is represented as a typed 8-component object in the symmetric monoidal category **`(NexterCat_4, tensor, I)`**:
 
-Across real Qwen2.5-1.5B weights, `BF16-X12` averages **`12.023 bpw`** with **0 bit flips** (`2976.41 MB → 2328.81 MB` VRAM). `ZEXP12-Contig` folds palette decoding directly into contiguous planes to drop LDS LUT loads (`2325.23 MB`).
+```text
+X = (C_fp, C_int, B_rw, M_cap, L_lat, E_op, H_rep, tau_sync)  [+ extensive power_w]
+```
 
-### In-RAM MoE Lossless Codecs (Optional `NEXUS_INK_COMP=1|2`)
-- **`S-NV1` (NVFP4 scales):** Per-matrix top-15 palette + nibble packing + sparse escapes (~5.3% total expert reduction; NVFP4 weight nibbles sit at `3.9686 / 4.000` bits entropy and are kept verbatim).
-- **`exp4-Huff` + `sm4` + `s_1b_esc` (MXFP8):** 10-bit bounded canonical Huffman coding over 4-bit FP8 exponents (`2.589 / 4.000` bits entropy) + 1-bit dual-mode scale encoding (~19.3% reduction).
-- Default `NEXUS_INK_COMP=0` keeps cold-miss paths encode-free so CPU cycles stay on matrix compute.
+- Extensive axes (`C_fp`, `C_int`, `B_rw`, `M_cap`, `power_w`) add across nodes (`B_rw` capped by shared bus axioms).
+- Intensive axes (`E_op`, `H_rep`) combine via extensive lifts so associativity, symmetry, and unit laws hold exactly even for zero-compute memory nodes.
+- Latency axes (`L_lat`, `tau_sync`) combine via the max-semilattice.
+- Every host-probed field carries an explicit provenance tag (`MEASURED`, `TRACKED`, `TRACKED_ENFORCED`, `ESTIMATED`, `UNAVAILABLE`) — unavailable GPU VRAM is never fabricated.
+- Every content-addressed block uses a packed **48-byte `NexterBlockDescriptor`** (`<QIIHBBBBHIIQQ`) governed by `TierPolicy` (bypassing compression below `min_compress_gain` or above `entropy_bypass_q8`).
+- Operator composition accounts for non-independence via the coupling factor `kappa(T1, T2) = R_true / (R1 * R2)` (never double-counting overlapping gains).
 
----
+## 2. `NXC2` Local Cloud Cube Protocol (`cloud/protocol.py`, `worker.py`, `coordinator.py`, `cube.py`)
 
-## 2. OpenCL 2.0 Kernel Architecture (Zero SDK)
+64-byte cache-line aligned binary header (`<4sBBHQIIQIIIIIfQ`), full-duplex out-of-order `u64 req_id` multiplexing, `TCP_NODELAY`, optional CRC32, and a 256 MiB payload safety cap. Backward-compatible with all legacy `NXC1` (`0x01..0x08`) BF16/MoE opcodes.
 
-All three OpenCL engines dynamically load `OpenCL.dll` at runtime and compile kernels with `-cl-mad-enable -cl-no-signed-zeros`, using `mad()` exclusively (zero `fma()` calls in OpenCL literals). Every raw string literal stays strictly `< 16,380 B` for MSVC C2026 compatibility.
+| Opcode | Name | Role |
+|---|---|---|
+| `0x10` | `OP_NEXTER_CAPS` | Advertise `NexterVector`, public key, auth scheme, runtime state |
+| `0x11` | `OP_NEXTER_JOB` | Execute zero-loss `NexterV4Runtime` jobs (`compress`, `radix_sort_u32`, `crt_ntt_convolve`, `spmv_f64`, `bitmap_contains`, `elias_fano_next_geq`, `entropy_probe`, `[PROB-VERIFIED] freivalds_verify`) |
+| `0x12` | `OP_CRDT_SYNC` | Two-round commutative/associative/idempotent CvRDT state merge |
+| `0x13` | `OP_AUTH_CHALLENGE` | Nonce + timestamp anti-replay Ed25519 / HMAC-SHA256 handshake |
+| `0x14` / `0x15` | `OP_BLOCK_PUT` / `GET` | R=2 content-addressed store with `EntropyGate` + `ThrashGuardFSM` + 48B descriptor + SSD persistence |
+| `0x16` | `OP_HEARTBEAT` | Live queue depth (`inflight`) & digest probe for `Po2C` |
 
-### A. `OMNI-CLOUD` (`omni_cloud/src/cloud/nexus_opencl_gpu.cpp`)
-- **Paired Wave64 BF16-IO GEMVs (`M=1, 4, 8, 16`):** Reaches **`194.86 GB/s`** at `M=1` on `[8192×4096]` BF16 weights.
-- **2-Stage `W_blk` Tile-Blocked Decompress + SGEMM (`M ≥ 32`):**
-  1. `nx12_unpack_to_bf16_blk` expands `BF16-X12` into 128B-coalesced `[ns_pad/64, K/8, 8, 64]` micro-tiles.
-  2. `nx12_apply_escapes_to_bf16_blk` patches sparse escapes once into `W_blk`, independent of `M`.
-  3. `nx12_sgemm_32x64_bf16w` / `64x64_bf16w` accumulate in FP32 with zero register spill (`3.30 TF/s` end-to-end incl. unpack at `M=1024`).
-- **Pinned Host Staging (`CL_MEM_ALLOC_HOST_PTR`):** Hardware-mapped SDMA transfers + dual-queue 2-slot VRAM streaming ring.
+- **Failover:** `worker.stop()` closes active client sockets immediately so peers observe EOF/RST and fail over in `< 1 ms` (`0.287 ms` measured live) to replica `R=2` or local NVMe fallback, recording the event in CRDT state.
+- **CRDTs (`nexter/crdt.py`):** `GCounter`, `PNCounter`, `LWWMap` (tie-broken by `(ts_ns, node_id)`), add-wins `ORSet`, and `ClusterStateCRDT`.
+- **Auth (`nexter/security.py`):** Ed25519 asymmetric node signatures (when `cryptography` is installed) + HMAC-SHA256 cluster secret + sliding-window `ReplayGuard`.
 
-### B. `Qwen2.5-1.5B` (`native/nexus_opencl_engine.cpp`)
-- **Hybrid Placement:** `QKV/O/Down` in Row-Major `uint4` (single-launch, zero Split-K reduction); `GateUp/lm_head` in `T-ColMajor` (`pa_t[cols/4][rows]`, coalesced 1 thread/row).
-- **Split-M Conflict-Free LDS:** `x_tile4` tiles with bank-conflict-free strides (`stride=10` for 8L/row `m16`, `stride=18` for 16L/row `m8`), fused `rmsnorm` + `X4`, and 4-token `lm_head` argmax reduction trees (`lv4`/`li4`).
+## 3. Physics-Grounded Planners (`nexter/planner.py`)
 
-### C. `Inkling-2-Mini 26B` (`native/nexus_ink2_ocl_v14.h`)
-- **`T-ColMajor` Pair-LUT NVFP4 & MXFP8 MoE Arenas:** Coalesced reads driven by a single 14,432-byte `GpuMoeDesc` DMA descriptor (`static_assert(sizeof(GpuMoeDesc) == 14432)`), with unique-expert `W2` batching (`k_*_w2_64x4_batch` + `k_moe_w2_reduce`).
-- **Row-Major `uint4/uint2` BF16-X12 Dense + Fused QKV:** `k_ink_qkv_x12_rm_m1` fuses `Q`, `K`, and `V` into one kernel launch (`3 → 1`), paired with `CL_MEM_ALLOC_HOST_PTR` mapped staging buffers (`h_pin_x`, `h_pin_y`).
-- **Zero-Fence GPU-Resident Draft Micro-Kernels:** `k_dr_pre_attn`, `k_dr_kv_conv_append`, `k_dr_gqa_24h`, `k_dr_post_attn_mlp_norm`, `k_dr_router_topk_{vram,hybrid}`, and `k_dr_post_mlp` keep draft state on-device.
+- **`solve_tier_lp`:** `scipy.optimize.linprog(method="highs")` minimizing AMAT across VRAM/RAM/NVMe subject to energy budget, with **two-sided finite-difference KKT shadow-price checks** to detect degenerate kink vertices.
+- **`sigma_nx_phase`:** USL coherence ceiling `P_max = sqrt((1 - alpha) / beta)` + link bandwidth barrier `B_link * AI * r >= C_node` recommending `LOCAL_OR_MOE_EXPERT_PIN`, `ACTIVATION_SHIPPING_OR_PP`, or `TENSOR_PARALLEL`.
+- **`thermal_coupled_guard`:** Self-consistent `brentq` solver for `T_j = T_amb + R_th * (P_dyn(V) + P_leak(V, T_j))` across `air_farfield`, `microchannel_K22`, and `sic_nf20nm_K75` (returning `THERMAL_RUNAWAY` cleanly when no stable equilibrium exists).
+- **`moe_spec_gate`:** `T^beta` roofline gate blocking low-yield speculative drafting under low residency.
 
----
+## 4. Bit-Exact Lossless Codecs & Native Engines (`native/`, `omni_cloud/`)
 
-## 3. CPU AVX2+FMA, Cache & Async I/O Runtime (`v24.1`)
-
-- **`InkSpinPool` (`nexus_ink2_shared.h`):** Hybrid `WaitOnAddress`/`WakeByAddressAll` spin-sleep thread pool (with `condition_variable` fallback).
-  - `DispatchGuard` RAII waits for **all `(n_threads_ - 1)` workers** to retire each generation before releasing `dispatch_busy_`, preventing ghost-worker races on sub-width dispatches (`active < n_threads_`).
-  - All shared atomics (`active_`, `done_`, `sleeping_`, `keep_awake_`, `dispatch_busy_`, `gen_`) are `alignas(64)` separated to prevent cache-line false sharing.
-- **1-Row Sequential 2-Acc DDR4 Streaming (`v22.1`):** Reduces concurrent DRAM streams across 6 cores from `48 → 6` while keeping `xs` (9 KB) and `act` (4.5 KB) L1D-hot, lifting real DRAM-cold NVFP4 throughput from `7.93 GB/s` (4-row) to **`13.18 GB/s`** (`74.6%` of the measured `17.67 GB/s` raw DDR4 ceiling).
-- **Single-Wave 1-Expert-Per-Thread Evaluation (`v22.0`):** Evaluates `nc ≥ 2` cached RAM experts and simultaneously completed SSD experts in one barrier-free `parallel_for` wave (`m1_serial`) with deterministic FP32 reduction.
-- **`NEXUS-BUFFER-RECYCLE` & Byte-Weighted GDSF (`v21.4`–`v24.1`):**
-  - When CPU RAM is full, `acquire_or_recycle_cpu_buf()` evicts the lowest-GDSF unprotected same-type victim among the 32 coldest intrusive-LRU nodes and hands its already-mapped 4.48 / 8.21 MB buffer directly to `ReadFile` (zero `VirtualAlloc`/`VirtualFree`/page-fault churn).
-  - GDSF score: `hits × lmult × size_eff × ratio_q8` (`lmult=3` on shared loop layers `L6..17`, `size_eff=183/100` for NVFP4/MXFP8, `mx_cap = 25%` of CPU budget).
-  - Free-buffer and `prefetch_ready` pools are bounded (`≤ 32` entries each above `1536 MiB`), and post-init `auto_tune_cpu_budget()` preserves `1024 MiB` OS headroom.
-- **Persistent `QD=8` `OVERLAPPED` SSD Vault:** Single 4 KB-aligned container (`NXVLT015`) with manual-reset thread-local events, `BELOW_NORMAL` priority-queue prefetch threads with inflight dedup, and optional `FILE_FLAG_NO_BUFFERING` (`NEXUS_INK_NOBUF=1`).
-- **Fused 6-Core Router + Lookahead (`v23.0`):** Computes current-layer routing and next-layer lookahead probe scores in a single `parallel_for(6)` wake, reading `hs_mlp` once.
-- **DXGI+PDH Anti-GTT VRAM Auto-Clamp (`v24.1`):** Queries `IDXGIAdapter3::QueryVideoMemoryInfo` + `\\GPU Adapter Memory(*)\\Dedicated Usage` and reserves `+768 MB` desktop/driver margin on top of dense, LM-Head, and draft buffers so RX 590 never spills `lm_head_x12` into PCIe GTT (`head_ms` stays `~67 ms` across 13 tokens instead of `4,456 ms`).
-
----
-
-## 4. Exact-Verified Speculative Control (`T^beta` Roofline)
-
-Every speculative token is verified by the exact full target model (`KL == 0`, `diffs == 0`). On MoE models, verifying `T` tokens simultaneously reads the **union** of experts routed by all `T` tokens, which scales roughly as `T^beta` (`beta ≈ 0.5–0.8`).
-
-- **Low-Residency I/O-Bound (`total_resident < 512`):** `T > 1` only beats `T = 1` when `T^beta / E[emit] < 1`. Wildcard/`tier ≥ 2` SAM matches (`0–5.6%` acc) and low-accuracy self-drafting (`37–51%` acc) are gated out to avoid `1.4–2.2×` wasted SSD bytes; exact verbatim `SAM` (`tier=1, mlen ≥ 4`) passes straight through.
-- **High-Residency / GPU-Resident:** Once VRAM+RAM cover `> 50%` of active experts (`v24.1` full-PC: `63.6%`) or the whole model (Qwen2.5-1.5B), speculative drafting hits **`60.7–97.4%` exact acceptance** (`4.4–7.17 tok/rd` on Inkling-2-Mini 26B; up to `τ = 15.75` and **`349.02 tok/s`** on Qwen2.5-1.5B).
+- **`BF16-X12` & `ZEXP12-Contig`:** Bijective decomposition (`12.023 bpw` on Qwen2.5-1.5B, `0` bit flips across all 65,536 IEEE-754 BF16 patterns).
+- **OpenCL 2.0 Zero-SDK Kernels:** Paired Wave64 BF16-IO GEMVs (`194.9 GB/s` M=1 on RX 590) and 2-stage `W_blk` tile-blocked SGEMM (`3.30 TF/s` M=1024).
+- **CPU AVX2+FMA Runtime:** `InkSpinPool`, `NEXUS-BUFFER-RECYCLE`, byte-weighted GDSF, 1-row sequential 2-acc DDR4 streaming (`13.18 GB/s`), `QD=8 OVERLAPPED` SSD vault, and DXGI+PDH anti-GTT VRAM auto-clamp (`head_ms` `4,456 -> 67 ms`).
+- **Strict Epistemic Charter:** Zero claims of violating Shannon, Dirichlet, Landauer, Carnot, `c`, or Turing inside fixed axioms; probabilistic verification (`Freivalds`) is always tagged `[PROB-VERIFIED]` and separated from `[ZERO-LOSS]` kernels.
