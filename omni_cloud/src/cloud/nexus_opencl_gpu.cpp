@@ -17,7 +17,7 @@
 
 #include "klt3/nexus_bf16_x12.hpp"
 
-namespace koliti::cloud {
+namespace nexus::cloud {
 
 namespace {
 
@@ -168,7 +168,8 @@ struct OpenClApi {
 };
 
 // ============================================================================
-// KOLITI-NEXUS v19 SINGULARITY-OMEGA OPENCL KERNELS (strictly < 16,380 B/literal!)
+// NEXUS v25.0 OMNI-CLOUD OPENCL 2.0 KERNELS (strictly < 16,380 B/literal!)
+// Audited: zero `fma()`, zero `volatile __local`, explicit `barrier(CLK_LOCAL_MEM_FENCE)` on every reduction.
 //
 // Mathematical decomposition (bit-exact IEEE-754 BF16, 0.000000 error!):
 //   W = W_dense_x12 (99.98% of weights; escaped slots store exact +0.0f via lut[15]=0, mant=0)
@@ -1882,6 +1883,259 @@ __kernel void nx12_sgemm_128x128_bf16w(
 #undef NX_SG_SWIZZLE
 )CL";
 
+// Kernel Part 8 (v25.0): Portable OpenCL 2.0 Q4_0 (qtype=2) & Q8_0 (qtype=8) GEMV (M=1) & Multi-Token GEMM (M=2..16+)
+//   - Uses ONLY `mad()` (never `fma()`), zero `volatile __local`, explicit `barrier(CLK_LOCAL_MEM_FENCE)` everywhere.
+//   - Byte-safe block decoding for unaligned 18-byte Q4_0 and 34-byte Q8_0 blocks across AMD/Intel/NVIDIA drivers.
+static const char* kNexusOpenClKernelsPart8 = R"CL(
+inline float nx_f16_to_f32(ushort h) {
+    uint sign = ((uint)h & 0x8000u) << 16u;
+    uint exp  = ((uint)h >> 10u) & 0x1Fu;
+    uint mant = (uint)h & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) return as_float(sign);
+        exp = 1u;
+        while ((mant & 0x0400u) == 0u) {
+            mant <<= 1u;
+            exp--;
+        }
+        mant &= 0x03FFu;
+        uint f_exp = (exp + (127u - 15u)) << 23u;
+        return as_float(sign | f_exp | (mant << 13u));
+    } else if (exp == 31u) {
+        return as_float(sign | 0x7F800000u | (mant << 13u));
+    }
+    uint f_exp = (exp + (127u - 15u)) << 23u;
+    return as_float(sign | f_exp | (mant << 13u));
+}
+
+inline void nx_reduce4_block_sum(uint wf, uint lane, float v, __local float red[4][64], float* out_sum) {
+    red[wf][lane] = v;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 32u) red[wf][lane] += red[wf][lane + 32u];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 16u) red[wf][lane] += red[wf][lane + 16u];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 8u)  red[wf][lane] += red[wf][lane + 8u];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 4u)  red[wf][lane] += red[wf][lane + 4u];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 2u)  red[wf][lane] += red[wf][lane + 2u];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0u) *out_sum = red[wf][0] + red[wf][1];
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+// Q4_0 GEMV (M=1): 18 bytes / 32 weights (ushort d_f16 at 0..1, 16 nibble bytes at 2..17).
+// low nibble j -> weight j, high nibble j -> weight 16+j, unbiased (-8).
+__kernel void nx_q4_0_gemv_m1(
+    __global const uchar* restrict W,
+    __global const float* restrict X,
+    __global float*       restrict Y,
+    const uint N,
+    const uint K)
+{
+    const uint lane = get_local_id(0);   // 0..63
+    const uint wf   = get_local_id(1);   // 0..3
+    const uint row  = get_group_id(0) * 4u + wf;
+    const uint nb   = K >> 5u;
+    const ulong row_stride = (ulong)nb * 18ul;
+    __local float red[4][64];
+
+    float acc = 0.0f;
+    if (row < N) {
+        __global const uchar* rp = W + (ulong)row * row_stride;
+        for (uint b = lane; b < nb; b += 64u) {
+            __global const uchar* bp = rp + (ulong)b * 18ul;
+            const ushort dh = (ushort)bp[0] | ((ushort)bp[1] << 8u);
+            const float d = nx_f16_to_f32(dh);
+            __global const float* xp = X + (ulong)(b << 5u);
+            float blk = 0.0f;
+            #pragma unroll
+            for (uint j = 0u; j < 16u; ++j) {
+                const uint q = (uint)bp[2u + j];
+                const float w0 = (float)((int)(q & 0x0Fu) - 8);
+                const float w1 = (float)((int)(q >> 4u) - 8);
+                blk = mad(w0, xp[j], blk);
+                blk = mad(w1, xp[j + 16u], blk);
+            }
+            acc = mad(d, blk, acc);
+        }
+    }
+    float total = 0.0f;
+    nx_reduce4_block_sum(wf, lane, acc, red, &total);
+    if (lane == 0u && row < N) Y[row] = total;
+}
+
+// Q4_0 Register-Tiled Multi-Token GEMM (1 pass over weights per tile of up to 8 tokens).
+__kernel void nx_q4_0_gemm_m8(
+    __global const uchar* restrict W,
+    __global const float* restrict X,
+    __global float*       restrict Y,
+    const uint M,
+    const uint N,
+    const uint K)
+{
+    const uint lane = get_local_id(0);   // 0..63
+    const uint wf   = get_local_id(1);   // 0..3
+    const uint row  = get_group_id(0) * 4u + wf;
+    const uint m0   = get_group_id(1) * 8u;
+    const uint mc   = min(8u, (m0 < M) ? (M - m0) : 0u);
+    const uint nb   = K >> 5u;
+    const ulong row_stride = (ulong)nb * 18ul;
+    __local float red[4][64];
+
+    float a0=0.0f, a1=0.0f, a2=0.0f, a3=0.0f;
+    float a4=0.0f, a5=0.0f, a6=0.0f, a7=0.0f;
+
+    if (row < N && mc > 0u) {
+        __global const uchar* rp = W + (ulong)row * row_stride;
+        __global const float* xb = X + (ulong)m0 * (ulong)K;
+        for (uint b = lane; b < nb; b += 64u) {
+            __global const uchar* bp = rp + (ulong)b * 18ul;
+            const ushort dh = (ushort)bp[0] | ((ushort)bp[1] << 8u);
+            const float d = nx_f16_to_f32(dh);
+            const uint k_off = b << 5u;
+            float b0=0.0f,b1=0.0f,b2=0.0f,b3=0.0f,b4=0.0f,b5=0.0f,b6=0.0f,b7=0.0f;
+            for (uint j = 0u; j < 16u; ++j) {
+                const uint q = (uint)bp[2u + j];
+                const float w0 = (float)((int)(q & 0x0Fu) - 8);
+                const float w1 = (float)((int)(q >> 4u) - 8);
+                const uint c0 = k_off + j;
+                const uint c1 = c0 + 16u;
+                b0 = mad(w0, xb[c0], b0); b0 = mad(w1, xb[c1], b0);
+                if (mc > 1u) { const ulong o = (ulong)1u * K; b1 = mad(w0, xb[o+c0], b1); b1 = mad(w1, xb[o+c1], b1); }
+                if (mc > 2u) { const ulong o = (ulong)2u * K; b2 = mad(w0, xb[o+c0], b2); b2 = mad(w1, xb[o+c1], b2); }
+                if (mc > 3u) { const ulong o = (ulong)3u * K; b3 = mad(w0, xb[o+c0], b3); b3 = mad(w1, xb[o+c1], b3); }
+                if (mc > 4u) { const ulong o = (ulong)4u * K; b4 = mad(w0, xb[o+c0], b4); b4 = mad(w1, xb[o+c1], b4); }
+                if (mc > 5u) { const ulong o = (ulong)5u * K; b5 = mad(w0, xb[o+c0], b5); b5 = mad(w1, xb[o+c1], b5); }
+                if (mc > 6u) { const ulong o = (ulong)6u * K; b6 = mad(w0, xb[o+c0], b6); b6 = mad(w1, xb[o+c1], b6); }
+                if (mc > 7u) { const ulong o = (ulong)7u * K; b7 = mad(w0, xb[o+c0], b7); b7 = mad(w1, xb[o+c1], b7); }
+            }
+            a0 = mad(d, b0, a0);
+            if (mc > 1u) a1 = mad(d, b1, a1);
+            if (mc > 2u) a2 = mad(d, b2, a2);
+            if (mc > 3u) a3 = mad(d, b3, a3);
+            if (mc > 4u) a4 = mad(d, b4, a4);
+            if (mc > 5u) a5 = mad(d, b5, a5);
+            if (mc > 6u) a6 = mad(d, b6, a6);
+            if (mc > 7u) a7 = mad(d, b7, a7);
+        }
+    }
+
+    float t = 0.0f;
+    nx_reduce4_block_sum(wf, lane, a0, red, &t); if (lane == 0u && row < N && mc > 0u) Y[(ulong)(m0 + 0u) * N + row] = t;
+    if (mc > 1u) { nx_reduce4_block_sum(wf, lane, a1, red, &t); if (lane == 0u && row < N) Y[(ulong)(m0 + 1u) * N + row] = t; }
+    if (mc > 2u) { nx_reduce4_block_sum(wf, lane, a2, red, &t); if (lane == 0u && row < N) Y[(ulong)(m0 + 2u) * N + row] = t; }
+    if (mc > 3u) { nx_reduce4_block_sum(wf, lane, a3, red, &t); if (lane == 0u && row < N) Y[(ulong)(m0 + 3u) * N + row] = t; }
+    if (mc > 4u) { nx_reduce4_block_sum(wf, lane, a4, red, &t); if (lane == 0u && row < N) Y[(ulong)(m0 + 4u) * N + row] = t; }
+    if (mc > 5u) { nx_reduce4_block_sum(wf, lane, a5, red, &t); if (lane == 0u && row < N) Y[(ulong)(m0 + 5u) * N + row] = t; }
+    if (mc > 6u) { nx_reduce4_block_sum(wf, lane, a6, red, &t); if (lane == 0u && row < N) Y[(ulong)(m0 + 6u) * N + row] = t; }
+    if (mc > 7u) { nx_reduce4_block_sum(wf, lane, a7, red, &t); if (lane == 0u && row < N) Y[(ulong)(m0 + 7u) * N + row] = t; }
+}
+
+// Q8_0 GEMV (M=1): 34 bytes / 32 weights (ushort d_f16 at 0..1, 32 signed char weights at 2..33).
+__kernel void nx_q8_0_gemv_m1(
+    __global const uchar* restrict W,
+    __global const float* restrict X,
+    __global float*       restrict Y,
+    const uint N,
+    const uint K)
+{
+    const uint lane = get_local_id(0);   // 0..63
+    const uint wf   = get_local_id(1);   // 0..3
+    const uint row  = get_group_id(0) * 4u + wf;
+    const uint nb   = K >> 5u;
+    const ulong row_stride = (ulong)nb * 34ul;
+    __local float red[4][64];
+
+    float acc = 0.0f;
+    if (row < N) {
+        __global const uchar* rp = W + (ulong)row * row_stride;
+        for (uint b = lane; b < nb; b += 64u) {
+            __global const uchar* bp = rp + (ulong)b * 34ul;
+            const ushort dh = (ushort)bp[0] | ((ushort)bp[1] << 8u);
+            const float d = nx_f16_to_f32(dh);
+            __global const char* qs = (__global const char*)(bp + 2u);
+            __global const float* xp = X + (ulong)(b << 5u);
+            float blk = 0.0f;
+            #pragma unroll
+            for (uint j = 0u; j < 32u; ++j) {
+                blk = mad((float)qs[j], xp[j], blk);
+            }
+            acc = mad(d, blk, acc);
+        }
+    }
+    float total = 0.0f;
+    nx_reduce4_block_sum(wf, lane, acc, red, &total);
+    if (lane == 0u && row < N) Y[row] = total;
+}
+
+// Q8_0 Register-Tiled Multi-Token GEMM (1 pass over weights per tile of up to 8 tokens).
+__kernel void nx_q8_0_gemm_m8(
+    __global const uchar* restrict W,
+    __global const float* restrict X,
+    __global float*       restrict Y,
+    const uint M,
+    const uint N,
+    const uint K)
+{
+    const uint lane = get_local_id(0);   // 0..63
+    const uint wf   = get_local_id(1);   // 0..3
+    const uint row  = get_group_id(0) * 4u + wf;
+    const uint m0   = get_group_id(1) * 8u;
+    const uint mc   = min(8u, (m0 < M) ? (M - m0) : 0u);
+    const uint nb   = K >> 5u;
+    const ulong row_stride = (ulong)nb * 34ul;
+    __local float red[4][64];
+
+    float a0=0.0f, a1=0.0f, a2=0.0f, a3=0.0f;
+    float a4=0.0f, a5=0.0f, a6=0.0f, a7=0.0f;
+
+    if (row < N && mc > 0u) {
+        __global const uchar* rp = W + (ulong)row * row_stride;
+        __global const float* xb = X + (ulong)m0 * (ulong)K;
+        for (uint b = lane; b < nb; b += 64u) {
+            __global const uchar* bp = rp + (ulong)b * 34ul;
+            const ushort dh = (ushort)bp[0] | ((ushort)bp[1] << 8u);
+            const float d = nx_f16_to_f32(dh);
+            __global const char* qs = (__global const char*)(bp + 2u);
+            const uint k_off = b << 5u;
+            float b0=0.0f,b1=0.0f,b2=0.0f,b3=0.0f,b4=0.0f,b5=0.0f,b6=0.0f,b7=0.0f;
+            for (uint j = 0u; j < 32u; ++j) {
+                const float w = (float)qs[j];
+                const uint c = k_off + j;
+                b0 = mad(w, xb[c], b0);
+                if (mc > 1u) b1 = mad(w, xb[(ulong)1u * K + c], b1);
+                if (mc > 2u) b2 = mad(w, xb[(ulong)2u * K + c], b2);
+                if (mc > 3u) b3 = mad(w, xb[(ulong)3u * K + c], b3);
+                if (mc > 4u) b4 = mad(w, xb[(ulong)4u * K + c], b4);
+                if (mc > 5u) b5 = mad(w, xb[(ulong)5u * K + c], b5);
+                if (mc > 6u) b6 = mad(w, xb[(ulong)6u * K + c], b6);
+                if (mc > 7u) b7 = mad(w, xb[(ulong)7u * K + c], b7);
+            }
+            a0 = mad(d, b0, a0);
+            if (mc > 1u) a1 = mad(d, b1, a1);
+            if (mc > 2u) a2 = mad(d, b2, a2);
+            if (mc > 3u) a3 = mad(d, b3, a3);
+            if (mc > 4u) a4 = mad(d, b4, a4);
+            if (mc > 5u) a5 = mad(d, b5, a5);
+            if (mc > 6u) a6 = mad(d, b6, a6);
+            if (mc > 7u) a7 = mad(d, b7, a7);
+        }
+    }
+
+    float t = 0.0f;
+    nx_reduce4_block_sum(wf, lane, a0, red, &t); if (lane == 0u && row < N && mc > 0u) Y[(ulong)(m0 + 0u) * N + row] = t;
+    if (mc > 1u) { nx_reduce4_block_sum(wf, lane, a1, red, &t); if (lane == 0u && row < N) Y[(ulong)(m0 + 1u) * N + row] = t; }
+    if (mc > 2u) { nx_reduce4_block_sum(wf, lane, a2, red, &t); if (lane == 0u && row < N) Y[(ulong)(m0 + 2u) * N + row] = t; }
+    if (mc > 3u) { nx_reduce4_block_sum(wf, lane, a3, red, &t); if (lane == 0u && row < N) Y[(ulong)(m0 + 3u) * N + row] = t; }
+    if (mc > 4u) { nx_reduce4_block_sum(wf, lane, a4, red, &t); if (lane == 0u && row < N) Y[(ulong)(m0 + 4u) * N + row] = t; }
+    if (mc > 5u) { nx_reduce4_block_sum(wf, lane, a5, red, &t); if (lane == 0u && row < N) Y[(ulong)(m0 + 5u) * N + row] = t; }
+    if (mc > 6u) { nx_reduce4_block_sum(wf, lane, a6, red, &t); if (lane == 0u && row < N) Y[(ulong)(m0 + 6u) * N + row] = t; }
+    if (mc > 7u) { nx_reduce4_block_sum(wf, lane, a7, red, &t); if (lane == 0u && row < N) Y[(ulong)(m0 + 7u) * N + row] = t; }
+}
+)CL";
+
 struct ParallelNx12Encoded {
     uint32_t rows = 0;
     uint32_t cols = 0;
@@ -2047,6 +2301,14 @@ struct GpuNx12Tensor {
     uint64_t esc_ent_u2_off = 0;
 };
 
+struct GpuQuantTensor {
+    int32_t qtype = 0;  // 2 = Q4_0, 8 = Q8_0
+    uint32_t rows = 0;
+    uint32_t cols = 0;
+    uint64_t bytes = 0;
+    cl_mem d_data = nullptr;
+};
+
 struct GpuF32Buf {
     cl_mem mem = nullptr;
     size_t num_floats = 0;
@@ -2133,6 +2395,10 @@ struct NexusOpenClGpu::Impl {
     cl_kernel k_fused_gateup_silu = nullptr;
     cl_kernel k_add_inplace = nullptr;
     cl_kernel k_argmax = nullptr;
+    cl_kernel k_q4_0_gemv_m1 = nullptr;
+    cl_kernel k_q4_0_gemm_m8 = nullptr;
+    cl_kernel k_q8_0_gemv_m1 = nullptr;
+    cl_kernel k_q8_0_gemm_m8 = nullptr;
 
     cl_mem scratch_x = nullptr;
     size_t scratch_x_bytes = 0;
@@ -2245,6 +2511,7 @@ struct NexusOpenClGpu::Impl {
 
     std::mutex mu;
     std::unordered_map<uint64_t, GpuNx12Tensor> tensors;
+    std::unordered_map<uint64_t, GpuQuantTensor> quant_tensors;
     std::unordered_map<uint64_t, GpuF32Buf> f32_bufs;
     std::unordered_map<uint64_t, GpuBf16Buf> bf16_bufs;
     uint64_t next_buf_id = 1;
@@ -3137,19 +3404,20 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         impl_->owns_q_dma = false;
     }
 
-    const char* srcs[7] = {
+    const char* srcs[8] = {
         kNexusOpenClKernelsPart1,
         kNexusOpenClKernelsPart2,
         kNexusOpenClKernelsPart3,
         kNexusOpenClKernelsPart4,
         kNexusOpenClKernelsPart5,
         kNexusOpenClKernelsPart6,
-        kNexusOpenClKernelsPart7};
-    const size_t src_lens[7] = {
+        kNexusOpenClKernelsPart7,
+        kNexusOpenClKernelsPart8};
+    const size_t src_lens[8] = {
         std::strlen(srcs[0]), std::strlen(srcs[1]), std::strlen(srcs[2]),
         std::strlen(srcs[3]), std::strlen(srcs[4]), std::strlen(srcs[5]),
-        std::strlen(srcs[6])};
-    impl_->prog = impl_->api.clCreateProgramWithSource(impl_->ctx, 7u, srcs, src_lens, &st);
+        std::strlen(srcs[6]), std::strlen(srcs[7])};
+    impl_->prog = impl_->api.clCreateProgramWithSource(impl_->ctx, 8u, srcs, src_lens, &st);
     if (st != CL_SUCCESS || !impl_->prog) {
         if (err_out) *err_out = "clCreateProgramWithSource failed rc=" + std::to_string(st);
         return false;
@@ -3200,7 +3468,11 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         !mk("nx_silu_mul", impl_->k_silu_mul) ||
         !mk("nx_fused_gateup_silu", impl_->k_fused_gateup_silu) ||
         !mk("nx_add_inplace", impl_->k_add_inplace) ||
-        !mk("nx_argmax_rows", impl_->k_argmax)) {
+        !mk("nx_argmax_rows", impl_->k_argmax) ||
+        !mk("nx_q4_0_gemv_m1", impl_->k_q4_0_gemv_m1) ||
+        !mk("nx_q4_0_gemm_m8", impl_->k_q4_0_gemm_m8) ||
+        !mk("nx_q8_0_gemv_m1", impl_->k_q8_0_gemv_m1) ||
+        !mk("nx_q8_0_gemm_m8", impl_->k_q8_0_gemm_m8)) {
         return false;
     }
 
@@ -3239,6 +3511,10 @@ void NexusOpenClGpu::shutdown() noexcept {
     if (impl_->queue) impl_->api.clFinish(impl_->queue);
     if (impl_->owns_q_dma && impl_->q_dma) impl_->api.clFinish(impl_->q_dma);
     impl_->tensors.clear();
+    for (auto& kv : impl_->quant_tensors) {
+        if (kv.second.d_data) impl_->api.clReleaseMemObject(kv.second.d_data);
+    }
+    impl_->quant_tensors.clear();
     auto free_slabs = [&](std::vector<VramSlab>& ps) {
         for (auto& sl : ps) if (sl.mem) impl_->api.clReleaseMemObject(sl.mem);
         ps.clear();
@@ -3298,6 +3574,8 @@ void NexusOpenClGpu::shutdown() noexcept {
     rel_k(impl_->k_rmsnorm); rel_k(impl_->k_fused_qkv_rope); rel_k(impl_->k_rope_kv);
     rel_k(impl_->k_gqa_attn); rel_k(impl_->k_silu_mul); rel_k(impl_->k_fused_gateup_silu);
     rel_k(impl_->k_add_inplace); rel_k(impl_->k_argmax);
+    rel_k(impl_->k_q4_0_gemv_m1); rel_k(impl_->k_q4_0_gemm_m8);
+    rel_k(impl_->k_q8_0_gemv_m1); rel_k(impl_->k_q8_0_gemm_m8);
 
     if (impl_->prog) { impl_->api.clReleaseProgram(impl_->prog); impl_->prog = nullptr; }
     if (impl_->owns_q_dma && impl_->q_dma) { impl_->api.clReleaseCommandQueue(impl_->q_dma); }
@@ -3324,7 +3602,7 @@ OpenClDeviceSummary NexusOpenClGpu::summary() const {
     s.max_alloc_bytes = impl_->max_alloc;
     s.vram_budget_bytes = impl_->vram_budget;
     s.vram_used_bytes = impl_->vram_used;
-    s.tensors_resident = static_cast<uint32_t>(impl_->tensors.size());
+    s.tensors_resident = static_cast<uint32_t>(impl_->tensors.size() + impl_->quant_tensors.size());
     s.gemm_calls = impl_->gemm_calls;
     s.total_gpu_ms = impl_->total_gpu_ms;
     return s;
@@ -3577,6 +3855,143 @@ void NexusOpenClGpu::remove_tensor(uint64_t tensor_id) noexcept {
         else impl_->vram_used = 0ull;
         impl_->tensor_biases.erase(bit);
     }
+}
+
+bool NexusOpenClGpu::put_tensor_quant(uint64_t tensor_id,
+                                      int32_t qtype,
+                                      const uint8_t* data_ptr,
+                                      uint64_t data_bytes,
+                                      uint32_t rows,
+                                      uint32_t cols,
+                                      std::string* err_out) {
+    if (!impl_->ready || !data_ptr || rows == 0u || cols == 0u || (cols % 32u) != 0u) {
+        if (err_out) *err_out = "put_tensor_quant: invalid args or GPU not ready";
+        return false;
+    }
+    uint64_t blk_bytes = 0ull;
+    if (qtype == 2) blk_bytes = 18ull;       // Q4_0
+    else if (qtype == 8) blk_bytes = 34ull;  // Q8_0
+    else {
+        if (err_out) *err_out = "put_tensor_quant: unsupported qtype=" + std::to_string(qtype);
+        return false;
+    }
+    const uint64_t expected = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols / 32u) * blk_bytes;
+    if (data_bytes < expected) {
+        if (err_out) *err_out = "put_tensor_quant: data_bytes smaller than expected";
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    uint64_t old_bytes = 0ull;
+    auto old_it = impl_->quant_tensors.find(tensor_id);
+    if (old_it != impl_->quant_tensors.end()) old_bytes = old_it->second.bytes;
+    const uint64_t net_used = (impl_->vram_used >= old_bytes) ? (impl_->vram_used - old_bytes) : 0ull;
+    if (net_used + expected > impl_->vram_budget) {
+        if (err_out) *err_out = "put_tensor_quant: VRAM budget exceeded";
+        return false;
+    }
+
+    cl_int st = CL_SUCCESS;
+    cl_mem d_buf = impl_->api.clCreateBuffer(impl_->ctx, CL_MEM_READ_ONLY, static_cast<size_t>(expected), nullptr, &st);
+    if (st != CL_SUCCESS || !d_buf) {
+        if (err_out) *err_out = "put_tensor_quant: clCreateBuffer failed rc=" + std::to_string(st);
+        return false;
+    }
+    st = impl_->api.clEnqueueWriteBuffer(impl_->queue, d_buf, CL_TRUE, 0, static_cast<size_t>(expected), data_ptr, 0u, nullptr, nullptr);
+    if (st != CL_SUCCESS) {
+        impl_->api.clReleaseMemObject(d_buf);
+        if (err_out) *err_out = "put_tensor_quant: clEnqueueWriteBuffer failed rc=" + std::to_string(st);
+        return false;
+    }
+    if (old_it != impl_->quant_tensors.end() && old_it->second.d_data) {
+        impl_->api.clReleaseMemObject(old_it->second.d_data);
+    }
+    impl_->quant_tensors[tensor_id] = GpuQuantTensor{qtype, rows, cols, expected, d_buf};
+    impl_->vram_used = net_used + expected;
+    return true;
+}
+
+bool NexusOpenClGpu::linear_quant_host(uint64_t tensor_id,
+                                       const float* x_f32,
+                                       float* y_f32,
+                                       uint32_t M,
+                                       uint32_t N,
+                                       uint32_t K,
+                                       std::string* err_out) {
+    if (!impl_->ready || !x_f32 || !y_f32 || M == 0u || N == 0u || K == 0u || (K % 32u) != 0u) return false;
+    const auto t0 = SteadyClock::now();
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    auto it = impl_->quant_tensors.find(tensor_id);
+    if (it == impl_->quant_tensors.end() || N > it->second.rows || it->second.cols != K) {
+        if (err_out) *err_out = "linear_quant_host: tensor not resident or shape mismatch";
+        return false;
+    }
+    const size_t x_b = static_cast<size_t>(M) * K * sizeof(float);
+    const size_t y_b = static_cast<size_t>(M) * N * sizeof(float);
+    if (!impl_->ensure_scratch(impl_->scratch_x, impl_->scratch_x_bytes, x_b) ||
+        !impl_->ensure_scratch(impl_->scratch_y, impl_->scratch_y_bytes, y_b)) {
+        if (err_out) *err_out = "linear_quant_host: scratch alloc failed";
+        return false;
+    }
+    if (!impl_->dma_upload(impl_->scratch_x, x_f32, x_b)) {
+        if (err_out) *err_out = "linear_quant_host: X upload failed";
+        return false;
+    }
+
+    const auto& qt = it->second;
+    cl_int st = CL_SUCCESS;
+    const size_t groups_n = (static_cast<size_t>(N) + 3u) / 4u;
+    if (M == 1u) {
+        cl_kernel k = (qt.qtype == 2) ? impl_->k_q4_0_gemv_m1 : impl_->k_q8_0_gemv_m1;
+        int ai = 0;
+        st |= impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &qt.d_data);
+        st |= impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &impl_->scratch_x);
+        st |= impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &impl_->scratch_y);
+        st |= impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &N);
+        st |= impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &K);
+        const size_t local[2] = {64u, 4u};
+        const size_t global[2] = {groups_n * 64u, 4u};
+        st |= impl_->api.clEnqueueNDRangeKernel(impl_->queue, k, 2u, nullptr, global, local, 0u, nullptr, nullptr);
+    } else {
+        cl_kernel k = (qt.qtype == 2) ? impl_->k_q4_0_gemm_m8 : impl_->k_q8_0_gemm_m8;
+        int ai = 0;
+        st |= impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &qt.d_data);
+        st |= impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &impl_->scratch_x);
+        st |= impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &impl_->scratch_y);
+        st |= impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &M);
+        st |= impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &N);
+        st |= impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &K);
+        const size_t local[2] = {64u, 4u};
+        const size_t m_tiles = (static_cast<size_t>(M) + 7u) / 8u;
+        const size_t global[2] = {groups_n * 64u, m_tiles * 4u};
+        st |= impl_->api.clEnqueueNDRangeKernel(impl_->queue, k, 2u, nullptr, global, local, 0u, nullptr, nullptr);
+    }
+    if (st != CL_SUCCESS) {
+        if (err_out) *err_out = "linear_quant_host: kernel enqueue failed rc=" + std::to_string(st);
+        return false;
+    }
+    if (!impl_->dma_download(impl_->scratch_y, y_f32, y_b)) {
+        if (err_out) *err_out = "linear_quant_host: Y download failed";
+        return false;
+    }
+    impl_->gemm_calls++;
+    impl_->total_gpu_ms += std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
+    return true;
+}
+
+bool NexusOpenClGpu::has_quant_tensor(uint64_t tensor_id) const noexcept {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->quant_tensors.find(tensor_id) != impl_->quant_tensors.end();
+}
+
+void NexusOpenClGpu::remove_quant_tensor(uint64_t tensor_id) noexcept {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    auto it = impl_->quant_tensors.find(tensor_id);
+    if (it == impl_->quant_tensors.end()) return;
+    if (it->second.d_data) impl_->api.clReleaseMemObject(it->second.d_data);
+    if (impl_->vram_used >= it->second.bytes) impl_->vram_used -= it->second.bytes;
+    else impl_->vram_used = 0ull;
+    impl_->quant_tensors.erase(it);
 }
 
 bool NexusOpenClGpu::linear_host(uint64_t tensor_id,
@@ -4502,9 +4917,134 @@ bool NexusOpenClGpu::run_self_test(std::string* report_out) {
           !gpu.has_tensor(101ull) && vram_after == vram_before,
           "before=" + std::to_string(vram_before) + ",after=" + std::to_string(vram_after));
 
+    // 7. Portable OpenCL 2.0 Q4_0 (qtype=2) & Q8_0 (qtype=8) GEMV (M=1) + GEMM (M=8) parity & throughput
+    {
+        auto f32_to_f16_bits = [](float v) noexcept -> uint16_t {
+            uint32_t f = 0u;
+            std::memcpy(&f, &v, 4u);
+            const uint32_t sign = (f >> 16u) & 0x8000u;
+            const int32_t exp = static_cast<int32_t>((f >> 23u) & 0xFFu) - 127 + 15;
+            const uint32_t mant = f & 0x7FFFFFu;
+            if (exp <= 0) return static_cast<uint16_t>(sign);
+            if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | (mant >> 13u));
+        };
+        auto f16_bits_to_f32 = [](uint16_t h) noexcept -> float {
+            const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16u;
+            uint32_t exp = (static_cast<uint32_t>(h) >> 10u) & 0x1Fu;
+            uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
+            uint32_t bits = sign;
+            if (exp == 0u) {
+                if (mant != 0u) {
+                    exp = 1u;
+                    while ((mant & 0x0400u) == 0u) { mant <<= 1u; --exp; }
+                    mant &= 0x03FFu;
+                    bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+                }
+            } else if (exp == 31u) {
+                bits = sign | 0x7F800000u | (mant << 13u);
+            } else {
+                bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+            }
+            float out = 0.0f;
+            std::memcpy(&out, &bits, 4u);
+            return out;
+        };
+
+        const uint32_t qN = 512u, qK = 512u, q_nb = qK / 32u;
+        // Pack synthetic Q4_0 weights
+        std::vector<uint8_t> q4_buf(static_cast<size_t>(qN) * q_nb * 18u);
+        std::vector<float> w4_ref(static_cast<size_t>(qN) * qK);
+        uint32_t rng = 0xCAFEBABEu;
+        for (uint32_t r = 0u; r < qN; ++r) {
+            for (uint32_t b = 0u; b < q_nb; ++b) {
+                rng = rng * 1664525u + 1013904223u;
+                const float d_src = 0.005f + (static_cast<float>((rng >> 16) & 255u) / 255.0f) * 0.04f;
+                const uint16_t dh = f32_to_f16_bits(d_src);
+                const float d = f16_bits_to_f32(dh);
+                uint8_t* bp = q4_buf.data() + (static_cast<size_t>(r) * q_nb + b) * 18u;
+                bp[0] = static_cast<uint8_t>(dh & 0xFFu);
+                bp[1] = static_cast<uint8_t>(dh >> 8u);
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    rng = rng * 1664525u + 1013904223u;
+                    const uint8_t lo = static_cast<uint8_t>((rng >> 20) & 0x0Fu);
+                    const uint8_t hi = static_cast<uint8_t>((rng >> 24) & 0x0Fu);
+                    bp[2u + j] = static_cast<uint8_t>(lo | (hi << 4u));
+                    w4_ref[static_cast<size_t>(r) * qK + b * 32u + j]       = static_cast<float>(static_cast<int>(lo) - 8) * d;
+                    w4_ref[static_cast<size_t>(r) * qK + b * 32u + j + 16u] = static_cast<float>(static_cast<int>(hi) - 8) * d;
+                }
+            }
+        }
+        // Pack synthetic Q8_0 weights
+        std::vector<uint8_t> q8_buf(static_cast<size_t>(qN) * q_nb * 34u);
+        std::vector<float> w8_ref(static_cast<size_t>(qN) * qK);
+        for (uint32_t r = 0u; r < qN; ++r) {
+            for (uint32_t b = 0u; b < q_nb; ++b) {
+                rng = rng * 1664525u + 1013904223u;
+                const float d_src = 0.001f + (static_cast<float>((rng >> 16) & 255u) / 255.0f) * 0.01f;
+                const uint16_t dh = f32_to_f16_bits(d_src);
+                const float d = f16_bits_to_f32(dh);
+                uint8_t* bp = q8_buf.data() + (static_cast<size_t>(r) * q_nb + b) * 34u;
+                bp[0] = static_cast<uint8_t>(dh & 0xFFu);
+                bp[1] = static_cast<uint8_t>(dh >> 8u);
+                for (uint32_t j = 0u; j < 32u; ++j) {
+                    rng = rng * 1664525u + 1013904223u;
+                    const int8_t q = static_cast<int8_t>((rng >> 24) & 0xFFu);
+                    bp[2u + j] = static_cast<uint8_t>(q);
+                    w8_ref[static_cast<size_t>(r) * qK + b * 32u + j] = static_cast<float>(q) * d;
+                }
+            }
+        }
+
+        const bool q4_up = gpu.put_tensor_quant(501ull, 2, q4_buf.data(), q4_buf.size(), qN, qK, &err);
+        const bool q8_up = gpu.put_tensor_quant(502ull, 8, q8_buf.data(), q8_buf.size(), qN, qK, &err);
+        check("opencl_q4_0_upload", q4_up, err.empty() ? "ok" : err);
+        check("opencl_q8_0_upload", q8_up, err.empty() ? "ok" : err);
+
+        auto run_quant_check = [&](const char* label, uint64_t tid, const std::vector<float>& wref,
+                                   size_t weight_bytes, uint32_t M) {
+            std::vector<float> X(static_cast<size_t>(M) * qK);
+            for (size_t i = 0; i < X.size(); ++i) X[i] = std::sin(static_cast<float>(i) * 0.031f) * 0.75f;
+            std::vector<float> y_ref(static_cast<size_t>(M) * qN, 0.0f);
+            std::vector<float> y_gpu(static_cast<size_t>(M) * qN, 0.0f);
+            for (uint32_t m = 0u; m < M; ++m) {
+                for (uint32_t r = 0u; r < qN; ++r) {
+                    double acc = 0.0;
+                    const float* xr = X.data() + static_cast<size_t>(m) * qK;
+                    const float* wr = wref.data() + static_cast<size_t>(r) * qK;
+                    for (uint32_t c = 0u; c < qK; ++c) acc += static_cast<double>(xr[c]) * static_cast<double>(wr[c]);
+                    y_ref[static_cast<size_t>(m) * qN + r] = static_cast<float>(acc);
+                }
+            }
+            const auto t0 = SteadyClock::now();
+            const bool ok = gpu.linear_quant_host(tid, X.data(), y_gpu.data(), M, qN, qK, &err);
+            const double ms = std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
+            const double gbs = (ms > 0.0) ? ((static_cast<double>(weight_bytes) / 1e9) / (ms / 1e3)) : 0.0;
+            float max_err = 0.0f;
+            for (size_t i = 0; i < y_ref.size(); ++i) max_err = std::max(max_err, std::fabs(y_ref[i] - y_gpu[i]));
+            std::ostringstream ns;
+            ns << "max_abs_err=" << max_err << ", " << ms << " ms, " << gbs << " GB/s";
+            check(label, ok && max_err < 1e-2f, ns.str());
+        };
+        if (q4_up) {
+            run_quant_check("opencl_q4_0_gemv_M1", 501ull, w4_ref, q4_buf.size(), 1u);
+            run_quant_check("opencl_q4_0_gemm_M8", 501ull, w4_ref, q4_buf.size(), 8u);
+        }
+        if (q8_up) {
+            run_quant_check("opencl_q8_0_gemv_M1", 502ull, w8_ref, q8_buf.size(), 1u);
+            run_quant_check("opencl_q8_0_gemm_M8", 502ull, w8_ref, q8_buf.size(), 8u);
+        }
+        gpu.remove_quant_tensor(501ull);
+        gpu.remove_quant_tensor(502ull);
+        check("opencl_quant_remove_accounting",
+              !gpu.has_quant_tensor(501ull) && !gpu.has_quant_tensor(502ull) &&
+              gpu.summary().vram_used_bytes == vram_before,
+              "vram_after=" + std::to_string(gpu.summary().vram_used_bytes));
+    }
+
     gpu.shutdown();
     if (report_out) *report_out = oss.str();
     return all_ok;
 }
 
-}  // namespace koliti::cloud
+}  // namespace nexus::cloud

@@ -25,7 +25,7 @@
 #include "kernels/q2_0_moe_sm89.hpp"
 #include "klt3/klt3_format.hpp"
 
-namespace koliti::klt3 {
+namespace nexus::klt3 {
 
 inline constexpr uint32_t kKlt12BlockElems = 64u;
 inline constexpr uint32_t kKlt12VecDim = 8u;
@@ -54,12 +54,12 @@ struct Klt12SidecarHeader {
 static_assert(sizeof(Klt12SidecarHeader) == 64u, "Klt12SidecarHeader must be 64 bytes");
 
 #ifdef __CUDACC__
-#define KOLITI_KLT12_HD __host__ __device__ __forceinline__
+#define NEXUS_KLT12_HD __host__ __device__ __forceinline__
 #else
-#define KOLITI_KLT12_HD inline
+#define NEXUS_KLT12_HD inline
 #endif
 
-KOLITI_KLT12_HD float klt12_sign_at(uint32_t seed, uint32_t idx) noexcept {
+NEXUS_KLT12_HD float klt12_sign_at(uint32_t seed, uint32_t idx) noexcept {
     uint64_t z = (static_cast<uint64_t>(seed) * 0x9e3779b97f4a7c15ull) ^
                  (static_cast<uint64_t>(idx) + 0x9e3779b97f4a7c15ull);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
@@ -68,23 +68,23 @@ KOLITI_KLT12_HD float klt12_sign_at(uint32_t seed, uint32_t idx) noexcept {
     return (z & 1ull) ? -1.0f : 1.0f;
 }
 
-KOLITI_KLT12_HD constexpr size_t klt12_plane1_bytes(uint32_t rows, uint32_t cols) noexcept {
+NEXUS_KLT12_HD constexpr size_t klt12_plane1_bytes(uint32_t rows, uint32_t cols) noexcept {
     return static_cast<size_t>(rows) * static_cast<size_t>(cols / 8u);
 }
 
-KOLITI_KLT12_HD constexpr size_t klt12_plane2_row_bytes(uint32_t cols) noexcept {
+NEXUS_KLT12_HD constexpr size_t klt12_plane2_row_bytes(uint32_t cols) noexcept {
     return static_cast<size_t>(cols / 32u) * 3u;
 }
 
-KOLITI_KLT12_HD constexpr size_t klt12_plane2_bytes(uint32_t rows, uint32_t cols) noexcept {
+NEXUS_KLT12_HD constexpr size_t klt12_plane2_bytes(uint32_t rows, uint32_t cols) noexcept {
     return static_cast<size_t>(rows) * klt12_plane2_row_bytes(cols);
 }
 
-KOLITI_KLT12_HD constexpr size_t klt12_plane16_bytes(uint32_t rows, uint32_t cols) noexcept {
+NEXUS_KLT12_HD constexpr size_t klt12_plane16_bytes(uint32_t rows, uint32_t cols) noexcept {
     return static_cast<size_t>(rows) * static_cast<size_t>(cols / 16u);
 }
 
-KOLITI_KLT12_HD constexpr size_t klt12_matrix_bytes(CodecId codec, uint32_t rows, uint32_t cols) noexcept {
+NEXUS_KLT12_HD constexpr size_t klt12_matrix_bytes(CodecId codec, uint32_t rows, uint32_t cols) noexcept {
     const size_t sc = static_cast<size_t>(rows) * sizeof(uint16_t);
     switch (codec) {
         case CodecId::KLT12_E8_256:
@@ -98,34 +98,34 @@ KOLITI_KLT12_HD constexpr size_t klt12_matrix_bytes(CodecId codec, uint32_t rows
     }
 }
 
-KOLITI_KLT12_HD constexpr size_t klt12_gate_bytes(CodecId codec,
+NEXUS_KLT12_HD constexpr size_t klt12_gate_bytes(CodecId codec,
                                                    uint32_t hidden_dim,
                                                    uint32_t ffn_dim) noexcept {
     return klt12_matrix_bytes(codec, ffn_dim, hidden_dim);
 }
 
-KOLITI_KLT12_HD constexpr size_t klt12_down_bytes(CodecId codec,
+NEXUS_KLT12_HD constexpr size_t klt12_down_bytes(CodecId codec,
                                                    uint32_t hidden_dim,
                                                    uint32_t ffn_dim) noexcept {
     return klt12_matrix_bytes(codec, hidden_dim, ffn_dim);
 }
 
-KOLITI_KLT12_HD constexpr size_t klt12_expert_total_bytes(
+NEXUS_KLT12_HD constexpr size_t klt12_expert_total_bytes(
     CodecId codec,
-    uint32_t hidden_dim = kernels::qwen4exp::kHiddenDim,
-    uint32_t ffn_dim = kernels::qwen4exp::kMoeFfnDim) noexcept {
+    uint32_t hidden_dim = 2560u,
+    uint32_t ffn_dim = 640u) noexcept {
     return klt12_gate_bytes(codec, hidden_dim, ffn_dim) * 2u +
            klt12_down_bytes(codec, hidden_dim, ffn_dim);
 }
 
-#undef KOLITI_KLT12_HD
+#undef NEXUS_KLT12_HD
 
 static_assert(klt12_expert_total_bytes(CodecId::KLT12_E8_256, 2560u, 640u) == 622080u,
-              "KLT12_E8_256 Qwen3.8 expert must be 622,080 B");
+              "KLT12_E8_256 reference (H=2560,F=640) expert must be 622,080 B");
 static_assert(klt12_expert_total_bytes(CodecId::KLT12_E8_256_64, 2560u, 640u) == 1090560u,
-              "KLT12_E8_256_64 Qwen3.8 expert must be 1,090,560 B");
+              "KLT12_E8_256_64 reference (H=2560,F=640) expert must be 1,090,560 B");
 static_assert(klt12_expert_total_bytes(CodecId::KLT12_E8_16, 2560u, 640u) == 314880u,
-              "KLT12_E8_16 Qwen3.8 expert must be 314,880 B");
+              "KLT12_E8_16 reference (H=2560,F=640) expert must be 314,880 B");
 
 inline kernels::Q2_0ExpertPtrs make_coalesced_klt12_expert(CodecId codec,
                                                             const uint8_t* base,
@@ -246,4 +246,4 @@ void klt12_down_rotated_batch_avx512(CodecId codec,
 
 bool run_klt12_scq_cpu_tests(std::string* report_out = nullptr) noexcept;
 
-}  // namespace koliti::klt3
+}  // namespace nexus::klt3

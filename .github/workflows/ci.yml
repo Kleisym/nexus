@@ -1,0 +1,195 @@
+name: NEXUS v25.0 OMNI-CORE CI
+
+on:
+  push:
+    branches: ["main", "master", "release/*"]
+  pull_request:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CMAKE_BUILD_TYPE: Release
+
+jobs:
+  hygiene-audit:
+    name: Hygiene & Binary Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enforce zero banned strings and zero committed binaries
+        shell: python3 {0}
+        run: |
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          # Patterns encoded as ASCII code points to keep audit self-clean.
+          banned_ci = [
+              bytes([113, 119, 101, 110]).decode("ascii"),
+              bytes([105, 110, 107, 108, 105, 110, 103]).decode("ascii"),
+              bytes([105, 110, 107, 50]).decode("ascii"),
+              bytes([107, 111, 108, 105, 116, 105]).decode("ascii"),
+              bytes([109, 105, 110, 105, 100, 114, 111, 112]).decode("ascii"),
+              bytes([118, 105, 114, 115, 117]).decode("ascii"),
+              bytes([108, 111, 99, 97, 108, 97, 112, 105]).decode("ascii"),
+              bytes([110, 101, 120, 117, 115, 95, 114, 101, 108, 101, 97, 115, 101]).decode("ascii"),
+          ]
+          banned_exact = [
+              bytes([49, 57, 50, 46, 49, 54, 56, 46]).decode("ascii"),
+              bytes([103, 105, 116, 104, 117, 98, 95, 112, 97, 116, 95]).decode("ascii"),
+          ]
+          win_user_re = re.compile(r"(?i)\b[a-z]:\\(?:users|local|projects|work)\\")
+          binary_exts = {
+              ".dll", ".so", ".dylib", ".exe", ".lib", ".exp", ".obj", ".o", ".a",
+              ".pdb", ".ilk", ".idb", ".spv", ".gguf", ".safetensors", ".nxv",
+              ".nxkv", ".nxw", ".klt", ".pt", ".pth", ".ckpt", ".onnx", ".bin", ".npz",
+          }
+          so_ver_re = re.compile(r"\.so\.\d+")
+
+          files = subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\0")
+          failures = []
+          for rel in files:
+              if not rel:
+                  continue
+              p = pathlib.Path(rel)
+              if not p.is_file():
+                  continue
+              lower_name = p.name.lower()
+              if p.suffix.lower() in binary_exts or so_ver_re.search(lower_name):
+                  failures.append(f"COMMITTED_BINARY: {rel}")
+                  continue
+              try:
+                  text = p.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              low = text.lower()
+              for idx, pat in enumerate(banned_ci):
+                  if pat in low:
+                      failures.append(f"BANNED_CI_TOKEN[{idx}]: {rel}")
+              for idx, pat in enumerate(banned_exact):
+                  if pat in text:
+                      failures.append(f"BANNED_EXACT_TOKEN[{idx}]: {rel}")
+              if win_user_re.search(text):
+                  failures.append(f"HARDCODED_LOCAL_PATH: {rel}")
+
+          if failures:
+              print("Hygiene audit failed:")
+              for item in failures:
+                  print("  -", item)
+              sys.exit(1)
+          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files.")
+
+  build-linux:
+    name: Build & Test (Linux x86-64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++
+      - name: Configure CMake
+        run: cmake -S . -B native/build -G Ninja -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }}
+      - name: Build native library and tests
+        run: cmake --build native/build --parallel
+      - name: Run native nexus_tests
+        run: |
+          TEST_BIN=$(find native/build -maxdepth 3 -type f -name "nexus_tests" -executable | head -n 1)
+          test -n "$TEST_BIN"
+          "$TEST_BIN"
+      - name: Upload Linux native library artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-native-linux-x86_64
+          path: native/build/*.so*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build & Test (Windows MSVC x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure CMake (MSVC)
+        shell: pwsh
+        run: cmake -S . -B native/build -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }}
+      - name: Build native library and tests
+        shell: pwsh
+        run: cmake --build native/build --config ${{ env.CMAKE_BUILD_TYPE }} --parallel
+      - name: Run native nexus_tests.exe
+        shell: pwsh
+        run: |
+          $bin = Get-ChildItem -Path native/build -Recurse -Filter "nexus_tests.exe" | Select-Object -First 1
+          if (-not $bin) { throw "nexus_tests.exe not found under native/build" }
+          & $bin.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  build-android-arm64:
+    name: Cross-Compile (Android ARM64 NDK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools and Android NDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build file binutils
+          if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "${ANDROID_NDK_HOME:-}" ]; then
+            SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+            NDK_DIR=$(find "$SDK_ROOT/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -z "$NDK_DIR" ]; then
+              yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+              "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;26.3.11579264"
+              NDK_DIR="$SDK_ROOT/ndk/26.3.11579264"
+            fi
+            echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          fi
+      - name: Cross-compile arm64-v8a
+        run: |
+          cmake -S . -B android/build_arm64 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }}
+          cmake --build android/build_arm64 --parallel
+      - name: Verify ARM64 ELF artifacts
+        run: |
+          SO_PATH=$(find android/build_arm64 -maxdepth 3 -type f -name "libnexus_core.so" | head -n 1)
+          if [ -z "$SO_PATH" ]; then
+            SO_PATH=$(find android/build_arm64 -maxdepth 3 -type f -name "*.so" | head -n 1)
+          fi
+          TEST_PATH=$(find android/build_arm64 -maxdepth 3 -type f \( -name "nexus_tests_arm64" -o -name "nexus_tests" \) | head -n 1)
+          echo "Shared library: $SO_PATH"
+          echo "Test binary:    $TEST_PATH"
+          test -n "$SO_PATH"
+          test -n "$TEST_PATH"
+          file "$SO_PATH" "$TEST_PATH"
+          readelf -h "$SO_PATH" | grep -E "Class:|Machine:"
+          readelf -h "$TEST_PATH" | grep -E "Class:|Machine:"
+          readelf -h "$SO_PATH" | grep -q "AArch64"
+          readelf -h "$TEST_PATH" | grep -q "AArch64"
+
+  python-tests:
+    name: Python Universal Verification Suite
+    runs-on: ubuntu-latest
+    needs: [build-linux]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Download Linux native library artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nexus-native-linux-x86_64
+          path: native/build
+      - name: Install CPU PyTorch and package extras
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.1"
+          python -m pip install -e ".[api,dev]"
+      - name: Run universal pytest suite
+        run: pytest -v bench/test_universal_suite.py

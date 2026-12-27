@@ -1,37 +1,42 @@
 cmake_minimum_required(VERSION 3.18)
-project(koliti_nexus LANGUAGES CXX)
+project(nexus_core LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Portable Multi-ISA Build (Windows MSVC, Linux GCC/Clang x86-64 AVX2/AVX-512, macOS/Android ARM64 NEON, RISC-V/Scalar)
-add_library(koliti_nexus SHARED
+# Portable Multi-ISA Build:
+#   - Windows MSVC x64 (AVX2+FMA)
+#   - Linux/macOS GCC/Clang x86_64 (AVX2+FMA)
+#   - Android/Linux/macOS ARM64 (NEON + DotProd + FP16)
+#   - Portable C++20 scalar fallback
+add_library(nexus_core SHARED
     native/nexus_xplane.cpp
+    native/nexus_quant_kernels.cpp
 )
-target_include_directories(koliti_nexus PUBLIC native)
-target_compile_definitions(koliti_nexus PRIVATE NEXUS_BUILD_DLL)
+target_include_directories(nexus_core PUBLIC native)
+target_compile_definitions(nexus_core PRIVATE NEXUS_BUILD_DLL)
 
 add_executable(nexus_tests
     native/nexus_tests.cpp
 )
-target_link_libraries(nexus_tests PRIVATE koliti_nexus)
+target_link_libraries(nexus_tests PRIVATE nexus_core)
 
 if(MSVC)
-    target_compile_options(koliti_nexus PRIVATE /O2 /EHsc /W3 /arch:AVX2)
+    target_compile_options(nexus_core PRIVATE /O2 /EHsc /W3 /arch:AVX2)
     target_compile_options(nexus_tests PRIVATE /O2 /EHsc /W3 /arch:AVX2)
 else()
     find_package(Threads REQUIRED)
-    target_link_libraries(koliti_nexus PRIVATE Threads::Threads)
+    target_link_libraries(nexus_core PRIVATE Threads::Threads)
     target_link_libraries(nexus_tests PRIVATE Threads::Threads)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
-        target_compile_options(koliti_nexus PRIVATE -O3 -mavx2 -mfma -fPIC)
+        target_compile_options(nexus_core PRIVATE -O3 -mavx2 -mfma -fPIC)
         target_compile_options(nexus_tests PRIVATE -O3 -mavx2 -mfma)
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-        target_compile_options(koliti_nexus PRIVATE -O3 -fPIC)
-        target_compile_options(nexus_tests PRIVATE -O3)
+        target_compile_options(nexus_core PRIVATE -O3 -march=armv8.2-a+dotprod+fp16 -fPIC)
+        target_compile_options(nexus_tests PRIVATE -O3 -march=armv8.2-a+dotprod+fp16)
     else()
-        target_compile_options(koliti_nexus PRIVATE -O3 -fPIC)
+        target_compile_options(nexus_core PRIVATE -O3 -fPIC)
         target_compile_options(nexus_tests PRIVATE -O3)
     endif()
 endif()

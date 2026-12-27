@@ -18,7 +18,7 @@
 #include "kernels/q2_0_moe_sm89.hpp"
 #include "klt3/klt3_format.hpp"
 
-namespace koliti::kernels {
+namespace nexus::kernels {
 
 struct MoeCpuSimdCaps {
     bool avx2 = false;
@@ -299,7 +299,7 @@ public:
 
     // Starts persistent Win32 worker threads (default 7, matching spec §3.3).
     // If pin_even_cores is true and host has >= 16 logical CPUs, pins to 2,4,6,8,10,12,14.
-    bool init(uint32_t num_workers = qwen4exp::kDefaultCpuMoeWorkers,
+    bool init(uint32_t num_workers = kDefaultCpuMoeWorkers,
               bool pin_even_cores = true) noexcept;
 
     void shutdown() noexcept;
@@ -434,7 +434,7 @@ bool q2_0_moe_cpu_forward(const float* X,
 // ---------------------------------------------------------------------------
 // Comprehensive CPU Verification Suite
 // Tests:
-//   1. All 9 GGML quant block sizes & qwen4exp geometry invariants
+//   1. All 9 GGML quant block sizes & model geometry invariants
 //   2. FP16/BF16 roundtrip + all 9 quant/dequant accuracy (cosine & Q2_0 structural)
 //   3. quant_gemm_ref & embed_gather_ref across all 12 tensor types & batch M in {1,2,4,8,12}
 //   4. q2_0_moe_ref vs AVX-512/scalar CPU MoE parity (cosine >= 0.999999)
@@ -450,4 +450,4 @@ struct QuantMoeTestSummary {
 
 QuantMoeTestSummary run_quant_moe_cpu_tests() noexcept;
 
-}  // namespace koliti::kernels
+}  // namespace nexus::kernels

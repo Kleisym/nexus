@@ -28,7 +28,7 @@
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
 #include "klt3/nexus_bf16_x12.hpp"
 
-namespace koliti::cloud {
+namespace nexus::cloud {
 
 namespace {
 
@@ -813,12 +813,12 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
         impl_->accept_thread = std::thread([this]() { impl_->accept_loop(); });
     }
 
-    // Optional Win32 Shared-Memory zero-copy mailbox (`Local\KolitiNexus_<shm_name>`)
+    // Optional Win32 Shared-Memory zero-copy mailbox (`Local\NexusCloudShm_<shm_name>`)
     if (!cfg.shm_name.empty()) {
         const size_t total_shm = sizeof(Nxc2ShmControl) + 2ull * kNxc2ShmMaxPayloadBytes;
-        const std::string map_name = "Local\\KolitiNexusShm_" + cfg.shm_name;
-        const std::string ev_req_name = "Local\\KolitiNexusReq_" + cfg.shm_name;
-        const std::string ev_rsp_name = "Local\\KolitiNexusRsp_" + cfg.shm_name;
+        const std::string map_name = "Local\\NexusCloudShm_" + cfg.shm_name;
+        const std::string ev_req_name = "Local\\NexusCloudReq_" + cfg.shm_name;
+        const std::string ev_rsp_name = "Local\\NexusCloudRsp_" + cfg.shm_name;
         impl_->shm_map = CreateFileMappingA(
             INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
             static_cast<DWORD>(total_shm >> 32u),
@@ -936,4 +936,4 @@ Nxc2WorkerRuntimeStats Nxc2WorkerServer::stats() const noexcept {
     return st;
 }
 
-}  // namespace koliti::cloud
+}  // namespace nexus::cloud

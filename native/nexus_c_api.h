@@ -1,17 +1,24 @@
 #pragma once
 /*
- * KOLITI-NEXUS Native C++20 AVX2+FMA C-ABI v2 (koliti_nexus.dll)
+ * NEXUS v25.0 OMNI-CORE Native C++20 Engine (nexus_core)
  *
  * Bit-Exact Progressive BF16 Engine:
- *   - BF16-X4 (q=2, p=1, G=32): 4.25 bpw Core + exact Plane B (~11.0-11.9 bpw total)
- *   - BF16-X6 (q=3, p=2, G=32): 6.25 bpw Core + exact Plane B (~11.4 bpw total)
- *   - BF16-X8 (q=3, p=4, G=32): 8.25 bpw Core + exact Plane B (~11.5 bpw total)
+ *   - BF16-X4  (q=2, p=1, G=32): 4.25 bpw Core + exact Plane B (~11.0-11.9 bpw total)
+ *   - BF16-X6  (q=3, p=2, G=32): 6.25 bpw Core + exact Plane B (~11.4 bpw total)
+ *   - BF16-X8  (q=3, p=4, G=32): 8.25 bpw Core + exact Plane B (~11.5 bpw total)
+ *   - BF16-X12 (4b LUT exp + 3b m_hi + 4b m_lo, G=32): 8.00 bpw Core + ~12.01 bpw Exact
  *
- * v2 upgrades:
- *   - Pure AVX2 register-only X4 Core & 32-byte single-shot escape X8 Exact microkernels
- *   - 8-Group Channel-Blocked Cauchy-Schwarz NEXUS-HEAD (defeats outlier channel inflation!)
- *   - Exposed Stage-1 bounds & Stage-2 sparse exact row evaluation for exact T>0 Gumbel/top_p/min_p
- *   - In-place O(a) zero-allocation tree KV compaction kernel
+ * Multi-ISA Support:
+ *   - x86_64 AVX2+FMA / AVX-512 (register-tiled MB=1..8, integer Q8_0 dot kernels)
+ *   - ARM64 NEON / NEON+DotProd (vqtbl1q_u8 LUT decode, vdotq_s32 quant kernels)
+ *   - Portable C++20 Scalar fallback
+ *
+ * Subsystems:
+ *   - Quantized GGML GEMV/GEMM kernels (Q4_0, Q8_0, Q4_K, IQ4_XS)
+ *   - Dynamic activation-sparse SwiGLU FFN (FP32 and Q4_0)
+ *   - 8-Group channel-blocked Cauchy-Schwarz NEXUS-HEAD certified exact Top-K
+ *   - Bounding-sphere exact KV-page pruning (NEXUS-ATTN-CERT)
+ *   - In-place O(a) zero-allocation tree KV compaction
  */
 
 #include <stdint.h>
@@ -35,8 +42,15 @@ typedef enum NexusMode {
     NEXUS_MODE_X4  = 4,
     NEXUS_MODE_X6  = 6,
     NEXUS_MODE_X8  = 8,
-    NEXUS_MODE_X12 = 12  /* 8.00 bpw Plane A (1s|4e_lut|3m_hi) + 4.00 bpw Plane B (4m_lo) + 0.01 bpw LUT esc = 12.01 bpw */
+    NEXUS_MODE_X12 = 12  /* 8.00 bpw Plane A (1s|4e_lut|3m_hi) + 4.00 bpw Plane B (4m_lo) + ~0.01 bpw LUT esc */
 } NexusMode;
+
+typedef enum NexusQuantType {
+    NEXUS_QTYPE_Q4_0   = 2,
+    NEXUS_QTYPE_Q8_0   = 8,
+    NEXUS_QTYPE_Q4_K   = 12,
+    NEXUS_QTYPE_IQ4_XS = 23
+} NexusQuantType;
 
 typedef struct NexusMatrixHandle NexusMatrixHandle;
 
@@ -68,7 +82,11 @@ typedef struct NexusHeadStats {
 NEXUS_API void nexus_set_num_threads(int32_t n_threads);
 NEXUS_API int32_t nexus_get_num_threads(void);
 NEXUS_API int32_t nexus_has_avx2(void);
-/* Returns active OMNI-HAL ISA name: "x86_64-AVX512", "x86_64-AVX2+FMA", "ARM64-NEON", or "Portable-Scalar" */
+NEXUS_API int32_t nexus_has_neon(void);
+NEXUS_API int32_t nexus_has_dotprod(void);
+/* Returns active ISA name:
+ * "x86_64-AVX512", "x86_64-AVX2+FMA", "ARM64-NEON+DotProd", "ARM64-NEON", or "Portable-Scalar".
+ */
 NEXUS_API const char* nexus_isa_name(void);
 
 /* Certified Bounding-Sphere Exact KV-Page Pruning (NEXUS-ATTN-CERT):
@@ -77,7 +95,7 @@ NEXUS_API const char* nexus_isa_name(void);
  * and scale = 1/sqrt(head_dim):
  *   Computes exact upper/lower dot bounds per page and writes indices of all pages
  *   whose exact softmax mass CANNOT be certified < eps_mass into out_keep_pages.
- * Guarantees deterministic attention error bound ||o_hat - o_exact||_inf <= eps_mass * 2*V_max!
+ * Guarantees deterministic attention error bound ||o_hat - o_exact||_inf <= eps_mass * 2*V_max.
  * Returns number of kept pages (out_keep_pages capacity must be >= num_pages).
  */
 NEXUS_API int32_t nexus_attn_cert_prune_pages_f32(
@@ -126,7 +144,7 @@ NEXUS_API int32_t nexus_matrix_decode_core_f32(
     float* out_f32
 );
 
-/* Fused AVX2+FMA Exact BF16 GEMM (Plane A + Plane B) */
+/* Fused Multi-ISA Exact BF16 GEMM (Plane A + Plane B) */
 NEXUS_API int32_t nexus_gemm_exact_f32(
     const NexusMatrixHandle* h,
     const float* x_f32,
@@ -134,7 +152,7 @@ NEXUS_API int32_t nexus_gemm_exact_f32(
     uint32_t M
 );
 
-/* Fused AVX2+FMA Core-Only Draft GEMM (Plane A only — zero Plane B reads) */
+/* Fused Multi-ISA Core-Only Draft GEMM (Plane A only — zero Plane B reads) */
 NEXUS_API int32_t nexus_gemm_core_f32(
     const NexusMatrixHandle* h,
     const float* x_f32,
@@ -154,7 +172,7 @@ NEXUS_API int32_t nexus_eval_rows_exact_f32(
 );
 
 /* Compute Stage-1 Plane-A Core logits + 8-group Cauchy-Schwarz deterministic error bounds:
- *   |y_exact[m, v] - out_core[m, v]| <= out_err_ub[m, v]  (provably deterministic!)
+ *   |y_exact[m, v] - out_core[m, v]| <= out_err_ub[m, v]  (provably deterministic)
  */
 NEXUS_API int32_t nexus_head_stage1_bounds_f32(
     const NexusMatrixHandle* h,
@@ -164,7 +182,7 @@ NEXUS_API int32_t nexus_head_stage1_bounds_f32(
     float* out_err_ub
 );
 
-/* Apples-to-apples raw BF16 AVX2+FMA GEMM baseline on the exact same thread pool */
+/* Apples-to-apples raw BF16 GEMM baseline on the exact same thread pool */
 NEXUS_API int32_t nexus_gemm_raw_bf16_f32(
     const uint16_t* w_bf16_u16,
     uint32_t rows,
@@ -174,7 +192,7 @@ NEXUS_API int32_t nexus_gemm_raw_bf16_f32(
     uint32_t M
 );
 
-/* Certified Exact 8-Group Branch-and-Bound NEXUS-HEAD Top-K (0.0 error on winners!) */
+/* Certified Exact 8-Group Branch-and-Bound NEXUS-HEAD Top-K (0.0 error on winners) */
 NEXUS_API int32_t nexus_head_certified_topk(
     const NexusMatrixHandle* h,
     const float* x_f32,
@@ -204,6 +222,70 @@ NEXUS_API int32_t nexus_kv_compact_inplace(
     uint32_t prefix_len,
     const uint32_t* accepted_nodes,
     uint32_t accept_len
+);
+
+/* ============================================================================
+ * Quantized GGML Block Kernels (Q4_0, Q8_0, Q4_K, IQ4_XS) & Sparse SwiGLU FFN
+ * ============================================================================ */
+
+NEXUS_API uint64_t nexus_quant_row_bytes(int32_t qtype, uint32_t cols);
+
+NEXUS_API int32_t nexus_quant_pack_f32(
+    int32_t qtype,
+    const float* w_f32,
+    uint32_t rows,
+    uint32_t cols,
+    uint8_t* out_q
+);
+
+NEXUS_API int32_t nexus_quant_dequant_f32(
+    int32_t qtype,
+    const uint8_t* w_q,
+    uint32_t rows,
+    uint32_t cols,
+    float* out_f32
+);
+
+NEXUS_API int32_t nexus_quant_gemm_f32(
+    int32_t qtype,
+    const uint8_t* w_q,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M
+);
+
+/* Dynamic activation-sparse SwiGLU FFN:
+ *   w_gate, w_up, w_down_cols are all [inter, hidden] row-major
+ *   (w_down_cols row n stores column n of W_down for contiguous stride-1 access).
+ *   For each (m, n): h = silu(dot(w_gate[n], x[m])) * dot(w_up[n], x[m]).
+ *   If |h| > tau, accumulates h * w_down_cols[n] into y[m] and increments *out_active_neurons.
+ */
+NEXUS_API int32_t nexus_sparse_ffn_q4_0(
+    const uint8_t* w_gate_q4,
+    const uint8_t* w_up_q4,
+    const uint8_t* w_down_cols_q4,
+    uint32_t hidden,
+    uint32_t inter,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M,
+    float tau,
+    uint64_t* out_active_neurons
+);
+
+NEXUS_API int32_t nexus_sparse_ffn_f32(
+    const float* w_gate,
+    const float* w_up,
+    const float* w_down_cols,
+    uint32_t hidden,
+    uint32_t inter,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M,
+    float tau,
+    uint64_t* out_active_neurons
 );
 
 #ifdef __cplusplus

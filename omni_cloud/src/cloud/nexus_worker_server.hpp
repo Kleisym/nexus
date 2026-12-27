@@ -1,11 +1,11 @@
 #pragma once
 
-// KOLITI-NEXUS v10 Worker Daemon Server (`Nxc2WorkerServer`):
+// NEXUS v25.0 OMNI-CLOUD Worker Daemon Server (`Nxc2WorkerServer`):
 // Serves bit-exact BF16-X12 MoE SwiGLU computation (`OP_MOE_BATCH`) and virtual cloud RAM
 // caching (`OP_EXPERT_PUT`) over BOTH:
 //   - Raw persistent TCP_NODELAY (`--port`) for LAN multi-node cloud meshes
 //   - Zero-copy Win32 Shared Memory (`--shm`) for <15 us local multi-process virtual clouds
-// Dispatches dynamically to AVX-512_BF16 (Zen 4) -> AVX2+FMA (Intel/AMD) -> Scalar.
+// Dispatches dynamically to AVX-512_BF16 -> AVX2+FMA -> Scalar.
 
 #include <atomic>
 #include <cstddef>
@@ -15,13 +15,13 @@
 
 #include "cloud/nexus_cloud_fabric.hpp"
 
-namespace koliti::cloud {
+namespace nexus::cloud {
 
 struct Nxc2WorkerConfig {
     std::string bind_host = "0.0.0.0";
     uint16_t tcp_port = 0;           // 0 = disable TCP listener; >0 = listen on port (use ephemeral_port_out for OS-chosen)
     bool tcp_ephemeral = false;      // If true and tcp_port==0, bind port 0 (OS-chosen)
-    std::string shm_name;            // Optional Win32 Shared Memory mailbox name (e.g. "KolitiNexus0")
+    std::string shm_name;            // Optional Win32 Shared Memory mailbox name (e.g. "NexusCloud0")
     uint32_t n_layers = 40u;
     uint32_t n_experts = 256u;
     uint32_t hidden_dim = 2048u;
@@ -67,4 +67,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace koliti::cloud
+}  // namespace nexus::cloud

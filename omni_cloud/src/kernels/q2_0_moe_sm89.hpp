@@ -13,7 +13,7 @@
 struct CUstream_st;
 typedef struct CUstream_st* cudaStream_t;
 
-namespace koliti::kernels {
+namespace nexus::kernels {
 
 // Per-expert Q2_0 weight pointers.
 // Any pointer may reference VRAM or CUDA-mapped pinned host memory (zero-copy/staged).
@@ -25,10 +25,10 @@ struct Q2_0ExpertPtrs {
 };
 
 // Build expert pointers from a coalesced raw Q2_0 blob `[gate | up | down]`.
-// For qwen4exp (hidden=2560, ffn=640): gate=+0, up=+460800, down=+921600 (total 1,382,400 B).
+// For example (hidden=2560, ffn=640): gate=+0, up=+460800, down=+921600 (total 1,382,400 B).
 inline Q2_0ExpertPtrs make_coalesced_q2_0_expert(const uint8_t* base,
-                                                 int hidden_dim = static_cast<int>(qwen4exp::kHiddenDim),
-                                                 int ffn_dim = static_cast<int>(qwen4exp::kMoeFfnDim)) noexcept {
+                                                 int hidden_dim = 2560,
+                                                 int ffn_dim = 640) noexcept {
     Q2_0ExpertPtrs ptrs{};
     if (!base || hidden_dim <= 0 || ffn_dim <= 0 ||
         (hidden_dim % BlockQ2_0::kElems) != 0 || (ffn_dim % BlockQ2_0::kElems) != 0) {
@@ -124,4 +124,4 @@ bool q2_0_moe_ref(const float* X,
                   int top_k,
                   bool accumulate = false) noexcept;
 
-}  // namespace koliti::kernels
+}  // namespace nexus::kernels

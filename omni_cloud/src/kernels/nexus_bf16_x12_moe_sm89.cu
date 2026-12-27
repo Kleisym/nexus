@@ -18,11 +18,11 @@
 
 #include "kernels/ggml_quant.hpp"
 
-namespace koliti::kernels {
+namespace nexus::kernels {
 
 namespace {
 
-using namespace koliti::klt3;
+using namespace nexus::klt3;
 
 constexpr int kNx12WarpsPerBlock = 8;
 constexpr int kNx12ThreadsPerBlock = kNx12WarpsPerBlock * 32;  // 256
@@ -1413,4 +1413,4 @@ bool run_nexus_x12_gpu_parity(std::string* report_out) {
     return ok;
 }
 
-}  // namespace koliti::kernels
+}  // namespace nexus::kernels

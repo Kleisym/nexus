@@ -1,14 +1,17 @@
 #version 450
 /*
- * KOLITI-NEXUS OMNI-HAL Universal Vulkan Compute Shader (BF16-X12 Exact & Core GEMM)
+ * NEXUS v25.0 OMNI-CORE Universal Vulkan Compute Shader (BF16-X12 Exact & Core GEMM)
  *
  * Runs bit-exact BF16-X12 (12.01 bpw Exact, 8.00 bpw Core) on ANY Vulkan 1.1+ GPU:
- *   - Intel UHD / Arc integrated GPUs (e.g. Mini-PC N100 24 EU UMA)
- *   - AMD Radeon RDNA2 / RDNA3 / RDNA4 GPUs
- *   - NVIDIA GeForce / RTX GPUs (without CUDA lock-in)
+ *   - Intel UHD / Arc integrated GPUs
+ *   - AMD Radeon RDNA2 / RDNA3 / RDNA4 GPUs (Wave32 & Wave64)
+ *   - NVIDIA GeForce / RTX GPUs (Warp32)
  *   - Android Adreno / Mali mobile GPUs & Apple Silicon (via MoltenVK)
  *
- * Layout matches nexus_xplane.cpp (G=32, split-half 4-bit Plane B, CSR raw-exp escapes).
+ * Features:
+ *   - Register-tiled MB=4 outer-K loop: reads each weight block ONCE per 4 tokens.
+ *   - Portable subgroup ballot using uvec4 + gl_SubgroupSize (supports Wave64 & Warp32).
+ *   - Layout matches nexus_xplane.cpp (G=32, split-half 4-bit Plane B, CSR raw-exp escapes).
  */
 #extension GL_KHR_shader_subgroup_ballot : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
@@ -43,6 +46,29 @@ uint load_u8_esc(uint byte_idx) {
     return (esc_delta_u32[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFu;
 }
 
+uint ballot_total_count(uvec4 bmask) {
+    uint words = (gl_SubgroupSize + 31u) >> 5;
+    uint total = 0u;
+    for (uint w = 0u; w < words; ++w) {
+        total += bitCount(bmask[w]);
+    }
+    return total;
+}
+
+uint ballot_prefix_count(uvec4 bmask, uint invoc_id) {
+    uint my_word = invoc_id >> 5;
+    uint my_bit  = invoc_id & 31u;
+    uint rank = 0u;
+    for (uint w = 0u; w < my_word; ++w) {
+        rank += bitCount(bmask[w]);
+    }
+    if (my_bit > 0u) {
+        uint lt_mask = (1u << my_bit) - 1u;
+        rank += bitCount(bmask[my_word] & lt_mask);
+    }
+    return rank;
+}
+
 void main() {
     uint flat_tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
     if (flat_tid < 16u) {
@@ -56,12 +82,26 @@ void main() {
 
     uint pa_row_base = r * pc.n_blocks_row * 32u;
     uint bl_row_base = r * pc.n_blocks_row * 16u;
-    uint esc_cur = (pc.core_only == 0u) ? esc_row_off[r] : 0u;
-    uint lane_lt_mask = (1u << lane) - 1u;
+    uint esc_row_start = (pc.core_only == 0u) ? esc_row_off[r] : 0u;
 
-    for (uint m = 0u; m < pc.M; ++m) {
-        float acc = 0.0;
-        uint cur_e = esc_cur;
+    // For Wave64 GPUs, two 32-lane rows can share one subgroup; restrict ballot/add per 32-lane row.
+    uint row_group_word = gl_SubgroupInvocationID >> 5;
+    uint sub_lane = gl_SubgroupInvocationID & 31u;
+    uint row_lt_mask = (sub_lane > 0u) ? ((1u << sub_lane) - 1u) : 0u;
+
+    // Tile M in chunks of MB=4 so each quantized weight is decoded ONCE per 4 tokens.
+    for (uint m0 = 0u; m0 < pc.M; m0 += 4u) {
+        uint m_rem = pc.M - m0;
+        uint mb = (m_rem < 4u) ? m_rem : 4u;
+
+        float acc[4];
+        acc[0] = 0.0;
+        acc[1] = 0.0;
+        acc[2] = 0.0;
+        acc[3] = 0.0;
+
+        uint cur_e = esc_row_start;
+
         for (uint b = 0u; b < pc.n_blocks_row; ++b) {
             uint col = b * 32u + lane;
             uint c = load_u8_pa(pa_row_base + b * 32u + lane);
@@ -78,14 +118,18 @@ void main() {
             } else {
                 bool is_esc = (eidx == 15u);
                 uvec4 bmask = subgroupBallot(is_esc);
-                uint emask = bmask.x;
+                uint row_emask = bmask[row_group_word];
                 uint e_val = s_lut[eidx];
-                if (emask != 0u) {
+                if (row_emask != 0u) {
                     if (is_esc) {
-                        uint rank = bitCount(emask & lane_lt_mask);
+                        uint rank = bitCount(row_emask & row_lt_mask);
+                        // Also support subgroups narrower than 32 via portable prefix helper when needed.
+                        if (gl_SubgroupSize < 32u) {
+                            rank = ballot_prefix_count(bmask, gl_SubgroupInvocationID);
+                        }
                         e_val = load_u8_esc(cur_e + rank);
                     }
-                    cur_e += bitCount(emask);
+                    cur_e += (gl_SubgroupSize < 32u) ? ballot_total_count(bmask) : bitCount(row_emask);
                 }
                 if (col < pc.cols) {
                     uint pb = load_u8_bl(bl_row_base + b * 16u + (lane & 15u));
@@ -95,13 +139,28 @@ void main() {
                     w = uintBitsToFloat(s | (e_val << 23) | mv);
                 }
             }
+
             if (col < pc.cols) {
-                acc = fma(w, x_f32[m * pc.cols + col], acc);
+                for (uint j = 0u; j < mb; ++j) {
+                    acc[j] = fma(w, x_f32[(m0 + j) * pc.cols + col], acc[j]);
+                }
             }
         }
-        float sum = subgroupAdd(acc);
-        if (lane == 0u) {
-            y_f32[m * pc.rows + r] = sum;
+
+        // Reduce within the 32-lane row (safe for Warp32, Wave64, and sub-32 Adreno/Mali subgroups).
+        for (uint j = 0u; j < mb; ++j) {
+            float sum = acc[j];
+            if (gl_SubgroupSize <= 32u) {
+                sum = subgroupAdd(sum);
+            } else {
+                // Butterfly reduction restricted to each 32-lane half-wave
+                for (uint off = 16u; off > 0u; off >>= 1u) {
+                    sum += subgroupShuffleXor(sum, off);
+                }
+            }
+            if (lane == 0u) {
+                y_f32[(m0 + j) * pc.rows + r] = sum;
+            }
         }
     }
 }

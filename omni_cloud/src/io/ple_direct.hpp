@@ -9,12 +9,12 @@
 
 #include "io/unbuffered_iocp.hpp"
 
-namespace koliti::io {
+namespace nexus::io {
 
 struct PleGeometry {
     uint64_t section_offset = 0;  // 4 KiB-aligned SEC_PLE start offset in .klt file
     uint64_t section_size = 0;    // Exact byte size of SEC_PLE
-    uint32_t n_rows = 0;          // Vocabulary/hash-bucket rows (e.g. 320,001,536 for Qwen3.8 N-gram PLE)
+    uint32_t n_rows = 0;          // Vocabulary/hash-bucket rows (e.g. large N-gram PLE table)
     uint32_t row_bytes = 0;       // Byte stride per row (e.g. 90 B IQ4_NL packed row)
     uint32_t ggml_type = 20;      // GGML_TYPE_IQ4_NL = 20
 };
@@ -68,4 +68,4 @@ private:
     mutable std::atomic<uint64_t> cache_misses_{0};
 };
 
-}  // namespace koliti::io
+}  // namespace nexus::io

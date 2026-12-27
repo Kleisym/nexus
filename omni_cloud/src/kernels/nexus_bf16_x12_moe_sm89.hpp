@@ -10,7 +10,7 @@
 #include "kernels/q2_0_moe_sm89.hpp"
 #include "klt3/nexus_bf16_x12.hpp"
 
-namespace koliti::kernels {
+namespace nexus::kernels {
 
 // ---- GPU Dense GEMM / GEMV (supports arbitrary M >= 1, tiled in register blocks of 16) ----
 int nexus_x12_gemm_sm89(const void* d_nx12_blob,
@@ -109,11 +109,12 @@ void nexus_x12_expert_down_batch_avx2(const uint8_t* down_nx12,
                                       int h_end,
                                       bool overwrite = false) noexcept;
 
-// Runtime CPUID check for AVX2 + FMA (safe on any x64 CPU).
+// Runtime CPUID checks (implemented in baseline non-AVX2 TU; safe on any x64 CPU).
 bool cpu_supports_avx2_fma() noexcept;
 bool cpu_supports_avx512_nexus() noexcept;
+bool cpu_supports_avx512_bf16() noexcept;
 
 // GPU parity test comparing NEXUS BF16-X12 Dense GEMM & Grouped MoE against exact FP32 BF16 reference.
 bool run_nexus_x12_gpu_parity(std::string* report_out = nullptr);
 
-}  // namespace koliti::kernels
+}  // namespace nexus::kernels

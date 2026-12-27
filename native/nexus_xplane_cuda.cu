@@ -1,5 +1,5 @@
 /*
- * KOLITI-NEXUS Clean-Room CUDA sm_89 Fused BF16-X12 Kernel (nexus_xplane_cuda.cu)
+ * NEXUS v25.0 OMNI-CORE CUDA sm_89 Fused BF16-X12 Kernel (nexus_xplane_cuda.cu)
  *
  * Implements GPU warp-cooperative fused GEMV/GEMM directly on bit-exact BF16-X12 planes:
  *   - Plane A (8.00 bpw): [1s | 4e_lut | 3m_hi] (1 byte/weight)
@@ -14,6 +14,12 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <stdint.h>
+
+#ifdef _WIN32
+  #define NEXUS_CUDA_API __declspec(dllexport)
+#else
+  #define NEXUS_CUDA_API __attribute__((visibility("default")))
+#endif
 
 namespace nexus_cuda {
 
@@ -33,8 +39,7 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
 /*
  * Fused BF16-X12 Core-Only (Plane A, 8.00 bpw) GEMM Kernel:
  *   One warp (32 lanes) cooperatively computes one output row r across M tokens (M <= 16).
- *   Each lane k in [0..31] reads 1 byte from Plane A per 32-weight block -> coalesced 32B warp load!
- *   ZERO Plane B memory traffic (50% of raw BF16 VRAM bandwidth!).
+ *   Each lane k in [0..31] reads 1 byte from Plane A per 32-weight block -> coalesced 32B warp load.
  */
 template <int MAX_M>
 __global__ void k_bf16_x12_core_gemm_f32(
@@ -93,9 +98,7 @@ __global__ void k_bf16_x12_core_gemm_f32(
 
 /*
  * Fused BF16-X12 Exact (Plane A + Plane B + CSR Escapes = 12.01 bpw) GEMM Kernel:
- *   Uses warp ballot `__ballot_sync` + `__popc` prefix scan for rare (~0.04%) e_idx == 15 escapes!
- *   98.7% of 32-weight blocks have `esc_mask == 0` -> zero global escape reads!
- *   Reconstructs 100% bit-exact BF16 in registers (25% less VRAM bandwidth than raw BF16).
+ *   Uses warp ballot `__ballot_sync` + `__popc` prefix scan for rare (~0.04%) e_idx == 15 escapes.
  */
 template <int MAX_M>
 __global__ void k_bf16_x12_exact_gemm_f32(
@@ -136,7 +139,6 @@ __global__ void k_bf16_x12_exact_gemm_f32(
         const uint32_t eidx = (c >> 3) & 0x0Fu;
         const bool is_esc = (eidx == 15u);
 
-        // Single-instruction warp ballot across all 32 lanes (0 for 98.7% of blocks!)
         const uint32_t emask = __ballot_sync(0xFFFFFFFFu, is_esc);
         uint32_t e_val = s_lut[eidx];
         if (emask != 0u) {
@@ -147,7 +149,6 @@ __global__ void k_bf16_x12_exact_gemm_f32(
             esc_cur += __popc(emask);
         }
 
-        // Split-half nibble Plane B (matches pack32_4b_split in nexus_xplane.cpp!)
         const uint8_t pb = bl_row[b * 16u + (lane & 15u)];
         const uint32_t m_lo = (lane < 16u) ? (pb & 0x0Fu) : (pb >> 4);
         const uint32_t s = static_cast<uint32_t>(c >> 7) << 15;
@@ -175,7 +176,7 @@ __global__ void k_bf16_x12_exact_gemm_f32(
 
 extern "C" {
 
-__declspec(dllexport) int32_t nexus_cuda_launch_x12_exact_f32(
+NEXUS_CUDA_API int32_t nexus_cuda_launch_x12_exact_f32(
     const uint8_t* d_plane_a,
     const uint8_t* d_b_low,
     const uint32_t* d_esc_row_off,
@@ -210,7 +211,7 @@ __declspec(dllexport) int32_t nexus_cuda_launch_x12_exact_f32(
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }
 
-__declspec(dllexport) int32_t nexus_cuda_launch_x12_core_f32(
+NEXUS_CUDA_API int32_t nexus_cuda_launch_x12_core_f32(
     const uint8_t* d_plane_a,
     const uint8_t* d_exp_lut16,
     const float* d_x_f32,

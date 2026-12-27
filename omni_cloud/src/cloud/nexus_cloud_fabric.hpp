@@ -1,6 +1,6 @@
 #pragma once
 
-// KOLITI-NEXUS v10 Local-Cloud Fabric (NXC2):
+// NEXUS v25.0 OMNI-CLOUD Fabric (NXC2):
 // Native C++20 zero-copy local-virtual-cloud compute & distributed RAM pool.
 //
 // Pools RAM & CPU/GPU execution across:
@@ -26,7 +26,7 @@
 #include <string>
 #include <vector>
 
-namespace koliti::cloud {
+namespace nexus::cloud {
 
 inline constexpr uint32_t kNxc2MagicReq = 0x3243584Eu;  // "NXC2"
 inline constexpr uint32_t kNxc2MagicRsp = 0x3252584Eu;  // "NXR2"
@@ -111,7 +111,7 @@ struct alignas(64) Nxc2ShmControl {
 static_assert(sizeof(Nxc2ShmControl) == 192u, "Nxc2ShmControl must be 3 cache lines (192 bytes)");
 
 struct NexusCloudConfig {
-    std::vector<std::string> endpoints;   // e.g. "127.0.0.1:9100", "tcp://127.0.0.1:9100", "shm://KolitiNexus0"
+    std::vector<std::string> endpoints;   // e.g. "127.0.0.1:9100", "tcp://127.0.0.1:9100", "shm://NexusCloud0"
     uint32_t n_layers = 40u;
     uint32_t n_experts = 256u;
     uint32_t hidden_dim = 2048u;
@@ -239,4 +239,4 @@ private:
 //   4. Instant worker disconnect failover (`failed_eids_out` populated cleanly, zero hang/crash)
 bool run_nexus_cloud_fabric_cpu_tests(std::string* report_out = nullptr);
 
-}  // namespace koliti::cloud
+}  // namespace nexus::cloud

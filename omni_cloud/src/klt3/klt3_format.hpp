@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace koliti::klt3 {
+namespace nexus::klt3 {
 
 inline constexpr uint64_t kSectorSize = 4096;
 inline constexpr uint32_t kKlt3Version = 3;
@@ -37,10 +37,10 @@ enum class CodecId : uint8_t {
     RAW_COALESCED = 0,
     SPLIT_RANS_Q2_0 = 1,
     SPLIT_ZLIB_Q2_0 = 2,
-    KOLITI_HADA_Q2_OUTLIER = 3,
+    NEXUS_HADA_Q2_OUTLIER = 3,
     KLT3_LOSSLESS = 4,
-    KOLITI_SUB1BIT = 5,
-    KOLITI_TERNARY5 = 6,
+    NEXUS_SUB1BIT = 5,
+    NEXUS_TERNARY5 = 6,
     KLT7_QCE = 7,
     KLT8_Q3 = 8,
     KLT8_Q4 = 9,
@@ -73,10 +73,10 @@ inline const char* codec_name(CodecId c) noexcept {
         case CodecId::RAW_COALESCED: return "RAW_COALESCED";
         case CodecId::SPLIT_RANS_Q2_0: return "SPLIT_RANS_Q2_0";
         case CodecId::SPLIT_ZLIB_Q2_0: return "SPLIT_ZLIB_Q2_0";
-        case CodecId::KOLITI_HADA_Q2_OUTLIER: return "KOLITI_HADA_Q2_OUTLIER";
+        case CodecId::NEXUS_HADA_Q2_OUTLIER: return "NEXUS_HADA_Q2_OUTLIER";
         case CodecId::KLT3_LOSSLESS: return "KLT3_LOSSLESS";
-        case CodecId::KOLITI_SUB1BIT: return "KOLITI_SUB1BIT";
-        case CodecId::KOLITI_TERNARY5: return "KOLITI_TERNARY5";
+        case CodecId::NEXUS_SUB1BIT: return "NEXUS_SUB1BIT";
+        case CodecId::NEXUS_TERNARY5: return "NEXUS_TERNARY5";
         case CodecId::KLT7_QCE: return "KLT7_QCE";
         case CodecId::KLT8_Q3: return "KLT8_Q3";
         case CodecId::KLT8_Q4: return "KLT8_Q4";
@@ -100,7 +100,7 @@ enum Klt3Flags : uint32_t {
     KLT3_FLAG_HAS_VISION = 1u << 3,
     KLT3_FLAG_HAS_TOKENIZER = 1u << 4,
     KLT3_FLAG_HAS_PROFILE = 1u << 5,
-    KLT3_FLAG_HAS_KOLITI_NEURAL = 1u << 6,
+    KLT3_FLAG_HAS_NEXUS_NEURAL = 1u << 6,
 };
 
 enum class Klt3SectionId : uint32_t {
@@ -115,7 +115,7 @@ enum class Klt3SectionId : uint32_t {
     TOKENIZER = 8,
     PROFILE = 9,
     VISION = 10,
-    KOLITI_NEURAL = 11,
+    NEXUS_NEURAL = 11,
 };
 
 inline const char* section_name(Klt3SectionId id) noexcept {
@@ -131,7 +131,7 @@ inline const char* section_name(Klt3SectionId id) noexcept {
         case Klt3SectionId::TOKENIZER: return "TOKENIZER";
         case Klt3SectionId::PROFILE: return "PROFILE";
         case Klt3SectionId::VISION: return "VISION";
-        case Klt3SectionId::KOLITI_NEURAL: return "KOLITI_NEURAL";
+        case Klt3SectionId::NEXUS_NEURAL: return "NEXUS_NEURAL";
         default: return "UNKNOWN";
     }
 }
@@ -201,7 +201,7 @@ struct KtzbItemHeader {
 
 #pragma pack(pop)
 
-// Exact wire-format verification against koliti_klt/spec.py & koliti_platform/klt3_codec.py
+// Exact wire-format layout verification for KLT3 container headers
 static_assert(sizeof(Klt3SectionEntry) == 24, "Klt3SectionEntry must be 24 bytes");
 static_assert(offsetof(Klt3SectionEntry, file_offset) == 0);
 static_assert(offsetof(Klt3SectionEntry, byte_length) == 8);
@@ -246,4 +246,4 @@ inline bool header_magic_ok(const Klt3Header& h) noexcept {
     return std::memcmp(h.magic, kKlt3Magic, 8) == 0;
 }
 
-}  // namespace koliti::klt3
+}  // namespace nexus::klt3

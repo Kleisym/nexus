@@ -1,4 +1,4 @@
-// Flat C-ABI export for KOLITI-NEXUS v15 OMNI-CLOUD Universal All-Component Local-Cloud Engine (`nexus_cloud.dll`).
+// Flat C-ABI export for NEXUS v25.0 OMNI-CLOUD Universal All-Component Local-Cloud Engine (`nexus_cloud.dll`).
 //
 // Unifies ALL hardware components of a PC (and optional LAN nodes) into ONE lossless (`KL == 0`, BF16-X12 -25% size)
 // virtual AI compute+memory cloud:
@@ -41,8 +41,10 @@
 #include <unordered_set>
 #include <vector>
 
+#include <malloc.h>
 #include "cloud/nexus_cloud_fabric.hpp"
 #include "cloud/nexus_opencl_gpu.hpp"
+#include "kernels/ggml_quant.hpp"
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
 #include "klt3/nexus_bf16_x12.hpp"
 
@@ -162,13 +164,100 @@ struct CpuNx12Tensor {
     uint32_t rows = 0;
     uint32_t cols = 0;
     std::vector<uint8_t> blob;
-    koliti::cloud::PreDecomposedNx12 predec;
+    nexus::cloud::PreDecomposedNx12 predec;
+};
+
+struct CpuQuantTensor {
+    int32_t qtype = 0;  // 2 = Q4_0 (18 B/32), 8 = Q8_0 (34 B/32)
+    uint32_t rows = 0;
+    uint32_t cols = 0;
+    std::vector<uint8_t> data;
 };
 
 struct PfReadyItem {
     std::vector<uint8_t> blob;
-    koliti::cloud::PreDecomposedNx12 predec;
+    nexus::cloud::PreDecomposedNx12 predec;
 };
+
+struct AlignedIoBuffer {
+    uint8_t* ptr = nullptr;
+    size_t cap = 0;
+    ~AlignedIoBuffer() {
+        if (ptr) _aligned_free(ptr);
+    }
+    bool ensure(size_t need) noexcept {
+        const size_t aligned = (need + 4095u) & ~size_t(4095u);
+        if (ptr && cap >= aligned) return true;
+        if (ptr) {
+            _aligned_free(ptr);
+            ptr = nullptr;
+            cap = 0;
+        }
+        ptr = static_cast<uint8_t*>(_aligned_malloc(std::max<size_t>(aligned, 4096u), 4096u));
+        if (!ptr) return false;
+        cap = std::max<size_t>(aligned, 4096u);
+        return true;
+    }
+};
+
+static HANDLE get_thread_io_event() noexcept {
+    struct TlsEvent {
+        HANDLE h = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        ~TlsEvent() { if (h) CloseHandle(h); }
+    };
+    thread_local TlsEvent ev;
+    return ev.h;
+}
+
+static bool overlapped_read_all(HANDLE hfile, uint64_t offset, uint8_t* dst, size_t nbytes) noexcept {
+    if (hfile == INVALID_HANDLE_VALUE || !dst) return false;
+    HANDLE ev = get_thread_io_event();
+    if (!ev) return false;
+    size_t done = 0u;
+    while (done < nbytes) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(nbytes - done, 16u * 1024u * 1024u));
+        OVERLAPPED ov{};
+        const uint64_t pos = offset + done;
+        ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>(pos >> 32u);
+        ov.hEvent = ev;
+        ResetEvent(ev);
+        DWORD got = 0u;
+        if (!ReadFile(hfile, dst + done, chunk, &got, &ov)) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) return false;
+            if (!GetOverlappedResult(hfile, &ov, &got, TRUE)) return false;
+        }
+        if (got == 0u) return false;
+        done += got;
+    }
+    return true;
+}
+
+static bool overlapped_write_all(HANDLE hfile, uint64_t offset, const uint8_t* src, size_t nbytes) noexcept {
+    if (hfile == INVALID_HANDLE_VALUE || !src) return false;
+    HANDLE ev = get_thread_io_event();
+    if (!ev) return false;
+    size_t done = 0u;
+    while (done < nbytes) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(nbytes - done, 16u * 1024u * 1024u));
+        OVERLAPPED ov{};
+        const uint64_t pos = offset + done;
+        ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>(pos >> 32u);
+        ov.hEvent = ev;
+        ResetEvent(ev);
+        DWORD written = 0u;
+        if (!WriteFile(hfile, src + done, chunk, &written, &ov)) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) return false;
+            if (!GetOverlappedResult(hfile, &ov, &written, TRUE)) return false;
+        }
+        if (written != chunk) return false;
+        done += written;
+    }
+    return true;
+}
 
 struct DiskNx12Tensor {
     uint32_t rows = 0;
@@ -198,7 +287,8 @@ void run_cpu_nx12_gemm(OmniCpuPool& pool,
                        uint32_t cols,
                        uint32_t y_stride_cols,
                        uint32_t y_col_off) {
-    const bool use_avx2 = koliti::kernels::cpu_supports_avx2_fma();
+    const bool use_avx512_bf16 = nexus::kernels::cpu_supports_avx512_bf16();
+    const bool use_avx2 = !use_avx512_bf16 && nexus::kernels::cpu_supports_avx2_fma();
     const uint32_t nt = std::min<uint32_t>(pool.num_threads(), std::max<uint32_t>(1u, rows / 16u));
     // Chunk M in tiles of 16 tokens for optimal L1/L2 reuse!
     constexpr uint32_t kTileM = 16u;
@@ -217,13 +307,32 @@ void run_cpu_nx12_gemm(OmniCpuPool& pool,
             const uint32_t rb = (rows * tid) / nthr;
             const uint32_t re = (rows * (tid + 1u)) / nthr;
             if (rb >= re) return;
-            if (use_avx2) {
-                koliti::kernels::nexus_x12_expert_down_batch_avx2(
+            if (use_avx512_bf16) {
+#if defined(NEXUS_ENABLE_AVX512_KERNELS)
+                nexus::kernels::nexus_x12_expert_down_batch_avx512(
+                    blob, x_ptrs, ones, y_ptrs,
+                    static_cast<int>(mb), static_cast<int>(cols),
+                    static_cast<int>(rb), static_cast<int>(re), true);
+#else
+                if (nexus::kernels::cpu_supports_avx2_fma()) {
+                    nexus::kernels::nexus_x12_expert_down_batch_avx2(
+                        blob, x_ptrs, ones, y_ptrs,
+                        static_cast<int>(mb), static_cast<int>(cols),
+                        static_cast<int>(rb), static_cast<int>(re), true);
+                } else {
+                    nexus::kernels::nexus_x12_expert_down_batch_scalar(
+                        blob, x_ptrs, ones, y_ptrs,
+                        static_cast<int>(mb), static_cast<int>(cols),
+                        static_cast<int>(rb), static_cast<int>(re), true);
+                }
+#endif
+            } else if (use_avx2) {
+                nexus::kernels::nexus_x12_expert_down_batch_avx2(
                     blob, x_ptrs, ones, y_ptrs,
                     static_cast<int>(mb), static_cast<int>(cols),
                     static_cast<int>(rb), static_cast<int>(re), true);
             } else {
-                koliti::kernels::nexus_x12_expert_down_batch_scalar(
+                nexus::kernels::nexus_x12_expert_down_batch_scalar(
                     blob, x_ptrs, ones, y_ptrs,
                     static_cast<int>(mb), static_cast<int>(cols),
                     static_cast<int>(rb), static_cast<int>(re), true);
@@ -232,22 +341,89 @@ void run_cpu_nx12_gemm(OmniCpuPool& pool,
     }
 }
 
-struct NexusCloudHandle {
-    std::unique_ptr<koliti::cloud::NexusOpenClGpu> gpu;
-    std::unique_ptr<koliti::cloud::NexusCloudFabric> fabric;
+void run_cpu_quant_gemm(OmniCpuPool& pool,
+                        const CpuQuantTensor& qt,
+                        const float* x_f32,
+                        float* y_f32,
+                        uint32_t M,
+                        uint32_t N,
+                        uint32_t K) {
+    const uint32_t nb = K / 32u;
+    const uint32_t blk_bytes = (qt.qtype == 2) ? 18u : 34u;
+    const size_t row_stride = static_cast<size_t>(nb) * blk_bytes;
+    const uint32_t nt = std::min<uint32_t>(pool.num_threads(), std::max<uint32_t>(1u, N / 8u));
+    pool.parallel_for(nt, [&](uint32_t tid, uint32_t nthr) {
+        const uint32_t rb = (N * tid) / nthr;
+        const uint32_t re = (N * (tid + 1u)) / nthr;
+        for (uint32_t r = rb; r < re; ++r) {
+            const uint8_t* rp = qt.data.data() + static_cast<size_t>(r) * row_stride;
+            for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+                const uint32_t mc = std::min<uint32_t>(8u, M - m0);
+                float acc[8]{};
+                if (qt.qtype == 2) {
+                    // Q4_0: 18 B / 32 weights
+                    for (uint32_t b = 0u; b < nb; ++b) {
+                        const uint8_t* bp = rp + static_cast<size_t>(b) * 18u;
+                        const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
+                        const float d = nexus::kernels::fp16_bits_to_f32(dh);
+                        const uint32_t col0 = b * 32u;
+                        float blk[8]{};
+                        for (uint32_t j = 0u; j < 16u; ++j) {
+                            const uint8_t q = bp[2u + j];
+                            const float w0 = static_cast<float>(static_cast<int>(q & 0x0Fu) - 8);
+                            const float w1 = static_cast<float>(static_cast<int>(q >> 4u) - 8);
+                            for (uint32_t k = 0u; k < mc; ++k) {
+                                const float* xr = x_f32 + static_cast<size_t>(m0 + k) * K + col0;
+                                blk[k] += w0 * xr[j] + w1 * xr[j + 16u];
+                            }
+                        }
+                        for (uint32_t k = 0u; k < mc; ++k) acc[k] += d * blk[k];
+                    }
+                } else {
+                    // Q8_0: 34 B / 32 weights
+                    for (uint32_t b = 0u; b < nb; ++b) {
+                        const uint8_t* bp = rp + static_cast<size_t>(b) * 34u;
+                        const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
+                        const float d = nexus::kernels::fp16_bits_to_f32(dh);
+                        const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2u);
+                        const uint32_t col0 = b * 32u;
+                        float blk[8]{};
+                        for (uint32_t j = 0u; j < 32u; ++j) {
+                            const float w = static_cast<float>(qs[j]);
+                            for (uint32_t k = 0u; k < mc; ++k) {
+                                blk[k] += w * x_f32[static_cast<size_t>(m0 + k) * K + col0 + j];
+                            }
+                        }
+                        for (uint32_t k = 0u; k < mc; ++k) acc[k] += d * blk[k];
+                    }
+                }
+                for (uint32_t k = 0u; k < mc; ++k) {
+                    y_f32[static_cast<size_t>(m0 + k) * N + r] = acc[k];
+                }
+            }
+        }
+    });
+}
 
-    // Tier-1A: Built-in Local Multi-Core AVX2+FMA CPU RAM Pool
+struct NexusCloudHandle {
+    std::unique_ptr<nexus::cloud::NexusOpenClGpu> gpu;
+    std::unique_ptr<nexus::cloud::NexusCloudFabric> fabric;
+
+    // Tier-1A: Built-in Local Multi-Core AVX-512/AVX2 CPU RAM Pool
     bool cpu_enabled = false;
     OmniCpuPool cpu_pool;
     uint64_t cpu_ram_budget = 2048ull * 1024ull * 1024ull;
     uint64_t cpu_ram_used = 0ull;
     std::unordered_map<uint64_t, CpuNx12Tensor> cpu_tensors;
+    std::unordered_map<uint64_t, CpuQuantTensor> cpu_quant_tensors;
+    std::unordered_set<uint64_t> gpu_quant_tids;
 
-    // Tier-2: Single-Handle 4KB-Aligned SSD Vault Streaming + v16 Predictive OMNI-PREFETCH!
+    // Tier-2: Aligned Unbuffered Overlapped SSD Vault Streaming + Predictive OMNI-PREFETCH
     bool disk_enabled = false;
+    bool disk_unbuffered = false;
     std::string disk_vault_path;
     HANDLE disk_handle = INVALID_HANDLE_VALUE;
-    std::mutex disk_mu;
+    std::mutex disk_mu;       // Protects disk_tensors map & append cursor only (NOT ReadFile!)
     uint64_t disk_cursor = 0ull;
     uint64_t disk_bytes_used = 0ull;
     std::unordered_map<uint64_t, DiskNx12Tensor> disk_tensors;
@@ -311,22 +487,21 @@ struct NexusCloudHandle {
     std::string last_error;
 
     bool read_disk_blob(uint64_t offset, uint32_t bytes, std::vector<uint8_t>& out) {
-        if (disk_handle == INVALID_HANDLE_VALUE) return false;
-        out.resize(bytes);
-        std::lock_guard<std::mutex> lk(disk_mu);
-        LARGE_INTEGER li{};
-        li.QuadPart = static_cast<LONGLONG>(offset);
-        if (!SetFilePointerEx(disk_handle, li, nullptr, FILE_BEGIN)) return false;
-        uint8_t* p = out.data();
-        size_t rem = out.size();
-        while (rem > 0u) {
-            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(rem, 16u * 1024u * 1024u));
-            DWORD got = 0u;
-            if (!ReadFile(disk_handle, p, chunk, &got, nullptr) || got == 0u) return false;
-            p += got;
-            rem -= got;
+        if (disk_handle == INVALID_HANDLE_VALUE || bytes == 0u) return false;
+        const size_t read_len = disk_unbuffered
+            ? ((static_cast<size_t>(bytes) + 4095u) & ~size_t(4095u))
+            : static_cast<size_t>(bytes);
+        // Lock-free concurrent ReadFile with OVERLAPPED offset (no global mutex held during I/O!).
+        if (disk_unbuffered) {
+            thread_local AlignedIoBuffer tl_bounce;
+            if (!tl_bounce.ensure(read_len)) return false;
+            if (!overlapped_read_all(disk_handle, offset, tl_bounce.ptr, read_len)) return false;
+            out.resize(bytes);
+            std::memcpy(out.data(), tl_bounce.ptr, bytes);
+            return true;
         }
-        return true;
+        out.resize(bytes);
+        return overlapped_read_all(disk_handle, offset, out.data(), bytes);
     }
 
     void start_fab_worker() {
@@ -416,7 +591,7 @@ struct NexusCloudHandle {
                 if (!found) continue;
                 PfReadyItem item{};
                 if (read_disk_blob(meta.offset, meta.bytes, item.blob)) {
-                    (void)koliti::cloud::NexusOpenClGpu::decompose_nx12_blob(
+                    (void)nexus::cloud::NexusOpenClGpu::decompose_nx12_blob(
                         item.blob.data(), item.blob.size(), item.predec);
                     std::lock_guard<std::mutex> lk(pf_mu);
                     while (pf_ready.size() >= 4u && !pf_ready_order.empty()) {
@@ -551,24 +726,32 @@ uint64_t parse_query_u64(const std::string& ep, const char* key, uint64_t def_va
 }
 
 bool append_disk_vault(NexusCloudHandle* h, uint64_t tid, uint32_t rows, uint32_t cols, const std::vector<uint8_t>& blob) {
-    if (!h || !h->disk_enabled || h->disk_handle == INVALID_HANDLE_VALUE) return false;
-    std::lock_guard<std::mutex> lk(h->disk_mu);
-    const uint64_t off = (h->disk_cursor + 4095ull) & ~4095ull;
-    LARGE_INTEGER li{};
-    li.QuadPart = static_cast<LONGLONG>(off);
-    if (!SetFilePointerEx(h->disk_handle, li, nullptr, FILE_BEGIN)) return false;
-    const uint8_t* p = blob.data();
-    size_t rem = blob.size();
-    while (rem > 0u) {
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(rem, 16u * 1024u * 1024u));
-        DWORD written = 0u;
-        if (!WriteFile(h->disk_handle, p, chunk, &written, nullptr) || written != chunk) return false;
-        p += written;
-        rem -= written;
+    if (!h || !h->disk_enabled || h->disk_handle == INVALID_HANDLE_VALUE || blob.empty()) return false;
+    const size_t raw_sz = blob.size();
+    const size_t write_sz = h->disk_unbuffered ? ((raw_sz + 4095u) & ~size_t(4095u)) : raw_sz;
+    uint64_t off = 0ull;
+    {
+        std::lock_guard<std::mutex> lk(h->disk_mu);
+        off = (h->disk_cursor + 4095ull) & ~4095ull;
+        h->disk_cursor = off + write_sz;
     }
-    h->disk_cursor = off + blob.size();
-    h->disk_bytes_used += blob.size();
-    h->disk_tensors[tid] = DiskNx12Tensor{rows, cols, off, static_cast<uint32_t>(blob.size())};
+    bool ok = false;
+    if (h->disk_unbuffered) {
+        thread_local AlignedIoBuffer tl_wr;
+        if (tl_wr.ensure(write_sz)) {
+            std::memcpy(tl_wr.ptr, blob.data(), raw_sz);
+            if (write_sz > raw_sz) std::memset(tl_wr.ptr + raw_sz, 0, write_sz - raw_sz);
+            ok = overlapped_write_all(h->disk_handle, off, tl_wr.ptr, write_sz);
+        }
+    } else {
+        ok = overlapped_write_all(h->disk_handle, off, blob.data(), raw_sz);
+    }
+    if (!ok) return false;
+    {
+        std::lock_guard<std::mutex> lk(h->disk_mu);
+        h->disk_bytes_used += raw_sz;
+        h->disk_tensors[tid] = DiskNx12Tensor{rows, cols, off, static_cast<uint32_t>(raw_sz)};
+    }
     return true;
 }
 
@@ -616,12 +799,21 @@ NEXUS_CLOUD_API void* nexus_cloud_create(const char* endpoints_csv, uint32_t tim
                 std::snprintf(vpath, sizeof(vpath), "%s\\nexus_omni_vault_%lu.nxv", dir.c_str(), static_cast<unsigned long>(GetCurrentProcessId()));
                 HANDLE vh = CreateFileA(
                     vpath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
-                    FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                    FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE |
+                    FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                bool unbuf = (vh != INVALID_HANDLE_VALUE);
+                if (vh == INVALID_HANDLE_VALUE) {
+                    vh = CreateFileA(
+                        vpath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE |
+                        FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                }
                 if (vh != INVALID_HANDLE_VALUE) {
                     h->disk_enabled = true;
+                    h->disk_unbuffered = unbuf;
                     h->disk_vault_path = vpath;
                     h->disk_handle = vh;
-                    // Also make sure CPU pool is running so streamed SSD tensors execute on AVX2!
+                    // Also make sure CPU pool is running so streamed SSD tensors execute on SIMD!
                     h->cpu_enabled = true;
                 }
             }
@@ -631,7 +823,7 @@ NEXUS_CLOUD_API void* nexus_cloud_create(const char* endpoints_csv, uint32_t tim
     }
 
     if (want_gpu) {
-        auto g = std::make_unique<koliti::cloud::NexusOpenClGpu>();
+        auto g = std::make_unique<nexus::cloud::NexusOpenClGpu>();
         std::string gerr;
         if (g->init(gpu_dev, gpu_vram_budget, &gerr)) {
             h->gpu = std::move(g);
@@ -661,8 +853,8 @@ NEXUS_CLOUD_API void* nexus_cloud_create(const char* endpoints_csv, uint32_t tim
     }
 
     if (!net_eps.empty()) {
-        auto fab = std::make_unique<koliti::cloud::NexusCloudFabric>();
-        koliti::cloud::NexusCloudConfig cfg{};
+        auto fab = std::make_unique<nexus::cloud::NexusCloudFabric>();
+        nexus::cloud::NexusCloudConfig cfg{};
         cfg.endpoints = std::move(net_eps);
         cfg.enable_async_replicate = false;
         cfg.force_remote_always = true;
@@ -724,6 +916,15 @@ static void erase_existing_tensor(NexusCloudHandle* h, uint64_t tensor_id) {
         h->split_tensors.erase(sit);
     }
     h->fabric_tids.erase(tensor_id);
+    if (h->gpu_quant_tids.erase(tensor_id) != 0u && h->gpu) {
+        h->gpu->remove_quant_tensor(tensor_id);
+    }
+    auto qit = h->cpu_quant_tensors.find(tensor_id);
+    if (qit != h->cpu_quant_tensors.end()) {
+        const uint64_t sz = qit->second.data.size();
+        if (h->cpu_ram_used >= sz) h->cpu_ram_used -= sz; else h->cpu_ram_used = 0ull;
+        h->cpu_quant_tensors.erase(qit);
+    }
     if (h->disk_enabled) {
         std::lock_guard<std::mutex> dlk(h->disk_mu);
         h->disk_tensors.erase(tensor_id);
@@ -787,11 +988,11 @@ NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_omni_bf16(void* handle,
 
             if (r_cpu > 0u) {
                 const uint16_t* cpu_src = src_bf16 + static_cast<size_t>(r_gpu) * cols;
-                if (koliti::klt3::nexus_x12_encode_bf16_compact(cpu_src, r_cpu, cols, st.cpu_part.blob)) {
+                if (nexus::klt3::nexus_x12_encode_bf16_compact(cpu_src, r_cpu, cols, st.cpu_part.blob)) {
                     st.cpu_part.rows = r_cpu;
                     st.cpu_part.cols = cols;
                     st.cpu_rows = r_cpu;
-                    (void)koliti::cloud::NexusOpenClGpu::decompose_nx12_blob(
+                    (void)nexus::cloud::NexusOpenClGpu::decompose_nx12_blob(
                         st.cpu_part.blob.data(), st.cpu_part.blob.size(), st.cpu_part.predec);
                 } else {
                     ok = false;
@@ -841,7 +1042,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_omni_bf16(void* handle,
     }
     if (has_cpu) {
         std::vector<uint8_t> blob;
-        if (koliti::klt3::nexus_x12_encode_bf16_compact(src_bf16, rows, cols, blob)) {
+        if (nexus::klt3::nexus_x12_encode_bf16_compact(src_bf16, rows, cols, blob)) {
             if (h->cpu_ram_used + blob.size() <= h->cpu_ram_budget) {
                 erase_existing_tensor(h, tensor_id);
                 const size_t bsz = blob.size();
@@ -849,7 +1050,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_omni_bf16(void* handle,
                 ct.rows = rows;
                 ct.cols = cols;
                 ct.blob = std::move(blob);
-                (void)koliti::cloud::NexusOpenClGpu::decompose_nx12_blob(
+                (void)nexus::cloud::NexusOpenClGpu::decompose_nx12_blob(
                     ct.blob.data(), ct.blob.size(), ct.predec);
                 h->cpu_tensors[tensor_id] = std::move(ct);
                 h->cpu_ram_used += bsz;
@@ -872,7 +1073,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_omni_bf16(void* handle,
     }
     if (h->disk_enabled) {
         std::vector<uint8_t> blob;
-        if (koliti::klt3::nexus_x12_encode_bf16_compact(src_bf16, rows, cols, blob)) {
+        if (nexus::klt3::nexus_x12_encode_bf16_compact(src_bf16, rows, cols, blob)) {
             erase_existing_tensor(h, tensor_id);
             if (append_disk_vault(h, tensor_id, rows, cols, blob)) {
                 h->total_raw_bf16_bytes += static_cast<uint64_t>(rows) * cols * 2ull;
@@ -1041,7 +1242,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
         }
         if (!got_prefetched) {
             if (!h->read_disk_blob(dmeta.offset, dmeta.bytes, item.blob)) return 0;
-            (void)koliti::cloud::NexusOpenClGpu::decompose_nx12_blob(item.blob.data(), item.blob.size(), item.predec);
+            (void)nexus::cloud::NexusOpenClGpu::decompose_nx12_blob(item.blob.data(), item.blob.size(), item.predec);
         }
         if (M >= 16u && h->gpu && h->gpu->is_ready() &&
             h->gpu->stream_linear_predec_host(tensor_id, item.predec, item.blob.data(), item.blob.size(),
@@ -1148,7 +1349,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16_io(void* handle,
                 }
                 if (!got_pf) {
                     if (!h->read_disk_blob(dmeta.offset, dmeta.bytes, item.blob)) return 0;
-                    (void)koliti::cloud::NexusOpenClGpu::decompose_nx12_blob(item.blob.data(), item.blob.size(), item.predec);
+                    (void)nexus::cloud::NexusOpenClGpu::decompose_nx12_blob(item.blob.data(), item.blob.size(), item.predec);
                 }
                 if (h->gpu->stream_linear_predec_bf16io(tensor_id, item.predec, item.blob.data(), item.blob.size(),
                                                         x_bf16, y_bf16, M, rows, cols, bias_ptr, rows, 0u, &h->last_error)) {
@@ -1197,25 +1398,93 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16_io(void* handle,
         }
     }
 
-    // Exact FP32 fallback (for M < 16, CPU-only, or SHM/TCP fabric splits)
+    // Exact FP32 fallback (thread_local reusable scratch avoids per-call heap churn!)
     const size_t x_n = static_cast<size_t>(M) * cols;
     const size_t y_n = static_cast<size_t>(M) * rows;
-    std::vector<float> xf(x_n), yf(y_n);
+    thread_local std::vector<float> tl_xf;
+    thread_local std::vector<float> tl_yf;
+    if (tl_xf.size() < x_n) tl_xf.resize(x_n);
+    if (tl_yf.size() < y_n) tl_yf.resize(y_n);
     for (size_t i = 0u; i < x_n; ++i) {
         const uint32_t bits = static_cast<uint32_t>(x_bf16[i]) << 16u;
-        std::memcpy(&xf[i], &bits, sizeof(float));
+        std::memcpy(&tl_xf[i], &bits, sizeof(float));
     }
-    if (!nexus_cloud_linear_bf16(handle, tensor_id, xf.data(), yf.data(), M, rows, cols)) return 0;
+    if (!nexus_cloud_linear_bf16(handle, tensor_id, tl_xf.data(), tl_yf.data(), M, rows, cols)) return 0;
     if (bias_ptr) {
         for (uint32_t m = 0u; m < M; ++m) {
-            float* yr = yf.data() + static_cast<size_t>(m) * rows;
+            float* yr = tl_yf.data() + static_cast<size_t>(m) * rows;
             uint16_t* ob = y_bf16 + static_cast<size_t>(m) * rows;
             for (uint32_t r = 0u; r < rows; ++r) ob[r] = f32_to_bf16_rne_host(yr[r] + bias_ptr[r]);
         }
     } else {
-        for (size_t i = 0u; i < y_n; ++i) y_bf16[i] = f32_to_bf16_rne_host(yf[i]);
+        for (size_t i = 0u; i < y_n; ++i) y_bf16[i] = f32_to_bf16_rne_host(tl_yf[i]);
     }
     return 1;
+}
+
+// Quantized tensor upload (qtype == 2: Q4_0 [18 B / 32], qtype == 8: Q8_0 [34 B / 32]).
+// Routes to OpenCL 2.0 GPU when ready and within VRAM budget, else CPU RAM pool.
+NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_quant(void* handle,
+                                                     uint64_t tensor_id,
+                                                     int32_t qtype,
+                                                     const uint8_t* data_ptr,
+                                                     uint64_t data_bytes,
+                                                     uint32_t rows,
+                                                     uint32_t cols) {
+    if (!handle || !data_ptr || rows == 0u || cols == 0u || (cols % 32u) != 0u) return 0;
+    uint64_t blk_bytes = 0ull;
+    if (qtype == 2) blk_bytes = 18ull;
+    else if (qtype == 8) blk_bytes = 34ull;
+    else return 0;
+    const uint64_t expected = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols / 32u) * blk_bytes;
+    if (data_bytes < expected) return 0;
+
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    if (h->gpu && h->gpu->is_ready()) {
+        std::string gerr;
+        if (h->gpu->put_tensor_quant(tensor_id, qtype, data_ptr, expected, rows, cols, &gerr)) {
+            erase_existing_tensor(h, tensor_id);
+            h->gpu_quant_tids.insert(tensor_id);
+            return 1;  // Tier-0 OpenCL GPU
+        }
+        h->last_error = gerr;
+    }
+    if (h->cpu_enabled && h->cpu_ram_used + expected <= h->cpu_ram_budget) {
+        erase_existing_tensor(h, tensor_id);
+        CpuQuantTensor qt{};
+        qt.qtype = qtype;
+        qt.rows = rows;
+        qt.cols = cols;
+        qt.data.assign(data_ptr, data_ptr + expected);
+        h->cpu_ram_used += expected;
+        h->cpu_quant_tensors[tensor_id] = std::move(qt);
+        return 3;  // Tier-1A Local CPU RAM
+    }
+    return 0;
+}
+
+// Quantized linear execution Y[M, N] = X[M, K] @ W[N, K]^T for Q4_0 (qtype=2) and Q8_0 (qtype=8).
+NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
+                                                     uint64_t tensor_id,
+                                                     const float* x_f32,
+                                                     float* y_f32,
+                                                     uint32_t M,
+                                                     uint32_t N,
+                                                     uint32_t K) {
+    if (!handle || !x_f32 || !y_f32 || M == 0u || N == 0u || K == 0u || (K % 32u) != 0u) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    if (h->gpu && h->gpu->is_ready() && h->gpu_quant_tids.count(tensor_id) != 0u) {
+        h->stat_gpu_calls++;
+        return h->gpu->linear_quant_host(tensor_id, x_f32, y_f32, M, N, K, &h->last_error) ? 1 : 0;
+    }
+    auto qit = h->cpu_quant_tensors.find(tensor_id);
+    if (qit != h->cpu_quant_tensors.end()) {
+        if (N > qit->second.rows || K != qit->second.cols) return 0;
+        run_cpu_quant_gemm(h->cpu_pool, qit->second, x_f32, y_f32, M, N, K);
+        h->stat_cpu_calls++;
+        return 1;
+    }
+    return 0;
 }
 
 NEXUS_CLOUD_API int32_t nexus_cloud_get_omni_stats(void* handle, char* out_json, uint32_t cap) {
@@ -1226,7 +1495,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_get_omni_stats(void* handle, char* out_json,
     const uint32_t fab_w = h->fabric ? static_cast<uint32_t>(h->fabric->stats().workers_alive) : 0u;
     std::snprintf(
         out_json, cap,
-        "{\"engine\":\"KOLITI-NEXUS v19 OMNI-CLOUD SINGULARITY-OMEGA\","
+        "{\"engine\":\"NEXUS v25.0 OMNI-CLOUD\","
         "\"tiers\":{\"gpu\":%s,\"cpu_avx2\":%s,\"cpu_threads\":%u,\"shm_tcp_workers\":%u,\"ssd_vault\":%s},"
         "\"tensors\":{\"gpu\":%zu,\"cpu\":%zu,\"shm_tcp\":%zu,\"ssd_vault\":%zu,\"omni_split\":%zu},"
         "\"memory_mb\":{\"gpu_vram_used\":%llu,\"cpu_ram_used\":%llu,\"ssd_vault_used\":%llu,"
@@ -1361,9 +1630,9 @@ NEXUS_CLOUD_API void nexus_gpu_finish(void* handle) {
 
 NEXUS_CLOUD_API int32_t nexus_gpu_transformer_forward(
     void* handle,
-    const koliti::cloud::GpuTransformerLayerDesc* layers,
+    const nexus::cloud::GpuTransformerLayerDesc* layers,
     uint32_t n_layers,
-    const koliti::cloud::GpuTransformerWorkDesc* ws,
+    const nexus::cloud::GpuTransformerWorkDesc* ws,
     const float* x_host_f32,
     uint32_t M,
     uint32_t pos_start,
@@ -1466,7 +1735,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_dev_bf16(void* handle, uint64_t tenso
         }
         if (!got_pf) {
             if (!h->read_disk_blob(dmeta.offset, dmeta.bytes, item.blob)) return 0;
-            (void)koliti::cloud::NexusOpenClGpu::decompose_nx12_blob(item.blob.data(), item.blob.size(), item.predec);
+            (void)nexus::cloud::NexusOpenClGpu::decompose_nx12_blob(item.blob.data(), item.blob.size(), item.predec);
         }
         const bool ok = h->gpu->stream_linear_predec_dev_bf16(
             tensor_id, item.predec, item.blob.data(), item.blob.size(),

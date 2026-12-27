@@ -9,7 +9,7 @@
 
 #include "klt3/klt3_format.hpp"
 
-namespace koliti::io {
+namespace nexus::io {
 
 // RAII 4 KiB-page-aligned buffer backed by VirtualAlloc for Win32 FILE_FLAG_NO_BUFFERING DMA.
 class SectorBuffer {
@@ -130,4 +130,4 @@ private:
     size_t buf_valid_ = 0;
 };
 
-}  // namespace koliti::io
+}  // namespace nexus::io

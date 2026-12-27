@@ -8,7 +8,7 @@
 #include "klt3/crc32_sha256.hpp"
 #include "klt3/klt12_scq.hpp"
 
-namespace koliti::klt3 {
+namespace nexus::klt3 {
 
 namespace {
 
@@ -869,4 +869,4 @@ bool Klt3Reader::load_klt12_experts_sidecar(const std::string& sidecar_path_utf8
     return true;
 }
 
-}  // namespace koliti::klt3
+}  // namespace nexus::klt3

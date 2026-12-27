@@ -1,9 +1,9 @@
-// Isolated /arch:AVX512 TU for runtime-dispatched NEXUS BF16-X12 CPU MoE kernels (NEXUS-ZEN4-BF16).
+// Isolated /arch:AVX512 TU for runtime-dispatched NEXUS BF16-X12 CPU MoE kernels.
 // Breakthrough zero-cross-lane-shuffle 256-bit byte assembly:
 //   hi_byte = (pa & 0x80) | (exp >> 1)
 //   lo_byte = ((exp & 1) << 7) | ((pa & 7) << 4) | mlo
 //   vpunpcklbw/vpunpckhbw -> exact [0..7, 16..23, 8..15, 24..31] packed IEEE-754 BF16!
-// On AMD Zen 4 / Intel AVX512_BF16 CPUs (runtime CPUID leaf 7 subleaf 1 EAX bit 5), feeds
+// On AVX512_BF16 CPUs (checked via baseline `cpu_supports_avx512_bf16()`), feeds
 // directly into native hardware `_mm512_dpbf16_ps` (vdpbf16ps) with ZERO 512-bit shuffles,
 // ZERO ZMM stack spills, and 1 instruction per 32 weights!
 // Falls back cleanly to zero-spill 1-row FP32 AVX-512 FMA when AVX512_BF16 is absent.
@@ -12,45 +12,20 @@
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
 
 #include <immintrin.h>
-#ifdef _MSC_VER
-#include <intrin.h>
-#endif
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 
-namespace koliti::kernels {
+namespace nexus::kernels {
 
 namespace {
 
-using namespace koliti::klt3;
+using namespace nexus::klt3;
 
 static inline bool cpu_has_avx512_bf16() noexcept {
-    static std::atomic<int> cached{0};  // 0 = unknown, 1 = no, 2 = yes
-    int v = cached.load(std::memory_order_relaxed);
-    if (v != 0) return (v == 2);
-    bool has = false;
-#if defined(_MSC_VER)
-    int regs[4]{0, 0, 0, 0};
-    __cpuidex(regs, 0, 0);
-    if (regs[0] >= 7) {
-        int r7_0[4]{0, 0, 0, 0};
-        __cpuidex(r7_0, 7, 0);
-        if (r7_0[0] >= 1) {
-            int r7_1[4]{0, 0, 0, 0};
-            __cpuidex(r7_1, 7, 1);
-            // CPUID.(EAX=7, ECX=1):EAX[bit 5] == AVX512_BF16
-            has = ((r7_1[0] & (1 << 5)) != 0);
-        }
-    }
-#elif defined(__GNUC__) || defined(__clang__)
-    has = __builtin_cpu_supports("avx512bf16");
-#endif
-    cached.store(has ? 2 : 1, std::memory_order_relaxed);
-    return has;
+    return cpu_supports_avx512_bf16();
 }
 
 // Pack 32 FP32 elements [0..31] into 32 BF16 elements in exact vpunpcklbw/vpunpckhbw order:
@@ -180,7 +155,7 @@ void nexus_x12_expert_gate_up_swiglu_batch_avx512(const uint8_t* gate_nx12,
 
     constexpr int kMaxStackDim = 4096;
     if (cpu_has_avx512_bf16() && hidden_dim <= kMaxStackDim) {
-        // Native Zen 4 / AVX512_BF16 path: pre-pack up to 4 tokens of X into L1d (4 KiB/tok),
+        // Native AVX512_BF16 path: pre-pack up to 4 tokens of X into L1d (4 KiB/tok),
         // then stream 1 row at a time with ZERO ZMM spills and 1 vdpbf16ps per 32 weights!
         alignas(64) uint16_t x_bf16_buf[4][kMaxStackDim];
         for (int t0 = 0; t0 < n_toks; t0 += 4) {
@@ -365,7 +340,7 @@ void nexus_x12_expert_down_batch_avx512(const uint8_t* down_nx12,
 
     constexpr int kMaxStackFfn = 2048;
     if (cpu_has_avx512_bf16() && ffn_dim <= kMaxStackFfn) {
-        // Native Zen 4 / AVX512_BF16 path: pre-pack inter [512] into 1 KiB L1d buffer,
+        // Native AVX512_BF16 path: pre-pack inter [512] into 1 KiB L1d buffer,
         // stream rows with 1 vdpbf16ps per 32 weights and ZERO ZMM spills!
         alignas(64) uint16_t i_bf16_buf[4][kMaxStackFfn];
         for (int t0 = 0; t0 < n_toks; t0 += 4) {
@@ -526,4 +501,4 @@ void nexus_x12_expert_down_batch_avx512(const uint8_t* down_nx12,
     }
 }
 
-}  // namespace koliti::kernels
+}  // namespace nexus::kernels

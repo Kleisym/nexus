@@ -28,7 +28,7 @@
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
 #include "klt3/nexus_bf16_x12.hpp"
 
-namespace koliti::cloud {
+namespace nexus::cloud {
 
 namespace {
 
@@ -193,9 +193,9 @@ struct WorkerPeer {
         close_transport_locked();
         if (parsed.is_shm) {
             const size_t total_shm = sizeof(Nxc2ShmControl) + 2ull * kNxc2ShmMaxPayloadBytes;
-            const std::string map_name = "Local\\KolitiNexusShm_" + parsed.host_or_shm;
-            const std::string ev_req_name = "Local\\KolitiNexusReq_" + parsed.host_or_shm;
-            const std::string ev_rsp_name = "Local\\KolitiNexusRsp_" + parsed.host_or_shm;
+            const std::string map_name = "Local\\NexusCloudShm_" + parsed.host_or_shm;
+            const std::string ev_req_name = "Local\\NexusCloudReq_" + parsed.host_or_shm;
+            const std::string ev_rsp_name = "Local\\NexusCloudRsp_" + parsed.host_or_shm;
             shm_map = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, map_name.c_str());
             if (!shm_map) return false;
             shm_view = MapViewOfFile(shm_map, FILE_MAP_ALL_ACCESS, 0, 0, total_shm);
@@ -1339,4 +1339,4 @@ bool run_nexus_cloud_fabric_cpu_tests(std::string* report_out) {
     return all_ok;
 }
 
-}  // namespace koliti::cloud
+}  // namespace nexus::cloud

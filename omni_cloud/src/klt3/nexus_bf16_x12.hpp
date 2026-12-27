@@ -1,6 +1,6 @@
 #pragma once
 
-// Clean-room KOLITI NEXUS BF16-X12 Bit-Exact Lossless Codec (CodecId = 17).
+// Clean-room NEXUS BF16-X12 Bit-Exact Lossless Codec (CodecId = 17).
 //
 // Guarantees `memcmp == 0` bit-for-bit IEEE-754 BF16 reconstruction across all 65,536
 // possible 16-bit patterns while cutting VRAM, RAM, and NVMe bandwidth by ~25% (12.02 bpw):
@@ -20,16 +20,16 @@
 #include "kernels/geometry.hpp"
 #include "kernels/q2_0_moe_sm89.hpp"
 
-namespace koliti::klt3 {
+namespace nexus::klt3 {
 
 inline constexpr uint32_t kNexusX12BlockElems = 32u;
 inline constexpr uint8_t kCodecIdNexusBf16X12 = 17u;
 inline constexpr char kNexusX12Magic[4] = {'N', 'X', '1', '2'};
 
 #ifdef __CUDACC__
-#define KOLITI_NX12_HD __host__ __device__
+#define NEXUS_NX12_HD __host__ __device__
 #else
-#define KOLITI_NX12_HD
+#define NEXUS_NX12_HD
 #endif
 
 #pragma pack(push, 4)
@@ -52,27 +52,27 @@ struct NexusX12MatHeader {
 
 static_assert(sizeof(NexusX12MatHeader) == 64u, "NexusX12MatHeader must be exactly 64 bytes");
 
-KOLITI_NX12_HD constexpr size_t nexus_x12_align16(size_t v) noexcept {
+NEXUS_NX12_HD constexpr size_t nexus_x12_align16(size_t v) noexcept {
     return (v + 15u) & ~size_t(15);
 }
 
-KOLITI_NX12_HD constexpr size_t nexus_x12_align4k(size_t v) noexcept {
+NEXUS_NX12_HD constexpr size_t nexus_x12_align4k(size_t v) noexcept {
     return (v + 4095u) & ~size_t(4095);
 }
 
-KOLITI_NX12_HD constexpr size_t nexus_x12_plane_a_bytes(uint32_t rows, uint32_t cols) noexcept {
+NEXUS_NX12_HD constexpr size_t nexus_x12_plane_a_bytes(uint32_t rows, uint32_t cols) noexcept {
     return static_cast<size_t>(rows) * static_cast<size_t>(cols);
 }
 
-KOLITI_NX12_HD constexpr size_t nexus_x12_plane_b_bytes(uint32_t rows, uint32_t cols) noexcept {
+NEXUS_NX12_HD constexpr size_t nexus_x12_plane_b_bytes(uint32_t rows, uint32_t cols) noexcept {
     return static_cast<size_t>(rows) * static_cast<size_t>(cols / 2u);
 }
 
-KOLITI_NX12_HD constexpr size_t nexus_x12_esc_row_off_bytes(uint32_t rows) noexcept {
+NEXUS_NX12_HD constexpr size_t nexus_x12_esc_row_off_bytes(uint32_t rows) noexcept {
     return nexus_x12_align16(static_cast<size_t>(rows + 1u) * sizeof(uint32_t));
 }
 
-KOLITI_NX12_HD constexpr size_t nexus_x12_header_and_planes_bytes(uint32_t rows, uint32_t cols) noexcept {
+NEXUS_NX12_HD constexpr size_t nexus_x12_header_and_planes_bytes(uint32_t rows, uint32_t cols) noexcept {
     const size_t pa_off = sizeof(NexusX12MatHeader);
     const size_t pb_off = nexus_x12_align16(pa_off + nexus_x12_plane_a_bytes(rows, cols));
     const size_t ero_off = nexus_x12_align16(pb_off + nexus_x12_plane_b_bytes(rows, cols));
@@ -80,30 +80,30 @@ KOLITI_NX12_HD constexpr size_t nexus_x12_header_and_planes_bytes(uint32_t rows,
 }
 
 // Fixed 4 KiB-aligned MoE matrix slot size guaranteeing >= 1.56% escape budget (>35x real BF16 headroom).
-KOLITI_NX12_HD constexpr size_t nexus_x12_moe_matrix_fixed_bytes(uint32_t rows, uint32_t cols) noexcept {
+NEXUS_NX12_HD constexpr size_t nexus_x12_moe_matrix_fixed_bytes(uint32_t rows, uint32_t cols) noexcept {
     const size_t base = nexus_x12_header_and_planes_bytes(rows, cols);
     const size_t numel = static_cast<size_t>(rows) * static_cast<size_t>(cols);
     const size_t min_esc = (numel / 64u) > 8192u ? (numel / 64u) : 8192u;
     return nexus_x12_align4k(base + min_esc);
 }
 
-KOLITI_NX12_HD constexpr size_t nexus_x12_gate_bytes(uint32_t hidden_dim, uint32_t ffn_dim) noexcept {
+NEXUS_NX12_HD constexpr size_t nexus_x12_gate_bytes(uint32_t hidden_dim, uint32_t ffn_dim) noexcept {
     return nexus_x12_moe_matrix_fixed_bytes(ffn_dim, hidden_dim);
 }
 
-KOLITI_NX12_HD constexpr size_t nexus_x12_down_bytes(uint32_t hidden_dim, uint32_t ffn_dim) noexcept {
+NEXUS_NX12_HD constexpr size_t nexus_x12_down_bytes(uint32_t hidden_dim, uint32_t ffn_dim) noexcept {
     return nexus_x12_moe_matrix_fixed_bytes(hidden_dim, ffn_dim);
 }
 
-KOLITI_NX12_HD constexpr size_t nexus_x12_expert_total_bytes(
+NEXUS_NX12_HD constexpr size_t nexus_x12_expert_total_bytes(
     uint32_t hidden_dim = 2048u,
     uint32_t ffn_dim = 512u) noexcept {
     return nexus_x12_gate_bytes(hidden_dim, ffn_dim) * 2u + nexus_x12_down_bytes(hidden_dim, ffn_dim);
 }
 
-#undef KOLITI_NX12_HD
+#undef NEXUS_NX12_HD
 
-// Exact geometry verification for Qwen4-35B-A3B (H=2048, F=512):
+// Exact geometry verification for reference MoE expert (H=2048, F=512):
 //   gate/up: 1,593,344 B (389 x 4 KiB sectors), down: 1,601,536 B (391 x 4 KiB sectors)
 //   total:   4,788,224 B (1,169 x 4 KiB sectors, 4.566 MiB vs 6.000 MiB raw BF16!)
 static_assert(nexus_x12_gate_bytes(2048u, 512u) == 1593344u,
@@ -111,7 +111,7 @@ static_assert(nexus_x12_gate_bytes(2048u, 512u) == 1593344u,
 static_assert(nexus_x12_down_bytes(2048u, 512u) == 1601536u,
               "NEXUS BF16-X12 down_bytes(2048, 512) must be 1,601,536 B");
 static_assert(nexus_x12_expert_total_bytes(2048u, 512u) == 4788224u,
-              "NEXUS BF16-X12 Qwen4-35B expert size must be 4,788,224 B (exact 1,169 x 4 KiB sectors)");
+              "NEXUS BF16-X12 reference MoE expert size must be 4,788,224 B (exact 1,169 x 4 KiB sectors)");
 
 inline kernels::Q2_0ExpertPtrs make_coalesced_nexus_x12_expert(const uint8_t* base,
                                                                int hidden_dim,
@@ -168,4 +168,4 @@ bool nexus_x12_gemm_ref(const uint8_t* blob,
 //   - Exact FP32 GEMM parity vs raw BF16 reference (max_abs_diff == 0.0)
 bool run_nexus_x12_cpu_tests(std::string* report_out = nullptr);
 
-}  // namespace koliti::klt3
+}  // namespace nexus::klt3

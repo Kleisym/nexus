@@ -7,13 +7,18 @@
 #include <numeric>
 #include <sstream>
 
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+#include <atomic>
+
 #include "kernels/ggml_quant.hpp"
-#ifndef KOLITI_NEXUS_PACK_DLL
+#ifndef NEXUS_PACK_DLL
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
 #include "kernels/q2_0_moe_avx512.hpp"
 #endif
 
-namespace koliti::klt3 {
+namespace nexus::klt3 {
 
 namespace {
 
@@ -366,7 +371,7 @@ bool run_nexus_x12_cpu_tests(std::string* report_out) {
         }
         ck(max_err == 0.0f, "NX12.7 GEMM exact bit-identical parity vs raw BF16 (max_err == 0.0)");
 
-#ifndef KOLITI_NEXUS_PACK_DLL
+#ifndef NEXUS_PACK_DLL
         // T4: AVX-512 vs Scalar MoE parity (2-row/4-row register-blocked + n_toks=1,2,4) on AVX-512 hosts
         if (kernels::cpu_supports_avx512_nexus()) {
             const int H = 256, F = 128;
@@ -432,9 +437,84 @@ bool run_nexus_x12_cpu_tests(std::string* report_out) {
     return all_ok;
 }
 
-}  // namespace koliti::klt3
+}  // namespace nexus::klt3
 
-namespace koliti::kernels {
+namespace nexus::kernels {
+
+// Baseline (non-AVX2 / non-AVX-512) runtime CPUID helpers safe on any x86-64 CPU.
+bool cpu_supports_avx2_fma() noexcept {
+    static std::atomic<int> cached{0};
+    const int v = cached.load(std::memory_order_relaxed);
+    if (v != 0) return (v == 2);
+    bool has = false;
+#if defined(_MSC_VER)
+    int regs[4]{0, 0, 0, 0};
+    __cpuidex(regs, 0, 0);
+    if (regs[0] >= 7) {
+        int r1[4]{0, 0, 0, 0};
+        __cpuidex(r1, 1, 0);
+        const bool os_avx = ((r1[2] & (1 << 27)) != 0) && ((_xgetbv(0) & 0x6) == 0x6);
+        const bool fma = (r1[2] & (1 << 12)) != 0;
+        int r7[4]{0, 0, 0, 0};
+        __cpuidex(r7, 7, 0);
+        const bool avx2 = (r7[1] & (1 << 5)) != 0;
+        has = os_avx && fma && avx2;
+    }
+#elif defined(__GNUC__) || defined(__clang__)
+    has = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#endif
+    cached.store(has ? 2 : 1, std::memory_order_relaxed);
+    return has;
+}
+
+bool cpu_supports_avx512_nexus() noexcept {
+    static std::atomic<int> cached{0};
+    const int v = cached.load(std::memory_order_relaxed);
+    if (v != 0) return (v == 2);
+    bool has = false;
+#if defined(_MSC_VER)
+    int regs[4]{0, 0, 0, 0};
+    __cpuidex(regs, 0, 0);
+    if (regs[0] >= 7) {
+        int r1[4]{0, 0, 0, 0};
+        __cpuidex(r1, 1, 0);
+        const bool os_avx512 = ((r1[2] & (1 << 27)) != 0) && ((_xgetbv(0) & 0xE6) == 0xE6);
+        int r7[4]{0, 0, 0, 0};
+        __cpuidex(r7, 7, 0);
+        const bool avx512f = (r7[1] & (1 << 16)) != 0;
+        const bool avx512bw = (r7[1] & (1 << 30)) != 0;
+        const bool avx512vl = (r7[1] & (1 << 31)) != 0;
+        has = os_avx512 && avx512f && avx512bw && avx512vl;
+    }
+#elif defined(__GNUC__) || defined(__clang__)
+    has = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl");
+#endif
+    cached.store(has ? 2 : 1, std::memory_order_relaxed);
+    return has;
+}
+
+bool cpu_supports_avx512_bf16() noexcept {
+    static std::atomic<int> cached{0};
+    const int v = cached.load(std::memory_order_relaxed);
+    if (v != 0) return (v == 2);
+    bool has = false;
+    if (cpu_supports_avx512_nexus()) {
+#if defined(_MSC_VER)
+        int r7_0[4]{0, 0, 0, 0};
+        __cpuidex(r7_0, 7, 0);
+        if (r7_0[0] >= 1) {
+            int r7_1[4]{0, 0, 0, 0};
+            __cpuidex(r7_1, 7, 1);
+            // CPUID.(EAX=7, ECX=1):EAX[bit 5] == AVX512_BF16
+            has = ((r7_1[0] & (1 << 5)) != 0);
+        }
+#elif defined(__GNUC__) || defined(__clang__)
+        has = __builtin_cpu_supports("avx512bf16");
+#endif
+    }
+    cached.store(has ? 2 : 1, std::memory_order_relaxed);
+    return has;
+}
 
 void nexus_x12_expert_gate_up_swiglu_batch_scalar(const uint8_t* gate_nx12,
                                                   const uint8_t* up_nx12,
@@ -444,7 +524,7 @@ void nexus_x12_expert_gate_up_swiglu_batch_scalar(const uint8_t* gate_nx12,
                                                   int hidden_dim,
                                                   int ffn_begin,
                                                   int ffn_end) noexcept {
-    using namespace koliti::klt3;
+    using namespace nexus::klt3;
     if (!gate_nx12 || !up_nx12 || n_toks <= 0 || ffn_begin >= ffn_end) return;
     NexusX12MatHeader ghdr{}, uhdr{};
     std::memcpy(&ghdr, gate_nx12, sizeof(ghdr));
@@ -519,7 +599,7 @@ void nexus_x12_expert_down_batch_scalar(const uint8_t* down_nx12,
                                         int h_begin,
                                         int h_end,
                                         bool overwrite) noexcept {
-    using namespace koliti::klt3;
+    using namespace nexus::klt3;
     if (!down_nx12 || n_toks <= 0 || h_begin >= h_end) return;
     NexusX12MatHeader dhdr{};
     std::memcpy(&dhdr, down_nx12, sizeof(dhdr));
@@ -570,4 +650,4 @@ void nexus_x12_expert_down_batch_scalar(const uint8_t* down_nx12,
     }
 }
 
-}  // namespace koliti::kernels
+}  // namespace nexus::kernels

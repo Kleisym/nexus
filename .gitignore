@@ -1,45 +1,56 @@
-# Compiled binaries & build artifacts
+# Build artifacts & compiled binaries
+build/
+native/build/
+omni_cloud/build/
+android/build*/
 *.dll
-*.exe
 *.so
+*.so.*
 *.dylib
+*.exe
 *.lib
 *.exp
 *.obj
 *.o
+*.a
 *.pdb
-*.map
 *.ilk
-native/bin/
-omni_cloud/build/
-build/
-out/
+*.idb
+*.spv
 
-# Python caches
+# Python bytecode & packaging
 __pycache__/
 *.py[cod]
+*$py.class
 *.egg-info/
+dist/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# Model weights, caches, and local vaults (never commit!)
-models/
-cache/
-kv_vault/
-*.safetensors
+# Model weights, vaults & caches (never commit)
 *.gguf
-*.bin
-*.pt
-*.pth
-*.klt
+*.safetensors
 *.nxv
 *.nxkv
-*.nxcube
-*.nex
-*.tmp
+*.nxw
+*.klt
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.bin
+*.npz
+models/
+vaults/
+cache/
 
-# Secrets & local env
+# Local secrets & IDE files
 .env
 .env.*
 *.pem
 *.key
-secrets.*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

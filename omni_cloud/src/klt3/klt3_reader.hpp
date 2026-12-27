@@ -11,7 +11,7 @@
 #include "io/unbuffered_iocp.hpp"
 #include "klt3/klt3_format.hpp"
 
-namespace koliti::klt3 {
+namespace nexus::klt3 {
 
 struct DenseIndexEntry {
     std::string name;
@@ -164,4 +164,4 @@ private:
     ProfileInfo profile_;
 };
 
-}  // namespace koliti::klt3
+}  // namespace nexus::klt3

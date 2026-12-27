@@ -38,7 +38,7 @@ BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
 
 void print_usage() {
     std::cout
-        << "KOLITI-NEXUS v10 Local-Cloud Worker Daemon (nexus-worker.exe)\n"
+        << "NEXUS v25.0 OMNI-CLOUD Worker Daemon (nexus-worker.exe)\n"
         << "Usage:\n"
         << "  nexus-worker.exe [options]\n\n"
         << "Options:\n"
@@ -62,7 +62,7 @@ void print_usage() {
 int main(int argc, char** argv) {
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
-    koliti::cloud::Nxc2WorkerConfig cfg{};
+    nexus::cloud::Nxc2WorkerConfig cfg{};
     cfg.bind_host = "0.0.0.0";
     cfg.tcp_port = 9100u;
     cfg.n_layers = 40u;
@@ -114,17 +114,17 @@ int main(int argc, char** argv) {
 
     if (run_self_test) {
         std::string rep_cpu, rep_gpu;
-        const bool ok_cpu = koliti::cloud::run_nexus_cloud_fabric_cpu_tests(&rep_cpu);
-        const bool ok_gpu = koliti::cloud::NexusOpenClGpu::run_self_test(&rep_gpu);
-        std::cout << "=== NEXUS-CLOUD v10 Self-Tests (CPU SHM+TCP) ===\n" << rep_cpu
-                  << "=== NEXUS-CLOUD v10 Self-Tests (OpenCL GPU BF16-X12) ===\n" << rep_gpu
+        const bool ok_cpu = nexus::cloud::run_nexus_cloud_fabric_cpu_tests(&rep_cpu);
+        const bool ok_gpu = nexus::cloud::NexusOpenClGpu::run_self_test(&rep_gpu);
+        std::cout << "=== NEXUS v25.0 OMNI-CLOUD Self-Tests (CPU SHM+TCP) ===\n" << rep_cpu
+                  << "=== NEXUS v25.0 OMNI-CLOUD Self-Tests (OpenCL GPU BF16-X12 + Q4_0/Q8_0) ===\n" << rep_gpu
                   << "Result: " << ((ok_cpu && ok_gpu) ? "PASS" : "FAIL") << "\n";
         return (ok_cpu && ok_gpu) ? 0 : 1;
     }
 
-    cfg.expert_slot_bytes = koliti::klt3::nexus_x12_expert_total_bytes(cfg.hidden_dim, cfg.ffn_dim);
+    cfg.expert_slot_bytes = nexus::klt3::nexus_x12_expert_total_bytes(cfg.hidden_dim, cfg.ffn_dim);
 
-    koliti::cloud::Nxc2WorkerServer server;
+    nexus::cloud::Nxc2WorkerServer server;
     std::string err;
     if (!server.start(cfg, &err)) {
         std::cerr << "[nexus-worker] FAILED to start: " << err << "\n";
@@ -133,7 +133,7 @@ int main(int argc, char** argv) {
 
     const auto st0 = server.stats();
     const char* simd_str = (st0.simd_level >= 2u) ? "AVX-512_BF16" : (st0.simd_level == 1u ? "AVX2+FMA" : "Scalar");
-    std::cout << "[nexus-worker] KOLITI-NEXUS v10 Worker READY\n"
+    std::cout << "[nexus-worker] NEXUS v25.0 OMNI-CLOUD Worker READY\n"
               << "  TCP:      " << (st0.bound_tcp_port > 0 ? (cfg.bind_host + ":" + std::to_string(st0.bound_tcp_port)) : "disabled") << "\n"
               << "  SHM:      " << (cfg.shm_name.empty() ? "disabled" : ("shm://" + cfg.shm_name)) << "\n"
               << "  SIMD:     " << simd_str << "\n"
@@ -146,7 +146,7 @@ int main(int argc, char** argv) {
 
     // Optional local KLT3 pre-seeding (fills worker RAM immediately so first token hits 100% cloud RAM!)
     if (!klt_path.empty()) {
-        koliti::klt3::Klt3Reader reader;
+        nexus::klt3::Klt3Reader reader;
         std::string rerr;
         if (!reader.open(klt_path, &rerr)) {
             std::cerr << "[nexus-worker] Warning: failed to open --klt " << klt_path << ": " << rerr << "\n";
@@ -160,7 +160,7 @@ int main(int argc, char** argv) {
                 if (g_stop.load(std::memory_order_acquire)) break;
                 if (seeded >= st0.capacity_slots) break;
                 if (static_cast<int>(rec.layer) < layer_start || static_cast<int>(rec.layer) >= l_end) continue;
-                if (rec.codec_id != koliti::klt3::kCodecIdNexusBf16X12) continue;
+                if (rec.codec_id != nexus::klt3::kCodecIdNexusBf16X12) continue;
                 if (rec.disk_bytes != cfg.expert_slot_bytes) continue;
                 if (reader.io_reader().read_exact(rec.file_offset, buf.data(), buf.size(), &rerr)) {
                     if (server.preload_expert(rec.layer, rec.expert_id, buf.data(), buf.size())) {

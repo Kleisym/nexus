@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <string>
 
-namespace koliti::klt3 {
+namespace nexus::klt3 {
 
 // IEEE 802.3 / ISO 3309 CRC32 (matches Python zlib.crc32(data, init) & 0xFFFFFFFF).
 // Implemented with clean-room slice-by-8 lookup tables.
@@ -35,4 +35,4 @@ private:
 std::string sha256_hex(const void* data, size_t len);
 std::string bytes_to_hex(const uint8_t* data, size_t len);
 
-}  // namespace koliti::klt3
+}  // namespace nexus::klt3

@@ -5,7 +5,7 @@
 #include <intrin.h>
 #endif
 
-namespace koliti::klt3 {
+namespace nexus::klt3 {
 
 namespace {
 
@@ -341,4 +341,4 @@ uint32_t fast_crc32c_hw(const void* data, size_t len) noexcept {
     return ~crc;
 }
 
-}  // namespace koliti::klt3
+}  // namespace nexus::klt3

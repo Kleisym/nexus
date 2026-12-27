@@ -1,18 +1,15 @@
 /*
- * KOLITI-NEXUS v9 ("NEXUS-HYPERDRIVE") — 100% Branchless 1-Cycle VPSHUFB ZEXP12 Codec + Persistent Spin-Pool
+ * NEXUS v25.0 OMNI-CORE — Branchless 1-Cycle VPSHUFB ZEXP12 Codec + Persistent Spin-Pool
  *
- * CLOSES THE v8 DDR4 GAP COMPLETELY AND BREAKS PAST PHYSICAL DDR4 STREAM PEAK (20.62 GB/s -> 24-27 GB/s BF16-eq!):
- *   1. ZERO OS thread-spawn overhead: Lock-free persistent spin-wait NexusSpinPool (<1 us dispatch!).
- *   2. 100% BRANCHLESS inner AVX2 loop (ZERO escape checks, ZERO branch mispredicts, ZERO store-to-load stalls!):
- *        - Top-15 BF16 exponents cover ~99.85%+ of ALL neural weights!
- *        - Stream A (`sm[N]`):     1 byte/weight = (sign << 7) | mant7 (escaped weights set to 0x00!)
- *        - Stream B (`e4[N/2]`):   4 bits/weight (2 weights/byte): 0..14 = Top-15 exponents, 15 = 0.0f sentinel!
- *        - Stream C (CSR escape):  tiny ~0.15% sparse list `(uint16_t col, uint16_t bf16)` applied ONCE after row!
- *        - 1-CYCLE `_mm_shuffle_epi8` (PSHUFB) decodes 16 exponents in ONE instruction ->
- *          ZERO branches, 100% DDR4 memory-bandwidth saturation!
- *   3. Exact Bit-Exact roundtrip (`bit_diffs == 0`, `max_err == 0.000000`, `KL == 0`) at `~12.04 bpw`
- *      (1.33x smaller than Raw BF16 -> pushes effective DDR4 throughput ABOVE raw physical DDR4 STREAM!).
- *   4. ORACLE-WAVE-PREFETCH 3-tier hardware overlap (`FILE_FLAG_NO_BUFFERING` physical SSD + DDR4 spin-pool).
+ *   1. Low-latency persistent spin-wait NexusSpinPool (< 1 us dispatch).
+ *   2. Branchless inner AVX2 loop:
+ *        - Top-15 BF16 exponents cover ~99.85%+ of neural weights.
+ *        - Stream A (`sm[N]`):     1 byte/weight = (sign << 7) | mant7 (escaped weights set to 0x00).
+ *        - Stream B (`e4[N/2]`):   4 bits/weight (2 weights/byte): 0..14 = Top-15 exponents, 15 = 0.0f sentinel.
+ *        - Stream C (CSR escape):  sparse list `(uint16_t col, uint16_t bf16)` applied once per row.
+ *        - `_mm_shuffle_epi8` decodes 16 exponents in one instruction.
+ *   3. Exact bit-exact roundtrip (`bit_diffs == 0`, `max_err == 0.000000`, `KL == 0`) at ~12.04 bpw.
+ *   4. 3-tier hardware overlap (`FILE_FLAG_NO_BUFFERING` direct storage + host spin-pool).
  */
 #define NOMINMAX
 #include <windows.h>

@@ -1,6 +1,6 @@
 #pragma once
 
-// KOLITI-NEXUS v10.1 Zero-SDK Vendor-Agnostic OpenCL GPU Accelerator (BF16-X12 Bit-Exact).
+// NEXUS v25.0 OMNI-CLOUD Zero-SDK Vendor-Agnostic OpenCL 2.0 GPU Accelerator (BF16-X12 + Q4_0 + Q8_0).
 //
 // Dynamically loads `OpenCL.dll` at runtime (zero external SDK, zero CUDA/ROCm dependency).
 // Works out-of-the-box on AMD Radeon (Polaris RX 590 / RDNA), Intel Arc/iGPU, and NVIDIA GPUs.
@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-namespace koliti::cloud {
+namespace nexus::cloud {
 
 struct OpenClDeviceSummary {
     bool available = false;
@@ -158,6 +158,26 @@ public:
 
     bool has_tensor(uint64_t tensor_id) const noexcept;
     void remove_tensor(uint64_t tensor_id) noexcept;
+
+    // Portable OpenCL 2.0 quantized weight support:
+    //   qtype == 2 (`Q4_0`: 18 B / 32 weights)
+    //   qtype == 8 (`Q8_0`: 34 B / 32 weights)
+    bool put_tensor_quant(uint64_t tensor_id,
+                          int32_t qtype,
+                          const uint8_t* data_ptr,
+                          uint64_t data_bytes,
+                          uint32_t rows,
+                          uint32_t cols,
+                          std::string* err_out = nullptr);
+    bool linear_quant_host(uint64_t tensor_id,
+                           const float* x_f32,
+                           float* y_f32,
+                           uint32_t M,
+                           uint32_t N,
+                           uint32_t K,
+                           std::string* err_out = nullptr);
+    bool has_quant_tensor(uint64_t tensor_id) const noexcept;
+    void remove_quant_tensor(uint64_t tensor_id) noexcept;
 
     bool linear_host(uint64_t tensor_id,
                      const float* x_f32,
@@ -345,4 +365,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace koliti::cloud
+}  // namespace nexus::cloud

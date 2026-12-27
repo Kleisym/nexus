@@ -15,15 +15,15 @@
 #if defined(__CUDACC__)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#define KOLITI_QUANT_HD __host__ __device__ __forceinline__
+#define NEXUS_QUANT_HD __host__ __device__ __forceinline__
 #else
-#define KOLITI_QUANT_HD inline
+#define NEXUS_QUANT_HD inline
 #endif
 
-namespace koliti::kernels {
+namespace nexus::kernels {
 
 // ---------------------------------------------------------------------------
-// GGML Tensor Type IDs matching GGUF v3 & koliti.klt (golden_ref_spec.md §3.2)
+// GGML Tensor Type IDs matching GGUF v3 & KLT3 containers
 // ---------------------------------------------------------------------------
 enum class GgmlType : uint32_t {
     F32    = 0,
@@ -44,7 +44,7 @@ enum class GgmlType : uint32_t {
 // ---------------------------------------------------------------------------
 // Portable __host__ __device__ bit-cast & FP16/BF16 conversion helpers
 // ---------------------------------------------------------------------------
-KOLITI_QUANT_HD float bits_to_f32(uint32_t u) noexcept {
+NEXUS_QUANT_HD float bits_to_f32(uint32_t u) noexcept {
 #if defined(__CUDA_ARCH__)
     return __uint_as_float(u);
 #else
@@ -54,7 +54,7 @@ KOLITI_QUANT_HD float bits_to_f32(uint32_t u) noexcept {
 #endif
 }
 
-KOLITI_QUANT_HD uint32_t f32_to_bits(float f) noexcept {
+NEXUS_QUANT_HD uint32_t f32_to_bits(float f) noexcept {
 #if defined(__CUDA_ARCH__)
     return __float_as_uint(f);
 #else
@@ -64,12 +64,12 @@ KOLITI_QUANT_HD uint32_t f32_to_bits(float f) noexcept {
 #endif
 }
 
-KOLITI_QUANT_HD uint16_t read_u16_le(const uint8_t* p) noexcept {
+NEXUS_QUANT_HD uint16_t read_u16_le(const uint8_t* p) noexcept {
     return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
                                  (static_cast<uint16_t>(p[1]) << 8));
 }
 
-KOLITI_QUANT_HD uint32_t read_u32_le(const uint8_t* p) noexcept {
+NEXUS_QUANT_HD uint32_t read_u32_le(const uint8_t* p) noexcept {
     return static_cast<uint32_t>(p[0]) |
            (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) |
@@ -77,7 +77,7 @@ KOLITI_QUANT_HD uint32_t read_u32_le(const uint8_t* p) noexcept {
 }
 
 // Exact IEEE-754 binary16 -> binary32 (handles zeros, subnormals, normals, Inf, NaN).
-KOLITI_QUANT_HD float fp16_bits_to_f32(uint16_t h) noexcept {
+NEXUS_QUANT_HD float fp16_bits_to_f32(uint16_t h) noexcept {
 #if defined(__CUDA_ARCH__)
     return __half2float(__ushort_as_half(h));
 #else
@@ -109,7 +109,7 @@ KOLITI_QUANT_HD float fp16_bits_to_f32(uint16_t h) noexcept {
 }
 
 // IEEE-754 binary32 -> binary16 (round-to-nearest-even).
-KOLITI_QUANT_HD uint16_t f32_to_fp16_bits(float v) noexcept {
+NEXUS_QUANT_HD uint16_t f32_to_fp16_bits(float v) noexcept {
 #if defined(__CUDA_ARCH__)
     return __half_as_ushort(__float2half_rn(v));
 #else
@@ -153,12 +153,12 @@ KOLITI_QUANT_HD uint16_t f32_to_fp16_bits(float v) noexcept {
 }
 
 // Exact bfloat16 -> binary32.
-KOLITI_QUANT_HD float bf16_bits_to_f32(uint16_t h) noexcept {
+NEXUS_QUANT_HD float bf16_bits_to_f32(uint16_t h) noexcept {
     return bits_to_f32(static_cast<uint32_t>(h) << 16);
 }
 
 // IEEE-754 binary32 -> bfloat16 (round-to-nearest-even).
-KOLITI_QUANT_HD uint16_t f32_to_bf16_bits(float v) noexcept {
+NEXUS_QUANT_HD uint16_t f32_to_bf16_bits(float v) noexcept {
     const uint32_t u = f32_to_bits(v);
     if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
         return static_cast<uint16_t>((u >> 16) | 0x0040u);  // quiet NaN
@@ -169,7 +169,7 @@ KOLITI_QUANT_HD uint16_t f32_to_bf16_bits(float v) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Packed Clean-Room GGML Block Structures (All 9 Quant Types in koliti.klt)
+// Packed Clean-Room GGML Block Structures (All 9 Quant Types)
 // ---------------------------------------------------------------------------
 #pragma pack(push, 1)
 
@@ -275,7 +275,7 @@ static_assert(sizeof(BlockQ6_K)  == 210, "BlockQ6_K must be 210 bytes (256 weigh
 // ---------------------------------------------------------------------------
 // Type Metadata Helpers
 // ---------------------------------------------------------------------------
-KOLITI_QUANT_HD const char* ggml_type_name(GgmlType t) noexcept {
+NEXUS_QUANT_HD const char* ggml_type_name(GgmlType t) noexcept {
     switch (t) {
         case GgmlType::F32:    return "F32";
         case GgmlType::F16:    return "F16";
@@ -294,7 +294,7 @@ KOLITI_QUANT_HD const char* ggml_type_name(GgmlType t) noexcept {
     }
 }
 
-KOLITI_QUANT_HD uint32_t ggml_block_elements(GgmlType t) noexcept {
+NEXUS_QUANT_HD uint32_t ggml_block_elements(GgmlType t) noexcept {
     switch (t) {
         case GgmlType::F32:    return 1;
         case GgmlType::F16:    return 1;
@@ -312,7 +312,7 @@ KOLITI_QUANT_HD uint32_t ggml_block_elements(GgmlType t) noexcept {
     }
 }
 
-KOLITI_QUANT_HD uint32_t ggml_block_bytes(GgmlType t) noexcept {
+NEXUS_QUANT_HD uint32_t ggml_block_bytes(GgmlType t) noexcept {
     switch (t) {
         case GgmlType::F32:    return 4;
         case GgmlType::F16:    return 2;
@@ -330,11 +330,11 @@ KOLITI_QUANT_HD uint32_t ggml_block_bytes(GgmlType t) noexcept {
     }
 }
 
-KOLITI_QUANT_HD bool ggml_is_supported_type(GgmlType t) noexcept {
+NEXUS_QUANT_HD bool ggml_is_supported_type(GgmlType t) noexcept {
     return t == GgmlType::NEXUS_BF16_X12 || ggml_block_elements(t) != 0;
 }
 
-KOLITI_QUANT_HD size_t ggml_row_bytes(GgmlType t, size_t n_elems) noexcept {
+NEXUS_QUANT_HD size_t ggml_row_bytes(GgmlType t, size_t n_elems) noexcept {
     const uint32_t be = ggml_block_elements(t);
     const uint32_t bb = ggml_block_bytes(t);
     if (be == 0 || (n_elems % be) != 0) {
@@ -346,7 +346,7 @@ KOLITI_QUANT_HD size_t ggml_row_bytes(GgmlType t, size_t n_elems) noexcept {
 // ---------------------------------------------------------------------------
 // IQ4_NL / IQ4_XS Non-Linear 4-bit Codebook (GGUF specification table)
 // ---------------------------------------------------------------------------
-KOLITI_QUANT_HD int8_t iq4_nl_codebook(uint32_t idx) noexcept {
+NEXUS_QUANT_HD int8_t iq4_nl_codebook(uint32_t idx) noexcept {
     constexpr int8_t kTable[16] = {
         -127, -104, -83, -65, -49, -35, -22, -10,
            1,   13,  25,  38,  53,  69,  89, 113
@@ -357,7 +357,7 @@ KOLITI_QUANT_HD int8_t iq4_nl_codebook(uint32_t idx) noexcept {
 // ---------------------------------------------------------------------------
 // K-Quant Scale/Min Unpackers (Q4_K / Q5_K and Q3_K)
 // ---------------------------------------------------------------------------
-KOLITI_QUANT_HD void unpack_k4_scale_min(int group_idx,
+NEXUS_QUANT_HD void unpack_k4_scale_min(int group_idx,
                                          const uint8_t scales[12],
                                          uint8_t& sc_out,
                                          uint8_t& min_out) noexcept {
@@ -372,7 +372,7 @@ KOLITI_QUANT_HD void unpack_k4_scale_min(int group_idx,
     }
 }
 
-KOLITI_QUANT_HD int unpack_q3_k_scale(int group_idx, const uint8_t scales[12]) noexcept {
+NEXUS_QUANT_HD int unpack_q3_k_scale(int group_idx, const uint8_t scales[12]) noexcept {
     // 16 6-bit unsigned scales packed into 12 bytes, biased by -32.
     uint32_t raw = 0;
     if (group_idx < 4) {
@@ -396,7 +396,7 @@ KOLITI_QUANT_HD int unpack_q3_k_scale(int group_idx, const uint8_t scales[12]) n
 // ---------------------------------------------------------------------------
 
 // Q2_0: 64 elements, 18 bytes
-KOLITI_QUANT_HD void dequant_block_q2_0(const BlockQ2_0& blk, float out[64]) noexcept {
+NEXUS_QUANT_HD void dequant_block_q2_0(const BlockQ2_0& blk, float out[64]) noexcept {
     const float d = fp16_bits_to_f32(blk.d);
     for (int i = 0; i < 16; ++i) {
         const uint8_t packed = blk.qs[i];
@@ -408,7 +408,7 @@ KOLITI_QUANT_HD void dequant_block_q2_0(const BlockQ2_0& blk, float out[64]) noe
 }
 
 // Q4_0: 32 elements, 18 bytes
-KOLITI_QUANT_HD void dequant_block_q4_0(const BlockQ4_0& blk, float out[32]) noexcept {
+NEXUS_QUANT_HD void dequant_block_q4_0(const BlockQ4_0& blk, float out[32]) noexcept {
     const float d = fp16_bits_to_f32(blk.d);
     for (int j = 0; j < 16; ++j) {
         const uint8_t b = blk.qs[j];
@@ -418,7 +418,7 @@ KOLITI_QUANT_HD void dequant_block_q4_0(const BlockQ4_0& blk, float out[32]) noe
 }
 
 // Q8_0: 32 elements, 34 bytes
-KOLITI_QUANT_HD void dequant_block_q8_0(const BlockQ8_0& blk, float out[32]) noexcept {
+NEXUS_QUANT_HD void dequant_block_q8_0(const BlockQ8_0& blk, float out[32]) noexcept {
     const float d = fp16_bits_to_f32(blk.d);
     for (int j = 0; j < 32; ++j) {
         out[j] = static_cast<float>(blk.qs[j]) * d;
@@ -426,7 +426,7 @@ KOLITI_QUANT_HD void dequant_block_q8_0(const BlockQ8_0& blk, float out[32]) noe
 }
 
 // IQ4_NL: 32 elements, 18 bytes
-KOLITI_QUANT_HD void dequant_block_iq4_nl(const BlockIq4Nl& blk, float out[32]) noexcept {
+NEXUS_QUANT_HD void dequant_block_iq4_nl(const BlockIq4Nl& blk, float out[32]) noexcept {
     const float d = fp16_bits_to_f32(blk.d);
     for (int j = 0; j < 16; ++j) {
         const uint8_t b = blk.qs[j];
@@ -436,7 +436,7 @@ KOLITI_QUANT_HD void dequant_block_iq4_nl(const BlockIq4Nl& blk, float out[32]) 
 }
 
 // IQ4_XS: 256 elements, 136 bytes
-KOLITI_QUANT_HD void dequant_block_iq4_xs(const BlockIq4Xs& blk, float out[256]) noexcept {
+NEXUS_QUANT_HD void dequant_block_iq4_xs(const BlockIq4Xs& blk, float out[256]) noexcept {
     const float d = fp16_bits_to_f32(blk.d);
     for (int g = 0; g < 8; ++g) {
         const uint32_t low4 = (blk.scales_l[g >> 1] >> (4 * (g & 1))) & 0x0Fu;
@@ -454,7 +454,7 @@ KOLITI_QUANT_HD void dequant_block_iq4_xs(const BlockIq4Xs& blk, float out[256])
 }
 
 // Q3_K: 256 elements, 110 bytes
-KOLITI_QUANT_HD void dequant_block_q3_k(const BlockQ3_K& blk, float out[256]) noexcept {
+NEXUS_QUANT_HD void dequant_block_q3_k(const BlockQ3_K& blk, float out[256]) noexcept {
     const float d_all = fp16_bits_to_f32(blk.d);
     for (int half = 0; half < 2; ++half) {
         const uint8_t* q = blk.qs + half * 32;
@@ -480,7 +480,7 @@ KOLITI_QUANT_HD void dequant_block_q3_k(const BlockQ3_K& blk, float out[256]) no
 }
 
 // Q4_K: 256 elements, 144 bytes
-KOLITI_QUANT_HD void dequant_block_q4_k(const BlockQ4_K& blk, float out[256]) noexcept {
+NEXUS_QUANT_HD void dequant_block_q4_k(const BlockQ4_K& blk, float out[256]) noexcept {
     const float d = fp16_bits_to_f32(blk.d);
     const float dmin = fp16_bits_to_f32(blk.dmin);
     for (int g = 0; g < 4; ++g) {
@@ -501,7 +501,7 @@ KOLITI_QUANT_HD void dequant_block_q4_k(const BlockQ4_K& blk, float out[256]) no
 }
 
 // Q5_K: 256 elements, 176 bytes
-KOLITI_QUANT_HD void dequant_block_q5_k(const BlockQ5_K& blk, float out[256]) noexcept {
+NEXUS_QUANT_HD void dequant_block_q5_k(const BlockQ5_K& blk, float out[256]) noexcept {
     const float d = fp16_bits_to_f32(blk.d);
     const float dmin = fp16_bits_to_f32(blk.dmin);
     for (int g = 0; g < 4; ++g) {
@@ -526,7 +526,7 @@ KOLITI_QUANT_HD void dequant_block_q5_k(const BlockQ5_K& blk, float out[256]) no
 }
 
 // Q6_K: 256 elements, 210 bytes
-KOLITI_QUANT_HD void dequant_block_q6_k(const BlockQ6_K& blk, float out[256]) noexcept {
+NEXUS_QUANT_HD void dequant_block_q6_k(const BlockQ6_K& blk, float out[256]) noexcept {
     const float d = fp16_bits_to_f32(blk.d);
     for (int half = 0; half < 2; ++half) {
         const uint8_t* ql = blk.ql + half * 64;
@@ -1083,4 +1083,4 @@ inline bool quantize_row(GgmlType type, const float* src, void* dst, size_t n_el
     }
 }
 
-}  // namespace koliti::kernels
+}  // namespace nexus::kernels

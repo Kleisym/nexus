@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace koliti::io {
+namespace nexus::io {
 
 namespace {
 
@@ -520,4 +520,4 @@ bool UnbufferedSeqReader::read(void* dst, size_t nbytes, std::string* err_out) {
     return true;
 }
 
-}  // namespace koliti::io
+}  // namespace nexus::io
