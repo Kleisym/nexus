@@ -26,17 +26,25 @@ from typing import Any, Optional, Sequence
 import numpy as np
 
 from .native_ffi import (
+    NEXUS_KV_BF16,
+    NEXUS_KV_F32,
+    bf16_u16_to_f32,
     cert_prune_kv_pages_hybrid,
+    f32_to_bf16_u16,
     fwht_f32,
     kv_compact_inplace,
+    kv_page_stats_f32,
+    kv_paged_attn_bf16_f32,
     kv_paged_attn_f32,
+    kv_paged_attn_multihead_f32,
     kv_paged_attn_quant_f32,
     kv_quant_page_q4_f32,
 )
 
 _NXKV_MAGIC_V25 = b"NXKV2500"
 _NXKV_MAGIC_V28 = b"NXKV2800"
-_VALID_MODES = ("fwht_q4", "k8v4", "int8", "fp16")
+_VALID_MODES = ("fwht_q4", "k8v4", "int8", "fp16", "bf16_exact", "fp32_exact")
+_EXACT_MODES = ("bf16_exact", "fp32_exact")
 _GROUP_SIZE = 32
 _FAST_PATH_KEEP_FRAC = 0.85
 
@@ -147,6 +155,12 @@ class _KvPage:
 
 
 def _encode_kv(x: np.ndarray, mode: str, is_key: bool) -> tuple[np.ndarray, Optional[np.ndarray], int]:
+    if mode == "fp32_exact":
+        arr = np.ascontiguousarray(x, dtype=np.float32)
+        return arr, None, int(arr.shape[-1])
+    if mode == "bf16_exact":
+        arr = f32_to_bf16_u16(x)
+        return arr, None, int(arr.shape[-1])
     if mode == "fp16":
         arr = np.asarray(x, dtype=np.float16)
         return arr, None, int(arr.shape[-1])
@@ -175,6 +189,10 @@ def _decode_kv(
     enc_dim: int,
     head_dim: int,
 ) -> np.ndarray:
+    if mode == "fp32_exact":
+        return np.ascontiguousarray(data, dtype=np.float32)[..., :head_dim]
+    if mode == "bf16_exact":
+        return bf16_u16_to_f32(data)[..., :head_dim]
     if mode == "fp16":
         return data.astype(np.float32)[..., :head_dim]
     if mode == "int8":
@@ -215,6 +233,55 @@ class NexusKvTurbo:
         self.num_tokens: int = 0
         self.fast_path_hits: int = 0
         self.quant_domain_hits: int = 0
+        # Growable doubling contiguous metadata slabs (eliminates per-query np.stack)
+        self._meta_cap: int = 0
+        self._meta_len: int = 0
+        self._km_slab: Optional[np.ndarray] = None    # [cap, H, D] float32
+        self._rp_slab: Optional[np.ndarray] = None    # [cap, H] float32 (r_page + r_quant)
+        self._kmin_slab: Optional[np.ndarray] = None  # [cap, H, D] float32 (k_min - r_quant)
+        self._kmax_slab: Optional[np.ndarray] = None  # [cap, H, D] float32 (k_max + r_quant)
+        self._plen_slab: Optional[np.ndarray] = None  # [cap] uint32
+
+    def _ensure_meta_cap(self, min_pages: int) -> None:
+        if min_pages <= self._meta_cap:
+            return
+        new_cap = max(16, self._meta_cap * 2 if self._meta_cap > 0 else 16)
+        while new_cap < min_pages:
+            new_cap *= 2
+        H, D = self.num_kv_heads, self.head_dim
+        km = np.empty((new_cap, H, D), dtype=np.float32)
+        rp = np.empty((new_cap, H), dtype=np.float32)
+        kmin = np.empty((new_cap, H, D), dtype=np.float32)
+        kmax = np.empty((new_cap, H, D), dtype=np.float32)
+        pl = np.empty(new_cap, dtype=np.uint32)
+        n = self._meta_len
+        if n > 0 and self._km_slab is not None:
+            km[:n] = self._km_slab[:n]
+            rp[:n] = self._rp_slab[:n]  # type: ignore[index]
+            kmin[:n] = self._kmin_slab[:n]  # type: ignore[index]
+            kmax[:n] = self._kmax_slab[:n]  # type: ignore[index]
+            pl[:n] = self._plen_slab[:n]  # type: ignore[index]
+        self._km_slab = km
+        self._rp_slab = rp
+        self._kmin_slab = kmin
+        self._kmax_slab = kmax
+        self._plen_slab = pl
+        self._meta_cap = new_cap
+
+    def _sync_meta_slot(self, page_idx: int, page: _KvPage) -> None:
+        self._ensure_meta_cap(page_idx + 1)
+        assert self._km_slab is not None
+        assert self._rp_slab is not None
+        assert self._kmin_slab is not None
+        assert self._kmax_slab is not None
+        assert self._plen_slab is not None
+        self._km_slab[page_idx] = page.k_mean
+        self._rp_slab[page_idx] = page.r_page + page.r_quant
+        self._kmin_slab[page_idx] = page.k_min - page.r_quant[:, None]
+        self._kmax_slab[page_idx] = page.k_max + page.r_quant[:, None]
+        self._plen_slab[page_idx] = np.uint32(page.num_tokens)
+        if page_idx + 1 > self._meta_len:
+            self._meta_len = page_idx + 1
 
     @property
     def num_pages(self) -> int:
@@ -238,6 +305,7 @@ class NexusKvTurbo:
     def clear(self) -> None:
         self.pages.clear()
         self.num_tokens = 0
+        self._meta_len = 0
 
     def _normalize_kv(self, arr: np.ndarray) -> np.ndarray:
         x = np.asarray(arr, dtype=np.float32)
@@ -305,15 +373,24 @@ class NexusKvTurbo:
 
         k_data, k_sc, enc_d = _encode_kv(k_htd, self.mode, is_key=True)
         v_data, v_sc, _ = _encode_kv(v_htd, self.mode, is_key=False)
-        k_mean = k_htd.mean(axis=1).astype(np.float32)
-        diffs = k_htd - k_mean[:, None, :]
-        r_page = np.sqrt(np.max(np.sum(diffs * diffs, axis=-1), axis=1)).astype(np.float32)
-        k_min = np.min(k_htd, axis=1).astype(np.float32)
-        k_max = np.max(k_htd, axis=1).astype(np.float32)
-        # Measure exact per-page dequantization error radius r_quant (no hardcoded constant!)
-        k_rec = _decode_kv(k_data, k_sc, self.mode, True, enc_d, D)
-        q_err = k_rec - k_htd
-        r_quant = np.sqrt(np.max(np.sum(q_err * q_err, axis=-1), axis=1)).astype(np.float32)
+        k_mean = np.empty((H, D), dtype=np.float32)
+        r_page = np.empty(H, dtype=np.float32)
+        k_min = np.empty((H, D), dtype=np.float32)
+        k_max = np.empty((H, D), dtype=np.float32)
+        for h in range(H):
+            km_h, rp_h, kmin_h, kmax_h = kv_page_stats_f32(k_htd[h])
+            k_mean[h] = km_h
+            r_page[h] = rp_h
+            k_min[h] = kmin_h
+            k_max[h] = kmax_h
+        if self.mode in _EXACT_MODES:
+            # Lossless modes declare zero quantization error radius.
+            r_quant = np.zeros(H, dtype=np.float32)
+        else:
+            # Measure exact per-page dequantization error radius r_quant (no hardcoded constant!)
+            k_rec = _decode_kv(k_data, k_sc, self.mode, True, enc_d, D)
+            q_err = k_rec - k_htd
+            r_quant = np.sqrt(np.max(np.sum(q_err * q_err, axis=-1), axis=1)).astype(np.float32)
         return _KvPage(
             k_data=k_data,
             k_scales=k_sc,
@@ -348,14 +425,18 @@ class NexusKvTurbo:
                 take = min(room, T - pos)
                 k_cat = np.concatenate([tail._k_open_f32, k_htd[:, pos : pos + take, :]], axis=1)
                 v_cat = np.concatenate([tail._v_open_f32, v_htd[:, pos : pos + take, :]], axis=1)
-                self.pages[-1] = self._build_page(k_cat, v_cat, sealed=(k_cat.shape[1] == self.page_size))
+                new_page = self._build_page(k_cat, v_cat, sealed=(k_cat.shape[1] == self.page_size))
+                self.pages[-1] = new_page
+                self._sync_meta_slot(len(self.pages) - 1, new_page)
                 pos += take
                 self.num_tokens += take
             else:
                 take = min(self.page_size, T - pos)
                 k_sl = k_htd[:, pos : pos + take, :]
                 v_sl = v_htd[:, pos : pos + take, :]
-                self.pages.append(self._build_page(k_sl, v_sl, sealed=(take == self.page_size)))
+                new_page = self._build_page(k_sl, v_sl, sealed=(take == self.page_size))
+                self.pages.append(new_page)
+                self._sync_meta_slot(len(self.pages) - 1, new_page)
                 pos += take
                 self.num_tokens += take
 
@@ -374,9 +455,34 @@ class NexusKvTurbo:
         v = _decode_kv(p.v_data, p.v_scales, p.mode, False, p.enc_dim, self.head_dim)
         return k, v
 
+    def truncate_to(self, new_tokens: int) -> int:
+        """Truncate cached KV sequence to `new_tokens`, touching ONLY tail pages."""
+        target = max(0, int(new_tokens))
+        if target >= self.num_tokens:
+            return self.num_tokens
+        if target == 0:
+            self.clear()
+            return 0
+        full_pages = target // self.page_size
+        rem = target % self.page_size
+        if rem == 0:
+            del self.pages[full_pages:]
+            self._meta_len = len(self.pages)
+            self.num_tokens = target
+            return self.num_tokens
+        keep_k, keep_v = self.get_page_kv(full_pages)
+        keep_k = keep_k[:, :rem, :]
+        keep_v = keep_v[:, :rem, :]
+        del self.pages[full_pages:]
+        self._meta_len = full_pages
+        self.num_tokens = full_pages * self.page_size
+        self.append(keep_k, keep_v)
+        return self.num_tokens
+
     def compact_tree_slots(self, prefix_len: int, accepted_nodes: Sequence[int]) -> int:
         """Compact tree-speculation KV slots in-place using `kv_compact_inplace`.
 
+        Touches ONLY tail pages `[prefix_len // page_size:]`.
         Requires topological invariant `accepted_nodes[k] >= k`.
         Returns the new total token count (`prefix_len + len(accepted_nodes)`).
         """
@@ -386,32 +492,37 @@ class NexusKvTurbo:
         if prefix_len < 0:
             raise ValueError("prefix_len must be >= 0")
 
-        # Decode full sequence into a single contiguous FP32 [T, H, 2, D] buffer so
-        # `kv_compact_inplace` runs directly with uniform slot stride in bytes.
         max_needed = prefix_len + max(acc) + 1
         if max_needed > self.num_tokens:
             raise ValueError(
                 f"accepted_nodes max slot {max_needed - 1} exceeds cached tokens {self.num_tokens}"
             )
+        first_page = prefix_len // self.page_size
+        tail_offset = prefix_len - first_page * self.page_size
         k_parts: list[np.ndarray] = []
         v_parts: list[np.ndarray] = []
-        for pi in range(len(self.pages)):
+        for pi in range(first_page, len(self.pages)):
             kp, vp = self.get_page_kv(pi)
             k_parts.append(kp)
             v_parts.append(vp)
-        k_all = np.concatenate(k_parts, axis=1)  # [H, T, D]
-        v_all = np.concatenate(v_parts, axis=1)  # [H, T, D]
+        k_tail = np.concatenate(k_parts, axis=1)  # [H, T_tail, D]
+        v_tail = np.concatenate(v_parts, axis=1)  # [H, T_tail, D]
+        tail_tokens = int(k_tail.shape[1])
 
-        buf = np.empty((self.num_tokens, self.num_kv_heads, 2, self.head_dim), dtype=np.float32)
-        buf[:, :, 0, :] = np.transpose(k_all, (1, 0, 2))
-        buf[:, :, 1, :] = np.transpose(v_all, (1, 0, 2))
+        buf = np.empty((tail_tokens, self.num_kv_heads, 2, self.head_dim), dtype=np.float32)
+        buf[:, :, 0, :] = np.transpose(k_tail, (1, 0, 2))
+        buf[:, :, 1, :] = np.transpose(v_tail, (1, 0, 2))
         slot_stride_bytes = int(buf.shape[1] * buf.shape[2] * buf.shape[3] * 4)
 
-        kv_compact_inplace(buf, slot_stride_bytes, int(prefix_len), acc)
-        new_len = int(prefix_len + len(acc))
-        k_new = np.transpose(buf[:new_len, :, 0, :], (1, 0, 2))
-        v_new = np.transpose(buf[:new_len, :, 1, :], (1, 0, 2))
-        self.clear()
+        kv_compact_inplace(buf, slot_stride_bytes, int(tail_offset), acc)
+        new_tail_len = int(tail_offset + len(acc))
+        k_new = np.transpose(buf[:new_tail_len, :, 0, :], (1, 0, 2))
+        v_new = np.transpose(buf[:new_tail_len, :, 1, :], (1, 0, 2))
+
+        dropped_tokens = sum(p.num_tokens for p in self.pages[first_page:])
+        del self.pages[first_page:]
+        self._meta_len = first_page
+        self.num_tokens -= dropped_tokens
         self.append(k_new, v_new)
         return self.num_tokens
 
@@ -421,6 +532,7 @@ class NexusKvTurbo:
         *,
         eps_mass: float = 1e-3,
         use_cert_prune: bool = True,
+        query_pos: Optional[Sequence[int] | np.ndarray] = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Run hybrid certified-pruned scaled dot-product attention over paged KV cache."""
         q_in = np.asarray(q_f32, dtype=np.float32)
@@ -457,13 +569,129 @@ class NexusKvTurbo:
         scale = float(1.0 / np.sqrt(float(D)))
         n_pages = len(self.pages)
         out_hqd = np.zeros((H, Q, D), dtype=np.float32)
+        eff_eps = max(0.0, float(eps_mass))
+        eff_prune = bool(use_cert_prune) and (eff_eps > 0.0) and (n_pages > 1)
 
-        km_all = np.stack([p.k_mean for p in self.pages], axis=0)      # [P, H, D]
-        rp_all = np.stack([p.r_page + p.r_quant for p in self.pages], axis=0)  # [P, H]
-        kmin_all = np.stack([p.k_min - p.r_quant[:, None] for p in self.pages], axis=0)
-        kmax_all = np.stack([p.k_max + p.r_quant[:, None] for p in self.pages], axis=0)
-        page_lens = np.asarray([p.num_tokens for p in self.pages], dtype=np.uint32)
+        # Ensure doubling metadata slabs are populated (handles direct self.pages mutation too).
+        if self._meta_len != n_pages or self._km_slab is None:
+            self._meta_len = 0
+            for pi, p in enumerate(self.pages):
+                self._sync_meta_slot(pi, p)
+
+        assert self._km_slab is not None
+        assert self._rp_slab is not None
+        assert self._kmin_slab is not None
+        assert self._kmax_slab is not None
+        assert self._plen_slab is not None
+
+        km_all = self._km_slab[:n_pages]      # [P, H, D]
+        rp_all = self._rp_slab[:n_pages]      # [P, H]
+        kmin_all = self._kmin_slab[:n_pages]  # [P, H, D]
+        kmax_all = self._kmax_slab[:n_pages]  # [P, H, D]
+        page_lens = self._plen_slab[:n_pages] # [P]
         all_pages_idx = np.arange(n_pages, dtype=np.uint32)
+
+        # Causal prefill / multi-token verify path: query qi sees only KV positions <= query_pos[qi]
+        if query_pos is not None and Q > 1:
+            qpos = np.asarray(query_pos, dtype=np.int64).ravel()
+            if qpos.size != Q:
+                raise ValueError(f"query_pos length {qpos.size} != Q={Q}")
+            max_needed = int(np.max(qpos)) + 1
+            max_needed = max(0, min(max_needed, self.num_tokens))
+            k_parts: list[np.ndarray] = []
+            v_parts: list[np.ndarray] = []
+            got = 0
+            for pi in range(n_pages):
+                if got >= max_needed:
+                    break
+                kp, vp = self.get_page_kv(pi)
+                k_parts.append(kp)
+                v_parts.append(vp)
+                got += int(kp.shape[1])
+            k_cat = np.concatenate(k_parts, axis=1) if k_parts else np.zeros((self.num_kv_heads, 0, D), dtype=np.float32)
+            v_cat = np.concatenate(v_parts, axis=1) if v_parts else np.zeros((self.num_kv_heads, 0, D), dtype=np.float32)
+            for h in range(H):
+                kv_h = min(h, self.num_kv_heads - 1)
+                for qi in range(Q):
+                    end_pos = max(0, min(int(qpos[qi]) + 1, int(k_cat.shape[1])))
+                    if end_pos == 0:
+                        continue
+                    scores = (k_cat[kv_h, :end_pos] @ q_hqd[h, qi]) * np.float32(scale)
+                    scores -= np.max(scores)
+                    w = np.exp(np.clip(scores, -80.0, 0.0))
+                    w /= np.maximum(np.sum(w), 1e-30)
+                    out_hqd[h, qi] = w @ v_cat[kv_h, :end_pos]
+            if orig_ndim == 1:
+                out = out_hqd[0, 0]
+            elif orig_ndim == 2:
+                out = out_hqd[:, 0, :]
+            else:
+                out = out_hqd
+            return out, {
+                "total_pages": n_pages,
+                "kept_pages": n_pages,
+                "pruned_pct": 0.0,
+                "memory_bytes": self.memory_bytes,
+                "fp16_equiv_bytes": self.fp16_equiv_bytes,
+                "compression_ratio": round(self.compression_ratio, 3),
+                "num_tokens": self.num_tokens,
+                "mode": self.mode,
+                "cert_prune_used": False,
+                "fast_path_used": True,
+                "orthogonality_trick_used": False,
+                "causal_masked": True,
+            }
+
+        # Multi-head native fast path for exact FP32 / BF16 single-token decode
+        if Q == 1 and H > 1 and self.mode in _EXACT_MODES:
+            pool_dt = np.uint16 if self.mode == "bf16_exact" else np.float32
+            k_pool = np.zeros((self.num_kv_heads, n_pages, self.page_size, D), dtype=pool_dt)
+            v_pool = np.zeros((self.num_kv_heads, n_pages, self.page_size, D), dtype=pool_dt)
+            for pi, p in enumerate(self.pages):
+                nt = p.num_tokens
+                k_pool[:, pi, :nt, :] = p.k_data
+                v_pool[:, pi, :nt, :] = p.v_data
+            km_hp = np.ascontiguousarray(np.transpose(km_all, (1, 0, 2)), dtype=np.float32)
+            rp_hp = np.ascontiguousarray(np.transpose(rp_all, (1, 0)), dtype=np.float32)
+            kmin_hp = np.ascontiguousarray(np.transpose(kmin_all, (1, 0, 2)), dtype=np.float32)
+            kmax_hp = np.ascontiguousarray(np.transpose(kmax_all, (1, 0, 2)), dtype=np.float32)
+            kv_fmt = NEXUS_KV_BF16 if self.mode == "bf16_exact" else NEXUS_KV_F32
+            o_mh, kept_tot = kv_paged_attn_multihead_f32(
+                q_hqd[:, 0, :],
+                k_pool,
+                v_pool,
+                kv_format=kv_fmt,
+                k_means_f32=km_hp if eff_prune else None,
+                r_pages_f32=rp_hp if eff_prune else None,
+                k_mins_f32=kmin_hp if eff_prune else None,
+                k_maxs_f32=kmax_hp if eff_prune else None,
+                page_lens=page_lens,
+                eps_mass=eff_eps if eff_prune else 0.0,
+                inv_sqrt_d=scale,
+            )
+            out_hqd[:, 0, :] = o_mh
+            if orig_ndim == 1:
+                out = out_hqd[0, 0]
+            elif orig_ndim == 2:
+                out = out_hqd[:, 0, :]
+            else:
+                out = out_hqd
+            total_pairs = H * n_pages
+            pruned_pct = 100.0 * float(total_pairs - kept_tot) / float(max(1, total_pairs))
+            return out, {
+                "total_pages": n_pages,
+                "kept_pages": int(round(kept_tot / max(1, H))),
+                "pruned_pct": round(pruned_pct, 2),
+                "memory_bytes": self.memory_bytes,
+                "fp16_equiv_bytes": self.fp16_equiv_bytes,
+                "compression_ratio": round(self.compression_ratio, 3),
+                "num_tokens": self.num_tokens,
+                "mode": self.mode,
+                "cert_prune_used": eff_prune,
+                "fast_path_used": (kept_tot == total_pairs),
+                "orthogonality_trick_used": False,
+                "multihead_path_used": True,
+            }
 
         # Pre-pack padded Q4 arrays for Orthogonality Trick (fwht_q4 mode)
         use_quant_domain = self.mode == "fwht_q4"
@@ -498,7 +726,7 @@ class NexusKvTurbo:
             for qi in range(Q):
                 q_vec = q_hqd[h, qi]
                 total_pairs += n_pages
-                if use_cert_prune and n_pages > 1:
+                if eff_prune:
                     keep_idx = cert_prune_kv_pages_hybrid(
                         q_vec,
                         km_h,
@@ -506,7 +734,7 @@ class NexusKvTurbo:
                         kmin_h,
                         kmax_h,
                         page_size=self.page_size,
-                        eps_mass=eps_mass,
+                        eps_mass=eff_eps,
                         inv_sqrt_d=scale,
                     )
                     if keep_idx.size == 0:
@@ -541,6 +769,26 @@ class NexusKvTurbo:
                     out_hqd[h, qi] = fwht_f32(out_rot)[:D]
                     ortho_used = True
                     self.quant_domain_hits += 1
+                elif self.mode == "bf16_exact":
+                    n_exec = int(exec_idx.size)
+                    k_bf = np.zeros((n_exec, self.page_size, D), dtype=np.uint16)
+                    v_bf = np.zeros((n_exec, self.page_size, D), dtype=np.uint16)
+                    pl_exec = np.empty(n_exec, dtype=np.uint32)
+                    for slot_i, pi in enumerate(exec_idx.tolist()):
+                        pg = self.pages[pi]
+                        nt = pg.num_tokens
+                        k_bf[slot_i, :nt] = pg.k_data[kv_h]
+                        v_bf[slot_i, :nt] = pg.v_data[kv_h]
+                        pl_exec[slot_i] = np.uint32(nt)
+                    o_vec, _ = kv_paged_attn_bf16_f32(
+                        q_vec,
+                        k_bf,
+                        v_bf,
+                        page_lens=pl_exec,
+                        eps_mass=0.0,
+                        inv_sqrt_d=scale,
+                    )
+                    out_hqd[h, qi] = o_vec
                 else:
                     k_buf = np.zeros((n_pages, self.page_size, D), dtype=np.float32)
                     v_buf = np.zeros((n_pages, self.page_size, D), dtype=np.float32)
@@ -577,7 +825,7 @@ class NexusKvTurbo:
             "compression_ratio": round(self.compression_ratio, 3),
             "num_tokens": self.num_tokens,
             "mode": self.mode,
-            "cert_prune_used": bool(use_cert_prune),
+            "cert_prune_used": eff_prune,
             "fast_path_used": bool(fast_path_used),
             "orthogonality_trick_used": bool(ortho_used),
         }
@@ -732,24 +980,28 @@ class NexusKvTurbo:
                 # Derive conservative AABB + exact r_quant when loading legacy v25 vaults.
                 k_min = k_mean - r_page[:, None]
                 k_max = k_mean + r_page[:, None]
-                r_quant = np.zeros(H, dtype=np.float32) if mode == "fp16" else np.full(H, 0.02, dtype=np.float32)
-
-            kv.pages.append(
-                _KvPage(
-                    k_data=kd,
-                    k_scales=k_sc,
-                    v_data=vd,
-                    v_scales=v_sc,
-                    num_tokens=int(ntok),
-                    enc_dim=int(enc_d),
-                    mode=mode,
-                    k_mean=k_mean,
-                    r_page=r_page,
-                    k_min=k_min,
-                    k_max=k_max,
-                    r_quant=r_quant,
-                    sealed=True,
+                r_quant = (
+                    np.zeros(H, dtype=np.float32)
+                    if mode in ("fp16", "bf16_exact", "fp32_exact")
+                    else np.full(H, 0.02, dtype=np.float32)
                 )
+
+            page = _KvPage(
+                k_data=kd,
+                k_scales=k_sc,
+                v_data=vd,
+                v_scales=v_sc,
+                num_tokens=int(ntok),
+                enc_dim=int(enc_d),
+                mode=mode,
+                k_mean=k_mean,
+                r_page=r_page,
+                k_min=k_min,
+                k_max=k_max,
+                r_quant=r_quant,
+                sealed=True,
             )
+            kv.pages.append(page)
+            kv._sync_meta_slot(len(kv.pages) - 1, page)
             kv.num_tokens += int(ntok)
         return kv

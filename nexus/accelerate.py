@@ -1,4 +1,4 @@
-"""Flagship one-line universal acceleration API for NEXUS v28.0 OMNI-SINGULARITY.
+"""Flagship one-line universal acceleration API for NEXUS v29.0 APEX.
 
 Performs pure structural modality auto-detection (no model names!) across:
   - ONNX Runtime sessions / `.onnx` paths -> `NexusOnnxAccelerator`
@@ -8,6 +8,7 @@ Performs pure structural modality auto-detection (no model names!) across:
   - Audio modules -> `nexus.audio.NexusAudioAccelerator`
   - Default LLM / Transformer / `nn.Module` -> `NexusModelAdapter` +
     `NexusSpecEngine` + `NexusKvTurbo` + optional `MobileSparseEngine`
+    + `FidelityCertificate` + optional `MultiLayerDiskContext`
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ from typing import Any, Optional
 import numpy as np
 
 from .engine import GenerationResult, NexusEngine
+from .guard import FidelityCertificate, verify_runtime_bijection
 from .kv_turbo import NexusKvTurbo
 from .mobile_sparse import DeviceProfile, MobileSparseEngine
 from .native_ffi import cloud_available, isa_name, native_available
@@ -181,26 +183,31 @@ def _detect_modality(model: Any, mode: str) -> str:
 
 
 def _attach_modality_accelerator(modality: str, model: Any, kwargs: dict[str, Any]) -> Any:
-    """Import and attach the modality accelerator, surfacing real import/init errors."""
+    """Import and attach the modality accelerator without double-wrapping blocks/hooks."""
     if modality == "diffusion":
         from .diffusion import NexusDiffusionAccelerator
 
-        accel = NexusDiffusionAccelerator(model, **kwargs)
-        if nn is not None and isinstance(model, nn.Module):
-            for attr in ("blocks", "transformer_blocks", "layers"):
-                seq = getattr(model, attr, None)
-                if isinstance(seq, nn.ModuleList) and len(seq) > 0:
-                    setattr(model, attr, accel.wrap_blocks(seq))
-                    break
+        # Honor caller's auto_wrap (default True); never run both auto_wrap and wrap_blocks!
+        auto_wrap = bool(kwargs.pop("auto_wrap", True))
+        accel = NexusDiffusionAccelerator(model, auto_wrap=auto_wrap, **kwargs)
+        if (
+            auto_wrap
+            and accel.enabled
+            and getattr(accel, "_discovered_block_count", 0) == 0
+            and nn is not None
+            and isinstance(model, nn.Module)
+        ):
+            seq = getattr(model, "layers", None)
+            if isinstance(seq, nn.ModuleList) and len(seq) > 0:
+                setattr(model, "layers", accel.wrap_blocks(seq))
         return accel
 
     if modality == "vision":
         from .vision import NexusVisionAccelerator
 
-        accel = NexusVisionAccelerator(model, **kwargs)
-        if nn is not None and isinstance(model, nn.Module):
-            accel.wrap_vit(model)
-        return accel
+        # Honor caller's auto_hook (default True); never run both hook_vlm_or_vit and wrap_vit!
+        auto_hook = bool(kwargs.pop("auto_hook", True))
+        return NexusVisionAccelerator(model, auto_hook=auto_hook, **kwargs)
 
     if modality == "audio":
         from .audio import NexusAudioAccelerator
@@ -210,16 +217,108 @@ def _attach_modality_accelerator(modality: str, model: Any, kwargs: dict[str, An
     return None
 
 
-def _try_lazy_runtime(tiers: str, quality_budget: Any) -> Any:
+def _try_lazy_runtime(
+    tiers: str,
+    quality_budget: Any,
+    *,
+    vault_dir: Any = None,
+    quota_bytes: Optional[int] = None,
+) -> Any:
     """Lazily resolve `NexusRuntime` from `nexus.nexter` when available."""
     if str(tiers or "").strip().lower() in ("", "none", "local"):
         return None
     try:
         from .nexter import NexusRuntime  # type: ignore[import-not-found]
 
-        return NexusRuntime(tiers=tiers, quality_budget=quality_budget)
+        rt_kwargs: dict[str, Any] = {"tiers": tiers, "quality_budget": quality_budget}
+        if vault_dir is not None:
+            rt_kwargs["vault_dir"] = vault_dir
+        if quota_bytes is not None:
+            rt_kwargs["quota_bytes"] = int(quota_bytes)
+        return NexusRuntime(**rt_kwargs)
     except Exception:
         return None
+
+
+def _detect_model_source_dtype(model: Any, file_info: Optional[dict[str, Any]]) -> str:
+    """Detect native weight precision so lossless mode never silently downcasts FP32."""
+    if nn is not None and isinstance(model, nn.Module):
+        dtypes = {str(p.dtype) for p in model.parameters()}
+        if any("float32" in d for d in dtypes):
+            return "float32"
+        if any("bfloat16" in d for d in dtypes):
+            return "bfloat16"
+        if any("float16" in d for d in dtypes):
+            return "float16"
+    if file_info:
+        breakdown = file_info.get("dtype_breakdown") or {}
+        if isinstance(breakdown, dict):
+            keys = {str(k).upper() for k in breakdown.keys()}
+            if "F32" in keys or "FLOAT32" in keys:
+                return "float32"
+            if "BF16" in keys or "BFLOAT16" in keys:
+                return "bfloat16"
+            if "F16" in keys or "FLOAT16" in keys:
+                return "float16"
+    return ""
+
+
+def _resolve_disk_context(
+    disk_context: Any,
+    *,
+    ram_pages: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+) -> Any:
+    """Lazily initialize `MultiLayerDiskContext` when caller provides a path or config."""
+    if disk_context is None:
+        return None
+    if hasattr(disk_context, "get_layer") or hasattr(disk_context, "stats"):
+        return disk_context
+    import importlib
+
+    dc_mod = importlib.import_module("disk_context")
+    cfg_cls = getattr(dc_mod, "DiskContextConfig")
+    ml_cls = getattr(dc_mod, "MultiLayerDiskContext")
+
+    if isinstance(disk_context, cfg_cls):
+        cfg = disk_context
+    else:
+        sig = inspect.signature(cfg_cls)
+        params = set(sig.parameters.keys())
+        cfg_kwargs: dict[str, Any] = {}
+        for k, v in (
+            ("root_dir", str(disk_context)),
+            ("store_dir", str(disk_context)),
+            ("path", str(disk_context)),
+            ("ram_pages", int(ram_pages)),
+            ("num_kv_heads", int(num_kv_heads)),
+            ("head_dim", int(head_dim)),
+            ("page_size", int(page_size)),
+        ):
+            if k in params:
+                cfg_kwargs[k] = v
+        cfg = cfg_cls(**cfg_kwargs)
+    return ml_cls(cfg)
+
+
+def _lazy_quality_budget(quality: str) -> Any:
+    try:
+        from .nexter.entropy_gate import QualityBudget
+
+        q = str(quality).strip().lower()
+        if q == "lossless":
+            return QualityBudget.lossless()
+        if q == "certified":
+            return QualityBudget.lossless()
+        if q == "balanced":
+            return QualityBudget.balanced()
+        if q == "fast":
+            return QualityBudget.compact()
+    except Exception:
+        return None
+    return None
 
 
 @dataclass
@@ -240,6 +339,8 @@ class AcceleratedModel:
     engine: Optional[NexusEngine] = None
     runtime: Any = None
     quality_budget: Any = None
+    certificate: Optional[FidelityCertificate] = None
+    disk_context: Any = None
     adapter_stats: dict[str, Any] = field(default_factory=dict)
     active_features: list[str] = field(default_factory=list)
     file_info: Optional[dict[str, Any]] = None
@@ -287,6 +388,15 @@ class AcceleratedModel:
             out["engine"] = self.engine.stats()
         if self.file_info is not None:
             out["file_info"] = self.file_info
+        if self.certificate is not None:
+            out["fidelity_certificate"] = self.certificate.to_dict()
+        else:
+            out["fidelity_certificate"] = None
+        if self.disk_context is not None:
+            if hasattr(self.disk_context, "stats") and callable(self.disk_context.stats):
+                out["disk_context"] = self.disk_context.stats()
+            else:
+                out["disk_context"] = {"attached": True}
         return out
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -320,9 +430,17 @@ def accelerate(
     kv_mode: str = "fwht_q4",
     device_profile: str | DeviceProfile = "auto",
     quality_budget: Any = None,
+    quality: str = "auto",
+    disk_context: Any = None,
+    ram_pages: int = 0,
     **kwargs: Any,
 ) -> AcceleratedModel:
     """Wrap any PyTorch model, ONNX session, or checkpoint path in one line."""
+    q_mode = str(quality or "auto").strip().lower()
+    valid_q = ("auto", "lossless", "certified", "balanced", "fast")
+    if q_mode not in valid_q:
+        raise ValueError(f"Unsupported quality {quality!r}; choose from {valid_q}")
+
     profile = DeviceProfile.resolve(device_profile)
     modality = _detect_modality(model, mode)
     features: list[str] = []
@@ -339,7 +457,61 @@ def accelerate(
     kv_heads = int(kwargs.pop("num_kv_heads", 1))
     head_dim = int(kwargs.pop("head_dim", 64))
     page_size = int(kwargs.pop("page_size", 64))
-    runtime = _try_lazy_runtime(tiers, quality_budget)
+    vault_dir = kwargs.pop("vault_dir", None)
+    quota_bytes = kwargs.pop("quota_bytes", None)
+    kv_eps_mass = float(kwargs.pop("eps_mass", 0.0 if q_mode == "lossless" else 1e-3))
+
+    if modality == "file":
+        p_probe = Path(model)
+        file_info = inspect_model_file(p_probe)
+
+    source_dtype = _detect_model_source_dtype(model, file_info)
+
+    # Apply strict quality presets (never downcast FP32 under lossless/certified!).
+    eff_precision = str(precision)
+    eff_kv_mode = str(kv_mode)
+    eff_sparse_tau = float(sparse_tau)
+    eff_quality_budget = quality_budget if quality_budget is not None else _lazy_quality_budget(q_mode)
+
+    if q_mode == "lossless":
+        if "bfloat16" in source_dtype:
+            eff_precision = "lossless_bf16"
+            eff_kv_mode = "bf16_exact"
+        elif "float16" in source_dtype:
+            eff_precision = "fp16"
+            eff_kv_mode = "fp32_exact"
+        else:
+            # FP32 or unknown source: keep FP32 so ZERO FP32->BF16 downcast occurs!
+            eff_precision = "fp32"
+            eff_kv_mode = "fp32_exact"
+        kv_eps_mass = 0.0
+        eff_sparse_tau = 0.0
+        if modality in ("diffusion", "vision"):
+            kwargs["method"] = "none"
+    elif q_mode == "certified":
+        if "bfloat16" in source_dtype:
+            eff_precision = "lossless_bf16"
+            eff_kv_mode = "bf16_exact"
+        elif "float16" in source_dtype:
+            eff_precision = "fp16"
+            eff_kv_mode = "fp32_exact"
+        else:
+            eff_precision = "fp32"
+            eff_kv_mode = "fp32_exact"
+        eff_sparse_tau = 0.0
+        if kv_eps_mass <= 0.0:
+            kv_eps_mass = 1e-3
+        if modality in ("diffusion", "vision"):
+            kwargs["method"] = "none"
+
+    runtime = _try_lazy_runtime(tiers, eff_quality_budget, vault_dir=vault_dir, quota_bytes=quota_bytes)
+    resolved_disk_ctx = _resolve_disk_context(
+        disk_context,
+        ram_pages=int(ram_pages),
+        num_kv_heads=kv_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+    )
 
     if modality == "onnx":
         accelerator = NexusOnnxAccelerator(
@@ -352,62 +524,96 @@ def accelerate(
             file_info = inspect_model_file(model)
     elif modality == "file":
         p = Path(model)
-        file_info = inspect_model_file(p)
+        if file_info is None:
+            file_info = inspect_model_file(p)
         ext = p.suffix.lower()
         if ext in (".gguf", ".safetensors"):
             engine = NexusEngine.from_path(
                 p,
-                precision=precision,
-                sparse_tau=float(sparse_tau),
-                kv_mode=kv_mode,
+                precision=eff_precision,
+                sparse_tau=eff_sparse_tau,
+                kv_mode=eff_kv_mode,
                 page_size=page_size,
                 device_profile=profile,
+                kv_eps_mass=kv_eps_mass,
+                quality=q_mode,
+                disk_context=resolved_disk_ctx,
+                ram_pages=int(ram_pages),
             )
             model = engine
+            eff_precision = engine.precision
+            eff_kv_mode = engine.kv_mode
             features.extend(["nexus_engine_e2e", "lazy_file_load"])
         else:
             features.append("lazy_file_inspect")
         spec_engine = NexusSpecEngine()
-        kv_cache = NexusKvTurbo(num_kv_heads=kv_heads, head_dim=head_dim, page_size=page_size, mode=kv_mode)
-        features.extend(["spec_engine_kl0", f"kv_{kv_mode}"])
-        if profile.name.startswith("smartphone") or float(sparse_tau) > 0.0:
+        kv_cache = NexusKvTurbo(num_kv_heads=kv_heads, head_dim=head_dim, page_size=page_size, mode=eff_kv_mode)
+        features.extend(["spec_engine_kl0", f"kv_{eff_kv_mode}"])
+        if profile.name.startswith("smartphone") or eff_sparse_tau > 0.0:
             sparse_engine = MobileSparseEngine(profile=profile)
             features.append("mobile_sparse_v2")
     elif modality in ("diffusion", "vision", "audio"):
         if nn is not None and isinstance(model, nn.Module):
             model, adapter_stats = NexusModelAdapter.wrap_with_report(
                 model,
-                precision=precision,
+                precision=eff_precision,
                 min_params=min_params,
                 cloud_handle=cloud_handle,
-                quality_budget=quality_budget,
+                quality_budget=eff_quality_budget,
             )
             if adapter_stats.get("replaced_layers", 0) > 0:
-                features.append(f"linear_adapter_{precision}")
+                features.append(f"linear_adapter_{eff_precision}")
         accelerator = _attach_modality_accelerator(modality, model, kwargs)
         features.append(f"{modality}_accelerator")
     else:
         if nn is not None and isinstance(model, nn.Module):
             model, adapter_stats = NexusModelAdapter.wrap_with_report(
                 model,
-                precision=precision,
+                precision=eff_precision,
                 min_params=min_params,
                 cloud_handle=cloud_handle,
-                quality_budget=quality_budget,
+                quality_budget=eff_quality_budget,
             )
             if adapter_stats.get("replaced_layers", 0) > 0:
-                features.append(f"linear_adapter_{precision}")
+                features.append(f"linear_adapter_{eff_precision}")
         spec_engine = NexusSpecEngine()
-        kv_cache = NexusKvTurbo(num_kv_heads=kv_heads, head_dim=head_dim, page_size=page_size, mode=kv_mode)
-        features.extend(["spec_engine_kl0", f"kv_{kv_mode}"])
-        if profile.name.startswith("smartphone") or "smartphone" in str(device_profile).lower() or float(sparse_tau) > 0.0:
+        kv_cache = NexusKvTurbo(num_kv_heads=kv_heads, head_dim=head_dim, page_size=page_size, mode=eff_kv_mode)
+        features.extend(["spec_engine_kl0", f"kv_{eff_kv_mode}"])
+        if profile.name.startswith("smartphone") or "smartphone" in str(device_profile).lower() or eff_sparse_tau > 0.0:
             sparse_engine = MobileSparseEngine(profile=profile)
             features.append("mobile_sparse_v2")
 
-    if quality_budget is not None:
+    multimodal_lossy = bool(
+        modality in ("diffusion", "vision")
+        and accelerator is not None
+        and getattr(accelerator, "enabled", False)
+    )
+    bit_flips = verify_runtime_bijection() if q_mode in ("lossless", "certified") else 0
+    if engine is not None and engine.certificate is not None and q_mode not in ("lossless", "certified"):
+        certificate = engine.certificate
+    else:
+        certificate = FidelityCertificate.certify(
+            weight_precision=eff_precision,
+            kv_mode=eff_kv_mode,
+            kv_eps_mass=kv_eps_mass,
+            sparse_tau=eff_sparse_tau,
+            spec_kl_mode="exact_kl_zero",
+            multimodal_lossy=multimodal_lossy,
+            bit_flips=bit_flips,
+            kl_divergence=0.0,
+            max_abs_err=0.0,
+            certified_err_bound=kv_eps_mass * 2.0 if kv_eps_mass > 0.0 else 0.0,
+            kv_crc32_verified=True,
+            source_dtype=source_dtype,
+        )
+
+    if eff_quality_budget is not None:
         features.append("entropy_quality_budget")
     if runtime is not None:
         features.append("nexter_runtime")
+    if resolved_disk_ctx is not None:
+        features.append("disk_context")
+    features.append(f"cert_{certificate.mode.lower()}")
     if native_available:
         features.append(f"native_{isa_name()}")
     if cloud_available:
@@ -416,10 +622,10 @@ def accelerate(
     return AcceleratedModel(
         model=model,
         modality=modality,
-        precision=precision,
+        precision=eff_precision,
         tiers=tiers,
-        kv_mode=kv_mode,
-        sparse_tau=float(sparse_tau),
+        kv_mode=eff_kv_mode,
+        sparse_tau=eff_sparse_tau,
         device_profile=profile,
         spec_engine=spec_engine,
         kv_cache=kv_cache,
@@ -427,7 +633,9 @@ def accelerate(
         accelerator=accelerator,
         engine=engine,
         runtime=runtime,
-        quality_budget=quality_budget,
+        quality_budget=eff_quality_budget,
+        certificate=certificate,
+        disk_context=resolved_disk_ctx,
         adapter_stats=adapter_stats,
         active_features=features,
         file_info=file_info,

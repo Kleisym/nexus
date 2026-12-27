@@ -88,6 +88,10 @@ public:
 
     ~OmniCpuPool() { stop(); }
 
+    void set_spin_limit(uint32_t spins) noexcept {
+        spin_limit_.store(spins > 0u ? spins : 1u, std::memory_order_relaxed);
+    }
+
     uint32_t num_threads() const noexcept { return n_threads_; }
 
     template <typename Fn>
@@ -108,9 +112,10 @@ public:
         cv_.notify_all();
         fn(0u, nt);
         const uint32_t target = nt - 1u;
+        const uint32_t spin_max = spin_limit_.load(std::memory_order_relaxed);
         uint32_t spins = 0u;
         while (done_.load(std::memory_order_acquire) < target) {
-            if (++spins < 4000u) {
+            if (++spins < spin_max) {
                 _mm_pause();
             } else {
                 SwitchToThread();
@@ -126,7 +131,8 @@ private:
         for (;;) {
             uint64_t g = gen_.load(std::memory_order_acquire);
             if (g == seen) {
-                for (int sp = 0; sp < 4000; ++sp) {
+                const uint32_t spin_max = spin_limit_.load(std::memory_order_relaxed);
+                for (uint32_t sp = 0u; sp < spin_max; ++sp) {
                     g = gen_.load(std::memory_order_acquire);
                     if (g != seen || stopping_.load(std::memory_order_acquire)) break;
                     _mm_pause();
@@ -150,6 +156,7 @@ private:
     }
 
     uint32_t n_threads_ = 1u;
+    std::atomic<uint32_t> spin_limit_{4000u};
     std::vector<std::thread> threads_;
     std::function<void(uint32_t)> fn_;
     std::mutex exec_mu_;
@@ -279,6 +286,24 @@ struct OmniSplitTensor {
     CpuNx12Tensor cpu_part;
 };
 
+struct OmniSplitQuantTensor {
+    int32_t qtype = 0;         // 2 = Q4_0, 8 = Q8_0
+    uint32_t total_rows = 0;
+    uint32_t cols = 0;
+    uint32_t gpu_rows = 0;
+    uint32_t cpu_row_base = 0; // cpu_part stores [cpu_row_base, total_rows)
+    uint32_t cpu_rows = 0;
+    bool gpu_has_full = false;
+    uint64_t gpu_sub_tid = 0;
+    CpuQuantTensor cpu_part;
+};
+
+struct RooflineEntry {
+    double L_ms = 0.0;
+    double B_bpms = 1e6;
+    bool valid = false;
+};
+
 void run_cpu_nx12_gemm(OmniCpuPool& pool,
                        const uint8_t* blob,
                        const float* x_f32,
@@ -287,10 +312,12 @@ void run_cpu_nx12_gemm(OmniCpuPool& pool,
                        uint32_t rows,
                        uint32_t cols,
                        uint32_t y_stride_cols,
-                       uint32_t y_col_off) {
+                       uint32_t y_col_off,
+                       uint32_t max_threads = 0u) {
     const bool use_avx512_bf16 = nexus::kernels::cpu_supports_avx512_bf16();
     const bool use_avx2 = !use_avx512_bf16 && nexus::kernels::cpu_supports_avx2_fma();
-    const uint32_t nt = std::min<uint32_t>(pool.num_threads(), std::max<uint32_t>(1u, rows / 16u));
+    const uint32_t cap_t = (max_threads > 0u) ? std::min<uint32_t>(pool.num_threads(), max_threads) : pool.num_threads();
+    const uint32_t nt = std::min<uint32_t>(cap_t, std::max<uint32_t>(1u, rows / 16u));
     // Chunk M in tiles of 16 tokens for optimal L1/L2 reuse!
     constexpr uint32_t kTileM = 16u;
     float ones[kTileM];
@@ -342,48 +369,53 @@ void run_cpu_nx12_gemm(OmniCpuPool& pool,
     }
 }
 
-void run_cpu_quant_gemm(OmniCpuPool& pool,
-                        const CpuQuantTensor& qt,
-                        const float* x_f32,
-                        float* y_f32,
-                        uint32_t M,
-                        uint32_t N,
-                        uint32_t K) {
+void run_cpu_quant_gemm_strided(OmniCpuPool& pool,
+                                int32_t qtype,
+                                const uint8_t* w_ptr,
+                                const float* x_f32,
+                                float* y_f32,
+                                uint32_t M,
+                                uint32_t row_count,
+                                uint32_t K,
+                                uint32_t y_stride_cols,
+                                uint32_t y_col_off,
+                                uint32_t max_threads = 0u) {
+    if (row_count == 0u || M == 0u || K == 0u) return;
     const uint32_t nb = K / 32u;
-    const uint32_t nt = std::min<uint32_t>(pool.num_threads(), std::max<uint32_t>(1u, N / 8u));
+    const uint32_t cap_t = (max_threads > 0u) ? std::min<uint32_t>(pool.num_threads(), max_threads) : pool.num_threads();
+    const uint32_t nt = std::min<uint32_t>(cap_t, std::max<uint32_t>(1u, row_count / 8u));
     if (nexus::kernels::cpu_supports_avx2_fma()) {
         thread_local std::vector<nexus::kernels::QuantActQ8Block> tl_x_q8;
         const size_t n_xblk = static_cast<size_t>(M) * nb;
         if (tl_x_q8.size() < n_xblk) tl_x_q8.resize(n_xblk);
         nexus::kernels::nexus_quantize_x_q8_0_avx2(x_f32, M, K, tl_x_q8.data());
         const nexus::kernels::QuantActQ8Block* x_q8_ptr = tl_x_q8.data();
-        const uint8_t* w_ptr = qt.data.data();
-        const int32_t qtype = qt.qtype;
         pool.parallel_for(nt, [&](uint32_t tid, uint32_t nthr) {
-            const uint32_t rb = (N * tid) / nthr;
-            const uint32_t re = (N * (tid + 1u)) / nthr;
+            const uint32_t rb = (row_count * tid) / nthr;
+            const uint32_t re = (row_count * (tid + 1u)) / nthr;
             if (rb >= re) return;
             if (qtype == 2) {
-                nexus::kernels::nexus_q4_0_q8_0_gemm_rows_avx2(w_ptr, x_q8_ptr, y_f32, M, N, K, rb, re);
+                nexus::kernels::nexus_q4_0_q8_0_gemm_rows_strided_avx2(
+                    w_ptr, x_q8_ptr, y_f32, M, y_stride_cols, K, rb, re, y_stride_cols, y_col_off);
             } else {
-                nexus::kernels::nexus_q8_0_q8_0_gemm_rows_avx2(w_ptr, x_q8_ptr, y_f32, M, N, K, rb, re);
+                nexus::kernels::nexus_q8_0_q8_0_gemm_rows_strided_avx2(
+                    w_ptr, x_q8_ptr, y_f32, M, y_stride_cols, K, rb, re, y_stride_cols, y_col_off);
             }
         });
         return;
     }
 
-    const uint32_t blk_bytes = (qt.qtype == 2) ? 18u : 34u;
+    const uint32_t blk_bytes = (qtype == 2) ? 18u : 34u;
     const size_t row_stride = static_cast<size_t>(nb) * blk_bytes;
     pool.parallel_for(nt, [&](uint32_t tid, uint32_t nthr) {
-        const uint32_t rb = (N * tid) / nthr;
-        const uint32_t re = (N * (tid + 1u)) / nthr;
+        const uint32_t rb = (row_count * tid) / nthr;
+        const uint32_t re = (row_count * (tid + 1u)) / nthr;
         for (uint32_t r = rb; r < re; ++r) {
-            const uint8_t* rp = qt.data.data() + static_cast<size_t>(r) * row_stride;
+            const uint8_t* rp = w_ptr + static_cast<size_t>(r) * row_stride;
             for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
                 const uint32_t mc = std::min<uint32_t>(8u, M - m0);
                 float acc[8]{};
-                if (qt.qtype == 2) {
-                    // Q4_0: 18 B / 32 weights
+                if (qtype == 2) {
                     for (uint32_t b = 0u; b < nb; ++b) {
                         const uint8_t* bp = rp + static_cast<size_t>(b) * 18u;
                         const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
@@ -402,7 +434,6 @@ void run_cpu_quant_gemm(OmniCpuPool& pool,
                         for (uint32_t k = 0u; k < mc; ++k) acc[k] += d * blk[k];
                     }
                 } else {
-                    // Q8_0: 34 B / 32 weights
                     for (uint32_t b = 0u; b < nb; ++b) {
                         const uint8_t* bp = rp + static_cast<size_t>(b) * 34u;
                         const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
@@ -420,11 +451,21 @@ void run_cpu_quant_gemm(OmniCpuPool& pool,
                     }
                 }
                 for (uint32_t k = 0u; k < mc; ++k) {
-                    y_f32[static_cast<size_t>(m0 + k) * N + r] = acc[k];
+                    y_f32[static_cast<size_t>(m0 + k) * y_stride_cols + y_col_off + r] = acc[k];
                 }
             }
         }
     });
+}
+
+void run_cpu_quant_gemm(OmniCpuPool& pool,
+                        const CpuQuantTensor& qt,
+                        const float* x_f32,
+                        float* y_f32,
+                        uint32_t M,
+                        uint32_t N,
+                        uint32_t K) {
+    run_cpu_quant_gemm_strided(pool, qt.qtype, qt.data.data(), x_f32, y_f32, M, N, K, N, 0u, 0u);
 }
 
 struct NexusCloudHandle {
@@ -487,10 +528,15 @@ struct NexusCloudHandle {
     std::vector<float> split_y_fab_tmp;
     std::vector<uint16_t> split_y_gpu_bf16_tmp;
 
-    // Concurrent All-Component OMNI-SPLIT routing
+    // Concurrent All-Component OMNI-SPLIT routing & roofline auto-calibration
+    bool auto_split_enabled = false;
+    uint32_t split_nt = 1u;
+    RooflineEntry rl_gpu[3][2]{}; // [0=BF16-X12, 1=Q4_0, 2=Q8_0][0=M=1, 1=M=8]
+    RooflineEntry rl_cpu[3][2]{};
     uint32_t default_gpu_split_pct = 100u; // 100 = fill GPU first; e.g. 90 = concurrent 90% GPU + 10% CPU/SHM!
     uint64_t next_sub_tid = 0x4000000000000000ull;
     std::unordered_map<uint64_t, OmniSplitTensor> split_tensors;
+    std::unordered_map<uint64_t, OmniSplitQuantTensor> split_quant_tensors;
 
     std::unordered_set<uint64_t> gpu_tids;
     std::unordered_set<uint64_t> fabric_tids;
@@ -735,6 +781,173 @@ std::vector<std::string> split_csv(const char* csv) {
     return out;
 }
 
+bool parse_query_str(const std::string& ep, const char* key, std::string& out_val) {
+    const std::string needle = std::string(key) + "=";
+    size_t pos = ep.find(needle);
+    while (pos != std::string::npos) {
+        if (pos > 0u && (ep[pos - 1u] == '?' || ep[pos - 1u] == '&')) {
+            const size_t v0 = pos + needle.size();
+            const size_t v1 = ep.find('&', v0);
+            out_val = (v1 == std::string::npos) ? ep.substr(v0) : ep.substr(v0, v1 - v0);
+            return true;
+        }
+        pos = ep.find(needle, pos + 1u);
+    }
+    return false;
+}
+
+uint32_t choose_auto_gpu_rows(const NexusCloudHandle* h,
+                              int fmt,
+                              uint32_t M,
+                              uint32_t rows,
+                              uint32_t cols,
+                              bool fits_vram,
+                              uint32_t align_mask) {
+    if (!h || !h->gpu || !h->gpu->is_ready() || !h->cpu_enabled) return fits_vram ? rows : 0u;
+    if (M >= 16u && fits_vram) return rows;
+    const int mi = (M <= 1u) ? 0 : 1;
+    const auto& rg = h->rl_gpu[fmt][mi];
+    const auto& rc = h->rl_cpu[fmt][mi];
+    if (!rg.valid || !rc.valid || rg.B_bpms <= 0.0 || rc.B_bpms <= 0.0) {
+        if (fits_vram) return rows;
+        return ((rows * h->default_gpu_split_pct) / 100u) & ~align_mask;
+    }
+    double bpe = 1.5;
+    if (fmt == 1) bpe = 18.0 / 32.0;
+    else if (fmt == 2) bpe = 34.0 / 32.0;
+    const double S = static_cast<double>(rows) * static_cast<double>(cols) * bpe;
+    const double t_g = S / rg.B_bpms;
+    const double t_c = S / rc.B_bpms;
+    double f = ((rc.L_ms - rg.L_ms) + t_c) / std::max(1e-9, t_g + t_c);
+    f = std::max(0.0, std::min(1.0, f));
+    const double t_gpu_only = rg.L_ms + t_g;
+    const double t_cpu_only = rc.L_ms + t_c;
+    const double t_split = std::max(rg.L_ms + f * t_g, rc.L_ms + (1.0 - f) * t_c) + 0.015;
+    if (fits_vram && (t_gpu_only <= t_split || f >= 0.96)) return rows;
+    if (t_cpu_only <= t_split || f <= 0.04) return 0u;
+    uint32_t g_rows = static_cast<uint32_t>(static_cast<double>(rows) * f) & ~align_mask;
+    const uint32_t step = align_mask + 1u;
+    if (g_rows < step) g_rows = step;
+    if (g_rows >= rows) g_rows = (rows > step) ? ((rows - step) & ~align_mask) : rows;
+    return g_rows;
+}
+
+void calibrate_omni_roofline(NexusCloudHandle* h) {
+    if (!h || !h->gpu || !h->gpu->is_ready() || !h->cpu_enabled) return;
+    constexpr uint32_t N1 = 512u, N2 = 4096u, K = 1024u, nb = K / 32u;
+    constexpr uint64_t kCalTid1 = 0x7FFFF00000000001ull;
+    constexpr uint64_t kCalTid2 = 0x7FFFF00000000002ull;
+
+    std::vector<float> x8(static_cast<size_t>(8u) * K);
+    for (size_t i = 0; i < x8.size(); ++i) x8[i] = std::sin(static_cast<float>(i) * 0.03f) * 0.5f;
+    std::vector<float> y_tmp(static_cast<size_t>(8u) * N2, 0.0f);
+
+    auto fit_2pt = [](double s1, double t1, double s2, double t2) -> RooflineEntry {
+        RooflineEntry e{};
+        e.valid = true;
+        // Require >= 0.05 ms delta so L3-cache / timer quantization never produces bogus infinite GB/s.
+        if (s2 > s1 && (t2 - t1) >= 0.05) {
+            e.B_bpms = (s2 - s1) / (t2 - t1);
+            e.L_ms = std::max(0.0, t1 - s1 / e.B_bpms);
+        } else {
+            e.B_bpms = s2 / std::max(1e-3, t2);
+            e.L_ms = 0.0;
+        }
+        // Clamp physically implausible bandwidth (> 280 GB/s on discrete GDDR5 / dual-channel DDR).
+        if (e.B_bpms > 280e6) {
+            e.B_bpms = s2 / std::max(1e-3, t2);
+            e.L_ms = 0.0;
+        }
+        return e;
+    };
+    auto median_ms = [](std::function<void()> fn) -> double {
+        fn(); // warmup
+        double s[5];
+        LARGE_INTEGER f, t0, t1;
+        QueryPerformanceFrequency(&f);
+        for (int i = 0; i < 5; ++i) {
+            QueryPerformanceCounter(&t0);
+            fn();
+            QueryPerformanceCounter(&t1);
+            s[i] = (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0) / static_cast<double>(f.QuadPart);
+        }
+        std::sort(s, s + 5);
+        return s[2];
+    };
+
+    const std::string saved_err = h->last_error;
+
+    // 0: BF16-X12
+    {
+        std::vector<uint16_t> w1(static_cast<size_t>(N1) * K, 0x3C00u);
+        std::vector<uint16_t> w2(static_cast<size_t>(N2) * K, 0x3C00u);
+        std::vector<uint8_t> b1, b2;
+        if (nexus::klt3::nexus_x12_encode_bf16_compact(w1.data(), N1, K, b1) &&
+            nexus::klt3::nexus_x12_encode_bf16_compact(w2.data(), N2, K, b2)) {
+            std::string e;
+            const bool u1 = h->gpu->put_tensor_bf16(kCalTid1, w1.data(), N1, K, &e);
+            const bool u2 = h->gpu->put_tensor_bf16(kCalTid2, w2.data(), N2, K, &e);
+            if (u1 && u2) {
+                const double s1 = static_cast<double>(N1) * K * 1.5;
+                const double s2 = static_cast<double>(N2) * K * 1.5;
+                for (int mi = 0; mi < 2; ++mi) {
+                    const uint32_t M = (mi == 0) ? 1u : 8u;
+                    const double tg1 = median_ms([&]() { h->gpu->linear_host(kCalTid1, x8.data(), y_tmp.data(), M, N1, K); });
+                    const double tg2 = median_ms([&]() { h->gpu->linear_host(kCalTid2, x8.data(), y_tmp.data(), M, N2, K); });
+                    const double tc1 = median_ms([&]() { run_cpu_nx12_gemm(h->cpu_pool, b1.data(), x8.data(), y_tmp.data(), M, N1, K, N1, 0u, h->split_nt); });
+                    const double tc2 = median_ms([&]() { run_cpu_nx12_gemm(h->cpu_pool, b2.data(), x8.data(), y_tmp.data(), M, N2, K, N2, 0u, h->split_nt); });
+                    h->rl_gpu[0][mi] = fit_2pt(s1, tg1, s2, tg2);
+                    h->rl_cpu[0][mi] = fit_2pt(s1, tc1, s2, tc2);
+                }
+            }
+            h->gpu->remove_tensor(kCalTid1);
+            h->gpu->remove_tensor(kCalTid2);
+        }
+    }
+
+    // 1: Q4_0, 2: Q8_0
+    for (int fmt = 1; fmt <= 2; ++fmt) {
+        const int32_t qtype = (fmt == 1) ? 2 : 8;
+        const size_t blk_b = (fmt == 1) ? 18u : 34u;
+        std::vector<uint8_t> w1(static_cast<size_t>(N1) * nb * blk_b, 0u);
+        std::vector<uint8_t> w2(static_cast<size_t>(N2) * nb * blk_b, 0u);
+        for (size_t i = 0; i < static_cast<size_t>(N1) * nb; ++i) { w1[i * blk_b] = 0x00u; w1[i * blk_b + 1u] = 0x28u; }
+        for (size_t i = 0; i < static_cast<size_t>(N2) * nb; ++i) { w2[i * blk_b] = 0x00u; w2[i * blk_b + 1u] = 0x28u; }
+        std::string e;
+        const bool u1 = h->gpu->put_tensor_quant(kCalTid1, qtype, w1.data(), w1.size(), N1, K, &e);
+        const bool u2 = h->gpu->put_tensor_quant(kCalTid2, qtype, w2.data(), w2.size(), N2, K, &e);
+        if (u1 && u2) {
+            const double s1 = static_cast<double>(w1.size());
+            const double s2 = static_cast<double>(w2.size());
+            for (int mi = 0; mi < 2; ++mi) {
+                const uint32_t M = (mi == 0) ? 1u : 8u;
+                const double tg1 = median_ms([&]() { h->gpu->linear_quant_host(kCalTid1, x8.data(), y_tmp.data(), M, N1, K); });
+                const double tg2 = median_ms([&]() { h->gpu->linear_quant_host(kCalTid2, x8.data(), y_tmp.data(), M, N2, K); });
+                const double tc1 = median_ms([&]() { run_cpu_quant_gemm_strided(h->cpu_pool, qtype, w1.data(), x8.data(), y_tmp.data(), M, N1, K, N1, 0u, h->split_nt); });
+                const double tc2 = median_ms([&]() { run_cpu_quant_gemm_strided(h->cpu_pool, qtype, w2.data(), x8.data(), y_tmp.data(), M, N2, K, N2, 0u, h->split_nt); });
+                h->rl_gpu[fmt][mi] = fit_2pt(s1, tg1, s2, tg2);
+                h->rl_cpu[fmt][mi] = fit_2pt(s1, tc1, s2, tc2);
+            }
+        }
+        h->gpu->remove_quant_tensor(kCalTid1);
+        h->gpu->remove_quant_tensor(kCalTid2);
+    }
+
+    h->last_error = saved_err;
+    std::fprintf(stderr,
+        "[INFO] v29.0 OMNI-SPLIT roofline (split_nt=%u): "
+        "BF16-X12 M1(G=%.1fGB/s,C=%.1fGB/s) M8(G=%.1f,C=%.1f) | "
+        "Q4_0 M1(G=%.1f,C=%.1f) M8(G=%.1f,C=%.1f) | "
+        "Q8_0 M1(G=%.1f,C=%.1f) M8(G=%.1f,C=%.1f)\n",
+        h->split_nt,
+        h->rl_gpu[0][0].B_bpms / 1e6, h->rl_cpu[0][0].B_bpms / 1e6,
+        h->rl_gpu[0][1].B_bpms / 1e6, h->rl_cpu[0][1].B_bpms / 1e6,
+        h->rl_gpu[1][0].B_bpms / 1e6, h->rl_cpu[1][0].B_bpms / 1e6,
+        h->rl_gpu[1][1].B_bpms / 1e6, h->rl_cpu[1][1].B_bpms / 1e6,
+        h->rl_gpu[2][0].B_bpms / 1e6, h->rl_cpu[2][0].B_bpms / 1e6,
+        h->rl_gpu[2][1].B_bpms / 1e6, h->rl_cpu[2][1].B_bpms / 1e6);
+}
+
 uint64_t parse_query_u64(const std::string& ep, const char* key, uint64_t def_val) {
     const std::string needle = std::string(key) + "=";
     size_t pos = ep.find(needle);
@@ -794,8 +1007,14 @@ NEXUS_CLOUD_API void* nexus_cloud_create(const char* endpoints_csv, uint32_t tim
             want_gpu = true;
             const uint64_t mb = parse_query_u64(ep, "vram_mb", 0ull);
             if (mb >= 16ull) gpu_vram_budget = mb * 1024ull * 1024ull;
-            const uint64_t sp = parse_query_u64(ep, "split", 100ull);
-            if (sp >= 10ull && sp <= 100ull) h->default_gpu_split_pct = static_cast<uint32_t>(sp);
+            std::string sp_str;
+            if (parse_query_str(ep, "split", sp_str) && (sp_str == "auto" || sp_str == "AUTO")) {
+                h->auto_split_enabled = true;
+                h->default_gpu_split_pct = 85u;
+            } else {
+                const uint64_t sp = parse_query_u64(ep, "split", 100ull);
+                if (sp >= 10ull && sp <= 100ull) h->default_gpu_split_pct = static_cast<uint32_t>(sp);
+            }
             const size_t qm = ep.find('?');
             const std::string base = (qm == std::string::npos) ? ep : ep.substr(0, qm);
             const size_t cpos = base.rfind(':');
@@ -861,14 +1080,23 @@ NEXUS_CLOUD_API void* nexus_cloud_create(const char* endpoints_csv, uint32_t tim
 
     if (h->cpu_enabled) {
         const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+        uint32_t max_cpu = hw;
         if (shm_ep_count > 0u) {
             const uint32_t est_shm_threads = std::max<uint32_t>(2u, hw / (shm_ep_count + 1u));
-            const uint32_t max_cpu = (hw > est_shm_threads) ? (hw - est_shm_threads) : 1u;
-            if (cpu_threads == 0u || cpu_threads > max_cpu) cpu_threads = max_cpu;
-        } else if (cpu_threads == 0u || cpu_threads > hw) {
-            cpu_threads = hw;
+            max_cpu = (hw > est_shm_threads) ? (hw - est_shm_threads) : 1u;
         }
+        if (h->gpu && h->gpu->is_ready() && hw > 1u) {
+            max_cpu = std::min<uint32_t>(max_cpu, hw - 1u); // Reserve 1 core for OpenCL/WDDM
+        }
+        if (cpu_threads == 0u || cpu_threads > max_cpu) cpu_threads = max_cpu;
+        h->cpu_pool.set_spin_limit((h->gpu && h->gpu->is_ready()) ? 400u : 4000u);
         h->cpu_pool.start(cpu_threads);
+        h->split_nt = (h->gpu && h->gpu->is_ready() && hw > 1u)
+            ? std::max<uint32_t>(1u, std::min<uint32_t>(h->cpu_pool.num_threads(), hw - 1u))
+            : h->cpu_pool.num_threads();
+    }
+    if (h->auto_split_enabled && h->gpu && h->gpu->is_ready() && h->cpu_enabled) {
+        calibrate_omni_roofline(h);
     }
     if (h->disk_enabled) {
         h->start_prefetcher();
@@ -946,6 +1174,15 @@ static void erase_existing_tensor(NexusCloudHandle* h, uint64_t tensor_id) {
         const uint64_t sz = qit->second.data.size();
         if (h->cpu_ram_used >= sz) h->cpu_ram_used -= sz; else h->cpu_ram_used = 0ull;
         h->cpu_quant_tensors.erase(qit);
+    }
+    auto sqit = h->split_quant_tensors.find(tensor_id);
+    if (sqit != h->split_quant_tensors.end()) {
+        if (h->gpu && sqit->second.gpu_sub_tid != 0ull) {
+            h->gpu->remove_quant_tensor(sqit->second.gpu_sub_tid);
+        }
+        const uint64_t sz = sqit->second.cpu_part.data.size();
+        if (h->cpu_ram_used >= sz) h->cpu_ram_used -= sz; else h->cpu_ram_used = 0ull;
+        h->split_quant_tensors.erase(sqit);
     }
     if (h->disk_enabled) {
         std::lock_guard<std::mutex> dlk(h->disk_mu);
@@ -1164,6 +1401,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
             }
         }
 
+        // Overlapped VRAM-overflow streaming: kick off q_dma prefetch BEFORE linear_host_begin!
+        h->trigger_qdma_prefetch(tensor_id);
         if (!h->gpu->linear_host_begin(st.gpu_sub_tid, x_f32, M, st.gpu_rows, cols, &h->last_error)) return 0;
 
         bool fab_dispatched = false;
@@ -1174,7 +1413,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
 
         // Bandwidth-bound M<16 (or tiny split tail < 16 WGs): run CPU-AVX2 rows concurrently with GPU!
         if (st.cpu_rows > 0u && !stream_cpu_on_gpu) {
-            run_cpu_nx12_gemm(h->cpu_pool, st.cpu_part.blob.data(), x_f32, y_f32, M, st.cpu_rows, cols, rows, st.gpu_rows);
+            run_cpu_nx12_gemm(h->cpu_pool, st.cpu_part.blob.data(), x_f32, y_f32, M, st.cpu_rows, cols, rows, st.gpu_rows, h->split_nt);
             h->stat_cpu_calls++;
         }
 
@@ -1444,8 +1683,127 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16_io(void* handle,
     return 1;
 }
 
+// Explicit concurrent OMNI-SPLIT quantized placement (`split_pct`: 1..99 manual GPU share, 0 = auto roofline, >=100 = GPU-first).
+// Returns 1 on success, 0 on failure (matches `nexus_cloud_put_tensor_quant`).
+NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_omni_quant(
+    void* handle, uint64_t tensor_id, int32_t qtype, const uint8_t* data, uint64_t nbytes,
+    uint32_t rows, uint32_t cols, uint32_t split_pct) {
+    if (!handle || !data || rows == 0u || cols == 0u || (cols % 32u) != 0u) return 0;
+    uint64_t blk_bytes = 0ull;
+    if (qtype == 2) blk_bytes = 18ull;
+    else if (qtype == 8) blk_bytes = 34ull;
+    else return 0;
+    const uint64_t nb = static_cast<uint64_t>(cols / 32u);
+    const uint64_t row_bytes = nb * blk_bytes;
+    const uint64_t expected = static_cast<uint64_t>(rows) * row_bytes;
+    if (nbytes < expected) return 0;
+
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    const bool has_gpu = (h->gpu && h->gpu->is_ready());
+    const bool has_cpu = h->cpu_enabled;
+    const int fmt = (qtype == 2) ? 1 : 2;
+    const uint32_t rows_pad = (rows + 7u) & ~7u;
+    const uint64_t gpu_est = static_cast<uint64_t>(rows_pad) * nb * ((qtype == 2) ? 18ull : 34ull);
+
+    if (has_gpu && has_cpu && rows >= 64u && split_pct < 100u) {
+        const auto gsum = h->gpu->summary();
+        const bool fits_full = (gsum.vram_used_bytes + gpu_est <= gsum.vram_budget_bytes);
+        uint32_t r_gpu = rows;
+        uint32_t cpu_row_base = rows;
+        bool want_split = false;
+
+        if (split_pct > 0u) {
+            r_gpu = ((rows * split_pct) / 100u) & ~7u;
+            if (r_gpu < 8u) r_gpu = 8u;
+            if (r_gpu >= rows) r_gpu = (rows > 8u) ? ((rows - 8u) & ~7u) : rows;
+            cpu_row_base = r_gpu;
+            want_split = (cpu_row_base < rows && r_gpu > 0u);
+        } else if (h->auto_split_enabled) {
+            const uint32_t rm1 = choose_auto_gpu_rows(h, fmt, 1u, rows, cols, fits_full, 7u);
+            const uint32_t rm8 = choose_auto_gpu_rows(h, fmt, 8u, rows, cols, fits_full, 7u);
+            const uint32_t rmin = std::min(rm1, rm8);
+            if (fits_full && rmin >= rows) {
+                want_split = false; // Monotonicity gate: pure GPU wins at both M=1 and M=8!
+            } else if (rmin == 0u && !fits_full) {
+                want_split = false;
+            } else {
+                r_gpu = (rm1 > 0u && rm1 < rows) ? rm1 : ((rm8 > 0u && rm8 < rows) ? rm8 : ((rows * h->default_gpu_split_pct) / 100u) & ~7u);
+                if (r_gpu < 8u) r_gpu = 8u;
+                if (r_gpu >= rows) r_gpu = (rows > 8u) ? ((rows - 8u) & ~7u) : rows;
+                cpu_row_base = fits_full ? (rmin & ~7u) : r_gpu;
+                if (cpu_row_base > r_gpu) cpu_row_base = r_gpu;
+                want_split = (cpu_row_base < rows);
+            }
+        }
+
+        if (want_split) {
+            const uint32_t cpu_rows = rows - cpu_row_base;
+            const uint64_t cpu_bytes = static_cast<uint64_t>(cpu_rows) * row_bytes;
+            if (h->cpu_ram_used + cpu_bytes <= h->cpu_ram_budget) {
+                const uint64_t sub_gpu = h->next_sub_tid++;
+                std::string gerr;
+                bool gpu_full_ok = false;
+                bool gpu_ok = false;
+                if (fits_full) {
+                    if (h->gpu->put_tensor_quant(sub_gpu, qtype, data, expected, rows, cols, &gerr)) {
+                        gpu_ok = true;
+                        gpu_full_ok = true;
+                    }
+                }
+                if (!gpu_ok && r_gpu > 0u) {
+                    const uint64_t g_bytes = static_cast<uint64_t>(r_gpu) * row_bytes;
+                    gpu_ok = h->gpu->put_tensor_quant(sub_gpu, qtype, data, g_bytes, r_gpu, cols, &gerr);
+                }
+                if (gpu_ok) {
+                    erase_existing_tensor(h, tensor_id);
+                    OmniSplitQuantTensor st{};
+                    st.qtype = qtype;
+                    st.total_rows = rows;
+                    st.cols = cols;
+                    st.gpu_rows = r_gpu;
+                    st.cpu_row_base = cpu_row_base;
+                    st.cpu_rows = cpu_rows;
+                    st.gpu_has_full = gpu_full_ok;
+                    st.gpu_sub_tid = sub_gpu;
+                    st.cpu_part.qtype = qtype;
+                    st.cpu_part.rows = cpu_rows;
+                    st.cpu_part.cols = cols;
+                    const uint8_t* csrc = data + static_cast<uint64_t>(cpu_row_base) * row_bytes;
+                    st.cpu_part.data.assign(csrc, csrc + cpu_bytes);
+                    h->cpu_ram_used += cpu_bytes;
+                    h->split_quant_tensors[tensor_id] = std::move(st);
+                    return 1;
+                }
+                h->last_error = gerr;
+            }
+        }
+    }
+
+    if (has_gpu) {
+        std::string gerr;
+        if (h->gpu->put_tensor_quant(tensor_id, qtype, data, expected, rows, cols, &gerr)) {
+            erase_existing_tensor(h, tensor_id);
+            h->gpu_quant_tids.insert(tensor_id);
+            return 1;
+        }
+        h->last_error = gerr;
+    }
+    if (has_cpu && h->cpu_ram_used + expected <= h->cpu_ram_budget) {
+        erase_existing_tensor(h, tensor_id);
+        CpuQuantTensor qt{};
+        qt.qtype = qtype;
+        qt.rows = rows;
+        qt.cols = cols;
+        qt.data.assign(data, data + expected);
+        h->cpu_ram_used += expected;
+        h->cpu_quant_tensors[tensor_id] = std::move(qt);
+        return 1;
+    }
+    return 0;
+}
+
 // Quantized tensor upload (qtype == 2: Q4_0 [18 B / 32], qtype == 8: Q8_0 [34 B / 32]).
-// Routes to OpenCL 2.0 GPU when ready and within VRAM budget, else CPU RAM pool.
+// Routes through OMNI-SPLIT when `split=auto` or `split<100`, else GPU-first then CPU RAM pool.
 NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_quant(void* handle,
                                                      uint64_t tensor_id,
                                                      int32_t qtype,
@@ -1453,36 +1811,10 @@ NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_quant(void* handle,
                                                      uint64_t data_bytes,
                                                      uint32_t rows,
                                                      uint32_t cols) {
-    if (!handle || !data_ptr || rows == 0u || cols == 0u || (cols % 32u) != 0u) return 0;
-    uint64_t blk_bytes = 0ull;
-    if (qtype == 2) blk_bytes = 18ull;
-    else if (qtype == 8) blk_bytes = 34ull;
-    else return 0;
-    const uint64_t expected = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols / 32u) * blk_bytes;
-    if (data_bytes < expected) return 0;
-
+    if (!handle) return 0;
     auto* h = static_cast<NexusCloudHandle*>(handle);
-    if (h->gpu && h->gpu->is_ready()) {
-        std::string gerr;
-        if (h->gpu->put_tensor_quant(tensor_id, qtype, data_ptr, expected, rows, cols, &gerr)) {
-            erase_existing_tensor(h, tensor_id);
-            h->gpu_quant_tids.insert(tensor_id);
-            return 1;  // Tier-0 OpenCL GPU
-        }
-        h->last_error = gerr;
-    }
-    if (h->cpu_enabled && h->cpu_ram_used + expected <= h->cpu_ram_budget) {
-        erase_existing_tensor(h, tensor_id);
-        CpuQuantTensor qt{};
-        qt.qtype = qtype;
-        qt.rows = rows;
-        qt.cols = cols;
-        qt.data.assign(data_ptr, data_ptr + expected);
-        h->cpu_ram_used += expected;
-        h->cpu_quant_tensors[tensor_id] = std::move(qt);
-        return 3;  // Tier-1A Local CPU RAM
-    }
-    return 0;
+    const uint32_t sp = h->auto_split_enabled ? 0u : h->default_gpu_split_pct;
+    return nexus_cloud_put_tensor_omni_quant(handle, tensor_id, qtype, data_ptr, data_bytes, rows, cols, sp);
 }
 
 // Quantized linear execution Y[M, N] = X[M, K] @ W[N, K]^T for Q4_0 (qtype=2) and Q8_0 (qtype=8).
@@ -1495,6 +1827,75 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                                                      uint32_t K) {
     if (!handle || !x_f32 || !y_f32 || M == 0u || N == 0u || K == 0u || (K % 32u) != 0u) return 0;
     auto* h = static_cast<NexusCloudHandle*>(handle);
+
+    auto sqit = h->split_quant_tensors.find(tensor_id);
+    if (sqit != h->split_quant_tensors.end()) {
+        const auto& st = sqit->second;
+        if (N > st.total_rows || K != st.cols) return 0;
+        h->stat_omni_split_calls++;
+
+        const int fmt = (st.qtype == 2) ? 1 : 2;
+        uint32_t r_gpu = st.gpu_has_full ? N : std::min(st.gpu_rows, N);
+        if (st.gpu_has_full && M >= 16u && h->gpu && h->gpu->is_ready()) {
+            h->stat_gpu_calls++;
+            return h->gpu->linear_quant_host(st.gpu_sub_tid, x_f32, y_f32, M, N, K, &h->last_error) ? 1 : 0;
+        }
+        if (h->auto_split_enabled && st.gpu_has_full && h->gpu && h->gpu->is_ready()) {
+            r_gpu = choose_auto_gpu_rows(h, fmt, M, N, K, true, 7u);
+            if (r_gpu >= N) {
+                h->stat_gpu_calls++;
+                return h->gpu->linear_quant_host(st.gpu_sub_tid, x_f32, y_f32, M, N, K, &h->last_error) ? 1 : 0;
+            }
+            if (r_gpu == 0u && st.cpu_row_base == 0u) {
+                run_cpu_quant_gemm_strided(h->cpu_pool, st.qtype, st.cpu_part.data.data(),
+                                           x_f32, y_f32, M, N, K, N, 0u, h->cpu_pool.num_threads());
+                h->stat_cpu_calls++;
+                return 1;
+            }
+            if (r_gpu < st.cpu_row_base) r_gpu = st.cpu_row_base;
+        } else if (!st.gpu_has_full) {
+            r_gpu = std::min(st.gpu_rows, N);
+        } else {
+            r_gpu = std::min(st.gpu_rows, N);
+        }
+
+        if (r_gpu >= N || !h->cpu_enabled) {
+            h->stat_gpu_calls++;
+            return h->gpu->linear_quant_host(st.gpu_sub_tid, x_f32, y_f32, M, N, K, &h->last_error) ? 1 : 0;
+        }
+
+        const bool zero_copy_m1 = (M == 1u);
+        float* y_gpu_ptr = zero_copy_m1 ? y_f32 : nullptr;
+        if (!zero_copy_m1) {
+            h->split_y_gpu_tmp.resize(static_cast<size_t>(M) * r_gpu);
+            y_gpu_ptr = h->split_y_gpu_tmp.data();
+        }
+
+        if (!h->gpu->linear_quant_host_begin(st.gpu_sub_tid, x_f32, M, r_gpu, K, &h->last_error)) return 0;
+
+        const uint32_t cpu_cnt = N - r_gpu;
+        if (cpu_cnt > 0u) {
+            const uint32_t blk_bytes = (st.qtype == 2) ? 18u : 34u;
+            const size_t row_stride = static_cast<size_t>(K / 32u) * blk_bytes;
+            const uint32_t cpu_off = r_gpu - st.cpu_row_base;
+            const uint8_t* w_cpu = st.cpu_part.data.data() + static_cast<size_t>(cpu_off) * row_stride;
+            run_cpu_quant_gemm_strided(h->cpu_pool, st.qtype, w_cpu, x_f32, y_f32,
+                                       M, cpu_cnt, K, N, r_gpu, h->split_nt);
+            h->stat_cpu_calls++;
+        }
+
+        if (!h->gpu->linear_quant_host_end(y_gpu_ptr, M, r_gpu, &h->last_error)) return 0;
+        h->stat_gpu_calls++;
+        if (!zero_copy_m1) {
+            for (uint32_t m = 0u; m < M; ++m) {
+                std::memcpy(y_f32 + static_cast<size_t>(m) * N,
+                            y_gpu_ptr + static_cast<size_t>(m) * r_gpu,
+                            static_cast<size_t>(r_gpu) * sizeof(float));
+            }
+        }
+        return 1;
+    }
+
     if (h->gpu && h->gpu->is_ready() && h->gpu_quant_tids.count(tensor_id) != 0u) {
         h->stat_gpu_calls++;
         return h->gpu->linear_quant_host(tensor_id, x_f32, y_f32, M, N, K, &h->last_error) ? 1 : 0;
@@ -1528,7 +1929,9 @@ NEXUS_CLOUD_API int32_t nexus_cloud_get_omni_stats(void* handle, char* out_json,
         h->cpu_enabled ? h->cpu_pool.num_threads() : 0u,
         fab_w,
         h->disk_enabled ? "true" : "false",
-        h->gpu_tids.size(), h->cpu_tensors.size(), h->fabric_tids.size(), h->disk_tensors.size(), h->split_tensors.size(),
+        h->gpu_tids.size() + h->gpu_quant_tids.size(), h->cpu_tensors.size() + h->cpu_quant_tensors.size(),
+        h->fabric_tids.size(), h->disk_tensors.size(),
+        h->split_tensors.size() + h->split_quant_tensors.size(),
         static_cast<unsigned long long>(gpu_mb),
         static_cast<unsigned long long>(h->cpu_ram_used / (1024ull * 1024ull)),
         static_cast<unsigned long long>(h->disk_bytes_used / (1024ull * 1024ull)),
@@ -1601,10 +2004,53 @@ NEXUS_CLOUD_API int32_t nexus_gpu_linear_dev(void* handle, uint64_t tid, uint64_
 
 NEXUS_CLOUD_API int32_t nexus_gpu_linear_quant_dev(
     void* handle, uint64_t tensor_id, uint64_t d_x_buf, uint64_t d_y_buf,
-    uint32_t M, uint32_t N, uint32_t K) {
+    uint32_t M, uint32_t N, uint32_t K, uint64_t d_bias_or_zero, int32_t add_to_y) {
     auto* h = static_cast<NexusCloudHandle*>(handle);
     if (!h || !h->gpu) return 0;
-    return h->gpu->linear_quant_dev(tensor_id, d_x_buf, d_y_buf, M, N, K, &h->last_error) ? 1 : 0;
+    return h->gpu->linear_quant_dev(tensor_id, d_x_buf, d_y_buf, M, N, K, d_bias_or_zero, add_to_y != 0, &h->last_error) ? 1 : 0;
+}
+
+NEXUS_CLOUD_API int32_t nexus_gpu_ffn_block_quant_f32(
+    void* handle, uint64_t d_norm_w_buf, const float* norm_w_host,
+    uint64_t gate_tid, uint64_t up_tid, uint64_t down_tid,
+    const float* x_f32, float* y_f32, uint32_t M, uint32_t H, uint32_t F, float eps) {
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    if (!h || !h->gpu) return -1;
+    return h->gpu->ffn_block_quant_f32(d_norm_w_buf, norm_w_host, gate_tid, up_tid, down_tid, x_f32, y_f32, M, H, F, eps, &h->last_error);
+}
+
+NEXUS_CLOUD_API int32_t nexus_gpu_ffn_block_bf16_x12_f32(
+    void* handle, uint64_t d_norm_w_buf, const float* norm_w_host,
+    uint64_t gate_tid, uint64_t up_tid, uint64_t down_tid,
+    const float* x_f32, float* y_f32, uint32_t M, uint32_t H, uint32_t F, float eps) {
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    if (!h || !h->gpu) return -1;
+    return h->gpu->ffn_block_bf16_x12_f32(d_norm_w_buf, norm_w_host, gate_tid, up_tid, down_tid, x_f32, y_f32, M, H, F, eps, &h->last_error);
+}
+
+NEXUS_CLOUD_API int32_t nexus_gpu_ffn_block_bf16_x12_bf16io(
+    void* handle, uint64_t d_norm_w_buf, const float* norm_w_host,
+    uint64_t gate_tid, uint64_t up_tid, uint64_t down_tid,
+    const uint16_t* x_bf16, uint16_t* y_bf16, uint32_t M, uint32_t H, uint32_t F, float eps) {
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    if (!h || !h->gpu) return -1;
+    return h->gpu->ffn_block_bf16_x12_bf16io(d_norm_w_buf, norm_w_host, gate_tid, up_tid, down_tid, x_bf16, y_bf16, M, H, F, eps, &h->last_error);
+}
+
+NEXUS_CLOUD_API int32_t nexus_gpu_ffn_block_quant_dev(
+    void* handle, uint64_t d_norm_w_buf, uint64_t gate_tid, uint64_t up_tid, uint64_t down_tid,
+    uint64_t d_x_buf, uint64_t d_y_buf, uint32_t M, uint32_t H, uint32_t F, float eps) {
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    if (!h || !h->gpu) return -1;
+    return h->gpu->ffn_block_quant_dev(d_norm_w_buf, gate_tid, up_tid, down_tid, d_x_buf, d_y_buf, M, H, F, eps, &h->last_error);
+}
+
+NEXUS_CLOUD_API int32_t nexus_gpu_ffn_block_bf16_x12_dev_bf16(
+    void* handle, uint64_t d_norm_w_buf, uint64_t gate_tid, uint64_t up_tid, uint64_t down_tid,
+    uint64_t d_x_bf16, uint64_t d_y_bf16, uint32_t M, uint32_t H, uint32_t F, float eps) {
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    if (!h || !h->gpu) return -1;
+    return h->gpu->ffn_block_bf16_x12_dev_bf16(d_norm_w_buf, gate_tid, up_tid, down_tid, d_x_bf16, d_y_bf16, M, H, F, eps, &h->last_error);
 }
 
 NEXUS_CLOUD_API int32_t nexus_gpu_rmsnorm_dev(void* handle, uint64_t d_x, uint64_t d_w, uint64_t d_out,

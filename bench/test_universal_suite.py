@@ -1,7 +1,7 @@
-"""NEXUS v28.0 OMNI-SINGULARITY — Universal 18-Test Verification Suite.
+"""NEXUS v29.0 APEX — Universal 24-Test Verification Suite.
 
-Strict verification across all NEXUS x NEXTER subsystems with zero silent
-keyword-argument filtering:
+Strict verification across all NEXUS x NEXTER x Disk-Context subsystems with zero
+silent keyword-argument filtering:
   01. Native C++20 `nexus_core` FFI (BF16-X12 65,536-pattern bijection + Q8_0/Q4_0/Q4_K/IQ4_XS).
   02. Dynamic activation-sparse FFN (`sparse_ffn_f32` and `sparse_ffn_q4_0`).
   03. Clean-room `GGUFReader` + `write_gguf_v3` round-trip.
@@ -20,6 +20,12 @@ keyword-argument filtering:
   16. E2E `NexusEngine` + `NexusSession` (synthetic `.gguf` + `nn.Module`), `TmacQ2Matrix` pack/GEMM parity (`cos > 0.94`), multi-branch `SpecTree` (`KL == 0` greedy & stochastic), and in-place KV compaction.
   17. Multimodal E2E callable `acc = nexus.accelerate(model); acc(x)` hooks (`MagCacheGate`, uneven-stride Newton-diff `TaylorSeerForecaster`, proportional-weight `ToMe`, `VisionZip`, `FastV`, strided `stride=2` `StreamingConv1dWrapper`).
   18. OpenAI `tools`/`tool_calls` JSON+SSE, Anthropic `tools`/`tool_use` + `event: ping`, async `generate_stream` TTFT/ITL, Prometheus `GET /metrics` (`nexus_requests_total`), and `/v1/nexus/stats` Nexter telemetry.
+  19. `NXAR v3` 65,536-pattern BF16 bijection, byte-12 `0x80 | n_top` header / v2 compat, CRC32 & DoS rejection, `RAW_BYPASS`, and parallel `LSDRadixSorter` (uniform, skewed, constant-byte).
+  20. Native BF16-exact & multi-head GQA KV attention (`kv_page_stats_f32`, `kv_paged_attn_bf16_f32`, `kv_paged_attn_multihead_f32`, `cert_prune_multihead_f32`).
+  21. OpenCL fused FFN blocks (`ffn_block_quant_f32`, `ffn_block_bf16_x12_f32`, `ffn_block_bf16_x12_bf16io`), `SoA Q4_0/Q8_0 M=32` Split-K, and `OMNI-SPLIT split=auto`.
+  22. Standalone `disk_context` (`ram_pages=0`, `bf16_exact`/`fp32_exact`, CRC32 tamper, `DiskPrefixRadixTree` persistence, Pre-Disk Hybrid pruning, PyTorch/HF/Nexus bridges, CLI `verify`).
+  23. Zero-degradation `quality="lossless"` `FidelityCertificate`, `DegenerationGuard` detection (0 false positives), and FastAPI `/v1/nexus/stats` + `/metrics` guard exports.
+  24. v29 regression fixes (`tome_bipartite_merge` unweighted parity, `fastv_prune_tokens` `B=1`, `MagCacheGate` input spike, `NexusSpecEngine` `T>0` point-mass `KL==0`, `NexusEngine` causal prefill mask, `api.server._extract_result`).
 """
 
 from __future__ import annotations
@@ -1458,3 +1464,702 @@ def test_18_api_tools_streaming_and_prometheus() -> None:
     stats_json = r_stats.json()
     assert "runtime" in stats_json and "latency" in stats_json
     assert "ttft_p50_ms" in stats_json["latency"] and "itl_p50_ms" in stats_json["latency"]
+
+
+# ---------------------------------------------------------------------------
+# 19. NXAR v3 (65,536-pattern BF16 bijection + header + v2 compat) & Parallel Radix
+# ---------------------------------------------------------------------------
+
+
+def test_19_nxar_v3_and_parallel_radix_sort() -> None:
+    from nexus import native_ffi as ffi
+    from nexus.nexter import LSDRadixSorter
+
+    _require_native(ffi)
+
+    rng = np.random.default_rng(2919)
+    all_bf16 = np.arange(65536, dtype=np.uint16)
+    shuffled_bf16 = all_bf16[rng.permutation(65536)]
+
+    # Uniform 65,536-pattern streams are incompressible -> RAW_BYPASS (0 B expansion).
+    assert ffi.rans_lohi_encode_bf16(all_bf16, allow_fallback=False) == b""
+    assert ffi.rans_lohi_encode_bf16(shuffled_bf16, allow_fallback=False) == b""
+
+    # Compressible stream containing EVERY single one of the 65,536 BF16 bit patterns.
+    carrier = np.full(196608, 0x3D00, dtype=np.uint16)
+    mixed_full = np.concatenate([all_bf16, carrier])
+    mixed_blob = ffi.rans_lohi_encode_bf16(mixed_full, allow_fallback=False)
+    assert 0 < len(mixed_blob) < mixed_full.nbytes, (
+        f"Expected NXAR v3 compression for 65,536-pattern carrier stream, got {len(mixed_blob)} vs {mixed_full.nbytes}"
+    )
+    # NXAR v3 header byte 12 encodes (0x80 | n_top).
+    assert len(mixed_blob) > 12
+    assert (mixed_blob[12] & 0x80) != 0, f"Expected NXAR v3 byte-12 flag 0x80|n_top, got 0x{mixed_blob[12]:02x}"
+    assert (mixed_blob[12] & 0x7F) <= 32
+    mixed_dec = np.asarray(ffi.rans_lohi_decode_bf16(mixed_blob, mixed_full.size), dtype=np.uint16)
+    flips = int(np.count_nonzero(mixed_dec.ravel() != mixed_full.ravel()))
+    assert flips == 0, f"NXAR v3 65,536-pattern BF16 bijection had {flips} bit flips"
+
+    # Optional backward-compat decode if a genuine NXAR v2 encoder is exposed.
+    v2_enc = getattr(ffi, "rans_lohi_encode_bf16_v2", None)
+    if callable(v2_enc):
+        v2_blob = v2_enc(mixed_full)
+        assert 0 < len(v2_blob) < mixed_full.nbytes
+        assert (v2_blob[12] & 0x80) == 0, "Expected genuine NXAR v2 header without 0x80 bit"
+        v2_dec = np.asarray(ffi.rans_lohi_decode_bf16(v2_blob, mixed_full.size), dtype=np.uint16)
+        assert int(np.count_nonzero(v2_dec.ravel() != mixed_full.ravel())) == 0
+
+    # CRC32 tamper detection & DoS malformed n_blocks=0xFFFFFFFF rejection.
+    tampered = bytearray(mixed_blob)
+    tampered[-1] ^= 0x55
+    with pytest.raises((ValueError, RuntimeError)):
+        ffi.rans_lohi_decode_bf16(bytes(tampered), mixed_full.size)
+
+    bad_hdr = struct.pack("<II", 0x5241584E, 0xFFFFFFFF) + b"\x00" * 32
+    with pytest.raises((ValueError, RuntimeError)):
+        ffi.rans_lohi_decode_bf16(bad_hdr, 128)
+
+    # Parallel LSDRadixSorter exact parity vs np.sort across uniform, skewed, and constant-byte arrays.
+    sorter = LSDRadixSorter()
+    n = 120_000
+    uniform = rng.integers(0, np.iinfo(np.uint64).max, size=n, dtype=np.uint64, endpoint=False)
+    uniform[:4] = np.array([0, (1 << 32) - 1, 1 << 32, np.iinfo(np.uint64).max], dtype=np.uint64)
+
+    skewed = rng.integers(0, 1 << 56, size=n, dtype=np.uint64) | (np.uint64(0xA5) << np.uint64(56))
+    outlier_idx = rng.choice(n, size=n // 100, replace=False)
+    skewed[outlier_idx] = rng.integers(0, np.iinfo(np.uint64).max, size=outlier_idx.size, dtype=np.uint64)
+
+    const_bytes = (
+        (rng.integers(0, 0xFFFFFFFF, size=n, dtype=np.uint64) & np.uint64(0x00FF00FF))
+        | np.uint64(0x42007F0000000000)
+    )
+
+    for label, arr in (("uniform", uniform), ("skewed_99pct", skewed), ("constant_byte", const_bytes)):
+        got = np.asarray(sorter.sort(arr), dtype=np.uint64)
+        exp = np.sort(arr)
+        assert np.array_equal(got, exp), f"LSDRadixSorter mismatch on {label} array"
+
+
+# ---------------------------------------------------------------------------
+# 20. Native BF16-Exact & Multi-Head GQA Flash-Paged KV Attention
+# ---------------------------------------------------------------------------
+
+
+def test_20_native_bf16_and_multihead_kv_attention() -> None:
+    from nexus import native_ffi as ffi
+
+    _require_native(ffi)
+
+    rng = np.random.default_rng(2920)
+    page_size, head_dim = 64, 128
+    num_phys_pages, num_log_pages = 6, 4
+    num_q_heads, num_kv_heads, q_tokens = 8, 2, 2
+    scale = float(1.0 / np.sqrt(head_dim))
+    eps_mass = 1e-3
+
+    # Build BF16-rounded K/V pool across physical pages with an indirect logical -> physical page table.
+    k_pool_f32 = rng.standard_normal((num_phys_pages, page_size, head_dim), dtype=np.float32) * 0.20
+    v_pool_f32 = rng.standard_normal((num_phys_pages, page_size, head_dim), dtype=np.float32) * 0.25
+    q_hat = rng.standard_normal((head_dim,), dtype=np.float32)
+    q_hat /= np.linalg.norm(q_hat)
+    q_single = q_hat * float(np.sqrt(head_dim))
+    # Inject a strong landmark into physical page 3 (mapped to logical page 0).
+    k_pool_f32[3] = q_hat[None, :] * 16.0 + rng.standard_normal((page_size, head_dim), dtype=np.float32) * 0.12
+
+    k_pool_bf16 = ffi.f32_to_bf16_u16(k_pool_f32)
+    v_pool_bf16 = ffi.f32_to_bf16_u16(v_pool_f32)
+    k_ref_f32 = ffi.bf16_u16_to_f32(k_pool_bf16)
+    v_ref_f32 = ffi.bf16_u16_to_f32(v_pool_bf16)
+
+    page_table = np.array([3, 1, 5, 0], dtype=np.uint32)
+    page_lens = np.full(num_phys_pages, page_size, dtype=np.uint32)
+
+    # 1. kv_page_stats_f32 matches BF16-rounded stats + IEEE CRC32.
+    st = ffi.kv_page_stats_f32(k_pool_bf16[3], v_pool_bf16[3])
+    expected_k_mean = np.mean(k_ref_f32[3], axis=0).astype(np.float32)
+    expected_r = float(np.max(np.linalg.norm(k_ref_f32[3] - expected_k_mean[None, :], axis=-1)))
+    expected_k_min = np.min(k_ref_f32[3], axis=0).astype(np.float32)
+    expected_k_max = np.max(k_ref_f32[3], axis=0).astype(np.float32)
+    expected_crc = int(st["crc32"])
+    assert np.allclose(st["k_mean"], expected_k_mean, atol=1e-5)
+    assert abs(float(st["r_sphere"]) - expected_r) < 1e-4
+    assert np.allclose(st["k_min"], expected_k_min, atol=1e-5)
+    assert np.allclose(st["k_max"], expected_k_max, atol=1e-5)
+    import zlib as _zlib
+
+    calc_crc = _zlib.crc32(k_pool_bf16[3].tobytes() + v_pool_bf16[3].tobytes()) & 0xFFFFFFFF
+    assert expected_crc == calc_crc, f"kv_page_stats_f32 CRC32 mismatch: {expected_crc:#x} != {calc_crc:#x}"
+
+    # 2. kv_paged_attn_bf16_f32 exact vs NumPy BF16 reference + indirect page_table + certified pruning.
+    all_stats = [ffi.kv_page_stats_f32(k_pool_bf16[p], v_pool_bf16[p]) for p in range(num_phys_pages)]
+    k_means = np.stack([s["k_mean"] for s in all_stats], axis=0)
+    r_pages = np.array([float(s["r_sphere"]) for s in all_stats], dtype=np.float32)
+    k_mins = np.stack([s["k_min"] for s in all_stats], axis=0)
+    k_maxs = np.stack([s["k_max"] for s in all_stats], axis=0)
+
+    k_log = k_ref_f32[page_table].reshape(-1, head_dim)
+    v_log = v_ref_f32[page_table].reshape(-1, head_dim)
+    sc_ref = (k_log @ q_single) * scale
+    sc_ref -= np.max(sc_ref)
+    p_ref = np.exp(sc_ref)
+    p_ref /= np.sum(p_ref)
+    o_ref = (p_ref @ v_log).astype(np.float32)
+
+    o_bf16_exact, kept_exact = ffi.kv_paged_attn_bf16_f32(
+        q_single,
+        k_pool_bf16,
+        v_pool_bf16,
+        k_means,
+        r_pages,
+        k_mins,
+        k_maxs,
+        page_lens,
+        page_table=page_table,
+        eps_mass=0.0,
+        inv_sqrt_d=scale,
+    )
+    assert kept_exact == num_log_pages
+    assert float(np.max(np.abs(o_bf16_exact - o_ref))) < 1e-5
+
+    o_bf16_pruned, kept_pruned = ffi.kv_paged_attn_bf16_f32(
+        q_single,
+        k_pool_bf16,
+        v_pool_bf16,
+        k_means,
+        r_pages,
+        k_mins,
+        k_maxs,
+        page_lens,
+        page_table=page_table,
+        eps_mass=eps_mass,
+        inv_sqrt_d=scale,
+    )
+    assert kept_pruned < num_log_pages
+    v_max = float(np.max(np.abs(v_log)))
+    assert float(np.max(np.abs(o_bf16_pruned - o_ref))) <= 2.0 * eps_mass * v_max + 1e-4
+
+    # 3. kv_paged_attn_multihead_f32 (GQA 8 Q -> 2 KV heads, Q=2 tokens, FP32/BF16/FWHT-Q4, indirect page_table).
+    q_mh = rng.standard_normal((num_q_heads, q_tokens, head_dim), dtype=np.float32) * 0.5
+    k_mh_f32 = rng.standard_normal((num_kv_heads, num_phys_pages, page_size, head_dim), dtype=np.float32) * 0.20
+    v_mh_f32 = rng.standard_normal((num_kv_heads, num_phys_pages, page_size, head_dim), dtype=np.float32) * 0.25
+    k_mh_bf16 = ffi.f32_to_bf16_u16(k_mh_f32)
+    v_mh_bf16 = ffi.f32_to_bf16_u16(v_mh_f32)
+    gqa_group = num_q_heads // num_kv_heads
+
+    mh_means = np.mean(k_mh_f32, axis=2).astype(np.float32)
+    mh_radii = np.max(np.linalg.norm(k_mh_f32 - mh_means[:, :, None, :], axis=-1), axis=2).astype(np.float32)
+    mh_mins = np.min(k_mh_f32, axis=2).astype(np.float32)
+    mh_maxs = np.max(k_mh_f32, axis=2).astype(np.float32)
+
+    o_mh_ref = np.zeros_like(q_mh)
+    for hq in range(num_q_heads):
+        hkv = hq // gqa_group
+        kh = k_mh_f32[hkv, page_table].reshape(-1, head_dim)
+        vh = v_mh_f32[hkv, page_table].reshape(-1, head_dim)
+        for t in range(q_tokens):
+            sc = (kh @ q_mh[hq, t]) * scale
+            sc -= np.max(sc)
+            pr = np.exp(sc)
+            pr /= np.sum(pr)
+            o_mh_ref[hq, t] = pr @ vh
+
+    o_mh_fp32 = ffi.kv_paged_attn_multihead_f32(
+        q_mh,
+        k_mh_f32,
+        v_mh_f32,
+        mh_means,
+        mh_radii,
+        mh_mins,
+        mh_maxs,
+        page_lens,
+        page_table=page_table,
+        mode="fp32",
+        eps_mass=0.0,
+        inv_sqrt_d=scale,
+    )
+    assert o_mh_fp32.shape == q_mh.shape
+    assert float(np.max(np.abs(o_mh_fp32 - o_mh_ref))) < 1e-5
+
+    o_mh_bf16 = ffi.kv_paged_attn_multihead_f32(
+        q_mh,
+        k_mh_bf16,
+        v_mh_bf16,
+        mh_means,
+        mh_radii,
+        mh_mins,
+        mh_maxs,
+        page_lens,
+        page_table=page_table,
+        mode="bf16",
+        eps_mass=0.0,
+        inv_sqrt_d=scale,
+    )
+    assert _cosine_similarity(o_mh_bf16, o_mh_ref) > 0.9999
+
+    enc_k_q4 = np.empty((num_kv_heads, num_phys_pages, page_size, head_dim // 2), dtype=np.uint8)
+    enc_k_sc = np.empty((num_kv_heads, num_phys_pages, page_size, head_dim // 32), dtype=np.float16)
+    enc_v_q4 = np.empty_like(enc_k_q4)
+    enc_v_sc = np.empty_like(enc_k_sc)
+    for hkv in range(num_kv_heads):
+        for p in range(num_phys_pages):
+            ep = ffi.kv_quant_page_q4_f32(k_mh_f32[hkv, p], v_mh_f32[hkv, p])
+            enc_k_q4[hkv, p] = ep["k_q4"]
+            enc_k_sc[hkv, p] = ep["k_scales"]
+            enc_v_q4[hkv, p] = ep["v_q4"]
+            enc_v_sc[hkv, p] = ep["v_scales"]
+
+    o_mh_q4 = ffi.kv_paged_attn_multihead_f32(
+        q_mh,
+        enc_k_q4,
+        enc_v_q4,
+        mh_means,
+        mh_radii,
+        mh_mins,
+        mh_maxs,
+        page_lens,
+        k_scales=enc_k_sc,
+        v_scales=enc_v_sc,
+        page_table=page_table,
+        mode="fwht_q4",
+        eps_mass=0.0,
+        inv_sqrt_d=scale,
+    )
+    assert o_mh_q4.shape == q_mh.shape
+    assert _cosine_similarity(o_mh_q4, o_mh_ref) > 0.985
+
+    # 4. cert_prune_multihead_f32 bitmask check.
+    bitmask = ffi.cert_prune_multihead_f32(
+        q_mh,
+        mh_means,
+        mh_radii,
+        mh_mins,
+        mh_maxs,
+        page_size=page_size,
+        page_table=page_table,
+        eps_mass=eps_mass,
+        inv_sqrt_d=scale,
+    )
+    mask_arr = np.asarray(bitmask, dtype=np.uint64)
+    assert mask_arr.size > 0
+    # Every (head, query_token) must retain at least one page bit.
+    assert int(np.all(mask_arr != 0)) == 1
+
+
+# ---------------------------------------------------------------------------
+# 21. OpenCL Fused FFN Blocks, SoA M=32 Split-K & OMNI-SPLIT split=auto
+# ---------------------------------------------------------------------------
+
+
+def test_21_opencl_fused_ffn_block_and_auto_omni_split() -> None:
+    from nexus import native_ffi as ffi
+
+    if not ffi.cloud_available:
+        pytest.skip("nexus_cloud shared library not available")
+
+    rng = np.random.default_rng(2921)
+
+    def _ffn_block_ref(
+        x: np.ndarray,
+        rms_w: np.ndarray,
+        w_gate: np.ndarray,
+        w_up: np.ndarray,
+        w_down: np.ndarray,
+        eps: float = 1e-6,
+    ) -> np.ndarray:
+        ms = np.mean(x * x, axis=-1, keepdims=True)
+        h = (x / np.sqrt(ms + eps)) * rms_w
+        g = h @ w_gate.T
+        u = h @ w_up.T
+        silu = g / (1.0 + np.exp(-np.clip(g, -30.0, 30.0)))
+        return x + (silu * u) @ w_down.T
+
+    # 1. Fused OpenCL FFN block (Q4_0, BF16-X12 f32io, BF16-X12 bf16io).
+    hidden, inter = 256, 512
+    w_gate = rng.standard_normal((inter, hidden), dtype=np.float32) * 0.04
+    w_up = rng.standard_normal((inter, hidden), dtype=np.float32) * 0.04
+    w_down = rng.standard_normal((hidden, inter), dtype=np.float32) * 0.04
+    rms_w = np.ones((hidden,), dtype=np.float32) + rng.standard_normal((hidden,), dtype=np.float32) * 0.05
+    x1 = rng.standard_normal((1, hidden), dtype=np.float32)
+    x8 = rng.standard_normal((8, hidden), dtype=np.float32)
+
+    handle = ffi.NexusCloudHandle("gpu://opencl:0")
+    try:
+        qg = ffi.QuantMatrix.from_f32(w_gate, ffi.NEXUS_QTYPE_Q4_0)
+        qu = ffi.QuantMatrix.from_f32(w_up, ffi.NEXUS_QTYPE_Q4_0)
+        qd = ffi.QuantMatrix.from_f32(w_down, ffi.NEXUS_QTYPE_Q4_0)
+        tid_g_q = handle.put_tensor_quant(ffi.NEXUS_QTYPE_Q4_0, qg.data, inter, hidden)
+        tid_u_q = handle.put_tensor_quant(ffi.NEXUS_QTYPE_Q4_0, qu.data, inter, hidden)
+        tid_d_q = handle.put_tensor_quant(ffi.NEXUS_QTYPE_Q4_0, qd.data, hidden, inter)
+
+        tid_g_bf = handle.put_tensor_bf16(ffi.f32_to_bf16_u16(w_gate))
+        tid_u_bf = handle.put_tensor_bf16(ffi.f32_to_bf16_u16(w_up))
+        tid_d_bf = handle.put_tensor_bf16(ffi.f32_to_bf16_u16(w_down))
+
+        wg_bf_f32 = ffi.bf16_u16_to_f32(ffi.f32_to_bf16_u16(w_gate))
+        wu_bf_f32 = ffi.bf16_u16_to_f32(ffi.f32_to_bf16_u16(w_up))
+        wd_bf_f32 = ffi.bf16_u16_to_f32(ffi.f32_to_bf16_u16(w_down))
+
+        for x_in in (x1, x8):
+            ref_f32 = _ffn_block_ref(x_in, rms_w, w_gate, w_up, w_down)
+            ref_bf = _ffn_block_ref(x_in, rms_w, wg_bf_f32, wu_bf_f32, wd_bf_f32)
+
+            y_fq = handle.ffn_block_quant_f32(tid_g_q, tid_u_q, tid_d_q, rms_w, x_in, hidden, inter)
+            assert _cosine_similarity(y_fq, ref_f32) > 0.96
+
+            y_fb = handle.ffn_block_bf16_x12_f32(tid_g_bf, tid_u_bf, tid_d_bf, rms_w, x_in, hidden, inter)
+            assert _cosine_similarity(y_fb, ref_bf) > 0.9999
+            assert float(np.max(np.abs(y_fb - ref_bf))) < 1e-2
+
+            x_bf = ffi.f32_to_bf16_u16(x_in)
+            y_bf_io = handle.ffn_block_bf16_x12_bf16io(tid_g_bf, tid_u_bf, tid_d_bf, rms_w, x_bf, hidden, inter)
+            y_bf_f32 = ffi.bf16_u16_to_f32(y_bf_io)
+            ref_bf_in = _ffn_block_ref(ffi.bf16_u16_to_f32(x_bf), rms_w, wg_bf_f32, wu_bf_f32, wd_bf_f32)
+            assert _cosine_similarity(y_bf_f32, ref_bf_in) > 0.999
+
+        # 2. SoA Q4_0 / Q8_0 M=32 Split-K parity on 2048x2048 and 1024x1024.
+        for rows, cols in ((1024, 1024), (2048, 2048)):
+            w_s = rng.standard_normal((rows, cols), dtype=np.float32) * 0.03
+            x_32 = rng.standard_normal((32, cols), dtype=np.float32)
+            y_ref32 = x_32 @ w_s.T
+            for qtype, min_cos in ((ffi.NEXUS_QTYPE_Q4_0, 0.994), (ffi.NEXUS_QTYPE_Q8_0, 0.9999)):
+                qm = ffi.QuantMatrix.from_f32(w_s, qtype=qtype)
+                tid_s = handle.put_tensor_quant(qtype, qm.data, rows, cols)
+                y_s = handle.linear_quant_f32(tid_s, qtype, x_32, rows, cols)
+                assert _cosine_similarity(y_s, y_ref32) >= min_cos
+    finally:
+        handle.close()
+
+    # 3. OMNI-SPLIT split=auto for BF16-X12 and put_tensor_omni_quant (Q4_0/Q8_0) at M=1, 8, 32.
+    rows, cols = 1024, 1024
+    w_o = rng.standard_normal((rows, cols), dtype=np.float32) * 0.03
+    w_o_bf16 = ffi.f32_to_bf16_u16(w_o)
+    split_h = ffi.NexusCloudHandle("gpu://opencl:0?split=auto,cpu://avx2:6")
+    try:
+        tid_bf_auto = split_h.put_tensor_bf16(w_o_bf16)
+        qm_q4 = ffi.QuantMatrix.from_f32(w_o, ffi.NEXUS_QTYPE_Q4_0)
+        qm_q8 = ffi.QuantMatrix.from_f32(w_o, ffi.NEXUS_QTYPE_Q8_0)
+        tid_q4_auto = split_h.put_tensor_omni_quant(ffi.NEXUS_QTYPE_Q4_0, qm_q4.data, rows, cols)
+        tid_q8_auto = split_h.put_tensor_omni_quant(ffi.NEXUS_QTYPE_Q8_0, qm_q8.data, rows, cols)
+
+        for m in (1, 8, 32):
+            xm = rng.standard_normal((m, cols), dtype=np.float32)
+            y_ref = xm @ w_o.T
+            y_bf_a = split_h.linear_f32(tid_bf_auto, xm, rows, cols)
+            y_q4_a = split_h.linear_quant_f32(tid_q4_auto, ffi.NEXUS_QTYPE_Q4_0, xm, rows, cols)
+            y_q8_a = split_h.linear_quant_f32(tid_q8_auto, ffi.NEXUS_QTYPE_Q8_0, xm, rows, cols)
+            assert _cosine_similarity(y_bf_a, y_ref) > 0.9999
+            assert _cosine_similarity(y_q4_a, y_ref) > 0.994
+            assert _cosine_similarity(y_q8_a, y_ref) > 0.9999
+    finally:
+        split_h.close()
+
+
+# ---------------------------------------------------------------------------
+# 22. Standalone disk_context (ram_pages=0, Radix, Hybrid Prune, Bridges, CLI)
+# ---------------------------------------------------------------------------
+
+
+def test_22_disk_context_zero_ram_radix_and_bridges(tmp_path: pathlib.Path) -> None:
+    from disk_context import (
+        DiskContextConfig,
+        DiskContextStore,
+        DiskPrefixRadixTree,
+        KVCacheCorruptionError,
+    )
+    from disk_context.bridges import (
+        DiskOffloadHFCache,
+        NexusDiskSessionAdapter,
+        PyTorchDiskKVCache,
+    )
+    from disk_context.cli import main as disk_cli_main
+
+    rng = np.random.default_rng(2922)
+    seq_len, page_size, num_kv_heads, head_dim = 512, 64, 1, 128
+    num_pages = seq_len // page_size
+    scale = float(1.0 / np.sqrt(head_dim))
+
+    q_hat = rng.standard_normal((head_dim,), dtype=np.float32)
+    q_hat /= np.linalg.norm(q_hat)
+    q_tf = q_hat * float(np.sqrt(head_dim))
+    centers = rng.standard_normal((num_pages, head_dim), dtype=np.float32) * 0.20
+    centers[0] = q_hat * 16.5
+    k_data = (
+        centers[:, None, :] + rng.standard_normal((num_pages, page_size, head_dim), dtype=np.float32) * 0.15
+    ).reshape(seq_len, head_dim)
+    v_data = rng.standard_normal((seq_len, head_dim), dtype=np.float32) * 0.25
+
+    for mode in ("bf16_exact", "fp32_exact"):
+        store_dir = tmp_path / f"dc_{mode}"
+        cfg = DiskContextConfig.zero_ram_exact(vault_dir=store_dir, kv_mode=mode, page_size=page_size)
+        with DiskContextStore(num_kv_heads=num_kv_heads, head_dim=head_dim, config=cfg) as store:
+            store.append(k_data, v_data)
+            store.flush_to_disk()
+            st = store.stats()
+            assert st["ram_resident_pages"] == 0 and st["l2_resident_pages"] == 0
+
+            if mode == "bf16_exact":
+                k_u16 = (
+                    ((k_data.view(np.uint32) + np.uint32(0x7FFF) + ((k_data.view(np.uint32) >> 16) & 1)) >> 16)
+                ).astype(np.uint16)
+                v_u16 = (
+                    ((v_data.view(np.uint32) + np.uint32(0x7FFF) + ((v_data.view(np.uint32) >> 16) & 1)) >> 16)
+                ).astype(np.uint16)
+                k_ref = (k_u16.astype(np.uint32) << 16).view(np.float32)
+                v_ref = (v_u16.astype(np.uint32) << 16).view(np.float32)
+                k_pages_rb, v_pages_rb = [], []
+                for pi in range(store.num_pages):
+                    kp, vp = store.get_page_kv(pi)
+                    k_pages_rb.append(kp[0])
+                    v_pages_rb.append(vp[0])
+                k_rb = np.concatenate(k_pages_rb, axis=0).astype(np.float32)
+                v_rb = np.concatenate(v_pages_rb, axis=0).astype(np.float32)
+                assert int(np.count_nonzero(k_rb.view(np.uint32) != k_ref.view(np.uint32))) == 0
+                assert int(np.count_nonzero(v_rb.view(np.uint32) != v_ref.view(np.uint32))) == 0
+            else:
+                k_ref, v_ref = k_data, v_data
+
+            sc = (k_ref @ q_tf) * scale
+            sc -= np.max(sc)
+            pr = np.exp(sc)
+            pr /= np.sum(pr)
+            o_exact = pr @ v_ref
+
+            o_stream, _info = store.attend(q_tf, eps_mass=0.0, inv_sqrt_d=scale)
+            assert float(np.max(np.abs(o_stream - o_exact))) < 1e-5
+
+        if mode == "bf16_exact":
+            nxkv_path = store_dir / "context.nxkv"
+            assert nxkv_path.is_file()
+            raw = bytearray(nxkv_path.read_bytes())
+            raw[-1] ^= 0xAA
+            nxkv_path.write_bytes(bytes(raw))
+            cfg_bad = DiskContextConfig.zero_ram_exact(vault_dir=store_dir, kv_mode=mode, page_size=page_size)
+            with DiskContextStore(num_kv_heads=num_kv_heads, head_dim=head_dim, config=cfg_bad) as corrupt_store:
+                with pytest.raises(KVCacheCorruptionError):
+                    corrupt_store.verify_all_crc32(raise_on_error=True)
+
+    # Pre-Disk Hybrid pruning >95% SSD bypass on realistic landmark keys (64 pages).
+    lm_pages = 64
+    lm_seq = lm_pages * page_size
+    lm_centers = rng.standard_normal((lm_pages, head_dim), dtype=np.float32) * 0.20
+    lm_centers[0] = q_hat * 16.5
+    lm_k = (
+        lm_centers[:, None, :] + rng.standard_normal((lm_pages, page_size, head_dim), dtype=np.float32) * 0.15
+    ).reshape(lm_seq, head_dim)
+    lm_v = rng.standard_normal((lm_seq, head_dim), dtype=np.float32) * 0.25
+    pcfg = DiskContextConfig.zero_ram_certified(vault_dir=tmp_path / "dc_prune", page_size=page_size, eps_mass=1e-3)
+    with DiskContextStore(num_kv_heads=1, head_dim=head_dim, config=pcfg) as pstore:
+        pstore.append(lm_k, lm_v)
+        pstore.flush_to_disk()
+        _op, pinfo = pstore.attend(q_tf, eps_mass=1e-3, inv_sqrt_d=scale)
+        assert float(pinfo["ssd_bypass_pct"]) > 95.0, f"Expected >95% SSD bypass, got {pinfo}"
+
+    # DiskPrefixRadixTree prefix hit + restart persistence (kv_radix.nxrt).
+    radix_dir = tmp_path / "dc_radix"
+    prompt_toks = [10, 20, 30, 40, 50, 60]
+    rtree = DiskPrefixRadixTree(radix_dir, page_size=3)
+    rtree.insert_blocks(prompt_toks, layer_idx=0, page_ids=[0, 1])
+    rtree.save()
+    assert (radix_dir / "kv_radix.nxrt").is_file()
+    rtree_reopen = DiskPrefixRadixTree(radix_dir, page_size=3)
+    pm = rtree_reopen.match_prefix(prompt_toks + [70, 80])
+    assert pm.matched_tokens == len(prompt_toks)
+    assert list(pm.layer_pages[0]) == [0, 1]
+
+    # Framework bridges: PyTorchDiskKVCache, DiskOffloadHFCache, NexusDiskSessionAdapter.
+    pt_cfg = DiskContextConfig.zero_ram_exact(vault_dir=tmp_path / "bridge_pt", page_size=16)
+    pt_cache = PyTorchDiskKVCache(num_kv_heads=2, head_dim=64, config=pt_cfg)
+    k_t = torch.randn(1, 2, 32, 64, dtype=torch.bfloat16)
+    v_t = torch.randn(1, 2, 32, 64, dtype=torch.bfloat16)
+    pt_cache.append(k_t, v_t)
+    k_out, v_out = pt_cache.get_page_tensors(0, dtype=torch.bfloat16)
+    k_out1, v_out1 = pt_cache.get_page_tensors(1, dtype=torch.bfloat16)
+    k_cat = torch.cat([k_out, k_out1], dim=1)
+    v_cat = torch.cat([v_out, v_out1], dim=1)
+    assert int(torch.count_nonzero(k_cat.view(torch.uint16) != k_t[0].view(torch.uint16)).item()) == 0
+    assert int(torch.count_nonzero(v_cat.view(torch.uint16) != v_t[0].view(torch.uint16)).item()) == 0
+    pt_cache.close()
+
+    hf_cfg = DiskContextConfig.zero_ram_exact(vault_dir=tmp_path / "bridge_hf", page_size=16)
+    hf_cache = DiskOffloadHFCache(config=hf_cfg, num_layers=1, num_kv_heads=2, head_dim=64)
+    k_hf, v_hf = hf_cache.update(k_t, v_t, layer_idx=0)
+    assert hf_cache.get_seq_length(0) == 32
+    assert k_hf.shape == k_t.shape and v_hf.shape == v_t.shape
+    hf_cache.crop(16)
+    assert hf_cache.get_seq_length(0) == 16
+    hf_cache.close()
+
+    ad_cfg = DiskContextConfig.zero_ram_exact(vault_dir=tmp_path / "bridge_nx", page_size=16)
+    adapter = NexusDiskSessionAdapter(num_kv_heads=1, head_dim=64, config=ad_cfg)
+    adapter.append(
+        np.random.default_rng(1).standard_normal((32, 64)).astype(np.float32),
+        np.random.default_rng(2).standard_normal((32, 64)).astype(np.float32),
+    )
+    adapter.flush_to_disk()
+    adapter.close()
+
+    assert disk_cli_main(["verify"]) == 0
+
+
+# ---------------------------------------------------------------------------
+# 23. FidelityCertificate (quality="lossless") & DegenerationGuard + Metrics
+# ---------------------------------------------------------------------------
+
+
+def test_23_fidelity_certificate_lossless_and_degeneration_guard() -> None:
+    import nexus
+    from fastapi.testclient import TestClient
+    from nexus.api.server import create_app
+    from nexus.guard import DegenerationGuard
+
+    torch.manual_seed(2923)
+    llm = _SyntheticLLM(vocab=128, dim=64).eval()
+    sample_ids = torch.tensor([[1, 3, 7, 15]], dtype=torch.long)
+    with torch.no_grad():
+        ref_out = llm(sample_ids)
+
+    acc = nexus.accelerate(llm, quality="lossless")
+    assert acc.certificate is not None
+    assert acc.certificate.mode == "LOSSLESS_BIT_EXACT"
+    assert acc.certificate.bit_flips == 0
+    assert acc.certificate.kl_divergence == 0.0
+    with torch.no_grad():
+        acc_out = acc.model(sample_ids)
+    assert torch.max(torch.abs(acc_out - ref_out)).item() < 1e-5
+
+    # DegenerationGuard positive detections + 0 false positives on valid outputs.
+    def _check_text(txt: str) -> bool:
+        g = DegenerationGuard(recovery="stop")
+        v = g.observe(None, txt)
+        return not v.ok
+
+    g_tok = DegenerationGuard(recovery="stop")
+    tok_triggered = False
+    for _ in range(25):
+        if not g_tok.observe(42, "42").ok:
+            tok_triggered = True
+            break
+    assert tok_triggered is True
+    assert _check_text("|  |  |  |\n" * 8) is True
+    assert _check_text("┌───┐\n│   │\n" * 8) is True
+    assert _check_text(" \t\n " * 40) is True
+
+    g_log = DegenerationGuard(recovery="stop")
+    assert g_log.check_logits(np.array([0.0, float("nan"), 1.0], dtype=np.float32)).ok is False
+    assert g_log.check_logits(np.array([0.0, float("inf"), 1.0], dtype=np.float32)).ok is False
+    assert g_log.on_kv_crc_error(0, 0, 0x11111111, 0x22222222).ok is False
+
+    valid_samples = [
+        "| Name | Value |\n| --- | --- |\n| alpha | 10 |\n| beta | 20 |\n| gamma | 30 |\n",
+        "def fib(n: int) -> int:\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n",
+        '{"status": "ok", "items": [1, 2, 3], "meta": {"version": "29.0.0"}}',
+    ]
+    for sample in valid_samples:
+        assert _check_text(sample) is False, f"False positive on valid sample: {sample!r}"
+
+    # FastAPI /v1/nexus/stats & Prometheus /metrics exports.
+    app = create_app()
+    client = TestClient(app)
+
+    r_stats = client.get("/v1/nexus/stats")
+    assert r_stats.status_code == 200
+    stats_json = r_stats.json()
+    assert "fidelity_certificate" in stats_json
+    assert "degeneration_guard" in stats_json
+
+    r_metrics = client.get("/metrics")
+    assert r_metrics.status_code == 200
+    mtxt = r_metrics.text
+    for metric_name in (
+        "nexus_fidelity_mode",
+        "nexus_kv_crc32_failures_total",
+        "nexus_degeneration_events_total",
+        "nexus_nan_inf_logits_total",
+    ):
+        assert metric_name in mtxt, f"Missing Prometheus metric {metric_name}"
+
+
+# ---------------------------------------------------------------------------
+# 24. Vision, Diffusion, SpecEngine, Causal Prefill & API _extract_result Fixes
+# ---------------------------------------------------------------------------
+
+
+def test_24_vision_diffusion_spec_v29_fixes() -> None:
+    from nexus.api.server import _extract_result
+    from nexus.diffusion import MagCacheGate
+    from nexus.engine import GenerationResult, NexusEngine
+    from nexus.spec_engine import NexusSpecEngine
+    from nexus.vision import fastv_prune_tokens, tome_bipartite_merge
+
+    torch.manual_seed(2924)
+
+    # 1. Unweighted tome_bipartite_merge parity vs return_sizes=True.
+    tok = torch.randn(1, 24, 32)
+    m_unw, r_unw = tome_bipartite_merge(tok, r=6)
+    m_sz, r_sz, _sizes = tome_bipartite_merge(tok, r=6, return_sizes=True)
+    assert r_unw == r_sz == 6
+    assert torch.equal(m_unw, m_sz), "Unweighted tome_bipartite_merge diverged from return_sizes=True"
+
+    # 2. fastv_prune_tokens B=1 parity across 2D/3D/4D attention score shapes.
+    tok_b1 = torch.randn(1, 32, 16)
+    attn_2d = torch.rand(1, 32)
+    attn_3d = attn_2d.unsqueeze(1).expand(1, 4, 32).clone()
+    out_2d, idx_2d = fastv_prune_tokens(tok_b1, attn_2d, keep_ratio=0.5, keep_prefix=1)
+    out_3d, idx_3d = fastv_prune_tokens(tok_b1, attn_3d, keep_ratio=0.5, keep_prefix=1)
+    assert torch.equal(idx_2d, idx_3d)
+    assert torch.equal(out_2d, out_3d)
+
+    # 3. MagCacheGate real input spike triggers refresh.
+    mag = MagCacheGate(mag_thresh=0.25, warmup_steps=2, max_consecutive_skips=5)
+    base_res = torch.ones(1, 8, 16) * 1.0
+    mag.observe_full("model", 0, base_res, probe_input=base_res)
+    mag.observe_full("model", 1, base_res * 0.99, probe_input=base_res * 0.99)
+    spike_inp = torch.ones(1, 8, 16) * 100.0
+    assert mag.should_refresh("model", 2, probe_input=spike_inp) is True, (
+        "MagCacheGate failed to refresh on abrupt input magnitude spike"
+    )
+
+    # 4. NexusSpecEngine T>0 point-mass verification exact KL == 0 marginal parity.
+    vocab = 6
+    fixed_logits = np.array([0.2, 1.5, -0.4, 2.1, 0.0, -1.0], dtype=np.float32)
+    probs = np.exp(fixed_logits - np.max(fixed_logits))
+    probs /= np.sum(probs)
+
+    def _const_target(_prefix: list[int], draft: list[int]) -> np.ndarray:
+        return np.tile(fixed_logits[None, :], (len(draft) + 1, 1))
+
+    spec = NexusSpecEngine(max_draft=4)
+    counts = np.zeros(vocab, dtype=np.float64)
+    n_trials = 3000
+    for trial in range(n_trials):
+        spec.reset_sequence(keep_cross_turn=False)
+        em = spec.generate_tokens(_const_target, [1, 2, 1, 2], 1, max_draft=4, temperature=1.0, seed=trial)
+        counts[int(em[0])] += 1.0
+    emp = counts / n_trials
+    tv_dist = 0.5 * float(np.sum(np.abs(emp - probs)))
+    assert tv_dist < 0.03, f"NexusSpecEngine T>0 TV distance too high: {tv_dist:.4f}"
+
+    # 5. NexusEngine causal prefill mask (Q>1 position 0 invariant to future tokens).
+    eng = NexusEngine(vocab_size=32, hidden_dim=32, num_layers=2, num_heads=4, num_kv_heads=2)
+    lg_a = eng.forward_logits([1, 2, 3, 4])
+    lg_b = eng.forward_logits([1, 17, 23, 29])
+    assert lg_a.shape == (4, 32) and lg_b.shape == (4, 32)
+    assert float(np.max(np.abs(lg_a[0] - lg_b[0]))) < 1e-5, (
+        "Causal prefill mask broken: position 0 logits changed when future tokens changed"
+    )
+    eng.close()
+
+    # 6. api.server._extract_result unpacks GenerationResult.text cleanly.
+    gen = GenerationResult(
+        text="hello apex",
+        token_ids=[1, 2],
+        tokens_generated=2,
+        ttft_ms=1.0,
+        total_ms=2.0,
+        tok_per_s=1000.0,
+        spec_acceptance_rate=0.5,
+        tokens_per_verify=1.5,
+    )
+    extracted = _extract_result(gen)
+    assert extracted["text"] == "hello apex", f"Unexpected _extract_result output: {extracted!r}"
+    assert extracted["tool_calls"] == []

@@ -360,7 +360,7 @@ class NexusSpinPool {
 public:
     static constexpr int32_t kMaxThreads = 64;
     static constexpr uint32_t kBarrierSpinIters = 4096u;
-    static constexpr uint32_t kIdleSpinIters = 1024u;
+    static constexpr uint32_t kIdleSpinIters = 16384u;
 
     NexusSpinPool() {
         unsigned hw = std::thread::hardware_concurrency();
@@ -412,11 +412,11 @@ public:
         current_total_ = total_items;
         active_workers_ = nt;
         pending_.store(nt - 1, std::memory_order_release);
-        {
+        gen_.fetch_add(1u, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> wlk(wake_mtx_);
-            gen_.fetch_add(1u, std::memory_order_release);
+            wake_cv_.notify_all();
         }
-        wake_cv_.notify_all();
 
         run_chunk(0, nt, total_items, fn);
 
@@ -459,10 +459,12 @@ private:
                     nexus_cpu_pause();
                 } else {
                     std::unique_lock<std::mutex> wlk(wake_mtx_);
+                    sleeping_.fetch_add(1, std::memory_order_seq_cst);
                     wake_cv_.wait(wlk, [&]() {
                         return stop_.load(std::memory_order_acquire) ||
-                               gen_.load(std::memory_order_acquire) != seen_gen;
+                               gen_.load(std::memory_order_seq_cst) != seen_gen;
                     });
+                    sleeping_.fetch_sub(1, std::memory_order_release);
                     break;
                 }
             }
@@ -497,11 +499,12 @@ private:
     std::vector<std::thread> workers_;
     int32_t num_threads_ = 1;
     std::atomic<bool> stop_{false};
-    std::atomic<uint64_t> gen_{0};
     const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>* current_fn_ = nullptr;
     uint32_t current_total_ = 0;
     int32_t active_workers_ = 0;
-    std::atomic<int32_t> pending_{0};
+    alignas(64) std::atomic<uint64_t> gen_{0};
+    alignas(64) std::atomic<int32_t> pending_{0};
+    alignas(64) std::atomic<int32_t> sleeping_{0};
 };
 
 // Shared process-wide spin pool inside the nexus_core binary.

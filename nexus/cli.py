@@ -10,6 +10,8 @@ Subcommands:
   worker [args...]      Launch cloud fabric worker node (via nexus.cloud).
   cloud-demo            Run local multi-tier coordinator/fabric demo.
   nexter-audit          Audit optional `nexus.nexter` control-plane & vault state.
+  disk-context [args..] Forward arguments to `disk_context.cli:main`.
+  certify               Verify runtime bijection and emit FidelityCertificate JSON.
 """
 from __future__ import annotations
 
@@ -287,10 +289,114 @@ def _cmd_nexter_audit(args: argparse.Namespace) -> None:
     print(json.dumps(status, indent=2))
 
 
+def _cmd_disk_context(extra_argv: list[str]) -> None:
+    try:
+        from disk_context.cli import main as disk_context_main  # type: ignore[import-not-found]
+
+        stripped = list(extra_argv)
+        if stripped and stripped[0] == "disk-context":
+            stripped = stripped[1:]
+
+        sig = inspect.signature(disk_context_main)
+        if len(sig.parameters) >= 1:
+            disk_context_main(stripped)
+        else:
+            prev_argv = sys.argv
+            try:
+                sys.argv = [prev_argv[0], *stripped]
+                disk_context_main()
+            finally:
+                sys.argv = prev_argv
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"disk-context CLI unavailable: {exc}"}, indent=2))
+        sys.exit(1)
+
+
+def _cmd_certify(args: argparse.Namespace) -> None:
+    import importlib
+
+    fidelity_cls: Any = None
+    verify_fn: Any = None
+    last_err: Exception | None = None
+    for mod_path in (".fidelity", ".core.fidelity", ".guard"):
+        try:
+            mod = importlib.import_module(mod_path, package=__package__)
+        except Exception as exc:
+            last_err = exc
+            continue
+        if fidelity_cls is None:
+            fidelity_cls = getattr(mod, "FidelityCertificate", None)
+        if verify_fn is None:
+            verify_fn = getattr(mod, "verify_runtime_bijection", None)
+        if fidelity_cls is not None and verify_fn is not None:
+            break
+
+    if fidelity_cls is None or verify_fn is None:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "quality": str(args.quality),
+                    "error": f"Certification module unavailable: {last_err or 'missing exports'}",
+                },
+                indent=2,
+            )
+        )
+        sys.exit(1)
+
+    try:
+        bit_flips = int(verify_fn())
+        quality_profiles: dict[str, dict[str, Any]] = {
+            "lossless": {
+                "weight_precision": "bf16_x12",
+                "kv_mode": "bf16_exact",
+                "kv_eps_mass": 0.0,
+                "sparse_tau": 0.0,
+            },
+            "certified": {
+                "weight_precision": "bf16_x12",
+                "kv_mode": "bf16_exact",
+                "kv_eps_mass": 1e-4,
+                "sparse_tau": 0.0,
+            },
+            "balanced": {
+                "weight_precision": "bf16_x12",
+                "kv_mode": "fwht_q4",
+                "kv_eps_mass": 1e-3,
+                "sparse_tau": 0.0,
+            },
+            "fast": {
+                "weight_precision": "q4_0",
+                "kv_mode": "fwht_q4",
+                "kv_eps_mass": 5e-3,
+                "sparse_tau": 0.8,
+            },
+        }
+        profile = quality_profiles[str(args.quality)]
+        cert_fn = fidelity_cls.certify
+        sig = inspect.signature(cert_fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        cert_kwargs: dict[str, Any] = dict(profile)
+        cert_kwargs["bit_flips"] = bit_flips
+        if not has_var_kw:
+            cert_kwargs = {k: v for k, v in cert_kwargs.items() if k in sig.parameters}
+        cert = cert_fn(**cert_kwargs)
+        payload = cert.to_dict() if hasattr(cert, "to_dict") else dict(cert)
+        print(json.dumps(payload, indent=2))
+        if bit_flips != 0:
+            sys.exit(1)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "quality": str(args.quality), "error": str(exc)}, indent=2))
+        sys.exit(1)
+
+
 def main(argv: list[str] | None = None) -> None:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "worker":
         _cmd_worker(raw_argv[1:])
+        return
+    if raw_argv and raw_argv[0] == "disk-context":
+        _cmd_disk_context(raw_argv[1:])
         return
 
     ap = argparse.ArgumentParser(prog="nexus", description=f"NEXUS v{__CLI_VERSION__} OMNI-SINGULARITY CLI")
@@ -334,6 +440,16 @@ def main(argv: list[str] | None = None) -> None:
     p_na = sub.add_parser("nexter-audit", help="Audit NEXUS-NEXTER control plane & optional model")
     p_na.add_argument("--path", default="", help="Optional model file path to inspect")
 
+    sub.add_parser("disk-context", help="Forward remaining arguments to disk_context.cli:main")
+
+    p_ct = sub.add_parser("certify", help="Verify runtime bijection and emit FidelityCertificate JSON")
+    p_ct.add_argument(
+        "--quality",
+        default="certified",
+        choices=["lossless", "certified", "balanced", "fast"],
+        help="Target fidelity certification quality tier",
+    )
+
     args = ap.parse_args(raw_argv)
     if args.cmd == "info":
         _cmd_info()
@@ -353,6 +469,10 @@ def main(argv: list[str] | None = None) -> None:
         _cmd_cloud_demo()
     elif args.cmd == "nexter-audit":
         _cmd_nexter_audit(args)
+    elif args.cmd == "disk-context":
+        _cmd_disk_context([])
+    elif args.cmd == "certify":
+        _cmd_certify(args)
 
 
 if __name__ == "__main__":

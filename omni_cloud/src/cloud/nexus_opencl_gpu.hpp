@@ -176,15 +176,90 @@ public:
                            uint32_t N,
                            uint32_t K,
                            std::string* err_out = nullptr);
+    bool linear_quant_host_begin(uint64_t tensor_id,
+                                 const float* x_f32,
+                                 uint32_t M,
+                                 uint32_t N,
+                                 uint32_t K,
+                                 std::string* err_out = nullptr);
+    bool linear_quant_host_end(float* y_f32,
+                               uint32_t M,
+                               uint32_t N,
+                               std::string* err_out = nullptr);
     bool linear_quant_dev(uint64_t tensor_id,
                           uint64_t d_x_buf,
                           uint64_t d_y_buf,
                           uint32_t M,
                           uint32_t N,
                           uint32_t K,
+                          uint64_t d_bias_or_zero = 0ull,
+                          bool add_to_y = false,
                           std::string* err_out = nullptr);
     bool has_quant_tensor(uint64_t tensor_id) const noexcept;
     void remove_quant_tensor(uint64_t tensor_id) noexcept;
+
+    // Device-resident fused Transformer FFN blocks (single lock, zero intermediate clFinish!).
+    // Returns 0 on success, negative error code on failure.
+    // `up_tid == 0`: gate_tid holds fused [2*F, H] GateUp matrix.
+    // `d_norm_w_buf == 0 && norm_w_host == nullptr`: identity norm weight 1.0.
+    int32_t ffn_block_quant_f32(uint64_t d_norm_w_buf,
+                                const float* norm_w_host,
+                                uint64_t gate_tid,
+                                uint64_t up_tid,
+                                uint64_t down_tid,
+                                const float* x_f32,
+                                float* y_f32,
+                                uint32_t M,
+                                uint32_t H,
+                                uint32_t F,
+                                float eps,
+                                std::string* err_out = nullptr);
+    int32_t ffn_block_bf16_x12_f32(uint64_t d_norm_w_buf,
+                                   const float* norm_w_host,
+                                   uint64_t gate_tid,
+                                   uint64_t up_tid,
+                                   uint64_t down_tid,
+                                   const float* x_f32,
+                                   float* y_f32,
+                                   uint32_t M,
+                                   uint32_t H,
+                                   uint32_t F,
+                                   float eps,
+                                   std::string* err_out = nullptr);
+    int32_t ffn_block_bf16_x12_bf16io(uint64_t d_norm_w_buf,
+                                      const float* norm_w_host,
+                                      uint64_t gate_tid,
+                                      uint64_t up_tid,
+                                      uint64_t down_tid,
+                                      const uint16_t* x_bf16,
+                                      uint16_t* y_bf16,
+                                      uint32_t M,
+                                      uint32_t H,
+                                      uint32_t F,
+                                      float eps,
+                                      std::string* err_out = nullptr);
+    int32_t ffn_block_quant_dev(uint64_t d_norm_w_buf,
+                                uint64_t gate_tid,
+                                uint64_t up_tid,
+                                uint64_t down_tid,
+                                uint64_t d_x_buf,
+                                uint64_t d_y_buf,
+                                uint32_t M,
+                                uint32_t H,
+                                uint32_t F,
+                                float eps,
+                                std::string* err_out = nullptr);
+    int32_t ffn_block_bf16_x12_dev_bf16(uint64_t d_norm_w_buf,
+                                        uint64_t gate_tid,
+                                        uint64_t up_tid,
+                                        uint64_t down_tid,
+                                        uint64_t d_x_bf16,
+                                        uint64_t d_y_bf16,
+                                        uint32_t M,
+                                        uint32_t H,
+                                        uint32_t F,
+                                        float eps,
+                                        std::string* err_out = nullptr);
 
     bool linear_host(uint64_t tensor_id,
                      const float* x_f32,

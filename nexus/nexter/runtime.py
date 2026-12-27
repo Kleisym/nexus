@@ -11,7 +11,7 @@ import os
 import tempfile
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
@@ -42,6 +42,8 @@ class NexusRuntime:
     def __init__(
         self,
         *,
+        tiers: str | Sequence[str] | None = None,
+        quality_budget: Any = None,
         vault_dir: str | os.PathLike[str] | None = None,
         quota_bytes: int = 512 << 20,
         node_id: str = "nx-local",
@@ -54,6 +56,13 @@ class NexusRuntime:
         use_direct_io: bool = True,
     ) -> None:
         self.node_id = str(node_id)
+        if tiers is None:
+            self.tiers = "auto"
+        elif isinstance(tiers, str):
+            self.tiers = tiers
+        else:
+            self.tiers = ",".join(str(t) for t in tiers)
+        self.quality_budget: Any = quality_budget
         self._owns_temp_vault = vault_dir is None
         self._vault_dir = str(vault_dir) if vault_dir is not None else tempfile.mkdtemp(prefix="nxrt_vault_")
         self._lock = threading.RLock()
@@ -115,13 +124,16 @@ class NexusRuntime:
         tier: TierPolicy = TierPolicy.COLD_NXAR,
     ) -> NexterBlockDescriptor:
         """Store a tensor or byte blob in ``NxarVault`` and publish ownership in CRDT."""
+        eff_budget = budget
+        if eff_budget is None and isinstance(self.quality_budget, QualityBudget):
+            eff_budget = self.quality_budget
         if isinstance(data, np.ndarray):
-            desc = self.vault.put_tensor(key, data, budget=budget, role=role)
+            desc = self.vault.put_tensor(key, data, budget=eff_budget, role=role)
             self.control_plane.migrator.register_layer(key, desc.physical_size_bytes, tier=desc.tier.value)
             with self._lock:
                 self._tensor_cache.pop(key, None)
         else:
-            desc = self.vault.put_bytes(key, data, budget=budget, tier=tier)
+            desc = self.vault.put_bytes(key, data, budget=eff_budget, tier=tier)
         saved = max(0, desc.logical_size_bytes - desc.physical_size_bytes)
         self.mesh.add_shard_owner(
             key,
@@ -213,6 +225,8 @@ class NexusRuntime:
     def status(self) -> dict[str, Any]:
         return {
             "node_id": self.node_id,
+            "tiers": self.tiers,
+            "quality_budget_enabled": self.quality_budget is not None,
             "closed": self._closed,
             "auth_scheme": self.identity.scheme,
             "unit": self._unit.to_dict(),

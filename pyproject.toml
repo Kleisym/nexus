@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexus-runtime"
-version = "28.0.0"
-description = "NEXUS v28.0 OMNI-SINGULARITY — Universal lossless & quantized heterogeneous inference runtime unifying NXAR v2 storage, Nexter control plane, zero-trust Ed25519 NXC2 mesh, and multimodal acceleration"
+version = "29.0.0"
+description = "NEXUS v29.0 APEX — Universal zero-degradation lossless & quantized heterogeneous inference runtime unifying NXAR v3 storage, standalone zero-RAM disk_context KV cache, FidelityCertificate + DegenerationGuard, fused OpenCL FFN + Split-K OMNI-SPLIT, zero-trust Ed25519 NXC2 mesh, and multimodal acceleration"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -26,6 +26,8 @@ keywords = [
     "rans",
     "crdt",
     "zero-trust",
+    "disk-kv-cache",
+    "lossless",
 ]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -75,9 +77,10 @@ all = [
 
 [project.scripts]
 nexus = "nexus.cli:main"
+nexus-disk-context = "disk_context.cli:main"
 
 [tool.setuptools]
-packages = ["nexus", "nexus.core", "nexus.nexter", "nexus.cloud", "nexus.api"]
+packages = ["nexus", "nexus.core", "nexus.nexter", "nexus.cloud", "nexus.api", "disk_context", "disk_context.bridges"]
 include-package-data = true
 
 [tool.setuptools.package-data]

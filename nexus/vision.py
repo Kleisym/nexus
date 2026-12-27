@@ -70,11 +70,11 @@ def visionzip_compress(
     if k_dom + k_ctx >= n:
         return tokens, {"orig_tokens": n, "kept_tokens": n, "dominant": k_dom, "contextual": rem, "compression_x": 1.0}
 
-    order = torch.argsort(scores, dim=-1, descending=True)
-    dom_idx = order[:, :k_dom]
-    bg_idx = order[:, k_dom:]
-
-    dom_tokens = torch.gather(tokens, dim=1, index=dom_idx.unsqueeze(-1).expand(-1, -1, d))
+    _, dom_idx = torch.topk(scores, k=k_dom, dim=-1, largest=True, sorted=True)
+    if b == 1:
+        dom_tokens = tokens.index_select(dim=1, index=dom_idx[0])
+    else:
+        dom_tokens = torch.gather(tokens, dim=1, index=dom_idx.unsqueeze(-1).expand(-1, -1, d))
 
     if k_ctx == 0:
         return dom_tokens, {
@@ -86,12 +86,20 @@ def visionzip_compress(
             "dominant_indices": dom_idx,
         }
 
-    bg_tokens = torch.gather(tokens, dim=1, index=bg_idx.unsqueeze(-1).expand(-1, -1, d))
+    is_bg = torch.ones((b, n), dtype=torch.bool, device=tokens.device)
+    is_bg.scatter_(1, dom_idx, False)
+    if b == 1:
+        bg_idx = torch.nonzero(is_bg[0], as_tuple=False).squeeze(-1)
+        bg_tokens = tokens.index_select(dim=1, index=bg_idx)
+    else:
+        bg_idx = torch.nonzero(is_bg, as_tuple=False)[:, 1].view(b, rem)
+        bg_tokens = torch.gather(tokens, dim=1, index=bg_idx.unsqueeze(-1).expand(-1, -1, d))
+
     anchor_pos = torch.linspace(0, rem - 1, steps=k_ctx, device=tokens.device).long()
     anchors = bg_tokens.index_select(dim=1, index=anchor_pos)
 
     bg_norm = F.normalize(bg_tokens.float(), dim=-1, eps=1e-6)
-    anc_norm = F.normalize(anchors.float(), dim=-1, eps=1e-6)
+    anc_norm = bg_norm.index_select(dim=1, index=anchor_pos)
     sim = torch.bmm(bg_norm, anc_norm.transpose(1, 2))
     assign = sim.argmax(dim=-1)
 
@@ -146,14 +154,20 @@ def tome_bipartite_merge(
     if tokens.ndim != 3:
         raise ValueError(f"Expected 3D [B, N, D] tokens, got {tuple(tokens.shape)}")
     b, n, d = tokens.shape
+    use_sizes = (size_weights is not None) or return_sizes
     acc_dtype = torch.float32 if tokens.dtype in (torch.float16, torch.bfloat16) else tokens.dtype
-    cur_sizes = (
-        size_weights.to(device=tokens.device, dtype=acc_dtype)
-        if size_weights is not None
-        else torch.ones((b, n, 1), device=tokens.device, dtype=acc_dtype)
-    )
+    cur_sizes: torch.Tensor | None = None
+    if use_sizes:
+        cur_sizes = (
+            size_weights.to(device=tokens.device, dtype=acc_dtype)
+            if size_weights is not None
+            else torch.ones((b, n, 1), device=tokens.device, dtype=acc_dtype)
+        )
     if n <= 2:
-        return (tokens, 0, cur_sizes) if return_sizes else (tokens, 0)
+        if return_sizes:
+            assert cur_sizes is not None
+            return tokens, 0, cur_sizes
+        return tokens, 0
 
     cls_tok: torch.Tensor | None = None
     cls_size: torch.Tensor | None = None
@@ -162,29 +176,36 @@ def tome_bipartite_merge(
     work_sz = cur_sizes
     if keep_cls:
         cls_tok = tokens[:, :1, :]
-        cls_size = cur_sizes[:, :1, :]
         work_tok = tokens[:, 1:, :]
         work_met = work_met[:, 1:, :]
-        work_sz = cur_sizes[:, 1:, :]
+        if use_sizes and cur_sizes is not None:
+            cls_size = cur_sizes[:, :1, :]
+            work_sz = cur_sizes[:, 1:, :]
 
     nw = work_tok.shape[1]
     if nw < 2:
-        return (tokens, 0, cur_sizes) if return_sizes else (tokens, 0)
+        if return_sizes:
+            assert cur_sizes is not None
+            return tokens, 0, cur_sizes
+        return tokens, 0
 
     a_idx_len = nw // 2
     src_max = nw - a_idx_len
     r_target = int(round(nw * float(merge_ratio))) if r is None else int(r)
     r_actual = max(0, min(r_target, src_max - (1 if src_max == 1 else 0), a_idx_len))
     if r_actual <= 0:
-        return (tokens, 0, cur_sizes) if return_sizes else (tokens, 0)
+        if return_sizes:
+            assert cur_sizes is not None
+            return tokens, 0, cur_sizes
+        return tokens, 0
 
     src_tok = work_tok[:, ::2, :]
     dst_tok = work_tok[:, 1::2, :]
-    src_sz = work_sz[:, ::2, :]
-    dst_sz = work_sz[:, 1::2, :]
 
-    src_m = F.normalize(work_met[:, ::2, :].float(), dim=-1, eps=1e-6)
-    dst_m = F.normalize(work_met[:, 1::2, :].float(), dim=-1, eps=1e-6)
+    # Normalize contiguous metric buffer once before slicing even/odd sets.
+    work_met_norm = F.normalize(work_met.contiguous().float(), dim=-1, eps=1e-6)
+    src_m = work_met_norm[:, ::2, :]
+    dst_m = work_met_norm[:, 1::2, :]
 
     scores = torch.bmm(src_m, dst_m.transpose(1, 2))
     node_max, node_idx = scores.max(dim=-1)
@@ -193,12 +214,57 @@ def tome_bipartite_merge(
     merge_pos = edge_order[:, :r_actual]
     unmerge_pos = edge_order[:, r_actual:]
 
-    src_keep = torch.gather(src_tok, dim=1, index=unmerge_pos.unsqueeze(-1).expand(-1, -1, d))
-    src_keep_sz = torch.gather(src_sz, dim=1, index=unmerge_pos.unsqueeze(-1))
+    if b == 1:
+        unmerge_i = unmerge_pos[0]
+        merge_i = merge_pos[0]
+        src_keep = src_tok.index_select(dim=1, index=unmerge_i)
+        src_merge = src_tok.index_select(dim=1, index=merge_i)
+        dst_targets = node_idx.index_select(dim=1, index=merge_i)
+    else:
+        src_keep = torch.gather(src_tok, dim=1, index=unmerge_pos.unsqueeze(-1).expand(-1, -1, d))
+        src_merge = torch.gather(src_tok, dim=1, index=merge_pos.unsqueeze(-1).expand(-1, -1, d))
+        dst_targets = torch.gather(node_idx, dim=1, index=merge_pos)
 
-    src_merge = torch.gather(src_tok, dim=1, index=merge_pos.unsqueeze(-1).expand(-1, -1, d))
-    src_merge_sz = torch.gather(src_sz, dim=1, index=merge_pos.unsqueeze(-1))
-    dst_targets = torch.gather(node_idx, dim=1, index=merge_pos)
+    # True unweighted fast path: zero cur_sizes alloc, zero src_sz/dst_sz gathers/muls, zero out_sz cat/clamp.
+    if not use_sizes:
+        dst_sum = dst_tok.to(acc_dtype)
+        if dst_sum.dtype == tokens.dtype:
+            dst_sum = dst_sum.clone()
+        dst_cnt = torch.ones((b, dst_tok.shape[1], 1), device=tokens.device, dtype=acc_dtype)
+        if b == 1:
+            dst_sum.index_add_(1, dst_targets[0], src_merge.to(acc_dtype))
+            dst_cnt.index_add_(
+                1,
+                dst_targets[0],
+                torch.ones((1, r_actual, 1), device=tokens.device, dtype=acc_dtype),
+            )
+        else:
+            dst_sum.scatter_add_(
+                dim=1,
+                index=dst_targets.unsqueeze(-1).expand(-1, -1, d),
+                src=src_merge.to(acc_dtype),
+            )
+            dst_cnt.scatter_add_(
+                dim=1,
+                index=dst_targets.unsqueeze(-1),
+                src=torch.ones((b, r_actual, 1), device=tokens.device, dtype=acc_dtype),
+            )
+        dst_merged = (dst_sum / dst_cnt).to(tokens.dtype)
+        if cls_tok is not None:
+            out_tok = torch.cat((cls_tok, src_keep, dst_merged), dim=1)
+        else:
+            out_tok = torch.cat((src_keep, dst_merged), dim=1)
+        return out_tok, r_actual
+
+    assert work_sz is not None
+    src_sz = work_sz[:, ::2, :]
+    dst_sz = work_sz[:, 1::2, :]
+    if b == 1:
+        src_keep_sz = src_sz.index_select(dim=1, index=unmerge_i)
+        src_merge_sz = src_sz.index_select(dim=1, index=merge_i)
+    else:
+        src_keep_sz = torch.gather(src_sz, dim=1, index=unmerge_pos.unsqueeze(-1))
+        src_merge_sz = torch.gather(src_sz, dim=1, index=merge_pos.unsqueeze(-1))
 
     dst_sum = dst_tok.to(acc_dtype) * dst_sz
     dst_cnt = dst_sz.clone()
@@ -263,7 +329,10 @@ def fastv_prune_tokens(
     else:
         kept_idx = tail_idx
 
-    out = torch.gather(tokens, dim=1, index=kept_idx.unsqueeze(-1).expand(-1, -1, d))
+    if b == 1:
+        out = tokens.index_select(dim=1, index=kept_idx[0])
+    else:
+        out = torch.gather(tokens, dim=1, index=kept_idx.unsqueeze(-1).expand(-1, -1, d))
     return out, kept_idx
 
 
@@ -385,27 +454,41 @@ class _ToMeBlockWrapper(nn.Module):
         if not self._accel.enabled:
             return out
         if torch.is_tensor(out) and out.ndim == 3:
-            merged, removed, sz = tome_bipartite_merge(
-                out,
-                merge_ratio=self.merge_ratio,
-                keep_cls=self._accel.keep_cls,
-                size_weights=self._accel._active_sizes,
-                return_sizes=True,
-            )
-            self._accel._active_sizes = sz
-            self._accel.last_attn_log_bias = proportional_attention_bias(sz)
+            if self._accel.proportional_attn:
+                merged, removed, sz = tome_bipartite_merge(
+                    out,
+                    merge_ratio=self.merge_ratio,
+                    keep_cls=self._accel.keep_cls,
+                    size_weights=self._accel._active_sizes,
+                    return_sizes=True,
+                )
+                self._accel._active_sizes = sz
+                self._accel.last_attn_log_bias = proportional_attention_bias(sz)
+            else:
+                merged, removed = tome_bipartite_merge(
+                    out,
+                    merge_ratio=self.merge_ratio,
+                    keep_cls=self._accel.keep_cls,
+                )
             self._accel._tome_removed += removed
             return merged
         if isinstance(out, tuple) and len(out) > 0 and torch.is_tensor(out[0]) and out[0].ndim == 3:
-            merged, removed, sz = tome_bipartite_merge(
-                out[0],
-                merge_ratio=self.merge_ratio,
-                keep_cls=self._accel.keep_cls,
-                size_weights=self._accel._active_sizes,
-                return_sizes=True,
-            )
-            self._accel._active_sizes = sz
-            self._accel.last_attn_log_bias = proportional_attention_bias(sz)
+            if self._accel.proportional_attn:
+                merged, removed, sz = tome_bipartite_merge(
+                    out[0],
+                    merge_ratio=self.merge_ratio,
+                    keep_cls=self._accel.keep_cls,
+                    size_weights=self._accel._active_sizes,
+                    return_sizes=True,
+                )
+                self._accel._active_sizes = sz
+                self._accel.last_attn_log_bias = proportional_attention_bias(sz)
+            else:
+                merged, removed = tome_bipartite_merge(
+                    out[0],
+                    merge_ratio=self.merge_ratio,
+                    keep_cls=self._accel.keep_cls,
+                )
             self._accel._tome_removed += removed
             return (merged, *out[1:])
         return out
@@ -437,6 +520,7 @@ class NexusVisionAccelerator:
         cos_thresh: float = 0.92,
         keyframe_interval: int = 8,
         keep_cls: bool = False,
+        proportional_attn: bool = False,
         auto_hook: bool = True,
     ) -> None:
         valid = {"visionzip", "tome", "fastv", "visionzip_tome", "none"}
@@ -453,6 +537,7 @@ class NexusVisionAccelerator:
         self.cos_thresh = float(cos_thresh)
         self.keyframe_interval = int(keyframe_interval)
         self.keep_cls = bool(keep_cls)
+        self.proportional_attn = bool(proportional_attn)
         self.enabled: bool = method != "none"
 
         self._counters = _VisionCounters()
@@ -479,18 +564,25 @@ class NexusVisionAccelerator:
             tensor = out[0] if (isinstance(out, tuple) and len(out) > 0 and torch.is_tensor(out[0])) else out
             if not (torch.is_tensor(tensor) and tensor.ndim == 3 and tensor.shape[1] > 4):
                 return out
-            sz_in = self._active_sizes
-            if sz_in is not None and sz_in.shape[:2] != tensor.shape[:2]:
-                sz_in = None
-            merged, rem, sz_out = tome_bipartite_merge(
-                tensor,
-                merge_ratio=per_block_ratio,
-                keep_cls=self.keep_cls,
-                size_weights=sz_in,
-                return_sizes=True,
-            )
-            self._active_sizes = sz_out
-            self.last_attn_log_bias = proportional_attention_bias(sz_out)
+            if self.proportional_attn:
+                sz_in = self._active_sizes
+                if sz_in is not None and sz_in.shape[:2] != tensor.shape[:2]:
+                    sz_in = None
+                merged, rem, sz_out = tome_bipartite_merge(
+                    tensor,
+                    merge_ratio=per_block_ratio,
+                    keep_cls=self.keep_cls,
+                    size_weights=sz_in,
+                    return_sizes=True,
+                )
+                self._active_sizes = sz_out
+                self.last_attn_log_bias = proportional_attention_bias(sz_out)
+            else:
+                merged, rem = tome_bipartite_merge(
+                    tensor,
+                    merge_ratio=per_block_ratio,
+                    keep_cls=self.keep_cls,
+                )
             self._tome_removed += rem
             self._counters.orig_tokens += int(tensor.shape[0] * tensor.shape[1])
             self._counters.kept_tokens += int(merged.shape[0] * merged.shape[1])
@@ -570,34 +662,89 @@ class NexusVisionAccelerator:
 
         # 2. ToMe hook on composite ViT blocks (skip bare Linear/LayerNorm to stay residual-safe)
         if self.method in ("tome", "visionzip_tome"):
-            for path in ("blocks", "layers", "encoder.layers"):
-                parts = path.split(".")
-                parent = target
-                ok = True
-                for part in parts[:-1]:
-                    if hasattr(parent, part):
-                        parent = getattr(parent, part)
+            def _composite_blocks(seq: Any) -> list[nn.Module]:
+                if not isinstance(seq, (nn.ModuleList, list)) or len(seq) == 0:
+                    return []
+                return [
+                    blk
+                    for blk in seq
+                    if isinstance(blk, nn.Module)
+                    and not isinstance(blk, (nn.Linear, nn.LayerNorm, nn.Dropout, nn.Identity))
+                    and len(list(blk.children())) > 0
+                ]
+
+            def _resolve_dotted(root: nn.Module, path: str) -> Any | None:
+                cur: Any = root
+                for part in path.split("."):
+                    if hasattr(cur, part):
+                        cur = getattr(cur, part)
                     else:
-                        ok = False
+                        return None
+                return cur
+
+            candidate_paths = (
+                "blocks",
+                "layers",
+                "encoder.layers",
+                "visual.blocks",
+                "visual.layers",
+                "visual.transformer.resblocks",
+                "vision_model.encoder.layers",
+                "vision_tower.vision_model.encoder.layers",
+                "vision_encoder.encoder.layers",
+                "vision_encoder.layers",
+                "image_encoder.blocks",
+                "image_encoder.layers",
+                "encoder.blocks",
+            )
+            target_blocks: list[nn.Module] = []
+            for path in candidate_paths:
+                composite = _composite_blocks(_resolve_dotted(target, path))
+                if composite:
+                    target_blocks = composite
+                    break
+
+            # Recursive generic module-list discovery for deeply nested vision encoders
+            if not target_blocks:
+                skip_tokens = ("language_model", "decoder", "lm_head", "text_model", "text_encoder")
+                enc_tokens = ("vision_tower", "vision_encoder", "vision_model", "visual", "image_encoder")
+                seen_seq_ids: set[int] = set()
+                preferred_found: list[nn.Module] = []
+                generic_found: list[nn.Module] = []
+                for mod_name, mod in target.named_modules():
+                    low_name = mod_name.lower()
+                    if any(tok in low_name for tok in skip_tokens):
+                        continue
+                    for leaf in ("layers", "blocks", "resblocks"):
+                        if not hasattr(mod, leaf):
+                            continue
+                        seq = getattr(mod, leaf)
+                        if id(seq) in seen_seq_ids:
+                            continue
+                        composite = _composite_blocks(seq)
+                        if not composite:
+                            continue
+                        seen_seq_ids.add(id(seq))
+                        full_path = f"{low_name}.{leaf}" if low_name else leaf
+                        if any(tok in full_path for tok in enc_tokens):
+                            if not preferred_found:
+                                preferred_found = composite
+                        elif not generic_found:
+                            generic_found = composite
+                    if preferred_found:
                         break
-                if not ok or not hasattr(parent, parts[-1]):
-                    continue
-                seq = getattr(parent, parts[-1])
-                if isinstance(seq, (nn.ModuleList, list)) and len(seq) > 0:
-                    composite = [
-                        blk
-                        for blk in seq
-                        if isinstance(blk, nn.Module)
-                        and not isinstance(blk, (nn.Linear, nn.LayerNorm, nn.Dropout, nn.Identity))
-                        and len(list(blk.children())) > 0
-                    ]
-                    if composite:
-                        per_blk = min(0.25, self.merge_ratio / max(1, len(composite)) * 2.0) if len(composite) > 2 else self.merge_ratio
-                        for i, blk in enumerate(composite):
-                            if i % 2 == 0:
-                                self._hook_handles.append(blk.register_forward_hook(self._make_tome_hook(per_blk)))
-                                counts["tome_blocks"] += 1
-                        break
+                target_blocks = preferred_found or generic_found
+
+            if target_blocks:
+                per_blk = (
+                    min(0.25, self.merge_ratio / max(1, len(target_blocks)) * 2.0)
+                    if len(target_blocks) > 2
+                    else self.merge_ratio
+                )
+                for i, blk in enumerate(target_blocks):
+                    if i % 2 == 0:
+                        self._hook_handles.append(blk.register_forward_hook(self._make_tome_hook(per_blk)))
+                        counts["tome_blocks"] += 1
 
         # 3. FastV hook after early decoder layer K=self.fastv_layer_idx (default 2)
         if self.method in ("fastv", "visionzip_tome"):
@@ -658,11 +805,16 @@ class NexusVisionAccelerator:
 
         if self.enabled and orig_n > 2:
             if self.method == "tome":
-                out, rem, sz = tome_bipartite_merge(
-                    out, merge_ratio=self.merge_ratio, keep_cls=self.keep_cls, return_sizes=True
-                )
-                self._active_sizes = sz
-                self.last_attn_log_bias = proportional_attention_bias(sz)
+                if self.proportional_attn:
+                    out, rem, sz = tome_bipartite_merge(
+                        out, merge_ratio=self.merge_ratio, keep_cls=self.keep_cls, return_sizes=True
+                    )
+                    self._active_sizes = sz
+                    self.last_attn_log_bias = proportional_attention_bias(sz)
+                else:
+                    out, rem = tome_bipartite_merge(
+                        out, merge_ratio=self.merge_ratio, keep_cls=self.keep_cls
+                    )
                 extra["tome_removed"] = rem
             elif self.method == "visionzip":
                 out, vz_info = visionzip_compress(
@@ -674,11 +826,16 @@ class NexusVisionAccelerator:
                 )
                 extra["visionzip"] = {k: v for k, v in vz_info.items() if k != "dominant_indices"}
             elif self.method == "visionzip_tome":
-                out, rem, sz = tome_bipartite_merge(
-                    out, merge_ratio=self.merge_ratio, keep_cls=self.keep_cls, return_sizes=True
-                )
-                self._active_sizes = sz
-                self.last_attn_log_bias = proportional_attention_bias(sz)
+                if self.proportional_attn:
+                    out, rem, sz = tome_bipartite_merge(
+                        out, merge_ratio=self.merge_ratio, keep_cls=self.keep_cls, return_sizes=True
+                    )
+                    self._active_sizes = sz
+                    self.last_attn_log_bias = proportional_attention_bias(sz)
+                else:
+                    out, rem = tome_bipartite_merge(
+                        out, merge_ratio=self.merge_ratio, keep_cls=self.keep_cls
+                    )
                 extra["tome_removed"] = rem
                 out, vz_info = visionzip_compress(
                     out,

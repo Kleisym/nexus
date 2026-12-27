@@ -146,7 +146,10 @@ def _zexp_decode_bf16(blob: bytes | memoryview, num_elems: int) -> np.ndarray:
     native_merge = _ffi_fn("zexp_merge_bf16")
     if native_merge is not None:
         try:
-            merged = native_merge(hi_bytes, lo_bytes, int(num_elems))
+            merged = native_merge(
+                np.frombuffer(hi_bytes, dtype=np.uint8),
+                np.frombuffer(lo_bytes, dtype=np.uint8),
+            )
             arr = np.asarray(merged, dtype=np.uint16).ravel()
             if arr.size == num_elems:
                 return np.ascontiguousarray(arr)

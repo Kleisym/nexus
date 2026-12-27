@@ -30,7 +30,7 @@ call "%VCVARS%" >nul
 if errorlevel 1 exit /b %errorlevel%
 
 echo === Building nexus_core.dll (MSVC C++20 AVX2+FMA+F16C) ===
-cl /nologo /std:c++20 /O2 /EHsc /arch:AVX2 /DNEXUS_BUILD_DLL /LD ^
+cl /nologo /std:c++20 /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /arch:AVX2 /DNEXUS_BUILD_DLL /LD ^
    "%SCRIPT_DIR%nexus_xplane.cpp" "%SCRIPT_DIR%nexus_quant_kernels.cpp" ^
    "%SCRIPT_DIR%nexus_kv_kernels.cpp" "%SCRIPT_DIR%nexus_nexter.cpp" ^
    /Fo:"%BUILD_DIR%\\" ^
@@ -38,7 +38,7 @@ cl /nologo /std:c++20 /O2 /EHsc /arch:AVX2 /DNEXUS_BUILD_DLL /LD ^
 if errorlevel 1 exit /b %errorlevel%
 
 echo === Building nexus_tests.exe ===
-cl /nologo /std:c++20 /O2 /EHsc /arch:AVX2 /I"%SCRIPT_DIR%." ^
+cl /nologo /std:c++20 /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /arch:AVX2 /I"%SCRIPT_DIR%." ^
    "%SCRIPT_DIR%nexus_tests.cpp" "%BUILD_DIR%\nexus_core.lib" ^
    /Fo:"%BUILD_DIR%\\" ^
    /Fe:"%BUILD_DIR%\nexus_tests.exe"

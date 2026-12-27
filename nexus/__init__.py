@@ -1,7 +1,7 @@
-"""NEXUS v28.0 OMNI-SINGULARITY — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v29.0 APEX — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
-__version__ = "28.0.0"
+__version__ = "29.0.0"
 
 from .accelerate import AcceleratedModel, NexusOnnxAccelerator, accelerate
 from .engine import (
@@ -12,6 +12,16 @@ from .engine import (
     StreamDelta,
 )
 from .gguf_loader import GGMLType, GGUFReader, GGUFTensorInfo, write_gguf_v3
+from .guard import (
+    DegenerationDetectedError,
+    DegenerationGuard,
+    FidelityCertificate,
+    GuardVerdict,
+    KVCacheCorruptionError,
+    NaNLogitsError,
+    NexusIntegrityError,
+    verify_runtime_bijection,
+)
 from .kv_turbo import NexusKvTurbo, fwht
 from .mobile_sparse import DeviceProfile, MobileSparseEngine
 from .native_ffi import TmacQ2Matrix
@@ -42,6 +52,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "MeshStateCRDT": (".nexter", "MeshStateCRDT"),
     "NexterVector": (".nexter", "NexterVector"),
     "NexterBlockDescriptor": (".nexter", "NexterBlockDescriptor"),
+    # v29 disk-context lazy exports (sibling package `disk_context`)
+    "DiskContextConfig": ("disk_context", "DiskContextConfig"),
+    "DiskContextStore": ("disk_context", "DiskContextStore"),
+    "MultiLayerDiskContext": ("disk_context", "MultiLayerDiskContext"),
 }
 
 
@@ -53,7 +67,10 @@ def __getattr__(name: str):
     import importlib
 
     try:
-        mod = importlib.import_module(mod_name, package=__name__)
+        if mod_name.startswith("."):
+            mod = importlib.import_module(mod_name, package=__name__)
+        else:
+            mod = importlib.import_module(mod_name)
         return getattr(mod, attr_name)
     except Exception as exc:
         if name == "Nexus":
@@ -101,4 +118,16 @@ __all__ = [
     "MeshStateCRDT",
     "NexterVector",
     "NexterBlockDescriptor",
+    # v29 fidelity guard & disk context
+    "FidelityCertificate",
+    "DegenerationGuard",
+    "GuardVerdict",
+    "verify_runtime_bijection",
+    "NexusIntegrityError",
+    "DegenerationDetectedError",
+    "KVCacheCorruptionError",
+    "NaNLogitsError",
+    "DiskContextConfig",
+    "DiskContextStore",
+    "MultiLayerDiskContext",
 ]

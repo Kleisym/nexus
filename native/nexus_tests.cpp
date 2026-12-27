@@ -211,6 +211,93 @@ static int test_bf16_gemm_parity_and_bench() {
                     M, raw_ms, st.total_bpw, ex_ms, raw_ms / ex_ms, gbs_eq, max_diff);
     }
     nexus_matrix_free(hx12);
+
+    // Legacy unswizzled X12 blob backward-compatibility test (flags bit 1 = 0)
+    {
+        const uint32_t LR = 2, LC = 64;
+        std::vector<uint16_t> lw(LR * LC);
+        for (uint32_t i = 0; i < LR * LC; ++i) lw[i] = static_cast<uint16_t>(0x3C00u + (i * 17u) % 256u);
+        lw[0] = 0x7F80u; // force an escape (+Inf)
+        lw[33] = 0x0001u; // subnormal escape
+        uint8_t exp_lut[16] = {};
+        uint8_t exp_to_idx[256];
+        std::memset(exp_to_idx, 15, sizeof(exp_to_idx));
+        uint32_t nlut = 0;
+        for (uint16_t u : lw) {
+            uint8_t e = static_cast<uint8_t>((u >> 7) & 0xFFu);
+            if (exp_to_idx[e] == 15 && nlut < 15 && e != 255u && e != 0u) {
+                exp_lut[nlut] = e;
+                exp_to_idx[e] = static_cast<uint8_t>(nlut++);
+            }
+        }
+        std::vector<uint8_t> pa(LR * LC), bl(LR * LC / 2), esc_d;
+        std::vector<uint32_t> esc_off(LR + 1, 0);
+        for (uint32_t r = 0; r < LR; ++r) {
+            esc_off[r] = static_cast<uint32_t>(esc_d.size());
+            for (uint32_t b = 0; b < LC / 32u; ++b) {
+                uint8_t mb[32];
+                for (uint32_t k = 0; k < 32u; ++k) {
+                    uint16_t u = lw[r * LC + b * 32u + k];
+                    uint8_t s = static_cast<uint8_t>(u >> 15);
+                    uint8_t e = static_cast<uint8_t>((u >> 7) & 0xFFu);
+                    uint8_t m = static_cast<uint8_t>(u & 0x7Fu);
+                    uint8_t ei = exp_to_idx[e];
+                    pa[(r * (LC / 32u) + b) * 32u + k] = static_cast<uint8_t>((s << 7) | (ei << 3) | ((m >> 4) & 7u));
+                    mb[k] = static_cast<uint8_t>(m & 0x0Fu);
+                    if (ei == 15u) esc_d.push_back(e);
+                }
+                uint8_t* bp = bl.data() + (r * (LC / 32u) + b) * 16u;
+                for (int i = 0; i < 16; ++i) bp[i] = static_cast<uint8_t>(mb[i] | (mb[i + 16] << 4));
+            }
+        }
+        esc_off[LR] = static_cast<uint32_t>(esc_d.size());
+        std::vector<uint8_t> payload;
+        payload.insert(payload.end(), exp_lut, exp_lut + 16);
+        payload.insert(payload.end(), pa.begin(), pa.end());
+        payload.insert(payload.end(), bl.begin(), bl.end());
+        const uint8_t* eop = reinterpret_cast<const uint8_t*>(esc_off.data());
+        payload.insert(payload.end(), eop, eop + esc_off.size() * 4u);
+        payload.insert(payload.end(), esc_d.begin(), esc_d.end());
+        auto crc32_local = [](const uint8_t* d, size_t len) -> uint32_t {
+            uint32_t c = 0xFFFFFFFFu;
+            for (size_t i = 0; i < len; ++i) {
+                c ^= d[i];
+                for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            return ~c;
+        };
+        std::vector<uint8_t> blob(64u, 0u);
+        std::memcpy(blob.data(), "NXBF", 4);
+        uint16_t ver = 2u, flags = 0u; // bit 1 = 0 -> legacy unswizzled X12!
+        uint32_t mode = NEXUS_MODE_X12, gs = 32u;
+        uint64_t nesc = esc_d.size(), nd3 = 0u, plen = payload.size();
+        uint32_t crc = crc32_local(payload.data(), payload.size());
+        float ccos = 1.0f;
+        std::memcpy(blob.data() + 4, &ver, 2);
+        std::memcpy(blob.data() + 6, &flags, 2);
+        std::memcpy(blob.data() + 8, &LR, 4);
+        std::memcpy(blob.data() + 12, &LC, 4);
+        std::memcpy(blob.data() + 16, &mode, 4);
+        std::memcpy(blob.data() + 20, &gs, 4);
+        std::memcpy(blob.data() + 24, &nesc, 8);
+        std::memcpy(blob.data() + 32, &nd3, 8);
+        std::memcpy(blob.data() + 40, &plen, 8);
+        std::memcpy(blob.data() + 48, &crc, 4);
+        std::memcpy(blob.data() + 52, &ccos, 4);
+        blob.insert(blob.end(), payload.begin(), payload.end());
+        NexusMatrixHandle* hl = nexus_matrix_deserialize(blob.data(), blob.size());
+        if (!hl) { std::printf("FAIL legacy X12 deserialize\n"); return 1; }
+        std::vector<uint16_t> ldec(LR * LC, 0);
+        nexus_matrix_decode_exact_bf16(hl, ldec.data());
+        std::vector<float> lx(LC, 1.0f), ly(LR, 0.0f), ly_ref(LR, 0.0f);
+        nexus_gemm_exact_f32(hl, lx.data(), ly.data(), 1u);
+        nexus_gemm_raw_bf16_f32(lw.data(), LR, LC, lx.data(), ly_ref.data(), 1u);
+        nexus_matrix_free(hl);
+        if (ldec != lw || !std::isfinite(ly[0]) && std::isinf(ly_ref[0]) ? false : (std::fabs(ly[1] - ly_ref[1]) > 1e-4f)) {
+            std::printf("FAIL legacy X12 decode/GEMM mismatch\n"); return 1;
+        }
+        std::printf("[PASS] Legacy unswizzled X12 NXBF backward-compat: 0 flips + GEMM parity\n");
+    }
     return 0;
 }
 
@@ -288,6 +375,42 @@ static int test_quant_kernels_and_bench() {
         }
         std::printf("         %-6s M=8 amortization: %.2fx total FLOP/weight reuse vs 8x(M=1)\n",
                     qc.name, (8.0 * ms_m1) / std::max(1e-6, ms_m8));
+        // Verify intermediate MR dispatch tiles M=2,3,4,5,7
+        for (uint32_t Mt : {2u, 3u, 4u, 5u, 7u}) {
+            std::vector<float> y_rt(static_cast<size_t>(Mt) * R), y_qt(static_cast<size_t>(Mt) * R);
+            ref_gemm_f32(w_dq.data(), R, C, x8.data(), y_rt.data(), Mt);
+            if (nexus_quant_gemm_f32(qc.qtype, w_q.data(), R, C, x8.data(), y_qt.data(), Mt) != 0) {
+                std::printf("FAIL %s M=%u\n", qc.name, Mt); return 1;
+            }
+            double cost = cosine_sim(y_rt, y_qt);
+            if (cost < 0.9999) {
+                std::printf("FAIL %s M=%u cos=%.6f\n", qc.name, Mt, cost); return 1;
+            }
+        }
+    }
+    // Exact Q8_0 int8 = -128 edge test (validates _mm256_abs_epi8 + _mm256_sign_epi8)
+    {
+        const uint32_t ER = 8, EC = 64;
+        std::vector<uint8_t> raw_q8(ER * (EC / 32u) * 34u, 0u);
+        for (uint32_t r = 0; r < ER; ++r) {
+            for (uint32_t b = 0; b < EC / 32u; ++b) {
+                uint8_t* bp = raw_q8.data() + (r * (EC / 32u) + b) * 34u;
+                uint16_t d_one = 0x3C00u; // fp16 1.0
+                std::memcpy(bp, &d_one, 2);
+                for (uint32_t j = 0; j < 32u; ++j) bp[2u + j] = static_cast<uint8_t>((j & 1u) ? -128 : 127);
+            }
+        }
+        std::vector<float> dq(ER * EC);
+        nexus_quant_dequant_f32(NEXUS_QTYPE_Q8_0, raw_q8.data(), ER, EC, dq.data());
+        for (uint32_t M : {1u, 2u, 4u, 8u}) {
+            std::vector<float> y_r(M * ER), y_q(M * ER);
+            ref_gemm_f32(dq.data(), ER, EC, x8.data(), y_r.data(), M);
+            nexus_quant_gemm_f32(NEXUS_QTYPE_Q8_0, raw_q8.data(), ER, EC, x8.data(), y_q.data(), M);
+            if (cosine_sim(y_r, y_q) < 0.9999) {
+                std::printf("FAIL Q8_0 -128 exactness M=%u\n", M); return 1;
+            }
+        }
+        std::printf("  [PASS] Q8_0 int8=-128 exactness across M=1/2/4/8 + M=2/3/4/5/7 dispatch parity\n");
     }
     return 0;
 }
@@ -925,6 +1048,217 @@ static int test_kv_turbo_and_paged_attn() {
         std::printf("[PASS] Flash-Paged Attn: FP32 err=%.2e (kept=%u) | FWHT-Q4 cos=%.5f (kept=%u) | Q8/Q8 cos=%.5f\n",
                     fp_err, kept, cos_q4, kept_q, cos_k8v8);
     }
+
+    // 4. v29.0 Locked C-ABI Exports: page_stats, paged_attn_bf16, multihead (GQA 8->2), cert_prune_multihead
+    {
+        auto crc32_ref = [](const uint8_t* d, size_t len) -> uint32_t {
+            uint32_t c = 0xFFFFFFFFu;
+            for (size_t i = 0; i < len; ++i) {
+                c ^= d[i];
+                for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            return ~c;
+        };
+
+        const uint32_t n_phys = 20u, n_log = 12u, PS = 16u, D = 64u, NG = D / 32u;
+        const float inv_sd = 1.0f / std::sqrt(static_cast<float>(D));
+        std::vector<float> k_fp(n_phys * PS * D), v_fp(n_phys * PS * D);
+        for (auto& x : k_fp) x = dist(rng);
+        for (auto& x : v_fp) x = dist(rng);
+        std::vector<uint16_t> k_bf16(k_fp.size()), v_bf16(v_fp.size());
+        std::vector<float> km(n_phys * D), rp(n_phys), kmin(n_phys * D), kmax(n_phys * D);
+
+        for (uint32_t p = 0; p < n_phys; ++p) {
+            uint32_t crc_got = 0u;
+            if (nexus_kv_page_stats_f32(
+                    k_fp.data() + p * PS * D, v_fp.data() + p * PS * D, PS, D,
+                    km.data() + p * D, &rp[p], kmin.data() + p * D, kmax.data() + p * D,
+                    k_bf16.data() + p * PS * D, v_bf16.data() + p * PS * D, &crc_got) != 0) {
+                std::printf("FAIL nexus_kv_page_stats_f32\n"); return 1;
+            }
+            // Verify IEEE CRC32 over exact BF16 K+V bytes
+            uint32_t c_exp = 0xFFFFFFFFu;
+            auto upd = [&](const uint8_t* ptr, size_t n) {
+                for (size_t i = 0; i < n; ++i) {
+                    c_exp ^= ptr[i];
+                    for (int k = 0; k < 8; ++k) c_exp = (c_exp & 1u) ? (0xEDB88320u ^ (c_exp >> 1)) : (c_exp >> 1);
+                }
+            };
+            upd(reinterpret_cast<const uint8_t*>(k_bf16.data() + p * PS * D), PS * D * 2u);
+            upd(reinterpret_cast<const uint8_t*>(v_bf16.data() + p * PS * D), PS * D * 2u);
+            if (crc_got != ~c_exp) {
+                std::printf("FAIL nexus_kv_page_stats_f32 CRC mismatch got=0x%08x exp=0x%08x\n", crc_got, ~c_exp);
+                return 1;
+            }
+            // Verify stats match BF16-rounded keys with zero rounding gap
+            for (uint32_t t = 0; t < PS; ++t) {
+                double d2 = 0.0;
+                for (uint32_t d = 0; d < D; ++d) {
+                    uint32_t bits = static_cast<uint32_t>(k_bf16[(p * PS + t) * D + d]) << 16;
+                    float kf = 0.0f; std::memcpy(&kf, &bits, 4);
+                    if (kf < kmin[p * D + d] || kf > kmax[p * D + d]) {
+                        std::printf("FAIL page_stats AABB gap\n"); return 1;
+                    }
+                    double diff = static_cast<double>(kf) - static_cast<double>(km[p * D + d]);
+                    d2 += diff * diff;
+                }
+                if (std::sqrt(d2) > rp[p] * 1.0001 + 1e-6) {
+                    std::printf("FAIL page_stats radius gap\n"); return 1;
+                }
+            }
+        }
+        (void)crc32_ref;
+        std::printf("[PASS] nexus_kv_page_stats_f32: exact BF16-rounded sphere/AABB + IEEE CRC32\n");
+
+        // Indirect page_table + partial/empty page_lens + BF16 FlashAttention-2
+        std::vector<uint32_t> pt = {17, 3, 19, 0, 11, 5, 14, 2, 8, 12, 1, 6};
+        std::vector<uint32_t> plens(n_log, PS);
+        plens[2] = 0u;
+        plens[n_log - 1u] = 7u;
+        std::vector<float> q(D);
+        for (auto& x : q) x = dist(rng);
+
+        // Exact BF16 reference
+        std::vector<float> scs; std::vector<uint32_t> v_phys, v_tok; float mx = -1e30f;
+        for (uint32_t p = 0; p < n_log; ++p) {
+            uint32_t pp = pt[p];
+            for (uint32_t t = 0; t < plens[p]; ++t) {
+                double s = 0.0;
+                for (uint32_t d = 0; d < D; ++d) {
+                    uint32_t bits = static_cast<uint32_t>(k_bf16[(pp * PS + t) * D + d]) << 16;
+                    float kf = 0.0f; std::memcpy(&kf, &bits, 4);
+                    s += static_cast<double>(q[d]) * kf;
+                }
+                float sf = static_cast<float>(s) * inv_sd;
+                scs.push_back(sf); v_phys.push_back(pp); v_tok.push_back(t);
+                mx = std::max(mx, sf);
+            }
+        }
+        std::vector<float> ref_bf16(D, 0.0f); double z = 0.0;
+        for (size_t i = 0; i < scs.size(); ++i) {
+            double w = std::exp(static_cast<double>(scs[i] - mx)); z += w;
+            for (uint32_t d = 0; d < D; ++d) {
+                uint32_t bits = static_cast<uint32_t>(v_bf16[(v_phys[i] * PS + v_tok[i]) * D + d]) << 16;
+                float vf = 0.0f; std::memcpy(&vf, &bits, 4);
+                ref_bf16[d] += static_cast<float>(w * vf);
+            }
+        }
+        for (uint32_t d = 0; d < D; ++d) ref_bf16[d] = static_cast<float>(ref_bf16[d] / z);
+
+        std::vector<float> out_bf16(D, 0.0f);
+        uint32_t kept_bf16 = 0u;
+        if (nexus_kv_paged_attn_bf16_f32(
+                q.data(), k_bf16.data(), v_bf16.data(), pt.data(), km.data(), rp.data(),
+                kmin.data(), kmax.data(), plens.data(), n_log, n_phys, PS, D, inv_sd, 1e-4f,
+                out_bf16.data(), &kept_bf16) != 0) {
+            std::printf("FAIL nexus_kv_paged_attn_bf16_f32\n"); return 1;
+        }
+        float bf_err = 0.0f;
+        for (uint32_t d = 0; d < D; ++d) bf_err = std::max(bf_err, std::fabs(out_bf16[d] - ref_bf16[d]));
+        if (bf_err > 5e-4f || kept_bf16 == 0u) {
+            std::printf("FAIL paged_attn_bf16 err=%g kept=%u\n", bf_err, kept_bf16); return 1;
+        }
+        // Reject OOB page_table entry
+        std::vector<uint32_t> bad_pt = pt; bad_pt[0] = n_phys;
+        if (nexus_kv_paged_attn_bf16_f32(
+                q.data(), k_bf16.data(), v_bf16.data(), bad_pt.data(), nullptr, nullptr,
+                nullptr, nullptr, plens.data(), n_log, n_phys, PS, D, inv_sd, 0.0f,
+                out_bf16.data(), nullptr) >= 0) {
+            std::printf("FAIL paged_attn_bf16 accepted OOB page_table\n"); return 1;
+        }
+        std::printf("[PASS] nexus_kv_paged_attn_bf16_f32 (indirect pt, err=%.2e, kept=%u/%u, OOB rejected)\n",
+                    bf_err, kept_bf16, n_log - 1u);
+
+        // Multi-head GQA 8 -> 2 test (BF16 + Q4 FWHT + F32)
+        const uint32_t QH = 8u, KVH = 2u, QT = 3u;
+        std::vector<float> q_mh(QH * QT * D);
+        for (auto& x : q_mh) x = dist(rng);
+        std::vector<float> k_mh_fp(KVH * n_phys * PS * D), v_mh_fp(KVH * n_phys * PS * D);
+        std::vector<uint16_t> k_mh_bf(k_mh_fp.size()), v_mh_bf(v_mh_fp.size());
+        std::vector<uint8_t> k_mh_q4(KVH * n_phys * PS * (D / 2u)), v_mh_q4(KVH * n_phys * PS * (D / 2u));
+        std::vector<uint16_t> ks_mh(KVH * n_phys * PS * NG), vs_mh(KVH * n_phys * PS * NG);
+        std::vector<float> km_mh(KVH * n_phys * D), rp_mh(KVH * n_phys), kmin_mh(KVH * n_phys * D), kmax_mh(KVH * n_phys * D);
+        for (auto& x : k_mh_fp) x = dist(rng);
+        for (auto& x : v_mh_fp) x = dist(rng);
+        for (uint32_t kh = 0; kh < KVH; ++kh) {
+            for (uint32_t p = 0; p < n_phys; ++p) {
+                const size_t base_fp = (static_cast<size_t>(kh) * n_phys + p) * PS * D;
+                const size_t base_q = (static_cast<size_t>(kh) * n_phys + p) * PS * (D / 2u);
+                const size_t base_s = (static_cast<size_t>(kh) * n_phys + p) * PS * NG;
+                const size_t st_off = (static_cast<size_t>(kh) * n_phys + p) * D;
+                nexus_kv_quant_page_q4_f32(
+                    k_mh_fp.data() + base_fp, v_mh_fp.data() + base_fp, PS, D, 1,
+                    k_mh_q4.data() + base_q, ks_mh.data() + base_s,
+                    v_mh_q4.data() + base_q, vs_mh.data() + base_s,
+                    km_mh.data() + st_off, &rp_mh[kh * n_phys + p],
+                    kmin_mh.data() + st_off, kmax_mh.data() + st_off);
+                nexus_kv_page_stats_f32(
+                    k_mh_fp.data() + base_fp, v_mh_fp.data() + base_fp, PS, D,
+                    km_mh.data() + st_off, &rp_mh[kh * n_phys + p],
+                    kmin_mh.data() + st_off, kmax_mh.data() + st_off,
+                    k_mh_bf.data() + base_fp, v_mh_bf.data() + base_fp, nullptr);
+            }
+        }
+        std::vector<float> out_mh_bf(QH * QT * D), out_mh_q4(QH * QT * D), out_mh_f32(QH * QT * D);
+        uint64_t kept_bf_tot = 0, kept_q4_tot = 0, kept_f32_tot = 0;
+        if (nexus_kv_paged_attn_multihead_f32(
+                q_mh.data(), k_mh_bf.data(), nullptr, v_mh_bf.data(), nullptr,
+                NEXUS_KV_BF16, 0, pt.data(), km_mh.data(), rp_mh.data(), kmin_mh.data(), kmax_mh.data(),
+                plens.data(), QH, KVH, QT, n_log, n_phys, PS, D, inv_sd, 1e-4f,
+                out_mh_bf.data(), &kept_bf_tot) != 0 ||
+            nexus_kv_paged_attn_multihead_f32(
+                q_mh.data(), k_mh_q4.data(), ks_mh.data(), v_mh_q4.data(), vs_mh.data(),
+                NEXUS_KV_Q4_G32, 1, pt.data(), km_mh.data(), rp_mh.data(), kmin_mh.data(), kmax_mh.data(),
+                plens.data(), QH, KVH, QT, n_log, n_phys, PS, D, inv_sd, 1e-3f,
+                out_mh_q4.data(), &kept_q4_tot) != 0 ||
+            nexus_kv_paged_attn_multihead_f32(
+                q_mh.data(), k_mh_fp.data(), nullptr, v_mh_fp.data(), nullptr,
+                NEXUS_KV_F32, 0, pt.data(), nullptr, nullptr, nullptr, nullptr,
+                plens.data(), QH, KVH, QT, n_log, n_phys, PS, D, inv_sd, 0.0f,
+                out_mh_f32.data(), &kept_f32_tot) != 0) {
+            std::printf("FAIL nexus_kv_paged_attn_multihead_f32\n"); return 1;
+        }
+        const double cos_mh_bf = cosine_sim(out_mh_f32, out_mh_bf);
+        const double cos_mh_q4 = cosine_sim(out_mh_f32, out_mh_q4);
+        if (cos_mh_bf < 0.9999 || cos_mh_q4 < 0.95) {
+            std::printf("FAIL multihead GQA cos_bf=%.6f cos_q4=%.5f\n", cos_mh_bf, cos_mh_q4); return 1;
+        }
+        std::printf("[PASS] nexus_kv_paged_attn_multihead_f32 (GQA 8->2, T=3): BF16 cos=%.6f, FWHT-Q4 cos=%.5f, kept=%llu\n",
+                    cos_mh_bf, cos_mh_q4, static_cast<unsigned long long>(kept_bf_tot));
+
+        // Multi-head certified pruning union bitmask (80 pages = 2 words per KV head)
+        const uint32_t MP = 80u, WPH = (MP + 63u) / 64u;
+        std::vector<float> km_p(KVH * MP * D, 0.0f), rp_p(KVH * MP, 0.1f);
+        std::vector<float> q_p(QH * 2u * D, 0.0f);
+        for (uint32_t qh = 0; qh < QH; ++qh) {
+            q_p[(qh * 2u + 0u) * D] = 1.0f;
+            q_p[(qh * 2u + 1u) * D] = 1.0f;
+        }
+        for (uint32_t kh = 0; kh < KVH; ++kh) {
+            for (uint32_t p = 0; p < MP; ++p) {
+                if (p == (kh == 0 ? 7u : 71u)) km_p[(kh * MP + p) * D] = 120.0f;
+                else km_p[(kh * MP + p) * D] = -40.0f;
+            }
+        }
+        std::vector<uint64_t> mask(KVH * WPH, 0ull);
+        uint64_t tot_kept_mask = 0ull;
+        if (nexus_attn_cert_prune_multihead_f32(
+                q_p.data(), km_p.data(), rp_p.data(), nullptr, nullptr, nullptr,
+                QH, KVH, 2u, MP, PS, D, inv_sd, 1e-3f, mask.data(), &tot_kept_mask) != 0) {
+            std::printf("FAIL nexus_attn_cert_prune_multihead_f32\n"); return 1;
+        }
+        const bool ok0 = (mask[0] & (1ull << 7u)) != 0ull;
+        const bool ok1 = (mask[WPH + 1u] & (1ull << (71u - 64u))) != 0ull;
+        uint64_t pc = 0ull;
+        for (uint64_t w : mask) pc += static_cast<uint64_t>(std::popcount(w));
+        if (!ok0 || !ok1 || pc != tot_kept_mask || tot_kept_mask >= KVH * MP) {
+            std::printf("FAIL cert_prune_multihead mask ok0=%d ok1=%d pc=%llu tot=%llu\n",
+                        ok0, ok1, static_cast<unsigned long long>(pc), static_cast<unsigned long long>(tot_kept_mask));
+            return 1;
+        }
+        std::printf("[PASS] nexus_attn_cert_prune_multihead_f32 (GQA 8->2, %u pages): kept=%llu/%u bits\n",
+                    MP, static_cast<unsigned long long>(tot_kept_mask), KVH * MP);
+    }
     return 0;
 }
 
@@ -993,8 +1327,82 @@ static int test_nexter_v5() {
         if (nexus_rans_lohi_decode_bf16(bad_crc.data(), bad_crc.size(), dec.data(), dec.size(), &out_cnt) >= 0) {
             std::printf("FAIL NXAR v2 accepted corrupted CRC\n"); return 1;
         }
-        std::printf("[PASS] NXAR v2 Barrett rANS(lo|hi): 0/65536 flips (%.2fx ratio), const ok, RAW_BYPASS=0, DoS rejected\n",
+        std::printf("[PASS] NXAR v3 16-bit rANS(lo|hi): 0/65536 flips (%.2fx ratio), const ok, RAW_BYPASS=0, DoS rejected\n",
                     static_cast<double>(skewed.size() * 2u) / static_cast<double>(enc_sz));
+
+        // NXAR v3 throughput benchmark on ~8 MB BF16 tensor (4M elements)
+        {
+            using clk = std::chrono::steady_clock;
+            const size_t N_B = 4u * 1024u * 1024u;
+            std::vector<uint16_t> big(N_B);
+            std::normal_distribution<float> dist_b(0.0f, 0.03f);
+            for (size_t i = 0; i < N_B; ++i) big[i] = f32_to_bf16(dist_b(rng));
+            std::vector<uint8_t> benc(N_B * 3u + 65536u);
+            std::vector<uint16_t> bdec(N_B, 0);
+            int64_t bsz = nexus_rans_lohi_encode_bf16(big.data(), N_B, benc.data(), benc.size());
+            auto te0 = clk::now();
+            bsz = nexus_rans_lohi_encode_bf16(big.data(), N_B, benc.data(), benc.size());
+            double enc_ms = std::chrono::duration<double, std::milli>(clk::now() - te0).count();
+            uint64_t oc = 0;
+            nexus_rans_lohi_decode_bf16(benc.data(), static_cast<uint64_t>(bsz), bdec.data(), N_B, &oc);
+            auto td0 = clk::now();
+            int32_t bdrc = nexus_rans_lohi_decode_bf16(benc.data(), static_cast<uint64_t>(bsz), bdec.data(), N_B, &oc);
+            double dec_ms = std::chrono::duration<double, std::milli>(clk::now() - td0).count();
+            if (bsz <= 0 || bdrc != 0 || oc != N_B || std::memcmp(big.data(), bdec.data(), N_B * 2u) != 0) {
+                std::printf("FAIL NXAR v3 8MB bench roundtrip bsz=%lld bdrc=%d\n", static_cast<long long>(bsz), bdrc);
+                return 1;
+            }
+            const double mb = static_cast<double>(N_B * 2u) / (1024.0 * 1024.0);
+            std::printf("  [BENCH] NXAR v3 8 MiB BF16 (%.2fx): enc=%6.2f ms (%6.0f MB/s) | dec=%6.2f ms (%6.0f MB/s)\n",
+                        static_cast<double>(N_B * 2u) / static_cast<double>(bsz),
+                        enc_ms, mb / (enc_ms / 1e3), dec_ms, mb / (dec_ms / 1e3));
+        }
+
+        // Legacy NXAR v2 (tag bit 7 = 0, 4-way 8-bit rANS) backward-compatibility decode test
+        {
+            const uint32_t LN = 128u;
+            std::vector<uint16_t> lsrc(LN, 0x3F42u); // constant hi=0x3F, lo=0x42 -> freq=4096
+            uint32_t s0 = 1u << 22, s1 = 1u << 22, s2 = 1u << 22, s3 = 1u << 22;
+            // With freq=4096, start=0, x never renormalizes (0 payload bytes!)
+            auto put4096 = [](uint32_t& x) { x = ((x >> 12) << 12) + (x & 4095u); };
+            for (uint32_t i = 0; i < LN / 4u; ++i) {
+                put4096(s3); put4096(s3); put4096(s2); put4096(s2);
+                put4096(s1); put4096(s1); put4096(s0); put4096(s0);
+            }
+            std::vector<uint8_t> body;
+            body.push_back(0x3Fu); // n_top = 1, order[0] = 0x3F
+            auto push_tbl = [&](uint8_t sym) {
+                body.push_back(1); body.push_back(0); // nnz = 1
+                body.push_back(sym); body.push_back(0x00); body.push_back(0x10); // freq = 4096
+            };
+            push_tbl(0x3Fu); // hi_tbl
+            push_tbl(0x42u); // lo_tbl[0]
+            push_tbl(0x42u); // lo_tbl[1] (fallback)
+            push_u32(body, LN);
+            push_u32(body, s0); push_u32(body, s1); push_u32(body, s2); push_u32(body, s3);
+            push_u32(body, 0u); // bsz = 0
+            uint32_t crc = 0xFFFFFFFFu;
+            for (uint8_t b : body) {
+                crc ^= b;
+                for (int k = 0; k < 8; ++k) crc = (crc & 1u) ? (0xEDB88320u ^ (crc >> 1)) : (crc >> 1);
+            }
+            crc = ~crc;
+            std::vector<uint8_t> v2;
+            v2.insert(v2.end(), {'N', 'X', 'A', 'R'});
+            push_u64(v2, LN);
+            v2.push_back(1u); // tag bit 7 = 0 -> legacy v2, n_top = 1!
+            push_u32(v2, 1u); // n_blocks = 1
+            push_u32(v2, crc);
+            push_u64(v2, body.size());
+            v2.insert(v2.end(), body.begin(), body.end());
+            std::vector<uint16_t> ldec(LN, 0);
+            uint64_t loc = 0;
+            if (nexus_rans_lohi_decode_bf16(v2.data(), v2.size(), ldec.data(), LN, &loc) != 0 ||
+                loc != LN || ldec != lsrc) {
+                std::printf("FAIL legacy NXAR v2 backward-compat decode\n"); return 1;
+            }
+            std::printf("[PASS] Legacy NXAR v2 backward-compat decode verified (0 flips)\n");
+        }
     }
 
     // 3. Entropy probe (constant vs stride-4 ramp vs random)
@@ -1012,8 +1420,9 @@ static int test_nexter_v5() {
         std::printf("[PASS] nexus_entropy_probe_bytes: const=0.0, stride-4 detected (hd=%.3f < hr=%.3f), rand=%.3f\n", hd, hr, hr);
     }
 
-    // 4. LSD radix sort u64 (constant upper bytes + in-place + extremes)
+    // 4. Parallel Radix sort u64 (1M parity + timing + skew + all-constant + in-place)
     {
+        using clk = std::chrono::steady_clock;
         const uint64_t N = 100003;
         std::vector<uint64_t> src(N), dst(N), ref(N);
         for (uint64_t i = 0; i < N; ++i) {
@@ -1029,8 +1438,38 @@ static int test_nexter_v5() {
         if (nexus_lsd_radix_sort_u64(src.data(), src.data(), N) != 0 || src != ref) {
             std::printf("FAIL lsd_radix_sort in-place\n"); return 1;
         }
-        std::printf("[PASS] nexus_lsd_radix_sort_u64 (N=%llu, constant top bytes, in-place + out-of-place)\n",
-                    static_cast<unsigned long long>(N));
+        // All-constant array fast path
+        std::vector<uint64_t> cst(50000, 0x123456789ABCDEF0ull), cdst(50000, 0);
+        if (nexus_lsd_radix_sort_u64(cst.data(), cdst.data(), cst.size()) != 0 || cdst != cst) {
+            std::printf("FAIL lsd_radix_sort all-constant\n"); return 1;
+        }
+        // Skew case (> 50% in single top bucket)
+        std::vector<uint64_t> sk(120000);
+        for (size_t i = 0; i < sk.size(); ++i) {
+            uint64_t hi = (i % 10 == 0) ? (static_cast<uint64_t>(rng() & 0xFFu) << 56) : 0x5500000000000000ull;
+            sk[i] = hi | (static_cast<uint64_t>(rng()) << 24) | static_cast<uint64_t>(rng());
+        }
+        std::vector<uint64_t> sk_ref = sk, sk_dst(sk.size());
+        std::sort(sk_ref.begin(), sk_ref.end());
+        if (nexus_lsd_radix_sort_u64(sk.data(), sk_dst.data(), sk.size()) != 0 || sk_dst != sk_ref) {
+            std::printf("FAIL lsd_radix_sort skew\n"); return 1;
+        }
+        // 1M u64 benchmark
+        const uint64_t N1M = 1000000ull;
+        std::vector<uint64_t> s1m(N1M), d1m(N1M), r1m(N1M);
+        for (uint64_t i = 0; i < N1M; ++i) {
+            s1m[i] = (static_cast<uint64_t>(rng()) << 32) | static_cast<uint64_t>(rng());
+        }
+        r1m = s1m;
+        std::sort(r1m.begin(), r1m.end());
+        nexus_lsd_radix_sort_u64(s1m.data(), d1m.data(), N1M);
+        auto tr0 = clk::now();
+        int32_t rrc = nexus_lsd_radix_sort_u64(s1m.data(), d1m.data(), N1M);
+        double rms = std::chrono::duration<double, std::milli>(clk::now() - tr0).count();
+        if (rrc != 0 || d1m != r1m) {
+            std::printf("FAIL lsd_radix_sort 1M parity\n"); return 1;
+        }
+        std::printf("[PASS] nexus_lsd_radix_sort_u64 (1M: %.2f ms, const+skew+in-place exact)\n", rms);
     }
 
     // 5. Bitmap popcount + rank/select batch (multi-superblock)

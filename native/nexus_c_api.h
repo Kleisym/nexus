@@ -502,6 +502,56 @@ NEXUS_API int32_t nexus_kv_paged_attn_quant_f32(
     uint32_t* out_kept_pages_or_null
 );
 
+typedef enum NexusKvDtype {
+    NEXUS_KV_F32 = 0, NEXUS_KV_BF16 = 1, NEXUS_KV_Q4_G32 = 2, NEXUS_KV_K8V4 = 3, NEXUS_KV_Q8_G32 = 4
+} NexusKvDtype;
+
+/* Compute exact BF16-rounded page statistics (when out_k_bf16_or_null != NULL) and optional IEEE CRC32.
+ * Ensures zero rounding gap between stored BF16 keys and certified bounding-sphere / AABB pruning stats.
+ */
+NEXUS_API int32_t nexus_kv_page_stats_f32(
+    const float* k_f32, const float* v_f32_or_null, uint32_t num_tokens, uint32_t head_dim,
+    float* out_k_mean_f32, float* out_r_page_f32, float* out_k_min_or_null, float* out_k_max_or_null,
+    uint16_t* out_k_bf16_or_null, uint16_t* out_v_bf16_or_null, uint32_t* out_crc32_or_null);
+
+/* Single-head paged BF16 FlashAttention-2 with optional indirect page_table and hybrid pruning.
+ * Page stats (k_means, r_pages, k_mins, k_maxs) are indexed by physical page id (page_table[p] or p);
+ * page_lens_or_null is indexed by logical page p.
+ */
+NEXUS_API int32_t nexus_kv_paged_attn_bf16_f32(
+    const float* q_f32, const uint16_t* k_pool_bf16, const uint16_t* v_pool_bf16,
+    const uint32_t* page_table_or_null, const float* k_means_or_null, const float* r_pages_or_null,
+    const float* k_mins_or_null, const float* k_maxs_or_null, const uint32_t* page_lens_or_null,
+    uint32_t num_pages, uint32_t num_phys_pages, uint32_t page_size, uint32_t head_dim,
+    float inv_sqrt_d, float eps_mass, float* out_f32, uint32_t* out_kept_pages_or_null);
+
+/* Multi-head GQA paged FlashAttention-2 across NexusKvDtype pools.
+ * Layouts:
+ *   q_f32, out_f32: [num_q_heads, num_q_tokens, head_dim]
+ *   k_pool, v_pool: [num_kv_heads, num_phys_pages, page_size, ...]
+ *   scales_f16:     [num_kv_heads, num_phys_pages, page_size, head_dim / 32] (for kv_dtype >= 2)
+ *   k_means/mins/maxs: [num_kv_heads, num_phys_pages, head_dim]; r_pages: [num_kv_heads, num_phys_pages]
+ */
+NEXUS_API int32_t nexus_kv_paged_attn_multihead_f32(
+    const float* q_f32, const void* k_pool, const uint16_t* k_scales_f16_or_null,
+    const void* v_pool, const uint16_t* v_scales_f16_or_null, int32_t kv_dtype, int32_t is_fwht,
+    const uint32_t* page_table_or_null, const float* k_means_or_null, const float* r_pages_or_null,
+    const float* k_mins_or_null, const float* k_maxs_or_null, const uint32_t* page_lens_or_null,
+    uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t num_q_tokens,
+    uint32_t num_pages, uint32_t num_phys_pages, uint32_t page_size, uint32_t head_dim,
+    float inv_sqrt_d, float eps_mass, float* out_f32, uint64_t* out_total_kept_pages_or_null);
+
+/* Multi-head GQA certified page pruning union bitmask.
+ * Writes out_kv_page_mask[num_kv_heads, (num_pages + 63) / 64] where bit p is 1 if any
+ * mapped (q_head, q_token) retains page p; *out_total_kept_or_null receives total set bits.
+ */
+NEXUS_API int32_t nexus_attn_cert_prune_multihead_f32(
+    const float* q_f32, const float* k_means_f32, const float* r_pages_f32,
+    const float* k_mins_or_null, const float* k_maxs_or_null, const uint32_t* page_lens_or_null,
+    uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t num_q_tokens,
+    uint32_t num_pages, uint32_t page_size, uint32_t head_dim, float inv_sqrt_d, float eps_mass,
+    uint64_t* out_kv_page_mask, uint64_t* out_total_kept_or_null);
+
 #ifdef __cplusplus
 }
 #endif

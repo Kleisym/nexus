@@ -32,7 +32,7 @@ from .core.verify import (
     SpecTree,
     compact_kv_indices,
     optimal_draft_horizon_dense,
-    verify_linear_exact,
+    verify_linear_exact as _core_verify_linear_exact,
     verify_tree_exact,
 )
 
@@ -70,16 +70,25 @@ class JacobiLookaheadPool:
         if not prefix or max_len <= 0:
             return []
         last = int(prefix[-1])
-        cands = self._by_head.get(last)
-        if not cands:
-            if len(prefix) >= 2:
-                prev_cands = self._by_head.get(int(prefix[-2]))
-                if prev_cands:
-                    for span in reversed(prev_cands):
-                        if len(span) >= 3 and span[1] == last:
-                            return list(span[2 : 2 + max_len])
-            return []
-        return list(cands[-1][1 : 1 + max_len])
+        if len(prefix) >= 3:
+            p2 = int(prefix[-2])
+            p3 = int(prefix[-3])
+            cands3 = self._by_head.get(p3)
+            if cands3:
+                for span in reversed(cands3):
+                    if len(span) >= 4 and span[1] == p2 and span[2] == last:
+                        return list(span[3 : 3 + max_len])
+        if len(prefix) >= 2:
+            p2 = int(prefix[-2])
+            cands2 = self._by_head.get(p2)
+            if cands2:
+                for span in reversed(cands2):
+                    if len(span) >= 3 and span[1] == last:
+                        return list(span[2 : 2 + max_len])
+        cands1 = self._by_head.get(last)
+        if cands1:
+            return list(cands1[-1][1 : 1 + max_len])
+        return []
 
 
 def _make_hashed_embed_fn(dim: int) -> Callable[[int], np.ndarray]:
@@ -131,6 +140,60 @@ def _point_mass_probs(tokens: Sequence[int], vocab_size: int) -> list[np.ndarray
         q[int(tok)] = 1.0
         out.append(q)
     return out
+
+
+def verify_linear_exact(
+    draft_tokens: Sequence[int],
+    draft_probs_list: Sequence[np.ndarray] | None,
+    target_logits: np.ndarray,
+    *,
+    temperature: float = 0.0,
+    rng: np.random.Generator | None = None,
+) -> tuple[list[int], int]:
+    """Verify K drafted tokens against target logits [K+1, V] with KL == 0.
+
+    Adds an O(1)-RAM point-mass fast branch when `temperature > 0` and
+    `draft_probs_list is None` (q = delta_x: accept prob p[x], residual = p
+    with p[x] zeroed and renormalized) to avoid allocating K dense float64[V] arrays.
+    """
+    if temperature <= 0.0 or draft_probs_list is not None:
+        return _core_verify_linear_exact(
+            draft_tokens,
+            draft_probs_list,
+            target_logits,
+            temperature=temperature,
+            rng=rng,
+        )
+
+    k_len = len(draft_tokens)
+    if target_logits.shape[0] != k_len + 1:
+        raise ValueError(f"Expected target_logits shape[0]=={k_len + 1}, got {target_logits.shape[0]}")
+    if rng is None:
+        rng = np.random.default_rng()
+
+    emitted: list[int] = []
+    accepted = 0
+    for i in range(k_len):
+        p = _softmax_f64(target_logits[i], temperature)
+        x = int(draft_tokens[i])
+        px = float(p[x])
+        if float(rng.random()) < px:
+            emitted.append(x)
+            accepted += 1
+        else:
+            p[x] = 0.0
+            rem = float(np.sum(p))
+            if rem <= 1e-15:
+                next_tok = x
+            else:
+                p /= rem
+                next_tok = int(rng.choice(len(p), p=p))
+            emitted.append(next_tok)
+            return emitted, accepted
+
+    p_bonus = _softmax_f64(target_logits[k_len], temperature)
+    emitted.append(int(rng.choice(len(p_bonus), p=p_bonus)))
+    return emitted, accepted
 
 
 class NexusSpecEngine:
@@ -445,10 +508,9 @@ class NexusSpecEngine:
             verify_calls += 1
             total_drafted += len(draft)
 
-            draft_probs = _point_mass_probs(draft, int(logits.shape[-1])) if (temperature > 0.0 and draft) else None
             emitted, accepted = verify_linear_exact(
                 draft,
-                draft_probs,
+                None,
                 logits,
                 temperature=float(temperature),
                 rng=rng,
@@ -456,7 +518,9 @@ class NexusSpecEngine:
             total_accepted += accepted
             if draft:
                 strategy_hits[used_strat] += accepted
-                self.bandit.update(arm_name, accepted=accepted, drafted=len(draft), draft_ms=td_ms)
+                if used_strat != arm_name and arm_name in self.bandit.arms:
+                    self.bandit.update(arm_name, accepted=0, drafted=0, draft_ms=td_ms)
+                self.bandit.update(used_strat, accepted=accepted, drafted=len(draft), draft_ms=td_ms)
             self._update_breakeven_gate(
                 draft_len=len(draft),
                 emitted_len=len(emitted),
@@ -735,4 +799,5 @@ __all__ = [
     "OnlineEagleMicroDrafter",
     "SuffixAutomatonDrafter",
     "Ucb1DraftBandit",
+    "verify_linear_exact",
 ]

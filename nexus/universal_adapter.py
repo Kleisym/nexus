@@ -80,13 +80,46 @@ def align_for_precision(precision: str) -> int:
     return _ALIGN_MAP.get(precision, 1)
 
 
+_HOT_FORMAT_MAP: dict[str, str] = {
+    "bf16_x12": "lossless_bf16",
+    "raw_bf16": "lossless_bf16",
+    "lossless_bf16": "lossless_bf16",
+    "bf16": "lossless_bf16",
+    "q8_0": "q8_0",
+    "q4_0": "q4_0",
+    "q4_k": "q4_k",
+    "iq4_xs": "iq4_xs",
+    "tmac_q2": "q2_0",
+    "q2_0": "q2_0",
+    "fp16": "fp16",
+    "fp32": "fp32",
+}
+
+
+def _infer_tensor_role(layer_name: str) -> str:
+    low = str(layer_name or "").strip().lower()
+    if not low:
+        return "linear"
+    if any(tag in low for tag in ("rmsnorm", "layernorm", "input_norm", "post_attention_norm", "attn_norm", "ffn_norm", ".norm")):
+        return "norm"
+    if any(tag in low for tag in ("moe_router", "gate_router", "router")):
+        return "router"
+    if "lm_head" in low or low.endswith("output.weight") or low.endswith(".head"):
+        return "lm_head"
+    if any(tag in low for tag in ("embed_tokens", "token_embd", "embedding", "wte", "embed")):
+        return "embed"
+    if low.endswith(".bias") or low == "bias":
+        return "bias"
+    return "linear"
+
+
 def _select_precision_from_entropy_gate(
     w_raw: np.ndarray,
     *,
     quality_budget: Any,
     layer_name: str,
 ) -> Optional[str]:
-    """Lazily consult `nexus.nexter.entropy_gate` when a `quality_budget` is supplied."""
+    """Lazily consult `EntropyGate.evaluate_tensor(...)` when a `quality_budget` is supplied."""
     if quality_budget is None:
         return None
     try:
@@ -95,16 +128,29 @@ def _select_precision_from_entropy_gate(
         return None
     try:
         gate_cls = getattr(eg_mod, "EntropyGate", None)
+        budget_cls = getattr(eg_mod, "QualityBudget", None)
         if gate_cls is None:
             return None
+        budget_obj = quality_budget
+        if isinstance(quality_budget, str) and budget_cls is not None:
+            qb_name = quality_budget.strip().lower()
+            factory = {
+                "lossless": getattr(budget_cls, "lossless", None),
+                "high_fidelity": getattr(budget_cls, "high_fidelity", None),
+                "certified": getattr(budget_cls, "lossless", None),
+                "balanced": getattr(budget_cls, "balanced", None),
+                "compact": getattr(budget_cls, "compact", None),
+                "fast": getattr(budget_cls, "compact", None),
+            }.get(qb_name)
+            if callable(factory):
+                budget_obj = factory()
         gate = gate_cls()
-        fn = getattr(gate, "select_precision", None) or getattr(gate, "route_layer", None)
-        if callable(fn):
-            choice = fn(w_raw, budget=quality_budget, layer_name=layer_name)
-            if isinstance(choice, dict):
-                choice = choice.get("precision")
-            if isinstance(choice, str) and choice.lower() in VALID_PRECISIONS and choice.lower() != "auto":
-                return choice.lower()
+        inferred_role = _infer_tensor_role(layer_name)
+        decision = gate.evaluate_tensor(w_raw, budget=budget_obj, role=inferred_role)
+        hot_fmt = str(getattr(decision, "hot_format", "") or "").strip().lower()
+        mapped = _HOT_FORMAT_MAP.get(hot_fmt)
+        if mapped and mapped in VALID_PRECISIONS and mapped != "auto":
+            return mapped
     except Exception:
         return None
     return None
@@ -182,6 +228,7 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
         self.out_features = int(w_raw.shape[0])
         self.in_features = int(w_raw.shape[1])
         self.layer_name = str(layer_name)
+        self.source_dtype = dt_str
         gated_prec: Optional[str] = None
         if str(precision or "auto").strip().lower() == "auto" and quality_budget is not None:
             w_probe = bf16_u16_to_f32(w_raw) if is_bf16_u16 else w_raw

@@ -23,7 +23,9 @@ import os
 import threading
 import time
 import uuid
+import zlib
 from collections import deque
+import re
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -37,6 +39,117 @@ _THRASH_STATE_MAP = {
     "SUSPECT": 1,
     "BYPASS_RAW": 2,
 }
+
+_FIDELITY_MODE_MAP = {
+    "QUANTIZED_FAST": 0,
+    "BOUNDED_CERTIFIED": 1,
+    "LOSSLESS_BIT_EXACT": 2,
+}
+
+
+def _degeneration_guard_available() -> bool:
+    try:
+        from ..guard import DegenerationGuard  # type: ignore[import-not-found]
+        return DegenerationGuard is not None
+    except Exception:
+        return False
+
+
+def _try_create_degeneration_guard() -> Any | None:
+    try:
+        from ..guard import DegenerationGuard  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    try:
+        return DegenerationGuard(recovery="stop")
+    except Exception:
+        try:
+            return DegenerationGuard()
+        except Exception:
+            return None
+
+
+_TEXT_CHUNK_RE = re.compile(r"\S+\s*|\s+")
+
+
+def _synthetic_token_id(piece: str) -> int:
+    return int(zlib.crc32(piece.encode("utf-8", errors="replace")) & 0x7FFFFFFF)
+
+
+def _guard_observe_chunk(
+    guard: Any | None,
+    piece: str,
+    *,
+    token_id: int | None = None,
+) -> tuple[bool, str, int]:
+    """Feed one streaming piece to `DegenerationGuard`; return `(triggered, reason, trim_chars)`."""
+    if guard is None or not piece:
+        return False, "", 0
+    observe_fn = getattr(guard, "observe", None)
+    if callable(observe_fn):
+        tid = int(token_id) if token_id is not None else _synthetic_token_id(piece)
+        verdict = observe_fn(tid, piece)
+        if verdict is not None and not getattr(verdict, "ok", True):
+            return True, str(getattr(verdict, "reason", "") or "detected"), int(getattr(verdict, "trim_chars", 0) or 0)
+        return False, "", 0
+    return False, "", 0
+
+
+def _guard_check_text(guard: Any | None, text: str) -> tuple[bool, str, str]:
+    """Validate non-streaming text via `DegenerationGuard`, preserving valid prefix on trigger."""
+    if guard is None or not text:
+        return False, "", text
+    observe_fn = getattr(guard, "observe", None)
+    if not callable(observe_fn):
+        return False, "", text
+    prefix = ""
+    for chunk in _TEXT_CHUNK_RE.findall(text):
+        verdict = observe_fn(_synthetic_token_id(chunk), chunk)
+        if verdict is not None and not getattr(verdict, "ok", True):
+            reason = str(getattr(verdict, "reason", "") or "detected")
+            trim_chars = int(getattr(verdict, "trim_chars", 0) or 0)
+            if trim_chars > 0:
+                combined = prefix + chunk
+                safe = combined[: max(0, len(combined) - trim_chars)]
+            else:
+                safe = prefix
+            return True, reason, safe
+        prefix += chunk
+    return False, "", text
+
+
+def _format_messages_prompt(messages: list[dict[str, Any]]) -> str:
+    return "\n".join(
+        f"{m.get('role', 'user')}: {_flatten_content(m.get('content', ''))}"
+        for m in messages
+    )
+
+
+def _stream_fn_wants_prompt(fn: Any) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = list(sig.parameters.values())
+    if not params:
+        return False
+    return params[0].name in ("prompt_or_ids", "prompt")
+
+
+def _coerce_stream_event(item: Any) -> dict[str, Any]:
+    if isinstance(item, dict):
+        return item
+    if hasattr(item, "text") and not isinstance(item, (str, bytes)):
+        ev: dict[str, Any] = {"token": str(getattr(item, "text", "") or "")}
+        if hasattr(item, "token_id"):
+            tid = getattr(item, "token_id", None)
+            if tid is not None:
+                ev["token_id"] = int(tid)
+        fr = getattr(item, "finish_reason", None)
+        if fr is not None:
+            ev["finish_reason"] = str(fr)
+        return ev
+    return {"token": str(item)}
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +312,11 @@ def _extract_result(res: Any) -> dict[str, Any]:
             "text": str(res.get("text", res.get("content", ""))),
             "tool_calls": _normalize_tool_calls(res.get("tool_calls")),
         }
+    if hasattr(res, "text") and not isinstance(res, (str, bytes)):
+        return {
+            "text": str(getattr(res, "text", "") or ""),
+            "tool_calls": _normalize_tool_calls(getattr(res, "tool_calls", None)),
+        }
     return {"text": str(res), "tool_calls": []}
 
 
@@ -258,14 +376,26 @@ async def _stream_backend_tokens(
     """Yield incremental token/tool_call events without buffering full completions."""
     if backend is not None and hasattr(backend, "generate_stream"):
         fn = backend.generate_stream
-        kw = _filter_kwargs(fn, options)
-        stream_obj = fn(messages, **kw)
+        if _stream_fn_wants_prompt(fn):
+            stream_arg: Any = _format_messages_prompt(messages)
+            stream_opts: dict[str, Any] = dict(options)
+            try:
+                sig_params = inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                sig_params = {}
+            if "max_new_tokens" in sig_params and "max_tokens" not in sig_params and "max_tokens" in stream_opts:
+                stream_opts["max_new_tokens"] = stream_opts.pop("max_tokens")
+            if isinstance(stream_opts.get("stop"), str):
+                stream_opts["stop"] = [stream_opts["stop"]]
+            stream_opts = {k: v for k, v in stream_opts.items() if v is not None}
+        else:
+            stream_arg = messages
+            stream_opts = options
+        kw = _filter_kwargs(fn, stream_opts)
+        stream_obj = fn(stream_arg, **kw)
         if inspect.isasyncgen(stream_obj) or hasattr(stream_obj, "__aiter__"):
             async for item in stream_obj:
-                if isinstance(item, dict):
-                    yield item
-                else:
-                    yield {"token": str(item)}
+                yield _coerce_stream_event(item)
             return
         if inspect.isgenerator(stream_obj) or hasattr(stream_obj, "__iter__"):
             loop = asyncio.get_running_loop()
@@ -288,7 +418,7 @@ async def _stream_backend_tokens(
                     break
                 if isinstance(item, Exception):
                     raise item
-                yield item if isinstance(item, dict) else {"token": str(item)}
+                yield _coerce_stream_event(item)
             return
 
     # Fallback for non-streaming backends (runs off the event loop via to_thread)
@@ -325,6 +455,7 @@ def create_app(
         "image_requests": 0,
         "audio_requests": 0,
         "tokens_generated_total": 0,
+        "degeneration_events_total": 0,
     }
     ttft_samples_s: deque[float] = deque(maxlen=512)
     itl_samples_s: deque[float] = deque(maxlen=2048)
@@ -365,6 +496,10 @@ def create_app(
         peers_alive = 0
         failovers = 0
         tier_migrations = 0
+        fidelity_mode = "QUANTIZED_FAST"
+        kv_crc32_failures = 0
+        backend_degen_events = 0
+        nan_inf_logits = 0
 
         be = app.state.backend
         if be is not None and hasattr(be, "stats") and callable(be.stats):
@@ -375,6 +510,46 @@ def create_app(
                     kv_bytes = int(bs.get("kv_memory_bytes", kv_bytes))
                     nxar_bytes = int(bs.get("nxar_vault_bytes", nxar_bytes))
                     thrash_state = str(bs.get("thrash_guard_state", thrash_state))
+                    fc = bs.get("fidelity_certificate")
+                    if isinstance(fc, dict):
+                        fidelity_mode = str(fc.get("mode", fidelity_mode))
+                    elif "fidelity_mode" in bs:
+                        fidelity_mode = str(bs.get("fidelity_mode", fidelity_mode))
+                    kvd = bs.get("kv_disk")
+                    if isinstance(kvd, dict):
+                        kv_crc32_failures = int(
+                            kvd.get("crc32_failures_total", kvd.get("kv_crc32_failures", kv_crc32_failures))
+                        )
+                    else:
+                        kv_crc32_failures = int(
+                            bs.get("kv_crc32_failures_total", bs.get("kv_crc32_failures", kv_crc32_failures))
+                        )
+                    dg = bs.get("degeneration_guard")
+                    if isinstance(dg, dict):
+                        backend_degen_events = int(
+                            dg.get("events_total", dg.get("degeneration_events", backend_degen_events))
+                        )
+                        nan_inf_logits = int(
+                            dg.get("nan_inf_logits_total", dg.get("nan_inf_events", nan_inf_logits))
+                        )
+                    else:
+                        backend_degen_events = int(
+                            bs.get("degeneration_events_total", bs.get("degeneration_events", backend_degen_events))
+                        )
+                    nan_inf_logits = int(
+                        bs.get("nan_inf_logits_total", bs.get("nan_inf_events", nan_inf_logits))
+                    )
+            except Exception:
+                pass
+
+        state_fc = getattr(app.state, "fidelity_certificate", None)
+        if isinstance(state_fc, dict) and "mode" in state_fc:
+            fidelity_mode = str(state_fc["mode"])
+        elif hasattr(state_fc, "to_dict") and callable(state_fc.to_dict):
+            try:
+                fc_d = state_fc.to_dict()
+                if isinstance(fc_d, dict) and "mode" in fc_d:
+                    fidelity_mode = str(fc_d["mode"])
             except Exception:
                 pass
 
@@ -415,6 +590,11 @@ def create_app(
             "mesh_peers_alive": peers_alive,
             "mesh_failovers_total": failovers,
             "tier_migrations_total": tier_migrations,
+            "fidelity_mode": fidelity_mode,
+            "fidelity_mode_num": _FIDELITY_MODE_MAP.get(fidelity_mode.upper(), 0),
+            "kv_crc32_failures_total": kv_crc32_failures,
+            "degeneration_events_total": counters["degeneration_events_total"] + backend_degen_events,
+            "nan_inf_logits_total": nan_inf_logits,
         }
 
     @app.get("/health")
@@ -480,6 +660,18 @@ def create_app(
             "# HELP nexus_tier_migrations_total Total vault tier migration operations.",
             "# TYPE nexus_tier_migrations_total counter",
             f"nexus_tier_migrations_total {rt['tier_migrations_total']}",
+            "# HELP nexus_fidelity_mode Runtime fidelity certification mode (2=LOSSLESS_BIT_EXACT,1=BOUNDED_CERTIFIED,0=QUANTIZED_FAST).",
+            "# TYPE nexus_fidelity_mode gauge",
+            f"nexus_fidelity_mode {rt['fidelity_mode_num']}",
+            "# HELP nexus_kv_crc32_failures_total Total disk KV cache CRC32 integrity failures.",
+            "# TYPE nexus_kv_crc32_failures_total counter",
+            f"nexus_kv_crc32_failures_total {rt['kv_crc32_failures_total']}",
+            "# HELP nexus_degeneration_events_total Total degeneration guard termination events.",
+            "# TYPE nexus_degeneration_events_total counter",
+            f"nexus_degeneration_events_total {rt['degeneration_events_total']}",
+            "# HELP nexus_nan_inf_logits_total Total non-finite NaN/Inf logit detections.",
+            "# TYPE nexus_nan_inf_logits_total counter",
+            f"nexus_nan_inf_logits_total {rt['nan_inf_logits_total']}",
         ]
         return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
 
@@ -551,6 +743,41 @@ def create_app(
                 out["mesh"] = app.state.coordinator.wire_stats()
             except Exception as exc:
                 out["mesh"] = {"error": str(exc)}
+
+        be_stats = out.get("text_backend") if isinstance(out.get("text_backend"), dict) else {}
+        fc_out = be_stats.get("fidelity_certificate")
+        if fc_out is None:
+            state_fc = getattr(app.state, "fidelity_certificate", None) or getattr(app.state.backend, "fidelity_certificate", None)
+            if isinstance(state_fc, dict):
+                fc_out = state_fc
+            elif hasattr(state_fc, "to_dict") and callable(state_fc.to_dict):
+                try:
+                    fc_out = state_fc.to_dict()
+                except Exception as exc:
+                    fc_out = {"error": str(exc)}
+            else:
+                fc_out = {"available": False, "mode": out["runtime"]["fidelity_mode"]}
+        out["fidelity_certificate"] = fc_out
+
+        kv_disk_out = be_stats.get("kv_disk")
+        if kv_disk_out is None:
+            state_kvd = getattr(app.state, "kv_disk", None)
+            if isinstance(state_kvd, dict):
+                kv_disk_out = state_kvd
+            elif state_kvd is not None and hasattr(state_kvd, "stats") and callable(state_kvd.stats):
+                try:
+                    kv_disk_out = state_kvd.stats()
+                except Exception as exc:
+                    kv_disk_out = {"error": str(exc)}
+            else:
+                kv_disk_out = {"available": False, "crc32_failures_total": out["runtime"]["kv_crc32_failures_total"]}
+        out["kv_disk"] = kv_disk_out
+
+        dg_be = be_stats.get("degeneration_guard") if isinstance(be_stats.get("degeneration_guard"), dict) else {}
+        dg_out = dict(dg_be)
+        dg_out.setdefault("available", _degeneration_guard_available())
+        dg_out["events_total"] = out["runtime"]["degeneration_events_total"]
+        out["degeneration_guard"] = dg_out
         return out
 
     @app.post("/v1/chat/completions")
@@ -581,6 +808,8 @@ def create_app(
                 emitted_text = ""
                 emitted_calls: list[dict[str, Any]] = []
                 comp_tok = 0
+                finish_reason = "stop"
+                guard = _try_create_degeneration_guard()
 
                 first_chunk = {
                     "id": req_id,
@@ -601,14 +830,22 @@ def create_app(
 
                     tok = ev.get("token")
                     if tok:
-                        emitted_text += str(tok)
+                        piece = str(tok)
+                        triggered, reason, _trim = _guard_observe_chunk(
+                            guard, piece, token_id=ev.get("token_id")
+                        )
+                        if triggered:
+                            counters["degeneration_events_total"] += 1
+                            finish_reason = f"degeneration_guard:{reason}"
+                            break
+                        emitted_text += piece
                         comp_tok += 1
                         payload = {
                             "id": req_id,
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": model_id,
-                            "choices": [{"index": 0, "delta": {"content": str(tok)}, "finish_reason": None}],
+                            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
                         }
                         yield f"data: {json.dumps(payload)}\n\n"
 
@@ -625,7 +862,8 @@ def create_app(
                         yield f"data: {json.dumps(payload)}\n\n"
 
                 counters["tokens_generated_total"] += comp_tok
-                finish_reason = "tool_calls" if emitted_calls else "stop"
+                if not finish_reason.startswith("degeneration_guard:"):
+                    finish_reason = "tool_calls" if emitted_calls else "stop"
                 end_chunk = {
                     "id": req_id,
                     "object": "chat.completion.chunk",
@@ -657,6 +895,12 @@ def create_app(
         result = await _call_text_backend(app.state.backend, msgs, options=options)
         ttft_samples_s.append(max(0.0, time.perf_counter() - t0))
         text, finish_reason = _apply_stop(result["text"], req.stop)
+        guard = _try_create_degeneration_guard()
+        triggered, reason, safe_text = _guard_check_text(guard, text)
+        if triggered:
+            counters["degeneration_events_total"] += 1
+            text = safe_text
+            finish_reason = f"degeneration_guard:{reason}"
         tool_calls = result["tool_calls"]
         message: dict[str, Any] = {"role": "assistant", "content": text if (text or not tool_calls) else None}
         if tool_calls:
@@ -668,7 +912,8 @@ def create_app(
                 }
                 for tc in tool_calls
             ]
-            finish_reason = "tool_calls"
+            if not finish_reason.startswith("degeneration_guard:"):
+                finish_reason = "tool_calls"
 
         comp_tok = _estimate_tokens(text) + len(tool_calls)
         counters["tokens_generated_total"] += comp_tok
@@ -736,6 +981,8 @@ def create_app(
                 text_block_open = False
                 blk_idx = 0
                 comp_tok = 0
+                guard = _try_create_degeneration_guard()
+                degen_stop_reason: str | None = None
 
                 _END = object()
 
@@ -765,6 +1012,14 @@ def create_app(
 
                     tok = ev.get("token")
                     if tok:
+                        piece = str(tok)
+                        triggered, reason, _trim = _guard_observe_chunk(
+                            guard, piece, token_id=ev.get("token_id")
+                        )
+                        if triggered:
+                            counters["degeneration_events_total"] += 1
+                            degen_stop_reason = f"degeneration_guard:{reason}"
+                            break
                         if not text_block_open:
                             cb_start = {
                                 "type": "content_block_start",
@@ -773,7 +1028,6 @@ def create_app(
                             }
                             yield f"event: content_block_start\ndata: {json.dumps(cb_start)}\n\n"
                             text_block_open = True
-                        piece = str(tok)
                         emitted_text += piece
                         comp_tok += 1
                         cb_delta = {
@@ -819,7 +1073,7 @@ def create_app(
                     blk_idx += 1
 
                 counters["tokens_generated_total"] += comp_tok
-                stop_reason = "tool_use" if tool_blocks else "end_turn"
+                stop_reason = degen_stop_reason or ("tool_use" if tool_blocks else "end_turn")
                 msg_delta = {
                     "type": "message_delta",
                     "delta": {"stop_reason": stop_reason, "stop_sequence": None},
@@ -834,6 +1088,13 @@ def create_app(
         res = await _call_text_backend(app.state.backend, msgs, options=options)
         ttft_samples_s.append(max(0.0, time.perf_counter() - t0))
         text, _ = _apply_stop(res["text"], req.stop_sequences)
+        guard = _try_create_degeneration_guard()
+        triggered, reason, safe_text = _guard_check_text(guard, text)
+        stop_reason_ns: str | None = None
+        if triggered:
+            counters["degeneration_events_total"] += 1
+            text = safe_text
+            stop_reason_ns = f"degeneration_guard:{reason}"
         tool_blocks = _openai_calls_to_anthropic_blocks(res["tool_calls"])
         content_blocks: list[dict[str, Any]] = []
         if text or not tool_blocks:
@@ -847,7 +1108,7 @@ def create_app(
             "role": "assistant",
             "model": model_id,
             "content": content_blocks,
-            "stop_reason": "tool_use" if tool_blocks else "end_turn",
+            "stop_reason": stop_reason_ns or ("tool_use" if tool_blocks else "end_turn"),
             "stop_sequence": None,
             "usage": {"input_tokens": prompt_tok, "output_tokens": comp_tok},
         }
