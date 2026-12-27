@@ -1,10 +1,10 @@
-# NEXUS v30.0 HYPERION — Architecture
+# NEXUS v31.0 ZENITH — Architecture
 
-**NEXUS v30.0 HYPERION (NEXUS × NEXTER × Standalone Ultra-Compact Disk Context Architecture)** combines a universal, model-agnostic heterogeneous inference runtime with certified zero-degradation execution (`quality="lossless"`, `FidelityCertificate`, native C++20 `DegenerationGuard`), hyper-storage lossless archival (`NXAR v4` + `ZEXP-COMPACT` + `EntropyGate`), an **optional standalone ultra-compact zero-RAM disk KV cache (`disk_context/`)** with crash-safe physical compaction, 3-kernel fused OpenCL FFN blocks with inline RMSNorm and Pareto `OMNI-SPLIT split=auto`, a zero-trust `Ed25519`-authenticated `HLC δ-CvRDT` `NXC2` mesh, and multi-ISA `OMNI-HAL` SIMD/LUT/GPU kernels — all behind a single entry point: `nexus.accelerate(model)`.
+**NEXUS v31.0 ZENITH (NEXUS × NEXTER × Standalone Ultra-Compact Disk Context × Optional OS Resource Governor)** combines a universal, model-agnostic heterogeneous inference runtime with certified zero-degradation execution (`quality="lossless"`, `FidelityCertificate`, native C++20 `DegenerationGuard`), compact hyper-storage archival (`NXAR v4` + `ZEXP-COMPACT` + `EntropyGate`), an **optional standalone zero-RAM disk KV cache (`disk_context/`)**, **zero-event OpenCL 2.0 GPU + zero-spin `ParetoRoute` `OMNI-SPLIT split=auto`**, an **optional stdlib-only OS/runtime resource limiter (`scripts/resource_limiter.py`)**, a zero-trust `Ed25519`-authenticated `HLC δ-CvRDT` `NXC2` mesh, and multi-ISA `OMNI-HAL` SIMD/LUT/GPU kernels — all behind `nexus.accelerate(model)`.
 
 ---
 
-## Unified NEXUS v30.0 HYPERION System Overview
+## Unified NEXUS v31.0 ZENITH System Overview
 
 ```mermaid
 flowchart TB
@@ -84,7 +84,7 @@ flowchart TB
 
 ## 3. Nexter Hyper-Storage (`NXAR v4`) & Parallel Succinct Algorithms
 
-- **`NXAR v4` (`0xC0 | n_top`):** 8 independent sub-streams, single-load packed `uint32_t lut[4096]` decoder (`RansDecTableV4`), single-pass histogramming, runtime CPUID `PCLMULQDQ` IEEE CRC32, per-block CRC32 verification, `RAW_BYPASS` (`0 B` expansion), and backward-compatible decoding of `NXAR v2`/`v3`.
+- **`NXAR v4` (`0xC0 | n_top`, Compact `v31.0` Decoder):** 8 independent sub-streams, thread-divisible `n_blocks` (`max_nt * 2`, or `* 3` for `>2M` elements), L1/L2-hot `RansDecTableV4` (`uint8_t sym[4096] + uint32_t fs[256]`, `~45 KiB` vs `144 KiB`), seeded `crc32_ieee_update` (PCLMULQDQ / slicing-8, dropping per-block GF(2) `crc32_combine` overhead), branchless unrolled 5-stride `EntropyProbe` (`kMaxSamples=32768u`, **`13,927.56 MB/s`**), `RAW_BYPASS` (`0 B` expansion), and backward-compatible `v2`/`v3` decode (**`524.07 / 802.89 MB/s`** on 2 MiB Gaussian BF16).
 - **Fused 2-Pass Out-of-Place `LSDRadixSorter`:** Parallel `u64` LSD radix sorting (`4.74 ms` on 1M keys in `bench_08`, `3.60 ms` uncontended in `nexus_tests.exe`) with automatic constant-byte pass skipping.
 - **`Rank9` + CPUID-Guarded `BMI2` Bitmap (`_pdep_u64`/`_tzcnt_u64`):** Cached `Rank9` directory achieving **737.354 M q/s** over 1M timed queries (`193.0 M q/s` cold 16K in native tests).
 - **`EliasFano`, `CRTNTTConvolver`, `FreivaldsVerifier`, `NexterControlPlane`:** Exact succinct/algebraic primitives paired with LP+KKT `OmniPlanner`, `ThrashGuardFSM`, and cooldown-gated `TelemetryTierMigrator`.
@@ -93,30 +93,33 @@ flowchart TB
 
 ## 4. Native C++20 `OMNI-HAL` Kernels (`nexus_core` 5 TUs + `nexus_cloud`)
 
-### CPU SIMD & Quantized Formats
-- **`ActQ8KMaj` K-Major Packed Kernels:** 4-row packed `NR=4, MR=4..8` / `NR=8, MR=1` dispatch for `Q4_0`, `Q8_0`, `Q4_K`, and `IQ4_XS`; 1×-read fused `b0+b1` `MR=8` for `T-MAC Q2_0` (`2.50 bpw`).
-- **Batched `sparse_ffn_*_v2`:** Gate-first early exit with auto `eff_tau_gate = 0.25 * tau_out`, pushing all 4 `bench_03` cells above `1.1×`.
-- **`BF16-X12` v3:** Row-outer packed `x_pack` with persistent accumulators and exact `0/65,536` bijection.
-- **Native 32K KV & GQA FlashDecoding (`nexus_kv_kernels.cpp`):** `FWHT-Q4` `Q8_0×Q4` `vpmaddubsw` + loop-interchanged V-accum and `parallel_for_min` FlashDecoding across `BF16`, `FP32`, and `FWHT-Q4`.
+### CPU SIMD & Quantized Formats (`v31.0 ZENITH`)
+- **`ActQ8KMaj` K-Major Packed Kernels & Single-Unpack `IQ4_XS`:** 4-row packed `NR=4, MR=4..8` / `NR=8, MR=1` dispatch for `Q4_0`, `Q8_0`, `Q4_K`, and `IQ4_XS` (moving `for (r)` outside `for (mi)` removes 4× redundant `raw16 -> nibs -> w` unpacking); 1×-read fused `b0+b1` `MR=8` for `T-MAC Q2_0` (`2.50 bpw`).
+- **Upgraded `sparse_ffn_*_v2`:** `nexus_sparse_ffn_q4_0_v2` Phase 1 Gate upgraded to `ActQ8KMaj` (`NR=8 M=1 / NR=4 M>1`), Phase 2 Up `NR=4 MR=1`, and Phase 2 Down `nf==1` + 4-col fused AVX2 pass; `nexus_sparse_ffn_f32_v2` adds `dot_f32_nr4_m1`, `dot_f32_nr2_m4`, and 4-col fused Down.
+- **Zero-Spill `BF16-X12` v3 & L1D-Padded Raw `BF16`:** Register-only `dot_row2_{exact,core}_x12_v3_avx2` (`M==1`) and `dot_row_{exact,core}_x12_v3_avx2_t<MB>` (`MB=8,4,2,1`) eliminate stack `w_tile` spills (`BF16-X12 M=8: 0.532 ms`); `nexus_gemm_raw_bf16_f32` uses involution-permuted L1D-padded `x_pack` + zero-shift `unpacklo/hi_epi16` (`BF16 M=8: 0.5554 ms`).
+- **Native 32K KV & GQA FlashDecoding (`nexus_kv_kernels.cpp`):** Adds `dot_bf16_4tok_permuted_avx2`, loop-interchanged `accum_bf16_tile_permuted_avx2`, and FP32 4-token/tile equivalents (`realistic BF16: 0.0531 ms`, `FP32: 0.05 ms`, GQA `8->2 BF16: 0.4374 ms`).
 
-### OpenCL 2.0 GPU (`nexus_cloud.dll`) & Pareto `OMNI-SPLIT`
-- **Zero GCN4 LDS Bank Conflicts:** `red[8][33]` + stride `260` + XOR-swizzle, dual-tile 16-row `M=1` `X4` reuse, and persistent-mapped `pin_x`/`pin_y` eliminating WDDM double-sync.
+### OpenCL 2.0 GPU (`nexus_cloud.dll`) & Zero-Spin Pareto `OMNI-SPLIT`
+- **Zero-Event `CL_TRUE` `dma_download` & Full-CU Occupancy:** Restores blocking zero-event `clEnqueueReadBuffer(..., CL_TRUE, ...)` (removing `CL_FALSE + clFlush + clWaitForEvents` WDDM latency) and 8-row/WG `local={64,4}` wave64 `nx_q4_0_gemv_m1_wave64`/`nx_q8_0_gemv_m1_wave64` (`256/512` WGs on `2048/4096`, `4096² M=32 SoA Q4_0: 0.9864 ms`, `Split-K Q4_0: 2039.37 GFLOP/s`), with `red[8][33]` + stride `260` + XOR-swizzle.
 - **3-Kernel Joint `Gate+Up+SwiGLU` FFN with Inline RMSNorm:** `kNexusOpenClKernelsPart13/14/15` + `norm_w` cache (`27` OpenCL kernels total, **ALL `private_mem_spill=0 B`**).
-- **`OmniCpuPool` & 6-Bucket `ParetoRoute` `OMNI-SPLIT split=auto`:** Lock-free `sleepers_` (`kIdleSpinIters=16384`), K-major AVX2 `ActQ8`, and 6-bucket Pareto auto-splitting across `gpu://opencl:0?split=auto,cpu://avx2:6`. *(See [BENCHMARKS.md](BENCHMARKS.md) for standalone `nexus_core` CPU vs `omni_cloud` caveats.)*
+- **`OmniCpuPool` Zero-Spin GPU Park & 7-State `ParetoRoute` (`0..6`):** Lowers `kIdleSpinIters` to `2048u`, calls `set_spin_limit(0u)` whenever `rt.mode` locks to GPU (eliminating ~`0.15 ms` spin-thread contention), adds 1-shot WDDM spike guard, Amdahl lower-bound split pruning (`t_split_lb + 0.15 >= 0.92 * best_single`), 2-sample warm split probing (`state 4/5`), and `rt.t_split * 1.05 < best_single` lock gate. `omni_cloud` `BF16-X12` CPU kernels add 8-block `_mm_prefetch`, L1D-padded q-order `x_pack`, `NR=2` `M=1`, and zero-shift `lut_hi`/`lut_lo` decode.
+
+### Optional OS & Runtime Resource Governor (`scripts/resource_limiter.py`)
+- Standalone stdlib-only CLI & Python API (`ResourceBudget`, `apply_budget`, `run_limited`) enforcing CPU thread/core-affinity/priority/Win32 Job Object hard CPU rate caps, opt-in commit/virtual memory caps (`--hard-ram-cap`), `NEXUS_CLOUD_ENDPOINTS` (`gpu_mode`, `vram_mb`, `gpu_split`), and `disk_context` zero-RAM KV offloading across 5 presets (`ultra_low`, `background`, `gaming_safe`, `balanced`, `max`). See [scripts/README.md](scripts/README.md).
 
 ---
 
 ## 5. Multimodal SpecEngine & Zero-Trust `Ed25519` + `HLC δ-CvRDT` `NXC2` Mesh
 
 - **`SpecEngine` (`KL == 0`):** LZ77 cyclic extension (`min_match=1`) in SAM, `JacobiLookaheadPool` (`ngram_n=max(12, max_draft+4)`, LRU, spanning record), D-UCB non-empty `available` arms + cold `eagle` gate.
-- **Diffusion / Vision:** Closed-loop RK/Richardson adaptive horizon + `MagCacheGate` `dt`-decay; contiguous `ToMe` + vectorized `temporal_dedup_frames`; `StreamingConv1dWrapper` (`stride=1/2`) + `StaticEncoderKVCache`.
+- **Diffusion / Vision (`v31.0 ZENITH`):** Closed-loop RK/Richardson adaptive horizon + `MagCacheGate` `dt`-decay (**`4.445×`** on 12L DiT); single contiguous `F.normalize` + tie-safe `argsort` `ToMe`, direct `index_select` `FastV`, and `torch.bmm` + single `flat_idx` `temporal_dedup_frames` (**`4.137×`**); `StreamingConv1dWrapper` (`stride=1/2`) + `StaticEncoderKVCache`.
 - **`NXC2` Cloud Cube:** Parallel `asyncio.gather`, piggybacked `Ed25519` handshake, session tickets, streaming HMAC, `SIO_LOOPBACK_FAST_PATH`, inline small GEMM, in-place dict merge + monotonic `ORSet` tags in `MeshStateCRDT`, and live `kill_worker()` EOF failover.
 
 ---
 
 ## 6. Architecture Comparison
 
-| Capability | **NEXUS v30.0 HYPERION** | **Strata** | **PowerInfer-2** | **llama.cpp / ik_llama.cpp** | **MNN** |
+| Capability | **NEXUS v31.0 ZENITH** | **Strata** | **PowerInfer-2** | **llama.cpp / ik_llama.cpp** | **MNN** |
 |---|---|---|---|---|---|
 | **Onboarding & Quality Proof** | `nexus.accelerate(model, quality="lossless")` + `FidelityCertificate` + native `DegenerationGuard` + `/metrics` | Graph-specific compile setup | Sparse-predictor export | GGUF LLM CLI/server | Ahead-of-time `MNNConvert` |
 | **Zero-RAM Disk KV Cache** | Standalone `disk_context/` (`ram_pages=0`, `ZEXP-COMPACT`, `DELTA_BP`, BLAKE2b dedup, crash-safe `compact_vault()`, fused `nexus_disk_kv_attend_f32`) | None | None | Host-RAM/mmap prompt cache | None |

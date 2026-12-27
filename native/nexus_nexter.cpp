@@ -197,9 +197,9 @@ const uint32_t (*get_crc32_table() noexcept)[256] {
     return tbl;
 }
 
-uint32_t crc32_ieee_slicing8(const uint8_t* data, uint64_t len) noexcept {
+uint32_t crc32_ieee_slicing8_update(uint32_t crc_init, const uint8_t* data, uint64_t len) noexcept {
     const auto tbl = get_crc32_table();
-    uint32_t crc = 0xFFFFFFFFu;
+    uint32_t crc = ~crc_init;
     uint64_t i = 0u;
     for (; i + 8u <= len; i += 8u) {
         uint32_t lo = 0u, hi = 0u;
@@ -223,8 +223,8 @@ uint32_t crc32_ieee_slicing8(const uint8_t* data, uint64_t len) noexcept {
 
 #if defined(NEXUS_NX_X64)
 NEXUS_TARGET_PCLMUL
-uint32_t crc32_ieee_pclmul(const uint8_t* data, uint64_t len) noexcept {
-    if (len < 64u) return crc32_ieee_slicing8(data, len);
+uint32_t crc32_ieee_pclmul_update(uint32_t crc_init, const uint8_t* data, uint64_t len) noexcept {
+    if (len < 64u) return crc32_ieee_slicing8_update(crc_init, data, len);
     const auto tbl = get_crc32_table();
 
     // Intel reflected carry-less folding constants for IEEE 0x104C11DB7 (verified 0xdf68476a)
@@ -238,7 +238,7 @@ uint32_t crc32_ieee_pclmul(const uint8_t* data, uint64_t len) noexcept {
     __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + 16));
     __m128i x2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + 32));
     __m128i x3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + 48));
-    x0 = _mm_xor_si128(x0, _mm_set_epi32(0, 0, 0, static_cast<int>(0xFFFFFFFFu)));
+    x0 = _mm_xor_si128(x0, _mm_set_epi32(0, 0, 0, static_cast<int>(~crc_init)));
 
     uint64_t i = 64u;
     for (; i + 64u <= len; i += 64u) {
@@ -285,13 +285,18 @@ uint32_t crc32_ieee_pclmul(const uint8_t* data, uint64_t len) noexcept {
 }
 #endif
 
-inline uint32_t crc32_ieee_fast(const uint8_t* data, uint64_t len) noexcept {
+inline uint32_t crc32_ieee_update(uint32_t crc, const uint8_t* data, size_t len) noexcept {
+    if (len == 0u) return crc;
 #if defined(NEXUS_NX_X64)
     if (len >= 64u && get_cpu_features().has_pclmul) {
-        return crc32_ieee_pclmul(data, len);
+        return crc32_ieee_pclmul_update(crc, data, static_cast<uint64_t>(len));
     }
 #endif
-    return crc32_ieee_slicing8(data, len);
+    return crc32_ieee_slicing8_update(crc, data, static_cast<uint64_t>(len));
+}
+
+inline uint32_t crc32_ieee_fast(const uint8_t* data, uint64_t len) noexcept {
+    return crc32_ieee_update(0u, data, static_cast<size_t>(len));
 }
 
 inline uint32_t gf2_matrix_times(const uint32_t mat[32], uint32_t vec) noexcept {
@@ -308,27 +313,35 @@ inline void gf2_matrix_square(uint32_t square[32], const uint32_t mat[32]) noexc
     for (int n = 0; n < 32; ++n) square[n] = gf2_matrix_times(mat, mat[n]);
 }
 
+// Precomputed GF(2) byte-shift matrices (pow2[k] shifts CRC by 2^k zero bytes) for O(popcount(len2)) combine.
+const uint32_t (*get_crc32_pow2_mats() noexcept)[32] {
+    static uint32_t mats[64][32];
+    static std::once_flag once;
+    std::call_once(once, []() {
+        uint32_t odd[32], even[32];
+        odd[0] = 0xEDB88320u;
+        uint32_t row = 1u;
+        for (int n = 1; n < 32; ++n) {
+            odd[n] = row;
+            row <<= 1;
+        }
+        gf2_matrix_square(even, odd);   // 2 bits
+        gf2_matrix_square(odd, even);   // 4 bits
+        gf2_matrix_square(mats[0], odd); // 8 bits = 1 byte
+        for (int k = 1; k < 64; ++k) {
+            gf2_matrix_square(mats[k], mats[k - 1]);
+        }
+    });
+    return mats;
+}
+
 // Standard zlib-exact GF(2) CRC32 combine for IEEE polynomial 0xEDB88320.
 uint32_t crc32_combine(uint32_t crc1, uint32_t crc2, uint64_t len2) noexcept {
     if (len2 == 0u) return crc1;
-    uint32_t even[32], odd[32];
-    odd[0] = 0xEDB88320u;
-    uint32_t row = 1u;
-    for (int n = 1; n < 32; ++n) {
-        odd[n] = row;
-        row <<= 1;
+    const auto mats = get_crc32_pow2_mats();
+    for (uint32_t k = 0u; len2 != 0ull; ++k, len2 >>= 1) {
+        if (len2 & 1ull) crc1 = gf2_matrix_times(mats[k], crc1);
     }
-    gf2_matrix_square(even, odd);
-    gf2_matrix_square(odd, even);
-    do {
-        gf2_matrix_square(even, odd);
-        if (len2 & 1ull) crc1 = gf2_matrix_times(even, crc1);
-        len2 >>= 1;
-        if (len2 == 0ull) break;
-        gf2_matrix_square(odd, even);
-        if (len2 & 1ull) crc1 = gf2_matrix_times(odd, crc1);
-        len2 >>= 1;
-    } while (len2 != 0ull);
     return crc1 ^ crc2;
 }
 
@@ -727,11 +740,13 @@ inline void write_u64_le_ptr(uint8_t* p, uint64_t x) noexcept {
 }
 
 // ============================================================================
-// NXAR v4 Single-Load Packed Decode LUT (1 L1D load per symbol vs 2 dependent loads!)
-//   bits[7:0] = sym, bits[19:8] = start (0..4095), bits[31:20] = freq - 1 (0..4095).
+// NXAR v4 Compact L1/L2-Hot Split Decode LUT (5 KiB/table, ~45 KiB for 9 tables):
+//   sym[slot] = byte symbol (0..255), fs[s] = freq | (start << 16).
+//   Exact for 12-bit rANS: 1 <= freq <= 4096, 0 <= start < 4096.
 // ============================================================================
 struct RansDecTableV4 {
-    uint32_t lut[kRansM] = {};
+    uint8_t  sym[kRansM] = {};
+    uint32_t fs[256] = {};
 };
 
 inline bool rans_read_sparse_table_v4(const uint8_t* data, uint64_t len, uint64_t& off, RansDecTableV4& tbl) noexcept {
@@ -754,10 +769,8 @@ inline bool rans_read_sparse_table_v4(const uint8_t* data, uint64_t len, uint64_
     for (int s = 0; s < 256; ++s) {
         const uint32_t f = freqs[s];
         if (f > 0u) {
-            const uint32_t packed = static_cast<uint32_t>(s)
-                | (acc << 8)
-                | (static_cast<uint32_t>(f - 1u) << 20);
-            std::fill_n(tbl.lut + acc, f, packed);
+            tbl.fs[s] = f | (acc << 16);
+            std::memset(tbl.sym + acc, static_cast<uint8_t>(s), f);
             acc += f;
         }
     }
@@ -766,10 +779,10 @@ inline bool rans_read_sparse_table_v4(const uint8_t* data, uint64_t len, uint64_
 
 inline uint8_t rans_get_v4_fast(uint32_t& x, const RansDecTableV4& tbl, const uint8_t*& ptr) noexcept {
     const uint32_t slot = x & kRansMask;
-    const uint32_t e = tbl.lut[slot];
-    const uint8_t s = static_cast<uint8_t>(e & 0xFFu);
-    const uint32_t st = (e >> 8) & 0xFFFu;
-    const uint32_t f = (e >> 20) + 1u;
+    const uint8_t s = tbl.sym[slot];
+    const uint32_t packed = tbl.fs[s];
+    const uint32_t f = packed & 0xFFFFu;
+    const uint32_t st = packed >> 16;
     x = f * (x >> kRansBits) + (slot - st);
     const uint32_t refill = (x < kRansL_v3) ? 1u : 0u;
     uint16_t word = 0u;
@@ -781,10 +794,10 @@ inline uint8_t rans_get_v4_fast(uint32_t& x, const RansDecTableV4& tbl, const ui
 
 inline uint8_t rans_get_v4_checked(uint32_t& x, const RansDecTableV4& tbl, const uint8_t*& ptr, const uint8_t* end, bool& ok) noexcept {
     const uint32_t slot = x & kRansMask;
-    const uint32_t e = tbl.lut[slot];
-    const uint8_t s = static_cast<uint8_t>(e & 0xFFu);
-    const uint32_t st = (e >> 8) & 0xFFFu;
-    const uint32_t f = (e >> 20) + 1u;
+    const uint8_t s = tbl.sym[slot];
+    const uint32_t packed = tbl.fs[s];
+    const uint32_t f = packed & 0xFFFFu;
+    const uint32_t st = packed >> 16;
     x = f * (x >> kRansBits) + (slot - st);
     if (x < kRansL_v3) {
         if (static_cast<size_t>(end - ptr) < 2u) { ok = false; return 0u; }
@@ -798,10 +811,10 @@ inline uint8_t rans_get_v4_checked(uint32_t& x, const RansDecTableV4& tbl, const
 
 inline uint8_t rans_get_8b_v4_fast(uint32_t& x, const RansDecTableV4& tbl, const uint8_t*& ptr) noexcept {
     const uint32_t slot = x & kRansMask;
-    const uint32_t e = tbl.lut[slot];
-    const uint8_t s = static_cast<uint8_t>(e & 0xFFu);
-    const uint32_t st = (e >> 8) & 0xFFFu;
-    const uint32_t f = (e >> 20) + 1u;
+    const uint8_t s = tbl.sym[slot];
+    const uint32_t packed = tbl.fs[s];
+    const uint32_t f = packed & 0xFFFFu;
+    const uint32_t st = packed >> 16;
     x = f * (x >> kRansBits) + (slot - st);
     while (x < kRansL) {
         x = (x << 8) | static_cast<uint32_t>(*ptr++);
@@ -811,10 +824,10 @@ inline uint8_t rans_get_8b_v4_fast(uint32_t& x, const RansDecTableV4& tbl, const
 
 inline uint8_t rans_get_8b_v4_checked(uint32_t& x, const RansDecTableV4& tbl, const uint8_t*& ptr, const uint8_t* end, bool& ok) noexcept {
     const uint32_t slot = x & kRansMask;
-    const uint32_t e = tbl.lut[slot];
-    const uint8_t s = static_cast<uint8_t>(e & 0xFFu);
-    const uint32_t st = (e >> 8) & 0xFFFu;
-    const uint32_t f = (e >> 20) + 1u;
+    const uint8_t s = tbl.sym[slot];
+    const uint32_t packed = tbl.fs[s];
+    const uint32_t f = packed & 0xFFFFu;
+    const uint32_t st = packed >> 16;
     x = f * (x >> kRansBits) + (slot - st);
     while (x < kRansL) {
         if (ptr >= end) { ok = false; return 0u; }
@@ -1458,8 +1471,10 @@ NEXUS_API int64_t nexus_rans_lohi_encode_bf16(
     int32_t use_nt = 1;
     if (count >= 65536ull) {
         if (max_nt > 1) {
-            const uint64_t target_blk = ((count / (2ull * static_cast<uint64_t>(max_nt))) + 7ull) & ~7ull;
-            block_elems = static_cast<uint32_t>(std::clamp<uint64_t>(target_blk, 8192ull, 65536ull));
+            const uint64_t mult = (count > 2097152ull) ? 3ull : 2ull;
+            const uint64_t target_blocks = mult * static_cast<uint64_t>(max_nt);
+            const uint64_t ideal_blk = (((count + target_blocks - 1u) / target_blocks) + 7ull) & ~7ull;
+            block_elems = static_cast<uint32_t>(std::max<uint64_t>(8192ull, ideal_blk));
             use_nt = max_nt;
         }
         const uint64_t n_blocks64 = (count + block_elems - 1u) / block_elems;
@@ -1702,9 +1717,8 @@ NEXUS_API int64_t nexus_rans_lohi_encode_bf16(
             ? crc32_ieee_fast(dst + kNxarV4BlockHdrBytes, blk.total_stream_bytes) : 0u;
         const uint32_t bc = crc32_combine(blk_crc, pay_crc, blk.total_stream_bytes);
         write_u32_le_ptr(dst + 68u, bc);
-        blk.crc = crc32_combine(
-            crc32_combine(blk_crc, crc32_ieee_fast(dst + 68u, 4u), 4u),
-            pay_crc, blk.total_stream_bytes);
+        const uint32_t c_hdr_full = crc32_ieee_update(blk_crc, dst + 68u, 4u);
+        blk.crc = crc32_combine(c_hdr_full, pay_crc, blk.total_stream_bytes);
     };
 
     if (n_blocks == 1u || use_nt <= 1) {
@@ -1853,7 +1867,7 @@ NEXUS_API int32_t nexus_rans_lohi_decode_bf16_ex(
                     all_ok.store(false, std::memory_order_relaxed);
                     return;
                 }
-                const uint32_t c_hdr_full = crc32_combine(c_hdr0, crc32_ieee_fast(jb.raw_blk + 68u, 4u), 4u);
+                const uint32_t c_hdr_full = crc32_ieee_update(c_hdr0, jb.raw_blk + 68u, 4u);
                 full_blk_crc[bi] = crc32_combine(c_hdr_full, c_pay, jb.total_stream);
             }
             uint32_t s0 = jb.st[0], s1 = jb.st[1], s2 = jb.st[2], s3 = jb.st[3];
@@ -2351,14 +2365,15 @@ NEXUS_API int32_t nexus_entropy_probe_bytes(
     }
 
     constexpr uint32_t kStrides[5] = {1u, 2u, 4u, 8u, 16u};
-    constexpr uint64_t kMaxSamples = 65536u;
+    constexpr uint64_t kMaxSamples = 32768u;
     uint32_t hist_raw[256] = {};
     uint32_t hist_d[5][256] = {};
     uint64_t cnt_raw = 0u;
     uint64_t cnt_d[5] = {};
 
     const uint64_t step = (len > kMaxSamples) ? (len / kMaxSamples) : 1u;
-    for (uint64_t i = 0u; i < len; i += step) {
+    uint64_t i = 0u;
+    for (; i < 16u && i < len; i += step) {
         const uint8_t b = src[i];
         hist_raw[b] += 1u;
         ++cnt_raw;
@@ -2369,6 +2384,19 @@ NEXUS_API int32_t nexus_entropy_probe_bytes(
             }
         }
     }
+    uint64_t main_cnt = 0u;
+    for (; i < len; i += step) {
+        const uint8_t b = src[i];
+        hist_raw[b] += 1u;
+        hist_d[0][static_cast<uint8_t>(b - src[i - 1u])] += 1u;
+        hist_d[1][static_cast<uint8_t>(b - src[i - 2u])] += 1u;
+        hist_d[2][static_cast<uint8_t>(b - src[i - 4u])] += 1u;
+        hist_d[3][static_cast<uint8_t>(b - src[i - 8u])] += 1u;
+        hist_d[4][static_cast<uint8_t>(b - src[i - 16u])] += 1u;
+        ++main_cnt;
+    }
+    cnt_raw += main_cnt;
+    for (int s = 0; s < 5; ++s) cnt_d[s] += main_cnt;
 
     auto shannon = [](const uint32_t h[256], uint64_t total) -> float {
         if (total == 0u) return 0.0f;

@@ -1932,8 +1932,8 @@ inline float4 nx_q8_u4(uint qw) {
     return (float4)((float)c.x, (float)c.y, (float)c.z, (float)c.w);
 }
 
-// Q4_0 8-Row Tile Wave64 GEMV (M=1): local={64,4}, dual-tile (16 rows)/WG sharing X4 loads (2x reuse),
-// 256B coalesced uint bursts, 2x K-unroll, bank-conflict-free red0/red1[8][33], 2-barrier reduction.
+// Q4_0 8-Row Tile Wave64 GEMV (M=1): local={64,4}, 1 tile (8 rows)/WG (256 WGs on N=2048, 512 WGs on N=4096),
+// 256B coalesced uint bursts, 2x K-unroll, bank-conflict-free padded red[8][33], 2-barrier reduction.
 __kernel void nx_q4_0_gemv_m1_wave64(
     __global const uint*   restrict W_qs,
     __global const ushort* restrict W_sc,
@@ -1945,92 +1945,57 @@ __kernel void nx_q4_0_gemv_m1_wave64(
     const int has_bias,
     const int add_to_y)
 {
-    const uint lane    = get_local_id(0);      // 0..63
-    const uint wf      = get_local_id(1);      // 0..3
-    const uint tid     = wf * 64u + lane;
-    const uint tile0   = get_group_id(0) * 2u;
-    const uint tile1   = tile0 + 1u;
-    const uint n_tiles = (N + 7u) >> 3u;
-    const int  t1_ok   = (tile1 < n_tiles);
-    const uint nb      = K >> 5u;
-    const uint hi_b    = lane >> 5u;           // 0..1
-    const uint r_in    = (lane >> 2u) & 7u;    // 0..7
-    const uint q       = lane & 3u;            // 0..3
-    const uint rq_off  = (r_in << 2u) + q;
-    const ulong t0_b   = (ulong)tile0 * (ulong)nb;
-    const ulong t1_b   = (ulong)tile1 * (ulong)nb;
+    const uint lane       = get_local_id(0);      // 0..63
+    const uint wf         = get_local_id(1);      // 0..3
+    const uint tid        = wf * 64u + lane;
+    const uint tile       = get_group_id(0);
+    const uint nb         = K >> 5u;
+    const uint hi_b       = lane >> 5u;           // 0..1
+    const uint r_in       = (lane >> 2u) & 7u;    // 0..7
+    const uint q          = lane & 3u;            // 0..3
+    const uint rq_off     = (r_in << 2u) + q;
+    const ulong tile_b_off = (ulong)tile * (ulong)nb;
 
-    __local float red0[8][33];
-    __local float red1[8][33];
+    __local float red[8][33];
 
     uint b = wf * 2u + hi_b;
-    float acca0 = 0.0f, accb0 = 0.0f;
-    float acca1 = 0.0f, accb1 = 0.0f;
+    float acca = 0.0f, accb = 0.0f;
     for (; b + 8u < nb; b += 16u) {
-        const uint b1 = b + 8u;
+        const uint b1  = b + 8u;
+        const uint q0  = W_qs[((tile_b_off + (ulong)b ) << 5u) + (ulong)rq_off];
+        const uint q1  = W_qs[((tile_b_off + (ulong)b1) << 5u) + (ulong)rq_off];
+        const float d0 = nx_f16_to_f32_fast(W_sc[((tile_b_off + (ulong)b ) << 3u) + (ulong)r_in]);
+        const float d1 = nx_f16_to_f32_fast(W_sc[((tile_b_off + (ulong)b1) << 3u) + (ulong)r_in]);
         const uint ix0 = (b  << 3u) + q;
         const uint ix1 = (b1 << 3u) + q;
         const float4 xl0 = X4[ix0], xh0 = X4[ix0 + 4u];
         const float4 xl1 = X4[ix1], xh1 = X4[ix1 + 4u];
-        {
-            const uint q0 = W_qs[((t0_b + (ulong)b ) << 5u) + (ulong)rq_off];
-            const uint q1 = W_qs[((t0_b + (ulong)b1) << 5u) + (ulong)rq_off];
-            const float d0 = nx_f16_to_f32_fast(W_sc[((t0_b + (ulong)b ) << 3u) + (ulong)r_in]);
-            const float d1 = nx_f16_to_f32_fast(W_sc[((t0_b + (ulong)b1) << 3u) + (ulong)r_in]);
-            acca0 = mad(d0, nx_dot4(nx_q4_lo4(q0), xl0) + nx_dot4(nx_q4_hi4(q0), xh0), acca0);
-            accb0 = mad(d1, nx_dot4(nx_q4_lo4(q1), xl1) + nx_dot4(nx_q4_hi4(q1), xh1), accb0);
-        }
-        if (t1_ok) {
-            const uint q0 = W_qs[((t1_b + (ulong)b ) << 5u) + (ulong)rq_off];
-            const uint q1 = W_qs[((t1_b + (ulong)b1) << 5u) + (ulong)rq_off];
-            const float d0 = nx_f16_to_f32_fast(W_sc[((t1_b + (ulong)b ) << 3u) + (ulong)r_in]);
-            const float d1 = nx_f16_to_f32_fast(W_sc[((t1_b + (ulong)b1) << 3u) + (ulong)r_in]);
-            acca1 = mad(d0, nx_dot4(nx_q4_lo4(q0), xl0) + nx_dot4(nx_q4_hi4(q0), xh0), acca1);
-            accb1 = mad(d1, nx_dot4(nx_q4_lo4(q1), xl1) + nx_dot4(nx_q4_hi4(q1), xh1), accb1);
-        }
+        acca = mad(d0, nx_dot4(nx_q4_lo4(q0), xl0) + nx_dot4(nx_q4_hi4(q0), xh0), acca);
+        accb = mad(d1, nx_dot4(nx_q4_lo4(q1), xl1) + nx_dot4(nx_q4_hi4(q1), xh1), accb);
     }
     for (; b < nb; b += 8u) {
+        const uint q0  = W_qs[((tile_b_off + (ulong)b) << 5u) + (ulong)rq_off];
+        const float d0 = nx_f16_to_f32_fast(W_sc[((tile_b_off + (ulong)b) << 3u) + (ulong)r_in]);
         const uint ix0 = (b << 3u) + q;
         const float4 xl0 = X4[ix0], xh0 = X4[ix0 + 4u];
-        {
-            const uint q0 = W_qs[((t0_b + (ulong)b) << 5u) + (ulong)rq_off];
-            const float d0 = nx_f16_to_f32_fast(W_sc[((t0_b + (ulong)b) << 3u) + (ulong)r_in]);
-            acca0 = mad(d0, nx_dot4(nx_q4_lo4(q0), xl0) + nx_dot4(nx_q4_hi4(q0), xh0), acca0);
-        }
-        if (t1_ok) {
-            const uint q0 = W_qs[((t1_b + (ulong)b) << 5u) + (ulong)rq_off];
-            const float d0 = nx_f16_to_f32_fast(W_sc[((t1_b + (ulong)b) << 3u) + (ulong)r_in]);
-            acca1 = mad(d0, nx_dot4(nx_q4_lo4(q0), xl0) + nx_dot4(nx_q4_hi4(q0), xh0), acca1);
-        }
+        acca = mad(d0, nx_dot4(nx_q4_lo4(q0), xl0) + nx_dot4(nx_q4_hi4(q0), xh0), acca);
     }
 
-    const uint rk = wf * 8u + hi_b * 4u + q;
-    red0[r_in][rk] = acca0 + accb0;
-    if (t1_ok) red1[r_in][rk] = acca1 + accb1;
+    red[r_in][wf * 8u + hi_b * 4u + q] = acca + accb;
     barrier(CLK_LOCAL_MEM_FENCE);
     const uint ro = tid >> 5u;
     const uint k  = tid & 31u;
     if (k < 8u) {
-        red0[ro][k] = red0[ro][k] + red0[ro][k + 8u] + red0[ro][k + 16u] + red0[ro][k + 24u];
-        if (t1_ok) red1[ro][k] = red1[ro][k] + red1[ro][k + 8u] + red1[ro][k + 16u] + red1[ro][k + 24u];
+        red[ro][k] = red[ro][k] + red[ro][k + 8u] + red[ro][k + 16u] + red[ro][k + 24u];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (k == 0u) {
-        const uint row0 = (tile0 << 3u) + ro;
-        if (row0 < N) {
-            float v = red0[ro][0] + red0[ro][1] + red0[ro][2] + red0[ro][3]
-                    + red0[ro][4] + red0[ro][5] + red0[ro][6] + red0[ro][7];
-            if (has_bias) v += bias[row0];
-            if (add_to_y) Y[row0] += v; else Y[row0] = v;
-        }
-        if (t1_ok) {
-            const uint row1 = (tile1 << 3u) + ro;
-            if (row1 < N) {
-                float v = red1[ro][0] + red1[ro][1] + red1[ro][2] + red1[ro][3]
-                        + red1[ro][4] + red1[ro][5] + red1[ro][6] + red1[ro][7];
-                if (has_bias) v += bias[row1];
-                if (add_to_y) Y[row1] += v; else Y[row1] = v;
-            }
+        const uint row = (tile << 3u) + ro;
+        if (row < N) {
+            float v = red[ro][0] + red[ro][1] + red[ro][2] + red[ro][3]
+                    + red[ro][4] + red[ro][5] + red[ro][6] + red[ro][7];
+            if (has_bias) v += bias[row];
+            if (add_to_y) Y[row] += v; else Y[row] = v;
         }
     }
 }
@@ -2154,8 +2119,8 @@ __kernel void nx_q4_0_gemv_smallm_wave64(
 // Kernel Part 9 (v29.0): 8-Row Tile-Interleaved SoA Wave64 Q8_0 (qtype=8) GEMV (M=1) & Small-M (M=2..15).
 //   - Layout: d_qs [rows_pad/8, nb, 2, 8, 4] uint (half=0 k=0..15, half=1 k=16..31), d_scales [rows_pad/8, nb, 8] ushort.
 static const char* kNexusOpenClKernelsPart9 = R"CL(
-// Q8_0 8-Row Tile Wave64 GEMV (M=1): local={64,4}, dual-tile (16 rows)/WG sharing X4 loads (2x reuse),
-// 256B coalesced, bank-conflict-free red0/red1[8][33], 2-barrier reduction.
+// Q8_0 8-Row Tile Wave64 GEMV (M=1): local={64,4}, 1 tile (8 rows)/WG (256 WGs on N=2048, 512 WGs on N=4096),
+// 256B coalesced, bank-conflict-free padded red[8][33], 2-barrier reduction.
 __kernel void nx_q8_0_gemv_m1_wave64(
     __global const uint*   restrict W_qs,
     __global const ushort* restrict W_sc,
@@ -2167,92 +2132,54 @@ __kernel void nx_q8_0_gemv_m1_wave64(
     const int has_bias,
     const int add_to_y)
 {
-    const uint lane    = get_local_id(0);
-    const uint wf      = get_local_id(1);
-    const uint tid     = wf * 64u + lane;
-    const uint tile0   = get_group_id(0) * 2u;
-    const uint tile1   = tile0 + 1u;
-    const uint n_tiles = (N + 7u) >> 3u;
-    const int  t1_ok   = (tile1 < n_tiles);
-    const uint nb      = K >> 5u;
-    const uint h       = lane >> 5u;           // 0..1
-    const uint r_in    = (lane >> 2u) & 7u;    // 0..7
-    const uint q       = lane & 3u;            // 0..3
-    const uint rq_off  = (r_in << 2u) + q;
-    const ulong t0_b   = (ulong)tile0 * (ulong)nb;
-    const ulong t1_b   = (ulong)tile1 * (ulong)nb;
+    const uint lane       = get_local_id(0);
+    const uint wf         = get_local_id(1);
+    const uint tid        = wf * 64u + lane;
+    const uint tile       = get_group_id(0);
+    const uint nb         = K >> 5u;
+    const uint h          = lane >> 5u;           // 0..1
+    const uint r_in       = (lane >> 2u) & 7u;    // 0..7
+    const uint q          = lane & 3u;            // 0..3
+    const uint rq_off     = (r_in << 2u) + q;
+    const ulong tile_b_off = (ulong)tile * (ulong)nb;
 
-    __local float red0[8][33];
-    __local float red1[8][33];
+    __local float red[8][33];
 
     uint b = wf;
-    float acca0 = 0.0f, accb0 = 0.0f;
-    float acca1 = 0.0f, accb1 = 0.0f;
+    float acca = 0.0f, accb = 0.0f;
     for (; b + 4u < nb; b += 8u) {
-        const uint b1 = b + 4u;
-        const uint i0 = (b  << 3u) + (h << 2u) + q;
-        const uint i1 = (b1 << 3u) + (h << 2u) + q;
-        const float4 x0 = X4[i0];
-        const float4 x1 = X4[i1];
-        {
-            const uint q0 = W_qs[((((t0_b + (ulong)b ) << 1u) | (ulong)h) << 5u) + (ulong)rq_off];
-            const uint q1 = W_qs[((((t0_b + (ulong)b1) << 1u) | (ulong)h) << 5u) + (ulong)rq_off];
-            const float d0 = nx_f16_to_f32_fast(W_sc[((t0_b + (ulong)b ) << 3u) + (ulong)r_in]);
-            const float d1 = nx_f16_to_f32_fast(W_sc[((t0_b + (ulong)b1) << 3u) + (ulong)r_in]);
-            acca0 = mad(d0, nx_dot4(nx_q8_u4(q0), x0), acca0);
-            accb0 = mad(d1, nx_dot4(nx_q8_u4(q1), x1), accb0);
-        }
-        if (t1_ok) {
-            const uint q0 = W_qs[((((t1_b + (ulong)b ) << 1u) | (ulong)h) << 5u) + (ulong)rq_off];
-            const uint q1 = W_qs[((((t1_b + (ulong)b1) << 1u) | (ulong)h) << 5u) + (ulong)rq_off];
-            const float d0 = nx_f16_to_f32_fast(W_sc[((t1_b + (ulong)b ) << 3u) + (ulong)r_in]);
-            const float d1 = nx_f16_to_f32_fast(W_sc[((t1_b + (ulong)b1) << 3u) + (ulong)r_in]);
-            acca1 = mad(d0, nx_dot4(nx_q8_u4(q0), x0), acca1);
-            accb1 = mad(d1, nx_dot4(nx_q8_u4(q1), x1), accb1);
-        }
+        const uint b1  = b + 4u;
+        const uint q0  = W_qs[((((tile_b_off + (ulong)b ) << 1u) | (ulong)h) << 5u) + (ulong)rq_off];
+        const uint q1  = W_qs[((((tile_b_off + (ulong)b1) << 1u) | (ulong)h) << 5u) + (ulong)rq_off];
+        const float d0 = nx_f16_to_f32_fast(W_sc[((tile_b_off + (ulong)b ) << 3u) + (ulong)r_in]);
+        const float d1 = nx_f16_to_f32_fast(W_sc[((tile_b_off + (ulong)b1) << 3u) + (ulong)r_in]);
+        const uint i0  = (b  << 3u) + (h << 2u) + q;
+        const uint i1  = (b1 << 3u) + (h << 2u) + q;
+        acca = mad(d0, nx_dot4(nx_q8_u4(q0), X4[i0]), acca);
+        accb = mad(d1, nx_dot4(nx_q8_u4(q1), X4[i1]), accb);
     }
     for (; b < nb; b += 4u) {
-        const uint i0 = (b << 3u) + (h << 2u) + q;
-        const float4 x0 = X4[i0];
-        {
-            const uint q0 = W_qs[((((t0_b + (ulong)b) << 1u) | (ulong)h) << 5u) + (ulong)rq_off];
-            const float d0 = nx_f16_to_f32_fast(W_sc[((t0_b + (ulong)b) << 3u) + (ulong)r_in]);
-            acca0 = mad(d0, nx_dot4(nx_q8_u4(q0), x0), acca0);
-        }
-        if (t1_ok) {
-            const uint q0 = W_qs[((((t1_b + (ulong)b) << 1u) | (ulong)h) << 5u) + (ulong)rq_off];
-            const float d0 = nx_f16_to_f32_fast(W_sc[((t1_b + (ulong)b) << 3u) + (ulong)r_in]);
-            acca1 = mad(d0, nx_dot4(nx_q8_u4(q0), x0), acca1);
-        }
+        const uint q0  = W_qs[((((tile_b_off + (ulong)b) << 1u) | (ulong)h) << 5u) + (ulong)rq_off];
+        const float d0 = nx_f16_to_f32_fast(W_sc[((tile_b_off + (ulong)b) << 3u) + (ulong)r_in]);
+        const uint i0  = (b << 3u) + (h << 2u) + q;
+        acca = mad(d0, nx_dot4(nx_q8_u4(q0), X4[i0]), acca);
     }
 
-    const uint rk = wf * 8u + h * 4u + q;
-    red0[r_in][rk] = acca0 + accb0;
-    if (t1_ok) red1[r_in][rk] = acca1 + accb1;
+    red[r_in][wf * 8u + h * 4u + q] = acca + accb;
     barrier(CLK_LOCAL_MEM_FENCE);
     const uint ro = tid >> 5u;
     const uint k  = tid & 31u;
     if (k < 8u) {
-        red0[ro][k] = red0[ro][k] + red0[ro][k + 8u] + red0[ro][k + 16u] + red0[ro][k + 24u];
-        if (t1_ok) red1[ro][k] = red1[ro][k] + red1[ro][k + 8u] + red1[ro][k + 16u] + red1[ro][k + 24u];
+        red[ro][k] = red[ro][k] + red[ro][k + 8u] + red[ro][k + 16u] + red[ro][k + 24u];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (k == 0u) {
-        const uint row0 = (tile0 << 3u) + ro;
-        if (row0 < N) {
-            float v = red0[ro][0] + red0[ro][1] + red0[ro][2] + red0[ro][3]
-                    + red0[ro][4] + red0[ro][5] + red0[ro][6] + red0[ro][7];
-            if (has_bias) v += bias[row0];
-            if (add_to_y) Y[row0] += v; else Y[row0] = v;
-        }
-        if (t1_ok) {
-            const uint row1 = (tile1 << 3u) + ro;
-            if (row1 < N) {
-                float v = red1[ro][0] + red1[ro][1] + red1[ro][2] + red1[ro][3]
-                        + red1[ro][4] + red1[ro][5] + red1[ro][6] + red1[ro][7];
-                if (has_bias) v += bias[row1];
-                if (add_to_y) Y[row1] += v; else Y[row1] = v;
-            }
+        const uint row = (tile << 3u) + ro;
+        if (row < N) {
+            float v = red[ro][0] + red[ro][1] + red[ro][2] + red[ro][3]
+                    + red[ro][4] + red[ro][5] + red[ro][6] + red[ro][7];
+            if (has_bias) v += bias[row];
+            if (add_to_y) Y[row] += v; else Y[row] = v;
         }
     }
 }
@@ -4390,8 +4317,7 @@ struct NexusOpenClGpu::Impl {
             st |= api.clSetKernelArg(k, ai++, sizeof(int), &add_to_y);
             const size_t local[2] = {64u, 4u};
             const size_t n_tiles = (static_cast<size_t>(N) + 7u) / 8u;
-            const size_t n_groups = (n_tiles + 1u) / 2u;
-            const size_t global[2] = {n_groups * 64u, 4u};
+            const size_t global[2] = {n_tiles * 64u, 4u};
             st |= api.clEnqueueNDRangeKernel(queue, k, 2u, nullptr, global, local, 0u, nullptr, nullptr);
         } else if (M < 16u) {
             cl_kernel k = (qt.qtype == 2) ? k_q4_0_gemv_smallm : k_q8_0_gemv_smallm;
@@ -4487,36 +4413,14 @@ struct NexusOpenClGpu::Impl {
 
     bool dma_download(cl_mem src_dev, void* dst_host, size_t bytes) {
         if (bytes < 262144u) {
-            cl_event ev = nullptr;
-            if (api.clEnqueueReadBuffer(queue, src_dev, CL_FALSE, 0u, bytes, dst_host, 0u, nullptr, &ev) != CL_SUCCESS) {
-                release_ev(ev);
-                return false;
-            }
-            api.clFlush(queue);
-            const cl_int wst = ev ? api.clWaitForEvents(1u, &ev) : api.clFinish(queue);
-            release_ev(ev);
-            return wst == CL_SUCCESS;
+            return api.clEnqueueReadBuffer(queue, src_dev, CL_TRUE, 0u, bytes, dst_host, 0u, nullptr, nullptr) == CL_SUCCESS;
         }
         if (!ensure_pinned_mapped(pin_y, pin_y_cap, pin_y_mapped, bytes, CL_MAP_READ | CL_MAP_WRITE)) {
-            cl_event ev = nullptr;
-            if (api.clEnqueueReadBuffer(queue, src_dev, CL_FALSE, 0u, bytes, dst_host, 0u, nullptr, &ev) != CL_SUCCESS) {
-                release_ev(ev);
-                return false;
-            }
-            api.clFlush(queue);
-            const cl_int wst = ev ? api.clWaitForEvents(1u, &ev) : api.clFinish(queue);
-            release_ev(ev);
-            return wst == CL_SUCCESS;
+            return api.clEnqueueReadBuffer(queue, src_dev, CL_TRUE, 0u, bytes, dst_host, 0u, nullptr, nullptr) == CL_SUCCESS;
         }
-        cl_event ev = nullptr;
-        if (api.clEnqueueReadBuffer(queue, src_dev, CL_FALSE, 0u, bytes, pin_y_mapped, 0u, nullptr, &ev) != CL_SUCCESS) {
-            release_ev(ev);
+        if (api.clEnqueueReadBuffer(queue, src_dev, CL_TRUE, 0u, bytes, pin_y_mapped, 0u, nullptr, nullptr) != CL_SUCCESS) {
             return false;
         }
-        api.clFlush(queue);
-        const cl_int wst = ev ? api.clWaitForEvents(1u, &ev) : api.clFinish(queue);
-        release_ev(ev);
-        if (wst != CL_SUCCESS) return false;
         std::memcpy(dst_host, pin_y_mapped, bytes);
         return true;
     }

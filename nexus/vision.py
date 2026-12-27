@@ -222,17 +222,17 @@ def tome_bipartite_merge(
 
     half = nw // 2
     dm = work_met.shape[-1]
+    met_in = work_met if work_met.dtype == torch.float32 else work_met.float()
+    met_norm = F.normalize(met_in, dim=-1, eps=1e-6)
     if (nw & 1) == 0:
-        even_m, odd_m = work_met.reshape(b, half, 2, dm).unbind(dim=2)
+        src_m, dst_m = met_norm.reshape(b, half, 2, dm).unbind(dim=2)
         even_t, odd_t = work_tok.reshape(b, half, 2, d).unbind(dim=2)
     else:
-        even_main, odd_m = work_met[:, :-1, :].reshape(b, half, 2, dm).unbind(dim=2)
-        even_m = torch.cat((even_main, work_met[:, -1:, :]), dim=1)
+        src_main, dst_m = met_norm[:, :-1, :].reshape(b, half, 2, dm).unbind(dim=2)
+        src_m = torch.cat((src_main, met_norm[:, -1:, :]), dim=1)
         even_t_main, odd_t = work_tok[:, :-1, :].reshape(b, half, 2, d).unbind(dim=2)
         even_t = torch.cat((even_t_main, work_tok[:, -1:, :]), dim=1)
 
-    src_m = F.normalize(even_m.float(), dim=-1, eps=1e-6)
-    dst_m = F.normalize(odd_m.float(), dim=-1, eps=1e-6)
     src_len = src_m.shape[1]
     dst_len = dst_m.shape[1]
     keep_len = src_len - r_actual
@@ -242,50 +242,68 @@ def tome_bipartite_merge(
     if b == 1:
         scores = torch.mm(src_m[0], dst_m[0].t())
         node_max, node_idx = scores.max(dim=-1)
-        _, merge_i = torch.topk(node_max, k=r_actual, largest=True, sorted=False)
-        keep_mask = torch.ones((src_len,), dtype=torch.bool, device=tokens.device)
-        keep_mask.scatter_(0, merge_i, False)
-        src_keep = even_t[0, keep_mask]
-        src_merge = even_t[0].index_select(dim=0, index=merge_i)
+        if keep_len == 0:
+            merge_i = torch.arange(src_len, dtype=torch.long, device=tokens.device)
+            keep_i = merge_i[:0]
+        else:
+            order = torch.argsort(node_max, descending=True)
+            merge_i = order[:r_actual]
+            keep_i, _ = torch.sort(order[r_actual:])
+        e0 = even_t[0]
+        o0 = odd_t[0]
+        src_merge = e0.index_select(dim=0, index=merge_i)
         dst_targets = node_idx.index_select(dim=0, index=merge_i)
+        tok_is_acc = tokens.dtype == acc_dtype
 
         if not use_sizes:
-            dst_sum = odd_t[0].to(acc_dtype, copy=True)
-            dst_sum.index_add_(0, dst_targets, src_merge.to(acc_dtype))
-            dst_cnt = torch.bincount(dst_targets, minlength=dst_len).to(acc_dtype).add_(1.0)
-            dst_sum.div_(dst_cnt.unsqueeze(-1))
-
             out_tok = tokens.new_empty((1, out_len, d))
             if cls_tok is not None:
                 out_tok[0, :1].copy_(cls_tok[0])
-            out_tok[0, cls_len : cls_len + keep_len].copy_(src_keep)
-            out_tok[0, cls_len + keep_len :].copy_(dst_sum.to(tokens.dtype))
+            if keep_len > 0:
+                torch.index_select(e0, 0, keep_i, out=out_tok[0, cls_len : cls_len + keep_len])
+            dst_cnt = torch.bincount(dst_targets, minlength=dst_len).to(acc_dtype).add_(1.0)
+            dst_view = out_tok[0, cls_len + keep_len :]
+            if tok_is_acc:
+                dst_view.copy_(o0)
+                dst_view.index_add_(0, dst_targets, src_merge)
+                dst_view.div_(dst_cnt.unsqueeze(-1))
+            else:
+                dst_sum = o0.to(acc_dtype, copy=True)
+                dst_sum.index_add_(0, dst_targets, src_merge.to(acc_dtype))
+                dst_sum.div_(dst_cnt.unsqueeze(-1))
+                dst_view.copy_(dst_sum.to(tokens.dtype))
             return out_tok, r_actual
 
         assert work_sz is not None
         src_sz_1 = work_sz[0, ::2, :]
         dst_sz_1 = work_sz[0, 1::2, :]
-        src_keep_sz = src_sz_1[keep_mask]
         src_merge_sz = src_sz_1.index_select(dim=0, index=merge_i)
-        dst_sum = odd_t[0].to(acc_dtype) * dst_sz_1
-        dst_sum.index_add_(0, dst_targets, src_merge.to(acc_dtype) * src_merge_sz)
-        if size_weights is None:
-            dst_cnt_1 = torch.bincount(dst_targets, minlength=dst_len).to(acc_dtype).add_(1.0).unsqueeze(-1)
-        else:
-            dst_cnt_1 = dst_sz_1.clone()
-            dst_cnt_1.index_add_(0, dst_targets, src_merge_sz)
-            dst_cnt_1.clamp_min_(1e-6)
-        dst_sum.div_(dst_cnt_1)
 
         out_tok = tokens.new_empty((1, out_len, d))
         out_sz = work_sz.new_empty((1, out_len, 1))
         if cls_tok is not None and cls_size is not None:
             out_tok[0, :1].copy_(cls_tok[0])
             out_sz[0, :1].copy_(cls_size[0])
-        out_tok[0, cls_len : cls_len + keep_len].copy_(src_keep)
-        out_tok[0, cls_len + keep_len :].copy_(dst_sum.to(tokens.dtype))
-        out_sz[0, cls_len : cls_len + keep_len].copy_(src_keep_sz)
-        out_sz[0, cls_len + keep_len :].copy_(dst_cnt_1)
+        if keep_len > 0:
+            torch.index_select(e0, 0, keep_i, out=out_tok[0, cls_len : cls_len + keep_len])
+            torch.index_select(src_sz_1, 0, keep_i, out=out_sz[0, cls_len : cls_len + keep_len])
+        dst_sz_out = out_sz[0, cls_len + keep_len :]
+        if size_weights is None:
+            dst_sz_out.copy_(torch.bincount(dst_targets, minlength=dst_len).to(acc_dtype).add_(1.0).unsqueeze(-1))
+        else:
+            dst_sz_out.copy_(dst_sz_1)
+            dst_sz_out.index_add_(0, dst_targets, src_merge_sz)
+            dst_sz_out.clamp_min_(1e-6)
+        dst_view = out_tok[0, cls_len + keep_len :]
+        if tok_is_acc:
+            torch.mul(o0, dst_sz_1, out=dst_view)
+            dst_view.index_add_(0, dst_targets, src_merge * src_merge_sz)
+            dst_view.div_(dst_sz_out)
+        else:
+            dst_sum = o0.to(acc_dtype) * dst_sz_1
+            dst_sum.index_add_(0, dst_targets, src_merge.to(acc_dtype) * src_merge_sz)
+            dst_sum.div_(dst_sz_out)
+            dst_view.copy_(dst_sum.to(tokens.dtype))
         if return_sizes:
             return out_tok, r_actual, out_sz
         return out_tok, r_actual
@@ -374,11 +392,13 @@ def fastv_prune_tokens(
         return tokens, idx
 
     if attn_weights.ndim == 2:
-        scores = attn_weights.float()
+        scores = attn_weights if attn_weights.dtype == torch.float32 else attn_weights.float()
     elif attn_weights.ndim == 3:
-        scores = attn_weights.float().mean(dim=1)
+        aw = attn_weights if attn_weights.dtype == torch.float32 else attn_weights.float()
+        scores = aw.mean(dim=1)
     elif attn_weights.ndim == 4:
-        scores = attn_weights.float().mean(dim=(1, 2))
+        aw = attn_weights if attn_weights.dtype == torch.float32 else attn_weights.float()
+        scores = aw.mean(dim=(1, 2))
     else:
         raise ValueError(f"Unsupported attn_weights shape: {tuple(attn_weights.shape)}")
 
@@ -390,13 +410,11 @@ def fastv_prune_tokens(
         tail_idx = rel_top.add_(p)
         if p > 0:
             kept_idx = torch.empty((1, p + k_tail), dtype=torch.long, device=tokens.device)
-            kept_idx[0, :p] = torch.arange(p, device=tokens.device)
-            kept_idx[0, p:] = tail_idx
+            torch.arange(p, dtype=torch.long, device=tokens.device, out=kept_idx[0, :p])
+            kept_idx[0, p:].copy_(tail_idx)
         else:
             kept_idx = tail_idx.unsqueeze(0)
-        out = tokens.new_empty((1, p + k_tail, d))
-        out[0].copy_(tokens[0].index_select(dim=0, index=kept_idx[0]))
-        return out, kept_idx
+        return tokens.index_select(dim=1, index=kept_idx[0]), kept_idx
 
     tail_scores = scores[:, p:]
     _, rel_top = torch.topk(tail_scores, k=k_tail, dim=-1, largest=True, sorted=False)
@@ -435,22 +453,33 @@ def temporal_dedup_frames(
             {"orig_tokens": 0, "packed_tokens": 0, "compression_x": 1.0},
         )
 
-    normed = F.normalize(frames_tokens.float(), dim=-1, eps=1e-6)
-    keep_mask = torch.zeros((t_len, n_patches), dtype=torch.bool, device=frames_tokens.device)
     step = keyframe_interval if keyframe_interval > 0 else t_len
-    thresh = float(cos_thresh)
-    kf_count = 0
-    for kf in range(0, t_len, step):
-        end = min(t_len, kf + step)
-        keep_mask[kf] = True
-        kf_count += 1
-        if kf + 1 < end:
-            cos_sim = (normed[kf + 1 : end] * normed[kf : kf + 1]).sum(dim=-1)
-            keep_mask[kf + 1 : end] = cos_sim < thresh
+    if t_len == 1 or step == 1:
+        packed_tokens = frames_tokens.reshape(-1, d_dim).clone()
+        row_counts = [n_patches] * t_len
+        nz_cols: torch.Tensor | None = None
+        kf_count = t_len
+    else:
+        ft_f32 = frames_tokens if frames_tokens.dtype == torch.float32 else frames_tokens.float()
+        normed = F.normalize(ft_f32, dim=-1, eps=1e-6)
+        keep_mask = torch.zeros((t_len, n_patches), dtype=torch.bool, device=frames_tokens.device)
+        thresh = float(cos_thresh)
+        kf_count = 0
+        for kf in range(0, t_len, step):
+            end = min(t_len, kf + step)
+            keep_mask[kf] = True
+            kf_count += 1
+            if kf + 1 < end:
+                cos_sim = torch.bmm(
+                    normed[kf + 1 : end].transpose(0, 1),
+                    normed[kf].unsqueeze(-1),
+                ).squeeze(-1).t()
+                keep_mask[kf + 1 : end] = cos_sim < thresh
 
-    packed_tokens = frames_tokens[keep_mask]
-    row_counts = keep_mask.sum(dim=1).tolist()
-    nz_cols = torch.nonzero(keep_mask, as_tuple=False)[:, 1]
+        row_counts = keep_mask.sum(dim=1).tolist()
+        flat_idx = keep_mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+        packed_tokens = frames_tokens.reshape(-1, d_dim).index_select(0, flat_idx)
+        nz_cols = flat_idx.remainder(n_patches) if n_patches > 0 else flat_idx
     frame_meta: list[dict[str, Any]] = []
     ref_idx = 0
     cursor = 0

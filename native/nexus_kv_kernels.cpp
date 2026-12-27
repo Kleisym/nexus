@@ -318,6 +318,174 @@ inline void accum_bf16_permuted_avx2(float* o_perm, float w, const uint16_t* v_b
     }
     for (; i < dim; ++i) o_perm[i] += w * bf16_to_f32(v_bf16[i]);
 }
+
+// 4-token zero-shift BF16 K-dot: loads q_perm ONCE across 4 K vectors (0 spills: 8 acc + q0,q1,zero,raw = 12 YMMs).
+inline void dot_bf16_4tok_permuted_avx2(
+    const float* q_perm,
+    const uint16_t* k0,
+    uint32_t stride,
+    uint32_t dim,
+    float out[4]
+) noexcept {
+    const __m256i zero = _mm256_setzero_si256();
+    __m256 a0 = _mm256_setzero_ps(), b0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+    const uint16_t* kp0 = k0;
+    const uint16_t* kp1 = k0 + static_cast<size_t>(stride);
+    const uint16_t* kp2 = kp1 + static_cast<size_t>(stride);
+    const uint16_t* kp3 = kp2 + static_cast<size_t>(stride);
+    uint32_t i = 0u;
+    for (; i + 16u <= dim; i += 16u) {
+        const __m256 q0 = _mm256_loadu_ps(q_perm + i + 0u);
+        const __m256 q1 = _mm256_loadu_ps(q_perm + i + 8u);
+        const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kp0 + i));
+        a0 = _mm256_fmadd_ps(q0, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r0)), a0);
+        b0 = _mm256_fmadd_ps(q1, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r0)), b0);
+        const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kp1 + i));
+        a1 = _mm256_fmadd_ps(q0, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r1)), a1);
+        b1 = _mm256_fmadd_ps(q1, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r1)), b1);
+        const __m256i r2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kp2 + i));
+        a2 = _mm256_fmadd_ps(q0, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r2)), a2);
+        b2 = _mm256_fmadd_ps(q1, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r2)), b2);
+        const __m256i r3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kp3 + i));
+        a3 = _mm256_fmadd_ps(q0, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r3)), a3);
+        b3 = _mm256_fmadd_ps(q1, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r3)), b3);
+    }
+    out[0] = hsum256_ps(_mm256_add_ps(a0, b0));
+    out[1] = hsum256_ps(_mm256_add_ps(a1, b1));
+    out[2] = hsum256_ps(_mm256_add_ps(a2, b2));
+    out[3] = hsum256_ps(_mm256_add_ps(a3, b3));
+    for (; i < dim; ++i) {
+        const float qv = q_perm[i];
+        out[0] += qv * bf16_to_f32(kp0[i]);
+        out[1] += qv * bf16_to_f32(kp1[i]);
+        out[2] += qv * bf16_to_f32(kp2[i]);
+        out[3] += qv * bf16_to_f32(kp3[i]);
+    }
+}
+
+// Loop-interchanged BF16 V accumulate: holds o_perm[i..i+15] in 2 YMMs across up to 32 tokens per pass.
+inline void accum_bf16_tile_permuted_avx2(
+    float* o_perm,
+    const float* weights,
+    const uint16_t* v_tile,
+    uint32_t tlen,
+    uint32_t dim
+) noexcept {
+    const __m256i zero = _mm256_setzero_si256();
+    for (uint32_t t_base = 0u; t_base < tlen; t_base += 32u) {
+        const uint32_t t_end = std::min<uint32_t>(tlen, t_base + 32u);
+        uint32_t i = 0u;
+        for (; i + 16u <= dim; i += 16u) {
+            __m256 o0 = _mm256_loadu_ps(o_perm + i + 0u);
+            __m256 o1 = _mm256_loadu_ps(o_perm + i + 8u);
+            const uint16_t* vp = v_tile + static_cast<size_t>(t_base) * dim + i;
+            for (uint32_t t = t_base; t < t_end; ++t, vp += dim) {
+                const __m256 vw = _mm256_set1_ps(weights[t]);
+                const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp));
+                o0 = _mm256_fmadd_ps(vw, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, raw)), o0);
+                o1 = _mm256_fmadd_ps(vw, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, raw)), o1);
+            }
+            _mm256_storeu_ps(o_perm + i + 0u, o0);
+            _mm256_storeu_ps(o_perm + i + 8u, o1);
+        }
+        for (; i < dim; ++i) {
+            float acc = o_perm[i];
+            const uint16_t* vp = v_tile + static_cast<size_t>(t_base) * dim + i;
+            for (uint32_t t = t_base; t < t_end; ++t, vp += dim) acc += weights[t] * bf16_to_f32(*vp);
+            o_perm[i] = acc;
+        }
+    }
+}
+
+// 4-token FP32 K-dot: loads q ONCE across 4 K vectors.
+inline void dot_f32_4tok_avx2(
+    const float* q,
+    const float* k0,
+    uint32_t stride,
+    uint32_t dim,
+    float out[4]
+) noexcept {
+    __m256 a0 = _mm256_setzero_ps(), b0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+    const float* kp0 = k0;
+    const float* kp1 = k0 + static_cast<size_t>(stride);
+    const float* kp2 = kp1 + static_cast<size_t>(stride);
+    const float* kp3 = kp2 + static_cast<size_t>(stride);
+    uint32_t i = 0u;
+    for (; i + 16u <= dim; i += 16u) {
+        const __m256 q0 = _mm256_loadu_ps(q + i + 0u);
+        const __m256 q1 = _mm256_loadu_ps(q + i + 8u);
+        a0 = _mm256_fmadd_ps(q0, _mm256_loadu_ps(kp0 + i + 0u), a0);
+        b0 = _mm256_fmadd_ps(q1, _mm256_loadu_ps(kp0 + i + 8u), b0);
+        a1 = _mm256_fmadd_ps(q0, _mm256_loadu_ps(kp1 + i + 0u), a1);
+        b1 = _mm256_fmadd_ps(q1, _mm256_loadu_ps(kp1 + i + 8u), b1);
+        a2 = _mm256_fmadd_ps(q0, _mm256_loadu_ps(kp2 + i + 0u), a2);
+        b2 = _mm256_fmadd_ps(q1, _mm256_loadu_ps(kp2 + i + 8u), b2);
+        a3 = _mm256_fmadd_ps(q0, _mm256_loadu_ps(kp3 + i + 0u), a3);
+        b3 = _mm256_fmadd_ps(q1, _mm256_loadu_ps(kp3 + i + 8u), b3);
+    }
+    for (; i + 8u <= dim; i += 8u) {
+        const __m256 q0 = _mm256_loadu_ps(q + i);
+        a0 = _mm256_fmadd_ps(q0, _mm256_loadu_ps(kp0 + i), a0);
+        a1 = _mm256_fmadd_ps(q0, _mm256_loadu_ps(kp1 + i), a1);
+        a2 = _mm256_fmadd_ps(q0, _mm256_loadu_ps(kp2 + i), a2);
+        a3 = _mm256_fmadd_ps(q0, _mm256_loadu_ps(kp3 + i), a3);
+    }
+    out[0] = hsum256_ps(_mm256_add_ps(a0, b0));
+    out[1] = hsum256_ps(_mm256_add_ps(a1, b1));
+    out[2] = hsum256_ps(_mm256_add_ps(a2, b2));
+    out[3] = hsum256_ps(_mm256_add_ps(a3, b3));
+    for (; i < dim; ++i) {
+        const float qv = q[i];
+        out[0] += qv * kp0[i]; out[1] += qv * kp1[i];
+        out[2] += qv * kp2[i]; out[3] += qv * kp3[i];
+    }
+}
+
+// Loop-interchanged FP32 V accumulate: holds o_acc[i..i+15] in 2 YMMs across up to 32 tokens per pass.
+inline void accum_f32_tile_avx2(
+    float* o_acc,
+    const float* weights,
+    const float* v_tile,
+    uint32_t tlen,
+    uint32_t dim
+) noexcept {
+    for (uint32_t t_base = 0u; t_base < tlen; t_base += 32u) {
+        const uint32_t t_end = std::min<uint32_t>(tlen, t_base + 32u);
+        uint32_t i = 0u;
+        for (; i + 16u <= dim; i += 16u) {
+            __m256 o0 = _mm256_loadu_ps(o_acc + i + 0u);
+            __m256 o1 = _mm256_loadu_ps(o_acc + i + 8u);
+            const float* vp = v_tile + static_cast<size_t>(t_base) * dim + i;
+            for (uint32_t t = t_base; t < t_end; ++t, vp += dim) {
+                const __m256 vw = _mm256_set1_ps(weights[t]);
+                o0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 0u), o0);
+                o1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 8u), o1);
+            }
+            _mm256_storeu_ps(o_acc + i + 0u, o0);
+            _mm256_storeu_ps(o_acc + i + 8u, o1);
+        }
+        for (; i + 8u <= dim; i += 8u) {
+            __m256 o0 = _mm256_loadu_ps(o_acc + i);
+            const float* vp = v_tile + static_cast<size_t>(t_base) * dim + i;
+            for (uint32_t t = t_base; t < t_end; ++t, vp += dim) {
+                o0 = _mm256_fmadd_ps(_mm256_set1_ps(weights[t]), _mm256_loadu_ps(vp), o0);
+            }
+            _mm256_storeu_ps(o_acc + i, o0);
+        }
+        for (; i < dim; ++i) {
+            float acc = o_acc[i];
+            const float* vp = v_tile + static_cast<size_t>(t_base) * dim + i;
+            for (uint32_t t = t_base; t < t_end; ++t, vp += dim) acc += weights[t] * (*vp);
+            o_acc[i] = acc;
+        }
+    }
+}
 #endif
 
 #if defined(NEXUS_KV_NEON)
@@ -1622,7 +1790,19 @@ int32_t paged_attn_f32_single(
             for (uint32_t t0 = 0u; t0 < plen; t0 += kFlashTileTok) {
                 const uint32_t tlen = std::min<uint32_t>(kFlashTileTok, plen - t0);
                 float m_tile = -1e30f;
-                for (uint32_t t = 0u; t < tlen; ++t) {
+                uint32_t t = 0u;
+#if defined(NEXUS_KV_AVX2)
+                for (; t + 4u <= tlen; t += 4u) {
+                    float d4[4];
+                    dot_f32_4tok_avx2(q_f32, kp + static_cast<size_t>(t0 + t) * head_dim, head_dim, head_dim, d4);
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        const float sc = d4[k] * inv_sqrt_d;
+                        scores[t + k] = sc;
+                        if (sc > m_tile) m_tile = sc;
+                    }
+                }
+#endif
+                for (; t < tlen; ++t) {
                     const float sc = dot_f32(q_f32, kp + static_cast<size_t>(t0 + t) * head_dim, head_dim) * inv_sqrt_d;
                     scores[t] = sc;
                     if (sc > m_tile) m_tile = sc;
@@ -1635,9 +1815,13 @@ int32_t paged_attn_f32_single(
                     m_t = m_new;
                 }
                 l_t += static_cast<double>(compute_tile_exp_sum(scores, weights, tlen, m_t));
-                for (uint32_t t = 0u; t < tlen; ++t) {
-                    online_accum_f32(o_t, weights[t], vp + static_cast<size_t>(t0 + t) * head_dim, head_dim);
+#if defined(NEXUS_KV_AVX2)
+                accum_f32_tile_avx2(o_t, weights, vp + static_cast<size_t>(t0) * head_dim, tlen, head_dim);
+#else
+                for (uint32_t tt = 0u; tt < tlen; ++tt) {
+                    online_accum_f32(o_t, weights[tt], vp + static_cast<size_t>(t0 + tt) * head_dim, head_dim);
                 }
+#endif
             }
         });
     return 0;
@@ -1721,7 +1905,19 @@ int32_t paged_attn_bf16_single(
             for (uint32_t t0 = 0u; t0 < plen; t0 += kFlashTileTok) {
                 const uint32_t tlen = std::min<uint32_t>(kFlashTileTok, plen - t0);
                 float m_tile = -1e30f;
-                for (uint32_t t = 0u; t < tlen; ++t) {
+                uint32_t t = 0u;
+#if defined(NEXUS_KV_AVX2)
+                for (; t + 4u <= tlen; t += 4u) {
+                    float d4[4];
+                    dot_bf16_4tok_permuted_avx2(q_eff, kp + static_cast<size_t>(t0 + t) * head_dim, head_dim, head_dim, d4);
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        const float sc = d4[k] * inv_sqrt_d;
+                        scores[t + k] = sc;
+                        if (sc > m_tile) m_tile = sc;
+                    }
+                }
+#endif
+                for (; t < tlen; ++t) {
 #if defined(NEXUS_KV_AVX2)
                     const float sc = dot_bf16_permuted_avx2(q_eff, kp + static_cast<size_t>(t0 + t) * head_dim, head_dim) * inv_sqrt_d;
 #else
@@ -1738,13 +1934,13 @@ int32_t paged_attn_bf16_single(
                     m_t = m_new;
                 }
                 l_t += static_cast<double>(compute_tile_exp_sum(scores, weights, tlen, m_t));
-                for (uint32_t t = 0u; t < tlen; ++t) {
 #if defined(NEXUS_KV_AVX2)
-                    accum_bf16_permuted_avx2(o_t, weights[t], vp + static_cast<size_t>(t0 + t) * head_dim, head_dim);
+                accum_bf16_tile_permuted_avx2(o_t, weights, vp + static_cast<size_t>(t0) * head_dim, tlen, head_dim);
 #else
-                    accum_bf16_f32(o_t, weights[t], vp + static_cast<size_t>(t0 + t) * head_dim, head_dim);
-#endif
+                for (uint32_t tt = 0u; tt < tlen; ++tt) {
+                    accum_bf16_f32(o_t, weights[tt], vp + static_cast<size_t>(t0 + tt) * head_dim, head_dim);
                 }
+#endif
             }
         });
 
@@ -2422,7 +2618,19 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_f32(
                         } else if (kv_dtype == NEXUS_KV_BF16) {
                             const uint16_t* kp = kb_h + static_cast<size_t>(phys_p) * f_pg_elems + static_cast<size_t>(t0) * head_dim;
                             const uint16_t* vp = vb_h + static_cast<size_t>(phys_p) * f_pg_elems + static_cast<size_t>(t0) * head_dim;
-                            for (uint32_t t = 0u; t < tlen; ++t) {
+                            uint32_t t = 0u;
+#if defined(NEXUS_KV_AVX2)
+                            for (; t + 4u <= tlen; t += 4u) {
+                                float d4[4];
+                                dot_bf16_4tok_permuted_avx2(qv, kp + static_cast<size_t>(t) * head_dim, head_dim, head_dim, d4);
+                                for (uint32_t k = 0u; k < 4u; ++k) {
+                                    const float sc = d4[k] * inv_sqrt_d;
+                                    scores[t + k] = sc;
+                                    if (sc > m_tile) m_tile = sc;
+                                }
+                            }
+#endif
+                            for (; t < tlen; ++t) {
 #if defined(NEXUS_KV_AVX2)
                                 const float sc = dot_bf16_permuted_avx2(qv, kp + static_cast<size_t>(t) * head_dim, head_dim) * inv_sqrt_d;
 #else
@@ -2439,13 +2647,13 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_f32(
                                 m_t = m_new;
                             }
                             l_t += static_cast<double>(compute_tile_exp_sum(scores, weights, tlen, m_t));
-                            for (uint32_t t = 0u; t < tlen; ++t) {
 #if defined(NEXUS_KV_AVX2)
-                                accum_bf16_permuted_avx2(o_t, weights[t], vp + static_cast<size_t>(t) * head_dim, head_dim);
+                            accum_bf16_tile_permuted_avx2(o_t, weights, vp, tlen, head_dim);
 #else
-                                accum_bf16_f32(o_t, weights[t], vp + static_cast<size_t>(t) * head_dim, head_dim);
-#endif
+                            for (uint32_t tt = 0u; tt < tlen; ++tt) {
+                                accum_bf16_f32(o_t, weights[tt], vp + static_cast<size_t>(tt) * head_dim, head_dim);
                             }
+#endif
                         } else {
                             const uint8_t* kp = kq_h + static_cast<size_t>(phys_p) * k_pg_bytes + static_cast<size_t>(t0) * k_tok_bytes;
                             const uint16_t* ksp = ks_h + static_cast<size_t>(phys_p) * sc_pg_elems + static_cast<size_t>(t0) * ng;
@@ -2954,7 +3162,19 @@ NEXUS_API int32_t nexus_disk_kv_attend_f32(
                         double& l_t = tl_l[q_global];
 
                         double m_tile = -1e300;
-                        for (uint32_t t = 0u; t < eff_len; ++t) {
+                        uint32_t t = 0u;
+#if defined(NEXUS_KV_AVX2)
+                        for (; t + 4u <= eff_len; t += 4u) {
+                            float d4[4];
+                            dot_bf16_4tok_permuted_avx2(qv, k_tile + static_cast<size_t>(t) * head_dim, head_dim, head_dim, d4);
+                            for (uint32_t k = 0u; k < 4u; ++k) {
+                                const float sc = d4[k] * inv_sqrt_d;
+                                scores[t + k] = sc;
+                                if (static_cast<double>(sc) > m_tile) m_tile = static_cast<double>(sc);
+                            }
+                        }
+#endif
+                        for (; t < eff_len; ++t) {
 #if defined(NEXUS_KV_AVX2)
                             const float sc = dot_bf16_permuted_avx2(qv, k_tile + static_cast<size_t>(t) * head_dim, head_dim) * inv_sqrt_d;
 #else
@@ -2971,13 +3191,13 @@ NEXUS_API int32_t nexus_disk_kv_attend_f32(
                             m_t = m_new;
                         }
                         l_t += static_cast<double>(compute_tile_exp_sum(scores, weights, eff_len, static_cast<float>(m_t)));
-                        for (uint32_t t = 0u; t < eff_len; ++t) {
 #if defined(NEXUS_KV_AVX2)
-                            accum_bf16_permuted_avx2(o_t, weights[t], v_tile + static_cast<size_t>(t) * head_dim, head_dim);
+                        accum_bf16_tile_permuted_avx2(o_t, weights, v_tile, eff_len, head_dim);
 #else
-                            accum_bf16_f32(o_t, weights[t], v_tile + static_cast<size_t>(t) * head_dim, head_dim);
-#endif
+                        for (uint32_t tt = 0u; tt < eff_len; ++tt) {
+                            accum_bf16_f32(o_t, weights[tt], v_tile + static_cast<size_t>(tt) * head_dim, head_dim);
                         }
+#endif
                     }
                 }
             }

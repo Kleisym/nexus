@@ -2487,16 +2487,19 @@ def test_28_omni_split_pareto_guarantee() -> None:
     xs = {m: rng.standard_normal((m, cols), dtype=np.float32) for m in batches}
     refs = {m: xs[m] @ w_f32.T for m in batches}
 
-    def _med_ms(fn: Any, warmup: int = 5, iters: int = 9) -> float:
+    def _med_ms(fn: Any, warmup: int = 6, iters: int = 7) -> float:
         for _ in range(warmup):
             fn()
-        ts = []
-        for _ in range(iters):
-            t0 = time.perf_counter()
-            fn()
-            ts.append((time.perf_counter() - t0) * 1000.0)
-        ts.sort()
-        return float(ts[len(ts) // 2])
+        windows = []
+        for _ in range(2):
+            ts = []
+            for _ in range(iters):
+                t0 = time.perf_counter()
+                fn()
+                ts.append((time.perf_counter() - t0) * 1000.0)
+            ts.sort()
+            windows.append(float(ts[len(ts) // 2]))
+        return min(windows)
 
     # Sequential non-overlapping handle lifetimes avoid OmniCpuPool spin-pool contention.
     t_cpu_bf: dict[int, float] = {}
@@ -2533,7 +2536,7 @@ def test_28_omni_split_pareto_guarantee() -> None:
             xm = xs[m]
             ref = refs[m]
 
-            # BF16-X12 (warmup=5 completes all 5 ParetoRoute warm-probe states 0..4)
+            # BF16-X12 (warmup=6 completes all 6 ParetoRoute warm-probe states 0..5 + 1 locked warm run)
             y_s_bf = split_h.linear_f32(tid_s_bf, xm, rows, cols)
             cos_bf = _cosine_similarity(y_s_bf, ref)
             assert cos_bf >= 0.99999, f"BF16-X12 M={m} cos={cos_bf:.6f} < 0.99999"
@@ -2543,7 +2546,7 @@ def test_28_omni_split_pareto_guarantee() -> None:
                 f"BF16-X12 M={m} Pareto violation: split={t_sp_bf:.3f}ms > 1.20*min(cpu={t_cpu_bf[m]:.3f}, gpu={t_gpu_bf[m]:.3f})"
             )
 
-            # Q4_0 (warmup=5 completes all 5 ParetoRoute warm-probe states 0..4)
+            # Q4_0 (warmup=6 completes all 6 ParetoRoute warm-probe states 0..5 + 1 locked warm run)
             y_s_q4 = split_h.linear_quant_f32(tid_s_q4, ffi.NEXUS_QTYPE_Q4_0, xm, rows, cols)
             cos_q4 = _cosine_similarity(y_s_q4, ref)
             assert cos_q4 >= 0.995, f"Q4_0 M={m} cos={cos_q4:.6f} < 0.995"
@@ -2752,3 +2755,92 @@ def test_30_nxar_v4_rank9_and_spec_exact() -> None:
         bench_res = spec.benchmark_acceptance(_batch_logits_fn, prompt, max_new_tokens=48, max_draft=8, temperature=0.0)
         assert bench_res["exact_match_rate"] == 1.0, f"{sname} exact_match != 1.0: {bench_res}"
         assert bench_res["kl_mode"] == "exact_kl_zero"
+
+
+# ---------------------------------------------------------------------------
+# 31. Optional OS & Runtime Resource Limiter Script
+# ---------------------------------------------------------------------------
+
+
+def test_31_resource_limiter_script() -> None:
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from nexus import native_ffi as ffi
+    from scripts import resource_limiter as rl
+
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "resource_limiter.py"
+    assert script_path.is_file()
+
+    # 1. All 5 presets resolve cleanly and build valid endpoint CSVs.
+    host = rl.detect_host_resources()
+    assert host["cpu_count"] >= 1
+    assert host["ram_total_mb"] >= 64
+    for name in rl.PRESETS:
+        rb = rl.resolve_budget(rl.preset_budget(name, host=host), host=host)
+        assert 1 <= rb.cpu_threads <= host["cpu_count"]
+        assert rb.cloud_endpoints
+    assert rl.build_cloud_endpoints(gpu_mode="cpu", gpu_device=0, cpu_threads=2, ram_mb=1024) == "cpu://avx2:2?ram_mb=1024"
+    assert rl.build_cloud_endpoints(gpu_mode="gpu", gpu_device=1, cpu_threads=4, vram_mb=2048) == "gpu://opencl:1?vram_mb=2048"
+    assert (
+        rl.build_cloud_endpoints(
+            gpu_mode="split", gpu_device=0, cpu_threads=3, ram_mb=2048, vram_mb=3072, gpu_split="40", disk_tier_dir="D:/kv"
+        )
+        == "gpu://opencl:0?split=40&vram_mb=3072,cpu://avx2:3?ram_mb=2048,disk://D:/kv"
+    )
+
+    # 2. Validation rejects out-of-range inputs.
+    with pytest.raises(ValueError):
+        rl.ResourceBudget(cpu_pct=0.0).validate()
+    with pytest.raises(ValueError):
+        rl.ResourceBudget(gpu_split="5").validate()
+
+    # 3. in-process apply_budget updates env + native threads and restores cleanly.
+    orig_env = dict(os.environ)
+    orig_threads = int(ffi.get_num_threads()) if ffi.native_available else None
+    try:
+        rep = rl.apply_budget(
+            rl.ResourceBudget(cpu_threads=1, gpu_mode="cpu", zero_ram_kv=True),
+            apply_os_limits=False,
+            apply_torch=False,
+            apply_nexus=True,
+        )
+        assert rep["resolved"]["cpu_threads"] == 1
+        assert os.environ.get("NEXUS_DISK_CONTEXT") == "1"
+        assert os.environ.get("CUDA_VISIBLE_DEVICES") == ""
+        assert rep["disk_context_kwargs"] == {"ram_pages": 0}
+        if ffi.native_available:
+            assert int(ffi.get_num_threads()) == 1
+    finally:
+        os.environ.clear()
+        os.environ.update(orig_env)
+        if orig_threads is not None and ffi.native_available:
+            ffi.set_num_threads(orig_threads)
+
+    # 4. CLI inspect, env --shell json, and self-test (incl. child OS Job Object test).
+    env_sub = dict(os.environ)
+    env_sub["PYTHONPATH"] = str(script_path.parent.parent)
+    r_insp = subprocess.run([sys.executable, str(script_path), "inspect"], capture_output=True, text=True, env=env_sub, check=False)
+    assert r_insp.returncode == 0, r_insp.stderr
+    assert set(json.loads(r_insp.stdout)["presets"].keys()) == set(rl.PRESETS.keys())
+
+    r_env = subprocess.run(
+        [sys.executable, str(script_path), "env", "--preset", "gaming_safe", "--shell", "json"],
+        capture_output=True,
+        text=True,
+        env=env_sub,
+        check=False,
+    )
+    assert r_env.returncode == 0, r_env.stderr
+    env_payload = json.loads(r_env.stdout)
+    assert env_payload["env"]["NEXUS_VRAM_MB"] == "3072"
+    assert env_payload["env"]["NEXUS_DISK_CONTEXT"] == "1"
+
+    r_st = subprocess.run([sys.executable, str(script_path), "self-test"], capture_output=True, text=True, env=env_sub, check=False)
+    assert r_st.returncode == 0, r_st.stdout + r_st.stderr
+    st_json = json.loads(r_st.stdout)
+    assert st_json["ok"] is True
+    assert st_json["passed"] == len(st_json["checks"])
