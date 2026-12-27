@@ -1311,6 +1311,321 @@ inline float hsum256_ps(__m256 v) noexcept {
     return _mm_cvtss_f32(_mm_add_ss(sums, shuf));
 }
 
+// ============================================================================
+// BF16-X12 v3 Decoupled Decode + Pure-FP32 Microkernels (0 bit flips)
+//   - M == 1: NR=4 rows x 4 blocks decoded into alignas(64) float w_tile[4][128]
+//             (all YMMs free during decode, zero spills) -> pure FP32 FMA.
+//   - M >= 2: K-tile by KC=512 (16 blocks) into contiguous 16 KiB packed
+//             X[0..7, k0..k0+511] (kills 8 KiB L1D set conflicts at cols=2048).
+//             Decode NR=3 rows x 4 blocks -> pure FP32 NR=3 x MR=4 FMA (15 YMMs).
+// ============================================================================
+template <bool EXACT>
+inline void decode_x12_v3_blks_to_f32_avx2(
+    const uint8_t* pa_row,
+    const uint8_t* bl_row,
+    uint32_t b_start,
+    uint32_t b_count,
+    __m256i v_lut_hi,
+    __m256i v_lut_lo,
+    const uint8_t* esc_delta,
+    uint32_t& esc_cur,
+    float* dst_f32
+) noexcept {
+    const __m256i zero = _mm256_setzero_si256();
+    for (uint32_t bi = 0u; bi < b_count; ++bi) {
+        const uint32_t b = b_start + bi;
+        __m256i u_lo, u_hi;
+        if constexpr (EXACT) {
+            decode_blk32_x12_v3_exact_u16_avx2(
+                pa_row + static_cast<size_t>(b) * 32u,
+                bl_row + static_cast<size_t>(b) * 16u,
+                v_lut_hi, v_lut_lo, esc_delta, esc_cur, u_lo, u_hi);
+        } else {
+            decode_blk32_x12_v3_core_u16_avx2(
+                pa_row + static_cast<size_t>(b) * 32u,
+                v_lut_hi, v_lut_lo, u_lo, u_hi);
+        }
+        float* out = dst_f32 + bi * 32u;
+        _mm256_store_ps(out + 0u,  _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)));
+        _mm256_store_ps(out + 8u,  _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)));
+        _mm256_store_ps(out + 16u, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)));
+        _mm256_store_ps(out + 24u, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)));
+    }
+}
+
+template <bool EXACT, int NR>
+inline void gemv_x12_v3_nr_m1_avx2(
+    const NexusMatrixInternal& mat,
+    uint32_t r0,
+    const float* x,
+    float* y_f32
+) noexcept {
+    const uint32_t nb = mat.n_blocks_row;
+    const uint32_t full_blks = mat.cols / 32u;
+    const uint32_t tail = mat.cols % 32u;
+
+    const uint8_t* pa_ptrs[NR];
+    const uint8_t* bl_ptrs[NR];
+    uint32_t esc_cur[NR];
+    for (int ri = 0; ri < NR; ++ri) {
+        const uint32_t r = r0 + static_cast<uint32_t>(ri);
+        pa_ptrs[ri] = mat.plane_a.data() + static_cast<size_t>(r) * nb * 32u;
+        bl_ptrs[ri] = EXACT ? (mat.b_low.data() + static_cast<size_t>(r) * nb * 16u) : nullptr;
+        esc_cur[ri] = EXACT ? mat.esc_row_off[r] : 0u;
+    }
+    const uint8_t* esc_delta = mat.esc_delta.data();
+    const __m256i v_lut_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mat.exp_lut_hi)));
+    const __m256i v_lut_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mat.exp_lut_lo)));
+
+    alignas(64) float w_tile[NR][128];
+    __m256 a0[NR], a1[NR];
+    for (int ri = 0; ri < NR; ++ri) {
+        a0[ri] = _mm256_setzero_ps();
+        a1[ri] = _mm256_setzero_ps();
+    }
+
+    for (uint32_t b0 = 0u; b0 < full_blks; b0 += 4u) {
+        const uint32_t bcnt = std::min<uint32_t>(4u, full_blks - b0);
+        if (b0 + 8u < full_blks) {
+            for (int ri = 0; ri < NR; ++ri) {
+                _mm_prefetch(reinterpret_cast<const char*>(pa_ptrs[ri] + static_cast<size_t>(b0 + 8u) * 32u), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(pa_ptrs[ri] + static_cast<size_t>(b0 + 8u) * 32u + 64u), _MM_HINT_T0);
+                if constexpr (EXACT) {
+                    _mm_prefetch(reinterpret_cast<const char*>(bl_ptrs[ri] + static_cast<size_t>(b0 + 8u) * 16u), _MM_HINT_T0);
+                }
+            }
+        }
+        // Phase 1: decoupled decode (all 16 YMMs free, 0 spills).
+        for (int ri = 0; ri < NR; ++ri) {
+            decode_x12_v3_blks_to_f32_avx2<EXACT>(
+                pa_ptrs[ri], bl_ptrs[ri], b0, bcnt, v_lut_hi, v_lut_lo, esc_delta, esc_cur[ri], w_tile[ri]);
+        }
+        // Phase 2: pure FP32 FMA microkernel.
+        const uint32_t sub_cols = bcnt * 32u;
+        const float* xp = x + static_cast<size_t>(b0) * 32u;
+        for (uint32_t k = 0u; k < sub_cols; k += 16u) {
+            const __m256 x0 = _mm256_loadu_ps(xp + k);
+            const __m256 x1 = _mm256_loadu_ps(xp + k + 8u);
+            for (int ri = 0; ri < NR; ++ri) {
+                a0[ri] = _mm256_fmadd_ps(_mm256_load_ps(w_tile[ri] + k), x0, a0[ri]);
+                a1[ri] = _mm256_fmadd_ps(_mm256_load_ps(w_tile[ri] + k + 8u), x1, a1[ri]);
+            }
+        }
+    }
+
+    float out[NR];
+    for (int ri = 0; ri < NR; ++ri) out[ri] = hsum256_ps(_mm256_add_ps(a0[ri], a1[ri]));
+
+    if (tail > 0u) {
+        const uint32_t c_off = full_blks * 32u;
+        for (int ri = 0; ri < NR; ++ri) {
+            decode_x12_v3_blks_to_f32_avx2<EXACT>(
+                pa_ptrs[ri], bl_ptrs[ri], full_blks, 1u, v_lut_hi, v_lut_lo, esc_delta, esc_cur[ri], w_tile[ri]);
+            float s = 0.0f;
+            for (uint32_t k = 0u; k < tail; ++k) s += w_tile[ri][k] * x[c_off + k];
+            out[ri] += s;
+        }
+    }
+    for (int ri = 0; ri < NR; ++ri) y_f32[r0 + static_cast<uint32_t>(ri)] = out[ri];
+}
+
+template <int NR, int MR>
+inline void fma_x12_v3_tile_avx2(
+    const float w_tile[][128],
+    const float x_pack[8][512],
+    uint32_t m_sub,
+    uint32_t x_koff,
+    uint32_t sub_cols,
+    float partial[NR][MR]
+) noexcept {
+    __m256 acc[NR][MR];
+    for (int r = 0; r < NR; ++r)
+        for (int m = 0; m < MR; ++m)
+            acc[r][m] = _mm256_setzero_ps();
+    for (uint32_t k = 0u; k < sub_cols; k += 8u) {
+        __m256 w[NR];
+        for (int r = 0; r < NR; ++r) w[r] = _mm256_load_ps(w_tile[r] + k);
+        // 12 acc + 3 w = 15 YMMs max (memory operand for x_pack -> 0 spills).
+        for (int m = 0; m < MR; ++m) {
+            const __m256 xv = _mm256_load_ps(x_pack[m_sub + static_cast<uint32_t>(m)] + x_koff + k);
+            for (int r = 0; r < NR; ++r) acc[r][m] = _mm256_fmadd_ps(w[r], xv, acc[r][m]);
+        }
+    }
+    for (int r = 0; r < NR; ++r)
+        for (int m = 0; m < MR; ++m)
+            partial[r][m] += hsum256_ps(acc[r][m]);
+}
+
+template <int NR, int MR>
+inline void fma_x12_v3_chunk_acc_avx2(
+    const float w_tile[][256],
+    const float* x_pack,
+    uint32_t x_stride,
+    uint32_t m_sub,
+    uint32_t c_start,
+    uint32_t sub_cols,
+    __m256 acc[NR][MR]
+) noexcept {
+    // Pure FP32 FMA microkernel keeping NR*MR vector accumulators LIVE across the entire row (zero hsum in K-loop!).
+    // NR=2, MR=4 -> 8 acc + 2 w = 10 YMMs (0 spills!).
+    for (uint32_t k = 0u; k < sub_cols; k += 8u) {
+        __m256 w[NR];
+        for (int r = 0; r < NR; ++r) w[r] = _mm256_load_ps(w_tile[r] + k);
+        for (int m = 0; m < MR; ++m) {
+            const __m256 xv = _mm256_loadu_ps(x_pack + static_cast<size_t>(m_sub + static_cast<uint32_t>(m)) * x_stride + c_start + k);
+            for (int r = 0; r < NR; ++r) acc[r][m] = _mm256_fmadd_ps(w[r], xv, acc[r][m]);
+        }
+    }
+}
+
+template <bool EXACT>
+inline void gemm_x12_v3_range_avx2(
+    const NexusMatrixInternal& mat,
+    uint32_t r_beg,
+    uint32_t r_end,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M
+) noexcept {
+    if (M == 1u) {
+        uint32_t r = r_beg;
+        for (; r + 4u <= r_end; r += 4u) gemv_x12_v3_nr_m1_avx2<EXACT, 4>(mat, r, x_f32, y_f32);
+        if (r + 3u <= r_end) { gemv_x12_v3_nr_m1_avx2<EXACT, 3>(mat, r, x_f32, y_f32); r += 3u; }
+        else if (r + 2u <= r_end) { gemv_x12_v3_nr_m1_avx2<EXACT, 2>(mat, r, x_f32, y_f32); r += 2u; }
+        if (r < r_end) gemv_x12_v3_nr_m1_avx2<EXACT, 1>(mat, r, x_f32, y_f32);
+        return;
+    }
+
+    const uint32_t nb = mat.n_blocks_row;
+    const uint32_t full_blks = mat.cols / 32u;
+    const uint32_t tail = mat.cols % 32u;
+    const uint8_t* esc_delta = mat.esc_delta.data();
+    const __m256i v_lut_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mat.exp_lut_hi)));
+    const __m256i v_lut_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mat.exp_lut_lo)));
+
+    // Padded row stride kills 4 KiB / 8 KiB L1D set aliasing across M=8 token streams!
+    const uint32_t x_stride = ((mat.cols + 15u) & ~15u) + 16u;
+    thread_local std::vector<float> tl_x_pack;
+    alignas(64) float w_tile[2][256];
+
+    for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+        const uint32_t mb = std::min<uint32_t>(8u, M - m0);
+        const size_t need_x = static_cast<size_t>(mb) * x_stride;
+        if (tl_x_pack.size() < need_x) tl_x_pack.resize(need_x);
+        float* const x_pack = tl_x_pack.data();
+        for (uint32_t j = 0u; j < mb; ++j) {
+            std::memcpy(x_pack + static_cast<size_t>(j) * x_stride,
+                        x_f32 + static_cast<size_t>(m0 + j) * mat.cols,
+                        static_cast<size_t>(mat.cols) * sizeof(float));
+        }
+
+        // Row-outer loop streams plane_a / b_low 100% sequentially (max DRAM prefetch, 1x decode for up to M=8!).
+        uint32_t r = r_beg;
+        while (r < r_end) {
+            const uint32_t rem = r_end - r;
+            const int nr = (rem >= 2u) ? 2 : 1;
+            const uint8_t* pa_p[2];
+            const uint8_t* bl_p[2];
+            uint32_t ec[2] = {};
+            for (int ri = 0; ri < nr; ++ri) {
+                const uint32_t rr = r + static_cast<uint32_t>(ri);
+                pa_p[ri] = mat.plane_a.data() + static_cast<size_t>(rr) * nb * 32u;
+                bl_p[ri] = EXACT ? (mat.b_low.data() + static_cast<size_t>(rr) * nb * 16u) : nullptr;
+                if constexpr (EXACT) ec[ri] = mat.esc_row_off[rr];
+            }
+
+            // Keep 2x4 vector accumulators live across the full row (for mb=8, use two persistent [2][4] banks).
+            __m256 acc_lo[2][4];
+            __m256 acc_hi[2][4];
+            for (int ri = 0; ri < 2; ++ri) {
+                for (int m = 0; m < 4; ++m) {
+                    acc_lo[ri][m] = _mm256_setzero_ps();
+                    acc_hi[ri][m] = _mm256_setzero_ps();
+                }
+            }
+
+            constexpr uint32_t kBlkChunk = 8u; // 8 blocks = 256 floats/row = 2 KiB L1D-hot
+            for (uint32_t bi = 0u; bi < full_blks; bi += kBlkChunk) {
+                const uint32_t bcnt = std::min<uint32_t>(kBlkChunk, full_blks - bi);
+                if (bi + 2u * kBlkChunk < full_blks) {
+                    for (int ri = 0; ri < nr; ++ri) {
+                        _mm_prefetch(reinterpret_cast<const char*>(pa_p[ri] + static_cast<size_t>(bi + 2u * kBlkChunk) * 32u), _MM_HINT_T0);
+                        if constexpr (EXACT) {
+                            _mm_prefetch(reinterpret_cast<const char*>(bl_p[ri] + static_cast<size_t>(bi + 2u * kBlkChunk) * 16u), _MM_HINT_T0);
+                        }
+                    }
+                }
+                for (int ri = 0; ri < nr; ++ri) {
+                    decode_x12_v3_blks_to_f32_avx2<EXACT>(
+                        pa_p[ri], bl_p[ri], bi, bcnt, v_lut_hi, v_lut_lo, esc_delta, ec[ri], w_tile[ri]);
+                }
+                const uint32_t sub_cols = bcnt * 32u;
+                const uint32_t c_start = bi * 32u;
+                if (nr == 2) {
+                    if (mb == 8u) {
+                        fma_x12_v3_chunk_acc_avx2<2, 4>(w_tile, x_pack, x_stride, 0u, c_start, sub_cols, acc_lo);
+                        fma_x12_v3_chunk_acc_avx2<2, 4>(w_tile, x_pack, x_stride, 4u, c_start, sub_cols, acc_hi);
+                    } else {
+                        for (uint32_t j = 0u; j < std::min<uint32_t>(4u, mb); ++j) {
+                            __m256 a0 = acc_lo[0][j], a1 = acc_lo[1][j];
+                            for (uint32_t k = 0u; k < sub_cols; k += 8u) {
+                                const __m256 xv = _mm256_loadu_ps(x_pack + static_cast<size_t>(j) * x_stride + c_start + k);
+                                a0 = _mm256_fmadd_ps(_mm256_load_ps(w_tile[0] + k), xv, a0);
+                                a1 = _mm256_fmadd_ps(_mm256_load_ps(w_tile[1] + k), xv, a1);
+                            }
+                            acc_lo[0][j] = a0; acc_lo[1][j] = a1;
+                        }
+                        for (uint32_t j = 4u; j < mb; ++j) {
+                            __m256 a0 = acc_hi[0][j - 4u], a1 = acc_hi[1][j - 4u];
+                            for (uint32_t k = 0u; k < sub_cols; k += 8u) {
+                                const __m256 xv = _mm256_loadu_ps(x_pack + static_cast<size_t>(j) * x_stride + c_start + k);
+                                a0 = _mm256_fmadd_ps(_mm256_load_ps(w_tile[0] + k), xv, a0);
+                                a1 = _mm256_fmadd_ps(_mm256_load_ps(w_tile[1] + k), xv, a1);
+                            }
+                            acc_hi[0][j - 4u] = a0; acc_hi[1][j - 4u] = a1;
+                        }
+                    }
+                } else {
+                    for (uint32_t j = 0u; j < mb; ++j) {
+                        __m256& a0 = (j < 4u) ? acc_lo[0][j] : acc_hi[0][j - 4u];
+                        for (uint32_t k = 0u; k < sub_cols; k += 8u) {
+                            a0 = _mm256_fmadd_ps(_mm256_load_ps(w_tile[0] + k),
+                                                 _mm256_loadu_ps(x_pack + static_cast<size_t>(j) * x_stride + c_start + k), a0);
+                        }
+                    }
+                }
+            }
+
+            float res[2][8];
+            for (int ri = 0; ri < nr; ++ri) {
+                for (uint32_t j = 0u; j < mb; ++j) {
+                    res[ri][j] = hsum256_ps((j < 4u) ? acc_lo[ri][j] : acc_hi[ri][j - 4u]);
+                }
+            }
+            if (tail > 0u) {
+                const uint32_t c_off = full_blks * 32u;
+                for (int ri = 0; ri < nr; ++ri) {
+                    decode_x12_v3_blks_to_f32_avx2<EXACT>(
+                        pa_p[ri], bl_p[ri], full_blks, 1u, v_lut_hi, v_lut_lo, esc_delta, ec[ri], w_tile[0]);
+                    for (uint32_t j = 0u; j < mb; ++j) {
+                        const float* xp = x_pack + static_cast<size_t>(j) * x_stride + c_off;
+                        float s = 0.0f;
+                        for (uint32_t k = 0u; k < tail; ++k) s += w_tile[0][k] * xp[k];
+                        res[ri][j] += s;
+                    }
+                }
+            }
+            for (int ri = 0; ri < nr; ++ri) {
+                const uint32_t rr = r + static_cast<uint32_t>(ri);
+                for (uint32_t j = 0u; j < mb; ++j) {
+                    y_f32[static_cast<size_t>(m0 + j) * mat.rows + rr] = res[ri][j];
+                }
+            }
+            r += static_cast<uint32_t>(nr);
+        }
+    }
+}
+
 // NR=2, MR=1 swizzled X12 v3 microkernel: reuses loaded x across 2 rows with 4 accumulators.
 inline void dot_row2_exact_x12_v3_avx2(
     const NexusMatrixInternal& mat,
@@ -2770,12 +3085,8 @@ NEXUS_API int32_t nexus_gemm_exact_f32(const NexusMatrixHandle* h, const float* 
     const auto& mat = h->impl;
     global_pool().parallel_for(mat.rows, [&](uint32_t r_beg, uint32_t r_end) {
 #if defined(NEXUS_ISA_AVX2)
-        if (M == 1u && mat.mode == NEXUS_MODE_X12 && mat.x12_swizzled_v3) {
-            uint32_t r = r_beg;
-            for (; r + 2u <= r_end; r += 2u) {
-                dot_row2_exact_x12_v3_avx2(mat, r, r + 1u, x_f32, y_f32[r], y_f32[r + 1u]);
-            }
-            if (r < r_end) dot_row_exact_x12_v3_avx2_t<1>(mat, r, x_f32, 0u, &y_f32[r]);
+        if (mat.mode == NEXUS_MODE_X12 && mat.x12_swizzled_v3) {
+            gemm_x12_v3_range_avx2<true>(mat, r_beg, r_end, x_f32, y_f32, M);
             return;
         }
 #endif
@@ -2798,12 +3109,8 @@ NEXUS_API int32_t nexus_gemm_core_f32(const NexusMatrixHandle* h, const float* x
     const auto& mat = h->impl;
     global_pool().parallel_for(mat.rows, [&](uint32_t r_beg, uint32_t r_end) {
 #if defined(NEXUS_ISA_AVX2)
-        if (M == 1u && mat.mode == NEXUS_MODE_X12 && mat.x12_swizzled_v3) {
-            uint32_t r = r_beg;
-            for (; r + 2u <= r_end; r += 2u) {
-                dot_row2_core_x12_v3_avx2(mat, r, r + 1u, x_f32, y_f32[r], y_f32[r + 1u]);
-            }
-            if (r < r_end) dot_row_core_x12_v3_avx2_t<1>(mat, r, x_f32, 0u, &y_f32[r]);
+        if (mat.mode == NEXUS_MODE_X12 && mat.x12_swizzled_v3) {
+            gemm_x12_v3_range_avx2<false>(mat, r_beg, r_end, x_f32, y_f32, M);
             return;
         }
 #endif

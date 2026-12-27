@@ -55,16 +55,20 @@ class JacobiLookaheadPool:
         seq = [int(t) for t in tokens]
         if len(seq) < 2:
             return
+        n_win = self.ngram_n
+        by_head = self._by_head
         for i in range(len(seq) - 1):
-            span = tuple(seq[i : i + self.ngram_n])
-            bucket = self._by_head[span[0]]
-            if span not in bucket:
-                bucket.append(span)
-                if len(bucket) > 16:
-                    bucket.pop(0)
-        if len(self._by_head) > self.max_pool:
-            drop_k = next(iter(self._by_head))
-            del self._by_head[drop_k]
+            span = tuple(seq[i : i + n_win])
+            head = span[0]
+            bucket = by_head[head]
+            if span in bucket:
+                bucket.remove(span)
+            bucket.append(span)
+            if len(bucket) > 16:
+                bucket.pop(0)
+        while len(by_head) > self.max_pool:
+            drop_k = next(iter(by_head))
+            del by_head[drop_k]
 
     def propose(self, prefix: Sequence[int], max_len: int = 8) -> list[int]:
         if not prefix or max_len <= 0:
@@ -75,16 +79,30 @@ class JacobiLookaheadPool:
             p3 = int(prefix[-3])
             cands3 = self._by_head.get(p3)
             if cands3:
+                best: list[int] = []
                 for span in reversed(cands3):
                     if len(span) >= 4 and span[1] == p2 and span[2] == last:
-                        return list(span[3 : 3 + max_len])
+                        cand = span[3 : 3 + max_len]
+                        if len(cand) >= max_len:
+                            return list(cand)
+                        if len(cand) > len(best):
+                            best = list(cand)
+                if best:
+                    return best
         if len(prefix) >= 2:
             p2 = int(prefix[-2])
             cands2 = self._by_head.get(p2)
             if cands2:
+                best2: list[int] = []
                 for span in reversed(cands2):
                     if len(span) >= 3 and span[1] == last:
-                        return list(span[2 : 2 + max_len])
+                        cand2 = span[2 : 2 + max_len]
+                        if len(cand2) >= max_len:
+                            return list(cand2)
+                        if len(cand2) > len(best2):
+                            best2 = list(cand2)
+                if best2:
+                    return best2
         cands1 = self._by_head.get(last)
         if cands1:
             return list(cands1[-1][1 : 1 + max_len])
@@ -207,13 +225,17 @@ class NexusSpecEngine:
         discount: float = 0.95,
         embed_lookup_fn: Optional[Callable[[int], np.ndarray]] = None,
         persist_path: Optional[str] = None,
+        adaptive_horizon: bool = False,
+        enable_eagle: Optional[bool] = None,
     ) -> None:
         self.max_draft = max(1, int(max_draft))
         self.eagle_dim = int(eagle_dim)
+        self.adaptive_horizon = bool(adaptive_horizon)
+        self.enable_eagle = (embed_lookup_fn is not None) if enable_eagle is None else bool(enable_eagle)
         self._embed_lookup = embed_lookup_fn or _make_hashed_embed_fn(self.eagle_dim)
         self.sam = SuffixAutomatonDrafter()
         self.hyper_sam = HyperSamMemory(persist_path=persist_path)
-        self.jacobi = JacobiLookaheadPool(ngram_n=6)
+        self.jacobi = JacobiLookaheadPool(ngram_n=max(12, self.max_draft + 4))
         self.eagle = OnlineEagleMicroDrafter(
             hidden_dim=self.eagle_dim,
             embed_lookup_fn=self._embed_lookup,
@@ -276,19 +298,26 @@ class NexusSpecEngine:
             self._last_hidden = h_cur
             cur_prev = ti
 
+    def _eagle_ready(self) -> bool:
+        return self.eagle.online_updates >= 16 and self.eagle.hit_ema >= 0.25
+
     def _propose_with_strategy(self, seq: Sequence[int], strategy: str, k: int) -> tuple[list[int], str]:
+        seq_tail = list(seq[-16:])
+
         def _run(name: str) -> list[int]:
             if name == "sam":
-                cand, _ = self.sam.propose(list(seq), max_len=k, min_match=2)
+                cand, _ = self.sam.propose(seq_tail, max_len=k, min_match=2)
+                if not cand:
+                    cand, _ = self.sam.propose(seq_tail, max_len=k, min_match=1)
                 return cand
             if name == "hyper_sam":
-                cand, _ = self.hyper_sam.propose_chain(list(seq), max_len=k)
+                cand, _ = self.hyper_sam.propose_chain(seq_tail, max_len=k)
                 return cand
             if name == "jacobi":
-                return self.jacobi.propose(seq, max_len=k)
-            if name == "eagle" and seq:
-                h_start = self._last_hidden if self._last_hidden is not None else self._embed_lookup(int(seq[-1]))
-                pairs = self.eagle.draft_chain(h_start, int(seq[-1]), k_steps=k, min_conf=0.20)
+                return self.jacobi.propose(seq_tail, max_len=k)
+            if name == "eagle" and seq_tail and self._eagle_ready():
+                h_start = self._last_hidden if self._last_hidden is not None else self._embed_lookup(int(seq_tail[-1]))
+                pairs = self.eagle.draft_chain(h_start, int(seq_tail[-1]), k_steps=k, min_conf=0.20)
                 return [tok for tok, _ in pairs]
             return []
 
@@ -377,12 +406,17 @@ class NexusSpecEngine:
         tree = SpecTree.create(root_tok)
         budget = min(max(2, int(max_nodes)), 63)
 
-        sam_cand, _ = self.sam.propose(list(seq), max_len=max_depth, min_match=2)
-        hsam_cand, _ = self.hyper_sam.propose_chain(list(seq), max_len=max_depth)
-        jac_cand = self.jacobi.propose(seq, max_len=max_depth)
-        h_start = self._last_hidden if self._last_hidden is not None else self._embed_lookup(root_tok)
-        eagle_pairs = self.eagle.draft_chain(h_start, root_tok, k_steps=min(4, max_depth), min_conf=0.20)
-        eagle_cand = [tok for tok, _ in eagle_pairs]
+        seq_tail = list(seq[-16:])
+        sam_cand, _ = self.sam.propose(seq_tail, max_len=max_depth, min_match=2)
+        if not sam_cand:
+            sam_cand, _ = self.sam.propose(seq_tail, max_len=max_depth, min_match=1)
+        hsam_cand, _ = self.hyper_sam.propose_chain(seq_tail, max_len=max_depth)
+        jac_cand = self.jacobi.propose(seq_tail, max_len=max_depth)
+        eagle_cand: list[int] = []
+        if self._eagle_ready():
+            h_start = self._last_hidden if self._last_hidden is not None else self._embed_lookup(root_tok)
+            eagle_pairs = self.eagle.draft_chain(h_start, root_tok, k_steps=min(4, max_depth), min_conf=0.20)
+            eagle_cand = [tok for tok, _ in eagle_pairs]
 
         # Insert branches sharing common prefixes cleanly in topological order
         branches: list[tuple[list[int], bool, float]] = [
@@ -454,9 +488,13 @@ class NexusSpecEngine:
         seed: Optional[int] = None,
         return_stats: bool = False,
         keep_cross_turn: bool = True,
+        adaptive_horizon: Optional[bool] = None,
     ) -> list[int] | tuple[list[int], dict[str, Any]]:
         """Generate up to `max_new_tokens` tokens with exact `KL == 0` linear verification."""
         eff_max_draft = self.max_draft if max_draft is None else max(1, int(max_draft))
+        use_adaptive = self.adaptive_horizon if adaptive_horizon is None else bool(adaptive_horizon)
+        cur_cap = eff_max_draft
+        accept_streak = 0
         rng = np.random.default_rng(seed)
         is_two_arg = _takes_two_args(target_step_fn)
 
@@ -470,8 +508,7 @@ class NexusSpecEngine:
         self.hyper_sam.observe_tokens(seq)
         self.jacobi.record(seq)
         self._last_hidden = None
-        if seq:
-            # Keep initial prompt distillation bounded for low TTFT overhead.
+        if seq and self.enable_eagle:
             warm = seq[-8:]
             self._observe_hidden_transitions(warm[0], warm[1:])
         self.synced_pos = len(seq)
@@ -485,7 +522,7 @@ class NexusSpecEngine:
 
         while len(generated) < max_new_tokens:
             rem = max_new_tokens - len(generated)
-            arm_name = self.bandit.select()
+            arm_name = ""
 
             if self.spec_paused:
                 draft: list[int] = []
@@ -493,13 +530,49 @@ class NexusSpecEngine:
                 td_ms = 0.0
             else:
                 td0 = time.perf_counter()
-                if arm_name in ("sam", "hyper_sam", "jacobi") and self.ema_alpha >= 0.45:
-                    k = min(eff_max_draft, rem)
+                if self.ema_alpha >= 0.45:
+                    k = min(cur_cap, rem)
                 else:
-                    gamma = 0.04 if self.ema_t_m1 <= 0.0 else max(0.01, (self.ema_t_ver - self.ema_t_m1) / max(self.ema_t_m1 * max(1.0, self.ema_emit), 1e-3))
-                    k_opt = optimal_draft_horizon_dense(self.ema_alpha, gamma, k_max=eff_max_draft)
-                    k = min(eff_max_draft, rem, max(min(eff_max_draft, 4), k_opt))
-                draft, used_strat = self._propose_with_strategy(seq, arm_name, k)
+                    gamma = (
+                        0.04
+                        if self.ema_t_m1 <= 0.0
+                        else max(0.01, (self.ema_t_ver - self.ema_t_m1) / max(self.ema_t_m1 * max(1.0, self.ema_emit), 1e-3))
+                    )
+                    k_opt = optimal_draft_horizon_dense(self.ema_alpha, gamma, k_max=cur_cap)
+                    k = min(cur_cap, rem, max(min(cur_cap, 4), k_opt))
+
+                seq_tail = seq[-16:]
+                sam_cand, sam_mlen = self.sam.propose(seq_tail, max_len=k, min_match=2)
+                if len(sam_cand) == k and sam_mlen >= 3:
+                    draft = sam_cand
+                    used_strat = "sam"
+                    arm_name = "sam"
+                else:
+                    cands: dict[str, list[int]] = {}
+                    if sam_cand:
+                        cands["sam"] = sam_cand
+                    hsam_cand, _ = self.hyper_sam.propose_chain(seq_tail, max_len=k)
+                    if hsam_cand:
+                        cands["hyper_sam"] = hsam_cand
+                    jac_cand = self.jacobi.propose(seq_tail, max_len=k)
+                    if jac_cand:
+                        cands["jacobi"] = jac_cand
+                    if "sam" not in cands:
+                        sam_fb, _ = self.sam.propose(seq_tail, max_len=k, min_match=1)
+                        if sam_fb:
+                            cands["sam"] = sam_fb
+                    if seq_tail and self._eagle_ready():
+                        h_start = self._last_hidden if self._last_hidden is not None else self._embed_lookup(int(seq_tail[-1]))
+                        pairs = self.eagle.draft_chain(h_start, int(seq_tail[-1]), k_steps=k, min_conf=0.20)
+                        if pairs:
+                            cands["eagle"] = [tok for tok, _ in pairs]
+                    if cands:
+                        arm_name = self.bandit.select(available=list(cands.keys()))
+                        used_strat = arm_name
+                        draft = cands[arm_name][:k]
+                    else:
+                        draft = []
+                        used_strat = "none"
                 td_ms = (time.perf_counter() - td0) * 1e3
 
             tv0 = time.perf_counter()
@@ -518,9 +591,17 @@ class NexusSpecEngine:
             total_accepted += accepted
             if draft:
                 strategy_hits[used_strat] += accepted
-                if used_strat != arm_name and arm_name in self.bandit.arms:
-                    self.bandit.update(arm_name, accepted=0, drafted=0, draft_ms=td_ms)
                 self.bandit.update(used_strat, accepted=accepted, drafted=len(draft), draft_ms=td_ms)
+                if use_adaptive:
+                    if accepted == len(draft):
+                        accept_streak += 1
+                        cur_cap = min(eff_max_draft * 2, eff_max_draft + accept_streak)
+                    else:
+                        accept_streak = 0
+                        cur_cap = eff_max_draft
+            elif use_adaptive:
+                accept_streak = 0
+                cur_cap = eff_max_draft
             self._update_breakeven_gate(
                 draft_len=len(draft),
                 emitted_len=len(emitted),
@@ -544,11 +625,10 @@ class NexusSpecEngine:
             generated.extend(accepted_emit)
             self.sam.extend_many(accepted_emit)
             self.hyper_sam.observe_tokens(accepted_emit)
-            self.jacobi.record(([prev_tail] if prev_tail is not None else []) + accepted_emit)
-            # Rejection-focused online distillation: always distill when draft had rejections or eagle ran.
-            if used_strat == "eagle" or accepted < len(draft):
+            self.jacobi.record(seq[-(len(accepted_emit) + self.jacobi.ngram_n) :])
+            if self.enable_eagle and (used_strat == "eagle" or accepted < len(draft)):
                 self._observe_hidden_transitions(prev_tail, accepted_emit)
-            elif accepted_emit:
+            elif accepted_emit and self.enable_eagle:
                 self._last_hidden = self._embed_lookup(accepted_emit[-1])
             self.synced_pos = len(seq)
 
@@ -700,10 +780,10 @@ class NexusSpecEngine:
             generated.extend(accepted_emit)
             self.sam.extend_many(accepted_emit)
             self.hyper_sam.observe_tokens(accepted_emit)
-            self.jacobi.record(([prev_tail] if prev_tail is not None else []) + accepted_emit)
-            if accepted_draft < draft_nodes or accepted_draft == 0:
+            self.jacobi.record(seq[-(len(accepted_emit) + self.jacobi.ngram_n) :])
+            if self.enable_eagle and (accepted_draft < draft_nodes or accepted_draft == 0):
                 self._observe_hidden_transitions(prev_tail, accepted_emit)
-            elif accepted_emit:
+            elif accepted_emit and self.enable_eagle:
                 self._last_hidden = self._embed_lookup(accepted_emit[-1])
             self.synced_pos = len(seq)
 

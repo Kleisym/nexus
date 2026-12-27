@@ -552,6 +552,176 @@ NEXUS_API int32_t nexus_attn_cert_prune_multihead_f32(
     uint32_t num_pages, uint32_t page_size, uint32_t head_dim, float inv_sqrt_d, float eps_mass,
     uint64_t* out_kv_page_mask, uint64_t* out_total_kept_or_null);
 
+/* ============================================================================
+ * v30.0 HYPERION C-ABI Extensions
+ * ============================================================================ */
+
+/* Extended NXAR lo|hi BF16 decoder (v1/v2/v3/v4 backward-compatible).
+ * When verify_crc == 0, skips inner payload CRC32 (caller verified outer KV29 frame CRC32).
+ * When single_thread != 0, never dispatches to global NexusSpinPool (safe inside worker threads).
+ */
+NEXUS_API int32_t nexus_rans_lohi_decode_bf16_ex(
+    const uint8_t* src,
+    uint64_t src_bytes,
+    uint16_t* dst_u16,
+    uint64_t max_elems,
+    uint64_t* out_elems,
+    int32_t verify_crc,
+    int32_t single_thread
+);
+
+/* Compact lossless single-table ZEXP-COMPACT BF16 codec (0 bit flips, zero table bloat).
+ * Splits (exp8, sm8); encodes exp8 with compact 1-table rANS and entropy-gates sm8 (RAW vs rANS);
+ * falls back cleanly to RAW_BYPASS when incompressible.
+ * Magic: "NXZC3001" (8B) + flags(1B) + exp_codec(1B) + sm_codec(1B) + rsv(1B)
+ *        + count(8B u64) + exp_bytes(4B u32) + sm_bytes(4B u32) + body_crc32(4B u32) = 32B header.
+ * Returns written byte count (>0) or negative error code.
+ */
+NEXUS_API int64_t nexus_zexp_compact_encode_bf16(
+    const uint16_t* src_u16,
+    uint64_t count,
+    uint8_t* dst,
+    uint64_t dst_cap,
+    uint64_t* out_bytes
+);
+
+NEXUS_API int32_t nexus_zexp_compact_decode_bf16(
+    const uint8_t* src,
+    uint64_t src_bytes,
+    uint16_t* dst_u16,
+    uint64_t max_elems,
+    uint64_t* out_elems,
+    int32_t verify_crc
+);
+
+/* 2-level Rank9 directory builder & fused parallel contains+inclusive_rank batch query.
+ * Each 512-bit block (8 uint64 words) stores 2 uint64 entries: [base_popcount, rel7x9_packed].
+ * num_rank9_u64 must equal ((num_words + 7) / 8) * 2 (or pass NULL to use internal scan).
+ * Returns 0 on success, -2 if any query >= universe_bits, -1 on invalid args.
+ */
+NEXUS_API int32_t nexus_bitmap_build_rank9_dir(
+    const uint64_t* words,
+    uint64_t num_words,
+    uint64_t* out_dir_u64,
+    uint64_t dir_cap_u64,
+    uint64_t* out_u64_written
+);
+
+NEXUS_API int32_t nexus_bitmap_contains_and_rank_batch(
+    const uint64_t* words,
+    uint64_t num_words,
+    uint64_t universe_bits,
+    const uint64_t* rank9_dir_or_null,
+    uint64_t num_rank9_u64,
+    const uint64_t* queries,
+    uint64_t num_queries,
+    uint8_t* out_hits,
+    uint32_t* out_inc_ranks
+);
+
+/* Native C++20 DegenerationGuard (100% parity with nexus/guard.py). */
+typedef enum NexusGuardReason {
+    NEXUS_GUARD_OK = 0,
+    NEXUS_GUARD_REPEAT_SINGLE = 1,
+    NEXUS_GUARD_REPEAT_SHORT = 2,
+    NEXUS_GUARD_REPEAT_LONG = 3,
+    NEXUS_GUARD_REPEAT_NGRAM16 = 4,
+    NEXUS_GUARD_WS_COLLAPSE = 5,
+    NEXUS_GUARD_NL_COLLAPSE = 6,
+    NEXUS_GUARD_TABLE_STRUCT = 7,
+    NEXUS_GUARD_EMPTY_TABLE_ROWS = 8,
+    NEXUS_GUARD_PIPE_DENSITY = 9,
+    NEXUS_GUARD_EMPTY_LOGITS = 10,
+    NEXUS_GUARD_NAN_INF_LOGITS = 11,
+    NEXUS_GUARD_CONST_LOGITS = 12
+} NexusGuardReason;
+
+typedef struct NexusGuardResult {
+    int32_t  ok;              /* 1 = ok, 0 = triggered */
+    int32_t  reason_code;     /* NexusGuardReason */
+    uint32_t trigger_index;   /* batch index of first violation */
+    uint32_t trim_chars;
+    uint32_t trim_tokens;
+    int64_t  detail_a;        /* token_id / period / count */
+    int64_t  detail_b;        /* pipes / alnum / repeat_count */
+} NexusGuardResult;
+
+typedef struct NexusGuardHandle NexusGuardHandle;
+
+NEXUS_API NexusGuardHandle* nexus_guard_create(
+    int32_t max_rep_single,
+    int32_t max_rep_short,
+    int32_t max_rep_long,
+    int32_t max_consec_ws,
+    int32_t max_empty_table_rows
+);
+NEXUS_API void nexus_guard_free(NexusGuardHandle* h);
+NEXUS_API void nexus_guard_reset(NexusGuardHandle* h, int32_t reset_stats);
+NEXUS_API int32_t nexus_guard_observe_one(
+    NexusGuardHandle* h,
+    int64_t token_id,
+    int32_t has_token,
+    const uint8_t* utf8,
+    uint32_t utf8_len,
+    NexusGuardResult* out
+);
+NEXUS_API int32_t nexus_guard_observe_batch(
+    NexusGuardHandle* h,
+    const int64_t* token_ids_or_null,
+    const uint8_t* utf8_concat_or_null,
+    const uint32_t* utf8_offsets_or_null,  /* length = num_tokens + 1 when utf8_concat_or_null != NULL */
+    uint32_t num_tokens,
+    NexusGuardResult* out
+);
+NEXUS_API int32_t nexus_guard_check_logits_f32(
+    const float* logits,
+    uint32_t num_rows,
+    uint32_t vocab,
+    NexusGuardResult* out
+);
+
+/* Native O(1)-RAM Fused Disk-KV Slab Streaming FlashAttention-2 (zero cached pages).
+ * Supports mode_id == 1 (bf16_exact) with codec_id in {0=RAW, 5=NXAR_RANS_LOHI, 11=ZEXP_COMPACT}.
+ * Returns 0 on success, -2 on CRC32/header integrity failure (with 1-based *out_crc_fail_page_or_null),
+ * -4 on unsupported mode_id/codec_id (caller falls back to Python), -1 on invalid args / I/O error.
+ */
+typedef struct NexusDiskSlabHandle NexusDiskSlabHandle;
+
+typedef struct NexusDiskPageDesc {
+    uint64_t file_offset;    /* byte offset of 40B KV29 frame in context.nxkv */
+    uint32_t physical_bytes; /* payload bytes following 40B header */
+    uint32_t num_tokens;     /* valid tokens in page (<= page_size) */
+    uint32_t start_tok;      /* logical starting token index for causal mask */
+    uint32_t payload_crc32;  /* expected IEEE CRC32 of payload */
+    uint8_t  mode_id;        /* 1=bf16_exact, 2=fp32_exact, 3=fwht_q4, 4=k8v4, 5=int8, 6=fp16 */
+    uint8_t  codec_id;       /* 0=RAW, 5=NXAR_RANS_LOHI, 11=ZEXP_COMPACT */
+    uint16_t flags;          /* bit0: verify 40B KV29 header CRC32 */
+} NexusDiskPageDesc;
+
+NEXUS_API NexusDiskSlabHandle* nexus_disk_slab_open(
+    const char* slab_path_utf8,
+    int32_t prefer_direct
+);
+NEXUS_API void nexus_disk_slab_close(NexusDiskSlabHandle* h);
+
+NEXUS_API int32_t nexus_disk_kv_attend_f32(
+    const NexusDiskSlabHandle* slab,
+    const NexusDiskPageDesc* pages,
+    uint32_t num_pages,
+    const float* q_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t head_dim,
+    float inv_sqrt_d,
+    int32_t causal,
+    float* out_f32,
+    uint64_t* out_bytes_read_or_null,
+    uint64_t* out_crc_checks_or_null,
+    uint64_t* out_crc_fail_page_or_null
+);
+
 #ifdef __cplusplus
 }
 #endif

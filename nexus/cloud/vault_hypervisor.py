@@ -42,8 +42,14 @@ _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 ShardHandle = NexusMatrix | QuantMatrix
 
 
+_NEXTER_VAULT_CACHE: tuple[Any, Any, Any, Any] | None = None
+
+
 def _try_load_nexter_vault() -> tuple[Any, Any, Any, Any]:
-    """Lazily resolve (NxarVault, EntropyGate, ThrashGuardFSM, detect_host_nexter_unit)."""
+    """Lazily resolve and cache (NxarVault, EntropyGate, ThrashGuardFSM, detect_host_nexter_unit)."""
+    global _NEXTER_VAULT_CACHE
+    if _NEXTER_VAULT_CACHE is not None:
+        return _NEXTER_VAULT_CACHE
     nxar_cls = None
     entropy_cls = None
     fsm_cls = None
@@ -57,7 +63,8 @@ def _try_load_nexter_vault() -> tuple[Any, Any, Any, Any]:
         entropy_cls = entropy_cls or getattr(mod, "EntropyGate", None)
         fsm_cls = fsm_cls or getattr(mod, "ThrashGuardFSM", None)
         detect_fn = detect_fn or getattr(mod, "detect_host_nexter_unit", None)
-    return nxar_cls, entropy_cls, fsm_cls or _PlannerThrashGuardFSM, detect_fn
+    _NEXTER_VAULT_CACHE = (nxar_cls, entropy_cls, fsm_cls or _PlannerThrashGuardFSM, detect_fn)
+    return _NEXTER_VAULT_CACHE
 
 
 @dataclass(slots=True)
@@ -137,9 +144,13 @@ class NexusVaultHypervisor:
         self._freq: dict[str, int] = {}
         self._hot_bytes: int = 0
         self._inflight_prefetch: dict[str, concurrent.futures.Future[ShardHandle]] = {}
-        self._io_pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=max(1, prefetch_workers), thread_name_prefix="nxvault-io"
-        )
+        self._prefetch_workers = max(1, int(prefetch_workers))
+        self._io_pool: concurrent.futures.ThreadPoolExecutor | None = None
+        self._data_fp: Any = None
+        self._data_size: int = os.path.getsize(self.data_path) if os.path.exists(self.data_path) else 0
+        self._cached_unit_dict: dict[str, Any] | None = None
+        self._cached_unit_ts: float = 0.0
+        self._cached_unit_bpw: float = -1.0
 
         # Telemetry
         self.hits_ram: int = 0
@@ -313,9 +324,7 @@ class NexusVaultHypervisor:
             blob, codec, desc_b = self._encode_cold_bytes(key, raw_bytes)
             crc = zlib.crc32(blob) & 0xFFFFFFFF
             with self._lock:
-                offset = os.path.getsize(self.data_path) if os.path.exists(self.data_path) else 0
-                with open(self.data_path, "ab") as fp:
-                    fp.write(blob)
+                offset = self._append_data(blob)
                 meta = VaultShardMeta(
                     key=key,
                     rows=rows,
@@ -352,9 +361,7 @@ class NexusVaultHypervisor:
         crc = zlib.crc32(raw_bytes) & 0xFFFFFFFF
 
         with self._lock:
-            offset = os.path.getsize(self.data_path) if os.path.exists(self.data_path) else 0
-            with open(self.data_path, "ab") as fp:
-                fp.write(raw_bytes)
+            offset = self._append_data(raw_bytes)
             meta = VaultShardMeta(
                 key=key,
                 rows=qmat.rows,
@@ -375,6 +382,35 @@ class NexusVaultHypervisor:
             self._insert_hot(key, qmat)
         return meta
 
+    def _ensure_data_fp(self) -> Any:
+        if self._data_fp is None or self._data_fp.closed:
+            mode = "r+b" if os.path.exists(self.data_path) else "w+b"
+            self._data_fp = open(self.data_path, mode)
+            self._data_fp.seek(0, os.SEEK_END)
+            self._data_size = self._data_fp.tell()
+        return self._data_fp
+
+    def _append_data(self, raw: bytes) -> int:
+        fp = self._ensure_data_fp()
+        fp.seek(0, os.SEEK_END)
+        offset = fp.tell()
+        fp.write(raw)
+        fp.flush()
+        self._data_size = offset + len(raw)
+        return offset
+
+    def _read_data(self, offset: int, length: int) -> bytes:
+        fp = self._ensure_data_fp()
+        fp.seek(offset)
+        return fp.read(length)
+
+    def _ensure_io_pool(self) -> concurrent.futures.ThreadPoolExecutor:
+        if self._io_pool is None:
+            self._io_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=self._prefetch_workers, thread_name_prefix="nxvault-io"
+            )
+        return self._io_pool
+
     def put_nxar_blob(self, key: str, blob: bytes, descriptor: bytes = b"") -> dict[str, Any]:
         """Store a lossless NXAR blob + 48B descriptor in NxarVault / local cold block cache."""
         blob_b = bytes(blob)
@@ -386,9 +422,7 @@ class NexusVaultHypervisor:
                     self._nxar_vault.put_blob(key, blob_b, desc_b)
                 except Exception:
                     pass
-            offset = os.path.getsize(self.data_path) if os.path.exists(self.data_path) else 0
-            with open(self.data_path, "ab") as fp:
-                fp.write(blob_b)
+            offset = self._append_data(blob_b)
             self._nxar_blobs[key] = (desc_b, blob_b)
             self._index[key] = VaultShardMeta(
                 key=key,
@@ -407,6 +441,15 @@ class NexusVaultHypervisor:
             )
         return {"key": key, "blob_bytes": len(blob_b), "descriptor_bytes": len(desc_b), "crc32": crc}
 
+    def get_nxar_blob_if_hot(self, key: str) -> tuple[bytes, bytes] | None:
+        """Non-blocking RAM-only lookup for hot NXAR blobs (avoids thread-pool bounce)."""
+        with self._lock:
+            cached = self._nxar_blobs.get(key)
+            if cached is not None:
+                self.hits_ram += 1
+                return cached
+        return None
+
     def get_nxar_blob(self, key: str) -> tuple[bytes, bytes] | None:
         """Fetch `(descriptor_bytes, blob_bytes)` for a stored NXAR blob."""
         with self._lock:
@@ -415,20 +458,23 @@ class NexusVaultHypervisor:
                 self.hits_ram += 1
                 return cached
             meta = self._index.get(key)
-        if meta is None or meta.codec != "nxar_blob":
-            return None
-        if os.path.exists(self.data_path) and (meta.offset + meta.length) <= os.path.getsize(self.data_path):
-            with open(self.data_path, "rb") as fp:
-                fp.seek(meta.offset)
-                blob = fp.read(meta.length)
-            if meta.crc32 and ((zlib.crc32(blob) & 0xFFFFFFFF) != meta.crc32):
-                raise ValueError(f"NXAR blob CRC32 mismatch for {key!r}")
-            desc = base64.b64decode(meta.descriptor_b64.encode("ascii")) if meta.descriptor_b64 else b""
-            with self._lock:
-                self.hits_disk += 1
-                self.disk_read_bytes += len(blob)
-            return desc, blob
-        return None
+            if meta is None or meta.codec != "nxar_blob":
+                return None
+            if (self._data_fp is not None or os.path.exists(self.data_path)) and (meta.offset + meta.length) <= self._data_size:
+                blob = self._read_data(meta.offset, meta.length)
+            else:
+                return None
+        if meta.crc32 and ((zlib.crc32(blob) & 0xFFFFFFFF) != meta.crc32):
+            raise ValueError(f"NXAR blob CRC32 mismatch for {key!r}")
+        desc = base64.b64decode(meta.descriptor_b64.encode("ascii")) if meta.descriptor_b64 else b""
+        with self._lock:
+            self.hits_disk += 1
+            self.disk_read_bytes += len(blob)
+        return desc, blob
+
+    def is_hot(self, key: str) -> bool:
+        with self._lock:
+            return key in self._hot
 
     def put_nexus_matrix_hot(self, key: str, mat: NexusMatrix) -> None:
         self._insert_hot(key, mat)
@@ -545,12 +591,10 @@ class NexusVaultHypervisor:
             self._insert_hot(key, handle)
             return handle
 
-        if os.path.exists(self.data_path) and (meta.offset + meta.length) <= os.path.getsize(self.data_path):
-            with open(self.data_path, "rb") as fp:
-                fp.seek(meta.offset)
-                blob = fp.read(meta.length)
-            t_io = (time.perf_counter() - t0) * 1000.0
+        if os.path.exists(self.data_path) and (meta.offset + meta.length) <= max(self._data_size, os.path.getsize(self.data_path)):
             with self._lock:
+                blob = self._read_data(meta.offset, meta.length)
+                t_io = (time.perf_counter() - t0) * 1000.0
                 self.hits_disk += 1
                 self.disk_read_bytes += len(blob)
                 self.disk_read_ms += t_io
@@ -596,7 +640,7 @@ class NexusVaultHypervisor:
             for k in keys:
                 if k in self._hot or k in self._inflight_prefetch or k not in self._index:
                     continue
-                self._inflight_prefetch[k] = self._io_pool.submit(self._load_from_disk_or_remote, k)
+                self._inflight_prefetch[k] = self._ensure_io_pool().submit(self._load_from_disk_or_remote, k)
                 scheduled += 1
         return scheduled
 
@@ -636,15 +680,24 @@ class NexusVaultHypervisor:
             ram_util = min(1.0, self._hot_bytes / max(1, self.ram_budget_bytes))
             nexter_unit: dict[str, Any]
             if self._detect_nexter_unit is not None:
-                try:
-                    nexter_unit = self._detect_nexter_unit(
-                        label="vault-host",
-                        disk_path=self.vault_dir,
-                        ram_budget_mb=self.ram_budget_bytes / (1024 * 1024),
-                        entropy_bpb_eff=max(0.1, cold_bpw / 2.0) if cold_bpw > 0 else 8.0,
-                    ).to_dict()
-                except Exception:
-                    nexter_unit = {}
+                now = time.monotonic()
+                if (
+                    self._cached_unit_dict is None
+                    or (now - self._cached_unit_ts) >= 3.0
+                    or abs(cold_bpw - self._cached_unit_bpw) > 0.05
+                ):
+                    try:
+                        self._cached_unit_dict = self._detect_nexter_unit(
+                            label="vault-host",
+                            disk_path=self.vault_dir,
+                            ram_budget_mb=self.ram_budget_bytes / (1024 * 1024),
+                            entropy_bpb_eff=max(0.1, cold_bpw / 2.0) if cold_bpw > 0 else 8.0,
+                        ).to_dict()
+                    except Exception:
+                        self._cached_unit_dict = {}
+                    self._cached_unit_ts = now
+                    self._cached_unit_bpw = cold_bpw
+                nexter_unit = dict(self._cached_unit_dict)
             else:
                 nexter_unit = {}
             nexter_unit.update(
@@ -688,8 +741,16 @@ class NexusVaultHypervisor:
             }
 
     def close(self) -> None:
-        self._io_pool.shutdown(wait=True, cancel_futures=False)
+        if self._io_pool is not None:
+            self._io_pool.shutdown(wait=True, cancel_futures=False)
+            self._io_pool = None
         with self._lock:
+            if self._data_fp is not None:
+                try:
+                    self._data_fp.close()
+                except Exception:
+                    pass
+                self._data_fp = None
             for handle, _ in self._hot.values():
                 if isinstance(handle, NexusMatrix):
                     handle.close()

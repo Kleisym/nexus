@@ -12,7 +12,6 @@ import json
 import random
 import threading
 import time
-import uuid
 from typing import Any, Dict, Iterable, Sequence, Tuple
 
 HLCTimestamp = Tuple[int, int, str]
@@ -86,14 +85,16 @@ class GCounter:
         with self._lock:
             return sum(self._counts.values())
 
-    def merge(self, other: GCounter) -> bool:
+    def merge(self, other: GCounter | Dict[str, int]) -> bool:
         changed = False
-        other_snap = other.to_dict()
+        other_snap = other.to_dict() if isinstance(other, GCounter) else other
         with self._lock:
             for k, v in other_snap.items():
-                cur = self._counts.get(k, 0)
-                if v > cur:
-                    self._counts[k] = int(v)
+                sk = str(k)
+                iv = int(v)
+                cur = self._counts.get(sk, 0)
+                if iv > cur:
+                    self._counts[sk] = iv
                     changed = True
         return changed
 
@@ -173,16 +174,23 @@ class LWWMap:
         with self._lock:
             return {k: v[1] for k, v in sorted(self._entries.items())}
 
-    def merge(self, other: LWWMap) -> bool:
+    def merge(self, other: LWWMap | Dict[str, Any]) -> bool:
         changed = False
-        other_snap = other.to_dict()
+        other_snap = other.to_dict() if isinstance(other, LWWMap) else other
         with self._lock:
             for k, rec in other_snap.items():
-                ts = _normalize_hlc(rec[0], rec[0][2] if isinstance(rec[0], (list, tuple)) and len(rec[0]) == 3 else "")
-                val = rec[1]
-                cur = self._entries.get(k)
+                sk = str(k)
+                if len(rec) == 3 and not isinstance(rec[0], (list, tuple)):
+                    ts: HLCTimestamp = (int(rec[0]), 0, str(rec[1]))
+                    val = rec[2]
+                else:
+                    ts = _normalize_hlc(
+                        rec[0], rec[0][2] if isinstance(rec[0], (list, tuple)) and len(rec[0]) == 3 else ""
+                    )
+                    val = rec[1]
+                cur = self._entries.get(sk)
                 if cur is None or ts > cur[0]:
-                    self._entries[k] = (ts, val)
+                    self._entries[sk] = (ts, val)
                     changed = True
         return changed
 
@@ -208,17 +216,24 @@ class ORSet:
         self,
         adds: Dict[str, Dict[str, int]] | None = None,
         tombstones: Dict[str, int] | None = None,
+        node_id: str = "local",
     ) -> None:
         self._lock = threading.RLock()
+        self.node_id = str(node_id)
+        self._seq: int = 0
         self._adds: Dict[str, Dict[str, int]] = {
             str(k): {str(t): int(ep) for t, ep in v.items()} for k, v in (adds or {}).items()
         }
         self._tombstones: Dict[str, int] = {str(t): int(ep) for t, ep in (tombstones or {}).items()}
 
     def add(self, item: str, *, tag: str | None = None, epoch: int = 0) -> str:
-        t = str(tag) if tag is not None else uuid.uuid4().hex
         ep = int(epoch)
         with self._lock:
+            if tag is None:
+                self._seq += 1
+                t = f"{self.node_id}:{self._seq}"
+            else:
+                t = str(tag)
             item_tags = self._adds.setdefault(str(item), {})
             prev = item_tags.get(t)
             if prev is None or ep > prev:
@@ -274,20 +289,39 @@ class ORSet:
         with self._lock:
             return len(self._tombstones)
 
-    def merge(self, other: ORSet) -> bool:
+    def merge(self, other: ORSet | Dict[str, Any]) -> bool:
         changed = False
-        other_snap = other.to_dict()
+        other_snap = other.to_dict() if isinstance(other, ORSet) else other
         with self._lock:
-            for item, tags in other_snap["adds"].items():
-                dst = self._adds.setdefault(item, {})
-                for t, ep in tags.items():
-                    if t not in dst or ep > dst[t]:
-                        dst[t] = int(ep)
+            for item, tags in other_snap.get("adds", {}).items():
+                dst = self._adds.setdefault(str(item), {})
+                if isinstance(tags, dict):
+                    for t, ep in tags.items():
+                        st = str(t)
+                        iep = int(ep)
+                        if st not in dst or iep > dst[st]:
+                            dst[st] = iep
+                            changed = True
+                else:
+                    for t in tags:
+                        st = str(t)
+                        if st not in dst:
+                            dst[st] = 0
+                            changed = True
+            raw_tombs = other_snap.get("tombstones", {})
+            if isinstance(raw_tombs, dict):
+                for t, ep in raw_tombs.items():
+                    st = str(t)
+                    iep = int(ep)
+                    if st not in self._tombstones or iep > self._tombstones[st]:
+                        self._tombstones[st] = iep
                         changed = True
-            for t, ep in other_snap["tombstones"].items():
-                if t not in self._tombstones or ep > self._tombstones[t]:
-                    self._tombstones[t] = int(ep)
-                    changed = True
+            else:
+                for t in raw_tombs:
+                    st = str(t)
+                    if st not in self._tombstones:
+                        self._tombstones[st] = 0
+                        changed = True
         return changed
 
     def to_dict(self) -> Dict[str, Any]:
@@ -332,9 +366,11 @@ class MeshStateCRDT:
         self.bytes_saved_counter = GCounter()
         self.failover_counter = GCounter()
         self._cached_digest: str | None = None
+        self._cached_state_dict: Dict[str, Any] | None = None
 
     def _invalidate(self) -> None:
         self._cached_digest = None
+        self._cached_state_dict = None
 
     def advance_epoch(self) -> int:
         with self._lock:
@@ -373,7 +409,7 @@ class MeshStateCRDT:
     ) -> str:
         with self._lock:
             stamp = self.hlc.now()
-            orset = self.shard_owners.setdefault(str(shard_key), ORSet())
+            orset = self.shard_owners.setdefault(str(shard_key), ORSet(node_id=self.node_id))
             assigned = orset.add(str(owner_node_id), tag=tag, epoch=self.epoch)
             if meta is not None:
                 self.shard_meta.set(str(shard_key), dict(meta), stamp)
@@ -456,7 +492,9 @@ class MeshStateCRDT:
 
     def to_dict(self) -> Dict[str, Any]:
         with self._lock:
-            return {
+            if self._cached_state_dict is not None:
+                return self._cached_state_dict
+            state = {
                 "ops_counter": self.ops_counter.to_dict(),
                 "bytes_saved_counter": self.bytes_saved_counter.to_dict(),
                 "failover_counter": self.failover_counter.to_dict(),
@@ -464,6 +502,8 @@ class MeshStateCRDT:
                 "peer_telemetry": self.peer_telemetry.to_dict(),
                 "shard_owners": {k: v.to_dict() for k, v in sorted(self.shard_owners.items())},
             }
+            self._cached_state_dict = state
+            return state
 
     @classmethod
     def from_dict(cls, node_id: str, data: Dict[str, Any]) -> MeshStateCRDT:
@@ -494,7 +534,7 @@ class MeshStateCRDT:
             }
 
     def merge(self, other: MeshStateCRDT | Dict[str, Any]) -> bool:
-        """Merge another replica or serialized dict; return ``True`` if state changed."""
+        """Merge another replica or serialized dict in place; return ``True`` if state changed."""
         if isinstance(other, MeshStateCRDT):
             if other is self:
                 return False
@@ -505,26 +545,26 @@ class MeshStateCRDT:
                 payload = other.to_dict()
                 remote_hlc = other.hlc.current()
         else:
-            payload = dict(other.get("state", other))
+            payload = other.get("state", other)
             remote_hlc = None
 
         changed = False
         with self._lock:
             if remote_hlc is not None:
                 self.hlc.update(remote_hlc)
-            if self.ops_counter.merge(GCounter.from_dict(payload.get("ops_counter", {}))):
+            if self.ops_counter.merge(payload.get("ops_counter", {})):
                 changed = True
-            if self.bytes_saved_counter.merge(GCounter.from_dict(payload.get("bytes_saved_counter", {}))):
+            if self.bytes_saved_counter.merge(payload.get("bytes_saved_counter", {})):
                 changed = True
-            if self.failover_counter.merge(GCounter.from_dict(payload.get("failover_counter", {}))):
+            if self.failover_counter.merge(payload.get("failover_counter", {})):
                 changed = True
-            if self.shard_meta.merge(LWWMap.from_dict(payload.get("shard_meta", {}))):
+            if self.shard_meta.merge(payload.get("shard_meta", {})):
                 changed = True
-            if self.peer_telemetry.merge(LWWMap.from_dict(payload.get("peer_telemetry", {}))):
+            if self.peer_telemetry.merge(payload.get("peer_telemetry", {})):
                 changed = True
             for sk, os_data in payload.get("shard_owners", {}).items():
-                orset = self.shard_owners.setdefault(str(sk), ORSet())
-                if orset.merge(ORSet.from_dict(os_data)):
+                orset = self.shard_owners.setdefault(str(sk), ORSet(node_id=self.node_id))
+                if orset.merge(os_data):
                     changed = True
             if changed:
                 self._invalidate()

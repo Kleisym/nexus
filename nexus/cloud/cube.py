@@ -61,18 +61,31 @@ class _FallbackNexterControlPlane:
         }
 
 
+_CACHED_CTRL_PLANE_CLS: Any = None
+_CTRL_PLANE_CHECKED: bool = False
+
+
 def _make_control_plane(coordinator: NexusCloudCoordinator, planner: OmniPlanner, crdt: Any) -> Any:
-    for mod_name in ("nexus.nexter", "nexus.nexter.control_plane"):
+    global _CACHED_CTRL_PLANE_CLS, _CTRL_PLANE_CHECKED
+    if not _CTRL_PLANE_CHECKED:
+        for mod_name in ("nexus.nexter", "nexus.nexter.control_plane"):
+            try:
+                mod = importlib.import_module(mod_name)
+                cls = getattr(mod, "NexterControlPlane", None)
+                if cls is not None:
+                    _CACHED_CTRL_PLANE_CLS = cls
+                    break
+            except Exception:
+                continue
+        _CTRL_PLANE_CHECKED = True
+    if _CACHED_CTRL_PLANE_CLS is not None:
         try:
-            mod = importlib.import_module(mod_name)
-            cls = getattr(mod, "NexterControlPlane", None)
-            if cls is not None:
-                try:
-                    return cls(planner=planner)
-                except TypeError:
-                    return cls()
-        except Exception:
-            continue
+            return _CACHED_CTRL_PLANE_CLS(planner=planner)
+        except TypeError:
+            try:
+                return _CACHED_CTRL_PLANE_CLS()
+            except Exception:
+                pass
     return _FallbackNexterControlPlane(coordinator, planner, crdt)
 
 
@@ -135,6 +148,7 @@ class NexusLocalCloudCube:
 
     async def start(self) -> dict[str, Any]:
         self.started_at = time.time()
+        new_workers: list[NexusWorkerServer] = []
         for i in range(self.num_workers):
             port = (self.base_port + i) if self.base_port > 0 else 0
             wdir = os.path.join(self.vault_root, f"node-{i}")
@@ -148,12 +162,24 @@ class NexusLocalCloudCube:
                 require_auth=self.require_auth,
                 cluster_secret=self.cluster_secret,
             )
-            await srv.start()
-            self.workers.append(srv)
-            await self.coordinator.add_peer(srv.node_id, self.host, srv.port)
-        await self.coordinator.ping_all()
-        await self.coordinator.fetch_peer_telemetry()
-        await self.sync_crdt()
+            new_workers.append(srv)
+
+        await asyncio.gather(*(srv.start() for srv in new_workers))
+        self.workers.extend(new_workers)
+
+        await asyncio.gather(
+            *(self.coordinator.add_peer(srv.node_id, self.host, srv.port) for srv in new_workers)
+        )
+
+        # Skip redundant ping/telemetry RPCs when handshake already piggybacked them.
+        need_ping = any(not p.last_caps for p in self.coordinator.peers.values() if p.alive)
+        need_tel = any(not p.last_telemetry for p in self.coordinator.peers.values() if p.alive)
+        post_tasks: list[Any] = [self.sync_crdt()]
+        if need_ping:
+            post_tasks.append(self.coordinator.ping_all())
+        if need_tel:
+            post_tasks.append(self.coordinator.fetch_peer_telemetry())
+        await asyncio.gather(*post_tasks)
         return self.snapshot()
 
     async def sync_crdt(self) -> dict[str, Any]:

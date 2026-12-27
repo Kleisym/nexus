@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexus-runtime"
-version = "29.0.0"
-description = "NEXUS v29.0 APEX — Universal zero-degradation lossless & quantized heterogeneous inference runtime unifying NXAR v3 storage, standalone zero-RAM disk_context KV cache, FidelityCertificate + DegenerationGuard, fused OpenCL FFN + Split-K OMNI-SPLIT, zero-trust Ed25519 NXC2 mesh, and multimodal acceleration"
+version = "30.0.0"
+description = "NEXUS v30.0 HYPERION — Universal zero-degradation lossless & quantized heterogeneous inference runtime unifying NXAR v4 storage, Rank9 succinct bitmaps, native C++20 DegenerationGuard, ultra-compact deduplicated crash-safe disk_context with native O(1)-RAM FlashAttention-2, Pareto OMNI-SPLIT, zero-trust Ed25519 NXC2 mesh, and multimodal acceleration"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

@@ -15,6 +15,7 @@ add_library(nexus_core SHARED
     native/nexus_quant_kernels.cpp
     native/nexus_kv_kernels.cpp
     native/nexus_nexter.cpp
+    native/nexus_guard.cpp
 )
 target_include_directories(nexus_core PUBLIC native)
 target_compile_definitions(nexus_core PRIVATE NEXUS_BUILD_DLL)

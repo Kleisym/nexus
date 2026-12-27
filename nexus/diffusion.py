@@ -28,6 +28,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 _BLOCK_ATTR_CANDIDATES: tuple[str, ...] = (
     "blocks",
@@ -46,8 +47,8 @@ def _tensor_rel_l1(cur: torch.Tensor, ref: torch.Tensor, eps: float = 1e-6) -> f
     if cur.shape != ref.shape:
         return float("inf")
     with torch.no_grad():
-        diff = (cur - ref).abs().mean()
-        denom = ref.abs().mean().clamp_min(eps)
+        diff = F.l1_loss(cur, ref, reduction="sum")
+        denom = ref.abs().sum().clamp_min(eps)
         return float((diff / denom).item())
 
 
@@ -252,7 +253,7 @@ class TaylorSeerForecaster:
         if curv > self.curvature_thresh * 2.0:
             return 1
         if curv > self.curvature_thresh:
-            return max(1, base_interval // 2)
+            return max(1, min(2, base_interval // 2))
         return max(1, int(base_interval))
 
     def can_forecast(self, key: str) -> bool:
@@ -281,7 +282,7 @@ class TaylorSeerForecaster:
         for k in range(1, eff_order + 1):
             basis *= t_target - knots[k - 1][0]
             if basis != 0.0:
-                acc = acc + diffs[k] * basis
+                acc.add_(diffs[k], alpha=basis)
 
         self.forecasts += 1
         pred = acc.to(out_dtype)
@@ -328,15 +329,13 @@ class TeaCacheGate:
 
         rel = _tensor_rel_l1(modulated_input, prev)
         self.last_rel_l1 = rel
-        accum = self._accum_drift.get(key, 0.0) + rel
-        if accum >= self.rel_l1_thresh:
+        self._accum_drift[key] = rel
+        if rel >= self.rel_l1_thresh:
             self._prev_mod_input[key] = modulated_input.detach().clone()
             self._accum_drift[key] = 0.0
             self.full_steps += 1
             return True
 
-        self._prev_mod_input[key] = modulated_input.detach().clone()
-        self._accum_drift[key] = accum
         self.cached_steps += 1
         return False
 
@@ -364,21 +363,25 @@ class MagCacheGate:
         self.eps = float(eps)
 
         self._last_norm: dict[str, float] = {}
+        self._last_full_step: dict[str, int] = {}
         self._gamma: dict[str, float] = {}
         self._accum_drift: dict[str, float] = {}
         self._consec_skips: dict[str, int] = {}
         self._calibrated: dict[str, bool] = {}
         self._prev_probe: dict[str, torch.Tensor] = {}
+        self._prev_probe_vel: dict[str, torch.Tensor] = {}
         self.full_steps: int = 0
         self.cached_steps: int = 0
 
     def reset(self) -> None:
         self._last_norm.clear()
+        self._last_full_step.clear()
         self._gamma.clear()
         self._accum_drift.clear()
         self._consec_skips.clear()
         self._calibrated.clear()
         self._prev_probe.clear()
+        self._prev_probe_vel.clear()
         self.full_steps = 0
         self.cached_steps = 0
 
@@ -390,12 +393,14 @@ class MagCacheGate:
         *,
         probe_input: torch.Tensor | None = None,
     ) -> float:
-        """Update single-sample calibrated decay ratio gamma_t from a full-compute residual."""
-        del step_idx
+        """Update single-sample calibrated per-step decay ratio gamma_t from a full-compute residual."""
         cur_norm = max(self.eps, _tensor_l2_norm(residual))
         prev_norm = self._last_norm.get(key)
+        prev_step = self._last_full_step.get(key)
+        dt = float(step_idx - prev_step) if prev_step is not None else 1.0
+        eff_dt = max(1.0, dt)
         if prev_norm is not None and prev_norm > self.eps:
-            raw_gamma = cur_norm / prev_norm
+            raw_gamma = (cur_norm / prev_norm) ** (1.0 / eff_dt)
             clamped = float(min(2.5, max(0.25, raw_gamma)))
             if self._calibrated.get(key, False):
                 # Smooth EMA update after initial single-sample calibration
@@ -407,8 +412,14 @@ class MagCacheGate:
             self._gamma.setdefault(key, 1.0)
 
         if probe_input is not None and probe_input.numel() > 0:
+            prev_p = self._prev_probe.get(key)
+            if prev_p is not None and prev_p.shape == probe_input.shape and dt > 0.0:
+                self._prev_probe_vel[key] = (probe_input.detach() - prev_p) / eff_dt
+            else:
+                self._prev_probe_vel.pop(key, None)
             self._prev_probe[key] = probe_input.detach().clone()
         self._last_norm[key] = cur_norm
+        self._last_full_step[key] = int(step_idx)
         self._accum_drift[key] = 0.0
         self._consec_skips[key] = 0
         self.full_steps += 1
@@ -426,9 +437,6 @@ class MagCacheGate:
                 self._prev_probe[key] = probe_input.detach().clone()
             return True
         if self._consec_skips.get(key, 0) >= self.max_consecutive_skips:
-            if has_probe:
-                assert probe_input is not None
-                self._prev_probe[key] = probe_input.detach().clone()
             return True
 
         g = self._gamma.get(key, 1.0)
@@ -440,22 +448,25 @@ class MagCacheGate:
             if prev_probe is not None:
                 if prev_probe.shape != probe_input.shape:
                     self._prev_probe[key] = probe_input.detach().clone()
+                    self._prev_probe_vel.pop(key, None)
                     return True
+                dt = max(1.0, float(step_idx - self._last_full_step.get(key, step_idx - 1)))
                 input_spike = _tensor_rel_l1(probe_input, prev_probe)
-                if not math.isfinite(input_spike):
-                    self._prev_probe[key] = probe_input.detach().clone()
+                if not math.isfinite(input_spike) or input_spike >= self.mag_thresh * max(1.0, dt):
                     return True
-                step_drift = max(step_drift, input_spike)
+                prev_vel = self._prev_probe_vel.get(key)
+                if prev_vel is not None and prev_vel.shape == probe_input.shape:
+                    expected = prev_probe + prev_vel * dt
+                    accel_spike = _tensor_rel_l1(probe_input, expected)
+                    if not math.isfinite(accel_spike):
+                        return True
+                    step_drift = max(step_drift, accel_spike)
+                else:
+                    step_drift = max(step_drift, input_spike / dt)
         next_accum = self._accum_drift.get(key, 0.0) + step_drift
         if not math.isfinite(next_accum) or next_accum >= self.mag_thresh:
-            if has_probe:
-                assert probe_input is not None
-                self._prev_probe[key] = probe_input.detach().clone()
             return True
 
-        if has_probe:
-            assert probe_input is not None
-            self._prev_probe[key] = probe_input.detach().clone()
         self._accum_drift[key] = next_accum
         self._consec_skips[key] = self._consec_skips.get(key, 0) + 1
         self.cached_steps += 1
@@ -971,6 +982,9 @@ class NexusDiffusionAccelerator:
         mag_thresh: float = 0.24,
         max_consecutive_skips: int = 3,
         curvature_thresh: float = 0.75,
+        adaptive_horizon: bool = True,
+        err_tol: float = 0.02,
+        max_interval: int = 8,
         auto_wrap: bool = True,
         offload_scheduler: StageOffloadScheduler | None = None,
     ) -> None:
@@ -995,6 +1009,9 @@ class NexusDiffusionAccelerator:
         self.mag_thresh = float(mag_thresh)
         self.max_consecutive_skips = max(1, int(max_consecutive_skips))
         self.curvature_thresh = float(curvature_thresh)
+        self.adaptive_horizon = bool(adaptive_horizon)
+        self.err_tol = float(err_tol)
+        self.max_interval = max(self.cache_interval, int(max_interval))
         self.enabled: bool = method != "none"
 
         self.forecaster = TaylorSeerForecaster(order=self.order, curvature_thresh=self.curvature_thresh)
@@ -1014,6 +1031,7 @@ class NexusDiffusionAccelerator:
         self._step_skip_active: bool = False
         self._step_level_active: bool = False
         self._last_full_step: float = -1e12
+        self._adaptive_interval: dict[str, int] = {}
         self._stats = DiffusionStats(method=self.method, order=self.order)
 
         if model is not None and auto_wrap and self.enabled:
@@ -1029,6 +1047,7 @@ class NexusDiffusionAccelerator:
         self._step_skip_active = False
         self._step_level_active = False
         self._last_full_step = -1e12
+        self._adaptive_interval.clear()
         self._stats = DiffusionStats(method=self.method, order=self.order)
 
     def auto_wrap_model(self, model: nn.Module) -> int:
@@ -1070,7 +1089,8 @@ class NexusDiffusionAccelerator:
             return False
         if not self.forecaster.can_forecast(key):
             return False
-        eff_interval = self.forecaster.recommended_interval(key, self.cache_interval)
+        base_interval = self._adaptive_interval.get(key, self.cache_interval) if self.adaptive_horizon else self.cache_interval
+        eff_interval = self.forecaster.recommended_interval(key, base_interval)
         if self.method == "taylor":
             return (float(step_idx) - self._last_full_step) < eff_interval
         if self.method == "teacache":
@@ -1165,18 +1185,18 @@ class NexusDiffusionAccelerator:
             valid_delta = True
             if self.method == "teacache":
                 delta = self.forecaster._diffs[cache_key][0]
+                if not bool(torch.isfinite(delta).all().item()):
+                    valid_delta = False
             elif self.method == "magcache":
                 delta = self.magcache.scale_residual(cache_key, self.forecaster._diffs[cache_key][0])
+                if not bool(torch.isfinite(delta).all().item()):
+                    valid_delta = False
             else:
                 is_forecast = True
                 fb_before = self.forecaster.non_finite_fallbacks
                 delta = self.forecaster.forecast(cache_key, step_idx)
                 if self.forecaster.non_finite_fallbacks > fb_before:
                     valid_delta = False
-            if valid_delta and not bool(torch.isfinite(delta).all().item()):
-                if is_forecast:
-                    self.forecaster.non_finite_fallbacks += 1
-                valid_delta = False
             if valid_delta:
                 if is_forecast:
                     self._stats.forecast_steps += 1
@@ -1228,6 +1248,25 @@ class NexusDiffusionAccelerator:
 
         if torch.is_tensor(out) and out.shape == x.shape:
             residual = out - x
+            # Closed-loop a-posteriori RK/Richardson adaptive horizon before updating knots.
+            if (
+                self.adaptive_horizon
+                and self.method in ("taylor", "taylor_teacache", "taylor_magcache")
+                and step_idx >= self.warmup_steps
+                and self.forecaster.can_forecast(cache_key)
+                and self._last_full_step > -1e11
+            ):
+                fb_before = self.forecaster.non_finite_fallbacks
+                pred_at_t = self.forecaster.forecast(cache_key, step_idx)
+                if self.forecaster.non_finite_fallbacks == fb_before and pred_at_t.shape == residual.shape:
+                    e_num = _tensor_l2_norm(residual - pred_at_t)
+                    e_den = _tensor_l2_norm(residual) + 1e-6
+                    e_rel = e_num / e_den
+                    if math.isfinite(e_rel):
+                        h_prev = max(1.0, float(step_idx) - self._last_full_step)
+                        eff_ord = max(1, self.forecaster.recommended_order(cache_key))
+                        h_raw = h_prev * ((self.err_tol / max(e_rel, 1e-6)) ** (1.0 / float(eff_ord + 1)))
+                        self._adaptive_interval[cache_key] = max(1, min(self.max_interval, int(round(h_raw))))
             self.forecaster.update(cache_key, step_idx, residual)
             if self.method in ("magcache", "taylor_magcache"):
                 self.magcache.observe_full(cache_key, step_idx, residual, probe_input=probe_tensor)

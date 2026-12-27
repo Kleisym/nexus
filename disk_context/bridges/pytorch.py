@@ -2,6 +2,8 @@
 
 ``torch`` is imported lazily on use so ``disk_context`` has zero hard
 dependencies beyond ``numpy`` and the Python standard library.
+Compatible with PyTorch <= 2.2 (uses ``torch.int16`` view when ``torch.uint16``
+is unsupported) and guards against read-only NumPy arrays.
 """
 
 from __future__ import annotations
@@ -25,8 +27,24 @@ def _require_torch() -> Any:
         ) from exc
 
 
+def _bf16_tensor_to_u16_np(cpu_t: Any, torch: Any) -> np.ndarray:
+    """Zero-copy BF16 -> NumPy ``uint16`` compatible with PyTorch <= 2.2."""
+    # torch.int16 view works on every PyTorch version; .view(np.uint16) is zero-copy!
+    i16_np = cpu_t.view(torch.int16).numpy()
+    return i16_np.view(np.uint16)
+
+
+def _u16_np_to_bf16_tensor(arr: np.ndarray, torch: Any) -> Any:
+    """Convert NumPy ``uint16`` BF16 bits to ``torch.bfloat16`` compatible with PyTorch <= 2.2."""
+    u16_c = np.ascontiguousarray(arr, dtype=np.uint16)
+    if not u16_c.flags.writeable:
+        u16_c = u16_c.copy()
+    i16_c = u16_c.view(np.int16)
+    return torch.from_numpy(i16_c).view(torch.bfloat16)
+
+
 def tensor_to_numpy_exact(t: Any, *, mode: str) -> tuple[np.ndarray, Any, Any]:
-    """Convert a PyTorch tensor to NumPy using zero-copy BF16 uint16 view on CPU.
+    """Convert a PyTorch tensor to NumPy using zero-copy BF16 bit view on CPU.
 
     Returns ``(np_array, original_device, original_dtype)``.
     """
@@ -40,8 +58,7 @@ def tensor_to_numpy_exact(t: Any, *, mode: str) -> tuple[np.ndarray, Any, Any]:
         cpu_t = cpu_t.contiguous()
 
     if dt == torch.bfloat16:
-        # Zero-copy uint16 bit view on CPU for bit-exact BF16 storage
-        u16_np = cpu_t.view(torch.uint16).numpy()
+        u16_np = _bf16_tensor_to_u16_np(cpu_t, torch)
         if mode == MODE_BF16_EXACT:
             return u16_np, dev, dt
         return bf16_u16_to_f32(u16_np), dev, dt
@@ -55,14 +72,32 @@ def numpy_to_tensor_like(arr: np.ndarray, *, device: Any, dtype: Any) -> Any:
     torch = _require_torch()
     if dtype == torch.bfloat16:
         if arr.dtype == np.uint16:
-            t = torch.from_numpy(np.ascontiguousarray(arr, dtype=np.uint16)).view(torch.bfloat16)
+            t = _u16_np_to_bf16_tensor(arr, torch)
         else:
-            t = torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).to(torch.bfloat16)
+            f32_c = np.ascontiguousarray(arr, dtype=np.float32)
+            if not f32_c.flags.writeable:
+                f32_c = f32_c.copy()
+            t = torch.from_numpy(f32_c).to(torch.bfloat16)
     else:
-        t = torch.from_numpy(np.ascontiguousarray(arr)).to(dtype)
+        c_arr = np.ascontiguousarray(arr)
+        if not c_arr.flags.writeable:
+            c_arr = c_arr.copy()
+        t = torch.from_numpy(c_arr).to(dtype)
     if device is not None and device.type != "cpu":
         t = t.to(device)
     return t
+
+
+def _unwrap_single_batch(t: Any, name: str) -> tuple[Any, bool]:
+    if t.ndim == 4:
+        b = int(t.shape[0])
+        if b != 1:
+            raise ValueError(
+                f"PyTorchDiskKVCache stores a single sequence (B=1); got {name} with batch size B={b}. "
+                "Use DiskOffloadHFCache for batched B>1 sequences."
+            )
+        return t[0], True
+    return t, False
 
 
 class PyTorchDiskKVCache:
@@ -103,8 +138,8 @@ class PyTorchDiskKVCache:
         flush_partial: bool = False,
     ) -> list[int]:
         """Append ``[H_kv, T, D]`` (or ``[B=1, H_kv, T, D]``) PyTorch tensors."""
-        k_t = key_states[0] if key_states.ndim == 4 and key_states.shape[0] == 1 else key_states
-        v_t = value_states[0] if value_states.ndim == 4 and value_states.shape[0] == 1 else value_states
+        k_t, _ = _unwrap_single_batch(key_states, "key_states")
+        v_t, _ = _unwrap_single_batch(value_states, "value_states")
         k_np, dev, dt = tensor_to_numpy_exact(k_t, mode=self.store.mode)
         v_np, _, _ = tensor_to_numpy_exact(v_t, mode=self.store.mode)
         self._last_device = dev
@@ -122,11 +157,7 @@ class PyTorchDiskKVCache:
         inv_sqrt_d: Optional[float] = None,
     ) -> tuple[Any, dict[str, Any]]:
         """Run streaming disk attention directly for a PyTorch query tensor."""
-        squeeze_b = False
-        q_t = query_states
-        if q_t.ndim == 4 and q_t.shape[0] == 1:
-            q_t = q_t[0]
-            squeeze_b = True
+        q_t, squeeze_b = _unwrap_single_batch(query_states, "query_states")
         q_np, dev, dt = tensor_to_numpy_exact(q_t, mode="fp32_exact")
         out_np, stats = self.store.attend(
             q_np.astype(np.float32, copy=False),
@@ -141,16 +172,53 @@ class PyTorchDiskKVCache:
             out_t = out_t.unsqueeze(0)
         return out_t, stats
 
-    def get_page_tensors(self, page_idx: int, *, device: Any = None, dtype: Any = None) -> tuple[Any, Any]:
-        k_np, v_np = self.store.get_page_kv(page_idx)
+    def get_page_tensors(
+        self, page_idx: int, *, device: Any = None, dtype: Any = None
+    ) -> tuple[Any, Any]:
+        """Load one page preserving exact raw BF16 ``uint16`` patterns without FP32 roundtrip."""
+        torch = _require_torch()
         dev = self._last_device if device is None else device
         dt = self._last_dtype if dtype is None else dtype
-        torch = _require_torch()
         if dt is None:
             dt = torch.float32
+        if self.store.mode == MODE_BF16_EXACT and dt == torch.bfloat16:
+            k_u16, v_u16 = self.store.get_page_bf16_u16(page_idx)
+            return (
+                numpy_to_tensor_like(k_u16, device=dev, dtype=dt),
+                numpy_to_tensor_like(v_u16, device=dev, dtype=dt),
+            )
+        k_np, v_np = self.store.get_page_kv(page_idx)
         return (
             numpy_to_tensor_like(k_np, device=dev, dtype=dt),
             numpy_to_tensor_like(v_np, device=dev, dtype=dt),
+        )
+
+    def crop(self, max_length: int) -> int:
+        return self.store.crop(max_length)
+
+    def compact_tree_slots(self, prefix_len: int, accepted_nodes: Sequence[int]) -> int:
+        return self.store.compact_tree_slots(prefix_len, accepted_nodes)
+
+    def clear(self) -> None:
+        self.store.clear()
+
+    def seal(self) -> Optional[int]:
+        return self.store.seal()
+
+    def prefetch_pages_async(self, page_indices: Sequence[int]) -> int:
+        return self.store.prefetch_pages_async(page_indices)
+
+    def compact_vault(
+        self,
+        *,
+        min_dead_ratio: Optional[float] = None,
+        verify_crc: bool = True,
+        fsync: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        return self.store.compact_vault(
+            min_dead_ratio=min_dead_ratio,
+            verify_crc=verify_crc,
+            fsync=fsync,
         )
 
     def flush_to_disk(self) -> None:

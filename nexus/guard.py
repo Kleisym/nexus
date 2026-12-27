@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional, Sequence
@@ -396,8 +395,66 @@ class GuardVerdict:
     detail: str = ""
 
 
+_OK_VERDICT = GuardVerdict(ok=True)
 _TABLE_PIPE_CHARS = frozenset("|│║┃")
 _TABLE_STRUCT_CHARS = frozenset("|-:+=\t\r\n │║┃─━┌┐└┘├┤┬┴┼═╔╗╚╝╠╣╦╩╬")
+_ASCII_CLASS: tuple[int, ...] = tuple(
+    (1 if chr(i).isspace() else 0)
+    | (2 if i == 10 else 0)
+    | (4 if i == 13 else 0)
+    | (8 if chr(i) in _TABLE_PIPE_CHARS else 0)
+    | (16 if chr(i).isalnum() else 0)
+    | (32 if chr(i) in _TABLE_STRUCT_CHARS else 0)
+    for i in range(128)
+)
+
+_GUARD_REASON_MAP: dict[int, str] = {
+    0: "",
+    1: "repeat_single",
+    2: "repeat_short",
+    3: "repeat_long",
+    4: "repeat_ngram16",
+    5: "whitespace_collapse",
+    6: "newline_collapse",
+    7: "empty_table_struct_collapse",
+    8: "empty_table_rows",
+    9: "pipe_density_collapse",
+    10: "empty_logits",
+    11: "nan_inf_logits",
+    12: "constant_logits",
+}
+
+
+def _parse_native_guard_result(res: Any) -> tuple[bool, int, int, int, int, int, int]:
+    if isinstance(res, dict):
+        return (
+            bool(res.get("ok", True)),
+            int(res.get("reason_code", 0)),
+            int(res.get("trigger_index", 0)),
+            int(res.get("trim_chars", 0)),
+            int(res.get("trim_tokens", 0)),
+            int(res.get("detail_a", 0)),
+            int(res.get("detail_b", 0)),
+        )
+    if isinstance(res, (tuple, list)) and len(res) >= 5:
+        return (
+            bool(res[0]),
+            int(res[1]),
+            int(res[2]),
+            int(res[3]),
+            int(res[4]),
+            int(res[5]) if len(res) > 5 else 0,
+            int(res[6]) if len(res) > 6 else 0,
+        )
+    return (
+        bool(getattr(res, "ok", True)),
+        int(getattr(res, "reason_code", 0)),
+        int(getattr(res, "trigger_index", 0)),
+        int(getattr(res, "trim_chars", 0)),
+        int(getattr(res, "trim_tokens", 0)),
+        int(getattr(res, "detail_a", 0)),
+        int(getattr(res, "detail_b", 0)),
+    )
 
 
 class DegenerationGuard:
@@ -413,6 +470,11 @@ class DegenerationGuard:
         * `empty_table_rows >= max_empty_table_rows` (6) consecutive lines
           with `has_pipe and not has_alnum`
         * rolling 128-char window with `pipe_count >= 24` and `alnum_count / 128 < 0.08`
+
+    Pure-Python path uses a lazy-compacted `prev_same` occurrence chain and
+    128-entry `_ASCII_CLASS` bitmask. Optional C++20 acceleration (`use_native=True`)
+    accelerates `observe_batch()` and `check_logits()` whenever exported by
+    `nexus.native_ffi`.
     """
 
     def __init__(
@@ -423,6 +485,7 @@ class DegenerationGuard:
         max_consec_ws: int = 96,
         max_empty_table_rows: int = 6,
         recovery: str = "stop",
+        use_native: bool = True,
     ) -> None:
         self.max_repeat_single = max(2, int(max_repeat_single))
         self.max_repeat_short = max(2, int(max_repeat_short))
@@ -430,12 +493,24 @@ class DegenerationGuard:
         self.max_consec_ws = max(8, int(max_consec_ws))
         self.max_empty_table_rows = max(2, int(max_empty_table_rows))
         self.recovery = str(recovery).strip().lower()
+        self.use_native = bool(use_native)
 
-        # Sequence ring state (bounded O(1))
-        self._tokens: deque[int] = deque(maxlen=512)
-        self._tok_lens: deque[int] = deque(maxlen=512)
-        self._ngram_window: deque[tuple[int, ...]] = deque(maxlen=241)  # 256 - 16 + 1
-        self._ngram_counts: dict[tuple[int, ...], int] = {}
+        # Sequence lazy-compacted prev_same occurrence chain (bounded O(1))
+        self._win_cap: int = max(
+            512,
+            self.max_repeat_single,
+            8 * self.max_repeat_short,
+            64 * self.max_repeat_long,
+            256,
+        )
+        self._compact_at: int = self._win_cap * 2
+        self._base: int = 0
+        self._tokens: list[int] = []
+        self._tok_lens: list[int] = []
+        self._prev_same: list[int] = []
+        self._last_pos: dict[int, int] = {}
+        self._last_tok: Optional[int] = None
+        self._run_len: int = 0
 
         # Character FSM state (bounded O(1), regex-free)
         self._consec_ws: int = 0
@@ -445,9 +520,12 @@ class DegenerationGuard:
         self._line_has_pipe: bool = False
         self._line_has_alnum: bool = False
         self._empty_table_rows: int = 0
-        self._win_128: deque[int] = deque(maxlen=128)  # 0=other, 1=pipe, 2=alnum
+        self._win_buf: list[int] = [0] * 128  # 0=other, 1=pipe, 2=alnum
+        self._win_pos: int = 0
+        self._win_len: int = 0
         self._win_pipes: int = 0
         self._win_alnum: int = 0
+        self._win_non_alnum_ok: bool = True  # True while _win_pipes < 24
 
         # Lifetime telemetry counters
         self._nan_inf_events: int = 0
@@ -458,12 +536,61 @@ class DegenerationGuard:
         self._chars_observed: int = 0
         self._last_reason: str = ""
 
+        # Optional native C++20 guard handle
+        self._native: Any = None
+        self._native_free_fn: Any = None
+        self._native_reset_fn: Any = None
+        self._native_batch_fn: Any = None
+        self._native_logits_fn: Any = None
+        self._native_synced_tokens: int = 0
+        if self.use_native:
+            try:
+                from . import native_ffi as ffi
+
+                logits_fn = getattr(ffi, "guard_check_logits_f32", None)
+                if callable(logits_fn):
+                    self._native_logits_fn = logits_fn
+                create_fn = getattr(ffi, "guard_create", None)
+                free_fn = getattr(ffi, "guard_free", None)
+                if callable(create_fn) and callable(free_fn):
+                    handle = create_fn(
+                        self.max_repeat_single,
+                        self.max_repeat_short,
+                        self.max_repeat_long,
+                        self.max_consec_ws,
+                        self.max_empty_table_rows,
+                    )
+                    if handle:
+                        self._native = handle
+                        self._native_free_fn = free_fn
+                        self._native_reset_fn = getattr(ffi, "guard_reset", None)
+                        self._native_batch_fn = getattr(ffi, "guard_observe_batch", None)
+            except Exception:
+                self._native = None
+
+    def close(self) -> None:
+        handle = self._native
+        free_fn = self._native_free_fn
+        self._native = None
+        self._native_free_fn = None
+        if handle and callable(free_fn):
+            try:
+                free_fn(handle)
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        self.close()
+
     def reset(self, *, reset_stats: bool = False) -> None:
         """Reset per-turn ring buffers and text FSM state."""
+        self._base = 0
         self._tokens.clear()
         self._tok_lens.clear()
-        self._ngram_window.clear()
-        self._ngram_counts.clear()
+        self._prev_same.clear()
+        self._last_pos.clear()
+        self._last_tok = None
+        self._run_len = 0
 
         self._consec_ws = 0
         self._consec_newlines = 0
@@ -472,9 +599,19 @@ class DegenerationGuard:
         self._line_has_pipe = False
         self._line_has_alnum = False
         self._empty_table_rows = 0
-        self._win_128.clear()
+        self._win_buf = [0] * 128
+        self._win_pos = 0
+        self._win_len = 0
         self._win_pipes = 0
         self._win_alnum = 0
+        self._win_non_alnum_ok = True
+        self._native_synced_tokens = 0
+
+        if self._native is not None and callable(self._native_reset_fn):
+            try:
+                self._native_reset_fn(self._native, bool(reset_stats))
+            except Exception:
+                pass
 
         if reset_stats:
             self._nan_inf_events = 0
@@ -512,6 +649,28 @@ class DegenerationGuard:
             self._nan_inf_events += 1
             return self._fail("empty_logits", "Logits array is empty", exc_cls=NaNLogitsError)
 
+        if callable(self._native_logits_fn) and arr.dtype == np.float32:
+            try:
+                ok, rcode, _idx, tc, tt, da, db = _parse_native_guard_result(self._native_logits_fn(arr))
+                if ok:
+                    return _OK_VERDICT
+                reason = _GUARD_REASON_MAP.get(rcode, "nan_inf_logits")
+                if reason in ("empty_logits", "nan_inf_logits"):
+                    self._nan_inf_events += 1
+                else:
+                    self._degeneration_events += 1
+                return self._fail(
+                    reason,
+                    f"Native logits check failed (code={rcode}, detail_a={da}, detail_b={db})",
+                    trim_chars=tc,
+                    trim_tokens=tt,
+                    exc_cls=NaNLogitsError,
+                )
+            except NexusIntegrityError:
+                raise
+            except Exception:
+                pass
+
         finite_mask = np.isfinite(arr)
         if not bool(finite_mask.all()):
             bad = int(arr.size - int(np.count_nonzero(finite_mask)))
@@ -542,222 +701,487 @@ class DegenerationGuard:
                         exc_cls=NaNLogitsError,
                     )
 
-        return GuardVerdict(ok=True)
+        return _OK_VERDICT
 
     def _trim_chars_for_tokens(self, n_tokens: int) -> int:
         if n_tokens <= 0 or not self._tok_lens:
             return 0
-        lens = list(self._tok_lens)
-        k = min(n_tokens, len(lens))
-        return sum(lens[-k:])
+        k = min(n_tokens, len(self._tok_lens))
+        return sum(self._tok_lens[-k:])
 
-    def _check_periodic_repeat(self, tail: list[int]) -> Optional[tuple[str, int, str]]:
-        n = len(tail)
-        # Period 1: single token repeat
-        r1 = self.max_repeat_single
-        if n >= r1:
-            last = tail[-1]
-            ok_rep = True
-            for i in range(n - r1, n - 1):
-                if tail[i] != last:
-                    ok_rep = False
-                    break
-            if ok_rep:
-                return (
-                    "repeat_single",
-                    r1 - 1,
-                    f"Token {last} repeated >= {r1} consecutive times",
-                )
+    def _compact_tokens(self) -> None:
+        drop = self._win_cap
+        del self._tokens[:drop]
+        del self._tok_lens[:drop]
+        del self._prev_same[:drop]
+        new_base = self._base + drop
+        self._base = new_base
+        if len(self._last_pos) > self._win_cap:
+            self._last_pos = {k: v for k, v in self._last_pos.items() if v >= new_base}
 
-        # Period 2..8: short periodic cycle
-        rs = self.max_repeat_short
-        for p in range(2, 9):
-            span = p * rs
-            if n < span:
-                break
-            start = n - span
-            cmp_len = p * (rs - 1)
-            matched = True
-            for k in range(cmp_len):
-                if tail[start + k] != tail[start + k + p]:
-                    matched = False
-                    break
-            if matched:
-                return (
-                    "repeat_short",
-                    p * (rs - 1),
-                    f"Periodic token loop period={p} repeated >= {rs} times",
-                )
-
-        # Period 9..64: long periodic cycle
-        rl = self.max_repeat_long
-        for p in range(9, 65):
-            span = p * rl
-            if n < span:
-                break
-            start = n - span
-            cmp_len = p * (rl - 1)
-            matched = True
-            for k in range(cmp_len):
-                if tail[start + k] != tail[start + k + p]:
-                    matched = False
-                    break
-            if matched:
-                return (
-                    "repeat_long",
-                    p * (rl - 1),
-                    f"Periodic token loop period={p} repeated >= {rl} times",
-                )
-
-        return None
-
-    def observe(self, token_id: Optional[int], text_delta: str = "") -> GuardVerdict:
-        """Observe one newly emitted token (or text-only delta when token_id is None) in O(1) time."""
-        txt = str(text_delta) if text_delta else ""
-        if token_id is not None:
-            tid = int(token_id)
-            self._tokens.append(tid)
-            self._tok_lens.append(len(txt))
-            self._tokens_observed += 1
-
-            tail = list(self._tokens)
-
-            # 1a. Multi-scale periodic repetition detection
-            rep = self._check_periodic_repeat(tail)
-            if rep is not None:
-                reason, trim_tok, detail = rep
+    def observe_batch(
+        self,
+        token_ids: Sequence[int] | np.ndarray | None,
+        text_deltas: Optional[Sequence[str]] = None,
+    ) -> GuardVerdict:
+        """Screen a batch of tokens (and optional text deltas) using C++20 native fast path if available."""
+        if (
+            self._native is not None
+            and callable(self._native_batch_fn)
+            and self._native_synced_tokens == self._tokens_observed
+            and self._chars_observed == 0
+        ):
+            try:
+                tok_arr = None if token_ids is None else np.ascontiguousarray(token_ids, dtype=np.int64).ravel()
+                utf8_concat: bytes | None = None
+                utf8_offsets: np.ndarray | None = None
+                n_tok = 0 if tok_arr is None else int(tok_arr.size)
+                if text_deltas is not None:
+                    n_tok = max(n_tok, len(text_deltas))
+                    parts = [s.encode("utf-8") if s else b"" for s in text_deltas]
+                    utf8_concat = b"".join(parts)
+                    offs = np.empty(len(parts) + 1, dtype=np.uint32)
+                    offs[0] = 0
+                    cur = 0
+                    for i, pb in enumerate(parts):
+                        cur += len(pb)
+                        offs[i + 1] = cur
+                    utf8_offsets = offs
+                res = self._native_batch_fn(self._native, tok_arr, utf8_concat, utf8_offsets, n_tok)
+                ok, rcode, trig_idx, tc, tt, da, db = _parse_native_guard_result(res)
+                if tok_arr is not None:
+                    self._tokens_observed += int(trig_idx + 1) if (not ok and n_tok > 0) else int(tok_arr.size)
+                    self._native_synced_tokens = self._tokens_observed
+                if text_deltas is not None:
+                    limit = (trig_idx + 1) if not ok else len(text_deltas)
+                    self._chars_observed += sum(len(s) for s in text_deltas[:limit] if s)
+                if ok:
+                    return _OK_VERDICT
+                reason = _GUARD_REASON_MAP.get(rcode, "repeat_single")
                 self._degeneration_events += 1
                 return self._fail(
                     reason,
-                    detail,
-                    trim_chars=self._trim_chars_for_tokens(trim_tok),
-                    trim_tokens=trim_tok,
+                    f"Native guard triggered at index={trig_idx} (code={rcode}, detail_a={da}, detail_b={db})",
+                    trim_chars=tc,
+                    trim_tokens=tt,
                 )
+            except NexusIntegrityError:
+                raise
+            except Exception:
+                pass
 
-            # 1b. 16-gram phrase appearing >= 5 times within last 256 tokens
-            if len(tail) >= 16:
-                ng = tuple(tail[-16:])
-                if len(self._ngram_window) == self._ngram_window.maxlen:
-                    old = self._ngram_window.popleft()
-                    cnt_old = self._ngram_counts.get(old, 0) - 1
-                    if cnt_old <= 0:
-                        self._ngram_counts.pop(old, None)
-                    else:
-                        self._ngram_counts[old] = cnt_old
-                self._ngram_window.append(ng)
-                cnt_new = self._ngram_counts.get(ng, 0) + 1
-                self._ngram_counts[ng] = cnt_new
-                if cnt_new >= 5:
+        if token_ids is None:
+            if text_deltas:
+                for txt in text_deltas:
+                    v = self.observe(None, txt)
+                    if not v.ok:
+                        return v
+            return _OK_VERDICT
+
+        n = len(token_ids)
+        if text_deltas is None:
+            for i in range(n):
+                v = self.observe(int(token_ids[i]), "")
+                if not v.ok:
+                    return v
+        else:
+            for i in range(n):
+                v = self.observe(int(token_ids[i]), text_deltas[i] if i < len(text_deltas) else "")
+                if not v.ok:
+                    return v
+        return _OK_VERDICT
+
+    def observe(self, token_id: Optional[int], text_delta: str = "") -> GuardVerdict:
+        """Observe one newly emitted token (or text-only delta when token_id is None) in O(1) time."""
+        # 1. Token stream check (lazy-compacted prev_same occurrence chain)
+        if token_id is not None:
+            tid = token_id if type(token_id) is int else int(token_id)
+            toks = self._tokens
+            n_prev = len(toks)
+            if n_prev >= self._compact_at:
+                self._compact_tokens()
+                n_prev = len(toks)
+            base = self._base
+            cur_abs = base + n_prev
+            last_pos = self._last_pos
+            prev = last_pos.get(tid, -1)
+            toks.append(tid)
+            self._prev_same.append(prev)
+            last_pos[tid] = cur_abs
+            self._tokens_observed += 1
+
+            # 1a. Period 1: O(1) run-length counter
+            if tid == self._last_tok:
+                run_len = self._run_len + 1
+                self._run_len = run_len
+                if run_len >= self.max_repeat_single:
+                    self._tok_lens.append(len(text_delta) if text_delta else 0)
+                    self._degeneration_events += 1
+                    trim_tok = self.max_repeat_single - 1
+                    return self._fail(
+                        "repeat_single",
+                        f"Token {tid} repeated >= {self.max_repeat_single} consecutive times",
+                        trim_chars=self._trim_chars_for_tokens(trim_tok),
+                        trim_tokens=trim_tok,
+                    )
+            else:
+                self._last_tok = tid
+                self._run_len = 1
+
+            # 1b. Occurrence-chain walk covering periodic loops (p=2..64) & 16-gram (>=5 in 256)
+            if prev >= base and (cur_abs - prev) <= 240:
+                n = n_prev + 1
+                rs = self.max_repeat_short
+                rl = self.max_repeat_long
+                prev_same = self._prev_same
+                prev_tok = toks[n - 2] if n >= 2 else None
+                ng_hits = 0
+                q = prev
+                while q >= base:
+                    d = cur_abs - q
+                    if d > 240:
+                        break
+                    if 2 <= d <= 64:
+                        need = rs if d <= 8 else rl
+                        span = d * need
+                        if n >= span:
+                            s0 = n - span
+                            if toks[s0 : n - d] == toks[s0 + d : n]:
+                                self._tok_lens.append(len(text_delta) if text_delta else 0)
+                                self._degeneration_events += 1
+                                trim_tok = d * (need - 1)
+                                reason = "repeat_short" if d <= 8 else "repeat_long"
+                                return self._fail(
+                                    reason,
+                                    f"Periodic token loop period={d} repeated >= {need} times",
+                                    trim_chars=self._trim_chars_for_tokens(trim_tok),
+                                    trim_tokens=trim_tok,
+                                )
+                    q_idx = q - base
+                    if n >= 16 and q_idx >= 15 and toks[q_idx - 1] == prev_tok:
+                        if toks[q_idx - 15 : q_idx] == toks[n - 16 : n - 1]:
+                            ng_hits += 1
+                    q = prev_same[q_idx]
+                if ng_hits >= 4:
+                    self._tok_lens.append(len(text_delta) if text_delta else 0)
                     self._degeneration_events += 1
                     return self._fail(
                         "repeat_ngram16",
-                        f"16-gram phrase appeared {cnt_new} times within last 256 tokens",
+                        f"16-gram phrase appeared {ng_hits + 1} times within last 256 tokens",
                         trim_chars=self._trim_chars_for_tokens(16),
                         trim_tokens=16,
                     )
 
+            # Fast return for single ASCII alnum char (common decode path).
+            if text_delta:
+                if text_delta.__class__ is str and len(text_delta) == 1:
+                    o = ord(text_delta)
+                    if o < 128 and _ASCII_CLASS[o] == 16:
+                        self._tok_lens.append(1)
+                        self._chars_observed += 1
+                        if self._consec_ws or self._consec_newlines or self._consec_table_struct:
+                            self._consec_ws = 0
+                            self._consec_newlines = 0
+                            self._consec_table_struct = 0
+                            self._consec_table_pipes = 0
+                        self._line_has_alnum = True
+                        if self._win_non_alnum_ok:
+                            if self._win_len == 128:
+                                wp = self._win_pos
+                                ev = self._win_buf[wp]
+                                if ev != 2:
+                                    if ev == 1:
+                                        self._win_pipes -= 1
+                                    self._win_buf[wp] = 2
+                                    self._win_alnum += 1
+                                self._win_pos = (wp + 1) & 127
+                            else:
+                                wp = self._win_pos
+                                self._win_buf[wp] = 2
+                                self._win_alnum += 1
+                                self._win_len += 1
+                                self._win_pos = (wp + 1) & 127
+                            return _OK_VERDICT
+                self._tok_lens.append(len(text_delta))
+            else:
+                self._tok_lens.append(0)
+                return _OK_VERDICT
+
         # 2. Regex-free O(1) whitespace / empty-table / pipe-collapse FSM
-        if txt:
-            self._chars_observed += len(txt)
-            for ch in txt:
-                is_ws = ch.isspace()
-                is_nl = ch == "\n"
-                is_pipe = ch in _TABLE_PIPE_CHARS
-                is_alnum = ch.isalnum()
+        if text_delta:
+            if type(text_delta) is str:
+                txt = text_delta
+            else:
+                txt = str(text_delta)
+            tlen = len(txt)
+            self._chars_observed += tlen
+            ascii_cls = _ASCII_CLASS
 
-                if is_ws:
-                    self._consec_ws += 1
-                else:
+            if tlen == 1:
+                o = ord(txt)
+                if o < 128 and ascii_cls[o] == 16:
                     self._consec_ws = 0
-
-                if is_nl:
-                    self._consec_newlines += 1
-                elif ch != "\r":
                     self._consec_newlines = 0
-
-                if ch in _TABLE_STRUCT_CHARS:
-                    self._consec_table_struct += 1
-                    if is_pipe:
-                        self._consec_table_pipes += 1
-                else:
                     self._consec_table_struct = 0
                     self._consec_table_pipes = 0
-
-                if is_pipe:
-                    self._line_has_pipe = True
-                if is_alnum:
                     self._line_has_alnum = True
-
-                if is_nl:
-                    if self._line_has_pipe and not self._line_has_alnum:
-                        self._empty_table_rows += 1
-                    else:
-                        self._empty_table_rows = 0
-                    self._line_has_pipe = False
-                    self._line_has_alnum = False
-
-                # Rolling 128-character pipe vs alnum density window
-                if len(self._win_128) == 128:
-                    evicted = self._win_128.popleft()
-                    if evicted == 1:
+                    if self._win_non_alnum_ok:
+                        if self._win_len == 128:
+                            win_buf = self._win_buf
+                            wp = self._win_pos
+                            ev = win_buf[wp]
+                            if ev == 2:
+                                win_buf[wp] = 2
+                            else:
+                                if ev == 1:
+                                    self._win_pipes -= 1
+                                win_buf[wp] = 2
+                                self._win_alnum += 1
+                            self._win_pos = (wp + 1) & 127
+                        else:
+                            wp = self._win_pos
+                            self._win_buf[wp] = 2
+                            self._win_alnum += 1
+                            self._win_len += 1
+                            self._win_pos = (wp + 1) & 127
+                        return _OK_VERDICT
+                    win_buf = self._win_buf
+                    win_pos = self._win_pos
+                    ev = win_buf[win_pos]
+                    if ev == 1:
                         self._win_pipes -= 1
-                    elif evicted == 2:
+                        if self._win_pipes < 24:
+                            self._win_non_alnum_ok = True
+                    elif ev == 2:
                         self._win_alnum -= 1
-                code = 1 if is_pipe else (2 if is_alnum else 0)
-                self._win_128.append(code)
-                if code == 1:
-                    self._win_pipes += 1
-                elif code == 2:
+                    win_buf[win_pos] = 2
                     self._win_alnum += 1
+                    self._win_pos = (win_pos + 1) & 127
+                    if self._win_len == 128 and self._win_pipes >= 24 and self._win_alnum < 11:
+                        self._degeneration_events += 1
+                        return self._fail(
+                            "pipe_density_collapse",
+                            f"Rolling 128-char window has {self._win_pipes} pipes and {self._win_alnum}/128 ({self._win_alnum / 128.0:.3f}) alnum",
+                            trim_chars=1,
+                            trim_tokens=1,
+                        )
+                    return _OK_VERDICT
 
-                if self._consec_ws >= self.max_consec_ws:
+            win_buf = self._win_buf
+            win_pos = self._win_pos
+            win_len = self._win_len
+            win_pipes = self._win_pipes
+            win_alnum = self._win_alnum
+            consec_ws = self._consec_ws
+            consec_nl = self._consec_newlines
+            consec_ts = self._consec_table_struct
+            consec_tp = self._consec_table_pipes
+            line_pipe = self._line_has_pipe
+            line_alnum = self._line_has_alnum
+            empty_rows = self._empty_table_rows
+            max_ws = self.max_consec_ws
+            max_rows = self.max_empty_table_rows
+            pipes_set = _TABLE_PIPE_CHARS
+            struct_set = _TABLE_STRUCT_CHARS
+
+            for ch in txt:
+                o = ord(ch)
+                if o < 128:
+                    bits = ascii_cls[o]
+                    if bits == 16:
+                        consec_ws = 0
+                        consec_nl = 0
+                        consec_ts = 0
+                        consec_tp = 0
+                        line_alnum = True
+                        code = 2
+                    else:
+                        is_ws = bool(bits & 1)
+                        is_nl = bool(bits & 2)
+                        is_cr = bool(bits & 4)
+                        is_pipe = bool(bits & 8)
+                        is_alnum = bool(bits & 16)
+                        is_struct = bool(bits & 32)
+                        if is_ws:
+                            consec_ws += 1
+                        else:
+                            consec_ws = 0
+                        if is_nl:
+                            consec_nl += 1
+                        elif not is_cr:
+                            consec_nl = 0
+                        if is_struct:
+                            consec_ts += 1
+                            if is_pipe:
+                                consec_tp += 1
+                        else:
+                            consec_ts = 0
+                            consec_tp = 0
+                        if is_pipe:
+                            line_pipe = True
+                        if is_alnum:
+                            line_alnum = True
+                        if is_nl:
+                            if line_pipe and not line_alnum:
+                                empty_rows += 1
+                            else:
+                                empty_rows = 0
+                            line_pipe = False
+                            line_alnum = False
+                        code = 1 if is_pipe else (2 if is_alnum else 0)
+                else:
+                    is_ws = ch.isspace()
+                    is_pipe = ch in pipes_set
+                    is_alnum = ch.isalnum()
+                    is_struct = ch in struct_set
+                    if is_ws:
+                        consec_ws += 1
+                    else:
+                        consec_ws = 0
+                    consec_nl = 0
+                    if is_struct:
+                        consec_ts += 1
+                        if is_pipe:
+                            consec_tp += 1
+                    else:
+                        consec_ts = 0
+                        consec_tp = 0
+                    if is_pipe:
+                        line_pipe = True
+                    if is_alnum:
+                        line_alnum = True
+                    code = 1 if is_pipe else (2 if is_alnum else 0)
+
+                if win_len == 128:
+                    ev = win_buf[win_pos]
+                    if ev == 1:
+                        win_pipes -= 1
+                    elif ev == 2:
+                        win_alnum -= 1
+                else:
+                    win_len += 1
+                win_buf[win_pos] = code
+                if code == 1:
+                    win_pipes += 1
+                elif code == 2:
+                    win_alnum += 1
+                win_pos = (win_pos + 1) & 127
+
+                if consec_ws >= max_ws:
+                    self._consec_ws = consec_ws
+                    self._consec_newlines = consec_nl
+                    self._consec_table_struct = consec_ts
+                    self._consec_table_pipes = consec_tp
+                    self._line_has_pipe = line_pipe
+                    self._line_has_alnum = line_alnum
+                    self._empty_table_rows = empty_rows
+                    self._win_pos = win_pos
+                    self._win_len = win_len
+                    self._win_pipes = win_pipes
+                    self._win_alnum = win_alnum
+                    self._win_non_alnum_ok = win_pipes < 24
                     self._degeneration_events += 1
                     return self._fail(
                         "whitespace_collapse",
-                        f"Consecutive whitespace run reached {self._consec_ws}",
-                        trim_chars=self._consec_ws,
+                        f"Consecutive whitespace run reached {consec_ws}",
+                        trim_chars=consec_ws,
                         trim_tokens=1,
                     )
-                if self._consec_newlines >= 20:
+                if consec_nl >= 20:
+                    self._consec_ws = consec_ws
+                    self._consec_newlines = consec_nl
+                    self._consec_table_struct = consec_ts
+                    self._consec_table_pipes = consec_tp
+                    self._line_has_pipe = line_pipe
+                    self._line_has_alnum = line_alnum
+                    self._empty_table_rows = empty_rows
+                    self._win_pos = win_pos
+                    self._win_len = win_len
+                    self._win_pipes = win_pipes
+                    self._win_alnum = win_alnum
+                    self._win_non_alnum_ok = win_pipes < 24
                     self._degeneration_events += 1
                     return self._fail(
                         "newline_collapse",
-                        f"Consecutive newline run reached {self._consec_newlines}",
-                        trim_chars=self._consec_newlines,
+                        f"Consecutive newline run reached {consec_nl}",
+                        trim_chars=consec_nl,
                         trim_tokens=1,
                     )
-                if self._consec_table_struct >= 64 and self._consec_table_pipes >= 8:
+                if consec_ts >= 64 and consec_tp >= 8:
+                    self._consec_ws = consec_ws
+                    self._consec_newlines = consec_nl
+                    self._consec_table_struct = consec_ts
+                    self._consec_table_pipes = consec_tp
+                    self._line_has_pipe = line_pipe
+                    self._line_has_alnum = line_alnum
+                    self._empty_table_rows = empty_rows
+                    self._win_pos = win_pos
+                    self._win_len = win_len
+                    self._win_pipes = win_pipes
+                    self._win_alnum = win_alnum
+                    self._win_non_alnum_ok = win_pipes < 24
                     self._degeneration_events += 1
                     return self._fail(
                         "empty_table_struct_collapse",
-                        (
-                            f"Table-struct run len={self._consec_table_struct} with "
-                            f"{self._consec_table_pipes} pipes and 0 alnum chars"
-                        ),
-                        trim_chars=self._consec_table_struct,
+                        f"Table-struct run len={consec_ts} with {consec_tp} pipes and 0 alnum chars",
+                        trim_chars=consec_ts,
                         trim_tokens=1,
                     )
-                if self._empty_table_rows >= self.max_empty_table_rows:
+                if empty_rows >= max_rows:
+                    self._consec_ws = consec_ws
+                    self._consec_newlines = consec_nl
+                    self._consec_table_struct = consec_ts
+                    self._consec_table_pipes = consec_tp
+                    self._line_has_pipe = line_pipe
+                    self._line_has_alnum = line_alnum
+                    self._empty_table_rows = empty_rows
+                    self._win_pos = win_pos
+                    self._win_len = win_len
+                    self._win_pipes = win_pipes
+                    self._win_alnum = win_alnum
+                    self._win_non_alnum_ok = win_pipes < 24
                     self._degeneration_events += 1
                     return self._fail(
                         "empty_table_rows",
-                        f"{self._empty_table_rows} consecutive pipe-only empty table rows",
-                        trim_chars=len(txt),
+                        f"{empty_rows} consecutive pipe-only empty table rows",
+                        trim_chars=tlen,
                         trim_tokens=1,
                     )
-                if len(self._win_128) == 128 and self._win_pipes >= 24 and (self._win_alnum / 128.0) < 0.08:
+                if win_len == 128 and win_pipes >= 24 and win_alnum < 11:
+                    self._consec_ws = consec_ws
+                    self._consec_newlines = consec_nl
+                    self._consec_table_struct = consec_ts
+                    self._consec_table_pipes = consec_tp
+                    self._line_has_pipe = line_pipe
+                    self._line_has_alnum = line_alnum
+                    self._empty_table_rows = empty_rows
+                    self._win_pos = win_pos
+                    self._win_len = win_len
+                    self._win_pipes = win_pipes
+                    self._win_alnum = win_alnum
+                    self._win_non_alnum_ok = win_pipes < 24
                     self._degeneration_events += 1
                     return self._fail(
                         "pipe_density_collapse",
-                        (
-                            f"Rolling 128-char window has {self._win_pipes} pipes and "
-                            f"{self._win_alnum}/128 ({self._win_alnum / 128.0:.3f}) alnum"
-                        ),
-                        trim_chars=len(txt),
+                        f"Rolling 128-char window has {win_pipes} pipes and {win_alnum}/128 ({win_alnum / 128.0:.3f}) alnum",
+                        trim_chars=tlen,
                         trim_tokens=1,
                     )
 
-        return GuardVerdict(ok=True)
+            self._consec_ws = consec_ws
+            self._consec_newlines = consec_nl
+            self._consec_table_struct = consec_ts
+            self._consec_table_pipes = consec_tp
+            self._line_has_pipe = line_pipe
+            self._line_has_alnum = line_alnum
+            self._empty_table_rows = empty_rows
+            self._win_pos = win_pos
+            self._win_len = win_len
+            self._win_pipes = win_pipes
+            self._win_alnum = win_alnum
+            self._win_non_alnum_ok = win_pipes < 24
+
+        return _OK_VERDICT
 
     def record_kv_crc_check(self, ok: bool = True) -> None:
         self._kv_crc32_checks += 1

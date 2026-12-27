@@ -87,16 +87,24 @@ from .worker import (
 _UPLOAD_OPS = frozenset({OP_TENSOR_PUT, OP_EXPERT_PUT, OP_NXAR_PUT})
 
 
+_PO2C_FN: Any = None
+_PO2C_CHECKED: bool = False
+
+
 def _try_po2c_fn() -> Any:
-    for mod_name in ("nexus.nexter", "nexus.nexter.scheduler", "nexus.mesh.routing"):
-        try:
-            mod = importlib.import_module(mod_name)
-            fn = getattr(mod, "select_peer_po2c", None)
-            if callable(fn):
-                return fn
-        except Exception:
-            continue
-    return None
+    global _PO2C_FN, _PO2C_CHECKED
+    if not _PO2C_CHECKED:
+        for mod_name in ("nexus.nexter", "nexus.nexter.scheduler", "nexus.mesh.routing"):
+            try:
+                mod = importlib.import_module(mod_name)
+                fn = getattr(mod, "select_peer_po2c", None)
+                if callable(fn):
+                    _PO2C_FN = fn
+                    break
+            except Exception:
+                continue
+        _PO2C_CHECKED = True
+    return _PO2C_FN
 
 
 @dataclass
@@ -109,6 +117,7 @@ class PeerConnection:
     alive: bool = False
     authenticated: bool = False
     session_key: bytes | None = None
+    session_ticket: str | None = None
     cap_token: dict[str, Any] | None = None
     peer_public_key: bytes | None = None
     pending: dict[int, asyncio.Future[tuple[Nxc2Header, bytes]]] = field(default_factory=dict)
@@ -279,10 +288,10 @@ class NexusCloudCoordinator:
         peer.inflight += 1
         try:
             async with peer.write_lock:
-                peer.writer.write(hdr_b)
-                if body_b:
-                    peer.writer.write(body_b)
-                await peer.writer.drain()
+                peer.writer.write(hdr_b + bytes(body_b) if body_b else hdr_b)
+                transport = peer.writer.transport
+                if transport is None or transport.get_write_buffer_size() > 0:
+                    await peer.writer.drain()
             peer.wire_tx_bytes += wire_out
             self.total_wire_tx_bytes += wire_out
             if tk == "upload":
@@ -323,11 +332,13 @@ class NexusCloudCoordinator:
         *,
         scopes: Sequence[str] = ("*",),
         timeout: float = 5.0,
+        session_ticket: str | None = None,
     ) -> dict[str, Any]:
-        """Run mutual OP_AUTH_HANDSHAKE with peer and bind HKDF per-session MAC key."""
+        """Run mutual OP_AUTH_HANDSHAKE (with optional ticket resumption) and bind HKDF key."""
         peer = self.peers[name]
         nonce = secrets.token_hex(16)
         ts = time.time()
+        ticket = session_ticket if session_ticket is not None else peer.session_ticket
         transcript = f"{self.node_id}|{nonce}|{ts:.3f}".encode("utf-8")
 
         req: dict[str, Any] = {
@@ -336,6 +347,8 @@ class NexusCloudCoordinator:
             "timestamp": ts,
             "scopes": list(scopes),
         }
+        if ticket:
+            req["session_ticket"] = ticket
         ikm = b""
         if self.cluster_secret:
             psk = hashlib.sha256(self.cluster_secret.encode("utf-8")).digest()
@@ -347,6 +360,7 @@ class NexusCloudCoordinator:
             req["public_key_b64"] = pk_b64
             req["client_sig_b64"] = base64.b64encode(sig).decode("ascii")
 
+        t0 = time.perf_counter()
         _, body = await self._rpc(
             peer,
             op=OP_AUTH_HANDSHAKE,
@@ -354,6 +368,7 @@ class NexusCloudCoordinator:
             timeout=timeout,
             traffic_kind="infer",
         )
+        rtt_ms = (time.perf_counter() - t0) * 1000.0
         rsp = json.loads(body.decode("utf-8"))
         srv_pk_b64 = str(rsp.get("public_key_b64", ""))
         if srv_pk_b64:
@@ -373,7 +388,19 @@ class NexusCloudCoordinator:
 
         peer.session_key = session_key
         peer.cap_token = rsp.get("capability_token")
+        peer.session_ticket = rsp.get("session_ticket") or peer.session_ticket
         peer.authenticated = True
+        peer.last_rtt_ms = rtt_ms
+        # Consume piggybacked capabilities, telemetry, and CRDT digest if provided.
+        caps = rsp.get("capabilities")
+        if isinstance(caps, dict):
+            caps["alive"] = True
+            caps["rtt_ms"] = round(rtt_ms, 3)
+            peer.last_caps = caps
+        tel = rsp.get("telemetry")
+        if isinstance(tel, dict):
+            tel["alive"] = True
+            peer.last_telemetry = tel
         return rsp
 
     def select_peer_po2c(self, candidates: Sequence[str] | None = None) -> str:
@@ -545,18 +572,24 @@ class NexusCloudCoordinator:
 
     async def fetch_peer_telemetry(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
-        for nid, peer in self.peers.items():
-            if not peer.alive:
+        alive_items = [(nid, p) for nid, p in self.peers.items() if p.alive]
+        for nid, p in self.peers.items():
+            if not p.alive:
                 out[nid] = {"alive": False}
-                continue
+
+        async def _fetch_one(nid: str, peer: PeerConnection) -> tuple[str, dict[str, Any]]:
             try:
                 _, body = await self._rpc(peer, op=OP_PEER_TELEMETRY, timeout=2.0)
                 data = json.loads(body.decode("utf-8"))
                 data["alive"] = True
                 peer.last_telemetry = data
-                out[nid] = data
+                return nid, data
             except Exception as exc:
-                out[nid] = {"alive": False, "error": str(exc)}
+                return nid, {"alive": False, "error": str(exc)}
+
+        if alive_items:
+            for nid, data in await asyncio.gather(*(_fetch_one(nid, p) for nid, p in alive_items)):
+                out[nid] = data
         return out
 
     def pooled_nexter_unit(self) -> dict[str, Any]:
@@ -584,10 +617,12 @@ class NexusCloudCoordinator:
 
     async def ping_all(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
-        for nid, peer in self.peers.items():
-            if not peer.alive:
+        alive_items = [(nid, p) for nid, p in self.peers.items() if p.alive]
+        for nid, p in self.peers.items():
+            if not p.alive:
                 out[nid] = {"alive": False}
-                continue
+
+        async def _ping_one(nid: str, peer: PeerConnection) -> tuple[str, dict[str, Any]]:
             t0 = time.perf_counter()
             try:
                 _, body = await self._rpc(peer, op=OP_PING, timeout=2.0)
@@ -596,10 +631,14 @@ class NexusCloudCoordinator:
                 data["alive"] = True
                 data["rtt_ms"] = round(peer.last_rtt_ms, 3)
                 peer.last_caps = data
-                out[nid] = data
+                return nid, data
             except Exception as exc:
                 peer.alive = False
-                out[nid] = {"alive": False, "error": str(exc)}
+                return nid, {"alive": False, "error": str(exc)}
+
+        if alive_items:
+            for nid, data in await asyncio.gather(*(_ping_one(nid, p) for nid, p in alive_items)):
+                out[nid] = data
         return out
 
     async def upload_linear_shard(
@@ -733,8 +772,19 @@ class NexusCloudCoordinator:
         shards = self.split_placement.get(key)
         if not shards:
             return await self.linear_exact_remote(key, x_f32, fp32_return=fp32_return)
+        x = np.ascontiguousarray(x_f32, dtype=np.float32)
+        is_1d = x.ndim == 1
+        x2 = x[None, :] if is_1d else x
+        m_tokens, h_dim = int(x2.shape[0]), int(x2.shape[1])
+        x_u16 = f32_to_bf16_u16(x2)
+        payload = x_u16.tobytes()
         parts = await asyncio.gather(
-            *(self.linear_exact_remote(skey, x_f32, fp32_return=fp32_return) for skey, _, _ in shards)
+            *(
+                self._linear_exact_remote_preencoded(
+                    skey, payload, x_u16, m_tokens, h_dim, is_1d=is_1d, fp32_return=fp32_return
+                )
+                for skey, _, _ in shards
+            )
         )
         return np.concatenate(parts, axis=-1)
 
@@ -761,14 +811,17 @@ class NexusCloudCoordinator:
             w_gate_u16.nbytes + w_up_u16.nbytes + w_down_u16.nbytes
         )
 
-    async def linear_exact_remote(self, key: str, x_f32: np.ndarray, *, fp32_return: bool = True) -> np.ndarray:
-        """Execute `Y = X @ W^T` on shard owner with automatic replica/local failover."""
-        x = np.ascontiguousarray(x_f32, dtype=np.float32)
-        is_1d = x.ndim == 1
-        x2 = x[None, :] if is_1d else x
-        m_tokens, h_dim = int(x2.shape[0]), int(x2.shape[1])
-        x_u16 = f32_to_bf16_u16(x2)
-        payload = x_u16.tobytes()
+    async def _linear_exact_remote_preencoded(
+        self,
+        key: str,
+        payload: bytes,
+        x_u16: np.ndarray,
+        m_tokens: int,
+        h_dim: int,
+        *,
+        is_1d: bool,
+        fp32_return: bool,
+    ) -> np.ndarray:
         sid = shard_key_to_u64(key)
         flags = FLAG_BF16_X | (FLAG_FP32_Y if fp32_return else 0)
         self.equivalent_weight_ship_bytes += self.linear_bytes_catalog.get(key, 0)
@@ -792,7 +845,7 @@ class NexusCloudCoordinator:
                     traffic_kind="infer",
                 )
                 if rsp_hdr.flags & FLAG_FP32_Y:
-                    y = np.frombuffer(rsp_body, dtype=np.float32).reshape(m_tokens, -1).copy()
+                    y = np.frombuffer(rsp_body, dtype=np.float32).reshape(m_tokens, -1)
                 else:
                     y = bf16_u16_to_f32(np.frombuffer(rsp_body, dtype=np.uint16).reshape(m_tokens, -1))
                 return y[0] if is_1d else y
@@ -813,6 +866,17 @@ class NexusCloudCoordinator:
             y = self.local_vault.gemm_shard(key, bf16_u16_to_f32(x_u16))
             return y[0] if is_1d else y
         raise RuntimeError(f"All replicas failed for {key!r}: {last_err}")
+
+    async def linear_exact_remote(self, key: str, x_f32: np.ndarray, *, fp32_return: bool = True) -> np.ndarray:
+        """Execute `Y = X @ W^T` on shard owner with automatic replica/local failover."""
+        x = np.ascontiguousarray(x_f32, dtype=np.float32)
+        is_1d = x.ndim == 1
+        x2 = x[None, :] if is_1d else x
+        m_tokens, h_dim = int(x2.shape[0]), int(x2.shape[1])
+        x_u16 = f32_to_bf16_u16(x2)
+        return await self._linear_exact_remote_preencoded(
+            key, x_u16.tobytes(), x_u16, m_tokens, h_dim, is_1d=is_1d, fp32_return=fp32_return
+        )
 
     async def moe_batch_exact(
         self,

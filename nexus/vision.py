@@ -70,7 +70,7 @@ def visionzip_compress(
     if k_dom + k_ctx >= n:
         return tokens, {"orig_tokens": n, "kept_tokens": n, "dominant": k_dom, "contextual": rem, "compression_x": 1.0}
 
-    _, dom_idx = torch.topk(scores, k=k_dom, dim=-1, largest=True, sorted=True)
+    _, dom_idx = torch.topk(scores, k=k_dom, dim=-1, largest=True, sorted=keep_cls)
     if b == 1:
         dom_tokens = tokens.index_select(dim=1, index=dom_idx[0])
     else:
@@ -88,34 +88,55 @@ def visionzip_compress(
 
     is_bg = torch.ones((b, n), dtype=torch.bool, device=tokens.device)
     is_bg.scatter_(1, dom_idx, False)
+    anchor_pos = torch.linspace(0, rem - 1, steps=k_ctx, device=tokens.device).long()
+    acc_dtype = torch.float32 if tokens.dtype in (torch.float16, torch.bfloat16) else tokens.dtype
     if b == 1:
         bg_idx = torch.nonzero(is_bg[0], as_tuple=False).squeeze(-1)
-        bg_tokens = tokens.index_select(dim=1, index=bg_idx)
+        bg_tokens = tokens[0].index_select(dim=0, index=bg_idx)
+        anchors = bg_tokens.index_select(dim=0, index=anchor_pos)
+        bg_norm = F.normalize(bg_tokens.float(), dim=-1, eps=1e-6)
+        anc_norm = bg_norm.index_select(dim=0, index=anchor_pos)
+        sim = torch.mm(bg_norm, anc_norm.t())
+        assign = sim.argmax(dim=-1)
+
+        ctx_sum = torch.zeros((k_ctx, d), device=tokens.device, dtype=acc_dtype)
+        ctx_sum.index_add_(0, assign, bg_tokens.to(acc_dtype))
+        ctx_cnt = torch.bincount(assign, minlength=k_ctx).to(acc_dtype).unsqueeze(-1)
+        empty_mask = ctx_cnt == 0
+        ctx_sum.div_(ctx_cnt.clamp_min_(1.0))
+        if empty_mask.any():
+            ctx_sum = torch.where(empty_mask, anchors.to(acc_dtype), ctx_sum)
+
+        out = tokens.new_empty((1, k_dom + k_ctx, d))
+        out[0, :k_dom].copy_(dom_tokens[0])
+        out[0, k_dom:].copy_(ctx_sum.to(tokens.dtype))
     else:
         bg_idx = torch.nonzero(is_bg, as_tuple=False)[:, 1].view(b, rem)
         bg_tokens = torch.gather(tokens, dim=1, index=bg_idx.unsqueeze(-1).expand(-1, -1, d))
+        anchors = bg_tokens.index_select(dim=1, index=anchor_pos)
 
-    anchor_pos = torch.linspace(0, rem - 1, steps=k_ctx, device=tokens.device).long()
-    anchors = bg_tokens.index_select(dim=1, index=anchor_pos)
+        bg_norm = F.normalize(bg_tokens.float(), dim=-1, eps=1e-6)
+        anc_norm = bg_norm.index_select(dim=1, index=anchor_pos)
+        sim = torch.bmm(bg_norm, anc_norm.transpose(1, 2))
+        assign = sim.argmax(dim=-1)
 
-    bg_norm = F.normalize(bg_tokens.float(), dim=-1, eps=1e-6)
-    anc_norm = bg_norm.index_select(dim=1, index=anchor_pos)
-    sim = torch.bmm(bg_norm, anc_norm.transpose(1, 2))
-    assign = sim.argmax(dim=-1)
+        ctx_sum = torch.zeros((b, k_ctx, d), device=tokens.device, dtype=acc_dtype)
+        ctx_cnt = torch.zeros((b, k_ctx, 1), device=tokens.device, dtype=acc_dtype)
+        ctx_sum.scatter_add_(dim=1, index=assign.unsqueeze(-1).expand(-1, -1, d), src=bg_tokens.to(acc_dtype))
+        ctx_cnt.scatter_add_(
+            dim=1,
+            index=assign.unsqueeze(-1),
+            src=torch.ones((b, rem, 1), device=tokens.device, dtype=acc_dtype),
+        )
 
-    acc_dtype = torch.float32 if tokens.dtype in (torch.float16, torch.bfloat16) else tokens.dtype
-    ctx_sum = torch.zeros((b, k_ctx, d), device=tokens.device, dtype=acc_dtype)
-    ctx_cnt = torch.zeros((b, k_ctx, 1), device=tokens.device, dtype=acc_dtype)
-    ctx_sum.scatter_add_(dim=1, index=assign.unsqueeze(-1).expand(-1, -1, d), src=bg_tokens.to(acc_dtype))
-    ctx_cnt.scatter_add_(dim=1, index=assign.unsqueeze(-1), src=torch.ones((b, rem, 1), device=tokens.device, dtype=acc_dtype))
+        empty_mask = ctx_cnt == 0
+        ctx_sum.div_(ctx_cnt.clamp_min_(1.0))
+        if empty_mask.any():
+            ctx_sum = torch.where(empty_mask, anchors.to(acc_dtype), ctx_sum)
 
-    empty_mask = ctx_cnt == 0
-    ctx_tokens = ctx_sum / ctx_cnt.clamp_min(1.0)
-    if empty_mask.any():
-        ctx_tokens = torch.where(empty_mask, anchors.to(acc_dtype), ctx_tokens)
-    ctx_tokens = ctx_tokens.to(tokens.dtype)
-
-    out = torch.cat([dom_tokens, ctx_tokens], dim=1)
+        out = tokens.new_empty((b, k_dom + k_ctx, d))
+        out[:, :k_dom].copy_(dom_tokens)
+        out[:, k_dom:].copy_(ctx_sum.to(tokens.dtype))
     kept = out.shape[1]
     return out, {
         "orig_tokens": n,
@@ -199,90 +220,134 @@ def tome_bipartite_merge(
             return tokens, 0, cur_sizes
         return tokens, 0
 
-    src_tok = work_tok[:, ::2, :]
-    dst_tok = work_tok[:, 1::2, :]
+    half = nw // 2
+    dm = work_met.shape[-1]
+    if (nw & 1) == 0:
+        even_m, odd_m = work_met.reshape(b, half, 2, dm).unbind(dim=2)
+        even_t, odd_t = work_tok.reshape(b, half, 2, d).unbind(dim=2)
+    else:
+        even_main, odd_m = work_met[:, :-1, :].reshape(b, half, 2, dm).unbind(dim=2)
+        even_m = torch.cat((even_main, work_met[:, -1:, :]), dim=1)
+        even_t_main, odd_t = work_tok[:, :-1, :].reshape(b, half, 2, d).unbind(dim=2)
+        even_t = torch.cat((even_t_main, work_tok[:, -1:, :]), dim=1)
 
-    # Normalize contiguous metric buffer once before slicing even/odd sets.
-    work_met_norm = F.normalize(work_met.contiguous().float(), dim=-1, eps=1e-6)
-    src_m = work_met_norm[:, ::2, :]
-    dst_m = work_met_norm[:, 1::2, :]
+    src_m = F.normalize(even_m.float(), dim=-1, eps=1e-6)
+    dst_m = F.normalize(odd_m.float(), dim=-1, eps=1e-6)
+    src_len = src_m.shape[1]
+    dst_len = dst_m.shape[1]
+    keep_len = src_len - r_actual
+    cls_len = 1 if cls_tok is not None else 0
+    out_len = cls_len + keep_len + dst_len
+
+    if b == 1:
+        scores = torch.mm(src_m[0], dst_m[0].t())
+        node_max, node_idx = scores.max(dim=-1)
+        _, merge_i = torch.topk(node_max, k=r_actual, largest=True, sorted=False)
+        keep_mask = torch.ones((src_len,), dtype=torch.bool, device=tokens.device)
+        keep_mask.scatter_(0, merge_i, False)
+        src_keep = even_t[0, keep_mask]
+        src_merge = even_t[0].index_select(dim=0, index=merge_i)
+        dst_targets = node_idx.index_select(dim=0, index=merge_i)
+
+        if not use_sizes:
+            dst_sum = odd_t[0].to(acc_dtype, copy=True)
+            dst_sum.index_add_(0, dst_targets, src_merge.to(acc_dtype))
+            dst_cnt = torch.bincount(dst_targets, minlength=dst_len).to(acc_dtype).add_(1.0)
+            dst_sum.div_(dst_cnt.unsqueeze(-1))
+
+            out_tok = tokens.new_empty((1, out_len, d))
+            if cls_tok is not None:
+                out_tok[0, :1].copy_(cls_tok[0])
+            out_tok[0, cls_len : cls_len + keep_len].copy_(src_keep)
+            out_tok[0, cls_len + keep_len :].copy_(dst_sum.to(tokens.dtype))
+            return out_tok, r_actual
+
+        assert work_sz is not None
+        src_sz_1 = work_sz[0, ::2, :]
+        dst_sz_1 = work_sz[0, 1::2, :]
+        src_keep_sz = src_sz_1[keep_mask]
+        src_merge_sz = src_sz_1.index_select(dim=0, index=merge_i)
+        dst_sum = odd_t[0].to(acc_dtype) * dst_sz_1
+        dst_sum.index_add_(0, dst_targets, src_merge.to(acc_dtype) * src_merge_sz)
+        if size_weights is None:
+            dst_cnt_1 = torch.bincount(dst_targets, minlength=dst_len).to(acc_dtype).add_(1.0).unsqueeze(-1)
+        else:
+            dst_cnt_1 = dst_sz_1.clone()
+            dst_cnt_1.index_add_(0, dst_targets, src_merge_sz)
+            dst_cnt_1.clamp_min_(1e-6)
+        dst_sum.div_(dst_cnt_1)
+
+        out_tok = tokens.new_empty((1, out_len, d))
+        out_sz = work_sz.new_empty((1, out_len, 1))
+        if cls_tok is not None and cls_size is not None:
+            out_tok[0, :1].copy_(cls_tok[0])
+            out_sz[0, :1].copy_(cls_size[0])
+        out_tok[0, cls_len : cls_len + keep_len].copy_(src_keep)
+        out_tok[0, cls_len + keep_len :].copy_(dst_sum.to(tokens.dtype))
+        out_sz[0, cls_len : cls_len + keep_len].copy_(src_keep_sz)
+        out_sz[0, cls_len + keep_len :].copy_(dst_cnt_1)
+        if return_sizes:
+            return out_tok, r_actual, out_sz
+        return out_tok, r_actual
 
     scores = torch.bmm(src_m, dst_m.transpose(1, 2))
     node_max, node_idx = scores.max(dim=-1)
+    _, merge_pos = torch.topk(node_max, k=r_actual, dim=-1, largest=True, sorted=False)
+    keep_mask_b = torch.ones((b, src_len), dtype=torch.bool, device=tokens.device)
+    keep_mask_b.scatter_(1, merge_pos, False)
+    unmerge_pos = torch.nonzero(keep_mask_b, as_tuple=False)[:, 1].view(b, keep_len)
 
-    edge_order = torch.argsort(node_max, dim=-1, descending=True)
-    merge_pos = edge_order[:, :r_actual]
-    unmerge_pos = edge_order[:, r_actual:]
+    src_keep_b = torch.gather(even_t, dim=1, index=unmerge_pos.unsqueeze(-1).expand(-1, -1, d))
+    src_merge_b = torch.gather(even_t, dim=1, index=merge_pos.unsqueeze(-1).expand(-1, -1, d))
+    dst_targets_b = torch.gather(node_idx, dim=1, index=merge_pos)
 
-    if b == 1:
-        unmerge_i = unmerge_pos[0]
-        merge_i = merge_pos[0]
-        src_keep = src_tok.index_select(dim=1, index=unmerge_i)
-        src_merge = src_tok.index_select(dim=1, index=merge_i)
-        dst_targets = node_idx.index_select(dim=1, index=merge_i)
-    else:
-        src_keep = torch.gather(src_tok, dim=1, index=unmerge_pos.unsqueeze(-1).expand(-1, -1, d))
-        src_merge = torch.gather(src_tok, dim=1, index=merge_pos.unsqueeze(-1).expand(-1, -1, d))
-        dst_targets = torch.gather(node_idx, dim=1, index=merge_pos)
-
-    # True unweighted fast path: zero cur_sizes alloc, zero src_sz/dst_sz gathers/muls, zero out_sz cat/clamp.
     if not use_sizes:
-        dst_sum = dst_tok.to(acc_dtype)
-        if dst_sum.dtype == tokens.dtype:
-            dst_sum = dst_sum.clone()
-        dst_cnt = torch.ones((b, dst_tok.shape[1], 1), device=tokens.device, dtype=acc_dtype)
-        if b == 1:
-            dst_sum.index_add_(1, dst_targets[0], src_merge.to(acc_dtype))
-            dst_cnt.index_add_(
-                1,
-                dst_targets[0],
-                torch.ones((1, r_actual, 1), device=tokens.device, dtype=acc_dtype),
-            )
-        else:
-            dst_sum.scatter_add_(
-                dim=1,
-                index=dst_targets.unsqueeze(-1).expand(-1, -1, d),
-                src=src_merge.to(acc_dtype),
-            )
-            dst_cnt.scatter_add_(
-                dim=1,
-                index=dst_targets.unsqueeze(-1),
-                src=torch.ones((b, r_actual, 1), device=tokens.device, dtype=acc_dtype),
-            )
-        dst_merged = (dst_sum / dst_cnt).to(tokens.dtype)
+        dst_sum = odd_t.to(acc_dtype, copy=True)
+        dst_cnt = torch.ones((b, dst_len, 1), device=tokens.device, dtype=acc_dtype)
+        dst_sum.scatter_add_(
+            dim=1,
+            index=dst_targets_b.unsqueeze(-1).expand(-1, -1, d),
+            src=src_merge_b.to(acc_dtype),
+        )
+        dst_cnt.scatter_add_(
+            dim=1,
+            index=dst_targets_b.unsqueeze(-1),
+            src=torch.ones((b, r_actual, 1), device=tokens.device, dtype=acc_dtype),
+        )
+        dst_sum.div_(dst_cnt)
+
+        out_tok = tokens.new_empty((b, out_len, d))
         if cls_tok is not None:
-            out_tok = torch.cat((cls_tok, src_keep, dst_merged), dim=1)
-        else:
-            out_tok = torch.cat((src_keep, dst_merged), dim=1)
+            out_tok[:, :1].copy_(cls_tok)
+        out_tok[:, cls_len : cls_len + keep_len].copy_(src_keep_b)
+        out_tok[:, cls_len + keep_len :].copy_(dst_sum.to(tokens.dtype))
         return out_tok, r_actual
 
     assert work_sz is not None
     src_sz = work_sz[:, ::2, :]
     dst_sz = work_sz[:, 1::2, :]
-    if b == 1:
-        src_keep_sz = src_sz.index_select(dim=1, index=unmerge_i)
-        src_merge_sz = src_sz.index_select(dim=1, index=merge_i)
-    else:
-        src_keep_sz = torch.gather(src_sz, dim=1, index=unmerge_pos.unsqueeze(-1))
-        src_merge_sz = torch.gather(src_sz, dim=1, index=merge_pos.unsqueeze(-1))
+    src_keep_sz_b = torch.gather(src_sz, dim=1, index=unmerge_pos.unsqueeze(-1))
+    src_merge_sz_b = torch.gather(src_sz, dim=1, index=merge_pos.unsqueeze(-1))
 
-    dst_sum = dst_tok.to(acc_dtype) * dst_sz
+    dst_sum = odd_t.to(acc_dtype) * dst_sz
     dst_cnt = dst_sz.clone()
     dst_sum.scatter_add_(
         dim=1,
-        index=dst_targets.unsqueeze(-1).expand(-1, -1, d),
-        src=src_merge.to(acc_dtype) * src_merge_sz,
+        index=dst_targets_b.unsqueeze(-1).expand(-1, -1, d),
+        src=src_merge_b.to(acc_dtype) * src_merge_sz_b,
     )
-    dst_cnt.scatter_add_(dim=1, index=dst_targets.unsqueeze(-1), src=src_merge_sz)
-    dst_merged = (dst_sum / dst_cnt.clamp_min(1e-6)).to(tokens.dtype)
+    dst_cnt.scatter_add_(dim=1, index=dst_targets_b.unsqueeze(-1), src=src_merge_sz_b)
+    dst_sum.div_(dst_cnt.clamp_min(1e-6))
 
-    tok_parts = [src_keep, dst_merged]
-    sz_parts = [src_keep_sz, dst_cnt]
+    out_tok = tokens.new_empty((b, out_len, d))
+    out_sz = work_sz.new_empty((b, out_len, 1))
     if cls_tok is not None and cls_size is not None:
-        tok_parts.insert(0, cls_tok)
-        sz_parts.insert(0, cls_size)
-    out_tok = torch.cat(tok_parts, dim=1)
-    out_sz = torch.cat(sz_parts, dim=1)
+        out_tok[:, :1].copy_(cls_tok)
+        out_sz[:, :1].copy_(cls_size)
+    out_tok[:, cls_len : cls_len + keep_len].copy_(src_keep_b)
+    out_tok[:, cls_len + keep_len :].copy_(dst_sum.to(tokens.dtype))
+    out_sz[:, cls_len : cls_len + keep_len].copy_(src_keep_sz_b)
+    out_sz[:, cls_len + keep_len :].copy_(dst_cnt)
     if return_sizes:
         return out_tok, r_actual, out_sz
     return out_tok, r_actual
@@ -318,21 +383,34 @@ def fastv_prune_tokens(
         raise ValueError(f"Unsupported attn_weights shape: {tuple(attn_weights.shape)}")
 
     k_tail = max(1, min(tail_n, int(math.ceil(tail_n * float(keep_ratio)))))
+    if b == 1:
+        tail_scores = scores[0, p:]
+        _, rel_top = torch.topk(tail_scores, k=k_tail, largest=True, sorted=False)
+        rel_top, _ = torch.sort(rel_top)
+        tail_idx = rel_top.add_(p)
+        if p > 0:
+            kept_idx = torch.empty((1, p + k_tail), dtype=torch.long, device=tokens.device)
+            kept_idx[0, :p] = torch.arange(p, device=tokens.device)
+            kept_idx[0, p:] = tail_idx
+        else:
+            kept_idx = tail_idx.unsqueeze(0)
+        out = tokens.new_empty((1, p + k_tail, d))
+        out[0].copy_(tokens[0].index_select(dim=0, index=kept_idx[0]))
+        return out, kept_idx
+
     tail_scores = scores[:, p:]
     _, rel_top = torch.topk(tail_scores, k=k_tail, dim=-1, largest=True, sorted=False)
     rel_top, _ = torch.sort(rel_top, dim=-1)
-    tail_idx = rel_top + p
+    tail_idx = rel_top.add_(p)
 
     if p > 0:
-        pref_idx = torch.arange(p, device=tokens.device).unsqueeze(0).expand(b, -1)
-        kept_idx = torch.cat([pref_idx, tail_idx], dim=1)
+        kept_idx = torch.empty((b, p + k_tail), dtype=torch.long, device=tokens.device)
+        kept_idx[:, :p] = torch.arange(p, device=tokens.device).unsqueeze(0)
+        kept_idx[:, p:] = tail_idx
     else:
         kept_idx = tail_idx
 
-    if b == 1:
-        out = tokens.index_select(dim=1, index=kept_idx[0])
-    else:
-        out = torch.gather(tokens, dim=1, index=kept_idx.unsqueeze(-1).expand(-1, -1, d))
+    out = torch.gather(tokens, dim=1, index=kept_idx.unsqueeze(-1).expand(-1, -1, d))
     return out, kept_idx
 
 
@@ -358,47 +436,50 @@ def temporal_dedup_frames(
         )
 
     normed = F.normalize(frames_tokens.float(), dim=-1, eps=1e-6)
-    packed_chunks: list[torch.Tensor] = []
-    frame_meta: list[dict[str, Any]] = []
+    keep_mask = torch.zeros((t_len, n_patches), dtype=torch.bool, device=frames_tokens.device)
+    step = keyframe_interval if keyframe_interval > 0 else t_len
+    thresh = float(cos_thresh)
+    kf_count = 0
+    for kf in range(0, t_len, step):
+        end = min(t_len, kf + step)
+        keep_mask[kf] = True
+        kf_count += 1
+        if kf + 1 < end:
+            cos_sim = (normed[kf + 1 : end] * normed[kf : kf + 1]).sum(dim=-1)
+            keep_mask[kf + 1 : end] = cos_sim < thresh
 
+    packed_tokens = frames_tokens[keep_mask]
+    row_counts = keep_mask.sum(dim=1).tolist()
+    nz_cols = torch.nonzero(keep_mask, as_tuple=False)[:, 1]
+    frame_meta: list[dict[str, Any]] = []
     ref_idx = 0
     cursor = 0
-    kf_count = 0
-
     for t in range(t_len):
         is_key = (t == 0) or (keyframe_interval > 0 and (t % keyframe_interval == 0))
+        cnt = int(row_counts[t])
         if is_key:
-            packed_chunks.append(frames_tokens[t])
             frame_meta.append(
                 {
                     "is_keyframe": True,
                     "ref_frame": t,
                     "pack_offset": cursor,
-                    "pack_count": n_patches,
+                    "pack_count": cnt,
                     "patch_indices": None,
                 }
             )
-            cursor += n_patches
             ref_idx = t
-            kf_count += 1
         else:
-            cos_sim = (normed[t] * normed[ref_idx]).sum(dim=-1)
-            keep_pos = torch.nonzero(cos_sim < float(cos_thresh), as_tuple=False).squeeze(-1)
-            cnt = int(keep_pos.numel())
-            if cnt > 0:
-                packed_chunks.append(frames_tokens[t].index_select(0, keep_pos))
             frame_meta.append(
                 {
                     "is_keyframe": False,
                     "ref_frame": ref_idx,
                     "pack_offset": cursor,
                     "pack_count": cnt,
-                    "patch_indices": keep_pos,
+                    "patch_indices": nz_cols[cursor : cursor + cnt],
                 }
             )
-            cursor += cnt
+        cursor += cnt
 
-    packed_tokens = torch.cat(packed_chunks, dim=0) if packed_chunks else frames_tokens.new_zeros((0, d_dim))
     orig_tokens = t_len * n_patches
     stats = {
         "frames": t_len,

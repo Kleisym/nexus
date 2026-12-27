@@ -111,59 +111,83 @@ class SuffixAutomatonDrafter:
     def propose(self, suffix: list[int], max_len: int = 8, min_match: int = 2) -> tuple[list[int], int]:
         """Find the longest matching suffix in the SAM and return its continuation tokens.
 
+        Supports optional ``min_match=1`` fallback and LZ77 self-overlapping cyclic
+        extension when the matched suffix repeats with period ``0 < period < max_len``.
+
         Returns:
             (proposed_tokens, matched_suffix_len)
         """
         n = len(self.tokens)
-        if n < min_match + 1 or not suffix:
+        mm = max(1, int(min_match))
+        ml = int(max_len)
+        if ml <= 0 or n < mm + 1 or not suffix:
             return [], 0
 
         tail = suffix[-16:]
+        tail_len = len(tail)
+        states = self.states
         best_match_len = 0
         best_endpos = -1
 
-        for start in range(len(tail)):
-            span_len = len(tail) - start
-            if span_len < min_match or span_len <= best_match_len:
+        for start in range(tail_len):
+            span_len = tail_len - start
+            if span_len < mm or span_len <= best_match_len:
                 break
             st = 0
             ok = True
             for tok in tail[start:]:
-                nxt = self.states[st].next_map.get(tok)
+                nxt = states[st].next_map.get(tok)
                 if nxt is None:
                     ok = False
                     break
                 st = nxt
             if ok:
-                def _pick_ep(state_idx: int) -> int:
-                    st_obj = self.states[state_idx]
-                    if 0 <= st_obj.endpos < n - 1:
-                        return st_obj.endpos
-                    if 0 <= st_obj.prev_endpos < n - 1:
-                        return st_obj.prev_endpos
-                    return -1
-
-                ep = _pick_ep(st)
+                st_obj = states[st]
+                if 0 <= st_obj.endpos < n - 1:
+                    ep = st_obj.endpos
+                elif 0 <= st_obj.prev_endpos < n - 1:
+                    ep = st_obj.prev_endpos
+                else:
+                    ep = -1
                 if ep >= 0:
                     best_match_len = span_len
                     best_endpos = ep
                     break
-                lnk = self.states[st].link
-                while lnk > 0 and self.states[lnk].length >= min_match:
-                    ep2 = _pick_ep(lnk)
+                lnk = st_obj.link
+                while lnk > 0 and states[lnk].length >= mm:
+                    st_l = states[lnk]
+                    if 0 <= st_l.endpos < n - 1:
+                        ep2 = st_l.endpos
+                    elif 0 <= st_l.prev_endpos < n - 1:
+                        ep2 = st_l.prev_endpos
+                    else:
+                        ep2 = -1
                     if ep2 >= 0:
-                        best_match_len = self.states[lnk].length
+                        best_match_len = st_l.length
                         best_endpos = ep2
                         break
-                    lnk = self.states[lnk].link
+                    lnk = st_l.link
                 if best_endpos >= 0:
                     break
 
         if best_endpos < 0:
             return [], 0
 
-        cont = self.tokens[best_endpos + 1 : min(n, best_endpos + 1 + max_len)]
-        return list(cont), best_match_len
+        cont = list(self.tokens[best_endpos + 1 : min(n, best_endpos + 1 + ml)])
+        period = (n - 1) - best_endpos
+        if (
+            best_match_len >= 2
+            and 0 < period < ml
+            and len(cont) == period
+            and best_endpos + 1 >= best_match_len
+            and n >= best_match_len
+            and tail_len >= best_match_len
+            and self.tokens[n - best_match_len : n] == tail[-best_match_len:]
+            and self.tokens[best_endpos - best_match_len + 1 : best_endpos + 1] == self.tokens[n - best_match_len : n]
+        ):
+            while len(cont) < ml:
+                cont.append(cont[len(cont) - period])
+        return cont, best_match_len
 
 
 __all__ = ["SuffixAutomatonDrafter"]

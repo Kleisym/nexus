@@ -326,13 +326,20 @@ def sign_frame_payload(
 ) -> tuple[bytes, bool]:
     """Wrap frame payload in an HMAC-SHA256 or Ed25519 authenticated envelope.
 
-    When both `session_key` and `identity` are None, returns `(bytes(payload), False)`
-    for seamless unsigned local compatibility.
+    Uses streaming HMAC updates over ``memoryview`` to avoid duplicating ``aad + payload``.
+    When both ``session_key`` and ``identity`` are None, returns ``(bytes(payload), False)``.
     """
-    raw = bytes(payload)
+    mv = memoryview(payload)
     if session_key is not None:
-        tag = hmac.new(session_key, aad + raw, hashlib.sha256).digest()
-        return bytes([SIG_SCHEME_HMAC_SHA256]) + tag + raw, True
+        h = hmac.new(session_key, aad, hashlib.sha256)
+        h.update(mv)
+        tag = h.digest()
+        out = bytearray(1 + HMAC_TAG_BYTES + len(mv))
+        out[0] = SIG_SCHEME_HMAC_SHA256
+        out[1 : 1 + HMAC_TAG_BYTES] = tag
+        out[1 + HMAC_TAG_BYTES :] = mv
+        return bytes(out), True
+    raw = mv.tobytes()
     if identity is not None:
         sig = _identity_sign(identity, aad + raw)
         if len(sig) == ED25519_SIG_BYTES:
@@ -353,31 +360,33 @@ def verify_frame_payload(
 ) -> tuple[bytes, bool]:
     """Verify and unwrap an authenticated NXC2 frame payload envelope.
 
-    Returns `(unwrapped_payload, ok)`.
-    Unsigned payloads pass through when `not signed` and `not require_signed`.
+    Uses streaming HMAC + ``memoryview`` slicing so MAC verification is byte-identical
+    without allocating ``aad + body``.
     """
-    raw = bytes(payload)
+    mv = memoryview(payload)
     if not signed:
         if require_signed:
             return b"", False
-        return raw, True
-    if len(raw) < 1:
+        return mv.tobytes(), True
+    if len(mv) < 1:
         return b"", False
-    scheme = raw[0]
+    scheme = mv[0]
     if scheme == SIG_SCHEME_HMAC_SHA256:
-        if len(raw) < 1 + HMAC_TAG_BYTES or session_key is None:
+        if len(mv) < 1 + HMAC_TAG_BYTES or session_key is None:
             return b"", False
-        tag = raw[1 : 1 + HMAC_TAG_BYTES]
-        body = raw[1 + HMAC_TAG_BYTES :]
-        expected = hmac.new(session_key, aad + body, hashlib.sha256).digest()
+        tag = mv[1 : 1 + HMAC_TAG_BYTES].tobytes()
+        body_mv = mv[1 + HMAC_TAG_BYTES :]
+        h = hmac.new(session_key, aad, hashlib.sha256)
+        h.update(body_mv)
+        expected = h.digest()
         if hmac.compare_digest(tag, expected):
-            return body, True
+            return body_mv.tobytes(), True
         return b"", False
     if scheme == SIG_SCHEME_ED25519:
-        if len(raw) < 1 + ED25519_SIG_BYTES:
+        if len(mv) < 1 + ED25519_SIG_BYTES:
             return b"", False
-        sig = raw[1 : 1 + ED25519_SIG_BYTES]
-        body = raw[1 + ED25519_SIG_BYTES :]
+        sig = mv[1 : 1 + ED25519_SIG_BYTES].tobytes()
+        body = mv[1 + ED25519_SIG_BYTES :].tobytes()
         if verify_fn is not None:
             return (body, True) if verify_fn(aad + body, sig) else (b"", False)
         if peer_public_key is not None and _verify_ed25519_sig(peer_public_key, sig, aad + body):
@@ -572,8 +581,14 @@ def identity_pubkey_bytes(identity: Any) -> bytes:
     return b""
 
 
+_SEC_TYPES_CACHE: tuple[type[Any], type[Any], type[Any]] | None = None
+
+
 def load_security_types() -> tuple[type[Any], type[Any], type[Any]]:
     """Resolve (NodeIdentity, ReplayGuard, CapabilityToken) lazily with safe built-ins."""
+    global _SEC_TYPES_CACHE
+    if _SEC_TYPES_CACHE is not None:
+        return _SEC_TYPES_CACHE
     ni = rs = ct = None
     for mod_name in ("nexus.nexter.security", "nexus.nexter", "nexus.security", "nexus.cloud.security"):
         try:
@@ -583,11 +598,12 @@ def load_security_types() -> tuple[type[Any], type[Any], type[Any]]:
             ct = ct or getattr(mod, "CapabilityToken", None)
         except Exception:
             pass
-    return (
+    _SEC_TYPES_CACHE = (
         ni or _FallbackNodeIdentity,
         rs or _FallbackReplayGuard,
         ct or _FallbackCapabilityToken,
     )
+    return _SEC_TYPES_CACHE
 
 
 def shard_key_to_u64(key: str) -> int:
@@ -604,7 +620,7 @@ def compute_crc32(data: bytes | memoryview) -> int:
 
 
 def tune_tcp_socket(sock: socket.socket) -> None:
-    """Configure low-latency full-duplex TCP socket options."""
+    """Configure low-latency full-duplex TCP socket options (incl. Windows loopback fast path)."""
     for level, opt, val in (
         (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
         (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
@@ -614,6 +630,16 @@ def tune_tcp_socket(sock: socket.socket) -> None:
         try:
             sock.setsockopt(level, opt, val)
         except OSError:
+            pass
+    if hasattr(socket, "SIO_LOOPBACK_FAST_PATH"):
+        try:
+            sock.ioctl(socket.SIO_LOOPBACK_FAST_PATH, 1)
+        except (OSError, ValueError, AttributeError):
+            pass
+    elif hasattr(sock, "ioctl"):
+        try:
+            sock.ioctl(0x98000010, struct.pack("<I", 1))
+        except (OSError, ValueError, AttributeError, TypeError):
             pass
 
 

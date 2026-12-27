@@ -1,7 +1,7 @@
-"""NEXUS v29.0 APEX — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v30.0 HYPERION — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
-__version__ = "29.0.0"
+__version__ = "30.0.0"
 
 from .accelerate import AcceleratedModel, NexusOnnxAccelerator, accelerate
 from .engine import (

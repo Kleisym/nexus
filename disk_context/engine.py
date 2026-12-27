@@ -1,14 +1,17 @@
-"""Zero-RAM Disk Context Engine with Pre-Disk Hybrid Pruning & Flash Streaming.
+"""Zero-RAM Disk Context Engine with Pre-Disk Hybrid Pruning & Fused Native Streaming.
 
 Provides:
   - ``DiskContextConfig`` with presets:
       ``zero_ram_exact``, ``zero_ram_certified``,
-      ``tiered_lossless``, ``tiered_q4_dense``.
+      ``tiered_lossless``, ``tiered_q4_dense``
+    and v30 options ``compression_profile`` (``"fast"``/``"balanced"``/``"ultra"``)
+    and ``auto_compact_dead_ratio``.
   - ``DiskContextStore``: Single-layer paged KV store supporting true
-    ``ram_pages=0`` zero-RAM mode, optional L1 hot RAM LRU & L2 compressed RAM
-    tier, resident metadata (``"ram"`` or ``"disk_mmap"``), pre-disk certified
-    hybrid Sphere+AABB pruning, and double-buffered O(1)-RAM FlashAttention-2
-    streaming out-of-core attention.
+    ``ram_pages=0`` zero-RAM mode, native fused ``disk_kv_attend_f32``
+    streaming, optional L1 hot RAM LRU & L2 compressed RAM tier, resident
+    metadata (``"ram"`` or ``"disk_mmap"``), pre-disk certified hybrid
+    Sphere+AABB pruning, atomic tail-only ``compact_tree_slots``/``crop``,
+    and double-buffered O(1)-RAM FlashAttention-2 streaming.
   - ``MultiLayerDiskContext``: Multi-layer container sharing ONE
     ``LbaKvVault``, ONE ``DiskPrefixRadixTree``, and ONE prefetch executor.
 """
@@ -16,6 +19,7 @@ Provides:
 from __future__ import annotations
 
 import concurrent.futures
+import ctypes
 import math
 import os
 import shutil
@@ -29,6 +33,10 @@ from typing import Any, Optional, Sequence
 import numpy as np
 
 from .codecs import (
+    CODEC_RANS_LOHI,
+    CODEC_RAW,
+    CODEC_ZEXP_COMPACT,
+    KVCacheCorruptionError,
     MODE_BF16_EXACT,
     MODE_FP16,
     MODE_FP32_EXACT,
@@ -36,7 +44,14 @@ from .codecs import (
     MODE_INT8,
     MODE_K8V4,
     MODE_TO_ID,
+    PROFILE_BALANCED,
+    PROFILE_FAST,
+    PROFILE_ULTRA,
+    VALID_COMPRESSION_PROFILES,
     VALID_MODES,
+    _get_core_lib,
+    _get_ctypes_fn,
+    _get_ffi,
     bf16_u16_to_f32,
     cert_prune_hybrid,
     compute_kv_page_stats,
@@ -44,16 +59,33 @@ from .codecs import (
     decode_kv_page_bf16_u16,
     encode_kv_page,
     f32_to_bf16_u16,
-    paged_attn_native_bf16_f32,
-    paged_attn_native_f32,
 )
-from .lba_vault import LbaKvVault
+from .lba_vault import LbaKvVault, PageRecord
 from .radix_tree import DiskPrefixRadixTree, PrefixMatch
 
 TIER_OPEN = 0
 TIER_L1_RAM = 1
 TIER_L2_COMPRESSED = 2
 TIER_L3_DISK = 3
+
+# Exact C-ABI layout matching nexus_c_api.h NexusDiskPageDesc (32 bytes)
+_NATIVE_DISK_CODECS = frozenset((CODEC_RAW, CODEC_RANS_LOHI, CODEC_ZEXP_COMPACT))
+
+
+class _NexusDiskPageDescC(ctypes.Structure):
+    _fields_ = [
+        ("file_offset", ctypes.c_uint64),
+        ("physical_bytes", ctypes.c_uint32),
+        ("num_tokens", ctypes.c_uint32),
+        ("start_tok", ctypes.c_uint32),
+        ("payload_crc32", ctypes.c_uint32),
+        ("mode_id", ctypes.c_uint8),
+        ("codec_id", ctypes.c_uint8),
+        ("flags", ctypes.c_uint16),
+    ]
+
+
+assert ctypes.sizeof(_NexusDiskPageDescC) == 32
 
 
 @dataclass
@@ -77,12 +109,21 @@ class DiskContextConfig:
     fast_path_keep_frac: float = 0.85
     enable_radix: bool = True
     auto_cleanup_temp: bool = True
+    compression_profile: str = PROFILE_BALANCED
+    auto_compact_dead_ratio: float = 0.35
 
     def __post_init__(self) -> None:
         if self.kv_mode not in VALID_MODES:
             raise ValueError(f"Invalid kv_mode {self.kv_mode!r}; choose from {VALID_MODES}")
         if self.metadata_tier not in ("ram", "disk_mmap"):
-            raise ValueError(f"Invalid metadata_tier {self.metadata_tier!r}; choose 'ram' or 'disk_mmap'")
+            raise ValueError(
+                f"Invalid metadata_tier {self.metadata_tier!r}; choose 'ram' or 'disk_mmap'"
+            )
+        if self.compression_profile not in VALID_COMPRESSION_PROFILES:
+            raise ValueError(
+                f"Invalid compression_profile {self.compression_profile!r}; "
+                f"choose from {VALID_COMPRESSION_PROFILES}"
+            )
         self.page_size = max(1, int(self.page_size))
         self.ram_pages = max(0, int(self.ram_pages))
         self.l2_budget_mb = max(0.0, float(self.l2_budget_mb))
@@ -91,10 +132,11 @@ class DiskContextConfig:
         self.stream_batch_pages = max(1, int(self.stream_batch_pages))
         self.prefetch_workers = max(1, int(self.prefetch_workers))
         self.checkpoint_interval = max(1, int(self.checkpoint_interval))
+        self.auto_compact_dead_ratio = max(0.0, min(1.0, float(self.auto_compact_dead_ratio)))
 
     @classmethod
     def zero_ram_exact(cls, vault_dir: Optional[str | Path] = None, **kwargs: Any) -> DiskContextConfig:
-        """True Zero-RAM lossless BF16 mode (0 cached pages, exact unpruned attention)."""
+        """True Zero-RAM lossless BF16 mode (``compression_profile='fast'``, ZEXP-COMPACT native)."""
         base = cls(
             vault_dir=vault_dir,
             kv_mode=MODE_BF16_EXACT,
@@ -102,11 +144,14 @@ class DiskContextConfig:
             l2_budget_mb=0.0,
             eps_mass=0.0,
             use_cert_prune=False,
+            compression_profile=PROFILE_FAST,
         )
         return replace(base, **kwargs) if kwargs else base
 
     @classmethod
-    def zero_ram_certified(cls, vault_dir: Optional[str | Path] = None, **kwargs: Any) -> DiskContextConfig:
+    def zero_ram_certified(
+        cls, vault_dir: Optional[str | Path] = None, **kwargs: Any
+    ) -> DiskContextConfig:
         """True Zero-RAM lossless BF16 with pre-disk hybrid Sphere+AABB certified pruning."""
         base = cls(
             vault_dir=vault_dir,
@@ -115,6 +160,7 @@ class DiskContextConfig:
             l2_budget_mb=0.0,
             eps_mass=1e-3,
             use_cert_prune=True,
+            compression_profile=PROFILE_FAST,
         )
         return replace(base, **kwargs) if kwargs else base
 
@@ -128,6 +174,7 @@ class DiskContextConfig:
             l2_budget_mb=64.0,
             eps_mass=1e-3,
             use_cert_prune=True,
+            compression_profile=PROFILE_BALANCED,
         )
         return replace(base, **kwargs) if kwargs else base
 
@@ -141,6 +188,7 @@ class DiskContextConfig:
             l2_budget_mb=32.0,
             eps_mass=1e-3,
             use_cert_prune=True,
+            compression_profile=PROFILE_BALANCED,
         )
         return replace(base, **kwargs) if kwargs else base
 
@@ -225,7 +273,6 @@ class _MetadataTable:
         dst_paths: dict[str, Path] = {}
         new_files: list[Path] = []
 
-        # Allocate & populate temporary mmap files while keeping old mmaps alive for copy
         for name, shape, dt in self._field_specs(new_cap):
             dst = self.vault_dir / f".meta_l{self.layer_idx}_{name}.bin"
             tmp = self.vault_dir / f".meta_l{self.layer_idx}_{name}.bin.tmp"
@@ -240,7 +287,6 @@ class _MetadataTable:
             dst_paths[name] = dst
             new_files.append(dst)
 
-        # Explicitly close all old memmaps before os.replace (Windows WinError 32/1224 safe)
         for name in old_arrays:
             _close_memmap(old_arrays[name])
             setattr(self, name, np.empty((0,), dtype=np.uint8))
@@ -295,16 +341,28 @@ class _MetadataTable:
     def truncate(self, new_count: int) -> None:
         self.count = max(0, min(int(new_count), self.count))
 
+    def remove_page_id(self, page_id: int) -> bool:
+        """Truncate table from first occurrence of an evicted ``page_id`` so no row dangles."""
+        target = np.uint64(page_id)
+        n = self.count
+        if n <= 0:
+            return False
+        matches = np.nonzero(self.page_ids[:n] == target)[0]
+        if matches.size == 0:
+            return False
+        first_idx = int(matches[0])
+        self.count = first_idx
+        return True
+
     @property
     def nbytes(self) -> int:
         n = self.count
         if n <= 0:
             return 0
-        # Exact bytes used by active rows
         per_row = (
-            self.H * self.D * 4 * 3  # k_mean, k_min, k_max
-            + self.H * 4 * 3         # r_sphere, r_quant, r_eff
-            + 4 + 8 + 1 + 1 + 8      # lens, ids, tier, codec, start_tok
+            self.H * self.D * 4 * 3
+            + self.H * 4 * 3
+            + 4 + 8 + 1 + 1 + 8
         )
         return n * per_row
 
@@ -323,12 +381,8 @@ def _online_softmax_merge(
     scores: np.ndarray,
     v_tile_f64: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Exact FlashAttention-2 online softmax tile merge in float64.
-
-    Shapes: ``m_cur [G]``, ``l_cur [G]``, ``o_cur [G, D]``,
-            ``scores [G, N]``, ``v_tile_f64 [N, D]``.
-    """
-    m_b = np.max(scores, axis=-1)  # [G]
+    """Exact FlashAttention-2 online softmax tile merge in float64."""
+    m_b = np.max(scores, axis=-1)
     valid = np.isfinite(m_b)
     if not np.any(valid):
         return m_cur, l_cur, o_cur
@@ -340,14 +394,23 @@ def _online_softmax_merge(
     o_b = p @ v_tile_f64
 
     m_new = np.where(valid, np.maximum(m_cur, safe_mb), m_cur)
-    alpha = np.where(np.isfinite(m_cur) & valid, np.exp(m_cur - m_new), np.where(valid, 0.0, 1.0))
+    alpha = np.where(
+        np.isfinite(m_cur) & valid,
+        np.exp(m_cur - m_new),
+        np.where(valid, 0.0, 1.0),
+    )
     beta = np.where(valid, np.exp(safe_mb - m_new), 0.0)
     l_new = l_cur * alpha + l_b * beta
     o_new = o_cur * alpha[:, None] + o_b * beta[:, None]
     return m_new, l_new, o_new
 
 
-def _compact_slots_array(buf: np.ndarray, slot_stride_bytes: int, prefix_len: int, accepted: Sequence[int]) -> None:
+def _compact_slots_array(
+    buf: np.ndarray,
+    slot_stride_bytes: int,
+    prefix_len: int,
+    accepted: Sequence[int],
+) -> None:
     """In-place topological compaction (`accepted[k] >= k`) via native FFI if available."""
     try:
         from nexus.native_ffi import kv_compact_inplace  # type: ignore[import-not-found]
@@ -422,7 +485,7 @@ class DiskContextStore:
                 on_unpin=self.vault.unpin_page,
             )
             self._owns_radix = True
-            self.vault._on_evict = self.radix.evict_page
+            self.vault.add_evict_listener(self.radix.evict_page)
         else:
             self.radix = None
             self._owns_radix = False
@@ -444,7 +507,7 @@ class DiskContextStore:
             self.layer_idx,
         )
 
-        # Open partial tail staging buffer (at most < page_size tokens!)
+        # Open partial tail staging buffer (at most < page_size tokens)
         self._tail_k: Optional[np.ndarray] = None
         self._tail_v: Optional[np.ndarray] = None
         self._tail_is_bf16_u16: bool = False
@@ -458,12 +521,15 @@ class DiskContextStore:
         self._l2: OrderedDict[int, tuple[int, bytes, int, int, int]] = OrderedDict()
         self._l2_used_bytes: int = 0
 
-        # Bounded async prefetch cache (never grows unbounded!)
+        # Bounded async prefetch cache
         self._prefetch_lock = threading.Lock()
-        self._prefetch_futs: OrderedDict[int, concurrent.futures.Future[tuple[np.ndarray, np.ndarray]]] = (
-            OrderedDict()
-        )
+        self._prefetch_futs: OrderedDict[
+            int, concurrent.futures.Future[tuple[np.ndarray, np.ndarray]]
+        ] = OrderedDict()
         self._prefetch_cap = max(2, self.config.stream_batch_pages * 2)
+
+        # Internal suppression set while deleting superseded pages during compact/crop
+        self._suppress_evict_pids: set[int] = set()
 
         # Telemetry counters
         self.pages_pruned_before_disk: int = 0
@@ -478,6 +544,49 @@ class DiskContextStore:
         self.native_attn_hits: int = 0
         self._pinned_prefix_hashes: list[bytes] = []
         self._closed = False
+
+        # Wire vault eviction listener to purge evicted pages from _meta / _l1 / _l2
+        self._evict_cb = self._on_vault_evict
+        self.vault.add_evict_listener(self._evict_cb)
+
+    def _on_vault_evict(self, page_id: int) -> None:
+        pid = int(page_id)
+        if pid in self._suppress_evict_pids:
+            return
+        self._l1.pop(pid, None)
+        ev = self._l2.pop(pid, None)
+        if ev is not None:
+            self._l2_used_bytes -= len(ev[1])
+        with self._prefetch_lock:
+            fut = self._prefetch_futs.pop(pid, None)
+            if fut is not None and not fut.done():
+                fut.cancel()
+        if self._meta.remove_page_id(pid):
+            if self._meta.count > 0:
+                last = self._meta.count - 1
+                self._num_tokens = int(self._meta.page_start_tok[last]) + int(
+                    self._meta.page_lens[last]
+                )
+            else:
+                self._num_tokens = 0
+            self._tail_k = None
+            self._tail_v = None
+            self._tail_tokens = 0
+            self._tail_is_bf16_u16 = False
+
+    def _purge_prefetch(self, page_ids: Optional[Sequence[int]] = None) -> None:
+        """Cancel and purge queued prefetch futures (all when ``page_ids is None``)."""
+        with self._prefetch_lock:
+            if page_ids is None:
+                for fut in self._prefetch_futs.values():
+                    if not fut.done():
+                        fut.cancel()
+                self._prefetch_futs.clear()
+                return
+            for raw_pid in page_ids:
+                fut = self._prefetch_futs.pop(int(raw_pid), None)
+                if fut is not None and not fut.done():
+                    fut.cancel()
 
     # ------------------------------------------------------------------
     # Properties
@@ -503,10 +612,14 @@ class DiskContextStore:
         return self.vault.crc32_failures
 
     @property
-    def ssd_bypass_pct(self) -> float:
+    def cumulative_ssd_bypass_pct(self) -> float:
         if self.total_page_queries <= 0:
             return 0.0
         return 100.0 * float(self.pages_pruned_before_disk) / float(self.total_page_queries)
+
+    @property
+    def ssd_bypass_pct(self) -> float:
+        return self.cumulative_ssd_bypass_pct
 
     # ------------------------------------------------------------------
     # Input normalization
@@ -531,13 +644,17 @@ class DiskContextStore:
                 return out.reshape(1, out.shape[0], self.head_dim)
             if out.shape[0] == self.num_kv_heads:
                 return out.reshape(self.num_kv_heads, 1, self.head_dim)
-            raise ValueError(f"Cannot infer head axis from shape {out.shape} for H={self.num_kv_heads}")
+            raise ValueError(
+                f"Cannot infer head axis from shape {out.shape} for H={self.num_kv_heads}"
+            )
         if out.ndim == 3:
             if out.shape[0] == self.num_kv_heads and out.shape[2] == self.head_dim:
                 return out
             if out.shape[1] == self.num_kv_heads and out.shape[2] == self.head_dim:
                 return np.transpose(out, (1, 0, 2))
-            raise ValueError(f"Expected [H={self.num_kv_heads}, T, D={self.head_dim}], got {out.shape}")
+            raise ValueError(
+                f"Expected [H={self.num_kv_heads}, T, D={self.head_dim}], got {out.shape}"
+            )
         raise ValueError(f"Unsupported KV ndim={out.ndim}")
 
     # ------------------------------------------------------------------
@@ -551,7 +668,9 @@ class DiskContextStore:
         while len(self._l1) > self.config.ram_pages:
             self._l1.popitem(last=False)
 
-    def _l2_put(self, page_id: int, codec_id: int, payload: bytes, crc32: int, n_tok: int) -> None:
+    def _l2_put(
+        self, page_id: int, codec_id: int, payload: bytes, crc32: int, n_tok: int
+    ) -> None:
         if self._l2_budget_bytes <= 0:
             return
         plen = len(payload)
@@ -572,7 +691,12 @@ class DiskContextStore:
     # ------------------------------------------------------------------
     def _spill_page(self, k_htd: np.ndarray, v_htd: np.ndarray, *, start_tok: int) -> int:
         n_tok = int(k_htd.shape[1])
-        codec_id, payload, crc32, stats = encode_kv_page(k_htd, v_htd, self.mode)
+        codec_id, payload, crc32, stats = encode_kv_page(
+            k_htd,
+            v_htd,
+            self.mode,
+            compression_profile=self.config.compression_profile,
+        )
         pid = self.vault.write_page(
             mode_id=self.mode_id,
             codec_id=codec_id,
@@ -587,8 +711,16 @@ class DiskContextStore:
 
         tier = TIER_L3_DISK
         if self.config.ram_pages > 0:
-            k_store = bf16_u16_to_f32(k_htd) if k_htd.dtype == np.uint16 else np.asarray(k_htd, dtype=np.float32)
-            v_store = bf16_u16_to_f32(v_htd) if v_htd.dtype == np.uint16 else np.asarray(v_htd, dtype=np.float32)
+            k_store = (
+                bf16_u16_to_f32(k_htd)
+                if k_htd.dtype == np.uint16
+                else np.asarray(k_htd, dtype=np.float32)
+            )
+            v_store = (
+                bf16_u16_to_f32(v_htd)
+                if v_htd.dtype == np.uint16
+                else np.asarray(v_htd, dtype=np.float32)
+            )
             self._l1_put(pid, k_store.copy(), v_store.copy())
             tier = TIER_L1_RAM
         elif self._l2_budget_bytes > 0 and len(payload) <= self._l2_budget_bytes:
@@ -603,9 +735,29 @@ class DiskContextStore:
             tier=tier,
             stats=stats,
         )
-        # Explicitly drop local references so ram_pages=0 retains zero KV bytes
         del payload
         return pid
+
+    def _safe_delete_old_pages(self, old_pids: Sequence[int]) -> None:
+        """Unpin (if needed), purge prefetch/L1/L2, and delete superseded tail pages."""
+        if not old_pids:
+            return
+        self._purge_prefetch(old_pids)
+        for pid in old_pids:
+            self._l1.pop(pid, None)
+            ev = self._l2.pop(pid, None)
+            if ev is not None:
+                self._l2_used_bytes -= len(ev[1])
+            self._suppress_evict_pids.add(pid)
+            try:
+                rec = self.vault.get_record(pid)
+                if rec is not None:
+                    while rec.pin_count > 0:
+                        self.vault.unpin_page(pid)
+                        rec.pin_count -= 1
+                self.vault.delete_page(pid)
+            finally:
+                self._suppress_evict_pids.discard(pid)
 
     def _reopen_partial_tail_if_needed(self) -> None:
         if self._tail_tokens > 0 or self._meta.count == 0:
@@ -614,14 +766,19 @@ class DiskContextStore:
         last_len = int(self._meta.page_lens[last_idx])
         if last_len >= self.page_size:
             return
-        # Re-open the trailing partial page so interior pages remain full page_size
         last_pid = int(self._meta.page_ids[last_idx])
+        self._purge_prefetch((last_pid,))
         if self.mode == MODE_BF16_EXACT:
             frame = self.vault.read_page(last_pid)
             self.pages_read_from_disk += 1
             self.bytes_read_from_disk += frame.physical_bytes
             k_u16, v_u16 = decode_kv_page_bf16_u16(
-                frame.codec_id, frame.payload, frame.num_tokens, frame.num_kv_heads, frame.head_dim, frame.payload_crc32
+                frame.codec_id,
+                frame.payload,
+                frame.num_tokens,
+                frame.num_kv_heads,
+                frame.head_dim,
+                expected_crc32=None,
             )
             self._tail_k = k_u16
             self._tail_v = v_u16
@@ -633,11 +790,7 @@ class DiskContextStore:
             self._tail_is_bf16_u16 = False
         self._tail_tokens = last_len
         self._meta.pop_last()
-        self._l1.pop(last_pid, None)
-        ev_l2 = self._l2.pop(last_pid, None)
-        if ev_l2 is not None:
-            self._l2_used_bytes -= len(ev_l2[1])
-        self.vault.delete_page(last_pid)
+        self._safe_delete_old_pages((last_pid,))
 
     def append(
         self,
@@ -704,19 +857,25 @@ class DiskContextStore:
                 self._num_tokens += take
                 if take == self.page_size:
                     start_tok = self._num_tokens - self.page_size
-                    pid = self._spill_page(np.ascontiguousarray(k_sl), np.ascontiguousarray(v_sl), start_tok=start_tok)
+                    pid = self._spill_page(
+                        np.ascontiguousarray(k_sl),
+                        np.ascontiguousarray(v_sl),
+                        start_tok=start_tok,
+                    )
                     spilled_pids.append(pid)
                 else:
                     self._tail_k = np.ascontiguousarray(k_sl).copy()
                     self._tail_v = np.ascontiguousarray(v_sl).copy()
-                    self._tail_is_bf16_u16 = (self._tail_k.dtype == np.uint16)
+                    self._tail_is_bf16_u16 = self._tail_k.dtype == np.uint16
                     self._tail_tokens = take
 
         if token_ids is not None and spilled_pids and self.radix is not None:
             tids = list(token_ids)
             full_blocks = len(tids) // self.page_size
             if full_blocks == len(spilled_pids):
-                self.radix.insert_blocks(tids[: full_blocks * self.page_size], self.layer_idx, spilled_pids)
+                self.radix.insert_blocks(
+                    tids[: full_blocks * self.page_size], self.layer_idx, spilled_pids
+                )
 
         if flush_partial:
             tail_pid = self.seal()
@@ -737,6 +896,21 @@ class DiskContextStore:
         self._tail_is_bf16_u16 = False
         return self._spill_page(k_t, v_t, start_tok=start_tok)
 
+    def compact_vault(
+        self,
+        *,
+        min_dead_ratio: Optional[float] = None,
+        verify_crc: bool = True,
+        fsync: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """Run crash-safe physical slab compaction on the backing ``LbaKvVault``."""
+        ratio = self.config.auto_compact_dead_ratio if min_dead_ratio is None else min_dead_ratio
+        return self.vault.compact_vault(
+            min_dead_ratio=ratio,
+            verify_crc=verify_crc,
+            fsync=fsync,
+        )
+
     def flush_to_disk(self) -> None:
         """Seal partial tail, atomically checkpoint WAL, and save radix tree."""
         self.seal()
@@ -745,13 +919,14 @@ class DiskContextStore:
             self.radix.save()
 
     def attach_prefix_pages(self, page_ids: Sequence[int]) -> int:
-        """Attach already-persisted prefix pages from ``LbaKvVault`` (retaining 0 KV in RAM if ``ram_pages=0``)."""
+        """Attach already-persisted prefix pages from ``LbaKvVault``."""
         attached_tokens = 0
         for pid_raw in page_ids:
             pid = int(pid_raw)
             frame = self.vault.read_page(pid)
             self.pages_read_from_disk += 1
             self.bytes_read_from_disk += frame.physical_bytes
+            # Vault already verified outer KV29 header + payload CRC32
             k_f32, _ = decode_kv_page(
                 frame.codec_id,
                 frame.payload,
@@ -759,12 +934,10 @@ class DiskContextStore:
                 frame.num_tokens,
                 frame.num_kv_heads,
                 frame.head_dim,
-                expected_crc32=frame.payload_crc32,
+                expected_crc32=None,
             )
             stats = compute_kv_page_stats(k_f32, r_quant=np.zeros(self.num_kv_heads, dtype=np.float32))
             if frame.mode in (MODE_FWHT_Q4, MODE_K8V4, MODE_INT8, MODE_FP16):
-                # Re-encode stats conservatively when attaching quantized prefix
-                # without original FP32 reference: r_quant=0 relative to stored decoded keys.
                 stats["r_eff"] = stats["r_sphere"]
             start_tok = self._num_tokens
             self._meta.push(
@@ -782,7 +955,7 @@ class DiskContextStore:
         return attached_tokens
 
     # ------------------------------------------------------------------
-    # Page reads (L1 -> L2 -> prefetch -> L3 with CRC32 verify)
+    # Page reads (L1 -> L2 -> prefetch -> coalesced L3 with CRC32 verify)
     # ------------------------------------------------------------------
     def _load_page_by_id(self, page_id: int) -> tuple[np.ndarray, np.ndarray]:
         pid = int(page_id)
@@ -796,14 +969,18 @@ class DiskContextStore:
             self._l2.move_to_end(pid)
             self.pages_read_from_l2 += 1
             k_f, v_f = decode_kv_page(
-                codec_id, payload, self.mode, n_tok, self.num_kv_heads, self.head_dim, expected_crc32=crc32
+                codec_id,
+                payload,
+                self.mode,
+                n_tok,
+                self.num_kv_heads,
+                self.head_dim,
+                expected_crc32=crc32,
             )
             if self.config.ram_pages > 0:
                 self._l1_put(pid, k_f, v_f)
             return k_f, v_f
 
-        # Check bounded prefetch queue
-        fut = None
         with self._prefetch_lock:
             fut = self._prefetch_futs.pop(pid, None)
         if fut is not None:
@@ -815,6 +992,7 @@ class DiskContextStore:
         frame = self.vault.read_page(pid)
         self.pages_read_from_disk += 1
         self.bytes_read_from_disk += frame.physical_bytes
+        # Skip duplicate CRC32 scan: vault.read_page() already verified payload CRC32
         k_f, v_f = decode_kv_page(
             frame.codec_id,
             frame.payload,
@@ -822,14 +1000,13 @@ class DiskContextStore:
             frame.num_tokens,
             frame.num_kv_heads,
             frame.head_dim,
-            expected_crc32=frame.payload_crc32,
+            expected_crc32=None,
         )
         if self.config.ram_pages > 0:
             self._l1_put(pid, k_f, v_f)
         return k_f, v_f
 
     def _read_decode_page_uncached(self, page_idx: int) -> tuple[np.ndarray, np.ndarray]:
-        """Read and decode one sealed page directly from L1/L2/L3 without checking prefetch queue."""
         pid = int(self._meta.page_ids[page_idx])
         if self.config.ram_pages > 0 and pid in self._l1:
             self._l1.move_to_end(pid)
@@ -840,7 +1017,13 @@ class DiskContextStore:
             self._l2.move_to_end(pid)
             self.pages_read_from_l2 += 1
             return decode_kv_page(
-                codec_id, payload, self.mode, n_tok, self.num_kv_heads, self.head_dim, expected_crc32=crc32
+                codec_id,
+                payload,
+                self.mode,
+                n_tok,
+                self.num_kv_heads,
+                self.head_dim,
+                expected_crc32=crc32,
             )
         frame = self.vault.read_page(pid)
         self.pages_read_from_disk += 1
@@ -852,11 +1035,37 @@ class DiskContextStore:
             frame.num_tokens,
             frame.num_kv_heads,
             frame.head_dim,
-            expected_crc32=frame.payload_crc32,
+            expected_crc32=None,
+        )
+
+    def _read_decode_page_bf16_u16(self, page_idx: int) -> tuple[np.ndarray, np.ndarray]:
+        """Read one ``bf16_exact`` sealed page directly as ``uint16 [H, T, D]`` (no FP32 sNaN loss)."""
+        pid = int(self._meta.page_ids[page_idx])
+        if self.config.ram_pages > 0 and pid in self._l1:
+            self._l1.move_to_end(pid)
+            self.pages_read_from_l1 += 1
+            kf, vf = self._l1[pid]
+            return f32_to_bf16_u16(kf), f32_to_bf16_u16(vf)
+        if self._l2_budget_bytes > 0 and pid in self._l2:
+            codec_id, payload, crc32, n_tok, _mid = self._l2[pid]
+            self._l2.move_to_end(pid)
+            self.pages_read_from_l2 += 1
+            return decode_kv_page_bf16_u16(
+                codec_id, payload, n_tok, self.num_kv_heads, self.head_dim, expected_crc32=crc32
+            )
+        frame = self.vault.read_page(pid)
+        self.pages_read_from_disk += 1
+        self.bytes_read_from_disk += frame.physical_bytes
+        return decode_kv_page_bf16_u16(
+            frame.codec_id,
+            frame.payload,
+            frame.num_tokens,
+            frame.num_kv_heads,
+            frame.head_dim,
+            expected_crc32=None,
         )
 
     def _load_page_for_stream(self, page_idx: int) -> tuple[np.ndarray, np.ndarray]:
-        """Load one sealed page (consuming a pending prefetch if present) without growing RAM caches."""
         pid = int(self._meta.page_ids[page_idx])
         if self.config.ram_pages > 0 and pid in self._l1:
             self._l1.move_to_end(pid)
@@ -867,7 +1076,13 @@ class DiskContextStore:
             self._l2.move_to_end(pid)
             self.pages_read_from_l2 += 1
             return decode_kv_page(
-                codec_id, payload, self.mode, n_tok, self.num_kv_heads, self.head_dim, expected_crc32=crc32
+                codec_id,
+                payload,
+                self.mode,
+                n_tok,
+                self.num_kv_heads,
+                self.head_dim,
+                expected_crc32=crc32,
             )
         with self._prefetch_lock:
             fut = self._prefetch_futs.pop(pid, None)
@@ -875,13 +1090,61 @@ class DiskContextStore:
             return fut.result()
         return self._read_decode_page_uncached(page_idx)
 
-    def _load_batch_kv(self, page_indices: list[int]) -> list[tuple[int, int, np.ndarray, np.ndarray]]:
-        out: list[tuple[int, int, np.ndarray, np.ndarray]] = []
+    def _load_batch_kv(
+        self, page_indices: list[int]
+    ) -> list[tuple[int, int, np.ndarray, np.ndarray]]:
+        """Coalesced batch load: 1 vault lock acquisition for all L3 disk misses."""
+        resolved: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        disk_needed: list[tuple[int, int]] = []
+
         for pi in page_indices:
-            k_p, v_p = self._load_page_for_stream(pi)
-            start_tok = int(self._meta.page_start_tok[pi])
-            out.append((pi, start_tok, k_p, v_p))
-        return out
+            pid = int(self._meta.page_ids[pi])
+            if self.config.ram_pages > 0 and pid in self._l1:
+                self._l1.move_to_end(pid)
+                self.pages_read_from_l1 += 1
+                resolved[pi] = self._l1[pid]
+                continue
+            if self._l2_budget_bytes > 0 and pid in self._l2:
+                codec_id, payload, crc32, n_tok, _mid = self._l2[pid]
+                self._l2.move_to_end(pid)
+                self.pages_read_from_l2 += 1
+                resolved[pi] = decode_kv_page(
+                    codec_id,
+                    payload,
+                    self.mode,
+                    n_tok,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    expected_crc32=crc32,
+                )
+                continue
+            with self._prefetch_lock:
+                fut = self._prefetch_futs.pop(pid, None)
+            if fut is not None:
+                resolved[pi] = fut.result()
+                continue
+            disk_needed.append((pi, pid))
+
+        if disk_needed:
+            frames = self.vault.read_pages_batch([pid for _pi, pid in disk_needed])
+            for (pi, _pid), frame in zip(disk_needed, frames):
+                self.pages_read_from_disk += 1
+                self.bytes_read_from_disk += frame.physical_bytes
+                # Skip duplicate CRC32 scan after read_pages_batch verified outer KV29 frame
+                resolved[pi] = decode_kv_page(
+                    frame.codec_id,
+                    frame.payload,
+                    frame.mode,
+                    frame.num_tokens,
+                    frame.num_kv_heads,
+                    frame.head_dim,
+                    expected_crc32=None,
+                )
+
+        return [
+            (pi, int(self._meta.page_start_tok[pi]), resolved[pi][0], resolved[pi][1])
+            for pi in page_indices
+        ]
 
     def get_page_kv(self, page_idx: int) -> tuple[np.ndarray, np.ndarray]:
         """Decode one page (sealed or open tail) to FP32 ``[H_kv, T_page, D]``."""
@@ -894,6 +1157,21 @@ class DiskContextStore:
             if self._tail_is_bf16_u16:
                 return bf16_u16_to_f32(self._tail_k), bf16_u16_to_f32(self._tail_v)
             return self._tail_k.astype(np.float32), self._tail_v.astype(np.float32)
+        raise IndexError(f"Page index {page_idx} out of range (num_pages={self.num_pages})")
+
+    def get_page_bf16_u16(self, page_idx: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return exact BF16 ``uint16 [H_kv, T_page, D]`` for ``bf16_exact`` mode."""
+        if self.mode != MODE_BF16_EXACT:
+            raise ValueError(f"get_page_bf16_u16 requires mode={MODE_BF16_EXACT!r}, got {self.mode!r}")
+        if page_idx < 0:
+            page_idx += self.num_pages
+        if page_idx < self._meta.count:
+            return self._read_decode_page_bf16_u16(page_idx)
+        if page_idx == self._meta.count and self._tail_tokens > 0:
+            assert self._tail_k is not None and self._tail_v is not None
+            if self._tail_is_bf16_u16:
+                return self._tail_k.copy(), self._tail_v.copy()
+            return f32_to_bf16_u16(self._tail_k), f32_to_bf16_u16(self._tail_v)
         raise IndexError(f"Page index {page_idx} out of range (num_pages={self.num_pages})")
 
     def prefetch_pages_async(self, page_indices: Sequence[int]) -> int:
@@ -915,9 +1193,190 @@ class DiskContextStore:
                     _, old_fut = self._prefetch_futs.popitem(last=False)
                     if not old_fut.done():
                         old_fut.cancel()
-                self._prefetch_futs[pid] = self._executor.submit(self._read_decode_page_uncached, pi)
+                self._prefetch_futs[pid] = self._executor.submit(
+                    self._read_decode_page_uncached, pi
+                )
                 scheduled += 1
         return scheduled
+
+    # ------------------------------------------------------------------
+    # Native fused v30 C++20 Disk-KV Slab Streaming FlashAttention-2
+    # ------------------------------------------------------------------
+    def _try_native_disk_kv_attend_f32(
+        self,
+        q_hqd: np.ndarray,
+        q_positions: list[int],
+        sorted_union: list[int],
+        scale: float,
+        causal: bool,
+    ) -> Optional[np.ndarray]:
+        """Dispatch 1-call fused ``disk_kv_attend_f32`` when all surviving pages are on disk."""
+        if self.mode != MODE_BF16_EXACT or not sorted_union:
+            return None
+        ffi = _get_ffi()
+        lib = _get_core_lib()
+        if ffi is None and lib is None:
+            return None
+
+        # Ensure all pages are strictly on disk with native-supported codecs {0, 5, 11}
+        pids = [int(self._meta.page_ids[pi]) for pi in sorted_union]
+        for pid in pids:
+            if pid in self._l1 or pid in self._l2:
+                return None
+        recs: list[PageRecord] = self.vault.get_records_batch(pids)
+        for rec in recs:
+            if rec.mode_id != 1 or rec.codec_id not in _NATIVE_DISK_CODECS:
+                return None
+
+        H_q, Q, D = int(q_hqd.shape[0]), int(q_hqd.shape[1]), int(q_hqd.shape[2])
+        q_c = np.ascontiguousarray(q_hqd, dtype=np.float32)
+        q_pos_arr = (
+            np.ascontiguousarray(q_positions, dtype=np.int64) if causal else None
+        )
+        start_toks = [int(self._meta.page_start_tok[pi]) for pi in sorted_union]
+
+        with self.vault.reader_guard():
+            slab_h = self.vault.get_native_slab_handle()
+            if not slab_h:
+                return None
+
+            # Option A: optional high-level wrapper on nexus.native_ffi
+            fn_wrap = getattr(ffi, "disk_kv_attend_f32", None) if ffi is not None else None
+            if callable(fn_wrap):
+                try:
+                    n_p = len(recs)
+                    desc_arr = (_NexusDiskPageDescC * n_p)()
+                    for i, (rec, st) in enumerate(zip(recs, start_toks)):
+                        desc_arr[i].file_offset = rec.offset
+                        desc_arr[i].physical_bytes = rec.physical_bytes
+                        desc_arr[i].num_tokens = rec.num_tokens
+                        desc_arr[i].start_tok = st
+                        desc_arr[i].payload_crc32 = rec.payload_crc32
+                        desc_arr[i].mode_id = rec.mode_id
+                        desc_arr[i].codec_id = rec.codec_id
+                        desc_arr[i].flags = 1  # verify 40B KV29 header CRC32
+                    res = fn_wrap(
+                        slab_h,
+                        bytes(desc_arr),
+                        q_c,
+                        q_pos_arr,
+                        H_q,
+                        self.num_kv_heads,
+                        Q,
+                        D,
+                        float(scale),
+                        bool(causal),
+                    )
+                    if isinstance(res, tuple) and len(res) >= 5 and isinstance(res[0], int):
+                        rc_a, out_arr, b_read, c_chk, fail_page = res[:5]
+                        if rc_a == 0 and isinstance(out_arr, np.ndarray):
+                            self.pages_read_from_disk += n_p
+                            self.bytes_read_from_disk += int(b_read)
+                            self.vault.reads_total += n_p
+                            self.vault.bytes_read += int(b_read)
+                            self.vault.crc32_checks += int(c_chk)
+                            return out_arr
+                        if rc_a == -2:
+                            self.vault.crc32_failures += 1
+                            bad_1based = int(fail_page)
+                            bad_pid = pids[bad_1based - 1] if 1 <= bad_1based <= n_p else -1
+                            raise KVCacheCorruptionError(
+                                f"Native disk_kv_attend_f32 CRC32/header failure on page_id={bad_pid} "
+                                f"(desc_idx={bad_1based})"
+                            )
+                        if rc_a == -4:
+                            return None
+                except KVCacheCorruptionError:
+                    raise
+                except Exception as exc:
+                    msg = str(exc)
+                    if "crc" in msg.lower() or "rc=-2" in msg:
+                        raise KVCacheCorruptionError(msg) from exc
+                    # Fall through to direct C-ABI / Python fallback
+
+            # Option B: direct C-ABI call against nexus_disk_kv_attend_f32
+            if lib is None:
+                return None
+            c_fn = _get_ctypes_fn(
+                lib,
+                "nexus_disk_kv_attend_f32",
+                ctypes.c_int32,
+                [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(_NexusDiskPageDescC),
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.c_uint32,
+                    ctypes.c_uint32,
+                    ctypes.c_uint32,
+                    ctypes.c_float,
+                    ctypes.c_int32,
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_uint64),
+                    ctypes.POINTER(ctypes.c_uint64),
+                    ctypes.POINTER(ctypes.c_uint64),
+                ],
+            )
+            if c_fn is None:
+                return None
+
+            n_p = len(recs)
+            desc_arr = (_NexusDiskPageDescC * n_p)()
+            for i, (rec, st) in enumerate(zip(recs, start_toks)):
+                desc_arr[i].file_offset = rec.offset
+                desc_arr[i].physical_bytes = rec.physical_bytes
+                desc_arr[i].num_tokens = rec.num_tokens
+                desc_arr[i].start_tok = st
+                desc_arr[i].payload_crc32 = rec.payload_crc32
+                desc_arr[i].mode_id = rec.mode_id
+                desc_arr[i].codec_id = rec.codec_id
+                desc_arr[i].flags = 1  # bit0: verify 40B KV29 header CRC32
+
+            out_arr = np.empty((H_q, Q, D), dtype=np.float32)
+            bytes_read = ctypes.c_uint64(0)
+            crc_checks = ctypes.c_uint64(0)
+            crc_fail_page = ctypes.c_uint64(0)
+            rc = int(
+                c_fn(
+                    slab_h,
+                    desc_arr,
+                    n_p,
+                    q_c.ctypes.data,
+                    q_pos_arr.ctypes.data if q_pos_arr is not None else 0,
+                    H_q,
+                    self.num_kv_heads,
+                    Q,
+                    D,
+                    ctypes.c_float(scale),
+                    1 if causal else 0,
+                    out_arr.ctypes.data,
+                    ctypes.byref(bytes_read),
+                    ctypes.byref(crc_checks),
+                    ctypes.byref(crc_fail_page),
+                )
+            )
+            if rc == 0:
+                b_read = int(bytes_read.value)
+                c_chk = int(crc_checks.value)
+                self.pages_read_from_disk += n_p
+                self.bytes_read_from_disk += b_read
+                self.vault.reads_total += n_p
+                self.vault.bytes_read += b_read
+                self.vault.crc32_checks += c_chk
+                return out_arr
+            if rc == -2:
+                self.vault.crc32_failures += 1
+                bad_1based = int(crc_fail_page.value)
+                bad_pid = pids[bad_1based - 1] if 1 <= bad_1based <= n_p else -1
+                raise KVCacheCorruptionError(
+                    f"Native disk_kv_attend_f32 CRC32/header failure on page_id={bad_pid} "
+                    f"(desc_idx={bad_1based})"
+                )
+            if rc == -4:
+                return None
+            return None
 
     # ------------------------------------------------------------------
     # Double-buffered O(1)-RAM Flash-Paged Streaming Attention
@@ -932,7 +1391,7 @@ class DiskContextStore:
         pos_offset: Optional[int] = None,
         inv_sqrt_d: Optional[float] = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Run pre-disk certified-pruned, double-buffered streaming FlashAttention-2."""
+        """Run pre-disk certified-pruned, native fused or double-buffered FlashAttention-2."""
         if self._closed:
             raise RuntimeError("DiskContextStore is closed")
         self.total_attention_calls += 1
@@ -961,6 +1420,7 @@ class DiskContextStore:
 
         eps = self.config.eps_mass if eps_mass is None else max(0.0, float(eps_mass))
         do_prune = self.config.use_cert_prune if use_cert_prune is None else bool(use_cert_prune)
+        prune_eligible = bool(do_prune and eps > 0.0)
         scale = float(1.0 / math.sqrt(float(D))) if inv_sqrt_d is None else float(inv_sqrt_d)
 
         n_sealed = self._meta.count
@@ -968,7 +1428,12 @@ class DiskContextStore:
         total_pages = n_sealed + (1 if has_tail else 0)
         if self._num_tokens == 0 or total_pages == 0:
             return np.zeros_like(q_in, dtype=np.float32), self._build_attn_stats(
-                total_pages=0, kept_pages=0, pruned_pages=0, do_prune=do_prune, eps=eps
+                total_pages=0,
+                kept_pages=0,
+                pruned_pages=0,
+                call_total_cand=0,
+                do_prune=do_prune,
+                eps=eps,
             )
 
         tail_start_tok = self._num_tokens - self._tail_tokens if has_tail else self._num_tokens
@@ -978,32 +1443,24 @@ class DiskContextStore:
         else:
             q_positions = [self._num_tokens - 1 for _ in range(Q)]
 
-        # Precompute KV-head -> list of query heads
         kv_to_qheads: dict[int, list[int]] = {}
         for hh, kvh in enumerate(group_map):
             kv_to_qheads.setdefault(kvh, []).append(hh)
 
-        out_hqd = np.zeros((H_q, Q, D), dtype=np.float32)
+        sealed_starts = self._meta.page_start_tok[:n_sealed]
+        sealed_lens = self._meta.page_lens[:n_sealed]
+
+        # Step 1: Pre-disk certified Hybrid Sphere+AABB pruning per (kv_h, hh, qi)
+        per_kv_keep: dict[int, dict[tuple[int, int], set[int]]] = {}
+        per_kv_union: dict[int, list[int]] = {}
+        per_kv_tail: dict[int, bool] = {}
+        global_union: set[int] = set()
         call_pruned = 0
         call_total_cand = 0
         call_kept_sum = 0
         call_kept_cnt = 0
-        batch_sz = self.config.stream_batch_pages
-
-        # Prepare open tail KV in float32 once if needed
-        tail_kv_f32: Optional[tuple[np.ndarray, np.ndarray]] = None
-        if has_tail:
-            assert self._tail_k is not None and self._tail_v is not None
-            if self._tail_is_bf16_u16:
-                tail_kv_f32 = (bf16_u16_to_f32(self._tail_k), bf16_u16_to_f32(self._tail_v))
-            else:
-                tail_kv_f32 = (self._tail_k.astype(np.float32), self._tail_v.astype(np.float32))
-
-        sealed_starts = self._meta.page_start_tok[:n_sealed]
-        sealed_lens = self._meta.page_lens[:n_sealed]
 
         for kv_h, qheads in kv_to_qheads.items():
-            # Step 1: Pre-disk certified Hybrid Sphere+AABB pruning per (h, qi)
             keep_sets: dict[tuple[int, int], set[int]] = {}
             union_sealed: set[int] = set()
             tail_needed_any = False
@@ -1011,15 +1468,16 @@ class DiskContextStore:
             for qi in range(Q):
                 t_q = q_positions[qi]
                 if causal:
-                    # Completely skip pages starting strictly after t_q (0 disk reads!)
-                    vis_idx = [
-                        pi for pi in range(n_sealed) if int(sealed_starts[pi]) <= t_q
-                    ]
+                    vis_idx = [pi for pi in range(n_sealed) if int(sealed_starts[pi]) <= t_q]
                     full_vis = [
-                        pi for pi in vis_idx if int(sealed_starts[pi]) + int(sealed_lens[pi]) - 1 <= t_q
+                        pi
+                        for pi in vis_idx
+                        if int(sealed_starts[pi]) + int(sealed_lens[pi]) - 1 <= t_q
                     ]
                     boundary_vis = [
-                        pi for pi in vis_idx if int(sealed_starts[pi]) + int(sealed_lens[pi]) - 1 > t_q
+                        pi
+                        for pi in vis_idx
+                        if int(sealed_starts[pi]) + int(sealed_lens[pi]) - 1 > t_q
                     ]
                     tail_vis = has_tail and (tail_start_tok <= t_q)
                 else:
@@ -1032,8 +1490,9 @@ class DiskContextStore:
 
                 for hh in qheads:
                     call_total_cand += len(full_vis)
-                    self.total_page_queries += len(full_vis)
-                    if do_prune and eps > 0.0 and len(full_vis) > 1:
+                    if prune_eligible:
+                        self.total_page_queries += len(full_vis)
+                    if prune_eligible and len(full_vis) > 1:
                         fv = np.asarray(full_vis, dtype=np.int64)
                         kept_local = cert_prune_hybrid(
                             q_hqd[hh, qi],
@@ -1060,79 +1519,107 @@ class DiskContextStore:
                     call_kept_sum += len(kset) + (1 if tail_vis else 0)
                     call_kept_cnt += 1
 
-            sorted_union = sorted(union_sealed)
-            G = len(qheads) * Q
-            gq_map: list[tuple[int, int]] = [(hh, qi) for hh in qheads for qi in range(Q)]
-            q_mat_f64 = np.stack([q_hqd[hh, qi].astype(np.float64) for hh, qi in gq_map], axis=0)  # [G, D]
+            per_kv_keep[kv_h] = keep_sets
+            sorted_u = sorted(union_sealed)
+            per_kv_union[kv_h] = sorted_u
+            per_kv_tail[kv_h] = tail_needed_any
+            global_union.update(sorted_u)
 
-            # Native single-query non-causal fast path when kept pages fit in scratch
-            used_native = False
-            if (
-                not causal
-                and G == 1
-                and not has_tail
-                and 0 < len(sorted_union) <= batch_sz
-                and len(qheads) == 1
-            ):
-                hh0, qi0 = gq_map[0]
-                used_native = self._try_native_small_attn(
-                    q_hqd[hh0, qi0],
-                    kv_h,
-                    sorted_union,
-                    scale,
-                    out_hqd[hh0, qi0],
+        # Native fused 1-call disk-KV FlashAttention-2 fast path (all GQA heads share same surviving set)
+        if (
+            not has_tail
+            and global_union
+            and self.mode == MODE_BF16_EXACT
+            and (H_q % self.num_kv_heads == 0)
+            and all(
+                len(kset) == len(global_union)
+                for ks in per_kv_keep.values()
+                for kset in ks.values()
+            )
+        ):
+            native_out = self._try_native_disk_kv_attend_f32(
+                q_hqd, q_positions, sorted(global_union), scale, causal
+            )
+            if native_out is not None:
+                self.native_attn_hits += 1
+                if orig_ndim == 1:
+                    out = native_out[0, 0]
+                elif orig_ndim == 2:
+                    out = native_out[:, 0, :]
+                else:
+                    out = native_out
+                avg_kept = int(round(call_kept_sum / max(1, call_kept_cnt)))
+                return out, self._build_attn_stats(
+                    total_pages=total_pages,
+                    kept_pages=avg_kept,
+                    pruned_pages=call_pruned,
+                    call_total_cand=call_total_cand,
+                    do_prune=do_prune,
+                    eps=eps,
                 )
-                if used_native:
-                    self.native_attn_hits += 1
-                    continue
 
-            # Step 2: Double-buffered O(1)-RAM FlashAttention-2 streaming
+        # Python double-buffered O(1)-RAM FlashAttention-2 streaming:
+        # Read/CRC/decode each surviving page ONCE across all KV heads (H_kv x faster!).
+        out_hqd = np.zeros((H_q, Q, D), dtype=np.float32)
+        batch_sz = self.config.stream_batch_pages
+        sorted_global_union = sorted(global_union)
+
+        tail_kv_f32: Optional[tuple[np.ndarray, np.ndarray]] = None
+        if has_tail:
+            assert self._tail_k is not None and self._tail_v is not None
+            if self._tail_is_bf16_u16:
+                tail_kv_f32 = (bf16_u16_to_f32(self._tail_k), bf16_u16_to_f32(self._tail_v))
+            else:
+                tail_kv_f32 = (self._tail_k.astype(np.float32), self._tail_v.astype(np.float32))
+
+        kv_state: dict[int, tuple[list[tuple[int, int]], np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        for kv_h, qheads in kv_to_qheads.items():
+            gq_map: list[tuple[int, int]] = [(hh, qi) for hh in qheads for qi in range(Q)]
+            G = len(gq_map)
+            q_mat_f32 = np.stack([q_hqd[hh, qi] for hh, qi in gq_map], axis=0)  # [G, D]
             m_cur = np.full(G, -np.inf, dtype=np.float64)
             l_cur = np.zeros(G, dtype=np.float64)
             o_cur = np.zeros((G, D), dtype=np.float64)
+            kv_state[kv_h] = (gq_map, q_mat_f32, m_cur, l_cur, o_cur)
 
-            if sorted_union:
-                batches = [sorted_union[i : i + batch_sz] for i in range(0, len(sorted_union), batch_sz)]
-                if len(batches) == 1:
-                    cur_items = self._load_batch_kv(batches[0])
+        if sorted_global_union:
+            batches = [
+                sorted_global_union[i : i + batch_sz]
+                for i in range(0, len(sorted_global_union), batch_sz)
+            ]
+            if len(batches) == 1:
+                cur_items = self._load_batch_kv(batches[0])
+                self.streaming_batches_executed += 1
+                self._accum_batch_all_heads(
+                    cur_items, kv_state, per_kv_keep, q_positions, causal, scale
+                )
+                del cur_items
+            else:
+                fut_cur: Optional[
+                    concurrent.futures.Future[
+                        list[tuple[int, int, np.ndarray, np.ndarray]]
+                    ]
+                ] = self._executor.submit(self._load_batch_kv, batches[0])
+                for b_idx in range(len(batches)):
+                    assert fut_cur is not None
+                    cur_items = fut_cur.result()
+                    fut_next = None
+                    if b_idx + 1 < len(batches):
+                        fut_next = self._executor.submit(
+                            self._load_batch_kv, batches[b_idx + 1]
+                        )
                     self.streaming_batches_executed += 1
-                    m_cur, l_cur, o_cur = self._accum_batch(
-                        cur_items, kv_h, gq_map, keep_sets, q_mat_f64, q_positions, causal, scale, m_cur, l_cur, o_cur
+                    self._accum_batch_all_heads(
+                        cur_items, kv_state, per_kv_keep, q_positions, causal, scale
                     )
                     del cur_items
-                else:
-                    # True double-buffering: read+CRC+decode batch b+1 while computing softmax on batch b
-                    fut_cur: Optional[concurrent.futures.Future[list[tuple[int, int, np.ndarray, np.ndarray]]]] = (
-                        self._executor.submit(self._load_batch_kv, batches[0])
-                    )
-                    for b_idx in range(len(batches)):
-                        assert fut_cur is not None
-                        cur_items = fut_cur.result()
-                        fut_next = None
-                        if b_idx + 1 < len(batches):
-                            fut_next = self._executor.submit(self._load_batch_kv, batches[b_idx + 1])
-                        self.streaming_batches_executed += 1
-                        m_cur, l_cur, o_cur = self._accum_batch(
-                            cur_items,
-                            kv_h,
-                            gq_map,
-                            keep_sets,
-                            q_mat_f64,
-                            q_positions,
-                            causal,
-                            scale,
-                            m_cur,
-                            l_cur,
-                            o_cur,
-                        )
-                        del cur_items
-                        fut_cur = fut_next
+                    fut_cur = fut_next
 
-            # Step 3: Accumulate open partial tail page (already resident)
-            if tail_needed_any and tail_kv_f32 is not None:
-                kt = tail_kv_f32[0][kv_h].astype(np.float64)
-                vt = tail_kv_f32[1][kv_h].astype(np.float64)
-                scores = (q_mat_f64 @ kt.T) * scale  # [G, T_tail]
+        for kv_h, (gq_map, q_mat_f32, m_cur, l_cur, o_cur) in kv_state.items():
+            if per_kv_tail[kv_h] and tail_kv_f32 is not None:
+                kt = tail_kv_f32[0][kv_h]
+                vt = tail_kv_f32[1][kv_h].astype(np.float64, copy=False)
+                scores = (q_mat_f32 @ kt.T).astype(np.float64) * scale
                 if causal:
                     pos_t = np.arange(tail_start_tok, tail_start_tok + kt.shape[0], dtype=np.int64)
                     for gi, (_hh, qi) in enumerate(gq_map):
@@ -1156,88 +1643,60 @@ class DiskContextStore:
             total_pages=total_pages,
             kept_pages=avg_kept,
             pruned_pages=call_pruned,
+            call_total_cand=call_total_cand,
             do_prune=do_prune,
             eps=eps,
         )
 
-    def _try_native_small_attn(
-        self,
-        q_vec: np.ndarray,
-        kv_h: int,
-        page_indices: list[int],
-        scale: float,
-        out_slot: np.ndarray,
-    ) -> bool:
-        n_k = len(page_indices)
-        pl = np.asarray([int(self._meta.page_lens[pi]) for pi in page_indices], dtype=np.uint32)
-        keep_local = np.arange(n_k, dtype=np.uint32)
-        if self.mode == MODE_BF16_EXACT:
-            k_u16_buf = np.zeros((n_k, self.page_size, self.head_dim), dtype=np.uint16)
-            v_u16_buf = np.zeros((n_k, self.page_size, self.head_dim), dtype=np.uint16)
-            ok = True
-            for li, pi in enumerate(page_indices):
-                pid = int(self._meta.page_ids[pi])
-                if pid in self._l1:
-                    ok = False
-                    break
-                frame = self.vault.read_page(pid)
-                self.pages_read_from_disk += 1
-                self.bytes_read_from_disk += frame.physical_bytes
-                ku, vu = decode_kv_page_bf16_u16(
-                    frame.codec_id, frame.payload, frame.num_tokens, frame.num_kv_heads, frame.head_dim, frame.payload_crc32
-                )
-                nt = int(pl[li])
-                k_u16_buf[li, :nt] = ku[kv_h]
-                v_u16_buf[li, :nt] = vu[kv_h]
-            if ok:
-                res = paged_attn_native_bf16_f32(
-                    q_vec, k_u16_buf, v_u16_buf, pl, keep_local, inv_sqrt_d=scale
-                )
-                if res is not None:
-                    out_slot[:] = res
-                    return True
-            return False
-
-        k_buf = np.zeros((n_k, self.page_size, self.head_dim), dtype=np.float32)
-        v_buf = np.zeros((n_k, self.page_size, self.head_dim), dtype=np.float32)
-        for li, pi in enumerate(page_indices):
-            kp, vp = self._load_page_for_stream(pi)
-            nt = int(pl[li])
-            k_buf[li, :nt] = kp[kv_h]
-            v_buf[li, :nt] = vp[kv_h]
-        res = paged_attn_native_f32(q_vec, k_buf, v_buf, pl, keep_local, inv_sqrt_d=scale)
-        if res is not None:
-            out_slot[:] = res
-            return True
-        return False
-
-    def _accum_batch(
+    def _accum_batch_all_heads(
         self,
         items: list[tuple[int, int, np.ndarray, np.ndarray]],
-        kv_h: int,
-        gq_map: list[tuple[int, int]],
-        keep_sets: dict[tuple[int, int], set[int]],
-        q_mat_f64: np.ndarray,
+        kv_state: dict[int, tuple[list[tuple[int, int]], np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+        per_kv_keep: dict[int, dict[tuple[int, int], set[int]]],
         q_positions: list[int],
         causal: bool,
         scale: float,
-        m_cur: np.ndarray,
-        l_cur: np.ndarray,
-        o_cur: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        for pi, start_tok, k_p, v_p in items:
-            kt = k_p[kv_h].astype(np.float64)
-            vt = v_p[kv_h].astype(np.float64)
-            n_t = kt.shape[0]
-            scores = (q_mat_f64 @ kt.T) * scale  # [G, n_t]
-            pos_t = np.arange(start_tok, start_tok + n_t, dtype=np.int64) if causal else None
-            for gi, (hh, qi) in enumerate(gq_map):
-                if pi not in keep_sets[(hh, qi)]:
-                    scores[gi] = -np.inf
-                elif causal and pos_t is not None:
-                    scores[gi] = np.where(pos_t <= q_positions[qi], scores[gi], -np.inf)
-            m_cur, l_cur, o_cur = _online_softmax_merge(m_cur, l_cur, o_cur, scores, vt)
-        return m_cur, l_cur, o_cur
+    ) -> None:
+        """Update every KV head's online softmax state from one decoded batch of pages."""
+        if not items:
+            return
+        pos_list = (
+            [np.arange(st, st + int(k_p.shape[1]), dtype=np.int64) for _pi, st, k_p, _v_p in items]
+            if causal
+            else None
+        )
+        for kv_h, (gq_map, q_mat_f32, m_cur, l_cur, o_cur) in kv_state.items():
+            keep_sets = per_kv_keep[kv_h]
+            # Filter batch to pages actually needed by at least one (hh, qi) in this kv_h
+            active_items = [
+                (idx_i, pi, k_p, v_p)
+                for idx_i, (pi, _st, k_p, v_p) in enumerate(items)
+                if any(pi in keep_sets[gq] for gq in gq_map)
+            ]
+            if not active_items:
+                continue
+            k_cat = np.concatenate([k_p[kv_h] for _idx, _pi, k_p, _v_p in active_items], axis=0)
+            v_cat = np.concatenate([v_p[kv_h] for _idx, _pi, _k_p, v_p in active_items], axis=0)
+            scores = (q_mat_f32 @ k_cat.T).astype(np.float64) * scale
+
+            col_off = 0
+            for idx_i, pi, k_p, _v_p in active_items:
+                n_t = int(k_p.shape[1])
+                pos_t = pos_list[idx_i] if pos_list is not None else None
+                for gi, (hh, qi) in enumerate(gq_map):
+                    if pi not in keep_sets[(hh, qi)]:
+                        scores[gi, col_off : col_off + n_t] = -np.inf
+                    elif causal and pos_t is not None:
+                        sl = scores[gi, col_off : col_off + n_t]
+                        scores[gi, col_off : col_off + n_t] = np.where(
+                            pos_t <= q_positions[qi], sl, -np.inf
+                        )
+                col_off += n_t
+
+            m_new, l_new, o_new = _online_softmax_merge(
+                m_cur, l_cur, o_cur, scores, v_cat.astype(np.float64, copy=False)
+            )
+            kv_state[kv_h] = (gq_map, q_mat_f32, m_new, l_new, o_new)
 
     def _build_attn_stats(
         self,
@@ -1245,9 +1704,15 @@ class DiskContextStore:
         total_pages: int,
         kept_pages: int,
         pruned_pages: int,
+        call_total_cand: int,
         do_prune: bool,
         eps: float,
     ) -> dict[str, Any]:
+        call_bypass = (
+            100.0 * float(pruned_pages) / float(max(1, call_total_cand))
+            if call_total_cand > 0
+            else 0.0
+        )
         return {
             "total_pages": total_pages,
             "kept_pages": kept_pages,
@@ -1261,20 +1726,34 @@ class DiskContextStore:
             "pages_pruned_before_disk": self.pages_pruned_before_disk,
             "pages_read_from_disk": self.pages_read_from_disk,
             "bytes_read_from_disk": self.bytes_read_from_disk,
-            "ssd_bypass_pct": round(self.ssd_bypass_pct, 2),
+            "ssd_bypass_pct": round(call_bypass, 2),
+            "cumulative_ssd_bypass_pct": round(self.cumulative_ssd_bypass_pct, 2),
             "streaming_batches_executed": self.streaming_batches_executed,
+            "native_attn_hits": self.native_attn_hits,
         }
 
     # ------------------------------------------------------------------
-    # Tail-only tree-speculation compaction & crop
+    # Atomic tail-only tree-speculation compaction & crop (C1-C4 fixed)
     # ------------------------------------------------------------------
     def compact_tree_slots(self, prefix_len: int, accepted_nodes: Sequence[int]) -> int:
-        """Compact tree-speculation KV slots reading ONLY tail pages overlapping ``[prefix_len, num_tokens)``."""
-        acc = [int(x) for x in accepted_nodes]
-        if not acc:
-            return self._num_tokens
+        """Compact tree-speculation KV slots reading ONLY tail pages overlapping ``[prefix_len, num_tokens)``.
+
+        Replacement pages are written & indexed BEFORE deleting superseded tail pages
+        so crashes never drop live context. Preserves raw BF16 ``uint16`` patterns
+        without FP32 sNaN quietening.
+        """
         if prefix_len < 0:
             raise ValueError("prefix_len must be >= 0")
+        if prefix_len > self._num_tokens:
+            raise ValueError(
+                f"prefix_len {prefix_len} exceeds cached tokens {self._num_tokens}"
+            )
+        acc = [int(x) for x in accepted_nodes]
+        # C1: empty accepted_nodes rolls back cleanly to prefix_len
+        if not acc:
+            return self.crop(prefix_len)
+        if min(acc) < 0:
+            raise ValueError(f"accepted_nodes must be >= 0, got min={min(acc)}")
         max_needed = prefix_len + max(acc) + 1
         if max_needed > self._num_tokens:
             raise ValueError(
@@ -1289,60 +1768,141 @@ class DiskContextStore:
                 first_tail_page = pi
                 break
 
-        base_tok = int(self._meta.page_start_tok[first_tail_page]) if first_tail_page < n_sealed else (
-            self._num_tokens - self._tail_tokens
+        base_tok = (
+            int(self._meta.page_start_tok[first_tail_page])
+            if first_tail_page < n_sealed
+            else (self._num_tokens - self._tail_tokens)
         )
+        old_pids = [int(self._meta.page_ids[pi]) for pi in range(first_tail_page, n_sealed)]
+        # C2: purge any queued prefetches for tail pages before reading/rewriting
+        self._purge_prefetch(old_pids)
+
         k_parts: list[np.ndarray] = []
         v_parts: list[np.ndarray] = []
-        old_pids: list[int] = []
+        preserve_bf16_u16 = self.mode == MODE_BF16_EXACT
         for pi in range(first_tail_page, n_sealed):
-            kp, vp = self._load_page_for_stream(pi)
-            k_parts.append(kp)
-            v_parts.append(vp)
-            old_pids.append(int(self._meta.page_ids[pi]))
+            if preserve_bf16_u16:
+                ku, vu = self._read_decode_page_bf16_u16(pi)
+                k_parts.append(ku)
+                v_parts.append(vu)
+            else:
+                kp, vp = self._load_page_for_stream(pi)
+                k_parts.append(kp)
+                v_parts.append(vp)
         if self._tail_tokens > 0 and self._tail_k is not None and self._tail_v is not None:
-            kt = bf16_u16_to_f32(self._tail_k) if self._tail_is_bf16_u16 else self._tail_k.astype(np.float32)
-            vt = bf16_u16_to_f32(self._tail_v) if self._tail_is_bf16_u16 else self._tail_v.astype(np.float32)
+            if preserve_bf16_u16:
+                kt = (
+                    self._tail_k
+                    if self._tail_is_bf16_u16
+                    else f32_to_bf16_u16(self._tail_k)
+                )
+                vt = (
+                    self._tail_v
+                    if self._tail_is_bf16_u16
+                    else f32_to_bf16_u16(self._tail_v)
+                )
+            else:
+                kt = (
+                    bf16_u16_to_f32(self._tail_k)
+                    if self._tail_is_bf16_u16
+                    else self._tail_k.astype(np.float32)
+                )
+                vt = (
+                    bf16_u16_to_f32(self._tail_v)
+                    if self._tail_is_bf16_u16
+                    else self._tail_v.astype(np.float32)
+                )
             k_parts.append(kt)
             v_parts.append(vt)
+
+        if not k_parts:
+            return self.crop(prefix_len)
 
         k_tail = np.concatenate(k_parts, axis=1)  # [H, T_tail, D]
         v_tail = np.concatenate(v_parts, axis=1)
         rel_prefix = prefix_len - base_tok
-        buf = np.empty((k_tail.shape[1], self.num_kv_heads, 2, self.head_dim), dtype=np.float32)
+        elem_dt = np.uint16 if preserve_bf16_u16 else np.float32
+        elem_sz = 2 if preserve_bf16_u16 else 4
+        buf = np.empty((k_tail.shape[1], self.num_kv_heads, 2, self.head_dim), dtype=elem_dt)
         buf[:, :, 0, :] = np.transpose(k_tail, (1, 0, 2))
         buf[:, :, 1, :] = np.transpose(v_tail, (1, 0, 2))
-        stride = int(self.num_kv_heads * 2 * self.head_dim * 4)
+        stride = int(self.num_kv_heads * 2 * self.head_dim * elem_sz)
         _compact_slots_array(buf, stride, rel_prefix, acc)
 
         new_tail_len = rel_prefix + len(acc)
-        k_new = np.transpose(buf[:new_tail_len, :, 0, :], (1, 0, 2)).copy()
-        v_new = np.transpose(buf[:new_tail_len, :, 1, :], (1, 0, 2)).copy()
+        k_new = np.ascontiguousarray(np.transpose(buf[:new_tail_len, :, 0, :], (1, 0, 2))).copy()
+        v_new = np.ascontiguousarray(np.transpose(buf[:new_tail_len, :, 1, :], (1, 0, 2))).copy()
 
-        # Drop ONLY superseded tail pages; prefix pages < first_tail_page remain untouched on disk!
+        # C4: write replacement pages FIRST before truncating/deleting superseded tail pages
+        new_sealed_entries: list[tuple[int, int, int, int, int, dict[str, Any]]] = []
+        new_tail_k: Optional[np.ndarray] = None
+        new_tail_v: Optional[np.ndarray] = None
+        new_tail_tokens = 0
+        pos = 0
+        while pos < new_tail_len:
+            take = min(self.page_size, new_tail_len - pos)
+            ks = np.ascontiguousarray(k_new[:, pos : pos + take, :])
+            vs = np.ascontiguousarray(v_new[:, pos : pos + take, :])
+            if take == self.page_size:
+                codec_id, payload, crc32, stats = encode_kv_page(
+                    ks, vs, self.mode, compression_profile=self.config.compression_profile
+                )
+                pid = self.vault.write_page(
+                    mode_id=self.mode_id,
+                    codec_id=codec_id,
+                    num_tokens=take,
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim=self.head_dim,
+                    logical_bytes=int(stats["logical_bytes"]),
+                    payload=payload,
+                    payload_crc32=crc32,
+                    layer_idx=self.layer_idx,
+                )
+                tier = TIER_L3_DISK
+                if self.config.ram_pages > 0:
+                    k_st = bf16_u16_to_f32(ks) if ks.dtype == np.uint16 else ks.astype(np.float32)
+                    v_st = bf16_u16_to_f32(vs) if vs.dtype == np.uint16 else vs.astype(np.float32)
+                    self._l1_put(pid, k_st.copy(), v_st.copy())
+                    tier = TIER_L1_RAM
+                elif self._l2_budget_bytes > 0 and len(payload) <= self._l2_budget_bytes:
+                    self._l2_put(pid, codec_id, payload, crc32, take)
+                    tier = TIER_L2_COMPRESSED
+                new_sealed_entries.append((pid, take, base_tok + pos, codec_id, tier, stats))
+            else:
+                new_tail_k = ks.copy()
+                new_tail_v = vs.copy()
+                new_tail_tokens = take
+            pos += take
+
+        # Commit metadata swap & only now unpin/delete superseded tail pages (C3, C4)
         self._meta.truncate(first_tail_page)
-        self._tail_k = None
-        self._tail_v = None
-        self._tail_tokens = 0
-        self._tail_is_bf16_u16 = False
-        for pid in old_pids:
-            self._l1.pop(pid, None)
-            ev = self._l2.pop(pid, None)
-            if ev is not None:
-                self._l2_used_bytes -= len(ev[1])
-            self.vault.delete_page(pid)
-        self._num_tokens = base_tok
-        self.append(k_new, v_new)
+        for pid, nt, st_tok, cid, tier, stats in new_sealed_entries:
+            self._meta.push(
+                page_id=pid,
+                num_tokens=nt,
+                start_tok=st_tok,
+                codec_id=cid,
+                tier=tier,
+                stats=stats,
+            )
+        self._tail_k = new_tail_k
+        self._tail_v = new_tail_v
+        self._tail_tokens = new_tail_tokens
+        self._tail_is_bf16_u16 = preserve_bf16_u16 and new_tail_tokens > 0
+        self._num_tokens = base_tok + new_tail_len
+
+        self._safe_delete_old_pages(old_pids)
         return self._num_tokens
 
     def crop(self, max_length: int) -> int:
-        """Truncate cached context to ``max_length`` tokens without touching earlier prefix pages."""
+        """Truncate cached context to ``max_length`` tokens atomically without touching prefix pages."""
         target = max(0, min(int(max_length), self._num_tokens))
         if target == self._num_tokens:
             return self._num_tokens
         if target == 0:
             self.clear()
             return 0
+
         n_sealed = self._meta.count
         first_drop = n_sealed
         for pi in range(n_sealed):
@@ -1351,7 +1911,6 @@ class DiskContextStore:
                 first_drop = pi
                 break
         if first_drop == n_sealed:
-            # Cut strictly inside open tail
             keep_tail = target - (self._num_tokens - self._tail_tokens)
             if keep_tail <= 0:
                 self._tail_k = None
@@ -1366,32 +1925,36 @@ class DiskContextStore:
             self._num_tokens = target
             return self._num_tokens
 
+        old_pids = [int(self._meta.page_ids[pi]) for pi in range(first_drop, n_sealed)]
+        self._purge_prefetch(old_pids)
         p_start = int(self._meta.page_start_tok[first_drop])
         keep_in_page = target - p_start
+        preserve_bf16_u16 = self.mode == MODE_BF16_EXACT
         keep_k = keep_v = None
         if keep_in_page > 0:
-            kp, vp = self._load_page_for_stream(first_drop)
-            keep_k = kp[:, :keep_in_page, :].copy()
-            keep_v = vp[:, :keep_in_page, :].copy()
-        old_pids = [int(self._meta.page_ids[pi]) for pi in range(first_drop, n_sealed)]
+            if preserve_bf16_u16:
+                ku, vu = self._read_decode_page_bf16_u16(first_drop)
+                keep_k = ku[:, :keep_in_page, :].copy()
+                keep_v = vu[:, :keep_in_page, :].copy()
+            else:
+                kp, vp = self._load_page_for_stream(first_drop)
+                keep_k = kp[:, :keep_in_page, :].copy()
+                keep_v = vp[:, :keep_in_page, :].copy()
+
+        # Commit metadata swap (keep_in_page < page_size always lives in open tail)
         self._meta.truncate(first_drop)
-        self._tail_k = None
-        self._tail_v = None
-        self._tail_tokens = 0
-        self._tail_is_bf16_u16 = False
-        for pid in old_pids:
-            self._l1.pop(pid, None)
-            ev = self._l2.pop(pid, None)
-            if ev is not None:
-                self._l2_used_bytes -= len(ev[1])
-            self.vault.delete_page(pid)
-        self._num_tokens = p_start
-        if keep_k is not None and keep_v is not None:
-            self.append(keep_k, keep_v)
+        self._tail_k = keep_k
+        self._tail_v = keep_v
+        self._tail_tokens = keep_in_page if keep_k is not None else 0
+        self._tail_is_bf16_u16 = preserve_bf16_u16 and self._tail_tokens > 0
+        self._num_tokens = p_start + self._tail_tokens
+
+        self._safe_delete_old_pages(old_pids)
         return self._num_tokens
 
     def clear(self) -> None:
         pids = [int(self._meta.page_ids[i]) for i in range(self._meta.count)]
+        self._purge_prefetch()
         self._meta.truncate(0)
         self._tail_k = None
         self._tail_v = None
@@ -1401,13 +1964,7 @@ class DiskContextStore:
         self._l1.clear()
         self._l2.clear()
         self._l2_used_bytes = 0
-        with self._prefetch_lock:
-            for fut in self._prefetch_futs.values():
-                if not fut.done():
-                    fut.cancel()
-            self._prefetch_futs.clear()
-        for pid in pids:
-            self.vault.delete_page(pid)
+        self._safe_delete_old_pages(pids)
 
     def verify_all_crc32(self, *, raise_on_error: bool = False) -> dict[str, Any]:
         return self.vault.verify_all_crc32(raise_on_error=raise_on_error)
@@ -1425,6 +1982,7 @@ class DiskContextStore:
             "num_sealed_pages": self._meta.count,
             "open_tail_tokens": self._tail_tokens,
             "kv_mode": self.mode,
+            "compression_profile": self.config.compression_profile,
             "page_size": self.page_size,
             "ram_pages": self.config.ram_pages,
             "ram_resident_pages": len(self._l1),
@@ -1437,6 +1995,9 @@ class DiskContextStore:
             "metadata_bytes": self._meta.nbytes,
             "vault_live_bytes": vstats["live_bytes"],
             "vault_slab_bytes": vstats["slab_bytes"],
+            "vault_dead_bytes": vstats["dead_bytes"],
+            "vault_dedup_hits": vstats["dedup_hits"],
+            "vault_dedup_bytes_saved": vstats["dedup_bytes_saved"],
             "compression_ratio": vstats["compression_ratio"],
             "pages_pruned_before_disk": self.pages_pruned_before_disk,
             "total_page_queries": self.total_page_queries,
@@ -1444,7 +2005,8 @@ class DiskContextStore:
             "bytes_read_from_disk": self.bytes_read_from_disk,
             "pages_read_from_l1": self.pages_read_from_l1,
             "pages_read_from_l2": self.pages_read_from_l2,
-            "ssd_bypass_pct": round(self.ssd_bypass_pct, 2),
+            "ssd_bypass_pct": round(self.cumulative_ssd_bypass_pct, 2),
+            "cumulative_ssd_bypass_pct": round(self.cumulative_ssd_bypass_pct, 2),
             "prefix_hits": self.prefix_hits,
             "total_attention_calls": self.total_attention_calls,
             "streaming_batches_executed": self.streaming_batches_executed,
@@ -1458,11 +2020,8 @@ class DiskContextStore:
             return
         self._closed = True
         try:
-            with self._prefetch_lock:
-                for fut in self._prefetch_futs.values():
-                    if not fut.done():
-                        fut.cancel()
-                self._prefetch_futs.clear()
+            self.vault.remove_evict_listener(self._evict_cb)
+            self._purge_prefetch()
             if self._owns_executor:
                 self._executor.shutdown(wait=True)
             if self._pinned_prefix_hashes and self.radix is not None:
@@ -1527,7 +2086,7 @@ class MultiLayerDiskContext:
                 on_pin=self.vault.pin_page,
                 on_unpin=self.vault.unpin_page,
             )
-            self.vault._on_evict = self.radix.evict_page
+            self.vault.add_evict_listener(self.radix.evict_page)
         self.executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=self.config.prefetch_workers, thread_name_prefix="mdkv-io"
         )
@@ -1572,13 +2131,11 @@ class MultiLayerDiskContext:
         return self.layers[layer_idx].attend(q_f32, **kwargs)
 
     def prefetch_pages_async(self, layer_idx: int, page_indices: Sequence[int]) -> int:
-        """Cross-layer async prefetch (e.g. call for ``layer_idx + 1`` while computing ``layer_idx``)."""
         if 0 <= layer_idx < self.num_layers:
             return self.layers[layer_idx].prefetch_pages_async(page_indices)
         return 0
 
     def match_and_attach_prefix(self, token_ids: Sequence[int]) -> PrefixMatch:
-        """Match cached prefix in the shared radix tree and attach full pages across all layers."""
         if self.radix is None:
             return PrefixMatch(matched_tokens=0)
         match = self.radix.match_prefix(token_ids)
@@ -1602,6 +2159,21 @@ class MultiLayerDiskContext:
             return []
         return self.radix.insert_blocks(token_ids, layer_idx, page_ids)
 
+    def compact_vault(
+        self,
+        *,
+        min_dead_ratio: Optional[float] = None,
+        verify_crc: bool = True,
+        fsync: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """Atomically compact the shared ``LbaKvVault`` across all layers."""
+        ratio = self.config.auto_compact_dead_ratio if min_dead_ratio is None else min_dead_ratio
+        return self.vault.compact_vault(
+            min_dead_ratio=ratio,
+            verify_crc=verify_crc,
+            fsync=fsync,
+        )
+
     def flush_to_disk(self) -> None:
         for store in self.layers:
             store.seal()
@@ -1618,17 +2190,20 @@ class MultiLayerDiskContext:
         disk_reads = sum(s.pages_read_from_disk for s in self.layers)
         disk_bytes = sum(s.bytes_read_from_disk for s in self.layers)
         ram_res = sum(len(s._l1) for s in self.layers)
+        cum_bypass = round(100.0 * float(pruned) / float(max(1, queries)), 2) if queries > 0 else 0.0
         return {
             "num_layers": self.num_layers,
             "num_tokens": self.layers[0].num_tokens if self.layers else 0,
             "kv_mode": self.config.kv_mode,
+            "compression_profile": self.config.compression_profile,
             "ram_pages_per_layer": self.config.ram_pages,
             "total_ram_resident_pages": ram_res,
             "pages_pruned_before_disk": pruned,
             "total_page_queries": queries,
             "pages_read_from_disk": disk_reads,
             "bytes_read_from_disk": disk_bytes,
-            "ssd_bypass_pct": round(100.0 * float(pruned) / float(max(1, queries)), 2),
+            "ssd_bypass_pct": cum_bypass,
+            "cumulative_ssd_bypass_pct": cum_bypass,
             "vault": self.vault.stats(),
             "radix": self.radix.stats() if self.radix is not None else None,
         }

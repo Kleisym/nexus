@@ -1,4 +1,4 @@
-"""NEXUS v28.0 OMNI-SINGULARITY — Runnable End-to-End Inference Engine & Session.
+"""NEXUS v30.0 HYPERION — Runnable End-to-End Inference Engine & Session.
 
 Provides:
   - `GenerationResult` & `StreamDelta` dataclasses.
@@ -1005,6 +1005,8 @@ class NexusSession:
         self.guard = DegenerationGuard(recovery=guard_recovery)
         self.disk_context = disk_context
         self.disk_adapter: Any = None
+        self._disk_ctx: Any = None
+        self._owns_disk_ctx: bool = False
         self.ram_pages = int(ram_pages)
 
         # Inject engine's real embedding table into NexusSpecEngine's EAGLE drafter!
@@ -1045,69 +1047,87 @@ class NexusSession:
     def _init_disk_kv_layers(self, disk_ctx: Any, n_layers: int, *, ram_pages: int = 0) -> list[Any]:
         """Lazily attach `disk_context.bridges.nexus_bridge.NexusDiskSessionAdapter`."""
         import importlib
-        import inspect
 
+        dc_mod = importlib.import_module("disk_context")
+        codecs_mod = importlib.import_module("disk_context.codecs")
         bridge_mod = importlib.import_module("disk_context.bridges.nexus_bridge")
+
+        cfg_cls = getattr(dc_mod, "DiskContextConfig")
+        store_cls = getattr(dc_mod, "DiskContextStore")
+        ml_cls = getattr(dc_mod, "MultiLayerDiskContext")
         adapter_cls = getattr(bridge_mod, "NexusDiskSessionAdapter")
+        valid_modes = set(getattr(codecs_mod, "VALID_MODES", ("bf16_exact", "fp32_exact", "fwht_q4", "k8v4", "int8", "fp16")))
 
-        ctx_obj = disk_ctx
-        if not (hasattr(disk_ctx, "get_layer") or hasattr(disk_ctx, "layers")):
-            dc_mod = importlib.import_module("disk_context")
-            cfg_cls = getattr(dc_mod, "DiskContextConfig")
-            ml_cls = getattr(dc_mod, "MultiLayerDiskContext")
-            if isinstance(disk_ctx, cfg_cls):
-                cfg = disk_ctx
-            else:
-                params = set(inspect.signature(cfg_cls).parameters.keys())
-                kw: dict[str, Any] = {}
-                for k, v in (
-                    ("root_dir", str(disk_ctx)),
-                    ("store_dir", str(disk_ctx)),
-                    ("path", str(disk_ctx)),
-                    ("ram_pages", int(ram_pages)),
-                    ("num_kv_heads", int(self.engine.num_kv_heads)),
-                    ("head_dim", int(self.engine.head_dim)),
-                    ("page_size", int(self.engine.page_size)),
-                    ("num_layers", int(n_layers)),
-                ):
-                    if k in params:
-                        kw[k] = v
-                cfg = cfg_cls(**kw)
-            ctx_obj = ml_cls(cfg)
+        if isinstance(disk_ctx, ml_cls) or (hasattr(disk_ctx, "layers") and hasattr(disk_ctx, "vault")):
+            ctx_obj = disk_ctx
+            self._disk_ctx = ctx_obj
+            self._owns_disk_ctx = False
             self.disk_context = ctx_obj
+            adapters = [adapter_cls(store=store) for store in ctx_obj.layers]
+            self.disk_adapter = adapters[0] if adapters else None
+            if hasattr(ctx_obj, "config") and hasattr(ctx_obj.config, "kv_mode"):
+                self.kv_mode = str(ctx_obj.config.kv_mode)
+            return adapters
 
-        sig = inspect.signature(adapter_cls)
-        params = set(sig.parameters.keys())
-        a_kw: dict[str, Any] = {}
-        for k, v in (
-            ("disk_context", ctx_obj),
-            ("context", ctx_obj),
-            ("num_layers", int(n_layers)),
-            ("num_kv_heads", int(self.engine.num_kv_heads)),
-            ("head_dim", int(self.engine.head_dim)),
-            ("page_size", int(self.engine.page_size)),
-            ("ram_pages", int(ram_pages)),
-            ("kv_mode", self.kv_mode),
-        ):
-            if k in params:
-                a_kw[k] = v
-        adapter = adapter_cls(**a_kw) if a_kw else adapter_cls(ctx_obj)
-        self.disk_adapter = adapter
-        if hasattr(adapter, "kv_caches"):
-            return list(adapter.kv_caches)
-        if hasattr(adapter, "layers"):
-            return list(adapter.layers)
-        if hasattr(adapter, "get_layer"):
-            return [adapter.get_layer(i) for i in range(n_layers)]
-        return [
-            NexusKvTurbo(
-                num_kv_heads=self.engine.num_kv_heads,
-                head_dim=self.engine.head_dim,
-                page_size=self.engine.page_size,
-                mode=self.kv_mode,
+        if isinstance(disk_ctx, store_cls):
+            self._disk_ctx = disk_ctx
+            self._owns_disk_ctx = False
+            self.disk_context = disk_ctx
+            adapter = adapter_cls(store=disk_ctx)
+            self.disk_adapter = adapter
+            self.kv_mode = str(disk_ctx.mode)
+            return [adapter]
+
+        if isinstance(disk_ctx, cfg_cls):
+            cfg = disk_ctx
+        else:
+            mode_alias = {"fp32": "fp32_exact", "bf16": "bf16_exact", "q8": "int8"}
+            cand_mode = mode_alias.get(self.kv_mode, self.kv_mode)
+            eff_mode = cand_mode if cand_mode in valid_modes else "bf16_exact"
+            vault_dir = None if isinstance(disk_ctx, bool) else os.fspath(disk_ctx)
+            cfg = cfg_cls(
+                vault_dir=vault_dir,
+                kv_mode=eff_mode,
+                page_size=int(self.engine.page_size),
+                ram_pages=int(ram_pages),
+                l2_budget_mb=0.0,
+                eps_mass=float(self.kv_eps_mass),
+                use_cert_prune=bool(self.kv_eps_mass > 0.0),
             )
-            for _ in range(n_layers)
-        ]
+
+        ctx_obj = ml_cls(
+            num_layers=max(1, int(n_layers)),
+            num_kv_heads=int(self.engine.num_kv_heads),
+            head_dim=int(self.engine.head_dim),
+            config=cfg,
+        )
+        self._disk_ctx = ctx_obj
+        self._owns_disk_ctx = True
+        self.disk_context = ctx_obj
+        self.kv_mode = str(cfg.kv_mode)
+        adapters = [adapter_cls(store=store) for store in ctx_obj.layers]
+        self.disk_adapter = adapters[0] if adapters else None
+        return adapters
+
+    def close(self) -> None:
+        """Release any disk-backed KV handles owned by this session."""
+        if self._owns_disk_ctx and self._disk_ctx is not None:
+            try:
+                self._disk_ctx.close()
+            finally:
+                self._disk_ctx = None
+                self._owns_disk_ctx = False
+                self.disk_context = None
+                self.disk_adapter = None
+        elif self.disk_adapter is not None and getattr(self.disk_adapter, "_owns_store", False):
+            self.disk_adapter.close()
+            self.disk_adapter = None
+
+    def __enter__(self) -> NexusSession:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     def _to_ids(self, prompt_or_ids: str | Sequence[int]) -> list[int]:
         if isinstance(prompt_or_ids, str):

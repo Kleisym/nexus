@@ -180,7 +180,13 @@ class LocalMeshStateCRDT:
         return updated
 
 
+_NEXTER_ATTR_CACHE: dict[tuple[str, ...], Any] = {}
+
+
 def _load_nexter_attr(*names: str) -> Any:
+    if names in _NEXTER_ATTR_CACHE:
+        return _NEXTER_ATTR_CACHE[names]
+    found = None
     for mod_name in ("nexus.nexter", "nexus.nexter.crdt", "nexus.nexter.algorithms"):
         try:
             mod = importlib.import_module(mod_name)
@@ -189,8 +195,12 @@ def _load_nexter_attr(*names: str) -> Any:
         for name in names:
             val = getattr(mod, name, None)
             if val is not None:
-                return val
-    return None
+                found = val
+                break
+        if found is not None:
+            break
+    _NEXTER_ATTR_CACHE[names] = found
+    return found
 
 
 def _make_crdt(node_id: str) -> Any:
@@ -434,6 +444,91 @@ class NexusWorkerServer:
             )
         return None
 
+    def _build_session_ticket(self, subject: str, scopes: list[str], ttl_s: float = 3600.0) -> str:
+        body = json.dumps(
+            {
+                "sub": subject,
+                "iss": self.node_id,
+                "scopes": scopes,
+                "exp": round(time.time() + float(ttl_s), 3),
+                "jti": secrets.token_hex(8),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        sig = self.identity.sign(b"nxc2-ticket-v1|" + body) if hasattr(self.identity, "sign") else hmac.new(
+            self._cap_signing_key, b"nxc2-ticket-v1|" + body, hashlib.sha256
+        ).digest()
+        return base64.b64encode(body).decode("ascii") + "." + base64.b64encode(sig).decode("ascii")
+
+    def _verify_session_ticket(self, ticket: str, subject: str) -> tuple[bool, list[str]]:
+        try:
+            body_b64, sig_b64 = str(ticket).split(".", 1)
+            body = base64.b64decode(body_b64.encode("ascii"))
+            sig = base64.b64decode(sig_b64.encode("ascii"))
+            msg = b"nxc2-ticket-v1|" + body
+            if hasattr(self.identity, "verify"):
+                try:
+                    ok = bool(self.identity.verify(msg, sig, peer_node_id=self.node_id))
+                except TypeError:
+                    ok = bool(self.identity.verify(msg, sig))
+            else:
+                expected = hmac.new(self._cap_signing_key, msg, hashlib.sha256).digest()
+                ok = hmac.compare_digest(sig, expected)
+            if not ok:
+                return False, []
+            data = json.loads(body.decode("utf-8"))
+            if str(data.get("iss", "")) != self.node_id or str(data.get("sub", "")) != subject:
+                return False, []
+            if time.time() >= float(data.get("exp", 0.0)):
+                return False, []
+            return True, [str(s) for s in data.get("scopes", [])]
+        except Exception:
+            return False, []
+
+    def _build_capabilities_payload(self, vt: dict[str, Any] | None = None) -> dict[str, Any]:
+        vault_tel = vt if vt is not None else self.vault.telemetry()
+        return {
+            "node_id": self.node_id,
+            "protocol": "NXC2",
+            "ops": self.ops_completed,
+            "threads": self.threads,
+            "native_lib": native_available,
+            "isa": isa_name(),
+            "ram_budget_mb": round(self.vault.ram_budget_bytes / (1024 * 1024), 2),
+            "shards_count": len(self.vault.all_keys()),
+            "require_auth": self.require_auth,
+            "crdt_digest": _crdt_digest_safe(self.crdt),
+            "vault": vault_tel,
+        }
+
+    def _build_telemetry_dict(self, vt: dict[str, Any] | None = None) -> dict[str, Any]:
+        vault_tel = vt if vt is not None else self.vault.telemetry()
+        return {
+            "node_id": self.node_id,
+            "ops": self.ops_completed,
+            "inflight": self.inflight_ops,
+            "threads": self.threads,
+            "ram_used_mb": vault_tel["hot_ram_mb"],
+            "ram_budget_mb": vault_tel["ram_budget_mb"],
+            "vram_used_mb": 0.0,
+            "vram_total_mb": 0.0,
+            "thermal_c": 45.0,
+            "crdt_digest": _crdt_digest_safe(self.crdt),
+            "nexter_vector": {
+                "node_id": self.node_id,
+                "threads": self.threads,
+                "inflight": self.inflight_ops,
+                "ram_hot_bytes": vault_tel["nexter_unit"]["ram_hot_bytes"],
+                "ram_budget_bytes": vault_tel["nexter_unit"]["ram_budget_bytes"],
+                "vault_bytes_saved": vault_tel["vault_bytes_saved"],
+                "vault_cold_bpw": vault_tel["vault_cold_bpw"],
+                "entropy_bypass_count": vault_tel["entropy_bypass_count"],
+                "thrash_guard_state": vault_tel["thrash_guard_state"],
+            },
+            "vault": vault_tel,
+        }
+
     def _handle_auth_handshake(self, payload: bytes) -> tuple[int, bytes, dict[str, Any] | None]:
         try:
             req = json.loads(payload.decode("utf-8"))
@@ -454,16 +549,56 @@ class NexusWorkerServer:
         peer_pk_b64 = req.get("public_key_b64")
         peer_pk: bytes | None = None
         verified = False
+        resumed = False
         ikm = b""
 
-        if self.cluster_secret:
+        ticket_in = req.get("session_ticket")
+        if ticket_in and self.cluster_secret:
+            t_ok, t_scopes = self._verify_session_ticket(str(ticket_in), client_id)
+            if t_ok:
+                psk = hashlib.sha256(self.cluster_secret.encode("utf-8")).digest()
+                client_mac_hex = str(req.get("client_mac", ""))
+                expected = hmac.new(psk, transcript, hashlib.sha256).hexdigest()
+                if client_mac_hex and hmac.compare_digest(client_mac_hex, expected):
+                    verified = True
+                    resumed = True
+                    ikm = psk
+                    if not req.get("scopes"):
+                        req_scopes = t_scopes
+        elif ticket_in and peer_pk_b64 and req.get("client_sig_b64"):
+            t_ok, t_scopes = self._verify_session_ticket(str(ticket_in), client_id)
+            if t_ok:
+                try:
+                    peer_pk_str = str(peer_pk_b64)
+                    peer_pk = base64.b64decode(peer_pk_str.encode("ascii"))
+                    sig = base64.b64decode(str(req["client_sig_b64"]).encode("ascii"))
+                    if hasattr(self.identity, "verify"):
+                        try:
+                            verified = bool(
+                                self.identity.verify(
+                                    transcript, sig, peer_node_id=client_id, peer_pubkey_b64=peer_pk_str
+                                )
+                            )
+                        except TypeError:
+                            verified = bool(self.identity.verify(transcript, sig, peer_pk))
+                    if verified:
+                        from .protocol import identity_pubkey_bytes
+
+                        resumed = True
+                        ikm = hashlib.sha256(peer_pk + identity_pubkey_bytes(self.identity)).digest()
+                        if not req.get("scopes"):
+                            req_scopes = t_scopes
+                except Exception:
+                    verified = False
+
+        if not verified and self.cluster_secret:
             client_mac_hex = str(req.get("client_mac", ""))
             psk = hashlib.sha256(self.cluster_secret.encode("utf-8")).digest()
             expected = hmac.new(psk, transcript, hashlib.sha256).hexdigest()
             if client_mac_hex and hmac.compare_digest(client_mac_hex, expected):
                 verified = True
                 ikm = psk
-        elif peer_pk_b64 and req.get("client_sig_b64"):
+        elif not verified and peer_pk_b64 and req.get("client_sig_b64"):
             try:
                 peer_pk_str = str(peer_pk_b64)
                 peer_pk = base64.b64decode(peer_pk_str.encode("ascii"))
@@ -493,6 +628,7 @@ class NexusWorkerServer:
         session_key = hkdf_sha256(ikm, salt=salt, info=b"nxc2-session-v1", length=32)
         cap_tok = self._issue_capability(client_id, req_scopes)
         cap_dict = cap_tok.to_dict() if hasattr(cap_tok, "to_dict") else {"subject": client_id, "scopes": req_scopes}
+        ticket_out = self._build_session_ticket(client_id, req_scopes)
 
         srv_transcript = f"{self.node_id}|{client_id}|{nonce}|{server_nonce}".encode("utf-8")
         srv_mac = hmac.new(session_key, srv_transcript, hashlib.sha256).hexdigest()
@@ -501,13 +637,19 @@ class NexusWorkerServer:
             if hasattr(self.identity, "public_key_b64")
             else ""
         )
+        vt = self.vault.telemetry()
         rsp = {
             "status": "authenticated",
+            "resumed": resumed,
             "node_id": self.node_id,
             "server_nonce": server_nonce,
             "server_mac": srv_mac,
             "public_key_b64": srv_pk_b64,
             "capability_token": cap_dict,
+            "session_ticket": ticket_out,
+            "crdt_digest": _crdt_digest_safe(self.crdt),
+            "capabilities": self._build_capabilities_payload(vt),
+            "telemetry": self._build_telemetry_dict(vt),
         }
         sess = {
             "authenticated": True,
@@ -625,32 +767,7 @@ class NexusWorkerServer:
         return STATUS_OK, json.dumps(rsp).encode("utf-8")
 
     def _handle_peer_telemetry(self) -> tuple[int, bytes]:
-        vt = self.vault.telemetry()
-        info = {
-            "node_id": self.node_id,
-            "ops": self.ops_completed,
-            "inflight": self.inflight_ops,
-            "threads": self.threads,
-            "ram_used_mb": vt["hot_ram_mb"],
-            "ram_budget_mb": vt["ram_budget_mb"],
-            "vram_used_mb": 0.0,
-            "vram_total_mb": 0.0,
-            "thermal_c": 45.0,
-            "crdt_digest": _crdt_digest_safe(self.crdt),
-            "nexter_vector": {
-                "node_id": self.node_id,
-                "threads": self.threads,
-                "inflight": self.inflight_ops,
-                "ram_hot_bytes": vt["nexter_unit"]["ram_hot_bytes"],
-                "ram_budget_bytes": vt["nexter_unit"]["ram_budget_bytes"],
-                "vault_bytes_saved": vt["vault_bytes_saved"],
-                "vault_cold_bpw": vt["vault_cold_bpw"],
-                "entropy_bypass_count": vt["entropy_bypass_count"],
-                "thrash_guard_state": vt["thrash_guard_state"],
-            },
-            "vault": vt,
-        }
-        return STATUS_OK, json.dumps(info).encode("utf-8")
+        return STATUS_OK, json.dumps(self._build_telemetry_dict()).encode("utf-8")
 
     def _handle_nexter_job(self, payload: bytes) -> tuple[int, bytes]:
         req = json.loads(payload.decode("utf-8"))
@@ -705,10 +822,10 @@ class NexusWorkerServer:
             session_key=session_key if hdr.op not in (OP_AUTH_HANDSHAKE,) else None,
         )
         async with write_lock:
-            writer.write(rsp_hdr)
-            if rsp_body:
-                writer.write(rsp_body)
-            await writer.drain()
+            writer.write(rsp_hdr + bytes(rsp_body) if rsp_body else rsp_hdr)
+            transport = writer.transport
+            if transport is None or transport.get_write_buffer_size() > 0:
+                await writer.drain()
         self.wire_tx_bytes += 64 + len(rsp_body)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -814,26 +931,29 @@ class NexusWorkerServer:
                         if hdr.op == OP_CAP_RENEW:
                             status, rsp_payload = self._handle_cap_renew(sess, payload)
                         elif hdr.op == OP_PING:
-                            info = {
-                                "node_id": self.node_id,
-                                "protocol": "NXC2",
-                                "ops": self.ops_completed,
-                                "threads": self.threads,
-                                "native_lib": native_available,
-                                "isa": isa_name(),
-                                "ram_budget_mb": round(self.vault.ram_budget_bytes / (1024 * 1024), 2),
-                                "shards_count": len(self.vault.all_keys()),
-                                "require_auth": self.require_auth,
-                                "crdt_digest": _crdt_digest_safe(self.crdt),
-                                "vault": self.vault.telemetry(),
-                            }
-                            rsp_payload = json.dumps(info).encode("utf-8")
+                            rsp_payload = json.dumps(self._build_capabilities_payload()).encode("utf-8")
                         elif hdr.op in (OP_TENSOR_PUT, OP_EXPERT_PUT):
                             status, rsp_payload = await asyncio.to_thread(self._handle_tensor_put, hdr, payload)
                         elif hdr.op == OP_DENSE_LINEAR:
-                            status, rsp_payload, rsp_flags = await asyncio.to_thread(
-                                self._handle_dense_linear, hdr, payload
-                            )
+                            key_dl = self.id_to_key.get(hdr.aux_u64)
+                            meta_dl = self.vault._index.get(key_dl) if key_dl else None
+                            inline_ok = False
+                            if key_dl and self.vault.is_hot(key_dl):
+                                if meta_dl is not None:
+                                    inline_ok = (hdr.m_tokens * meta_dl.rows * meta_dl.cols) <= 2_000_000
+                                else:
+                                    h_dl = self.vault._hot.get(key_dl)
+                                    if h_dl is not None:
+                                        mat_dl = h_dl[0]
+                                        r_dl = int(getattr(mat_dl, "rows", 0))
+                                        c_dl = int(getattr(mat_dl, "cols", 0))
+                                        inline_ok = (hdr.m_tokens * r_dl * c_dl) <= 2_000_000
+                            if inline_ok:
+                                status, rsp_payload, rsp_flags = self._handle_dense_linear(hdr, payload)
+                            else:
+                                status, rsp_payload, rsp_flags = await asyncio.to_thread(
+                                    self._handle_dense_linear, hdr, payload
+                                )
                         elif hdr.op == OP_MOE_BATCH:
                             status, rsp_payload, rsp_flags = await asyncio.to_thread(
                                 self._handle_moe_batch, hdr, payload
@@ -858,9 +978,9 @@ class NexusWorkerServer:
                             }
                             rsp_payload = json.dumps(info).encode("utf-8")
                         elif hdr.op == OP_CRDT_GOSSIP:
-                            status, rsp_payload = await asyncio.to_thread(self._handle_crdt_gossip, payload)
+                            status, rsp_payload = self._handle_crdt_gossip(payload)
                         elif hdr.op == OP_PEER_TELEMETRY:
-                            status, rsp_payload = await asyncio.to_thread(self._handle_peer_telemetry)
+                            status, rsp_payload = self._handle_peer_telemetry()
                         elif hdr.op == OP_NXAR_PUT:
                             key, desc, blob = unpack_nxar_put_payload(payload)
                             meta = await asyncio.to_thread(self.vault.put_nxar_blob, key, blob, desc)
@@ -868,7 +988,9 @@ class NexusWorkerServer:
                             rsp_payload = json.dumps(meta).encode("utf-8")
                         elif hdr.op == OP_NXAR_GET:
                             key = payload.decode("utf-8")
-                            got = await asyncio.to_thread(self.vault.get_nxar_blob, key)
+                            got = self.vault.get_nxar_blob_if_hot(key)
+                            if got is None:
+                                got = await asyncio.to_thread(self.vault.get_nxar_blob, key)
                             if got is None:
                                 status = STATUS_MISSING_SHARD
                                 rsp_payload = b'{"error":"nxar_missing"}'

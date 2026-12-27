@@ -109,29 +109,33 @@ public:
     bool open(const std::string& path, bool prefer_direct = true, std::string* err = nullptr) {
         close();
 #if defined(_WIN32)
+        // Convert UTF-8 path to UTF-16 so non-ASCII slab paths open reliably on Windows.
+        std::wstring wpath;
+        if (!path.empty()) {
+            const int wlen = ::MultiByteToWideChar(
+                CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0);
+            if (wlen > 0) {
+                wpath.resize(static_cast<size_t>(wlen));
+                ::MultiByteToWideChar(
+                    CP_UTF8, 0, path.data(), static_cast<int>(path.size()), wpath.data(), wlen);
+            }
+        }
+        auto open_with_flags = [&](DWORD fl) -> HANDLE {
+            constexpr DWORD kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+            if (!wpath.empty()) {
+                return ::CreateFileW(
+                    wpath.c_str(), GENERIC_READ, kShareAll, nullptr, OPEN_EXISTING, fl, nullptr);
+            }
+            return ::CreateFileA(
+                path.c_str(), GENERIC_READ, kShareAll, nullptr, OPEN_EXISTING, fl, nullptr);
+        };
         DWORD flags = FILE_FLAG_OVERLAPPED;
         if (prefer_direct) flags |= FILE_FLAG_NO_BUFFERING;
-        HANDLE h = ::CreateFileA(
-            path.c_str(),
-            GENERIC_READ,
-            FILE_SHARE_READ,
-            nullptr,
-            OPEN_EXISTING,
-            flags,
-            nullptr
-        );
+        HANDLE h = open_with_flags(flags);
         if (h == INVALID_HANDLE_VALUE && prefer_direct) {
             // Fallback to overlapped buffered I/O (e.g. filesystem does not support NO_BUFFERING)
             prefer_direct = false;
-            h = ::CreateFileA(
-                path.c_str(),
-                GENERIC_READ,
-                FILE_SHARE_READ,
-                nullptr,
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                nullptr
-            );
+            h = open_with_flags(FILE_FLAG_OVERLAPPED);
         }
         if (h == INVALID_HANDLE_VALUE) {
             if (err) *err = "Failed to open file: " + path + " (win32 err " + std::to_string(::GetLastError()) + ")";
@@ -201,8 +205,22 @@ public:
         }
         if (len == 0) return true;
         if (offset > file_size_ || len > file_size_ - offset) {
-            if (err) *err = "Read slice exceeds file bounds";
-            return false;
+            // Refresh cached file size once on slow path to stay safe across live appends.
+#if defined(_WIN32)
+            LARGE_INTEGER li{};
+            if (::GetFileSizeEx(handle_, &li) && li.QuadPart >= 0) {
+                file_size_ = static_cast<uint64_t>(li.QuadPart);
+            }
+#else
+            struct stat st{};
+            if (::fstat(fd_, &st) == 0 && st.st_size >= 0) {
+                file_size_ = static_cast<uint64_t>(st.st_size);
+            }
+#endif
+            if (offset > file_size_ || len > file_size_ - offset) {
+                if (err) *err = "Read slice exceeds file bounds";
+                return false;
+            }
         }
         if (!dst) {
             if (err) *err = "Null destination buffer";
@@ -293,13 +311,21 @@ private:
 
 #if defined(_WIN32)
     bool win32_pread_overlapped(uint64_t offset, void* dst, size_t len, std::string* err) const {
-        uint8_t* out = static_cast<uint8_t*>(dst);
-        size_t done = 0;
-        HANDLE ev = ::CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        struct TlEvent {
+            HANDLE ev = nullptr;
+            TlEvent() noexcept : ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+            ~TlEvent() noexcept {
+                if (ev) ::CloseHandle(ev);
+            }
+        };
+        thread_local TlEvent tl_ev;
+        HANDLE ev = tl_ev.ev;
         if (!ev) {
-            if (err) *err = "CreateEventA failed";
+            if (err) *err = "CreateEventW failed";
             return false;
         }
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        size_t done = 0;
         bool ok = true;
         while (done < len) {
             const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - done, 16u << 20));
@@ -341,7 +367,6 @@ private:
             }
             done += got;
         }
-        ::CloseHandle(ev);
         return ok && done == len;
     }
 
@@ -350,7 +375,7 @@ private:
     int fd_ = -1;
 #endif
     bool direct_io_ = false;
-    uint64_t file_size_ = 0;
+    mutable uint64_t file_size_ = 0;
 };
 
 // ============================================================================
@@ -392,13 +417,16 @@ public:
 
     int32_t num_threads() const noexcept { return num_threads_; }
 
-    // Dispatches [0, total_items) across threads; callback receives (tid, active_nt, beg, end).
-    void parallel_for_tid(
+    // Dispatches [0, total_items) across threads when total_items >= min_par_items.
+    // Callback receives (tid, active_nt, beg, end). Uses no dummy padding.
+    void parallel_for_tid_min(
         uint32_t total_items,
+        uint32_t min_par_items,
         const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
     ) {
         if (total_items == 0u) return;
-        if (num_threads_ <= 1 || total_items < 32u) {
+        const uint32_t min_par = (min_par_items == 0u) ? 1u : min_par_items;
+        if (num_threads_ <= 1 || total_items < min_par) {
             fn(0, 1, 0u, total_items);
             return;
         }
@@ -431,8 +459,23 @@ public:
         current_fn_ = nullptr;
     }
 
+    // Dispatches [0, total_items) across threads; callback receives (tid, active_nt, beg, end).
+    void parallel_for_tid(
+        uint32_t total_items,
+        const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
+    ) {
+        parallel_for_tid_min(total_items, 32u, fn);
+    }
+
+    template <typename Fn>
+    void parallel_for_min(uint32_t total_items, uint32_t min_par_items, Fn&& fn) {
+        parallel_for_tid_min(total_items, min_par_items, [&](int32_t, int32_t, uint32_t beg, uint32_t end) {
+            fn(beg, end);
+        });
+    }
+
     void parallel_for(uint32_t total_items, const std::function<void(uint32_t, uint32_t)>& fn) {
-        parallel_for_tid(total_items, [&](int32_t, int32_t, uint32_t beg, uint32_t end) {
+        parallel_for_tid_min(total_items, 32u, [&](int32_t, int32_t, uint32_t beg, uint32_t end) {
             fn(beg, end);
         });
     }

@@ -1,4 +1,4 @@
-"""NEXUS v28.0 OMNI-SINGULARITY — Nexter v5.0 Zero-Loss & Verified Algorithms.
+"""NEXUS v30.0 HYPERION — Nexter v5.0 Zero-Loss & Verified Algorithms.
 
 Zero hard dependencies beyond ``numpy`` + stdlib (NO ``numba`` import anywhere;
 ``scipy.sparse`` and ``zstandard`` are lazy/optional with clean fallbacks).
@@ -138,8 +138,19 @@ class BitmapRankSelect:
         self.words = words
         self.rank_dir = rank_dir
         self._rank_dir_u64 = np.ascontiguousarray(rank_dir, dtype=np.uint64)
+        self._rank9_dir: Optional[np.ndarray] = None
         self.universe = int(universe)
         self.n_keys = int(n_keys)
+
+    def _ensure_rank9_dir(self) -> Optional[np.ndarray]:
+        if self._rank9_dir is None:
+            builder = _ffi_fn("bitmap_build_rank9_dir")
+            if builder is not None:
+                try:
+                    self._rank9_dir = builder(self.words)
+                except Exception:
+                    self._rank9_dir = None
+        return self._rank9_dir
 
     @staticmethod
     def bitmap_bytes(universe: int) -> int:
@@ -203,23 +214,23 @@ class BitmapRankSelect:
         return ((self.words[w_idx] >> bit_off) & np.uint64(1)).astype(np.uint8)
 
     def batch_contains_and_rank(self, queries: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        q = self._validate_queries(queries)
-        nq = int(q.size)
+        q_in = np.asarray(queries)
+        if q_in.ndim != 1:
+            raise ValueError("queries must be 1-D")
+        nq = int(q_in.size)
         if nq == 0:
             return np.empty(0, dtype=np.uint8), np.empty(0, dtype=np.uint32)
 
-        native = _ffi_fn("bitmap_rank_select_batch")
+        native = _ffi_fn("bitmap_contains_and_rank_batch")
         if native is not None:
-            try:
-                excl = np.asarray(
-                    native(self.words, q, mode="rank", rank_dir=self._rank_dir_u64),
-                    dtype=np.uint64,
-                )
-                hits = ((self.words[q >> np.uint64(6)] >> (q & np.uint64(63))) & np.uint64(1)).astype(np.uint8)
-                return hits, (excl + hits.astype(np.uint64)).astype(np.uint32)
-            except Exception:
-                pass
+            q = np.ascontiguousarray(q_in, dtype=np.uint64)
+            r9 = self._ensure_rank9_dir()
+            # Single FFI call with cached Rank9 dir; native returns -2 -> ValueError on OOB.
+            return native(self.words, self.universe, r9, q)
 
+        if int(q_in.min()) < 0 or int(q_in.max()) >= self.universe:
+            raise ValueError(f"query out of [0, {self.universe}) bounds")
+        q = q_in.astype(np.uint64, copy=False)
         hits = np.empty(nq, dtype=np.uint8)
         ranks = np.empty(nq, dtype=np.uint32)
         all_ones = np.uint64(0xFFFFFFFFFFFFFFFF)

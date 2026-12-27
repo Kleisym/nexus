@@ -1,0 +1,1666 @@
+"""NEXUS v30.0 HYPERION — Reproducible 11-Suite Real Hardware Benchmark Harness.
+
+Writes verified JSON measurements to `bench/results/v30_hyperion.json` and prints a
+Markdown summary table. Zero fabricated values: unavailable backends or optional
+modules are recorded explicitly as `{"status": "skipped", "reason": ...}`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import datetime as dt
+import json
+import os
+import pathlib
+import platform
+import sys
+import tempfile
+import time
+from typing import Any, Callable
+
+import numpy as np
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def _detect_ram_gb() -> float | None:
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            ms = _MemStatus()
+            ms.dwLength = ctypes.sizeof(_MemStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                return round(ms.ullTotalPhys / (1024.0 ** 3), 2)
+        if hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            return round((pages * page_size) / (1024.0 ** 3), 2)
+    except Exception:
+        return None
+    return None
+
+
+def _process_rss_bytes() -> int | None:
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        return int(psutil.Process().memory_info().rss)
+    except Exception:
+        pass
+    try:
+        if os.name == "nt":
+            import ctypes
+            import ctypes.wintypes as wt
+
+            class _PMC(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wt.DWORD),
+                    ("PageFaultCount", wt.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            pmc = _PMC()
+            pmc.cb = ctypes.sizeof(_PMC)
+            h_proc = ctypes.windll.kernel32.GetCurrentProcess()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(h_proc, ctypes.byref(pmc), pmc.cb):
+                return int(pmc.WorkingSetSize)
+        else:
+            import resource
+
+            ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            return int(ru if sys.platform == "darwin" else ru * 1024)
+    except Exception:
+        return None
+    return None
+
+
+def _cosine(a: np.ndarray, b: np.ndarray) -> float:
+    af = np.asarray(a, dtype=np.float64).ravel()
+    bf = np.asarray(b, dtype=np.float64).ravel()
+    na = float(np.linalg.norm(af))
+    nb = float(np.linalg.norm(bf))
+    if na == 0.0 and nb == 0.0:
+        return 1.0
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return float(np.dot(af, bf) / (na * nb))
+
+
+def _fp32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    u32 = np.asarray(arr, dtype=np.float32).view(np.uint32)
+    lsb = (u32 >> np.uint32(16)) & np.uint32(1)
+    return ((u32 + np.uint32(0x7FFF) + lsb) >> np.uint32(16)).astype(np.uint16)
+
+
+def _bf16_u16_to_fp32(arr: np.ndarray) -> np.ndarray:
+    return (np.asarray(arr, dtype=np.uint16).astype(np.uint32) << np.uint32(16)).view(np.float32)
+
+
+def _median_ms(fn: Callable[[], Any], warmup: int, iters: int) -> float:
+    for _ in range(warmup):
+        fn()
+    samples: list[float] = []
+    for _ in range(iters):
+        t0 = time.perf_counter()
+        fn()
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    samples.sort()
+    return float(samples[len(samples) // 2])
+
+
+def _interleaved_median_ms(
+    base_fn: Callable[[], Any],
+    accel_fn: Callable[[], Any],
+    warmup: int,
+    iters: int,
+) -> tuple[float, float]:
+    """Measure paired (base_i, accel_i) iterations to avoid OpenMP barrier drift."""
+    for _ in range(warmup):
+        base_fn()
+        accel_fn()
+    base_samples: list[float] = []
+    accel_samples: list[float] = []
+    for i in range(iters):
+        if (i & 1) == 0:
+            t0 = time.perf_counter()
+            base_fn()
+            base_samples.append((time.perf_counter() - t0) * 1000.0)
+            t1 = time.perf_counter()
+            accel_fn()
+            accel_samples.append((time.perf_counter() - t1) * 1000.0)
+        else:
+            t1 = time.perf_counter()
+            accel_fn()
+            accel_samples.append((time.perf_counter() - t1) * 1000.0)
+            t0 = time.perf_counter()
+            base_fn()
+            base_samples.append((time.perf_counter() - t0) * 1000.0)
+    base_samples.sort()
+    accel_samples.sort()
+    return float(base_samples[len(base_samples) // 2]), float(accel_samples[len(accel_samples) // 2])
+
+
+def _collect_hardware_meta() -> dict[str, Any]:
+    isa = "unknown"
+    native_ok = False
+    cloud_ok = False
+    try:
+        from nexus import native_ffi as ffi
+
+        native_ok = bool(ffi.native_available)
+        cloud_ok = bool(ffi.cloud_available)
+        isa = str(ffi.isa_name())
+    except Exception as exc:
+        isa = f"unavailable:{exc.__class__.__name__}"
+
+    torch_ver = "not-installed"
+    try:
+        import torch
+
+        torch_ver = str(torch.__version__)
+    except Exception:
+        pass
+
+    return {
+        "platform": platform.platform(),
+        "cpu": platform.processor() or platform.machine(),
+        "ram_gb": _detect_ram_gb(),
+        "isa_name": isa,
+        "native_available": native_ok,
+        "cloud_available": cloud_ok,
+        "torch_version": torch_ver,
+        "python_version": platform.python_version(),
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Bench 1: Native CPU Kernels (incl. T-MAC Q2_0 w/ exact len(tm.data) bytes)
+# ---------------------------------------------------------------------------
+
+
+def bench_01_native_cpu(quick: bool) -> dict[str, Any]:
+    rows, cols = (1024, 1024) if quick else (4096, 2048)
+    warmup, iters = (2, 5) if quick else (4, 15)
+    rng = np.random.default_rng(1)
+    w_f32 = rng.standard_normal((rows, cols), dtype=np.float32) * 0.03
+    w_bf16 = _fp32_to_bf16_u16(w_f32)
+    x1 = rng.standard_normal((1, cols), dtype=np.float32)
+    x8 = rng.standard_normal((8, cols), dtype=np.float32)
+    ref1 = x1 @ w_f32.T
+    ref8 = x8 @ w_f32.T
+
+    bytes_bf16 = rows * cols * 2.0
+    bytes_fp32 = rows * cols * 4.0
+
+    ms_fp32_m1 = _median_ms(lambda: x1 @ w_f32.T, warmup, iters)
+    ms_fp32_m8 = _median_ms(lambda: x8 @ w_f32.T, warmup, iters)
+
+    out: dict[str, Any] = {
+        "shape": [rows, cols],
+        "formats": {
+            "FP32": {
+                "m1_ms": round(ms_fp32_m1, 4),
+                "m1_gbps": round(bytes_fp32 / (ms_fp32_m1 * 1e6), 2),
+                "m8_ms": round(ms_fp32_m8, 4),
+                "m8_gbps": round(bytes_fp32 / (ms_fp32_m8 * 1e6), 2),
+                "bytes_per_weight": 4.0,
+            }
+        },
+    }
+
+    try:
+        from nexus import native_ffi as ffi
+
+        if not ffi.native_available:
+            out["status"] = "partial_no_native_dll"
+            return out
+
+        # Wake native spin-pool and CPU frequency governor before timing.
+        for _ in range(4):
+            ffi.gemm_raw_bf16(w_bf16, x1)
+
+        ms_b16_m1 = _median_ms(lambda: ffi.gemm_raw_bf16(w_bf16, x1), warmup, iters)
+        ms_b16_m8 = _median_ms(lambda: ffi.gemm_raw_bf16(w_bf16, x8), warmup, iters)
+        out["formats"]["BF16"] = {
+            "m1_ms": round(ms_b16_m1, 4),
+            "m1_gbps": round(bytes_bf16 / (ms_b16_m1 * 1e6), 2),
+            "m1_speedup_vs_bf16": 1.0,
+            "m8_ms": round(ms_b16_m8, 4),
+            "m8_gbps": round(bytes_bf16 / (ms_b16_m8 * 1e6), 2),
+            "m8_speedup_vs_bf16": 1.0,
+            "bytes_per_weight": 2.0,
+        }
+
+        nm = ffi.NexusMatrix.from_bf16_u16(w_bf16, mode=ffi.NEXUS_MODE_X12)
+        x12_bytes = float(nm.stats().total_exact_bytes)
+        y1 = nm.gemm(x1)
+        m1 = _median_ms(lambda: nm.gemm(x1), warmup, iters)
+        m8 = _median_ms(lambda: nm.gemm(x8), warmup, iters)
+        out["formats"]["BF16-X12"] = {
+            "m1_ms": round(m1, 4),
+            "m1_gbps": round(x12_bytes / (m1 * 1e6), 2),
+            "m1_speedup_vs_bf16": round(ms_b16_m1 / max(m1, 1e-9), 3),
+            "m8_ms": round(m8, 4),
+            "m8_gbps": round(x12_bytes / (m8 * 1e6), 2),
+            "m8_speedup_vs_bf16": round(ms_b16_m8 / max(m8, 1e-9), 3),
+            "m8_amortization_vs_8xm1": round((8.0 * m1) / max(m8, 1e-9), 3),
+            "cos_m1": round(_cosine(y1, ref1), 6),
+        }
+
+        for label, qtype, bpw in [
+            ("Q8_0", ffi.NEXUS_QTYPE_Q8_0, 34.0 / 32.0),
+            ("Q4_0", ffi.NEXUS_QTYPE_Q4_0, 18.0 / 32.0),
+            ("Q4_K", ffi.NEXUS_QTYPE_Q4_K, 144.0 / 256.0),
+            ("IQ4_XS", ffi.NEXUS_QTYPE_IQ4_XS, 136.0 / 256.0),
+        ]:
+            qm = ffi.QuantMatrix.from_f32(w_f32, qtype=qtype)
+            w_bytes = rows * cols * bpw
+            y1_q = qm.gemm(x1)
+            y8_q = qm.gemm(x8)
+            m1_q = _median_ms(lambda: qm.gemm(x1), warmup, iters)
+            m8_q = _median_ms(lambda: qm.gemm(x8), warmup, iters)
+            out["formats"][label] = {
+                "m1_ms": round(m1_q, 4),
+                "m1_gbps": round(w_bytes / (m1_q * 1e6), 2),
+                "m1_speedup_vs_bf16": round(ms_b16_m1 / max(m1_q, 1e-9), 3),
+                "m8_ms": round(m8_q, 4),
+                "m8_gbps": round(w_bytes / (m8_q * 1e6), 2),
+                "m8_speedup_vs_bf16": round(ms_b16_m8 / max(m8_q, 1e-9), 3),
+                "m8_amortization_vs_8xm1": round((8.0 * m1_q) / max(m8_q, 1e-9), 3),
+                "bytes_per_weight": round(bpw, 4),
+                "cos_m1": round(_cosine(y1_q, ref1), 6),
+                "cos_m8": round(_cosine(y8_q, ref8), 6),
+            }
+
+        if hasattr(ffi, "TmacQ2Matrix"):
+            tm = ffi.TmacQ2Matrix.from_f32(w_f32)
+            tm_bytes = float(len(tm.data))
+            y1_tm = tm.gemm(x1)
+            y8_tm = tm.gemm(x8)
+            m1_tm = _median_ms(lambda: tm.gemm(x1), warmup, iters)
+            m8_tm = _median_ms(lambda: tm.gemm(x8), warmup, iters)
+            out["formats"]["T-MAC Q2_0"] = {
+                "m1_ms": round(m1_tm, 4),
+                "m1_gbps": round(tm_bytes / (m1_tm * 1e6), 2),
+                "m1_speedup_vs_bf16": round(ms_b16_m1 / max(m1_tm, 1e-9), 3),
+                "m8_ms": round(m8_tm, 4),
+                "m8_gbps": round(tm_bytes / (m8_tm * 1e6), 2),
+                "m8_speedup_vs_bf16": round(ms_b16_m8 / max(m8_tm, 1e-9), 3),
+                "m8_amortization_vs_8xm1": round((8.0 * m1_tm) / max(m8_tm, 1e-9), 3),
+                "bytes_per_weight": round(tm_bytes / float(rows * cols), 4),
+                "exact_bytes": int(tm_bytes),
+                "cos_m1": round(_cosine(y1_tm, ref1), 6),
+                "cos_m8": round(_cosine(y8_tm, ref8), 6),
+            }
+
+        out["status"] = "ok"
+    except Exception as exc:
+        out["status"] = "skipped"
+        out["reason"] = f"{exc.__class__.__name__}: {exc}"
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Bench 2: OpenCL 2.0 GPU + Split-K + Pareto OMNI-SPLIT split=auto vs CPU/GPU
+# ---------------------------------------------------------------------------
+
+
+def bench_02_opencl_gpu(quick: bool) -> dict[str, Any]:
+    try:
+        from nexus import native_ffi as ffi
+
+        if not ffi.cloud_available:
+            return {"status": "skipped", "reason": "cloud_available is False"}
+
+        shapes = [(1024, 1024)] if quick else [(2048, 2048), (4096, 4096)]
+        batches = (1, 8) if quick else (1, 8, 32)
+        warmup, iters = (3, 5) if quick else (4, 12)
+        split_warmup = max(6, warmup)
+        rng = np.random.default_rng(2)
+        res_shapes: dict[str, Any] = {}
+        gpu_info: dict[str, Any] = {}
+
+        for rows, cols in shapes:
+            key = f"{rows}x{cols}"
+            w_f32 = rng.standard_normal((rows, cols), dtype=np.float32) * 0.03
+            w_bf16 = _fp32_to_bf16_u16(w_f32)
+            xs = {m: rng.standard_normal((m, cols), dtype=np.float32) for m in batches}
+            refs = {m: xs[m] @ w_f32.T for m in batches}
+            entry: dict[str, Any] = {"shape": [rows, cols], "kernels": {}, "cpu_native": {}}
+
+            # CPU-only native baselines for direct Pareto proof: T_split <= min(T_cpu, T_gpu)
+            if ffi.native_available:
+                nm_cpu = ffi.NexusMatrix.from_bf16_u16(w_bf16, mode=ffi.NEXUS_MODE_X12)
+                cpu_bf: dict[str, Any] = {}
+                for m in batches:
+                    ms_cb = _median_ms(lambda _m=m: nm_cpu.gemm(xs[_m]), warmup, iters)
+                    cpu_bf[f"m{m}_ms"] = round(ms_cb, 4)
+                    cpu_bf[f"m{m}_gbps"] = round((rows * cols * 1.5) / (ms_cb * 1e6), 2)
+                entry["cpu_native"]["BF16-X12"] = cpu_bf
+
+                qm4_cpu = ffi.QuantMatrix.from_f32(w_f32, qtype=ffi.NEXUS_QTYPE_Q4_0)
+                cpu_q4: dict[str, Any] = {}
+                for m in batches:
+                    ms_cq = _median_ms(lambda _m=m: qm4_cpu.gemm(xs[_m]), warmup, iters)
+                    cpu_q4[f"m{m}_ms"] = round(ms_cq, 4)
+                    cpu_q4[f"m{m}_gbps"] = round((rows * cols * (18.0 / 32.0)) / (ms_cq * 1e6), 2)
+                entry["cpu_native"]["Q4_0"] = cpu_q4
+            else:
+                qm4_cpu = None
+
+            handle = ffi.NexusCloudHandle("gpu://opencl:0")
+            try:
+                if not gpu_info:
+                    gpu_info = handle.gpu_info()
+                tid_bf = handle.put_tensor_bf16(w_bf16, tensor_id=101)
+                bf_bytes = rows * cols * 1.5
+                bf_entry: dict[str, Any] = {}
+                for m in batches:
+                    y_bf = handle.linear_f32(tid_bf, xs[m], rows, cols)
+                    ms = _median_ms(lambda _m=m: handle.linear_f32(tid_bf, xs[_m], rows, cols), warmup, iters)
+                    bf_entry[f"m{m}_ms"] = round(ms, 4)
+                    bf_entry[f"m{m}_gbps"] = round(bf_bytes / (ms * 1e6), 2)
+                    bf_entry[f"cos_m{m}"] = round(_cosine(y_bf, refs[m]), 6)
+                if 8 in batches:
+                    bf_entry["m8_amortization_vs_8xm1"] = round((8.0 * bf_entry["m1_ms"]) / max(bf_entry["m8_ms"], 1e-9), 3)
+                entry["kernels"]["BF16-X12"] = bf_entry
+
+                if handle.supports_quant:
+                    for label, qtype, bpw in [
+                        ("SoA_Q4_0", ffi.NEXUS_QTYPE_Q4_0, 18.0 / 32.0),
+                        ("SoA_Q8_0", ffi.NEXUS_QTYPE_Q8_0, 34.0 / 32.0),
+                    ]:
+                        qm = ffi.QuantMatrix.from_f32(w_f32, qtype=qtype)
+                        tid_q = handle.put_tensor_quant(qtype, qm.data, rows, cols)
+                        q_bytes = rows * cols * bpw
+                        q_entry: dict[str, Any] = {}
+                        for m in batches:
+                            y_q = handle.linear_quant_f32(tid_q, qtype, xs[m], rows, cols)
+                            ms_q = _median_ms(
+                                lambda _m=m, _t=tid_q, _qt=qtype: handle.linear_quant_f32(_t, _qt, xs[_m], rows, cols),
+                                warmup,
+                                iters,
+                            )
+                            q_entry[f"m{m}_ms"] = round(ms_q, 4)
+                            q_entry[f"m{m}_gbps"] = round(q_bytes / (ms_q * 1e6), 2)
+                            q_entry[f"m{m}_speedup_vs_bf16_x12"] = round(bf_entry[f"m{m}_ms"] / max(ms_q, 1e-9), 3)
+                            q_entry[f"cos_m{m}"] = round(_cosine(y_q, refs[m]), 6)
+                        if 8 in batches:
+                            q_entry["m8_amortization_vs_8xm1"] = round((8.0 * q_entry["m1_ms"]) / max(q_entry["m8_ms"], 1e-9), 3)
+                        entry["kernels"][label] = q_entry
+            finally:
+                handle.close()
+
+            split_h = ffi.NexusCloudHandle("gpu://opencl:0?split=auto,cpu://avx2:6")
+            try:
+                tid_s_bf = split_h.put_tensor_bf16(w_bf16, tensor_id=201)
+                sp_bf: dict[str, Any] = {"tiers": "gpu://opencl:0?split=auto,cpu://avx2:6", "format": "BF16-X12"}
+                for m in batches:
+                    y_sb = split_h.linear_f32(tid_s_bf, xs[m], rows, cols)
+                    ms_s = _median_ms(lambda _m=m: split_h.linear_f32(tid_s_bf, xs[_m], rows, cols), split_warmup, iters)
+                    sp_bf[f"m{m}_ms"] = round(ms_s, 4)
+                    sp_bf[f"m{m}_gbps"] = round((rows * cols * 1.5) / (ms_s * 1e6), 2)
+                    sp_bf[f"cos_m{m}"] = round(_cosine(y_sb, refs[m]), 6)
+                    gpu_ms = entry["kernels"]["BF16-X12"][f"m{m}_ms"]
+                    cpu_ms = entry["cpu_native"].get("BF16-X12", {}).get(f"m{m}_ms")
+                    best_ms = min(cpu_ms, gpu_ms) if cpu_ms is not None else gpu_ms
+                    sp_bf[f"m{m}_min_single_tier_ms"] = round(best_ms, 4)
+                    sp_bf[f"m{m}_pareto_ratio"] = round(ms_s / max(best_ms, 1e-9), 3)
+                entry["omni_split_bf16_x12"] = sp_bf
+
+                if hasattr(split_h, "put_tensor_omni_quant"):
+                    q4_bytes = rows * cols * (18.0 / 32.0)
+                    qm4 = qm4_cpu if qm4_cpu is not None else ffi.QuantMatrix.from_f32(w_f32, qtype=ffi.NEXUS_QTYPE_Q4_0)
+                    tid_s_q4 = split_h.put_tensor_omni_quant(ffi.NEXUS_QTYPE_Q4_0, qm4.data, rows, cols)
+                    sp_q4: dict[str, Any] = {"tiers": "gpu://opencl:0?split=auto,cpu://avx2:6", "format": "Q4_0"}
+                    for m in batches:
+                        y_sq = split_h.linear_quant_f32(tid_s_q4, ffi.NEXUS_QTYPE_Q4_0, xs[m], rows, cols)
+                        ms_sq = _median_ms(
+                            lambda _m=m: split_h.linear_quant_f32(tid_s_q4, ffi.NEXUS_QTYPE_Q4_0, xs[_m], rows, cols),
+                            split_warmup,
+                            iters,
+                        )
+                        sp_q4[f"m{m}_ms"] = round(ms_sq, 4)
+                        sp_q4[f"m{m}_gbps"] = round(q4_bytes / (ms_sq * 1e6), 2)
+                        sp_q4[f"cos_m{m}"] = round(_cosine(y_sq, refs[m]), 6)
+                        gpu_q_ms = entry["kernels"].get("SoA_Q4_0", {}).get(f"m{m}_ms")
+                        cpu_q_ms = entry["cpu_native"].get("Q4_0", {}).get(f"m{m}_ms")
+                        cands = [v for v in (cpu_q_ms, gpu_q_ms) if v is not None]
+                        if cands:
+                            best_q = min(cands)
+                            sp_q4[f"m{m}_min_single_tier_ms"] = round(best_q, 4)
+                            sp_q4[f"m{m}_pareto_ratio"] = round(ms_sq / max(best_q, 1e-9), 3)
+                    entry["omni_split_q4_0"] = sp_q4
+                else:
+                    entry["omni_split_q4_0"] = {"status": "skipped", "reason": "put_tensor_omni_quant not exported"}
+            finally:
+                split_h.close()
+
+            res_shapes[key] = entry
+
+        return {"status": "ok", "gpu_info": gpu_info, "shapes": res_shapes}
+    except Exception as exc:
+        return {"status": "skipped", "reason": f"{exc.__class__.__name__}: {exc}"}
+
+
+# ---------------------------------------------------------------------------
+# Bench 3: Gate-First Early-Exit Dynamic Sparse FFN (interleaved A/B timing)
+# ---------------------------------------------------------------------------
+
+
+def bench_03_sparse_ffn(quick: bool) -> dict[str, Any]:
+    hidden, inter = (512, 2048) if quick else (1024, 4096)
+    batches = (1, 4)
+    warmup, iters = (2, 5) if quick else (3, 12)
+    rng = np.random.default_rng(3)
+    w_gate = rng.standard_normal((inter, hidden), dtype=np.float32) * 0.03
+    w_up = rng.standard_normal((inter, hidden), dtype=np.float32) * 0.03
+    w_down_cols = np.ascontiguousarray(rng.standard_normal((inter, hidden), dtype=np.float32) * 0.03)
+
+    try:
+        from nexus import native_ffi as ffi
+
+        if not ffi.native_available:
+            return {"status": "skipped", "reason": "native_available is False"}
+
+        fn_f32 = getattr(ffi, "sparse_ffn_f32_v2", ffi.sparse_ffn_f32)
+        fn_q4 = getattr(ffi, "sparse_ffn_q4_0_v2", ffi.sparse_ffn_q4_0)
+        qg = ffi.QuantMatrix.from_f32(w_gate, ffi.NEXUS_QTYPE_Q4_0).data
+        qu = ffi.QuantMatrix.from_f32(w_up, ffi.NEXUS_QTYPE_Q4_0).data
+        qd = ffi.QuantMatrix.from_f32(w_down_cols, ffi.NEXUS_QTYPE_Q4_0).data
+        tau_sp = 0.08
+
+        out_batches: dict[str, Any] = {}
+        for bm in batches:
+            x = rng.standard_normal((bm, hidden), dtype=np.float32)
+            x[rng.random((bm, hidden)) < 0.80] *= 0.02
+
+            y_d, act_d = fn_f32(w_gate, w_up, w_down_cols, x, tau=0.0)
+            y_s, act_s = fn_f32(w_gate, w_up, w_down_cols, x, tau=tau_sp)
+            ms_d, ms_s = _interleaved_median_ms(
+                lambda _x=x: fn_f32(w_gate, w_up, w_down_cols, _x, tau=0.0),
+                lambda _x=x: fn_f32(w_gate, w_up, w_down_cols, _x, tau=tau_sp),
+                warmup,
+                iters,
+            )
+
+            yq_d, qact_d = fn_q4(qg, qu, qd, hidden, inter, x, tau=0.0)
+            yq_s, qact_s = fn_q4(qg, qu, qd, hidden, inter, x, tau=tau_sp)
+            ms_qd, ms_qs = _interleaved_median_ms(
+                lambda _x=x: fn_q4(qg, qu, qd, hidden, inter, _x, tau=0.0),
+                lambda _x=x: fn_q4(qg, qu, qd, hidden, inter, _x, tau=tau_sp),
+                warmup,
+                iters,
+            )
+
+            out_batches[f"m{bm}"] = {
+                "fp32": {
+                    "tau": tau_sp,
+                    "dense_ms": round(ms_d, 4),
+                    "sparse_ms": round(ms_s, 4),
+                    "speedup": round(ms_d / max(ms_s, 1e-9), 3),
+                    "active_neurons": int(act_s),
+                    "total_neurons": int(act_d),
+                    "sparsity_pct": round((1.0 - float(act_s) / max(float(act_d), 1.0)) * 100.0, 2),
+                    "cos_vs_dense": round(_cosine(y_s, y_d), 6),
+                },
+                "q4_0": {
+                    "tau": tau_sp,
+                    "dense_ms": round(ms_qd, 4),
+                    "sparse_ms": round(ms_qs, 4),
+                    "speedup": round(ms_qd / max(ms_qs, 1e-9), 3),
+                    "active_neurons": int(qact_s),
+                    "total_neurons": int(qact_d),
+                    "sparsity_pct": round((1.0 - float(qact_s) / max(float(qact_d), 1.0)) * 100.0, 2),
+                    "cos_vs_dense": round(_cosine(yq_s, yq_d), 6),
+                },
+            }
+
+        return {
+            "status": "ok",
+            "shape": [hidden, inter],
+            "timing_method": "interleaved_median_ms",
+            "kernel_v2_active": bool(hasattr(ffi, "sparse_ffn_q4_0_v2")),
+            "batches": out_batches,
+        }
+    except Exception as exc:
+        return {"status": "skipped", "reason": f"{exc.__class__.__name__}: {exc}"}
+
+
+# ---------------------------------------------------------------------------
+# Bench 4: Zero-Draft KL == 0 Speculative Linear & Adaptive Tree Engine
+# ---------------------------------------------------------------------------
+
+
+def bench_04_spec_engine(quick: bool) -> dict[str, Any]:
+    try:
+        from nexus.spec_engine import NexusSpecEngine
+    except Exception as exc:
+        return {"status": "skipped", "reason": f"{exc.__class__.__name__}: {exc}"}
+
+    n_new = 32 if quick else 64
+    delay_s = 0.0015 if quick else 0.002
+    vocab = 128
+    streams = {
+        "structured_code": [10, 20, 30, 40, 50, 60, 70, 80] * 4,
+        "mixed_stream": [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 9, 10, 1, 2, 3, 4, 5, 6, 11, 12],
+    }
+
+    results: dict[str, Any] = {"status": "ok", "streams": {}}
+    for name, base_stream in streams.items():
+        cycle = base_stream[:8] if name == "structured_code" else base_stream[:10]
+        prompt = list(base_stream)
+
+        def _oracle(seq: list[int], _cyc: list[int] = cycle) -> int:
+            last = seq[-1]
+            return _cyc[(_cyc.index(last) + 1) % len(_cyc)] if last in _cyc else _cyc[0]
+
+        verify_calls = 0
+
+        def _batch_logits_fn(prefix: list[int], draft: list[int], _orc: Any = _oracle) -> np.ndarray:
+            nonlocal verify_calls
+            verify_calls += 1
+            time.sleep(delay_s)
+            rows: list[np.ndarray] = []
+            cur = list(prefix)
+            for tok in draft:
+                nxt = _orc(cur)
+                row = np.full(vocab, -10.0, dtype=np.float32)
+                row[nxt] = 10.0
+                rows.append(row)
+                cur.append(tok)
+            nxt = _orc(cur)
+            row = np.full(vocab, -10.0, dtype=np.float32)
+            row[nxt] = 10.0
+            rows.append(row)
+            return np.stack(rows, axis=0)
+
+        t0 = time.perf_counter()
+        ref_seq = list(prompt)
+        for _ in range(n_new):
+            ref_seq.append(int(np.argmax(_batch_logits_fn(ref_seq, [])[0])))
+        ar_ms = (time.perf_counter() - t0) * 1000.0
+        expected = ref_seq[len(prompt) :]
+
+        verify_calls = 0
+        engine = NexusSpecEngine(max_draft=8)
+        t1 = time.perf_counter()
+        got, st = engine.generate_tokens(
+            _batch_logits_fn, prompt, n_new, max_draft=8, temperature=0.0, return_stats=True
+        )
+        spec_ms = (time.perf_counter() - t1) * 1000.0
+
+        exact = sum(1 for a, b in zip(got, expected) if a == b)
+        tpv = float(st.get("tokens_per_verify", n_new / max(verify_calls, 1)))
+        results["streams"][name] = {
+            "ar_m1_ms": round(ar_ms, 2),
+            "spec_ms": round(spec_ms, 2),
+            "speedup": round(ar_ms / max(spec_ms, 1e-9), 3),
+            "tokens_per_verify": round(tpv, 3),
+            "acceptance_rate": round(float(st.get("acceptance_rate", 0.0)), 4),
+            "exact_match_rate": round(exact / max(n_new, 1), 4),
+            "kl_mode": st.get("kl_mode", "exact_kl_zero"),
+        }
+
+        if name == "structured_code":
+            tree_calls = 0
+
+            def _tree_logits_fn(prefix: list[int], tree: Any, _orc: Any = _oracle) -> np.ndarray:
+                nonlocal tree_calls
+                tree_calls += 1
+                time.sleep(delay_s)
+                rows = np.full((tree.num_nodes, vocab), -10.0, dtype=np.float32)
+                node_seqs: list[list[int]] = [list(prefix)]
+                for nid in range(1, tree.num_nodes):
+                    par = int(tree.parents[nid])
+                    node_seqs.append(node_seqs[par] + [int(tree.token_ids[nid])])
+                for nid in range(tree.num_nodes):
+                    rows[nid, _orc(node_seqs[nid])] = 10.0
+                return rows
+
+            tree_eng = NexusSpecEngine(max_draft=8)
+            t2 = time.perf_counter()
+            got_tree, st_tree = tree_eng.generate_tree(
+                _tree_logits_fn,
+                prompt,
+                n_new,
+                max_nodes=12,
+                max_depth=8,
+                temperature=0.0,
+                return_stats=True,
+            )
+            tree_ms = (time.perf_counter() - t2) * 1000.0
+            exact_tree = sum(1 for a, b in zip(got_tree, expected) if a == b)
+            results["streams"]["adaptive_tree"] = {
+                "source_stream": "structured_code",
+                "ar_m1_ms": round(ar_ms, 2),
+                "spec_ms": round(tree_ms, 2),
+                "speedup": round(ar_ms / max(tree_ms, 1e-9), 3),
+                "tokens_per_verify": round(float(st_tree.get("tokens_per_verify", n_new / max(tree_calls, 1))), 3),
+                "acceptance_rate": round(float(st_tree.get("acceptance_rate", 0.0)), 4),
+                "exact_match_rate": round(exact_tree / max(n_new, 1), 4),
+                "verify_calls": int(tree_calls),
+                "kl_mode": st_tree.get("kl_mode", "exact_kl_zero_tree"),
+            }
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Bench 5: Video/Image Diffusion 12L DiT
+# ---------------------------------------------------------------------------
+
+
+def bench_05_diffusion_dit(quick: bool) -> dict[str, Any]:
+    try:
+        import torch
+        import torch.nn as nn
+        from nexus.diffusion import NexusDiffusionAccelerator
+    except Exception as exc:
+        return {"status": "skipped", "reason": f"{exc.__class__.__name__}: {exc}"}
+
+    dim = 256 if quick else 512
+    n_tok = 64 if quick else 256
+    n_steps = 20
+    torch.manual_seed(5)
+    blocks = nn.ModuleList(
+        [nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, dim)) for _ in range(12)]
+    ).eval()
+    x0 = torch.randn(1, n_tok, dim)
+    step_vecs = [torch.sin(torch.linspace(0, 3.14, dim) * (1.0 + 0.04 * s)).unsqueeze(0) for s in range(n_steps)]
+
+    def _run_blocks(inp: torch.Tensor) -> torch.Tensor:
+        h = inp
+        for blk in blocks:
+            h = h + 0.05 * blk(h)
+        return h
+
+    with torch.no_grad():
+        x_base = x0.clone()
+        t0 = time.perf_counter()
+        for s in range(n_steps):
+            h_in = x_base + 0.02 * step_vecs[s].unsqueeze(1)
+            h_out = _run_blocks(h_in)
+            x_base = x_base + 0.05 * (h_out - x_base)
+        base_ms = (time.perf_counter() - t0) * 1000.0
+
+    accel = NexusDiffusionAccelerator(
+        method="taylor_teacache",
+        order=2,
+        cache_interval=4,
+        warmup_steps=2,
+        rel_l1_thresh=0.15,
+        fb_thresh=0.08,
+    )
+    with torch.no_grad():
+        x_acc = x0.clone()
+        t1 = time.perf_counter()
+        for s in range(n_steps):
+            h_in = x_acc + 0.02 * step_vecs[s].unsqueeze(1)
+            h_out = accel.step(s, h_in, _run_blocks, mod_input=h_in)
+            x_acc = x_acc + 0.05 * (h_out - x_acc)
+        acc_ms = (time.perf_counter() - t1) * 1000.0
+
+    ast = accel.stats()
+    base_np = x_base.numpy().astype(np.float64)
+    acc_np = x_acc.numpy().astype(np.float64)
+    diff = acc_np - base_np
+    max_abs_err = float(np.max(np.abs(diff)))
+    rel_l2_err = float(np.linalg.norm(diff) / max(float(np.linalg.norm(base_np)), 1e-12))
+
+    return {
+        "status": "ok",
+        "layers": 12,
+        "dim": dim,
+        "tokens": n_tok,
+        "steps": n_steps,
+        "full_steps": int(ast.get("full_steps", 0)),
+        "forecast_steps": int(ast.get("forecast_steps", 0)),
+        "baseline_ms": round(base_ms, 2),
+        "accelerated_ms": round(acc_ms, 2),
+        "speedup": round(base_ms / max(acc_ms, 1e-9), 3),
+        "latent_cosine": round(_cosine(acc_np, base_np), 6),
+        "max_abs_err": round(max_abs_err, 6),
+        "rel_l2_err": round(rel_l2_err, 6),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Bench 6: Vision / VLM (interleaved A/B pairs + FastV N=576 keep_ratio=0.25)
+# ---------------------------------------------------------------------------
+
+
+def bench_06_vision_vlm(quick: bool) -> dict[str, Any]:
+    try:
+        import torch
+        import torch.nn as nn
+        from nexus.vision import (
+            fastv_prune_tokens,
+            temporal_dedup_frames,
+            tome_bipartite_merge,
+            visionzip_compress,
+        )
+    except Exception as exc:
+        return {"status": "skipped", "reason": f"{exc.__class__.__name__}: {exc}"}
+
+    dim = 192 if quick else 384
+    n_large = 196 if quick else 576
+    n_small = 196
+    warmup, iters = (2, 5) if quick else (4, 15)
+    torch.manual_seed(6)
+
+    class _VitEncoderBlock(nn.Module):
+        def __init__(self, d: int, n_heads: int = 6) -> None:
+            super().__init__()
+            self.ln1 = nn.LayerNorm(d)
+            self.attn = nn.MultiheadAttention(d, n_heads, batch_first=True)
+            self.ln2 = nn.LayerNorm(d)
+            self.ffn = nn.Sequential(nn.Linear(d, d * 4), nn.GELU(), nn.Linear(d * 4, d))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.ln1(x)
+            a, _ = self.attn(h, h, h, need_weights=False)
+            x = x + a
+            return x + self.ffn(self.ln2(x))
+
+    vit_block = nn.Sequential(*[_VitEncoderBlock(dim, n_heads=6) for _ in range(4)]).eval()
+    x_large = torch.randn(1, n_large, dim)
+    attn_large = torch.rand(1, n_large)
+
+    results: dict[str, Any] = {"status": "ok", "warmup": warmup, "iters": iters, "methods": {}}
+    with torch.no_grad():
+        vz_tok, vz_info = visionzip_compress(
+            x_large, attn_scores=attn_large, dominant_ratio=0.18, contextual_tokens=16
+        )
+        vz_n = int(vz_info["kept_tokens"])
+        vz_base_ms, vz_acc_ms = _interleaved_median_ms(
+            lambda: vit_block(x_large),
+            lambda: vit_block(
+                visionzip_compress(x_large, attn_scores=attn_large, dominant_ratio=0.18, contextual_tokens=16)[0]
+            ),
+            warmup,
+            iters,
+        )
+        results["methods"]["VisionZip"] = {
+            "tokens_in": n_large,
+            "tokens_out": vz_n,
+            "token_reduction_pct": round((1.0 - vz_n / n_large) * 100.0, 2),
+            "baseline_ms": round(vz_base_ms, 3),
+            "accel_ms": round(vz_acc_ms, 3),
+            "speedup": round(vz_base_ms / max(vz_acc_ms, 1e-9), 3),
+        }
+
+        tm_tok, _ = tome_bipartite_merge(x_large, r=n_large // 3)
+        tm_n = int(tm_tok.shape[-2])
+        tm_base_ms, tm_acc_ms = _interleaved_median_ms(
+            lambda: vit_block(x_large),
+            lambda: vit_block(tome_bipartite_merge(x_large, r=n_large // 3)[0]),
+            warmup,
+            iters,
+        )
+        results["methods"]["Bipartite_ToMe"] = {
+            "tokens_in": n_large,
+            "tokens_out": tm_n,
+            "token_reduction_pct": round((1.0 - tm_n / n_large) * 100.0, 2),
+            "baseline_ms": round(tm_base_ms, 3),
+            "accel_ms": round(tm_acc_ms, 3),
+            "speedup": round(tm_base_ms / max(tm_acc_ms, 1e-9), 3),
+        }
+
+        fv_tok, _ = fastv_prune_tokens(x_large, attn_large, keep_ratio=0.25)
+        fv_n = int(fv_tok.shape[-2])
+        fv_base_ms, fv_acc_ms = _interleaved_median_ms(
+            lambda: vit_block(x_large),
+            lambda: vit_block(fastv_prune_tokens(x_large, attn_large, keep_ratio=0.25)[0]),
+            warmup,
+            iters,
+        )
+        results["methods"]["FastV"] = {
+            "tokens_in": n_large,
+            "tokens_out": fv_n,
+            "keep_ratio": 0.25,
+            "token_reduction_pct": round((1.0 - fv_n / n_large) * 100.0, 2),
+            "baseline_ms": round(fv_base_ms, 3),
+            "accel_ms": round(fv_acc_ms, 3),
+            "speedup": round(fv_base_ms / max(fv_acc_ms, 1e-9), 3),
+        }
+
+        base_v = torch.randn(1, n_small, dim)
+        frames = base_v.repeat(16, 1, 1) + 1e-3 * torch.randn(16, n_small, dim)
+        for t in range(1, 16):
+            if t % 8 != 0:
+                frames[t, : n_small // 8, :] = torch.randn(n_small // 8, dim)
+        packed_tok, _meta, _td_stats = temporal_dedup_frames(frames, cos_thresh=0.92, keyframe_interval=8)
+        vid_base_ms, vid_acc_ms = _interleaved_median_ms(
+            lambda: vit_block(frames),
+            lambda: vit_block(temporal_dedup_frames(frames, cos_thresh=0.92, keyframe_interval=8)[0]),
+            warmup,
+            iters,
+        )
+        tok_in = 16 * n_small
+        tok_out = int(packed_tok.shape[0])
+        results["methods"]["Temporal_Video_Dedup"] = {
+            "frames_in": 16,
+            "tokens_in": tok_in,
+            "tokens_out": tok_out,
+            "token_reduction_pct": round((1.0 - tok_out / tok_in) * 100.0, 2),
+            "baseline_ms": round(vid_base_ms, 3),
+            "accel_ms": round(vid_acc_ms, 3),
+            "speedup": round(vid_base_ms / max(vid_acc_ms, 1e-9), 3),
+        }
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Bench 7: Native C++20 SIMD 32K KV Attention (FP32, BF16-Exact, FWHT-Q4, GQA)
+# ---------------------------------------------------------------------------
+
+
+def bench_07_kv_turbo_32k(quick: bool) -> dict[str, Any]:
+    seq_len = 4096 if quick else 32768
+    head_dim = 128
+    page_size = 64
+    num_pages = seq_len // page_size
+    inv_sqrt_d = 1.0 / float(np.sqrt(head_dim))
+    eps_mass = 1e-3
+    rng = np.random.default_rng(7)
+
+    k_iid = rng.standard_normal((seq_len, head_dim), dtype=np.float32) * 0.25
+    v_iid = rng.standard_normal((seq_len, head_dim), dtype=np.float32) * 0.25
+    q_unit = rng.standard_normal((head_dim,), dtype=np.float32)
+    q_unit = q_unit / np.linalg.norm(q_unit)
+
+    q_hat = q_unit
+    q_tf = q_hat * float(np.sqrt(head_dim))
+    centers = rng.standard_normal((num_pages, head_dim), dtype=np.float32) * 0.20
+    centers[0] = q_hat * 16.5
+    centers[num_pages // 2] = q_hat * 15.0
+    k_tf = (
+        centers[:, None, :] + rng.standard_normal((num_pages, page_size, head_dim), dtype=np.float32) * 0.15
+    ).reshape(seq_len, head_dim)
+    v_tf = rng.standard_normal((seq_len, head_dim), dtype=np.float32) * 0.25
+
+    def _run_regime(label: str, q_vec: np.ndarray, k_mat: np.ndarray, v_mat: np.ndarray) -> dict[str, Any]:
+        def _np_exact() -> np.ndarray:
+            sc = (k_mat @ q_vec) * inv_sqrt_d
+            sc -= np.max(sc)
+            p = np.exp(sc)
+            p /= np.sum(p)
+            return p @ v_mat
+
+        o_exact = _np_exact()
+        exact_ms = _median_ms(_np_exact, 2, 10)
+        v_max = float(np.max(np.abs(v_mat)))
+        err_bound = 2.0 * eps_mass * v_max
+
+        rec: dict[str, Any] = {
+            "regime": label,
+            "q_norm": round(float(np.linalg.norm(q_vec)), 3),
+            "eps_mass": eps_mass,
+            "error_bound_2eps_vmax": round(err_bound, 6),
+            "numpy_fp32_exact_ms": round(exact_ms, 4),
+        }
+
+        try:
+            from nexus import native_ffi as ffi
+
+            if not ffi.native_available:
+                rec["native_status"] = "skipped_no_native_dll"
+                return rec
+
+            k_pages = k_mat.reshape(num_pages, page_size, head_dim)
+            v_pages = v_mat.reshape(num_pages, page_size, head_dim)
+            k_means = np.mean(k_pages, axis=1).astype(np.float32)
+            radii = np.max(np.linalg.norm(k_pages - k_means[:, None, :], axis=2), axis=1).astype(np.float32)
+            k_min = np.min(k_pages, axis=1).astype(np.float32)
+            k_max = np.max(k_pages, axis=1).astype(np.float32)
+            page_lens = np.full(num_pages, page_size, dtype=np.uint32)
+
+            def _cpp_fp32() -> tuple[np.ndarray, int]:
+                return ffi.kv_paged_attn_certified_f32(
+                    q_vec, k_pages, v_pages, k_means, radii, k_min, k_max, page_lens,
+                    eps_mass=eps_mass, inv_sqrt_d=inv_sqrt_d,
+                )
+
+            o_c32, kept_32 = _cpp_fp32()
+            c32_ms = _median_ms(_cpp_fp32, 2, 10)
+            rec["cpp_flash_paged_fp32"] = {
+                "latency_ms": round(c32_ms, 4),
+                "speedup_vs_numpy": round(exact_ms / max(c32_ms, 1e-9), 3),
+                "pages_kept": int(kept_32),
+                "pages_total": num_pages,
+                "pruned_pct": round((1.0 - float(kept_32) / num_pages) * 100.0, 2),
+                "max_abs_err": round(float(np.max(np.abs(o_c32 - o_exact))), 6),
+                "cos_vs_exact": round(_cosine(o_c32, o_exact), 6),
+            }
+
+            if hasattr(ffi, "kv_paged_attn_bf16_f32"):
+                k_bf16 = ffi.f32_to_bf16_u16(k_pages)
+                v_bf16 = ffi.f32_to_bf16_u16(v_pages)
+                k_bf_ref = ffi.bf16_u16_to_f32(k_bf16).reshape(seq_len, head_dim)
+                v_bf_ref = ffi.bf16_u16_to_f32(v_bf16).reshape(seq_len, head_dim)
+                sc_b = (k_bf_ref @ q_vec) * inv_sqrt_d
+                sc_b -= np.max(sc_b)
+                p_b = np.exp(sc_b)
+                p_b /= np.sum(p_b)
+                o_bf_ref = p_b @ v_bf_ref
+                pt = np.arange(num_pages, dtype=np.uint32)
+
+                def _cpp_bf16() -> tuple[np.ndarray, int]:
+                    return ffi.kv_paged_attn_bf16_f32(
+                        q_vec, k_bf16, v_bf16, k_means, radii, k_min, k_max, page_lens,
+                        page_table=pt, eps_mass=eps_mass, inv_sqrt_d=inv_sqrt_d,
+                    )
+
+                o_bf, kept_bf = _cpp_bf16()
+                bf_ms = _median_ms(_cpp_bf16, 2, 10)
+                rec["cpp_flash_paged_bf16"] = {
+                    "latency_ms": round(bf_ms, 4),
+                    "speedup_vs_numpy": round(exact_ms / max(bf_ms, 1e-9), 3),
+                    "pages_kept": int(kept_bf),
+                    "pages_total": num_pages,
+                    "pruned_pct": round((1.0 - float(kept_bf) / num_pages) * 100.0, 2),
+                    "max_abs_err_vs_bf16_ref": round(float(np.max(np.abs(o_bf - o_bf_ref))), 6),
+                    "cos_vs_bf16_ref": round(_cosine(o_bf, o_bf_ref), 6),
+                }
+            else:
+                rec["cpp_flash_paged_bf16"] = {"status": "skipped", "reason": "kv_paged_attn_bf16_f32 not exported"}
+
+            enc_pages = [ffi.kv_quant_page_q4_f32(k_pages[p], v_pages[p]) for p in range(num_pages)]
+            k_q4 = np.stack([ep["k_q4"] for ep in enc_pages], axis=0)
+            k_sc = np.stack([ep["k_scales"] for ep in enc_pages], axis=0)
+            v_q4 = np.stack([ep["v_q4"] for ep in enc_pages], axis=0)
+            v_sc = np.stack([ep["v_scales"] for ep in enc_pages], axis=0)
+            r_quant = np.array([float(ep["r_quant"]) for ep in enc_pages], dtype=np.float32)
+            r_eff = radii + r_quant
+
+            def _cpp_fwht() -> tuple[np.ndarray, int]:
+                return ffi.kv_paged_attn_certified_quant_f32(
+                    q_vec, k_q4, k_sc, v_q4, v_sc, k_means, r_eff, k_min, k_max, page_lens,
+                    kv_mode=0, is_fwht=True, eps_mass=eps_mass, inv_sqrt_d=inv_sqrt_d,
+                )
+
+            o_fq4, kept_fq4 = _cpp_fwht()
+            fq4_ms = _median_ms(_cpp_fwht, 2, 10)
+            rec["cpp_flash_paged_fwht_q4"] = {
+                "latency_ms": round(fq4_ms, 4),
+                "speedup_vs_numpy": round(exact_ms / max(fq4_ms, 1e-9), 3),
+                "pages_kept": int(kept_fq4),
+                "pages_total": num_pages,
+                "pruned_pct": round((1.0 - float(kept_fq4) / num_pages) * 100.0, 2),
+                "max_abs_err": round(float(np.max(np.abs(o_fq4 - o_exact))), 6),
+                "cos_vs_exact": round(_cosine(o_fq4, o_exact), 6),
+            }
+        except Exception as exc:
+            rec["native_error"] = f"{exc.__class__.__name__}: {exc}"
+        return rec
+
+    out: dict[str, Any] = {
+        "status": "ok",
+        "seq_len": seq_len,
+        "head_dim": head_dim,
+        "page_size": page_size,
+        "fp16_mb": round((k_iid.size + v_iid.size) * 2.0 / (1024.0 ** 2), 3),
+        "iid_uniform_worst_case": _run_regime("iid_uniform_worst_case", q_unit, k_iid, v_iid),
+        "realistic_transformer_scale": _run_regime("realistic_transformer_scale", q_tf, k_tf, v_tf),
+    }
+
+    try:
+        from nexus import native_ffi as ffi
+
+        if ffi.native_available and hasattr(ffi, "kv_paged_attn_multihead_f32"):
+            nq, nkv, qt = 8, 2, 2
+            mp = 64 if quick else 128
+            pt = np.arange(mp, dtype=np.uint32)
+            pl = np.full(mp, page_size, dtype=np.uint32)
+            q_mh = rng.standard_normal((nq, qt, head_dim), dtype=np.float32) * 0.5
+            k_mh = rng.standard_normal((nkv, mp, page_size, head_dim), dtype=np.float32) * 0.2
+            v_mh = rng.standard_normal((nkv, mp, page_size, head_dim), dtype=np.float32) * 0.25
+            k_mh[:, 0] = q_hat[None, :] * 16.0
+            mh_means = np.mean(k_mh, axis=2).astype(np.float32)
+            mh_rad = np.max(np.linalg.norm(k_mh - mh_means[:, :, None, :], axis=-1), axis=2).astype(np.float32)
+            mh_min = np.min(k_mh, axis=2).astype(np.float32)
+            mh_max = np.max(k_mh, axis=2).astype(np.float32)
+
+            k_mh_bf = ffi.f32_to_bf16_u16(k_mh)
+            v_mh_bf = ffi.f32_to_bf16_u16(v_mh)
+            bf_mh_ms = _median_ms(
+                lambda: ffi.kv_paged_attn_multihead_f32(
+                    q_mh, k_mh_bf, v_mh_bf, mh_means, mh_rad, mh_min, mh_max, pl,
+                    page_table=pt, mode="bf16", eps_mass=eps_mass, inv_sqrt_d=inv_sqrt_d,
+                ),
+                2,
+                8,
+            )
+            kq4 = np.empty((nkv, mp, page_size, head_dim // 2), dtype=np.uint8)
+            ksc = np.empty((nkv, mp, page_size, head_dim // 32), dtype=np.float16)
+            vq4 = np.empty_like(kq4)
+            vsc = np.empty_like(ksc)
+            for hkv in range(nkv):
+                for p in range(mp):
+                    ep = ffi.kv_quant_page_q4_f32(k_mh[hkv, p], v_mh[hkv, p])
+                    kq4[hkv, p] = ep["k_q4"]
+                    ksc[hkv, p] = ep["k_scales"]
+                    vq4[hkv, p] = ep["v_q4"]
+                    vsc[hkv, p] = ep["v_scales"]
+            q4_mh_ms = _median_ms(
+                lambda: ffi.kv_paged_attn_multihead_f32(
+                    q_mh, kq4, vq4, mh_means, mh_rad, mh_min, mh_max, pl,
+                    k_scales=ksc, v_scales=vsc, page_table=pt, mode="fwht_q4",
+                    eps_mass=eps_mass, inv_sqrt_d=inv_sqrt_d,
+                ),
+                2,
+                8,
+            )
+            out["cpp_multihead_gqa_8to2_bf16"] = {
+                "num_q_heads": nq,
+                "num_kv_heads": nkv,
+                "q_tokens": qt,
+                "pages": mp,
+                "latency_ms": round(bf_mh_ms, 4),
+            }
+            out["cpp_multihead_gqa_8to2_fwht_q4"] = {
+                "num_q_heads": nq,
+                "num_kv_heads": nkv,
+                "q_tokens": qt,
+                "pages": mp,
+                "latency_ms": round(q4_mh_ms, 4),
+            }
+        else:
+            out["cpp_multihead_gqa_8to2_bf16"] = {"status": "skipped", "reason": "kv_paged_attn_multihead_f32 not exported"}
+            out["cpp_multihead_gqa_8to2_fwht_q4"] = {"status": "skipped", "reason": "kv_paged_attn_multihead_f32 not exported"}
+    except Exception as exc:
+        out["multihead_error"] = f"{exc.__class__.__name__}: {exc}"
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Bench 8: Nexter NXAR v4, RAW_BYPASS, EntropyProbe, Parallel Radix & Rank9
+# ---------------------------------------------------------------------------
+
+
+def bench_08_nexter_storage_and_algos(quick: bool) -> dict[str, Any]:
+    n_bf16 = 256_000 if quick else 1_048_576
+    n_sort = 200_000 if quick else 1_000_000
+    n_queries = 200_000 if quick else 1_000_000
+    rng = np.random.default_rng(8)
+
+    res: dict[str, Any] = {"status": "ok"}
+    try:
+        from nexus import native_ffi as ffi
+        from nexus.nexter import BitmapRankSelect, EntropyGate, LSDRadixSorter, NxarVault
+
+        if not ffi.native_available:
+            return {"status": "skipped", "reason": "native_available is False"}
+
+        w_bf16 = _fp32_to_bf16_u16(rng.standard_normal(n_bf16, dtype=np.float32) * 0.04)
+        raw_mb = w_bf16.nbytes / (1024.0 ** 2)
+        blob = ffi.rans_lohi_encode_bf16(w_bf16)
+        dec = np.asarray(ffi.rans_lohi_decode_bf16(blob, n_bf16), dtype=np.uint16)
+        flips = int(np.count_nonzero(dec.ravel() != w_bf16.ravel()))
+        enc_ms = _median_ms(lambda: ffi.rans_lohi_encode_bf16(w_bf16), 1, 5)
+        dec_ms = _median_ms(lambda: ffi.rans_lohi_decode_bf16(blob, n_bf16), 1, 5)
+        dec_st_ms = _median_ms(
+            lambda: ffi.rans_lohi_decode_bf16_ex(blob, n_bf16, verify_crc=False, single_thread=True), 1, 5
+        )
+        res["nxar_v3_gaussian_bf16"] = {
+            "elements": n_bf16,
+            "raw_mb": round(raw_mb, 3),
+            "compressed_mb": round(len(blob) / (1024.0 ** 2), 3),
+            "bpw": round((len(blob) * 8.0) / n_bf16, 3),
+            "encode_mb_s": round(raw_mb / max(enc_ms / 1000.0, 1e-9), 2),
+            "decode_mb_s": round(raw_mb / max(dec_ms / 1000.0, 1e-9), 2),
+            "decode_ex_st_nocrc_mb_s": round(raw_mb / max(dec_st_ms / 1000.0, 1e-9), 2),
+            "header_byte12_hex": f"0x{blob[12]:02x}" if len(blob) > 12 else None,
+            "nxar_v4_flag": bool(len(blob) > 12 and (blob[12] & 0xC0) == 0xC0),
+            "bit_flips": flips,
+        }
+
+        rand_buf = os.urandom(n_bf16 * 2)
+        gate = EntropyGate()
+        with tempfile.TemporaryDirectory(prefix="nxar_v30_bench_") as tdir:
+            with NxarVault(tdir, quota_bytes=len(rand_buf) * 2) as vault:
+                d_rand = vault.put_bytes("rand", rand_buf)
+                expansion = int(d_rand.physical_size_bytes) - len(rand_buf)
+        probe_ms = _median_ms(lambda: ffi.entropy_probe_bytes(rand_buf), 1, 5)
+        res["raw_bypass_urandom"] = {
+            "raw_bytes": len(rand_buf),
+            "expansion_bytes": expansion,
+            "entropy_probe_mb_s": round((len(rand_buf) / (1024.0 ** 2)) / max(probe_ms / 1000.0, 1e-9), 2),
+            "gate_cold_format": gate.evaluate_bytes(rand_buf).cold_format,
+        }
+
+        arr_u64 = rng.integers(0, np.iinfo(np.uint64).max, size=n_sort, dtype=np.uint64, endpoint=False)
+        sorter = LSDRadixSorter()
+        radix_ms = _median_ms(lambda: sorter.sort(arr_u64), 1, 5)
+        np_ms = _median_ms(lambda: np.sort(arr_u64), 1, 5)
+        res["lsd_radix_sort_u64"] = {
+            "count": n_sort,
+            "radix_ms": round(radix_ms, 3),
+            "np_sort_ms": round(np_ms, 3),
+            "speedup": round(np_ms / max(radix_ms, 1e-9), 3),
+        }
+
+        universe = n_queries * 2
+        keys = np.sort(rng.choice(universe, size=n_queries // 2, replace=False).astype(np.uint64))
+        rs = BitmapRankSelect.from_keys(keys, universe=universe)
+        q_arr = rng.integers(0, universe, size=n_queries, dtype=np.uint64)
+        rs_ms = _median_ms(lambda: rs.batch_contains_and_rank(q_arr), 1, 3)
+        res["bitmap_rank_select"] = {
+            "timed_queries": n_queries,
+            "total_ms": round(rs_ms, 3),
+            "qps_millions": round((n_queries / 1e6) / max(rs_ms / 1000.0, 1e-9), 3),
+            "rank9_cached": bool(getattr(rs, "_rank9_dir", None) is not None),
+        }
+    except Exception as exc:
+        return {"status": "skipped", "reason": f"{exc.__class__.__name__}: {exc}"}
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Bench 9: Zero-Trust 3-Node Local Cloud Cube
+# ---------------------------------------------------------------------------
+
+
+def bench_09_zero_trust_cloud_cube(quick: bool) -> dict[str, Any]:
+    rows, cols = (64, 64) if quick else (256, 256)
+    rng = np.random.default_rng(9)
+    w_f32 = rng.standard_normal((rows, cols), dtype=np.float32) * 0.04
+    w_bf16 = _fp32_to_bf16_u16(w_f32)
+    x = rng.standard_normal((4, cols), dtype=np.float32)
+    y_ref = x @ w_f32.T
+
+    async def _run() -> dict[str, Any]:
+        from nexus.cloud.cube import NexusLocalCloudCube
+        from nexus.nexter import MeshStateCRDT, verify_convergence
+
+        cube = NexusLocalCloudCube(num_workers=3, ram_per_worker_mb=64.0, threads_per_worker=1, require_auth=True)
+        t_start = time.perf_counter()
+        await cube.start()
+        auth_start_ms = (time.perf_counter() - t_start) * 1000.0
+        try:
+            coord = cube.coordinator
+            await coord.upload_linear_shard("b9_x12", w_bf16, ["nx-node-0", "nx-node-1"])
+            t0 = time.perf_counter()
+            for _ in range(5):
+                await coord.ping_all()
+            ping_ms = ((time.perf_counter() - t0) * 1000.0) / 5.0
+
+            blob = os.urandom(65536 if quick else 262144)
+            t1 = time.perf_counter()
+            await coord.put_nxar_shard("b9_blob", blob, replica_nodes=["nx-node-0", "nx-node-1"])
+            _desc_b, got = await coord.get_nxar_shard("b9_blob")
+            nxar_rt_ms = (time.perf_counter() - t1) * 1000.0
+            assert got == blob
+
+            await coord.upload_omni_split_linear("b9_split", w_bf16, ["nx-node-0", "nx-node-1", "nx-node-2"])
+            t2 = time.perf_counter()
+            y_split = await coord.linear_omni_split("b9_split", x)
+            split_ms = (time.perf_counter() - t2) * 1000.0
+
+            t3 = time.perf_counter()
+            await cube.kill_worker("nx-node-0")
+            y_fo = await coord.linear_exact_remote("b9_x12", x)
+            failover_ms = (time.perf_counter() - t3) * 1000.0
+
+            t4 = time.perf_counter()
+            c0, c1, c2 = MeshStateCRDT("n0"), MeshStateCRDT("n1"), MeshStateCRDT("n2")
+            c0.add_shard_owner("k", "n0")
+            c1.add_shard_owner("k", "n1")
+            c2.add_shard_owner("m", "n2")
+            for dst in (c0, c1, c2):
+                for src in (c0, c1, c2):
+                    if dst is not src:
+                        d = src.delta_since(dst.digest())
+                        if d is not None:
+                            dst.merge(d)
+            converged = verify_convergence([c0, c1, c2])
+            crdt_ms = (time.perf_counter() - t4) * 1000.0
+
+            return {
+                "status": "ok",
+                "cube_auth_startup_ms": round(auth_start_ms, 3),
+                "ping_rtt_ms": round(ping_ms, 3),
+                "nxar_put_get_bytes": len(blob),
+                "nxar_put_get_ms": round(nxar_rt_ms, 3),
+                "omni_split_ms": round(split_ms, 3),
+                "omni_split_max_abs_err": round(float(np.max(np.abs(y_split - y_ref))), 6),
+                "failover_eof_ms": round(failover_ms, 3),
+                "failover_cos": round(_cosine(y_fo, y_ref), 6),
+                "crdt_converged": bool(converged),
+                "crdt_heal_ms": round(crdt_ms, 3),
+            }
+        finally:
+            await cube.stop()
+
+    try:
+        return asyncio.run(_run())
+    except Exception as exc:
+        return {"status": "skipped", "reason": f"{exc.__class__.__name__}: {exc}"}
+
+
+# ---------------------------------------------------------------------------
+# Bench 10: Standalone Zero-RAM disk_context + Compression + Compaction
+# ---------------------------------------------------------------------------
+
+
+def bench_10_disk_context_zero_ram(quick: bool) -> dict[str, Any]:
+    try:
+        from disk_context import DiskContextConfig, DiskContextStore, DiskPrefixRadixTree
+    except Exception as exc:
+        return {"status": "skipped", "reason": f"{exc.__class__.__name__}: {exc}"}
+
+    seq_len = 4096 if quick else 8192
+    page_size = 64
+    head_dim = 128
+    num_pages = seq_len // page_size
+    scale = float(1.0 / np.sqrt(head_dim))
+    rng = np.random.default_rng(10)
+
+    q_hat = rng.standard_normal((head_dim,), dtype=np.float32)
+    q_hat /= np.linalg.norm(q_hat)
+    q_tf = q_hat * float(np.sqrt(head_dim))
+    centers = rng.standard_normal((num_pages, head_dim), dtype=np.float32) * 0.20
+    centers[0] = q_hat * 16.5
+    k_mat = (
+        centers[:, None, :] + rng.standard_normal((num_pages, page_size, head_dim), dtype=np.float32) * 0.15
+    ).reshape(seq_len, head_dim)
+    v_mat = rng.standard_normal((seq_len, head_dim), dtype=np.float32) * 0.25
+
+    k_u16 = _fp32_to_bf16_u16(k_mat)
+    v_u16 = _fp32_to_bf16_u16(v_mat)
+    k_ref = _bf16_u16_to_fp32(k_u16)
+    v_ref = _bf16_u16_to_fp32(v_u16)
+    sc = (k_ref @ q_tf) * scale
+    sc -= np.max(sc)
+    p = np.exp(sc)
+    p /= np.sum(p)
+    o_exact = p @ v_ref
+
+    # Correlated 8K KV sequence for compression profile benchmarks
+    k_corr = np.empty((seq_len, head_dim), dtype=np.float32)
+    v_corr = np.empty((seq_len, head_dim), dtype=np.float32)
+    k_corr[0] = rng.standard_normal((head_dim,), dtype=np.float32) * 0.15
+    v_corr[0] = rng.standard_normal((head_dim,), dtype=np.float32) * 0.15
+    for t in range(1, seq_len):
+        k_corr[t] = 0.985 * k_corr[t - 1] + rng.standard_normal((head_dim,), dtype=np.float32) * 0.005
+        v_corr[t] = 0.985 * v_corr[t - 1] + rng.standard_normal((head_dim,), dtype=np.float32) * 0.005
+    kc_u16 = _fp32_to_bf16_u16(k_corr)
+    vc_u16 = _fp32_to_bf16_u16(v_corr)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="dc_v30_bench_") as tdir:
+            rss_before = _process_rss_bytes()
+            ctx_dir = pathlib.Path(tdir) / "ctx"
+            cfg = DiskContextConfig.zero_ram_exact(vault_dir=ctx_dir, page_size=page_size)
+            with DiskContextStore(num_kv_heads=1, head_dim=head_dim, config=cfg) as store:
+                t_app0 = time.perf_counter()
+                store.append(k_mat, v_mat)
+                store.flush_to_disk()
+                cold_append_ms = (time.perf_counter() - t_app0) * 1000.0
+                rss_after = _process_rss_bytes()
+
+                k_pages_rb, v_pages_rb = [], []
+                for pi in range(store.num_pages):
+                    kp, vp = store.get_page_kv(pi)
+                    k_pages_rb.append(kp[0])
+                    v_pages_rb.append(vp[0])
+                k_rb = np.concatenate(k_pages_rb, axis=0).astype(np.float32)
+                v_rb = np.concatenate(v_pages_rb, axis=0).astype(np.float32)
+                flips = int(
+                    np.count_nonzero(k_rb.view(np.uint32) != k_ref.view(np.uint32))
+                    + np.count_nonzero(v_rb.view(np.uint32) != v_ref.view(np.uint32))
+                )
+
+                o_exact_s, _info_exact = store.attend(q_tf, eps_mass=0.0, use_cert_prune=False, inv_sqrt_d=scale)
+                exact_ms = _median_ms(
+                    lambda: store.attend(q_tf, eps_mass=0.0, use_cert_prune=False, inv_sqrt_d=scale), 1, 5
+                )
+                err_exact = float(np.max(np.abs(o_exact_s - o_exact)))
+
+                o_prune_s, info_prune = store.attend(q_tf, eps_mass=1e-3, use_cert_prune=True, inv_sqrt_d=scale)
+                prune_ms = _median_ms(
+                    lambda: store.attend(q_tf, eps_mass=1e-3, use_cert_prune=True, inv_sqrt_d=scale), 1, 5
+                )
+                err_prune = float(np.max(np.abs(o_prune_s - o_exact)))
+                st = store.stats()
+
+                # Compact vault reclamation metrics after cropping half of the context
+                slab_path = ctx_dir / "context.nxkv"
+                old_slab_bytes = int(slab_path.stat().st_size) if slab_path.is_file() else int(st.get("vault_slab_bytes", 0))
+                store.crop(seq_len // 2)
+                store.flush_to_disk()
+                t_c0 = time.perf_counter()
+                compact_info = store.compact_vault()
+                compact_ms = (time.perf_counter() - t_c0) * 1000.0
+                new_slab_bytes = int(slab_path.stat().st_size) if slab_path.is_file() else int(store.stats().get("vault_slab_bytes", 0))
+                crc_after = store.verify_all_crc32(raise_on_error=False)
+                compact_metrics = {
+                    "old_slab_bytes": old_slab_bytes,
+                    "new_slab_bytes": new_slab_bytes,
+                    "reclaimed_bytes": old_slab_bytes - new_slab_bytes,
+                    "compact_ms": round(compact_ms, 3),
+                    "post_compact_crc_ok": bool(int(crc_after.get("failed_pages", 1)) == 0),
+                    "details": compact_info if isinstance(compact_info, dict) else {},
+                }
+
+            # Correlated 8K KV compression ratios for balanced & ultra profiles
+            corr_profiles: dict[str, Any] = {}
+            for prof in ("balanced", "ultra"):
+                pdir = pathlib.Path(tdir) / f"corr_{prof}"
+                try:
+                    pcfg = DiskContextConfig.zero_ram_exact(
+                        vault_dir=pdir, page_size=page_size, compression_profile=prof
+                    )
+                    with DiskContextStore(num_kv_heads=1, head_dim=head_dim, config=pcfg) as pstore:
+                        pstore.append(kc_u16, vc_u16)
+                        pstore.flush_to_disk()
+                        pst = pstore.stats()
+                        pk_rb, pv_rb = [], []
+                        for pi in range(pstore.num_pages):
+                            kp, vp = pstore.get_page_kv(pi)
+                            pk_rb.append(_fp32_to_bf16_u16(kp[0]) if kp.dtype != np.uint16 else kp[0])
+                            pv_rb.append(_fp32_to_bf16_u16(vp[0]) if vp.dtype != np.uint16 else vp[0])
+                        c_flips = int(
+                            np.count_nonzero(np.concatenate(pk_rb, axis=0) != kc_u16)
+                            + np.count_nonzero(np.concatenate(pv_rb, axis=0) != vc_u16)
+                        )
+                        corr_profiles[prof] = {
+                            "logical_bytes": int(kc_u16.nbytes + vc_u16.nbytes),
+                            "vault_slab_bytes": int(pst.get("vault_slab_bytes", 0)),
+                            "compression_ratio": round(float(pst.get("compression_ratio", 1.0)), 4),
+                            "bit_flips": c_flips,
+                        }
+                except Exception as exc:
+                    corr_profiles[prof] = {"status": "skipped", "reason": f"{exc.__class__.__name__}: {exc}"}
+
+            radix_dir = pathlib.Path(tdir) / "radix"
+            n_blk = min(num_pages, 4)
+            prompt_toks = list(range(1, n_blk * page_size + 1))
+            rtree = DiskPrefixRadixTree(radix_dir, page_size=page_size)
+            rtree.insert_blocks(prompt_toks, layer_idx=0, page_ids=list(range(n_blk)))
+            rtree.save()
+            rtree_hit = DiskPrefixRadixTree(radix_dir, page_size=page_size)
+            t_hit0 = time.perf_counter()
+            for _ in range(50):
+                pm = rtree_hit.match_prefix(prompt_toks)
+            hit_ms = ((time.perf_counter() - t_hit0) * 1000.0) / 50.0
+            hit_len = pm.matched_tokens
+
+            rss_delta_mb = (
+                round((rss_after - rss_before) / (1024.0 ** 2), 3)
+                if (rss_before is not None and rss_after is not None)
+                else None
+            )
+            return {
+                "status": "ok",
+                "seq_len": seq_len,
+                "page_size": page_size,
+                "ram_pages": 0,
+                "l1_pages_after_flush": int(st.get("ram_resident_pages", -1)),
+                "l2_pages_after_flush": int(st.get("l2_resident_pages", -1)),
+                "rss_delta_mb": rss_delta_mb,
+                "bf16_exact_eps0": {
+                    "latency_ms": round(exact_ms, 4),
+                    "bit_flips": flips,
+                    "max_abs_err": round(err_exact, 8),
+                },
+                "bf16_exact_eps1e3_landmark": {
+                    "latency_ms": round(prune_ms, 4),
+                    "ssd_bypass_pct": round(float(info_prune.get("ssd_bypass_pct", 0.0)), 2),
+                    "cumulative_ssd_bypass_pct": round(float(st.get("ssd_bypass_pct", 0.0)), 2),
+                    "max_abs_err": round(err_prune, 8),
+                },
+                "correlated_8k_compression": corr_profiles,
+                "compact_vault": compact_metrics,
+                "radix_prefix_hit": {
+                    "matched_tokens": int(hit_len),
+                    "cold_append_ms": round(cold_append_ms, 3),
+                    "prefix_hit_ms": round(hit_ms, 4),
+                    "speedup_vs_cold_append": round(cold_append_ms / max(hit_ms, 1e-9), 2),
+                },
+            }
+    except Exception as exc:
+        return {"status": "skipped", "reason": f"{exc.__class__.__name__}: {exc}"}
+
+
+# ---------------------------------------------------------------------------
+# Bench 11: Fused OpenCL FFN Blocks, Python + Native Batch DegenerationGuard
+# ---------------------------------------------------------------------------
+
+
+def bench_11_fused_gpu_ffn_and_guard(quick: bool) -> dict[str, Any]:
+    out: dict[str, Any] = {"status": "ok"}
+    rng = np.random.default_rng(11)
+
+    try:
+        from nexus import native_ffi as ffi
+
+        if not ffi.cloud_available:
+            out["fused_opencl_ffn"] = {"status": "skipped", "reason": "cloud_available is False"}
+        else:
+            shapes = [(2048, 2048)] if quick else [(2048, 2048), (2048, 5632)]
+            batches = (1, 8)
+            warmup, iters = (2, 5) if quick else (4, 12)
+            ffn_res: dict[str, Any] = {}
+
+            def _silu(z: np.ndarray) -> np.ndarray:
+                return z / (1.0 + np.exp(-np.clip(z, -30.0, 30.0)))
+
+            def _rmsnorm(x: np.ndarray, w: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+                return (x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps)) * w
+
+            handle = ffi.NexusCloudHandle("gpu://opencl:0")
+            try:
+                for hidden, inter in shapes:
+                    key = f"{hidden}x{inter}"
+                    wg = rng.standard_normal((inter, hidden), dtype=np.float32) * 0.03
+                    wu = rng.standard_normal((inter, hidden), dtype=np.float32) * 0.03
+                    wd = rng.standard_normal((hidden, inter), dtype=np.float32) * 0.03
+                    rms_w = np.ones((hidden,), dtype=np.float32)
+
+                    qg = ffi.QuantMatrix.from_f32(wg, ffi.NEXUS_QTYPE_Q4_0)
+                    qu = ffi.QuantMatrix.from_f32(wu, ffi.NEXUS_QTYPE_Q4_0)
+                    qd = ffi.QuantMatrix.from_f32(wd, ffi.NEXUS_QTYPE_Q4_0)
+                    tg = handle.put_tensor_quant(ffi.NEXUS_QTYPE_Q4_0, qg.data, inter, hidden)
+                    tu = handle.put_tensor_quant(ffi.NEXUS_QTYPE_Q4_0, qu.data, inter, hidden)
+                    td = handle.put_tensor_quant(ffi.NEXUS_QTYPE_Q4_0, qd.data, hidden, inter)
+
+                    entry: dict[str, Any] = {}
+                    for m in batches:
+                        xm = rng.standard_normal((m, hidden), dtype=np.float32)
+
+                        def _sep_q4() -> np.ndarray:
+                            hn = _rmsnorm(xm, rms_w)
+                            g = handle.linear_quant_f32(tg, ffi.NEXUS_QTYPE_Q4_0, hn, inter, hidden)
+                            u = handle.linear_quant_f32(tu, ffi.NEXUS_QTYPE_Q4_0, hn, inter, hidden)
+                            return xm + handle.linear_quant_f32(td, ffi.NEXUS_QTYPE_Q4_0, _silu(g) * u, hidden, inter)
+
+                        def _fus_q4() -> np.ndarray:
+                            return handle.ffn_block_quant_f32(tg, tu, td, rms_w, xm, hidden, inter)
+
+                        y_sep = _sep_q4()
+                        y_fus = _fus_q4()
+                        sep_ms, fus_ms = _interleaved_median_ms(_sep_q4, _fus_q4, warmup, iters)
+                        entry[f"q4_0_m{m}"] = {
+                            "separate_ms": round(sep_ms, 4),
+                            "fused_ms": round(fus_ms, 4),
+                            "speedup": round(sep_ms / max(fus_ms, 1e-9), 3),
+                            "cos_vs_separate": round(_cosine(y_fus, y_sep), 6),
+                        }
+
+                    if hidden == 2048 and inter == 2048:
+                        tg_b = handle.put_tensor_bf16(_fp32_to_bf16_u16(wg))
+                        tu_b = handle.put_tensor_bf16(_fp32_to_bf16_u16(wu))
+                        td_b = handle.put_tensor_bf16(_fp32_to_bf16_u16(wd))
+                        wg_r = _bf16_u16_to_fp32(_fp32_to_bf16_u16(wg))
+                        wu_r = _bf16_u16_to_fp32(_fp32_to_bf16_u16(wu))
+                        wd_r = _bf16_u16_to_fp32(_fp32_to_bf16_u16(wd))
+                        for m in batches:
+                            xm = rng.standard_normal((m, hidden), dtype=np.float32)
+                            hn_ref = _rmsnorm(xm, rms_w)
+                            ref = xm + (_silu(hn_ref @ wg_r.T) * (hn_ref @ wu_r.T)) @ wd_r.T
+
+                            def _sep_bf() -> np.ndarray:
+                                hn = _rmsnorm(xm, rms_w)
+                                g = handle.linear_f32(tg_b, hn, inter, hidden)
+                                u = handle.linear_f32(tu_b, hn, inter, hidden)
+                                return xm + handle.linear_f32(td_b, _silu(g) * u, hidden, inter)
+
+                            def _fus_bf() -> np.ndarray:
+                                return handle.ffn_block_bf16_x12_f32(tg_b, tu_b, td_b, rms_w, xm, hidden, inter)
+
+                            y_fb = _fus_bf()
+                            sep_b_ms, fus_b_ms = _interleaved_median_ms(_sep_bf, _fus_bf, warmup, iters)
+                            entry[f"bf16_x12_m{m}"] = {
+                                "separate_ms": round(sep_b_ms, 4),
+                                "fused_ms": round(fus_b_ms, 4),
+                                "speedup": round(sep_b_ms / max(fus_b_ms, 1e-9), 3),
+                                "max_abs_err": round(float(np.max(np.abs(y_fb - ref))), 6),
+                                "cos_vs_ref": round(_cosine(y_fb, ref), 6),
+                            }
+                    ffn_res[key] = entry
+                out["fused_opencl_ffn"] = {"status": "ok", "shapes": ffn_res}
+            finally:
+                handle.close()
+    except Exception as exc:
+        out["fused_opencl_ffn"] = {"status": "skipped", "reason": f"{exc.__class__.__name__}: {exc}"}
+
+    # 2. Pure-Python single-token DegenerationGuard + Native C++20 observe_batch throughput
+    try:
+        from nexus import native_ffi as ffi
+        from nexus.guard import DegenerationGuard, verify_runtime_bijection
+
+        guard = DegenerationGuard(recovery="stop")
+        n_tok = 50_000 if quick else 200_000
+        toks_arr = rng.integers(0, 32000, size=n_tok, dtype=np.int64)
+        toks_list = toks_arr.tolist()
+        t0 = time.perf_counter()
+        for tok in toks_list:
+            guard.observe(tok, "a")
+        guard_ms = (time.perf_counter() - t0) * 1000.0
+        py_m_tok_s = (n_tok / 1e6) / max(guard_ms / 1000.0, 1e-9)
+
+        native_guard_info: dict[str, Any] = {"status": "skipped", "reason": "nexus_guard_observe_batch unavailable"}
+        gh = ffi.guard_create()
+        if gh:
+            try:
+                utf8_concat = b"a" * n_tok
+                utf8_offs = np.arange(n_tok + 1, dtype=np.uint32)
+                ffi.guard_reset(gh, reset_stats=True)
+                t_n0 = time.perf_counter()
+                nres = ffi.guard_observe_batch(gh, toks_arr, utf8_concat, utf8_offs, num_tokens=n_tok)
+                nat_ms = (time.perf_counter() - t_n0) * 1000.0
+                nat_m_tok_s = (n_tok / 1e6) / max(nat_ms / 1000.0, 1e-9)
+                native_guard_info = {
+                    "status": "ok",
+                    "tokens_screened": n_tok,
+                    "ok": bool(int(nres.ok) == 1),
+                    "elapsed_ms": round(nat_ms, 3),
+                    "throughput_m_tok_s": round(nat_m_tok_s, 3),
+                    "speedup_vs_python": round(nat_m_tok_s / max(py_m_tok_s, 1e-9), 2),
+                }
+            finally:
+                ffi.guard_free(gh)
+
+        bio_flips = verify_runtime_bijection()
+        out["degeneration_guard"] = {
+            "status": "ok",
+            "tokens_screened": n_tok,
+            "elapsed_ms": round(guard_ms, 3),
+            "throughput_m_tok_s": round(py_m_tok_s, 3),
+            "native_observe_batch": native_guard_info,
+            "runtime_bijection_flips": int(bio_flips["bit_flips"] if isinstance(bio_flips, dict) else bio_flips),
+        }
+    except Exception as exc:
+        out["degeneration_guard"] = {"status": "skipped", "reason": f"{exc.__class__.__name__}: {exc}"}
+
+    return out
+
+
+def _print_markdown_summary(report: dict[str, Any]) -> None:
+    meta = report["hardware"]
+    print("\n## NEXUS v30.0 HYPERION — Measured Benchmark Summary\n")
+    print(f"- **Platform:** `{meta['platform']}` | **ISA:** `{meta['isa_name']}` | **RAM:** `{meta['ram_gb']} GB`")
+    print(f"- **Python:** `{meta['python_version']}` | **PyTorch:** `{meta['torch_version']}`")
+    print(f"- **Native DLL:** `{meta['native_available']}` | **Cloud OpenCL:** `{meta['cloud_available']}`\n")
+    print("| Suite | Status |")
+    print("|---|---|")
+    for k in (
+        "bench_01_native_cpu",
+        "bench_02_opencl_gpu",
+        "bench_03_sparse_ffn",
+        "bench_04_spec_engine",
+        "bench_05_diffusion_dit",
+        "bench_06_vision_vlm",
+        "bench_07_kv_turbo_32k",
+        "bench_08_nexter_storage_and_algos",
+        "bench_09_zero_trust_cloud_cube",
+        "bench_10_disk_context_zero_ram",
+        "bench_11_fused_gpu_ffn_and_guard",
+    ):
+        print(f"| `{k}` | `{report[k].get('status')}` |")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="NEXUS v30.0 HYPERION 11-suite benchmark harness")
+    parser.add_argument("--quick", action="store_true", help="Run smaller shapes for quick sanity checks")
+    parser.add_argument(
+        "--output",
+        type=pathlib.Path,
+        default=REPO_ROOT / "bench" / "results" / "v30_hyperion.json",
+        help="Destination JSON path",
+    )
+    args = parser.parse_args()
+
+    report: dict[str, Any] = {
+        "suite": "nexus_v30_hyperion",
+        "quick": bool(args.quick),
+        "hardware": _collect_hardware_meta(),
+        "bench_01_native_cpu": bench_01_native_cpu(args.quick),
+        "bench_02_opencl_gpu": bench_02_opencl_gpu(args.quick),
+        "bench_03_sparse_ffn": bench_03_sparse_ffn(args.quick),
+        "bench_04_spec_engine": bench_04_spec_engine(args.quick),
+        "bench_05_diffusion_dit": bench_05_diffusion_dit(args.quick),
+        "bench_06_vision_vlm": bench_06_vision_vlm(args.quick),
+        "bench_07_kv_turbo_32k": bench_07_kv_turbo_32k(args.quick),
+        "bench_08_nexter_storage_and_algos": bench_08_nexter_storage_and_algos(args.quick),
+        "bench_09_zero_trust_cloud_cube": bench_09_zero_trust_cloud_cube(args.quick),
+        "bench_10_disk_context_zero_ram": bench_10_disk_context_zero_ram(args.quick),
+        "bench_11_fused_gpu_ffn_and_guard": bench_11_fused_gpu_ffn_and_guard(args.quick),
+    }
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    _print_markdown_summary(report)
+    print(f"\nSaved JSON report to: {args.output}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

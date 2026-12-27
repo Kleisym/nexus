@@ -1,4 +1,4 @@
-"""Zero-copy ctypes FFI bindings for NEXUS v28.0 OMNI-SINGULARITY native libraries.
+"""Zero-copy ctypes FFI bindings for NEXUS v30.0 HYPERION native libraries.
 
 Locates `nexus_core` and `nexus_cloud` shared libraries dynamically across:
   - `NEXUS_LIB_PATH` / `NEXUS_CLOUD_LIB_PATH` environment variables
@@ -92,6 +92,58 @@ class NexusHeadStatsC(ctypes.Structure):
         ("stage1_ms", ctypes.c_double),
         ("stage2_ms", ctypes.c_double),
     ]
+
+
+# v30.0 HYPERION DegenerationGuard reason codes (locked C-ABI enum)
+NEXUS_GUARD_OK = 0
+NEXUS_GUARD_REPEAT_SINGLE = 1
+NEXUS_GUARD_REPEAT_SHORT = 2
+NEXUS_GUARD_REPEAT_LONG = 3
+NEXUS_GUARD_REPEAT_NGRAM16 = 4
+NEXUS_GUARD_WS_COLLAPSE = 5
+NEXUS_GUARD_NL_COLLAPSE = 6
+NEXUS_GUARD_TABLE_STRUCT = 7
+NEXUS_GUARD_EMPTY_TABLE_ROWS = 8
+NEXUS_GUARD_PIPE_DENSITY = 9
+NEXUS_GUARD_EMPTY_LOGITS = 10
+NEXUS_GUARD_NAN_INF_LOGITS = 11
+NEXUS_GUARD_CONST_LOGITS = 12
+
+# v30.0 HYPERION Disk-KV descriptor flags
+NEXUS_DISK_FLAG_VERIFY_HDR_CRC = 1
+
+
+class NexusGuardResultC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusGuardResult` (40 bytes on x64/ARM64)."""
+
+    _fields_ = [
+        ("ok", ctypes.c_int32),
+        ("reason_code", ctypes.c_int32),
+        ("trigger_index", ctypes.c_uint32),
+        ("trim_chars", ctypes.c_uint32),
+        ("trim_tokens", ctypes.c_uint32),
+        ("detail_a", ctypes.c_int64),
+        ("detail_b", ctypes.c_int64),
+    ]
+
+
+class NexusDiskPageDescC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusDiskPageDesc` (32 bytes on x64/ARM64)."""
+
+    _fields_ = [
+        ("file_offset", ctypes.c_uint64),
+        ("physical_bytes", ctypes.c_uint32),
+        ("num_tokens", ctypes.c_uint32),
+        ("start_tok", ctypes.c_uint32),
+        ("payload_crc32", ctypes.c_uint32),
+        ("mode_id", ctypes.c_uint8),
+        ("codec_id", ctypes.c_uint8),
+        ("flags", ctypes.c_uint16),
+    ]
+
+
+NexusGuardResult = NexusGuardResultC
+NexusDiskPageDesc = NexusDiskPageDescC
 
 
 @dataclass(slots=True)
@@ -721,6 +773,144 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
             ctypes.c_float,
             ctypes.c_void_p,
             ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+
+    # v30.0 HYPERION C-ABI extensions (optional/lazy-bound for older DLL compatibility)
+    _bind_opt(
+        lib,
+        "nexus_rans_lohi_decode_bf16_ex",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_int32,
+            ctypes.c_int32,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_zexp_compact_encode_bf16",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int64,
+    )
+    _bind_opt(
+        lib,
+        "nexus_zexp_compact_decode_bf16",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_int32,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_bitmap_build_rank9_dir",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_bitmap_contains_and_rank_batch",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_guard_create",
+        [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32],
+        ctypes.c_void_p,
+    )
+    _bind_opt(lib, "nexus_guard_free", [ctypes.c_void_p], None)
+    _bind_opt(lib, "nexus_guard_reset", [ctypes.c_void_p, ctypes.c_int32], None)
+    _bind_opt(
+        lib,
+        "nexus_guard_observe_one",
+        [
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(NexusGuardResultC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_guard_observe_batch",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(NexusGuardResultC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_guard_check_logits_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(NexusGuardResultC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(lib, "nexus_disk_slab_open", [ctypes.c_char_p, ctypes.c_int32], ctypes.c_void_p)
+    _bind_opt(lib, "nexus_disk_slab_close", [ctypes.c_void_p], None)
+    _bind_opt(
+        lib,
+        "nexus_disk_kv_attend_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
         ],
         ctypes.c_int32,
     )
@@ -2338,6 +2528,7 @@ def sparse_ffn_q4_0_v2(
     inter: int,
     x_f32: np.ndarray,
     tau: float = 0.05,
+    tau_gate: float = -1.0,
 ) -> tuple[np.ndarray, int]:
     """Gate-First Early-Exit activation-sparse SwiGLU FFN over Q4_0 `[inter, hidden]`."""
     x = np.ascontiguousarray(x_f32, dtype=np.float32)
@@ -2362,7 +2553,7 @@ def sparse_ffn_q4_0_v2(
             x2.ctypes.data,
             y.ctypes.data,
             M,
-            ctypes.c_float(-1.0),  # auto-calibrated tau_gate
+            ctypes.c_float(float(tau_gate)),
             ctypes.c_float(float(tau)),
             0,  # out_gate_passed_or_null
             ctypes.byref(active),
@@ -2373,7 +2564,7 @@ def sparse_ffn_q4_0_v2(
     w_g = _dequant_q4_0_np(g_buf.tobytes(), int(inter), int(hidden))
     w_u = _dequant_q4_0_np(u_buf.tobytes(), int(inter), int(hidden))
     w_d = _dequant_q4_0_np(d_buf.tobytes(), int(inter), int(hidden))
-    return sparse_ffn_f32_v2(w_g, w_u, w_d, x_f32, tau=tau)
+    return sparse_ffn_f32_v2(w_g, w_u, w_d, x_f32, tau=tau, tau_gate=tau_gate)
 
 
 def sparse_ffn_f32_v2(
@@ -2382,6 +2573,7 @@ def sparse_ffn_f32_v2(
     w_down_cols: np.ndarray,
     x_f32: np.ndarray,
     tau: float = 0.05,
+    tau_gate: float = -1.0,
 ) -> tuple[np.ndarray, int]:
     """Gate-First Early-Exit activation-sparse SwiGLU FFN over float32 `[inter, hidden]`."""
     wg = np.ascontiguousarray(w_gate, dtype=np.float32)
@@ -2407,7 +2599,7 @@ def sparse_ffn_f32_v2(
             x2.ctypes.data,
             y.ctypes.data,
             M,
-            ctypes.c_float(-1.0),  # auto-calibrated tau_gate
+            ctypes.c_float(float(tau_gate)),
             ctypes.c_float(float(tau)),
             0,  # out_gate_passed_or_null
             ctypes.byref(active),
@@ -2415,12 +2607,15 @@ def sparse_ffn_f32_v2(
         if rc == 0:
             return (y[0] if is_1d else y), int(active.value)
 
-    # Gate-First early exit: only evaluate W_up rows where |silu(gate)| > 0 (or gate active)
+    # Gate-First early exit: only evaluate W_up rows where |silu(gate)| > gate_thr
     y = np.zeros((M, hidden), dtype=np.float32)
     active_cnt = 0
     thr = float(tau)
     gate_act = _silu_f32(x2 @ wg.T)
-    gate_thr = np.float32(thr * 0.25) if thr > 0.0 else np.float32(-1.0)
+    if float(tau_gate) >= 0.0:
+        gate_thr = np.float32(float(tau_gate))
+    else:
+        gate_thr = np.float32(thr * 0.25) if thr > 0.0 else np.float32(-1.0)
     for m in range(M):
         cand = np.flatnonzero(np.abs(gate_act[m]) > gate_thr)
         if cand.size == 0:
@@ -3266,6 +3461,604 @@ def kv_paged_attn_multihead_f32(
             total_kept += k_cnt
     res = out[:, 0, :] if squeeze_t else out
     return (res, total_kept) if want_kept else res
+
+
+# ---------------------------------------------------------------------------
+# v30.0 HYPERION Native Bindings (NXAR v4, ZEXP-COMPACT, Rank9, Guard, Disk-KV)
+# ---------------------------------------------------------------------------
+_ZEXP_COMPACT_MAGIC = b"NXZC3001"
+_ZEXP_COMPACT_FB_MAGIC = b"NXZCPY01"
+_ZEXP_COMPACT_HDR = struct.Struct("<8sBBBBQIII")  # 32B header
+
+
+def _as_readonly_u8(buf: bytes | bytearray | memoryview | np.ndarray) -> np.ndarray:
+    if isinstance(buf, np.ndarray):
+        return np.ascontiguousarray(buf, dtype=np.uint8).ravel()
+    return np.frombuffer(buf, dtype=np.uint8)
+
+
+def rans_lohi_decode_bf16_ex(
+    src: bytes | bytearray | memoryview | np.ndarray,
+    dst_u16_or_count: int | np.ndarray,
+    verify_crc: bool = True,
+    single_thread: bool = False,
+) -> np.ndarray:
+    """Decode NXAR v1/v2/v3/v4 BF16 stream with optional CRC skip & single-thread mode."""
+    buf = _as_readonly_u8(src)
+    if buf.size == 0:
+        raise ValueError("Empty NXAR buffer")
+
+    is_count = isinstance(dst_u16_or_count, (int, np.integer))
+    if is_count:
+        max_elems = int(dst_u16_or_count)
+        if max_elems < 0:
+            raise ValueError(f"dst count must be >= 0, got {max_elems}")
+        out = np.empty(max_elems, dtype=np.uint16)
+    else:
+        arr = np.asarray(dst_u16_or_count)
+        if arr.dtype != np.uint16 or not arr.flags.c_contiguous or not arr.flags.writeable:
+            raise ValueError("dst_u16 must be a writeable C-contiguous uint16 ndarray")
+        out = arr.ravel()
+        max_elems = int(out.size)
+
+    if buf.size >= 8 and buf[:8].tobytes() == _RANS_FALLBACK_MAGIC:
+        dec = rans_lohi_decode_bf16(buf.tobytes(), max_elems)
+        if is_count:
+            return dec
+        out[: dec.size] = dec
+        return dst_u16_or_count if dec.size == max_elems else out[: dec.size]
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_rans_lohi_decode_bf16_ex"):
+        out_cnt = ctypes.c_uint64(0)
+        rc = int(
+            lib.nexus_rans_lohi_decode_bf16_ex(
+                buf.ctypes.data,
+                int(buf.size),
+                out.ctypes.data if max_elems > 0 else 0,
+                max_elems,
+                ctypes.byref(out_cnt),
+                1 if verify_crc else 0,
+                1 if single_thread else 0,
+            )
+        )
+        got = int(out_cnt.value)
+        if rc != 0:
+            raise ValueError(f"Native NXAR ex decode failed (rc={rc}, out_cnt={got}, max_elems={max_elems})")
+        if is_count and got != max_elems:
+            raise ValueError(f"Native NXAR ex decode length mismatch (out_cnt={got}, expected={max_elems})")
+        if is_count:
+            return out
+        return dst_u16_or_count if got == max_elems else out[:got]
+
+    if lib is not None and hasattr(lib, "nexus_rans_lohi_decode_bf16"):
+        out_cnt = ctypes.c_uint64(0)
+        rc = int(
+            lib.nexus_rans_lohi_decode_bf16(
+                buf.ctypes.data,
+                int(buf.size),
+                out.ctypes.data if max_elems > 0 else 0,
+                max_elems,
+                ctypes.byref(out_cnt),
+            )
+        )
+        got = int(out_cnt.value)
+        if rc != 0 or (is_count and got != max_elems):
+            raise ValueError(f"Native NXAR decode failed (rc={rc}, out_cnt={got}, expected={max_elems})")
+        if is_count:
+            return out
+        return dst_u16_or_count if got == max_elems else out[:got]
+
+    raise RuntimeError("Unable to decode BF16 NXAR stream (native library unavailable)")
+
+
+def zexp_compact_encode_bf16(src_u16: np.ndarray) -> bytes:
+    """Encode BF16 uint16 values via compact 1-table ZEXP-COMPACT codec (0 bit flips).
+
+    Returns `b""` when the stream is incompressible (`RAW_BYPASS`).
+    """
+    arr = np.ascontiguousarray(src_u16, dtype=np.uint16).ravel()
+    n = int(arr.size)
+    if n == 0:
+        return b""
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_zexp_compact_encode_bf16"):
+        cap = max(512, n * 4 + 512)
+        out = np.empty(cap, dtype=np.uint8)
+        out_bytes = ctypes.c_uint64(0)
+        rc = int(
+            lib.nexus_zexp_compact_encode_bf16(
+                arr.ctypes.data,
+                n,
+                out.ctypes.data,
+                cap,
+                ctypes.byref(out_bytes),
+            )
+        )
+        if rc == 0:
+            return b""
+        if rc < 0:
+            raise ValueError(f"nexus_zexp_compact_encode_bf16 failed rc={rc}")
+        written = int(out_bytes.value) if int(out_bytes.value) > 0 else rc
+        return out[:written].tobytes()
+
+    exp_hi, sm_lo = zexp_split_bf16(arr)
+    exp_raw = exp_hi.tobytes()
+    sm_raw = sm_lo.tobytes()
+    exp_c = zlib.compress(exp_raw, level=3)
+    sm_c = zlib.compress(sm_raw, level=1)
+    exp_codec, exp_body = (1, exp_c) if len(exp_c) < len(exp_raw) else (0, exp_raw)
+    sm_codec, sm_body = (1, sm_c) if len(sm_c) < len(sm_raw) else (0, sm_raw)
+    body = exp_body + sm_body
+    if _ZEXP_COMPACT_HDR.size + len(body) >= arr.nbytes:
+        return b""
+    crc = zlib.crc32(body) & 0xFFFFFFFF
+    hdr = _ZEXP_COMPACT_HDR.pack(
+        _ZEXP_COMPACT_FB_MAGIC, 0, exp_codec, sm_codec, 0, n, len(exp_body), len(sm_body), crc
+    )
+    return hdr + body
+
+
+def zexp_compact_decode_bf16(
+    src: bytes | bytearray | memoryview | np.ndarray,
+    out_count_cap: Optional[int] = None,
+    verify_crc: bool = True,
+) -> np.ndarray:
+    """Decode ZEXP-COMPACT BF16 blob (`NXZC3001` native or `NXZCPY01` fallback) to uint16."""
+    buf = _as_readonly_u8(src)
+    if buf.size == 0:
+        raise ValueError("Empty ZEXP-COMPACT buffer")
+
+    if buf.size >= _ZEXP_COMPACT_HDR.size and buf[:8].tobytes() == _ZEXP_COMPACT_FB_MAGIC:
+        raw = buf.tobytes()
+        _magic, _flags, exp_codec, sm_codec, _rsv, count, exp_bytes, sm_bytes, body_crc = (
+            _ZEXP_COMPACT_HDR.unpack_from(raw, 0)
+        )
+        if out_count_cap is not None and int(count) > int(out_count_cap):
+            raise ValueError(f"ZEXP-COMPACT count {count} exceeds cap {out_count_cap}")
+        body_start = _ZEXP_COMPACT_HDR.size
+        body_end = body_start + int(exp_bytes) + int(sm_bytes)
+        if body_end != len(raw):
+            raise ValueError(f"ZEXP-COMPACT length mismatch: expected {body_end}, got {len(raw)}")
+        body = raw[body_start:body_end]
+        if verify_crc and (zlib.crc32(body) & 0xFFFFFFFF) != int(body_crc):
+            raise ValueError("ZEXP-COMPACT CRC32 mismatch")
+        exp_part = body[: int(exp_bytes)]
+        sm_part = body[int(exp_bytes) :]
+        exp_raw = zlib.decompress(exp_part) if exp_codec == 1 else exp_part
+        sm_raw = zlib.decompress(sm_part) if sm_codec == 1 else sm_part
+        if len(exp_raw) != int(count) or len(sm_raw) != int(count):
+            raise ValueError("ZEXP-COMPACT decoded plane size mismatch")
+        return zexp_merge_bf16(
+            np.frombuffer(exp_raw, dtype=np.uint8),
+            np.frombuffer(sm_raw, dtype=np.uint8),
+        )
+
+    if out_count_cap is not None:
+        max_elems = int(out_count_cap)
+        if max_elems < 0:
+            raise ValueError(f"out_count_cap must be >= 0, got {max_elems}")
+    else:
+        if buf.size < _ZEXP_COMPACT_HDR.size:
+            raise ValueError(f"Truncated ZEXP-COMPACT header ({buf.size} bytes)")
+        if buf[:8].tobytes() != _ZEXP_COMPACT_MAGIC:
+            raise ValueError("Invalid ZEXP-COMPACT magic")
+        (max_elems,) = struct.unpack_from("<Q", buf.tobytes(), 12)
+        if max_elems > (1 << 28):
+            raise ValueError(f"ZEXP-COMPACT header count too large: {max_elems}")
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_zexp_compact_decode_bf16"):
+        out = np.empty(max_elems, dtype=np.uint16)
+        out_cnt = ctypes.c_uint64(0)
+        rc = int(
+            lib.nexus_zexp_compact_decode_bf16(
+                buf.ctypes.data,
+                int(buf.size),
+                out.ctypes.data if max_elems > 0 else 0,
+                max_elems,
+                ctypes.byref(out_cnt),
+                1 if verify_crc else 0,
+            )
+        )
+        got = int(out_cnt.value)
+        if rc != 0:
+            raise ValueError(f"Native ZEXP-COMPACT decode failed (rc={rc}, out_cnt={got}, cap={max_elems})")
+        return out if got == max_elems else out[:got]
+
+    raise RuntimeError("Unable to decode native NXZC3001 stream (native library unavailable)")
+
+
+def _popcount_u64_arr_np(words: np.ndarray) -> np.ndarray:
+    v = words.astype(np.uint64, copy=True)
+    m1 = np.uint64(0x5555555555555555)
+    m2 = np.uint64(0x3333333333333333)
+    m4 = np.uint64(0x0F0F0F0F0F0F0F0F)
+    h01 = np.uint64(0x0101010101010101)
+    v = v - ((v >> np.uint64(1)) & m1)
+    v = (v & m2) + ((v >> np.uint64(2)) & m2)
+    v = (v + (v >> np.uint64(4))) & m4
+    return ((v * h01) >> np.uint64(56)).astype(np.uint64)
+
+
+def bitmap_build_rank9_dir(words: np.ndarray) -> np.ndarray:
+    """Build 2-level Rank9 directory (`((num_words + 7) // 8) * 2` uint64 entries)."""
+    w = np.ascontiguousarray(words, dtype=np.uint64).ravel()
+    nw = int(w.size)
+    if nw == 0:
+        return np.empty(0, dtype=np.uint64)
+    n_blocks = (nw + 7) >> 3
+    dir_len = n_blocks * 2
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_bitmap_build_rank9_dir"):
+        out = np.empty(dir_len, dtype=np.uint64)
+        written = ctypes.c_uint64(0)
+        rc = int(
+            lib.nexus_bitmap_build_rank9_dir(
+                w.ctypes.data,
+                nw,
+                out.ctypes.data,
+                dir_len,
+                ctypes.byref(written),
+            )
+        )
+        if rc == 0:
+            return out[: int(written.value)]
+        raise ValueError(f"nexus_bitmap_build_rank9_dir failed rc={rc}")
+
+    counts = _popcount_u64_arr_np(w)
+    out = np.zeros(dir_len, dtype=np.uint64)
+    running = 0
+    for bi in range(n_blocks):
+        w0 = bi << 3
+        w1 = min(nw, w0 + 8)
+        out[bi * 2] = np.uint64(running)
+        sub = 0
+        rel_packed = 0
+        for j in range(1, 8):
+            idx = w0 + j - 1
+            if idx < w1:
+                sub += int(counts[idx])
+            rel_packed |= (sub & 0x1FF) << ((j - 1) * 9)
+        out[bi * 2 + 1] = np.uint64(rel_packed)
+        running += int(np.sum(counts[w0:w1]))
+    return out
+
+
+def bitmap_contains_and_rank_batch(
+    words: np.ndarray,
+    universe_bits: int,
+    rank9_dir_or_none: Optional[np.ndarray],
+    queries: np.ndarray | Sequence[int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fused parallel contains + inclusive rank returning `(hits_u8, inc_ranks_u32)`.
+
+    Raises `ValueError` if any query is `>= universe_bits` (native `rc == -2`).
+    """
+    w = np.ascontiguousarray(words, dtype=np.uint64).ravel()
+    q = np.ascontiguousarray(queries, dtype=np.uint64).ravel()
+    u_bits = int(universe_bits)
+    nq = int(q.size)
+    if nq == 0:
+        return np.empty(0, dtype=np.uint8), np.empty(0, dtype=np.uint32)
+
+    r9 = (
+        np.ascontiguousarray(rank9_dir_or_none, dtype=np.uint64).ravel()
+        if rank9_dir_or_none is not None
+        else None
+    )
+    out_hits = np.empty(nq, dtype=np.uint8)
+    out_ranks = np.empty(nq, dtype=np.uint32)
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_bitmap_contains_and_rank_batch"):
+        rc = int(
+            lib.nexus_bitmap_contains_and_rank_batch(
+                w.ctypes.data if w.size > 0 else 0,
+                int(w.size),
+                u_bits,
+                r9.ctypes.data if r9 is not None and r9.size > 0 else 0,
+                int(r9.size) if r9 is not None else 0,
+                q.ctypes.data,
+                nq,
+                out_hits.ctypes.data,
+                out_ranks.ctypes.data,
+            )
+        )
+        if rc == -2:
+            raise ValueError(f"Query out of [0, {u_bits}) bounds")
+        if rc != 0:
+            raise ValueError(f"nexus_bitmap_contains_and_rank_batch failed rc={rc}")
+        return out_hits, out_ranks
+
+    if int(q.max()) >= u_bits:
+        raise ValueError(f"Query out of [0, {u_bits}) bounds")
+    dir_use = r9 if (r9 is not None and r9.size >= ((w.size + 7) >> 3) * 2) else bitmap_build_rank9_dir(w)
+    w_idx = q >> np.uint64(6)
+    bit_off = q & np.uint64(63)
+    all_ones = np.uint64(0xFFFFFFFFFFFFFFFF)
+    for i in range(nq):
+        wi = int(w_idx[i])
+        bo = bit_off[i]
+        bi = wi >> 3
+        word = w[wi]
+        out_hits[i] = np.uint8((word >> bo) & np.uint64(1))
+        base = int(dir_use[bi * 2])
+        sub_j = wi & 7
+        rel = int((dir_use[bi * 2 + 1] >> np.uint64((sub_j - 1) * 9)) & np.uint64(0x1FF)) if sub_j > 0 else 0
+        mask = ((np.uint64(2) << bo) - np.uint64(1)) if bo < np.uint64(63) else all_ones
+        out_ranks[i] = np.uint32(base + rel + int(word & mask).bit_count())
+    return out_hits, out_ranks
+
+
+def guard_create(
+    max_rep_single: int = 16,
+    max_rep_short: int = 8,
+    max_rep_long: int = 4,
+    max_consec_ws: int = 96,
+    max_empty_table_rows: int = 6,
+) -> Optional[int]:
+    """Allocate a native C++20 `NexusGuardHandle`, or return `None` if unavailable."""
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_guard_create"):
+        return None
+    handle = lib.nexus_guard_create(
+        int(max_rep_single),
+        int(max_rep_short),
+        int(max_rep_long),
+        int(max_consec_ws),
+        int(max_empty_table_rows),
+    )
+    return int(handle) if handle else None
+
+
+def guard_free(handle: Optional[int]) -> None:
+    """Release a native `NexusGuardHandle`."""
+    if not handle:
+        return
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_guard_free"):
+        lib.nexus_guard_free(int(handle))
+
+
+def guard_reset(handle: Optional[int], reset_stats: bool = False) -> None:
+    """Reset per-turn ring buffers and FSM state on a native `NexusGuardHandle`."""
+    if not handle:
+        return
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_guard_reset"):
+        lib.nexus_guard_reset(int(handle), 1 if reset_stats else 0)
+
+
+def guard_observe_one(
+    handle: int,
+    token_id: Optional[int],
+    text_delta: str | bytes = "",
+) -> NexusGuardResultC:
+    """Observe one token and/or UTF-8 delta through native `DegenerationGuard`."""
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_guard_observe_one"):
+        raise RuntimeError("nexus_guard_observe_one is unavailable")
+    if not handle:
+        raise ValueError("Invalid NULL NexusGuardHandle")
+    if isinstance(text_delta, (bytes, bytearray, memoryview)):
+        raw = bytes(text_delta)
+    else:
+        raw = str(text_delta).encode("utf-8", errors="replace") if text_delta else b""
+    u8_buf = np.frombuffer(raw, dtype=np.uint8) if raw else None
+    out = NexusGuardResultC()
+    rc = int(
+        lib.nexus_guard_observe_one(
+            int(handle),
+            int(token_id) if token_id is not None else 0,
+            1 if token_id is not None else 0,
+            u8_buf.ctypes.data if u8_buf is not None else 0,
+            int(len(raw)),
+            ctypes.byref(out),
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"nexus_guard_observe_one failed rc={rc}")
+    return out
+
+
+def guard_observe_batch(
+    handle: int,
+    token_ids_or_none: Optional[np.ndarray | Sequence[int]],
+    utf8_concat_or_none: Optional[bytes | bytearray | memoryview | np.ndarray] = None,
+    utf8_offsets_or_none: Optional[np.ndarray | Sequence[int]] = None,
+    num_tokens: Optional[int] = None,
+) -> NexusGuardResultC:
+    """Batch-observe token IDs and/or concatenated UTF-8 deltas via native `DegenerationGuard`."""
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_guard_observe_batch"):
+        raise RuntimeError("nexus_guard_observe_batch is unavailable")
+    if not handle:
+        raise ValueError("Invalid NULL NexusGuardHandle")
+
+    toks = (
+        np.ascontiguousarray(token_ids_or_none, dtype=np.int64).ravel()
+        if token_ids_or_none is not None
+        else None
+    )
+    offs = (
+        np.ascontiguousarray(utf8_offsets_or_none, dtype=np.uint32).ravel()
+        if utf8_offsets_or_none is not None
+        else None
+    )
+    u8 = _as_readonly_u8(utf8_concat_or_none) if utf8_concat_or_none is not None else None
+
+    if num_tokens is None:
+        if toks is not None:
+            n_tok = int(toks.size)
+        elif offs is not None and offs.size > 0:
+            n_tok = int(offs.size) - 1
+        else:
+            n_tok = 0
+    else:
+        n_tok = int(num_tokens)
+
+    if u8 is not None and (offs is None or int(offs.size) != n_tok + 1):
+        raise ValueError(f"utf8_offsets must have length num_tokens + 1 ({n_tok + 1})")
+    if toks is not None and int(toks.size) < n_tok:
+        raise ValueError(f"token_ids length {toks.size} < num_tokens {n_tok}")
+
+    out = NexusGuardResultC()
+    rc = int(
+        lib.nexus_guard_observe_batch(
+            int(handle),
+            toks.ctypes.data if toks is not None and toks.size > 0 else 0,
+            u8.ctypes.data if u8 is not None and u8.size > 0 else 0,
+            offs.ctypes.data if offs is not None and offs.size > 0 else 0,
+            n_tok,
+            ctypes.byref(out),
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"nexus_guard_observe_batch failed rc={rc}")
+    return out
+
+
+def guard_check_logits_f32(logits: np.ndarray) -> NexusGuardResultC:
+    """Validate float32 logits `[vocab]` or `[num_rows, vocab]` via native C++20 guard."""
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_guard_check_logits_f32"):
+        raise RuntimeError("nexus_guard_check_logits_f32 is unavailable")
+    arr = np.ascontiguousarray(logits, dtype=np.float32)
+    if arr.size == 0:
+        num_rows, vocab, ptr = 0, 0, 0
+    elif arr.ndim == 1:
+        num_rows, vocab, ptr = 1, int(arr.shape[0]), arr.ctypes.data
+    else:
+        vocab = int(arr.shape[-1])
+        num_rows = int(arr.size // max(1, vocab))
+        ptr = arr.ctypes.data
+    out = NexusGuardResultC()
+    rc = int(lib.nexus_guard_check_logits_f32(ptr, num_rows, vocab, ctypes.byref(out)))
+    if rc != 0:
+        raise RuntimeError(f"nexus_guard_check_logits_f32 failed rc={rc}")
+    return out
+
+
+def disk_slab_open(
+    slab_path: str | os.PathLike[str],
+    prefer_direct: bool = False,
+) -> Optional[int]:
+    """Open a KV29 `context.nxkv` slab file for native O(1)-RAM streaming attention."""
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_disk_slab_open"):
+        return None
+    path_bytes = os.fspath(slab_path)
+    if isinstance(path_bytes, str):
+        path_bytes = path_bytes.encode("utf-8")
+    handle = lib.nexus_disk_slab_open(path_bytes, 1 if prefer_direct else 0)
+    return int(handle) if handle else None
+
+
+def disk_slab_close(handle: Optional[int]) -> None:
+    """Close a native `NexusDiskSlabHandle`."""
+    if not handle:
+        return
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_disk_slab_close"):
+        lib.nexus_disk_slab_close(int(handle))
+
+
+def disk_kv_attend_f32(
+    handle: Optional[int],
+    page_descs_bytes_or_array: bytes | bytearray | memoryview | np.ndarray | Sequence[NexusDiskPageDescC],
+    q_f32: np.ndarray,
+    q_positions_or_none: Optional[np.ndarray | Sequence[int]],
+    num_q_heads: int,
+    num_kv_heads: int,
+    num_q_tokens: int,
+    head_dim: int,
+    inv_sqrt_d: float,
+    causal: bool = False,
+) -> tuple[int, Optional[np.ndarray], int, int, int]:
+    """Run native O(1)-RAM disk-KV streaming FlashAttention-2.
+
+    Returns `(rc, out_f32, bytes_read, crc_checks, fail_page)`:
+      - `rc == 0`: success, `out_f32` has shape `[num_q_heads, num_q_tokens, head_dim]`.
+      - `rc == -2`: CRC32/header integrity failure at 1-based `fail_page`.
+      - `rc == -4`: unsupported `mode_id`/`codec_id` or missing native symbol (fall back to Python).
+      - `rc == -1`: invalid arguments or I/O error.
+    """
+    lib = load_core_lib()
+    if not handle or lib is None or not hasattr(lib, "nexus_disk_kv_attend_f32"):
+        return (-4, None, 0, 0, 0)
+
+    desc_size = ctypes.sizeof(NexusDiskPageDescC)
+    if isinstance(page_descs_bytes_or_array, (bytes, bytearray, memoryview)):
+        p_buf = np.frombuffer(page_descs_bytes_or_array, dtype=np.uint8)
+        if p_buf.size % desc_size != 0:
+            raise ValueError(f"page_descs byte length {p_buf.size} not divisible by {desc_size}")
+        num_pages = int(p_buf.size // desc_size)
+        p_ptr = p_buf.ctypes.data if num_pages > 0 else 0
+    elif isinstance(page_descs_bytes_or_array, np.ndarray):
+        p_buf = np.ascontiguousarray(page_descs_bytes_or_array).view(np.uint8).ravel()
+        if p_buf.size % desc_size != 0:
+            raise ValueError(f"page_descs byte length {p_buf.size} not divisible by {desc_size}")
+        num_pages = int(p_buf.size // desc_size)
+        p_ptr = p_buf.ctypes.data if num_pages > 0 else 0
+    elif isinstance(page_descs_bytes_or_array, ctypes.Array):
+        num_pages = int(len(page_descs_bytes_or_array))
+        p_buf = None
+        p_ptr = ctypes.addressof(page_descs_bytes_or_array) if num_pages > 0 else 0
+    else:
+        seq = list(page_descs_bytes_or_array)
+        num_pages = len(seq)
+        if num_pages > 0:
+            arr_c = (NexusDiskPageDescC * num_pages)(*seq)
+            p_buf = arr_c  # keep alive during C call
+            p_ptr = ctypes.addressof(arr_c)
+        else:
+            p_buf = None
+            p_ptr = 0
+
+    hq = int(num_q_heads)
+    hkv = int(num_kv_heads)
+    qt = int(num_q_tokens)
+    hd = int(head_dim)
+    if num_pages == 0:
+        return (0, np.zeros((hq, qt, hd), dtype=np.float32), 0, 0, 0)
+
+    q = np.ascontiguousarray(q_f32, dtype=np.float32)
+    q_pos = (
+        np.ascontiguousarray(q_positions_or_none, dtype=np.int64).ravel()
+        if q_positions_or_none is not None
+        else None
+    )
+    out = np.empty((hq, qt, hd), dtype=np.float32)
+    bytes_read = ctypes.c_uint64(0)
+    crc_checks = ctypes.c_uint64(0)
+    fail_page = ctypes.c_uint64(0)
+
+    rc = int(
+        lib.nexus_disk_kv_attend_f32(
+            int(handle),
+            p_ptr,
+            num_pages,
+            q.ctypes.data,
+            q_pos.ctypes.data if q_pos is not None and q_pos.size > 0 else 0,
+            hq,
+            hkv,
+            qt,
+            hd,
+            ctypes.c_float(float(inv_sqrt_d)),
+            1 if causal else 0,
+            out.ctypes.data,
+            ctypes.byref(bytes_read),
+            ctypes.byref(crc_checks),
+            ctypes.byref(fail_page),
+        )
+    )
+    del p_buf
+    if rc != 0:
+        return (rc, None, int(bytes_read.value), int(crc_checks.value), int(fail_page.value))
+    return (0, out, int(bytes_read.value), int(crc_checks.value), 0)
 
 
 # ---------------------------------------------------------------------------

@@ -2,7 +2,8 @@
 
 Maps chained token-block hashes to ``layer_idx -> page_id`` entries inside
 ``LbaKvVault``. Persisted atomically to ``kv_radix.nxrt`` inside ``vault_dir``
-with an embedded CRC32 integrity check (zero pickle usage).
+with ``fsync`` before ``os.replace`` and an embedded CRC32 integrity check
+(zero pickle usage). Supports recursive descendant eviction and mode-safe load.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import os
 import struct
 import threading
 import time
+import warnings
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +31,19 @@ _RADIX_HDR = struct.Struct("<8sII")  # magic, payload_len, payload_crc32
 
 def _blake2b_128(data: bytes) -> bytes:
     return hashlib.blake2b(data, digest_size=16).digest()
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    if os.name == "nt" or not hasattr(os, "fsync"):
+        return
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 @dataclass
@@ -82,7 +97,9 @@ class DiskPrefixRadixTree:
 
         self._lock = threading.RLock()
         self._nodes: dict[bytes, _RadixNode] = {}
+        self._children: dict[bytes, set[bytes]] = {}
         self._page_to_refs: dict[int, list[tuple[bytes, int]]] = {}
+        self._preserve_foreign: bool = False
         self._dirty = False
 
         if self.path.is_file():
@@ -143,7 +160,6 @@ class DiskPrefixRadixTree:
         chunks = self._chunk_tokens(token_ids)
         pids = [int(p) for p in page_ids]
         if len(chunks) != len(pids):
-            # Support callers passing only full blocks when token_ids has a trailing partial block
             full_chunks = [c for c in chunks if len(c) == self.page_size]
             if len(full_chunks) == len(pids):
                 chunks = full_chunks
@@ -171,16 +187,10 @@ class DiskPrefixRadixTree:
                         last_access_ns=now,
                     )
                     self._nodes[h] = node
+                    self._children.setdefault(prev, set()).add(h)
                 old_pid = node.layer_pages.get(li)
                 if old_pid is not None and old_pid != pid:
-                    refs = self._page_to_refs.get(old_pid)
-                    if refs is not None:
-                        try:
-                            refs.remove((h, li))
-                        except ValueError:
-                            pass
-                        if not refs:
-                            self._page_to_refs.pop(old_pid, None)
+                    self._remove_page_ref_locked(old_pid, h, li)
                 node.layer_pages[li] = pid
                 node.last_access_ns = now
                 self._page_to_refs.setdefault(pid, [])
@@ -190,6 +200,38 @@ class DiskPrefixRadixTree:
                 prev = h
             self._dirty = True
         return out_hashes
+
+    def _remove_page_ref_locked(self, pid: int, h: bytes, li: int) -> None:
+        refs = self._page_to_refs.get(pid)
+        if refs is not None:
+            try:
+                refs.remove((h, li))
+            except ValueError:
+                pass
+            if not refs:
+                self._page_to_refs.pop(pid, None)
+
+    def _remove_subtree_locked(self, root_h: bytes) -> None:
+        """Recursively remove orphaned unpinned descendant nodes from ``root_h``."""
+        stack = [root_h]
+        while stack:
+            cur_h = stack.pop()
+            node = self._nodes.get(cur_h)
+            if node is None:
+                self._children.pop(cur_h, None)
+                continue
+            if node.pin_count > 0:
+                continue
+            children = list(self._children.pop(cur_h, ()))
+            stack.extend(children)
+            self._nodes.pop(cur_h, None)
+            parent_set = self._children.get(node.parent_hash)
+            if parent_set is not None:
+                parent_set.discard(cur_h)
+                if not parent_set:
+                    self._children.pop(node.parent_hash, None)
+            for li, pid in list(node.layer_pages.items()):
+                self._remove_page_ref_locked(pid, cur_h, li)
 
     def pin_path(self, block_hashes: Sequence[bytes]) -> None:
         """Pin every block node along ``block_hashes`` (and underlying vault pages if wired)."""
@@ -222,7 +264,7 @@ class DiskPrefixRadixTree:
                 self._on_unpin(pid)
 
     def evict_page(self, page_id: int) -> None:
-        """Remove references to an evicted vault page so prefix matches never dangle."""
+        """Remove references to an evicted vault page and recursively prune orphaned descendants."""
         pid = int(page_id)
         with self._lock:
             refs = self._page_to_refs.pop(pid, None)
@@ -235,7 +277,8 @@ class DiskPrefixRadixTree:
                 if node.layer_pages.get(li) == pid:
                     node.layer_pages.pop(li, None)
                 if not node.layer_pages and node.pin_count == 0:
-                    self._nodes.pop(h, None)
+                    # C10: recursively evict all unpinned descendants rooted at h
+                    self._remove_subtree_locked(h)
             self._dirty = True
 
     def stats(self) -> dict[str, Any]:
@@ -251,14 +294,25 @@ class DiskPrefixRadixTree:
                 "page_size": self.page_size,
                 "kv_mode": self.kv_mode,
                 "model_fingerprint": self.model_fingerprint,
+                "preserve_foreign_namespace": self._preserve_foreign,
             }
 
     def save(self) -> None:
-        """Atomically persist the radix tree to ``kv_radix.nxrt``."""
+        """Atomically persist the radix tree to ``kv_radix.nxrt`` (fsync before replace)."""
         if self.read_only:
             return
-        self.vault_dir.mkdir(parents=True, exist_ok=True)
         with self._lock:
+            if self._preserve_foreign:
+                # C10: never silently wipe another mode/page_size radix tree persisted at path
+                if self._dirty:
+                    warnings.warn(
+                        f"Skipping save of {self.path} to preserve existing foreign-namespace radix data "
+                        f"(current mode={self.kv_mode!r}, page_size={self.page_size}).",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                return
+            self.vault_dir.mkdir(parents=True, exist_ok=True)
             payload_obj = {
                 "version": 1,
                 "root_hash": self.root_hash.hex(),
@@ -285,7 +339,9 @@ class DiskPrefixRadixTree:
                 fp.write(hdr)
                 fp.write(payload)
                 fp.flush()
+                os.fsync(fp.fileno())
             os.replace(tmp, self.path)
+            _fsync_dir(self.vault_dir)
             self._dirty = False
 
     def _load(self) -> None:
@@ -302,11 +358,22 @@ class DiskPrefixRadixTree:
                 f"Radix CRC32 mismatch in {self.path}: actual=0x{actual_crc:08x}, expected=0x{exp_crc:08x}"
             )
         obj = json.loads(payload.decode("utf-8"))
-        # Only restore nodes if the namespace (model_fingerprint, page_size, kv_mode) matches
+        # C10: mode-safe load — preserve foreign-namespace radix file with warning
         if obj.get("root_hash") != self.root_hash.hex():
+            self._preserve_foreign = True
+            warnings.warn(
+                f"Radix tree namespace mismatch in {self.path}: file has "
+                f"(model={obj.get('model_fingerprint')!r}, page_size={obj.get('page_size')}, "
+                f"kv_mode={obj.get('kv_mode')!r}), requested "
+                f"(model={self.model_fingerprint!r}, page_size={self.page_size}, "
+                f"kv_mode={self.kv_mode!r}). Preserving existing file without overwriting.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             return
         with self._lock:
             self._nodes.clear()
+            self._children.clear()
             self._page_to_refs.clear()
             for item in obj.get("nodes", []):
                 h = bytes.fromhex(item["h"])
@@ -321,6 +388,7 @@ class DiskPrefixRadixTree:
                     last_access_ns=int(item.get("ts", 0)),
                 )
                 self._nodes[h] = node
+                self._children.setdefault(p, set()).add(h)
                 for li, pid in lp.items():
                     self._page_to_refs.setdefault(pid, []).append((h, li))
             self._dirty = False

@@ -1,23 +1,23 @@
-"""Append-only 64-bit LBA KV vault with crash-safe WAL and CRC32 verification.
+"""Append-only 64-bit LBA KV vault with BLAKE2b-128 dedup, crash-safe compaction & WAL.
 
 Files inside ``vault_dir``:
-  - ``context.nxkv``: Append-only 64-bit LBA slab file. Each page is stored as a
+  - ``context.nxkv``: Append-only 64-bit LBA slab file. Each page frame is a
     40-byte fixed header (magic ``KV29``, mode/codec, geometry, logical/physical
-    sizes, 64-bit ``page_id``, header CRC32, payload CRC32) followed immediately
-    by the raw encoded payload bytes.
+    sizes, 64-bit ``page_id``, header CRC32, payload CRC32) followed by encoded
+    payload bytes. Identical frames are deduplicated via BLAKE2b-128.
   - ``index.nxki``: Crash-safe WAL using the exact 48-byte descriptor layout
     ``<QIIHBBBBHIQQI`` (matching ``nexus.nexter.spec.NexterBlockDescriptor``)
     followed by a 16-byte envelope ``<QII`` (``page_id``, ``layer_and_flags``,
-    ``entry_crc32``). Torn tail records are cleanly truncated on open.
-
-Every ``read_page()`` verifies both header CRC32 and payload CRC32 before
-returning payload bytes. Checkpointing rewrites ``index.nxki`` atomically via
-``index.nxki.tmp`` -> ``os.replace`` every ``checkpoint_interval`` writes (or
-on ``flush()`` / ``close()``), never per page.
+    ``entry_crc32``). Backward-compatible with v29 WALs.
+  - ``compact.commit``: Transient 28-byte commit marker (``NXCM2900``) enabling
+    crash-safe roll-forward of atomic physical slab compaction.
 """
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import hashlib
 import os
 import struct
 import threading
@@ -26,12 +26,20 @@ import zlib
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional, Sequence
 
-from .codecs import CODEC_RAW, ID_TO_MODE, KVCacheCorruptionError
+from .codecs import (
+    CODEC_RAW,
+    ID_TO_MODE,
+    KVCacheCorruptionError,
+    _get_core_lib,
+    _get_ctypes_fn,
+    _get_ffi,
+)
 
 SLAB_FILENAME = "context.nxkv"
 WAL_FILENAME = "index.nxki"
+COMPACT_COMMIT_FILENAME = "compact.commit"
 
 FRAME_MAGIC = b"KV29"
 # 40-byte fixed frame header:
@@ -43,12 +51,15 @@ assert FRAME_HDR.size == 40
 
 WAL_MAGIC = b"NXKI2900"
 WAL_HDR = struct.Struct("<8sII")  # 16 bytes: magic, version, flags
-# Exact 48-byte descriptor struct matching nexus.nexter.spec.NexterBlockDescriptor:
 BLOCK_DESC_STRUCT = struct.Struct("<QIIHBBBBHIQQI")  # 48 bytes
 WAL_ENV_STRUCT = struct.Struct("<QII")  # 16 bytes: page_id, layer_and_flags, entry_crc32
 WAL_RECORD_SIZE = BLOCK_DESC_STRUCT.size + WAL_ENV_STRUCT.size  # 64 bytes
 assert BLOCK_DESC_STRUCT.size == 48
 assert WAL_RECORD_SIZE == 64
+
+COMPACT_COMMIT_MAGIC = b"NXCM2900"
+COMPACT_COMMIT_STRUCT = struct.Struct("<8sQQI")  # 28 bytes: magic, new_slab_size, new_wal_size, wal_crc32
+assert COMPACT_COMMIT_STRUCT.size == 28
 
 # Descriptor flags (aligned with nexus.nexter.spec)
 _FLAG_IMMUTABLE = 1 << 0
@@ -61,6 +72,9 @@ _ENV_LAYER_MASK = 0x00FFFFFF
 _ENV_FLAG_TOMBSTONE = 1 << 24
 _ENV_FLAG_PIN = 1 << 25
 _ENV_FLAG_UNPIN = 1 << 26
+
+_MAX_COALESCE_BYTES = 16 * 1024 * 1024  # 16 MiB cap per coalesced read run
+_REPLAY_DEDUP_INDEX_LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB eager hash-index threshold on open
 
 
 def _pack_version_epoch(mode_id: int, num_tokens: int, num_kv_heads: int, head_dim: int) -> int:
@@ -82,6 +96,44 @@ def _unpack_version_epoch(epoch: int) -> tuple[int, int, int, int]:
 
 def _compute_header_crc(prefix_32b: bytes, payload_crc32: int) -> int:
     return zlib.crc32(prefix_32b + struct.pack("<I", int(payload_crc32) & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+
+def _content_hash(
+    mode_id: int,
+    codec_id: int,
+    num_kv_heads: int,
+    num_tokens: int,
+    head_dim: int,
+    payload: bytes | bytearray | memoryview,
+) -> bytes:
+    """BLAKE2b-128 content hash for lossless block deduplication."""
+    h = hashlib.blake2b(digest_size=16)
+    h.update(
+        struct.pack(
+            "<BBIII",
+            int(mode_id) & 0xFF,
+            int(codec_id) & 0xFF,
+            int(num_kv_heads) & 0xFFFFFFFF,
+            int(num_tokens) & 0xFFFFFFFF,
+            int(head_dim) & 0xFFFFFFFF,
+        )
+    )
+    h.update(payload)
+    return h.digest()
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    """Best-effort POSIX directory fsync (no-op on Windows where dir O_RDONLY fails)."""
+    if os.name == "nt" or not hasattr(os, "fsync"):
+        return
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 @dataclass(slots=True)
@@ -109,6 +161,23 @@ class PageRecord:
     @property
     def mode(self) -> str:
         return ID_TO_MODE.get(self.mode_id, f"unknown_{self.mode_id}")
+
+    def copy(self) -> PageRecord:
+        return PageRecord(
+            page_id=self.page_id,
+            offset=self.offset,
+            layer_idx=self.layer_idx,
+            mode_id=self.mode_id,
+            codec_id=self.codec_id,
+            num_tokens=self.num_tokens,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            logical_bytes=self.logical_bytes,
+            physical_bytes=self.physical_bytes,
+            payload_crc32=self.payload_crc32,
+            pin_count=self.pin_count,
+            last_access_ns=self.last_access_ns,
+        )
 
     def pack_wal_record(self, env_flags: int = 0) -> bytes:
         flags = _FLAG_IMMUTABLE
@@ -159,7 +228,7 @@ class RawPageFrame:
 
 
 class LbaKvVault:
-    """Single-slab append-only 64-bit LBA KV vault with WAL & CRC32 verification."""
+    """Single-slab append-only 64-bit LBA KV vault with dedup, compaction, WAL & CRC32."""
 
     def __init__(
         self,
@@ -174,32 +243,55 @@ class LbaKvVault:
         self.vault_dir = Path(vault_dir)
         self.slab_path = self.vault_dir / SLAB_FILENAME
         self.wal_path = self.vault_dir / WAL_FILENAME
+        self.compact_commit_path = self.vault_dir / COMPACT_COMMIT_FILENAME
         self.l3_quota_bytes = max(1, int(l3_quota_bytes))
         self.checkpoint_interval = max(1, int(checkpoint_interval))
         self.sync_on_checkpoint = bool(sync_on_checkpoint)
         self.read_only = bool(read_only)
-        self._on_evict = on_evict
+
+        # C7: multi-listener eviction callbacks
+        self._evict_listeners: list[Callable[[int], None]] = []
+        if on_evict is not None:
+            self._evict_listeners.append(on_evict)
 
         if not self.read_only:
             self.vault_dir.mkdir(parents=True, exist_ok=True)
             if not self.slab_path.exists():
                 self.slab_path.touch()
 
+        # Lock ordering invariant: ALWAYS acquire _write_lock before _meta_lock.
         self._meta_lock = threading.RLock()
+        self._rw_cond = threading.Condition(self._meta_lock)
         self._write_lock = threading.Lock()
         self._handle_lock = threading.Lock()
+        self._native_slab_lock = threading.Lock()
+
+        self._active_readers: int = 0
+        self._compacting: bool = False
+        self._slab_epoch: int = 0
+
         self._tls = threading.local()
         self._reader_handles: list[Any] = []
         self._read_fd: Optional[int] = None
         self._write_fp: Optional[Any] = None
         self._wal_fp: Optional[Any] = None
+        self._native_slab_handle: Any = None
+        self._native_slab_epoch: int = -1
+        self._native_slab_via_ffi: bool = False
         self._closed = False
 
         self._records: OrderedDict[int, PageRecord] = OrderedDict()
+        # BLAKE2b-128 block dedup state
+        self._hash_to_phys: dict[bytes, tuple[int, int]] = {}
+        self._off_to_hash: dict[int, bytes] = {}
+        self._phys_refcount: dict[int, int] = {}
+        self._phys_frame_bytes: dict[int, int] = {}
+
         self._next_page_id: int = 1
         self._write_offset: int = 0
         self._flushed_offset: int = 0
-        self._live_bytes: int = 0
+        self._live_bytes: int = 0  # unique live physical frame bytes (dedup-aware)
+        self._logical_frame_sum: int = 0  # sum of frame_bytes across all page_id entries
         self._uncheckpointed: int = 0
         self._torn_tail_truncated_bytes: int = 0
 
@@ -208,28 +300,192 @@ class LbaKvVault:
         self.bytes_read: int = 0
         self.writes_total: int = 0
         self.bytes_written: int = 0
+        self.dedup_hits: int = 0
+        self.dedup_bytes_saved: int = 0
         self.evictions: int = 0
         self.checkpoints: int = 0
+        self.compactions: int = 0
         self.crc32_checks: int = 0
         self.crc32_failures: int = 0
 
         self._open_files_and_replay()
 
     # ------------------------------------------------------------------
-    # Open, WAL replay, and torn-tail truncation
+    # Multi-listener eviction callbacks (C7) + backward-compat _on_evict
     # ------------------------------------------------------------------
-    def _open_files_and_replay(self) -> None:
-        if not self.slab_path.exists():
-            raise FileNotFoundError(f"Slab file not found: {self.slab_path}")
-        slab_size = int(self.slab_path.stat().st_size)
-        self._write_offset = slab_size
-        self._flushed_offset = slab_size
+    def add_evict_listener(self, cb: Callable[[int], None]) -> None:
+        with self._meta_lock:
+            if cb not in self._evict_listeners:
+                self._evict_listeners.append(cb)
 
-        self._replay_wal(slab_size)
+    def remove_evict_listener(self, cb: Callable[[int], None]) -> None:
+        with self._meta_lock:
+            try:
+                self._evict_listeners.remove(cb)
+            except ValueError:
+                pass
 
+    @property
+    def _on_evict(self) -> Optional[Callable[[int], None]]:
+        with self._meta_lock:
+            return self._evict_listeners[0] if self._evict_listeners else None
+
+    @_on_evict.setter
+    def _on_evict(self, cb: Optional[Callable[[int], None]]) -> None:
+        with self._meta_lock:
+            self._evict_listeners = [cb] if cb is not None else []
+
+    def _notify_evict(self, page_ids: Sequence[int]) -> None:
+        if not page_ids:
+            return
+        with self._meta_lock:
+            listeners = list(self._evict_listeners)
+        for pid in page_ids:
+            for cb in listeners:
+                try:
+                    cb(int(pid))
+                except Exception:
+                    pass
+
+    # ------------------------------------------------------------------
+    # Reader-Writer epoch gate & native slab handle lifecycle
+    # ------------------------------------------------------------------
+    @property
+    def slab_epoch(self) -> int:
+        with self._meta_lock:
+            return self._slab_epoch
+
+    @contextlib.contextmanager
+    def reader_guard(self) -> Iterator[None]:
+        """Acquire a shared reader slot blocked only while ``compact_vault()`` swaps files."""
+        with self._meta_lock:
+            while self._compacting:
+                self._rw_cond.wait()
+            if self._closed:
+                raise RuntimeError("LbaKvVault is closed")
+            self._active_readers += 1
+        try:
+            yield
+        finally:
+            with self._meta_lock:
+                self._active_readers -= 1
+                if self._active_readers == 0:
+                    self._rw_cond.notify_all()
+
+    def get_native_slab_handle(self, *, prefer_direct: bool = False) -> Any:
+        """Return a cached ``NexusDiskSlabHandle`` invalidated on ``_slab_epoch`` bump or close."""
+        with self._meta_lock:
+            if self._closed or self._compacting:
+                return None
+            epoch = self._slab_epoch
+
+        with self._native_slab_lock:
+            if self._native_slab_handle is not None and self._native_slab_epoch == epoch:
+                return self._native_slab_handle
+            self._close_native_slab_unlocked()
+
+            ffi = _get_ffi()
+            lib = _get_core_lib()
+            if ffi is not None:
+                open_wrap = getattr(ffi, "disk_slab_open", None)
+                if callable(open_wrap):
+                    try:
+                        h = open_wrap(str(self.slab_path), prefer_direct=bool(prefer_direct))
+                        if h:
+                            self._native_slab_handle = h
+                            self._native_slab_epoch = epoch
+                            self._native_slab_via_ffi = True
+                            return h
+                    except Exception:
+                        pass
+            if lib is not None:
+                c_open = _get_ctypes_fn(
+                    lib,
+                    "nexus_disk_slab_open",
+                    ctypes.c_void_p,
+                    [ctypes.c_char_p, ctypes.c_int32],
+                )
+                if c_open is not None:
+                    try:
+                        h = c_open(str(self.slab_path).encode("utf-8"), 1 if prefer_direct else 0)
+                        if h:
+                            self._native_slab_handle = h
+                            self._native_slab_epoch = epoch
+                            self._native_slab_via_ffi = False
+                            return h
+                    except Exception:
+                        pass
+            return None
+
+    def _close_native_slab_unlocked(self) -> None:
+        h = self._native_slab_handle
+        via_ffi = self._native_slab_via_ffi
+        self._native_slab_handle = None
+        self._native_slab_epoch = -1
+        self._native_slab_via_ffi = False
+        if not h:
+            return
+        if via_ffi:
+            ffi = _get_ffi()
+            close_wrap = getattr(ffi, "disk_slab_close", None) if ffi is not None else None
+            if callable(close_wrap):
+                try:
+                    close_wrap(h)
+                    return
+                except Exception:
+                    pass
+        lib = _get_core_lib()
+        if lib is not None:
+            c_close = _get_ctypes_fn(
+                lib, "nexus_disk_slab_close", None, [ctypes.c_void_p]
+            )
+            if c_close is not None:
+                try:
+                    c_close(h)
+                except Exception:
+                    pass
+
+    def close_native_slab_handle(self) -> None:
+        with self._native_slab_lock:
+            self._close_native_slab_unlocked()
+
+    # ------------------------------------------------------------------
+    # Handle open/close helpers
+    # ------------------------------------------------------------------
+    def _close_io_handles(self) -> None:
+        self.close_native_slab_handle()
+        if self._wal_fp is not None:
+            try:
+                if not self._wal_fp.closed:
+                    self._wal_fp.close()
+            except Exception:
+                pass
+            self._wal_fp = None
+        if self._write_fp is not None:
+            try:
+                if not self._write_fp.closed:
+                    self._write_fp.close()
+            except Exception:
+                pass
+            self._write_fp = None
+        with self._handle_lock:
+            for fp in self._reader_handles:
+                try:
+                    if not fp.closed:
+                        fp.close()
+                except Exception:
+                    pass
+            self._reader_handles.clear()
+        if self._read_fd is not None:
+            try:
+                os.close(self._read_fd)
+            except OSError:
+                pass
+            self._read_fd = None
+
+    def _open_io_handles(self) -> None:
         if hasattr(os, "pread"):
             self._read_fd = os.open(str(self.slab_path), os.O_RDONLY)
-
         if not self.read_only:
             self._write_fp = open(self.slab_path, "r+b")
             self._write_fp.seek(0, os.SEEK_END)
@@ -243,26 +499,310 @@ class LbaKvVault:
                 self._wal_fp = open(self.wal_path, "r+b")
                 self._wal_fp.seek(0, os.SEEK_END)
 
-    def _replay_wal(self, slab_size: int) -> None:
-        if not self.wal_path.is_file():
+    # ------------------------------------------------------------------
+    # Refcount & hash-table maintenance
+    # ------------------------------------------------------------------
+    def _inc_phys_ref_locked(self, rec: PageRecord, content_h: Optional[bytes] = None) -> None:
+        off = rec.offset
+        prev = self._phys_refcount.get(off, 0)
+        self._phys_refcount[off] = prev + 1
+        if prev == 0:
+            self._phys_frame_bytes[off] = rec.frame_bytes
+            self._live_bytes += rec.frame_bytes
+        if content_h is not None:
+            self._hash_to_phys[content_h] = (off, rec.physical_bytes)
+            self._off_to_hash[off] = content_h
+        self._logical_frame_sum += rec.frame_bytes
+
+    def _dec_phys_ref_locked(self, rec: PageRecord) -> None:
+        off = rec.offset
+        self._logical_frame_sum -= rec.frame_bytes
+        cnt = self._phys_refcount.get(off, 0)
+        if cnt <= 1:
+            self._phys_refcount.pop(off, None)
+            fb = self._phys_frame_bytes.pop(off, rec.frame_bytes)
+            self._live_bytes -= fb
+            old_h = self._off_to_hash.pop(off, None)
+            if old_h is not None:
+                cur = self._hash_to_phys.get(old_h)
+                if cur is not None and cur[0] == off:
+                    self._hash_to_phys.pop(old_h, None)
+        else:
+            self._phys_refcount[off] = cnt - 1
+
+    # ------------------------------------------------------------------
+    # Open, crash-safe compact.commit roll-forward, WAL replay & rebuild
+    # ------------------------------------------------------------------
+    def _recover_compact_commit_if_needed(self) -> None:
+        slab_tmp = self.vault_dir / f"{SLAB_FILENAME}.compact.tmp"
+        wal_tmp = self.vault_dir / f"{WAL_FILENAME}.compact.tmp"
+        wal_chk_tmp = self.wal_path.with_suffix(".nxki.tmp")
+
+        if self.compact_commit_path.is_file():
+            try:
+                raw_c = self.compact_commit_path.read_bytes()
+                if len(raw_c) != COMPACT_COMMIT_STRUCT.size:
+                    raise ValueError("invalid commit marker size")
+                c_magic, new_slab_sz, new_wal_sz, exp_wal_crc = COMPACT_COMMIT_STRUCT.unpack(raw_c)
+                if c_magic != COMPACT_COMMIT_MAGIC:
+                    raise ValueError("invalid commit marker magic")
+
+                slab_src = slab_tmp if slab_tmp.is_file() else self.slab_path
+                wal_src = wal_tmp if wal_tmp.is_file() else self.wal_path
+                if not slab_src.is_file() or not wal_src.is_file():
+                    raise ValueError("missing compact target files")
+                if int(slab_src.stat().st_size) != int(new_slab_sz):
+                    raise ValueError("compact slab size mismatch")
+                wal_bytes = wal_src.read_bytes()
+                if len(wal_bytes) != int(new_wal_sz):
+                    raise ValueError("compact wal size mismatch")
+                if (zlib.crc32(wal_bytes) & 0xFFFFFFFF) != (int(exp_wal_crc) & 0xFFFFFFFF):
+                    raise ValueError("compact wal crc32 mismatch")
+
+                # Roll forward atomically
+                if slab_tmp.is_file():
+                    os.replace(slab_tmp, self.slab_path)
+                if wal_tmp.is_file():
+                    os.replace(wal_tmp, self.wal_path)
+                _fsync_dir(self.vault_dir)
+                self.compact_commit_path.unlink(missing_ok=True)
+            except Exception:
+                # Corrupt/incomplete marker -> discard marker & temp files, preserve live vault
+                self.compact_commit_path.unlink(missing_ok=True)
+                for tp in (slab_tmp, wal_tmp, wal_chk_tmp):
+                    tp.unlink(missing_ok=True)
+        else:
+            for tp in (slab_tmp, wal_tmp, wal_chk_tmp):
+                if tp.exists():
+                    try:
+                        tp.unlink()
+                    except OSError:
+                        pass
+
+    def _open_files_and_replay(self) -> None:
+        if not self.read_only:
+            self._recover_compact_commit_if_needed()
+
+        if not self.slab_path.exists():
+            raise FileNotFoundError(f"Slab file not found: {self.slab_path}")
+        slab_size = int(self.slab_path.stat().st_size)
+        self._write_offset = slab_size
+        self._flushed_offset = slab_size
+
+        replayed = self._replay_wal(slab_size)
+        if not replayed and slab_size > 0 and (not self.wal_path.is_file() or self._wal_corrupt):
+            self.rebuild_index_from_slab()
+        elif not self.read_only and slab_size > 0:
+            self._verify_last_frame_and_truncate_tail(slab_size)
+
+        if self._live_bytes <= _REPLAY_DEDUP_INDEX_LIMIT_BYTES and self._records:
+            self._populate_dedup_index_from_slab()
+
+        self._open_io_handles()
+
+    def _verify_frame_at_handle(
+        self,
+        fp: Any,
+        offset: int,
+        rec: Optional[PageRecord] = None,
+        *,
+        verify_payload_crc: bool = True,
+    ) -> tuple[bool, int, Optional[PageRecord], bytes]:
+        """Read and verify one KV29 frame at ``offset``; returns ``(ok, frame_bytes, parsed_rec, payload)``."""
+        fp.seek(int(offset))
+        hdr = fp.read(FRAME_HDR.size)
+        if len(hdr) < FRAME_HDR.size:
+            return False, 0, None, b""
+        prefix = hdr[: FRAME_HDR_PREFIX.size]
+        (
+            magic,
+            mode_id,
+            codec_id,
+            num_tokens,
+            num_kv_heads,
+            head_dim,
+            logical_bytes,
+            physical_bytes,
+            hdr_page_id,
+            hdr_crc32,
+            payload_crc32,
+        ) = FRAME_HDR.unpack_from(hdr, 0)
+        if magic != FRAME_MAGIC:
+            return False, 0, None, b""
+        if _compute_header_crc(prefix, payload_crc32) != (hdr_crc32 & 0xFFFFFFFF):
+            return False, 0, None, b""
+        if int(hdr_page_id) == 0:
+            return False, 0, None, b""
+        if rec is not None:
+            if (
+                int(physical_bytes) != rec.physical_bytes
+                or int(mode_id) != rec.mode_id
+                or int(codec_id) != rec.codec_id
+                or int(num_tokens) != rec.num_tokens
+                or int(num_kv_heads) != rec.num_kv_heads
+                or int(head_dim) != rec.head_dim
+                or (int(payload_crc32) & 0xFFFFFFFF) != (rec.payload_crc32 & 0xFFFFFFFF)
+            ):
+                return False, 0, None, b""
+        payload = fp.read(int(physical_bytes))
+        if len(payload) != int(physical_bytes):
+            return False, 0, None, b""
+        if verify_payload_crc and (zlib.crc32(payload) & 0xFFFFFFFF) != (int(payload_crc32) & 0xFFFFFFFF):
+            return False, 0, None, b""
+        parsed = PageRecord(
+            page_id=int(hdr_page_id),
+            offset=int(offset),
+            layer_idx=rec.layer_idx if rec is not None else 0,
+            mode_id=int(mode_id),
+            codec_id=int(codec_id),
+            num_tokens=int(num_tokens),
+            num_kv_heads=int(num_kv_heads),
+            head_dim=int(head_dim),
+            logical_bytes=int(logical_bytes),
+            physical_bytes=int(physical_bytes),
+            payload_crc32=int(payload_crc32),
+            pin_count=rec.pin_count if rec is not None else 0,
+            last_access_ns=time.monotonic_ns(),
+        )
+        return True, FRAME_HDR.size + int(physical_bytes), parsed, payload
+
+    def _verify_last_frame_and_truncate_tail(self, slab_size: int) -> None:
+        if not self._records:
             return
+        max_rec = max(self._records.values(), key=lambda r: r.offset + r.frame_bytes)
+        max_end = max_rec.offset + max_rec.frame_bytes
+        with open(self.slab_path, "rb") as fp:
+            ok, _fb, _parsed, _pld = self._verify_frame_at_handle(
+                fp, max_rec.offset, max_rec, verify_payload_crc=True
+            )
+        if not ok:
+            # Do NOT silently truncate a committed, WAL-indexed frame whose CRC32 fails —
+            # that could drop valid context on bit-rot or tamper. Leave it intact so
+            # read_page() / verify_all_crc32() loudly raise KVCacheCorruptionError.
+            return
+
+        if max_end < slab_size:
+            # Truncate unindexed torn tail bytes appended after the last indexed frame
+            with open(self.slab_path, "r+b") as wfp:
+                wfp.truncate(max_end)
+                wfp.flush()
+            self._torn_tail_truncated_bytes += slab_size - max_end
+            self._write_offset = max_end
+            self._flushed_offset = max_end
+
+    def _populate_dedup_index_from_slab(self) -> None:
+        seen_offs = set(self._phys_refcount.keys())
+        if not seen_offs:
+            return
+        try:
+            with open(self.slab_path, "rb") as fp:
+                for off in sorted(seen_offs):
+                    # Find one representative record at off
+                    rep = next((r for r in self._records.values() if r.offset == off), None)
+                    if rep is None:
+                        continue
+                    fp.seek(off + FRAME_HDR.size)
+                    payload = fp.read(rep.physical_bytes)
+                    if len(payload) != rep.physical_bytes:
+                        continue
+                    if (zlib.crc32(payload) & 0xFFFFFFFF) != (rep.payload_crc32 & 0xFFFFFFFF):
+                        continue
+                    ch = _content_hash(
+                        rep.mode_id,
+                        rep.codec_id,
+                        rep.num_kv_heads,
+                        rep.num_tokens,
+                        rep.head_dim,
+                        payload,
+                    )
+                    self._hash_to_phys[ch] = (off, rep.physical_bytes)
+                    self._off_to_hash[off] = ch
+        except OSError:
+            pass
+
+    def rebuild_index_from_slab(self) -> int:
+        """Scan ``context.nxkv`` linearly and rebuild ``_records`` + ``index.nxki`` from valid KV29 frames."""
+        if not self.slab_path.exists():
+            return 0
+        slab_size = int(self.slab_path.stat().st_size)
+        self._records.clear()
+        self._hash_to_phys.clear()
+        self._off_to_hash.clear()
+        self._phys_refcount.clear()
+        self._phys_frame_bytes.clear()
+        self._live_bytes = 0
+        self._logical_frame_sum = 0
+        self._next_page_id = 1
+
+        off = 0
+        recovered = 0
+        with open(self.slab_path, "rb") as fp:
+            while off + FRAME_HDR.size <= slab_size:
+                ok, fb, parsed, payload = self._verify_frame_at_handle(
+                    fp, off, None, verify_payload_crc=True
+                )
+                if not ok or parsed is None or off + fb > slab_size:
+                    break
+                ch = _content_hash(
+                    parsed.mode_id,
+                    parsed.codec_id,
+                    parsed.num_kv_heads,
+                    parsed.num_tokens,
+                    parsed.head_dim,
+                    payload,
+                )
+                old = self._records.pop(parsed.page_id, None)
+                if old is not None:
+                    self._dec_phys_ref_locked(old)
+                self._records[parsed.page_id] = parsed
+                self._inc_phys_ref_locked(parsed, content_h=ch)
+                self._next_page_id = max(self._next_page_id, parsed.page_id + 1)
+                off += fb
+                recovered += 1
+
+        if off < slab_size and not self.read_only:
+            with open(self.slab_path, "r+b") as wfp:
+                wfp.truncate(off)
+                wfp.flush()
+            self._torn_tail_truncated_bytes += slab_size - off
+        self._write_offset = off
+        self._flushed_offset = off
+
+        if not self.read_only:
+            tmp_path = self.wal_path.with_suffix(".nxki.tmp")
+            chunks = [WAL_HDR.pack(WAL_MAGIC, 1, 0)]
+            for rec in self._records.values():
+                chunks.append(rec.pack_wal_record())
+            with open(tmp_path, "wb") as tfp:
+                tfp.write(b"".join(chunks))
+                tfp.flush()
+                if self.sync_on_checkpoint:
+                    os.fsync(tfp.fileno())
+            os.replace(tmp_path, self.wal_path)
+            _fsync_dir(self.vault_dir)
+            self._uncheckpointed = 0
+            self.checkpoints += 1
+        return recovered
+
+    def _replay_wal(self, slab_size: int) -> bool:
+        self._wal_corrupt = False
+        if not self.wal_path.is_file():
+            return False
         raw_size = int(self.wal_path.stat().st_size)
         if raw_size < WAL_HDR.size:
+            self._wal_corrupt = True
             if not self.read_only and raw_size > 0:
                 self._torn_tail_truncated_bytes = raw_size
-                with open(self.wal_path, "wb") as fp:
-                    fp.write(WAL_HDR.pack(WAL_MAGIC, 1, 0))
-            return
+            return False
 
         with open(self.wal_path, "rb") as fp:
             hdr = fp.read(WAL_HDR.size)
             magic, ver, _ = WAL_HDR.unpack(hdr)
             if magic != WAL_MAGIC or ver != 1:
+                self._wal_corrupt = True
                 if not self.read_only:
                     self._torn_tail_truncated_bytes = raw_size
-                    with open(self.wal_path, "wb") as wfp:
-                        wfp.write(WAL_HDR.pack(WAL_MAGIC, 1, 0))
-                return
+                return False
 
             valid_end = WAL_HDR.size
             while True:
@@ -270,11 +810,11 @@ class LbaKvVault:
                 if not rec_bytes:
                     break
                 if len(rec_bytes) < WAL_RECORD_SIZE:
-                    break  # torn tail
+                    break
                 body = rec_bytes[:-4]
                 (stored_crc,) = struct.unpack_from("<I", rec_bytes, WAL_RECORD_SIZE - 4)
                 if (zlib.crc32(body) & 0xFFFFFFFF) != (stored_crc & 0xFFFFFFFF):
-                    break  # corrupt/torn tail
+                    break
 
                 (
                     _nexter_id,
@@ -302,7 +842,7 @@ class LbaKvVault:
                 if op_flags & _ENV_FLAG_TOMBSTONE:
                     old = self._records.pop(page_id, None)
                     if old is not None:
-                        self._live_bytes -= old.frame_bytes
+                        self._dec_phys_ref_locked(old)
                     continue
                 if op_flags & _ENV_FLAG_PIN:
                     rec = self._records.get(page_id)
@@ -316,14 +856,13 @@ class LbaKvVault:
                     continue
 
                 if int(phys_off) + FRAME_HDR.size + int(physical_b) > slab_size:
-                    # Frame never finished reaching slab before crash -> stop replay here
                     valid_end -= WAL_RECORD_SIZE
                     break
 
                 mode_id, n_tok, n_kv_h, head_dim = _unpack_version_epoch(version_epoch)
                 old = self._records.pop(page_id, None)
                 if old is not None:
-                    self._live_bytes -= old.frame_bytes
+                    self._dec_phys_ref_locked(old)
                 rec = PageRecord(
                     page_id=page_id,
                     offset=int(phys_off),
@@ -340,13 +879,14 @@ class LbaKvVault:
                     last_access_ns=time.monotonic_ns(),
                 )
                 self._records[page_id] = rec
-                self._live_bytes += rec.frame_bytes
+                self._inc_phys_ref_locked(rec)
 
         if valid_end < raw_size and not self.read_only:
             self._torn_tail_truncated_bytes = raw_size - valid_end
             with open(self.wal_path, "r+b") as wfp:
                 wfp.truncate(valid_end)
                 wfp.flush()
+        return True
 
     # ------------------------------------------------------------------
     # Positional read handles (POSIX pread; Windows thread-local striped)
@@ -367,18 +907,19 @@ class LbaKvVault:
                 rem -= len(chunk)
             return bytes(buf)
 
-        # Windows / fallback: dedicated thread-local read handle tracked for clean close
         fp = getattr(self._tls, "read_fp", None)
-        if fp is None or fp.closed:
+        epoch = self._slab_epoch
+        if fp is None or fp.closed or getattr(self._tls, "read_epoch", -1) != epoch:
             fp = open(self.slab_path, "rb")
             self._tls.read_fp = fp
+            self._tls.read_epoch = epoch
             with self._handle_lock:
                 self._reader_handles.append(fp)
         fp.seek(int(offset))
         return fp.read(int(size))
 
     # ------------------------------------------------------------------
-    # Write, Pin, Unpin, Evict
+    # Write (with BLAKE2b-128 dedup), Pin, Unpin, Delete, Quota Evict
     # ------------------------------------------------------------------
     def write_page(
         self,
@@ -395,7 +936,7 @@ class LbaKvVault:
         pinned: bool = False,
         page_id: Optional[int] = None,
     ) -> int:
-        """Append one framed KV page to ``context.nxkv`` and log it in ``index.nxki``."""
+        """Append one framed KV page (0 slab bytes on BLAKE2b-128 dedup hit) & log 64B WAL record."""
         if self.read_only:
             raise PermissionError("LbaKvVault is opened read-only")
         if self._closed:
@@ -403,8 +944,14 @@ class LbaKvVault:
 
         raw = bytes(payload)
         phys_len = len(raw)
-        p_crc = (zlib.crc32(raw) & 0xFFFFFFFF) if payload_crc32 is None else (int(payload_crc32) & 0xFFFFFFFF)
+        p_crc = (
+            (zlib.crc32(raw) & 0xFFFFFFFF)
+            if payload_crc32 is None
+            else (int(payload_crc32) & 0xFFFFFFFF)
+        )
+        c_hash = _content_hash(mode_id, codec_id, num_kv_heads, num_tokens, head_dim, raw)
 
+        evicted_ids: list[int] = []
         with self._write_lock:
             with self._meta_lock:
                 if page_id is None:
@@ -414,27 +961,41 @@ class LbaKvVault:
                     pid = int(page_id)
                     self._next_page_id = max(self._next_page_id, pid + 1)
 
-            prefix = FRAME_HDR_PREFIX.pack(
-                FRAME_MAGIC,
-                int(mode_id) & 0xFF,
-                int(codec_id) & 0xFF,
-                int(num_tokens) & 0xFFFF,
-                int(num_kv_heads) & 0xFFFFFFFF,
-                int(head_dim) & 0xFFFFFFFF,
-                int(logical_bytes) & 0xFFFFFFFF,
-                phys_len & 0xFFFFFFFF,
-                pid & 0xFFFFFFFFFFFFFFFF,
-            )
-            h_crc = _compute_header_crc(prefix, p_crc)
-            hdr = prefix + struct.pack("<II", h_crc, p_crc)
+                # Check BLAKE2b-128 content-addressed dedup table
+                dedup_entry = self._hash_to_phys.get(c_hash)
+                dedup_offset: Optional[int] = None
+                if dedup_entry is not None and dedup_entry[1] == phys_len:
+                    cand_off = dedup_entry[0]
+                    if self._phys_refcount.get(cand_off, 0) > 0:
+                        dedup_offset = cand_off
 
             assert self._write_fp is not None and self._wal_fp is not None
-            offset = self._write_offset
-            self._write_fp.write(hdr)
-            self._write_fp.write(raw)
-            self._write_fp.flush()
-            self._write_offset = offset + len(hdr) + phys_len
-            self._flushed_offset = self._write_offset
+            if dedup_offset is not None:
+                offset = dedup_offset
+                written_slab = 0
+                hdr_len = FRAME_HDR.size
+            else:
+                prefix = FRAME_HDR_PREFIX.pack(
+                    FRAME_MAGIC,
+                    int(mode_id) & 0xFF,
+                    int(codec_id) & 0xFF,
+                    int(num_tokens) & 0xFFFF,
+                    int(num_kv_heads) & 0xFFFFFFFF,
+                    int(head_dim) & 0xFFFFFFFF,
+                    int(logical_bytes) & 0xFFFFFFFF,
+                    phys_len & 0xFFFFFFFF,
+                    pid & 0xFFFFFFFFFFFFFFFF,
+                )
+                h_crc = _compute_header_crc(prefix, p_crc)
+                hdr = prefix + struct.pack("<II", h_crc, p_crc)
+                hdr_len = len(hdr)
+                offset = self._write_offset
+                self._write_fp.write(hdr)
+                self._write_fp.write(raw)
+                self._write_fp.flush()
+                written_slab = hdr_len + phys_len
+                self._write_offset = offset + written_slab
+                self._flushed_offset = self._write_offset
 
             rec = PageRecord(
                 page_id=pid,
@@ -454,27 +1015,24 @@ class LbaKvVault:
             self._wal_fp.write(rec.pack_wal_record())
             self._wal_fp.flush()
 
-            evicted_ids: list[int] = []
             with self._meta_lock:
                 old = self._records.pop(pid, None)
                 if old is not None:
-                    self._live_bytes -= old.frame_bytes
+                    self._dec_phys_ref_locked(old)
                 self._records[pid] = rec
-                self._live_bytes += rec.frame_bytes
+                self._inc_phys_ref_locked(rec, content_h=c_hash)
                 self.writes_total += 1
-                self.bytes_written += len(hdr) + phys_len
+                self.bytes_written += written_slab
+                if dedup_offset is not None:
+                    self.dedup_hits += 1
+                    self.dedup_bytes_saved += hdr_len + phys_len
                 self._uncheckpointed += 1
 
                 evicted_ids = self._enforce_quota_locked(protect_page_id=pid)
                 if self._uncheckpointed >= self.checkpoint_interval:
                     self._checkpoint_locked()
 
-        if self._on_evict is not None:
-            for eid in evicted_ids:
-                try:
-                    self._on_evict(eid)
-                except Exception:
-                    pass
+        self._notify_evict(evicted_ids)
         return pid
 
     def _enforce_quota_locked(self, protect_page_id: Optional[int] = None) -> list[int]:
@@ -490,7 +1048,7 @@ class LbaKvVault:
             if rec.pin_count > 0:
                 continue
             self._records.pop(pid)
-            self._live_bytes -= rec.frame_bytes
+            self._dec_phys_ref_locked(rec)
             self.evictions += 1
             evicted.append(pid)
             if self._wal_fp is not None and not self._wal_fp.closed:
@@ -505,26 +1063,25 @@ class LbaKvVault:
         if self.read_only:
             raise PermissionError("LbaKvVault is opened read-only")
         pid = int(page_id)
+        deleted = False
         with self._write_lock:
             with self._meta_lock:
                 rec = self._records.get(pid)
                 if rec is None or rec.pin_count > 0:
                     return False
                 self._records.pop(pid)
-                self._live_bytes -= rec.frame_bytes
+                self._dec_phys_ref_locked(rec)
                 self.evictions += 1
+                deleted = True
                 if self._wal_fp is not None and not self._wal_fp.closed:
                     self._wal_fp.write(rec.pack_wal_record(env_flags=_ENV_FLAG_TOMBSTONE))
                     self._wal_fp.flush()
                     self._uncheckpointed += 1
                 if self._uncheckpointed >= self.checkpoint_interval:
                     self._checkpoint_locked()
-        if self._on_evict is not None:
-            try:
-                self._on_evict(pid)
-            except Exception:
-                pass
-        return True
+        if deleted:
+            self._notify_evict((pid,))
+        return deleted
 
     def pin_page(self, page_id: int) -> None:
         pid = int(page_id)
@@ -538,6 +1095,9 @@ class LbaKvVault:
                     self._wal_fp.write(rec.pack_wal_record(env_flags=_ENV_FLAG_PIN))
                     self._wal_fp.flush()
                     self._uncheckpointed += 1
+                    # C6: honor checkpoint threshold on pin records
+                    if self._uncheckpointed >= self.checkpoint_interval:
+                        self._checkpoint_locked()
 
     def unpin_page(self, page_id: int) -> None:
         pid = int(page_id)
@@ -551,6 +1111,9 @@ class LbaKvVault:
                     self._wal_fp.write(rec.pack_wal_record(env_flags=_ENV_FLAG_UNPIN))
                     self._wal_fp.flush()
                     self._uncheckpointed += 1
+                    # C6: honor checkpoint threshold on unpin records
+                    if self._uncheckpointed >= self.checkpoint_interval:
+                        self._checkpoint_locked()
 
     # ------------------------------------------------------------------
     # Reads with mandatory header + payload CRC32 verification
@@ -562,48 +1125,35 @@ class LbaKvVault:
     def get_record(self, page_id: int) -> Optional[PageRecord]:
         with self._meta_lock:
             rec = self._records.get(int(page_id))
-            if rec is None:
-                return None
-            return PageRecord(
-                page_id=rec.page_id,
-                offset=rec.offset,
-                layer_idx=rec.layer_idx,
-                mode_id=rec.mode_id,
-                codec_id=rec.codec_id,
-                num_tokens=rec.num_tokens,
-                num_kv_heads=rec.num_kv_heads,
-                head_dim=rec.head_dim,
-                logical_bytes=rec.logical_bytes,
-                physical_bytes=rec.physical_bytes,
-                payload_crc32=rec.payload_crc32,
-                pin_count=rec.pin_count,
-                last_access_ns=rec.last_access_ns,
-            )
+            return rec.copy() if rec is not None else None
 
-    def read_page(self, page_id: int) -> RawPageFrame:
-        """Read and verify header + payload CRC32 for ``page_id`` from ``context.nxkv``."""
-        pid = int(page_id)
+    def get_records_batch(self, page_ids: Sequence[int]) -> list[PageRecord]:
         with self._meta_lock:
-            rec = self._records.get(pid)
-            if rec is None:
-                raise KeyError(f"Page {pid} not found in LbaKvVault")
-            offset = rec.offset
-            expected_phys = rec.physical_bytes
-            self._records.move_to_end(pid)
-            rec.last_access_ns = time.monotonic_ns()
+            out: list[PageRecord] = []
+            for raw_pid in page_ids:
+                pid = int(raw_pid)
+                rec = self._records.get(pid)
+                if rec is None:
+                    raise KeyError(f"Page {pid} not found in LbaKvVault")
+                out.append(rec.copy())
+            return out
 
-        total_len = FRAME_HDR.size + expected_phys
-        raw = self._pread_exact(offset, total_len)
+    def _unpack_and_verify_frame(
+        self,
+        pid: int,
+        rec: PageRecord,
+        raw_mv: memoryview,
+    ) -> RawPageFrame:
         with self._meta_lock:
             self.crc32_checks += 1
-        if len(raw) < FRAME_HDR.size:
+        if len(raw_mv) < FRAME_HDR.size:
             with self._meta_lock:
                 self.crc32_failures += 1
             raise KVCacheCorruptionError(
-                f"Truncated frame header for page_id={pid} at offset={offset}: got {len(raw)} bytes"
+                f"Truncated frame header for page_id={pid} at offset={rec.offset}: got {len(raw_mv)} bytes"
             )
 
-        prefix = raw[: FRAME_HDR_PREFIX.size]
+        prefix = bytes(raw_mv[: FRAME_HDR_PREFIX.size])
         (
             magic,
             mode_id,
@@ -616,7 +1166,7 @@ class LbaKvVault:
             hdr_page_id,
             hdr_crc32,
             payload_crc32,
-        ) = FRAME_HDR.unpack_from(raw, 0)
+        ) = FRAME_HDR.unpack_from(raw_mv, 0)
 
         if magic != FRAME_MAGIC:
             with self._meta_lock:
@@ -632,23 +1182,32 @@ class LbaKvVault:
                 f"actual=0x{calc_hdr_crc:08x}, expected=0x{hdr_crc32:08x}"
             )
 
-        if int(hdr_page_id) != pid or int(physical_bytes) != expected_phys:
+        if (
+            int(hdr_page_id) == 0
+            or int(physical_bytes) != rec.physical_bytes
+            or int(mode_id) != rec.mode_id
+            or int(codec_id) != rec.codec_id
+            or int(num_tokens) != rec.num_tokens
+            or int(num_kv_heads) != rec.num_kv_heads
+            or int(head_dim) != rec.head_dim
+            or (int(payload_crc32) & 0xFFFFFFFF) != (rec.payload_crc32 & 0xFFFFFFFF)
+        ):
             with self._meta_lock:
                 self.crc32_failures += 1
             raise KVCacheCorruptionError(
                 f"Frame identity mismatch for page_id={pid}: hdr_pid={hdr_page_id}, "
-                f"hdr_phys={physical_bytes}, idx_phys={expected_phys}"
+                f"hdr_phys={physical_bytes}, idx_phys={rec.physical_bytes}"
             )
 
-        payload = raw[FRAME_HDR.size :]
-        if len(payload) != int(physical_bytes):
+        payload_mv = raw_mv[FRAME_HDR.size :]
+        if len(payload_mv) != int(physical_bytes):
             with self._meta_lock:
                 self.crc32_failures += 1
             raise KVCacheCorruptionError(
-                f"Truncated frame payload for page_id={pid}: got {len(payload)}, expected {physical_bytes}"
+                f"Truncated frame payload for page_id={pid}: got {len(payload_mv)}, expected {physical_bytes}"
             )
 
-        calc_payload_crc = zlib.crc32(payload) & 0xFFFFFFFF
+        calc_payload_crc = zlib.crc32(payload_mv) & 0xFFFFFFFF
         if calc_payload_crc != (payload_crc32 & 0xFFFFFFFF):
             with self._meta_lock:
                 self.crc32_failures += 1
@@ -656,10 +1215,6 @@ class LbaKvVault:
                 f"Payload CRC32 mismatch for page_id={pid}: "
                 f"actual=0x{calc_payload_crc:08x}, expected=0x{payload_crc32:08x}"
             )
-
-        with self._meta_lock:
-            self.reads_total += 1
-            self.bytes_read += len(raw)
 
         return RawPageFrame(
             page_id=pid,
@@ -671,8 +1226,98 @@ class LbaKvVault:
             logical_bytes=int(logical_bytes),
             physical_bytes=int(physical_bytes),
             payload_crc32=int(payload_crc32),
-            payload=payload,
+            payload=bytes(payload_mv),
         )
+
+    def read_page(self, page_id: int) -> RawPageFrame:
+        """Read and verify header + payload CRC32 for ``page_id`` from ``context.nxkv``."""
+        pid = int(page_id)
+        with self.reader_guard():
+            with self._meta_lock:
+                rec = self._records.get(pid)
+                if rec is None:
+                    raise KeyError(f"Page {pid} not found in LbaKvVault")
+                rec_snap = rec.copy()
+                self._records.move_to_end(pid)
+                rec.last_access_ns = time.monotonic_ns()
+
+            total_len = FRAME_HDR.size + rec_snap.physical_bytes
+            raw = self._pread_exact(rec_snap.offset, total_len)
+
+        frame = self._unpack_and_verify_frame(pid, rec_snap, memoryview(raw))
+        with self._meta_lock:
+            self.reads_total += 1
+            self.bytes_read += len(raw)
+        return frame
+
+    def read_pages_batch(self, page_ids: Sequence[int]) -> list[RawPageFrame]:
+        """Coalesced batch read (1 lock acquisition, contiguous seek+read runs) with full CRC32 check."""
+        req_pids = [int(p) for p in page_ids]
+        if not req_pids:
+            return []
+
+        with self.reader_guard():
+            now_ns = time.monotonic_ns()
+            with self._meta_lock:
+                snaps: dict[int, PageRecord] = {}
+                for pid in req_pids:
+                    rec = self._records.get(pid)
+                    if rec is None:
+                        raise KeyError(f"Page {pid} not found in LbaKvVault")
+                    if pid not in snaps:
+                        snaps[pid] = rec.copy()
+                    self._records.move_to_end(pid)
+                    rec.last_access_ns = now_ns
+
+            # Group unique physical offsets & coalesce contiguous spans
+            off_to_size: dict[int, int] = {}
+            for rec in snaps.values():
+                fb = FRAME_HDR.size + rec.physical_bytes
+                prev = off_to_size.get(rec.offset, 0)
+                if fb > prev:
+                    off_to_size[rec.offset] = fb
+
+            sorted_spans = sorted(off_to_size.items(), key=lambda x: x[0])
+            runs: list[tuple[int, int]] = []
+            cur_off, cur_end = sorted_spans[0][0], sorted_spans[0][0] + sorted_spans[0][1]
+            for off, sz in sorted_spans[1:]:
+                span_end = off + sz
+                if off == cur_end and (span_end - cur_off) <= _MAX_COALESCE_BYTES:
+                    cur_end = span_end
+                else:
+                    runs.append((cur_off, cur_end - cur_off))
+                    cur_off, cur_end = off, span_end
+            runs.append((cur_off, cur_end - cur_off))
+
+            raw_by_off: dict[int, memoryview] = {}
+            total_bytes_io = 0
+            for run_off, run_len in runs:
+                buf = self._pread_exact(run_off, run_len)
+                total_bytes_io += len(buf)
+                mv = memoryview(buf)
+                # Map every requested offset that falls inside [run_off, run_off + run_len)
+                for off, sz in off_to_size.items():
+                    if run_off <= off and off + sz <= run_off + run_len:
+                        rel = off - run_off
+                        raw_by_off[off] = mv[rel : rel + sz]
+
+        # Verify frames (deduped offsets verified once per unique page_id)
+        verified_by_pid: dict[int, RawPageFrame] = {}
+        for pid, rec in snaps.items():
+            sub_mv = raw_by_off.get(rec.offset)
+            if sub_mv is None:
+                with self._meta_lock:
+                    self.crc32_failures += 1
+                raise KVCacheCorruptionError(
+                    f"Truncated coalesced slab read for page_id={pid} at offset={rec.offset}"
+                )
+            verified_by_pid[pid] = self._unpack_and_verify_frame(pid, rec, sub_mv)
+
+        with self._meta_lock:
+            self.reads_total += len(req_pids)
+            self.bytes_read += total_bytes_io
+
+        return [verified_by_pid[pid] for pid in req_pids]
 
     def verify_all_crc32(self, *, raise_on_error: bool = False) -> dict[str, Any]:
         """Verify header and payload CRC32 of every live page in the vault."""
@@ -697,20 +1342,252 @@ class LbaKvVault:
         }
 
     # ------------------------------------------------------------------
-    # Atomic WAL checkpointing, stats, and clean close
+    # Crash-safe atomic physical slab compaction (2-phase + NXCM2900)
+    # ------------------------------------------------------------------
+    def compact_vault(
+        self,
+        *,
+        min_dead_ratio: float = 0.0,
+        verify_crc: bool = True,
+        fsync: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """Atomically compact ``context.nxkv`` + ``index.nxki`` reclaiming unreferenced dead frames.
+
+        Preserves BLAKE2b-128 dedup sharing via ``old_to_new_off``, closes all live
+        handles & native ``NexusDiskSlabHandle`` safely on Windows, and uses a
+        2-phase ``compact.commit`` marker (``NXCM2900``) for crash-safe roll-forward.
+        """
+        if self.read_only:
+            raise PermissionError("LbaKvVault is opened read-only")
+        if self._closed:
+            raise RuntimeError("LbaKvVault is closed")
+
+        t0 = time.perf_counter()
+        do_fsync = self.sync_on_checkpoint if fsync is None else bool(fsync)
+        min_ratio = max(0.0, float(min_dead_ratio))
+
+        with self._write_lock:
+            # Acquire exclusive reader-writer compaction barrier
+            with self._meta_lock:
+                while self._compacting:
+                    self._rw_cond.wait()
+                if self._closed:
+                    raise RuntimeError("LbaKvVault is closed")
+                self._compacting = True
+                while self._active_readers > 0:
+                    self._rw_cond.wait()
+
+                live_snapshot = sorted(
+                    (r.copy() for r in self._records.values()),
+                    key=lambda r: (r.layer_idx, r.page_id),
+                )
+                unique_live_bytes = self._live_bytes
+                old_slab_bytes = int(self.slab_path.stat().st_size) if self.slab_path.exists() else 0
+                dead_ratio = (
+                    0.0
+                    if old_slab_bytes <= 0
+                    else max(0.0, float(old_slab_bytes - unique_live_bytes) / float(old_slab_bytes))
+                )
+                if old_slab_bytes == 0 or dead_ratio < min_ratio:
+                    self._compacting = False
+                    self._rw_cond.notify_all()
+                    return {
+                        "reclaimed_bytes": 0,
+                        "old_slab_bytes": old_slab_bytes,
+                        "new_slab_bytes": old_slab_bytes,
+                        "live_pages": len(live_snapshot),
+                        "dedup_frames": len(self._phys_refcount),
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+                        "skipped": True,
+                    }
+
+            slab_tmp = self.vault_dir / f"{SLAB_FILENAME}.compact.tmp"
+            wal_tmp = self.vault_dir / f"{WAL_FILENAME}.compact.tmp"
+            commit_written = False
+            reopen_ok = False
+            try:
+                # Flush live streams before closing for Windows WinError 32 safety
+                if self._write_fp is not None and not self._write_fp.closed:
+                    self._write_fp.flush()
+                    if do_fsync:
+                        os.fsync(self._write_fp.fileno())
+                if self._wal_fp is not None and not self._wal_fp.closed:
+                    self._wal_fp.flush()
+                self._close_io_handles()
+
+                # Phase 1: write compacted slab & WAL temp files verbatim
+                old_to_new_off: dict[int, int] = {}
+                new_records: list[PageRecord] = []
+                new_off = 0
+                with open(self.slab_path, "rb") as src_fp, open(slab_tmp, "wb") as dst_fp:
+                    for rec in live_snapshot:
+                        mapped_off = old_to_new_off.get(rec.offset)
+                        if mapped_off is None:
+                            src_fp.seek(rec.offset)
+                            frame_len = FRAME_HDR.size + rec.physical_bytes
+                            raw_frame = src_fp.read(frame_len)
+                            if len(raw_frame) != frame_len:
+                                raise KVCacheCorruptionError(
+                                    f"Compact read truncated for page_id={rec.page_id} at offset={rec.offset}"
+                                )
+                            prefix = raw_frame[: FRAME_HDR_PREFIX.size]
+                            (
+                                magic,
+                                mode_id,
+                                codec_id,
+                                num_tokens,
+                                num_kv_heads,
+                                head_dim,
+                                _logical_bytes,
+                                physical_bytes,
+                                hdr_page_id,
+                                hdr_crc32,
+                                payload_crc32,
+                            ) = FRAME_HDR.unpack_from(raw_frame, 0)
+                            if magic != FRAME_MAGIC:
+                                raise KVCacheCorruptionError(
+                                    f"Compact bad magic {magic!r} for page_id={rec.page_id}"
+                                )
+                            if _compute_header_crc(prefix, payload_crc32) != (hdr_crc32 & 0xFFFFFFFF):
+                                raise KVCacheCorruptionError(
+                                    f"Compact header CRC32 mismatch for page_id={rec.page_id}"
+                                )
+                            if (
+                                int(hdr_page_id) == 0
+                                or int(physical_bytes) != rec.physical_bytes
+                                or int(mode_id) != rec.mode_id
+                                or int(codec_id) != rec.codec_id
+                                or int(num_tokens) != rec.num_tokens
+                                or int(num_kv_heads) != rec.num_kv_heads
+                                or int(head_dim) != rec.head_dim
+                                or (int(payload_crc32) & 0xFFFFFFFF) != (rec.payload_crc32 & 0xFFFFFFFF)
+                            ):
+                                raise KVCacheCorruptionError(
+                                    f"Compact frame identity mismatch for page_id={rec.page_id}"
+                                )
+                            if verify_crc:
+                                payload_mv = memoryview(raw_frame)[FRAME_HDR.size :]
+                                actual_crc = zlib.crc32(payload_mv) & 0xFFFFFFFF
+                                if actual_crc != (int(payload_crc32) & 0xFFFFFFFF):
+                                    raise KVCacheCorruptionError(
+                                        f"Compact payload CRC32 mismatch for page_id={rec.page_id}"
+                                    )
+                            dst_fp.write(raw_frame)
+                            mapped_off = new_off
+                            old_to_new_off[rec.offset] = mapped_off
+                            new_off += frame_len
+
+                        updated = rec.copy()
+                        updated.offset = mapped_off
+                        new_records.append(updated)
+                    dst_fp.flush()
+                    if do_fsync:
+                        os.fsync(dst_fp.fileno())
+
+                wal_chunks = [WAL_HDR.pack(WAL_MAGIC, 1, 0)]
+                for nrec in new_records:
+                    wal_chunks.append(nrec.pack_wal_record())
+                wal_bytes = b"".join(wal_chunks)
+                wal_crc = zlib.crc32(wal_bytes) & 0xFFFFFFFF
+                with open(wal_tmp, "wb") as w_dst:
+                    w_dst.write(wal_bytes)
+                    w_dst.flush()
+                    if do_fsync:
+                        os.fsync(w_dst.fileno())
+
+                # Phase 2: write & fsync commit marker, atomically replace both files
+                with open(self.compact_commit_path, "wb") as cfp:
+                    cfp.write(
+                        COMPACT_COMMIT_STRUCT.pack(
+                            COMPACT_COMMIT_MAGIC, new_off, len(wal_bytes), wal_crc
+                        )
+                    )
+                    cfp.flush()
+                    os.fsync(cfp.fileno())
+                commit_written = True
+
+                os.replace(slab_tmp, self.slab_path)
+                os.replace(wal_tmp, self.wal_path)
+                _fsync_dir(self.vault_dir)
+                self.compact_commit_path.unlink(missing_ok=True)
+                commit_written = False
+
+                # Remap in-memory metadata & dedup tables atomically
+                with self._meta_lock:
+                    new_od: OrderedDict[int, PageRecord] = OrderedDict()
+                    new_refcount: dict[int, int] = {}
+                    new_frame_bytes: dict[int, int] = {}
+                    new_off_to_hash: dict[int, bytes] = {}
+                    new_hash_to_phys: dict[bytes, tuple[int, int]] = {}
+                    old_off_to_hash = self._off_to_hash
+                    new_live_unique = 0
+                    new_logical_sum = 0
+                    for nrec in new_records:
+                        new_od[nrec.page_id] = nrec
+                        new_logical_sum += nrec.frame_bytes
+                        prev_c = new_refcount.get(nrec.offset, 0)
+                        new_refcount[nrec.offset] = prev_c + 1
+                        if prev_c == 0:
+                            new_frame_bytes[nrec.offset] = nrec.frame_bytes
+                            new_live_unique += nrec.frame_bytes
+                    for old_o, ch in old_off_to_hash.items():
+                        new_o = old_to_new_off.get(old_o)
+                        if new_o is not None:
+                            new_off_to_hash[new_o] = ch
+                            new_hash_to_phys[ch] = (
+                                new_o,
+                                new_frame_bytes[new_o] - FRAME_HDR.size,
+                            )
+                    self._records = new_od
+                    self._phys_refcount = new_refcount
+                    self._phys_frame_bytes = new_frame_bytes
+                    self._off_to_hash = new_off_to_hash
+                    self._hash_to_phys = new_hash_to_phys
+                    self._live_bytes = new_live_unique
+                    self._logical_frame_sum = new_logical_sum
+                    self._write_offset = new_off
+                    self._flushed_offset = new_off
+                    self._uncheckpointed = 0
+                    self._slab_epoch += 1
+                    self.checkpoints += 1
+                    self.compactions += 1
+                    reopen_ok = True
+
+                return {
+                    "reclaimed_bytes": max(0, old_slab_bytes - new_off),
+                    "old_slab_bytes": old_slab_bytes,
+                    "new_slab_bytes": new_off,
+                    "live_pages": len(new_records),
+                    "dedup_frames": len(old_to_new_off),
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+                    "skipped": False,
+                }
+            finally:
+                if not commit_written and not reopen_ok:
+                    for tp in (slab_tmp, wal_tmp):
+                        try:
+                            tp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                if not self._closed:
+                    self._open_io_handles()
+                with self._meta_lock:
+                    self._compacting = False
+                    self._rw_cond.notify_all()
+
+    # ------------------------------------------------------------------
+    # Atomic WAL checkpointing (C5-safe), stats, and clean close
     # ------------------------------------------------------------------
     def _checkpoint_locked(self) -> None:
         if self.read_only or self._closed:
             return
-        tmp_path = self.wal_path.with_suffix(".nxki.tmp")
-        # Close live WAL handle before atomic replace on Windows (avoids WinError 32!)
-        if self._wal_fp is not None and not self._wal_fp.closed:
-            try:
-                self._wal_fp.flush()
-            finally:
-                self._wal_fp.close()
-        self._wal_fp = None
+        # C5: flush & fsync slab writes BEFORE replacing index.nxki
+        if self._write_fp is not None and not self._write_fp.closed:
+            self._write_fp.flush()
+            if self.sync_on_checkpoint:
+                os.fsync(self._write_fp.fileno())
 
+        tmp_path = self.wal_path.with_suffix(".nxki.tmp")
         chunks = [WAL_HDR.pack(WAL_MAGIC, 1, 0)]
         for rec in self._records.values():
             chunks.append(rec.pack_wal_record())
@@ -719,21 +1596,47 @@ class LbaKvVault:
             tfp.flush()
             if self.sync_on_checkpoint:
                 os.fsync(tfp.fileno())
-        os.replace(tmp_path, self.wal_path)
-        self._wal_fp = open(self.wal_path, "r+b")
-        self._wal_fp.seek(0, os.SEEK_END)
-        self._uncheckpointed = 0
-        self.checkpoints += 1
+
+        # Close live WAL handle before atomic replace on Windows (avoids WinError 32!)
+        if self._wal_fp is not None and not self._wal_fp.closed:
+            try:
+                self._wal_fp.flush()
+            finally:
+                self._wal_fp.close()
+        self._wal_fp = None
+
+        replaced = False
+        try:
+            os.replace(tmp_path, self.wal_path)
+            _fsync_dir(self.vault_dir)
+            replaced = True
+        finally:
+            # C5: NEVER strand self._wal_fp = None even if os.replace raises OSError
+            try:
+                if self.wal_path.exists():
+                    self._wal_fp = open(self.wal_path, "r+b")
+                    self._wal_fp.seek(0, os.SEEK_END)
+                else:
+                    self._wal_fp = open(self.wal_path, "wb+")
+                    self._wal_fp.write(WAL_HDR.pack(WAL_MAGIC, 1, 0))
+                    self._wal_fp.flush()
+            except Exception:
+                self._wal_fp = None
+            if not replaced:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        if replaced:
+            self._uncheckpointed = 0
+            self.checkpoints += 1
 
     def flush(self) -> None:
         """Flush slab writes and atomically checkpoint ``index.nxki``."""
         if self.read_only or self._closed:
             return
         with self._write_lock:
-            if self._write_fp is not None and not self._write_fp.closed:
-                self._write_fp.flush()
-                if self.sync_on_checkpoint:
-                    os.fsync(self._write_fp.fileno())
             with self._meta_lock:
                 self._checkpoint_locked()
 
@@ -760,23 +1663,34 @@ class LbaKvVault:
                     pinned += 1
                 logical_total += rec.logical_bytes
                 physical_total += rec.physical_bytes
+            dead_bytes = max(0, slab_bytes - self._live_bytes)
+            dead_ratio = float(dead_bytes) / float(slab_bytes) if slab_bytes > 0 else 0.0
             return {
                 "vault_dir": str(self.vault_dir),
                 "live_pages": len(self._records),
+                "unique_frames": len(self._phys_refcount),
                 "pinned_pages": pinned,
                 "live_bytes": self._live_bytes,
+                "dead_bytes": dead_bytes,
+                "dead_ratio": round(dead_ratio, 4),
                 "logical_bytes": logical_total,
                 "physical_bytes": physical_total,
                 "slab_bytes": slab_bytes,
                 "wal_bytes": wal_bytes,
                 "l3_quota_bytes": self.l3_quota_bytes,
-                "compression_ratio": round(float(logical_total) / float(max(1, physical_total)), 4),
+                "compression_ratio": round(
+                    float(logical_total) / float(max(1, physical_total)), 4
+                ),
                 "reads_total": self.reads_total,
                 "bytes_read": self.bytes_read,
                 "writes_total": self.writes_total,
                 "bytes_written": self.bytes_written,
+                "dedup_hits": self.dedup_hits,
+                "dedup_bytes_saved": self.dedup_bytes_saved,
                 "evictions": self.evictions,
                 "checkpoints": self.checkpoints,
+                "compactions": self.compactions,
+                "slab_epoch": self._slab_epoch,
                 "crc32_checks": self.crc32_checks,
                 "crc32_failures": self.crc32_failures,
                 "torn_tail_truncated_bytes": self._torn_tail_truncated_bytes,
@@ -793,32 +1707,7 @@ class LbaKvVault:
         finally:
             self._closed = True
             with self._write_lock:
-                if self._wal_fp is not None and not self._wal_fp.closed:
-                    try:
-                        self._wal_fp.close()
-                    except Exception:
-                        pass
-                self._wal_fp = None
-                if self._write_fp is not None and not self._write_fp.closed:
-                    try:
-                        self._write_fp.close()
-                    except Exception:
-                        pass
-                self._write_fp = None
-            with self._handle_lock:
-                for fp in self._reader_handles:
-                    try:
-                        if not fp.closed:
-                            fp.close()
-                    except Exception:
-                        pass
-                self._reader_handles.clear()
-            if self._read_fd is not None:
-                try:
-                    os.close(self._read_fd)
-                except OSError:
-                    pass
-                self._read_fd = None
+                self._close_io_handles()
 
     def __enter__(self) -> LbaKvVault:
         return self
@@ -829,6 +1718,9 @@ class LbaKvVault:
 
 __all__ = [
     "BLOCK_DESC_STRUCT",
+    "COMPACT_COMMIT_FILENAME",
+    "COMPACT_COMMIT_MAGIC",
+    "COMPACT_COMMIT_STRUCT",
     "FRAME_HDR",
     "FRAME_MAGIC",
     "LbaKvVault",
