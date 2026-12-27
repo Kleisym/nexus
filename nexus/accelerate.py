@@ -1,7 +1,8 @@
-"""Flagship one-line universal acceleration API for NEXUS v25.0 OMNI-CORE.
+"""Flagship one-line universal acceleration API for NEXUS v28.0 OMNI-SINGULARITY.
 
 Performs pure structural modality auto-detection (no model names!) across:
   - ONNX Runtime sessions / `.onnx` paths -> `NexusOnnxAccelerator`
+  - `.gguf` / `.safetensors` checkpoint paths -> runnable `NexusEngine`
   - DiT / Video-DiT / UNet modules -> `nexus.diffusion.NexusDiffusionAccelerator`
   - Vision / VLM / ViT modules -> `nexus.vision.NexusVisionAccelerator`
   - Audio modules -> `nexus.audio.NexusAudioAccelerator`
@@ -20,6 +21,7 @@ from typing import Any, Optional
 
 import numpy as np
 
+from .engine import GenerationResult, NexusEngine
 from .kv_turbo import NexusKvTurbo
 from .mobile_sparse import DeviceProfile, MobileSparseEngine
 from .native_ffi import cloud_available, isa_name, native_available
@@ -55,20 +57,16 @@ class NexusOnnxAccelerator:
             self.session = model_or_session
             self.runtime_active = True
         else:
-            try:
-                import onnxruntime as ort  # type: ignore[import-not-found]
+            import onnxruntime as ort  # type: ignore[import-not-found]
 
-                so = ort.SessionOptions()
-                so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                nt = int(threads) if int(threads) > 0 else max(1, os.cpu_count() or 1)
-                so.intra_op_num_threads = nt
-                so.inter_op_num_threads = max(1, nt // 2)
-                provs = providers or ort.get_available_providers()
-                self.session = ort.InferenceSession(str(model_or_session), sess_options=so, providers=provs)
-                self.runtime_active = True
-            except Exception:
-                self.session = None
-                self.runtime_active = False
+            so = ort.SessionOptions()
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            nt = int(threads) if int(threads) > 0 else max(1, os.cpu_count() or 1)
+            so.intra_op_num_threads = nt
+            so.inter_op_num_threads = max(1, nt // 2)
+            provs = providers or ort.get_available_providers()
+            self.session = ort.InferenceSession(str(model_or_session), sess_options=so, providers=provs)
+            self.runtime_active = True
 
     def _hash_feed(self, feed_dict: dict[str, Any]) -> str:
         h = hashlib.blake2b(digest_size=16)
@@ -109,21 +107,6 @@ class NexusOnnxAccelerator:
             "cache_hits": self.cache_hits,
             "cache_misses": self.cache_misses,
         }
-
-
-class _ModalityFallbackAccelerator:
-    """Thin structural wrapper when optional modality submodule is not installed."""
-
-    def __init__(self, model: Any, modality: str, **kwargs: Any) -> None:
-        self.model = model
-        self.modality = modality
-        self.options = dict(kwargs)
-
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        return self.model(*args, **kwargs)
-
-    def report(self) -> dict[str, Any]:
-        return {"modality": self.modality, "fallback": True, "options": self.options}
 
 
 def _is_onnx_target(model: Any) -> bool:
@@ -170,7 +153,6 @@ def _detect_modality(model: Any, mode: str) -> str:
         if isinstance(mod, nn.Conv1d):
             has_conv1d = True
 
-    # Diffusion (DiT / Video-DiT / UNet) structural cues
     if ("down_blocks" in names and "up_blocks" in names) or "unet" in names:
         return "diffusion"
     if has_blocks and has_adaln_or_time:
@@ -185,13 +167,11 @@ def _detect_modality(model: Any, mode: str) -> str:
     except (TypeError, ValueError):
         pass
 
-    # Vision / VLM / ViT structural cues
     if any(k in names for k in ("patch_embed", "vision_tower", "visual", "vision_encoder", "patch_embedding")):
         return "vision"
     if has_conv2d and has_blocks:
         return "vision"
 
-    # Audio structural cues
     if any(k in names for k in ("mel", "mel_proj", "audio_encoder", "decoder_cross_attn", "spectrogram")):
         return "audio"
     if has_conv1d and "patch_embed" not in names and not has_conv2d:
@@ -200,29 +180,46 @@ def _detect_modality(model: Any, mode: str) -> str:
     return "llm"
 
 
-def _load_optional_modality(modality: str, model: Any, kwargs: dict[str, Any]) -> Any:
+def _attach_modality_accelerator(modality: str, model: Any, kwargs: dict[str, Any]) -> Any:
+    """Import and attach the modality accelerator, surfacing real import/init errors."""
     if modality == "diffusion":
-        try:
-            from .diffusion import NexusDiffusionAccelerator  # type: ignore[import-not-found]
+        from .diffusion import NexusDiffusionAccelerator
 
-            return NexusDiffusionAccelerator(model, **kwargs)
-        except Exception:
-            return _ModalityFallbackAccelerator(model, "diffusion", **kwargs)
+        accel = NexusDiffusionAccelerator(model, **kwargs)
+        if nn is not None and isinstance(model, nn.Module):
+            for attr in ("blocks", "transformer_blocks", "layers"):
+                seq = getattr(model, attr, None)
+                if isinstance(seq, nn.ModuleList) and len(seq) > 0:
+                    setattr(model, attr, accel.wrap_blocks(seq))
+                    break
+        return accel
+
     if modality == "vision":
-        try:
-            from .vision import NexusVisionAccelerator  # type: ignore[import-not-found]
+        from .vision import NexusVisionAccelerator
 
-            return NexusVisionAccelerator(model, **kwargs)
-        except Exception:
-            return _ModalityFallbackAccelerator(model, "vision", **kwargs)
+        accel = NexusVisionAccelerator(model, **kwargs)
+        if nn is not None and isinstance(model, nn.Module):
+            accel.wrap_vit(model)
+        return accel
+
     if modality == "audio":
-        try:
-            from .audio import NexusAudioAccelerator  # type: ignore[import-not-found]
+        from .audio import NexusAudioAccelerator
 
-            return NexusAudioAccelerator(model, **kwargs)
-        except Exception:
-            return _ModalityFallbackAccelerator(model, "audio", **kwargs)
+        return NexusAudioAccelerator(model, **kwargs)
+
     return None
+
+
+def _try_lazy_runtime(tiers: str, quality_budget: Any) -> Any:
+    """Lazily resolve `NexusRuntime` from `nexus.nexter` when available."""
+    if str(tiers or "").strip().lower() in ("", "none", "local"):
+        return None
+    try:
+        from .nexter import NexusRuntime  # type: ignore[import-not-found]
+
+        return NexusRuntime(tiers=tiers, quality_budget=quality_budget)
+    except Exception:
+        return None
 
 
 @dataclass
@@ -240,9 +237,19 @@ class AcceleratedModel:
     kv_cache: Optional[NexusKvTurbo] = None
     sparse_engine: Optional[MobileSparseEngine] = None
     accelerator: Any = None
+    engine: Optional[NexusEngine] = None
+    runtime: Any = None
+    quality_budget: Any = None
     adapter_stats: dict[str, Any] = field(default_factory=dict)
     active_features: list[str] = field(default_factory=list)
     file_info: Optional[dict[str, Any]] = None
+
+    def generate(self, prompt_or_ids: Any, **kwargs: Any) -> GenerationResult:
+        if self.engine is not None:
+            return self.engine.generate(prompt_or_ids, **kwargs)
+        if hasattr(self.model, "generate"):
+            return self.model.generate(prompt_or_ids, **kwargs)
+        raise TypeError(f"Accelerated {self.modality!r} target does not expose generate()")
 
     def report(self) -> dict[str, Any]:
         orig = int(self.adapter_stats.get("original_bytes", 0))
@@ -264,23 +271,39 @@ class AcceleratedModel:
             "tiers": self.tiers,
             "kv_mode": self.kv_mode,
             "sparse_tau": float(self.sparse_tau),
+            "quality_budget_enabled": self.quality_budget is not None,
+            "runtime_attached": self.runtime is not None,
             "device_profile": self.device_profile.to_dict(),
             "native_available": bool(native_available),
             "cloud_available": bool(cloud_available),
             "native_isa": isa_name(),
         }
-        if self.accelerator is not None and hasattr(self.accelerator, "report"):
-            try:
+        if self.accelerator is not None:
+            if hasattr(self.accelerator, "report") and callable(self.accelerator.report):
                 out["accelerator_report"] = self.accelerator.report()
-            except Exception:
-                pass
+            elif hasattr(self.accelerator, "stats") and callable(self.accelerator.stats):
+                out["accelerator_report"] = self.accelerator.stats()
+        if self.engine is not None:
+            out["engine"] = self.engine.stats()
         if self.file_info is not None:
             out["file_info"] = self.file_info
         return out
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        if self.accelerator is not None and callable(self.accelerator):
-            return self.accelerator(*args, **kwargs)
+        if self.accelerator is not None:
+            if callable(self.accelerator):
+                return self.accelerator(*args, **kwargs)
+            if self.modality == "audio" and hasattr(self.accelerator, "process_chunk"):
+                return self.accelerator.process_chunk(*args, **kwargs)
+            if self.modality == "diffusion" and hasattr(self.accelerator, "step"):
+                if "step_idx" in kwargs or (len(args) >= 2 and isinstance(args[0], int)):
+                    return self.accelerator.step(*args, **kwargs)
+                if getattr(self.accelerator, "model", None) is not None:
+                    return self.accelerator.model(*args, **kwargs)
+            if self.modality == "vision" and getattr(self.accelerator, "model", None) is not None:
+                return self.accelerator.model(*args, **kwargs)
+        if self.engine is not None:
+            return self.engine.generate(*args, **kwargs)
         return self.model(*args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
@@ -296,6 +319,7 @@ def accelerate(
     sparse_tau: float = 0.0,
     kv_mode: str = "fwht_q4",
     device_profile: str | DeviceProfile = "auto",
+    quality_budget: Any = None,
     **kwargs: Any,
 ) -> AcceleratedModel:
     """Wrap any PyTorch model, ONNX session, or checkpoint path in one line."""
@@ -307,6 +331,7 @@ def accelerate(
     kv_cache: Optional[NexusKvTurbo] = None
     sparse_engine: Optional[MobileSparseEngine] = None
     accelerator: Any = None
+    engine: Optional[NexusEngine] = None
     file_info: Optional[dict[str, Any]] = None
 
     min_params = int(kwargs.pop("min_params", 1024))
@@ -314,6 +339,7 @@ def accelerate(
     kv_heads = int(kwargs.pop("num_kv_heads", 1))
     head_dim = int(kwargs.pop("head_dim", 64))
     page_size = int(kwargs.pop("page_size", 64))
+    runtime = _try_lazy_runtime(tiers, quality_budget)
 
     if modality == "onnx":
         accelerator = NexusOnnxAccelerator(
@@ -325,13 +351,28 @@ def accelerate(
         if isinstance(model, (str, os.PathLike)) and Path(model).is_file():
             file_info = inspect_model_file(model)
     elif modality == "file":
-        file_info = inspect_model_file(model)
+        p = Path(model)
+        file_info = inspect_model_file(p)
+        ext = p.suffix.lower()
+        if ext in (".gguf", ".safetensors"):
+            engine = NexusEngine.from_path(
+                p,
+                precision=precision,
+                sparse_tau=float(sparse_tau),
+                kv_mode=kv_mode,
+                page_size=page_size,
+                device_profile=profile,
+            )
+            model = engine
+            features.extend(["nexus_engine_e2e", "lazy_file_load"])
+        else:
+            features.append("lazy_file_inspect")
         spec_engine = NexusSpecEngine()
         kv_cache = NexusKvTurbo(num_kv_heads=kv_heads, head_dim=head_dim, page_size=page_size, mode=kv_mode)
-        features.extend(["lazy_file_inspect", "spec_engine_kl0", f"kv_{kv_mode}"])
-        if profile.name.startswith("smartphone") or sparse_tau > 0.0:
+        features.extend(["spec_engine_kl0", f"kv_{kv_mode}"])
+        if profile.name.startswith("smartphone") or float(sparse_tau) > 0.0:
             sparse_engine = MobileSparseEngine(profile=profile)
-            features.append("mobile_sparse")
+            features.append("mobile_sparse_v2")
     elif modality in ("diffusion", "vision", "audio"):
         if nn is not None and isinstance(model, nn.Module):
             model, adapter_stats = NexusModelAdapter.wrap_with_report(
@@ -339,19 +380,20 @@ def accelerate(
                 precision=precision,
                 min_params=min_params,
                 cloud_handle=cloud_handle,
+                quality_budget=quality_budget,
             )
             if adapter_stats.get("replaced_layers", 0) > 0:
                 features.append(f"linear_adapter_{precision}")
-        accelerator = _load_optional_modality(modality, model, kwargs)
+        accelerator = _attach_modality_accelerator(modality, model, kwargs)
         features.append(f"{modality}_accelerator")
     else:
-        # Default LLM / Transformer / generic nn.Module
         if nn is not None and isinstance(model, nn.Module):
             model, adapter_stats = NexusModelAdapter.wrap_with_report(
                 model,
                 precision=precision,
                 min_params=min_params,
                 cloud_handle=cloud_handle,
+                quality_budget=quality_budget,
             )
             if adapter_stats.get("replaced_layers", 0) > 0:
                 features.append(f"linear_adapter_{precision}")
@@ -360,8 +402,12 @@ def accelerate(
         features.extend(["spec_engine_kl0", f"kv_{kv_mode}"])
         if profile.name.startswith("smartphone") or "smartphone" in str(device_profile).lower() or float(sparse_tau) > 0.0:
             sparse_engine = MobileSparseEngine(profile=profile)
-            features.append("mobile_sparse")
+            features.append("mobile_sparse_v2")
 
+    if quality_budget is not None:
+        features.append("entropy_quality_budget")
+    if runtime is not None:
+        features.append("nexter_runtime")
     if native_available:
         features.append(f"native_{isa_name()}")
     if cloud_available:
@@ -379,6 +425,9 @@ def accelerate(
         kv_cache=kv_cache,
         sparse_engine=sparse_engine,
         accelerator=accelerator,
+        engine=engine,
+        runtime=runtime,
+        quality_budget=quality_budget,
         adapter_stats=adapter_stats,
         active_features=features,
         file_info=file_info,

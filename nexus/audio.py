@@ -1,24 +1,22 @@
-"""NEXUS v25.0 Omni-Core — Streaming Speech & Audio Accelerator.
+"""NEXUS v28.0 OMNI-SINGULARITY — Streaming Speech & Audio Accelerator.
 
 Zero-overhead streaming primitives for ASR, TTS, audio codecs, and multi-codebook
-audio language models (2.0x–3.5x typical streaming speedup):
+audio language models:
 
-  - StreamingConv1dWrapper : Causal/buffered chunked `nn.Conv1d` processor keeping
-    a minimal `(kernel_size - 1) * dilation` ring buffer so every incoming chunk
-    matches full-sequence `Conv1d` output (`max_abs_err < 1e-4`) without
-    recomputing prior audio history.
-  - StaticEncoderKVCache  : Computes and caches cross-attention `(K, V)` projections
-    of encoder hidden states once per utterance instead of on every decoder step.
-  - MultiCodebookStepper  : Batches parallel multi-codebook audio LM token steps
-    (e.g. delayed/parallel RVQ codebooks) cleanly in one fused pass.
-  - NexusAudioAccelerator : Automatically wraps detected `nn.Conv1d` layers in a
-    model, manages encoder KV caches, and tracks streaming telemetry.
+  - StreamingConv1dWrapper : Exact phase-aligned causal streaming `nn.Conv1d`
+    supporting arbitrary `stride >= 1`, `dilation >= 1`, `groups`, and chunk sizes
+    (`max_abs_err < 1e-4` vs full-sequence causal `Conv1d`).
+  - StaticEncoderKVCache   : Caches cross-attention `(K, V)` projections of encoder
+    hidden states once per utterance instead of on every decoder step.
+  - MultiCodebookStepper   : Batches parallel multi-codebook audio LM token steps.
+  - NexusAudioAccelerator  : Callable facade auto-wrapping `nn.Conv1d` layers
+    (any stride >= 1) and hooking `encoder_attn` / `cross_attn` KV caches.
 """
 
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
@@ -26,16 +24,14 @@ import torch.nn.functional as F
 
 
 # ---------------------------------------------------------------------------
-# 1. Exact Buffered Streaming Conv1d Wrapper
+# 1. Exact Phase-Aligned Streaming Conv1d Wrapper (Arbitrary stride >= 1)
 # ---------------------------------------------------------------------------
 class StreamingConv1dWrapper(nn.Module):
-    """Exact overlap-buffered streaming wrapper around any `nn.Conv1d` (stride=1).
+    """Exact phase-aligned streaming wrapper around any `nn.Conv1d` (`stride >= 1`).
 
-    Maintains a `(kernel_size - 1) * dilation` left-context buffer so chunked
-    streaming inference produces outputs matching full-sequence causal `Conv1d`
-    (with left-padding `(K-1)*D`) to floating-point precision (`max_abs_err < 1e-4`).
-
-    Supports arbitrary batch sizes, dilation, groups, and bias.
+    Maintains an input remainder buffer (plus `_skip_samples` when `stride > eff_k`)
+    so chunked inference across arbitrary chunk sizes matches full-sequence causal
+    `Conv1d` (with left-padding `(K-1)*D`) to floating-point precision (`< 1e-4`).
     """
 
     def __init__(self, conv: nn.Conv1d, *, chunk_size: int = 256, causal: bool = True) -> None:
@@ -52,13 +48,16 @@ class StreamingConv1dWrapper(nn.Module):
         self.in_channels = int(conv.in_channels)
         self.out_channels = int(conv.out_channels)
         self.ctx_len = (self.kernel_size - 1) * self.dilation
+        self.eff_k = self.ctx_len + 1
         self._buffer: torch.Tensor | None = None
+        self._skip_samples: int = 0
         self.chunks_processed: int = 0
         self.samples_processed: int = 0
         self.buffer_reuses: int = 0
 
     def reset_state(self) -> None:
         self._buffer = None
+        self._skip_samples = 0
         self.chunks_processed = 0
         self.samples_processed = 0
         self.buffer_reuses = 0
@@ -75,7 +74,7 @@ class StreamingConv1dWrapper(nn.Module):
         )
 
     def forward_chunk(self, chunk: torch.Tensor) -> torch.Tensor:
-        """Process a single incoming `[B, C_in, L]` audio chunk incrementally."""
+        """Process one incoming `[B, C_in, L]` audio chunk with exact stride phase alignment."""
         if chunk.ndim != 3:
             raise ValueError(f"Expected 3D [B, C, L] chunk, got {tuple(chunk.shape)}")
         b, c, length = chunk.shape
@@ -84,27 +83,46 @@ class StreamingConv1dWrapper(nn.Module):
         if length == 0:
             return chunk.new_zeros((b, self.out_channels, 0))
 
-        if self.ctx_len == 0:
-            out = self._run_raw_conv(chunk)
-        else:
-            if (
-                self._buffer is None
-                or self._buffer.shape[0] != b
-                or self._buffer.device != chunk.device
-                or self._buffer.dtype != chunk.dtype
-            ):
-                self._buffer = torch.zeros(
-                    (b, c, self.ctx_len), device=chunk.device, dtype=chunk.dtype
-                )
-            else:
-                self.buffer_reuses += 1
-            x_cat = torch.cat([self._buffer, chunk], dim=-1)
-            out = self._run_raw_conv(x_cat)
-            # Keep exact trailing ctx_len samples as ring buffer for next chunk
-            self._buffer = x_cat[:, :, -self.ctx_len :].detach().clone()
-
         self.chunks_processed += 1
         self.samples_processed += int(length)
+
+        work = chunk
+        if self._skip_samples > 0:
+            if length <= self._skip_samples:
+                self._skip_samples -= length
+                return chunk.new_zeros((b, self.out_channels, 0))
+            work = chunk[:, :, self._skip_samples :]
+            self._skip_samples = 0
+
+        if (
+            self._buffer is None
+            or self._buffer.shape[0] != b
+            or self._buffer.device != chunk.device
+            or self._buffer.dtype != chunk.dtype
+        ):
+            self._buffer = (
+                torch.zeros((b, c, self.ctx_len), device=chunk.device, dtype=chunk.dtype)
+                if self.ctx_len > 0
+                else chunk.new_zeros((b, c, 0))
+            )
+        else:
+            self.buffer_reuses += 1
+
+        x_cat = torch.cat([self._buffer, work], dim=-1) if self._buffer.shape[-1] > 0 else work
+        total_len = int(x_cat.shape[-1])
+        if total_len < self.eff_k:
+            self._buffer = x_cat.detach().clone()
+            return chunk.new_zeros((b, self.out_channels, 0))
+
+        out = self._run_raw_conv(x_cat)
+        n_out = int(out.shape[-1])
+        next_start = n_out * self.stride
+        if next_start <= total_len:
+            self._buffer = x_cat[:, :, next_start:].detach().clone()
+            self._skip_samples = 0
+        else:
+            self._buffer = chunk.new_zeros((b, c, 0))
+            self._skip_samples = next_start - total_len
         return out
 
     def forward_full_causal_ref(self, x: torch.Tensor) -> torch.Tensor:
@@ -117,17 +135,19 @@ class StreamingConv1dWrapper(nn.Module):
         return self.forward_chunk(x)
 
     def stream_sequence(self, x: torch.Tensor, chunk_size: int | None = None) -> torch.Tensor:
-        """Convenience helper: stream a full `[B, C, T]` sequence in chunks."""
+        """Stream a full `[B, C, T]` sequence in chunks of arbitrary size."""
         self.reset_state()
         cs = self.chunk_size if chunk_size is None else max(1, int(chunk_size))
         outs = [self.forward_chunk(x[:, :, i : i + cs]) for i in range(0, x.shape[-1], cs)]
-        return torch.cat(outs, dim=-1) if outs else x.new_zeros((x.shape[0], self.out_channels, 0))
+        non_empty = [o for o in outs if o.shape[-1] > 0]
+        return torch.cat(non_empty, dim=-1) if non_empty else x.new_zeros((x.shape[0], self.out_channels, 0))
 
     def stats(self) -> dict[str, Any]:
         return {
             "in_channels": self.in_channels,
             "out_channels": self.out_channels,
             "kernel_size": self.kernel_size,
+            "stride": self.stride,
             "dilation": self.dilation,
             "ctx_len": self.ctx_len,
             "chunks_processed": self.chunks_processed,
@@ -140,20 +160,18 @@ class StreamingConv1dWrapper(nn.Module):
 # 2. Static Cross-Attention Encoder KV Cache
 # ---------------------------------------------------------------------------
 class StaticEncoderKVCache:
-    """Caches cross-attention `(K, V)` projections of encoder outputs once per utterance.
-
-    Eliminates repeated `W_k @ enc_out` and `W_v @ enc_out` matmuls at every
-    autoregressive decoder step.
-    """
+    """Caches cross-attention `(K, V)` projections of encoder outputs once per utterance."""
 
     def __init__(self) -> None:
         self._cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._single_cache: dict[str, tuple[tuple[Any, ...], torch.Tensor]] = {}
         self.hits: int = 0
         self.misses: int = 0
         self.bytes_cached: int = 0
 
     def clear(self) -> None:
         self._cache.clear()
+        self._single_cache.clear()
         self.hits = 0
         self.misses = 0
         self.bytes_cached = 0
@@ -179,10 +197,29 @@ class StaticEncoderKVCache:
         self.misses += 1
         return k, v
 
+    def get_or_compute_single(
+        self,
+        proj_key: str,
+        encoder_hidden: torch.Tensor,
+        proj: nn.Module | Callable[[torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        """Cache an individual cross-attention K or V projection per utterance."""
+        sig = (tuple(encoder_hidden.shape), encoder_hidden.dtype, str(encoder_hidden.device))
+        entry = self._single_cache.get(proj_key)
+        if entry is not None and entry[0] == sig:
+            self.hits += 1
+            return entry[1]
+        with torch.no_grad():
+            out = proj(encoder_hidden)
+        self._single_cache[proj_key] = (sig, out)
+        self.bytes_cached += int(out.numel() * out.element_size())
+        self.misses += 1
+        return out
+
     def stats(self) -> dict[str, Any]:
         tot = self.hits + self.misses
         return {
-            "layers_cached": len(self._cache),
+            "layers_cached": len(self._cache) + len(self._single_cache),
             "hits": self.hits,
             "misses": self.misses,
             "hit_rate_pct": round(100.0 * self.hits / max(1, tot), 2),
@@ -190,15 +227,24 @@ class StaticEncoderKVCache:
         }
 
 
+class _CachedKVProjWrapper(nn.Module):
+    """Wraps a cross-attention `k_proj` or `v_proj` submodule backed by `StaticEncoderKVCache`."""
+
+    def __init__(self, proj: nn.Module, proj_key: str, kv_cache: StaticEncoderKVCache) -> None:
+        super().__init__()
+        self.proj = proj
+        self.proj_key = proj_key
+        self._kv_cache = kv_cache
+
+    def forward(self, encoder_hidden: torch.Tensor) -> torch.Tensor:
+        return self._kv_cache.get_or_compute_single(self.proj_key, encoder_hidden, self.proj)
+
+
 # ---------------------------------------------------------------------------
 # 3. Parallel Multi-Codebook Audio LM Stepper
 # ---------------------------------------------------------------------------
 class MultiCodebookStepper:
-    """Batches parallel RVQ / multi-codebook audio LM token prediction in one step.
-
-    Supports both simultaneous parallel projection (`[B, D] -> [B, K_books, V]`)
-    and optional delayed-pattern offset scheduling across `num_codebooks`.
-    """
+    """Batches parallel RVQ / multi-codebook audio LM token prediction in one step."""
 
     def __init__(
         self,
@@ -219,7 +265,6 @@ class MultiCodebookStepper:
         self.device = torch.device(device)
         self.dtype = dtype
 
-        # Packed head weights [K, V, D] for single batched einsum projection
         self.heads = nn.Parameter(
             torch.randn(self.num_codebooks, self.vocab_size, self.hidden_dim, device=self.device, dtype=self.dtype)
             * (self.hidden_dim ** -0.5)
@@ -231,7 +276,6 @@ class MultiCodebookStepper:
         """Project decoder hidden state `[B, D]` -> all codebook logits `[B, K, V]` in one op."""
         if hidden.ndim != 2:
             raise ValueError(f"Expected [B, D] hidden state, got {tuple(hidden.shape)}")
-        # Single vectorized batched contraction replaces K sequential Linear calls
         return torch.einsum("bd,kvd->bkv", hidden, self.heads)
 
     def sample_step(
@@ -242,7 +286,7 @@ class MultiCodebookStepper:
         temperature: float = 0.0,
     ) -> torch.Tensor:
         """Emit one token per codebook `[B, K]` in parallel (with optional delay masking)."""
-        logits = self.step_logits(hidden)  # [B, K, V]
+        logits = self.step_logits(hidden)
         if temperature <= 0.0:
             tokens = logits.argmax(dim=-1)
         else:
@@ -272,10 +316,10 @@ class MultiCodebookStepper:
 
 
 # ---------------------------------------------------------------------------
-# 4. Unified NexusAudioAccelerator
+# 4. Unified Callable NexusAudioAccelerator
 # ---------------------------------------------------------------------------
 class NexusAudioAccelerator:
-    """Plug-and-play streaming audio accelerator wrapping Conv1d layers & encoder KV caches."""
+    """Callable streaming audio accelerator wrapping Conv1d layers & cross-attn KV caches."""
 
     def __init__(
         self,
@@ -284,26 +328,32 @@ class NexusAudioAccelerator:
         chunk_size: int = 256,
         causal: bool = True,
         auto_wrap_conv1d: bool = True,
+        auto_hook_cross_attn: bool = True,
     ) -> None:
         self.model = model
         self.chunk_size = max(1, int(chunk_size))
         self.causal = bool(causal)
         self.kv_cache = StaticEncoderKVCache()
         self.wrapped_convs: dict[str, StreamingConv1dWrapper] = {}
+        self.hooked_cross_attn: list[str] = []
         self.total_elapsed_ms: float = 0.0
+        self.calls_processed: int = 0
 
-        if model is not None and auto_wrap_conv1d:
-            self.wrap_conv1d_layers(model)
+        if model is not None:
+            if auto_wrap_conv1d:
+                self.wrap_conv1d_layers(model)
+            if auto_hook_cross_attn:
+                self.hook_cross_attention(model)
 
     def wrap_conv1d_layers(self, module: nn.Module, *, prefix: str = "") -> int:
-        """Recursively wrap stride-1 `nn.Conv1d` submodules with `StreamingConv1dWrapper`."""
+        """Recursively wrap all `nn.Conv1d` submodules (arbitrary `stride >= 1`)."""
         count = 0
         for name, child in list(module.named_children()):
             full_name = f"{prefix}.{name}" if prefix else name
             if isinstance(child, StreamingConv1dWrapper):
                 self.wrapped_convs[full_name] = child
                 continue
-            if isinstance(child, nn.Conv1d) and child.stride[0] == 1:
+            if isinstance(child, nn.Conv1d):
                 wrapper = StreamingConv1dWrapper(child, chunk_size=self.chunk_size, causal=self.causal)
                 setattr(module, name, wrapper)
                 self.wrapped_convs[full_name] = wrapper
@@ -312,21 +362,52 @@ class NexusAudioAccelerator:
                 count += self.wrap_conv1d_layers(child, prefix=full_name)
         return count
 
+    def hook_cross_attention(self, module: nn.Module, *, prefix: str = "") -> int:
+        """Auto-hook `StaticEncoderKVCache` onto `encoder_attn` / `cross_attn` modules."""
+        count = 0
+        for name, child in list(module.named_children()):
+            full_name = f"{prefix}.{name}" if prefix else name
+            low = full_name.lower()
+            if ("encoder_attn" in low or "cross_attn" in low) and (
+                hasattr(child, "k_proj") or hasattr(child, "v_proj")
+            ):
+                hooked_any = False
+                for proj_name in ("k_proj", "v_proj"):
+                    proj = getattr(child, proj_name, None)
+                    if isinstance(proj, nn.Module) and not isinstance(proj, _CachedKVProjWrapper):
+                        setattr(child, proj_name, _CachedKVProjWrapper(proj, f"{full_name}.{proj_name}", self.kv_cache))
+                        hooked_any = True
+                if hooked_any:
+                    self.hooked_cross_attn.append(full_name)
+                    count += 1
+            else:
+                count += self.hook_cross_attention(child, prefix=full_name)
+        return count
+
     def reset_stream(self) -> None:
-        """Reset all streaming ring buffers and utterance KV cache."""
+        """Reset all streaming ring buffers and utterance cross-attention KV cache."""
         for wrapper in self.wrapped_convs.values():
             wrapper.reset_state()
         self.kv_cache.clear()
         self.total_elapsed_ms = 0.0
+        self.calls_processed = 0
 
-    def process_chunk(self, chunk: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
-        """Run `self.model(chunk, ...)` with streaming state and timing telemetry."""
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Callable entry point executing attached audio model with timing telemetry."""
         if self.model is None:
             raise ValueError("NexusAudioAccelerator has no attached model")
         t0 = time.perf_counter()
-        out = self.model(chunk, *args, **kwargs)
+        out = self.model(*args, **kwargs)
         self.total_elapsed_ms += (time.perf_counter() - t0) * 1000.0
+        self.calls_processed += 1
         return out
+
+    def process_chunk(self, chunk: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        """Run `self.model(chunk, ...)` with streaming state and timing telemetry."""
+        return self(chunk, *args, **kwargs)
+
+    def report(self) -> dict[str, Any]:
+        return self.stats()
 
     def stats(self) -> dict[str, Any]:
         chunks = sum(w.chunks_processed for w in self.wrapped_convs.values())
@@ -334,7 +415,9 @@ class NexusAudioAccelerator:
         reuses = sum(w.buffer_reuses for w in self.wrapped_convs.values())
         return {
             "chunk_size": self.chunk_size,
+            "calls_processed": self.calls_processed,
             "wrapped_conv1d_count": len(self.wrapped_convs),
+            "hooked_cross_attn_count": len(self.hooked_cross_attn),
             "total_conv_chunks": chunks,
             "total_conv_samples": samples,
             "buffer_reuses": reuses,

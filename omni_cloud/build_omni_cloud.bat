@@ -54,8 +54,10 @@ if errorlevel 1 (
     set "AVX512_OBJ="%OBJ_DIR%\nexus_bf16_x12_moe_avx512.obj""
 )
 
-echo [NEXUS] Compiling isolated AVX2 kernel TU...
+echo [NEXUS] Compiling isolated AVX2 kernel TUs...
 cl %COMMON_FLAGS% /arch:AVX2 /c "%SCRIPT_DIR%\src\kernels\nexus_bf16_x12_moe_avx2.cpp" /Fo"%OBJ_DIR%\nexus_bf16_x12_moe_avx2.obj"
+if errorlevel 1 exit /b 1
+cl %COMMON_FLAGS% /arch:AVX2 /c "%SCRIPT_DIR%\src\kernels\nexus_quant_avx2.cpp" /Fo"%OBJ_DIR%\nexus_quant_avx2.obj"
 if errorlevel 1 exit /b 1
 
 echo [NEXUS] Compiling baseline core TUs...
@@ -72,14 +74,14 @@ echo [NEXUS] Linking build\nexus_cloud.dll...
 cl %COMMON_FLAGS% %AVX512_DEF% /c "%SCRIPT_DIR%\src\tools\nexus_cloud_c_api.cpp" /Fo"%OBJ_DIR%\nexus_cloud_c_api.obj"
 if errorlevel 1 exit /b 1
 link /nologo /DLL /OUT:"%BUILD_DIR%\nexus_cloud.dll" /IMPLIB:"%BUILD_DIR%\nexus_cloud.lib" ^
-    %CORE_OBJS% "%OBJ_DIR%\nexus_bf16_x12_moe_avx2.obj" %AVX512_OBJ% "%OBJ_DIR%\nexus_cloud_c_api.obj" ws2_32.lib
+    %CORE_OBJS% "%OBJ_DIR%\nexus_bf16_x12_moe_avx2.obj" "%OBJ_DIR%\nexus_quant_avx2.obj" %AVX512_OBJ% "%OBJ_DIR%\nexus_cloud_c_api.obj" ws2_32.lib
 if errorlevel 1 exit /b 1
 
 echo [NEXUS] Linking build\nexus-worker.exe...
 cl %COMMON_FLAGS% %AVX512_DEF% /c "%SCRIPT_DIR%\src\tools\nexus_worker_main.cpp" /Fo"%OBJ_DIR%\nexus_worker_main.obj"
 if errorlevel 1 exit /b 1
 link /nologo /OUT:"%BUILD_DIR%\nexus-worker.exe" ^
-    %CORE_OBJS% "%OBJ_DIR%\nexus_bf16_x12_moe_avx2.obj" %AVX512_OBJ% "%OBJ_DIR%\nexus_worker_main.obj" ws2_32.lib
+    %CORE_OBJS% "%OBJ_DIR%\nexus_bf16_x12_moe_avx2.obj" "%OBJ_DIR%\nexus_quant_avx2.obj" %AVX512_OBJ% "%OBJ_DIR%\nexus_worker_main.obj" ws2_32.lib
 if errorlevel 1 exit /b 1
 
 echo [NEXUS] Build SUCCESS:

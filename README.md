@@ -1,92 +1,60 @@
-# NEXUS v25.0 OMNI-CORE
+# NEXUS v28.0 OMNI-SINGULARITY
 
-**Universal, model-agnostic heterogeneous inference runtime for LLMs, MoE transformers, Video/Image Diffusion (DiT), ViT/VLM, Audio Conv1d, and ONNX graphs — across PCs, LAN clusters, and Android ARM64 mobile devices.**
+**Unified NEXUS × NEXTER heterogeneous inference & hyper-storage runtime for LLMs, MoE, Video/Image Diffusion (DiT), ViT/VLM, Audio Conv1d, and ONNX graphs — across PCs, zero-trust LAN clusters, and Android ARM64 mobile devices.**
 
-NEXUS combines bit-exact lossless `BF16-X12` weight coding (`0/65,536` bit flips, `KL == 0`), native GGML quantized formats (`Q4_0`, `Q8_0`, `Q4_K`, `IQ4_XS`), barrier-portable OpenCL 2.0 / CUDA / Vulkan GPU backends, AVX-512 / AVX2+FMA / ARM64 NEON+DotProd SIMD kernels, dynamic activation sparsity, zero-draft-model exact speculative decoding, multimodal token/step accelerators, and an `OMNI-SPLIT` (`GPU || CPU || SHM || LAN`) memory fabric behind one call:
+NEXUS v28.0 fuses bit-exact `BF16-X12` coding, `NXAR v2` (`ZEXP-SM + rANS lo|hi` with `EntropyGate` `RAW_BYPASS` and 48B 64-bit `NxarVault`), native GGML + **`T-MAC Q2_0`** lookup kernels, gate-first early-exit sparse FFNs (`sparse_ffn_*_v2`), **native C++20 SIMD Flash-Paged `32K` `FWHT-Q4` KV attention**, `NexterControlPlane` (`OmniPlanner` LP+KKT, `ThrashGuardFSM`, `TelemetryTierMigrator`), and a zero-trust **`Ed25519` + `HLC δ-CvRDT` `NXC2`** mesh behind one call:
 
 ```python
 import nexus
 
-rt = nexus.accelerate(model, mode="auto", precision="auto", tiers="auto", kv_mode="fwht_q4")
-print(rt.modality, rt.report())
+acc = nexus.accelerate(model, mode="auto", precision="auto", tiers="auto", kv_mode="fwht_q4")
+print(acc.modality, acc.report())
 ```
 
-> This repository ships engine source code, verification tests, benchmark harnesses, CI workflows, and documentation only. No model weights, cached vaults, or prebuilt binaries are committed.
+> Source code, 18-test verification suite, 9-suite benchmark harness, CI workflows, and documentation only. No model weights, vaults, or prebuilt binaries are committed.
 
 ---
 
-## Headline Verification Metrics (`v25.0`)
+## Verification & Benchmark Highlights (`v28.0` vs `v25.0` Historical Baseline)
 
-All figures below are taken verbatim from [`bench/results/v25_universal.json`](bench/results/v25_universal.json) produced by [`bench/bench_universal_v25.py`](bench/bench_universal_v25.py) on **Windows 10 x64 (`x86_64-AVX2+FMA`, 6 cores, 15.93 GB RAM, AMD Radeon RX 590 / Ellesmere 36 CU 8 GiB VRAM, Python 3.11.7, PyTorch 2.13.0+cpu)**. Zero synthetic or estimated numbers are included.
+> All **v28.0** numbers below come verbatim from [`bench/results/v28_omni_singularity.json`](bench/results/v28_omni_singularity.json) (`Windows-10-10.0.26200-SP0`, `x86_64-AVX2+FMA`, `15.93 GB` RAM, AMD Ellesmere 36 CU 8192 MiB). **v25.0** baseline values come verbatim from [`bench/results/v25_universal.json`](bench/results/v25_universal.json).
 
-| Benchmark | Workload / Config | Headline Result (Measured) |
-|---|---|---|
-| **Native CPU (`BF16-X12` Lossless)** | `4096×2048`, `M=1` / `M=8` | **`1.54×` (`M=1`) / `1.64×` (`M=8`) vs raw `BF16`** (`5.14×` M=8 reuse, `cos=0.999999`, `0/65,536` bit flips) |
-| **Native CPU (`Q4_0` / `Q8_0` / `IQ4_XS` / `Q4_K`)** | `4096×2048`, `M=1` vs raw `BF16` | **`Q4_0`: `3.70×` (`cos=0.9957`)**, **`Q8_0`: `2.93×` (`40.28 GB/s`, `cos=1.0000`)**, **`IQ4_XS`: `2.65×`**, **`Q4_K`: `2.00×`** |
-| **OpenCL 2.0 GPU (RX 590 Ellesmere)** | `2048×2048`, `M=1` / `M=8` | **`BF16-X12`: `0.4451 ms` (`M=1`) / `0.5561 ms` (`M=8`, `6.40×` reuse)**; **`Q4_0`: `0.3430 ms` (`1.30×` vs `BF16-X12`)**; `private_mem_spill=0 B` |
-| **Sparse FFN (`MobileSparseEngine`)** | `1024×4096`, `M=4`, `tau=0.08` | **`Q4_0`: `1.47×` (`77.15%` pruned, `cos=0.9443`)**; **`FP32`: `1.17×` (`76.68%` pruned)** |
-| **Zero-Draft Spec Engine (`KL == 0`)** | `SAM + Lookahead + OnlineEagle + SpecTree` | **Structured: `4.43×` (`4.923 tok/verify`, `100%` exact)**; **Mixed: `3.91×` (`4.571 tok/verify`, `100%` exact)** |
-| **Video-DiT (12-layer, 20 steps)** | `TaylorSeer` + `TeaCache` + `FirstBlockCache` | **`2.20×` (`237.37 ms → 107.94 ms`, `latent_cosine=1.000000`)** |
-| **Vision / VLM & Video (4L ViT w/ MHA)** | `VisionZip`, `FastV`, `ToMe`, `Temporal Dedup` | **`Temporal Dedup`: `4.48×` (`76.79%` cut)**, **`VisionZip`: `4.08×` (`79.17%` cut)**, **`FastV`: `2.55×`**, **`ToMe`: `1.61×`** |
-| **Long-Context KV (`32K`, `d=128`)** | `FWHT-Q4` / `K8V4` dynamic slabs | **`FWHT-Q4`: `3.56×` RAM reduction (`16.0 → 4.5 MB`, `cos=0.9964`)**; **`K8V4`: `2.46×` (`6.5 MB`)** |
-| **Certified KV Pruning (`nexus_tests.exe`)** | `32` pages, `eps_mass=1e-3` | **`2/32` pages kept (`93.75%` pruned, `skip_mass=4.08e-8 ≤ 1e-3`)** |
-| **Android ARM64 Cross-Compile** | NDK `26.1.10909125`, API 28, `dotprod+fp16` | **`libnexus_core.so` (199,432 B) & `nexus_tests_arm64` (123,008 B) — valid `ELF64 AArch64`** |
+| Benchmark Suite | Workload | `v25.0` Historical Baseline | `v28.0` OMNI-SINGULARITY |
+|---|---|---|---|
+| **1. Native CPU Kernels** | `4096×2048`, `M=1` vs raw `BF16` | `Q4_0: 3.696×`, `Q8_0: 2.926×`, `BF16-X12: 1.539×` | `Q4_0: 9.488× (53.68 GB/s)`, `T-MAC Q2_0 (2.50 bpw): 4.021×`, `Q4_K: 2.734×`, `IQ4_XS: 2.324×` |
+| **2. OpenCL 2.0 GPU + `OMNI-SPLIT`** | `2048×2048` / `4096×4096` (`M=1,8,32`) | `2048×2048 M=8 Q4_0: 1.7291 ms`, `Q8_0: 2.0637 ms` | `2048×2048 M=8 SoA Q4_0: 0.3653 ms (4.73× faster)`, `SoA Q8_0: 0.3791 ms (5.44× faster)`, `4096×4096 M=1 SoA Q8_0: 42.07 GB/s`, `0 B` spill |
+| **3. Gate-First Sparse FFN** | `1024×4096`, `M=1,4`, ~75–78% sparse | `M=4 Q4_0: 1.469×` (`77.15%`), `FP32: 1.167×` | `M=4 Q4_0 v2: 1.674×` (`75.11%`, `cos=0.95782`), `M=1 Q4_0 v2: 1.271×`, `M=4 FP32 v2: 1.224×` |
+| **4. Zero-Draft `KL == 0` SpecTree** | Structured & mixed streams | Structured `4.431×` (`4.923 tok/v`), Mixed `3.91×` | Structured `6.442×` (`7.111 tok/v`), Mixed `4.044×` (`4.923 tok/v`), `exact_match=1.0` |
+| **5. Diffusion 12L DiT (20 steps)** | `MagCache` + Newton-diff `TaylorSeer` | `2.199×` (`237.37 → 107.94 ms`, `cos=1.0`) | `3.017×` (`747.98 → 247.89 ms`, `latent_cosine=1.0`) |
+| **6. Vision / VLM & 16-Frame Video** | `VisionZip`, `ToMe`, `FastV`, `Temporal` | `Temporal: 4.481×`, `VisionZip: 4.084×`, `FastV: 2.545×` | `Temporal: 4.186×` (`76.79%` cut), `VisionZip: 3.338×` (`79.17%`), `ToMe: 1.397×`, `FastV: 1.294×` |
+| **7. Native C++20 32K KV Attention** | `FWHT-Q4` & `FP32`, 2 regimes | `3.556×` RAM cut (`16.0 → 4.5 MB`, `cos=0.996436`) | Realistic: `FP32 44.02×` (`99.61%` pruned, `err=3e-06`), `FWHT-Q4 45.011×`; i.i.d. worst-case: `FWHT-Q4 3.613×` (`0%` false prune) |
+| **8. Nexter Hyper-Storage & Algos** | `NXAR v2` + `RAW_BYPASS` + `Radix` + `Rank` | `— (new in v28)` | `NXAR v2: 10.521 bpw` (`328.3 / 644.39 MB/s`, `0` flips), `RAW_BYPASS: 0 B` bloat, `EntropyProbe: 9528.34 MB/s`, `Rank: 28.327 M q/s` |
+| **9. Zero-Trust 3-Node Cloud Cube** | `Ed25519` `NXC2`, failover, `MeshStateCRDT` | `— (new in v28)` | Auth `36.959 ms`, ping `2.743 ms`, `OMNI-SPLIT 1.882 ms`, EOF failover `2.404 ms` (`cos=0.999997`), CRDT healed `0.813 ms` |
 
-See [BENCHMARKS.md](BENCHMARKS.md) for the complete breakdown tables, exact OpenCL/native self-tests, and theoretical bounds.
+**Additional Verified Builds & Test Suites:**
+- `pytest -v bench/test_universal_suite.py`: **18/18 passed** (`9.19s`).
+- `nexus_tests.exe` (MSVC C++20 `AVX2+FMA+F16C`): **`ALL NEXUS NATIVE TESTS PASSED.`** (`RC=0`).
+- `nexus-worker.exe --self-test` (CPU SHM+TCP + OpenCL GPU `Ellesmere`): **`Result: PASS`** (`RC=0`, all 11 kernels `private_mem_spill=0 B`, `vram_after=0`).
+- Android ARM64 NDK (`28.2.13676358`, API 28, `NEON+DotProd+FP16`): `libnexus_core.so` (`355,864 B`) and `nexus_tests_arm64` (`161,224 B`), verified `ELF64` little-endian `AArch64` (`e_machine=0x00B7`).
 
----
-
-## Why NEXUS v25.0?
-
-| Dimension | NEXUS v25.0 OMNI-CORE | Typical Single-Mode Runtime |
-|---|---|---|
-| **Onboarding** | `nexus.accelerate(model)` auto-detects modality & arbitrary shapes (incl. non-multiple-of-32 dims) | Per-model scripts or compile-time lock-in |
-| **Precision** | Bit-exact `BF16-X12` (`0` flips) **and** native `Q4_0`/`Q8_0`/`Q4_K`/`IQ4_XS` | Quantized-only or uncompressed FP16 |
-| **KV Cache** | Dynamic-slab `FWHT-Q4` / `K8V4` / `INT8` + C++ bounding-sphere certified page pruning | Static dense KV |
-| **Speculation** | Zero-draft-model `KL == 0` (`SAM` + `Lookahead` + `OnlineEagle` + `SpecTree`) + `T^beta` MoE gate | External draft model required |
-| **Multimodal** | Unified LLM, MoE, DiT, ViT/VLM, Audio Conv1d, GGUF v3, ONNX | Text-only or vision bolt-on |
-| **Portability** | Barrier-portable OpenCL 2.0 (zero Wave64 UB) + CUDA + Vulkan + AVX-512/AVX2 + ARM64 NEON | Single vendor SDK |
-| **Heterogeneous Fabric** | `OMNI-SPLIT` (`GPU \|\| CPU \|\| SHM \|\| LAN`) + async Direct-I/O storage tier | Single-device VRAM-only |
-
-Full comparison against **Strata**, **PowerInfer-2**, **llama.cpp / ik_llama.cpp**, and **MNN** lives in [ARCHITECTURE.md](ARCHITECTURE.md#5-architecture-comparison).
+See [BENCHMARKS.md](BENCHMARKS.md) for full tables and reproduction instructions.
 
 ---
 
 ## Quick Start
 
-### 1. Install the Python Package
+### 1. Install
 
 ```bash
 # Minimal core (NumPy only)
 pip install -e .
 
-# Full stack (PyTorch, FastAPI server, vision/ONNX helpers, pytest)
-pip install -e ".[torch,api,vision,dev]"
+# Full stack (PyTorch, FastAPI/SSE/Prometheus, vision/ONNX, Ed25519 crypto, SciPy planner, pytest)
+pip install -e ".[all]"
 ```
 
-### 2. One-Line Acceleration for Any Modality
+### 2. Build Native C++20 Core (`nexus_core`, all 4 TUs)
 
-```python
-import nexus
-
-# Auto-detects LLM, MoE, Video-DiT, ViT/VLM, Audio Conv1d, or ONNX graphs
-handle = nexus.accelerate(
-    model,
-    mode="auto",
-    precision="auto",      # lossless BF16-X12 or Q4_0/Q8_0/Q4_K/IQ4_XS
-    tiers="auto",          # GPU || CPU || SHM || LAN || Disk
-    sparse_tau=0.0,        # >0 activates dynamic FFN channel skipping
-    kv_mode="fwht_q4",     # "fwht_q4", "k8v4", or "int8"
-    device_profile="auto",
-)
-
-accelerated_model = handle.model
-print(handle.modality, handle.report())
-```
-
-### 3. Build Native C++20 Core (`nexus_core`)
-
-#### Linux / macOS / Windows (CMake)
 ```bash
 cmake -S . -B native/build -DCMAKE_BUILD_TYPE=Release
 cmake --build native/build --config Release --parallel
@@ -94,69 +62,35 @@ cmake --build native/build --config Release --parallel
 .\native\build\Release\nexus_tests.exe  # Windows MSVC
 ```
 
-#### Windows MSVC Build Script
-```bat
-native\build_windows.bat
-native\build\nexus_tests.exe
-```
+Android ARM64 cross-compile:
 
-#### Android ARM64 (NDK Cross-Compile)
 ```powershell
 powershell -ExecutionPolicy Bypass -File android\build_android_arm64.ps1
-# Outputs android\build_arm64\libnexus_core.so and nexus_tests_arm64 (ELF64 AArch64)
 ```
 
-### 4. OpenCL GPU (`omni_cloud`) & Multi-Node LAN Cloud
+### 3. Run the 18-Test Verification Suite & 9-Suite v28 Benchmarks
 
-OpenCL 2.0 loads the system driver ICD dynamically at runtime (no GPU SDK install required):
-
-```bat
-omni_cloud\build_omni_cloud.bat
-omni_cloud\build\nexus-worker.exe --self-test
+```bash
+pytest -v bench/test_universal_suite.py
+python bench/bench_universal_v28.py
 ```
 
-Launch a distributed async `NXC2` worker and coordinate shards over LAN/loopback:
-
-```python
-import asyncio
-from nexus.cloud.worker import NexusWorkerServer
-from nexus.cloud.coordinator import NexusCloudCoordinator
-
-async def main():
-    srv = NexusWorkerServer(host="127.0.0.1", port=0, node_id="w0", ram_budget_mb=256.0)
-    await srv.start()
-    coord = NexusCloudCoordinator()
-    await coord.add_peer("w0", "127.0.0.1", srv.port)
-    print(await coord.ping_all())
-    await coord.close()
-    await srv.stop()
-
-asyncio.run(main())
-```
-
-Or launch the universal OpenAI- & Anthropic-compatible FastAPI server:
+### 4. API Server (Tools, SSE Streaming & Prometheus `/metrics`)
 
 ```python
 from nexus.api.server import create_app
 
 app = create_app()
-# Exposes /health, /v1/models, /v1/nexus/stats, /v1/chat/completions,
-# /v1/messages (with SSE ping keepalives), /v1/images/generations, /v1/audio/transcriptions
-```
-
-### 5. Run Verification Suite & Live Benchmarks
-
-```bash
-pytest -v bench/test_universal_suite.py
-python bench/bench_universal_v25.py
+# Endpoints: /health, /metrics (Prometheus), /v1/models, /v1/nexus/stats (Nexter telemetry),
+# /v1/chat/completions (tools/tool_calls JSON + SSE), /v1/messages (tools/tool_use + event: ping)
 ```
 
 ---
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — System diagram, wire formats, OMNI-HAL kernels, comparison table, and honest physics ceilings.
-- [BENCHMARKS.md](BENCHMARKS.md) — Reproducible 7-benchmark results verbatim from `bench/results/v25_universal.json`, native/OpenCL/ARM64 verification, and theoretical bounds.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Unified NEXUS × NEXTER diagram, `NXAR v2`, `Ed25519` + `HLC δ-CvRDT` `NXC2` mesh, `OMNI-HAL` (`T-MAC Q2_0`, SoA OpenCL), and comparison table.
+- [BENCHMARKS.md](BENCHMARKS.md) — 9-suite `v28.0` measured benchmark tables from `bench/results/v28_omni_singularity.json` alongside verbatim `v25.0` historical baselines from `bench/results/v25_universal.json`.
 
 ## License
 

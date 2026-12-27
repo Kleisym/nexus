@@ -1,6 +1,6 @@
 #pragma once
 /*
- * NEXUS v25.0 OMNI-CORE Native C++20 Engine (nexus_core)
+ * NEXUS v28.0 OMNI-SINGULARITY Native C++20 Engine (nexus_core)
  *
  * Bit-Exact Progressive BF16 Engine:
  *   - BF16-X4  (q=2, p=1, G=32): 4.25 bpw Core + exact Plane B (~11.0-11.9 bpw total)
@@ -9,15 +9,16 @@
  *   - BF16-X12 (4b LUT exp + 3b m_hi + 4b m_lo, G=32): 8.00 bpw Core + ~12.01 bpw Exact
  *
  * Multi-ISA Support:
- *   - x86_64 AVX2+FMA / AVX-512 (register-tiled MB=1..8, integer Q8_0 dot kernels)
- *   - ARM64 NEON / NEON+DotProd (vqtbl1q_u8 LUT decode, vdotq_s32 quant kernels)
+ *   - x86_64 AVX2+FMA+F16C / AVX-512 (register-tiled NRxMR, zero-spill Q8_0/Q8_K dot kernels)
+ *   - ARM64 NEON / NEON+DotProd+FP16 (vqtbl1q_u8 LUT decode, vdotq_s32 quant kernels)
  *   - Portable C++20 Scalar fallback
  *
  * Subsystems:
- *   - Quantized GGML GEMV/GEMM kernels (Q4_0, Q8_0, Q4_K, IQ4_XS)
- *   - Dynamic activation-sparse SwiGLU FFN (FP32 and Q4_0)
+ *   - Quantized GGML GEMV/GEMM kernels (Q4_0, Q8_0, Q4_K, IQ4_XS) & T-MAC 2-bit Q2_0
+ *   - Gate-first early-exit dynamic activation-sparse SwiGLU FFN v2 (FP32 and Q4_0)
  *   - 8-Group channel-blocked Cauchy-Schwarz NEXUS-HEAD certified exact Top-K
- *   - Bounding-sphere exact KV-page pruning (NEXUS-ATTN-CERT)
+ *   - Native SIMD FWHT, KV-Turbo Q4/Q8 page quant & hybrid sphere+AABB Flash-Paged Attention
+ *   - Nexter v5.0 ZEXP-SM, NXAR v2 4-way Barrett rANS(lo|hi), entropy probe, radix, bitmap & Elias-Fano
  *   - In-place O(a) zero-allocation tree KV compaction
  */
 
@@ -286,6 +287,219 @@ NEXUS_API int32_t nexus_sparse_ffn_f32(
     uint32_t M,
     float tau,
     uint64_t* out_active_neurons
+);
+
+/* ============================================================================
+ * v28.0 Nexter v5.0 Hyper-Storage & Zero-Loss Kernels
+ * ============================================================================ */
+
+NEXUS_API int32_t nexus_zexp_split_bf16(
+    const uint16_t* src_bf16,
+    uint64_t count,
+    uint8_t* out_exp,
+    uint8_t* out_sm
+);
+
+NEXUS_API int32_t nexus_zexp_merge_bf16(
+    const uint8_t* src_exp,
+    const uint8_t* src_sm,
+    uint64_t count,
+    uint16_t* out_bf16
+);
+
+NEXUS_API int64_t nexus_rans_lohi_encode_bf16(
+    const uint16_t* src_bf16,
+    uint64_t count,
+    uint8_t* out_buf,
+    uint64_t out_cap
+);
+
+NEXUS_API int32_t nexus_rans_lohi_decode_bf16(
+    const uint8_t* src_buf,
+    uint64_t src_len,
+    uint16_t* out_bf16,
+    uint64_t out_count_cap,
+    uint64_t* out_count
+);
+
+NEXUS_API int32_t nexus_entropy_probe_bytes(
+    const uint8_t* src,
+    uint64_t len,
+    float* out_h_raw,
+    float* out_h_best_delta,
+    int32_t* out_best_stride
+);
+
+NEXUS_API int32_t nexus_lsd_radix_sort_u64(
+    const uint64_t* src,
+    uint64_t* dst,
+    uint64_t n
+);
+
+NEXUS_API uint64_t nexus_bitmap_popcount(
+    const uint64_t* words,
+    uint64_t num_words
+);
+
+NEXUS_API int32_t nexus_bitmap_rank_select_batch(
+    const uint64_t* words,
+    uint64_t num_words,
+    const uint64_t* rank_dir,
+    const uint64_t* queries,
+    uint64_t num_q,
+    int32_t is_select,
+    uint64_t* out_res
+);
+
+NEXUS_API int32_t nexus_elias_fano_next_geq_batch(
+    const uint64_t* high_bits,
+    uint64_t hb_words,
+    const uint64_t* low_bits,
+    uint64_t n,
+    uint32_t low_width,
+    uint64_t base,
+    const uint64_t* queries,
+    uint64_t num_q,
+    uint64_t* out_vals,
+    uint64_t* out_idxs
+);
+
+/* ============================================================================
+ * v28.0 Gate-First Early-Exit Sparse FFN v2 & T-MAC 2-bit Q2_0
+ * ============================================================================ */
+
+NEXUS_API int32_t nexus_sparse_ffn_q4_0_v2(
+    const uint8_t* w_gate_q4,
+    const uint8_t* w_up_q4,
+    const uint8_t* w_down_cols_q4,
+    const float* up_row_norms_or_null,
+    uint32_t hidden,
+    uint32_t inter,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M,
+    float tau_gate,
+    float tau_out,
+    uint64_t* out_gate_passed_or_null,
+    uint64_t* out_active_neurons_or_null
+);
+
+NEXUS_API int32_t nexus_sparse_ffn_f32_v2(
+    const float* w_gate,
+    const float* w_up,
+    const float* w_down_cols,
+    const float* up_row_norms_or_null,
+    uint32_t hidden,
+    uint32_t inter,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M,
+    float tau_gate,
+    float tau_out,
+    uint64_t* out_gate_passed_or_null,
+    uint64_t* out_active_neurons_or_null
+);
+
+NEXUS_API uint64_t nexus_tmac_q2_bytes(
+    uint32_t rows,
+    uint32_t cols
+);
+
+NEXUS_API int32_t nexus_tmac_pack_q2_f32(
+    const float* w_f32,
+    uint32_t rows,
+    uint32_t cols,
+    uint8_t* out_tmac
+);
+
+NEXUS_API int32_t nexus_tmac_gemm_q2_f32(
+    const uint8_t* w_tmac,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M
+);
+
+/* ============================================================================
+ * v28.0 Native SIMD KV-Turbo & Flash-Paged Attention
+ * ============================================================================ */
+
+NEXUS_API int32_t nexus_fwht_f32(
+    const float* src_f32,
+    float* dst_f32,
+    uint32_t num_vecs,
+    uint32_t dim
+);
+
+NEXUS_API int32_t nexus_kv_quant_page_q4_f32(
+    const float* k_f32,
+    const float* v_f32,
+    uint32_t num_tokens,
+    uint32_t head_dim,
+    int32_t apply_fwht,
+    uint8_t* out_k_q4,
+    uint16_t* out_k_scales_f16,
+    uint8_t* out_v_q4,
+    uint16_t* out_v_scales_f16,
+    float* out_k_mean_f32,
+    float* out_r_page_f32,
+    float* out_k_min_or_null,
+    float* out_k_max_or_null
+);
+
+NEXUS_API int32_t nexus_attn_cert_prune_pages_hybrid_f32(
+    const float* q_f32,
+    const float* k_means_f32,
+    const float* r_pages_f32,
+    const float* k_mins_or_null,
+    const float* k_maxs_or_null,
+    uint32_t num_pages,
+    uint32_t head_dim,
+    uint32_t page_size,
+    float inv_sqrt_d,
+    float eps_mass,
+    uint32_t* out_keep_pages
+);
+
+NEXUS_API int32_t nexus_kv_paged_attn_f32(
+    const float* q_f32,
+    const float* k_pool_f32,
+    const float* v_pool_f32,
+    const float* k_means_or_null,
+    const float* r_pages_or_null,
+    const float* k_mins_or_null,
+    const float* k_maxs_or_null,
+    const uint32_t* page_lens_or_null,
+    uint32_t num_pages,
+    uint32_t page_size,
+    uint32_t head_dim,
+    float inv_sqrt_d,
+    float eps_mass,
+    float* out_f32,
+    uint32_t* out_kept_pages_or_null
+);
+
+NEXUS_API int32_t nexus_kv_paged_attn_quant_f32(
+    const float* q_f32,
+    const uint8_t* k_pool_q,
+    const uint16_t* k_scales_f16,
+    const uint8_t* v_pool_q,
+    const uint16_t* v_scales_f16,
+    int32_t kv_mode,
+    int32_t is_fwht,
+    const float* k_means_or_null,
+    const float* r_pages_or_null,
+    const float* k_mins_or_null,
+    const float* k_maxs_or_null,
+    const uint32_t* page_lens_or_null,
+    uint32_t num_pages,
+    uint32_t page_size,
+    uint32_t head_dim,
+    float inv_sqrt_d,
+    float eps_mass,
+    float* out_f32,
+    uint32_t* out_kept_pages_or_null
 );
 
 #ifdef __cplusplus

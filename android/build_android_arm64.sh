@@ -43,6 +43,8 @@ echo "=== Building libnexus_core.so (ARM64 NEON+DotProd+FP16) ==="
 "${CLANGXX}" "${COMMON_FLAGS[@]}" -fPIC -shared -DNEXUS_BUILD_DLL \
     "${NATIVE_DIR}/nexus_xplane.cpp" \
     "${NATIVE_DIR}/nexus_quant_kernels.cpp" \
+    "${NATIVE_DIR}/nexus_kv_kernels.cpp" \
+    "${NATIVE_DIR}/nexus_nexter.cpp" \
     -pthread -llog \
     -o "${OUT_DIR}/libnexus_core.so"
 

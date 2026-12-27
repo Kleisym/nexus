@@ -1,9 +1,10 @@
 """NXC2: Unified 64-Byte Cache-Line Aligned Multiplexed Binary Wire Protocol.
 
 Single canonical header matching `omni_cloud/src/cloud/nexus_cloud_fabric.hpp`
-(`static_assert(sizeof(Nxc2Header) == 64)`), supporting both lossless `BF16-X12`
-and native GGML quantized shards (`Q4_0`, `Q8_0`, `Q4_K`, `IQ4_XS`) across CPU,
-GPU, shared-memory, TCP, and disk tiers.
+(`static_assert(sizeof(Nxc2Header) == 64)`), supporting lossless `BF16-X12`,
+native GGML quantized shards (`Q4_0`, `Q8_0`, `Q4_K`, `IQ4_XS`), zero-trust
+signed session framing, CRDT gossip, NXAR blob transfer, tier migration, and
+Nexter compute jobs across CPU, GPU, shared-memory, TCP, and disk tiers.
 
 Header layout (`<IHBBQI6IHHfQI`, exact 64 bytes):
   magic(u32), version(u16), op(u8), flags(u8), req_id(u64),
@@ -15,11 +16,19 @@ Header layout (`<IHBBQI6IHHfQI`, exact 64 bytes):
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
+import importlib
+import json
+import secrets
 import socket
 import struct
+import threading
+import time
 import zlib
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
@@ -39,12 +48,15 @@ NXC2_MAGIC_REQ = 0x3243584E  # "NXC2"
 NXC2_MAGIC_RSP = 0x3252584E  # "NXR2"
 NXC2_VERSION = 2
 
+# Default DoS cap applied before allocating/reading frame payloads
+MAX_FRAME_PAYLOAD_BYTES = 256 * 1024 * 1024  # 256 MiB
+
 # Exact 64-byte cache-line aligned header matching C++20 `Nxc2Header`:
 # 4 + 2 + 1 + 1 + 8 + 4*7 + 2 + 2 + 4 + 8 + 4 = 64 bytes.
 NXC2_HDR = struct.Struct("<IHBBQI6IHHfQI")
 assert NXC2_HDR.size == 64, f"Expected 64-byte NXC2 header, got {NXC2_HDR.size}"
 
-# Opcodes (aligned with C++ Nxc2Op + extended quantization/prefetch ops)
+# Base opcodes (aligned with C++ Nxc2Op + extended quantization/prefetch ops)
 OP_PING = 1
 OP_MOE_BATCH = 2
 OP_EXPERT_PUT = 3
@@ -56,16 +68,26 @@ OP_PREFETCH_HINT = 8
 OP_SHARD_STATUS = 9
 OP_TENSOR_PULL = 10
 
-# Tensor payload dtype tags stored in `flags` low nibble (bits 0..3) or `reserved`
+# Extended zero-trust mesh / NXAR / tier / Nexter opcodes (non-colliding with 1..10)
+OP_AUTH_HANDSHAKE = 0x10
+OP_CAP_RENEW = 0x11
+OP_CRDT_GOSSIP = 0x12
+OP_PEER_TELEMETRY = 0x13
+OP_NXAR_PUT = 0x14
+OP_NXAR_GET = 0x15
+OP_TIER_MIGRATE = 0x16
+OP_NEXTER_JOB = 0x17
+
+# Tensor payload dtype tags (non-colliding; DTYPE_FP32=0xFF avoids Q4_0=2 collision)
 DTYPE_BF16 = 0
 DTYPE_BF16_X12 = 1
-DTYPE_FP32 = 2
-DTYPE_Q4_0 = NEXUS_QTYPE_Q4_0     # 2 (mapped cleanly in tensor_dtype field)
-DTYPE_Q8_0 = NEXUS_QTYPE_Q8_0     # 8
-DTYPE_Q4_K = NEXUS_QTYPE_Q4_K     # 12
-DTYPE_IQ4_XS = NEXUS_QTYPE_IQ4_XS # 23
+DTYPE_Q4_0 = NEXUS_QTYPE_Q4_0      # 2
+DTYPE_Q8_0 = NEXUS_QTYPE_Q8_0      # 8
+DTYPE_Q4_K = NEXUS_QTYPE_Q4_K      # 12
+DTYPE_IQ4_XS = NEXUS_QTYPE_IQ4_XS  # 23
+DTYPE_FP32 = 0xFF
 
-# Tensor encoding codes packed in `reserved` (uint16) so they never collide with flags!
+# Tensor encoding codes packed in `reserved` low 15 bits (bit 15 reserved for FLAG_SIGNED)
 TENSOR_ENC_BF16 = 0x0000
 TENSOR_ENC_BF16_X12 = 0x0001
 TENSOR_ENC_FP32 = 0x0002
@@ -93,7 +115,7 @@ ENC_NAMES: dict[int, str] = {
     TENSOR_ENC_IQ4_XS: "IQ4_XS",
 }
 
-# Header flags (uint8 bitmask)
+# Header flags (uint8 bitmask — all 8 bits allocated)
 FLAG_BF16_X = 1 << 0
 FLAG_FP32_Y = 1 << 1
 FLAG_CRC32_VALID = 1 << 2
@@ -103,17 +125,43 @@ FLAG_REDUCE_LOCAL = 1 << 5
 FLAG_PIN_HOT = 1 << 6
 FLAG_ERR = 1 << 7
 
-# Status codes (aligned with C++ Nxc2Status)
+# High bit of uint16 `reserved` signals authenticated/signed payload envelope
+# without breaking the 64-byte Nxc2Header layout or colliding with flags bits 0..7.
+FLAG_SIGNED = 0x8000
+RESERVED_ENC_MASK = 0x7FFF
+
+# Authenticated payload tag schemes (1-byte prefix inside signed frame body)
+SIG_SCHEME_HMAC_SHA256 = 0x01
+SIG_SCHEME_ED25519 = 0x02
+HMAC_TAG_BYTES = 32
+ED25519_SIG_BYTES = 64
+
+# Status codes (aligned with C++ Nxc2Status + zero-trust / DoS extensions)
 STATUS_OK = 0
 STATUS_MISSING_SHARD = 1
 STATUS_BAD_PAYLOAD = 2
 STATUS_BUSY = 3
 STATUS_INTERNAL_ERR = 4
 STATUS_BAD_CRC = 5
+STATUS_AUTH_FAILED = 6
+STATUS_REPLAY_DETECTED = 7
+STATUS_CAP_DENIED = 8
+STATUS_PAYLOAD_TOO_LARGE = 9
 
 # Route entry in OP_MOE_BATCH: tok_slot(u16), expert_id(u16), weight(f32) = 8 bytes
 MOE_ROUTE_STRUCT = struct.Struct("<HHf")
 assert MOE_ROUTE_STRUCT.size == 8
+
+
+class PayloadTooLargeError(ValueError):
+    """Raised before reading a frame body whose declared size exceeds policy."""
+
+    def __init__(self, payload_bytes: int, max_payload_bytes: int) -> None:
+        self.payload_bytes = int(payload_bytes)
+        self.max_payload_bytes = int(max_payload_bytes)
+        super().__init__(
+            f"NXC2 frame payload {self.payload_bytes} bytes exceeds limit {self.max_payload_bytes}"
+        )
 
 
 @dataclass(slots=True)
@@ -143,12 +191,20 @@ class Nxc2Header:
     aux_u64: int
     pad_u32: int
 
+    @property
+    def is_signed(self) -> bool:
+        return bool(self.reserved & FLAG_SIGNED)
+
+    @property
+    def encoding(self) -> int:
+        return int(self.reserved & RESERVED_ENC_MASK)
+
     def pack(self) -> bytes:
         return NXC2_HDR.pack(
             self.magic,
             self.version,
             self.op,
-            self.flags,
+            self.flags & 0xFF,
             self.req_id,
             self.layer_id,
             self.expert_id,
@@ -158,7 +214,7 @@ class Nxc2Header:
             self.n_routes,
             self.payload_bytes,
             self.status,
-            self.reserved,
+            self.reserved & 0xFFFF,
             self.compute_ms,
             self.aux_u64,
             self.pad_u32,
@@ -167,6 +223,371 @@ class Nxc2Header:
     @classmethod
     def unpack(cls, buf: bytes | memoryview) -> Nxc2Header:
         return cls(*NXC2_HDR.unpack_from(buf, 0))
+
+
+# ---------------------------------------------------------------------------
+# HKDF-SHA256 & Frame Signing Helpers
+# ---------------------------------------------------------------------------
+def hkdf_sha256(ikm: bytes, *, salt: bytes = b"", info: bytes = b"nxc2-session-v1", length: int = 32) -> bytes:
+    """RFC 5869 HKDF-SHA256 key derivation using stdlib HMAC."""
+    eff_salt = salt if salt else (b"\x00" * 32)
+    prk = hmac.new(eff_salt, ikm, hashlib.sha256).digest()
+    okm = bytearray()
+    prev = b""
+    counter = 1
+    while len(okm) < length:
+        prev = hmac.new(prk, prev + info + bytes([counter]), hashlib.sha256).digest()
+        okm.extend(prev)
+        counter += 1
+    return bytes(okm[:length])
+
+
+def frame_auth_aad(
+    *,
+    magic: int,
+    op: int,
+    req_id: int,
+    layer_id: int = 0,
+    expert_id: int = 0,
+    m_tokens: int = 0,
+    hidden_dim: int = 0,
+    ffn_dim: int = 0,
+    n_routes: int = 0,
+    status: int = 0,
+    aux_u64: int = 0,
+) -> bytes:
+    """Canonical associated data binding signed payload bytes to header identity fields."""
+    return struct.pack(
+        "<IBQIIIIIIHQ",
+        magic & 0xFFFFFFFF,
+        op & 0xFF,
+        req_id & 0xFFFFFFFFFFFFFFFF,
+        layer_id & 0xFFFFFFFF,
+        expert_id & 0xFFFFFFFF,
+        m_tokens & 0xFFFFFFFF,
+        hidden_dim & 0xFFFFFFFF,
+        ffn_dim & 0xFFFFFFFF,
+        n_routes & 0xFFFFFFFF,
+        status & 0xFFFF,
+        aux_u64 & 0xFFFFFFFFFFFFFFFF,
+    )
+
+
+def header_auth_aad(hdr: Nxc2Header) -> bytes:
+    return frame_auth_aad(
+        magic=hdr.magic,
+        op=hdr.op,
+        req_id=hdr.req_id,
+        layer_id=hdr.layer_id,
+        expert_id=hdr.expert_id,
+        m_tokens=hdr.m_tokens,
+        hidden_dim=hdr.hidden_dim,
+        ffn_dim=hdr.ffn_dim,
+        n_routes=hdr.n_routes,
+        status=hdr.status,
+        aux_u64=hdr.aux_u64,
+    )
+
+
+def _identity_sign(identity: Any, data: bytes) -> bytes:
+    if hasattr(identity, "sign") and callable(identity.sign):
+        return bytes(identity.sign(data))
+    raise TypeError(f"NodeIdentity {type(identity).__name__} lacks sign(bytes) method")
+
+
+def _identity_pubkey_bytes(identity: Any) -> bytes:
+    if hasattr(identity, "public_key_bytes"):
+        return bytes(identity.public_key_bytes)
+    if hasattr(identity, "public_key_b64") and callable(identity.public_key_b64):
+        b64 = str(identity.public_key_b64())
+        if b64.startswith("hmac:"):
+            return base64.b64decode(b64[5:].encode("ascii"))
+        return base64.b64decode(b64.encode("ascii"))
+    return b""
+
+
+def _verify_ed25519_sig(peer_public_key: bytes, sig: bytes, data: bytes) -> bool:
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        pub = Ed25519PublicKey.from_public_bytes(peer_public_key)
+        pub.verify(sig, data)
+        return True
+    except Exception:
+        return False
+
+
+def sign_frame_payload(
+    payload: bytes | memoryview,
+    *,
+    session_key: bytes | None = None,
+    identity: Any | None = None,
+    aad: bytes = b"",
+) -> tuple[bytes, bool]:
+    """Wrap frame payload in an HMAC-SHA256 or Ed25519 authenticated envelope.
+
+    When both `session_key` and `identity` are None, returns `(bytes(payload), False)`
+    for seamless unsigned local compatibility.
+    """
+    raw = bytes(payload)
+    if session_key is not None:
+        tag = hmac.new(session_key, aad + raw, hashlib.sha256).digest()
+        return bytes([SIG_SCHEME_HMAC_SHA256]) + tag + raw, True
+    if identity is not None:
+        sig = _identity_sign(identity, aad + raw)
+        if len(sig) == ED25519_SIG_BYTES:
+            return bytes([SIG_SCHEME_ED25519]) + sig + raw, True
+        return bytes([SIG_SCHEME_HMAC_SHA256]) + hashlib.sha256(sig).digest() + raw, True
+    return raw, False
+
+
+def verify_frame_payload(
+    payload: bytes | memoryview,
+    *,
+    signed: bool = False,
+    session_key: bytes | None = None,
+    peer_public_key: bytes | None = None,
+    verify_fn: Callable[[bytes, bytes], bool] | None = None,
+    aad: bytes = b"",
+    require_signed: bool = False,
+) -> tuple[bytes, bool]:
+    """Verify and unwrap an authenticated NXC2 frame payload envelope.
+
+    Returns `(unwrapped_payload, ok)`.
+    Unsigned payloads pass through when `not signed` and `not require_signed`.
+    """
+    raw = bytes(payload)
+    if not signed:
+        if require_signed:
+            return b"", False
+        return raw, True
+    if len(raw) < 1:
+        return b"", False
+    scheme = raw[0]
+    if scheme == SIG_SCHEME_HMAC_SHA256:
+        if len(raw) < 1 + HMAC_TAG_BYTES or session_key is None:
+            return b"", False
+        tag = raw[1 : 1 + HMAC_TAG_BYTES]
+        body = raw[1 + HMAC_TAG_BYTES :]
+        expected = hmac.new(session_key, aad + body, hashlib.sha256).digest()
+        if hmac.compare_digest(tag, expected):
+            return body, True
+        return b"", False
+    if scheme == SIG_SCHEME_ED25519:
+        if len(raw) < 1 + ED25519_SIG_BYTES:
+            return b"", False
+        sig = raw[1 : 1 + ED25519_SIG_BYTES]
+        body = raw[1 + ED25519_SIG_BYTES :]
+        if verify_fn is not None:
+            return (body, True) if verify_fn(aad + body, sig) else (b"", False)
+        if peer_public_key is not None and _verify_ed25519_sig(peer_public_key, sig, aad + body):
+            return body, True
+        return b"", False
+    return b"", False
+
+
+# ---------------------------------------------------------------------------
+# Lazy-loaded Zero-Trust Security Primitives (with stdlib/cryptography fallback)
+# ---------------------------------------------------------------------------
+class _FallbackNodeIdentity:
+    """Ed25519 node identity (HMAC fallback if cryptography is absent)."""
+
+    def __init__(self, node_id: str, seed: bytes | None = None) -> None:
+        self.node_id = node_id
+        self._ed25519_priv: Any = None
+        self._public_bytes: bytes = b""
+        self._hmac_key: bytes = b""
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+            from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+            if seed is not None and len(seed) == 32:
+                self._ed25519_priv = Ed25519PrivateKey.from_private_bytes(seed)
+            else:
+                self._ed25519_priv = Ed25519PrivateKey.generate()
+            self._public_bytes = self._ed25519_priv.public_key().public_bytes(
+                Encoding.Raw, PublicFormat.Raw
+            )
+        except Exception:
+            self._hmac_key = seed if (seed and len(seed) == 32) else secrets.token_bytes(32)
+            self._public_bytes = hashlib.sha256(self._hmac_key).digest()
+
+    @property
+    def public_key_bytes(self) -> bytes:
+        return self._public_bytes
+
+    def public_key_b64(self) -> str:
+        return base64.b64encode(self._public_bytes).decode("ascii")
+
+    def sign(self, data: bytes) -> bytes:
+        if self._ed25519_priv is not None:
+            return bytes(self._ed25519_priv.sign(data))
+        return hmac.new(self._hmac_key, data, hashlib.sha256).digest()
+
+    def verify(self, data: bytes, sig: bytes, public_key: bytes | None = None) -> bool:
+        pk = self._public_bytes if public_key is None else public_key
+        if self._ed25519_priv is not None and len(sig) == ED25519_SIG_BYTES:
+            return _verify_ed25519_sig(pk, sig, data)
+        if self._hmac_key:
+            expected = hmac.new(self._hmac_key, data, hashlib.sha256).digest()
+            return hmac.compare_digest(sig, expected)
+        return False
+
+
+class _FallbackReplayGuard:
+    """Thread-safe nonce + timestamp sliding-window replay detector."""
+
+    def __init__(self, window_s: float = 300.0, max_entries: int = 65536) -> None:
+        self.window_s = float(window_s)
+        self.max_entries = max(64, int(max_entries))
+        self._lock = threading.Lock()
+        self._seen: dict[str, float] = {}
+
+    def check_and_record(self, nonce: str, timestamp: float | None = None) -> bool:
+        """Return True if fresh and recorded, False if replayed or outside clock window."""
+        now = time.time()
+        ts = now if timestamp is None else float(timestamp)
+        if abs(now - ts) > self.window_s:
+            return False
+        with self._lock:
+            if nonce in self._seen:
+                return False
+            # Prune expired entries periodically when table fills up
+            if len(self._seen) >= self.max_entries:
+                cutoff = now - self.window_s
+                stale = [k for k, v in self._seen.items() if v < cutoff]
+                for k in stale:
+                    self._seen.pop(k, None)
+                if len(self._seen) >= self.max_entries:
+                    oldest = min(self._seen, key=lambda k: self._seen[k])
+                    self._seen.pop(oldest, None)
+            self._seen[nonce] = ts
+            return True
+
+
+@dataclass(slots=True)
+class _FallbackCapabilityToken:
+    token_id: str
+    subject: str
+    issuer: str
+    scopes: tuple[str, ...]
+    issued_at: float
+    expires_at: float
+    signature_b64: str = ""
+
+    def payload_bytes(self) -> bytes:
+        body = {
+            "token_id": self.token_id,
+            "subject": self.subject,
+            "issuer": self.issuer,
+            "scopes": list(self.scopes),
+            "issued_at": round(self.issued_at, 3),
+            "expires_at": round(self.expires_at, 3),
+        }
+        return json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "token_id": self.token_id,
+            "subject": self.subject,
+            "issuer": self.issuer,
+            "scopes": list(self.scopes),
+            "issued_at": round(self.issued_at, 3),
+            "expires_at": round(self.expires_at, 3),
+            "signature_b64": self.signature_b64,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> _FallbackCapabilityToken:
+        return cls(
+            token_id=str(data["token_id"]),
+            subject=str(data["subject"]),
+            issuer=str(data["issuer"]),
+            scopes=tuple(str(s) for s in data.get("scopes", ())),
+            issued_at=float(data.get("issued_at", 0.0)),
+            expires_at=float(data.get("expires_at", 0.0)),
+            signature_b64=str(data.get("signature_b64", "")),
+        )
+
+    def allows(self, scope: str, *, now: float | None = None) -> bool:
+        cur = time.time() if now is None else float(now)
+        if cur > self.expires_at:
+            return False
+        return ("*" in self.scopes) or (scope in self.scopes)
+
+    @classmethod
+    def issue(
+        cls,
+        *,
+        subject: str,
+        issuer: str,
+        scopes: Sequence[str] = ("*",),
+        ttl_s: float = 3600.0,
+        signing_key: bytes | None = None,
+        identity: Any | None = None,
+    ) -> _FallbackCapabilityToken:
+        now = time.time()
+        tok = cls(
+            token_id=secrets.token_hex(12),
+            subject=subject,
+            issuer=issuer,
+            scopes=tuple(scopes),
+            issued_at=now,
+            expires_at=now + float(ttl_s),
+        )
+        msg = tok.payload_bytes()
+        if signing_key is not None:
+            sig = hmac.new(signing_key, msg, hashlib.sha256).digest()
+        elif identity is not None:
+            sig = _identity_sign(identity, msg)
+        else:
+            sig = hashlib.sha256(msg).digest()
+        tok.signature_b64 = base64.b64encode(sig).decode("ascii")
+        return tok
+
+    def verify_signature(self, *, signing_key: bytes | None = None, public_key: bytes | None = None) -> bool:
+        if not self.signature_b64:
+            return False
+        try:
+            sig = base64.b64decode(self.signature_b64.encode("ascii"))
+        except Exception:
+            return False
+        msg = self.payload_bytes()
+        if signing_key is not None:
+            expected = hmac.new(signing_key, msg, hashlib.sha256).digest()
+            return hmac.compare_digest(sig, expected)
+        if public_key is not None and len(sig) == ED25519_SIG_BYTES:
+            return _verify_ed25519_sig(public_key, sig, msg)
+        return False
+
+
+def identity_pubkey_bytes(identity: Any) -> bytes:
+    if hasattr(identity, "public_key_bytes"):
+        return bytes(identity.public_key_bytes)
+    if hasattr(identity, "public_key_b64") and callable(identity.public_key_b64):
+        b64 = str(identity.public_key_b64())
+        if b64.startswith("hmac:"):
+            return base64.b64decode(b64[5:].encode("ascii"))
+        return base64.b64decode(b64.encode("ascii"))
+    return b""
+
+
+def load_security_types() -> tuple[type[Any], type[Any], type[Any]]:
+    """Resolve (NodeIdentity, ReplayGuard, CapabilityToken) lazily with safe built-ins."""
+    ni = rs = ct = None
+    for mod_name in ("nexus.nexter.security", "nexus.nexter", "nexus.security", "nexus.cloud.security"):
+        try:
+            mod = importlib.import_module(mod_name)
+            ni = ni or getattr(mod, "NodeIdentity", None)
+            rs = rs or getattr(mod, "ReplayGuard", None)
+            ct = ct or getattr(mod, "CapabilityToken", None)
+        except Exception:
+            pass
+    return (
+        ni or _FallbackNodeIdentity,
+        rs or _FallbackReplayGuard,
+        ct or _FallbackCapabilityToken,
+    )
 
 
 def shard_key_to_u64(key: str) -> int:
@@ -214,16 +635,47 @@ def make_frame(
     compute_ms: float = 0.0,
     aux_u64: int = 0,
     compute_crc: bool = False,
+    session_key: bytes | None = None,
+    identity: Any | None = None,
 ) -> tuple[bytes, bytes | memoryview]:
+    """Build a 64-byte NXC2 header + payload tuple, optionally signed/CRC-protected."""
+    signed = bool(flags & FLAG_SIGNED)
+    clean_flags = int(flags) & 0xFF
+    reserved = int(encoding) & RESERVED_ENC_MASK
+    out_payload: bytes | memoryview = payload
+
+    if session_key is not None or identity is not None:
+        aad = frame_auth_aad(
+            magic=magic,
+            op=op,
+            req_id=req_id,
+            layer_id=layer_id,
+            expert_id=expert_id,
+            m_tokens=m_tokens,
+            hidden_dim=hidden_dim,
+            ffn_dim=ffn_dim,
+            n_routes=n_routes,
+            status=status,
+            aux_u64=aux_u64,
+        )
+        out_payload, did_sign = sign_frame_payload(
+            payload, session_key=session_key, identity=identity, aad=aad
+        )
+        signed = signed or did_sign
+
+    if signed:
+        reserved |= FLAG_SIGNED
+
     crc = 0
-    if compute_crc and len(payload) > 0:
-        crc = compute_crc32(payload)
-        flags |= FLAG_CRC32_VALID
+    if compute_crc and len(out_payload) > 0:
+        crc = compute_crc32(out_payload)
+        clean_flags |= FLAG_CRC32_VALID
+
     hdr = Nxc2Header(
         magic=magic,
         version=NXC2_VERSION,
         op=op,
-        flags=flags,
+        flags=clean_flags,
         req_id=req_id,
         layer_id=layer_id,
         expert_id=expert_id,
@@ -231,22 +683,29 @@ def make_frame(
         hidden_dim=hidden_dim,
         ffn_dim=ffn_dim,
         n_routes=n_routes,
-        payload_bytes=len(payload),
+        payload_bytes=len(out_payload),
         status=status,
-        reserved=encoding,
+        reserved=reserved,
         compute_ms=compute_ms,
         aux_u64=aux_u64,
         pad_u32=crc,
     ).pack()
-    return hdr, payload
+    return hdr, out_payload
 
 
-async def read_frame(reader: asyncio.StreamReader) -> tuple[Nxc2Header, bytes]:
-    """Read one exact 64-byte-header NXC2/NXR2 frame from an asyncio StreamReader."""
+async def read_frame(
+    reader: asyncio.StreamReader,
+    *,
+    max_payload_bytes: int = MAX_FRAME_PAYLOAD_BYTES,
+) -> tuple[Nxc2Header, bytes]:
+    """Read one exact 64-byte-header NXC2/NXR2 frame with pre-allocation DoS guard."""
     raw_hdr = await reader.readexactly(64)
     hdr = Nxc2Header.unpack(raw_hdr)
     if hdr.magic not in (NXC2_MAGIC_REQ, NXC2_MAGIC_RSP) or hdr.version != NXC2_VERSION:
         raise ValueError(f"Invalid NXC2 header magic={hdr.magic:#x} version={hdr.version}")
+    limit = int(max_payload_bytes)
+    if hdr.payload_bytes > limit:
+        raise PayloadTooLargeError(hdr.payload_bytes, limit)
     payload = await reader.readexactly(hdr.payload_bytes) if hdr.payload_bytes > 0 else b""
     if (hdr.flags & FLAG_CRC32_VALID) and hdr.payload_bytes > 0:
         got = compute_crc32(payload)
@@ -262,14 +721,7 @@ def pack_moe_batch_payload(
     routes_weight: np.ndarray,
     x_bf16_u16: np.ndarray,
 ) -> bytes:
-    """Pack cache-line aligned OP_MOE_BATCH wire body.
-
-    Layout:
-      [0 .. tok_bytes)         : token_ids[M_w] (uint16, padded to 8B)
-      [tok_bytes .. meta_end)  : routes[R_w] (<HHf = 8B each)
-      [meta_end .. x_off)      : 0..63B zero pad so X_unique starts on 64B boundary
-      [x_off .. end)           : X_unique[M_w, H] (uint16 BF16)
-    """
+    """Pack cache-line aligned OP_MOE_BATCH wire body."""
     tids = np.ascontiguousarray(token_ids, dtype=np.uint16).ravel()
     m_w = int(tids.size)
     tok_raw = tids.tobytes()
@@ -333,7 +785,7 @@ def pack_tensor_put_payload(
     meta = struct.pack(
         "<HHBBIIII",
         len(key_b),
-        int(encoding),
+        int(encoding) & RESERVED_ENC_MASK,
         int(mode),
         1 if pin_hot else 0,
         int(rows),
@@ -360,6 +812,45 @@ def unpack_tensor_put_payload(
     return key, encoding, mode, bool(sflags & 1), rows, cols, orig_cols, body
 
 
+def pack_nxar_put_payload(key: str, descriptor: bytes, blob: bytes) -> bytes:
+    """Pack lossless NXAR put payload: key_len(u16), desc_len(u16), blob_len(u32), key, desc, blob."""
+    key_b = key.encode("utf-8")
+    desc_b = bytes(descriptor)
+    blob_b = bytes(blob)
+    hdr = struct.pack("<HHI", len(key_b), len(desc_b), len(blob_b))
+    return hdr + key_b + desc_b + blob_b
+
+
+def unpack_nxar_put_payload(payload: bytes | memoryview) -> tuple[str, bytes, bytes]:
+    """Unpack OP_NXAR_PUT payload -> (key, descriptor_bytes, blob_bytes)."""
+    mv = memoryview(payload)
+    if len(mv) < 8:
+        raise ValueError("Truncated OP_NXAR_PUT payload")
+    klen, dlen, blen = struct.unpack_from("<HHI", mv, 0)
+    end_k = 8 + klen
+    end_d = end_k + dlen
+    end_b = end_d + blen
+    if end_b > len(mv):
+        raise ValueError("OP_NXAR_PUT payload truncated")
+    return bytes(mv[8:end_k]).decode("utf-8"), bytes(mv[end_k:end_d]), bytes(mv[end_d:end_b])
+
+
+def pack_nxar_get_response(descriptor: bytes, blob: bytes) -> bytes:
+    desc_b = bytes(descriptor)
+    blob_b = bytes(blob)
+    return struct.pack("<II", len(desc_b), len(blob_b)) + desc_b + blob_b
+
+
+def unpack_nxar_get_response(payload: bytes | memoryview) -> tuple[bytes, bytes]:
+    mv = memoryview(payload)
+    if len(mv) < 8:
+        raise ValueError("Truncated OP_NXAR_GET response")
+    dlen, blen = struct.unpack_from("<II", mv, 0)
+    if 8 + dlen + blen > len(mv):
+        raise ValueError("OP_NXAR_GET response truncated")
+    return bytes(mv[8 : 8 + dlen]), bytes(mv[8 + dlen : 8 + dlen + blen])
+
+
 def pack_prefetch_list(items: Sequence[tuple[int, int]]) -> bytes:
     if not items:
         return b""
@@ -382,6 +873,7 @@ __all__ = [
     "DTYPE_Q4_0",
     "DTYPE_Q4_K",
     "DTYPE_Q8_0",
+    "ED25519_SIG_BYTES",
     "ENC_NAMES",
     "ENC_TO_QTYPE",
     "FLAG_BF16_X",
@@ -391,7 +883,10 @@ __all__ = [
     "FLAG_PIN_HOT",
     "FLAG_QUANT_SHARD",
     "FLAG_REDUCE_LOCAL",
+    "FLAG_SIGNED",
     "FLAG_XPLANE_SHARD",
+    "HMAC_TAG_BYTES",
+    "MAX_FRAME_PAYLOAD_BYTES",
     "MOE_ROUTE_STRUCT",
     "NXC2_HDR",
     "NXC2_MAGIC_REQ",
@@ -401,23 +896,39 @@ __all__ = [
     "NXC2_VERSION",
     "Nxc2Header",
     "Nxc2Route",
+    "OP_AUTH_HANDSHAKE",
+    "OP_CAP_RENEW",
+    "OP_CRDT_GOSSIP",
     "OP_DENSE_LINEAR",
     "OP_EXPERT_PUT",
     "OP_MOE_BATCH",
+    "OP_NEXTER_JOB",
+    "OP_NXAR_GET",
+    "OP_NXAR_PUT",
+    "OP_PEER_TELEMETRY",
     "OP_PING",
     "OP_PREFETCH_HINT",
     "OP_SHARD_STATUS",
     "OP_SHUTDOWN",
     "OP_STATUS_BITSET",
-    "OP_TENSOR_PUT",
     "OP_TENSOR_PULL",
+    "OP_TENSOR_PUT",
+    "OP_TIER_MIGRATE",
+    "PayloadTooLargeError",
     "QTYPE_TO_ENC",
+    "RESERVED_ENC_MASK",
+    "SIG_SCHEME_ED25519",
+    "SIG_SCHEME_HMAC_SHA256",
+    "STATUS_AUTH_FAILED",
     "STATUS_BAD_CRC",
     "STATUS_BAD_PAYLOAD",
     "STATUS_BUSY",
+    "STATUS_CAP_DENIED",
     "STATUS_INTERNAL_ERR",
     "STATUS_MISSING_SHARD",
     "STATUS_OK",
+    "STATUS_PAYLOAD_TOO_LARGE",
+    "STATUS_REPLAY_DETECTED",
     "TENSOR_ENC_BF16",
     "TENSOR_ENC_BF16_X12",
     "TENSOR_ENC_FP32",
@@ -428,14 +939,25 @@ __all__ = [
     "bf16_u16_to_f32",
     "compute_crc32",
     "f32_to_bf16_u16",
+    "frame_auth_aad",
+    "header_auth_aad",
+    "hkdf_sha256",
+    "identity_pubkey_bytes",
+    "load_security_types",
     "make_frame",
     "pack_moe_batch_payload",
+    "pack_nxar_get_response",
+    "pack_nxar_put_payload",
     "pack_prefetch_list",
     "pack_tensor_put_payload",
     "read_frame",
     "shard_key_to_u64",
+    "sign_frame_payload",
     "tune_tcp_socket",
     "unpack_moe_batch_payload",
+    "unpack_nxar_get_response",
+    "unpack_nxar_put_payload",
     "unpack_prefetch_list",
     "unpack_tensor_put_payload",
+    "verify_frame_payload",
 ]

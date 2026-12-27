@@ -176,6 +176,13 @@ public:
                            uint32_t N,
                            uint32_t K,
                            std::string* err_out = nullptr);
+    bool linear_quant_dev(uint64_t tensor_id,
+                          uint64_t d_x_buf,
+                          uint64_t d_y_buf,
+                          uint32_t M,
+                          uint32_t N,
+                          uint32_t K,
+                          std::string* err_out = nullptr);
     bool has_quant_tensor(uint64_t tensor_id) const noexcept;
     void remove_quant_tensor(uint64_t tensor_id) noexcept;
 

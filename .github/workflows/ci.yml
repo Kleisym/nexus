@@ -1,4 +1,4 @@
-name: NEXUS v25.0 OMNI-CORE CI
+name: NEXUS v28.0 OMNI-SINGULARITY CI
 
 on:
   push:
@@ -28,26 +28,36 @@ jobs:
           import subprocess
           import sys
 
-          # Patterns encoded as ASCII code points to keep audit self-clean.
+          # Patterns encoded as ASCII code points to keep this audit self-clean.
           banned_ci = [
               bytes([113, 119, 101, 110]).decode("ascii"),
               bytes([105, 110, 107, 108, 105, 110, 103]).decode("ascii"),
               bytes([105, 110, 107, 50]).decode("ascii"),
               bytes([107, 111, 108, 105, 116, 105]).decode("ascii"),
+              bytes([107, 111, 108, 105, 116, 105, 95, 98, 117, 105, 108, 100]).decode("ascii"),
               bytes([109, 105, 110, 105, 100, 114, 111, 112]).decode("ascii"),
               bytes([118, 105, 114, 115, 117]).decode("ascii"),
               bytes([108, 111, 99, 97, 108, 97, 112, 105]).decode("ascii"),
               bytes([110, 101, 120, 117, 115, 95, 114, 101, 108, 101, 97, 115, 101]).decode("ascii"),
+              bytes([115, 105, 99, 95, 110, 102, 50, 48, 110, 109, 95, 107, 55, 53]).decode("ascii"),
+              bytes([109, 105, 99, 114, 111, 99, 104, 97, 110, 110, 101, 108, 95, 107, 50, 50]).decode("ascii"),
+              bytes([110, 120, 111, 115]).decode("ascii"),
+              bytes([116, 114, 97, 99, 107, 32, 53, 51]).decode("ascii"),
+              bytes([116, 114, 97, 99, 107, 32, 53, 52]).decode("ascii"),
+              bytes([97, 117, 100, 105, 116, 32, 50, 52]).decode("ascii"),
+              bytes([97, 117, 100, 105, 116, 32, 53, 48]).decode("ascii"),
           ]
           banned_exact = [
               bytes([49, 57, 50, 46, 49, 54, 56, 46]).decode("ascii"),
               bytes([103, 105, 116, 104, 117, 98, 95, 112, 97, 116, 95]).decode("ascii"),
+              bytes([103, 104, 112, 95]).decode("ascii"),
           ]
           win_user_re = re.compile(r"(?i)\b[a-z]:\\(?:users|local|projects|work)\\")
           binary_exts = {
               ".dll", ".so", ".dylib", ".exe", ".lib", ".exp", ".obj", ".o", ".a",
               ".pdb", ".ilk", ".idb", ".spv", ".gguf", ".safetensors", ".nxv",
-              ".nxkv", ".nxw", ".klt", ".pt", ".pth", ".ckpt", ".onnx", ".bin", ".npz",
+              ".nxkv", ".nxar", ".nxw", ".klt", ".pt", ".pth", ".ckpt", ".onnx",
+              ".bin", ".npz",
           }
           so_ver_re = re.compile(r"\.so\.\d+")
 
@@ -85,7 +95,7 @@ jobs:
           print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files.")
 
   build-linux:
-    name: Build & Test (Linux x86-64)
+    name: Build & Test (Linux x86-64, all 4 native TUs)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -95,8 +105,19 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake ninja-build g++
       - name: Configure CMake
         run: cmake -S . -B native/build -G Ninja -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }}
-      - name: Build native library and tests
+      - name: Build native library (all 4 TUs) and nexus_tests
         run: cmake --build native/build --parallel
+      - name: Verify native TU count in CMakeLists.txt
+        shell: python3 {0}
+        run: |
+          import pathlib, re, sys
+          cmake_txt = pathlib.Path("CMakeLists.txt").read_text(encoding="utf-8")
+          tus = re.findall(r"native/[A-Za-z0-9_]+\.cpp", cmake_txt)
+          lib_tus = [t for t in tus if "tests" not in t]
+          print("Detected native library TUs:", lib_tus)
+          if len(lib_tus) < 4:
+              print(f"Expected 4 native library TUs in CMakeLists.txt, found {len(lib_tus)}")
+              sys.exit(1)
       - name: Run native nexus_tests
         run: |
           TEST_BIN=$(find native/build -maxdepth 3 -type f -name "nexus_tests" -executable | head -n 1)
@@ -110,7 +131,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Build & Test (Windows MSVC x64)
+    name: Build & Test (Windows MSVC x64, all 4 native TUs)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -173,7 +194,7 @@ jobs:
           readelf -h "$TEST_PATH" | grep -q "AArch64"
 
   python-tests:
-    name: Python Universal Verification Suite
+    name: Python Universal Verification Suite (18 Tests)
     runs-on: ubuntu-latest
     needs: [build-linux]
     steps:
@@ -190,6 +211,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.1"
-          python -m pip install -e ".[api,dev]"
+          python -m pip install -e ".[api,crypto,planner,dev]"
       - name: Run universal pytest suite
         run: pytest -v bench/test_universal_suite.py

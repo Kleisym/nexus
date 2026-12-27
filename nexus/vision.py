@@ -1,21 +1,16 @@
-"""NEXUS v25.0 Omni-Core — Training-Free Vision & Video Understanding Accelerator.
+"""NEXUS v28.0 OMNI-SINGULARITY — Training-Free Vision & Video Understanding Accelerator.
 
 Pure PyTorch, fully vectorized token compression & deduplication primitives for
-any ViT, CLIP, SigLIP, or VLM visual encoder (2.0x–6.5x typical speedup):
+any ViT, CLIP, SigLIP, or VLM visual encoder:
 
-  - visionzip_compress    : Keeps top-K_d Dominant tokens (attention or L2-salience
-    ranked) and merges remaining background tokens into K_c Contextual Summary
-    tokens via vectorized cosine clustering (`scatter_add_`, zero Python loops).
-  - tome_bipartite_merge  : Vectorized even/odd bipartite cosine matching that
-    merges redundant patch tokens inside ViT blocks.
-  - fastv_prune_tokens    : Prunes lowest-attention visual tokens after early
-    decoder layers (e.g. K=2) while preserving prefix tokens.
-  - temporal_dedup_frames : Keeps full tokens for frame 0 / keyframes and retains
-    only patches with cosine similarity `< cos_thresh` vs the reference frame,
-    returning compact packed tokens + metadata + `reconstruct_frames(...)`.
-  - NexusVisionAccelerator: Unified plug-and-play facade exposing
-    `.compress_image_tokens(...)`, `.compress_video_tokens(...)`,
-    `.wrap_vit(model)`, and `.stats()`.
+  - visionzip_compress           : Dominant + Contextual Summary token compression.
+  - tome_bipartite_merge         : Vectorized bipartite matching tracking proportional
+                                   token-merge size weights (`s_j`) & `log(s_j)` bias.
+  - proportional_attention_bias  : Computes `log(s_j)` bias for proportional attention.
+  - fastv_prune_tokens           : Early-layer attention pruning preserving prefix tokens.
+  - temporal_dedup_frames        : Keyframe + cosine-threshold patch deduplication.
+  - NexusVisionAccelerator       : Callable facade with `auto_hook=True`,
+                                   `hook_vlm_or_vit(model)`, and `unhook()`.
 """
 
 from __future__ import annotations
@@ -23,7 +18,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import Any, Mapping, Sequence
 
 import torch
 import torch.nn as nn
@@ -41,32 +36,20 @@ def visionzip_compress(
     contextual_tokens: int = 16,
     keep_cls: bool = False,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Compress `[B, N, D]` visual tokens into `[B, K_d + K_c, D]` via VisionZip.
-
-    Algorithm (100% vectorized, no loops over N):
-      1. Score each token via `attn_scores` (shape `[B, N]` or `[B, H, Q, N]`/`[B, N, N]`)
-         or L2 salience norm when `attn_scores` is None.
-      2. Select the top-`K_d` **Dominant Tokens** directly (optionally pinning token 0).
-      3. Partition the remaining background tokens into `K_c` **Contextual Summary**
-         clusters by cosine similarity against `K_c` evenly strided background anchors,
-         and average each cluster via `scatter_add_`.
-    """
+    """Compress `[B, N, D]` visual tokens into `[B, K_d + K_c, D]` via VisionZip."""
     if tokens.ndim != 3:
         raise ValueError(f"Expected 3D [B, N, D] tokens, got {tuple(tokens.shape)}")
     b, n, d = tokens.shape
     if n <= 2:
         return tokens, {"orig_tokens": n, "kept_tokens": n, "compression_x": 1.0}
 
-    # Compute per-token importance score [B, N]
     if attn_scores is None:
         scores = tokens.float().norm(dim=-1)
     elif attn_scores.ndim == 2:
         scores = attn_scores.float()
     elif attn_scores.ndim == 3:
-        # [B, Q, N] -> mean over query tokens
         scores = attn_scores.float().mean(dim=1)
     elif attn_scores.ndim == 4:
-        # [B, H, Q, N] -> mean over heads and queries
         scores = attn_scores.float().mean(dim=(1, 2))
     else:
         raise ValueError(f"Unsupported attn_scores shape: {tuple(attn_scores.shape)}")
@@ -87,16 +70,14 @@ def visionzip_compress(
     if k_dom + k_ctx >= n:
         return tokens, {"orig_tokens": n, "kept_tokens": n, "dominant": k_dom, "contextual": rem, "compression_x": 1.0}
 
-    # Sort descending once -> top k_dom dominant, rest background
     order = torch.argsort(scores, dim=-1, descending=True)
     dom_idx = order[:, :k_dom]
-    bg_idx = order[:, k_dom:]  # [B, rem]
+    bg_idx = order[:, k_dom:]
 
-    dom_idx_exp = dom_idx.unsqueeze(-1).expand(-1, -1, d)
-    dom_tokens = torch.gather(tokens, dim=1, index=dom_idx_exp)  # [B, k_dom, D]
+    dom_tokens = torch.gather(tokens, dim=1, index=dom_idx.unsqueeze(-1).expand(-1, -1, d))
 
     if k_ctx == 0:
-        info = {
+        return dom_tokens, {
             "orig_tokens": n,
             "kept_tokens": k_dom,
             "dominant": k_dom,
@@ -104,30 +85,22 @@ def visionzip_compress(
             "compression_x": round(n / max(1, k_dom), 3),
             "dominant_indices": dom_idx,
         }
-        return dom_tokens, info
 
-    bg_idx_exp = bg_idx.unsqueeze(-1).expand(-1, -1, d)
-    bg_tokens = torch.gather(tokens, dim=1, index=bg_idx_exp)  # [B, rem, D]
-
-    # Vectorized cosine assignment to K_c strided anchors within background tokens
+    bg_tokens = torch.gather(tokens, dim=1, index=bg_idx.unsqueeze(-1).expand(-1, -1, d))
     anchor_pos = torch.linspace(0, rem - 1, steps=k_ctx, device=tokens.device).long()
-    anchors = bg_tokens.index_select(dim=1, index=anchor_pos)  # [B, k_ctx, D]
+    anchors = bg_tokens.index_select(dim=1, index=anchor_pos)
 
     bg_norm = F.normalize(bg_tokens.float(), dim=-1, eps=1e-6)
     anc_norm = F.normalize(anchors.float(), dim=-1, eps=1e-6)
-    sim = torch.bmm(bg_norm, anc_norm.transpose(1, 2))  # [B, rem, k_ctx]
-    assign = sim.argmax(dim=-1)  # [B, rem]
+    sim = torch.bmm(bg_norm, anc_norm.transpose(1, 2))
+    assign = sim.argmax(dim=-1)
 
-    # Scatter-add accumulate cluster sums & counts in parallel
     acc_dtype = torch.float32 if tokens.dtype in (torch.float16, torch.bfloat16) else tokens.dtype
     ctx_sum = torch.zeros((b, k_ctx, d), device=tokens.device, dtype=acc_dtype)
     ctx_cnt = torch.zeros((b, k_ctx, 1), device=tokens.device, dtype=acc_dtype)
-    assign_exp = assign.unsqueeze(-1).expand(-1, -1, d)
-    ctx_sum.scatter_add_(dim=1, index=assign_exp, src=bg_tokens.to(acc_dtype))
-    ones = torch.ones((b, rem, 1), device=tokens.device, dtype=acc_dtype)
-    ctx_cnt.scatter_add_(dim=1, index=assign.unsqueeze(-1), src=ones)
+    ctx_sum.scatter_add_(dim=1, index=assign.unsqueeze(-1).expand(-1, -1, d), src=bg_tokens.to(acc_dtype))
+    ctx_cnt.scatter_add_(dim=1, index=assign.unsqueeze(-1), src=torch.ones((b, rem, 1), device=tokens.device, dtype=acc_dtype))
 
-    # Guard empty clusters cleanly with anchor fallback
     empty_mask = ctx_cnt == 0
     ctx_tokens = ctx_sum / ctx_cnt.clamp_min(1.0)
     if empty_mask.any():
@@ -136,7 +109,7 @@ def visionzip_compress(
 
     out = torch.cat([dom_tokens, ctx_tokens], dim=1)
     kept = out.shape[1]
-    info = {
+    return out, {
         "orig_tokens": n,
         "kept_tokens": kept,
         "dominant": k_dom,
@@ -144,12 +117,16 @@ def visionzip_compress(
         "compression_x": round(n / max(1, kept), 3),
         "dominant_indices": dom_idx,
     }
-    return out, info
 
 
 # ---------------------------------------------------------------------------
-# 2. ToMe: Fast Vectorized Even/Odd Bipartite Token Merging
+# 2. ToMe: Proportional-Size Bipartite Token Merging + log(s_j) Bias
 # ---------------------------------------------------------------------------
+def proportional_attention_bias(size_weights: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Compute additive proportional attention bias `log(s_j)` for merged tokens `[B, N, 1]`."""
+    return torch.log(size_weights.float().clamp_min(eps))
+
+
 def tome_bipartite_merge(
     tokens: torch.Tensor,
     r: int | None = None,
@@ -157,82 +134,92 @@ def tome_bipartite_merge(
     merge_ratio: float = 0.3,
     keep_cls: bool = False,
     metric: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, int]:
-    """Merge `r` most similar even->odd patch token pairs via vectorized bipartite matching.
+    size_weights: torch.Tensor | None = None,
+    return_sizes: bool = False,
+) -> tuple[torch.Tensor, int] | tuple[torch.Tensor, int, torch.Tensor]:
+    """Merge `r` most similar even->odd patch token pairs with proportional size weighting.
 
-    Args:
-      tokens      : `[B, N, D]` hidden-state tensor.
-      r           : Number of tokens to remove (defaults to `int(N * merge_ratio)`).
-      merge_ratio : Fraction of tokens to merge when `r` is None.
-      keep_cls    : Preserve token 0 untouched (never merged).
-      metric      : Optional `[B, N, M]` keys/features for cosine similarity (defaults to `tokens`).
-
-    Returns:
-      (merged_tokens `[B, N - r_actual, D]`, r_actual)
+    When `size_weights` (`[B, N, 1]`) is supplied, merged token representations use
+    size-weighted averaging `(s_j * x_j + sum_{i->j} s_i * x_i) / (s_j + sum_{i->j} s_i)`
+    and updated weights `s'_j` are returned when `return_sizes=True`.
     """
     if tokens.ndim != 3:
         raise ValueError(f"Expected 3D [B, N, D] tokens, got {tuple(tokens.shape)}")
     b, n, d = tokens.shape
+    acc_dtype = torch.float32 if tokens.dtype in (torch.float16, torch.bfloat16) else tokens.dtype
+    cur_sizes = (
+        size_weights.to(device=tokens.device, dtype=acc_dtype)
+        if size_weights is not None
+        else torch.ones((b, n, 1), device=tokens.device, dtype=acc_dtype)
+    )
     if n <= 2:
-        return tokens, 0
+        return (tokens, 0, cur_sizes) if return_sizes else (tokens, 0)
 
     cls_tok: torch.Tensor | None = None
+    cls_size: torch.Tensor | None = None
     work_tok = tokens
     work_met = tokens if metric is None else metric
+    work_sz = cur_sizes
     if keep_cls:
         cls_tok = tokens[:, :1, :]
+        cls_size = cur_sizes[:, :1, :]
         work_tok = tokens[:, 1:, :]
         work_met = work_met[:, 1:, :]
+        work_sz = cur_sizes[:, 1:, :]
 
     nw = work_tok.shape[1]
     if nw < 2:
-        return tokens, 0
+        return (tokens, 0, cur_sizes) if return_sizes else (tokens, 0)
 
-    # Partition even (src) and odd (dst) tokens
-    a_idx_len = nw // 2  # odd slots are dst = 1, 3, 5, ...
+    a_idx_len = nw // 2
     src_max = nw - a_idx_len
-    if r is None:
-        r_target = int(round(nw * float(merge_ratio)))
-    else:
-        r_target = int(r)
+    r_target = int(round(nw * float(merge_ratio))) if r is None else int(r)
     r_actual = max(0, min(r_target, src_max - (1 if src_max == 1 else 0), a_idx_len))
     if r_actual <= 0:
-        return tokens, 0
+        return (tokens, 0, cur_sizes) if return_sizes else (tokens, 0)
 
-    src_tok = work_tok[:, ::2, :]  # [B, Na, D]
-    dst_tok = work_tok[:, 1::2, :]  # [B, Nb, D]
+    src_tok = work_tok[:, ::2, :]
+    dst_tok = work_tok[:, 1::2, :]
+    src_sz = work_sz[:, ::2, :]
+    dst_sz = work_sz[:, 1::2, :]
+
     src_m = F.normalize(work_met[:, ::2, :].float(), dim=-1, eps=1e-6)
     dst_m = F.normalize(work_met[:, 1::2, :].float(), dim=-1, eps=1e-6)
 
-    # Vectorized bipartite cosine matrix [B, Na, Nb]
     scores = torch.bmm(src_m, dst_m.transpose(1, 2))
-    node_max, node_idx = scores.max(dim=-1)  # [B, Na] each src's best dst
+    node_max, node_idx = scores.max(dim=-1)
 
-    # Select top-r most similar src tokens to merge into their best dst token
     edge_order = torch.argsort(node_max, dim=-1, descending=True)
-    merge_pos = edge_order[:, :r_actual]       # [B, r]
-    unmerge_pos = edge_order[:, r_actual:]     # [B, Na - r]
+    merge_pos = edge_order[:, :r_actual]
+    unmerge_pos = edge_order[:, r_actual:]
 
-    # Gather unmerged src tokens
-    unmerge_exp = unmerge_pos.unsqueeze(-1).expand(-1, -1, d)
-    src_keep = torch.gather(src_tok, dim=1, index=unmerge_exp)
+    src_keep = torch.gather(src_tok, dim=1, index=unmerge_pos.unsqueeze(-1).expand(-1, -1, d))
+    src_keep_sz = torch.gather(src_sz, dim=1, index=unmerge_pos.unsqueeze(-1))
 
-    # Gather merged src tokens and their target dst indices, then average into dst
-    merge_exp = merge_pos.unsqueeze(-1).expand(-1, -1, d)
-    src_merge = torch.gather(src_tok, dim=1, index=merge_exp)  # [B, r, D]
-    dst_targets = torch.gather(node_idx, dim=1, index=merge_pos)  # [B, r]
+    src_merge = torch.gather(src_tok, dim=1, index=merge_pos.unsqueeze(-1).expand(-1, -1, d))
+    src_merge_sz = torch.gather(src_sz, dim=1, index=merge_pos.unsqueeze(-1))
+    dst_targets = torch.gather(node_idx, dim=1, index=merge_pos)
 
-    acc_dtype = torch.float32 if tokens.dtype in (torch.float16, torch.bfloat16) else tokens.dtype
-    dst_sum = dst_tok.to(acc_dtype).clone()
-    dst_cnt = torch.ones((b, dst_tok.shape[1], 1), device=tokens.device, dtype=acc_dtype)
-    dst_sum.scatter_add_(dim=1, index=dst_targets.unsqueeze(-1).expand(-1, -1, d), src=src_merge.to(acc_dtype))
-    dst_cnt.scatter_add_(dim=1, index=dst_targets.unsqueeze(-1), src=torch.ones((b, r_actual, 1), device=tokens.device, dtype=acc_dtype))
-    dst_merged = (dst_sum / dst_cnt).to(tokens.dtype)
+    dst_sum = dst_tok.to(acc_dtype) * dst_sz
+    dst_cnt = dst_sz.clone()
+    dst_sum.scatter_add_(
+        dim=1,
+        index=dst_targets.unsqueeze(-1).expand(-1, -1, d),
+        src=src_merge.to(acc_dtype) * src_merge_sz,
+    )
+    dst_cnt.scatter_add_(dim=1, index=dst_targets.unsqueeze(-1), src=src_merge_sz)
+    dst_merged = (dst_sum / dst_cnt.clamp_min(1e-6)).to(tokens.dtype)
 
-    parts = [src_keep, dst_merged]
-    if cls_tok is not None:
-        parts.insert(0, cls_tok)
-    return torch.cat(parts, dim=1), r_actual
+    tok_parts = [src_keep, dst_merged]
+    sz_parts = [src_keep_sz, dst_cnt]
+    if cls_tok is not None and cls_size is not None:
+        tok_parts.insert(0, cls_tok)
+        sz_parts.insert(0, cls_size)
+    out_tok = torch.cat(tok_parts, dim=1)
+    out_sz = torch.cat(sz_parts, dim=1)
+    if return_sizes:
+        return out_tok, r_actual, out_sz
+    return out_tok, r_actual
 
 
 # ---------------------------------------------------------------------------
@@ -245,17 +232,7 @@ def fastv_prune_tokens(
     keep_ratio: float = 0.25,
     keep_prefix: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Prune lowest-attention visual tokens after an early decoder layer (FastV).
-
-    Args:
-      tokens      : `[B, N, D]` sequence tensor.
-      attn_weights: `[B, N]`, `[B, Q, N]`, or `[B, H, Q, N]` attention distribution.
-      keep_ratio  : Fraction of non-prefix tokens to keep.
-      keep_prefix : Leading prefix tokens always retained (e.g. CLS or system prompt).
-
-    Returns:
-      (pruned_tokens `[B, keep_prefix + K, D]`, kept_indices `[B, keep_prefix + K]`)
-    """
+    """Prune lowest-attention visual tokens after an early decoder layer (FastV)."""
     if tokens.ndim != 3:
         raise ValueError(f"Expected 3D [B, N, D] tokens, got {tuple(tokens.shape)}")
     b, n, d = tokens.shape
@@ -277,7 +254,6 @@ def fastv_prune_tokens(
     k_tail = max(1, min(tail_n, int(math.ceil(tail_n * float(keep_ratio)))))
     tail_scores = scores[:, p:]
     _, rel_top = torch.topk(tail_scores, k=k_tail, dim=-1, largest=True, sorted=False)
-    # Restore original spatial/causal order for downstream positional consistency
     rel_top, _ = torch.sort(rel_top, dim=-1)
     tail_idx = rel_top + p
 
@@ -300,22 +276,17 @@ def temporal_dedup_frames(
     cos_thresh: float = 0.92,
     keyframe_interval: int = 8,
 ) -> tuple[torch.Tensor, dict[str, Any], dict[str, Any]]:
-    """Deduplicate static/redundant patches across video frames `[T, N, D]`.
-
-    Frame 0 and every `keyframe_interval`-th frame are kept in full. For each
-    intermediate frame `t`, only patches with `cos_sim(f_t[p], f_ref[p]) < cos_thresh`
-    are retained in the packed stream; unchanged patches reference `f_ref[p]`.
-
-    Returns:
-      (packed_tokens `[M, D]`, metadata, stats)
-      where `reconstruct_frames(packed_tokens, metadata)` restores `[T, N, D]`.
-    """
+    """Deduplicate static/redundant patches across video frames `[T, N, D]`."""
     if frames_tokens.ndim != 3:
         raise ValueError(f"Expected 3D [T, N, D] frames_tokens, got {tuple(frames_tokens.shape)}")
     t_len, n_patches, d_dim = frames_tokens.shape
     if t_len == 0:
         empty = frames_tokens.reshape(0, d_dim)
-        return empty, {"shape": (0, n_patches, d_dim), "frames": []}, {"orig_tokens": 0, "packed_tokens": 0, "compression_x": 1.0}
+        return (
+            empty,
+            {"shape": (0, n_patches, d_dim), "frames": []},
+            {"orig_tokens": 0, "packed_tokens": 0, "compression_x": 1.0},
+        )
 
     normed = F.normalize(frames_tokens.float(), dim=-1, eps=1e-6)
     packed_chunks: list[torch.Tensor] = []
@@ -342,9 +313,8 @@ def temporal_dedup_frames(
             ref_idx = t
             kf_count += 1
         else:
-            cos_sim = (normed[t] * normed[ref_idx]).sum(dim=-1)  # [N]
-            keep_mask = cos_sim < float(cos_thresh)
-            keep_pos = torch.nonzero(keep_mask, as_tuple=False).squeeze(-1)
+            cos_sim = (normed[t] * normed[ref_idx]).sum(dim=-1)
+            keep_pos = torch.nonzero(cos_sim < float(cos_thresh), as_tuple=False).squeeze(-1)
             cnt = int(keep_pos.numel())
             if cnt > 0:
                 packed_chunks.append(frames_tokens[t].index_select(0, keep_pos))
@@ -399,7 +369,7 @@ def reconstruct_frames(packed_tokens: torch.Tensor, metadata: Mapping[str, Any])
 
 
 # ---------------------------------------------------------------------------
-# 5. Unified NexusVisionAccelerator & ViT Block Wrapper
+# 5. Unified Callable NexusVisionAccelerator with Forward Hooks
 # ---------------------------------------------------------------------------
 class _ToMeBlockWrapper(nn.Module):
     """Wraps a ViT block to merge redundant tokens right after execution."""
@@ -415,15 +385,27 @@ class _ToMeBlockWrapper(nn.Module):
         if not self._accel.enabled:
             return out
         if torch.is_tensor(out) and out.ndim == 3:
-            merged, removed = tome_bipartite_merge(
-                out, merge_ratio=self.merge_ratio, keep_cls=self._accel.keep_cls
+            merged, removed, sz = tome_bipartite_merge(
+                out,
+                merge_ratio=self.merge_ratio,
+                keep_cls=self._accel.keep_cls,
+                size_weights=self._accel._active_sizes,
+                return_sizes=True,
             )
+            self._accel._active_sizes = sz
+            self._accel.last_attn_log_bias = proportional_attention_bias(sz)
             self._accel._tome_removed += removed
             return merged
         if isinstance(out, tuple) and len(out) > 0 and torch.is_tensor(out[0]) and out[0].ndim == 3:
-            merged, removed = tome_bipartite_merge(
-                out[0], merge_ratio=self.merge_ratio, keep_cls=self._accel.keep_cls
+            merged, removed, sz = tome_bipartite_merge(
+                out[0],
+                merge_ratio=self.merge_ratio,
+                keep_cls=self._accel.keep_cls,
+                size_weights=self._accel._active_sizes,
+                return_sizes=True,
             )
+            self._accel._active_sizes = sz
+            self._accel.last_attn_log_bias = proportional_attention_bias(sz)
             self._accel._tome_removed += removed
             return (merged, *out[1:])
         return out
@@ -439,15 +421,7 @@ class _VisionCounters:
 
 
 class NexusVisionAccelerator:
-    """Plug-and-play visual token accelerator for any ViT / CLIP / SigLIP / VLM encoder.
-
-    Methods:
-      - `"visionzip"`      : Dominant + Contextual Summary token compression.
-      - `"tome"`           : Bipartite even/odd patch merging.
-      - `"fastv"`          : Early-layer attention pruning.
-      - `"visionzip_tome"` : Combines ToMe reduction followed by VisionZip (default).
-      - `"none"`           : Pass-through baseline.
-    """
+    """Callable plug-and-play visual token accelerator for ViT / CLIP / SigLIP / VLM models."""
 
     def __init__(
         self,
@@ -458,9 +432,12 @@ class NexusVisionAccelerator:
         contextual_tokens: int = 16,
         merge_ratio: float = 0.30,
         fastv_keep_ratio: float = 0.25,
+        fastv_layer_idx: int = 2,
+        fastv_keep_prefix: int = 1,
         cos_thresh: float = 0.92,
         keyframe_interval: int = 8,
         keep_cls: bool = False,
+        auto_hook: bool = True,
     ) -> None:
         valid = {"visionzip", "tome", "fastv", "visionzip_tome", "none"}
         if method not in valid:
@@ -471,17 +448,202 @@ class NexusVisionAccelerator:
         self.contextual_tokens = int(contextual_tokens)
         self.merge_ratio = float(merge_ratio)
         self.fastv_keep_ratio = float(fastv_keep_ratio)
+        self.fastv_layer_idx = max(0, int(fastv_layer_idx))
+        self.fastv_keep_prefix = max(0, int(fastv_keep_prefix))
         self.cos_thresh = float(cos_thresh)
         self.keyframe_interval = int(keyframe_interval)
         self.keep_cls = bool(keep_cls)
         self.enabled: bool = method != "none"
+
         self._counters = _VisionCounters()
         self._tome_removed: int = 0
         self._wrapped_block_count: int = 0
+        self._hook_handles: list[Any] = []
+        self._hooked_summary: dict[str, int] = {"tome_blocks": 0, "visionzip_encoders": 0, "fastv_layers": 0}
+        self._active_sizes: torch.Tensor | None = None
+        self.last_attn_log_bias: torch.Tensor | None = None
+
+        if model is not None and auto_hook and self.enabled:
+            self.hook_vlm_or_vit(model)
 
     def reset_stats(self) -> None:
         self._counters = _VisionCounters()
         self._tome_removed = 0
+        self._active_sizes = None
+        self.last_attn_log_bias = None
+
+    def _make_tome_hook(self, per_block_ratio: float):
+        def _hook(_mod: nn.Module, _inp: Any, out: Any) -> Any:
+            if not self.enabled:
+                return out
+            tensor = out[0] if (isinstance(out, tuple) and len(out) > 0 and torch.is_tensor(out[0])) else out
+            if not (torch.is_tensor(tensor) and tensor.ndim == 3 and tensor.shape[1] > 4):
+                return out
+            sz_in = self._active_sizes
+            if sz_in is not None and sz_in.shape[:2] != tensor.shape[:2]:
+                sz_in = None
+            merged, rem, sz_out = tome_bipartite_merge(
+                tensor,
+                merge_ratio=per_block_ratio,
+                keep_cls=self.keep_cls,
+                size_weights=sz_in,
+                return_sizes=True,
+            )
+            self._active_sizes = sz_out
+            self.last_attn_log_bias = proportional_attention_bias(sz_out)
+            self._tome_removed += rem
+            self._counters.orig_tokens += int(tensor.shape[0] * tensor.shape[1])
+            self._counters.kept_tokens += int(merged.shape[0] * merged.shape[1])
+            if isinstance(out, tuple):
+                return (merged, *out[1:])
+            return merged
+
+        return _hook
+
+    def _make_visionzip_hook(self):
+        def _hook(_mod: nn.Module, _inp: Any, out: Any) -> Any:
+            if not self.enabled:
+                return out
+            tensor = out[0] if (isinstance(out, tuple) and len(out) > 0 and torch.is_tensor(out[0])) else out
+            if not (torch.is_tensor(tensor) and tensor.ndim == 3 and tensor.shape[1] > 2):
+                return out
+            comp, _ = visionzip_compress(
+                tensor,
+                dominant_ratio=self.dominant_ratio,
+                contextual_tokens=self.contextual_tokens,
+                keep_cls=self.keep_cls,
+            )
+            self._counters.orig_tokens += int(tensor.shape[0] * tensor.shape[1])
+            self._counters.kept_tokens += int(comp.shape[0] * comp.shape[1])
+            if isinstance(out, tuple):
+                return (comp, *out[1:])
+            return comp
+
+        return _hook
+
+    def _make_fastv_hook(self):
+        def _hook(_mod: nn.Module, _inp: Any, out: Any) -> Any:
+            if not self.enabled:
+                return out
+            tensor = out[0] if (isinstance(out, tuple) and len(out) > 0 and torch.is_tensor(out[0])) else out
+            if not (torch.is_tensor(tensor) and tensor.ndim == 3 and tensor.shape[1] > self.fastv_keep_prefix + 1):
+                return out
+            # Use attention weights from tuple[1] if emitted, else L2 salience proxy
+            attn_w = None
+            if isinstance(out, tuple) and len(out) > 1 and torch.is_tensor(out[1]):
+                cand = out[1]
+                if cand.ndim in (2, 3, 4) and cand.shape[-1] == tensor.shape[1]:
+                    attn_w = cand
+            if attn_w is None:
+                attn_w = tensor.float().norm(dim=-1)
+            pruned, _ = fastv_prune_tokens(
+                tensor,
+                attn_w,
+                keep_ratio=self.fastv_keep_ratio,
+                keep_prefix=self.fastv_keep_prefix,
+            )
+            self._counters.orig_tokens += int(tensor.shape[0] * tensor.shape[1])
+            self._counters.kept_tokens += int(pruned.shape[0] * pruned.shape[1])
+            if isinstance(out, tuple):
+                return (pruned, *out[1:])
+            return pruned
+
+        return _hook
+
+    def hook_vlm_or_vit(self, model: nn.Module | None = None) -> dict[str, int]:
+        """Attach ToMe, VisionZip, and FastV PyTorch forward hooks cleanly."""
+        target = model if model is not None else self.model
+        if target is None:
+            raise ValueError("Provide a ViT or VLM nn.Module to hook_vlm_or_vit()")
+        self.unhook()
+        self.model = target
+
+        counts = {"tome_blocks": 0, "visionzip_encoders": 0, "fastv_layers": 0}
+        # 1. VisionZip hook on visual encoder submodules
+        if self.method in ("visionzip", "visionzip_tome"):
+            enc_names = ("vision_tower", "vision_encoder", "visual", "image_encoder")
+            for name, mod in target.named_modules():
+                tail = name.split(".")[-1].lower()
+                if name != "" and tail in enc_names:
+                    self._hook_handles.append(mod.register_forward_hook(self._make_visionzip_hook()))
+                    counts["visionzip_encoders"] += 1
+
+        # 2. ToMe hook on composite ViT blocks (skip bare Linear/LayerNorm to stay residual-safe)
+        if self.method in ("tome", "visionzip_tome"):
+            for path in ("blocks", "layers", "encoder.layers"):
+                parts = path.split(".")
+                parent = target
+                ok = True
+                for part in parts[:-1]:
+                    if hasattr(parent, part):
+                        parent = getattr(parent, part)
+                    else:
+                        ok = False
+                        break
+                if not ok or not hasattr(parent, parts[-1]):
+                    continue
+                seq = getattr(parent, parts[-1])
+                if isinstance(seq, (nn.ModuleList, list)) and len(seq) > 0:
+                    composite = [
+                        blk
+                        for blk in seq
+                        if isinstance(blk, nn.Module)
+                        and not isinstance(blk, (nn.Linear, nn.LayerNorm, nn.Dropout, nn.Identity))
+                        and len(list(blk.children())) > 0
+                    ]
+                    if composite:
+                        per_blk = min(0.25, self.merge_ratio / max(1, len(composite)) * 2.0) if len(composite) > 2 else self.merge_ratio
+                        for i, blk in enumerate(composite):
+                            if i % 2 == 0:
+                                self._hook_handles.append(blk.register_forward_hook(self._make_tome_hook(per_blk)))
+                                counts["tome_blocks"] += 1
+                        break
+
+        # 3. FastV hook after early decoder layer K=self.fastv_layer_idx (default 2)
+        if self.method in ("fastv", "visionzip_tome"):
+            for dec_path in ("decoder.layers", "language_model.model.layers", "language_model.layers", "model.layers", "decoder.blocks"):
+                parts = dec_path.split(".")
+                parent = target
+                ok = True
+                for part in parts:
+                    if hasattr(parent, part):
+                        parent = getattr(parent, part)
+                    else:
+                        ok = False
+                        break
+                if ok and isinstance(parent, (nn.ModuleList, list)) and len(parent) > self.fastv_layer_idx:
+                    layer = parent[self.fastv_layer_idx]
+                    if isinstance(layer, nn.Module):
+                        self._hook_handles.append(layer.register_forward_hook(self._make_fastv_hook()))
+                        counts["fastv_layers"] += 1
+                        break
+
+        self._hooked_summary = counts
+        return dict(counts)
+
+    def unhook(self) -> None:
+        """Remove all registered PyTorch forward hooks and clear temporary merge weights."""
+        for h in self._hook_handles:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        self._hook_handles.clear()
+        self._active_sizes = None
+        self.last_attn_log_bias = None
+        self._hooked_summary = {"tome_blocks": 0, "visionzip_encoders": 0, "fastv_layers": 0}
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Callable entry point for hooked ViT/VLM models or direct `[B, N, D]` token compression."""
+        t0 = time.perf_counter()
+        self._active_sizes = None
+        if self.model is not None:
+            out = self.model(*args, **kwargs)
+            self._counters.elapsed_ms += (time.perf_counter() - t0) * 1000.0
+            return out
+        if args and torch.is_tensor(args[0]) and args[0].ndim == 3:
+            return self.compress_image_tokens(args[0], attn_scores=kwargs.get("attn_scores"))
+        raise ValueError("NexusVisionAccelerator requires an attached model or a 3D [B, N, D] token tensor")
 
     def compress_image_tokens(
         self,
@@ -496,7 +658,11 @@ class NexusVisionAccelerator:
 
         if self.enabled and orig_n > 2:
             if self.method == "tome":
-                out, rem = tome_bipartite_merge(out, merge_ratio=self.merge_ratio, keep_cls=self.keep_cls)
+                out, rem, sz = tome_bipartite_merge(
+                    out, merge_ratio=self.merge_ratio, keep_cls=self.keep_cls, return_sizes=True
+                )
+                self._active_sizes = sz
+                self.last_attn_log_bias = proportional_attention_bias(sz)
                 extra["tome_removed"] = rem
             elif self.method == "visionzip":
                 out, vz_info = visionzip_compress(
@@ -508,7 +674,11 @@ class NexusVisionAccelerator:
                 )
                 extra["visionzip"] = {k: v for k, v in vz_info.items() if k != "dominant_indices"}
             elif self.method == "visionzip_tome":
-                out, rem = tome_bipartite_merge(out, merge_ratio=self.merge_ratio, keep_cls=self.keep_cls)
+                out, rem, sz = tome_bipartite_merge(
+                    out, merge_ratio=self.merge_ratio, keep_cls=self.keep_cls, return_sizes=True
+                )
+                self._active_sizes = sz
+                self.last_attn_log_bias = proportional_attention_bias(sz)
                 extra["tome_removed"] = rem
                 out, vz_info = visionzip_compress(
                     out,
@@ -531,14 +701,13 @@ class NexusVisionAccelerator:
         self._counters.orig_tokens += orig_n * tokens.shape[0]
         self._counters.kept_tokens += kept_n * tokens.shape[0]
         self._counters.elapsed_ms += (time.perf_counter() - t0) * 1000.0
-        info = {
+        return out, {
             "method": self.method,
             "orig_tokens": orig_n,
             "kept_tokens": kept_n,
             "compression_x": round(orig_n / max(1, kept_n), 3),
             **extra,
         }
-        return out, info
 
     def compress_video_tokens(
         self,
@@ -581,7 +750,7 @@ class NexusVisionAccelerator:
         attr_candidates: Sequence[str] = ("blocks", "layers", "encoder.layers"),
         merge_ratio_per_block: float | None = None,
     ) -> nn.Module:
-        """Automatically wrap transformer block lists inside a ViT model with ToMe merging."""
+        """Wrap transformer block lists inside a ViT model with proportional ToMe merging."""
         target = model if model is not None else self.model
         if target is None:
             raise ValueError("Provide a ViT nn.Module to wrap_vit()")
@@ -605,7 +774,6 @@ class NexusVisionAccelerator:
             if hasattr(parent, leaf):
                 seq = getattr(parent, leaf)
                 if isinstance(seq, (nn.ModuleList, list)) and len(seq) > 0:
-                    # Apply ToMe on middle-to-late blocks gently to avoid collapsing tokens to 1
                     per_blk = min(0.25, ratio / max(1, len(seq)) * 2.0) if len(seq) > 2 else ratio
                     new_list = nn.ModuleList(
                         [
@@ -620,6 +788,9 @@ class NexusVisionAccelerator:
         self._wrapped_block_count += wrapped_any
         return target
 
+    def report(self) -> dict[str, Any]:
+        return self.stats()
+
     def stats(self) -> dict[str, Any]:
         orig = self._counters.orig_tokens
         kept = self._counters.kept_tokens
@@ -632,6 +803,7 @@ class NexusVisionAccelerator:
             "overall_compression_x": round(orig / max(1, kept), 3) if orig > 0 else 1.0,
             "tome_tokens_removed": self._tome_removed,
             "wrapped_blocks": self._wrapped_block_count,
+            "hooks": dict(self._hooked_summary),
             "elapsed_ms": round(self._counters.elapsed_ms, 3),
         }
 
@@ -639,6 +811,7 @@ class NexusVisionAccelerator:
 __all__ = [
     "NexusVisionAccelerator",
     "fastv_prune_tokens",
+    "proportional_attention_bias",
     "reconstruct_frames",
     "temporal_dedup_frames",
     "tome_bipartite_merge",

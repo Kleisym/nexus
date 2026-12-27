@@ -1,12 +1,20 @@
-"""NEXUS v25.0 OMNI-CORE — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v28.0 OMNI-SINGULARITY — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
-__version__ = "25.0.0"
+__version__ = "28.0.0"
 
 from .accelerate import AcceleratedModel, NexusOnnxAccelerator, accelerate
+from .engine import (
+    GenerationResult,
+    ModelWeightLoader,
+    NexusEngine,
+    NexusSession,
+    StreamDelta,
+)
 from .gguf_loader import GGMLType, GGUFReader, GGUFTensorInfo, write_gguf_v3
 from .kv_turbo import NexusKvTurbo, fwht
 from .mobile_sparse import DeviceProfile, MobileSparseEngine
+from .native_ffi import TmacQ2Matrix
 from .spec_engine import NexusSpecEngine
 from .universal_adapter import (
     NexusLinear,
@@ -22,6 +30,18 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "NexusAudioAccelerator": (".audio", "NexusAudioAccelerator"),
     "NexusCloudCoordinator": (".cloud.coordinator", "NexusCloudCoordinator"),
     "OmniPlanner": (".core.planner", "OmniPlanner"),
+    # v28 runtime & nexter control-plane exports
+    "Nexus": (".nexter", "Nexus"),
+    "NexusRuntime": (".nexter", "NexusRuntime"),
+    "NexterControlPlane": (".nexter", "NexterControlPlane"),
+    "NxarVault": (".nexter", "NxarVault"),
+    "EntropyGate": (".nexter", "EntropyGate"),
+    "QualityBudget": (".nexter", "QualityBudget"),
+    "NodeIdentity": (".nexter", "NodeIdentity"),
+    "CapabilityToken": (".nexter", "CapabilityToken"),
+    "MeshStateCRDT": (".nexter", "MeshStateCRDT"),
+    "NexterVector": (".nexter", "NexterVector"),
+    "NexterBlockDescriptor": (".nexter", "NexterBlockDescriptor"),
 }
 
 
@@ -36,6 +56,8 @@ def __getattr__(name: str):
         mod = importlib.import_module(mod_name, package=__name__)
         return getattr(mod, attr_name)
     except Exception as exc:
+        if name == "Nexus":
+            return NexusEngine
         raise ImportError(f"Optional export {name!r} is unavailable ({mod_name}): {exc}") from exc
 
 
@@ -57,9 +79,26 @@ __all__ = [
     "DeviceProfile",
     "NexusKvTurbo",
     "fwht",
+    "TmacQ2Matrix",
+    "NexusEngine",
+    "NexusSession",
+    "GenerationResult",
+    "StreamDelta",
+    "ModelWeightLoader",
     "NexusDiffusionAccelerator",
     "NexusVisionAccelerator",
     "NexusAudioAccelerator",
     "NexusCloudCoordinator",
     "OmniPlanner",
+    "Nexus",
+    "NexusRuntime",
+    "NexterControlPlane",
+    "NxarVault",
+    "EntropyGate",
+    "QualityBudget",
+    "NodeIdentity",
+    "CapabilityToken",
+    "MeshStateCRDT",
+    "NexterVector",
+    "NexterBlockDescriptor",
 ]

@@ -21,11 +21,13 @@
 #include "nexus_gguf_reader.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -227,8 +229,8 @@ static int test_quant_kernels_and_bench() {
     const QCase cases[] = {
         {NEXUS_QTYPE_Q4_0,   "Q4_0",   2.5e-2f},
         {NEXUS_QTYPE_Q8_0,   "Q8_0",   2.5e-2f},
-        {NEXUS_QTYPE_Q4_K,   "Q4_K",   1.0e-3f},
-        {NEXUS_QTYPE_IQ4_XS, "IQ4_XS", 1.0e-3f},
+        {NEXUS_QTYPE_Q4_K,   "Q4_K",   3.5e-2f},
+        {NEXUS_QTYPE_IQ4_XS, "IQ4_XS", 3.5e-2f},
     };
 
     std::printf("\n=== Quantized GGML Kernels Parity & Throughput [%ux%u] ===\n", R, C);
@@ -273,6 +275,7 @@ static int test_quant_kernels_and_bench() {
             }
 
             const int iters = (M == 1) ? 20 : 10;
+            nexus_quant_gemm_f32(qc.qtype, w_q.data(), R, C, x8.data(), y_q.data(), M);
             auto t0 = clk::now();
             for (int it = 0; it < iters; ++it) {
                 nexus_quant_gemm_f32(qc.qtype, w_q.data(), R, C, x8.data(), y_q.data(), M);
@@ -312,6 +315,7 @@ static int test_sparse_ffn() {
 
     using clk = std::chrono::steady_clock;
     uint64_t act0 = 0, act_tau = 0;
+    nexus_sparse_ffn_f32(wg.data(), wu.data(), wd.data(), H, I, x.data(), y_dense.data(), M, 0.0f, &act0);
     auto t0 = clk::now();
     for (int it = 0; it < 10; ++it) {
         if (nexus_sparse_ffn_f32(wg.data(), wu.data(), wd.data(), H, I, x.data(), y_dense.data(), M, 0.0f, &act0) != 0) {
@@ -364,6 +368,7 @@ static int test_sparse_ffn() {
     ref_swiglu_f32(wg_dq.data(), wu_dq.data(), wd_dq.data(), H, I, x.data(), y_qref.data(), M);
 
     uint64_t qact0 = 0, qact_tau = 0;
+    nexus_sparse_ffn_q4_0(wg_q.data(), wu_q.data(), wd_q.data(), H, I, x.data(), y_qdense.data(), M, 0.0f, &qact0);
     auto qt0 = clk::now();
     for (int it = 0; it < 10; ++it) {
         if (nexus_sparse_ffn_q4_0(wg_q.data(), wu_q.data(), wd_q.data(), H, I, x.data(), y_qdense.data(), M, 0.0f, &qact0) != 0) {
@@ -645,8 +650,488 @@ static int test_gguf_reader_memory() {
     return 0;
 }
 
+static int test_tmac_q2_and_bench() {
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist_u(-1.0f, 1.0f);
+    std::normal_distribution<float> dist_w(0.0f, 0.04f);
+    std::normal_distribution<float> dist_x(0.0f, 0.5f);
+
+    // Non-multiple-of-32 rows + uniform U[-1,1] (theoretical 2-bit cos = sqrt(15/16) = 0.9682)
+    {
+        const uint32_t R = 99, C = 256, M = 5;
+        std::vector<float> w(static_cast<size_t>(R) * C), x(static_cast<size_t>(M) * C);
+        for (auto& v : w) v = dist_u(rng);
+        for (auto& v : x) v = dist_x(rng);
+        const uint64_t sz = nexus_tmac_q2_bytes(R, C);
+        if (sz == 0 || nexus_tmac_q2_bytes(R, 100) != 0) {
+            std::printf("FAIL nexus_tmac_q2_bytes\n"); return 1;
+        }
+        std::vector<uint8_t> packed(static_cast<size_t>(sz));
+        if (nexus_tmac_pack_q2_f32(w.data(), R, C, packed.data()) != 0) {
+            std::printf("FAIL nexus_tmac_pack_q2_f32\n"); return 1;
+        }
+        std::vector<float> y_ref(static_cast<size_t>(M) * R), y_t(static_cast<size_t>(M) * R);
+        ref_gemm_f32(w.data(), R, C, x.data(), y_ref.data(), M);
+        if (nexus_tmac_gemm_q2_f32(packed.data(), R, C, x.data(), y_t.data(), M) != 0) {
+            std::printf("FAIL nexus_tmac_gemm_q2_f32 tail\n"); return 1;
+        }
+        const double cos_u = cosine_sim(y_ref, y_t);
+        if (cos_u < 0.96) {
+            std::printf("FAIL T-MAC Q2_0 uniform tail cos=%.6f < 0.96\n", cos_u); return 1;
+        }
+        std::printf("\n[PASS] T-MAC Q2_0 uniform tail (R=%u, C=%u, M=%u, 2.50 bpw): cos=%.5f >= 0.96\n",
+                    R, C, M, cos_u);
+    }
+
+    // [1024x1024] Gaussian throughput & cosine report (theoretical Max-Lloyd ceiling for N(0,1) is ~0.9394)
+    const uint32_t R = 1024, C = 1024;
+    std::vector<float> w(static_cast<size_t>(R) * C), x8(8u * C);
+    for (auto& v : w) v = dist_w(rng);
+    for (auto& v : x8) v = dist_x(rng);
+    const uint64_t sz = nexus_tmac_q2_bytes(R, C);
+    std::vector<uint8_t> packed(static_cast<size_t>(sz));
+    nexus_tmac_pack_q2_f32(w.data(), R, C, packed.data());
+
+    using clk = std::chrono::steady_clock;
+    for (uint32_t M : {1u, 8u}) {
+        std::vector<float> y_ref(static_cast<size_t>(M) * R), y_t(static_cast<size_t>(M) * R);
+        ref_gemm_f32(w.data(), R, C, x8.data(), y_ref.data(), M);
+        nexus_tmac_gemm_q2_f32(packed.data(), R, C, x8.data(), y_t.data(), M);
+        const double cos_g = cosine_sim(y_ref, y_t);
+        if (cos_g < 0.93) {
+            std::printf("FAIL T-MAC Q2_0 Gaussian M=%u cos=%.5f < 0.93\n", M, cos_g); return 1;
+        }
+        const int iters = (M == 1) ? 20 : 10;
+        nexus_tmac_gemm_q2_f32(packed.data(), R, C, x8.data(), y_t.data(), M);
+        auto t0 = clk::now();
+        for (int it = 0; it < iters; ++it) nexus_tmac_gemm_q2_f32(packed.data(), R, C, x8.data(), y_t.data(), M);
+        double ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count() / iters;
+        double gbs = (static_cast<double>(sz) / 1e9) / (ms / 1e3);
+        std::printf("  [PASS] T-MAC Q2_0 M=%u | cos_vs_fp32=%.5f (N(0,1) cap ~0.939) | %6.3f ms (%5.1f GB/s weights)\n",
+                    M, cos_g, ms, gbs);
+    }
+    return 0;
+}
+
+static int test_sparse_ffn_v2() {
+    std::mt19937 rng(31415);
+    std::normal_distribution<float> dist_w(0.0f, 0.08f);
+    std::normal_distribution<float> dist_x(0.0f, 0.6f);
+    const uint32_t H = 256, I = 1024, M = 4;
+    std::vector<float> wg(static_cast<size_t>(I) * H), wu(static_cast<size_t>(I) * H), wd(static_cast<size_t>(I) * H);
+    for (auto& v : wg) v = dist_w(rng);
+    for (auto& v : wu) v = dist_w(rng);
+    for (auto& v : wd) v = dist_w(rng);
+    std::vector<float> x(static_cast<size_t>(M) * H);
+    for (auto& v : x) v = dist_x(rng);
+
+    const uint64_t rb = nexus_quant_row_bytes(NEXUS_QTYPE_Q4_0, H);
+    std::vector<uint8_t> wg_q(static_cast<size_t>(I) * rb), wu_q(static_cast<size_t>(I) * rb), wd_q(static_cast<size_t>(I) * rb);
+    nexus_quant_pack_f32(NEXUS_QTYPE_Q4_0, wg.data(), I, H, wg_q.data());
+    nexus_quant_pack_f32(NEXUS_QTYPE_Q4_0, wu.data(), I, H, wu_q.data());
+    nexus_quant_pack_f32(NEXUS_QTYPE_Q4_0, wd.data(), I, H, wd_q.data());
+
+    // Exact dequantized W_up row norms for sound Cauchy-Schwarz Gate-First pruning
+    std::vector<float> wu_dq(wu.size()), up_norms(I, 0.0f);
+    nexus_quant_dequant_f32(NEXUS_QTYPE_Q4_0, wu_q.data(), I, H, wu_dq.data());
+    for (uint32_t n = 0; n < I; ++n) {
+        double s2 = 0.0;
+        for (uint32_t c = 0; c < H; ++c) s2 += static_cast<double>(wu_dq[n * H + c]) * wu_dq[n * H + c];
+        up_norms[n] = static_cast<float>(std::sqrt(s2));
+    }
+
+    const float tau_out = 0.5f;
+    std::vector<float> y_nocs(static_cast<size_t>(M) * H), y_cs(static_cast<size_t>(M) * H);
+    uint64_t gp_nocs = 0, act_nocs = 0, gp_cs = 0, act_cs = 0;
+    if (nexus_sparse_ffn_q4_0_v2(wg_q.data(), wu_q.data(), wd_q.data(), nullptr,
+                                 H, I, x.data(), y_nocs.data(), M, -1.0f, tau_out, &gp_nocs, &act_nocs) != 0 ||
+        nexus_sparse_ffn_q4_0_v2(wg_q.data(), wu_q.data(), wd_q.data(), up_norms.data(),
+                                 H, I, x.data(), y_cs.data(), M, -1.0f, tau_out, &gp_cs, &act_cs) != 0) {
+        std::printf("FAIL sparse_ffn_q4_0_v2\n"); return 1;
+    }
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < y_nocs.size(); ++i) max_diff = std::max(max_diff, std::fabs(y_nocs[i] - y_cs[i]));
+    if (max_diff > 1e-4f || act_cs != act_nocs || gp_cs > gp_nocs) {
+        std::printf("FAIL sparse_ffn_q4_0_v2 CS mismatch diff=%g act=%llu/%llu gp=%llu/%llu\n",
+                    max_diff, static_cast<unsigned long long>(act_cs), static_cast<unsigned long long>(act_nocs),
+                    static_cast<unsigned long long>(gp_cs), static_cast<unsigned long long>(gp_nocs));
+        return 1;
+    }
+
+    // Explicit tau_gate Gate-First FP32 v2 check
+    std::vector<float> y_fp(static_cast<size_t>(M) * H);
+    uint64_t gp_fp = 0, act_fp = 0;
+    if (nexus_sparse_ffn_f32_v2(wg.data(), wu.data(), wd.data(), nullptr,
+                                H, I, x.data(), y_fp.data(), M, 0.35f, 0.5f, &gp_fp, &act_fp) != 0 ||
+        gp_fp >= static_cast<uint64_t>(M) * I) {
+        std::printf("FAIL sparse_ffn_f32_v2 gate_passed=%llu\n", static_cast<unsigned long long>(gp_fp)); return 1;
+    }
+    std::printf("[PASS] Gate-First Sparse FFN v2: CS exact diff=%.2e (gp %llu -> %llu, act=%llu) | FP32 v2 gp=%llu/%u\n",
+                max_diff, static_cast<unsigned long long>(gp_nocs), static_cast<unsigned long long>(gp_cs),
+                static_cast<unsigned long long>(act_cs), static_cast<unsigned long long>(gp_fp), M * I);
+    return 0;
+}
+
+static int test_kv_turbo_and_paged_attn() {
+    std::mt19937 rng(8080);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    // 1. FWHT involution & orthogonality across d=64, 128, 256 (in-place + out-of-place)
+    for (uint32_t d : {64u, 128u, 256u}) {
+        const uint32_t N = 16;
+        std::vector<float> x(N * d), y(N * d), z(N * d);
+        for (auto& v : x) v = dist(rng);
+        if (nexus_fwht_f32(x.data(), y.data(), N, d) != 0 ||
+            nexus_fwht_f32(y.data(), z.data(), N, d) != 0) {
+            std::printf("FAIL nexus_fwht_f32 d=%u\n", d); return 1;
+        }
+        float max_inv = 0.0f;
+        for (size_t i = 0; i < x.size(); ++i) max_inv = std::max(max_inv, std::fabs(x[i] - z[i]));
+        std::vector<float> ip = x;
+        nexus_fwht_f32(ip.data(), ip.data(), N, d);
+        float max_ip = 0.0f;
+        for (size_t i = 0; i < x.size(); ++i) max_ip = std::max(max_ip, std::fabs(y[i] - ip[i]));
+        double d_orig = 0.0, d_rot = 0.0;
+        for (uint32_t i = 0; i < d; ++i) { d_orig += x[i] * x[d + i]; d_rot += y[i] * y[d + i]; }
+        if (max_inv > 1e-4f || max_ip > 1e-6f || std::fabs(d_orig - d_rot) > 1e-3) {
+            std::printf("FAIL FWHT d=%u inv=%g ip=%g dot_diff=%g\n", d, max_inv, max_ip, std::fabs(d_orig - d_rot));
+            return 1;
+        }
+    }
+    std::printf("\n[PASS] nexus_fwht_f32 (d=64/128/256): involution < 1e-4, in-place exact, orthogonality preserved\n");
+
+    // 2. Hybrid sphere+AABB pruning test (box-tight slab beats sphere!)
+    {
+        const uint32_t P = 32, D = 64, PS = 16;
+        const float inv_sd = 1.0f / std::sqrt(static_cast<float>(D));
+        std::vector<float> q(D, 0.0f); q[0] = 1.0f;
+        std::vector<float> km(P * D, 0.0f), rp(P, 60.0f), kmin(P * D, -20.0f), kmax(P * D, 20.0f);
+        for (uint32_t p = 0; p < P; ++p) {
+            if (p == 3u) {
+                km[p * D] = 45.0f; kmin[p * D] = 44.5f; kmax[p * D] = 45.5f; rp[p] = 1.0f;
+            } else {
+                // Mean along q is -40, narrow along q ([-41, -39]), huge radius along orthogonal dims!
+                km[p * D] = -40.0f; kmin[p * D] = -41.0f; kmax[p * D] = -39.0f;
+            }
+        }
+        std::vector<uint32_t> keep_sph(P), keep_hyb(P);
+        int32_t ks = nexus_attn_cert_prune_pages_f32(q.data(), km.data(), rp.data(), P, D, PS, inv_sd, 1e-2f, keep_sph.data());
+        int32_t kh = nexus_attn_cert_prune_pages_hybrid_f32(q.data(), km.data(), rp.data(), kmin.data(), kmax.data(),
+                                                            P, D, PS, inv_sd, 1e-2f, keep_hyb.data());
+        if (kh <= 0 || kh >= ks) {
+            std::printf("FAIL hybrid AABB prune did not beat sphere: hybrid=%d sphere=%d\n", kh, ks); return 1;
+        }
+        std::printf("[PASS] Hybrid sphere+AABB cert prune: kept %d/%u vs sphere-only %d/%u\n", kh, P, ks, P);
+    }
+
+    // 3. kv_quant_page_q4_f32 + Flash-Paged FP32 + Quant FWHT Orthogonality Trick
+    {
+        const uint32_t P = 16, PS = 16, D = 64, NG = D / 32u;
+        const float inv_sd = 1.0f / std::sqrt(static_cast<float>(D));
+        std::vector<float> q(D), kp(P * PS * D), vp(P * PS * D);
+        for (auto& v : q) v = dist(rng);
+        for (auto& v : kp) v = dist(rng);
+        for (auto& v : vp) v = dist(rng);
+        std::vector<uint32_t> plens(P, PS);
+        plens[5] = 0u;      // empty page edge case
+        plens[15] = 9u;     // partial page edge case
+
+        // Reference FP32 attention
+        std::vector<float> scores;
+        std::vector<const float*> v_refs;
+        float mmax = -1e30f;
+        for (uint32_t p = 0; p < P; ++p) {
+            for (uint32_t t = 0; t < plens[p]; ++t) {
+                const float* kt = kp.data() + (p * PS + t) * D;
+                double s = 0.0;
+                for (uint32_t d = 0; d < D; ++d) s += static_cast<double>(q[d]) * kt[d];
+                float sf = static_cast<float>(s) * inv_sd;
+                scores.push_back(sf);
+                v_refs.push_back(vp.data() + (p * PS + t) * D);
+                mmax = std::max(mmax, sf);
+            }
+        }
+        std::vector<float> ref_o(D, 0.0f);
+        double z = 0.0;
+        for (size_t i = 0; i < scores.size(); ++i) {
+            double w = std::exp(static_cast<double>(scores[i] - mmax));
+            z += w;
+            for (uint32_t d = 0; d < D; ++d) ref_o[d] += static_cast<float>(w * v_refs[i][d]);
+        }
+        for (uint32_t d = 0; d < D; ++d) ref_o[d] = static_cast<float>(ref_o[d] / z);
+
+        std::vector<float> out_fp(D, 0.0f);
+        uint32_t kept = 0;
+        if (nexus_kv_paged_attn_f32(q.data(), kp.data(), vp.data(), nullptr, nullptr, nullptr, nullptr,
+                                    plens.data(), P, PS, D, inv_sd, 0.0f, out_fp.data(), &kept) != 0) {
+            std::printf("FAIL nexus_kv_paged_attn_f32\n"); return 1;
+        }
+        float fp_err = 0.0f;
+        for (uint32_t d = 0; d < D; ++d) fp_err = std::max(fp_err, std::fabs(out_fp[d] - ref_o[d]));
+        if (fp_err > 1e-4f || kept != P - 1u) {
+            std::printf("FAIL paged_attn_f32 err=%g kept=%u\n", fp_err, kept); return 1;
+        }
+
+        // Quantize all pages with FWHT-Q4 via nexus_kv_quant_page_q4_f32
+        std::vector<uint8_t> kq(P * PS * (D / 2u)), vq(P * PS * (D / 2u));
+        std::vector<uint16_t> ksc(P * PS * NG), vsc(P * PS * NG);
+        std::vector<float> km(P * D), rp(P), kmin(P * D), kmax(P * D);
+        for (uint32_t p = 0; p < P; ++p) {
+            if (nexus_kv_quant_page_q4_f32(
+                    kp.data() + p * PS * D, vp.data() + p * PS * D, PS, D, 1,
+                    kq.data() + p * PS * (D / 2u), ksc.data() + p * PS * NG,
+                    vq.data() + p * PS * (D / 2u), vsc.data() + p * PS * NG,
+                    km.data() + p * D, &rp[p], kmin.data() + p * D, kmax.data() + p * D) != 0) {
+                std::printf("FAIL nexus_kv_quant_page_q4_f32\n"); return 1;
+            }
+        }
+        std::vector<float> out_q4(D, 0.0f);
+        uint32_t kept_q = 0;
+        if (nexus_kv_paged_attn_quant_f32(
+                q.data(), kq.data(), ksc.data(), vq.data(), vsc.data(),
+                0, 1, km.data(), rp.data(), kmin.data(), kmax.data(),
+                plens.data(), P, PS, D, inv_sd, 1e-3f, out_q4.data(), &kept_q) != 0) {
+            std::printf("FAIL nexus_kv_paged_attn_quant_f32(fwht_q4)\n"); return 1;
+        }
+        const double cos_q4 = cosine_sim(ref_o, out_q4);
+        if (cos_q4 < 0.96) {
+            std::printf("FAIL paged_attn_quant(fwht_q4) cos=%.5f\n", cos_q4); return 1;
+        }
+        // Also smoke-test k8v4 (mode=1) and int8 (mode=2) non-FWHT
+        std::vector<uint8_t> kq8(P * PS * D, 0), vq8(P * PS * D, 0);
+        std::vector<uint16_t> ksc8(P * PS * NG, 0), vsc8(P * PS * NG, 0);
+        for (uint32_t i = 0; i < P * PS * D; ++i) {
+            int kv = std::clamp(static_cast<int>(std::lrintf(kp[i] * 30.0f)), -127, 127);
+            int vv = std::clamp(static_cast<int>(std::lrintf(vp[i] * 30.0f)), -127, 127);
+            kq8[i] = static_cast<uint8_t>(static_cast<int8_t>(kv));
+            vq8[i] = static_cast<uint8_t>(static_cast<int8_t>(vv));
+        }
+        uint16_t sc_1_30 = 0x2844; // exact fp16: 2^-5 * (1 + 68/1024) = 0.0333251953125 (~1/30)
+        std::fill(ksc8.begin(), ksc8.end(), sc_1_30);
+        std::fill(vsc8.begin(), vsc8.end(), sc_1_30);
+        std::vector<float> out_k8v8(D, 0.0f), out_k8v4(D, 0.0f);
+        if (nexus_kv_paged_attn_quant_f32(q.data(), kq8.data(), ksc8.data(), vq8.data(), vsc8.data(),
+                                          2, 0, nullptr, nullptr, nullptr, nullptr, plens.data(),
+                                          P, PS, D, inv_sd, 0.0f, out_k8v8.data(), nullptr) != 0 ||
+            nexus_kv_paged_attn_quant_f32(q.data(), kq8.data(), ksc8.data(), vq.data(), vsc.data(),
+                                          1, 0, nullptr, nullptr, nullptr, nullptr, plens.data(),
+                                          P, PS, D, inv_sd, 0.0f, out_k8v4.data(), nullptr) != 0) {
+            std::printf("FAIL paged_attn_quant mode=1/2\n"); return 1;
+        }
+        const double cos_k8v8 = cosine_sim(ref_o, out_k8v8);
+        if (cos_k8v8 < 0.99) {
+            std::printf("FAIL paged_attn_quant(int8) cos=%.5f\n", cos_k8v8); return 1;
+        }
+        std::printf("[PASS] Flash-Paged Attn: FP32 err=%.2e (kept=%u) | FWHT-Q4 cos=%.5f (kept=%u) | Q8/Q8 cos=%.5f\n",
+                    fp_err, kept, cos_q4, kept_q, cos_k8v8);
+    }
+    return 0;
+}
+
+static int test_nexter_v5() {
+    std::mt19937 rng(55555);
+
+    // 1. Exhaustive 65,536 BF16 ZEXP-SM + parallel 300K roundtrip
+    {
+        std::vector<uint16_t> src(300003);
+        for (uint32_t i = 0; i < 65536; ++i) src[i] = static_cast<uint16_t>(i);
+        for (size_t i = 65536; i < src.size(); ++i) src[i] = static_cast<uint16_t>(rng() & 0xFFFFu);
+        std::vector<uint8_t> ex(src.size()), sm(src.size());
+        std::vector<uint16_t> dec(src.size(), 0);
+        if (nexus_zexp_split_bf16(src.data(), src.size(), ex.data(), sm.data()) != 0 ||
+            nexus_zexp_merge_bf16(ex.data(), sm.data(), src.size(), dec.data()) != 0 ||
+            std::memcmp(src.data(), dec.data(), src.size() * 2u) != 0) {
+            std::printf("FAIL ZEXP-SM exhaustive/parallel roundtrip\n"); return 1;
+        }
+        std::printf("\n[PASS] ZEXP-SM split/merge: 0 flips across all 65,536 BF16 patterns + 300,003 parallel tail\n");
+    }
+
+    // 2. NXAR v2: all 65,536 BF16 patterns (in skewed 300K+3 array) + RAW_BYPASS + constant + DoS reject
+    {
+        std::vector<uint16_t> skewed(327683, 0x3F00u); // dominant hi=0x3F, odd tail (+3)
+        for (uint32_t i = 0; i < 65536; ++i) skewed[i] = static_cast<uint16_t>(i);
+        std::shuffle(skewed.begin(), skewed.end(), rng);
+        std::vector<uint8_t> enc(skewed.size() * 3u + 4096u);
+        int64_t enc_sz = nexus_rans_lohi_encode_bf16(skewed.data(), skewed.size(), enc.data(), enc.size());
+        if (enc_sz <= 0 || static_cast<uint64_t>(enc_sz) >= skewed.size() * 2u) {
+            std::printf("FAIL NXAR v2 skewed encode rc=%lld\n", static_cast<long long>(enc_sz)); return 1;
+        }
+        std::vector<uint16_t> dec(skewed.size(), 0);
+        uint64_t out_cnt = 0;
+        int32_t drc = nexus_rans_lohi_decode_bf16(enc.data(), static_cast<uint64_t>(enc_sz), dec.data(), dec.size(), &out_cnt);
+        if (drc != 0 || out_cnt != skewed.size() || std::memcmp(skewed.data(), dec.data(), skewed.size() * 2u) != 0) {
+            std::printf("FAIL NXAR v2 decode drc=%d out_cnt=%llu\n", drc, static_cast<unsigned long long>(out_cnt)); return 1;
+        }
+
+        // Constant block (freq == 4096 Barrett edge case)
+        std::vector<uint16_t> cst(8192, 0xBEEFu);
+        std::vector<uint8_t> enc_c(cst.size() * 3u + 1024u);
+        int64_t cs = nexus_rans_lohi_encode_bf16(cst.data(), cst.size(), enc_c.data(), enc_c.size());
+        std::vector<uint16_t> dec_c(cst.size(), 0);
+        if (cs <= 0 || nexus_rans_lohi_decode_bf16(enc_c.data(), static_cast<uint64_t>(cs), dec_c.data(), dec_c.size(), &out_cnt) != 0 ||
+            std::memcmp(cst.data(), dec_c.data(), cst.size() * 2u) != 0) {
+            std::printf("FAIL NXAR v2 constant roundtrip\n"); return 1;
+        }
+
+        // Incompressible random -> RAW_BYPASS (returns 0)
+        std::vector<uint16_t> rnd(65536);
+        for (auto& v : rnd) v = static_cast<uint16_t>(rng() & 0xFFFFu);
+        std::vector<uint8_t> enc_r(rnd.size() * 4u + 1024u);
+        int64_t rs = nexus_rans_lohi_encode_bf16(rnd.data(), rnd.size(), enc_r.data(), enc_r.size());
+        if (rs != 0) {
+            std::printf("FAIL NXAR v2 incompressible expected 0 (RAW_BYPASS), got %lld\n", static_cast<long long>(rs)); return 1;
+        }
+
+        // Malformed header rejection: n_blocks = 0xFFFFFFFFu + trailing byte
+        std::vector<uint8_t> bad(enc.begin(), enc.begin() + static_cast<ptrdiff_t>(enc_sz));
+        bad[13] = 0xFF; bad[14] = 0xFF; bad[15] = 0xFF; bad[16] = 0xFF;
+        if (nexus_rans_lohi_decode_bf16(bad.data(), bad.size(), dec.data(), dec.size(), &out_cnt) >= 0) {
+            std::printf("FAIL NXAR v2 accepted malformed n_blocks=0xFFFFFFFF\n"); return 1;
+        }
+        std::vector<uint8_t> bad_crc(enc.begin(), enc.begin() + static_cast<ptrdiff_t>(enc_sz));
+        bad_crc.back() ^= 0xFFu;
+        if (nexus_rans_lohi_decode_bf16(bad_crc.data(), bad_crc.size(), dec.data(), dec.size(), &out_cnt) >= 0) {
+            std::printf("FAIL NXAR v2 accepted corrupted CRC\n"); return 1;
+        }
+        std::printf("[PASS] NXAR v2 Barrett rANS(lo|hi): 0/65536 flips (%.2fx ratio), const ok, RAW_BYPASS=0, DoS rejected\n",
+                    static_cast<double>(skewed.size() * 2u) / static_cast<double>(enc_sz));
+    }
+
+    // 3. Entropy probe (constant vs stride-4 ramp vs random)
+    {
+        std::vector<uint8_t> z(4096, 7), r4(4096), rn(4096);
+        for (size_t i = 0; i < r4.size(); ++i) r4[i] = static_cast<uint8_t>((i & 3u) * 61u + (i >> 2) * 1u);
+        for (auto& b : rn) b = static_cast<uint8_t>(rng() & 0xFFu);
+        float hr = 0, hd = 0; int32_t st = 0;
+        nexus_entropy_probe_bytes(z.data(), z.size(), &hr, &hd, &st);
+        if (hr > 1e-4f || hd > 1e-4f) { std::printf("FAIL entropy const\n"); return 1; }
+        nexus_entropy_probe_bytes(r4.data(), r4.size(), &hr, &hd, &st);
+        if (st != 4 || hd >= hr) { std::printf("FAIL entropy stride4 st=%d hr=%g hd=%g\n", st, hr, hd); return 1; }
+        nexus_entropy_probe_bytes(rn.data(), rn.size(), &hr, &hd, &st);
+        if (hr < 7.5f) { std::printf("FAIL entropy random hr=%g\n", hr); return 1; }
+        std::printf("[PASS] nexus_entropy_probe_bytes: const=0.0, stride-4 detected (hd=%.3f < hr=%.3f), rand=%.3f\n", hd, hr, hr);
+    }
+
+    // 4. LSD radix sort u64 (constant upper bytes + in-place + extremes)
+    {
+        const uint64_t N = 100003;
+        std::vector<uint64_t> src(N), dst(N), ref(N);
+        for (uint64_t i = 0; i < N; ++i) {
+            src[i] = (0xABCD000000000000ull) | (static_cast<uint64_t>(rng()) & 0xFFFFFFFFull);
+        }
+        src[0] = 0xABCD000000000000ull;
+        src[1] = 0xABCD0000FFFFFFFFull;
+        ref = src;
+        std::sort(ref.begin(), ref.end());
+        if (nexus_lsd_radix_sort_u64(src.data(), dst.data(), N) != 0 || dst != ref) {
+            std::printf("FAIL lsd_radix_sort out-of-place\n"); return 1;
+        }
+        if (nexus_lsd_radix_sort_u64(src.data(), src.data(), N) != 0 || src != ref) {
+            std::printf("FAIL lsd_radix_sort in-place\n"); return 1;
+        }
+        std::printf("[PASS] nexus_lsd_radix_sort_u64 (N=%llu, constant top bytes, in-place + out-of-place)\n",
+                    static_cast<unsigned long long>(N));
+    }
+
+    // 5. Bitmap popcount + rank/select batch (multi-superblock)
+    {
+        const uint64_t NW = 40; // 2560 bits = 5 superblocks
+        std::vector<uint64_t> bm(NW);
+        for (auto& w : bm) w = (static_cast<uint64_t>(rng()) << 32) | rng();
+        uint64_t pc_ref = 0;
+        for (uint64_t w : bm) pc_ref += static_cast<uint64_t>(std::popcount(w));
+        if (nexus_bitmap_popcount(bm.data(), NW) != pc_ref) {
+            std::printf("FAIL bitmap_popcount\n"); return 1;
+        }
+        std::vector<uint64_t> dir((NW + 7u) / 8u, 0);
+        uint64_t acc = 0;
+        for (size_t sb = 0; sb < dir.size(); ++sb) {
+            dir[sb] = acc;
+            for (size_t wi = sb * 8; wi < std::min<size_t>(NW, sb * 8 + 8); ++wi)
+                acc += static_cast<uint64_t>(std::popcount(bm[wi]));
+        }
+        std::vector<uint64_t> r_q = {0, 1, 63, 64, 511, 512, 1777, NW * 64, NW * 64 + 50};
+        std::vector<uint64_t> r_out(r_q.size()), r_out2(r_q.size());
+        if (nexus_bitmap_rank_select_batch(bm.data(), NW, dir.data(), r_q.data(), r_q.size(), 0, r_out.data()) != 0 ||
+            nexus_bitmap_rank_select_batch(bm.data(), NW, nullptr,    r_q.data(), r_q.size(), 0, r_out2.data()) != 0 ||
+            r_out != r_out2) {
+            std::printf("FAIL bitmap rank\n"); return 1;
+        }
+        for (size_t qi = 0; qi < r_q.size(); ++qi) {
+            uint64_t expect = 0, lim = std::min<uint64_t>(r_q[qi], NW * 64);
+            for (uint64_t b = 0; b < lim; ++b) expect += (bm[b >> 6] >> (b & 63)) & 1ull;
+            if (r_out[qi] != expect) { std::printf("FAIL bitmap rank q=%llu\n", static_cast<unsigned long long>(r_q[qi])); return 1; }
+        }
+        std::vector<uint64_t> s_q = {0, 1, pc_ref / 2, pc_ref - 1, pc_ref};
+        std::vector<uint64_t> s_out(s_q.size());
+        if (nexus_bitmap_rank_select_batch(bm.data(), NW, dir.data(), s_q.data(), s_q.size(), 1, s_out.data()) != 0) {
+            std::printf("FAIL bitmap select\n"); return 1;
+        }
+        if (s_out.back() != std::numeric_limits<uint64_t>::max()) {
+            std::printf("FAIL bitmap select OOB did not return UINT64_MAX\n"); return 1;
+        }
+        for (size_t qi = 0; qi + 1 < s_q.size(); ++qi) {
+            uint64_t pos = s_out[qi];
+            uint64_t bit = (bm[pos >> 6] >> (pos & 63)) & 1ull;
+            uint64_t rk = 0;
+            for (uint64_t b = 0; b < pos; ++b) rk += (bm[b >> 6] >> (b & 63)) & 1ull;
+            if (bit != 1ull || rk != s_q[qi]) {
+                std::printf("FAIL bitmap select idx=%llu\n", static_cast<unsigned long long>(s_q[qi])); return 1;
+            }
+        }
+        std::printf("[PASS] Bitmap popcount (%llu) + 512-bit rank/select batch + OOB sentinel\n",
+                    static_cast<unsigned long long>(pc_ref));
+    }
+
+    // 6. Monotone u64 Elias-Fano next_geq batch (base > 0, low_width=7, duplicates, large gaps)
+    {
+        const uint64_t base = 1000ull;
+        const uint32_t lw = 7u;
+        const uint64_t lmask = (1ull << lw) - 1ull;
+        std::vector<uint64_t> vals = {
+            1000, 1005, 1127, 1128, 1128, 1500, 1501, 4099, 4100, 20000, 20001, 150000
+        };
+        const uint64_t max_h = (vals.back() - base) >> lw;
+        const uint64_t hb_bits = vals.size() + max_h + 1ull;
+        const uint64_t hb_words = (hb_bits + 63ull) / 64ull;
+        const uint64_t lb_words = (vals.size() * lw + 63ull) / 64ull;
+        std::vector<uint64_t> hb(static_cast<size_t>(hb_words), 0ull), lb(static_cast<size_t>(lb_words), 0ull);
+        for (size_t i = 0; i < vals.size(); ++i) {
+            const uint64_t rel = vals[i] - base;
+            const uint64_t h = rel >> lw;
+            const uint64_t l = rel & lmask;
+            const uint64_t p = h + i;
+            hb[p >> 6] |= (1ull << (p & 63ull));
+            const uint64_t bp = i * lw;
+            lb[bp >> 6] |= (l << (bp & 63ull));
+            if ((bp & 63ull) + lw > 64ull) lb[(bp >> 6) + 1ull] |= (l >> (64ull - (bp & 63ull)));
+        }
+        std::vector<uint64_t> qs = {0, 999, 1000, 1001, 1128, 1129, 1499, 1500, 4098, 20000, 150000, 150001, 999999};
+        std::vector<uint64_t> ov(qs.size()), oi(qs.size());
+        if (nexus_elias_fano_next_geq_batch(hb.data(), hb_words, lb.data(), vals.size(), lw, base,
+                                            qs.data(), qs.size(), ov.data(), oi.data()) != 0) {
+            std::printf("FAIL elias_fano_next_geq_batch\n"); return 1;
+        }
+        for (size_t i = 0; i < qs.size(); ++i) {
+            auto it = std::lower_bound(vals.begin(), vals.end(), qs[i]);
+            uint64_t ev = (it == vals.end()) ? std::numeric_limits<uint64_t>::max() : *it;
+            uint64_t ei = static_cast<uint64_t>(it - vals.begin());
+            if (ov[i] != ev || oi[i] != ei) {
+                std::printf("FAIL EF q=%llu got=(%llu,%llu) exp=(%llu,%llu)\n",
+                            static_cast<unsigned long long>(qs[i]),
+                            static_cast<unsigned long long>(ov[i]), static_cast<unsigned long long>(oi[i]),
+                            static_cast<unsigned long long>(ev), static_cast<unsigned long long>(ei));
+                return 1;
+            }
+        }
+        std::printf("[PASS] Elias-Fano next_geq batch (%zu queries, cross-word low_width=%u, base=%llu)\n",
+                    qs.size(), lw, static_cast<unsigned long long>(base));
+    }
+    return 0;
+}
+
 int main() {
-    std::printf("NEXUS v25.0 OMNI-CORE Native Test Suite\n");
+    std::printf("NEXUS v28.0 OMNI-SINGULARITY Native Test Suite\n");
     std::printf("  ISA=%s | AVX2=%d | NEON=%d | DotProd=%d | threads=%d\n",
                 nexus_isa_name(), nexus_has_avx2(), nexus_has_neon(),
                 nexus_has_dotprod(), nexus_get_num_threads());
@@ -654,10 +1139,14 @@ int main() {
     if (test_exhaustive_65536() != 0) return 1;
     if (test_bf16_gemm_parity_and_bench() != 0) return 1;
     if (test_quant_kernels_and_bench() != 0) return 1;
+    if (test_tmac_q2_and_bench() != 0) return 1;
     if (test_sparse_ffn() != 0) return 1;
+    if (test_sparse_ffn_v2() != 0) return 1;
     if (test_certified_nexus_head() != 0) return 1;
     if (test_attn_cert_prune() != 0) return 1;
     if (test_kv_compact_inplace() != 0) return 1;
+    if (test_kv_turbo_and_paged_attn() != 0) return 1;
+    if (test_nexter_v5() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");

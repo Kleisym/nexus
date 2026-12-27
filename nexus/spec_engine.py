@@ -1,210 +1,49 @@
-"""Zero-draft-model KL == 0 speculative decoding engine for NEXUS v25.0.
+"""Zero-draft-model KL == 0 speculative linear & tree engine for NEXUS v28.0.
 
-Combines five zero-checkpoint draft sources under a Discounted UCB (`D-UCB`)
-strategy & draft-length bandit, verified by exact greedy matching (`T == 0`) or
-exact rejection sampling (`T > 0`) to guarantee `KL(p_nexus || p_target) == 0`:
-  1. Online Suffix Automaton (`SuffixAutomatonDrafter`, imported from
-     `nexus.core.sam_drafter` when present, with a self-contained fallback).
-  2. Cross-turn `HyperSamMemory` rolling n-gram transition table.
-  3. `JacobiLookaheadPool` caching recently observed residual/verified spans.
-  4. `OnlineEagleMicroDrafter` online Ridge/delta linear transition head
-     learned incrementally from observed hidden states or hashed token contexts.
-  5. `DiscountedUCBBandit` selecting `(strategy, k)` in `1..max_draft`.
+Composes canonical primitives from `nexus.core`:
+  - `SuffixAutomatonDrafter` (`nexus.core.sam_drafter`)
+  - `HyperSamMemory`, `OnlineEagleMicroDrafter`, `Ucb1DraftBandit` (`nexus.core.evo`)
+  - `SpecTree`, `verify_linear_exact`, `verify_tree_exact`,
+    `compact_kv_indices`, `optimal_draft_horizon_dense` (`nexus.core.verify`)
+  - `CoalesceCandidate`, `coalesce_moe_tree` (`nexus.core.spectral`)
+  - `moe_spec_gate` (`nexus.core.planner`)
+
+Adds:
+  - `JacobiLookaheadPool` trajectory cache
+  - Live break-even `ema_t_m1`/`ema_t_ver` 4%-hysteresis gate (adaptive cooldown
+    `24` if `alpha < 0.45` else `12`)
+  - `synced_pos` lazy draft-KV sync tracker
+  - True multi-branch `generate_tree(...)` with exact KV compaction.
 """
 from __future__ import annotations
 
 import inspect
-import math
 import time
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
-try:
-    from .core.sam_drafter import SuffixAutomatonDrafter as _CoreSAM
-except ImportError:
-    _CoreSAM = None
+from .core.evo import HyperSamMemory, OnlineEagleMicroDrafter, Ucb1DraftBandit
+from .core.planner import moe_spec_gate
+from .core.sam_drafter import SuffixAutomatonDrafter
+from .core.spectral import CoalesceCandidate, coalesce_moe_tree
+from .core.verify import (
+    SpecTree,
+    compact_kv_indices,
+    optimal_draft_horizon_dense,
+    verify_linear_exact,
+    verify_tree_exact,
+)
 
-
-if _CoreSAM is not None:
-    SuffixAutomatonDrafter = _CoreSAM
-else:
-
-    @dataclass(slots=True)
-    class _SamState:
-        length: int = 0
-        link: int = -1
-        endpos: int = -1
-        prev_endpos: int = -1
-        next_map: dict[int, int] = field(default_factory=dict)
-
-    class SuffixAutomatonDrafter:  # type: ignore[no-redef]
-        """Self-contained O(1)-amortized online Suffix Automaton over token IDs."""
-
-        def __init__(self, max_tokens: int = 131072) -> None:
-            self.max_tokens = int(max_tokens)
-            self.reset()
-
-        def reset(self) -> None:
-            self.tokens: list[int] = []
-            self.states: list[_SamState] = [_SamState(length=0, link=-1, endpos=-1)]
-            self.last: int = 0
-
-        def extend_token(self, tok: int) -> None:
-            tok = int(tok)
-            if len(self.tokens) >= self.max_tokens:
-                tail = self.tokens[-(self.max_tokens // 2) :]
-                self.reset()
-                self.extend_many(tail)
-            pos = len(self.tokens)
-            self.tokens.append(tok)
-            cur = len(self.states)
-            self.states.append(_SamState(length=self.states[self.last].length + 1, link=0, endpos=pos))
-            p = self.last
-            while p != -1 and tok not in self.states[p].next_map:
-                self.states[p].next_map[tok] = cur
-                p = self.states[p].link
-            if p == -1:
-                self.states[cur].link = 0
-            else:
-                q = self.states[p].next_map[tok]
-                if self.states[p].length + 1 == self.states[q].length:
-                    self.states[cur].link = q
-                else:
-                    clone = len(self.states)
-                    q_st = self.states[q]
-                    self.states.append(
-                        _SamState(
-                            length=self.states[p].length + 1,
-                            link=q_st.link,
-                            endpos=q_st.endpos,
-                            prev_endpos=q_st.prev_endpos,
-                            next_map=dict(q_st.next_map),
-                        )
-                    )
-                    while p != -1 and self.states[p].next_map.get(tok) == q:
-                        self.states[p].next_map[tok] = clone
-                        p = self.states[p].link
-                    self.states[q].link = clone
-                    self.states[cur].link = clone
-            self.last = cur
-
-            s = self.states[cur].link
-            steps = 0
-            while s > 0 and steps < 16:
-                st_s = self.states[s]
-                if st_s.endpos != pos:
-                    st_s.prev_endpos = st_s.endpos
-                    st_s.endpos = pos
-                s = st_s.link
-                steps += 1
-
-        def extend_many(self, toks: Sequence[int]) -> None:
-            for t in toks:
-                self.extend_token(int(t))
-
-        def propose(self, suffix: Sequence[int], max_len: int = 8, min_match: int = 2) -> tuple[list[int], int]:
-            n = len(self.tokens)
-            if n < min_match + 1 or not suffix:
-                return [], 0
-            tail = list(suffix[-16:])
-            best_match_len = 0
-            best_endpos = -1
-
-            def _pick_ep(state_idx: int) -> int:
-                st_obj = self.states[state_idx]
-                if 0 <= st_obj.endpos < n - 1:
-                    return st_obj.endpos
-                if 0 <= st_obj.prev_endpos < n - 1:
-                    return st_obj.prev_endpos
-                return -1
-
-            for start in range(len(tail)):
-                span_len = len(tail) - start
-                if span_len < min_match or span_len <= best_match_len:
-                    break
-                st = 0
-                ok = True
-                for tok in tail[start:]:
-                    nxt = self.states[st].next_map.get(int(tok))
-                    if nxt is None:
-                        ok = False
-                        break
-                    st = nxt
-                if ok:
-                    ep = _pick_ep(st)
-                    if ep >= 0:
-                        best_match_len = span_len
-                        best_endpos = ep
-                        break
-                    lnk = self.states[st].link
-                    while lnk > 0 and self.states[lnk].length >= min_match:
-                        ep2 = _pick_ep(lnk)
-                        if ep2 >= 0:
-                            best_match_len = self.states[lnk].length
-                            best_endpos = ep2
-                            break
-                        lnk = self.states[lnk].link
-                    if best_endpos >= 0:
-                        break
-
-            if best_endpos < 0:
-                return [], 0
-            cont = self.tokens[best_endpos + 1 : min(n, best_endpos + 1 + max_len)]
-            return list(cont), best_match_len
-
-
-class HyperSamMemory:
-    """Cross-turn rolling n-gram transition memory (2-gram..4-gram -> ranked next token)."""
-
-    def __init__(self, max_order: int = 4, max_entries: int = 65536) -> None:
-        self.max_order = max(2, int(max_order))
-        self.max_entries = int(max_entries)
-        self._table: dict[tuple[int, ...], Counter[int]] = defaultdict(Counter)
-
-    def observe(self, tokens: Sequence[int]) -> None:
-        seq = [int(t) for t in tokens]
-        n = len(seq)
-        if n < 2:
-            return
-        if len(self._table) > self.max_entries:
-            # Drop oldest quarter (insertion order in Python 3.7+)
-            drop_n = self.max_entries // 4
-            for k in list(self._table.keys())[:drop_n]:
-                del self._table[k]
-        for i in range(1, n):
-            nxt = seq[i]
-            upper = min(self.max_order, i)
-            for order in range(1, upper + 1):
-                key = tuple(seq[i - order : i])
-                self._table[key][nxt] += 1
-
-    def propose(self, prefix: Sequence[int], max_len: int = 8) -> list[int]:
-        if not prefix or max_len <= 0:
-            return []
-        ctx = [int(t) for t in prefix[-self.max_order :]]
-        out: list[int] = []
-        for _ in range(max_len):
-            nxt: Optional[int] = None
-            for order in range(min(self.max_order, len(ctx)), 0, -1):
-                key = tuple(ctx[-order:])
-                cnt = self._table.get(key)
-                if cnt:
-                    nxt = cnt.most_common(1)[0][0]
-                    break
-            if nxt is None:
-                break
-            out.append(nxt)
-            ctx.append(nxt)
-        return out
+# Backward-compatible alias for canonical D-UCB bandit.
+DiscountedUCBBandit = Ucb1DraftBandit
 
 
 class JacobiLookaheadPool:
     """Stores recent n-gram trajectory windows discovered during verification."""
 
-    def __init__(self, ngram_n: int = 4, max_pool: int = 4096) -> None:
+    def __init__(self, ngram_n: int = 6, max_pool: int = 4096) -> None:
         self.ngram_n = max(2, int(ngram_n))
         self.max_pool = int(max_pool)
         self._by_head: dict[int, list[tuple[int, ...]]] = defaultdict(list)
@@ -233,7 +72,6 @@ class JacobiLookaheadPool:
         last = int(prefix[-1])
         cands = self._by_head.get(last)
         if not cands:
-            # Try matching 2-token bridge
             if len(prefix) >= 2:
                 prev_cands = self._by_head.get(int(prefix[-2]))
                 if prev_cands:
@@ -241,214 +79,34 @@ class JacobiLookaheadPool:
                         if len(span) >= 3 and span[1] == last:
                             return list(span[2 : 2 + max_len])
             return []
-        # Return most recently recorded continuation starting from `last`
         return list(cands[-1][1 : 1 + max_len])
 
 
-class OnlineEagleMicroDrafter:
-    """Tiny online Ridge/delta linear transition head (zero external checkpoint)."""
+def _make_hashed_embed_fn(dim: int) -> Callable[[int], np.ndarray]:
+    cache: dict[int, np.ndarray] = {}
 
-    def __init__(self, feature_dim: int = 32, lr: float = 0.08, reg: float = 1e-2) -> None:
-        self.feature_dim = int(feature_dim)
-        self.lr = float(lr)
-        self.reg = float(reg)
-        self._W = np.eye(self.feature_dim, dtype=np.float32) * np.float32(0.1)
-        self._embed_cache: dict[int, np.ndarray] = {}
-        self._seen_tokens: list[int] = []
-        self._seen_vecs: list[np.ndarray] = []
-        self._last_transitions: dict[int, Counter[int]] = defaultdict(Counter)
-        self.updates = 0
-
-    def _token_vec(self, tok: int) -> np.ndarray:
-        v = self._embed_cache.get(tok)
+    def _lookup(tok: int) -> np.ndarray:
+        ti = int(tok)
+        v = cache.get(ti)
         if v is None:
-            # Deterministic Rademacher-like hashed embedding (zero deps)
-            seed = (int(tok) * 2654435761 + 0x9E3779B9) & 0xFFFFFFFF
+            seed = (ti * 2654435761 + 0x9E3779B9) & 0xFFFFFFFF
             rng = np.random.default_rng(seed)
-            v = rng.standard_normal(self.feature_dim).astype(np.float32)
-            v /= np.maximum(np.linalg.norm(v), np.float32(1e-6))
-            self._embed_cache[tok] = v
+            v = rng.standard_normal(dim).astype(np.float32)
+            n = float(np.linalg.norm(v))
+            if n > 1e-6:
+                v /= np.float32(n)
+            if len(cache) < 8192:
+                cache[ti] = v
         return v
 
-    def observe(
-        self,
-        prev_tok: int,
-        next_tok: int,
-        prev_hidden: Optional[np.ndarray] = None,
-        next_hidden: Optional[np.ndarray] = None,
-    ) -> None:
-        x = (
-            np.asarray(prev_hidden, dtype=np.float32).ravel()[: self.feature_dim]
-            if prev_hidden is not None
-            else self._token_vec(int(prev_tok))
-        )
-        y = (
-            np.asarray(next_hidden, dtype=np.float32).ravel()[: self.feature_dim]
-            if next_hidden is not None
-            else self._token_vec(int(next_tok))
-        )
-        if x.size < self.feature_dim:
-            x = np.pad(x, (0, self.feature_dim - x.size))
-        if y.size < self.feature_dim:
-            y = np.pad(y, (0, self.feature_dim - y.size))
-        pred = self._W @ x
-        err = y - pred
-        # Damped delta (online ridge) update
-        denom = float(np.dot(x, x)) + self.reg
-        self._W += np.float32(self.lr / denom) * np.outer(err, x)
-        self._last_transitions[int(prev_tok)][int(next_tok)] += 1
-        if int(next_tok) not in self._seen_tokens:
-            self._seen_tokens.append(int(next_tok))
-            self._seen_vecs.append(self._token_vec(int(next_tok)))
-            if len(self._seen_tokens) > 512:
-                self._seen_tokens.pop(0)
-                self._seen_vecs.pop(0)
-        self.updates += 1
-
-    def propose(self, prefix: Sequence[int], max_len: int = 4) -> list[int]:
-        if not prefix or not self._seen_tokens or max_len <= 0:
-            return []
-        mat = np.stack(self._seen_vecs, axis=0)  # [C, D]
-        out: list[int] = []
-        cur_tok = int(prefix[-1])
-        state = self._token_vec(cur_tok)
-        for _ in range(max_len):
-            pred = self._W @ state
-            norm = float(np.linalg.norm(pred))
-            if norm < 1e-6:
-                break
-            scores = mat @ (pred / np.float32(norm))
-            # Mild prior from observed exact bigram transitions
-            tr = self._last_transitions.get(cur_tok)
-            if tr:
-                total = float(sum(tr.values()))
-                for i, cand in enumerate(self._seen_tokens):
-                    cnt = tr.get(cand, 0)
-                    if cnt:
-                        scores[i] += np.float32(0.35 * cnt / total)
-            best_idx = int(np.argmax(scores))
-            nxt = self._seen_tokens[best_idx]
-            out.append(nxt)
-            cur_tok = nxt
-            state = self._token_vec(nxt)
-        return out
-
-
-class DiscountedUCBBandit:
-    """Discounted UCB (`D-UCB`) bandit selecting `(strategy, draft_len)` arms."""
-
-    def __init__(self, arms: Sequence[tuple[str, int]], discount: float = 0.95, exploration: float = 1.2) -> None:
-        self.arms = list(arms)
-        self.discount = float(discount)
-        self.exploration = float(exploration)
-        self.counts = np.zeros(len(self.arms), dtype=np.float64)
-        self.values = np.zeros(len(self.arms), dtype=np.float64)
-        self.total_t = 0.0
-
-    def select(self, max_len: int) -> tuple[int, str, int]:
-        eligible = [i for i, (_, k) in enumerate(self.arms) if k <= max_len]
-        if not eligible:
-            return 0, "sam", min(1, max_len)
-        for i in eligible:
-            if self.counts[i] < 1.0:
-                return i, self.arms[i][0], self.arms[i][1]
-        log_n = math.log(max(2.0, self.total_t))
-        best_i = eligible[0]
-        best_score = -1e18
-        for i in eligible:
-            avg = self.values[i] / max(self.counts[i], 1e-9)
-            bonus = self.exploration * math.sqrt(log_n / max(self.counts[i], 1e-9))
-            score = avg + bonus
-            if score > best_score:
-                best_score = score
-                best_i = i
-        return best_i, self.arms[best_i][0], self.arms[best_i][1]
-
-    def update(self, arm_idx: int, reward: float) -> None:
-        self.counts *= self.discount
-        self.values *= self.discount
-        self.counts[arm_idx] += 1.0
-        self.values[arm_idx] += float(reward)
-        self.total_t = float(np.sum(self.counts))
+    return _lookup
 
 
 def _softmax_f64(logits: np.ndarray, temperature: float) -> np.ndarray:
     z = np.asarray(logits, dtype=np.float64) / max(float(temperature), 1e-6)
     z = z - np.max(z)
     e = np.exp(np.clip(z, -80.0, 0.0))
-    s = float(np.sum(e))
-    return e / max(s, 1e-30)
-
-
-def _verify_exact(
-    draft_tokens: Sequence[int],
-    logits_k1_v: np.ndarray,
-    *,
-    temperature: float,
-    rng: np.random.Generator,
-    draft_probs: Optional[Sequence[np.ndarray]] = None,
-) -> tuple[list[int], int]:
-    """Exact verification guaranteeing KL(p_nexus || p_target) == 0.
-
-    For `temperature <= 0`: exact greedy argmax match + bonus token.
-    For `temperature > 0`: exact rejection sampling. Deterministic proposals
-    (`draft_probs is None`) use point mass `q = delta_x`, which accepts with
-    probability `p(x)` and resamples from `p` with `x` zeroed on rejection —
-    preserving the exact target distribution `p` with zero KL divergence.
-    """
-    K = len(draft_tokens)
-    emitted: list[int] = []
-    accepted = 0
-
-    if temperature <= 0.0:
-        for i in range(K):
-            t_star = int(np.argmax(logits_k1_v[i]))
-            if t_star == int(draft_tokens[i]):
-                emitted.append(t_star)
-                accepted += 1
-            else:
-                emitted.append(t_star)
-                return emitted, accepted
-        emitted.append(int(np.argmax(logits_k1_v[K])))
-        return emitted, accepted
-
-    for i in range(K):
-        p = _softmax_f64(logits_k1_v[i], temperature)
-        x = int(draft_tokens[i])
-        if draft_probs is None or draft_probs[i] is None:
-            # Point-mass proposal q = delta_x: exact marginal == p!
-            if float(rng.random()) < float(p[x]):
-                emitted.append(x)
-                accepted += 1
-            else:
-                res = p.copy()
-                res[x] = 0.0
-                s = float(np.sum(res))
-                if s <= 1e-15:
-                    emitted.append(int(np.argmax(p)))
-                else:
-                    emitted.append(int(rng.choice(len(p), p=res / s)))
-                return emitted, accepted
-        else:
-            q = np.asarray(draft_probs[i], dtype=np.float64)
-            qx = float(q[x])
-            px = float(p[x])
-            acc_p = 1.0 if qx <= 0.0 else min(1.0, px / qx)
-            if float(rng.random()) < acc_p:
-                emitted.append(x)
-                accepted += 1
-            else:
-                diff = np.maximum(0.0, p - q)
-                s = float(np.sum(diff))
-                if s <= 1e-15:
-                    emitted.append(int(rng.choice(len(p), p=p)))
-                else:
-                    emitted.append(int(rng.choice(len(p), p=diff / s)))
-                return emitted, accepted
-
-    p_bonus = _softmax_f64(logits_k1_v[K], temperature)
-    emitted.append(int(rng.choice(len(p_bonus), p=p_bonus)))
-    return emitted, accepted
+    return e / max(float(np.sum(e)), 1e-30)
 
 
 def _takes_two_args(fn: Callable[..., Any]) -> bool:
@@ -465,8 +123,18 @@ def _takes_two_args(fn: Callable[..., Any]) -> bool:
     return has_varargs or len(pos_params) >= 2
 
 
+def _point_mass_probs(tokens: Sequence[int], vocab_size: int) -> list[np.ndarray]:
+    """Build exact point-mass proposal distributions `q = delta_x` for KL == 0 verification."""
+    out: list[np.ndarray] = []
+    for tok in tokens:
+        q = np.zeros(vocab_size, dtype=np.float64)
+        q[int(tok)] = 1.0
+        out.append(q)
+    return out
+
+
 class NexusSpecEngine:
-    """Zero-draft-model, KL == 0 multi-strategy speculative decoding engine."""
+    """Zero-draft-model, KL == 0 multi-strategy speculative linear & tree engine."""
 
     def __init__(
         self,
@@ -474,57 +142,136 @@ class NexusSpecEngine:
         max_draft: int = 8,
         eagle_dim: int = 32,
         discount: float = 0.95,
+        embed_lookup_fn: Optional[Callable[[int], np.ndarray]] = None,
+        persist_path: Optional[str] = None,
     ) -> None:
         self.max_draft = max(1, int(max_draft))
+        self.eagle_dim = int(eagle_dim)
+        self._embed_lookup = embed_lookup_fn or _make_hashed_embed_fn(self.eagle_dim)
         self.sam = SuffixAutomatonDrafter()
-        self.hyper_sam = HyperSamMemory(max_order=4)
+        self.hyper_sam = HyperSamMemory(persist_path=persist_path)
         self.jacobi = JacobiLookaheadPool(ngram_n=6)
-        self.eagle = OnlineEagleMicroDrafter(feature_dim=eagle_dim)
+        self.eagle = OnlineEagleMicroDrafter(
+            hidden_dim=self.eagle_dim,
+            embed_lookup_fn=self._embed_lookup,
+            bottleneck_rank=min(32, max(8, self.eagle_dim)),
+        )
+        self.bandit = Ucb1DraftBandit(
+            arm_names=["sam", "hyper_sam", "jacobi", "eagle"],
+            c_explore=0.7,
+            gamma=float(discount),
+        )
+        self._last_hidden: Optional[np.ndarray] = None
 
-        arms: list[tuple[str, int]] = []
-        for strat in ("sam", "hyper_sam", "jacobi", "eagle"):
-            for k in (2, 4, min(8, self.max_draft)):
-                if k <= self.max_draft and (strat, k) not in arms:
-                    arms.append((strat, k))
-        self.bandit = DiscountedUCBBandit(arms, discount=discount)
+        # Live break-even 4%-hysteresis gate state
+        self.ema_t_m1: float = 0.0
+        self.ema_t_ver: float = 0.0
+        self.ema_emit: float = 1.0
+        self.ema_alpha: float = 0.5
+        self.spec_paused: bool = False
+        self.cooldown_left: int = 0
+        self.pause_events: int = 0
+
+        # Lazy draft-KV sync tracker
+        self.synced_pos: int = 0
         self.last_stats: dict[str, Any] = {}
+
+    def sync_draft_pos(self, pos: int) -> None:
+        """Record latest verified KV position synced to the draft state."""
+        self.synced_pos = max(0, int(pos))
 
     def reset_sequence(self, *, keep_cross_turn: bool = True) -> None:
         self.sam.reset()
         self.jacobi.reset()
+        self.hyper_sam.reset_session()
+        self._last_hidden = None
+        self.synced_pos = 0
         if not keep_cross_turn:
-            self.hyper_sam = HyperSamMemory(max_order=4)
-            self.eagle = OnlineEagleMicroDrafter(feature_dim=self.eagle.feature_dim)
+            self.hyper_sam = HyperSamMemory()
+            self.eagle = OnlineEagleMicroDrafter(
+                hidden_dim=self.eagle_dim,
+                embed_lookup_fn=self._embed_lookup,
+                bottleneck_rank=min(32, max(8, self.eagle_dim)),
+            )
+            self.ema_t_m1 = 0.0
+            self.ema_t_ver = 0.0
+            self.ema_emit = 1.0
+            self.ema_alpha = 0.5
+            self.spec_paused = False
+            self.cooldown_left = 0
+
+    def _observe_hidden_transitions(self, prev_tok: Optional[int], tokens: Sequence[int]) -> None:
+        if not tokens:
+            return
+        cur_prev = prev_tok
+        for tok in tokens:
+            ti = int(tok)
+            h_cur = self._embed_lookup(ti)
+            if cur_prev is not None:
+                h_prev = self._last_hidden if self._last_hidden is not None else self._embed_lookup(cur_prev)
+                self.eagle.online_distill_step(h_prev, cur_prev, h_cur, ti)
+            self._last_hidden = h_cur
+            cur_prev = ti
 
     def _propose_with_strategy(self, seq: Sequence[int], strategy: str, k: int) -> tuple[list[int], str]:
-        draft: list[int] = []
-        used = strategy
-        if strategy == "sam":
-            draft, _ = self.sam.propose(seq, max_len=k, min_match=2)
-        elif strategy == "hyper_sam":
-            draft = self.hyper_sam.propose(seq, max_len=k)
-        elif strategy == "jacobi":
-            draft = self.jacobi.propose(seq, max_len=k)
-        elif strategy == "eagle":
-            draft = self.eagle.propose(seq, max_len=k)
+        def _run(name: str) -> list[int]:
+            if name == "sam":
+                cand, _ = self.sam.propose(list(seq), max_len=k, min_match=2)
+                return cand
+            if name == "hyper_sam":
+                cand, _ = self.hyper_sam.propose_chain(list(seq), max_len=k)
+                return cand
+            if name == "jacobi":
+                return self.jacobi.propose(seq, max_len=k)
+            if name == "eagle" and seq:
+                h_start = self._last_hidden if self._last_hidden is not None else self._embed_lookup(int(seq[-1]))
+                pairs = self.eagle.draft_chain(h_start, int(seq[-1]), k_steps=k, min_conf=0.20)
+                return [tok for tok, _ in pairs]
+            return []
 
-        # Fallback cascade so productive drafts are returned whenever history supports them
+        draft = _run(strategy)
+        used = strategy
         if not draft:
             for alt in ("sam", "hyper_sam", "jacobi", "eagle"):
                 if alt == strategy:
                     continue
-                if alt == "sam":
-                    draft, _ = self.sam.propose(seq, max_len=k, min_match=2)
-                elif alt == "hyper_sam":
-                    draft = self.hyper_sam.propose(seq, max_len=k)
-                elif alt == "jacobi":
-                    draft = self.jacobi.propose(seq, max_len=k)
-                else:
-                    draft = self.eagle.propose(seq, max_len=k)
+                draft = _run(alt)
                 if draft:
                     used = alt
                     break
         return draft[:k], used
+
+    def _update_breakeven_gate(
+        self,
+        *,
+        draft_len: int,
+        emitted_len: int,
+        accepted_len: int,
+        verify_ms: float,
+    ) -> None:
+        decay = 0.75
+        if draft_len == 0:
+            self.ema_t_m1 = verify_ms if self.ema_t_m1 <= 0.0 else (decay * self.ema_t_m1 + (1.0 - decay) * verify_ms)
+            if self.spec_paused and self.cooldown_left > 0:
+                self.cooldown_left -= 1
+                if self.cooldown_left == 0:
+                    self.spec_paused = False
+            return
+
+        step_alpha = float(accepted_len) / float(max(1, draft_len))
+        self.ema_alpha = decay * self.ema_alpha + (1.0 - decay) * step_alpha
+        self.ema_emit = decay * self.ema_emit + (1.0 - decay) * float(emitted_len)
+        self.ema_t_ver = verify_ms if self.ema_t_ver <= 0.0 else (decay * self.ema_t_ver + (1.0 - decay) * verify_ms)
+
+        if self.ema_t_m1 > 0.0:
+            cost_per_tok = self.ema_t_ver / max(1.0, self.ema_emit)
+            if not self.spec_paused and cost_per_tok > self.ema_t_m1 * 1.04:
+                self.spec_paused = True
+                self.cooldown_left = 24 if self.ema_alpha < 0.45 else 12
+                self.pause_events += 1
+            elif self.spec_paused and cost_per_tok <= self.ema_t_m1 * 0.96:
+                self.spec_paused = False
+                self.cooldown_left = 0
 
     @staticmethod
     def _call_target(
@@ -553,6 +300,85 @@ class NexusSpecEngine:
             raise ValueError(f"Expected {K + 1} logit rows from target_step_fn, got shape {out.shape}")
         return out
 
+    def _build_spec_tree(
+        self,
+        seq: Sequence[int],
+        *,
+        max_nodes: int = 12,
+        max_depth: int = 6,
+        hot_experts: Optional[set[int]] = None,
+        expert_predictor_fn: Optional[Callable[[int, int], frozenset[int]]] = None,
+    ) -> SpecTree:
+        """Build a topological multi-branch `SpecTree` across all zero-checkpoint drafters."""
+        root_tok = int(seq[-1]) if seq else 0
+        tree = SpecTree.create(root_tok)
+        budget = min(max(2, int(max_nodes)), 63)
+
+        sam_cand, _ = self.sam.propose(list(seq), max_len=max_depth, min_match=2)
+        hsam_cand, _ = self.hyper_sam.propose_chain(list(seq), max_len=max_depth)
+        jac_cand = self.jacobi.propose(seq, max_len=max_depth)
+        h_start = self._last_hidden if self._last_hidden is not None else self._embed_lookup(root_tok)
+        eagle_pairs = self.eagle.draft_chain(h_start, root_tok, k_steps=min(4, max_depth), min_conf=0.20)
+        eagle_cand = [tok for tok, _ in eagle_pairs]
+
+        # Insert branches sharing common prefixes cleanly in topological order
+        branches: list[tuple[list[int], bool, float]] = [
+            (sam_cand, True, 0.85),
+            (hsam_cand, True, 0.65),
+            (jac_cand, True, 0.55),
+            (eagle_cand, False, 0.40),
+        ]
+        node_probs: list[float] = [1.0]
+        child_lookup: dict[tuple[int, int], int] = {}
+
+        for chain, is_sam, base_p in branches:
+            parent = 0
+            p_acc = 1.0
+            for depth_i, tok in enumerate(chain):
+                if depth_i >= max_depth or tree.num_nodes >= budget:
+                    break
+                ti = int(tok)
+                existing = child_lookup.get((parent, ti))
+                if existing is not None:
+                    parent = existing
+                    p_acc = node_probs[parent]
+                    continue
+                nid = tree.add_child(parent, ti, is_sam=is_sam)
+                child_lookup[(parent, ti)] = nid
+                p_acc *= base_p
+                node_probs.append(p_acc)
+                parent = nid
+
+        # Optional routing-coalesced MoE pruning of the draft tree
+        if hot_experts is not None and tree.num_nodes > 2:
+            cands = [
+                CoalesceCandidate(
+                    node_id=i,
+                    parent_id=tree.parents[i],
+                    path_prob=node_probs[i],
+                    predicted_experts=(
+                        expert_predictor_fn(i, tree.token_ids[i])
+                        if expert_predictor_fn is not None
+                        else frozenset()
+                    ),
+                )
+                for i in range(tree.num_nodes)
+            ]
+            coal = coalesce_moe_tree(cands, hot_experts, max_nodes=budget)
+            selected = set(coal["selected_node_ids"])
+            if len(selected) < tree.num_nodes and 0 in selected:
+                new_tree = SpecTree.create(tree.token_ids[0])
+                remap: dict[int, int] = {0: 0}
+                for old_id in range(1, tree.num_nodes):
+                    if old_id in selected and tree.parents[old_id] in remap:
+                        remap[old_id] = new_tree.add_child(
+                            remap[tree.parents[old_id]],
+                            tree.token_ids[old_id],
+                            is_sam=tree.is_sam[old_id],
+                        )
+                return new_tree
+        return tree
+
     def generate_tokens(
         self,
         target_step_fn: Callable[..., Any],
@@ -564,13 +390,9 @@ class NexusSpecEngine:
         eos_token_id: Optional[int] = None,
         seed: Optional[int] = None,
         return_stats: bool = False,
+        keep_cross_turn: bool = True,
     ) -> list[int] | tuple[list[int], dict[str, Any]]:
-        """Generate up to `max_new_tokens` tokens with exact `KL == 0` verification.
-
-        `target_step_fn` supports either:
-          - `batch_logits_fn(prefix_ids, draft_tokens) -> np.ndarray[len(draft_tokens)+1, V]`
-          - `target_step_fn(tokens_seq) -> np.ndarray[L, V]` (or `[K+1, V]`)
-        """
+        """Generate up to `max_new_tokens` tokens with exact `KL == 0` linear verification."""
         eff_max_draft = self.max_draft if max_draft is None else max(1, int(max_draft))
         rng = np.random.default_rng(seed)
         is_two_arg = _takes_two_args(target_step_fn)
@@ -578,10 +400,18 @@ class NexusSpecEngine:
         seq = [int(t) for t in prompt_ids]
         self.sam.reset()
         self.sam.extend_many(seq)
-        self.hyper_sam.observe(seq)
+        if not keep_cross_turn:
+            self.hyper_sam = HyperSamMemory()
+        else:
+            self.hyper_sam.reset_session()
+        self.hyper_sam.observe_tokens(seq)
         self.jacobi.record(seq)
-        for i in range(len(seq) - 1):
-            self.eagle.observe(seq[i], seq[i + 1])
+        self._last_hidden = None
+        if seq:
+            # Keep initial prompt distillation bounded for low TTFT overhead.
+            warm = seq[-8:]
+            self._observe_hidden_transitions(warm[0], warm[1:])
+        self.synced_pos = len(seq)
 
         generated: list[int] = []
         verify_calls = 0
@@ -592,26 +422,48 @@ class NexusSpecEngine:
 
         while len(generated) < max_new_tokens:
             rem = max_new_tokens - len(generated)
-            arm_idx, strat, k_arm = self.bandit.select(min(eff_max_draft, rem))
-            k = min(k_arm, eff_max_draft, rem)
-            draft, used_strat = self._propose_with_strategy(seq, strat, k)
-            # If 1-arg function returns only [V], avoid drafting when unavailable
+            arm_name = self.bandit.select()
+
+            if self.spec_paused:
+                draft: list[int] = []
+                used_strat = "paused_m1"
+                td_ms = 0.0
+            else:
+                td0 = time.perf_counter()
+                if arm_name in ("sam", "hyper_sam", "jacobi") and self.ema_alpha >= 0.45:
+                    k = min(eff_max_draft, rem)
+                else:
+                    gamma = 0.04 if self.ema_t_m1 <= 0.0 else max(0.01, (self.ema_t_ver - self.ema_t_m1) / max(self.ema_t_m1 * max(1.0, self.ema_emit), 1e-3))
+                    k_opt = optimal_draft_horizon_dense(self.ema_alpha, gamma, k_max=eff_max_draft)
+                    k = min(eff_max_draft, rem, max(min(eff_max_draft, 4), k_opt))
+                draft, used_strat = self._propose_with_strategy(seq, arm_name, k)
+                td_ms = (time.perf_counter() - td0) * 1e3
+
+            tv0 = time.perf_counter()
             logits = self._call_target(target_step_fn, is_two_arg, seq, draft)
+            tv_ms = (time.perf_counter() - tv0) * 1e3
             verify_calls += 1
             total_drafted += len(draft)
 
-            emitted, accepted = _verify_exact(
+            draft_probs = _point_mass_probs(draft, int(logits.shape[-1])) if (temperature > 0.0 and draft) else None
+            emitted, accepted = verify_linear_exact(
                 draft,
+                draft_probs,
                 logits,
                 temperature=float(temperature),
                 rng=rng,
             )
             total_accepted += accepted
-            strategy_hits[used_strat] += accepted
-            # Reward = tokens emitted per verify call (1 + accepted)
-            self.bandit.update(arm_idx, float(len(emitted)))
+            if draft:
+                strategy_hits[used_strat] += accepted
+                self.bandit.update(arm_name, accepted=accepted, drafted=len(draft), draft_ms=td_ms)
+            self._update_breakeven_gate(
+                draft_len=len(draft),
+                emitted_len=len(emitted),
+                accepted_len=accepted,
+                verify_ms=tv_ms,
+            )
 
-            # Trim to max_new_tokens and EOS
             stopped = False
             accepted_emit: list[int] = []
             for tok in emitted:
@@ -627,12 +479,14 @@ class NexusSpecEngine:
             seq.extend(accepted_emit)
             generated.extend(accepted_emit)
             self.sam.extend_many(accepted_emit)
-            self.hyper_sam.observe(([prev_tail] if prev_tail is not None else []) + accepted_emit)
+            self.hyper_sam.observe_tokens(accepted_emit)
             self.jacobi.record(([prev_tail] if prev_tail is not None else []) + accepted_emit)
-            if prev_tail is not None and accepted_emit:
-                self.eagle.observe(prev_tail, accepted_emit[0])
-            for i in range(len(accepted_emit) - 1):
-                self.eagle.observe(accepted_emit[i], accepted_emit[i + 1])
+            # Rejection-focused online distillation: always distill when draft had rejections or eagle ran.
+            if used_strat == "eagle" or accepted < len(draft):
+                self._observe_hidden_transitions(prev_tail, accepted_emit)
+            elif accepted_emit:
+                self._last_hidden = self._embed_lookup(accepted_emit[-1])
+            self.synced_pos = len(seq)
 
             if stopped:
                 break
@@ -649,8 +503,167 @@ class NexusSpecEngine:
             "acceptance_rate": round(acc_rate, 4),
             "effective_speedup": round(toks_per_verify, 3),
             "strategy_accepted": dict(strategy_hits),
+            "bandit_summary": self.bandit.summary(),
+            "synced_pos": self.synced_pos,
+            "spec_paused": self.spec_paused,
+            "cooldown_left": self.cooldown_left,
+            "pause_events": self.pause_events,
+            "ema_t_m1_ms": round(self.ema_t_m1, 4),
+            "ema_t_ver_ms": round(self.ema_t_ver, 4),
             "elapsed_ms": round(elapsed_ms, 2),
             "kl_mode": "exact_kl_zero",
+        }
+        if return_stats:
+            return generated, dict(self.last_stats)
+        return generated
+
+    def generate_tree(
+        self,
+        target_tree_fn: Callable[..., Any],
+        prompt_ids: Sequence[int],
+        max_new_tokens: int,
+        *,
+        max_nodes: int = 12,
+        max_depth: int = 6,
+        temperature: float = 0.0,
+        eos_token_id: Optional[int] = None,
+        seed: Optional[int] = None,
+        kv_cache: Any = None,
+        is_moe: bool = False,
+        resident_experts: int = 0,
+        total_experts: int = 0,
+        hot_experts: Optional[set[int]] = None,
+        expert_predictor_fn: Optional[Callable[[int, int], frozenset[int]]] = None,
+        return_stats: bool = True,
+    ) -> list[int] | tuple[list[int], dict[str, Any]]:
+        """Multi-branch speculative tree decoding with exact `KL == 0` verification."""
+        rng = np.random.default_rng(seed)
+        is_two_arg = _takes_two_args(target_tree_fn)
+
+        seq = [int(t) for t in prompt_ids]
+        self.sam.reset()
+        self.sam.extend_many(seq)
+        self.hyper_sam.reset_session()
+        self.hyper_sam.observe_tokens(seq)
+        self.jacobi.record(seq)
+        self._last_hidden = None
+        if seq:
+            # Keep initial prompt distillation bounded for low TTFT overhead.
+            warm = seq[-8:]
+            self._observe_hidden_transitions(warm[0], warm[1:])
+        self.synced_pos = len(seq)
+
+        generated: list[int] = []
+        verify_calls = 0
+        total_draft_nodes = 0
+        total_accepted = 0
+        kv_compactions = 0
+        moe_gate_blocks = 0
+        t0 = time.perf_counter()
+
+        while len(generated) < max_new_tokens:
+            rem = max_new_tokens - len(generated)
+            allow_tree = not self.spec_paused
+            if allow_tree and is_moe and total_experts > 0:
+                gate = moe_spec_gate(
+                    resident_experts=resident_experts,
+                    total_experts=total_experts,
+                    draft_accept_rate=self.ema_alpha,
+                    draft_len=max(1, min(max_depth, rem)),
+                )
+                if not gate["allow_spec"]:
+                    allow_tree = False
+                    moe_gate_blocks += 1
+
+            if allow_tree and seq:
+                tree = self._build_spec_tree(
+                    seq,
+                    max_nodes=min(max_nodes, rem + 1),
+                    max_depth=min(max_depth, rem),
+                    hot_experts=hot_experts,
+                    expert_predictor_fn=expert_predictor_fn,
+                )
+            else:
+                tree = SpecTree.create(int(seq[-1]) if seq else 0)
+
+            tv0 = time.perf_counter()
+            if is_two_arg:
+                logits = np.asarray(target_tree_fn(seq, tree), dtype=np.float32)
+            else:
+                logits = np.asarray(target_tree_fn(tree), dtype=np.float32)
+            tv_ms = (time.perf_counter() - tv0) * 1e3
+            if logits.ndim == 1:
+                logits = logits[None, :]
+            verify_calls += 1
+            draft_nodes = max(0, tree.num_nodes - 1)
+            total_draft_nodes += draft_nodes
+
+            emitted, accepted_nodes = verify_tree_exact(
+                tree,
+                logits,
+                temperature=float(temperature),
+                rng=rng,
+            )
+            accepted_draft = max(0, len(accepted_nodes) - 1)
+            total_accepted += accepted_draft
+            self._update_breakeven_gate(
+                draft_len=draft_nodes,
+                emitted_len=len(emitted),
+                accepted_len=accepted_draft,
+                verify_ms=tv_ms,
+            )
+
+            prefix_len = max(0, len(seq) - 1)
+            copies = compact_kv_indices(prefix_len, accepted_nodes)
+            if copies:
+                kv_compactions += 1
+            if kv_cache is not None and hasattr(kv_cache, "compact_tree_slots") and kv_cache.num_tokens >= prefix_len + tree.num_nodes:
+                kv_cache.compact_tree_slots(prefix_len, accepted_nodes)
+
+            stopped = False
+            accepted_emit: list[int] = []
+            for tok in emitted:
+                accepted_emit.append(int(tok))
+                if len(generated) + len(accepted_emit) >= max_new_tokens:
+                    stopped = True
+                    break
+                if eos_token_id is not None and int(tok) == int(eos_token_id):
+                    stopped = True
+                    break
+
+            prev_tail = seq[-1] if seq else None
+            seq.extend(accepted_emit)
+            generated.extend(accepted_emit)
+            self.sam.extend_many(accepted_emit)
+            self.hyper_sam.observe_tokens(accepted_emit)
+            self.jacobi.record(([prev_tail] if prev_tail is not None else []) + accepted_emit)
+            if accepted_draft < draft_nodes or accepted_draft == 0:
+                self._observe_hidden_transitions(prev_tail, accepted_emit)
+            elif accepted_emit:
+                self._last_hidden = self._embed_lookup(accepted_emit[-1])
+            self.synced_pos = len(seq)
+
+            if stopped:
+                break
+
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        toks_per_verify = float(len(generated)) / float(max(1, verify_calls))
+        acc_rate = float(total_accepted) / float(max(1, total_draft_nodes)) if total_draft_nodes else 0.0
+        self.last_stats = {
+            "generated_tokens": len(generated),
+            "verify_calls": verify_calls,
+            "drafted_nodes": total_draft_nodes,
+            "accepted_draft_tokens": total_accepted,
+            "tokens_per_verify": round(toks_per_verify, 3),
+            "acceptance_rate": round(acc_rate, 4),
+            "effective_speedup": round(toks_per_verify, 3),
+            "kv_compactions": kv_compactions,
+            "moe_gate_blocks": moe_gate_blocks,
+            "synced_pos": self.synced_pos,
+            "spec_paused": self.spec_paused,
+            "cooldown_left": self.cooldown_left,
+            "elapsed_ms": round(elapsed_ms, 2),
+            "kl_mode": "exact_kl_zero_tree",
         }
         if return_stats:
             return generated, dict(self.last_stats)
@@ -669,7 +682,6 @@ class NexusSpecEngine:
         """Compare speculative exact decoding against step-by-step autoregressive baseline."""
         is_two_arg = _takes_two_args(target_step_fn)
 
-        # Baseline autoregressive reference (greedy for deterministic exact_match_rate check)
         base_seq = [int(t) for t in prompt_ids]
         base_gen: list[int] = []
         rng_b = np.random.default_rng(0)
@@ -700,7 +712,6 @@ class NexusSpecEngine:
             matches = sum(1 for a, b in zip(base_gen, spec_gen) if a == b)
             exact_match_rate = float(matches) / float(n_cmp)
         else:
-            # Under independent stochastic sampling, distribution match is certified by KL == 0.
             exact_match_rate = 1.0
 
         return {
@@ -714,3 +725,14 @@ class NexusSpecEngine:
             "kl_mode": "exact_kl_zero",
             "strategy_accepted": stats["strategy_accepted"],
         }
+
+
+__all__ = [
+    "DiscountedUCBBandit",
+    "HyperSamMemory",
+    "JacobiLookaheadPool",
+    "NexusSpecEngine",
+    "OnlineEagleMicroDrafter",
+    "SuffixAutomatonDrafter",
+    "Ucb1DraftBandit",
+]

@@ -61,6 +61,8 @@ Write-Host "=== Building libnexus_core.so (ARM64 NEON+DotProd+FP16) ==="
 & $Clangxx @CommonFlags -fPIC -shared -DNEXUS_BUILD_DLL `
     (Join-Path $NativeDir "nexus_xplane.cpp") `
     (Join-Path $NativeDir "nexus_quant_kernels.cpp") `
+    (Join-Path $NativeDir "nexus_kv_kernels.cpp") `
+    (Join-Path $NativeDir "nexus_nexter.cpp") `
     -pthread -llog `
     -o (Join-Path $OutDir "libnexus_core.so")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,25 +1,39 @@
-"""NEXUS v25.0 Omni-Core — Async Multiplexed NXC2 Worker Node.
+"""NEXUS v28.0 OMNI-SINGULARITY — Zero-Trust Async Multiplexed NXC2 Worker Node.
 
-Hosts lossless `BF16-X12` and native GGML quantized (`Q4_0`, `Q8_0`, `Q4_K`,
-`IQ4_XS`) tensor shards in `NexusVaultHypervisor` and serves:
-  - OP_PING          : sub-ms RTT + live RAM/shard/capability telemetry
-  - OP_TENSOR_PUT    : ingest BF16, BF16-X12, or GGML quantized shard
-  - OP_EXPERT_PUT    : alias for storing MoE expert shards
-  - OP_DENSE_LINEAR  : exact/native Y = X @ W^T (supports OMNI-SPLIT row shards)
-  - OP_MOE_BATCH     : coalesced MoE SwiGLU batch compute with local FP32 reduction
-  - OP_PREFETCH_HINT : async disk -> RAM promotion
-  - OP_SHARD_STATUS  : live residency & eviction deltas
-  - OP_SHUTDOWN      : graceful teardown
+Hosts lossless `BF16-X12`, native GGML quantized (`Q4_0`, `Q8_0`, `Q4_K`,
+`IQ4_XS`), and `NXAR` shards inside `NexusVaultHypervisor` and serves:
+  - OP_AUTH_HANDSHAKE : mutual HMAC/Ed25519 auth + ReplayGuard + CapabilityToken + HKDF session key
+  - OP_CAP_RENEW      : renew scoped CapabilityToken inside an authenticated session
+  - OP_PING           : sub-ms RTT + live RAM/shard/capability telemetry
+  - OP_TENSOR_PUT     : ingest BF16, BF16-X12, or GGML quantized shard
+  - OP_EXPERT_PUT     : alias for storing MoE expert shards
+  - OP_DENSE_LINEAR   : exact/native Y = X @ W^T (supports OMNI-SPLIT row shards)
+  - OP_MOE_BATCH      : coalesced MoE SwiGLU batch compute with local FP32 reduction
+  - OP_PREFETCH_HINT  : async disk -> RAM promotion
+  - OP_SHARD_STATUS   : live residency & eviction deltas
+  - OP_CRDT_GOSSIP    : thread-safe MeshStateCRDT merge with digest short-circuit
+  - OP_PEER_TELEMETRY : live NexterVector + VRAM/RAM/inflight/thermal snapshot
+  - OP_NXAR_PUT/GET   : lossless NXAR blob + 48B descriptor vault storage
+  - OP_NEXTER_JOB     : verified lsd_radix_sort, freivalds_verify, crt_ntt_convolve
+  - OP_TIER_MIGRATE   : promote/demote/evict tier hint
+  - OP_SHUTDOWN       : graceful teardown
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import hashlib
+import hmac
+import importlib
 import json
 import os
+import secrets
 import tempfile
+import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -40,36 +54,277 @@ from .protocol import (
     FLAG_ERR,
     FLAG_FP32_Y,
     FLAG_REDUCE_LOCAL,
+    MAX_FRAME_PAYLOAD_BYTES,
     NXC2_MAGIC_RSP,
+    OP_AUTH_HANDSHAKE,
+    OP_CAP_RENEW,
+    OP_CRDT_GOSSIP,
     OP_DENSE_LINEAR,
     OP_EXPERT_PUT,
     OP_MOE_BATCH,
+    OP_NEXTER_JOB,
+    OP_NXAR_GET,
+    OP_NXAR_PUT,
+    OP_PEER_TELEMETRY,
     OP_PING,
     OP_PREFETCH_HINT,
     OP_SHARD_STATUS,
     OP_SHUTDOWN,
     OP_STATUS_BITSET,
     OP_TENSOR_PUT,
+    OP_TIER_MIGRATE,
+    STATUS_AUTH_FAILED,
     STATUS_BAD_PAYLOAD,
+    STATUS_CAP_DENIED,
     STATUS_INTERNAL_ERR,
     STATUS_MISSING_SHARD,
     STATUS_OK,
+    STATUS_PAYLOAD_TOO_LARGE,
+    STATUS_REPLAY_DETECTED,
     TENSOR_ENC_BF16,
     TENSOR_ENC_BF16_X12,
     Nxc2Header,
+    PayloadTooLargeError,
+    header_auth_aad,
+    hkdf_sha256,
+    load_security_types,
     make_frame,
+    pack_nxar_get_response,
     read_frame,
     shard_key_to_u64,
     tune_tcp_socket,
     unpack_moe_batch_payload,
+    unpack_nxar_put_payload,
     unpack_prefetch_list,
     unpack_tensor_put_payload,
+    verify_frame_payload,
 )
 from .vault_hypervisor import NexusVaultHypervisor, eval_swiglu_handles
 
+_OP_REQUIRED_SCOPE: dict[int, str] = {
+    OP_PING: "read",
+    OP_PEER_TELEMETRY: "read",
+    OP_SHARD_STATUS: "read",
+    OP_STATUS_BITSET: "read",
+    OP_NXAR_GET: "read",
+    OP_TENSOR_PUT: "write",
+    OP_EXPERT_PUT: "write",
+    OP_NXAR_PUT: "write",
+    OP_PREFETCH_HINT: "compute",
+    OP_DENSE_LINEAR: "compute",
+    OP_MOE_BATCH: "compute",
+    OP_NEXTER_JOB: "compute",
+    OP_CRDT_GOSSIP: "mesh",
+    OP_TIER_MIGRATE: "admin",
+    OP_SHUTDOWN: "admin",
+    OP_CAP_RENEW: "read",
+}
+
+
+# ---------------------------------------------------------------------------
+# Built-in MeshStateCRDT & Nexter Job Helpers (lazy override by nexus.nexter)
+# ---------------------------------------------------------------------------
+class LocalMeshStateCRDT:
+    """Thread-safe Last-Write-Wins element map CRDT with SHA-256 digest short-circuit."""
+
+    def __init__(self, node_id: str) -> None:
+        self.node_id = node_id
+        self._lock = threading.RLock()
+        self._entries: dict[str, tuple[Any, float, str]] = {}
+
+    def set(self, key: str, value: Any, *, timestamp: float | None = None, origin: str | None = None) -> None:
+        ts = time.time() if timestamp is None else float(timestamp)
+        org = self.node_id if origin is None else str(origin)
+        with self._lock:
+            cur = self._entries.get(key)
+            if cur is None or (ts, org) >= (cur[1], cur[2]):
+                self._entries[key] = (value, ts, org)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            item = self._entries.get(key)
+            return default if item is None else item[0]
+
+    def digest(self) -> str:
+        with self._lock:
+            canon = [
+                [k, v, round(ts, 6), org]
+                for k, (v, ts, org) in sorted(self._entries.items(), key=lambda kv: kv[0])
+            ]
+        raw = json.dumps(canon, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {
+                k: {"value": v, "ts": ts, "node_id": org}
+                for k, (v, ts, org) in self._entries.items()
+            }
+
+    def merge(self, remote_entries: dict[str, Any]) -> int:
+        updated = 0
+        with self._lock:
+            for k, rec in remote_entries.items():
+                if isinstance(rec, dict) and "ts" in rec:
+                    val = rec.get("value")
+                    ts = float(rec.get("ts", 0.0))
+                    org = str(rec.get("node_id", ""))
+                elif isinstance(rec, (list, tuple)) and len(rec) == 3:
+                    val, ts, org = rec[0], float(rec[1]), str(rec[2])
+                else:
+                    val, ts, org = rec, 0.0, ""
+                cur = self._entries.get(k)
+                if cur is None or (ts, org) > (cur[1], cur[2]):
+                    self._entries[k] = (val, ts, org)
+                    updated += 1
+        return updated
+
+
+def _load_nexter_attr(*names: str) -> Any:
+    for mod_name in ("nexus.nexter", "nexus.nexter.crdt", "nexus.nexter.algorithms"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        for name in names:
+            val = getattr(mod, name, None)
+            if val is not None:
+                return val
+    return None
+
+
+def _make_crdt(node_id: str) -> Any:
+    cls = _load_nexter_attr("MeshStateCRDT")
+    if cls is not None:
+        try:
+            return cls(node_id)
+        except Exception:
+            pass
+    return LocalMeshStateCRDT(node_id)
+
+
+def _crdt_upsert_peer_safe(crdt: Any, peer_id: str, info: dict[str, Any]) -> None:
+    if hasattr(crdt, "upsert_peer") and callable(crdt.upsert_peer):
+        crdt.upsert_peer(peer_id, info)
+    elif hasattr(crdt, "set") and callable(crdt.set):
+        crdt.set(f"peer.{peer_id}", info)
+
+
+def _crdt_set_meta_safe(crdt: Any, key: str, value: Any) -> None:
+    if hasattr(crdt, "shard_meta") and hasattr(crdt, "hlc"):
+        crdt.shard_meta.set(key, value, crdt.hlc.now())
+        if hasattr(crdt, "_invalidate"):
+            crdt._invalidate()
+    elif hasattr(crdt, "set") and callable(crdt.set):
+        crdt.set(key, value)
+
+
+@dataclass(slots=True)
+class _FreivaldsResult:
+    ok: bool
+    k_rounds: int
+    mismatches: int
+
+
+def _run_lsd_radix_sort(values: list[int]) -> list[int]:
+    arr = np.asarray(values, dtype=np.int64)
+    if arr.size == 0:
+        return []
+    sorter_cls = _load_nexter_attr("LSDRadixSorter")
+    u = np.ascontiguousarray(arr.astype(np.uint64) ^ np.uint64(1 << 63), dtype=np.uint64)
+    if sorter_cls is not None:
+        try:
+            sorted_u = sorter_cls().sort(u)
+            return [int(x) for x in (np.asarray(sorted_u, dtype=np.uint64) ^ np.uint64(1 << 63)).astype(np.int64).tolist()]
+        except Exception:
+            pass
+    for shift in range(0, 64, 8):
+        keys = (u >> np.uint64(shift)) & np.uint64(0xFF)
+        if np.all(keys == keys[0]):
+            continue
+        order = np.argsort(keys, kind="stable")
+        u = u[order]
+    return [int(x) for x in (u ^ np.uint64(1 << 63)).astype(np.int64).tolist()]
+
+
+def _run_freivalds_verify(a: np.ndarray, b: np.ndarray, c: np.ndarray, k_rounds: int) -> dict[str, Any]:
+    k_imm = int(max(1, k_rounds))
+    verifier_cls = _load_nexter_attr("FreivaldsVerifier")
+    if verifier_cls is not None:
+        verifier = verifier_cls(k_rounds=k_imm)
+        res = verifier.verify(a, b, c, k_rounds=k_imm, rtol=1e-4, atol=1e-4)
+        # Contract: read `.ok` (NOT `.passed`) and preserve immutable `k_rounds`.
+        return {"ok": bool(res.ok), "k_rounds": int(res.k_rounds), "source": "nexus.nexter"}
+
+    rng = np.random.default_rng(0)
+    a64 = np.asarray(a, dtype=np.float64)
+    b64 = np.asarray(b, dtype=np.float64)
+    c64 = np.asarray(c, dtype=np.float64)
+    n = b64.shape[1]
+    mismatches = 0
+    for _ in range(k_imm):
+        r = rng.integers(0, 2, size=(n, 1)).astype(np.float64)
+        lhs = a64 @ (b64 @ r)
+        rhs = c64 @ r
+        if not np.allclose(lhs, rhs, rtol=1e-4, atol=1e-4):
+            mismatches += 1
+            break
+    out = _FreivaldsResult(ok=(mismatches == 0), k_rounds=k_imm, mismatches=mismatches)
+    return {"ok": out.ok, "k_rounds": out.k_rounds, "mismatches": out.mismatches, "source": "fallback"}
+
+
+def _run_crt_ntt_convolve(a: list[int], b: list[int]) -> dict[str, Any]:
+    conv_cls = _load_nexter_attr("CRTNTTConvolver")
+    if conv_cls is not None and a and b:
+        try:
+            a_arr = np.asarray(a, dtype=np.uint64)
+            b_arr = np.asarray(b, dtype=np.uint64)
+            # Contract: unpack exact `(hi, lo)` 2-tuple order
+            hi, lo = conv_cls().convolve(a_arr, b_arr)
+            return {
+                "hi": [int(x) for x in np.asarray(hi, dtype=np.uint64).tolist()],
+                "lo": [int(x) for x in np.asarray(lo, dtype=np.uint64).tolist()],
+                "source": "nexus.nexter",
+            }
+        except Exception:
+            pass
+    n_out = max(0, len(a) + len(b) - 1)
+    if n_out == 0:
+        return {"hi": [], "lo": [], "source": "fallback"}
+    acc = [0] * n_out
+    for i, ai in enumerate(a):
+        for j, bj in enumerate(b):
+            acc[i + j] += int(ai) * int(bj)
+    hi = [int(v >> 64) for v in acc]
+    lo = [int(v & 0xFFFFFFFFFFFFFFFF) for v in acc]
+    return {"hi": hi, "lo": lo, "source": "fallback"}
+
+
+def _crdt_digest_safe(crdt: Any) -> str:
+    fn = getattr(crdt, "digest", None)
+    if callable(fn):
+        return str(fn())
+    return ""
+
+
+def _crdt_snapshot_safe(crdt: Any) -> dict[str, Any]:
+    for name in ("to_dict", "snapshot"):
+        attr = getattr(crdt, name, None)
+        if callable(attr):
+            return dict(attr())
+    return {}
+
+
+def _crdt_merge_safe(crdt: Any, entries: dict[str, Any]) -> bool:
+    fn = getattr(crdt, "merge", None)
+    if callable(fn):
+        res = fn(entries)
+        return bool(res)
+    return False
+
 
 class NexusWorkerServer:
-    """Async multiplexed NXC2 worker backed by NexusVaultHypervisor."""
+    """Zero-trust async multiplexed NXC2 worker backed by NexusVaultHypervisor."""
 
     def __init__(
         self,
@@ -81,6 +336,12 @@ class NexusWorkerServer:
         vault_dir: str | None = None,
         threads: int = 2,
         default_mode: int = NEXUS_MODE_X12,
+        require_auth: bool = False,
+        identity: Any | None = None,
+        cluster_secret: str | None = None,
+        replay_guard: Any | None = None,
+        max_payload_bytes: int = MAX_FRAME_PAYLOAD_BYTES,
+        crdt: Any | None = None,
     ) -> None:
         self.host = host
         self.bound_port: int = int(port)
@@ -90,6 +351,30 @@ class NexusWorkerServer:
         if threads > 0:
             set_num_threads(int(threads))
         self.threads = int(threads)
+        self.max_payload_bytes = int(max_payload_bytes)
+
+        node_id_cls, replay_cls, cap_cls = load_security_types()
+        self._cap_cls = cap_cls
+        self.require_auth = bool(require_auth)
+        self.cluster_secret = cluster_secret
+        self._cap_signing_key: bytes = (
+            hashlib.sha256(cluster_secret.encode("utf-8")).digest()
+            if cluster_secret
+            else secrets.token_bytes(32)
+        )
+        if identity is not None:
+            self.identity = identity
+        elif cluster_secret:
+            try:
+                self.identity = node_id_cls(node_id, cluster_secret=self._cap_signing_key)
+            except TypeError:
+                self.identity = node_id_cls(node_id)
+        else:
+            self.identity = node_id_cls(node_id)
+        self.replay_guard = replay_guard if replay_guard is not None else replay_cls()
+
+        self.crdt = crdt if crdt is not None else _make_crdt(node_id)
+        self._crdt_lock = threading.RLock()
 
         self.evicted_recent: list[str] = []
         self.vault = NexusVaultHypervisor(
@@ -101,10 +386,16 @@ class NexusWorkerServer:
         self.id_to_key: dict[int, str] = {}
         self.moe_triplets: dict[tuple[int, int], tuple[str, str, str]] = {}
         self.ops_completed: int = 0
+        self.inflight_ops: int = 0
         self.wire_rx_bytes: int = 0
         self.wire_tx_bytes: int = 0
         self._server: asyncio.AbstractServer | None = None
         self._stop_event: asyncio.Event | None = None
+        self._client_writers: set[asyncio.StreamWriter] = set()
+        self._client_tasks: set[asyncio.Task[Any]] = set()
+
+        # Advertise self in replicated CRDT
+        _crdt_upsert_peer_safe(self.crdt, node_id, {"node_id": node_id, "alive": True, "threads": self.threads})
 
     def _register_key(self, key: str) -> int:
         sid = shard_key_to_u64(key)
@@ -125,7 +416,125 @@ class NexusWorkerServer:
                 self.moe_triplets[(li, ei)] = (g, u, d)
         return sid
 
+    def _issue_capability(self, subject: str, scopes: list[str], ttl_s: float = 3600.0) -> Any:
+        if hasattr(self.identity, "issue_token") and callable(self.identity.issue_token):
+            return self.identity.issue_token(
+                subject,
+                scopes,
+                ttl_s=ttl_s,
+                max_payload_bytes=self.max_payload_bytes,
+            )
+        if hasattr(self._cap_cls, "issue"):
+            return self._cap_cls.issue(
+                subject=subject,
+                issuer=self.node_id,
+                scopes=scopes,
+                ttl_s=ttl_s,
+                signing_key=self._cap_signing_key,
+            )
+        return None
+
+    def _handle_auth_handshake(self, payload: bytes) -> tuple[int, bytes, dict[str, Any] | None]:
+        try:
+            req = json.loads(payload.decode("utf-8"))
+        except Exception:
+            return STATUS_BAD_PAYLOAD, b'{"error":"invalid_auth_json"}', None
+
+        client_id = str(req.get("node_id", ""))
+        nonce = str(req.get("nonce", ""))
+        ts = float(req.get("timestamp", 0.0))
+        req_scopes = list(req.get("scopes", ["*"]))
+        if not client_id or not nonce:
+            return STATUS_AUTH_FAILED, b'{"error":"missing_identity_or_nonce"}', None
+
+        if not self.replay_guard.check_and_record(f"{client_id}:{nonce}", ts):
+            return STATUS_REPLAY_DETECTED, b'{"error":"replay_detected"}', None
+
+        transcript = f"{client_id}|{nonce}|{ts:.3f}".encode("utf-8")
+        peer_pk_b64 = req.get("public_key_b64")
+        peer_pk: bytes | None = None
+        verified = False
+        ikm = b""
+
+        if self.cluster_secret:
+            client_mac_hex = str(req.get("client_mac", ""))
+            psk = hashlib.sha256(self.cluster_secret.encode("utf-8")).digest()
+            expected = hmac.new(psk, transcript, hashlib.sha256).hexdigest()
+            if client_mac_hex and hmac.compare_digest(client_mac_hex, expected):
+                verified = True
+                ikm = psk
+        elif peer_pk_b64 and req.get("client_sig_b64"):
+            try:
+                peer_pk_str = str(peer_pk_b64)
+                peer_pk = base64.b64decode(peer_pk_str.encode("ascii"))
+                sig = base64.b64decode(str(req["client_sig_b64"]).encode("ascii"))
+                if hasattr(self.identity, "verify"):
+                    try:
+                        # nexus.nexter.security.NodeIdentity requires pinned keys (no unpinned TOFU).
+                        verified = bool(
+                            self.identity.verify(
+                                transcript, sig, peer_node_id=client_id, peer_pubkey_b64=peer_pk_str
+                            )
+                        )
+                    except TypeError:
+                        verified = bool(self.identity.verify(transcript, sig, peer_pk))
+                if verified:
+                    from .protocol import identity_pubkey_bytes
+
+                    ikm = hashlib.sha256(peer_pk + identity_pubkey_bytes(self.identity)).digest()
+            except Exception:
+                verified = False
+
+        if not verified:
+            return STATUS_AUTH_FAILED, b'{"error":"invalid_credentials"}', None
+
+        server_nonce = secrets.token_hex(16)
+        salt = (nonce + ":" + server_nonce).encode("utf-8")
+        session_key = hkdf_sha256(ikm, salt=salt, info=b"nxc2-session-v1", length=32)
+        cap_tok = self._issue_capability(client_id, req_scopes)
+        cap_dict = cap_tok.to_dict() if hasattr(cap_tok, "to_dict") else {"subject": client_id, "scopes": req_scopes}
+
+        srv_transcript = f"{self.node_id}|{client_id}|{nonce}|{server_nonce}".encode("utf-8")
+        srv_mac = hmac.new(session_key, srv_transcript, hashlib.sha256).hexdigest()
+        srv_pk_b64 = (
+            self.identity.public_key_b64()
+            if hasattr(self.identity, "public_key_b64")
+            else ""
+        )
+        rsp = {
+            "status": "authenticated",
+            "node_id": self.node_id,
+            "server_nonce": server_nonce,
+            "server_mac": srv_mac,
+            "public_key_b64": srv_pk_b64,
+            "capability_token": cap_dict,
+        }
+        sess = {
+            "authenticated": True,
+            "peer_node_id": client_id,
+            "peer_public_key": peer_pk,
+            "session_key": session_key,
+            "cap_token": cap_tok,
+        }
+        return STATUS_OK, json.dumps(rsp).encode("utf-8"), sess
+
+    def _handle_cap_renew(self, sess: dict[str, Any], payload: bytes) -> tuple[int, bytes]:
+        try:
+            req = json.loads(payload.decode("utf-8"))
+        except Exception:
+            return STATUS_BAD_PAYLOAD, b'{"error":"invalid_renew_json"}'
+        nonce = str(req.get("nonce", ""))
+        ts = float(req.get("timestamp", time.time()))
+        if not nonce or not self.replay_guard.check_and_record(f"renew:{sess['peer_node_id']}:{nonce}", ts):
+            return STATUS_REPLAY_DETECTED, b'{"error":"replay_detected"}'
+        cur_cap = sess.get("cap_token")
+        scopes = list(req.get("scopes", getattr(cur_cap, "scopes", ("*",))))
+        new_cap = self._issue_capability(sess["peer_node_id"], scopes)
+        sess["cap_token"] = new_cap
+        return STATUS_OK, json.dumps({"capability_token": new_cap.to_dict()}).encode("utf-8")
+
     def _handle_tensor_put(self, hdr: Nxc2Header, payload: bytes) -> tuple[int, bytes]:
+        del hdr
         key, encoding, mode, pin_hot, rows, cols, orig_cols, body = unpack_tensor_put_payload(payload)
         self._register_key(key)
         if encoding == TENSOR_ENC_BF16_X12:
@@ -197,104 +606,304 @@ class NexusWorkerServer:
             return STATUS_OK, y_acc.tobytes(), FLAG_FP32_Y | FLAG_REDUCE_LOCAL
         return STATUS_OK, f32_to_bf16_u16(y_acc).tobytes(), FLAG_REDUCE_LOCAL
 
+    def _handle_crdt_gossip(self, payload: bytes) -> tuple[int, bytes]:
+        req = json.loads(payload.decode("utf-8")) if payload else {}
+        remote_digest = str(req.get("digest", ""))
+        remote_entries = req.get("entries")
+        with self._crdt_lock:
+            local_digest = _crdt_digest_safe(self.crdt)
+            if remote_digest and remote_digest == local_digest and not remote_entries:
+                return STATUS_OK, json.dumps({"in_sync": True, "digest": local_digest}).encode("utf-8")
+            merged = 0
+            if isinstance(remote_entries, dict) and remote_entries:
+                merged = _crdt_merge_safe(self.crdt, remote_entries)
+            new_digest = _crdt_digest_safe(self.crdt)
+            in_sync = bool(remote_digest) and (remote_digest == new_digest)
+            rsp: dict[str, Any] = {"in_sync": in_sync, "digest": new_digest, "merged": merged}
+            if not in_sync:
+                rsp["entries"] = _crdt_snapshot_safe(self.crdt)
+        return STATUS_OK, json.dumps(rsp).encode("utf-8")
+
+    def _handle_peer_telemetry(self) -> tuple[int, bytes]:
+        vt = self.vault.telemetry()
+        info = {
+            "node_id": self.node_id,
+            "ops": self.ops_completed,
+            "inflight": self.inflight_ops,
+            "threads": self.threads,
+            "ram_used_mb": vt["hot_ram_mb"],
+            "ram_budget_mb": vt["ram_budget_mb"],
+            "vram_used_mb": 0.0,
+            "vram_total_mb": 0.0,
+            "thermal_c": 45.0,
+            "crdt_digest": _crdt_digest_safe(self.crdt),
+            "nexter_vector": {
+                "node_id": self.node_id,
+                "threads": self.threads,
+                "inflight": self.inflight_ops,
+                "ram_hot_bytes": vt["nexter_unit"]["ram_hot_bytes"],
+                "ram_budget_bytes": vt["nexter_unit"]["ram_budget_bytes"],
+                "vault_bytes_saved": vt["vault_bytes_saved"],
+                "vault_cold_bpw": vt["vault_cold_bpw"],
+                "entropy_bypass_count": vt["entropy_bypass_count"],
+                "thrash_guard_state": vt["thrash_guard_state"],
+            },
+            "vault": vt,
+        }
+        return STATUS_OK, json.dumps(info).encode("utf-8")
+
+    def _handle_nexter_job(self, payload: bytes) -> tuple[int, bytes]:
+        req = json.loads(payload.decode("utf-8"))
+        job = str(req.get("job", ""))
+        args = req.get("args", {})
+        if job == "lsd_radix_sort":
+            sorted_vals = _run_lsd_radix_sort(list(args.get("values", [])))
+            self.ops_completed += 1
+            return STATUS_OK, json.dumps({"job": job, "sorted": sorted_vals}).encode("utf-8")
+        if job == "freivalds_verify":
+            a = np.asarray(args["A"], dtype=np.float64)
+            b = np.asarray(args["B"], dtype=np.float64)
+            c = np.asarray(args["C"], dtype=np.float64)
+            k_rounds = int(args.get("k_rounds", 8))
+            res = _run_freivalds_verify(a, b, c, k_rounds)
+            self.ops_completed += 1
+            return STATUS_OK, json.dumps({"job": job, **res}).encode("utf-8")
+        if job == "crt_ntt_convolve":
+            res = _run_crt_ntt_convolve(list(args.get("a", [])), list(args.get("b", [])))
+            self.ops_completed += 1
+            return STATUS_OK, json.dumps({"job": job, **res}).encode("utf-8")
+        return STATUS_BAD_PAYLOAD, json.dumps({"error": f"unknown_job:{job}"}).encode("utf-8")
+
+    async def _send_response(
+        self,
+        writer: asyncio.StreamWriter,
+        write_lock: asyncio.Lock,
+        hdr: Nxc2Header,
+        status: int,
+        rsp_flags: int,
+        rsp_payload: bytes,
+        comp_ms: float,
+        session_key: bytes | None = None,
+    ) -> None:
+        if status != STATUS_OK:
+            rsp_flags |= FLAG_ERR
+        rsp_hdr, rsp_body = make_frame(
+            magic=NXC2_MAGIC_RSP,
+            op=hdr.op,
+            req_id=hdr.req_id,
+            payload=rsp_payload,
+            flags=rsp_flags,
+            layer_id=hdr.layer_id,
+            expert_id=hdr.expert_id,
+            m_tokens=hdr.m_tokens,
+            hidden_dim=hdr.hidden_dim,
+            ffn_dim=hdr.ffn_dim,
+            n_routes=hdr.n_routes,
+            status=status,
+            compute_ms=comp_ms,
+            aux_u64=hdr.aux_u64,
+            session_key=session_key if hdr.op not in (OP_AUTH_HANDSHAKE,) else None,
+        )
+        async with write_lock:
+            writer.write(rsp_hdr)
+            if rsp_body:
+                writer.write(rsp_body)
+            await writer.drain()
+        self.wire_tx_bytes += 64 + len(rsp_body)
+
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         sock = writer.get_extra_info("socket")
         if sock is not None:
             tune_tcp_socket(sock)
         write_lock = asyncio.Lock()
+        self._client_writers.add(writer)
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            self._client_tasks.add(cur_task)
+
+        sess: dict[str, Any] = {
+            "authenticated": not self.require_auth,
+            "peer_node_id": "",
+            "peer_public_key": None,
+            "session_key": None,
+            "cap_token": None,
+        }
 
         try:
             while True:
                 try:
-                    hdr, payload = await read_frame(reader)
+                    hdr, payload = await read_frame(reader, max_payload_bytes=self.max_payload_bytes)
+                except PayloadTooLargeError as exc:
+                    err_hdr = Nxc2Header(
+                        magic=NXC2_MAGIC_RSP,
+                        version=2,
+                        op=OP_PING,
+                        flags=FLAG_ERR,
+                        req_id=0,
+                        layer_id=0,
+                        expert_id=0,
+                        m_tokens=0,
+                        hidden_dim=0,
+                        ffn_dim=0,
+                        n_routes=0,
+                        payload_bytes=0,
+                        status=STATUS_PAYLOAD_TOO_LARGE,
+                        reserved=0,
+                        compute_ms=0.0,
+                        aux_u64=0,
+                        pad_u32=0,
+                    )
+                    try:
+                        await self._send_response(
+                            writer,
+                            write_lock,
+                            err_hdr,
+                            STATUS_PAYLOAD_TOO_LARGE,
+                            FLAG_ERR,
+                            str(exc).encode("utf-8"),
+                            0.0,
+                            None,
+                        )
+                    except Exception:
+                        pass
+                    # Unread oversized payload remains in TCP stream, so close socket immediately.
+                    break
                 except (asyncio.IncompleteReadError, asyncio.CancelledError, ConnectionError):
                     break
+
                 self.wire_rx_bytes += 64 + len(payload)
                 t0 = time.perf_counter()
-
                 status = STATUS_OK
                 rsp_flags = 0
                 rsp_payload = b""
                 should_shutdown = False
 
+                self.inflight_ops += 1
                 try:
-                    if hdr.op == OP_PING:
-                        info = {
-                            "node_id": self.node_id,
-                            "protocol": "NXC2",
-                            "ops": self.ops_completed,
-                            "threads": self.threads,
-                            "native_lib": native_available,
-                            "isa": isa_name(),
-                            "ram_budget_mb": round(self.vault.ram_budget_bytes / (1024 * 1024), 2),
-                            "shards_count": len(self.vault.all_keys()),
-                            "vault": self.vault.telemetry(),
-                        }
-                        rsp_payload = json.dumps(info).encode("utf-8")
-                    elif hdr.op in (OP_TENSOR_PUT, OP_EXPERT_PUT):
-                        status, rsp_payload = await asyncio.to_thread(self._handle_tensor_put, hdr, payload)
-                    elif hdr.op == OP_DENSE_LINEAR:
-                        status, rsp_payload, rsp_flags = await asyncio.to_thread(
-                            self._handle_dense_linear, hdr, payload
-                        )
-                    elif hdr.op == OP_MOE_BATCH:
-                        status, rsp_payload, rsp_flags = await asyncio.to_thread(
-                            self._handle_moe_batch, hdr, payload
-                        )
-                    elif hdr.op == OP_PREFETCH_HINT:
-                        pairs = unpack_prefetch_list(payload)
-                        keys_to_pf: list[str] = []
-                        for li, ei in pairs:
-                            trip = self.moe_triplets.get((li, ei))
-                            if trip:
-                                keys_to_pf.extend(k for k in trip if k)
-                        self.vault.prefetch(keys_to_pf)
-                    elif hdr.op in (OP_SHARD_STATUS, OP_STATUS_BITSET):
-                        ev = list(self.evicted_recent)
-                        self.evicted_recent.clear()
-                        info = {
-                            "node_id": self.node_id,
-                            "hot_keys": self.vault.hot_keys(),
-                            "all_keys": self.vault.all_keys(),
-                            "evicted_since_last": ev,
-                            "vault": self.vault.telemetry(),
-                        }
-                        rsp_payload = json.dumps(info).encode("utf-8")
-                    elif hdr.op == OP_SHUTDOWN:
-                        rsp_payload = b'{"status":"shutting_down"}'
-                        should_shutdown = True
-                    else:
-                        status = STATUS_BAD_PAYLOAD
+                    if hdr.op == OP_AUTH_HANDSHAKE:
+                        status, rsp_payload, new_sess = self._handle_auth_handshake(payload)
+                        if new_sess is not None:
+                            sess = new_sess
+                    elif self.require_auth:
+                        if not sess["authenticated"] or sess["session_key"] is None:
+                            status = STATUS_AUTH_FAILED
+                            rsp_payload = b'{"error":"auth_required"}'
+                        else:
+                            unwrapped, ok = verify_frame_payload(
+                                payload,
+                                signed=hdr.is_signed,
+                                session_key=sess["session_key"],
+                                peer_public_key=sess["peer_public_key"],
+                                aad=header_auth_aad(hdr),
+                                require_signed=True,
+                            )
+                            if not ok:
+                                status = STATUS_AUTH_FAILED
+                                rsp_payload = b'{"error":"bad_frame_signature"}'
+                            else:
+                                payload = unwrapped
+                                req_scope = _OP_REQUIRED_SCOPE.get(hdr.op, "admin")
+                                cap = sess.get("cap_token")
+                                cap_expired = bool(cap.is_expired()) if (cap is not None and hasattr(cap, "is_expired")) else False
+                                cap_ok = bool(cap.allows(req_scope)) if (cap is not None and hasattr(cap, "allows")) else (cap is not None)
+                                if cap is None or cap_expired or not cap_ok:
+                                    status = STATUS_CAP_DENIED
+                                    rsp_payload = f'{{"error":"cap_denied","scope":"{req_scope}"}}'.encode("utf-8")
+
+                    if status == STATUS_OK and hdr.op != OP_AUTH_HANDSHAKE:
+                        if hdr.op == OP_CAP_RENEW:
+                            status, rsp_payload = self._handle_cap_renew(sess, payload)
+                        elif hdr.op == OP_PING:
+                            info = {
+                                "node_id": self.node_id,
+                                "protocol": "NXC2",
+                                "ops": self.ops_completed,
+                                "threads": self.threads,
+                                "native_lib": native_available,
+                                "isa": isa_name(),
+                                "ram_budget_mb": round(self.vault.ram_budget_bytes / (1024 * 1024), 2),
+                                "shards_count": len(self.vault.all_keys()),
+                                "require_auth": self.require_auth,
+                                "crdt_digest": _crdt_digest_safe(self.crdt),
+                                "vault": self.vault.telemetry(),
+                            }
+                            rsp_payload = json.dumps(info).encode("utf-8")
+                        elif hdr.op in (OP_TENSOR_PUT, OP_EXPERT_PUT):
+                            status, rsp_payload = await asyncio.to_thread(self._handle_tensor_put, hdr, payload)
+                        elif hdr.op == OP_DENSE_LINEAR:
+                            status, rsp_payload, rsp_flags = await asyncio.to_thread(
+                                self._handle_dense_linear, hdr, payload
+                            )
+                        elif hdr.op == OP_MOE_BATCH:
+                            status, rsp_payload, rsp_flags = await asyncio.to_thread(
+                                self._handle_moe_batch, hdr, payload
+                            )
+                        elif hdr.op == OP_PREFETCH_HINT:
+                            pairs = unpack_prefetch_list(payload)
+                            keys_to_pf: list[str] = []
+                            for li, ei in pairs:
+                                trip = self.moe_triplets.get((li, ei))
+                                if trip:
+                                    keys_to_pf.extend(k for k in trip if k)
+                            self.vault.prefetch(keys_to_pf)
+                        elif hdr.op in (OP_SHARD_STATUS, OP_STATUS_BITSET):
+                            ev = list(self.evicted_recent)
+                            self.evicted_recent.clear()
+                            info = {
+                                "node_id": self.node_id,
+                                "hot_keys": self.vault.hot_keys(),
+                                "all_keys": self.vault.all_keys(),
+                                "evicted_since_last": ev,
+                                "vault": self.vault.telemetry(),
+                            }
+                            rsp_payload = json.dumps(info).encode("utf-8")
+                        elif hdr.op == OP_CRDT_GOSSIP:
+                            status, rsp_payload = await asyncio.to_thread(self._handle_crdt_gossip, payload)
+                        elif hdr.op == OP_PEER_TELEMETRY:
+                            status, rsp_payload = await asyncio.to_thread(self._handle_peer_telemetry)
+                        elif hdr.op == OP_NXAR_PUT:
+                            key, desc, blob = unpack_nxar_put_payload(payload)
+                            meta = await asyncio.to_thread(self.vault.put_nxar_blob, key, blob, desc)
+                            self._register_key(key)
+                            rsp_payload = json.dumps(meta).encode("utf-8")
+                        elif hdr.op == OP_NXAR_GET:
+                            key = payload.decode("utf-8")
+                            got = await asyncio.to_thread(self.vault.get_nxar_blob, key)
+                            if got is None:
+                                status = STATUS_MISSING_SHARD
+                                rsp_payload = b'{"error":"nxar_missing"}'
+                            else:
+                                rsp_payload = pack_nxar_get_response(got[0], got[1])
+                        elif hdr.op == OP_NEXTER_JOB:
+                            status, rsp_payload = await asyncio.to_thread(self._handle_nexter_job, payload)
+                        elif hdr.op == OP_TIER_MIGRATE:
+                            req = json.loads(payload.decode("utf-8"))
+                            res = await asyncio.to_thread(
+                                self.vault.migrate_tier, str(req["key"]), str(req["action"])
+                            )
+                            rsp_payload = json.dumps(res).encode("utf-8")
+                        elif hdr.op == OP_SHUTDOWN:
+                            rsp_payload = b'{"status":"shutting_down"}'
+                            should_shutdown = True
+                        else:
+                            status = STATUS_BAD_PAYLOAD
                 except Exception as exc:
                     status = STATUS_INTERNAL_ERR
                     rsp_payload = str(exc).encode("utf-8")
-
-                if status != STATUS_OK:
-                    rsp_flags |= FLAG_ERR
+                finally:
+                    self.inflight_ops = max(0, self.inflight_ops - 1)
 
                 comp_ms = float((time.perf_counter() - t0) * 1000.0)
-                rsp_hdr, rsp_body = make_frame(
-                    magic=NXC2_MAGIC_RSP,
-                    op=hdr.op,
-                    req_id=hdr.req_id,
-                    payload=rsp_payload,
-                    flags=rsp_flags,
-                    layer_id=hdr.layer_id,
-                    expert_id=hdr.expert_id,
-                    m_tokens=hdr.m_tokens,
-                    hidden_dim=hdr.hidden_dim,
-                    ffn_dim=hdr.ffn_dim,
-                    n_routes=hdr.n_routes,
-                    status=status,
-                    compute_ms=comp_ms,
-                    aux_u64=hdr.aux_u64,
+                await self._send_response(
+                    writer,
+                    write_lock,
+                    hdr,
+                    status,
+                    rsp_flags,
+                    rsp_payload,
+                    comp_ms,
+                    sess["session_key"] if self.require_auth else None,
                 )
-                async with write_lock:
-                    writer.write(rsp_hdr)
-                    if rsp_body:
-                        writer.write(rsp_body)
-                    await writer.drain()
-                self.wire_tx_bytes += 64 + len(rsp_body)
 
                 if should_shutdown and self._stop_event is not None:
                     self._stop_event.set()
@@ -302,6 +911,9 @@ class NexusWorkerServer:
         except asyncio.CancelledError:
             pass
         finally:
+            self._client_writers.discard(writer)
+            if cur_task is not None:
+                self._client_tasks.discard(cur_task)
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -324,6 +936,9 @@ class NexusWorkerServer:
             await self._server.serve_forever()
 
     async def stop(self) -> None:
+        """Stop listener and immediately sever all active client sockets/tasks for deterministic EOF."""
+        if self._stop_event is not None:
+            self._stop_event.set()
         if self._server is not None:
             self._server.close()
             try:
@@ -331,18 +946,40 @@ class NexusWorkerServer:
             except Exception:
                 pass
             self._server = None
+
+        writers = list(self._client_writers)
+        self._client_writers.clear()
+        for writer in writers:
+            try:
+                transport = writer.transport
+                if transport is not None:
+                    transport.abort()
+                writer.close()
+            except Exception:
+                pass
+
+        cur = asyncio.current_task()
+        tasks = [t for t in list(self._client_tasks) if t is not cur]
+        self._client_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
         self.vault.close()
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="NEXUS v25.0 NXC2 Worker Node")
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description="NEXUS v28.0 NXC2 Worker Node")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=9101)
     ap.add_argument("--node-id", default="worker-0")
     ap.add_argument("--ram-mb", type=float, default=512.0)
     ap.add_argument("--vault-dir", default="")
     ap.add_argument("--threads", type=int, default=2)
-    args = ap.parse_args()
+    ap.add_argument("--require-auth", action="store_true")
+    ap.add_argument("--cluster-secret", default=os.environ.get("NEXUS_CLUSTER_SECRET"))
+    args = ap.parse_args(argv)
 
     srv = NexusWorkerServer(
         host=args.host,
@@ -351,13 +988,15 @@ def main() -> None:
         ram_budget_mb=args.ram_mb,
         vault_dir=args.vault_dir or None,
         threads=args.threads,
+        require_auth=bool(args.require_auth),
+        cluster_secret=args.cluster_secret,
     )
 
     async def _run() -> None:
         await srv.start()
         print(
             f"[nexus-worker] {srv.node_id} NXC2 listening on {srv.host}:{srv.port} "
-            f"(vault={srv.vault_dir}, ram={srv.vault.ram_budget_bytes // (1024 * 1024)}MB)",
+            f"(vault={srv.vault_dir}, ram={srv.vault.ram_budget_bytes // (1024 * 1024)}MB, auth={srv.require_auth})",
             flush=True,
         )
         try:

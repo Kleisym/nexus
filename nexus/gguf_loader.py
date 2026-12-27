@@ -66,6 +66,7 @@ class GGMLType(IntEnum):
     F64 = 28
     IQ1_M = 29
     BF16 = 30
+    Q2_0 = 42
 
 
 # Exact GGML quantization block table: (elements_per_block, bytes_per_block)
@@ -99,6 +100,7 @@ GGML_BLOCK_TABLE: dict[int, tuple[int, int]] = {
     int(GGMLType.F64): (1, 8),
     int(GGMLType.IQ1_M): (256, 56),
     int(GGMLType.BF16): (1, 2),
+    int(GGMLType.Q2_0): (64, 18),
 }
 
 _SCALAR_STRUCTS: dict[int, struct.Struct] = {
@@ -263,6 +265,23 @@ class GGUFReader:
             raise KeyError(f"Tensor {name!r} not found in {self.path}")
         return self.tensors[name]
 
+    def read_tensor_view(self, name: str) -> memoryview:
+        """Return a zero-copy `memoryview` slice into mmap when mapped, else buffered bytes.
+
+        Note: when mmap-backed, release the returned `memoryview` before calling `close()`.
+        """
+        info = self.read_tensor_info(name)
+        start = self.data_offset + info.offset
+        end = start + info.nbytes
+        if end > self.file_size:
+            raise ValueError(
+                f"Tensor {name!r} range [{start}, {end}) exceeds file size {self.file_size}"
+            )
+        if self._mmap is not None:
+            return memoryview(self._mmap)[start:end]
+        self._file.seek(start)
+        return memoryview(self._read_exact(info.nbytes))
+
     def read_tensor_bytes(self, name: str) -> bytes:
         info = self.read_tensor_info(name)
         start = self.data_offset + info.offset
@@ -275,6 +294,18 @@ class GGUFReader:
             return bytes(self._mmap[start:end])
         self._file.seek(start)
         return self._read_exact(info.nbytes)
+
+    def to_quant_matrix(self, name: str) -> Any:
+        """Wrap a quantized GGUF tensor directly as a `native_ffi.QuantMatrix`."""
+        from .native_ffi import QuantMatrix
+
+        info = self.read_tensor_info(name)
+        if not info.dims:
+            raise ValueError(f"Tensor {name!r} has empty shape")
+        cols = int(info.dims[0])
+        rows = int(math.prod(int(d) for d in info.dims[1:])) if len(info.dims) > 1 else 1
+        raw = self.read_tensor_bytes(name)
+        return QuantMatrix(raw, rows=rows, cols=cols, qtype=int(info.ggml_type))
 
     def list_tensors(self) -> list[GGUFTensorInfo]:
         return list(self.tensors.values())

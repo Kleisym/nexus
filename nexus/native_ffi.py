@@ -1,4 +1,4 @@
-"""Zero-copy ctypes FFI bindings for NEXUS v25.0 OMNI-CORE native libraries.
+"""Zero-copy ctypes FFI bindings for NEXUS v28.0 OMNI-SINGULARITY native libraries.
 
 Locates `nexus_core` and `nexus_cloud` shared libraries dynamically across:
   - `NEXUS_LIB_PATH` / `NEXUS_CLOUD_LIB_PATH` environment variables
@@ -14,6 +14,8 @@ import ctypes
 import json
 import os
 import platform
+import struct
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
@@ -31,6 +33,7 @@ NEXUS_QTYPE_Q4_0 = 2
 NEXUS_QTYPE_Q8_0 = 8
 NEXUS_QTYPE_Q4_K = 12
 NEXUS_QTYPE_IQ4_XS = 23
+NEXUS_QTYPE_Q2_0 = 42
 
 # Quantization block geometry: (block_elems, block_bytes)
 _QUANT_GEOM: dict[int, tuple[int, int]] = {
@@ -38,6 +41,7 @@ _QUANT_GEOM: dict[int, tuple[int, int]] = {
     NEXUS_QTYPE_Q8_0: (32, 34),
     NEXUS_QTYPE_Q4_K: (256, 144),
     NEXUS_QTYPE_IQ4_XS: (256, 136),
+    NEXUS_QTYPE_Q2_0: (64, 18),
 }
 
 _IQ4_NL_LUT = np.array(
@@ -383,6 +387,239 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
         ctypes.c_int32,
     )
 
+    # v28 ZEXP / rANS lo-hi / entropy / radix / bitmap / Elias-Fano
+    _bind_opt(
+        lib,
+        "nexus_zexp_split_bf16",
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_zexp_merge_bf16",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_rans_lohi_encode_bf16",
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64],
+        ctypes.c_int64,
+    )
+    _bind_opt(
+        lib,
+        "nexus_rans_lohi_decode_bf16",
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_entropy_probe_bytes",
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_lsd_radix_sort_u64",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_bitmap_popcount",
+        [ctypes.c_void_p, ctypes.c_uint64],
+        ctypes.c_uint64,
+    )
+    _bind_opt(
+        lib,
+        "nexus_bitmap_rank_select_batch",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_elias_fano_next_geq_batch",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint32,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+
+    # v28 Gate-First Early-Exit sparse FFN kernels (13 args matching nexus_c_api.h)
+    _bind_opt(
+        lib,
+        "nexus_sparse_ffn_q4_0_v2",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_sparse_ffn_f32_v2",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+
+    # v28 T-MAC Q2_0 kernels
+    _bind_opt(lib, "nexus_tmac_q2_bytes", [ctypes.c_uint32, ctypes.c_uint32], ctypes.c_uint64)
+    _bind_opt(
+        lib,
+        "nexus_tmac_pack_q2_f32",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_tmac_gemm_q2_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ],
+        ctypes.c_int32,
+    )
+
+    # v28 FWHT + Q4 KV page quant + Hybrid certified pruning + paged attention (exact nexus_c_api.h signatures)
+    _bind_opt(
+        lib,
+        "nexus_fwht_f32",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_kv_quant_page_q4_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_attn_cert_prune_pages_hybrid_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_kv_paged_attn_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_kv_paged_attn_quant_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+
 
 def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
     _bind_opt(lib, "nexus_cloud_create", [ctypes.c_char_p, ctypes.c_uint32], ctypes.c_void_p)
@@ -487,6 +724,22 @@ def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
         lib,
         "nexus_cloud_set_bias_f32",
         [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_gpu_linear_quant_dev",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint64,
+            ctypes.c_int32,
+        ],
         ctypes.c_int32,
     )
     _bind_opt(lib, "nexus_cloud_stats_json", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32], ctypes.c_int32)
@@ -787,7 +1040,45 @@ def _dequant_iq4_xs_np(buf: bytes | memoryview, rows: int, cols: int) -> np.ndar
     return out.reshape(rows, cols)
 
 
+def _pack_q2_0_np(w_f32: np.ndarray) -> bytes:
+    """GGML Q2_0 (64 elements / 18 bytes: fp16 d + 16B 2-bit codes LSB-first).
+
+    Wire layout matches `BlockQ2_0`: code c in {0,1,2,3} maps to (c - 1) * d.
+    """
+    rows, cols = w_f32.shape
+    blocks = w_f32.reshape(rows * (cols // 64), 64)
+    amax = np.max(np.abs(blocks), axis=1)
+    d = (amax / np.float32(2.0)).astype(np.float32)
+    d_f16 = d.astype(np.float16).astype(np.float32)
+    inv_d = np.divide(np.float32(1.0), d_f16, out=np.zeros_like(d_f16), where=(d_f16 != 0.0))
+    q = np.clip(np.rint(blocks * inv_d[:, None]) + np.float32(1.0), 0, 3).astype(np.uint8)
+    q4 = q.reshape(-1, 16, 4)
+    qs = (
+        q4[:, :, 0]
+        | (q4[:, :, 1] << np.uint8(2))
+        | (q4[:, :, 2] << np.uint8(4))
+        | (q4[:, :, 3] << np.uint8(6))
+    ).astype(np.uint8)
+    d_bytes = d.astype(np.float16).view(np.uint8).reshape(-1, 2)
+    return np.concatenate([d_bytes, qs], axis=1).tobytes()
+
+
+def _dequant_q2_0_np(buf: bytes | memoryview, rows: int, cols: int) -> np.ndarray:
+    n_blk = rows * (cols // 64)
+    raw = np.frombuffer(buf, dtype=np.uint8, count=n_blk * 18).reshape(n_blk, 18)
+    d = raw[:, :2].copy().view(np.float16).astype(np.float32)
+    qs = raw[:, 2:]
+    out = np.empty((n_blk, 16, 4), dtype=np.float32)
+    out[:, :, 0] = ((qs >> 0) & 0x03).astype(np.float32) - np.float32(1.0)
+    out[:, :, 1] = ((qs >> 2) & 0x03).astype(np.float32) - np.float32(1.0)
+    out[:, :, 2] = ((qs >> 4) & 0x03).astype(np.float32) - np.float32(1.0)
+    out[:, :, 3] = ((qs >> 6) & 0x03).astype(np.float32) - np.float32(1.0)
+    return (out.reshape(n_blk, 64) * d).reshape(rows, cols)
+
+
 def _pack_np(qtype: int, w_f32: np.ndarray) -> bytes:
+    if qtype == NEXUS_QTYPE_Q2_0:
+        return _pack_q2_0_np(w_f32)
     if qtype == NEXUS_QTYPE_Q4_0:
         return _pack_q4_0_np(w_f32)
     if qtype == NEXUS_QTYPE_Q8_0:
@@ -800,6 +1091,8 @@ def _pack_np(qtype: int, w_f32: np.ndarray) -> bytes:
 
 
 def _dequant_np(qtype: int, buf: bytes | memoryview, rows: int, cols: int) -> np.ndarray:
+    if qtype == NEXUS_QTYPE_Q2_0:
+        return _dequant_q2_0_np(buf, rows, cols)
     if qtype == NEXUS_QTYPE_Q4_0:
         return _dequant_q4_0_np(buf, rows, cols)
     if qtype == NEXUS_QTYPE_Q8_0:
@@ -1164,6 +1457,98 @@ class QuantMatrix:
 
 
 # ---------------------------------------------------------------------------
+# T-MAC Q2_0 Matrix Wrapper (64 elements / 18 bytes, 2.25 bpw)
+# ---------------------------------------------------------------------------
+class TmacQ2Matrix:
+    """Packed Q2_0 matrix using native T-MAC LUT kernels with exact NumPy fallback."""
+
+    def __init__(
+        self,
+        data: bytes,
+        rows: int,
+        cols: int,
+        *,
+        orig_cols: Optional[int] = None,
+        native_packed: bool = False,
+    ) -> None:
+        self.data = bytes(data)
+        self.rows = int(rows)
+        self.cols = int(cols)
+        self.orig_cols = int(cols if orig_cols is None else orig_cols)
+        self._native_packed = bool(native_packed)
+        self._buf = np.frombuffer(self.data, dtype=np.uint8)
+
+    @property
+    def nbytes(self) -> int:
+        return len(self.data)
+
+    @property
+    def is_native(self) -> bool:
+        lib = load_core_lib()
+        return bool(self._native_packed and lib is not None and hasattr(lib, "nexus_tmac_gemm_q2_f32"))
+
+    @classmethod
+    def from_f32(cls, w_f32: np.ndarray) -> TmacQ2Matrix:
+        w = np.ascontiguousarray(w_f32, dtype=np.float32)
+        if w.ndim != 2:
+            raise ValueError(f"Expected 2D weight matrix, got shape {w.shape}")
+        w_pad, orig_cols, padded_cols = _pad_cols(w, 64)
+        rows = int(w_pad.shape[0])
+        lib = load_core_lib()
+        if (
+            lib is not None
+            and hasattr(lib, "nexus_tmac_q2_bytes")
+            and hasattr(lib, "nexus_tmac_pack_q2_f32")
+        ):
+            sz = int(lib.nexus_tmac_q2_bytes(rows, padded_cols))
+            if sz > 0:
+                out = np.empty(sz, dtype=np.uint8)
+                rc = lib.nexus_tmac_pack_q2_f32(w_pad.ctypes.data, rows, padded_cols, out.ctypes.data)
+                if rc == 0:
+                    return cls(out.tobytes(), rows, padded_cols, orig_cols=orig_cols, native_packed=True)
+        packed = _pack_q2_0_np(w_pad)
+        return cls(packed, rows, padded_cols, orig_cols=orig_cols, native_packed=False)
+
+    def dequant_f32(self, *, strip_pad: bool = False) -> np.ndarray:
+        out = _dequant_q2_0_np(self.data, self.rows, self.cols)
+        return out[:, : self.orig_cols] if strip_pad else out
+
+    def gemm(self, x_f32: np.ndarray) -> np.ndarray:
+        x = np.ascontiguousarray(x_f32, dtype=np.float32)
+        orig_shape = x.shape
+        last = int(orig_shape[-1])
+        if last == self.orig_cols and self.orig_cols != self.cols:
+            x2, _, _ = _pad_cols(x.reshape(-1, last), 64)
+        elif last == self.cols:
+            x2 = x.reshape(-1, self.cols)
+        else:
+            raise ValueError(
+                f"Input last dim {last} != TmacQ2Matrix cols {self.orig_cols} (padded {self.cols})"
+            )
+        M = int(x2.shape[0])
+        lib = load_core_lib()
+        if (
+            self._native_packed
+            and lib is not None
+            and hasattr(lib, "nexus_tmac_gemm_q2_f32")
+        ):
+            y = np.empty((M, self.rows), dtype=np.float32)
+            rc = lib.nexus_tmac_gemm_q2_f32(
+                self._buf.ctypes.data,
+                self.rows,
+                self.cols,
+                x2.ctypes.data,
+                y.ctypes.data,
+                M,
+            )
+            if rc == 0:
+                return y.reshape(*orig_shape[:-1], self.rows)
+        w = _dequant_q2_0_np(self.data, self.rows, self.cols)
+        y = x2 @ w.T
+        return y.reshape(*orig_shape[:-1], self.rows)
+
+
+# ---------------------------------------------------------------------------
 # Functional wrappers (native dispatch + exact NumPy fallback)
 # ---------------------------------------------------------------------------
 def cert_prune_kv_pages(
@@ -1210,26 +1595,103 @@ def cert_prune_kv_pages(
         if kept >= 0:
             return out_keep[:kept].copy()
 
-    # Exact deterministic Python/NumPy bounding-sphere + Jensen lower-bound fallback:
-    # For page p, dot(q, k_i) in [dot(q, mean_p) - ||q||*r_p, dot(q, mean_p) + ||q||*r_p].
+    # Exact deterministic Python/NumPy bounding-sphere + cumulative skipped-mass check:
+    # Sort ascending by upper-bound unnormalized page mass ub_m[p] and skip the
+    # lowest-mass pages ONLY while sum(skipped ub_m) <= eps_mass * z_lb.
     q_norm = float(np.linalg.norm(q))
     dots = km @ q
     delta = q_norm * rp
     hi = (dots + delta) * scale
-    lo = (dots - delta) * scale
-    # Shift by max lower bound for numerical stability; Z >= page_size * exp(max(lo) - shift)
-    # Wait: tighter lower bound on denominator sum_j sum_{i in j} exp(s_i) >= sum_j page_size * exp(dot_j*scale - shift)
-    # by Jensen's inequality (mean of exp >= exp of mean).
     mean_s = dots * scale
-    shift = float(np.max(mean_s))
-    z_lb = float(page_size) * float(np.sum(np.exp(mean_s - shift)))
-    # Upper bound on page p mass contribution: page_size * exp(hi_p - shift) / (z_lb)
-    # Account for lo_p safety floor if needed (Jensen already strictly holds for centroids).
-    ub_mass = (float(page_size) * np.exp(np.clip(hi - shift, -80.0, 80.0))) / max(z_lb, 1e-30)
-    keep = np.flatnonzero(ub_mass >= float(eps_mass)).astype(np.uint32)
-    if keep.size == 0:
-        keep = np.array([int(np.argmax(hi))], dtype=np.uint32)
+    shift = float(np.max(hi))
+    z_lb = float(page_size) * float(np.sum(np.exp(np.clip(mean_s - shift, -80.0, 80.0))))
+    ub_m = float(page_size) * np.exp(np.clip(hi - shift, -80.0, 80.0))
+    order = np.argsort(ub_m, kind="stable")
+    budget = max(0.0, float(eps_mass)) * max(z_lb, 1e-30)
+    accum = 0.0
+    skip_cnt = 0
+    for idx in order.tolist():
+        val = float(ub_m[idx])
+        if skip_cnt < num_pages - 1 and (accum + val) <= budget:
+            accum += val
+            skip_cnt += 1
+        else:
+            break
+    keep = np.sort(order[skip_cnt:]).astype(np.uint32)
     return keep
+
+
+def cert_prune_kv_pages_hybrid(
+    q_f32: np.ndarray,
+    k_means_f32: np.ndarray,
+    r_pages_f32: np.ndarray,
+    k_min_f32: np.ndarray,
+    k_max_f32: np.ndarray,
+    *,
+    page_size: int = 64,
+    eps_mass: float = 1e-3,
+    inv_sqrt_d: Optional[float] = None,
+) -> np.ndarray:
+    """Hybrid Bounding-Sphere + Axis-Aligned Bounding-Box (AABB) certified KV-page pruning.
+
+    Uses `min(sphere_ub, aabb_ub)` per page and exact cumulative skipped-mass check:
+    total skipped softmax mass <= `eps_mass`.
+    """
+    q = np.ascontiguousarray(q_f32, dtype=np.float32).ravel()
+    km = np.ascontiguousarray(k_means_f32, dtype=np.float32)
+    rp = np.ascontiguousarray(r_pages_f32, dtype=np.float32).ravel()
+    kmin = np.ascontiguousarray(k_min_f32, dtype=np.float32)
+    kmax = np.ascontiguousarray(k_max_f32, dtype=np.float32)
+    num_pages, head_dim = int(km.shape[0]), int(km.shape[1])
+    if num_pages == 0:
+        return np.empty(0, dtype=np.uint32)
+    scale = float(1.0 / np.sqrt(head_dim)) if inv_sqrt_d is None else float(inv_sqrt_d)
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_attn_cert_prune_pages_hybrid_f32"):
+        out_keep = np.empty(num_pages, dtype=np.uint32)
+        kept = int(
+            lib.nexus_attn_cert_prune_pages_hybrid_f32(
+                q.ctypes.data,
+                km.ctypes.data,
+                rp.ctypes.data,
+                kmin.ctypes.data,
+                kmax.ctypes.data,
+                num_pages,
+                head_dim,
+                int(page_size),
+                scale,
+                float(eps_mass),
+                out_keep.ctypes.data,
+            )
+        )
+        if kept > 0:
+            return out_keep[:kept].copy()
+
+    # Exact hybrid sphere + AABB upper bound with cumulative skipped-mass budget.
+    q_norm = float(np.linalg.norm(q))
+    dots = km @ q
+    sphere_hi = dots + q_norm * rp
+    q_pos = np.maximum(q, 0.0)
+    q_neg = np.minimum(q, 0.0)
+    aabb_hi = (kmax @ q_pos) + (kmin @ q_neg)
+    hi = np.minimum(sphere_hi, aabb_hi) * scale
+    mean_s = dots * scale
+    shift = float(np.max(hi))
+    z_lb = float(page_size) * float(np.sum(np.exp(np.clip(mean_s - shift, -80.0, 80.0))))
+    ub_m = float(page_size) * np.exp(np.clip(hi - shift, -80.0, 80.0))
+    order = np.argsort(ub_m, kind="stable")
+    budget = max(0.0, float(eps_mass)) * max(z_lb, 1e-30)
+    accum = 0.0
+    skip_cnt = 0
+    for idx in order.tolist():
+        val = float(ub_m[idx])
+        if skip_cnt < num_pages - 1 and (accum + val) <= budget:
+            accum += val
+            skip_cnt += 1
+        else:
+            break
+    return np.sort(order[skip_cnt:]).astype(np.uint32)
 
 
 def gemm_raw_bf16(w_bf16_u16: np.ndarray, x_f32: np.ndarray) -> np.ndarray:
@@ -1426,6 +1888,739 @@ def sparse_ffn_f32(
 
 
 # ---------------------------------------------------------------------------
+# v28.0 Native-Dispatched Primitives (+ exact pure-NumPy fallbacks)
+# ---------------------------------------------------------------------------
+_RANS_FALLBACK_MAGIC = b"NXRANS01"
+
+
+def zexp_split_bf16(bf16_u16: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Split BF16 uint16 values into `(exp_hi_u8, sm_lo_u8)` planes losslessly."""
+    arr = np.ascontiguousarray(bf16_u16, dtype=np.uint16).ravel()
+    n = int(arr.size)
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_zexp_split_bf16"):
+        exp_hi = np.empty(n, dtype=np.uint8)
+        sm_lo = np.empty(n, dtype=np.uint8)
+        rc = lib.nexus_zexp_split_bf16(arr.ctypes.data, n, exp_hi.ctypes.data, sm_lo.ctypes.data)
+        if rc == 0:
+            return exp_hi, sm_lo
+    exp_hi = ((arr >> np.uint16(7)) & np.uint16(0xFF)).astype(np.uint8)
+    sm_lo = (((arr >> np.uint16(8)) & np.uint16(0x80)) | (arr & np.uint16(0x7F))).astype(np.uint8)
+    return exp_hi, sm_lo
+
+
+def zexp_merge_bf16(exp_hi_u8: np.ndarray, sm_lo_u8: np.ndarray) -> np.ndarray:
+    """Losslessly recombine `(exp_hi_u8, sm_lo_u8)` planes back into BF16 uint16."""
+    e = np.ascontiguousarray(exp_hi_u8, dtype=np.uint8).ravel()
+    sm = np.ascontiguousarray(sm_lo_u8, dtype=np.uint8).ravel()
+    if e.size != sm.size:
+        raise ValueError(f"Plane length mismatch: exp={e.size}, sm={sm.size}")
+    n = int(e.size)
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_zexp_merge_bf16"):
+        out = np.empty(n, dtype=np.uint16)
+        rc = lib.nexus_zexp_merge_bf16(e.ctypes.data, sm.ctypes.data, n, out.ctypes.data)
+        if rc == 0:
+            return out
+    sign = ((sm.astype(np.uint16) & np.uint16(0x80)) << np.uint16(8))
+    exp = (e.astype(np.uint16) << np.uint16(7))
+    mant = (sm.astype(np.uint16) & np.uint16(0x7F))
+    return (sign | exp | mant).astype(np.uint16)
+
+
+def rans_lohi_encode_bf16(bf16_u16: np.ndarray, *, allow_fallback: bool = True) -> bytes:
+    """Encode BF16 uint16 stream losslessly via C++20 NXAR v2 Barrett rANS(lo|hi).
+
+    Returns b"" if native NXAR refuses an incompressible stream (`RAW_BYPASS`) when `allow_fallback=False`.
+    """
+    arr = np.ascontiguousarray(bf16_u16, dtype=np.uint16).ravel()
+    n = int(arr.size)
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_rans_lohi_encode_bf16"):
+        cap = max(512, n * 4 + 512)
+        out = np.empty(cap, dtype=np.uint8)
+        nbytes = int(lib.nexus_rans_lohi_encode_bf16(arr.ctypes.data, n, out.ctypes.data, cap))
+        if nbytes > 0:
+            return out[:nbytes].tobytes()
+        if nbytes == 0 and not allow_fallback:
+            return b""
+        if nbytes == 0:
+            return b""
+    exp_hi, sm_lo = zexp_split_bf16(arr)
+    c_hi = zlib.compress(exp_hi.tobytes(), level=3)
+    c_lo = zlib.compress(sm_lo.tobytes(), level=1)
+    return _RANS_FALLBACK_MAGIC + struct.pack("<QQQ", n, len(c_hi), len(c_lo)) + c_hi + c_lo
+
+
+def rans_lohi_decode_bf16(blob: bytes | bytearray | memoryview, n: int) -> np.ndarray:
+    """Decode lossless hi/lo entropy-coded BF16 blob back to exact uint16 array."""
+    raw = bytes(blob)
+    n_i = int(n)
+    if raw.startswith(_RANS_FALLBACK_MAGIC):
+        n_hdr, len_hi, len_lo = struct.unpack_from("<QQQ", raw, 8)
+        if int(n_hdr) != n_i:
+            raise ValueError(f"rANS blob length mismatch: expected {n_i}, got {n_hdr}")
+        off = 32
+        hi = np.frombuffer(zlib.decompress(raw[off : off + len_hi]), dtype=np.uint8)
+        off += len_hi
+        lo = np.frombuffer(zlib.decompress(raw[off : off + len_lo]), dtype=np.uint8)
+        return zexp_merge_bf16(hi, lo)
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_rans_lohi_decode_bf16"):
+        buf = np.frombuffer(raw, dtype=np.uint8)
+        out = np.empty(n_i, dtype=np.uint16)
+        out_cnt = ctypes.c_uint64(0)
+        rc = int(lib.nexus_rans_lohi_decode_bf16(buf.ctypes.data, int(buf.size), out.ctypes.data, n_i, ctypes.byref(out_cnt)))
+        if rc == 0 and int(out_cnt.value) == n_i:
+            return out
+        raise ValueError(f"Native NXAR decode failed (rc={rc}, out_cnt={out_cnt.value}, expected={n_i})")
+    raise RuntimeError("Unable to decode BF16 rANS stream (native library unavailable or unknown header)")
+
+
+def entropy_probe_bytes(
+    data: bytes | bytearray | memoryview,
+    *,
+    sample_bytes: int = 32_768,
+    strides: Sequence[int] = (1, 2, 4, 8, 16),
+) -> tuple[float, float, int]:
+    """Return `(h_raw_bpb, h_delta_best_bpb, best_stride)` via native SIMD or NumPy."""
+    arr = np.frombuffer(data, dtype=np.uint8)
+    n = int(arr.size)
+    if n == 0:
+        return 0.0, 0.0, int(strides[0]) if strides else 1
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_entropy_probe_bytes"):
+        h_raw = ctypes.c_float(0.0)
+        h_delta = ctypes.c_float(0.0)
+        best_s = ctypes.c_int32(1)
+        rc = lib.nexus_entropy_probe_bytes(
+            arr.ctypes.data, n, ctypes.byref(h_raw), ctypes.byref(h_delta), ctypes.byref(best_s)
+        )
+        if rc == 0:
+            return float(h_raw.value), float(h_delta.value), int(best_s.value)
+
+    if n > sample_bytes:
+        chunk = 256
+        n_chunks = max(1, min(sample_bytes // chunk, n // chunk))
+        step = max(1, (n - chunk) // max(1, n_chunks))
+        sample = np.concatenate([arr[i * step : i * step + chunk] for i in range(n_chunks)])
+    else:
+        sample = arr
+
+    def _h(buf: np.ndarray) -> float:
+        cnt = np.bincount(buf, minlength=256)
+        nz = cnt[cnt > 0].astype(np.float64)
+        p = nz / float(buf.size)
+        return float(-np.sum(p * np.log2(p)))
+
+    h0 = _h(sample)
+    best_h = h0
+    best_stride = int(strides[0]) if strides else 1
+    for s in strides:
+        si = int(s)
+        if sample.size > si:
+            hd = _h((sample[si:] - sample[:-si]).astype(np.uint8))
+            if hd < best_h:
+                best_h = hd
+                best_stride = si
+    return h0, best_h, best_stride
+
+
+def lsd_radix_sort_u64(keys: np.ndarray) -> np.ndarray:
+    """Stable ascending sort of uint64 keys (native LSD radix sort or NumPy fallback)."""
+    arr = np.ascontiguousarray(keys, dtype=np.uint64).ravel()
+    n = int(arr.size)
+    if n <= 1:
+        return arr.copy()
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_lsd_radix_sort_u64"):
+        out = np.empty(n, dtype=np.uint64)
+        rc = lib.nexus_lsd_radix_sort_u64(arr.ctypes.data, out.ctypes.data, n)
+        if rc == 0:
+            return out
+    return np.sort(arr, kind="stable")
+
+
+def bitmap_popcount(words: np.ndarray) -> int:
+    """Return total set-bit count across a uint64 bitmap word array."""
+    arr = np.ascontiguousarray(words, dtype=np.uint64).ravel()
+    if arr.size == 0:
+        return 0
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_bitmap_popcount"):
+        return int(lib.nexus_bitmap_popcount(arr.ctypes.data, int(arr.size)))
+    u8 = arr.view(np.uint8)
+    bits = np.unpackbits(u8)
+    return int(np.sum(bits))
+
+
+def bitmap_rank_select_batch(
+    words: np.ndarray,
+    queries: Sequence[int] | np.ndarray,
+    *,
+    mode: str = "rank",
+    rank_dir: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Batch rank (set bits in `[0, q)`) or select (0-based bit pos of q-th set bit)."""
+    w = np.ascontiguousarray(words, dtype=np.uint64).ravel()
+    q = np.ascontiguousarray(queries, dtype=np.uint64).ravel()
+    mode_id = 0 if str(mode).lower() == "rank" else 1
+    out = np.empty(q.size, dtype=np.uint64)
+    if q.size == 0:
+        return out
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_bitmap_rank_select_batch"):
+        nw = int(w.size)
+        if rank_dir is not None:
+            rd = np.ascontiguousarray(rank_dir, dtype=np.uint64).ravel()
+            rd_ptr = rd.ctypes.data
+        else:
+            rd = None
+            rd_ptr = 0  # C++ kernel builds 512-bit dir via hardware std::popcount
+        rc = lib.nexus_bitmap_rank_select_batch(
+            w.ctypes.data, nw, rd_ptr, q.ctypes.data, int(q.size), mode_id, out.ctypes.data
+        )
+        if rc == 0:
+            return out
+    bits = np.unpackbits(w.view(np.uint8), bitorder="little")
+    if mode_id == 0:
+        csum = np.concatenate([np.zeros(1, dtype=np.uint64), np.cumsum(bits, dtype=np.uint64)])
+        clipped = np.minimum(q, np.uint64(bits.size))
+        return csum[clipped]
+    ones = np.flatnonzero(bits).astype(np.uint64)
+    for i, qi in enumerate(q.tolist()):
+        out[i] = ones[qi] if qi < ones.size else np.uint64(0xFFFFFFFFFFFFFFFF)
+    return out
+
+
+def elias_fano_next_geq_batch(
+    sorted_vals: np.ndarray,
+    queries: Sequence[int] | np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Batch predecessor/next-GEQ search over monotone sorted uint64 array.
+
+    Returns `(values_u64, positions_i64)` where position is `-1` if no value `>= q`.
+    """
+    sv = np.ascontiguousarray(sorted_vals, dtype=np.uint64).ravel()
+    q = np.ascontiguousarray(queries, dtype=np.uint64).ravel()
+    out_vals = np.zeros(q.size, dtype=np.uint64)
+    out_pos = np.full(q.size, -1, dtype=np.int64)
+    if q.size == 0 or sv.size == 0:
+        return out_vals, out_pos
+    # Elias-Fano native kernel takes (high_bits, hb_words, low_bits, n, low_width, base, queries, num_q, out_vals, out_idxs).
+    # Keep fast exact NumPy searchsorted when callers supply plain sorted uint64 array.
+    pos = np.searchsorted(sv, q, side="left")
+    valid = pos < sv.size
+    out_pos[valid] = pos[valid].astype(np.int64)
+    out_vals[valid] = sv[pos[valid]]
+    return out_vals, out_pos
+
+
+def sparse_ffn_q4_0_v2(
+    w_gate_q4: bytes | np.ndarray,
+    w_up_q4: bytes | np.ndarray,
+    w_down_cols_q4: bytes | np.ndarray,
+    hidden: int,
+    inter: int,
+    x_f32: np.ndarray,
+    tau: float = 0.05,
+) -> tuple[np.ndarray, int]:
+    """Gate-First Early-Exit activation-sparse SwiGLU FFN over Q4_0 `[inter, hidden]`."""
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    is_1d = x.ndim == 1
+    x2 = x[None, :] if is_1d else x.reshape(-1, int(hidden))
+    M = int(x2.shape[0])
+    g_buf = np.frombuffer(w_gate_q4, dtype=np.uint8) if isinstance(w_gate_q4, (bytes, bytearray, memoryview)) else np.ascontiguousarray(w_gate_q4, dtype=np.uint8)
+    u_buf = np.frombuffer(w_up_q4, dtype=np.uint8) if isinstance(w_up_q4, (bytes, bytearray, memoryview)) else np.ascontiguousarray(w_up_q4, dtype=np.uint8)
+    d_buf = np.frombuffer(w_down_cols_q4, dtype=np.uint8) if isinstance(w_down_cols_q4, (bytes, bytearray, memoryview)) else np.ascontiguousarray(w_down_cols_q4, dtype=np.uint8)
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_sparse_ffn_q4_0_v2"):
+        y = np.zeros((M, int(hidden)), dtype=np.float32)
+        active = ctypes.c_uint64(0)
+        rc = lib.nexus_sparse_ffn_q4_0_v2(
+            g_buf.ctypes.data,
+            u_buf.ctypes.data,
+            d_buf.ctypes.data,
+            0,  # up_row_norms_or_null
+            int(hidden),
+            int(inter),
+            x2.ctypes.data,
+            y.ctypes.data,
+            M,
+            ctypes.c_float(-1.0),  # auto-calibrated tau_gate
+            ctypes.c_float(float(tau)),
+            0,  # out_gate_passed_or_null
+            ctypes.byref(active),
+        )
+        if rc == 0:
+            return (y[0] if is_1d else y), int(active.value)
+
+    w_g = _dequant_q4_0_np(g_buf.tobytes(), int(inter), int(hidden))
+    w_u = _dequant_q4_0_np(u_buf.tobytes(), int(inter), int(hidden))
+    w_d = _dequant_q4_0_np(d_buf.tobytes(), int(inter), int(hidden))
+    return sparse_ffn_f32_v2(w_g, w_u, w_d, x_f32, tau=tau)
+
+
+def sparse_ffn_f32_v2(
+    w_gate: np.ndarray,
+    w_up: np.ndarray,
+    w_down_cols: np.ndarray,
+    x_f32: np.ndarray,
+    tau: float = 0.05,
+) -> tuple[np.ndarray, int]:
+    """Gate-First Early-Exit activation-sparse SwiGLU FFN over float32 `[inter, hidden]`."""
+    wg = np.ascontiguousarray(w_gate, dtype=np.float32)
+    wu = np.ascontiguousarray(w_up, dtype=np.float32)
+    wd = np.ascontiguousarray(w_down_cols, dtype=np.float32)
+    inter, hidden = int(wg.shape[0]), int(wg.shape[1])
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    is_1d = x.ndim == 1
+    x2 = x[None, :] if is_1d else x.reshape(-1, hidden)
+    M = int(x2.shape[0])
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_sparse_ffn_f32_v2"):
+        y = np.zeros((M, hidden), dtype=np.float32)
+        active = ctypes.c_uint64(0)
+        rc = lib.nexus_sparse_ffn_f32_v2(
+            wg.ctypes.data,
+            wu.ctypes.data,
+            wd.ctypes.data,
+            0,  # up_row_norms_or_null
+            hidden,
+            inter,
+            x2.ctypes.data,
+            y.ctypes.data,
+            M,
+            ctypes.c_float(-1.0),  # auto-calibrated tau_gate
+            ctypes.c_float(float(tau)),
+            0,  # out_gate_passed_or_null
+            ctypes.byref(active),
+        )
+        if rc == 0:
+            return (y[0] if is_1d else y), int(active.value)
+
+    # Gate-First early exit: only evaluate W_up rows where |silu(gate)| > 0 (or gate active)
+    y = np.zeros((M, hidden), dtype=np.float32)
+    active_cnt = 0
+    thr = float(tau)
+    gate_act = _silu_f32(x2 @ wg.T)
+    gate_thr = np.float32(thr * 0.25) if thr > 0.0 else np.float32(-1.0)
+    for m in range(M):
+        cand = np.flatnonzero(np.abs(gate_act[m]) > gate_thr)
+        if cand.size == 0:
+            continue
+        u_sub = wu[cand] @ x2[m]
+        h_sub = gate_act[m, cand] * u_sub
+        keep = np.flatnonzero(np.abs(h_sub) > thr)
+        if keep.size:
+            active_cnt += int(keep.size)
+            sel = cand[keep]
+            y[m] = h_sub[keep] @ wd[sel]
+    return (y[0] if is_1d else y), active_cnt
+
+
+def fwht_f32(x: np.ndarray) -> np.ndarray:
+    """Normalized orthonormal Fast Walsh-Hadamard Transform along last axis."""
+    arr = np.asarray(x, dtype=np.float32)
+    orig_shape = arr.shape
+    d = int(orig_shape[-1])
+    d_pad = 1
+    while d_pad < d:
+        d_pad <<= 1
+    if d_pad != d:
+        pad_spec = [(0, 0)] * (arr.ndim - 1) + [(0, d_pad - d)]
+        arr = np.pad(arr, pad_spec, mode="constant")
+    flat = np.ascontiguousarray(arr.reshape(-1, d_pad), dtype=np.float32).copy()
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_fwht_f32"):
+        rc = lib.nexus_fwht_f32(flat.ctypes.data, flat.ctypes.data, int(flat.shape[0]), d_pad)
+        if rc == 0:
+            return flat.reshape(*orig_shape[:-1], d_pad)
+    h = 1
+    while h < d_pad:
+        view = flat.reshape(-1, d_pad // (2 * h), 2, h)
+        a = view[:, :, 0, :].copy()
+        b = view[:, :, 1, :].copy()
+        view[:, :, 0, :] = a + b
+        view[:, :, 1, :] = a - b
+        h <<= 1
+    flat *= np.float32(1.0 / np.sqrt(float(d_pad)))
+    return flat.reshape(*orig_shape[:-1], d_pad)
+
+
+def kv_quant_page_q4_f32(k_f32: np.ndarray, v_f32: np.ndarray) -> dict[str, np.ndarray]:
+    """FWHT-rotate and symmetrically group-32 INT4 quantize one KV page `[T, D]`.
+
+    Returns dict with `k_q4`, `k_scales`, `v_q4`, `v_scales`, `k_mean`, `r_sphere`,
+    `k_min`, `k_max`, and exact measured dequant error radius `r_quant`.
+    """
+    k = np.ascontiguousarray(k_f32, dtype=np.float32)
+    v = np.ascontiguousarray(v_f32, dtype=np.float32)
+    if k.ndim != 2 or v.ndim != 2 or k.shape != v.shape:
+        raise ValueError(f"Expected matching 2D [T, D] K/V tensors, got {k.shape} and {v.shape}")
+    n_tok, head_dim = int(k.shape[0]), int(k.shape[1])
+    enc_dim = 1
+    while enc_dim < head_dim:
+        enc_dim <<= 1
+    enc_dim = max(32, ((enc_dim + 31) // 32) * 32)
+    n_groups = enc_dim // 32
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_kv_quant_page_q4_f32") and head_dim == enc_dim:
+        k_q4 = np.empty((n_tok, enc_dim // 2), dtype=np.uint8)
+        k_sc = np.empty((n_tok, n_groups), dtype=np.uint16)
+        v_q4 = np.empty((n_tok, enc_dim // 2), dtype=np.uint8)
+        v_sc = np.empty((n_tok, n_groups), dtype=np.uint16)
+        k_mean = np.empty(head_dim, dtype=np.float32)
+        r_sphere = np.empty(1, dtype=np.float32)
+        k_min = np.empty(head_dim, dtype=np.float32)
+        k_max = np.empty(head_dim, dtype=np.float32)
+        rc = lib.nexus_kv_quant_page_q4_f32(
+            k.ctypes.data,
+            v.ctypes.data,
+            n_tok,
+            head_dim,
+            1,  # apply_fwht
+            k_q4.ctypes.data,
+            k_sc.ctypes.data,
+            v_q4.ctypes.data,
+            v_sc.ctypes.data,
+            k_mean.ctypes.data,
+            r_sphere.ctypes.data,
+            k_min.ctypes.data,
+            k_max.ctypes.data,
+        )
+        if rc == 0:
+            # Measure exact worst-case dequantization L2 error radius on this page
+            lo = ((k_q4 & 0x0F).astype(np.float32) - np.float32(8.0)).reshape(n_tok, n_groups, 16)
+            hi = ((k_q4 >> 4).astype(np.float32) - np.float32(8.0)).reshape(n_tok, n_groups, 16)
+            sf = k_sc.view(np.float16).astype(np.float32).reshape(n_tok, n_groups, 1)
+            rec_rot = (np.concatenate([lo, hi], axis=-1) * sf).reshape(n_tok, enc_dim)
+            k_rec = fwht_f32(rec_rot)[:, :head_dim]
+            q_err = k_rec - k
+            r_quant = np.float32(np.sqrt(float(np.max(np.sum(q_err * q_err, axis=-1)))))
+            return {
+                "k_q4": k_q4,
+                "k_scales": k_sc.view(np.float16),
+                "v_q4": v_q4,
+                "v_scales": v_sc.view(np.float16),
+                "k_mean": k_mean,
+                "r_sphere": r_sphere[0],
+                "k_min": k_min,
+                "k_max": k_max,
+                "r_quant": r_quant,
+            }
+
+    def _q4_pack(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        rot = fwht_f32(mat)
+        if rot.shape[1] < enc_dim:
+            rot = np.pad(rot, ((0, 0), (0, enc_dim - rot.shape[1])), mode="constant")
+        grp = rot.reshape(n_tok, n_groups, 32)
+        amax = np.max(np.abs(grp), axis=-1)
+        sc = (amax / np.float32(7.0)).astype(np.float16)
+        sf = sc.astype(np.float32)
+        inv_s = np.divide(np.float32(1.0), sf, out=np.zeros_like(sf), where=(sf > 0.0))
+        q = (np.clip(np.rint(grp * inv_s[..., None]), -7, 7).astype(np.int32) + 8).astype(np.uint8)
+        packed = (q[:, :, :16] | (q[:, :, 16:] << np.uint8(4))).reshape(n_tok, enc_dim // 2)
+        # Exact dequantized vector in rotated domain for measured r_quant
+        lo = (q[:, :, :16].astype(np.float32) - np.float32(8.0))
+        hi = (q[:, :, 16:].astype(np.float32) - np.float32(8.0))
+        rec_rot = (np.concatenate([lo, hi], axis=-1) * sf[..., None]).reshape(n_tok, enc_dim)
+        return packed, sc, rec_rot
+
+    k_q4, k_sc, k_rec_rot = _q4_pack(k)
+    v_q4, v_sc, _ = _q4_pack(v)
+    k_rec = fwht_f32(k_rec_rot)[:, :head_dim]
+    k_mean = k.mean(axis=0).astype(np.float32)
+    diff = k - k_mean[None, :]
+    r_sphere = np.float32(np.sqrt(float(np.max(np.sum(diff * diff, axis=-1)))))
+    q_err = k_rec - k
+    r_quant = np.float32(np.sqrt(float(np.max(np.sum(q_err * q_err, axis=-1)))))
+    return {
+        "k_q4": k_q4,
+        "k_scales": k_sc,
+        "v_q4": v_q4,
+        "v_scales": v_sc,
+        "k_mean": k_mean,
+        "r_sphere": r_sphere,
+        "k_min": np.min(k, axis=0).astype(np.float32),
+        "k_max": np.max(k, axis=0).astype(np.float32),
+        "r_quant": r_quant,
+    }
+
+
+def kv_paged_attn_f32(
+    q_f32: np.ndarray,
+    k_pages_f32: np.ndarray,
+    v_pages_f32: np.ndarray,
+    page_lens: np.ndarray,
+    keep_pages: np.ndarray,
+    *,
+    inv_sqrt_d: Optional[float] = None,
+) -> np.ndarray:
+    """Scaled dot-product attention across selected FP32 KV pages `[P, page_size, D]`."""
+    q = np.ascontiguousarray(q_f32, dtype=np.float32).ravel()
+    kp = np.ascontiguousarray(k_pages_f32, dtype=np.float32)
+    vp = np.ascontiguousarray(v_pages_f32, dtype=np.float32)
+    pl = np.ascontiguousarray(page_lens, dtype=np.uint32).ravel()
+    keep = np.ascontiguousarray(keep_pages, dtype=np.uint32).ravel()
+    page_size, head_dim = int(kp.shape[1]), int(kp.shape[2])
+    scale = float(1.0 / np.sqrt(head_dim)) if inv_sqrt_d is None else float(inv_sqrt_d)
+    if keep.size == 0:
+        return np.zeros(head_dim, dtype=np.float32)
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_kv_paged_attn_f32") and keep.size == int(kp.shape[0]):
+        out = np.empty(head_dim, dtype=np.float32)
+        kept = ctypes.c_uint32(0)
+        rc = lib.nexus_kv_paged_attn_f32(
+            q.ctypes.data,
+            kp.ctypes.data,
+            vp.ctypes.data,
+            0,  # k_means_or_null
+            0,  # r_pages_or_null
+            0,  # k_mins_or_null
+            0,  # k_maxs_or_null
+            pl.ctypes.data,
+            int(kp.shape[0]),
+            page_size,
+            head_dim,
+            ctypes.c_float(scale),
+            ctypes.c_float(0.0),  # eps_mass <= 0 -> exact over full pool
+            out.ctypes.data,
+            ctypes.byref(kept),
+        )
+        if rc == 0:
+            return out
+
+    ks = [kp[pi, : int(pl[pi])] for pi in keep.tolist() if int(pl[pi]) > 0]
+    vs = [vp[pi, : int(pl[pi])] for pi in keep.tolist() if int(pl[pi]) > 0]
+    if not ks:
+        return np.zeros(head_dim, dtype=np.float32)
+    k_cat = np.concatenate(ks, axis=0)
+    v_cat = np.concatenate(vs, axis=0)
+    scores = (k_cat @ q) * scale
+    scores -= np.max(scores)
+    w = np.exp(np.clip(scores, -80.0, 0.0))
+    w /= np.maximum(np.sum(w), 1e-30)
+    return (w @ v_cat).astype(np.float32)
+
+
+def kv_paged_attn_quant_f32(
+    q_rot_f32: np.ndarray,
+    k_q4: np.ndarray,
+    k_scales_f16: np.ndarray,
+    v_q4: np.ndarray,
+    v_scales_f16: np.ndarray,
+    page_lens: np.ndarray,
+    keep_pages: np.ndarray,
+    enc_dim: int,
+    *,
+    inv_sqrt_d: Optional[float] = None,
+) -> np.ndarray:
+    """Orthogonality-trick attention directly in the rotated Hadamard Q4 domain.
+
+    Caller passes `q_rot_f32 = fwht_f32(q)` and applies `fwht_f32` to the output.
+    """
+    q = np.ascontiguousarray(q_rot_f32, dtype=np.float32).ravel()
+    kq = np.ascontiguousarray(k_q4, dtype=np.uint8)
+    ks = np.ascontiguousarray(k_scales_f16, dtype=np.float16)
+    vq = np.ascontiguousarray(v_q4, dtype=np.uint8)
+    vs = np.ascontiguousarray(v_scales_f16, dtype=np.float16)
+    pl = np.ascontiguousarray(page_lens, dtype=np.uint32).ravel()
+    keep = np.ascontiguousarray(keep_pages, dtype=np.uint32).ravel()
+    page_size = int(kq.shape[1])
+    d = int(enc_dim)
+    scale = float(1.0 / np.sqrt(d)) if inv_sqrt_d is None else float(inv_sqrt_d)
+    if keep.size == 0:
+        return np.zeros(d, dtype=np.float32)
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_kv_paged_attn_quant_f32") and keep.size == int(kq.shape[0]):
+        out = np.empty(d, dtype=np.float32)
+        kept = ctypes.c_uint32(0)
+        rc = lib.nexus_kv_paged_attn_quant_f32(
+            q.ctypes.data,
+            kq.ctypes.data,
+            ks.view(np.uint16).ctypes.data,
+            vq.ctypes.data,
+            vs.view(np.uint16).ctypes.data,
+            0,  # kv_mode: Q4_K + Q4_V
+            0,  # is_fwht=0 because caller already passes q_rot and applies final fwht
+            0,  # k_means_or_null
+            0,  # r_pages_or_null
+            0,  # k_mins_or_null
+            0,  # k_maxs_or_null
+            pl.ctypes.data,
+            int(kq.shape[0]),
+            page_size,
+            d,
+            ctypes.c_float(scale),
+            ctypes.c_float(0.0),
+            out.ctypes.data,
+            ctypes.byref(kept),
+        )
+        if rc == 0:
+            return out
+
+    n_groups = d // 32
+    k_list: list[np.ndarray] = []
+    v_list: list[np.ndarray] = []
+    for pi in keep.tolist():
+        nt = int(pl[pi])
+        if nt <= 0:
+            continue
+        pk = kq[pi, :nt].reshape(nt, n_groups, 16)
+        sk = ks[pi, :nt].astype(np.float32).reshape(nt, n_groups, 1)
+        k_blk = np.concatenate([(pk & 0x0F).astype(np.float32) - 8.0, (pk >> 4).astype(np.float32) - 8.0], axis=-1) * sk
+        k_list.append(k_blk.reshape(nt, d))
+
+        pv = vq[pi, :nt].reshape(nt, n_groups, 16)
+        sv = vs[pi, :nt].astype(np.float32).reshape(nt, n_groups, 1)
+        v_blk = np.concatenate([(pv & 0x0F).astype(np.float32) - 8.0, (pv >> 4).astype(np.float32) - 8.0], axis=-1) * sv
+        v_list.append(v_blk.reshape(nt, d))
+
+    if not k_list:
+        return np.zeros(d, dtype=np.float32)
+    k_cat = np.concatenate(k_list, axis=0)
+    v_cat = np.concatenate(v_list, axis=0)
+    scores = (k_cat @ q) * scale
+    scores -= np.max(scores)
+    w = np.exp(np.clip(scores, -80.0, 0.0))
+    w /= np.maximum(np.sum(w), 1e-30)
+    return (w @ v_cat).astype(np.float32)
+
+
+def kv_paged_attn_certified_f32(
+    q_f32: np.ndarray,
+    k_pool_f32: np.ndarray,
+    v_pool_f32: np.ndarray,
+    k_means_f32: np.ndarray,
+    r_pages_f32: np.ndarray,
+    k_mins_f32: Optional[np.ndarray],
+    k_maxs_f32: Optional[np.ndarray],
+    page_lens: Optional[np.ndarray],
+    *,
+    eps_mass: float = 1e-3,
+    inv_sqrt_d: Optional[float] = None,
+) -> tuple[np.ndarray, int]:
+    """Single-pass zero-copy C++20 Flash-Paged FP32 attention with inline Hybrid Sphere+AABB pruning."""
+    q = np.ascontiguousarray(q_f32, dtype=np.float32).ravel()
+    kp = np.ascontiguousarray(k_pool_f32, dtype=np.float32)
+    vp = np.ascontiguousarray(v_pool_f32, dtype=np.float32)
+    km = np.ascontiguousarray(k_means_f32, dtype=np.float32)
+    rp = np.ascontiguousarray(r_pages_f32, dtype=np.float32).ravel()
+    kmin = np.ascontiguousarray(k_mins_f32, dtype=np.float32) if k_mins_f32 is not None else None
+    kmax = np.ascontiguousarray(k_maxs_f32, dtype=np.float32) if k_maxs_f32 is not None else None
+    pl = np.ascontiguousarray(page_lens, dtype=np.uint32).ravel() if page_lens is not None else None
+    num_pages, page_size, head_dim = int(kp.shape[0]), int(kp.shape[1]), int(kp.shape[2])
+    scale = float(1.0 / np.sqrt(head_dim)) if inv_sqrt_d is None else float(inv_sqrt_d)
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_kv_paged_attn_f32"):
+        out = np.empty(head_dim, dtype=np.float32)
+        kept = ctypes.c_uint32(0)
+        rc = lib.nexus_kv_paged_attn_f32(
+            q.ctypes.data,
+            kp.ctypes.data,
+            vp.ctypes.data,
+            km.ctypes.data,
+            rp.ctypes.data,
+            kmin.ctypes.data if kmin is not None else 0,
+            kmax.ctypes.data if kmax is not None else 0,
+            pl.ctypes.data if pl is not None else 0,
+            num_pages,
+            page_size,
+            head_dim,
+            ctypes.c_float(scale),
+            ctypes.c_float(eps_mass),
+            out.ctypes.data,
+            ctypes.byref(kept),
+        )
+        if rc == 0:
+            return out, int(kept.value)
+
+    if kmin is not None and kmax is not None:
+        keep = cert_prune_kv_pages_hybrid(q, km, rp, kmin, kmax, page_size=page_size, eps_mass=eps_mass, inv_sqrt_d=scale)
+    else:
+        keep = cert_prune_kv_pages(q, km, rp, page_size=page_size, eps_mass=eps_mass, inv_sqrt_d=scale)
+    pl_eff = pl if pl is not None else np.full(num_pages, page_size, dtype=np.uint32)
+    return kv_paged_attn_f32(q, kp, vp, pl_eff, keep, inv_sqrt_d=scale), int(keep.size)
+
+
+def kv_paged_attn_certified_quant_f32(
+    q_f32: np.ndarray,
+    k_pool_q: np.ndarray,
+    k_scales_f16: np.ndarray,
+    v_pool_q: np.ndarray,
+    v_scales_f16: np.ndarray,
+    k_means_f32: np.ndarray,
+    r_pages_f32: np.ndarray,
+    k_mins_f32: Optional[np.ndarray],
+    k_maxs_f32: Optional[np.ndarray],
+    page_lens: Optional[np.ndarray],
+    *,
+    kv_mode: int = 0,
+    is_fwht: bool = True,
+    eps_mass: float = 1e-3,
+    inv_sqrt_d: Optional[float] = None,
+) -> tuple[np.ndarray, int]:
+    """Single-pass zero-copy C++20 Flash-Paged FWHT-Q4/K8V4/INT8 attention (Orthogonality Trick + inline pruning)."""
+    q = np.ascontiguousarray(q_f32, dtype=np.float32).ravel()
+    kq = np.ascontiguousarray(k_pool_q, dtype=np.uint8)
+    ks = np.ascontiguousarray(k_scales_f16, dtype=np.float16)
+    vq = np.ascontiguousarray(v_pool_q, dtype=np.uint8)
+    vs = np.ascontiguousarray(v_scales_f16, dtype=np.float16)
+    km = np.ascontiguousarray(k_means_f32, dtype=np.float32)
+    rp = np.ascontiguousarray(r_pages_f32, dtype=np.float32).ravel()
+    kmin = np.ascontiguousarray(k_mins_f32, dtype=np.float32) if k_mins_f32 is not None else None
+    kmax = np.ascontiguousarray(k_maxs_f32, dtype=np.float32) if k_maxs_f32 is not None else None
+    pl = np.ascontiguousarray(page_lens, dtype=np.uint32).ravel() if page_lens is not None else None
+    num_pages, page_size = int(kq.shape[0]), int(kq.shape[1])
+    head_dim = int(q.size)
+    scale = float(1.0 / np.sqrt(head_dim)) if inv_sqrt_d is None else float(inv_sqrt_d)
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_kv_paged_attn_quant_f32"):
+        out = np.empty(head_dim, dtype=np.float32)
+        kept = ctypes.c_uint32(0)
+        rc = lib.nexus_kv_paged_attn_quant_f32(
+            q.ctypes.data,
+            kq.ctypes.data,
+            ks.view(np.uint16).ctypes.data,
+            vq.ctypes.data,
+            vs.view(np.uint16).ctypes.data,
+            int(kv_mode),
+            1 if is_fwht else 0,
+            km.ctypes.data,
+            rp.ctypes.data,
+            kmin.ctypes.data if kmin is not None else 0,
+            kmax.ctypes.data if kmax is not None else 0,
+            pl.ctypes.data if pl is not None else 0,
+            num_pages,
+            page_size,
+            head_dim,
+            ctypes.c_float(scale),
+            ctypes.c_float(eps_mass),
+            out.ctypes.data,
+            ctypes.byref(kept),
+        )
+        if rc == 0:
+            return out, int(kept.value)
+
+    if kmin is not None and kmax is not None:
+        keep = cert_prune_kv_pages_hybrid(q, km, rp, kmin, kmax, page_size=page_size, eps_mass=eps_mass, inv_sqrt_d=scale)
+    else:
+        keep = cert_prune_kv_pages(q, km, rp, page_size=page_size, eps_mass=eps_mass, inv_sqrt_d=scale)
+    pl_eff = pl if pl is not None else np.full(num_pages, page_size, dtype=np.uint32)
+    q_rot = fwht_f32(q) if is_fwht else q
+    out_rot = kv_paged_attn_quant_f32(q_rot, kq, ks, vq, vs, pl_eff, keep, head_dim, inv_sqrt_d=scale)
+    return (fwht_f32(out_rot) if is_fwht else out_rot), int(keep.size)
+
+
+# ---------------------------------------------------------------------------
 # Cloud / Multi-Tier Handle Wrapper (`nexus_cloud`)
 # ---------------------------------------------------------------------------
 class NexusCloudHandle:
@@ -1560,6 +2755,34 @@ class NexusCloudHandle:
         if not ok:
             raise RuntimeError(f"nexus_cloud_linear_quant_f32 failed tid={tensor_id} qtype={qtype}")
         return y.reshape(*orig_shape[:-1], int(rows))
+
+    def gpu_linear_quant_dev(
+        self,
+        tensor_id: int,
+        d_x: int,
+        d_y: int,
+        M: int,
+        rows: int,
+        cols: int,
+        *,
+        d_bias: int = 0,
+        add_to_y: bool = False,
+    ) -> bool:
+        if not hasattr(self._lib, "nexus_gpu_linear_quant_dev"):
+            raise NotImplementedError("Loaded nexus_cloud library does not export nexus_gpu_linear_quant_dev")
+        return bool(
+            self._lib.nexus_gpu_linear_quant_dev(
+                self._handle,
+                int(tensor_id),
+                int(d_x),
+                int(d_y),
+                int(M),
+                int(rows),
+                int(cols),
+                int(d_bias),
+                1 if add_to_y else 0,
+            )
+        )
 
     def stats_json(self) -> dict:
         fn = getattr(self._lib, "nexus_cloud_stats_json", None) or getattr(

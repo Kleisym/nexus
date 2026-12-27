@@ -1,19 +1,26 @@
-"""NEXUS v25.0 Omni-Core — Async Multiplexed NXC2 Coordinator with OMNI-SPLIT.
+"""NEXUS v28.0 OMNI-SINGULARITY — Zero-Trust Multiplexed NXC2 Mesh Coordinator.
 
 Features:
   - Unified 64-byte NXC2 full-duplex multiplexed TCP connections with TCP_NODELAY=1.
-  - Supports BOTH lossless `BF16-X12` (`NEXUS_MODE_X12 = 12`) AND native GGML
-    quantized shards (`Q4_0`, `Q8_0`, `Q4_K`, `IQ4_XS`).
-  - `OMNI-SPLIT` row-sharding: splits large linear weights `[N, K]` across multiple
-    alive peer workers and concatenates exact row outputs transparently.
-  - R=2 replica placement + local `NexusVaultHypervisor` failover.
-  - Batch-coalesced `OP_MOE_BATCH` activation shipping with deterministic FP32 reduction.
+  - Optional mutual zero-trust handshake (`OP_AUTH_HANDSHAKE` + HKDF session keys +
+    `CapabilityToken` + signed frame envelopes).
+  - Replicated `MeshStateCRDT` with 2-round digest-first gossip (no coordinator SPOF).
+  - Power-of-Two-Choices peer routing (`select_peer_po2c`).
+  - Lossless `BF16-X12`, native GGML quantized shards, and `NXAR` blob replication.
+  - `OMNI-SPLIT` row-sharding + R=2 failover + local `NexusVaultHypervisor` fallback.
+  - Honest wire telemetry separating inference traffic from one-time weight uploads.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
+import importlib
 import json
+import random
+import secrets
 import time
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -33,9 +40,17 @@ from .protocol import (
     FLAG_FP32_Y,
     FLAG_QUANT_SHARD,
     FLAG_XPLANE_SHARD,
+    MAX_FRAME_PAYLOAD_BYTES,
     NXC2_MAGIC_REQ,
+    OP_AUTH_HANDSHAKE,
+    OP_CRDT_GOSSIP,
     OP_DENSE_LINEAR,
+    OP_EXPERT_PUT,
     OP_MOE_BATCH,
+    OP_NEXTER_JOB,
+    OP_NXAR_GET,
+    OP_NXAR_PUT,
+    OP_PEER_TELEMETRY,
     OP_PING,
     OP_PREFETCH_HINT,
     OP_TENSOR_PUT,
@@ -43,15 +58,45 @@ from .protocol import (
     TENSOR_ENC_BF16,
     TENSOR_ENC_BF16_X12,
     Nxc2Header,
+    header_auth_aad,
+    hkdf_sha256,
+    identity_pubkey_bytes,
+    load_security_types,
     make_frame,
     pack_moe_batch_payload,
+    pack_nxar_put_payload,
     pack_prefetch_list,
     pack_tensor_put_payload,
     read_frame,
     shard_key_to_u64,
     tune_tcp_socket,
+    unpack_nxar_get_response,
+    verify_frame_payload,
 )
 from .vault_hypervisor import NexusVaultHypervisor, eval_swiglu_handles
+from .worker import (
+    LocalMeshStateCRDT,
+    _crdt_digest_safe,
+    _crdt_merge_safe,
+    _crdt_set_meta_safe,
+    _crdt_snapshot_safe,
+    _crdt_upsert_peer_safe,
+    _make_crdt,
+)
+
+_UPLOAD_OPS = frozenset({OP_TENSOR_PUT, OP_EXPERT_PUT, OP_NXAR_PUT})
+
+
+def _try_po2c_fn() -> Any:
+    for mod_name in ("nexus.nexter", "nexus.nexter.scheduler", "nexus.mesh.routing"):
+        try:
+            mod = importlib.import_module(mod_name)
+            fn = getattr(mod, "select_peer_po2c", None)
+            if callable(fn):
+                return fn
+        except Exception:
+            continue
+    return None
 
 
 @dataclass
@@ -62,18 +107,28 @@ class PeerConnection:
     reader: asyncio.StreamReader | None = None
     writer: asyncio.StreamWriter | None = None
     alive: bool = False
+    authenticated: bool = False
+    session_key: bytes | None = None
+    cap_token: dict[str, Any] | None = None
+    peer_public_key: bytes | None = None
     pending: dict[int, asyncio.Future[tuple[Nxc2Header, bytes]]] = field(default_factory=dict)
     reader_task: asyncio.Task[None] | None = None
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     wire_tx_bytes: int = 0
     wire_rx_bytes: int = 0
+    infer_wire_tx_bytes: int = 0
+    infer_wire_rx_bytes: int = 0
+    upload_wire_tx_bytes: int = 0
+    upload_wire_rx_bytes: int = 0
+    inflight: int = 0
     failover_detected_ms: float = 0.0
     last_rtt_ms: float = 0.0
     last_caps: dict[str, Any] = field(default_factory=dict)
+    last_telemetry: dict[str, Any] = field(default_factory=dict)
 
 
 class NexusCloudCoordinator:
-    """Fault-tolerant R=2 & OMNI-SPLIT coordinator over multiplexed NXC2 TCP."""
+    """Fault-tolerant zero-trust R=2 & OMNI-SPLIT coordinator over multiplexed NXC2 TCP."""
 
     def __init__(
         self,
@@ -82,24 +137,43 @@ class NexusCloudCoordinator:
         local_vault: NexusVaultHypervisor | None = None,
         sim_gbps: float = 0.0,
         sim_rtt_ms: float = 0.0,
+        identity: Any | None = None,
+        cluster_secret: str | None = None,
+        require_auth: bool = False,
+        crdt: Any | None = None,
+        max_payload_bytes: int = MAX_FRAME_PAYLOAD_BYTES,
     ) -> None:
         self.node_id = node_id
         self.peers: dict[str, PeerConnection] = {}
         self.local_vault = local_vault
         self.sim_gbps = float(sim_gbps)
         self.sim_rtt_ms = float(sim_rtt_ms)
+        self.max_payload_bytes = int(max_payload_bytes)
         self._req_seq: int = 1
+        self._req_traffic_kind: dict[tuple[str, int], str] = {}
+
+        node_id_cls, _, _ = load_security_types()
+        self.identity = identity if identity is not None else node_id_cls(node_id)
+        self.cluster_secret = cluster_secret
+        self.require_auth = bool(require_auth)
+        self.crdt: Any = crdt if crdt is not None else _make_crdt(node_id)
 
         self.linear_placement: dict[str, list[str]] = {}
-        self.split_placement: dict[str, list[tuple[str, int, int]]] = {}  # key -> [(shard_key, r0, r1)]
+        self.split_placement: dict[str, list[tuple[str, int, int]]] = {}
         self.moe_placement: dict[tuple[int, int], list[str]] = {}
+        self.nxar_placement: dict[str, list[str]] = {}
 
         self.total_wire_tx_bytes: int = 0
         self.total_wire_rx_bytes: int = 0
+        self.infer_wire_tx_bytes: int = 0
+        self.infer_wire_rx_bytes: int = 0
+        self.upload_wire_tx_bytes: int = 0
+        self.upload_wire_rx_bytes: int = 0
         self.equivalent_weight_ship_bytes: int = 0
         self.failover_events: list[dict[str, Any]] = []
         self.expert_bytes_catalog: dict[tuple[int, int], int] = {}
         self.linear_bytes_catalog: dict[str, int] = {}
+        self._rng = random.Random(0)
 
     def _next_req_id(self) -> int:
         rid = self._req_seq
@@ -118,14 +192,25 @@ class NexusCloudCoordinator:
         )
         peer.reader_task = asyncio.create_task(self._peer_reader_loop(peer))
         self.peers[node_id] = peer
+        if self.require_auth:
+            await self.authenticate_peer(node_id, timeout=timeout)
+        _crdt_upsert_peer_safe(self.crdt, node_id, {"node_id": node_id, "host": host, "port": port, "alive": True})
 
     async def _peer_reader_loop(self, peer: PeerConnection) -> None:
         assert peer.reader is not None
         try:
             while True:
-                hdr, payload = await read_frame(peer.reader)
-                peer.wire_rx_bytes += 64 + len(payload)
-                self.total_wire_rx_bytes += 64 + len(payload)
+                hdr, payload = await read_frame(peer.reader, max_payload_bytes=self.max_payload_bytes)
+                wire_in = 64 + len(payload)
+                peer.wire_rx_bytes += wire_in
+                self.total_wire_rx_bytes += wire_in
+                tk = self._req_traffic_kind.pop((peer.node_id, hdr.req_id), "infer")
+                if tk == "upload":
+                    peer.upload_wire_rx_bytes += wire_in
+                    self.upload_wire_rx_bytes += wire_in
+                else:
+                    peer.infer_wire_rx_bytes += wire_in
+                    self.infer_wire_rx_bytes += wire_in
                 fut = peer.pending.pop(hdr.req_id, None)
                 if fut is not None and not fut.done():
                     fut.set_result((hdr, payload))
@@ -137,6 +222,7 @@ class NexusCloudCoordinator:
                     fut.set_exception(ConnectionError(f"Peer {peer.node_id} dropped ({type(exc).__name__})"))
             peer.pending.clear()
             peer.failover_detected_ms = t_det * 1000.0
+            _crdt_upsert_peer_safe(self.crdt, peer.node_id, {"node_id": peer.node_id, "alive": False})
 
     async def _rpc(
         self,
@@ -153,11 +239,16 @@ class NexusCloudCoordinator:
         n_routes: int = 0,
         aux_u64: int = 0,
         timeout: float = 15.0,
+        traffic_kind: str | None = None,
     ) -> tuple[Nxc2Header, bytes]:
         if not peer.alive or peer.writer is None:
             raise ConnectionError(f"Peer {peer.node_id} is quarantined")
 
         rid = self._next_req_id()
+        tk = traffic_kind if traffic_kind is not None else ("upload" if op in _UPLOAD_OPS else "infer")
+        self._req_traffic_kind[(peer.node_id, rid)] = tk
+
+        use_session_key = peer.session_key if (peer.authenticated and op != OP_AUTH_HANDSHAKE) else None
         hdr_b, body_b = make_frame(
             magic=NXC2_MAGIC_REQ,
             op=op,
@@ -171,6 +262,7 @@ class NexusCloudCoordinator:
             ffn_dim=ffn_dim,
             n_routes=n_routes,
             aux_u64=aux_u64,
+            session_key=use_session_key,
         )
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[tuple[Nxc2Header, bytes]] = loop.create_future()
@@ -184,6 +276,7 @@ class NexusCloudCoordinator:
             if sim_s > 0.0:
                 await asyncio.sleep(sim_s)
 
+        peer.inflight += 1
         try:
             async with peer.write_lock:
                 peer.writer.write(hdr_b)
@@ -192,7 +285,26 @@ class NexusCloudCoordinator:
                 await peer.writer.drain()
             peer.wire_tx_bytes += wire_out
             self.total_wire_tx_bytes += wire_out
+            if tk == "upload":
+                peer.upload_wire_tx_bytes += wire_out
+                self.upload_wire_tx_bytes += wire_out
+            else:
+                peer.infer_wire_tx_bytes += wire_out
+                self.infer_wire_tx_bytes += wire_out
+
             rsp_hdr, rsp_body = await asyncio.wait_for(fut, timeout=timeout)
+            if use_session_key is not None and rsp_hdr.is_signed:
+                unwrapped, ok = verify_frame_payload(
+                    rsp_body,
+                    signed=True,
+                    session_key=use_session_key,
+                    peer_public_key=peer.peer_public_key,
+                    aad=header_auth_aad(rsp_hdr),
+                    require_signed=True,
+                )
+                if not ok:
+                    raise PermissionError(f"Invalid response MAC from peer {peer.node_id}")
+                rsp_body = unwrapped
             if rsp_hdr.flags & FLAG_ERR:
                 raise RuntimeError(
                     f"Peer {peer.node_id} returned status={rsp_hdr.status}: {rsp_body[:160]!r}"
@@ -200,7 +312,275 @@ class NexusCloudCoordinator:
             return rsp_hdr, rsp_body
         except Exception:
             peer.pending.pop(rid, None)
+            self._req_traffic_kind.pop((peer.node_id, rid), None)
             raise
+        finally:
+            peer.inflight = max(0, peer.inflight - 1)
+
+    async def authenticate_peer(
+        self,
+        name: str,
+        *,
+        scopes: Sequence[str] = ("*",),
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        """Run mutual OP_AUTH_HANDSHAKE with peer and bind HKDF per-session MAC key."""
+        peer = self.peers[name]
+        nonce = secrets.token_hex(16)
+        ts = time.time()
+        transcript = f"{self.node_id}|{nonce}|{ts:.3f}".encode("utf-8")
+
+        req: dict[str, Any] = {
+            "node_id": self.node_id,
+            "nonce": nonce,
+            "timestamp": ts,
+            "scopes": list(scopes),
+        }
+        ikm = b""
+        if self.cluster_secret:
+            psk = hashlib.sha256(self.cluster_secret.encode("utf-8")).digest()
+            req["client_mac"] = hmac.new(psk, transcript, hashlib.sha256).hexdigest()
+            ikm = psk
+        else:
+            pk_b64 = self.identity.public_key_b64() if hasattr(self.identity, "public_key_b64") else ""
+            sig = self.identity.sign(transcript) if hasattr(self.identity, "sign") else b""
+            req["public_key_b64"] = pk_b64
+            req["client_sig_b64"] = base64.b64encode(sig).decode("ascii")
+
+        _, body = await self._rpc(
+            peer,
+            op=OP_AUTH_HANDSHAKE,
+            payload=json.dumps(req).encode("utf-8"),
+            timeout=timeout,
+            traffic_kind="infer",
+        )
+        rsp = json.loads(body.decode("utf-8"))
+        srv_pk_b64 = str(rsp.get("public_key_b64", ""))
+        if srv_pk_b64:
+            peer.peer_public_key = base64.b64decode(srv_pk_b64.encode("ascii"))
+        if not ikm and peer.peer_public_key is not None:
+            ikm = hashlib.sha256(identity_pubkey_bytes(self.identity) + peer.peer_public_key).digest()
+
+        srv_nonce = str(rsp.get("server_nonce", ""))
+        salt = f"{nonce}:{srv_nonce}".encode("utf-8")
+        session_key = hkdf_sha256(ikm, salt=salt, info=b"nxc2-session-v1", length=32)
+
+        srv_transcript = f"{rsp.get('node_id', '')}|{self.node_id}|{nonce}|{srv_nonce}".encode("utf-8")
+        expected_mac = hmac.new(session_key, srv_transcript, hashlib.sha256).hexdigest()
+        got_mac = str(rsp.get("server_mac", ""))
+        if not got_mac or not hmac.compare_digest(got_mac, expected_mac):
+            raise PermissionError(f"Mutual auth failed for peer {name}")
+
+        peer.session_key = session_key
+        peer.cap_token = rsp.get("capability_token")
+        peer.authenticated = True
+        return rsp
+
+    def select_peer_po2c(self, candidates: Sequence[str] | None = None) -> str:
+        """Select least-loaded alive peer via Power-of-Two-Choices."""
+        pool = [
+            nid
+            for nid in (candidates if candidates is not None else self.peers.keys())
+            if nid in self.peers and self.peers[nid].alive
+        ]
+        if not pool:
+            raise RuntimeError("No alive peers available for Po2C selection")
+        if hasattr(self.crdt, "select_peer_po2c") and callable(self.crdt.select_peer_po2c):
+            try:
+                chosen = self.crdt.select_peer_po2c(pool, rng=self._rng)
+                if chosen in pool:
+                    return str(chosen)
+            except Exception:
+                pass
+        ext_fn = _try_po2c_fn()
+        if ext_fn is not None:
+            try:
+                metrics = {
+                    nid: (
+                        self.peers[nid].inflight,
+                        self.peers[nid].last_rtt_ms,
+                        float(self.peers[nid].last_telemetry.get("ram_used_mb", 0.0)),
+                    )
+                    for nid in pool
+                }
+                chosen = ext_fn(pool, metrics)
+                if chosen in pool:
+                    return str(chosen)
+            except Exception:
+                pass
+        if len(pool) == 1:
+            return pool[0]
+        a, b = self._rng.sample(pool, 2)
+        pa, pb = self.peers[a], self.peers[b]
+        sa = (pa.inflight, pa.last_rtt_ms, float(pa.last_telemetry.get("ram_used_mb", 0.0)))
+        sb = (pb.inflight, pb.last_rtt_ms, float(pb.last_telemetry.get("ram_used_mb", 0.0)))
+        return a if sa <= sb else b
+
+    async def sync_crdt_all(self) -> dict[str, Any]:
+        """2-round digest-first CRDT gossip across all alive peers."""
+        alive_ids = [nid for nid, p in self.peers.items() if p.alive]
+        if not alive_ids:
+            return {"digest": _crdt_digest_safe(self.crdt), "rounds": 0, "peers_synced": 0, "short_circuited": 0}
+
+        # Round 1: digest probe
+        local_digest = _crdt_digest_safe(self.crdt)
+        probe_payload = json.dumps({"digest": local_digest}).encode("utf-8")
+
+        async def _probe(nid: str) -> tuple[str, dict[str, Any] | None]:
+            try:
+                _, body = await self._rpc(self.peers[nid], op=OP_CRDT_GOSSIP, payload=probe_payload, timeout=3.0)
+                return nid, json.loads(body.decode("utf-8"))
+            except Exception:
+                return nid, None
+
+        r1 = await asyncio.gather(*(_probe(nid) for nid in alive_ids))
+        short_circuited = 0
+        out_of_sync: list[str] = []
+        for nid, rsp in r1:
+            if rsp is None:
+                continue
+            if rsp.get("in_sync"):
+                short_circuited += 1
+            else:
+                out_of_sync.append(nid)
+                rem = rsp.get("entries")
+                if isinstance(rem, dict) and rem:
+                    _crdt_merge_safe(self.crdt, rem)
+
+        final_digest = _crdt_digest_safe(self.crdt)
+        rounds = 1
+        # Round 2: push merged state to any peers whose digest differed
+        if out_of_sync or final_digest != local_digest:
+            rounds = 2
+            targets = alive_ids if final_digest != local_digest else out_of_sync
+            push_payload = json.dumps(
+                {"digest": final_digest, "entries": _crdt_snapshot_safe(self.crdt)}
+            ).encode("utf-8")
+            await asyncio.gather(
+                *(
+                    self._rpc(self.peers[nid], op=OP_CRDT_GOSSIP, payload=push_payload, timeout=3.0)
+                    for nid in targets
+                    if self.peers[nid].alive
+                ),
+                return_exceptions=True,
+            )
+
+        return {
+            "digest": final_digest,
+            "rounds": rounds,
+            "peers_synced": len(alive_ids),
+            "short_circuited": short_circuited,
+        }
+
+    async def put_nxar_shard(
+        self,
+        key: str,
+        blob: bytes,
+        descriptor: bytes = b"",
+        replica_nodes: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Replicate a lossless NXAR blob + 48B descriptor to target replicas."""
+        targets = list(replica_nodes) if replica_nodes is not None else [n for n, p in self.peers.items() if p.alive][:2]
+        if not targets:
+            raise RuntimeError("No target peers available for put_nxar_shard")
+        if self.local_vault is not None:
+            self.local_vault.put_nxar_blob(key, blob, descriptor)
+        payload = pack_nxar_put_payload(key, descriptor, blob)
+        await asyncio.gather(
+            *(
+                self._rpc(self.peers[nid], op=OP_NXAR_PUT, payload=payload, timeout=30.0, traffic_kind="upload")
+                for nid in targets
+            )
+        )
+        self.nxar_placement[key] = targets
+        if hasattr(self.crdt, "add_shard_owner") and callable(self.crdt.add_shard_owner):
+            for t_nid in targets:
+                self.crdt.add_shard_owner(f"nxar.{key}", t_nid, meta={"size": len(blob)})
+        else:
+            _crdt_set_meta_safe(self.crdt, f"nxar.{key}", {"replicas": targets, "size": len(blob)})
+        return {"key": key, "replicas": targets, "blob_bytes": len(blob), "descriptor_bytes": len(descriptor)}
+
+    async def get_nxar_shard(
+        self,
+        key: str,
+        *,
+        preferred_nodes: Sequence[str] | None = None,
+    ) -> tuple[bytes, bytes]:
+        """Fetch `(descriptor_bytes, blob_bytes)` from replicas with local vault fallback."""
+        candidates = list(preferred_nodes) if preferred_nodes is not None else list(self.nxar_placement.get(key, []))
+        last_err: Exception | None = None
+        for nid in candidates:
+            peer = self.peers.get(nid)
+            if peer is None or not peer.alive:
+                continue
+            try:
+                _, body = await self._rpc(
+                    peer, op=OP_NXAR_GET, payload=key.encode("utf-8"), timeout=15.0, traffic_kind="infer"
+                )
+                return unpack_nxar_get_response(body)
+            except Exception as exc:
+                last_err = exc
+        if self.local_vault is not None:
+            got = self.local_vault.get_nxar_blob(key)
+            if got is not None:
+                return got
+        raise RuntimeError(f"NXAR shard {key!r} unavailable across {candidates}: {last_err}")
+
+    async def dispatch_nexter_job(
+        self,
+        job: str,
+        args: dict[str, Any],
+        *,
+        target_node: str | None = None,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        """Route a Nexter job (`lsd_radix_sort`, `freivalds_verify`, `crt_ntt_convolve`) via Po2C."""
+        nid = target_node if target_node is not None else self.select_peer_po2c()
+        peer = self.peers[nid]
+        payload = json.dumps({"job": job, "args": args}).encode("utf-8")
+        _, body = await self._rpc(peer, op=OP_NEXTER_JOB, payload=payload, timeout=timeout, traffic_kind="infer")
+        res = json.loads(body.decode("utf-8"))
+        res["worker"] = nid
+        return res
+
+    async def fetch_peer_telemetry(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for nid, peer in self.peers.items():
+            if not peer.alive:
+                out[nid] = {"alive": False}
+                continue
+            try:
+                _, body = await self._rpc(peer, op=OP_PEER_TELEMETRY, timeout=2.0)
+                data = json.loads(body.decode("utf-8"))
+                data["alive"] = True
+                peer.last_telemetry = data
+                out[nid] = data
+            except Exception as exc:
+                out[nid] = {"alive": False, "error": str(exc)}
+        return out
+
+    def pooled_nexter_unit(self) -> dict[str, Any]:
+        """Aggregate Nexter resource vector across all alive peers."""
+        alive_peers = [p for p in self.peers.values() if p.alive]
+        threads = sum(int(p.last_telemetry.get("threads", p.last_caps.get("threads", 0))) for p in alive_peers)
+        ram_budget_mb = sum(
+            float(p.last_telemetry.get("ram_budget_mb", p.last_caps.get("ram_budget_mb", 0.0))) for p in alive_peers
+        )
+        ram_used_mb = sum(float(p.last_telemetry.get("ram_used_mb", 0.0)) for p in alive_peers)
+        vault_saved = sum(
+            int(p.last_telemetry.get("nexter_vector", {}).get("vault_bytes_saved", 0)) for p in alive_peers
+        )
+        inflight = sum(int(p.inflight) for p in alive_peers)
+        return {
+            "alive_peers": len(alive_peers),
+            "total_peers": len(self.peers),
+            "pooled_threads": threads,
+            "pooled_ram_budget_mb": round(ram_budget_mb, 2),
+            "pooled_ram_used_mb": round(ram_used_mb, 2),
+            "pooled_vault_bytes_saved": vault_saved,
+            "inflight_rpcs": inflight,
+            "crdt_digest": _crdt_digest_safe(self.crdt),
+        }
 
     async def ping_all(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
@@ -263,7 +643,15 @@ class NexusCloudCoordinator:
         sid = shard_key_to_u64(key)
         await asyncio.gather(
             *(
-                self._rpc(self.peers[nid], op=OP_TENSOR_PUT, payload=payload, flags=flags, aux_u64=sid, timeout=60.0)
+                self._rpc(
+                    self.peers[nid],
+                    op=OP_TENSOR_PUT,
+                    payload=payload,
+                    flags=flags,
+                    aux_u64=sid,
+                    timeout=60.0,
+                    traffic_kind="upload",
+                )
                 for nid in replica_nodes
             )
         )
@@ -302,6 +690,7 @@ class NexusCloudCoordinator:
                     flags=FLAG_QUANT_SHARD,
                     aux_u64=sid,
                     timeout=60.0,
+                    traffic_kind="upload",
                 )
                 for nid in replica_nodes
             )
@@ -400,6 +789,7 @@ class NexusCloudCoordinator:
                     m_tokens=m_tokens,
                     hidden_dim=h_dim,
                     aux_u64=sid,
+                    traffic_kind="infer",
                 )
                 if rsp_hdr.flags & FLAG_FP32_Y:
                     y = np.frombuffer(rsp_body, dtype=np.float32).reshape(m_tokens, -1).copy()
@@ -501,6 +891,7 @@ class NexusCloudCoordinator:
                         m_tokens=m_w,
                         hidden_dim=h_dim,
                         n_routes=r_w,
+                        traffic_kind="infer",
                     )
                     y_part = np.frombuffer(rsp_body, dtype=np.float32).reshape(m_w, h_dim)
                     return nid, uniq_toks, y_part, None, 0.0
@@ -553,16 +944,26 @@ class NexusCloudCoordinator:
 
     def wire_stats(self) -> dict[str, Any]:
         tot_wire = self.total_wire_tx_bytes + self.total_wire_rx_bytes
+        infer_wire = self.infer_wire_tx_bytes + self.infer_wire_rx_bytes
+        upload_wire = self.upload_wire_tx_bytes + self.upload_wire_rx_bytes
         return {
             "protocol": "NXC2",
+            "infer_wire_tx_bytes": self.infer_wire_tx_bytes,
+            "infer_wire_rx_bytes": self.infer_wire_rx_bytes,
+            "upload_wire_tx_bytes": self.upload_wire_tx_bytes,
+            "upload_wire_rx_bytes": self.upload_wire_rx_bytes,
+            "infer_wire_kb": round(infer_wire / 1024.0, 2),
+            "upload_wire_kb": round(upload_wire / 1024.0, 2),
             "wire_tx_kb": round(self.total_wire_tx_bytes / 1024.0, 2),
             "wire_rx_kb": round(self.total_wire_rx_bytes / 1024.0, 2),
             "wire_total_kb": round(tot_wire / 1024.0, 2),
             "equiv_weight_ship_mb": round(self.equivalent_weight_ship_bytes / (1024.0 * 1024.0), 2),
-            "wire_reduction_x": round(self.equivalent_weight_ship_bytes / max(1, tot_wire), 1),
+            "infer_wire_reduction_x": round(self.equivalent_weight_ship_bytes / max(1, infer_wire), 1),
+            "wire_reduction_x": round(self.equivalent_weight_ship_bytes / max(1, infer_wire if infer_wire > 0 else tot_wire), 1),
             "failover_events": list(self.failover_events),
             "alive_peers": sum(1 for p in self.peers.values() if p.alive),
             "total_peers": len(self.peers),
+            "crdt_digest": _crdt_digest_safe(self.crdt),
         }
 
     async def close(self) -> None:
@@ -578,4 +979,4 @@ class NexusCloudCoordinator:
                     pass
 
 
-__all__ = ["NexusCloudCoordinator", "PeerConnection"]
+__all__ = ["LocalMeshStateCRDT", "NexusCloudCoordinator", "PeerConnection"]

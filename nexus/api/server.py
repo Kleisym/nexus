@@ -1,11 +1,14 @@
-"""NEXUS v25.0 Omni-Core — Universal Model-Agnostic FastAPI Server.
+"""NEXUS v28.0 OMNI-SINGULARITY — Production Universal FastAPI Server.
 
-Provides OpenAI- and Anthropic-compatible endpoints plus multimodal hooks:
+OpenAI- and Anthropic-compatible inference server with true token-by-token async
+streaming, tool calling, Prometheus `/metrics`, Bearer auth, `X-Request-Id`,
+and live Nexter/Mesh telemetry:
   - GET  /health
+  - GET  /metrics                 (Prometheus text/plain; version=0.0.4)
   - GET  /v1/models
   - GET  /v1/nexus/stats
-  - POST /v1/chat/completions     (OpenAI-compatible, streaming SSE & JSON)
-  - POST /v1/messages             (Anthropic-compatible with SSE `event: ping` keepalive)
+  - POST /v1/chat/completions     (tools, tool_choice, response_format, stop, top_p, seed, stream_options)
+  - POST /v1/messages             (Anthropic tools/tool_use + SSE `event: ping` keepalive)
   - POST /v1/images/generations   (dispatches to attached diffusion backend, else 501)
   - POST /v1/audio/transcriptions (dispatches to attached audio backend, else 501)
 """
@@ -13,16 +16,27 @@ Provides OpenAI- and Anthropic-compatible endpoints plus multimodal hooks:
 from __future__ import annotations
 
 import asyncio
+import hmac
+import inspect
 import json
+import os
+import threading
 import time
 import uuid
+from collections import deque
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..native_ffi import isa_name, native_available
+
+_THRASH_STATE_MAP = {
+    "NORMAL": 0,
+    "SUSPECT": 1,
+    "BYPASS_RAW": 2,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -30,7 +44,10 @@ from ..native_ffi import isa_name, native_available
 # ---------------------------------------------------------------------------
 class ChatMessage(BaseModel):
     role: str
-    content: Any
+    content: Any = None
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
 
 
 class ChatCompletionRequest(BaseModel):
@@ -38,7 +55,15 @@ class ChatCompletionRequest(BaseModel):
     messages: list[ChatMessage]
     max_tokens: int = Field(default=256, ge=1)
     temperature: float = Field(default=0.0, ge=0.0)
+    top_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    seed: int | None = None
+    stop: str | list[str] | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: Any = None
+    parallel_tool_calls: bool | None = None
+    response_format: dict[str, Any] | None = None
     stream: bool = False
+    stream_options: dict[str, Any] | None = None
 
 
 class AnthropicMessagesRequest(BaseModel):
@@ -47,6 +72,10 @@ class AnthropicMessagesRequest(BaseModel):
     system: Any = None
     max_tokens: int = Field(default=256, ge=1)
     temperature: float = Field(default=0.0, ge=0.0)
+    top_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    stop_sequences: list[str] | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: Any = None
     stream: bool = False
 
 
@@ -61,8 +90,16 @@ class ImageGenerationRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Internal content extraction & backend dispatch helpers
+# Latency & Metrics Helpers
 # ---------------------------------------------------------------------------
+def _percentile(samples: list[float], pct: float) -> float:
+    if not samples:
+        return 0.0
+    ordered = sorted(samples)
+    idx = min(len(ordered) - 1, max(0, int(round((pct / 100.0) * (len(ordered) - 1)))))
+    return float(ordered[idx])
+
+
 def _flatten_content(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -78,46 +115,190 @@ def _flatten_content(content: Any) -> str:
 
 
 def _estimate_tokens(text: str) -> int:
-    return max(1, len(text.split()))
+    return max(1, len(text.split())) if text else 0
+
+
+def _apply_stop(text: str, stop: str | list[str] | None) -> tuple[str, str]:
+    if not stop or not text:
+        return text, "stop"
+    stops = [stop] if isinstance(stop, str) else [str(s) for s in stop if s]
+    cut_pos: int | None = None
+    for s in stops:
+        idx = text.find(s)
+        if idx >= 0 and (cut_pos is None or idx < cut_pos):
+            cut_pos = idx
+    if cut_pos is not None:
+        return text[:cut_pos], "stop"
+    return text, "stop"
+
+
+def _normalize_tool_calls(raw_calls: Any) -> list[dict[str, Any]]:
+    if not raw_calls:
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, tc in enumerate(raw_calls):
+        if not isinstance(tc, dict):
+            continue
+        tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:10]}")
+        fn = tc.get("function")
+        if isinstance(fn, dict):
+            name = str(fn.get("name", ""))
+            args = fn.get("arguments", "{}")
+            args_str = args if isinstance(args, str) else json.dumps(args)
+        else:
+            name = str(tc.get("name", ""))
+            args = tc.get("input", tc.get("arguments", "{}"))
+            args_str = args if isinstance(args, str) else json.dumps(args)
+        out.append(
+            {
+                "index": idx,
+                "id": tc_id,
+                "type": "function",
+                "function": {"name": name, "arguments": args_str},
+            }
+        )
+    return out
+
+
+def _openai_calls_to_anthropic_blocks(tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    blocks: list[dict[str, Any]] = []
+    for tc in tool_calls:
+        fn = tc.get("function", {})
+        raw_args = fn.get("arguments", "{}")
+        if isinstance(raw_args, str):
+            try:
+                parsed_input = json.loads(raw_args) if raw_args.strip() else {}
+            except Exception:
+                parsed_input = {"raw": raw_args}
+        else:
+            parsed_input = raw_args
+        blocks.append(
+            {
+                "type": "tool_use",
+                "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:10]}",
+                "name": fn.get("name", ""),
+                "input": parsed_input,
+            }
+        )
+    return blocks
+
+
+def _filter_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return kwargs
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in sig.parameters}
+
+
+def _extract_result(res: Any) -> dict[str, Any]:
+    if isinstance(res, dict):
+        return {
+            "text": str(res.get("text", res.get("content", ""))),
+            "tool_calls": _normalize_tool_calls(res.get("tool_calls")),
+        }
+    return {"text": str(res), "tool_calls": []}
 
 
 async def _call_text_backend(
     backend: Any,
     messages: list[dict[str, Any]],
     *,
-    max_tokens: int,
-    temperature: float,
-) -> str:
-    """Invoke an attached text backend (sync or async) or emit deterministic echo fallback."""
+    options: dict[str, Any],
+) -> dict[str, Any]:
+    """Invoke sync or async text backend without stalling the asyncio event loop."""
     if backend is None:
         last_user = ""
         for msg in reversed(messages):
             if msg.get("role") == "user":
                 last_user = _flatten_content(msg.get("content", ""))
                 break
-        return f"[nexus-universal mock] received {len(messages)} message(s): {last_user[:120]}"
+        return {
+            "text": f"[nexus-universal mock] received {len(messages)} message(s): {last_user[:120]}",
+            "tool_calls": [],
+        }
 
     if hasattr(backend, "generate_chat"):
-        res = backend.generate_chat(messages, max_tokens=max_tokens, temperature=temperature)
+        fn = backend.generate_chat
+        kw = _filter_kwargs(fn, options)
+        if inspect.iscoroutinefunction(fn):
+            res = await fn(messages, **kw)
+        else:
+            res = await asyncio.to_thread(fn, messages, **kw)
     elif hasattr(backend, "generate"):
+        fn = backend.generate
         prompt = "\n".join(f"{m.get('role', 'user')}: {_flatten_content(m.get('content', ''))}" for m in messages)
-        res = backend.generate(prompt, max_tokens=max_tokens, temperature=temperature)
+        kw = _filter_kwargs(fn, options)
+        if inspect.iscoroutinefunction(fn):
+            res = await fn(prompt, **kw)
+        else:
+            res = await asyncio.to_thread(fn, prompt, **kw)
     elif callable(backend):
-        res = backend(messages, max_tokens=max_tokens, temperature=temperature)
+        kw = _filter_kwargs(backend, options)
+        if inspect.iscoroutinefunction(backend):
+            res = await backend(messages, **kw)
+        else:
+            res = await asyncio.to_thread(backend, messages, **kw)
     else:
         raise TypeError("Attached backend must implement generate_chat(), generate(), or __call__()")
 
-    if asyncio.iscoroutine(res):
+    if inspect.isawaitable(res):
         res = await res
-    if isinstance(res, dict):
-        return str(res.get("text", res.get("content", "")))
-    return str(res)
+    return _extract_result(res)
 
 
-def _iter_chunks(text: str, chunk_size: int = 16) -> list[str]:
-    if not text:
-        return [""]
-    return [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
+async def _stream_backend_tokens(
+    backend: Any,
+    messages: list[dict[str, Any]],
+    *,
+    options: dict[str, Any],
+) -> AsyncIterator[dict[str, Any]]:
+    """Yield incremental token/tool_call events without buffering full completions."""
+    if backend is not None and hasattr(backend, "generate_stream"):
+        fn = backend.generate_stream
+        kw = _filter_kwargs(fn, options)
+        stream_obj = fn(messages, **kw)
+        if inspect.isasyncgen(stream_obj) or hasattr(stream_obj, "__aiter__"):
+            async for item in stream_obj:
+                if isinstance(item, dict):
+                    yield item
+                else:
+                    yield {"token": str(item)}
+            return
+        if inspect.isgenerator(stream_obj) or hasattr(stream_obj, "__iter__"):
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue[Any] = asyncio.Queue()
+            sentinel = object()
+
+            def _pump() -> None:
+                try:
+                    for item in stream_obj:
+                        loop.call_soon_threadsafe(queue.put_nowait, item)
+                except Exception as exc:
+                    loop.call_soon_threadsafe(queue.put_nowait, exc)
+                finally:
+                    loop.call_soon_threadsafe(queue.put_nowait, sentinel)
+
+            threading.Thread(target=_pump, daemon=True, name="nexus-stream-pump").start()
+            while True:
+                item = await queue.get()
+                if item is sentinel:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item if isinstance(item, dict) else {"token": str(item)}
+            return
+
+    # Fallback for non-streaming backends (runs off the event loop via to_thread)
+    res = await _call_text_backend(backend, messages, options=options)
+    if res["text"]:
+        text = res["text"]
+        for i in range(0, len(text), 16):
+            yield {"token": text[i : i + 16]}
+    if res["tool_calls"]:
+        yield {"tool_calls": res["tool_calls"]}
 
 
 def create_app(
@@ -127,35 +308,180 @@ def create_app(
     diffusion_backend: Any = None,
     audio_backend: Any = None,
     vision_accelerator: Any = None,
+    cloud_cube: Any = None,
+    coordinator: Any = None,
+    vault: Any = None,
+    api_key: str | None = None,
     ping_interval_s: float = 15.0,
 ) -> FastAPI:
-    """Create a configured model-agnostic FastAPI application for NEXUS v25.0."""
-    app = FastAPI(title="NEXUS v25.0 Omni-Core API", version="25.0.0")
+    """Create a production model-agnostic FastAPI application for NEXUS v28.0."""
+    app = FastAPI(title="NEXUS v28.0 OMNI-SINGULARITY API", version="28.0.0")
     started_at = time.time()
-    counters: dict[str, Any] = {
+    effective_api_key = os.environ.get("NEXUS_API_KEY", "") if api_key is None else str(api_key)
+
+    counters: dict[str, int] = {
         "chat_requests": 0,
         "messages_requests": 0,
         "image_requests": 0,
         "audio_requests": 0,
+        "tokens_generated_total": 0,
     }
+    ttft_samples_s: deque[float] = deque(maxlen=512)
+    itl_samples_s: deque[float] = deque(maxlen=2048)
 
     app.state.backend = backend
     app.state.diffusion_backend = diffusion_backend
     app.state.audio_backend = audio_backend
     app.state.vision_accelerator = vision_accelerator
+    app.state.cloud_cube = cloud_cube
+    app.state.coordinator = coordinator
+    app.state.vault = vault
     app.state.model_name = model_name
+    app.state.api_key = effective_api_key
+
+    @app.middleware("http")
+    async def request_id_and_auth_middleware(request: Request, call_next):
+        req_id = request.headers.get("X-Request-Id") or f"req-{uuid.uuid4().hex[:16]}"
+        path = request.url.path
+        cfg_key = str(getattr(app.state, "api_key", "") or "")
+        if cfg_key and path.startswith("/v1/"):
+            auth_hdr = request.headers.get("Authorization", "")
+            expected = f"Bearer {cfg_key}"
+            if not auth_hdr or not hmac.compare_digest(auth_hdr, expected):
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": {"type": "authentication_error", "message": "Invalid or missing Bearer token"}},
+                    headers={"X-Request-Id": req_id},
+                )
+        response = await call_next(request)
+        response.headers["X-Request-Id"] = req_id
+        return response
+
+    def _collect_runtime_telemetry() -> dict[str, Any]:
+        spec_acc = 0.0
+        kv_bytes = 0
+        nxar_bytes = 0
+        thrash_state = "NORMAL"
+        peers_alive = 0
+        failovers = 0
+        tier_migrations = 0
+
+        be = app.state.backend
+        if be is not None and hasattr(be, "stats") and callable(be.stats):
+            try:
+                bs = be.stats()
+                if isinstance(bs, dict):
+                    spec_acc = float(bs.get("spec_acceptance_ratio", bs.get("acceptance_rate", spec_acc)))
+                    kv_bytes = int(bs.get("kv_memory_bytes", kv_bytes))
+                    nxar_bytes = int(bs.get("nxar_vault_bytes", nxar_bytes))
+                    thrash_state = str(bs.get("thrash_guard_state", thrash_state))
+            except Exception:
+                pass
+
+        v = app.state.vault
+        if v is not None and hasattr(v, "telemetry") and callable(v.telemetry):
+            try:
+                vt = v.telemetry()
+                nxar_bytes = int(round(float(vt.get("vault_stored_mb", 0.0)) * 1024 * 1024))
+                thrash_state = str(vt.get("thrash_guard_state", thrash_state))
+                tier_migrations += int(vt.get("tier_migrations", 0))
+            except Exception:
+                pass
+
+        coord = app.state.coordinator
+        cube = app.state.cloud_cube
+        if coord is None and cube is not None:
+            coord = getattr(cube, "coordinator", None)
+        if coord is not None and hasattr(coord, "wire_stats"):
+            try:
+                ws = coord.wire_stats()
+                peers_alive = int(ws.get("alive_peers", 0))
+                failovers = len(ws.get("failover_events", []))
+            except Exception:
+                pass
+        if cube is not None and hasattr(cube, "pooled_nexter_unit"):
+            try:
+                pu = cube.pooled_nexter_unit()
+                peers_alive = int(pu.get("alive_peers", peers_alive))
+            except Exception:
+                pass
+
+        return {
+            "spec_acceptance_ratio": spec_acc,
+            "kv_memory_bytes": kv_bytes,
+            "nxar_vault_bytes": nxar_bytes,
+            "thrash_guard_state": thrash_state,
+            "thrash_guard_state_num": _THRASH_STATE_MAP.get(thrash_state.upper(), 0),
+            "mesh_peers_alive": peers_alive,
+            "mesh_failovers_total": failovers,
+            "tier_migrations_total": tier_migrations,
+        }
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "engine": "nexus-omni-core",
-            "version": "25.0.0",
+            "engine": "nexus-omni-singularity",
+            "version": "28.0.0",
             "model": app.state.model_name,
             "native_lib": native_available,
             "isa": isa_name(),
+            "auth_enabled": bool(app.state.api_key),
             "uptime_s": round(max(0.0, time.time() - started_at), 2),
         }
+
+    @app.get("/metrics")
+    async def prometheus_metrics() -> PlainTextResponse:
+        rt = _collect_runtime_telemetry()
+        total_reqs = (
+            counters["chat_requests"]
+            + counters["messages_requests"]
+            + counters["image_requests"]
+            + counters["audio_requests"]
+        )
+        ttft_p50 = _percentile(list(ttft_samples_s), 50.0)
+        ttft_p95 = _percentile(list(ttft_samples_s), 95.0)
+        itl_p50 = _percentile(list(itl_samples_s), 50.0)
+        itl_p95 = _percentile(list(itl_samples_s), 95.0)
+
+        lines = [
+            "# HELP nexus_requests_total Total inference API requests handled.",
+            "# TYPE nexus_requests_total counter",
+            f"nexus_requests_total {total_reqs}",
+            "# HELP nexus_tokens_generated_total Total generated tokens emitted.",
+            "# TYPE nexus_tokens_generated_total counter",
+            f"nexus_tokens_generated_total {counters['tokens_generated_total']}",
+            "# HELP nexus_ttft_seconds Time to first token latency in seconds.",
+            "# TYPE nexus_ttft_seconds gauge",
+            f'nexus_ttft_seconds{{quantile="0.5"}} {ttft_p50:.6f}',
+            f'nexus_ttft_seconds{{quantile="0.95"}} {ttft_p95:.6f}',
+            "# HELP nexus_itl_seconds Inter-token latency in seconds.",
+            "# TYPE nexus_itl_seconds gauge",
+            f'nexus_itl_seconds{{quantile="0.5"}} {itl_p50:.6f}',
+            f'nexus_itl_seconds{{quantile="0.95"}} {itl_p95:.6f}',
+            "# HELP nexus_spec_acceptance_ratio Speculative decoding acceptance ratio.",
+            "# TYPE nexus_spec_acceptance_ratio gauge",
+            f"nexus_spec_acceptance_ratio {rt['spec_acceptance_ratio']:.6f}",
+            "# HELP nexus_kv_memory_bytes KV cache memory footprint in bytes.",
+            "# TYPE nexus_kv_memory_bytes gauge",
+            f"nexus_kv_memory_bytes {rt['kv_memory_bytes']}",
+            "# HELP nexus_nxar_vault_bytes Cold NXAR vault stored size in bytes.",
+            "# TYPE nexus_nxar_vault_bytes gauge",
+            f"nexus_nxar_vault_bytes {rt['nxar_vault_bytes']}",
+            "# HELP nexus_thrash_guard_state ThrashGuardFSM state (0=NORMAL,1=SUSPECT,2=BYPASS_RAW).",
+            "# TYPE nexus_thrash_guard_state gauge",
+            f"nexus_thrash_guard_state {rt['thrash_guard_state_num']}",
+            "# HELP nexus_mesh_peers_alive Alive mesh peer worker count.",
+            "# TYPE nexus_mesh_peers_alive gauge",
+            f"nexus_mesh_peers_alive {rt['mesh_peers_alive']}",
+            "# HELP nexus_mesh_failovers_total Total mesh failover events.",
+            "# TYPE nexus_mesh_failovers_total counter",
+            f"nexus_mesh_failovers_total {rt['mesh_failovers_total']}",
+            "# HELP nexus_tier_migrations_total Total vault tier migration operations.",
+            "# TYPE nexus_tier_migrations_total counter",
+            f"nexus_tier_migrations_total {rt['tier_migrations_total']}",
+        ]
+        return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
 
     @app.get("/v1/models")
     async def list_models() -> dict[str, Any]:
@@ -168,6 +494,7 @@ def create_app(
                 "owned_by": "nexus",
                 "capabilities": {
                     "text": True,
+                    "tools": True,
                     "vision": app.state.vision_accelerator is not None,
                     "image_generation": app.state.diffusion_backend is not None,
                     "audio_transcription": app.state.audio_backend is not None,
@@ -178,13 +505,22 @@ def create_app(
 
     @app.get("/v1/nexus/stats")
     async def nexus_stats() -> dict[str, Any]:
+        ttft_list = list(ttft_samples_s)
+        itl_list = list(itl_samples_s)
         out: dict[str, Any] = {
-            "version": "25.0.0",
+            "version": "28.0.0",
             "model": app.state.model_name,
             "uptime_s": round(max(0.0, time.time() - started_at), 2),
             "native_lib": native_available,
             "isa": isa_name(),
             "requests": dict(counters),
+            "latency": {
+                "ttft_p50_ms": round(_percentile(ttft_list, 50.0) * 1000.0, 3),
+                "ttft_p95_ms": round(_percentile(ttft_list, 95.0) * 1000.0, 3),
+                "itl_p50_ms": round(_percentile(itl_list, 50.0) * 1000.0, 3),
+                "itl_p95_ms": round(_percentile(itl_list, 95.0) * 1000.0, 3),
+            },
+            "runtime": _collect_runtime_telemetry(),
         }
         for label, obj in (
             ("text_backend", app.state.backend),
@@ -199,24 +535,53 @@ def create_app(
                     out[label] = {"error": str(exc)}
             else:
                 out[label] = {"attached": obj is not None}
+
+        if app.state.vault is not None and hasattr(app.state.vault, "telemetry"):
+            try:
+                out["vault"] = app.state.vault.telemetry()
+            except Exception as exc:
+                out["vault"] = {"error": str(exc)}
+        if app.state.cloud_cube is not None and hasattr(app.state.cloud_cube, "snapshot"):
+            try:
+                out["mesh"] = app.state.cloud_cube.snapshot()
+            except Exception as exc:
+                out["mesh"] = {"error": str(exc)}
+        elif app.state.coordinator is not None and hasattr(app.state.coordinator, "wire_stats"):
+            try:
+                out["mesh"] = app.state.coordinator.wire_stats()
+            except Exception as exc:
+                out["mesh"] = {"error": str(exc)}
         return out
 
     @app.post("/v1/chat/completions")
     async def chat_completions(req: ChatCompletionRequest) -> Any:
         counters["chat_requests"] += 1
         model_id = req.model or app.state.model_name
-        msgs = [{"role": m.role, "content": m.content} for m in req.messages]
+        msgs = [m.model_dump(exclude_none=True) for m in req.messages]
         created = int(time.time())
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+        prompt_tok = _estimate_tokens(" ".join(_flatten_content(m.get("content", "")) for m in msgs))
+        options: dict[str, Any] = {
+            "max_tokens": req.max_tokens,
+            "temperature": req.temperature,
+            "top_p": req.top_p,
+            "seed": req.seed,
+            "stop": req.stop,
+            "tools": req.tools,
+            "tool_choice": req.tool_choice,
+            "parallel_tool_calls": req.parallel_tool_calls,
+            "response_format": req.response_format,
+        }
+        include_usage = bool((req.stream_options or {}).get("include_usage", False))
 
         if req.stream:
             async def _sse_openai() -> AsyncIterator[str]:
-                text = await _call_text_backend(
-                    app.state.backend,
-                    msgs,
-                    max_tokens=req.max_tokens,
-                    temperature=req.temperature,
-                )
+                t_start = time.perf_counter()
+                t_prev: float | None = None
+                emitted_text = ""
+                emitted_calls: list[dict[str, Any]] = []
+                comp_tok = 0
+
                 first_chunk = {
                     "id": req_id,
                     "object": "chat.completion.chunk",
@@ -225,35 +590,88 @@ def create_app(
                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
                 }
                 yield f"data: {json.dumps(first_chunk)}\n\n"
-                for piece in _iter_chunks(text):
-                    payload = {
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
-                    }
-                    yield f"data: {json.dumps(payload)}\n\n"
+
+                async for ev in _stream_backend_tokens(app.state.backend, msgs, options=options):
+                    now = time.perf_counter()
+                    if t_prev is None:
+                        ttft_samples_s.append(max(0.0, now - t_start))
+                    else:
+                        itl_samples_s.append(max(0.0, now - t_prev))
+                    t_prev = now
+
+                    tok = ev.get("token")
+                    if tok:
+                        emitted_text += str(tok)
+                        comp_tok += 1
+                        payload = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [{"index": 0, "delta": {"content": str(tok)}, "finish_reason": None}],
+                        }
+                        yield f"data: {json.dumps(payload)}\n\n"
+
+                    if ev.get("tool_calls"):
+                        calls = _normalize_tool_calls(ev["tool_calls"])
+                        emitted_calls.extend(calls)
+                        payload = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [{"index": 0, "delta": {"tool_calls": calls}, "finish_reason": None}],
+                        }
+                        yield f"data: {json.dumps(payload)}\n\n"
+
+                counters["tokens_generated_total"] += comp_tok
+                finish_reason = "tool_calls" if emitted_calls else "stop"
                 end_chunk = {
                     "id": req_id,
                     "object": "chat.completion.chunk",
                     "created": created,
                     "model": model_id,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                 }
                 yield f"data: {json.dumps(end_chunk)}\n\n"
+
+                if include_usage:
+                    usage_chunk = {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": prompt_tok,
+                            "completion_tokens": max(comp_tok, _estimate_tokens(emitted_text)),
+                            "total_tokens": prompt_tok + max(comp_tok, _estimate_tokens(emitted_text)),
+                        },
+                    }
+                    yield f"data: {json.dumps(usage_chunk)}\n\n"
                 yield "data: [DONE]\n\n"
 
             return StreamingResponse(_sse_openai(), media_type="text/event-stream")
 
-        text = await _call_text_backend(
-            app.state.backend,
-            msgs,
-            max_tokens=req.max_tokens,
-            temperature=req.temperature,
-        )
-        prompt_tok = _estimate_tokens(" ".join(_flatten_content(m.get("content", "")) for m in msgs))
-        comp_tok = _estimate_tokens(text)
+        t0 = time.perf_counter()
+        result = await _call_text_backend(app.state.backend, msgs, options=options)
+        ttft_samples_s.append(max(0.0, time.perf_counter() - t0))
+        text, finish_reason = _apply_stop(result["text"], req.stop)
+        tool_calls = result["tool_calls"]
+        message: dict[str, Any] = {"role": "assistant", "content": text if (text or not tool_calls) else None}
+        if tool_calls:
+            message["tool_calls"] = [
+                {
+                    "id": tc["id"],
+                    "type": "function",
+                    "function": tc["function"],
+                }
+                for tc in tool_calls
+            ]
+            finish_reason = "tool_calls"
+
+        comp_tok = _estimate_tokens(text) + len(tool_calls)
+        counters["tokens_generated_total"] += comp_tok
         return {
             "id": req_id,
             "object": "chat.completion",
@@ -262,8 +680,8 @@ def create_app(
             "choices": [
                 {
                     "index": 0,
-                    "message": {"role": "assistant", "content": text},
-                    "finish_reason": "stop",
+                    "message": message,
+                    "finish_reason": finish_reason,
                 }
             ],
             "usage": {
@@ -283,9 +701,19 @@ def create_app(
         msgs.extend(req.messages)
         msg_id = f"msg_{uuid.uuid4().hex[:16]}"
         prompt_tok = _estimate_tokens(" ".join(_flatten_content(m.get("content", "")) for m in msgs))
+        options: dict[str, Any] = {
+            "max_tokens": req.max_tokens,
+            "temperature": req.temperature,
+            "top_p": req.top_p,
+            "stop": req.stop_sequences,
+            "tools": req.tools,
+            "tool_choice": req.tool_choice,
+        }
 
         if req.stream:
             async def _sse_anthropic() -> AsyncIterator[str]:
+                t_start = time.perf_counter()
+                t_prev: float | None = None
                 start_ev = {
                     "type": "message_start",
                     "message": {
@@ -302,42 +730,99 @@ def create_app(
                 yield f"event: message_start\ndata: {json.dumps(start_ev)}\n\n"
                 yield f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
 
-                gen_task = asyncio.create_task(
-                    _call_text_backend(
-                        app.state.backend,
-                        msgs,
-                        max_tokens=req.max_tokens,
-                        temperature=req.temperature,
-                    )
-                )
-                while not gen_task.done():
+                stream_iter = _stream_backend_tokens(app.state.backend, msgs, options=options).__aiter__()
+                emitted_text = ""
+                tool_calls_acc: list[dict[str, Any]] = []
+                text_block_open = False
+                blk_idx = 0
+                comp_tok = 0
+
+                _END = object()
+
+                async def _next_ev() -> Any:
                     try:
-                        await asyncio.wait_for(asyncio.shield(gen_task), timeout=max(0.1, float(ping_interval_s)))
-                    except asyncio.TimeoutError:
-                        yield f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
+                        return await stream_iter.__anext__()
+                    except StopAsyncIteration:
+                        return _END
 
-                text = await gen_task
-                comp_tok = _estimate_tokens(text)
+                while True:
+                    next_task = asyncio.create_task(_next_ev())
+                    while not next_task.done():
+                        try:
+                            await asyncio.wait_for(asyncio.shield(next_task), timeout=max(0.1, float(ping_interval_s)))
+                        except asyncio.TimeoutError:
+                            yield f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
+                    ev = await next_task
+                    if ev is _END:
+                        break
 
-                cb_start = {
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": {"type": "text", "text": ""},
-                }
-                yield f"event: content_block_start\ndata: {json.dumps(cb_start)}\n\n"
+                    now = time.perf_counter()
+                    if t_prev is None:
+                        ttft_samples_s.append(max(0.0, now - t_start))
+                    else:
+                        itl_samples_s.append(max(0.0, now - t_prev))
+                    t_prev = now
 
-                for piece in _iter_chunks(text):
+                    tok = ev.get("token")
+                    if tok:
+                        if not text_block_open:
+                            cb_start = {
+                                "type": "content_block_start",
+                                "index": blk_idx,
+                                "content_block": {"type": "text", "text": ""},
+                            }
+                            yield f"event: content_block_start\ndata: {json.dumps(cb_start)}\n\n"
+                            text_block_open = True
+                        piece = str(tok)
+                        emitted_text += piece
+                        comp_tok += 1
+                        cb_delta = {
+                            "type": "content_block_delta",
+                            "index": blk_idx,
+                            "delta": {"type": "text_delta", "text": piece},
+                        }
+                        yield f"event: content_block_delta\ndata: {json.dumps(cb_delta)}\n\n"
+
+                    if ev.get("tool_calls"):
+                        tool_calls_acc.extend(_normalize_tool_calls(ev["tool_calls"]))
+
+                if text_block_open:
+                    yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': blk_idx})}\n\n"
+                    blk_idx += 1
+
+                tool_blocks = _openai_calls_to_anthropic_blocks(tool_calls_acc)
+                if not text_block_open and not tool_blocks:
+                    cb_start = {
+                        "type": "content_block_start",
+                        "index": blk_idx,
+                        "content_block": {"type": "text", "text": ""},
+                    }
+                    yield f"event: content_block_start\ndata: {json.dumps(cb_start)}\n\n"
+                    yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': blk_idx})}\n\n"
+                    blk_idx += 1
+
+                for tb in tool_blocks:
+                    comp_tok += 1
+                    cb_start = {
+                        "type": "content_block_start",
+                        "index": blk_idx,
+                        "content_block": {"type": "tool_use", "id": tb["id"], "name": tb["name"], "input": {}},
+                    }
+                    yield f"event: content_block_start\ndata: {json.dumps(cb_start)}\n\n"
                     cb_delta = {
                         "type": "content_block_delta",
-                        "index": 0,
-                        "delta": {"type": "text_delta", "text": piece},
+                        "index": blk_idx,
+                        "delta": {"type": "input_json_delta", "partial_json": json.dumps(tb["input"])},
                     }
                     yield f"event: content_block_delta\ndata: {json.dumps(cb_delta)}\n\n"
+                    yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': blk_idx})}\n\n"
+                    blk_idx += 1
 
-                yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': 0})}\n\n"
+                counters["tokens_generated_total"] += comp_tok
+                stop_reason = "tool_use" if tool_blocks else "end_turn"
                 msg_delta = {
                     "type": "message_delta",
-                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "delta": {"stop_reason": stop_reason, "stop_sequence": None},
                     "usage": {"output_tokens": comp_tok},
                 }
                 yield f"event: message_delta\ndata: {json.dumps(msg_delta)}\n\n"
@@ -345,20 +830,24 @@ def create_app(
 
             return StreamingResponse(_sse_anthropic(), media_type="text/event-stream")
 
-        text = await _call_text_backend(
-            app.state.backend,
-            msgs,
-            max_tokens=req.max_tokens,
-            temperature=req.temperature,
-        )
-        comp_tok = _estimate_tokens(text)
+        t0 = time.perf_counter()
+        res = await _call_text_backend(app.state.backend, msgs, options=options)
+        ttft_samples_s.append(max(0.0, time.perf_counter() - t0))
+        text, _ = _apply_stop(res["text"], req.stop_sequences)
+        tool_blocks = _openai_calls_to_anthropic_blocks(res["tool_calls"])
+        content_blocks: list[dict[str, Any]] = []
+        if text or not tool_blocks:
+            content_blocks.append({"type": "text", "text": text})
+        content_blocks.extend(tool_blocks)
+        comp_tok = _estimate_tokens(text) + len(tool_blocks)
+        counters["tokens_generated_total"] += comp_tok
         return {
             "id": msg_id,
             "type": "message",
             "role": "assistant",
             "model": model_id,
-            "content": [{"type": "text", "text": text}],
-            "stop_reason": "end_turn",
+            "content": content_blocks,
+            "stop_reason": "tool_use" if tool_blocks else "end_turn",
             "stop_sequence": None,
             "usage": {"input_tokens": prompt_tok, "output_tokens": comp_tok},
         }
@@ -378,22 +867,24 @@ def create_app(
                 },
             )
         if hasattr(diff_be, "generate_images"):
-            res = diff_be.generate_images(
-                prompt=req.prompt,
-                n=req.n,
-                size=req.size,
-                steps=req.steps,
-                guidance_scale=req.guidance_scale,
-                response_format=req.response_format,
-            )
+            fn = diff_be.generate_images
+            kw = {
+                "prompt": req.prompt,
+                "n": req.n,
+                "size": req.size,
+                "steps": req.steps,
+                "guidance_scale": req.guidance_scale,
+                "response_format": req.response_format,
+            }
+            res = await fn(**kw) if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(fn, **kw)
         elif callable(diff_be):
-            res = diff_be(req.model_dump())
+            res = await diff_be(req.model_dump()) if inspect.iscoroutinefunction(diff_be) else await asyncio.to_thread(diff_be, req.model_dump())
         else:
             return JSONResponse(
                 status_code=501,
                 content={"error": {"type": "invalid_backend", "message": "Diffusion backend is not callable."}},
             )
-        if asyncio.iscoroutine(res):
+        if inspect.isawaitable(res):
             res = await res
         return res if isinstance(res, dict) else {"created": int(time.time()), "data": res}
 
@@ -419,15 +910,18 @@ def create_app(
         raw_audio = await file.read() if file is not None else await request.body()
         filename = file.filename if file is not None else "audio.wav"
         if hasattr(aud_be, "transcribe"):
-            res = aud_be.transcribe(raw_audio, filename=filename, model=model, language=language)
+            fn = aud_be.transcribe
+            kw = {"filename": filename, "model": model, "language": language}
+            res = await fn(raw_audio, **kw) if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(fn, raw_audio, **kw)
         elif callable(aud_be):
-            res = aud_be(raw_audio, filename=filename, model=model, language=language)
+            kw = {"filename": filename, "model": model, "language": language}
+            res = await aud_be(raw_audio, **kw) if inspect.iscoroutinefunction(aud_be) else await asyncio.to_thread(aud_be, raw_audio, **kw)
         else:
             return JSONResponse(
                 status_code=501,
                 content={"error": {"type": "invalid_backend", "message": "Audio backend is not callable."}},
             )
-        if asyncio.iscoroutine(res):
+        if inspect.isawaitable(res):
             res = await res
         return res if isinstance(res, dict) else {"text": str(res)}
 

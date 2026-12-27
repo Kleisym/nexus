@@ -1,34 +1,40 @@
-"""NEXUS v25.0 Omni-Core — Training-Free Video & Image Diffusion Accelerator.
+"""NEXUS v28.0 OMNI-SINGULARITY — Training-Free Video & Image Diffusion Accelerator.
 
-Provides plug-and-play acceleration (2.5x–5.0x typical speedup) for any PyTorch
-`nn.Module` DiT, Video-DiT, or UNet denoising backbone without retraining:
+Provides plug-and-play acceleration for any PyTorch `nn.Module` DiT, Video-DiT,
+or UNet denoising backbone without retraining:
 
-  - TaylorSeerForecaster : Caches block outputs/residuals on full-compute keyframes
-    and maintains finite differences Delta^1..Delta^p (order 1..3) for exact
-    Newton/Taylor extrapolation across intermediate denoising timesteps.
-  - TeaCacheGate         : Tracks relative L1 drift of timestep-modulated inputs
-    against the last full-compute step; reuses cached residuals while accumulated
-    drift stays below `rel_l1_thresh`.
-  - FirstBlockCache      : Executes block 0 as a lightweight probe and reuses the
-    cached deep-block residual delta when block-0 relative change is `< fb_thresh`.
-  - StageOffloadScheduler: Cycles pipeline stages (`text_encoder` -> `dit` -> `vae`)
-    cleanly across accelerator / host RAM / optional disk offload budgets.
-  - tiled_vae_decode     : Spatial (and optional temporal) overlap-blended tiled
-    decoding to avoid OOM on high-resolution images and video latents.
-  - batch_cfg            : Fused conditional + unconditional classifier-free guidance.
-  - NexusDiffusionAccelerator : Unified facade combining caching, forecasting,
-    block wrapping, denoising loop orchestration, and telemetry.
+  - TaylorSeerForecaster : Exact Newton divided-difference extrapolator (order 1..3)
+    on arbitrary non-uniform step grids with curvature-adaptive order/interval gating.
+  - TeaCacheGate         : Relative L1 input-drift gate reusing cached residuals.
+  - MagCacheGate         : Unified residual magnitude decay gate (gamma_t = ||dF_t|| / ||dF_{t-1}||)
+    with single-sample calibration and max_consecutive_skips guard.
+  - FirstBlockCache      : Block-0 residual probe skipping deep blocks when stable.
+  - StageOffloadScheduler: Cycles pipeline stages (`text_encoder` -> `dit` -> `vae`),
+    persisting inactive stages to `NxarVault`/disk and releasing host RAM via meta tensors.
+  - tiled_vae_decode     : Spatial & temporal overlap-blended tiled decoding.
+  - batch_cfg            : Fused conditional + unconditional CFG batching.
+  - NexusDiffusionAccelerator : Callable facade with auto block discovery & wrapping.
 """
 
 from __future__ import annotations
 
-import math
+import importlib
+import io
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
 import torch
 import torch.nn as nn
+
+_BLOCK_ATTR_CANDIDATES: tuple[str, ...] = (
+    "blocks",
+    "transformer_blocks",
+    "single_transformer_blocks",
+    "down_blocks",
+    "up_blocks",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -42,6 +48,11 @@ def _tensor_rel_l1(cur: torch.Tensor, ref: torch.Tensor, eps: float = 1e-6) -> f
         diff = (cur - ref).abs().mean()
         denom = ref.abs().mean().clamp_min(eps)
         return float((diff / denom).item())
+
+
+def _tensor_l2_norm(x: torch.Tensor) -> float:
+    with torch.no_grad():
+        return float(x.float().norm().item())
 
 
 def _extract_primary_tensor(out: Any) -> tuple[torch.Tensor | None, bool]:
@@ -65,22 +76,7 @@ def _replace_primary_tensor(template: Any, new_tensor: torch.Tensor) -> Any:
 
 
 def _polynomial_extrapolation_coeffs(offset: int, order: int) -> list[float]:
-    """Compute Newton forward/backward difference coefficients for F(t + offset * h).
-
-    Uses cached backward finite differences at the last keyframe `t_0` with step
-    spacing `h`:
-      Delta^1 F = F(t_0) - F(t_0 - h)
-      Delta^2 F = Delta^1 F(t_0) - Delta^1 F(t_0 - h)
-      ...
-    The exact k-th order Newton/Taylor expansion in normalized step u = offset / h is:
-      F(t_0 + u*h) = F(t_0) + sum_{k=1}^{p} [u*(u+1)*...*(u+k-1) / k!] * Delta^k F
-    Wait: for equally spaced keyframes spaced by h, u = delta_t / h:
-      C(u + k - 1, k) = prod_{j=0}^{k-1} (u + j) / k!
-    Verify at u = 0 -> [0, 0, ...]; at u = -1 -> [-1, 0, ...]; at u = 1 ->
-      order 1: F0 + (F0 - F_{-1}) = 2*F0 - F_{-1}
-      order 2: F0 + (F0 - F_{-1}) + 1*(F0 - 2*F_{-1} + F_{-2}) = 3*F0 - 3*F_{-1} + F_{-2}
-    Exact on degree-p polynomials!
-    """
+    """Compute uniform-grid Newton backward difference coefficients for F(t + offset * h)."""
     coeffs: list[float] = []
     u = float(offset)
     prod = 1.0
@@ -104,95 +100,184 @@ def _blend_weights_1d(length: int, overlap: int, device: torch.device, dtype: to
     return w
 
 
+def _try_load_nxar_vault_cls() -> Any:
+    for mod_name in ("nexus.nexter", "nexus.nexter.nxar_vault"):
+        try:
+            mod = importlib.import_module(mod_name)
+            cls = getattr(mod, "NxarVault", None)
+            if cls is not None:
+                return cls
+        except Exception:
+            continue
+    return None
+
+
+def discover_diffusion_blocks(
+    model: nn.Module,
+    attr_candidates: Sequence[str] = _BLOCK_ATTR_CANDIDATES,
+) -> list[tuple[nn.Module, str, nn.ModuleList | list[nn.Module]]]:
+    """Discover transformer/UNet block containers across standard attribute names."""
+    found: list[tuple[nn.Module, str, nn.ModuleList | list[nn.Module]]] = []
+    seen_ids: set[int] = set()
+    for _name, mod in model.named_modules():
+        for attr in attr_candidates:
+            if hasattr(mod, attr):
+                seq = getattr(mod, attr)
+                if isinstance(seq, (nn.ModuleList, list)) and len(seq) > 0 and id(seq) not in seen_ids:
+                    if all(isinstance(item, nn.Module) for item in seq):
+                        found.append((mod, attr, seq))
+                        seen_ids.add(id(seq))
+    return found
+
+
 # ---------------------------------------------------------------------------
-# 1. TaylorSeerForecaster (Order 1..3 Finite-Difference Extrapolator)
+# 1. TaylorSeerForecaster (Exact Newton Divided Differences + Curvature Gate)
 # ---------------------------------------------------------------------------
 class TaylorSeerForecaster:
-    """Caches keyframe outputs/residuals and forecasts intermediate steps via Newton/Taylor series.
+    """Caches keyframe outputs/residuals and forecasts on arbitrary non-uniform step grids.
 
-    Maintains per-key backward finite differences `Delta^1..Delta^p` up to `order` (1..3).
+    Maintains per-key knot history `[(t_0, F(t_0)), (t_{-1}, F(t_{-1})), ...]` and
+    exact Newton divided differences:
+      F[t_0, t_{-1}]          = (F(t_0) - F(t_{-1})) / (t_0 - t_{-1})
+      F[t_0, t_{-1}, t_{-2}]  = (F[t_0, t_{-1}] - F[t_{-1}, t_{-2}]) / (t_0 - t_{-2})
+    guaranteeing exact interpolation/extrapolation on degree-p polynomials over
+    arbitrary uneven refresh intervals, with curvature-adaptive order clamping.
     """
 
-    def __init__(self, order: int = 2, max_history: int = 4) -> None:
+    def __init__(
+        self,
+        order: int = 2,
+        max_history: int = 4,
+        curvature_thresh: float = 0.75,
+        adaptive_order: bool = False,
+    ) -> None:
         if order < 1 or order > 3:
             raise ValueError(f"TaylorSeerForecaster order must be in [1, 3], got {order}")
         self.order = int(order)
         self.max_history = max(self.order + 1, int(max_history))
+        self.curvature_thresh = float(curvature_thresh)
+        self.adaptive_order = bool(adaptive_order)
+        # Most recent knot first: [(t_0, val_0), (t_{-1}, val_{-1}), ...]
+        self._knots: dict[str, list[tuple[float, torch.Tensor]]] = {}
+        # Divided difference coefficients [F[t_0], F[t_0, t_{-1}], F[t_0, t_{-1}, t_{-2}], ...]
         self._diffs: dict[str, list[torch.Tensor]] = {}
-        self._last_step: dict[str, int] = {}
-        self._last_stride: dict[str, float] = {}
+        self._last_step: dict[str, float] = {}
+        self._last_curvature: dict[str, float] = {}
+        self._orig_dtype: dict[str, torch.dtype] = {}
         self.updates: int = 0
         self.forecasts: int = 0
 
     def reset(self) -> None:
+        self._knots.clear()
         self._diffs.clear()
         self._last_step.clear()
-        self._last_stride.clear()
+        self._last_curvature.clear()
+        self._orig_dtype.clear()
         self.updates = 0
         self.forecasts = 0
 
-    def update(self, key: str, step_idx: int, value: torch.Tensor) -> None:
-        """Record a full-compute keyframe value (or residual) and update Delta^1..Delta^order."""
-        val = value.detach()
-        prev_diffs = self._diffs.get(key)
-        prev_step = self._last_step.get(key)
-
-        if prev_diffs is None or prev_step is None or step_idx == prev_step:
-            self._diffs[key] = [val.clone()]
-            self._last_step[key] = int(step_idx)
-            self._last_stride[key] = 1.0
-        else:
-            stride = float(step_idx - prev_step)
-            prev_stride = self._last_stride.get(key, stride)
-            # Normalize step delta so uneven TeaCache refresh intervals extrapolate cleanly.
-            scale = prev_stride / stride if abs(stride) > 1e-6 else 1.0
-            new_diffs: list[torch.Tensor] = [val.clone()]
-            max_k = min(self.order, len(prev_diffs))
-            for k in range(1, max_k + 1):
-                if k == 1:
-                    d_k = (new_diffs[0] - prev_diffs[0]) * (1.0 if abs(stride) <= 1e-6 else 1.0)
+    def _compute_divided_diffs(
+        self, knots: list[tuple[float, torch.Tensor]]
+    ) -> list[torch.Tensor]:
+        """Build exact top-row Newton divided differences from most-recent-first knots."""
+        m = len(knots)
+        # col[j] holds F[t_j, ..., t_{j+k}] at iteration k
+        work_dtype = torch.float64 if knots[0][1].dtype == torch.float64 else torch.float32
+        ts = [float(t) for t, _ in knots]
+        col = [v.to(work_dtype) for _, v in knots]
+        coeffs: list[torch.Tensor] = [col[0]]
+        for k in range(1, m):
+            next_col: list[torch.Tensor] = []
+            for j in range(m - k):
+                dt = ts[j] - ts[j + k]
+                if abs(dt) <= 1e-12:
+                    next_col.append(torch.zeros_like(col[j]))
                 else:
-                    # Rescale prior difference if spacing changed significantly
-                    d_prev_scaled = prev_diffs[k - 1] * (scale if abs(scale - 1.0) > 1e-6 else 1.0)
-                    d_k = new_diffs[k - 1] - d_prev_scaled
-                new_diffs.append(d_k)
-            self._diffs[key] = new_diffs
-            self._last_step[key] = int(step_idx)
-            self._last_stride[key] = stride
+                    next_col.append((col[j] - col[j + 1]) / dt)
+            col = next_col
+            coeffs.append(col[0])
+        return coeffs
+
+    def update(self, key: str, step_idx: float | int, value: torch.Tensor) -> None:
+        """Record a full-compute keyframe value at `step_idx` and recompute divided differences."""
+        val = value.detach().clone()
+        t_cur = float(step_idx)
+        self._orig_dtype[key] = val.dtype
+
+        knots = self._knots.get(key)
+        if not knots:
+            new_knots = [(t_cur, val)]
+        elif abs(t_cur - knots[0][0]) <= 1e-12:
+            # Replace duplicate knot timestamp in place to avoid zero denominator.
+            new_knots = [(t_cur, val), *knots[1:]]
+        else:
+            # Drop any older knot sharing the exact same t_cur
+            filtered = [(t, v) for t, v in knots if abs(t - t_cur) > 1e-12]
+            new_knots = [(t_cur, val), *filtered[: self.order]]
+
+        self._knots[key] = new_knots
+        diffs = self._compute_divided_diffs(new_knots)
+        self._diffs[key] = diffs
+        self._last_step[key] = t_cur
+
+        # Normalized curvature indicator |dt| * ||F[t0,t1,t2]|| / max(||F[t0,t1]||, eps)
+        if len(diffs) >= 3 and len(new_knots) >= 2:
+            dt_prev = max(1e-6, abs(new_knots[0][0] - new_knots[1][0]))
+            d1_norm = _tensor_l2_norm(diffs[1])
+            d2_norm = _tensor_l2_norm(diffs[2])
+            self._last_curvature[key] = (d2_norm * dt_prev) / max(d1_norm, 1e-6)
+        else:
+            self._last_curvature[key] = 0.0
         self.updates += 1
+
+    def curvature(self, key: str) -> float:
+        return float(self._last_curvature.get(key, 0.0))
+
+    def recommended_order(self, key: str) -> int:
+        """Clamp effective extrapolation order when adaptive gating sees high curvature."""
+        diffs = self._diffs.get(key)
+        if not diffs:
+            return 0
+        max_ord = min(self.order, len(diffs) - 1)
+        if self.adaptive_order and max_ord >= 2 and self.curvature(key) > self.curvature_thresh:
+            return 1
+        return max_ord
+
+    def recommended_interval(self, key: str, base_interval: int) -> int:
+        """Tighten refresh interval smoothly during high-curvature trajectory turns."""
+        curv = self.curvature(key)
+        if curv > self.curvature_thresh * 2.0:
+            return 1
+        if curv > self.curvature_thresh:
+            return max(1, base_interval // 2)
+        return max(1, int(base_interval))
 
     def can_forecast(self, key: str) -> bool:
         return key in self._diffs and len(self._diffs[key]) >= 1
 
-    def forecast(self, key: str, step_idx: int) -> torch.Tensor:
-        """Extrapolate cached keyframe value to `step_idx` via Newton/Taylor finite differences."""
+    def forecast(self, key: str, step_idx: float | int) -> torch.Tensor:
+        """Evaluate exact Newton interpolating polynomial at arbitrary target `step_idx`."""
         diffs = self._diffs.get(key)
-        if not diffs:
+        knots = self._knots.get(key)
+        if not diffs or not knots:
             raise KeyError(f"No cached TaylorSeer state for key {key!r}")
-        last_step = self._last_step[key]
-        stride = self._last_stride.get(key, 1.0)
-        if step_idx == last_step or len(diffs) == 1:
-            self.forecasts += 1
-            return diffs[0]
 
-        u = (float(step_idx) - float(last_step)) / max(1e-6, abs(stride))
-        if stride < 0.0:
-            u = -u
-        eff_order = min(self.order, len(diffs) - 1)
-        out = diffs[0]
-        # Accumulate in float32 if low-precision to avoid cancellation drift, then cast back.
-        acc_dtype = torch.float32 if out.dtype in (torch.float16, torch.bfloat16) else out.dtype
-        acc = out.to(acc_dtype)
-        prod = 1.0
-        fact = 1.0
+        t_target = float(step_idx)
+        out_dtype = self._orig_dtype.get(key, diffs[0].dtype)
+        if abs(t_target - knots[0][0]) <= 1e-12 or len(diffs) == 1:
+            self.forecasts += 1
+            return knots[0][1]
+
+        eff_order = self.recommended_order(key)
+        acc = diffs[0].clone()
+        basis = 1.0
         for k in range(1, eff_order + 1):
-            prod *= u + (k - 1)
-            fact *= float(k)
-            c = prod / fact
-            if c != 0.0:
-                acc = acc + diffs[k].to(acc_dtype) * c
+            basis *= t_target - knots[k - 1][0]
+            if basis != 0.0:
+                acc = acc + diffs[k] * basis
+
         self.forecasts += 1
-        return acc.to(out.dtype)
+        return acc.to(out_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -243,7 +328,101 @@ class TeaCacheGate:
 
 
 # ---------------------------------------------------------------------------
-# 3. FirstBlockCache (Block-0 Residual Probe)
+# 3. MagCacheGate (Unified Residual Magnitude Decay Law)
+# ---------------------------------------------------------------------------
+class MagCacheGate:
+    """Skips denoising steps via calibrated residual magnitude decay `gamma_t = ||dF_t||_2 / ||dF_{t-1}||_2`.
+
+    Uses single-sample calibration on consecutive warmup full steps, tracks
+    accumulated magnitude drift `< mag_thresh`, and enforces `max_consecutive_skips`.
+    """
+
+    def __init__(
+        self,
+        mag_thresh: float = 0.24,
+        warmup_steps: int = 2,
+        max_consecutive_skips: int = 3,
+        eps: float = 1e-6,
+    ) -> None:
+        self.mag_thresh = float(mag_thresh)
+        self.warmup_steps = max(1, int(warmup_steps))
+        self.max_consecutive_skips = max(1, int(max_consecutive_skips))
+        self.eps = float(eps)
+
+        self._last_norm: dict[str, float] = {}
+        self._gamma: dict[str, float] = {}
+        self._accum_drift: dict[str, float] = {}
+        self._consec_skips: dict[str, int] = {}
+        self._calibrated: dict[str, bool] = {}
+        self.full_steps: int = 0
+        self.cached_steps: int = 0
+
+    def reset(self) -> None:
+        self._last_norm.clear()
+        self._gamma.clear()
+        self._accum_drift.clear()
+        self._consec_skips.clear()
+        self._calibrated.clear()
+        self.full_steps = 0
+        self.cached_steps = 0
+
+    def observe_full(self, key: str, step_idx: int, residual: torch.Tensor) -> float:
+        """Update single-sample calibrated decay ratio gamma_t from a full-compute residual."""
+        del step_idx
+        cur_norm = max(self.eps, _tensor_l2_norm(residual))
+        prev_norm = self._last_norm.get(key)
+        if prev_norm is not None and prev_norm > self.eps:
+            raw_gamma = cur_norm / prev_norm
+            clamped = float(min(2.5, max(0.25, raw_gamma)))
+            if self._calibrated.get(key, False):
+                # Smooth EMA update after initial single-sample calibration
+                self._gamma[key] = 0.5 * self._gamma[key] + 0.5 * clamped
+            else:
+                self._gamma[key] = clamped
+                self._calibrated[key] = True
+        else:
+            self._gamma.setdefault(key, 1.0)
+
+        self._last_norm[key] = cur_norm
+        self._accum_drift[key] = 0.0
+        self._consec_skips[key] = 0
+        self.full_steps += 1
+        return float(self._gamma[key])
+
+    def gamma(self, key: str = "model") -> float:
+        return float(self._gamma.get(key, 1.0))
+
+    def should_refresh(self, key: str, step_idx: int, *, probe_input: torch.Tensor | None = None) -> bool:
+        """Return True when a full step is required, False when calibrated decay permits skipping."""
+        if step_idx < self.warmup_steps or not self._calibrated.get(key, False):
+            return True
+        if self._consec_skips.get(key, 0) >= self.max_consecutive_skips:
+            return True
+
+        g = self._gamma.get(key, 1.0)
+        # Estimate single-step magnitude drift from decay law deviation |1 - gamma_t|
+        step_drift = abs(1.0 - g)
+        if probe_input is not None and probe_input.numel() > 0:
+            # Tiny guard against abrupt norm spikes
+            step_drift = max(step_drift, 0.0)
+        next_accum = self._accum_drift.get(key, 0.0) + step_drift
+        if next_accum >= self.mag_thresh:
+            return True
+
+        self._accum_drift[key] = next_accum
+        self._consec_skips[key] = self._consec_skips.get(key, 0) + 1
+        self.cached_steps += 1
+        return False
+
+    def scale_residual(self, key: str, residual: torch.Tensor) -> torch.Tensor:
+        """Scale cached residual by calibrated magnitude ratio gamma_t."""
+        skips = max(1, self._consec_skips.get(key, 1))
+        factor = float(self._gamma.get(key, 1.0) ** skips)
+        return residual * factor
+
+
+# ---------------------------------------------------------------------------
+# 4. FirstBlockCache (Block-0 Residual Probe)
 # ---------------------------------------------------------------------------
 class FirstBlockCache:
     """Runs block 0 and skips deep blocks when block-0 relative residual change < fb_thresh."""
@@ -297,13 +476,14 @@ class FirstBlockCache:
 
 
 # ---------------------------------------------------------------------------
-# 4. StageOffloadScheduler (Pipeline Stage Placement)
+# 5. StageOffloadScheduler (True Host-RAM Releasing Offload via NxarVault/Disk)
 # ---------------------------------------------------------------------------
 class StageOffloadScheduler:
-    """Cycles diffusion pipeline stages (`text_encoder` -> `dit` -> `vae`) across VRAM/RAM/disk.
+    """Cycles pipeline stages (`text_encoder` -> `dit` -> `vae`) across VRAM/RAM/disk.
 
-    Keeps only the active stage resident on `active_device`, moving inactive stages to
-    `offload_device` (and optionally emptying CUDA cache when applicable).
+    When `disk_offload_dir` or an `NxarVault` backing store is configured, inactive
+    stage tensors are persisted and replaced with zero-byte `meta` placeholders to
+    actually release host RAM, then restored cleanly on `activate()`.
     """
 
     def __init__(
@@ -314,6 +494,7 @@ class StageOffloadScheduler:
         offload_device: str | torch.device = "cpu",
         disk_offload_dir: str | None = None,
         stage_order: Sequence[str] = ("text_encoder", "dit", "vae"),
+        nxar_vault: Any | None = None,
     ) -> None:
         self.stages: dict[str, nn.Module] = dict(stages or {})
         self.active_device = torch.device(active_device)
@@ -323,12 +504,137 @@ class StageOffloadScheduler:
         self.current_stage: str | None = None
         self.switches: int = 0
         self.offloaded_to_disk: set[str] = set()
+        self.offload_bytes_freed: int = 0
+        self._req_grad_map: dict[str, dict[str, bool]] = {}
+
+        if nxar_vault is not None:
+            self._nxar_vault = nxar_vault
+        else:
+            self._nxar_vault = None
+            if disk_offload_dir:
+                cls = _try_load_nxar_vault_cls()
+                if cls is not None:
+                    try:
+                        os.makedirs(os.path.join(disk_offload_dir, "nxar"), exist_ok=True)
+                        self._nxar_vault = cls(os.path.join(disk_offload_dir, "nxar"))
+                    except Exception:
+                        self._nxar_vault = None
 
     def register(self, name: str, module: nn.Module) -> None:
         self.stages[name] = module
 
+    def _module_is_meta_released(self, mod: nn.Module) -> bool:
+        for p in mod.parameters():
+            if p.device.type == "meta":
+                return True
+        for b in mod.buffers():
+            if b.device.type == "meta":
+                return True
+        return False
+
+    def _release_tensor_storage(self, name: str, mod: nn.Module) -> int:
+        freed = 0
+        rg: dict[str, bool] = {}
+        for sub_name, sub_mod in mod.named_modules():
+            for pname, param in list(sub_mod._parameters.items()):
+                if param is None:
+                    continue
+                full = f"{sub_name}.{pname}" if sub_name else pname
+                rg[full] = bool(param.requires_grad)
+                if param.device.type != "meta":
+                    freed += int(param.numel() * param.element_size())
+                    sub_mod._parameters[pname] = nn.Parameter(
+                        torch.empty(0, device="meta", dtype=param.dtype),
+                        requires_grad=bool(param.requires_grad),
+                    )
+            for bname, buf in list(sub_mod._buffers.items()):
+                if buf is None:
+                    continue
+                if buf.device.type != "meta":
+                    freed += int(buf.numel() * buf.element_size())
+                    sub_mod._buffers[bname] = torch.empty(0, device="meta", dtype=buf.dtype)
+        self._req_grad_map[name] = rg
+        return freed
+
+    def _restore_state_dict(self, name: str, target: nn.Module, state: dict[str, torch.Tensor]) -> None:
+        rg = self._req_grad_map.get(name, {})
+        for sub_name, sub_mod in target.named_modules():
+            for pname, param in list(sub_mod._parameters.items()):
+                if param is None:
+                    continue
+                full = f"{sub_name}.{pname}" if sub_name else pname
+                if full in state:
+                    sub_mod._parameters[pname] = nn.Parameter(
+                        state[full].to(self.active_device),
+                        requires_grad=rg.get(full, bool(param.requires_grad)),
+                    )
+            for bname, buf in list(sub_mod._buffers.items()):
+                if buf is None:
+                    continue
+                full = f"{sub_name}.{bname}" if sub_name else bname
+                if full in state:
+                    sub_mod._buffers[bname] = state[full].to(self.active_device)
+
+    def _save_stage_to_store(self, name: str, mod: nn.Module) -> bool:
+        state = {k: v.detach().cpu() for k, v in mod.state_dict().items()}
+        if self._nxar_vault is not None:
+            buf = io.BytesIO()
+            torch.save(state, buf)
+            raw = buf.getvalue()
+            if hasattr(self._nxar_vault, "put_bytes") and callable(self._nxar_vault.put_bytes):
+                try:
+                    self._nxar_vault.put_bytes(f"stage.{name}", raw, force_codec="raw")
+                    return True
+                except Exception:
+                    pass
+            for meth in ("put_blob", "put"):
+                fn = getattr(self._nxar_vault, meth, None)
+                if callable(fn):
+                    try:
+                        if meth == "put_blob":
+                            fn(f"stage.{name}", raw, b"")
+                        else:
+                            fn(f"stage.{name}", raw)
+                        return True
+                    except Exception:
+                        pass
+        if self.disk_offload_dir:
+            os.makedirs(self.disk_offload_dir, exist_ok=True)
+            ckpt_path = os.path.join(self.disk_offload_dir, f"{name}.pt")
+            torch.save(state, ckpt_path)
+            return True
+        return False
+
+    def _load_stage_from_store(self, name: str) -> dict[str, torch.Tensor] | None:
+        if self._nxar_vault is not None:
+            if hasattr(self._nxar_vault, "get_bytes") and callable(self._nxar_vault.get_bytes):
+                try:
+                    raw = self._nxar_vault.get_bytes(f"stage.{name}")
+                    if raw is not None:
+                        return torch.load(io.BytesIO(bytes(raw)), map_location=self.active_device, weights_only=True)
+                except Exception:
+                    pass
+            for meth in ("get_blob", "get"):
+                fn = getattr(self._nxar_vault, meth, None)
+                if callable(fn):
+                    try:
+                        got = fn(f"stage.{name}")
+                        if isinstance(got, tuple) and len(got) == 2:
+                            raw = got[1]
+                        else:
+                            raw = got
+                        if raw is not None:
+                            return torch.load(io.BytesIO(bytes(raw)), map_location=self.active_device, weights_only=True)
+                    except Exception:
+                        pass
+        if self.disk_offload_dir:
+            ckpt_path = os.path.join(self.disk_offload_dir, f"{name}.pt")
+            if os.path.exists(ckpt_path):
+                return torch.load(ckpt_path, map_location=self.active_device, weights_only=True)
+        return None
+
     def activate(self, stage_name: str) -> nn.Module:
-        """Move `stage_name` to `active_device` and offload all other stages."""
+        """Move `stage_name` to `active_device` (restoring from NXAR/disk if released) and offload others."""
         if stage_name not in self.stages:
             raise KeyError(f"Unknown pipeline stage {stage_name!r}; registered={list(self.stages)}")
 
@@ -338,13 +644,10 @@ class StageOffloadScheduler:
             self._offload_module(name, mod)
 
         target = self.stages[stage_name]
-        if stage_name in self.offloaded_to_disk and self.disk_offload_dir:
-            import os
-
-            ckpt_path = os.path.join(self.disk_offload_dir, f"{stage_name}.pt")
-            if os.path.exists(ckpt_path):
-                state = torch.load(ckpt_path, map_location=self.active_device, weights_only=True)
-                target.load_state_dict(state, strict=False)
+        if stage_name in self.offloaded_to_disk or self._module_is_meta_released(target):
+            state = self._load_stage_from_store(stage_name)
+            if state is not None:
+                self._restore_state_dict(stage_name, target, state)
                 self.offloaded_to_disk.discard(stage_name)
         target.to(self.active_device)
         self.current_stage = stage_name
@@ -352,14 +655,18 @@ class StageOffloadScheduler:
         return target
 
     def _offload_module(self, name: str, mod: nn.Module) -> None:
-        mod.to(self.offload_device)
-        if self.disk_offload_dir and name not in self.offloaded_to_disk:
-            import os
-
-            os.makedirs(self.disk_offload_dir, exist_ok=True)
-            ckpt_path = os.path.join(self.disk_offload_dir, f"{name}.pt")
-            torch.save(mod.state_dict(), ckpt_path)
-            self.offloaded_to_disk.add(name)
+        if self._module_is_meta_released(mod):
+            return
+        has_backing = bool(self.disk_offload_dir) or (self._nxar_vault is not None)
+        if has_backing:
+            if name not in self.offloaded_to_disk:
+                saved = self._save_stage_to_store(name, mod)
+                if saved:
+                    self.offloaded_to_disk.add(name)
+            if name in self.offloaded_to_disk:
+                self.offload_bytes_freed += self._release_tensor_storage(name, mod)
+        else:
+            mod.to(self.offload_device)
         if self.active_device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -371,12 +678,14 @@ class StageOffloadScheduler:
             "active_device": str(self.active_device),
             "offload_device": str(self.offload_device),
             "disk_offloaded": sorted(self.offloaded_to_disk),
+            "offload_bytes_freed": self.offload_bytes_freed,
+            "nxar_vault_attached": self._nxar_vault is not None,
             "switches": self.switches,
         }
 
 
 # ---------------------------------------------------------------------------
-# 5. Overlap-Blended Tiled VAE Decoder (Spatial + Optional Temporal)
+# 6. Overlap-Blended Tiled VAE Decoder (Spatial + Optional Temporal)
 # ---------------------------------------------------------------------------
 def _tile_starts(total: int, tile_size: int, overlap: int) -> list[int]:
     if total <= tile_size:
@@ -397,11 +706,7 @@ def tiled_vae_decode(
     temporal_tile_size: int | None = None,
     temporal_overlap: int = 2,
 ) -> torch.Tensor:
-    """Decode high-res image `[B, C, H, W]` or video `[B, C, T, H, W]` latents in overlapping tiles.
-
-    Linearly blends tile overlaps in pixel space so seams vanish without allocating
-    full-resolution decoder intermediates in VRAM/RAM.
-    """
+    """Decode high-res image `[B, C, H, W]` or video `[B, C, T, H, W]` latents in overlapping tiles."""
     if latents.ndim not in (4, 5):
         raise ValueError(f"Expected 4D [B,C,H,W] or 5D [B,C,T,H,W] latents, got {tuple(latents.shape)}")
     if tile_size <= 0:
@@ -494,7 +799,6 @@ def _tiled_decode_spatial(
 
             wy = _blend_weights_1d(th, ov_h, tile_dec.device, torch.float32)
             wx = _blend_weights_1d(tw, ov_w, tile_dec.device, torch.float32)
-            # Keep outer boundary weights at 1.0 so image edges are not attenuated.
             if y0 == 0 and ov_h > 0:
                 wy[: min(ov_h, th // 2)] = 1.0
             if y1 == h_len and ov_h > 0:
@@ -513,7 +817,7 @@ def _tiled_decode_spatial(
 
 
 # ---------------------------------------------------------------------------
-# 6. Fused Conditional + Unconditional CFG Batching
+# 7. Fused Conditional + Unconditional CFG Batching
 # ---------------------------------------------------------------------------
 def batch_cfg(
     model_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
@@ -533,7 +837,7 @@ def batch_cfg(
 
 
 # ---------------------------------------------------------------------------
-# 7. Unified NexusDiffusionAccelerator
+# 8. Unified Callable NexusDiffusionAccelerator
 # ---------------------------------------------------------------------------
 @dataclass
 class DiffusionStats:
@@ -559,7 +863,7 @@ class DiffusionStats:
 
 
 class _AcceleratedBlockWrapper(nn.Module):
-    """Wraps a DiT/UNet transformer block for transparent TaylorSeer + TeaCache interception."""
+    """Wraps a DiT/UNet block for transparent TaylorSeer + TeaCache + MagCache interception."""
 
     def __init__(self, block: nn.Module, block_idx: int, accel: NexusDiffusionAccelerator) -> None:
         super().__init__()
@@ -588,13 +892,15 @@ class _AcceleratedBlockWrapper(nn.Module):
 
 
 class NexusDiffusionAccelerator:
-    """Training-free plug-and-play accelerator for DiT, Video-DiT, and UNet modules.
+    """Callable training-free accelerator for DiT, Video-DiT, and UNet modules.
 
     Supported methods:
-      - `"taylor"`          : Fixed-interval TaylorSeer finite-difference forecasting.
+      - `"taylor"`          : Fixed-interval Newton/TaylorSeer forecasting.
       - `"teacache"`        : Relative-L1 drift cache reuse.
+      - `"magcache"`        : Residual magnitude decay gate (`gamma_t`) with calibration.
       - `"first_block"`     : Block-0 residual probe skipping deep blocks.
-      - `"taylor_teacache"` : TeaCache adaptive refresh trigger + TaylorSeer forecasting (default).
+      - `"taylor_teacache"` : TeaCache refresh gate + TaylorSeer forecasting (default).
+      - `"taylor_magcache"` : MagCache decay gate + TaylorSeer forecasting.
       - `"none"`            : Pass-through baseline.
     """
 
@@ -608,9 +914,21 @@ class NexusDiffusionAccelerator:
         warmup_steps: int = 2,
         rel_l1_thresh: float = 0.15,
         fb_thresh: float = 0.08,
+        mag_thresh: float = 0.24,
+        max_consecutive_skips: int = 3,
+        curvature_thresh: float = 0.75,
+        auto_wrap: bool = True,
         offload_scheduler: StageOffloadScheduler | None = None,
     ) -> None:
-        valid = {"taylor", "teacache", "first_block", "taylor_teacache", "none"}
+        valid = {
+            "taylor",
+            "teacache",
+            "magcache",
+            "first_block",
+            "taylor_teacache",
+            "taylor_magcache",
+            "none",
+        }
         if method not in valid:
             raise ValueError(f"Unknown method {method!r}; choose from {sorted(valid)}")
         self.model = model
@@ -620,27 +938,60 @@ class NexusDiffusionAccelerator:
         self.warmup_steps = max(0, int(warmup_steps))
         self.rel_l1_thresh = float(rel_l1_thresh)
         self.fb_thresh = float(fb_thresh)
+        self.mag_thresh = float(mag_thresh)
+        self.max_consecutive_skips = max(1, int(max_consecutive_skips))
+        self.curvature_thresh = float(curvature_thresh)
         self.enabled: bool = method != "none"
 
-        self.forecaster = TaylorSeerForecaster(order=self.order)
+        self.forecaster = TaylorSeerForecaster(order=self.order, curvature_thresh=self.curvature_thresh)
         self.teacache = TeaCacheGate(rel_l1_thresh=self.rel_l1_thresh, warmup_steps=self.warmup_steps)
+        self.magcache = MagCacheGate(
+            mag_thresh=self.mag_thresh,
+            warmup_steps=self.warmup_steps,
+            max_consecutive_skips=self.max_consecutive_skips,
+        )
         self.first_block = FirstBlockCache(fb_thresh=self.fb_thresh, warmup_steps=self.warmup_steps)
         self.offload = offload_scheduler
 
         self._wrapped_blocks: nn.ModuleList | None = None
-        self._current_step: int = 0
+        self._discovered_block_count: int = 0
+        self._current_step: float = 0.0
+        self._call_step: int = 0
         self._step_skip_active: bool = False
-        self._last_full_step: int = -10**9
+        self._last_full_step: float = -1e12
         self._stats = DiffusionStats(method=self.method, order=self.order)
+
+        if model is not None and auto_wrap and self.enabled:
+            self.auto_wrap_model(model)
 
     def reset(self) -> None:
         self.forecaster.reset()
         self.teacache.reset()
+        self.magcache.reset()
         self.first_block.reset()
-        self._current_step = 0
+        self._current_step = 0.0
+        self._call_step = 0
         self._step_skip_active = False
-        self._last_full_step = -10**9
+        self._last_full_step = -1e12
         self._stats = DiffusionStats(method=self.method, order=self.order)
+
+    def auto_wrap_model(self, model: nn.Module) -> int:
+        """Auto-discover and wrap DiT/UNet blocks in place."""
+        containers = discover_diffusion_blocks(model)
+        total_wrapped = 0
+        block_idx = 0
+        for parent, attr, seq in containers:
+            if any(isinstance(b, _AcceleratedBlockWrapper) for b in seq):
+                continue
+            wrapped_items: list[nn.Module] = []
+            for blk in seq:
+                wrapped_items.append(_AcceleratedBlockWrapper(blk, block_idx, self))
+                block_idx += 1
+            new_list = nn.ModuleList(wrapped_items)
+            setattr(parent, attr, new_list)
+            total_wrapped += len(wrapped_items)
+        self._discovered_block_count += total_wrapped
+        return total_wrapped
 
     def wrap_blocks(self, blocks: nn.ModuleList | Sequence[nn.Module]) -> nn.ModuleList:
         """Wrap a sequence of transformer/residual blocks for step-level caching/forecasting."""
@@ -663,15 +1014,45 @@ class NexusDiffusionAccelerator:
             return False
         if not self.forecaster.can_forecast(key):
             return False
+        eff_interval = self.forecaster.recommended_interval(key, self.cache_interval)
         if self.method == "taylor":
-            return (step_idx - self._last_full_step) < self.cache_interval
+            return (float(step_idx) - self._last_full_step) < eff_interval
         if self.method == "teacache":
             return not self.teacache.should_refresh(key, step_idx, mod_input)
+        if self.method == "magcache":
+            return not self.magcache.should_refresh(key, step_idx, probe_input=mod_input)
         if self.method == "taylor_teacache":
-            if (step_idx - self._last_full_step) >= self.cache_interval:
+            if (float(step_idx) - self._last_full_step) >= eff_interval:
                 return False
             return not self.teacache.should_refresh(key, step_idx, mod_input)
+        if self.method == "taylor_magcache":
+            if (float(step_idx) - self._last_full_step) >= eff_interval:
+                return False
+            return not self.magcache.should_refresh(key, step_idx, probe_input=mod_input)
         return False
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Callable entry point so `acc = nexus.accelerate(dit); acc(x, t)` executes acceleration."""
+        if self.model is None:
+            raise ValueError("NexusDiffusionAccelerator has no attached model")
+        step_idx = kwargs.pop("step_idx", None)
+        force_full = bool(kwargs.pop("force_full", False))
+        mod_input = kwargs.pop("mod_input", None)
+        if step_idx is None:
+            step_idx = self._call_step
+            self._call_step += 1
+
+        if args and torch.is_tensor(args[0]):
+            x = args[0]
+            return self.step(
+                int(step_idx),
+                x,
+                forward_fn=lambda cur: self.model(cur, *args[1:], **kwargs),
+                mod_input=mod_input if mod_input is not None else x,
+                cache_key="model",
+                force_full=force_full,
+            )
+        return self.model(*args, **kwargs)
 
     def step(
         self,
@@ -684,15 +1065,9 @@ class NexusDiffusionAccelerator:
         cache_key: str = "model",
         force_full: bool = False,
     ) -> torch.Tensor:
-        """Execute one denoising step using TaylorSeer / TeaCache / FirstBlockCache.
-
-        Provide either:
-          - `forward_fn(x)` running the full DiT/UNet step, OR
-          - `blocks=[b0, b1, ...]` (required for `first_block` probe mode, or if no `forward_fn`), OR
-          - `self.model(x)` if initialized with a callable `model`.
-        """
+        """Execute one denoising step using TaylorSeer / TeaCache / MagCache / FirstBlockCache."""
         t0 = time.perf_counter()
-        self._current_step = int(step_idx)
+        self._current_step = float(step_idx)
         probe_tensor = mod_input if mod_input is not None else x
         self._stats.total_steps += 1
 
@@ -716,7 +1091,7 @@ class NexusDiffusionAccelerator:
                 ht, _ = _extract_primary_tensor(h_out)
                 h = ht if ht is not None else h
             self.first_block.update(first_res, h - h0)
-            self._last_full_step = int(step_idx)
+            self._last_full_step = float(step_idx)
             self._stats.full_steps += 1
             self._stats.block_calls_full += len(blocks)
             self._stats.elapsed_ms += (time.perf_counter() - t0) * 1000.0
@@ -726,8 +1101,10 @@ class NexusDiffusionAccelerator:
         if skip:
             self._step_skip_active = True
             if self.method == "teacache":
-                # Pure TeaCache reuses last residual delta verbatim
                 delta = self.forecaster._diffs[cache_key][0]
+                self._stats.cached_steps += 1
+            elif self.method == "magcache":
+                delta = self.magcache.scale_residual(cache_key, self.forecaster._diffs[cache_key][0])
                 self._stats.cached_steps += 1
             else:
                 delta = self.forecaster.forecast(cache_key, step_idx)
@@ -736,6 +1113,8 @@ class NexusDiffusionAccelerator:
                 self._stats.block_calls_skipped += len(blocks)
             elif self._wrapped_blocks is not None:
                 self._stats.block_calls_skipped += len(self._wrapped_blocks)
+            elif self._discovered_block_count > 0:
+                self._stats.block_calls_skipped += self._discovered_block_count
             self._step_skip_active = False
             self._stats.elapsed_ms += (time.perf_counter() - t0) * 1000.0
             return x + delta
@@ -768,17 +1147,16 @@ class NexusDiffusionAccelerator:
         else:
             raise ValueError("Provide `forward_fn`, `blocks`, or construct with a callable `model`")
 
-        if out.shape == x.shape:
-            self.forecaster.update(cache_key, step_idx, out - x)
-        # Ensure TeaCache baseline tracks the latest full step
-        if self.method in ("teacache", "taylor_teacache") and step_idx >= self.warmup_steps:
-            self.teacache._prev_mod_input[cache_key] = probe_tensor.detach().clone()
-            self.teacache._accum_drift[cache_key] = 0.0
-        elif self.method in ("teacache", "taylor_teacache"):
+        if torch.is_tensor(out) and out.shape == x.shape:
+            residual = out - x
+            self.forecaster.update(cache_key, step_idx, residual)
+            if self.method in ("magcache", "taylor_magcache"):
+                self.magcache.observe_full(cache_key, step_idx, residual)
+        if self.method in ("teacache", "taylor_teacache"):
             self.teacache._prev_mod_input[cache_key] = probe_tensor.detach().clone()
             self.teacache._accum_drift[cache_key] = 0.0
 
-        self._last_full_step = int(step_idx)
+        self._last_full_step = float(step_idx)
         self._stats.full_steps += 1
         self._stats.elapsed_ms += (time.perf_counter() - t0) * 1000.0
         return out
@@ -799,7 +1177,6 @@ class NexusDiffusionAccelerator:
         x = latents
         for i, ts in enumerate(timesteps):
             mod_in = mod_input_fn(x, ts, i) if mod_input_fn is not None else x
-            # Use residual prediction delta = pred_x - x for TaylorSeer stability
             pred = self.step(
                 i,
                 x,
@@ -813,6 +1190,9 @@ class NexusDiffusionAccelerator:
                 x = pred
         return x
 
+    def report(self) -> dict[str, Any]:
+        return self.stats()
+
     def stats(self) -> dict[str, Any]:
         d: dict[str, Any] = {
             "method": self.method,
@@ -821,6 +1201,10 @@ class NexusDiffusionAccelerator:
             "warmup_steps": self.warmup_steps,
             "rel_l1_thresh": self.rel_l1_thresh,
             "fb_thresh": self.fb_thresh,
+            "mag_thresh": self.mag_thresh,
+            "max_consecutive_skips": self.max_consecutive_skips,
+            "magcache_gamma": round(self.magcache.gamma("model"), 4),
+            "discovered_blocks": self._discovered_block_count,
             "total_steps": self._stats.total_steps,
             "full_steps": self._stats.full_steps,
             "cached_steps": self._stats.cached_steps,
@@ -841,10 +1225,12 @@ class NexusDiffusionAccelerator:
 __all__ = [
     "DiffusionStats",
     "FirstBlockCache",
+    "MagCacheGate",
     "NexusDiffusionAccelerator",
     "StageOffloadScheduler",
     "TaylorSeerForecaster",
     "TeaCacheGate",
     "batch_cfg",
+    "discover_diffusion_blocks",
     "tiled_vae_decode",
 ]

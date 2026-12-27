@@ -1,25 +1,30 @@
-"""NEXUS v25.0 OMNI-CORE Command-Line Interface.
+"""NEXUS v28.0 OMNI-SINGULARITY Command-Line Interface.
 
 Subcommands:
   info                  Print runtime, ISA, and native library status.
   inspect <path>        Safely inspect a GGUF, Safetensors, ONNX, or PT checkpoint.
   bench                 Run synthetic native/KV/speculative micro-benchmarks.
-  plan                  Estimate multi-tier / mobile sparse residency layout.
+  plan                  Estimate multi-tier placement via OmniPlanner.
   pack                  Pack safetensors/random weights into a GGUF v3 file.
-  serve                 Launch HTTP/OpenAI-compatible server (via nexus.api).
-  worker                Launch cloud fabric worker node (via nexus.cloud).
+  serve [--model <p>]   Launch HTTP/OpenAI-compatible server (via nexus.api).
+  worker [args...]      Launch cloud fabric worker node (via nexus.cloud).
   cloud-demo            Run local multi-tier coordinator/fabric demo.
+  nexter-audit          Audit optional `nexus.nexter` control-plane & vault state.
 """
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
+from .core.planner import HardwareProfile, ModelProfile, OmniPlanner
+from .engine import NexusEngine
 from .gguf_loader import GGMLType, write_gguf_v3
 from .kv_turbo import NexusKvTurbo
 from .mobile_sparse import DeviceProfile, MobileSparseEngine
@@ -41,10 +46,12 @@ from .native_ffi import (
 from .spec_engine import NexusSpecEngine
 from .universal_adapter import inspect_model_file
 
+__CLI_VERSION__ = "28.0.0"
+
 
 def _cmd_info() -> None:
     payload = {
-        "version": "25.0.0",
+        "version": __CLI_VERSION__,
         "native_available": native_available,
         "core_lib_path": core_lib_path(),
         "cloud_available": cloud_available,
@@ -81,7 +88,6 @@ def _cmd_bench(args: argparse.Namespace) -> None:
     q8_ms = (time.perf_counter() - t0) * 1e3 / max(1, args.iters)
     ref = x @ w.T
 
-    # KV Turbo bench
     kv = NexusKvTurbo(num_kv_heads=2, head_dim=64, page_size=32, mode="fwht_q4")
     k_data = rng.standard_normal((2, 256, 64)).astype(np.float32)
     v_data = rng.standard_normal((2, 256, 64)).astype(np.float32)
@@ -89,7 +95,6 @@ def _cmd_bench(args: argparse.Namespace) -> None:
     q_vec = rng.standard_normal((2, 64)).astype(np.float32)
     _, kv_stats = kv.attend(q_vec, eps_mass=1e-3, use_cert_prune=True)
 
-    # Spec Engine KL == 0 bench on repetitive token sequence
     pattern = [10, 20, 30, 40, 50, 60, 70, 80]
 
     def _periodic_logits(prefix: list[int], draft: list[int]) -> np.ndarray:
@@ -107,6 +112,7 @@ def _cmd_bench(args: argparse.Namespace) -> None:
     print(
         json.dumps(
             {
+                "version": __CLI_VERSION__,
                 "isa": isa_name(),
                 "native_available": native_available,
                 "gemm_q4_0_ms": round(q4_ms, 3),
@@ -122,22 +128,28 @@ def _cmd_bench(args: argparse.Namespace) -> None:
 
 
 def _cmd_plan(args: argparse.Namespace) -> None:
-    params = int(float(args.params_b) * 1e9)
-    try:
-        from .cloud.omni_planner import OmniPlanner  # type: ignore[import-not-found]
-
-        planner = OmniPlanner()
-        if hasattr(planner, "plan"):
-            print(json.dumps(planner.plan(model_params=params, profile=args.profile), indent=2))
-            return
-    except Exception:
-        pass
-    layout = MobileSparseEngine.plan_mobile_layout(
-        model_params=params,
-        profile=args.profile,
+    prof = DeviceProfile.resolve(args.profile)
+    hw = HardwareProfile(
+        tier_id=prof.name,
+        vram_gib=float(prof.vram_gb),
+        ram_gib=float(prof.ram_gb),
+        ram_bw_gb_s=float(prof.ram_bw_gbs),
+        flash_bw_gb_s=float(prof.flash_bw_gbs),
+    )
+    model = ModelProfile(
+        total_params_b=float(args.params_b),
+        active_params_b=float(args.active_b) if args.active_b > 0 else None,
+        bpw=float(args.bpw),
+        is_moe=bool(args.moe),
+    )
+    planner = OmniPlanner(hardware=hw)
+    plan = planner.plan(model, hardware=hw, nodes=int(args.nodes), link=str(args.link))
+    plan["mobile_layout"] = MobileSparseEngine.plan_mobile_layout(
+        model_params=int(float(args.params_b) * 1e9),
+        profile=prof,
         activation_sparsity=float(args.sparsity),
     )
-    print(json.dumps(layout, indent=2))
+    print(json.dumps(plan, indent=2))
 
 
 def _cmd_pack(args: argparse.Namespace) -> None:
@@ -174,18 +186,41 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         import uvicorn  # type: ignore[import-not-found]
         from .api.server import create_app  # type: ignore[import-not-found]
 
-        app = create_app()
+        backend: Any = None
+        model_name = "nexus-universal"
+        if args.model:
+            backend = NexusEngine.from_path(
+                args.model,
+                precision=str(args.precision),
+                kv_mode=str(args.kv_mode),
+            )
+            model_name = backend.model_name
+        app = create_app(backend=backend, model_name=model_name)
         uvicorn.run(app, host=args.host, port=int(args.port))
     except Exception as exc:
         print(json.dumps({"ok": False, "error": f"API server unavailable: {exc}"}, indent=2))
         sys.exit(1)
 
 
-def _cmd_worker(args: argparse.Namespace) -> None:
+def _cmd_worker(extra_argv: list[str]) -> None:
     try:
         from .cloud.worker import main as worker_main  # type: ignore[import-not-found]
 
-        worker_main()
+        # Strip leading "worker" token if caller passed it verbatim.
+        stripped = list(extra_argv)
+        if stripped and stripped[0] == "worker":
+            stripped = stripped[1:]
+
+        sig = inspect.signature(worker_main)
+        if len(sig.parameters) >= 1:
+            worker_main(stripped)
+        else:
+            prev_argv = sys.argv
+            try:
+                sys.argv = [prev_argv[0], *stripped]
+                worker_main()
+            finally:
+                sys.argv = prev_argv
     except Exception as exc:
         print(json.dumps({"ok": False, "error": f"Cloud worker unavailable: {exc}"}, indent=2))
         sys.exit(1)
@@ -212,8 +247,53 @@ def _cmd_cloud_demo() -> None:
         )
 
 
+def _cmd_nexter_audit(args: argparse.Namespace) -> None:
+    symbols = (
+        "NexterControlPlane",
+        "NxarVault",
+        "EntropyGate",
+        "QualityBudget",
+        "NodeIdentity",
+        "CapabilityToken",
+        "MeshStateCRDT",
+        "NexterVector",
+        "NexterBlockDescriptor",
+        "NexusRuntime",
+    )
+    status: dict[str, Any] = {
+        "version": __CLI_VERSION__,
+        "native_available": native_available,
+        "isa": isa_name(),
+        "nexter_package_present": False,
+        "exports": {},
+    }
+    try:
+        from . import nexter as nexter_mod  # type: ignore[import-not-found]
+
+        status["nexter_package_present"] = True
+        for sym in symbols:
+            status["exports"][sym] = hasattr(nexter_mod, sym)
+        if hasattr(nexter_mod, "NexterControlPlane"):
+            cp = nexter_mod.NexterControlPlane()
+            if hasattr(cp, "audit"):
+                status["control_plane_audit"] = cp.audit()
+    except Exception as exc:
+        status["nexter_note"] = f"Optional nexus.nexter package unavailable: {exc}"
+        for sym in symbols:
+            status["exports"][sym] = False
+
+    if args.path:
+        status["model_audit"] = inspect_model_file(args.path)
+    print(json.dumps(status, indent=2))
+
+
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(prog="nexus", description="NEXUS v25.0 OMNI-CORE CLI")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "worker":
+        _cmd_worker(raw_argv[1:])
+        return
+
+    ap = argparse.ArgumentParser(prog="nexus", description=f"NEXUS v{__CLI_VERSION__} OMNI-SINGULARITY CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("info", help="Show native library, ISA, and device info")
@@ -226,8 +306,13 @@ def main(argv: list[str] | None = None) -> None:
     p_b.add_argument("--cols", type=int, default=256)
     p_b.add_argument("--iters", type=int, default=10)
 
-    p_pl = sub.add_parser("plan", help="Plan multi-tier / mobile sparse memory layout")
+    p_pl = sub.add_parser("plan", help="Plan multi-tier placement via OmniPlanner")
     p_pl.add_argument("--params-b", type=float, default=7.0)
+    p_pl.add_argument("--active-b", type=float, default=0.0)
+    p_pl.add_argument("--bpw", type=float, default=12.0)
+    p_pl.add_argument("--moe", action="store_true")
+    p_pl.add_argument("--nodes", type=int, default=1)
+    p_pl.add_argument("--link", default="10G_ETH")
     p_pl.add_argument("--profile", default="auto")
     p_pl.add_argument("--sparsity", type=float, default=0.80)
 
@@ -239,11 +324,17 @@ def main(argv: list[str] | None = None) -> None:
     p_sv = sub.add_parser("serve", help="Launch OpenAI-compatible HTTP server")
     p_sv.add_argument("--host", default="127.0.0.1")
     p_sv.add_argument("--port", type=int, default=8080)
+    p_sv.add_argument("--model", default="", help="Optional .gguf or .safetensors model path")
+    p_sv.add_argument("--precision", default="auto")
+    p_sv.add_argument("--kv-mode", default="fwht_q4")
 
     sub.add_parser("worker", help="Launch cloud fabric worker")
     sub.add_parser("cloud-demo", help="Run local multi-tier cloud demo")
 
-    args = ap.parse_args(argv)
+    p_na = sub.add_parser("nexter-audit", help="Audit NEXUS-NEXTER control plane & optional model")
+    p_na.add_argument("--path", default="", help="Optional model file path to inspect")
+
+    args = ap.parse_args(raw_argv)
     if args.cmd == "info":
         _cmd_info()
     elif args.cmd == "inspect":
@@ -257,9 +348,11 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "serve":
         _cmd_serve(args)
     elif args.cmd == "worker":
-        _cmd_worker(args)
+        _cmd_worker([])
     elif args.cmd == "cloud-demo":
         _cmd_cloud_demo()
+    elif args.cmd == "nexter-audit":
+        _cmd_nexter_audit(args)
 
 
 if __name__ == "__main__":

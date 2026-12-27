@@ -27,7 +27,8 @@ class SuffixAutomatonDrafter:
     """Exact online Suffix Automaton over integer token IDs (O(1) amortized extend)."""
 
     def __init__(self, max_tokens: int = 131072) -> None:
-        self.max_tokens = int(max_tokens)
+        self.max_tokens = max(0, int(max_tokens))
+        self.rollovers: int = 0
         self.reset()
 
     def reset(self) -> None:
@@ -35,8 +36,26 @@ class SuffixAutomatonDrafter:
         self.states: list[_SamState] = [_SamState(length=0, link=-1, endpos=-1)]
         self.last: int = 0
 
-    def extend_token(self, tok: int) -> None:
-        tok_i = int(tok)
+    def _rollover_if_needed(self) -> None:
+        """Compact SAM history cleanly while keeping active recent suffix matches intact."""
+        if self.max_tokens <= 0 or len(self.tokens) < self.max_tokens:
+            return
+        # Retain half the window (at least 16 tokens when capacity permits) so
+        # recent active suffix matches continue seamlessly across rollover.
+        keep = min(len(self.tokens) - 1, max(16, self.max_tokens // 2))
+        if keep <= 0:
+            self.reset()
+            self.rollovers += 1
+            return
+        tail = self.tokens[-keep:]
+        self.rollovers += 1
+        self.tokens = []
+        self.states = [_SamState(length=0, link=-1, endpos=-1)]
+        self.last = 0
+        for t in tail:
+            self._append_single(int(t))
+
+    def _append_single(self, tok_i: int) -> None:
         pos = len(self.tokens)
         self.tokens.append(tok_i)
         cur = len(self.states)
@@ -80,6 +99,10 @@ class SuffixAutomatonDrafter:
                 st_s.endpos = pos
             s = st_s.link
             steps += 1
+
+    def extend_token(self, tok: int) -> None:
+        self._rollover_if_needed()
+        self._append_single(int(tok))
 
     def extend_many(self, toks: list[int]) -> None:
         for t in toks:

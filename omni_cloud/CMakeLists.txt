@@ -19,6 +19,7 @@ set(NEXUS_CORE_SOURCES
 # Isolated SIMD translation units (CPUID checks live in baseline nexus_bf16_x12.cpp)
 set(NEXUS_AVX2_SOURCES
     src/kernels/nexus_bf16_x12_moe_avx2.cpp
+    src/kernels/nexus_quant_avx2.cpp
 )
 
 option(NEXUS_ENABLE_AVX512 "Build isolated /arch:AVX512 BF16-X12 kernel TU" ON)
@@ -34,7 +35,7 @@ if(MSVC)
     endif()
     add_compile_options(/O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /DWIN32_LEAN_AND_MEAN /DNOMINMAX)
 else()
-    set_source_files_properties(${NEXUS_AVX2_SOURCES} PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+    set_source_files_properties(${NEXUS_AVX2_SOURCES} PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     if(NEXUS_AVX512_SOURCES)
         set_source_files_properties(${NEXUS_AVX512_SOURCES} PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512bf16")
     endif()

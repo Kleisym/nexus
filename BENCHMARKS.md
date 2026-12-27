@@ -1,165 +1,169 @@
-# NEXUS v25.0 OMNI-CORE — Benchmarks
+# NEXUS v28.0 OMNI-SINGULARITY — Benchmarks
 
 > [!NOTE]
-> **Verified real-hardware measurements only.** Every numeric value below comes verbatim from [`bench/results/v25_universal.json`](bench/results/v25_universal.json), `native/build/nexus_tests.exe`, `omni_cloud/build/nexus-worker.exe --self-test`, and Android NDK `26.1.10909125` `llvm-readelf -h`. Zero fabricated or interpolated figures are included.
+> **Zero fabricated or interpolated numbers.**
+> - **v28.0** cells below come verbatim from [`bench/results/v28_omni_singularity.json`](bench/results/v28_omni_singularity.json).
+> - **v25.0** historical baseline cells come verbatim from [`bench/results/v25_universal.json`](bench/results/v25_universal.json).
 
 ## How to Reproduce
 
 ```bash
-python bench/bench_universal_v25.py
-# Output JSON: bench/results/v25_universal.json
-```
+# Full 9-suite v28.0 benchmark -> bench/results/v28_omni_singularity.json
+python bench/bench_universal_v28.py
 
-Quick smoke sweep (smaller iteration counts):
-
-```bash
-python bench/bench_universal_v25.py --quick --output bench/results/v25_universal_quick.json
+# Quick smoke sweep
+python bench/bench_universal_v28.py --quick --output bench/results/v28_omni_singularity_quick.json
 ```
 
 ### Hardware & Environment Record
 
-| Field | Value |
-|---|---|
-| `platform` | `Windows-10-10.0.26200-SP0` |
-| `cpu` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` (6 cores) |
-| `gpu` | `AMD Radeon RX 590` (`Ellesmere`, 36 CU, 1545 MHz, 8192 MiB VRAM, OpenCL 2.0) |
-| `ram_gb` | `15.93` |
-| `isa_name` | `x86_64-AVX2+FMA` |
-| `torch_version` | `2.13.0+cpu` |
-| `python_version` | `3.11.7` |
-| `native_available` | `true` (`native/build/nexus_core.dll`, MSVC 2022) |
-| `cloud_available` | `true` (`omni_cloud/build/nexus_cloud.dll`, MSVC 2022 + OpenCL 2.0) |
-| `timestamp_utc` | `2026-12-27T07:54:21.301435+00:00` |
+| Field | `v25.0` Baseline (`v25_universal.json`) | `v28.0` (`v28_omni_singularity.json`) |
+|---|---|---|
+| `platform` | `Windows-10-10.0.26200-SP0` | `Windows-10-10.0.26200-SP0` |
+| `cpu` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` |
+| `ram_gb` | `15.93` | `15.93` |
+| `isa_name` | `x86_64-AVX2+FMA` | `x86_64-AVX2+FMA` |
+| `native_available` | `true` | `true` |
+| `cloud_available` | `true` | `true` |
+| `torch_version` | `2.13.0+cpu` | `2.13.0+cpu` |
+| `python_version` | `3.11.7` | `3.11.7` |
+| `timestamp_utc` | `2026-12-27T07:54:21.301435+00:00` | `2026-12-27T16:47:37.641390+00:00` |
+
+### Additional Build & Self-Test Proofs
+
+- **`pytest -v bench/test_universal_suite.py`:** `18 passed in 9.19s` (`RC=0`).
+- **`nexus_tests.exe` (MSVC C++20 `AVX2+FMA+F16C`, 6 threads):** `ALL NEXUS NATIVE TESTS PASSED.` (`RC=0`). Highlights: `BF16` bijection `0/65536` flips, `ZEXP-SM` `0/65536` flips, `NXAR v2` `0/65536` flips (`3.95×` ratio, DoS rejected), `Hybrid sphere+AABB cert prune` kept `1/32` vs sphere-only `32/32`, `Flash-Paged Attn` `FP32 err=7.45e-08`, `FWHT-Q4 cos=0.99493`, `Q8/Q8 cos=0.99994`.
+- **`nexus-worker.exe --self-test` (CPU SHM+TCP + OpenCL 2.0 `Ellesmere`, 36 CU, 1545 MHz, 8192 MiB VRAM):** `Result: PASS` (`RC=0`), all 11 kernels `max_wg=256`, `private_mem_spill=0 B`, `opencl_quant_remove_accounting (vram_after=0)`, `opencl_q4_0_smallm_M8_2048x2048` (`host_med=0.3238 ms`, `dev_avg=0.152878 ms`, `15.4326 GB/s`, `cos=1`), `opencl_q8_0_smallm_M8_2048x2048` (`host_med=0.3446 ms`, `dev_avg=0.126711 ms`, `35.1701 GB/s`, `cos=1`).
+- **Android ARM64 NDK (`28.2.13676358`, API 28, `NEON+DotProd+FP16`):** `libnexus_core.so` (`355,864 B`) and `nexus_tests_arm64` (`161,224 B`), both verified `ELF64` LE `AArch64` (`e_type=3`, `e_machine=0x00B7`).
 
 ---
 
-## 1. Native Quantized & Lossless CPU Kernels (`4096×2048`, 6 threads)
+## Bench 1: Native CPU Kernels (`4096×2048`, `M=1` & `M=8`)
 
-Compares raw `FP32` and raw `BF16` baselines against bit-exact `BF16-X12` and native GGML quantized formats (`Q8_0`, `Q4_0`, `Q4_K`, `IQ4_XS`) for both single-token GEMV (`M=1`) and register-tiled batched GEMM (`M=8`).
+| Format | `v25.0` `M=1` (ms) | `v25.0` `M=1` vs `BF16` | `v25.0` `M=8` (ms) | `v25.0` `M=8` Reuse | `v28.0` `M=1` (ms) | `v28.0` `M=1` (GB/s) | `v28.0` `M=1` vs `BF16` | `v28.0` `M=8` (ms) | `v28.0` `M=8` Reuse | `v28.0` Cosine (`M=1` / `M=8`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `FP32` | `0.9706` | `0.67×` | `3.7736` | — | `1.3141` | `25.53` | `0.635×` | `16.6896` | — | `1.0` |
+| `BF16` | `0.6476` | `1.00×` | `1.0754` | — | `0.834` | `20.12` | `1.0×` | `2.2866` | — | `—` |
+| `BF16-X12` | `0.4208` | `1.539×` | `0.6549` | `5.14×` | `0.6217` | `20.27` | `1.341×` | `1.3256` | `3.752×` | `0.999999` / `—` |
+| `Q8_0` | `0.2213` | `2.926×` | `0.5692` | `3.11×` | `0.4954` | `17.99` | `1.683×` | `1.1912` | `3.327×` | `0.999971` / `0.999972` |
+| `Q4_0` | `0.1752` | `3.696×` | `0.5990` | `2.34×` | `0.0879` | `53.68` | `9.488×` | `1.0642` | `0.661×` | `0.995667` / `0.995649` |
+| `Q4_K` | `0.3232` | `2.004×` | `1.1353` | `2.277×` | `0.305` | `15.47` | `2.734×` | `1.2959` | `1.883×` | `0.996849` / `0.996977` |
+| `IQ4_XS` | `0.2446` | `2.648×` | `0.7639` | `2.562×` | `0.3589` | `12.42` | `2.324×` | `1.0347` | `2.775×` | `0.996183` / `0.99627` |
+| **`T-MAC Q2_0`** (`0.3125 B/w`) | `— (new in v28)` | `—` | `—` | `—` | `0.2074` | `12.64` | `4.021×` | `0.7641` | `2.171×` | `0.944872` / `0.946316` |
 
-| Format | Block Spec | `M=1` (ms) | `M=1` (GB/s eff.) | `M=1` vs `BF16` | `M=8` (ms) | `M=8` (GB/s eff.) | `M=8` vs `BF16` | `M=8` Reuse vs `8×M=1` | Cosine (`M=1` / `M=8`) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `FP32` | `4.000 B / w` | `0.9706` | `34.57` | `0.67×` | `3.7736` | `8.89` | `0.28×` | — | `ref` |
-| `BF16` (raw) | `2.000 B / w` | `0.6476` | `25.91` | `1.00×` | `1.0754` | `15.60` | `1.00×` | — | `ref` |
-| **`BF16-X12`** | `~12 bpw` (lossless) | `0.4208` | `29.90` | **`1.54×`** | `0.6549` | `19.21` | **`1.64×`** | **`5.14×`** | `0.999999` (`0` flips) |
-| **`Q8_0`** | `34 B / 32 w` | `0.2213` | `40.28` | **`2.93×`** | `0.5692` | `15.66` | **`1.89×`** | **`3.11×`** | `0.999971` / `0.999972` |
-| **`Q4_0`** | `18 B / 32 w` | `0.1752` | `26.93` | **`3.70×`** | `0.5990` | `7.88` | **`1.80×`** | **`2.34×`** | `0.995667` / `0.995649` |
-| **`Q4_K`** | `144 B / 256 w` | `0.3232` | `14.60` | **`2.00×`** | `1.1353` | `4.16` | `0.95×` | `2.28×` | `0.996877` / `0.996997` |
-| **`IQ4_XS`** | `136 B / 256 w` | `0.2446` | `18.22` | **`2.65×`** | `0.7639` | `5.83` | **`1.41×`** | `2.56×` | `0.996207` / `0.996206` |
-
-Verified by `nexus_tests.exe` (`NATIVE_TEST_RC=0`):
-- Exhaustive 65,536-pattern BF16 bijection + NXBF CRC32 round-trip (`X4`/`X6`/`X8`/`X12`): **`0/65,536` bit flips**.
-- Non-multiple-of-32 exact BF16 GEMM parity (`R=131, C=211, M=5`): `max_diff < 1e-5`.
-- Certified `NEXUS-HEAD` (`V=8192, M=4, K=16`): `100%` exact top-16 (`X4: 55.11%`, `X8: 99.49%`, `X12: 98.90%` pruned).
-- `NEXUS-ATTN-CERT` (`32` pages, `eps_mass=1e-3`): kept **`2/32` pages (`93.75%` pruned)**, `skip_mass = 4.08e-8 ≤ 1e-3`.
+*(Historical `v25.0` `M=1` effective GB/s: `FP32` `34.57`, `BF16` `25.91`, `BF16-X12` `29.9`, `Q8_0` `40.28`, `Q4_0` `26.93`, `Q4_K` `14.6`, `IQ4_XS` `18.22`; `M=8` cosine: `Q8_0` `0.999972`, `Q4_0` `0.995649`, `Q4_K` `0.996997`, `IQ4_XS` `0.996206`. Note: `v28.0` `Q4_0 M=8` `0.661×` reuse ratio reflects the fast `0.0879 ms` `M=1` median on `[4096,2048]` vs `1.0642 ms` at `M=8`.)*
 
 ---
 
-## 2. OpenCL 2.0 GPU (`nexus_cloud.dll`, `2048×2048`) & `OMNI-SPLIT`
+## Bench 2: OpenCL 2.0 GPU (`nexus_cloud.dll`, SoA Coalesced `Q4_0`/`Q8_0` & `OMNI-SPLIT`)
 
-Live measurements on **AMD Ellesmere (36 CU, 1545 MHz, 8192 MiB VRAM, `6553 MiB` budget)**; all Wave64/barrier-portable OpenCL kernels report **`private_mem_spill = 0 B`**.
+Historical `v25.0` (`2048×2048`, `Ellesmere`, 36 CU, 1545 MHz, 8192 MiB VRAM):
+- `BF16-X12`: `M=1` `0.4451 ms` (`14.13 GB/s`), `M=8` `0.5561 ms` (`11.31 GB/s`, `6.403×` reuse), `cos=0.999999`
+- `Q4_0`: `M=1` `0.343 ms` (`6.88 GB/s`), `M=8` `1.7291 ms` (`1.36 GB/s`, `1.587×` reuse), `cos_m8=0.99568`
+- `Q8_0`: `M=1` `0.4591 ms` (`9.71 GB/s`), `M=8` `2.0637 ms` (`2.16 GB/s`, `1.78×` reuse), `cos_m8=0.999986`
+- `OMNI-SPLIT` (`gpu://opencl:0?split=60,cpu://avx2:6`): `M=1` `0.5923 ms`, `M=8` `0.8521 ms`
 
-| Kernel / Mode | `M=1` (ms) | `M=1` (GB/s eff.) | `M=8` (ms) | `M=8` (GB/s eff.) | `M=8` Reuse | Cosine (`M=1` / `M=8`) | Notes |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `BF16-X12` GPU | `0.4451` | `14.13` | `0.5561` | `11.31` | **`6.40×`** | `0.999999` / `0.999999` | Vectorized `uint` Wave64 kernel |
-| `Q4_0` GPU | **`0.3430`** | `6.88` | `1.7291` | `1.36` | `1.59×` | `0.995393` / `0.995680` | **`1.30×` faster than `BF16-X12` at `M=1`** |
-| `Q8_0` GPU | `0.4591` | `9.71` | `2.0637` | `2.16` | `1.78×` | `0.999985` / `0.999986` | `0.97×` vs `BF16-X12` at `M=1` |
-| `OMNI-SPLIT` (`gpu:60,cpu:6`) | `0.5923` | `10.62` | `0.8521` | `7.38` | — | exact | Host-PCIe split overhead visible at small `2048×2048` |
+| Shape | Kernel / Mode | `v28.0` `M=1` (ms / GB/s) | `v28.0` `M=8` (ms / GB/s) | `v28.0` `M=32` (ms / GB/s) | `v28.0` `M=8` Reuse | `v28.0` Cosine (`M=1/M=8/M=32`) |
+|---|---|---:|---:|---:|---:|---:|
+| `2048×2048` | `BF16-X12` | `0.4999` (`12.59`) | `0.6047` (`10.4`) | `1.2387` (`5.08`) | `6.614×` | `0.999999 / 0.999999 / 0.999999` |
+| `2048×2048` | `SoA Q4_0` | `0.278` (`8.49`, `1.798×`) | `0.3653` (`6.46`, `1.655×`) | `0.7629` (`3.09`, `1.624×`) | `6.088×` | `0.995393 / 0.99568 / 0.995664` |
+| `2048×2048` | `SoA Q8_0` | `0.2891` (`15.41`, `1.729×`) | `0.3791` (`11.76`, `1.595×`) | `0.8881` (`5.02`, `1.395×`) | `6.101×` | `0.999985 / 0.999986 / 0.999986` |
+| `2048×2048` | `OMNI-SPLIT` | `0.658` (`9.56`) | `0.7785` (`8.08`) | `1.0281` (`6.12`) | `—` | `—` |
+| `4096×4096` | `BF16-X12` | `0.7308` (`34.44`) | `0.9111` (`27.62`) | `2.4546` (`10.25`) | `6.417×` | `0.999999 / 0.999999 / 0.999999` |
+| `4096×4096` | `SoA Q4_0` | `0.3357` (`28.11`, `2.177×`) | `0.6429` (`14.68`, `1.417×`) | `1.8807` (`5.02`, `1.305×`) | `4.177×` | `0.995475 / 0.995589 / 0.995611` |
+| `4096×4096` | `SoA Q8_0` | `0.4237` (`42.07`, `1.725×`) | `0.6445` (`27.66`, `1.414×`) | `1.9997` (`8.91`, `1.227×`) | `5.259×` | `0.999985 / 0.999986 / 0.999986` |
+| `4096×4096` | `OMNI-SPLIT` | `1.2678` (`19.85`) | `2.0348` (`12.37`) | `2.6184` (`9.61`) | `—` | `—` |
 
-`nexus-worker.exe --self-test` (`Result: PASS`, exit `0`):
-- `opencl_q4_0_gemv_M1`: `max_abs_err = 9.54e-7`, `opencl_q4_0_gemm_M8`: `max_abs_err = 9.54e-7`
-- `opencl_q8_0_gemv_M1`: `max_abs_err = 2.86e-6`, `opencl_q8_0_gemm_M8`: `max_abs_err = 2.86e-6`
-- `opencl_quant_remove_accounting`: `vram_after = 0`
-
-> *Honest note:* v1 OpenCL `Q4_0`/`Q8_0` `M=8` kernels use byte-safe portable loads and explicit `barrier(CLK_LOCAL_MEM_FENCE)`; vectorizing `Q4_0`/`Q8_0` `M=8` with `uint4`/subgroup loads is a straightforward target for `v25.1`.
-
----
-
-## 3. Dynamic Activation-Sparse FFN (`MobileSparseEngine`, `hidden=1024, inter=4096, M=4, tau=0.08`)
-
-Measures dense (`tau = 0.0`) versus activation-sparse (`tau = 0.08`) SwiGLU FFN execution with contiguous `w_down_cols[inter, hidden]`.
-
-| Precision | Dense (ms) | Sparse (ms) | Active / Total Neurons | Real Sparsity (%) | Speedup | Cosine vs Dense |
-|---|---:|---:|---:|---:|---:|---:|
-| `FP32` | `2.7645` | `2.3692` | `3,821 / 16,384` | **`76.68%`** | `1.17×` | `0.946224` |
-| **`Q4_0`** | `1.4431` | `0.9825` | `3,744 / 16,384` | **`77.15%`** | **`1.47×`** | `0.944336` |
+*(Versus `v25.0` at `2048×2048 M=8`: `SoA Q4_0` improved `1.7291 → 0.3653 ms` (**`4.73×` faster**), `SoA Q8_0` improved `2.0637 → 0.3791 ms` (**`5.44×` faster**).)*
 
 ---
 
-## 4. Zero-Draft-Model `KL == 0` Speculative Engine (`NexusSpecEngine`)
+## Bench 3: Gate-First Early-Exit Dynamic Sparse FFN (`1024×4096`, `sparse_ffn_*_v2`)
 
-Evaluates `SAM + Lookahead + OnlineEagle + SpecTree` versus autoregressive `M=1` decoding on synthetic structured/code-like and mixed token streams (`max_draft=8`, `temperature=0.0`).
-
-| Stream Type | `M=1` (ms) | Speculative (ms) | `tokens_per_verify` | Acceptance (%) | Speedup | Exact Match (`KL == 0`) |
-|---|---:|---:|---:|---:|---:|---:|
-| **Structured / Code** | `157.83` | `35.62` | **`4.923`** | `100.0%` | **`4.43×`** | **`1.0000`** |
-| **Mixed Natural + Pattern** | `146.53` | `37.48` | **`4.571`** | `91.07%` | **`3.91×`** | **`1.0000`** |
-
----
-
-## 5. Video/Image Diffusion Transformer (12-Layer DiT, `d=512`, `tokens=256`, 20 Steps)
-
-Measures full 20-step denoising baseline against `TaylorSeer` (order 2) + `TeaCache` + `First-Block Cache`.
-
-| Mode | Wall-Clock (ms) | Speedup | Latent Cosine vs Full |
-|---|---:|---:|---:|
-| Full 20-Step Baseline | `237.37` | `1.00×` | `1.000000` |
-| **`TaylorSeer` + `TeaCache` + `FirstBlockCache`** | **`107.94`** | **`2.20×`** | **`1.000000`** |
+| Batch / Precision | `v25.0` Dense (ms) | `v25.0` Sparse (ms) | `v25.0` Speedup | `v25.0` Sparsity (%) | `v28.0` Dense (ms) | `v28.0` Sparse (ms) | `v28.0` Speedup | `v28.0` Sparsity (%) | `v28.0` Cosine |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `M=1` `FP32` (`tau=0.08`) | `—` | `—` | `—` | `—` | `2.4126` | `2.3463` | `1.028×` | `77.29%` (`930/4096`) | `0.946894` |
+| `M=1` `Q4_0` (`tau=0.08`) | `—` | `—` | `—` | `—` | `0.7524` | `0.5918` | `1.271×` | `77.76%` (`911/4096`) | `0.948432` |
+| `M=4` `FP32` (`tau=0.08`) | `2.7645` | `2.3692` | `1.167×` | `76.68%` | `3.2463` | `2.6516` | `1.224×` | `74.46%` (`4185/16384`) | `0.960187` |
+| `M=4` `Q4_0` (`tau=0.08`) | `1.4431` | `0.9825` | `1.469×` | `77.15%` | `1.6172` | `0.966` | `1.674×` | `75.11%` (`4078/16384`) | `0.95782` |
 
 ---
 
-## 6. Vision / VLM & Video Understanding (4-Layer ViT w/ `MultiheadAttention` + FFN)
+## Bench 4: Zero-Draft `KL == 0` Speculative Tree Engine (`NexusSpecEngine`)
 
-| Method | Input Tokens | Output Tokens | Token Reduction (%) | Baseline (ms) | Accelerated (ms) | Speedup |
-|---|---:|---:|---:|---:|---:|---:|
-| **`VisionZip`** | `576` | `120` | **`79.17%`** | `49.229` | `12.055` | **`4.08×`** |
-| **`Bipartite ToMe`** | `576` | `384` | `33.33%` | `49.229` | `30.551` | **`1.61×`** |
-| **`FastV`** | `196` | `99` | **`49.49%`** | `17.212` | `6.764` | **`2.55×`** |
-| **`Temporal Video Dedup` (16 frames)** | `3,136` | `728` | **`76.79%`** | `190.898` | `42.605` | **`4.48×`** |
+| Stream | `v25.0` Speedup | `v25.0` `tok/verify` | `v25.0` Accept % | `v28.0` `M=1` (ms) | `v28.0` Spec (ms) | `v28.0` Speedup | `v28.0` `tok/verify` | `v28.0` Accept % | `v28.0` Exact Match |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Structured / Code** | `4.431×` | `4.923` | `100.0%` | `161.41` | `25.06` | `6.442×` | `7.111` | `87.5%` | `1.0` |
+| **Mixed Stream** | `3.91×` | `4.571` | `91.07%` | `160.45` | `39.68` | `4.044×` | `4.923` | `75.36%` | `1.0` |
+
+*(Historical `v25.0` exact match rate: `1.0` on both streams.)*
 
 ---
 
-## 7. Long-Context KV Cache (`NexusKvTurbo`, `32,768` Tokens, `head_dim=128`, `page_size=64`)
+## Bench 5: Video/Image Diffusion 12L DiT (`d=512`, `tokens=256`, 20 Steps)
 
-| Representation / Attention | Memory (MB) | Compression vs `FP16` | Latency (ms) | Pages Pruned (%) | Speedup | Max Abs Error | Cosine vs Exact |
+| Mode | `v25.0` Baseline (ms) | `v25.0` Accel (ms) | `v25.0` Speedup | `v25.0` Cosine | `v28.0` Wall-Clock (ms) | `v28.0` Speedup | `v28.0` Latent Cosine |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `FP16` Exact Unpruned | `16.0` | `1.00×` | `2.0962` | `0.0%` | `1.00×` | `0.0` | `1.000000` |
-| **`FWHT-Q4`** | **`4.5`** | **`3.56×`** | — | — | — | `0.000371` | **`0.996436`** |
-| **`K8V4`** | **`6.5`** | **`2.46×`** | — | — | — | `0.000377` | **`0.996415`** |
-| Cert Prune — i.i.d. unit-scale worst case (`eps=1e-3`) | — | — | `11.2377` | `0.0%` (`512/512`) | `0.19×` | `0.0` | `1.000000` |
-| Cert Prune — high-contrast (`nexus_tests.exe`, `32` pages) | — | — | — | **`93.75%` (`2/32`)** | — | `skip_mass=4.08e-8` | exact bound |
-
-> *Honest note on `cert_prune`:* Bounding-sphere pruning strictly refuses to drop any page whose upper-bound softmax mass could exceed `eps_mass`. In synthetic low-norm (`||k|| ≈ 1–3`) distributions with `scale = 1/sqrt(128)`, spheres overlap and 0% of pages are safely prunable (`max_abs_err = 0.0`); on high-contrast keys (`nexus_tests.exe`), `93.75%` of pages are safely pruned with certified `skip_mass = 4.08e-8 ≤ 1e-3`.
+| Full 20-Step Baseline | `237.37` | — | `1.00×` | `1.0` | `747.98` | `1.00×` | `1.0` |
+| `TaylorSeer` (Newton-diff) + `MagCache` + `TeaCache` | — | `107.94` *(Taylor+Tea+FBC)* | `2.199×` | `1.0` | `247.89` | `3.017×` | `1.0` |
 
 ---
 
-## 8. Cross-Platform Android ARM64 Build Verification
+## Bench 6: Vision / VLM 4L ViT w/ MHA & 16-Frame Video
 
-Built via `android/build_android_arm64.ps1` using Android NDK `26.1.10909125` (`aarch64-linux-android28-clang++ -std=c++20 -O3 -march=armv8.2-a+dotprod+fp16 -fPIC`):
+| Method | `v25.0` Token Cut % | `v25.0` Speedup | `v28.0` Tokens (`in -> out`) | `v28.0` Baseline (ms) | `v28.0` Accel (ms) | `v28.0` Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `VisionZip` | `79.17%` | `4.084×` | `576 -> 120` (`79.17%`) | `78.775` | `23.6` | `3.338×` |
+| `Bipartite ToMe` | `33.33%` | `1.611×` | `576 -> 384` (`33.33%`) | `78.775` | `56.399` | `1.397×` |
+| `FastV` | `49.49%` | `2.545×` | `196 -> 99` (`49.49%`) | `31.686` | `24.479` | `1.294×` |
+| `Temporal Video Dedup` (16 frames) | `76.79%` | `4.481×` | `3136 -> 728` (`76.79%`) | `370.886` | `88.601` | `4.186×` |
 
-| Artifact | Size (B) | ELF Class / Type / Machine (`llvm-readelf -h`) |
-|---|---:|---|
-| `libnexus_core.so` | `199,432` | `ELF64` / `DYN (Shared object file)` / **`AArch64`** |
-| `nexus_tests_arm64` | `123,008` | `ELF64` / `DYN (Shared object file)` / **`AArch64`** |
+---
+
+## Bench 7: Native C++20 SIMD 32K Long-Context KV Attention (`seq_len=32768`, `head_dim=128`, `page_size=64`)
+
+Historical `v25.0` memory compression: `FP16` `16.0 MB` (`2.0962 ms` unpruned exact), `FWHT-Q4` `4.5 MB` (`3.556×`, `cos=0.996436`), `K8V4` `6.5 MB` (`2.462×`, `cos=0.996415`), worst-case i.i.d. cert prune `0.0%` pruned (`max_abs_err=0.0`).
+
+| Regime | Kernel | `v28.0` Latency (ms) | `v28.0` Speedup vs NumPy `FP32` | `v28.0` Pages Pruned (%) | `v28.0` Max Abs Err | `v28.0` Cosine | `v28.0` Pruning Bound (`2*eps*V_max`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `iid_uniform_worst_case` (`\|\|q\|\|=1.0`) | NumPy `FP32` exact | `3.2492` | `1.00×` | `0.0%` (`512/512`) | `0.0` | `1.0` | `—` |
+| `iid_uniform_worst_case` (`\|\|q\|\|=1.0`) | C++ Flash-Paged `FP32` | `1.9198` | `1.692×` | `0.0%` (`512/512`) | `0.0` | `1.0` | `0.002618` |
+| `iid_uniform_worst_case` (`\|\|q\|\|=1.0`) | C++ Flash-Paged `FWHT-Q4` | `0.8992` | `3.613×` | `0.0%` (`512/512`) | `0.000369` | `0.996446` | `0.002618` |
+| `realistic_transformer_scale` (`\|\|q\|\|=11.314`) | NumPy `FP32` exact | `2.7997` | `1.00×` | `0.0%` (`512/512`) | `0.0` | `1.0` | `—` |
+| `realistic_transformer_scale` (`\|\|q\|\|=11.314`) | C++ Flash-Paged `FP32` | `0.0636` | `44.02×` | `99.61%` (`2/512` kept) | `3e-06` | `1.0` | `0.002728` |
+| `realistic_transformer_scale` (`\|\|q\|\|=11.314`) | C++ Flash-Paged `FWHT-Q4` | `0.0622` | `45.011×` | `99.61%` (`2/512` kept) | `0.011178` | `0.989012` | `0.002728` *(pruning bound; Q4 quant adds error at `\|\|q\|\|=11.314`)* |
+
+---
+
+## Bench 8: Nexter C++20 Hyper-Storage & Zero-Loss Kernels
+
+| Benchmark | Metric | `v28.0` Measured |
+|---|---|---|
+| `NXAR v2` (`rANS lo\|hi` + `ZEXP-SM`, `1,048,576` Gaussian BF16, `2.0 MB → 1.315 MB`) | Effective bpw / Encode / Decode / Flips | `10.521 bpw`, `328.3 MB/s` enc, `644.39 MB/s` dec, `0` bit flips |
+| `os.urandom` `RAW_BYPASS` (`2,097,152 B`) | Expansion / Mode | `0 B` expansion, `raw_bypass` |
+| `EntropyProbe` (`2,097,152 B`) | Throughput | `9528.34 MB/s` |
+| `LSDRadixSorter` (`1,000,000` `u64` vs `np.sort`) | Radix / `np.sort` / Speedup | `23.039 ms` / `19.428 ms` (`0.843×`) |
+| `BitmapRankSelect` (`1,000,000` queries) | Total / QPS | `35.302 ms` (`28.327 M queries/s`) |
+
+---
+
+## Bench 9: Nexter Zero-Trust 3-Node Local Cloud Cube (`Ed25519` `NXC2`)
+
+| Operation | Metric | `v28.0` Measured |
+|---|---|---|
+| `Ed25519` Mutual `OP_AUTH_HANDSHAKE` Cube Startup | Startup / Ping RTT | `36.959 ms` / `2.743 ms` |
+| `OP_NXAR_PUT` / `OP_NXAR_GET` (`262,144 B`) | Round-trip latency | `7.789 ms` |
+| `OMNI-SPLIT` 3-Node Parity | Latency / Max Abs Err | `1.882 ms` / `0.004591` |
+| Live `kill_worker()` EOF Failover | Recovery / Cosine | `2.404 ms` / `0.999997` |
+| `MeshStateCRDT` Partition + Heal | Converged / Latency | `true` / `0.813 ms` |
 
 ---
 
 ## Theoretical Bounds & Reference Formulas
 
-- **Byte Size per Weight (exact wire layout):**
-  - `FP32`: `32 bpw` (`4.000 B/w`)
-  - `BF16` / `FP16`: `16 bpw` (`2.000 B/w`)
-  - `Q8_0`: `(34 × 8) / 32 = 8.500 bpw`
-  - `Q4_0`: `(18 × 8) / 32 = 4.500 bpw`
-  - `Q4_K`: `(144 × 8) / 256 = 4.500 bpw`
-  - `IQ4_XS`: `(136 × 8) / 256 = 4.250 bpw`
-- **Arithmetic Intensity (dense GEMM on `R × C` weight with batch `M`):**
-
-$$I(M, b_{\text{eff}}) \approx \frac{2M}{b_{\text{eff}} / 8}\ \text{FLOP/B}$$
-
-- **MoE Speculative Union Gate (`T^beta`):** Verifying `T` speculative tokens triggers roughly $T^\beta$ ($\beta \in [0.5, 0.8]$) times as many unique expert reads as `T = 1`; speculation pays off iff $T^\beta / \mathbb{E}[\text{emit}] < 1$.
-- **Certified Attention Pruning Error Bound:** With page centroid $k_{\text{mean},p}$, radius $r_p = \max_{i \in p}\|k_i - k_{\text{mean},p}\|_2$, and discard threshold $\varepsilon_{\text{mass}}$:
+- **Exact Wire Formats:** `FP32` (`32 bpw`), `BF16` (`16 bpw`), `Q8_0` (`8.50 bpw`), `Q4_0` (`4.50 bpw`), `Q4_K` (`4.50 bpw`), `IQ4_XS` (`4.25 bpw`), `T-MAC Q2_0` (`2.50 bpw`, `640 B / 32×64 tile`).
+- **Certified Attention Pruning Error Bound:** For page centroid $k_{\text{mean},p}$, bounding-sphere radius $r_p = \max_{i \in p}\|k_i - k_{\text{mean},p}\|_2$, and discard threshold $\varepsilon_{\text{mass}}$:
 
 $$\|\hat{o} - o_{\text{exact}}\|_\infty \le 2\,\varepsilon_{\text{mass}}\,V_{\max}$$
 
-- **Physical I/O Ceiling:** When active weights exceed RAM+VRAM capacity, steady-state cold token latency is bounded below by `bytes_missed_per_token / sustained_storage_BW` regardless of kernel FLOPs.
+- **MoE Speculative Union Gate (`T^beta`):** Speculation pays off iff $T^\beta / \mathbb{E}[\text{emit}] < 1$ when expert residency is below 50%.

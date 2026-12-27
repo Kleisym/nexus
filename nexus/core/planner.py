@@ -1,4 +1,4 @@
-"""NEXUS v25.0 Omni-Core — Universal Hardware- & Model-Agnostic OmniPlanner.
+"""NEXUS v28.0 OMNI-SINGULARITY — Universal Hardware- & Model-Agnostic OmniPlanner.
 
 Combines:
   - Convex LP tier optimizer (`solve_tier_lp`) using SciPy HiGHS when installed
@@ -146,6 +146,32 @@ class LPPlanResult:
         return asdict(self)
 
 
+def compress_breakeven_n(t_build_ms: float, t_base_ms: float, t_opt_ms: float) -> float:
+    """Return minimum reuse count N* for build/compression overhead to break even.
+
+    Solves `t_build_ms + N * t_opt_ms <= N * t_base_ms`:
+      - Returns `math.inf` if `t_opt_ms >= t_base_ms` (never breaks even).
+      - Returns `0.0` if `t_build_ms <= 0.0` and `t_opt_ms < t_base_ms`.
+    """
+    savings = float(t_base_ms) - float(t_opt_ms)
+    if savings <= 0.0:
+        return math.inf
+    build = float(t_build_ms)
+    if build <= 0.0:
+        return 0.0
+    return build / savings
+
+
+def amat_ns(hit_rates: Sequence[float], latencies_ns: Sequence[float]) -> float:
+    """Compute Average Memory Access Time (ns) across hierarchical tiers."""
+    if len(hit_rates) != len(latencies_ns) or len(hit_rates) == 0:
+        raise ValueError(
+            f"hit_rates and latencies_ns must be non-empty and equal length "
+            f"(got {len(hit_rates)} and {len(latencies_ns)})"
+        )
+    return float(sum(float(h) * float(lat) for h, lat in zip(hit_rates, latencies_ns)))
+
+
 def _solve_amat_value(
     vram_gib: float,
     ram_gib: float,
@@ -153,7 +179,7 @@ def _solve_amat_value(
     energy_budget_j: float,
     hw: HardwareProfile,
     prefetch_overlap: float,
-) -> tuple[float, float, float, float, float]:
+) -> tuple[float, float, float, float, float, str, float]:
     m = max(1e-9, float(model_gib))
     c_lat = [
         hw.vram_lat_ns if hw.vram_gib > 0 else hw.ram_lat_ns * 10.0,
@@ -161,6 +187,11 @@ def _solve_amat_value(
         hw.flash_lat_ns * (1.0 - min(1.0, max(0.0, prefetch_overlap))),
     ]
     c_eng = [hw.vram_energy_j_per_gb, hw.ram_energy_j_per_gb, hw.flash_energy_j_per_gb]
+    ub_v = min(1.0, max(0.0, vram_gib / m))
+    ub_r = min(1.0, max(0.0, ram_gib / m))
+    ub_f = 1.0
+    solver_tag = "analytic-fallback"
+
     if _HAS_SCIPY and linprog is not None:
         res = linprog(
             c=c_lat,
@@ -168,26 +199,59 @@ def _solve_amat_value(
             b_ub=[energy_budget_j],
             A_eq=[[1.0, 1.0, 1.0]],
             b_eq=[1.0],
-            bounds=[
-                (0.0, min(1.0, max(0.0, vram_gib / m))),
-                (0.0, min(1.0, max(0.0, ram_gib / m))),
-                (0.0, 1.0),
-            ],
+            bounds=[(0.0, ub_v), (0.0, ub_r), (0.0, ub_f)],
             method="highs",
         )
         if res.success:
             pv, pr, pf = (float(x) for x in res.x)
+            primal = float(res.fun)
             e_used = pv * c_eng[0] + pr * c_eng[1] + pf * c_eng[2]
-            return pv, pr, pf, float(res.fun), e_used
+            dual_gap = 0.0
+            try:
+                if (
+                    getattr(res, "eqlin", None) is not None
+                    and getattr(res, "ineqlin", None) is not None
+                    and res.eqlin.marginals is not None
+                    and res.ineqlin.marginals is not None
+                ):
+                    y_eq = float(res.eqlin.marginals[0])
+                    y_ub = float(res.ineqlin.marginals[0])
+                    dual_obj = y_eq * 1.0 + y_ub * float(energy_budget_j)
+                    if getattr(res, "lower", None) is not None and res.lower.marginals is not None:
+                        dual_obj += 0.0  # lower bounds are all 0.0
+                    if getattr(res, "upper", None) is not None and res.upper.marginals is not None:
+                        ubs = (ub_v, ub_r, ub_f)
+                        for m_i, ub_i in zip(res.upper.marginals, ubs):
+                            dual_obj += float(m_i) * ub_i
+                    dual_gap = abs(primal - dual_obj)
+            except Exception:
+                dual_gap = float("nan")
+            return pv, pr, pf, primal, e_used, "scipy-highs", dual_gap
+        solver_tag = "analytic-fallback-lp-failed"
 
-    # Exact analytic greedy fallback (lowest latency tier first within capacity)
-    pv = min(1.0, max(0.0, vram_gib / m)) if hw.vram_gib > 0 else 0.0
+    # Analytic greedy fallback (lowest latency tier first within capacity)
+    pv = ub_v if hw.vram_gib > 0 else 0.0
     rem = 1.0 - pv
-    pr = min(rem, max(0.0, ram_gib / m))
+    pr = min(rem, ub_r)
     pf = max(0.0, rem - pr)
     val = pv * c_lat[0] + pr * c_lat[1] + pf * c_lat[2]
     e_used = pv * c_eng[0] + pr * c_eng[1] + pf * c_eng[2]
-    return pv, pr, pf, val, e_used
+    # Compute honest lower-bound gap vs unconstrained energy-relaxed placement
+    lb_pv = ub_v
+    lb_rem = 1.0 - lb_pv
+    lb_pr = min(lb_rem, ub_r)
+    lb_pf = max(0.0, lb_rem - lb_pr)
+    lb_val = min(c_lat) * 0.0 + (
+        lb_pv * min(c_lat[0], c_lat[1], c_lat[2])
+        + lb_pr * min(c_lat[1], c_lat[2])
+        + lb_pf * c_lat[2]
+    )
+    if e_used > energy_budget_j + 1e-9:
+        solver_tag = f"{solver_tag}-energy-exceeded"
+        dual_gap = float("inf")
+    else:
+        dual_gap = max(0.0, abs(val - lb_val))
+    return pv, pr, pf, val, e_used, solver_tag, dual_gap
 
 
 def solve_tier_lp(
@@ -202,13 +266,13 @@ def solve_tier_lp(
 ) -> LPPlanResult:
     """Solve convex tier-placement LP and evaluate two-sided KKT VRAM shadow prices."""
     hw = hardware or HardwareProfile(vram_gib=vram_gib, ram_gib=ram_gib)
-    pv, pr, pf, val, e_used = _solve_amat_value(
+    pv, pr, pf, val, e_used, solver_name, dual_gap = _solve_amat_value(
         vram_gib, ram_gib, model_gib, energy_budget_j_per_gb, hw, prefetch_overlap
     )
-    _, _, _, v_left, _ = _solve_amat_value(
+    _, _, _, v_left, _, _, _ = _solve_amat_value(
         max(0.0, vram_gib - kkt_eps_gib), ram_gib, model_gib, energy_budget_j_per_gb, hw, prefetch_overlap
     )
-    _, _, _, v_right, _ = _solve_amat_value(
+    _, _, _, v_right, _, _, _ = _solve_amat_value(
         vram_gib + kkt_eps_gib, ram_gib, model_gib, energy_budget_j_per_gb, hw, prefetch_overlap
     )
     lam_l = (v_left - val) / max(1e-9, min(kkt_eps_gib, vram_gib)) if vram_gib > 0 else 0.0
@@ -220,11 +284,11 @@ def solve_tier_lp(
         p_flash=round(pf, 6),
         amat_ns=round(val, 4),
         energy_j_per_gb=round(e_used, 6),
-        dual_gap=0.0,
+        dual_gap=(round(dual_gap, 8) if math.isfinite(dual_gap) else dual_gap),
         kkt_lambda_vram_left=round(lam_l, 4),
         kkt_lambda_vram_right=round(lam_r, 4),
         is_degenerate_kink=bool(kink),
-        solver="scipy-highs" if _HAS_SCIPY else "analytic-fallback",
+        solver=solver_name,
     )
 
 
@@ -439,12 +503,17 @@ class ThrashGuardFSM:
     h_high_bpb: float = 7.75
     h_low_bpb: float = 7.20
     h_delta_low_bpb: float = 6.50
+    ram_high_util: float = 0.90
+    ram_low_util: float = 0.78
+    fault_high_rate: float = 10.0
+    fault_low_rate: float = 2.0
     suspect_after: int = 2
     trip_consecutive: int = 3
     cooldown_blocks: int = 4
 
     state: str = "NORMAL"
     high_streak: int = 0
+    pressure_streak: int = 0
     cooldown_left: int = 0
     probes_executed: int = 0
     probes_skipped: int = 0
@@ -455,12 +524,77 @@ class ThrashGuardFSM:
     def reset(self) -> None:
         self.state = "NORMAL"
         self.high_streak = 0
+        self.pressure_streak = 0
         self.cooldown_left = 0
         self.probes_executed = 0
         self.probes_skipped = 0
         self.tripped_count = 0
         self.recovered_count = 0
         self.trace.clear()
+
+    def observe_memory_pressure(
+        self,
+        ram_util: float,
+        fault_rate: float,
+        *,
+        record_trace: bool = False,
+    ) -> str:
+        """Apply hysteresis transition from live RAM utilization & page-fault rate.
+
+        Transitions: `NORMAL` -> `SUSPECT` -> `BYPASS_RAW` under sustained pressure,
+        with cooldown recovery back to `NORMAL` once both metrics drop below low thresholds.
+        Returns the active FSM state (`NORMAL` | `SUSPECT` | `BYPASS_RAW`).
+        """
+        ram_u = float(ram_util)
+        f_rate = float(fault_rate)
+        high = (ram_u >= self.ram_high_util) or (f_rate >= self.fault_high_rate)
+        calm = (ram_u <= self.ram_low_util) and (f_rate <= self.fault_low_rate)
+
+        if self.state == "BYPASS_RAW":
+            if high:
+                self.cooldown_left = self.cooldown_blocks
+                action = "PRESSURE_RENEW"
+            elif self.cooldown_left > 0:
+                self.cooldown_left -= 1
+                action = "PRESSURE_COOLDOWN"
+            elif calm:
+                self.state = "NORMAL"
+                self.pressure_streak = 0
+                self.recovered_count += 1
+                action = "PRESSURE_RECOVER"
+            else:
+                action = "PRESSURE_HOLD"
+        elif high:
+            self.pressure_streak += 1
+            if self.pressure_streak >= self.trip_consecutive:
+                self.state = "BYPASS_RAW"
+                self.cooldown_left = self.cooldown_blocks
+                self.tripped_count += 1
+                action = "PRESSURE_TRIP"
+            elif self.pressure_streak >= self.suspect_after:
+                self.state = "SUSPECT"
+                action = "PRESSURE_SUSPECT"
+            else:
+                action = "PRESSURE_WARN"
+        elif calm:
+            self.pressure_streak = 0
+            self.state = "NORMAL"
+            action = "PRESSURE_OK"
+        else:
+            self.pressure_streak = max(0, self.pressure_streak - 1)
+            action = "PRESSURE_HYSTERESIS"
+
+        if record_trace:
+            self.trace.append(
+                {
+                    "state": self.state,
+                    "action": action,
+                    "ram_util": round(ram_u, 4),
+                    "fault_rate": round(f_rate, 4),
+                    "cooldown_left": self.cooldown_left,
+                }
+            )
+        return self.state
 
     def decide(
         self,
@@ -644,6 +778,8 @@ __all__ = [
     "SigmaNxAdvice",
     "ThermalAdvice",
     "ThrashGuardFSM",
+    "amat_ns",
+    "compress_breakeven_n",
     "moe_spec_gate",
     "probe_byte_entropy",
     "sigma_nx_phase",

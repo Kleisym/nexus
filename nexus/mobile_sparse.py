@@ -21,12 +21,12 @@ from typing import Any, Optional
 import numpy as np
 
 from .native_ffi import (
-    NEXUS_QTYPE_Q4_0,
     QuantMatrix,
+    _dequant_q4_0_np,
     isa_name,
     native_available,
-    sparse_ffn_f32,
-    sparse_ffn_q4_0,
+    sparse_ffn_f32_v2,
+    sparse_ffn_q4_0_v2,
 )
 
 
@@ -173,11 +173,13 @@ class MobileSparseEngine:
         hot_fraction: float = 0.25,
         flash_dir: Optional[str | os.PathLike[str]] = None,
         enable_prefetcher: bool = True,
+        migrator: Any = None,
     ) -> None:
         self.profile = DeviceProfile.resolve(profile)
         self.ema_decay = float(ema_decay)
         self.hot_fraction = float(np.clip(hot_fraction, 0.01, 1.0))
         self.flash_dir = Path(flash_dir) if flash_dir is not None else None
+        self.migrator = migrator
         if self.flash_dir is not None:
             self.flash_dir.mkdir(parents=True, exist_ok=True)
 
@@ -187,6 +189,8 @@ class MobileSparseEngine:
         self.steps_observed: int = 0
         self.total_active_neurons: int = 0
         self.total_neuron_evals: int = 0
+        self.total_hot_hits: int = 0
+        self.total_cold_misses: int = 0
 
         # Cold Q4_0 cache + async background prefetcher thread
         self._cold_cache: dict[int, bytes] = {}
@@ -270,6 +274,20 @@ class MobileSparseEngine:
         self.cold_indices = np.sort(order[k:]).astype(np.int32)
         return self.hot_indices, self.cold_indices
 
+    def _notify_migrator(self, layer_name: str, hot_hits: int, cold_misses: int, active_idx: np.ndarray) -> None:
+        mig = self.migrator
+        if mig is None:
+            return
+        try:
+            if hasattr(mig, "record_access"):
+                mig.record_access(layer_name or "ffn", count=max(1, int(hot_hits + cold_misses)))
+            elif hasattr(mig, "observe"):
+                mig.observe(layer_name or "ffn", hot_hits=int(hot_hits), cold_misses=int(cold_misses))
+            elif hasattr(mig, "update_heat"):
+                mig.update_heat(layer_name or "ffn", active_idx)
+        except Exception:
+            pass
+
     def ffn_forward(
         self,
         x: np.ndarray,
@@ -280,11 +298,14 @@ class MobileSparseEngine:
         tau: float = 0.05,
         hidden: Optional[int] = None,
         inter: Optional[int] = None,
+        layer_name: str = "ffn",
+        track_activity: bool = True,
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Execute activation-sparse SwiGLU FFN via native C++ Q4_0/F32 kernels or NumPy fallback."""
+        """Execute Gate-First Early-Exit sparse SwiGLU FFN with real hit/miss tracking."""
         x_f32 = np.ascontiguousarray(x, dtype=np.float32)
         M = 1 if x_f32.ndim == 1 else int(np.prod(x_f32.shape[:-1]))
         is_q4 = isinstance(w_gate_q4_or_f32, (bytes, bytearray, memoryview, QuantMatrix))
+        acts: Optional[np.ndarray] = None
 
         if is_q4:
             if isinstance(w_gate_q4_or_f32, QuantMatrix):
@@ -301,36 +322,60 @@ class MobileSparseEngine:
                 row_bytes = (h_dim // 32) * 18
                 i_dim = int(inter or (len(g_bytes) // max(1, row_bytes)))
 
-            y, active = sparse_ffn_q4_0(g_bytes, u_bytes, d_bytes, h_dim, i_dim, x_f32, tau=tau)
-            backend = "native_q4_0" if native_available else "numpy_q4_0"
+            y, active = sparse_ffn_q4_0_v2(g_bytes, u_bytes, d_bytes, h_dim, i_dim, x_f32, tau=tau)
+            backend = "native_q4_0_v2" if native_available else "numpy_q4_0_v2"
+            if track_activity:
+                x2 = x_f32.reshape(M, h_dim)
+                wg_dec = _dequant_q4_0_np(g_bytes, i_dim, h_dim)
+                wu_dec = _dequant_q4_0_np(u_bytes, i_dim, h_dim)
+                g_pre = x2 @ wg_dec.T
+                silu_g = g_pre / (np.float32(1.0) + np.exp(-np.clip(g_pre, -60.0, 60.0)))
+                acts = silu_g * (x2 @ wu_dec.T)
+                self.update_activity(acts, tau=tau)
         else:
             wg = np.ascontiguousarray(w_gate_q4_or_f32, dtype=np.float32)
             wu = np.ascontiguousarray(w_up, dtype=np.float32)
             wd = np.ascontiguousarray(w_down_cols, dtype=np.float32)
             i_dim, h_dim = int(wg.shape[0]), int(wg.shape[1])
-            y, active = sparse_ffn_f32(wg, wu, wd, x_f32, tau=tau)
-            backend = "native_f32" if native_available else "numpy_f32"
-            # Update EMA activity histogram on float32 path cleanly
-            x2 = x_f32.reshape(M, h_dim)
-            g_pre = x2 @ wg.T
-            silu_g = g_pre / (np.float32(1.0) + np.exp(-np.clip(g_pre, -60.0, 60.0)))
-            acts = silu_g * (x2 @ wu.T)
-            self.update_activity(acts, tau=tau)
+            y, active = sparse_ffn_f32_v2(wg, wu, wd, x_f32, tau=tau)
+            backend = "native_f32_v2" if native_available else "numpy_f32_v2"
+            if track_activity:
+                x2 = x_f32.reshape(M, h_dim)
+                g_pre = x2 @ wg.T
+                silu_g = g_pre / (np.float32(1.0) + np.exp(-np.clip(g_pre, -60.0, 60.0)))
+                acts = silu_g * (x2 @ wu.T)
+                self.update_activity(acts, tau=tau)
 
         total_evals = M * i_dim
         self.total_active_neurons += int(active)
         self.total_neuron_evals += int(total_evals)
         sparsity_pct = 100.0 * (1.0 - float(active) / float(max(1, total_evals)))
 
-        hot_set = set(self.hot_indices.tolist()) if self.hot_indices.size else set()
-        est_hot_hits = int(round(active * (len(hot_set) / float(max(1, i_dim))))) if hot_set else 0
-        est_cold_misses = max(0, int(active) - est_hot_hits)
+        hot_hits = 0
+        cold_misses = 0
+        active_idx_flat = np.empty(0, dtype=np.int32)
+        if acts is not None:
+            is_hot = np.zeros(i_dim, dtype=bool)
+            if self.hot_indices.size:
+                valid_hot = self.hot_indices[(self.hot_indices >= 0) & (self.hot_indices < i_dim)]
+                is_hot[valid_hot] = True
+            active_mask = np.abs(acts) > float(tau)
+            hot_hits = int(np.sum(active_mask & is_hot[None, :]))
+            cold_misses = int(np.sum(active_mask & (~is_hot[None, :])))
+            active_idx_flat = np.flatnonzero(np.any(active_mask, axis=0)).astype(np.int32)
+            self.total_hot_hits += hot_hits
+            self.total_cold_misses += cold_misses
+            self._notify_migrator(layer_name, hot_hits, cold_misses, active_idx_flat)
+        elif self.migrator is not None:
+            self._notify_migrator(layer_name, 0, int(active), active_idx_flat)
+
         stats = {
             "active_neurons": int(active),
             "total_neurons": int(total_evals),
             "sparsity_pct": round(sparsity_pct, 2),
-            "hot_hits": est_hot_hits,
-            "cold_misses": est_cold_misses,
+            "hot_hits": hot_hits,
+            "cold_misses": cold_misses,
+            "hits_measured": acts is not None,
             "tau": float(tau),
             "backend": backend,
         }

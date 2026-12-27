@@ -46,6 +46,7 @@
 #include "cloud/nexus_opencl_gpu.hpp"
 #include "kernels/ggml_quant.hpp"
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
+#include "kernels/nexus_quant_avx2.hpp"
 #include "klt3/nexus_bf16_x12.hpp"
 
 #ifdef _WIN32
@@ -349,9 +350,30 @@ void run_cpu_quant_gemm(OmniCpuPool& pool,
                         uint32_t N,
                         uint32_t K) {
     const uint32_t nb = K / 32u;
+    const uint32_t nt = std::min<uint32_t>(pool.num_threads(), std::max<uint32_t>(1u, N / 8u));
+    if (nexus::kernels::cpu_supports_avx2_fma()) {
+        thread_local std::vector<nexus::kernels::QuantActQ8Block> tl_x_q8;
+        const size_t n_xblk = static_cast<size_t>(M) * nb;
+        if (tl_x_q8.size() < n_xblk) tl_x_q8.resize(n_xblk);
+        nexus::kernels::nexus_quantize_x_q8_0_avx2(x_f32, M, K, tl_x_q8.data());
+        const nexus::kernels::QuantActQ8Block* x_q8_ptr = tl_x_q8.data();
+        const uint8_t* w_ptr = qt.data.data();
+        const int32_t qtype = qt.qtype;
+        pool.parallel_for(nt, [&](uint32_t tid, uint32_t nthr) {
+            const uint32_t rb = (N * tid) / nthr;
+            const uint32_t re = (N * (tid + 1u)) / nthr;
+            if (rb >= re) return;
+            if (qtype == 2) {
+                nexus::kernels::nexus_q4_0_q8_0_gemm_rows_avx2(w_ptr, x_q8_ptr, y_f32, M, N, K, rb, re);
+            } else {
+                nexus::kernels::nexus_q8_0_q8_0_gemm_rows_avx2(w_ptr, x_q8_ptr, y_f32, M, N, K, rb, re);
+            }
+        });
+        return;
+    }
+
     const uint32_t blk_bytes = (qt.qtype == 2) ? 18u : 34u;
     const size_t row_stride = static_cast<size_t>(nb) * blk_bytes;
-    const uint32_t nt = std::min<uint32_t>(pool.num_threads(), std::max<uint32_t>(1u, N / 8u));
     pool.parallel_for(nt, [&](uint32_t tid, uint32_t nthr) {
         const uint32_t rb = (N * tid) / nthr;
         const uint32_t re = (N * (tid + 1u)) / nthr;
@@ -1575,6 +1597,14 @@ NEXUS_CLOUD_API int32_t nexus_gpu_linear_dev(void* handle, uint64_t tid, uint64_
     auto* h = static_cast<NexusCloudHandle*>(handle);
     if (!h || !h->gpu) return 0;
     return h->gpu->linear_dev(tid, d_x, d_y, M, N, K, d_bias, add_to_y != 0, &h->last_error) ? 1 : 0;
+}
+
+NEXUS_CLOUD_API int32_t nexus_gpu_linear_quant_dev(
+    void* handle, uint64_t tensor_id, uint64_t d_x_buf, uint64_t d_y_buf,
+    uint32_t M, uint32_t N, uint32_t K) {
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    if (!h || !h->gpu) return 0;
+    return h->gpu->linear_quant_dev(tensor_id, d_x_buf, d_y_buf, M, N, K, &h->last_error) ? 1 : 0;
 }
 
 NEXUS_CLOUD_API int32_t nexus_gpu_rmsnorm_dev(void* handle, uint64_t d_x, uint64_t d_w, uint64_t d_out,

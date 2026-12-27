@@ -1,14 +1,17 @@
-"""NEXUS v25.0 Omni-Core — Tiered Vault Hypervisor (RAM <-> Disk <-> Optional HTTP).
+"""NEXUS v28.0 OMNI-SINGULARITY — Tiered Vault Hypervisor (RAM <-> NXAR Disk <-> Optional HTTP).
 
-Manages arbitrary exact `BF16-X12` and native GGML quantized (`Q4_0`, `Q8_0`,
-`Q4_K`, `IQ4_XS`) tensor shards inside a bounded RAM budget using W-TinyLFU
-admission/eviction, zlib-backed cold disk persistence (no mandatory external
-compressor dependency), CRC32 verification, and background lookahead prefetching.
+Manages exact `BF16-X12` and native GGML quantized (`Q4_0`, `Q8_0`, `Q4_K`,
+`IQ4_XS`) tensor shards plus lossless `NXAR` blobs inside a bounded RAM budget
+using W-TinyLFU admission/eviction, lazy/composed `nexus.nexter.NxarVault` +
+`EntropyGate` + `ThrashGuardFSM` (graceful raw/zlib fallback when `nxar_vault`
+is unavailable), CRC32 verification, and background lookahead prefetching.
 """
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
+import importlib
 import json
 import os
 import threading
@@ -21,11 +24,11 @@ from typing import Any, Callable
 
 import numpy as np
 
+from ..core.planner import ThrashGuardFSM as _PlannerThrashGuardFSM
 from ..native_ffi import (
     NEXUS_MODE_X12,
     NexusMatrix,
     QuantMatrix,
-    bf16_u16_to_f32,
 )
 from .protocol import (
     ENC_TO_QTYPE,
@@ -37,6 +40,24 @@ from .protocol import (
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 ShardHandle = NexusMatrix | QuantMatrix
+
+
+def _try_load_nexter_vault() -> tuple[Any, Any, Any, Any]:
+    """Lazily resolve (NxarVault, EntropyGate, ThrashGuardFSM, detect_host_nexter_unit)."""
+    nxar_cls = None
+    entropy_cls = None
+    fsm_cls = None
+    detect_fn = None
+    for mod_name in ("nexus.nexter", "nexus.nexter.nxar_vault", "nexus.nexter.entropy_gate", "nexus.nexter.spec"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        nxar_cls = nxar_cls or getattr(mod, "NxarVault", None)
+        entropy_cls = entropy_cls or getattr(mod, "EntropyGate", None)
+        fsm_cls = fsm_cls or getattr(mod, "ThrashGuardFSM", None)
+        detect_fn = detect_fn or getattr(mod, "detect_host_nexter_unit", None)
+    return nxar_cls, entropy_cls, fsm_cls or _PlannerThrashGuardFSM, detect_fn
 
 
 @dataclass(slots=True)
@@ -53,10 +74,12 @@ class VaultShardMeta:
     stored_bytes: int
     crc32: int = 0
     compute_row_res_l2: bool = False
+    codec: str = "zlib"
+    descriptor_b64: str = ""
 
 
 class NexusVaultHypervisor:
-    """Tiered local/remote tensor hypervisor supporting lossless BF16-X12 & GGML quants."""
+    """Tiered local/remote tensor & NXAR hypervisor with EntropyGate + ThrashGuardFSM."""
 
     def __init__(
         self,
@@ -78,8 +101,38 @@ class NexusVaultHypervisor:
         self.remote_vault_base_url = remote_vault_base_url.rstrip("/")
         self.on_evict = on_evict
 
+        nxar_cls, entropy_cls, fsm_cls, detect_fn = _try_load_nexter_vault()
+        self._nxar_vault_cls = nxar_cls
+        self._detect_nexter_unit = detect_fn
+        self._thrash_guard: Any = fsm_cls()
+        self._entropy_gate: Any = None
+        if entropy_cls is not None:
+            try:
+                self._entropy_gate = entropy_cls(thrash_guard=self._thrash_guard)
+            except Exception:
+                try:
+                    self._entropy_gate = entropy_cls()
+                except Exception:
+                    self._entropy_gate = None
+
+        self._nxar_vault: Any = None
+        self._nxar_backend_name = "fallback_raw_zlib"
+        if nxar_cls is not None:
+            try:
+                nxar_dir = os.path.join(vault_dir, "nxar")
+                os.makedirs(nxar_dir, exist_ok=True)
+                self._nxar_vault = nxar_cls(nxar_dir, entropy_gate=self._entropy_gate)
+                self._nxar_backend_name = "nxar_vault"
+            except Exception:
+                try:
+                    self._nxar_vault = nxar_cls(os.path.join(vault_dir, "nxar"))
+                    self._nxar_backend_name = "nxar_vault"
+                except Exception:
+                    self._nxar_vault = None
+
         self._lock = threading.RLock()
         self._index: dict[str, VaultShardMeta] = {}
+        self._nxar_blobs: dict[str, tuple[bytes, bytes]] = {}
         self._hot: OrderedDict[str, tuple[ShardHandle, int]] = OrderedDict()
         self._freq: dict[str, int] = {}
         self._hot_bytes: int = 0
@@ -97,6 +150,8 @@ class NexusVaultHypervisor:
         self.disk_read_bytes: int = 0
         self.disk_read_ms: float = 0.0
         self.disk_decode_ms: float = 0.0
+        self.entropy_bypass_count: int = 0
+        self.tier_migrations: int = 0
 
         self._load_index()
 
@@ -105,6 +160,8 @@ class NexusVaultHypervisor:
             with open(self.index_path, "r", encoding="utf-8") as fp:
                 raw = json.load(fp)
             for k, v in raw.items():
+                v.setdefault("codec", "zlib")
+                v.setdefault("descriptor_b64", "")
                 self._index[k] = VaultShardMeta(**v)
 
     def save_index(self) -> None:
@@ -123,6 +180,8 @@ class NexusVaultHypervisor:
                     "stored_bytes": m.stored_bytes,
                     "crc32": m.crc32,
                     "compute_row_res_l2": m.compute_row_res_l2,
+                    "codec": m.codec,
+                    "descriptor_b64": m.descriptor_b64,
                 }
                 for k, m in self._index.items()
             }
@@ -130,6 +189,85 @@ class NexusVaultHypervisor:
             with open(tmp, "w", encoding="utf-8") as fp:
                 json.dump(out, fp, indent=2)
             os.replace(tmp, self.index_path)
+
+    def _should_compress_cold(self, raw_bytes: bytes) -> bool:
+        """Gate cold compression via EntropyGate + ThrashGuardFSM."""
+        try:
+            if self._entropy_gate is not None:
+                for meth in ("should_compress", "decide", "allow"):
+                    fn = getattr(self._entropy_gate, meth, None)
+                    if callable(fn):
+                        res = fn(raw_bytes)
+                        if isinstance(res, tuple):
+                            res = res[0]
+                        if isinstance(res, str):
+                            return res.upper().startswith("COMPRESS")
+                        return bool(res)
+            action, _ = self._thrash_guard.decide(raw_bytes)
+            return str(action).upper().startswith("COMPRESS")
+        except Exception:
+            return True
+
+    def _encode_cold_bytes(self, key: str, raw_bytes: bytes) -> tuple[bytes, str, bytes]:
+        """Encode cold payload using NxarVault when available, else EntropyGate raw/zlib fallback."""
+        if not self._should_compress_cold(raw_bytes):
+            self.entropy_bypass_count += 1
+            return raw_bytes, "raw", b""
+
+        if self._nxar_vault is not None:
+            for meth_pair in (("compress_blob", "decompress_blob"), ("encode", "decode"), ("compress", "decompress")):
+                enc_fn = getattr(self._nxar_vault, meth_pair[0], None)
+                if callable(enc_fn):
+                    try:
+                        out = enc_fn(raw_bytes)
+                        if isinstance(out, tuple) and len(out) == 2:
+                            blob, desc = bytes(out[0]), bytes(out[1])
+                        else:
+                            blob, desc = bytes(out), b""
+                        if len(blob) < len(raw_bytes):
+                            return blob, "nxar", desc
+                        self.entropy_bypass_count += 1
+                        return raw_bytes, "raw", b""
+                    except Exception:
+                        break
+            # Some NxarVault implementations expose key-addressed put(key, data)
+            put_fn = getattr(self._nxar_vault, "put", None)
+            if callable(put_fn):
+                try:
+                    desc_obj = put_fn(key, raw_bytes)
+                    if isinstance(desc_obj, bytes):
+                        return desc_obj, "nxar_ref", desc_obj
+                    if hasattr(desc_obj, "to_bytes") and callable(desc_obj.to_bytes):
+                        db = bytes(desc_obj.to_bytes())
+                        return db, "nxar_ref", db
+                except Exception:
+                    pass
+
+        blob = zlib.compress(raw_bytes, level=1)
+        if len(blob) >= len(raw_bytes):
+            self.entropy_bypass_count += 1
+            return raw_bytes, "raw", b""
+        return blob, "zlib", b""
+
+    def _decode_cold_bytes(self, key: str, blob: bytes, codec: str) -> bytes:
+        if codec == "raw":
+            return blob
+        if codec == "nxar_ref" and self._nxar_vault is not None:
+            get_fn = getattr(self._nxar_vault, "get", None)
+            if callable(get_fn):
+                return bytes(get_fn(key))
+        if codec == "nxar" and self._nxar_vault is not None:
+            for meth in ("decompress_blob", "decode", "decompress"):
+                dec_fn = getattr(self._nxar_vault, meth, None)
+                if callable(dec_fn):
+                    return bytes(dec_fn(blob))
+        if codec == "zlib":
+            return zlib.decompress(blob)
+        # Auto-fallback for legacy entries
+        try:
+            return zlib.decompress(blob)
+        except zlib.error:
+            return blob
 
     def put_bf16_shard(
         self,
@@ -140,33 +278,61 @@ class NexusVaultHypervisor:
         compute_row_res_l2: bool = False,
         pin_hot: bool = False,
     ) -> VaultShardMeta:
-        """Persist lossless BF16 shard compressed in Tier-2 disk vault and optionally Tier-1 RAM."""
+        """Persist lossless BF16 shard via NxarVault + EntropyGate (or raw/zlib fallback)."""
         arr = np.ascontiguousarray(w_bf16_u16, dtype=np.uint16)
         rows, cols = int(arr.shape[0]), int(arr.shape[1])
         use_mode = int(mode if mode is not None else self.default_mode)
         raw_bytes = arr.tobytes()
-        blob = zlib.compress(raw_bytes, level=1)
-        crc = zlib.crc32(blob) & 0xFFFFFFFF
 
-        with self._lock:
-            offset = os.path.getsize(self.data_path) if os.path.exists(self.data_path) else 0
-            with open(self.data_path, "ab") as fp:
-                fp.write(blob)
-            meta = VaultShardMeta(
-                key=key,
-                rows=rows,
-                cols=cols,
-                orig_cols=cols,
-                mode=use_mode,
-                encoding=TENSOR_ENC_BF16,
-                offset=offset,
-                length=len(blob),
-                raw_bytes=len(raw_bytes),
-                stored_bytes=len(blob),
-                crc32=crc,
-                compute_row_res_l2=compute_row_res_l2,
-            )
-            self._index[key] = meta
+        if self._nxar_vault is not None and callable(getattr(self._nxar_vault, "put_tensor", None)):
+            desc = self._nxar_vault.put_tensor(key, arr)
+            desc_bytes = desc.pack() if hasattr(desc, "pack") else b""
+            stored_len = int(getattr(desc, "physical_size_bytes", len(raw_bytes)))
+            crc = int(getattr(desc, "crc32", 0))
+            if stored_len >= len(raw_bytes):
+                self.entropy_bypass_count += 1
+            with self._lock:
+                meta = VaultShardMeta(
+                    key=key,
+                    rows=rows,
+                    cols=cols,
+                    orig_cols=cols,
+                    mode=use_mode,
+                    encoding=TENSOR_ENC_BF16,
+                    offset=0,
+                    length=stored_len,
+                    raw_bytes=len(raw_bytes),
+                    stored_bytes=stored_len,
+                    crc32=crc,
+                    compute_row_res_l2=compute_row_res_l2,
+                    codec="nxar_vault",
+                    descriptor_b64=base64.b64encode(desc_bytes).decode("ascii") if desc_bytes else "",
+                )
+                self._index[key] = meta
+        else:
+            blob, codec, desc_b = self._encode_cold_bytes(key, raw_bytes)
+            crc = zlib.crc32(blob) & 0xFFFFFFFF
+            with self._lock:
+                offset = os.path.getsize(self.data_path) if os.path.exists(self.data_path) else 0
+                with open(self.data_path, "ab") as fp:
+                    fp.write(blob)
+                meta = VaultShardMeta(
+                    key=key,
+                    rows=rows,
+                    cols=cols,
+                    orig_cols=cols,
+                    mode=use_mode,
+                    encoding=TENSOR_ENC_BF16,
+                    offset=offset,
+                    length=len(blob),
+                    raw_bytes=len(raw_bytes),
+                    stored_bytes=len(blob),
+                    crc32=crc,
+                    compute_row_res_l2=compute_row_res_l2,
+                    codec=codec,
+                    descriptor_b64=base64.b64encode(desc_b).decode("ascii") if desc_b else "",
+                )
+                self._index[key] = meta
 
         if pin_hot:
             mat = NexusMatrix.from_bf16_u16(arr, mode=use_mode, compute_row_res_l2=compute_row_res_l2)
@@ -201,12 +367,68 @@ class NexusVaultHypervisor:
                 raw_bytes=qmat.rows * qmat.orig_cols * 2,
                 stored_bytes=len(raw_bytes),
                 crc32=crc,
+                codec="raw",
             )
             self._index[key] = meta
 
         if pin_hot:
             self._insert_hot(key, qmat)
         return meta
+
+    def put_nxar_blob(self, key: str, blob: bytes, descriptor: bytes = b"") -> dict[str, Any]:
+        """Store a lossless NXAR blob + 48B descriptor in NxarVault / local cold block cache."""
+        blob_b = bytes(blob)
+        desc_b = bytes(descriptor)
+        crc = zlib.crc32(blob_b) & 0xFFFFFFFF
+        with self._lock:
+            if self._nxar_vault is not None and hasattr(self._nxar_vault, "put_blob"):
+                try:
+                    self._nxar_vault.put_blob(key, blob_b, desc_b)
+                except Exception:
+                    pass
+            offset = os.path.getsize(self.data_path) if os.path.exists(self.data_path) else 0
+            with open(self.data_path, "ab") as fp:
+                fp.write(blob_b)
+            self._nxar_blobs[key] = (desc_b, blob_b)
+            self._index[key] = VaultShardMeta(
+                key=key,
+                rows=1,
+                cols=len(blob_b),
+                orig_cols=len(blob_b),
+                mode=0,
+                encoding=TENSOR_ENC_BF16,
+                offset=offset,
+                length=len(blob_b),
+                raw_bytes=len(blob_b),
+                stored_bytes=len(blob_b),
+                crc32=crc,
+                codec="nxar_blob",
+                descriptor_b64=base64.b64encode(desc_b).decode("ascii") if desc_b else "",
+            )
+        return {"key": key, "blob_bytes": len(blob_b), "descriptor_bytes": len(desc_b), "crc32": crc}
+
+    def get_nxar_blob(self, key: str) -> tuple[bytes, bytes] | None:
+        """Fetch `(descriptor_bytes, blob_bytes)` for a stored NXAR blob."""
+        with self._lock:
+            cached = self._nxar_blobs.get(key)
+            if cached is not None:
+                self.hits_ram += 1
+                return cached
+            meta = self._index.get(key)
+        if meta is None or meta.codec != "nxar_blob":
+            return None
+        if os.path.exists(self.data_path) and (meta.offset + meta.length) <= os.path.getsize(self.data_path):
+            with open(self.data_path, "rb") as fp:
+                fp.seek(meta.offset)
+                blob = fp.read(meta.length)
+            if meta.crc32 and ((zlib.crc32(blob) & 0xFFFFFFFF) != meta.crc32):
+                raise ValueError(f"NXAR blob CRC32 mismatch for {key!r}")
+            desc = base64.b64decode(meta.descriptor_b64.encode("ascii")) if meta.descriptor_b64 else b""
+            with self._lock:
+                self.hits_disk += 1
+                self.disk_read_bytes += len(blob)
+            return desc, blob
+        return None
 
     def put_nexus_matrix_hot(self, key: str, mat: NexusMatrix) -> None:
         self._insert_hot(key, mat)
@@ -216,7 +438,7 @@ class NexusVaultHypervisor:
 
     def has_shard(self, key: str) -> bool:
         with self._lock:
-            return (key in self._hot) or (key in self._index)
+            return (key in self._hot) or (key in self._index) or (key in self._nxar_blobs)
 
     def hot_keys(self) -> list[str]:
         with self._lock:
@@ -224,7 +446,46 @@ class NexusVaultHypervisor:
 
     def all_keys(self) -> list[str]:
         with self._lock:
-            return sorted(set(self._hot.keys()) | set(self._index.keys()))
+            return sorted(set(self._hot.keys()) | set(self._index.keys()) | set(self._nxar_blobs.keys()))
+
+    def migrate_tier(self, key: str, action: str) -> dict[str, Any]:
+        """Execute explicit tier migration hint: promote, demote, or evict."""
+        act = str(action).strip().lower()
+        if act == "promote":
+            if key in self._index and key not in self._hot:
+                self.acquire(key)
+                self.tier_migrations += 1
+                return {"key": key, "action": act, "tier": "hot_ram"}
+            return {"key": key, "action": act, "tier": "hot_ram" if key in self._hot else "missing"}
+        if act == "demote":
+            with self._lock:
+                entry = self._hot.pop(key, None)
+                if entry is not None:
+                    _, nb = entry
+                    self._hot_bytes -= nb
+                    self.evictions += 1
+                    self.tier_migrations += 1
+                    return {"key": key, "action": act, "tier": "cold_disk" if key in self._index else "dropped"}
+            return {"key": key, "action": act, "tier": "cold_disk" if key in self._index else "missing"}
+        if act == "evict":
+            with self._lock:
+                removed = False
+                entry = self._hot.pop(key, None)
+                if entry is not None:
+                    _, nb = entry
+                    self._hot_bytes -= nb
+                    self.evictions += 1
+                    removed = True
+                if key in self._nxar_blobs:
+                    self._nxar_blobs.pop(key, None)
+                    removed = True
+                if key in self._index:
+                    self._index.pop(key, None)
+                    removed = True
+                if removed:
+                    self.tier_migrations += 1
+            return {"key": key, "action": act, "removed": removed}
+        raise ValueError(f"Unsupported tier migration action: {action!r}")
 
     def _estimate_bytes(self, handle: ShardHandle) -> int:
         if isinstance(handle, QuantMatrix):
@@ -238,6 +499,9 @@ class NexusVaultHypervisor:
             if key in self._hot:
                 _, old_b = self._hot.pop(key)
                 self._hot_bytes -= old_b
+            # W-TinyLFU aging when frequency table grows large
+            if len(self._freq) > 16384:
+                self._freq = {k: v >> 1 for k, v in self._freq.items() if (v >> 1) > 0}
             while self._hot and (self._hot_bytes + nbytes > self.ram_budget_bytes):
                 cand_keys = list(self._hot.keys())[:4]
                 victim = min(cand_keys, key=lambda k: self._freq.get(k, 0))
@@ -263,6 +527,24 @@ class NexusVaultHypervisor:
             raise KeyError(f"Shard {key!r} not in vault index")
 
         t0 = time.perf_counter()
+        if meta.codec == "nxar_vault" and self._nxar_vault is not None and callable(getattr(self._nxar_vault, "stream_decode_bf16", None)):
+            u16 = np.ascontiguousarray(self._nxar_vault.stream_decode_bf16(key), dtype=np.uint16).reshape(
+                meta.rows, meta.cols
+            )
+            t_io = (time.perf_counter() - t0) * 1000.0
+            with self._lock:
+                self.hits_disk += 1
+                self.disk_read_bytes += meta.stored_bytes
+                self.disk_read_ms += t_io
+            td0 = time.perf_counter()
+            handle: ShardHandle = NexusMatrix.from_bf16_u16(
+                u16, mode=meta.mode, compute_row_res_l2=meta.compute_row_res_l2
+            )
+            with self._lock:
+                self.disk_decode_ms += (time.perf_counter() - td0) * 1000.0
+            self._insert_hot(key, handle)
+            return handle
+
         if os.path.exists(self.data_path) and (meta.offset + meta.length) <= os.path.getsize(self.data_path):
             with open(self.data_path, "rb") as fp:
                 fp.seek(meta.offset)
@@ -297,7 +579,7 @@ class NexusVaultHypervisor:
         elif meta.encoding == TENSOR_ENC_BF16_X12:
             handle = NexusMatrix.from_bytes(blob)
         else:
-            raw = zlib.decompress(blob)
+            raw = self._decode_cold_bytes(key, blob, meta.codec)
             u16 = np.frombuffer(raw, dtype=np.uint16).reshape(meta.rows, meta.cols)
             handle = NexusMatrix.from_bf16_u16(
                 u16, mode=meta.mode, compute_row_res_l2=meta.compute_row_res_l2
@@ -348,7 +630,38 @@ class NexusVaultHypervisor:
         with self._lock:
             total_raw = sum(m.raw_bytes for m in self._index.values())
             total_stored = sum(m.stored_bytes for m in self._index.values())
+            bytes_saved = max(0, total_raw - total_stored)
+            cold_bpw = round(16.0 * total_stored / max(1, total_raw), 3) if total_raw > 0 else 0.0
             total_req = self.hits_ram + self.hits_disk + self.hits_remote
+            ram_util = min(1.0, self._hot_bytes / max(1, self.ram_budget_bytes))
+            nexter_unit: dict[str, Any]
+            if self._detect_nexter_unit is not None:
+                try:
+                    nexter_unit = self._detect_nexter_unit(
+                        label="vault-host",
+                        disk_path=self.vault_dir,
+                        ram_budget_mb=self.ram_budget_bytes / (1024 * 1024),
+                        entropy_bpb_eff=max(0.1, cold_bpw / 2.0) if cold_bpw > 0 else 8.0,
+                    ).to_dict()
+                except Exception:
+                    nexter_unit = {}
+            else:
+                nexter_unit = {}
+            nexter_unit.update(
+                {
+                    "ram_hot_bytes": self._hot_bytes,
+                    "ram_budget_bytes": self.ram_budget_bytes,
+                    "ram_utilization": round(ram_util, 4),
+                    "cold_stored_bytes": total_stored,
+                    "cold_raw_bytes": total_raw,
+                    "cold_bpw": cold_bpw,
+                    "vault_bytes_saved": bytes_saved,
+                    "nxar_backend": self._nxar_backend_name,
+                    "thrash_guard_state": str(getattr(self._thrash_guard, "state", "NORMAL")),
+                    "entropy_bypass_count": self.entropy_bypass_count,
+                    "tier_migrations": self.tier_migrations,
+                }
+            )
             return {
                 "indexed_shards": len(self._index),
                 "hot_shards": len(self._hot),
@@ -356,6 +669,13 @@ class NexusVaultHypervisor:
                 "ram_budget_mb": round(self.ram_budget_bytes / (1024 * 1024), 2),
                 "vault_raw_mb": round(total_raw / (1024 * 1024), 2),
                 "vault_stored_mb": round(total_stored / (1024 * 1024), 2),
+                "vault_bytes_saved": bytes_saved,
+                "vault_cold_bpw": cold_bpw,
+                "entropy_bypass_count": self.entropy_bypass_count,
+                "tier_migrations": self.tier_migrations,
+                "nxar_backend": self._nxar_backend_name,
+                "thrash_guard_state": str(getattr(self._thrash_guard, "state", "NORMAL")),
+                "nexter_unit": nexter_unit,
                 "hits_ram": self.hits_ram,
                 "hits_disk": self.hits_disk,
                 "hits_remote": self.hits_remote,
@@ -375,6 +695,11 @@ class NexusVaultHypervisor:
                     handle.close()
             self._hot.clear()
             self._hot_bytes = 0
+            if self._nxar_vault is not None and callable(getattr(self._nxar_vault, "close", None)):
+                try:
+                    self._nxar_vault.close()
+                except Exception:
+                    pass
 
 
 def eval_swiglu_handles(

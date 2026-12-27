@@ -1,18 +1,23 @@
-"""NEXUS v25.0 Omni-Core — Local Cloud Cube Multi-Node Orchestrator & Dashboard.
+"""NEXUS v28.0 OMNI-SINGULARITY — Zero-Trust Local Cloud Cube & Control-Plane Dashboard.
 
 Brings up a self-contained multi-node NXC2 Local Cloud Cube pooling worker RAM,
-CPU threads, and disk vaults under a single coordinator with:
+CPU threads, NXAR cold vaults, and replicated CRDT state under zero-trust auth:
+  - Optional mutual Ed25519/HMAC authentication (`require_auth`, `identity`, `cluster_secret`)
+  - Replicated `MeshStateCRDT` across coordinator and all workers
+  - `NexterControlPlane` pooled resource & routing snapshot
   - R=2 replica placement & OMNI-SPLIT row sharding
   - OmniPlanner LP/KKT tier planning, Sigma_Nx phase diagram, and thermal guard
-  - Graceful chaos failover testing (`kill_worker`)
-  - Optional lightweight localhost HTTP JSON + HTML dashboard
+  - Deterministic EOF chaos failover testing (`kill_worker`)
+  - Lightweight localhost HTTP JSON + HTML dashboard
 """
 
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import os
+import secrets
 import tempfile
 import threading
 import time
@@ -29,11 +34,50 @@ from ..core.planner import (
     thermal_coupled_guard,
 )
 from .coordinator import NexusCloudCoordinator
-from .worker import NexusWorkerServer
+from .protocol import load_security_types
+from .worker import (
+    NexusWorkerServer,
+    _crdt_digest_safe,
+    _crdt_snapshot_safe,
+    _crdt_upsert_peer_safe,
+    _make_crdt,
+)
+
+
+class _FallbackNexterControlPlane:
+    """Lightweight control plane exposing pooled Nexter metrics and planner hooks."""
+
+    def __init__(self, coordinator: NexusCloudCoordinator, planner: OmniPlanner, crdt: Any) -> None:
+        self.coordinator = coordinator
+        self.planner = planner
+        self.crdt = crdt
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "pooled_unit": self.coordinator.pooled_nexter_unit(),
+            "crdt_digest": _crdt_digest_safe(self.crdt),
+            "crdt_key_count": len(_crdt_snapshot_safe(self.crdt)),
+            "failovers": len(self.coordinator.failover_events),
+        }
+
+
+def _make_control_plane(coordinator: NexusCloudCoordinator, planner: OmniPlanner, crdt: Any) -> Any:
+    for mod_name in ("nexus.nexter", "nexus.nexter.control_plane"):
+        try:
+            mod = importlib.import_module(mod_name)
+            cls = getattr(mod, "NexterControlPlane", None)
+            if cls is not None:
+                try:
+                    return cls(planner=planner)
+                except TypeError:
+                    return cls()
+        except Exception:
+            continue
+    return _FallbackNexterControlPlane(coordinator, planner, crdt)
 
 
 class NexusLocalCloudCube:
-    """Self-contained multi-node NXC2 Local Cloud Cube."""
+    """Self-contained zero-trust multi-node NXC2 Local Cloud Cube."""
 
     def __init__(
         self,
@@ -44,6 +88,9 @@ class NexusLocalCloudCube:
         ram_per_worker_mb: float = 256.0,
         threads_per_worker: int = 2,
         vault_root: str | None = None,
+        require_auth: bool = False,
+        identity: Any | None = None,
+        cluster_secret: str | None = None,
     ) -> None:
         self.num_workers = max(1, int(num_workers))
         self.host = host
@@ -53,9 +100,37 @@ class NexusLocalCloudCube:
         self.vault_root = vault_root or tempfile.mkdtemp(prefix="nexus_cube_")
         os.makedirs(self.vault_root, exist_ok=True)
 
+        self.require_auth = bool(require_auth)
+        node_id_cls, _, _ = load_security_types()
+        if self.require_auth and not cluster_secret:
+            self.cluster_secret: str | None = secrets.token_hex(32)
+        else:
+            self.cluster_secret = cluster_secret
+        if identity is not None:
+            self.identity = identity
+        elif self.cluster_secret:
+            import hashlib
+
+            try:
+                self.identity = node_id_cls(
+                    "cube-cluster", cluster_secret=hashlib.sha256(self.cluster_secret.encode("utf-8")).digest()
+                )
+            except TypeError:
+                self.identity = node_id_cls("cube-cluster")
+        else:
+            self.identity = node_id_cls("cube-cluster")
+
+        self.crdt: Any = _make_crdt("cube-coord")
         self.workers: list[NexusWorkerServer] = []
-        self.coordinator = NexusCloudCoordinator(node_id="cube-coord")
+        self.coordinator = NexusCloudCoordinator(
+            node_id="cube-coord",
+            identity=self.identity,
+            cluster_secret=self.cluster_secret,
+            require_auth=self.require_auth,
+            crdt=self.crdt,
+        )
         self.planner = OmniPlanner()
+        self.control_plane = _make_control_plane(self.coordinator, self.planner, self.crdt)
         self.started_at: float = 0.0
 
     async def start(self) -> dict[str, Any]:
@@ -70,20 +145,31 @@ class NexusLocalCloudCube:
                 ram_budget_mb=self.ram_per_worker_mb,
                 vault_dir=wdir,
                 threads=self.threads_per_worker,
+                require_auth=self.require_auth,
+                cluster_secret=self.cluster_secret,
             )
             await srv.start()
             self.workers.append(srv)
             await self.coordinator.add_peer(srv.node_id, self.host, srv.port)
         await self.coordinator.ping_all()
+        await self.coordinator.fetch_peer_telemetry()
+        await self.sync_crdt()
         return self.snapshot()
 
+    async def sync_crdt(self) -> dict[str, Any]:
+        return await self.coordinator.sync_crdt_all()
+
+    def pooled_nexter_unit(self) -> dict[str, Any]:
+        return self.coordinator.pooled_nexter_unit()
+
     async def kill_worker(self, node_id: str) -> bool:
-        """Stop one worker cleanly to simulate failover chaos."""
+        """Stop one worker and abort client sockets immediately for deterministic EOF failover."""
         for srv in self.workers:
             if srv.node_id == node_id:
                 await srv.stop()
                 if node_id in self.coordinator.peers:
                     self.coordinator.peers[node_id].alive = False
+                _crdt_upsert_peer_safe(self.crdt, node_id, {"node_id": node_id, "alive": False})
                 return True
         return False
 
@@ -102,28 +188,41 @@ class NexusLocalCloudCube:
 
         peers_out: list[dict[str, Any]] = []
         for nid, p in sorted(self.coordinator.peers.items()):
+            vt = p.last_caps.get("vault", p.last_telemetry.get("vault", {}))
             peers_out.append(
                 {
                     "node_id": nid,
                     "host": p.host,
                     "port": p.port,
                     "alive": p.alive,
+                    "authenticated": p.authenticated,
                     "rtt_ms": round(p.last_rtt_ms, 3),
                     "ops": p.last_caps.get("ops", 0),
                     "shards_count": p.last_caps.get("shards_count", 0),
                     "native_lib": bool(p.last_caps.get("native_lib", False)),
                     "isa": p.last_caps.get("isa", "unknown"),
+                    "vault_bytes_saved": vt.get("vault_bytes_saved", 0),
+                    "vault_cold_bpw": vt.get("vault_cold_bpw", 0.0),
+                    "entropy_bypass_count": vt.get("entropy_bypass_count", 0),
                 }
             )
 
+        cp_snap = self.control_plane.snapshot() if hasattr(self.control_plane, "snapshot") else {}
+
         return {
-            "cloud_name": "NEXUS v25.0 Omni-Core Local Cloud Cube",
+            "cloud_name": "NEXUS v28.0 OMNI-SINGULARITY Local Cloud Cube",
+            "version": "28.0.0",
             "protocol": "NXC2",
+            "require_auth": self.require_auth,
             "uptime_s": round(max(0.0, time.time() - self.started_at), 2) if self.started_at else 0.0,
             "alive_nodes": alive_count,
             "total_nodes": len(self.coordinator.peers),
             "pooled_ram_mb": round(pooled_ram_mb, 2),
             "pooled_threads": pooled_threads,
+            "crdt_digest": _crdt_digest_safe(self.crdt),
+            "crdt_entries": len(_crdt_snapshot_safe(self.crdt)),
+            "pooled_nexter_unit": self.pooled_nexter_unit(),
+            "nexter_control_plane": cp_snap,
             "wire_stats": self.coordinator.wire_stats(),
             "planner": {
                 "lp_32gib_model": lp.to_dict(),
@@ -150,19 +249,20 @@ _DASHBOARD_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>NEXUS v25.0 Omni-Core Local Cloud Cube</title>
+<title>NEXUS v28.0 OMNI-SINGULARITY Local Cloud Cube</title>
 <style>
-  :root { --bg:#080c14; --card:#101827; --border:#1f2d45; --acc:#38bdf8; --ok:#34d399; --txt:#e2e8f0; --mut:#94a3b8; }
+  :root { --bg:#080c14; --card:#101827; --border:#1f2d45; --acc:#38bdf8; --ok:#34d399; --warn:#fbbf24; --txt:#e2e8f0; --mut:#94a3b8; }
   * { box-sizing:border-box; }
   body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--txt); padding:24px; }
-  .wrap { max-width:1080px; margin:0 auto; }
+  .wrap { max-width:1160px; margin:0 auto; }
   h1 { margin:0 0 6px; font-size:24px; color:#fff; }
   .sub { color:var(--mut); font-size:13px; margin-bottom:20px; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; margin-bottom:18px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px; margin-bottom:18px; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; }
   .k { font-size:11px; color:var(--mut); text-transform:uppercase; letter-spacing:0.05em; }
   .v { font-size:20px; font-weight:700; margin-top:6px; color:var(--acc); }
   .ok { color:var(--ok); }
+  .warn { color:var(--warn); }
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); }
   th { color:var(--mut); font-size:11px; text-transform:uppercase; }
@@ -173,23 +273,25 @@ _DASHBOARD_HTML = """<!doctype html>
 </head>
 <body>
 <div class="wrap">
-  <h1>NEXUS v25.0 Omni-Core &middot; Local Cloud Cube</h1>
-  <div class="sub">NXC2 Multiplexed Binary Fabric &middot; BF16-X12 + GGML Quant Shards &middot; OMNI-SPLIT &amp; R=2 Failover</div>
+  <h1>NEXUS v28.0 OMNI-SINGULARITY &middot; Zero-Trust Cloud Cube</h1>
+  <div class="sub">NXC2 Signed Mesh &middot; CRDT Digest Gossip &middot; NXAR Vault &middot; Po2C Routing &middot; R=2 Failover</div>
   <div class="grid">
     <div class="card"><div class="k">Alive Nodes</div><div class="v ok" id="nodes">-</div></div>
+    <div class="card"><div class="k">Auth Mode</div><div class="v" id="auth">-</div></div>
     <div class="card"><div class="k">Pooled RAM</div><div class="v" id="ram">-</div></div>
-    <div class="card"><div class="k">Pooled Threads</div><div class="v" id="thr">-</div></div>
-    <div class="card"><div class="k">Wire Reduction</div><div class="v ok" id="wred">-</div></div>
+    <div class="card"><div class="k">Infer Wire Red.</div><div class="v ok" id="wred">-</div></div>
+    <div class="card"><div class="k">Upload / Infer KB</div><div class="v" id="wsplit">-</div></div>
+    <div class="card"><div class="k">CRDT Digest</div><div class="v warn" id="crdt" style="font-size:13px;word-break:break-all">-</div></div>
   </div>
   <div class="card" style="margin-bottom:16px">
-    <div class="k" style="margin-bottom:8px">Cluster Nodes</div>
+    <div class="k" style="margin-bottom:8px">Cluster Mesh Nodes</div>
     <table>
-      <thead><tr><th>Node ID</th><th>Endpoint</th><th>Status</th><th>RTT (ms)</th><th>Shards</th><th>ISA</th></tr></thead>
+      <thead><tr><th>Node ID</th><th>Endpoint</th><th>Status</th><th>Auth</th><th>RTT (ms)</th><th>Shards</th><th>Vault Saved (B)</th><th>Cold BPW</th><th>ISA</th></tr></thead>
       <tbody id="tbody"></tbody>
     </table>
   </div>
   <div class="card">
-    <div class="k" style="margin-bottom:8px">OmniPlanner Telemetry</div>
+    <div class="k" style="margin-bottom:8px">Nexter Control Plane &amp; OmniPlanner</div>
     <pre id="planner">loading...</pre>
   </div>
 </div>
@@ -199,18 +301,23 @@ async function refresh() {
     const r = await fetch('/api/status');
     const j = await r.json();
     document.getElementById('nodes').textContent = `${j.alive_nodes} / ${j.total_nodes}`;
+    document.getElementById('auth').textContent = j.require_auth ? 'ZERO-TRUST' : 'LOCAL';
     document.getElementById('ram').textContent = `${j.pooled_ram_mb.toFixed(0)} MiB`;
-    document.getElementById('thr').textContent = `${j.pooled_threads}`;
-    document.getElementById('wred').textContent = `${j.wire_stats.wire_reduction_x}x`;
+    document.getElementById('wred').textContent = `${j.wire_stats.infer_wire_reduction_x}x`;
+    document.getElementById('wsplit').textContent = `${j.wire_stats.upload_wire_kb} / ${j.wire_stats.infer_wire_kb}`;
+    document.getElementById('crdt').textContent = (j.crdt_digest || '').slice(0, 16);
     document.getElementById('tbody').innerHTML = j.peers.map(p => `<tr>
       <td>${p.node_id}</td>
       <td>${p.host}:${p.port}</td>
       <td><span class="pill ${p.alive ? '' : 'dead'}">${p.alive ? 'ONLINE' : 'OFFLINE'}</span></td>
+      <td>${p.authenticated ? 'SIGNED' : 'OPEN'}</td>
       <td>${p.rtt_ms}</td>
       <td>${p.shards_count}</td>
+      <td>${p.vault_bytes_saved}</td>
+      <td>${p.vault_cold_bpw}</td>
       <td>${p.isa}</td>
     </tr>`).join('');
-    document.getElementById('planner').textContent = JSON.stringify(j.planner, null, 2);
+    document.getElementById('planner').textContent = JSON.stringify({nexter: j.pooled_nexter_unit, planner: j.planner}, null, 2);
   } catch (e) {}
 }
 setInterval(refresh, 1500);
