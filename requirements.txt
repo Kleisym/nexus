@@ -11,6 +11,7 @@ numpy>=1.24
 # uvicorn>=0.27
 # httpx>=0.27
 # pydantic>=2.0
+# python-multipart>=0.0.9
 # [vision]
 # Pillow>=10.0
 # onnx>=1.15

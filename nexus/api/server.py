@@ -28,7 +28,7 @@ from collections import deque
 import re
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -1150,12 +1150,7 @@ def create_app(
         return res if isinstance(res, dict) else {"created": int(time.time()), "data": res}
 
     @app.post("/v1/audio/transcriptions")
-    async def audio_transcriptions(
-        request: Request,
-        file: UploadFile | None = File(default=None),
-        model: str | None = Form(default=None),
-        language: str | None = Form(default=None),
-    ) -> Any:
+    async def audio_transcriptions(request: Request) -> Any:
         counters["audio_requests"] += 1
         aud_be = app.state.audio_backend
         if aud_be is None:
@@ -1168,8 +1163,37 @@ def create_app(
                     }
                 },
             )
-        raw_audio = await file.read() if file is not None else await request.body()
-        filename = file.filename if file is not None else "audio.wav"
+        ct = (request.headers.get("content-type") or "").lower()
+        file_obj: Any = None
+        model: str | None = request.query_params.get("model")
+        language: str | None = request.query_params.get("language")
+        filename = request.query_params.get("filename") or "audio.wav"
+        if "multipart/form-data" in ct or "application/x-www-form-urlencoded" in ct:
+            try:
+                form = await request.form()
+            except (RuntimeError, ImportError, AssertionError):
+                return JSONResponse(
+                    status_code=501,
+                    content={
+                        "error": {
+                            "type": "missing_dependency",
+                            "message": "Multipart form upload requires python-multipart (`pip install python-multipart`).",
+                        }
+                    },
+                )
+            file_obj = form.get("file")
+            if form.get("model") is not None:
+                model = str(form.get("model"))
+            if form.get("language") is not None:
+                language = str(form.get("language"))
+        if file_obj is not None and hasattr(file_obj, "read"):
+            raw_audio = await file_obj.read()
+            if getattr(file_obj, "filename", None):
+                filename = str(file_obj.filename)
+        elif isinstance(file_obj, (bytes, bytearray)):
+            raw_audio = bytes(file_obj)
+        else:
+            raw_audio = await request.body()
         if hasattr(aud_be, "transcribe"):
             fn = aud_be.transcribe
             kw = {"filename": filename, "model": model, "language": language}

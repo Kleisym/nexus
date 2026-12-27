@@ -2763,6 +2763,7 @@ def test_30_nxar_v4_rank9_and_spec_exact() -> None:
 
 
 def test_31_resource_limiter_script() -> None:
+    import importlib.util
     import json
     import os
     import subprocess
@@ -2770,10 +2771,14 @@ def test_31_resource_limiter_script() -> None:
     from pathlib import Path
 
     from nexus import native_ffi as ffi
-    from scripts import resource_limiter as rl
 
     script_path = Path(__file__).resolve().parent.parent / "scripts" / "resource_limiter.py"
     assert script_path.is_file()
+    spec = importlib.util.spec_from_file_location("nexus_resource_limiter", script_path)
+    assert spec is not None and spec.loader is not None
+    rl = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = rl
+    spec.loader.exec_module(rl)
 
     # 1. All 5 presets resolve cleanly and build valid endpoint CSVs.
     host = rl.detect_host_resources()
