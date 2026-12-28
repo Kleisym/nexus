@@ -51,6 +51,12 @@ void print_usage() {
         << "Options:\n"
         << "  --bind <ip>          Bind IP for TCP listener (default: 0.0.0.0)\n"
         << "  --port <port>        TCP NXC2 port (default: 9100; 0 disables TCP)\n"
+        << "  --ephemeral          Bind OS-chosen ephemeral TCP port\n"
+        << "  --print-port         Print NEXUS_PORT=<port> line once ready\n"
+        << "  --node-id <id>       Node identity label (default: nx-cpp-worker)\n"
+        << "  --require-auth       Enforce mutual HMAC-SHA256 zero-trust auth\n"
+        << "  --cluster-secret <s> Shared cluster secret for auth handshake\n"
+        << "  --rpc-timeout-ms <n> Downstream pipeline hop timeout in ms (default: 5000)\n"
         << "  --shm <name>         Enable Win32 Shared-Memory zero-copy mailbox (<15us local IPC)\n"
         << "  --ram-mb <MiB>       Virtual Cloud RAM budget for BF16-X12 experts (default: 6144)\n"
         << "  --threads <N>        Compute worker threads (default: 0 = auto CPU cores)\n"
@@ -88,6 +94,7 @@ int main(int argc, char** argv) {
     int layer_start = 0;
     int layer_end = -1;
     bool run_self_test = false;
+    bool print_port = false;
 
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -96,6 +103,19 @@ int main(int argc, char** argv) {
             return 0;
         } else if (std::strcmp(a, "--self-test") == 0) {
             run_self_test = true;
+        } else if (std::strcmp(a, "--ephemeral") == 0) {
+            cfg.tcp_port = 0u;
+            cfg.tcp_ephemeral = true;
+        } else if (std::strcmp(a, "--print-port") == 0) {
+            print_port = true;
+        } else if (std::strcmp(a, "--require-auth") == 0) {
+            cfg.require_auth = true;
+        } else if (std::strcmp(a, "--cluster-secret") == 0 && i + 1 < argc) {
+            cfg.cluster_secret = argv[++i];
+        } else if (std::strcmp(a, "--node-id") == 0 && i + 1 < argc) {
+            cfg.node_id = argv[++i];
+        } else if (std::strcmp(a, "--rpc-timeout-ms") == 0 && i + 1 < argc) {
+            cfg.rpc_timeout_ms = static_cast<uint32_t>(std::max(100, std::atoi(argv[++i])));
         } else if (std::strcmp(a, "--bind") == 0 && i + 1 < argc) {
             cfg.bind_host = argv[++i];
         } else if (std::strcmp(a, "--port") == 0 && i + 1 < argc) {
@@ -144,6 +164,9 @@ int main(int argc, char** argv) {
     }
 
     const auto st0 = server.stats();
+    if (print_port) {
+        std::cout << "NEXUS_PORT=" << st0.bound_tcp_port << "\n" << std::flush;
+    }
     const char* simd_str = (st0.simd_level >= 2u) ? "AVX-512_BF16" : (st0.simd_level == 1u ? "AVX2+FMA" : "Scalar");
     std::cout << "[nexus-worker] NEXUS v25.0 OMNI-CLOUD Worker READY\n"
               << "  TCP:      " << (st0.bound_tcp_port > 0 ? (cfg.bind_host + ":" + std::to_string(st0.bound_tcp_port)) : "disabled") << "\n"

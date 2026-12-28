@@ -48,12 +48,27 @@
 #if defined(_MSC_VER)
   #define NEXUS_TARGET_PCLMUL
   #define NEXUS_TARGET_BMI2
+  #define NEXUS_TARGET_PCLMUL_AVX2
+  #define NEXUS_TARGET_BMI2_AVX2
+  #define NEXUS_TARGET_BMI2_PCLMUL_AVX2
 #elif defined(NEXUS_NX_X64)
   #define NEXUS_TARGET_PCLMUL __attribute__((target("pclmul,sse4.1")))
   #define NEXUS_TARGET_BMI2   __attribute__((target("bmi2,bmi")))
+  #if defined(NEXUS_NX_AVX2)
+    #define NEXUS_TARGET_PCLMUL_AVX2      __attribute__((target("pclmul,sse4.1,avx2")))
+    #define NEXUS_TARGET_BMI2_AVX2        __attribute__((target("bmi2,bmi,avx2")))
+    #define NEXUS_TARGET_BMI2_PCLMUL_AVX2 __attribute__((target("bmi2,bmi,pclmul,sse4.1,avx2")))
+  #else
+    #define NEXUS_TARGET_PCLMUL_AVX2      NEXUS_TARGET_PCLMUL
+    #define NEXUS_TARGET_BMI2_AVX2        NEXUS_TARGET_BMI2
+    #define NEXUS_TARGET_BMI2_PCLMUL_AVX2 __attribute__((target("bmi2,bmi,pclmul,sse4.1")))
+  #endif
 #else
   #define NEXUS_TARGET_PCLMUL
   #define NEXUS_TARGET_BMI2
+  #define NEXUS_TARGET_PCLMUL_AVX2
+  #define NEXUS_TARGET_BMI2_AVX2
+  #define NEXUS_TARGET_BMI2_PCLMUL_AVX2
 #endif
 
 #include <algorithm>
@@ -455,7 +470,42 @@ uint32_t crc32_ieee_parallel(const uint8_t* data, uint64_t len) {
 }
 
 #if defined(NEXUS_NX_X64) && defined(NEXUS_NX_AVX2)
-NEXUS_TARGET_PCLMUL
+NEXUS_TARGET_PCLMUL_AVX2
+inline void pclmul_fold4_128(
+    __m128i& x0, __m128i& x1, __m128i& x2, __m128i& x3,
+    __m128i d0, __m128i d1, __m128i d2, __m128i d3,
+    __m128i k1k2
+) noexcept {
+    const __m128i y0 = _mm_clmulepi64_si128(x0, k1k2, 0x11);
+    const __m128i y1 = _mm_clmulepi64_si128(x1, k1k2, 0x11);
+    const __m128i y2 = _mm_clmulepi64_si128(x2, k1k2, 0x11);
+    const __m128i y3 = _mm_clmulepi64_si128(x3, k1k2, 0x11);
+    x0 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x0, k1k2, 0x00), y0), d0);
+    x1 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x1, k1k2, 0x00), y1), d1);
+    x2 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x2, k1k2, 0x00), y2), d2);
+    x3 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x3, k1k2, 0x00), y3), d3);
+}
+
+NEXUS_TARGET_PCLMUL_AVX2
+inline uint32_t pclmul_finalize4_128(__m128i x0, __m128i x1, __m128i x2, __m128i x3) noexcept {
+    const __m128i k3k4   = _mm_set_epi64x(0x00000000ccaa009ell, 0x00000001751997d0ll);
+    const __m128i k5     = _mm_set_epi64x(0x0000000000000000ll, 0x0000000163cd6124ll);
+    const __m128i pmu    = _mm_set_epi64x(0x00000001f7011641ll, 0x00000001db710641ll);
+    const __m128i mask32 = _mm_set_epi64x(0ll, 0x00000000FFFFFFFFll);
+    __m128i t = _mm_xor_si128(_mm_clmulepi64_si128(x0, k3k4, 0x11), _mm_clmulepi64_si128(x0, k3k4, 0x00));
+    x1 = _mm_xor_si128(x1, t);
+    t = _mm_xor_si128(_mm_clmulepi64_si128(x1, k3k4, 0x11), _mm_clmulepi64_si128(x1, k3k4, 0x00));
+    x2 = _mm_xor_si128(x2, t);
+    t = _mm_xor_si128(_mm_clmulepi64_si128(x2, k3k4, 0x11), _mm_clmulepi64_si128(x2, k3k4, 0x00));
+    x0 = _mm_xor_si128(x3, t);
+    __m128i r = _mm_xor_si128(_mm_clmulepi64_si128(x0, k3k4, 0x10), _mm_srli_si128(x0, 8));
+    r = _mm_xor_si128(_mm_clmulepi64_si128(_mm_and_si128(r, mask32), k5, 0x00), _mm_srli_si128(r, 4));
+    __m128i q = _mm_and_si128(_mm_clmulepi64_si128(_mm_and_si128(r, mask32), pmu, 0x10), mask32);
+    __m128i p = _mm_clmulepi64_si128(q, pmu, 0x00);
+    return ~static_cast<uint32_t>(_mm_extract_epi32(_mm_xor_si128(r, p), 1));
+}
+
+NEXUS_TARGET_PCLMUL_AVX2
 uint32_t memcpy_crc32_pclmul_nt_chunk(
     uint32_t crc_init, uint8_t* dst, const uint8_t* src, uint64_t len
 ) noexcept {
@@ -497,23 +547,32 @@ uint32_t memcpy_crc32_pclmul_nt_chunk(
     x0 = _mm_xor_si128(x0, _mm_set_epi32(0, 0, 0, static_cast<int>(~crc)));
 
     i = 64u;
+    for (; i + 128u <= len; i += 128u) {
+        _mm_prefetch(reinterpret_cast<const char*>(src + i + 512u), _MM_HINT_NTA);
+        _mm_prefetch(reinterpret_cast<const char*>(src + i + 576u), _MM_HINT_NTA);
+        v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 0));
+        v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 32));
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 0), v0);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 32), v1);
+        pclmul_fold4_128(x0, x1, x2, x3,
+                         _mm256_castsi256_si128(v0), _mm256_extracti128_si256(v0, 1),
+                         _mm256_castsi256_si128(v1), _mm256_extracti128_si256(v1, 1), k1k2);
+        const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 64));
+        const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 96));
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 64), v2);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 96), v3);
+        pclmul_fold4_128(x0, x1, x2, x3,
+                         _mm256_castsi256_si128(v2), _mm256_extracti128_si256(v2, 1),
+                         _mm256_castsi256_si128(v3), _mm256_extracti128_si256(v3, 1), k1k2);
+    }
     for (; i + 64u <= len; i += 64u) {
         v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 0));
         v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 32));
         _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 0), v0);
         _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 32), v1);
-        const __m128i y0 = _mm_clmulepi64_si128(x0, k1k2, 0x11);
-        const __m128i y1 = _mm_clmulepi64_si128(x1, k1k2, 0x11);
-        const __m128i y2 = _mm_clmulepi64_si128(x2, k1k2, 0x11);
-        const __m128i y3 = _mm_clmulepi64_si128(x3, k1k2, 0x11);
-        x0 = _mm_clmulepi64_si128(x0, k1k2, 0x00);
-        x1 = _mm_clmulepi64_si128(x1, k1k2, 0x00);
-        x2 = _mm_clmulepi64_si128(x2, k1k2, 0x00);
-        x3 = _mm_clmulepi64_si128(x3, k1k2, 0x00);
-        x0 = _mm_xor_si128(_mm_xor_si128(x0, y0), _mm256_castsi256_si128(v0));
-        x1 = _mm_xor_si128(_mm_xor_si128(x1, y1), _mm256_extracti128_si256(v0, 1));
-        x2 = _mm_xor_si128(_mm_xor_si128(x2, y2), _mm256_castsi256_si128(v1));
-        x3 = _mm_xor_si128(_mm_xor_si128(x3, y3), _mm256_extracti128_si256(v1, 1));
+        pclmul_fold4_128(x0, x1, x2, x3,
+                         _mm256_castsi256_si128(v0), _mm256_extracti128_si256(v0, 1),
+                         _mm256_castsi256_si128(v1), _mm256_extracti128_si256(v1, 1), k1k2);
     }
 
     __m128i t = _mm_xor_si128(_mm_clmulepi64_si128(x0, k3k4, 0x11), _mm_clmulepi64_si128(x0, k3k4, 0x00));
@@ -720,10 +779,15 @@ inline void f32_to_bf16_u16_slice(const float* src, uint64_t n, uint16_t* dst) n
 // NXAR v7 Gather-Free 4-Stream Interleaved tANS-10b (L=1024, 4 KiB L1D LUT)
 // ============================================================================
 struct TansEncTableV7 {
+    struct SymEnc {
+        uint32_t d_nb;
+        int32_t  d_fs;
+    };
     uint16_t freq[256] = {};
     uint16_t state_table[kTansL] = {};
     uint32_t delta_nb_bits[256] = {};
     int32_t  delta_find_state[256] = {};
+    SymEnc   sym_enc[256] = {};
     uint8_t  is_const = 0u;
     uint8_t  const_sym = 0u;
 };
@@ -787,9 +851,11 @@ inline void tans_build_enc_v7(TansEncTableV7& tbl) noexcept {
             const uint32_t min_state_plus = f << max_bits_out;
             tbl.delta_nb_bits[s] = (max_bits_out << 16) - min_state_plus;
             tbl.delta_find_state[s] = static_cast<int32_t>(sym_start[s]) - static_cast<int32_t>(f);
+            tbl.sym_enc[s] = {tbl.delta_nb_bits[s], tbl.delta_find_state[s]};
         } else {
             tbl.delta_nb_bits[s] = 0u;
             tbl.delta_find_state[s] = 0;
+            tbl.sym_enc[s] = {0u, 0};
         }
         total += f;
     }
@@ -1088,6 +1154,9 @@ inline bool tans10_v8_encode_8lanes(
         return true;
     }
 
+    const TansEncTableV7::SymEnc* const sym_enc = tbl.sym_enc;
+    const uint16_t* const state_tbl = tbl.state_table;
+
     uint8_t* out_start[8];
     uint8_t* out_p[8];
     uint32_t st[8];
@@ -1100,47 +1169,132 @@ inline bool tans10_v8_encode_8lanes(
         st[l] = kTansL;
     }
 
-    auto flush_lane32 = [&](uint32_t l) noexcept -> bool {
-        while (cnt[l] >= 32u) {
-            if (static_cast<uint64_t>(out_p[l] - out_start[l]) + 4u > lane_cap) return false;
-            write_u32_le_raw(out_p[l], static_cast<uint32_t>(acc[l] & 0xFFFFFFFFu));
-            out_p[l] += 4u;
-            acc[l] >>= 32;
-            cnt[l] -= 32u;
+    auto enc_tail = [&](uint32_t l, uint8_t sym) noexcept -> bool {
+        const auto se = sym_enc[sym];
+        const uint32_t x = st[l];
+        const uint32_t nb = (x + se.d_nb) >> 16;
+        const uint32_t bits = x & ((1u << nb) - 1u);
+        st[l] = state_tbl[se.d_fs + static_cast<int32_t>(x >> nb)];
+        acc[l] |= static_cast<uint64_t>(bits) << cnt[l];
+        cnt[l] += nb;
+        while (cnt[l] >= 8u) {
+            if (static_cast<uint64_t>(out_p[l] - out_start[l]) >= lane_cap) return false;
+            *(out_p[l]++) = static_cast<uint8_t>(acc[l] & 0xFFu);
+            acc[l] >>= 8;
+            cnt[l] -= 8u;
         }
         return true;
     };
 
-    auto enc_sym = [&](uint32_t l, uint8_t sym) noexcept {
-        const uint32_t x = st[l];
-        const uint32_t nb = (x + tbl.delta_nb_bits[sym]) >> 16;
-        const uint32_t bits = x & ((1u << nb) - 1u);
-        st[l] = tbl.state_table[tbl.delta_find_state[sym] + static_cast<int32_t>(x >> nb)];
-        acc[l] |= static_cast<uint64_t>(bits) << cnt[l];
-        cnt[l] += nb;
-    };
-
-    uint64_t i = n;
-    while (i > 0u && (i & 7u) != 0u) {
-        --i;
-        const uint32_t l = static_cast<uint32_t>(i & 7u);
-        enc_sym(l, src[i]);
-        if (cnt[l] >= 32u && !flush_lane32(l)) return false;
+    uint64_t t_end = n;
+    while (t_end > 0u && (t_end & 7u) != 0u) {
+        --t_end;
+        if (!enc_tail(static_cast<uint32_t>(t_end & 7u), src[t_end])) return false;
     }
-    for (; i >= 8u; i -= 8u) {
-        const uint8_t* const p = src + (i - 8u);
-        enc_sym(7u, p[7]); if (cnt[7] >= 32u && !flush_lane32(7u)) return false;
-        enc_sym(6u, p[6]); if (cnt[6] >= 32u && !flush_lane32(6u)) return false;
-        enc_sym(5u, p[5]); if (cnt[5] >= 32u && !flush_lane32(5u)) return false;
-        enc_sym(4u, p[4]); if (cnt[4] >= 32u && !flush_lane32(4u)) return false;
-        enc_sym(3u, p[3]); if (cnt[3] >= 32u && !flush_lane32(3u)) return false;
-        enc_sym(2u, p[2]); if (cnt[2] >= 32u && !flush_lane32(2u)) return false;
-        enc_sym(1u, p[1]); if (cnt[1] >= 32u && !flush_lane32(1u)) return false;
-        enc_sym(0u, p[0]); if (cnt[0] >= 32u && !flush_lane32(0u)) return false;
+    while (t_end >= 8u && (t_end & 31u) != 0u) {
+        t_end -= 8u;
+        const uint8_t* const p = src + t_end;
+        for (int l = 7; l >= 0; --l) {
+            if (!enc_tail(static_cast<uint32_t>(l), p[l])) return false;
+        }
+    }
+
+    // L1D-tiled 2-lane-at-a-time 4-step branchless Zstd-style 64-bit LE flush:
+    // max 4 * 10 = 40 bits + starting <= 7 bits = <= 47 < 64 bits (zero per-symbol branches!).
+    constexpr uint64_t kTileElems = 4096ull;
+    while (t_end > 0u) {
+        const uint64_t t_beg = (t_end > kTileElems) ? (t_end - kTileElems) : 0ull;
+        const uint64_t n_groups = (t_end - t_beg) >> 5;
+        for (int pair = 3; pair >= 0; --pair) {
+            const uint32_t l0 = static_cast<uint32_t>(pair * 2);
+            const uint32_t l1 = l0 + 1u;
+            uint32_t s0 = st[l0], s1 = st[l1];
+            uint64_t a0 = acc[l0], a1 = acc[l1];
+            uint32_t c0 = cnt[l0], c1 = cnt[l1];
+            uint8_t* p0 = out_p[l0];
+            uint8_t* p1 = out_p[l1];
+            uint8_t* const end0 = out_start[l0] + lane_cap;
+            uint8_t* const end1 = out_start[l1] + lane_cap;
+            uint8_t* const lim0 = (lane_cap >= 8u) ? (end0 - 8u) : out_start[l0];
+            uint8_t* const lim1 = (lane_cap >= 8u) ? (end1 - 8u) : out_start[l1];
+            const uint8_t* sp = src + t_end;
+            uint64_t g_rem = n_groups;
+            if (lane_cap >= 8u) {
+                while (g_rem > 0u && p0 <= lim0 && p1 <= lim1) {
+                    const uint64_t cap0 = static_cast<uint64_t>(lim0 - p0) / 5u + 1u;
+                    const uint64_t cap1 = static_cast<uint64_t>(lim1 - p1) / 5u + 1u;
+                    const uint64_t safe_it = std::min<uint64_t>(g_rem, std::min<uint64_t>(cap0, cap1));
+                    for (uint64_t it = 0u; it < safe_it; ++it) {
+                        sp -= 32u;
+#define NEXUS_V8_ENC_STEP(SV, AV, CV, SYM) do { \
+    const TansEncTableV7::SymEnc _se = sym_enc[(SYM)]; \
+    const uint32_t _nb = ((SV) + _se.d_nb) >> 16; \
+    const uint32_t _bt = (SV) & ((1u << _nb) - 1u); \
+    (SV) = state_tbl[_se.d_fs + static_cast<int32_t>((SV) >> _nb)]; \
+    (AV) |= static_cast<uint64_t>(_bt) << (CV); \
+    (CV) += _nb; \
+} while (0)
+                        NEXUS_V8_ENC_STEP(s0, a0, c0, sp[24u + l0]);
+                        NEXUS_V8_ENC_STEP(s1, a1, c1, sp[24u + l1]);
+                        NEXUS_V8_ENC_STEP(s0, a0, c0, sp[16u + l0]);
+                        NEXUS_V8_ENC_STEP(s1, a1, c1, sp[16u + l1]);
+                        NEXUS_V8_ENC_STEP(s0, a0, c0, sp[ 8u + l0]);
+                        NEXUS_V8_ENC_STEP(s1, a1, c1, sp[ 8u + l1]);
+                        NEXUS_V8_ENC_STEP(s0, a0, c0, sp[ 0u + l0]);
+                        NEXUS_V8_ENC_STEP(s1, a1, c1, sp[ 0u + l1]);
+#undef NEXUS_V8_ENC_STEP
+                        std::memcpy(p0, &a0, 8u);
+                        const uint32_t b0 = c0 >> 3;
+                        p0 += b0;
+                        a0 >>= (b0 << 3);
+                        c0 &= 7u;
+                        std::memcpy(p1, &a1, 8u);
+                        const uint32_t b1 = c1 >> 3;
+                        p1 += b1;
+                        a1 >>= (b1 << 3);
+                        c1 &= 7u;
+                    }
+                    g_rem -= safe_it;
+                }
+            }
+            for (; g_rem > 0u; --g_rem) {
+                sp -= 32u;
+                for (int k = 3; k >= 0; --k) {
+                    const TansEncTableV7::SymEnc se0 = sym_enc[sp[static_cast<uint32_t>(k) * 8u + l0]];
+                    const uint32_t nb0 = (s0 + se0.d_nb) >> 16;
+                    const uint32_t bt0 = s0 & ((1u << nb0) - 1u);
+                    s0 = state_tbl[se0.d_fs + static_cast<int32_t>(s0 >> nb0)];
+                    a0 |= static_cast<uint64_t>(bt0) << c0;
+                    c0 += nb0;
+                    while (c0 >= 8u) {
+                        if (p0 >= end0) return false;
+                        *(p0++) = static_cast<uint8_t>(a0 & 0xFFu);
+                        a0 >>= 8;
+                        c0 -= 8u;
+                    }
+                    const TansEncTableV7::SymEnc se1 = sym_enc[sp[static_cast<uint32_t>(k) * 8u + l1]];
+                    const uint32_t nb1 = (s1 + se1.d_nb) >> 16;
+                    const uint32_t bt1 = s1 & ((1u << nb1) - 1u);
+                    s1 = state_tbl[se1.d_fs + static_cast<int32_t>(s1 >> nb1)];
+                    a1 |= static_cast<uint64_t>(bt1) << c1;
+                    c1 += nb1;
+                    while (c1 >= 8u) {
+                        if (p1 >= end1) return false;
+                        *(p1++) = static_cast<uint8_t>(a1 & 0xFFu);
+                        a1 >>= 8;
+                        c1 -= 8u;
+                    }
+                }
+            }
+            st[l0] = s0; st[l1] = s1;
+            acc[l0] = a0; acc[l1] = a1;
+            cnt[l0] = c0; cnt[l1] = c1;
+            out_p[l0] = p0; out_p[l1] = p1;
+        }
+        t_end = t_beg;
     }
 
     for (uint32_t l = 0u; l < 8u; ++l) {
-        if (!flush_lane32(l)) return false;
         acc[l] |= 1ull << cnt[l];
         cnt[l] += 1u;
         while (cnt[l] > 0u) {
@@ -1155,6 +1309,152 @@ inline bool tans10_v8_encode_8lanes(
     return true;
 }
 
+#if defined(NEXUS_NX_X64) && defined(NEXUS_NX_AVX2)
+#if defined(_MSC_VER) || defined(__clang__)
+  #define NEXUS_V8_SHRX64(v, s) _shrx_u64((v), (s))
+#else
+  #define NEXUS_V8_SHRX64(v, s) ((v) >> (s))
+#endif
+template <bool UseBmi2, bool DoCrcSm>
+NEXUS_TARGET_BMI2_PCLMUL_AVX2
+void tans10_v8_decode_all_ge9_avx2(
+    const uint32_t* lut,
+    const uint8_t* start[8],
+    const uint8_t* lane_p[8],
+    uint32_t lane_c[8],
+    uint32_t st[8],
+    const uint8_t* sm_raw,
+    uint16_t* dst_bf16,
+    uint64_t count,
+    uint64_t& idx,
+    uint32_t& out_sm_crc,
+    bool& out_sm_crc_valid
+) noexcept {
+    const __m256i v_80 = _mm256_set1_epi16(0x0080);
+    const __m256i v_7f = _mm256_set1_epi16(0x007F);
+    const __m128i k1k2 = _mm_set_epi64x(0x00000001c6e41596ll, 0x0000000154442bd4ll);
+    __m128i x0 = _mm_setzero_si128(), x1 = _mm_setzero_si128();
+    __m128i x2 = _mm_setzero_si128(), x3 = _mm_setzero_si128();
+    uint64_t crc_pos = 0ull;
+    alignas(32) uint8_t eb_tile[2048];
+
+    for (;;) {
+        const uint64_t rem_it = (count - idx) >> 5;
+        size_t min_b = static_cast<size_t>(lane_p[0] - start[0]);
+        for (int l = 1; l < 8; ++l) {
+            min_b = std::min(min_b, static_cast<size_t>(lane_p[l] - start[l]));
+        }
+        const uint64_t safe_iters = std::min<uint64_t>(rem_it, static_cast<uint64_t>(min_b / 5u));
+        if (safe_iters == 0u) break;
+
+        uint64_t chunk_it = std::min<uint64_t>(safe_iters, 64ull);
+        if constexpr (DoCrcSm) {
+            if (chunk_it >= 2ull) chunk_it &= ~1ull; // keep multiple of 64B for 4x128 PCLMUL folding
+        }
+
+        // Register-clean 2-lane-at-a-time 4-step outer block (~12 GPRs, ZERO inner spills!)
+        for (uint32_t l = 0u; l < 8u; l += 2u) {
+            const uint8_t* p0 = lane_p[l];
+            const uint8_t* p1 = lane_p[l + 1u];
+            uint32_t c0 = lane_c[l];
+            uint32_t c1 = lane_c[l + 1u];
+            uint32_t s0 = st[l];
+            uint32_t s1 = st[l + 1u];
+            uint8_t* dst_eb = eb_tile + l;
+            for (uint64_t it = 0u; it < chunk_it; ++it) {
+                uint64_t bc0 = load_le64_unaligned(p0) << c0;
+                uint64_t bc1 = load_le64_unaligned(p1) << c1;
+#define NEXUS_V8_DEC_PAIR(OFF) do { \
+    const uint32_t _e0 = lut[s0]; \
+    const uint32_t _nb0 = (_e0 >> 8) & 0xFFu; \
+    const uint32_t _e1 = lut[s1]; \
+    const uint32_t _nb1 = (_e1 >> 8) & 0xFFu; \
+    const uint16_t _pk = static_cast<uint16_t>((_e0 & 0xFFu) | ((_e1 & 0xFFu) << 8)); \
+    std::memcpy(dst_eb + (OFF), &_pk, 2u); \
+    uint32_t _b0, _b1; \
+    if constexpr (UseBmi2) { \
+        /* 10u - _nb is in [0, 10] so _nb == 0 yields 0 cleanly with zero UB! */ \
+        _b0 = static_cast<uint32_t>(NEXUS_V8_SHRX64(bc0 >> 54, 10u - _nb0)); \
+        _b1 = static_cast<uint32_t>(NEXUS_V8_SHRX64(bc1 >> 54, 10u - _nb1)); \
+    } else { \
+        _b0 = static_cast<uint32_t>((bc0 >> 54) >> (10u - _nb0)); \
+        _b1 = static_cast<uint32_t>((bc1 >> 54) >> (10u - _nb1)); \
+    } \
+    s0 = (_e0 >> 16) + _b0; \
+    s1 = (_e1 >> 16) + _b1; \
+    bc0 <<= _nb0; c0 += _nb0; \
+    bc1 <<= _nb1; c1 += _nb1; \
+} while (0)
+                NEXUS_V8_DEC_PAIR(0);
+                NEXUS_V8_DEC_PAIR(8);
+                NEXUS_V8_DEC_PAIR(16);
+                NEXUS_V8_DEC_PAIR(24);
+#undef NEXUS_V8_DEC_PAIR
+                p0 -= (c0 >> 3); c0 &= 7u;
+                p1 -= (c1 >> 3); c1 &= 7u;
+                dst_eb += 32u;
+            }
+            lane_p[l] = p0; lane_p[l + 1u] = p1;
+            lane_c[l] = c0; lane_c[l + 1u] = c1;
+            st[l] = s0; st[l + 1u] = s1;
+        }
+
+        const uint64_t chunk_elems = chunk_it * 32ull;
+        uint64_t off_e = 0ull;
+        auto merge16 = [&](__m128i ev, __m128i sv, uint64_t o) noexcept {
+            const __m256i e16 = _mm256_cvtepu8_epi16(ev);
+            const __m256i s16 = _mm256_cvtepu8_epi16(sv);
+            const __m256i sign = _mm256_slli_epi16(_mm256_and_si256(s16, v_80), 8);
+            const __m256i exp  = _mm256_slli_epi16(e16, 7);
+            const __m256i mant = _mm256_and_si256(s16, v_7f);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_bf16 + o),
+                _mm256_or_si256(_mm256_or_si256(sign, exp), mant));
+        };
+        if constexpr (DoCrcSm) {
+            for (; off_e + 64ull <= chunk_elems; off_e += 64ull) {
+                const __m128i sm0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sm_raw + idx + off_e +  0u));
+                const __m128i sm1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sm_raw + idx + off_e + 16u));
+                const __m128i sm2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sm_raw + idx + off_e + 32u));
+                const __m128i sm3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sm_raw + idx + off_e + 48u));
+                if (crc_pos == idx + off_e) {
+                    if (crc_pos == 0ull) {
+                        x0 = _mm_xor_si128(sm0, _mm_set_epi32(0, 0, 0, -1));
+                        x1 = sm1; x2 = sm2; x3 = sm3;
+                    } else {
+                        pclmul_fold4_128(x0, x1, x2, x3, sm0, sm1, sm2, sm3, k1k2);
+                    }
+                    crc_pos += 64ull;
+                }
+                merge16(_mm_load_si128(reinterpret_cast<const __m128i*>(eb_tile + off_e +  0u)), sm0, idx + off_e +  0u);
+                merge16(_mm_load_si128(reinterpret_cast<const __m128i*>(eb_tile + off_e + 16u)), sm1, idx + off_e + 16u);
+                merge16(_mm_load_si128(reinterpret_cast<const __m128i*>(eb_tile + off_e + 32u)), sm2, idx + off_e + 32u);
+                merge16(_mm_load_si128(reinterpret_cast<const __m128i*>(eb_tile + off_e + 48u)), sm3, idx + off_e + 48u);
+            }
+        }
+        for (; off_e + 32ull <= chunk_elems; off_e += 32ull) {
+            merge16(_mm_load_si128(reinterpret_cast<const __m128i*>(eb_tile + off_e +  0u)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(sm_raw + idx + off_e +  0u)),
+                    idx + off_e +  0u);
+            merge16(_mm_load_si128(reinterpret_cast<const __m128i*>(eb_tile + off_e + 16u)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(sm_raw + idx + off_e + 16u)),
+                    idx + off_e + 16u);
+        }
+        idx += chunk_elems;
+    }
+
+    if constexpr (DoCrcSm) {
+        if (crc_pos >= 64ull) {
+            uint32_t c_sm = pclmul_finalize4_128(x0, x1, x2, x3);
+            if (crc_pos < count) {
+                c_sm = crc32_ieee_update(c_sm, sm_raw + crc_pos, static_cast<size_t>(count - crc_pos));
+            }
+            out_sm_crc = c_sm;
+            out_sm_crc_valid = true;
+        }
+    }
+}
+#endif
+
 inline bool tans10_v8_fused_zexp_decode_raw_sm(
     const TansDecTableV7& tbl,
     const uint16_t init_st[8],
@@ -1162,8 +1462,11 @@ inline bool tans10_v8_fused_zexp_decode_raw_sm(
     const uint32_t lane_len[8],
     const uint8_t* sm_raw,
     uint16_t* dst_bf16,
-    uint64_t count
+    uint64_t count,
+    uint32_t* out_sm_crc = nullptr,
+    bool* out_sm_crc_valid = nullptr
 ) noexcept {
+    if (out_sm_crc_valid) *out_sm_crc_valid = false;
     if (tbl.is_const != 0u) {
         for (int l = 0; l < 8; ++l) {
             if (init_st[l] != 0u || lane_len[l] != 0u) return false;
@@ -1221,139 +1524,97 @@ inline bool tans10_v8_fused_zexp_decode_raw_sm(
     uint64_t idx = 0u;
 
     if (all_ge9) {
-        const uint8_t* p0 = end[0] - 8, *p1 = end[1] - 8, *p2 = end[2] - 8, *p3 = end[3] - 8;
-        const uint8_t* p4 = end[4] - 8, *p5 = end[5] - 8, *p6 = end[6] - 8, *p7 = end[7] - 8;
-        uint32_t c0 = static_cast<uint32_t>(std::countl_zero(static_cast<uint32_t>(end[0][-1])) - 24) + 1u;
-        uint32_t c1 = static_cast<uint32_t>(std::countl_zero(static_cast<uint32_t>(end[1][-1])) - 24) + 1u;
-        uint32_t c2 = static_cast<uint32_t>(std::countl_zero(static_cast<uint32_t>(end[2][-1])) - 24) + 1u;
-        uint32_t c3 = static_cast<uint32_t>(std::countl_zero(static_cast<uint32_t>(end[3][-1])) - 24) + 1u;
-        uint32_t c4 = static_cast<uint32_t>(std::countl_zero(static_cast<uint32_t>(end[4][-1])) - 24) + 1u;
-        uint32_t c5 = static_cast<uint32_t>(std::countl_zero(static_cast<uint32_t>(end[5][-1])) - 24) + 1u;
-        uint32_t c6 = static_cast<uint32_t>(std::countl_zero(static_cast<uint32_t>(end[6][-1])) - 24) + 1u;
-        uint32_t c7 = static_cast<uint32_t>(std::countl_zero(static_cast<uint32_t>(end[7][-1])) - 24) + 1u;
-        p0 -= (c0 >> 3); c0 &= 7u;
-        p1 -= (c1 >> 3); c1 &= 7u;
-        p2 -= (c2 >> 3); c2 &= 7u;
-        p3 -= (c3 >> 3); c3 &= 7u;
-        p4 -= (c4 >> 3); c4 &= 7u;
-        p5 -= (c5 >> 3); c5 &= 7u;
-        p6 -= (c6 >> 3); c6 &= 7u;
-        p7 -= (c7 >> 3); c7 &= 7u;
-        uint32_t s0 = st[0], s1 = st[1], s2 = st[2], s3 = st[3];
-        uint32_t s4 = st[4], s5 = st[5], s6 = st[6], s7 = st[7];
+        const uint8_t* lane_p[8];
+        uint32_t lane_c[8];
+        for (int l = 0; l < 8; ++l) {
+            const uint32_t c = static_cast<uint32_t>(std::countl_zero(static_cast<uint32_t>(end[l][-1])) - 24) + 1u;
+            lane_p[l] = end[l] - 8 - (c >> 3);
+            lane_c[l] = c & 7u;
+        }
 
-#if defined(NEXUS_NX_AVX2)
-        const __m256i v_80 = _mm256_set1_epi16(0x0080);
-        const __m256i v_7f = _mm256_set1_epi16(0x007F);
-#elif defined(NEXUS_NX_NEON)
-        const uint8x16_t mask_80 = vdupq_n_u8(0x80);
-#endif
-        auto fuse16 = [&](uint64_t w0, uint64_t w1, uint64_t out_i) noexcept {
-#if defined(NEXUS_NX_AVX2)
-            const __m128i evec = _mm_set_epi64x(static_cast<long long>(w1), static_cast<long long>(w0));
-            const __m256i e16  = _mm256_cvtepu8_epi16(evec);
-            const __m256i s16  = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sm_raw + out_i)));
-            const __m256i sign = _mm256_slli_epi16(_mm256_and_si256(s16, v_80), 8);
-            const __m256i exp  = _mm256_slli_epi16(e16, 7);
-            const __m256i mant = _mm256_and_si256(s16, v_7f);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_bf16 + out_i),
-                _mm256_or_si256(_mm256_or_si256(sign, exp), mant));
-#elif defined(NEXUS_NX_NEON)
-            const uint8x16_t e = vcombine_u8(vcreate_u8(w0), vcreate_u8(w1));
-            const uint8x16_t sm = vld1q_u8(sm_raw + out_i);
-            uint8x16x2_t paired;
-            paired.val[0] = vbslq_u8(mask_80, vshlq_n_u8(e, 7), sm);
-            paired.val[1] = vbslq_u8(mask_80, sm, vshrq_n_u8(e, 1));
-            vst2q_u8(reinterpret_cast<uint8_t*>(dst_bf16 + out_i), paired);
-#else
-            for (uint32_t k = 0u; k < 8u; ++k) {
-                const uint16_t ev0 = static_cast<uint16_t>((w0 >> (k * 8u)) & 0xFFu);
-                const uint16_t sv0 = sm_raw[out_i + k];
-                dst_bf16[out_i + k] = static_cast<uint16_t>(((sv0 & 0x80u) << 8) | (ev0 << 7) | (sv0 & 0x7Fu));
-                const uint16_t ev1 = static_cast<uint16_t>((w1 >> (k * 8u)) & 0xFFu);
-                const uint16_t sv1 = sm_raw[out_i + 8u + k];
-                dst_bf16[out_i + 8u + k] = static_cast<uint16_t>(((sv1 & 0x80u) << 8) | (ev1 << 7) | (sv1 & 0x7Fu));
+#if defined(NEXUS_NX_X64) && defined(NEXUS_NX_AVX2)
+        const CpuFeatures& feat = get_cpu_features();
+        const bool do_crc_sm = (out_sm_crc != nullptr && out_sm_crc_valid != nullptr && feat.has_pclmul && count >= 64ull);
+        uint32_t sm_crc_val = 0u;
+        bool sm_crc_ok = false;
+        if (do_crc_sm) {
+            if (feat.has_bmi2) {
+                tans10_v8_decode_all_ge9_avx2<true, true>(
+                    lut, start, lane_p, lane_c, st, sm_raw, dst_bf16, count, idx, sm_crc_val, sm_crc_ok);
+            } else {
+                tans10_v8_decode_all_ge9_avx2<false, true>(
+                    lut, start, lane_p, lane_c, st, sm_raw, dst_bf16, count, idx, sm_crc_val, sm_crc_ok);
             }
-#endif
-        };
-
+        } else {
+            if (feat.has_bmi2) {
+                tans10_v8_decode_all_ge9_avx2<true, false>(
+                    lut, start, lane_p, lane_c, st, sm_raw, dst_bf16, count, idx, sm_crc_val, sm_crc_ok);
+            } else {
+                tans10_v8_decode_all_ge9_avx2<false, false>(
+                    lut, start, lane_p, lane_c, st, sm_raw, dst_bf16, count, idx, sm_crc_val, sm_crc_ok);
+            }
+        }
+        if (sm_crc_ok) {
+            *out_sm_crc = sm_crc_val;
+            *out_sm_crc_valid = true;
+        }
+#else
         for (;;) {
             const uint64_t rem_it = (count - idx) >> 5;
-            size_t min_b = static_cast<size_t>(p0 - start[0]);
-            min_b = std::min(min_b, static_cast<size_t>(p1 - start[1]));
-            min_b = std::min(min_b, static_cast<size_t>(p2 - start[2]));
-            min_b = std::min(min_b, static_cast<size_t>(p3 - start[3]));
-            min_b = std::min(min_b, static_cast<size_t>(p4 - start[4]));
-            min_b = std::min(min_b, static_cast<size_t>(p5 - start[5]));
-            min_b = std::min(min_b, static_cast<size_t>(p6 - start[6]));
-            min_b = std::min(min_b, static_cast<size_t>(p7 - start[7]));
+            size_t min_b = static_cast<size_t>(lane_p[0] - start[0]);
+            for (int l = 1; l < 8; ++l) min_b = std::min(min_b, static_cast<size_t>(lane_p[l] - start[l]));
             const uint64_t safe_iters = std::min<uint64_t>(rem_it, static_cast<uint64_t>(min_b / 5u));
             if (safe_iters == 0u) break;
-
             for (uint64_t it = 0u; it < safe_iters; ++it) {
-                uint64_t bc0 = load_le64_unaligned(p0) << c0;
-                uint64_t bc1 = load_le64_unaligned(p1) << c1;
-                uint64_t bc2 = load_le64_unaligned(p2) << c2;
-                uint64_t bc3 = load_le64_unaligned(p3) << c3;
-                uint64_t bc4 = load_le64_unaligned(p4) << c4;
-                uint64_t bc5 = load_le64_unaligned(p5) << c5;
-                uint64_t bc6 = load_le64_unaligned(p6) << c6;
-                uint64_t bc7 = load_le64_unaligned(p7) << c7;
-
-#define NEXUS_V8_STEP(lane, w_var, shift_bits) do { \
-    const uint32_t _e = lut[s##lane]; \
-    const uint32_t _nb = (_e >> 8) & 0xFFu; \
-    (w_var) |= static_cast<uint64_t>(_e & 0xFFu) << (shift_bits); \
-    s##lane = (_e >> 16) + static_cast<uint32_t>((bc##lane >> 54) >> (10u - _nb)); \
-    bc##lane <<= _nb; \
-    c##lane += _nb; \
-} while (0)
-
-                uint64_t w0 = 0ull, w1 = 0ull;
-                NEXUS_V8_STEP(0, w0,  0); NEXUS_V8_STEP(1, w0,  8);
-                NEXUS_V8_STEP(2, w0, 16); NEXUS_V8_STEP(3, w0, 24);
-                NEXUS_V8_STEP(4, w0, 32); NEXUS_V8_STEP(5, w0, 40);
-                NEXUS_V8_STEP(6, w0, 48); NEXUS_V8_STEP(7, w0, 56);
-                NEXUS_V8_STEP(0, w1,  0); NEXUS_V8_STEP(1, w1,  8);
-                NEXUS_V8_STEP(2, w1, 16); NEXUS_V8_STEP(3, w1, 24);
-                NEXUS_V8_STEP(4, w1, 32); NEXUS_V8_STEP(5, w1, 40);
-                NEXUS_V8_STEP(6, w1, 48); NEXUS_V8_STEP(7, w1, 56);
-                fuse16(w0, w1, idx);
-
-                uint64_t w2 = 0ull, w3 = 0ull;
-                NEXUS_V8_STEP(0, w2,  0); NEXUS_V8_STEP(1, w2,  8);
-                NEXUS_V8_STEP(2, w2, 16); NEXUS_V8_STEP(3, w2, 24);
-                NEXUS_V8_STEP(4, w2, 32); NEXUS_V8_STEP(5, w2, 40);
-                NEXUS_V8_STEP(6, w2, 48); NEXUS_V8_STEP(7, w2, 56);
-                NEXUS_V8_STEP(0, w3,  0); NEXUS_V8_STEP(1, w3,  8);
-                NEXUS_V8_STEP(2, w3, 16); NEXUS_V8_STEP(3, w3, 24);
-                NEXUS_V8_STEP(4, w3, 32); NEXUS_V8_STEP(5, w3, 40);
-                NEXUS_V8_STEP(6, w3, 48); NEXUS_V8_STEP(7, w3, 56);
-                fuse16(w2, w3, idx + 16u);
-#undef NEXUS_V8_STEP
-
-                p0 -= (c0 >> 3); c0 &= 7u;
-                p1 -= (c1 >> 3); c1 &= 7u;
-                p2 -= (c2 >> 3); c2 &= 7u;
-                p3 -= (c3 >> 3); c3 &= 7u;
-                p4 -= (c4 >> 3); c4 &= 7u;
-                p5 -= (c5 >> 3); c5 &= 7u;
-                p6 -= (c6 >> 3); c6 &= 7u;
-                p7 -= (c7 >> 3); c7 &= 7u;
+                alignas(16) uint8_t eb[32];
+                for (uint32_t l = 0u; l < 8u; l += 2u) {
+                    const uint8_t* p0 = lane_p[l];
+                    const uint8_t* p1 = lane_p[l + 1u];
+                    uint32_t c0 = lane_c[l], c1 = lane_c[l + 1u];
+                    uint32_t s0 = st[l], s1 = st[l + 1u];
+                    uint64_t bc0 = load_le64_unaligned(p0) << c0;
+                    uint64_t bc1 = load_le64_unaligned(p1) << c1;
+                    for (uint32_t step = 0u; step < 32u; step += 8u) {
+                        const uint32_t e0 = lut[s0];
+                        const uint32_t nb0 = (e0 >> 8) & 0xFFu;
+                        const uint32_t e1 = lut[s1];
+                        const uint32_t nb1 = (e1 >> 8) & 0xFFu;
+                        eb[step + l]      = static_cast<uint8_t>(e0 & 0xFFu);
+                        eb[step + l + 1u] = static_cast<uint8_t>(e1 & 0xFFu);
+                        s0 = (e0 >> 16) + static_cast<uint32_t>((bc0 >> 54) >> (10u - nb0));
+                        s1 = (e1 >> 16) + static_cast<uint32_t>((bc1 >> 54) >> (10u - nb1));
+                        bc0 <<= nb0; c0 += nb0;
+                        bc1 <<= nb1; c1 += nb1;
+                    }
+                    lane_p[l] = p0 - (c0 >> 3); lane_c[l] = c0 & 7u;
+                    lane_p[l + 1u] = p1 - (c1 >> 3); lane_c[l + 1u] = c1 & 7u;
+                    st[l] = s0; st[l + 1u] = s1;
+                }
+#if defined(NEXUS_NX_NEON)
+                const uint8x16_t mask_80 = vdupq_n_u8(0x80);
+                for (uint32_t off_e = 0u; off_e < 32u; off_e += 16u) {
+                    const uint8x16_t e = vld1q_u8(eb + off_e);
+                    const uint8x16_t sm = vld1q_u8(sm_raw + idx + off_e);
+                    uint8x16x2_t paired;
+                    paired.val[0] = vbslq_u8(mask_80, vshlq_n_u8(e, 7), sm);
+                    paired.val[1] = vbslq_u8(mask_80, sm, vshrq_n_u8(e, 1));
+                    vst2q_u8(reinterpret_cast<uint8_t*>(dst_bf16 + idx + off_e), paired);
+                }
+#else
+                for (uint32_t k = 0u; k < 32u; ++k) {
+                    const uint16_t ev = eb[k];
+                    const uint16_t sv = sm_raw[idx + k];
+                    dst_bf16[idx + k] = static_cast<uint16_t>(((sv & 0x80u) << 8) | (ev << 7) | (sv & 0x7Fu));
+                }
+#endif
                 idx += 32u;
             }
         }
+#endif
 
-        st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3;
-        st[4] = s4; st[5] = s5; st[6] = s6; st[7] = s7;
-        rem_bits[0] = static_cast<uint64_t>(p0 - start[0]) * 8ull + (64ull - c0);
-        rem_bits[1] = static_cast<uint64_t>(p1 - start[1]) * 8ull + (64ull - c1);
-        rem_bits[2] = static_cast<uint64_t>(p2 - start[2]) * 8ull + (64ull - c2);
-        rem_bits[3] = static_cast<uint64_t>(p3 - start[3]) * 8ull + (64ull - c3);
-        rem_bits[4] = static_cast<uint64_t>(p4 - start[4]) * 8ull + (64ull - c4);
-        rem_bits[5] = static_cast<uint64_t>(p5 - start[5]) * 8ull + (64ull - c5);
-        rem_bits[6] = static_cast<uint64_t>(p6 - start[6]) * 8ull + (64ull - c6);
-        rem_bits[7] = static_cast<uint64_t>(p7 - start[7]) * 8ull + (64ull - c7);
+        for (int l = 0; l < 8; ++l) {
+            rem_bits[l] = static_cast<uint64_t>(lane_p[l] - start[l]) * 8ull + (64ull - lane_c[l]);
+        }
     }
 
     for (; idx < count; ++idx) {
@@ -1500,6 +1761,67 @@ inline void zexp_sm_only_slice(const uint16_t* src, uint64_t n, uint8_t* out_sm)
         const uint16_t w = src[i];
         out_sm[i] = static_cast<uint8_t>(((w >> 8) & 0x80u) | (w & 0x7Fu));
     }
+}
+
+#if defined(NEXUS_NX_X64) && defined(NEXUS_NX_AVX2)
+NEXUS_TARGET_PCLMUL_AVX2
+inline uint32_t zexp_sm_only_crc32_pclmul_slice(const uint16_t* src, uint64_t n, uint8_t* out_sm) noexcept {
+    const __m256i mask_7f = _mm256_set1_epi16(0x007F);
+    const __m256i mask_80 = _mm256_set1_epi16(0x0080);
+    const __m128i k1k2 = _mm_set_epi64x(0x00000001c6e41596ll, 0x0000000154442bd4ll);
+
+    auto pack16 = [&](const uint16_t* p) noexcept -> __m128i {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+        const __m256i s16 = _mm256_and_si256(_mm256_srli_epi16(v, 8), mask_80);
+        const __m256i m16 = _mm256_and_si256(v, mask_7f);
+        const __m256i sm16 = _mm256_or_si256(s16, m16);
+        __m256i sp = _mm256_packus_epi16(sm16, sm16);
+        sp = _mm256_permute4x64_epi64(sp, _MM_SHUFFLE(3, 1, 2, 0));
+        return _mm256_castsi256_si128(sp);
+    };
+
+    const __m128i d0_i = pack16(src +  0u);
+    const __m128i d1_i = pack16(src + 16u);
+    const __m128i d2_i = pack16(src + 32u);
+    const __m128i d3_i = pack16(src + 48u);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_sm +  0u), d0_i);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_sm + 16u), d1_i);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_sm + 32u), d2_i);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_sm + 48u), d3_i);
+    __m128i x0 = _mm_xor_si128(d0_i, _mm_set_epi32(0, 0, 0, -1));
+    __m128i x1 = d1_i;
+    __m128i x2 = d2_i;
+    __m128i x3 = d3_i;
+
+    uint64_t i = 64ull;
+    for (; i + 64ull <= n; i += 64ull) {
+        const __m128i d0 = pack16(src + i +  0u);
+        const __m128i d1 = pack16(src + i + 16u);
+        const __m128i d2 = pack16(src + i + 32u);
+        const __m128i d3 = pack16(src + i + 48u);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_sm + i +  0u), d0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_sm + i + 16u), d1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_sm + i + 32u), d2);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_sm + i + 48u), d3);
+        pclmul_fold4_128(x0, x1, x2, x3, d0, d1, d2, d3, k1k2);
+    }
+    uint32_t crc = pclmul_finalize4_128(x0, x1, x2, x3);
+    if (i < n) {
+        zexp_sm_only_slice(src + i, n - i, out_sm + i);
+        crc = crc32_ieee_slicing8_update(crc, out_sm + i, n - i);
+    }
+    return crc;
+}
+#endif
+
+inline uint32_t zexp_sm_only_crc32_slice(const uint16_t* src, uint64_t n, uint8_t* out_sm) noexcept {
+#if defined(NEXUS_NX_X64) && defined(NEXUS_NX_AVX2)
+    if (n >= 64ull && get_cpu_features().has_pclmul) {
+        return zexp_sm_only_crc32_pclmul_slice(src, n, out_sm);
+    }
+#endif
+    zexp_sm_only_slice(src, n, out_sm);
+    return (n > 0ull) ? crc32_ieee_fast(out_sm, n) : 0u;
 }
 
 inline void zexp_merge_slice(const uint8_t* src_exp, const uint8_t* src_sm, uint64_t n, uint16_t* out_bf16) noexcept {
@@ -3942,8 +4264,8 @@ NEXUS_API int64_t nexus_rans_lohi_encode_bf16(
     };
 
     // 0. Fast stratified contiguous-window entropy probe (<=64 x 128-elem windows = 64-128 cache lines)
-    //    Replaces strided cache-line thrash; skips sm_buf alloc only for huge (>8 MiB) raw-sm inputs
-    //    so <=8 MiB tensors read src_bf16 once instead of re-reading src_bf16 a 3rd time in emit_block.
+    //    Replaces strided cache-line thrash and skips sm_buf alloc/write/read/copy for ALL count > 16384
+    //    when probe_raw_sm is true (saves 3 MiB memory traffic on 2 MiB inputs!).
     bool probe_raw_sm = false;
     bool skip_sm_buf = false;
     uint64_t exp_counts[256] = {};
@@ -3978,9 +4300,7 @@ NEXUS_API int64_t nexus_rans_lohi_encode_bf16(
         if (hist_entropy(p_sm) > 7.50f) {
             probe_raw_sm = true;
             std::memcpy(sm_counts, p_sm, sizeof(sm_counts));
-            if (count > (4ull << 20)) {
-                skip_sm_buf = true;
-            }
+            skip_sm_buf = true;
         }
     }
 
@@ -4271,25 +4591,12 @@ NEXUS_API int64_t nexus_rans_lohi_encode_bf16(
                     return;
                 }
                 uint64_t sum_l = 0ull;
-                uint32_t c_exp = 0u;
-                for (int l = 0; l < 8; ++l) {
-                    const uint32_t ll = blk.v8_len[l];
-                    if (ll > 0u) {
-                        const uint32_t cl = crc32_ieee_fast(blk.v8_ptr[l], ll);
-                        c_exp = (sum_l == 0ull) ? cl : crc32_combine(c_exp, cl, ll);
-                        sum_l += ll;
-                    }
-                }
+                for (int l = 0; l < 8; ++l) sum_l += blk.v8_len[l];
                 blk.exp_len0 = static_cast<uint32_t>(sum_l);
                 blk.exp_len1 = 0u;
                 blk.sm_len0 = n;
                 blk.sm_len1 = 0u;
-                if (skip_sm_buf) {
-                    blk.crc_pay = c_exp;
-                } else {
-                    const uint32_t c_sm = crc32_ieee_fast(sm_buf + l0, n);
-                    blk.crc_pay = crc32_combine(c_exp, c_sm, n);
-                }
+                blk.crc_pay = 0u; // Computed once over contiguous packed lanes in emit_block!
             } else if (use_v7) {
                 const uint64_t pay_len = tans10_encode_raw_payload(
                     exp_buf + l0, n, tans_tbl,
@@ -4427,22 +4734,26 @@ NEXUS_API int64_t nexus_rans_lohi_encode_bf16(
                 }
                 const uint32_t crc_off = hp;
                 hp += 4u;
-                uint8_t* p_out = dst + hp;
+                uint8_t* const p_exp = dst + hp;
+                uint8_t* p_out = p_exp;
                 for (int l = 0; l < 8; ++l) {
                     if (blk.v8_len[l] > 0u) {
                         std::memcpy(p_out, blk.v8_ptr[l], blk.v8_len[l]);
                         p_out += blk.v8_len[l];
                     }
                 }
-                uint32_t pay_crc = blk.crc_pay;
+                uint32_t pay_crc = 0u;
                 if (blk.sm_len0 > 0u) {
                     if (skip_sm_buf) {
-                        zexp_sm_only_slice(src_bf16 + g0, blk.sm_len0, p_out);
-                        const uint32_t c_sm = crc32_ieee_fast(p_out, blk.sm_len0);
-                        pay_crc = crc32_combine(pay_crc, c_sm, blk.sm_len0);
+                        const uint32_t c_exp = (blk.exp_len0 > 0u) ? crc32_ieee_fast(p_exp, blk.exp_len0) : 0u;
+                        const uint32_t c_sm = zexp_sm_only_crc32_slice(src_bf16 + g0, blk.sm_len0, p_out);
+                        pay_crc = crc32_combine(c_exp, c_sm, blk.sm_len0);
                     } else {
                         std::memcpy(p_out, sm_buf + l0, blk.sm_len0);
+                        pay_crc = crc32_ieee_fast(p_exp, static_cast<uint64_t>(blk.exp_len0) + blk.sm_len0);
                     }
+                } else if (blk.exp_len0 > 0u) {
+                    pay_crc = crc32_ieee_fast(p_exp, blk.exp_len0);
                 }
                 const uint32_t pay_len = blk.exp_len0 + blk.sm_len0;
                 const uint32_t c_hdr0 = crc32_ieee_fast(dst, crc_off);
@@ -4467,8 +4778,7 @@ NEXUS_API int64_t nexus_rans_lohi_encode_bf16(
                 uint32_t pay_crc = blk.crc_pay;
                 if (blk.sm_len0 > 0u) {
                     if (skip_sm_buf) {
-                        zexp_sm_only_slice(src_bf16 + g0, blk.sm_len0, p_out);
-                        const uint32_t c_sm = crc32_ieee_fast(p_out, blk.sm_len0);
+                        const uint32_t c_sm = zexp_sm_only_crc32_slice(src_bf16 + g0, blk.sm_len0, p_out);
                         pay_crc = crc32_combine(pay_crc, c_sm, blk.sm_len0);
                     } else {
                         std::memcpy(p_out, sm_buf + l0, blk.sm_len0);
@@ -4501,8 +4811,7 @@ NEXUS_API int64_t nexus_rans_lohi_encode_bf16(
                 uint32_t pay_crc = blk.crc_pay;
                 if (blk.sm_len0 > 0u) {
                     if (skip_sm_buf) {
-                        zexp_sm_only_slice(src_bf16 + g0, blk.sm_len0, p_out);
-                        const uint32_t c_sm = crc32_ieee_fast(p_out, blk.sm_len0);
+                        const uint32_t c_sm = zexp_sm_only_crc32_slice(src_bf16 + g0, blk.sm_len0, p_out);
                         pay_crc = crc32_combine(pay_crc, c_sm, blk.sm_len0);
                     } else {
                         std::memcpy(p_out, raw_sm ? static_cast<const void*>(sm_buf + l0)
@@ -4544,8 +4853,7 @@ NEXUS_API int64_t nexus_rans_lohi_encode_bf16(
                     const uint32_t sl = blk.sm_len0 + blk.sm_len1;
                     if (sl > 0u) {
                         if (skip_sm_buf) {
-                            zexp_sm_only_slice(src_bf16 + g0, sl, p_out);
-                            const uint32_t c_sm = crc32_ieee_fast(p_out, sl);
+                            const uint32_t c_sm = zexp_sm_only_crc32_slice(src_bf16 + g0, sl, p_out);
                             pay_crc = crc32_combine(pay_crc, c_sm, sl);
                         } else {
                             std::memcpy(p_out, sm_buf + l0, sl);
@@ -4847,18 +5155,12 @@ NEXUS_API int32_t nexus_rans_lohi_decode_bf16_ex(
 
         std::atomic<bool> crc_ok{true};
         std::atomic<bool> all_ok{true};
-        struct alignas(64) TidCrcSlot {
-            uint32_t crc = 0u;
-            uint64_t len = 0u;
-        };
-        constexpr int32_t kMaxCrcTids = 64;
-        TidCrcSlot stack_slots[kMaxCrcTids];
-        std::vector<TidCrcSlot> heap_slots;
-        const int32_t pool_nt = std::max<int32_t>(1, pool.num_threads());
-        TidCrcSlot* const tid_slots = (!do_crc) ? nullptr
-            : ((pool_nt <= kMaxCrcTids)
-                ? stack_slots
-                : (heap_slots.resize(static_cast<size_t>(pool_nt)), heap_slots.data()));
+        uint32_t stack_blk_crc[64];
+        std::vector<uint32_t> heap_blk_crc;
+        uint32_t* const blk_crcs = (!do_crc) ? nullptr
+            : ((n_blocks <= 64u)
+                ? stack_blk_crc
+                : (heap_blk_crc.resize(n_blocks), heap_blk_crc.data()));
         const RansDecTableV3& exp_tbl = tl_exp_tbl;
         const RansDecTableV3& sm_tbl = tl_sm_tbl;
         const TansDecTableV7& tans_tbl = tl_tans_tbl;
@@ -4876,8 +5178,34 @@ NEXUS_API int32_t nexus_rans_lohi_decode_bf16_ex(
             }
         };
 
-        auto dec_one = [&](uint32_t bi, uint32_t& local_crc, uint64_t& local_len) {
+        auto dec_one = [&](uint32_t bi) {
             const DecJobV5& jb = jobs[bi];
+            uint16_t* dst = out_bf16 + jb.out_off;
+            if (is_v8 && do_crc) {
+                // Fuse sm_raw PCLMULQDQ CRC32 inside decode loop (zero second read of sm_raw!).
+                const uint32_t pay_len = jb.exp_len0 + jb.sm_len0;
+                const uint32_t c_hdr0 = crc32_ieee_fast(jb.raw_blk, jb.crc_off);
+                const uint32_t c_exp = (jb.exp_len0 > 0u) ? crc32_ieee_fast(jb.exp_ptr0, jb.exp_len0) : 0u;
+                uint32_t c_sm = 0u;
+                bool sm_crc_valid = false;
+                const bool ok = tans10_v8_fused_zexp_decode_raw_sm(
+                    tans_tbl, jb.v8_st, jb.exp_ptr0, jb.v8_len, jb.sm_ptr0, dst, jb.n_elems,
+                    &c_sm, &sm_crc_valid);
+                if (!sm_crc_valid) {
+                    c_sm = (jb.sm_len0 > 0u) ? crc32_ieee_fast(jb.sm_ptr0, jb.sm_len0) : 0u;
+                }
+                const uint32_t c_pay = crc32_combine(c_exp, c_sm, jb.sm_len0);
+                const uint32_t bc = crc32_combine(c_hdr0, c_pay, pay_len);
+                if (bc != jb.blk_crc) {
+                    crc_ok.store(false, std::memory_order_relaxed);
+                    all_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                const uint32_t c_hdr_full = crc32_ieee_update(c_hdr0, jb.raw_blk + jb.crc_off, 4u);
+                blk_crcs[bi] = crc32_combine(c_hdr_full, c_pay, pay_len);
+                if (!ok) all_ok.store(false, std::memory_order_relaxed);
+                return;
+            }
             if (do_crc) {
                 const uint32_t pay_len = jb.exp_len0 + jb.exp_len1 + jb.sm_len0 + jb.sm_len1;
                 const uint32_t c_hdr0 = crc32_ieee_fast(jb.raw_blk, jb.crc_off);
@@ -4889,12 +5217,8 @@ NEXUS_API int32_t nexus_rans_lohi_decode_bf16_ex(
                     return;
                 }
                 const uint32_t c_hdr_full = crc32_ieee_update(c_hdr0, jb.raw_blk + jb.crc_off, 4u);
-                const uint32_t full_bc = crc32_combine(c_hdr_full, c_pay, pay_len);
-                const uint64_t btot = static_cast<uint64_t>(blk_hdr_bytes) + pay_len;
-                local_crc = (local_len == 0u) ? full_bc : crc32_combine(local_crc, full_bc, btot);
-                local_len += btot;
+                blk_crcs[bi] = crc32_combine(c_hdr_full, c_pay, pay_len);
             }
-            uint16_t* dst = out_bf16 + jb.out_off;
             bool ok = false;
             if (is_v8) {
                 ok = tans10_v8_fused_zexp_decode_raw_sm(
@@ -4913,38 +5237,25 @@ NEXUS_API int32_t nexus_rans_lohi_decode_bf16_ex(
             if (!ok) all_ok.store(false, std::memory_order_relaxed);
         };
 
-        int32_t used_nt = 1;
         if (!use_par) {
-            uint32_t lc = 0u;
-            uint64_t ll = 0u;
-            for (uint32_t bi = 0u; bi < n_blocks; ++bi) dec_one(bi, lc, ll);
-            if (do_crc) {
-                tid_slots[0].crc = lc;
-                tid_slots[0].len = ll;
-            }
+            for (uint32_t bi = 0u; bi < n_blocks; ++bi) dec_one(bi);
         } else {
-            pool.parallel_for_decode_tid_min(n_blocks, 2u, [&](int32_t tid, int32_t nt, uint32_t b_beg, uint32_t b_end) {
-                if (tid == 0) used_nt = nt;
-                if (tid >= pool_nt || b_beg >= b_end) return;
-                uint32_t lc = 0u;
-                uint64_t ll = 0u;
-                for (uint32_t bi = b_beg; bi < b_end; ++bi) {
-                    dec_one(bi, lc, ll);
-                    if (do_crc && !crc_ok.load(std::memory_order_relaxed)) break;
-                }
-                if (do_crc) {
-                    tid_slots[tid].crc = lc;
-                    tid_slots[tid].len = ll;
-                }
-            });
+            pool.parallel_for_decode_steal_min(
+                n_blocks, 2u, 1u,
+                [&](int32_t, int32_t, uint32_t b_beg, uint32_t b_end) {
+                    for (uint32_t bi = b_beg; bi < b_end; ++bi) {
+                        dec_one(bi);
+                        if (do_crc && !crc_ok.load(std::memory_order_relaxed)) break;
+                    }
+                });
         }
         if (do_crc && !crc_ok.load(std::memory_order_relaxed)) return -4;
         if (do_crc) {
             uint32_t check_crc = (tbl_end_off > 0u) ? crc32_ieee_fast(body, tbl_end_off) : 0u;
-            for (int32_t t = 0; t < used_nt && t < pool_nt; ++t) {
-                if (tid_slots[t].len > 0u) {
-                    check_crc = crc32_combine(check_crc, tid_slots[t].crc, tid_slots[t].len);
-                }
+            for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
+                const uint64_t btot = static_cast<uint64_t>(blk_hdr_bytes) +
+                    jobs[bi].exp_len0 + jobs[bi].exp_len1 + jobs[bi].sm_len0 + jobs[bi].sm_len1;
+                check_crc = crc32_combine(check_crc, blk_crcs[bi], btot);
             }
             if (check_crc != crc_exp) return -4;
         }
@@ -5712,6 +6023,76 @@ NEXUS_API int32_t nexus_zexp_compact_attend_page_bf16_f32_u64(
     };
 
     // Pass 1: Decode K [num_kv_heads, page_tokens, head_dim] token-by-token -> dot with q_scaled_f32
+    // When G_all == 1 (AVX2), fuse K-dot directly in-register (zero tok_f32 stack bounce!).
+#if defined(NEXUS_NX_AVX2)
+    if (G_all == 1u) {
+        const int64_t pos = (causal != 0 && q_positions_or_null)
+            ? q_positions_or_null[0]
+            : std::numeric_limits<int64_t>::max();
+        for (uint32_t kvh = 0u; kvh < num_kv_heads; ++kvh) {
+            const float* qv = q_scaled_f32 + static_cast<size_t>(kvh) * head_dim;
+            for (uint32_t t = 0u; t < page_tokens; ++t) {
+                const bool masked = (causal != 0) &&
+                    (static_cast<int64_t>(start_tok) + static_cast<int64_t>(t) > pos);
+                __m256 acc0 = _mm256_setzero_ps();
+                __m256 acc1 = _mm256_setzero_ps();
+                float dot_tail = 0.0f;
+                for (uint32_t d = 0u; d < head_dim; d += 16u) {
+                    if (static_cast<uint64_t>(exp_end - exp_ptr) >= 32u) {
+                        __m256i e0, e1;
+                        rans16_step2_avx2(ex0, ex1, e_lut, exp_ptr, e0, e1);
+                        const __m128i sm16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sm_ptr));
+                        sm_ptr += 16u;
+                        if (!masked) {
+                            const __m256i m0 = _mm256_cvtepu8_epi32(sm16);
+                            const __m256i m1 = _mm256_cvtepu8_epi32(_mm_srli_si128(sm16, 8));
+                            const __m256i bf0 = _mm256_or_si256(
+                                _mm256_or_si256(_mm256_slli_epi32(_mm256_and_si256(m0, v_80), 8),
+                                                _mm256_slli_epi32(e0, 7)),
+                                _mm256_and_si256(m0, v_7f));
+                            const __m256i bf1 = _mm256_or_si256(
+                                _mm256_or_si256(_mm256_slli_epi32(_mm256_and_si256(m1, v_80), 8),
+                                                _mm256_slli_epi32(e1, 7)),
+                                _mm256_and_si256(m1, v_7f));
+                            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(qv + d),
+                                _mm256_castsi256_ps(_mm256_slli_epi32(bf0, 16)), acc0);
+                            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(qv + d + 8u),
+                                _mm256_castsi256_ps(_mm256_slli_epi32(bf1, 16)), acc1);
+                        }
+                        continue;
+                    }
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(est + 0), ex0);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(est + 8), ex1);
+                    for (uint32_t l = 0u; l < 16u; ++l) {
+                        const uint16_t e = rans_get_v3_checked(est[l], tl_exp_tbl, exp_ptr, exp_end, ok);
+                        if (!ok) return -2;
+                        if (!masked) {
+                            const uint16_t sm = sm_ptr[l];
+                            const uint32_t bits = static_cast<uint32_t>(((sm & 0x80u) << 8) | (e << 7) | (sm & 0x7Fu)) << 16;
+                            float kv = 0.0f;
+                            std::memcpy(&kv, &bits, 4u);
+                            dot_tail += qv[d + l] * kv;
+                        }
+                    }
+                    sm_ptr += 16u;
+                    ex0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(est + 0));
+                    ex1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(est + 8));
+                }
+                if (masked) {
+                    sw[static_cast<size_t>(kvh) * page_tokens + t] = -std::numeric_limits<float>::infinity();
+                } else {
+                    const __m256 s = _mm256_add_ps(acc0, acc1);
+                    const __m128 lo = _mm256_castps256_ps128(s);
+                    const __m128 hi = _mm256_extractf128_ps(s, 1);
+                    __m128 sum = _mm_add_ps(lo, hi);
+                    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+                    sum = _mm_add_ss(sum, _mm_shuffle_ps(sum, sum, 1));
+                    sw[static_cast<size_t>(kvh) * page_tokens + t] = _mm_cvtss_f32(sum) + dot_tail;
+                }
+            }
+        }
+    } else
+#endif
     for (uint32_t kvh = 0u; kvh < num_kv_heads; ++kvh) {
         const uint32_t q_base = kvh * G_all;
         for (uint32_t t = 0u; t < page_tokens; ++t) {
@@ -5802,6 +6183,61 @@ NEXUS_API int32_t nexus_zexp_compact_attend_page_bf16_f32_u64(
     }
 
     // Pass 2: Continue EXACT same ex0, ex1, exp_ptr, sm_ptr through V -> FMA directly into io_o
+#if defined(NEXUS_NX_AVX2)
+    if (G_all == 1u) {
+        for (uint32_t kvh = 0u; kvh < num_kv_heads; ++kvh) {
+            float* const o_ptr = io_o + static_cast<size_t>(kvh) * head_dim;
+            for (uint32_t t = 0u; t < page_tokens; ++t) {
+                const float w = sw[static_cast<size_t>(kvh) * page_tokens + t];
+                const __m256 vw = _mm256_set1_ps(w);
+                const bool nz = (w != 0.0f);
+                for (uint32_t d = 0u; d < head_dim; d += 16u) {
+                    if (static_cast<uint64_t>(exp_end - exp_ptr) >= 32u) {
+                        __m256i e0, e1;
+                        rans16_step2_avx2(ex0, ex1, e_lut, exp_ptr, e0, e1);
+                        const __m128i sm16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sm_ptr));
+                        sm_ptr += 16u;
+                        if (nz) {
+                            const __m256i m0 = _mm256_cvtepu8_epi32(sm16);
+                            const __m256i m1 = _mm256_cvtepu8_epi32(_mm_srli_si128(sm16, 8));
+                            const __m256i bf0 = _mm256_or_si256(
+                                _mm256_or_si256(_mm256_slli_epi32(_mm256_and_si256(m0, v_80), 8),
+                                                _mm256_slli_epi32(e0, 7)),
+                                _mm256_and_si256(m0, v_7f));
+                            const __m256i bf1 = _mm256_or_si256(
+                                _mm256_or_si256(_mm256_slli_epi32(_mm256_and_si256(m1, v_80), 8),
+                                                _mm256_slli_epi32(e1, 7)),
+                                _mm256_and_si256(m1, v_7f));
+                            _mm256_storeu_ps(o_ptr + d, _mm256_fmadd_ps(vw,
+                                _mm256_castsi256_ps(_mm256_slli_epi32(bf0, 16)),
+                                _mm256_loadu_ps(o_ptr + d)));
+                            _mm256_storeu_ps(o_ptr + d + 8u, _mm256_fmadd_ps(vw,
+                                _mm256_castsi256_ps(_mm256_slli_epi32(bf1, 16)),
+                                _mm256_loadu_ps(o_ptr + d + 8u)));
+                        }
+                        continue;
+                    }
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(est + 0), ex0);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(est + 8), ex1);
+                    for (uint32_t l = 0u; l < 16u; ++l) {
+                        const uint16_t e = rans_get_v3_checked(est[l], tl_exp_tbl, exp_ptr, exp_end, ok);
+                        if (!ok) return -2;
+                        if (nz) {
+                            const uint16_t sm = sm_ptr[l];
+                            const uint32_t bits = static_cast<uint32_t>(((sm & 0x80u) << 8) | (e << 7) | (sm & 0x7Fu)) << 16;
+                            float vv = 0.0f;
+                            std::memcpy(&vv, &bits, 4u);
+                            o_ptr[d + l] += w * vv;
+                        }
+                    }
+                    sm_ptr += 16u;
+                    ex0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(est + 0));
+                    ex1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(est + 8));
+                }
+            }
+        }
+    } else
+#endif
     for (uint32_t kvh = 0u; kvh < num_kv_heads; ++kvh) {
         const uint32_t q_base = kvh * G_all;
         for (uint32_t t = 0u; t < page_tokens; ++t) {
@@ -7561,9 +7997,10 @@ NEXUS_API int32_t nexus_vault_compact_slab(
         }
     }
 
-    const bool verify_crc = (flags & NEXUS_COMPACT_FLAG_VERIFY_CRC) != 0u;
-    const bool do_fsync   = (flags & NEXUS_COMPACT_FLAG_FSYNC) != 0u;
-    const bool do_commit  = (flags & NEXUS_COMPACT_FLAG_COMMIT) != 0u;
+    const bool verify_crc  = (flags & NEXUS_COMPACT_FLAG_VERIFY_CRC) != 0u;
+    const bool do_fsync    = (flags & NEXUS_COMPACT_FLAG_FSYNC) != 0u;
+    const bool do_commit   = (flags & NEXUS_COMPACT_FLAG_COMMIT) != 0u;
+    const bool allow_trunc = (flags & NEXUS_COMPACT_FLAG_ALLOW_TRUNCATE) != 0u;
 
     const std::string dir_utf8(vault_dir_utf8);
 #if defined(_WIN32)
@@ -7577,7 +8014,8 @@ NEXUS_API int32_t nexus_vault_compact_slab(
 
     auto unlink_path = [](const std::wstring& p) noexcept { ::DeleteFileW(p.c_str()); };
     auto replace_path = [&](const std::wstring& src_p, const std::wstring& dst_p) noexcept -> bool {
-        const DWORD mv_flags = MOVEFILE_REPLACE_EXISTING | (do_fsync ? MOVEFILE_WRITE_THROUGH : 0u);
+        // Omit MOVEFILE_WRITE_THROUGH when compact.commit is already flushed before the replaces.
+        const DWORD mv_flags = MOVEFILE_REPLACE_EXISTING | ((do_fsync && !do_commit) ? MOVEFILE_WRITE_THROUGH : 0u);
         return ::MoveFileExW(src_p.c_str(), dst_p.c_str(), mv_flags) != 0;
     };
 
@@ -7671,13 +8109,19 @@ NEXUS_API int32_t nexus_vault_compact_slab(
     };
     std::vector<CompactRun> runs;
     uint64_t max_run_bytes = 0ull;
+    bool already_packed = true;
+    uint64_t packed_end = 0ull;
     if (!unique_idx.empty()) {
         size_t cur_first = 0u;
         uint64_t r_start = entries[unique_idx[0]].old_offset;
         uint64_t r_end = r_start + kKv29HdrBytes + static_cast<uint64_t>(entries[unique_idx[0]].physical_bytes);
+        if (r_start != packed_end) already_packed = false;
+        packed_end = r_end;
         for (size_t ui = 1u; ui < unique_idx.size(); ++ui) {
             const NexusVaultLiveEntry& u = entries[unique_idx[ui]];
             const uint64_t u_len = kKv29HdrBytes + static_cast<uint64_t>(u.physical_bytes);
+            if (already_packed && u.old_offset != packed_end) already_packed = false;
+            if (already_packed) packed_end += u_len;
             if (u.old_offset == r_end && (u.old_offset + u_len - r_start) <= kCompactMaxCoalesce) {
                 r_end = u.old_offset + u_len;
             } else {
@@ -7694,6 +8138,228 @@ NEXUS_API int32_t nexus_vault_compact_slab(
         if (r_len > max_run_bytes) max_run_bytes = r_len;
     }
 
+    // Reuse TLS buffers across compact calls (zero repeated heap allocations!).
+    thread_local std::vector<uint8_t> tl_compact_copy;
+    thread_local std::vector<uint8_t> tl_compact_write;
+    auto& pool = nexus::io::nexus_global_spin_pool();
+
+    auto verify_run_frames = [&](const CompactRun& run, const uint8_t* buf, uint64_t& out_fail_pid) noexcept -> bool {
+        std::atomic<int64_t> first_fail{-1};
+        auto check_one = [&](uint32_t k) noexcept {
+            const size_t ui = run.first_u + static_cast<size_t>(k);
+            const NexusVaultLiveEntry& e = entries[unique_idx[ui]];
+            const uint8_t* frame = buf + (e.old_offset - run.start_off);
+            bool bad = (std::memcmp(frame, "KV29", 4u) != 0);
+            if (!bad) {
+                const uint32_t hcrc_part = crc32_ieee_update(0u, frame, 32u);
+                const uint32_t hcrc = crc32_ieee_update(hcrc_part, frame + 36u, 4u);
+                const uint8_t  mode_id = frame[4];
+                const uint8_t  codec_id = frame[5];
+                const uint16_t num_tokens = read_u16_le_ptr(frame + 6u);
+                const uint32_t num_kv_heads = read_u32_le(frame + 8u);
+                const uint32_t head_dim = read_u32_le(frame + 12u);
+                const uint32_t physical_bytes = read_u32_le(frame + 20u);
+                const uint64_t hdr_page_id = read_u64_le(frame + 24u);
+                const uint32_t hdr_crc32 = read_u32_le(frame + 32u);
+                const uint32_t payload_crc32 = read_u32_le(frame + 36u);
+                if (hcrc != hdr_crc32 || hdr_page_id == 0ull ||
+                    physical_bytes != e.physical_bytes ||
+                    mode_id != e.mode_id ||
+                    codec_id != e.codec_id ||
+                    num_tokens != e.num_tokens ||
+                    num_kv_heads != e.num_kv_heads ||
+                    head_dim != e.head_dim ||
+                    payload_crc32 != e.payload_crc32) {
+                    bad = true;
+                } else if (verify_crc) {
+                    const uint32_t got_crc = crc32_ieee_fast(frame + kKv29HdrBytes, e.physical_bytes);
+                    if (got_crc != e.payload_crc32) bad = true;
+                }
+            }
+            if (bad) {
+                int64_t cur = first_fail.load(std::memory_order_relaxed);
+                while (cur < 0 || static_cast<int64_t>(ui) < cur) {
+                    if (first_fail.compare_exchange_weak(cur, static_cast<int64_t>(ui), std::memory_order_relaxed)) break;
+                }
+            }
+        };
+        if (run.count_u >= 4u && pool.num_threads() > 1 && run.count_u <= 0xFFFFFFFFull) {
+            pool.parallel_for_min(static_cast<uint32_t>(run.count_u), 4u, [&](uint32_t b, uint32_t e) {
+                for (uint32_t k = b; k < e; ++k) check_one(k);
+            });
+        } else {
+            for (uint32_t k = 0u; k < static_cast<uint32_t>(run.count_u); ++k) check_one(k);
+        }
+        const int64_t ff = first_fail.load(std::memory_order_relaxed);
+        if (ff >= 0) {
+            out_fail_pid = entries[unique_idx[static_cast<size_t>(ff)]].page_id;
+            return false;
+        }
+        return true;
+    };
+
+#if defined(_WIN32)
+    auto src_read = [&](uint64_t off, uint8_t* p, size_t n) noexcept -> bool { return win_read_exact(src_h, off, p, n); };
+#else
+    auto src_read = [&](uint64_t off, uint8_t* p, size_t n) noexcept -> bool { return posix_read_exact(src_fd, off, p, n); };
+#endif
+
+    auto write_wal_stream = [&](const std::vector<uint64_t>& u_new_off, uint64_t& out_wal_bytes, uint32_t& out_wal_crc) -> int32_t {
+        if (tl_compact_write.capacity() < kCompactWriteBufBytes) {
+            try { tl_compact_write.reserve(kCompactWriteBufBytes); } catch (...) { return -4; }
+        }
+        tl_compact_write.clear();
+        uint8_t wal_hdr[16] = {};
+        std::memcpy(wal_hdr, "NXKI2900", 8u);
+        write_u32_le_ptr(wal_hdr + 8u, 1u);
+        write_u32_le_ptr(wal_hdr + 12u, 0u);
+        tl_compact_write.insert(tl_compact_write.end(), wal_hdr, wal_hdr + sizeof(wal_hdr));
+#if defined(_WIN32)
+        HANDLE wal_h = ::CreateFileW(
+            wal_tmp.c_str(), GENERIC_WRITE, 0u, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (wal_h == INVALID_HANDLE_VALUE) return -4;
+        auto close_wal = [&]() noexcept {
+            if (wal_h != INVALID_HANDLE_VALUE) { ::CloseHandle(wal_h); wal_h = INVALID_HANDLE_VALUE; }
+        };
+        auto wal_write = [&](const uint8_t* p, size_t n) noexcept -> bool { return win_write_all(wal_h, p, n); };
+        auto wal_fsync = [&]() noexcept -> bool { return !do_fsync || (::FlushFileBuffers(wal_h) != 0); };
+#else
+        int wal_fd = ::open(wal_tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (wal_fd < 0) return -4;
+        auto close_wal = [&]() noexcept {
+            if (wal_fd >= 0) { ::close(wal_fd); wal_fd = -1; }
+        };
+        auto wal_write = [&](const uint8_t* p, size_t n) noexcept -> bool { return posix_write_all(wal_fd, p, n); };
+        auto wal_fsync = [&]() noexcept -> bool { return !do_fsync || posix_fsync_fd(wal_fd); };
+#endif
+        uint32_t wcrc = 0u;
+        uint64_t wbytes = 0ull;
+        for (uint32_t i = 0u; i < num_entries; ++i) {
+            const uint64_t new_off = u_new_off[entry_unique_slot[i]];
+            if (out_new_offsets) out_new_offsets[i] = new_off;
+            uint8_t rec[64];
+            compact_pack_wal_record(entries[i], new_off, rec);
+            tl_compact_write.insert(tl_compact_write.end(), rec, rec + sizeof(rec));
+            if (tl_compact_write.size() >= kCompactWriteBufBytes) {
+                wcrc = crc32_ieee_update(wcrc, tl_compact_write.data(), tl_compact_write.size());
+                wbytes += static_cast<uint64_t>(tl_compact_write.size());
+                if (!wal_write(tl_compact_write.data(), tl_compact_write.size())) {
+                    close_wal(); unlink_path(wal_tmp); return -4;
+                }
+                tl_compact_write.clear();
+            }
+        }
+        if (!tl_compact_write.empty()) {
+            wcrc = crc32_ieee_update(wcrc, tl_compact_write.data(), tl_compact_write.size());
+            wbytes += static_cast<uint64_t>(tl_compact_write.size());
+            if (!wal_write(tl_compact_write.data(), tl_compact_write.size())) {
+                close_wal(); unlink_path(wal_tmp); return -4;
+            }
+            tl_compact_write.clear();
+        }
+        if (!wal_fsync()) {
+            close_wal(); unlink_path(wal_tmp); return -4;
+        }
+        close_wal();
+        out_wal_bytes = wbytes;
+        out_wal_crc = wcrc;
+        return 0;
+    };
+
+    try {
+        if (max_run_bytes > 0ull) {
+            const size_t need = static_cast<size_t>(std::min<uint64_t>(kCompactMaxCoalesce, max_run_bytes));
+            if (tl_compact_copy.size() < need) tl_compact_copy.resize(need);
+        }
+    } catch (...) {
+        close_src();
+        return finish(-4);
+    }
+
+    // Crash-safe in-place tail-truncate fast path (zero slab copy when all unique live frames sit
+    // contiguously packed at [0 .. packed_end) with zero interior holes!):
+    //   1. Parallel header/CRC verify on [0 .. packed_end)
+    //   2. Write & atomically replace index.nxki (referencing ONLY [0 .. packed_end))
+    //   3. Truncate context.nxkv in-place to packed_end
+    if (allow_trunc && already_packed) {
+        std::vector<uint64_t> unique_new_off(unique_idx.size(), 0ull);
+        for (size_t ui = 0u; ui < unique_idx.size(); ++ui) {
+            unique_new_off[ui] = entries[unique_idx[ui]].old_offset;
+        }
+        for (const CompactRun& run : runs) {
+            if (run.len > tl_compact_copy.size()) {
+                try { tl_compact_copy.resize(static_cast<size_t>(run.len)); } catch (...) { close_src(); return finish(-4); }
+            }
+            if (!src_read(run.start_off, tl_compact_copy.data(), static_cast<size_t>(run.len))) {
+                close_src();
+                stats.fail_page_id = entries[unique_idx[run.first_u]].page_id;
+                return finish(-2);
+            }
+            uint64_t fail_pid = 0ull;
+            if (!verify_run_frames(run, tl_compact_copy.data(), fail_pid)) {
+                close_src();
+                stats.fail_page_id = fail_pid;
+                return finish(-2);
+            }
+        }
+        close_src();
+        stats.new_slab_bytes = packed_end;
+        stats.reclaimed_bytes = (stats.old_slab_bytes > packed_end) ? (stats.old_slab_bytes - packed_end) : 0ull;
+
+        if (packed_end == stats.old_slab_bytes) {
+            for (uint32_t i = 0u; i < num_entries; ++i) {
+                if (out_new_offsets) out_new_offsets[i] = unique_new_off[entry_unique_slot[i]];
+            }
+            return finish(0);
+        }
+
+        uint64_t new_wal_bytes = 0ull;
+        uint32_t wal_crc = 0u;
+        if (write_wal_stream(unique_new_off, new_wal_bytes, wal_crc) != 0) {
+            return finish(-4);
+        }
+        stats.new_wal_bytes = new_wal_bytes;
+        stats.wal_crc32 = wal_crc;
+
+        if (!replace_path(wal_tmp, wal_path)) {
+            unlink_path(wal_tmp);
+            return finish(-4);
+        }
+#if !defined(_WIN32)
+        if (do_fsync) posix_fsync_dir(dir_utf8);
+#endif
+        // WAL now exclusively references [0 .. packed_end); truncate context.nxkv safely in-place.
+#if defined(_WIN32)
+        HANDLE trunc_h = ::CreateFileW(
+            slab_path.c_str(), GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (trunc_h == INVALID_HANDLE_VALUE) return finish(-4);
+        LARGE_INTEGER end_li{};
+        end_li.QuadPart = static_cast<LONGLONG>(packed_end);
+        const bool ok_trunc = (::SetFilePointerEx(trunc_h, end_li, nullptr, FILE_BEGIN) != 0) &&
+                              (::SetEndOfFile(trunc_h) != 0) &&
+                              (!do_fsync || ::FlushFileBuffers(trunc_h) != 0);
+        ::CloseHandle(trunc_h);
+        if (!ok_trunc) return finish(-4);
+#else
+        int tfd = ::open(slab_path.c_str(), O_WRONLY);
+        if (tfd < 0) return finish(-4);
+        bool ok_trunc = true;
+        while (::ftruncate(tfd, static_cast<off_t>(packed_end)) != 0) {
+            if (errno == EINTR) continue;
+            ok_trunc = false;
+            break;
+        }
+        if (ok_trunc && do_fsync) ok_trunc = posix_fsync_fd(tfd);
+        ::close(tfd);
+        if (!ok_trunc) return finish(-4);
+        if (do_fsync) posix_fsync_dir(dir_utf8);
+#endif
+        return finish(0);
+    }
+
 #if defined(_WIN32)
     HANDLE dst_h = ::CreateFileW(
         slab_tmp.c_str(), GENERIC_WRITE, 0u, nullptr, CREATE_ALWAYS,
@@ -7707,7 +8373,6 @@ NEXUS_API int32_t nexus_vault_compact_slab(
     };
     auto dst_write = [&](const uint8_t* p, size_t n) noexcept -> bool { return win_write_all(dst_h, p, n); };
     auto dst_fsync = [&]() noexcept -> bool { return !do_fsync || (::FlushFileBuffers(dst_h) != 0); };
-    auto src_read = [&](uint64_t off, uint8_t* p, size_t n) noexcept -> bool { return win_read_exact(src_h, off, p, n); };
 #else
     int dst_fd = ::open(slab_tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (dst_fd < 0) {
@@ -7719,29 +8384,14 @@ NEXUS_API int32_t nexus_vault_compact_slab(
     };
     auto dst_write = [&](const uint8_t* p, size_t n) noexcept -> bool { return posix_write_all(dst_fd, p, n); };
     auto dst_fsync = [&]() noexcept -> bool { return !do_fsync || posix_fsync_fd(dst_fd); };
-    auto src_read = [&](uint64_t off, uint8_t* p, size_t n) noexcept -> bool { return posix_read_exact(src_fd, off, p, n); };
 #endif
 
     std::vector<uint64_t> unique_new_off(unique_idx.size(), 0ull);
-    std::vector<uint8_t> copy_buf;
-    std::vector<uint8_t> write_buf;
-    try {
-        if (max_run_bytes > 0ull) {
-            copy_buf.resize(static_cast<size_t>(std::min<uint64_t>(kCompactMaxCoalesce, max_run_bytes)));
-        }
-        write_buf.reserve(kCompactWriteBufBytes);
-    } catch (...) {
-        close_dst();
-        close_src();
-        unlink_path(slab_tmp);
-        return finish(-4);
-    }
-
     uint64_t new_slab_bytes = 0ull;
     for (const CompactRun& run : runs) {
-        if (run.len > copy_buf.size()) {
+        if (run.len > tl_compact_copy.size()) {
             try {
-                copy_buf.resize(static_cast<size_t>(run.len));
+                tl_compact_copy.resize(static_cast<size_t>(run.len));
             } catch (...) {
                 close_dst();
                 close_src();
@@ -7749,85 +8399,35 @@ NEXUS_API int32_t nexus_vault_compact_slab(
                 return finish(-4);
             }
         }
-        if (!src_read(run.start_off, copy_buf.data(), static_cast<size_t>(run.len))) {
+        if (!src_read(run.start_off, tl_compact_copy.data(), static_cast<size_t>(run.len))) {
             close_dst();
             close_src();
             unlink_path(slab_tmp);
             stats.fail_page_id = entries[unique_idx[run.first_u]].page_id;
             return finish(-2);
         }
+        uint64_t fail_pid = 0ull;
+        if (!verify_run_frames(run, tl_compact_copy.data(), fail_pid)) {
+            close_dst();
+            close_src();
+            unlink_path(slab_tmp);
+            stats.fail_page_id = fail_pid;
+            return finish(-2);
+        }
         for (size_t k = 0u; k < run.count_u; ++k) {
             const size_t ui = run.first_u + k;
             const NexusVaultLiveEntry& e = entries[unique_idx[ui]];
-            const uint64_t frame_len = kKv29HdrBytes + static_cast<uint64_t>(e.physical_bytes);
-            const uint8_t* frame = copy_buf.data() + (e.old_offset - run.start_off);
-            if (std::memcmp(frame, "KV29", 4u) != 0) {
-                close_dst(); close_src(); unlink_path(slab_tmp);
-                stats.fail_page_id = e.page_id;
-                return finish(-2);
-            }
-            const uint32_t hcrc_part = crc32_ieee_update(0u, frame, 32u);
-            const uint32_t hcrc = crc32_ieee_update(hcrc_part, frame + 36u, 4u);
-            const uint8_t  mode_id = frame[4];
-            const uint8_t  codec_id = frame[5];
-            const uint16_t num_tokens = read_u16_le_ptr(frame + 6u);
-            const uint32_t num_kv_heads = read_u32_le(frame + 8u);
-            const uint32_t head_dim = read_u32_le(frame + 12u);
-            const uint32_t physical_bytes = read_u32_le(frame + 20u);
-            const uint64_t hdr_page_id = read_u64_le(frame + 24u);
-            const uint32_t hdr_crc32 = read_u32_le(frame + 32u);
-            const uint32_t payload_crc32 = read_u32_le(frame + 36u);
-            if (hcrc != hdr_crc32 || hdr_page_id == 0ull ||
-                physical_bytes != e.physical_bytes ||
-                mode_id != e.mode_id ||
-                codec_id != e.codec_id ||
-                num_tokens != e.num_tokens ||
-                num_kv_heads != e.num_kv_heads ||
-                head_dim != e.head_dim ||
-                payload_crc32 != e.payload_crc32) {
-                close_dst(); close_src(); unlink_path(slab_tmp);
-                stats.fail_page_id = e.page_id;
-                return finish(-2);
-            }
-            if (verify_crc) {
-                const uint32_t got_crc = crc32_ieee_fast(frame + kKv29HdrBytes, e.physical_bytes);
-                if (got_crc != e.payload_crc32) {
-                    close_dst(); close_src(); unlink_path(slab_tmp);
-                    stats.fail_page_id = e.page_id;
-                    return finish(-2);
-                }
-            }
             unique_new_off[ui] = new_slab_bytes;
-            new_slab_bytes += frame_len;
-            if (frame_len >= kCompactWriteBufBytes) {
-                if (!write_buf.empty()) {
-                    if (!dst_write(write_buf.data(), write_buf.size())) {
-                        close_dst(); close_src(); unlink_path(slab_tmp);
-                        return finish(-4);
-                    }
-                    write_buf.clear();
-                }
-                if (!dst_write(frame, static_cast<size_t>(frame_len))) {
-                    close_dst(); close_src(); unlink_path(slab_tmp);
-                    return finish(-4);
-                }
-            } else {
-                write_buf.insert(write_buf.end(), frame, frame + static_cast<size_t>(frame_len));
-                if (write_buf.size() >= kCompactWriteBufBytes) {
-                    if (!dst_write(write_buf.data(), write_buf.size())) {
-                        close_dst(); close_src(); unlink_path(slab_tmp);
-                        return finish(-4);
-                    }
-                    write_buf.clear();
-                }
-            }
+            new_slab_bytes += kKv29HdrBytes + static_cast<uint64_t>(e.physical_bytes);
+        }
+        // Write contiguous CompactRun directly from TLS copy_buf (zero write_buf double-copy!).
+        if (!dst_write(tl_compact_copy.data(), static_cast<size_t>(run.len))) {
+            close_dst();
+            close_src();
+            unlink_path(slab_tmp);
+            return finish(-4);
         }
     }
-    if (!write_buf.empty() && !dst_write(write_buf.data(), write_buf.size())) {
-        close_dst(); close_src(); unlink_path(slab_tmp);
-        return finish(-4);
-    }
-    write_buf.clear();
     if (!dst_fsync()) {
         close_dst(); close_src(); unlink_path(slab_tmp);
         return finish(-4);
@@ -7837,71 +8437,13 @@ NEXUS_API int32_t nexus_vault_compact_slab(
     stats.new_slab_bytes = new_slab_bytes;
     stats.reclaimed_bytes = (stats.old_slab_bytes > new_slab_bytes) ? (stats.old_slab_bytes - new_slab_bytes) : 0ull;
 
-    // Phase 1b: stream 16B NXKI2900 header + 64B WAL records in 4 MiB buffer
-    uint8_t wal_hdr[16] = {};
-    std::memcpy(wal_hdr, "NXKI2900", 8u);
-    write_u32_le_ptr(wal_hdr + 8u, 1u);
-    write_u32_le_ptr(wal_hdr + 12u, 0u);
-    write_buf.insert(write_buf.end(), wal_hdr, wal_hdr + sizeof(wal_hdr));
-
-#if defined(_WIN32)
-    HANDLE wal_h = ::CreateFileW(
-        wal_tmp.c_str(), GENERIC_WRITE, 0u, nullptr, CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (wal_h == INVALID_HANDLE_VALUE) {
-        unlink_path(slab_tmp);
-        return finish(-4);
-    }
-    auto close_wal = [&]() noexcept {
-        if (wal_h != INVALID_HANDLE_VALUE) { ::CloseHandle(wal_h); wal_h = INVALID_HANDLE_VALUE; }
-    };
-    auto wal_write = [&](const uint8_t* p, size_t n) noexcept -> bool { return win_write_all(wal_h, p, n); };
-    auto wal_fsync = [&]() noexcept -> bool { return !do_fsync || (::FlushFileBuffers(wal_h) != 0); };
-#else
-    int wal_fd = ::open(wal_tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (wal_fd < 0) {
-        unlink_path(slab_tmp);
-        return finish(-4);
-    }
-    auto close_wal = [&]() noexcept {
-        if (wal_fd >= 0) { ::close(wal_fd); wal_fd = -1; }
-    };
-    auto wal_write = [&](const uint8_t* p, size_t n) noexcept -> bool { return posix_write_all(wal_fd, p, n); };
-    auto wal_fsync = [&]() noexcept -> bool { return !do_fsync || posix_fsync_fd(wal_fd); };
-#endif
-
-    uint32_t wal_crc = 0u;
+    // Phase 1b: stream 16B NXKI2900 header + 64B WAL records in TLS 4 MiB buffer
     uint64_t new_wal_bytes = 0ull;
-    for (uint32_t i = 0u; i < num_entries; ++i) {
-        const uint64_t new_off = unique_new_off[entry_unique_slot[i]];
-        if (out_new_offsets) out_new_offsets[i] = new_off;
-        uint8_t rec[64];
-        compact_pack_wal_record(entries[i], new_off, rec);
-        write_buf.insert(write_buf.end(), rec, rec + sizeof(rec));
-        if (write_buf.size() >= kCompactWriteBufBytes) {
-            wal_crc = crc32_ieee_update(wal_crc, write_buf.data(), write_buf.size());
-            new_wal_bytes += static_cast<uint64_t>(write_buf.size());
-            if (!wal_write(write_buf.data(), write_buf.size())) {
-                close_wal(); unlink_path(wal_tmp); unlink_path(slab_tmp);
-                return finish(-4);
-            }
-            write_buf.clear();
-        }
-    }
-    if (!write_buf.empty()) {
-        wal_crc = crc32_ieee_update(wal_crc, write_buf.data(), write_buf.size());
-        new_wal_bytes += static_cast<uint64_t>(write_buf.size());
-        if (!wal_write(write_buf.data(), write_buf.size())) {
-            close_wal(); unlink_path(wal_tmp); unlink_path(slab_tmp);
-            return finish(-4);
-        }
-        write_buf.clear();
-    }
-    if (!wal_fsync()) {
-        close_wal(); unlink_path(wal_tmp); unlink_path(slab_tmp);
+    uint32_t wal_crc = 0u;
+    if (write_wal_stream(unique_new_off, new_wal_bytes, wal_crc) != 0) {
+        unlink_path(slab_tmp);
         return finish(-4);
     }
-    close_wal();
     stats.new_wal_bytes = new_wal_bytes;
     stats.wal_crc32 = wal_crc;
 
@@ -7913,9 +8455,10 @@ NEXUS_API int32_t nexus_vault_compact_slab(
         write_u64_le_ptr(cm + 16u, new_wal_bytes);
         write_u32_le_ptr(cm + 24u, wal_crc);
 #if defined(_WIN32)
+        // Remove redundant FILE_FLAG_WRITE_THROUGH since FlushFileBuffers handles durability below.
         HANDLE cm_h = ::CreateFileW(
             commit_path.c_str(), GENERIC_WRITE, 0u, nullptr, CREATE_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL | (do_fsync ? FILE_FLAG_WRITE_THROUGH : 0u), nullptr);
+            FILE_ATTRIBUTE_NORMAL, nullptr);
         if (cm_h == INVALID_HANDLE_VALUE) {
             unlink_path(wal_tmp); unlink_path(slab_tmp);
             return finish(-4);

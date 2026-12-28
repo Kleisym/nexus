@@ -103,6 +103,21 @@ int32_t ggml_nexus_try_head_topk_q4_0(
     NexusHeadStats* out_stats_or_null
 );
 
+/* Certified exact Q4_0_4X4 LM-head Top-K (100% recall vs exact dense logits).
+ * Returns 1=executed, 0=fallback (cols%32 != 0 or bad args), <0=err.
+ */
+int32_t ggml_nexus_try_head_topk_q4_0_4x4(
+    const void* w_q4_0_4x4,
+    uint32_t vocab_size,
+    uint32_t cols,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+);
+
 /* Returns 1 if speculative decoding should be disabled (set n_rs_seq=0), else 0. */
 int32_t ggml_nexus_spec_should_disable(
     const NexusSpecGateConfig* cfg,

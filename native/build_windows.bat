@@ -61,14 +61,14 @@ cl /nologo /std:c++20 /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /arch:AVX2 /DNEXUS_BUIL
    "%SCRIPT_DIR%nexus_xplane.cpp" "%SCRIPT_DIR%nexus_quant_kernels.cpp" ^
    "%SCRIPT_DIR%nexus_kv_kernels.cpp" "%SCRIPT_DIR%nexus_nexter.cpp" ^
    "%SCRIPT_DIR%nexus_guard.cpp" "%SCRIPT_DIR%nexus_ggml_bridge.cpp" ^
-   "%SCRIPT_DIR%nexus_sam.cpp" !EXTRA_OBJS! ^
+   "%SCRIPT_DIR%nexus_sam.cpp" !EXTRA_OBJS! Synchronization.lib ^
    /Fo:"%BUILD_DIR%\\" ^
    /Fe:"%BUILD_DIR%\nexus_core.dll"
 if errorlevel 1 exit /b %errorlevel%
 
 echo === Building nexus_tests.exe ===
 cl /nologo /std:c++20 /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /arch:AVX2 /I"%SCRIPT_DIR%." ^
-   "%SCRIPT_DIR%nexus_tests.cpp" "%BUILD_DIR%\nexus_core.lib" ^
+   "%SCRIPT_DIR%nexus_tests.cpp" "%BUILD_DIR%\nexus_core.lib" Synchronization.lib ^
    /Fo:"%BUILD_DIR%\\" ^
    /Fe:"%BUILD_DIR%\nexus_tests.exe"
 if errorlevel 1 exit /b %errorlevel%

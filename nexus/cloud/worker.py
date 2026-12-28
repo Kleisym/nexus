@@ -53,6 +53,8 @@ from ..native_ffi import (
 )
 from .protocol import (
     DEFAULT_SHM_SLAB_BYTES,
+    DTYPE_BF16,
+    DTYPE_FP32,
     ENC_TO_QTYPE,
     FLAG_BF16_X,
     FLAG_ERR,
@@ -62,6 +64,7 @@ from .protocol import (
     HOST_BOOT_ID,
     LOCAL_HOST_NAMES,
     MAX_FRAME_PAYLOAD_BYTES,
+    NXC2_MAGIC_REQ,
     NXC2_MAGIC_RSP,
     OP_AUTH_HANDSHAKE,
     OP_CAP_RENEW,
@@ -74,6 +77,7 @@ from .protocol import (
     OP_NXAR_PUT,
     OP_PEER_TELEMETRY,
     OP_PING,
+    OP_PIPELINE_FORWARD,
     OP_PREFETCH_HINT,
     OP_SHARD_STATUS,
     OP_SHUTDOWN,
@@ -89,6 +93,7 @@ from .protocol import (
     STATUS_OK,
     STATUS_PAYLOAD_TOO_LARGE,
     STATUS_REPLAY_DETECTED,
+    STATUS_ROUTE_FAILED,
     TENSOR_ENC_BF16,
     TENSOR_ENC_BF16_X12,
     Nxc2Header,
@@ -105,6 +110,7 @@ from .protocol import (
     load_security_types,
     make_frame_parts,
     open_cached_shm,
+    pack_pipeline_forward_payload,
     pack_shm_ref,
     read_frame,
     register_shm_doorbell,
@@ -112,6 +118,7 @@ from .protocol import (
     tune_tcp_socket,
     unpack_moe_batch_payload,
     unpack_nxar_put_payload,
+    unpack_pipeline_forward_payload,
     unpack_prefetch_list,
     unpack_shm_ref,
     unpack_tensor_put_payload,
@@ -134,6 +141,7 @@ _OP_REQUIRED_SCOPE: dict[int, str] = {
     OP_DENSE_LINEAR: "compute",
     OP_MOE_BATCH: "compute",
     OP_NEXTER_JOB: "compute",
+    OP_PIPELINE_FORWARD: "compute",
     OP_CRDT_GOSSIP: "mesh",
     OP_TIER_MIGRATE: "admin",
     OP_SHUTDOWN: "admin",
@@ -448,6 +456,7 @@ class NexusWorkerServer:
         self._shm_rx_cache: dict[str, ShmRingSlab] = {}
         self._doorbell_ids: set[str] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._fwd_peers: dict[str, dict[str, Any]] = {}
 
         # Advertise self in replicated CRDT
         _crdt_upsert_peer_safe(self.crdt, node_id, {"node_id": node_id, "alive": True, "threads": self.threads})
@@ -754,7 +763,7 @@ class NexusWorkerServer:
         session_key = hkdf_sha256(ikm, salt=salt, info=b"nxc2-session-v1", length=32)
         cap_tok = self._issue_capability(client_id, req_scopes)
         cap_dict = cap_tok.to_dict() if hasattr(cap_tok, "to_dict") else {"subject": client_id, "scopes": req_scopes}
-        ticket_out = self._build_session_ticket(client_id, req_scopes)
+        ticket_out = self._build_session_ticket(client_id, req_scopes) if req.get("want_ticket", False) else ""
 
         srv_transcript = f"{self.node_id}|{client_id}|{nonce}|{server_nonce}".encode("utf-8")
         srv_mac = hmac.new(session_key, srv_transcript, hashlib.sha256).hexdigest()
@@ -826,11 +835,12 @@ class NexusWorkerServer:
             "host_boot_id": HOST_BOOT_ID,
             "same_host": same_host,
             "capability_token": cap_dict,
-            "session_ticket": ticket_out,
             "crdt_digest": crdt_digest,
             "capabilities": self._build_capabilities_payload(include_vault=False, crdt_digest=crdt_digest),
             "telemetry": self._build_lightweight_telemetry_dict(crdt_digest=crdt_digest),
         }
+        if ticket_out:
+            rsp["session_ticket"] = ticket_out
         if shm_tx_name:
             rsp["shm_tx_name"] = shm_tx_name
         if doorbell_id:
@@ -969,6 +979,320 @@ class NexusWorkerServer:
             self.ops_completed += 1
             return STATUS_OK, json.dumps({"job": job, **res}).encode("utf-8")
         return STATUS_BAD_PAYLOAD, json.dumps({"error": f"unknown_job:{job}"}).encode("utf-8")
+
+    @staticmethod
+    def _parse_host_port(hp: str) -> tuple[str, int]:
+        s = hp.strip()
+        if s.startswith("tcp://"):
+            s = s[6:]
+        if s.startswith("["):
+            rb = s.find("]")
+            if rb < 0 or rb + 2 >= len(s) or s[rb + 1] != ":":
+                raise ValueError(f"invalid_stage_endpoint:{hp}")
+            return s[1:rb], int(s[rb + 2 :])
+        host, port_s = s.rsplit(":", 1)
+        return host, int(port_s)
+
+    async def _forward_pipeline_rpc(
+        self,
+        host_port: str,
+        req_hdr: Nxc2Header,
+        req_payload: bytes,
+        *,
+        timeout: float = 15.0,
+    ) -> tuple[Nxc2Header, bytes]:
+        """Forward one pipeline hop over a cached per-peer TCP connection with independent per-hop auth."""
+        for attempt in range(2):
+            entry = self._fwd_peers.get(host_port)
+            if entry is None:
+                host, port = self._parse_host_port(host_port)
+                if host in LOCAL_HOST_NAMES:
+                    raw_sock = create_tuned_loopback_socket(host, port, is_server=False)
+                    try:
+                        await asyncio.wait_for(asyncio.get_running_loop().sock_connect(raw_sock, (host, port)), timeout=timeout)
+                        reader, writer = await asyncio.wait_for(
+                            asyncio.open_connection(sock=raw_sock, limit=64 * 1024 * 1024), timeout=timeout
+                        )
+                    except Exception:
+                        raw_sock.close()
+                        raise
+                else:
+                    reader, writer = await asyncio.wait_for(
+                        asyncio.open_connection(host, port, limit=64 * 1024 * 1024), timeout=timeout
+                    )
+                    sock = writer.get_extra_info("socket")
+                    if sock is not None:
+                        tune_tcp_socket(sock, is_loopback=False)
+                entry = {
+                    "reader": reader,
+                    "writer": writer,
+                    "lock": asyncio.Lock(),
+                    "session_key": None,
+                    "mac_scheme": "hmac_sha256",
+                    "authenticated": not self.require_auth,
+                    "next_req_id": 1,
+                }
+                self._fwd_peers[host_port] = entry
+
+            lock: asyncio.Lock = entry["lock"]
+            async with lock:
+                try:
+                    reader = entry["reader"]
+                    writer = entry["writer"]
+                    if self.require_auth and not entry["authenticated"]:
+                        nonce = secrets.token_hex(16)
+                        ts = time.time()
+                        tx = f"{self.node_id}|{nonce}|{ts:.3f}".encode("utf-8")
+                        auth_req: dict[str, Any] = {
+                            "node_id": self.node_id,
+                            "nonce": nonce,
+                            "timestamp": ts,
+                            "scopes": ["*"],
+                            "mac_scheme": "hmac_sha256",
+                            "local_host": False,
+                        }
+                        if not self.cluster_secret:
+                            raise PermissionError("forward_auth_missing_cluster_secret")
+                        psk = self._cap_signing_key
+                        auth_req["client_mac"] = hmac.new(psk, tx, hashlib.sha256).hexdigest()
+                        ar_rid = int(entry["next_req_id"])
+                        entry["next_req_id"] = ar_rid + 1
+                        ar_parts, ar_len = make_frame_parts(
+                            magic=NXC2_MAGIC_REQ,
+                            op=OP_AUTH_HANDSHAKE,
+                            req_id=ar_rid,
+                            payload=json.dumps(auth_req, separators=(",", ":")).encode("utf-8"),
+                        )
+                        write_frame_parts(writer, ar_parts, ar_len)
+                        await writer.drain()
+                        ar_hdr, ar_body = await asyncio.wait_for(
+                            read_frame(reader, max_payload_bytes=self.max_payload_bytes), timeout=timeout
+                        )
+                        if ar_hdr.status != STATUS_OK:
+                            raise PermissionError(f"forward_auth_failed_status={ar_hdr.status}")
+                        ar_json = json.loads(ar_body.decode("utf-8"))
+                        srv_nonce = str(ar_json.get("server_nonce", ""))
+                        srv_node = str(ar_json.get("node_id", ""))
+                        srv_mac = str(ar_json.get("server_mac", ""))
+                        skey = hkdf_sha256(psk, salt=f"{nonce}:{srv_nonce}".encode("utf-8"), info=b"nxc2-session-v1", length=32)
+                        exp_mac = hmac.new(skey, f"{srv_node}|{self.node_id}|{nonce}|{srv_nonce}".encode("utf-8"), hashlib.sha256).hexdigest()
+                        if not srv_mac or not hmac.compare_digest(srv_mac, exp_mac):
+                            raise PermissionError("forward_auth_server_mac_mismatch")
+                        entry["session_key"] = skey
+                        entry["authenticated"] = True
+
+                    rid = int(entry["next_req_id"])
+                    entry["next_req_id"] = rid + 1
+                    use_key = entry["session_key"] if self.require_auth else None
+                    parts, body_len = make_frame_parts(
+                        magic=NXC2_MAGIC_REQ,
+                        op=req_hdr.op,
+                        req_id=rid,
+                        payload=req_payload,
+                        flags=req_hdr.flags,
+                        layer_id=req_hdr.layer_id,
+                        m_tokens=req_hdr.m_tokens,
+                        hidden_dim=req_hdr.hidden_dim,
+                        ffn_dim=req_hdr.ffn_dim,
+                        n_routes=req_hdr.n_routes,
+                        compute_ms=req_hdr.compute_ms,
+                        session_key=use_key,
+                        mac_scheme="hmac_sha256",
+                    )
+                    write_frame_parts(writer, parts, body_len)
+                    await writer.drain()
+                    rsp_hdr, rsp_body = await asyncio.wait_for(
+                        read_frame(reader, max_payload_bytes=self.max_payload_bytes), timeout=timeout
+                    )
+                    if use_key is not None and rsp_hdr.is_signed:
+                        unwrapped, ok = verify_frame_payload(
+                            rsp_body,
+                            signed=True,
+                            session_key=use_key,
+                            aad=header_auth_aad(rsp_hdr),
+                            require_signed=True,
+                            zero_copy=False,
+                        )
+                        if not ok:
+                            raise PermissionError("peer_mac_verify_failed")
+                        rsp_body = bytes(unwrapped)
+                    return rsp_hdr, rsp_body
+                except Exception:
+                    self._fwd_peers.pop(host_port, None)
+                    try:
+                        writer.close()
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+                    if attempt == 0:
+                        continue
+                    raise
+        raise ConnectionError(f"forward_exhausted:{host_port}")
+
+    async def _handle_pipeline_forward(
+        self,
+        hdr: Nxc2Header,
+        payload: bytes | memoryview,
+    ) -> tuple[int, int, bytes, float]:
+        t0 = time.perf_counter()
+        try:
+            meta, stages, act_mv = unpack_pipeline_forward_payload(payload)
+        except Exception as exc:
+            return STATUS_BAD_PAYLOAD, FLAG_ERR, json.dumps({"error": str(exc)}).encode("utf-8"), 0.0
+
+        cur_stage = meta["cur_stage"]
+        n_stages = meta["n_stages"]
+        ttl_hops = meta["ttl_hops"]
+        act_dtype = meta["act_dtype"]
+        reply_mode = meta["reply_mode"]
+        sd = stages[cur_stage]
+        elem_sz = 4 if act_dtype == DTYPE_FP32 else 2
+        m_tokens = hdr.m_tokens
+        stage_op = sd.op if sd.op else OP_DENSE_LINEAR
+
+        try:
+            if stage_op == OP_DENSE_LINEAR:
+                if sd.cols <= 0 or (len(act_mv) % (sd.cols * elem_sz)) != 0:
+                    raise ValueError("pipeline_act_shape_mismatch")
+                m_tokens = len(act_mv) // (sd.cols * elem_sz)
+                if act_dtype == DTYPE_FP32:
+                    x_f32 = np.frombuffer(act_mv, dtype=np.float32).reshape(m_tokens, sd.cols)
+                else:
+                    x_f32 = bf16_u16_to_f32(np.frombuffer(act_mv, dtype=np.uint16).reshape(m_tokens, sd.cols))
+                key = self.id_to_key.get(sd.tensor_id)
+                if not key or not self.vault.has_shard(key):
+                    hdr.layer_id = cur_stage
+                    hdr.aux_u64 = cur_stage
+                    return STATUS_ROUTE_FAILED, FLAG_ERR, b'{"error":"local_stage_missing"}', 0.0
+                y_f32 = np.ascontiguousarray(await asyncio.to_thread(self.vault.gemm_shard, key, x_f32), dtype=np.float32)
+                if sd.act_mode == 1:
+                    y_f32 = y_f32 / (1.0 + np.exp(-np.clip(y_f32, -30.0, 30.0)))
+                elif sd.act_mode == 2:
+                    import math as _m
+
+                    y_f32 = (0.5 * y_f32 * (1.0 + np.vectorize(_m.erf, otypes=[np.float32])(y_f32 * 0.7071067811865475))).astype(np.float32)
+                elif sd.act_mode == 3 and y_f32.shape == x_f32.shape:
+                    y_f32 = y_f32 + x_f32
+                out_cols = int(y_f32.shape[1])
+            elif stage_op == OP_MOE_BATCH:
+                moe_hdr = Nxc2Header(
+                    magic=hdr.magic,
+                    version=hdr.version,
+                    op=OP_MOE_BATCH,
+                    flags=FLAG_BF16_X | FLAG_FP32_Y,
+                    req_id=hdr.req_id,
+                    layer_id=sd.layer_id,
+                    expert_id=0,
+                    m_tokens=m_tokens,
+                    hidden_dim=sd.cols,
+                    ffn_dim=sd.rows,
+                    n_routes=hdr.n_routes,
+                    payload_bytes=len(act_mv),
+                    status=0,
+                    reserved=0,
+                    compute_ms=0.0,
+                    aux_u64=0,
+                    pad_u32=0,
+                )
+                st_m, body_m, _ = await asyncio.to_thread(self._handle_moe_batch, moe_hdr, bytes(act_mv))
+                if st_m != STATUS_OK:
+                    hdr.layer_id = cur_stage
+                    hdr.aux_u64 = cur_stage
+                    return STATUS_ROUTE_FAILED, FLAG_ERR, b'{"error":"local_moe_stage_failed"}', 0.0
+                y_f32 = np.frombuffer(body_m, dtype=np.float32).reshape(m_tokens, -1)
+                out_cols = int(y_f32.shape[1])
+            else:
+                hdr.layer_id = cur_stage
+                hdr.aux_u64 = cur_stage
+                return STATUS_ROUTE_FAILED, FLAG_ERR, b'{"error":"unsupported_pipeline_stage_op"}', 0.0
+        except Exception as exc:
+            hdr.layer_id = cur_stage
+            hdr.aux_u64 = cur_stage
+            return STATUS_ROUTE_FAILED, FLAG_ERR, json.dumps({"error": str(exc), "failed_stage": cur_stage}).encode("utf-8"), 0.0
+
+        self.ops_completed += 1
+        total_ms = float(hdr.compute_ms) + (time.perf_counter() - t0) * 1000.0
+        if act_dtype == DTYPE_BF16:
+            y_wire = f32_to_bf16_u16(y_f32).tobytes()
+            y_flag = 0
+        else:
+            y_wire = np.ascontiguousarray(y_f32, dtype=np.float32).tobytes()
+            y_flag = FLAG_FP32_Y
+
+        if cur_stage + 1 >= n_stages:
+            ret_fp32 = (act_dtype == DTYPE_FP32) or bool(hdr.flags & FLAG_FP32_Y)
+            if ret_fp32:
+                out_bytes = np.ascontiguousarray(y_f32, dtype=np.float32).tobytes()
+                out_flags = FLAG_FP32_Y
+            else:
+                out_bytes = y_wire
+                out_flags = 0
+            hdr.layer_id = sd.layer_id
+            hdr.m_tokens = m_tokens
+            hdr.hidden_dim = out_cols
+            hdr.aux_u64 = cur_stage
+            return STATUS_OK, out_flags, out_bytes, total_ms
+
+        next_stage = cur_stage + 1
+        next_sd = stages[next_stage]
+        fwd_payload = pack_pipeline_forward_payload(
+            stages,
+            y_wire,
+            cur_stage=next_stage,
+            ttl_hops=ttl_hops - 1,
+            act_dtype=act_dtype,
+            reply_mode=reply_mode,
+        )
+        fwd_hdr = Nxc2Header(
+            magic=NXC2_MAGIC_REQ,
+            version=2,
+            op=OP_PIPELINE_FORWARD,
+            flags=hdr.flags,
+            req_id=0,
+            layer_id=next_sd.layer_id,
+            expert_id=0,
+            m_tokens=m_tokens,
+            hidden_dim=next_sd.cols,
+            ffn_dim=next_sd.rows,
+            n_routes=0,
+            payload_bytes=len(fwd_payload),
+            status=0,
+            reserved=0,
+            compute_ms=total_ms,
+            aux_u64=0,
+            pad_u32=0,
+        )
+        try:
+            peer_rsp, peer_body = await self._forward_pipeline_rpc(next_sd.host_port, fwd_hdr, fwd_payload)
+        except Exception as exc:
+            hdr.layer_id = next_stage
+            hdr.m_tokens = m_tokens
+            hdr.hidden_dim = out_cols
+            hdr.aux_u64 = cur_stage
+            if reply_mode == 1:
+                err_j = json.dumps({
+                    "error": str(exc),
+                    "failed_stage": next_stage,
+                    "last_completed_stage": cur_stage,
+                    "y_bytes": len(y_wire),
+                }).encode("utf-8")
+                return STATUS_ROUTE_FAILED, FLAG_ERR | y_flag, err_j, total_ms
+            return STATUS_ROUTE_FAILED, FLAG_ERR | y_flag, y_wire, total_ms
+
+        if peer_rsp.status != STATUS_OK or (peer_rsp.flags & FLAG_ERR):
+            hdr.layer_id = peer_rsp.layer_id
+            hdr.m_tokens = m_tokens
+            hdr.hidden_dim = out_cols
+            hdr.aux_u64 = cur_stage
+            if reply_mode == 1:
+                return STATUS_ROUTE_FAILED, FLAG_ERR | y_flag, peer_body, float(peer_rsp.compute_ms)
+            return STATUS_ROUTE_FAILED, FLAG_ERR | y_flag, y_wire, float(peer_rsp.compute_ms)
+
+        hdr.layer_id = peer_rsp.layer_id
+        hdr.m_tokens = peer_rsp.m_tokens
+        hdr.hidden_dim = peer_rsp.hidden_dim
+        hdr.aux_u64 = peer_rsp.aux_u64
+        return STATUS_OK, peer_rsp.flags, peer_body, float(peer_rsp.compute_ms)
 
     async def _send_response(
         self,
@@ -1203,6 +1527,8 @@ class NexusWorkerServer:
                             rsp_parts = (hdr_g, desc_g, blob_g)
                 elif hdr.op == OP_NEXTER_JOB:
                     status, rsp_payload = await asyncio.to_thread(self._handle_nexter_job, payload)
+                elif hdr.op == OP_PIPELINE_FORWARD:
+                    status, rsp_flags, rsp_payload, _pipe_ms = await self._handle_pipeline_forward(hdr, payload)
                 elif hdr.op == OP_TIER_MIGRATE:
                     req = json.loads(bytes(payload).decode("utf-8"))
                     if req.get("prefix"):
@@ -1287,12 +1613,12 @@ class NexusWorkerServer:
                 rsp_mac_data.release()
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        sock = writer.get_extra_info("socket")
-        if sock is not None:
-            tune_tcp_socket(sock)
         peername = writer.get_extra_info("peername")
         peer_ip = str(peername[0]) if (isinstance(peername, (tuple, list)) and peername) else ""
         peer_is_loopback = is_loopback_ip(peer_ip)
+        sock = writer.get_extra_info("socket")
+        if sock is not None and not (peer_is_loopback and self.host in LOCAL_HOST_NAMES):
+            tune_tcp_socket(sock, is_loopback=peer_is_loopback)
         write_lock = asyncio.Lock()
         conn_id = id(writer)
         self._client_writers.add(writer)
@@ -1472,6 +1798,14 @@ class NexusWorkerServer:
             except Exception:
                 pass
 
+        for ent in list(self._fwd_peers.values()):
+            w = ent.get("writer")
+            if w is not None:
+                try:
+                    w.close()
+                except Exception:
+                    pass
+        self._fwd_peers.clear()
         if self._shm_tx is not None:
             self._shm_tx.close()
             self._shm_tx = None

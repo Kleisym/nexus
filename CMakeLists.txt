@@ -38,6 +38,11 @@ add_executable(nexus_tests
 )
 target_link_libraries(nexus_tests PRIVATE nexus_core)
 
+if(WIN32)
+    target_link_libraries(nexus_core PRIVATE Synchronization)
+    target_link_libraries(nexus_tests PRIVATE Synchronization)
+endif()
+
 if(MSVC)
     target_compile_options(nexus_core PRIVATE /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /W3 /arch:AVX2)
     target_compile_options(nexus_tests PRIVATE /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /W3 /arch:AVX2)

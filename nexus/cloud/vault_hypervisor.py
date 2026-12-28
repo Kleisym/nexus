@@ -18,6 +18,7 @@ import os
 import threading
 import time
 import urllib.request
+import weakref
 import zlib
 from collections import OrderedDict, deque
 from dataclasses import dataclass
@@ -55,6 +56,85 @@ _NEXTER_VAULT_CACHE: tuple[Any, Any, Any, Any] | None = None
 _HOST_UNIT_LOCK = threading.Lock()
 _HOST_UNIT_CACHE: dict[tuple[int, str, float], tuple[float, dict[str, Any]]] = {}
 _HOST_UNIT_TTL_S = 10.0
+
+# Single process-wide lazy write-behind daemon thread (replaces per-vault OS threads).
+_SHARED_WB_LOCK = threading.Lock()
+_SHARED_WB_CV = threading.Condition(_SHARED_WB_LOCK)
+_SHARED_WB_QUEUE: deque[tuple[weakref.ref[Any], str, bytes, bytes, int, int]] = deque()
+_SHARED_WB_THREAD: threading.Thread | None = None
+
+
+def _shared_wb_loop() -> None:
+    while True:
+        batch: list[tuple[weakref.ref[Any], str, bytes, bytes, int, int]] = []
+        with _SHARED_WB_CV:
+            while not _SHARED_WB_QUEUE:
+                _SHARED_WB_CV.wait()
+            while _SHARED_WB_QUEUE:
+                batch.append(_SHARED_WB_QUEUE.popleft())
+
+        by_vault: dict[int, tuple[Any, list[tuple[str, bytes, bytes, int, int]]]] = {}
+        for vref, key, desc_b, blob_b, offset, gen in batch:
+            vault = vref()
+            if vault is None:
+                continue
+            vid = id(vault)
+            ent = by_vault.get(vid)
+            if ent is None:
+                by_vault[vid] = (vault, [(key, desc_b, blob_b, offset, gen)])
+            else:
+                ent[1].append((key, desc_b, blob_b, offset, gen))
+
+        for vault, items in by_vault.values():
+            max_gen = 0
+            try:
+                crcs: list[int] = [_fast_crc32(blob_b) for _, _, blob_b, _, _ in items]
+                with vault._lock:
+                    for (key, _, _, _, gen), crc in zip(items, crcs):
+                        if gen > max_gen:
+                            max_gen = gen
+                        meta = vault._index.get(key)
+                        if meta is not None and meta.crc32 == 0:
+                            meta.crc32 = crc
+                nxar_vault = vault._ensure_nxar_vault() if vault._has_nxar_put_blob else None
+                with vault._io_lock:
+                    if not vault._wb_stop:
+                        fp = vault._ensure_data_fp()
+                        for key, desc_b, blob_b, offset, _gen in items:
+                            if nxar_vault is not None and vault._has_nxar_put_blob:
+                                try:
+                                    nxar_vault.put_blob(key, blob_b, desc_b)
+                                except Exception:
+                                    pass
+                            fp.seek(offset)
+                            fp.write(blob_b)
+                            end_pos = offset + len(blob_b)
+                            if end_pos > vault._data_size:
+                                vault._data_size = end_pos
+                        fp.flush()
+            except Exception:
+                for _k, _d, _b, _o, gen in items:
+                    if gen > max_gen:
+                        max_gen = gen
+            finally:
+                if max_gen > 0:
+                    with _SHARED_WB_CV:
+                        if max_gen > vault._wb_done_gen:
+                            vault._wb_done_gen = max_gen
+                        _SHARED_WB_CV.notify_all()
+
+
+def _ensure_shared_wb_thread() -> None:
+    global _SHARED_WB_THREAD
+    with _SHARED_WB_LOCK:
+        if _SHARED_WB_THREAD is None or not _SHARED_WB_THREAD.is_alive():
+            th = threading.Thread(
+                target=_shared_wb_loop,
+                daemon=True,
+                name="nxvault-shared-wb",
+            )
+            _SHARED_WB_THREAD = th
+            th.start()
 
 
 def _volume_cache_key(disk_path: str) -> str:
@@ -167,12 +247,9 @@ class NexusVaultHypervisor:
         else:
             self._data_size = os.path.getsize(self.data_path) if os.path.exists(self.data_path) else 0
         self._logical_data_end: int = self._data_size
-        self._wb_lock = threading.Lock()
-        self._wb_cv = threading.Condition(self._wb_lock)
-        self._wb_queue: deque[tuple[str, bytes, bytes, int]] = deque()
-        self._wb_busy: bool = False
+        self._wb_enqueued_gen: int = 0
+        self._wb_done_gen: int = 0
         self._wb_stop: bool = False
-        self._wb_thread: threading.Thread | None = None
         self._cached_unit_dict: dict[str, Any] | None = None
         self._cached_unit_ts: float = 0.0
 
@@ -457,68 +534,16 @@ class NexusVaultHypervisor:
         return self._data_fp
 
     def _ensure_wb_thread(self) -> None:
-        with self._wb_lock:
-            if self._wb_thread is None and not self._wb_stop:
-                th = threading.Thread(
-                    target=self._wb_loop,
-                    daemon=True,
-                    name="nxvault-wb",
-                )
-                self._wb_thread = th
-                th.start()
-
-    def _wb_loop(self) -> None:
-        while True:
-            batch: list[tuple[str, bytes, bytes, int]] = []
-            with self._wb_cv:
-                while not self._wb_queue and not self._wb_stop:
-                    self._wb_cv.wait()
-                if not self._wb_queue and self._wb_stop:
-                    self._wb_busy = False
-                    self._wb_cv.notify_all()
-                    return
-                self._wb_busy = True
-                while self._wb_queue:
-                    batch.append(self._wb_queue.popleft())
-
-            try:
-                # Compute CRC32 off the asyncio event loop before writing to disk.
-                crcs: list[int] = [_fast_crc32(blob_b) for _, _, blob_b, _ in batch]
-                with self._lock:
-                    for (key, _, _, _), crc in zip(batch, crcs):
-                        meta = self._index.get(key)
-                        if meta is not None and meta.crc32 == 0:
-                            meta.crc32 = crc
-                nxar_vault = self._ensure_nxar_vault() if self._has_nxar_put_blob else None
-                with self._io_lock:
-                    fp = self._ensure_data_fp()
-                    for key, desc_b, blob_b, offset in batch:
-                        if nxar_vault is not None and self._has_nxar_put_blob:
-                            try:
-                                nxar_vault.put_blob(key, blob_b, desc_b)
-                            except Exception:
-                                pass
-                        fp.seek(offset)
-                        fp.write(blob_b)
-                        end_pos = offset + len(blob_b)
-                        if end_pos > self._data_size:
-                            self._data_size = end_pos
-                    fp.flush()
-            except Exception:
-                pass
-            finally:
-                with self._wb_cv:
-                    self._wb_busy = False
-                    if not self._wb_queue:
-                        self._wb_cv.notify_all()
+        _ensure_shared_wb_thread()
 
     def flush(self) -> None:
-        """Deterministically drain async write-behind NXAR blobs to disk."""
-        with self._wb_cv:
-            if self._wb_thread is None:
+        """Deterministically drain this vault's async write-behind NXAR blobs to disk."""
+        with _SHARED_WB_CV:
+            target = self._wb_enqueued_gen
+            if self._wb_done_gen >= target:
                 return
-            while self._wb_queue or self._wb_busy:
-                self._wb_cv.wait(timeout=0.05)
+            while self._wb_done_gen < target and not self._wb_stop:
+                _SHARED_WB_CV.wait(timeout=0.05)
 
     def _append_data(self, raw: bytes) -> int:
         self.flush()
@@ -568,11 +593,12 @@ class NexusVaultHypervisor:
                 codec="nxar_blob",
                 descriptor_b64=base64.b64encode(desc_b).decode("ascii") if desc_b else "",
             )
-            with self._wb_cv:
+            with _SHARED_WB_CV:
                 if not self._wb_stop:
-                    self._wb_queue.append((key, desc_b, blob_b, offset))
-                    self._wb_cv.notify()
-                    start_wb = self._wb_thread is None
+                    self._wb_enqueued_gen += 1
+                    _SHARED_WB_QUEUE.append((weakref.ref(self), key, desc_b, blob_b, offset, self._wb_enqueued_gen))
+                    _SHARED_WB_CV.notify()
+                    start_wb = _SHARED_WB_THREAD is None or not _SHARED_WB_THREAD.is_alive()
                 else:
                     start_wb = False
         if start_wb:
@@ -944,15 +970,11 @@ class NexusVaultHypervisor:
         if self._io_pool is not None:
             self._io_pool.shutdown(wait=True, cancel_futures=False)
             self._io_pool = None
-        wb_th: threading.Thread | None = None
-        with self._wb_cv:
+        self.flush()
+        with _SHARED_WB_CV:
             self._wb_stop = True
-            self._wb_cv.notify_all()
-            wb_th = self._wb_thread
-        if wb_th is not None:
-            wb_th.join()
+            _SHARED_WB_CV.notify_all()
         with self._lock:
-            self._wb_thread = None
             with self._io_lock:
                 if self._data_fp is not None:
                     try:

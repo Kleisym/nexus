@@ -18,6 +18,8 @@ from typing import Callable, Sequence
 
 import numpy as np
 
+from .. import native_ffi as _ffi
+
 
 def _softmax(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
     z = logits.astype(np.float64)
@@ -169,6 +171,12 @@ def verify_tree_exact(
     """
     if target_logits.shape[0] != tree.num_nodes:
         raise ValueError(f"Expected target_logits shape[0]=={tree.num_nodes}, got {target_logits.shape[0]}")
+    if temperature <= 0.0 and tree.num_nodes > 0 and target_logits.dtype == np.float32:
+        fn_verify = getattr(_ffi, "spec_verify_tree_greedy_f32", None)
+        if callable(fn_verify) and bool(getattr(_ffi, "native_available", False)):
+            nat_res = fn_verify(tree.parents, tree.token_ids, target_logits)
+            if nat_res is not None:
+                return nat_res
     if rng is None and temperature > 0.0:
         rng = np.random.default_rng()
 

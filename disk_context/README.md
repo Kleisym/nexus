@@ -1,4 +1,4 @@
-# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v37.0 SOLARIS)
+# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v38.0 HELIOS)
 
 An optional, self-contained package that keeps model KV context out of RAM on
 disk/NVMe with bit-exact lossless storage (`0` bit flips across all 65,536
@@ -42,6 +42,11 @@ with DiskContextStore(num_kv_heads=4, head_dim=64, config=cfg) as store:
 | `tiered_lossless` | `bf16_exact` | `balanced` | `16` | `64.0` | `1e-3` | `True` |
 | `tiered_q4_dense` | `fwht_q4` | `balanced` | `16` | `32.0` | `1e-3` | `True` |
 | `mobile_fast_l1` | `bf16_exact` | `fast` | `>=4` (L1 RAM) | `0.0` | `1e-3` | `True` (async bg write, zero sync `fsync`) |
+
+## v38.0 HELIOS In-Place Tail-Truncate Compaction & In-Register `Desc64`
+
+- **Crash-Safe Tail-Truncate Fast Path (`NEXUS_COMPACT_FLAG_ALLOW_TRUNCATE=8`):** Reclaims dead tail slab frames in-place via `nexus_vault_compact_slab` using TLS buffers, zero-copy run writes, and a 1-flush commit; `fsync=None` inherits `self.sync_on_checkpoint` (`compact_vault: 5.07 ms`, `details.elapsed_ms: 4.729 ms`, `1,393,031 B` reclaimed, CRC OK — `2.67×` faster vs v37 `13.536 ms` even under ~80–90% concurrent host load).
+- **In-Register `G_all==1` `Desc64` K/V Fusion:** Fuses single-group K/V decode and dot products directly in registers inside `nexus_kv_kernels.cpp` / `nexus_nexter.cpp` (`hot_l1_get_ms: 0.0008 ms`, `radix_prefix_hit: 0.022 ms` / `2,198.8×`).
 
 ## v37.0 SOLARIS Native Compactor & `Desc64` Additions
 

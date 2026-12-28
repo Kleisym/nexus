@@ -2991,11 +2991,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "37.0.0"
-    assert ver.CODENAME == "SOLARIS"
-    assert ver.VERSION_LABEL == "NEXUS v37.0 SOLARIS"
-    assert nexus.__version__ == "37.0.0"
-    assert cli_mod.__CLI_VERSION__ == "37.0.0"
+    assert ver.__version__ == "38.0.0"
+    assert ver.CODENAME == "HELIOS"
+    assert ver.VERSION_LABEL == "NEXUS v38.0 HELIOS"
+    assert nexus.__version__ == "38.0.0"
+    assert cli_mod.__CLI_VERSION__ == "38.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3003,8 +3003,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "37.0.0" and rh["codename"] == "SOLARIS"
-        assert rs["version"] == "37.0.0" and rs["codename"] == "SOLARIS"
+        assert rh["version"] == "38.0.0" and rh["codename"] == "HELIOS"
+        assert rs["version"] == "38.0.0" and rs["codename"] == "HELIOS"
     except ImportError:
         pass
 
@@ -3581,8 +3581,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "37.0.0" and CODENAME == "SOLARIS"
-    assert nexus.__version__ == "37.0.0"
+    assert __version__ == "38.0.0" and CODENAME == "HELIOS"
+    assert nexus.__version__ == "38.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -4709,3 +4709,231 @@ def test_54_v37_cube_startup_modelpool_dedup_and_onnx_route() -> None:
         assert pool.used_ram_bytes() == 500
         r_onnx = client.post("/v1/onnx/infer", json={"model": "missing", "inputs": {}})
         assert r_onnx.status_code in (404, 503)
+
+
+# ---------------------------------------------------------------------------
+# 55. v38.0 HELIOS — SpinPool Park/Steal & Q4_0_4X4 / Q4_0 HEAD v2 Recall
+# ---------------------------------------------------------------------------
+
+
+def test_55_v38_spinpool_and_q4_head_v2() -> None:
+    from nexus import native_ffi as ffi
+
+    _require_native(ffi)
+    ffi.pool_set_idle_spin_us_v1(0)
+    ffi.pool_park_v1()
+    ffi.pool_set_idle_spin_us_v1(150)
+
+    rng = np.random.default_rng(3855)
+    V, C, K = 1024, 256, 16
+    wf = rng.standard_normal((V, C), dtype=np.float32) * 0.05
+    qm = ffi.QuantMatrix.from_f32(wf, qtype=ffi.NEXUS_QTYPE_Q4_0)
+    qm4 = ffi.QuantMatrix.from_f32(wf, qtype=ffi.NEXUS_QTYPE_Q4_0_4X4)
+    x_outl = np.full((1, C), 0.01, dtype=np.float32)
+    x_outl[0, :32] = rng.standard_normal(32, dtype=np.float32) * 3.0
+
+    rc_ref, ids_ref, sc_ref, _ = ffi.head_q4_0_certified_topk(qm.data, V, C, x_outl, topk=K, index_handle=None)
+    assert rc_ref == 0 and ids_ref is not None and sc_ref is not None
+    got_4x4 = ffi.head_q4_0_4x4_certified_topk(qm4.data, V, C, x_outl, topk=K)
+    assert got_4x4 is not None
+    ids_4x4, sc_4x4, _ = got_4x4
+    assert np.array_equal(ids_4x4, ids_ref)
+    assert np.allclose(sc_4x4, sc_ref, atol=1e-4)
+
+    idx_ortho = ffi.q4_head_index_build_v2(qm.data, V, C, low_rank_r=16, mode_flags=ffi.NEXUS_Q4_HEAD_MODE_ORTHO)
+    idx_outl = ffi.q4_head_index_build_v2(qm.data, V, C, low_rank_r=0, mode_flags=ffi.NEXUS_Q4_HEAD_MODE_OUTLIER_GROUPS)
+    assert idx_ortho and idx_outl
+    try:
+        rc_o, ids_o, _, _ = ffi.head_q4_0_certified_topk(qm.data, V, C, x_outl, topk=K, index_handle=idx_ortho)
+        rc_g, ids_g, _, _ = ffi.head_q4_0_certified_topk(qm.data, V, C, x_outl, topk=K, index_handle=idx_outl)
+        assert rc_o == 0 and rc_g == 0
+        assert np.array_equal(ids_o, ids_ref)
+        assert np.array_equal(ids_g, ids_ref)
+    finally:
+        ffi.q4_head_index_free(idx_ortho)
+        ffi.q4_head_index_free(idx_outl)
+
+
+# ---------------------------------------------------------------------------
+# 56. v38.0 HELIOS — NXAR v8 encode out= Reuse & Exact Roundtrip
+# ---------------------------------------------------------------------------
+
+
+def test_56_v38_nxar_v8_encode_out_and_exact() -> None:
+    from nexus import native_ffi as ffi
+
+    _require_native(ffi)
+    rng = np.random.default_rng(3856)
+    arr = _fp32_to_bf16_u16(rng.standard_normal(262144, dtype=np.float32) * 0.04)
+    old_v8 = os.environ.get("NEXUS_NXAR_PREFER_V8")
+    try:
+        os.environ["NEXUS_NXAR_PREFER_V8"] = "1"
+        ref = ffi.rans_lohi_encode_bf16(arr)
+        out_buf = np.empty(arr.size * 2 + 1024, dtype=np.uint8)
+        nbytes = ffi.rans_lohi_encode_bf16(arr, out=out_buf)
+        assert isinstance(nbytes, int) and nbytes == len(ref)
+        assert bytes(memoryview(out_buf)[:nbytes]) == ref
+        assert ref[12] == 0xFD
+        dec = ffi.rans_lohi_decode_bf16(memoryview(out_buf)[:nbytes], arr.size)
+        assert np.array_equal(dec, arr)
+    finally:
+        if old_v8 is None:
+            os.environ.pop("NEXUS_NXAR_PREFER_V8", None)
+        else:
+            os.environ["NEXUS_NXAR_PREFER_V8"] = old_v8
+
+
+# ---------------------------------------------------------------------------
+# 57. v38.0 HELIOS — OpenCL v38 BF16-IO 4L Chain & Zero-Spill
+# ---------------------------------------------------------------------------
+
+
+def test_57_v38_opencl_bf16io_chains_and_cpp_worker() -> None:
+    from nexus import native_ffi as ffi
+
+    if not ffi.cloud_available:
+        pytest.skip("nexus_cloud shared library not available")
+    h = ffi.NexusCloudHandle("gpu://opencl:0")
+    try:
+        assert h.get_max_spill() == 0
+        rng = np.random.default_rng(3857)
+        H, I = 128, 256
+        w_g = rng.standard_normal((I, H), dtype=np.float32) * 0.04
+        w_u = rng.standard_normal((I, H), dtype=np.float32) * 0.04
+        w_d = rng.standard_normal((H, I), dtype=np.float32) * 0.04
+        rn = np.ones(H, dtype=np.float32)
+        tg = h.put_tensor_bf16(_fp32_to_bf16_u16(w_g), tensor_id=9001)
+        tu = h.put_tensor_bf16(_fp32_to_bf16_u16(w_u), tensor_id=9002)
+        td = h.put_tensor_bf16(_fp32_to_bf16_u16(w_d), tensor_id=9003)
+        x = rng.standard_normal((1, H), dtype=np.float32)
+        y_u64 = h.ffn_chain_bf16_x12_f32_u64([tg, tg], [tu, tu], [td, td], [rn, rn], x, H, I)
+        y_io = h.ffn_chain_bf16_x12_bf16io([tg, tg], [tu, tu], [td, td], [rn, rn], x, H, I)
+        assert np.all(np.isfinite(y_u64)) and np.all(np.isfinite(y_io))
+        cos = float(np.dot(y_u64.ravel(), y_io.ravel()) / max(np.linalg.norm(y_u64) * np.linalg.norm(y_io), 1e-12))
+        assert cos > 0.9999
+        assert int(h.gpu_info().get("vram_used_mb", 0)) >= 0
+    finally:
+        h.close()
+
+    if hasattr(ffi, "NexusCppWorkerHandle"):
+        with ffi.NexusCppWorkerHandle(node_id="t57-cpp", cluster_secret="s" * 32, require_auth=True) as w:
+            assert w.port > 0
+            st = w.stats_json()
+            assert isinstance(st, dict)
+
+
+# ---------------------------------------------------------------------------
+# 58. v38.0 HELIOS — Tail-Truncate Compaction & Crash-Safe FS Parity
+# ---------------------------------------------------------------------------
+
+
+def test_58_v38_tail_truncate_compaction(tmp_path: Path) -> None:
+    from disk_context import DiskContextConfig, DiskContextStore
+
+    rng = np.random.default_rng(3858)
+    cfg = DiskContextConfig.zero_ram_exact(vault_dir=tmp_path / "v38_trunc", page_size=32)
+    with DiskContextStore(num_kv_heads=2, head_dim=32, config=cfg) as store:
+        ks, vs = [], []
+        for _ in range(8):
+            k = _fp32_to_bf16_u16(rng.standard_normal((2, 32, 32), dtype=np.float32) * 0.1)
+            v = _fp32_to_bf16_u16(rng.standard_normal((2, 32, 32), dtype=np.float32) * 0.1)
+            ks.append(k)
+            vs.append(v)
+            store.append(k, v)
+        store.flush_to_disk()
+        store.compact_tree_slots(prefix_len=128, accepted_nodes=[])
+        rep = store.compact_vault(min_dead_ratio=0.2, fsync=False)
+        assert not rep.get("skipped", True) and rep["reclaimed_bytes"] > 0
+        for pi in range(4):
+            kp, vp = store.get_page_bf16_u16(pi)
+            assert np.array_equal(kp, ks[pi]) and np.array_equal(vp, vs[pi])
+
+
+# ---------------------------------------------------------------------------
+# 59. v38.0 HELIOS — C++20 Greedy SpecTree Parity & Period-Border Fix
+# ---------------------------------------------------------------------------
+
+
+def test_59_v38_spec_tree_greedy_and_period_fix() -> None:
+    from nexus import native_ffi as ffi
+    from nexus.core.sam_drafter import SuffixAutomatonDrafter
+    from nexus.core.verify import SpecTree, verify_tree_exact
+
+    _require_native(ffi)
+    # Border >= max(4, period): 2 full periods (L=12, p=6 -> border=6) must emit period=6 identically in C++ & Py
+    seq = [1, 2, 3, 4, 5, 6] * 3
+    s_nat = SuffixAutomatonDrafter(max_tokens=64)
+    s_py = SuffixAutomatonDrafter(max_tokens=64)
+    s_py.close()
+    s_py._native_fns = None
+    s_nat.extend_many(seq)
+    s_py.extend_many(seq)
+    rn = s_nat.propose_with_period(None, max_len=16, is_live_tail=True)
+    rp = s_py.propose_with_period(None, max_len=16, is_live_tail=True)
+    assert rn == rp and rn[2] == 6
+
+    parents = [-1, 0, 0, 1]
+    tok_ids = [10, 20, 30, 40]
+    logits = np.zeros((4, 64), dtype=np.float32)
+    logits[0, 20] = 5.0
+    logits[1, 40] = 6.0
+    logits[3, 55] = 7.0
+    got = ffi.spec_verify_tree_greedy_f32(parents, tok_ids, logits)
+    assert got == ([20, 40, 55], [0, 1, 3])
+    tree = SpecTree.create(10)
+    n1 = tree.add_child(0, 20)
+    tree.add_child(0, 30)
+    tree.add_child(n1, 40)
+    em, acc = verify_tree_exact(tree, logits, temperature=0.0)
+    assert list(em) == [20, 40, 55] and list(acc) == [0, 1, 3]
+
+
+# ---------------------------------------------------------------------------
+# 60. v38.0 HELIOS — Diffusion Prev-Ord, ModelPool Prefetch, VRAM Dedup & ONNX
+# ---------------------------------------------------------------------------
+
+
+def test_60_v38_modelpool_prefetch_vram_dedup_and_onnx() -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from nexus.api.server import ModelSpec, NexusModelPool, create_app
+    from nexus.audio import MultiCodebookStepper
+
+    class _OnnxMock:
+        def run(self, output_names, inputs):
+            return {"y": [[1.0, 2.0]]}
+
+    class _LLM:
+        async def generate_chat(self, messages, *, max_tokens: int, temperature: float, tools=None):
+            return {"text": "ok"}
+
+    pool = NexusModelPool(
+        specs=[
+            ModelSpec(id="v1", modality="llm", source=lambda: _LLM(), est_ram_bytes=100, est_vram_bytes=1000, weight_group="vg"),
+            ModelSpec(id="v2", modality="llm", source=lambda: _LLM(), est_ram_bytes=100, est_vram_bytes=1000, weight_group="vg"),
+            ModelSpec(id="ox", modality="onnx", source=lambda: _OnnxMock(), est_ram_bytes=50),
+        ],
+        max_ram_bytes=300,
+        max_vram_bytes=1200,
+        max_loaded=3,
+        default_model="v1",
+    )
+    app = create_app(pool=pool)
+    with TestClient(app) as client:
+        assert client.post("/v1/chat/completions", json={"model": "v1", "messages": [{"role": "user", "content": "a"}]}).status_code == 200
+        assert client.post("/v1/chat/completions", json={"model": "v2", "messages": [{"role": "user", "content": "b"}]}).status_code == 200
+        assert pool.used_vram_bytes() == 1000
+        r_ox = client.post("/v1/onnx/infer", json={"model": "ox", "inputs": {"x": [[1.0]]}})
+        assert r_ox.status_code == 200 and r_ox.json()["outputs"]["y"] == [[1.0, 2.0]]
+        r_pf = client.post("/v1/models/prefetch", json={"model": "ox"})
+        assert r_pf.status_code in (200, 202)
+
+    # Audio 3D [B, T, D] + top_k check
+    import torch
+
+    st = MultiCodebookStepper(hidden_dim=16, num_codebooks=2, vocab_size=12)
+    h3 = torch.randn(2, 3, 16)
+    lg3 = st.step_logits(h3)
+    assert tuple(lg3.shape) == (2, 3, 2, 12)
+    sp3 = st.sample_step(h3, temperature=0.8, top_k=4)
+    assert tuple(sp3.shape) == (2, 3, 2)

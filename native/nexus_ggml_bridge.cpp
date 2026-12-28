@@ -19,6 +19,7 @@
   #endif
 #endif
 #include "nexus_c_api.h"
+#include "nexus_io_portable.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -71,6 +72,31 @@ inline std::filesystem::path path_from_utf8(const std::string& utf8) {
         u8.push_back(static_cast<char8_t>(c));
     }
     return std::filesystem::path(u8);
+}
+
+inline void parallel_memcpy_fast(uint8_t* dst, const uint8_t* src, size_t len) noexcept {
+    constexpr size_t kParallelThreshold = 1u << 20; // 1 MiB
+    constexpr size_t kStripeAlign = 64u;
+    if (len == 0u || !dst || !src) {
+        return;
+    }
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    const uint64_t n_stripes_u64 = (static_cast<uint64_t>(len) + (kStripeAlign - 1u)) / kStripeAlign;
+    if (len < kParallelThreshold || pool.num_threads() <= 1 ||
+        n_stripes_u64 > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+        std::memcpy(dst, src, len);
+        return;
+    }
+    const uint32_t n_stripes = static_cast<uint32_t>(n_stripes_u64);
+    pool.parallel_for_steal_min(
+        n_stripes, 16384u, 4096u,
+        [dst, src, len](uint32_t s_beg, uint32_t s_end) noexcept {
+            const size_t off = static_cast<size_t>(s_beg) * kStripeAlign;
+            const size_t end = std::min<size_t>(len, static_cast<size_t>(s_end) * kStripeAlign);
+            if (end > off) {
+                std::memcpy(dst + off, src + off, end - off);
+            }
+        });
 }
 
 inline void write_u32_le(uint8_t* p, uint32_t v) noexcept {
@@ -839,6 +865,31 @@ NEXUS_API int32_t nexus_ggml_try_head_topk_q4_0(
     return (rc < 0) ? rc : 1;
 }
 
+NEXUS_API int32_t nexus_ggml_try_head_topk_q4_0_4x4(
+    const void* w_q4_0_4x4,
+    uint32_t vocab_size,
+    uint32_t cols,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+) {
+    if (!w_q4_0_4x4 || !x_f32 || !out_ids || !out_scores ||
+        vocab_size == 0u || cols == 0u || (cols % 32u) != 0u ||
+        M == 0u || topk == 0u) {
+        return 0;
+    }
+    const int32_t rc = nexus_head_q4_0_4x4_certified_topk(
+        w_q4_0_4x4, vocab_size, cols, x_f32, M, topk,
+        out_ids, out_scores, out_stats_or_null);
+    if (rc == -2) {
+        return 0;
+    }
+    return (rc < 0) ? rc : 1;
+}
+
 NEXUS_API int32_t nexus_ggml_try_swiglu_f32(
     const float* gate_f32,
     const float* up_f32,
@@ -957,7 +1008,7 @@ NEXUS_API int32_t nexus_async_vault_put_async(
     try {
         auto raw = make_pooled_blob(h->blob_pool, static_cast<size_t>(len));
         if (len > 0ull) {
-            std::memcpy(raw->data(), data, static_cast<size_t>(len));
+            parallel_memcpy_fast(raw->data(), data, static_cast<size_t>(len));
         }
         blob = std::move(raw);
     } catch (...) {
@@ -1019,7 +1070,7 @@ NEXUS_API int64_t nexus_async_vault_get(
             return -2;
         }
         if (len > 0ull) {
-            std::memcpy(dst, ram_blob->data(), static_cast<size_t>(len));
+            parallel_memcpy_fast(dst, ram_blob->data(), static_cast<size_t>(len));
         }
         return static_cast<int64_t>(len);
     }
@@ -1075,7 +1126,7 @@ NEXUS_API int64_t nexus_async_vault_get(
             return -3;
         }
         if (raw_len > 0ull) {
-            std::memcpy(dst, payload, static_cast<size_t>(raw_len));
+            parallel_memcpy_fast(dst, payload, static_cast<size_t>(raw_len));
         }
         decoded_len = raw_len;
     } else {
@@ -1088,7 +1139,7 @@ NEXUS_API int64_t nexus_async_vault_get(
             return -2;
         }
         if (raw_len > 0ull) {
-            std::memcpy(dst, file_buf.data(), static_cast<size_t>(raw_len));
+            parallel_memcpy_fast(dst, file_buf.data(), static_cast<size_t>(raw_len));
         }
         decoded_len = raw_len;
     }
@@ -1102,7 +1153,7 @@ NEXUS_API int64_t nexus_async_vault_get(
         try {
             auto raw = make_pooled_blob(h->blob_pool, static_cast<size_t>(decoded_len));
             if (decoded_len > 0ull) {
-                std::memcpy(raw->data(), dst, static_cast<size_t>(decoded_len));
+                parallel_memcpy_fast(raw->data(), dst, static_cast<size_t>(decoded_len));
             }
             promote = std::move(raw);
         } catch (...) {

@@ -16,12 +16,20 @@
 #include "nexus_c_api.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <new>
 #include <unordered_map>
 #include <vector>
+
+#if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+  #include <immintrin.h>
+  #define NEXUS_SAM_HAS_AVX2 1
+#else
+  #define NEXUS_SAM_HAS_AVX2 0
+#endif
 
 namespace {
 
@@ -184,6 +192,41 @@ struct NexusSamHandle {
         }
     }
 
+    int32_t ht_find_slot(uint32_t state, int32_t tok, size_t& slot_out) const noexcept {
+        const uint64_t k = pack_key(state, tok);
+        size_t slot = static_cast<size_t>(mix64(k)) & ht_mask;
+        while (true) {
+            const uint64_t cur = ht_keys[slot];
+            if (cur == k) {
+                slot_out = slot;
+                return ht_vals[slot];
+            }
+            if (cur == kEmptyKey) {
+                slot_out = slot;
+                return -1;
+            }
+            slot = (slot + 1u) & ht_mask;
+        }
+    }
+
+    void ht_put_hint(uint32_t state, int32_t tok, int32_t to, size_t hint_slot) {
+        if (!ht_keys.empty() && ((ht_size + 2u) * 10u < ht_keys.size() * 7u)) {
+            const uint64_t k = pack_key(state, tok);
+            const uint64_t cur = ht_keys[hint_slot];
+            if (cur == kEmptyKey) {
+                ht_keys[hint_slot] = k;
+                ht_vals[hint_slot] = to;
+                ++ht_size;
+                return;
+            }
+            if (cur == k) {
+                ht_vals[hint_slot] = to;
+                return;
+            }
+        }
+        ht_put(state, tok, to);
+    }
+
     void ht_put(uint32_t state, int32_t tok, int32_t to) {
         ensure_ht_cap(ht_size + 1u);
         const uint64_t k = pack_key(state, tok);
@@ -218,6 +261,23 @@ struct NexusSamHandle {
         edges.push_back(EdgeNode{tok, to, edge_head[state]});
         edge_head[state] = e_idx;
         ht_put(static_cast<uint32_t>(state), tok, to);
+    }
+
+    void add_new_edge32_hint(int32_t state, int32_t tok, int32_t to, size_t hint_slot) {
+        const int32_t e_idx = static_cast<int32_t>(edges.size());
+        edges.push_back(EdgeNode{tok, to, edge_head[state]});
+        edge_head[state] = e_idx;
+        ht_put_hint(static_cast<uint32_t>(state), tok, to, hint_slot);
+    }
+
+    void update_edge32_hint(int32_t state, int32_t tok, int32_t to, size_t hint_slot) {
+        ht_put_hint(static_cast<uint32_t>(state), tok, to, hint_slot);
+        for (int32_t e = edge_head[state]; e != -1; e = edges[e].next) {
+            if (edges[e].tok == tok) {
+                edges[e].to = to;
+                return;
+            }
+        }
     }
 
     void update_edge32(int32_t state, int32_t tok, int32_t to) {
@@ -313,16 +373,20 @@ struct NexusSamHandle {
     void append_single32(int32_t tok_i, int32_t max_ep_steps) {
         const int32_t pos = static_cast<int32_t>(tokens32.size());
         tokens32.push_back(tok_i);
+        ensure_ht_cap(ht_size + 1u);
         const int32_t cur = new_state(length[last] + 1, 0, pos, -1);
         int32_t p = last;
-        while (p != -1 && ht_find(static_cast<uint32_t>(p), tok_i) < 0) {
-            add_new_edge32(p, tok_i, cur);
+        size_t slot = 0u;
+        int32_t q = -1;
+        while (p != -1) {
+            q = ht_find_slot(static_cast<uint32_t>(p), tok_i, slot);
+            if (q >= 0) break;
+            add_new_edge32_hint(p, tok_i, cur, slot);
             p = link[p];
         }
         if (p == -1) {
             link[cur] = 0;
         } else {
-            const int32_t q = ht_find(static_cast<uint32_t>(p), tok_i);
             if (length[p] + 1 == length[q]) {
                 link[cur] = q;
             } else {
@@ -330,8 +394,10 @@ struct NexusSamHandle {
                 for (int32_t e = edge_head[q]; e != -1; e = edges[e].next) {
                     add_new_edge32(clone, edges[e].tok, edges[e].to);
                 }
-                while (p != -1 && ht_find(static_cast<uint32_t>(p), tok_i) == q) {
-                    update_edge32(p, tok_i, clone);
+                while (p != -1) {
+                    size_t uslot = 0u;
+                    if (ht_find_slot(static_cast<uint32_t>(p), tok_i, uslot) != q) break;
+                    update_edge32_hint(p, tok_i, clone, uslot);
                     p = link[p];
                 }
                 link[q] = clone;
@@ -499,6 +565,23 @@ NEXUS_API int32_t nexus_sam_extend_batch(NexusSamHandle* h, const int64_t* toks,
     if (!h || (count > 0u && !toks)) return -1;
     if (count == 0u) return 0;
     try {
+        if (!h->wide_mode) {
+            const size_t cur_t = h->tokens32.size();
+            const size_t cap_add = (h->max_tokens > 0u && cur_t < h->max_tokens)
+                ? std::min<size_t>(count, static_cast<size_t>(h->max_tokens) - cur_t)
+                : static_cast<size_t>(count);
+            const size_t target_t = cur_t + cap_add;
+            const size_t target_s = h->length.size() + 2u * cap_add;
+            const size_t target_e = h->edges.size() + 3u * cap_add;
+            if (h->tokens32.capacity() < target_t) h->tokens32.reserve(target_t);
+            if (h->length.capacity() < target_s) h->length.reserve(target_s);
+            if (h->link.capacity() < target_s) h->link.reserve(target_s);
+            if (h->endpos.capacity() < target_s) h->endpos.reserve(target_s);
+            if (h->prev_endpos.capacity() < target_s) h->prev_endpos.reserve(target_s);
+            if (h->edge_head.capacity() < target_s) h->edge_head.reserve(target_s);
+            if (h->edges.capacity() < target_e) h->edges.reserve(target_e);
+            h->ensure_ht_cap(h->ht_size + 3u * cap_add);
+        }
         const int32_t ep_steps = (count > 16u) ? 6 : 16;
         for (uint32_t i = 0u; i < count; ++i) {
             const int32_t rc = h->append_one(toks[i], ep_steps);
@@ -526,7 +609,11 @@ NEXUS_API int32_t nexus_sam_propose_with_period(
     out_meta->period = 0u;
     out_meta->rollovers = h->rollovers;
 
-    const uint32_t n = h->tok_len();
+    const bool wide = h->wide_mode;
+    const uint32_t n = wide ? static_cast<uint32_t>(h->tokens64.size())
+                            : static_cast<uint32_t>(h->tokens32.size());
+    const int32_t* t32 = wide ? nullptr : h->tokens32.data();
+    const int64_t* t64 = wide ? h->tokens64.data() : nullptr;
     const uint32_t mm = std::max<uint32_t>(1u, min_match);
     const uint32_t ml = max_len;
     const bool live_flag = (is_live_tail != 0);
@@ -535,17 +622,20 @@ NEXUS_API int32_t nexus_sam_propose_with_period(
     bool use_live_buf = false;
     if (!suffix_or_null || suffix_len == 0u) {
         if (!live_flag) return 0;
-        eff_suf_len = std::min<uint32_t>(n, 16u);
+        eff_suf_len = std::min<uint32_t>(n, 32u);
         use_live_buf = true;
     }
     if (ml == 0u || n < mm + 1u || eff_suf_len == 0u) return 0;
 
+    auto tok_at = [&](uint32_t idx) noexcept -> int64_t {
+        return wide ? t64[idx] : static_cast<int64_t>(t32[idx]);
+    };
     auto suf_at = [&](uint32_t idx) noexcept -> int64_t {
-        if (use_live_buf) return h->token_at((n - eff_suf_len) + idx);
+        if (use_live_buf) return tok_at((n - eff_suf_len) + idx);
         return suffix_or_null[idx];
     };
 
-    const uint32_t tail_start = (eff_suf_len > 16u) ? (eff_suf_len - 16u) : 0u;
+    const uint32_t tail_start = (eff_suf_len > 32u) ? (eff_suf_len - 32u) : 0u;
     const uint32_t tail_len = eff_suf_len - tail_start;
 
     uint32_t best_match_len = 0u;
@@ -556,10 +646,19 @@ NEXUS_API int32_t nexus_sam_propose_with_period(
     if (!tail_matches_live && n >= tail_len) {
         const uint32_t base = n - tail_len;
         tail_matches_live = true;
-        for (uint32_t i = 0u; i < tail_len; ++i) {
-            if (h->token_at(base + i) != suf_at(tail_start + i)) {
-                tail_matches_live = false;
-                break;
+        if (!wide) {
+            for (uint32_t i = 0u; i < tail_len; ++i) {
+                if (static_cast<int64_t>(t32[base + i]) != suffix_or_null[tail_start + i]) {
+                    tail_matches_live = false;
+                    break;
+                }
+            }
+        } else {
+            for (uint32_t i = 0u; i < tail_len; ++i) {
+                if (t64[base + i] != suf_at(tail_start + i)) {
+                    tail_matches_live = false;
+                    break;
+                }
             }
         }
     }
@@ -656,8 +755,14 @@ NEXUS_API int32_t nexus_sam_propose_with_period(
     const uint32_t cont_start = ep_u + 1u;
     const uint32_t cont_end = std::min<uint32_t>(n, cont_start + ml);
     uint32_t cont_len = cont_end - cont_start;
-    for (uint32_t i = 0u; i < cont_len; ++i) {
-        cont[i] = h->token_at(cont_start + i);
+    if (!wide) {
+        for (uint32_t i = 0u; i < cont_len; ++i) {
+            cont[i] = static_cast<int64_t>(t32[cont_start + i]);
+        }
+    } else {
+        for (uint32_t i = 0u; i < cont_len; ++i) {
+            cont[i] = t64[cont_start + i];
+        }
     }
 
     const uint32_t period = (n - 1u) - ep_u;
@@ -671,25 +776,44 @@ NEXUS_API int32_t nexus_sam_propose_with_period(
         const uint32_t ep_base = (ep_u + 1u) - best_match_len;
         const uint32_t sf_base = eff_suf_len - best_match_len;
         overlap_ok = true;
-        if (!live_flag) {
-            for (uint32_t i = 0u; i < best_match_len; ++i) {
-                if (h->token_at(n_base + i) != suf_at(sf_base + i)) {
-                    overlap_ok = false;
-                    break;
+        if (!tail_matches_live) {
+            if (!wide) {
+                for (uint32_t i = 0u; i < best_match_len; ++i) {
+                    if (static_cast<int64_t>(t32[n_base + i]) != suffix_or_null[sf_base + i]) {
+                        overlap_ok = false;
+                        break;
+                    }
+                }
+            } else {
+                for (uint32_t i = 0u; i < best_match_len; ++i) {
+                    if (t64[n_base + i] != suf_at(sf_base + i)) {
+                        overlap_ok = false;
+                        break;
+                    }
                 }
             }
         }
         if (overlap_ok) {
-            for (uint32_t i = 0u; i < best_match_len; ++i) {
-                if (h->token_at(ep_base + i) != h->token_at(n_base + i)) {
-                    overlap_ok = false;
-                    break;
+            if (!wide) {
+                for (uint32_t i = 0u; i < best_match_len; ++i) {
+                    if (t32[ep_base + i] != t32[n_base + i]) {
+                        overlap_ok = false;
+                        break;
+                    }
+                }
+            } else {
+                for (uint32_t i = 0u; i < best_match_len; ++i) {
+                    if (t64[ep_base + i] != t64[n_base + i]) {
+                        overlap_ok = false;
+                        break;
+                    }
                 }
             }
         }
     }
 
-    uint32_t period_out = (overlap_ok && best_match_len >= 2u * period) ? period : 0u;
+    const uint32_t min_per_match = std::max<uint32_t>(4u, period);
+    uint32_t period_out = (overlap_ok && best_match_len >= min_per_match) ? period : 0u;
     if (overlap_ok && period < ml && cont_len == period) {
         while (cont_len < ml) {
             cont[cont_len] = cont[cont_len - period];
@@ -705,8 +829,14 @@ NEXUS_API int32_t nexus_sam_propose_with_period(
         const uint32_t alt_end = std::min<uint32_t>(n, alt_start + ml);
         const uint32_t alt_len = alt_end - alt_start;
         if (alt_len > cont_len) {
-            for (uint32_t i = 0u; i < alt_len; ++i) {
-                cont[i] = h->token_at(alt_start + i);
+            if (!wide) {
+                for (uint32_t i = 0u; i < alt_len; ++i) {
+                    cont[i] = static_cast<int64_t>(t32[alt_start + i]);
+                }
+            } else {
+                for (uint32_t i = 0u; i < alt_len; ++i) {
+                    cont[i] = t64[alt_start + i];
+                }
             }
             cont_len = alt_len;
             period_out = 0u;
@@ -717,6 +847,133 @@ NEXUS_API int32_t nexus_sam_propose_with_period(
     out_meta->matched_len = best_match_len;
     out_meta->period = period_out;
     out_meta->rollovers = h->rollovers;
+    return 0;
+}
+
+static inline int32_t argmax_f32_exact(const float* row, uint32_t vocab) noexcept {
+    uint32_t i = 0u;
+    float best_v = row[0];
+    int32_t best_i = 0;
+    if (std::isnan(best_v)) return 0;
+
+#if NEXUS_SAM_HAS_AVX2
+    if (vocab >= 16u) {
+        __m256 vbest = _mm256_set1_ps(best_v);
+        uint32_t vec_end = vocab & ~7u;
+        for (i = 0u; i < vec_end; i += 8u) {
+            const __m256 v = _mm256_loadu_ps(row + i);
+            const __m256 nan_m = _mm256_cmp_ps(v, v, _CMP_UNORD_Q);
+            if (_mm256_movemask_ps(nan_m) != 0) {
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    if (std::isnan(row[i + j])) return static_cast<int32_t>(i + j);
+                }
+            }
+            const __m256 gt_m = _mm256_cmp_ps(v, vbest, _CMP_GT_OQ);
+            if (_mm256_movemask_ps(gt_m) != 0) {
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const float val = row[i + j];
+                    if (val > best_v) {
+                        best_v = val;
+                        best_i = static_cast<int32_t>(i + j);
+                    }
+                }
+                vbest = _mm256_set1_ps(best_v);
+            }
+        }
+    }
+#endif
+    for (; i < vocab; ++i) {
+        const float val = row[i];
+        if (std::isnan(val)) return static_cast<int32_t>(i);
+        if (val > best_v) {
+            best_v = val;
+            best_i = static_cast<int32_t>(i);
+        }
+    }
+    return best_i;
+}
+
+NEXUS_API int32_t nexus_spec_verify_tree_greedy_f32(
+    const int32_t* parents,
+    const int32_t* token_ids,
+    uint32_t num_nodes,
+    const float* logits_f32,
+    uint32_t vocab,
+    int32_t* out_emitted,
+    uint32_t* out_emitted_len,
+    int32_t* out_accepted_nodes,
+    uint32_t* out_accepted_len
+) {
+    if (!parents || !token_ids || !logits_f32 || !out_emitted || !out_emitted_len ||
+        !out_accepted_nodes || !out_accepted_len || num_nodes == 0u || vocab == 0u) {
+        return -1;
+    }
+
+    int32_t s_head[64];
+    int32_t s_tail[64];
+    int32_t s_next[64];
+    std::vector<int32_t> h_head, h_tail, h_next;
+    int32_t* head = s_head;
+    int32_t* tail = s_tail;
+    int32_t* next_sib = s_next;
+    if (num_nodes > 64u) {
+        try {
+            h_head.assign(num_nodes, -1);
+            h_tail.assign(num_nodes, -1);
+            h_next.assign(num_nodes, -1);
+            head = h_head.data();
+            tail = h_tail.data();
+            next_sib = h_next.data();
+        } catch (...) {
+            return -2;
+        }
+    } else {
+        for (uint32_t i = 0u; i < num_nodes; ++i) {
+            head[i] = -1;
+            tail[i] = -1;
+            next_sib[i] = -1;
+        }
+    }
+
+    // Build children adjacency preserving exact insertion order
+    for (uint32_t i = 1u; i < num_nodes; ++i) {
+        const int32_t p = parents[i];
+        if (p < 0 || static_cast<uint32_t>(p) >= i) continue;
+        if (head[p] < 0) {
+            head[p] = static_cast<int32_t>(i);
+            tail[p] = static_cast<int32_t>(i);
+        } else {
+            next_sib[tail[p]] = static_cast<int32_t>(i);
+            tail[p] = static_cast<int32_t>(i);
+        }
+    }
+
+    uint32_t acc_len = 0u;
+    uint32_t em_len = 0u;
+    int32_t cur = 0;
+    out_accepted_nodes[acc_len++] = 0;
+
+    while (em_len < num_nodes + 1u) {
+        const float* row = logits_f32 + static_cast<size_t>(cur) * static_cast<size_t>(vocab);
+        const int32_t t_star = argmax_f32_exact(row, vocab);
+        out_emitted[em_len++] = t_star;
+        int32_t matched = -1;
+        for (int32_t ch = head[cur]; ch >= 0; ch = next_sib[ch]) {
+            if (token_ids[ch] == t_star) {
+                matched = ch;
+                break;
+            }
+        }
+        if (matched >= 0 && acc_len < num_nodes) {
+            out_accepted_nodes[acc_len++] = matched;
+            cur = matched;
+            continue;
+        }
+        break;
+    }
+
+    *out_emitted_len = em_len;
+    *out_accepted_len = acc_len;
     return 0;
 }
 

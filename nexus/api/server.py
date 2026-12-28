@@ -176,6 +176,138 @@ class ModelLease:
     handle: Any
 
 
+class OnnxSessionWrapper:
+    """Lazy onnxruntime wrapper exposing .infer()/.run()/.close()/.stats() for ModelPool."""
+
+    def __init__(self, model_path: str | os.PathLike[str], *, providers: Sequence[str] | None = None) -> None:
+        import numpy as _np
+        import onnxruntime as _ort  # type: ignore[import-not-found]
+
+        self._np = _np
+        self.model_path = str(model_path)
+        avail = list(_ort.get_available_providers()) if hasattr(_ort, "get_available_providers") else ["CPUExecutionProvider"]
+        use_providers = [p for p in (providers or avail) if p in avail] or ["CPUExecutionProvider"]
+        self.providers = use_providers
+        self._session = _ort.InferenceSession(self.model_path, providers=use_providers)
+        self._input_meta = {inp.name: inp for inp in self._session.get_inputs()}
+        self._calls = 0
+
+    def _coerce_input(self, name: str, val: Any) -> Any:
+        np = self._np
+        if isinstance(val, np.ndarray):
+            return val
+        meta = self._input_meta.get(name)
+        type_str = str(getattr(meta, "type", ""))
+        if "int64" in type_str:
+            return np.asarray(val, dtype=np.int64)
+        if "int32" in type_str:
+            return np.asarray(val, dtype=np.int32)
+        if "float16" in type_str:
+            return np.asarray(val, dtype=np.float16)
+        if "bool" in type_str:
+            return np.asarray(val, dtype=np.bool_)
+        return np.asarray(val, dtype=np.float32)
+
+    def infer(
+        self,
+        inputs: dict[str, Any],
+        *,
+        output_names: Sequence[str] | None = None,
+        providers: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        del providers
+        feed = {str(k): self._coerce_input(str(k), v) for k, v in inputs.items()}
+        out_names = list(output_names) if output_names is not None else [o.name for o in self._session.get_outputs()]
+        outs = self._session.run(out_names, feed)
+        self._calls += 1
+        return {n: v for n, v in zip(out_names, outs)}
+
+    def run(self, output_names: Sequence[str] | None, inputs: dict[str, Any]) -> list[Any]:
+        feed = {str(k): self._coerce_input(str(k), v) for k, v in inputs.items()}
+        self._calls += 1
+        return self._session.run(list(output_names) if output_names is not None else None, feed)
+
+    def stats(self) -> dict[str, Any]:
+        return {"model_path": self.model_path, "providers": list(self.providers), "calls": self._calls}
+
+    def close(self) -> None:
+        self._session = None
+
+
+class DynamicBatcher:
+    """Opt-in request coalescer (`max_batch_size=1` bypasses queuing with zero overhead)."""
+
+    def __init__(
+        self,
+        batch_fn: Any,
+        *,
+        max_batch_size: int = 1,
+        max_wait_ms: float = 5.0,
+    ) -> None:
+        self.batch_fn = batch_fn
+        self.max_batch_size = max(1, int(max_batch_size))
+        self.max_wait_s = max(0.0, float(max_wait_ms) / 1000.0)
+        self._queue: deque[tuple[Any, asyncio.Future[Any]]] = deque()
+        self._flush_task: asyncio.Task[None] | None = None
+
+    async def _call_batch(self, items: list[Any]) -> list[Any]:
+        if inspect.iscoroutinefunction(self.batch_fn):
+            res = await self.batch_fn(items)
+        else:
+            res = await asyncio.to_thread(self.batch_fn, items)
+        if inspect.isawaitable(res):
+            res = await res
+        return list(res)
+
+    async def _drain_after_wait(self) -> None:
+        try:
+            if self.max_wait_s > 0.0 and len(self._queue) < self.max_batch_size:
+                await asyncio.sleep(self.max_wait_s)
+            while self._queue:
+                batch: list[tuple[Any, asyncio.Future[Any]]] = []
+                while self._queue and len(batch) < self.max_batch_size:
+                    batch.append(self._queue.popleft())
+                items = [x for x, _ in batch]
+                try:
+                    results = await self._call_batch(items)
+                    if len(results) != len(batch):
+                        raise RuntimeError(f"DynamicBatcher expected {len(batch)} results, got {len(results)}")
+                    for (_, fut), val in zip(batch, results):
+                        if not fut.done():
+                            fut.set_result(val)
+                except Exception as exc:
+                    for _, fut in batch:
+                        if not fut.done():
+                            fut.set_exception(exc)
+        finally:
+            self._flush_task = None
+            if self._queue:
+                self._flush_task = asyncio.get_running_loop().create_task(self._drain_after_wait())
+
+    async def submit(self, item: Any) -> Any:
+        if self.max_batch_size <= 1:
+            return (await self._call_batch([item]))[0]
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+        self._queue.append((item, fut))
+        if len(self._queue) >= self.max_batch_size:
+            batch = [self._queue.popleft() for _ in range(self.max_batch_size)]
+            try:
+                results = await self._call_batch([x for x, _ in batch])
+                if len(results) != len(batch):
+                    raise RuntimeError(f"DynamicBatcher expected {len(batch)} results, got {len(results)}")
+                for (_, f), val in zip(batch, results):
+                    if not f.done():
+                        f.set_result(val)
+            except Exception as exc:
+                for _, f in batch:
+                    if not f.done():
+                        f.set_exception(exc)
+        elif self._flush_task is None or self._flush_task.done():
+            self._flush_task = loop.create_task(self._drain_after_wait())
+        return await fut
+
+
 def _instantiate_model_spec(spec: ModelSpec) -> Any:
     """Materialize a backend handle from `ModelSpec.source` (path, callable, or live object)."""
     src = spec.source
@@ -183,6 +315,8 @@ def _instantiate_model_spec(spec: ModelSpec) -> Any:
         return None
     if isinstance(src, (str, os.PathLike)):
         p = Path(src)
+        if p.suffix.lower() == ".onnx":
+            return OnnxSessionWrapper(p)
         if spec.modality in ("llm", "text") and p.suffix.lower() in (".gguf", ".safetensors"):
             from ..engine import NexusEngine
 
@@ -293,6 +427,7 @@ class NexusModelPool:
         self._meta_lock: asyncio.Lock | None = None
         self._cond: asyncio.Condition | None = None
         self._rr_cursor: int = 0
+        self._prefetch_tasks: dict[str, asyncio.Task[Any]] = {}
 
         for sp in specs:
             self.register(sp)
@@ -381,7 +516,19 @@ class NexusModelPool:
         return total + sum(shared_max.values())
 
     def used_vram_bytes(self) -> int:
-        return sum(s.spec.est_vram_bytes for s in self._slots.values() if s.state in ("loaded", "loading", "evicting"))
+        total = 0
+        shared_max: dict[str, int] = {}
+        for s in self._slots.values():
+            if s.state not in ("loaded", "loading", "evicting"):
+                continue
+            gk = self._weight_group_key(s)
+            if gk is None:
+                total += s.spec.est_vram_bytes
+            else:
+                prev = shared_max.get(gk, 0)
+                if s.spec.est_vram_bytes > prev:
+                    shared_max[gk] = s.spec.est_vram_bytes
+        return total + sum(shared_max.values())
 
     def loaded_count(self) -> int:
         return sum(1 for s in self._slots.values() if s.state in ("loaded", "loading", "evicting"))
@@ -389,35 +536,34 @@ class NexusModelPool:
     def _fits_budget_for(self, target: ModelSlot) -> bool:
         target_gk = self._weight_group_key(target)
         other_unshared_ram = 0
-        shared_max: dict[str, int] = {}
+        other_unshared_vram = 0
+        shared_ram_max: dict[str, int] = {}
+        shared_vram_max: dict[str, int] = {}
+        other_cnt = 0
         for s in self._slots.values():
             if s is target or s.state not in ("loaded", "loading", "evicting"):
                 continue
+            other_cnt += 1
             gk = self._weight_group_key(s)
             if gk is None:
                 other_unshared_ram += s.spec.est_ram_bytes
+                other_unshared_vram += s.spec.est_vram_bytes
             else:
-                prev = shared_max.get(gk, 0)
-                if s.spec.est_ram_bytes > prev:
-                    shared_max[gk] = s.spec.est_ram_bytes
+                if s.spec.est_ram_bytes > shared_ram_max.get(gk, 0):
+                    shared_ram_max[gk] = s.spec.est_ram_bytes
+                if s.spec.est_vram_bytes > shared_vram_max.get(gk, 0):
+                    shared_vram_max[gk] = s.spec.est_vram_bytes
         if target_gk is None:
-            proj_ram = other_unshared_ram + sum(shared_max.values()) + target.spec.est_ram_bytes
+            proj_ram = other_unshared_ram + sum(shared_ram_max.values()) + target.spec.est_ram_bytes
+            proj_vram = other_unshared_vram + sum(shared_vram_max.values()) + target.spec.est_vram_bytes
         else:
-            shared_max[target_gk] = max(shared_max.get(target_gk, 0), target.spec.est_ram_bytes)
-            proj_ram = other_unshared_ram + sum(shared_max.values())
-        other_vram = sum(
-            s.spec.est_vram_bytes
-            for s in self._slots.values()
-            if s is not target and s.state in ("loaded", "loading", "evicting")
-        )
-        other_cnt = sum(
-            1
-            for s in self._slots.values()
-            if s is not target and s.state in ("loaded", "loading", "evicting")
-        )
+            shared_ram_max[target_gk] = max(shared_ram_max.get(target_gk, 0), target.spec.est_ram_bytes)
+            shared_vram_max[target_gk] = max(shared_vram_max.get(target_gk, 0), target.spec.est_vram_bytes)
+            proj_ram = other_unshared_ram + sum(shared_ram_max.values())
+            proj_vram = other_unshared_vram + sum(shared_vram_max.values())
         if self.max_ram_bytes > 0 and proj_ram > self.max_ram_bytes:
             return False
-        if self.max_vram_bytes > 0 and (other_vram + target.spec.est_vram_bytes) > self.max_vram_bytes:
+        if self.max_vram_bytes > 0 and proj_vram > self.max_vram_bytes:
             return False
         if self.max_loaded > 0 and (other_cnt + 1) > self.max_loaded:
             return False
@@ -514,6 +660,28 @@ class NexusModelPool:
         await self._ensure_loaded(slot)
         return slot
 
+    def prefetch_model(self, model_id: str) -> dict[str, Any]:
+        """Schedule non-blocking background warm-load for `model_id`."""
+        slot = self.resolve(model_id)
+        if slot.state == "loaded":
+            return {"model": slot.spec.id, "status": "already_loaded"}
+        existing = self._prefetch_tasks.get(slot.spec.id)
+        if existing is not None and not existing.done():
+            return {"model": slot.spec.id, "status": "prefetching"}
+        task = asyncio.get_running_loop().create_task(self._ensure_loaded(slot))
+        self._prefetch_tasks[slot.spec.id] = task
+
+        def _cleanup(t: asyncio.Task[Any], mid: str = slot.spec.id) -> None:
+            if self._prefetch_tasks.get(mid) is t:
+                self._prefetch_tasks.pop(mid, None)
+            try:
+                t.exception()
+            except Exception:
+                pass
+
+        task.add_done_callback(_cleanup)
+        return {"model": slot.spec.id, "status": "scheduled"}
+
     async def unload_model(self, model_id: str, *, force: bool = False) -> bool:
         slot = self.resolve(model_id)
         _, cond = self._ensure_cond()
@@ -557,6 +725,12 @@ class NexusModelPool:
                 cond.notify_all()
 
     async def close(self) -> None:
+        pf_tasks = list(self._prefetch_tasks.values())
+        self._prefetch_tasks.clear()
+        for t in pf_tasks:
+            t.cancel()
+        if pf_tasks:
+            await asyncio.gather(*pf_tasks, return_exceptions=True)
         _, cond = self._ensure_cond()
         handles: list[Any] = []
         async with cond:
@@ -1430,6 +1604,22 @@ def create_app(
             )
         return active_pool.slot_info(slot)
 
+    @app.post("/v1/models/prefetch")
+    async def admin_prefetch_model(request: Request) -> Any:
+        active_pool: NexusModelPool | None = app.state.pool
+        if active_pool is None:
+            return JSONResponse(
+                status_code=501,
+                content={"error": {"type": "not_implemented", "message": "No NexusModelPool attached."}},
+            )
+        body = await request.json()
+        model_id = str(body.get("model") or body.get("id") or "").strip()
+        try:
+            info = active_pool.prefetch_model(model_id)
+        except ModelNotFoundError as exc:
+            return JSONResponse(status_code=404, content={"error": {"type": "model_not_found", "message": str(exc)}})
+        return JSONResponse(status_code=202, content=info)
+
     @app.post("/v1/models/unload")
     async def admin_unload_model(request: Request) -> Any:
         active_pool: NexusModelPool | None = app.state.pool
@@ -1612,6 +1802,18 @@ def create_app(
             )
             max_stop_len = max((len(s) for s in stops_list), default=0)
 
+            lease_cm = active_pool.acquire(model_id, "llm") if active_pool is not None else None
+            lease = None
+            if lease_cm is not None:
+                try:
+                    lease = await lease_cm.__aenter__()
+                except PoolExhaustedError as exc:
+                    return JSONResponse(
+                        status_code=503,
+                        content={"error": {"type": "pool_exhausted", "message": str(exc)}},
+                        headers={"Retry-After": "1"},
+                    )
+
             async def _sse_openai() -> AsyncIterator[str]:
                 t_start = time.perf_counter()
                 t_prev: float | None = None
@@ -1623,8 +1825,6 @@ def create_app(
                 stop_hit = False
                 pending = ""
 
-                lease_cm = active_pool.acquire(model_id, "llm") if active_pool is not None else None
-                lease = await lease_cm.__aenter__() if lease_cm is not None else None
                 try:
                     eff_be = lease.handle if lease is not None else app.state.backend
                     use_server_guard = not _backend_has_guard(eff_be)
@@ -1875,6 +2075,18 @@ def create_app(
             stops_list = [str(s) for s in (req.stop_sequences or []) if s]
             max_stop_len = max((len(s) for s in stops_list), default=0)
 
+            lease_cm = active_pool.acquire(model_id, "llm") if active_pool is not None else None
+            lease = None
+            if lease_cm is not None:
+                try:
+                    lease = await lease_cm.__aenter__()
+                except PoolExhaustedError as exc:
+                    return JSONResponse(
+                        status_code=503,
+                        content={"error": {"type": "pool_exhausted", "message": str(exc)}},
+                        headers={"Retry-After": "1"},
+                    )
+
             async def _sse_anthropic() -> AsyncIterator[str]:
                 t_start = time.perf_counter()
                 t_prev: float | None = None
@@ -1894,8 +2106,6 @@ def create_app(
                 yield f"event: message_start\ndata: {json.dumps(start_ev)}\n\n"
                 yield f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
 
-                lease_cm = active_pool.acquire(model_id, "llm") if active_pool is not None else None
-                lease = await lease_cm.__aenter__() if lease_cm is not None else None
                 eff_be = lease.handle if lease is not None else app.state.backend
                 stream_iter = _stream_backend_tokens(eff_be, msgs, options=options).__aiter__()
                 emitted_text = ""
@@ -2421,11 +2631,13 @@ def create_app(
 
 
 __all__ = [
+    "DynamicBatcher",
     "ModelLease",
     "ModelNotFoundError",
     "ModelSlot",
     "ModelSpec",
     "NexusModelPool",
+    "OnnxSessionWrapper",
     "PoolExhaustedError",
     "create_app",
 ]

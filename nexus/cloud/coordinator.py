@@ -39,6 +39,7 @@ from ..native_ffi import (
 from .protocol import (
     DEFAULT_SHM_SLAB_BYTES,
     FLAG_BF16_X,
+    FLAG_CRC32_VALID,
     FLAG_ERR,
     FLAG_FP32_Y,
     FLAG_PING_COMPACT,
@@ -48,7 +49,10 @@ from .protocol import (
     HOST_BOOT_ID,
     LOCAL_HOST_NAMES,
     MAX_FRAME_PAYLOAD_BYTES,
+    MAX_PIPELINE_HOPS,
     NXC2_MAGIC_REQ,
+    NXC2_MAGIC_RSP,
+    NXC2_VERSION,
     OP_AUTH_HANDSHAKE,
     OP_CRDT_GOSSIP,
     OP_DENSE_LINEAR,
@@ -59,17 +63,24 @@ from .protocol import (
     OP_NXAR_PUT,
     OP_PEER_TELEMETRY,
     OP_PING,
+    OP_PIPELINE_FORWARD,
     OP_PREFETCH_HINT,
     OP_TENSOR_PUT,
     OP_TIER_MIGRATE,
+    DTYPE_BF16,
+    DTYPE_FP32,
     QTYPE_TO_ENC,
     SHM_THRESHOLD_BYTES,
+    STATUS_ROUTE_FAILED,
     TENSOR_ENC_BF16,
     TENSOR_ENC_BF16_X12,
     Nxc2Header,
+    PayloadTooLargeError,
+    PipelineStageDesc,
     ShmRingSlab,
     aes_gmac_available,
     close_shm_cache,
+    compute_crc32,
     create_tuned_loopback_socket,
     get_shm_doorbell,
     gmac_nonce,
@@ -80,6 +91,7 @@ from .protocol import (
     make_frame_parts,
     open_cached_shm,
     pack_moe_batch_payload,
+    pack_pipeline_forward_payload,
     pack_prefetch_list,
     pack_shm_ref,
     pack_tensor_put_payload,
@@ -140,6 +152,131 @@ def _try_po2c_fn() -> Any:
     return _PO2C_FN
 
 
+class _Nxc2ClientProtocol(asyncio.Protocol):
+    """Lightweight asyncio.Protocol transport for NXC2 (zero StreamReader/Writer/reader-task overhead)."""
+
+    __slots__ = ("_coord", "_peer", "transport", "_buf", "_pos", "_hdr", "_closed")
+
+    def __init__(self, coord: "NexusCloudCoordinator", peer: "PeerConnection") -> None:
+        self._coord = coord
+        self._peer = peer
+        self.transport: asyncio.Transport | None = None
+        self._buf = bytearray()
+        self._pos = 0
+        self._hdr: Nxc2Header | None = None
+        self._closed = False
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport  # type: ignore[assignment]
+
+    def write_parts(self, parts: Sequence[bytes | memoryview], body_len: int) -> None:
+        tr = self.transport
+        if tr is None or self._closed or tr.is_closing():
+            raise ConnectionError(f"Peer {self._peer.node_id} transport closed")
+        if body_len + 64 < 8192:
+            if len(parts) == 1:
+                tr.write(parts[0])
+            else:
+                tr.write(b"".join(p if isinstance(p, bytes) else bytes(p) for p in parts))
+        else:
+            tr.writelines(parts)
+
+    def data_received(self, data: bytes) -> None:
+        buf = self._buf
+        buf.extend(data)
+        pos = self._pos
+        hdr = self._hdr
+        max_len = int(self._coord.max_payload_bytes)
+        peer = self._peer
+        coord = self._coord
+
+        while True:
+            avail = len(buf) - pos
+            if hdr is None:
+                if avail < 64:
+                    break
+                mv = memoryview(buf)
+                try:
+                    hdr = Nxc2Header.unpack(mv[pos : pos + 64])
+                finally:
+                    mv.release()
+                if hdr.magic not in (NXC2_MAGIC_REQ, NXC2_MAGIC_RSP) or hdr.version != NXC2_VERSION:
+                    self._fail_and_close(ValueError(f"Invalid NXC2 header magic={hdr.magic:#x} version={hdr.version}"))
+                    return
+                if hdr.payload_bytes > max_len:
+                    self._fail_and_close(PayloadTooLargeError(hdr.payload_bytes, max_len))
+                    return
+                pos += 64
+                avail -= 64
+
+            need = hdr.payload_bytes
+            if avail < need:
+                break
+            payload = bytes(buf[pos : pos + need]) if need > 0 else b""
+            pos += need
+            if (hdr.flags & FLAG_CRC32_VALID) and need > 0:
+                got = compute_crc32(payload)
+                if got != hdr.pad_u32:
+                    self._fail_and_close(ValueError(f"NXC2 CRC32 mismatch req_id={hdr.req_id}: {got:#x} != {hdr.pad_u32:#x}"))
+                    return
+
+            wire_in = 64 + need
+            peer.wire_rx_bytes += wire_in
+            coord.total_wire_rx_bytes += wire_in
+            tk = coord._req_traffic_kind.pop((peer.node_id, hdr.req_id), "infer")
+            if tk == "upload":
+                peer.upload_wire_rx_bytes += wire_in
+                coord.upload_wire_rx_bytes += wire_in
+            else:
+                peer.infer_wire_rx_bytes += wire_in
+                coord.infer_wire_rx_bytes += wire_in
+            fut = peer.pending.pop(hdr.req_id, None)
+            done_hdr = hdr
+            hdr = None
+            if fut is not None and not fut.done():
+                fut.set_result((done_hdr, payload))
+
+        if pos == len(buf):
+            buf.clear()
+            pos = 0
+        elif pos > 65536:
+            del buf[:pos]
+            pos = 0
+        self._pos = pos
+        self._hdr = hdr
+
+    def _fail_and_close(self, exc: BaseException) -> None:
+        self._closed = True
+        self._hdr = None
+        self._buf.clear()
+        self._pos = 0
+        tr = self.transport
+        if tr is not None:
+            try:
+                tr.abort()
+            except Exception:
+                pass
+        self._mark_dropped(exc)
+
+    def _mark_dropped(self, exc: BaseException | None) -> None:
+        peer = self._peer
+        if not peer.alive and not peer.pending:
+            return
+        t_det = time.perf_counter()
+        peer.alive = False
+        err_name = type(exc).__name__ if exc is not None else "EOF"
+        for fut in list(peer.pending.values()):
+            if not fut.done():
+                fut.set_exception(ConnectionError(f"Peer {peer.node_id} dropped ({err_name})"))
+        peer.pending.clear()
+        peer.failover_detected_ms = t_det * 1000.0
+        _crdt_upsert_peer_safe(self._coord.crdt, peer.node_id, {"node_id": peer.node_id, "alive": False})
+
+    def connection_lost(self, exc: BaseException | None) -> None:
+        self._closed = True
+        self._mark_dropped(exc)
+
+
 @dataclass
 class PeerConnection:
     node_id: str
@@ -147,6 +284,8 @@ class PeerConnection:
     port: int
     reader: asyncio.StreamReader | None = None
     writer: asyncio.StreamWriter | None = None
+    transport: asyncio.Transport | None = None
+    protocol: _Nxc2ClientProtocol | None = None
     alive: bool = False
     authenticated: bool = False
     session_key: bytes | None = None
@@ -248,33 +387,34 @@ class NexusCloudCoordinator:
 
     async def add_peer(self, node_id: str, host: str, port: int, timeout: float = 5.0) -> None:
         loop = asyncio.get_running_loop()
+        peer = PeerConnection(
+            node_id=node_id,
+            host=host,
+            port=port,
+            alive=True,
+            same_host=(not self.require_auth and host in LOCAL_HOST_NAMES),
+        )
         if host in LOCAL_HOST_NAMES:
             raw_sock = create_tuned_loopback_socket(host, int(port), is_server=False)
             try:
                 await asyncio.wait_for(loop.sock_connect(raw_sock, (host, int(port))), timeout=timeout)
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(sock=raw_sock, limit=64 * 1024 * 1024), timeout=timeout
+                transport, protocol = await asyncio.wait_for(
+                    loop.create_connection(lambda: _Nxc2ClientProtocol(self, peer), sock=raw_sock),
+                    timeout=timeout,
                 )
             except Exception:
                 raw_sock.close()
                 raise
         else:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, limit=64 * 1024 * 1024), timeout=timeout
+            transport, protocol = await asyncio.wait_for(
+                loop.create_connection(lambda: _Nxc2ClientProtocol(self, peer), host, int(port)),
+                timeout=timeout,
             )
-            sock = writer.get_extra_info("socket")
+            sock = transport.get_extra_info("socket")
             if sock is not None:
-                tune_tcp_socket(sock)
-        peer = PeerConnection(
-            node_id=node_id,
-            host=host,
-            port=port,
-            reader=reader,
-            writer=writer,
-            alive=True,
-            same_host=(not self.require_auth and host in LOCAL_HOST_NAMES),
-        )
-        peer.reader_task = asyncio.create_task(self._peer_reader_loop(peer))
+                tune_tcp_socket(sock, is_loopback=False)
+        peer.transport = transport  # type: ignore[assignment]
+        peer.protocol = protocol  # type: ignore[assignment]
         self.peers[node_id] = peer
         if self.require_auth:
             await self.authenticate_peer(node_id, timeout=timeout)
@@ -329,8 +469,9 @@ class NexusCloudCoordinator:
         model_id: str | None = None,
         _shm_ref_override: tuple[bytes, memoryview] | None = None,
         _shm_consumer: Callable[[bytes | memoryview], Any] | None = None,
+        _raise_on_err: bool = True,
     ) -> tuple[Nxc2Header, Any]:
-        if not peer.alive or peer.writer is None:
+        if not peer.alive or (peer.protocol is None and peer.writer is None):
             raise ConnectionError(f"Peer {peer.node_id} is quarantined")
 
         rid = self._next_req_id()
@@ -457,7 +598,10 @@ class NexusCloudCoordinator:
                     db_handler(req_hdr_obj, req_body_bytes, _on_db_reply)
                 else:
                     db_loop.call_soon_threadsafe(db_handler, req_hdr_obj, req_body_bytes, _on_db_reply)
+            elif peer.protocol is not None:
+                peer.protocol.write_parts(parts, body_len)
             else:
+                assert peer.writer is not None
                 async with peer.write_lock:
                     write_frame_parts(peer.writer, parts, body_len)
                     transport = peer.writer.transport
@@ -510,24 +654,24 @@ class NexusCloudCoordinator:
                     )
                     rx_shm_off = s_off
                     resolved_shm = rx_shm_slab.read_view(s_off, s_len)
-                if rsp_hdr.flags & FLAG_ERR:
+                if (rsp_hdr.flags & FLAG_ERR) and _raise_on_err:
                     err_preview = bytes(resolved_shm[:160])
                     raise RuntimeError(
                         f"Peer {peer.node_id} returned status={rsp_hdr.status}: {err_preview!r}"
                     )
-                if _shm_consumer is not None:
+                if _shm_consumer is not None and not (rsp_hdr.flags & FLAG_ERR):
                     rsp_body = _shm_consumer(resolved_shm)
                 else:
                     rsp_body = bytes(resolved_shm)
                 return rsp_hdr, rsp_body
-            if rsp_hdr.flags & FLAG_ERR:
+            if (rsp_hdr.flags & FLAG_ERR) and _raise_on_err:
                 err_preview = bytes(rsp_body[:160])
                 if isinstance(rsp_body, memoryview):
                     rsp_body.release()
                 raise RuntimeError(
                     f"Peer {peer.node_id} returned status={rsp_hdr.status}: {err_preview!r}"
                 )
-            if _shm_consumer is not None:
+            if _shm_consumer is not None and not (rsp_hdr.flags & FLAG_ERR):
                 consumed = _shm_consumer(rsp_body)
                 if isinstance(rsp_body, memoryview):
                     rsp_body.release()
@@ -1439,6 +1583,128 @@ class NexusCloudCoordinator:
             "crdt_digest": _crdt_digest_safe(self.crdt),
         }
 
+    async def upload_pipeline_stages(
+        self,
+        stages: Sequence[dict[str, Any] | tuple[str, str, np.ndarray]],
+        *,
+        mode: int = NEXUS_MODE_X12,
+        pin_hot: bool = True,
+    ) -> list[PipelineStageDesc]:
+        """Upload linear stages to assigned workers and return ordered PipelineStageDesc list."""
+        descs: list[PipelineStageDesc] = []
+        upload_coros: list[Any] = []
+        for idx, item in enumerate(stages):
+            if isinstance(item, dict):
+                nid = str(item["node_id"])
+                key = str(item["key"])
+                w = np.ascontiguousarray(item["weight"], dtype=np.uint16)
+                layer_id = int(item.get("layer_id", idx))
+                op = int(item.get("op", OP_DENSE_LINEAR))
+                act_mode = int(item.get("act_mode", 0))
+            else:
+                nid, key, w_raw = item
+                w = np.ascontiguousarray(w_raw, dtype=np.uint16)
+                layer_id = idx
+                op = OP_DENSE_LINEAR
+                act_mode = 0
+            peer = self.peers[nid]
+            rows, cols = int(w.shape[0]), int(w.shape[1])
+            tid = shard_key_to_u64(key)
+            upload_coros.append(self.upload_linear_shard(key, w, [nid], mode=mode, pin_hot=pin_hot))
+            descs.append(
+                PipelineStageDesc(
+                    host_port=f"{peer.host}:{peer.port}",
+                    tensor_id=tid,
+                    layer_id=layer_id,
+                    rows=rows,
+                    cols=cols,
+                    op=op,
+                    act_mode=act_mode,
+                )
+            )
+        if upload_coros:
+            await asyncio.gather(*upload_coros)
+        return descs
+
+    async def pipeline_forward(
+        self,
+        stages: Sequence[PipelineStageDesc],
+        x_f32: np.ndarray,
+        *,
+        fp32_input: bool = True,
+        reply_mode: int = 0,
+        ttl_hops: int = MAX_PIPELINE_HOPS,
+        recover_partial: bool = False,
+        timeout: float = 30.0,
+    ) -> np.ndarray | tuple[np.ndarray | bytes, dict[str, Any]]:
+        """Execute multi-hop OP_PIPELINE_FORWARD starting at stages[0]."""
+        if not stages:
+            raise ValueError("pipeline_forward requires at least one stage")
+        entry_hp = stages[0].host_port
+        entry_peer: PeerConnection | None = None
+        for p in self.peers.values():
+            if f"{p.host}:{p.port}" == entry_hp and p.alive:
+                entry_peer = p
+                break
+        if entry_peer is None:
+            raise ConnectionError(f"Pipeline entry peer {entry_hp} not found or not alive")
+
+        x = np.ascontiguousarray(x_f32, dtype=np.float32)
+        is_1d = x.ndim == 1
+        x2 = x[None, :] if is_1d else x
+        m_tokens = int(x2.shape[0])
+        if fp32_input:
+            act_bytes = x2.tobytes()
+            act_dtype = DTYPE_FP32
+            req_flags = FLAG_FP32_Y
+        else:
+            act_bytes = f32_to_bf16_u16(x2).tobytes()
+            act_dtype = DTYPE_BF16
+            req_flags = FLAG_BF16_X
+
+        payload = pack_pipeline_forward_payload(
+            stages,
+            act_bytes,
+            cur_stage=0,
+            ttl_hops=ttl_hops,
+            act_dtype=act_dtype,
+            reply_mode=reply_mode,
+        )
+        rsp_hdr, rsp_body = await self._rpc(
+            entry_peer,
+            op=OP_PIPELINE_FORWARD,
+            payload=payload,
+            flags=req_flags,
+            layer_id=stages[0].layer_id,
+            m_tokens=m_tokens,
+            hidden_dim=stages[0].cols,
+            ffn_dim=stages[-1].rows,
+            timeout=timeout,
+            traffic_kind="infer",
+            _raise_on_err=not recover_partial,
+        )
+        body_b = bytes(rsp_body) if not isinstance(rsp_body, bytes) else rsp_body
+        if rsp_hdr.flags & FLAG_ERR:
+            info = {
+                "status": int(rsp_hdr.status),
+                "failed_stage": int(rsp_hdr.layer_id),
+                "last_completed_stage": int(rsp_hdr.aux_u64),
+                "compute_ms": float(rsp_hdr.compute_ms),
+            }
+            if reply_mode == 1 or rsp_hdr.status != STATUS_ROUTE_FAILED:
+                return body_b, info
+            if rsp_hdr.flags & FLAG_FP32_Y:
+                partial = np.frombuffer(body_b, dtype=np.float32).reshape(m_tokens, -1)
+            else:
+                partial = bf16_u16_to_f32(np.frombuffer(body_b, dtype=np.uint16).reshape(m_tokens, -1))
+            return (partial[0] if is_1d else partial), info
+
+        if rsp_hdr.flags & FLAG_FP32_Y:
+            y = np.frombuffer(body_b, dtype=np.float32).reshape(m_tokens, -1)
+        else:
+            y = bf16_u16_to_f32(np.frombuffer(body_b, dtype=np.uint16).reshape(m_tokens, -1))
+        return y[0] if is_1d else y
+
     async def close(self) -> None:
         tasks: list[asyncio.Task[None]] = []
         for peer in self.peers.values():
@@ -1450,6 +1716,14 @@ class NexusCloudCoordinator:
             if peer.reader_task is not None:
                 peer.reader_task.cancel()
                 tasks.append(peer.reader_task)
+            if peer.transport is not None:
+                try:
+                    peer.transport.abort()
+                    peer.transport.close()
+                except Exception:
+                    pass
+                peer.transport = None
+                peer.protocol = None
             if peer.writer is not None:
                 try:
                     transport = peer.writer.transport

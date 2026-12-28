@@ -1577,8 +1577,9 @@ class NexusDiffusionAccelerator:
         if torch.is_tensor(out) and out.shape == x.shape:
             residual = out - x
             # Closed-loop Richardson a-posteriori error probe (scratch-reused, zero clone/alloc).
-            pending_richardson: tuple[float, float] | None = None
+            pending_richardson: tuple[float, float, int] | None = None
             res_norm_hint: float | None = None
+            pred_ord = 1
             if (
                 self.adaptive_horizon
                 and self.method in ("taylor", "taylor_teacache", "taylor_magcache")
@@ -1586,6 +1587,8 @@ class NexusDiffusionAccelerator:
                 and self.forecaster.can_forecast(cache_key)
                 and self._last_full_step > -1e11
             ):
+                # Capture the order of the predictor BEFORE update() adds the new knot.
+                pred_ord = max(1, self.forecaster.recommended_order(cache_key))
                 fb_before = self.forecaster.non_finite_fallbacks
                 pred_at_t = self.forecaster._forecast_into_scratch(cache_key, step_idx)
                 if (
@@ -1604,18 +1607,14 @@ class NexusDiffusionAccelerator:
                         e_den = res_norm_val + 1e-6
                     e_rel = e_num / e_den
                     if math.isfinite(e_rel):
-                        pending_richardson = (e_rel, max(1.0, float(step_idx) - self._last_full_step))
+                        pending_richardson = (e_rel, max(1.0, float(step_idx) - self._last_full_step), pred_ord)
             self.forecaster.update(cache_key, step_idx, residual, knot0_norm=res_norm_hint)
             if pending_richardson is not None:
-                e_rel, h_prev = pending_richardson
+                e_rel, h_prev, used_ord = pending_richardson
                 self._last_e_rel[cache_key] = e_rel
-                next_ord = min(self.order, max(0, len(self.forecaster._diffs.get(cache_key, ())) - 1))
-                if self.forecaster.adaptive_order and next_ord >= 2 and self.forecaster.curvature(cache_key) > self.forecaster.curvature_thresh:
-                    next_ord = 1
-                eff_ord = max(1, next_ord)
-                h_raw = h_prev * ((self.err_tol / max(e_rel, 1e-6)) ** (1.0 / float(eff_ord + 1)))
+                h_raw = 0.9 * h_prev * ((self.err_tol / max(e_rel, 1e-6)) ** (1.0 / float(used_ord + 1)))
                 eff_max_interval = self.max_interval
-                if next_ord >= 2 and e_rel < 0.05 * self.err_tol:
+                if used_ord >= 2 and e_rel < 0.05 * self.err_tol:
                     eff_max_interval = max(self.max_interval, min(16, max(15, self.max_interval * 2)))
                 self._adaptive_interval[cache_key] = max(1, min(eff_max_interval, int(round(h_raw))))
             if self.method in ("magcache", "taylor_magcache"):
@@ -1627,7 +1626,13 @@ class NexusDiffusionAccelerator:
                     residual_norm=self.forecaster.last_norm(cache_key),
                 )
         if self.method in ("teacache", "taylor_teacache"):
-            self.teacache.record(cache_key, probe_tensor)
+            skip_teacache_rec = (
+                self.method == "taylor_teacache"
+                and self._last_e_rel.get(cache_key, float("inf")) < 0.05 * self.err_tol
+                and self.forecaster.recommended_order(cache_key) >= 2
+            )
+            if not skip_teacache_rec:
+                self.teacache.record(cache_key, probe_tensor)
 
         self._last_full_step = float(step_idx)
         self._stats.full_steps += 1
@@ -1648,19 +1653,20 @@ class NexusDiffusionAccelerator:
         if reset_first:
             self.reset()
         x = latents
-        for i, ts in enumerate(timesteps):
-            mod_in = mod_input_fn(x, ts, i) if mod_input_fn is not None else x
-            pred = self.step(
-                i,
-                x,
-                forward_fn=lambda cur, _ts=ts, _i=i: step_fn(cur, _ts, _i),
-                mod_input=mod_in,
-                cache_key="denoise_pred",
-            )
-            if scheduler_step_fn is not None:
-                x = scheduler_step_fn(pred, x, ts, i)
-            else:
-                x = pred
+        with _cpu_thread_cap_guard(latents):
+            for i, ts in enumerate(timesteps):
+                mod_in = mod_input_fn(x, ts, i) if mod_input_fn is not None else x
+                pred = self.step(
+                    i,
+                    x,
+                    forward_fn=lambda cur, _ts=ts, _i=i: step_fn(cur, _ts, _i),
+                    mod_input=mod_in,
+                    cache_key="denoise_pred",
+                )
+                if scheduler_step_fn is not None:
+                    x = scheduler_step_fn(pred, x, ts, i)
+                else:
+                    x = pred
         return x
 
     def report(self) -> dict[str, Any]:

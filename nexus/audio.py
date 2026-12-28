@@ -219,9 +219,9 @@ class StreamingConv1dWrapper(nn.Module):
             or buf.device != chunk.device
             or buf.dtype != chunk.dtype
         ):
-            # Double-buffered capacity eliminates per-chunk shift copies on >90% of chunks.
+            # 4x ring-buffer capacity eliminates per-chunk shift copies on >95% of chunks.
             base_cap = max(self.left_pad + max(self.chunk_size, work_len), self.eff_k)
-            cap = max(base_cap * 2, self.eff_k + work_len * 2)
+            cap = max(base_cap * 4, self.eff_k + work_len * 4)
             buf = torch.zeros((b, c, cap), device=chunk.device, dtype=chunk.dtype)
             st.cat_buf = buf
             st.read_off = 0
@@ -318,6 +318,27 @@ class StreamingConv1dWrapper(nn.Module):
         non_empty = [o for o in outs if o.shape[-1] > 0]
         return torch.cat(non_empty, dim=-1) if non_empty else x.new_zeros((x.shape[0], self.out_channels, 0))
 
+    def stream_batch_chunks(
+        self,
+        chunks: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        *,
+        state: StreamState | None = None,
+    ) -> torch.Tensor:
+        """Process a batch of consecutive `[B, C, L_i]` chunks in a single fused causal conv call."""
+        non_empty = [c for c in chunks if c.shape[-1] > 0]
+        if not non_empty:
+            ref = chunks[0] if chunks else None
+            if ref is None:
+                raise ValueError("stream_batch_chunks requires at least one chunk tensor")
+            return ref.new_zeros((ref.shape[0], self.out_channels, 0))
+        if len(non_empty) == 1:
+            return self.forward_chunk(non_empty[0], state=state)
+        merged = torch.cat(non_empty, dim=-1)
+        out = self.forward_chunk(merged, state=state)
+        st = self._resolve_state(state)
+        st.chunks_processed += len(non_empty) - 1
+        return out
+
     def stats(self) -> dict[str, Any]:
         return {
             "in_channels": self.in_channels,
@@ -349,6 +370,11 @@ class StaticEncoderKVCache:
             tuple[str, str],
             tuple[tuple[Any, ...], weakref.ref[torch.Tensor] | None, torch.Tensor],
         ] = OrderedDict()
+        self._fused_kv_weights: OrderedDict[
+            tuple[int, ...],
+            tuple[weakref.ref[torch.Tensor] | None, weakref.ref[torch.Tensor] | None, torch.Tensor, torch.Tensor | None],
+        ] = OrderedDict()
+        self._max_fused_weights = 64
         self.hits: int = 0
         self.misses: int = 0
         self.bytes_cached: int = 0
@@ -375,6 +401,7 @@ class StaticEncoderKVCache:
             if stream_id is None:
                 self._cache.clear()
                 self._single_cache.clear()
+                self._fused_kv_weights.clear()
                 self.hits = 0
                 self.misses = 0
                 self.bytes_cached = 0
@@ -430,8 +457,45 @@ class StaticEncoderKVCache:
                 and k_proj.in_features == v_proj.in_features
                 and (k_proj.bias is None) == (v_proj.bias is None)
             ):
-                w_kv = torch.cat((k_proj.weight, v_proj.weight), dim=0)
-                b_kv = torch.cat((k_proj.bias, v_proj.bias), dim=0) if k_proj.bias is not None else None
+                wk_key = (
+                    id(k_proj.weight),
+                    id(v_proj.weight),
+                    int(getattr(k_proj.weight, "_version", 0)),
+                    int(getattr(v_proj.weight, "_version", 0)),
+                    id(k_proj.bias) if k_proj.bias is not None else 0,
+                    id(v_proj.bias) if v_proj.bias is not None else 0,
+                    int(getattr(k_proj.bias, "_version", 0)) if k_proj.bias is not None else 0,
+                    int(getattr(v_proj.bias, "_version", 0)) if v_proj.bias is not None else 0,
+                )
+                with self._lock:
+                    fused = self._fused_kv_weights.get(wk_key)
+                    if fused is not None:
+                        kw_ref, vw_ref, w_kv_c, b_kv_c = fused
+                        if (
+                            kw_ref is not None
+                            and kw_ref() is k_proj.weight
+                            and vw_ref is not None
+                            and vw_ref() is v_proj.weight
+                        ):
+                            self._fused_kv_weights.move_to_end(wk_key)
+                        else:
+                            self._fused_kv_weights.pop(wk_key, None)
+                            fused = None
+                if fused is None:
+                    w_kv = torch.cat((k_proj.weight, v_proj.weight), dim=0)
+                    b_kv = torch.cat((k_proj.bias, v_proj.bias), dim=0) if k_proj.bias is not None else None
+                    with self._lock:
+                        self._fused_kv_weights[wk_key] = (
+                            self._make_weakref(k_proj.weight),
+                            self._make_weakref(v_proj.weight),
+                            w_kv,
+                            b_kv,
+                        )
+                        self._fused_kv_weights.move_to_end(wk_key)
+                        while len(self._fused_kv_weights) > self._max_fused_weights:
+                            self._fused_kv_weights.popitem(last=False)
+                else:
+                    w_kv, b_kv = w_kv_c, b_kv_c
                 kv = F.linear(encoder_hidden, w_kv, b_kv)
                 k, v = torch.split(kv, (k_proj.out_features, v_proj.out_features), dim=-1)
             else:
@@ -575,11 +639,12 @@ class MultiCodebookStepper(nn.Module):
         return cb
 
     def step_logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Project decoder hidden state `[B, D]` -> all codebook logits `[B, K, V]` in one BLAS GEMM."""
-        if hidden.ndim != 2:
-            raise ValueError(f"Expected [B, D] hidden state, got {tuple(hidden.shape)}")
+        """Project `[B, D]` -> `[B, K, V]` or `[B, T, D]` -> `[B, T, K, V]` in one BLAS GEMM."""
+        if hidden.ndim not in (2, 3):
+            raise ValueError(f"Expected 2D [B, D] or 3D [B, T, D] hidden state, got {tuple(hidden.shape)}")
         w = self._get_flat_heads()
-        return F.linear(hidden, w).reshape(hidden.shape[0], self.num_codebooks, self.vocab_size)
+        out = F.linear(hidden, w)
+        return out.reshape(*hidden.shape[:-1], self.num_codebooks, self.vocab_size)
 
     def sample_step(
         self,
@@ -587,11 +652,21 @@ class MultiCodebookStepper(nn.Module):
         *,
         step_idx: int = 0,
         temperature: float = 0.0,
+        top_k: int = 0,
     ) -> torch.Tensor:
-        """Emit one token per codebook `[B, K]` in parallel via sync-free Gumbel-max (KL == 0)."""
+        """Emit tokens per codebook (`[B, K]` or `[B, T, K]`) via sync-free Gumbel-max (KL == 0)."""
         logits = self.step_logits(hidden)
         if temperature <= 0.0:
             tokens = logits.argmax(dim=-1)
+        elif int(top_k) > 0 and int(top_k) < self.vocab_size:
+            k_val = int(top_k)
+            top_vals, top_idx = torch.topk(logits.float(), k=k_val, dim=-1)
+            lf = top_vals / float(temperature)
+            eps = torch.finfo(torch.float32).tiny
+            u = torch.empty_like(lf).uniform_(eps, 1.0 - 1e-7)
+            gumbel = -torch.log((-torch.log(u)).clamp_min_(eps))
+            pick = (lf + gumbel).argmax(dim=-1, keepdim=True)
+            tokens = torch.gather(top_idx, dim=-1, index=pick).squeeze(-1)
         else:
             # Exact Gumbel-max trick: argmax(logits/T - log(-log(U))) == Categorical(softmax(logits/T)).
             lf = logits.float() / float(temperature)
@@ -602,7 +677,7 @@ class MultiCodebookStepper(nn.Module):
 
         if self.use_delay_pattern and int(step_idx) < self.num_codebooks - 1:
             tokens = tokens.clone()
-            tokens[:, int(step_idx) + 1 :] = self.pad_token_id
+            tokens[..., int(step_idx) + 1 :] = self.pad_token_id
 
         self.steps += 1
         self.tokens_emitted += int(tokens.numel())

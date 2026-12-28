@@ -16,11 +16,13 @@ Header layout (`<IHBBQI6IHHfQI`, exact 64 bytes):
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import hashlib
 import hmac
 import importlib
 import json
+import mmap
 import os
 import secrets
 import socket
@@ -279,11 +281,26 @@ def _gmac_verify_tag(
     aad: bytes,
     chunks: Sequence[bytes | memoryview],
 ) -> bool:
-    """Verify NIST SP 800-38D AES-256-GMAC tag with zero-copy 2+-chunk path for >= 1 KiB."""
+    """Verify NIST SP 800-38D AES-256-GMAC tag using cached AESGCM fast path (avoids EVP ctx churn)."""
     if not aes_gmac_available() or len(session_key) not in (16, 24, 32):
         return False
     total_len = sum(len(c) for c in chunks)
-    if total_len >= _GMAC_INCREMENTAL_THRESHOLD and _CIPHER_CLS is not None:
+    aead = _get_aesgcm(session_key)
+    if aead is not None and (total_len <= 262144 or _CIPHER_CLS is None):
+        if len(chunks) == 1 and isinstance(chunks[0], bytes):
+            mac_aad = aad + chunks[0] if aad else chunks[0]
+        else:
+            buf = bytearray(aad)
+            for ch in chunks:
+                if ch:
+                    buf.extend(ch)
+            mac_aad = bytes(buf)
+        try:
+            aead.decrypt(nonce, tag, mac_aad)
+            return True
+        except Exception:
+            return False
+    if _CIPHER_CLS is not None:
         alg = _get_aes_alg(session_key)
         if alg is not None:
             try:
@@ -297,22 +314,7 @@ def _gmac_verify_tag(
                 return True
             except Exception:
                 return False
-    aead = _get_aesgcm(session_key)
-    if aead is None:
-        return False
-    if len(chunks) == 1 and isinstance(chunks[0], bytes):
-        mac_aad = aad + chunks[0] if aad else chunks[0]
-    else:
-        buf = bytearray(aad)
-        for ch in chunks:
-            if ch:
-                buf.extend(ch)
-        mac_aad = bytes(buf)
-    try:
-        aead.decrypt(nonce, tag, mac_aad)
-        return True
-    except Exception:
-        return False
+    return False
 
 
 def gmac_nonce(direction: int, req_id: int) -> bytes:
@@ -392,10 +394,92 @@ def _lookup_inproc_shm(name: str, peer_boot_id: str | None = None) -> _BorrowedS
     return _BorrowedShmSlab(slab)
 
 
-class ShmRingSlab:
-    """Persistent same-host shared-memory ring slab with wrap-safe slot reservation."""
+class _InprocMmapBacking:
+    """Anonymous mmap(-1) buffer matching SharedMemory interface for same-process slabs."""
 
-    def __init__(self, *, name: str | None = None, size: int = DEFAULT_SHM_SLAB_BYTES, create: bool = True) -> None:
+    __slots__ = ("name", "size", "_mm", "buf")
+
+    def __init__(self, name: str, size: int) -> None:
+        self.name = name
+        self.size = int(size)
+        self._mm = mmap.mmap(-1, self.size)
+        self.buf = memoryview(self._mm)
+
+    def close(self) -> None:
+        if self.buf is not None:
+            try:
+                self.buf.release()
+            except Exception:
+                pass
+            self.buf = None
+        if self._mm is not None:
+            try:
+                self._mm.close()
+            except Exception:
+                pass
+            self._mm = None
+
+    def unlink(self) -> None:
+        return
+
+
+_SHM_POOL_LOCK = threading.Lock()
+_SHM_POOL_MAX = 4
+_SHM_POOL_OS: list["ShmRingSlab"] = []
+_SHM_POOL_INPROC: list["ShmRingSlab"] = []
+
+
+def _cleanup_shm_pools() -> None:
+    with _SHM_POOL_LOCK:
+        all_slabs = _SHM_POOL_OS[:] + _SHM_POOL_INPROC[:]
+        _SHM_POOL_OS.clear()
+        _SHM_POOL_INPROC.clear()
+    for s in all_slabs:
+        s._destroy_backing()
+
+
+atexit.register(_cleanup_shm_pools)
+
+
+class ShmRingSlab:
+    """Persistent same-host shared-memory ring slab with wrap-safe slot reservation and pooling."""
+
+    def __new__(
+        cls,
+        *,
+        name: str | None = None,
+        size: int = DEFAULT_SHM_SLAB_BYTES,
+        create: bool = True,
+        inproc: bool = False,
+    ) -> "ShmRingSlab":
+        eff_size = max(4096, int(size))
+        if create and name is None and eff_size == DEFAULT_SHM_SLAB_BYTES:
+            pool = _SHM_POOL_INPROC if inproc else _SHM_POOL_OS
+            with _SHM_POOL_LOCK:
+                while pool:
+                    cand = pool.pop()
+                    if cand._shm is not None and getattr(cand._shm, "buf", None) is not None:
+                        cand._cursor = _SHM_SLOT_HDR_BYTES
+                        cand._inflight.clear()
+                        cand._closed = False
+                        cand._pool_reused = True
+                        _register_inproc_shm(cand)
+                        return cand
+        inst = super().__new__(cls)
+        inst._pool_reused = False
+        return inst
+
+    def __init__(
+        self,
+        *,
+        name: str | None = None,
+        size: int = DEFAULT_SHM_SLAB_BYTES,
+        create: bool = True,
+        inproc: bool = False,
+    ) -> None:
+        if getattr(self, "_pool_reused", False):
+            self._pool_reused = False
+            return
         self.size = max(4096, int(size))
         self._lock = threading.Lock()
         self._cursor = _SHM_SLOT_HDR_BYTES
@@ -404,9 +488,14 @@ class ShmRingSlab:
         self._inflight: dict[int, tuple[int, int, bool, int]] = {}
         self._owner = bool(create)
         self._closed = False
+        self._inproc = bool(create and inproc)
+        self._poolable = bool(create and name is None and self.size == DEFAULT_SHM_SLAB_BYTES)
         if create:
             slab_name = name or f"nxshm_{os.getpid()}_{secrets.token_hex(4)}"
-            self._shm = shared_memory.SharedMemory(name=slab_name, create=True, size=self.size)
+            if self._inproc:
+                self._shm: Any = _InprocMmapBacking(slab_name, self.size)
+            else:
+                self._shm = shared_memory.SharedMemory(name=slab_name, create=True, size=self.size)
         else:
             if not name:
                 raise ValueError("ShmRingSlab(create=False) requires name")
@@ -536,17 +625,15 @@ class ShmRingSlab:
             raise ValueError(f"SHM slice out of bounds: off={offset} len={length} size={self.size}")
         return memoryview(self._shm.buf)[offset : offset + length]
 
-    def close(self) -> None:
+    def _destroy_backing(self) -> None:
         with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._inflight.clear()
             shm = self._shm
             is_owner = self._owner
-            name = self.name
-        if is_owner:
-            _unregister_inproc_shm(name, self)
+            self._shm = None
+            self._closed = True
+            self._inflight.clear()
+        if shm is None:
+            return
         try:
             shm.close()
         except Exception:
@@ -556,6 +643,26 @@ class ShmRingSlab:
                 shm.unlink()
             except Exception:
                 pass
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._inflight.clear()
+            is_owner = self._owner
+            name = self.name
+            poolable = self._poolable and self._shm is not None and getattr(self._shm, "buf", None) is not None
+            is_inproc = self._inproc
+        if is_owner:
+            _unregister_inproc_shm(name, self)
+        if poolable:
+            pool = _SHM_POOL_INPROC if is_inproc else _SHM_POOL_OS
+            with _SHM_POOL_LOCK:
+                if len(pool) < _SHM_POOL_MAX:
+                    pool.append(self)
+                    return
+        self._destroy_backing()
 
 
 def open_cached_shm(
@@ -1212,28 +1319,50 @@ def compute_crc32(data: bytes | memoryview) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
 
 
-def tune_tcp_socket(sock: socket.socket) -> None:
-    """Configure low-latency full-duplex TCP socket options (incl. Windows loopback fast path)."""
-    for level, opt, val in (
-        (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
-        (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
-        (socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024),
-        (socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024),
-    ):
+def tune_tcp_socket(sock: socket.socket, *, is_loopback: bool | None = None) -> None:
+    """Configure low-latency full-duplex TCP socket options (skips 4 MiB buffers on loopback)."""
+    if is_loopback is None:
+        lo = False
+        for fn in (sock.getpeername, sock.getsockname):
+            try:
+                addr = fn()
+                if isinstance(addr, tuple) and addr and is_loopback_ip(str(addr[0])):
+                    lo = True
+                    break
+            except OSError:
+                continue
+    else:
+        lo = bool(is_loopback)
+
+    opts: tuple[tuple[int, int, int], ...]
+    if lo:
+        opts = (
+            (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+            (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+        )
+    else:
+        opts = (
+            (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+            (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+            (socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024),
+            (socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024),
+        )
+    for level, opt, val in opts:
         try:
             sock.setsockopt(level, opt, val)
         except OSError:
             pass
-    if hasattr(socket, "SIO_LOOPBACK_FAST_PATH"):
-        try:
-            sock.ioctl(socket.SIO_LOOPBACK_FAST_PATH, 1)
-        except (OSError, ValueError, AttributeError):
-            pass
-    elif hasattr(sock, "ioctl"):
-        try:
-            sock.ioctl(0x98000010, struct.pack("<I", 1))
-        except (OSError, ValueError, AttributeError, TypeError):
-            pass
+    if lo or is_loopback is None:
+        if hasattr(socket, "SIO_LOOPBACK_FAST_PATH"):
+            try:
+                sock.ioctl(socket.SIO_LOOPBACK_FAST_PATH, 1)
+            except (OSError, ValueError, AttributeError):
+                pass
+        elif os.name == "nt" and hasattr(sock, "ioctl"):
+            try:
+                sock.ioctl(0x98000010, struct.pack("<I", 1))
+            except (OSError, ValueError, AttributeError, TypeError):
+                pass
 
 
 def enable_loopback_fast_path_raw(sock: socket.socket) -> None:
@@ -1263,7 +1392,7 @@ def create_tuned_loopback_socket(
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_STREAM)
     # Single-pass tuning (avoids redundant double/triple SIO_LOOPBACK_FAST_PATH ioctls).
-    tune_tcp_socket(sock)
+    tune_tcp_socket(sock, is_loopback=(host in LOCAL_HOST_NAMES))
     if is_server:
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1659,6 +1788,7 @@ class PipelineStageDesc:
     rows: int = 0
     cols: int = 0
     op: int = OP_DENSE_LINEAR
+    act_mode: int = 0
 
 
 def pack_pipeline_forward_payload(
@@ -1703,7 +1833,7 @@ def pack_pipeline_forward_payload(
                 int(sd.rows) & 0xFFFFFFFF,
                 int(sd.cols) & 0xFFFFFFFF,
                 int(sd.op) & 0xFF,
-                b"\x00\x00\x00",
+                bytes((int(sd.act_mode) & 0xFF, 0, 0)),
             )
         )
     raw_meta = PIPELINE_META_STRUCT.size + n_stages * PIPELINE_STAGE_STRUCT.size
@@ -1736,7 +1866,7 @@ def unpack_pipeline_forward_payload(
     stages: list[PipelineStageDesc] = []
     off = PIPELINE_META_STRUCT.size
     for _ in range(n_stages):
-        hp_raw, tid, lid, rows, cols, op, _rsv3 = PIPELINE_STAGE_STRUCT.unpack_from(mv, off)
+        hp_raw, tid, lid, rows, cols, op, rsv3 = PIPELINE_STAGE_STRUCT.unpack_from(mv, off)
         off += PIPELINE_STAGE_STRUCT.size
         hp = hp_raw.split(b"\x00", 1)[0].decode("utf-8")
         stages.append(
@@ -1747,6 +1877,7 @@ def unpack_pipeline_forward_payload(
                 rows=int(rows),
                 cols=int(cols),
                 op=int(op),
+                act_mode=int(rsv3[0]) if rsv3 else 0,
             )
         )
     meta = {

@@ -67,6 +67,7 @@ assert COMPACT_COMMIT_STRUCT.size == 28
 _COMPACT_FLAG_VERIFY_CRC = 1
 _COMPACT_FLAG_FSYNC = 2
 _COMPACT_FLAG_COMMIT = 4
+_COMPACT_FLAG_ALLOW_TRUNCATE = 8
 
 
 class _NexusVaultCompactStatsC(ctypes.Structure):
@@ -2372,7 +2373,7 @@ class LbaKvVault:
             row["codec_id"] = r.codec_id
             row["reserved"] = 0
 
-        c_flags = _COMPACT_FLAG_COMMIT
+        c_flags = _COMPACT_FLAG_COMMIT | _COMPACT_FLAG_ALLOW_TRUNCATE
         if verify_crc:
             c_flags |= _COMPACT_FLAG_VERIFY_CRC
         if do_fsync:
@@ -2473,7 +2474,7 @@ class LbaKvVault:
             raise RuntimeError("LbaKvVault is closed")
 
         t0 = time.perf_counter()
-        do_fsync = True if fsync is None else bool(fsync)
+        do_fsync = self.sync_on_checkpoint if fsync is None else bool(fsync)
         min_ratio = max(0.0, float(min_dead_ratio))
         if not self.flush_background(timeout_s=30.0):
             old_sz = int(self.slab_path.stat().st_size) if self.slab_path.exists() else 0

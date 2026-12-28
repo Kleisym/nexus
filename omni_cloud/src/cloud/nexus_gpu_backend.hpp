@@ -5,6 +5,9 @@
 // Decouples nexus_cloud_c_api.cpp from concrete GPU runtimes (built-in zero-SDK OpenCL 2.0,
 // optional dynamically-loaded CUDA/Vulkan plugins via nexus_gpu_{cuda,vulkan}.{dll,so}).
 
+#include "cloud/nexus_gpu_plugin_abi.h"
+
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -39,6 +42,7 @@ struct OpenClDeviceSummary {
     uint64_t gemm_calls = 0;
     uint64_t max_private_mem_spill = 0;
     double total_gpu_ms = 0.0;
+    double measured_bw_gbps = 0.0;
 };
 
 struct GpuTransformerLayerDesc {
@@ -129,6 +133,7 @@ public:
     virtual void shutdown() noexcept = 0;
     virtual bool is_ready() const noexcept = 0;
     virtual OpenClDeviceSummary summary() const = 0;
+    virtual uint64_t capabilities() const noexcept { return 0ull; }
     virtual void flush() noexcept = 0;
     virtual void finish() noexcept = 0;
 
@@ -167,6 +172,22 @@ public:
                                  uint32_t M,
                                  uint32_t N,
                                  std::string* err_out = nullptr) = 0;
+    virtual bool linear_host_end_strided(float* y_f32,
+                                         uint32_t M,
+                                         uint32_t N,
+                                         uint32_t y_stride_cols,
+                                         uint32_t y_col_off,
+                                         std::string* err_out = nullptr) {
+        if (!y_f32 || M == 0u || N == 0u) return false;
+        if (y_stride_cols == 0u || y_stride_cols == N) return linear_host_end(y_f32, M, N, err_out);
+        if (M == 1u) return linear_host_end(y_f32 + y_col_off, 1u, N, err_out);
+        std::vector<float> tmp(static_cast<size_t>(M) * N);
+        if (!linear_host_end(tmp.data(), M, N, err_out)) return false;
+        for (uint32_t m = 0u; m < M; ++m) {
+            std::copy_n(tmp.data() + static_cast<size_t>(m) * N, N, y_f32 + static_cast<size_t>(m) * y_stride_cols + y_col_off);
+        }
+        return true;
+    }
     virtual bool linear_host_bf16io(uint64_t tensor_id,
                                     const uint16_t* x_bf16,
                                     uint16_t* y_bf16,
@@ -211,6 +232,22 @@ public:
                                        uint32_t M,
                                        uint32_t N,
                                        std::string* err_out = nullptr) = 0;
+    virtual bool linear_quant_host_end_strided(float* y_f32,
+                                               uint32_t M,
+                                               uint32_t N,
+                                               uint32_t y_stride_cols,
+                                               uint32_t y_col_off,
+                                               std::string* err_out = nullptr) {
+        if (!y_f32 || M == 0u || N == 0u) return false;
+        if (y_stride_cols == 0u || y_stride_cols == N) return linear_quant_host_end(y_f32, M, N, err_out);
+        if (M == 1u) return linear_quant_host_end(y_f32 + y_col_off, 1u, N, err_out);
+        std::vector<float> tmp(static_cast<size_t>(M) * N);
+        if (!linear_quant_host_end(tmp.data(), M, N, err_out)) return false;
+        for (uint32_t m = 0u; m < M; ++m) {
+            std::copy_n(tmp.data() + static_cast<size_t>(m) * N, N, y_f32 + static_cast<size_t>(m) * y_stride_cols + y_col_off);
+        }
+        return true;
+    }
     virtual bool linear_quant_dev(uint64_t tensor_id,
                                   uint64_t d_x_buf,
                                   uint64_t d_y_buf,
@@ -291,6 +328,18 @@ public:
                                            const uint64_t*, const float* const*, uint32_t,
                                            uint32_t, uint32_t, uint32_t, float,
                                            const float*, float*, std::string* = nullptr) { return -1; }
+    virtual int32_t ffn_chain_bf16_x12_f32_u64(const uint64_t*, const uint64_t*, const uint64_t*,
+                                               const uint64_t*, const float* const*, uint32_t,
+                                               uint32_t, uint32_t, uint32_t, float,
+                                               const float*, float*, std::string* = nullptr) { return -1; }
+    virtual int32_t ffn_chain_bf16_x12_bf16io(const uint64_t*, const uint64_t*, const uint64_t*,
+                                              const uint64_t*, const float* const*, uint32_t,
+                                              uint32_t, uint32_t, uint32_t, float,
+                                              const float*, float*, std::string* = nullptr) { return -1; }
+    virtual int32_t ffn_chain_quant_bf16io(const uint64_t*, const uint64_t*, const uint64_t*,
+                                           const uint64_t*, const float* const*, uint32_t,
+                                           uint32_t, uint32_t, uint32_t, float,
+                                           const float*, float*, std::string* = nullptr) { return -1; }
 
     virtual bool transformer_forward_argmax(const GpuTransformerLayerDesc*, uint32_t,
                                             const GpuTransformerWorkDesc&, const float*,
@@ -298,7 +347,15 @@ public:
                                             std::string* = nullptr) { return false; }
 };
 
-// C Plugin ABI v1 for optional dynamically-loaded GPU backends (nexus_gpu_cuda / nexus_gpu_vulkan).
+// Capability bitmask aliases
+constexpr uint64_t kCapQuant      = NEXUS_GPU_CAP_QUANT;
+constexpr uint64_t kCapBf16Io     = NEXUS_GPU_CAP_BF16_IO;
+constexpr uint64_t kCapFusedFfn   = NEXUS_GPU_CAP_FUSED_FFN;
+constexpr uint64_t kCapFfnChain   = NEXUS_GPU_CAP_FFN_CHAIN;
+constexpr uint64_t kCapAsyncSplit = NEXUS_GPU_CAP_ASYNC_SPLIT;
+constexpr uint64_t kCapP2pDirect  = NEXUS_GPU_CAP_P2P_DIRECT;
+
+// C Plugin ABI v1 legacy fallback for dynamically-loaded GPU backends (nexus_gpu_cuda / nexus_gpu_vulkan).
 // Plugins export `nexus_gpu_plugin_create` and `nexus_gpu_plugin_destroy` with C linkage.
 constexpr uint32_t kNexusGpuPluginAbiVersion = 1u;
 using PfnNexusGpuPluginCreate = IGpuBackend* (*)(uint32_t abi_version);

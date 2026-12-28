@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cstdint>
 
 #include "cloud/nexus_sock_util.hpp"
@@ -27,6 +28,7 @@
 #endif
 
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
+#include "klt3/crc32_sha256.hpp"
 #include "klt3/nexus_bf16_x12.hpp"
 
 namespace nexus::cloud {
@@ -1314,6 +1316,292 @@ bool run_nexus_cloud_fabric_cpu_tests(std::string* report_out) {
     }
     tcp_worker.stop();
     shm_worker.stop();
+
+    // 6. Zero-trust NXC2 0x10..0x18 E2E self-test (AuthHandshake, NxarPut/Get, CrdtGossip, NexterJob, PipelineForward)
+    {
+        auto st_sha256 = [](const void* data, size_t len) -> std::array<uint8_t, 32> {
+            klt3::Sha256 h;
+            if (data && len > 0u) h.update(data, len);
+            return h.finalize();
+        };
+        auto st_hmac2 = [&](const uint8_t* key, size_t key_len,
+                            const void* p1, size_t l1, const void* p2, size_t l2) -> std::array<uint8_t, 32> {
+            uint8_t kb[64]{};
+            if (key_len > 64u) {
+                const auto hk = st_sha256(key, key_len);
+                std::memcpy(kb, hk.data(), 32u);
+            } else if (key && key_len > 0u) {
+                std::memcpy(kb, key, key_len);
+            }
+            uint8_t ip[64], op[64];
+            for (size_t i = 0; i < 64u; ++i) {
+                ip[i] = static_cast<uint8_t>(kb[i] ^ 0x36u);
+                op[i] = static_cast<uint8_t>(kb[i] ^ 0x5Cu);
+            }
+            klt3::Sha256 in;
+            in.update(ip, 64u);
+            if (p1 && l1 > 0u) in.update(p1, l1);
+            if (p2 && l2 > 0u) in.update(p2, l2);
+            const auto ih = in.finalize();
+            klt3::Sha256 out;
+            out.update(op, 64u);
+            out.update(ih.data(), ih.size());
+            return out.finalize();
+        };
+        auto st_hkdf = [&](const uint8_t* ikm, size_t ikm_len,
+                           const std::string& salt, const std::string& info) -> std::array<uint8_t, 32> {
+            const auto prk = st_hmac2(reinterpret_cast<const uint8_t*>(salt.data()), salt.size(), ikm, ikm_len, nullptr, 0u);
+            const uint8_t one = 1u;
+            return st_hmac2(prk.data(), prk.size(), info.data(), info.size(), &one, 1u);
+        };
+        auto extract_json_str = [](const std::string& js, const std::string& key) -> std::string {
+            const std::string pat = "\"" + key + "\":\"";
+            const size_t p = js.find(pat);
+            if (p == std::string::npos) return {};
+            const size_t st = p + pat.size();
+            const size_t en = js.find('"', st);
+            return (en == std::string::npos) ? std::string{} : js.substr(st, en - st);
+        };
+
+#pragma pack(push, 1)
+        struct StAad {
+            uint32_t magic;
+            uint8_t op;
+            uint64_t req_id;
+            uint32_t layer_id, expert_id, m_tokens, hidden_dim, ffn_dim, n_routes;
+            uint16_t status;
+            uint64_t aux_u64;
+        };
+#pragma pack(pop)
+        auto make_aad = [](const Nxc2Header& h) -> StAad {
+            return StAad{h.magic, h.op, h.req_id, h.layer_id, h.expert_id,
+                         h.m_tokens, h.hidden_dim, h.ffn_dim, h.n_routes, h.status, h.aux_u64};
+        };
+
+        struct AuthClient {
+            NexusSock sock = kInvalidSock;
+            std::array<uint8_t, 32> skey{};
+            uint64_t rid = 1u;
+
+            ~AuthClient() {
+                if (sock != kInvalidSock) nexus_close_sock(sock);
+            }
+            bool connect_auth(uint16_t port, const std::string& cid, const std::string& secret,
+                              const decltype(st_sha256)& sha_fn,
+                              const decltype(st_hmac2)& hm_fn,
+                              const decltype(st_hkdf)& hk_fn,
+                              const decltype(extract_json_str)& jstr) {
+                sock = nexus_tcp_connect_nodelay("127.0.0.1", port, 2000u);
+                if (sock == kInvalidSock) return false;
+                const auto psk = sha_fn(secret.data(), secret.size());
+                const std::string nonce = "0102030405060708" + cid;
+                const double ts = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+                char tb[64];
+                std::snprintf(tb, sizeof(tb), "%.3f", ts);
+                const std::string tx = cid + "|" + nonce + "|" + tb;
+                const auto cmac = hm_fn(psk.data(), psk.size(), tx.data(), tx.size(), nullptr, 0u);
+                const std::string body = "{\"node_id\":\"" + cid + "\",\"nonce\":\"" + nonce +
+                                         "\",\"timestamp\":" + tb +
+                                         ",\"scopes\":[\"*\"],\"mac_scheme\":\"hmac_sha256\",\"client_mac\":\"" +
+                                         klt3::bytes_to_hex(cmac.data(), cmac.size()) + "\"}";
+                Nxc2Header req{};
+                req.magic = kNxc2MagicReq;
+                req.version = kNxc2Version;
+                req.op = static_cast<uint8_t>(Nxc2Op::AuthHandshake);
+                req.req_id = rid++;
+                req.payload_bytes = static_cast<uint32_t>(body.size());
+                Nxc2Header rsp{};
+                if (!send_exact_to(sock, &req, sizeof(req)) ||
+                    !send_exact_to(sock, body.data(), body.size()) ||
+                    !recv_exact_to(sock, &rsp, sizeof(rsp)) ||
+                    rsp.status != static_cast<uint16_t>(Nxc2Status::Ok)) {
+                    return false;
+                }
+                std::string rbuf(rsp.payload_bytes, '\0');
+                if (rsp.payload_bytes > 0u && !recv_exact_to(sock, rbuf.data(), rsp.payload_bytes)) return false;
+                const std::string sn = jstr(rbuf, "server_nonce");
+                if (sn.empty()) return false;
+                skey = hk_fn(psk.data(), psk.size(), nonce + ":" + sn, "nxc2-session-v1");
+                return true;
+            }
+            bool rpc(Nxc2Op op, Nxc2Header req, const uint8_t* p, size_t n,
+                     Nxc2Header& rsp, std::vector<uint8_t>& out,
+                     const decltype(st_hmac2)& hm_fn, const decltype(make_aad)& aad_fn) {
+                req.magic = kNxc2MagicReq;
+                req.version = kNxc2Version;
+                req.op = static_cast<uint8_t>(op);
+                req.req_id = rid++;
+                req.reserved |= kNxc2FlagSigned;
+                const auto aad = aad_fn(req);
+                const auto tag = hm_fn(skey.data(), skey.size(), &aad, sizeof(aad), p, n);
+                std::vector<uint8_t> wire(1u + kNxc2HmacTagBytes + n);
+                wire[0] = kNxc2SigSchemeHmacSha256;
+                std::memcpy(wire.data() + 1u, tag.data(), kNxc2HmacTagBytes);
+                if (p && n > 0u) std::memcpy(wire.data() + 1u + kNxc2HmacTagBytes, p, n);
+                req.payload_bytes = static_cast<uint32_t>(wire.size());
+                if (!send_exact_to(sock, &req, sizeof(req)) || !send_exact_to(sock, wire.data(), wire.size()) ||
+                    !recv_exact_to(sock, &rsp, sizeof(rsp))) {
+                    return false;
+                }
+                std::vector<uint8_t> raw(rsp.payload_bytes);
+                if (rsp.payload_bytes > 0u && !recv_exact_to(sock, raw.data(), rsp.payload_bytes)) return false;
+                if ((rsp.reserved & kNxc2FlagSigned) && raw.size() >= 1u + kNxc2HmacTagBytes) {
+                    out.assign(raw.begin() + static_cast<ptrdiff_t>(1u + kNxc2HmacTagBytes), raw.end());
+                } else {
+                    out.swap(raw);
+                }
+                return true;
+            }
+        };
+
+        const std::string sec = "nexus-v38-selftest-psk";
+        Nxc2WorkerServer wA, wB;
+        Nxc2WorkerConfig cfgA{};
+        cfgA.bind_host = "127.0.0.1";
+        cfgA.tcp_port = 0u;
+        cfgA.tcp_ephemeral = true;
+        cfgA.n_layers = L;
+        cfgA.n_experts = E;
+        cfgA.hidden_dim = H;
+        cfgA.ffn_dim = F;
+        cfgA.expert_slot_bytes = slot_b;
+        cfgA.ram_budget_bytes = slot_b * 16u;
+        cfgA.compute_threads = 2u;
+        cfgA.require_auth = true;
+        cfgA.cluster_secret = sec;
+        cfgA.node_id = "auth-A";
+        Nxc2WorkerConfig cfgB = cfgA;
+        cfgB.node_id = "auth-B";
+
+        std::string aerr;
+        const bool ok_ab = wA.start(cfgA, &aerr) && wB.start(cfgB, &aerr);
+        check("nxc2_v38_auth_workers_start", ok_ab, aerr);
+        if (ok_ab) {
+            AuthClient cA, cB;
+            const bool h_ok = cA.connect_auth(wA.stats().bound_tcp_port, "cliA", sec, st_sha256, st_hmac2, st_hkdf, extract_json_str) &&
+                              cB.connect_auth(wB.stats().bound_tcp_port, "cliB", sec, st_sha256, st_hmac2, st_hkdf, extract_json_str);
+            check("nxc2_0x10_auth_handshake", h_ok);
+
+            if (h_ok) {
+                Nxc2Header rsp{};
+                std::vector<uint8_t> out;
+
+                // Compact OP_PING (bit 13)
+                Nxc2Header preq{};
+                preq.reserved = static_cast<uint16_t>(1u << 13u);
+                const bool ping_ok = cA.rpc(Nxc2Op::Ping, preq, nullptr, 0u, rsp, out, st_hmac2, make_aad) &&
+                                     rsp.status == static_cast<uint16_t>(Nxc2Status::Ok) &&
+                                     std::string(out.begin(), out.end()).find("\"ok\":1") != std::string::npos;
+                check("nxc2_ping_compact", ping_ok);
+
+                // 0x14 / 0x15 NxarPut + NxarGet round-trip
+                const std::string nk = "st_blob_0";
+                const std::string nd = "DESC";
+                const std::string nb = "NEXUS_V38_NXAR_PAYLOAD";
+                std::vector<uint8_t> nput(8u + nk.size() + nd.size() + nb.size());
+                const uint16_t kl = static_cast<uint16_t>(nk.size()), dl = static_cast<uint16_t>(nd.size());
+                const uint32_t bl = static_cast<uint32_t>(nb.size());
+                std::memcpy(nput.data(), &kl, 2u);
+                std::memcpy(nput.data() + 2u, &dl, 2u);
+                std::memcpy(nput.data() + 4u, &bl, 4u);
+                std::memcpy(nput.data() + 8u, nk.data(), nk.size());
+                std::memcpy(nput.data() + 8u + nk.size(), nd.data(), nd.size());
+                std::memcpy(nput.data() + 8u + nk.size() + nd.size(), nb.data(), nb.size());
+                const bool np_ok = cA.rpc(Nxc2Op::NxarPut, Nxc2Header{}, nput.data(), nput.size(), rsp, out, st_hmac2, make_aad) &&
+                                   rsp.status == static_cast<uint16_t>(Nxc2Status::Ok);
+                const bool ng_ok = cA.rpc(Nxc2Op::NxarGet, Nxc2Header{}, reinterpret_cast<const uint8_t*>(nk.data()), nk.size(), rsp, out, st_hmac2, make_aad) &&
+                                   rsp.status == static_cast<uint16_t>(Nxc2Status::Ok) &&
+                                   out.size() == 8u + nd.size() + nb.size() &&
+                                   std::memcmp(out.data() + 8u + nd.size(), nb.data(), nb.size()) == 0;
+                check("nxc2_0x14_0x15_nxar_put_get", np_ok && ng_ok);
+
+                // 0x12 CrdtGossip merge + digest short-circuit
+                const std::string cmsg = "{\"entries\":{\"k1\":{\"value\":42,\"ts\":100.0,\"node_id\":\"cliA\"}}}";
+                bool crdt_ok = cA.rpc(Nxc2Op::CrdtGossip, Nxc2Header{}, reinterpret_cast<const uint8_t*>(cmsg.data()), cmsg.size(), rsp, out, st_hmac2, make_aad) &&
+                               rsp.status == static_cast<uint16_t>(Nxc2Status::Ok);
+                const std::string cdig = extract_json_str(std::string(out.begin(), out.end()), "digest");
+                const std::string cchk = "{\"digest\":\"" + cdig + "\"}";
+                crdt_ok = crdt_ok && !cdig.empty() &&
+                          cA.rpc(Nxc2Op::CrdtGossip, Nxc2Header{}, reinterpret_cast<const uint8_t*>(cchk.data()), cchk.size(), rsp, out, st_hmac2, make_aad) &&
+                          std::string(out.begin(), out.end()).find("\"in_sync\":true") != std::string::npos;
+                check("nxc2_0x12_crdt_gossip", crdt_ok);
+
+                // 0x17 NexterJob LSD radix sort
+                const std::string jmsg = "{\"job\":\"lsd_radix_sort\",\"args\":{\"values\":[9,-3,5,0,2]}}";
+                const bool job_ok = cA.rpc(Nxc2Op::NexterJob, Nxc2Header{}, reinterpret_cast<const uint8_t*>(jmsg.data()), jmsg.size(), rsp, out, st_hmac2, make_aad) &&
+                                    rsp.status == static_cast<uint16_t>(Nxc2Status::Ok) &&
+                                    std::string(out.begin(), out.end()).find("[-3,0,2,5,9]") != std::string::npos;
+                check("nxc2_0x17_nexter_job", job_ok);
+
+                // 0x18 2-hop PipelineForward with BF16 hop & residual_add (rsv[0]=3) + N=0 DenseLinear infer
+                constexpr uint32_t PD = 32u, PM = 2u;
+                std::vector<uint16_t> w_id(static_cast<size_t>(PD) * PD, 0u);
+                for (uint32_t r = 0; r < PD; ++r) w_id[static_cast<size_t>(r) * PD + r] = f32_to_bf16_rne(1.0f);
+                std::vector<uint8_t> w_blob;
+                (void)klt3::nexus_x12_encode_bf16_compact(w_id.data(), PD, PD, w_blob);
+                Nxc2Header treq{};
+                treq.aux_u64 = 0x51A00001ULL;
+                treq.ffn_dim = PD;
+                treq.hidden_dim = PD;
+                const bool up_a = cA.rpc(Nxc2Op::TensorPut, treq, w_blob.data(), w_blob.size(), rsp, out, st_hmac2, make_aad) &&
+                                  rsp.status == static_cast<uint16_t>(Nxc2Status::Ok);
+                treq.aux_u64 = 0x51A00002ULL;
+                const bool up_b = cB.rpc(Nxc2Op::TensorPut, treq, w_blob.data(), w_blob.size(), rsp, out, st_hmac2, make_aad) &&
+                                  rsp.status == static_cast<uint16_t>(Nxc2Status::Ok);
+
+                // Verify DenseLinear ffn_dim==0 auto-inference + kNxc2FlagFp32Y
+                std::vector<float> px(static_cast<size_t>(PM) * PD, 1.0f);
+                Nxc2Header dl0{};
+                dl0.aux_u64 = 0x51A00001ULL;
+                dl0.m_tokens = PM;
+                dl0.hidden_dim = PD;
+                dl0.ffn_dim = 0u;
+                const bool infer_n_ok = cA.rpc(Nxc2Op::DenseLinear, dl0, reinterpret_cast<const uint8_t*>(px.data()), px.size() * sizeof(float), rsp, out, st_hmac2, make_aad) &&
+                                        rsp.status == static_cast<uint16_t>(Nxc2Status::Ok) &&
+                                        (rsp.flags & kNxc2FlagFp32Y) != 0u &&
+                                        out.size() == px.size() * sizeof(float);
+                check("nxc2_dense_linear_infer_n0", infer_n_ok);
+
+                // 2-hop BF16 pipeline: stage0 (I*x + x = 2x), stage1 (I*2x + 2x = 4x)
+                std::vector<uint16_t> px_bf(static_cast<size_t>(PM) * PD, f32_to_bf16_rne(1.0f));
+                Nxc2StageDesc sd[2]{};
+                std::snprintf(sd[0].host_port, sizeof(sd[0].host_port), "127.0.0.1:%u", wA.stats().bound_tcp_port);
+                sd[0].tensor_id = 0x51A00001ULL; sd[0].rows = PD; sd[0].cols = PD; sd[0].op = static_cast<uint8_t>(Nxc2Op::DenseLinear); sd[0].rsv[0] = 3u;
+                std::snprintf(sd[1].host_port, sizeof(sd[1].host_port), "127.0.0.1:%u", wB.stats().bound_tcp_port);
+                sd[1].tensor_id = 0x51A00002ULL; sd[1].rows = PD; sd[1].cols = PD; sd[1].op = static_cast<uint8_t>(Nxc2Op::DenseLinear); sd[1].rsv[0] = 3u;
+                const size_t raw_m = sizeof(Nxc2PipelineMeta) + 2u * sizeof(Nxc2StageDesc);
+                const size_t act_off = (raw_m + 63u) & ~size_t(63u);
+                Nxc2PipelineMeta pmeta{};
+                pmeta.cur_stage = 0u;
+                pmeta.n_stages = 2u;
+                pmeta.ttl_hops = 8u;
+                pmeta.act_dtype = 0u;  // BF16 preserved hop
+                pmeta.act_bytes = static_cast<uint32_t>(px_bf.size() * sizeof(uint16_t));
+                std::vector<uint8_t> pf_buf(act_off + pmeta.act_bytes, 0u);
+                std::memcpy(pf_buf.data(), &pmeta, sizeof(pmeta));
+                std::memcpy(pf_buf.data() + sizeof(pmeta), sd, sizeof(sd));
+                std::memcpy(pf_buf.data() + act_off, px_bf.data(), pmeta.act_bytes);
+                Nxc2Header pfreq{};
+                pfreq.flags = kNxc2FlagFp32Y;
+                pfreq.m_tokens = PM;
+                pfreq.hidden_dim = PD;
+                pfreq.ffn_dim = PD;
+                bool pipe_ok = up_a && up_b &&
+                               cA.rpc(Nxc2Op::PipelineForward, pfreq, pf_buf.data(), pf_buf.size(), rsp, out, st_hmac2, make_aad) &&
+                               rsp.status == static_cast<uint16_t>(Nxc2Status::Ok) &&
+                               out.size() == px.size() * sizeof(float);
+                if (pipe_ok) {
+                    const auto* yf = reinterpret_cast<const float*>(out.data());
+                    for (size_t i = 0; i < px.size(); ++i) {
+                        if (std::fabs(yf[i] - 4.0f) > 1e-4f) { pipe_ok = false; break; }
+                    }
+                }
+                check("nxc2_0x18_pipeline_forward_2hop_bf16_residual", pipe_ok);
+            }
+        }
+        wA.stop();
+        wB.stop();
+    }
 
     if (report_out) *report_out = oss.str();
     return all_ok;

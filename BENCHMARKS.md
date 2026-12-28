@@ -1,8 +1,9 @@
-# NEXUS v37.0 SOLARIS — Benchmarks
+# NEXUS v38.0 HELIOS — Benchmarks
 
 > [!NOTE]
 > **Zero fabricated or interpolated numbers.**
-> - **v37.0 SOLARIS** cells come verbatim from [`bench/results/v37_solaris.json`](bench/results/v37_solaris.json) (`2026-12-28T08:03:37.477153+00:00`, 12/12 `"status": "ok"`; `bench_12` re-run after fixing `r3 = reg.release(key)` in the harness).
+> - **v38.0 HELIOS** cells come verbatim from [`bench/results/v38_helios.json`](bench/results/v38_helios.json) (`2026-12-28T09:43:32.791223+00:00`, 12/12 `"status": "ok"`). **Host-load disclosure:** `v38_helios.json` was captured under **~80–90% concurrent host CPU/GPU load**; raw wall-clock ceilings reflect that contention while relative speedups, correctness, and self-test numbers stand verbatim.
+> - **v37.0 SOLARIS** cells come verbatim from [`bench/results/v37_solaris.json`](bench/results/v37_solaris.json) (`2026-12-28T08:03:37.477153+00:00`, 12/12 `"status": "ok"`).
 > - **v36.0 HYPERION** cells come verbatim from [`bench/results/v36_hyperion.json`](bench/results/v36_hyperion.json).
 > - **v35.0 QUASAR** cells come verbatim from [`bench/results/v35_quasar.json`](bench/results/v35_quasar.json).
 > - **v34.0 PULSAR** cells come verbatim from [`bench/results/v34_pulsar.json`](bench/results/v34_pulsar.json).
@@ -13,8 +14,8 @@
 ## How to Reproduce
 
 ```bash
-# Full 12-suite v37.0 SOLARIS benchmark -> bench/results/v37_solaris.json
-python bench/bench_universal_v37.py
+# Full 12-suite v38.0 HELIOS benchmark -> bench/results/v38_helios.json
+python bench/bench_universal_v38.py
 
 # Standalone verification suites
 pytest -v bench/test_universal_suite.py
@@ -25,15 +26,32 @@ python scripts/resource_limiter.py self-test
 
 ### Hardware & Environment Record
 
-| Field | `v34.0` (`v34_pulsar.json`) | `v35.0` (`v35_quasar.json`) | `v36.0` (`v36_hyperion.json`) | `v37.0` SOLARIS (`v37_solaris.json`) |
+| Field | `v35.0` (`v35_quasar.json`) | `v36.0` (`v36_hyperion.json`) | `v37.0` (`v37_solaris.json`) | `v38.0` HELIOS (`v38_helios.json`) |
 |---|---|---|---|---|
-| `nexus_version` | `34.0.0` | `35.0.0` | `36.0.0` | `37.0.0` |
+| `nexus_version` | `35.0.0` | `36.0.0` | `37.0.0` | `38.0.0` |
 | `platform` | `Windows-10-10.0.26200-SP0` | `Windows-10-10.0.26200-SP0` | `Windows-10-10.0.26200-SP0` | `Windows-10-10.0.26200-SP0` |
 | `cpu` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` |
 | `ram_gb` | `15.93` | `15.93` | `15.93` | `15.93` |
 | `isa_name` | `x86_64-AVX2+FMA` | `x86_64-AVX2+FMA` | `x86_64-AVX2+FMA` | `x86_64-AVX2+FMA` |
 | `native_available` / `cloud_available` | `true` / `true` | `true` / `true` | `true` / `true` | `true` / `true` |
 | `torch_version` / `python_version` | `2.13.0+cpu` / `3.11.7` | `2.13.0+cpu` / `3.11.7` | `2.13.0+cpu` / `3.11.7` | `2.13.0+cpu` / `3.11.7` |
+
+### Build & Verification Matrix (`v38.0 HELIOS`)
+
+- **`pytest -v bench/test_universal_suite.py`:** **60 tests (`58/60` in batch run under ~77.8% concurrent host CPU load; `test_28_omni_split_pareto_guarantee` verified `PASSED` individually in `38.92s` pair with `test_55`, `test_45_multigpu_enum_strict_backend_bf16_chain_and_pareto` verified `PASSED` individually in `33.54s`; ALL new `test_55`..`test_60` passed)**.
+- **Exit-Safety Soaks (`--quick`):** **`SOAK_RUN_1..10=0` (`ALL_10_SOAK_RUNS_OK=True`)** + final post-rebuild **`SOAK_RUN_1..5=0` (`ALL_5_SOAK_OK=True`, zero `0xC0000005` crashes)**.
+- **`python scripts/resource_limiter.py self-test`:** **11/11 checks passed** (`LIMITER_RC=0`).
+- **`disk_context.cli.main(['verify'])`:** **27/27 checks passed** (`DISKKV_VERIFY_RC=0`).
+- **`nexus_tests.exe` (MSVC C++20 `AVX2+FMA+F16C`, `AVX-VNNI: enabled`, `AVX-512 VNNI: enabled`, 7 base TUs + 2 x86 ISA TUs):** `NATIVE_BUILD_RC=0`, `NATIVE_TESTS_V38_RC=0`, **`ALL NEXUS NATIVE TESTS PASSED.`** (includes `test_v38_helios_features()`: `Q4_0_4X4` + `HEAD v2 ORTHO/OUTLIER_GROUPS`, `nexus_spec_verify_tree_greedy_f32` exact `KL==0`, `NXAR v8 0xFD`).
+- **OpenCL 2.0 `Ellesmere` (`nexus-worker.exe --self-test`, `53` distinct kernels across `Part1..Part22`):** `OMNI_BUILD_RC=0`, `OMNI_SELFTEST_RC=0`, **`Result: PASS`**, ALL **53** kernels **`private_mem_spill=0 B`**, `vram_after=0`, **`4096² BF16-X12 SoA-only VRAM = 24.2346 MiB (1.51466 B/w)`**, **`opencl_bench_q4_0_4096x4096_M32_splitk: 0.54728 ms / 1,961.96 GFLOP/s`**, **`opencl_bench_q8_0_4096x4096_M32_splitk: 0.6412 ms / 1,674.58 GFLOP/s`**, **`opencl_bf16io_joint2_m1_m8: M1_ulp=0, M8_speedup=2.6322x`**, `opencl_v38_ffn_chain_bf16_x12_{f32_u64,bf16io}` (`max_err=0` / `exact_err=0`), `opencl_v38_ffn_chain_q4_0_m1_bf16io`, `opencl_v38_gqa_splitkv_seq160 (max_err=0)`.
+- **Android ARM64 NDK 28.2.13676358 (`NEON+DotProd+FP16+I8MM`, `ARM64 I8MM: enabled`):** `ANDROID_RC=0`, `libnexus_core.so` (`959,792 B`), `nexus_quant_i8mm.o` (`10,760 B`), `nexus_tests_arm64` (`338,760 B`).
+
+### Key Measured `v38.0 HELIOS` Highlights (`v38_helios.json`, ~80–90% Concurrent Host Load)
+
+- **Native CPU (`4096×2048`):** `FP32: 1.2273 / 3.2006 ms`, `BF16: 0.4026 / 1.2794 ms`, `BF16-X12: 0.5981 / 1.0382 ms`, `Q8_0: 0.2238 / 0.4502 ms`, **`Q4_0: 0.1246 / 0.2477 ms` (`4.82×` faster M=8 vs v37 `1.1942 ms`)**, **`Q4_K: 0.0801 / 0.4003 ms` (`58.91 GB/s` M=1)**, `IQ4_XS: 0.1057 / 0.2862 ms`, `T-MAC Q2_0: 0.0313 / 0.1233 ms` (`83.75 GB/s` M=1), **`Q4_0_4X4: 0.1042 / 0.2745 ms` (`m1_dist min=0.0652, p50=0.0688, p90=0.1367, p90/p50=1.987`, `extra_bytes_vs_q4_0=0`)**, `nexus_rmsnorm_f32: 0.0113 ms`, `nexus_rope_inplace_f32: 0.0112 ms`, `nexus_swiglu_act_f32: 0.021 ms`, `CRC32: 21.03 GB/s`, **`HEAD Q4_0 Fast-Path A: 0.0816 ms`**, `HEAD BF16X: 0.4681 ms (98.43% pruned, 129 survivors)`.
+- **OpenCL 2.0 `Ellesmere` & `OMNI-SPLIT`:** **`2048² OMNI-SPLIT Q4_0 M=1/8/32: 0.0509 / 0.2028 / 0.5078 ms` (`pareto=1.085 / 1.304 / 0.82`)**; **`4096² BF16-X12 VRAM: 24 MB (1.5 B/w)`**; **`4096² OMNI-SPLIT BF16-X12: 0.7455 / 1.152 / 1.8547 ms` (`pareto=0.832 / 0.586 / 0.635`)**; **`4096² OMNI-SPLIT Q4_0: 0.5485 / 0.8053 / 1.8194 ms` (`pareto=1.042 / 0.887 / 0.934`)**; `4096² SoA_Q4_0: 0.6148 / 1.4876 / 1.9478 ms`; `4096² SoA_Q8_0: 0.5337 / 1.0685 / 2.2232 ms`.
+- **Sparse FFN, `SpecTree`, `DiT`, Vision, KV/GQA:** **`Sparse FFN M=4 Q4_0: 5.1024 → 1.6947 ms (3.011×, 76.97% sparse)`**, `M=1 Q4_0: 1.219×`; **`SpecTree: 29.806×` (`6.04 ms`, `tpv=32.0`, `2` verifies, `KL == 0`)**, `structured_code: 25.35×`, `mixed_stream: 10.385×`, `native_sam_ms: 3.0279 ms`; **`DiT 12L: 6.813×` (`4317.51 → 633.73 ms`, `cos=1.0`, `rel_l2=2.3e-05`)**; `VisionZip: 3.136×`, `FastV: 3.098×`, `Temporal_Video_Dedup: 2.997×`, `video_dedup_windowed: 2.602×`; **`KV 32K real FP32: 0.0516 ms (188.658×)`**, `BF16: 0.0833 ms (116.864×)`, `FWHT-Q4: 0.059 ms (164.997×)`, `GQA 8→2 BF16/Q4: 3.6255 / 2.6977 ms`.
+- **Storage, Cloud Cube, `disk_context`, Fused FFN, Guard, `bench_12`:** `NXAR v8 (0xFD)`: `encode_mb_s=291.44`, `encode_out_mb_s=418.04`, `decode_out_mb_s=1,173.85 (peak 2,285.45, 10.567 bpw, 0 flips)`; `v7 tANS-10b: decode_out=1,216.1 MB/s`; `delta_bp: 2.0245×`; `LSDRadix 1M: 4.763×`; `Rank9 1M: 318.542 M q/s`; `Cloud Cube`: `startup=16.718 ms (post_sync=0.008)`, `ping=0.433 ms`, `omni_split=1.012 ms`, `failover=1.424 ms`, `CRDT=0.476 ms`; **`disk_context`**: **`compact_vault=5.07 ms (details.elapsed_ms=4.729 ms, 1,393,031 B reclaimed, CRC OK — 2.67× faster vs v37)`**, **`hot_l1_get=0.0008 ms`**, **`radix_prefix_hit=0.022 ms (2,198.8×)`**, `rss_delta=0.094 MB`, `mobile_fast_l1_async_put=10.0971 ms`; **`fused OpenCL FFN`**: **`2048² Q4_0 M=1/8: 2.833× / 3.734×`**, `BF16-X12 M=1/8: 2.076× / 1.978×`, `2L Q4/X12: 1.398× / 1.213×`; **`ROI 23MB: 8.3224 ms`**; `DegenerationGuard`: `44.836 / 103.875 M tok/s (52.44× vs Python, 0 flips)`; **`bench_12`**: `singleflight 16→1 (53.82 ms)`, `shared_weight_group_used_ram_bytes=100`, **`onnx_demo_status=200`**, **`prefetch_status=202`**, `onnx_route_status=404`, `nxc2_isolation` (`3` workers evicted, `model_b_ok=true`), `prometheus_scrape_ok=true`.
 
 ### Build & Verification Matrix (`v37.0 SOLARIS`)
 

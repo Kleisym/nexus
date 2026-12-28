@@ -14,6 +14,7 @@ CPU threads, NXAR cold vaults, and replicated CRDT state under zero-trust auth:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import json
 import os
@@ -122,7 +123,6 @@ class NexusLocalCloudCube:
             self.cluster_secret: str | None = secrets.token_hex(32)
         else:
             self.cluster_secret = cluster_secret
-        import hashlib
 
         self._psk_bytes: bytes | None = (
             hashlib.sha256(self.cluster_secret.encode("utf-8")).digest()

@@ -38,6 +38,9 @@ public:
     bool is_ready() const noexcept override;
 
     OpenClDeviceSummary summary() const override;
+    uint64_t capabilities() const noexcept override {
+        return kCapQuant | kCapBf16Io | kCapFusedFfn | kCapFfnChain | kCapAsyncSplit;
+    }
 
     // Pre-decompose CSR escapes from a compact NX12 blob off the hot path (returns true if valid).
     static bool decompose_nx12_blob(const uint8_t* nx12_blob, size_t nx12_bytes, PreDecomposedNx12& out) noexcept;
@@ -95,6 +98,12 @@ public:
                                uint32_t M,
                                uint32_t N,
                                std::string* err_out = nullptr) override;
+    bool linear_quant_host_end_strided(float* y_f32,
+                                       uint32_t M,
+                                       uint32_t N,
+                                       uint32_t y_stride_cols,
+                                       uint32_t y_col_off,
+                                       std::string* err_out = nullptr) override;
     bool linear_quant_dev(uint64_t tensor_id,
                           uint64_t d_x_buf,
                           uint64_t d_y_buf,
@@ -197,6 +206,45 @@ public:
                                    const float* x_in,
                                    float* x_out,
                                    std::string* err_out = nullptr) override;
+    int32_t ffn_chain_bf16_x12_f32_u64(const uint64_t* gate_tids,
+                                       const uint64_t* up_tids,
+                                       const uint64_t* down_tids,
+                                       const uint64_t* d_norm_w_bufs_or_null,
+                                       const float* const* norm_w_hosts_or_null,
+                                       uint32_t num_layers,
+                                       uint32_t M,
+                                       uint32_t H,
+                                       uint32_t F,
+                                       float eps,
+                                       const float* x_in,
+                                       float* x_out,
+                                       std::string* err_out = nullptr) override;
+    int32_t ffn_chain_bf16_x12_bf16io(const uint64_t* gate_tids,
+                                      const uint64_t* up_tids,
+                                      const uint64_t* down_tids,
+                                      const uint64_t* d_norm_w_bufs_or_null,
+                                      const float* const* norm_w_hosts_or_null,
+                                      uint32_t num_layers,
+                                      uint32_t M,
+                                      uint32_t H,
+                                      uint32_t F,
+                                      float eps,
+                                      const float* x_in,
+                                      float* x_out,
+                                      std::string* err_out = nullptr) override;
+    int32_t ffn_chain_quant_bf16io(const uint64_t* gate_tids,
+                                   const uint64_t* up_tids,
+                                   const uint64_t* down_tids,
+                                   const uint64_t* d_norm_w_bufs_or_null,
+                                   const float* const* norm_w_hosts_or_null,
+                                   uint32_t num_layers,
+                                   uint32_t M,
+                                   uint32_t H,
+                                   uint32_t F,
+                                   float eps,
+                                   const float* x_in,
+                                   float* x_out,
+                                   std::string* err_out = nullptr) override;
 
     bool linear_host(uint64_t tensor_id,
                      const float* x_f32,
@@ -220,6 +268,12 @@ public:
                          uint32_t M,
                          uint32_t N,
                          std::string* err_out = nullptr) override;
+    bool linear_host_end_strided(float* y_f32,
+                                 uint32_t M,
+                                 uint32_t N,
+                                 uint32_t y_stride_cols,
+                                 uint32_t y_col_off,
+                                 std::string* err_out = nullptr) override;
 
     // v16/v19 ZERO-OOM STREAMING GPU COMPUTE with dual-queue q_dma 2-slot VRAM ring!
     bool stream_linear_nx12_host(uint64_t cache_tag,

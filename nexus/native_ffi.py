@@ -63,8 +63,17 @@ _CORE_LIB: Optional[ctypes.CDLL] = None
 _CORE_LIB_PATH: Optional[str] = None
 _FN_F32_TO_BF16_U16 = None
 _FN_GGML_MUL_MAT = None
+_FN_SAM_PROPOSE = None
+_FN_SAM_EXTEND_BATCH = None
+_FN_SAM_EXTEND_ONE = None
+_SAM_TLS = threading.local()
 _CLOUD_LIB: Optional[ctypes.CDLL] = None
 _CLOUD_LIB_PATH: Optional[str] = None
+
+# v38.0 HELIOS C-ABI constants
+NEXUS_Q4_HEAD_MODE_ORTHO = 1
+NEXUS_Q4_HEAD_MODE_OUTLIER_GROUPS = 2
+NEXUS_COMPACT_FLAG_ALLOW_TRUNCATE = 8
 
 native_available: bool = False
 cloud_available: bool = False
@@ -776,6 +785,63 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
         ],
         ctypes.c_int32,
     )
+    # v38.0 HELIOS C-ABI bindings
+    _bind_opt(lib, "nexus_pool_set_idle_spin_us_v1", [ctypes.c_uint64], None)
+    _bind_opt(lib, "nexus_pool_park_v1", [], None)
+    _bind_opt(
+        lib,
+        "nexus_q4_head_index_build_v2",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_void_p,
+    )
+    _bind_opt(
+        lib,
+        "nexus_head_q4_0_4x4_certified_topk",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusHeadStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ggml_try_head_topk_q4_0_4x4",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusHeadStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_verify_tree_greedy_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
     _bind_opt(
         lib,
         "nexus_attn_cert_prune_pages_hybrid_f32",
@@ -859,6 +925,63 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    # v38.0 HELIOS C-ABI bindings
+    _bind_opt(lib, "nexus_pool_set_idle_spin_us_v1", [ctypes.c_uint64], None)
+    _bind_opt(lib, "nexus_pool_park_v1", [], None)
+    _bind_opt(
+        lib,
+        "nexus_q4_head_index_build_v2",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_void_p,
+    )
+    _bind_opt(
+        lib,
+        "nexus_head_q4_0_4x4_certified_topk",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusHeadStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ggml_try_head_topk_q4_0_4x4",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusHeadStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_verify_tree_greedy_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
         ],
         ctypes.c_int32,
     )
@@ -1183,6 +1306,63 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    # v38.0 HELIOS C-ABI bindings
+    _bind_opt(lib, "nexus_pool_set_idle_spin_us_v1", [ctypes.c_uint64], None)
+    _bind_opt(lib, "nexus_pool_park_v1", [], None)
+    _bind_opt(
+        lib,
+        "nexus_q4_head_index_build_v2",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_void_p,
+    )
+    _bind_opt(
+        lib,
+        "nexus_head_q4_0_4x4_certified_topk",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusHeadStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ggml_try_head_topk_q4_0_4x4",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusHeadStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_verify_tree_greedy_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
         ],
         ctypes.c_int32,
     )
@@ -1553,6 +1733,63 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
         ],
         ctypes.c_int32,
     )
+    # v38.0 HELIOS C-ABI bindings
+    _bind_opt(lib, "nexus_pool_set_idle_spin_us_v1", [ctypes.c_uint64], None)
+    _bind_opt(lib, "nexus_pool_park_v1", [], None)
+    _bind_opt(
+        lib,
+        "nexus_q4_head_index_build_v2",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_void_p,
+    )
+    _bind_opt(
+        lib,
+        "nexus_head_q4_0_4x4_certified_topk",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusHeadStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ggml_try_head_topk_q4_0_4x4",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusHeadStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_verify_tree_greedy_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
 
 
 def _env_pos_int(name: str) -> Optional[int]:
@@ -1882,11 +2119,41 @@ def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
         ],
         ctypes.c_int32,
     )
+    # v38.0 HELIOS OpenCL BF16-IO / u64 chain & C++20 NXC2 worker C-ABI bindings
+    _chain_sig = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    _bind_opt(lib, "nexus_gpu_ffn_chain_bf16_x12_f32_u64", _chain_sig, ctypes.c_int32)
+    _bind_opt(lib, "nexus_gpu_ffn_chain_bf16_x12_bf16io", _chain_sig, ctypes.c_int32)
+    _bind_opt(lib, "nexus_gpu_ffn_chain_quant_bf16io", _chain_sig, ctypes.c_int32)
+    _bind_opt(
+        lib,
+        "nexus_cpp_worker_create",
+        [ctypes.c_char_p, ctypes.c_uint16, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_uint32],
+        ctypes.c_void_p,
+    )
+    _bind_opt(lib, "nexus_cpp_worker_start", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint16)], ctypes.c_int32)
+    _bind_opt(lib, "nexus_cpp_worker_stop", [ctypes.c_void_p], None)
+    _bind_opt(lib, "nexus_cpp_worker_free", [ctypes.c_void_p], None)
+    _bind_opt(lib, "nexus_cpp_worker_stats", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32], ctypes.c_int32)
 
 
 def load_core_lib(lib_path: Optional[str] = None, force: bool = False) -> Optional[ctypes.CDLL]:
     """Load `nexus_core` shared library if present; returns None without raising."""
-    global _CORE_LIB, _CORE_LIB_PATH, _FN_F32_TO_BF16_U16, _FN_GGML_MUL_MAT, native_available
+    global _CORE_LIB, _CORE_LIB_PATH, _FN_F32_TO_BF16_U16, _FN_GGML_MUL_MAT
+    global _FN_SAM_PROPOSE, _FN_SAM_EXTEND_BATCH, _FN_SAM_EXTEND_ONE, native_available
     if _CORE_LIB is not None and not force and lib_path is None:
         return _CORE_LIB
     path = _find_library("nexus_core", explicit_path=lib_path, env_var="NEXUS_CORE_LIB")
@@ -1896,6 +2163,9 @@ def load_core_lib(lib_path: Optional[str] = None, force: bool = False) -> Option
             _CORE_LIB_PATH = None
             _FN_F32_TO_BF16_U16 = None
             _FN_GGML_MUL_MAT = None
+            _FN_SAM_PROPOSE = None
+            _FN_SAM_EXTEND_BATCH = None
+            _FN_SAM_EXTEND_ONE = None
             native_available = False
         return None
     try:
@@ -1905,6 +2175,9 @@ def load_core_lib(lib_path: Optional[str] = None, force: bool = False) -> Option
         return None
     _CORE_LIB = lib
     _CORE_LIB_PATH = path
+    _FN_SAM_PROPOSE = getattr(lib, "nexus_sam_propose_with_period", None)
+    _FN_SAM_EXTEND_BATCH = getattr(lib, "nexus_sam_extend_batch", None)
+    _FN_SAM_EXTEND_ONE = getattr(lib, "nexus_sam_extend_one", None)
     native_available = True
     env_threads = _env_pos_int("NEXUS_CPU_THREADS")
     if env_threads is not None and hasattr(lib, "nexus_set_num_threads"):
@@ -3075,28 +3348,53 @@ def zexp_merge_bf16(exp_hi_u8: np.ndarray, sm_lo_u8: np.ndarray) -> np.ndarray:
     return (sign | exp | mant).astype(np.uint16)
 
 
-def rans_lohi_encode_bf16(bf16_u16: np.ndarray, *, allow_fallback: bool = True) -> bytes:
-    """Encode BF16 uint16 stream losslessly via C++20 NXAR v2 Barrett rANS(lo|hi).
+def rans_lohi_encode_bf16(
+    bf16_u16: np.ndarray,
+    *,
+    allow_fallback: bool = True,
+    out: Optional[bytearray | np.ndarray] = None,
+) -> bytes | int:
+    """Encode BF16 uint16 stream losslessly via C++20 NXAR v8/v6/v4 rANS/tANS(lo|hi).
 
-    Returns b"" if native NXAR refuses an incompressible stream (`RAW_BYPASS`) when `allow_fallback=False`.
+    When ``out`` is provided (writeable ``bytearray`` or C-contiguous ``uint8`` ``ndarray``),
+    writes directly into ``out`` and returns the written byte count (``int``); otherwise
+    returns ``bytes``. Returns ``b""`` (or ``0`` with ``out``) if incompressible and
+    ``allow_fallback=False``.
     """
     arr = np.ascontiguousarray(bf16_u16, dtype=np.uint16).ravel()
     n = int(arr.size)
+    out_buf: Optional[np.ndarray] = None
+    if out is not None:
+        if isinstance(out, bytearray):
+            out_buf = np.frombuffer(out, dtype=np.uint8)
+        elif isinstance(out, np.ndarray):
+            if out.dtype != np.uint8 or not out.flags.c_contiguous or not out.flags.writeable:
+                raise ValueError("out must be a bytearray or writeable C-contiguous uint8 ndarray")
+            out_buf = out.ravel()
+        else:
+            raise TypeError(f"out must be bytearray, uint8 ndarray, or None, got {type(out).__name__}")
     lib = load_core_lib()
     if lib is not None and hasattr(lib, "nexus_rans_lohi_encode_bf16"):
-        cap = max(512, n * 2 + 512)
-        buf = _get_nxar_enc_buf(cap)
+        cap = int(out_buf.size) if out_buf is not None else max(512, n * 2 + 512)
+        buf = out_buf if out_buf is not None else _get_nxar_enc_buf(cap)
         nbytes = int(lib.nexus_rans_lohi_encode_bf16(arr.ctypes.data, n, buf.ctypes.data, cap))
         if nbytes > 0:
+            if out is not None:
+                return nbytes
             return bytes(memoryview(buf)[:nbytes])
-        if nbytes == 0 and not allow_fallback:
-            return b""
         if nbytes == 0:
-            return b""
+            return 0 if out is not None else b""
     exp_hi, sm_lo = zexp_split_bf16(arr)
     c_hi = zlib.compress(exp_hi.tobytes(), level=3)
     c_lo = zlib.compress(sm_lo.tobytes(), level=1)
-    return _RANS_FALLBACK_MAGIC + struct.pack("<QQQ", n, len(c_hi), len(c_lo)) + c_hi + c_lo
+    blob = _RANS_FALLBACK_MAGIC + struct.pack("<QQQ", n, len(c_hi), len(c_lo)) + c_hi + c_lo
+    if out is not None:
+        assert out_buf is not None
+        if int(out_buf.size) < len(blob):
+            raise ValueError(f"out buffer too small: {int(out_buf.size)} < {len(blob)}")
+        out_buf[: len(blob)] = np.frombuffer(blob, dtype=np.uint8)
+        return len(blob)
+    return blob
 
 
 def rans_lohi_decode_bf16(
@@ -5606,6 +5904,43 @@ def state_compress_fast(
 
     lib = _get_core_lib()
     if lib is not None and hasattr(lib, "nexus_state_compress_fast"):
+        if dst is None and n >= 65536 and platform.python_implementation() == "CPython":
+            try:
+                _py_from = ctypes.pythonapi.PyBytes_FromStringAndSize
+                _py_from.argtypes = [ctypes.c_char_p, ctypes.c_ssize_t]
+                _py_from.restype = ctypes.py_object
+                _py_as = ctypes.pythonapi.PyBytes_AsString
+                _py_as.argtypes = [ctypes.py_object]
+                _py_as.restype = ctypes.c_void_p
+                _py_resize = ctypes.pythonapi._PyBytes_Resize
+                _py_resize.argtypes = [ctypes.POINTER(ctypes.py_object), ctypes.c_ssize_t]
+                _py_resize.restype = ctypes.c_int
+                py_buf = _py_from(None, cap)
+                raw_ptr = _py_as(py_buf)
+                if raw_ptr:
+                    out_bytes = ctypes.c_uint64(0)
+                    rc = int(
+                        lib.nexus_state_compress_fast(
+                            buf.ctypes.data if n > 0 else 0,
+                            n,
+                            raw_ptr,
+                            cap,
+                            max(0, min(100, int(min_gain_pct))),
+                            ctypes.byref(out_bytes),
+                        )
+                    )
+                    if rc >= 0:
+                        written = int(out_bytes.value) if int(out_bytes.value) > 0 else rc
+                        if written == cap:
+                            return py_buf
+                        holder = ctypes.py_object(py_buf)
+                        del py_buf
+                        if _py_resize(ctypes.byref(holder), written) == 0:
+                            return holder.value
+                        return holder.value[:written]
+                    del py_buf
+            except Exception:
+                pass
         if dst is None:
             dst = _get_nxar_enc_buf(cap)
         out_bytes = ctypes.c_uint64(0)
@@ -6157,21 +6492,32 @@ def sam_reset(handle: int, reset_rollovers: bool = False) -> None:
         lib.nexus_sam_reset(int(handle), 1 if reset_rollovers else 0)
 
 
+def _get_sam_scratch():
+    sc = getattr(_SAM_TLS, "scratch", None)
+    if sc is None:
+        sc = ((ctypes.c_int64 * 64)(), NexusSamProposalC())
+        _SAM_TLS.scratch = sc
+    return sc
+
+
 def sam_extend_one(handle: int, tok: int, max_ep_steps: int = 16) -> int:
-    lib = load_core_lib()
-    if not handle or lib is None or not hasattr(lib, "nexus_sam_extend_one"):
+    fn = _FN_SAM_EXTEND_ONE
+    if not handle or fn is None:
         return -1
-    return int(lib.nexus_sam_extend_one(int(handle), int(tok), int(max_ep_steps)))
+    return int(fn(int(handle), int(tok), int(max_ep_steps)))
 
 
 def sam_extend_batch(handle: int, toks: Sequence[int] | np.ndarray) -> int:
-    lib = load_core_lib()
-    if not handle or lib is None or not hasattr(lib, "nexus_sam_extend_batch"):
+    fn = _FN_SAM_EXTEND_BATCH
+    if not handle or fn is None:
         return -1
-    arr = np.ascontiguousarray(toks, dtype=np.int64).ravel()
+    if isinstance(toks, np.ndarray) and toks.dtype == np.int64 and toks.flags.c_contiguous:
+        arr = toks.ravel()
+    else:
+        arr = np.ascontiguousarray(toks, dtype=np.int64).ravel()
     if arr.size == 0:
         return 0
-    return int(lib.nexus_sam_extend_batch(int(handle), arr.ctypes.data, int(arr.size)))
+    return int(fn(int(handle), arr.ctypes.data, int(arr.size)))
 
 
 def sam_propose_with_period(
@@ -6181,39 +6527,170 @@ def sam_propose_with_period(
     min_match: int = 1,
     is_live_tail: bool = False,
 ) -> tuple[list[int], int, int, int]:
-    lib = load_core_lib()
-    if not handle or lib is None or not hasattr(lib, "nexus_sam_propose_with_period"):
+    fn = _FN_SAM_PROPOSE
+    if not handle or fn is None:
         return ([], 0, 0, 0)
     ml = max(0, int(max_len))
     if ml == 0:
         return ([], 0, 0, sam_rollovers(handle))
-    out_arr = np.empty(ml, dtype=np.int64)
-    meta = NexusSamProposalC()
+    if ml <= 64:
+        out_c, meta = _get_sam_scratch()
+        out_ptr = ctypes.addressof(out_c)
+        out_np = None
+    else:
+        out_np = np.empty(ml, dtype=np.int64)
+        out_c = None
+        out_ptr = out_np.ctypes.data
+        meta = NexusSamProposalC()
     if suffix is None:
         s_ptr = 0
         s_len = 0
         s_arr = None
+    elif isinstance(suffix, np.ndarray) and suffix.dtype == np.int64 and suffix.flags.c_contiguous:
+        s_arr = suffix.ravel()
+        s_ptr = s_arr.ctypes.data if s_arr.size > 0 else 0
+        s_len = int(s_arr.size)
     else:
         s_arr = np.ascontiguousarray(suffix, dtype=np.int64).ravel()
         s_ptr = s_arr.ctypes.data if s_arr.size > 0 else 0
         s_len = int(s_arr.size)
     rc = int(
-        lib.nexus_sam_propose_with_period(
+        fn(
             int(handle),
             s_ptr,
             s_len,
             ml,
-            max(1, int(min_match)),
+            1 if min_match <= 1 else int(min_match),
             1 if is_live_tail else 0,
-            out_arr.ctypes.data,
+            out_ptr,
             ctypes.byref(meta),
         )
     )
-    del s_arr
+    if s_arr is not None:
+        del s_arr
     if rc < 0:
         return ([], 0, 0, int(meta.rollovers))
     n = min(ml, int(meta.out_len))
-    return (out_arr[:n].tolist(), int(meta.matched_len), int(meta.period), int(meta.rollovers))
+    toks_out = [out_c[i] for i in range(n)] if out_c is not None else out_np[:n].tolist()
+    return (toks_out, int(meta.matched_len), int(meta.period), int(meta.rollovers))
+
+
+# v38.0 HELIOS native wrappers
+def pool_set_idle_spin_us_v1(spin_us: int) -> None:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_pool_set_idle_spin_us_v1", None) if lib is not None else None
+    if fn is not None:
+        fn(max(0, int(spin_us)))
+
+
+def pool_park_v1() -> None:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_pool_park_v1", None) if lib is not None else None
+    if fn is not None:
+        fn()
+
+
+def q4_head_index_build_v2(
+    w_q4_0: np.ndarray,
+    vocab_size: int,
+    cols: int,
+    low_rank_r: int = 32,
+    mode_flags: int = NEXUS_Q4_HEAD_MODE_ORTHO,
+) -> Optional[int]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_q4_head_index_build_v2", None) if lib is not None else None
+    if fn is None:
+        return None
+    w = _as_readonly_u8(w_q4_0)
+    h = fn(w.ctypes.data, int(vocab_size), int(cols), int(low_rank_r), int(mode_flags))
+    return int(h) if h else None
+
+
+def head_q4_0_4x4_certified_topk(
+    w_q4_0_4x4: np.ndarray,
+    vocab_size: int,
+    cols: int,
+    x_f32: np.ndarray,
+    topk: int = 16,
+) -> Optional[tuple[np.ndarray, np.ndarray, dict]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_head_q4_0_4x4_certified_topk", None) if lib is not None else None
+    if fn is None:
+        return None
+    w = _as_readonly_u8(w_q4_0_4x4)
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    x2 = x.reshape(-1, int(cols))
+    M = int(x2.shape[0])
+    k = min(int(topk), int(vocab_size))
+    out_ids = np.empty((M, k), dtype=np.int32)
+    out_scores = np.empty((M, k), dtype=np.float32)
+    stats = NexusHeadStatsC()
+    rc = int(
+        fn(
+            w.ctypes.data,
+            int(vocab_size),
+            int(cols),
+            x2.ctypes.data,
+            M,
+            k,
+            out_ids.ctypes.data,
+            out_scores.ctypes.data,
+            ctypes.byref(stats),
+        )
+    )
+    if rc != 0:
+        return None
+    return (
+        out_ids,
+        out_scores,
+        {
+            "vocab_size": int(stats.vocab_size),
+            "survivors": int(stats.survivors),
+            "topk": int(stats.topk),
+            "pruned_pct": float(stats.pruned_pct),
+            "stage1_ms": float(stats.stage1_ms),
+            "stage2_ms": float(stats.stage2_ms),
+        },
+    )
+
+
+def spec_verify_tree_greedy_f32(
+    parents: Sequence[int] | np.ndarray,
+    token_ids: Sequence[int] | np.ndarray,
+    logits_f32: np.ndarray,
+) -> Optional[tuple[list[int], list[int]]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_spec_verify_tree_greedy_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    p_arr = np.ascontiguousarray(parents, dtype=np.int32).ravel()
+    t_arr = np.ascontiguousarray(token_ids, dtype=np.int32).ravel()
+    lg = np.ascontiguousarray(logits_f32, dtype=np.float32)
+    if lg.ndim != 2:
+        raise ValueError(f"Expected 2D logits [num_nodes, vocab], got {lg.shape}")
+    num_nodes, vocab = int(lg.shape[0]), int(lg.shape[1])
+    if p_arr.size < num_nodes or t_arr.size < num_nodes or num_nodes <= 0:
+        return None
+    out_em = np.empty(num_nodes + 1, dtype=np.int32)
+    out_acc = np.empty(num_nodes, dtype=np.int32)
+    em_len = ctypes.c_uint32(0)
+    acc_len = ctypes.c_uint32(0)
+    rc = int(
+        fn(
+            p_arr.ctypes.data,
+            t_arr.ctypes.data,
+            num_nodes,
+            lg.ctypes.data,
+            vocab,
+            out_em.ctypes.data,
+            ctypes.byref(em_len),
+            out_acc.ctypes.data,
+            ctypes.byref(acc_len),
+        )
+    )
+    if rc != 0:
+        return None
+    return (out_em[: int(em_len.value)].tolist(), out_acc[: int(acc_len.value)].tolist())
 
 
 def sam_len(handle: int) -> int:
@@ -7047,6 +7524,201 @@ class NexusCloudHandle:
         if handle and hasattr(self._lib, "nexus_cloud_destroy"):
             self._lib.nexus_cloud_destroy(handle)
         self._handle = None
+
+    def _call_chain_fn(
+        self,
+        fn_name: str,
+        gate_tids: Sequence[int],
+        up_tids: Sequence[int],
+        down_tids: Sequence[int],
+        rms_weights: Sequence[Optional[np.ndarray]],
+        x_f32: np.ndarray,
+        hidden_dim: int,
+        inter_dim: int,
+        *,
+        d_norm_w_bufs: Optional[Sequence[int]] = None,
+        eps: float = 1e-6,
+    ) -> np.ndarray:
+        n_layers = len(gate_tids)
+        if n_layers == 0 or len(up_tids) != n_layers or len(down_tids) != n_layers or len(rms_weights) != n_layers:
+            raise ValueError("gate_tids, up_tids, down_tids, and rms_weights must be non-empty and equal length")
+        if d_norm_w_bufs is not None and len(d_norm_w_bufs) != n_layers:
+            raise ValueError("d_norm_w_bufs length must match gate_tids")
+        x = np.ascontiguousarray(x_f32, dtype=np.float32)
+        orig_shape = x.shape
+        x2 = x.reshape(-1, int(hidden_dim))
+        M = int(x2.shape[0])
+        fn = getattr(self._lib, fn_name, None)
+        if fn is None:
+            raise RuntimeError(f"{fn_name} not exported by nexus_cloud")
+        gate_arr = np.ascontiguousarray(gate_tids, dtype=np.uint64)
+        up_arr = np.ascontiguousarray(up_tids, dtype=np.uint64)
+        down_arr = np.ascontiguousarray(down_tids, dtype=np.uint64)
+        d_nw_arr = np.ascontiguousarray(d_norm_w_bufs, dtype=np.uint64) if d_norm_w_bufs is not None else None
+        keep_nw: list[np.ndarray] = []
+        host_ptrs_c = None
+        if d_nw_arr is None:
+            ptr_arr = (ctypes.c_void_p * n_layers)()
+            for i, rw in enumerate(rms_weights):
+                if rw is not None:
+                    a = np.ascontiguousarray(rw, dtype=np.float32).ravel()
+                    keep_nw.append(a)
+                    ptr_arr[i] = ctypes.c_void_p(a.ctypes.data)
+                else:
+                    ptr_arr[i] = ctypes.c_void_p(0)
+            host_ptrs_c = ctypes.byref(ptr_arr)
+        y = np.empty((M, int(hidden_dim)), dtype=np.float32)
+        rc = int(
+            fn(
+                self._handle,
+                gate_arr.ctypes.data,
+                up_arr.ctypes.data,
+                down_arr.ctypes.data,
+                d_nw_arr.ctypes.data if d_nw_arr is not None else 0,
+                host_ptrs_c if host_ptrs_c is not None else 0,
+                n_layers,
+                M,
+                int(hidden_dim),
+                int(inter_dim),
+                ctypes.c_float(eps),
+                x2.ctypes.data,
+                y.ctypes.data,
+            )
+        )
+        if rc < 0:
+            raise RuntimeError(f"{fn_name} failed rc={rc}")
+        return y.reshape(*orig_shape[:-1], int(hidden_dim))
+
+    def ffn_chain_bf16_x12_f32_u64(
+        self,
+        gate_tids: Sequence[int],
+        up_tids: Sequence[int],
+        down_tids: Sequence[int],
+        rms_weights: Sequence[Optional[np.ndarray]],
+        x_f32: np.ndarray,
+        hidden_dim: int,
+        inter_dim: int,
+        *,
+        d_norm_w_bufs: Optional[Sequence[int]] = None,
+        eps: float = 1e-6,
+    ) -> np.ndarray:
+        return self._call_chain_fn(
+            "nexus_gpu_ffn_chain_bf16_x12_f32_u64",
+            gate_tids, up_tids, down_tids, rms_weights, x_f32, hidden_dim, inter_dim,
+            d_norm_w_bufs=d_norm_w_bufs, eps=eps,
+        )
+
+    def ffn_chain_bf16_x12_bf16io(
+        self,
+        gate_tids: Sequence[int],
+        up_tids: Sequence[int],
+        down_tids: Sequence[int],
+        rms_weights: Sequence[Optional[np.ndarray]],
+        x_f32: np.ndarray,
+        hidden_dim: int,
+        inter_dim: int,
+        *,
+        d_norm_w_bufs: Optional[Sequence[int]] = None,
+        eps: float = 1e-6,
+    ) -> np.ndarray:
+        return self._call_chain_fn(
+            "nexus_gpu_ffn_chain_bf16_x12_bf16io",
+            gate_tids, up_tids, down_tids, rms_weights, x_f32, hidden_dim, inter_dim,
+            d_norm_w_bufs=d_norm_w_bufs, eps=eps,
+        )
+
+    def ffn_chain_quant_bf16io(
+        self,
+        gate_tids: Sequence[int],
+        up_tids: Sequence[int],
+        down_tids: Sequence[int],
+        rms_weights: Sequence[Optional[np.ndarray]],
+        x_f32: np.ndarray,
+        hidden_dim: int,
+        inter_dim: int,
+        *,
+        d_norm_w_bufs: Optional[Sequence[int]] = None,
+        eps: float = 1e-6,
+    ) -> np.ndarray:
+        return self._call_chain_fn(
+            "nexus_gpu_ffn_chain_quant_bf16io",
+            gate_tids, up_tids, down_tids, rms_weights, x_f32, hidden_dim, inter_dim,
+            d_norm_w_bufs=d_norm_w_bufs, eps=eps,
+        )
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class NexusCppWorkerHandle:
+    """In-process wrapper for C++20 Nxc2WorkerServer exported by nexus_cloud."""
+
+    def __init__(
+        self,
+        bind_host: str = "127.0.0.1",
+        port: int = 0,
+        node_id: str = "nx-cpp-worker",
+        cluster_secret: str = "",
+        require_auth: bool = True,
+        rpc_timeout_ms: int = 5000,
+    ) -> None:
+        lib = load_cloud_lib()
+        if lib is None or not hasattr(lib, "nexus_cpp_worker_create"):
+            raise RuntimeError("nexus_cpp_worker_create not available in nexus_cloud")
+        self._lib = lib
+        self._handle = lib.nexus_cpp_worker_create(
+            bind_host.encode("utf-8"),
+            int(port),
+            node_id.encode("utf-8"),
+            cluster_secret.encode("utf-8"),
+            1 if require_auth else 0,
+            int(rpc_timeout_ms),
+        )
+        if not self._handle:
+            raise RuntimeError("nexus_cpp_worker_create returned NULL")
+        self.port: int = int(port)
+
+    def start(self) -> int:
+        out_port = ctypes.c_uint16(0)
+        rc = int(self._lib.nexus_cpp_worker_start(self._handle, ctypes.byref(out_port)))
+        if rc != 0:
+            raise RuntimeError(f"nexus_cpp_worker_start failed rc={rc}")
+        self.port = int(out_port.value)
+        return self.port
+
+    def stats_json(self) -> dict:
+        if not self._handle:
+            return {}
+        buf = ctypes.create_string_buffer(2048)
+        rc = int(self._lib.nexus_cpp_worker_stats(self._handle, buf, 2048))
+        if rc < 0:
+            return {}
+        raw = buf.value.decode("utf-8", errors="replace").strip()
+        try:
+            return json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            return {"raw": raw}
+
+    def stop(self) -> None:
+        if self._handle:
+            self._lib.nexus_cpp_worker_stop(self._handle)
+
+    def close(self) -> None:
+        h = getattr(self, "_handle", None)
+        if h:
+            self._lib.nexus_cpp_worker_stop(h)
+            self._lib.nexus_cpp_worker_free(h)
+            self._handle = None
+
+    def __enter__(self) -> "NexusCppWorkerHandle":
+        self.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     def __del__(self) -> None:
         try:

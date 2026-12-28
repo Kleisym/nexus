@@ -408,7 +408,6 @@ inline void accum_bf16_tile_permuted_avx2(
             if (t + 4u < tlen) {
                 const char* pf = reinterpret_cast<const char*>(vp + static_cast<size_t>(4u) * dim);
                 _mm_prefetch(pf, _MM_HINT_T0);
-                _mm_prefetch(pf + 64, _MM_HINT_T0);
             }
             const __m256 vw = _mm256_set1_ps(weights[t]);
             const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp + 0u));
@@ -506,8 +505,10 @@ static inline void dot_bf16_4q_2tok_permuted_avx2(
     }
 }
 
-// 4-query zero-shift BF16 V accumulate (13 YMMs max, 0 spills):
-// loads each V vector ONCE across 4 active queries.
+// 2Q x 32-float zero-shift BF16 V accumulate (full 64B cache-line utilization,
+// 4 passes instead of 8 for d=128, 13 YMMs max, 0 spills):
+// first accumulates (o0, o1) bringing each 64B line strip into L1D, then reuses
+// the same L1D-hot strip immediately for (o2, o3).
 static inline void accum_bf16_4q_tile_permuted_avx2(
     float* __restrict o0,
     float* __restrict o1,
@@ -523,6 +524,85 @@ static inline void accum_bf16_4q_tile_permuted_avx2(
 ) noexcept {
     const __m256i zero = _mm256_setzero_si256();
     uint32_t i0 = 0u;
+    for (; i0 + 32u <= dim; i0 += 32u) {
+        {
+            __m256 a0 = _mm256_loadu_ps(o0 + i0 +  0u);
+            __m256 a1 = _mm256_loadu_ps(o0 + i0 +  8u);
+            __m256 a2 = _mm256_loadu_ps(o0 + i0 + 16u);
+            __m256 a3 = _mm256_loadu_ps(o0 + i0 + 24u);
+            __m256 b0 = _mm256_loadu_ps(o1 + i0 +  0u);
+            __m256 b1 = _mm256_loadu_ps(o1 + i0 +  8u);
+            __m256 b2 = _mm256_loadu_ps(o1 + i0 + 16u);
+            __m256 b3 = _mm256_loadu_ps(o1 + i0 + 24u);
+            const uint16_t* vp = v_tile + i0;
+            for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+                if (t + 4u < tlen) {
+                    _mm_prefetch(reinterpret_cast<const char*>(vp + static_cast<size_t>(4u) * dim), _MM_HINT_T0);
+                }
+                const __m256 vw0 = _mm256_set1_ps(w0[t]);
+                const __m256 vw1 = _mm256_set1_ps(w1[t]);
+                const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp + 0u));
+                const __m256 v0l = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r0));
+                const __m256 v0h = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r0));
+                a0 = _mm256_fmadd_ps(vw0, v0l, a0);
+                a1 = _mm256_fmadd_ps(vw0, v0h, a1);
+                b0 = _mm256_fmadd_ps(vw1, v0l, b0);
+                b1 = _mm256_fmadd_ps(vw1, v0h, b1);
+                const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp + 16u));
+                const __m256 v1l = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r1));
+                const __m256 v1h = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r1));
+                a2 = _mm256_fmadd_ps(vw0, v1l, a2);
+                a3 = _mm256_fmadd_ps(vw0, v1h, a3);
+                b2 = _mm256_fmadd_ps(vw1, v1l, b2);
+                b3 = _mm256_fmadd_ps(vw1, v1h, b3);
+            }
+            _mm256_storeu_ps(o0 + i0 +  0u, a0);
+            _mm256_storeu_ps(o0 + i0 +  8u, a1);
+            _mm256_storeu_ps(o0 + i0 + 16u, a2);
+            _mm256_storeu_ps(o0 + i0 + 24u, a3);
+            _mm256_storeu_ps(o1 + i0 +  0u, b0);
+            _mm256_storeu_ps(o1 + i0 +  8u, b1);
+            _mm256_storeu_ps(o1 + i0 + 16u, b2);
+            _mm256_storeu_ps(o1 + i0 + 24u, b3);
+        }
+        {
+            __m256 a0 = _mm256_loadu_ps(o2 + i0 +  0u);
+            __m256 a1 = _mm256_loadu_ps(o2 + i0 +  8u);
+            __m256 a2 = _mm256_loadu_ps(o2 + i0 + 16u);
+            __m256 a3 = _mm256_loadu_ps(o2 + i0 + 24u);
+            __m256 b0 = _mm256_loadu_ps(o3 + i0 +  0u);
+            __m256 b1 = _mm256_loadu_ps(o3 + i0 +  8u);
+            __m256 b2 = _mm256_loadu_ps(o3 + i0 + 16u);
+            __m256 b3 = _mm256_loadu_ps(o3 + i0 + 24u);
+            const uint16_t* vp = v_tile + i0;
+            for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+                const __m256 vw2 = _mm256_set1_ps(w2[t]);
+                const __m256 vw3 = _mm256_set1_ps(w3[t]);
+                const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp + 0u));
+                const __m256 v0l = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r0));
+                const __m256 v0h = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r0));
+                a0 = _mm256_fmadd_ps(vw2, v0l, a0);
+                a1 = _mm256_fmadd_ps(vw2, v0h, a1);
+                b0 = _mm256_fmadd_ps(vw3, v0l, b0);
+                b1 = _mm256_fmadd_ps(vw3, v0h, b1);
+                const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp + 16u));
+                const __m256 v1l = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r1));
+                const __m256 v1h = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r1));
+                a2 = _mm256_fmadd_ps(vw2, v1l, a2);
+                a3 = _mm256_fmadd_ps(vw2, v1h, a3);
+                b2 = _mm256_fmadd_ps(vw3, v1l, b2);
+                b3 = _mm256_fmadd_ps(vw3, v1h, b3);
+            }
+            _mm256_storeu_ps(o2 + i0 +  0u, a0);
+            _mm256_storeu_ps(o2 + i0 +  8u, a1);
+            _mm256_storeu_ps(o2 + i0 + 16u, a2);
+            _mm256_storeu_ps(o2 + i0 + 24u, a3);
+            _mm256_storeu_ps(o3 + i0 +  0u, b0);
+            _mm256_storeu_ps(o3 + i0 +  8u, b1);
+            _mm256_storeu_ps(o3 + i0 + 16u, b2);
+            _mm256_storeu_ps(o3 + i0 + 24u, b3);
+        }
+    }
     for (; i0 + 16u <= dim; i0 += 16u) {
         __m256 a0l = _mm256_loadu_ps(o0 + i0), a0h = _mm256_loadu_ps(o0 + i0 + 8u);
         __m256 a1l = _mm256_loadu_ps(o1 + i0), a1h = _mm256_loadu_ps(o1 + i0 + 8u);
@@ -2991,7 +3071,7 @@ inline void unpack_quant_tile_f32(
     }
 }
 
-template <typename PageFn>
+template <bool UseBase2 = false, typename PageFn>
 void reduce_online_attention_impl(
     uint32_t num_kept,
     uint32_t head_dim,
@@ -3037,10 +3117,16 @@ void reduce_online_attention_impl(
     if (tl_o.size() < o_need) tl_o.resize(o_need);
     float* const o_buf = tl_o.data();
 
-    std::vector<float> m_arr(static_cast<size_t>(max_nt), -1e30f);
-    std::vector<double> l_arr(static_cast<size_t>(max_nt), 0.0);
-    float* const m_arr_p = m_arr.data();
-    double* const l_arr_p = l_arr.data();
+    struct alignas(64) ReduceSlot {
+        float m = -1e30f;
+        double l = 0.0;
+    };
+    constexpr int32_t kMaxStackSlots = 64;
+    ReduceSlot stack_slots[kMaxStackSlots];
+    std::vector<ReduceSlot> heap_slots;
+    ReduceSlot* const slots = (max_nt <= kMaxStackSlots)
+        ? stack_slots
+        : (heap_slots.resize(static_cast<size_t>(max_nt)), heap_slots.data());
     int32_t used_nt = 1;
 
     pool.parallel_for_decode_tid_min(num_kept, 4u, [&](int32_t tid, int32_t nt, uint32_t k_beg, uint32_t k_end) {
@@ -3053,15 +3139,15 @@ void reduce_online_attention_impl(
         for (uint32_t ki = k_beg; ki < k_end; ++ki) {
             eval_page(ki, m_t, l_t, s_skip, o_t);
         }
-        m_arr_p[tid] = m_t;
-        l_arr_p[tid] = l_t;
+        slots[tid].m = m_t;
+        slots[tid].l = l_t;
     });
 
     float m_global = -1e30f;
     bool any = false;
     for (int32_t t = 0; t < max_nt; ++t) {
-        if (l_arr[t] > 0.0) {
-            if (!any || m_arr[t] > m_global) { m_global = m_arr[t]; any = true; }
+        if (slots[t].l > 0.0) {
+            if (!any || slots[t].m > m_global) { m_global = slots[t].m; any = true; }
         }
     }
     if (!any) {
@@ -3072,9 +3158,10 @@ void reduce_online_attention_impl(
     std::memset(out_f32, 0, static_cast<size_t>(head_dim) * sizeof(float));
     double l_global = 0.0;
     for (int32_t t = 0; t < max_nt; ++t) {
-        if (l_arr[t] <= 0.0) continue;
-        const double wt = std::exp(static_cast<double>(m_arr[t] - m_global));
-        l_global += wt * l_arr[t];
+        if (slots[t].l <= 0.0) continue;
+        const double diff = static_cast<double>(slots[t].m - m_global);
+        const double wt = UseBase2 ? std::exp2(diff) : std::exp(diff);
+        l_global += wt * slots[t].l;
         online_accum_f32(out_f32, static_cast<float>(wt), o_buf + static_cast<size_t>(t) * head_dim, head_dim);
     }
     (void)used_nt;
@@ -3268,17 +3355,18 @@ int32_t paged_attn_bf16_single(
 
     const size_t page_stride = static_cast<size_t>(page_size) * head_dim;
 
-    // Pre-scale q once before page loop (and permute for zero-shift BF16 AVX2).
+    // Pre-scale q by inv_sqrt_d * log2(e) once before page loop (and permute for zero-shift BF16 AVX2).
+    const float q_scale = inv_sqrt_d * kLog2e;
     alignas(32) float q_perm_stack[256];
     std::vector<float> q_perm_heap;
     float* q_eff = q_perm_stack;
     if (head_dim > 256u) { q_perm_heap.resize(head_dim); q_eff = q_perm_heap.data(); }
-    for (uint32_t d = 0u; d < head_dim; ++d) q_eff[d] = q_f32[d] * inv_sqrt_d;
+    for (uint32_t d = 0u; d < head_dim; ++d) q_eff[d] = q_f32[d] * q_scale;
 #if defined(NEXUS_KV_AVX2)
     permute_bf16_vec_avx2(q_eff, q_eff, head_dim);
 #endif
 
-    reduce_online_attention_impl(num_kept, head_dim, allow_parallel, out_f32,
+    reduce_online_attention_impl<true>(num_kept, head_dim, allow_parallel, out_f32,
         [&](uint32_t ki, float& m_t, double& l_t, double& s_skip, float* o_t) {
             const uint32_t p = keep_pages[ki];
             const uint32_t phys_p = page_table_or_null ? page_table_or_null[p] : p;
@@ -3293,10 +3381,6 @@ int32_t paged_attn_bf16_single(
                 const char* vp_next = reinterpret_cast<const char*>(v_pool_bf16 + static_cast<size_t>(nphys) * page_stride);
                 _mm_prefetch(kp_next, _MM_HINT_T0);
                 _mm_prefetch(vp_next, _MM_HINT_T0);
-                if (page_stride * sizeof(uint16_t) > 128u) {
-                    _mm_prefetch(kp_next + 128u, _MM_HINT_T0);
-                    _mm_prefetch(vp_next + 128u, _MM_HINT_T0);
-                }
             }
 #endif
             alignas(32) float scores[kFlashTileTok];
@@ -3309,12 +3393,7 @@ int32_t paged_attn_bf16_single(
                 __m128 vmax4 = _mm_set1_ps(-1e30f);
                 for (; t + 4u <= tlen; t += 4u) {
                     if (t + 7u < tlen) {
-                        const uint16_t* kpn = kp + static_cast<size_t>(t0 + t + 4u) * head_dim;
-                        for (uint32_t pk = 0u; pk < 4u; ++pk) {
-                            const char* kline = reinterpret_cast<const char*>(kpn + static_cast<size_t>(pk) * head_dim);
-                            _mm_prefetch(kline, _MM_HINT_T0);
-                            if (head_dim > 64u) _mm_prefetch(kline + 128u, _MM_HINT_T0);
-                        }
+                        _mm_prefetch(reinterpret_cast<const char*>(kp + static_cast<size_t>(t0 + t + 4u) * head_dim), _MM_HINT_T0);
                     }
                     float d4[4];
                     dot_bf16_4tok_permuted_avx2(q_eff, kp + static_cast<size_t>(t0 + t) * head_dim, head_dim, head_dim, d4);
@@ -3340,14 +3419,14 @@ int32_t paged_attn_bf16_single(
                 }
                 const float m_new = (m_tile > m_t) ? m_tile : m_t;
                 if (m_new > m_t) {
-                    const float alpha = (l_t > 0.0) ? std::exp(m_t - m_new) : 0.0f;
+                    const float alpha = (l_t > 0.0) ? fast_exp2_f32(m_t - m_new) : 0.0f;
                     l_t *= static_cast<double>(alpha);
                     s_skip *= static_cast<double>(alpha);
                     scale_vec_f32(o_t, alpha, head_dim);
                     m_t = m_new;
                 }
                 double tile_sum = 0.0;
-                if (maybe_skip_vtile_online(scores, tlen, m_tile, m_t, l_t, s_skip, eps_online, weights, tile_sum)) {
+                if (maybe_skip_vtile_online_base2(scores, tlen, m_tile, m_t, l_t, s_skip, eps_online, weights, tile_sum)) {
                     continue;
                 }
                 l_t += tile_sum;
@@ -5455,8 +5534,21 @@ NEXUS_API int32_t nexus_disk_kv_attend64_f32(
 #endif
     }
 
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    const int32_t max_nt = std::max<int32_t>(1, pool.num_threads());
     constexpr uint64_t kFrameHdrBytes = 40ull;
-    constexpr size_t kMaxCoalesceBytes = 1024u * 1024u;
+    uint64_t total_est_bytes = 0ull;
+    for (uint32_t p = 0u; p < num_pages; ++p) {
+        const NexusDiskPageDesc64& desc = pages[p];
+        if (causal != 0 && static_cast<int64_t>(desc.start_tok) > max_q_pos) continue;
+        if (desc.num_tokens == 0u && desc.physical_bytes == 0u) continue;
+        total_est_bytes += kFrameHdrBytes + static_cast<uint64_t>(desc.physical_bytes);
+    }
+    const size_t kMaxCoalesceBytes = static_cast<size_t>(std::min<uint64_t>(
+        1024ull * 1024ull,
+        std::max<uint64_t>(
+            64ull * 1024ull,
+            total_est_bytes / std::max<uint32_t>(1u, static_cast<uint32_t>(max_nt) * 2u))));
     struct DiskPageRun {
         uint32_t p_start;
         uint32_t p_count;
@@ -5494,8 +5586,6 @@ NEXUS_API int32_t nexus_disk_kv_attend64_f32(
     std::atomic<uint64_t> crc_fail_1based{0ull};
     std::atomic<int32_t> status_err{0}; // 0=ok, -1=I/O, -2=CRC/header, -4=unsupported blob
 
-    auto& pool = nexus::io::nexus_global_spin_pool();
-    const int32_t max_nt = std::max<int32_t>(1, pool.num_threads());
     std::vector<double*> m_ptrs(static_cast<size_t>(max_nt), nullptr);
     std::vector<double*> l_ptrs(static_cast<size_t>(max_nt), nullptr);
     std::vector<float*> o_ptrs(static_cast<size_t>(max_nt), nullptr);

@@ -54,34 +54,35 @@ def visionzip_compress(
     if n <= 2:
         return tokens, {"orig_tokens": n, "kept_tokens": n, "compression_x": 1.0}
 
-    if attn_scores is None:
-        scores = tokens.float().norm(dim=-1)
-    elif attn_scores.ndim == 2:
-        scores = attn_scores.float()
-    elif attn_scores.ndim == 3:
-        scores = attn_scores.float().mean(dim=1)
-    elif attn_scores.ndim == 4:
-        scores = attn_scores.float().mean(dim=(1, 2))
-    else:
-        raise ValueError(f"Unsupported attn_scores shape: {tuple(attn_scores.shape)}")
+    with torch.no_grad():
+        if attn_scores is None:
+            scores = tokens.float().norm(dim=-1)
+        elif attn_scores.ndim == 2:
+            scores = attn_scores.float()
+        elif attn_scores.ndim == 3:
+            scores = attn_scores.float().mean(dim=1)
+        elif attn_scores.ndim == 4:
+            scores = attn_scores.float().mean(dim=(1, 2))
+        else:
+            raise ValueError(f"Unsupported attn_scores shape: {tuple(attn_scores.shape)}")
 
-    if scores.shape != (b, n):
-        raise ValueError(f"attn_scores collapsed shape {tuple(scores.shape)} != ({b}, {n})")
+        if scores.shape != (b, n):
+            raise ValueError(f"attn_scores collapsed shape {tuple(scores.shape)} != ({b}, {n})")
 
-    k_dom = max(1, min(n, int(math.ceil(n * float(dominant_ratio)))))
-    if keep_cls:
-        scores = scores.clone()
-        scores[:, 0] = float("inf")
+        k_dom = max(1, min(n, int(math.ceil(n * float(dominant_ratio)))))
+        if keep_cls:
+            scores = scores.clone()
+            scores[:, 0] = float("inf")
 
-    rem = n - k_dom
-    if rem <= 0:
-        return tokens, {"orig_tokens": n, "kept_tokens": n, "dominant": n, "contextual": 0, "compression_x": 1.0}
+        rem = n - k_dom
+        if rem <= 0:
+            return tokens, {"orig_tokens": n, "kept_tokens": n, "dominant": n, "contextual": 0, "compression_x": 1.0}
 
-    k_ctx = max(0, min(rem, int(contextual_tokens)))
-    if k_dom + k_ctx >= n:
-        return tokens, {"orig_tokens": n, "kept_tokens": n, "dominant": k_dom, "contextual": rem, "compression_x": 1.0}
+        k_ctx = max(0, min(rem, int(contextual_tokens)))
+        if k_dom + k_ctx >= n:
+            return tokens, {"orig_tokens": n, "kept_tokens": n, "dominant": k_dom, "contextual": rem, "compression_x": 1.0}
 
-    _, dom_idx = torch.topk(scores, k=k_dom, dim=-1, largest=True, sorted=keep_cls)
+        _, dom_idx = torch.topk(scores, k=k_dom, dim=-1, largest=True, sorted=keep_cls)
 
     if k_ctx == 0:
         if b == 1:
@@ -97,66 +98,89 @@ def visionzip_compress(
             "dominant_indices": dom_idx,
         }
 
-    is_bg = torch.ones((b, n), dtype=torch.bool, device=tokens.device)
-    is_bg.scatter_(1, dom_idx, False)
-    anchor_pos = torch.linspace(0, rem - 1, steps=k_ctx, device=tokens.device).long()
     acc_dtype = torch.float32 if tokens.dtype in (torch.float16, torch.bfloat16) else tokens.dtype
+    with torch.no_grad():
+        is_bg = torch.ones((b, n), dtype=torch.bool, device=tokens.device)
+        is_bg.scatter_(1, dom_idx, False)
+        anchor_pos = torch.linspace(0, rem - 1, steps=k_ctx, device=tokens.device).long()
     if b == 1:
-        bg_idx = torch.nonzero(is_bg[0], as_tuple=False).squeeze(-1)
+        with torch.no_grad():
+            bg_idx = torch.nonzero(is_bg[0], as_tuple=False).squeeze(-1)
+            bg_tokens_ng = tokens[0].index_select(dim=0, index=bg_idx)
+            anchors_ng = bg_tokens_ng.index_select(dim=0, index=anchor_pos)
+            bg_f = bg_tokens_ng if bg_tokens_ng.dtype == torch.float32 else bg_tokens_ng.float()
+            anc_norm = F.normalize(anchors_ng if anchors_ng.dtype == torch.float32 else anchors_ng.float(), dim=-1, eps=1e-6)
+            sim = torch.mm(bg_f, anc_norm.t())
+            assign = sim.argmax(dim=-1)
+            # Zero-matrix contextual pooling counts via bincount (avoids [k_ctx, rem] allocation).
+            ctx_cnt = _safe_bincount(assign, minlength=k_ctx, dtype=acc_dtype)
+            has_empty = not bool((ctx_cnt > 0).all().item())
+            empty_idx = torch.nonzero(ctx_cnt == 0, as_tuple=False).squeeze(-1) if has_empty else None
+            ctx_div = ctx_cnt.clamp_min(1.0).unsqueeze(-1)
         bg_tokens = tokens[0].index_select(dim=0, index=bg_idx)
-        anchors = bg_tokens.index_select(dim=0, index=anchor_pos)
-        bg_f = bg_tokens if bg_tokens.dtype == torch.float32 else bg_tokens.float()
-        anc_norm = F.normalize(anchors if anchors.dtype == torch.float32 else anchors.float(), dim=-1, eps=1e-6)
-        sim = torch.mm(bg_f, anc_norm.t())
-        assign = sim.argmax(dim=-1)
-
-        # Zero-matrix contextual pooling via index_add_ (avoids [k_ctx, rem] allocation).
-        ctx_cnt = _safe_bincount(assign, minlength=k_ctx, dtype=acc_dtype)
-        empty_idx = torch.nonzero(ctx_cnt == 0, as_tuple=False).squeeze(-1)
-        out = tokens.new_empty((1, k_dom + k_ctx, d))
-        torch.index_select(tokens[0], 0, dom_idx[0], out=out[0, :k_dom])
-        if tokens.dtype == acc_dtype:
-            ctx_view = out[0, k_dom:]
-            ctx_view.zero_()
-            ctx_view.index_add_(0, assign, bg_tokens)
-            if empty_idx.numel() > 0:
-                ctx_view.index_copy_(0, empty_idx, anchors.index_select(0, empty_idx))
-            ctx_view.div_(ctx_cnt.clamp_min_(1.0).unsqueeze(-1))
+        anchors = bg_tokens.index_select(dim=0, index=anchor_pos) if empty_idx is not None else None
+        dom_sel = tokens[0].index_select(0, dom_idx[0])
+        if tokens.requires_grad:
+            ctx_sum = tokens.new_zeros((k_ctx, d), dtype=acc_dtype).index_add(0, assign, bg_tokens.to(acc_dtype))
+            if empty_idx is not None and anchors is not None:
+                ctx_sum = ctx_sum.index_copy(0, empty_idx, anchors.index_select(0, empty_idx).to(acc_dtype))
+            ctx_sum = (ctx_sum / ctx_div).to(tokens.dtype)
+            out = torch.cat((dom_sel, ctx_sum), dim=0).unsqueeze(0)
         else:
-            ctx_sum = tokens.new_zeros((k_ctx, d), dtype=acc_dtype)
-            ctx_sum.index_add_(0, assign, bg_tokens.to(acc_dtype))
-            if empty_idx.numel() > 0:
-                ctx_sum.index_copy_(0, empty_idx, anchors.index_select(0, empty_idx).to(acc_dtype))
-            ctx_sum.div_(ctx_cnt.clamp_min_(1.0).unsqueeze(-1))
-            out[0, k_dom:].copy_(ctx_sum.to(tokens.dtype))
+            out = tokens.new_empty((1, k_dom + k_ctx, d))
+            out[0, :k_dom].copy_(dom_sel)
+            if tokens.dtype == acc_dtype:
+                ctx_view = out[0, k_dom:]
+                ctx_view.zero_()
+                ctx_view.index_add_(0, assign, bg_tokens)
+                if empty_idx is not None and anchors is not None:
+                    ctx_view.index_copy_(0, empty_idx, anchors.index_select(0, empty_idx))
+                ctx_view.div_(ctx_div)
+            else:
+                ctx_sum = tokens.new_zeros((k_ctx, d), dtype=acc_dtype)
+                ctx_sum.index_add_(0, assign, bg_tokens.to(acc_dtype))
+                if empty_idx is not None and anchors is not None:
+                    ctx_sum.index_copy_(0, empty_idx, anchors.index_select(0, empty_idx).to(acc_dtype))
+                ctx_sum.div_(ctx_div)
+                out[0, k_dom:].copy_(ctx_sum.to(tokens.dtype))
     else:
+        with torch.no_grad():
+            bg_idx = torch.nonzero(is_bg, as_tuple=False)[:, 1].view(b, rem)
+            bg_tokens_ng = torch.gather(tokens, dim=1, index=bg_idx.unsqueeze(-1).expand(-1, -1, d))
+            anchors_ng = bg_tokens_ng.index_select(dim=1, index=anchor_pos)
+            bg_f = bg_tokens_ng if bg_tokens_ng.dtype == torch.float32 else bg_tokens_ng.float()
+            anc_norm = F.normalize(anchors_ng if anchors_ng.dtype == torch.float32 else anchors_ng.float(), dim=-1, eps=1e-6)
+            sim = torch.bmm(bg_f, anc_norm.transpose(1, 2))
+            assign = sim.argmax(dim=-1)
+            ctx_cnt = torch.zeros((b, k_ctx, 1), device=tokens.device, dtype=acc_dtype)
+            ctx_cnt.scatter_add_(
+                dim=1,
+                index=assign.unsqueeze(-1),
+                src=torch.ones((b, rem, 1), device=tokens.device, dtype=acc_dtype),
+            )
+            empty_mask = ctx_cnt == 0
+            has_empty = bool(empty_mask.any().item())
+            ctx_div = ctx_cnt.clamp_min(1.0)
         dom_tokens = torch.gather(tokens, dim=1, index=dom_idx.unsqueeze(-1).expand(-1, -1, d))
-        bg_idx = torch.nonzero(is_bg, as_tuple=False)[:, 1].view(b, rem)
         bg_tokens = torch.gather(tokens, dim=1, index=bg_idx.unsqueeze(-1).expand(-1, -1, d))
-        anchors = bg_tokens.index_select(dim=1, index=anchor_pos)
-
-        bg_f = bg_tokens if bg_tokens.dtype == torch.float32 else bg_tokens.float()
-        anc_norm = F.normalize(anchors if anchors.dtype == torch.float32 else anchors.float(), dim=-1, eps=1e-6)
-        sim = torch.bmm(bg_f, anc_norm.transpose(1, 2))
-        assign = sim.argmax(dim=-1)
-
-        ctx_sum = torch.zeros((b, k_ctx, d), device=tokens.device, dtype=acc_dtype)
-        ctx_cnt = torch.zeros((b, k_ctx, 1), device=tokens.device, dtype=acc_dtype)
-        ctx_sum.scatter_add_(dim=1, index=assign.unsqueeze(-1).expand(-1, -1, d), src=bg_tokens.to(acc_dtype))
-        ctx_cnt.scatter_add_(
-            dim=1,
-            index=assign.unsqueeze(-1),
-            src=torch.ones((b, rem, 1), device=tokens.device, dtype=acc_dtype),
-        )
-
-        empty_mask = ctx_cnt == 0
-        ctx_sum.div_(ctx_cnt.clamp_min_(1.0))
-        if empty_mask.any():
-            ctx_sum = torch.where(empty_mask, anchors.to(acc_dtype), ctx_sum)
-
-        out = tokens.new_empty((b, k_dom + k_ctx, d))
-        out[:, :k_dom].copy_(dom_tokens)
-        out[:, k_dom:].copy_(ctx_sum.to(tokens.dtype))
+        anchors = bg_tokens.index_select(dim=1, index=anchor_pos) if has_empty else None
+        if tokens.requires_grad:
+            ctx_sum = torch.zeros((b, k_ctx, d), device=tokens.device, dtype=acc_dtype).scatter_add(
+                dim=1, index=assign.unsqueeze(-1).expand(-1, -1, d), src=bg_tokens.to(acc_dtype)
+            )
+            ctx_sum = ctx_sum / ctx_div
+            if has_empty and anchors is not None:
+                ctx_sum = torch.where(empty_mask, anchors.to(acc_dtype), ctx_sum)
+            out = torch.cat((dom_tokens, ctx_sum.to(tokens.dtype)), dim=1)
+        else:
+            ctx_sum = torch.zeros((b, k_ctx, d), device=tokens.device, dtype=acc_dtype)
+            ctx_sum.scatter_add_(dim=1, index=assign.unsqueeze(-1).expand(-1, -1, d), src=bg_tokens.to(acc_dtype))
+            ctx_sum.div_(ctx_div)
+            if has_empty and anchors is not None:
+                ctx_sum = torch.where(empty_mask, anchors.to(acc_dtype), ctx_sum)
+            out = tokens.new_empty((b, k_dom + k_ctx, d))
+            out[:, :k_dom].copy_(dom_tokens)
+            out[:, k_dom:].copy_(ctx_sum.to(tokens.dtype))
     kept = out.shape[1]
     return out, {
         "orig_tokens": n,
@@ -300,24 +324,21 @@ def tome_bipartite_merge(
     out_len = cls_len + keep_len + dst_len
 
     if b == 1:
-        scores = torch.mm(src_m[0], dst_m[0].t())
-        node_max, node_idx = scores.max(dim=-1)
-        if keep_len == 0:
-            merge_i = None
-            keep_i = None
-        else:
-            _, merge_i = torch.topk(node_max, k=r_actual, largest=True, sorted=False)
-            keep_mask = torch.ones(src_len, dtype=torch.bool, device=tokens.device)
-            keep_mask[merge_i] = False
-            keep_i = torch.nonzero(keep_mask, as_tuple=False).squeeze(-1)
+        with torch.no_grad():
+            scores = torch.mm(src_m[0], dst_m[0].t())
+            node_max, node_idx = scores.max(dim=-1)
+            if keep_len == 0:
+                merge_i = None
+                keep_i = None
+            else:
+                _, merge_i = torch.topk(node_max, k=r_actual, largest=True, sorted=False)
+                keep_mask = torch.ones(src_len, dtype=torch.bool, device=tokens.device)
+                keep_mask[merge_i] = False
+                keep_i = torch.nonzero(keep_mask, as_tuple=False).squeeze(-1)
+            dst_targets = node_idx if merge_i is None else node_idx.index_select(dim=0, index=merge_i)
         e0 = even_t[0]
         o0 = odd_t[0]
-        if merge_i is None:
-            src_merge = e0
-            dst_targets = node_idx
-        else:
-            src_merge = e0.index_select(dim=0, index=merge_i)
-            dst_targets = node_idx.index_select(dim=0, index=merge_i)
+        src_merge = e0 if merge_i is None else e0.index_select(dim=0, index=merge_i)
         tok_is_acc = tokens.dtype == acc_dtype
 
         if not use_sizes:
@@ -401,16 +422,17 @@ def tome_bipartite_merge(
             dst_m_view.div_(torch.linalg.vector_norm(dst_m_view, dim=-1, keepdim=True).clamp_min_(1e-6))
         return _pack_ret(out_tok, r_actual, out_sz, out_met)
 
-    scores = torch.bmm(src_m, dst_m.transpose(1, 2))
-    node_max, node_idx = scores.max(dim=-1)
-    _, merge_pos = torch.topk(node_max, k=r_actual, dim=-1, largest=True, sorted=False)
-    keep_mask_b = torch.ones((b, src_len), dtype=torch.bool, device=tokens.device)
-    keep_mask_b.scatter_(1, merge_pos, False)
-    unmerge_pos = torch.nonzero(keep_mask_b, as_tuple=False)[:, 1].view(b, keep_len)
+    with torch.no_grad():
+        scores = torch.bmm(src_m, dst_m.transpose(1, 2))
+        node_max, node_idx = scores.max(dim=-1)
+        _, merge_pos = torch.topk(node_max, k=r_actual, dim=-1, largest=True, sorted=False)
+        keep_mask_b = torch.ones((b, src_len), dtype=torch.bool, device=tokens.device)
+        keep_mask_b.scatter_(1, merge_pos, False)
+        unmerge_pos = torch.nonzero(keep_mask_b, as_tuple=False)[:, 1].view(b, keep_len)
+        dst_targets_b = torch.gather(node_idx, dim=1, index=merge_pos)
 
     src_keep_b = torch.gather(even_t, dim=1, index=unmerge_pos.unsqueeze(-1).expand(-1, -1, d))
     src_merge_b = torch.gather(even_t, dim=1, index=merge_pos.unsqueeze(-1).expand(-1, -1, d))
-    dst_targets_b = torch.gather(node_idx, dim=1, index=merge_pos)
 
     if not use_sizes:
         dst_sum = odd_t.to(acc_dtype, copy=True)
@@ -605,43 +627,43 @@ def fastv_prune_tokens(
         idx = torch.arange(n, device=tokens.device).unsqueeze(0).expand(b, -1)
         return tokens, idx
 
-    if attn_weights.ndim == 2:
-        scores = attn_weights if attn_weights.dtype == torch.float32 else attn_weights.float()
-    elif attn_weights.ndim == 3:
-        aw = attn_weights if attn_weights.dtype == torch.float32 else attn_weights.float()
-        scores = aw.mean(dim=1)
-    elif attn_weights.ndim == 4:
-        aw = attn_weights if attn_weights.dtype == torch.float32 else attn_weights.float()
-        scores = aw.mean(dim=(1, 2))
-    else:
-        raise ValueError(f"Unsupported attn_weights shape: {tuple(attn_weights.shape)}")
-
-    k_tail = max(1, min(tail_n, int(math.ceil(tail_n * float(keep_ratio)))))
-    if b == 1:
-        tail_scores = scores[0, p:]
-        _, rel_top = torch.topk(tail_scores, k=k_tail, largest=True, sorted=False)
-        rel_top, _ = torch.sort(rel_top)
-        tail_idx = rel_top.add_(p)
-        if p > 0:
-            kept_idx = torch.empty((1, p + k_tail), dtype=torch.long, device=tokens.device)
-            torch.arange(p, dtype=torch.long, device=tokens.device, out=kept_idx[0, :p])
-            kept_idx[0, p:].copy_(tail_idx)
+    with torch.no_grad():
+        if attn_weights.ndim == 2:
+            scores = attn_weights if attn_weights.dtype == torch.float32 else attn_weights.float()
+        elif attn_weights.ndim == 3:
+            aw = attn_weights if attn_weights.dtype == torch.float32 else attn_weights.float()
+            scores = aw.mean(dim=1)
+        elif attn_weights.ndim == 4:
+            aw = attn_weights if attn_weights.dtype == torch.float32 else attn_weights.float()
+            scores = aw.mean(dim=(1, 2))
         else:
-            kept_idx = tail_idx.unsqueeze(0)
+            raise ValueError(f"Unsupported attn_weights shape: {tuple(attn_weights.shape)}")
+
+        k_tail = max(1, min(tail_n, int(math.ceil(tail_n * float(keep_ratio)))))
+        if b == 1:
+            tail_scores = scores[0, p:]
+            _, rel_top = torch.topk(tail_scores, k=k_tail, largest=True, sorted=False)
+            rel_top, _ = torch.sort(rel_top)
+            tail_idx = rel_top.add_(p)
+            if p > 0:
+                kept_idx = torch.empty((1, p + k_tail), dtype=torch.long, device=tokens.device)
+                torch.arange(p, dtype=torch.long, device=tokens.device, out=kept_idx[0, :p])
+                kept_idx[0, p:].copy_(tail_idx)
+            else:
+                kept_idx = tail_idx.unsqueeze(0)
+        else:
+            tail_scores = scores[:, p:]
+            _, rel_top = torch.topk(tail_scores, k=k_tail, dim=-1, largest=True, sorted=False)
+            rel_top, _ = torch.sort(rel_top, dim=-1)
+            tail_idx = rel_top.add_(p)
+            if p > 0:
+                kept_idx = torch.empty((b, p + k_tail), dtype=torch.long, device=tokens.device)
+                kept_idx[:, :p] = torch.arange(p, device=tokens.device).unsqueeze(0)
+                kept_idx[:, p:] = tail_idx
+            else:
+                kept_idx = tail_idx
+    if b == 1:
         return tokens.index_select(dim=1, index=kept_idx[0]), kept_idx
-
-    tail_scores = scores[:, p:]
-    _, rel_top = torch.topk(tail_scores, k=k_tail, dim=-1, largest=True, sorted=False)
-    rel_top, _ = torch.sort(rel_top, dim=-1)
-    tail_idx = rel_top.add_(p)
-
-    if p > 0:
-        kept_idx = torch.empty((b, p + k_tail), dtype=torch.long, device=tokens.device)
-        kept_idx[:, :p] = torch.arange(p, device=tokens.device).unsqueeze(0)
-        kept_idx[:, p:] = tail_idx
-    else:
-        kept_idx = tail_idx
-
     out = torch.gather(tokens, dim=1, index=kept_idx.unsqueeze(-1).expand(-1, -1, d))
     return out, kept_idx
 
@@ -674,24 +696,26 @@ def temporal_dedup_frames(
         nz_cols: torch.Tensor | None = None
         kf_count = t_len
     else:
-        ft = frames_tokens if frames_tokens.dtype in (torch.float32, torch.float64) else frames_tokens.float()
-        inv_norm = torch.linalg.vector_norm(ft, dim=-1).clamp_min_(1e-6).reciprocal_()
-        keep_mask = torch.zeros((t_len, n_patches), dtype=torch.bool, device=frames_tokens.device)
-        thresh = float(cos_thresh)
-        kf_count = 0
-        for kf in range(0, t_len, step):
-            end = min(t_len, kf + step)
-            keep_mask[kf] = True
-            kf_count += 1
-            if kf + 1 < end:
-                dots = (ft[kf + 1 : end] * ft[kf].unsqueeze(0)).sum(dim=-1)
-                dots.mul_(inv_norm[kf + 1 : end]).mul_(inv_norm[kf])
-                torch.lt(dots, thresh, out=keep_mask[kf + 1 : end])
+        with torch.no_grad():
+            ft = frames_tokens if frames_tokens.dtype in (torch.float32, torch.float64) else frames_tokens.float()
+            inv_norm = torch.linalg.vector_norm(ft, dim=-1).clamp_min_(1e-6).reciprocal_()
+            keep_mask = torch.zeros((t_len, n_patches), dtype=torch.bool, device=frames_tokens.device)
+            thresh = float(cos_thresh)
+            kf_count = 0
+            for kf in range(0, t_len, step):
+                end = min(t_len, kf + step)
+                keep_mask[kf] = True
+                kf_count += 1
+                if kf + 1 < end:
+                    # Zero-intermediate normalized dot product (avoids [end-kf-1, N, D] allocation).
+                    dots = torch.einsum("tnd,nd->tn", ft[kf + 1 : end], ft[kf])
+                    dots.mul_(inv_norm[kf + 1 : end]).mul_(inv_norm[kf])
+                    torch.lt(dots, thresh, out=keep_mask[kf + 1 : end])
 
-        row_counts = keep_mask.sum(dim=1).tolist()
-        flat_idx = keep_mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+            row_counts = keep_mask.sum(dim=1).tolist()
+            flat_idx = keep_mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+            nz_cols = flat_idx.remainder(n_patches) if n_patches > 0 else flat_idx
         packed_tokens = frames_tokens.reshape(-1, d_dim).index_select(0, flat_idx)
-        nz_cols = flat_idx.remainder(n_patches) if n_patches > 0 else flat_idx
     frame_meta: list[dict[str, Any]] = []
     ref_idx = 0
     cursor = 0

@@ -293,7 +293,7 @@ class SuffixAutomatonDrafter:
 
     def propose_with_period(
         self,
-        suffix: list[int],
+        suffix: list[int] | None,
         max_len: int = 8,
         min_match: int = 2,
         *,
@@ -303,8 +303,9 @@ class SuffixAutomatonDrafter:
 
         Returns:
             (proposed_tokens, matched_suffix_len, period)
-            where ``period = (n - 1) - best_endpos`` when ``best_match_len >= 2 * period``
-            (two consecutive verified periods in stream), else ``0``.
+            where ``period = (n - 1) - best_endpos`` when ``overlap_ok`` and
+            ``best_match_len >= max(4, period)`` (guards ``period == 1`` against
+            2-token false jumps), else ``0``.
         """
         if self.using_native:
             fns = self._native_fns
@@ -323,11 +324,17 @@ class SuffixAutomatonDrafter:
         n = len(tokens)
         mm = max(1, int(min_match))
         ml = int(max_len)
-        if ml <= 0 or n < mm + 1 or not suffix:
+        if not suffix:
+            if not is_live_tail:
+                return [], 0, 0
+            eff_suf = tokens[max(0, n - 32) :]
+        else:
+            eff_suf = suffix
+        if ml <= 0 or n < mm + 1 or not eff_suf:
             return [], 0, 0
 
-        suf_len = len(suffix)
-        tail_start = suf_len - 16 if suf_len > 16 else 0
+        suf_len = len(eff_suf)
+        tail_start = suf_len - 32 if suf_len > 32 else 0
         tail_len = suf_len - tail_start
         states = self.states
         best_match_len = 0
@@ -339,7 +346,7 @@ class SuffixAutomatonDrafter:
             base = n - tail_len
             tail_matches_live = True
             for i in range(tail_len):
-                if tokens[base + i] != suffix[tail_start + i]:
+                if tokens[base + i] != eff_suf[tail_start + i]:
                     tail_matches_live = False
                     break
 
@@ -375,7 +382,7 @@ class SuffixAutomatonDrafter:
                 st = 0
                 ok = True
                 for i in range(tail_start + start, suf_len):
-                    nxt = states[st].next_map.get(suffix[i])
+                    nxt = states[st].next_map.get(eff_suf[i])
                     if nxt is None:
                         ok = False
                         break
@@ -434,9 +441,9 @@ class SuffixAutomatonDrafter:
             ep_base = best_endpos - best_match_len + 1
             sf_base = suf_len - best_match_len
             overlap_ok = True
-            if not is_live_tail:
+            if not tail_matches_live:
                 for i in range(best_match_len):
-                    if tokens[n_base + i] != suffix[sf_base + i]:
+                    if tokens[n_base + i] != eff_suf[sf_base + i]:
                         overlap_ok = False
                         break
             if overlap_ok:
@@ -444,7 +451,7 @@ class SuffixAutomatonDrafter:
                     if tokens[ep_base + i] != tokens[n_base + i]:
                         overlap_ok = False
                         break
-        period_out = period if (overlap_ok and best_match_len >= 2 * period) else 0
+        period_out = period if (overlap_ok and best_match_len >= max(4, period)) else 0
         if overlap_ok and period < ml and len(cont) == period:
             while len(cont) < ml:
                 cont.append(cont[len(cont) - period])

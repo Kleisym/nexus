@@ -1151,6 +1151,62 @@ NEXUS_API int32_t nexus_zexp_compact_attend_page_bf16_f32_u64(
     float* io_o
 );
 
+/* ============================================================================
+ * v38.0 HELIOS C-ABI Extensions
+ * ============================================================================ */
+
+NEXUS_API void nexus_pool_set_idle_spin_us_v1(uint64_t spin_us);
+NEXUS_API void nexus_pool_park_v1(void);
+
+#define NEXUS_Q4_HEAD_MODE_ORTHO          1u
+#define NEXUS_Q4_HEAD_MODE_OUTLIER_GROUPS 2u
+
+NEXUS_API NexusQ4HeadIndex* nexus_q4_head_index_build_v2(
+    const void* w_q4_0,
+    uint32_t vocab_size,
+    uint32_t cols,
+    uint32_t low_rank_r,
+    uint32_t mode_flags
+);
+
+NEXUS_API int32_t nexus_head_q4_0_4x4_certified_topk(
+    const void* w_q4_0_4x4,
+    uint32_t vocab_size,
+    uint32_t cols,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+);
+
+NEXUS_API int32_t nexus_ggml_try_head_topk_q4_0_4x4(
+    const void* w_q4_0_4x4,
+    uint32_t vocab_size,
+    uint32_t cols,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+);
+
+NEXUS_API int32_t nexus_spec_verify_tree_greedy_f32(
+    const int32_t* parents,
+    const int32_t* token_ids,
+    uint32_t num_nodes,
+    const float* logits_f32,
+    uint32_t vocab,
+    int32_t* out_emitted,
+    uint32_t* out_emitted_len,
+    int32_t* out_accepted_nodes,
+    uint32_t* out_accepted_len
+);
+
+#define NEXUS_COMPACT_FLAG_ALLOW_TRUNCATE 8u
+
 #ifdef __cplusplus
 }
 #endif

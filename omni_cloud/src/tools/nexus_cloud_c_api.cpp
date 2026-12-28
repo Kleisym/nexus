@@ -42,6 +42,7 @@
 #include <cctype>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -66,7 +67,9 @@ static inline void nexus_cpu_pause() noexcept {}
 
 #include "cloud/nexus_cloud_fabric.hpp"
 #include "cloud/nexus_gpu_backend.hpp"
+#include "cloud/nexus_gpu_plugin_abi.h"
 #include "cloud/nexus_opencl_gpu.hpp"
+#include "cloud/nexus_worker_server.hpp"
 #include "kernels/ggml_quant.hpp"
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
 #include "kernels/nexus_quant_avx2.hpp"
@@ -255,6 +258,8 @@ private:
 using PfnNexusPoolNumThreadsV1 = uint32_t (*)();
 using PfnNexusPoolRangeFnV1 = void (*)(void* ctx, uint32_t begin, uint32_t end, uint32_t tid);
 using PfnNexusPoolParallelForV1 = void (*)(uint32_t total, uint32_t min_chunk, PfnNexusPoolRangeFnV1 fn, void* ctx);
+using PfnNexusPoolSetIdleSpinUsV1 = void (*)(uint32_t idle_spin_us);
+using PfnNexusPoolParkV1 = void (*)();
 
 class SharedCpuPool {
 public:
@@ -269,6 +274,7 @@ public:
         resolve_external_locked();
         if (ext_parallel_for_ && ext_num_threads_) {
             if (fallback_started_) fallback_.set_spin_limit(0u);
+            if (auto fn_sp = ext_set_idle_spin_us_.load(std::memory_order_acquire)) fn_sp(300u);
         } else if (!fallback_started_) {
             const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
             const uint32_t nt = std::max<uint32_t>(hw, std::min<uint32_t>(req_threads, 32u));
@@ -282,12 +288,23 @@ public:
     void detach() noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         if (active_handles_ > 0u) --active_handles_;
-        if (active_handles_ == 0u && fallback_started_) {
-            fallback_.set_spin_limit(0u);
+        if (active_handles_ == 0u) {
+            if (auto fn_sp = ext_set_idle_spin_us_.load(std::memory_order_acquire)) fn_sp(300u);
+            if (auto fn_park = ext_park_.load(std::memory_order_acquire)) fn_park();
+            if (fallback_started_) fallback_.set_spin_limit(0u);
         }
     }
 
     void set_spin_limit(uint32_t spins) noexcept {
+        if (auto fn_sp = ext_set_idle_spin_us_.load(std::memory_order_acquire)) {
+            if (spins == 0u) {
+                fn_sp(0u);
+                if (auto fn_park = ext_park_.load(std::memory_order_acquire)) fn_park();
+            } else {
+                fn_sp(300u);
+            }
+            return;
+        }
         if (!ext_parallel_for_ && fallback_started_) {
             fallback_.set_spin_limit(spins);
         }
@@ -341,32 +358,59 @@ public:
 
 private:
     void resolve_external_locked() noexcept {
-        if (ext_num_threads_ && ext_parallel_for_) return;
-        PfnNexusPoolNumThreadsV1 fn_nt = nullptr;
-        PfnNexusPoolParallelForV1 fn_pf = nullptr;
+        if (ext_num_threads_ && ext_parallel_for_ && ext_set_idle_spin_us_ && ext_park_) return;
+        PfnNexusPoolNumThreadsV1 fn_nt = ext_num_threads_.load(std::memory_order_relaxed);
+        PfnNexusPoolParallelForV1 fn_pf = ext_parallel_for_.load(std::memory_order_relaxed);
+        PfnNexusPoolSetIdleSpinUsV1 fn_sp = ext_set_idle_spin_us_.load(std::memory_order_relaxed);
+        PfnNexusPoolParkV1 fn_park = ext_park_.load(std::memory_order_relaxed);
 #ifdef _WIN32
         HMODULE mods[2] = {GetModuleHandleA("nexus_core.dll"), GetModuleHandleA(nullptr)};
         for (HMODULE m : mods) {
             if (!m) continue;
-            auto a = reinterpret_cast<PfnNexusPoolNumThreadsV1>(GetProcAddress(m, "nexus_pool_num_threads_v1"));
-            auto b = reinterpret_cast<PfnNexusPoolParallelForV1>(GetProcAddress(m, "nexus_pool_parallel_for_v1"));
-            if (a && b) { fn_nt = a; fn_pf = b; break; }
+            if (!fn_nt || !fn_pf) {
+                auto a = reinterpret_cast<PfnNexusPoolNumThreadsV1>(GetProcAddress(m, "nexus_pool_num_threads_v1"));
+                auto b = reinterpret_cast<PfnNexusPoolParallelForV1>(GetProcAddress(m, "nexus_pool_parallel_for_v1"));
+                if (a && b) { fn_nt = a; fn_pf = b; }
+            }
+            if (!fn_sp) {
+                fn_sp = reinterpret_cast<PfnNexusPoolSetIdleSpinUsV1>(GetProcAddress(m, "nexus_pool_set_idle_spin_us_v1"));
+            }
+            if (!fn_park) {
+                fn_park = reinterpret_cast<PfnNexusPoolParkV1>(GetProcAddress(m, "nexus_pool_park_v1"));
+            }
+            if (fn_nt && fn_pf && fn_sp && fn_park) break;
         }
 #else
         void* self = dlopen(nullptr, RTLD_NOW);
         if (self) {
-            auto a = reinterpret_cast<PfnNexusPoolNumThreadsV1>(dlsym(self, "nexus_pool_num_threads_v1"));
-            auto b = reinterpret_cast<PfnNexusPoolParallelForV1>(dlsym(self, "nexus_pool_parallel_for_v1"));
-            if (a && b) { fn_nt = a; fn_pf = b; }
+            if (!fn_nt || !fn_pf) {
+                auto a = reinterpret_cast<PfnNexusPoolNumThreadsV1>(dlsym(self, "nexus_pool_num_threads_v1"));
+                auto b = reinterpret_cast<PfnNexusPoolParallelForV1>(dlsym(self, "nexus_pool_parallel_for_v1"));
+                if (a && b) { fn_nt = a; fn_pf = b; }
+            }
+            if (!fn_sp) {
+                fn_sp = reinterpret_cast<PfnNexusPoolSetIdleSpinUsV1>(dlsym(self, "nexus_pool_set_idle_spin_us_v1"));
+            }
+            if (!fn_park) {
+                fn_park = reinterpret_cast<PfnNexusPoolParkV1>(dlsym(self, "nexus_pool_park_v1"));
+            }
             dlclose(self);
         }
 #ifdef RTLD_NOLOAD
-        if (!fn_nt || !fn_pf) {
+        if (!fn_nt || !fn_pf || !fn_sp || !fn_park) {
             void* core = dlopen("libnexus_core.so", RTLD_NOLOAD | RTLD_NOW);
             if (core) {
-                auto a = reinterpret_cast<PfnNexusPoolNumThreadsV1>(dlsym(core, "nexus_pool_num_threads_v1"));
-                auto b = reinterpret_cast<PfnNexusPoolParallelForV1>(dlsym(core, "nexus_pool_parallel_for_v1"));
-                if (a && b) { fn_nt = a; fn_pf = b; }
+                if (!fn_nt || !fn_pf) {
+                    auto a = reinterpret_cast<PfnNexusPoolNumThreadsV1>(dlsym(core, "nexus_pool_num_threads_v1"));
+                    auto b = reinterpret_cast<PfnNexusPoolParallelForV1>(dlsym(core, "nexus_pool_parallel_for_v1"));
+                    if (a && b) { fn_nt = a; fn_pf = b; }
+                }
+                if (!fn_sp) {
+                    fn_sp = reinterpret_cast<PfnNexusPoolSetIdleSpinUsV1>(dlsym(core, "nexus_pool_set_idle_spin_us_v1"));
+                }
+                if (!fn_park) {
+                    fn_park = reinterpret_cast<PfnNexusPoolParkV1>(dlsym(core, "nexus_pool_park_v1"));
+                }
                 dlclose(core);
             }
         }
@@ -376,6 +420,12 @@ private:
             ext_num_threads_ = fn_nt;
             ext_parallel_for_ = fn_pf;
         }
+        if (fn_sp) {
+            ext_set_idle_spin_us_.store(fn_sp, std::memory_order_release);
+        }
+        if (fn_park) {
+            ext_park_.store(fn_park, std::memory_order_release);
+        }
     }
 
     std::mutex mu_;
@@ -383,6 +433,8 @@ private:
     uint32_t active_handles_ = 0u;
     std::atomic<PfnNexusPoolNumThreadsV1> ext_num_threads_{nullptr};
     std::atomic<PfnNexusPoolParallelForV1> ext_parallel_for_{nullptr};
+    std::atomic<PfnNexusPoolSetIdleSpinUsV1> ext_set_idle_spin_us_{nullptr};
+    std::atomic<PfnNexusPoolParkV1> ext_park_{nullptr};
     OmniCpuPool fallback_;
 };
 
@@ -562,7 +614,7 @@ struct DiskNx12Tensor {
 };
 
 struct ParetoRoute {
-    uint8_t state = 0u;   // 0=warm CPU, 1=measure CPU, 2=warm GPU, 3=measure GPU, 4=warm split, 5=measure split, 6=locked
+    uint8_t state = 0u;   // 0=warm CPU, 1=measure CPU, 2=warm GPU, 3=measure GPU, 4/5=measure split, 6=locked
     uint8_t mode = 0u;    // 0=pure CPU (hw cores), 1=pure GPU, 2=balanced split
     uint8_t reprobes = 0u;
     uint8_t slow_streak = 0u;
@@ -571,8 +623,10 @@ struct ParetoRoute {
     uint16_t locked_calls = 0u;
     uint32_t r_gpu = 0u;
     double t_cpu = 0.0;
+    double cpu_max = 0.0;
     double t_gpu = 0.0;
     double t_split = 0.0;
+    double ema_ms = 0.0;
     double samples[3]{};
     uint32_t last_N = 0u;
     uint32_t last_K = 0u;
@@ -623,29 +677,272 @@ struct GpuBackendDeleter {
 
 using GpuBackendPtr = std::unique_ptr<nexus::cloud::IGpuBackend, GpuBackendDeleter>;
 
+class PluginGpuBackendV2Adapter final : public nexus::cloud::IGpuBackend {
+public:
+    PluginGpuBackendV2Adapter(NexusGpuPluginVTableV2 vt, void* ctx, PfnNexusGpuPluginDestroyV2 destroy_v2)
+        : vt_(vt), ctx_(ctx), destroy_v2_(destroy_v2) {}
+
+    ~PluginGpuBackendV2Adapter() override {
+        if (ctx_ && destroy_v2_) {
+            destroy_v2_(ctx_);
+            ctx_ = nullptr;
+        }
+    }
+
+    bool init(uint32_t device_index, uint64_t vram_budget_bytes, std::string* err_out) override {
+        char ebuf[512]{};
+        const int32_t ok = vt_.init ? vt_.init(ctx_, device_index, vram_budget_bytes, ebuf, sizeof(ebuf)) : 0;
+        if (!ok && err_out) *err_out = ebuf[0] ? ebuf : "Plugin ABI v2 init failed";
+        return ok != 0;
+    }
+    void shutdown() noexcept override { if (vt_.shutdown) vt_.shutdown(ctx_); }
+    bool is_ready() const noexcept override { return vt_.is_ready && vt_.is_ready(ctx_) != 0; }
+    nexus::cloud::OpenClDeviceSummary summary() const override {
+        nexus::cloud::OpenClDeviceSummary out{};
+        NexusGpuDeviceSummaryC c{};
+        if (vt_.summary && vt_.summary(ctx_, &c) != 0) {
+            out.available = (c.available != 0u);
+            out.device_index = c.device_index;
+            out.platform_name = std::string(c.platform_name, strnlen(c.platform_name, sizeof(c.platform_name)));
+            out.device_name = std::string(c.device_name, strnlen(c.device_name, sizeof(c.device_name)));
+            out.compute_units = c.compute_units;
+            out.max_clock_mhz = c.max_clock_mhz;
+            out.vram_total_bytes = c.vram_total_bytes;
+            out.max_alloc_bytes = c.max_alloc_bytes;
+            out.vram_budget_bytes = c.vram_budget_bytes;
+            out.vram_used_bytes = c.vram_used_bytes;
+            out.tensors_resident = c.tensors_resident;
+            out.gemm_calls = c.gemm_calls;
+            out.max_private_mem_spill = c.max_private_mem_spill;
+            out.total_gpu_ms = c.total_gpu_ms;
+            out.measured_bw_gbps = c.measured_bw_gbps;
+        }
+        return out;
+    }
+    uint64_t capabilities() const noexcept override { return vt_.capabilities ? vt_.capabilities(ctx_) : 0ull; }
+    void flush() noexcept override { if (vt_.flush) vt_.flush(ctx_); }
+    void finish() noexcept override { if (vt_.finish) vt_.finish(ctx_); }
+
+    bool put_tensor_bf16(uint64_t tid, const uint16_t* src, uint32_t rows, uint32_t cols, std::string* err_out) override {
+        char ebuf[512]{};
+        const int32_t ok = vt_.put_tensor_bf16 ? vt_.put_tensor_bf16(ctx_, tid, src, rows, cols, ebuf, sizeof(ebuf)) : 0;
+        if (!ok && err_out && ebuf[0]) *err_out = ebuf;
+        return ok != 0;
+    }
+    bool put_tensor_nx12(uint64_t tid, const uint8_t* blob, size_t bytes, std::string* err_out) override {
+        char ebuf[512]{};
+        const int32_t ok = vt_.put_tensor_nx12 ? vt_.put_tensor_nx12(ctx_, tid, blob, bytes, ebuf, sizeof(ebuf)) : 0;
+        if (!ok && err_out && ebuf[0]) *err_out = ebuf;
+        return ok != 0;
+    }
+    bool has_tensor(uint64_t tid) const noexcept override { return vt_.has_tensor && vt_.has_tensor(ctx_, tid) != 0; }
+    void remove_tensor(uint64_t tid) noexcept override { if (vt_.remove_tensor) vt_.remove_tensor(ctx_, tid); }
+    bool set_tensor_bias(uint64_t tid, const float* bias, uint32_t rows, std::string* err_out) override {
+        char ebuf[512]{};
+        const int32_t ok = vt_.set_tensor_bias ? vt_.set_tensor_bias(ctx_, tid, bias, rows, ebuf, sizeof(ebuf)) : 0;
+        if (!ok && err_out && ebuf[0]) *err_out = ebuf;
+        return ok != 0;
+    }
+    bool linear_host(uint64_t tid, const float* x, float* y, uint32_t M, uint32_t N, uint32_t K, const float* bias, std::string* err_out) override {
+        char ebuf[512]{};
+        const int32_t ok = vt_.linear_host ? vt_.linear_host(ctx_, tid, x, y, M, N, K, bias, ebuf, sizeof(ebuf)) : 0;
+        if (!ok && err_out && ebuf[0]) *err_out = ebuf;
+        return ok != 0;
+    }
+    bool linear_host_begin(uint64_t tid, const float* x, uint32_t M, uint32_t N, uint32_t K, std::string* err_out) override {
+        char ebuf[512]{};
+        const int32_t ok = vt_.linear_host_begin ? vt_.linear_host_begin(ctx_, tid, x, M, N, K, ebuf, sizeof(ebuf)) : 0;
+        if (!ok && err_out && ebuf[0]) *err_out = ebuf;
+        return ok != 0;
+    }
+    bool linear_host_end(float* y, uint32_t M, uint32_t N, std::string* err_out) override {
+        char ebuf[512]{};
+        const int32_t ok = vt_.linear_host_end ? vt_.linear_host_end(ctx_, y, M, N, ebuf, sizeof(ebuf)) : 0;
+        if (!ok && err_out && ebuf[0]) *err_out = ebuf;
+        return ok != 0;
+    }
+    bool linear_host_end_strided(float* y, uint32_t M, uint32_t N, uint32_t y_stride_cols, uint32_t y_col_off, std::string* err_out) override {
+        if (vt_.linear_host_end_strided) {
+            char ebuf[512]{};
+            const int32_t ok = vt_.linear_host_end_strided(ctx_, y, M, N, y_stride_cols, y_col_off, ebuf, sizeof(ebuf));
+            if (!ok && err_out && ebuf[0]) *err_out = ebuf;
+            return ok != 0;
+        }
+        return nexus::cloud::IGpuBackend::linear_host_end_strided(y, M, N, y_stride_cols, y_col_off, err_out);
+    }
+    bool linear_host_bf16io(uint64_t tid, const uint16_t* x, uint16_t* y, uint32_t M, uint32_t N, uint32_t K, std::string* err_out) override {
+        char ebuf[512]{};
+        const int32_t ok = vt_.linear_host_bf16io ? vt_.linear_host_bf16io(ctx_, tid, x, y, M, N, K, ebuf, sizeof(ebuf)) : 0;
+        if (!ok && err_out && ebuf[0]) *err_out = ebuf;
+        return ok != 0;
+    }
+    uint64_t create_f32_buffer(size_t n, const float* init_data, std::string* err_out) override {
+        char ebuf[512]{};
+        const uint64_t id = vt_.create_f32_buffer ? vt_.create_f32_buffer(ctx_, n, init_data, ebuf, sizeof(ebuf)) : 0ull;
+        if (!id && err_out && ebuf[0]) *err_out = ebuf;
+        return id;
+    }
+    bool write_f32_buffer(uint64_t id, size_t off, const float* src, size_t cnt) noexcept override {
+        return vt_.write_f32_buffer && vt_.write_f32_buffer(ctx_, id, off, src, cnt) != 0;
+    }
+    bool read_f32_buffer(uint64_t id, size_t off, float* dst, size_t cnt) noexcept override {
+        return vt_.read_f32_buffer && vt_.read_f32_buffer(ctx_, id, off, dst, cnt) != 0;
+    }
+    void destroy_buffer(uint64_t id) noexcept override { if (vt_.destroy_buffer) vt_.destroy_buffer(ctx_, id); }
+    uint64_t create_bf16_buffer(size_t n, const uint16_t* init_data, std::string* err_out) override {
+        char ebuf[512]{};
+        const uint64_t id = vt_.create_bf16_buffer ? vt_.create_bf16_buffer(ctx_, n, init_data, ebuf, sizeof(ebuf)) : 0ull;
+        if (!id && err_out && ebuf[0]) *err_out = ebuf;
+        return id;
+    }
+    bool write_bf16_buffer(uint64_t id, size_t off, const uint16_t* src, size_t cnt) noexcept override {
+        return vt_.write_bf16_buffer && vt_.write_bf16_buffer(ctx_, id, off, src, cnt) != 0;
+    }
+    bool read_bf16_buffer(uint64_t id, size_t off, uint16_t* dst, size_t cnt) noexcept override {
+        return vt_.read_bf16_buffer && vt_.read_bf16_buffer(ctx_, id, off, dst, cnt) != 0;
+    }
+    void destroy_bf16_buffer(uint64_t id) noexcept override { if (vt_.destroy_bf16_buffer) vt_.destroy_bf16_buffer(ctx_, id); }
+
+    bool put_tensor_quant(uint64_t tid, int32_t qtype, const uint8_t* data, uint64_t bytes, uint32_t rows, uint32_t cols, std::string* err_out) override {
+        char ebuf[512]{};
+        const int32_t ok = vt_.put_tensor_quant ? vt_.put_tensor_quant(ctx_, tid, qtype, data, bytes, rows, cols, ebuf, sizeof(ebuf)) : 0;
+        if (!ok && err_out && ebuf[0]) *err_out = ebuf;
+        return ok != 0;
+    }
+    bool linear_quant_host(uint64_t tid, const float* x, float* y, uint32_t M, uint32_t N, uint32_t K, std::string* err_out) override {
+        char ebuf[512]{};
+        const int32_t ok = vt_.linear_quant_host ? vt_.linear_quant_host(ctx_, tid, x, y, M, N, K, ebuf, sizeof(ebuf)) : 0;
+        if (!ok && err_out && ebuf[0]) *err_out = ebuf;
+        return ok != 0;
+    }
+    bool linear_quant_host_begin(uint64_t tid, const float* x, uint32_t M, uint32_t N, uint32_t K, std::string* err_out) override {
+        char ebuf[512]{};
+        const int32_t ok = vt_.linear_quant_host_begin ? vt_.linear_quant_host_begin(ctx_, tid, x, M, N, K, ebuf, sizeof(ebuf)) : 0;
+        if (!ok && err_out && ebuf[0]) *err_out = ebuf;
+        return ok != 0;
+    }
+    bool linear_quant_host_end(float* y, uint32_t M, uint32_t N, std::string* err_out) override {
+        char ebuf[512]{};
+        const int32_t ok = vt_.linear_quant_host_end ? vt_.linear_quant_host_end(ctx_, y, M, N, ebuf, sizeof(ebuf)) : 0;
+        if (!ok && err_out && ebuf[0]) *err_out = ebuf;
+        return ok != 0;
+    }
+    bool linear_quant_host_end_strided(float* y, uint32_t M, uint32_t N, uint32_t y_stride_cols, uint32_t y_col_off, std::string* err_out) override {
+        if (vt_.linear_quant_host_end_strided) {
+            char ebuf[512]{};
+            const int32_t ok = vt_.linear_quant_host_end_strided(ctx_, y, M, N, y_stride_cols, y_col_off, ebuf, sizeof(ebuf));
+            if (!ok && err_out && ebuf[0]) *err_out = ebuf;
+            return ok != 0;
+        }
+        return nexus::cloud::IGpuBackend::linear_quant_host_end_strided(y, M, N, y_stride_cols, y_col_off, err_out);
+    }
+    bool linear_quant_dev(uint64_t tid, uint64_t dx, uint64_t dy, uint32_t M, uint32_t N, uint32_t K, uint64_t dbias, bool add_to_y, std::string* err_out) override {
+        char ebuf[512]{};
+        const int32_t ok = vt_.linear_quant_dev ? vt_.linear_quant_dev(ctx_, tid, dx, dy, M, N, K, dbias, add_to_y ? 1 : 0, ebuf, sizeof(ebuf)) : 0;
+        if (!ok && err_out && ebuf[0]) *err_out = ebuf;
+        return ok != 0;
+    }
+    bool has_quant_tensor(uint64_t tid) const noexcept override { return vt_.has_quant_tensor && vt_.has_quant_tensor(ctx_, tid) != 0; }
+    void remove_quant_tensor(uint64_t tid) noexcept override { if (vt_.remove_quant_tensor) vt_.remove_quant_tensor(ctx_, tid); }
+
+    int32_t ffn_chain_bf16_x12_f32_u64(const uint64_t* g, const uint64_t* u, const uint64_t* d, const uint64_t* dnw,
+                                       const float* const* nw, uint32_t L, uint32_t M, uint32_t H, uint32_t F,
+                                       float eps, const float* x, float* y, std::string* err_out) override {
+        if (!has_ext_chain_f32_) return -1;
+        char ebuf[512]{};
+        const int32_t rc = vt_.ffn_chain_bf16_x12_f32_u64(ctx_, g, u, d, dnw, nw, L, M, H, F, eps, x, y, ebuf, sizeof(ebuf));
+        if (rc < 0 && err_out && ebuf[0]) *err_out = ebuf;
+        return rc;
+    }
+    int32_t ffn_chain_bf16_x12_bf16io(const uint64_t* g, const uint64_t* u, const uint64_t* d, const uint64_t* dnw,
+                                      const float* const* nw, uint32_t L, uint32_t M, uint32_t H, uint32_t F,
+                                      float eps, const float* x, float* y, std::string* err_out) override {
+        if (!has_ext_chain_bf16_) return -1;
+        char ebuf[512]{};
+        const int32_t rc = vt_.ffn_chain_bf16_x12_bf16io(ctx_, g, u, d, dnw, nw, L, M, H, F, eps, x, y, ebuf, sizeof(ebuf));
+        if (rc < 0 && err_out && ebuf[0]) *err_out = ebuf;
+        return rc;
+    }
+    int32_t ffn_chain_quant_bf16io(const uint64_t* g, const uint64_t* u, const uint64_t* d, const uint64_t* dnw,
+                                   const float* const* nw, uint32_t L, uint32_t M, uint32_t H, uint32_t F,
+                                   float eps, const float* x, float* y, std::string* err_out) override {
+        if (!has_ext_chain_quant_) return -1;
+        char ebuf[512]{};
+        const int32_t rc = vt_.ffn_chain_quant_bf16io(ctx_, g, u, d, dnw, nw, L, M, H, F, eps, x, y, ebuf, sizeof(ebuf));
+        if (rc < 0 && err_out && ebuf[0]) *err_out = ebuf;
+        return rc;
+    }
+
+    void mark_optional_chains() noexcept {
+        const size_t sz = vt_.struct_size;
+        has_ext_chain_f32_ = (sz >= offsetof(NexusGpuPluginVTableV2, ffn_chain_bf16_x12_f32_u64) + sizeof(void*)) && vt_.ffn_chain_bf16_x12_f32_u64;
+        has_ext_chain_bf16_ = (sz >= offsetof(NexusGpuPluginVTableV2, ffn_chain_bf16_x12_bf16io) + sizeof(void*)) && vt_.ffn_chain_bf16_x12_bf16io;
+        has_ext_chain_quant_ = (sz >= offsetof(NexusGpuPluginVTableV2, ffn_chain_quant_bf16io) + sizeof(void*)) && vt_.ffn_chain_quant_bf16io;
+    }
+
+private:
+    NexusGpuPluginVTableV2 vt_{};
+    void* ctx_ = nullptr;
+    PfnNexusGpuPluginDestroyV2 destroy_v2_ = nullptr;
+    bool has_ext_chain_f32_ = false;
+    bool has_ext_chain_bf16_ = false;
+    bool has_ext_chain_quant_ = false;
+};
+
+static std::string get_self_dll_dir() {
+#ifdef _WIN32
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(&get_self_dll_dir), &self) || !self) {
+        return {};
+    }
+    char path[MAX_PATH]{};
+    const DWORD n = GetModuleFileNameA(self, path, MAX_PATH);
+    if (n == 0u || n >= MAX_PATH) return {};
+    std::string s(path, n);
+    const size_t slash = s.find_last_of("\\/");
+    return (slash == std::string::npos) ? std::string() : s.substr(0u, slash);
+#else
+    Dl_info info{};
+    if (!dladdr(reinterpret_cast<const void*>(&get_self_dll_dir), &info) || !info.dli_fname) return {};
+    std::string s(info.dli_fname);
+    const size_t slash = s.find_last_of('/');
+    return (slash == std::string::npos) ? std::string() : s.substr(0u, slash);
+#endif
+}
+
 static GpuBackendPtr try_create_gpu_backend(const std::string& spec, std::string& err_out) {
     if (spec.empty() || spec == "auto" || spec == "opencl") {
         return GpuBackendPtr(new nexus::cloud::NexusOpenClGpu(), GpuBackendDeleter{nullptr});
     }
-    if (spec != "cuda" && spec != "vulkan") {
+    if (spec != "cuda" && spec != "vulkan" && spec != "mock") {
         err_out = "Unsupported GPU backend: " + spec;
         return GpuBackendPtr(nullptr, GpuBackendDeleter{nullptr});
     }
 #ifdef _WIN32
-    const char* lib_name = (spec == "cuda") ? "nexus_gpu_cuda.dll" : "nexus_gpu_vulkan.dll";
+    const char* lib_name = (spec == "cuda") ? "nexus_gpu_cuda.dll"
+                         : (spec == "vulkan") ? "nexus_gpu_vulkan.dll"
+                                              : "nexus_gpu_mock.dll";
     using PluginLib = HMODULE;
 #else
 #ifdef __APPLE__
-    const char* lib_name = (spec == "cuda") ? "libnexus_gpu_cuda.dylib" : "libnexus_gpu_vulkan.dylib";
+    const char* lib_name = (spec == "cuda") ? "libnexus_gpu_cuda.dylib"
+                         : (spec == "vulkan") ? "libnexus_gpu_vulkan.dylib"
+                                              : "libnexus_gpu_mock.dylib";
 #else
-    const char* lib_name = (spec == "cuda") ? "libnexus_gpu_cuda.so" : "libnexus_gpu_vulkan.so";
+    const char* lib_name = (spec == "cuda") ? "libnexus_gpu_cuda.so"
+                         : (spec == "vulkan") ? "libnexus_gpu_vulkan.so"
+                                              : "libnexus_gpu_mock.so";
 #endif
     using PluginLib = void*;
 #endif
     struct PluginEntry {
         PluginLib lib = nullptr;
-        nexus::cloud::PfnNexusGpuPluginCreate create_fn = nullptr;
-        nexus::cloud::PfnNexusGpuPluginDestroy destroy_fn = nullptr;
+        PfnNexusGpuPluginQueryV2 query_v2 = nullptr;
+        PfnNexusGpuPluginDestroyV2 destroy_v2 = nullptr;
+        nexus::cloud::PfnNexusGpuPluginCreate create_v1 = nullptr;
+        nexus::cloud::PfnNexusGpuPluginDestroy destroy_v1 = nullptr;
     };
     static std::mutex s_plug_mu;
     static std::unordered_map<std::string, PluginEntry> s_plugins;
@@ -656,58 +953,98 @@ static GpuBackendPtr try_create_gpu_backend(const std::string& spec, std::string
         if (it != s_plugins.end()) {
             entry = it->second;
         } else {
+            const std::string self_dir = get_self_dll_dir();
+            std::vector<std::string> candidates;
+            if (!self_dir.empty()) {
 #ifdef _WIN32
-            PluginLib lib = LoadLibraryA(lib_name);
+                candidates.push_back(self_dir + "\\" + lib_name);
+#else
+                candidates.push_back(self_dir + "/" + lib_name);
+#endif
+            }
+            candidates.push_back(lib_name);
+#ifdef _WIN32
+            PluginLib lib = nullptr;
+            for (const auto& cand : candidates) {
+                lib = LoadLibraryA(cand.c_str());
+                if (lib) break;
+            }
             if (!lib) {
                 err_out = std::string("Requested GPU backend plugin not found: ") + lib_name;
                 return GpuBackendPtr(nullptr, GpuBackendDeleter{nullptr});
             }
-            auto cfn = reinterpret_cast<nexus::cloud::PfnNexusGpuPluginCreate>(GetProcAddress(lib, "nexus_gpu_plugin_create"));
-            auto dfn = reinterpret_cast<nexus::cloud::PfnNexusGpuPluginDestroy>(GetProcAddress(lib, "nexus_gpu_plugin_destroy"));
-            if (!cfn || !dfn) {
+            auto qv2 = reinterpret_cast<PfnNexusGpuPluginQueryV2>(GetProcAddress(lib, "nexus_gpu_plugin_query_v2"));
+            auto dv2 = reinterpret_cast<PfnNexusGpuPluginDestroyV2>(GetProcAddress(lib, "nexus_gpu_plugin_destroy_v2"));
+            auto cv1 = reinterpret_cast<nexus::cloud::PfnNexusGpuPluginCreate>(GetProcAddress(lib, "nexus_gpu_plugin_create"));
+            auto dv1 = reinterpret_cast<nexus::cloud::PfnNexusGpuPluginDestroy>(GetProcAddress(lib, "nexus_gpu_plugin_destroy"));
+            if (!(qv2 && dv2) && !(cv1 && dv1)) {
                 FreeLibrary(lib);
-                err_out = std::string("GPU backend plugin missing ABI v1 symbols: ") + lib_name;
+                err_out = std::string("GPU backend plugin missing ABI v2/v1 symbols: ") + lib_name;
                 return GpuBackendPtr(nullptr, GpuBackendDeleter{nullptr});
             }
             HMODULE pinned = nullptr;
+            void* pin_sym = qv2 ? reinterpret_cast<void*>(qv2) : reinterpret_cast<void*>(cv1);
             (void)GetModuleHandleExA(
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                reinterpret_cast<LPCSTR>(cfn), &pinned);
+                reinterpret_cast<LPCSTR>(pin_sym), &pinned);
 #else
             const int dl_flags = RTLD_LAZY | RTLD_LOCAL
 #ifdef RTLD_NODELETE
                 | RTLD_NODELETE
 #endif
                 ;
-            PluginLib lib = dlopen(lib_name, dl_flags);
+            PluginLib lib = nullptr;
+            for (const auto& cand : candidates) {
+                lib = dlopen(cand.c_str(), dl_flags);
+                if (lib) break;
+            }
             if (!lib) {
                 err_out = std::string("Requested GPU backend plugin not found: ") + lib_name;
                 return GpuBackendPtr(nullptr, GpuBackendDeleter{nullptr});
             }
-            auto cfn = reinterpret_cast<nexus::cloud::PfnNexusGpuPluginCreate>(dlsym(lib, "nexus_gpu_plugin_create"));
-            auto dfn = reinterpret_cast<nexus::cloud::PfnNexusGpuPluginDestroy>(dlsym(lib, "nexus_gpu_plugin_destroy"));
-            if (!cfn || !dfn) {
+            auto qv2 = reinterpret_cast<PfnNexusGpuPluginQueryV2>(dlsym(lib, "nexus_gpu_plugin_query_v2"));
+            auto dv2 = reinterpret_cast<PfnNexusGpuPluginDestroyV2>(dlsym(lib, "nexus_gpu_plugin_destroy_v2"));
+            auto cv1 = reinterpret_cast<nexus::cloud::PfnNexusGpuPluginCreate>(dlsym(lib, "nexus_gpu_plugin_create"));
+            auto dv1 = reinterpret_cast<nexus::cloud::PfnNexusGpuPluginDestroy>(dlsym(lib, "nexus_gpu_plugin_destroy"));
+            if (!(qv2 && dv2) && !(cv1 && dv1)) {
                 dlclose(lib);
-                err_out = std::string("GPU backend plugin missing ABI v1 symbols: ") + lib_name;
+                err_out = std::string("GPU backend plugin missing ABI v2/v1 symbols: ") + lib_name;
                 return GpuBackendPtr(nullptr, GpuBackendDeleter{nullptr});
             }
 #endif
-            entry = PluginEntry{lib, cfn, dfn};
+            entry = PluginEntry{lib, qv2, dv2, cv1, dv1};
             s_plugins.emplace(spec, entry);
         }
     }
-    nexus::cloud::IGpuBackend* inst = entry.create_fn(nexus::cloud::kNexusGpuPluginAbiVersion);
+    if (entry.query_v2 && entry.destroy_v2) {
+        NexusGpuPluginVTableV2 vt{};
+        void* ctx = nullptr;
+        const int32_t ok = entry.query_v2(NEXUS_GPU_PLUGIN_ABI_VERSION_V2, &vt, &ctx);
+        const size_t min_sz = offsetof(NexusGpuPluginVTableV2, remove_quant_tensor) + sizeof(void*);
+        if (ok != 0 && ctx && vt.abi_version == NEXUS_GPU_PLUGIN_ABI_VERSION_V2 && vt.struct_size >= min_sz) {
+            auto* adp = new PluginGpuBackendV2Adapter(vt, ctx, entry.destroy_v2);
+            adp->mark_optional_chains();
+            return GpuBackendPtr(adp, GpuBackendDeleter{nullptr});
+        }
+        if (ctx) entry.destroy_v2(ctx);
+        if (!entry.create_v1 || !entry.destroy_v1) {
+            err_out = std::string("GPU backend plugin rejected ABI v2: ") + lib_name;
+            return GpuBackendPtr(nullptr, GpuBackendDeleter{nullptr});
+        }
+    }
+    nexus::cloud::IGpuBackend* inst = entry.create_v1(nexus::cloud::kNexusGpuPluginAbiVersion);
     if (!inst) {
         err_out = std::string("GPU backend plugin rejected ABI v1 or failed create: ") + lib_name;
         return GpuBackendPtr(nullptr, GpuBackendDeleter{nullptr});
     }
-    return GpuBackendPtr(inst, GpuBackendDeleter{entry.destroy_fn});
+    return GpuBackendPtr(inst, GpuBackendDeleter{entry.destroy_v1});
 }
 
 struct GpuTier {
     uint32_t dev_idx = 0u;
     uint64_t vram_budget = 0ull;
     uint32_t split_pct = 100u;
+    double measured_bw_gbps = 0.0;
     std::string backend_kind = "opencl";
     GpuBackendPtr inst;
 };
@@ -919,7 +1256,7 @@ void run_cpu_quant_gemm_strided(OmniCpuPoolView& pool,
     const uint32_t blk_bytes = (qtype == 2) ? 18u : 34u;
     const uint64_t mat_bytes = static_cast<uint64_t>(row_count) * static_cast<uint64_t>(K / 32u) * blk_bytes;
     uint32_t cap_t = (max_threads > 0u) ? std::min<uint32_t>(pool.num_threads(), max_threads) : pool.num_threads();
-    const uint64_t cap4_bytes = (qtype == 2) ? 524288ull : 4194304ull;
+    const uint64_t cap4_bytes = (qtype == 2) ? 2621440ull : 4194304ull;
     if (mat_bytes <= 524288ull) {
         cap_t = 1u;
     } else if (mat_bytes <= cap4_bytes) {
@@ -1106,6 +1443,12 @@ struct NexusCloudHandle {
         }
     }
 
+    void park_cpu_spin_now() noexcept {
+        if (cpu_enabled && !cpu_spin_parked.exchange(true, std::memory_order_relaxed)) {
+            cpu_pool.set_spin_limit(0u);
+        }
+    }
+
     // Tier-2: Aligned Unbuffered Overlapped SSD Vault Streaming + Predictive OMNI-PREFETCH
     bool disk_enabled = false;
     bool disk_unbuffered = false;
@@ -1149,7 +1492,6 @@ struct NexusCloudHandle {
     std::thread fab_thread;
 
     // Reusable host scratch vectors for M > 1 OMNI-SPLIT (eliminates per-call malloc/free!)
-    std::vector<float> split_y_gpu_tmp;
     std::vector<float> split_y_fab_tmp;
     std::vector<uint16_t> split_y_gpu_bf16_tmp;
 
@@ -1400,8 +1742,9 @@ int32_t run_pareto_route(NexusCloudHandle* h,
                          uint32_t M,
                          uint32_t rows,
                          uint32_t cols,
-                         uint64_t tensor_bytes,
+                         uint64_t /*tensor_bytes*/,
                          int32_t flags_key,
+                         bool is_quant,
                          RunCpuFn&& run_cpu_full,
                          RunGpuFn&& run_gpu_full,
                          RunSplitFn&& run_split) {
@@ -1416,7 +1759,8 @@ int32_t run_pareto_route(NexusCloudHandle* h,
         return run_cpu_full();
     };
     auto exec_gpu = [&]() -> int32_t {
-        if (rt.state == 6u) h->note_pure_gpu_call();
+        if (rt.state == 2u || rt.state == 3u) h->park_cpu_spin_now();
+        else if (rt.state == 6u) h->note_pure_gpu_call();
         else h->note_cpu_or_split_active();
         return run_gpu_full();
     };
@@ -1431,15 +1775,16 @@ int32_t run_pareto_route(NexusCloudHandle* h,
         if (a > b) std::swap(a, b);
         return b;
     };
+    auto max3 = [](const double s[3]) noexcept -> double {
+        return std::max(s[0], std::max(s[1], s[2]));
+    };
 
-    // Fast min-of-2 probe with 3 warmup CPU calls for M<=8 (2 for M>8) + bidirectional reprobe:
-    //   0: warm CPU (3x for M<=8, 2x for M>8), 1: timed CPU (2x -> min), 2: warm GPU (1x),
-    //   3: timed GPU (2x -> min), 5: timed split (2x -> min), 6: locked.
+    // Jitter-immune <=10-call Pareto router with zero-reset online EMA guard:
+    //   0: 1 warm CPU, 1: 3 timed CPU (median3 + max3), 2: 2 warm GPU (Polaris DPM/L2),
+    //   3: 2 timed GPU (min2), 5: 2 timed split (max2), 6: locked (O(1) EMA flip, NEVER resets state=0).
     if (rt.state == 0u) {
         const int32_t rc = exec_cpu();
         if (!rc) return 0;
-        const uint8_t warm_n = (M <= 8u) ? 3u : 2u;
-        if (++rt.sample_idx < warm_n) return rc;
         rt.sample_idx = 0u;
         rt.state = 1u;
         return rc;
@@ -1449,14 +1794,15 @@ int32_t run_pareto_route(NexusCloudHandle* h,
         const int32_t rc = exec_cpu();
         if (!rc) return 0;
         rt.samples[rt.sample_idx++] = qpc_now_ms() - t0;
-        if (rt.sample_idx < 2u) return rc;
-        rt.t_cpu = std::min(rt.samples[0], rt.samples[1]);
+        if (rt.sample_idx < 3u) return rc;
+        rt.t_cpu = median3(rt.samples);
+        rt.cpu_max = max3(rt.samples);
         rt.sample_idx = 0u;
-        const bool tiny_cpu_pref = (M <= 8u && tensor_bytes <= 8ull * 1024ull * 1024ull);
-        if (tiny_cpu_pref || rt.t_cpu < 0.25) {
+        if (rt.t_cpu < 0.12 && rt.cpu_max < 0.18) {
             rt.mode = 0u;
             rt.state = 6u;
-            rt.reprobes = 1u;
+            rt.reprobes = 0u;
+            rt.ema_ms = rt.t_cpu;
         } else {
             rt.state = 2u;
         }
@@ -1465,6 +1811,7 @@ int32_t run_pareto_route(NexusCloudHandle* h,
     if (rt.state == 2u) {
         const int32_t rc = exec_gpu();
         if (!rc) return 0;
+        if (++rt.sample_idx < 2u) return rc;
         rt.sample_idx = 0u;
         rt.state = 3u;
         return rc;
@@ -1477,22 +1824,24 @@ int32_t run_pareto_route(NexusCloudHandle* h,
         if (rt.sample_idx < 2u) return rc;
         rt.t_gpu = std::min(rt.samples[0], rt.samples[1]);
         rt.sample_idx = 0u;
-        const double c_ovh = 0.28 + 0.00015 * static_cast<double>(M) * (static_cast<double>(rows) * 4.0 / 1024.0);
-        const double best_single = std::min(rt.t_cpu, rt.t_gpu);
+        const double cpu_jitter = (rt.cpu_max > 1.35 * rt.t_cpu) ? 1.15 : 1.0;
+        const double eff_cpu = rt.t_cpu * cpu_jitter;
+        const double c_ovh = is_quant
+            ? (((M == 1u) ? 0.08 : 0.18) + 0.00018 * static_cast<double>(M) * (static_cast<double>(rows) * 4.0 / 1024.0))
+            : (0.06 + 0.00012 * static_cast<double>(M) * (static_cast<double>(rows) * 4.0 / 1024.0));
+        const double best_single = std::min(eff_cpu, rt.t_gpu);
         const double t_split_lb =
-            (rt.t_cpu * rt.t_gpu) / std::max(1e-6, rt.t_cpu + rt.t_gpu) + c_ovh;
-        if (rt.t_gpu < 0.65 * rt.t_cpu) {
-            rt.mode = 1u;
+            (eff_cpu * rt.t_gpu) / std::max(1e-6, eff_cpu + rt.t_gpu) + c_ovh;
+        if (rt.t_gpu < 0.55 * eff_cpu || eff_cpu < 0.55 * rt.t_gpu ||
+            best_single <= 0.32 || rows < 64u || cpu_jitter > 1.0 ||
+            t_split_lb >= 0.92 * best_single) {
+            rt.mode = (eff_cpu <= rt.t_gpu) ? 0u : 1u;
             rt.state = 6u;
-        } else if (rt.t_cpu < 0.65 * rt.t_gpu) {
-            rt.mode = 0u;
-            rt.state = 6u;
-        } else if (best_single <= 0.30 || rows < 16u || t_split_lb >= 0.90 * best_single) {
-            rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
-            rt.state = 6u;
+            rt.ema_ms = (rt.mode == 0u) ? rt.t_cpu : rt.t_gpu;
+            if (rt.mode == 1u) h->park_cpu_spin_now();
         } else {
-            const double denom = std::max(1e-6, rt.t_cpu + rt.t_gpu - c_ovh);
-            const double f_star = std::max(0.15, std::min(0.85, (rt.t_cpu - c_ovh) / denom));
+            const double denom = std::max(1e-6, eff_cpu + rt.t_gpu - c_ovh);
+            const double f_star = std::max(0.25, std::min(0.85, (eff_cpu - c_ovh) / denom));
             uint32_t rg = static_cast<uint32_t>(static_cast<double>(rows) * f_star) & ~7u;
             if (rg < 8u) rg = 8u;
             if (rg > rows - 8u) rg = (rows - 8u) & ~7u;
@@ -1507,88 +1856,86 @@ int32_t run_pareto_route(NexusCloudHandle* h,
         if (!rc) return 0;
         rt.samples[rt.sample_idx++] = qpc_now_ms() - t0;
         if (rt.sample_idx < 2u) return rc;
-        rt.t_split = std::min(rt.samples[0], rt.samples[1]);
+        rt.t_split = std::max(rt.samples[0], rt.samples[1]);
         rt.sample_idx = 0u;
-        const double best_single = std::min(rt.t_cpu, rt.t_gpu);
-        rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
-        if (rt.t_split * 1.08 < best_single) rt.mode = 2u;
+        const double cpu_jitter = (rt.cpu_max > 1.35 * rt.t_cpu) ? 1.15 : 1.0;
+        const double eff_cpu = rt.t_cpu * cpu_jitter;
+        const double best_single = std::min(eff_cpu, rt.t_gpu);
+        rt.mode = (eff_cpu <= rt.t_gpu) ? 0u : 1u;
+        if (rt.t_split * 1.06 < best_single) rt.mode = 2u;
         rt.state = 6u;
+        rt.ema_ms = (rt.mode == 2u) ? rt.t_split : ((rt.mode == 0u) ? rt.t_cpu : rt.t_gpu);
+        rt.slow_streak = 0u;
+        if (rt.mode == 1u) h->park_cpu_spin_now();
         return rc;
     }
-    if (rt.locked_calls < 64u && rt.reprobes < 2u) {
-        // Bidirectional reprobe at locked_calls == 2 (inside warmup) and 24; skip useless non-competitive reprobes!
-        const bool do_reprobe = (rt.locked_calls == 2u && rt.reprobes == 0u) ||
-                                (rt.locked_calls == 24u && rt.reprobes == 1u);
-        if (do_reprobe) {
-            if (rt.mode == 0u) {
-                if (rt.t_gpu > 0.0 && rt.t_gpu > 1.8 * rt.t_cpu) {
-                    rt.reprobes++;
-                    rt.locked_calls++;
-                    return exec_cpu();
-                }
-                const double t0 = qpc_now_ms();
-                const int32_t rc = exec_gpu();
-                if (!rc) return 0;
-                const double dt_g = qpc_now_ms() - t0;
-                rt.locked_calls++;
-                rt.t_gpu = (rt.t_gpu > 0.0) ? std::min(rt.t_gpu, dt_g) : dt_g;
-                if (dt_g < 0.85 * rt.t_cpu) {
-                    rt.mode = 1u;
-                    rt.slow_streak = 0u;
-                }
-                rt.reprobes++;
-                return rc;
-            }
-            const double cur_t = (rt.mode == 1u) ? rt.t_gpu : rt.t_split;
-            if (rt.t_cpu > 0.0 && cur_t > 0.0 && rt.t_cpu > 1.8 * cur_t) {
-                rt.reprobes++;
-                rt.locked_calls++;
-                return (rt.mode == 1u) ? exec_gpu() : exec_split(rt.r_gpu);
-            }
-            const double t0 = qpc_now_ms();
-            const int32_t rc = exec_cpu();
-            if (!rc) return 0;
-            const double dt_c = qpc_now_ms() - t0;
-            rt.locked_calls++;
-            rt.t_cpu = (rt.t_cpu > 0.0) ? std::min(rt.t_cpu, dt_c) : dt_c;
-            if (cur_t > 0.0 && dt_c < 0.90 * cur_t) {
-                rt.mode = 0u;
-                rt.slow_streak = 0u;
-            }
-            rt.reprobes++;
-            return rc;
-        }
+
+    // state == 6: Zero-reset online EMA guard (never resets rt.state = 0).
+    if (rt.mode == 0u && rt.t_gpu == 0.0 && rt.ema_ms > 0.22 && rt.reprobes < 1u) {
         const double t0 = qpc_now_ms();
-        const int32_t rc = (rt.mode == 0u) ? exec_cpu()
-                         : (rt.mode == 1u) ? exec_gpu()
-                                           : exec_split(rt.r_gpu);
+        const int32_t rc = exec_gpu();
         if (!rc) return 0;
-        const double dt = qpc_now_ms() - t0;
-        rt.locked_calls++;
-        if (rt.mode == 2u && dt > 1.03 * std::min(rt.t_cpu, rt.t_gpu)) {
+        const double dt_g = qpc_now_ms() - t0;
+        rt.t_gpu = dt_g;
+        rt.reprobes++;
+        rt.slow_streak = 0u;
+        if (dt_g < 0.90 * rt.t_cpu) {
+            rt.mode = 1u;
+            rt.ema_ms = dt_g;
+        }
+        return rc;
+    }
+    if (rt.mode == 1u && rt.t_cpu > 0.0 && rt.slow_streak >= 3u && rt.reprobes < 2u) {
+        const double t0 = qpc_now_ms();
+        const int32_t rc = exec_cpu();
+        if (!rc) return 0;
+        const double dt_c = qpc_now_ms() - t0;
+        rt.t_cpu = (rt.t_cpu > 0.0) ? std::min(rt.t_cpu, dt_c) : dt_c;
+        rt.reprobes++;
+        rt.slow_streak = 0u;
+        if (rt.t_gpu > 0.0 && dt_c < 0.90 * rt.t_gpu) {
+            rt.mode = 0u;
+            rt.ema_ms = dt_c;
+        }
+        return rc;
+    }
+
+    const double t0 = qpc_now_ms();
+    const int32_t rc = (rt.mode == 0u) ? exec_cpu()
+                     : (rt.mode == 1u) ? exec_gpu()
+                                       : exec_split(rt.r_gpu);
+    if (!rc) return 0;
+    const double dt = qpc_now_ms() - t0;
+    rt.ema_ms = (rt.ema_ms == 0.0) ? dt : (0.75 * rt.ema_ms + 0.25 * dt);
+    rt.locked_calls++;
+
+    if (rt.mode == 2u) {
+        const double best = std::min(rt.t_cpu, rt.t_gpu);
+        if (dt > 1.04 * best) ++rt.slow_streak;
+        else rt.slow_streak = 0u;
+        if (rt.slow_streak >= 2u || rt.ema_ms > 1.02 * best) {
+            rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
+            rt.slow_streak = 0u;
+            rt.ema_ms = (rt.mode == 0u) ? rt.t_cpu : rt.t_gpu;
+        }
+    } else if (rt.mode == 0u) {
+        if (rt.t_gpu > 0.0 && rt.ema_ms > 1.10 * rt.t_gpu) {
             if (++rt.slow_streak >= 2u) {
-                rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
+                rt.mode = 1u;
                 rt.slow_streak = 0u;
-                rt.reprobes++;
-            }
-        } else if ((rt.mode == 0u && rt.t_gpu > 0.0 && dt > 1.25 * rt.t_gpu) ||
-                   (rt.mode == 1u && rt.t_cpu > 0.0 && dt > 1.25 * rt.t_cpu)) {
-            if (++rt.slow_streak >= 2u) {
-                rt.state = 0u;
-                rt.sample_idx = 0u;
-                rt.slow_streak = 0u;
-                rt.gpu_retries = 0u;
-                rt.locked_calls = 0u;
-                rt.reprobes++;
+                rt.ema_ms = rt.t_gpu;
             }
         } else {
             rt.slow_streak = 0u;
         }
-        return rc;
+    } else {
+        if (rt.t_cpu > 0.0 && rt.ema_ms > 1.20 * rt.t_cpu) {
+            ++rt.slow_streak;
+        } else {
+            rt.slow_streak = 0u;
+        }
     }
-    if (rt.mode == 0u) return exec_cpu();
-    if (rt.mode == 1u) return exec_gpu();
-    return exec_split(rt.r_gpu);
+    return rc;
 }
 
 std::vector<std::string> split_csv(const char* csv) {
@@ -1732,6 +2079,13 @@ void calibrate_omni_roofline(NexusCloudHandle* h) {
     }
 
     h->last_error = saved_err;
+    for (auto& g : h->gpus) {
+        if (g.inst && g.inst->is_ready()) {
+            const double bw = std::max(h->rl_gpu[0][0].B_bpms, std::max(h->rl_gpu[1][0].B_bpms, h->rl_gpu[2][0].B_bpms)) / 1e6;
+            if (bw > 0.0) g.measured_bw_gbps = bw;
+            break;
+        }
+    }
     std::fprintf(stderr,
         "[INFO] v29.0 OMNI-SPLIT roofline (split_nt=%u): "
         "BF16-X12 M1(G=%.1fGB/s,C=%.1fGB/s) M8(G=%.1f,C=%.1f) | "
@@ -1832,47 +2186,101 @@ bool append_disk_vault(NexusCloudHandle* h, uint64_t tid, uint32_t rows, uint32_
 static void compute_gpu_shard_rows(NexusCloudHandle* h,
                                    uint32_t total_gpu_rows,
                                    uint32_t align_mask,
-                                   std::vector<GpuShard>& out_shards) {
+                                   std::vector<GpuShard>& out_shards,
+                                   uint64_t row_bytes = 0ull) {
     out_shards.clear();
     if (!h || total_gpu_rows == 0u) return;
-    std::vector<uint32_t> ready_idxs;
-    std::vector<double> weights;
-    double sum_w = 0.0;
+    struct Cand {
+        uint32_t idx = 0u;
+        double bw = 1.0;
+        uint32_t cap_rows = 0u;
+        uint32_t assigned = 0u;
+        bool saturated = false;
+    };
+    const uint32_t step = align_mask + 1u;
+    std::vector<Cand> cands;
+    uint64_t total_cap = 0ull;
     for (uint32_t i = 0u; i < static_cast<uint32_t>(h->gpus.size()); ++i) {
-        if (h->gpus[i].inst && h->gpus[i].inst->is_ready()) {
-            const auto s = h->gpus[i].inst->summary();
-            const double w = std::max(1.0, static_cast<double>(s.compute_units) * static_cast<double>(std::max<uint32_t>(1u, s.max_clock_mhz)));
-            ready_idxs.push_back(i);
-            weights.push_back(w);
-            sum_w += w;
+        if (!h->gpus[i].inst || !h->gpus[i].inst->is_ready()) continue;
+        const auto s = h->gpus[i].inst->summary();
+        double bw = h->gpus[i].measured_bw_gbps;
+        if (bw <= 0.0) bw = s.measured_bw_gbps;
+        if (bw <= 0.0) {
+            bw = std::max(1.0, static_cast<double>(s.compute_units) * static_cast<double>(std::max<uint32_t>(1u, s.max_clock_mhz)));
+        }
+        uint32_t cap_r = total_gpu_rows;
+        if (row_bytes > 0ull && s.vram_budget_bytes > 0ull) {
+            const uint64_t free_b = (s.vram_budget_bytes > s.vram_used_bytes) ? (s.vram_budget_bytes - s.vram_used_bytes) : 0ull;
+            const uint64_t max_r = free_b / row_bytes;
+            cap_r = static_cast<uint32_t>(std::min<uint64_t>(total_gpu_rows, max_r)) & ~align_mask;
+        }
+        if (cap_r >= step) {
+            cands.push_back(Cand{i, bw, cap_r, 0u, false});
+            total_cap += cap_r;
         }
     }
-    if (ready_idxs.size() <= 1u) return;
-    const uint32_t step = align_mask + 1u;
-    if (total_gpu_rows < step * static_cast<uint32_t>(ready_idxs.size())) return;
-    uint32_t assigned = 0u;
-    for (size_t k = 0u; k < ready_idxs.size(); ++k) {
-        uint32_t cnt = 0u;
-        if (k + 1u == ready_idxs.size()) {
-            cnt = total_gpu_rows - assigned;
-        } else {
-            const uint32_t raw = static_cast<uint32_t>(static_cast<double>(total_gpu_rows) * (weights[k] / sum_w));
-            cnt = std::max<uint32_t>(step, raw & ~align_mask);
-            const uint32_t min_left = static_cast<uint32_t>(ready_idxs.size() - k - 1u) * step;
-            if (assigned + cnt + min_left > total_gpu_rows) {
-                cnt = (total_gpu_rows - assigned - min_left) & ~align_mask;
+    if (cands.size() <= 1u) return;
+    if (total_gpu_rows < step * static_cast<uint32_t>(cands.size())) return;
+    if (row_bytes > 0ull && total_cap < total_gpu_rows) return;
+
+    // Water-filling proportional to measured_bw_gbps, strictly respecting each GPU's free-VRAM cap.
+    uint32_t remaining = total_gpu_rows;
+    for (size_t iter = 0u; iter < cands.size() && remaining > 0u; ++iter) {
+        double sum_w = 0.0;
+        size_t active_n = 0u;
+        for (const auto& c : cands) {
+            if (!c.saturated) { sum_w += c.bw; ++active_n; }
+        }
+        if (active_n == 0u || sum_w <= 0.0) break;
+        bool any_capped = false;
+        for (auto& c : cands) {
+            if (c.saturated) continue;
+            uint32_t share = static_cast<uint32_t>(static_cast<double>(remaining) * (c.bw / sum_w)) & ~align_mask;
+            const uint32_t head = c.cap_rows - c.assigned;
+            if (share >= head) {
+                c.assigned += head;
+                remaining -= head;
+                c.saturated = true;
+                any_capped = true;
             }
         }
-        if (cnt > 0u) {
-            GpuShard sh{};
-            sh.gpu_idx = ready_idxs[k];
-            sh.sub_tid = h->next_sub_tid++;
-            sh.row_begin = assigned;
-            sh.row_count = cnt;
-            out_shards.push_back(sh);
-            assigned += cnt;
+        if (!any_capped) {
+            // Final pass: assign rounded shares + remainder to unsaturated GPUs with headroom.
+            for (auto& c : cands) {
+                if (c.saturated) continue;
+                uint32_t share = static_cast<uint32_t>(static_cast<double>(remaining) * (c.bw / sum_w)) & ~align_mask;
+                const uint32_t head = c.cap_rows - c.assigned;
+                if (share > head) share = head;
+                c.assigned += share;
+                remaining -= share;
+            }
+            for (auto& c : cands) {
+                if (remaining == 0u) break;
+                const uint32_t head = c.cap_rows - c.assigned;
+                const uint32_t add = std::min(remaining, head);
+                const uint32_t add_al = (add == remaining) ? add : (add & ~align_mask);
+                if (add_al > 0u) {
+                    c.assigned += add_al;
+                    remaining -= add_al;
+                }
+            }
+            break;
         }
     }
+    if (remaining != 0u) return;
+    uint32_t cursor = 0u;
+    for (const auto& c : cands) {
+        if (c.assigned > 0u) {
+            GpuShard sh{};
+            sh.gpu_idx = c.idx;
+            sh.sub_tid = h->next_sub_tid++;
+            sh.row_begin = cursor;
+            sh.row_count = c.assigned;
+            out_shards.push_back(sh);
+            cursor += c.assigned;
+        }
+    }
+    if (out_shards.size() <= 1u) out_shards.clear();
 }
 
 static std::string to_lower_ascii(std::string s) {
@@ -1938,6 +2346,12 @@ NEXUS_CLOUD_API void* nexus_cloud_create(const char* endpoints_csv, uint32_t tim
             } else if (spec.rfind("vulkan:", 0) == 0) {
                 gr.backend = "vulkan";
                 if (!parse_dev_idx(spec.substr(7), "Vulkan", gr.dev_idx)) { delete h; return nullptr; }
+            } else if (spec == "mock") {
+                gr.backend = "mock";
+                gr.dev_idx = 0u;
+            } else if (spec.rfind("mock:", 0) == 0) {
+                gr.backend = "mock";
+                if (!parse_dev_idx(spec.substr(5), "mock", gr.dev_idx)) { delete h; return nullptr; }
             } else if (spec.rfind("auto:", 0) == 0) {
                 gr.backend = "opencl";
                 if (!parse_dev_idx(spec.substr(5), "auto", gr.dev_idx)) { delete h; return nullptr; }
@@ -2190,6 +2604,46 @@ NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_omni_bf16(void* handle,
     const bool has_cpu = h->cpu_enabled;
     const bool has_fab = (h->fabric != nullptr);
 
+    // Multi-GPU sharding for split=100 or split=auto when >= 2 ready GPUs are attached.
+    if (has_gpu && h->ready_gpu_count() > 1u && (gpu_pct == 0u || gpu_pct >= 100u) && rows >= 32u) {
+        std::vector<GpuShard> shards;
+        const uint64_t row_est = static_cast<uint64_t>(cols) * 3ull / 2ull;
+        compute_gpu_shard_rows(h, rows, 15u, shards, row_est);
+        if (shards.size() > 1u) {
+            std::string gerr;
+            bool all_ok = true;
+            for (const auto& sh : shards) {
+                if (!h->gpus[sh.gpu_idx].inst->put_tensor_bf16(
+                        sh.sub_tid, src_bf16 + static_cast<size_t>(sh.row_begin) * cols, sh.row_count, cols, &gerr)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) {
+                erase_existing_tensor(h, tensor_id);
+                OmniSplitTensor st{};
+                st.total_rows = rows;
+                st.cols = cols;
+                st.gpu_rows = rows;
+                st.cpu_row_base = rows;
+                st.cpu_rows = 0u;
+                st.fab_rows = 0u;
+                st.gpu_has_full = false;
+                st.auto_pareto = false;
+                st.gpu_sub_tid = 0ull;
+                st.gpu_shards = std::move(shards);
+                h->total_raw_bf16_bytes += static_cast<uint64_t>(rows) * cols * 2ull;
+                h->total_x12_bytes += static_cast<uint64_t>(rows) * cols * 3ull / 2ull;
+                h->split_tensors[tensor_id] = std::move(st);
+                return 5;
+            }
+            for (const auto& sh : shards) {
+                h->gpus[sh.gpu_idx].inst->remove_tensor(sh.sub_tid);
+            }
+            h->last_error = gerr;
+        }
+    }
+
     // M-Aware Empirical Pareto Auto-Router (`split=auto` / gpu_pct == 0):
     // When full matrix fits BOTH GPU VRAM and CPU RAM, keep full copies in both tiers
     // so runtime picks argmin { T_cpu, T_gpu, T_split * 1.02 } per (tensor_id, M_bucket).
@@ -2258,7 +2712,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_omni_bf16(void* handle,
         bool gpu_full_ok = false;
         bool gpu_ok = false;
         std::vector<GpuShard> shards;
-        compute_gpu_shard_rows(h, r_gpu, 15u, shards);
+        const uint64_t row_est = static_cast<uint64_t>(cols) * 3ull / 2ull;
+        compute_gpu_shard_rows(h, r_gpu, 15u, shards, row_est);
         if (shards.size() > 1u) {
             bool all_ok = true;
             for (const auto& sh : shards) {
@@ -2463,7 +2918,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
             const uint64_t tensor_bytes = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) * 3ull / 2ull;
             const int32_t flags_key = static_cast<int32_t>(h->split_nt);
             return run_pareto_route(
-                h, rt, M, rows, cols, tensor_bytes, flags_key,
+                h, rt, M, rows, cols, tensor_bytes, flags_key, false,
                 [&]() -> int32_t {
                     run_cpu_nx12_gemm(h->cpu_pool, st.cpu_part.blob.data(), x_f32, y_f32,
                                       M, rows, cols, rows, 0u, h->cpu_pool.num_threads());
@@ -2477,25 +2932,12 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
                     return ok ? 1 : 0;
                 },
                 [&](uint32_t r_gpu) -> int32_t {
-                    const bool zero_copy_m1 = (M == 1u);
-                    float* y_gpu_ptr = zero_copy_m1 ? y_f32 : nullptr;
-                    if (!zero_copy_m1) {
-                        h->split_y_gpu_tmp.resize(static_cast<size_t>(M) * r_gpu);
-                        y_gpu_ptr = h->split_y_gpu_tmp.data();
-                    }
                     if (!pg->linear_host_begin(st.gpu_sub_tid, x_f32, M, r_gpu, cols, &h->last_error)) return 0;
                     run_cpu_nx12_gemm_range(h->cpu_pool, st.cpu_part.blob.data(), x_f32, y_f32,
                                             M, r_gpu, rows, cols, rows, 0u, h->split_nt);
                     h->stat_cpu_calls++;
-                    if (!pg->linear_host_end(y_gpu_ptr, M, r_gpu, &h->last_error)) return 0;
+                    if (!pg->linear_host_end_strided(y_f32, M, r_gpu, rows, 0u, &h->last_error)) return 0;
                     h->stat_gpu_calls++;
-                    if (!zero_copy_m1) {
-                        for (uint32_t m = 0u; m < M; ++m) {
-                            std::memcpy(y_f32 + static_cast<size_t>(m) * rows,
-                                        y_gpu_ptr + static_cast<size_t>(m) * r_gpu,
-                                        static_cast<size_t>(r_gpu) * sizeof(float));
-                        }
-                    }
                     return 1;
                 });
         }
@@ -2515,24 +2957,27 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
         const bool stream_cpu_on_gpu = (M >= 32u && cpu_tail_wgs >= 16u && st.cpu_rows > 0u && pg);
 
         const bool zero_copy_m1 = (M == 1u);
-        float* y_gpu_ptr = nullptr;
         float* y_fab_ptr = nullptr;
         if (zero_copy_m1) {
-            y_gpu_ptr = y_f32;
             y_fab_ptr = y_f32 + st.gpu_rows + st.cpu_rows;
-        } else {
-            h->split_y_gpu_tmp.resize(static_cast<size_t>(M) * st.gpu_rows);
-            y_gpu_ptr = h->split_y_gpu_tmp.data();
-            if (st.fab_rows > 0u) {
-                h->split_y_fab_tmp.resize(static_cast<size_t>(M) * st.fab_rows);
-                y_fab_ptr = h->split_y_fab_tmp.data();
-            }
+        } else if (st.fab_rows > 0u) {
+            h->split_y_fab_tmp.resize(static_cast<size_t>(M) * st.fab_rows);
+            y_fab_ptr = h->split_y_fab_tmp.data();
         }
 
         h->trigger_qdma_prefetch(tensor_id);
         if (st.gpu_shards.size() > 1u) {
-            for (const auto& sh : st.gpu_shards) {
-                if (!h->gpus[sh.gpu_idx].inst->linear_host_begin(sh.sub_tid, x_f32, M, sh.row_count, cols, &h->last_error)) return 0;
+            size_t started = 0u;
+            for (; started < st.gpu_shards.size(); ++started) {
+                const auto& sh = st.gpu_shards[started];
+                if (!h->gpus[sh.gpu_idx].inst->linear_host_begin(sh.sub_tid, x_f32, M, sh.row_count, cols, &h->last_error)) {
+                    for (size_t k = 0u; k < started; ++k) {
+                        const auto& ks = st.gpu_shards[k];
+                        std::string drain_err;
+                        (void)h->gpus[ks.gpu_idx].inst->linear_host_end_strided(y_f32, M, ks.row_count, rows, ks.row_begin, &drain_err);
+                    }
+                    return 0;
+                }
             }
         } else if (!pg || !pg->linear_host_begin(st.gpu_sub_tid, x_f32, M, st.gpu_rows, cols, &h->last_error)) {
             return 0;
@@ -2552,11 +2997,10 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
         bool gpu_ok = true;
         if (st.gpu_shards.size() > 1u) {
             for (const auto& sh : st.gpu_shards) {
-                float* dst = y_gpu_ptr + static_cast<size_t>(M) * sh.row_begin;
-                if (!h->gpus[sh.gpu_idx].inst->linear_host_end(dst, M, sh.row_count, &h->last_error)) gpu_ok = false;
+                if (!h->gpus[sh.gpu_idx].inst->linear_host_end_strided(y_f32, M, sh.row_count, rows, sh.row_begin, &h->last_error)) gpu_ok = false;
             }
         } else {
-            gpu_ok = pg->linear_host_end(y_gpu_ptr, M, st.gpu_rows, &h->last_error);
+            gpu_ok = pg->linear_host_end_strided(y_f32, M, st.gpu_rows, rows, 0u, &h->last_error);
         }
         bool fab_ok = true;
         if (fab_dispatched) {
@@ -2579,29 +3023,11 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
             }
         }
 
-        if (!zero_copy_m1) {
-            if (st.gpu_shards.size() > 1u) {
-                for (const auto& sh : st.gpu_shards) {
-                    const float* src_s = y_gpu_ptr + static_cast<size_t>(M) * sh.row_begin;
-                    for (uint32_t m = 0u; m < M; ++m) {
-                        std::memcpy(y_f32 + static_cast<size_t>(m) * rows + sh.row_begin,
-                                    src_s + static_cast<size_t>(m) * sh.row_count,
-                                    static_cast<size_t>(sh.row_count) * sizeof(float));
-                    }
-                }
-            } else {
-                for (uint32_t m = 0u; m < M; ++m) {
-                    std::memcpy(y_f32 + static_cast<size_t>(m) * rows,
-                                y_gpu_ptr + static_cast<size_t>(m) * st.gpu_rows,
-                                static_cast<size_t>(st.gpu_rows) * sizeof(float));
-                }
-            }
-            if (st.fab_rows > 0u) {
-                for (uint32_t m = 0u; m < M; ++m) {
-                    std::memcpy(y_f32 + static_cast<size_t>(m) * rows + st.gpu_rows + st.cpu_rows,
-                                y_fab_ptr + static_cast<size_t>(m) * st.fab_rows,
-                                static_cast<size_t>(st.fab_rows) * sizeof(float));
-                }
+        if (!zero_copy_m1 && st.fab_rows > 0u) {
+            for (uint32_t m = 0u; m < M; ++m) {
+                std::memcpy(y_f32 + static_cast<size_t>(m) * rows + st.gpu_rows + st.cpu_rows,
+                            y_fab_ptr + static_cast<size_t>(m) * st.fab_rows,
+                            static_cast<size_t>(st.fab_rows) * sizeof(float));
             }
         }
         h->trigger_qdma_prefetch(tensor_id);
@@ -2786,7 +3212,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16_io(void* handle,
             }
         }
         auto sit = h->split_tensors.find(tensor_id);
-        if (sit != h->split_tensors.end() && (sit->second.gpu_has_full || (M >= 32u && sit->second.fab_rows == 0u))) {
+        if (sit != h->split_tensors.end() &&
+            (sit->second.gpu_has_full || sit->second.gpu_shards.size() > 1u || (M >= 32u && sit->second.fab_rows == 0u))) {
             h->trigger_ssd_prefetch(tensor_id);
             const auto& st = sit->second;
             if (st.total_rows != rows || st.cols != cols) return 0;
@@ -2796,6 +3223,37 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16_io(void* handle,
                 const bool ok = pg->linear_host_bf16io(st.gpu_sub_tid, x_bf16, y_bf16, M, rows, cols, &h->last_error);
                 h->trigger_qdma_prefetch(tensor_id);
                 return ok ? 1 : 0;
+            }
+            if (st.gpu_shards.size() > 1u && st.fab_rows == 0u && st.cpu_rows == 0u) {
+                h->split_y_gpu_bf16_tmp.resize(static_cast<size_t>(M) * st.gpu_rows);
+                std::vector<std::thread> ths;
+                std::atomic<bool> all_ok{true};
+                std::mutex err_mu;
+                auto run_shard = [&](size_t si) {
+                    const auto& sh = st.gpu_shards[si];
+                    uint16_t* dst = h->split_y_gpu_bf16_tmp.data() + static_cast<size_t>(M) * sh.row_begin;
+                    std::string lerr;
+                    if (!h->gpus[sh.gpu_idx].inst->linear_host_bf16io(sh.sub_tid, x_bf16, dst, M, sh.row_count, cols, &lerr)) {
+                        all_ok.store(false, std::memory_order_relaxed);
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (!lerr.empty()) h->last_error = lerr;
+                    }
+                };
+                for (size_t si = 1u; si < st.gpu_shards.size(); ++si) ths.emplace_back(run_shard, si);
+                run_shard(0u);
+                for (auto& th : ths) th.join();
+                if (!all_ok.load(std::memory_order_relaxed)) return 0;
+                for (const auto& sh : st.gpu_shards) {
+                    const uint16_t* src_s = h->split_y_gpu_bf16_tmp.data() + static_cast<size_t>(M) * sh.row_begin;
+                    for (uint32_t m = 0u; m < M; ++m) {
+                        std::memcpy(y_bf16 + static_cast<size_t>(m) * rows + sh.row_begin,
+                                    src_s + static_cast<size_t>(m) * sh.row_count,
+                                    static_cast<size_t>(sh.row_count) * sizeof(uint16_t));
+                    }
+                }
+                h->stat_gpu_calls++;
+                h->trigger_qdma_prefetch(tensor_id);
+                return 1;
             }
             if (st.gpu_shards.size() <= 1u) {
                 h->split_y_gpu_bf16_tmp.resize(static_cast<size_t>(M) * st.gpu_rows);
@@ -2871,6 +3329,44 @@ NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_omni_quant(
     const uint32_t rows_pad = (rows + 7u) & ~7u;
     const uint64_t gpu_est = static_cast<uint64_t>(rows_pad) * nb * ((qtype == 2) ? 18ull : 34ull);
 
+    // Multi-GPU sharding for split=100 or split=auto when >= 2 ready GPUs are attached.
+    if (has_gpu && h->ready_gpu_count() > 1u && (split_pct == 0u || split_pct >= 100u) && rows >= 32u) {
+        std::vector<GpuShard> shards;
+        compute_gpu_shard_rows(h, rows, 7u, shards, row_bytes);
+        if (shards.size() > 1u) {
+            std::string gerr;
+            bool all_ok = true;
+            for (const auto& sh : shards) {
+                const uint8_t* src_s = data + static_cast<uint64_t>(sh.row_begin) * row_bytes;
+                const uint64_t bytes_s = static_cast<uint64_t>(sh.row_count) * row_bytes;
+                if (!h->gpus[sh.gpu_idx].inst->put_tensor_quant(sh.sub_tid, qtype, src_s, bytes_s, sh.row_count, cols, &gerr)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) {
+                erase_existing_tensor(h, tensor_id);
+                OmniSplitQuantTensor st{};
+                st.qtype = qtype;
+                st.total_rows = rows;
+                st.cols = cols;
+                st.gpu_rows = rows;
+                st.cpu_row_base = rows;
+                st.cpu_rows = 0u;
+                st.gpu_has_full = false;
+                st.auto_pareto = false;
+                st.gpu_sub_tid = 0ull;
+                st.gpu_shards = std::move(shards);
+                h->split_quant_tensors[tensor_id] = std::move(st);
+                return 1;
+            }
+            for (const auto& sh : shards) {
+                h->gpus[sh.gpu_idx].inst->remove_quant_tensor(sh.sub_tid);
+            }
+            h->last_error = gerr;
+        }
+    }
+
     if (has_gpu && has_cpu && rows >= 64u && split_pct < 100u) {
         const auto gsum = pg->summary();
         const bool fits_full = (gsum.vram_used_bytes + gpu_est <= gsum.vram_budget_bytes);
@@ -2918,7 +3414,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_omni_quant(
                 bool gpu_ok = false;
                 std::vector<GpuShard> shards;
                 if (!want_auto_pareto && r_gpu > 0u) {
-                    compute_gpu_shard_rows(h, r_gpu, 7u, shards);
+                    compute_gpu_shard_rows(h, r_gpu, 7u, shards, row_bytes);
                     if (shards.size() > 1u) {
                         bool all_ok = true;
                         for (const auto& sh : shards) {
@@ -3043,7 +3539,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
             const uint64_t tensor_bytes = static_cast<uint64_t>(N) * static_cast<uint64_t>(K / 32u) * blk_bytes;
             const int32_t flags_key = (st.qtype << 8) | static_cast<int32_t>(h->split_nt);
             return run_pareto_route(
-                h, rt, M, N, K, tensor_bytes, flags_key,
+                h, rt, M, N, K, tensor_bytes, flags_key, true,
                 [&]() -> int32_t {
                     run_cpu_quant_gemm_strided(h->cpu_pool, st.qtype, st.cpu_part.data.data(),
                                                x_f32, y_f32, M, N, K, N, 0u, h->cpu_pool.num_threads());
@@ -3055,12 +3551,6 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                     return pg->linear_quant_host(st.gpu_sub_tid, x_f32, y_f32, M, N, K, &h->last_error) ? 1 : 0;
                 },
                 [&](uint32_t rg) -> int32_t {
-                    const bool zero_copy_m1 = (M == 1u);
-                    float* y_gpu_ptr = zero_copy_m1 ? y_f32 : nullptr;
-                    if (!zero_copy_m1) {
-                        h->split_y_gpu_tmp.resize(static_cast<size_t>(M) * rg);
-                        y_gpu_ptr = h->split_y_gpu_tmp.data();
-                    }
                     if (!pg->linear_quant_host_begin(st.gpu_sub_tid, x_f32, M, rg, K, &h->last_error)) return 0;
                     const uint32_t cpu_cnt = N - rg;
                     if (cpu_cnt > 0u) {
@@ -3071,15 +3561,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                                                    M, cpu_cnt, K, N, rg, h->split_nt);
                         h->stat_cpu_calls++;
                     }
-                    if (!pg->linear_quant_host_end(y_gpu_ptr, M, rg, &h->last_error)) return 0;
+                    if (!pg->linear_quant_host_end_strided(y_f32, M, rg, N, 0u, &h->last_error)) return 0;
                     h->stat_gpu_calls++;
-                    if (!zero_copy_m1) {
-                        for (uint32_t m = 0u; m < M; ++m) {
-                            std::memcpy(y_f32 + static_cast<size_t>(m) * N,
-                                        y_gpu_ptr + static_cast<size_t>(m) * rg,
-                                        static_cast<size_t>(rg) * sizeof(float));
-                        }
-                    }
                     return 1;
                 });
         }
@@ -3087,14 +3570,17 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
         // Multi-GPU sharded quant execution (zero overhead for single-GPU path!)
         if (st.gpu_shards.size() > 1u && N == st.total_rows) {
             h->note_cpu_or_split_active();
-            const bool zero_copy_m1 = (M == 1u);
-            float* y_gpu_ptr = zero_copy_m1 ? y_f32 : nullptr;
-            if (!zero_copy_m1) {
-                h->split_y_gpu_tmp.resize(static_cast<size_t>(M) * st.gpu_rows);
-                y_gpu_ptr = h->split_y_gpu_tmp.data();
-            }
-            for (const auto& sh : st.gpu_shards) {
-                if (!h->gpus[sh.gpu_idx].inst->linear_quant_host_begin(sh.sub_tid, x_f32, M, sh.row_count, K, &h->last_error)) return 0;
+            size_t started = 0u;
+            for (; started < st.gpu_shards.size(); ++started) {
+                const auto& sh = st.gpu_shards[started];
+                if (!h->gpus[sh.gpu_idx].inst->linear_quant_host_begin(sh.sub_tid, x_f32, M, sh.row_count, K, &h->last_error)) {
+                    for (size_t k = 0u; k < started; ++k) {
+                        const auto& ks = st.gpu_shards[k];
+                        std::string drain_err;
+                        (void)h->gpus[ks.gpu_idx].inst->linear_quant_host_end_strided(y_f32, M, ks.row_count, N, ks.row_begin, &drain_err);
+                    }
+                    return 0;
+                }
             }
             const uint32_t cpu_cnt = N - st.gpu_rows;
             if (cpu_cnt > 0u && h->cpu_enabled) {
@@ -3108,21 +3594,10 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
             }
             bool gpu_ok = true;
             for (const auto& sh : st.gpu_shards) {
-                float* dst = y_gpu_ptr + static_cast<size_t>(M) * sh.row_begin;
-                if (!h->gpus[sh.gpu_idx].inst->linear_quant_host_end(dst, M, sh.row_count, &h->last_error)) gpu_ok = false;
+                if (!h->gpus[sh.gpu_idx].inst->linear_quant_host_end_strided(y_f32, M, sh.row_count, N, sh.row_begin, &h->last_error)) gpu_ok = false;
             }
             if (!gpu_ok) return 0;
             h->stat_gpu_calls++;
-            if (!zero_copy_m1) {
-                for (const auto& sh : st.gpu_shards) {
-                    const float* src_s = y_gpu_ptr + static_cast<size_t>(M) * sh.row_begin;
-                    for (uint32_t m = 0u; m < M; ++m) {
-                        std::memcpy(y_f32 + static_cast<size_t>(m) * N + sh.row_begin,
-                                    src_s + static_cast<size_t>(m) * sh.row_count,
-                                    static_cast<size_t>(sh.row_count) * sizeof(float));
-                    }
-                }
-            }
             return 1;
         }
 
@@ -3161,13 +3636,6 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
         }
         h->note_cpu_or_split_active();
 
-        const bool zero_copy_m1 = (M == 1u);
-        float* y_gpu_ptr = zero_copy_m1 ? y_f32 : nullptr;
-        if (!zero_copy_m1) {
-            h->split_y_gpu_tmp.resize(static_cast<size_t>(M) * r_gpu);
-            y_gpu_ptr = h->split_y_gpu_tmp.data();
-        }
-
         if (!pg || !pg->linear_quant_host_begin(st.gpu_sub_tid, x_f32, M, r_gpu, K, &h->last_error)) return 0;
 
         const uint32_t cpu_cnt = N - r_gpu;
@@ -3181,15 +3649,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
             h->stat_cpu_calls++;
         }
 
-        if (!pg->linear_quant_host_end(y_gpu_ptr, M, r_gpu, &h->last_error)) return 0;
+        if (!pg->linear_quant_host_end_strided(y_f32, M, r_gpu, N, 0u, &h->last_error)) return 0;
         h->stat_gpu_calls++;
-        if (!zero_copy_m1) {
-            for (uint32_t m = 0u; m < M; ++m) {
-                std::memcpy(y_f32 + static_cast<size_t>(m) * N,
-                            y_gpu_ptr + static_cast<size_t>(m) * r_gpu,
-                            static_cast<size_t>(r_gpu) * sizeof(float));
-            }
-        }
         return 1;
     }
 
@@ -3718,4 +4179,121 @@ NEXUS_CLOUD_API int32_t nexus_gpu_copy_strided_bf16_dev(void* handle, uint64_t d
     auto* pg = h ? h->primary_gpu() : nullptr;
     if (!pg) return 0;
     return pg->copy_strided_bf16_dev(d_src, d_dst, M, src_cols, dst_cols, dst_col_off) ? 1 : 0;
+}
+
+// ============================================================================
+// v38.0 HELIOS u64 / BF16-IO FFN Chains & In-Process C++20 NXC2 Worker C-ABI
+// ============================================================================
+NEXUS_CLOUD_API int32_t nexus_gpu_ffn_chain_bf16_x12_f32_u64(
+    void* handle,
+    const uint64_t* gate_tids, const uint64_t* up_tids, const uint64_t* down_tids,
+    const uint64_t* d_norm_w_bufs_or_null, const float* const* norm_w_hosts_or_null,
+    uint32_t num_layers, uint32_t M, uint32_t H, uint32_t F, float eps,
+    const float* x_in, float* x_out) {
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    auto* pg = h ? h->primary_gpu() : nullptr;
+    if (!pg) return -1;
+    return pg->ffn_chain_bf16_x12_f32_u64(
+        gate_tids, up_tids, down_tids, d_norm_w_bufs_or_null, norm_w_hosts_or_null,
+        num_layers, M, H, F, eps, x_in, x_out, &h->last_error);
+}
+
+NEXUS_CLOUD_API int32_t nexus_gpu_ffn_chain_bf16_x12_bf16io(
+    void* handle,
+    const uint64_t* gate_tids, const uint64_t* up_tids, const uint64_t* down_tids,
+    const uint64_t* d_norm_w_bufs_or_null, const float* const* norm_w_hosts_or_null,
+    uint32_t num_layers, uint32_t M, uint32_t H, uint32_t F, float eps,
+    const float* x_in, float* x_out) {
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    auto* pg = h ? h->primary_gpu() : nullptr;
+    if (!pg) return -1;
+    return pg->ffn_chain_bf16_x12_bf16io(
+        gate_tids, up_tids, down_tids, d_norm_w_bufs_or_null, norm_w_hosts_or_null,
+        num_layers, M, H, F, eps, x_in, x_out, &h->last_error);
+}
+
+NEXUS_CLOUD_API int32_t nexus_gpu_ffn_chain_quant_bf16io(
+    void* handle,
+    const uint64_t* gate_tids, const uint64_t* up_tids, const uint64_t* down_tids,
+    const uint64_t* d_norm_w_bufs_or_null, const float* const* norm_w_hosts_or_null,
+    uint32_t num_layers, uint32_t M, uint32_t H, uint32_t F, float eps,
+    const float* x_in, float* x_out) {
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    auto* pg = h ? h->primary_gpu() : nullptr;
+    if (!pg) return -1;
+    return pg->ffn_chain_quant_bf16io(
+        gate_tids, up_tids, down_tids, d_norm_w_bufs_or_null, norm_w_hosts_or_null,
+        num_layers, M, H, F, eps, x_in, x_out, &h->last_error);
+}
+
+namespace {
+struct CppWorkerBox {
+    nexus::cloud::Nxc2WorkerServer server;
+    nexus::cloud::Nxc2WorkerConfig cfg;
+};
+}  // namespace
+
+NEXUS_CLOUD_API void* nexus_cpp_worker_create(const char* bind_host,
+                                              uint16_t port,
+                                              const char* node_id,
+                                              const char* cluster_secret,
+                                              int32_t require_auth,
+                                              uint32_t rpc_timeout_ms) {
+    auto* box = new (std::nothrow) CppWorkerBox();
+    if (!box) return nullptr;
+    box->cfg.bind_host = (bind_host && bind_host[0]) ? bind_host : "127.0.0.1";
+    box->cfg.tcp_port = port;
+    box->cfg.tcp_ephemeral = (port == 0u);
+    box->cfg.node_id = (node_id && node_id[0]) ? node_id : "nx-cpp-worker";
+    box->cfg.cluster_secret = cluster_secret ? cluster_secret : "";
+    box->cfg.require_auth = (require_auth != 0);
+    box->cfg.rpc_timeout_ms = (rpc_timeout_ms > 0u) ? rpc_timeout_ms : 5000u;
+    return box;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cpp_worker_start(void* w, uint16_t* out_port) {
+    if (!w) return -1;
+    auto* box = static_cast<CppWorkerBox*>(w);
+    std::string err;
+    if (!box->server.start(box->cfg, &err)) return -2;
+    const auto st = box->server.stats();
+    if (out_port) *out_port = st.bound_tcp_port;
+    return 0;
+}
+
+NEXUS_CLOUD_API void nexus_cpp_worker_stop(void* w) {
+    if (!w) return;
+    static_cast<CppWorkerBox*>(w)->server.stop();
+}
+
+NEXUS_CLOUD_API void nexus_cpp_worker_free(void* w) {
+    if (!w) return;
+    auto* box = static_cast<CppWorkerBox*>(w);
+    box->server.stop();
+    delete box;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cpp_worker_stats(void* w, char* out_json, uint32_t cap) {
+    if (!w || !out_json || cap < 32u) return -1;
+    auto* box = static_cast<CppWorkerBox*>(w);
+    const auto st = box->server.stats();
+    const int n = std::snprintf(
+        out_json, cap,
+        "{\"running\":%s,\"bound_tcp_port\":%u,\"capacity_slots\":%u,\"occupied_slots\":%u,"
+        "\"simd_level\":%u,\"requests_total\":%llu,\"moe_batches\":%llu,"
+        "\"experts_computed\":%llu,\"experts_stored\":%llu,\"evictions\":%llu,"
+        "\"total_compute_ms\":%.3f}",
+        box->server.is_running() ? "true" : "false",
+        static_cast<unsigned>(st.bound_tcp_port),
+        st.capacity_slots,
+        st.occupied_slots,
+        st.simd_level,
+        static_cast<unsigned long long>(st.requests_total),
+        static_cast<unsigned long long>(st.moe_batches),
+        static_cast<unsigned long long>(st.experts_computed),
+        static_cast<unsigned long long>(st.experts_stored),
+        static_cast<unsigned long long>(st.evictions),
+        st.total_compute_ms);
+    if (n < 0 || static_cast<uint32_t>(n) >= cap) return -2;
+    return n;
 }

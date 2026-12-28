@@ -3600,8 +3600,102 @@ static int test_v37_solaris_features() {
     return 0;
 }
 
+static int test_v38_helios_features() {
+    std::mt19937 rng(3800);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    // 1. pool_set_idle_spin_us_v1 / pool_park_v1 smoke + lock-free stealing sanity
+    nexus_pool_set_idle_spin_us_v1(0ull);
+    nexus_pool_park_v1();
+    nexus_pool_set_idle_spin_us_v1(150ull);
+
+    // 2. Q4_0_4X4 Fast-Path A NEXUS-HEAD vs brute-force exact Top-16
+    {
+        const uint32_t V = 1024u, C = 256u, M = 1u, K = 16u;
+        std::vector<float> w_f(static_cast<size_t>(V) * C);
+        for (auto& v : w_f) v = dist(rng) * 0.05f;
+        std::vector<float> x_f(static_cast<size_t>(M) * C);
+        for (auto& v : x_f) v = dist(rng);
+        const uint64_t rb = (C / 32u) * 18u;
+        std::vector<uint8_t> w_q4(static_cast<size_t>(V) * rb);
+        nexus_quant_pack_f32(NEXUS_QTYPE_Q4_0, w_f.data(), V, C, w_q4.data());
+        std::vector<uint8_t> w_4x4(w_q4.size());
+        if (nexus_quant_repack_q4_0_to_4x4(w_q4.data(), V, C, w_4x4.data()) != 0) {
+            std::printf("FAIL v38 q4_0_pack_4x4\n");
+            return 1;
+        }
+        std::vector<int32_t> id_ref(K), id_4x4(K);
+        std::vector<float> sc_ref(K), sc_4x4(K);
+        NexusHeadStats st_ref{}, st_4x4{};
+        if (nexus_head_q4_0_certified_topk(w_q4.data(), V, C, nullptr, x_f.data(), M, K, id_ref.data(), sc_ref.data(), &st_ref) != 0) {
+            std::printf("FAIL v38 head_q4_0_certified_topk ref\n");
+            return 1;
+        }
+        if (nexus_ggml_try_head_topk_q4_0_4x4(w_4x4.data(), V, C, x_f.data(), M, K, id_4x4.data(), sc_4x4.data(), &st_4x4) != 1) {
+            std::printf("FAIL v38 ggml_try_head_topk_q4_0_4x4\n");
+            return 1;
+        }
+        for (uint32_t i = 0; i < K; ++i) {
+            if (id_4x4[i] != id_ref[i] || std::fabs(sc_4x4[i] - sc_ref[i]) > 1e-4f) {
+                std::printf("FAIL v38 head_q4_0_4x4 mismatch i=%u id=%d/%d sc=%f/%f\n",
+                            i, id_4x4[i], id_ref[i], sc_4x4[i], sc_ref[i]);
+                return 1;
+            }
+        }
+        // 3. Q4_0 NEXUS-HEAD v2 ORTHO + OUTLIER_GROUPS exact Top-16 parity
+        NexusQ4HeadIndex* idx_ortho = nexus_q4_head_index_build_v2(w_q4.data(), V, C, 16u, NEXUS_Q4_HEAD_MODE_ORTHO);
+        NexusQ4HeadIndex* idx_outl = nexus_q4_head_index_build_v2(w_q4.data(), V, C, 0u, NEXUS_Q4_HEAD_MODE_OUTLIER_GROUPS);
+        if (!idx_ortho || !idx_outl) {
+            std::printf("FAIL v38 q4_head_index_build_v2 returned null\n");
+            if (idx_ortho) nexus_q4_head_index_free(idx_ortho);
+            if (idx_outl) nexus_q4_head_index_free(idx_outl);
+            return 1;
+        }
+        // Build outlier-channel activation (top 2/16 groups carry >95% energy)
+        std::vector<float> x_outl(C, 0.01f);
+        for (uint32_t c = 0; c < 32u; ++c) x_outl[c] = dist(rng) * 3.0f;
+        std::vector<int32_t> id_a(K), id_o(K), id_g(K);
+        std::vector<float> sc_a(K), sc_o(K), sc_g(K);
+        NexusHeadStats st_o{}, st_g{};
+        nexus_head_q4_0_certified_topk(w_q4.data(), V, C, nullptr, x_outl.data(), M, K, id_a.data(), sc_a.data(), nullptr);
+        int32_t rc_o = nexus_head_q4_0_certified_topk(w_q4.data(), V, C, idx_ortho, x_outl.data(), M, K, id_o.data(), sc_o.data(), &st_o);
+        int32_t rc_g = nexus_head_q4_0_certified_topk(w_q4.data(), V, C, idx_outl, x_outl.data(), M, K, id_g.data(), sc_g.data(), &st_g);
+        nexus_q4_head_index_free(idx_ortho);
+        nexus_q4_head_index_free(idx_outl);
+        if (rc_o != 0 || rc_g != 0 || id_o != id_a || id_g != id_a) {
+            std::printf("FAIL v38 head_v2 recall mismatch rc_o=%d rc_g=%d\n", rc_o, rc_g);
+            return 1;
+        }
+        std::printf("[PASS] v38 Q4_0_4X4 HEAD + Q4_0 HEAD v2 ORTHO(pruned=%.1f%%) / OUTLIER_GROUPS(pruned=%.1f%%) 100%% exact\n",
+                    st_o.pruned_pct, st_g.pruned_pct);
+    }
+
+    // 4. nexus_spec_verify_tree_greedy_f32 exact KL==0 parity
+    {
+        const int32_t parents[4] = {-1, 0, 0, 1};
+        const int32_t tok_ids[4] = {10, 20, 30, 40};
+        const uint32_t V = 64u;
+        std::vector<float> logits(4u * V, 0.0f);
+        logits[0u * V + 20u] = 5.0f; // root prefers child 1 (tok 20)
+        logits[1u * V + 40u] = 6.0f; // node 1 prefers child 3 (tok 40)
+        logits[3u * V + 55u] = 7.0f; // node 3 bonus token = 55
+        int32_t em[5] = {}, acc[4] = {};
+        uint32_t em_len = 0u, acc_len = 0u;
+        if (nexus_spec_verify_tree_greedy_f32(parents, tok_ids, 4u, logits.data(), V, em, &em_len, acc, &acc_len) != 0) {
+            std::printf("FAIL v38 spec_verify_tree_greedy_f32 rc\n");
+            return 1;
+        }
+        if (em_len != 3u || em[0] != 20 || em[1] != 40 || em[2] != 55 || acc_len != 3u || acc[0] != 0 || acc[1] != 1 || acc[2] != 3) {
+            std::printf("FAIL v38 spec_verify_tree_greedy_f32 mismatch em_len=%u acc_len=%u\n", em_len, acc_len);
+            return 1;
+        }
+        std::printf("[PASS] v38 nexus_spec_verify_tree_greedy_f32 exact KL==0\n");
+    }
+    return 0;
+}
+
 int main() {
-    std::printf("NEXUS v37.0 SOLARIS Native Test Suite\n");
+    std::printf("NEXUS v38.0 HELIOS Native Test Suite\n");
     std::printf("  ISA=%s | AVX2=%d | NEON=%d | DotProd=%d | threads=%d\n",
                 nexus_isa_name(), nexus_has_avx2(), nexus_has_neon(),
                 nexus_has_dotprod(), nexus_get_num_threads());
@@ -3628,6 +3722,7 @@ int main() {
     if (test_v33_nova_features() != 0) return 1;
     if (test_v36_hyperion_features() != 0) return 1;
     if (test_v37_solaris_features() != 0) return 1;
+    if (test_v38_helios_features() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");

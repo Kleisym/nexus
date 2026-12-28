@@ -1,4 +1,4 @@
-# NEXUS v37.0 SOLARIS — `llama.cpp` / `ggml` Integration Guide
+# NEXUS v38.0 HELIOS — `llama.cpp` / `ggml` Integration Guide
 
 This directory provides a lightweight, vendor-neutral C/C++ bridge (`ggml_nexus_bridge`) that drops `nexus_core` kernels into `llama.cpp` / `ggml` with clean automatic fallback to `ggml-cpu`.
 
@@ -65,14 +65,16 @@ cmake -S integrations/llama_cpp -B build_nexus_reg \
       -DLLAMA_CPP_DIR=/path/to/llama.cpp
 ```
 
-## 2b. Breaking the Dense `Q4_0` Mobile Bandwidth Wall (`v37.0 SOLARIS`)
+## 2b. Breaking the Dense `Q4_0` Mobile Bandwidth Wall (`v38.0 HELIOS`)
 
 On mobile CPUs, dense single-token `Q4_0` decode is capped by LPDDR4X bandwidth (`tok/s <= BW / bytes_per_token`). Unlike weight-repacking paths that consume `~560 MB` extra RAM and delay startup, `nexus_core` stays **zero-extra-RAM**:
-- **`NEXUS_QTYPE_Q4_0_4X4 = 100` (`4.50 bpw` exact, `0` extra bytes vs `Q4_0`, `0 ms` startup repack):** Rewritten AVX2/NEON `Q4_0_4X4` (`vld1q_u8_x4`, `2g_m1`, vectorized tail) measured **`M=1/8: 0.0851 / 0.315 ms`** (`9×`/`3.7×` faster vs v36) with byte-exact round-trip.
+- **Lock-Free `SpinPool` Stealing & Portable `WaitOnAddress`/`SYS_futex`:** Packed 64-bit `job_state_` work stealing (`parallel_for_[decode_]steal_min`), `kDefaultBarrierSpinUs=200` / `kDefaultIdleSpinUs=300`, woken-worker spin recovery, `nexus_pool_set_idle_spin_us_v1`, and `nexus_pool_park_v1`.
+- **`NEXUS_QTYPE_Q4_0_4X4 = 100` (`4.50 bpw` exact, `0` extra bytes vs `Q4_0`, `0 ms` startup repack):** Dual-row 256-bit `vbroadcasti128` AVX2 and NEON+I8MM `b`-outer `NR=4×MR<=8` loop inversion (`m1_dist min=0.0652, p50=0.0688, p90=0.1367 ms`, `M=8: 0.2745 ms`).
 - **Multi-ISA Runtime Dispatch:** `nexus_isa_has_{avx_vnni,avx512_vnni,i8mm}` backed by `nexus_quant_avxvnni.cpp`, `nexus_quant_avx512vnni.cpp` (MSVC enabled), and `nexus_quant_i8mm.cpp` (Android ARM64 NDK 28.2 enabled).
-- **Full ARM64 NEON+DotProd sparse FFN:** `ActQ8KMaj` + `NR=8` Gate / `NR=4` Up / 4-col fused Down in `nexus_sparse_ffn_{q4_0,f32}_v2`; **`ggml_nexus_try_sparse_ffn_q4_0`** measured **`0.5359 ms` (`1.527×`, `77.27%` sparsity)** in `v37_solaris.json`.
-- **Two-Path Zero-Alloc Certified `NEXUS-HEAD` Bridge:** **`nexus_ggml_try_head_topk_q4_0`** (Fast-Path A **`0.0848 ms`**, Fast-Path B `65.53%` pruned in `nexus_tests.exe`) and **`nexus_ggml_try_head_topk_bf16x`** (**`8192×1024`: `0.245 ms`, `98.43%` pruned, `129` survivors**).
-- **C++20 SoA `SAM` Drafter (`native/nexus_sam.cpp`):** **`native_sam_ms: 2.1093 ms`** across `4096` tokens (`SpecTree: 29.078×`, `KL == 0`).
+- **Full ARM64 NEON+DotProd sparse FFN:** `ActQ8KMaj` + `NR=8` Gate / `NR=4` Up / 4-col fused Down in `nexus_sparse_ffn_{q4_0,f32}_v2` (`M=4 Q4_0: 3.011×`, `76.97%` sparse).
+- **Zero-Alloc Certified `NEXUS-HEAD v2` Bridge:** `nexus_q4_head_index_build_v2` (`NEXUS_Q4_HEAD_MODE_{ORTHO,OUTLIER_GROUPS}`), `nexus_head_q4_0_4x4_certified_topk`, and **`nexus_ggml_try_head_topk_q4_0_4x4`** (Fast-Path A **`0.0816 ms`**, `ORTHO`/`OUTLIER_GROUPS` exact in `nexus_tests.exe`).
+- **Parallel `async_vault_{put_async,get}`:** Parallel `memcpy` for state blobs `>= 1 MiB` (`state_roi_bypass_23mb_ms: 8.3224 ms`).
+- **C++20 SoA `SAM` Drafter (`native/nexus_sam.cpp`):** Border-length period fix (`max(4, period)`) + `nexus_spec_verify_tree_greedy_f32` (`SpecTree: 29.806×`, `KL == 0`).
 
 ## 3. Heterogeneous big.LITTLE ARM64 Core Affinity (`M <= 8`)
 
