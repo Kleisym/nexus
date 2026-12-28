@@ -1,4 +1,4 @@
-name: NEXUS v32.0 AETHER CI
+name: NEXUS v33.0 NOVA CI
 
 on:
   push:
@@ -95,7 +95,7 @@ jobs:
           print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files.")
 
   build-linux:
-    name: Build & Test (Linux x86-64, all 5 native TUs)
+    name: Build & Test (Linux x86-64, all 6 native TUs)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -105,7 +105,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake ninja-build g++
       - name: Configure CMake
         run: cmake -S . -B native/build -G Ninja -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }}
-      - name: Build native library (all 5 TUs) and nexus_tests
+      - name: Build native library (all 6 TUs) and nexus_tests
         run: cmake --build native/build --parallel
       - name: Verify native TU count in CMakeLists.txt
         shell: python3 {0}
@@ -115,8 +115,8 @@ jobs:
           tus = re.findall(r"native/[A-Za-z0-9_]+\.cpp", cmake_txt)
           lib_tus = [t for t in tus if "tests" not in t]
           print("Detected native library TUs:", lib_tus)
-          if len(lib_tus) < 5:
-              print(f"Expected 5 native library TUs in CMakeLists.txt, found {len(lib_tus)}")
+          if len(lib_tus) < 6:
+              print(f"Expected 6 native library TUs in CMakeLists.txt, found {len(lib_tus)}")
               sys.exit(1)
       - name: Run native nexus_tests
         run: |
@@ -131,7 +131,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Build & Test (Windows MSVC x64, all 5 native TUs)
+    name: Build & Test (Windows MSVC x64, all 6 native TUs)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -194,7 +194,7 @@ jobs:
           readelf -h "$TEST_PATH" | grep -q "AArch64"
 
   python-tests:
-    name: Python Universal Verification Suite (34 Tests)
+    name: Python Universal Verification Suite (37 Tests)
     runs-on: ubuntu-latest
     needs: [build-linux]
     steps:

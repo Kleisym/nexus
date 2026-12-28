@@ -18,8 +18,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cctype>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -42,6 +45,9 @@
   #include <fcntl.h>
   #include <sys/stat.h>
   #include <unistd.h>
+  #if defined(__linux__)
+    #include <sched.h>
+  #endif
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -148,6 +154,7 @@ public:
             return false;
         }
         handle_ = h;
+        path_ = path;
         direct_io_ = prefer_direct;
         file_size_ = static_cast<uint64_t>(li.QuadPart);
         return true;
@@ -165,10 +172,21 @@ public:
             return false;
         }
         fd_ = fd;
+        path_ = path;
         direct_io_ = false;
         file_size_ = static_cast<uint64_t>(st.st_size);
         return true;
 #endif
+    }
+
+    // Opens an independent read handle to the same file path (eliminates Windows
+    // single-HANDLE ReadFile contention across worker threads).
+    bool open_read_clone(NexusDirectFile& out, std::string* err = nullptr) const {
+        if (!is_open() || path_.empty()) {
+            if (err) *err = "Source file is not open";
+            return false;
+        }
+        return out.open(path_, direct_io_, err);
     }
 
     void close() noexcept {
@@ -183,6 +201,7 @@ public:
             fd_ = -1;
         }
 #endif
+        path_.clear();
         direct_io_ = false;
         file_size_ = 0;
     }
@@ -303,6 +322,7 @@ private:
         fd_ = other.fd_;
         other.fd_ = -1;
 #endif
+        path_ = std::move(other.path_);
         direct_io_ = other.direct_io_;
         file_size_ = other.file_size_;
         other.direct_io_ = false;
@@ -374,9 +394,171 @@ private:
 #else
     int fd_ = -1;
 #endif
+    std::string path_;
     bool direct_io_ = false;
     mutable uint64_t file_size_ = 0;
 };
+
+// ============================================================================
+// CPU Topology Detection (Big.LITTLE / Hybrid P-core vs E-core)
+// ============================================================================
+struct CpuTopologyInfo {
+    uint32_t total_cores = 1u;
+    uint32_t big_cores = 1u;
+    uint32_t little_cores = 0u;
+    uint32_t is_heterogeneous = 0u;
+    uint32_t max_freq_mhz = 0u;
+    uint32_t min_freq_mhz = 0u;
+    int32_t  active_policy = 0;
+    uint32_t decode_threads = 1u;
+};
+
+struct DetectedCpuTopology {
+    CpuTopologyInfo info;
+    std::vector<int32_t> big_cpu_ids;
+};
+
+#if defined(__linux__)
+inline uint64_t read_sysfs_u64(const char* path) noexcept {
+    const int fd = ::open(path, O_RDONLY);
+    if (fd < 0) return 0ull;
+    char buf[64];
+    const ssize_t n = ::read(fd, buf, sizeof(buf) - 1u);
+    ::close(fd);
+    if (n <= 0) return 0ull;
+    buf[n] = '\0';
+    char* endp = nullptr;
+    const unsigned long long val = std::strtoull(buf, &endp, 10);
+    return (endp != buf) ? static_cast<uint64_t>(val) : 0ull;
+}
+#endif
+
+inline DetectedCpuTopology detect_cpu_topology() noexcept {
+    DetectedCpuTopology out;
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0u) hw = 4u;
+    out.info.total_cores = hw;
+    out.info.big_cores = hw;
+    out.info.little_cores = 0u;
+    out.info.is_heterogeneous = 0u;
+    out.info.max_freq_mhz = 0u;
+    out.info.min_freq_mhz = 0u;
+    out.info.active_policy = 0;
+    out.info.decode_threads = hw;
+
+#if defined(_WIN32)
+    DWORD req_bytes = 0u;
+    ::GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &req_bytes);
+    if (req_bytes > 0u) {
+        std::vector<uint8_t> buf(req_bytes);
+        if (::GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+                &req_bytes)) {
+            struct CoreRec { uint8_t eff; uint32_t logical; };
+            std::vector<CoreRec> recs;
+            recs.reserve(64u);
+            uint8_t min_eff = 255u;
+            uint8_t max_eff = 0u;
+            uint32_t total_logical = 0u;
+            size_t off = 0u;
+            while (off + sizeof(DWORD) * 2u <= req_bytes) {
+                const auto* item = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+                if (item->Size == 0u || off + item->Size > req_bytes) break;
+                if (item->Relationship == RelationProcessorCore) {
+                    const uint8_t eff = static_cast<uint8_t>(item->Processor.EfficiencyClass);
+                    uint32_t cnt = 0u;
+                    for (WORD gi = 0u; gi < item->Processor.GroupCount; ++gi) {
+                        cnt += static_cast<uint32_t>(std::popcount(static_cast<uint64_t>(item->Processor.GroupMask[gi].Mask)));
+                    }
+                    if (cnt == 0u) cnt = 1u;
+                    recs.push_back({eff, cnt});
+                    total_logical += cnt;
+                    if (eff < min_eff) min_eff = eff;
+                    if (eff > max_eff) max_eff = eff;
+                }
+                off += item->Size;
+            }
+            if (!recs.empty() && total_logical > 0u) {
+                out.info.total_cores = total_logical;
+                if (max_eff > min_eff) {
+                    uint32_t big_cnt = 0u;
+                    for (const auto& cr : recs) {
+                        if (cr.eff == max_eff) big_cnt += cr.logical;
+                    }
+                    if (big_cnt >= 1u && big_cnt < total_logical) {
+                        out.info.big_cores = big_cnt;
+                        out.info.little_cores = total_logical - big_cnt;
+                        out.info.is_heterogeneous = 1u;
+                        out.info.decode_threads = big_cnt;
+                    } else {
+                        out.info.big_cores = total_logical;
+                        out.info.little_cores = 0u;
+                        out.info.decode_threads = total_logical;
+                    }
+                } else {
+                    out.info.big_cores = total_logical;
+                    out.info.little_cores = 0u;
+                    out.info.decode_threads = total_logical;
+                }
+            }
+        }
+    }
+#elif defined(__linux__)
+    const uint32_t scan_limit = std::min<uint32_t>(256u, std::max<uint32_t>(hw, 64u));
+    std::vector<std::pair<int32_t, uint64_t>> freqs;
+    std::vector<std::pair<int32_t, uint64_t>> caps;
+    freqs.reserve(hw);
+    caps.reserve(hw);
+    char path_buf[128];
+    for (uint32_t cpu = 0u; cpu < scan_limit; ++cpu) {
+        std::snprintf(path_buf, sizeof(path_buf),
+                      "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", cpu);
+        const uint64_t fkhz = read_sysfs_u64(path_buf);
+        if (fkhz > 0ull) freqs.emplace_back(static_cast<int32_t>(cpu), fkhz);
+        std::snprintf(path_buf, sizeof(path_buf),
+                      "/sys/devices/system/cpu/cpu%u/cpu_capacity", cpu);
+        const uint64_t cap = read_sysfs_u64(path_buf);
+        if (cap > 0ull) caps.emplace_back(static_cast<int32_t>(cpu), cap);
+    }
+    const bool use_freq = (freqs.size() >= 2u);
+    const auto& metric = use_freq ? freqs : caps;
+    if (metric.size() >= 2u) {
+        uint64_t peak = 0ull;
+        uint64_t lo = ~0ull;
+        for (const auto& kv : metric) {
+            if (kv.second > peak) peak = kv.second;
+            if (kv.second < lo) lo = kv.second;
+        }
+        if (peak > 0ull) {
+            uint32_t big_cnt = 0u;
+            for (const auto& kv : metric) {
+                if (kv.second * 100ull >= peak * 85ull) {
+                    out.big_cpu_ids.push_back(kv.first);
+                    ++big_cnt;
+                }
+            }
+            const uint32_t total_det = static_cast<uint32_t>(metric.size());
+            out.info.total_cores = total_det;
+            if (big_cnt >= 1u && big_cnt < total_det) {
+                out.info.big_cores = big_cnt;
+                out.info.little_cores = total_det - big_cnt;
+                out.info.is_heterogeneous = 1u;
+                out.info.decode_threads = big_cnt;
+            } else {
+                out.info.big_cores = total_det;
+                out.info.little_cores = 0u;
+                out.info.decode_threads = total_det;
+            }
+            if (use_freq) {
+                out.info.max_freq_mhz = static_cast<uint32_t>(peak / 1000ull);
+                out.info.min_freq_mhz = static_cast<uint32_t>(lo / 1000ull);
+            }
+        }
+    }
+#endif
+    return out;
+}
 
 // ============================================================================
 // Hybrid Spin-Then-Sleep Persistent Thread Pool
@@ -388,12 +570,34 @@ public:
     static constexpr uint32_t kIdleSpinIters = 16384u;
 
     NexusSpinPool() {
-        unsigned hw = std::thread::hardware_concurrency();
+        DetectedCpuTopology det = detect_cpu_topology();
+        topo_ = det.info;
+        big_cpu_ids_ = std::move(det.big_cpu_ids);
+
+        uint32_t hw = topo_.total_cores;
         if (hw == 0u) hw = 4u;
-        if (hw > static_cast<unsigned>(kMaxThreads)) hw = static_cast<unsigned>(kMaxThreads);
+        if (hw > static_cast<uint32_t>(kMaxThreads)) hw = static_cast<uint32_t>(kMaxThreads);
         int32_t target = static_cast<int32_t>(hw);
-        auto parse_env_threads = [&](const char* val) noexcept {
-            if (!val || val[0] == '\0') return;
+
+        auto read_env_str = [](const char* name) -> std::string {
+#if defined(_MSC_VER)
+            char* env_buf = nullptr;
+            size_t env_len = 0u;
+            std::string res;
+            if (_dupenv_s(&env_buf, &env_len, name) == 0 && env_buf != nullptr) {
+                res.assign(env_buf);
+                std::free(env_buf);
+            }
+            return res;
+#else
+            const char* val = std::getenv(name);
+            return val ? std::string(val) : std::string();
+#endif
+        };
+
+        const std::string env_threads = read_env_str("NEXUS_CPU_THREADS");
+        if (!env_threads.empty()) {
+            const char* val = env_threads.c_str();
             char* endp = nullptr;
             long parsed = std::strtol(val, &endp, 10);
             if (endp != val && parsed > 0) {
@@ -401,20 +605,38 @@ public:
                 if (*endp == '\0') {
                     if (parsed > kMaxThreads) parsed = kMaxThreads;
                     target = static_cast<int32_t>(parsed);
+                    explicit_env_threads_ = true;
                 }
             }
-        };
-#if defined(_MSC_VER)
-        char* env_buf = nullptr;
-        size_t env_len = 0u;
-        if (_dupenv_s(&env_buf, &env_len, "NEXUS_CPU_THREADS") == 0 && env_buf != nullptr) {
-            parse_env_threads(env_buf);
-            std::free(env_buf);
         }
-#else
-        parse_env_threads(std::getenv("NEXUS_CPU_THREADS"));
-#endif
+
+        int32_t init_policy = 0; // AUTO
+        const std::string env_pol = read_env_str("NEXUS_CORE_POLICY");
+        if (!env_pol.empty()) {
+            std::string s;
+            for (char ch : env_pol) {
+                if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+                    s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+                }
+            }
+            if (s == "0" || s == "auto") {
+                init_policy = 0;
+                explicit_env_policy_ = true;
+            } else if (s == "1" || s == "big_only" || s == "big") {
+                init_policy = 1;
+                explicit_env_policy_ = true;
+            } else if (s == "2" || s == "all") {
+                init_policy = 2;
+                explicit_env_policy_ = true;
+            }
+        }
+        core_policy_.store(init_policy, std::memory_order_relaxed);
         resize(target);
+        {
+            std::lock_guard<std::mutex> lk(api_mtx_);
+            recompute_decode_threads_locked();
+            affinity_gen_.fetch_add(1u, std::memory_order_release);
+        }
     }
 
     ~NexusSpinPool() { stop_workers(); }
@@ -426,9 +648,13 @@ public:
         if (n < 1) n = 1;
         if (n > kMaxThreads) n = kMaxThreads;
         std::lock_guard<std::mutex> lk(api_mtx_);
-        if (n == num_threads_) return;
+        if (n == num_threads_) {
+            recompute_decode_threads_locked();
+            return;
+        }
         stop_workers();
         num_threads_ = n;
+        recompute_decode_threads_locked();
         stop_.store(false, std::memory_order_release);
         const uint64_t start_gen = gen_.load(std::memory_order_relaxed);
         const int32_t nw = num_threads_ - 1;
@@ -438,7 +664,37 @@ public:
         }
     }
 
+    int32_t set_core_policy(int32_t policy) {
+        if (policy < 0 || policy > 2) return -1;
+        std::lock_guard<std::mutex> lk(api_mtx_);
+        core_policy_.store(policy, std::memory_order_release);
+        explicit_env_policy_ = true;
+        recompute_decode_threads_locked();
+        affinity_gen_.fetch_add(1u, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> wlk(wake_mtx_);
+            wake_cv_.notify_all();
+        }
+        return 0;
+    }
+
+    int32_t get_core_policy() const noexcept {
+        return core_policy_.load(std::memory_order_acquire);
+    }
+
+    CpuTopologyInfo topology() const {
+        std::lock_guard<std::mutex> lk(api_mtx_);
+        CpuTopologyInfo snap = topo_;
+        snap.active_policy = core_policy_.load(std::memory_order_acquire);
+        snap.decode_threads = static_cast<uint32_t>(std::max<int32_t>(1, decode_threads_.load(std::memory_order_acquire)));
+        return snap;
+    }
+
     int32_t num_threads() const noexcept { return num_threads_; }
+
+    int32_t decode_threads() const noexcept {
+        return decode_threads_.load(std::memory_order_acquire);
+    }
 
     // Dispatches [0, total_items) across threads when total_items >= min_par_items.
     // Callback receives (tid, active_nt, beg, end). Uses no dummy padding.
@@ -447,14 +703,96 @@ public:
         uint32_t min_par_items,
         const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
     ) {
+        parallel_for_tid_cap(total_items, min_par_items, num_threads_, fn);
+    }
+
+    // Decode-tuned dispatch: under AUTO or BIG_ONLY on heterogeneous big.LITTLE SoCs,
+    // caps active threads to decode_threads (big_cores when heterogeneous).
+    void parallel_for_decode_tid_min(
+        uint32_t total_items,
+        uint32_t min_par_items,
+        const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
+    ) {
+        const int32_t cap = decode_threads_.load(std::memory_order_acquire);
+        parallel_for_tid_cap(total_items, min_par_items, cap, fn);
+    }
+
+    // Dispatches [0, total_items) across threads; callback receives (tid, active_nt, beg, end).
+    void parallel_for_tid(
+        uint32_t total_items,
+        const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
+    ) {
+        parallel_for_tid_min(total_items, 32u, fn);
+    }
+
+    template <typename Fn>
+    void parallel_for_min(uint32_t total_items, uint32_t min_par_items, Fn&& fn) {
+        parallel_for_tid_min(total_items, min_par_items, [&](int32_t, int32_t, uint32_t beg, uint32_t end) {
+            fn(beg, end);
+        });
+    }
+
+    void parallel_for(uint32_t total_items, const std::function<void(uint32_t, uint32_t)>& fn) {
+        parallel_for_tid_min(total_items, 32u, [&](int32_t, int32_t, uint32_t beg, uint32_t end) {
+            fn(beg, end);
+        });
+    }
+
+private:
+    void recompute_decode_threads_locked() noexcept {
+        const int32_t pol = core_policy_.load(std::memory_order_relaxed);
+        int32_t dt = num_threads_;
+        if (topo_.is_heterogeneous != 0u && topo_.big_cores >= 1u) {
+            if (pol == 1 || (pol == 0 && (explicit_env_policy_ || !explicit_env_threads_))) {
+                dt = std::min<int32_t>(num_threads_, static_cast<int32_t>(topo_.big_cores));
+            }
+        }
+        if (dt < 1) dt = 1;
+        decode_threads_.store(dt, std::memory_order_release);
+        topo_.active_policy = pol;
+        topo_.decode_threads = static_cast<uint32_t>(dt);
+    }
+
+    void apply_worker_affinity(int32_t tid) const noexcept {
+#if defined(__linux__) && defined(CPU_SETSIZE)
+        if (topo_.is_heterogeneous == 0u || big_cpu_ids_.empty()) return;
+        const int32_t pol = core_policy_.load(std::memory_order_acquire);
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        if (pol == 0 || pol == 1) {
+            if (tid >= 0 && static_cast<size_t>(tid) < big_cpu_ids_.size()) {
+                const int32_t cid = big_cpu_ids_[static_cast<size_t>(tid)];
+                if (cid >= 0 && cid < CPU_SETSIZE) CPU_SET(cid, &set);
+            } else {
+                for (int32_t cid : big_cpu_ids_) {
+                    if (cid >= 0 && cid < CPU_SETSIZE) CPU_SET(cid, &set);
+                }
+            }
+        } else {
+            const uint32_t lim = std::min<uint32_t>(topo_.total_cores, static_cast<uint32_t>(CPU_SETSIZE));
+            for (uint32_t cid = 0u; cid < lim; ++cid) CPU_SET(static_cast<int>(cid), &set);
+        }
+        (void)::sched_setaffinity(0, sizeof(set), &set); // best-effort; ignore EPERM silently
+#else
+        (void)tid;
+#endif
+    }
+
+    void parallel_for_tid_cap(
+        uint32_t total_items,
+        uint32_t min_par_items,
+        int32_t max_nt,
+        const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
+    ) {
         if (total_items == 0u) return;
         const uint32_t min_par = (min_par_items == 0u) ? 1u : min_par_items;
-        if (num_threads_ <= 1 || total_items < min_par) {
+        const int32_t eff_cap = std::max<int32_t>(1, std::min<int32_t>(num_threads_, max_nt));
+        if (eff_cap <= 1 || total_items < min_par) {
             fn(0, 1, 0u, total_items);
             return;
         }
         std::lock_guard<std::mutex> lk(api_mtx_);
-        const int32_t nt = std::min<int32_t>(num_threads_, static_cast<int32_t>(total_items));
+        const int32_t nt = std::min<int32_t>(eff_cap, static_cast<int32_t>(total_items));
         if (nt <= 1) {
             fn(0, 1, 0u, total_items);
             return;
@@ -482,28 +820,6 @@ public:
         current_fn_ = nullptr;
     }
 
-    // Dispatches [0, total_items) across threads; callback receives (tid, active_nt, beg, end).
-    void parallel_for_tid(
-        uint32_t total_items,
-        const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
-    ) {
-        parallel_for_tid_min(total_items, 32u, fn);
-    }
-
-    template <typename Fn>
-    void parallel_for_min(uint32_t total_items, uint32_t min_par_items, Fn&& fn) {
-        parallel_for_tid_min(total_items, min_par_items, [&](int32_t, int32_t, uint32_t beg, uint32_t end) {
-            fn(beg, end);
-        });
-    }
-
-    void parallel_for(uint32_t total_items, const std::function<void(uint32_t, uint32_t)>& fn) {
-        parallel_for_tid_min(total_items, 32u, [&](int32_t, int32_t, uint32_t beg, uint32_t end) {
-            fn(beg, end);
-        });
-    }
-
-private:
     static void run_chunk(
         int32_t tid,
         int32_t nt,
@@ -516,10 +832,13 @@ private:
     }
 
     void worker_loop(int32_t tid, uint64_t seen_gen) {
+        uint64_t seen_aff = affinity_gen_.load(std::memory_order_acquire);
+        apply_worker_affinity(tid);
         while (true) {
             // Brief spin for ultra-low burst dispatch latency, then sleep on CV to save CPU/battery.
             uint32_t spins = 0u;
             while (gen_.load(std::memory_order_acquire) == seen_gen &&
+                   affinity_gen_.load(std::memory_order_acquire) == seen_aff &&
                    !stop_.load(std::memory_order_acquire)) {
                 if (++spins < kIdleSpinIters) {
                     nexus_cpu_pause();
@@ -528,13 +847,19 @@ private:
                     sleeping_.fetch_add(1, std::memory_order_seq_cst);
                     wake_cv_.wait(wlk, [&]() {
                         return stop_.load(std::memory_order_acquire) ||
-                               gen_.load(std::memory_order_seq_cst) != seen_gen;
+                               gen_.load(std::memory_order_seq_cst) != seen_gen ||
+                               affinity_gen_.load(std::memory_order_seq_cst) != seen_aff;
                     });
                     sleeping_.fetch_sub(1, std::memory_order_release);
                     break;
                 }
             }
             if (stop_.load(std::memory_order_acquire)) return;
+            const uint64_t cur_aff = affinity_gen_.load(std::memory_order_acquire);
+            if (cur_aff != seen_aff) {
+                seen_aff = cur_aff;
+                apply_worker_affinity(tid);
+            }
             const uint64_t cur_gen = gen_.load(std::memory_order_acquire);
             if (cur_gen == seen_gen) continue;
             seen_gen = cur_gen;
@@ -559,16 +884,23 @@ private:
         workers_.clear();
     }
 
-    std::mutex api_mtx_;
+    mutable std::mutex api_mtx_;
     std::mutex wake_mtx_;
     std::condition_variable wake_cv_;
     std::vector<std::thread> workers_;
+    CpuTopologyInfo topo_{};
+    std::vector<int32_t> big_cpu_ids_;
+    bool explicit_env_threads_ = false;
+    bool explicit_env_policy_ = false;
+    std::atomic<int32_t> core_policy_{0};
+    std::atomic<int32_t> decode_threads_{1};
     int32_t num_threads_ = 1;
     std::atomic<bool> stop_{false};
     const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>* current_fn_ = nullptr;
     uint32_t current_total_ = 0;
     int32_t active_workers_ = 0;
     alignas(64) std::atomic<uint64_t> gen_{0};
+    alignas(64) std::atomic<uint64_t> affinity_gen_{0};
     alignas(64) std::atomic<int32_t> pending_{0};
     alignas(64) std::atomic<int32_t> sleeping_{0};
 };

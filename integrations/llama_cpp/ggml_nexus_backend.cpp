@@ -1,0 +1,464 @@
+/*
+ * Drop-in llama.cpp / ggml Integration Implementation for NEXUS v33.0 NOVA
+ */
+
+#include "ggml_nexus_backend.h"
+
+#include <cstdlib>
+#include <cstring>
+
+#if defined(_WIN32)
+  #include <malloc.h>
+#endif
+
+extern "C" {
+
+int32_t ggml_nexus_init_mobile_defaults(NexusCpuTopology* out_topo_or_null) {
+    (void)nexus_set_core_policy(NEXUS_CORE_POLICY_AUTO);
+    NexusCpuTopology topo{};
+    const int32_t rc = nexus_get_cpu_topology(&topo);
+    if (out_topo_or_null != nullptr) {
+        *out_topo_or_null = topo;
+    }
+    return rc;
+}
+
+int32_t ggml_nexus_supports_type(int32_t ggml_w_type) {
+    return nexus_ggml_supports_type(ggml_w_type);
+}
+
+int32_t ggml_nexus_try_mul_mat(
+    int32_t ggml_w_type,
+    const void* w_data,
+    uint32_t N,
+    uint32_t K,
+    const float* x_f32,
+    uint32_t M,
+    float* y_f32
+) {
+    return nexus_ggml_try_mul_mat_f32(ggml_w_type, w_data, N, K, x_f32, M, y_f32);
+}
+
+int32_t ggml_nexus_try_rms_norm(
+    const float* x_f32,
+    const float* weight_or_null,
+    uint32_t M,
+    uint32_t dim,
+    float eps,
+    float* out_f32
+) {
+    return nexus_ggml_try_rms_norm_f32(x_f32, weight_or_null, M, dim, eps, out_f32);
+}
+
+int32_t ggml_nexus_try_swiglu(
+    const float* gate_f32,
+    const float* up_f32,
+    size_t n,
+    float* out_f32
+) {
+    return nexus_ggml_try_swiglu_f32(gate_f32, up_f32, n, out_f32);
+}
+
+int32_t ggml_nexus_spec_should_disable(
+    const NexusSpecGateConfig* cfg,
+    float ema_m1_ms,
+    float ema_verify_ms,
+    float ema_emitted_tokens
+) {
+    return (nexus_spec_recommend_draft_len(cfg, ema_m1_ms, ema_verify_ms, ema_emitted_tokens) == 0) ? 1 : 0;
+}
+
+} /* extern "C" */
+
+#ifdef NEXUS_WITH_GGML_HEADERS
+
+/*
+ * Optional ggml_backend registration skeleton.
+ * Targets modern upstream ggml-backend-impl.h (GGML_BACKEND_API_VERSION).
+ * Enable with -DNEXUS_WITH_GGML_HEADERS=ON -DLLAMA_CPP_DIR=/path/to/llama.cpp.
+ */
+
+namespace {
+
+static constexpr size_t kNexusBufAlign = 64u;
+
+static void* nexus_aligned_alloc(size_t size) {
+    if (size == 0u) {
+        return nullptr;
+    }
+#if defined(_WIN32)
+    return _aligned_malloc(size, kNexusBufAlign);
+#else
+    void* ptr = nullptr;
+    if (::posix_memalign(&ptr, kNexusBufAlign, size) != 0) {
+        return nullptr;
+    }
+    return ptr;
+#endif
+}
+
+static void nexus_aligned_free(void* ptr) {
+    if (!ptr) {
+        return;
+    }
+#if defined(_WIN32)
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
+
+static const char* nexus_buf_get_name(ggml_backend_buffer_t /*buffer*/) {
+    return "NEXUS";
+}
+
+static void nexus_buf_free(ggml_backend_buffer_t buffer) {
+    if (buffer && buffer->context) {
+        nexus_aligned_free(buffer->context);
+        buffer->context = nullptr;
+    }
+}
+
+static void* nexus_buf_get_base(ggml_backend_buffer_t buffer) {
+    return buffer ? buffer->context : nullptr;
+}
+
+static void nexus_buf_set_tensor(
+    ggml_backend_buffer_t /*buffer*/,
+    struct ggml_tensor* tensor,
+    const void* data,
+    size_t offset,
+    size_t size
+) {
+    std::memcpy(static_cast<uint8_t*>(tensor->data) + offset, data, size);
+}
+
+static void nexus_buf_get_tensor(
+    ggml_backend_buffer_t /*buffer*/,
+    const struct ggml_tensor* tensor,
+    void* data,
+    size_t offset,
+    size_t size
+) {
+    std::memcpy(data, static_cast<const uint8_t*>(tensor->data) + offset, size);
+}
+
+static void nexus_buf_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    if (buffer && buffer->context && buffer->size > 0u) {
+        std::memset(buffer->context, value, buffer->size);
+    }
+}
+
+static const ggml_backend_buffer_i kNexusBufferIface = {
+    /* .free_buffer     = */ nexus_buf_free,
+    /* .get_base        = */ nexus_buf_get_base,
+    /* .init_tensor     = */ nullptr,
+    /* .memset_tensor   = */ nullptr,
+    /* .set_tensor      = */ nexus_buf_set_tensor,
+    /* .get_tensor      = */ nexus_buf_get_tensor,
+    /* .cpy_tensor      = */ nullptr,
+    /* .clear           = */ nexus_buf_clear,
+    /* .reset           = */ nullptr,
+};
+
+static const char* nexus_buft_get_name(ggml_backend_buffer_type_t /*buft*/) {
+    return "NEXUS";
+}
+
+static ggml_backend_buffer_t nexus_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    void* mem = nexus_aligned_alloc(size);
+    if (!mem && size > 0u) {
+        return nullptr;
+    }
+    return ggml_backend_buffer_init(buft, kNexusBufferIface, mem, size);
+}
+
+static size_t nexus_buft_get_alignment(ggml_backend_buffer_type_t /*buft*/) {
+    return kNexusBufAlign;
+}
+
+static size_t nexus_buft_get_alloc_size(ggml_backend_buffer_type_t /*buft*/, const struct ggml_tensor* tensor) {
+    return ggml_nbytes(tensor);
+}
+
+static bool nexus_buft_is_host(ggml_backend_buffer_type_t /*buft*/) {
+    return true;
+}
+
+static const ggml_backend_buffer_type_i kNexusBuftIface = {
+    /* .get_name          = */ nexus_buft_get_name,
+    /* .alloc_buffer      = */ nexus_buft_alloc_buffer,
+    /* .get_alignment     = */ nexus_buft_get_alignment,
+    /* .get_max_size      = */ nullptr,
+    /* .get_alloc_size    = */ nexus_buft_get_alloc_size,
+    /* .is_host           = */ nexus_buft_is_host,
+};
+
+static ggml_backend_buffer_type_t nexus_default_buft(void) {
+    static struct ggml_backend_buffer_type buft = {
+        /* .iface   = */ kNexusBuftIface,
+        /* .device  = */ nullptr,
+        /* .context = */ nullptr,
+    };
+    return &buft;
+}
+
+static bool nexus_node_is_supported(const struct ggml_tensor* op) {
+    if (!op) {
+        return false;
+    }
+    switch (op->op) {
+        case GGML_OP_MUL_MAT:
+            if (!op->src[0] || !op->src[1]) {
+                return false;
+            }
+            if (op->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (!ggml_is_contiguous(op->src[0]) || !ggml_is_contiguous(op->src[1])) {
+                return false;
+            }
+            if (op->src[0]->ne[2] != 1 || op->src[0]->ne[3] != 1 ||
+                op->src[1]->ne[2] != 1 || op->src[1]->ne[3] != 1) {
+                return false;
+            }
+            return nexus_ggml_supports_type(static_cast<int32_t>(op->src[0]->type)) != 0;
+
+        case GGML_OP_RMS_NORM:
+            return op->src[0] != nullptr &&
+                   op->type == GGML_TYPE_F32 &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]);
+
+        case GGML_OP_GLU:
+            return op->src[0] != nullptr &&
+                   op->src[1] != nullptr &&
+                   ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU &&
+                   op->type == GGML_TYPE_F32 &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]);
+
+        default:
+            return false;
+    }
+}
+
+static const char* nexus_backend_get_name(ggml_backend_t /*backend*/) {
+    return "NEXUS";
+}
+
+static void nexus_backend_free(ggml_backend_t backend) {
+    std::free(backend);
+}
+
+static enum ggml_status nexus_backend_graph_compute(ggml_backend_t /*backend*/, struct ggml_cgraph* cgraph) {
+    if (!cgraph) {
+        return GGML_STATUS_FAILED;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        struct ggml_tensor* node = cgraph->nodes[i];
+        if (!node || ggml_is_empty(node) || node->op == GGML_OP_NONE) {
+            continue;
+        }
+        int32_t rc = 0;
+        switch (node->op) {
+            case GGML_OP_MUL_MAT: {
+                const struct ggml_tensor* w = node->src[0];
+                const struct ggml_tensor* x = node->src[1];
+                if (!w || !x || node->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32) {
+                    return GGML_STATUS_FAILED;
+                }
+                const uint32_t K = static_cast<uint32_t>(w->ne[0]);
+                const uint32_t N = static_cast<uint32_t>(w->ne[1]);
+                const uint32_t M = static_cast<uint32_t>(x->ne[1]);
+                rc = nexus_ggml_try_mul_mat_f32(
+                    static_cast<int32_t>(w->type),
+                    w->data,
+                    N,
+                    K,
+                    static_cast<const float*>(x->data),
+                    M,
+                    static_cast<float*>(node->data));
+                break;
+            }
+            case GGML_OP_RMS_NORM: {
+                const struct ggml_tensor* x = node->src[0];
+                float eps = 1e-5f;
+                std::memcpy(&eps, node->op_params, sizeof(float));
+                const uint32_t dim = static_cast<uint32_t>(x->ne[0]);
+                const uint32_t M = static_cast<uint32_t>(ggml_nelements(x) / x->ne[0]);
+                rc = nexus_ggml_try_rms_norm_f32(
+                    static_cast<const float*>(x->data),
+                    nullptr,
+                    M,
+                    dim,
+                    eps,
+                    static_cast<float*>(node->data));
+                break;
+            }
+            case GGML_OP_GLU: {
+                if (ggml_get_glu_op(node) != GGML_GLU_OP_SWIGLU) {
+                    return GGML_STATUS_FAILED;
+                }
+                const struct ggml_tensor* gate = node->src[0];
+                const struct ggml_tensor* up = node->src[1];
+                const size_t n = static_cast<size_t>(ggml_nelements(node));
+                rc = nexus_ggml_try_swiglu_f32(
+                    static_cast<const float*>(gate->data),
+                    static_cast<const float*>(up->data),
+                    n,
+                    static_cast<float*>(node->data));
+                break;
+            }
+            default:
+                return GGML_STATUS_FAILED;
+        }
+        if (rc <= 0) {
+            return GGML_STATUS_FAILED;
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static const struct ggml_backend_i kNexusBackendIface = {
+    /* .get_name                = */ nexus_backend_get_name,
+    /* .free                    = */ nexus_backend_free,
+    /* .set_tensor_async        = */ nullptr,
+    /* .get_tensor_async        = */ nullptr,
+    /* .cpy_tensor_async        = */ nullptr,
+    /* .synchronize             = */ nullptr,
+    /* .graph_plan_create       = */ nullptr,
+    /* .graph_plan_free         = */ nullptr,
+    /* .graph_plan_update       = */ nullptr,
+    /* .graph_plan_compute      = */ nullptr,
+    /* .graph_compute           = */ nexus_backend_graph_compute,
+    /* .event_record            = */ nullptr,
+    /* .event_wait              = */ nullptr,
+    /* .graph_optimize          = */ nullptr,
+};
+
+static ggml_guid_t nexus_backend_guid(void) {
+    static ggml_guid guid = {
+        0x4E, 0x45, 0x58, 0x55, 0x53, 0x33, 0x33, 0x00,
+        0x4E, 0x4F, 0x56, 0x41, 0x47, 0x47, 0x4D, 0x4C
+    };
+    return &guid;
+}
+
+static const char* nexus_dev_get_name(ggml_backend_dev_t /*dev*/) {
+    return "NEXUS-CPU";
+}
+
+static const char* nexus_dev_get_description(ggml_backend_dev_t /*dev*/) {
+    return nexus_isa_name();
+}
+
+static void nexus_dev_get_memory(ggml_backend_dev_t /*dev*/, size_t* free, size_t* total) {
+    if (free)  *free = 0u;
+    if (total) *total = 0u;
+}
+
+static enum ggml_backend_dev_type nexus_dev_get_type(ggml_backend_dev_t /*dev*/) {
+    return GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
+static ggml_backend_t nexus_dev_init_backend(ggml_backend_dev_t dev, const char* /*params*/) {
+    (void)ggml_nexus_init_mobile_defaults(nullptr);
+    ggml_backend_t backend = static_cast<ggml_backend_t>(std::calloc(1u, sizeof(struct ggml_backend)));
+    if (!backend) {
+        return nullptr;
+    }
+    backend->guid = nexus_backend_guid();
+    backend->iface = kNexusBackendIface;
+    backend->device = dev;
+    backend->context = nullptr;
+    return backend;
+}
+
+static ggml_backend_buffer_type_t nexus_dev_get_buffer_type(ggml_backend_dev_t /*dev*/) {
+    return nexus_default_buft();
+}
+
+static bool nexus_dev_supports_op(ggml_backend_dev_t /*dev*/, const struct ggml_tensor* op) {
+    return nexus_node_is_supported(op);
+}
+
+static bool nexus_dev_supports_buft(ggml_backend_dev_t /*dev*/, ggml_backend_buffer_type_t buft) {
+    return buft != nullptr && (buft == nexus_default_buft() || ggml_backend_buft_is_host(buft));
+}
+
+static const struct ggml_backend_device_i kNexusDeviceIface = {
+    /* .get_name             = */ nexus_dev_get_name,
+    /* .get_description      = */ nexus_dev_get_description,
+    /* .get_memory           = */ nexus_dev_get_memory,
+    /* .get_type             = */ nexus_dev_get_type,
+    /* .get_props            = */ nullptr,
+    /* .init_backend         = */ nexus_dev_init_backend,
+    /* .get_buffer_type      = */ nexus_dev_get_buffer_type,
+    /* .get_host_buffer_type = */ nullptr,
+    /* .buffer_from_host_ptr = */ nullptr,
+    /* .supports_op          = */ nexus_dev_supports_op,
+    /* .supports_buft        = */ nexus_dev_supports_buft,
+    /* .offload_op           = */ nullptr,
+    /* .event_new            = */ nullptr,
+    /* .event_free           = */ nullptr,
+    /* .event_synchronize    = */ nullptr,
+};
+
+static const char* nexus_reg_get_name(ggml_backend_reg_t /*reg*/) {
+    return "NEXUS";
+}
+
+static size_t nexus_reg_get_device_count(ggml_backend_reg_t /*reg*/) {
+    return 1u;
+}
+
+static ggml_backend_dev_t nexus_reg_get_device(ggml_backend_reg_t reg, size_t index) {
+    static struct ggml_backend_device dev = {
+        /* .iface   = */ kNexusDeviceIface,
+        /* .reg     = */ nullptr,
+        /* .context = */ nullptr,
+    };
+    if (index != 0u) {
+        return nullptr;
+    }
+    dev.reg = reg;
+    nexus_default_buft()->device = &dev;
+    return &dev;
+}
+
+static const struct ggml_backend_reg_i kNexusRegIface = {
+    /* .get_name         = */ nexus_reg_get_name,
+    /* .get_device_count = */ nexus_reg_get_device_count,
+    /* .get_device       = */ nexus_reg_get_device,
+    /* .get_proc_address = */ nullptr,
+};
+
+} /* namespace */
+
+extern "C" {
+
+ggml_backend_reg_t ggml_backend_nexus_reg(void) {
+    static struct ggml_backend_reg reg = {
+        /* .api_version = */ GGML_BACKEND_API_VERSION,
+        /* .iface       = */ kNexusRegIface,
+        /* .context     = */ nullptr,
+    };
+    return &reg;
+}
+
+ggml_backend_t ggml_backend_nexus_init(void) {
+    ggml_backend_reg_t reg = ggml_backend_nexus_reg();
+    ggml_backend_dev_t dev = nexus_reg_get_device(reg, 0u);
+    return nexus_dev_init_backend(dev, nullptr);
+}
+
+bool ggml_backend_is_nexus(ggml_backend_t backend) {
+    return backend != nullptr && ggml_guid_matches(backend->guid, nexus_backend_guid());
+}
+
+} /* extern "C" */
+
+#endif /* NEXUS_WITH_GGML_HEADERS */

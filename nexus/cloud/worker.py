@@ -52,11 +52,15 @@ from ..native_ffi import (
     set_num_threads,
 )
 from .protocol import (
+    DEFAULT_SHM_SLAB_BYTES,
     ENC_TO_QTYPE,
     FLAG_BF16_X,
     FLAG_ERR,
     FLAG_FP32_Y,
     FLAG_REDUCE_LOCAL,
+    FLAG_SHM_REF,
+    HOST_BOOT_ID,
+    LOCAL_HOST_NAMES,
     MAX_FRAME_PAYLOAD_BYTES,
     NXC2_MAGIC_RSP,
     OP_AUTH_HANDSHAKE,
@@ -76,6 +80,7 @@ from .protocol import (
     OP_STATUS_BITSET,
     OP_TENSOR_PUT,
     OP_TIER_MIGRATE,
+    SHM_THRESHOLD_BYTES,
     STATUS_AUTH_FAILED,
     STATUS_BAD_PAYLOAD,
     STATUS_CAP_DENIED,
@@ -88,18 +93,27 @@ from .protocol import (
     TENSOR_ENC_BF16_X12,
     Nxc2Header,
     PayloadTooLargeError,
+    ShmRingSlab,
+    aes_gmac_available,
+    close_shm_cache,
+    create_tuned_loopback_socket,
+    gmac_nonce,
     header_auth_aad,
     hkdf_sha256,
     load_security_types,
     make_frame_parts,
+    open_cached_shm,
+    pack_shm_ref,
     read_frame,
     shard_key_to_u64,
     tune_tcp_socket,
     unpack_moe_batch_payload,
     unpack_nxar_put_payload,
     unpack_prefetch_list,
+    unpack_shm_ref,
     unpack_tensor_put_payload,
     verify_frame_payload,
+    write_frame_parts,
 )
 from .vault_hypervisor import NexusVaultHypervisor, eval_swiglu_handles
 
@@ -408,9 +422,16 @@ class NexusWorkerServer:
         self._ping_cache_key: tuple[Any, ...] | None = None
         self._ping_cache_bytes: bytes = b""
         self._ping_cache_ts: float = 0.0
+        self._shm_tx: ShmRingSlab | None = None
+        self._shm_rx_cache: dict[str, ShmRingSlab] = {}
 
         # Advertise self in replicated CRDT
         _crdt_upsert_peer_safe(self.crdt, node_id, {"node_id": node_id, "alive": True, "threads": self.threads})
+
+    def _ensure_shm_tx(self) -> ShmRingSlab:
+        if self._shm_tx is None or self._shm_tx._closed:
+            self._shm_tx = ShmRingSlab(size=DEFAULT_SHM_SLAB_BYTES, create=True)
+        return self._shm_tx
 
     def _register_key(self, key: str) -> int:
         sid = shard_key_to_u64(key)
@@ -490,6 +511,11 @@ class NexusWorkerServer:
             return True, [str(s) for s in data.get("scopes", [])]
         except Exception:
             return False, []
+
+    def _get_ping_compact_bytes(self) -> bytes:
+        return (
+            f'{{"id":"{self.node_id}","o":{self.ops_completed},"s":{len(self.vault._index)},"ok":1}}'
+        ).encode("utf-8")
 
     def _get_ping_bytes(self) -> bytes:
         """Return cached OP_PING capabilities JSON bytes, invalidated on state changes or TTL."""
@@ -665,6 +691,16 @@ class NexusWorkerServer:
             else ""
         )
         vt = self.vault.telemetry()
+        req_scheme = str(req.get("mac_scheme", "hmac_sha256"))
+        neg_scheme = "aes_gmac" if (req_scheme == "aes_gmac" and aes_gmac_available()) else "hmac_sha256"
+        # Only trust same_host when both ends are loopback and share the same host node ID.
+        req_boot = str(req.get("host_boot_id", ""))
+        same_host = bool(
+            req.get("local_host", False)
+            and self.host in LOCAL_HOST_NAMES
+            and req_boot
+            and req_boot.split("-", 2)[1:2] == HOST_BOOT_ID.split("-", 2)[1:2]
+        )
         rsp = {
             "status": "authenticated",
             "resumed": resumed,
@@ -672,6 +708,9 @@ class NexusWorkerServer:
             "server_nonce": server_nonce,
             "server_mac": srv_mac,
             "public_key_b64": srv_pk_b64,
+            "mac_scheme": neg_scheme,
+            "host_boot_id": HOST_BOOT_ID,
+            "same_host": same_host,
             "capability_token": cap_dict,
             "session_ticket": ticket_out,
             "crdt_digest": _crdt_digest_safe(self.crdt),
@@ -683,6 +722,8 @@ class NexusWorkerServer:
             "peer_node_id": client_id,
             "peer_public_key": peer_pk,
             "session_key": session_key,
+            "mac_scheme": neg_scheme,
+            "same_host": same_host,
             "cap_token": cap_tok,
         }
         return STATUS_OK, json.dumps(rsp).encode("utf-8"), sess
@@ -830,9 +871,14 @@ class NexusWorkerServer:
         session_key: bytes | None = None,
         *,
         rsp_parts: Sequence[bytes | memoryview] | None = None,
+        mac_scheme: str = "hmac_sha256",
+        ctrl_flags: int = 0,
+        mac_data: bytes | memoryview | None = None,
     ) -> None:
         if status != STATUS_OK:
             rsp_flags |= FLAG_ERR
+        use_key = session_key if hdr.op not in (OP_AUTH_HANDSHAKE,) else None
+        rsp_nonce = gmac_nonce(1, hdr.req_id) if (use_key is not None and mac_scheme == "aes_gmac") else None
         parts, body_len = make_frame_parts(
             magic=NXC2_MAGIC_RSP,
             op=hdr.op,
@@ -849,10 +895,14 @@ class NexusWorkerServer:
             status=status,
             compute_ms=comp_ms,
             aux_u64=hdr.aux_u64,
-            session_key=session_key if hdr.op not in (OP_AUTH_HANDSHAKE,) else None,
+            ctrl_flags=ctrl_flags,
+            session_key=use_key,
+            mac_scheme=mac_scheme,
+            nonce=rsp_nonce,
+            mac_data=mac_data,
         )
         async with write_lock:
-            writer.writelines(parts)
+            write_frame_parts(writer, parts, body_len)
             transport = writer.transport
             if transport is None or transport.get_write_buffer_size() > 0:
                 await writer.drain()
@@ -873,6 +923,8 @@ class NexusWorkerServer:
             "peer_node_id": "",
             "peer_public_key": None,
             "session_key": None,
+            "mac_scheme": "hmac_sha256",
+            "same_host": False,
             "cap_token": None,
         }
 
@@ -922,9 +974,20 @@ class NexusWorkerServer:
                 t0 = time.perf_counter()
                 status = STATUS_OK
                 rsp_flags = 0
+                rsp_ctrl = 0
+                rsp_mac_data: bytes | memoryview | None = None
                 rsp_payload: bytes | memoryview = b""
                 rsp_parts: Sequence[bytes | memoryview] | None = None
                 should_shutdown = False
+                resolved_shm: bytes | None = None
+
+                def _resolve_req_mac(body_ref: bytes | memoryview) -> bytes | memoryview | None:
+                    nonlocal resolved_shm
+                    if not hdr.is_shm_ref:
+                        return None
+                    s_name, s_off, s_len = unpack_shm_ref(body_ref)
+                    resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_bytes(s_off, s_len)
+                    return resolved_shm
 
                 self.inflight_ops += 1
                 try:
@@ -945,6 +1008,7 @@ class NexusWorkerServer:
                                 aad=header_auth_aad(hdr),
                                 require_signed=True,
                                 zero_copy=True,
+                                mac_data_resolver=_resolve_req_mac if hdr.is_shm_ref else None,
                             )
                             if not ok:
                                 status = STATUS_AUTH_FAILED
@@ -959,11 +1023,21 @@ class NexusWorkerServer:
                                     status = STATUS_CAP_DENIED
                                     rsp_payload = f'{{"error":"cap_denied","scope":"{req_scope}"}}'.encode("utf-8")
 
+                    if status == STATUS_OK and hdr.op != OP_AUTH_HANDSHAKE and hdr.is_shm_ref:
+                        if resolved_shm is None:
+                            s_name, s_off, s_len = unpack_shm_ref(payload)
+                            resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_bytes(s_off, s_len)
+                        payload = resolved_shm
+
                     if status == STATUS_OK and hdr.op != OP_AUTH_HANDSHAKE:
                         if hdr.op == OP_CAP_RENEW:
                             status, rsp_payload = self._handle_cap_renew(sess, payload)
                         elif hdr.op == OP_PING:
-                            rsp_payload = self._get_ping_bytes()
+                            rsp_payload = (
+                                self._get_ping_compact_bytes()
+                                if hdr.is_ping_compact
+                                else self._get_ping_bytes()
+                            )
                         elif hdr.op in (OP_TENSOR_PUT, OP_EXPERT_PUT):
                             status, rsp_payload = await asyncio.to_thread(self._handle_tensor_put, hdr, payload)
                         elif hdr.op == OP_DENSE_LINEAR:
@@ -1028,7 +1102,20 @@ class NexusWorkerServer:
                                 rsp_payload = b'{"error":"nxar_missing"}'
                             else:
                                 desc_g, blob_g = got
-                                rsp_parts = (struct.pack("<II", len(desc_g), len(blob_g)), desc_g, blob_g)
+                                hdr_g = struct.pack("<II", len(desc_g), len(blob_g))
+                                raw_len_g = len(hdr_g) + len(desc_g) + len(blob_g)
+                                if sess.get("same_host") and raw_len_g >= SHM_THRESHOLD_BYTES:
+                                    slab = self._ensure_shm_tx()
+                                    slot = slab.write((hdr_g, desc_g, blob_g))
+                                    if slot is not None:
+                                        off, sz = slot
+                                        rsp_ctrl |= FLAG_SHM_REF
+                                        rsp_payload = pack_shm_ref(slab.name, off, sz)
+                                        rsp_mac_data = slab.read_view(off, sz)
+                                    else:
+                                        rsp_parts = (hdr_g, desc_g, blob_g)
+                                else:
+                                    rsp_parts = (hdr_g, desc_g, blob_g)
                         elif hdr.op == OP_NEXTER_JOB:
                             status, rsp_payload = await asyncio.to_thread(self._handle_nexter_job, payload)
                         elif hdr.op == OP_TIER_MIGRATE:
@@ -1059,6 +1146,9 @@ class NexusWorkerServer:
                     comp_ms,
                     sess["session_key"] if self.require_auth else None,
                     rsp_parts=rsp_parts,
+                    mac_scheme=str(sess.get("mac_scheme", "hmac_sha256")),
+                    ctrl_flags=rsp_ctrl,
+                    mac_data=rsp_mac_data,
                 )
 
                 if should_shutdown and self._stop_event is not None:
@@ -1078,9 +1168,15 @@ class NexusWorkerServer:
 
     async def start(self) -> None:
         self._stop_event = asyncio.Event()
-        self._server = await asyncio.start_server(
-            self._handle_client, self.host, self.bound_port, limit=64 * 1024 * 1024
-        )
+        if self.host in LOCAL_HOST_NAMES:
+            raw_sock = create_tuned_loopback_socket(self.host, self.bound_port, is_server=True)
+            self._server = await asyncio.start_server(
+                self._handle_client, sock=raw_sock, limit=64 * 1024 * 1024
+            )
+        else:
+            self._server = await asyncio.start_server(
+                self._handle_client, self.host, self.bound_port, limit=64 * 1024 * 1024
+            )
         sockets = self._server.sockets
         if sockets:
             self.port = int(sockets[0].getsockname()[1])
@@ -1122,6 +1218,10 @@ class NexusWorkerServer:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+        if self._shm_tx is not None:
+            self._shm_tx.close()
+            self._shm_tx = None
+        close_shm_cache(self._shm_rx_cache)
         self.vault.close()
 
 

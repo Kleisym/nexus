@@ -60,7 +60,7 @@ class JacobiLookaheadPool:
         if not cont:
             return
         prev = table.get(key)
-        if prev is None or len(cont) >= len(prev):
+        if prev is None or len(cont) >= 4 or len(cont) >= len(prev):
             if prev is not None:
                 del table[key]
             table[key] = cont
@@ -223,11 +223,21 @@ class NexusSpecEngine:
         persist_path: Optional[str] = None,
         adaptive_horizon: bool = True,
         enable_eagle: Optional[bool] = None,
+        has_recurrent_state: bool = False,
+        ssm_state_bytes: int = 0,
+        max_ssm_copy_bytes: int = 1024 * 1024,
+        big_little_heterogeneous: bool = False,
+        auto_calibrate_m1: Optional[bool] = None,
     ) -> None:
         self.max_draft = max(1, int(max_draft))
         self.eagle_dim = int(eagle_dim)
         self.adaptive_horizon = bool(adaptive_horizon)
         self.enable_eagle = (embed_lookup_fn is not None) if enable_eagle is None else bool(enable_eagle)
+        self.has_recurrent_state = bool(has_recurrent_state)
+        self.ssm_state_bytes = max(0, int(ssm_state_bytes))
+        self.max_ssm_copy_bytes = max(0, int(max_ssm_copy_bytes))
+        self.big_little_heterogeneous = bool(big_little_heterogeneous)
+        self.auto_calibrate_m1 = auto_calibrate_m1
         self._embed_lookup = embed_lookup_fn or _make_hashed_embed_fn(self.eagle_dim)
         self.hyper_sam = HyperSamMemory(persist_path=persist_path)
         self.sam = self.hyper_sam.live_sam
@@ -252,6 +262,8 @@ class NexusSpecEngine:
         self.spec_paused: bool = False
         self.cooldown_left: int = 0
         self.pause_events: int = 0
+        self._pause_backoff_level: int = 0
+        self._spec_verify_calls: int = 0
 
         # Lazy draft-KV sync tracker
         self.synced_pos: int = 0
@@ -282,6 +294,8 @@ class NexusSpecEngine:
             self.ema_alpha = 0.5
             self.spec_paused = False
             self.cooldown_left = 0
+            self._pause_backoff_level = 0
+            self._spec_verify_calls = 0
 
     def _observe_hidden_transitions(self, prev_tok: Optional[int], tokens: Sequence[int]) -> None:
         if not tokens:
@@ -331,6 +345,50 @@ class NexusSpecEngine:
                     break
         return draft[:k], used
 
+    def _validate_sam_continuation(self, seq_tail: Sequence[int], cand: list[int], max_len: int) -> list[int]:
+        """Validate copied SAM tokens against strictly dominant hyper_sam ngram3 counts (KL == 0)."""
+        if not cand or max_len <= 0 or not self.hyper_sam.ngram3:
+            return cand[:max_len]
+        ngram3 = self.hyper_sam.ngram3
+        ctx = list(seq_tail[-16:])
+        out: list[int] = []
+        cur_cand = cand
+        i = 0
+        while i < len(cur_cand) and len(out) < max_len:
+            tok = int(cur_cand[i])
+            if len(ctx) >= 3:
+                d3 = ngram3.get((int(ctx[-3]), int(ctx[-2]), int(ctx[-1])))
+                if d3:
+                    best_t, best_c = max(d3.items(), key=lambda kv: kv[1])
+                    tot = sum(d3.values())
+                    if best_t != tok and best_c >= 2 and (best_c / tot) >= 0.65:
+                        tok = int(best_t)
+                        out.append(tok)
+                        ctx.append(tok)
+                        rem_len = max_len - len(out)
+                        if rem_len > 0:
+                            re_tail = ctx[-16:]
+                            re_cand, re_mlen = self.sam.propose(re_tail, max_len=rem_len, min_match=2)
+                            if re_cand and re_mlen >= 2:
+                                cur_cand = re_cand
+                                i = 0
+                                continue
+                            h_cand, _ = self.hyper_sam.propose_chain(
+                                re_tail,
+                                max_len=rem_len,
+                                skip_live_sam=True,
+                            )
+                            if h_cand:
+                                cur_cand = h_cand
+                                i = 0
+                                continue
+                        i += 1
+                        continue
+            out.append(tok)
+            ctx.append(tok)
+            i += 1
+        return out
+
     def _update_breakeven_gate(
         self,
         *,
@@ -338,6 +396,7 @@ class NexusSpecEngine:
         emitted_len: int,
         accepted_len: int,
         verify_ms: float,
+        verify_calls: Optional[int] = None,
     ) -> None:
         decay = 0.75
         if draft_len == 0:
@@ -348,6 +407,7 @@ class NexusSpecEngine:
                     self.spec_paused = False
             return
 
+        self._spec_verify_calls += 1
         step_alpha = float(accepted_len) / float(max(1, draft_len))
         self.ema_alpha = decay * self.ema_alpha + (1.0 - decay) * step_alpha
         self.ema_emit = decay * self.ema_emit + (1.0 - decay) * float(emitted_len)
@@ -355,13 +415,22 @@ class NexusSpecEngine:
 
         if self.ema_t_m1 > 0.0:
             cost_per_tok = self.ema_t_ver / max(1.0, self.ema_emit)
-            if not self.spec_paused and cost_per_tok > self.ema_t_m1 * 1.04:
+            vc = self._spec_verify_calls if verify_calls is None else int(verify_calls)
+            if (
+                not self.spec_paused
+                and cost_per_tok > self.ema_t_m1 * 1.04
+                and (self.ema_alpha < 0.35 or vc >= 4)
+            ):
                 self.spec_paused = True
-                self.cooldown_left = 24 if self.ema_alpha < 0.45 else 12
+                backoff_steps = (24, 64, 256)
+                lvl = min(self._pause_backoff_level, len(backoff_steps) - 1)
+                self.cooldown_left = backoff_steps[lvl]
+                self._pause_backoff_level = min(self._pause_backoff_level + 1, len(backoff_steps) - 1)
                 self.pause_events += 1
             elif self.spec_paused and cost_per_tok <= self.ema_t_m1 * 0.96:
                 self.spec_paused = False
                 self.cooldown_left = 0
+                self._pause_backoff_level = 0
 
     @staticmethod
     def _call_target(
@@ -405,13 +474,21 @@ class NexusSpecEngine:
         budget = min(max(2, int(max_nodes)), 63)
 
         seq_tail = list(seq[-16:])
-        sam_cand, sam_mlen = self.sam.propose(seq_tail, max_len=max_depth, min_match=2)
-        if not sam_cand:
-            sam_cand, sam_mlen = self.sam.propose(seq_tail, max_len=max_depth, min_match=1)
+        sam_raw, sam_mlen = self.sam.propose(seq_tail, max_len=max_depth, min_match=2)
+        if not sam_raw:
+            sam_raw, sam_mlen = self.sam.propose(seq_tail, max_len=max_depth, min_match=1)
+        sam_cand = self._validate_sam_continuation(seq_tail, sam_raw, max_depth) if sam_raw else []
+        sam_modified = sam_cand != sam_raw
 
-        # Fast path for strong linear chain filling budget without MoE pruning.
+        # Only short-circuit linearly when the single chain already fills the entire node budget.
         chain_cap = min(max_depth, budget - 1)
-        if hot_experts is None and sam_mlen >= 3 and len(sam_cand) >= chain_cap:
+        if (
+            hot_experts is None
+            and not sam_modified
+            and sam_mlen >= 3
+            and len(sam_cand) >= chain_cap
+            and (1 + chain_cap) >= budget
+        ):
             parent = 0
             for tok in sam_cand[:chain_cap]:
                 parent = tree.add_child(parent, int(tok), is_sam=True)
@@ -424,26 +501,28 @@ class NexusSpecEngine:
         )
         jac_cand = self.jacobi.propose(seq_tail, max_len=max_depth)
         eagle_cand: list[int] = []
+        eagle_alt_cand: list[int] = []
         if self._eagle_ready():
             h_start = self._last_hidden if self._last_hidden is not None else self._embed_lookup(root_tok)
-            eagle_pairs = self.eagle.draft_chain(h_start, root_tok, k_steps=min(4, max_depth), min_conf=0.20)
-            eagle_cand = [tok for tok, _ in eagle_pairs]
+            h_nxt, top2 = self.eagle.predict_next(h_start, root_tok, topk=2)
+            if top2 and top2[0][1] >= 0.20:
+                eagle_pairs = self.eagle.draft_chain(h_nxt, top2[0][0], k_steps=max(0, min(4, max_depth) - 1), min_conf=0.20)
+                eagle_cand = [top2[0][0], *(tok for tok, _ in eagle_pairs)]
+                if len(top2) >= 2 and top2[1][1] >= 0.15:
+                    alt_pairs = self.eagle.draft_chain(h_nxt, top2[1][0], k_steps=max(0, min(3, max_depth) - 1), min_conf=0.20)
+                    eagle_alt_cand = [top2[1][0], *(tok for tok, _ in alt_pairs)]
 
-        # Insert branches sharing common prefixes cleanly in topological order
-        branches: list[tuple[list[int], bool, float]] = [
-            (sam_cand, True, 0.85),
+        # Insert branches sharing common prefixes cleanly in topological order.
+        branches: list[tuple[list[int], bool, float]] = [(sam_cand, True, 0.88)]
+        if sam_modified and sam_raw:
+            branches.append((sam_raw, True, 0.68))
+        branches.extend([
             (hsam_cand, True, 0.65),
             (jac_cand, True, 0.55),
-            (eagle_cand, False, 0.40),
-        ]
-        # Single-branch fast path skips prefix-dedup and probability bookkeeping.
+            (eagle_cand, False, 0.42),
+            (eagle_alt_cand, False, 0.28),
+        ])
         non_empty = [br for br in branches if br[0]]
-        if hot_experts is None and len(non_empty) == 1:
-            chain, is_sam, _ = non_empty[0]
-            parent = 0
-            for tok in chain[:chain_cap]:
-                parent = tree.add_child(parent, int(tok), is_sam=is_sam)
-            return tree
 
         node_probs: list[float] = [1.0]
         child_lookup: dict[tuple[int, int], int] = {}
@@ -465,6 +544,81 @@ class NexusSpecEngine:
                 p_acc *= base_p
                 node_probs.append(p_acc)
                 parent = nid
+
+        # EAGLE-2 style confidence-guided expansion at disagreement points using spare budget.
+        if tree.num_nodes < budget and (self.hyper_sam.ngram3 or self.hyper_sam.ngram2):
+            ngram3 = self.hyper_sam.ngram3
+            ngram2 = self.hyper_sam.ngram2
+            primary_chain = sam_cand or hsam_cand or jac_cand
+            walk_ctx = list(seq_tail)
+            parent = 0
+            runner_ups: list[tuple[float, int, int, list[int]]] = []
+            for depth_i in range(min(max_depth, len(primary_chain) + 1)):
+                if tree.num_nodes >= budget:
+                    break
+                seen_kids = {tree.token_ids[ch] for ch in tree.children[parent]}
+                d_tbl: Optional[dict[int, int]] = None
+                if len(walk_ctx) >= 3:
+                    d_tbl = ngram3.get((int(walk_ctx[-3]), int(walk_ctx[-2]), int(walk_ctx[-1])))
+                if not d_tbl and len(walk_ctx) >= 2:
+                    d_tbl = ngram2.get((int(walk_ctx[-2]), int(walk_ctx[-1])))
+                if d_tbl:
+                    tot = sum(d_tbl.values())
+                    if tot > 0:
+                        for alt_tok, alt_c in sorted(d_tbl.items(), key=lambda kv: kv[1], reverse=True)[:3]:
+                            ati = int(alt_tok)
+                            if ati in seen_kids:
+                                continue
+                            share = float(alt_c) / float(tot)
+                            if alt_c >= 2 or (tot <= 4 and share >= 0.25):
+                                runner_ups.append((node_probs[parent] * share, parent, depth_i, [ati]))
+                if depth_i >= len(primary_chain):
+                    break
+                nxt_tok = int(primary_chain[depth_i])
+                nxt_nid = child_lookup.get((parent, nxt_tok))
+                if nxt_nid is None:
+                    break
+                walk_ctx.append(nxt_tok)
+                parent = nxt_nid
+
+            runner_ups.sort(key=lambda item: item[0], reverse=True)
+            for conf_p, br_parent, br_depth, seed_toks in runner_ups:
+                if tree.num_nodes >= budget or br_depth >= max_depth:
+                    break
+                alt_tok = seed_toks[0]
+                if (br_parent, alt_tok) in child_lookup:
+                    continue
+                alt_nid = tree.add_child(br_parent, alt_tok, is_sam=True)
+                child_lookup[(br_parent, alt_tok)] = alt_nid
+                node_probs.append(conf_p)
+                rem_d = max_depth - br_depth - 1
+                if rem_d > 0 and tree.num_nodes < budget:
+                    # Reconstruct short prefix for extending the alternate branch.
+                    prefix_rev: list[int] = [alt_tok]
+                    p_walk = br_parent
+                    while p_walk > 0 and len(prefix_rev) < 16:
+                        prefix_rev.append(tree.token_ids[p_walk])
+                        p_walk = tree.parents[p_walk]
+                    ext_tail = (seq_tail + list(reversed(prefix_rev)))[-16:]
+                    ext, _ = self.sam.propose(ext_tail, max_len=min(rem_d, 4), min_match=2)
+                    if not ext:
+                        ext, _ = self.hyper_sam.propose_chain(ext_tail, max_len=min(rem_d, 4), skip_live_sam=True)
+                    cur_p = alt_nid
+                    cur_prob = conf_p
+                    for et in ext:
+                        if tree.num_nodes >= budget:
+                            break
+                        eti = int(et)
+                        ex_nid = child_lookup.get((cur_p, eti))
+                        if ex_nid is not None:
+                            cur_p = ex_nid
+                            cur_prob = node_probs[cur_p]
+                            continue
+                        cur_nid = tree.add_child(cur_p, eti, is_sam=True)
+                        child_lookup[(cur_p, eti)] = cur_nid
+                        cur_prob *= 0.7
+                        node_probs.append(cur_prob)
+                        cur_p = cur_nid
 
         # Optional routing-coalesced MoE pruning of the draft tree
         if hot_experts is not None and tree.num_nodes > 2:
@@ -509,11 +663,27 @@ class NexusSpecEngine:
         return_stats: bool = False,
         keep_cross_turn: bool = True,
         adaptive_horizon: Optional[bool] = None,
+        has_recurrent_state: Optional[bool] = None,
+        ssm_state_bytes: Optional[int] = None,
+        max_ssm_copy_bytes: Optional[int] = None,
+        big_little_heterogeneous: Optional[bool] = None,
+        auto_calibrate_m1: Optional[bool] = None,
     ) -> list[int] | tuple[list[int], dict[str, Any]]:
         """Generate up to `max_new_tokens` tokens with exact `KL == 0` linear verification."""
         eff_max_draft = self.max_draft if max_draft is None else max(1, int(max_draft))
+        eff_max_streak_cap = max(eff_max_draft, min(32, eff_max_draft * 4))
         use_adaptive = self.adaptive_horizon if adaptive_horizon is None else bool(adaptive_horizon)
-        ramp_step = max(1, (eff_max_draft + 1) // 2)
+        eff_has_recurrent = self.has_recurrent_state if has_recurrent_state is None else bool(has_recurrent_state)
+        eff_ssm_bytes = self.ssm_state_bytes if ssm_state_bytes is None else max(0, int(ssm_state_bytes))
+        eff_max_ssm_bytes = self.max_ssm_copy_bytes if max_ssm_copy_bytes is None else max(0, int(max_ssm_copy_bytes))
+        eff_big_little = self.big_little_heterogeneous if big_little_heterogeneous is None else bool(big_little_heterogeneous)
+        raw_auto_cal = self.auto_calibrate_m1 if auto_calibrate_m1 is None else auto_calibrate_m1
+        eff_auto_cal = (eff_big_little or max_new_tokens >= 128) if raw_auto_cal is None else bool(raw_auto_cal)
+        bypass_reason: Optional[str] = (
+            "recurrent_ssm_state"
+            if (eff_has_recurrent or eff_ssm_bytes > eff_max_ssm_bytes)
+            else None
+        )
         cur_cap = eff_max_draft
         accept_streak = 0
         rng = np.random.default_rng(seed)
@@ -548,8 +718,16 @@ class NexusSpecEngine:
             rem = max_new_tokens - len(generated)
             arm_name = ""
 
-            if self.spec_paused:
+            if bypass_reason is not None:
                 draft: list[int] = []
+                used_strat = "bypass_ssm_m1"
+                td_ms = 0.0
+            elif eff_auto_cal and self.ema_t_m1 <= 0.0 and verify_calls == 0:
+                draft = []
+                used_strat = "calibrate_m1"
+                td_ms = 0.0
+            elif self.spec_paused:
+                draft = []
                 used_strat = "paused_m1"
                 td_ms = 0.0
             else:
@@ -567,6 +745,8 @@ class NexusSpecEngine:
 
                 seq_tail = seq[-16:]
                 sam_cand, sam_mlen = self.sam.propose(seq_tail, max_len=k, min_match=2)
+                if sam_cand:
+                    sam_cand = self._validate_sam_continuation(seq_tail, sam_cand, k)
                 if len(sam_cand) == k and sam_mlen >= 3:
                     draft = sam_cand
                     used_strat = "sam"
@@ -575,6 +755,10 @@ class NexusSpecEngine:
                     cands: dict[str, list[int]] = {}
                     if sam_cand:
                         cands["sam"] = sam_cand
+                    else:
+                        sam_fb, _ = self.sam.propose(seq_tail, max_len=k, min_match=1)
+                        if sam_fb:
+                            cands["sam"] = self._validate_sam_continuation(seq_tail, sam_fb, k)
                     hsam_cand, _ = self.hyper_sam.propose_chain(
                         seq_tail,
                         max_len=k,
@@ -585,10 +769,6 @@ class NexusSpecEngine:
                     jac_cand = self.jacobi.propose(seq_tail, max_len=k)
                     if jac_cand:
                         cands["jacobi"] = jac_cand
-                    if "sam" not in cands:
-                        sam_fb, _ = self.sam.propose(seq_tail, max_len=k, min_match=1)
-                        if sam_fb:
-                            cands["sam"] = sam_fb
                     if seq_tail and self._eagle_ready():
                         h_start = self._last_hidden if self._last_hidden is not None else self._embed_lookup(int(seq_tail[-1]))
                         pairs = self.eagle.draft_chain(h_start, int(seq_tail[-1]), k_steps=k, min_conf=0.20)
@@ -623,7 +803,7 @@ class NexusSpecEngine:
                 if use_adaptive:
                     if accepted == len(draft):
                         accept_streak += 1
-                        cur_cap = min(eff_max_draft * 2, eff_max_draft + ramp_step * accept_streak)
+                        cur_cap = min(eff_max_streak_cap, eff_max_draft * (1 + accept_streak))
                     else:
                         accept_streak = 0
                         cur_cap = eff_max_draft
@@ -635,6 +815,7 @@ class NexusSpecEngine:
                 emitted_len=len(emitted),
                 accepted_len=accepted,
                 verify_ms=tv_ms,
+                verify_calls=verify_calls,
             )
 
             stopped = False
@@ -681,6 +862,8 @@ class NexusSpecEngine:
             "spec_paused": self.spec_paused,
             "cooldown_left": self.cooldown_left,
             "pause_events": self.pause_events,
+            "pause_backoff_level": self._pause_backoff_level,
+            "spec_bypass_reason": bypass_reason,
             "ema_t_m1_ms": round(self.ema_t_m1, 4),
             "ema_t_ver_ms": round(self.ema_t_ver, 4),
             "elapsed_ms": round(elapsed_ms, 2),
@@ -709,15 +892,31 @@ class NexusSpecEngine:
         expert_predictor_fn: Optional[Callable[[int, int], frozenset[int]]] = None,
         return_stats: bool = True,
         adaptive_horizon: Optional[bool] = None,
+        has_recurrent_state: Optional[bool] = None,
+        ssm_state_bytes: Optional[int] = None,
+        max_ssm_copy_bytes: Optional[int] = None,
+        big_little_heterogeneous: Optional[bool] = None,
+        auto_calibrate_m1: Optional[bool] = None,
     ) -> list[int] | tuple[list[int], dict[str, Any]]:
         """Multi-branch speculative tree decoding with exact `KL == 0` verification."""
         rng = np.random.default_rng(seed)
         is_two_arg = _takes_two_args(target_tree_fn)
         use_adaptive = self.adaptive_horizon if adaptive_horizon is None else bool(adaptive_horizon)
+        eff_has_recurrent = self.has_recurrent_state if has_recurrent_state is None else bool(has_recurrent_state)
+        eff_ssm_bytes = self.ssm_state_bytes if ssm_state_bytes is None else max(0, int(ssm_state_bytes))
+        eff_max_ssm_bytes = self.max_ssm_copy_bytes if max_ssm_copy_bytes is None else max(0, int(max_ssm_copy_bytes))
+        eff_big_little = self.big_little_heterogeneous if big_little_heterogeneous is None else bool(big_little_heterogeneous)
+        raw_auto_cal = self.auto_calibrate_m1 if auto_calibrate_m1 is None else auto_calibrate_m1
+        eff_auto_cal = (eff_big_little or max_new_tokens >= 128) if raw_auto_cal is None else bool(raw_auto_cal)
+        bypass_reason: Optional[str] = (
+            "recurrent_ssm_state"
+            if (eff_has_recurrent or eff_ssm_bytes > eff_max_ssm_bytes)
+            else None
+        )
         eff_max_depth = max(1, int(max_depth))
         eff_max_nodes = min(63, max(2, int(max_nodes)))
-        depth_step = max(1, (eff_max_depth + 1) // 2)
-        node_step = max(1, (eff_max_nodes + 1) // 2)
+        eff_depth_cap = max(eff_max_depth, min(32, eff_max_depth * 4))
+        eff_node_cap = min(63, max(eff_max_nodes, eff_max_nodes * 4))
         cur_max_depth = eff_max_depth
         cur_max_nodes = eff_max_nodes
         accept_streak = 0
@@ -747,7 +946,11 @@ class NexusSpecEngine:
 
         while len(generated) < max_new_tokens:
             rem = max_new_tokens - len(generated)
-            allow_tree = not self.spec_paused
+            allow_tree = (
+                bypass_reason is None
+                and not self.spec_paused
+                and not (eff_auto_cal and self.ema_t_m1 <= 0.0 and verify_calls == 0)
+            )
             if allow_tree and is_moe and total_experts > 0:
                 gate = moe_spec_gate(
                     resident_experts=resident_experts,
@@ -793,11 +996,10 @@ class NexusSpecEngine:
             if use_adaptive:
                 if draft_nodes > 0 and accepted_draft >= min(cur_max_depth, rem):
                     accept_streak += 1
-                    cur_max_depth = min(eff_max_depth * 2, eff_max_depth + depth_step * accept_streak)
+                    cur_max_depth = min(eff_depth_cap, eff_max_depth * (1 + accept_streak))
                     cur_max_nodes = min(
-                        63,
-                        max(eff_max_nodes * 2, cur_max_depth + 1),
-                        eff_max_nodes + node_step * accept_streak,
+                        eff_node_cap,
+                        max(cur_max_depth + 1, eff_max_nodes * (1 + accept_streak)),
                     )
                 else:
                     accept_streak = 0
@@ -808,6 +1010,7 @@ class NexusSpecEngine:
                 emitted_len=len(emitted),
                 accepted_len=accepted_draft,
                 verify_ms=tv_ms,
+                verify_calls=verify_calls,
             )
 
             prefix_len = max(0, len(seq) - 1)
@@ -860,6 +1063,8 @@ class NexusSpecEngine:
             "synced_pos": self.synced_pos,
             "spec_paused": self.spec_paused,
             "cooldown_left": self.cooldown_left,
+            "pause_backoff_level": self._pause_backoff_level,
+            "spec_bypass_reason": bypass_reason,
             "elapsed_ms": round(elapsed_ms, 2),
             "kl_mode": "exact_kl_zero_tree",
         }

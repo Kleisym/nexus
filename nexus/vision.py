@@ -71,12 +71,12 @@ def visionzip_compress(
         return tokens, {"orig_tokens": n, "kept_tokens": n, "dominant": k_dom, "contextual": rem, "compression_x": 1.0}
 
     _, dom_idx = torch.topk(scores, k=k_dom, dim=-1, largest=True, sorted=keep_cls)
-    if b == 1:
-        dom_tokens = tokens.index_select(dim=1, index=dom_idx[0])
-    else:
-        dom_tokens = torch.gather(tokens, dim=1, index=dom_idx.unsqueeze(-1).expand(-1, -1, d))
 
     if k_ctx == 0:
+        if b == 1:
+            dom_tokens = tokens.index_select(dim=1, index=dom_idx[0])
+        else:
+            dom_tokens = torch.gather(tokens, dim=1, index=dom_idx.unsqueeze(-1).expand(-1, -1, d))
         return dom_tokens, {
             "orig_tokens": n,
             "kept_tokens": k_dom,
@@ -99,18 +99,23 @@ def visionzip_compress(
         sim = torch.mm(bg_f, anc_norm.t())
         assign = sim.argmax(dim=-1)
 
-        ctx_sum = torch.zeros((k_ctx, d), device=tokens.device, dtype=acc_dtype)
-        ctx_sum.index_add_(0, assign, bg_tokens.to(acc_dtype))
-        ctx_cnt = torch.bincount(assign, minlength=k_ctx).to(acc_dtype).unsqueeze(-1)
-        empty_mask = ctx_cnt == 0
-        ctx_sum.div_(ctx_cnt.clamp_min_(1.0))
-        if empty_mask.any():
-            ctx_sum = torch.where(empty_mask, anchors.to(acc_dtype), ctx_sum)
+        # Single BLAS SGEMM contextual pooling (empty clusters mapped directly inside W).
+        w_pool = torch.zeros((k_ctx, rem), device=tokens.device, dtype=acc_dtype)
+        w_pool.scatter_(0, assign.unsqueeze(0), 1.0)
+        counts = w_pool.sum(dim=1, keepdim=True)
+        empty_idx = torch.nonzero(counts.squeeze(-1) == 0, as_tuple=False).squeeze(-1)
+        if empty_idx.numel() > 0:
+            w_pool[empty_idx, anchor_pos.index_select(0, empty_idx)] = 1.0
+        w_pool.div_(counts.clamp_min_(1.0))
 
         out = tokens.new_empty((1, k_dom + k_ctx, d))
-        out[0, :k_dom].copy_(dom_tokens[0])
-        out[0, k_dom:].copy_(ctx_sum.to(tokens.dtype))
+        torch.index_select(tokens[0], 0, dom_idx[0], out=out[0, :k_dom])
+        if tokens.dtype == acc_dtype:
+            torch.mm(w_pool, bg_tokens, out=out[0, k_dom:])
+        else:
+            out[0, k_dom:].copy_(torch.mm(w_pool, bg_f).to(tokens.dtype))
     else:
+        dom_tokens = torch.gather(tokens, dim=1, index=dom_idx.unsqueeze(-1).expand(-1, -1, d))
         bg_idx = torch.nonzero(is_bg, as_tuple=False)[:, 1].view(b, rem)
         bg_tokens = torch.gather(tokens, dim=1, index=bg_idx.unsqueeze(-1).expand(-1, -1, d))
         anchors = bg_tokens.index_select(dim=1, index=anchor_pos)
@@ -227,9 +232,12 @@ def tome_bipartite_merge(
     if (nw & 1) == 0:
         src_m, dst_m = met_norm.reshape(b, half, 2, dm).unbind(dim=2)
         even_t, odd_t = work_tok.reshape(b, half, 2, d).unbind(dim=2)
+        src_m = src_m.contiguous()
+        dst_m = dst_m.contiguous()
     else:
         src_main, dst_m = met_norm[:, :-1, :].reshape(b, half, 2, dm).unbind(dim=2)
-        src_m = torch.cat((src_main, met_norm[:, -1:, :]), dim=1)
+        src_m = torch.cat((src_main, met_norm[:, -1:, :]), dim=1).contiguous()
+        dst_m = dst_m.contiguous()
         even_t_main, odd_t = work_tok[:, :-1, :].reshape(b, half, 2, d).unbind(dim=2)
         even_t = torch.cat((even_t_main, work_tok[:, -1:, :]), dim=1)
 
@@ -243,8 +251,8 @@ def tome_bipartite_merge(
         scores = torch.mm(src_m[0], dst_m[0].t())
         node_max, node_idx = scores.max(dim=-1)
         if keep_len == 0:
-            merge_i = torch.arange(src_len, dtype=torch.long, device=tokens.device)
-            keep_i = merge_i[:0]
+            merge_i = None
+            keep_i = None
         else:
             _, merge_i = torch.topk(node_max, k=r_actual, largest=True, sorted=False)
             keep_mask = torch.ones(src_len, dtype=torch.bool, device=tokens.device)
@@ -252,15 +260,19 @@ def tome_bipartite_merge(
             keep_i = torch.nonzero(keep_mask, as_tuple=False).squeeze(-1)
         e0 = even_t[0]
         o0 = odd_t[0]
-        src_merge = e0.index_select(dim=0, index=merge_i)
-        dst_targets = node_idx.index_select(dim=0, index=merge_i)
+        if merge_i is None:
+            src_merge = e0
+            dst_targets = node_idx
+        else:
+            src_merge = e0.index_select(dim=0, index=merge_i)
+            dst_targets = node_idx.index_select(dim=0, index=merge_i)
         tok_is_acc = tokens.dtype == acc_dtype
 
         if not use_sizes:
             out_tok = tokens.new_empty((1, out_len, d))
             if cls_tok is not None:
                 out_tok[0, :1].copy_(cls_tok[0])
-            if keep_len > 0:
+            if keep_len > 0 and keep_i is not None:
                 torch.index_select(e0, 0, keep_i, out=out_tok[0, cls_len : cls_len + keep_len])
             dst_cnt = torch.bincount(dst_targets, minlength=dst_len).to(acc_dtype).add_(1.0)
             dst_view = out_tok[0, cls_len + keep_len :]
@@ -278,14 +290,14 @@ def tome_bipartite_merge(
         assert work_sz is not None
         src_sz_1 = work_sz[0, ::2, :]
         dst_sz_1 = work_sz[0, 1::2, :]
-        src_merge_sz = src_sz_1.index_select(dim=0, index=merge_i)
+        src_merge_sz = src_sz_1 if merge_i is None else src_sz_1.index_select(dim=0, index=merge_i)
 
         out_tok = tokens.new_empty((1, out_len, d))
         out_sz = work_sz.new_empty((1, out_len, 1))
         if cls_tok is not None and cls_size is not None:
             out_tok[0, :1].copy_(cls_tok[0])
             out_sz[0, :1].copy_(cls_size[0])
-        if keep_len > 0:
+        if keep_len > 0 and keep_i is not None:
             torch.index_select(e0, 0, keep_i, out=out_tok[0, cls_len : cls_len + keep_len])
             torch.index_select(src_sz_1, 0, keep_i, out=out_sz[0, cls_len : cls_len + keep_len])
         dst_sz_out = out_sz[0, cls_len + keep_len :]
@@ -541,20 +553,15 @@ def temporal_dedup_frames(
         inv_norm = torch.linalg.vector_norm(ft, dim=-1).clamp_min_(1e-6).reciprocal_()
         keep_mask = torch.zeros((t_len, n_patches), dtype=torch.bool, device=frames_tokens.device)
         thresh = float(cos_thresh)
-        buf = torch.empty((n_patches, d_dim), device=ft.device, dtype=ft.dtype)
-        dots_buf = torch.empty((n_patches,), device=ft.device, dtype=ft.dtype)
         kf_count = 0
         for kf in range(0, t_len, step):
             end = min(t_len, kf + step)
             keep_mask[kf] = True
             kf_count += 1
-            ref = ft[kf]
-            inv_ref = inv_norm[kf]
-            for t in range(kf + 1, end):
-                torch.mul(ft[t], ref, out=buf)
-                torch.sum(buf, dim=-1, out=dots_buf)
-                dots_buf.mul_(inv_norm[t]).mul_(inv_ref)
-                torch.lt(dots_buf, thresh, out=keep_mask[t])
+            if kf + 1 < end:
+                dots = torch.einsum("tnd,nd->tn", ft[kf + 1 : end], ft[kf])
+                dots.mul_(inv_norm[kf + 1 : end]).mul_(inv_norm[kf])
+                torch.lt(dots, thresh, out=keep_mask[kf + 1 : end])
 
         row_counts = keep_mask.sum(dim=1).tolist()
         flat_idx = keep_mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
@@ -607,6 +614,37 @@ def temporal_dedup_frames(
         "frames": frame_meta,
     }
     return packed_tokens, metadata, stats
+
+
+def pack_video_windows(
+    packed_tokens: torch.Tensor,
+    max_window: int = 256,
+    *,
+    pad_value: float = 0.0,
+) -> tuple[torch.Tensor, int]:
+    """Losslessly pack flat `[T_kept, D]` tokens into `[n_win, win, D]` windows.
+
+    Pads only the trailing window so all `T_kept` original tokens are recovered
+    verbatim via `windows.reshape(-1, D)[:valid_len]`.
+
+    Returns:
+        `(windows, valid_len)` with `windows.shape == (n_win, win, D)`.
+    """
+    if packed_tokens.ndim != 2:
+        raise ValueError(f"Expected 2D [T_kept, D] packed_tokens, got {tuple(packed_tokens.shape)}")
+    t_kept, d_dim = packed_tokens.shape
+    win = max(1, int(max_window))
+    if t_kept == 0:
+        return packed_tokens.new_empty((0, win, d_dim)), 0
+    if t_kept <= win:
+        return packed_tokens.unsqueeze(0), int(t_kept)
+    n_win = (t_kept + win - 1) // win
+    padded_len = n_win * win
+    if padded_len == t_kept:
+        return packed_tokens.contiguous().view(n_win, win, d_dim), int(t_kept)
+    windows = packed_tokens.new_full((padded_len, d_dim), pad_value)
+    windows[:t_kept].copy_(packed_tokens)
+    return windows.view(n_win, win, d_dim), int(t_kept)
 
 
 def reconstruct_frames(packed_tokens: torch.Tensor, metadata: Mapping[str, Any]) -> torch.Tensor:
@@ -1158,6 +1196,7 @@ class NexusVisionAccelerator:
 __all__ = [
     "NexusVisionAccelerator",
     "fastv_prune_tokens",
+    "pack_video_windows",
     "proportional_attention_bias",
     "reconstruct_frames",
     "temporal_dedup_frames",

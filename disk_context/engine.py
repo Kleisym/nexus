@@ -33,6 +33,7 @@ from typing import Any, Optional, Sequence
 import numpy as np
 
 from .codecs import (
+    CODEC_DELTA_BP,
     CODEC_RANS_LOHI,
     CODEC_RAW,
     CODEC_ZEXP_COMPACT,
@@ -69,7 +70,7 @@ TIER_L2_COMPRESSED = 2
 TIER_L3_DISK = 3
 
 # Exact C-ABI layout matching nexus_c_api.h NexusDiskPageDesc (32 bytes)
-_NATIVE_DISK_CODECS = frozenset((CODEC_RAW, CODEC_RANS_LOHI, CODEC_ZEXP_COMPACT))
+_NATIVE_DISK_CODECS = frozenset((CODEC_RAW, CODEC_DELTA_BP, CODEC_RANS_LOHI, CODEC_ZEXP_COMPACT))
 
 
 class _NexusDiskPageDescC(ctypes.Structure):
@@ -135,6 +136,7 @@ class DiskContextConfig:
     auto_cleanup_temp: bool = True
     compression_profile: str = PROFILE_BALANCED
     auto_compact_dead_ratio: float = 0.35
+    async_write_behind: bool = False
 
     def __post_init__(self) -> None:
         if self.kv_mode not in VALID_MODES:
@@ -157,6 +159,7 @@ class DiskContextConfig:
         self.prefetch_workers = max(1, int(self.prefetch_workers))
         self.checkpoint_interval = max(1, int(self.checkpoint_interval))
         self.auto_compact_dead_ratio = max(0.0, min(1.0, float(self.auto_compact_dead_ratio)))
+        self.async_write_behind = bool(self.async_write_behind)
 
     @classmethod
     def zero_ram_exact(cls, vault_dir: Optional[str | Path] = None, **kwargs: Any) -> DiskContextConfig:
@@ -213,6 +216,21 @@ class DiskContextConfig:
             eps_mass=1e-3,
             use_cert_prune=True,
             compression_profile=PROFILE_BALANCED,
+        )
+        return replace(base, **kwargs) if kwargs else base
+
+    @classmethod
+    def mobile_fast_l1(cls, vault_dir: Optional[str | Path] = None, **kwargs: Any) -> DiskContextConfig:
+        """Low-latency mobile L1 preset: 32 RAM pages, fast ZEXP, async write-behind."""
+        base = cls(
+            vault_dir=vault_dir,
+            kv_mode=MODE_BF16_EXACT,
+            ram_pages=32,
+            l2_budget_mb=0.0,
+            compression_profile=PROFILE_FAST,
+            async_write_behind=True,
+            sync_on_checkpoint=False,
+            auto_compact_dead_ratio=0.5,
         )
         return replace(base, **kwargs) if kwargs else base
 
@@ -652,6 +670,9 @@ class DiskContextStore:
 
         pids = [int(self._meta.page_ids[i]) for i in range(start_i, n_sealed)]
         recs = self.vault.get_records_batch(pids)
+        for rec in recs:
+            if rec.offset < 0:
+                return None
         arr = self._desc_cache_arr
         for offset_i, rec in enumerate(recs):
             idx = start_i + offset_i
@@ -796,17 +817,30 @@ class DiskContextStore:
             self.mode,
             compression_profile=self.config.compression_profile,
         )
-        pid = self.vault.write_page(
-            mode_id=self.mode_id,
-            codec_id=codec_id,
-            num_tokens=n_tok,
-            num_kv_heads=self.num_kv_heads,
-            head_dim=self.head_dim,
-            logical_bytes=int(stats["logical_bytes"]),
-            payload=payload,
-            payload_crc32=crc32,
-            layer_idx=self.layer_idx,
-        )
+        if self.config.async_write_behind:
+            pid = self.vault.append_page_async(
+                mode_id=self.mode_id,
+                codec_id=codec_id,
+                num_tokens=n_tok,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                logical_bytes=int(stats["logical_bytes"]),
+                payload=payload,
+                payload_crc32=crc32,
+                layer_idx=self.layer_idx,
+            )
+        else:
+            pid = self.vault.write_page(
+                mode_id=self.mode_id,
+                codec_id=codec_id,
+                num_tokens=n_tok,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                logical_bytes=int(stats["logical_bytes"]),
+                payload=payload,
+                payload_crc32=crc32,
+                layer_idx=self.layer_idx,
+            )
 
         tier = TIER_L3_DISK
         if self.config.ram_pages > 0:
@@ -1012,8 +1046,9 @@ class DiskContextStore:
         )
 
     def flush_to_disk(self) -> None:
-        """Seal partial tail, atomically checkpoint WAL, and save radix tree."""
+        """Seal partial tail, drain async writes, checkpoint WAL, and save radix tree."""
         self.seal()
+        self.vault.flush_background()
         self.vault.flush()
         if self.radix is not None:
             self.radix.save()
@@ -1318,7 +1353,7 @@ class DiskContextStore:
         if ffi is None and lib is None:
             return None
 
-        # Ensure all pages are strictly on disk with native-supported codecs {0, 5, 11}
+        # Ensure all pages are strictly on disk with native-supported codecs {0, 4, 5, 11}
         n_sealed = self._meta.count
         is_full_sealed = (
             len(sorted_union) == n_sealed
@@ -1343,7 +1378,7 @@ class DiskContextStore:
             if not self._desc_cache_all_native:
                 mid = desc_view["mode_id"]
                 cid = desc_view["codec_id"]
-                if not bool(np.all((mid == 1) & ((cid == 0) | (cid == 5) | (cid == 11)))):
+                if not bool(np.all((mid == 1) & ((cid == 0) | (cid == 4) | (cid == 5) | (cid == 11)))):
                     return None
 
         n_p = int(desc_view.shape[0])
@@ -2275,6 +2310,7 @@ class MultiLayerDiskContext:
     def flush_to_disk(self) -> None:
         for store in self.layers:
             store.seal()
+        self.vault.flush_background()
         self.vault.flush()
         if self.radix is not None:
             self.radix.save()

@@ -129,20 +129,13 @@ class SuffixAutomatonDrafter:
         best_match_len = 0
         best_endpos = -1
 
-        for start in range(tail_len):
-            span_len = tail_len - start
-            if span_len < mm or span_len <= best_match_len:
-                break
-            st = 0
-            ok = True
-            for tok in tail[start:]:
-                nxt = states[st].next_map.get(tok)
-                if nxt is None:
-                    ok = False
-                    break
-                st = nxt
-            if ok:
+        # O(depth) suffix-link fast path when query tail matches the live stream tail.
+        if n >= tail_len and self.tokens[n - tail_len : n] == tail:
+            st = states[self.last].link
+            while st > 0:
                 st_obj = states[st]
+                if st_obj.length < mm:
+                    break
                 if 0 <= st_obj.endpos < n - 1:
                     ep = st_obj.endpos
                 elif 0 <= st_obj.prev_endpos < n - 1:
@@ -150,25 +143,53 @@ class SuffixAutomatonDrafter:
                 else:
                     ep = -1
                 if ep >= 0:
-                    best_match_len = span_len
+                    best_match_len = min(st_obj.length, tail_len)
                     best_endpos = ep
                     break
-                lnk = st_obj.link
-                while lnk > 0 and states[lnk].length >= mm:
-                    st_l = states[lnk]
-                    if 0 <= st_l.endpos < n - 1:
-                        ep2 = st_l.endpos
-                    elif 0 <= st_l.prev_endpos < n - 1:
-                        ep2 = st_l.prev_endpos
-                    else:
-                        ep2 = -1
-                    if ep2 >= 0:
-                        best_match_len = st_l.length
-                        best_endpos = ep2
-                        break
-                    lnk = st_l.link
-                if best_endpos >= 0:
+                st = st_obj.link
+            if best_endpos < 0:
+                return [], 0
+        else:
+            for start in range(tail_len):
+                span_len = tail_len - start
+                if span_len < mm or span_len <= best_match_len:
                     break
+                st = 0
+                ok = True
+                for tok in tail[start:]:
+                    nxt = states[st].next_map.get(tok)
+                    if nxt is None:
+                        ok = False
+                        break
+                    st = nxt
+                if ok:
+                    st_obj = states[st]
+                    if 0 <= st_obj.endpos < n - 1:
+                        ep = st_obj.endpos
+                    elif 0 <= st_obj.prev_endpos < n - 1:
+                        ep = st_obj.prev_endpos
+                    else:
+                        ep = -1
+                    if ep >= 0:
+                        best_match_len = span_len
+                        best_endpos = ep
+                        break
+                    lnk = st_obj.link
+                    while lnk > 0 and states[lnk].length >= mm:
+                        st_l = states[lnk]
+                        if 0 <= st_l.endpos < n - 1:
+                            ep2 = st_l.endpos
+                        elif 0 <= st_l.prev_endpos < n - 1:
+                            ep2 = st_l.prev_endpos
+                        else:
+                            ep2 = -1
+                        if ep2 >= 0:
+                            best_match_len = st_l.length
+                            best_endpos = ep2
+                            break
+                        lnk = st_l.link
+                    if best_endpos >= 0:
+                        break
 
         if best_endpos < 0:
             return [], 0

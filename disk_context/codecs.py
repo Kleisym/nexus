@@ -98,12 +98,18 @@ _DB_PLANE_RAW = 0
 _DB_PLANE_ZLIB = 1
 _DB_PLANE_LZMA = 2
 _DB_PLANE_RANS16 = 3
+_DB_PLANE_RANS16_4L = 4
 
 # Predictors inside NXDB3001 (DELTA_BP)
 _DB_PRED_ZEXP = 0
 _DB_PRED_CH_XOR = 1
 _DB_PRED_CH_MONO_DELTA = 2
 _DB_PRED_COMPACT_MONO_DELTA = 3
+_DB_PRED_ZERO_COLLAPSE_RICE = 4
+
+_RANS_M = 4096
+_RANS_MASK = _RANS_M - 1
+_RANS_L16 = 1 << 16
 
 _GROUP_SIZE = 32
 _RANS_FALLBACK_MAGIC = b"NXRANS01"
@@ -970,12 +976,456 @@ def _try_native_delta_bp_decode_bf16(
     )
 
 
+def _rans16_normalize_counts(counts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Exact 12-bit rANS frequency normalization matching ``rans_normalize_counts`` in C++."""
+    freq = np.zeros(256, dtype=np.uint16)
+    start = np.zeros(256, dtype=np.uint16)
+    total = int(np.sum(counts))
+    if total == 0:
+        freq[0] = np.uint16(_RANS_M)
+        return freq, start
+    max_s = int(np.argmax(counts))
+    s_sum = 0
+    for s in range(256):
+        c = int(counts[s])
+        if c == 0:
+            continue
+        f = (c * _RANS_M + total // 2) // total
+        if f == 0:
+            f = 1
+        freq[s] = np.uint16(f)
+        s_sum += f
+    while s_sum > _RANS_M:
+        best = max_s
+        if int(freq[best]) <= 1:
+            best = -1
+            best_f = 0
+            for s in range(256):
+                fv = int(freq[s])
+                if fv > 1 and fv > best_f:
+                    best = s
+                    best_f = fv
+        if best < 0:
+            break
+        freq[best] = np.uint16(int(freq[best]) - 1)
+        s_sum -= 1
+    while s_sum < _RANS_M:
+        freq[max_s] = np.uint16(int(freq[max_s]) + 1)
+        s_sum += 1
+    acc = 0
+    for s in range(256):
+        start[s] = np.uint16(acc)
+        acc += int(freq[s])
+    return freq, start
+
+
+def _rans16_write_table(freq: np.ndarray) -> bytes:
+    """Write sparse (nnz <= 128) or dense 12-bit packed (384B, tag=0x8000) frequency table."""
+    nz = [s for s in range(256) if int(freq[s]) > 0]
+    nnz = len(nz)
+    if nnz <= 128:
+        out = bytearray(2 + nnz * 3)
+        struct.pack_into("<H", out, 0, nnz)
+        off = 2
+        for s in nz:
+            fv = int(freq[s])
+            out[off] = s
+            out[off + 1] = fv & 0xFF
+            out[off + 2] = (fv >> 8) & 0xFF
+            off += 3
+        return bytes(out)
+    out = bytearray(2 + 384)
+    struct.pack_into("<H", out, 0, 0x8000)
+    off = 2
+    for s in range(0, 256, 2):
+        f0 = int(freq[s])
+        f1 = int(freq[s + 1])
+        out[off] = f0 & 0xFF
+        out[off + 1] = ((f0 >> 8) & 0x0F) | ((f1 & 0x0F) << 4)
+        out[off + 2] = (f1 >> 4) & 0xFF
+        off += 3
+    return bytes(out)
+
+
+def _rans16_read_table(mv: memoryview, off: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Read sparse or dense 12-bit packed rANS16 frequency table; returns (freq, start, lut, new_off)."""
+    if off + 2 > len(mv):
+        raise KVCacheCorruptionError("Truncated RANS16_4L frequency table header")
+    (tag_nnz,) = struct.unpack_from("<H", mv, off)
+    off += 2
+    freq = np.zeros(256, dtype=np.uint16)
+    if tag_nnz & 0x8000:
+        if (tag_nnz & 0x7FFF) != 0 or off + 384 > len(mv):
+            raise KVCacheCorruptionError("Corrupt dense 12-bit RANS16_4L frequency table")
+        for s in range(0, 256, 2):
+            b0 = int(mv[off])
+            b1 = int(mv[off + 1])
+            b2 = int(mv[off + 2])
+            off += 3
+            freq[s] = np.uint16(b0 | ((b1 & 0x0F) << 8))
+            freq[s + 1] = np.uint16((b1 >> 4) | (b2 << 4))
+        total = int(np.sum(freq))
+        if total != _RANS_M:
+            raise KVCacheCorruptionError(f"Dense RANS16_4L frequency sum mismatch: {total} != {_RANS_M}")
+    else:
+        nnz = int(tag_nnz)
+        if nnz == 0 or nnz > 128 or off + nnz * 3 > len(mv):
+            raise KVCacheCorruptionError(f"Invalid sparse RANS16_4L nnz={nnz}")
+        total = 0
+        for _ in range(nnz):
+            s = int(mv[off])
+            f = int(mv[off + 1]) | (int(mv[off + 2]) << 8)
+            off += 3
+            if f == 0 or int(freq[s]) != 0:
+                raise KVCacheCorruptionError("Corrupt sparse RANS16_4L frequency entry")
+            freq[s] = np.uint16(f)
+            total += f
+        if total != _RANS_M:
+            raise KVCacheCorruptionError(f"Sparse RANS16_4L frequency sum mismatch: {total} != {_RANS_M}")
+    start = np.zeros(256, dtype=np.uint16)
+    lut = np.empty(_RANS_M, dtype=np.uint8)
+    acc = 0
+    for s in range(256):
+        fv = int(freq[s])
+        if fv > 0:
+            start[s] = np.uint16(acc)
+            lut[acc : acc + fv] = np.uint8(s)
+            acc += fv
+    return freq, start, lut, off
+
+
+def _compact_rans16_4l_encode(raw_bytes: bytes) -> Optional[bytes]:
+    """Pure-Python 4-lane rANS16 encoder matching C++ ``compact_rans16_4l_encode_stream``."""
+    n = len(raw_bytes)
+    if n < 64:
+        return None
+    src = np.frombuffer(raw_bytes, dtype=np.uint8)
+    counts = np.bincount(src, minlength=256)
+    freq, start = _rans16_normalize_counts(counts)
+    tbl_bytes = _rans16_write_table(freq)
+    hdr_sz = 4 + len(tbl_bytes) + 16 + 4
+    if hdr_sz >= n:
+        return None
+    freq_l = [int(x) for x in freq]
+    start_l = [int(x) for x in start]
+    x_max_l = [0xFFFFFFFF if f >= _RANS_M else ((_RANS_L16 >> 12) << 16) * f - 1 for f in freq_l]
+    st = [_RANS_L16, _RANS_L16, _RANS_L16, _RANS_L16]
+    words: list[int] = []
+    max_words = (n - hdr_sz) // 2
+    for idx in range(n - 1, -1, -1):
+        lane = idx & 3
+        sym = raw_bytes[idx]
+        x = st[lane]
+        if x > x_max_l[sym]:
+            if len(words) >= max_words:
+                return None
+            words.append(x & 0xFFFF)
+            x >>= 16
+        f = freq_l[sym]
+        q, r = divmod(x, f)
+        st[lane] = (q << 12) + r + start_l[sym]
+    words.reverse()
+    pay = struct.pack(f"<{len(words)}H", *words) if words else b""
+    total_sz = hdr_sz + len(pay)
+    if total_sz >= n:
+        return None
+    return (
+        struct.pack("<I", n)
+        + tbl_bytes
+        + struct.pack("<4II", st[0], st[1], st[2], st[3], len(pay))
+        + pay
+    )
+
+
+def _compact_rans16_4l_decode(mv: memoryview, expected_len: Optional[int] = None) -> bytes:
+    """Pure-Python 4-lane rANS16 decoder matching C++ ``compact_rans16_4l_decode_stream``."""
+    if len(mv) < 26:
+        raise KVCacheCorruptionError("Truncated RANS16_4L stream header")
+    (uncomp_len,) = struct.unpack_from("<I", mv, 0)
+    if expected_len is not None and int(uncomp_len) != int(expected_len):
+        raise KVCacheCorruptionError(
+            f"RANS16_4L uncompressed length mismatch: {uncomp_len} != {expected_len}"
+        )
+    freq, start, lut, off = _rans16_read_table(mv, 4)
+    if off + 20 > len(mv):
+        raise KVCacheCorruptionError("Truncated RANS16_4L state header")
+    s0, s1, s2, s3, pay_bytes = struct.unpack_from("<4II", mv, off)
+    off += 20
+    if (pay_bytes & 1) != 0 or off + int(pay_bytes) != len(mv):
+        raise KVCacheCorruptionError("Corrupt RANS16_4L payload framing")
+    n = int(uncomp_len)
+    if pay_bytes == 0:
+        nz = np.nonzero(freq)[0]
+        if nz.size == 1:
+            return bytes([int(nz[0])]) * n
+    n_words = int(pay_bytes) // 2
+    words = struct.unpack_from(f"<{n_words}H", mv, off) if n_words > 0 else ()
+    w_idx = 0
+    freq_l = [int(x) for x in freq]
+    start_l = [int(x) for x in start]
+    lut_l = lut.tolist()
+    st = [int(s0), int(s1), int(s2), int(s3)]
+    out = bytearray(n)
+    for idx in range(n):
+        lane = idx & 3
+        x = st[lane]
+        slot = x & _RANS_MASK
+        sym = lut_l[slot]
+        x = freq_l[sym] * (x >> 12) + (slot - start_l[sym])
+        if x < _RANS_L16:
+            if w_idx >= n_words:
+                raise KVCacheCorruptionError("Truncated RANS16_4L bitstream during decode")
+            x = (x << 16) | words[w_idx]
+            w_idx += 1
+        st[lane] = x
+        out[idx] = sym
+    if w_idx != n_words:
+        raise KVCacheCorruptionError("Trailing unread bytes in RANS16_4L stream")
+    return bytes(out)
+
+
+def _zero_collapse_rice_encode_bf16(kv_htd: np.ndarray) -> Optional[tuple[int, list[bytes]]]:
+    """Encode BF16 ``[C, T, D]`` using ``pred_id=4`` (zero-collapse bijection + adaptive Rice)."""
+    C, T, D = int(kv_htd.shape[0]), int(kv_htd.shape[1]), int(kv_htd.shape[2])
+    total = C * T * D
+    if total == 0:
+        return None
+    flat_u16 = np.ascontiguousarray(kv_htd, dtype=np.uint16).ravel()
+    exps = ((flat_u16 >> np.uint16(7)) & np.uint16(0xFF)).astype(np.uint8)
+    hist = np.bincount(exps, minlength=256)
+    limit = (total * 15) // 1000
+    e_floor = 0
+    cum = 0
+    for e in range(256):
+        c = int(hist[e])
+        if cum + c <= limit:
+            cum += c
+            e_floor = e + 1
+        else:
+            break
+    if e_floor > 255:
+        e_floor = 255
+    big_exps = [e for e in range(e_floor, 256) if int(hist[e]) > 0]
+    K_big = len(big_exps)
+    if K_big == 0 or K_big > 255:
+        return None
+    exp_to_rank = [0] * 256
+    for r, e in enumerate(big_exps):
+        exp_to_rank[e] = r
+    base = K_big * 128
+
+    kv_list = kv_htd.tolist()
+    anchors = bytearray()
+    small_vals = bytearray()
+    codes_cdt: list[list[list[int]]] = []
+    for h in range(C):
+        ch_rows: list[list[int]] = []
+        h_mat = kv_list[h]
+        for d in range(D):
+            row: list[int] = []
+            for t in range(T):
+                u = int(h_mat[t][d])
+                e = (u >> 7) & 0xFF
+                if e < e_floor:
+                    c_val = base
+                    small_vals.extend(struct.pack("<H", u))
+                else:
+                    mag = (exp_to_rank[e] << 7) | (u & 0x7F)
+                    c_val = (base - 1 - mag) if (u & 0x8000) else (base + 1 + mag)
+                row.append(c_val)
+            anchors.extend(struct.pack("<H", row[0]))
+            ch_rows.append(row)
+        codes_cdt.append(ch_rows)
+
+    p0_raw = bytes([e_floor, K_big]) + bytes(big_exps) + bytes(anchors)
+    small_count = len(small_vals) // 2
+    p3_raw = struct.pack("<I", small_count) + bytes(small_vals)
+
+    best_k_off = 0
+    best_p1: bytes = b""
+    best_p2: bytes = b""
+    best_est = 1 << 60
+    for k_off in (0, 1, 2, 3):
+        q_buf = bytearray()
+        esc_vals = bytearray()
+        rem_buf = bytearray()
+        acc = 0
+        nbits = 0
+        for h in range(C):
+            for d in range(D):
+                row = codes_cdt[h][d]
+                prev = row[0]
+                for t in range(1, T):
+                    cur = row[t]
+                    diff = (cur - prev) & 0xFFFF
+                    zz = ((diff << 1) ^ (0xFFFF if (diff & 0x8000) else 0)) & 0xFFFF
+                    if prev == base:
+                        k = 0
+                    else:
+                        pmag = (prev - base - 1) if prev > base else (base - 1 - prev)
+                        pr = pmag >> 7
+                        k = K_big - 1 - pr + k_off
+                        if k < 0:
+                            k = 0
+                        elif k > 8:
+                            k = 8
+                    q = zz >> k
+                    if q >= 255:
+                        q_buf.append(255)
+                        esc_vals.extend(struct.pack("<H", q))
+                    else:
+                        q_buf.append(q)
+                    if k > 0:
+                        rem = zz & ((1 << k) - 1)
+                        acc |= rem << nbits
+                        nbits += k
+                        while nbits >= 8:
+                            rem_buf.append(acc & 0xFF)
+                            acc >>= 8
+                            nbits -= 8
+                    prev = cur
+        if nbits > 0:
+            rem_buf.append(acc & 0xFF)
+        p2_raw = struct.pack("<II", len(rem_buf), len(esc_vals) // 2) + bytes(rem_buf) + bytes(esc_vals)
+        est = len(q_buf) + len(p2_raw)
+        if q_buf:
+            h_q = _plane_entropy_bpb(np.frombuffer(q_buf, dtype=np.uint8))
+            est = int((h_q / 8.0) * len(q_buf)) + len(p2_raw)
+        if est < best_est:
+            best_est = est
+            best_k_off = k_off
+            best_p1 = bytes(q_buf)
+            best_p2 = p2_raw
+
+    return best_k_off, [p0_raw, best_p1, best_p2, p3_raw]
+
+
+def _zero_collapse_rice_decode_bf16(
+    p0: bytes,
+    p1: bytes,
+    p2: bytes,
+    p3: bytes,
+    C: int,
+    T: int,
+    D: int,
+    k_off: int,
+) -> np.ndarray:
+    """Exact inverse of ``_zero_collapse_rice_encode_bf16`` returning ``uint16 [C, T, D]``."""
+    if len(p0) < 3:
+        raise KVCacheCorruptionError("Truncated NXDB3001 pred_id=4 plane 0")
+    e_floor = int(p0[0])
+    K_big = int(p0[1])
+    if K_big == 0 or K_big > 255:
+        raise KVCacheCorruptionError(f"Invalid NXDB3001 pred_id=4 K_big={K_big}")
+    n_ch = C * D
+    exp_p0 = 2 + K_big + 2 * n_ch
+    if len(p0) != exp_p0:
+        raise KVCacheCorruptionError(f"NXDB3001 pred_id=4 plane 0 size mismatch: {len(p0)} != {exp_p0}")
+    big_exps = p0[2 : 2 + K_big]
+    for i in range(K_big):
+        if int(big_exps[i]) < e_floor or (i > 0 and int(big_exps[i]) <= int(big_exps[i - 1])):
+            raise KVCacheCorruptionError("Invalid NXDB3001 pred_id=4 big_exps table")
+    anchors = struct.unpack_from(f"<{n_ch}H", p0, 2 + K_big)
+
+    n_deltas = n_ch * max(0, T - 1)
+    if len(p1) != n_deltas:
+        raise KVCacheCorruptionError(f"NXDB3001 pred_id=4 plane 1 size mismatch: {len(p1)} != {n_deltas}")
+    if len(p2) < 8:
+        raise KVCacheCorruptionError("Truncated NXDB3001 pred_id=4 plane 2")
+    rem_byte_len, esc_count = struct.unpack_from("<II", p2, 0)
+    if 8 + int(rem_byte_len) + 2 * int(esc_count) != len(p2):
+        raise KVCacheCorruptionError("NXDB3001 pred_id=4 plane 2 framing mismatch")
+    rem_bytes = p2[8 : 8 + int(rem_byte_len)]
+    esc_vals = struct.unpack_from(f"<{esc_count}H", p2, 8 + int(rem_byte_len)) if esc_count > 0 else ()
+
+    if len(p3) < 4:
+        raise KVCacheCorruptionError("Truncated NXDB3001 pred_id=4 plane 3")
+    (small_count,) = struct.unpack_from("<I", p3, 0)
+    if 4 + 2 * int(small_count) != len(p3):
+        raise KVCacheCorruptionError("NXDB3001 pred_id=4 plane 3 framing mismatch")
+    small_vals = struct.unpack_from(f"<{small_count}H", p3, 4) if small_count > 0 else ()
+
+    base = K_big * 128
+    out = np.empty((C, T, D), dtype=np.uint16)
+    a_idx = 0
+    d_idx = 0
+    e_idx = 0
+    s_idx = 0
+    r_pos = 0
+    acc = 0
+    nbits = 0
+
+    for h in range(C):
+        for d in range(D):
+            code = int(anchors[a_idx])
+            a_idx += 1
+            for t in range(T):
+                if t > 0:
+                    q = int(p1[d_idx])
+                    d_idx += 1
+                    if q == 255:
+                        if e_idx >= esc_count:
+                            raise KVCacheCorruptionError("NXDB3001 pred_id=4 escape stream underflow")
+                        q = int(esc_vals[e_idx])
+                        e_idx += 1
+                    if code == base:
+                        k = 0
+                    else:
+                        pmag = (code - base - 1) if code > base else (base - 1 - code)
+                        pr = pmag >> 7
+                        k = K_big - 1 - pr + k_off
+                        if k < 0:
+                            k = 0
+                        elif k > 8:
+                            k = 8
+                    if k > 0:
+                        while nbits < k:
+                            if r_pos >= rem_byte_len:
+                                raise KVCacheCorruptionError("NXDB3001 pred_id=4 remainder underflow")
+                            acc |= int(rem_bytes[r_pos]) << nbits
+                            r_pos += 1
+                            nbits += 8
+                        rem = acc & ((1 << k) - 1)
+                        acc >>= k
+                        nbits -= k
+                    else:
+                        rem = 0
+                    zz = (q << k) | rem
+                    if zz > 0xFFFF:
+                        raise KVCacheCorruptionError("NXDB3001 pred_id=4 zigzag overflow")
+                    diff = ((zz >> 1) ^ (0xFFFF if (zz & 1) else 0)) & 0xFFFF
+                    code = (code + diff) & 0xFFFF
+
+                if code == base:
+                    if s_idx >= small_count:
+                        raise KVCacheCorruptionError("NXDB3001 pred_id=4 small_vals underflow")
+                    out[h, t, d] = np.uint16(small_vals[s_idx])
+                    s_idx += 1
+                elif code > base:
+                    mag = code - base - 1
+                    r = mag >> 7
+                    if r >= K_big:
+                        raise KVCacheCorruptionError("NXDB3001 pred_id=4 exponent rank overflow")
+                    out[h, t, d] = np.uint16((int(big_exps[r]) << 7) | (mag & 0x7F))
+                else:
+                    mag = base - 1 - code
+                    r = mag >> 7
+                    if r >= K_big:
+                        raise KVCacheCorruptionError("NXDB3001 pred_id=4 exponent rank overflow")
+                    out[h, t, d] = np.uint16(0x8000 | (int(big_exps[r]) << 7) | (mag & 0x7F))
+
+    if e_idx != esc_count or s_idx != small_count or r_pos != rem_byte_len:
+        raise KVCacheCorruptionError("NXDB3001 pred_id=4 trailing unconsumed side-stream data")
+    return out
+
+
 def _encode_delta_bp(
     k_u: np.ndarray,
     v_u: np.ndarray,
     *,
     allow_lzma: bool = False,
     predictors: tuple[int, ...] = (
+        _DB_PRED_ZERO_COLLAPSE_RICE,
         _DB_PRED_COMPACT_MONO_DELTA,
         _DB_PRED_ZEXP,
         _DB_PRED_CH_XOR,
@@ -993,24 +1443,78 @@ def _encode_delta_bp(
     best_blob: Optional[bytes] = None
     best_len = raw_len
 
-    # Fast native pred_id=3 (compact exponent-rank mono delta + rANS16) for BF16
+    # Fast native BF16 encode (races pred_id=4 vs pred_id=3 when supported)
     kv_htd_bf16: Optional[np.ndarray] = None
     native_hit = False
-    if not is_u32 and _DB_PRED_COMPACT_MONO_DELTA in predictors:
+    if not is_u32 and (
+        _DB_PRED_ZERO_COLLAPSE_RICE in predictors
+        or _DB_PRED_COMPACT_MONO_DELTA in predictors
+    ):
         kv_htd_bf16 = np.ascontiguousarray(np.concatenate([k_u, v_u], axis=0), dtype=np.uint16)
         nat_blob = _try_native_delta_bp_encode_bf16(kv_htd_bf16)
         if nat_blob is not None and len(nat_blob) < best_len:
-            best_len = len(nat_blob)
-            best_blob = nat_blob
-            native_hit = True
+            nat_pred = int(nat_blob[8]) if len(nat_blob) >= 9 else -1
+            if nat_pred in predictors:
+                best_len = len(nat_blob)
+                best_blob = nat_blob
+                native_hit = True
 
-    # On ultra profile (allow_lzma=True) or when native pred_id=3 is unavailable, race Python codecs
+    # On ultra profile (allow_lzma=True) or when native encode is unavailable, race Python codecs
     if allow_lzma or not native_hit:
         k_hdt = np.ascontiguousarray(np.transpose(k_u, (0, 2, 1)))
         v_hdt = np.ascontiguousarray(np.transpose(v_u, (0, 2, 1)))
         kv_cdt = np.ascontiguousarray(np.concatenate([k_hdt, v_hdt], axis=0))
 
         for pred_id in predictors:
+            if pred_id == _DB_PRED_ZERO_COLLAPSE_RICE:
+                if is_u32:
+                    continue
+                if kv_htd_bf16 is None:
+                    kv_htd_bf16 = np.ascontiguousarray(
+                        np.concatenate([k_u, v_u], axis=0), dtype=np.uint16
+                    )
+                enc4 = _zero_collapse_rice_encode_bf16(kv_htd_bf16)
+                if enc4 is None:
+                    continue
+                k_off, raw_planes4 = enc4
+                p_codecs4 = [0, 0, 0, 0]
+                p_blobs4: list[bytes] = []
+                body_len4 = 16
+                for pi, pr in enumerate(raw_planes4):
+                    c_r4 = _compact_rans16_4l_encode(pr)
+                    if c_r4 is not None and len(c_r4) < len(pr):
+                        p_codecs4[pi] = _DB_PLANE_RANS16_4L
+                        p_blobs4.append(c_r4)
+                    else:
+                        p_codecs4[pi] = _DB_PLANE_RAW
+                        p_blobs4.append(pr)
+                    body_len4 += len(p_blobs4[-1])
+                if _DELTA_BP_HDR.size + body_len4 >= best_len:
+                    continue
+                crc4 = 0
+                for pb in p_blobs4:
+                    crc4 = crc32_ieee_fast(pb, crc4)
+                hdr4 = _DELTA_BP_HDR.pack(
+                    _DELTA_BP_MAGIC,
+                    _DB_PRED_ZERO_COLLAPSE_RICE,
+                    2,
+                    4,
+                    1 | ((k_off & 3) << 1),
+                    p_codecs4[0],
+                    p_codecs4[1],
+                    p_codecs4[2],
+                    p_codecs4[3],
+                    2 * H,
+                    T,
+                    D,
+                    crc4,
+                )
+                lens4 = struct.pack("<4I", *(len(pb) for pb in p_blobs4))
+                cand4 = hdr4 + lens4 + b"".join(p_blobs4)
+                if len(cand4) < best_len:
+                    best_len = len(cand4)
+                    best_blob = cand4
+                continue
             if pred_id == _DB_PRED_COMPACT_MONO_DELTA:
                 if is_u32:
                     continue
@@ -1097,6 +1601,63 @@ def _decode_delta_bp(
     ) = _DELTA_BP_HDR.unpack_from(payload_mv, 0)
     if magic != _DELTA_BP_MAGIC:
         raise KVCacheCorruptionError(f"Invalid NXDB3001 magic: {magic!r}")
+
+    if pred_id == _DB_PRED_ZERO_COLLAPSE_RICE:
+        if is_u32 or elem_bytes != 2 or num_planes != 4 or (flags & 1) == 0:
+            raise KVCacheCorruptionError(
+                f"Unsupported NXDB3001 pred_id=4 descriptor: elem={elem_bytes}, "
+                f"planes={num_planes}, flags={flags}"
+            )
+        C = 2 * H
+        if int(hdr_H) != C or int(hdr_T) != T or int(hdr_D) != D:
+            raise KVCacheCorruptionError(
+                f"NXDB3001 pred_id=4 shape mismatch: hdr=({hdr_H},{hdr_T},{hdr_D}), expected=({C},{T},{D})"
+            )
+        p_codecs4 = (c0, c1, c2, c3)
+        if any(pc not in (_DB_PLANE_RAW, _DB_PLANE_RANS16_4L) for pc in p_codecs4):
+            raise KVCacheCorruptionError(f"Unsupported NXDB3001 pred_id=4 plane codecs: {p_codecs4}")
+
+        lib = _get_core_lib()
+        if lib is not None and hasattr(lib, "nexus_delta_bp_decode_bf16"):
+            try:
+                kv_htd = _try_native_delta_bp_decode_bf16(payload_mv, C, T, D)
+                return np.ascontiguousarray(kv_htd[:H]), np.ascontiguousarray(kv_htd[H:])
+            except KVCacheCorruptionError:
+                raise
+            except Exception:
+                pass
+
+        lens_off4 = _DELTA_BP_HDR.size
+        if len(payload_mv) < lens_off4 + 16:
+            raise KVCacheCorruptionError("Truncated NXDB3001 pred_id=4 plane length table")
+        p_lens4 = struct.unpack_from("<4I", payload_mv, lens_off4)
+        off4 = lens_off4 + 16
+        if off4 + sum(p_lens4) != len(payload_mv):
+            raise KVCacheCorruptionError("NXDB3001 pred_id=4 body length mismatch")
+        p_mvs4: list[memoryview] = []
+        cur4 = off4
+        for plen in p_lens4:
+            p_mvs4.append(payload_mv[cur4 : cur4 + int(plen)])
+            cur4 += int(plen)
+        if verify_crc:
+            crc4 = 0
+            for pmv in p_mvs4:
+                crc4 = crc32_ieee_fast(pmv, crc4)
+            if crc4 != (int(body_crc) & 0xFFFFFFFF):
+                raise KVCacheCorruptionError(
+                    f"NXDB3001 body CRC32 mismatch: actual=0x{crc4:08x}, expected=0x{body_crc:08x}"
+                )
+        raw_p4: list[bytes] = []
+        for pc, pmv in zip(p_codecs4, p_mvs4):
+            if pc == _DB_PLANE_RAW:
+                raw_p4.append(bytes(pmv))
+            else:
+                raw_p4.append(_compact_rans16_4l_decode(pmv))
+        k_off = (int(flags) >> 1) & 3
+        kv_htd = _zero_collapse_rice_decode_bf16(
+            raw_p4[0], raw_p4[1], raw_p4[2], raw_p4[3], C, T, D, k_off
+        )
+        return np.ascontiguousarray(kv_htd[:H]), np.ascontiguousarray(kv_htd[H:])
 
     if pred_id == _DB_PRED_COMPACT_MONO_DELTA:
         if is_u32 or elem_bytes != 2 or num_planes != 3 or (flags & 1) == 0:

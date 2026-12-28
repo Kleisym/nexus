@@ -260,21 +260,21 @@ class TaylorSeerForecaster:
         self._diffs[key] = diffs
         self._last_step[key] = t_cur
 
-        # Check finiteness once at update time so forecast() avoids repeated full scans.
-        knot0_ok = bool(torch.isfinite(val_work).all().item())
+        # Fused L2 norm + finiteness check avoids redundant full-tensor scans.
+        with torch.no_grad():
+            d_norms = [float(d.norm().item()) for d in diffs]
+        knot0_ok = math.isfinite(d_norms[0])
         self._knot0_finite[key] = knot0_ok
-        if knot0_ok and can_incremental and len(diffs) > 1:
-            self._finite[key] = all(bool(torch.isfinite(d).all().item()) for d in diffs[1:])
-        elif knot0_ok:
-            self._finite[key] = all(bool(torch.isfinite(d).all().item()) for d in diffs)
+        if knot0_ok and len(d_norms) > 1:
+            self._finite[key] = all(math.isfinite(nv) for nv in d_norms[1:])
         else:
-            self._finite[key] = False
+            self._finite[key] = knot0_ok
 
         # Normalized curvature indicator |dt| * ||F[t0,t1,t2]|| / max(||F[t0,t1]||, eps)
-        if len(diffs) >= 3 and len(new_knots) >= 2:
+        if len(d_norms) >= 3 and len(new_knots) >= 2:
             dt_prev = max(1e-6, abs(new_knots[0][0] - new_knots[1][0]))
-            d1_norm = _tensor_l2_norm(diffs[1])
-            d2_norm = _tensor_l2_norm(diffs[2])
+            d1_norm = d_norms[1]
+            d2_norm = d_norms[2]
             self._last_curvature[key] = (d2_norm * dt_prev) / max(d1_norm, 1e-6)
         else:
             self._last_curvature[key] = 0.0
@@ -311,6 +311,41 @@ class TaylorSeerForecaster:
         if self._knot0_finite.get(key, True):
             return fallback
         return torch.zeros_like(fallback)
+
+    def _forecast_into_scratch(self, key: str, step_idx: float | int) -> torch.Tensor | None:
+        """Evaluate Newton forecast directly into reusable scratch buffer (zero clone/alloc)."""
+        diffs = self._diffs.get(key)
+        knots = self._knots.get(key)
+        if not diffs or not knots:
+            return None
+        t_target = float(step_idx)
+        out_dtype = self._orig_dtype.get(key, diffs[0].dtype)
+        self.forecasts += 1
+        if abs(t_target - knots[0][0]) <= 1e-12 or len(diffs) == 1:
+            if not self._knot0_finite.get(key, True):
+                self.non_finite_fallbacks += 1
+                return None
+            acc = self._get_scratch(key, diffs[0])
+            acc.copy_(diffs[0])
+            return acc
+        if not self._finite.get(key, True):
+            self.non_finite_fallbacks += 1
+            return None
+        eff_order = self.recommended_order(key)
+        acc = self._get_scratch(key, diffs[0])
+        acc.copy_(diffs[0])
+        basis = 1.0
+        for k in range(1, eff_order + 1):
+            basis *= t_target - knots[k - 1][0]
+            if not math.isfinite(basis):
+                self.non_finite_fallbacks += 1
+                return None
+            if basis != 0.0:
+                acc.add_(diffs[k], alpha=basis)
+        if out_dtype == torch.float16 and not bool(torch.isfinite(acc.to(out_dtype)).all().item()):
+            self.non_finite_fallbacks += 1
+            return None
+        return acc
 
     def forecast(self, key: str, step_idx: float | int) -> torch.Tensor:
         """Evaluate exact Newton interpolating polynomial at arbitrary target `step_idx`."""
@@ -474,7 +509,7 @@ class TeaCacheGate:
         denom = self._prev_l1_norm.get(key)
         if denom is None:
             with torch.no_grad():
-                denom = max(1e-6, float(torch.linalg.vector_norm(prev, ord=1).item()))
+                denom = max(1e-6, float(prev.abs().sum().item()))
             self._prev_l1_norm[key] = denom
         buf = self._scratch.get(key)
         if buf is None or buf.shape != prev.shape or buf.dtype != prev.dtype or buf.device != prev.device:
@@ -482,7 +517,7 @@ class TeaCacheGate:
             self._scratch[key] = buf
         with torch.no_grad():
             torch.sub(modulated_input, prev, out=buf)
-            rel = float(torch.linalg.vector_norm(buf, ord=1).item()) / denom
+            rel = float(buf.abs_().sum().item()) / denom
         self.last_rel_l1 = rel
         self._accum_drift[key] = rel
         if rel >= self.rel_l1_thresh:
@@ -618,7 +653,7 @@ class MagCacheGate:
                 denom = self._prev_probe_l1.get(key)
                 if denom is None:
                     with torch.no_grad():
-                        denom = max(self.eps, float(torch.linalg.vector_norm(prev_probe, ord=1).item()))
+                        denom = max(self.eps, float(prev_probe.abs().sum().item()))
                     self._prev_probe_l1[key] = denom
                 buf = self._scratch.get(key)
                 if buf is None or buf.shape != prev_probe.shape or buf.dtype != prev_probe.dtype or buf.device != prev_probe.device:
@@ -626,13 +661,13 @@ class MagCacheGate:
                     self._scratch[key] = buf
                 with torch.no_grad():
                     torch.sub(probe_input, prev_probe, out=buf)
-                    input_spike = float(torch.linalg.vector_norm(buf, ord=1).item()) / denom
+                    input_spike = float(buf.abs().sum().item()) / denom
                     if not math.isfinite(input_spike) or input_spike >= self.mag_thresh * max(1.0, dt):
                         return True
                     prev_vel = self._prev_probe_vel.get(key)
                     if prev_vel is not None and prev_vel.shape == probe_input.shape:
                         buf.sub_(prev_vel, alpha=dt)
-                        accel_spike = float(torch.linalg.vector_norm(buf, ord=1).item()) / denom
+                        accel_spike = float(buf.abs_().sum().item()) / denom
                         if not math.isfinite(accel_spike):
                             return True
                         step_drift = max(step_drift, accel_spike)
@@ -1428,7 +1463,8 @@ class NexusDiffusionAccelerator:
 
         if torch.is_tensor(out) and out.shape == x.shape:
             residual = out - x
-            # Closed-loop a-posteriori RK/Richardson adaptive horizon before updating knots.
+            # Closed-loop Richardson a-posteriori error probe (scratch-reused, zero clone/alloc).
+            pending_richardson: tuple[float, float] | None = None
             if (
                 self.adaptive_horizon
                 and self.method in ("taylor", "taylor_teacache", "taylor_magcache")
@@ -1437,23 +1473,32 @@ class NexusDiffusionAccelerator:
                 and self._last_full_step > -1e11
             ):
                 fb_before = self.forecaster.non_finite_fallbacks
-                pred_at_t = self.forecaster.forecast(cache_key, step_idx)
-                if self.forecaster.non_finite_fallbacks == fb_before and pred_at_t.shape == residual.shape:
-                    e_num = _tensor_l2_norm(residual - pred_at_t)
-                    e_den = _tensor_l2_norm(residual) + 1e-6
+                pred_at_t = self.forecaster._forecast_into_scratch(cache_key, step_idx)
+                if (
+                    self.forecaster.non_finite_fallbacks == fb_before
+                    and pred_at_t is not None
+                    and pred_at_t.shape == residual.shape
+                ):
+                    with torch.no_grad():
+                        res_w = residual if pred_at_t.dtype == residual.dtype else residual.to(pred_at_t.dtype)
+                        pred_at_t.sub_(res_w)
+                        e_num = float(pred_at_t.norm().item())
+                        e_den = float(res_w.norm().item()) + 1e-6
                     e_rel = e_num / e_den
                     if math.isfinite(e_rel):
-                        h_prev = max(1.0, float(step_idx) - self._last_full_step)
-                        eff_ord = max(1, self.forecaster.recommended_order(cache_key))
-                        h_raw = h_prev * ((self.err_tol / max(e_rel, 1e-6)) ** (1.0 / float(eff_ord + 1)))
-                        eff_max_interval = self.max_interval
-                        if eff_ord >= 2 and e_rel < 0.05 * self.err_tol:
-                            eff_max_interval = max(
-                                self.max_interval,
-                                min(12, self.max_interval + max(1, self.max_interval // 2)),
-                            )
-                        self._adaptive_interval[cache_key] = max(1, min(eff_max_interval, int(round(h_raw))))
+                        pending_richardson = (e_rel, max(1.0, float(step_idx) - self._last_full_step))
             self.forecaster.update(cache_key, step_idx, residual)
+            if pending_richardson is not None:
+                e_rel, h_prev = pending_richardson
+                next_ord = min(self.order, len(self.forecaster._knots.get(cache_key, ())))
+                if self.forecaster.adaptive_order and next_ord >= 2 and self.forecaster.curvature(cache_key) > self.forecaster.curvature_thresh:
+                    next_ord = 1
+                eff_ord = max(1, next_ord)
+                h_raw = h_prev * ((self.err_tol / max(e_rel, 1e-6)) ** (1.0 / float(eff_ord + 1)))
+                eff_max_interval = self.max_interval
+                if next_ord >= 2 and e_rel < 0.05 * self.err_tol:
+                    eff_max_interval = max(self.max_interval, min(16, max(15, self.max_interval * 2)))
+                self._adaptive_interval[cache_key] = max(1, min(eff_max_interval, int(round(h_raw))))
             if self.method in ("magcache", "taylor_magcache"):
                 self.magcache.observe_full(cache_key, step_idx, residual, probe_input=probe_tensor)
         if self.method in ("teacache", "taylor_teacache"):

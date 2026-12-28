@@ -189,6 +189,8 @@ class NexusVaultHypervisor:
         self.tier_migrations: int = 0
 
         self._load_index()
+        # Pre-spawn write-behind thread so the first OP_NXAR_PUT never stalls on thread creation.
+        self._ensure_wb_thread()
 
     def _load_index(self) -> None:
         if os.path.exists(self.index_path):
@@ -441,6 +443,13 @@ class NexusVaultHypervisor:
                     batch.append(self._wb_queue.popleft())
 
             try:
+                # Compute CRC32 off the asyncio event loop before writing to disk.
+                crcs: list[int] = [zlib.crc32(blob_b) & 0xFFFFFFFF for _, _, blob_b, _ in batch]
+                with self._lock:
+                    for (key, _, _, _), crc in zip(batch, crcs):
+                        meta = self._index.get(key)
+                        if meta is not None and meta.crc32 == 0:
+                            meta.crc32 = crc
                 with self._io_lock:
                     fp = self._ensure_data_fp()
                     for key, desc_b, blob_b, offset in batch:
@@ -497,10 +506,9 @@ class NexusVaultHypervisor:
         return self._io_pool
 
     def put_nxar_blob(self, key: str, blob: bytes | memoryview, descriptor: bytes | memoryview = b"") -> dict[str, Any]:
-        """Store a lossless NXAR blob + 48B descriptor in RAM with async write-behind disk flush."""
+        """Store a lossless NXAR blob + 48B descriptor in RAM with async write-behind CRC + flush."""
         blob_b = blob if isinstance(blob, bytes) else bytes(blob)
         desc_b = descriptor if isinstance(descriptor, bytes) else bytes(descriptor)
-        crc = zlib.crc32(blob_b) & 0xFFFFFFFF
         with self._lock:
             offset = self._logical_data_end
             self._logical_data_end = offset + len(blob_b)
@@ -516,7 +524,7 @@ class NexusVaultHypervisor:
                 length=len(blob_b),
                 raw_bytes=len(blob_b),
                 stored_bytes=len(blob_b),
-                crc32=crc,
+                crc32=0,
                 codec="nxar_blob",
                 descriptor_b64=base64.b64encode(desc_b).decode("ascii") if desc_b else "",
             )
@@ -529,7 +537,7 @@ class NexusVaultHypervisor:
                     start_wb = False
         if start_wb:
             self._ensure_wb_thread()
-        return {"key": key, "blob_bytes": len(blob_b), "descriptor_bytes": len(desc_b), "crc32": crc}
+        return {"key": key, "blob_bytes": len(blob_b), "descriptor_bytes": len(desc_b), "crc32": 0}
 
     def get_nxar_blob_if_hot(self, key: str) -> tuple[bytes, bytes] | None:
         """Non-blocking RAM-only lookup for hot NXAR blobs (avoids thread-pool bounce)."""

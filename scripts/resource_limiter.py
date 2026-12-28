@@ -36,6 +36,8 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 # ---------------------------------------------------------------------------
 VALID_PRIORITIES: tuple[str, ...] = ("low", "below_normal", "normal", "above_normal", "high")
 VALID_GPU_MODES: tuple[str, ...] = ("auto", "gpu", "cpu", "split")
+VALID_CORE_POLICIES: tuple[str, ...] = ("auto", "big_only", "all")
+_CORE_POLICY_IDS: dict[str, int] = {"auto": 0, "big_only": 1, "all": 2}
 
 _WIN_PRIORITY_CLASS: dict[str, int] = {
     "low": 0x00000040,           # IDLE_PRIORITY_CLASS
@@ -139,6 +141,7 @@ class ResourceBudget:
     cpu_rate_pct: Optional[float] = None
     pin_cores: bool = False
     priority: str = "normal"
+    core_policy: str = "auto"
 
     ram_mb: Optional[int] = None
     hard_ram_cap: bool = False
@@ -168,6 +171,8 @@ class ResourceBudget:
             raise ValueError(f"cpu_rate_pct must be in [1, 100], got {self.cpu_rate_pct}")
         if self.priority not in VALID_PRIORITIES:
             raise ValueError(f"priority must be one of {VALID_PRIORITIES}, got {self.priority!r}")
+        if str(self.core_policy).strip().lower() not in VALID_CORE_POLICIES:
+            raise ValueError(f"core_policy must be one of {VALID_CORE_POLICIES}, got {self.core_policy!r}")
         if self.ram_mb is not None and int(self.ram_mb) < 64:
             raise ValueError(f"ram_mb must be >= 64, got {self.ram_mb}")
         if self.gpu_mode not in VALID_GPU_MODES:
@@ -203,6 +208,7 @@ class ResolvedBudget:
     cpu_cores: Optional[list[int]]
     cpu_rate_pct: Optional[float]
     priority: str
+    core_policy: str
     ram_mb: Optional[int]
     hard_ram_cap: bool
     gpu_mode: str
@@ -287,6 +293,16 @@ def _probe_nexus() -> dict[str, Any]:
             "isa": str(ffi.isa_name()),
             "threads": int(ffi.get_num_threads()),
         }
+        if hasattr(ffi, "get_cpu_topology"):
+            try:
+                info["cpu_topology"] = ffi.get_cpu_topology()
+            except Exception:
+                pass
+        if hasattr(ffi, "get_core_policy"):
+            try:
+                info["core_policy"] = int(ffi.get_core_policy())
+            except Exception:
+                pass
     except Exception:
         pass
     return info
@@ -487,6 +503,7 @@ def resolve_budget(
         cpu_cores=cpu_cores,
         cpu_rate_pct=float(budget.cpu_rate_pct) if budget.cpu_rate_pct is not None else None,
         priority=budget.priority,
+        core_policy=str(budget.core_policy).strip().lower(),
         ram_mb=ram_mb,
         hard_ram_cap=bool(budget.hard_ram_cap),
         gpu_mode=budget.gpu_mode,
@@ -516,6 +533,7 @@ def build_env(resolved: ResolvedBudget, base_env: Optional[Mapping[str, str]] = 
     env["LLAMA_ARG_THREADS"] = t_str
     env["NEXUS_CPU_THREADS"] = t_str
     env["NEXUS_CPU_PCT"] = f"{resolved.cpu_pct:g}"
+    env["NEXUS_CORE_POLICY"] = resolved.core_policy
     env["NEXUS_CLOUD_ENDPOINTS"] = resolved.cloud_endpoints
     env["NEXUS_GPU_MODE"] = resolved.gpu_mode
     env["NEXUS_GPU_DEVICE"] = str(resolved.gpu_device)
@@ -716,6 +734,7 @@ def apply_budget(
             _apply_posix_to_current(resolved, warnings)
 
     nexus_applied = False
+    core_policy_applied = False
     if apply_nexus:
         try:
             repo_root = str(Path(__file__).resolve().parent.parent)
@@ -724,10 +743,13 @@ def apply_budget(
             from nexus import native_ffi as ffi  # type: ignore[import-not-found]
 
             if ffi.native_available:
+                if hasattr(ffi, "set_core_policy"):
+                    cp_id = _CORE_POLICY_IDS.get(resolved.core_policy, 0)
+                    core_policy_applied = bool(ffi.set_core_policy(cp_id) == 0)
                 ffi.set_num_threads(resolved.cpu_threads)
                 nexus_applied = True
         except Exception as exc:
-            warnings.append(f"nexus thread config skipped: {exc}")
+            warnings.append(f"nexus thread/core-policy config skipped: {exc}")
 
     torch_applied = False
     if apply_torch:
@@ -750,6 +772,7 @@ def apply_budget(
         "cloud_endpoints": resolved.cloud_endpoints,
         "disk_context_kwargs": disk_context_kwargs(resolved),
         "nexus_applied": nexus_applied,
+        "core_policy_applied": core_policy_applied,
         "torch_applied": torch_applied,
         "warnings": warnings,
     }
@@ -865,6 +888,12 @@ def _add_budget_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cpu-rate-pct", type=float, default=None, help="Hard Windows Job Object CPU rate cap (1..100)")
     p.add_argument("--pin-cores", action="store_true", help="Pin process affinity to the selected core subset")
     p.add_argument("--priority", choices=VALID_PRIORITIES, default=None, help="OS process priority class")
+    p.add_argument(
+        "--core-policy",
+        choices=VALID_CORE_POLICIES,
+        default=None,
+        help="Heterogeneous big.LITTLE core scheduling policy: auto|big_only|all (env: NEXUS_CORE_POLICY)",
+    )
     p.add_argument("--ram-mb", type=int, default=None, help="RAM budget in MiB (>=64)")
     p.add_argument("--ram-gb", type=float, default=None, help="RAM budget in GiB (converted to MiB)")
     p.add_argument("--hard-ram-cap", action="store_true", help="Opt-in hard OS commit/virtual memory cap")
@@ -893,6 +922,12 @@ def _budget_from_args(args: argparse.Namespace, host: Mapping[str, Any]) -> Reso
         b.pin_cores = True
     if args.priority is not None:
         b.priority = str(args.priority)
+    if args.core_policy is not None:
+        b.core_policy = str(args.core_policy).strip().lower()
+    else:
+        env_cp = os.environ.get("NEXUS_CORE_POLICY", "").strip().lower()
+        if env_cp in VALID_CORE_POLICIES:
+            b.core_policy = env_cp
     if args.ram_mb is not None:
         b.ram_mb = int(args.ram_mb)
     elif args.ram_gb is not None:
@@ -955,6 +990,8 @@ def _cmd_self_test() -> int:
 
     orig_env = dict(os.environ)
     orig_threads = None
+    orig_core_policy = None
+    cpu_topology: Any = None
     try:
         repo_root = str(Path(__file__).resolve().parent.parent)
         if repo_root not in sys.path:
@@ -963,39 +1000,62 @@ def _cmd_self_test() -> int:
 
         if ffi.native_available:
             orig_threads = int(ffi.get_num_threads())
+            if hasattr(ffi, "get_core_policy"):
+                orig_core_policy = int(ffi.get_core_policy())
+            if hasattr(ffi, "get_cpu_topology"):
+                cpu_topology = ffi.get_cpu_topology()
     except Exception:
         pass
 
+    _rec(
+        "cpu_topology",
+        (cpu_topology is None) or (int(cpu_topology.get("total_cores", 0)) >= 1),
+        cpu_topology if cpu_topology is not None else {"skipped": "native_ffi topology unavailable"},
+    )
+
     try:
         rep = apply_budget(
-            ResourceBudget(cpu_threads=1, gpu_mode="cpu", zero_ram_kv=True),
+            ResourceBudget(cpu_threads=1, gpu_mode="cpu", core_policy="big_only", zero_ram_kv=True),
             apply_os_limits=False,
             apply_torch=False,
             apply_nexus=True,
         )
-        ok_apply = rep["resolved"]["cpu_threads"] == 1 and os.environ.get("NEXUS_DISK_CONTEXT") == "1"
-        _rec("in_process_apply_budget", ok_apply, {"nexus_applied": rep["nexus_applied"]})
+        ok_apply = (
+            rep["resolved"]["cpu_threads"] == 1
+            and rep["resolved"]["core_policy"] == "big_only"
+            and os.environ.get("NEXUS_DISK_CONTEXT") == "1"
+            and os.environ.get("NEXUS_CORE_POLICY") == "big_only"
+        )
+        _rec(
+            "in_process_apply_budget",
+            ok_apply,
+            {"nexus_applied": rep["nexus_applied"], "core_policy_applied": rep["core_policy_applied"]},
+        )
     finally:
         os.environ.clear()
         os.environ.update(orig_env)
-        if orig_threads is not None:
+        if orig_threads is not None or orig_core_policy is not None:
             try:
                 from nexus import native_ffi as ffi  # type: ignore[import-not-found]
 
                 if ffi.native_available:
-                    ffi.set_num_threads(orig_threads)
+                    if orig_core_policy is not None and hasattr(ffi, "set_core_policy"):
+                        ffi.set_core_policy(orig_core_policy)
+                    if orig_threads is not None:
+                        ffi.set_num_threads(orig_threads)
             except Exception:
                 pass
 
     child_code = (
         "import json, os; "
         "print(json.dumps({k: os.environ.get(k) for k in "
-        "('NEXUS_CPU_THREADS','NEXUS_VRAM_MB','NEXUS_DISK_CONTEXT','NEXUS_DISK_CONTEXT_RAM_PAGES','NEXUS_CLOUD_ENDPOINTS')}))"
+        "('NEXUS_CPU_THREADS','NEXUS_CORE_POLICY','NEXUS_VRAM_MB','NEXUS_DISK_CONTEXT','NEXUS_DISK_CONTEXT_RAM_PAGES','NEXUS_CLOUD_ENDPOINTS')}))"
     )
     child_budget = ResourceBudget(
         cpu_pct=50.0,
         cpu_rate_pct=50.0,
         priority="below_normal",
+        core_policy="auto",
         gpu_mode="split",
         vram_mb=2048,
         gpu_split="auto",
@@ -1014,6 +1074,7 @@ def _cmd_self_test() -> int:
         child_payload = json.loads(run_rep["stdout"].strip())
         child_ok = (
             child_payload.get("NEXUS_VRAM_MB") == "2048"
+            and child_payload.get("NEXUS_CORE_POLICY") == "auto"
             and child_payload.get("NEXUS_DISK_CONTEXT") == "1"
             and child_payload.get("NEXUS_DISK_CONTEXT_RAM_PAGES") == "0"
             and "vram_mb=2048" in str(child_payload.get("NEXUS_CLOUD_ENDPOINTS", ""))

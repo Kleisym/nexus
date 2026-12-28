@@ -1,4 +1,4 @@
-# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v32.0 AETHER)
+# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v33.0 NOVA)
 
 An optional, self-contained package that keeps model KV context out of RAM on
 disk/NVMe with bit-exact lossless storage (`0` bit flips across all 65,536
@@ -41,21 +41,24 @@ with DiskContextStore(num_kv_heads=4, head_dim=64, config=cfg) as store:
 | `zero_ram_certified` | `bf16_exact` | `fast` | `0` | `0.0` | `1e-3` | `True` |
 | `tiered_lossless` | `bf16_exact` | `balanced` | `16` | `64.0` | `1e-3` | `True` |
 | `tiered_q4_dense` | `fwht_q4` | `balanced` | `16` | `32.0` | `1e-3` | `True` |
+| `mobile_fast_l1` | `bf16_exact` | `fast` | `>=4` (L1 RAM) | `0.0` | `1e-3` | `True` (async bg write, zero sync `fsync`) |
 
-## v30–v32.0 Lossless Codecs & Profiles
+## v30–v33.0 Lossless Codecs & Profiles
 
 - **`CODEC_ZEXP_COMPACT = 11` (`NXZC3001`, 32B header `<8sBBBBQIII`):**
   Splits BF16 into `(exp8, sm8)` byte planes with zero table bloat (`exp_codec`,
   `sm_codec` in `{0=RAW, 1=COMPACT_RANS8_12B (legacy), 2=ZLIB (pure-Python), 3=COMPACT_RANS16_12B (v32 native)}`).
-  Used by `compression_profile="fast"` and fully compatible with native fused
-  `nexus_disk_kv_attend_f32`!
+  Used by `compression_profile="fast"` and accelerated directly by the fused
+  native in-register `nexus_zexp_compact_attend_page_bf16_f32` kernel inside
+  `nexus_disk_kv_attend_f32` (`128 KiB` run coalescing, per-thread slab handles).
 - **`CODEC_DELTA_BP = 4` (`NXDB3001`, 32B header `<8sBBBB4BIIII` + plane lens):**
   Independently transposes K and V `[H, T, D] -> [H, D, T]` (exact bijection),
-  races 4 bit-exact temporal predictors (`P0=ZEXP`, `P1=CH_XOR`,
-  `P2=CH_MONO_DELTA`, and v32 **`P3=COMPACT_MONO_DELTA`** using distinct 8-bit
-  exponent ranks `K*128 <= 32768` to eliminate zero-crossing gap blowup), and
-  entropy-gates each byte plane across `{0=RAW, 1=zlib(6), 2=lzma(0), 3=RANS16 (native)}`.
-  Achieves `1.8332×` on correlated 8K KV pages (`pred_id=3`, `0` bit flips) and
+  races 5 bit-exact temporal predictors (`P0=ZEXP`, `P1=CH_XOR`,
+  `P2=CH_MONO_DELTA`, `P3=COMPACT_MONO_DELTA` using distinct 8-bit exponent
+  ranks `K*128 <= 32768`, and **v33.0 `P4=PRED_ZERO_COLLAPSE_RICE_BF16`**) and
+  entropy-gates each byte plane across `{0=RAW, 1=zlib(6), 2=lzma(0), 3=RANS16 (native), 4=RANS16_4L (v33 sparse/dense 12-bit)}`.
+  Enabled across `balanced`/`ultra` profiles (**`1.8384×`** vault ratio,
+  **`1.8879×`** with `pred_id=4` on correlated 8K KV pages, `0` bit flips) and
   falls back strictly to `RAW_BYPASS` (0 expansion, 0 bit flips) on incompressible data.
 - **Legacy compatibility:** continues decoding `CODEC_RANS_LOHI = 5`
   (`NXRANS01` and native NXAR v1–v4), `CODEC_RAW = 0`, `CODEC_ZLIB = 1`,
@@ -71,6 +74,13 @@ with DiskContextStore(num_kv_heads=4, head_dim=64, config=cfg) as store:
   Windows, writes verified `context.nxkv.compact.tmp` + `index.nxki.compact.tmp`,
   persists & `fsync`s `compact.commit` (`NXCM2900`, `<8sQQI`), atomically swaps
   via `os.replace`, and rolls forward automatically on crash recovery.
+- **Async L1-RAM write path (`mobile_fast_l1`, v33.0 NOVA):** `append_page_async()`
+  and `flush_background()` keep TTFT off the synchronous compression/`fsync()`
+  path by serving hot reads directly from L1 RAM (`0.1034 ms` in `bench_10`)
+  while persisting frames asynchronously (`do_fsync` opt-in on `compact_vault()`,
+  `5.689 ms`). For raw/FP32 recurrent states in C/C++, use `nexus_async_vault_*`
+  and `nexus_state_compress_fast` (`NXST3301` 8 KiB ROI micro-probe, `<= 2 MiB`
+  bounded scratch).
 - **Index rebuild:** if `index.nxki` is missing or corrupt,
   `rebuild_index_from_slab()` scans and verifies every `KV29` frame linearly.
 

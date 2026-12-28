@@ -1,6 +1,6 @@
 #pragma once
 /*
- * NEXUS v28.0 OMNI-SINGULARITY Native C++20 Engine (nexus_core)
+ * NEXUS v33.0 NOVA Native C++20 Engine (nexus_core)
  *
  * Bit-Exact Progressive BF16 Engine:
  *   - BF16-X4  (q=2, p=1, G=32): 4.25 bpw Core + exact Plane B (~11.0-11.9 bpw total)
@@ -20,12 +20,17 @@
  *   - Native SIMD FWHT, KV-Turbo Q4/Q8 page quant & hybrid sphere+AABB Flash-Paged Attention
  *   - Nexter v5.0 ZEXP-SM, NXAR v2 4-way Barrett rANS(lo|hi), entropy probe, radix, bitmap & Elias-Fano
  *   - In-place O(a) zero-allocation tree KV compaction
+ *   - v33.0 NOVA: big.LITTLE topology & core policy, fused ZEXP-COMPACT attention,
+ *     bounded-RAM NXST3301 state codec, llama.cpp/ggml bridge, async L1-RAM state vault,
+ *     and hybrid SSM/recurrent speculative auto-gate
  */
 
 #include <stdint.h>
 #include <stddef.h>
 
-#ifdef _WIN32
+#ifdef NEXUS_STATIC
+  #define NEXUS_API
+#elif defined(_WIN32)
   #ifdef NEXUS_BUILD_DLL
     #define NEXUS_API __declspec(dllexport)
   #else
@@ -733,6 +738,169 @@ NEXUS_API int32_t nexus_rope_inplace_f32(float* x, uint32_t n_heads, uint32_t se
 NEXUS_API int32_t nexus_swiglu_act_f32(const float* gate, const float* up, size_t n, float* out);
 NEXUS_API int32_t nexus_delta_bp_encode_bf16(const uint16_t* src_bf16, uint32_t n_heads, uint32_t seq_len, uint32_t head_dim, uint8_t* dst, size_t dst_cap, size_t* out_bytes);
 NEXUS_API int32_t nexus_delta_bp_decode_bf16(const uint8_t* src, size_t src_bytes, uint16_t* dst_bf16, size_t dst_elems, uint32_t* out_n_heads, uint32_t* out_seq_len, uint32_t* out_head_dim);
+
+/* ============================================================================
+ * v33.0 NOVA C-ABI Extensions
+ * ============================================================================ */
+
+typedef enum NexusCorePolicy {
+    NEXUS_CORE_POLICY_AUTO     = 0, /* Big/P-cores for decode (M<=4), all cores for prefill */
+    NEXUS_CORE_POLICY_BIG_ONLY = 1, /* Restrict pool to performance (big/P) cores */
+    NEXUS_CORE_POLICY_ALL      = 2  /* Use all logical cores */
+} NexusCorePolicy;
+
+typedef struct NexusCpuTopology {
+    uint32_t total_cores;
+    uint32_t big_cores;
+    uint32_t little_cores;
+    uint32_t is_heterogeneous;
+    uint32_t max_freq_mhz;
+    uint32_t min_freq_mhz;
+    int32_t  active_policy;
+    uint32_t decode_threads;
+} NexusCpuTopology;
+
+NEXUS_API int32_t nexus_get_cpu_topology(NexusCpuTopology* out_topo);
+NEXUS_API int32_t nexus_set_core_policy(int32_t policy);
+NEXUS_API int32_t nexus_get_core_policy(void);
+
+/* Fused in-register NXZC3001 decode -> direct FP32 K-dot + V-FMA FlashAttention-2 update.
+ * Returns 0 on success, -4 if unsupported/fallback to decode+attend, <0 on corruption/error.
+ */
+NEXUS_API int32_t nexus_zexp_compact_attend_page_bf16_f32(
+    const uint8_t* payload,
+    uint64_t payload_bytes,
+    const float* q_scaled_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t page_tokens,
+    uint32_t start_tok,
+    uint32_t head_dim,
+    int32_t causal,
+    double* io_m,
+    double* io_l,
+    float* io_o
+);
+
+/* Bounded-RAM (<= 2 MiB scratch) ROI-gated state blob codec ("NXST3301", 24B header).
+ * Runs <10us 8 KiB micro-probe first; if projected gain < min_gain_pct (default 15%),
+ * immediately emits zero-copy RAW passthrough (0 scratch allocs).
+ * Returns written bytes (>0) or negative error code.
+ */
+NEXUS_API int64_t nexus_state_compress_fast(
+    const uint8_t* src,
+    uint64_t src_bytes,
+    uint8_t* dst,
+    uint64_t dst_cap,
+    uint32_t min_gain_pct,
+    uint64_t* out_bytes
+);
+
+NEXUS_API int32_t nexus_state_decompress_fast(
+    const uint8_t* src,
+    uint64_t src_bytes,
+    uint8_t* dst,
+    uint64_t dst_cap,
+    uint64_t* out_bytes,
+    int32_t verify_crc
+);
+
+/* Releases grow-only thread/global scratch arenas in nexus_nexter (mobile memory trim). */
+NEXUS_API void nexus_nexter_trim_scratch(void);
+
+/* Drop-in llama.cpp / ggml graph compute bridge (exact upstream ggml_type IDs). */
+typedef enum NexusGgmlType {
+    NEXUS_GGML_TYPE_F32    = 0,
+    NEXUS_GGML_TYPE_Q4_0   = 2,
+    NEXUS_GGML_TYPE_Q8_0   = 8,
+    NEXUS_GGML_TYPE_Q4_K   = 12,
+    NEXUS_GGML_TYPE_IQ4_XS = 23,
+    NEXUS_GGML_TYPE_BF16   = 30
+} NexusGgmlType;
+
+/* Returns 1 if executed by NEXUS kernels, 0 if unsupported (caller falls back to ggml-cpu), <0 on error. */
+NEXUS_API int32_t nexus_ggml_try_mul_mat_f32(
+    int32_t ggml_w_type,
+    const void* w_data,
+    uint32_t N,
+    uint32_t K,
+    const float* x_f32,
+    uint32_t M,
+    float* y_f32
+);
+
+NEXUS_API int32_t nexus_ggml_try_rms_norm_f32(
+    const float* x_f32,
+    const float* weight_or_null,
+    uint32_t M,
+    uint32_t dim,
+    float eps,
+    float* out_f32
+);
+
+NEXUS_API int32_t nexus_ggml_try_swiglu_f32(
+    const float* gate_f32,
+    const float* up_f32,
+    size_t n,
+    float* out_f32
+);
+
+NEXUS_API int32_t nexus_ggml_supports_type(int32_t ggml_w_type);
+
+/* Native C/C++ Async L1-RAM + Background RAW State Vault (zero TTFT stall, zero blocking fsync). */
+typedef struct NexusAsyncVaultHandle NexusAsyncVaultHandle;
+
+typedef struct NexusAsyncVaultStats {
+    uint64_t l1_hits;
+    uint64_t disk_hits;
+    uint64_t misses;
+    uint64_t async_writes_queued;
+    uint64_t async_writes_completed;
+    uint64_t l1_bytes_used;
+    uint64_t l1_budget_bytes;
+    uint64_t raw_bypass_count;
+    uint64_t compressed_count;
+} NexusAsyncVaultStats;
+
+NEXUS_API NexusAsyncVaultHandle* nexus_async_vault_open(
+    const char* dir_utf8,
+    uint64_t l1_budget_bytes,
+    uint32_t min_compress_gain_pct
+);
+NEXUS_API void nexus_async_vault_close(NexusAsyncVaultHandle* h);
+NEXUS_API int32_t nexus_async_vault_put_async(
+    NexusAsyncVaultHandle* h,
+    uint64_t key_id,
+    const uint8_t* data,
+    uint64_t len
+);
+NEXUS_API int64_t nexus_async_vault_get(
+    NexusAsyncVaultHandle* h,
+    uint64_t key_id,
+    uint8_t* dst,
+    uint64_t dst_cap,
+    int32_t* out_from_l1_or_null
+);
+NEXUS_API int32_t nexus_async_vault_flush(NexusAsyncVaultHandle* h, int32_t do_fsync);
+NEXUS_API void nexus_async_vault_stats(const NexusAsyncVaultHandle* h, NexusAsyncVaultStats* out);
+
+/* Hardware & Architecture-Aware Speculative Auto-Gate (C/JNI). */
+typedef struct NexusSpecGateConfig {
+    uint32_t has_recurrent_state; /* 1 for Mamba/DeltaNet/RWKV/hybrid SSM -> returns 0 */
+    uint64_t ssm_state_bytes;     /* > 1 MiB -> returns 0 */
+    uint32_t max_draft_len;
+    float    min_net_speedup;     /* default 1.04 */
+} NexusSpecGateConfig;
+
+/* Returns recommended draft length K (0 = bypass speculation & set n_rs_seq=0). */
+NEXUS_API int32_t nexus_spec_recommend_draft_len(
+    const NexusSpecGateConfig* cfg,
+    float ema_m1_ms,
+    float ema_verify_ms,
+    float ema_emitted_tokens
+);
 
 #ifdef __cplusplus
 }

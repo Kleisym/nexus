@@ -10,15 +10,25 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 #   - Linux/macOS GCC/Clang x86_64 (AVX2+FMA)
 #   - Android/Linux/macOS ARM64 (NEON + DotProd + FP16)
 #   - Portable C++20 scalar fallback
-add_library(nexus_core SHARED
+option(NEXUS_BUILD_STATIC "Build nexus_core as a static library" OFF)
+
+set(NEXUS_CORE_SOURCES
     native/nexus_xplane.cpp
     native/nexus_quant_kernels.cpp
     native/nexus_kv_kernels.cpp
     native/nexus_nexter.cpp
     native/nexus_guard.cpp
+    native/nexus_ggml_bridge.cpp
 )
+
+if(NEXUS_BUILD_STATIC)
+    add_library(nexus_core STATIC ${NEXUS_CORE_SOURCES})
+    target_compile_definitions(nexus_core PUBLIC NEXUS_STATIC)
+else()
+    add_library(nexus_core SHARED ${NEXUS_CORE_SOURCES})
+    target_compile_definitions(nexus_core PRIVATE NEXUS_BUILD_DLL)
+endif()
 target_include_directories(nexus_core PUBLIC native)
-target_compile_definitions(nexus_core PRIVATE NEXUS_BUILD_DLL)
 
 add_executable(nexus_tests
     native/nexus_tests.cpp

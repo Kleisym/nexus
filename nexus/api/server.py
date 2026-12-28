@@ -246,6 +246,24 @@ def _apply_stop(text: str, stop: str | list[str] | None) -> tuple[str, str]:
     return text, "stop"
 
 
+def _backend_has_guard(backend: Any) -> bool:
+    """Return True when the backend already runs its own DegenerationGuard."""
+    if backend is None:
+        return False
+    if bool(getattr(backend, "has_degeneration_guard", False)):
+        return True
+    if getattr(backend, "degeneration_guard", None) is not None:
+        return True
+    if hasattr(backend, "stats") and callable(backend.stats):
+        try:
+            bs = backend.stats()
+            if isinstance(bs, dict) and isinstance(bs.get("degeneration_guard"), dict):
+                return bool(bs["degeneration_guard"].get("enabled", True))
+        except Exception:
+            pass
+    return False
+
+
 def _normalize_tool_calls(raw_calls: Any) -> list[dict[str, Any]]:
     if not raw_calls:
         return []
@@ -400,26 +418,62 @@ async def _stream_backend_tokens(
             return
         if inspect.isgenerator(stream_obj) or hasattr(stream_obj, "__iter__"):
             loop = asyncio.get_running_loop()
-            queue: asyncio.Queue[Any] = asyncio.Queue()
+            queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=32)
+            cancel_event = threading.Event()
             sentinel = object()
+
+            def _put_with_backpressure(val: Any) -> bool:
+                while not cancel_event.is_set():
+                    fut = asyncio.run_coroutine_threadsafe(queue.put(val), loop)
+                    while not cancel_event.is_set():
+                        try:
+                            fut.result(timeout=0.05)
+                            return True
+                        except TimeoutError:
+                            continue
+                        except Exception:
+                            return False
+                    fut.cancel()
+                    return False
+                return False
 
             def _pump() -> None:
                 try:
                     for item in stream_obj:
-                        loop.call_soon_threadsafe(queue.put_nowait, item)
+                        if cancel_event.is_set():
+                            break
+                        if not _put_with_backpressure(item):
+                            break
                 except Exception as exc:
-                    loop.call_soon_threadsafe(queue.put_nowait, exc)
+                    if not cancel_event.is_set():
+                        _put_with_backpressure(exc)
                 finally:
-                    loop.call_soon_threadsafe(queue.put_nowait, sentinel)
+                    if hasattr(stream_obj, "close") and callable(stream_obj.close):
+                        try:
+                            stream_obj.close()
+                        except Exception:
+                            pass
+                    try:
+                        loop.call_soon_threadsafe(queue.put_nowait, sentinel)
+                    except (asyncio.QueueFull, RuntimeError):
+                        pass
 
             threading.Thread(target=_pump, daemon=True, name="nexus-stream-pump").start()
-            while True:
-                item = await queue.get()
-                if item is sentinel:
-                    break
-                if isinstance(item, Exception):
-                    raise item
-                yield _coerce_stream_event(item)
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is sentinel:
+                        break
+                    if isinstance(item, Exception):
+                        raise item
+                    yield _coerce_stream_event(item)
+            finally:
+                cancel_event.set()
+                if hasattr(stream_obj, "close") and callable(stream_obj.close):
+                    try:
+                        stream_obj.close()
+                    except Exception:
+                        pass
             return
 
     # Fallback for non-streaming backends (runs off the event loop via to_thread)
@@ -594,7 +648,9 @@ def create_app(
             "fidelity_mode": fidelity_mode,
             "fidelity_mode_num": _FIDELITY_MODE_MAP.get(fidelity_mode.upper(), 0),
             "kv_crc32_failures_total": kv_crc32_failures,
-            "degeneration_events_total": counters["degeneration_events_total"] + backend_degen_events,
+            "degeneration_events_total": (
+                backend_degen_events if backend_degen_events > 0 else counters["degeneration_events_total"]
+            ),
             "nan_inf_logits_total": nan_inf_logits,
         }
 
@@ -805,6 +861,14 @@ def create_app(
         include_usage = bool((req.stream_options or {}).get("include_usage", False))
 
         if req.stream:
+            sse_headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+            stops_list = (
+                [req.stop]
+                if isinstance(req.stop, str) and req.stop
+                else [str(s) for s in (req.stop or []) if s]
+            )
+            max_stop_len = max((len(s) for s in stops_list), default=0)
+
             async def _sse_openai() -> AsyncIterator[str]:
                 t_start = time.perf_counter()
                 t_prev: float | None = None
@@ -812,7 +876,11 @@ def create_app(
                 emitted_calls: list[dict[str, Any]] = []
                 comp_tok = 0
                 finish_reason = "stop"
-                guard = _try_create_degeneration_guard()
+                backend_finish_reason: str | None = None
+                stop_hit = False
+                pending = ""
+                use_server_guard = not _backend_has_guard(app.state.backend)
+                guard = _try_create_degeneration_guard() if use_server_guard else None
 
                 first_chunk = {
                     "id": req_id,
@@ -831,26 +899,54 @@ def create_app(
                         itl_samples_s.append(max(0.0, now - t_prev))
                     t_prev = now
 
+                    ev_fr = ev.get("finish_reason")
+                    if ev_fr:
+                        backend_finish_reason = str(ev_fr)
+
                     tok = ev.get("token")
                     if tok:
                         piece = str(tok)
-                        triggered, reason, _trim = _guard_observe_chunk(
-                            guard, piece, token_id=ev.get("token_id")
-                        )
-                        if triggered:
-                            counters["degeneration_events_total"] += 1
-                            finish_reason = f"degeneration_guard:{reason}"
+                        if use_server_guard:
+                            triggered, reason, _trim = _guard_observe_chunk(
+                                guard, piece, token_id=ev.get("token_id")
+                            )
+                            if triggered:
+                                counters["degeneration_events_total"] += 1
+                                finish_reason = f"degeneration_guard:{reason}"
+                                break
+                        if stops_list:
+                            pending += piece
+                            cut_pos: int | None = None
+                            for s in stops_list:
+                                idx = pending.find(s)
+                                if idx >= 0 and (cut_pos is None or idx < cut_pos):
+                                    cut_pos = idx
+                            if cut_pos is not None:
+                                flush_piece = pending[:cut_pos]
+                                pending = ""
+                                stop_hit = True
+                            elif len(pending) >= max_stop_len:
+                                keep = max(0, max_stop_len - 1)
+                                flush_piece = pending[: len(pending) - keep]
+                                pending = pending[len(pending) - keep :]
+                            else:
+                                flush_piece = ""
+                        else:
+                            flush_piece = piece
+                        if flush_piece:
+                            emitted_text += flush_piece
+                            comp_tok += 1
+                            payload = {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{"index": 0, "delta": {"content": flush_piece}, "finish_reason": None}],
+                            }
+                            yield f"data: {json.dumps(payload)}\n\n"
+                        if stop_hit:
+                            finish_reason = "stop"
                             break
-                        emitted_text += piece
-                        comp_tok += 1
-                        payload = {
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
-                        }
-                        yield f"data: {json.dumps(payload)}\n\n"
 
                     if ev.get("tool_calls"):
                         calls = _normalize_tool_calls(ev["tool_calls"])
@@ -864,9 +960,26 @@ def create_app(
                         }
                         yield f"data: {json.dumps(payload)}\n\n"
 
+                if pending and not stop_hit and not finish_reason.startswith("degeneration_guard:"):
+                    emitted_text += pending
+                    comp_tok += 1
+                    payload = {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{"index": 0, "delta": {"content": pending}, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(payload)}\n\n"
+
                 counters["tokens_generated_total"] += comp_tok
-                if not finish_reason.startswith("degeneration_guard:"):
-                    finish_reason = "tool_calls" if emitted_calls else "stop"
+                if not finish_reason.startswith("degeneration_guard:") and not stop_hit:
+                    if backend_finish_reason:
+                        finish_reason = backend_finish_reason
+                    elif emitted_calls:
+                        finish_reason = "tool_calls"
+                    else:
+                        finish_reason = "stop"
                 end_chunk = {
                     "id": req_id,
                     "object": "chat.completion.chunk",
@@ -892,18 +1005,19 @@ def create_app(
                     yield f"data: {json.dumps(usage_chunk)}\n\n"
                 yield "data: [DONE]\n\n"
 
-            return StreamingResponse(_sse_openai(), media_type="text/event-stream")
+            return StreamingResponse(_sse_openai(), media_type="text/event-stream", headers=sse_headers)
 
         t0 = time.perf_counter()
         result = await _call_text_backend(app.state.backend, msgs, options=options)
         ttft_samples_s.append(max(0.0, time.perf_counter() - t0))
         text, finish_reason = _apply_stop(result["text"], req.stop)
-        guard = _try_create_degeneration_guard()
-        triggered, reason, safe_text = _guard_check_text(guard, text)
-        if triggered:
-            counters["degeneration_events_total"] += 1
-            text = safe_text
-            finish_reason = f"degeneration_guard:{reason}"
+        if not _backend_has_guard(app.state.backend):
+            guard = _try_create_degeneration_guard()
+            triggered, reason, safe_text = _guard_check_text(guard, text)
+            if triggered:
+                counters["degeneration_events_total"] += 1
+                text = safe_text
+                finish_reason = f"degeneration_guard:{reason}"
         tool_calls = result["tool_calls"]
         message: dict[str, Any] = {"role": "assistant", "content": text if (text or not tool_calls) else None}
         if tool_calls:
@@ -959,6 +1073,10 @@ def create_app(
         }
 
         if req.stream:
+            sse_headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+            stops_list = [str(s) for s in (req.stop_sequences or []) if s]
+            max_stop_len = max((len(s) for s in stops_list), default=0)
+
             async def _sse_anthropic() -> AsyncIterator[str]:
                 t_start = time.perf_counter()
                 t_prev: float | None = None
@@ -984,8 +1102,12 @@ def create_app(
                 text_block_open = False
                 blk_idx = 0
                 comp_tok = 0
-                guard = _try_create_degeneration_guard()
+                use_server_guard = not _backend_has_guard(app.state.backend)
+                guard = _try_create_degeneration_guard() if use_server_guard else None
                 degen_stop_reason: str | None = None
+                backend_finish_reason: str | None = None
+                stop_seq_hit: str | None = None
+                pending = ""
 
                 _END = object()
 
@@ -995,34 +1117,92 @@ def create_app(
                     except StopAsyncIteration:
                         return _END
 
-                while True:
-                    next_task = asyncio.create_task(_next_ev())
-                    while not next_task.done():
+                try:
+                    while True:
+                        next_task = asyncio.create_task(_next_ev())
                         try:
-                            await asyncio.wait_for(asyncio.shield(next_task), timeout=max(0.1, float(ping_interval_s)))
-                        except asyncio.TimeoutError:
-                            yield f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
-                    ev = await next_task
-                    if ev is _END:
-                        break
-
-                    now = time.perf_counter()
-                    if t_prev is None:
-                        ttft_samples_s.append(max(0.0, now - t_start))
-                    else:
-                        itl_samples_s.append(max(0.0, now - t_prev))
-                    t_prev = now
-
-                    tok = ev.get("token")
-                    if tok:
-                        piece = str(tok)
-                        triggered, reason, _trim = _guard_observe_chunk(
-                            guard, piece, token_id=ev.get("token_id")
-                        )
-                        if triggered:
-                            counters["degeneration_events_total"] += 1
-                            degen_stop_reason = f"degeneration_guard:{reason}"
+                            while not next_task.done():
+                                try:
+                                    await asyncio.wait_for(
+                                        asyncio.shield(next_task),
+                                        timeout=max(0.1, float(ping_interval_s)),
+                                    )
+                                except asyncio.TimeoutError:
+                                    yield f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
+                            ev = await next_task
+                        finally:
+                            if not next_task.done():
+                                next_task.cancel()
+                        if ev is _END:
                             break
+
+                        now = time.perf_counter()
+                        if t_prev is None:
+                            ttft_samples_s.append(max(0.0, now - t_start))
+                        else:
+                            itl_samples_s.append(max(0.0, now - t_prev))
+                        t_prev = now
+
+                        ev_fr = ev.get("finish_reason")
+                        if ev_fr:
+                            backend_finish_reason = str(ev_fr)
+
+                        tok = ev.get("token")
+                        if tok:
+                            piece = str(tok)
+                            if use_server_guard:
+                                triggered, reason, _trim = _guard_observe_chunk(
+                                    guard, piece, token_id=ev.get("token_id")
+                                )
+                                if triggered:
+                                    counters["degeneration_events_total"] += 1
+                                    degen_stop_reason = f"degeneration_guard:{reason}"
+                                    break
+                            if stops_list:
+                                pending += piece
+                                cut_pos: int | None = None
+                                matched_s: str | None = None
+                                for s in stops_list:
+                                    idx = pending.find(s)
+                                    if idx >= 0 and (cut_pos is None or idx < cut_pos):
+                                        cut_pos = idx
+                                        matched_s = s
+                                if cut_pos is not None:
+                                    flush_piece = pending[:cut_pos]
+                                    pending = ""
+                                    stop_seq_hit = matched_s
+                                elif len(pending) >= max_stop_len:
+                                    keep = max(0, max_stop_len - 1)
+                                    flush_piece = pending[: len(pending) - keep]
+                                    pending = pending[len(pending) - keep :]
+                                else:
+                                    flush_piece = ""
+                            else:
+                                flush_piece = piece
+                            if flush_piece:
+                                if not text_block_open:
+                                    cb_start = {
+                                        "type": "content_block_start",
+                                        "index": blk_idx,
+                                        "content_block": {"type": "text", "text": ""},
+                                    }
+                                    yield f"event: content_block_start\ndata: {json.dumps(cb_start)}\n\n"
+                                    text_block_open = True
+                                emitted_text += flush_piece
+                                comp_tok += 1
+                                cb_delta = {
+                                    "type": "content_block_delta",
+                                    "index": blk_idx,
+                                    "delta": {"type": "text_delta", "text": flush_piece},
+                                }
+                                yield f"event: content_block_delta\ndata: {json.dumps(cb_delta)}\n\n"
+                            if stop_seq_hit is not None:
+                                break
+
+                        if ev.get("tool_calls"):
+                            tool_calls_acc.extend(_normalize_tool_calls(ev["tool_calls"]))
+
+                    if pending and stop_seq_hit is None and degen_stop_reason is None:
                         if not text_block_open:
                             cb_start = {
                                 "type": "content_block_start",
@@ -1031,17 +1211,21 @@ def create_app(
                             }
                             yield f"event: content_block_start\ndata: {json.dumps(cb_start)}\n\n"
                             text_block_open = True
-                        emitted_text += piece
+                        emitted_text += pending
                         comp_tok += 1
                         cb_delta = {
                             "type": "content_block_delta",
                             "index": blk_idx,
-                            "delta": {"type": "text_delta", "text": piece},
+                            "delta": {"type": "text_delta", "text": pending},
                         }
                         yield f"event: content_block_delta\ndata: {json.dumps(cb_delta)}\n\n"
-
-                    if ev.get("tool_calls"):
-                        tool_calls_acc.extend(_normalize_tool_calls(ev["tool_calls"]))
+                finally:
+                    aclose = getattr(stream_iter, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            await aclose()
+                        except Exception:
+                            pass
 
                 if text_block_open:
                     yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': blk_idx})}\n\n"
@@ -1076,28 +1260,36 @@ def create_app(
                     blk_idx += 1
 
                 counters["tokens_generated_total"] += comp_tok
-                stop_reason = degen_stop_reason or ("tool_use" if tool_blocks else "end_turn")
+                if degen_stop_reason is not None:
+                    stop_reason = degen_stop_reason
+                elif stop_seq_hit is not None:
+                    stop_reason = "stop_sequence"
+                elif backend_finish_reason is not None:
+                    stop_reason = "max_tokens" if backend_finish_reason == "length" else backend_finish_reason
+                else:
+                    stop_reason = "tool_use" if tool_blocks else "end_turn"
                 msg_delta = {
                     "type": "message_delta",
-                    "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                    "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq_hit},
                     "usage": {"output_tokens": comp_tok},
                 }
                 yield f"event: message_delta\ndata: {json.dumps(msg_delta)}\n\n"
                 yield f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n"
 
-            return StreamingResponse(_sse_anthropic(), media_type="text/event-stream")
+            return StreamingResponse(_sse_anthropic(), media_type="text/event-stream", headers=sse_headers)
 
         t0 = time.perf_counter()
         res = await _call_text_backend(app.state.backend, msgs, options=options)
         ttft_samples_s.append(max(0.0, time.perf_counter() - t0))
         text, _ = _apply_stop(res["text"], req.stop_sequences)
-        guard = _try_create_degeneration_guard()
-        triggered, reason, safe_text = _guard_check_text(guard, text)
         stop_reason_ns: str | None = None
-        if triggered:
-            counters["degeneration_events_total"] += 1
-            text = safe_text
-            stop_reason_ns = f"degeneration_guard:{reason}"
+        if not _backend_has_guard(app.state.backend):
+            guard = _try_create_degeneration_guard()
+            triggered, reason, safe_text = _guard_check_text(guard, text)
+            if triggered:
+                counters["degeneration_events_total"] += 1
+                text = safe_text
+                stop_reason_ns = f"degeneration_guard:{reason}"
         tool_blocks = _openai_calls_to_anthropic_blocks(res["tool_calls"])
         content_blocks: list[dict[str, Any]] = []
         if text or not tool_blocks:

@@ -1,4 +1,4 @@
-"""NEXUS v32.0 AETHER — Runnable End-to-End Inference Engine & Session.
+"""NEXUS v33.0 NOVA — Runnable End-to-End Inference Engine & Session.
 
 Provides:
   - `GenerationResult` & `StreamDelta` dataclasses.
@@ -440,7 +440,7 @@ def _apply_rope(
     is_contig_seq = bool(T == 1 or np.all(pos_ids[1:] == pos_ids[:-1] + 1))
     lib = load_core_lib()
     if is_contig_seq and int(pos_ids[0]) >= 0 and lib is not None and hasattr(lib, "nexus_rope_inplace_f32"):
-        out = np.ascontiguousarray(x, dtype=np.float32).copy()
+        out = np.ascontiguousarray(x, dtype=np.float32)
         return rope_inplace_f32(out, pos_offset=int(pos_ids[0]), theta_base=float(theta))
     if cos_sin is not None:
         cos_tbl, sin_tbl = cos_sin
@@ -695,7 +695,13 @@ class NexusEngine:
             )
         head_w = (rng.standard_normal((vocab_size, h)) * scale).astype(np.float32)
         lm_head = NexusLinear.from_weight(head_w, precision=precision)
-        lm_head_x12 = NexusMatrix.from_f32(head_w, mode=NEXUS_MODE_X12, compute_row_res_l2=True)
+        _prec_norm = str(precision or "auto").strip().lower()
+        lm_head_x12: Optional[NexusMatrix] = None
+        if _prec_norm in ("auto", "lossless_bf16", "bf16", "bf16_x12"):
+            if lm_head._nx_mat is not None and lm_head.padded_in_features == lm_head.in_features:
+                lm_head_x12 = lm_head._nx_mat
+            else:
+                lm_head_x12 = NexusMatrix.from_f32(head_w, mode=NEXUS_MODE_X12, compute_row_res_l2=True)
         return cls(
             model_name=model_name,
             vocab_size=vocab_size,
@@ -829,25 +835,28 @@ class NexusEngine:
                 final_norm = loader.get_tensor_f32(norm_name).ravel()
 
             head_name = _pick("output.weight", "lm_head.weight")
+            _head_prec = str(precision or "auto").strip().lower()
+            _want_x12_head = _head_prec in ("auto", "lossless_bf16", "bf16", "bf16_x12")
             if head_name is not None:
                 lm_head = loader.get_tensor_nexus_linear(head_name, precision=precision, layer_name=head_name)
                 vocab_size = int(lm_head.out_features)
                 hidden_dim = hidden_dim or int(lm_head.in_features)
-                if lm_head._nx_mat is not None and lm_head.padded_in_features == lm_head.in_features:
-                    lm_head_x12 = NexusMatrix.from_bf16_u16(
-                        lm_head._nx_mat.decode_exact_bf16(),
-                        mode=NEXUS_MODE_X12,
-                        compute_row_res_l2=True,
-                    )
-                else:
-                    lm_head_x12 = NexusMatrix.from_bf16_u16(
-                        loader.get_tensor_bf16_u16(head_name),
-                        mode=NEXUS_MODE_X12,
-                        compute_row_res_l2=True,
-                    )
+                if _want_x12_head and lm_head._q_mat is None and lm_head._q2_mat is None:
+                    if lm_head._nx_mat is not None and lm_head.padded_in_features == lm_head.in_features:
+                        lm_head_x12 = lm_head._nx_mat
+                    else:
+                        lm_head_x12 = NexusMatrix.from_bf16_u16(
+                            loader.get_tensor_bf16_u16(head_name),
+                            mode=NEXUS_MODE_X12,
+                            compute_row_res_l2=True,
+                        )
             elif embed_w is not None:
                 lm_head = NexusLinear.from_weight(embed_w, precision=precision, layer_name="tied_lm_head")
-                lm_head_x12 = NexusMatrix.from_f32(embed_w, mode=NEXUS_MODE_X12, compute_row_res_l2=True)
+                if _want_x12_head:
+                    if lm_head._nx_mat is not None and lm_head.padded_in_features == lm_head.in_features:
+                        lm_head_x12 = lm_head._nx_mat
+                    else:
+                        lm_head_x12 = NexusMatrix.from_f32(embed_w, mode=NEXUS_MODE_X12, compute_row_res_l2=True)
 
             # Assemble transformer blocks if complete GGUF / HF names exist (zero-copy for GGUF quants!)
             if hidden_dim > 0 and num_layers >= 0:
@@ -1068,6 +1077,13 @@ class NexusEngine:
         if self._module is not None:
             return self._run_module_logits(token_ids)
         h = self._run_graph_hidden(token_ids, kv_caches=kv_caches, pos_offset=pos_offset)
+        _prec_low = str(self.precision or "auto").strip().lower()
+        if self._lm_head is not None and (
+            _prec_low == "fp32"
+            or self._lm_head._q_mat is not None
+            or self._lm_head._q2_mat is not None
+        ):
+            return np.asarray(self._lm_head(h), dtype=np.float32)
         if self._lm_head_x12 is not None and self._lm_head_x12.cols == h.shape[-1]:
             return self._lm_head_x12.gemm_exact(h)
         if self._lm_head is not None:
@@ -1175,6 +1191,30 @@ class NexusEngine:
         }
 
     def close(self) -> None:
+        seen_mats: set[int] = set()
+
+        def _free_nx_mat(mat: Any) -> None:
+            if mat is None or id(mat) in seen_mats:
+                return
+            seen_mats.add(id(mat))
+            close_fn = getattr(mat, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+        _free_nx_mat(self._lm_head_x12)
+        self._lm_head_x12 = None
+        if self._lm_head is not None:
+            _free_nx_mat(getattr(self._lm_head, "_nx_mat", None))
+            self._lm_head._nx_mat = None
+        for layer in self._layers:
+            for attr in ("w_q", "w_k", "w_v", "w_o", "w_gate", "w_up", "w_down"):
+                lin = getattr(layer, attr, None)
+                if lin is not None:
+                    _free_nx_mat(getattr(lin, "_nx_mat", None))
+                    lin._nx_mat = None
         if self._loader is not None:
             self._loader.close()
             self._loader = None
@@ -1461,23 +1501,77 @@ class NexusSession:
                     cur_seq.append(nxt)
                     last_logits = self.engine.forward_logits(cur_seq)[-1]
         else:
+            stop_strs = [s for s in (stop or ()) if isinstance(s, str) and s]
+            already_observed = False
             try:
-                gen_ids, spec_stats = self.spec_engine.generate_tokens(
-                    _batch_logits,
-                    seq,
-                    max_new_tokens,
-                    temperature=float(temperature),
-                    eos_token_id=eos_id,
-                    seed=seed,
-                    return_stats=True,
-                    keep_cross_turn=True,
-                )
+                if stop_strs:
+                    already_observed = True
+                    chunk_cap = max(1, int(self.spec_engine.max_draft))
+                    chunk_idx = 0
+                    tot_acc = 0.0
+                    tot_tpv = 0.0
+                    tot_chunks = 0
+                    while len(gen_ids) < max_new_tokens:
+                        rem = max_new_tokens - len(gen_ids)
+                        take = min(rem, chunk_cap)
+                        c_seed = None if seed is None else int(seed) + chunk_idx
+                        chunk_ids, c_stats = self.spec_engine.generate_tokens(
+                            _batch_logits,
+                            seq + gen_ids,
+                            take,
+                            temperature=float(temperature),
+                            eos_token_id=eos_id,
+                            seed=c_seed,
+                            return_stats=True,
+                            keep_cross_turn=True,
+                        )
+                        chunk_idx += 1
+                        if not chunk_ids:
+                            break
+                        tot_acc += float(c_stats.get("acceptance_rate", 0.0))
+                        tot_tpv += float(c_stats.get("tokens_per_verify", 1.0))
+                        tot_chunks += 1
+                        stopped_early = False
+                        for tok in chunk_ids:
+                            piece = self.engine.tokenizer.decode_token(tok)
+                            ov = self.guard.observe(tok, piece)
+                            if not ov.ok:
+                                stop_reason = f"guard:{ov.reason}"
+                                guard_triggered = True
+                                if ov.trim_tokens > 1 and gen_ids:
+                                    trim = min(len(gen_ids), ov.trim_tokens - 1)
+                                    del gen_ids[-trim:]
+                                stopped_early = True
+                                break
+                            gen_ids.append(tok)
+                            if stop and self._check_stop(self.engine.tokenizer.decode(gen_ids), tok, stop):
+                                stop_reason = "stop"
+                                stopped_early = True
+                                break
+                        if stopped_early:
+                            break
+                    if tot_chunks > 0:
+                        spec_stats = {
+                            "acceptance_rate": round(tot_acc / tot_chunks, 4),
+                            "tokens_per_verify": round(tot_tpv / tot_chunks, 3),
+                        }
+                else:
+                    gen_ids, spec_stats = self.spec_engine.generate_tokens(
+                        _batch_logits,
+                        seq,
+                        max_new_tokens,
+                        temperature=float(temperature),
+                        eos_token_id=eos_id,
+                        seed=seed,
+                        return_stats=True,
+                        keep_cross_turn=True,
+                    )
             except _GuardStop as gs:
                 stop_reason = f"guard:{gs.verdict.reason}"
                 guard_triggered = True
                 gen_ids = []
             # Observe every emitted token through DegenerationGuard (zero modification on valid output!)
-            if gen_ids:
+            if gen_ids and not already_observed:
                 checked: list[int] = []
                 for tok in gen_ids:
                     piece = self.engine.tokenizer.decode_token(tok)
@@ -1537,10 +1631,17 @@ class NexusSession:
             seq = [0]
 
         use_kv = (not self.engine.is_module_backed) and (self.engine.num_layers > 0)
+        _prec_low = str(self.engine.precision or "auto").strip().lower()
+        _lm_is_quant = (
+            self.engine._lm_head is not None
+            and (self.engine._lm_head._q_mat is not None or self.engine._lm_head._q2_mat is not None)
+        )
         use_cert_head = (
             use_kv
             and temperature <= 0.0
             and top_p >= 1.0
+            and _prec_low != "fp32"
+            and not _lm_is_quant
             and self.engine._lm_head_x12 is not None
             and self.engine._lm_head_x12.cols == self.engine.hidden_dim
         )
@@ -1560,20 +1661,28 @@ class NexusSession:
             _sync_kv_lcp(seq[:-1])
             feed0 = seq[len(self._cached_ids) :]
             if use_cert_head:
-                h0 = self.engine._run_graph_hidden(feed0, kv_caches=self.kv_caches, pos_offset=len(self._cached_ids))
+                h0 = await asyncio.to_thread(
+                    self.engine._run_graph_hidden, feed0, kv_caches=self.kv_caches, pos_offset=len(self._cached_ids)
+                )
                 self._cached_ids.extend(feed0)
                 pos = len(self._cached_ids)
                 first_tok, _first_logit = self.engine.certified_greedy_next(h0[-1], topk=1)
+                if not np.isfinite(_first_logit):
+                    self.guard.check_logits(np.array([_first_logit], dtype=np.float32))
+                    self.engine.refresh_certificate(self.guard)
+                    return
                 cur_logits: Optional[np.ndarray] = None
             else:
-                logits = self.engine.forward_logits(feed0, kv_caches=self.kv_caches, pos_offset=len(self._cached_ids))
+                logits = await asyncio.to_thread(
+                    self.engine.forward_logits, feed0, kv_caches=self.kv_caches, pos_offset=len(self._cached_ids)
+                )
                 self._cached_ids.extend(feed0)
                 pos = len(self._cached_ids)
                 cur_logits = logits[-1]
                 first_tok = None
         else:
             cur_seq = list(seq)
-            cur_logits = self.engine.forward_logits(cur_seq)[-1]
+            cur_logits = (await asyncio.to_thread(self.engine.forward_logits, cur_seq))[-1]
             pos = len(cur_seq)
             first_tok = None
 
@@ -1581,8 +1690,11 @@ class NexusSession:
         prev_t = time.perf_counter()
         gen_ids: list[int] = []
         emitted_idx = 0
-        self.spec_engine.sam.extend_many(list(seq))
+        self.spec_engine.hyper_sam.reset_session()
         self.spec_engine.hyper_sam.observe_tokens(seq)
+        if self.spec_engine.sam is not self.spec_engine.hyper_sam.live_sam:
+            self.spec_engine.sam.reset()
+            self.spec_engine.sam.extend_many(list(seq))
 
         def _emit_checked(tok: int) -> tuple[bool, Optional[StreamDelta], bool]:
             nonlocal prev_t, emitted_idx
@@ -1640,8 +1752,9 @@ class NexusSession:
                 return
 
             last_tok = pending_tok
-            self.spec_engine.sam.extend_token(last_tok)
             self.spec_engine.hyper_sam.observe_tokens([last_tok])
+            if self.spec_engine.sam is not self.spec_engine.hyper_sam.live_sam:
+                self.spec_engine.sam.extend_token(last_tok)
             stop_stream = False
             while len(gen_ids) < max_new_tokens and not stop_stream:
                 rem = max_new_tokens - len(gen_ids)
@@ -1651,7 +1764,9 @@ class NexusSession:
                 if draft:
                     base_len = len(self._cached_ids)
                     feed = [last_tok] + [int(t) for t in draft]
-                    ver_logits = self.engine.forward_logits(feed, kv_caches=self.kv_caches, pos_offset=base_len)
+                    ver_logits = await asyncio.to_thread(
+                        self.engine.forward_logits, feed, kv_caches=self.kv_caches, pos_offset=base_len
+                    )
                     self._cached_ids.extend(feed)
                     lv = self.guard.check_logits(ver_logits)
                     if not lv.ok:
@@ -1688,13 +1803,16 @@ class NexusSession:
                             stop_stream = True
                         else:
                             accepted_seq = [int(d) for d in draft[:accepted]] + [next_tok]
-                            self.spec_engine.sam.extend_many(accepted_seq)
                             self.spec_engine.hyper_sam.observe_tokens(accepted_seq)
+                            if self.spec_engine.sam is not self.spec_engine.hyper_sam.live_sam:
+                                self.spec_engine.sam.extend_many(accepted_seq)
                             last_tok = next_tok
                     await asyncio.sleep(0)
                 else:
                     if use_cert_head:
-                        h_step = self.engine._run_graph_hidden([last_tok], kv_caches=self.kv_caches, pos_offset=pos)
+                        h_step = await asyncio.to_thread(
+                            self.engine._run_graph_hidden, [last_tok], kv_caches=self.kv_caches, pos_offset=pos
+                        )
                         self._cached_ids.append(last_tok)
                         pos += 1
                         next_tok, next_val = self.engine.certified_greedy_next(h_step[-1], topk=1)
@@ -1702,7 +1820,11 @@ class NexusSession:
                             stop_stream = True
                             break
                     else:
-                        step_logits = self.engine.forward_logits([last_tok], kv_caches=self.kv_caches, pos_offset=pos)[-1]
+                        step_logits = (
+                            await asyncio.to_thread(
+                                self.engine.forward_logits, [last_tok], kv_caches=self.kv_caches, pos_offset=pos
+                            )
+                        )[-1]
                         self._cached_ids.append(last_tok)
                         pos += 1
                         lv = self.guard.check_logits(step_logits)
@@ -1716,8 +1838,9 @@ class NexusSession:
                     if not ok_s or done_s:
                         stop_stream = True
                     else:
-                        self.spec_engine.sam.extend_token(next_tok)
                         self.spec_engine.hyper_sam.observe_tokens([next_tok])
+                        if self.spec_engine.sam is not self.spec_engine.hyper_sam.live_sam:
+                            self.spec_engine.sam.extend_token(next_tok)
                         last_tok = next_tok
                     await asyncio.sleep(0)
 
@@ -1742,17 +1865,21 @@ class NexusSession:
                 break
             await asyncio.sleep(0)
             if use_kv:
-                cur_logits = self.engine.forward_logits([tok], kv_caches=self.kv_caches, pos_offset=pos)[-1]
+                cur_logits = (
+                    await asyncio.to_thread(self.engine.forward_logits, [tok], kv_caches=self.kv_caches, pos_offset=pos)
+                )[-1]
                 self._cached_ids.append(tok)
                 pos += 1
             else:
                 cur_seq.append(tok)
-                cur_logits = self.engine.forward_logits(cur_seq)[-1]
+                cur_logits = (await asyncio.to_thread(self.engine.forward_logits, cur_seq))[-1]
 
         self.history_ids.extend(prompt_ids)
         self.history_ids.extend(gen_ids)
         self.engine.refresh_certificate(self.guard)
-        self.spec_engine.hyper_sam.observe_tokens(prompt_ids + gen_ids)
+        self.spec_engine.hyper_sam.observe_tokens(gen_ids)
+        if self.spec_engine.sam is not self.spec_engine.hyper_sam.live_sam:
+            self.spec_engine.sam.extend_many(gen_ids)
 
     def save_kv(self, path: str | os.PathLike[str]) -> dict[str, Any]:
         """Persist session KV cache pages & metadata to disk via `.nxkv` vaults."""

@@ -21,6 +21,7 @@ import importlib
 import json
 import random
 import secrets
+import socket
 import struct
 import time
 from dataclasses import dataclass, field
@@ -36,11 +37,16 @@ from ..native_ffi import (
     f32_to_bf16_u16,
 )
 from .protocol import (
+    DEFAULT_SHM_SLAB_BYTES,
     FLAG_BF16_X,
     FLAG_ERR,
     FLAG_FP32_Y,
+    FLAG_PING_COMPACT,
     FLAG_QUANT_SHARD,
+    FLAG_SHM_REF,
     FLAG_XPLANE_SHARD,
+    HOST_BOOT_ID,
+    LOCAL_HOST_NAMES,
     MAX_FRAME_PAYLOAD_BYTES,
     NXC2_MAGIC_REQ,
     OP_AUTH_HANDSHAKE,
@@ -56,22 +62,32 @@ from .protocol import (
     OP_PREFETCH_HINT,
     OP_TENSOR_PUT,
     QTYPE_TO_ENC,
+    SHM_THRESHOLD_BYTES,
     TENSOR_ENC_BF16,
     TENSOR_ENC_BF16_X12,
     Nxc2Header,
+    ShmRingSlab,
+    aes_gmac_available,
+    close_shm_cache,
+    create_tuned_loopback_socket,
+    gmac_nonce,
     header_auth_aad,
     hkdf_sha256,
     identity_pubkey_bytes,
     load_security_types,
     make_frame_parts,
+    open_cached_shm,
     pack_moe_batch_payload,
     pack_prefetch_list,
+    pack_shm_ref,
     pack_tensor_put_payload,
     read_frame,
     shard_key_to_u64,
     tune_tcp_socket,
     unpack_nxar_get_response,
+    unpack_shm_ref,
     verify_frame_payload,
+    write_frame_parts,
 )
 from .vault_hypervisor import NexusVaultHypervisor, eval_swiglu_handles
 from .worker import (
@@ -117,6 +133,8 @@ class PeerConnection:
     alive: bool = False
     authenticated: bool = False
     session_key: bytes | None = None
+    mac_scheme: str = "hmac_sha256"
+    same_host: bool = False
     session_ticket: str | None = None
     cap_token: dict[str, Any] | None = None
     peer_public_key: bytes | None = None
@@ -182,7 +200,14 @@ class NexusCloudCoordinator:
         self.failover_events: list[dict[str, Any]] = []
         self.expert_bytes_catalog: dict[tuple[int, int], int] = {}
         self.linear_bytes_catalog: dict[str, int] = {}
+        self._shm_tx: ShmRingSlab | None = None
+        self._shm_rx_cache: dict[str, ShmRingSlab] = {}
         self._rng = random.Random(0)
+
+    def _ensure_shm_tx(self) -> ShmRingSlab:
+        if self._shm_tx is None or self._shm_tx._closed:
+            self._shm_tx = ShmRingSlab(size=DEFAULT_SHM_SLAB_BYTES, create=True)
+        return self._shm_tx
 
     def _next_req_id(self) -> int:
         rid = self._req_seq
@@ -190,12 +215,24 @@ class NexusCloudCoordinator:
         return rid
 
     async def add_peer(self, node_id: str, host: str, port: int, timeout: float = 5.0) -> None:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port, limit=64 * 1024 * 1024), timeout=timeout
-        )
-        sock = writer.get_extra_info("socket")
-        if sock is not None:
-            tune_tcp_socket(sock)
+        loop = asyncio.get_running_loop()
+        if host in LOCAL_HOST_NAMES:
+            raw_sock = create_tuned_loopback_socket(host, int(port), is_server=False)
+            try:
+                await asyncio.wait_for(loop.sock_connect(raw_sock, (host, int(port))), timeout=timeout)
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(sock=raw_sock, limit=64 * 1024 * 1024), timeout=timeout
+                )
+            except Exception:
+                raw_sock.close()
+                raise
+        else:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port, limit=64 * 1024 * 1024), timeout=timeout
+            )
+            sock = writer.get_extra_info("socket")
+            if sock is not None:
+                tune_tcp_socket(sock)
         peer = PeerConnection(
             node_id=node_id, host=host, port=port, reader=reader, writer=writer, alive=True
         )
@@ -248,6 +285,7 @@ class NexusCloudCoordinator:
         ffn_dim: int = 0,
         n_routes: int = 0,
         aux_u64: int = 0,
+        ctrl_flags: int = 0,
         timeout: float = 15.0,
         traffic_kind: str | None = None,
     ) -> tuple[Nxc2Header, bytes | memoryview]:
@@ -259,12 +297,36 @@ class NexusCloudCoordinator:
         self._req_traffic_kind[(peer.node_id, rid)] = tk
 
         use_session_key = peer.session_key if (peer.authenticated and op != OP_AUTH_HANDSHAKE) else None
+        use_scheme = peer.mac_scheme if use_session_key is not None else "hmac_sha256"
+        req_nonce = gmac_nonce(0, rid) if (use_session_key is not None and use_scheme == "aes_gmac") else None
+        mac_data: bytes | memoryview | None = None
+        eff_ctrl = int(ctrl_flags)
+        eff_payload: bytes | memoryview = payload
+        eff_parts: Sequence[bytes | memoryview] | None = payload_parts
+
+        if peer.same_host and op == OP_NXAR_PUT:
+            src_parts = (
+                tuple(p for p in payload_parts if p)
+                if payload_parts is not None
+                else ((payload,) if payload else ())
+            )
+            raw_len = sum(len(p) for p in src_parts)
+            if raw_len >= SHM_THRESHOLD_BYTES:
+                slab = self._ensure_shm_tx()
+                slot = slab.write(src_parts)
+                if slot is not None:
+                    off, sz = slot
+                    eff_ctrl |= FLAG_SHM_REF
+                    eff_payload = pack_shm_ref(slab.name, off, sz)
+                    eff_parts = None
+                    mac_data = slab.read_view(off, sz)
+
         parts, body_len = make_frame_parts(
             magic=NXC2_MAGIC_REQ,
             op=op,
             req_id=rid,
-            payload=payload,
-            payload_parts=payload_parts,
+            payload=eff_payload,
+            payload_parts=eff_parts,
             flags=flags,
             layer_id=layer_id,
             expert_id=expert_id,
@@ -273,7 +335,11 @@ class NexusCloudCoordinator:
             ffn_dim=ffn_dim,
             n_routes=n_routes,
             aux_u64=aux_u64,
+            ctrl_flags=eff_ctrl,
             session_key=use_session_key,
+            mac_scheme=use_scheme,
+            nonce=req_nonce,
+            mac_data=mac_data,
         )
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[tuple[Nxc2Header, bytes]] = loop.create_future()
@@ -297,7 +363,7 @@ class NexusCloudCoordinator:
         timer: asyncio.TimerHandle | None = None
         try:
             async with peer.write_lock:
-                peer.writer.writelines(parts)
+                write_frame_parts(peer.writer, parts, body_len)
                 transport = peer.writer.transport
                 if transport is None or transport.get_write_buffer_size() > 0:
                     await peer.writer.drain()
@@ -313,6 +379,16 @@ class NexusCloudCoordinator:
             if timeout and timeout > 0.0:
                 timer = loop.call_later(timeout, _on_timeout)
             rsp_hdr, rsp_body = await fut
+            resolved_shm: bytes | None = None
+
+            def _resolve_rsp_mac(body_ref: bytes | memoryview) -> bytes | memoryview | None:
+                nonlocal resolved_shm
+                if not rsp_hdr.is_shm_ref:
+                    return None
+                s_name, s_off, s_len = unpack_shm_ref(body_ref)
+                resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_bytes(s_off, s_len)
+                return resolved_shm
+
             if use_session_key is not None and rsp_hdr.is_signed:
                 unwrapped, ok = verify_frame_payload(
                     rsp_body,
@@ -322,10 +398,16 @@ class NexusCloudCoordinator:
                     aad=header_auth_aad(rsp_hdr),
                     require_signed=True,
                     zero_copy=True,
+                    mac_data_resolver=_resolve_rsp_mac if rsp_hdr.is_shm_ref else None,
                 )
                 if not ok:
                     raise PermissionError(f"Invalid response MAC from peer {peer.node_id}")
                 rsp_body = unwrapped
+            if rsp_hdr.is_shm_ref:
+                if resolved_shm is None:
+                    s_name, s_off, s_len = unpack_shm_ref(rsp_body)
+                    resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_bytes(s_off, s_len)
+                rsp_body = resolved_shm
             if rsp_hdr.flags & FLAG_ERR:
                 raise RuntimeError(
                     f"Peer {peer.node_id} returned status={rsp_hdr.status}: {bytes(rsp_body[:160])!r}"
@@ -360,6 +442,9 @@ class NexusCloudCoordinator:
             "nonce": nonce,
             "timestamp": ts,
             "scopes": list(scopes),
+            "mac_scheme": "aes_gmac" if aes_gmac_available() else "hmac_sha256",
+            "host_boot_id": HOST_BOOT_ID,
+            "local_host": peer.host in LOCAL_HOST_NAMES,
         }
         if ticket:
             req["session_ticket"] = ticket
@@ -401,6 +486,9 @@ class NexusCloudCoordinator:
             raise PermissionError(f"Mutual auth failed for peer {name}")
 
         peer.session_key = session_key
+        neg_scheme = str(rsp.get("mac_scheme", "hmac_sha256"))
+        peer.mac_scheme = "aes_gmac" if (neg_scheme == "aes_gmac" and aes_gmac_available()) else "hmac_sha256"
+        peer.same_host = bool(rsp.get("same_host", False) and peer.host in LOCAL_HOST_NAMES)
         peer.cap_token = rsp.get("capability_token")
         peer.session_ticket = rsp.get("session_ticket") or peer.session_ticket
         peer.authenticated = True
@@ -643,7 +731,9 @@ class NexusCloudCoordinator:
         async def _ping_one(nid: str, peer: PeerConnection) -> tuple[str, dict[str, Any]]:
             t0 = time.perf_counter()
             try:
-                _, body = await self._rpc(peer, op=OP_PING, timeout=2.0)
+                _, body = await self._rpc(
+                    peer, op=OP_PING, ctrl_flags=FLAG_PING_COMPACT, timeout=2.0
+                )
                 peer.last_rtt_ms = (time.perf_counter() - t0) * 1000.0
                 data = json.loads(bytes(body).decode("utf-8"))
                 data["alive"] = True
@@ -1075,6 +1165,10 @@ class NexusCloudCoordinator:
                     await peer.writer.wait_closed()
                 except Exception:
                     pass
+        if self._shm_tx is not None:
+            self._shm_tx.close()
+            self._shm_tx = None
+        close_shm_cache(self._shm_rx_cache)
 
 
 __all__ = ["LocalMeshStateCRDT", "NexusCloudCoordinator", "PeerConnection"]

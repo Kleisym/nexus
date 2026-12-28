@@ -33,7 +33,7 @@ echo === Building nexus_core.dll (MSVC C++20 AVX2+FMA+F16C) ===
 cl /nologo /std:c++20 /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /arch:AVX2 /DNEXUS_BUILD_DLL /LD ^
    "%SCRIPT_DIR%nexus_xplane.cpp" "%SCRIPT_DIR%nexus_quant_kernels.cpp" ^
    "%SCRIPT_DIR%nexus_kv_kernels.cpp" "%SCRIPT_DIR%nexus_nexter.cpp" ^
-   "%SCRIPT_DIR%nexus_guard.cpp" ^
+   "%SCRIPT_DIR%nexus_guard.cpp" "%SCRIPT_DIR%nexus_ggml_bridge.cpp" ^
    /Fo:"%BUILD_DIR%\\" ^
    /Fe:"%BUILD_DIR%\nexus_core.dll"
 if errorlevel 1 exit /b %errorlevel%

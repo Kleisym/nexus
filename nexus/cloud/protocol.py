@@ -21,13 +21,16 @@ import hashlib
 import hmac
 import importlib
 import json
+import os
 import secrets
 import socket
 import struct
 import threading
 import time
+import uuid
 import zlib
 from dataclasses import dataclass
+from multiprocessing import shared_memory
 from typing import Any, Callable, Sequence
 
 import numpy as np
@@ -130,11 +133,164 @@ FLAG_ERR = 1 << 7
 FLAG_SIGNED = 0x8000
 RESERVED_ENC_MASK = 0x7FFF
 
+# Extra wire-level control flags carried in reserved bits 13..14 (non-colliding with encoding/FLAG_SIGNED).
+FLAG_PING_COMPACT = 1 << 0
+FLAG_SHM_REF = 1 << 1
+_RESERVED_CTRL_SHIFT = 13
+_RESERVED_CTRL_MASK = 0x6000
+_RESERVED_ENC_ONLY_MASK = 0x1FFF
+
 # Authenticated payload tag schemes (1-byte prefix inside signed frame body)
 SIG_SCHEME_HMAC_SHA256 = 0x01
 SIG_SCHEME_ED25519 = 0x02
+SIG_SCHEME_AES_GMAC = 0x03
 HMAC_TAG_BYTES = 32
 ED25519_SIG_BYTES = 64
+AES_GMAC_TAG_BYTES = 16
+AES_GMAC_NONCE_BYTES = 12
+LOCAL_HOST_NAMES = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+DEFAULT_SHM_SLAB_BYTES = 2 * 1024 * 1024  # 2 MiB persistent same-host ring
+SHM_THRESHOLD_BYTES = 32 * 1024  # >= 32 KiB
+SHM_REF_STRUCT = struct.Struct("<HII")  # shm_name_len(u16), offset(u32), length(u32)
+HOST_BOOT_ID = f"{os.getpid()}-{uuid.getnode():x}-{secrets.token_hex(4)}"
+
+_AESGCM_CLS: Any = None
+_AESGCM_CHECKED: bool = False
+_AESGCM_CACHE_LOCK = threading.Lock()
+_AESGCM_CACHE: dict[bytes, Any] = {}
+
+
+def aes_gmac_available() -> bool:
+    """Return True if cryptography AESGCM is importable for NIST SP 800-38D GMAC."""
+    global _AESGCM_CLS, _AESGCM_CHECKED
+    if not _AESGCM_CHECKED:
+        try:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+            _AESGCM_CLS = AESGCM
+        except Exception:
+            _AESGCM_CLS = None
+        _AESGCM_CHECKED = True
+    return _AESGCM_CLS is not None
+
+
+def _get_aesgcm(session_key: bytes) -> Any | None:
+    """Return a cached AESGCM instance bound to `session_key` (16/24/32 bytes)."""
+    if not aes_gmac_available() or len(session_key) not in (16, 24, 32):
+        return None
+    with _AESGCM_CACHE_LOCK:
+        inst = _AESGCM_CACHE.get(session_key)
+        if inst is None:
+            if len(_AESGCM_CACHE) >= 256:
+                _AESGCM_CACHE.clear()
+            inst = _AESGCM_CLS(session_key)
+            _AESGCM_CACHE[session_key] = inst
+        return inst
+
+
+def gmac_nonce(direction: int, req_id: int) -> bytes:
+    """Derive a strictly unique 96-bit GMAC nonce from `(dir_bit, req_id)`."""
+    return struct.pack("<IQ", int(direction) & 0xFFFFFFFF, int(req_id) & 0xFFFFFFFFFFFFFFFF)
+
+
+def pack_shm_ref(shm_name: str, offset: int, length: int) -> bytes:
+    nb = shm_name.encode("ascii")
+    return SHM_REF_STRUCT.pack(len(nb), int(offset), int(length)) + nb
+
+
+def unpack_shm_ref(payload: bytes | memoryview) -> tuple[str, int, int]:
+    mv = memoryview(payload)
+    if len(mv) < SHM_REF_STRUCT.size:
+        raise ValueError("Truncated SHM reference payload")
+    nlen, offset, length = SHM_REF_STRUCT.unpack_from(mv, 0)
+    end = SHM_REF_STRUCT.size + nlen
+    if end > len(mv):
+        raise ValueError("Truncated SHM reference name")
+    return bytes(mv[SHM_REF_STRUCT.size : end]).decode("ascii"), int(offset), int(length)
+
+
+class ShmRingSlab:
+    """Persistent same-host shared-memory ring slab with deterministic unlink cleanup."""
+
+    def __init__(self, *, name: str | None = None, size: int = DEFAULT_SHM_SLAB_BYTES, create: bool = True) -> None:
+        self.size = max(4096, int(size))
+        self._lock = threading.Lock()
+        self._cursor = 0
+        self._owner = bool(create)
+        self._closed = False
+        if create:
+            slab_name = name or f"nxshm_{os.getpid()}_{secrets.token_hex(4)}"
+            self._shm = shared_memory.SharedMemory(name=slab_name, create=True, size=self.size)
+        else:
+            if not name:
+                raise ValueError("ShmRingSlab(create=False) requires name")
+            self._shm = shared_memory.SharedMemory(name=name, create=False)
+            self.size = int(self._shm.size)
+        self.name: str = str(self._shm.name)
+
+    def write(self, parts: Sequence[bytes | memoryview]) -> tuple[int, int] | None:
+        """Write scatter-gather bytes into ring slab; returns `(offset, length)` or None if too big."""
+        total = sum(len(p) for p in parts)
+        if total <= 0 or total > self.size // 2:
+            return None
+        with self._lock:
+            if self._closed or self._shm.buf is None:
+                return None
+            # 64-byte align slot start and wrap cleanly to offset 0 when needed.
+            off = (self._cursor + 63) & ~63
+            if off + total > self.size:
+                off = 0
+            pos = off
+            buf = self._shm.buf
+            for p in parts:
+                n = len(p)
+                if n > 0:
+                    buf[pos : pos + n] = p
+                    pos += n
+            self._cursor = (pos + 63) & ~63
+            if self._cursor >= self.size:
+                self._cursor = 0
+            return off, total
+
+    def read_bytes(self, offset: int, length: int) -> bytes:
+        if offset < 0 or length < 0 or offset + length > self.size or self._shm.buf is None:
+            raise ValueError(f"SHM slice out of bounds: off={offset} len={length} size={self.size}")
+        return bytes(self._shm.buf[offset : offset + length])
+
+    def read_view(self, offset: int, length: int) -> memoryview:
+        if offset < 0 or length < 0 or offset + length > self.size or self._shm.buf is None:
+            raise ValueError(f"SHM slice out of bounds: off={offset} len={length} size={self.size}")
+        return memoryview(self._shm.buf)[offset : offset + length]
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            shm = self._shm
+        try:
+            shm.close()
+        except Exception:
+            pass
+        if self._owner:
+            try:
+                shm.unlink()
+            except Exception:
+                pass
+
+
+def open_cached_shm(cache: dict[str, ShmRingSlab], name: str) -> ShmRingSlab:
+    slab = cache.get(name)
+    if slab is None or slab._closed:
+        slab = ShmRingSlab(name=name, create=False)
+        cache[name] = slab
+    return slab
+
+
+def close_shm_cache(cache: dict[str, ShmRingSlab]) -> None:
+    for slab in list(cache.values()):
+        slab.close()
+    cache.clear()
 
 # Status codes (aligned with C++ Nxc2Status + zero-trust / DoS extensions)
 STATUS_OK = 0
@@ -197,7 +353,19 @@ class Nxc2Header:
 
     @property
     def encoding(self) -> int:
-        return int(self.reserved & RESERVED_ENC_MASK)
+        return int(self.reserved & _RESERVED_ENC_ONLY_MASK)
+
+    @property
+    def ctrl_flags(self) -> int:
+        return int((self.reserved & _RESERVED_CTRL_MASK) >> _RESERVED_CTRL_SHIFT)
+
+    @property
+    def is_ping_compact(self) -> bool:
+        return bool(self.ctrl_flags & FLAG_PING_COMPACT)
+
+    @property
+    def is_shm_ref(self) -> bool:
+        return bool(self.ctrl_flags & FLAG_SHM_REF)
 
     def pack(self) -> bytes:
         return NXC2_HDR.pack(
@@ -323,16 +491,31 @@ def sign_frame_payload(
     session_key: bytes | None = None,
     identity: Any | None = None,
     aad: bytes = b"",
+    mac_scheme: str = "hmac_sha256",
+    nonce: bytes | None = None,
+    mac_data: bytes | memoryview | None = None,
 ) -> tuple[bytes, bool]:
-    """Wrap frame payload in an HMAC-SHA256 or Ed25519 authenticated envelope.
+    """Wrap frame payload in an AES-256-GMAC, HMAC-SHA256, or Ed25519 envelope.
 
-    Uses streaming HMAC updates over ``memoryview`` to avoid duplicating ``aad + payload``.
-    When both ``session_key`` and ``identity`` are None, returns ``(bytes(payload), False)``.
+    For ``mac_scheme == "aes_gmac"`` with a unique 96-bit ``nonce``, uses NIST
+    SP 800-38D AES-256-GMAC (`AESGCM.encrypt(nonce, b"", mac_aad)`) returning a
+    16-byte authentication tag. Falls back cleanly to HMAC-SHA256 if cryptography
+    is unavailable or no unique nonce is supplied.
     """
     mv = memoryview(payload)
     if session_key is not None:
+        if mac_scheme == "aes_gmac" and nonce is not None and len(nonce) == AES_GMAC_NONCE_BYTES:
+            aead = _get_aesgcm(session_key)
+            if aead is not None:
+                raw = payload if isinstance(payload, bytes) else mv.tobytes()
+                mac_src = mac_data if mac_data is not None else (aad + raw)
+                tag = aead.encrypt(nonce, b"", mac_src if isinstance(mac_src, bytes) else bytes(mac_src))
+                return bytes((SIG_SCHEME_AES_GMAC,)) + nonce + tag + raw, True
         h = hmac.new(session_key, aad, hashlib.sha256)
-        h.update(mv)
+        if mac_data is not None:
+            h.update(mac_data)
+        else:
+            h.update(mv)
         tag = h.digest()
         raw = payload if isinstance(payload, bytes) else mv.tobytes()
         return bytes((SIG_SCHEME_HMAC_SHA256,)) + tag + raw, True
@@ -351,13 +534,32 @@ def sign_frame_payload_parts(
     session_key: bytes | None = None,
     identity: Any | None = None,
     aad: bytes = b"",
+    mac_scheme: str = "hmac_sha256",
+    nonce: bytes | None = None,
+    mac_data: bytes | memoryview | None = None,
 ) -> tuple[tuple[bytes | memoryview, ...], bool]:
     """Authenticate scatter-gather payload parts without copying large payloads."""
     non_empty = tuple(p for p in payload_parts if p)
     if session_key is not None:
+        if mac_scheme == "aes_gmac" and nonce is not None and len(nonce) == AES_GMAC_NONCE_BYTES:
+            aead = _get_aesgcm(session_key)
+            if aead is not None:
+                if mac_data is not None:
+                    mac_aad = aad + (mac_data if isinstance(mac_data, bytes) else bytes(mac_data))
+                else:
+                    buf = bytearray(aad)
+                    for part in non_empty:
+                        buf.extend(part)
+                    mac_aad = bytes(buf)
+                tag = aead.encrypt(nonce, b"", mac_aad)
+                prefix = bytes((SIG_SCHEME_AES_GMAC,)) + nonce + tag
+                return (prefix, *non_empty), True
         h = hmac.new(session_key, aad, hashlib.sha256)
-        for part in non_empty:
-            h.update(part)
+        if mac_data is not None:
+            h.update(mac_data)
+        else:
+            for part in non_empty:
+                h.update(part)
         prefix = bytes((SIG_SCHEME_HMAC_SHA256,)) + h.digest()
         return (prefix, *non_empty), True
     if identity is not None:
@@ -379,12 +581,13 @@ def verify_frame_payload(
     aad: bytes = b"",
     require_signed: bool = False,
     zero_copy: bool = False,
+    mac_data_resolver: Callable[[bytes | memoryview], bytes | memoryview | None] | None = None,
 ) -> tuple[bytes | memoryview, bool]:
     """Verify and unwrap an authenticated NXC2 frame payload envelope.
 
-    Uses streaming HMAC + ``memoryview`` slicing so MAC verification is byte-identical
-    without allocating ``aad + body``. Set ``zero_copy=True`` to return a ``memoryview``
-    slice over ``payload`` instead of copying into ``bytes``.
+    Supports AES-256-GMAC (`SIG_SCHEME_AES_GMAC`), HMAC-SHA256, and Ed25519.
+    For `FLAG_SHM_REF` frames, pass `mac_data_resolver` so verification covers
+    the full shared-memory payload (zero-trust integrity).
     """
     mv = memoryview(payload)
     if not signed:
@@ -396,13 +599,34 @@ def verify_frame_payload(
     if len(mv) < 1:
         return b"", False
     scheme = mv[0]
+    if scheme == SIG_SCHEME_AES_GMAC:
+        hdr_sz = 1 + AES_GMAC_NONCE_BYTES + AES_GMAC_TAG_BYTES
+        if len(mv) < hdr_sz or session_key is None:
+            return b"", False
+        aead = _get_aesgcm(session_key)
+        if aead is None:
+            return b"", False
+        nonce = mv[1 : 1 + AES_GMAC_NONCE_BYTES].tobytes()
+        tag = mv[1 + AES_GMAC_NONCE_BYTES : hdr_sz].tobytes()
+        body_mv = mv[hdr_sz:]
+        resolved = mac_data_resolver(body_mv) if mac_data_resolver is not None else None
+        if resolved is not None:
+            mac_aad = aad + (resolved if isinstance(resolved, bytes) else bytes(resolved))
+        else:
+            mac_aad = aad + body_mv.tobytes()
+        try:
+            aead.decrypt(nonce, tag, mac_aad)
+            return (body_mv if zero_copy else body_mv.tobytes()), True
+        except Exception:
+            return b"", False
     if scheme == SIG_SCHEME_HMAC_SHA256:
         if len(mv) < 1 + HMAC_TAG_BYTES or session_key is None:
             return b"", False
         tag = mv[1 : 1 + HMAC_TAG_BYTES].tobytes()
         body_mv = mv[1 + HMAC_TAG_BYTES :]
+        resolved = mac_data_resolver(body_mv) if mac_data_resolver is not None else None
         h = hmac.new(session_key, aad, hashlib.sha256)
-        h.update(body_mv)
+        h.update(resolved if resolved is not None else body_mv)
         expected = h.digest()
         if hmac.compare_digest(tag, expected):
             return (body_mv if zero_copy else body_mv.tobytes()), True
@@ -669,6 +893,58 @@ def tune_tcp_socket(sock: socket.socket) -> None:
             pass
 
 
+def enable_loopback_fast_path_raw(sock: socket.socket) -> None:
+    """Enable TCP_NODELAY and Windows SIO_LOOPBACK_FAST_PATH on raw socket BEFORE bind/connect."""
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    if os.name == "nt" and hasattr(sock, "ioctl"):
+        try:
+            if hasattr(socket, "SIO_LOOPBACK_FAST_PATH"):
+                sock.ioctl(socket.SIO_LOOPBACK_FAST_PATH, 1)
+            else:
+                sock.ioctl(0x98000010, struct.pack("<I", 1))
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
+
+
+def create_tuned_loopback_socket(
+    host: str,
+    port: int,
+    *,
+    is_server: bool = False,
+    backlog: int = 128,
+) -> socket.socket:
+    """Create a raw TCP socket with pre-bind/pre-connect loopback fast path enabled."""
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    enable_loopback_fast_path_raw(sock)
+    tune_tcp_socket(sock)
+    if is_server:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        except OSError:
+            pass
+        sock.bind((host, int(port)))
+        sock.listen(backlog)
+        sock.setblocking(False)
+    else:
+        sock.setblocking(False)
+    return sock
+
+
+def write_frame_parts(writer: asyncio.StreamWriter, parts: Sequence[bytes | memoryview], body_len: int) -> None:
+    """Coalesce frames < 8 KiB into a single write() syscall; scatter-gather larger payloads."""
+    if body_len + 64 < 8192:
+        if len(parts) == 1:
+            writer.write(parts[0])
+        else:
+            writer.write(b"".join(p if isinstance(p, bytes) else bytes(p) for p in parts))
+    else:
+        writer.writelines(parts)
+
+
 def make_frame(
     *,
     magic: int = NXC2_MAGIC_REQ,
@@ -689,11 +965,15 @@ def make_frame(
     compute_crc: bool = False,
     session_key: bytes | None = None,
     identity: Any | None = None,
+    ctrl_flags: int = 0,
+    mac_scheme: str = "hmac_sha256",
+    nonce: bytes | None = None,
+    mac_data: bytes | memoryview | None = None,
 ) -> tuple[bytes, bytes | memoryview]:
     """Build a 64-byte NXC2 header + payload tuple, optionally signed/CRC-protected."""
     signed = bool(flags & FLAG_SIGNED)
     clean_flags = int(flags) & 0xFF
-    reserved = int(encoding) & RESERVED_ENC_MASK
+    reserved = (int(encoding) & _RESERVED_ENC_ONLY_MASK) | ((int(ctrl_flags) << _RESERVED_CTRL_SHIFT) & _RESERVED_CTRL_MASK)
     out_payload: bytes | memoryview = payload
 
     if session_key is not None or identity is not None:
@@ -711,7 +991,13 @@ def make_frame(
             aux_u64=aux_u64,
         )
         out_payload, did_sign = sign_frame_payload(
-            payload, session_key=session_key, identity=identity, aad=aad
+            payload,
+            session_key=session_key,
+            identity=identity,
+            aad=aad,
+            mac_scheme=mac_scheme,
+            nonce=nonce,
+            mac_data=mac_data,
         )
         signed = signed or did_sign
 
@@ -766,11 +1052,15 @@ def make_frame_parts(
     compute_crc: bool = False,
     session_key: bytes | None = None,
     identity: Any | None = None,
+    ctrl_flags: int = 0,
+    mac_scheme: str = "hmac_sha256",
+    nonce: bytes | None = None,
+    mac_data: bytes | memoryview | None = None,
 ) -> tuple[tuple[bytes | memoryview, ...], int]:
-    """Build zero-copy scatter-gather segments `(hdr, *body_parts)` for `writer.writelines`."""
+    """Build zero-copy scatter-gather segments `(hdr, *body_parts)` for `write_frame_parts`."""
     signed = bool(flags & FLAG_SIGNED)
     clean_flags = int(flags) & 0xFF
-    reserved = int(encoding) & RESERVED_ENC_MASK
+    reserved = (int(encoding) & _RESERVED_ENC_ONLY_MASK) | ((int(ctrl_flags) << _RESERVED_CTRL_SHIFT) & _RESERVED_CTRL_MASK)
     raw_parts: tuple[bytes | memoryview, ...] = (
         tuple(p for p in payload_parts if p)
         if payload_parts is not None
@@ -792,7 +1082,13 @@ def make_frame_parts(
             aux_u64=aux_u64,
         )
         out_parts, did_sign = sign_frame_payload_parts(
-            raw_parts, session_key=session_key, identity=identity, aad=aad
+            raw_parts,
+            session_key=session_key,
+            identity=identity,
+            aad=aad,
+            mac_scheme=mac_scheme,
+            nonce=nonce,
+            mac_data=mac_data,
         )
         signed = signed or did_sign
     else:
@@ -1011,6 +1307,9 @@ def unpack_prefetch_list(payload: bytes) -> list[tuple[int, int]]:
 
 
 __all__ = [
+    "AES_GMAC_NONCE_BYTES",
+    "AES_GMAC_TAG_BYTES",
+    "DEFAULT_SHM_SLAB_BYTES",
     "DTYPE_BF16",
     "DTYPE_BF16_X12",
     "DTYPE_FP32",
@@ -1025,12 +1324,16 @@ __all__ = [
     "FLAG_CRC32_VALID",
     "FLAG_ERR",
     "FLAG_FP32_Y",
+    "FLAG_PING_COMPACT",
     "FLAG_PIN_HOT",
     "FLAG_QUANT_SHARD",
     "FLAG_REDUCE_LOCAL",
+    "FLAG_SHM_REF",
     "FLAG_SIGNED",
     "FLAG_XPLANE_SHARD",
     "HMAC_TAG_BYTES",
+    "HOST_BOOT_ID",
+    "LOCAL_HOST_NAMES",
     "MAX_FRAME_PAYLOAD_BYTES",
     "MOE_ROUTE_STRUCT",
     "NXC2_HDR",
@@ -1062,6 +1365,9 @@ __all__ = [
     "PayloadTooLargeError",
     "QTYPE_TO_ENC",
     "RESERVED_ENC_MASK",
+    "SHM_REF_STRUCT",
+    "SHM_THRESHOLD_BYTES",
+    "SIG_SCHEME_AES_GMAC",
     "SIG_SCHEME_ED25519",
     "SIG_SCHEME_HMAC_SHA256",
     "STATUS_AUTH_FAILED",
@@ -1074,6 +1380,7 @@ __all__ = [
     "STATUS_OK",
     "STATUS_PAYLOAD_TOO_LARGE",
     "STATUS_REPLAY_DETECTED",
+    "ShmRingSlab",
     "TENSOR_ENC_BF16",
     "TENSOR_ENC_BF16_X12",
     "TENSOR_ENC_FP32",
@@ -1081,20 +1388,27 @@ __all__ = [
     "TENSOR_ENC_Q4_0",
     "TENSOR_ENC_Q4_K",
     "TENSOR_ENC_Q8_0",
+    "aes_gmac_available",
     "bf16_u16_to_f32",
+    "close_shm_cache",
     "compute_crc32",
+    "create_tuned_loopback_socket",
+    "enable_loopback_fast_path_raw",
     "f32_to_bf16_u16",
     "frame_auth_aad",
+    "gmac_nonce",
     "header_auth_aad",
     "hkdf_sha256",
     "identity_pubkey_bytes",
     "load_security_types",
     "make_frame",
     "make_frame_parts",
+    "open_cached_shm",
     "pack_moe_batch_payload",
     "pack_nxar_get_response",
     "pack_nxar_put_payload",
     "pack_prefetch_list",
+    "pack_shm_ref",
     "pack_tensor_put_payload",
     "read_frame",
     "shard_key_to_u64",
@@ -1105,6 +1419,8 @@ __all__ = [
     "unpack_nxar_get_response",
     "unpack_nxar_put_payload",
     "unpack_prefetch_list",
+    "unpack_shm_ref",
     "unpack_tensor_put_payload",
     "verify_frame_payload",
+    "write_frame_parts",
 ]

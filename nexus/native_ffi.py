@@ -1,4 +1,4 @@
-"""Zero-copy ctypes FFI bindings for NEXUS v32.0 AETHER native libraries.
+"""Zero-copy ctypes FFI bindings for NEXUS v33.0 NOVA native libraries.
 
 Locates `nexus_core` and `nexus_cloud` shared libraries dynamically across:
   - `NEXUS_LIB_PATH` / `NEXUS_CLOUD_LIB_PATH` environment variables
@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import struct
+import threading
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -111,6 +112,79 @@ NEXUS_GUARD_CONST_LOGITS = 12
 
 # v30.0 HYPERION Disk-KV descriptor flags
 NEXUS_DISK_FLAG_VERIFY_HDR_CRC = 1
+
+# v33.0 NOVA Core Policy & GGML Bridge enums (exact locked C-ABI)
+NEXUS_CORE_POLICY_AUTO = 0
+NEXUS_CORE_POLICY_BIG_ONLY = 1
+NEXUS_CORE_POLICY_ALL = 2
+
+NEXUS_GGML_F32 = 0
+NEXUS_GGML_Q4_0 = 2
+NEXUS_GGML_Q8_0 = 8
+NEXUS_GGML_Q4_K = 12
+NEXUS_GGML_IQ4_XS = 23
+NEXUS_GGML_BF16 = 30
+
+_NXST_MAGIC_V33 = b"NXST3301"
+_NXST_HDR_V33 = struct.Struct("<8sB3sQI")  # 24B: magic, flags, rsv[3], orig_bytes, body_crc32
+
+_tl_nxar_enc_buf = threading.local()
+
+
+def _get_nxar_enc_buf(cap: int) -> np.ndarray:
+    buf = getattr(_tl_nxar_enc_buf, "buf", None)
+    if buf is None or int(buf.size) < cap:
+        new_cap = cap if buf is None else max(cap, int(buf.size) * 2)
+        buf = np.empty(new_cap, dtype=np.uint8)
+        _tl_nxar_enc_buf.buf = buf
+    return buf
+
+
+class NexusCpuTopologyC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusCpuTopology` (`<IIIIIIiI`, 32 bytes)."""
+
+    _fields_ = [
+        ("total_cores", ctypes.c_uint32),
+        ("big_cores", ctypes.c_uint32),
+        ("little_cores", ctypes.c_uint32),
+        ("is_heterogeneous", ctypes.c_uint32),
+        ("max_freq_mhz", ctypes.c_uint32),
+        ("min_freq_mhz", ctypes.c_uint32),
+        ("active_policy", ctypes.c_int32),
+        ("decode_threads", ctypes.c_uint32),
+    ]
+
+
+class NexusAsyncVaultStatsC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusAsyncVaultStats` (9 x uint64 = 72 bytes)."""
+
+    _fields_ = [
+        ("l1_hits", ctypes.c_uint64),
+        ("disk_hits", ctypes.c_uint64),
+        ("misses", ctypes.c_uint64),
+        ("async_writes_queued", ctypes.c_uint64),
+        ("async_writes_completed", ctypes.c_uint64),
+        ("l1_bytes_used", ctypes.c_uint64),
+        ("l1_budget_bytes", ctypes.c_uint64),
+        ("raw_bypass_count", ctypes.c_uint64),
+        ("compressed_count", ctypes.c_uint64),
+    ]
+
+
+class NexusSpecGateConfigC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusSpecGateConfig` (24 bytes with natural 8B align)."""
+
+    _fields_ = [
+        ("has_recurrent_state", ctypes.c_uint32),
+        ("ssm_state_bytes", ctypes.c_uint64),
+        ("max_draft_len", ctypes.c_uint32),
+        ("min_net_speedup", ctypes.c_float),
+    ]
+
+
+NexusCpuTopology = NexusCpuTopologyC
+NexusAsyncVaultStats = NexusAsyncVaultStatsC
+NexusSpecGateConfig = NexusSpecGateConfigC
 
 
 class NexusGuardResultC(ctypes.Structure):
@@ -993,6 +1067,146 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
             ctypes.POINTER(ctypes.c_uint32),
             ctypes.POINTER(ctypes.c_uint32),
             ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+
+    # v33.0 NOVA locked C-ABI extensions (optional/lazy-bound for older DLL compatibility)
+    _bind_opt(lib, "nexus_get_cpu_topology", [ctypes.POINTER(NexusCpuTopologyC)], ctypes.c_int32)
+    _bind_opt(lib, "nexus_set_core_policy", [ctypes.c_int32], ctypes.c_int32)
+    _bind_opt(lib, "nexus_get_core_policy", [], ctypes.c_int32)
+    _bind_opt(
+        lib,
+        "nexus_zexp_compact_attend_page_bf16_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_state_compress_fast",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int64,
+    )
+    _bind_opt(
+        lib,
+        "nexus_state_decompress_fast",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_int32,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(lib, "nexus_nexter_trim_scratch", [], None)
+    _bind_opt(
+        lib,
+        "nexus_ggml_try_mul_mat_f32",
+        [
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ggml_try_rms_norm_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ggml_try_swiglu_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(lib, "nexus_ggml_supports_type", [ctypes.c_int32], ctypes.c_int32)
+    _bind_opt(
+        lib,
+        "nexus_async_vault_open",
+        [ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint32],
+        ctypes.c_void_p,
+    )
+    _bind_opt(lib, "nexus_async_vault_close", [ctypes.c_void_p], None)
+    _bind_opt(
+        lib,
+        "nexus_async_vault_put_async",
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_async_vault_get",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_int32),
+        ],
+        ctypes.c_int64,
+    )
+    _bind_opt(
+        lib,
+        "nexus_async_vault_flush",
+        [ctypes.c_void_p, ctypes.c_int32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_async_vault_stats",
+        [ctypes.c_void_p, ctypes.POINTER(NexusAsyncVaultStatsC)],
+        None,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_recommend_draft_len",
+        [
+            ctypes.POINTER(NexusSpecGateConfigC),
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
         ],
         ctypes.c_int32,
     )
@@ -2449,11 +2663,11 @@ def rans_lohi_encode_bf16(bf16_u16: np.ndarray, *, allow_fallback: bool = True) 
     n = int(arr.size)
     lib = load_core_lib()
     if lib is not None and hasattr(lib, "nexus_rans_lohi_encode_bf16"):
-        cap = max(512, n * 4 + 512)
-        out = np.empty(cap, dtype=np.uint8)
-        nbytes = int(lib.nexus_rans_lohi_encode_bf16(arr.ctypes.data, n, out.ctypes.data, cap))
+        cap = max(512, n * 2 + 512)
+        buf = _get_nxar_enc_buf(cap)
+        nbytes = int(lib.nexus_rans_lohi_encode_bf16(arr.ctypes.data, n, buf.ctypes.data, cap))
         if nbytes > 0:
-            return out[:nbytes].tobytes()
+            return bytes(memoryview(buf)[:nbytes])
         if nbytes == 0 and not allow_fallback:
             return b""
         if nbytes == 0:
@@ -4481,6 +4695,471 @@ def delta_bp_decode_bf16(
         return dst[:total].reshape(h, t, d).copy(), h, t, d
 
     raise RuntimeError("Unable to decode delta_bp BF16 payload (native library unavailable)")
+
+
+# ---------------------------------------------------------------------------
+# v33.0 NOVA Native Bindings (big.LITTLE Topology, State Codec, GGML Bridge,
+# Async L1 Vault, Spec Auto-Gate, Fused ZEXP-COMPACT Page Attention)
+# ---------------------------------------------------------------------------
+def get_cpu_topology() -> dict[str, int]:
+    """Query host CPU heterogeneous core topology and active scheduling policy."""
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_get_cpu_topology"):
+        topo = NexusCpuTopologyC()
+        rc = int(lib.nexus_get_cpu_topology(ctypes.byref(topo)))
+        if rc == 0:
+            return {
+                "total_cores": int(topo.total_cores),
+                "big_cores": int(topo.big_cores),
+                "little_cores": int(topo.little_cores),
+                "is_heterogeneous": int(topo.is_heterogeneous),
+                "max_freq_mhz": int(topo.max_freq_mhz),
+                "min_freq_mhz": int(topo.min_freq_mhz),
+                "active_policy": int(topo.active_policy),
+                "decode_threads": int(topo.decode_threads),
+            }
+    ncpu = max(1, int(os.cpu_count() or 1))
+    return {
+        "total_cores": ncpu,
+        "big_cores": ncpu,
+        "little_cores": 0,
+        "is_heterogeneous": 0,
+        "max_freq_mhz": 0,
+        "min_freq_mhz": 0,
+        "active_policy": NEXUS_CORE_POLICY_AUTO,
+        "decode_threads": get_num_threads(),
+    }
+
+
+def set_core_policy(policy: int | str) -> int:
+    """Set heterogeneous core scheduling policy (0=AUTO, 1=BIG_ONLY, 2=ALL)."""
+    if isinstance(policy, str):
+        p_map = {
+            "auto": NEXUS_CORE_POLICY_AUTO,
+            "big_only": NEXUS_CORE_POLICY_BIG_ONLY,
+            "all": NEXUS_CORE_POLICY_ALL,
+        }
+        key = policy.strip().lower()
+        if key not in p_map:
+            return -1
+        pol_i = p_map[key]
+    else:
+        pol_i = int(policy)
+    if pol_i not in (NEXUS_CORE_POLICY_AUTO, NEXUS_CORE_POLICY_BIG_ONLY, NEXUS_CORE_POLICY_ALL):
+        return -1
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_set_core_policy"):
+        return int(lib.nexus_set_core_policy(pol_i))
+    return 0
+
+
+def get_core_policy() -> int:
+    """Return active core policy ID (0=AUTO, 1=BIG_ONLY, 2=ALL)."""
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_get_core_policy"):
+        return int(lib.nexus_get_core_policy())
+    return NEXUS_CORE_POLICY_AUTO
+
+
+def zexp_compact_attend_page_bf16_f32(
+    payload: bytes | bytearray | memoryview | np.ndarray,
+    q_scaled_f32: np.ndarray,
+    q_positions_or_null: Optional[np.ndarray | Sequence[int]],
+    num_q_heads: int,
+    num_kv_heads: int,
+    num_q_tokens: int,
+    page_tokens: int,
+    start_tok: int,
+    head_dim: int,
+    causal: bool,
+    io_m: np.ndarray,
+    io_l: np.ndarray,
+    io_o: np.ndarray,
+) -> int:
+    """Fused online-softmax attention over one `NXZC3001` BF16 KV page (`io_m`/`io_l` float64, `io_o` float32)."""
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_zexp_compact_attend_page_bf16_f32"):
+        return -4
+    p_buf = _as_readonly_u8(payload)
+    q = np.ascontiguousarray(q_scaled_f32, dtype=np.float32)
+    q_pos = (
+        np.ascontiguousarray(q_positions_or_null, dtype=np.int64).ravel()
+        if q_positions_or_null is not None
+        else None
+    )
+    if io_m.dtype != np.float64 or not io_m.flags.c_contiguous or not io_m.flags.writeable:
+        raise ValueError("io_m must be a writeable C-contiguous float64 array")
+    if io_l.dtype != np.float64 or not io_l.flags.c_contiguous or not io_l.flags.writeable:
+        raise ValueError("io_l must be a writeable C-contiguous float64 array")
+    if io_o.dtype != np.float32 or not io_o.flags.c_contiguous or not io_o.flags.writeable:
+        raise ValueError("io_o must be a writeable C-contiguous float32 array")
+    return int(
+        lib.nexus_zexp_compact_attend_page_bf16_f32(
+            p_buf.ctypes.data if p_buf.size > 0 else 0,
+            int(p_buf.size),
+            q.ctypes.data,
+            q_pos.ctypes.data if q_pos is not None and q_pos.size > 0 else 0,
+            int(num_q_heads),
+            int(num_kv_heads),
+            int(num_q_tokens),
+            int(page_tokens),
+            int(start_tok),
+            int(head_dim),
+            1 if causal else 0,
+            io_m.ctypes.data,
+            io_l.ctypes.data,
+            io_o.ctypes.data,
+        )
+    )
+
+
+def state_compress_fast(
+    src: bytes | bytearray | memoryview | np.ndarray,
+    *,
+    min_gain_pct: int = 5,
+) -> bytes:
+    """Fast ROI-gated state compression returning `"NXST3301"` framed bytes (`flags=0` RAW or `1` TILED_ZEXP)."""
+    buf = _as_readonly_u8(src)
+    n = int(buf.size)
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_state_compress_fast"):
+        cap = max(512, n + 256)
+        dst = np.empty(cap, dtype=np.uint8)
+        out_bytes = ctypes.c_uint64(0)
+        rc = int(
+            lib.nexus_state_compress_fast(
+                buf.ctypes.data if n > 0 else 0,
+                n,
+                dst.ctypes.data,
+                cap,
+                max(0, min(100, int(min_gain_pct))),
+                ctypes.byref(out_bytes),
+            )
+        )
+        if rc >= 0:
+            written = int(out_bytes.value) if int(out_bytes.value) > 0 else rc
+            return bytes(memoryview(dst)[:written])
+        raise ValueError(f"nexus_state_compress_fast failed rc={rc}")
+    raw = buf.tobytes()
+    crc = zlib.crc32(raw) & 0xFFFFFFFF
+    hdr = _NXST_HDR_V33.pack(_NXST_MAGIC_V33, 0, b"\x00\x00\x00", n, crc)
+    return hdr + raw
+
+
+def state_decompress_fast(
+    src: bytes | bytearray | memoryview | np.ndarray,
+    *,
+    out_cap: Optional[int] = None,
+    verify_crc: bool = True,
+) -> bytes:
+    """Decompress `"NXST3301"` state blob produced by `state_compress_fast`."""
+    buf = _as_readonly_u8(src)
+    n = int(buf.size)
+    if n < _NXST_HDR_V33.size:
+        raise ValueError(f"Truncated NXST3301 buffer ({n} bytes)")
+    magic, flags, _rsv, orig_bytes, body_crc = _NXST_HDR_V33.unpack_from(buf.tobytes(), 0)
+    if magic != _NXST_MAGIC_V33:
+        raise ValueError(f"Invalid NXST3301 magic: {magic!r}")
+    cap = int(orig_bytes) if out_cap is None else int(out_cap)
+    if cap < int(orig_bytes):
+        raise ValueError(f"NXST3301 orig_bytes={orig_bytes} exceeds out_cap={cap}")
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_state_decompress_fast"):
+        dst = np.empty(cap, dtype=np.uint8)
+        out_bytes = ctypes.c_uint64(0)
+        rc = int(
+            lib.nexus_state_decompress_fast(
+                buf.ctypes.data,
+                n,
+                dst.ctypes.data if cap > 0 else 0,
+                cap,
+                ctypes.byref(out_bytes),
+                1 if verify_crc else 0,
+            )
+        )
+        if rc != 0:
+            raise ValueError(f"nexus_state_decompress_fast failed rc={rc}")
+        return bytes(memoryview(dst)[: int(out_bytes.value)])
+
+    if flags != 0:
+        raise RuntimeError("Native nexus_core library required to decode compressed NXST3301 flags=1 payload")
+    body = buf.tobytes()[_NXST_HDR_V33.size :]
+    if len(body) != int(orig_bytes):
+        raise ValueError(f"NXST3301 raw body length mismatch: {len(body)} != {orig_bytes}")
+    if verify_crc and (zlib.crc32(body) & 0xFFFFFFFF) != int(body_crc):
+        raise ValueError("NXST3301 body CRC32 mismatch")
+    return body
+
+
+def nexter_trim_scratch() -> None:
+    """Release thread-local compression scratch buffers in Python and native `nexus_core`."""
+    if hasattr(_tl_nxar_enc_buf, "buf"):
+        _tl_nxar_enc_buf.buf = None
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_nexter_trim_scratch"):
+        lib.nexus_nexter_trim_scratch()
+
+
+def ggml_supports_type(ggml_w_type: int) -> bool:
+    """Return True if the native GGML bridge supports `ggml_w_type`."""
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_ggml_supports_type"):
+        return bool(lib.nexus_ggml_supports_type(int(ggml_w_type)))
+    return False
+
+
+def ggml_try_mul_mat_f32(
+    ggml_w_type: int,
+    w_data: bytes | bytearray | memoryview | np.ndarray,
+    N: int,
+    K: int,
+    x_f32: np.ndarray,
+    M: Optional[int] = None,
+    y_f32: Optional[np.ndarray] = None,
+) -> int | tuple[int, np.ndarray]:
+    """Dispatch `y[M, N] = x[M, K] @ w[N, K].T` through native GGML bridge.
+
+    Returns `rc` (`1`=executed, `0`=unsupported fallback, `<0`=error) when `y_f32`
+    is provided, else `(rc, y_out)`.
+    """
+    n_i = int(N)
+    k_i = int(K)
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    m_i = int(x.size // max(1, k_i)) if M is None else int(M)
+    in_place = y_f32 is not None
+    y = y_f32 if in_place else np.empty((m_i, n_i), dtype=np.float32)
+    assert y is not None
+    if in_place and (y.dtype != np.float32 or not y.flags.c_contiguous or not y.flags.writeable):
+        raise ValueError("y_f32 must be a writeable C-contiguous float32 array")
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_ggml_try_mul_mat_f32"):
+        return 0 if in_place else (0, y)
+    w_buf = _as_readonly_u8(w_data)
+    rc = int(
+        lib.nexus_ggml_try_mul_mat_f32(
+            int(ggml_w_type),
+            w_buf.ctypes.data if w_buf.size > 0 else 0,
+            n_i,
+            k_i,
+            x.ctypes.data if x.size > 0 else 0,
+            m_i,
+            y.ctypes.data if y.size > 0 else 0,
+        )
+    )
+    return rc if in_place else (rc, y)
+
+
+def ggml_try_rms_norm_f32(
+    x_f32: np.ndarray,
+    weight_or_none: Optional[np.ndarray] = None,
+    eps: float = 1e-6,
+    out_f32: Optional[np.ndarray] = None,
+) -> int | tuple[int, np.ndarray]:
+    """Dispatch RMSNorm through native GGML bridge (`1`=executed, `0`=fallback, `<0`=error)."""
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    dim = int(x.shape[-1])
+    M = int(x.size // max(1, dim))
+    in_place = out_f32 is not None
+    out = out_f32 if in_place else np.empty_like(x)
+    assert out is not None
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_ggml_try_rms_norm_f32"):
+        return 0 if in_place else (0, out)
+    w = np.ascontiguousarray(weight_or_none, dtype=np.float32).ravel() if weight_or_none is not None else None
+    rc = int(
+        lib.nexus_ggml_try_rms_norm_f32(
+            x.ctypes.data if x.size > 0 else 0,
+            w.ctypes.data if w is not None and w.size > 0 else 0,
+            M,
+            dim,
+            ctypes.c_float(float(eps)),
+            out.ctypes.data if out.size > 0 else 0,
+        )
+    )
+    return rc if in_place else (rc, out)
+
+
+def ggml_try_swiglu_f32(
+    gate_f32: np.ndarray,
+    up_f32: np.ndarray,
+    out_f32: Optional[np.ndarray] = None,
+) -> int | tuple[int, np.ndarray]:
+    """Dispatch SwiGLU activation through native GGML bridge (`1`=executed, `0`=fallback, `<0`=error)."""
+    g = np.ascontiguousarray(gate_f32, dtype=np.float32)
+    u = np.ascontiguousarray(up_f32, dtype=np.float32)
+    if g.shape != u.shape:
+        raise ValueError(f"gate shape {g.shape} != up shape {u.shape}")
+    in_place = out_f32 is not None
+    out = out_f32 if in_place else np.empty_like(g)
+    assert out is not None
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_ggml_try_swiglu_f32"):
+        return 0 if in_place else (0, out)
+    rc = int(
+        lib.nexus_ggml_try_swiglu_f32(
+            g.ctypes.data if g.size > 0 else 0,
+            u.ctypes.data if u.size > 0 else 0,
+            int(g.size),
+            out.ctypes.data if out.size > 0 else 0,
+        )
+    )
+    return rc if in_place else (rc, out)
+
+
+def async_vault_open(
+    dir_path: str | os.PathLike[str],
+    l1_budget_bytes: int = 64 * 1024 * 1024,
+    min_compress_gain_pct: int = 5,
+) -> Optional[int]:
+    """Open a native async L1-cached disk vault handle, or return `None` if unavailable."""
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_async_vault_open"):
+        return None
+    dir_b = os.fspath(dir_path)
+    if isinstance(dir_b, str):
+        dir_b = dir_b.encode("utf-8")
+    handle = lib.nexus_async_vault_open(
+        dir_b,
+        max(0, int(l1_budget_bytes)),
+        max(0, min(100, int(min_compress_gain_pct))),
+    )
+    return int(handle) if handle else None
+
+
+def async_vault_close(handle: Optional[int]) -> None:
+    """Close a native `NexusAsyncVaultHandle`."""
+    if not handle:
+        return
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_async_vault_close"):
+        lib.nexus_async_vault_close(int(handle))
+
+
+def async_vault_put_async(
+    handle: int,
+    key_id: int,
+    data: bytes | bytearray | memoryview | np.ndarray,
+) -> int:
+    """Queue an asynchronous write into the native L1 vault."""
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_async_vault_put_async"):
+        raise RuntimeError("nexus_async_vault_put_async is unavailable")
+    if not handle:
+        raise ValueError("Invalid NULL NexusAsyncVaultHandle")
+    buf = _as_readonly_u8(data)
+    return int(
+        lib.nexus_async_vault_put_async(
+            int(handle),
+            int(key_id) & 0xFFFFFFFFFFFFFFFF,
+            buf.ctypes.data if buf.size > 0 else 0,
+            int(buf.size),
+        )
+    )
+
+
+def async_vault_get(
+    handle: int,
+    key_id: int,
+    dst_cap_or_buf: int | np.ndarray,
+) -> tuple[int, Optional[bytes], int]:
+    """Read `key_id` from native L1 vault returning `(nbytes_or_rc, bytes_or_none, from_l1)`."""
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_async_vault_get"):
+        raise RuntimeError("nexus_async_vault_get is unavailable")
+    if not handle:
+        raise ValueError("Invalid NULL NexusAsyncVaultHandle")
+    is_cap = isinstance(dst_cap_or_buf, (int, np.integer))
+    if is_cap:
+        cap = max(0, int(dst_cap_or_buf))
+        dst = np.empty(cap, dtype=np.uint8)
+    else:
+        dst = np.ascontiguousarray(dst_cap_or_buf).view(np.uint8).ravel()
+        cap = int(dst.size)
+    from_l1 = ctypes.c_int32(0)
+    nbytes = int(
+        lib.nexus_async_vault_get(
+            int(handle),
+            int(key_id) & 0xFFFFFFFFFFFFFFFF,
+            dst.ctypes.data if cap > 0 else 0,
+            cap,
+            ctypes.byref(from_l1),
+        )
+    )
+    if nbytes < 0:
+        return nbytes, None, int(from_l1.value)
+    return nbytes, (bytes(memoryview(dst)[:nbytes]) if is_cap else None), int(from_l1.value)
+
+
+def async_vault_flush(handle: int, do_fsync: bool = True) -> int:
+    """Drain pending async vault writes and optionally fsync."""
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_async_vault_flush"):
+        raise RuntimeError("nexus_async_vault_flush is unavailable")
+    if not handle:
+        raise ValueError("Invalid NULL NexusAsyncVaultHandle")
+    return int(lib.nexus_async_vault_flush(int(handle), 1 if do_fsync else 0))
+
+
+def async_vault_stats(handle: int) -> dict[str, int]:
+    """Read all 9 counters from a native `NexusAsyncVaultHandle`."""
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_async_vault_stats"):
+        raise RuntimeError("nexus_async_vault_stats is unavailable")
+    if not handle:
+        raise ValueError("Invalid NULL NexusAsyncVaultHandle")
+    st = NexusAsyncVaultStatsC()
+    lib.nexus_async_vault_stats(int(handle), ctypes.byref(st))
+    return {
+        "l1_hits": int(st.l1_hits),
+        "disk_hits": int(st.disk_hits),
+        "misses": int(st.misses),
+        "async_writes_queued": int(st.async_writes_queued),
+        "async_writes_completed": int(st.async_writes_completed),
+        "l1_bytes_used": int(st.l1_bytes_used),
+        "l1_budget_bytes": int(st.l1_budget_bytes),
+        "raw_bypass_count": int(st.raw_bypass_count),
+        "compressed_count": int(st.compressed_count),
+    }
+
+
+def spec_recommend_draft_len(
+    *,
+    has_recurrent_state: bool = False,
+    ssm_state_bytes: int = 0,
+    max_draft_len: int = 8,
+    min_net_speedup: float = 1.04,
+    ema_m1_ms: float = 0.0,
+    ema_verify_ms: float = 0.0,
+    ema_emitted_tokens: float = 1.0,
+) -> int:
+    """Recommend optimal draft horizon via native speculative auto-gate (`0` = bypass spec)."""
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_spec_recommend_draft_len"):
+        cfg = NexusSpecGateConfigC(
+            has_recurrent_state=1 if has_recurrent_state else 0,
+            ssm_state_bytes=max(0, int(ssm_state_bytes)),
+            max_draft_len=max(0, int(max_draft_len)),
+            min_net_speedup=float(min_net_speedup),
+        )
+        return int(
+            lib.nexus_spec_recommend_draft_len(
+                ctypes.byref(cfg),
+                ctypes.c_float(float(ema_m1_ms)),
+                ctypes.c_float(float(ema_verify_ms)),
+                ctypes.c_float(float(ema_emitted_tokens)),
+            )
+        )
+    if has_recurrent_state or int(ssm_state_bytes) >= (16 * 1024 * 1024) or int(max_draft_len) <= 0:
+        return 0
+    m1 = float(ema_m1_ms)
+    ver = float(ema_verify_ms)
+    emit = max(1.0, float(ema_emitted_tokens))
+    if m1 > 0.0 and ver > 0.0:
+        net_speedup = (m1 * emit) / ver
+        if net_speedup < max(1.0, float(min_net_speedup)):
+            return 0
+    return int(max_draft_len)
 
 
 # ---------------------------------------------------------------------------

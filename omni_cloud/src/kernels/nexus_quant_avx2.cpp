@@ -1,10 +1,10 @@
 // Isolated /arch:AVX2 TU for runtime-dispatched Tier-1A CPU quantized GEMM fallback (Q4_0 / Q8_0).
-// v32.0 AETHER:
+// v33.0 NOVA:
 //   - 64B-aligned K-major SoA packed ActQ8KMaj ([m_tile, nb, mc, 32]) -> aligned _mm256_load_si256.
-//   - Zero horizontal-add microcoded ops in hot loops: pack4_epi32_avx2 + deferred horizontal folds.
-//   - Dual-accumulator 2x-unrolled NR=8, MR=1 kernel + 8-wide F16C _mm256_cvtph_ps.
-//   - Spill-free NR=2, MR=8 (deferred 4-lane/row fold) and NR=4, MR=4 (weights unpacked once outside m).
-//   - Exact int32 sum_q subtraction for Q4_0 x Q8_0.
+//   - In-lane 256-bit pack4_epi32_avx2 / pack2_epi32_avx2 (ZERO vextracti128/vinserti128 inside K loop!).
+//   - M==1: typed BlockQ4_0*/BlockQ8_0* NR=8 single-pass with guarded prefetch (zero GPR spills!).
+//   - M>1: Q4_0 NR=2 x MR=8 (15 YMMs, 0 spills), Q8_0 NR=1 x MR=8 (hoisted wi/aw, 0 spills), NR=4 x MR=mc tail.
+//   - Direct i0+i1+i2+i3 sum_q accumulation in nexus_quantize_x_q8_0_rows_avx2.
 // Runtime CPUID checks live in the baseline non-AVX2 TU (`nexus_bf16_x12.cpp`).
 
 #include "kernels/nexus_quant_avx2.hpp"
@@ -19,6 +19,19 @@ namespace nexus::kernels {
 
 namespace {
 
+#pragma pack(push, 1)
+struct BlockQ4_0 {
+    uint16_t d;
+    uint8_t qs[16];
+};
+struct BlockQ8_0 {
+    uint16_t d;
+    int8_t qs[32];
+};
+#pragma pack(pop)
+static_assert(sizeof(BlockQ4_0) == 18, "BlockQ4_0 size mismatch");
+static_assert(sizeof(BlockQ8_0) == 34, "BlockQ8_0 size mismatch");
+
 static inline float hmax256_ps(__m256 v) noexcept {
     const __m128 lo = _mm256_castps256_ps128(v);
     const __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -26,6 +39,14 @@ static inline float hmax256_ps(__m256 v) noexcept {
     m = _mm_max_ps(m, _mm_movehl_ps(m, m));
     m = _mm_max_ss(m, _mm_movehdup_ps(m));
     return _mm_cvtss_f32(m);
+}
+
+static inline float hsum256_ps(__m256 v) noexcept {
+    __m128 x = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    __m128 shuf = _mm_movehdup_ps(x);
+    __m128 sums = _mm_add_ps(x, shuf);
+    shuf = _mm_movehl_ps(shuf, sums);
+    return _mm_cvtss_f32(_mm_add_ss(sums, shuf));
 }
 
 static inline int32_t hsum256_epi32(__m256i v) noexcept {
@@ -37,110 +58,56 @@ static inline int32_t hsum256_epi32(__m256i v) noexcept {
     return _mm_cvtsi128_si32(s);
 }
 
-// Single-uop horizontal pair fold of 2 x __m256i: [a0+a2, b0+b2, a1+a3, b1+b3 | a4+a6, b4+b6, a5+a7, b5+b7].
-static inline __m256i fold2_pair_epi32(__m256i a, __m256i b) noexcept {
-    const __m256i t0 = _mm256_unpacklo_epi32(a, b);
-    const __m256i t1 = _mm256_unpackhi_epi32(a, b);
-    return _mm256_add_epi32(t0, t1);
+// In-lane 256-bit 4-row pack: [r0_lo, r1_lo, r2_lo, r3_lo | r0_hi, r1_hi, r2_hi, r3_hi].
+// ZERO vextracti128/vinserti128 and ZERO vphaddd inside the K loop!
+static inline __m256i pack4_epi32_avx2(__m256i p0, __m256i p1, __m256i p2, __m256i p3) noexcept {
+    const __m256i s01 = _mm256_add_epi32(_mm256_unpacklo_epi32(p0, p1), _mm256_unpackhi_epi32(p0, p1));
+    const __m256i s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(p2, p3), _mm256_unpackhi_epi32(p2, p3));
+    return _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23));
 }
 
-// Finish 4-row pack from two fold2_pair_epi32 results -> __m128i [sum(a), sum(b), sum(c), sum(d)].
-// Zero horizontal-add microcoded ops, only ONE vextracti128 total!
-static inline __m128i finish_pack4_epi32_avx2(__m256i s01, __m256i s23) noexcept {
-    const __m256i u0 = _mm256_unpacklo_epi64(s01, s23);
-    const __m256i u1 = _mm256_unpackhi_epi64(s01, s23);
-    const __m256i s256 = _mm256_add_epi32(u0, u1);
-    return _mm_add_epi32(_mm256_castsi256_si128(s256), _mm256_extracti128_si256(s256, 1));
+// In-lane 256-bit 2-row pack: [r0_0+r0_2, r1_0+r1_2, r0_1+r0_3, r1_1+r1_3 | r0_4+r0_6, r1_4+r1_6, r0_5+r0_7, r1_5+r1_7].
+// Even lanes (0,2,4,6) sum to row 0; odd lanes (1,3,5,7) sum to row 1.
+static inline __m256i pack2_epi32_avx2(__m256i p0, __m256i p1) noexcept {
+    return _mm256_add_epi32(_mm256_unpacklo_epi32(p0, p1), _mm256_unpackhi_epi32(p0, p1));
 }
 
-// Fold 4 x __m256i -> __m128i [sum(a), sum(b), sum(c), sum(d)] using zero vphaddd.
-static inline __m128i pack4_epi32_avx2(__m256i a, __m256i b, __m256i c, __m256i d) noexcept {
-    return finish_pack4_epi32_avx2(fold2_pair_epi32(a, b), fold2_pair_epi32(c, d));
+static inline void hfold_pack2_ps(__m256 v, float& out0, float& out1) noexcept {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    out0 = _mm_cvtss_f32(s);
+    out1 = _mm_cvtss_f32(_mm_shuffle_ps(s, s, 1));
 }
 
-// Deferred 2-row lane pack: [lo(a)+hi(a) | lo(b)+hi(b)] (4 partial int32 sums per row, folded ONCE after k loop!).
-static inline __m256i pack2_4lane_epi32(__m256i a, __m256i b) noexcept {
-    const __m128i sa = _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-    const __m128i sb = _mm_add_epi32(_mm256_castsi256_si128(b), _mm256_extracti128_si256(b, 1));
-    return _mm256_inserti128_si256(_mm256_castsi128_si256(sa), sb, 1);
+static inline __m128 load_fp16_4_avx2(uint16_t h0, uint16_t h1, uint16_t h2, uint16_t h3) noexcept {
+    const __m128i hv = _mm_set_epi16(0, 0, 0, 0,
+                                     static_cast<int16_t>(h3), static_cast<int16_t>(h2),
+                                     static_cast<int16_t>(h1), static_cast<int16_t>(h0));
+    return _mm_cvtph_ps(hv);
 }
 
-// Fold [r0_0..3 | r1_0..3] float vector into two scalar row sums (executed ONCE per token outside b loop!).
-static inline void hfold2_4lane_ps(__m256 v, float& out0, float& out1) noexcept {
-    __m128 lo = _mm256_castps256_ps128(v);
-    __m128 hi = _mm256_extractf128_ps(v, 1);
-    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
-    lo = _mm_add_ss(lo, _mm_movehdup_ps(lo));
-    hi = _mm_add_ps(hi, _mm_movehl_ps(hi, hi));
-    hi = _mm_add_ss(hi, _mm_movehdup_ps(hi));
-    out0 = _mm_cvtss_f32(lo);
-    out1 = _mm_cvtss_f32(hi);
+static inline __m256 load_fp16_2_rep_avx2(uint16_t h0, uint16_t h1) noexcept {
+    const __m128i hv = _mm_set_epi16(0, 0, 0, 0, 0, 0,
+                                     static_cast<int16_t>(h1), static_cast<int16_t>(h0));
+    const __m128 d2 = _mm_cvtph_ps(hv);
+    const __m128 dp2 = _mm_movelh_ps(d2, d2);
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(dp2), dp2, 1);
 }
 
-static inline uint16_t read_u16_le(const uint8_t* p) noexcept {
-    uint16_t v = 0u;
-    std::memcpy(&v, p, 2u);
-    return v;
+static inline __m256i unpack_q4_0_qw_avx2(const BlockQ4_0& blk, __m128i m0f) noexcept {
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk.qs));
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(raw, m0f)),
+                                   _mm_and_si128(_mm_srli_epi16(raw, 4), m0f), 1);
 }
 
-static inline __m128 cvtph4_ps(uint16_t h0, uint16_t h1, uint16_t h2, uint16_t h3) noexcept {
-    const __m128i h = _mm_set_epi16(0, 0, 0, 0,
-                                    static_cast<short>(h3), static_cast<short>(h2),
-                                    static_cast<short>(h1), static_cast<short>(h0));
-    return _mm_cvtph_ps(h);
+static inline __m256i q4_dot8_raw_i_avx2(const BlockQ4_0& blk, __m256i xv, __m128i m0f, __m256i ones) noexcept {
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(unpack_q4_0_qw_avx2(blk, m0f), xv), ones);
 }
 
-static inline __m256 cvtph8_ps(uint16_t h0, uint16_t h1, uint16_t h2, uint16_t h3,
-                               uint16_t h4, uint16_t h5, uint16_t h6, uint16_t h7) noexcept {
-    const __m128i h = _mm_set_epi16(static_cast<short>(h7), static_cast<short>(h6),
-                                    static_cast<short>(h5), static_cast<short>(h4),
-                                    static_cast<short>(h3), static_cast<short>(h2),
-                                    static_cast<short>(h1), static_cast<short>(h0));
-    return _mm256_cvtph_ps(h);
-}
-
-static inline __m256i load_q4_0_unsigned_32(const uint8_t* qs16) noexcept {
-    const __m128i qb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs16));
-    const __m128i m0f = _mm_set1_epi8(0x0F);
-    const __m128i q_lo = _mm_and_si128(qb, m0f);
-    const __m128i q_hi = _mm_and_si128(_mm_srli_epi16(qb, 4), m0f);
-    return _mm256_inserti128_si256(_mm256_castsi128_si256(q_lo), q_hi, 1);
-}
-
-static inline __m256i dot_q4_blk_i32(const uint8_t* qs16, __m256i qx, __m256i ones16) noexcept {
-    const __m256i qw = load_q4_0_unsigned_32(qs16);
-    return _mm256_madd_epi16(_mm256_maddubs_epi16(qw, qx), ones16);
-}
-
-static inline __m256i mul_sum_i8_pairs_i32(__m256i qw_s8, __m256i qx_s8, __m256i ones16) noexcept {
-    // qx_s8 is clamped to [-127, 127], so abs(w) * signed(x) is exact even when w == -128 (max 2*128*127 = 32512 <= 32767).
-    const __m256i aw = _mm256_abs_epi8(qw_s8);
-    const __m256i sx = _mm256_sign_epi8(qx_s8, qw_s8);
-    return _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), ones16);
-}
-
-static inline __m128i dot_q4_4rows_i32(const uint8_t* const row_ptrs[4],
-                                       size_t boff,
-                                       __m256i qx,
-                                       __m256i ones16) noexcept {
-    const __m256i p0 = dot_q4_blk_i32(row_ptrs[0] + boff + 2u, qx, ones16);
-    const __m256i p1 = dot_q4_blk_i32(row_ptrs[1] + boff + 2u, qx, ones16);
-    const __m256i s01 = fold2_pair_epi32(p0, p1);
-    const __m256i p2 = dot_q4_blk_i32(row_ptrs[2] + boff + 2u, qx, ones16);
-    const __m256i p3 = dot_q4_blk_i32(row_ptrs[3] + boff + 2u, qx, ones16);
-    return finish_pack4_epi32_avx2(s01, fold2_pair_epi32(p2, p3));
-}
-
-static inline __m128i dot_q8_4rows_i32(const uint8_t* const row_ptrs[4],
-                                       size_t boff,
-                                       __m256i qx,
-                                       __m256i ones16) noexcept {
-    const __m256i p0 = mul_sum_i8_pairs_i32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row_ptrs[0] + boff + 2u)), qx, ones16);
-    const __m256i p1 = mul_sum_i8_pairs_i32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row_ptrs[1] + boff + 2u)), qx, ones16);
-    const __m256i s01 = fold2_pair_epi32(p0, p1);
-    const __m256i p2 = mul_sum_i8_pairs_i32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row_ptrs[2] + boff + 2u)), qx, ones16);
-    const __m256i p3 = mul_sum_i8_pairs_i32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row_ptrs[3] + boff + 2u)), qx, ones16);
-    return finish_pack4_epi32_avx2(s01, fold2_pair_epi32(p2, p3));
+static inline __m256i q8_dot8_raw_i_avx2(const BlockQ8_0& blk, __m256i xv, __m256i ones) noexcept {
+    // qx is clamped to [-127, 127], so abs(w) * sign(x, w) is exact even when w == -128.
+    const __m256i wi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk.qs));
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(wi), _mm256_sign_epi8(xv, wi)), ones);
 }
 
 }  // namespace
@@ -158,8 +125,6 @@ void nexus_quantize_x_q8_0_rows_avx2(const float* x_f32,
     if (!qs_all || !d_all || !sq_all) return;
 
     const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
-    const __m256i ones8 = _mm256_set1_epi8(1);
-    const __m256i ones16 = _mm256_set1_epi16(1);
     const __m256i clamp_min = _mm256_set1_epi32(-127);
     const __m256i clamp_max = _mm256_set1_epi32(127);
 
@@ -189,14 +154,13 @@ void nexus_quantize_x_q8_0_rows_avx2(const float* x_f32,
                 const __m256i i2 = _mm256_min_epi32(clamp_max, _mm256_max_epi32(clamp_min, _mm256_cvtps_epi32(_mm256_mul_ps(x2, vid))));
                 const __m256i i3 = _mm256_min_epi32(clamp_max, _mm256_max_epi32(clamp_min, _mm256_cvtps_epi32(_mm256_mul_ps(x3, vid))));
 
+                const __m256i sum32 = _mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3));
                 const __m256i s01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
                 const __m256i s23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);
                 const __m256i q8 = _mm256_permute4x64_epi64(_mm256_packs_epi16(s01, s23), 0xD8);
 
                 const size_t idx = chunk_base + static_cast<size_t>(b) * mc + k;
                 _mm256_store_si256(reinterpret_cast<__m256i*>(qs_all + idx * 32u), q8);
-                const __m256i sum16 = _mm256_maddubs_epi16(ones8, q8);
-                const __m256i sum32 = _mm256_madd_epi16(sum16, ones16);
                 d_all[idx] = d;
                 sq_all[idx] = hsum256_epi32(sum32);
             }
@@ -223,7 +187,8 @@ void nexus_q4_0_q8_0_gemm_rows_strided_avx2(const uint8_t* w_q4_0,
                                             uint32_t y_stride_cols,
                                             uint32_t y_col_off) noexcept {
     const uint32_t nb = K / 32u;
-    const size_t row_stride = static_cast<size_t>(nb) * 18u;
+    const auto* w_blks = reinterpret_cast<const BlockQ4_0*>(w_q4_0);
+    const __m128i m0f = _mm_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
     const int8_t* qs_all = x_q8.qs;
     const float* d_all = x_q8.d;
@@ -232,96 +197,70 @@ void nexus_q4_0_q8_0_gemm_rows_strided_avx2(const uint8_t* w_q4_0,
 
     if (M == 1u) {
         uint32_t r = rb;
-        // Dual-accumulator 2x-unrolled NR=8, MR=1 (8-wide F16C, zero vphaddd!).
+        // Single-pass NR=8 typed BlockQ4_0* with in-lane pack4_epi32_avx2 (ZERO vextracti128/vinserti128 in loop!).
         for (; r + 7u < re; r += 8u) {
-            const uint8_t* row_ptrs[8];
-            for (uint32_t j = 0u; j < 8u; ++j) row_ptrs[j] = w_q4_0 + static_cast<size_t>(r + j) * row_stride;
-            __m256 acc0 = _mm256_setzero_ps();
-            __m256 acc1 = _mm256_setzero_ps();
-            uint32_t b = 0u;
-            for (; b + 1u < nb; b += 2u) {
-                if (b + 8u < nb) {
-                    const size_t pfo = static_cast<size_t>(b + 8u) * 18u;
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[0] + pfo), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[1] + pfo), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[2] + pfo), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[3] + pfo), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[4] + pfo), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[5] + pfo), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[6] + pfo), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[7] + pfo), _MM_HINT_T0);
+            const BlockQ4_0* rp[8];
+            for (uint32_t j = 0u; j < 8u; ++j) rp[j] = w_blks + static_cast<size_t>(r + j) * nb;
+            __m256 acc_lo = _mm256_setzero_ps();
+            __m256 acc_hi = _mm256_setzero_ps();
+            for (uint32_t b = 0u; b < nb; ++b) {
+                if ((b & 1u) == 0u && b + 8u < nb) {
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        _mm_prefetch(reinterpret_cast<const char*>(&rp[j][b + 8u]), _MM_HINT_T0);
+                    }
                 }
-                {
-                    const size_t boff = static_cast<size_t>(b) * 18u;
-                    const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b) * 32u));
-                    const __m128i s4_lo = dot_q4_4rows_i32(row_ptrs, boff, qx, ones16);
-                    const __m128i s4_hi = dot_q4_4rows_i32(row_ptrs + 4u, boff, qx, ones16);
-                    const __m256i s8 = _mm256_sub_epi32(
-                        _mm256_inserti128_si256(_mm256_castsi128_si256(s4_lo), s4_hi, 1),
-                        _mm256_set1_epi32(sq_all[b] << 3));
-                    const __m256 dw8 = cvtph8_ps(read_u16_le(row_ptrs[0] + boff), read_u16_le(row_ptrs[1] + boff),
-                                                 read_u16_le(row_ptrs[2] + boff), read_u16_le(row_ptrs[3] + boff),
-                                                 read_u16_le(row_ptrs[4] + boff), read_u16_le(row_ptrs[5] + boff),
-                                                 read_u16_le(row_ptrs[6] + boff), read_u16_le(row_ptrs[7] + boff));
-                    acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s8), _mm256_mul_ps(dw8, _mm256_set1_ps(d_all[b])), acc0);
-                }
-                {
-                    const uint32_t b1 = b + 1u;
-                    const size_t boff = static_cast<size_t>(b1) * 18u;
-                    const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b1) * 32u));
-                    const __m128i s4_lo = dot_q4_4rows_i32(row_ptrs, boff, qx, ones16);
-                    const __m128i s4_hi = dot_q4_4rows_i32(row_ptrs + 4u, boff, qx, ones16);
-                    const __m256i s8 = _mm256_sub_epi32(
-                        _mm256_inserti128_si256(_mm256_castsi128_si256(s4_lo), s4_hi, 1),
-                        _mm256_set1_epi32(sq_all[b1] << 3));
-                    const __m256 dw8 = cvtph8_ps(read_u16_le(row_ptrs[0] + boff), read_u16_le(row_ptrs[1] + boff),
-                                                 read_u16_le(row_ptrs[2] + boff), read_u16_le(row_ptrs[3] + boff),
-                                                 read_u16_le(row_ptrs[4] + boff), read_u16_le(row_ptrs[5] + boff),
-                                                 read_u16_le(row_ptrs[6] + boff), read_u16_le(row_ptrs[7] + boff));
-                    acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s8), _mm256_mul_ps(dw8, _mm256_set1_ps(d_all[b1])), acc1);
-                }
+                const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b) * 32u));
+                const __m256i v4s = _mm256_set1_epi32(sq_all[b] * 4);
+                const __m256 vxd = _mm256_set1_ps(d_all[b]);
+
+                const __m128 wd_lo = load_fp16_4_avx2(rp[0][b].d, rp[1][b].d, rp[2][b].d, rp[3][b].d);
+                const __m256i pk_lo = _mm256_sub_epi32(pack4_epi32_avx2(
+                    q4_dot8_raw_i_avx2(rp[0][b], xv, m0f, ones16),
+                    q4_dot8_raw_i_avx2(rp[1][b], xv, m0f, ones16),
+                    q4_dot8_raw_i_avx2(rp[2][b], xv, m0f, ones16),
+                    q4_dot8_raw_i_avx2(rp[3][b], xv, m0f, ones16)), v4s);
+                const __m256 wd_lo2 = _mm256_insertf128_ps(_mm256_castps128_ps256(wd_lo), wd_lo, 1);
+                acc_lo = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pk_lo), _mm256_mul_ps(wd_lo2, vxd), acc_lo);
+
+                const __m128 wd_hi = load_fp16_4_avx2(rp[4][b].d, rp[5][b].d, rp[6][b].d, rp[7][b].d);
+                const __m256i pk_hi = _mm256_sub_epi32(pack4_epi32_avx2(
+                    q4_dot8_raw_i_avx2(rp[4][b], xv, m0f, ones16),
+                    q4_dot8_raw_i_avx2(rp[5][b], xv, m0f, ones16),
+                    q4_dot8_raw_i_avx2(rp[6][b], xv, m0f, ones16),
+                    q4_dot8_raw_i_avx2(rp[7][b], xv, m0f, ones16)), v4s);
+                const __m256 wd_hi2 = _mm256_insertf128_ps(_mm256_castps128_ps256(wd_hi), wd_hi, 1);
+                acc_hi = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pk_hi), _mm256_mul_ps(wd_hi2, vxd), acc_hi);
             }
-            for (; b < nb; ++b) {
-                const size_t boff = static_cast<size_t>(b) * 18u;
-                const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b) * 32u));
-                const __m128i s4_lo = dot_q4_4rows_i32(row_ptrs, boff, qx, ones16);
-                const __m128i s4_hi = dot_q4_4rows_i32(row_ptrs + 4u, boff, qx, ones16);
-                const __m256i s8 = _mm256_sub_epi32(
-                    _mm256_inserti128_si256(_mm256_castsi128_si256(s4_lo), s4_hi, 1),
-                    _mm256_set1_epi32(sq_all[b] << 3));
-                const __m256 dw8 = cvtph8_ps(read_u16_le(row_ptrs[0] + boff), read_u16_le(row_ptrs[1] + boff),
-                                             read_u16_le(row_ptrs[2] + boff), read_u16_le(row_ptrs[3] + boff),
-                                             read_u16_le(row_ptrs[4] + boff), read_u16_le(row_ptrs[5] + boff),
-                                             read_u16_le(row_ptrs[6] + boff), read_u16_le(row_ptrs[7] + boff));
-                acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s8), _mm256_mul_ps(dw8, _mm256_set1_ps(d_all[b])), acc0);
-            }
-            _mm256_storeu_ps(y_f32 + y_col_off + r, _mm256_add_ps(acc0, acc1));
+            _mm_storeu_ps(y_f32 + y_col_off + r + 0u, _mm_add_ps(_mm256_castps256_ps128(acc_lo), _mm256_extractf128_ps(acc_lo, 1)));
+            _mm_storeu_ps(y_f32 + y_col_off + r + 4u, _mm_add_ps(_mm256_castps256_ps128(acc_hi), _mm256_extractf128_ps(acc_hi, 1)));
         }
         // NR=4 tail
         for (; r + 3u < re; r += 4u) {
-            const uint8_t* row_ptrs[4];
-            for (uint32_t j = 0u; j < 4u; ++j) row_ptrs[j] = w_q4_0 + static_cast<size_t>(r + j) * row_stride;
-            __m128 acc = _mm_setzero_ps();
+            const BlockQ4_0* rp[4];
+            for (uint32_t j = 0u; j < 4u; ++j) rp[j] = w_blks + static_cast<size_t>(r + j) * nb;
+            __m256 acc = _mm256_setzero_ps();
             for (uint32_t b = 0u; b < nb; ++b) {
-                const size_t boff = static_cast<size_t>(b) * 18u;
-                const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b) * 32u));
-                const __m128i s4 = _mm_sub_epi32(dot_q4_4rows_i32(row_ptrs, boff, qx, ones16),
-                                                 _mm_set1_epi32(sq_all[b] << 3));
-                const __m128 dw4 = cvtph4_ps(read_u16_le(row_ptrs[0] + boff), read_u16_le(row_ptrs[1] + boff),
-                                             read_u16_le(row_ptrs[2] + boff), read_u16_le(row_ptrs[3] + boff));
-                acc = _mm_fmadd_ps(_mm_cvtepi32_ps(s4), _mm_mul_ps(dw4, _mm_set1_ps(d_all[b])), acc);
+                const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b) * 32u));
+                const __m256i v4s = _mm256_set1_epi32(sq_all[b] * 4);
+                const __m128 wd4 = load_fp16_4_avx2(rp[0][b].d, rp[1][b].d, rp[2][b].d, rp[3][b].d);
+                const __m256i pk = _mm256_sub_epi32(pack4_epi32_avx2(
+                    q4_dot8_raw_i_avx2(rp[0][b], xv, m0f, ones16),
+                    q4_dot8_raw_i_avx2(rp[1][b], xv, m0f, ones16),
+                    q4_dot8_raw_i_avx2(rp[2][b], xv, m0f, ones16),
+                    q4_dot8_raw_i_avx2(rp[3][b], xv, m0f, ones16)), v4s);
+                const __m256 wd2 = _mm256_insertf128_ps(_mm256_castps128_ps256(wd4), wd4, 1);
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pk), _mm256_mul_ps(wd2, _mm256_set1_ps(d_all[b])), acc);
             }
-            _mm_storeu_ps(y_f32 + y_col_off + r, acc);
+            _mm_storeu_ps(y_f32 + y_col_off + r, _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1)));
         }
         // Scalar-row tail (0..3 rows)
         for (; r < re; ++r) {
-            const uint8_t* rp = w_q4_0 + static_cast<size_t>(r) * row_stride;
+            const BlockQ4_0* rp = w_blks + static_cast<size_t>(r) * nb;
             float acc = 0.0f;
             for (uint32_t b = 0u; b < nb; ++b) {
-                const uint8_t* bp = rp + static_cast<size_t>(b) * 18u;
-                const float dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(read_u16_le(bp)))));
-                const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b) * 32u));
-                const int32_t p32 = hsum256_epi32(dot_q4_blk_i32(bp + 2u, qx, ones16)) - (sq_all[b] << 3);
+                const float dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(rp[b].d))));
+                const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b) * 32u));
+                const int32_t p32 = hsum256_epi32(q4_dot8_raw_i_avx2(rp[b], xv, m0f, ones16)) - (sq_all[b] << 3);
                 acc += static_cast<float>(p32) * (dw * d_all[b]);
             }
             y_f32[y_col_off + r] = acc;
@@ -330,8 +269,8 @@ void nexus_q4_0_q8_0_gemm_rows_strided_avx2(const uint8_t* w_q4_0,
     }
 
     // M > 1:
-    //   - Full mc==8 chunks: spill-free NR=2, MR=8 with deferred 4-lane/row horizontal fold (zero vphaddd, <=14 YMMs!).
-    //   - Partial mc<8 chunks: spill-free NR=4, MR=4 (weights unpacked once outside for(m), zero vphaddd!).
+    //   - Full mc==8 chunks: NR=2 x MR=8 with in-lane pack2_epi32_avx2 (15 YMMs, 0 spills, weights unpacked once!).
+    //   - Partial mc<8 chunks: NR=4 x MR=mc with in-lane pack4_epi32_avx2 (<=13 YMMs, 0 spills!).
     for (uint32_t m0 = 0u; m0 < M; m0 += ActQ8::kMB) {
         const uint32_t mc = std::min<uint32_t>(ActQ8::kMB, M - m0);
         const size_t chunk_base = static_cast<size_t>(m0) * nb;
@@ -340,107 +279,55 @@ void nexus_q4_0_q8_0_gemm_rows_strided_avx2(const uint8_t* w_q4_0,
         const int32_t* sq_chunk = sq_all + chunk_base;
 
         uint32_t r = rb;
-        if (mc == 8u) {
-            for (; r + 1u < re; r += 2u) {
-                const uint8_t* rp0 = w_q4_0 + static_cast<size_t>(r + 0u) * row_stride;
-                const uint8_t* rp1 = w_q4_0 + static_cast<size_t>(r + 1u) * row_stride;
-                __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-                __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
-                __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
-                __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
-                const int8_t* qp = q_chunk;
-                const float* dp = d_chunk;
-                const int32_t* sp = sq_chunk;
-                for (uint32_t b = 0u; b < nb; ++b, qp += 256u, dp += 8u, sp += 8u) {
-                    const size_t boff = static_cast<size_t>(b) * 18u;
-                    if (b + 6u < nb) {
-                        const size_t pfo = static_cast<size_t>(b + 6u) * 18u;
-                        _mm_prefetch(reinterpret_cast<const char*>(rp0 + pfo), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(rp1 + pfo), _MM_HINT_T0);
-                    }
-                    const __m256i qw0 = load_q4_0_unsigned_32(rp0 + boff + 2u);
-                    const __m256i qw1 = load_q4_0_unsigned_32(rp1 + boff + 2u);
-                    const float dw0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(read_u16_le(rp0 + boff)))));
-                    const float dw1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(read_u16_le(rp1 + boff)))));
-                    const __m256 dw01 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(dw0)), _mm_set1_ps(dw1), 1);
-                    // 4 lanes/row deferred fold: subtracting (sp[k] << 1) per lane equals -(sp[k] << 3) after 4-lane sum!
-                    #define Q4_NR2_MR8_STEP(k) do { \
-                        const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qp + (k) * 32u)); \
-                        const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qw0, qx), ones16); \
-                        const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(qw1, qx), ones16); \
-                        const __m256i s01 = _mm256_sub_epi32(pack2_4lane_epi32(p0, p1), _mm256_set1_epi32(sp[(k)] << 1)); \
-                        a##k = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s01), _mm256_mul_ps(dw01, _mm256_set1_ps(dp[(k)])), a##k); \
-                    } while (0)
-                    Q4_NR2_MR8_STEP(0); Q4_NR2_MR8_STEP(1); Q4_NR2_MR8_STEP(2); Q4_NR2_MR8_STEP(3);
-                    Q4_NR2_MR8_STEP(4); Q4_NR2_MR8_STEP(5); Q4_NR2_MR8_STEP(6); Q4_NR2_MR8_STEP(7);
-                    #undef Q4_NR2_MR8_STEP
-                }
-                const uint32_t ycol = y_col_off + r;
-                float s0, s1;
-                #define Q4_STORE_PAIR(k) do { \
-                    hfold2_4lane_ps(a##k, s0, s1); \
-                    float* yp = y_f32 + static_cast<size_t>(m0 + (k)) * y_stride_cols + ycol; \
-                    yp[0] = s0; yp[1] = s1; \
-                } while (0)
-                Q4_STORE_PAIR(0); Q4_STORE_PAIR(1); Q4_STORE_PAIR(2); Q4_STORE_PAIR(3);
-                Q4_STORE_PAIR(4); Q4_STORE_PAIR(5); Q4_STORE_PAIR(6); Q4_STORE_PAIR(7);
-                #undef Q4_STORE_PAIR
-            }
-        } else {
-            // Spill-free NR=4, MR=4 (weights unpacked once outside for(m), zero vphaddd).
+        // In-lane NR=4 x MR=mc (matches nexus_core pack4_epi32_avx2 fast path across mc=2..8).
+        {
             for (; r + 3u < re; r += 4u) {
-                const uint8_t* row_ptrs[4];
-                for (uint32_t j = 0u; j < 4u; ++j) row_ptrs[j] = w_q4_0 + static_cast<size_t>(r + j) * row_stride;
-                __m128 acc[ActQ8::kMB];
-                for (uint32_t k = 0u; k < mc; ++k) acc[k] = _mm_setzero_ps();
+                const BlockQ4_0* rp[4];
+                for (uint32_t j = 0u; j < 4u; ++j) rp[j] = w_blks + static_cast<size_t>(r + j) * nb;
+                __m256 acc[ActQ8::kMB];
+                for (uint32_t k = 0u; k < mc; ++k) acc[k] = _mm256_setzero_ps();
                 const int8_t* qp = q_chunk;
                 const float* dp = d_chunk;
                 const int32_t* sp = sq_chunk;
                 for (uint32_t b = 0u; b < nb; ++b, qp += mc * 32u, dp += mc, sp += mc) {
-                    const size_t boff = static_cast<size_t>(b) * 18u;
-                    if (b + 6u < nb) {
-                        const size_t pfo = static_cast<size_t>(b + 6u) * 18u;
-                        _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[0] + pfo), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[1] + pfo), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[2] + pfo), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[3] + pfo), _MM_HINT_T0);
+                    if ((b & 1u) == 0u && b + 8u < nb) {
+                        for (uint32_t j = 0u; j < 4u; ++j) {
+                            _mm_prefetch(reinterpret_cast<const char*>(&rp[j][b + 8u]), _MM_HINT_T0);
+                        }
                     }
-                    const __m256i qw0 = load_q4_0_unsigned_32(row_ptrs[0] + boff + 2u);
-                    const __m256i qw1 = load_q4_0_unsigned_32(row_ptrs[1] + boff + 2u);
-                    const __m256i qw2 = load_q4_0_unsigned_32(row_ptrs[2] + boff + 2u);
-                    const __m256i qw3 = load_q4_0_unsigned_32(row_ptrs[3] + boff + 2u);
-                    const __m128 dw4 = cvtph4_ps(read_u16_le(row_ptrs[0] + boff), read_u16_le(row_ptrs[1] + boff),
-                                                 read_u16_le(row_ptrs[2] + boff), read_u16_le(row_ptrs[3] + boff));
+                    const __m256i qw0 = unpack_q4_0_qw_avx2(rp[0][b], m0f);
+                    const __m256i qw1 = unpack_q4_0_qw_avx2(rp[1][b], m0f);
+                    const __m256i qw2 = unpack_q4_0_qw_avx2(rp[2][b], m0f);
+                    const __m256i qw3 = unpack_q4_0_qw_avx2(rp[3][b], m0f);
+                    const __m128 wd4 = load_fp16_4_avx2(rp[0][b].d, rp[1][b].d, rp[2][b].d, rp[3][b].d);
+                    const __m256 wd2 = _mm256_insertf128_ps(_mm256_castps128_ps256(wd4), wd4, 1);
                     for (uint32_t k = 0u; k < mc; ++k) {
                         const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qp + k * 32u));
-                        const __m256i s01 = fold2_pair_epi32(
-                            _mm256_madd_epi16(_mm256_maddubs_epi16(qw0, qx), ones16),
-                            _mm256_madd_epi16(_mm256_maddubs_epi16(qw1, qx), ones16));
-                        const __m256i s23 = fold2_pair_epi32(
-                            _mm256_madd_epi16(_mm256_maddubs_epi16(qw2, qx), ones16),
-                            _mm256_madd_epi16(_mm256_maddubs_epi16(qw3, qx), ones16));
-                        const __m128i s4 = _mm_sub_epi32(finish_pack4_epi32_avx2(s01, s23),
-                                                         _mm_set1_epi32(sp[k] << 3));
-                        acc[k] = _mm_fmadd_ps(_mm_cvtepi32_ps(s4), _mm_mul_ps(dw4, _mm_set1_ps(dp[k])), acc[k]);
+                        const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qw0, qx), ones16);
+                        const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(qw1, qx), ones16);
+                        const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(qw2, qx), ones16);
+                        const __m256i p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(qw3, qx), ones16);
+                        const __m256i pk = _mm256_sub_epi32(pack4_epi32_avx2(p0, p1, p2, p3), _mm256_set1_epi32(sp[k] * 4));
+                        acc[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pk), _mm256_mul_ps(wd2, _mm256_set1_ps(dp[k])), acc[k]);
                     }
                 }
                 const uint32_t ycol = y_col_off + r;
                 for (uint32_t k = 0u; k < mc; ++k) {
-                    _mm_storeu_ps(y_f32 + static_cast<size_t>(m0 + k) * y_stride_cols + ycol, acc[k]);
+                    _mm_storeu_ps(y_f32 + static_cast<size_t>(m0 + k) * y_stride_cols + ycol,
+                                  _mm_add_ps(_mm256_castps256_ps128(acc[k]), _mm256_extractf128_ps(acc[k], 1)));
                 }
             }
         }
         // Row tail (0..3 rows)
         for (; r < re; ++r) {
-            const uint8_t* rp = w_q4_0 + static_cast<size_t>(r) * row_stride;
+            const BlockQ4_0* rp = w_blks + static_cast<size_t>(r) * nb;
             float acc[ActQ8::kMB]{};
             const int8_t* qp = q_chunk;
             const float* dp = d_chunk;
             const int32_t* sp = sq_chunk;
             for (uint32_t b = 0u; b < nb; ++b, qp += mc * 32u, dp += mc, sp += mc) {
-                const uint8_t* bp = rp + static_cast<size_t>(b) * 18u;
-                const float dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(read_u16_le(bp)))));
-                const __m256i qw = load_q4_0_unsigned_32(bp + 2u);
+                const float dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(rp[b].d))));
+                const __m256i qw = unpack_q4_0_qw_avx2(rp[b], m0f);
                 for (uint32_t k = 0u; k < mc; ++k) {
                     const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qp + k * 32u));
                     const int32_t p32 = hsum256_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(qw, qx), ones16)) - (sp[k] << 3);
@@ -477,7 +364,7 @@ void nexus_q8_0_q8_0_gemm_rows_strided_avx2(const uint8_t* w_q8_0,
                                             uint32_t y_stride_cols,
                                             uint32_t y_col_off) noexcept {
     const uint32_t nb = K / 32u;
-    const size_t row_stride = static_cast<size_t>(nb) * 34u;
+    const auto* w_blks = reinterpret_cast<const BlockQ8_0*>(w_q8_0);
     const __m256i ones16 = _mm256_set1_epi16(1);
     const int8_t* qs_all = x_q8.qs;
     const float* d_all = x_q8.d;
@@ -485,90 +372,68 @@ void nexus_q8_0_q8_0_gemm_rows_strided_avx2(const uint8_t* w_q8_0,
 
     if (M == 1u) {
         uint32_t r = rb;
-        // Dual-accumulator 2x-unrolled NR=8, MR=1 (8-wide F16C, zero vphaddd!).
+        // Single-pass NR=8 typed BlockQ8_0* with in-lane pack4_epi32_avx2 (ZERO vextracti128/vinserti128 in loop!).
         for (; r + 7u < re; r += 8u) {
-            const uint8_t* row_ptrs[8];
-            for (uint32_t j = 0u; j < 8u; ++j) row_ptrs[j] = w_q8_0 + static_cast<size_t>(r + j) * row_stride;
-            __m256 acc0 = _mm256_setzero_ps();
-            __m256 acc1 = _mm256_setzero_ps();
-            uint32_t b = 0u;
-            for (; b + 1u < nb; b += 2u) {
-                if (b + 8u < nb) {
-                    const size_t pfo = static_cast<size_t>(b + 8u) * 34u;
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[0] + pfo), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[1] + pfo), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[2] + pfo), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[3] + pfo), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[4] + pfo), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[5] + pfo), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[6] + pfo), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[7] + pfo), _MM_HINT_T0);
+            const BlockQ8_0* rp[8];
+            for (uint32_t j = 0u; j < 8u; ++j) rp[j] = w_blks + static_cast<size_t>(r + j) * nb;
+            __m256 acc_lo = _mm256_setzero_ps();
+            __m256 acc_hi = _mm256_setzero_ps();
+            for (uint32_t b = 0u; b < nb; ++b) {
+                if ((b & 1u) == 0u && b + 8u < nb) {
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        _mm_prefetch(reinterpret_cast<const char*>(&rp[j][b + 8u]), _MM_HINT_T0);
+                    }
                 }
-                {
-                    const size_t boff = static_cast<size_t>(b) * 34u;
-                    const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b) * 32u));
-                    const __m128i s4_lo = dot_q8_4rows_i32(row_ptrs, boff, qx, ones16);
-                    const __m128i s4_hi = dot_q8_4rows_i32(row_ptrs + 4u, boff, qx, ones16);
-                    const __m256i s8 = _mm256_inserti128_si256(_mm256_castsi128_si256(s4_lo), s4_hi, 1);
-                    const __m256 dw8 = cvtph8_ps(read_u16_le(row_ptrs[0] + boff), read_u16_le(row_ptrs[1] + boff),
-                                                 read_u16_le(row_ptrs[2] + boff), read_u16_le(row_ptrs[3] + boff),
-                                                 read_u16_le(row_ptrs[4] + boff), read_u16_le(row_ptrs[5] + boff),
-                                                 read_u16_le(row_ptrs[6] + boff), read_u16_le(row_ptrs[7] + boff));
-                    acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s8), _mm256_mul_ps(dw8, _mm256_set1_ps(d_all[b])), acc0);
-                }
-                {
-                    const uint32_t b1 = b + 1u;
-                    const size_t boff = static_cast<size_t>(b1) * 34u;
-                    const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b1) * 32u));
-                    const __m128i s4_lo = dot_q8_4rows_i32(row_ptrs, boff, qx, ones16);
-                    const __m128i s4_hi = dot_q8_4rows_i32(row_ptrs + 4u, boff, qx, ones16);
-                    const __m256i s8 = _mm256_inserti128_si256(_mm256_castsi128_si256(s4_lo), s4_hi, 1);
-                    const __m256 dw8 = cvtph8_ps(read_u16_le(row_ptrs[0] + boff), read_u16_le(row_ptrs[1] + boff),
-                                                 read_u16_le(row_ptrs[2] + boff), read_u16_le(row_ptrs[3] + boff),
-                                                 read_u16_le(row_ptrs[4] + boff), read_u16_le(row_ptrs[5] + boff),
-                                                 read_u16_le(row_ptrs[6] + boff), read_u16_le(row_ptrs[7] + boff));
-                    acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s8), _mm256_mul_ps(dw8, _mm256_set1_ps(d_all[b1])), acc1);
-                }
+                const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b) * 32u));
+                const __m256 vxd = _mm256_set1_ps(d_all[b]);
+
+                const __m128 wd_lo = load_fp16_4_avx2(rp[0][b].d, rp[1][b].d, rp[2][b].d, rp[3][b].d);
+                const __m256i pk_lo = pack4_epi32_avx2(
+                    q8_dot8_raw_i_avx2(rp[0][b], xv, ones16),
+                    q8_dot8_raw_i_avx2(rp[1][b], xv, ones16),
+                    q8_dot8_raw_i_avx2(rp[2][b], xv, ones16),
+                    q8_dot8_raw_i_avx2(rp[3][b], xv, ones16));
+                const __m256 wd_lo2 = _mm256_insertf128_ps(_mm256_castps128_ps256(wd_lo), wd_lo, 1);
+                acc_lo = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pk_lo), _mm256_mul_ps(wd_lo2, vxd), acc_lo);
+
+                const __m128 wd_hi = load_fp16_4_avx2(rp[4][b].d, rp[5][b].d, rp[6][b].d, rp[7][b].d);
+                const __m256i pk_hi = pack4_epi32_avx2(
+                    q8_dot8_raw_i_avx2(rp[4][b], xv, ones16),
+                    q8_dot8_raw_i_avx2(rp[5][b], xv, ones16),
+                    q8_dot8_raw_i_avx2(rp[6][b], xv, ones16),
+                    q8_dot8_raw_i_avx2(rp[7][b], xv, ones16));
+                const __m256 wd_hi2 = _mm256_insertf128_ps(_mm256_castps128_ps256(wd_hi), wd_hi, 1);
+                acc_hi = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pk_hi), _mm256_mul_ps(wd_hi2, vxd), acc_hi);
             }
-            for (; b < nb; ++b) {
-                const size_t boff = static_cast<size_t>(b) * 34u;
-                const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b) * 32u));
-                const __m128i s4_lo = dot_q8_4rows_i32(row_ptrs, boff, qx, ones16);
-                const __m128i s4_hi = dot_q8_4rows_i32(row_ptrs + 4u, boff, qx, ones16);
-                const __m256i s8 = _mm256_inserti128_si256(_mm256_castsi128_si256(s4_lo), s4_hi, 1);
-                const __m256 dw8 = cvtph8_ps(read_u16_le(row_ptrs[0] + boff), read_u16_le(row_ptrs[1] + boff),
-                                             read_u16_le(row_ptrs[2] + boff), read_u16_le(row_ptrs[3] + boff),
-                                             read_u16_le(row_ptrs[4] + boff), read_u16_le(row_ptrs[5] + boff),
-                                             read_u16_le(row_ptrs[6] + boff), read_u16_le(row_ptrs[7] + boff));
-                acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s8), _mm256_mul_ps(dw8, _mm256_set1_ps(d_all[b])), acc0);
-            }
-            _mm256_storeu_ps(y_f32 + y_col_off + r, _mm256_add_ps(acc0, acc1));
+            _mm_storeu_ps(y_f32 + y_col_off + r + 0u, _mm_add_ps(_mm256_castps256_ps128(acc_lo), _mm256_extractf128_ps(acc_lo, 1)));
+            _mm_storeu_ps(y_f32 + y_col_off + r + 4u, _mm_add_ps(_mm256_castps256_ps128(acc_hi), _mm256_extractf128_ps(acc_hi, 1)));
         }
         // NR=4 tail
         for (; r + 3u < re; r += 4u) {
-            const uint8_t* row_ptrs[4];
-            for (uint32_t j = 0u; j < 4u; ++j) row_ptrs[j] = w_q8_0 + static_cast<size_t>(r + j) * row_stride;
-            __m128 acc = _mm_setzero_ps();
+            const BlockQ8_0* rp[4];
+            for (uint32_t j = 0u; j < 4u; ++j) rp[j] = w_blks + static_cast<size_t>(r + j) * nb;
+            __m256 acc = _mm256_setzero_ps();
             for (uint32_t b = 0u; b < nb; ++b) {
-                const size_t boff = static_cast<size_t>(b) * 34u;
-                const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b) * 32u));
-                const __m128i s4 = dot_q8_4rows_i32(row_ptrs, boff, qx, ones16);
-                const __m128 dw4 = cvtph4_ps(read_u16_le(row_ptrs[0] + boff), read_u16_le(row_ptrs[1] + boff),
-                                             read_u16_le(row_ptrs[2] + boff), read_u16_le(row_ptrs[3] + boff));
-                acc = _mm_fmadd_ps(_mm_cvtepi32_ps(s4), _mm_mul_ps(dw4, _mm_set1_ps(d_all[b])), acc);
+                const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b) * 32u));
+                const __m128 wd4 = load_fp16_4_avx2(rp[0][b].d, rp[1][b].d, rp[2][b].d, rp[3][b].d);
+                const __m256i pk = pack4_epi32_avx2(
+                    q8_dot8_raw_i_avx2(rp[0][b], xv, ones16),
+                    q8_dot8_raw_i_avx2(rp[1][b], xv, ones16),
+                    q8_dot8_raw_i_avx2(rp[2][b], xv, ones16),
+                    q8_dot8_raw_i_avx2(rp[3][b], xv, ones16));
+                const __m256 wd2 = _mm256_insertf128_ps(_mm256_castps128_ps256(wd4), wd4, 1);
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pk), _mm256_mul_ps(wd2, _mm256_set1_ps(d_all[b])), acc);
             }
-            _mm_storeu_ps(y_f32 + y_col_off + r, acc);
+            _mm_storeu_ps(y_f32 + y_col_off + r, _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1)));
         }
         // Scalar-row tail
         for (; r < re; ++r) {
-            const uint8_t* rp = w_q8_0 + static_cast<size_t>(r) * row_stride;
+            const BlockQ8_0* rp = w_blks + static_cast<size_t>(r) * nb;
             float acc = 0.0f;
             for (uint32_t b = 0u; b < nb; ++b) {
-                const uint8_t* bp = rp + static_cast<size_t>(b) * 34u;
-                const float dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(read_u16_le(bp)))));
-                const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b) * 32u));
-                const __m256i qw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + 2u));
-                const int32_t p32 = hsum256_epi32(mul_sum_i8_pairs_i32(qw, qx, ones16));
+                const float dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(rp[b].d))));
+                const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qs_all + static_cast<size_t>(b) * 32u));
+                const int32_t p32 = hsum256_epi32(q8_dot8_raw_i_avx2(rp[b], xv, ones16));
                 acc += static_cast<float>(p32) * (dw * d_all[b]);
             }
             y_f32[y_col_off + r] = acc;
@@ -577,8 +442,8 @@ void nexus_q8_0_q8_0_gemm_rows_strided_avx2(const uint8_t* w_q8_0,
     }
 
     // M > 1:
-    //   - Full mc==8 chunks: spill-free NR=2, MR=8 with deferred 4-lane/row fold (<=15 YMMs, zero vphaddd!).
-    //   - Partial mc<8 chunks: spill-free NR=4, MR=4 (weights loaded once outside for(m), zero vphaddd!).
+    //   - Full mc==8 chunks: NR=1 x MR=8 with hoisted wi/aw (<=14 YMMs, 0 spills!).
+    //   - Partial mc<8 chunks: NR=4 x MR=mc with in-lane pack4_epi32_avx2 (<=13 YMMs, 0 spills!).
     for (uint32_t m0 = 0u; m0 < M; m0 += ActQ8::kMB) {
         const uint32_t mc = std::min<uint32_t>(ActQ8::kMB, M - m0);
         const size_t chunk_base = static_cast<size_t>(m0) * nb;
@@ -587,9 +452,8 @@ void nexus_q8_0_q8_0_gemm_rows_strided_avx2(const uint8_t* w_q8_0,
 
         uint32_t r = rb;
         if (mc == 8u) {
-            for (; r + 1u < re; r += 2u) {
-                const uint8_t* rp0 = w_q8_0 + static_cast<size_t>(r + 0u) * row_stride;
-                const uint8_t* rp1 = w_q8_0 + static_cast<size_t>(r + 1u) * row_stride;
+            for (; r < re; ++r) {
+                const BlockQ8_0* rp = w_blks + static_cast<size_t>(r) * nb;
                 __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
                 __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
                 __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
@@ -597,94 +461,78 @@ void nexus_q8_0_q8_0_gemm_rows_strided_avx2(const uint8_t* w_q8_0,
                 const int8_t* qp = q_chunk;
                 const float* dp = d_chunk;
                 for (uint32_t b = 0u; b < nb; ++b, qp += 256u, dp += 8u) {
-                    const size_t boff = static_cast<size_t>(b) * 34u;
-                    if (b + 6u < nb) {
-                        const size_t pfo = static_cast<size_t>(b + 6u) * 34u;
-                        _mm_prefetch(reinterpret_cast<const char*>(rp0 + pfo), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(rp1 + pfo), _MM_HINT_T0);
+                    if ((b & 1u) == 0u && b + 8u < nb) {
+                        _mm_prefetch(reinterpret_cast<const char*>(&rp[b + 8u]), _MM_HINT_T0);
                     }
-                    const __m256i qw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rp0 + boff + 2u));
-                    const __m256i qw1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rp1 + boff + 2u));
-                    const float dw0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(read_u16_le(rp0 + boff)))));
-                    const float dw1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(read_u16_le(rp1 + boff)))));
-                    const __m256 dw01 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(dw0)), _mm_set1_ps(dw1), 1);
-                    #define Q8_NR2_MR8_STEP(k) do { \
+                    const __m256i wi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rp[b].qs));
+                    const __m256i aw = _mm256_abs_epi8(wi);
+                    const float dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(rp[b].d))));
+                    #define Q8_NR1_MR8_STEP(k) do { \
                         const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qp + (k) * 32u)); \
-                        const __m256i p0 = mul_sum_i8_pairs_i32(qw0, qx, ones16); \
-                        const __m256i p1 = mul_sum_i8_pairs_i32(qw1, qx, ones16); \
-                        const __m256i s01 = pack2_4lane_epi32(p0, p1); \
-                        a##k = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s01), _mm256_mul_ps(dw01, _mm256_set1_ps(dp[(k)])), a##k); \
+                        const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(qx, wi)), ones16); \
+                        a##k = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(dw * dp[(k)]), a##k); \
                     } while (0)
-                    Q8_NR2_MR8_STEP(0); Q8_NR2_MR8_STEP(1); Q8_NR2_MR8_STEP(2); Q8_NR2_MR8_STEP(3);
-                    Q8_NR2_MR8_STEP(4); Q8_NR2_MR8_STEP(5); Q8_NR2_MR8_STEP(6); Q8_NR2_MR8_STEP(7);
-                    #undef Q8_NR2_MR8_STEP
+                    Q8_NR1_MR8_STEP(0); Q8_NR1_MR8_STEP(1); Q8_NR1_MR8_STEP(2); Q8_NR1_MR8_STEP(3);
+                    Q8_NR1_MR8_STEP(4); Q8_NR1_MR8_STEP(5); Q8_NR1_MR8_STEP(6); Q8_NR1_MR8_STEP(7);
+                    #undef Q8_NR1_MR8_STEP
                 }
                 const uint32_t ycol = y_col_off + r;
-                float s0, s1;
-                #define Q8_STORE_PAIR(k) do { \
-                    hfold2_4lane_ps(a##k, s0, s1); \
-                    float* yp = y_f32 + static_cast<size_t>(m0 + (k)) * y_stride_cols + ycol; \
-                    yp[0] = s0; yp[1] = s1; \
-                } while (0)
-                Q8_STORE_PAIR(0); Q8_STORE_PAIR(1); Q8_STORE_PAIR(2); Q8_STORE_PAIR(3);
-                Q8_STORE_PAIR(4); Q8_STORE_PAIR(5); Q8_STORE_PAIR(6); Q8_STORE_PAIR(7);
-                #undef Q8_STORE_PAIR
+                y_f32[static_cast<size_t>(m0 + 0u) * y_stride_cols + ycol] = hsum256_ps(a0);
+                y_f32[static_cast<size_t>(m0 + 1u) * y_stride_cols + ycol] = hsum256_ps(a1);
+                y_f32[static_cast<size_t>(m0 + 2u) * y_stride_cols + ycol] = hsum256_ps(a2);
+                y_f32[static_cast<size_t>(m0 + 3u) * y_stride_cols + ycol] = hsum256_ps(a3);
+                y_f32[static_cast<size_t>(m0 + 4u) * y_stride_cols + ycol] = hsum256_ps(a4);
+                y_f32[static_cast<size_t>(m0 + 5u) * y_stride_cols + ycol] = hsum256_ps(a5);
+                y_f32[static_cast<size_t>(m0 + 6u) * y_stride_cols + ycol] = hsum256_ps(a6);
+                y_f32[static_cast<size_t>(m0 + 7u) * y_stride_cols + ycol] = hsum256_ps(a7);
             }
-        } else {
-            // Spill-free NR=4, MR=4 (weights loaded once outside for(m), zero vphaddd).
-            for (; r + 3u < re; r += 4u) {
-                const uint8_t* row_ptrs[4];
-                for (uint32_t j = 0u; j < 4u; ++j) row_ptrs[j] = w_q8_0 + static_cast<size_t>(r + j) * row_stride;
-                __m128 acc[ActQ8::kMB];
-                for (uint32_t k = 0u; k < mc; ++k) acc[k] = _mm_setzero_ps();
-                const int8_t* qp = q_chunk;
-                const float* dp = d_chunk;
-                for (uint32_t b = 0u; b < nb; ++b, qp += mc * 32u, dp += mc) {
-                    const size_t boff = static_cast<size_t>(b) * 34u;
-                    if (b + 6u < nb) {
-                        const size_t pfo = static_cast<size_t>(b + 6u) * 34u;
-                        _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[0] + pfo), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[1] + pfo), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[2] + pfo), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(row_ptrs[3] + pfo), _MM_HINT_T0);
-                    }
-                    const __m256i qw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row_ptrs[0] + boff + 2u));
-                    const __m256i qw1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row_ptrs[1] + boff + 2u));
-                    const __m256i qw2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row_ptrs[2] + boff + 2u));
-                    const __m256i qw3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row_ptrs[3] + boff + 2u));
-                    const __m128 dw4 = cvtph4_ps(read_u16_le(row_ptrs[0] + boff), read_u16_le(row_ptrs[1] + boff),
-                                                 read_u16_le(row_ptrs[2] + boff), read_u16_le(row_ptrs[3] + boff));
-                    for (uint32_t k = 0u; k < mc; ++k) {
-                        const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qp + k * 32u));
-                        const __m256i s01 = fold2_pair_epi32(
-                            mul_sum_i8_pairs_i32(qw0, qx, ones16),
-                            mul_sum_i8_pairs_i32(qw1, qx, ones16));
-                        const __m256i s23 = fold2_pair_epi32(
-                            mul_sum_i8_pairs_i32(qw2, qx, ones16),
-                            mul_sum_i8_pairs_i32(qw3, qx, ones16));
-                        const __m128i s4 = finish_pack4_epi32_avx2(s01, s23);
-                        acc[k] = _mm_fmadd_ps(_mm_cvtepi32_ps(s4), _mm_mul_ps(dw4, _mm_set1_ps(dp[k])), acc[k]);
+            continue;
+        }
+        // In-lane NR=4 x MR=mc (zero vextracti128 inside K loop).
+        for (; r + 3u < re; r += 4u) {
+            const BlockQ8_0* rp[4];
+            for (uint32_t j = 0u; j < 4u; ++j) rp[j] = w_blks + static_cast<size_t>(r + j) * nb;
+            __m256 acc[ActQ8::kMB];
+            for (uint32_t k = 0u; k < mc; ++k) acc[k] = _mm256_setzero_ps();
+            const int8_t* qp = q_chunk;
+            const float* dp = d_chunk;
+            for (uint32_t b = 0u; b < nb; ++b, qp += mc * 32u, dp += mc) {
+                if ((b & 1u) == 0u && b + 8u < nb) {
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        _mm_prefetch(reinterpret_cast<const char*>(&rp[j][b + 8u]), _MM_HINT_T0);
                     }
                 }
-                const uint32_t ycol = y_col_off + r;
+                const __m128 wd4 = load_fp16_4_avx2(rp[0][b].d, rp[1][b].d, rp[2][b].d, rp[3][b].d);
+                const __m256 wd2 = _mm256_insertf128_ps(_mm256_castps128_ps256(wd4), wd4, 1);
                 for (uint32_t k = 0u; k < mc; ++k) {
-                    _mm_storeu_ps(y_f32 + static_cast<size_t>(m0 + k) * y_stride_cols + ycol, acc[k]);
+                    const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qp + k * 32u));
+                    const __m256i pk = pack4_epi32_avx2(
+                        q8_dot8_raw_i_avx2(rp[0][b], qx, ones16),
+                        q8_dot8_raw_i_avx2(rp[1][b], qx, ones16),
+                        q8_dot8_raw_i_avx2(rp[2][b], qx, ones16),
+                        q8_dot8_raw_i_avx2(rp[3][b], qx, ones16));
+                    acc[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pk), _mm256_mul_ps(wd2, _mm256_set1_ps(dp[k])), acc[k]);
                 }
+            }
+            const uint32_t ycol = y_col_off + r;
+            for (uint32_t k = 0u; k < mc; ++k) {
+                _mm_storeu_ps(y_f32 + static_cast<size_t>(m0 + k) * y_stride_cols + ycol,
+                              _mm_add_ps(_mm256_castps256_ps128(acc[k]), _mm256_extractf128_ps(acc[k], 1)));
             }
         }
         // Row tail (0..3 rows)
         for (; r < re; ++r) {
-            const uint8_t* rp = w_q8_0 + static_cast<size_t>(r) * row_stride;
+            const BlockQ8_0* rp = w_blks + static_cast<size_t>(r) * nb;
             float acc[ActQ8::kMB]{};
             const int8_t* qp = q_chunk;
             const float* dp = d_chunk;
             for (uint32_t b = 0u; b < nb; ++b, qp += mc * 32u, dp += mc) {
-                const uint8_t* bp = rp + static_cast<size_t>(b) * 34u;
-                const float dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(read_u16_le(bp)))));
-                const __m256i qw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + 2u));
+                const float dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(rp[b].d))));
+                const __m256i wi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rp[b].qs));
+                const __m256i aw = _mm256_abs_epi8(wi);
                 for (uint32_t k = 0u; k < mc; ++k) {
                     const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qp + k * 32u));
-                    const int32_t p32 = hsum256_epi32(mul_sum_i8_pairs_i32(qw, qx, ones16));
+                    const int32_t p32 = hsum256_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(qx, wi)), ones16));
                     acc[k] += static_cast<float>(p32) * (dw * dp[k]);
                 }
             }

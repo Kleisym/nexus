@@ -59,14 +59,16 @@
 namespace {
 
 // NexusSpinPool-grade low-latency persistent thread pool:
-//   - kIdleSpinIters = 8192u (hot spin for back-to-back CPU layers; 0u parks workers immediately on GPU lock)
+//   - kIdleSpinIters = 16384u (hot spin for back-to-back CPU layers; 0u parks workers immediately on GPU lock)
+//   - kBarrierSpinIters = 4096u (decoupled constant barrier spin inside parallel_for)
 //   - alignas(64) on sleepers_, done_, gen_ eliminates cross-core cache-line false sharing
 //   - Lock-free sleepers_ check skips mu_/cv_.notify_all() whenever workers are spinning
 //   - Raw function-pointer + void* context dispatch (zero std::function heap alloc)
 //   - Allocates all hw worker slots so CPU-only runs use all hw cores while split passes active = hw - 1
 class OmniCpuPool {
 public:
-    static constexpr uint32_t kIdleSpinIters = 8192u;
+    static constexpr uint32_t kIdleSpinIters = 16384u;
+    static constexpr uint32_t kBarrierSpinIters = 4096u;
 
     void start(uint32_t nt) {
         stop();
@@ -127,10 +129,9 @@ public:
         }
         fn(0u, nt);
         const uint32_t target = nt - 1u;
-        const uint32_t spin_max = spin_limit_.load(std::memory_order_relaxed);
         uint32_t spins = 0u;
         while (done_.load(std::memory_order_acquire) < target) {
-            if (++spins < spin_max) {
+            if (++spins < kBarrierSpinIters) {
                 _mm_pause();
             } else {
                 SwitchToThread();
@@ -307,6 +308,7 @@ struct ParetoRoute {
     uint8_t reprobes = 0u;
     uint8_t slow_streak = 0u;
     uint8_t gpu_retries = 0u;
+    uint8_t sample_idx = 0u;
     uint16_t locked_calls = 0u;
     uint32_t r_gpu = 0u;
     double t_cpu = 0.0;
@@ -425,13 +427,31 @@ void run_cpu_nx12_gemm_range(OmniCpuPool& pool,
             x_ptrs[i] = x_f32 + static_cast<size_t>(m0 + i) * cols;
             y_ptrs[i] = y_f32 + static_cast<size_t>(m0 + i) * y_stride_cols + y_col_off;
         }
-        // Pre-pack X ONCE on the calling thread for swizzled X12 v3 (zero redundant per-worker packing!).
+        // Pre-pack X ONCE for swizzled X12 v3 (parallel across chunks when M * cols >= 65536; zero TLS captures!).
         const float* x_pack_ro = nullptr;
         if (is_v3 && use_avx2 && mb > 1u && (cols % 32u) == 0u) {
-            const size_t n_chunks = (static_cast<size_t>(mb) + kMB - 1u) / kMB;
-            float* dst = tl_xpack.ensure(n_chunks * chunk_stride);
+            const uint32_t n_chunks = (mb + kMB - 1u) / kMB;
+            float* const dst = tl_xpack.ensure(static_cast<size_t>(n_chunks) * chunk_stride);
             if (dst) {
-                nexus::kernels::nexus_x12_pack_x_linear_avx2(x_ptrs, static_cast<int>(mb), cols, dst, chunk_stride);
+                if (static_cast<uint64_t>(mb) * static_cast<uint64_t>(cols) >= 65536ull && n_chunks > 1u) {
+                    const float* const* const xp_arr = x_ptrs;
+                    const uint32_t p_nt = std::min<uint32_t>(cap_t, n_chunks);
+                    pool.parallel_for(p_nt, [xp_arr, mb, cols, dst, chunk_stride, n_chunks](uint32_t tid, uint32_t nthr) {
+                        const uint32_t c0 = (n_chunks * tid) / nthr;
+                        const uint32_t c1 = (n_chunks * (tid + 1u)) / nthr;
+                        for (uint32_t c = c0; c < c1; ++c) {
+                            const uint32_t t0 = c * kMB;
+                            const uint32_t tc = std::min<uint32_t>(kMB, mb - t0);
+                            if (tc > 1u) {
+                                nexus::kernels::nexus_x12_pack_x_linear_avx2(
+                                    xp_arr + t0, static_cast<int>(tc), cols,
+                                    dst + static_cast<size_t>(c) * chunk_stride, chunk_stride);
+                            }
+                        }
+                    });
+                } else {
+                    nexus::kernels::nexus_x12_pack_x_linear_avx2(x_ptrs, static_cast<int>(mb), cols, dst, chunk_stride);
+                }
                 x_pack_ro = dst;
             }
         }
@@ -1632,10 +1652,10 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
                 return 1;
             };
             if (rt.state == 0u) {
-                const double t0 = qpc_now_ms();
+                h->cpu_pool.set_spin_limit(OmniCpuPool::kIdleSpinIters);
                 const int32_t rc = run_cpu_full();
                 if (!rc) return 0;
-                rt.t_cpu = qpc_now_ms() - t0;
+                rt.sample_idx = 0u;
                 rt.state = 1u;
                 return rc;
             }
@@ -1643,8 +1663,15 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
                 const double t0 = qpc_now_ms();
                 const int32_t rc = run_cpu_full();
                 if (!rc) return 0;
-                rt.t_cpu = std::min(rt.t_cpu, qpc_now_ms() - t0);
-                if (rt.t_cpu < 0.15) {
+                const double dt = qpc_now_ms() - t0;
+                if (rt.sample_idx == 0u) {
+                    rt.t_cpu = dt;
+                    rt.sample_idx = 1u;
+                    return rc;
+                }
+                rt.t_cpu = std::min(rt.t_cpu, dt);
+                rt.sample_idx = 0u;
+                if (rt.t_cpu < 0.22) {
                     rt.mode = 0u;
                     rt.state = 6u;
                 } else {
@@ -1653,10 +1680,9 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
                 return rc;
             }
             if (rt.state == 2u) {
-                const double t0 = qpc_now_ms();
                 const int32_t rc = run_gpu_full();
                 if (!rc) return 0;
-                rt.t_gpu = qpc_now_ms() - t0;
+                rt.sample_idx = 0u;
                 rt.state = 3u;
                 return rc;
             }
@@ -1664,7 +1690,14 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
                 const double t0 = qpc_now_ms();
                 const int32_t rc = run_gpu_full();
                 if (!rc) return 0;
-                rt.t_gpu = std::min(rt.t_gpu, qpc_now_ms() - t0);
+                const double dt = qpc_now_ms() - t0;
+                if (rt.sample_idx == 0u) {
+                    rt.t_gpu = dt;
+                    rt.sample_idx = 1u;
+                    return rc;
+                }
+                rt.t_gpu = std::min(rt.t_gpu, dt);
+                rt.sample_idx = 0u;
                 // 1-shot WDDM spike guard before locking CPU or rejecting split.
                 if (rt.t_gpu > rt.t_cpu && rt.gpu_retries == 0u &&
                     static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) >= 4194304ull) {
@@ -1673,7 +1706,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
                 }
                 const double best_single = std::min(rt.t_cpu, rt.t_gpu);
                 const double t_split_lb =
-                    (rt.t_cpu * rt.t_gpu) / std::max(1e-6, rt.t_cpu + rt.t_gpu) + 0.15;
+                    (rt.t_cpu * rt.t_gpu) / std::max(1e-6, rt.t_cpu + rt.t_gpu) + 0.06;
                 if (rt.t_gpu < 0.65 * rt.t_cpu) {
                     rt.mode = 1u;
                     rt.state = 6u;
@@ -1686,8 +1719,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
                     rt.state = 6u;
                     if (rt.mode == 1u) h->cpu_pool.set_spin_limit(0u);
                 } else {
-                    const double denom = std::max(1e-6, rt.t_cpu + rt.t_gpu - 0.15);
-                    const double f_star = std::max(0.15, std::min(0.85, (rt.t_cpu - 0.15) / denom));
+                    const double denom = std::max(1e-6, rt.t_cpu + rt.t_gpu - 0.06);
+                    const double f_star = std::max(0.15, std::min(0.85, (rt.t_cpu - 0.06) / denom));
                     uint32_t r_gpu = static_cast<uint32_t>(static_cast<double>(rows) * f_star) & ~7u;
                     if (r_gpu < 8u) r_gpu = 8u;
                     if (r_gpu > rows - 8u) r_gpu = (rows - 8u) & ~7u;
@@ -1697,10 +1730,9 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
                 return rc;
             }
             if (rt.state == 4u) {
-                const double t0 = qpc_now_ms();
                 const int32_t rc = run_split(rt.r_gpu);
                 if (!rc) return 0;
-                rt.t_split = qpc_now_ms() - t0;
+                rt.sample_idx = 0u;
                 rt.state = 5u;
                 return rc;
             }
@@ -1708,10 +1740,17 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
                 const double t0 = qpc_now_ms();
                 const int32_t rc = run_split(rt.r_gpu);
                 if (!rc) return 0;
-                rt.t_split = std::min(rt.t_split, qpc_now_ms() - t0);
+                const double dt = qpc_now_ms() - t0;
+                if (rt.sample_idx == 0u) {
+                    rt.t_split = dt;
+                    rt.sample_idx = 1u;
+                    return rc;
+                }
+                rt.t_split = std::min(rt.t_split, dt);
+                rt.sample_idx = 0u;
                 const double best_single = std::min(rt.t_cpu, rt.t_gpu);
                 rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
-                if (rt.t_split * 1.05 < best_single) rt.mode = 2u;
+                if (rt.t_split * 1.08 < best_single) rt.mode = 2u;
                 rt.state = 6u;
                 if (rt.mode == 1u) h->cpu_pool.set_spin_limit(0u);
                 return rc;
@@ -1733,6 +1772,24 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
                     }
                     return rc;
                 }
+                if (rt.mode != 0u && rt.locked_calls == 32u && rt.reprobes == 0u &&
+                    rt.t_gpu > 0.0 && rt.t_cpu > 0.0 && rt.t_cpu < 1.5 * rt.t_gpu) {
+                    const double t0 = qpc_now_ms();
+                    const int32_t rc = run_cpu_full();
+                    if (!rc) return 0;
+                    const double dt_c = qpc_now_ms() - t0;
+                    rt.locked_calls++;
+                    const double cur_ref = (rt.mode == 2u && rt.t_split > 0.0)
+                        ? std::min(rt.t_gpu, rt.t_split)
+                        : rt.t_gpu;
+                    if (dt_c < 0.85 * cur_ref) {
+                        rt.mode = 0u;
+                        rt.t_cpu = dt_c;
+                        rt.reprobes = 1u;
+                        rt.slow_streak = 0u;
+                    }
+                    return rc;
+                }
                 const double t0 = qpc_now_ms();
                 const int32_t rc = (rt.mode == 0u) ? run_cpu_full()
                                  : (rt.mode == 1u) ? run_gpu_full()
@@ -1740,7 +1797,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
                 if (!rc) return 0;
                 const double dt = qpc_now_ms() - t0;
                 rt.locked_calls++;
-                if (rt.mode == 2u && dt > 1.15 * std::min(rt.t_cpu, rt.t_gpu)) {
+                if (rt.mode == 2u && dt > 1.03 * std::min(rt.t_cpu, rt.t_gpu)) {
                     if (++rt.slow_streak >= 2u) {
                         rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
                         rt.slow_streak = 0u;
@@ -1751,6 +1808,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
                            (rt.mode == 1u && rt.t_cpu > 0.0 && dt > 1.25 * rt.t_cpu)) {
                     if (++rt.slow_streak >= 2u) {
                         rt.state = 0u;
+                        rt.sample_idx = 0u;
                         rt.slow_streak = 0u;
                         rt.gpu_retries = 0u;
                         rt.locked_calls = 0u;
@@ -2287,10 +2345,10 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                 return 1;
             };
             if (rt.state == 0u) {
-                const double t0 = qpc_now_ms();
+                h->cpu_pool.set_spin_limit(OmniCpuPool::kIdleSpinIters);
                 const int32_t rc = run_cpu_full();
                 if (!rc) return 0;
-                rt.t_cpu = qpc_now_ms() - t0;
+                rt.sample_idx = 0u;
                 rt.state = 1u;
                 return rc;
             }
@@ -2298,8 +2356,15 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                 const double t0 = qpc_now_ms();
                 const int32_t rc = run_cpu_full();
                 if (!rc) return 0;
-                rt.t_cpu = std::min(rt.t_cpu, qpc_now_ms() - t0);
-                if (rt.t_cpu < 0.15) {
+                const double dt = qpc_now_ms() - t0;
+                if (rt.sample_idx == 0u) {
+                    rt.t_cpu = dt;
+                    rt.sample_idx = 1u;
+                    return rc;
+                }
+                rt.t_cpu = std::min(rt.t_cpu, dt);
+                rt.sample_idx = 0u;
+                if (rt.t_cpu < 0.22) {
                     rt.mode = 0u;
                     rt.state = 6u;
                 } else {
@@ -2308,10 +2373,9 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                 return rc;
             }
             if (rt.state == 2u) {
-                const double t0 = qpc_now_ms();
                 const int32_t rc = run_gpu_full();
                 if (!rc) return 0;
-                rt.t_gpu = qpc_now_ms() - t0;
+                rt.sample_idx = 0u;
                 rt.state = 3u;
                 return rc;
             }
@@ -2319,7 +2383,14 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                 const double t0 = qpc_now_ms();
                 const int32_t rc = run_gpu_full();
                 if (!rc) return 0;
-                rt.t_gpu = std::min(rt.t_gpu, qpc_now_ms() - t0);
+                const double dt = qpc_now_ms() - t0;
+                if (rt.sample_idx == 0u) {
+                    rt.t_gpu = dt;
+                    rt.sample_idx = 1u;
+                    return rc;
+                }
+                rt.t_gpu = std::min(rt.t_gpu, dt);
+                rt.sample_idx = 0u;
                 // 1-shot WDDM spike guard before locking CPU or rejecting split.
                 if (rt.t_gpu > rt.t_cpu && rt.gpu_retries == 0u &&
                     static_cast<uint64_t>(N) * static_cast<uint64_t>(K) >= 4194304ull) {
@@ -2328,7 +2399,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                 }
                 const double best_single = std::min(rt.t_cpu, rt.t_gpu);
                 const double t_split_lb =
-                    (rt.t_cpu * rt.t_gpu) / std::max(1e-6, rt.t_cpu + rt.t_gpu) + 0.15;
+                    (rt.t_cpu * rt.t_gpu) / std::max(1e-6, rt.t_cpu + rt.t_gpu) + 0.06;
                 if (rt.t_gpu < 0.65 * rt.t_cpu) {
                     rt.mode = 1u;
                     rt.state = 6u;
@@ -2341,8 +2412,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                     rt.state = 6u;
                     if (rt.mode == 1u) h->cpu_pool.set_spin_limit(0u);
                 } else {
-                    const double denom = std::max(1e-6, rt.t_cpu + rt.t_gpu - 0.15);
-                    const double f_star = std::max(0.15, std::min(0.85, (rt.t_cpu - 0.15) / denom));
+                    const double denom = std::max(1e-6, rt.t_cpu + rt.t_gpu - 0.06);
+                    const double f_star = std::max(0.15, std::min(0.85, (rt.t_cpu - 0.06) / denom));
                     uint32_t rg = static_cast<uint32_t>(static_cast<double>(N) * f_star) & ~7u;
                     if (rg < 8u) rg = 8u;
                     if (rg > N - 8u) rg = (N - 8u) & ~7u;
@@ -2352,10 +2423,9 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                 return rc;
             }
             if (rt.state == 4u) {
-                const double t0 = qpc_now_ms();
                 const int32_t rc = run_split(rt.r_gpu);
                 if (!rc) return 0;
-                rt.t_split = qpc_now_ms() - t0;
+                rt.sample_idx = 0u;
                 rt.state = 5u;
                 return rc;
             }
@@ -2363,10 +2433,17 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                 const double t0 = qpc_now_ms();
                 const int32_t rc = run_split(rt.r_gpu);
                 if (!rc) return 0;
-                rt.t_split = std::min(rt.t_split, qpc_now_ms() - t0);
+                const double dt = qpc_now_ms() - t0;
+                if (rt.sample_idx == 0u) {
+                    rt.t_split = dt;
+                    rt.sample_idx = 1u;
+                    return rc;
+                }
+                rt.t_split = std::min(rt.t_split, dt);
+                rt.sample_idx = 0u;
                 const double best_single = std::min(rt.t_cpu, rt.t_gpu);
                 rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
-                if (rt.t_split * 1.05 < best_single) rt.mode = 2u;
+                if (rt.t_split * 1.08 < best_single) rt.mode = 2u;
                 rt.state = 6u;
                 if (rt.mode == 1u) h->cpu_pool.set_spin_limit(0u);
                 return rc;
@@ -2388,6 +2465,24 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                     }
                     return rc;
                 }
+                if (rt.mode != 0u && rt.locked_calls == 32u && rt.reprobes == 0u &&
+                    rt.t_gpu > 0.0 && rt.t_cpu > 0.0 && rt.t_cpu < 1.5 * rt.t_gpu) {
+                    const double t0 = qpc_now_ms();
+                    const int32_t rc = run_cpu_full();
+                    if (!rc) return 0;
+                    const double dt_c = qpc_now_ms() - t0;
+                    rt.locked_calls++;
+                    const double cur_ref = (rt.mode == 2u && rt.t_split > 0.0)
+                        ? std::min(rt.t_gpu, rt.t_split)
+                        : rt.t_gpu;
+                    if (dt_c < 0.85 * cur_ref) {
+                        rt.mode = 0u;
+                        rt.t_cpu = dt_c;
+                        rt.reprobes = 1u;
+                        rt.slow_streak = 0u;
+                    }
+                    return rc;
+                }
                 const double t0 = qpc_now_ms();
                 const int32_t rc = (rt.mode == 0u) ? run_cpu_full()
                                  : (rt.mode == 1u) ? run_gpu_full()
@@ -2395,7 +2490,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                 if (!rc) return 0;
                 const double dt = qpc_now_ms() - t0;
                 rt.locked_calls++;
-                if (rt.mode == 2u && dt > 1.15 * std::min(rt.t_cpu, rt.t_gpu)) {
+                if (rt.mode == 2u && dt > 1.03 * std::min(rt.t_cpu, rt.t_gpu)) {
                     if (++rt.slow_streak >= 2u) {
                         rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
                         rt.slow_streak = 0u;
@@ -2406,6 +2501,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                            (rt.mode == 1u && rt.t_cpu > 0.0 && dt > 1.25 * rt.t_cpu)) {
                     if (++rt.slow_streak >= 2u) {
                         rt.state = 0u;
+                        rt.sample_idx = 0u;
                         rt.slow_streak = 0u;
                         rt.gpu_retries = 0u;
                         rt.locked_calls = 0u;

@@ -1,4 +1,4 @@
-"""NEXUS v32.0 AETHER — Universal 34-Test Verification Suite.
+"""NEXUS v33.0 NOVA — Universal 37-Test Verification Suite.
 
 Strict verification across all NEXUS x NEXTER x Disk-Context subsystems with zero
 silent keyword-argument filtering:
@@ -1498,9 +1498,9 @@ def test_19_nxar_v3_and_parallel_radix_sort() -> None:
     assert 0 < len(mixed_blob) < mixed_full.nbytes, (
         f"Expected NXAR v3 compression for 65,536-pattern carrier stream, got {len(mixed_blob)} vs {mixed_full.nbytes}"
     )
-    # NXAR v3/v4/v5 header byte 12: v3 (0x80|n_top), v4 (0xC0|n_top), v5 (0xF0|flags).
+    # NXAR v3/v4/v5/v6 header byte 12: v3 (0x80|n_top), v4 (0xC0|n_top), v5 (0xF0..0xF3), v6 (0xF4..0xF7).
     assert len(mixed_blob) > 12
-    assert (mixed_blob[12] & 0x80) != 0, f"Expected NXAR v3/v4/v5 byte-12 flag, got 0x{mixed_blob[12]:02x}"
+    assert (mixed_blob[12] & 0x80) != 0, f"Expected NXAR v3/v4/v5/v6 byte-12 flag, got 0x{mixed_blob[12]:02x}"
     assert (mixed_blob[12] & 0xF0) == 0xF0 or (mixed_blob[12] & 0x3F) <= 32
     mixed_dec = np.asarray(ffi.rans_lohi_decode_bf16(mixed_blob, mixed_full.size), dtype=np.uint16)
     flips = int(np.count_nonzero(mixed_dec.ravel() != mixed_full.ravel()))
@@ -2487,7 +2487,7 @@ def test_28_omni_split_pareto_guarantee() -> None:
     xs = {m: rng.standard_normal((m, cols), dtype=np.float32) for m in batches}
     refs = {m: xs[m] @ w_f32.T for m in batches}
 
-    def _med_ms(fn: Any, warmup: int = 6, iters: int = 7) -> float:
+    def _med_ms(fn: Any, warmup: int = 10, iters: int = 7) -> float:
         for _ in range(warmup):
             fn()
         windows = []
@@ -2540,7 +2540,7 @@ def test_28_omni_split_pareto_guarantee() -> None:
             xm = xs[m]
             ref = refs[m]
 
-            # BF16-X12 (warmup=6 completes all 6 ParetoRoute warm-probe states 0..5 + 1 locked warm run)
+            # BF16-X12 (warmup=10 completes all 9 ParetoRoute 2-sample probe calls + 1 locked warm run)
             y_s_bf = split_h.linear_f32(tid_s_bf, xm, rows, cols)
             cos_bf = _cosine_similarity(y_s_bf, ref)
             assert cos_bf >= 0.99999, f"BF16-X12 M={m} cos={cos_bf:.6f} < 0.99999"
@@ -2550,7 +2550,7 @@ def test_28_omni_split_pareto_guarantee() -> None:
                 f"BF16-X12 M={m} Pareto violation: split={t_sp_bf:.3f}ms > 1.20*min(cpu={t_cpu_bf[m]:.3f}, gpu={t_gpu_bf[m]:.3f})"
             )
 
-            # Q4_0 (warmup=6 completes all 6 ParetoRoute warm-probe states 0..5 + 1 locked warm run)
+            # Q4_0 (warmup=10 completes all 9 ParetoRoute 2-sample probe calls + 1 locked warm run)
             y_s_q4 = split_h.linear_quant_f32(tid_s_q4, ffi.NEXUS_QTYPE_Q4_0, xm, rows, cols)
             cos_q4 = _cosine_similarity(y_s_q4, ref)
             assert cos_q4 >= 0.995, f"Q4_0 M={m} cos={cos_q4:.6f} < 0.995"
@@ -2990,11 +2990,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "32.0.0"
-    assert ver.CODENAME == "AETHER"
-    assert ver.VERSION_LABEL == "NEXUS v32.0 AETHER"
-    assert nexus.__version__ == "32.0.0"
-    assert cli_mod.__CLI_VERSION__ == "32.0.0"
+    assert ver.__version__ == "33.0.0"
+    assert ver.CODENAME == "NOVA"
+    assert ver.VERSION_LABEL == "NEXUS v33.0 NOVA"
+    assert nexus.__version__ == "33.0.0"
+    assert cli_mod.__CLI_VERSION__ == "33.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3002,8 +3002,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "32.0.0" and rh["codename"] == "AETHER"
-        assert rs["version"] == "32.0.0" and rs["codename"] == "AETHER"
+        assert rh["version"] == "33.0.0" and rh["codename"] == "NOVA"
+        assert rs["version"] == "33.0.0" and rs["codename"] == "NOVA"
     except ImportError:
         pass
 
@@ -3244,3 +3244,324 @@ def test_34_v32_spec_multimodal_vault_and_cube(tmp_path: pathlib.Path, monkeypat
             await cube.stop()
 
     asyncio.run(_check_cube())
+
+
+# ---------------------------------------------------------------------------
+# 35. v33.0 NOVA: NXAR v6, NXDB pred_id=4 & Native Guard Full Parity
+# ---------------------------------------------------------------------------
+
+
+def test_35_v33_nova_nxar_v6_pred4_and_guard_parity() -> None:
+    from disk_context import codecs as dc_codecs
+    from nexus import native_ffi as ffi
+    from nexus.guard import DegenerationGuard
+
+    _require_native(ffi)
+    rng = np.random.default_rng(3335)
+
+    # 1. NXAR v5/v6 round-trip across all 65,536 BF16 values
+    all65 = np.arange(65536, dtype=np.uint16)
+    carrier = np.full(131072, 0x3D00, dtype=np.uint16)
+    mixed = np.concatenate([all65, carrier])
+    nx_blob = ffi.rans_lohi_encode_bf16(mixed, allow_fallback=False)
+    assert len(nx_blob) > 12 and (nx_blob[12] & 0xF0) == 0xF0, (
+        f"Expected NXAR v5/v6 tag 0xF0..0xF7, got 0x{nx_blob[12]:02x}"
+    )
+    nx_dec = ffi.rans_lohi_decode_bf16_ex(nx_blob, mixed.size, verify_crc=True, single_thread=True)
+    assert int(np.count_nonzero(nx_dec != mixed)) == 0
+
+    # 2. pred_id=4 exhaustive 65,536 BF16 bijection + beats pred_id=3 on correlated KV
+    k_all = all65.reshape(1, 256, 256)
+    v_all = np.ascontiguousarray(all65[::-1]).reshape(1, 256, 256)
+    cid4_a, blob4_a = dc_codecs._encode_delta_bp(k_all, v_all, allow_lzma=False, predictors=(4,))
+    if blob4_a[:8] == b"NXDB3001":
+        kr_a, vr_a = dc_codecs._decode_delta_bp(memoryview(blob4_a), 1, 256, 256, is_u32=False, verify_crc=True)
+        assert int(np.count_nonzero(kr_a != k_all)) == 0
+        assert int(np.count_nonzero(vr_a != v_all)) == 0
+    assert cid4_a in (dc_codecs.CODEC_DELTA_BP, dc_codecs.CODEC_RAW)
+
+    seq_c, dim_c = 1024, 64
+    kc_f = np.empty((1, seq_c, dim_c), dtype=np.float32)
+    vc_f = np.empty((1, seq_c, dim_c), dtype=np.float32)
+    kc_f[:, 0, :] = rng.standard_normal((1, dim_c), dtype=np.float32) * 0.15
+    vc_f[:, 0, :] = rng.standard_normal((1, dim_c), dtype=np.float32) * 0.15
+    for ti in range(1, seq_c):
+        kc_f[:, ti, :] = 0.985 * kc_f[:, ti - 1, :] + rng.standard_normal((1, dim_c), dtype=np.float32) * 0.004
+        vc_f[:, ti, :] = 0.985 * vc_f[:, ti - 1, :] + rng.standard_normal((1, dim_c), dtype=np.float32) * 0.004
+    kc_u = _fp32_to_bf16_u16(kc_f)
+    vc_u = _fp32_to_bf16_u16(vc_f)
+    _c3, b3 = dc_codecs._encode_delta_bp(kc_u, vc_u, allow_lzma=False, predictors=(3,))
+    _c4, b4 = dc_codecs._encode_delta_bp(kc_u, vc_u, allow_lzma=False, predictors=(4,))
+    assert b4[:8] == b"NXDB3001" and b4[8] == 4
+    kr4, vr4 = dc_codecs._decode_delta_bp(memoryview(b4), 1, seq_c, dim_c, is_u32=False, verify_crc=True)
+    assert int(np.count_nonzero(kr4 != kc_u)) == 0
+    assert int(np.count_nonzero(vr4 != vc_u)) == 0
+    assert len(b4) <= len(b3), f"Expected pred_id=4 ({len(b4)}B) <= pred_id=3 ({len(b3)}B) on correlated KV"
+
+    # 3. nexus_guard exact parity vs Python DegenerationGuard across all trigger types + 0 false positives
+    gh = ffi.guard_create()
+    assert gh
+    try:
+        cases = [
+            ("single", [(42, "x")] * 20, False),
+            ("short", [(10 + (i % 4), "t") for i in range(36)], False),
+            ("long", [(100 + (i % 11), "w") for i in range(48)], False),
+            (
+                "ngram16",
+                [pair for rep in range(5) for pair in ([(500 + k, "a") for k in range(16)] + [(9000 + rep, "b")])],
+                False,
+            ),
+            ("table_struct", [(None, "|---" * 20)], False),
+            ("empty_table", [(None, "|  |  |\n")] * 8, False),
+            ("pipe_density", [(None, "|..." * 36)], False),
+            ("clean_md", [(None, "| Metric | Value |\n| --- | --- |\n| Latency | 1.2 ms |\n| Flips | 0 |\n")], True),
+            ("clean_code", [(None, "def square(x: int) -> int:\n    return x * x\n")], True),
+        ]
+        for cname, stream, expect_ok in cases:
+            py_g = DegenerationGuard(recovery="stop")
+            ffi.guard_reset(gh, reset_stats=True)
+            py_ok, py_idx = True, -1
+            nat_ok, nat_idx = True, -1
+            for i, (tid, txt) in enumerate(stream):
+                if py_ok and not py_g.observe(tid, txt).ok:
+                    py_ok, py_idx = False, i
+                if nat_ok and int(ffi.guard_observe_one(gh, tid, txt).ok) == 0:
+                    nat_ok, nat_idx = False, i
+                assert nat_ok == py_ok, f"[{cname}] parity mismatch at step {i}: py={py_ok} nat={nat_ok}"
+            assert py_ok is expect_ok, f"[{cname}] expected ok={expect_ok}, got {py_ok}"
+            assert nat_idx == py_idx, f"[{cname}] index mismatch: py={py_idx} nat={nat_idx}"
+    finally:
+        ffi.guard_free(gh)
+
+
+# ---------------------------------------------------------------------------
+# 36. v33.0 NOVA: GGML Bridge, ROI State Compress, Async Vault & Spec Gate
+# ---------------------------------------------------------------------------
+
+
+def test_36_v33_nova_ggml_bridge_async_vault_and_spec_autogate(tmp_path: pathlib.Path) -> None:
+    from nexus import native_ffi as ffi
+    from nexus.spec_engine import NexusSpecEngine
+
+    _require_native(ffi)
+    rng = np.random.default_rng(3336)
+
+    # 1. ggml_try_mul_mat_f32 across all 6 dtypes + unsupported fallback 0
+    n_rows, k_cols, m_batch = 64, 256, 4
+    w_f32 = (rng.standard_normal((n_rows, k_cols)) * 0.05).astype(np.float32)
+    x_f32 = (rng.standard_normal((m_batch, k_cols)) * 0.5).astype(np.float32)
+    dtype_specs = [
+        ("F32", ffi.NEXUS_GGML_F32, w_f32.tobytes(), w_f32),
+        (
+            "BF16",
+            ffi.NEXUS_GGML_BF16,
+            _fp32_to_bf16_u16(w_f32).tobytes(),
+            ffi.bf16_u16_to_f32(_fp32_to_bf16_u16(w_f32)),
+        ),
+    ]
+    for label, gtype in (
+        ("Q4_0", ffi.NEXUS_GGML_Q4_0),
+        ("Q8_0", ffi.NEXUS_GGML_Q8_0),
+        ("Q4_K", ffi.NEXUS_GGML_Q4_K),
+        ("IQ4_XS", ffi.NEXUS_GGML_IQ4_XS),
+    ):
+        qm = ffi.QuantMatrix.from_f32(w_f32, qtype=gtype)
+        dtype_specs.append((label, gtype, qm.data, qm.dequant_f32()))
+
+    for label, gtype, w_bytes, w_ref in dtype_specs:
+        assert ffi.ggml_supports_type(gtype) is True, f"Expected support for {label}"
+        rc, y_got = ffi.ggml_try_mul_mat_f32(gtype, w_bytes, n_rows, k_cols, x_f32, M=m_batch)
+        assert rc == 1, f"Expected rc=1 for {label}, got {rc}"
+        assert _cosine_similarity(y_got, x_f32 @ w_ref.T) > 0.9999
+
+    assert ffi.ggml_supports_type(999) is False
+    rc_fb, _ = ffi.ggml_try_mul_mat_f32(999, b"", n_rows, k_cols, x_f32, M=m_batch)
+    assert rc_fb == 0
+
+    # 2. state_compress_fast ROI RAW bypass on random FP32 + compressed BF16 round-trip + trim
+    raw_rand = os.urandom(64 * 1024)
+    st_rand = ffi.state_compress_fast(raw_rand, min_gain_pct=5)
+    assert st_rand[:8] == b"NXST3301" and st_rand[8] == 0
+    assert ffi.state_decompress_fast(st_rand, verify_crc=True) == raw_rand
+
+    comp_bf = _fp32_to_bf16_u16(rng.standard_normal(32768, dtype=np.float32) * 0.03)
+    st_comp = ffi.state_compress_fast(comp_bf.tobytes(), min_gain_pct=5)
+    assert st_comp[:8] == b"NXST3301" and st_comp[8] == 1
+    assert len(st_comp) < comp_bf.nbytes
+    assert ffi.state_decompress_fast(st_comp, verify_crc=True) == comp_bf.tobytes()
+    ffi.nexter_trim_scratch()
+
+    # 3. async_vault L1 hit + flush + disk reload
+    vdir = tmp_path / "async_vault"
+    vh = ffi.async_vault_open(vdir, l1_budget_bytes=8 * 1024 * 1024, min_compress_gain_pct=5)
+    assert vh
+    raw_v = comp_bf.tobytes()
+    try:
+        assert ffi.async_vault_put_async(vh, 777, raw_v) == 0
+        nb_l1, got_l1, from_l1 = ffi.async_vault_get(vh, 777, len(raw_v))
+        assert nb_l1 == len(raw_v) and from_l1 == 1 and got_l1 == raw_v
+        assert ffi.async_vault_flush(vh, do_fsync=True) == 0
+        vst = ffi.async_vault_stats(vh)
+        assert vst["l1_hits"] >= 1 and vst["async_writes_completed"] >= 1
+    finally:
+        ffi.async_vault_close(vh)
+
+    vh2 = ffi.async_vault_open(vdir, l1_budget_bytes=8 * 1024 * 1024, min_compress_gain_pct=5)
+    assert vh2
+    try:
+        nb_d, got_d, from_l1_d = ffi.async_vault_get(vh2, 777, len(raw_v))
+        assert nb_d == len(raw_v) and from_l1_d == 0 and got_d == raw_v
+    finally:
+        ffi.async_vault_close(vh2)
+
+    # 4. SpecEngine / spec_recommend_draft_len SSM auto-bypass + ema_t_m1 calibration
+    assert ffi.spec_recommend_draft_len(has_recurrent_state=True, max_draft_len=8, ema_m1_ms=10.0, ema_verify_ms=12.0, ema_emitted_tokens=4.0) == 0
+    assert ffi.spec_recommend_draft_len(ssm_state_bytes=32 * 1024 * 1024, max_draft_len=8, ema_m1_ms=10.0, ema_verify_ms=12.0, ema_emitted_tokens=4.0) == 0
+    assert ffi.spec_recommend_draft_len(max_draft_len=8, ema_m1_ms=10.0, ema_verify_ms=20.0, ema_emitted_tokens=1.5) == 0
+    assert ffi.spec_recommend_draft_len(max_draft_len=8, ema_m1_ms=10.0, ema_verify_ms=12.0, ema_emitted_tokens=4.0) > 0
+
+    spec = NexusSpecEngine(max_draft=8)
+    spec._update_breakeven_gate(draft_len=0, emitted_len=1, accepted_len=0, verify_ms=12.5)
+    assert spec.ema_t_m1 == pytest.approx(12.5, abs=1e-4)
+    spec._update_breakeven_gate(draft_len=4, emitted_len=1, accepted_len=0, verify_ms=30.0)
+    assert spec.ema_t_ver > 0.0
+
+
+# ---------------------------------------------------------------------------
+# 37. v33.0 NOVA: big.LITTLE, Audio ABA/Module, SSE Stop/Cancel & KV Turbo Slab
+# ---------------------------------------------------------------------------
+
+
+def test_37_v33_nova_big_little_audio_api_and_kv_turbo() -> None:
+    import gc
+    import subprocess
+    import sys
+
+    from fastapi.testclient import TestClient
+    from nexus import native_ffi as ffi
+    from nexus.api.server import create_app
+    from nexus.audio import MultiCodebookStepper, StaticEncoderKVCache, StreamingConv1dWrapper
+    from nexus.kv_turbo import NexusKvTurbo
+
+    # 1. get_cpu_topology / set_core_policy + scripts.resource_limiter --core-policy
+    topo = ffi.get_cpu_topology()
+    assert topo["total_cores"] >= 1 and topo["decode_threads"] >= 1
+    orig_pol = ffi.get_core_policy()
+    try:
+        assert ffi.set_core_policy(ffi.NEXUS_CORE_POLICY_BIG_ONLY) == 0
+        assert ffi.get_core_policy() == ffi.NEXUS_CORE_POLICY_BIG_ONLY
+        assert ffi.set_core_policy(-1) < 0
+    finally:
+        ffi.set_core_policy(orig_pol)
+
+    rl_script = REPO_ROOT / "scripts" / "resource_limiter.py"
+    env_sub = dict(os.environ)
+    env_sub["PYTHONPATH"] = str(REPO_ROOT)
+    r_env = subprocess.run(
+        [sys.executable, str(rl_script), "env", "--core-policy", "big_only", "--shell", "json"],
+        capture_output=True,
+        text=True,
+        env=env_sub,
+        check=False,
+    )
+    assert r_env.returncode == 0, r_env.stderr
+    assert json.loads(r_env.stdout)["env"]["NEXUS_CORE_POLICY"] == "big_only"
+
+    # 2. audio.StaticEncoderKVCache ABA weakref safety + StreamingConv1dWrapper + MultiCodebookStepper nn.Module
+    kv_aud = StaticEncoderKVCache()
+    lin_k = nn.Linear(16, 16, bias=False).eval()
+    lin_v = nn.Linear(16, 16, bias=False).eval()
+    calls = {"n": 0}
+
+    def _kp(t: torch.Tensor) -> torch.Tensor:
+        calls["n"] += 1
+        return lin_k(t)
+
+    def _vp(t: torch.Tensor) -> torch.Tensor:
+        return lin_v(t)
+
+    t1 = torch.randn(1, 8, 16)
+    kv_aud.get_or_compute("l0", t1, _kp, _vp)
+    assert calls["n"] == 1
+    del t1
+    gc.collect()
+    t2 = torch.randn(1, 8, 16) * 5.0
+    kv_aud.get_or_compute("l0", t2, _kp, _vp)
+    assert calls["n"] == 2, "StaticEncoderKVCache hit stale entry across GC reallocation (ABA bug)!"
+
+    conv = nn.Conv1d(4, 8, kernel_size=3, stride=1, padding=0).eval()
+    wrap = StreamingConv1dWrapper(conv)
+    x_aud = torch.randn(1, 4, 24)
+    with torch.no_grad():
+        y_ref = wrap.forward_full_causal_ref(x_aud)
+        y_str = wrap.stream_sequence(x_aud, chunk_size=8)
+    assert float(torch.max(torch.abs(y_str - y_ref)).item()) < 1e-4
+
+    stepper = MultiCodebookStepper(num_codebooks=4, hidden_dim=16, vocab_size=32)
+    assert isinstance(stepper, nn.Module), "Expected MultiCodebookStepper to subclass nn.Module"
+    toks_cb = stepper.sample_step(torch.randn(2, 16))
+    assert toks_cb.shape == (2, 4)
+
+    # 3. server.py SSE stop sequence + finish_reason preservation + Cache-Control: no-cache + cancel cleanup
+    closed_flag = {"closed": False}
+
+    class _StopCancelBackend:
+        async def generate_stream(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            max_tokens: int,
+            temperature: float,
+            stop: Any = None,
+        ):
+            try:
+                for piece in ("alpha ", "STOP", " omega"):
+                    await asyncio.sleep(0.001)
+                    yield {"token": piece, "finish_reason": "length" if piece == " omega" else None}
+            finally:
+                closed_flag["closed"] = True
+
+    app = create_app(backend=_StopCancelBackend())
+    client = TestClient(app)
+    r_sse = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "nexus",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": ["STOP"],
+            "stream": True,
+        },
+    )
+    assert r_sse.status_code == 200
+    assert "no-cache" in r_sse.headers.get("cache-control", "").lower()
+    sse_text = "".join(
+        json.loads(line[6:])["choices"][0]["delta"].get("content", "")
+        for line in r_sse.text.splitlines()
+        if line.startswith("data: {")
+    )
+    assert sse_text == "alpha ", f"Unexpected SSE content: {sse_text!r}"
+    assert "STOP" not in sse_text and "omega" not in sse_text
+    assert '"finish_reason": "stop"' in r_sse.text
+    assert closed_flag["closed"] is True
+
+    # 4. NexusKvTurbo contiguous slab fwht_q4 & causal Q>1 verify
+    rng = np.random.default_rng(3337)
+    kv = NexusKvTurbo(num_kv_heads=2, head_dim=64, page_size=16, mode="fwht_q4")
+    k_data = rng.standard_normal((2, 32, 64), dtype=np.float32) * 0.25
+    v_data = rng.standard_normal((2, 32, 64), dtype=np.float32) * 0.25
+    kv.append(k_data[:, :16, :], v_data[:, :16, :])
+    slab_ptr = kv._k_slab.ctypes.data if kv._k_slab is not None else 0
+    kv.append(k_data[:, 16:, :], v_data[:, 16:, :])
+    assert kv._k_slab is not None and kv._k_slab.ctypes.data == slab_ptr, (
+        "Expected O(1) doubling slab append without reallocating pool!"
+    )
+    q_dec = rng.standard_normal((4, 1, 64), dtype=np.float32)
+    o_dec, st_dec = kv.attend(q_dec, eps_mass=0.0, use_cert_prune=False)
+    assert o_dec.shape == (4, 1, 64) and st_dec.get("multihead_path_used") is True
+    assert st_dec.get("orthogonality_trick_used") is True
+
+    q_ver = rng.standard_normal((4, 4, 64), dtype=np.float32)
+    o_ver, st_ver = kv.attend(q_ver, eps_mass=0.0, use_cert_prune=False, query_pos=np.array([28, 29, 30, 31]))
+    assert o_ver.shape == (4, 4, 64) and st_ver.get("causal_masked") is True
+    assert st_ver.get("multihead_path_used") is True
+    assert np.all(np.isfinite(o_ver))

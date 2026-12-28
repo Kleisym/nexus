@@ -282,6 +282,17 @@ class LbaKvVault:
         self._native_slab_via_ffi: bool = False
         self._closed = False
 
+        # Async write-behind daemon queue state (zero fsync on inference path)
+        self._async_lock = threading.Lock()
+        self._async_cond = threading.Condition(self._async_lock)
+        self._async_queue: OrderedDict[int, tuple[PageRecord, bytes, bytes]] = OrderedDict()
+        self._async_pending: dict[int, tuple[PageRecord, bytes]] = {}
+        self._async_thread: Optional[threading.Thread] = None
+        self._async_stop: bool = False
+        self._async_error: Optional[BaseException] = None
+        self._async_enqueued: int = 0
+        self._async_flushed: int = 0
+
         self._records: OrderedDict[int, PageRecord] = OrderedDict()
         # BLAKE2b-128 block dedup state
         self._hash_to_phys: dict[bytes, tuple[int, int]] = {}
@@ -1250,22 +1261,265 @@ class LbaKvVault:
             self._wal_fp.flush()
         return evicted
 
+    @property
+    def pending_async_writes(self) -> int:
+        with self._async_lock:
+            return len(self._async_queue) + len(self._async_pending)
+
+    def _ensure_async_worker_locked(self) -> None:
+        if self._async_thread is not None and self._async_thread.is_alive():
+            return
+        self._async_stop = False
+        t = threading.Thread(
+            target=self._async_writer_loop,
+            name="dkv-async-writer",
+            daemon=True,
+        )
+        self._async_thread = t
+        t.start()
+
+    def _async_writer_loop(self) -> None:
+        while True:
+            batch: list[tuple[int, PageRecord, bytes, bytes]] = []
+            with self._async_cond:
+                while not self._async_queue and not self._async_stop:
+                    self._async_cond.wait()
+                if not self._async_queue and self._async_stop:
+                    break
+                while self._async_queue and len(batch) < 64:
+                    pid, (rec, raw, c_hash) = self._async_queue.popitem(last=False)
+                    batch.append((pid, rec, raw, c_hash))
+            try:
+                self._commit_async_batch(batch)
+            except BaseException as exc:
+                with self._async_cond:
+                    if self._async_error is None:
+                        self._async_error = exc
+                    for pid, _rec, _raw, _ch in batch:
+                        self._async_pending.pop(pid, None)
+                    self._async_cond.notify_all()
+                continue
+            with self._async_cond:
+                self._async_flushed += len(batch)
+                for pid, _rec, _raw, _ch in batch:
+                    self._async_pending.pop(pid, None)
+                self._async_cond.notify_all()
+
+    def _commit_async_batch(self, batch: list[tuple[int, PageRecord, bytes, bytes]]) -> None:
+        if not batch or self._closed or self.read_only:
+            return
+        evicted_ids: list[int] = []
+        slab_buf = bytearray()
+        wal_buf = bytearray()
+        hdr_len = FRAME_HDR.size
+        with self._write_lock:
+            assert self._write_fp is not None and self._wal_fp is not None
+            batch_hash_to_phys: dict[bytes, tuple[int, int]] = {}
+            committed: list[tuple[PageRecord, bytes, int, bool]] = []
+            cur_off = self._write_offset
+            new_pid_set: set[int] = set()
+
+            with self._meta_lock:
+                for pid, rec_in, raw, c_hash in batch:
+                    # Skip entries deleted/superseded before writer reached them
+                    cur_rec = self._records.get(pid)
+                    if cur_rec is None or cur_rec.offset >= 0:
+                        continue
+                    phys_len = len(raw)
+                    new_pid_set.add(pid)
+                    dedup_off: Optional[int] = None
+                    dedup_entry = self._hash_to_phys.get(c_hash)
+                    if (
+                        dedup_entry is not None
+                        and dedup_entry[1] == phys_len
+                        and self._phys_refcount.get(dedup_entry[0], 0) > 0
+                    ):
+                        dedup_off = dedup_entry[0]
+                    else:
+                        b_entry = batch_hash_to_phys.get(c_hash)
+                        if b_entry is not None and b_entry[1] == phys_len:
+                            dedup_off = b_entry[0]
+
+                    if dedup_off is not None:
+                        offset = dedup_off
+                        written_slab = 0
+                        is_dedup = True
+                    else:
+                        prefix = FRAME_HDR_PREFIX.pack(
+                            FRAME_MAGIC,
+                            rec_in.mode_id & 0xFF,
+                            rec_in.codec_id & 0xFF,
+                            rec_in.num_tokens & 0xFFFF,
+                            rec_in.num_kv_heads & 0xFFFFFFFF,
+                            rec_in.head_dim & 0xFFFFFFFF,
+                            rec_in.logical_bytes & 0xFFFFFFFF,
+                            phys_len & 0xFFFFFFFF,
+                            pid & 0xFFFFFFFFFFFFFFFF,
+                        )
+                        h_crc = _compute_header_crc(prefix, rec_in.payload_crc32)
+                        offset = cur_off
+                        slab_buf.extend(prefix)
+                        slab_buf.extend(struct.pack("<II", h_crc, rec_in.payload_crc32))
+                        slab_buf.extend(raw)
+                        written_slab = hdr_len + phys_len
+                        cur_off += written_slab
+                        batch_hash_to_phys[c_hash] = (offset, phys_len)
+                        is_dedup = False
+
+                    rec = rec_in.copy()
+                    rec.offset = offset
+                    rec.pin_count = cur_rec.pin_count
+                    wal_buf.extend(rec.pack_wal_record())
+                    committed.append((rec, c_hash, written_slab, is_dedup))
+
+            if slab_buf:
+                self._write_fp.write(slab_buf)
+                self._write_fp.flush()
+                self._write_offset = cur_off
+                self._flushed_offset = cur_off
+            if wal_buf:
+                self._wal_fp.write(wal_buf)
+                self._wal_fp.flush()
+
+            with self._meta_lock:
+                for rec, c_hash, written_slab, is_dedup in committed:
+                    cur_rec = self._records.get(rec.page_id)
+                    if cur_rec is None:
+                        continue
+                    self._records[rec.page_id] = rec
+                    self._inc_phys_ref_locked(rec, content_h=c_hash)
+                    self.writes_total += 1
+                    self.bytes_written += written_slab
+                    if is_dedup:
+                        self.dedup_hits += 1
+                        self.dedup_bytes_saved += hdr_len + rec.physical_bytes
+                    self._uncheckpointed += 1
+
+                if self._live_bytes > self.l3_quota_bytes:
+                    for pid in list(self._records.keys()):
+                        if self._live_bytes <= self.l3_quota_bytes:
+                            break
+                        if pid in new_pid_set:
+                            continue
+                        rec = self._records[pid]
+                        if rec.pin_count > 0 or rec.offset < 0:
+                            continue
+                        self._records.pop(pid)
+                        self._dec_phys_ref_locked(rec)
+                        self.evictions += 1
+                        evicted_ids.append(pid)
+                        if self._wal_fp is not None and not self._wal_fp.closed:
+                            self._wal_fp.write(rec.pack_wal_record(env_flags=_ENV_FLAG_TOMBSTONE))
+                            self._uncheckpointed += 1
+                    if evicted_ids and self._wal_fp is not None and not self._wal_fp.closed:
+                        self._wal_fp.flush()
+
+                if self._uncheckpointed >= self.checkpoint_interval:
+                    self._checkpoint_locked()
+
+        self._notify_evict(evicted_ids)
+
+    def append_page_async(
+        self,
+        *,
+        mode_id: int,
+        codec_id: int,
+        num_tokens: int,
+        num_kv_heads: int,
+        head_dim: int,
+        logical_bytes: int,
+        payload: bytes,
+        payload_crc32: Optional[int] = None,
+        layer_idx: int = 0,
+        pinned: bool = False,
+        page_id: Optional[int] = None,
+    ) -> int:
+        """Enqueue framed KV page write to daemon writer thread; returns page_id immediately."""
+        if self.read_only:
+            raise PermissionError("LbaKvVault is opened read-only")
+        if self._closed:
+            raise RuntimeError("LbaKvVault is closed")
+
+        raw = bytes(payload)
+        phys_len = len(raw)
+        p_crc = (
+            crc32_ieee_fast(raw)
+            if payload_crc32 is None
+            else (int(payload_crc32) & 0xFFFFFFFF)
+        )
+        c_hash = _content_hash(mode_id, codec_id, num_kv_heads, num_tokens, head_dim, raw)
+
+        with self._meta_lock:
+            if page_id is None:
+                pid = self._next_page_id
+                self._next_page_id += 1
+            else:
+                pid = int(page_id)
+                self._next_page_id = max(self._next_page_id, pid + 1)
+
+            rec = PageRecord(
+                page_id=pid,
+                offset=-1,  # Sentinel: in-flight in _async_pending until daemon writes slab
+                layer_idx=int(layer_idx),
+                mode_id=int(mode_id),
+                codec_id=int(codec_id),
+                num_tokens=int(num_tokens),
+                num_kv_heads=int(num_kv_heads),
+                head_dim=int(head_dim),
+                logical_bytes=int(logical_bytes),
+                physical_bytes=phys_len,
+                payload_crc32=p_crc,
+                pin_count=1 if pinned else 0,
+                last_access_ns=time.monotonic_ns(),
+            )
+            old = self._records.pop(pid, None)
+            if old is not None and old.offset >= 0:
+                self._dec_phys_ref_locked(old)
+            self._records[pid] = rec
+
+        with self._async_cond:
+            self._async_pending[pid] = (rec.copy(), raw)
+            self._async_queue[pid] = (rec.copy(), raw, c_hash)
+            self._async_enqueued += 1
+            self._ensure_async_worker_locked()
+            self._async_cond.notify()
+        return pid
+
+    def flush_background(self, timeout_s: float = 5.0) -> bool:
+        """Wait until all enqueued async page writes are drained to the slab & WAL."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        with self._async_cond:
+            while self._async_queue or self._async_pending:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                self._async_cond.wait(timeout=rem)
+            err = self._async_error
+            self._async_error = None
+        if err is not None:
+            raise RuntimeError(f"Async vault writer failed: {err}") from err
+        return True
+
     def delete_page(self, page_id: int) -> bool:
         """Mark a page deleted in the index & WAL (does not modify pinned pages)."""
         if self.read_only:
             raise PermissionError("LbaKvVault is opened read-only")
         pid = int(page_id)
         deleted = False
+        with self._async_cond:
+            self._async_queue.pop(pid, None)
+            self._async_pending.pop(pid, None)
         with self._write_lock:
             with self._meta_lock:
                 rec = self._records.get(pid)
                 if rec is None or rec.pin_count > 0:
                     return False
                 self._records.pop(pid)
-                self._dec_phys_ref_locked(rec)
+                if rec.offset >= 0:
+                    self._dec_phys_ref_locked(rec)
                 self.evictions += 1
                 deleted = True
-                if self._wal_fp is not None and not self._wal_fp.closed:
+                if rec.offset >= 0 and self._wal_fp is not None and not self._wal_fp.closed:
                     self._wal_fp.write(rec.pack_wal_record(env_flags=_ENV_FLAG_TOMBSTONE))
                     self._wal_fp.flush()
                     self._uncheckpointed += 1
@@ -1283,7 +1537,7 @@ class LbaKvVault:
                 if rec is None:
                     return
                 rec.pin_count += 1
-                if not self.read_only and self._wal_fp is not None and not self._wal_fp.closed:
+                if rec.offset >= 0 and not self.read_only and self._wal_fp is not None and not self._wal_fp.closed:
                     self._wal_fp.write(rec.pack_wal_record(env_flags=_ENV_FLAG_PIN))
                     self._wal_fp.flush()
                     self._uncheckpointed += 1
@@ -1299,7 +1553,7 @@ class LbaKvVault:
                 if rec is None or rec.pin_count <= 0:
                     return
                 rec.pin_count -= 1
-                if not self.read_only and self._wal_fp is not None and not self._wal_fp.closed:
+                if rec.offset >= 0 and not self.read_only and self._wal_fp is not None and not self._wal_fp.closed:
                     self._wal_fp.write(rec.pack_wal_record(env_flags=_ENV_FLAG_UNPIN))
                     self._wal_fp.flush()
                     self._uncheckpointed += 1
@@ -1422,8 +1676,28 @@ class LbaKvVault:
         )
 
     def read_page(self, page_id: int) -> RawPageFrame:
-        """Read and verify header + payload CRC32 for ``page_id`` from ``context.nxkv``."""
+        """Read and verify header + payload CRC32 for ``page_id`` (checks async queue first)."""
         pid = int(page_id)
+        with self._async_lock:
+            pend = self._async_pending.get(pid)
+        if pend is not None:
+            rec_p, raw_p = pend
+            with self._meta_lock:
+                self.crc32_checks += 1
+                self.reads_total += 1
+            return RawPageFrame(
+                page_id=pid,
+                mode_id=rec_p.mode_id,
+                codec_id=rec_p.codec_id,
+                num_tokens=rec_p.num_tokens,
+                num_kv_heads=rec_p.num_kv_heads,
+                head_dim=rec_p.head_dim,
+                logical_bytes=rec_p.logical_bytes,
+                physical_bytes=rec_p.physical_bytes,
+                payload_crc32=rec_p.payload_crc32,
+                payload=raw_p,
+            )
+
         with self.reader_guard():
             with self._meta_lock:
                 rec = self._records.get(pid)
@@ -1432,6 +1706,32 @@ class LbaKvVault:
                 rec_snap = rec.copy()
                 self._records.move_to_end(pid)
                 rec.last_access_ns = time.monotonic_ns()
+
+            if rec_snap.offset < 0:
+                with self._async_lock:
+                    pend = self._async_pending.get(pid)
+                if pend is not None:
+                    rec_p, raw_p = pend
+                    with self._meta_lock:
+                        self.crc32_checks += 1
+                        self.reads_total += 1
+                    return RawPageFrame(
+                        page_id=pid,
+                        mode_id=rec_p.mode_id,
+                        codec_id=rec_p.codec_id,
+                        num_tokens=rec_p.num_tokens,
+                        num_kv_heads=rec_p.num_kv_heads,
+                        head_dim=rec_p.head_dim,
+                        logical_bytes=rec_p.logical_bytes,
+                        physical_bytes=rec_p.physical_bytes,
+                        payload_crc32=rec_p.payload_crc32,
+                        payload=raw_p,
+                    )
+                with self._meta_lock:
+                    rec = self._records.get(pid)
+                    if rec is None or rec.offset < 0:
+                        raise KeyError(f"Page {pid} not materialized in LbaKvVault")
+                    rec_snap = rec.copy()
 
             total_len = FRAME_HDR.size + rec_snap.physical_bytes
             raw = self._pread_exact(rec_snap.offset, total_len)
@@ -1443,71 +1743,126 @@ class LbaKvVault:
         return frame
 
     def read_pages_batch(self, page_ids: Sequence[int]) -> list[RawPageFrame]:
-        """Coalesced batch read (1 lock acquisition, contiguous seek+read runs) with full CRC32 check."""
+        """Coalesced batch read (async-queue aware, 1 lock acquisition, full CRC32 check)."""
         req_pids = [int(p) for p in page_ids]
         if not req_pids:
             return []
 
-        with self.reader_guard():
-            now_ns = time.monotonic_ns()
-            with self._meta_lock:
-                snaps: dict[int, PageRecord] = {}
-                for pid in req_pids:
-                    rec = self._records.get(pid)
-                    if rec is None:
-                        raise KeyError(f"Page {pid} not found in LbaKvVault")
-                    if pid not in snaps:
-                        snaps[pid] = rec.copy()
-                    self._records.move_to_end(pid)
-                    rec.last_access_ns = now_ns
-
-            # Group unique physical offsets & coalesce contiguous spans
-            off_to_size: dict[int, int] = {}
-            for rec in snaps.values():
-                fb = FRAME_HDR.size + rec.physical_bytes
-                prev = off_to_size.get(rec.offset, 0)
-                if fb > prev:
-                    off_to_size[rec.offset] = fb
-
-            sorted_spans = sorted(off_to_size.items(), key=lambda x: x[0])
-            runs: list[tuple[int, int]] = []
-            cur_off, cur_end = sorted_spans[0][0], sorted_spans[0][0] + sorted_spans[0][1]
-            for off, sz in sorted_spans[1:]:
-                span_end = off + sz
-                if off == cur_end and (span_end - cur_off) <= _MAX_COALESCE_BYTES:
-                    cur_end = span_end
-                else:
-                    runs.append((cur_off, cur_end - cur_off))
-                    cur_off, cur_end = off, span_end
-            runs.append((cur_off, cur_end - cur_off))
-
-            raw_by_off: dict[int, memoryview] = {}
-            total_bytes_io = 0
-            for run_off, run_len in runs:
-                buf = self._pread_exact(run_off, run_len)
-                total_bytes_io += len(buf)
-                mv = memoryview(buf)
-                # Map every requested offset that falls inside [run_off, run_off + run_len)
-                for off, sz in off_to_size.items():
-                    if run_off <= off and off + sz <= run_off + run_len:
-                        rel = off - run_off
-                        raw_by_off[off] = mv[rel : rel + sz]
-
-        # Verify frames (deduped offsets verified once per unique page_id)
         verified_by_pid: dict[int, RawPageFrame] = {}
-        for pid, rec in snaps.items():
-            sub_mv = raw_by_off.get(rec.offset)
-            if sub_mv is None:
+        with self._async_lock:
+            for pid in req_pids:
+                if pid in verified_by_pid:
+                    continue
+                pend = self._async_pending.get(pid)
+                if pend is not None:
+                    rec_p, raw_p = pend
+                    verified_by_pid[pid] = RawPageFrame(
+                        page_id=pid,
+                        mode_id=rec_p.mode_id,
+                        codec_id=rec_p.codec_id,
+                        num_tokens=rec_p.num_tokens,
+                        num_kv_heads=rec_p.num_kv_heads,
+                        head_dim=rec_p.head_dim,
+                        logical_bytes=rec_p.logical_bytes,
+                        physical_bytes=rec_p.physical_bytes,
+                        payload_crc32=rec_p.payload_crc32,
+                        payload=raw_p,
+                    )
+
+        disk_pids = [pid for pid in req_pids if pid not in verified_by_pid]
+        total_bytes_io = 0
+        if disk_pids:
+            with self.reader_guard():
+                now_ns = time.monotonic_ns()
+                snaps: dict[int, PageRecord] = {}
                 with self._meta_lock:
-                    self.crc32_failures += 1
-                raise KVCacheCorruptionError(
-                    f"Truncated coalesced slab read for page_id={pid} at offset={rec.offset}"
-                )
-            verified_by_pid[pid] = self._unpack_and_verify_frame(pid, rec, sub_mv)
+                    for pid in disk_pids:
+                        rec = self._records.get(pid)
+                        if rec is None:
+                            raise KeyError(f"Page {pid} not found in LbaKvVault")
+                        if rec.offset < 0:
+                            continue
+                        if pid not in snaps:
+                            snaps[pid] = rec.copy()
+                        self._records.move_to_end(pid)
+                        rec.last_access_ns = now_ns
+
+                # Re-check async map for any page that raced between locks
+                if len(snaps) < len(set(disk_pids)):
+                    with self._async_lock:
+                        for pid in disk_pids:
+                            if pid in snaps or pid in verified_by_pid:
+                                continue
+                            pend = self._async_pending.get(pid)
+                            if pend is not None:
+                                rec_p, raw_p = pend
+                                verified_by_pid[pid] = RawPageFrame(
+                                    page_id=pid,
+                                    mode_id=rec_p.mode_id,
+                                    codec_id=rec_p.codec_id,
+                                    num_tokens=rec_p.num_tokens,
+                                    num_kv_heads=rec_p.num_kv_heads,
+                                    head_dim=rec_p.head_dim,
+                                    logical_bytes=rec_p.logical_bytes,
+                                    physical_bytes=rec_p.physical_bytes,
+                                    payload_crc32=rec_p.payload_crc32,
+                                    payload=raw_p,
+                                )
+                    still_missing = [pid for pid in disk_pids if pid not in snaps and pid not in verified_by_pid]
+                    if still_missing:
+                        with self._meta_lock:
+                            for pid in still_missing:
+                                rec = self._records.get(pid)
+                                if rec is None or rec.offset < 0:
+                                    raise KeyError(f"Page {pid} not found in LbaKvVault")
+                                snaps[pid] = rec.copy()
+
+                if snaps:
+                    off_to_size: dict[int, int] = {}
+                    for rec in snaps.values():
+                        fb = FRAME_HDR.size + rec.physical_bytes
+                        prev = off_to_size.get(rec.offset, 0)
+                        if fb > prev:
+                            off_to_size[rec.offset] = fb
+
+                    sorted_spans = sorted(off_to_size.items(), key=lambda x: x[0])
+                    runs: list[tuple[int, int]] = []
+                    cur_off, cur_end = sorted_spans[0][0], sorted_spans[0][0] + sorted_spans[0][1]
+                    for off, sz in sorted_spans[1:]:
+                        span_end = off + sz
+                        if off == cur_end and (span_end - cur_off) <= _MAX_COALESCE_BYTES:
+                            cur_end = span_end
+                        else:
+                            runs.append((cur_off, cur_end - cur_off))
+                            cur_off, cur_end = off, span_end
+                    runs.append((cur_off, cur_end - cur_off))
+
+                    raw_by_off: dict[int, memoryview] = {}
+                    for run_off, run_len in runs:
+                        buf = self._pread_exact(run_off, run_len)
+                        total_bytes_io += len(buf)
+                        mv = memoryview(buf)
+                        for off, sz in off_to_size.items():
+                            if run_off <= off and off + sz <= run_off + run_len:
+                                rel = off - run_off
+                                raw_by_off[off] = mv[rel : rel + sz]
+
+                    for pid, rec in snaps.items():
+                        sub_mv = raw_by_off.get(rec.offset)
+                        if sub_mv is None:
+                            with self._meta_lock:
+                                self.crc32_failures += 1
+                            raise KVCacheCorruptionError(
+                                f"Truncated coalesced slab read for page_id={pid} at offset={rec.offset}"
+                            )
+                        verified_by_pid[pid] = self._unpack_and_verify_frame(pid, rec, sub_mv)
 
         with self._meta_lock:
             self.reads_total += len(req_pids)
             self.bytes_read += total_bytes_io
+            mem_hits = len(req_pids) - len(disk_pids)
+            if mem_hits > 0:
+                self.crc32_checks += mem_hits
 
         return [verified_by_pid[pid] for pid in req_pids]
 
@@ -1557,6 +1912,7 @@ class LbaKvVault:
         t0 = time.perf_counter()
         do_fsync = self.sync_on_checkpoint if fsync is None else bool(fsync)
         min_ratio = max(0.0, float(min_dead_ratio))
+        self.flush_background()
 
         with self._write_lock:
             # Acquire exclusive reader-writer compaction barrier
@@ -1652,7 +2008,6 @@ class LbaKvVault:
                             frame_len = FRAME_HDR.size + rec.physical_bytes
                             rel = rec.offset - run_start
                             frame_mv = run_mv[rel : rel + frame_len]
-                            prefix = bytes(frame_mv[: FRAME_HDR_PREFIX.size])
                             (
                                 magic,
                                 mode_id,
@@ -1670,7 +2025,9 @@ class LbaKvVault:
                                 raise KVCacheCorruptionError(
                                     f"Compact bad magic {magic!r} for page_id={rec.page_id}"
                                 )
-                            if _compute_header_crc(prefix, payload_crc32) != (hdr_crc32 & 0xFFFFFFFF):
+                            hchk = zlib.crc32(frame_mv[: FRAME_HDR_PREFIX.size])
+                            hchk = zlib.crc32(frame_mv[36:40], hchk) & 0xFFFFFFFF
+                            if hchk != (hdr_crc32 & 0xFFFFFFFF):
                                 raise KVCacheCorruptionError(
                                     f"Compact header CRC32 mismatch for page_id={rec.page_id}"
                                 )
@@ -1724,7 +2081,7 @@ class LbaKvVault:
                     if do_fsync:
                         os.fsync(w_dst.fileno())
 
-                # Phase 2: write & fsync commit marker, atomically replace both files
+                # Phase 2: write commit marker (fsync only when do_fsync), atomically replace both files
                 with open(self.compact_commit_path, "wb") as cfp:
                     cfp.write(
                         COMPACT_COMMIT_STRUCT.pack(
@@ -1732,7 +2089,8 @@ class LbaKvVault:
                         )
                     )
                     cfp.flush()
-                    os.fsync(cfp.fileno())
+                    if do_fsync:
+                        os.fsync(cfp.fileno())
                 commit_written = True
 
                 os.replace(slab_tmp, self.slab_path)
@@ -1862,9 +2220,10 @@ class LbaKvVault:
             self.checkpoints += 1
 
     def flush(self) -> None:
-        """Flush slab writes and atomically checkpoint ``index.nxki``."""
+        """Drain background writes, flush slab writes, and atomically checkpoint ``index.nxki``."""
         if self.read_only or self._closed:
             return
+        self.flush_background()
         with self._write_lock:
             with self._meta_lock:
                 self._checkpoint_locked()
@@ -1931,6 +2290,15 @@ class LbaKvVault:
         if self._closed:
             return
         try:
+            if not self.read_only:
+                self.flush_background(timeout_s=30.0)
+            with self._async_cond:
+                self._async_stop = True
+                self._async_cond.notify_all()
+                worker = self._async_thread
+                self._async_thread = None
+            if worker is not None:
+                worker.join(timeout=30.0)
             if not self.read_only:
                 self.flush()
         finally:
