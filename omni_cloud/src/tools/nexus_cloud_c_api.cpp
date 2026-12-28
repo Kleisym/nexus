@@ -533,21 +533,39 @@ void run_cpu_quant_gemm_strided(OmniCpuPool& pool,
         // Bind caller TLS address outside parallel_for: MSVC /O2 /Ob3 can re-resolve thread_local in worker lambdas.
         nexus::kernels::ActQ8* const x_q8_ptr = &tl_x_q8;
         constexpr uint32_t kMB = nexus::kernels::ActQ8::kMB;
-        const uint32_t n_chunks = (M + kMB - 1u) / kMB;
-        const uint32_t q_nt = (M >= kMB && static_cast<uint64_t>(M) * K >= 16384ull)
-            ? std::min<uint32_t>(cap_t, n_chunks)
-            : 1u;
-        if (q_nt > 1u) {
-            pool.parallel_for(q_nt, [x_f32, M, K, n_chunks, x_q8_ptr](uint32_t tid, uint32_t nthr) {
-                const uint32_t c0 = (n_chunks * tid) / nthr;
-                const uint32_t c1 = (n_chunks * (tid + 1u)) / nthr;
-                if (c0 < c1) {
-                    nexus::kernels::nexus_quantize_x_q8_0_rows_avx2(
-                        x_f32, M, K, c0 * kMB, c1 * kMB, *x_q8_ptr);
-                }
-            });
+        const uint32_t nb = K / 32u;
+        if (M <= kMB && static_cast<uint64_t>(M) * K >= 16384ull && nb >= 8u && cap_t > 1u) {
+            const uint32_t b_tiles = (nb + 7u) >> 3u;
+            const uint32_t q_nt = std::min<uint32_t>(cap_t, b_tiles);
+            if (q_nt > 1u) {
+                pool.parallel_for(q_nt, [x_f32, M, K, nb, b_tiles, x_q8_ptr](uint32_t tid, uint32_t nthr) {
+                    const uint32_t b0 = std::min<uint32_t>(nb, ((b_tiles * tid) / nthr) << 3u);
+                    const uint32_t b1 = std::min<uint32_t>(nb, ((b_tiles * (tid + 1u)) / nthr) << 3u);
+                    if (b0 < b1) {
+                        nexus::kernels::nexus_quantize_x_q8_0_kblocks_avx2(
+                            x_f32, M, K, b0, b1, *x_q8_ptr);
+                    }
+                });
+            } else {
+                nexus::kernels::nexus_quantize_x_q8_0_rows_avx2(x_f32, M, K, 0u, M, *x_q8_ptr);
+            }
         } else {
-            nexus::kernels::nexus_quantize_x_q8_0_rows_avx2(x_f32, M, K, 0u, M, *x_q8_ptr);
+            const uint32_t n_chunks = (M + kMB - 1u) / kMB;
+            const uint32_t q_nt = (M > kMB && static_cast<uint64_t>(M) * K >= 16384ull)
+                ? std::min<uint32_t>(cap_t, n_chunks)
+                : 1u;
+            if (q_nt > 1u) {
+                pool.parallel_for(q_nt, [x_f32, M, K, n_chunks, x_q8_ptr](uint32_t tid, uint32_t nthr) {
+                    const uint32_t c0 = (n_chunks * tid) / nthr;
+                    const uint32_t c1 = (n_chunks * (tid + 1u)) / nthr;
+                    if (c0 < c1) {
+                        nexus::kernels::nexus_quantize_x_q8_0_rows_avx2(
+                            x_f32, M, K, c0 * kMB, c1 * kMB, *x_q8_ptr);
+                    }
+                });
+            } else {
+                nexus::kernels::nexus_quantize_x_q8_0_rows_avx2(x_f32, M, K, 0u, M, *x_q8_ptr);
+            }
         }
         const nexus::kernels::ActQ8* const x_q8_ref_ptr = x_q8_ptr;
         pool.parallel_for(nt, [qtype, w_ptr, x_q8_ref_ptr, y_f32, M, K, row_count, tiles8, y_stride_cols, y_col_off](uint32_t tid, uint32_t nthr) {
@@ -635,13 +653,31 @@ struct NexusCloudHandle {
     std::unique_ptr<nexus::cloud::NexusCloudFabric> fabric;
 
     // Tier-1A: Built-in Local Multi-Core AVX-512/AVX2 CPU RAM Pool
+    static constexpr uint32_t kGpuSpinParkThreshold = 16u;
     bool cpu_enabled = false;
     OmniCpuPool cpu_pool;
+    std::atomic<uint32_t> gpu_only_streak{0u};
+    std::atomic<bool> cpu_spin_parked{false};
     uint64_t cpu_ram_budget = 2048ull * 1024ull * 1024ull;
     uint64_t cpu_ram_used = 0ull;
     std::unordered_map<uint64_t, CpuNx12Tensor> cpu_tensors;
     std::unordered_map<uint64_t, CpuQuantTensor> cpu_quant_tensors;
     std::unordered_set<uint64_t> gpu_quant_tids;
+
+    void note_cpu_or_split_active() noexcept {
+        gpu_only_streak.store(0u, std::memory_order_relaxed);
+        if (cpu_enabled && cpu_spin_parked.exchange(false, std::memory_order_relaxed)) {
+            cpu_pool.set_spin_limit(OmniCpuPool::kIdleSpinIters);
+        }
+    }
+
+    void note_pure_gpu_call() noexcept {
+        const uint32_t s = gpu_only_streak.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (cpu_enabled && s >= kGpuSpinParkThreshold &&
+            !cpu_spin_parked.exchange(true, std::memory_order_relaxed)) {
+            cpu_pool.set_spin_limit(0u);
+        }
+    }
 
     // Tier-2: Aligned Unbuffered Overlapped SSD Vault Streaming + Predictive OMNI-PREFETCH
     bool disk_enabled = false;
@@ -925,6 +961,186 @@ struct NexusCloudHandle {
         }
     }
 };
+
+template <typename RunCpuFn, typename RunGpuFn, typename RunSplitFn>
+int32_t run_pareto_route(NexusCloudHandle* h,
+                         ParetoRoute& rt,
+                         uint32_t M,
+                         uint32_t rows,
+                         uint32_t cols,
+                         RunCpuFn&& run_cpu_full,
+                         RunGpuFn&& run_gpu_full,
+                         RunSplitFn&& run_split) {
+    if (rt.last_N != rows || rt.last_K != cols || rt.last_flags != 0) {
+        rt = ParetoRoute{};
+        rt.last_N = rows;
+        rt.last_K = cols;
+        rt.last_flags = 0;
+    }
+    auto exec_cpu = [&]() -> int32_t {
+        h->note_cpu_or_split_active();
+        return run_cpu_full();
+    };
+    auto exec_gpu = [&]() -> int32_t {
+        h->note_pure_gpu_call();
+        return run_gpu_full();
+    };
+    auto exec_split = [&](uint32_t rg) -> int32_t {
+        h->note_cpu_or_split_active();
+        return run_split(rg);
+    };
+
+    // Worst-case probe = 6 calls (strictly inside split_warmup = 8):
+    //   0: warm CPU (1), 1: timed CPU (2), 2: warm GPU (3),
+    //   3: timed GPU (4, +1 retry (5) only if |t_gpu - t_cpu| / min < 0.25),
+    //   5: timed split (6, skipped if t_split_lb >= 0.90 * best_single), 6: locked.
+    if (rt.state == 0u) {
+        const int32_t rc = exec_cpu();
+        if (!rc) return 0;
+        rt.sample_idx = 0u;
+        rt.state = 1u;
+        return rc;
+    }
+    if (rt.state == 1u) {
+        const double t0 = qpc_now_ms();
+        const int32_t rc = exec_cpu();
+        if (!rc) return 0;
+        rt.t_cpu = qpc_now_ms() - t0;
+        rt.sample_idx = 0u;
+        if (rt.t_cpu < 0.22) {
+            rt.mode = 0u;
+            rt.state = 6u;
+        } else {
+            rt.state = 2u;
+        }
+        return rc;
+    }
+    if (rt.state == 2u) {
+        const int32_t rc = exec_gpu();
+        if (!rc) return 0;
+        rt.sample_idx = 0u;
+        rt.state = 3u;
+        return rc;
+    }
+    if (rt.state == 3u) {
+        const double t0 = qpc_now_ms();
+        const int32_t rc = exec_gpu();
+        if (!rc) return 0;
+        const double dt = qpc_now_ms() - t0;
+        if (rt.sample_idx == 0u) {
+            rt.t_gpu = dt;
+            const double mn = std::max(1e-6, std::min(rt.t_cpu, rt.t_gpu));
+            if (rt.gpu_retries == 0u && (std::fabs(rt.t_gpu - rt.t_cpu) / mn) < 0.25) {
+                rt.gpu_retries = 1u;
+                rt.sample_idx = 1u;
+                return rc;
+            }
+        } else {
+            rt.t_gpu = std::min(rt.t_gpu, dt);
+        }
+        rt.sample_idx = 0u;
+        const double c_ovh = 0.08 + 0.00015 * static_cast<double>(M) * (static_cast<double>(rows) * 4.0 / 1024.0);
+        const double best_single = std::min(rt.t_cpu, rt.t_gpu);
+        const double t_split_lb =
+            (rt.t_cpu * rt.t_gpu) / std::max(1e-6, rt.t_cpu + rt.t_gpu) + c_ovh;
+        if (rt.t_gpu < 0.65 * rt.t_cpu) {
+            rt.mode = 1u;
+            rt.state = 6u;
+        } else if (rt.t_cpu < 0.65 * rt.t_gpu) {
+            rt.mode = 0u;
+            rt.state = 6u;
+        } else if (best_single <= 0.30 || rows < 16u || t_split_lb >= 0.90 * best_single) {
+            rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
+            rt.state = 6u;
+        } else {
+            const double denom = std::max(1e-6, rt.t_cpu + rt.t_gpu - c_ovh);
+            const double f_star = std::max(0.15, std::min(0.85, (rt.t_cpu - c_ovh) / denom));
+            uint32_t rg = static_cast<uint32_t>(static_cast<double>(rows) * f_star) & ~7u;
+            if (rg < 8u) rg = 8u;
+            if (rg > rows - 8u) rg = (rows - 8u) & ~7u;
+            rt.r_gpu = rg;
+            rt.state = 5u;
+        }
+        return rc;
+    }
+    if (rt.state == 4u || rt.state == 5u) {
+        const double t0 = qpc_now_ms();
+        const int32_t rc = exec_split(rt.r_gpu);
+        if (!rc) return 0;
+        rt.t_split = qpc_now_ms() - t0;
+        rt.sample_idx = 0u;
+        const double best_single = std::min(rt.t_cpu, rt.t_gpu);
+        rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
+        if (rt.t_split * 1.08 < best_single) rt.mode = 2u;
+        rt.state = 6u;
+        return rc;
+    }
+    if (rt.locked_calls < 64u && rt.reprobes < 2u) {
+        if (rt.mode == 0u && rt.locked_calls == 32u && rt.reprobes == 0u &&
+            static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) >= 4194304ull) {
+            const double t0 = qpc_now_ms();
+            const int32_t rc = exec_gpu();
+            if (!rc) return 0;
+            const double dt_g = qpc_now_ms() - t0;
+            rt.locked_calls++;
+            if (dt_g < 0.85 * rt.t_cpu) {
+                rt.mode = 1u;
+                rt.t_gpu = dt_g;
+                rt.reprobes = 1u;
+                rt.slow_streak = 0u;
+            }
+            return rc;
+        }
+        if (rt.mode != 0u && rt.locked_calls == 32u && rt.reprobes == 0u &&
+            rt.t_gpu > 0.0 && rt.t_cpu > 0.0 && rt.t_cpu < 1.5 * rt.t_gpu) {
+            const double t0 = qpc_now_ms();
+            const int32_t rc = exec_cpu();
+            if (!rc) return 0;
+            const double dt_c = qpc_now_ms() - t0;
+            rt.locked_calls++;
+            const double cur_ref = (rt.mode == 2u && rt.t_split > 0.0)
+                ? std::min(rt.t_gpu, rt.t_split)
+                : rt.t_gpu;
+            if (dt_c < 0.85 * cur_ref) {
+                rt.mode = 0u;
+                rt.t_cpu = dt_c;
+                rt.reprobes = 1u;
+                rt.slow_streak = 0u;
+            }
+            return rc;
+        }
+        const double t0 = qpc_now_ms();
+        const int32_t rc = (rt.mode == 0u) ? exec_cpu()
+                         : (rt.mode == 1u) ? exec_gpu()
+                                           : exec_split(rt.r_gpu);
+        if (!rc) return 0;
+        const double dt = qpc_now_ms() - t0;
+        rt.locked_calls++;
+        if (rt.mode == 2u && dt > 1.03 * std::min(rt.t_cpu, rt.t_gpu)) {
+            if (++rt.slow_streak >= 2u) {
+                rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
+                rt.slow_streak = 0u;
+                rt.reprobes++;
+            }
+        } else if ((rt.mode == 0u && rt.t_gpu > 0.0 && dt > 1.25 * rt.t_gpu) ||
+                   (rt.mode == 1u && rt.t_cpu > 0.0 && dt > 1.25 * rt.t_cpu)) {
+            if (++rt.slow_streak >= 2u) {
+                rt.state = 0u;
+                rt.sample_idx = 0u;
+                rt.slow_streak = 0u;
+                rt.gpu_retries = 0u;
+                rt.locked_calls = 0u;
+                rt.reprobes++;
+            }
+        } else {
+            rt.slow_streak = 0u;
+        }
+        return rc;
+    }
+    if (rt.mode == 0u) return exec_cpu();
+    if (rt.mode == 1u) return exec_gpu();
+    return exec_split(rt.r_gpu);
+}
 
 std::vector<std::string> split_csv(const char* csv) {
     std::vector<std::string> out;
@@ -1537,13 +1753,26 @@ NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_omni_bf16(void* handle,
         if (nexus::klt3::nexus_x12_encode_bf16_compact(src_bf16, rows, cols, blob)) {
             if (h->cpu_ram_used + blob.size() <= h->cpu_ram_budget) {
                 erase_existing_tensor(h, tensor_id);
-                const size_t bsz = blob.size();
                 CpuNx12Tensor ct{};
                 ct.rows = rows;
                 ct.cols = cols;
-                ct.blob = std::move(blob);
                 (void)nexus::cloud::NexusOpenClGpu::decompose_nx12_blob(
-                    ct.blob.data(), ct.blob.size(), ct.predec);
+                    blob.data(), blob.size(), ct.predec);
+                if (has_gpu && ct.predec.ready && !ct.predec.has_escapes) {
+                    const auto* hdr = reinterpret_cast<const nexus::klt3::NexusX12MatHeader*>(blob.data());
+                    const size_t pa_b = static_cast<size_t>(hdr->rows) * hdr->cols;
+                    const size_t pb_b = static_cast<size_t>(hdr->rows) * (hdr->cols / 2u);
+                    ct.predec.plane_a.assign(blob.data() + hdr->plane_a_off, blob.data() + hdr->plane_a_off + pa_b);
+                    ct.predec.plane_b.assign(blob.data() + hdr->plane_b_off, blob.data() + hdr->plane_b_off + pb_b);
+                }
+                if (!nexus::kernels::cpu_supports_avx512_bf16() && nexus::kernels::cpu_supports_avx2_fma()) {
+                    std::vector<uint8_t> v3_blob;
+                    if (nexus::klt3::nexus_x12_v3_encode_from_nx12(blob.data(), blob.size(), v3_blob)) {
+                        blob = std::move(v3_blob);
+                    }
+                }
+                const size_t bsz = blob.size();
+                ct.blob = std::move(blob);
                 h->cpu_tensors[tensor_id] = std::move(ct);
                 h->cpu_ram_used += bsz;
                 h->total_raw_bf16_bytes += static_cast<uint64_t>(rows) * cols * 2ull;
@@ -1609,227 +1838,52 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
         if (st.auto_pareto && st.gpu_has_full && st.cpu_row_base == 0u && st.fab_rows == 0u &&
             h->gpu && h->gpu->is_ready() && h->cpu_enabled) {
             auto& rt = st.pareto[pareto_m_bucket(M)];
-            if (rt.last_N != rows || rt.last_K != cols || rt.last_flags != 0) {
-                rt = ParetoRoute{};
-                rt.last_N = rows;
-                rt.last_K = cols;
-                rt.last_flags = 0;
-            }
-            auto run_cpu_full = [&]() -> int32_t {
-                h->cpu_pool.set_spin_limit(OmniCpuPool::kIdleSpinIters);
-                run_cpu_nx12_gemm(h->cpu_pool, st.cpu_part.blob.data(), x_f32, y_f32,
-                                  M, rows, cols, rows, 0u, h->cpu_pool.num_threads());
-                h->stat_cpu_calls++;
-                return 1;
-            };
-            auto run_gpu_full = [&]() -> int32_t {
-                h->stat_gpu_calls++;
-                const bool ok = h->gpu->linear_host(st.gpu_sub_tid, x_f32, y_f32, M, rows, cols, nullptr, &h->last_error);
-                h->trigger_qdma_prefetch(tensor_id);
-                return ok ? 1 : 0;
-            };
-            auto run_split = [&](uint32_t r_gpu) -> int32_t {
-                const bool zero_copy_m1 = (M == 1u);
-                float* y_gpu_ptr = zero_copy_m1 ? y_f32 : nullptr;
-                if (!zero_copy_m1) {
-                    h->split_y_gpu_tmp.resize(static_cast<size_t>(M) * r_gpu);
-                    y_gpu_ptr = h->split_y_gpu_tmp.data();
-                }
-                if (!h->gpu->linear_host_begin(st.gpu_sub_tid, x_f32, M, r_gpu, cols, &h->last_error)) return 0;
-                h->cpu_pool.set_spin_limit(OmniCpuPool::kIdleSpinIters);
-                run_cpu_nx12_gemm_range(h->cpu_pool, st.cpu_part.blob.data(), x_f32, y_f32,
-                                        M, r_gpu, rows, cols, rows, 0u, h->split_nt);
-                h->stat_cpu_calls++;
-                if (!h->gpu->linear_host_end(y_gpu_ptr, M, r_gpu, &h->last_error)) return 0;
-                h->stat_gpu_calls++;
-                if (!zero_copy_m1) {
-                    for (uint32_t m = 0u; m < M; ++m) {
-                        std::memcpy(y_f32 + static_cast<size_t>(m) * rows,
-                                    y_gpu_ptr + static_cast<size_t>(m) * r_gpu,
-                                    static_cast<size_t>(r_gpu) * sizeof(float));
+            return run_pareto_route(
+                h, rt, M, rows, cols,
+                [&]() -> int32_t {
+                    run_cpu_nx12_gemm(h->cpu_pool, st.cpu_part.blob.data(), x_f32, y_f32,
+                                      M, rows, cols, rows, 0u, h->cpu_pool.num_threads());
+                    h->stat_cpu_calls++;
+                    return 1;
+                },
+                [&]() -> int32_t {
+                    h->stat_gpu_calls++;
+                    const bool ok = h->gpu->linear_host(st.gpu_sub_tid, x_f32, y_f32, M, rows, cols, nullptr, &h->last_error);
+                    h->trigger_qdma_prefetch(tensor_id);
+                    return ok ? 1 : 0;
+                },
+                [&](uint32_t r_gpu) -> int32_t {
+                    const bool zero_copy_m1 = (M == 1u);
+                    float* y_gpu_ptr = zero_copy_m1 ? y_f32 : nullptr;
+                    if (!zero_copy_m1) {
+                        h->split_y_gpu_tmp.resize(static_cast<size_t>(M) * r_gpu);
+                        y_gpu_ptr = h->split_y_gpu_tmp.data();
                     }
-                }
-                return 1;
-            };
-            if (rt.state == 0u) {
-                h->cpu_pool.set_spin_limit(OmniCpuPool::kIdleSpinIters);
-                const int32_t rc = run_cpu_full();
-                if (!rc) return 0;
-                rt.sample_idx = 0u;
-                rt.state = 1u;
-                return rc;
-            }
-            if (rt.state == 1u) {
-                const double t0 = qpc_now_ms();
-                const int32_t rc = run_cpu_full();
-                if (!rc) return 0;
-                const double dt = qpc_now_ms() - t0;
-                if (rt.sample_idx == 0u) {
-                    rt.t_cpu = dt;
-                    rt.sample_idx = 1u;
-                    return rc;
-                }
-                rt.t_cpu = std::min(rt.t_cpu, dt);
-                rt.sample_idx = 0u;
-                if (rt.t_cpu < 0.22) {
-                    rt.mode = 0u;
-                    rt.state = 6u;
-                } else {
-                    rt.state = 2u;
-                }
-                return rc;
-            }
-            if (rt.state == 2u) {
-                const int32_t rc = run_gpu_full();
-                if (!rc) return 0;
-                rt.sample_idx = 0u;
-                rt.state = 3u;
-                return rc;
-            }
-            if (rt.state == 3u) {
-                const double t0 = qpc_now_ms();
-                const int32_t rc = run_gpu_full();
-                if (!rc) return 0;
-                const double dt = qpc_now_ms() - t0;
-                if (rt.sample_idx == 0u) {
-                    rt.t_gpu = dt;
-                    rt.sample_idx = 1u;
-                    return rc;
-                }
-                rt.t_gpu = std::min(rt.t_gpu, dt);
-                rt.sample_idx = 0u;
-                // 1-shot WDDM spike guard before locking CPU or rejecting split.
-                if (rt.t_gpu > rt.t_cpu && rt.gpu_retries == 0u &&
-                    static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) >= 4194304ull) {
-                    rt.gpu_retries = 1u;
-                    return rc;
-                }
-                const double best_single = std::min(rt.t_cpu, rt.t_gpu);
-                const double t_split_lb =
-                    (rt.t_cpu * rt.t_gpu) / std::max(1e-6, rt.t_cpu + rt.t_gpu) + 0.06;
-                if (rt.t_gpu < 0.65 * rt.t_cpu) {
-                    rt.mode = 1u;
-                    rt.state = 6u;
-                    h->cpu_pool.set_spin_limit(0u);
-                } else if (rt.t_cpu < 0.65 * rt.t_gpu) {
-                    rt.mode = 0u;
-                    rt.state = 6u;
-                } else if (best_single <= 0.30 || rows < 16u || t_split_lb >= 0.92 * best_single) {
-                    rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
-                    rt.state = 6u;
-                    if (rt.mode == 1u) h->cpu_pool.set_spin_limit(0u);
-                } else {
-                    const double denom = std::max(1e-6, rt.t_cpu + rt.t_gpu - 0.06);
-                    const double f_star = std::max(0.15, std::min(0.85, (rt.t_cpu - 0.06) / denom));
-                    uint32_t r_gpu = static_cast<uint32_t>(static_cast<double>(rows) * f_star) & ~7u;
-                    if (r_gpu < 8u) r_gpu = 8u;
-                    if (r_gpu > rows - 8u) r_gpu = (rows - 8u) & ~7u;
-                    rt.r_gpu = r_gpu;
-                    rt.state = 4u;
-                }
-                return rc;
-            }
-            if (rt.state == 4u) {
-                const int32_t rc = run_split(rt.r_gpu);
-                if (!rc) return 0;
-                rt.sample_idx = 0u;
-                rt.state = 5u;
-                return rc;
-            }
-            if (rt.state == 5u) {
-                const double t0 = qpc_now_ms();
-                const int32_t rc = run_split(rt.r_gpu);
-                if (!rc) return 0;
-                const double dt = qpc_now_ms() - t0;
-                if (rt.sample_idx == 0u) {
-                    rt.t_split = dt;
-                    rt.sample_idx = 1u;
-                    return rc;
-                }
-                rt.t_split = std::min(rt.t_split, dt);
-                rt.sample_idx = 0u;
-                const double best_single = std::min(rt.t_cpu, rt.t_gpu);
-                rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
-                if (rt.t_split * 1.08 < best_single) rt.mode = 2u;
-                rt.state = 6u;
-                if (rt.mode == 1u) h->cpu_pool.set_spin_limit(0u);
-                return rc;
-            }
-            if (rt.locked_calls < 64u && rt.reprobes < 2u) {
-                if (rt.mode == 0u && rt.locked_calls == 32u && rt.reprobes == 0u &&
-                    static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) >= 4194304ull) {
-                    const double t0 = qpc_now_ms();
-                    const int32_t rc = run_gpu_full();
-                    if (!rc) return 0;
-                    const double dt_g = qpc_now_ms() - t0;
-                    rt.locked_calls++;
-                    if (dt_g < 0.85 * rt.t_cpu) {
-                        rt.mode = 1u;
-                        rt.t_gpu = dt_g;
-                        rt.reprobes = 1u;
-                        rt.slow_streak = 0u;
-                        h->cpu_pool.set_spin_limit(0u);
+                    if (!h->gpu->linear_host_begin(st.gpu_sub_tid, x_f32, M, r_gpu, cols, &h->last_error)) return 0;
+                    run_cpu_nx12_gemm_range(h->cpu_pool, st.cpu_part.blob.data(), x_f32, y_f32,
+                                            M, r_gpu, rows, cols, rows, 0u, h->split_nt);
+                    h->stat_cpu_calls++;
+                    if (!h->gpu->linear_host_end(y_gpu_ptr, M, r_gpu, &h->last_error)) return 0;
+                    h->stat_gpu_calls++;
+                    if (!zero_copy_m1) {
+                        for (uint32_t m = 0u; m < M; ++m) {
+                            std::memcpy(y_f32 + static_cast<size_t>(m) * rows,
+                                        y_gpu_ptr + static_cast<size_t>(m) * r_gpu,
+                                        static_cast<size_t>(r_gpu) * sizeof(float));
+                        }
                     }
-                    return rc;
-                }
-                if (rt.mode != 0u && rt.locked_calls == 32u && rt.reprobes == 0u &&
-                    rt.t_gpu > 0.0 && rt.t_cpu > 0.0 && rt.t_cpu < 1.5 * rt.t_gpu) {
-                    const double t0 = qpc_now_ms();
-                    const int32_t rc = run_cpu_full();
-                    if (!rc) return 0;
-                    const double dt_c = qpc_now_ms() - t0;
-                    rt.locked_calls++;
-                    const double cur_ref = (rt.mode == 2u && rt.t_split > 0.0)
-                        ? std::min(rt.t_gpu, rt.t_split)
-                        : rt.t_gpu;
-                    if (dt_c < 0.85 * cur_ref) {
-                        rt.mode = 0u;
-                        rt.t_cpu = dt_c;
-                        rt.reprobes = 1u;
-                        rt.slow_streak = 0u;
-                    }
-                    return rc;
-                }
-                const double t0 = qpc_now_ms();
-                const int32_t rc = (rt.mode == 0u) ? run_cpu_full()
-                                 : (rt.mode == 1u) ? run_gpu_full()
-                                                   : run_split(rt.r_gpu);
-                if (!rc) return 0;
-                const double dt = qpc_now_ms() - t0;
-                rt.locked_calls++;
-                if (rt.mode == 2u && dt > 1.03 * std::min(rt.t_cpu, rt.t_gpu)) {
-                    if (++rt.slow_streak >= 2u) {
-                        rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
-                        rt.slow_streak = 0u;
-                        rt.reprobes++;
-                        if (rt.mode == 1u) h->cpu_pool.set_spin_limit(0u);
-                    }
-                } else if ((rt.mode == 0u && rt.t_gpu > 0.0 && dt > 1.25 * rt.t_gpu) ||
-                           (rt.mode == 1u && rt.t_cpu > 0.0 && dt > 1.25 * rt.t_cpu)) {
-                    if (++rt.slow_streak >= 2u) {
-                        rt.state = 0u;
-                        rt.sample_idx = 0u;
-                        rt.slow_streak = 0u;
-                        rt.gpu_retries = 0u;
-                        rt.locked_calls = 0u;
-                        rt.reprobes++;
-                    }
-                } else {
-                    rt.slow_streak = 0u;
-                }
-                return rc;
-            }
-            if (rt.mode == 0u) return run_cpu_full();
-            if (rt.mode == 1u) { h->cpu_pool.set_spin_limit(0u); return run_gpu_full(); }
-            return run_split(rt.r_gpu);
+                    return 1;
+                });
         }
 
         if (st.gpu_has_full && M >= 16u && h->gpu && h->gpu->is_ready()) {
+            h->note_pure_gpu_call();
             h->stat_gpu_calls++;
             const bool ok = h->gpu->linear_host(st.gpu_sub_tid, x_f32, y_f32, M, rows, cols, nullptr, &h->last_error);
             h->trigger_qdma_prefetch(tensor_id);
             return ok ? 1 : 0;
         }
+        h->note_cpu_or_split_active();
 
         const uint32_t cpu_tail_wgs = (M <= 64u)
             ? (((st.cpu_rows + 63u) / 64u) * ((M + 31u) / 32u))
@@ -1906,6 +1960,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
 
     // Tier-0: OpenCL GPU (VRAM-resident)
     if (h->gpu && h->gpu_tids.count(tensor_id)) {
+        h->note_pure_gpu_call();
         h->stat_gpu_calls++;
         const bool ok = h->gpu->linear_host(tensor_id, x_f32, y_f32, M, rows, cols, nullptr, &h->last_error);
         h->trigger_qdma_prefetch(tensor_id);
@@ -1921,6 +1976,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
             h->trigger_qdma_prefetch(tensor_id);
             return 1;
         }
+        h->note_cpu_or_split_active();
         run_cpu_nx12_gemm(h->cpu_pool, cit->second.blob.data(), x_f32, y_f32, M, rows, cols, rows, 0u);
         h->stat_cpu_calls++;
         return 1;
@@ -2298,238 +2354,64 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
         if (st.auto_pareto && st.gpu_has_full && st.cpu_row_base == 0u &&
             h->gpu && h->gpu->is_ready() && h->cpu_enabled) {
             auto& rt = st.pareto[pareto_m_bucket(M)];
-            if (rt.last_N != N || rt.last_K != K || rt.last_flags != 0) {
-                rt = ParetoRoute{};
-                rt.last_N = N;
-                rt.last_K = K;
-                rt.last_flags = 0;
-            }
-            auto run_cpu_full = [&]() -> int32_t {
-                h->cpu_pool.set_spin_limit(OmniCpuPool::kIdleSpinIters);
-                run_cpu_quant_gemm_strided(h->cpu_pool, st.qtype, st.cpu_part.data.data(),
-                                           x_f32, y_f32, M, N, K, N, 0u, h->cpu_pool.num_threads());
-                h->stat_cpu_calls++;
-                return 1;
-            };
-            auto run_gpu_full = [&]() -> int32_t {
-                h->stat_gpu_calls++;
-                return h->gpu->linear_quant_host(st.gpu_sub_tid, x_f32, y_f32, M, N, K, &h->last_error) ? 1 : 0;
-            };
-            auto run_split = [&](uint32_t rg) -> int32_t {
-                const bool zero_copy_m1 = (M == 1u);
-                float* y_gpu_ptr = zero_copy_m1 ? y_f32 : nullptr;
-                if (!zero_copy_m1) {
-                    h->split_y_gpu_tmp.resize(static_cast<size_t>(M) * rg);
-                    y_gpu_ptr = h->split_y_gpu_tmp.data();
-                }
-                if (!h->gpu->linear_quant_host_begin(st.gpu_sub_tid, x_f32, M, rg, K, &h->last_error)) return 0;
-                const uint32_t cpu_cnt = N - rg;
-                if (cpu_cnt > 0u) {
-                    const uint32_t blk_bytes = (st.qtype == 2) ? 18u : 34u;
-                    const size_t row_stride = static_cast<size_t>(K / 32u) * blk_bytes;
-                    const uint8_t* w_cpu = st.cpu_part.data.data() + static_cast<size_t>(rg) * row_stride;
-                    h->cpu_pool.set_spin_limit(OmniCpuPool::kIdleSpinIters);
-                    run_cpu_quant_gemm_strided(h->cpu_pool, st.qtype, w_cpu, x_f32, y_f32,
-                                               M, cpu_cnt, K, N, rg, h->split_nt);
+            return run_pareto_route(
+                h, rt, M, N, K,
+                [&]() -> int32_t {
+                    run_cpu_quant_gemm_strided(h->cpu_pool, st.qtype, st.cpu_part.data.data(),
+                                               x_f32, y_f32, M, N, K, N, 0u, h->cpu_pool.num_threads());
                     h->stat_cpu_calls++;
-                }
-                if (!h->gpu->linear_quant_host_end(y_gpu_ptr, M, rg, &h->last_error)) return 0;
-                h->stat_gpu_calls++;
-                if (!zero_copy_m1) {
-                    for (uint32_t m = 0u; m < M; ++m) {
-                        std::memcpy(y_f32 + static_cast<size_t>(m) * N,
-                                    y_gpu_ptr + static_cast<size_t>(m) * rg,
-                                    static_cast<size_t>(rg) * sizeof(float));
+                    return 1;
+                },
+                [&]() -> int32_t {
+                    h->stat_gpu_calls++;
+                    return h->gpu->linear_quant_host(st.gpu_sub_tid, x_f32, y_f32, M, N, K, &h->last_error) ? 1 : 0;
+                },
+                [&](uint32_t rg) -> int32_t {
+                    const bool zero_copy_m1 = (M == 1u);
+                    float* y_gpu_ptr = zero_copy_m1 ? y_f32 : nullptr;
+                    if (!zero_copy_m1) {
+                        h->split_y_gpu_tmp.resize(static_cast<size_t>(M) * rg);
+                        y_gpu_ptr = h->split_y_gpu_tmp.data();
                     }
-                }
-                return 1;
-            };
-            if (rt.state == 0u) {
-                h->cpu_pool.set_spin_limit(OmniCpuPool::kIdleSpinIters);
-                const int32_t rc = run_cpu_full();
-                if (!rc) return 0;
-                rt.sample_idx = 0u;
-                rt.state = 1u;
-                return rc;
-            }
-            if (rt.state == 1u) {
-                const double t0 = qpc_now_ms();
-                const int32_t rc = run_cpu_full();
-                if (!rc) return 0;
-                const double dt = qpc_now_ms() - t0;
-                if (rt.sample_idx == 0u) {
-                    rt.t_cpu = dt;
-                    rt.sample_idx = 1u;
-                    return rc;
-                }
-                rt.t_cpu = std::min(rt.t_cpu, dt);
-                rt.sample_idx = 0u;
-                if (rt.t_cpu < 0.22) {
-                    rt.mode = 0u;
-                    rt.state = 6u;
-                } else {
-                    rt.state = 2u;
-                }
-                return rc;
-            }
-            if (rt.state == 2u) {
-                const int32_t rc = run_gpu_full();
-                if (!rc) return 0;
-                rt.sample_idx = 0u;
-                rt.state = 3u;
-                return rc;
-            }
-            if (rt.state == 3u) {
-                const double t0 = qpc_now_ms();
-                const int32_t rc = run_gpu_full();
-                if (!rc) return 0;
-                const double dt = qpc_now_ms() - t0;
-                if (rt.sample_idx == 0u) {
-                    rt.t_gpu = dt;
-                    rt.sample_idx = 1u;
-                    return rc;
-                }
-                rt.t_gpu = std::min(rt.t_gpu, dt);
-                rt.sample_idx = 0u;
-                // 1-shot WDDM spike guard before locking CPU or rejecting split.
-                if (rt.t_gpu > rt.t_cpu && rt.gpu_retries == 0u &&
-                    static_cast<uint64_t>(N) * static_cast<uint64_t>(K) >= 4194304ull) {
-                    rt.gpu_retries = 1u;
-                    return rc;
-                }
-                const double best_single = std::min(rt.t_cpu, rt.t_gpu);
-                const double t_split_lb =
-                    (rt.t_cpu * rt.t_gpu) / std::max(1e-6, rt.t_cpu + rt.t_gpu) + 0.06;
-                if (rt.t_gpu < 0.65 * rt.t_cpu) {
-                    rt.mode = 1u;
-                    rt.state = 6u;
-                    h->cpu_pool.set_spin_limit(0u);
-                } else if (rt.t_cpu < 0.65 * rt.t_gpu) {
-                    rt.mode = 0u;
-                    rt.state = 6u;
-                } else if (best_single <= 0.30 || N < 16u || t_split_lb >= 0.92 * best_single) {
-                    rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
-                    rt.state = 6u;
-                    if (rt.mode == 1u) h->cpu_pool.set_spin_limit(0u);
-                } else {
-                    const double denom = std::max(1e-6, rt.t_cpu + rt.t_gpu - 0.06);
-                    const double f_star = std::max(0.15, std::min(0.85, (rt.t_cpu - 0.06) / denom));
-                    uint32_t rg = static_cast<uint32_t>(static_cast<double>(N) * f_star) & ~7u;
-                    if (rg < 8u) rg = 8u;
-                    if (rg > N - 8u) rg = (N - 8u) & ~7u;
-                    rt.r_gpu = rg;
-                    rt.state = 4u;
-                }
-                return rc;
-            }
-            if (rt.state == 4u) {
-                const int32_t rc = run_split(rt.r_gpu);
-                if (!rc) return 0;
-                rt.sample_idx = 0u;
-                rt.state = 5u;
-                return rc;
-            }
-            if (rt.state == 5u) {
-                const double t0 = qpc_now_ms();
-                const int32_t rc = run_split(rt.r_gpu);
-                if (!rc) return 0;
-                const double dt = qpc_now_ms() - t0;
-                if (rt.sample_idx == 0u) {
-                    rt.t_split = dt;
-                    rt.sample_idx = 1u;
-                    return rc;
-                }
-                rt.t_split = std::min(rt.t_split, dt);
-                rt.sample_idx = 0u;
-                const double best_single = std::min(rt.t_cpu, rt.t_gpu);
-                rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
-                if (rt.t_split * 1.08 < best_single) rt.mode = 2u;
-                rt.state = 6u;
-                if (rt.mode == 1u) h->cpu_pool.set_spin_limit(0u);
-                return rc;
-            }
-            if (rt.locked_calls < 64u && rt.reprobes < 2u) {
-                if (rt.mode == 0u && rt.locked_calls == 32u && rt.reprobes == 0u &&
-                    static_cast<uint64_t>(N) * static_cast<uint64_t>(K) >= 4194304ull) {
-                    const double t0 = qpc_now_ms();
-                    const int32_t rc = run_gpu_full();
-                    if (!rc) return 0;
-                    const double dt_g = qpc_now_ms() - t0;
-                    rt.locked_calls++;
-                    if (dt_g < 0.85 * rt.t_cpu) {
-                        rt.mode = 1u;
-                        rt.t_gpu = dt_g;
-                        rt.reprobes = 1u;
-                        rt.slow_streak = 0u;
-                        h->cpu_pool.set_spin_limit(0u);
+                    if (!h->gpu->linear_quant_host_begin(st.gpu_sub_tid, x_f32, M, rg, K, &h->last_error)) return 0;
+                    const uint32_t cpu_cnt = N - rg;
+                    if (cpu_cnt > 0u) {
+                        const uint32_t blk_bytes = (st.qtype == 2) ? 18u : 34u;
+                        const size_t row_stride = static_cast<size_t>(K / 32u) * blk_bytes;
+                        const uint8_t* w_cpu = st.cpu_part.data.data() + static_cast<size_t>(rg) * row_stride;
+                        run_cpu_quant_gemm_strided(h->cpu_pool, st.qtype, w_cpu, x_f32, y_f32,
+                                                   M, cpu_cnt, K, N, rg, h->split_nt);
+                        h->stat_cpu_calls++;
                     }
-                    return rc;
-                }
-                if (rt.mode != 0u && rt.locked_calls == 32u && rt.reprobes == 0u &&
-                    rt.t_gpu > 0.0 && rt.t_cpu > 0.0 && rt.t_cpu < 1.5 * rt.t_gpu) {
-                    const double t0 = qpc_now_ms();
-                    const int32_t rc = run_cpu_full();
-                    if (!rc) return 0;
-                    const double dt_c = qpc_now_ms() - t0;
-                    rt.locked_calls++;
-                    const double cur_ref = (rt.mode == 2u && rt.t_split > 0.0)
-                        ? std::min(rt.t_gpu, rt.t_split)
-                        : rt.t_gpu;
-                    if (dt_c < 0.85 * cur_ref) {
-                        rt.mode = 0u;
-                        rt.t_cpu = dt_c;
-                        rt.reprobes = 1u;
-                        rt.slow_streak = 0u;
+                    if (!h->gpu->linear_quant_host_end(y_gpu_ptr, M, rg, &h->last_error)) return 0;
+                    h->stat_gpu_calls++;
+                    if (!zero_copy_m1) {
+                        for (uint32_t m = 0u; m < M; ++m) {
+                            std::memcpy(y_f32 + static_cast<size_t>(m) * N,
+                                        y_gpu_ptr + static_cast<size_t>(m) * rg,
+                                        static_cast<size_t>(rg) * sizeof(float));
+                        }
                     }
-                    return rc;
-                }
-                const double t0 = qpc_now_ms();
-                const int32_t rc = (rt.mode == 0u) ? run_cpu_full()
-                                 : (rt.mode == 1u) ? run_gpu_full()
-                                                   : run_split(rt.r_gpu);
-                if (!rc) return 0;
-                const double dt = qpc_now_ms() - t0;
-                rt.locked_calls++;
-                if (rt.mode == 2u && dt > 1.03 * std::min(rt.t_cpu, rt.t_gpu)) {
-                    if (++rt.slow_streak >= 2u) {
-                        rt.mode = (rt.t_cpu <= rt.t_gpu) ? 0u : 1u;
-                        rt.slow_streak = 0u;
-                        rt.reprobes++;
-                        if (rt.mode == 1u) h->cpu_pool.set_spin_limit(0u);
-                    }
-                } else if ((rt.mode == 0u && rt.t_gpu > 0.0 && dt > 1.25 * rt.t_gpu) ||
-                           (rt.mode == 1u && rt.t_cpu > 0.0 && dt > 1.25 * rt.t_cpu)) {
-                    if (++rt.slow_streak >= 2u) {
-                        rt.state = 0u;
-                        rt.sample_idx = 0u;
-                        rt.slow_streak = 0u;
-                        rt.gpu_retries = 0u;
-                        rt.locked_calls = 0u;
-                        rt.reprobes++;
-                    }
-                } else {
-                    rt.slow_streak = 0u;
-                }
-                return rc;
-            }
-            if (rt.mode == 0u) return run_cpu_full();
-            if (rt.mode == 1u) { h->cpu_pool.set_spin_limit(0u); return run_gpu_full(); }
-            return run_split(rt.r_gpu);
+                    return 1;
+                });
         }
 
         const int fmt = (st.qtype == 2) ? 1 : 2;
         uint32_t r_gpu = st.gpu_has_full ? N : std::min(st.gpu_rows, N);
         if (st.gpu_has_full && M >= 16u && h->gpu && h->gpu->is_ready()) {
+            h->note_pure_gpu_call();
             h->stat_gpu_calls++;
             return h->gpu->linear_quant_host(st.gpu_sub_tid, x_f32, y_f32, M, N, K, &h->last_error) ? 1 : 0;
         }
         if (h->auto_split_enabled && st.gpu_has_full && h->gpu && h->gpu->is_ready()) {
             r_gpu = choose_auto_gpu_rows(h, fmt, M, N, K, true, 7u);
             if (r_gpu >= N) {
+                h->note_pure_gpu_call();
                 h->stat_gpu_calls++;
                 return h->gpu->linear_quant_host(st.gpu_sub_tid, x_f32, y_f32, M, N, K, &h->last_error) ? 1 : 0;
             }
             if (r_gpu == 0u && st.cpu_row_base == 0u) {
+                h->note_cpu_or_split_active();
                 run_cpu_quant_gemm_strided(h->cpu_pool, st.qtype, st.cpu_part.data.data(),
                                            x_f32, y_f32, M, N, K, N, 0u, h->cpu_pool.num_threads());
                 h->stat_cpu_calls++;
@@ -2543,9 +2425,11 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
         }
 
         if (r_gpu >= N || !h->cpu_enabled) {
+            h->note_pure_gpu_call();
             h->stat_gpu_calls++;
             return h->gpu->linear_quant_host(st.gpu_sub_tid, x_f32, y_f32, M, N, K, &h->last_error) ? 1 : 0;
         }
+        h->note_cpu_or_split_active();
 
         const bool zero_copy_m1 = (M == 1u);
         float* y_gpu_ptr = zero_copy_m1 ? y_f32 : nullptr;
@@ -2580,12 +2464,14 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
     }
 
     if (h->gpu && h->gpu->is_ready() && h->gpu_quant_tids.count(tensor_id) != 0u) {
+        h->note_pure_gpu_call();
         h->stat_gpu_calls++;
         return h->gpu->linear_quant_host(tensor_id, x_f32, y_f32, M, N, K, &h->last_error) ? 1 : 0;
     }
     auto qit = h->cpu_quant_tensors.find(tensor_id);
     if (qit != h->cpu_quant_tensors.end()) {
         if (N > qit->second.rows || K != qit->second.cols) return 0;
+        h->note_cpu_or_split_active();
         run_cpu_quant_gemm(h->cpu_pool, qit->second, x_f32, y_f32, M, N, K);
         h->stat_cpu_calls++;
         return 1;

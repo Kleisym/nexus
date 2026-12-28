@@ -1727,50 +1727,20 @@ inline void gemm_x12_v3_dispatch_avx2(
                 static_cast<size_t>(mat.cols) * sizeof(float));
         }
 
-        // Single-pass register GEMM (dot_row_*_x12_v3_avx2_t<8/4/2/1>) with main-thread x_pack:
-        // avoids w_tile/acc_buf L1D round-trips and redundant per-worker x_pack copies.
-        auto run_rows = [&mat, m0, mb, xp_ptr, x_stride, y_f32](uint32_t r_beg, uint32_t r_end) {
-            for (uint32_t r = r_beg; r < r_end; ++r) {
-                if (mb == 8u) {
-                    float vals[8];
-                    if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<8>(mat, r, xp_ptr, x_stride, vals);
-                    else                 dot_row_core_x12_v3_avx2_t<8>(mat, r, xp_ptr, x_stride, vals);
-                    for (uint32_t k = 0u; k < 8u; ++k) y_f32[static_cast<size_t>(m0 + k) * mat.rows + r] = vals[k];
-                    continue;
-                }
-                uint32_t j = 0u;
-                while (j + 4u <= mb) {
-                    float vals[4];
-                    const float* xp = xp_ptr + static_cast<size_t>(j) * x_stride;
-                    if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<4>(mat, r, xp, x_stride, vals);
-                    else                 dot_row_core_x12_v3_avx2_t<4>(mat, r, xp, x_stride, vals);
-                    for (uint32_t k = 0u; k < 4u; ++k) y_f32[static_cast<size_t>(m0 + j + k) * mat.rows + r] = vals[k];
-                    j += 4u;
-                }
-                if (j + 2u <= mb) {
-                    float vals[2];
-                    const float* xp = xp_ptr + static_cast<size_t>(j) * x_stride;
-                    if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<2>(mat, r, xp, x_stride, vals);
-                    else                 dot_row_core_x12_v3_avx2_t<2>(mat, r, xp, x_stride, vals);
-                    y_f32[static_cast<size_t>(m0 + j + 0u) * mat.rows + r] = vals[0];
-                    y_f32[static_cast<size_t>(m0 + j + 1u) * mat.rows + r] = vals[1];
-                    j += 2u;
-                }
-                if (j < mb) {
-                    float val = 0.0f;
-                    const float* xp = xp_ptr + static_cast<size_t>(j) * x_stride;
-                    if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<1>(mat, r, xp, 0u, &val);
-                    else                 dot_row_core_x12_v3_avx2_t<1>(mat, r, xp, 0u, &val);
-                    y_f32[static_cast<size_t>(m0 + j) * mat.rows + r] = val;
-                }
+        // K-tiled NR=2 x MR<=4 microkernel (11 YMMs, 0 spills, 8 KiB X slice + 2 KiB w_tile in L1D):
+        // dispatch on row pairs so interior workers never split pairs.
+        const uint32_t pair_cnt = (mat.rows + 1u) / 2u;
+        auto run_pairs = [&mat, m0, mb, xp_ptr, x_stride, y_f32](int32_t, int32_t, uint32_t p_beg, uint32_t p_end) {
+            const uint32_t r_beg = p_beg * 2u;
+            const uint32_t r_end = std::min<uint32_t>(mat.rows, p_end * 2u);
+            if (r_beg < r_end) {
+                gemm_x12_v3_mge2_range_avx2<EXACT>(mat, r_beg, r_end, m0, mb, xp_ptr, x_stride, y_f32);
             }
         };
         if (mb <= 4u) {
-            global_pool().parallel_for_decode_tid_min(mat.rows, 32u, [&run_rows](int32_t, int32_t, uint32_t r_beg, uint32_t r_end) {
-                run_rows(r_beg, r_end);
-            });
+            global_pool().parallel_for_decode_tid_min(pair_cnt, 16u, run_pairs);
         } else {
-            global_pool().parallel_for(mat.rows, run_rows);
+            global_pool().parallel_for_tid_min(pair_cnt, 16u, run_pairs);
         }
     }
 }
@@ -1813,40 +1783,7 @@ inline void gemm_x12_v3_range_avx2(
                         x_f32 + static_cast<size_t>(m0 + j) * mat.cols,
                         static_cast<size_t>(mat.cols) * sizeof(float));
         }
-        for (uint32_t r = r_beg; r < r_end; ++r) {
-            uint32_t j = 0u;
-            if (mb == 8u) {
-                float vals[8];
-                if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<8>(mat, r, x_pack, x_stride, vals);
-                else                 dot_row_core_x12_v3_avx2_t<8>(mat, r, x_pack, x_stride, vals);
-                for (uint32_t k = 0u; k < 8u; ++k) y_f32[static_cast<size_t>(m0 + k) * mat.rows + r] = vals[k];
-                continue;
-            }
-            while (j + 4u <= mb) {
-                float vals[4];
-                const float* xp = x_pack + static_cast<size_t>(j) * x_stride;
-                if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<4>(mat, r, xp, x_stride, vals);
-                else                 dot_row_core_x12_v3_avx2_t<4>(mat, r, xp, x_stride, vals);
-                for (uint32_t k = 0u; k < 4u; ++k) y_f32[static_cast<size_t>(m0 + j + k) * mat.rows + r] = vals[k];
-                j += 4u;
-            }
-            if (j + 2u <= mb) {
-                float vals[2];
-                const float* xp = x_pack + static_cast<size_t>(j) * x_stride;
-                if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<2>(mat, r, xp, x_stride, vals);
-                else                 dot_row_core_x12_v3_avx2_t<2>(mat, r, xp, x_stride, vals);
-                y_f32[static_cast<size_t>(m0 + j + 0u) * mat.rows + r] = vals[0];
-                y_f32[static_cast<size_t>(m0 + j + 1u) * mat.rows + r] = vals[1];
-                j += 2u;
-            }
-            if (j < mb) {
-                float val = 0.0f;
-                const float* xp = x_pack + static_cast<size_t>(j) * x_stride;
-                if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<1>(mat, r, xp, 0u, &val);
-                else                 dot_row_core_x12_v3_avx2_t<1>(mat, r, xp, 0u, &val);
-                y_f32[static_cast<size_t>(m0 + j) * mat.rows + r] = val;
-            }
-        }
+        gemm_x12_v3_mge2_range_avx2<EXACT>(mat, r_beg, r_end, m0, mb, x_pack, x_stride, y_f32);
     }
 }
 
@@ -3800,6 +3737,14 @@ static inline void gemm_raw_bf16_mge2_range_avx2(
             const uint16_t* wr0 = wr0_base + c0;
             const uint16_t* wr1 = wr1_base + c0;
             for (uint32_t ms = 0u; ms < mb; ms += 4u) {
+                if (ms == 0u && c0 + kBkCols < cols16) {
+                    const uint32_t p_off = c0 + kBkCols;
+                    const uint32_t p_len = std::min<uint32_t>(kBkCols, cols16 - p_off);
+                    for (uint32_t po = 0u; po < p_len; po += 64u) {
+                        _mm_prefetch(reinterpret_cast<const char*>(wr0_base + p_off + po), _MM_HINT_T1);
+                        _mm_prefetch(reinterpret_cast<const char*>(wr1_base + p_off + po), _MM_HINT_T1);
+                    }
+                }
                 const uint32_t mc = mb - ms;
                 const float* xp = xp_ptr + static_cast<size_t>(ms) * x_stride + c0;
                 if (mc >= 4u)      gemm_raw_bf16_nr2_acc_avx2<4>(wr0, wr1, xp, x_stride, chunk_cols, acc_buf, ms);
@@ -3829,6 +3774,13 @@ static inline void gemm_raw_bf16_mge2_range_avx2(
         for (uint32_t c0 = 0u; c0 < cols16; c0 += kBkCols) {
             const uint32_t chunk_cols = std::min<uint32_t>(kBkCols, cols16 - c0);
             for (uint32_t ms = 0u; ms < mb; ms += 4u) {
+                if (ms == 0u && c0 + kBkCols < cols16) {
+                    const uint32_t p_off = c0 + kBkCols;
+                    const uint32_t p_len = std::min<uint32_t>(kBkCols, cols16 - p_off);
+                    for (uint32_t po = 0u; po < p_len; po += 64u) {
+                        _mm_prefetch(reinterpret_cast<const char*>(wr + p_off + po), _MM_HINT_T1);
+                    }
+                }
                 const uint32_t mc = std::min<uint32_t>(4u, mb - ms);
                 __m256 a[4];
                 for (uint32_t m = 0u; m < mc; ++m) a[m] = _mm256_load_ps(acc_buf[0][ms + m]);
@@ -4295,11 +4247,11 @@ static inline void gemm_f32_m1_nr2_k32_range_avx2(
         __m256 b2 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
         uint32_t k = 0u;
         for (; k + 32u <= cols; k += 32u) {
-            if (k + 208u < cols) {
-                _mm_prefetch(reinterpret_cast<const char*>(w0 + k + 192u), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(w0 + k + 208u), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(w1 + k + 192u), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(w1 + k + 208u), _MM_HINT_T0);
+            if (k + 528u < cols) {
+                _mm_prefetch(reinterpret_cast<const char*>(w0 + k + 512u), _MM_HINT_T1);
+                _mm_prefetch(reinterpret_cast<const char*>(w0 + k + 528u), _MM_HINT_T1);
+                _mm_prefetch(reinterpret_cast<const char*>(w1 + k + 512u), _MM_HINT_T1);
+                _mm_prefetch(reinterpret_cast<const char*>(w1 + k + 528u), _MM_HINT_T1);
             }
             const __m256 x0 = _mm256_loadu_ps(x_f32 + k + 0u);
             const __m256 x1 = _mm256_loadu_ps(x_f32 + k + 8u);
@@ -4490,6 +4442,14 @@ static inline void gemm_f32_mge2_range_avx2(
             const float* w0 = w0_base + c0;
             const float* w1 = w1_base + c0;
             for (uint32_t ms = 0u; ms < mb; ms += 4u) {
+                if (ms == 0u && c0 + kBkCols < cols8) {
+                    const uint32_t p_off = c0 + kBkCols;
+                    const uint32_t p_len = std::min<uint32_t>(kBkCols, cols8 - p_off);
+                    for (uint32_t po = 0u; po < p_len; po += 32u) {
+                        _mm_prefetch(reinterpret_cast<const char*>(w0_base + p_off + po), _MM_HINT_T1);
+                        _mm_prefetch(reinterpret_cast<const char*>(w1_base + p_off + po), _MM_HINT_T1);
+                    }
+                }
                 const uint32_t mc = mb - ms;
                 const float* xb = xp_ptr + static_cast<size_t>(ms) * x_stride + c0;
                 if (mc >= 4u)      gemm_f32_nr2_mr_k16_acc_avx2<4>(w0, w1, xb, x_stride, chunk_cols, acc_buf, ms);

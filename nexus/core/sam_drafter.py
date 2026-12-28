@@ -128,6 +128,7 @@ class SuffixAutomatonDrafter:
         states = self.states
         best_match_len = 0
         best_endpos = -1
+        best_prev_ep = -1
 
         # O(depth) suffix-link fast path when query tail matches the live stream tail.
         if n >= tail_len and self.tokens[n - tail_len : n] == tail:
@@ -138,13 +139,17 @@ class SuffixAutomatonDrafter:
                     break
                 if 0 <= st_obj.endpos < n - 1:
                     ep = st_obj.endpos
+                    pep = st_obj.prev_endpos
                 elif 0 <= st_obj.prev_endpos < n - 1:
                     ep = st_obj.prev_endpos
+                    pep = -1
                 else:
                     ep = -1
+                    pep = -1
                 if ep >= 0:
                     best_match_len = min(st_obj.length, tail_len)
                     best_endpos = ep
+                    best_prev_ep = pep
                     break
                 st = st_obj.link
             if best_endpos < 0:
@@ -166,26 +171,34 @@ class SuffixAutomatonDrafter:
                     st_obj = states[st]
                     if 0 <= st_obj.endpos < n - 1:
                         ep = st_obj.endpos
+                        pep = st_obj.prev_endpos
                     elif 0 <= st_obj.prev_endpos < n - 1:
                         ep = st_obj.prev_endpos
+                        pep = -1
                     else:
                         ep = -1
+                        pep = -1
                     if ep >= 0:
                         best_match_len = span_len
                         best_endpos = ep
+                        best_prev_ep = pep
                         break
                     lnk = st_obj.link
                     while lnk > 0 and states[lnk].length >= mm:
                         st_l = states[lnk]
                         if 0 <= st_l.endpos < n - 1:
                             ep2 = st_l.endpos
+                            pep2 = st_l.prev_endpos
                         elif 0 <= st_l.prev_endpos < n - 1:
                             ep2 = st_l.prev_endpos
+                            pep2 = -1
                         else:
                             ep2 = -1
+                            pep2 = -1
                         if ep2 >= 0:
                             best_match_len = st_l.length
                             best_endpos = ep2
+                            best_prev_ep = pep2
                             break
                         lnk = st_l.link
                     if best_endpos >= 0:
@@ -208,6 +221,14 @@ class SuffixAutomatonDrafter:
         ):
             while len(cont) < ml:
                 cont.append(cont[len(cont) - period])
+        if (
+            len(cont) < ml
+            and 0 <= best_prev_ep < n - 1
+            and (n - 1 - best_prev_ep) > (n - 1 - best_endpos)
+        ):
+            alt_cont = list(self.tokens[best_prev_ep + 1 : min(n, best_prev_ep + 1 + ml)])
+            if len(alt_cont) > len(cont):
+                cont = alt_cont
         return cont, best_match_len
 
 

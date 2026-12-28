@@ -1,4 +1,4 @@
-# NEXUS v33.0 NOVA — Android ARM64 Build
+# NEXUS v34.0 PULSAR — Android ARM64 Build
 
 Cross-compiles `nexus_core` (6 native TUs: `nexus_xplane.cpp`,
 `nexus_quant_kernels.cpp`, `nexus_kv_kernels.cpp`, `nexus_nexter.cpp`,

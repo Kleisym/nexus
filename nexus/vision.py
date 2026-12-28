@@ -99,21 +99,25 @@ def visionzip_compress(
         sim = torch.mm(bg_f, anc_norm.t())
         assign = sim.argmax(dim=-1)
 
-        # Single BLAS SGEMM contextual pooling (empty clusters mapped directly inside W).
-        w_pool = torch.zeros((k_ctx, rem), device=tokens.device, dtype=acc_dtype)
-        w_pool.scatter_(0, assign.unsqueeze(0), 1.0)
-        counts = w_pool.sum(dim=1, keepdim=True)
-        empty_idx = torch.nonzero(counts.squeeze(-1) == 0, as_tuple=False).squeeze(-1)
-        if empty_idx.numel() > 0:
-            w_pool[empty_idx, anchor_pos.index_select(0, empty_idx)] = 1.0
-        w_pool.div_(counts.clamp_min_(1.0))
-
+        # Zero-matrix contextual pooling via index_add_ (avoids [k_ctx, rem] allocation).
+        ctx_cnt = torch.bincount(assign, minlength=k_ctx).to(acc_dtype)
+        empty_idx = torch.nonzero(ctx_cnt == 0, as_tuple=False).squeeze(-1)
         out = tokens.new_empty((1, k_dom + k_ctx, d))
         torch.index_select(tokens[0], 0, dom_idx[0], out=out[0, :k_dom])
         if tokens.dtype == acc_dtype:
-            torch.mm(w_pool, bg_tokens, out=out[0, k_dom:])
+            ctx_view = out[0, k_dom:]
+            ctx_view.zero_()
+            ctx_view.index_add_(0, assign, bg_tokens)
+            if empty_idx.numel() > 0:
+                ctx_view.index_copy_(0, empty_idx, anchors.index_select(0, empty_idx))
+            ctx_view.div_(ctx_cnt.clamp_min_(1.0).unsqueeze(-1))
         else:
-            out[0, k_dom:].copy_(torch.mm(w_pool, bg_f).to(tokens.dtype))
+            ctx_sum = tokens.new_zeros((k_ctx, d), dtype=acc_dtype)
+            ctx_sum.index_add_(0, assign, bg_tokens.to(acc_dtype))
+            if empty_idx.numel() > 0:
+                ctx_sum.index_copy_(0, empty_idx, anchors.index_select(0, empty_idx).to(acc_dtype))
+            ctx_sum.div_(ctx_cnt.clamp_min_(1.0).unsqueeze(-1))
+            out[0, k_dom:].copy_(ctx_sum.to(tokens.dtype))
     else:
         dom_tokens = torch.gather(tokens, dim=1, index=dom_idx.unsqueeze(-1).expand(-1, -1, d))
         bg_idx = torch.nonzero(is_bg, as_tuple=False)[:, 1].view(b, rem)
@@ -170,12 +174,21 @@ def tome_bipartite_merge(
     metric: torch.Tensor | None = None,
     size_weights: torch.Tensor | None = None,
     return_sizes: bool = False,
-) -> tuple[torch.Tensor, int] | tuple[torch.Tensor, int, torch.Tensor]:
+    metric_pre_normed: bool = False,
+    return_metric: bool = False,
+) -> (
+    tuple[torch.Tensor, int]
+    | tuple[torch.Tensor, int, torch.Tensor]
+    | tuple[torch.Tensor, int, torch.Tensor, torch.Tensor]
+):
     """Merge `r` most similar even->odd patch token pairs with proportional size weighting.
 
     When `size_weights` (`[B, N, 1]`) is supplied, merged token representations use
     size-weighted averaging `(s_j * x_j + sum_{i->j} s_i * x_i) / (s_j + sum_{i->j} s_i)`
     and updated weights `s'_j` are returned when `return_sizes=True`.
+    When `metric_pre_normed=True` and `metric` is already unit-norm `float32`, skips
+    redundant full-tensor `F.normalize`; when `return_metric=True`, also returns
+    unit-norm merged metric rows for progressive multi-stage merging.
     """
     if tokens.ndim != 3:
         raise ValueError(f"Expected 3D [B, N, D] tokens, got {tuple(tokens.shape)}")
@@ -189,46 +202,74 @@ def tome_bipartite_merge(
             if size_weights is not None
             else torch.ones((b, n, 1), device=tokens.device, dtype=acc_dtype)
         )
-    if n <= 2:
+
+    def _pack_ret(
+        out_t: torch.Tensor,
+        rem_n: int,
+        out_s: torch.Tensor | None = None,
+        out_m: torch.Tensor | None = None,
+    ) -> Any:
+        if return_sizes and return_metric:
+            assert out_s is not None and out_m is not None
+            return out_t, rem_n, out_s, out_m
         if return_sizes:
-            assert cur_sizes is not None
-            return tokens, 0, cur_sizes
-        return tokens, 0
+            assert out_s is not None
+            return out_t, rem_n, out_s
+        if return_metric:
+            assert out_m is not None
+            return out_t, rem_n, out_m
+        return out_t, rem_n
+
+    full_met = tokens if metric is None else metric
+
+    def _norm_full_met() -> torch.Tensor:
+        if metric_pre_normed and full_met.dtype == torch.float32:
+            return full_met
+        met_in = full_met if full_met.dtype == torch.float32 else full_met.float()
+        return F.normalize(met_in, dim=-1, eps=1e-6)
+
+    if n <= 2:
+        return _pack_ret(tokens, 0, cur_sizes, _norm_full_met() if return_metric else None)
 
     cls_tok: torch.Tensor | None = None
     cls_size: torch.Tensor | None = None
+    cls_met: torch.Tensor | None = None
     work_tok = tokens
-    work_met = tokens if metric is None else metric
+    work_met = full_met
     work_sz = cur_sizes
+    met_norm_all: torch.Tensor | None = _norm_full_met() if (keep_cls and return_metric) else None
     if keep_cls:
         cls_tok = tokens[:, :1, :]
         work_tok = tokens[:, 1:, :]
-        work_met = work_met[:, 1:, :]
+        if met_norm_all is not None:
+            cls_met = met_norm_all[:, :1, :]
+            work_met = met_norm_all[:, 1:, :]
+        else:
+            work_met = work_met[:, 1:, :]
         if use_sizes and cur_sizes is not None:
             cls_size = cur_sizes[:, :1, :]
             work_sz = cur_sizes[:, 1:, :]
 
     nw = work_tok.shape[1]
     if nw < 2:
-        if return_sizes:
-            assert cur_sizes is not None
-            return tokens, 0, cur_sizes
-        return tokens, 0
+        return _pack_ret(tokens, 0, cur_sizes, (met_norm_all if met_norm_all is not None else _norm_full_met()) if return_metric else None)
 
     a_idx_len = nw // 2
     src_max = nw - a_idx_len
     r_target = int(round(nw * float(merge_ratio))) if r is None else int(r)
     r_actual = max(0, min(r_target, src_max - (1 if src_max == 1 else 0), a_idx_len))
     if r_actual <= 0:
-        if return_sizes:
-            assert cur_sizes is not None
-            return tokens, 0, cur_sizes
-        return tokens, 0
+        return _pack_ret(tokens, 0, cur_sizes, (met_norm_all if met_norm_all is not None else _norm_full_met()) if return_metric else None)
 
     half = nw // 2
     dm = work_met.shape[-1]
-    met_in = work_met if work_met.dtype == torch.float32 else work_met.float()
-    met_norm = F.normalize(met_in, dim=-1, eps=1e-6)
+    if met_norm_all is not None:
+        met_norm = work_met
+    elif metric_pre_normed and work_met.dtype == torch.float32:
+        met_norm = work_met
+    else:
+        met_in = work_met if work_met.dtype == torch.float32 else work_met.float()
+        met_norm = F.normalize(met_in, dim=-1, eps=1e-6)
     if (nw & 1) == 0:
         src_m, dst_m = met_norm.reshape(b, half, 2, dm).unbind(dim=2)
         even_t, odd_t = work_tok.reshape(b, half, 2, d).unbind(dim=2)
@@ -285,7 +326,21 @@ def tome_bipartite_merge(
                 dst_sum.index_add_(0, dst_targets, src_merge.to(acc_dtype))
                 dst_sum.div_(dst_cnt.unsqueeze(-1))
                 dst_view.copy_(dst_sum.to(tokens.dtype))
-            return out_tok, r_actual
+            out_met: torch.Tensor | None = None
+            if return_metric:
+                src_m0 = src_m[0]
+                dst_m0 = dst_m[0]
+                src_m_merge = src_m0 if merge_i is None else src_m0.index_select(0, merge_i)
+                out_met = src_m.new_empty((1, out_len, dm))
+                if cls_met is not None:
+                    out_met[0, :1].copy_(cls_met[0])
+                if keep_len > 0 and keep_i is not None:
+                    torch.index_select(src_m0, 0, keep_i, out=out_met[0, cls_len : cls_len + keep_len])
+                dst_m_view = out_met[0, cls_len + keep_len :]
+                dst_m_view.copy_(dst_m0)
+                dst_m_view.index_add_(0, dst_targets, src_m_merge)
+                dst_m_view.div_(torch.linalg.vector_norm(dst_m_view, dim=-1, keepdim=True).clamp_min_(1e-6))
+            return _pack_ret(out_tok, r_actual, None, out_met)
 
         assert work_sz is not None
         src_sz_1 = work_sz[0, ::2, :]
@@ -317,9 +372,23 @@ def tome_bipartite_merge(
             dst_sum.index_add_(0, dst_targets, src_merge.to(acc_dtype) * src_merge_sz)
             dst_sum.div_(dst_sz_out)
             dst_view.copy_(dst_sum.to(tokens.dtype))
-        if return_sizes:
-            return out_tok, r_actual, out_sz
-        return out_tok, r_actual
+        out_met = None
+        if return_metric:
+            src_m0 = src_m[0]
+            dst_m0 = dst_m[0]
+            src_m_merge = src_m0 if merge_i is None else src_m0.index_select(0, merge_i)
+            dst_sz_m = dst_sz_1 if dst_sz_1.dtype == dst_m0.dtype else dst_sz_1.to(dst_m0.dtype)
+            src_m_sz = src_merge_sz if src_merge_sz.dtype == dst_m0.dtype else src_merge_sz.to(dst_m0.dtype)
+            out_met = src_m.new_empty((1, out_len, dm))
+            if cls_met is not None:
+                out_met[0, :1].copy_(cls_met[0])
+            if keep_len > 0 and keep_i is not None:
+                torch.index_select(src_m0, 0, keep_i, out=out_met[0, cls_len : cls_len + keep_len])
+            dst_m_view = out_met[0, cls_len + keep_len :]
+            torch.mul(dst_m0, dst_sz_m, out=dst_m_view)
+            dst_m_view.index_add_(0, dst_targets, src_m_merge * src_m_sz)
+            dst_m_view.div_(torch.linalg.vector_norm(dst_m_view, dim=-1, keepdim=True).clamp_min_(1e-6))
+        return _pack_ret(out_tok, r_actual, out_sz, out_met)
 
     scores = torch.bmm(src_m, dst_m.transpose(1, 2))
     node_max, node_idx = scores.max(dim=-1)
@@ -352,7 +421,25 @@ def tome_bipartite_merge(
             out_tok[:, :1].copy_(cls_tok)
         out_tok[:, cls_len : cls_len + keep_len].copy_(src_keep_b)
         out_tok[:, cls_len + keep_len :].copy_(dst_sum.to(tokens.dtype))
-        return out_tok, r_actual
+        out_met = None
+        if return_metric:
+            m_keep_idx = unmerge_pos.unsqueeze(-1).expand(-1, -1, dm)
+            m_merge_idx = merge_pos.unsqueeze(-1).expand(-1, -1, dm)
+            src_m_keep_b = torch.gather(src_m, dim=1, index=m_keep_idx)
+            src_m_merge_b = torch.gather(src_m, dim=1, index=m_merge_idx)
+            dst_m_sum = dst_m.clone()
+            dst_m_sum.scatter_add_(
+                dim=1,
+                index=dst_targets_b.unsqueeze(-1).expand(-1, -1, dm),
+                src=src_m_merge_b,
+            )
+            dst_m_sum.div_(torch.linalg.vector_norm(dst_m_sum, dim=-1, keepdim=True).clamp_min_(1e-6))
+            out_met = src_m.new_empty((b, out_len, dm))
+            if cls_met is not None:
+                out_met[:, :1].copy_(cls_met)
+            out_met[:, cls_len : cls_len + keep_len].copy_(src_m_keep_b)
+            out_met[:, cls_len + keep_len :].copy_(dst_m_sum)
+        return _pack_ret(out_tok, r_actual, None, out_met)
 
     assert work_sz is not None
     src_sz = work_sz[:, ::2, :]
@@ -379,9 +466,25 @@ def tome_bipartite_merge(
     out_tok[:, cls_len + keep_len :].copy_(dst_sum.to(tokens.dtype))
     out_sz[:, cls_len : cls_len + keep_len].copy_(src_keep_sz_b)
     out_sz[:, cls_len + keep_len :].copy_(dst_cnt)
-    if return_sizes:
-        return out_tok, r_actual, out_sz
-    return out_tok, r_actual
+    out_met = None
+    if return_metric:
+        src_m_keep_b = torch.gather(src_m, dim=1, index=unmerge_pos.unsqueeze(-1).expand(-1, -1, dm))
+        src_m_merge_b = torch.gather(src_m, dim=1, index=merge_pos.unsqueeze(-1).expand(-1, -1, dm))
+        dst_sz_m = dst_sz if dst_sz.dtype == dst_m.dtype else dst_sz.to(dst_m.dtype)
+        src_m_sz = src_merge_sz_b if src_merge_sz_b.dtype == dst_m.dtype else src_merge_sz_b.to(dst_m.dtype)
+        dst_m_sum = dst_m * dst_sz_m
+        dst_m_sum.scatter_add_(
+            dim=1,
+            index=dst_targets_b.unsqueeze(-1).expand(-1, -1, dm),
+            src=src_m_merge_b * src_m_sz,
+        )
+        dst_m_sum.div_(torch.linalg.vector_norm(dst_m_sum, dim=-1, keepdim=True).clamp_min_(1e-6))
+        out_met = src_m.new_empty((b, out_len, dm))
+        if cls_met is not None:
+            out_met[:, :1].copy_(cls_met)
+        out_met[:, cls_len : cls_len + keep_len].copy_(src_m_keep_b)
+        out_met[:, cls_len + keep_len :].copy_(dst_m_sum)
+    return _pack_ret(out_tok, r_actual, out_sz, out_met)
 
 
 def tome_hierarchical_merge(
@@ -418,7 +521,9 @@ def tome_hierarchical_merge(
         return tokens, 0
 
     cur_tok = tokens
-    cur_metric = metric
+    raw_metric = tokens if metric is None else metric
+    met_in = raw_metric if raw_metric.dtype == torch.float32 else raw_metric.float()
+    cur_metric = F.normalize(met_in, dim=-1, eps=1e-6)
     remaining = target_r
     total_removed = 0
     for s_idx in range(n_stages):
@@ -429,6 +534,7 @@ def tome_hierarchical_merge(
             break
         s_left = n_stages - s_idx
         step_r = max(1, (remaining + s_left - 1) // s_left)
+        need_next_metric = (s_idx < n_stages - 1) and (remaining > step_r or cur_nw > 2)
         if use_sizes:
             res = tome_bipartite_merge(
                 cur_tok,
@@ -437,18 +543,26 @@ def tome_hierarchical_merge(
                 metric=cur_metric,
                 size_weights=cur_sizes,
                 return_sizes=True,
+                metric_pre_normed=True,
+                return_metric=need_next_metric,
             )
-            cur_tok, rem, cur_sizes = res  # type: ignore[misc]
+            if need_next_metric:
+                cur_tok, rem, cur_sizes, cur_metric = res  # type: ignore[misc]
+            else:
+                cur_tok, rem, cur_sizes = res  # type: ignore[misc]
         else:
             res = tome_bipartite_merge(
                 cur_tok,
                 r=step_r,
                 keep_cls=keep_cls,
                 metric=cur_metric,
+                metric_pre_normed=True,
+                return_metric=need_next_metric,
             )
-            cur_tok, rem = res  # type: ignore[misc]
-        # Metric tensor only aligns with the first stage once tokens have merged.
-        cur_metric = None
+            if need_next_metric:
+                cur_tok, rem, cur_metric = res  # type: ignore[misc]
+            else:
+                cur_tok, rem = res  # type: ignore[misc]
         total_removed += int(rem)
         remaining -= int(rem)
         if rem == 0:

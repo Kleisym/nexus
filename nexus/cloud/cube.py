@@ -149,11 +149,11 @@ class NexusLocalCloudCube:
 
     async def start(self) -> dict[str, Any]:
         self.started_at = time.time()
-        new_workers: list[NexusWorkerServer] = []
-        for i in range(self.num_workers):
+
+        def _build_worker(i: int) -> NexusWorkerServer:
             port = (self.base_port + i) if self.base_port > 0 else 0
             wdir = os.path.join(self.vault_root, f"node-{i}")
-            srv = NexusWorkerServer(
+            return NexusWorkerServer(
                 host=self.host,
                 port=port,
                 node_id=f"nx-node-{i}",
@@ -163,7 +163,8 @@ class NexusLocalCloudCube:
                 require_auth=self.require_auth,
                 cluster_secret=self.cluster_secret,
             )
-            new_workers.append(srv)
+
+        new_workers = [_build_worker(i) for i in range(self.num_workers)]
 
         await asyncio.gather(*(srv.start() for srv in new_workers))
         self.workers.extend(new_workers)

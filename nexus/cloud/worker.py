@@ -539,9 +539,13 @@ class NexusWorkerServer:
         self._ping_cache_ts = now
         return raw
 
-    def _build_capabilities_payload(self, vt: dict[str, Any] | None = None) -> dict[str, Any]:
-        vault_tel = vt if vt is not None else self.vault.telemetry()
-        return {
+    def _build_capabilities_payload(
+        self,
+        vt: dict[str, Any] | None = None,
+        *,
+        include_vault: bool = True,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "node_id": self.node_id,
             "protocol": "NXC2",
             "ops": self.ops_completed,
@@ -552,8 +556,10 @@ class NexusWorkerServer:
             "shards_count": len(self.vault.all_keys()),
             "require_auth": self.require_auth,
             "crdt_digest": _crdt_digest_safe(self.crdt),
-            "vault": vault_tel,
         }
+        if include_vault:
+            payload["vault"] = vt if vt is not None else self.vault.telemetry()
+        return payload
 
     def _build_telemetry_dict(self, vt: dict[str, Any] | None = None) -> dict[str, Any]:
         vault_tel = vt if vt is not None else self.vault.telemetry()
@@ -714,7 +720,7 @@ class NexusWorkerServer:
             "capability_token": cap_dict,
             "session_ticket": ticket_out,
             "crdt_digest": _crdt_digest_safe(self.crdt),
-            "capabilities": self._build_capabilities_payload(vt),
+            "capabilities": self._build_capabilities_payload(vt, include_vault=False),
             "telemetry": self._build_telemetry_dict(vt),
         }
         sess = {
@@ -924,7 +930,7 @@ class NexusWorkerServer:
             "peer_public_key": None,
             "session_key": None,
             "mac_scheme": "hmac_sha256",
-            "same_host": False,
+            "same_host": (not self.require_auth and self.host in LOCAL_HOST_NAMES),
             "cap_token": None,
         }
 
@@ -979,14 +985,14 @@ class NexusWorkerServer:
                 rsp_payload: bytes | memoryview = b""
                 rsp_parts: Sequence[bytes | memoryview] | None = None
                 should_shutdown = False
-                resolved_shm: bytes | None = None
+                resolved_shm: bytes | memoryview | None = None
 
                 def _resolve_req_mac(body_ref: bytes | memoryview) -> bytes | memoryview | None:
                     nonlocal resolved_shm
                     if not hdr.is_shm_ref:
                         return None
                     s_name, s_off, s_len = unpack_shm_ref(body_ref)
-                    resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_bytes(s_off, s_len)
+                    resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_view(s_off, s_len)
                     return resolved_shm
 
                 self.inflight_ops += 1
@@ -1026,8 +1032,9 @@ class NexusWorkerServer:
                     if status == STATUS_OK and hdr.op != OP_AUTH_HANDSHAKE and hdr.is_shm_ref:
                         if resolved_shm is None:
                             s_name, s_off, s_len = unpack_shm_ref(payload)
-                            resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_bytes(s_off, s_len)
-                        payload = resolved_shm
+                            resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_view(s_off, s_len)
+                        # Copy once before cross-thread dispatch; OP_NXAR_PUT runs inline and copies once into immutable bytes.
+                        payload = resolved_shm if hdr.op == OP_NXAR_PUT else bytes(resolved_shm)
 
                     if status == STATUS_OK and hdr.op != OP_AUTH_HANDSHAKE:
                         if hdr.op == OP_CAP_RENEW:
@@ -1089,7 +1096,15 @@ class NexusWorkerServer:
                             status, rsp_payload = self._handle_peer_telemetry()
                         elif hdr.op == OP_NXAR_PUT:
                             key, desc, blob = unpack_nxar_put_payload(payload, copy=False)
-                            meta = self.vault.put_nxar_blob(key, blob, desc)
+                            try:
+                                meta = self.vault.put_nxar_blob(key, blob, desc)
+                            finally:
+                                if isinstance(desc, memoryview):
+                                    desc.release()
+                                if isinstance(blob, memoryview):
+                                    blob.release()
+                                desc = b""
+                                blob = b""
                             self._register_key(key)
                             rsp_payload = json.dumps(meta).encode("utf-8")
                         elif hdr.op == OP_NXAR_GET:
@@ -1134,22 +1149,33 @@ class NexusWorkerServer:
                     rsp_payload = str(exc).encode("utf-8")
                 finally:
                     self.inflight_ops = max(0, self.inflight_ops - 1)
+                    if isinstance(payload, memoryview):
+                        payload.release()
+                    if isinstance(resolved_shm, memoryview):
+                        resolved_shm.release()
+                    payload = b""
+                    resolved_shm = None
 
                 comp_ms = float((time.perf_counter() - t0) * 1000.0)
-                await self._send_response(
-                    writer,
-                    write_lock,
-                    hdr,
-                    status,
-                    rsp_flags,
-                    rsp_payload,
-                    comp_ms,
-                    sess["session_key"] if self.require_auth else None,
-                    rsp_parts=rsp_parts,
-                    mac_scheme=str(sess.get("mac_scheme", "hmac_sha256")),
-                    ctrl_flags=rsp_ctrl,
-                    mac_data=rsp_mac_data,
-                )
+                try:
+                    await self._send_response(
+                        writer,
+                        write_lock,
+                        hdr,
+                        status,
+                        rsp_flags,
+                        rsp_payload,
+                        comp_ms,
+                        sess["session_key"] if self.require_auth else None,
+                        rsp_parts=rsp_parts,
+                        mac_scheme=str(sess.get("mac_scheme", "hmac_sha256")),
+                        ctrl_flags=rsp_ctrl,
+                        mac_data=rsp_mac_data,
+                    )
+                finally:
+                    if isinstance(rsp_mac_data, memoryview):
+                        rsp_mac_data.release()
+                        rsp_mac_data = None
 
                 if should_shutdown and self._stop_event is not None:
                     self._stop_event.set()

@@ -333,7 +333,20 @@ void fsync_dir_best_effort(const std::filesystem::path& dir) noexcept {
 #endif
 }
 
-using BlobPtr = std::shared_ptr<const std::vector<uint8_t>>;
+struct RawBlob {
+    std::unique_ptr<uint8_t[]> buf;
+    size_t len = 0u;
+
+    RawBlob() = default;
+    explicit RawBlob(size_t n) : buf(n > 0u ? new uint8_t[n] : nullptr), len(n) {}
+
+    const uint8_t* data() const noexcept { return buf.get(); }
+    uint8_t* data() noexcept { return buf.get(); }
+    size_t size() const noexcept { return len; }
+    bool empty() const noexcept { return len == 0u; }
+};
+
+using BlobPtr = std::shared_ptr<const RawBlob>;
 
 struct LruEntry {
     uint64_t key_id = 0ull;
@@ -735,12 +748,11 @@ NEXUS_API int32_t nexus_async_vault_put_async(
 
     BlobPtr blob;
     try {
-        auto vec = std::make_shared<std::vector<uint8_t>>();
+        auto raw = std::make_shared<RawBlob>(static_cast<size_t>(len));
         if (len > 0ull) {
-            vec->resize(static_cast<size_t>(len));
-            std::memcpy(vec->data(), data, static_cast<size_t>(len));
+            std::memcpy(raw->data(), data, static_cast<size_t>(len));
         }
-        blob = std::move(vec);
+        blob = std::move(raw);
     } catch (...) {
         return -1;
     }
@@ -881,12 +893,11 @@ NEXUS_API int64_t nexus_async_vault_get(
     BlobPtr promote;
     if (h->l1_budget_bytes > 0ull && decoded_len <= h->l1_budget_bytes) {
         try {
-            auto vec = std::make_shared<std::vector<uint8_t>>();
+            auto raw = std::make_shared<RawBlob>(static_cast<size_t>(decoded_len));
             if (decoded_len > 0ull) {
-                vec->resize(static_cast<size_t>(decoded_len));
-                std::memcpy(vec->data(), dst, static_cast<size_t>(decoded_len));
+                std::memcpy(raw->data(), dst, static_cast<size_t>(decoded_len));
             }
-            promote = std::move(vec);
+            promote = std::move(raw);
         } catch (...) {
             promote.reset();
         }

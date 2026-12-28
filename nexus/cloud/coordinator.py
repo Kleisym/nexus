@@ -234,7 +234,13 @@ class NexusCloudCoordinator:
             if sock is not None:
                 tune_tcp_socket(sock)
         peer = PeerConnection(
-            node_id=node_id, host=host, port=port, reader=reader, writer=writer, alive=True
+            node_id=node_id,
+            host=host,
+            port=port,
+            reader=reader,
+            writer=writer,
+            alive=True,
+            same_host=(not self.require_auth and host in LOCAL_HOST_NAMES),
         )
         peer.reader_task = asyncio.create_task(self._peer_reader_loop(peer))
         self.peers[node_id] = peer
@@ -288,6 +294,7 @@ class NexusCloudCoordinator:
         ctrl_flags: int = 0,
         timeout: float = 15.0,
         traffic_kind: str | None = None,
+        _shm_ref_override: tuple[bytes, memoryview] | None = None,
     ) -> tuple[Nxc2Header, bytes | memoryview]:
         if not peer.alive or peer.writer is None:
             raise ConnectionError(f"Peer {peer.node_id} is quarantined")
@@ -304,7 +311,11 @@ class NexusCloudCoordinator:
         eff_payload: bytes | memoryview = payload
         eff_parts: Sequence[bytes | memoryview] | None = payload_parts
 
-        if peer.same_host and op == OP_NXAR_PUT:
+        if _shm_ref_override is not None:
+            eff_ctrl |= FLAG_SHM_REF
+            eff_payload, mac_data = _shm_ref_override
+            eff_parts = None
+        elif peer.same_host and op == OP_NXAR_PUT:
             src_parts = (
                 tuple(p for p in payload_parts if p)
                 if payload_parts is not None
@@ -341,6 +352,9 @@ class NexusCloudCoordinator:
             nonce=req_nonce,
             mac_data=mac_data,
         )
+        if _shm_ref_override is None and isinstance(mac_data, memoryview):
+            mac_data.release()
+            mac_data = None
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[tuple[Nxc2Header, bytes]] = loop.create_future()
         peer.pending[rid] = fut
@@ -361,6 +375,7 @@ class NexusCloudCoordinator:
 
         peer.inflight += 1
         timer: asyncio.TimerHandle | None = None
+        resolved_shm: bytes | memoryview | None = None
         try:
             async with peer.write_lock:
                 write_frame_parts(peer.writer, parts, body_len)
@@ -379,14 +394,13 @@ class NexusCloudCoordinator:
             if timeout and timeout > 0.0:
                 timer = loop.call_later(timeout, _on_timeout)
             rsp_hdr, rsp_body = await fut
-            resolved_shm: bytes | None = None
 
             def _resolve_rsp_mac(body_ref: bytes | memoryview) -> bytes | memoryview | None:
                 nonlocal resolved_shm
                 if not rsp_hdr.is_shm_ref:
                     return None
                 s_name, s_off, s_len = unpack_shm_ref(body_ref)
-                resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_bytes(s_off, s_len)
+                resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_view(s_off, s_len)
                 return resolved_shm
 
             if use_session_key is not None and rsp_hdr.is_signed:
@@ -406,14 +420,30 @@ class NexusCloudCoordinator:
             if rsp_hdr.is_shm_ref:
                 if resolved_shm is None:
                     s_name, s_off, s_len = unpack_shm_ref(rsp_body)
-                    resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_bytes(s_off, s_len)
-                rsp_body = resolved_shm
+                    resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_view(s_off, s_len)
+                # OP_NXAR_GET copies once into immutable bytes inside unpack_nxar_get_response.
+                if op == OP_NXAR_GET:
+                    rsp_body = resolved_shm
+                    resolved_shm = None
+                else:
+                    rsp_body = bytes(resolved_shm)
+                    if isinstance(resolved_shm, memoryview):
+                        resolved_shm.release()
+                        resolved_shm = None
+            elif isinstance(resolved_shm, memoryview):
+                resolved_shm.release()
+                resolved_shm = None
             if rsp_hdr.flags & FLAG_ERR:
+                err_preview = bytes(rsp_body[:160])
+                if isinstance(rsp_body, memoryview):
+                    rsp_body.release()
                 raise RuntimeError(
-                    f"Peer {peer.node_id} returned status={rsp_hdr.status}: {bytes(rsp_body[:160])!r}"
+                    f"Peer {peer.node_id} returned status={rsp_hdr.status}: {err_preview!r}"
                 )
             return rsp_hdr, rsp_body
         except Exception:
+            if isinstance(resolved_shm, memoryview):
+                resolved_shm.release()
             peer.pending.pop(rid, None)
             self._req_traffic_kind.pop((peer.node_id, rid), None)
             raise
@@ -619,12 +649,34 @@ class NexusCloudCoordinator:
         blob_mv = memoryview(blob)
         meta_hdr = struct.pack("<HHI", len(key_b), len(desc_mv), len(blob_mv))
         parts: tuple[bytes | memoryview, ...] = (meta_hdr, key_b, desc_mv, blob_mv)
-        await asyncio.gather(
-            *(
-                self._rpc(self.peers[nid], op=OP_NXAR_PUT, payload_parts=parts, timeout=30.0, traffic_kind="upload")
-                for nid in targets
+        raw_len = len(meta_hdr) + len(key_b) + len(desc_mv) + len(blob_mv)
+        shm_override: tuple[bytes, memoryview] | None = None
+        if raw_len >= SHM_THRESHOLD_BYTES and any(
+            nid in self.peers and self.peers[nid].same_host for nid in targets
+        ):
+            slab = self._ensure_shm_tx()
+            slot = slab.write(parts)
+            if slot is not None:
+                off, sz = slot
+                # Write SHM slot once; _rpc still authenticates each replica with its own (req_id, nonce, aad, session_key).
+                shm_override = (pack_shm_ref(slab.name, off, sz), slab.read_view(off, sz))
+        try:
+            await asyncio.gather(
+                *(
+                    self._rpc(
+                        self.peers[nid],
+                        op=OP_NXAR_PUT,
+                        payload_parts=None if (shm_override is not None and self.peers[nid].same_host) else parts,
+                        timeout=30.0,
+                        traffic_kind="upload",
+                        _shm_ref_override=shm_override if self.peers[nid].same_host else None,
+                    )
+                    for nid in targets
+                )
             )
-        )
+        finally:
+            if shm_override is not None:
+                shm_override[1].release()
         self.nxar_placement[key] = targets
         if hasattr(self.crdt, "add_shard_owner") and callable(self.crdt.add_shard_owner):
             for t_nid in targets:
@@ -650,7 +702,11 @@ class NexusCloudCoordinator:
                 _, body = await self._rpc(
                     peer, op=OP_NXAR_GET, payload=key.encode("utf-8"), timeout=15.0, traffic_kind="infer"
                 )
-                return unpack_nxar_get_response(body)
+                try:
+                    return unpack_nxar_get_response(body)
+                finally:
+                    if isinstance(body, memoryview):
+                        body.release()
             except Exception as exc:
                 last_err = exc
         if self.local_vault is not None:

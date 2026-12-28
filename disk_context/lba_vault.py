@@ -285,8 +285,30 @@ class LbaKvVault:
         # Async write-behind daemon queue state (zero fsync on inference path)
         self._async_lock = threading.Lock()
         self._async_cond = threading.Condition(self._async_lock)
-        self._async_queue: OrderedDict[int, tuple[PageRecord, bytes, bytes]] = OrderedDict()
+        # Queue value: (rec, raw_or_none, content_hash, deferred_pair_or_none)
+        self._async_queue: OrderedDict[
+            int,
+            tuple[
+                PageRecord,
+                Optional[bytes],
+                bytes,
+                Optional[
+                    tuple[
+                        Callable[[], tuple[int, bytes, int, dict[str, Any]]],
+                        Optional[Callable[[int, int, dict[str, Any]], None]],
+                    ]
+                ],
+            ],
+        ] = OrderedDict()
         self._async_pending: dict[int, tuple[PageRecord, bytes]] = {}
+        self._async_deferred: dict[
+            int,
+            tuple[
+                PageRecord,
+                Callable[[], tuple[int, bytes, int, dict[str, Any]]],
+                Optional[Callable[[int, int, dict[str, Any]], None]],
+            ],
+        ] = {}
         self._async_thread: Optional[threading.Thread] = None
         self._async_stop: bool = False
         self._async_error: Optional[BaseException] = None
@@ -1264,7 +1286,21 @@ class LbaKvVault:
     @property
     def pending_async_writes(self) -> int:
         with self._async_lock:
-            return len(self._async_queue) + len(self._async_pending)
+            return len(self._async_pending) + len(self._async_deferred)
+
+    def _wait_if_deferred(self, page_ids: Sequence[int]) -> None:
+        if not self._async_deferred:
+            return
+        with self._async_cond:
+            if not self._async_deferred:
+                return
+            for pid in page_ids:
+                while pid in self._async_deferred:
+                    if self._async_error is not None:
+                        err = self._async_error
+                        self._async_error = None
+                        raise RuntimeError(f"Async vault writer failed: {err}") from err
+                    self._async_cond.wait()
 
     def _ensure_async_worker_locked(self) -> None:
         if self._async_thread is not None and self._async_thread.is_alive():
@@ -1280,28 +1316,79 @@ class LbaKvVault:
 
     def _async_writer_loop(self) -> None:
         while True:
-            batch: list[tuple[int, PageRecord, bytes, bytes]] = []
+            raw_batch: list[tuple[int, PageRecord, Optional[bytes], bytes, Optional[tuple[Callable[[], tuple[int, bytes, int, dict[str, Any]]], Optional[Callable[[int, int, dict[str, Any]], None]]]]]] = []
             with self._async_cond:
                 while not self._async_queue and not self._async_stop:
                     self._async_cond.wait()
                 if not self._async_queue and self._async_stop:
                     break
-                while self._async_queue and len(batch) < 64:
-                    pid, (rec, raw, c_hash) = self._async_queue.popitem(last=False)
-                    batch.append((pid, rec, raw, c_hash))
+                while self._async_queue and len(raw_batch) < 64:
+                    pid, (rec, raw, c_hash, deferred_fns) = self._async_queue.popitem(last=False)
+                    raw_batch.append((pid, rec, raw, c_hash, deferred_fns))
+
+            commit_batch: list[tuple[int, PageRecord, bytes, bytes]] = []
+            for pid, rec, raw, c_hash, deferred_fns in raw_batch:
+                if deferred_fns is None:
+                    assert raw is not None
+                    commit_batch.append((pid, rec, raw, c_hash))
+                    continue
+                encode_fn, on_encoded = deferred_fns
+                with self._async_cond:
+                    if pid not in self._async_deferred:
+                        continue
+                try:
+                    codec_id, raw_enc, p_crc, stats = encode_fn()
+                    c_hash_enc = _content_hash(
+                        rec.mode_id,
+                        int(codec_id),
+                        rec.num_kv_heads,
+                        rec.num_tokens,
+                        rec.head_dim,
+                        raw_enc,
+                    )
+                except BaseException as exc:
+                    with self._async_cond:
+                        if self._async_error is None:
+                            self._async_error = exc
+                        self._async_deferred.pop(pid, None)
+                        self._async_pending.pop(pid, None)
+                        self._async_cond.notify_all()
+                    continue
+
+                rec_enc = rec.copy()
+                rec_enc.codec_id = int(codec_id)
+                rec_enc.physical_bytes = len(raw_enc)
+                rec_enc.payload_crc32 = int(p_crc) & 0xFFFFFFFF
+                rec_enc.offset = -1
+                with self._async_cond:
+                    if pid not in self._async_deferred:
+                        continue
+                    self._async_pending[pid] = (rec_enc.copy(), raw_enc)
+                    if on_encoded is not None:
+                        try:
+                            on_encoded(pid, int(codec_id), stats)
+                        except BaseException as exc:
+                            if self._async_error is None:
+                                self._async_error = exc
+                    self._async_deferred.pop(pid, None)
+                    self._async_cond.notify_all()
+                commit_batch.append((pid, rec_enc, raw_enc, c_hash_enc))
+
+            if not commit_batch:
+                continue
             try:
-                self._commit_async_batch(batch)
+                self._commit_async_batch(commit_batch)
             except BaseException as exc:
                 with self._async_cond:
                     if self._async_error is None:
                         self._async_error = exc
-                    for pid, _rec, _raw, _ch in batch:
+                    for pid, _rec, _raw, _ch in commit_batch:
                         self._async_pending.pop(pid, None)
                     self._async_cond.notify_all()
                 continue
             with self._async_cond:
-                self._async_flushed += len(batch)
-                for pid, _rec, _raw, _ch in batch:
+                self._async_flushed += len(commit_batch)
+                for pid, _rec, _raw, _ch in commit_batch:
                     self._async_pending.pop(pid, None)
                 self._async_cond.notify_all()
 
@@ -1479,7 +1566,63 @@ class LbaKvVault:
 
         with self._async_cond:
             self._async_pending[pid] = (rec.copy(), raw)
-            self._async_queue[pid] = (rec.copy(), raw, c_hash)
+            self._async_queue[pid] = (rec.copy(), raw, c_hash, None)
+            self._async_enqueued += 1
+            self._ensure_async_worker_locked()
+            self._async_cond.notify()
+        return pid
+
+    def append_page_deferred(
+        self,
+        *,
+        mode_id: int,
+        num_tokens: int,
+        num_kv_heads: int,
+        head_dim: int,
+        logical_bytes: int,
+        encode_fn: Callable[[], tuple[int, bytes, int, dict[str, Any]]],
+        on_encoded: Optional[Callable[[int, int, dict[str, Any]], None]] = None,
+        layer_idx: int = 0,
+        pinned: bool = False,
+        page_id: Optional[int] = None,
+    ) -> int:
+        """Enqueue raw page encode+CRC32+BLAKE2b-128+framing+WAL onto ``dkv-async-writer``."""
+        if self.read_only:
+            raise PermissionError("LbaKvVault is opened read-only")
+        if self._closed:
+            raise RuntimeError("LbaKvVault is closed")
+
+        with self._meta_lock:
+            if page_id is None:
+                pid = self._next_page_id
+                self._next_page_id += 1
+            else:
+                pid = int(page_id)
+                self._next_page_id = max(self._next_page_id, pid + 1)
+
+            rec = PageRecord(
+                page_id=pid,
+                offset=-1,  # Sentinel: deferred in _async_deferred / _async_pending until committed
+                layer_idx=int(layer_idx),
+                mode_id=int(mode_id),
+                codec_id=CODEC_RAW,
+                num_tokens=int(num_tokens),
+                num_kv_heads=int(num_kv_heads),
+                head_dim=int(head_dim),
+                logical_bytes=int(logical_bytes),
+                physical_bytes=0,
+                payload_crc32=0,
+                pin_count=1 if pinned else 0,
+                last_access_ns=time.monotonic_ns(),
+            )
+            old = self._records.pop(pid, None)
+            if old is not None and old.offset >= 0:
+                self._dec_phys_ref_locked(old)
+            self._records[pid] = rec
+
+        with self._async_cond:
+            self._async_deferred[pid] = (rec.copy(), encode_fn, on_encoded)
+            self._async_queue[pid] = (rec.copy(), None, b"", (encode_fn, on_encoded))
             self._async_enqueued += 1
             self._ensure_async_worker_locked()
             self._async_cond.notify()
@@ -1489,7 +1632,7 @@ class LbaKvVault:
         """Wait until all enqueued async page writes are drained to the slab & WAL."""
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         with self._async_cond:
-            while self._async_queue or self._async_pending:
+            while self._async_queue or self._async_pending or self._async_deferred:
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
                     return False
@@ -1508,7 +1651,9 @@ class LbaKvVault:
         deleted = False
         with self._async_cond:
             self._async_queue.pop(pid, None)
+            self._async_deferred.pop(pid, None)
             self._async_pending.pop(pid, None)
+            self._async_cond.notify_all()
         with self._write_lock:
             with self._meta_lock:
                 rec = self._records.get(pid)
@@ -1678,6 +1823,7 @@ class LbaKvVault:
     def read_page(self, page_id: int) -> RawPageFrame:
         """Read and verify header + payload CRC32 for ``page_id`` (checks async queue first)."""
         pid = int(page_id)
+        self._wait_if_deferred((pid,))
         with self._async_lock:
             pend = self._async_pending.get(pid)
         if pend is not None:
@@ -1748,6 +1894,7 @@ class LbaKvVault:
         if not req_pids:
             return []
 
+        self._wait_if_deferred(req_pids)
         verified_by_pid: dict[int, RawPageFrame] = {}
         with self._async_lock:
             for pid in req_pids:

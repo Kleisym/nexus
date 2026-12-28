@@ -369,17 +369,52 @@ class NexusSpecEngine:
                         if rem_len > 0:
                             re_tail = ctx[-16:]
                             re_cand, re_mlen = self.sam.propose(re_tail, max_len=rem_len, min_match=2)
+                            ext: list[int]
                             if re_cand and re_mlen >= 2:
-                                cur_cand = re_cand
-                                i = 0
-                                continue
-                            h_cand, _ = self.hyper_sam.propose_chain(
-                                re_tail,
-                                max_len=rem_len,
-                                skip_live_sam=True,
-                            )
-                            if h_cand:
-                                cur_cand = h_cand
+                                ext = list(re_cand[:rem_len])
+                            else:
+                                h_cand, _ = self.hyper_sam.propose_chain(
+                                    re_tail,
+                                    max_len=rem_len,
+                                    skip_live_sam=True,
+                                )
+                                ext = list(h_cand[:rem_len]) if h_cand else []
+                            if len(ext) < rem_len:
+                                ngram2 = getattr(self.hyper_sam, "ngram2", None)
+                                sim_ctx = re_tail + ext
+                                while len(ext) < rem_len:
+                                    nxt_tok: Optional[int] = None
+                                    if len(sim_ctx) >= 3:
+                                        nd3 = ngram3.get((int(sim_ctx[-3]), int(sim_ctx[-2]), int(sim_ctx[-1])))
+                                        if nd3:
+                                            bt3, bc3 = max(nd3.items(), key=lambda kv: kv[1])
+                                            tot3 = sum(nd3.values())
+                                            if bc3 >= 1 and (bc3 / max(1, tot3)) >= 0.5:
+                                                nxt_tok = int(bt3)
+                                    if nxt_tok is None and ngram2 and len(sim_ctx) >= 2:
+                                        nd2 = ngram2.get((int(sim_ctx[-2]), int(sim_ctx[-1])))
+                                        if nd2:
+                                            bt2, bc2 = max(nd2.items(), key=lambda kv: kv[1])
+                                            tot2 = sum(nd2.values())
+                                            if bc2 >= 1 and (bc2 / max(1, tot2)) >= 0.5:
+                                                nxt_tok = int(bt2)
+                                    if nxt_tok is None:
+                                        s_len = len(sim_ctx)
+                                        max_p = min(s_len // 2, 16)
+                                        for p in range(1, max_p + 1):
+                                            if p == 1:
+                                                if s_len >= 3 and sim_ctx[-1] == sim_ctx[-2] == sim_ctx[-3]:
+                                                    nxt_tok = int(sim_ctx[-1])
+                                                    break
+                                            elif sim_ctx[s_len - p :] == sim_ctx[s_len - 2 * p : s_len - p]:
+                                                nxt_tok = int(sim_ctx[s_len - p])
+                                                break
+                                    if nxt_tok is None:
+                                        break
+                                    ext.append(nxt_tok)
+                                    sim_ctx.append(nxt_tok)
+                            if ext:
+                                cur_cand = ext
                                 i = 0
                                 continue
                         i += 1
@@ -671,7 +706,8 @@ class NexusSpecEngine:
     ) -> list[int] | tuple[list[int], dict[str, Any]]:
         """Generate up to `max_new_tokens` tokens with exact `KL == 0` linear verification."""
         eff_max_draft = self.max_draft if max_draft is None else max(1, int(max_draft))
-        eff_max_streak_cap = max(eff_max_draft, min(32, eff_max_draft * 4))
+        base_streak_cap = max(eff_max_draft, min(32, eff_max_draft * 4))
+        high_streak_cap = max(eff_max_draft, min(64, eff_max_draft * 8))
         use_adaptive = self.adaptive_horizon if adaptive_horizon is None else bool(adaptive_horizon)
         eff_has_recurrent = self.has_recurrent_state if has_recurrent_state is None else bool(has_recurrent_state)
         eff_ssm_bytes = self.ssm_state_bytes if ssm_state_bytes is None else max(0, int(ssm_state_bytes))
@@ -747,8 +783,8 @@ class NexusSpecEngine:
                 sam_cand, sam_mlen = self.sam.propose(seq_tail, max_len=k, min_match=2)
                 if sam_cand:
                     sam_cand = self._validate_sam_continuation(seq_tail, sam_cand, k)
-                if len(sam_cand) == k and sam_mlen >= 3:
-                    draft = sam_cand
+                if sam_mlen >= 3 and len(sam_cand) >= min(k, max(4, k // 2)):
+                    draft = sam_cand[:k]
                     used_strat = "sam"
                     arm_name = "sam"
                 else:
@@ -797,19 +833,6 @@ class NexusSpecEngine:
                 rng=rng,
             )
             total_accepted += accepted
-            if draft:
-                strategy_hits[used_strat] += accepted
-                self.bandit.update(used_strat, accepted=accepted, drafted=len(draft), draft_ms=td_ms)
-                if use_adaptive:
-                    if accepted == len(draft):
-                        accept_streak += 1
-                        cur_cap = min(eff_max_streak_cap, eff_max_draft * (1 + accept_streak))
-                    else:
-                        accept_streak = 0
-                        cur_cap = eff_max_draft
-            elif use_adaptive:
-                accept_streak = 0
-                cur_cap = eff_max_draft
             self._update_breakeven_gate(
                 draft_len=len(draft),
                 emitted_len=len(emitted),
@@ -817,6 +840,23 @@ class NexusSpecEngine:
                 verify_ms=tv_ms,
                 verify_calls=verify_calls,
             )
+            if draft:
+                strategy_hits[used_strat] += accepted
+                self.bandit.update(used_strat, accepted=accepted, drafted=len(draft), draft_ms=td_ms)
+                if use_adaptive:
+                    if accepted == len(draft):
+                        accept_streak += 1
+                        if bypass_reason is None and (accept_streak >= 2 or self.ema_alpha >= 0.85):
+                            # Geometric progression: 8 -> 16 -> 40 -> 64 (64 tokens in 3 verify calls).
+                            cur_cap = min(high_streak_cap, eff_max_draft * (1 + accept_streak * accept_streak))
+                        else:
+                            cur_cap = min(base_streak_cap, eff_max_draft * (1 + accept_streak))
+                    else:
+                        accept_streak = 0
+                        cur_cap = eff_max_draft
+            elif use_adaptive:
+                accept_streak = 0
+                cur_cap = eff_max_draft
 
             stopped = False
             accepted_emit: list[int] = []
@@ -915,8 +955,10 @@ class NexusSpecEngine:
         )
         eff_max_depth = max(1, int(max_depth))
         eff_max_nodes = min(63, max(2, int(max_nodes)))
-        eff_depth_cap = max(eff_max_depth, min(32, eff_max_depth * 4))
-        eff_node_cap = min(63, max(eff_max_nodes, eff_max_nodes * 4))
+        base_depth_cap = max(eff_max_depth, min(32, eff_max_depth * 4))
+        high_depth_cap = max(eff_max_depth, 62) if eff_max_depth <= 62 else 62
+        base_node_cap = min(63, max(eff_max_nodes, eff_max_nodes * 4))
+        high_node_cap = min(63, max(eff_max_nodes, eff_max_nodes * 8))
         cur_max_depth = eff_max_depth
         cur_max_nodes = eff_max_nodes
         accept_streak = 0
@@ -993,18 +1035,6 @@ class NexusSpecEngine:
             )
             accepted_draft = max(0, len(accepted_nodes) - 1)
             total_accepted += accepted_draft
-            if use_adaptive:
-                if draft_nodes > 0 and accepted_draft >= min(cur_max_depth, rem):
-                    accept_streak += 1
-                    cur_max_depth = min(eff_depth_cap, eff_max_depth * (1 + accept_streak))
-                    cur_max_nodes = min(
-                        eff_node_cap,
-                        max(cur_max_depth + 1, eff_max_nodes * (1 + accept_streak)),
-                    )
-                else:
-                    accept_streak = 0
-                    cur_max_depth = eff_max_depth
-                    cur_max_nodes = eff_max_nodes
             self._update_breakeven_gate(
                 draft_len=draft_nodes,
                 emitted_len=len(emitted),
@@ -1012,6 +1042,26 @@ class NexusSpecEngine:
                 verify_ms=tv_ms,
                 verify_calls=verify_calls,
             )
+            if use_adaptive:
+                if draft_nodes > 0 and accepted_draft >= min(cur_max_depth, rem):
+                    accept_streak += 1
+                    if bypass_reason is None and (accept_streak >= 2 or self.ema_alpha >= 0.85):
+                        scale = 1 + accept_streak * accept_streak
+                        cur_max_depth = min(high_depth_cap, eff_max_depth * scale)
+                        cur_max_nodes = min(
+                            high_node_cap,
+                            max(cur_max_depth + 1, eff_max_nodes * scale),
+                        )
+                    else:
+                        cur_max_depth = min(base_depth_cap, eff_max_depth * (1 + accept_streak))
+                        cur_max_nodes = min(
+                            base_node_cap,
+                            max(cur_max_depth + 1, eff_max_nodes * (1 + accept_streak)),
+                        )
+                else:
+                    accept_streak = 0
+                    cur_max_depth = eff_max_depth
+                    cur_max_nodes = eff_max_nodes
 
             prefix_len = max(0, len(seq) - 1)
             copies = compact_kv_indices(prefix_len, accepted_nodes)

@@ -17,7 +17,7 @@ or any external CLI engine) is allowed to consume.
   `NEXUS_DISK_CONTEXT_RAM_PAGES`, `NEXUS_DISK_CONTEXT_DIR`,
   `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`,
   `TORCH_NUM_THREADS`, `LLAMA_ARG_THREADS`, and clears GPU visibility env vars
-  in `--gpu-mode cpu`. As of **NEXUS v33.0 NOVA**, `nexus.native_ffi`,
+  in `--gpu-mode cpu`. As of **NEXUS v34.0 PULSAR**, `nexus.native_ffi`,
   `nexus.mobile_sparse`, `nexus.accelerate`, and `nexus.engine` automatically
   honor these env vars (including heterogeneous big.LITTLE core affinity via
   `nexus_set_core_policy`) when explicit arguments are omitted.

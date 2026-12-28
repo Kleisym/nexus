@@ -356,16 +356,17 @@ class _MetadataTable:
         start_tok: int,
         codec_id: int,
         tier: int,
-        stats: dict[str, Any],
+        stats: Optional[dict[str, Any]],
     ) -> int:
         self.ensure_room(1)
         idx = self.count
-        self.k_mean[idx] = stats["k_mean"]
-        self.r_sphere[idx] = stats["r_sphere"]
-        self.r_quant[idx] = stats["r_quant"]
-        self.r_eff[idx] = stats["r_eff"]
-        self.k_min[idx] = stats["k_min"]
-        self.k_max[idx] = stats["k_max"]
+        if stats is not None:
+            self.k_mean[idx] = stats["k_mean"]
+            self.r_sphere[idx] = stats["r_sphere"]
+            self.r_quant[idx] = stats["r_quant"]
+            self.r_eff[idx] = stats["r_eff"]
+            self.k_min[idx] = stats["k_min"]
+            self.k_max[idx] = stats["k_max"]
         self.page_lens[idx] = np.uint32(num_tokens)
         self.page_ids[idx] = np.uint64(page_id)
         self.page_tier[idx] = np.uint8(tier)
@@ -373,6 +374,28 @@ class _MetadataTable:
         self.page_start_tok[idx] = np.uint64(start_tok)
         self.count += 1
         return idx
+
+    def update_stats(self, page_id: int, codec_id: int, stats: dict[str, Any]) -> bool:
+        """Populate deferred page geometry stats and codec ID once async encode completes."""
+        n = self.count
+        if n <= 0:
+            return False
+        target = np.uint64(page_id)
+        if self.page_ids[n - 1] == target:
+            idx = n - 1
+        else:
+            matches = np.nonzero(self.page_ids[:n] == target)[0]
+            if matches.size == 0:
+                return False
+            idx = int(matches[0])
+        self.k_mean[idx] = stats["k_mean"]
+        self.r_sphere[idx] = stats["r_sphere"]
+        self.r_quant[idx] = stats["r_quant"]
+        self.r_eff[idx] = stats["r_eff"]
+        self.k_min[idx] = stats["k_min"]
+        self.k_max[idx] = stats["k_max"]
+        self.page_codec[idx] = np.uint8(codec_id)
+        return True
 
     def pop_last(self) -> int:
         if self.count <= 0:
@@ -573,6 +596,11 @@ class DiskContextStore:
         # Internal suppression set while deleting superseded pages during compact/crop
         self._suppress_evict_pids: set[int] = set()
 
+        # Deferred async-encode stats handoff (leaf lock, never holds vault locks)
+        self._stats_lock = threading.Lock()
+        self._pending_stats_pids: set[int] = set()
+        self._ready_stats: list[tuple[int, int, dict[str, Any]]] = []
+
         # Cached contiguous NexusDiskPageDesc NumPy array synced lazily on vault.slab_epoch
         self._desc_cache_arr: np.ndarray = np.empty(0, dtype=_PAGE_DESC_DTYPE)
         self._desc_cache_epoch: int = -1
@@ -602,6 +630,8 @@ class DiskContextStore:
         pid = int(page_id)
         if pid in self._suppress_evict_pids:
             return
+        with self._stats_lock:
+            self._pending_stats_pids.discard(pid)
         self._l1.pop(pid, None)
         ev = self._l2.pop(pid, None)
         if ev is not None:
@@ -777,16 +807,51 @@ class DiskContextStore:
             )
         raise ValueError(f"Unsupported KV ndim={out.ndim}")
 
+    def _apply_ready_stats(self) -> None:
+        with self._stats_lock:
+            if not self._ready_stats:
+                return
+            ready = self._ready_stats
+            self._ready_stats = []
+            for pid, _cid, _st in ready:
+                self._pending_stats_pids.discard(pid)
+        for pid, cid, st in ready:
+            self._meta.update_stats(pid, cid, st)
+
     # ------------------------------------------------------------------
-    # Tiered L1/L2 insertion & eviction
+    # Tiered L1/L2 insertion & eviction (stores BF16 uint16 directly for bf16_exact)
     # ------------------------------------------------------------------
-    def _l1_put(self, page_id: int, k_f32: np.ndarray, v_f32: np.ndarray) -> None:
+    def _l1_put(
+        self, page_id: int, k_arr: np.ndarray, v_arr: np.ndarray, *, copy: bool = True
+    ) -> None:
         if self.config.ram_pages <= 0:
             return
-        self._l1[page_id] = (k_f32, v_f32)
+        if self.mode == MODE_BF16_EXACT:
+            k_store = f32_to_bf16_u16(k_arr) if k_arr.dtype != np.uint16 else (k_arr.copy() if copy else k_arr)
+            v_store = f32_to_bf16_u16(v_arr) if v_arr.dtype != np.uint16 else (v_arr.copy() if copy else v_arr)
+        else:
+            k_store = k_arr.copy() if copy else k_arr
+            v_store = v_arr.copy() if copy else v_arr
+        self._l1[page_id] = (k_store, v_store)
         self._l1.move_to_end(page_id)
         while len(self._l1) > self.config.ram_pages:
             self._l1.popitem(last=False)
+
+    def _l1_get_f32(self, page_id: int) -> tuple[np.ndarray, np.ndarray]:
+        self._l1.move_to_end(page_id)
+        self.pages_read_from_l1 += 1
+        k_arr, v_arr = self._l1[page_id]
+        if k_arr.dtype == np.uint16:
+            return bf16_u16_to_f32(k_arr), bf16_u16_to_f32(v_arr)
+        return k_arr, v_arr
+
+    def _l1_get_bf16_u16(self, page_id: int) -> tuple[np.ndarray, np.ndarray]:
+        self._l1.move_to_end(page_id)
+        self.pages_read_from_l1 += 1
+        k_arr, v_arr = self._l1[page_id]
+        if k_arr.dtype == np.uint16:
+            return k_arr, v_arr
+        return f32_to_bf16_u16(k_arr), f32_to_bf16_u16(v_arr)
 
     def _l2_put(
         self, page_id: int, codec_id: int, payload: bytes, crc32: int, n_tok: int
@@ -811,6 +876,63 @@ class DiskContextStore:
     # ------------------------------------------------------------------
     def _spill_page(self, k_htd: np.ndarray, v_htd: np.ndarray, *, start_tok: int) -> int:
         n_tok = int(k_htd.shape[1])
+        # True async write-behind path: keep BF16 uint16 in _l1 and offload encode/CRC32/BLAKE2b-128/WAL
+        if (
+            self.config.async_write_behind
+            and self.mode == MODE_BF16_EXACT
+            and self._l2_budget_bytes == 0
+        ):
+            k_snap = (
+                k_htd.copy()
+                if k_htd.dtype == np.uint16
+                else f32_to_bf16_u16(k_htd)
+            )
+            v_snap = (
+                v_htd.copy()
+                if v_htd.dtype == np.uint16
+                else f32_to_bf16_u16(v_htd)
+            )
+            logical_bytes = int(k_snap.nbytes + v_snap.nbytes)
+            comp_profile = self.config.compression_profile
+
+            def _encode_deferred() -> tuple[int, bytes, int, dict[str, Any]]:
+                return encode_kv_page(
+                    k_snap,
+                    v_snap,
+                    MODE_BF16_EXACT,
+                    compression_profile=comp_profile,
+                )
+
+            def _on_encoded(pid_e: int, cid_e: int, st_e: dict[str, Any]) -> None:
+                with self._stats_lock:
+                    self._ready_stats.append((pid_e, cid_e, st_e))
+
+            pid = self.vault.append_page_deferred(
+                mode_id=self.mode_id,
+                num_tokens=n_tok,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                logical_bytes=logical_bytes,
+                encode_fn=_encode_deferred,
+                on_encoded=_on_encoded,
+                layer_idx=self.layer_idx,
+            )
+            with self._stats_lock:
+                self._pending_stats_pids.add(pid)
+            tier = TIER_L3_DISK
+            if self.config.ram_pages > 0:
+                self._l1_put(pid, k_snap, v_snap, copy=False)
+                tier = TIER_L1_RAM
+            self._meta.push(
+                page_id=pid,
+                num_tokens=n_tok,
+                start_tok=start_tok,
+                codec_id=CODEC_RAW,
+                tier=tier,
+                stats=None,
+            )
+            return pid
+
         codec_id, payload, crc32, stats = encode_kv_page(
             k_htd,
             v_htd,
@@ -844,17 +966,7 @@ class DiskContextStore:
 
         tier = TIER_L3_DISK
         if self.config.ram_pages > 0:
-            k_store = (
-                bf16_u16_to_f32(k_htd)
-                if k_htd.dtype == np.uint16
-                else np.asarray(k_htd, dtype=np.float32)
-            )
-            v_store = (
-                bf16_u16_to_f32(v_htd)
-                if v_htd.dtype == np.uint16
-                else np.asarray(v_htd, dtype=np.float32)
-            )
-            self._l1_put(pid, k_store.copy(), v_store.copy())
+            self._l1_put(pid, k_htd, v_htd, copy=True)
             tier = TIER_L1_RAM
         elif self._l2_budget_bytes > 0 and len(payload) <= self._l2_budget_bytes:
             self._l2_put(pid, codec_id, payload, crc32, n_tok)
@@ -876,6 +988,9 @@ class DiskContextStore:
         if not old_pids:
             return
         self._purge_prefetch(old_pids)
+        with self._stats_lock:
+            for pid in old_pids:
+                self._pending_stats_pids.discard(pid)
         for pid in old_pids:
             self._l1.pop(pid, None)
             ev = self._l2.pop(pid, None)
@@ -946,6 +1061,13 @@ class DiskContextStore:
             if flush_partial:
                 self.seal()
             return []
+
+        # Batch f32->bf16 conversion once across T (halves tail & _l1 RAM, avoids per-page churn)
+        if self.mode == MODE_BF16_EXACT:
+            if k_htd.dtype != np.uint16:
+                k_htd = f32_to_bf16_u16(k_htd)
+            if v_htd.dtype != np.uint16:
+                v_htd = f32_to_bf16_u16(v_htd)
 
         if self._meta.count > 0 and int(self._meta.page_lens[self._meta.count - 1]) < self.page_size:
             self._reopen_partial_tail_if_needed()
@@ -1039,16 +1161,19 @@ class DiskContextStore:
     ) -> dict[str, Any]:
         """Run crash-safe physical slab compaction on the backing ``LbaKvVault``."""
         ratio = self.config.auto_compact_dead_ratio if min_dead_ratio is None else min_dead_ratio
-        return self.vault.compact_vault(
+        res = self.vault.compact_vault(
             min_dead_ratio=ratio,
             verify_crc=verify_crc,
             fsync=fsync,
         )
+        self._apply_ready_stats()
+        return res
 
     def flush_to_disk(self) -> None:
         """Seal partial tail, drain async writes, checkpoint WAL, and save radix tree."""
         self.seal()
         self.vault.flush_background()
+        self._apply_ready_stats()
         self.vault.flush()
         if self.radix is not None:
             self.radix.save()
@@ -1095,14 +1220,18 @@ class DiskContextStore:
     def _load_page_by_id(self, page_id: int) -> tuple[np.ndarray, np.ndarray]:
         pid = int(page_id)
         if self.config.ram_pages > 0 and pid in self._l1:
-            self._l1.move_to_end(pid)
-            self.pages_read_from_l1 += 1
-            return self._l1[pid]
+            return self._l1_get_f32(pid)
 
         if self._l2_budget_bytes > 0 and pid in self._l2:
             codec_id, payload, crc32, n_tok, _mid = self._l2[pid]
             self._l2.move_to_end(pid)
             self.pages_read_from_l2 += 1
+            if self.mode == MODE_BF16_EXACT and self.config.ram_pages > 0:
+                k_u, v_u = decode_kv_page_bf16_u16(
+                    codec_id, payload, n_tok, self.num_kv_heads, self.head_dim, expected_crc32=crc32
+                )
+                self._l1_put(pid, k_u, v_u, copy=False)
+                return bf16_u16_to_f32(k_u), bf16_u16_to_f32(v_u)
             k_f, v_f = decode_kv_page(
                 codec_id,
                 payload,
@@ -1113,7 +1242,7 @@ class DiskContextStore:
                 expected_crc32=crc32,
             )
             if self.config.ram_pages > 0:
-                self._l1_put(pid, k_f, v_f)
+                self._l1_put(pid, k_f, v_f, copy=False)
             return k_f, v_f
 
         with self._prefetch_lock:
@@ -1121,12 +1250,23 @@ class DiskContextStore:
         if fut is not None:
             k_f, v_f = fut.result()
             if self.config.ram_pages > 0:
-                self._l1_put(pid, k_f, v_f)
+                self._l1_put(pid, k_f, v_f, copy=False)
             return k_f, v_f
 
         frame = self.vault.read_page(pid)
         self.pages_read_from_disk += 1
         self.bytes_read_from_disk += frame.physical_bytes
+        if self.mode == MODE_BF16_EXACT and self.config.ram_pages > 0:
+            k_u, v_u = decode_kv_page_bf16_u16(
+                frame.codec_id,
+                frame.payload,
+                frame.num_tokens,
+                frame.num_kv_heads,
+                frame.head_dim,
+                expected_crc32=None,
+            )
+            self._l1_put(pid, k_u, v_u, copy=False)
+            return bf16_u16_to_f32(k_u), bf16_u16_to_f32(v_u)
         # Skip duplicate CRC32 scan: vault.read_page() already verified payload CRC32
         k_f, v_f = decode_kv_page(
             frame.codec_id,
@@ -1138,15 +1278,13 @@ class DiskContextStore:
             expected_crc32=None,
         )
         if self.config.ram_pages > 0:
-            self._l1_put(pid, k_f, v_f)
+            self._l1_put(pid, k_f, v_f, copy=False)
         return k_f, v_f
 
     def _read_decode_page_uncached(self, page_idx: int) -> tuple[np.ndarray, np.ndarray]:
         pid = int(self._meta.page_ids[page_idx])
         if self.config.ram_pages > 0 and pid in self._l1:
-            self._l1.move_to_end(pid)
-            self.pages_read_from_l1 += 1
-            return self._l1[pid]
+            return self._l1_get_f32(pid)
         if self._l2_budget_bytes > 0 and pid in self._l2:
             codec_id, payload, crc32, n_tok, _mid = self._l2[pid]
             self._l2.move_to_end(pid)
@@ -1177,10 +1315,7 @@ class DiskContextStore:
         """Read one ``bf16_exact`` sealed page directly as ``uint16 [H, T, D]`` (no FP32 sNaN loss)."""
         pid = int(self._meta.page_ids[page_idx])
         if self.config.ram_pages > 0 and pid in self._l1:
-            self._l1.move_to_end(pid)
-            self.pages_read_from_l1 += 1
-            kf, vf = self._l1[pid]
-            return f32_to_bf16_u16(kf), f32_to_bf16_u16(vf)
+            return self._l1_get_bf16_u16(pid)
         if self._l2_budget_bytes > 0 and pid in self._l2:
             codec_id, payload, crc32, n_tok, _mid = self._l2[pid]
             self._l2.move_to_end(pid)
@@ -1203,9 +1338,7 @@ class DiskContextStore:
     def _load_page_for_stream(self, page_idx: int) -> tuple[np.ndarray, np.ndarray]:
         pid = int(self._meta.page_ids[page_idx])
         if self.config.ram_pages > 0 and pid in self._l1:
-            self._l1.move_to_end(pid)
-            self.pages_read_from_l1 += 1
-            return self._l1[pid]
+            return self._l1_get_f32(pid)
         if self._l2_budget_bytes > 0 and pid in self._l2:
             codec_id, payload, crc32, n_tok, _mid = self._l2[pid]
             self._l2.move_to_end(pid)
@@ -1235,9 +1368,7 @@ class DiskContextStore:
         for pi in page_indices:
             pid = int(self._meta.page_ids[pi])
             if self.config.ram_pages > 0 and pid in self._l1:
-                self._l1.move_to_end(pid)
-                self.pages_read_from_l1 += 1
-                resolved[pi] = self._l1[pid]
+                resolved[pi] = self._l1_get_f32(pid)
                 continue
             if self._l2_budget_bytes > 0 and pid in self._l2:
                 codec_id, payload, crc32, n_tok, _mid = self._l2[pid]
@@ -1341,29 +1472,40 @@ class DiskContextStore:
         self,
         q_hqd: np.ndarray,
         q_positions: list[int],
-        sorted_union: list[int],
+        sorted_union: Optional[list[int]],
         scale: float,
         causal: bool,
+        *,
+        all_sealed: bool = False,
     ) -> Optional[np.ndarray]:
         """Dispatch 1-call fused ``disk_kv_attend_f32`` when all surviving pages are on disk."""
-        if self.mode != MODE_BF16_EXACT or not sorted_union:
+        if self.mode != MODE_BF16_EXACT:
             return None
+        n_sealed = self._meta.count
+        if all_sealed:
+            if n_sealed <= 0:
+                return None
+            is_full_sealed = True
+        else:
+            if not sorted_union:
+                return None
+            is_full_sealed = (
+                len(sorted_union) == n_sealed
+                and sorted_union[0] == 0
+                and sorted_union[-1] == n_sealed - 1
+            )
         ffi = _get_ffi()
         lib = _get_core_lib()
         if ffi is None and lib is None:
             return None
 
-        # Ensure all pages are strictly on disk with native-supported codecs {0, 4, 5, 11}
-        n_sealed = self._meta.count
-        is_full_sealed = (
-            len(sorted_union) == n_sealed
-            and sorted_union[0] == 0
-            and sorted_union[-1] == n_sealed - 1
-        )
-        pids = [int(self._meta.page_ids[pi]) for pi in sorted_union]
-        for pid in pids:
-            if pid in self._l1 or pid in self._l2:
-                return None
+        # Skip L1/L2 membership churn in pure zero-RAM mode
+        if self.config.ram_pages > 0 or self._l2_budget_bytes > 0:
+            check_idx = range(n_sealed) if is_full_sealed else sorted_union  # type: ignore[assignment]
+            for pi in check_idx:  # type: ignore[union-attr]
+                pid = int(self._meta.page_ids[pi])
+                if pid in self._l1 or pid in self._l2:
+                    return None
 
         desc_all = self._sync_desc_cache()
         if desc_all is None:
@@ -1387,6 +1529,12 @@ class DiskContextStore:
         q_pos_arr = (
             np.ascontiguousarray(q_positions, dtype=np.int64) if causal else None
         )
+
+        def _fmt_bad_pid(fail_1based: int) -> int:
+            if not (1 <= fail_1based <= n_p):
+                return -1
+            pi_bad = (fail_1based - 1) if is_full_sealed else sorted_union[fail_1based - 1]  # type: ignore[index]
+            return int(self._meta.page_ids[pi_bad])
 
         with self.vault.reader_guard():
             slab_h = self.vault.get_native_slab_handle()
@@ -1421,7 +1569,7 @@ class DiskContextStore:
                         if rc_a == -2:
                             self.vault.crc32_failures += 1
                             bad_1based = int(fail_page)
-                            bad_pid = pids[bad_1based - 1] if 1 <= bad_1based <= n_p else -1
+                            bad_pid = _fmt_bad_pid(bad_1based)
                             raise KVCacheCorruptionError(
                                 f"Native disk_kv_attend_f32 CRC32/header failure on page_id={bad_pid} "
                                 f"(desc_idx={bad_1based})"
@@ -1499,7 +1647,7 @@ class DiskContextStore:
             if rc == -2:
                 self.vault.crc32_failures += 1
                 bad_1based = int(crc_fail_page.value)
-                bad_pid = pids[bad_1based - 1] if 1 <= bad_1based <= n_p else -1
+                bad_pid = _fmt_bad_pid(bad_1based)
                 raise KVCacheCorruptionError(
                     f"Native disk_kv_attend_f32 CRC32/header failure on page_id={bad_pid} "
                     f"(desc_idx={bad_1based})"
@@ -1565,6 +1713,45 @@ class DiskContextStore:
                 do_prune=do_prune,
                 eps=eps,
             )
+
+        # Fast-path for zero-RAM non-causal unpruned attention: skips list(range)/set/L1/L2 churn
+        if (
+            not do_prune
+            and not causal
+            and self.config.ram_pages == 0
+            and self._l2_budget_bytes == 0
+            and not has_tail
+            and n_sealed > 0
+            and self.mode == MODE_BF16_EXACT
+            and (H_q % self.num_kv_heads == 0)
+        ):
+            native_out = self._try_native_disk_kv_attend_f32(
+                q_hqd, [], None, scale, False, all_sealed=True
+            )
+            if native_out is not None:
+                self.native_attn_hits += 1
+                if orig_ndim == 1:
+                    out = native_out[0, 0]
+                elif orig_ndim == 2:
+                    out = native_out[:, 0, :]
+                else:
+                    out = native_out
+                return out, self._build_attn_stats(
+                    total_pages=total_pages,
+                    kept_pages=n_sealed,
+                    pruned_pages=0,
+                    call_total_cand=H_q * Q * n_sealed,
+                    do_prune=False,
+                    eps=eps,
+                )
+
+        if prune_eligible:
+            self._apply_ready_stats()
+            with self._stats_lock:
+                need_stats_wait = bool(self._pending_stats_pids)
+            if need_stats_wait:
+                self.vault.flush_background()
+                self._apply_ready_stats()
 
         tail_start_tok = self._num_tokens - self._tail_tokens if has_tail else self._num_tokens
         if causal:
@@ -1990,9 +2177,7 @@ class DiskContextStore:
                 )
                 tier = TIER_L3_DISK
                 if self.config.ram_pages > 0:
-                    k_st = bf16_u16_to_f32(ks) if ks.dtype == np.uint16 else ks.astype(np.float32)
-                    v_st = bf16_u16_to_f32(vs) if vs.dtype == np.uint16 else vs.astype(np.float32)
-                    self._l1_put(pid, k_st.copy(), v_st.copy())
+                    self._l1_put(pid, ks, vs, copy=True)
                     tier = TIER_L1_RAM
                 elif self._l2_budget_bytes > 0 and len(payload) <= self._l2_budget_bytes:
                     self._l2_put(pid, codec_id, payload, crc32, take)
@@ -2097,6 +2282,9 @@ class DiskContextStore:
         self._l1.clear()
         self._l2.clear()
         self._l2_used_bytes = 0
+        with self._stats_lock:
+            self._pending_stats_pids.clear()
+            self._ready_stats.clear()
         self._safe_delete_old_pages(pids)
 
     def verify_all_crc32(self, *, raise_on_error: bool = False) -> dict[str, Any]:
@@ -2311,6 +2499,8 @@ class MultiLayerDiskContext:
         for store in self.layers:
             store.seal()
         self.vault.flush_background()
+        for store in self.layers:
+            store._apply_ready_stats()
         self.vault.flush()
         if self.radix is not None:
             self.radix.save()

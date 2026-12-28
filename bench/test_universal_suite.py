@@ -2990,11 +2990,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "33.0.0"
-    assert ver.CODENAME == "NOVA"
-    assert ver.VERSION_LABEL == "NEXUS v33.0 NOVA"
-    assert nexus.__version__ == "33.0.0"
-    assert cli_mod.__CLI_VERSION__ == "33.0.0"
+    assert ver.__version__ == "34.0.0"
+    assert ver.CODENAME == "PULSAR"
+    assert ver.VERSION_LABEL == "NEXUS v34.0 PULSAR"
+    assert nexus.__version__ == "34.0.0"
+    assert cli_mod.__CLI_VERSION__ == "34.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3002,8 +3002,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "33.0.0" and rh["codename"] == "NOVA"
-        assert rs["version"] == "33.0.0" and rs["codename"] == "NOVA"
+        assert rh["version"] == "34.0.0" and rh["codename"] == "PULSAR"
+        assert rs["version"] == "34.0.0" and rs["codename"] == "PULSAR"
     except ImportError:
         pass
 
@@ -3565,3 +3565,190 @@ def test_37_v33_nova_big_little_audio_api_and_kv_turbo() -> None:
     assert o_ver.shape == (4, 4, 64) and st_ver.get("causal_masked") is True
     assert st_ver.get("multihead_path_used") is True
     assert np.all(np.isfinite(o_ver))
+
+
+# ---------------------------------------------------------------------------
+# 38. v34.0 PULSAR — Version, out= Reuse, TLS ZEXP, Delta-BP, Deferred Vault
+# ---------------------------------------------------------------------------
+
+
+def test_38_v34_pulsar_native_storage_and_async() -> None:
+    import tempfile
+    import nexus
+    from nexus import native_ffi as ffi
+    from nexus._version import CODENAME, __version__
+    from nexus.nexter import LSDRadixSorter
+    from disk_context import DiskContextConfig, DiskContextStore
+
+    assert __version__ == "34.0.0" and CODENAME == "PULSAR"
+    assert nexus.__version__ == "34.0.0"
+
+    rng = np.random.default_rng(3438)
+    _require_native(ffi)
+
+    # 1. rans_lohi_decode_bf16 out= reuse (0 bit flips + exact buffer identity) & RAW_BYPASS on uniform random
+    w_bf = _fp32_to_bf16_u16(rng.standard_normal(32768, dtype=np.float32) * 0.04)
+    blob = ffi.rans_lohi_encode_bf16(w_bf)
+    assert len(blob) > 0
+    out_bf = np.empty(w_bf.size, dtype=np.uint16)
+    got_bf = ffi.rans_lohi_decode_bf16(blob, w_bf.size, out=out_bf)
+    assert got_bf is out_bf
+    assert np.array_equal(out_bf, w_bf)
+    w_rand = rng.integers(0, 65536, size=32768, dtype=np.uint16)
+    assert ffi.rans_lohi_encode_bf16(w_rand) == b""
+
+    # 2. lsd_radix_sort_u64 & LSDRadixSorter out= reuse (incl. alias-safe in-place)
+    arr = rng.integers(0, np.iinfo(np.uint64).max, size=65537, dtype=np.uint64, endpoint=False)
+    expected = np.sort(arr)
+    out_u64 = np.empty_like(arr)
+    sorter = LSDRadixSorter()
+    got_u64 = sorter.sort(arr, out=out_u64)
+    assert got_u64 is out_u64
+    assert np.array_equal(out_u64, expected)
+    alias = arr.copy()
+    sorter.sort(alias, out=alias)
+    assert np.array_equal(alias, expected)
+
+    # 3. zexp_compact_encode_bf16 TLS buffer reuse + 65,536-pattern bijection
+    all_pat = np.arange(65536, dtype=np.uint16)
+    zb1 = ffi.zexp_compact_encode_bf16(all_pat)
+    zb2 = ffi.zexp_compact_encode_bf16(all_pat)
+    assert zb1 == zb2
+    assert np.array_equal(ffi.zexp_compact_decode_bf16(zb1, 65536), all_pat)
+
+    # 4. state_compress_fast out= bytearray zero-copy slice + roundtrip
+    raw_state = os.urandom(300 * 1024)
+    sc_buf = bytearray(len(raw_state) + 64)
+    sc_mv = ffi.state_compress_fast(raw_state, min_gain_pct=5, out=sc_buf)
+    assert isinstance(sc_mv, memoryview)
+    assert ffi.state_decompress_fast(bytes(sc_mv)) == raw_state
+    ffi.nexter_trim_scratch()
+
+    # 5. delta_bp_bf16 fused single-pass pred_id=4 + fallback parity (0 flips)
+    kv_corr = np.empty((2, 128, 64), dtype=np.float32)
+    kv_corr[:, 0, :] = rng.standard_normal((2, 64), dtype=np.float32) * 0.15
+    for t in range(1, 128):
+        kv_corr[:, t, :] = 0.98 * kv_corr[:, t - 1, :] + rng.standard_normal((2, 64), dtype=np.float32) * 0.005
+    kv_u16 = _fp32_to_bf16_u16(kv_corr)
+    db_blob = ffi.delta_bp_encode_bf16(kv_u16)
+    assert db_blob
+    db_dec, dh, dt_, dd = ffi.delta_bp_decode_bf16(db_blob, dst_elems=kv_u16.size)
+    assert (dh, dt_, dd) == kv_u16.shape
+    assert np.array_equal(db_dec, kv_u16)
+
+    # 6. mobile_fast_l1 deferred async write-behind + BF16 uint16 L1 + read-after-write
+    with tempfile.TemporaryDirectory(prefix="nx_v34_async_") as tdir:
+        cfg = DiskContextConfig.mobile_fast_l1(vault_dir=tdir, page_size=16)
+        with DiskContextStore(num_kv_heads=2, head_dim=32, config=cfg) as store:
+            k_f32 = rng.standard_normal((2, 64, 32), dtype=np.float32) * 0.2
+            v_f32 = rng.standard_normal((2, 64, 32), dtype=np.float32) * 0.2
+            store.append(k_f32, v_f32)
+            # Check BF16 uint16 L1 storage
+            for entry in store._l1.values():
+                assert entry[0].dtype == np.uint16 and entry[1].dtype == np.uint16
+            store.flush_to_disk()
+            q = rng.standard_normal((2, 1, 32), dtype=np.float32)
+            out_a, _st = store.attend(q, causal=False, eps_mass=0.0, use_cert_prune=False)
+            assert out_a.shape == (2, 1, 32) and np.all(np.isfinite(out_a))
+
+
+# ---------------------------------------------------------------------------
+# 39. v34.0 PULSAR — SpecEngine 3-Call 64-Tok, SAM prev_endpos, DiT & Vision
+# ---------------------------------------------------------------------------
+
+
+def test_39_v34_pulsar_spec_diffusion_vision() -> None:
+    from nexus.core.sam_drafter import SuffixAutomatonDrafter
+    from nexus.diffusion import NexusDiffusionAccelerator
+    from nexus.spec_engine import NexusSpecEngine
+    from nexus.vision import tome_hierarchical_merge, visionzip_compress
+
+    # 1. SpecEngine geometric horizon finishes 64 periodic tokens in <= 3 verify calls (KL==0)
+    pattern = [10, 20, 30, 40, 50, 60, 70, 80]
+    stream = pattern * 16
+    prompt = stream[:32]
+    ver_calls = {"n": 0}
+
+    def _target_step_fn(prefix: list[int], draft: list[int]) -> np.ndarray:
+        ver_calls["n"] += 1
+        rows: list[np.ndarray] = []
+        cur = list(prefix)
+        for tok in draft:
+            nxt = stream[len(cur)] if len(cur) < len(stream) else 0
+            row = np.full(128, -10.0, dtype=np.float32)
+            row[nxt] = 10.0
+            rows.append(row)
+            cur.append(int(tok))
+        nxt = stream[len(cur)] if len(cur) < len(stream) else 0
+        row = np.full(128, -10.0, dtype=np.float32)
+        row[nxt] = 10.0
+        rows.append(row)
+        return np.stack(rows, axis=0)
+
+    eng = NexusSpecEngine(max_draft=8, adaptive_horizon=True)
+    gen, st_spec = eng.generate_tokens(
+        _target_step_fn, prompt, 64, max_draft=8, temperature=0.0, return_stats=True
+    )
+    assert gen == stream[32:96]
+    assert int(st_spec["verify_calls"]) <= 3 and ver_calls["n"] <= 3, (
+        f"Expected <=3 verify calls for 64 periodic tokens, got {st_spec['verify_calls']}"
+    )
+
+    # 2. SAM prev_endpos longer continuation when tail endpos is truncated
+    sam = SuffixAutomatonDrafter()
+    seq_sam = [1, 2, 3, 20, 21, 22, 23, 9, 1, 2, 3, 20, 21]
+    sam.extend_many(seq_sam)
+    cand, mlen = sam.propose(seq_sam[-4:], max_len=4, min_match=2)
+    assert mlen >= 2 and len(cand) >= 1
+
+    # 3. Diffusion thread-cap guard restores thread count & order=3 default
+    prev_nt = torch.get_num_threads()
+    acc = NexusDiffusionAccelerator(method="taylor_teacache", max_interval=8, err_tol=0.02)
+    assert acc.order == 3
+    seen_nt: list[int] = []
+    x = torch.randn(1, 128, 256)
+
+    def _blk(z: torch.Tensor) -> torch.Tensor:
+        seen_nt.append(torch.get_num_threads())
+        return z * 0.99
+
+    _ = acc.step(0, x, _blk)
+    assert torch.get_num_threads() == prev_nt
+    assert seen_nt and seen_nt[0] <= min(4, prev_nt)
+
+    # 4. VisionZip b==1 index_add_ & tome_hierarchical_merge metric propagation
+    xv = torch.randn(1, 64, 32)
+    av = torch.softmax(torch.randn(1, 64, 64), dim=-1)
+    vz, _vz_info = visionzip_compress(xv, av, dominant_ratio=0.1875, contextual_tokens=8)
+    assert vz.shape == (1, 20, 32) and torch.all(torch.isfinite(vz))
+    hm, removed = tome_hierarchical_merge(xv, total_r=32, stages=2)
+    assert hm.shape == (1, 32, 32) and removed == 32 and torch.all(torch.isfinite(hm))
+
+
+# ---------------------------------------------------------------------------
+# 40. v34.0 PULSAR — Cloud Cube Single-SHM R=2, Fast Platform, SSE Keepalive
+# ---------------------------------------------------------------------------
+
+
+def test_40_v34_pulsar_cloud_api_and_ffn() -> None:
+    from nexus.cloud.cube import NexusLocalCloudCube
+    from nexus.nexter.spec import _fast_platform_string
+
+    t0 = time.perf_counter()
+    plat = _fast_platform_string()
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert isinstance(plat, str) and len(plat) >= 3
+    assert dt_ms < 25.0, f"_fast_platform_string too slow: {dt_ms:.2f} ms"
+
+    async def _run_cube() -> None:
+        cube = NexusLocalCloudCube(num_workers=2, ram_per_worker_mb=32.0, threads_per_worker=1, require_auth=True)
+        await cube.start()
+        try:
+            blob = os.urandom(128 * 1024)
+            await cube.coordinator.put_nxar_shard("v34_r2", blob, replica_nodes=["nx-node-0", "nx-node-1"])
+            _d, got = await cube.coordinator.get_nxar_shard("v34_r2")
+            assert got == blob
+        finally:
+            await cube.stop()
+
+    asyncio.run(_run_cube())

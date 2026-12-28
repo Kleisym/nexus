@@ -131,6 +131,13 @@ _NXST_HDR_V33 = struct.Struct("<8sB3sQI")  # 24B: magic, flags, rsv[3], orig_byt
 _tl_nxar_enc_buf = threading.local()
 
 
+def _get_core_lib() -> Optional[ctypes.CDLL]:
+    lib = _CORE_LIB
+    if lib is not None:
+        return lib
+    return load_core_lib()
+
+
 def _get_nxar_enc_buf(cap: int) -> np.ndarray:
     buf = getattr(_tl_nxar_enc_buf, "buf", None)
     if buf is None or int(buf.size) < cap:
@@ -2678,11 +2685,31 @@ def rans_lohi_encode_bf16(bf16_u16: np.ndarray, *, allow_fallback: bool = True) 
     return _RANS_FALLBACK_MAGIC + struct.pack("<QQQ", n, len(c_hi), len(c_lo)) + c_hi + c_lo
 
 
-def rans_lohi_decode_bf16(blob: bytes | bytearray | memoryview, n: int) -> np.ndarray:
+def rans_lohi_decode_bf16(
+    blob: bytes | bytearray | memoryview,
+    n: int,
+    out: Optional[np.ndarray] = None,
+) -> np.ndarray:
     """Decode lossless hi/lo entropy-coded BF16 blob back to exact uint16 array."""
-    raw = bytes(blob)
     n_i = int(n)
-    if raw.startswith(_RANS_FALLBACK_MAGIC):
+    if n_i < 0:
+        raise ValueError(f"Expected n >= 0, got {n_i}")
+    if out is not None:
+        if (
+            not isinstance(out, np.ndarray)
+            or out.dtype != np.uint16
+            or not out.flags.c_contiguous
+            or not out.flags.writeable
+            or int(out.size) < n_i
+        ):
+            raise ValueError("out must be a writeable C-contiguous uint16 ndarray with size >= n")
+        dst = out.ravel()
+    else:
+        dst = None
+
+    buf = _as_readonly_u8(blob)
+    if buf.size >= len(_RANS_FALLBACK_MAGIC) and buf[: len(_RANS_FALLBACK_MAGIC)].tobytes() == _RANS_FALLBACK_MAGIC:
+        raw = buf.tobytes()
         n_hdr, len_hi, len_lo = struct.unpack_from("<QQQ", raw, 8)
         if int(n_hdr) != n_i:
             raise ValueError(f"rANS blob length mismatch: expected {n_i}, got {n_hdr}")
@@ -2690,15 +2717,30 @@ def rans_lohi_decode_bf16(blob: bytes | bytearray | memoryview, n: int) -> np.nd
         hi = np.frombuffer(zlib.decompress(raw[off : off + len_hi]), dtype=np.uint8)
         off += len_hi
         lo = np.frombuffer(zlib.decompress(raw[off : off + len_lo]), dtype=np.uint8)
-        return zexp_merge_bf16(hi, lo)
-    lib = load_core_lib()
+        merged = zexp_merge_bf16(hi, lo)
+        if out is None:
+            return merged
+        assert dst is not None
+        dst[:n_i] = merged
+        return out if out.size == n_i else dst[:n_i]
+    lib = _get_core_lib()
     if lib is not None and hasattr(lib, "nexus_rans_lohi_decode_bf16"):
-        buf = np.frombuffer(raw, dtype=np.uint8)
-        out = np.empty(n_i, dtype=np.uint16)
+        if dst is None:
+            dst = np.empty(n_i, dtype=np.uint16)
         out_cnt = ctypes.c_uint64(0)
-        rc = int(lib.nexus_rans_lohi_decode_bf16(buf.ctypes.data, int(buf.size), out.ctypes.data, n_i, ctypes.byref(out_cnt)))
+        rc = int(
+            lib.nexus_rans_lohi_decode_bf16(
+                buf.ctypes.data,
+                int(buf.size),
+                dst.ctypes.data if n_i > 0 else 0,
+                n_i,
+                ctypes.byref(out_cnt),
+            )
+        )
         if rc == 0 and int(out_cnt.value) == n_i:
-            return out
+            if out is None:
+                return dst
+            return out if out.size == n_i else dst[:n_i]
         raise ValueError(f"Native NXAR decode failed (rc={rc}, out_cnt={out_cnt.value}, expected={n_i})")
     raise RuntimeError("Unable to decode BF16 rANS stream (native library unavailable or unknown header)")
 
@@ -2752,19 +2794,52 @@ def entropy_probe_bytes(
     return h0, best_h, best_stride
 
 
-def lsd_radix_sort_u64(keys: np.ndarray) -> np.ndarray:
+def lsd_radix_sort_u64(
+    keys: np.ndarray,
+    out: Optional[np.ndarray] = None,
+) -> np.ndarray:
     """Stable ascending sort of uint64 keys (native LSD radix sort or NumPy fallback)."""
     arr = np.ascontiguousarray(keys, dtype=np.uint64).ravel()
     n = int(arr.size)
+    if out is not None:
+        if (
+            not isinstance(out, np.ndarray)
+            or out.dtype != np.uint64
+            or not out.flags.c_contiguous
+            or not out.flags.writeable
+            or int(out.size) < n
+        ):
+            raise ValueError("out must be a writeable C-contiguous uint64 ndarray with size >= len(keys)")
+        dst = out.ravel()
+    else:
+        dst = None
+
     if n <= 1:
-        return arr.copy()
-    lib = load_core_lib()
+        if out is None:
+            return arr.copy()
+        assert dst is not None
+        if n == 1:
+            dst[0] = arr[0]
+        return out if out.size == n else dst[:n]
+
+    lib = _get_core_lib()
     if lib is not None and hasattr(lib, "nexus_lsd_radix_sort_u64"):
-        out = np.empty(n, dtype=np.uint64)
-        rc = lib.nexus_lsd_radix_sort_u64(arr.ctypes.data, out.ctypes.data, n)
+        if dst is None:
+            dst = np.empty(n, dtype=np.uint64)
+            src = arr
+        else:
+            src = arr.copy() if np.shares_memory(arr, dst) else arr
+        rc = lib.nexus_lsd_radix_sort_u64(src.ctypes.data, dst.ctypes.data, n)
         if rc == 0:
-            return out
-    return np.sort(arr, kind="stable")
+            if out is None:
+                return dst
+            return out if out.size == n else dst[:n]
+    sorted_arr = np.sort(arr, kind="stable")
+    if out is None:
+        return sorted_arr
+    assert dst is not None
+    dst[:n] = sorted_arr
+    return out if out.size == n else dst[:n]
 
 
 def bitmap_popcount(words: np.ndarray) -> int:
@@ -3884,10 +3959,10 @@ def zexp_compact_encode_bf16(src_u16: np.ndarray) -> bytes:
     if n == 0:
         return b""
 
-    lib = load_core_lib()
+    lib = _get_core_lib()
     if lib is not None and hasattr(lib, "nexus_zexp_compact_encode_bf16"):
         cap = max(512, n * 4 + 512)
-        out = np.empty(cap, dtype=np.uint8)
+        out = _get_nxar_enc_buf(cap)
         out_bytes = ctypes.c_uint64(0)
         rc = int(
             lib.nexus_zexp_compact_encode_bf16(
@@ -3903,7 +3978,7 @@ def zexp_compact_encode_bf16(src_u16: np.ndarray) -> bytes:
         if rc < 0:
             raise ValueError(f"nexus_zexp_compact_encode_bf16 failed rc={rc}")
         written = int(out_bytes.value) if int(out_bytes.value) > 0 else rc
-        return out[:written].tobytes()
+        return bytes(memoryview(out)[:written])
 
     exp_hi, sm_lo = zexp_split_bf16(arr)
     exp_raw = exp_hi.tobytes()
@@ -4817,20 +4892,44 @@ def state_compress_fast(
     src: bytes | bytearray | memoryview | np.ndarray,
     *,
     min_gain_pct: int = 5,
-) -> bytes:
-    """Fast ROI-gated state compression returning `"NXST3301"` framed bytes (`flags=0` RAW or `1` TILED_ZEXP)."""
+    out: Optional[bytearray | np.ndarray] = None,
+) -> bytes | memoryview:
+    """Fast ROI-gated state compression returning `"NXST3301"` framed bytes (`flags=0` RAW or `1` TILED_ZEXP).
+
+    When ``out`` (writeable ``bytearray`` or C-contiguous ``uint8`` ``ndarray``)
+    is supplied, writes directly into ``out`` and returns a zero-copy
+    ``memoryview`` slice of the written payload; otherwise reuses a grow-only
+    thread-local scratch buffer and returns ``bytes``.
+    """
     buf = _as_readonly_u8(src)
     n = int(buf.size)
-    lib = load_core_lib()
-    if lib is not None and hasattr(lib, "nexus_state_compress_fast"):
+    dst: Optional[np.ndarray]
+    if out is not None:
+        if isinstance(out, bytearray):
+            dst = np.frombuffer(out, dtype=np.uint8)
+        elif isinstance(out, np.ndarray):
+            if out.dtype != np.uint8 or not out.flags.c_contiguous or not out.flags.writeable:
+                raise ValueError("out must be a bytearray or writeable C-contiguous uint8 ndarray")
+            dst = out.ravel()
+        else:
+            raise TypeError(f"out must be bytearray, uint8 ndarray, or None, got {type(out).__name__}")
+        cap = int(dst.size)
+        if cap > 0 and n > 0 and np.shares_memory(buf, dst):
+            buf = buf.copy()
+    else:
+        dst = None
         cap = max(512, n + 256)
-        dst = np.empty(cap, dtype=np.uint8)
+
+    lib = _get_core_lib()
+    if lib is not None and hasattr(lib, "nexus_state_compress_fast"):
+        if dst is None:
+            dst = _get_nxar_enc_buf(cap)
         out_bytes = ctypes.c_uint64(0)
         rc = int(
             lib.nexus_state_compress_fast(
                 buf.ctypes.data if n > 0 else 0,
                 n,
-                dst.ctypes.data,
+                dst.ctypes.data if cap > 0 else 0,
                 cap,
                 max(0, min(100, int(min_gain_pct))),
                 ctypes.byref(out_bytes),
@@ -4838,11 +4937,29 @@ def state_compress_fast(
         )
         if rc >= 0:
             written = int(out_bytes.value) if int(out_bytes.value) > 0 else rc
-            return bytes(memoryview(dst)[:written])
+            if out is None:
+                return bytes(memoryview(dst)[:written])
+            if isinstance(out, bytearray):
+                del dst
+                return memoryview(out)[:written]
+            return memoryview(dst)[:written]
         raise ValueError(f"nexus_state_compress_fast failed rc={rc}")
     raw = buf.tobytes()
     crc = zlib.crc32(raw) & 0xFFFFFFFF
     hdr = _NXST_HDR_V33.pack(_NXST_MAGIC_V33, 0, b"\x00\x00\x00", n, crc)
+    if out is not None:
+        assert dst is not None
+        written = len(hdr) + len(raw)
+        if cap < written:
+            raise ValueError(f"out buffer too small: {cap} < {written}")
+        if isinstance(out, bytearray):
+            del dst
+            out[: len(hdr)] = hdr
+            out[len(hdr) : written] = raw
+            return memoryview(out)[:written]
+        dst[: len(hdr)] = np.frombuffer(hdr, dtype=np.uint8)
+        dst[len(hdr) : written] = np.frombuffer(raw, dtype=np.uint8)
+        return memoryview(dst)[:written]
     return hdr + raw
 
 
@@ -4925,19 +5042,24 @@ def ggml_try_mul_mat_f32(
     """
     n_i = int(N)
     k_i = int(K)
-    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    x = (
+        x_f32
+        if (isinstance(x_f32, np.ndarray) and x_f32.dtype == np.float32 and x_f32.flags.c_contiguous)
+        else np.ascontiguousarray(x_f32, dtype=np.float32)
+    )
     m_i = int(x.size // max(1, k_i)) if M is None else int(M)
     in_place = y_f32 is not None
     y = y_f32 if in_place else np.empty((m_i, n_i), dtype=np.float32)
     assert y is not None
     if in_place and (y.dtype != np.float32 or not y.flags.c_contiguous or not y.flags.writeable):
         raise ValueError("y_f32 must be a writeable C-contiguous float32 array")
-    lib = load_core_lib()
-    if lib is None or not hasattr(lib, "nexus_ggml_try_mul_mat_f32"):
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_ggml_try_mul_mat_f32", None) if lib is not None else None
+    if fn is None:
         return 0 if in_place else (0, y)
     w_buf = _as_readonly_u8(w_data)
     rc = int(
-        lib.nexus_ggml_try_mul_mat_f32(
+        fn(
             int(ggml_w_type),
             w_buf.ctypes.data if w_buf.size > 0 else 0,
             n_i,

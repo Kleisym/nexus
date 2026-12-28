@@ -189,8 +189,6 @@ class NexusVaultHypervisor:
         self.tier_migrations: int = 0
 
         self._load_index()
-        # Pre-spawn write-behind thread so the first OP_NXAR_PUT never stalls on thread creation.
-        self._ensure_wb_thread()
 
     def _load_index(self) -> None:
         if os.path.exists(self.index_path):

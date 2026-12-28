@@ -1446,6 +1446,7 @@ def _encode_delta_bp(
     # Fast native BF16 encode (races pred_id=4 vs pred_id=3 when supported)
     kv_htd_bf16: Optional[np.ndarray] = None
     native_hit = False
+    nat_pred = -1
     if not is_u32 and (
         _DB_PRED_ZERO_COLLAPSE_RICE in predictors
         or _DB_PRED_COMPACT_MONO_DELTA in predictors
@@ -1459,8 +1460,9 @@ def _encode_delta_bp(
                 best_blob = nat_blob
                 native_hit = True
 
-    # On ultra profile (allow_lzma=True) or when native encode is unavailable, race Python codecs
-    if allow_lzma or not native_hit:
+    # On ultra profile (allow_lzma=True), skip redundant Python pred_id=0..4 re-races
+    # when native pred_id=4 already won (pred_id=4 does not race zlib/lzma planes).
+    if not native_hit or (allow_lzma and nat_pred != _DB_PRED_ZERO_COLLAPSE_RICE):
         k_hdt = np.ascontiguousarray(np.transpose(k_u, (0, 2, 1)))
         v_hdt = np.ascontiguousarray(np.transpose(v_u, (0, 2, 1)))
         kv_cdt = np.ascontiguousarray(np.concatenate([k_hdt, v_hdt], axis=0))

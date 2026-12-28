@@ -1018,10 +1018,10 @@ class NexusEngine:
                 # Causal self-attention over current span
                 scale = np.float32(1.0 / np.sqrt(float(self.head_dim)))
                 attn_out_h = np.zeros_like(q_h)
+                mask = np.triu(np.ones((T, T), dtype=bool), k=1)
                 for hh in range(self.num_heads):
                     kvh = (hh * self.num_kv_heads) // max(1, self.num_heads) if self.num_kv_heads > 0 else 0
                     scores = (q_h[hh] @ k_h[kvh].T) * scale
-                    mask = np.triu(np.ones((T, T), dtype=bool), k=1)
                     scores = np.where(mask, np.float32(-1e9), scores)
                     scores -= np.max(scores, axis=-1, keepdims=True)
                     w = np.exp(np.clip(scores, -80.0, 0.0))
@@ -1756,11 +1756,26 @@ class NexusSession:
             if self.spec_engine.sam is not self.spec_engine.hyper_sam.live_sam:
                 self.spec_engine.sam.extend_token(last_tok)
             stop_stream = False
+            eff_max_draft = max(1, int(self.spec_engine.max_draft))
+            base_streak_cap = max(eff_max_draft, min(32, eff_max_draft * 4))
+            high_streak_cap = max(eff_max_draft, min(64, eff_max_draft * 8))
+            ssm_bypass = (
+                self.spec_engine.has_recurrent_state
+                or self.spec_engine.ssm_state_bytes > self.spec_engine.max_ssm_copy_bytes
+            )
+            cur_cap = eff_max_draft
+            accept_streak = 0
             while len(gen_ids) < max_new_tokens and not stop_stream:
                 rem = max_new_tokens - len(gen_ids)
-                k_lim = min(self.spec_engine.max_draft, rem)
-                full_ctx = seq + gen_ids
-                draft, _strat = self.spec_engine._propose_with_strategy(full_ctx, "sam", k_lim)
+                if ssm_bypass:
+                    draft: list[int] = []
+                    _strat = "bypass_ssm_m1"
+                else:
+                    k_lim = min(cur_cap, rem)
+                    full_ctx = seq + gen_ids
+                    draft, _strat = self.spec_engine._propose_with_strategy(full_ctx, "sam", k_lim)
+                    if draft and _strat == "sam":
+                        draft = self.spec_engine._validate_sam_continuation(full_ctx[-16:], draft, k_lim)
                 if draft:
                     base_len = len(self._cached_ids)
                     feed = [last_tok] + [int(t) for t in draft]
@@ -1791,6 +1806,18 @@ class NexusSession:
                             stop_stream = True
                             break
                         next_tok = int(np.argmax(ver_logits[j + 1]))
+                    step_alpha = float(accepted) / float(max(1, len(draft)))
+                    self.spec_engine.ema_alpha = 0.75 * self.spec_engine.ema_alpha + 0.25 * step_alpha
+                    if self.spec_engine.adaptive_horizon:
+                        if accepted == len(draft):
+                            accept_streak += 1
+                            if not ssm_bypass and (accept_streak >= 2 or self.spec_engine.ema_alpha >= 0.85):
+                                cur_cap = min(high_streak_cap, eff_max_draft * (1 + accept_streak * accept_streak))
+                            else:
+                                cur_cap = min(base_streak_cap, eff_max_draft * (1 + accept_streak))
+                        else:
+                            accept_streak = 0
+                            cur_cap = eff_max_draft
                     keep_len = base_len + 1 + accepted
                     if keep_len < len(self._cached_ids):
                         _sync_kv_lcp(self._cached_ids[:keep_len])
@@ -1809,6 +1836,9 @@ class NexusSession:
                             last_tok = next_tok
                     await asyncio.sleep(0)
                 else:
+                    if self.spec_engine.adaptive_horizon:
+                        accept_streak = 0
+                        cur_cap = eff_max_draft
                     if use_cert_head:
                         h_step = await asyncio.to_thread(
                             self.engine._run_graph_hidden, [last_tok], kv_caches=self.kv_caches, pos_offset=pos

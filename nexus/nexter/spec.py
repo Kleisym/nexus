@@ -13,9 +13,9 @@ import ctypes
 import hashlib
 import math
 import os
-import platform
 import shutil
 import struct
+import sys
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Dict
@@ -499,6 +499,26 @@ class NexterBlockDescriptor:
 # ---------------------------------------------------------------------------
 # Dynamic Host Hardware Detection (zero hardcoded desktop assumptions)
 # ---------------------------------------------------------------------------
+_PLATFORM_STR_CACHE: str | None = None
+
+
+def _fast_platform_string() -> str:
+    """Return cached OS/arch string without slow WMI `platform.platform()` stalls."""
+    global _PLATFORM_STR_CACHE
+    if _PLATFORM_STR_CACHE is not None:
+        return _PLATFORM_STR_CACHE
+    if os.name == "nt" and hasattr(sys, "getwindowsversion"):
+        wv = sys.getwindowsversion()
+        arch = os.environ.get("PROCESSOR_ARCHITECTURE") or os.environ.get("PROCESSOR_ARCHITEW6432") or "unknown"
+        _PLATFORM_STR_CACHE = f"Windows-{wv.major}.{wv.minor}.{wv.build}-{arch}"
+    elif hasattr(os, "uname"):
+        u = os.uname()
+        _PLATFORM_STR_CACHE = f"{u.sysname}-{u.release}-{u.machine}"
+    else:
+        _PLATFORM_STR_CACHE = str(sys.platform)
+    return _PLATFORM_STR_CACHE
+
+
 def _probe_isa_name() -> str:
     try:
         from nexus import native_ffi as ffi  # lazy to avoid import cycles
@@ -605,7 +625,7 @@ def detect_host_nexter_unit(
         "_cores": int(use_cores),
         "_host_cores": int(host_cpus),
         "_isa": isa,
-        "_platform": platform.platform(),
+        "_platform": _fast_platform_string(),
         "_vram_gib": round(gpu_vram_gib, 4),
         "_ram_gib": round(ram_gib, 4),
         "_flash_gib": round(disk_gib, 4),

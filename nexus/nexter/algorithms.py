@@ -102,27 +102,60 @@ class LSDRadixSorter:
             cur = cur[order]
         return cur
 
-    def sort(self, arr: np.ndarray) -> np.ndarray:
+    def sort(self, arr: np.ndarray, out: Optional[np.ndarray] = None) -> np.ndarray:
         a = np.asarray(arr)
         if a.ndim != 1:
             raise ValueError("LSDRadixSorter expects a 1-D array")
         if a.dtype not in (np.uint32, np.uint64):
             raise TypeError(f"Expected uint32 or uint64 array, got {a.dtype}")
-        if a.size <= 1:
-            return a.copy()
-
         orig_dtype = a.dtype
+        n = int(a.size)
+        if out is not None:
+            if (
+                not isinstance(out, np.ndarray)
+                or out.dtype not in (orig_dtype, np.uint64)
+                or not out.flags.c_contiguous
+                or not out.flags.writeable
+                or int(out.size) < n
+            ):
+                raise ValueError(
+                    f"out must be a writeable C-contiguous {orig_dtype} (or uint64) ndarray with size >= {n}"
+                )
+        if n <= 1:
+            if out is None:
+                return a.copy()
+            dst = out.ravel()
+            if n == 1:
+                dst[0] = a[0]
+            if out.dtype == orig_dtype:
+                return out if out.size == n else dst[:n]
+            return dst[:n].astype(orig_dtype, copy=False)
+
         u64 = np.ascontiguousarray(a, dtype=np.uint64)
+        ffi_out = out if (out is not None and out.dtype == np.uint64) else None
         native = _ffi_fn("lsd_radix_sort_u64")
+        res_u64: Optional[np.ndarray] = None
         if native is not None:
             try:
-                out = native(u64)
-                res = np.asarray(out, dtype=np.uint64)
-                if res.shape == u64.shape:
-                    return res.astype(orig_dtype, copy=False)
+                cand = native(u64) if ffi_out is None else native(u64, out=ffi_out)
+                arr_cand = np.asarray(cand, dtype=np.uint64)
+                if arr_cand.shape == u64.shape:
+                    res_u64 = arr_cand
             except Exception:
-                pass
-        return self._radix_sort_u64_np(u64).astype(orig_dtype, copy=False)
+                res_u64 = None
+        if res_u64 is None:
+            res_u64 = self._radix_sort_u64_np(u64)
+            if ffi_out is not None:
+                dst = ffi_out.ravel()
+                dst[:n] = res_u64
+                res_u64 = ffi_out if ffi_out.size == n else dst[:n]
+        if out is not None and out.dtype == orig_dtype:
+            if out.dtype == np.uint64:
+                return out if out.size == n else out.ravel()[:n]
+            dst = out.ravel()
+            dst[:n] = res_u64
+            return out if out.size == n else dst[:n]
+        return res_u64.astype(orig_dtype, copy=False)
 
     def radix_sort(self, arr: np.ndarray) -> np.ndarray:
         return self.sort(arr)

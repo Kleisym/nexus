@@ -1117,22 +1117,18 @@ def create_app(
                     except StopAsyncIteration:
                         return _END
 
+                next_task: asyncio.Task[Any] | None = None
+                ping_wait_s = max(0.1, float(ping_interval_s))
                 try:
                     while True:
-                        next_task = asyncio.create_task(_next_ev())
-                        try:
-                            while not next_task.done():
-                                try:
-                                    await asyncio.wait_for(
-                                        asyncio.shield(next_task),
-                                        timeout=max(0.1, float(ping_interval_s)),
-                                    )
-                                except asyncio.TimeoutError:
-                                    yield f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
-                            ev = await next_task
-                        finally:
-                            if not next_task.done():
-                                next_task.cancel()
+                        if next_task is None:
+                            next_task = asyncio.create_task(_next_ev())
+                        done_set, _ = await asyncio.wait({next_task}, timeout=ping_wait_s)
+                        if not done_set:
+                            yield f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
+                            continue
+                        ev = next_task.result()
+                        next_task = None
                         if ev is _END:
                             break
 
@@ -1220,6 +1216,12 @@ def create_app(
                         }
                         yield f"event: content_block_delta\ndata: {json.dumps(cb_delta)}\n\n"
                 finally:
+                    if next_task is not None and not next_task.done():
+                        next_task.cancel()
+                        try:
+                            await next_task
+                        except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                            pass
                     aclose = getattr(stream_iter, "aclose", None)
                     if callable(aclose):
                         try:

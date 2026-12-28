@@ -1,4 +1,4 @@
-name: NEXUS v33.0 NOVA CI
+name: NEXUS v34.0 PULSAR CI
 
 on:
   push:
@@ -194,7 +194,7 @@ jobs:
           readelf -h "$TEST_PATH" | grep -q "AArch64"
 
   python-tests:
-    name: Python Universal Verification Suite (37 Tests)
+    name: Python Universal Verification Suite (40 Tests)
     runs-on: ubuntu-latest
     needs: [build-linux]
     steps:

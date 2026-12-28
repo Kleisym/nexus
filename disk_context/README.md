@@ -1,4 +1,4 @@
-# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v33.0 NOVA)
+# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v34.0 PULSAR)
 
 An optional, self-contained package that keeps model KV context out of RAM on
 disk/NVMe with bit-exact lossless storage (`0` bit flips across all 65,536
@@ -74,13 +74,15 @@ with DiskContextStore(num_kv_heads=4, head_dim=64, config=cfg) as store:
   Windows, writes verified `context.nxkv.compact.tmp` + `index.nxki.compact.tmp`,
   persists & `fsync`s `compact.commit` (`NXCM2900`, `<8sQQI`), atomically swaps
   via `os.replace`, and rolls forward automatically on crash recovery.
-- **Async L1-RAM write path (`mobile_fast_l1`, v33.0 NOVA):** `append_page_async()`
-  and `flush_background()` keep TTFT off the synchronous compression/`fsync()`
-  path by serving hot reads directly from L1 RAM (`0.1034 ms` in `bench_10`)
-  while persisting frames asynchronously (`do_fsync` opt-in on `compact_vault()`,
-  `5.689 ms`). For raw/FP32 recurrent states in C/C++, use `nexus_async_vault_*`
-  and `nexus_state_compress_fast` (`NXST3301` 8 KiB ROI micro-probe, `<= 2 MiB`
-  bounded scratch).
+- **Async L1-RAM write path (`mobile_fast_l1`, v34.0 PULSAR):** Stores BF16
+  `uint16` directly in L1 RAM (`2×` lower memory) and uses
+  `append_page_deferred()` to move `ZEXP-COMPACT`, `CRC32`, `BLAKE2b-128`,
+  framing, stats, and WAL packing off the caller thread onto `dkv-async-writer`
+  (**`mobile_fast_l1_async_put_ms: 27.4067 ms`**, **`hot_l1_get_ms: 0.028 ms`**
+  on resident page 127; `do_fsync` opt-in on `compact_vault()`, `6.105 ms`).
+  For raw/FP32 recurrent states in C/C++, use `nexus_async_vault_*` (uninitialized
+  `RawBlob`, **`3.8796 ms`** on 23 MiB) and `nexus_state_compress_fast`
+  (`NXST3301` + `crc32_ieee_parallel`, **`8.6596 ms`** on 23 MiB).
 - **Index rebuild:** if `index.nxki` is missing or corrupt,
   `rebuild_index_from_slab()` scans and verifies every `KV29` frame linearly.
 
