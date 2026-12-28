@@ -1,4 +1,4 @@
-# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v38.0 HELIOS)
+# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v39.0 ECLIPSE)
 
 An optional, self-contained package that keeps model KV context out of RAM on
 disk/NVMe with bit-exact lossless storage (`0` bit flips across all 65,536
@@ -42,6 +42,12 @@ with DiskContextStore(num_kv_heads=4, head_dim=64, config=cfg) as store:
 | `tiered_lossless` | `bf16_exact` | `balanced` | `16` | `64.0` | `1e-3` | `True` |
 | `tiered_q4_dense` | `fwht_q4` | `balanced` | `16` | `32.0` | `1e-3` | `True` |
 | `mobile_fast_l1` | `bf16_exact` | `fast` | `>=4` (L1 RAM) | `0.0` | `1e-3` | `True` (async bg write, zero sync `fsync`) |
+
+## v39.0 ECLIPSE Incremental Compaction, Native `DELTA_BP_EX` & Masked GQA
+
+- **Incremental Copy-Only Slab Compaction (`nexus_vault_compact_copy_step`, `NEXUS_COMPACT_FLAG_COPY_ONLY=16u`):** Copies live frames in bounded `NexusVaultCopyCursor` chunks so background compaction never stalls latency-critical reads (`compact_vault: 4.296 ms`, `details.elapsed_ms: 4.057 ms`, `1,393,031 B` reclaimed, CRC OK).
+- **Native `DELTA_BP_EX` (`nexus_delta_bp_{encode,decode}_bf16_ex`):** Zero-concat native `P3`/`P4` encode/decode with optional `verify_crc` (`pred_id=4`: `1.8879×` on 8K correlated KV, `0` flips; `delta_bp_ex_p3p4`: `2.0523×`, `109.52 / 168.29 MB/s`).
+- **Masked GQA Disk Attention (`nexus_disk_kv_attend64_masked_f32` / `nexus_zexp_compact_attend_page_gqa_f32_u64`):** Per-page `uint64_t` query masks skip inactive pages/query-head groups directly before decoding (`diff=0.00e+00` vs unmasked reference in `nexus_tests.exe`).
 
 ## v38.0 HELIOS In-Place Tail-Truncate Compaction & In-Register `Desc64`
 

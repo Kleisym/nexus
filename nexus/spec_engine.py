@@ -24,6 +24,7 @@ from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
+from . import native_ffi as _ffi
 from .core.evo import HyperSamMemory, OnlineEagleMicroDrafter, Ucb1DraftBandit
 from .core.planner import moe_spec_gate
 from .core.sam_drafter import SuffixAutomatonDrafter
@@ -32,6 +33,7 @@ from .core.verify import (
     SpecTree,
     compact_kv_indices,
     optimal_draft_horizon_dense,
+    spec_tree_from_c_buf,
     verify_linear_exact as _core_verify_linear_exact,
     verify_tree_exact,
 )
@@ -586,12 +588,42 @@ class NexusSpecEngine:
         expert_predictor_fn: Optional[Callable[[int, int], frozenset[int]]] = None,
         cyclic_jump_nodes: Optional[int] = None,
         cyclic_jump_depth: Optional[int] = None,
+        head_topk_ids: Optional[Sequence[int] | np.ndarray] = None,
+        head_topk_probs: Optional[Sequence[float] | np.ndarray] = None,
     ) -> SpecTree:
         """Build a topological multi-branch `SpecTree` across all zero-checkpoint drafters."""
         root_tok = int(seq[-1]) if seq else 0
-        tree = SpecTree.create(root_tok)
         budget = min(max(2, int(max_nodes)), 63)
         depth_lim = max(1, int(max_depth))
+
+        # Native C++20 multi-branch SpecTree builder fast path (strict KL == 0).
+        if (
+            hot_experts is None
+            and not self._eagle_ready()
+            and self.sam is self.hyper_sam.live_sam
+            and self.sam.using_native
+            and getattr(self.hyper_sam, "_native_ngram_synced", False)
+            and bool(getattr(_ffi, "native_available", False))
+        ):
+            fn_bt = getattr(_ffi, "spec_build_tree", None)
+            sam_h = self.sam.native_handle
+            if callable(fn_bt) and sam_h:
+                cbuf = fn_bt(
+                    sam_h,
+                    root_tok,
+                    suffix=None,
+                    is_live_tail=True,
+                    max_nodes=budget,
+                    max_depth=depth_lim,
+                    cyclic_jump_nodes=int(cyclic_jump_nodes or 0),
+                    cyclic_jump_depth=int(cyclic_jump_depth or 0),
+                    head_topk_ids=head_topk_ids,
+                    head_topk_probs=head_topk_probs,
+                )
+                if cbuf is not None and int(cbuf.num_nodes) >= 1:
+                    return spec_tree_from_c_buf(cbuf)
+
+        tree = SpecTree.create(root_tok)
 
         seq_tail = list(seq[-16:])
         probe_len = (
@@ -600,7 +632,7 @@ class NexusSpecEngine:
             else depth_lim
         )
         sam_raw, sam_mlen, sam_period = self.sam.propose_with_period(
-            seq_tail, max_len=probe_len, min_match=2, is_live_tail=True
+            None, max_len=probe_len, min_match=2, is_live_tail=True
         )
         sam_cycle_clean = (
             sam_period > 0
@@ -616,7 +648,7 @@ class NexusSpecEngine:
             sam_raw = sam_raw[:depth_lim]
         if not sam_raw:
             sam_raw, sam_mlen, sam_period = self.sam.propose_with_period(
-                seq_tail, max_len=depth_lim, min_match=1, is_live_tail=True
+                None, max_len=depth_lim, min_match=1, is_live_tail=True
             )
             sam_cycle_clean = False
         if sam_cycle_clean:
@@ -855,6 +887,8 @@ class NexusSpecEngine:
         if self.sam is not self.hyper_sam.live_sam:
             self.sam.extend_many(seq)
         self.jacobi.record(seq)
+        if self.sam.using_native:
+            self.sam.jacobi_record(seq, max_win=self.jacobi.ngram_n)
         self._last_hidden = None
         if seq and self.enable_eagle:
             warm = seq[-8:]
@@ -904,7 +938,7 @@ class NexusSpecEngine:
                     else k
                 )
                 sam_cand, sam_mlen, sam_period = self.sam.propose_with_period(
-                    seq_tail, max_len=max(k, cyclic_jump_len), min_match=2, is_live_tail=True
+                    None, max_len=max(k, cyclic_jump_len), min_match=2, is_live_tail=True
                 )
                 sam_cycle_clean = (
                     sam_period > 0
@@ -929,7 +963,7 @@ class NexusSpecEngine:
                     if sam_cand:
                         cands["sam"] = sam_cand
                     else:
-                        sam_fb, _ = self.sam.propose(seq_tail, max_len=k, min_match=1, is_live_tail=True)
+                        sam_fb, _ = self.sam.propose(None, max_len=k, min_match=1, is_live_tail=True)
                         if sam_fb:
                             cands["sam"] = self._validate_sam_continuation(seq_tail, sam_fb, k)
                     hsam_cand, _ = self.hyper_sam.propose_chain(
@@ -1012,7 +1046,10 @@ class NexusSpecEngine:
             self.hyper_sam.observe_tokens(accepted_emit)
             if self.sam is not self.hyper_sam.live_sam:
                 self.sam.extend_many(accepted_emit)
-            self.jacobi.record(seq[-(len(accepted_emit) + self.jacobi.ngram_n) :])
+            jac_slice = seq[-(len(accepted_emit) + self.jacobi.ngram_n) :]
+            self.jacobi.record(jac_slice)
+            if self.sam.using_native:
+                self.sam.jacobi_record(jac_slice, max_win=self.jacobi.ngram_n)
             if self.enable_eagle and (used_strat == "eagle" or accepted < len(draft)):
                 self._observe_hidden_transitions(prev_tail, accepted_emit)
             elif accepted_emit and self.enable_eagle:
@@ -1108,6 +1145,8 @@ class NexusSpecEngine:
         if self.sam is not self.hyper_sam.live_sam:
             self.sam.extend_many(seq)
         self.jacobi.record(seq)
+        if self.sam.using_native:
+            self.sam.jacobi_record(seq, max_win=self.jacobi.ngram_n)
         self._last_hidden = None
         if seq and self.enable_eagle:
             # Keep initial prompt distillation bounded for low TTFT overhead.
@@ -1228,7 +1267,10 @@ class NexusSpecEngine:
             self.hyper_sam.observe_tokens(accepted_emit)
             if self.sam is not self.hyper_sam.live_sam:
                 self.sam.extend_many(accepted_emit)
-            self.jacobi.record(seq[-(len(accepted_emit) + self.jacobi.ngram_n) :])
+            jac_slice = seq[-(len(accepted_emit) + self.jacobi.ngram_n) :]
+            self.jacobi.record(jac_slice)
+            if self.sam.using_native:
+                self.sam.jacobi_record(jac_slice, max_win=self.jacobi.ngram_n)
             if self.enable_eagle and (accepted_draft < draft_nodes or accepted_draft == 0):
                 self._observe_hidden_transitions(prev_tail, accepted_emit)
             elif accepted_emit and self.enable_eagle:

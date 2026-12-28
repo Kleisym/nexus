@@ -156,6 +156,47 @@ class SpecTree:
         return np.asarray([prefix_len + d for d in self.depths], dtype=np.int64)
 
 
+def spec_tree_to_c_buf(tree: SpecTree) -> Any | None:
+    """Convert a `SpecTree` (`<= 64` nodes) into `NexusSpecTreeBufC` for native verification."""
+    cls = getattr(_ffi, "NexusSpecTreeBufC", None)
+    if cls is None or tree.num_nodes <= 0 or tree.num_nodes > 64:
+        return None
+    buf = cls()
+    n = tree.num_nodes
+    for i in range(n):
+        buf.token_ids[i] = int(tree.token_ids[i])
+        buf.parents[i] = int(tree.parents[i])
+        buf.depths[i] = int(tree.depths[i])
+        buf.is_sam[i] = 1 if tree.is_sam[i] else 0
+        buf.anc_masks[i] = int(tree.anc_masks[i])
+        buf.node_probs[i] = 1.0 if i == 0 else 0.5
+    buf.num_nodes = int(n)
+    return buf
+
+
+def spec_tree_from_c_buf(buf: Any) -> SpecTree:
+    """Materialize a Python `SpecTree` from a native `NexusSpecTreeBufC`."""
+    n = int(buf.num_nodes)
+    token_ids = [int(buf.token_ids[i]) for i in range(n)]
+    parents = [int(buf.parents[i]) for i in range(n)]
+    depths = [int(buf.depths[i]) for i in range(n)]
+    anc_masks = [int(buf.anc_masks[i]) for i in range(n)]
+    is_sam = [bool(buf.is_sam[i]) for i in range(n)]
+    children: list[list[int]] = [[] for _ in range(n)]
+    for i in range(1, n):
+        p = parents[i]
+        if 0 <= p < i:
+            children[p].append(i)
+    return SpecTree(
+        token_ids=token_ids,
+        parents=parents,
+        depths=depths,
+        anc_masks=anc_masks,
+        is_sam=is_sam,
+        children=children,
+    )
+
+
 def verify_tree_exact(
     tree: SpecTree,
     target_logits: np.ndarray,
@@ -177,6 +218,26 @@ def verify_tree_exact(
             nat_res = fn_verify(tree.parents, tree.token_ids, target_logits)
             if nat_res is not None:
                 return nat_res
+    if (
+        temperature > 0.0
+        and 0 < tree.num_nodes <= 64
+        and target_logits.dtype == np.float32
+        and not tree.parent_draft_probs
+        and all(tree.is_sam[1:])
+        and bool(getattr(_ffi, "native_available", False))
+    ):
+        fn_exact = getattr(_ffi, "spec_verify_tree_exact_f32", None)
+        if callable(fn_exact):
+            cbuf = spec_tree_to_c_buf(tree)
+            if cbuf is not None:
+                seed_u64 = (
+                    int(rng.integers(1, (1 << 63) - 1, dtype=np.int64))
+                    if rng is not None
+                    else int(np.random.default_rng().integers(1, (1 << 63) - 1, dtype=np.int64))
+                )
+                nat_ex = fn_exact(cbuf, target_logits, temperature=float(temperature), rng_seed=seed_u64)
+                if nat_ex is not None:
+                    return nat_ex
     if rng is None and temperature > 0.0:
         rng = np.random.default_rng()
 
@@ -380,6 +441,8 @@ __all__ = [
     "compact_kv_indices",
     "optimal_draft_horizon_dense",
     "optimal_moe_tree_budget",
+    "spec_tree_from_c_buf",
+    "spec_tree_to_c_buf",
     "verify_linear_exact",
     "verify_tree_exact",
 ]

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexus-runtime"
-version = "38.0.0"
-description = "NEXUS v37.0 SOLARIS — Cross-device zero-degradation heterogeneous inference runtime with time-calibrated NexusSpinPool & shared pool ABI, multi-ISA VNNI/i8mm TUs, Q4_0_4X4 zero-RAM microkernels, certified Q4_0 NEXUS-HEAD bridge, OpenCL Part19/20 SoA GEMV & BF16-IO joint2 fusion, IGpuBackend plugin seam, NXAR v8 8-lane tANS-10b, native slab compactor, 64-bit start_tok disk KV, flat SoA C++20 SAM drafter, fast Cloud Cube, NXC2 0x10..0x18 pipeline forwarding, and E2E multi-model serving"
+version = "39.0.0"
+description = "NEXUS v39.0 ECLIPSE — Cross-device zero-degradation heterogeneous inference runtime with guided lock-free steal_v2 pool ABI, fused Q4_0_4X4 Gate+Up+SwiGLU/QKV & zero-RAM in-place GGUF streaming, dead-code Q4_K/IQ4_XS 4-row & BF16-X12 P5-offload kernels, HEAD v2 hybrid ORTHO+OUTLIER_GROUPS, OpenCL Part23/24 zero-spill BF16-IO quant & fused decode layer, load-adaptive ParetoRoute hysteresis, CUDA/Vulkan Plugin ABI v2 skeletons, multi-GPU pipeline sharding, NXAR v8 4-lane encode/decode, native DELTA_BP_EX pred3/4, incremental 3-phase compact_vault, masked GQA disk attention, SHM v3 zero-copy NXC2 dual-ring, native C++20 SpecTree builder, Video-DiT SpatioTemporalCache3D, and ModelPool paged continuous batching"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

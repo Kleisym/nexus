@@ -105,6 +105,15 @@ typedef struct NexusGpuPluginVTableV2 {
                                       const uint64_t* d_norm_w_bufs, const float* const* norm_w_hosts,
                                       uint32_t num_layers, uint32_t M, uint32_t H, uint32_t F, float eps,
                                       const float* x_in, float* x_out, char* err_buf, uint32_t err_cap);
+
+    /* Optional v2.1 append-only extensions (may be NULL; check struct_size before calling) */
+    int32_t (*linear_quant_host_bf16io)(void* ctx, uint64_t tensor_id, const uint16_t* x_bf16, uint16_t* y_bf16,
+                                        uint32_t M, uint32_t N, uint32_t K, char* err_buf, uint32_t err_cap);
+    int32_t (*decode_layer_dev)(void* ctx, const void* layer_desc, const void* work_desc,
+                                uint32_t pos_start, char* err_buf, uint32_t err_cap);
+    int32_t (*can_access_peer)(void* ctx, uint32_t peer_device_index);
+    int32_t (*p2p_copy_buf)(void* ctx, uint64_t dst_buf, void* peer_ctx, uint64_t src_buf,
+                            size_t bytes, char* err_buf, uint32_t err_cap);
 } NexusGpuPluginVTableV2;
 
 typedef int32_t (*PfnNexusGpuPluginQueryV2)(uint32_t requested_abi, NexusGpuPluginVTableV2* out_vtable, void** out_ctx);

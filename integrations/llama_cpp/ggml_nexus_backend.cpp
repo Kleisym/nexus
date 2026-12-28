@@ -134,6 +134,55 @@ int32_t ggml_nexus_try_head_topk_q4_0_4x4(
         out_ids, out_scores, out_stats_or_null);
 }
 
+int32_t ggml_nexus_try_q4_0_4x4_gate_up_swiglu_f32(
+    const void* w_gate_4x4,
+    const void* w_up_4x4,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t act_flags,
+    float* out_h_f32
+) {
+    if (hidden == 0u || (hidden % 32u) != 0u) {
+        return 0;
+    }
+    if (!w_gate_4x4 || !w_up_4x4 || !x_f32 || !out_h_f32 || inter == 0u || M == 0u) {
+        return -1;
+    }
+    const int32_t rc = nexus_q4_0_4x4_gate_up_swiglu_f32(
+        w_gate_4x4, w_up_4x4, inter, hidden, x_f32, M, act_flags, out_h_f32);
+    return (rc < 0) ? rc : 1;
+}
+
+int32_t ggml_nexus_try_q4_0_4x4_qkv_f32(
+    const void* w_q_4x4, uint32_t n_q,
+    const void* w_k_4x4, uint32_t n_k,
+    const void* w_v_4x4, uint32_t n_v,
+    uint32_t hidden,
+    const float* x_f32,
+    uint32_t M,
+    float* out_q_f32,
+    float* out_k_f32,
+    float* out_v_f32
+) {
+    if (hidden == 0u || (hidden % 32u) != 0u) {
+        return 0;
+    }
+    if (!x_f32 || M == 0u || (n_q == 0u && n_k == 0u && n_v == 0u)) {
+        return -1;
+    }
+    if ((n_q > 0u && (!w_q_4x4 || !out_q_f32)) ||
+        (n_k > 0u && (!w_k_4x4 || !out_k_f32)) ||
+        (n_v > 0u && (!w_v_4x4 || !out_v_f32))) {
+        return -1;
+    }
+    const int32_t rc = nexus_q4_0_4x4_qkv_f32(
+        w_q_4x4, n_q, w_k_4x4, n_k, w_v_4x4, n_v, hidden, x_f32, M,
+        out_q_f32, out_k_f32, out_v_f32);
+    return (rc < 0) ? rc : 1;
+}
+
 int32_t ggml_nexus_spec_should_disable(
     const NexusSpecGateConfig* cfg,
     float ema_m1_ms,

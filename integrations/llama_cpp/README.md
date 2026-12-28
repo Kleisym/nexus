@@ -1,4 +1,4 @@
-# NEXUS v38.0 HELIOS — `llama.cpp` / `ggml` Integration Guide
+# NEXUS v39.0 ECLIPSE — `llama.cpp` / `ggml` Integration Guide
 
 This directory provides a lightweight, vendor-neutral C/C++ bridge (`ggml_nexus_bridge`) that drops `nexus_core` kernels into `llama.cpp` / `ggml` with clean automatic fallback to `ggml-cpu`.
 
@@ -65,9 +65,10 @@ cmake -S integrations/llama_cpp -B build_nexus_reg \
       -DLLAMA_CPP_DIR=/path/to/llama.cpp
 ```
 
-## 2b. Breaking the Dense `Q4_0` Mobile Bandwidth Wall (`v38.0 HELIOS`)
+## 2b. Breaking the Dense `Q4_0` Mobile Bandwidth Wall (`v39.0 ECLIPSE`)
 
 On mobile CPUs, dense single-token `Q4_0` decode is capped by LPDDR4X bandwidth (`tok/s <= BW / bytes_per_token`). Unlike weight-repacking paths that consume `~560 MB` extra RAM and delay startup, `nexus_core` stays **zero-extra-RAM**:
+- **Guided `SpinPool` v2 & Fused `Q4_0_4X4` Hooks (`ggml_nexus_backend.h`):** Added `nexus_pool_{get_idle_spin_us_v1,decode_threads_v2,parallel_for_steal_v2}` (`DECODE|GUIDED|ALLOW_STEAL`), `ggml_nexus_try_q4_0_4x4_{gate_up_swiglu,qkv}_f32` (`M=1 Gate+Up+SwiGLU: 1.394×`, `QKV: 1.14×`), in-place/streaming `Q4_0 <-> Q4_0_4X4` repack (`8,906.48 MB/s`, `0 B` extra RAM), `nexus_sparse_ffn_q4_0_4x4_v2` (`M=1: 1.839×`, `M=4: 2.996×`), and unified `Q4_0_4X4 HEAD v2` (`ORTHO | OUTLIER_GROUPS`, `0.1133 ms`, `99.23%` pruned, `63` survivors).
 - **Lock-Free `SpinPool` Stealing & Portable `WaitOnAddress`/`SYS_futex`:** Packed 64-bit `job_state_` work stealing (`parallel_for_[decode_]steal_min`), `kDefaultBarrierSpinUs=200` / `kDefaultIdleSpinUs=300`, woken-worker spin recovery, `nexus_pool_set_idle_spin_us_v1`, and `nexus_pool_park_v1`.
 - **`NEXUS_QTYPE_Q4_0_4X4 = 100` (`4.50 bpw` exact, `0` extra bytes vs `Q4_0`, `0 ms` startup repack):** Dual-row 256-bit `vbroadcasti128` AVX2 and NEON+I8MM `b`-outer `NR=4×MR<=8` loop inversion (`m1_dist min=0.0652, p50=0.0688, p90=0.1367 ms`, `M=8: 0.2745 ms`).
 - **Multi-ISA Runtime Dispatch:** `nexus_isa_has_{avx_vnni,avx512_vnni,i8mm}` backed by `nexus_quant_avxvnni.cpp`, `nexus_quant_avx512vnni.cpp` (MSVC enabled), and `nexus_quant_i8mm.cpp` (Android ARM64 NDK 28.2 enabled).

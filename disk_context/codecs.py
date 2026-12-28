@@ -891,13 +891,64 @@ def _compact_mono_decode_bf16(
     return np.ascontiguousarray(np.transpose(kv_cdt, (0, 2, 1)), dtype=np.uint16)
 
 
-def _try_native_delta_bp_encode_bf16(kv_htd: np.ndarray) -> Optional[bytes]:
-    """Try native ``nexus_delta_bp_encode_bf16`` returning ``NXDB3001`` bytes or None."""
-    C, T, D = int(kv_htd.shape[0]), int(kv_htd.shape[1]), int(kv_htd.shape[2])
-    flat = np.ascontiguousarray(kv_htd, dtype=np.uint16).ravel()
-    raw_len = int(flat.nbytes)
-    ffi = _get_ffi()
+def _try_native_delta_bp_encode_bf16(
+    k_bf16: np.ndarray,
+    v_bf16: Optional[np.ndarray] = None,
+    *,
+    pred_mask: int = (1 << _DB_PRED_COMPACT_MONO_DELTA) | (1 << _DB_PRED_ZERO_COLLAPSE_RICE),
+) -> Optional[bytes]:
+    """Try native ``nexus_delta_bp_encode_bf16_ex`` (zero-concat) returning ``NXDB3001`` bytes or None."""
+    ka = np.ascontiguousarray(k_bf16, dtype=np.uint16)
+    va = np.ascontiguousarray(v_bf16, dtype=np.uint16) if v_bf16 is not None else None
+    n_heads_k, T, D = int(ka.shape[0]), int(ka.shape[1]), int(ka.shape[2])
+    raw_len = int(ka.nbytes) + (int(va.nbytes) if va is not None else 0)
+    cap = max(512, raw_len + 512)
     lib = _get_core_lib()
+    if lib is not None and hasattr(lib, "nexus_delta_bp_encode_bf16_ex"):
+        c_ex = _get_ctypes_fn(
+            lib,
+            "nexus_delta_bp_encode_bf16_ex",
+            ctypes.c_int32,
+            [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+            ],
+        )
+        if c_ex is not None:
+            try:
+                dst = np.empty(cap, dtype=np.uint8)
+                out_bytes = ctypes.c_size_t(0)
+                rc = int(
+                    c_ex(
+                        ka.ctypes.data,
+                        va.ctypes.data if va is not None else 0,
+                        n_heads_k,
+                        T,
+                        D,
+                        int(pred_mask),
+                        dst.ctypes.data,
+                        cap,
+                        ctypes.byref(out_bytes),
+                    )
+                )
+                written = int(out_bytes.value)
+                if rc == 0 and 0 < written < raw_len:
+                    blob = dst[:written].tobytes()
+                    if blob[:8] == _DELTA_BP_MAGIC:
+                        return blob
+                return None
+            except Exception:
+                return None
+    kv_htd = np.ascontiguousarray(np.concatenate([ka, va], axis=0), dtype=np.uint16) if va is not None else ka
+    C = int(kv_htd.shape[0])
+    flat = kv_htd.ravel()
     if lib is not None and hasattr(lib, "nexus_delta_bp_encode_bf16"):
         c_fn = _get_ctypes_fn(
             lib,
@@ -915,7 +966,6 @@ def _try_native_delta_bp_encode_bf16(kv_htd: np.ndarray) -> Optional[bytes]:
         )
         if c_fn is not None:
             try:
-                cap = max(512, raw_len * 2 + 512)
                 dst = np.empty(cap, dtype=np.uint8)
                 out_bytes = ctypes.c_size_t(0)
                 rc = int(c_fn(flat.ctypes.data, C, T, D, dst.ctypes.data, cap, ctypes.byref(out_bytes)))
@@ -927,6 +977,7 @@ def _try_native_delta_bp_encode_bf16(kv_htd: np.ndarray) -> Optional[bytes]:
                 return None
             except Exception:
                 return None
+    ffi = _get_ffi()
     if ffi is not None:
         fn_wrap = getattr(ffi, "delta_bp_encode_bf16", None)
         if callable(fn_wrap):
@@ -944,10 +995,76 @@ def _try_native_delta_bp_decode_bf16(
     C: int,
     T: int,
     D: int,
-) -> np.ndarray:
-    """Decode native ``NXDB3001`` ``pred_id=3`` + ``plane_codec=3`` payload via C++20 kernel."""
+    *,
+    split_kv: bool = False,
+    verify_crc: bool = True,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Decode native ``NXDB3001`` ``pred_id=3`` (``plane_codec=3``) or ``pred_id=4`` (``plane_codec=4``) payload via C++20 kernel."""
     expected_elems = C * T * D
     lib = _get_core_lib()
+    if lib is not None and hasattr(lib, "nexus_delta_bp_decode_bf16_ex"):
+        c_ex = _get_ctypes_fn(
+            lib,
+            "nexus_delta_bp_decode_bf16_ex",
+            ctypes.c_int32,
+            [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+            ],
+        )
+        if c_ex is not None:
+            src_u8 = np.frombuffer(payload_mv, dtype=np.uint8)
+            oh = ctypes.c_uint32(0)
+            ot = ctypes.c_uint32(0)
+            od = ctypes.c_uint32(0)
+            if split_kv and (C % 2) == 0:
+                H = C // 2
+                dst_k = np.empty((H, T, D), dtype=np.uint16)
+                dst_v = np.empty((H, T, D), dtype=np.uint16)
+                rc = int(
+                    c_ex(
+                        src_u8.ctypes.data,
+                        int(src_u8.size),
+                        dst_k.ctypes.data,
+                        dst_v.ctypes.data,
+                        expected_elems,
+                        1 if verify_crc else 0,
+                        ctypes.byref(oh),
+                        ctypes.byref(ot),
+                        ctypes.byref(od),
+                    )
+                )
+                if rc == 0 and int(oh.value) == C and int(ot.value) == T and int(od.value) == D:
+                    return dst_k, dst_v
+            else:
+                dst = np.empty(expected_elems, dtype=np.uint16)
+                rc = int(
+                    c_ex(
+                        src_u8.ctypes.data,
+                        int(src_u8.size),
+                        dst.ctypes.data,
+                        0,
+                        expected_elems,
+                        1 if verify_crc else 0,
+                        ctypes.byref(oh),
+                        ctypes.byref(ot),
+                        ctypes.byref(od),
+                    )
+                )
+                if rc == 0 and int(oh.value) == C and int(ot.value) == T and int(od.value) == D:
+                    arr = dst.reshape(C, T, D)
+                    return (np.ascontiguousarray(arr[: C // 2]), np.ascontiguousarray(arr[C // 2 :])) if split_kv else arr
+            raise KVCacheCorruptionError(
+                f"Native NXDB3001 decode_ex error: rc={rc}, shape=({oh.value},{ot.value},{od.value}), "
+                f"expected=({C},{T},{D})"
+            )
     if lib is not None and hasattr(lib, "nexus_delta_bp_decode_bf16"):
         c_fn = _get_ctypes_fn(
             lib,
@@ -981,7 +1098,8 @@ def _try_native_delta_bp_decode_bf16(
                 )
             )
             if rc == 0 and int(oh.value) == C and int(ot.value) == T and int(od.value) == D:
-                return dst.reshape(C, T, D)
+                arr = dst.reshape(C, T, D)
+                return (np.ascontiguousarray(arr[: C // 2]), np.ascontiguousarray(arr[C // 2 :])) if split_kv else arr
             raise KVCacheCorruptionError(
                 f"Native NXDB3001 decode error: rc={rc}, shape=({oh.value},{ot.value},{od.value}), "
                 f"expected=({C},{T},{D})"
@@ -992,7 +1110,8 @@ def _try_native_delta_bp_decode_bf16(
         try:
             arr, oh, ot, od = fn_wrap(payload_mv, dst_elems=expected_elems)
             if int(oh) == C and int(ot) == T and int(od) == D:
-                return np.ascontiguousarray(arr, dtype=np.uint16).reshape(C, T, D)
+                out_a = np.ascontiguousarray(arr, dtype=np.uint16).reshape(C, T, D)
+                return (np.ascontiguousarray(out_a[: C // 2]), np.ascontiguousarray(out_a[C // 2 :])) if split_kv else out_a
             raise KVCacheCorruptionError(
                 f"Native NXDB3001 shape mismatch: ({oh},{ot},{od}) != ({C},{T},{D})"
             )
@@ -1472,16 +1591,16 @@ def _encode_delta_bp(
     best_blob: Optional[bytes] = None
     best_len = raw_len
 
-    # Fast native BF16 encode (races pred_id=4 vs pred_id=3 when supported)
+    # Fast native BF16 encode (zero np.concatenate copy; honors caller pred_mask)
     kv_htd_bf16: Optional[np.ndarray] = None
     native_hit = False
     nat_pred = -1
-    if not is_u32 and (
-        _DB_PRED_ZERO_COLLAPSE_RICE in predictors
-        or _DB_PRED_COMPACT_MONO_DELTA in predictors
-    ):
-        kv_htd_bf16 = np.ascontiguousarray(np.concatenate([k_u, v_u], axis=0), dtype=np.uint16)
-        nat_blob = _try_native_delta_bp_encode_bf16(kv_htd_bf16)
+    nat_pred_mask = (
+        ((1 << _DB_PRED_ZERO_COLLAPSE_RICE) if _DB_PRED_ZERO_COLLAPSE_RICE in predictors else 0)
+        | ((1 << _DB_PRED_COMPACT_MONO_DELTA) if _DB_PRED_COMPACT_MONO_DELTA in predictors else 0)
+    )
+    if not is_u32 and nat_pred_mask != 0:
+        nat_blob = _try_native_delta_bp_encode_bf16(k_u, v_u, pred_mask=nat_pred_mask)
         if nat_blob is not None and len(nat_blob) < best_len:
             nat_pred = int(nat_blob[8]) if len(nat_blob) >= 9 else -1
             if nat_pred in predictors:
@@ -1649,10 +1768,15 @@ def _decode_delta_bp(
             raise KVCacheCorruptionError(f"Unsupported NXDB3001 pred_id=4 plane codecs: {p_codecs4}")
 
         lib = _get_core_lib()
-        if lib is not None and hasattr(lib, "nexus_delta_bp_decode_bf16"):
+        if lib is not None and (
+            hasattr(lib, "nexus_delta_bp_decode_bf16_ex")
+            or hasattr(lib, "nexus_delta_bp_decode_bf16")
+        ):
             try:
-                kv_htd = _try_native_delta_bp_decode_bf16(payload_mv, C, T, D)
-                return np.ascontiguousarray(kv_htd[:H]), np.ascontiguousarray(kv_htd[H:])
+                dec_res = _try_native_delta_bp_decode_bf16(
+                    payload_mv, C, T, D, split_kv=True, verify_crc=verify_crc
+                )
+                return dec_res  # type: ignore[return-value]
             except KVCacheCorruptionError:
                 raise
             except Exception:
@@ -1703,8 +1827,10 @@ def _decode_delta_bp(
             )
         p_codecs = (c0, c1, c2)
         if _DB_PLANE_RANS16 in p_codecs:
-            kv_htd = _try_native_delta_bp_decode_bf16(payload_mv, C, T, D)
-            return np.ascontiguousarray(kv_htd[:H]), np.ascontiguousarray(kv_htd[H:])
+            dec_res = _try_native_delta_bp_decode_bf16(
+                payload_mv, C, T, D, split_kv=True, verify_crc=verify_crc
+            )
+            return dec_res  # type: ignore[return-value]
 
         lens_off = _DELTA_BP_HDR.size
         if len(payload_mv) < lens_off + 12:

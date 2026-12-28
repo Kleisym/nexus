@@ -21,10 +21,18 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "Synchronization.lib")
+#endif
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #endif
 
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
@@ -36,6 +44,205 @@ namespace nexus::cloud {
 namespace {
 
 using SteadyClock = std::chrono::steady_clock;
+
+#ifdef _WIN32
+inline void cf_futex_wait_u32(std::atomic<uint32_t>* addr, uint32_t expected, uint32_t timeout_ms) noexcept {
+    uint32_t cmp = expected;
+    const DWORD ms = (timeout_ms == 0u) ? 1u : timeout_ms;
+    WaitOnAddress(addr, &cmp, sizeof(uint32_t), ms);
+}
+inline void cf_futex_wake_one_u32(std::atomic<uint32_t>* addr) noexcept {
+    WakeByAddressSingle(addr);
+}
+inline void cf_futex_wake_all_u32(std::atomic<uint32_t>* addr) noexcept {
+    WakeByAddressAll(addr);
+}
+#elif defined(__linux__)
+inline void cf_futex_wait_u32(std::atomic<uint32_t>* addr, uint32_t expected, uint32_t timeout_ms) noexcept {
+    struct timespec ts{};
+    ts.tv_sec = static_cast<time_t>(timeout_ms / 1000u);
+    ts.tv_nsec = static_cast<long>((timeout_ms % 1000u) * 1000000u);
+    ::syscall(SYS_futex, static_cast<void*>(addr), FUTEX_WAIT_PRIVATE, expected, &ts, nullptr, 0);
+}
+inline void cf_futex_wake_one_u32(std::atomic<uint32_t>* addr) noexcept {
+    ::syscall(SYS_futex, static_cast<void*>(addr), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+}
+inline void cf_futex_wake_all_u32(std::atomic<uint32_t>* addr) noexcept {
+    ::syscall(SYS_futex, static_cast<void*>(addr), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
+}
+#else
+inline void cf_futex_wait_u32(std::atomic<uint32_t>* addr, uint32_t expected, uint32_t /*timeout_ms*/) noexcept {
+    if (addr->load(std::memory_order_acquire) == expected) {
+        std::this_thread::yield();
+    }
+}
+inline void cf_futex_wake_one_u32(std::atomic<uint32_t>* /*addr*/) noexcept {}
+inline void cf_futex_wake_all_u32(std::atomic<uint32_t>* /*addr*/) noexcept {}
+#endif
+
+#pragma pack(push, 1)
+struct CfAuthAad {
+    uint32_t magic;
+    uint8_t  op;
+    uint64_t req_id;
+    uint32_t layer_id;
+    uint32_t expert_id;
+    uint32_t m_tokens;
+    uint32_t hidden_dim;
+    uint32_t ffn_dim;
+    uint32_t n_routes;
+    uint16_t status;
+    uint64_t aux_u64;
+};
+#pragma pack(pop)
+static_assert(sizeof(CfAuthAad) == 47u, "CfAuthAad must be 47 bytes");
+
+inline CfAuthAad cf_make_auth_aad(const Nxc2Header& h) noexcept {
+    return CfAuthAad{h.magic, h.op, h.req_id, h.layer_id, h.expert_id,
+                     h.m_tokens, h.hidden_dim, h.ffn_dim, h.n_routes, h.status, h.aux_u64};
+}
+
+inline std::array<uint8_t, 32> cf_sha256_bytes(const void* data, size_t len) noexcept {
+    klt3::Sha256 h;
+    if (data && len > 0u) h.update(data, len);
+    return h.finalize();
+}
+
+inline std::array<uint8_t, 32> cf_hmac_sha256_2(const uint8_t* key, size_t key_len,
+                                                const void* p1, size_t l1,
+                                                const void* p2, size_t l2) noexcept {
+    uint8_t kblock[64]{};
+    if (key_len > 64u) {
+        const auto hk = cf_sha256_bytes(key, key_len);
+        std::memcpy(kblock, hk.data(), 32u);
+    } else if (key && key_len > 0u) {
+        std::memcpy(kblock, key, key_len);
+    }
+    uint8_t ipad[64], opad[64];
+    for (size_t i = 0; i < 64u; ++i) {
+        ipad[i] = static_cast<uint8_t>(kblock[i] ^ 0x36u);
+        opad[i] = static_cast<uint8_t>(kblock[i] ^ 0x5Cu);
+    }
+    klt3::Sha256 inner;
+    inner.update(ipad, 64u);
+    if (p1 && l1 > 0u) inner.update(p1, l1);
+    if (p2 && l2 > 0u) inner.update(p2, l2);
+    const auto ih = inner.finalize();
+    klt3::Sha256 outer;
+    outer.update(opad, 64u);
+    outer.update(ih.data(), ih.size());
+    return outer.finalize();
+}
+
+inline std::array<uint8_t, 32> cf_hmac_sha256(const uint8_t* key, size_t key_len,
+                                              const void* data, size_t len) noexcept {
+    return cf_hmac_sha256_2(key, key_len, data, len, nullptr, 0u);
+}
+
+inline std::array<uint8_t, 32> cf_hkdf_sha256_32(const uint8_t* ikm, size_t ikm_len,
+                                                 const uint8_t* salt, size_t salt_len,
+                                                 const uint8_t* info, size_t info_len) noexcept {
+    const uint8_t zero_salt[32]{};
+    const auto prk = cf_hmac_sha256(
+        (salt && salt_len > 0u) ? salt : zero_salt,
+        (salt && salt_len > 0u) ? salt_len : 32u,
+        ikm, ikm_len);
+    const uint8_t one = 1u;
+    return cf_hmac_sha256_2(prk.data(), prk.size(), info, info_len, &one, 1u);
+}
+
+inline bool cf_consttime_eq(const uint8_t* a, const uint8_t* b, size_t n) noexcept {
+    uint8_t d = 0u;
+    for (size_t i = 0; i < n; ++i) d |= static_cast<uint8_t>(a[i] ^ b[i]);
+    return d == 0u;
+}
+
+inline bool cf_hex_to_bytes(const std::string& hex, std::vector<uint8_t>& out) {
+    if ((hex.size() & 1u) != 0u) return false;
+    out.resize(hex.size() / 2u);
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < out.size(); ++i) {
+        const int hi = nib(hex[2u * i]);
+        const int lo = nib(hex[2u * i + 1u]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+inline std::string cf_json_str(const std::string& js, const std::string& key) {
+    const std::string pat = "\"" + key + "\":\"";
+    const size_t p = js.find(pat);
+    if (p == std::string::npos) return {};
+    const size_t st = p + pat.size();
+    const size_t en = js.find('"', st);
+    return (en == std::string::npos) ? std::string{} : js.substr(st, en - st);
+}
+
+inline uint32_t cf_alloc_shm_session_id(Nxc2ShmRingControl* ring) noexcept {
+    for (;;) {
+        const uint32_t sid = ring->next_session_id.fetch_add(1u, std::memory_order_relaxed);
+        if (sid != 0u) return sid;
+    }
+}
+
+inline bool cf_acquire_req_slot(Nxc2ShmRingControl* ring,
+                                uint32_t& slot_idx_out,
+                                bool need_large,
+                                uint32_t timeout_ms) noexcept {
+    const auto dl = SteadyClock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        if (ring->worker_alive.load(std::memory_order_acquire) == 0u) return false;
+        const uint32_t start = ring->req_head.fetch_add(1u, std::memory_order_relaxed);
+        for (uint32_t k = 0; k < ring->n_slots; ++k) {
+            const uint32_t idx = (start + k) & kNxc2ShmRingMask;
+            uint32_t exp = kNxc2ShmRingSlotFree;
+            if (ring->req_slots[idx].state.compare_exchange_strong(
+                    exp, kNxc2ShmRingSlotInFlight, std::memory_order_acq_rel)) {
+                slot_idx_out = idx;
+                if (!need_large) return true;
+                for (;;) {
+                    uint32_t lexp = 0u;
+                    if (ring->req_large_busy.compare_exchange_strong(
+                            lexp, 1u, std::memory_order_acq_rel)) {
+                        return true;
+                    }
+                    if (ring->worker_alive.load(std::memory_order_acquire) == 0u ||
+                        SteadyClock::now() >= dl) {
+                        ring->req_slots[idx].state.store(kNxc2ShmRingSlotFree, std::memory_order_release);
+                        ring->req_slot_free_bell.fetch_add(1u, std::memory_order_acq_rel);
+                        cf_futex_wake_all_u32(&ring->req_slot_free_bell);
+                        return false;
+                    }
+                    cf_futex_wait_u32(&ring->req_large_busy, 1u, 1u);
+                }
+            }
+        }
+        if (SteadyClock::now() >= dl) return false;
+        const uint32_t bell = ring->req_slot_free_bell.load(std::memory_order_acquire);
+        for (int sp = 0; sp < 512; ++sp) {
+            if (ring->req_slot_free_bell.load(std::memory_order_acquire) != bell) break;
+            if (ring->worker_alive.load(std::memory_order_acquire) == 0u) return false;
+            nexus_sock_pause();
+        }
+        if (ring->req_slot_free_bell.load(std::memory_order_acquire) == bell) {
+            cf_futex_wait_u32(&ring->req_slot_free_bell, bell, 1u);
+        }
+    }
+}
+
+inline uint32_t cf_shm_req_payload_offset(uint32_t slot_idx, bool is_large, bool signed_hdr) noexcept {
+    const uint32_t base = is_large
+        ? kNxc2ShmRingLargeOffset
+        : (slot_idx * kNxc2ShmRingSmallSliceBytes);
+    // Shift signed frames by +31B so body (after 1B scheme + 32B tag = 33B) lands at 64B alignment.
+    return base + (signed_hdr ? 31u : 0u);
+}
 
 inline uint16_t f32_to_bf16_rne(float f) noexcept {
     uint32_t u = 0;
@@ -96,6 +303,12 @@ struct WorkerPeer {
     // EWMA timing telemetry for physics cost gate (atomic uint64 bitcast of double or mutex-guarded)
     std::mutex io_mu;          // Serializes RPCs on this worker's persistent TCP socket / SHM mailbox
     NexusSock sock = kInvalidSock;
+    bool shm_is_v3 = false;
+    uint32_t shm_session_id = 0u;
+    bool authenticated = false;
+    std::array<uint8_t, 32> session_key{};
+    std::atomic<uint64_t> auth_req_seq{1u};
+    bool require_auth = false;
 #ifdef _WIN32
     HANDLE shm_map = nullptr;
     void* shm_view = nullptr;
@@ -183,41 +396,97 @@ struct WorkerPeer {
             shm_fd = -1;
         }
 #endif
+        shm_is_v3 = false;
+        shm_session_id = 0u;
+        authenticated = false;
+        session_key.fill(0u);
+        auth_req_seq.store(1u, std::memory_order_relaxed);
         alive.store(false, std::memory_order_release);
     }
 
     bool connect_transport_locked(uint32_t timeout_ms) noexcept {
         close_transport_locked();
         if (parsed.is_shm) {
-            const size_t total_shm = sizeof(Nxc2ShmControl) + 2ull * kNxc2ShmMaxPayloadBytes;
 #ifdef _WIN32
             const std::string map_name = "Local\\NexusCloudShm_" + parsed.host_or_shm;
-            const std::string ev_req_name = "Local\\NexusCloudReq_" + parsed.host_or_shm;
-            const std::string ev_rsp_name = "Local\\NexusCloudRsp_" + parsed.host_or_shm;
             shm_map = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, map_name.c_str());
             if (!shm_map) return false;
-            shm_view = MapViewOfFile(shm_map, FILE_MAP_ALL_ACCESS, 0, 0, total_shm);
-            if (!shm_view) {
+            void* hdr_view = MapViewOfFile(shm_map, FILE_MAP_READ, 0, 0, sizeof(Nxc2ShmControl));
+            if (!hdr_view) {
                 close_transport_locked();
                 return false;
             }
-            const auto* ctrl = static_cast<const Nxc2ShmControl*>(shm_view);
-            if (ctrl->magic != kNxc2ShmMagic || ctrl->version != kNxc2Version ||
-                ctrl->worker_alive.load(std::memory_order_acquire) == 0u) {
-                close_transport_locked();
-                return false;
+            uint32_t magic = 0u, version = 0u;
+            std::memcpy(&magic, hdr_view, 4u);
+            std::memcpy(&version, static_cast<const uint8_t*>(hdr_view) + 4u, 4u);
+            UnmapViewOfFile(hdr_view);
+
+            if (magic == kNxc2ShmRingMagic && version == kNxc2ShmRingVersion) {
+                void* ring_hdr = MapViewOfFile(shm_map, FILE_MAP_READ, 0, 0, sizeof(Nxc2ShmRingControl));
+                if (!ring_hdr) {
+                    close_transport_locked();
+                    return false;
+                }
+                const auto* rc = static_cast<const Nxc2ShmRingControl*>(ring_hdr);
+                const uint32_t a_off = rc->arena_offset;
+                const uint32_t a_bytes = rc->arena_bytes;
+                const uint32_t alive_v = rc->worker_alive.load(std::memory_order_acquire);
+                UnmapViewOfFile(ring_hdr);
+                if (alive_v == 0u || a_off < sizeof(Nxc2ShmRingControl) ||
+                    (a_off & (kNxc2ShmRingArenaAlign - 1u)) != 0u ||
+                    a_bytes < 2u * kNxc2ShmRingSmallSliceBytes) {
+                    close_transport_locked();
+                    return false;
+                }
+                const size_t total_shm = static_cast<size_t>(a_off) + static_cast<size_t>(a_bytes);
+                shm_view = MapViewOfFile(shm_map, FILE_MAP_ALL_ACCESS, 0, 0, total_shm);
+                if (!shm_view) {
+                    close_transport_locked();
+                    return false;
+                }
+                auto* ring = static_cast<Nxc2ShmRingControl*>(shm_view);
+                if (ring->worker_alive.load(std::memory_order_acquire) == 0u) {
+                    close_transport_locked();
+                    return false;
+                }
+                shm_is_v3 = true;
+                shm_session_id = cf_alloc_shm_session_id(ring);
+                return true;
             }
-            shm_req_ev = OpenEventA(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, ev_req_name.c_str());
-            shm_rsp_ev = OpenEventA(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, ev_rsp_name.c_str());
-            if (!shm_req_ev || !shm_rsp_ev) {
-                close_transport_locked();
-                return false;
+            if (magic == kNxc2ShmMagic && version == kNxc2Version) {
+                const size_t total_shm = sizeof(Nxc2ShmControl) + 2ull * kNxc2ShmMaxPayloadBytes;
+                const std::string ev_req_name = "Local\\NexusCloudReq_" + parsed.host_or_shm;
+                const std::string ev_rsp_name = "Local\\NexusCloudRsp_" + parsed.host_or_shm;
+                shm_view = MapViewOfFile(shm_map, FILE_MAP_ALL_ACCESS, 0, 0, total_shm);
+                if (!shm_view) {
+                    close_transport_locked();
+                    return false;
+                }
+                const auto* ctrl = static_cast<const Nxc2ShmControl*>(shm_view);
+                if (ctrl->worker_alive.load(std::memory_order_acquire) == 0u) {
+                    close_transport_locked();
+                    return false;
+                }
+                shm_req_ev = OpenEventA(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, ev_req_name.c_str());
+                shm_rsp_ev = OpenEventA(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, ev_rsp_name.c_str());
+                if (!shm_req_ev || !shm_rsp_ev) {
+                    close_transport_locked();
+                    return false;
+                }
+                return true;
             }
-            return true;
+            close_transport_locked();
+            return false;
 #else
             const std::string map_name = "/nexus_shm_" + parsed.host_or_shm;
             shm_fd = ::shm_open(map_name.c_str(), O_RDWR, 0600);
             if (shm_fd < 0) return false;
+            struct stat st{};
+            if (::fstat(shm_fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(Nxc2ShmControl))) {
+                close_transport_locked();
+                return false;
+            }
+            const size_t total_shm = static_cast<size_t>(st.st_size);
             void* view = ::mmap(nullptr, total_shm, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
             if (view == MAP_FAILED) {
                 close_transport_locked();
@@ -225,13 +494,32 @@ struct WorkerPeer {
             }
             shm_view = view;
             shm_size = total_shm;
-            const auto* ctrl = static_cast<const Nxc2ShmControl*>(shm_view);
-            if (ctrl->magic != kNxc2ShmMagic || ctrl->version != kNxc2Version ||
-                ctrl->worker_alive.load(std::memory_order_acquire) == 0u) {
-                close_transport_locked();
-                return false;
+            uint32_t magic = 0u, version = 0u;
+            std::memcpy(&magic, view, 4u);
+            std::memcpy(&version, static_cast<const uint8_t*>(view) + 4u, 4u);
+            if (magic == kNxc2ShmRingMagic && version == kNxc2ShmRingVersion &&
+                total_shm >= sizeof(Nxc2ShmRingControl)) {
+                auto* ring = static_cast<Nxc2ShmRingControl*>(shm_view);
+                if (ring->worker_alive.load(std::memory_order_acquire) == 0u ||
+                    ring->arena_offset < sizeof(Nxc2ShmRingControl) ||
+                    static_cast<size_t>(ring->arena_offset) + static_cast<size_t>(ring->arena_bytes) > total_shm) {
+                    close_transport_locked();
+                    return false;
+                }
+                shm_is_v3 = true;
+                shm_session_id = cf_alloc_shm_session_id(ring);
+                return true;
             }
-            return true;
+            if (magic == kNxc2ShmMagic && version == kNxc2Version) {
+                const auto* ctrl = static_cast<const Nxc2ShmControl*>(shm_view);
+                if (ctrl->worker_alive.load(std::memory_order_acquire) == 0u) {
+                    close_transport_locked();
+                    return false;
+                }
+                return true;
+            }
+            close_transport_locked();
+            return false;
 #endif
         }
 
@@ -242,12 +530,216 @@ struct WorkerPeer {
         return true;
     }
 
-    bool rpc_locked(const Nxc2Header& req,
+    bool auth_handshake_locked(const std::string& node_id,
+                               const std::string& cluster_secret,
+                               uint32_t timeout_ms) noexcept {
+        if (cluster_secret.empty()) return false;
+        const auto psk = cf_sha256_bytes(cluster_secret.data(), cluster_secret.size());
+        uint64_t mix = static_cast<uint64_t>(SteadyClock::now().time_since_epoch().count()) ^
+                       (static_cast<uint64_t>(nexus_get_pid()) << 17u) ^
+                       (auth_req_seq.load(std::memory_order_relaxed) * 0x9E3779B97F4A7C15ull);
+        uint8_t nbuf[16];
+        for (size_t i = 0; i < 16u; ++i) {
+            mix ^= mix << 13u; mix ^= mix >> 7u; mix ^= mix << 17u;
+            nbuf[i] = static_cast<uint8_t>(mix & 0xFFu);
+        }
+        const std::string nonce = klt3::bytes_to_hex(nbuf, 16u);
+        const double ts = std::chrono::duration<double>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        char ts_buf[64];
+        std::snprintf(ts_buf, sizeof(ts_buf), "%.3f", ts);
+        const std::string tx = node_id + "|" + nonce + "|" + ts_buf;
+        const auto cmac = cf_hmac_sha256(psk.data(), psk.size(), tx.data(), tx.size());
+        const std::string body = "{\"node_id\":\"" + node_id + "\",\"nonce\":\"" + nonce +
+                                 "\",\"timestamp\":" + ts_buf +
+                                 ",\"scopes\":[\"*\"],\"mac_scheme\":\"hmac_sha256\",\"client_mac\":\"" +
+                                 klt3::bytes_to_hex(cmac.data(), cmac.size()) + "\"}";
+        Nxc2Header req{};
+        req.magic = kNxc2MagicReq;
+        req.version = kNxc2Version;
+        req.op = static_cast<uint8_t>(Nxc2Op::AuthHandshake);
+        req.req_id = auth_req_seq.fetch_add(1u, std::memory_order_relaxed);
+        req.payload_bytes = static_cast<uint32_t>(body.size());
+        Nxc2Header rsp{};
+        std::vector<uint8_t> rsp_buf;
+        const bool prev_auth = authenticated;
+        authenticated = false;
+        const bool ok = rpc_locked(req, body.data(), rsp, rsp_buf, timeout_ms);
+        if (!ok || rsp.status != static_cast<uint16_t>(Nxc2Status::Ok)) {
+            authenticated = prev_auth;
+            return false;
+        }
+        const std::string js(rsp_buf.begin(), rsp_buf.end());
+        const std::string srv_node = cf_json_str(js, "node_id");
+        const std::string srv_nonce = cf_json_str(js, "server_nonce");
+        const std::string srv_mac_hex = cf_json_str(js, "server_mac");
+        if (srv_nonce.empty() || srv_mac_hex.empty()) return false;
+        const std::string salt = nonce + ":" + srv_nonce;
+        const std::string info = "nxc2-session-v1";
+        const auto skey = cf_hkdf_sha256_32(
+            psk.data(), psk.size(),
+            reinterpret_cast<const uint8_t*>(salt.data()), salt.size(),
+            reinterpret_cast<const uint8_t*>(info.data()), info.size());
+        const std::string srv_tx = srv_node + "|" + node_id + "|" + nonce + "|" + srv_nonce;
+        const auto exp_smac = cf_hmac_sha256(skey.data(), skey.size(), srv_tx.data(), srv_tx.size());
+        std::vector<uint8_t> got_smac;
+        if (!cf_hex_to_bytes(srv_mac_hex, got_smac) || got_smac.size() != 32u ||
+            !cf_consttime_eq(got_smac.data(), exp_smac.data(), 32u)) {
+            return false;
+        }
+        session_key = skey;
+        authenticated = true;
+        auth_req_seq.store(1u, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool rpc_shm_v3_locked(Nxc2Header req,
+                           const void* req_payload,
+                           Nxc2Header& rsp,
+                           std::vector<uint8_t>& rsp_payload,
+                           uint32_t timeout_ms) noexcept {
+        if (!shm_view) return false;
+        auto* ring = static_cast<Nxc2ShmRingControl*>(shm_view);
+        if (ring->worker_alive.load(std::memory_order_acquire) == 0u ||
+            req.payload_bytes > kNxc2ShmMaxPayloadBytes) {
+            return false;
+        }
+        const bool is_auth_op = (static_cast<Nxc2Op>(req.op) == Nxc2Op::AuthHandshake);
+        const bool do_sign = (require_auth && authenticated && !is_auth_op);
+        if (do_sign) {
+            req.req_id = auth_req_seq.fetch_add(1u, std::memory_order_relaxed);
+            req.reserved |= kNxc2FlagSigned;
+        } else if (req.req_id == 0u) {
+            req.req_id = auth_req_seq.fetch_add(1u, std::memory_order_relaxed);
+        }
+        const size_t body_len = req.payload_bytes;
+        const size_t wire_len = do_sign ? (1u + kNxc2HmacTagBytes + body_len) : body_len;
+        const size_t max_small = kNxc2ShmRingSmallSliceBytes - 64u;
+        const bool need_large = (wire_len > max_small);
+        if (wire_len > kNxc2ShmMaxPayloadBytes + (do_sign ? 33u : 0u)) return false;
+
+        uint32_t req_idx = 0u;
+        if (!cf_acquire_req_slot(ring, req_idx, need_large, timeout_ms)) return false;
+
+        auto* arena_base = static_cast<uint8_t*>(shm_view) + ring->arena_offset;
+        const uint32_t req_off = cf_shm_req_payload_offset(req_idx, need_large, do_sign);
+        uint8_t* dst_ptr = arena_base + req_off;
+        if (do_sign) {
+            // In-place arena HMAC signing (zero wire_req copy!)
+            const auto aad = cf_make_auth_aad(req);
+            const auto tag = cf_hmac_sha256_2(
+                session_key.data(), session_key.size(),
+                &aad, sizeof(aad),
+                req_payload, body_len);
+            dst_ptr[0] = kNxc2SigSchemeHmacSha256;
+            std::memcpy(dst_ptr + 1u, tag.data(), kNxc2HmacTagBytes);
+            if (body_len > 0u && req_payload != nullptr) {
+                std::memcpy(dst_ptr + 1u + kNxc2HmacTagBytes, req_payload, body_len);
+            }
+            req.payload_bytes = static_cast<uint32_t>(wire_len);
+        } else if (body_len > 0u && req_payload != nullptr) {
+            std::memcpy(dst_ptr, req_payload, body_len);
+        }
+        req.reserved |= kNxc2FlagShmRef;
+
+        auto& rslot = ring->req_slots[req_idx];
+        rslot.arena_offset = req_off;
+        rslot.arena_len = static_cast<uint32_t>(wire_len);
+        rslot.flags = shm_session_id;
+        rslot.hdr = req;
+        const uint64_t wait_req_id = req.req_id;
+        rslot.state.store(kNxc2ShmRingSlotReady, std::memory_order_release);
+        ring->req_bell.fetch_add(1u, std::memory_order_acq_rel);
+        cf_futex_wake_one_u32(&ring->req_bell);
+
+        // Wait on rsp_bell with short spin then WaitOnAddress / SYS_futex
+        const auto dl = SteadyClock::now() + std::chrono::milliseconds(timeout_ms);
+        const uint32_t half_arena = ring->arena_bytes / 2u;
+        ring->rsp_waiters.fetch_add(1u, std::memory_order_acq_rel);
+        struct WaiterGuard {
+            std::atomic<uint32_t>& w;
+            ~WaiterGuard() noexcept { w.fetch_sub(1u, std::memory_order_acq_rel); }
+        } wg{ring->rsp_waiters};
+
+        for (;;) {
+            const uint32_t bell_snap = ring->rsp_bell.load(std::memory_order_acquire);
+            for (uint32_t i = 0; i < ring->n_slots; ++i) {
+                auto& s = ring->rsp_slots[i];
+                if (s.state.load(std::memory_order_acquire) == kNxc2ShmRingSlotReady &&
+                    s.hdr.req_id == wait_req_id &&
+                    s.flags == shm_session_id) {
+                    rsp = s.hdr;
+                    const uint32_t r_off = s.arena_offset;
+                    const uint32_t r_len = s.arena_len;
+                    const bool is_rsp_large = (r_off >= half_arena + kNxc2ShmRingLargeOffset);
+                    bool ok = (rsp.magic == kNxc2MagicRsp &&
+                               r_off >= half_arena &&
+                               r_off + r_len <= ring->arena_bytes &&
+                               r_len == rsp.payload_bytes);
+                    if (ok && r_len > 0u) {
+                        const uint8_t* rp = arena_base + r_off;
+                        if (do_sign && (rsp.reserved & kNxc2FlagSigned)) {
+                            if (r_len < 1u + kNxc2HmacTagBytes || rp[0] != kNxc2SigSchemeHmacSha256) {
+                                ok = false;
+                            } else {
+                                const auto aad = cf_make_auth_aad(rsp);
+                                const uint8_t* bp = rp + 1u + kNxc2HmacTagBytes;
+                                const size_t bl = r_len - (1u + kNxc2HmacTagBytes);
+                                const auto exp_tag = cf_hmac_sha256_2(
+                                    session_key.data(), session_key.size(),
+                                    &aad, sizeof(aad), bp, bl);
+                                if (!cf_consttime_eq(rp + 1u, exp_tag.data(), kNxc2HmacTagBytes)) {
+                                    ok = false;
+                                } else {
+                                    rsp_payload.assign(bp, bp + bl);
+                                    rsp.payload_bytes = static_cast<uint32_t>(bl);
+                                }
+                            }
+                        } else {
+                            rsp_payload.assign(rp, rp + r_len);
+                        }
+                    } else if (ok) {
+                        rsp_payload.clear();
+                    }
+                    s.hdr.req_id = 0u;
+                    s.arena_offset = 0u;
+                    s.arena_len = 0u;
+                    s.flags = 0u;
+                    if (is_rsp_large) {
+                        ring->rsp_large_busy.store(0u, std::memory_order_release);
+                        cf_futex_wake_one_u32(&ring->rsp_large_busy);
+                    }
+                    s.state.store(kNxc2ShmRingSlotFree, std::memory_order_release);
+                    ring->rsp_slot_free_bell.fetch_add(1u, std::memory_order_acq_rel);
+                    cf_futex_wake_all_u32(&ring->rsp_slot_free_bell);
+                    return ok;
+                }
+            }
+            if (ring->worker_alive.load(std::memory_order_acquire) == 0u) return false;
+            for (int sp = 0; sp < 2000; ++sp) {
+                if (ring->rsp_bell.load(std::memory_order_acquire) != bell_snap) break;
+                if (ring->worker_alive.load(std::memory_order_acquire) == 0u) return false;
+                nexus_sock_pause();
+            }
+            if (ring->rsp_bell.load(std::memory_order_acquire) == bell_snap) {
+                const auto now = SteadyClock::now();
+                if (now >= dl) return false;
+                const uint32_t rem_ms = static_cast<uint32_t>(std::min<int64_t>(
+                    2, std::chrono::duration_cast<std::chrono::milliseconds>(dl - now).count() + 1));
+                cf_futex_wait_u32(&ring->rsp_bell, bell_snap, rem_ms);
+            }
+        }
+    }
+
+    bool rpc_locked(Nxc2Header req,
                     const void* req_payload,
                     Nxc2Header& rsp,
                     std::vector<uint8_t>& rsp_payload,
                     uint32_t timeout_ms) noexcept {
         if (parsed.is_shm) {
+            if (shm_is_v3) {
+                return rpc_shm_v3_locked(req, req_payload, rsp, rsp_payload, timeout_ms);
+            }
 #ifdef _WIN32
             if (!shm_view || !shm_req_ev || !shm_rsp_ev) return false;
 #else
@@ -266,14 +758,14 @@ struct WorkerPeer {
             ctrl->req_hdr = req;
             const uint32_t seq = ctrl->req_seq.load(std::memory_order_relaxed) + 1u;
 #ifdef _WIN32
-            ResetEvent(shm_rsp_ev);
             ctrl->req_seq.store(seq, std::memory_order_release);
-            SetEvent(shm_req_ev);
+            cf_futex_wake_one_u32(&ctrl->req_seq);
 #else
             ctrl->req_seq.store(seq, std::memory_order_release);
+            cf_futex_wake_one_u32(&ctrl->req_seq);
 #endif
 
-            // Spin briefly (<50 us) before kernel wait / sleep
+            // Spin briefly (<50 us) before WaitOnAddress / SYS_futex
             for (int sp = 0; sp < 4000; ++sp) {
                 if (ctrl->rsp_seq.load(std::memory_order_acquire) == seq) break;
                 if (ctrl->worker_alive.load(std::memory_order_acquire) == 0u) return false;
@@ -285,13 +777,9 @@ struct WorkerPeer {
                     if (ctrl->worker_alive.load(std::memory_order_acquire) == 0u) return false;
                     const auto now = SteadyClock::now();
                     if (now >= dl) return false;
-#ifdef _WIN32
-                    const DWORD rem = static_cast<DWORD>(
-                        std::min<int64_t>(50, std::chrono::duration_cast<std::chrono::milliseconds>(dl - now).count() + 1));
-                    WaitForSingleObject(shm_rsp_ev, rem);
-#else
-                    std::this_thread::sleep_for(std::chrono::microseconds(100));
-#endif
+                    const uint32_t rem = static_cast<uint32_t>(std::min<int64_t>(
+                        2, std::chrono::duration_cast<std::chrono::milliseconds>(dl - now).count() + 1));
+                    cf_futex_wait_u32(&ctrl->rsp_seq, ctrl->rsp_seq.load(std::memory_order_acquire), rem);
                 }
             }
             rsp = ctrl->rsp_hdr;
@@ -306,9 +794,30 @@ struct WorkerPeer {
         }
 
         if (sock == kInvalidSock) return false;
+        const bool is_auth_op = (static_cast<Nxc2Op>(req.op) == Nxc2Op::AuthHandshake);
+        const bool do_sign = (require_auth && authenticated && !is_auth_op);
+        std::vector<uint8_t> wire_req;
+        const void* send_ptr = req_payload;
+        size_t send_len = req.payload_bytes;
+        if (do_sign) {
+            req.req_id = auth_req_seq.fetch_add(1u, std::memory_order_relaxed);
+            req.reserved |= kNxc2FlagSigned;
+            const auto aad = cf_make_auth_aad(req);
+            const auto tag = cf_hmac_sha256_2(
+                session_key.data(), session_key.size(),
+                &aad, sizeof(aad), req_payload, req.payload_bytes);
+            wire_req.resize(1u + kNxc2HmacTagBytes + req.payload_bytes);
+            wire_req[0] = kNxc2SigSchemeHmacSha256;
+            std::memcpy(wire_req.data() + 1u, tag.data(), kNxc2HmacTagBytes);
+            if (req.payload_bytes > 0u && req_payload != nullptr) {
+                std::memcpy(wire_req.data() + 1u + kNxc2HmacTagBytes, req_payload, req.payload_bytes);
+            }
+            req.payload_bytes = static_cast<uint32_t>(wire_req.size());
+            send_ptr = wire_req.data();
+            send_len = wire_req.size();
+        }
         if (!send_exact_to(sock, &req, sizeof(req))) return false;
-        if (req.payload_bytes > 0u && req_payload != nullptr &&
-            !send_exact_to(sock, req_payload, req.payload_bytes)) {
+        if (send_len > 0u && send_ptr != nullptr && !send_exact_to(sock, send_ptr, send_len)) {
             return false;
         }
         if (!recv_exact_to(sock, &rsp, sizeof(rsp))) return false;
@@ -318,6 +827,22 @@ struct WorkerPeer {
         rsp_payload.resize(rsp.payload_bytes);
         if (rsp.payload_bytes > 0u && !recv_exact_to(sock, rsp_payload.data(), rsp.payload_bytes)) {
             return false;
+        }
+        if (do_sign && (rsp.reserved & kNxc2FlagSigned)) {
+            if (rsp_payload.size() < 1u + kNxc2HmacTagBytes || rsp_payload[0] != kNxc2SigSchemeHmacSha256) {
+                return false;
+            }
+            const auto aad = cf_make_auth_aad(rsp);
+            const uint8_t* bp = rsp_payload.data() + 1u + kNxc2HmacTagBytes;
+            const size_t bl = rsp_payload.size() - (1u + kNxc2HmacTagBytes);
+            const auto exp_tag = cf_hmac_sha256_2(
+                session_key.data(), session_key.size(), &aad, sizeof(aad), bp, bl);
+            if (!cf_consttime_eq(rsp_payload.data() + 1u, exp_tag.data(), kNxc2HmacTagBytes)) {
+                return false;
+            }
+            rsp_payload.erase(rsp_payload.begin(),
+                              rsp_payload.begin() + static_cast<ptrdiff_t>(1u + kNxc2HmacTagBytes));
+            rsp.payload_bytes = static_cast<uint32_t>(bl);
         }
         return true;
     }
@@ -381,6 +906,21 @@ struct NexusCloudFabric::Impl {
         if (!peer.connect_transport_locked(cfg.rpc_timeout_ms)) {
             peer.alive.store(false, std::memory_order_release);
             return false;
+        }
+        const char* env_req = std::getenv("NEXUS_REQUIRE_AUTH");
+        const bool need_auth = cfg.require_auth || (env_req != nullptr && env_req[0] == '1');
+        std::string secret = cfg.cluster_secret;
+        if (secret.empty()) {
+            const char* env_sec = std::getenv("NEXUS_CLUSTER_SECRET");
+            if (env_sec != nullptr) secret = env_sec;
+        }
+        peer.require_auth = need_auth;
+        if (need_auth) {
+            const std::string nid = cfg.node_id.empty() ? std::string("nx-coordinator") : cfg.node_id;
+            if (!peer.auth_handshake_locked(nid, secret, cfg.rpc_timeout_ms)) {
+                peer.close_transport_locked();
+                return false;
+            }
         }
         Nxc2Header req{};
         req.magic = kNxc2MagicReq;
@@ -1601,6 +2141,179 @@ bool run_nexus_cloud_fabric_cpu_tests(std::string* report_out) {
         }
         wA.stop();
         wB.stop();
+    }
+
+    // 7. SHM v3 dual-ring zero-copy roundtrip + 0x10 Auth + 0x18 multi-hop boomerang & self-hop streaming
+    {
+        const std::string sec = "nexus-v39-shm-ring-psk";
+        const std::string tagA = "V3A_" + std::to_string(nexus_get_pid());
+        const std::string tagB = "V3B_" + std::to_string(nexus_get_pid());
+        Nxc2WorkerServer sA, sB;
+        Nxc2WorkerConfig cA{};
+        cA.bind_host = "127.0.0.1";
+        cA.tcp_port = 0u;
+        cA.tcp_ephemeral = false;
+        cA.shm_name = tagA;
+        cA.n_layers = L;
+        cA.n_experts = E;
+        cA.hidden_dim = H;
+        cA.ffn_dim = F;
+        cA.expert_slot_bytes = slot_b;
+        cA.ram_budget_bytes = slot_b * 16u;
+        cA.compute_threads = 2u;
+        cA.require_auth = true;
+        cA.cluster_secret = sec;
+        cA.node_id = "shm-v3-A";
+        Nxc2WorkerConfig cB = cA;
+        cB.shm_name = tagB;
+        cB.node_id = "shm-v3-B";
+
+        std::string serr;
+        const bool ok_s = sA.start(cA, &serr) && sB.start(cB, &serr);
+        check("nxc2_shmv3_workers_start", ok_s, serr);
+        if (ok_s) {
+            const bool pre_ok = sA.preload_expert(1u, 2u, exp2.data(), exp2.size()) &&
+                                sB.preload_expert(1u, 5u, exp5.data(), exp5.size());
+            NexusCloudFabric f3;
+            NexusCloudConfig f3cfg{};
+            f3cfg.endpoints = {"shm://" + tagA, "shm://" + tagB};
+            f3cfg.n_layers = L;
+            f3cfg.n_experts = E;
+            f3cfg.hidden_dim = H;
+            f3cfg.ffn_dim = F;
+            f3cfg.expert_slot_bytes = slot_b;
+            f3cfg.force_remote_always = true;
+            f3cfg.rpc_timeout_ms = 2000u;
+            f3cfg.require_auth = true;
+            f3cfg.cluster_secret = sec;
+            f3cfg.node_id = "shm-v3-coord";
+            std::string f3err;
+            const bool f3_ok = f3.init(f3cfg, &f3err) && f3.stats().workers_alive == 2u;
+            check("nxc2_shmv3_auth_fabric_init", pre_ok && f3_ok, f3err);
+            if (f3_ok) {
+                const uint16_t misses[2] = {2u, 5u};
+                CloudMoeDispatchPlan p3{};
+                const bool planned = f3.plan_layer_dispatch(1u, misses, 2u, eids_host.data(), ew_host.data(), M, TOPK, p3);
+                auto tk = f3.dispatch_async(1u, X.data(), M, p3);
+                std::vector<float> y3(static_cast<size_t>(M) * H, 0.0f);
+                bool any_w = false;
+                std::vector<uint16_t> failed;
+                const bool col_ok = f3.collect_and_accumulate(tk, y3.data(), M, any_w, failed);
+                float max_d = 0.0f;
+                for (size_t i = 0; i < y_ref.size(); ++i) max_d = std::max(max_d, std::fabs(y_ref[i] - y3[i]));
+                check("nxc2_shmv3_auth_moe_roundtrip", planned && col_ok && any_w && failed.empty() && max_d < 1e-4f,
+                      "max_diff=" + std::to_string(max_d));
+
+                // Upload identity matrices for 0x18 SHM boomerang (A -> B -> A) and self-hop (A -> A)
+                constexpr uint32_t PD = 32u, PM = 2u;
+                std::vector<uint16_t> w_id(static_cast<size_t>(PD) * PD, 0u);
+                for (uint32_t r = 0; r < PD; ++r) w_id[static_cast<size_t>(r) * PD + r] = f32_to_bf16_rne(1.0f);
+                std::string uerr;
+                const bool up_ok =
+                    f3.put_universal_tensor_bf16(0x52000001ULL, w_id.data(), PD, PD, &uerr) &&
+                    f3.put_universal_tensor_bf16(0x52000002ULL, w_id.data(), PD, PD, &uerr);
+                // Put 0x52000001 on A and 0x52000002 on B directly via raw Peer RPC to guarantee placement.
+                std::vector<uint8_t> w_blob;
+                (void)klt3::nexus_x12_encode_bf16_compact(w_id.data(), PD, PD, w_blob);
+                for (size_t pi = 0; pi < 2u; ++pi) {
+                    auto& peer = *f3.impl_->peers[pi];
+                    std::lock_guard<std::mutex> iolk(peer.io_mu);
+                    Nxc2Header treq{};
+                    treq.magic = kNxc2MagicReq;
+                    treq.version = kNxc2Version;
+                    treq.op = static_cast<uint8_t>(Nxc2Op::TensorPut);
+                    treq.hidden_dim = PD;
+                    treq.ffn_dim = PD;
+                    treq.aux_u64 = (pi == 0u) ? 0x52000001ULL : 0x52000002ULL;
+                    treq.payload_bytes = static_cast<uint32_t>(w_blob.size());
+                    Nxc2Header trsp{};
+                    std::vector<uint8_t> tb;
+                    (void)peer.rpc_locked(treq, w_blob.data(), trsp, tb, 2000u);
+                }
+
+                // 3-hop streaming boomerang: shm://A -> shm://B -> shm://A (I*x + x repeated 3x => 8.0f)
+                std::vector<uint16_t> px_bf(static_cast<size_t>(PM) * PD, f32_to_bf16_rne(1.0f));
+                Nxc2StageDesc sd[3]{};
+                std::snprintf(sd[0].host_port, sizeof(sd[0].host_port), "shm://%s", tagA.c_str());
+                sd[0].tensor_id = 0x52000001ULL; sd[0].rows = PD; sd[0].cols = PD; sd[0].op = static_cast<uint8_t>(Nxc2Op::DenseLinear); sd[0].rsv[0] = 3u;
+                std::snprintf(sd[1].host_port, sizeof(sd[1].host_port), "shm://%s", tagB.c_str());
+                sd[1].tensor_id = 0x52000002ULL; sd[1].rows = PD; sd[1].cols = PD; sd[1].op = static_cast<uint8_t>(Nxc2Op::DenseLinear); sd[1].rsv[0] = 3u;
+                std::snprintf(sd[2].host_port, sizeof(sd[2].host_port), "shm://%s", tagA.c_str());
+                sd[2].tensor_id = 0x52000001ULL; sd[2].rows = PD; sd[2].cols = PD; sd[2].op = static_cast<uint8_t>(Nxc2Op::DenseLinear); sd[2].rsv[0] = 3u;
+                const size_t raw_m3 = sizeof(Nxc2PipelineMeta) + 3u * sizeof(Nxc2StageDesc);
+                const size_t act_off3 = (raw_m3 + 63u) & ~size_t(63u);
+                Nxc2PipelineMeta pm3{};
+                pm3.cur_stage = 0u;
+                pm3.n_stages = 3u;
+                pm3.ttl_hops = 8u;
+                pm3.act_dtype = 0u;
+                pm3.rsv0 = kNxc2PipeFlagStream | kNxc2PipeFlagCredits | kNxc2PipeFlagShmZeroCopy;
+                pm3.act_bytes = static_cast<uint32_t>(px_bf.size() * sizeof(uint16_t));
+                pm3.rsv = pack_pipe_stream_mb(7u, 3u);
+                std::vector<uint8_t> pf3(act_off3 + pm3.act_bytes, 0u);
+                std::memcpy(pf3.data(), &pm3, sizeof(pm3));
+                std::memcpy(pf3.data() + sizeof(pm3), sd, sizeof(sd));
+                std::memcpy(pf3.data() + act_off3, px_bf.data(), pm3.act_bytes);
+                Nxc2Header pfreq{};
+                pfreq.magic = kNxc2MagicReq;
+                pfreq.version = kNxc2Version;
+                pfreq.op = static_cast<uint8_t>(Nxc2Op::PipelineForward);
+                pfreq.flags = kNxc2FlagFp32Y;
+                pfreq.m_tokens = PM;
+                pfreq.hidden_dim = PD;
+                pfreq.ffn_dim = PD;
+                pfreq.payload_bytes = static_cast<uint32_t>(pf3.size());
+                Nxc2Header pfrsp{};
+                std::vector<uint8_t> pfout;
+                bool boom_ok = false;
+                {
+                    auto& peerA = *f3.impl_->peers[0];
+                    std::lock_guard<std::mutex> iolk(peerA.io_mu);
+                    boom_ok = up_ok && peerA.rpc_locked(pfreq, pf3.data(), pfrsp, pfout, 3000u) &&
+                              pfrsp.status == static_cast<uint16_t>(Nxc2Status::Ok) &&
+                              ((pfrsp.reserved & kNxc2FlagShmRef) != 0u) &&
+                              pfout.size() == static_cast<size_t>(PM) * PD * sizeof(float);
+                }
+                if (boom_ok) {
+                    const auto* yf = reinterpret_cast<const float*>(pfout.data());
+                    for (size_t i = 0; i < static_cast<size_t>(PM) * PD; ++i) {
+                        if (std::fabs(yf[i] - 8.0f) > 1e-4f) { boom_ok = false; break; }
+                    }
+                }
+                check("nxc2_shmv3_0x18_boomerang_A_B_A", boom_ok);
+
+                // 2-hop self-hop: shm://A -> shm://A (I*x + x repeated 2x => 4.0f)
+                Nxc2StageDesc sd_self[2]{sd[0], sd[0]};
+                const size_t raw_m2 = sizeof(Nxc2PipelineMeta) + 2u * sizeof(Nxc2StageDesc);
+                const size_t act_off2 = (raw_m2 + 63u) & ~size_t(63u);
+                Nxc2PipelineMeta pm2 = pm3;
+                pm2.n_stages = 2u;
+                std::vector<uint8_t> pf2(act_off2 + pm2.act_bytes, 0u);
+                std::memcpy(pf2.data(), &pm2, sizeof(pm2));
+                std::memcpy(pf2.data() + sizeof(pm2), sd_self, sizeof(sd_self));
+                std::memcpy(pf2.data() + act_off2, px_bf.data(), pm2.act_bytes);
+                pfreq.payload_bytes = static_cast<uint32_t>(pf2.size());
+                pfout.clear();
+                bool self_ok = false;
+                {
+                    auto& peerA = *f3.impl_->peers[0];
+                    std::lock_guard<std::mutex> iolk(peerA.io_mu);
+                    self_ok = peerA.rpc_locked(pfreq, pf2.data(), pfrsp, pfout, 3000u) &&
+                              pfrsp.status == static_cast<uint16_t>(Nxc2Status::Ok) &&
+                              pfout.size() == static_cast<size_t>(PM) * PD * sizeof(float);
+                }
+                if (self_ok) {
+                    const auto* yf = reinterpret_cast<const float*>(pfout.data());
+                    for (size_t i = 0; i < static_cast<size_t>(PM) * PD; ++i) {
+                        if (std::fabs(yf[i] - 4.0f) > 1e-4f) { self_ok = false; break; }
+                    }
+                }
+                check("nxc2_shmv3_0x18_self_hop_A_A", self_ok);
+            }
+            f3.shutdown();
+        }
+        sA.stop();
+        sB.stop();
     }
 
     if (report_out) *report_out = oss.str();

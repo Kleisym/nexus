@@ -88,6 +88,13 @@ public:
                            uint32_t N,
                            uint32_t K,
                            std::string* err_out = nullptr) override;
+    bool linear_quant_host_bf16io(uint64_t tensor_id,
+                                  const uint16_t* x_bf16,
+                                  uint16_t* y_bf16,
+                                  uint32_t M,
+                                  uint32_t N,
+                                  uint32_t K,
+                                  std::string* err_out = nullptr) override;
     bool linear_quant_host_begin(uint64_t tensor_id,
                                  const float* x_f32,
                                  uint32_t M,

@@ -25,10 +25,18 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "Synchronization.lib")
+#endif
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #endif
 
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
@@ -40,6 +48,56 @@ namespace nexus::cloud {
 namespace {
 
 using SteadyClock = std::chrono::steady_clock;
+
+#ifdef _WIN32
+inline void ws_futex_wait_u32(std::atomic<uint32_t>* addr, uint32_t expected, uint32_t timeout_ms) noexcept {
+    uint32_t cmp = expected;
+    const DWORD ms = (timeout_ms == 0u) ? 1u : timeout_ms;
+    WaitOnAddress(addr, &cmp, sizeof(uint32_t), ms);
+}
+inline void ws_futex_wake_one_u32(std::atomic<uint32_t>* addr) noexcept {
+    WakeByAddressSingle(addr);
+}
+inline void ws_futex_wake_all_u32(std::atomic<uint32_t>* addr) noexcept {
+    WakeByAddressAll(addr);
+}
+#elif defined(__linux__)
+inline void ws_futex_wait_u32(std::atomic<uint32_t>* addr, uint32_t expected, uint32_t timeout_ms) noexcept {
+    struct timespec ts{};
+    ts.tv_sec = static_cast<time_t>(timeout_ms / 1000u);
+    ts.tv_nsec = static_cast<long>((timeout_ms % 1000u) * 1000000u);
+    ::syscall(SYS_futex, static_cast<void*>(addr), FUTEX_WAIT_PRIVATE, expected, &ts, nullptr, 0);
+}
+inline void ws_futex_wake_one_u32(std::atomic<uint32_t>* addr) noexcept {
+    ::syscall(SYS_futex, static_cast<void*>(addr), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+}
+inline void ws_futex_wake_all_u32(std::atomic<uint32_t>* addr) noexcept {
+    ::syscall(SYS_futex, static_cast<void*>(addr), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
+}
+#else
+inline void ws_futex_wait_u32(std::atomic<uint32_t>* addr, uint32_t expected, uint32_t /*timeout_ms*/) noexcept {
+    if (addr->load(std::memory_order_acquire) == expected) {
+        std::this_thread::yield();
+    }
+}
+inline void ws_futex_wake_one_u32(std::atomic<uint32_t>* /*addr*/) noexcept {}
+inline void ws_futex_wake_all_u32(std::atomic<uint32_t>* /*addr*/) noexcept {}
+#endif
+
+inline uint32_t ws_alloc_shm_session_id(Nxc2ShmRingControl* ring) noexcept {
+    for (;;) {
+        const uint32_t sid = ring->next_session_id.fetch_add(1u, std::memory_order_relaxed);
+        if (sid != 0u) return sid;
+    }
+}
+
+inline uint32_t ws_shm_payload_offset(uint32_t slot_idx, bool is_large, bool signed_hdr) noexcept {
+    const uint32_t base = is_large
+        ? kNxc2ShmRingLargeOffset
+        : (slot_idx * kNxc2ShmRingSmallSliceBytes);
+    // Shift signed frames by +31B so body (after 1B scheme + 32B tag = 33B) lands at 64B alignment.
+    return base + (signed_hdr ? 31u : 0u);
+}
 
 // Optional Nxc2WorkerConfig field adapters (compile cleanly with or without extended header fields)
 template <typename C>
@@ -917,6 +975,11 @@ public:
                      Nxc2Header& rsp_out,
                      std::vector<uint8_t>& rsp_body_out,
                      std::string& err_out) {
+        if (host_port.rfind("shm://", 0) == 0) {
+            return forward_shm_rpc(host_port, host_port.substr(6), local_node_id,
+                                   require_auth, cluster_secret, timeout_ms,
+                                   req, payload, payload_len, rsp_out, rsp_body_out, err_out);
+        }
         std::string host;
         uint16_t port = 0;
         if (!nexus_parse_host_port(host_port, host, port)) {
@@ -1038,10 +1101,403 @@ public:
 private:
     struct Conn {
         NexusSock sock = kInvalidSock;
+#ifdef _WIN32
+        HANDLE shm_map = nullptr;
+        void* shm_view = nullptr;
+#else
+        int shm_fd = -1;
+        void* shm_view = nullptr;
+        size_t shm_size = 0;
+#endif
+        bool is_shm = false;
+        uint32_t shm_session_id = 0u;
         bool authenticated = false;
         std::array<uint8_t, 32> session_key{};
         uint64_t next_req_id = 1u;
     };
+
+    bool open_shm_conn(Conn& ent, const std::string& shm_tag) noexcept {
+        close_conn(ent);
+        ent.is_shm = true;
+#ifdef _WIN32
+        const std::string map_name = "Local\\NexusCloudShm_" + shm_tag;
+        ent.shm_map = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, map_name.c_str());
+        if (!ent.shm_map) return false;
+        void* hdr_view = MapViewOfFile(ent.shm_map, FILE_MAP_READ, 0, 0, sizeof(Nxc2ShmRingControl));
+        if (!hdr_view) {
+            close_conn(ent);
+            return false;
+        }
+        const auto* rc = static_cast<const Nxc2ShmRingControl*>(hdr_view);
+        const bool ok_hdr = (rc->magic == kNxc2ShmRingMagic &&
+                             rc->version == kNxc2ShmRingVersion &&
+                             rc->worker_alive.load(std::memory_order_acquire) != 0u &&
+                             rc->arena_offset >= sizeof(Nxc2ShmRingControl) &&
+                             (rc->arena_offset & (kNxc2ShmRingArenaAlign - 1u)) == 0u &&
+                             rc->arena_bytes >= 2u * kNxc2ShmRingSmallSliceBytes);
+        const size_t total_shm = static_cast<size_t>(rc->arena_offset) + static_cast<size_t>(rc->arena_bytes);
+        UnmapViewOfFile(hdr_view);
+        if (!ok_hdr) {
+            close_conn(ent);
+            return false;
+        }
+        ent.shm_view = MapViewOfFile(ent.shm_map, FILE_MAP_ALL_ACCESS, 0, 0, total_shm);
+        if (!ent.shm_view) {
+            close_conn(ent);
+            return false;
+        }
+#else
+        const std::string map_name = "/nexus_shm_" + shm_tag;
+        ent.shm_fd = ::shm_open(map_name.c_str(), O_RDWR, 0600);
+        if (ent.shm_fd < 0) return false;
+        struct stat st{};
+        if (::fstat(ent.shm_fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(Nxc2ShmRingControl))) {
+            close_conn(ent);
+            return false;
+        }
+        const size_t total_shm = static_cast<size_t>(st.st_size);
+        void* view = ::mmap(nullptr, total_shm, PROT_READ | PROT_WRITE, MAP_SHARED, ent.shm_fd, 0);
+        if (view == MAP_FAILED) {
+            close_conn(ent);
+            return false;
+        }
+        ent.shm_view = view;
+        ent.shm_size = total_shm;
+        const auto* rc = static_cast<const Nxc2ShmRingControl*>(ent.shm_view);
+        if (rc->magic != kNxc2ShmRingMagic || rc->version != kNxc2ShmRingVersion ||
+            rc->worker_alive.load(std::memory_order_acquire) == 0u ||
+            rc->arena_offset < sizeof(Nxc2ShmRingControl) ||
+            static_cast<size_t>(rc->arena_offset) + static_cast<size_t>(rc->arena_bytes) > total_shm) {
+            close_conn(ent);
+            return false;
+        }
+#endif
+        auto* ring = static_cast<Nxc2ShmRingControl*>(ent.shm_view);
+        ent.shm_session_id = ws_alloc_shm_session_id(ring);
+        return true;
+    }
+
+    static bool shm_rpc_raw(Conn& ent,
+                            Nxc2Header req,
+                            const uint8_t* payload,
+                            size_t payload_len,
+                            bool do_sign,
+                            uint32_t timeout_ms,
+                            Nxc2Header& rsp_out,
+                            std::vector<uint8_t>& rsp_body_out,
+                            std::string& err_out) noexcept {
+        if (!ent.shm_view) {
+            err_out = "shm_not_connected";
+            return false;
+        }
+        auto* ring = static_cast<Nxc2ShmRingControl*>(ent.shm_view);
+        if (ring->worker_alive.load(std::memory_order_acquire) == 0u) {
+            err_out = "shm_worker_dead";
+            return false;
+        }
+        req.req_id = ent.next_req_id++;
+        if (do_sign) req.reserved |= kNxc2FlagSigned;
+        const size_t wire_len = do_sign ? (1u + kNxc2HmacTagBytes + payload_len) : payload_len;
+        const size_t max_small = kNxc2ShmRingSmallSliceBytes - 64u;
+        const bool need_large = (wire_len > max_small);
+        if (wire_len > kNxc2ShmMaxPayloadBytes + (do_sign ? 33u : 0u)) {
+            err_out = "shm_payload_too_large";
+            return false;
+        }
+
+        const auto dl = SteadyClock::now() + std::chrono::milliseconds(timeout_ms);
+        uint32_t req_idx = UINT32_MAX;
+        for (;;) {
+            if (ring->worker_alive.load(std::memory_order_acquire) == 0u) {
+                err_out = "shm_worker_dead";
+                return false;
+            }
+            const uint32_t start = ring->req_head.fetch_add(1u, std::memory_order_relaxed);
+            for (uint32_t k = 0; k < ring->n_slots; ++k) {
+                const uint32_t idx = (start + k) & kNxc2ShmRingMask;
+                uint32_t exp = kNxc2ShmRingSlotFree;
+                if (ring->req_slots[idx].state.compare_exchange_strong(
+                        exp, kNxc2ShmRingSlotInFlight, std::memory_order_acq_rel)) {
+                    req_idx = idx;
+                    break;
+                }
+            }
+            if (req_idx != UINT32_MAX) {
+                if (!need_large) break;
+                bool got_large = false;
+                for (;;) {
+                    uint32_t lexp = 0u;
+                    if (ring->req_large_busy.compare_exchange_strong(
+                            lexp, 1u, std::memory_order_acq_rel)) {
+                        got_large = true;
+                        break;
+                    }
+                    if (ring->worker_alive.load(std::memory_order_acquire) == 0u ||
+                        SteadyClock::now() >= dl) {
+                        break;
+                    }
+                    ws_futex_wait_u32(&ring->req_large_busy, 1u, 1u);
+                }
+                if (got_large) break;
+                ring->req_slots[req_idx].state.store(kNxc2ShmRingSlotFree, std::memory_order_release);
+                ring->req_slot_free_bell.fetch_add(1u, std::memory_order_acq_rel);
+                ws_futex_wake_all_u32(&ring->req_slot_free_bell);
+                err_out = "shm_large_timeout";
+                return false;
+            }
+            if (SteadyClock::now() >= dl) {
+                err_out = "shm_req_ring_full";
+                return false;
+            }
+            const uint32_t bell = ring->req_slot_free_bell.load(std::memory_order_acquire);
+            ws_futex_wait_u32(&ring->req_slot_free_bell, bell, 1u);
+        }
+
+        auto* arena_base = static_cast<uint8_t*>(ent.shm_view) + ring->arena_offset;
+        const uint32_t req_off = ws_shm_payload_offset(req_idx, need_large, do_sign);
+        uint8_t* dst = arena_base + req_off;
+        if (do_sign) {
+            const auto aad = make_auth_aad(req);
+            const auto tag = hmac_sha256_2(ent.session_key.data(), ent.session_key.size(),
+                                           &aad, sizeof(aad), payload, payload_len);
+            dst[0] = kNxc2SigSchemeHmacSha256;
+            std::memcpy(dst + 1u, tag.data(), kNxc2HmacTagBytes);
+            if (payload && payload_len > 0u) {
+                std::memcpy(dst + 1u + kNxc2HmacTagBytes, payload, payload_len);
+            }
+        } else if (payload && payload_len > 0u) {
+            std::memcpy(dst, payload, payload_len);
+        }
+        req.payload_bytes = static_cast<uint32_t>(wire_len);
+        req.reserved |= kNxc2FlagShmRef;
+
+        auto& rslot = ring->req_slots[req_idx];
+        rslot.arena_offset = req_off;
+        rslot.arena_len = static_cast<uint32_t>(wire_len);
+        rslot.flags = ent.shm_session_id;
+        rslot.hdr = req;
+        const uint64_t wait_req_id = req.req_id;
+        rslot.state.store(kNxc2ShmRingSlotReady, std::memory_order_release);
+        ring->req_bell.fetch_add(1u, std::memory_order_acq_rel);
+        ws_futex_wake_one_u32(&ring->req_bell);
+
+        const uint32_t half_arena = ring->arena_bytes / 2u;
+        ring->rsp_waiters.fetch_add(1u, std::memory_order_acq_rel);
+        struct WaiterGuard {
+            std::atomic<uint32_t>& w;
+            ~WaiterGuard() noexcept { w.fetch_sub(1u, std::memory_order_acq_rel); }
+        } wg{ring->rsp_waiters};
+
+        for (;;) {
+            const uint32_t bell_snap = ring->rsp_bell.load(std::memory_order_acquire);
+            for (uint32_t i = 0; i < ring->n_slots; ++i) {
+                auto& s = ring->rsp_slots[i];
+                if (s.state.load(std::memory_order_acquire) == kNxc2ShmRingSlotReady &&
+                    s.hdr.req_id == wait_req_id &&
+                    s.flags == ent.shm_session_id) {
+                    rsp_out = s.hdr;
+                    const uint32_t roff = s.arena_offset;
+                    const uint32_t rlen = s.arena_len;
+                    const bool is_rsp_large = (roff >= half_arena + kNxc2ShmRingLargeOffset);
+                    bool ok = (rsp_out.magic == kNxc2MagicRsp &&
+                               roff >= half_arena &&
+                               roff + rlen <= ring->arena_bytes &&
+                               rlen == rsp_out.payload_bytes);
+                    if (ok && rlen > 0u) {
+                        const uint8_t* rp = arena_base + roff;
+                        if (do_sign && (rsp_out.reserved & kNxc2FlagSigned)) {
+                            if (rlen < 1u + kNxc2HmacTagBytes || rp[0] != kNxc2SigSchemeHmacSha256) {
+                                err_out = "shm_peer_bad_mac_env";
+                                ok = false;
+                            } else {
+                                const auto aad = make_auth_aad(rsp_out);
+                                const uint8_t* bp = rp + 1u + kNxc2HmacTagBytes;
+                                const size_t bl = rlen - (1u + kNxc2HmacTagBytes);
+                                const auto exp_tag = hmac_sha256_2(ent.session_key.data(), ent.session_key.size(),
+                                                                   &aad, sizeof(aad), bp, bl);
+                                if (!consttime_eq(rp + 1u, exp_tag.data(), kNxc2HmacTagBytes)) {
+                                    err_out = "shm_peer_mac_mismatch";
+                                    ok = false;
+                                } else {
+                                    rsp_body_out.assign(bp, bp + bl);
+                                    rsp_out.payload_bytes = static_cast<uint32_t>(bl);
+                                }
+                            }
+                        } else {
+                            rsp_body_out.assign(rp, rp + rlen);
+                        }
+                    } else if (ok) {
+                        rsp_body_out.clear();
+                    }
+                    s.hdr.req_id = 0u;
+                    s.arena_offset = 0u;
+                    s.arena_len = 0u;
+                    s.flags = 0u;
+                    if (is_rsp_large) {
+                        ring->rsp_large_busy.store(0u, std::memory_order_release);
+                        ws_futex_wake_one_u32(&ring->rsp_large_busy);
+                    }
+                    s.state.store(kNxc2ShmRingSlotFree, std::memory_order_release);
+                    ring->rsp_slot_free_bell.fetch_add(1u, std::memory_order_acq_rel);
+                    ws_futex_wake_all_u32(&ring->rsp_slot_free_bell);
+                    if (!ok && err_out.empty()) err_out = "shm_bad_rsp_hdr";
+                    return ok;
+                }
+            }
+            if (ring->worker_alive.load(std::memory_order_acquire) == 0u) {
+                err_out = "shm_worker_stopped";
+                return false;
+            }
+            for (int sp = 0; sp < 2000; ++sp) {
+                if (ring->rsp_bell.load(std::memory_order_acquire) != bell_snap) break;
+                if (ring->worker_alive.load(std::memory_order_acquire) == 0u) {
+                    err_out = "shm_worker_stopped";
+                    return false;
+                }
+                nexus_sock_pause();
+            }
+            if (ring->rsp_bell.load(std::memory_order_acquire) == bell_snap) {
+                const auto now = SteadyClock::now();
+                if (now >= dl) {
+                    err_out = "shm_rsp_timeout";
+                    return false;
+                }
+                const uint32_t rem_ms = static_cast<uint32_t>(std::min<int64_t>(
+                    2, std::chrono::duration_cast<std::chrono::milliseconds>(dl - now).count() + 1));
+                ws_futex_wait_u32(&ring->rsp_bell, bell_snap, rem_ms);
+            }
+        }
+    }
+
+    static bool do_auth_shm_locked(Conn& ent,
+                                   const std::string& local_node_id,
+                                   const std::string& cluster_secret,
+                                   uint32_t timeout_ms,
+                                   std::string& err_out) {
+        if (cluster_secret.empty()) {
+            err_out = "forward_auth_missing_cluster_secret";
+            return false;
+        }
+        const auto psk = sha256_bytes(cluster_secret.data(), cluster_secret.size());
+        const std::string nonce = random_hex(16u);
+        const double ts = unix_now_s();
+        char ts_buf[64];
+        std::snprintf(ts_buf, sizeof(ts_buf), "%.3f", ts);
+        const std::string tx = local_node_id + "|" + nonce + "|" + ts_buf;
+        const auto cmac = hmac_sha256(psk.data(), psk.size(), tx.data(), tx.size());
+        std::ostringstream js;
+        js << "{\"node_id\":\"" << json_escape(local_node_id)
+           << "\",\"nonce\":\"" << nonce
+           << "\",\"timestamp\":" << ts_buf
+           << ",\"scopes\":[\"*\"],\"mac_scheme\":\"hmac_sha256\",\"client_mac\":\""
+           << klt3::bytes_to_hex(cmac.data(), cmac.size()) << "\"}";
+        const std::string body = js.str();
+        Nxc2Header req{};
+        req.magic = kNxc2MagicReq;
+        req.version = kNxc2Version;
+        req.op = static_cast<uint8_t>(Nxc2Op::AuthHandshake);
+        Nxc2Header rsp{};
+        std::vector<uint8_t> rsp_buf;
+        if (!shm_rpc_raw(ent, req, reinterpret_cast<const uint8_t*>(body.data()), body.size(),
+                         false, timeout_ms, rsp, rsp_buf, err_out) ||
+            rsp.status != static_cast<uint16_t>(Nxc2Status::Ok)) {
+            if (err_out.empty()) err_out = "shm_auth_handshake_failed";
+            return false;
+        }
+        std::unordered_map<std::string, std::string> obj;
+        if (!json_parse_object(std::string(rsp_buf.begin(), rsp_buf.end()), obj)) {
+            err_out = "shm_auth_bad_json";
+            return false;
+        }
+        const std::string srv_node = json_raw_to_string(obj["node_id"]);
+        const std::string srv_nonce = json_raw_to_string(obj["server_nonce"]);
+        const std::string srv_mac_hex = json_raw_to_string(obj["server_mac"]);
+        if (srv_nonce.empty() || srv_mac_hex.empty()) {
+            err_out = "shm_auth_incomplete";
+            return false;
+        }
+        const std::string salt = nonce + ":" + srv_nonce;
+        const std::string info = "nxc2-session-v1";
+        const auto skey = hkdf_sha256_32(psk.data(), psk.size(),
+                                         reinterpret_cast<const uint8_t*>(salt.data()), salt.size(),
+                                         reinterpret_cast<const uint8_t*>(info.data()), info.size());
+        const std::string srv_tx = srv_node + "|" + local_node_id + "|" + nonce + "|" + srv_nonce;
+        const auto exp_smac = hmac_sha256(skey.data(), skey.size(), srv_tx.data(), srv_tx.size());
+        std::vector<uint8_t> got_smac;
+        if (!hex_to_bytes(srv_mac_hex, got_smac) || got_smac.size() != 32u ||
+            !consttime_eq(got_smac.data(), exp_smac.data(), 32u)) {
+            err_out = "shm_auth_server_mac_mismatch";
+            return false;
+        }
+        ent.session_key = skey;
+        ent.authenticated = true;
+        ent.next_req_id = 1u;
+        return true;
+    }
+
+    bool forward_shm_rpc(const std::string& endpoint,
+                         const std::string& shm_tag,
+                         const std::string& local_node_id,
+                         bool require_auth,
+                         const std::string& cluster_secret,
+                         uint32_t timeout_ms,
+                         Nxc2Header req,
+                         const uint8_t* payload,
+                         size_t payload_len,
+                         Nxc2Header& rsp_out,
+                         std::vector<uint8_t>& rsp_body_out,
+                         std::string& err_out) {
+        std::shared_ptr<Bucket> bucket;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto& slot = peers_[endpoint];
+            if (!slot) slot = std::make_shared<Bucket>();
+            bucket = slot;
+        }
+        std::shared_ptr<Conn> conn = acquire_conn(*bucket);
+        if (!conn) {
+            err_out = "forward_pool_stopping:" + endpoint;
+            return false;
+        }
+        struct ReleaseGuard {
+            std::shared_ptr<Bucket> b;
+            std::shared_ptr<Conn> c;
+            bool healthy = false;
+            ~ReleaseGuard() noexcept {
+                std::lock_guard<std::mutex> lk(b->mu);
+                if (healthy && !b->stopping && c->shm_view != nullptr) {
+                    b->idle.push_back(std::move(c));
+                } else {
+                    close_conn(*c);
+                    if (b->total > 0u) --b->total;
+                }
+                b->cv.notify_one();
+            }
+        } guard{bucket, conn, false};
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!conn->shm_view) {
+                if (!open_shm_conn(*conn, shm_tag)) {
+                    err_out = "shm_connect_failed:" + endpoint;
+                    return false;
+                }
+            }
+            if (require_auth && !conn->authenticated) {
+                if (!do_auth_shm_locked(*conn, local_node_id, cluster_secret, timeout_ms, err_out)) {
+                    close_conn(*conn);
+                    return false;
+                }
+            }
+            if (shm_rpc_raw(*conn, req, payload, payload_len, require_auth && conn->authenticated,
+                            timeout_ms, rsp_out, rsp_body_out, err_out)) {
+                guard.healthy = true;
+                return true;
+            }
+            close_conn(*conn);
+            if (attempt == 1) return false;
+        }
+        return false;
+    }
 
     struct Bucket {
         std::mutex mu;
@@ -1074,6 +1530,28 @@ private:
             nexus_close_sock(ent.sock);
             ent.sock = kInvalidSock;
         }
+#ifdef _WIN32
+        if (ent.shm_view) {
+            UnmapViewOfFile(ent.shm_view);
+            ent.shm_view = nullptr;
+        }
+        if (ent.shm_map) {
+            CloseHandle(ent.shm_map);
+            ent.shm_map = nullptr;
+        }
+#else
+        if (ent.shm_view) {
+            ::munmap(ent.shm_view, ent.shm_size);
+            ent.shm_view = nullptr;
+            ent.shm_size = 0;
+        }
+        if (ent.shm_fd >= 0) {
+            ::close(ent.shm_fd);
+            ent.shm_fd = -1;
+        }
+#endif
+        ent.is_shm = false;
+        ent.shm_session_id = 0u;
         ent.authenticated = false;
         ent.session_key.fill(0u);
     }
@@ -1360,6 +1838,21 @@ struct Nxc2WorkerServer::Impl {
     size_t shm_size = 0;
 #endif
     std::thread shm_thread;
+    std::mutex shm_sess_mu;
+    std::unordered_map<uint32_t, ConnSession> shm_sessions;
+    std::mutex shm_rsp_mu;
+
+    struct ShmPipeJob {
+        Nxc2Header req{};
+        std::vector<uint8_t> body;
+        uint32_t session_id = 0u;
+        bool do_sign = false;
+        std::array<uint8_t, 32> session_key{};
+    };
+    std::mutex shm_pipe_mu;
+    std::condition_variable shm_pipe_cv;
+    std::deque<ShmPipeJob> shm_pipe_q;
+    std::vector<std::thread> shm_pipe_threads;
 
     // Telemetry
     std::atomic<uint64_t> requests_total{0};
@@ -1740,7 +2233,10 @@ struct Nxc2WorkerServer::Impl {
 
     void handle_dense_linear_core(uint64_t tid, uint32_t M, uint32_t K, uint32_t N,
                                   const uint8_t* x_ptr, size_t x_bytes,
-                                  Nxc2Header& rsp, std::vector<uint8_t>& rsp_payload) {
+                                  Nxc2Header& rsp, std::vector<uint8_t>& rsp_payload,
+                                  uint8_t* out_arena_ptr = nullptr, size_t out_arena_cap = 0u,
+                                  size_t* out_written_ptr = nullptr) {
+        if (out_written_ptr) *out_written_ptr = 0u;
         const auto t0 = SteadyClock::now();
         const size_t x_bf16_bytes = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(uint16_t);
         const size_t x_f32_bytes = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(float);
@@ -1777,8 +2273,16 @@ struct Nxc2WorkerServer::Impl {
             }
             x_f32_ptr = x_tmp.data();
         }
-        rsp_payload.assign(static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float), 0u);
-        auto* y_f32 = reinterpret_cast<float*>(rsp_payload.data());
+        const size_t y_bytes = static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
+        const bool use_sink = (out_arena_ptr != nullptr && out_arena_cap >= y_bytes &&
+                               (reinterpret_cast<uintptr_t>(out_arena_ptr) & (alignof(float) - 1u)) == 0u);
+        float* y_f32 = nullptr;
+        if (use_sink) {
+            y_f32 = reinterpret_cast<float*>(out_arena_ptr);
+        } else {
+            rsp_payload.assign(y_bytes, 0u);
+            y_f32 = reinterpret_cast<float*>(rsp_payload.data());
+        }
 
         std::vector<const float*> x_ptrs(M);
         std::vector<float*> y_ptrs(M);
@@ -1801,7 +2305,8 @@ struct Nxc2WorkerServer::Impl {
         rsp.ffn_dim = N;
         rsp.flags |= kNxc2FlagFp32Y;
         rsp.compute_ms = static_cast<float>(comp_ms);
-        rsp.payload_bytes = static_cast<uint32_t>(rsp_payload.size());
+        rsp.payload_bytes = static_cast<uint32_t>(y_bytes);
+        if (use_sink && out_written_ptr) *out_written_ptr = y_bytes;
         moe_batches.fetch_add(1u, std::memory_order_relaxed);
         experts_computed.fetch_add(1u, std::memory_order_relaxed);
         total_compute_us.fetch_add(static_cast<uint64_t>(comp_ms * 1000.0), std::memory_order_relaxed);
@@ -1809,7 +2314,10 @@ struct Nxc2WorkerServer::Impl {
 
     void handle_moe_batch_core(uint32_t layer_id, uint32_t M, uint32_t H, uint32_t F, uint32_t R,
                                const uint8_t* req_payload, size_t req_len,
-                               Nxc2Header& rsp, std::vector<uint8_t>& rsp_payload) {
+                               Nxc2Header& rsp, std::vector<uint8_t>& rsp_payload,
+                               uint8_t* out_arena_ptr = nullptr, size_t out_arena_cap = 0u,
+                               size_t* out_written_ptr = nullptr) {
+        if (out_written_ptr) *out_written_ptr = 0u;
         const auto t0 = SteadyClock::now();
         const size_t routes_bytes = static_cast<size_t>(R) * sizeof(Nxc2Route);
         const size_t x_bytes = static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(uint16_t);
@@ -1949,8 +2457,17 @@ struct Nxc2WorkerServer::Impl {
             }
         }
 
-        rsp_payload.assign(static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(float), 0u);
-        auto* out_f32 = reinterpret_cast<float*>(rsp_payload.data());
+        const size_t y_bytes = static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(float);
+        const bool use_sink = (out_arena_ptr != nullptr && out_arena_cap >= y_bytes &&
+                               (reinterpret_cast<uintptr_t>(out_arena_ptr) & (alignof(float) - 1u)) == 0u);
+        float* out_f32 = nullptr;
+        if (use_sink) {
+            out_f32 = reinterpret_cast<float*>(out_arena_ptr);
+            std::memset(out_f32, 0, y_bytes);
+        } else {
+            rsp_payload.assign(y_bytes, 0u);
+            out_f32 = reinterpret_cast<float*>(rsp_payload.data());
+        }
         for (size_t gi = 0; gi < n_grp; ++gi) {
             const auto& g = groups[gi];
             for (size_t k = 0; k < g.tok_slots.size(); ++k) {
@@ -1965,7 +2482,8 @@ struct Nxc2WorkerServer::Impl {
         rsp.ffn_dim = F;
         rsp.flags |= kNxc2FlagFp32Y;
         rsp.compute_ms = static_cast<float>(comp_ms);
-        rsp.payload_bytes = static_cast<uint32_t>(rsp_payload.size());
+        rsp.payload_bytes = static_cast<uint32_t>(y_bytes);
+        if (use_sink && out_written_ptr) *out_written_ptr = y_bytes;
         moe_batches.fetch_add(1u, std::memory_order_relaxed);
         experts_computed.fetch_add(static_cast<uint64_t>(n_grp), std::memory_order_relaxed);
         total_compute_us.fetch_add(static_cast<uint64_t>(comp_ms * 1000.0), std::memory_order_relaxed);
@@ -2138,6 +2656,7 @@ struct Nxc2WorkerServer::Impl {
         fwd_req.magic = kNxc2MagicReq;
         fwd_req.version = kNxc2Version;
         fwd_req.flags = req.flags;
+        fwd_req.reserved = 0u;
         fwd_req.op = static_cast<uint8_t>(Nxc2Op::PipelineForward);
         fwd_req.layer_id = next_sd.layer_id;
         fwd_req.m_tokens = M_tokens;
@@ -2192,7 +2711,11 @@ struct Nxc2WorkerServer::Impl {
                        size_t req_len,
                        Nxc2Header& rsp,
                        std::vector<uint8_t>& rsp_payload,
-                       ConnSession& sess) {
+                       ConnSession& sess,
+                       uint8_t* out_arena_ptr = nullptr,
+                       size_t out_arena_cap = 0u,
+                       size_t* out_written_ptr = nullptr) {
+        if (out_written_ptr) *out_written_ptr = 0u;
         requests_total.fetch_add(1u, std::memory_order_relaxed);
         inflight_ops.fetch_add(1u, std::memory_order_relaxed);
         struct InflightGuard {
@@ -2625,7 +3148,8 @@ struct Nxc2WorkerServer::Impl {
 
         if (op == Nxc2Op::MoeBatch) {
             handle_moe_batch_core(req.layer_id, req.m_tokens, req.hidden_dim, req.ffn_dim, req.n_routes,
-                                  req_payload, req_len, rsp, rsp_payload);
+                                  req_payload, req_len, rsp, rsp_payload,
+                                  out_arena_ptr, out_arena_cap, out_written_ptr);
             return;
         }
 
@@ -2714,7 +3238,8 @@ struct Nxc2WorkerServer::Impl {
 
         if (op == Nxc2Op::DenseLinear) {
             handle_dense_linear_core(req.aux_u64, req.m_tokens, req.hidden_dim, req.ffn_dim,
-                                     req_payload, req_len, rsp, rsp_payload);
+                                     req_payload, req_len, rsp, rsp_payload,
+                                     out_arena_ptr, out_arena_cap, out_written_ptr);
             return;
         }
 
@@ -2808,65 +3333,374 @@ struct Nxc2WorkerServer::Impl {
         }
     }
 
-    void shm_loop() {
-        auto* ctrl = static_cast<Nxc2ShmControl*>(shm_view);
-        auto* req_data = static_cast<uint8_t*>(shm_view) + sizeof(Nxc2ShmControl);
-        auto* rsp_data = req_data + kNxc2ShmMaxPayloadBytes;
-        ctrl->worker_alive.store(1u, std::memory_order_release);
+    bool publish_shm_rsp(Nxc2ShmRingControl* ring,
+                         uint32_t session_id,
+                         Nxc2Header rsp,
+                         bool do_sign,
+                         const std::array<uint8_t, 32>& sess_key,
+                         const uint8_t* body_ptr,
+                         size_t body_len,
+                         int32_t pre_reserved_idx = -1,
+                         bool pre_reserved_large = false,
+                         uint32_t pre_reserved_off = 0u,
+                         bool already_in_arena = false) noexcept {
+        if (!ring || !shm_view) return false;
+        const size_t wire_len = do_sign ? (1u + kNxc2HmacTagBytes + body_len) : body_len;
+        const size_t max_small = kNxc2ShmRingSmallSliceBytes - 64u;
+        const bool need_large = (wire_len > max_small);
+        if (wire_len > kNxc2ShmMaxPayloadBytes + (do_sign ? 33u : 0u)) {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::InternalErr);
+            rsp.flags |= kNxc2FlagErr;
+            body_len = 0u;
+            do_sign = false;
+            already_in_arena = false;
+        }
+        if (rsp.status != static_cast<uint16_t>(Nxc2Status::Ok)) {
+            rsp.flags |= kNxc2FlagErr;
+        }
+        const size_t eff_wire_len = do_sign ? (1u + kNxc2HmacTagBytes + body_len) : body_len;
+        const uint32_t half_arena = ring->arena_bytes / 2u;
+        uint8_t* arena_base = static_cast<uint8_t*>(shm_view) + ring->arena_offset;
 
-        ConnSession shm_sess{};
-        shm_sess.same_host = true;
-        shm_sess.authenticated = !require_auth;
+        uint32_t ridx = 0u;
+        bool using_large = pre_reserved_large;
+        uint32_t rsp_rel_off = pre_reserved_off;
+        if (pre_reserved_idx >= 0) {
+            ridx = static_cast<uint32_t>(pre_reserved_idx);
+            if (!already_in_arena && need_large && !using_large) {
+                for (;;) {
+                    {
+                        std::lock_guard<std::mutex> rlk(shm_rsp_mu);
+                        uint32_t lexp = 0u;
+                        if (ring->rsp_large_busy.compare_exchange_strong(
+                                lexp, 1u, std::memory_order_acq_rel)) {
+                            using_large = true;
+                            break;
+                        }
+                    }
+                    if (!running.load(std::memory_order_acquire)) return false;
+                    ws_futex_wait_u32(&ring->rsp_large_busy, 1u, 1u);
+                }
+                rsp_rel_off = ws_shm_payload_offset(ridx, true, do_sign);
+            } else if (!already_in_arena) {
+                rsp_rel_off = ws_shm_payload_offset(ridx, using_large, do_sign);
+            }
+        } else {
+            const auto dl = SteadyClock::now() + std::chrono::milliseconds(cfg_rpc_timeout_ms(cfg));
+            bool claimed = false;
+            for (;;) {
+                {
+                    std::lock_guard<std::mutex> rlk(shm_rsp_mu);
+                    for (uint32_t k = 0; k < ring->n_slots; ++k) {
+                        const uint32_t idx = (ring->rsp_head.load(std::memory_order_relaxed) + k) & kNxc2ShmRingMask;
+                        uint32_t exp = kNxc2ShmRingSlotFree;
+                        if (ring->rsp_slots[idx].state.compare_exchange_strong(
+                                exp, kNxc2ShmRingSlotInFlight, std::memory_order_acq_rel)) {
+                            ring->rsp_head.store(idx + 1u, std::memory_order_relaxed);
+                            ridx = idx;
+                            claimed = true;
+                            break;
+                        }
+                    }
+                    if (claimed && need_large) {
+                        uint32_t lexp = 0u;
+                        if (!ring->rsp_large_busy.compare_exchange_strong(
+                                lexp, 1u, std::memory_order_acq_rel)) {
+                            ring->rsp_slots[ridx].state.store(kNxc2ShmRingSlotFree, std::memory_order_release);
+                            claimed = false;
+                        } else {
+                            using_large = true;
+                        }
+                    }
+                }
+                if (claimed) break;
+                if (!running.load(std::memory_order_acquire) || SteadyClock::now() >= dl) return false;
+                const uint32_t bell = ring->rsp_slot_free_bell.load(std::memory_order_acquire);
+                ws_futex_wait_u32(&ring->rsp_slot_free_bell, bell, 1u);
+            }
+            rsp_rel_off = ws_shm_payload_offset(ridx, using_large, do_sign);
+        }
+
+        uint8_t* dst = arena_base + half_arena + rsp_rel_off;
+        if (do_sign) {
+            rsp.reserved |= kNxc2FlagSigned;
+            const auto aad = make_auth_aad(rsp);
+            const uint8_t* hmac_body_ptr = already_in_arena ? (dst + 1u + kNxc2HmacTagBytes) : body_ptr;
+            const auto tag = hmac_sha256_2(sess_key.data(), sess_key.size(),
+                                           &aad, sizeof(aad), hmac_body_ptr, body_len);
+            dst[0] = kNxc2SigSchemeHmacSha256;
+            std::memcpy(dst + 1u, tag.data(), kNxc2HmacTagBytes);
+            if (!already_in_arena && body_ptr && body_len > 0u) {
+                std::memcpy(dst + 1u + kNxc2HmacTagBytes, body_ptr, body_len);
+            }
+        } else if (!already_in_arena && body_ptr && body_len > 0u) {
+            std::memcpy(dst, body_ptr, body_len);
+        }
+        rsp.payload_bytes = static_cast<uint32_t>(eff_wire_len);
+        rsp.reserved |= kNxc2FlagShmRef;
+
+        auto& rslot = ring->rsp_slots[ridx];
+        rslot.arena_offset = half_arena + rsp_rel_off;
+        rslot.arena_len = static_cast<uint32_t>(eff_wire_len);
+        rslot.flags = session_id;
+        rslot.hdr = rsp;
+        rslot.state.store(kNxc2ShmRingSlotReady, std::memory_order_release);
+        ring->rsp_bell.fetch_add(1u, std::memory_order_acq_rel);
+        if (ring->rsp_waiters.load(std::memory_order_acquire) > 1u) {
+            ws_futex_wake_all_u32(&ring->rsp_bell);
+        } else {
+            ws_futex_wake_one_u32(&ring->rsp_bell);
+        }
+        return true;
+    }
+
+    void shm_pipe_worker_loop() {
+        for (;;) {
+            ShmPipeJob job{};
+            {
+                std::unique_lock<std::mutex> lk(shm_pipe_mu);
+                shm_pipe_cv.wait(lk, [&]() noexcept {
+                    return !running.load(std::memory_order_acquire) || !shm_pipe_q.empty();
+                });
+                if (!running.load(std::memory_order_acquire) && shm_pipe_q.empty()) return;
+                job = std::move(shm_pipe_q.front());
+                shm_pipe_q.pop_front();
+            }
+            struct InflightGuard {
+                std::atomic<uint64_t>& cnt;
+                ~InflightGuard() noexcept { cnt.fetch_sub(1u, std::memory_order_relaxed); }
+            } guard{inflight_ops};
+
+            Nxc2Header rsp{};
+            rsp.magic = kNxc2MagicRsp;
+            rsp.version = kNxc2Version;
+            rsp.op = job.req.op;
+            rsp.req_id = job.req.req_id;
+            rsp.layer_id = job.req.layer_id;
+            rsp.expert_id = job.req.expert_id;
+            rsp.m_tokens = job.req.m_tokens;
+            rsp.hidden_dim = job.req.hidden_dim;
+            rsp.ffn_dim = job.req.ffn_dim;
+            rsp.aux_u64 = job.req.aux_u64;
+            rsp.status = static_cast<uint16_t>(Nxc2Status::Ok);
+            std::vector<uint8_t> rsp_buf;
+            handle_pipeline_forward(job.req, job.body.empty() ? nullptr : job.body.data(),
+                                    job.body.size(), rsp, rsp_buf);
+            if (shm_view) {
+                auto* ring = static_cast<Nxc2ShmRingControl*>(shm_view);
+                (void)publish_shm_rsp(ring, job.session_id, rsp, job.do_sign, job.session_key,
+                                      rsp_buf.empty() ? nullptr : rsp_buf.data(), rsp_buf.size());
+            }
+        }
+    }
+
+    void shm_loop() {
+        auto* ring = static_cast<Nxc2ShmRingControl*>(shm_view);
+        uint8_t* arena_base = static_cast<uint8_t*>(shm_view) + ring->arena_offset;
+        const uint32_t half_arena = ring->arena_bytes / 2u;
+        ring->worker_alive.store(1u, std::memory_order_release);
 
         std::vector<uint8_t> rsp_buf;
-        uint32_t last_seq = ctrl->req_seq.load(std::memory_order_acquire);
+        uint32_t scan_pos = 0u;
         while (running.load(std::memory_order_acquire)) {
-            uint32_t cur = ctrl->req_seq.load(std::memory_order_acquire);
-            if (cur == last_seq) {
+            int found_idx = -1;
+            for (uint32_t k = 0; k < ring->n_slots; ++k) {
+                const uint32_t idx = (scan_pos + k) & kNxc2ShmRingMask;
+                if (ring->req_slots[idx].state.load(std::memory_order_acquire) == kNxc2ShmRingSlotReady) {
+                    found_idx = static_cast<int>(idx);
+                    scan_pos = idx + 1u;
+                    break;
+                }
+            }
+            if (found_idx < 0) {
+                const uint32_t bell_snap = ring->req_bell.load(std::memory_order_acquire);
                 for (int sp = 0; sp < 4000; ++sp) {
-                    cur = ctrl->req_seq.load(std::memory_order_acquire);
-                    if (cur != last_seq || !running.load(std::memory_order_acquire)) break;
+                    if (ring->req_bell.load(std::memory_order_acquire) != bell_snap ||
+                        !running.load(std::memory_order_acquire)) {
+                        break;
+                    }
                     nexus_sock_pause();
                 }
-            }
-            if (!running.load(std::memory_order_acquire)) break;
-            if (cur == last_seq) {
-#ifdef _WIN32
-                WaitForSingleObject(shm_req_ev, 50);
-#else
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
-#endif
+                if (!running.load(std::memory_order_acquire)) break;
+                if (ring->req_bell.load(std::memory_order_acquire) == bell_snap) {
+                    ws_futex_wait_u32(&ring->req_bell, bell_snap, 2u);
+                }
                 continue;
             }
-            last_seq = cur;
-            Nxc2Header req = ctrl->req_hdr;
-            Nxc2Header rsp{};
+
+            auto& qslot = ring->req_slots[static_cast<uint32_t>(found_idx)];
+            const Nxc2Header req = qslot.hdr;
+            const uint32_t sess_id = qslot.flags;
+            const uint32_t req_off = qslot.arena_offset;
+            const uint32_t req_len = qslot.arena_len;
+            const bool is_req_large = (req_off >= kNxc2ShmRingLargeOffset);
+
+            auto release_req_slot = [&]() noexcept {
+                qslot.hdr.req_id = 0u;
+                qslot.arena_offset = 0u;
+                qslot.arena_len = 0u;
+                qslot.flags = 0u;
+                if (is_req_large) {
+                    ring->req_large_busy.store(0u, std::memory_order_release);
+                    ws_futex_wake_one_u32(&ring->req_large_busy);
+                }
+                qslot.state.store(kNxc2ShmRingSlotFree, std::memory_order_release);
+                ring->req_slot_free_bell.fetch_add(1u, std::memory_order_acq_rel);
+                ws_futex_wake_all_u32(&ring->req_slot_free_bell);
+            };
+
+            std::lock_guard<std::mutex> slk(shm_sess_mu);
+            auto& sess = shm_sessions[sess_id];
+            sess.same_host = true;
+            if (!require_auth) sess.authenticated = true;
+
             if (req.magic != kNxc2MagicReq || req.version != kNxc2Version ||
-                req.payload_bytes > kNxc2ShmMaxPayloadBytes) {
-                rsp.magic = kNxc2MagicRsp;
-                rsp.version = kNxc2Version;
-                rsp.req_id = req.req_id;
-                rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
-                rsp_buf.clear();
-            } else {
-                handle_packet(req, (req.payload_bytes > 0u) ? req_data : nullptr,
-                              req.payload_bytes, rsp, rsp_buf, shm_sess);
-                rsp.payload_bytes = static_cast<uint32_t>(rsp_buf.size());
-                if (rsp_buf.size() > kNxc2ShmMaxPayloadBytes) {
-                    rsp.status = static_cast<uint16_t>(Nxc2Status::InternalErr);
-                    rsp.payload_bytes = 0u;
-                    rsp_buf.clear();
-                } else if (!rsp_buf.empty()) {
-                    std::memcpy(rsp_data, rsp_buf.data(), rsp_buf.size());
+                req_off + req_len > half_arena || req_len != req.payload_bytes) {
+                release_req_slot();
+                Nxc2Header bad{};
+                bad.magic = kNxc2MagicRsp;
+                bad.version = kNxc2Version;
+                bad.req_id = req.req_id;
+                bad.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+                (void)publish_shm_rsp(ring, sess_id, bad, false, {}, nullptr, 0u);
+                continue;
+            }
+
+            const uint8_t* req_ptr = (req_len > 0u) ? (arena_base + req_off) : nullptr;
+            const auto op = static_cast<Nxc2Op>(req.op);
+
+            // Decouple incoming ring slot for 0x18 PipelineForward so multi-hop / self-hop cannot deadlock.
+            if (op == Nxc2Op::PipelineForward) {
+                requests_total.fetch_add(1u, std::memory_order_relaxed);
+                inflight_ops.fetch_add(1u, std::memory_order_relaxed);
+                const uint8_t* body_ptr = req_ptr;
+                size_t body_len = req_len;
+                bool auth_ok = true;
+                Nxc2Header err_rsp{};
+                err_rsp.magic = kNxc2MagicRsp;
+                err_rsp.version = kNxc2Version;
+                err_rsp.op = req.op;
+                err_rsp.req_id = req.req_id;
+                std::string err_js;
+                if (require_auth) {
+                    if (!sess.authenticated) {
+                        auth_ok = false;
+                        err_rsp.status = static_cast<uint16_t>(Nxc2Status::AuthFailed);
+                        err_js = "{\"error\":\"auth_required\"}";
+                    } else if ((req.reserved & kNxc2FlagSigned) == 0u || !req_ptr ||
+                               req_len < 1u + kNxc2HmacTagBytes || req_ptr[0] != kNxc2SigSchemeHmacSha256) {
+                        auth_ok = false;
+                        err_rsp.status = static_cast<uint16_t>(Nxc2Status::AuthFailed);
+                        err_js = "{\"error\":\"bad_frame_signature\"}";
+                    } else {
+                        const auto aad = make_auth_aad(req);
+                        body_ptr = req_ptr + 1u + kNxc2HmacTagBytes;
+                        body_len = req_len - (1u + kNxc2HmacTagBytes);
+                        const auto exp_tag = hmac_sha256_2(
+                            sess.session_key.data(), sess.session_key.size(),
+                            &aad, sizeof(aad), body_ptr, body_len);
+                        if (!consttime_eq(req_ptr + 1u, exp_tag.data(), kNxc2HmacTagBytes)) {
+                            auth_ok = false;
+                            err_rsp.status = static_cast<uint16_t>(Nxc2Status::AuthFailed);
+                            err_js = "{\"error\":\"bad_frame_signature\"}";
+                        } else if (!sess.req_replay.check_and_record(req.req_id)) {
+                            auth_ok = false;
+                            err_rsp.status = static_cast<uint16_t>(Nxc2Status::ReplayDetected);
+                            err_js = "{\"error\":\"req_id_replay\"}";
+                        } else if (!sess.cap_allows(op_required_scope(op))) {
+                            auth_ok = false;
+                            err_rsp.status = static_cast<uint16_t>(Nxc2Status::CapDenied);
+                            err_js = "{\"error\":\"cap_denied\",\"scope\":\"compute\"}";
+                        }
+                    }
+                }
+                if (!auth_ok) {
+                    const bool do_s = (require_auth && sess.authenticated);
+                    const auto sk_copy = sess.session_key;
+                    release_req_slot();
+                    inflight_ops.fetch_sub(1u, std::memory_order_relaxed);
+                    (void)publish_shm_rsp(ring, sess_id, err_rsp, do_s, sk_copy,
+                                          reinterpret_cast<const uint8_t*>(err_js.data()), err_js.size());
+                    continue;
+                }
+                ShmPipeJob job{};
+                job.req = req;
+                job.session_id = sess_id;
+                job.do_sign = (require_auth && sess.authenticated);
+                job.session_key = sess.session_key;
+                if (body_ptr && body_len > 0u) job.body.assign(body_ptr, body_ptr + body_len);
+                release_req_slot();
+                {
+                    std::lock_guard<std::mutex> plk(shm_pipe_mu);
+                    shm_pipe_q.push_back(std::move(job));
+                }
+                shm_pipe_cv.notify_one();
+                continue;
+            }
+
+            // Fast inline zero-copy path: reserve rsp slot & write directly into 64B-aligned rsp arena sink!
+            const bool do_sign = (require_auth && sess.authenticated && op != Nxc2Op::AuthHandshake);
+            size_t est_sink_bytes = 0u;
+            if (op == Nxc2Op::DenseLinear && req.m_tokens > 0u && req.ffn_dim > 0u) {
+                est_sink_bytes = static_cast<size_t>(req.m_tokens) * static_cast<size_t>(req.ffn_dim) * sizeof(float);
+            } else if (op == Nxc2Op::MoeBatch && req.m_tokens > 0u && req.hidden_dim > 0u) {
+                est_sink_bytes = static_cast<size_t>(req.m_tokens) * static_cast<size_t>(req.hidden_dim) * sizeof(float);
+            }
+            const size_t max_small = kNxc2ShmRingSmallSliceBytes - 64u;
+            const bool pre_large = (est_sink_bytes > 0u &&
+                                    est_sink_bytes + (do_sign ? 33u : 0u) > max_small &&
+                                    est_sink_bytes + (do_sign ? 33u : 0u) <= kNxc2ShmMaxPayloadBytes + (do_sign ? 33u : 0u));
+            int32_t pre_ridx = -1;
+            uint32_t pre_roff = 0u;
+            uint8_t* sink_ptr = nullptr;
+            size_t sink_cap = 0u;
+            if (est_sink_bytes > 0u) {
+                std::lock_guard<std::mutex> rlk(shm_rsp_mu);
+                for (uint32_t k = 0; k < ring->n_slots; ++k) {
+                    const uint32_t idx = (ring->rsp_head.load(std::memory_order_relaxed) + k) & kNxc2ShmRingMask;
+                    uint32_t exp = kNxc2ShmRingSlotFree;
+                    if (ring->rsp_slots[idx].state.compare_exchange_strong(
+                            exp, kNxc2ShmRingSlotInFlight, std::memory_order_acq_rel)) {
+                        ring->rsp_head.store(idx + 1u, std::memory_order_relaxed);
+                        if (!pre_large) {
+                            pre_ridx = static_cast<int32_t>(idx);
+                            pre_roff = ws_shm_payload_offset(idx, false, do_sign);
+                            sink_ptr = arena_base + half_arena + pre_roff + (do_sign ? 33u : 0u);
+                            sink_cap = max_small;
+                        } else {
+                            uint32_t lexp = 0u;
+                            if (ring->rsp_large_busy.compare_exchange_strong(
+                                    lexp, 1u, std::memory_order_acq_rel)) {
+                                pre_ridx = static_cast<int32_t>(idx);
+                                pre_roff = ws_shm_payload_offset(idx, true, do_sign);
+                                sink_ptr = arena_base + half_arena + pre_roff + (do_sign ? 33u : 0u);
+                                sink_cap = kNxc2ShmMaxPayloadBytes;
+                            } else {
+                                ring->rsp_slots[idx].state.store(kNxc2ShmRingSlotFree, std::memory_order_release);
+                            }
+                        }
+                        break;
+                    }
                 }
             }
-            ctrl->rsp_hdr = rsp;
-            ctrl->rsp_seq.store(cur, std::memory_order_release);
-#ifdef _WIN32
-            SetEvent(shm_rsp_ev);
-#endif
+
+            Nxc2Header rsp{};
+            size_t out_written = 0u;
+            handle_packet(req, req_ptr, req_len, rsp, rsp_buf, sess, sink_ptr, sink_cap, &out_written);
+            release_req_slot();
+            const bool post_sign = (require_auth && sess.authenticated && op != Nxc2Op::AuthHandshake);
+            if (out_written > 0u && pre_ridx >= 0) {
+                (void)publish_shm_rsp(ring, sess_id, rsp, post_sign, sess.session_key,
+                                      sink_ptr, out_written, pre_ridx, pre_large, pre_roff, true);
+            } else {
+                (void)publish_shm_rsp(ring, sess_id, rsp, post_sign, sess.session_key,
+                                      rsp_buf.empty() ? nullptr : rsp_buf.data(), rsp_buf.size(),
+                                      pre_ridx, pre_large, pre_roff, false);
+            }
         }
-        ctrl->worker_alive.store(0u, std::memory_order_release);
+        ring->worker_alive.store(0u, std::memory_order_release);
+        ring->rsp_bell.fetch_add(1u, std::memory_order_acq_rel);
+        ws_futex_wake_all_u32(&ring->rsp_bell);
     }
 };
 
@@ -2968,11 +3802,11 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
     }
 
     if (!cfg.shm_name.empty()) {
-        const size_t total_shm = sizeof(Nxc2ShmControl) + 2ull * kNxc2ShmMaxPayloadBytes;
+        const uint32_t arena_off = static_cast<uint32_t>(sizeof(Nxc2ShmRingControl));
+        const uint32_t arena_bytes = 2u * kNxc2ShmRingHalfArenaBytes;
+        const size_t total_shm = static_cast<size_t>(arena_off) + static_cast<size_t>(arena_bytes);
 #ifdef _WIN32
         const std::string map_name = "Local\\NexusCloudShm_" + cfg.shm_name;
-        const std::string ev_req_name = "Local\\NexusCloudReq_" + cfg.shm_name;
-        const std::string ev_rsp_name = "Local\\NexusCloudRsp_" + cfg.shm_name;
         impl_->shm_map = CreateFileMappingA(
             INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
             static_cast<DWORD>(total_shm >> 32u),
@@ -2989,19 +3823,15 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
             stop();
             return false;
         }
-        std::memset(impl_->shm_view, 0, sizeof(Nxc2ShmControl));
-        auto* ctrl = new (impl_->shm_view) Nxc2ShmControl();
-        ctrl->magic = kNxc2ShmMagic;
-        ctrl->version = kNxc2Version;
-        ctrl->max_payload_bytes = kNxc2ShmMaxPayloadBytes;
-        ctrl->worker_alive.store(1u, std::memory_order_release);
-        impl_->shm_req_ev = CreateEventA(nullptr, FALSE, FALSE, ev_req_name.c_str());
-        impl_->shm_rsp_ev = CreateEventA(nullptr, FALSE, FALSE, ev_rsp_name.c_str());
-        if (!impl_->shm_req_ev || !impl_->shm_rsp_ev) {
-            if (err_out) *err_out = "CreateEventA failed for SHM " + cfg.shm_name;
-            stop();
-            return false;
-        }
+        std::memset(impl_->shm_view, 0, sizeof(Nxc2ShmRingControl));
+        auto* ring = new (impl_->shm_view) Nxc2ShmRingControl();
+        ring->magic = kNxc2ShmRingMagic;
+        ring->version = kNxc2ShmRingVersion;
+        ring->n_slots = kNxc2ShmRingSlots;
+        ring->arena_offset = arena_off;
+        ring->arena_bytes = arena_bytes;
+        ring->next_session_id.store(1u, std::memory_order_relaxed);
+        ring->worker_alive.store(1u, std::memory_order_release);
 #else
         const std::string map_name = "/nexus_shm_" + cfg.shm_name;
         impl_->shm_fd = ::shm_open(map_name.c_str(), O_CREAT | O_RDWR, 0600);
@@ -3024,13 +3854,20 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
         }
         impl_->shm_view = view;
         impl_->shm_size = total_shm;
-        std::memset(impl_->shm_view, 0, sizeof(Nxc2ShmControl));
-        auto* ctrl = new (impl_->shm_view) Nxc2ShmControl();
-        ctrl->magic = kNxc2ShmMagic;
-        ctrl->version = kNxc2Version;
-        ctrl->max_payload_bytes = kNxc2ShmMaxPayloadBytes;
-        ctrl->worker_alive.store(1u, std::memory_order_release);
+        std::memset(impl_->shm_view, 0, sizeof(Nxc2ShmRingControl));
+        auto* ring = new (impl_->shm_view) Nxc2ShmRingControl();
+        ring->magic = kNxc2ShmRingMagic;
+        ring->version = kNxc2ShmRingVersion;
+        ring->n_slots = kNxc2ShmRingSlots;
+        ring->arena_offset = arena_off;
+        ring->arena_bytes = arena_bytes;
+        ring->next_session_id.store(1u, std::memory_order_relaxed);
+        ring->worker_alive.store(1u, std::memory_order_release);
 #endif
+        impl_->shm_pipe_threads.reserve(4u);
+        for (size_t i = 0; i < 4u; ++i) {
+            impl_->shm_pipe_threads.emplace_back([this]() { impl_->shm_pipe_worker_loop(); });
+        }
         impl_->shm_thread = std::thread([this]() { impl_->shm_loop(); });
     }
 
@@ -3039,6 +3876,19 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
 
 void Nxc2WorkerServer::stop() noexcept {
     impl_->running.store(false, std::memory_order_release);
+    if (impl_->shm_view) {
+        auto* ring = static_cast<Nxc2ShmRingControl*>(impl_->shm_view);
+        ring->worker_alive.store(0u, std::memory_order_release);
+        ring->req_bell.fetch_add(1u, std::memory_order_acq_rel);
+        ws_futex_wake_all_u32(&ring->req_bell);
+        ring->rsp_bell.fetch_add(1u, std::memory_order_acq_rel);
+        ws_futex_wake_all_u32(&ring->rsp_bell);
+        ring->req_slot_free_bell.fetch_add(1u, std::memory_order_acq_rel);
+        ws_futex_wake_all_u32(&ring->req_slot_free_bell);
+        ring->rsp_slot_free_bell.fetch_add(1u, std::memory_order_acq_rel);
+        ws_futex_wake_all_u32(&ring->rsp_slot_free_bell);
+    }
+    impl_->shm_pipe_cv.notify_all();
     impl_->forward_pool.shutdown();
     if (impl_->listen_sock != kInvalidSock) {
         nexus_close_sock(impl_->listen_sock);
@@ -3071,6 +3921,18 @@ void Nxc2WorkerServer::stop() noexcept {
 #endif
     if (impl_->shm_thread.joinable()) {
         impl_->shm_thread.join();
+    }
+    for (auto& t : impl_->shm_pipe_threads) {
+        if (t.joinable()) t.join();
+    }
+    impl_->shm_pipe_threads.clear();
+    {
+        std::lock_guard<std::mutex> plk(impl_->shm_pipe_mu);
+        impl_->shm_pipe_q.clear();
+    }
+    {
+        std::lock_guard<std::mutex> slk(impl_->shm_sess_mu);
+        impl_->shm_sessions.clear();
     }
 #ifdef _WIN32
     if (impl_->shm_view) {

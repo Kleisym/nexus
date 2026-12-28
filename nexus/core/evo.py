@@ -36,6 +36,7 @@ class HyperSamMemory:
         # O(1) cached (best_tok, best_cnt, total_cnt) summaries
         self._ngram2_best: dict[tuple[int, int], tuple[int, int, int]] = {}
         self._ngram3_best: dict[tuple[int, int, int], tuple[int, int, int]] = {}
+        self._native_ngram_synced: bool = True
         if persist_path and os.path.exists(persist_path):
             self.load(persist_path)
 
@@ -97,6 +98,8 @@ class HyperSamMemory:
             return
         ints = [int(t) for t in tokens]
         if update_persistent:
+            if self.live_sam.using_native:
+                self.live_sam.ngram_record(ints)
             prev = list(self.live_sam.tail3)
             for ti in ints:
                 if len(prev) >= 2:
@@ -160,6 +163,7 @@ class HyperSamMemory:
     def load(self, path: str) -> None:
         with open(path, "r", encoding="utf-8") as fp:
             data = json.load(fp)
+        self._native_ngram_synced = False
         for ks, v in data.get("ngram2", {}).items():
             a, b = (int(x) for x in ks.split(","))
             d2 = {int(tk): int(c) for tk, c in v.items()}

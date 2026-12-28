@@ -97,6 +97,48 @@ class NexusMatrixStatsC(ctypes.Structure):
     ]
 
 
+class NexusVaultCopyCursorC(ctypes.Structure):
+    _fields_ = [
+        ("next_unique_idx", ctypes.c_uint64),
+        ("tmp_write_offset", ctypes.c_uint64),
+        ("max_chunk_bytes", ctypes.c_uint64),
+        ("done", ctypes.c_uint64),
+    ]
+
+
+class NexusSpecTreeBufC(ctypes.Structure):
+    _fields_ = [
+        ("token_ids", ctypes.c_int32 * 64),
+        ("parents", ctypes.c_int32 * 64),
+        ("depths", ctypes.c_uint8 * 64),
+        ("is_sam", ctypes.c_uint8 * 64),
+        ("src_mask", ctypes.c_uint8 * 64),
+        ("pad", ctypes.c_uint8 * 64),
+        ("anc_masks", ctypes.c_uint64 * 64),
+        ("node_probs", ctypes.c_float * 64),
+        ("num_nodes", ctypes.c_uint32),
+        ("sam_period", ctypes.c_uint32),
+        ("sam_match_len", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+NEXUS_POOL_FLAG_DECODE = 1
+NEXUS_POOL_FLAG_GUIDED = 2
+NEXUS_POOL_FLAG_ALLOW_STEAL = 4
+NEXUS_FFN_ACT_EXACT_SILU = 0
+NEXUS_FFN_ACT_FAST_SILU = 1
+NEXUS_NXAR_ENC_FORCE_V8 = 1
+NEXUS_NXAR_ENC_FAST_HIST = 2
+NEXUS_DB_PRED_MASK_P3 = 1 << 3
+NEXUS_DB_PRED_MASK_P4 = 1 << 4
+NEXUS_COMPACT_FLAG_COPY_ONLY = 16
+NEXUS_TREE_SRC_SAM = 1 << 0
+NEXUS_TREE_SRC_HYPER_NG = 1 << 1
+NEXUS_TREE_SRC_JACOBI = 1 << 2
+NEXUS_TREE_SRC_HEAD_TOPK = 1 << 3
+
+
 class NexusHeadStatsC(ctypes.Structure):
     _fields_ = [
         ("vocab_size", ctypes.c_uint32),
@@ -788,6 +830,147 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
     # v38.0 HELIOS C-ABI bindings
     _bind_opt(lib, "nexus_pool_set_idle_spin_us_v1", [ctypes.c_uint64], None)
     _bind_opt(lib, "nexus_pool_park_v1", [], None)
+    # v39.0 ECLIPSE C-ABI bindings
+    _bind_opt(lib, "nexus_pool_get_idle_spin_us_v1", [], ctypes.c_uint64)
+    _bind_opt(lib, "nexus_pool_decode_threads_v2", [], ctypes.c_uint32)
+    _bind_opt(
+        lib,
+        "nexus_q4_0_4x4_gate_up_swiglu_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_q4_0_4x4_qkv_f32",
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_quant_repack_q4_0_to_4x4_inplace",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_quant_unpack_4x4_to_q4_0_inplace",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_sparse_ffn_q4_0_4x4_v2",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_float, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_q4_head_index_build_4x4_v2",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_void_p,
+    )
+    _bind_opt(
+        lib,
+        "nexus_head_q4_0_4x4_certified_topk_v2",
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.POINTER(NexusHeadStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_rans_lohi_encode_bf16_ex",
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32],
+        ctypes.c_int64,
+    )
+    _bind_opt(
+        lib,
+        "nexus_delta_bp_encode_bf16_ex",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_delta_bp_decode_bf16_ex",
+        [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_vault_compact_copy_step",
+        [
+            ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(NexusVaultCopyCursorC), ctypes.c_void_p,
+            ctypes.POINTER(NexusVaultCompactStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_disk_kv_attend64_masked_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_jacobi_record",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_ngram_record",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_build_tree",
+        [
+            ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.POINTER(NexusSpecTreeBufC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_verify_tree_exact_f32",
+        [
+            ctypes.POINTER(NexusSpecTreeBufC), ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_uint64, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
     _bind_opt(
         lib,
         "nexus_q4_head_index_build_v2",
@@ -931,6 +1114,147 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
     # v38.0 HELIOS C-ABI bindings
     _bind_opt(lib, "nexus_pool_set_idle_spin_us_v1", [ctypes.c_uint64], None)
     _bind_opt(lib, "nexus_pool_park_v1", [], None)
+    # v39.0 ECLIPSE C-ABI bindings
+    _bind_opt(lib, "nexus_pool_get_idle_spin_us_v1", [], ctypes.c_uint64)
+    _bind_opt(lib, "nexus_pool_decode_threads_v2", [], ctypes.c_uint32)
+    _bind_opt(
+        lib,
+        "nexus_q4_0_4x4_gate_up_swiglu_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_q4_0_4x4_qkv_f32",
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_quant_repack_q4_0_to_4x4_inplace",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_quant_unpack_4x4_to_q4_0_inplace",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_sparse_ffn_q4_0_4x4_v2",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_float, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_q4_head_index_build_4x4_v2",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_void_p,
+    )
+    _bind_opt(
+        lib,
+        "nexus_head_q4_0_4x4_certified_topk_v2",
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.POINTER(NexusHeadStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_rans_lohi_encode_bf16_ex",
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32],
+        ctypes.c_int64,
+    )
+    _bind_opt(
+        lib,
+        "nexus_delta_bp_encode_bf16_ex",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_delta_bp_decode_bf16_ex",
+        [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_vault_compact_copy_step",
+        [
+            ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(NexusVaultCopyCursorC), ctypes.c_void_p,
+            ctypes.POINTER(NexusVaultCompactStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_disk_kv_attend64_masked_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_jacobi_record",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_ngram_record",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_build_tree",
+        [
+            ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.POINTER(NexusSpecTreeBufC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_verify_tree_exact_f32",
+        [
+            ctypes.POINTER(NexusSpecTreeBufC), ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_uint64, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
     _bind_opt(
         lib,
         "nexus_q4_head_index_build_v2",
@@ -1312,6 +1636,147 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
     # v38.0 HELIOS C-ABI bindings
     _bind_opt(lib, "nexus_pool_set_idle_spin_us_v1", [ctypes.c_uint64], None)
     _bind_opt(lib, "nexus_pool_park_v1", [], None)
+    # v39.0 ECLIPSE C-ABI bindings
+    _bind_opt(lib, "nexus_pool_get_idle_spin_us_v1", [], ctypes.c_uint64)
+    _bind_opt(lib, "nexus_pool_decode_threads_v2", [], ctypes.c_uint32)
+    _bind_opt(
+        lib,
+        "nexus_q4_0_4x4_gate_up_swiglu_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_q4_0_4x4_qkv_f32",
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_quant_repack_q4_0_to_4x4_inplace",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_quant_unpack_4x4_to_q4_0_inplace",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_sparse_ffn_q4_0_4x4_v2",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_float, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_q4_head_index_build_4x4_v2",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_void_p,
+    )
+    _bind_opt(
+        lib,
+        "nexus_head_q4_0_4x4_certified_topk_v2",
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.POINTER(NexusHeadStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_rans_lohi_encode_bf16_ex",
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32],
+        ctypes.c_int64,
+    )
+    _bind_opt(
+        lib,
+        "nexus_delta_bp_encode_bf16_ex",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_delta_bp_decode_bf16_ex",
+        [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_vault_compact_copy_step",
+        [
+            ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(NexusVaultCopyCursorC), ctypes.c_void_p,
+            ctypes.POINTER(NexusVaultCompactStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_disk_kv_attend64_masked_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_jacobi_record",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_ngram_record",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_build_tree",
+        [
+            ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.POINTER(NexusSpecTreeBufC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_verify_tree_exact_f32",
+        [
+            ctypes.POINTER(NexusSpecTreeBufC), ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_uint64, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
     _bind_opt(
         lib,
         "nexus_q4_head_index_build_v2",
@@ -1736,6 +2201,147 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
     # v38.0 HELIOS C-ABI bindings
     _bind_opt(lib, "nexus_pool_set_idle_spin_us_v1", [ctypes.c_uint64], None)
     _bind_opt(lib, "nexus_pool_park_v1", [], None)
+    # v39.0 ECLIPSE C-ABI bindings
+    _bind_opt(lib, "nexus_pool_get_idle_spin_us_v1", [], ctypes.c_uint64)
+    _bind_opt(lib, "nexus_pool_decode_threads_v2", [], ctypes.c_uint32)
+    _bind_opt(
+        lib,
+        "nexus_q4_0_4x4_gate_up_swiglu_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_q4_0_4x4_qkv_f32",
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_quant_repack_q4_0_to_4x4_inplace",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_quant_unpack_4x4_to_q4_0_inplace",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_sparse_ffn_q4_0_4x4_v2",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_float, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_q4_head_index_build_4x4_v2",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_void_p,
+    )
+    _bind_opt(
+        lib,
+        "nexus_head_q4_0_4x4_certified_topk_v2",
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.POINTER(NexusHeadStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_rans_lohi_encode_bf16_ex",
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32],
+        ctypes.c_int64,
+    )
+    _bind_opt(
+        lib,
+        "nexus_delta_bp_encode_bf16_ex",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_delta_bp_decode_bf16_ex",
+        [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_vault_compact_copy_step",
+        [
+            ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(NexusVaultCopyCursorC), ctypes.c_void_p,
+            ctypes.POINTER(NexusVaultCompactStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_disk_kv_attend64_masked_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_jacobi_record",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_ngram_record",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_build_tree",
+        [
+            ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.POINTER(NexusSpecTreeBufC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_verify_tree_exact_f32",
+        [
+            ctypes.POINTER(NexusSpecTreeBufC), ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_uint64, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
     _bind_opt(
         lib,
         "nexus_q4_head_index_build_v2",
@@ -2148,6 +2754,16 @@ def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
     _bind_opt(lib, "nexus_cpp_worker_stop", [ctypes.c_void_p], None)
     _bind_opt(lib, "nexus_cpp_worker_free", [ctypes.c_void_p], None)
     _bind_opt(lib, "nexus_cpp_worker_stats", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32], ctypes.c_int32)
+    # v39.0 ECLIPSE optional GPU cloud extensions
+    _bind_opt(
+        lib,
+        "nexus_cloud_linear_quant_bf16io",
+        [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ],
+        ctypes.c_int32,
+    )
 
 
 def load_core_lib(lib_path: Optional[str] = None, force: bool = False) -> Optional[ctypes.CDLL]:
@@ -6693,6 +7309,380 @@ def spec_verify_tree_greedy_f32(
     return (out_em[: int(em_len.value)].tolist(), out_acc[: int(acc_len.value)].tolist())
 
 
+# v39.0 ECLIPSE native wrappers
+def pool_get_idle_spin_us_v1() -> int:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_pool_get_idle_spin_us_v1", None) if lib is not None else None
+    return int(fn()) if fn is not None else 0
+
+
+def pool_decode_threads_v2() -> int:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_pool_decode_threads_v2", None) if lib is not None else None
+    return int(fn()) if fn is not None else 1
+
+
+def q4_0_4x4_gate_up_swiglu_f32(
+    w_gate_4x4: bytes | bytearray | memoryview | np.ndarray,
+    w_up_4x4: bytes | bytearray | memoryview | np.ndarray,
+    inter: int,
+    hidden: int,
+    x_f32: np.ndarray,
+    *,
+    fast_silu: bool = True,
+) -> Optional[np.ndarray]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_q4_0_4x4_gate_up_swiglu_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    wg = _as_readonly_u8(w_gate_4x4)
+    wu = _as_readonly_u8(w_up_4x4)
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    orig_shape = x.shape
+    x2 = x.reshape(-1, int(hidden))
+    M = int(x2.shape[0])
+    out = np.empty((M, int(inter)), dtype=np.float32)
+    rc = int(
+        fn(
+            wg.ctypes.data, wu.ctypes.data, int(inter), int(hidden),
+            x2.ctypes.data, M, NEXUS_FFN_ACT_FAST_SILU if fast_silu else NEXUS_FFN_ACT_EXACT_SILU,
+            out.ctypes.data,
+        )
+    )
+    if rc != 0:
+        return None
+    return out.reshape(*orig_shape[:-1], int(inter)) if x.ndim > 1 else out.reshape(int(inter))
+
+
+def q4_0_4x4_qkv_f32(
+    w_q_4x4: bytes | bytearray | memoryview | np.ndarray,
+    n_q: int,
+    w_k_4x4: bytes | bytearray | memoryview | np.ndarray,
+    n_k: int,
+    w_v_4x4: bytes | bytearray | memoryview | np.ndarray,
+    n_v: int,
+    hidden: int,
+    x_f32: np.ndarray,
+) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_q4_0_4x4_qkv_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    wq = _as_readonly_u8(w_q_4x4)
+    wk = _as_readonly_u8(w_k_4x4)
+    wv = _as_readonly_u8(w_v_4x4)
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    x2 = x.reshape(-1, int(hidden))
+    M = int(x2.shape[0])
+    oq = np.empty((M, int(n_q)), dtype=np.float32)
+    ok = np.empty((M, int(n_k)), dtype=np.float32)
+    ov = np.empty((M, int(n_v)), dtype=np.float32)
+    rc = int(
+        fn(
+            wq.ctypes.data, int(n_q), wk.ctypes.data, int(n_k), wv.ctypes.data, int(n_v),
+            int(hidden), x2.ctypes.data, M, oq.ctypes.data, ok.ctypes.data, ov.ctypes.data,
+        )
+    )
+    if rc != 0:
+        return None
+    return (oq, ok, ov)
+
+
+def quant_repack_q4_0_to_4x4_inplace(buf: np.ndarray | bytearray, rows: int, cols: int) -> bool:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_quant_repack_q4_0_to_4x4_inplace", None) if lib is not None else None
+    if fn is None:
+        return False
+    arr = np.frombuffer(buf, dtype=np.uint8) if isinstance(buf, bytearray) else buf
+    if not arr.flags.writeable or not arr.flags.c_contiguous:
+        raise ValueError("inplace repack requires writable contiguous buffer")
+    return int(fn(arr.ctypes.data, int(rows), int(cols))) == 0
+
+
+def quant_unpack_4x4_to_q4_0_inplace(buf: np.ndarray | bytearray, rows: int, cols: int) -> bool:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_quant_unpack_4x4_to_q4_0_inplace", None) if lib is not None else None
+    if fn is None:
+        return False
+    arr = np.frombuffer(buf, dtype=np.uint8) if isinstance(buf, bytearray) else buf
+    if not arr.flags.writeable or not arr.flags.c_contiguous:
+        raise ValueError("inplace unpack requires writable contiguous buffer")
+    return int(fn(arr.ctypes.data, int(rows), int(cols))) == 0
+
+
+def sparse_ffn_q4_0_4x4_v2(
+    w_gate_4x4: bytes | bytearray | memoryview | np.ndarray,
+    w_up_4x4: bytes | bytearray | memoryview | np.ndarray,
+    w_down_cols_q4_0: bytes | bytearray | memoryview | np.ndarray,
+    hidden: int,
+    inter: int,
+    x_f32: np.ndarray,
+    *,
+    up_row_norms: Optional[np.ndarray] = None,
+    tau_gate: float = 0.08,
+    tau_out: float = 0.08,
+) -> Optional[tuple[np.ndarray, int]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_sparse_ffn_q4_0_4x4_v2", None) if lib is not None else None
+    if fn is None:
+        return None
+    wg = _as_readonly_u8(w_gate_4x4)
+    wu = _as_readonly_u8(w_up_4x4)
+    wd = _as_readonly_u8(w_down_cols_q4_0)
+    urn = np.ascontiguousarray(up_row_norms, dtype=np.float32) if up_row_norms is not None else None
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    x2 = x.reshape(-1, int(hidden))
+    M = int(x2.shape[0])
+    y = np.empty((M, int(hidden)), dtype=np.float32)
+    act = ctypes.c_uint64(0)
+    rc = int(
+        fn(
+            wg.ctypes.data, wu.ctypes.data, wd.ctypes.data,
+            urn.ctypes.data if urn is not None else None,
+            int(hidden), int(inter), x2.ctypes.data, M,
+            ctypes.c_float(tau_gate), ctypes.c_float(tau_out),
+            y.ctypes.data, ctypes.byref(act),
+        )
+    )
+    if rc != 0:
+        return None
+    return (y.reshape(x.shape), int(act.value))
+
+
+def q4_head_index_build_4x4_v2(
+    w_q4_0_4x4: bytes | bytearray | memoryview | np.ndarray,
+    vocab_size: int,
+    cols: int,
+    low_rank_r: int = 32,
+    mode_flags: int = NEXUS_Q4_HEAD_MODE_ORTHO | NEXUS_Q4_HEAD_MODE_OUTLIER_GROUPS,
+) -> Optional[int]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_q4_head_index_build_4x4_v2", None) if lib is not None else None
+    if fn is None:
+        return None
+    w = _as_readonly_u8(w_q4_0_4x4)
+    h = fn(w.ctypes.data, int(vocab_size), int(cols), int(low_rank_r), int(mode_flags))
+    return int(h) if h else None
+
+
+def head_q4_0_4x4_certified_topk_v2(
+    w_q4_0_4x4: bytes | bytearray | memoryview | np.ndarray,
+    vocab_size: int,
+    cols: int,
+    x_f32: np.ndarray,
+    topk: int = 16,
+    index_handle: Optional[int] = None,
+) -> Optional[tuple[np.ndarray, np.ndarray, dict]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_head_q4_0_4x4_certified_topk_v2", None) if lib is not None else None
+    if fn is None:
+        return None
+    w = _as_readonly_u8(w_q4_0_4x4)
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    x2 = x.reshape(-1, int(cols))
+    M = int(x2.shape[0])
+    k = min(int(topk), int(vocab_size))
+    out_ids = np.empty((M, k), dtype=np.int32)
+    out_scores = np.empty((M, k), dtype=np.float32)
+    stats = NexusHeadStatsC()
+    rc = int(
+        fn(
+            w.ctypes.data, int(vocab_size), int(cols),
+            int(index_handle) if index_handle else 0,
+            x2.ctypes.data, M, k, out_ids.ctypes.data, out_scores.ctypes.data, ctypes.byref(stats),
+        )
+    )
+    if rc != 0:
+        return None
+    return (
+        out_ids,
+        out_scores,
+        {
+            "vocab_size": int(stats.vocab_size),
+            "survivors": int(stats.survivors),
+            "topk": int(stats.topk),
+            "pruned_pct": float(stats.pruned_pct),
+            "stage1_ms": float(stats.stage1_ms),
+            "stage2_ms": float(stats.stage2_ms),
+        },
+    )
+
+
+def rans_lohi_encode_bf16_ex(
+    src_bf16_u16: np.ndarray,
+    *,
+    flags: int = NEXUS_NXAR_ENC_FORCE_V8,
+    out: Optional[bytearray | memoryview | np.ndarray] = None,
+) -> Optional[bytes | int]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_rans_lohi_encode_bf16_ex", None) if lib is not None else None
+    if fn is None:
+        return None
+    arr = np.ascontiguousarray(src_bf16_u16, dtype=np.uint16).ravel()
+    cap = int(arr.size * 2 + 4096)
+    if out is not None:
+        mv = out if isinstance(out, np.ndarray) else np.frombuffer(out, dtype=np.uint8)
+        if mv.nbytes < cap:
+            raise ValueError(f"out buffer too small: {mv.nbytes} < {cap}")
+        n = int(fn(arr.ctypes.data, arr.size, mv.ctypes.data, mv.nbytes, int(flags)))
+        return n if n >= 0 else None
+    dst = np.empty(cap, dtype=np.uint8)
+    n = int(fn(arr.ctypes.data, arr.size, dst.ctypes.data, cap, int(flags)))
+    if n < 0:
+        return None
+    return dst[:n].tobytes()
+
+
+def delta_bp_encode_bf16_ex(
+    k_bf16_u16: np.ndarray,
+    v_bf16_u16: Optional[np.ndarray],
+    n_heads_k: int,
+    seq_len: int,
+    head_dim: int,
+    pred_mask: int = NEXUS_DB_PRED_MASK_P3 | NEXUS_DB_PRED_MASK_P4,
+) -> Optional[bytes]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_delta_bp_encode_bf16_ex", None) if lib is not None else None
+    if fn is None:
+        return None
+    ka = np.ascontiguousarray(k_bf16_u16, dtype=np.uint16)
+    va = np.ascontiguousarray(v_bf16_u16, dtype=np.uint16) if v_bf16_u16 is not None else None
+    raw_len = (ka.nbytes + (va.nbytes if va is not None else 0))
+    cap = max(512, raw_len + 512)
+    dst = np.empty(cap, dtype=np.uint8)
+    out_b = ctypes.c_size_t(0)
+    rc = int(
+        fn(
+            ka.ctypes.data, va.ctypes.data if va is not None else None,
+            int(n_heads_k), int(seq_len), int(head_dim), int(pred_mask),
+            dst.ctypes.data, cap, ctypes.byref(out_b),
+        )
+    )
+    if rc != 0:
+        return None
+    return dst[: int(out_b.value)].tobytes()
+
+
+def delta_bp_decode_bf16_ex(
+    payload: bytes | bytearray | memoryview | np.ndarray,
+    n_heads_k: int,
+    seq_len: int,
+    head_dim: int,
+    *,
+    split_kv: bool = True,
+    verify_crc: bool = True,
+) -> Optional[tuple[np.ndarray, Optional[np.ndarray]]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_delta_bp_decode_bf16_ex", None) if lib is not None else None
+    if fn is None:
+        return None
+    src = _as_readonly_u8(payload)
+    per = int(n_heads_k) * int(seq_len) * int(head_dim)
+    out_k = np.empty((int(n_heads_k), int(seq_len), int(head_dim)), dtype=np.uint16)
+    out_v = np.empty_like(out_k) if split_kv else None
+    total = per * (2 if split_kv else 1)
+    oh, ot, od = ctypes.c_uint32(0), ctypes.c_uint32(0), ctypes.c_uint32(0)
+    rc = int(
+        fn(
+            src.ctypes.data, src.nbytes,
+            out_k.ctypes.data, out_v.ctypes.data if out_v is not None else None,
+            total, 1 if verify_crc else 0,
+            ctypes.byref(oh), ctypes.byref(ot), ctypes.byref(od),
+        )
+    )
+    if rc != 0:
+        return None
+    return (out_k, out_v)
+
+
+def spec_jacobi_record(handle: int, toks: Sequence[int] | np.ndarray, max_win: int = 16) -> int:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_spec_jacobi_record", None) if lib is not None else None
+    if not handle or fn is None:
+        return -1
+    arr = np.ascontiguousarray(toks, dtype=np.int64).ravel()
+    return int(fn(int(handle), arr.ctypes.data, arr.size, int(max_win)))
+
+
+def spec_ngram_record(handle: int, toks: Sequence[int] | np.ndarray) -> int:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_spec_ngram_record", None) if lib is not None else None
+    if not handle or fn is None:
+        return -1
+    arr = np.ascontiguousarray(toks, dtype=np.int64).ravel()
+    return int(fn(int(handle), arr.ctypes.data, arr.size))
+
+
+def spec_build_tree(
+    handle: int,
+    root_tok: int,
+    *,
+    suffix: Optional[Sequence[int] | np.ndarray] = None,
+    is_live_tail: bool = True,
+    max_nodes: int = 32,
+    max_depth: int = 31,
+    cyclic_jump_nodes: int = 0,
+    cyclic_jump_depth: int = 0,
+    head_topk_ids: Optional[Sequence[int] | np.ndarray] = None,
+    head_topk_probs: Optional[Sequence[float] | np.ndarray] = None,
+) -> Optional[NexusSpecTreeBufC]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_spec_build_tree", None) if lib is not None else None
+    if not handle or fn is None:
+        return None
+    suf_arr = np.ascontiguousarray(suffix, dtype=np.int64).ravel() if (suffix is not None and not is_live_tail) else None
+    hk_ids = np.ascontiguousarray(head_topk_ids, dtype=np.int32).ravel() if head_topk_ids is not None else None
+    hk_pr = np.ascontiguousarray(head_topk_probs, dtype=np.float32).ravel() if head_topk_probs is not None else None
+    hk_len = min(int(hk_ids.size), int(hk_pr.size)) if (hk_ids is not None and hk_pr is not None) else 0
+    buf = NexusSpecTreeBufC()
+    rc = int(
+        fn(
+            int(handle), int(root_tok),
+            suf_arr.ctypes.data if suf_arr is not None else None,
+            int(suf_arr.size) if suf_arr is not None else 0,
+            1 if is_live_tail else 0,
+            int(max_nodes), int(max_depth),
+            int(cyclic_jump_nodes), int(cyclic_jump_depth),
+            hk_ids.ctypes.data if hk_len > 0 else None,
+            hk_pr.ctypes.data if hk_len > 0 else None,
+            hk_len,
+            ctypes.byref(buf),
+        )
+    )
+    return buf if rc == 0 else None
+
+
+def spec_verify_tree_exact_f32(
+    tree_buf: NexusSpecTreeBufC,
+    logits_f32: np.ndarray,
+    *,
+    temperature: float = 0.0,
+    rng_seed: int = 0,
+) -> Optional[tuple[list[int], list[int]]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_spec_verify_tree_exact_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    lg = np.ascontiguousarray(logits_f32, dtype=np.float32)
+    if lg.ndim != 2 or int(lg.shape[0]) != int(tree_buf.num_nodes):
+        return None
+    out_em = np.empty(65, dtype=np.int32)
+    out_acc = np.empty(64, dtype=np.int32)
+    em_len = ctypes.c_uint32(0)
+    acc_len = ctypes.c_uint32(0)
+    rc = int(
+        fn(
+            ctypes.byref(tree_buf), lg.ctypes.data, int(lg.shape[1]),
+            ctypes.c_float(temperature), ctypes.c_uint64(rng_seed),
+            out_em.ctypes.data, ctypes.byref(em_len),
+            out_acc.ctypes.data, ctypes.byref(acc_len),
+        )
+    )
+    if rc != 0:
+        return None
+    return (out_em[: int(em_len.value)].tolist(), out_acc[: int(acc_len.value)].tolist())
+
+
 def sam_len(handle: int) -> int:
     lib = load_core_lib()
     if not handle or lib is None or not hasattr(lib, "nexus_sam_len"):
@@ -7018,6 +8008,36 @@ class NexusCloudHandle:
         )
         if not ok:
             raise RuntimeError(f"nexus_cloud_linear_quant_f32 failed tid={tensor_id} qtype={qtype}")
+        return y.reshape(*orig_shape[:-1], int(rows))
+
+    def linear_quant_bf16io(
+        self,
+        tensor_id: int,
+        qtype: int,
+        x_bf16_u16: np.ndarray,
+        rows: int,
+        cols: int,
+    ) -> np.ndarray:
+        """Execute quantized linear projection (Q4_0=2 / Q8_0=8) with BF16 host IO."""
+        if not hasattr(self._lib, "nexus_cloud_linear_quant_bf16io"):
+            raise NotImplementedError("Loaded nexus_cloud library does not export nexus_cloud_linear_quant_bf16io")
+        x = np.ascontiguousarray(x_bf16_u16, dtype=np.uint16)
+        orig_shape = x.shape
+        x2 = x.reshape(-1, int(cols))
+        M = int(x2.shape[0])
+        y = np.empty((M, int(rows)), dtype=np.uint16)
+        ok = self._lib.nexus_cloud_linear_quant_bf16io(
+            self._handle,
+            int(tensor_id),
+            int(qtype),
+            x2.ctypes.data,
+            y.ctypes.data,
+            M,
+            int(rows),
+            int(cols),
+        )
+        if not ok:
+            raise RuntimeError(f"nexus_cloud_linear_quant_bf16io failed tid={tensor_id} qtype={qtype}")
         return y.reshape(*orig_shape[:-1], int(rows))
 
     def gpu_linear_quant_dev(

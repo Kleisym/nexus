@@ -79,6 +79,26 @@ class SuffixAutomatonDrafter:
         return self._native is not None and self._native_fns is not None
 
     @property
+    def native_handle(self) -> Any:
+        return self._native if self.using_native else None
+
+    def jacobi_record(self, toks: list[int], max_win: int = 16) -> int:
+        if not self.using_native or not toks:
+            return -1
+        fn = getattr(_ffi, "spec_jacobi_record", None)
+        if not callable(fn):
+            return -1
+        return int(fn(self._native, toks, max_win=max_win))
+
+    def ngram_record(self, toks: list[int]) -> int:
+        if not self.using_native or not toks:
+            return -1
+        fn = getattr(_ffi, "spec_ngram_record", None)
+        if not callable(fn):
+            return -1
+        return int(fn(self._native, toks))
+
+    @property
     def tokens(self) -> list[int]:
         if self.using_native:
             fns = self._native_fns
@@ -272,7 +292,7 @@ class SuffixAutomatonDrafter:
 
     def propose(
         self,
-        suffix: list[int],
+        suffix: list[int] | None,
         max_len: int = 8,
         min_match: int = 2,
         *,

@@ -175,6 +175,25 @@ _DISK_ATTEND_ARGTYPES = [
     ctypes.POINTER(ctypes.c_uint64),
 ]
 
+_DISK_ATTEND_MASKED_ARGTYPES = [
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_float,
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_uint64),
+    ctypes.POINTER(ctypes.c_uint64),
+    ctypes.POINTER(ctypes.c_uint64),
+]
+
 
 def namespace_id_for_model(model_id: str) -> str:
     """Derive a collision-free 16-hex-char safe filesystem/dedup namespace ID."""
@@ -2021,6 +2040,7 @@ class DiskContextStore:
         causal: bool,
         *,
         all_sealed: bool = False,
+        page_q_mask: Optional[np.ndarray] = None,
     ) -> Optional[np.ndarray]:
         """Dispatch 1-call fused ``disk_kv_attend_f32`` when all surviving pages are on disk."""
         if self.mode != MODE_BF16_EXACT:
@@ -2051,12 +2071,24 @@ class DiskContextStore:
                 if pid in self._l1 or pid in self._l2:
                     return None
 
+        c_fn_masked = (
+            _get_ctypes_fn(
+                lib,
+                "nexus_disk_kv_attend64_masked_f32",
+                ctypes.c_int32,
+                _DISK_ATTEND_MASKED_ARGTYPES,
+            )
+            if lib is not None
+            else None
+        )
         c_fn64 = (
             _get_ctypes_fn(lib, "nexus_disk_kv_attend64_f32", ctypes.c_int32, _DISK_ATTEND_ARGTYPES)
             if lib is not None
             else None
         )
-        use_64 = c_fn64 is not None
+        if page_q_mask is not None and c_fn_masked is None:
+            return None
+        use_64 = (c_fn_masked is not None) or (c_fn64 is not None)
         desc_all = self._sync_desc_cache(use_64=use_64)
         if desc_all is None:
             return None
@@ -2089,6 +2121,58 @@ class DiskContextStore:
         with self.vault.reader_guard():
             slab_h = self.vault.get_native_slab_handle()
             if not slab_h:
+                return None
+
+            # Option A0: direct v39.0 masked GQA C-ABI call (handles both heterogeneous masks & unmasked)
+            if c_fn_masked is not None:
+                mask_arr = (
+                    np.ascontiguousarray(page_q_mask, dtype=np.uint64)
+                    if page_q_mask is not None
+                    else None
+                )
+                out_arr = np.empty((H_q, Q, D), dtype=np.float32)
+                bytes_read = ctypes.c_uint64(0)
+                crc_checks = ctypes.c_uint64(0)
+                crc_fail_page = ctypes.c_uint64(0)
+                rc = int(
+                    c_fn_masked(
+                        slab_h,
+                        desc_view.ctypes.data,
+                        n_p,
+                        mask_arr.ctypes.data if mask_arr is not None else 0,
+                        q_c.ctypes.data,
+                        q_pos_arr.ctypes.data if q_pos_arr is not None else 0,
+                        H_q,
+                        self.num_kv_heads,
+                        Q,
+                        D,
+                        ctypes.c_float(scale),
+                        1 if causal else 0,
+                        out_arr.ctypes.data,
+                        ctypes.byref(bytes_read),
+                        ctypes.byref(crc_checks),
+                        ctypes.byref(crc_fail_page),
+                    )
+                )
+                if rc == 0:
+                    b_read = int(bytes_read.value)
+                    c_chk = int(crc_checks.value)
+                    self.pages_read_from_disk += n_p
+                    self.bytes_read_from_disk += b_read
+                    self.vault.reads_total += n_p
+                    self.vault.bytes_read += b_read
+                    self.vault.crc32_checks += c_chk
+                    return out_arr
+                if rc == -2:
+                    self.vault.crc32_failures += 1
+                    bad_1based = int(crc_fail_page.value)
+                    bad_pid = _fmt_bad_pid(bad_1based)
+                    raise KVCacheCorruptionError(
+                        f"Native disk_kv_attend64_masked_f32 CRC32/header failure on page_id={bad_pid} "
+                        f"(desc_idx={bad_1based})"
+                    )
+                if rc == -4:
+                    return None
                 return None
 
             # Option A: high-level wrapper on nexus.native_ffi (prefer 64-bit start_tok ABI)
@@ -2388,38 +2472,64 @@ class DiskContextStore:
             per_kv_tail[kv_h] = tail_needed_any
             global_union.update(sorted_u)
 
-        # Native fused 1-call disk-KV FlashAttention-2 fast path (all GQA heads share same surviving set)
+        # Native fused 1-call disk-KV FlashAttention-2 fast path (homogeneous OR masked GQA!)
         if (
             not has_tail
             and global_union
             and self.mode == MODE_BF16_EXACT
             and (H_q % self.num_kv_heads == 0)
-            and all(
+        ):
+            sorted_u = sorted(global_union)
+            is_homogeneous = all(
                 len(kset) == len(global_union)
                 for ks in per_kv_keep.values()
                 for kset in ks.values()
             )
-        ):
-            native_out = self._try_native_disk_kv_attend_f32(
-                q_hqd, q_positions, sorted(global_union), scale, causal
-            )
-            if native_out is not None:
-                self.native_attn_hits += 1
-                if orig_ndim == 1:
-                    out = native_out[0, 0]
-                elif orig_ndim == 2:
-                    out = native_out[:, 0, :]
-                else:
-                    out = native_out
-                avg_kept = int(round(call_kept_sum / max(1, call_kept_cnt)))
-                return out, self._build_attn_stats(
-                    total_pages=total_pages,
-                    kept_pages=avg_kept,
-                    pruned_pages=call_pruned,
-                    call_total_cand=call_total_cand,
-                    do_prune=do_prune,
-                    eps=eps,
+            page_q_mask: Optional[np.ndarray] = None
+            can_native = is_homogeneous
+            if not is_homogeneous:
+                lib = _get_core_lib()
+                if lib is not None and hasattr(lib, "nexus_disk_kv_attend64_masked_f32"):
+                    total_q = H_q * Q
+                    q_words = (total_q + 63) // 64
+                    page_to_pos = {pi: idx for idx, pi in enumerate(sorted_u)}
+                    page_q_mask = np.zeros((len(sorted_u), q_words), dtype=np.uint64)
+                    for keep_sets in per_kv_keep.values():
+                        for (hh, qi), kset in keep_sets.items():
+                            if not kset:
+                                continue
+                            q_idx = hh * Q + qi
+                            wi = q_idx >> 6
+                            bit = np.uint64(1 << (q_idx & 63))
+                            for pi in kset:
+                                page_q_mask[page_to_pos[pi], wi] |= bit
+                    can_native = True
+            if can_native:
+                native_out = self._try_native_disk_kv_attend_f32(
+                    q_hqd,
+                    q_positions,
+                    sorted_u,
+                    scale,
+                    causal,
+                    page_q_mask=page_q_mask,
                 )
+                if native_out is not None:
+                    self.native_attn_hits += 1
+                    if orig_ndim == 1:
+                        out = native_out[0, 0]
+                    elif orig_ndim == 2:
+                        out = native_out[:, 0, :]
+                    else:
+                        out = native_out
+                    avg_kept = int(round(call_kept_sum / max(1, call_kept_cnt)))
+                    return out, self._build_attn_stats(
+                        total_pages=total_pages,
+                        kept_pages=avg_kept,
+                        pruned_pages=call_pruned,
+                        call_total_cand=call_total_cand,
+                        do_prune=do_prune,
+                        eps=eps,
+                    )
 
         # Python double-buffered O(1)-RAM FlashAttention-2 streaming:
         # Read/CRC/decode each surviving page ONCE across all KV heads (H_kv x faster!).

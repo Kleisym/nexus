@@ -118,6 +118,35 @@ int32_t ggml_nexus_try_head_topk_q4_0_4x4(
     NexusHeadStats* out_stats_or_null
 );
 
+/* Fused Q4_0_4X4 Gate+Up+SwiGLU FFN projection (1x activation quant, 1x pool dispatch).
+ * Returns 1=executed, 0=fallback (hidden%32 != 0), <0=err.
+ */
+int32_t ggml_nexus_try_q4_0_4x4_gate_up_swiglu_f32(
+    const void* w_gate_4x4,
+    const void* w_up_4x4,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t act_flags,
+    float* out_h_f32
+);
+
+/* Fused Q4_0_4X4 QKV projection (1x activation quant, 1x pool dispatch).
+ * Returns 1=executed, 0=fallback (hidden%32 != 0), <0=err.
+ */
+int32_t ggml_nexus_try_q4_0_4x4_qkv_f32(
+    const void* w_q_4x4, uint32_t n_q,
+    const void* w_k_4x4, uint32_t n_k,
+    const void* w_v_4x4, uint32_t n_v,
+    uint32_t hidden,
+    const float* x_f32,
+    uint32_t M,
+    float* out_q_f32,
+    float* out_k_f32,
+    float* out_v_f32
+);
+
 /* Returns 1 if speculative decoding should be disabled (set n_rs_seq=0), else 0. */
 int32_t ggml_nexus_spec_should_disable(
     const NexusSpecGateConfig* cfg,

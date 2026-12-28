@@ -1207,6 +1207,270 @@ NEXUS_API int32_t nexus_spec_verify_tree_greedy_f32(
 
 #define NEXUS_COMPACT_FLAG_ALLOW_TRUNCATE 8u
 
+/* ============================================================================
+ * v39.0 ECLIPSE C-ABI Extensions
+ * ============================================================================ */
+
+/* (1) Guided lock-free work-stealing shared pool ABI v2 */
+#define NEXUS_POOL_FLAG_DECODE      1u
+#define NEXUS_POOL_FLAG_GUIDED      2u
+#define NEXUS_POOL_FLAG_ALLOW_STEAL 4u
+
+typedef void (*NexusPoolStealTaskFn)(
+    void* ctx,
+    uint32_t begin,
+    uint32_t end,
+    uint32_t tid,
+    uint32_t nt
+);
+
+NEXUS_API uint64_t nexus_pool_get_idle_spin_us_v1(void);
+NEXUS_API uint32_t nexus_pool_decode_threads_v2(void);
+NEXUS_API void nexus_pool_parallel_for_steal_v2(
+    uint32_t total,
+    uint32_t min_par_items,
+    uint32_t grain,
+    uint32_t max_threads,
+    uint32_t flags,
+    NexusPoolStealTaskFn fn,
+    void* ctx
+);
+
+/* (2) Fused Q4_0_4X4 Gate+Up+SwiGLU / QKV & zero-extra-RAM in-place/streaming repack */
+#define NEXUS_FFN_ACT_EXACT_SILU 0u
+#define NEXUS_FFN_ACT_FAST_SILU  1u
+
+typedef int32_t (*NexusStreamReadFn)(void* ctx, uint64_t off, uint64_t len, void* dst);
+
+NEXUS_API int32_t nexus_q4_0_4x4_gate_up_swiglu_f32(
+    const void* w_gate_4x4,
+    const void* w_up_4x4,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t act_flags,
+    float* out_h_f32
+);
+
+NEXUS_API int32_t nexus_q4_0_4x4_qkv_f32(
+    const void* w_q_4x4, uint32_t n_q,
+    const void* w_k_4x4, uint32_t n_k,
+    const void* w_v_4x4, uint32_t n_v,
+    uint32_t hidden,
+    const float* x_f32,
+    uint32_t M,
+    float* out_q_f32,
+    float* out_k_f32,
+    float* out_v_f32
+);
+
+NEXUS_API int32_t nexus_quant_repack_q4_0_to_4x4_inplace(void* buf, uint32_t rows, uint32_t cols);
+NEXUS_API int32_t nexus_quant_unpack_4x4_to_q4_0_inplace(void* buf, uint32_t rows, uint32_t cols);
+NEXUS_API int32_t nexus_quant_stream_q4_0_to_4x4(
+    NexusStreamReadFn read_fn,
+    void* read_ctx,
+    uint32_t rows,
+    uint32_t cols,
+    void* dst_4x4
+);
+
+NEXUS_API int32_t nexus_sparse_ffn_q4_0_4x4_v2(
+    const void* w_gate_4x4,
+    const void* w_up_4x4,
+    const void* w_down_cols_q4_0,
+    const float* up_row_norms_or_null,
+    uint32_t hidden,
+    uint32_t inter,
+    const float* x_f32,
+    uint32_t M,
+    float tau_gate,
+    float tau_out,
+    float* y_f32,
+    uint64_t* out_active_neurons
+);
+
+/* (3) Q4_0_4X4 indexed HEAD v2 (hybrid ORTHO + OUTLIER_GROUPS, 0 extra weight RAM) */
+NEXUS_API NexusQ4HeadIndex* nexus_q4_head_index_build_4x4_v2(
+    const void* w_q4_0_4x4,
+    uint32_t vocab_size,
+    uint32_t cols,
+    uint32_t low_rank_r,
+    uint32_t mode_flags
+);
+
+NEXUS_API int32_t nexus_head_q4_0_4x4_certified_topk_v2(
+    const void* w_q4_0_4x4,
+    uint32_t vocab_size,
+    uint32_t cols,
+    const NexusQ4HeadIndex* idx_or_null,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+);
+
+/* (4) NXAR v8 encode flags, DELTA_BP_EX pred_mask + verify_crc, incremental compact, masked GQA disk attn */
+#define NEXUS_NXAR_ENC_FORCE_V8  1u
+#define NEXUS_NXAR_ENC_FAST_HIST 2u
+
+NEXUS_API int64_t nexus_rans_lohi_encode_bf16_ex(
+    const uint16_t* src_bf16,
+    uint64_t count,
+    uint8_t* out_buf,
+    uint64_t out_cap,
+    uint32_t flags
+);
+
+#define NEXUS_DB_PRED_MASK_P3 (1u << 3)
+#define NEXUS_DB_PRED_MASK_P4 (1u << 4)
+
+NEXUS_API int32_t nexus_delta_bp_encode_bf16_ex(
+    const uint16_t* k_bf16,
+    const uint16_t* v_bf16_or_null,
+    uint32_t n_heads_k,
+    uint32_t seq_len,
+    uint32_t head_dim,
+    uint32_t pred_mask,
+    uint8_t* dst,
+    size_t dst_cap,
+    size_t* out_bytes
+);
+
+NEXUS_API int32_t nexus_delta_bp_decode_bf16_ex(
+    const uint8_t* src,
+    size_t src_bytes,
+    uint16_t* dst_k_bf16,
+    uint16_t* dst_v_bf16_or_null,
+    size_t dst_elems_total,
+    int32_t verify_crc,
+    uint32_t* out_n_heads,
+    uint32_t* out_seq_len,
+    uint32_t* out_head_dim
+);
+
+#define NEXUS_COMPACT_FLAG_COPY_ONLY 16u
+
+typedef struct NexusVaultCopyCursor {
+    uint64_t next_unique_idx;
+    uint64_t tmp_write_offset;
+    uint64_t max_chunk_bytes;
+    uint64_t done;
+} NexusVaultCopyCursor;
+
+NEXUS_API int32_t nexus_vault_compact_copy_step(
+    const char* vault_dir_utf8,
+    const NexusVaultLiveEntry* entries,
+    uint32_t num_entries,
+    uint32_t flags,
+    NexusVaultCopyCursor* io_cursor,
+    uint64_t* out_new_offsets,
+    NexusVaultCompactStats* out_stats
+);
+
+NEXUS_API int32_t nexus_disk_kv_attend64_masked_f32(
+    const NexusDiskSlabHandle* slab,
+    const NexusDiskPageDesc64* pages,
+    uint32_t num_pages,
+    const uint64_t* page_q_mask_or_null,
+    const float* q_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t head_dim,
+    float inv_sqrt_d,
+    int32_t causal,
+    float* out_f32,
+    uint64_t* out_bytes_read_or_null,
+    uint64_t* out_crc_checks_or_null,
+    uint64_t* out_crc_fail_page_or_null
+);
+
+NEXUS_API int32_t nexus_zexp_compact_attend_page_gqa_f32_u64(
+    const uint8_t* payload,
+    uint64_t payload_bytes,
+    const float* q_scaled_log2e_f32,
+    const int64_t* q_positions_or_null,
+    const uint64_t* kvh_g_mask_or_null,
+    uint32_t g_words,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t page_tokens,
+    uint64_t start_tok,
+    uint32_t head_dim,
+    int32_t causal,
+    double* io_m,
+    double* io_l,
+    float* io_o,
+    float* scratch_sw_or_null
+);
+
+/* (5) Native C++20 multi-branch SpecTree builder (SAM + Jacobi + n-gram + top-K, strict KL == 0) */
+#define NEXUS_TREE_SRC_SAM       (1u << 0)
+#define NEXUS_TREE_SRC_HYPER_NG  (1u << 1)
+#define NEXUS_TREE_SRC_JACOBI    (1u << 2)
+#define NEXUS_TREE_SRC_HEAD_TOPK (1u << 3)
+
+typedef struct NexusSpecTreeBuf {
+    int32_t  token_ids[64];
+    int32_t  parents[64];
+    uint8_t  depths[64];
+    uint8_t  is_sam[64];
+    uint8_t  src_mask[64];
+    uint8_t  pad[64];
+    uint64_t anc_masks[64];
+    float    node_probs[64];
+    uint32_t num_nodes;
+    uint32_t sam_period;
+    uint32_t sam_match_len;
+    uint32_t reserved;
+} NexusSpecTreeBuf;
+
+NEXUS_API int32_t nexus_spec_jacobi_record(
+    NexusSamHandle* h,
+    const int64_t* toks,
+    uint32_t count,
+    uint32_t max_win
+);
+
+NEXUS_API int32_t nexus_spec_ngram_record(
+    NexusSamHandle* h,
+    const int64_t* toks,
+    uint32_t count
+);
+
+NEXUS_API int32_t nexus_spec_build_tree(
+    const NexusSamHandle* h,
+    int64_t root_tok,
+    const int64_t* suffix_or_null,
+    uint32_t suffix_len,
+    int32_t is_live_tail,
+    uint32_t max_nodes,
+    uint32_t max_depth,
+    uint32_t cyclic_jump_nodes,
+    uint32_t cyclic_jump_depth,
+    const int32_t* head_topk_ids_or_null,
+    const float* head_topk_probs_or_null,
+    uint32_t head_topk_len,
+    NexusSpecTreeBuf* out_tree
+);
+
+NEXUS_API int32_t nexus_spec_verify_tree_exact_f32(
+    const NexusSpecTreeBuf* tree,
+    const float* logits_f32,
+    uint32_t vocab,
+    float temperature,
+    uint64_t rng_seed,
+    int32_t* out_emitted,
+    uint32_t* out_emitted_len,
+    int32_t* out_accepted_nodes,
+    uint32_t* out_accepted_len
+);
+
 #ifdef __cplusplus
 }
 #endif

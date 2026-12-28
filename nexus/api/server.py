@@ -114,6 +114,10 @@ class ModelSpec:
     ram_pages: int = 0
     weight_group: str | None = None
     shared_key: str | None = None
+    continuous_batching: bool = False
+    max_batch_tokens: int = 512
+    kv_total_blocks: int = 0
+    kv_block_size: int = 64
 
     def __post_init__(self) -> None:
         self.id = str(self.id).strip()
@@ -123,10 +127,520 @@ class ModelSpec:
         self.max_concurrency = max(1, int(self.max_concurrency))
         self.est_ram_bytes = max(0, int(self.est_ram_bytes))
         self.est_vram_bytes = max(0, int(self.est_vram_bytes))
+        self.continuous_batching = bool(self.continuous_batching)
+        self.max_batch_tokens = max(1, int(self.max_batch_tokens))
+        self.kv_total_blocks = max(0, int(self.kv_total_blocks))
+        self.kv_block_size = max(1, int(self.kv_block_size))
         if self.weight_group is not None:
             self.weight_group = str(self.weight_group).strip() or None
         if self.shared_key is not None:
             self.shared_key = str(self.shared_key).strip() or None
+
+
+# ---------------------------------------------------------------------------
+# Paged KV Block Pool & Continuous-Batching Scheduler (opt-in per ModelSpec)
+# ---------------------------------------------------------------------------
+class PagedKvBlockPool:
+    """Reference-counted CoW paged KV block allocator with exact block-hash prefix caching."""
+
+    def __init__(self, total_blocks: int, block_size: int = 64) -> None:
+        self.total_blocks = max(1, int(total_blocks))
+        self.block_size = max(1, int(block_size))
+        self._lock = threading.Lock()
+        self.block_refs: dict[int, int] = {i: 0 for i in range(self.total_blocks)}
+        self._free: deque[int] = deque(range(self.total_blocks))
+        self.prefix_index: dict[tuple[int, tuple[int, ...]], int] = {}
+        self._block_to_prefix: dict[int, tuple[int, tuple[int, ...]]] = {}
+        self._prefix_lru: deque[int] = deque()
+        self.prefix_hits: int = 0
+        self.prefix_lookups: int = 0
+
+    def _evict_prefix_entry_locked(self, bid: int) -> None:
+        pk = self._block_to_prefix.pop(bid, None)
+        if pk is not None and self.prefix_index.get(pk) == bid:
+            self.prefix_index.pop(pk, None)
+
+    def alloc_block(self, prefix_key: tuple[int, tuple[int, ...]] | None = None) -> int | None:
+        with self._lock:
+            if prefix_key is not None:
+                self.prefix_lookups += 1
+                hit = self.prefix_index.get(prefix_key)
+                if hit is not None:
+                    self.prefix_hits += 1
+                    if self.block_refs[hit] == 0:
+                        try:
+                            self._free.remove(hit)
+                        except ValueError:
+                            pass
+                    self.block_refs[hit] += 1
+                    return hit
+            if not self._free:
+                return None
+            bid = self._free.popleft()
+            self._evict_prefix_entry_locked(bid)
+            self.block_refs[bid] = 1
+            if prefix_key is not None:
+                self.prefix_index[prefix_key] = bid
+                self._block_to_prefix[bid] = prefix_key
+            return bid
+
+    def register_prefix(self, block_id: int, prefix_key: tuple[int, tuple[int, ...]]) -> None:
+        with self._lock:
+            if block_id < 0 or block_id >= self.total_blocks:
+                return
+            self._evict_prefix_entry_locked(block_id)
+            self.prefix_index[prefix_key] = block_id
+            self._block_to_prefix[block_id] = prefix_key
+
+    def retain_prefix(self, token_ids: Sequence[int]) -> tuple[list[int], int]:
+        """Match and retain the longest full-block prefix chain in `prefix_index`."""
+        bs = self.block_size
+        n_full = len(token_ids) // bs
+        matched: list[int] = []
+        if n_full <= 0:
+            return matched, 0
+        parent_id = -1
+        with self._lock:
+            for bi in range(n_full):
+                chunk = tuple(int(t) for t in token_ids[bi * bs : (bi + 1) * bs])
+                pk = (parent_id, chunk)
+                self.prefix_lookups += 1
+                bid = self.prefix_index.get(pk)
+                if bid is None:
+                    break
+                self.prefix_hits += 1
+                if self.block_refs[bid] == 0:
+                    try:
+                        self._free.remove(bid)
+                    except ValueError:
+                        pass
+                self.block_refs[bid] += 1
+                matched.append(bid)
+                parent_id = bid
+        return matched, len(matched) * bs
+
+    def fork_block(self, block_id: int) -> int:
+        with self._lock:
+            if block_id < 0 or block_id >= self.total_blocks:
+                raise IndexError(f"Invalid block_id {block_id}")
+            self.block_refs[block_id] += 1
+            return block_id
+
+    def copy_on_write(self, block_id: int) -> int | None:
+        with self._lock:
+            if self.block_refs.get(block_id, 0) <= 1:
+                return block_id
+            if not self._free:
+                return None
+            new_id = self._free.popleft()
+            self._evict_prefix_entry_locked(new_id)
+            self.block_refs[block_id] -= 1
+            self.block_refs[new_id] = 1
+            return new_id
+
+    def free_block(self, block_id: int) -> None:
+        with self._lock:
+            refs = self.block_refs.get(block_id, 0)
+            if refs <= 0:
+                return
+            refs -= 1
+            self.block_refs[block_id] = refs
+            if refs == 0:
+                self._free.append(block_id)
+
+    def free_seq_blocks(self, block_ids: Sequence[int]) -> None:
+        for bid in block_ids:
+            self.free_block(bid)
+
+    def num_used(self) -> int:
+        with self._lock:
+            return self.total_blocks - len(self._free)
+
+    def num_free(self) -> int:
+        with self._lock:
+            return len(self._free)
+
+    def pressure(self) -> float:
+        with self._lock:
+            used = self.total_blocks - len(self._free)
+            return float(used) / float(max(1, self.total_blocks))
+
+    def prefix_hit_ratio(self) -> float:
+        with self._lock:
+            if self.prefix_lookups <= 0:
+                return 0.0
+            return float(self.prefix_hits) / float(self.prefix_lookups)
+
+
+@dataclass
+class SeqState:
+    """Per-request sequence state tracked by `PagedContinuousBatchScheduler`."""
+
+    seq_id: str
+    messages: list[dict[str, Any]]
+    options: dict[str, Any]
+    prompt_ids: list[int] = field(default_factory=list)
+    generated_ids: list[int] = field(default_factory=list)
+    block_table: list[int] = field(default_factory=list)
+    prefilled_tokens: int = 0
+    max_new_tokens: int = 256
+    status: str = "waiting"  # waiting | running | preempted | finished | cancelled
+    event_queue: asyncio.Queue[Any] | None = None
+    loop: asyncio.AbstractEventLoop | None = None
+    slots_sem: threading.Semaphore = field(default_factory=lambda: threading.Semaphore(32))
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    stream_iter: Any = None
+    created_ns: int = field(default_factory=time.monotonic_ns)
+
+
+class PagedContinuousBatchScheduler:
+    """Dedicated single-thread paged continuous-batching scheduler with chunked prefill & preemption."""
+
+    def __init__(
+        self,
+        handle: Any,
+        *,
+        max_batch_tokens: int = 512,
+        kv_total_blocks: int = 0,
+        kv_block_size: int = 64,
+        watermark_preempt: float = 0.90,
+        max_running_seqs: int = 64,
+    ) -> None:
+        self.handle = handle
+        self.max_batch_tokens = max(1, int(max_batch_tokens))
+        self.kv_block_size = max(1, int(kv_block_size))
+        eff_blocks = int(kv_total_blocks) if int(kv_total_blocks) > 0 else max(16, (self.max_batch_tokens * 4) // self.kv_block_size)
+        self.kv_pool = PagedKvBlockPool(eff_blocks, block_size=self.kv_block_size)
+        self.watermark_preempt = max(0.1, min(1.0, float(watermark_preempt)))
+        self.max_running_seqs = max(1, int(max_running_seqs))
+        self._mu = threading.Lock()
+        self._cv = threading.Condition(self._mu)
+        self._waiting: deque[SeqState] = deque()
+        self._running: list[SeqState] = []
+        self._stopping = False
+        self._preemptions_total: int = 0
+        self._sentinel = object()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            daemon=True,
+            name="nexus-paged-sched",
+        )
+        self._thread.start()
+
+    @staticmethod
+    def _prompt_pseudo_ids(messages: list[dict[str, Any]]) -> list[int]:
+        text = _format_messages_prompt(messages)
+        if not text:
+            return [0]
+        return [int(zlib.crc32(tok.encode("utf-8", errors="replace")) & 0x7FFFFFFF) for tok in text.split()] or [0]
+
+    def _emit_bounded(self, seq: SeqState, val: Any, *, is_control: bool = False) -> bool:
+        loop = seq.loop
+        q = seq.event_queue
+        if loop is None or q is None:
+            return False
+        if not is_control:
+            while not seq.cancel_event.is_set():
+                if seq.slots_sem.acquire(timeout=0.05):
+                    break
+            else:
+                return False
+        try:
+            loop.call_soon_threadsafe(q.put_nowait, val)
+            return True
+        except RuntimeError:
+            return False
+
+    def _finish_seq(self, seq: SeqState, *, exc: BaseException | None = None) -> None:
+        if seq.stream_iter is not None:
+            close_fn = getattr(seq.stream_iter, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            seq.stream_iter = None
+        if seq.block_table:
+            self.kv_pool.free_seq_blocks(seq.block_table)
+            seq.block_table.clear()
+        seq.status = "cancelled" if seq.cancel_event.is_set() else "finished"
+        if exc is not None and not seq.cancel_event.is_set():
+            self._emit_bounded(seq, exc, is_control=True)
+        self._emit_bounded(seq, self._sentinel, is_control=True)
+
+    def _ensure_blocks_for(self, seq: SeqState, target_tokens: int) -> bool:
+        bs = self.kv_block_size
+        need_blocks = (target_tokens + bs - 1) // bs
+        while len(seq.block_table) < need_blocks:
+            bi = len(seq.block_table)
+            pk: tuple[int, tuple[int, ...]] | None = None
+            if (bi + 1) * bs <= len(seq.prompt_ids):
+                parent_id = seq.block_table[-1] if seq.block_table else -1
+                chunk = tuple(seq.prompt_ids[bi * bs : (bi + 1) * bs])
+                pk = (parent_id, chunk)
+            bid = self.kv_pool.alloc_block(pk)
+            if bid is None:
+                return False
+            seq.block_table.append(bid)
+        return True
+
+    def _preempt_one_locked(self, exclude: SeqState | None = None) -> SeqState | None:
+        cands = [s for s in self._running if s is not exclude]
+        if not cands:
+            return None
+        victim = max(cands, key=lambda s: s.created_ns)
+        self._running.remove(victim)
+        if victim.block_table:
+            self.kv_pool.free_seq_blocks(victim.block_table)
+            victim.block_table.clear()
+        victim.prefilled_tokens = 0
+        victim.status = "preempted"
+        self._waiting.appendleft(victim)
+        self._preemptions_total += 1
+        return victim
+
+    def _open_seq_stream(self, seq: SeqState) -> Any:
+        be = self.handle
+        if be is not None and hasattr(be, "generate_stream"):
+            fn = be.generate_stream
+            if _stream_fn_wants_prompt(fn):
+                s_arg: Any = _format_messages_prompt(seq.messages)
+                s_opts = dict(seq.options)
+                try:
+                    sig_p = inspect.signature(fn).parameters
+                except (TypeError, ValueError):
+                    sig_p = {}
+                if "max_new_tokens" in sig_p and "max_tokens" not in sig_p and "max_tokens" in s_opts:
+                    s_opts["max_new_tokens"] = s_opts.pop("max_tokens")
+                if isinstance(s_opts.get("stop"), str):
+                    s_opts["stop"] = [s_opts["stop"]]
+                s_opts = {k: v for k, v in s_opts.items() if v is not None}
+            else:
+                s_arg = seq.messages
+                s_opts = seq.options
+            kw = _filter_kwargs(fn, s_opts)
+            obj = fn(s_arg, **kw)
+            return iter(obj)
+        # Fallback for non-streaming backends
+        if be is not None and hasattr(be, "generate_chat"):
+            res = be.generate_chat(seq.messages, **_filter_kwargs(be.generate_chat, seq.options))
+        elif be is not None and hasattr(be, "generate"):
+            res = be.generate(_format_messages_prompt(seq.messages), **_filter_kwargs(be.generate, seq.options))
+        elif callable(be):
+            res = be(seq.messages, **_filter_kwargs(be, seq.options))
+        else:
+            res = {"text": ""}
+        ext = _extract_result(res)
+        events: list[dict[str, Any]] = []
+        txt = ext["text"]
+        if txt:
+            for i in range(0, len(txt), 16):
+                events.append({"token": txt[i : i + 16]})
+        if ext["tool_calls"]:
+            events.append({"tool_calls": ext["tool_calls"]})
+        return iter(events)
+
+    def _run_loop(self) -> None:
+        has_step_batch = callable(getattr(self.handle, "step_batch", None))
+        while True:
+            batch: list[SeqState] = []
+            with self._cv:
+                while not self._stopping and not self._running and not self._waiting:
+                    self._cv.wait(timeout=0.1)
+                if self._stopping and not self._running and not self._waiting:
+                    return
+
+                # Drop cancelled waiting requests promptly
+                kept_wait: deque[SeqState] = deque()
+                while self._waiting:
+                    cand = self._waiting.popleft()
+                    if cand.cancel_event.is_set():
+                        self._finish_seq(cand)
+                    else:
+                        kept_wait.append(cand)
+                self._waiting = kept_wait
+
+                # Admit waiting requests while under KV watermark and concurrency limit
+                while self._waiting and len(self._running) < self.max_running_seqs:
+                    if self.kv_pool.pressure() >= self.watermark_preempt and self._running:
+                        break
+                    nxt = self._waiting[0]
+                    if not nxt.block_table:
+                        matched, n_tok = self.kv_pool.retain_prefix(nxt.prompt_ids)
+                        if matched:
+                            nxt.block_table.extend(matched)
+                            nxt.prefilled_tokens = max(nxt.prefilled_tokens, n_tok)
+                    init_target = max(1, min(len(nxt.prompt_ids), nxt.prefilled_tokens + 1))
+                    if not self._ensure_blocks_for(nxt, init_target):
+                        break
+                    self._waiting.popleft()
+                    nxt.status = "running"
+                    self._running.append(nxt)
+
+                # Chunked prefill + decode budget allocation
+                budget = self.max_batch_tokens
+                still_running: list[SeqState] = []
+                for seq in self._running:
+                    if seq.cancel_event.is_set():
+                        self._finish_seq(seq)
+                        continue
+                    if budget <= 0:
+                        still_running.append(seq)
+                        continue
+                    if seq.prefilled_tokens < len(seq.prompt_ids):
+                        rem_p = len(seq.prompt_ids) - seq.prefilled_tokens
+                        take = min(rem_p, budget)
+                        new_pos = seq.prefilled_tokens + take
+                        if not self._ensure_blocks_for(seq, new_pos):
+                            if self.kv_pool.pressure() >= self.watermark_preempt:
+                                victim = self._preempt_one_locked(exclude=seq)
+                                if victim is not None:
+                                    if victim in still_running:
+                                        still_running.remove(victim)
+                                    if victim in batch:
+                                        batch.remove(victim)
+                            still_running.append(seq)
+                            continue
+                        seq.prefilled_tokens = new_pos
+                        budget -= take
+                    else:
+                        if not self._ensure_blocks_for(seq, len(seq.prompt_ids) + len(seq.generated_ids) + 1):
+                            if self.kv_pool.pressure() >= self.watermark_preempt:
+                                victim = self._preempt_one_locked(exclude=seq)
+                                if victim is not None:
+                                    if victim in still_running:
+                                        still_running.remove(victim)
+                                    if victim in batch:
+                                        batch.remove(victim)
+                            still_running.append(seq)
+                            continue
+                        budget -= 1
+                    still_running.append(seq)
+                    batch.append(seq)
+                self._running = still_running
+
+            if not batch:
+                continue
+
+            if has_step_batch:
+                try:
+                    outs = self.handle.step_batch(batch)
+                except Exception as exc:
+                    with self._cv:
+                        for s in batch:
+                            if s in self._running:
+                                self._running.remove(s)
+                            self._finish_seq(s, exc=exc)
+                    continue
+                done_seqs: list[SeqState] = []
+                for s, ev in zip(batch, outs or ()):
+                    if s.cancel_event.is_set():
+                        done_seqs.append(s)
+                        continue
+                    if ev is None:
+                        done_seqs.append(s)
+                        continue
+                    ev_d = _coerce_stream_event(ev)
+                    if ev_d.get("token_id") is not None:
+                        s.generated_ids.append(int(ev_d["token_id"]))
+                    self._emit_bounded(s, ev_d)
+                    if ev_d.get("finish_reason") or len(s.generated_ids) >= s.max_new_tokens:
+                        done_seqs.append(s)
+                if done_seqs:
+                    with self._cv:
+                        for s in done_seqs:
+                            if s in self._running:
+                                self._running.remove(s)
+                            self._finish_seq(s)
+                continue
+
+            # Clean streaming fallback: pull one event per scheduled sequence per tick.
+            done_seqs = []
+            for s in batch:
+                if s.cancel_event.is_set():
+                    done_seqs.append(s)
+                    continue
+                try:
+                    if s.stream_iter is None:
+                        s.stream_iter = self._open_seq_stream(s)
+                    item = next(s.stream_iter)
+                except StopIteration:
+                    done_seqs.append(s)
+                    continue
+                except Exception as exc:
+                    with self._cv:
+                        if s in self._running:
+                            self._running.remove(s)
+                    self._finish_seq(s, exc=exc)
+                    continue
+                ev_d = _coerce_stream_event(item)
+                if ev_d.get("token_id") is not None:
+                    s.generated_ids.append(int(ev_d["token_id"]))
+                if not self._emit_bounded(s, ev_d):
+                    done_seqs.append(s)
+            if done_seqs:
+                with self._cv:
+                    for s in done_seqs:
+                        if s in self._running:
+                            self._running.remove(s)
+                        self._finish_seq(s)
+
+    async def stream(self, messages: list[dict[str, Any]], *, options: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[Any] = asyncio.Queue()
+        seq = SeqState(
+            seq_id=f"seq-{uuid.uuid4().hex[:10]}",
+            messages=messages,
+            options=dict(options),
+            prompt_ids=self._prompt_pseudo_ids(messages),
+            max_new_tokens=max(1, int(options.get("max_tokens", options.get("max_new_tokens", 256)))),
+            event_queue=q,
+            loop=loop,
+        )
+        with self._cv:
+            if self._stopping:
+                raise RuntimeError("PagedContinuousBatchScheduler is stopping")
+            self._waiting.append(seq)
+            self._cv.notify()
+        try:
+            while True:
+                item = await q.get()
+                if item is self._sentinel:
+                    break
+                seq.slots_sem.release()
+                if isinstance(item, BaseException):
+                    raise item
+                yield _coerce_stream_event(item)
+        finally:
+            seq.cancel_event.set()
+            seq.slots_sem.release()
+            with self._cv:
+                self._cv.notify()
+
+    def stats(self) -> dict[str, Any]:
+        with self._cv:
+            running = len(self._running)
+            waiting = len(self._waiting)
+            preempt = self._preemptions_total
+        return {
+            "running_seqs": running,
+            "waiting_seqs": waiting,
+            "kv_util": round(self.kv_pool.pressure(), 6),
+            "prefix_hit_ratio": round(self.kv_pool.prefix_hit_ratio(), 6),
+            "preemptions_total": preempt,
+            "kv_used_blocks": self.kv_pool.num_used(),
+            "kv_total_blocks": self.kv_pool.total_blocks,
+        }
+
+    def close(self) -> None:
+        with self._cv:
+            self._stopping = True
+            for s in list(self._waiting) + list(self._running):
+                s.cancel_event.set()
+                s.slots_sem.release()
+            self._cv.notify_all()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
 
 
 @dataclass
@@ -156,7 +670,9 @@ class ModelSlot:
     kv_disk_stats: dict[str, Any] | None = None
     backend_degen_events_total: int = 0
     evictions_total: int = 0
+    access_count: int = 0
     load_seconds: float = 0.0
+    scheduler: PagedContinuousBatchScheduler | None = field(default=None, repr=False)
     _loop_id: int = 0
     _load_lock: asyncio.Lock | None = field(default=None, repr=False)
     _exec_sem: asyncio.Semaphore | None = field(default=None, repr=False)
@@ -461,6 +977,14 @@ class NexusModelPool:
             )
         ):
             slot.handle = spec.source
+            if slot.spec.continuous_batching and slot.spec.modality in ("llm", "text"):
+                slot.scheduler = PagedContinuousBatchScheduler(
+                    slot.handle,
+                    max_batch_tokens=slot.spec.max_batch_tokens,
+                    kv_total_blocks=slot.spec.kv_total_blocks,
+                    kv_block_size=slot.spec.kv_block_size,
+                    max_running_seqs=max(slot.spec.max_concurrency, 16),
+                )
             slot.state = "loaded"
             slot.loaded_at = time.time()
             slot.last_used_ns = time.monotonic_ns()
@@ -577,9 +1101,26 @@ class NexusModelPool:
         ]
         if not cands:
             return None
+        pol = self.eviction_policy
+        if pol == "lfu":
+            return min(cands, key=lambda s: (s.access_count, s.last_used_ns))
+        if pol == "cost_aware":
+            return min(
+                cands,
+                key=lambda s: (
+                    (max(0.001, s.load_seconds) * float(1 + s.access_count))
+                    / float(max(1, s.spec.est_ram_bytes + s.spec.est_vram_bytes)),
+                    s.last_used_ns,
+                ),
+            )
         return min(cands, key=lambda s: s.last_used_ns)
 
-    async def _close_handle(self, handle: Any) -> None:
+    async def _close_handle(self, handle: Any, scheduler: PagedContinuousBatchScheduler | None = None) -> None:
+        if scheduler is not None:
+            try:
+                await asyncio.to_thread(scheduler.close)
+            except Exception:
+                pass
         if handle is None:
             return
         close_fn = getattr(handle, "close", None)
@@ -605,6 +1146,7 @@ class NexusModelPool:
             while True:
                 victim: ModelSlot | None = None
                 v_handle: Any = None
+                v_sched: PagedContinuousBatchScheduler | None = None
                 async with cond:
                     if self._fits_budget_for(slot):
                         slot.state = "loading"
@@ -613,7 +1155,9 @@ class NexusModelPool:
                     if victim is not None:
                         victim.state = "evicting"
                         v_handle = victim.handle
+                        v_sched = victim.scheduler
                         victim.handle = None
+                        victim.scheduler = None
                         victim.evictions_total += 1
                     else:
                         remaining = deadline - time.monotonic()
@@ -628,7 +1172,7 @@ class NexusModelPool:
                                 f"Model pool capacity exhausted waiting to load {slot.spec.id!r}"
                             ) from exc
                         continue
-                await self._close_handle(v_handle)
+                await self._close_handle(v_handle, v_sched)
                 async with cond:
                     victim.state = "unloaded"
                     cond.notify_all()
@@ -646,6 +1190,14 @@ class NexusModelPool:
             tel = _extract_handle_telemetry(handle)
             async with cond:
                 slot.handle = handle
+                if slot.spec.continuous_batching and slot.spec.modality in ("llm", "text"):
+                    slot.scheduler = PagedContinuousBatchScheduler(
+                        handle,
+                        max_batch_tokens=slot.spec.max_batch_tokens,
+                        kv_total_blocks=slot.spec.kv_total_blocks,
+                        kv_block_size=slot.spec.kv_block_size,
+                        max_running_seqs=max(slot.spec.max_concurrency, 16),
+                    )
                 slot.state = "loaded"
                 slot.loaded_at = time.time()
                 slot.last_used_ns = time.monotonic_ns()
@@ -693,9 +1245,11 @@ class NexusModelPool:
                 return False
             slot.state = "evicting"
             handle_to_close = slot.handle
+            sched_to_close = slot.scheduler
             slot.handle = None
+            slot.scheduler = None
             slot.evictions_total += 1
-        await self._close_handle(handle_to_close)
+        await self._close_handle(handle_to_close, sched_to_close)
         async with cond:
             slot.state = "unloaded"
             cond.notify_all()
@@ -709,6 +1263,7 @@ class NexusModelPool:
         # Protect in-flight request/SSE stream BEFORE awaiting load or eviction.
         async with cond:
             slot.active_refs += 1
+            slot.access_count += 1
             slot.last_used_ns = time.monotonic_ns()
         sem_acquired = False
         try:
@@ -732,17 +1287,18 @@ class NexusModelPool:
         if pf_tasks:
             await asyncio.gather(*pf_tasks, return_exceptions=True)
         _, cond = self._ensure_cond()
-        handles: list[Any] = []
+        handles: list[tuple[Any, PagedContinuousBatchScheduler | None]] = []
         async with cond:
             for slot in self._slots.values():
-                if slot.handle is not None:
-                    handles.append(slot.handle)
+                if slot.handle is not None or slot.scheduler is not None:
+                    handles.append((slot.handle, slot.scheduler))
                     slot.handle = None
+                    slot.scheduler = None
                 slot.state = "unloaded"
                 slot.active_refs = 0
             cond.notify_all()
-        for h in handles:
-            await self._close_handle(h)
+        for h, sch in handles:
+            await self._close_handle(h, sch)
 
     def slot_info(self, slot: ModelSlot) -> dict[str, Any]:
         tel = _extract_handle_telemetry(slot.handle) if slot.state == "loaded" else {
@@ -1178,24 +1734,23 @@ async def _stream_backend_tokens(
             return
         if inspect.isgenerator(stream_obj) or hasattr(stream_obj, "__iter__"):
             loop = asyncio.get_running_loop()
-            queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=32)
+            queue: asyncio.Queue[Any] = asyncio.Queue()
+            slots_sem = threading.Semaphore(32)
             cancel_event = threading.Event()
             sentinel = object()
 
-            def _put_with_backpressure(val: Any) -> bool:
-                while not cancel_event.is_set():
-                    fut = asyncio.run_coroutine_threadsafe(queue.put(val), loop)
+            def _put_with_backpressure(val: Any, *, is_control: bool = False) -> bool:
+                if not is_control:
                     while not cancel_event.is_set():
-                        try:
-                            fut.result(timeout=0.05)
-                            return True
-                        except TimeoutError:
-                            continue
-                        except Exception:
-                            return False
-                    fut.cancel()
+                        if slots_sem.acquire(timeout=0.05):
+                            break
+                    else:
+                        return False
+                try:
+                    loop.call_soon_threadsafe(queue.put_nowait, val)
+                    return True
+                except RuntimeError:
                     return False
-                return False
 
             def _pump() -> None:
                 try:
@@ -1206,17 +1761,14 @@ async def _stream_backend_tokens(
                             break
                 except Exception as exc:
                     if not cancel_event.is_set():
-                        _put_with_backpressure(exc)
+                        _put_with_backpressure(exc, is_control=True)
                 finally:
                     if hasattr(stream_obj, "close") and callable(stream_obj.close):
                         try:
                             stream_obj.close()
                         except Exception:
                             pass
-                    try:
-                        loop.call_soon_threadsafe(queue.put_nowait, sentinel)
-                    except (asyncio.QueueFull, RuntimeError):
-                        pass
+                    _put_with_backpressure(sentinel, is_control=True)
 
             threading.Thread(target=_pump, daemon=True, name="nexus-stream-pump").start()
             try:
@@ -1224,11 +1776,13 @@ async def _stream_backend_tokens(
                     item = await queue.get()
                     if item is sentinel:
                         break
+                    slots_sem.release()
                     if isinstance(item, Exception):
                         raise item
                     yield _coerce_stream_event(item)
             finally:
                 cancel_event.set()
+                slots_sem.release()
                 if hasattr(stream_obj, "close") and callable(stream_obj.close):
                     try:
                         stream_obj.close()
@@ -1500,7 +2054,47 @@ def create_app(
             f"nexus_nan_inf_logits_total {rt['nan_inf_logits_total']}",
         ]
         active_pool: NexusModelPool | None = app.state.pool
+        sched_running = 0
+        sched_waiting = 0
+        sched_kv_util = 0.0
+        sched_prefix_hit = 0.0
+        sched_preemptions = 0
         if active_pool is not None:
+            sched_stats_list: list[tuple[str, dict[str, Any]]] = []
+            for sl in active_pool.slots():
+                if sl.scheduler is not None:
+                    ss = sl.scheduler.stats()
+                    sched_stats_list.append((_prom_escape(sl.spec.id), ss))
+                    sched_running += int(ss["running_seqs"])
+                    sched_waiting += int(ss["waiting_seqs"])
+                    sched_kv_util = max(sched_kv_util, float(ss["kv_util"]))
+                    sched_prefix_hit = max(sched_prefix_hit, float(ss["prefix_hit_ratio"]))
+                    sched_preemptions += int(ss["preemptions_total"])
+            lines.extend([
+                "# HELP nexus_sched_running_seqs Running sequences in paged continuous-batching schedulers.",
+                "# TYPE nexus_sched_running_seqs gauge",
+                f"nexus_sched_running_seqs {sched_running}",
+                "# HELP nexus_sched_waiting_seqs Waiting sequences in paged continuous-batching schedulers.",
+                "# TYPE nexus_sched_waiting_seqs gauge",
+                f"nexus_sched_waiting_seqs {sched_waiting}",
+                "# HELP nexus_sched_kv_util Paged KV block pool utilization ratio.",
+                "# TYPE nexus_sched_kv_util gauge",
+                f"nexus_sched_kv_util {sched_kv_util:.6f}",
+                "# HELP nexus_sched_prefix_hit_ratio Paged KV prefix cache hit ratio.",
+                "# TYPE nexus_sched_prefix_hit_ratio gauge",
+                f"nexus_sched_prefix_hit_ratio {sched_prefix_hit:.6f}",
+                "# HELP nexus_sched_preemptions_total Total scheduler preemptions triggered at watermark.",
+                "# TYPE nexus_sched_preemptions_total counter",
+                f"nexus_sched_preemptions_total {sched_preemptions}",
+            ])
+            for ml_s, ss in sched_stats_list:
+                lines.extend([
+                    f'nexus_sched_running_seqs{{model="{ml_s}"}} {ss["running_seqs"]}',
+                    f'nexus_sched_waiting_seqs{{model="{ml_s}"}} {ss["waiting_seqs"]}',
+                    f'nexus_sched_kv_util{{model="{ml_s}"}} {float(ss["kv_util"]):.6f}',
+                    f'nexus_sched_prefix_hit_ratio{{model="{ml_s}"}} {float(ss["prefix_hit_ratio"]):.6f}',
+                    f'nexus_sched_preemptions_total{{model="{ml_s}"}} {ss["preemptions_total"]}',
+                ])
             lines.extend([
                 "# HELP nexus_pool_ram_used_bytes Estimated RAM used by loaded pooled models.",
                 "# TYPE nexus_pool_ram_used_bytes gauge",
@@ -1839,7 +2433,13 @@ def create_app(
                     }
                     yield f"data: {json.dumps(first_chunk)}\n\n"
 
-                    async for ev in _stream_backend_tokens(eff_be, msgs, options=options):
+                    eff_sched = lease.slot.scheduler if lease is not None else None
+                    token_iter = (
+                        eff_sched.stream(msgs, options=options)
+                        if eff_sched is not None
+                        else _stream_backend_tokens(eff_be, msgs, options=options)
+                    )
+                    async for ev in token_iter:
                         now = time.perf_counter()
                         if t_prev is None:
                             dt = max(0.0, now - t_start)
@@ -2107,7 +2707,12 @@ def create_app(
                 yield f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
 
                 eff_be = lease.handle if lease is not None else app.state.backend
-                stream_iter = _stream_backend_tokens(eff_be, msgs, options=options).__aiter__()
+                eff_sched = lease.slot.scheduler if lease is not None else None
+                stream_iter = (
+                    eff_sched.stream(msgs, options=options)
+                    if eff_sched is not None
+                    else _stream_backend_tokens(eff_be, msgs, options=options)
+                ).__aiter__()
                 emitted_text = ""
                 tool_calls_acc: list[dict[str, Any]] = []
                 text_block_open = False
@@ -2638,6 +3243,9 @@ __all__ = [
     "ModelSpec",
     "NexusModelPool",
     "OnnxSessionWrapper",
+    "PagedContinuousBatchScheduler",
+    "PagedKvBlockPool",
     "PoolExhaustedError",
+    "SeqState",
     "create_app",
 ]

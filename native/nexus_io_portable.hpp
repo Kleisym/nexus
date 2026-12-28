@@ -598,8 +598,10 @@ struct DetectedCpuTopology {
     CpuTopologyInfo info;
     uint32_t phys_cores = 1u;
     std::vector<int32_t> big_cpu_ids;
+    std::vector<int32_t> little_cpu_ids;
     std::vector<int32_t> phys_cpu_ids;
     std::vector<WinCpuGroupSlot> big_win_slots;
+    std::vector<WinCpuGroupSlot> little_win_slots;
     std::vector<WinCpuGroupSlot> phys_win_slots;
     std::vector<WinCpuGroupSlot> all_win_groups;
 };
@@ -758,10 +760,23 @@ inline DetectedCpuTopology detect_cpu_topology() noexcept {
                                     out.big_cpu_ids.push_back(static_cast<int32_t>(std::countr_zero(sl.mask)));
                                 }
                             }
+                        } else {
+                            for (const auto& sl : cr.slots) {
+                                out.little_win_slots.push_back(sl);
+                                if (sl.group == 0u && sl.mask != 0ull) {
+                                    out.little_cpu_ids.push_back(static_cast<int32_t>(std::countr_zero(sl.mask)));
+                                }
+                            }
                         }
                     }
                     std::sort(out.big_cpu_ids.begin(), out.big_cpu_ids.end());
+                    std::sort(out.little_cpu_ids.begin(), out.little_cpu_ids.end());
                     std::sort(out.big_win_slots.begin(), out.big_win_slots.end(),
+                              [](const WinCpuGroupSlot& a, const WinCpuGroupSlot& b) {
+                                  if (a.group != b.group) return a.group < b.group;
+                                  return a.mask < b.mask;
+                              });
+                    std::sort(out.little_win_slots.begin(), out.little_win_slots.end(),
                               [](const WinCpuGroupSlot& a, const WinCpuGroupSlot& b) {
                                   if (a.group != b.group) return a.group < b.group;
                                   return a.mask < b.mask;
@@ -775,6 +790,8 @@ inline DetectedCpuTopology detect_cpu_topology() noexcept {
                         out.info.big_cores = total_logical;
                         out.info.little_cores = 0u;
                         out.info.decode_threads = out.phys_cores;
+                        out.little_cpu_ids.clear();
+                        out.little_win_slots.clear();
                     }
                 } else {
                     out.info.big_cores = total_logical;
@@ -835,6 +852,8 @@ inline DetectedCpuTopology detect_cpu_topology() noexcept {
                 if (kv.second * 100ull >= peak * pct) {
                     out.big_cpu_ids.push_back(kv.first);
                     ++big_cnt;
+                } else {
+                    out.little_cpu_ids.push_back(kv.first);
                 }
             }
             const uint32_t total_det = static_cast<uint32_t>(metric.size());
@@ -851,6 +870,7 @@ inline DetectedCpuTopology detect_cpu_topology() noexcept {
                 out.info.big_cores = total_det;
                 out.info.little_cores = 0u;
                 out.info.decode_threads = out.phys_cores;
+                out.little_cpu_ids.clear();
             }
             if (use_freq) {
                 out.info.max_freq_mhz = static_cast<uint32_t>(peak / 1000ull);
@@ -896,6 +916,9 @@ public:
     static constexpr uint64_t kDefaultIdleSpinUs = 300ull;
     static constexpr uint32_t kSpinSampleMask = 63u; // sample steady_clock every 64 pauses
     static constexpr uint64_t kInFlightMask = 0xFFFFull;
+    static constexpr uint32_t kPoolFlagDecode = 1u;
+    static constexpr uint32_t kPoolFlagGuided = 2u;
+    static constexpr uint32_t kPoolFlagAllowSteal = 4u;
 
     using TaskFn = void(*)(void* ctx, int32_t tid, int32_t nt, uint32_t beg, uint32_t end);
 
@@ -905,7 +928,9 @@ public:
         std::atomic<uint32_t> total{0u};
         std::atomic<int32_t>  active_workers{0};
         std::atomic<uint32_t> chunk{0u};
+        std::atomic<uint32_t> grain{1u};
         std::atomic<uint32_t> is_steal{0u};
+        std::atomic<uint32_t> is_guided{0u};
     };
 
     NexusSpinPool()
@@ -915,8 +940,10 @@ public:
         topo_ = det.info;
         phys_cores_ = std::max<uint32_t>(1u, det.phys_cores);
         big_cpu_ids_ = std::move(det.big_cpu_ids);
+        little_cpu_ids_ = std::move(det.little_cpu_ids);
         phys_cpu_ids_ = std::move(det.phys_cpu_ids);
         big_win_slots_ = std::move(det.big_win_slots);
+        little_win_slots_ = std::move(det.little_win_slots);
         phys_win_slots_ = std::move(det.phys_win_slots);
         all_win_groups_ = std::move(det.all_win_groups);
 
@@ -966,7 +993,7 @@ public:
             std::lock_guard<std::mutex> lk(api_mtx_);
             recompute_decode_threads_locked();
             affinity_gen_.fetch_add(1u, std::memory_order_seq_cst);
-            wake_idle_workers();
+            wake_idle_workers(false);
         }
     }
 
@@ -1004,9 +1031,13 @@ public:
         idle_spin_us_.store(std::min<uint64_t>(spin_us, 1000000ull), std::memory_order_release);
     }
 
+    uint64_t get_idle_spin_us() const noexcept {
+        return idle_spin_us_.load(std::memory_order_acquire);
+    }
+
     void park_workers() noexcept {
         park_gen_.fetch_add(1ull, std::memory_order_seq_cst);
-        wake_idle_workers();
+        wake_idle_workers(false);
     }
 
     int32_t set_core_policy(int32_t policy) {
@@ -1016,7 +1047,7 @@ public:
         explicit_env_policy_ = true;
         recompute_decode_threads_locked();
         affinity_gen_.fetch_add(1u, std::memory_order_seq_cst);
-        wake_idle_workers();
+        wake_idle_workers(false);
         return 0;
     }
 
@@ -1045,7 +1076,7 @@ public:
         auto tramp = [](void* ctx, int32_t tid, int32_t nt, uint32_t beg, uint32_t end) {
             (*static_cast<F*>(ctx))(tid, nt, beg, end);
         };
-        parallel_for_tid_cap(total_items, min_par_items, num_threads_, false, 0u, false, tramp, &fn);
+        parallel_for_tid_cap(total_items, min_par_items, num_threads_, false, 0u, false, false, tramp, &fn);
     }
 
     // Straggler-immune lock-free epoch-guarded work-stealing dispatch.
@@ -1059,7 +1090,7 @@ public:
                 (*static_cast<F*>(ctx))(beg, end);
             }
         };
-        parallel_for_tid_cap(total_items, min_par_items, num_threads_, true, grain, false, tramp, &fn);
+        parallel_for_tid_cap(total_items, min_par_items, num_threads_, true, grain, false, false, tramp, &fn);
     }
 
     // Decode-tuned straggler-immune work-stealing dispatch.
@@ -1074,7 +1105,36 @@ public:
                 (*static_cast<F*>(ctx))(beg, end);
             }
         };
-        parallel_for_tid_cap(total_items, min_par_items, cap, true, grain, true, tramp, &fn);
+        parallel_for_tid_cap(total_items, min_par_items, cap, true, grain, true, false, tramp, &fn);
+    }
+
+    // Guided/dynamic/decode v2 work-stealing dispatch.
+    template <typename Fn>
+    void parallel_for_steal_v2(
+        uint32_t total_items,
+        uint32_t min_par_items,
+        uint32_t grain,
+        uint32_t max_threads,
+        uint32_t flags,
+        Fn&& fn
+    ) {
+        const bool is_decode = (flags & kPoolFlagDecode) != 0u;
+        const bool is_guided = (flags & kPoolFlagGuided) != 0u;
+        const bool is_steal = is_guided || ((flags & kPoolFlagAllowSteal) != 0u);
+        int32_t cap = is_decode ? decode_threads_.load(std::memory_order_acquire) : num_threads_;
+        if (max_threads > 0u) {
+            const uint32_t clamped = std::min<uint32_t>(max_threads, static_cast<uint32_t>(kMaxThreads));
+            cap = std::min<int32_t>(cap, static_cast<int32_t>(clamped));
+        }
+        using F = std::remove_reference_t<Fn>;
+        auto tramp = [](void* ctx, int32_t tid, int32_t nt, uint32_t beg, uint32_t end) {
+            if constexpr (std::is_invocable_v<F&, int32_t, int32_t, uint32_t, uint32_t>) {
+                (*static_cast<F*>(ctx))(tid, nt, beg, end);
+            } else {
+                (*static_cast<F*>(ctx))(beg, end);
+            }
+        };
+        parallel_for_tid_cap(total_items, min_par_items, cap, is_steal, grain, is_decode, is_guided, tramp, &fn);
     }
 
     // Opt-in dynamic stealing dispatch for variable-cost sparse/pruned loops.
@@ -1084,7 +1144,7 @@ public:
         auto tramp = [](void* ctx, int32_t tid, int32_t nt, uint32_t beg, uint32_t end) {
             (*static_cast<F*>(ctx))(tid, nt, beg, end);
         };
-        parallel_for_tid_cap(total_items, min_par_items, num_threads_, true, 8u, false, tramp, &fn);
+        parallel_for_tid_cap(total_items, min_par_items, num_threads_, true, 8u, false, true, tramp, &fn);
     }
 
     // Decode-tuned strictly 1-call-per-tid static dispatch.
@@ -1095,7 +1155,7 @@ public:
         auto tramp = [](void* ctx, int32_t tid, int32_t nt, uint32_t beg, uint32_t end) {
             (*static_cast<F*>(ctx))(tid, nt, beg, end);
         };
-        parallel_for_tid_cap(total_items, min_par_items, cap, false, 0u, true, tramp, &fn);
+        parallel_for_tid_cap(total_items, min_par_items, cap, false, 0u, true, false, tramp, &fn);
     }
 
     // Static contiguous slice per tid (safe for callers relying on single call per tid).
@@ -1110,7 +1170,7 @@ public:
         auto tramp = [](void* ctx, int32_t, int32_t, uint32_t beg, uint32_t end) {
             (*static_cast<F*>(ctx))(beg, end);
         };
-        parallel_for_tid_cap(total_items, min_par_items, num_threads_, false, 0u, false, tramp, &fn);
+        parallel_for_tid_cap(total_items, min_par_items, num_threads_, false, 0u, false, false, tramp, &fn);
     }
 
     template <typename Fn>
@@ -1119,10 +1179,16 @@ public:
     }
 
 private:
-    void wake_idle_workers() noexcept {
-        work_seq_.fetch_add(1u, std::memory_order_seq_cst);
-        if (work_sleeping_.load(std::memory_order_seq_cst) > 0) {
-            work_seq_.wake_all();
+    void wake_idle_workers(bool big_only) noexcept {
+        big_work_seq_.fetch_add(1u, std::memory_order_seq_cst);
+        if (big_work_sleeping_.load(std::memory_order_seq_cst) > 0) {
+            big_work_seq_.wake_all();
+        }
+        if (!big_only) {
+            work_seq_.fetch_add(1u, std::memory_order_seq_cst);
+            if (work_sleeping_.load(std::memory_order_seq_cst) > 0) {
+                work_seq_.wake_all();
+            }
         }
     }
 
@@ -1215,7 +1281,7 @@ private:
         const int32_t pol = core_policy_.load(std::memory_order_acquire);
         cpu_set_t set;
         CPU_ZERO(&set);
-        if (pol == 0 || pol == 1) {
+        if (pol == 1) {
             if (tid >= 0 && static_cast<size_t>(tid) < big_cpu_ids_.size()) {
                 const int32_t cid = big_cpu_ids_[static_cast<size_t>(tid)];
                 if (cid >= 0 && cid < CPU_SETSIZE) CPU_SET(cid, &set);
@@ -1224,21 +1290,36 @@ private:
                     if (cid >= 0 && cid < CPU_SETSIZE) CPU_SET(cid, &set);
                 }
             }
+        } else if (pol == 0) {
+            if (tid >= 0 && static_cast<size_t>(tid) < big_cpu_ids_.size()) {
+                const int32_t cid = big_cpu_ids_[static_cast<size_t>(tid)];
+                if (cid >= 0 && cid < CPU_SETSIZE) CPU_SET(cid, &set);
+            } else if (!little_cpu_ids_.empty()) {
+                const size_t lidx = static_cast<size_t>(tid - static_cast<int32_t>(big_cpu_ids_.size())) % little_cpu_ids_.size();
+                const int32_t cid = little_cpu_ids_[lidx];
+                if (cid >= 0 && cid < CPU_SETSIZE) CPU_SET(cid, &set);
+            } else {
+                const uint32_t lim = std::min<uint32_t>(topo_.total_cores, static_cast<uint32_t>(CPU_SETSIZE));
+                for (uint32_t cid = 0u; cid < lim; ++cid) CPU_SET(static_cast<int>(cid), &set);
+            }
         } else {
             const uint32_t lim = std::min<uint32_t>(topo_.total_cores, static_cast<uint32_t>(CPU_SETSIZE));
             for (uint32_t cid = 0u; cid < lim; ++cid) CPU_SET(static_cast<int>(cid), &set);
         }
         (void)::sched_setaffinity(0, sizeof(set), &set); // best-effort; ignore EPERM silently
 #elif defined(__APPLE__)
-        (void)tid;
         if (topo_.is_heterogeneous == 0u) return;
         const int32_t pol = core_policy_.load(std::memory_order_acquire);
-        const qos_class_t qc = (pol == 2) ? QOS_CLASS_USER_INITIATED : QOS_CLASS_USER_INTERACTIVE;
+        const qos_class_t qc = (pol == 2)
+            ? QOS_CLASS_USER_INITIATED
+            : ((pol == 0 && tid >= static_cast<int32_t>(topo_.big_cores))
+                ? QOS_CLASS_USER_INITIATED
+                : QOS_CLASS_USER_INTERACTIVE);
         (void)::pthread_set_qos_class_self_np(qc, 0);
 #elif defined(_WIN32)
         if (topo_.is_heterogeneous == 0u && all_win_groups_.size() <= 1u) return;
         const int32_t pol = core_policy_.load(std::memory_order_acquire);
-        if (pol == 0 || pol == 1) {
+        if (pol == 1) {
             if (topo_.is_heterogeneous == 0u || big_win_slots_.empty()) return;
             GROUP_AFFINITY ga{};
             if (tid >= 0 && static_cast<size_t>(tid) < big_win_slots_.size()) {
@@ -1261,6 +1342,25 @@ private:
                     ga.Group = static_cast<WORD>(sl.group);
                     ga.Mask = static_cast<KAFFINITY>(sl.mask);
                 }
+            }
+            if (ga.Mask != 0) {
+                (void)::SetThreadGroupAffinity(::GetCurrentThread(), &ga, nullptr);
+            }
+        } else if (pol == 0 && topo_.is_heterogeneous != 0u && !big_win_slots_.empty()) {
+            GROUP_AFFINITY ga{};
+            if (tid >= 0 && static_cast<size_t>(tid) < big_win_slots_.size()) {
+                const auto& sl = big_win_slots_[static_cast<size_t>(tid)];
+                ga.Group = static_cast<WORD>(sl.group);
+                ga.Mask = static_cast<KAFFINITY>(sl.mask);
+            } else if (!little_win_slots_.empty()) {
+                const size_t lidx = static_cast<size_t>(tid - static_cast<int32_t>(big_win_slots_.size())) % little_win_slots_.size();
+                const auto& sl = little_win_slots_[lidx];
+                ga.Group = static_cast<WORD>(sl.group);
+                ga.Mask = static_cast<KAFFINITY>(sl.mask);
+            } else if (!all_win_groups_.empty()) {
+                const auto& grp = all_win_groups_[static_cast<size_t>(std::max<int32_t>(0, tid)) % all_win_groups_.size()];
+                ga.Group = static_cast<WORD>(grp.group);
+                ga.Mask = static_cast<KAFFINITY>(grp.mask);
             }
             if (ga.Mask != 0) {
                 (void)::SetThreadGroupAffinity(::GetCurrentThread(), &ga, nullptr);
@@ -1293,28 +1393,45 @@ private:
     void wait_in_flight_zero() noexcept {
         using clk = std::chrono::steady_clock;
         if ((job_state_.load(std::memory_order_acquire) & kInFlightMask) == 0ull) return;
+#if defined(_WIN32)
+        const bool track_contention =
+            (topo_.is_heterogeneous == 0u && topo_.total_cores >= 4u && topo_.total_cores <= 8u);
+        const clk::time_point t_wait_start = track_contention ? clk::now() : clk::time_point{};
+#endif
         for (uint32_t s = 0u; s < 32u; ++s) {
-            if ((job_state_.load(std::memory_order_acquire) & kInFlightMask) == 0ull) return;
+            if ((job_state_.load(std::memory_order_acquire) & kInFlightMask) == 0ull) goto inf_done;
             nexus_cpu_pause();
         }
-        const uint64_t bspin_us = barrier_spin_us_.load(std::memory_order_relaxed);
-        if (bspin_us > 0ull) {
-            const clk::time_point deadline = clk::now() + std::chrono::microseconds(bspin_us);
-            uint32_t spins = 0u;
+        {
+            const uint64_t bspin_us = barrier_spin_us_.load(std::memory_order_relaxed);
+            if (bspin_us > 0ull) {
+                const clk::time_point deadline = clk::now() + std::chrono::microseconds(bspin_us);
+                uint32_t spins = 0u;
+                while ((job_state_.load(std::memory_order_acquire) & kInFlightMask) != 0ull) {
+                    if ((++spins & kSpinSampleMask) == 0u && clk::now() >= deadline) break;
+                    nexus_cpu_pause();
+                }
+            }
             while ((job_state_.load(std::memory_order_acquire) & kInFlightMask) != 0ull) {
-                if ((++spins & kSpinSampleMask) == 0u && clk::now() >= deadline) break;
-                nexus_cpu_pause();
+                const uint32_t bw = barrier_wait_.load(std::memory_order_acquire);
+                barrier_sleeping_.fetch_add(1, std::memory_order_seq_cst);
+                if ((job_state_.load(std::memory_order_seq_cst) & kInFlightMask) != 0ull &&
+                    barrier_wait_.load(std::memory_order_seq_cst) == bw) {
+                    barrier_wait_.wait(bw);
+                }
+                barrier_sleeping_.fetch_sub(1, std::memory_order_release);
             }
         }
-        while ((job_state_.load(std::memory_order_acquire) & kInFlightMask) != 0ull) {
-            const uint32_t bw = barrier_wait_.load(std::memory_order_acquire);
-            barrier_sleeping_.fetch_add(1, std::memory_order_seq_cst);
-            if ((job_state_.load(std::memory_order_seq_cst) & kInFlightMask) != 0ull &&
-                barrier_wait_.load(std::memory_order_seq_cst) == bw) {
-                barrier_wait_.wait(bw);
+    inf_done:
+#if defined(_WIN32)
+        if (track_contention) {
+            const auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - t_wait_start).count();
+            if (wait_us > 1500) {
+                static_cooldown_dispatches_ = 8u;
             }
-            barrier_sleeping_.fetch_sub(1, std::memory_order_release);
         }
+#endif
+        return;
     }
 
     void wait_static_zero() noexcept {
@@ -1368,22 +1485,23 @@ private:
         bool is_steal,
         uint32_t grain,
         bool is_decode_dispatch,
+        bool is_guided,
         TaskFn fn,
         void* ctx
     ) {
         if (total_items == 0u || !fn) return;
         const uint32_t min_par = (min_par_items == 0u) ? 1u : min_par_items;
         const int32_t eff_cap_raw = std::max<int32_t>(1, std::min<int32_t>(num_threads_, max_nt));
-        const int32_t pol = core_policy_.load(std::memory_order_acquire);
-        const bool pin_caller = (pol == 1) || (is_decode_dispatch && pol == 0 && topo_.is_heterogeneous != 0u);
-        ScopedCallerAffinity caller_aff(*this, pin_caller);
         if (eff_cap_raw <= 1 || total_items < min_par) {
             fn(ctx, 0, 1, 0u, total_items);
             return;
         }
+        const int32_t pol = core_policy_.load(std::memory_order_acquire);
+        const bool pin_caller = (pol == 1) || (is_decode_dispatch && pol == 0 && topo_.is_heterogeneous != 0u);
+        ScopedCallerAffinity caller_aff(*this, pin_caller);
         std::lock_guard<std::mutex> lk(api_mtx_);
         int32_t eff_cap = std::max<int32_t>(1, std::min<int32_t>(num_threads_, max_nt));
-        if (!is_steal && static_cooldown_dispatches_ > 0u) {
+        if (static_cooldown_dispatches_ > 0u) {
             --static_cooldown_dispatches_;
             eff_cap = std::min<int32_t>(eff_cap, std::max<int32_t>(1, num_threads_ - 1));
         }
@@ -1393,7 +1511,8 @@ private:
             return;
         }
 
-        const uint32_t chunk = is_steal ? compute_steal_chunk(total_items, nt, grain) : 0u;
+        const uint32_t eff_grain = (grain == 0u) ? 1u : grain;
+        const uint32_t chunk = (is_steal && !is_guided) ? compute_steal_chunk(total_items, nt, eff_grain) : 0u;
         // job_state_ is guaranteed even (CLOSED) and in_flight == 0 while api_mtx_ is held after previous return.
         const uint64_t closed_ep = job_state_.load(std::memory_order_relaxed) >> 16;
         const uint64_t open_ep = closed_ep + 1ull; // odd = OPEN
@@ -1403,15 +1522,20 @@ private:
         dispatch_.total.store(total_items, std::memory_order_relaxed);
         dispatch_.active_workers.store(nt, std::memory_order_relaxed);
         dispatch_.chunk.store(chunk, std::memory_order_relaxed);
+        dispatch_.grain.store(eff_grain, std::memory_order_relaxed);
         dispatch_.is_steal.store(is_steal ? 1u : 0u, std::memory_order_relaxed);
+        dispatch_.is_guided.store((is_steal && is_guided) ? 1u : 0u, std::memory_order_relaxed);
         next_item_.store(0ull, std::memory_order_relaxed);
         static_remaining_.store(is_steal ? 0 : (nt - 1), std::memory_order_relaxed);
 
         // Publish odd OPEN epoch before bumping work_seq_ and waking idle workers.
         job_state_.store(open_ep << 16, std::memory_order_seq_cst);
-        wake_idle_workers();
+        const bool wake_big_only = is_decode_dispatch &&
+                                   (topo_.is_heterogeneous != 0u) &&
+                                   (nt <= static_cast<int32_t>(topo_.big_cores));
+        wake_idle_workers(wake_big_only);
 
-        run_chunk(0, nt, total_items, chunk, is_steal, fn, ctx);
+        run_chunk(0, nt, total_items, chunk, eff_grain, is_steal, is_steal && is_guided, fn, ctx);
 
         if (is_steal) {
             // Immediately close epoch once next_item_ >= total so preempted unstarted workers never stall!
@@ -1430,10 +1554,36 @@ private:
         int32_t nt,
         uint32_t total,
         uint32_t chunk,
+        uint32_t grain,
         bool is_steal,
+        bool is_guided,
         TaskFn fn,
         void* ctx
     ) {
+        if (is_steal && is_guided) {
+            const uint64_t total64 = static_cast<uint64_t>(total);
+            const uint64_t g64 = (grain == 0u) ? 1ull : static_cast<uint64_t>(grain);
+            const uint64_t denom64 = static_cast<uint64_t>(std::max<int32_t>(1, nt)) * 4ull;
+            while (true) {
+                uint64_t cur = next_item_.load(std::memory_order_relaxed);
+                if (cur >= total64) break;
+                const uint64_t rem = total64 - cur;
+                uint64_t raw = rem / denom64;
+                if (raw < g64) {
+                    raw = g64;
+                } else {
+                    const uint64_t rem_g = raw % g64;
+                    if (rem_g != 0ull) raw += (g64 - rem_g);
+                }
+                const uint64_t end64 = std::min<uint64_t>(total64, cur + raw);
+                if (next_item_.compare_exchange_weak(
+                        cur, end64, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                    fn(ctx, tid, nt, static_cast<uint32_t>(cur), static_cast<uint32_t>(end64));
+                    if (end64 >= total64) break;
+                }
+            }
+            return;
+        }
         if (is_steal && chunk > 0u) {
             const uint64_t total64 = static_cast<uint64_t>(total);
             const uint64_t chunk64 = static_cast<uint64_t>(chunk);
@@ -1464,6 +1614,10 @@ private:
                    ((ep & 1ull) != 0ull && ep != seen_ep) ||
                    affinity_gen_.load(std::memory_order_acquire) != seen_aff;
         };
+
+        const bool is_little_tier = (topo_.is_heterogeneous != 0u) && (tid >= static_cast<int32_t>(topo_.big_cores));
+        NexusWaitWord& my_seq = is_little_tier ? work_seq_ : big_work_seq_;
+        std::atomic<int32_t>& my_sleep = is_little_tier ? work_sleeping_ : big_work_sleeping_;
 
         while (true) {
             if (was_active) {
@@ -1497,13 +1651,13 @@ private:
                     seen_park = park_gen_.load(std::memory_order_acquire);
                     const uint64_t st = job_state_.load(std::memory_order_acquire);
                     if (has_dispatch_or_ctl(st)) break;
-                    const uint32_t ws = work_seq_.load(std::memory_order_acquire);
-                    work_sleeping_.fetch_add(1, std::memory_order_seq_cst);
+                    const uint32_t ws = my_seq.load(std::memory_order_acquire);
+                    my_sleep.fetch_add(1, std::memory_order_seq_cst);
                     if (!has_dispatch_or_ctl(job_state_.load(std::memory_order_seq_cst)) &&
-                        work_seq_.load(std::memory_order_seq_cst) == ws) {
-                        work_seq_.wait(ws);
+                        my_seq.load(std::memory_order_seq_cst) == ws) {
+                        my_seq.wait(ws);
                     }
-                    work_sleeping_.fetch_sub(1, std::memory_order_release);
+                    my_sleep.fetch_sub(1, std::memory_order_release);
                 }
             }
 
@@ -1558,11 +1712,13 @@ private:
             const uint32_t d_total = dispatch_.total.load(std::memory_order_relaxed);
             const int32_t d_active = dispatch_.active_workers.load(std::memory_order_relaxed);
             const uint32_t d_chunk = dispatch_.chunk.load(std::memory_order_relaxed);
+            const uint32_t d_grain = dispatch_.grain.load(std::memory_order_relaxed);
             const bool d_is_steal = (dispatch_.is_steal.load(std::memory_order_relaxed) != 0u);
+            const bool d_is_guided = (dispatch_.is_guided.load(std::memory_order_relaxed) != 0u);
             seen_ep = ep;
 
             if (tid < d_active && d_fn != nullptr) {
-                run_chunk(tid, d_active, d_total, d_chunk, d_is_steal, d_fn, d_ctx);
+                run_chunk(tid, d_active, d_total, d_chunk, d_grain, d_is_steal, d_is_guided, d_fn, d_ctx);
                 if (!d_is_steal) {
                     if (static_remaining_.fetch_sub(1, std::memory_order_seq_cst) == 1) {
                         wake_barrier_waiter();
@@ -1587,7 +1743,7 @@ private:
     void stop_workers() {
         if (workers_.empty()) return;
         stop_.store(true, std::memory_order_seq_cst);
-        wake_idle_workers();
+        wake_idle_workers(false);
         for (auto& t : workers_) {
             if (t.joinable()) t.join();
         }
@@ -1599,8 +1755,10 @@ private:
     CpuTopologyInfo topo_{};
     uint32_t phys_cores_ = 1u;
     std::vector<int32_t> big_cpu_ids_;
+    std::vector<int32_t> little_cpu_ids_;
     std::vector<int32_t> phys_cpu_ids_;
     std::vector<WinCpuGroupSlot> big_win_slots_;
+    std::vector<WinCpuGroupSlot> little_win_slots_;
     std::vector<WinCpuGroupSlot> phys_win_slots_;
     std::vector<WinCpuGroupSlot> all_win_groups_;
     bool explicit_env_threads_ = false;
@@ -1619,8 +1777,10 @@ private:
     alignas(64) std::atomic<uint64_t> affinity_gen_{0ull};
     alignas(64) std::atomic<uint64_t> park_gen_{0ull};
     alignas(64) std::atomic<int32_t> work_sleeping_{0};
+    alignas(64) std::atomic<int32_t> big_work_sleeping_{0};
     alignas(64) std::atomic<int32_t> barrier_sleeping_{0};
     NexusWaitWord work_seq_{};
+    NexusWaitWord big_work_seq_{};
     NexusWaitWord barrier_wait_{};
 };
 
@@ -1632,6 +1792,14 @@ inline NexusSpinPool& nexus_global_spin_pool() {
 
 inline uint32_t pool_num_threads_v1() noexcept {
     return static_cast<uint32_t>(std::max<int32_t>(1, nexus_global_spin_pool().num_threads()));
+}
+
+inline uint64_t pool_get_idle_spin_us_v1() noexcept {
+    return nexus_global_spin_pool().get_idle_spin_us();
+}
+
+inline uint32_t pool_decode_threads_v2() noexcept {
+    return static_cast<uint32_t>(std::max<int32_t>(1, nexus_global_spin_pool().decode_threads()));
 }
 
 inline void pool_parallel_for_v1(
@@ -1646,6 +1814,24 @@ inline void pool_parallel_for_v1(
         total, min_par,
         [fn, ctx](int32_t tid, int32_t, uint32_t beg, uint32_t end) {
             fn(ctx, beg, end, static_cast<uint32_t>(tid));
+        });
+}
+
+inline void pool_parallel_for_steal_v2(
+    uint32_t total,
+    uint32_t min_par_items,
+    uint32_t grain,
+    uint32_t max_threads,
+    uint32_t flags,
+    void (*fn)(void* ctx, uint32_t begin, uint32_t end, uint32_t tid, uint32_t nt),
+    void* ctx
+) {
+    if (total == 0u || !fn) return;
+    const uint32_t min_par = (min_par_items == 0u) ? 1u : min_par_items;
+    nexus_global_spin_pool().parallel_for_steal_v2(
+        total, min_par, grain, max_threads, flags,
+        [fn, ctx](int32_t tid, int32_t nt, uint32_t beg, uint32_t end) {
+            fn(ctx, beg, end, static_cast<uint32_t>(tid), static_cast<uint32_t>(nt));
         });
 }
 

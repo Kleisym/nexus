@@ -25,6 +25,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .diffusion import _cpu_thread_cap_guard
+
 
 def _safe_bincount(idx: torch.Tensor, minlength: int, dtype: torch.dtype) -> torch.Tensor:
     """Count occurrences in 1D index tensor with MPS scatter_add_ fallback."""
@@ -298,24 +300,24 @@ def tome_bipartite_merge(
 
     half = nw // 2
     dm = work_met.shape[-1]
-    if met_norm_all is not None:
-        met_norm = work_met
-    elif metric_pre_normed and work_met.dtype == torch.float32:
-        met_norm = work_met
-    else:
-        met_in = work_met if work_met.dtype == torch.float32 else work_met.float()
-        met_norm = F.normalize(met_in, dim=-1, eps=1e-6)
-    if (nw & 1) == 0:
-        src_m, dst_m = met_norm.reshape(b, half, 2, dm).unbind(dim=2)
-        even_t, odd_t = work_tok.reshape(b, half, 2, d).unbind(dim=2)
-        src_m = src_m.contiguous()
-        dst_m = dst_m.contiguous()
-    else:
-        src_main, dst_m = met_norm[:, :-1, :].reshape(b, half, 2, dm).unbind(dim=2)
-        src_m = torch.cat((src_main, met_norm[:, -1:, :]), dim=1).contiguous()
-        dst_m = dst_m.contiguous()
-        even_t_main, odd_t = work_tok[:, :-1, :].reshape(b, half, 2, d).unbind(dim=2)
-        even_t = torch.cat((even_t_main, work_tok[:, -1:, :]), dim=1)
+    pre_normed = (met_norm_all is not None) or (metric_pre_normed and work_met.dtype == torch.float32)
+    met_work = work_met if (pre_normed or work_met.dtype == torch.float32) else work_met.float()
+    if met_work.stride(-1) != 1:
+        met_work = met_work.contiguous()
+    # Zero-copy strided even/odd views handle BOTH even and odd nw (no reshape/cat/contiguous copies).
+    src_m = met_work[:, ::2, :]
+    dst_m = met_work[:, 1::2, :]
+    even_t = work_tok[:, ::2, :]
+    odd_t = work_tok[:, 1::2, :]
+
+    inv_n: torch.Tensor | None = None
+    src_inv: torch.Tensor | None = None
+    dst_inv: torch.Tensor | None = None
+    if not pre_normed:
+        # Compute [B, N_w] reciprocal norms instead of allocating a full [B, N_w, D] F.normalize copy.
+        inv_n = torch.linalg.vector_norm(met_work, dim=-1).clamp_min_(1e-6).reciprocal_()
+        src_inv = inv_n[:, ::2]
+        dst_inv = inv_n[:, 1::2]
 
     src_len = src_m.shape[1]
     dst_len = dst_m.shape[1]
@@ -323,144 +325,255 @@ def tome_bipartite_merge(
     cls_len = 1 if cls_tok is not None else 0
     out_len = cls_len + keep_len + dst_len
 
-    if b == 1:
-        with torch.no_grad():
-            scores = torch.mm(src_m[0], dst_m[0].t())
-            node_max, node_idx = scores.max(dim=-1)
-            if keep_len == 0:
-                merge_i = None
-                keep_i = None
-            else:
-                _, merge_i = torch.topk(node_max, k=r_actual, largest=True, sorted=False)
-                keep_mask = torch.ones(src_len, dtype=torch.bool, device=tokens.device)
-                keep_mask[merge_i] = False
-                keep_i = torch.nonzero(keep_mask, as_tuple=False).squeeze(-1)
-            dst_targets = node_idx if merge_i is None else node_idx.index_select(dim=0, index=merge_i)
-        e0 = even_t[0]
-        o0 = odd_t[0]
-        src_merge = e0 if merge_i is None else e0.index_select(dim=0, index=merge_i)
-        tok_is_acc = tokens.dtype == acc_dtype
+    with _cpu_thread_cap_guard(tokens):
+        if b == 1:
+            with torch.no_grad():
+                scores = torch.mm(src_m[0], dst_m[0].t())
+                if src_inv is not None and dst_inv is not None:
+                    scores.mul_(src_inv[0].unsqueeze(-1)).mul_(dst_inv[0].unsqueeze(0))
+                node_max, node_idx = scores.max(dim=-1)
+                if keep_len == 0:
+                    merge_i = None
+                    keep_i = None
+                else:
+                    # Static-shape argsort eliminates dynamic-shape torch.nonzero D2H sync.
+                    order = torch.argsort(node_max, dim=-1, descending=True)
+                    merge_i = order[:r_actual]
+                    keep_i = torch.sort(order[r_actual:], dim=-1).values
+                dst_targets = node_idx if merge_i is None else node_idx.index_select(dim=0, index=merge_i)
+            e0 = even_t[0]
+            o0 = odd_t[0]
+            src_merge_owns = merge_i is not None
+            src_merge = e0 if merge_i is None else e0.index_select(dim=0, index=merge_i)
+            tok_is_acc = tokens.dtype == acc_dtype
 
-        if not use_sizes:
+            if not use_sizes:
+                out_tok = tokens.new_empty((1, out_len, d))
+                if cls_tok is not None:
+                    out_tok[0, :1].copy_(cls_tok[0])
+                if keep_len > 0 and keep_i is not None:
+                    torch.index_select(e0, 0, keep_i, out=out_tok[0, cls_len : cls_len + keep_len])
+                dst_cnt = _safe_bincount(dst_targets, minlength=dst_len, dtype=acc_dtype).add_(1.0)
+                dst_view = out_tok[0, cls_len + keep_len :]
+                if tok_is_acc:
+                    dst_view.copy_(o0)
+                    dst_view.index_add_(0, dst_targets, src_merge)
+                    dst_view.div_(dst_cnt.unsqueeze(-1))
+                else:
+                    dst_sum = o0.to(acc_dtype, copy=True)
+                    dst_sum.index_add_(0, dst_targets, src_merge.to(acc_dtype))
+                    dst_sum.div_(dst_cnt.unsqueeze(-1))
+                    dst_view.copy_(dst_sum.to(tokens.dtype))
+                out_met: torch.Tensor | None = None
+                if return_metric:
+                    src_m0 = src_m[0]
+                    dst_m0 = dst_m[0]
+                    if src_inv is not None and dst_inv is not None:
+                        src_m_merge = (
+                            src_m0 * src_inv[0].unsqueeze(-1)
+                            if merge_i is None
+                            else src_m0.index_select(0, merge_i).mul_(src_inv[0].index_select(0, merge_i).unsqueeze(-1))
+                        )
+                        out_met = src_m.new_empty((1, out_len, dm))
+                        if cls_met is not None:
+                            out_met[0, :1].copy_(cls_met[0])
+                        if keep_len > 0 and keep_i is not None:
+                            kv_view = out_met[0, cls_len : cls_len + keep_len]
+                            torch.index_select(src_m0, 0, keep_i, out=kv_view)
+                            kv_view.mul_(src_inv[0].index_select(0, keep_i).unsqueeze(-1))
+                        dst_m_view = out_met[0, cls_len + keep_len :]
+                        torch.mul(dst_m0, dst_inv[0].unsqueeze(-1), out=dst_m_view)
+                    else:
+                        src_m_merge = src_m0 if merge_i is None else src_m0.index_select(0, merge_i)
+                        out_met = src_m.new_empty((1, out_len, dm))
+                        if cls_met is not None:
+                            out_met[0, :1].copy_(cls_met[0])
+                        if keep_len > 0 and keep_i is not None:
+                            torch.index_select(src_m0, 0, keep_i, out=out_met[0, cls_len : cls_len + keep_len])
+                        dst_m_view = out_met[0, cls_len + keep_len :]
+                        dst_m_view.copy_(dst_m0)
+                    dst_m_view.index_add_(0, dst_targets, src_m_merge)
+                    dst_m_view.div_(torch.linalg.vector_norm(dst_m_view, dim=-1, keepdim=True).clamp_min_(1e-6))
+                return _pack_ret(out_tok, r_actual, None, out_met)
+
+            assert work_sz is not None
+            src_sz_1 = work_sz[0, ::2, :]
+            dst_sz_1 = work_sz[0, 1::2, :]
+            src_merge_sz = src_sz_1 if merge_i is None else src_sz_1.index_select(dim=0, index=merge_i)
+
             out_tok = tokens.new_empty((1, out_len, d))
-            if cls_tok is not None:
+            out_sz = work_sz.new_empty((1, out_len, 1))
+            if cls_tok is not None and cls_size is not None:
                 out_tok[0, :1].copy_(cls_tok[0])
+                out_sz[0, :1].copy_(cls_size[0])
             if keep_len > 0 and keep_i is not None:
                 torch.index_select(e0, 0, keep_i, out=out_tok[0, cls_len : cls_len + keep_len])
-            dst_cnt = _safe_bincount(dst_targets, minlength=dst_len, dtype=acc_dtype).add_(1.0)
+                torch.index_select(src_sz_1, 0, keep_i, out=out_sz[0, cls_len : cls_len + keep_len])
+            dst_sz_out = out_sz[0, cls_len + keep_len :]
+            if size_weights is None:
+                dst_sz_out.copy_(_safe_bincount(dst_targets, minlength=dst_len, dtype=acc_dtype).add_(1.0).unsqueeze(-1))
+            else:
+                dst_sz_out.copy_(dst_sz_1)
+                dst_sz_out.index_add_(0, dst_targets, src_merge_sz)
+                dst_sz_out.clamp_min_(1e-6)
             dst_view = out_tok[0, cls_len + keep_len :]
             if tok_is_acc:
-                dst_view.copy_(o0)
-                dst_view.index_add_(0, dst_targets, src_merge)
-                dst_view.div_(dst_cnt.unsqueeze(-1))
+                torch.mul(o0, dst_sz_1, out=dst_view)
+                if not tokens.requires_grad and src_merge_owns:
+                    src_merge.mul_(src_merge_sz)
+                    dst_view.index_add_(0, dst_targets, src_merge)
+                else:
+                    dst_view.index_add_(0, dst_targets, src_merge * src_merge_sz)
+                dst_view.div_(dst_sz_out)
             else:
-                dst_sum = o0.to(acc_dtype, copy=True)
-                dst_sum.index_add_(0, dst_targets, src_merge.to(acc_dtype))
-                dst_sum.div_(dst_cnt.unsqueeze(-1))
+                dst_sum = o0.to(acc_dtype) * dst_sz_1
+                sm_acc = src_merge.to(acc_dtype)
+                if not tokens.requires_grad:
+                    sm_acc.mul_(src_merge_sz)
+                    dst_sum.index_add_(0, dst_targets, sm_acc)
+                else:
+                    dst_sum.index_add_(0, dst_targets, sm_acc * src_merge_sz)
+                dst_sum.div_(dst_sz_out)
                 dst_view.copy_(dst_sum.to(tokens.dtype))
-            out_met: torch.Tensor | None = None
+            out_met = None
             if return_metric:
                 src_m0 = src_m[0]
                 dst_m0 = dst_m[0]
-                src_m_merge = src_m0 if merge_i is None else src_m0.index_select(0, merge_i)
+                dst_sz_m = dst_sz_1 if dst_sz_1.dtype == dst_m0.dtype else dst_sz_1.to(dst_m0.dtype)
+                src_m_sz = src_merge_sz if src_merge_sz.dtype == dst_m0.dtype else src_merge_sz.to(dst_m0.dtype)
                 out_met = src_m.new_empty((1, out_len, dm))
                 if cls_met is not None:
                     out_met[0, :1].copy_(cls_met[0])
-                if keep_len > 0 and keep_i is not None:
-                    torch.index_select(src_m0, 0, keep_i, out=out_met[0, cls_len : cls_len + keep_len])
-                dst_m_view = out_met[0, cls_len + keep_len :]
-                dst_m_view.copy_(dst_m0)
+                if src_inv is not None and dst_inv is not None:
+                    if keep_len > 0 and keep_i is not None:
+                        kv_view = out_met[0, cls_len : cls_len + keep_len]
+                        torch.index_select(src_m0, 0, keep_i, out=kv_view)
+                        kv_view.mul_(src_inv[0].index_select(0, keep_i).unsqueeze(-1))
+                    src_m_merge = (
+                        src_m0 * (src_inv[0].unsqueeze(-1) * src_m_sz)
+                        if merge_i is None
+                        else src_m0.index_select(0, merge_i).mul_(
+                            src_inv[0].index_select(0, merge_i).unsqueeze(-1).mul_(src_m_sz)
+                        )
+                    )
+                    dst_m_view = out_met[0, cls_len + keep_len :]
+                    torch.mul(dst_m0, dst_inv[0].unsqueeze(-1) * dst_sz_m, out=dst_m_view)
+                else:
+                    if keep_len > 0 and keep_i is not None:
+                        torch.index_select(src_m0, 0, keep_i, out=out_met[0, cls_len : cls_len + keep_len])
+                    if merge_i is None:
+                        src_m_merge = src_m0 * src_m_sz
+                    else:
+                        src_m_merge = src_m0.index_select(0, merge_i)
+                        src_m_merge.mul_(src_m_sz)
+                    dst_m_view = out_met[0, cls_len + keep_len :]
+                    torch.mul(dst_m0, dst_sz_m, out=dst_m_view)
                 dst_m_view.index_add_(0, dst_targets, src_m_merge)
                 dst_m_view.div_(torch.linalg.vector_norm(dst_m_view, dim=-1, keepdim=True).clamp_min_(1e-6))
+            return _pack_ret(out_tok, r_actual, out_sz, out_met)
+
+        with torch.no_grad():
+            scores = torch.bmm(src_m, dst_m.transpose(1, 2))
+            if src_inv is not None and dst_inv is not None:
+                scores.mul_(src_inv.unsqueeze(-1)).mul_(dst_inv.unsqueeze(1))
+            node_max, node_idx = scores.max(dim=-1)
+            # Static-shape argsort eliminates dynamic-shape torch.nonzero D2H sync.
+            order_b = torch.argsort(node_max, dim=-1, descending=True)
+            merge_pos = order_b[:, :r_actual]
+            unmerge_pos = torch.sort(order_b[:, r_actual:], dim=-1).values
+            dst_targets_b = torch.gather(node_idx, dim=1, index=merge_pos)
+
+        src_keep_b = torch.gather(even_t, dim=1, index=unmerge_pos.unsqueeze(-1).expand(-1, -1, d))
+        src_merge_b = torch.gather(even_t, dim=1, index=merge_pos.unsqueeze(-1).expand(-1, -1, d))
+
+        if not use_sizes:
+            dst_sum = odd_t.to(acc_dtype, copy=True)
+            dst_cnt = torch.ones((b, dst_len, 1), device=tokens.device, dtype=acc_dtype)
+            dst_sum.scatter_add_(
+                dim=1,
+                index=dst_targets_b.unsqueeze(-1).expand(-1, -1, d),
+                src=src_merge_b.to(acc_dtype),
+            )
+            dst_cnt.scatter_add_(
+                dim=1,
+                index=dst_targets_b.unsqueeze(-1),
+                src=torch.ones((b, r_actual, 1), device=tokens.device, dtype=acc_dtype),
+            )
+            dst_sum.div_(dst_cnt)
+
+            out_tok = tokens.new_empty((b, out_len, d))
+            if cls_tok is not None:
+                out_tok[:, :1].copy_(cls_tok)
+            out_tok[:, cls_len : cls_len + keep_len].copy_(src_keep_b)
+            out_tok[:, cls_len + keep_len :].copy_(dst_sum.to(tokens.dtype))
+            out_met = None
+            if return_metric:
+                m_keep_idx = unmerge_pos.unsqueeze(-1).expand(-1, -1, dm)
+                m_merge_idx = merge_pos.unsqueeze(-1).expand(-1, -1, dm)
+                src_m_keep_b = torch.gather(src_m, dim=1, index=m_keep_idx)
+                src_m_merge_b = torch.gather(src_m, dim=1, index=m_merge_idx)
+                if src_inv is not None and dst_inv is not None:
+                    src_m_keep_b.mul_(torch.gather(src_inv, 1, unmerge_pos).unsqueeze(-1))
+                    src_m_merge_b.mul_(torch.gather(src_inv, 1, merge_pos).unsqueeze(-1))
+                    dst_m_sum = dst_m * dst_inv.unsqueeze(-1)
+                else:
+                    dst_m_sum = dst_m.clone()
+                dst_m_sum.scatter_add_(
+                    dim=1,
+                    index=dst_targets_b.unsqueeze(-1).expand(-1, -1, dm),
+                    src=src_m_merge_b,
+                )
+                dst_m_sum.div_(torch.linalg.vector_norm(dst_m_sum, dim=-1, keepdim=True).clamp_min_(1e-6))
+                out_met = src_m.new_empty((b, out_len, dm))
+                if cls_met is not None:
+                    out_met[:, :1].copy_(cls_met)
+                out_met[:, cls_len : cls_len + keep_len].copy_(src_m_keep_b)
+                out_met[:, cls_len + keep_len :].copy_(dst_m_sum)
             return _pack_ret(out_tok, r_actual, None, out_met)
 
         assert work_sz is not None
-        src_sz_1 = work_sz[0, ::2, :]
-        dst_sz_1 = work_sz[0, 1::2, :]
-        src_merge_sz = src_sz_1 if merge_i is None else src_sz_1.index_select(dim=0, index=merge_i)
+        src_sz = work_sz[:, ::2, :]
+        dst_sz = work_sz[:, 1::2, :]
+        src_keep_sz_b = torch.gather(src_sz, dim=1, index=unmerge_pos.unsqueeze(-1))
+        src_merge_sz_b = torch.gather(src_sz, dim=1, index=merge_pos.unsqueeze(-1))
 
-        out_tok = tokens.new_empty((1, out_len, d))
-        out_sz = work_sz.new_empty((1, out_len, 1))
-        if cls_tok is not None and cls_size is not None:
-            out_tok[0, :1].copy_(cls_tok[0])
-            out_sz[0, :1].copy_(cls_size[0])
-        if keep_len > 0 and keep_i is not None:
-            torch.index_select(e0, 0, keep_i, out=out_tok[0, cls_len : cls_len + keep_len])
-            torch.index_select(src_sz_1, 0, keep_i, out=out_sz[0, cls_len : cls_len + keep_len])
-        dst_sz_out = out_sz[0, cls_len + keep_len :]
-        if size_weights is None:
-            dst_sz_out.copy_(_safe_bincount(dst_targets, minlength=dst_len, dtype=acc_dtype).add_(1.0).unsqueeze(-1))
+        dst_sum = odd_t.to(acc_dtype) * dst_sz
+        dst_cnt = dst_sz.clone()
+        sm_b_acc = src_merge_b if (tokens.dtype == acc_dtype) else src_merge_b.to(acc_dtype)
+        if not tokens.requires_grad:
+            sm_b_acc.mul_(src_merge_sz_b)
         else:
-            dst_sz_out.copy_(dst_sz_1)
-            dst_sz_out.index_add_(0, dst_targets, src_merge_sz)
-            dst_sz_out.clamp_min_(1e-6)
-        dst_view = out_tok[0, cls_len + keep_len :]
-        if tok_is_acc:
-            torch.mul(o0, dst_sz_1, out=dst_view)
-            dst_view.index_add_(0, dst_targets, src_merge * src_merge_sz)
-            dst_view.div_(dst_sz_out)
-        else:
-            dst_sum = o0.to(acc_dtype) * dst_sz_1
-            dst_sum.index_add_(0, dst_targets, src_merge.to(acc_dtype) * src_merge_sz)
-            dst_sum.div_(dst_sz_out)
-            dst_view.copy_(dst_sum.to(tokens.dtype))
-        out_met = None
-        if return_metric:
-            src_m0 = src_m[0]
-            dst_m0 = dst_m[0]
-            src_m_merge = src_m0 if merge_i is None else src_m0.index_select(0, merge_i)
-            dst_sz_m = dst_sz_1 if dst_sz_1.dtype == dst_m0.dtype else dst_sz_1.to(dst_m0.dtype)
-            src_m_sz = src_merge_sz if src_merge_sz.dtype == dst_m0.dtype else src_merge_sz.to(dst_m0.dtype)
-            out_met = src_m.new_empty((1, out_len, dm))
-            if cls_met is not None:
-                out_met[0, :1].copy_(cls_met[0])
-            if keep_len > 0 and keep_i is not None:
-                torch.index_select(src_m0, 0, keep_i, out=out_met[0, cls_len : cls_len + keep_len])
-            dst_m_view = out_met[0, cls_len + keep_len :]
-            torch.mul(dst_m0, dst_sz_m, out=dst_m_view)
-            dst_m_view.index_add_(0, dst_targets, src_m_merge * src_m_sz)
-            dst_m_view.div_(torch.linalg.vector_norm(dst_m_view, dim=-1, keepdim=True).clamp_min_(1e-6))
-        return _pack_ret(out_tok, r_actual, out_sz, out_met)
-
-    with torch.no_grad():
-        scores = torch.bmm(src_m, dst_m.transpose(1, 2))
-        node_max, node_idx = scores.max(dim=-1)
-        _, merge_pos = torch.topk(node_max, k=r_actual, dim=-1, largest=True, sorted=False)
-        keep_mask_b = torch.ones((b, src_len), dtype=torch.bool, device=tokens.device)
-        keep_mask_b.scatter_(1, merge_pos, False)
-        unmerge_pos = torch.nonzero(keep_mask_b, as_tuple=False)[:, 1].view(b, keep_len)
-        dst_targets_b = torch.gather(node_idx, dim=1, index=merge_pos)
-
-    src_keep_b = torch.gather(even_t, dim=1, index=unmerge_pos.unsqueeze(-1).expand(-1, -1, d))
-    src_merge_b = torch.gather(even_t, dim=1, index=merge_pos.unsqueeze(-1).expand(-1, -1, d))
-
-    if not use_sizes:
-        dst_sum = odd_t.to(acc_dtype, copy=True)
-        dst_cnt = torch.ones((b, dst_len, 1), device=tokens.device, dtype=acc_dtype)
+            sm_b_acc = sm_b_acc * src_merge_sz_b
         dst_sum.scatter_add_(
             dim=1,
             index=dst_targets_b.unsqueeze(-1).expand(-1, -1, d),
-            src=src_merge_b.to(acc_dtype),
+            src=sm_b_acc,
         )
-        dst_cnt.scatter_add_(
-            dim=1,
-            index=dst_targets_b.unsqueeze(-1),
-            src=torch.ones((b, r_actual, 1), device=tokens.device, dtype=acc_dtype),
-        )
-        dst_sum.div_(dst_cnt)
+        dst_cnt.scatter_add_(dim=1, index=dst_targets_b.unsqueeze(-1), src=src_merge_sz_b)
+        dst_sum.div_(dst_cnt.clamp_min(1e-6))
 
         out_tok = tokens.new_empty((b, out_len, d))
-        if cls_tok is not None:
+        out_sz = work_sz.new_empty((b, out_len, 1))
+        if cls_tok is not None and cls_size is not None:
             out_tok[:, :1].copy_(cls_tok)
+            out_sz[:, :1].copy_(cls_size)
         out_tok[:, cls_len : cls_len + keep_len].copy_(src_keep_b)
         out_tok[:, cls_len + keep_len :].copy_(dst_sum.to(tokens.dtype))
+        out_sz[:, cls_len : cls_len + keep_len].copy_(src_keep_sz_b)
+        out_sz[:, cls_len + keep_len :].copy_(dst_cnt)
         out_met = None
         if return_metric:
-            m_keep_idx = unmerge_pos.unsqueeze(-1).expand(-1, -1, dm)
-            m_merge_idx = merge_pos.unsqueeze(-1).expand(-1, -1, dm)
-            src_m_keep_b = torch.gather(src_m, dim=1, index=m_keep_idx)
-            src_m_merge_b = torch.gather(src_m, dim=1, index=m_merge_idx)
-            dst_m_sum = dst_m.clone()
+            src_m_keep_b = torch.gather(src_m, dim=1, index=unmerge_pos.unsqueeze(-1).expand(-1, -1, dm))
+            src_m_merge_b = torch.gather(src_m, dim=1, index=merge_pos.unsqueeze(-1).expand(-1, -1, dm))
+            dst_sz_m = dst_sz if dst_sz.dtype == dst_m.dtype else dst_sz.to(dst_m.dtype)
+            src_m_sz = src_merge_sz_b if src_merge_sz_b.dtype == dst_m.dtype else src_merge_sz_b.to(dst_m.dtype)
+            if src_inv is not None and dst_inv is not None:
+                src_m_keep_b.mul_(torch.gather(src_inv, 1, unmerge_pos).unsqueeze(-1))
+                src_m_merge_b.mul_(torch.gather(src_inv, 1, merge_pos).unsqueeze(-1).mul_(src_m_sz))
+                dst_m_sum = dst_m * (dst_inv.unsqueeze(-1) * dst_sz_m)
+            else:
+                src_m_merge_b.mul_(src_m_sz)
+                dst_m_sum = dst_m * dst_sz_m
             dst_m_sum.scatter_add_(
                 dim=1,
                 index=dst_targets_b.unsqueeze(-1).expand(-1, -1, dm),
@@ -472,52 +585,7 @@ def tome_bipartite_merge(
                 out_met[:, :1].copy_(cls_met)
             out_met[:, cls_len : cls_len + keep_len].copy_(src_m_keep_b)
             out_met[:, cls_len + keep_len :].copy_(dst_m_sum)
-        return _pack_ret(out_tok, r_actual, None, out_met)
-
-    assert work_sz is not None
-    src_sz = work_sz[:, ::2, :]
-    dst_sz = work_sz[:, 1::2, :]
-    src_keep_sz_b = torch.gather(src_sz, dim=1, index=unmerge_pos.unsqueeze(-1))
-    src_merge_sz_b = torch.gather(src_sz, dim=1, index=merge_pos.unsqueeze(-1))
-
-    dst_sum = odd_t.to(acc_dtype) * dst_sz
-    dst_cnt = dst_sz.clone()
-    dst_sum.scatter_add_(
-        dim=1,
-        index=dst_targets_b.unsqueeze(-1).expand(-1, -1, d),
-        src=src_merge_b.to(acc_dtype) * src_merge_sz_b,
-    )
-    dst_cnt.scatter_add_(dim=1, index=dst_targets_b.unsqueeze(-1), src=src_merge_sz_b)
-    dst_sum.div_(dst_cnt.clamp_min(1e-6))
-
-    out_tok = tokens.new_empty((b, out_len, d))
-    out_sz = work_sz.new_empty((b, out_len, 1))
-    if cls_tok is not None and cls_size is not None:
-        out_tok[:, :1].copy_(cls_tok)
-        out_sz[:, :1].copy_(cls_size)
-    out_tok[:, cls_len : cls_len + keep_len].copy_(src_keep_b)
-    out_tok[:, cls_len + keep_len :].copy_(dst_sum.to(tokens.dtype))
-    out_sz[:, cls_len : cls_len + keep_len].copy_(src_keep_sz_b)
-    out_sz[:, cls_len + keep_len :].copy_(dst_cnt)
-    out_met = None
-    if return_metric:
-        src_m_keep_b = torch.gather(src_m, dim=1, index=unmerge_pos.unsqueeze(-1).expand(-1, -1, dm))
-        src_m_merge_b = torch.gather(src_m, dim=1, index=merge_pos.unsqueeze(-1).expand(-1, -1, dm))
-        dst_sz_m = dst_sz if dst_sz.dtype == dst_m.dtype else dst_sz.to(dst_m.dtype)
-        src_m_sz = src_merge_sz_b if src_merge_sz_b.dtype == dst_m.dtype else src_merge_sz_b.to(dst_m.dtype)
-        dst_m_sum = dst_m * dst_sz_m
-        dst_m_sum.scatter_add_(
-            dim=1,
-            index=dst_targets_b.unsqueeze(-1).expand(-1, -1, dm),
-            src=src_m_merge_b * src_m_sz,
-        )
-        dst_m_sum.div_(torch.linalg.vector_norm(dst_m_sum, dim=-1, keepdim=True).clamp_min_(1e-6))
-        out_met = src_m.new_empty((b, out_len, dm))
-        if cls_met is not None:
-            out_met[:, :1].copy_(cls_met)
-        out_met[:, cls_len : cls_len + keep_len].copy_(src_m_keep_b)
-        out_met[:, cls_len + keep_len :].copy_(dst_m_sum)
-    return _pack_ret(out_tok, r_actual, out_sz, out_met)
+        return _pack_ret(out_tok, r_actual, out_sz, out_met)
 
 
 def tome_hierarchical_merge(

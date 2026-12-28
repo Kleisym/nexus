@@ -1,4 +1,12 @@
-# NEXUS v38.0 HELIOS — Architecture
+# NEXUS v39.0 ECLIPSE — Architecture
+
+**NEXUS v39.0 ECLIPSE (`nexus/_version.py`: `39.0.0`, `ECLIPSE`) advances v38.0 HELIOS with guided `SpinPool` v2, zero-extra-RAM fused `Q4_0_4X4` Gate+Up+SwiGLU/QKV, OpenCL 2.0 `Part23`/`Part24` (`89` zero-spill kernels), Plugin ABI v2.1, `NXAR v8 FAST_HIST`, native `DELTA_BP_EX`, incremental `vault_compact_copy_step`, masked GQA Disk-KV, `SHM v3` dual-ring `NXC2`, native `SpecTree`, zero-copy `Bipartite_ToMe`, `SpatioTemporalCache3D`, and opt-in `PagedContinuousBatchScheduler`:**
+- **Guided `SpinPool` v2, Fused `Q4_0_4X4` & `HEAD v2` (`native/nexus_io_portable.hpp`, `native/nexus_xplane.cpp`, `native/nexus_quant_*.cpp`):** `nexus_pool_{get_idle_spin_us_v1,decode_threads_v2,parallel_for_steal_v2}` (`DECODE|GUIDED|ALLOW_STEAL`), `big_work_seq_` per-tier decode wakeup, fused `nexus_q4_0_4x4_{gate_up_swiglu,qkv}_f32`, in-place/streaming `Q4_0 <-> Q4_0_4X4` repack (`0 B` extra RAM), `nexus_sparse_ffn_q4_0_4x4_v2`, wired `Q4_K`/`IQ4_XS` 4-row AVX2/VNNI/I8MM kernels, and unified `Q4_0_4X4 HEAD v2` (`ORTHO | OUTLIER_GROUPS`).
+- **OpenCL 2.0 `Part23`/`Part24` (`89` Zero-Spill Kernels), Plugin ABI v2.1 & Symmetric `ParetoRoute` (`omni_cloud/`):** `Part23` (`BF16-IO` `Q4_0`/`Q8_0` `M=1..32` + `q8_0_gateup_swiglu_m1_bf16io`), `Part24` (fused `RMSNorm+QKV+RoPE+KV`, `gqa_splitkv_bf16io`, `gqa_reduce_oproj_res_m1_q4_0_{f32,bf16io}`), optional `omni_cloud/plugins/{cuda,vulkan,mock}` (`OFF` by default), `nexus_gpu_pipeline_forward`, adaptive `tile_grain`, and symmetric 2+2 `ParetoRoute` CPU/GPU probing with immediate pool wakeup on unpark.
+- **`NXAR v8 FAST_HIST`, Native `DELTA_BP_EX`, Incremental Vault & Masked GQA (`native/nexus_nexter.cpp`, `native/nexus_kv_kernels.cpp`, `disk_context/`):** `nexus_rans_lohi_encode_bf16_ex` (`FORCE_V8 | FAST_HIST`, dynamic env overrides), native `nexus_delta_bp_{encode,decode}_bf16_ex` (`P3/P4` + `verify_crc`), incremental `nexus_vault_compact_copy_step`, and `nexus_disk_kv_attend64_masked_f32` / `nexus_zexp_compact_attend_page_gqa_f32_u64`.
+- **`SHM v3` Dual-Ring `NXC2`, Native `SpecTree`, Multimodal & Continuous Batching (`omni_cloud/src/cloud/`, `native/nexus_sam.cpp`, `nexus/`):** `NSHR` dual-ring (`kNxc2FlagShmRef=0x4000u`, auth + `0x18` boomerang/self-hop), native `nexus_spec_{jacobi_record,ngram_record,build_tree,verify_tree_exact_f32}`, zero-copy `Bipartite_ToMe`, `SpatioTemporalCache3D` (BF16 knots), and opt-in `PagedContinuousBatchScheduler` (`eviction_policy`: `lru|lfu|cost_aware`, `nexus_sched_*` gauges).
+
+### Prior v38.0 HELIOS Baseline Summary
 
 **NEXUS v38.0 HELIOS (`nexus/_version.py`: `38.0.0`, `HELIOS`) advances v37.0 SOLARIS across lock-free scheduling, multi-ISA quantization, OpenCL fusion, Plugin ABI v2, hyper-storage compaction, distributed C++20 pipelines, speculative verification, and multi-model serving:**
 - **Lock-free `NexusSpinPool` & Portable Wait Primitives (`native/nexus_io_portable.hpp`, `native/nexus_xplane.cpp`):** Packed 64-bit `job_state_` `(epoch << 16) | in_flight` stealing (`parallel_for_[decode_]steal_min`), `NexusWaitWord` (`WaitOnAddress` / `SYS_futex`), `kDefaultBarrierSpinUs=200`, `kDefaultIdleSpinUs=300`, `wait_static_zero` `1500 us` contention cooldown, woken-worker spin recovery after closed steal epochs, plus C-ABI `nexus_pool_set_idle_spin_us_v1` and `nexus_pool_park_v1`.
@@ -9,7 +17,7 @@
 
 ---
 
-## Unified NEXUS v38.0 HELIOS System Overview
+## Unified NEXUS v39.0 ECLIPSE System Overview
 
 ```mermaid
 flowchart TB

@@ -39,8 +39,23 @@ inline constexpr uint8_t  kNxc2FlagFp32Y          = 1u << 1;
 inline constexpr uint8_t  kNxc2FlagCrc32Valid     = 1u << 2;
 inline constexpr uint8_t  kNxc2FlagErr            = 1u << 7;
 inline constexpr uint16_t kNxc2FlagSigned         = 0x8000u;
+inline constexpr uint16_t kNxc2FlagShmRef         = 0x4000u;
 inline constexpr uint8_t  kNxc2SigSchemeHmacSha256 = 0x01u;
 inline constexpr size_t   kNxc2HmacTagBytes       = 32u;
+
+inline constexpr uint8_t  kNxc2PipeFlagStream      = 1u << 0;
+inline constexpr uint8_t  kNxc2PipeFlagCredits     = 1u << 1;
+inline constexpr uint8_t  kNxc2PipeFlagShmZeroCopy = 1u << 2;
+
+inline constexpr uint32_t pack_pipe_stream_mb(uint16_t stream_id, uint16_t microbatch_idx) noexcept {
+    return (static_cast<uint32_t>(stream_id) << 16u) | static_cast<uint32_t>(microbatch_idx);
+}
+inline constexpr uint16_t pipe_stream_id(uint32_t rsv) noexcept {
+    return static_cast<uint16_t>(rsv >> 16u);
+}
+inline constexpr uint16_t pipe_microbatch_idx(uint32_t rsv) noexcept {
+    return static_cast<uint16_t>(rsv & 0xFFFFu);
+}
 
 enum class Nxc2Op : uint8_t {
     Ping            = 1,     // Handshake: returns worker capabilities + full residency bitset
@@ -161,6 +176,60 @@ struct alignas(64) Nxc2ShmControl {
 };
 static_assert(sizeof(Nxc2ShmControl) == 192u, "Nxc2ShmControl must be 3 cache lines (192 bytes)");
 
+// Shared-Memory v3 dual-ring zero-copy layout (`kNxc2ShmRingMagic`, 16 req + 16 rsp slots, 64B-aligned arena).
+inline constexpr uint32_t kNxc2ShmRingMagic            = 0x5248534Eu;  // "NSHR"
+inline constexpr uint32_t kNxc2ShmRingVersion          = 3u;
+inline constexpr uint32_t kNxc2ShmRingSlots            = 16u;
+inline constexpr uint32_t kNxc2ShmRingMask             = kNxc2ShmRingSlots - 1u;
+inline constexpr uint32_t kNxc2ShmRingArenaAlign       = 64u;
+inline constexpr uint32_t kNxc2ShmRingSmallSliceBytes  = 1u * 1024u * 1024u;  // 1 MiB dedicated per slot
+inline constexpr uint32_t kNxc2ShmRingLargeOffset      = kNxc2ShmRingSlots * kNxc2ShmRingSmallSliceBytes;
+inline constexpr uint32_t kNxc2ShmRingHalfArenaBytes   = kNxc2ShmRingLargeOffset + kNxc2ShmMaxPayloadBytes + 64u;
+inline constexpr uint32_t kNxc2ShmRingSlotFree         = 0u;
+inline constexpr uint32_t kNxc2ShmRingSlotReady        = 1u;
+inline constexpr uint32_t kNxc2ShmRingSlotInFlight     = 2u;
+
+struct alignas(64) Nxc2ShmSlotDesc {
+    std::atomic<uint32_t> state{0};  // 0=FREE, 1=READY, 2=IN_FLIGHT
+    uint32_t arena_offset = 0;       // Byte offset inside the 64B-aligned shared arena
+    uint32_t arena_len = 0;          // Wire payload length at arena_offset (incl. optional 33B MAC header)
+    uint32_t flags = 0;              // Non-zero session_id for multiplexed SHM v3 auth (0=default session)
+    Nxc2Header hdr{};
+    uint8_t pad_[48]{};
+};
+static_assert(sizeof(Nxc2ShmSlotDesc) == 128u, "Nxc2ShmSlotDesc must be 2 cache lines (128 bytes)");
+
+struct alignas(64) Nxc2ShmRingControl {
+    uint32_t magic = kNxc2ShmRingMagic;
+    uint32_t version = kNxc2ShmRingVersion;
+    uint32_t n_slots = kNxc2ShmRingSlots;
+    uint32_t arena_bytes = 2u * kNxc2ShmRingHalfArenaBytes;
+    uint32_t arena_offset = 0;  // 64B-aligned offset from shm base to arena
+    std::atomic<uint32_t> worker_alive{0};
+    std::atomic<uint32_t> req_bell{0};
+    std::atomic<uint32_t> rsp_bell{0};
+    std::atomic<uint32_t> req_large_busy{0};
+    std::atomic<uint32_t> rsp_large_busy{0};
+    std::atomic<uint32_t> rsp_waiters{0};
+    std::atomic<uint32_t> req_slot_free_bell{0};
+    std::atomic<uint32_t> rsp_slot_free_bell{0};
+    std::atomic<uint32_t> next_session_id{1};
+    uint8_t pad0_[8]{};
+
+    alignas(64) std::atomic<uint32_t> req_head{0};
+    uint8_t pad_req_h_[60]{};
+    alignas(64) std::atomic<uint32_t> req_tail{0};
+    uint8_t pad_req_t_[60]{};
+    alignas(64) std::atomic<uint32_t> rsp_head{0};
+    uint8_t pad_rsp_h_[60]{};
+    alignas(64) std::atomic<uint32_t> rsp_tail{0};
+    uint8_t pad_rsp_t_[60]{};
+
+    alignas(64) Nxc2ShmSlotDesc req_slots[kNxc2ShmRingSlots]{};
+    alignas(64) Nxc2ShmSlotDesc rsp_slots[kNxc2ShmRingSlots]{};
+};
+static_assert(sizeof(Nxc2ShmRingControl) == 4416u, "Nxc2ShmRingControl must be 69 cache lines (4416 bytes)");
+
 struct NexusCloudConfig {
     std::vector<std::string> endpoints;   // e.g. "127.0.0.1:9100", "tcp://127.0.0.1:9100", "shm://NexusCloud0"
     uint32_t n_layers = 40u;
@@ -173,6 +242,9 @@ struct NexusCloudConfig {
     double local_nvme_ms_per_expert = 1.05;  // Empirical laptop NVMe cost (~4.5 GB/s -> ~1.05 ms / 4.79 MB)
     uint32_t rpc_timeout_ms = 2500u;      // Failover budget before transparent local NVMe fallback
     uint32_t replicate_queue_cap = 128u;
+    bool require_auth = false;
+    std::string cluster_secret;
+    std::string node_id = "nx-coordinator";
 };
 
 struct NexusCloudStats {
@@ -279,6 +351,7 @@ public:
     NexusCloudStats stats() const noexcept;
 
 private:
+    friend bool run_nexus_cloud_fabric_cpu_tests(std::string* report_out);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -68,6 +68,16 @@ _COMPACT_FLAG_VERIFY_CRC = 1
 _COMPACT_FLAG_FSYNC = 2
 _COMPACT_FLAG_COMMIT = 4
 _COMPACT_FLAG_ALLOW_TRUNCATE = 8
+_COMPACT_FLAG_COPY_ONLY = 16
+
+
+class _NexusVaultCopyCursorC(ctypes.Structure):
+    _fields_ = [
+        ("next_unique_idx", ctypes.c_uint64),
+        ("tmp_write_offset", ctypes.c_uint64),
+        ("max_chunk_bytes", ctypes.c_uint64),
+        ("done", ctypes.c_uint64),
+    ]
 
 
 class _NexusVaultCompactStatsC(ctypes.Structure):
@@ -352,6 +362,7 @@ class LbaKvVault:
         self._meta_lock = threading.RLock()
         self._rw_cond = threading.Condition(self._meta_lock)
         self._write_lock = threading.Lock()
+        self._compact_op_lock = threading.Lock()
         self._handle_lock = threading.Lock()
         self._native_slab_lock = threading.Lock()
 
@@ -2455,6 +2466,246 @@ class LbaKvVault:
         self.checkpoints += 1
         self.compactions += 1
 
+    def _build_native_compact_entries(
+        self, live_snapshot: list[PageRecord]
+    ) -> Optional[Any]:
+        try:
+            import numpy as np
+        except ImportError:
+            return None
+        n = len(live_snapshot)
+        if n > 0xFFFFFFFF:
+            return None
+        for r in live_snapshot:
+            if (
+                r.page_id <= 0
+                or r.page_id > 0xFFFFFFFFFFFFFFFF
+                or r.offset < 0
+                or r.offset > 0xFFFFFFFFFFFFFFFF
+                or not (0 <= r.layer_idx <= 0xFFFFFFFF)
+                or not (0 <= r.logical_bytes <= 0xFFFFFFFF)
+                or not (0 <= r.physical_bytes <= 0xFFFFFFFF)
+                or not (0 <= r.payload_crc32 <= 0xFFFFFFFF)
+                or not (0 <= r.num_kv_heads <= 0xFFFFFFFF)
+                or not (0 <= r.head_dim <= 0xFFFFFFFF)
+                or not (0 <= r.num_tokens <= 0xFFFF)
+                or not (0 <= r.mode_id <= 0xFF)
+                or not (0 <= r.codec_id <= 0xFF)
+            ):
+                return None
+        entry_dt = _get_vault_live_entry_dtype()
+        entries_arr = np.empty(n, dtype=entry_dt)
+        for i, r in enumerate(live_snapshot):
+            row = entries_arr[i]
+            row["page_id"] = r.page_id
+            row["old_offset"] = r.offset
+            row["layer_idx"] = r.layer_idx
+            row["logical_bytes"] = r.logical_bytes
+            row["physical_bytes"] = r.physical_bytes
+            row["payload_crc32"] = r.payload_crc32
+            row["num_kv_heads"] = r.num_kv_heads
+            row["head_dim"] = r.head_dim
+            row["num_tokens"] = r.num_tokens
+            row["pin_count"] = min(65535, max(0, int(r.pin_count)))
+            row["mode_id"] = r.mode_id
+            row["codec_id"] = r.codec_id
+            row["reserved"] = 0
+        return entries_arr
+
+    def _try_native_compact_copy_step(
+        self,
+        live_snapshot: list[PageRecord],
+        *,
+        verify_crc: bool,
+        chunk_bytes: int = _MAX_COALESCE_BYTES,
+    ) -> Optional[tuple[dict[int, int], int]]:
+        """Phase-1 zero-pause native shadow copy into ``context.nxkv.compact.tmp``."""
+        lib = _get_core_lib()
+        if lib is None or not hasattr(lib, "nexus_vault_compact_copy_step"):
+            return None
+        c_fn = _get_ctypes_fn(
+            lib,
+            "nexus_vault_compact_copy_step",
+            ctypes.c_int32,
+            [
+                ctypes.c_char_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(_NexusVaultCopyCursorC),
+                ctypes.c_void_p,
+                ctypes.POINTER(_NexusVaultCompactStatsC),
+            ],
+        )
+        if c_fn is None:
+            return None
+        entries_arr = self._build_native_compact_entries(live_snapshot)
+        if entries_arr is None:
+            return None
+        import numpy as np
+
+        n = len(live_snapshot)
+        new_offs_arr = np.empty(n, dtype=np.uint64)
+        cursor = _NexusVaultCopyCursorC()
+        cursor.next_unique_idx = 0
+        cursor.tmp_write_offset = 0
+        cursor.max_chunk_bytes = max(1, int(chunk_bytes))
+        cursor.done = 0
+        c_flags = _COMPACT_FLAG_COPY_ONLY | (_COMPACT_FLAG_VERIFY_CRC if verify_crc else 0)
+        vault_dir_b = str(self.vault_dir).encode("utf-8")
+        stats = _NexusVaultCompactStatsC()
+        while True:
+            rc = int(
+                c_fn(
+                    vault_dir_b,
+                    entries_arr.ctypes.data if n > 0 else 0,
+                    n,
+                    c_flags,
+                    ctypes.byref(cursor),
+                    new_offs_arr.ctypes.data if n > 0 else 0,
+                    ctypes.byref(stats),
+                )
+            )
+            if rc == -2:
+                raise KVCacheCorruptionError(
+                    f"Native compact copy KV29/CRC failure for page_id={int(stats.fail_page_id)}"
+                )
+            if rc != 0:
+                raise OSError(f"Native nexus_vault_compact_copy_step failed with rc={rc}")
+            if int(cursor.done) != 0:
+                break
+        old_to_new_off: dict[int, int] = {}
+        for rec, new_o_raw in zip(live_snapshot, new_offs_arr.tolist()):
+            old_to_new_off[rec.offset] = int(new_o_raw)
+        return old_to_new_off, int(cursor.tmp_write_offset)
+
+    def _copy_frames_to_tmp(
+        self,
+        records_to_copy: list[PageRecord],
+        slab_tmp: Path,
+        old_to_new_off: dict[int, int],
+        start_new_off: int,
+        *,
+        append: bool,
+        verify_crc: bool,
+        do_fsync: bool,
+    ) -> int:
+        """Coalesced KV29 verified copy into ``slab_tmp`` (fresh create or append)."""
+        unique_by_off: dict[int, PageRecord] = {}
+        for rec in records_to_copy:
+            if rec.offset >= 0 and rec.offset not in old_to_new_off and rec.offset not in unique_by_off:
+                unique_by_off[rec.offset] = rec
+        sorted_unique = sorted(unique_by_off.values(), key=lambda r: r.offset)
+        runs: list[list[PageRecord]] = []
+        if sorted_unique:
+            cur_run = [sorted_unique[0]]
+            run_start = sorted_unique[0].offset
+            run_end = run_start + FRAME_HDR.size + sorted_unique[0].physical_bytes
+            for urec in sorted_unique[1:]:
+                u_len = FRAME_HDR.size + urec.physical_bytes
+                if urec.offset == run_end and (urec.offset + u_len - run_start) <= _MAX_COALESCE_BYTES:
+                    cur_run.append(urec)
+                    run_end = urec.offset + u_len
+                else:
+                    runs.append(cur_run)
+                    cur_run = [urec]
+                    run_start = urec.offset
+                    run_end = run_start + u_len
+            runs.append(cur_run)
+
+        new_off = int(start_new_off)
+        if not runs and append:
+            return new_off
+        write_buf = bytearray()
+        max_run_bytes = max(
+            ((r[-1].offset + FRAME_HDR.size + r[-1].physical_bytes) - r[0].offset for r in runs),
+            default=0,
+        )
+        copy_buf = bytearray(min(_MAX_COALESCE_BYTES, max(1, max_run_bytes))) if runs else bytearray()
+        copy_mv = memoryview(copy_buf)
+        mode = "ab" if append else "wb"
+        with open(self.slab_path, "rb") as src_fp, open(slab_tmp, mode) as dst_fp:
+            for run in runs:
+                run_start = run[0].offset
+                last_r = run[-1]
+                run_len = (last_r.offset + FRAME_HDR.size + last_r.physical_bytes) - run_start
+                if run_len > len(copy_buf):
+                    copy_buf = bytearray(run_len)
+                    copy_mv = memoryview(copy_buf)
+                src_fp.seek(run_start)
+                got = 0
+                while got < run_len:
+                    n_r = src_fp.readinto(copy_mv[got:run_len])
+                    if not n_r:
+                        break
+                    got += n_r
+                if got != run_len:
+                    raise KVCacheCorruptionError(
+                        f"Compact coalesced read truncated at offset={run_start}: "
+                        f"got {got}, expected {run_len}"
+                    )
+                run_mv = copy_mv[:run_len]
+                for rec in run:
+                    frame_len = FRAME_HDR.size + rec.physical_bytes
+                    rel = rec.offset - run_start
+                    frame_mv = run_mv[rel : rel + frame_len]
+                    (
+                        magic,
+                        mode_id,
+                        codec_id,
+                        num_tokens,
+                        num_kv_heads,
+                        head_dim,
+                        _logical_bytes,
+                        physical_bytes,
+                        hdr_page_id,
+                        hdr_crc32,
+                        payload_crc32,
+                    ) = FRAME_HDR.unpack_from(frame_mv, 0)
+                    if magic != FRAME_MAGIC:
+                        raise KVCacheCorruptionError(
+                            f"Compact bad magic {magic!r} for page_id={rec.page_id}"
+                        )
+                    hchk = zlib.crc32(frame_mv[: FRAME_HDR_PREFIX.size])
+                    hchk = zlib.crc32(frame_mv[36:40], hchk) & 0xFFFFFFFF
+                    if hchk != (hdr_crc32 & 0xFFFFFFFF):
+                        raise KVCacheCorruptionError(
+                            f"Compact header CRC32 mismatch for page_id={rec.page_id}"
+                        )
+                    if (
+                        int(hdr_page_id) == 0
+                        or int(physical_bytes) != rec.physical_bytes
+                        or int(mode_id) != rec.mode_id
+                        or int(codec_id) != rec.codec_id
+                        or int(num_tokens) != rec.num_tokens
+                        or int(num_kv_heads) != rec.num_kv_heads
+                        or int(head_dim) != rec.head_dim
+                        or (int(payload_crc32) & 0xFFFFFFFF) != (rec.payload_crc32 & 0xFFFFFFFF)
+                    ):
+                        raise KVCacheCorruptionError(
+                            f"Compact frame identity mismatch for page_id={rec.page_id}"
+                        )
+                    if verify_crc:
+                        payload_mv = frame_mv[FRAME_HDR.size :]
+                        actual_crc = crc32_ieee_fast(payload_mv)
+                        if actual_crc != (int(payload_crc32) & 0xFFFFFFFF):
+                            raise KVCacheCorruptionError(
+                                f"Compact payload CRC32 mismatch for page_id={rec.page_id}"
+                            )
+                    old_to_new_off[rec.offset] = new_off
+                    new_off += frame_len
+                    write_buf.extend(frame_mv)
+                    if len(write_buf) >= _COMPACT_WRITE_BUF_BYTES:
+                        dst_fp.write(write_buf)
+                        write_buf.clear()
+            if write_buf:
+                dst_fp.write(write_buf)
+                write_buf.clear()
+            dst_fp.flush()
+            if do_fsync:
+                _fsync_fd(dst_fp.fileno())
+        return new_off
+
     def compact_vault(
         self,
         *,
@@ -2462,11 +2713,15 @@ class LbaKvVault:
         verify_crc: bool = True,
         fsync: Optional[bool] = None,
     ) -> dict[str, Any]:
-        """Atomically compact ``context.nxkv`` + ``index.nxki`` reclaiming unreferenced dead frames.
+        """3-phase incremental crash-safe compaction of ``context.nxkv`` + ``index.nxki``.
 
-        Preserves BLAKE2b-128 dedup sharing via ``old_to_new_off``, closes all live
-        handles & native ``NexusDiskSlabHandle`` safely on Windows, and uses a
-        2-phase ``compact.commit`` marker (``NXCM2900``) for crash-safe roll-forward.
+        - Phase 1 (zero-pause): shadow copy live frames into ``context.nxkv.compact.tmp``
+          in chunks using ``FILE_SHARE_READ|WRITE|DELETE`` (NO ``_write_lock`` or reader barrier).
+        - Phase 2 (non-blocking): up to 3 delta catch-up rounds for concurrent appends.
+        - Phase 3 (micro-pause): acquire exclusive barrier, flush/close handles, copy any
+          remaining tail delta, remap from *current* ``self._records`` (never resurrecting
+          deletes or losing concurrent appends/pins), fsync ``NXCM2900`` ``compact.commit``,
+          atomically ``os.replace`` slab + WAL, unlink marker, and bump ``_slab_epoch``.
         """
         if self.read_only:
             raise PermissionError("LbaKvVault is opened read-only")
@@ -2489,24 +2744,15 @@ class LbaKvVault:
                 "reason": "flush_timeout",
             }
 
-        with self._write_lock:
-            # Acquire exclusive reader-writer compaction barrier
+        with self._compact_op_lock:
             with self._meta_lock:
-                while self._compacting:
-                    self._rw_cond.wait()
                 if self._closed or self._faulted:
                     raise RuntimeError("LbaKvVault is closed or faulted")
-                self._compacting = True
-                while self._active_readers > 0:
-                    self._rw_cond.wait()
-
                 live_snapshot = sorted(
                     (r.copy() for r in self._records.values()),
                     key=lambda r: (r.layer_idx, r.page_id),
                 )
                 if any(r.offset < 0 for r in live_snapshot):
-                    self._compacting = False
-                    self._rw_cond.notify_all()
                     old_sz = int(self.slab_path.stat().st_size) if self.slab_path.exists() else 0
                     return {
                         "reclaimed_bytes": 0,
@@ -2526,8 +2772,6 @@ class LbaKvVault:
                     else max(0.0, float(old_slab_bytes - unique_live_bytes) / float(old_slab_bytes))
                 )
                 if old_slab_bytes == 0 or dead_ratio < min_ratio:
-                    self._compacting = False
-                    self._rw_cond.notify_all()
                     return {
                         "reclaimed_bytes": 0,
                         "old_slab_bytes": old_slab_bytes,
@@ -2548,9 +2792,6 @@ class LbaKvVault:
             try:
                 free_bytes = int(shutil.disk_usage(self.vault_dir).free)
                 if free_bytes < est_needed:
-                    with self._meta_lock:
-                        self._compacting = False
-                        self._rw_cond.notify_all()
                     return {
                         "reclaimed_bytes": 0,
                         "old_slab_bytes": old_slab_bytes,
@@ -2571,213 +2812,157 @@ class LbaKvVault:
             commit_written = False
             partial_replace_failed = False
             reopen_ok = False
-            try:
-                # Flush live streams before closing for Windows WinError 32 safety
-                if self._write_fp is not None and not self._write_fp.closed:
-                    self._write_fp.flush()
-                    if do_fsync:
-                        _fsync_fd(self._write_fp.fileno())
-                if self._wal_fp is not None and not self._wal_fp.closed:
-                    self._wal_fp.flush()
-                self._close_io_handles()
+            entered_barrier = False
+            handles_closed = False
 
-                # Fast native C++20 compactor when exported by nexus_core DLL
-                try:
-                    native_res = self._try_native_compact_slab(
-                        live_snapshot, verify_crc=verify_crc, do_fsync=do_fsync
+            try:
+                # Phase 1: zero-pause shadow copy into context.nxkv.compact.tmp (NO _write_lock / barrier!)
+                native_p1 = self._try_native_compact_copy_step(
+                    live_snapshot, verify_crc=verify_crc, chunk_bytes=_MAX_COALESCE_BYTES
+                )
+                if native_p1 is not None:
+                    old_to_new_off, new_off = native_p1
+                else:
+                    old_to_new_off = {}
+                    new_off = self._copy_frames_to_tmp(
+                        live_snapshot,
+                        slab_tmp,
+                        old_to_new_off,
+                        0,
+                        append=False,
+                        verify_crc=verify_crc,
+                        do_fsync=False,
                     )
-                except _CompactPartialReplaceError:
-                    partial_replace_failed = True
-                    commit_written = True
-                    self._faulted = True
-                    raise
-                if native_res is not None:
-                    old_to_new_off_n, new_records_n, new_off_n = native_res
+
+                # Phase 2: non-blocking tail delta catch-up (up to 3 rounds, NO _write_lock / barrier!)
+                for _round in range(3):
                     with self._meta_lock:
-                        self._remap_compacted_metadata_locked(
-                            old_to_new_off_n, new_records_n, new_off_n
+                        delta_recs = [
+                            r.copy()
+                            for r in self._records.values()
+                            if r.offset >= 0 and r.offset not in old_to_new_off
+                        ]
+                    if not delta_recs:
+                        break
+                    new_off = self._copy_frames_to_tmp(
+                        delta_recs,
+                        slab_tmp,
+                        old_to_new_off,
+                        new_off,
+                        append=True,
+                        verify_crc=verify_crc,
+                        do_fsync=False,
+                    )
+
+                # Phase 3: micro-pause exclusive barrier + atomic swap remapping from current self._records
+                with self._write_lock:
+                    with self._meta_lock:
+                        while self._compacting:
+                            self._rw_cond.wait()
+                        if self._closed or self._faulted:
+                            raise RuntimeError("LbaKvVault is closed or faulted")
+                        self._compacting = True
+                        entered_barrier = True
+                        while self._active_readers > 0:
+                            self._rw_cond.wait()
+                        cur_snapshot = sorted(
+                            (r.copy() for r in self._records.values()),
+                            key=lambda r: (r.layer_idx, r.page_id),
                         )
+
+                    if any(r.offset < 0 for r in cur_snapshot):
+                        old_sz = int(self.slab_path.stat().st_size) if self.slab_path.exists() else 0
+                        return {
+                            "reclaimed_bytes": 0,
+                            "old_slab_bytes": old_sz,
+                            "new_slab_bytes": old_sz,
+                            "live_pages": len(cur_snapshot),
+                            "dedup_frames": len(self._phys_refcount),
+                            "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+                            "skipped": True,
+                            "reason": "unmaterialized_record",
+                        }
+
+                    # Flush live streams before closing for Windows WinError 32 safety
+                    if self._write_fp is not None and not self._write_fp.closed:
+                        self._write_fp.flush()
+                        if do_fsync:
+                            _fsync_fd(self._write_fp.fileno())
+                    if self._wal_fp is not None and not self._wal_fp.closed:
+                        self._wal_fp.flush()
+                    old_slab_bytes = int(self.slab_path.stat().st_size) if self.slab_path.exists() else old_slab_bytes
+                    self._close_io_handles()
+                    handles_closed = True
+
+                    # Copy any final delta frames appended between Phase 2 and Phase 3 barrier
+                    tail_delta = [r for r in cur_snapshot if r.offset not in old_to_new_off]
+                    if tail_delta:
+                        new_off = self._copy_frames_to_tmp(
+                            tail_delta,
+                            slab_tmp,
+                            old_to_new_off,
+                            new_off,
+                            append=True,
+                            verify_crc=verify_crc,
+                            do_fsync=do_fsync,
+                        )
+                    elif do_fsync and slab_tmp.is_file():
+                        with open(slab_tmp, "r+b") as sfp:
+                            _fsync_fd(sfp.fileno())
+
+                    # Remap from CURRENT self._records so deletes/appends/pins are never lost
+                    new_records: list[PageRecord] = []
+                    for rec in cur_snapshot:
+                        updated = rec.copy()
+                        updated.offset = old_to_new_off[rec.offset]
+                        new_records.append(updated)
+
+                    wal_len, wal_crc = self._write_wal_records_streaming(
+                        wal_tmp, new_records, do_fsync=do_fsync
+                    )
+
+                    # Write 28B NXCM2900 commit marker (fsynced before replace) for crash-safe roll-forward
+                    with open(self.compact_commit_path, "wb") as cfp:
+                        cfp.write(
+                            COMPACT_COMMIT_STRUCT.pack(
+                                COMPACT_COMMIT_MAGIC, new_off, wal_len, wal_crc
+                            )
+                        )
+                        cfp.flush()
+                        if do_fsync:
+                            _fsync_fd(cfp.fileno())
+                    _fsync_dir(self.vault_dir)
+                    commit_written = True
+
+                    slab_replaced = False
+                    try:
+                        os.replace(slab_tmp, self.slab_path)
+                        slab_replaced = True
+                        os.replace(wal_tmp, self.wal_path)
+                    except OSError:
+                        if slab_replaced:
+                            # Never reopen NEW slab with OLD WAL — leave compact.commit for roll-forward!
+                            partial_replace_failed = True
+                            self._faulted = True
+                        raise
+                    _fsync_dir(self.vault_dir)
+                    self.compact_commit_path.unlink(missing_ok=True)
+                    _fsync_dir(self.vault_dir)
+                    commit_written = False
+
+                    with self._meta_lock:
+                        self._remap_compacted_metadata_locked(old_to_new_off, new_records, new_off)
                         reopen_ok = True
+
                     return {
-                        "reclaimed_bytes": max(0, old_slab_bytes - new_off_n),
+                        "reclaimed_bytes": max(0, old_slab_bytes - new_off),
                         "old_slab_bytes": old_slab_bytes,
-                        "new_slab_bytes": new_off_n,
-                        "live_pages": len(new_records_n),
-                        "dedup_frames": len(old_to_new_off_n),
+                        "new_slab_bytes": new_off,
+                        "live_pages": len(new_records),
+                        "dedup_frames": len({r.offset for r in new_records}),
                         "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
                         "skipped": False,
                     }
-
-                # Phase 1: coalesced sequential batch reads into reusable 16 MiB buffer + 4 MiB writes
-                unique_by_off: dict[int, PageRecord] = {}
-                for rec in live_snapshot:
-                    if rec.offset not in unique_by_off:
-                        unique_by_off[rec.offset] = rec
-
-                sorted_unique = sorted(unique_by_off.values(), key=lambda r: r.offset)
-                runs: list[list[PageRecord]] = []
-                if sorted_unique:
-                    cur_run = [sorted_unique[0]]
-                    run_start = sorted_unique[0].offset
-                    run_end = run_start + FRAME_HDR.size + sorted_unique[0].physical_bytes
-                    for urec in sorted_unique[1:]:
-                        u_len = FRAME_HDR.size + urec.physical_bytes
-                        if urec.offset == run_end and (urec.offset + u_len - run_start) <= _MAX_COALESCE_BYTES:
-                            cur_run.append(urec)
-                            run_end = urec.offset + u_len
-                        else:
-                            runs.append(cur_run)
-                            cur_run = [urec]
-                            run_start = urec.offset
-                            run_end = run_start + u_len
-                    runs.append(cur_run)
-
-                old_to_new_off: dict[int, int] = {}
-                new_off = 0
-                write_buf = bytearray()
-                max_run_bytes = max(
-                    (
-                        (r[-1].offset + FRAME_HDR.size + r[-1].physical_bytes) - r[0].offset
-                        for r in runs
-                    ),
-                    default=0,
-                )
-                copy_buf = bytearray(min(_MAX_COALESCE_BYTES, max(1, max_run_bytes))) if runs else bytearray()
-                copy_mv = memoryview(copy_buf)
-                with open(self.slab_path, "rb") as src_fp, open(slab_tmp, "wb") as dst_fp:
-                    for run in runs:
-                        run_start = run[0].offset
-                        last_r = run[-1]
-                        run_len = (last_r.offset + FRAME_HDR.size + last_r.physical_bytes) - run_start
-                        if run_len > len(copy_buf):
-                            copy_buf = bytearray(run_len)
-                            copy_mv = memoryview(copy_buf)
-                        src_fp.seek(run_start)
-                        got = 0
-                        while got < run_len:
-                            n_r = src_fp.readinto(copy_mv[got:run_len])
-                            if not n_r:
-                                break
-                            got += n_r
-                        if got != run_len:
-                            raise KVCacheCorruptionError(
-                                f"Compact coalesced read truncated at offset={run_start}: "
-                                f"got {got}, expected {run_len}"
-                            )
-                        run_mv = copy_mv[:run_len]
-                        for rec in run:
-                            frame_len = FRAME_HDR.size + rec.physical_bytes
-                            rel = rec.offset - run_start
-                            frame_mv = run_mv[rel : rel + frame_len]
-                            (
-                                magic,
-                                mode_id,
-                                codec_id,
-                                num_tokens,
-                                num_kv_heads,
-                                head_dim,
-                                _logical_bytes,
-                                physical_bytes,
-                                hdr_page_id,
-                                hdr_crc32,
-                                payload_crc32,
-                            ) = FRAME_HDR.unpack_from(frame_mv, 0)
-                            if magic != FRAME_MAGIC:
-                                raise KVCacheCorruptionError(
-                                    f"Compact bad magic {magic!r} for page_id={rec.page_id}"
-                                )
-                            hchk = zlib.crc32(frame_mv[: FRAME_HDR_PREFIX.size])
-                            hchk = zlib.crc32(frame_mv[36:40], hchk) & 0xFFFFFFFF
-                            if hchk != (hdr_crc32 & 0xFFFFFFFF):
-                                raise KVCacheCorruptionError(
-                                    f"Compact header CRC32 mismatch for page_id={rec.page_id}"
-                                )
-                            if (
-                                int(hdr_page_id) == 0
-                                or int(physical_bytes) != rec.physical_bytes
-                                or int(mode_id) != rec.mode_id
-                                or int(codec_id) != rec.codec_id
-                                or int(num_tokens) != rec.num_tokens
-                                or int(num_kv_heads) != rec.num_kv_heads
-                                or int(head_dim) != rec.head_dim
-                                or (int(payload_crc32) & 0xFFFFFFFF) != (rec.payload_crc32 & 0xFFFFFFFF)
-                            ):
-                                raise KVCacheCorruptionError(
-                                    f"Compact frame identity mismatch for page_id={rec.page_id}"
-                                )
-                            if verify_crc:
-                                payload_mv = frame_mv[FRAME_HDR.size :]
-                                actual_crc = crc32_ieee_fast(payload_mv)
-                                if actual_crc != (int(payload_crc32) & 0xFFFFFFFF):
-                                    raise KVCacheCorruptionError(
-                                        f"Compact payload CRC32 mismatch for page_id={rec.page_id}"
-                                    )
-                            old_to_new_off[rec.offset] = new_off
-                            new_off += frame_len
-                            write_buf.extend(frame_mv)
-                            if len(write_buf) >= _COMPACT_WRITE_BUF_BYTES:
-                                dst_fp.write(write_buf)
-                                write_buf.clear()
-                    if write_buf:
-                        dst_fp.write(write_buf)
-                        write_buf.clear()
-                    dst_fp.flush()
-                    if do_fsync:
-                        _fsync_fd(dst_fp.fileno())
-
-                new_records: list[PageRecord] = []
-                for rec in live_snapshot:
-                    updated = rec.copy()
-                    updated.offset = old_to_new_off[rec.offset]
-                    new_records.append(updated)
-
-                wal_len, wal_crc = self._write_wal_records_streaming(
-                    wal_tmp, new_records, do_fsync=do_fsync
-                )
-
-                # Phase 2: write commit marker (fsynced before replace), atomically replace both files
-                with open(self.compact_commit_path, "wb") as cfp:
-                    cfp.write(
-                        COMPACT_COMMIT_STRUCT.pack(
-                            COMPACT_COMMIT_MAGIC, new_off, wal_len, wal_crc
-                        )
-                    )
-                    cfp.flush()
-                    if do_fsync:
-                        _fsync_fd(cfp.fileno())
-                _fsync_dir(self.vault_dir)
-                commit_written = True
-
-                slab_replaced = False
-                try:
-                    os.replace(slab_tmp, self.slab_path)
-                    slab_replaced = True
-                    os.replace(wal_tmp, self.wal_path)
-                except OSError:
-                    if slab_replaced:
-                        # Never reopen NEW slab with OLD WAL — leave compact.commit for roll-forward!
-                        partial_replace_failed = True
-                        self._faulted = True
-                    raise
-                _fsync_dir(self.vault_dir)
-                self.compact_commit_path.unlink(missing_ok=True)
-                _fsync_dir(self.vault_dir)
-                commit_written = False
-
-                # Remap in-memory metadata & dedup tables atomically
-                with self._meta_lock:
-                    self._remap_compacted_metadata_locked(old_to_new_off, new_records, new_off)
-                    reopen_ok = True
-
-                return {
-                    "reclaimed_bytes": max(0, old_slab_bytes - new_off),
-                    "old_slab_bytes": old_slab_bytes,
-                    "new_slab_bytes": new_off,
-                    "live_pages": len(new_records),
-                    "dedup_frames": len(old_to_new_off),
-                    "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
-                    "skipped": False,
-                }
             finally:
                 if not commit_written and not reopen_ok:
                     for tp in (slab_tmp, wal_tmp):
@@ -2785,11 +2970,12 @@ class LbaKvVault:
                             tp.unlink(missing_ok=True)
                         except OSError:
                             pass
-                if not self._closed and not partial_replace_failed:
-                    self._open_io_handles()
-                with self._meta_lock:
-                    self._compacting = False
-                    self._rw_cond.notify_all()
+                if entered_barrier:
+                    if handles_closed and not self._closed and not partial_replace_failed:
+                        self._open_io_handles()
+                    with self._meta_lock:
+                        self._compacting = False
+                        self._rw_cond.notify_all()
 
     # ------------------------------------------------------------------
     # Atomic WAL checkpointing (C5-safe), stats, and clean close

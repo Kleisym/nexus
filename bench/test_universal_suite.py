@@ -2991,11 +2991,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "38.0.0"
-    assert ver.CODENAME == "HELIOS"
-    assert ver.VERSION_LABEL == "NEXUS v38.0 HELIOS"
-    assert nexus.__version__ == "38.0.0"
-    assert cli_mod.__CLI_VERSION__ == "38.0.0"
+    assert ver.__version__ == "39.0.0"
+    assert ver.CODENAME == "ECLIPSE"
+    assert ver.VERSION_LABEL == "NEXUS v39.0 ECLIPSE"
+    assert nexus.__version__ == "39.0.0"
+    assert cli_mod.__CLI_VERSION__ == "39.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3003,8 +3003,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "38.0.0" and rh["codename"] == "HELIOS"
-        assert rs["version"] == "38.0.0" and rs["codename"] == "HELIOS"
+        assert rh["version"] == "39.0.0" and rh["codename"] == "ECLIPSE"
+        assert rs["version"] == "39.0.0" and rs["codename"] == "ECLIPSE"
     except ImportError:
         pass
 
@@ -3581,8 +3581,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "38.0.0" and CODENAME == "HELIOS"
-    assert nexus.__version__ == "38.0.0"
+    assert __version__ == "39.0.0" and CODENAME == "ECLIPSE"
+    assert nexus.__version__ == "39.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -4937,3 +4937,321 @@ def test_60_v38_modelpool_prefetch_vram_dedup_and_onnx() -> None:
     assert tuple(lg3.shape) == (2, 3, 2, 12)
     sp3 = st.sample_step(h3, temperature=0.8, top_k=4)
     assert tuple(sp3.shape) == (2, 3, 2)
+
+
+# ---------------------------------------------------------------------------
+# 61. v39.0 ECLIPSE — Pool v2, Fused Q4_0_4X4 SwiGLU/QKV, In-Place Repack & HEAD v2
+# ---------------------------------------------------------------------------
+
+
+def test_61_v39_pool_v2_fused_q4_4x4_and_inplace_repack() -> None:
+    from nexus import native_ffi as ffi
+
+    _require_native(ffi)
+    assert ffi.pool_decode_threads_v2() >= 1
+    assert ffi.pool_get_idle_spin_us_v1() >= 0
+
+    rng = np.random.default_rng(3961)
+    H, I = 256, 128
+    wg = rng.standard_normal((I, H), dtype=np.float32) * 0.04
+    wu = rng.standard_normal((I, H), dtype=np.float32) * 0.04
+    wd = rng.standard_normal((H, I), dtype=np.float32) * 0.04
+    wq = rng.standard_normal((128, H), dtype=np.float32) * 0.04
+    wk = rng.standard_normal((64, H), dtype=np.float32) * 0.04
+    wv = rng.standard_normal((64, H), dtype=np.float32) * 0.04
+
+    qg = ffi.QuantMatrix.from_f32(wg, qtype=ffi.NEXUS_QTYPE_Q4_0)
+    qu = ffi.QuantMatrix.from_f32(wu, qtype=ffi.NEXUS_QTYPE_Q4_0)
+    qd = ffi.QuantMatrix.from_f32(wd, qtype=ffi.NEXUS_QTYPE_Q4_0)
+    qq = ffi.QuantMatrix.from_f32(wq, qtype=ffi.NEXUS_QTYPE_Q4_0)
+    qk = ffi.QuantMatrix.from_f32(wk, qtype=ffi.NEXUS_QTYPE_Q4_0)
+    qv = ffi.QuantMatrix.from_f32(wv, qtype=ffi.NEXUS_QTYPE_Q4_0)
+
+    # In-place round-trip parity vs out-of-place repack
+    g_oop = ffi.quant_repack_q4_0_to_4x4(qg.data, I, H)
+    g_inp = bytearray(qg.data)
+    assert ffi.quant_repack_q4_0_to_4x4_inplace(g_inp, I, H) is True
+    assert bytes(g_inp) == bytes(g_oop)
+    assert ffi.quant_unpack_4x4_to_q4_0_inplace(g_inp, I, H) is True
+    assert bytes(g_inp) == bytes(qg.data)
+
+    u_4x4 = ffi.quant_repack_q4_0_to_4x4(qu.data, I, H)
+    q_4x4 = ffi.quant_repack_q4_0_to_4x4(qq.data, 128, H)
+    k_4x4 = ffi.quant_repack_q4_0_to_4x4(qk.data, 64, H)
+    v_4x4 = ffi.quant_repack_q4_0_to_4x4(qv.data, 64, H)
+
+    qm_g = ffi.QuantMatrix(g_oop, I, H, ffi.NEXUS_QTYPE_Q4_0_4X4)
+    qm_u = ffi.QuantMatrix(u_4x4, I, H, ffi.NEXUS_QTYPE_Q4_0_4X4)
+    qm_q = ffi.QuantMatrix(q_4x4, 128, H, ffi.NEXUS_QTYPE_Q4_0_4X4)
+    qm_k = ffi.QuantMatrix(k_4x4, 64, H, ffi.NEXUS_QTYPE_Q4_0_4X4)
+    qm_v = ffi.QuantMatrix(v_4x4, 64, H, ffi.NEXUS_QTYPE_Q4_0_4X4)
+
+    for M in (1, 4):
+        x = rng.standard_normal((M, H), dtype=np.float32)
+        rg = qm_g.gemm(x)
+        ru = qm_u.gemm(x)
+        href = (rg / (1.0 + np.exp(-rg))) * ru
+        hexact = ffi.q4_0_4x4_gate_up_swiglu_f32(g_oop, u_4x4, I, H, x, fast_silu=False)
+        hfast = ffi.q4_0_4x4_gate_up_swiglu_f32(g_oop, u_4x4, I, H, x, fast_silu=True)
+        assert hexact is not None and hfast is not None
+        assert float(np.max(np.abs(hexact - href))) < 1e-4
+        assert float(np.max(np.abs(hfast - href))) < 1e-3
+
+        oq, ok, ov = ffi.q4_0_4x4_qkv_f32(q_4x4, 128, k_4x4, 64, v_4x4, 64, H, x)
+        assert float(np.max(np.abs(oq - qm_q.gemm(x)))) < 1e-4
+        assert float(np.max(np.abs(ok - qm_k.gemm(x)))) < 1e-4
+        assert float(np.max(np.abs(ov - qm_v.gemm(x)))) < 1e-4
+
+        y_v2, _ = ffi.sparse_ffn_q4_0_v2(qg.data, qu.data, qd.data, H, I, x, tau=0.0)
+        y_4x4, act = ffi.sparse_ffn_q4_0_4x4_v2(g_oop, u_4x4, qd.data, H, I, x, tau_gate=0.0, tau_out=0.0)
+        assert y_4x4 is not None and act > 0
+        assert float(np.max(np.abs(y_4x4 - y_v2))) < 1e-4
+
+    # Q4_0_4X4 HEAD v2 hybrid exact Top-16 parity
+    V, C, K = 1024, 256, 16
+    hw = rng.standard_normal((V, C), dtype=np.float32) * 0.04
+    hq = ffi.QuantMatrix.from_f32(hw, qtype=ffi.NEXUS_QTYPE_Q4_0)
+    h4x4 = ffi.quant_repack_q4_0_to_4x4(hq.data, V, C)
+    hmat = ffi.QuantMatrix(h4x4, V, C, ffi.NEXUS_QTYPE_Q4_0_4X4)
+    xh = np.full((2, C), 0.01, dtype=np.float32)
+    xh[:, :32] = rng.standard_normal((2, 32), dtype=np.float32) * 3.0
+    yref = hmat.gemm(xh)
+    idx = ffi.q4_head_index_build_4x4_v2(
+        h4x4, V, C, low_rank_r=16,
+        mode_flags=ffi.NEXUS_Q4_HEAD_MODE_ORTHO | ffi.NEXUS_Q4_HEAD_MODE_OUTLIER_GROUPS,
+    )
+    assert idx is not None
+    try:
+        ids, scs, st = ffi.head_q4_0_4x4_certified_topk_v2(h4x4, V, C, xh, topk=K, index_handle=idx)
+        for m in range(2):
+            ord_idx = np.argsort(-yref[m], kind="stable")[:K]
+            assert np.array_equal(ids[m], ord_idx.astype(np.int32))
+            assert float(np.max(np.abs(scs[m] - yref[m, ord_idx]))) < 1e-4
+        assert 0.0 <= st["pruned_pct"] <= 100.0
+    finally:
+        ffi.q4_head_index_free(idx)
+
+
+# ---------------------------------------------------------------------------
+# 62. v39.0 ECLIPSE — NXAR v8 encode_bf16_ex (FAST_HIST) & DELTA_BP_EX (P3/P4/CRC)
+# ---------------------------------------------------------------------------
+
+
+def test_62_v39_nxar_v8_fast_encode_and_delta_bp_ex() -> None:
+    from nexus import native_ffi as ffi
+    from disk_context import codecs as dc_codecs
+
+    _require_native(ffi)
+    rng = np.random.default_rng(3962)
+    w_bf = _fp32_to_bf16_u16(rng.standard_normal(65536, dtype=np.float32) * 0.04)
+    flags = ffi.NEXUS_NXAR_ENC_FORCE_V8 | ffi.NEXUS_NXAR_ENC_FAST_HIST
+    blob = ffi.rans_lohi_encode_bf16_ex(w_bf, flags=flags)
+    assert blob is not None and len(blob) >= 29 and blob[12] == 0xFD
+    dec = ffi.rans_lohi_decode_bf16(blob, w_bf.size)
+    assert np.array_equal(dec, w_bf)
+
+    # DELTA_BP_EX P3, P4, P3|P4 + CRC tamper rejection
+    H, T, D = 2, 32, 32
+    t_idx = np.arange(T, dtype=np.float32)[None, :, None]
+    d_idx = np.arange(D, dtype=np.float32)[None, None, :]
+    k_u16 = _fp32_to_bf16_u16(0.5 + 0.01 * t_idx + 0.002 * d_idx + rng.standard_normal((H, T, D), dtype=np.float32) * 0.004)
+    v_u16 = _fp32_to_bf16_u16(-0.3 + 0.015 * t_idx - 0.001 * d_idx + rng.standard_normal((H, T, D), dtype=np.float32) * 0.004)
+    for pm in (ffi.NEXUS_DB_PRED_MASK_P3, ffi.NEXUS_DB_PRED_MASK_P4, ffi.NEXUS_DB_PRED_MASK_P3 | ffi.NEXUS_DB_PRED_MASK_P4):
+        db = ffi.delta_bp_encode_bf16_ex(k_u16, v_u16, H, T, D, pred_mask=pm)
+        assert db is not None and len(db) >= 16 and db[:8] == b"NXDB3001"
+        kr, vr = ffi.delta_bp_decode_bf16_ex(db, H, T, D, split_kv=True, verify_crc=True)
+        assert np.array_equal(kr, k_u16) and np.array_equal(vr, v_u16)
+        kr2, vr2 = ffi.delta_bp_decode_bf16_ex(db, H, T, D, split_kv=True, verify_crc=False)
+        assert np.array_equal(kr2, k_u16) and np.array_equal(vr2, v_u16)
+        tampered = bytearray(db)
+        tampered[-1] ^= 0x01
+        assert ffi.delta_bp_decode_bf16_ex(bytes(tampered), H, T, D, split_kv=True, verify_crc=True) is None
+
+    # Verify disk_context.codecs zero-concat encode/decode roundtrip
+    cid, dc_blob = dc_codecs._encode_delta_bp(k_u16, v_u16, allow_lzma=False, predictors=(3, 4))
+    assert dc_blob is not None and cid > 0
+    dk, dv = dc_codecs._decode_delta_bp(memoryview(dc_blob), H, T, D, is_u32=False, verify_crc=True)
+    assert np.array_equal(dk, k_u16) and np.array_equal(dv, v_u16)
+
+
+# ---------------------------------------------------------------------------
+# 63. v39.0 ECLIPSE — Incremental Vault Compaction & Masked GQA Disk Attention
+# ---------------------------------------------------------------------------
+
+
+def test_63_v39_incremental_vault_compact_and_masked_gqa(tmp_path: Path) -> None:
+    from disk_context import DiskContextConfig, DiskContextStore
+
+    rng = np.random.default_rng(3963)
+    cfg = DiskContextConfig.zero_ram_exact(vault_dir=tmp_path / "v39_vault", page_size=32)
+    with DiskContextStore(num_kv_heads=2, head_dim=32, config=cfg) as store:
+        ks, vs = [], []
+        for _ in range(8):
+            k = _fp32_to_bf16_u16(rng.standard_normal((2, 32, 32), dtype=np.float32) * 0.15)
+            v = _fp32_to_bf16_u16(rng.standard_normal((2, 32, 32), dtype=np.float32) * 0.15)
+            ks.append(k)
+            vs.append(v)
+            store.append(k, v)
+        store.flush_to_disk()
+        store.crop(128)
+        store.flush_to_disk()
+        rep = store.compact_vault(min_dead_ratio=0.2, fsync=False)
+        assert not rep.get("skipped", True) and rep["reclaimed_bytes"] > 0
+        assert store.verify_all_crc32(raise_on_error=False)["failed_pages"] == 0
+        # Masked GQA attend parity vs exact BF16 reference
+        q = rng.standard_normal((4, 2, 32), dtype=np.float32) * 0.3
+        inv_sd = float(1.0 / np.sqrt(32.0))
+        o_ref, _ = store.attend(q, eps_mass=0.0, use_cert_prune=False, inv_sqrt_d=inv_sd)
+        o_prn, _ = store.attend(q, eps_mass=1e-4, use_cert_prune=True, inv_sqrt_d=inv_sd)
+        assert np.all(np.isfinite(o_ref)) and np.all(np.isfinite(o_prn))
+        assert float(np.max(np.abs(o_prn - o_ref))) < 1e-2
+        for pi in range(4):
+            kp, vp = store.get_page_bf16_u16(pi)
+            assert np.array_equal(kp, ks[pi]) and np.array_equal(vp, vs[pi])
+
+
+# ---------------------------------------------------------------------------
+# 64. v39.0 ECLIPSE — OpenCL BF16-IO Quant, Zero-Spill & Pareto Hysteresis
+# ---------------------------------------------------------------------------
+
+
+def test_64_v39_opencl_bf16io_quant_and_pareto_hysteresis() -> None:
+    from nexus import native_ffi as ffi
+
+    if not ffi.cloud_available:
+        pytest.skip("nexus_cloud shared library not available")
+    rng = np.random.default_rng(3964)
+    rows, cols = 256, 256
+    w_f32 = rng.standard_normal((rows, cols), dtype=np.float32) * 0.04
+    h = ffi.NexusCloudHandle("gpu://opencl:0")
+    try:
+        assert h.get_max_spill() == 0
+        for qtype in (ffi.NEXUS_QTYPE_Q4_0, ffi.NEXUS_QTYPE_Q8_0):
+            qm = ffi.QuantMatrix.from_f32(w_f32, qtype=qtype)
+            tid = h.put_tensor_quant(qtype, qm.data, rows, cols)
+            for M in (1, 8):
+                x = rng.standard_normal((M, cols), dtype=np.float32)
+                x_bf16 = _fp32_to_bf16_u16(x)
+                y_f32 = h.linear_quant_f32(tid, qtype, x, rows, cols)
+                y_bf16_u16 = h.linear_quant_bf16io(tid, qtype, x_bf16, rows, cols)
+                y_bf16 = (y_bf16_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+                cos = float(np.dot(y_f32.ravel(), y_bf16.ravel()) / max(np.linalg.norm(y_f32) * np.linalg.norm(y_bf16), 1e-12))
+                assert cos > 0.999
+        assert h.get_max_spill() == 0
+    finally:
+        h.close()
+
+    # Check ParetoRoute hysteresis stability on split=auto
+    sh = ffi.NexusCloudHandle(f"gpu://opencl:0?split=auto,cpu://avx2:{max(1, ffi.get_num_threads())}")
+    try:
+        tid_s = sh.put_tensor_bf16(_fp32_to_bf16_u16(w_f32), tensor_id=9101)
+        x8 = rng.standard_normal((8, cols), dtype=np.float32)
+        for _ in range(12):
+            y = sh.linear_f32(tid_s, x8, rows, cols)
+            assert np.all(np.isfinite(y))
+        assert sh.get_max_spill() == 0
+    finally:
+        sh.close()
+
+
+# ---------------------------------------------------------------------------
+# 65. v39.0 ECLIPSE — Native SpecTree (Jacobi/N-gram/Exact) & SHM v3 Worker
+# ---------------------------------------------------------------------------
+
+
+def test_65_v39_native_spec_tree_and_shm_worker() -> None:
+    from nexus import native_ffi as ffi
+
+    _require_native(ffi)
+    sh = ffi.sam_create(128)
+    assert sh
+    try:
+        seq = [10, 11, 12, 13, 14, 15, 16, 17] * 2
+        ffi.sam_extend_batch(sh, seq)
+        assert ffi.spec_jacobi_record(sh, seq[:8], max_win=16) == 0
+        assert ffi.spec_ngram_record(sh, seq) == 0
+        tbuf = ffi.spec_build_tree(
+            sh, 11, is_live_tail=True, max_nodes=16, max_depth=8,
+            cyclic_jump_nodes=4, cyclic_jump_depth=4,
+            head_topk_ids=[12, 22, 33], head_topk_probs=[0.7, 0.2, 0.1],
+        )
+        assert tbuf is not None and tbuf.num_nodes >= 2 and tbuf.parents[0] == -1 and tbuf.token_ids[0] == 11
+        n = int(tbuf.num_nodes)
+        logits = np.zeros((n, 64), dtype=np.float32)
+        for i in range(n):
+            logits[i, int(tbuf.token_ids[i])] = 3.0
+            if i + 1 < n and int(tbuf.parents[i + 1]) == i:
+                logits[i, int(tbuf.token_ids[i + 1])] = 8.0
+        eg = ffi.spec_verify_tree_exact_f32(tbuf, logits, temperature=0.0, rng_seed=42)
+        es = ffi.spec_verify_tree_exact_f32(tbuf, logits, temperature=0.8, rng_seed=99)
+        assert eg is not None and len(eg[0]) >= 1 and eg[1][0] == 0
+        assert es is not None and len(es[0]) >= 1 and es[1][0] == 0
+    finally:
+        ffi.sam_free(sh)
+
+    if ffi.cloud_available and hasattr(ffi, "NexusCppWorkerHandle"):
+        with ffi.NexusCppWorkerHandle(node_id="t65-shm", cluster_secret="k" * 32, require_auth=True) as w:
+            assert w.port > 0
+            st = w.stats_json()
+            assert isinstance(st, dict)
+
+
+# ---------------------------------------------------------------------------
+# 66. v39.0 ECLIPSE — Zero-Copy ToMe, SpatioTemporalCache3D & Continuous Batching
+# ---------------------------------------------------------------------------
+
+
+def test_66_v39_vision_tome_dit3d_and_paged_batch_scheduler() -> None:
+    pytest.importorskip("fastapi")
+    import torch
+    from fastapi.testclient import TestClient
+    from nexus.api.server import ModelSpec, NexusModelPool, create_app
+    from nexus.diffusion import SpatioTemporalCache3D, SpatioTemporalConfig
+    from nexus.vision import tome_bipartite_merge
+
+    torch.manual_seed(3966)
+    x = torch.randn(2, 64, 32)
+    merged, _ = tome_bipartite_merge(x, r=16)
+    assert merged.shape == (2, 48, 32) and torch.all(torch.isfinite(merged))
+
+    cfg = SpatioTemporalConfig(tile_t=2, tile_h=4, tile_w=4, store_bf16=True, order=2, refresh_interval=4)
+    cache = SpatioTemporalCache3D(cfg)
+    z0 = torch.randn(1, 8, 4, 8, 8)
+    cache.update("b0", 0, z0)
+    z1 = z0 + 0.001 * torch.randn_like(z0)
+    cls = cache.classify("b0", z1)
+    assert cls["counts"]["static"] + cls["counts"]["smooth"] + cls["counts"]["dynamic"] == 8
+    assert cache.cache_bytes() == z0.numel() * 2  # BF16 knot storage
+    cache.update("b0", 1, z1)
+    fc = cache.forecast("b0", 2)
+    assert tuple(fc.shape) == tuple(z0.shape) and torch.all(torch.isfinite(fc))
+
+    class _StreamLLM:
+        async def generate_chat(self, messages, *, max_tokens: int, temperature: float, tools=None):
+            return {"text": "cb-ok"}
+
+        async def generate_stream(self, messages, *, max_tokens: int, temperature: float, tools=None):
+            for tok in ("cb", "-", "ok"):
+                yield tok
+
+    for pol in ("lru", "lfu", "cost_aware"):
+        pool = NexusModelPool(
+            specs=[
+                ModelSpec(
+                    id="cb", modality="llm", source=lambda: _StreamLLM(),
+                    est_ram_bytes=100, continuous_batching=True, max_batch_tokens=256, kv_total_blocks=16,
+                )
+            ],
+            max_ram_bytes=500,
+            max_loaded=2,
+            eviction_policy=pol,
+            default_model="cb",
+        )
+        assert pool.eviction_policy == pol
+        app = create_app(pool=pool)
+        with TestClient(app) as client:
+            r = client.post("/v1/chat/completions", json={"model": "cb", "messages": [{"role": "user", "content": "hi"}]})
+            assert r.status_code == 200
+            prom = client.get("/metrics").text
+            assert "nexus_sched_running_seqs " in prom
+            assert "nexus_sched_kv_util " in prom

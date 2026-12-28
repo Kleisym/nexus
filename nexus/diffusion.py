@@ -845,6 +845,327 @@ class FirstBlockCache:
 
 
 # ---------------------------------------------------------------------------
+# 4b. Video-DiT SpatioTemporalCache3D (BF16 knots + 3D tile classification)
+# ---------------------------------------------------------------------------
+@dataclass
+class SpatioTemporalConfig:
+    """Configuration for 3D spatio-temporal Video-DiT residual caching."""
+
+    tile_t: int = 2
+    tile_h: int = 8
+    tile_w: int = 8
+    static_thresh: float = 0.02
+    dynamic_thresh: float = 0.15
+    store_bf16: bool = True
+    order: int = 2
+    refresh_interval: int = 4
+    warmup_steps: int = 2
+    eps: float = 1e-6
+
+    def __post_init__(self) -> None:
+        self.tile_t = max(1, int(self.tile_t))
+        self.tile_h = max(1, int(self.tile_h))
+        self.tile_w = max(1, int(self.tile_w))
+        self.order = max(1, min(3, int(self.order)))
+        self.refresh_interval = max(1, int(self.refresh_interval))
+        self.warmup_steps = max(0, int(self.warmup_steps))
+        self.static_thresh = max(0.0, float(self.static_thresh))
+        self.dynamic_thresh = max(self.static_thresh, float(self.dynamic_thresh))
+        self.eps = max(1e-12, float(self.eps))
+
+
+class SpatioTemporalCache3D:
+    """3D spatio-temporal Video-DiT residual cache with BF16 knot storage (2x RAM reduction)."""
+
+    def __init__(self, cfg: SpatioTemporalConfig | None = None) -> None:
+        self.cfg = cfg if cfg is not None else SpatioTemporalConfig()
+        self._knots: dict[str, list[tuple[float, torch.Tensor]]] = {}
+        self._orig_dtype: dict[str, torch.dtype] = {}
+        self._was_4d: dict[str, bool] = {}
+        self._tile_bounds: dict[str, tuple[tuple[int, int, int], list[tuple[int, int, int, int, int, int]]]] = {}
+        self._tile_classes: dict[str, list[str]] = {}
+        self._tile_last_step: dict[str, list[float]] = {}
+        self.updates: int = 0
+        self.selective_updates: int = 0
+        self.forecasts: int = 0
+        self.tiles_reused: int = 0
+        self.tiles_recomputed: int = 0
+
+    def reset(self) -> None:
+        self._knots.clear()
+        self._orig_dtype.clear()
+        self._was_4d.clear()
+        self._tile_bounds.clear()
+        self._tile_classes.clear()
+        self._tile_last_step.clear()
+        self.updates = 0
+        self.selective_updates = 0
+        self.forecasts = 0
+        self.tiles_reused = 0
+        self.tiles_recomputed = 0
+
+    def _as_5d(self, x: torch.Tensor) -> tuple[torch.Tensor, bool]:
+        if x.ndim == 5:
+            return x, False
+        if x.ndim == 4:
+            return x.unsqueeze(2), True
+        raise ValueError(f"SpatioTemporalCache3D expects 4D or 5D latent tensor, got {tuple(x.shape)}")
+
+    def _knot_dtype(self, src_dtype: torch.dtype) -> torch.dtype:
+        if self.cfg.store_bf16 and src_dtype.is_floating_point:
+            return torch.bfloat16
+        return src_dtype
+
+    def _tiles_for(
+        self, shape: tuple[int, int, int, int, int]
+    ) -> tuple[tuple[int, int, int], list[tuple[int, int, int, int, int, int]]]:
+        _, _, t_len, h_len, w_len = shape
+        ts = range(0, t_len, self.cfg.tile_t)
+        hs = range(0, h_len, self.cfg.tile_h)
+        ws = range(0, w_len, self.cfg.tile_w)
+        grid = (len(ts), len(hs), len(ws))
+        bounds: list[tuple[int, int, int, int, int, int]] = []
+        for t0 in ts:
+            t1 = min(t_len, t0 + self.cfg.tile_t)
+            for h0 in hs:
+                h1 = min(h_len, h0 + self.cfg.tile_h)
+                for w0 in ws:
+                    w1 = min(w_len, w0 + self.cfg.tile_w)
+                    bounds.append((t0, t1, h0, h1, w0, w1))
+        return grid, bounds
+
+    def cache_bytes(self) -> int:
+        total = 0
+        for knots in self._knots.values():
+            for _t, tensor in knots:
+                total += int(tensor.numel() * tensor.element_size())
+        return total
+
+    def classify(self, key: str, value: torch.Tensor) -> dict[str, Any]:
+        """Classify 3D tiles as `static`, `smooth`, or `dynamic` via one batched D2H norm sync."""
+        x5, _ = self._as_5d(value)
+        grid, bounds = self._tiles_for(tuple(x5.shape))
+        knots = self._knots.get(key)
+        if not knots or knots[0][1].shape != x5.shape:
+            classes = ["dynamic"] * len(bounds)
+            drifts = [1.0] * len(bounds)
+            mask = torch.ones(grid, dtype=torch.bool, device=x5.device)
+            return {
+                "grid": grid,
+                "classes": classes,
+                "counts": {"static": 0, "smooth": 0, "dynamic": len(bounds)},
+                "dynamic_mask": mask,
+                "rel_drifts": drifts,
+            }
+
+        prev_f = knots[0][1].to(dtype=torch.float32)
+        cur_f = x5.detach().to(dtype=torch.float32)
+        with torch.no_grad():
+            num_list: list[torch.Tensor] = []
+            den_list: list[torch.Tensor] = []
+            for t0, t1, h0, h1, w0, w1 in bounds:
+                pt = prev_f[:, :, t0:t1, h0:h1, w0:w1]
+                ct = cur_f[:, :, t0:t1, h0:h1, w0:w1]
+                num_list.append((ct - pt).norm())
+                den_list.append(pt.norm())
+            vals = torch.stack(num_list + den_list).tolist()
+        n_tiles = len(bounds)
+        classes = []
+        drifts = []
+        counts = {"static": 0, "smooth": 0, "dynamic": 0}
+        dyn_flags: list[bool] = []
+        eps = self.cfg.eps
+        for i in range(n_tiles):
+            rel = float(vals[i]) / (float(vals[n_tiles + i]) + eps)
+            drifts.append(rel)
+            if rel <= self.cfg.static_thresh:
+                cls = "static"
+                dyn_flags.append(False)
+            elif rel <= self.cfg.dynamic_thresh:
+                cls = "smooth"
+                dyn_flags.append(False)
+            else:
+                cls = "dynamic"
+                dyn_flags.append(True)
+            classes.append(cls)
+            counts[cls] += 1
+        dyn_mask = torch.tensor(dyn_flags, dtype=torch.bool, device=x5.device).view(grid)
+        return {
+            "grid": grid,
+            "classes": classes,
+            "counts": counts,
+            "dynamic_mask": dyn_mask,
+            "rel_drifts": drifts,
+        }
+
+    def update(
+        self,
+        key: str,
+        step_idx: float | int,
+        value: torch.Tensor,
+        *,
+        tile_mask: torch.Tensor | None = None,
+    ) -> dict[str, int]:
+        """Store BF16/FP32 knot (full or selective dynamic-tile update)."""
+        x5, was_4d = self._as_5d(value)
+        t_cur = float(step_idx)
+        self._orig_dtype[key] = x5.dtype
+        self._was_4d[key] = was_4d
+        k_dtype = self._knot_dtype(x5.dtype)
+        grid, bounds = self._tiles_for(tuple(x5.shape))
+        self._tile_bounds[key] = (grid, bounds)
+
+        if tile_mask is not None and key in self._knots and self._knots[key][0][1].shape == x5.shape:
+            flat_mask = tile_mask.reshape(-1).tolist()
+            base_knot = self._knots[key][0][1].clone()
+            last_steps = list(self._tile_last_step.get(key, [t_cur] * len(bounds)))
+            classes = list(self._tile_classes.get(key, ["static"] * len(bounds)))
+            recomputed = 0
+            reused = 0
+            counts = {"static": 0, "smooth": 0, "dynamic": 0}
+            for i, (t0, t1, h0, h1, w0, w1) in enumerate(bounds):
+                if bool(flat_mask[i]):
+                    base_knot[:, :, t0:t1, h0:h1, w0:w1].copy_(
+                        x5[:, :, t0:t1, h0:h1, w0:w1].detach().to(k_dtype)
+                    )
+                    last_steps[i] = t_cur
+                    classes[i] = "dynamic"
+                    recomputed += 1
+                else:
+                    reused += 1
+                counts[classes[i]] += 1
+            self._knots[key] = [(t_cur, base_knot), *self._knots[key][: self.cfg.order]]
+            self._tile_classes[key] = classes
+            self._tile_last_step[key] = last_steps
+            self.selective_updates += 1
+            self.tiles_recomputed += recomputed
+            self.tiles_reused += reused
+            return counts
+
+        info = self.classify(key, x5)
+        snap = x5.detach().to(k_dtype).clone()
+        knots = self._knots.get(key, [])
+        if knots and abs(knots[0][0] - t_cur) <= 1e-12:
+            self._knots[key] = [(t_cur, snap), *knots[1 : self.cfg.order + 1]]
+        else:
+            self._knots[key] = [(t_cur, snap), *knots[: self.cfg.order]]
+        self._tile_classes[key] = info["classes"]
+        self._tile_last_step[key] = [t_cur] * len(bounds)
+        self.updates += 1
+        self.tiles_recomputed += len(bounds)
+        return info["counts"]
+
+    def needs_refresh_mask(self, key: str, step_idx: float | int) -> torch.Tensor | None:
+        """Boolean `[n_t, n_h, n_w]` mask of tiles that are dynamic or past refresh interval."""
+        if key not in self._tile_bounds or key not in self._knots:
+            return None
+        grid, bounds = self._tile_bounds[key]
+        classes = self._tile_classes.get(key, ["dynamic"] * len(bounds))
+        last_steps = self._tile_last_step.get(key, [-1e12] * len(bounds))
+        t_cur = float(step_idx)
+        flags = [
+            (classes[i] == "dynamic") or ((t_cur - last_steps[i]) >= self.cfg.refresh_interval)
+            for i in range(len(bounds))
+        ]
+        return torch.tensor(flags, dtype=torch.bool, device=self._knots[key][0][1].device).view(grid)
+
+    def forecast(self, key: str, step_idx: float | int) -> torch.Tensor:
+        """Reconstruct 5D/4D residual per tile (static=copy, smooth=Newton, dynamic=latest clamp)."""
+        knots = self._knots.get(key)
+        if not knots:
+            raise KeyError(f"No cached SpatioTemporalCache3D state for key {key!r}")
+        t_target = float(step_idx)
+        out_dtype = self._orig_dtype.get(key, knots[0][1].dtype)
+        _, bounds = self._tile_bounds[key]
+        classes = self._tile_classes.get(key, ["static"] * len(bounds))
+        k0_t, k0_v = knots[0]
+        self.forecasts += 1
+
+        if len(knots) == 1 or abs(t_target - k0_t) <= 1e-12:
+            out5 = k0_v.to(out_dtype)
+            self.tiles_reused += len(bounds)
+            return out5.squeeze(2) if self._was_4d.get(key, False) else out5
+
+        # Precompute scalar Newton weights over knots (at most order + 1 <= 4 terms).
+        m = min(len(knots), self.cfg.order + 1)
+        ts = [knots[j][0] for j in range(m)]
+        k_f32 = [knots[j][1].to(torch.float32) for j in range(m)]
+        d1: torch.Tensor | None = None
+        d2: torch.Tensor | None = None
+        dt01 = ts[0] - ts[1]
+        if abs(dt01) > 1e-12:
+            d1 = (k_f32[0] - k_f32[1]) / dt01
+        if m >= 3 and d1 is not None:
+            dt12 = ts[1] - ts[2]
+            dt02 = ts[0] - ts[2]
+            if abs(dt12) > 1e-12 and abs(dt02) > 1e-12:
+                d1_prev = (k_f32[1] - k_f32[2]) / dt12
+                d2 = (d1 - d1_prev) / dt02
+
+        dt_f = t_target - ts[0]
+        dt_f2 = dt_f * (t_target - ts[1]) if d2 is not None else 0.0
+        out5 = k0_v.to(out_dtype, copy=True)
+        for i, (t0, t1, h0, h1, w0, w1) in enumerate(bounds):
+            if classes[i] == "smooth" and d1 is not None:
+                pred_t = k_f32[0][:, :, t0:t1, h0:h1, w0:w1] + d1[:, :, t0:t1, h0:h1, w0:w1] * dt_f
+                if d2 is not None and dt_f2 != 0.0:
+                    pred_t = pred_t + d2[:, :, t0:t1, h0:h1, w0:w1] * dt_f2
+                out5[:, :, t0:t1, h0:h1, w0:w1].copy_(pred_t.to(out_dtype))
+            self.tiles_reused += 1
+        return out5.squeeze(2) if self._was_4d.get(key, False) else out5
+
+    def selective_step(
+        self,
+        key: str,
+        step_idx: float | int,
+        x: torch.Tensor,
+        compute_tile_fn: Callable[[torch.Tensor, tuple[int, int, int, int, int, int]], torch.Tensor],
+    ) -> torch.Tensor:
+        """Recompute only dynamic/expired tiles on cached steps, preserving static/smooth tiles."""
+        x5, was_4d = self._as_5d(x)
+        if step_idx < self.cfg.warmup_steps or key not in self._knots or self._knots[key][0][1].shape != x5.shape:
+            grid, bounds = self._tiles_for(tuple(x5.shape))
+            out5 = torch.empty_like(x5)
+            for bnd in bounds:
+                t0, t1, h0, h1, w0, w1 = bnd
+                out5[:, :, t0:t1, h0:h1, w0:w1] = compute_tile_fn(x5[:, :, t0:t1, h0:h1, w0:w1], bnd)
+            self.update(key, step_idx, out5)
+            return out5.squeeze(2) if was_4d else out5
+
+        mask = self.needs_refresh_mask(key, step_idx)
+        assert mask is not None
+        if not bool(mask.any().item()):
+            return self.forecast(key, step_idx)
+        out5, _ = self._as_5d(self.forecast(key, step_idx))
+        out5 = out5.clone()
+        _, bounds = self._tile_bounds[key]
+        flat_m = mask.reshape(-1).tolist()
+        for i, bnd in enumerate(bounds):
+            if bool(flat_m[i]):
+                t0, t1, h0, h1, w0, w1 = bnd
+                out5[:, :, t0:t1, h0:h1, w0:w1] = compute_tile_fn(x5[:, :, t0:t1, h0:h1, w0:w1], bnd)
+        self.update(key, step_idx, out5, tile_mask=mask)
+        return out5.squeeze(2) if was_4d else out5
+
+    def stats(self) -> dict[str, Any]:
+        counts = {"static": 0, "smooth": 0, "dynamic": 0}
+        for cls_list in self._tile_classes.values():
+            for c in cls_list:
+                counts[c] = counts.get(c, 0) + 1
+        return {
+            "store_bf16": self.cfg.store_bf16,
+            "storage_dtype": "bfloat16" if self.cfg.store_bf16 else "native",
+            "cache_bytes": self.cache_bytes(),
+            "tile_counts": counts,
+            "updates": self.updates,
+            "selective_updates": self.selective_updates,
+            "forecasts": self.forecasts,
+            "tiles_reused": self.tiles_reused,
+            "tiles_recomputed": self.tiles_recomputed,
+        }
+
+
+# ---------------------------------------------------------------------------
 # 5. StageOffloadScheduler (True Host-RAM Releasing Offload via NxarVault/Disk)
 # ---------------------------------------------------------------------------
 class StageOffloadScheduler:
@@ -1297,6 +1618,7 @@ class NexusDiffusionAccelerator:
         max_interval: int = 8,
         auto_wrap: bool = True,
         offload_scheduler: StageOffloadScheduler | None = None,
+        spatiotemporal_cfg: SpatioTemporalConfig | None = None,
     ) -> None:
         valid = {
             "taylor",
@@ -1336,6 +1658,10 @@ class NexusDiffusionAccelerator:
         )
         self.first_block = FirstBlockCache(fb_thresh=self.fb_thresh, warmup_steps=self.warmup_steps)
         self.offload = offload_scheduler
+        self.spatiotemporal_cfg = spatiotemporal_cfg
+        self.spatiotemporal_cache: SpatioTemporalCache3D | None = (
+            SpatioTemporalCache3D(spatiotemporal_cfg) if spatiotemporal_cfg is not None else None
+        )
 
         self._wrapped_blocks: nn.ModuleList | None = None
         self._discovered_block_count: int = 0
@@ -1356,6 +1682,8 @@ class NexusDiffusionAccelerator:
         self.teacache.reset()
         self.magcache.reset()
         self.first_block.reset()
+        if self.spatiotemporal_cache is not None:
+            self.spatiotemporal_cache.reset()
         self._current_step = 0.0
         self._call_step = 0
         self._step_skip_active = False
@@ -1599,8 +1927,9 @@ class NexusDiffusionAccelerator:
                     with torch.no_grad():
                         res_w = residual if pred_at_t.dtype == residual.dtype else residual.to(pred_at_t.dtype)
                         pred_at_t.sub_(res_w)
-                        e_num = float(pred_at_t.norm().item())
-                        res_norm_val = float(res_w.norm().item())
+                        e_num, res_norm_val = (
+                            float(v) for v in torch.stack([pred_at_t.norm(), res_w.norm()]).tolist()
+                        )
                         res_work_dtype = torch.float64 if residual.dtype == torch.float64 else torch.float32
                         if res_w.dtype == res_work_dtype:
                             res_norm_hint = res_norm_val
@@ -1609,6 +1938,8 @@ class NexusDiffusionAccelerator:
                     if math.isfinite(e_rel):
                         pending_richardson = (e_rel, max(1.0, float(step_idx) - self._last_full_step), pred_ord)
             self.forecaster.update(cache_key, step_idx, residual, knot0_norm=res_norm_hint)
+            if self.spatiotemporal_cache is not None and residual.ndim in (4, 5):
+                self.spatiotemporal_cache.update(cache_key, step_idx, residual)
             if pending_richardson is not None:
                 e_rel, h_prev, used_ord = pending_richardson
                 self._last_e_rel[cache_key] = e_rel
@@ -1699,6 +2030,8 @@ class NexusDiffusionAccelerator:
         }
         if self.offload is not None:
             d["offload"] = self.offload.stats()
+        if self.spatiotemporal_cache is not None:
+            d["spatiotemporal"] = self.spatiotemporal_cache.stats()
         return d
 
 
@@ -1707,6 +2040,8 @@ __all__ = [
     "FirstBlockCache",
     "MagCacheGate",
     "NexusDiffusionAccelerator",
+    "SpatioTemporalCache3D",
+    "SpatioTemporalConfig",
     "StageOffloadScheduler",
     "TaylorSeerForecaster",
     "TeaCacheGate",
