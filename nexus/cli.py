@@ -1,4 +1,4 @@
-"""NEXUS v28.0 OMNI-SINGULARITY Command-Line Interface.
+"""NEXUS v32.0 AETHER Command-Line Interface.
 
 Subcommands:
   info                  Print runtime, ISA, and native library status.
@@ -25,6 +25,7 @@ from typing import Any
 
 import numpy as np
 
+from ._version import CODENAME, VERSION_LABEL, __version__
 from .core.planner import HardwareProfile, ModelProfile, OmniPlanner
 from .engine import NexusEngine
 from .gguf_loader import GGMLType, write_gguf_v3
@@ -48,12 +49,13 @@ from .native_ffi import (
 from .spec_engine import NexusSpecEngine
 from .universal_adapter import inspect_model_file
 
-__CLI_VERSION__ = "28.0.0"
+__CLI_VERSION__ = __version__
 
 
 def _cmd_info() -> None:
     payload = {
-        "version": __CLI_VERSION__,
+        "version": __version__,
+        "codename": CODENAME,
         "native_available": native_available,
         "core_lib_path": core_lib_path(),
         "cloud_available": cloud_available,
@@ -114,7 +116,8 @@ def _cmd_bench(args: argparse.Namespace) -> None:
     print(
         json.dumps(
             {
-                "version": __CLI_VERSION__,
+                "version": __version__,
+                "codename": CODENAME,
                 "isa": isa_name(),
                 "native_available": native_available,
                 "gemm_q4_0_ms": round(q4_ms, 3),
@@ -263,7 +266,8 @@ def _cmd_nexter_audit(args: argparse.Namespace) -> None:
         "NexusRuntime",
     )
     status: dict[str, Any] = {
-        "version": __CLI_VERSION__,
+        "version": __version__,
+        "codename": CODENAME,
         "native_available": native_available,
         "isa": isa_name(),
         "nexter_package_present": False,
@@ -399,7 +403,7 @@ def main(argv: list[str] | None = None) -> None:
         _cmd_disk_context(raw_argv[1:])
         return
 
-    ap = argparse.ArgumentParser(prog="nexus", description=f"NEXUS v{__CLI_VERSION__} OMNI-SINGULARITY CLI")
+    ap = argparse.ArgumentParser(prog="nexus", description=f"{VERSION_LABEL} CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("info", help="Show native library, ISA, and device info")

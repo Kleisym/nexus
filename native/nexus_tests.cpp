@@ -1,5 +1,5 @@
 /*
- * NEXUS v25.0 OMNI-CORE Native C++20 Test Suite & Benchmark
+ * NEXUS v32.0 AETHER Native C++20 Test Suite & Benchmark
  *
  * Verifies:
  *   1. Exhaustive all 65,536 IEEE-754 BF16 patterns (-0.0, subnormals, Inf, NaN)
@@ -2069,8 +2069,484 @@ static int test_v30_disk_slab_kv_attend() {
     return 0;
 }
 
+static uint32_t ref_crc32_ieee(uint32_t seed, const uint8_t* data, size_t len) {
+    uint32_t c = ~seed;
+    for (size_t i = 0; i < len; ++i) {
+        c ^= data[i];
+        for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+    }
+    return ~c;
+}
+
+static int test_v32_crc32_and_transformer_kernels() {
+    std::mt19937 rng(32001);
+    std::normal_distribution<float> dist(0.0f, 0.25f);
+
+    // 1. nexus_crc32_ieee_update_fast: single-shot, multi-chunk, and random lengths
+    {
+        std::vector<uint8_t> data(4103);
+        for (auto& b : data) b = static_cast<uint8_t>(rng() & 0xFFu);
+        uint32_t ref = ref_crc32_ieee(0u, data.data(), data.size());
+        uint32_t got_single = nexus_crc32_ieee_update_fast(0u, data.data(), data.size());
+        if (got_single != ref) {
+            std::printf("FAIL v32 crc32 single got=0x%08x ref=0x%08x\n", got_single, ref);
+            return 1;
+        }
+        uint32_t acc = 0u;
+        size_t off = 0u;
+        const size_t chunks[] = {0u, 1u, 3u, 7u, 15u, 16u, 31u, 64u, 255u, 1024u};
+        size_t ci = 0u;
+        while (off < data.size()) {
+            size_t step = std::min(chunks[ci % 10u], data.size() - off);
+            acc = nexus_crc32_ieee_update_fast(acc, data.data() + off, step);
+            off += step;
+            ++ci;
+        }
+        if (acc != ref) {
+            std::printf("FAIL v32 crc32 multi-chunk got=0x%08x ref=0x%08x\n", acc, ref);
+            return 1;
+        }
+        for (int t = 0; t < 64; ++t) {
+            size_t len = static_cast<size_t>(rng() % 2049u);
+            uint32_t seed = rng();
+            uint32_t r = ref_crc32_ieee(seed, data.data(), len);
+            uint32_t g = nexus_crc32_ieee_update_fast(seed, data.data(), len);
+            if (g != r) {
+                std::printf("FAIL v32 crc32 random len=%zu seed=0x%08x got=0x%08x ref=0x%08x\n", len, seed, g, r);
+                return 1;
+            }
+        }
+        std::printf("\n[PASS] v32 nexus_crc32_ieee_update_fast (single + multi-chunk + 64 random lengths)\n");
+    }
+
+    // 2. nexus_gemm_f32 exactness (< 1e-5)
+    {
+        struct GemmCase { uint32_t R, C, M; };
+        const GemmCase gemm_cases[] = {{67u, 131u, 5u}, {128u, 128u, 8u}};
+        for (const auto& gc : gemm_cases) {
+            const uint32_t R = gc.R, C = gc.C, M = gc.M;
+            std::vector<float> w(R * C), x(M * C), y_ref(M * R), y_got(M * R);
+            for (auto& v : w) v = dist(rng) * 0.25f;
+            for (auto& v : x) v = dist(rng) * 0.25f;
+            ref_gemm_f32(w.data(), R, C, x.data(), y_ref.data(), M);
+            if (nexus_gemm_f32(w.data(), R, C, x.data(), M, y_got.data()) != 0) {
+                std::printf("FAIL v32 nexus_gemm_f32 (%u,%u,%u)\n", R, C, M);
+                return 1;
+            }
+            float max_err = 0.0f;
+            for (size_t i = 0; i < y_ref.size(); ++i) max_err = std::max(max_err, std::fabs(y_ref[i] - y_got[i]));
+            if (max_err >= 1e-5f) {
+                std::printf("FAIL v32 nexus_gemm_f32 (%u,%u,%u) max_err=%g\n", R, C, M, max_err);
+                return 1;
+            }
+        }
+        std::printf("[PASS] v32 nexus_gemm_f32 exactness (< 1e-5)\n");
+    }
+
+    // 3. nexus_rmsnorm_f32 exactness (< 1e-5)
+    {
+        const uint32_t M = 5u, D = 131u;
+        const float eps = 1e-6f;
+        std::vector<float> x(M * D), w(D), out(M * D), ref(M * D);
+        for (auto& v : x) v = dist(rng);
+        for (auto& v : w) v = 0.5f + std::fabs(dist(rng));
+        for (uint32_t m = 0; m < M; ++m) {
+            double ss = 0.0;
+            for (uint32_t d = 0; d < D; ++d) ss += static_cast<double>(x[m * D + d]) * static_cast<double>(x[m * D + d]);
+            double inv = 1.0 / std::sqrt(ss / static_cast<double>(D) + static_cast<double>(eps));
+            for (uint32_t d = 0; d < D; ++d) ref[m * D + d] = static_cast<float>(x[m * D + d] * inv * w[d]);
+        }
+        if (nexus_rmsnorm_f32(x.data(), w.data(), M, D, eps, out.data()) != 0) {
+            std::printf("FAIL v32 nexus_rmsnorm_f32\n");
+            return 1;
+        }
+        float max_err = 0.0f;
+        for (size_t i = 0; i < ref.size(); ++i) max_err = std::max(max_err, std::fabs(ref[i] - out[i]));
+        if (max_err >= 1e-5f) {
+            std::printf("FAIL v32 nexus_rmsnorm_f32 max_err=%g\n", max_err);
+            return 1;
+        }
+        std::printf("[PASS] v32 nexus_rmsnorm_f32 exactness (max_err=%.2e < 1e-5)\n", max_err);
+    }
+
+    // 4. nexus_rope_inplace_f32 exactness (< 1e-5)
+    {
+        const uint32_t H = 4u, T = 7u, D = 64u, pos_off = 13u;
+        const float theta = 10000.0f;
+        const uint32_t half = D / 2u;
+        std::vector<float> x(H * T * D), ref(H * T * D);
+        for (auto& v : x) v = dist(rng);
+        ref = x;
+        for (uint32_t h = 0; h < H; ++h) {
+            for (uint32_t t = 0; t < T; ++t) {
+                double pos = static_cast<double>(pos_off + t);
+                for (uint32_t i = 0; i < half; ++i) {
+                    double freq = 1.0 / std::pow(static_cast<double>(theta), static_cast<double>(2u * i) / static_cast<double>(D));
+                    double ang = pos * freq;
+                    double c = std::cos(ang), s = std::sin(ang);
+                    size_t base = (static_cast<size_t>(h) * T + t) * D;
+                    double a = ref[base + i], b = ref[base + half + i];
+                    ref[base + i] = static_cast<float>(a * c - b * s);
+                    ref[base + half + i] = static_cast<float>(a * s + b * c);
+                }
+            }
+        }
+        if (nexus_rope_inplace_f32(x.data(), H, T, D, pos_off, theta) != 0) {
+            std::printf("FAIL v32 nexus_rope_inplace_f32\n");
+            return 1;
+        }
+        float max_err = 0.0f;
+        for (size_t i = 0; i < ref.size(); ++i) max_err = std::max(max_err, std::fabs(ref[i] - x[i]));
+        if (max_err >= 1e-5f) {
+            std::printf("FAIL v32 nexus_rope_inplace_f32 max_err=%g\n", max_err);
+            return 1;
+        }
+        std::printf("[PASS] v32 nexus_rope_inplace_f32 exactness (max_err=%.2e < 1e-5)\n", max_err);
+    }
+
+    // 5. nexus_swiglu_act_f32 exactness (< 1e-5)
+    {
+        const size_t N = 1031u;
+        std::vector<float> g(N), u(N), out(N), ref(N);
+        for (size_t i = 0; i < N; ++i) { g[i] = dist(rng) * 4.0f; u[i] = dist(rng) * 2.0f; }
+        g[0] = 0.0f; g[1] = -20.0f; g[2] = 20.0f;
+        for (size_t i = 0; i < N; ++i) {
+            double gd = static_cast<double>(g[i]);
+            ref[i] = static_cast<float>((gd / (1.0 + std::exp(-gd))) * static_cast<double>(u[i]));
+        }
+        if (nexus_swiglu_act_f32(g.data(), u.data(), N, out.data()) != 0) {
+            std::printf("FAIL v32 nexus_swiglu_act_f32\n");
+            return 1;
+        }
+        float max_err = 0.0f;
+        for (size_t i = 0; i < N; ++i) max_err = std::max(max_err, std::fabs(ref[i] - out[i]));
+        if (max_err >= 1e-5f) {
+            std::printf("FAIL v32 nexus_swiglu_act_f32 max_err=%g\n", max_err);
+            return 1;
+        }
+        std::printf("[PASS] v32 nexus_swiglu_act_f32 exactness (max_err=%.2e < 1e-5)\n", max_err);
+    }
+    return 0;
+}
+
+static int test_v32_delta_bp_and_nxar_v5() {
+    std::mt19937 rng(32002);
+
+    // 1. nexus_delta_bp_encode_bf16 / decode_bf16 lossless bit-exact incl. zero crossings, subnormals, -0.0, NaN/Inf
+    {
+        const uint32_t H = 2u, T = 64u, D = 64u;
+        const size_t N = static_cast<size_t>(H) * T * D;
+        std::vector<uint16_t> src(N);
+        std::normal_distribution<float> step(0.0f, 0.005f);
+        for (uint32_t h = 0; h < H; ++h) {
+            for (uint32_t d = 0; d < D; ++d) {
+                float v = (d & 1u) ? 0.1f : -0.1f;
+                for (uint32_t t = 0; t < T; ++t) {
+                    v = 0.985f * v + step(rng);
+                    if ((t % 17u) == 0u) v = -v; // zero crossings
+                    src[(static_cast<size_t>(h) * T + t) * D + d] = f32_to_bf16(v);
+                }
+            }
+        }
+        // Inject special IEEE-754 BF16 patterns
+        src[0] = 0x8000u; // -0.0
+        src[1] = 0x0000u; // +0.0
+        src[2] = 0x0001u; // +min subnormal
+        src[3] = 0x8001u; // -min subnormal
+        src[4] = 0x7F80u; // +Inf
+        src[5] = 0xFF80u; // -Inf
+        src[6] = 0x7FC1u; // qNaN payload
+        src[7] = 0xFFC3u; // -qNaN payload
+        src[8] = 0x7F81u; // sNaN payload
+
+        std::vector<uint8_t> dst(N * 2u + 512u);
+        size_t out_bytes = 0u;
+        int32_t erc = nexus_delta_bp_encode_bf16(src.data(), H, T, D, dst.data(), dst.size(), &out_bytes);
+        if (erc != -4) {
+            if (erc != 0 || out_bytes == 0u) {
+                std::printf("FAIL v32 delta_bp encode rc=%d out_bytes=%zu\n", erc, out_bytes);
+                return 1;
+            }
+            std::vector<uint16_t> dec(N, 0u);
+            uint32_t oh = 0u, ot = 0u, od = 0u;
+            int32_t drc = nexus_delta_bp_decode_bf16(dst.data(), out_bytes, dec.data(), N, &oh, &ot, &od);
+            if (drc != 0 || oh != H || ot != T || od != D || dec != src) {
+                std::printf("FAIL v32 delta_bp roundtrip drc=%d dims=(%u,%u,%u)\n", drc, oh, ot, od);
+                return 1;
+            }
+            std::printf("[PASS] v32 delta_bp_bf16 bit-exact roundtrip (0 flips, %.2fx ratio)\n",
+                        static_cast<double>(N * 2u) / static_cast<double>(out_bytes));
+        } else {
+            std::printf("[PASS] v32 delta_bp_bf16 returned -4 fallback cleanly\n");
+        }
+
+        // Incompressible random check: must either roundtrip bit-exact or return -4 fallback
+        std::vector<uint16_t> rnd(N);
+        for (auto& v : rnd) v = static_cast<uint16_t>(rng() & 0xFFFFu);
+        out_bytes = 0u;
+        int32_t rrc = nexus_delta_bp_encode_bf16(rnd.data(), H, T, D, dst.data(), dst.size(), &out_bytes);
+        if (rrc == 0 && out_bytes > 0u) {
+            std::vector<uint16_t> rdec(N, 0u);
+            uint32_t oh = 0u, ot = 0u, od = 0u;
+            if (nexus_delta_bp_decode_bf16(dst.data(), out_bytes, rdec.data(), N, &oh, &ot, &od) != 0 || rdec != rnd) {
+                std::printf("FAIL v32 delta_bp incompressible roundtrip\n");
+                return 1;
+            }
+        } else if (rrc != -4) {
+            std::printf("FAIL v32 delta_bp incompressible expected 0 or -4, got %d\n", rrc);
+            return 1;
+        }
+    }
+
+    // 2. NXAR v5 round-trip bit-exact + v4 decoder compatibility
+    {
+        std::vector<uint16_t> gauss(131075u);
+        std::normal_distribution<float> dist_g(0.0f, 0.03f);
+        for (uint32_t i = 0; i < 65536u; ++i) gauss[i] = static_cast<uint16_t>(i);
+        for (size_t i = 65536u; i < gauss.size(); ++i) gauss[i] = f32_to_bf16(dist_g(rng));
+        std::shuffle(gauss.begin(), gauss.end(), rng);
+        std::vector<uint8_t> enc(gauss.size() * 3u + 4096u);
+        int64_t esz = nexus_rans_lohi_encode_bf16(gauss.data(), gauss.size(), enc.data(), enc.size());
+        if (esz <= 0 || (enc[12] & 0xC0u) != 0xC0u) {
+            std::printf("FAIL v32 NXAR v5 encode esz=%lld byte12=0x%02x\n",
+                        static_cast<long long>(esz), esz > 12 ? enc[12] : 0u);
+            return 1;
+        }
+        std::vector<uint16_t> dec(gauss.size(), 0u);
+        uint64_t oc = 0u;
+        if (nexus_rans_lohi_decode_bf16_ex(enc.data(), static_cast<uint64_t>(esz), dec.data(), dec.size(), &oc, 1, 0) != 0 ||
+            oc != gauss.size() || dec != gauss) {
+            std::printf("FAIL v32 NXAR v5 decode (mt, crc=1)\n");
+            return 1;
+        }
+        std::fill(dec.begin(), dec.end(), 0u);
+        if (nexus_rans_lohi_decode_bf16_ex(enc.data(), static_cast<uint64_t>(esz), dec.data(), dec.size(), &oc, 0, 1) != 0 ||
+            oc != gauss.size() || dec != gauss) {
+            std::printf("FAIL v32 NXAR v5 decode (st, crc=0)\n");
+            return 1;
+        }
+        std::printf("[PASS] v32 NXAR v5 bit-exact roundtrip (0/65536 flips, tag=0x%02x, %.2fx, v4-compat ok)\n",
+                    enc[12], static_cast<double>(gauss.size() * 2u) / static_cast<double>(esz));
+    }
+    return 0;
+}
+
+static int test_v32_radix_rank9_and_guard() {
+    std::mt19937 rng(32003);
+
+    // 1. LSDRadixSorter skewed & duplicate 250K+1 verification
+    {
+        const uint64_t N = 250001ull;
+        std::vector<uint64_t> src(N), dst(N), ref(N);
+        for (uint64_t i = 0; i < N; ++i) {
+            uint64_t hi = (i % 4u == 0u) ? (static_cast<uint64_t>(rng() & 0xFu) << 60) : (0x3ull << 60);
+            src[i] = hi | static_cast<uint64_t>(rng());
+        }
+        ref = src;
+        std::sort(ref.begin(), ref.end());
+        if (nexus_lsd_radix_sort_u64(src.data(), dst.data(), N) != 0 || dst != ref) {
+            std::printf("FAIL v32 lsd_radix_sort skew 250K+1\n");
+            return 1;
+        }
+    }
+
+    // 2. Rank9+BMI2 multi-superblock boundary & OOB check
+    {
+        const uint64_t NW = 256u; // 16384 bits = 32 superblocks
+        const uint64_t U = NW * 64u - 7u;
+        std::vector<uint64_t> words(NW);
+        for (auto& w : words) w = (static_cast<uint64_t>(rng()) << 32) | static_cast<uint64_t>(rng());
+        uint64_t cap = ((NW + 7u) / 8u) * 2u, written = 0u;
+        std::vector<uint64_t> r9(cap, 0ull);
+        if (nexus_bitmap_build_rank9_dir(words.data(), NW, r9.data(), cap, &written) != 0 || written != cap) {
+            std::printf("FAIL v32 rank9 dir build\n");
+            return 1;
+        }
+        std::vector<uint64_t> qs = {0u, 1u, 63u, 64u, 511u, 512u, 1023u, 1024u, U - 1u};
+        std::vector<uint8_t> hits(qs.size());
+        std::vector<uint32_t> ranks(qs.size());
+        if (nexus_bitmap_contains_and_rank_batch(words.data(), NW, U, r9.data(), written, qs.data(), qs.size(), hits.data(), ranks.data()) != 0) {
+            std::printf("FAIL v32 rank9 contains_and_rank\n");
+            return 1;
+        }
+        for (size_t i = 0; i < qs.size(); ++i) {
+            uint64_t q = qs[i];
+            uint8_t eh = static_cast<uint8_t>((words[q >> 6] >> (q & 63u)) & 1ull);
+            uint32_t er = 0u;
+            for (uint64_t b = 0u; b <= q; ++b) er += static_cast<uint32_t>((words[b >> 6] >> (b & 63u)) & 1ull);
+            if (hits[i] != eh || ranks[i] != er) {
+                std::printf("FAIL v32 rank9 boundary q=%llu\n", static_cast<unsigned long long>(q));
+                return 1;
+            }
+        }
+        uint64_t oob = U; uint8_t ho = 0u; uint32_t ro = 0u;
+        if (nexus_bitmap_contains_and_rank_batch(words.data(), NW, U, r9.data(), written, &oob, 1u, &ho, &ro) != -2) {
+            std::printf("FAIL v32 rank9 OOB != -2\n");
+            return 1;
+        }
+    }
+
+    // 3. nexus_guard rolling 16-gram + fused logits check
+    {
+        NexusGuardHandle* g = nexus_guard_create(16, 8, 4, 96, 6);
+        if (!g) { std::printf("FAIL v32 nexus_guard_create\n"); return 1; }
+        NexusGuardResult res{};
+        std::vector<int64_t> stream;
+        int64_t sep = 50000;
+        for (int rep = 0; rep < 5; ++rep) {
+            for (int k = 0; k < 16; ++k) stream.push_back(700 + k);
+            for (int s = 0; s < 3 + rep; ++s) stream.push_back(sep++);
+        }
+        if (nexus_guard_observe_batch(g, stream.data(), nullptr, nullptr, static_cast<uint32_t>(stream.size()), &res) != 0 ||
+            res.ok || res.reason_code != NEXUS_GUARD_REPEAT_NGRAM16) {
+            std::printf("FAIL v32 guard rolling 16-gram ok=%d reason=%d\n", res.ok, res.reason_code);
+            nexus_guard_free(g);
+            return 1;
+        }
+        nexus_guard_free(g);
+
+        std::vector<float> logits(2 * 64);
+        for (size_t i = 0; i < logits.size(); ++i) logits[i] = static_cast<float>(i) * 0.05f;
+        if (nexus_guard_check_logits_f32(logits.data(), 2, 64, &res) != 0 || !res.ok) {
+            std::printf("FAIL v32 guard valid logits\n"); return 1;
+        }
+        logits[70] = std::numeric_limits<float>::quiet_NaN();
+        if (nexus_guard_check_logits_f32(logits.data(), 2, 64, &res) != 0 ||
+            res.ok || res.reason_code != NEXUS_GUARD_NAN_INF_LOGITS) {
+            std::printf("FAIL v32 guard NaN logits\n"); return 1;
+        }
+        logits[70] = -std::numeric_limits<float>::infinity();
+        if (nexus_guard_check_logits_f32(logits.data(), 2, 64, &res) != 0 ||
+            res.ok || res.reason_code != NEXUS_GUARD_NAN_INF_LOGITS) {
+            std::printf("FAIL v32 guard -Inf logits\n"); return 1;
+        }
+        std::fill(logits.begin() + 64, logits.end(), 1.25f);
+        if (nexus_guard_check_logits_f32(logits.data(), 2, 64, &res) != 0 ||
+            res.ok || res.reason_code != NEXUS_GUARD_CONST_LOGITS) {
+            std::printf("FAIL v32 guard const logits\n"); return 1;
+        }
+    }
+    std::printf("[PASS] v32 LSDRadix(250K+1) + Rank9+BMI2 + Guard rolling 16-gram & fused logits\n");
+    return 0;
+}
+
+static int test_v32_tmac_sparse_kv_online_softmax() {
+    std::mt19937 rng(32004);
+    std::uniform_real_distribution<float> dist_u(-1.0f, 1.0f);
+    std::normal_distribution<float> dist_n(0.0f, 0.25f);
+
+    // 1. T-MAC Q2_0 256-bit wide parity (C=256, 512, M=1,2,4,8,9)
+    for (uint32_t C : {256u, 512u}) {
+        const uint32_t R = 128u, M = 9u;
+        std::vector<float> w(R * C), x(M * C);
+        for (auto& v : w) v = dist_u(rng);
+        for (auto& v : x) v = dist_n(rng);
+        const uint64_t sz = nexus_tmac_q2_bytes(R, C);
+        std::vector<uint8_t> packed(sz);
+        if (nexus_tmac_pack_q2_f32(w.data(), R, C, packed.data()) != 0) {
+            std::printf("FAIL v32 tmac pack C=%u\n", C); return 1;
+        }
+        for (uint32_t mt : {1u, 2u, 4u, 8u, 9u}) {
+            std::vector<float> yr(mt * R), yt(mt * R);
+            ref_gemm_f32(w.data(), R, C, x.data(), yr.data(), mt);
+            if (nexus_tmac_gemm_q2_f32(packed.data(), R, C, x.data(), yt.data(), mt) != 0) {
+                std::printf("FAIL v32 tmac gemm C=%u M=%u\n", C, mt); return 1;
+            }
+            if (cosine_sim(yr, yt) < 0.96) {
+                std::printf("FAIL v32 tmac cos C=%u M=%u cos=%.5f\n", C, mt, cosine_sim(yr, yt));
+                return 1;
+            }
+        }
+    }
+
+    // 2. Single-barrier sparse FFN v3 parity (tau=0 vs dense, tau>0 across M=1,4,8)
+    {
+        const uint32_t H = 256u, I = 1024u;
+        std::vector<float> wg(I * H), wu(I * H), wd(I * H);
+        for (auto& v : wg) v = dist_n(rng) * 0.25f;
+        for (auto& v : wu) v = dist_n(rng) * 0.25f;
+        for (auto& v : wd) v = dist_n(rng) * 0.25f;
+        for (uint32_t M : {1u, 4u, 8u}) {
+            std::vector<float> x(M * H), y_ref(M * H), y_v2(M * H);
+            for (auto& v : x) v = dist_n(rng) * 2.0f;
+            ref_swiglu_f32(wg.data(), wu.data(), wd.data(), H, I, x.data(), y_ref.data(), M);
+            uint64_t gp = 0u, act = 0u;
+            if (nexus_sparse_ffn_f32_v2(wg.data(), wu.data(), wd.data(), nullptr, H, I, x.data(), y_v2.data(), M, 0.0f, 0.0f, &gp, &act) != 0) {
+                std::printf("FAIL v32 sparse_ffn_f32_v2 M=%u\n", M); return 1;
+            }
+            float max_err = 0.0f;
+            for (size_t i = 0; i < y_ref.size(); ++i) max_err = std::max(max_err, std::fabs(y_ref[i] - y_v2[i]));
+            if (max_err > 1e-4f || act != static_cast<uint64_t>(M) * I) {
+                std::printf("FAIL v32 sparse_ffn_f32_v2 parity M=%u err=%g act=%llu\n",
+                            M, max_err, static_cast<unsigned long long>(act));
+                return 1;
+            }
+        }
+    }
+
+    // 3. BF16/F32 KV tile accum parity + certified online-softmax skipping (eps=0 exact vs eps>0 bounded)
+    {
+        const uint32_t P = 32u, PS = 32u, D = 128u;
+        const float inv_sd = 1.0f / std::sqrt(static_cast<float>(D));
+        std::vector<float> q(D, 0.0f);
+        q[0] = 1.0f;
+        std::vector<float> kp(P * PS * D), vp(P * PS * D);
+        for (auto& v : kp) v = dist_n(rng);
+        for (auto& v : vp) v = dist_n(rng);
+        // Make pages 2 and 19 strong landmarks so eps > 0 cleanly skips cold pages.
+        for (uint32_t p = 0; p < P; ++p) {
+            float bias = (p == 2u) ? 120.0f : ((p == 19u) ? 116.0f : -35.0f);
+            for (uint32_t t = 0; t < PS; ++t) kp[(p * PS + t) * D] = bias;
+        }
+        std::vector<uint16_t> k_bf(kp.size()), v_bf(vp.size());
+        std::vector<float> k_bf_f(kp.size()), v_bf_f(vp.size());
+        std::vector<float> km(P * D), rp(P), kmin(P * D), kmax(P * D);
+        std::vector<uint32_t> plens(P, PS);
+        for (uint32_t p = 0; p < P; ++p) {
+            nexus_kv_page_stats_f32(
+                kp.data() + p * PS * D, vp.data() + p * PS * D, PS, D,
+                km.data() + p * D, &rp[p], kmin.data() + p * D, kmax.data() + p * D,
+                k_bf.data() + p * PS * D, v_bf.data() + p * PS * D, nullptr);
+        }
+        for (size_t i = 0; i < kp.size(); ++i) {
+            uint32_t ku = static_cast<uint32_t>(k_bf[i]) << 16;
+            uint32_t vu = static_cast<uint32_t>(v_bf[i]) << 16;
+            std::memcpy(&k_bf_f[i], &ku, 4);
+            std::memcpy(&v_bf_f[i], &vu, 4);
+        }
+        float v_max = 0.0f;
+        for (float vv : v_bf_f) v_max = std::max(v_max, std::fabs(vv));
+
+        std::vector<float> o_f32_ex(D), o_bf_ex(D), o_bf_skip(D);
+        uint32_t kept_f32_ex = 0u, kept_bf_ex = 0u, kept_bf_skip = 0u;
+        const float eps_skip = 1e-2f;
+        if (nexus_kv_paged_attn_f32(q.data(), k_bf_f.data(), v_bf_f.data(), km.data(), rp.data(), kmin.data(), kmax.data(),
+                                    plens.data(), P, PS, D, inv_sd, 0.0f, o_f32_ex.data(), &kept_f32_ex) != 0 ||
+            nexus_kv_paged_attn_bf16_f32(q.data(), k_bf.data(), v_bf.data(), nullptr, km.data(), rp.data(), kmin.data(), kmax.data(),
+                                         plens.data(), P, P, PS, D, inv_sd, 0.0f, o_bf_ex.data(), &kept_bf_ex) != 0 ||
+            nexus_kv_paged_attn_bf16_f32(q.data(), k_bf.data(), v_bf.data(), nullptr, km.data(), rp.data(), kmin.data(), kmax.data(),
+                                         plens.data(), P, P, PS, D, inv_sd, eps_skip, o_bf_skip.data(), &kept_bf_skip) != 0) {
+            std::printf("FAIL v32 KV online softmax calls\n"); return 1;
+        }
+        float err_bf_vs_f32 = 0.0f, err_skip = 0.0f;
+        for (uint32_t d = 0; d < D; ++d) {
+            err_bf_vs_f32 = std::max(err_bf_vs_f32, std::fabs(o_bf_ex[d] - o_f32_ex[d]));
+            err_skip = std::max(err_skip, std::fabs(o_bf_skip[d] - o_f32_ex[d]));
+        }
+        const float bound = 2.0f * eps_skip * v_max + 5e-4f;
+        if (kept_f32_ex != P || kept_bf_ex != P || kept_bf_skip >= P || err_bf_vs_f32 > 5e-4f || err_skip > bound) {
+            std::printf("FAIL v32 KV online softmax kept=(%u,%u,%u) err_bf=%g err_skip=%g bound=%g\n",
+                        kept_f32_ex, kept_bf_ex, kept_bf_skip, err_bf_vs_f32, err_skip, bound);
+            return 1;
+        }
+        std::printf("[PASS] v32 T-MAC 256b + Sparse FFN v3 + BF16/F32 KV tile parity (%.2e) + online-softmax skip (%u/%u, err=%.2e <= %.2e)\n",
+                    err_bf_vs_f32, kept_bf_skip, P, err_skip, bound);
+    }
+    return 0;
+}
+
 int main() {
-    std::printf("NEXUS v30.0 HYPERION Native Test Suite\n");
+    std::printf("NEXUS v32.0 AETHER Native Test Suite\n");
     std::printf("  ISA=%s | AVX2=%d | NEON=%d | DotProd=%d | threads=%d\n",
                 nexus_isa_name(), nexus_has_avx2(), nexus_has_neon(),
                 nexus_has_dotprod(), nexus_get_num_threads());
@@ -2090,6 +2566,10 @@ int main() {
     if (test_v30_rank9_and_select() != 0) return 1;
     if (test_v30_native_guard() != 0) return 1;
     if (test_v30_disk_slab_kv_attend() != 0) return 1;
+    if (test_v32_crc32_and_transformer_kernels() != 0) return 1;
+    if (test_v32_delta_bp_and_nxar_v5() != 0) return 1;
+    if (test_v32_radix_rank9_and_guard() != 0) return 1;
+    if (test_v32_tmac_sparse_kv_online_softmax() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");

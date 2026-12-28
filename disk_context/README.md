@@ -1,4 +1,4 @@
-# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v31.0)
+# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v32.0 AETHER)
 
 An optional, self-contained package that keeps model KV context out of RAM on
 disk/NVMe with bit-exact lossless storage (`0` bit flips across all 65,536
@@ -42,21 +42,21 @@ with DiskContextStore(num_kv_heads=4, head_dim=64, config=cfg) as store:
 | `tiered_lossless` | `bf16_exact` | `balanced` | `16` | `64.0` | `1e-3` | `True` |
 | `tiered_q4_dense` | `fwht_q4` | `balanced` | `16` | `32.0` | `1e-3` | `True` |
 
-## v30.0 Lossless Codecs & Profiles
+## v30–v32.0 Lossless Codecs & Profiles
 
 - **`CODEC_ZEXP_COMPACT = 11` (`NXZC3001`, 32B header `<8sBBBBQIII`):**
   Splits BF16 into `(exp8, sm8)` byte planes with zero table bloat (`exp_codec`,
-  `sm_codec` in `{0=RAW, 1=COMPACT_RANS8_12B (native), 2=ZLIB (pure-Python)}`).
+  `sm_codec` in `{0=RAW, 1=COMPACT_RANS8_12B (legacy), 2=ZLIB (pure-Python), 3=COMPACT_RANS16_12B (v32 native)}`).
   Used by `compression_profile="fast"` and fully compatible with native fused
   `nexus_disk_kv_attend_f32`!
 - **`CODEC_DELTA_BP = 4` (`NXDB3001`, 32B header `<8sBBBB4BIIII` + plane lens):**
   Independently transposes K and V `[H, T, D] -> [H, D, T]` (exact bijection),
-  races 3 bit-exact temporal predictors (`P0=ZEXP`, `P1=CH_XOR`,
-  `P2=CH_MONO_DELTA` using IEEE order-preserving mapping + wrapping delta +
-  zigzag), and entropy-gates each byte plane across `{RAW, zlib(6), lzma(0)}`
-  (`lzma(0)` enabled when `compression_profile="ultra"`). Achieves `2x–5x`
-  lossless compression on correlated KV caches and falls back strictly to
-  `RAW_BYPASS` (0 expansion, 0 bit flips) on incompressible data.
+  races 4 bit-exact temporal predictors (`P0=ZEXP`, `P1=CH_XOR`,
+  `P2=CH_MONO_DELTA`, and v32 **`P3=COMPACT_MONO_DELTA`** using distinct 8-bit
+  exponent ranks `K*128 <= 32768` to eliminate zero-crossing gap blowup), and
+  entropy-gates each byte plane across `{0=RAW, 1=zlib(6), 2=lzma(0), 3=RANS16 (native)}`.
+  Achieves `1.8332×` on correlated 8K KV pages (`pred_id=3`, `0` bit flips) and
+  falls back strictly to `RAW_BYPASS` (0 expansion, 0 bit flips) on incompressible data.
 - **Legacy compatibility:** continues decoding `CODEC_RANS_LOHI = 5`
   (`NXRANS01` and native NXAR v1–v4), `CODEC_RAW = 0`, `CODEC_ZLIB = 1`,
   `CODEC_ZEXP_SPLIT = 3`, `fwht_q4`, `k8v4`, `int8`, and `fp16`.

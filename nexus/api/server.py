@@ -1,4 +1,4 @@
-"""NEXUS v28.0 OMNI-SINGULARITY — Production Universal FastAPI Server.
+"""NEXUS v32.0 AETHER — Production Universal FastAPI Server.
 
 OpenAI- and Anthropic-compatible inference server with true token-by-token async
 streaming, tool calling, Prometheus `/metrics`, Bearer auth, `X-Request-Id`,
@@ -32,6 +32,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from .._version import CODENAME, VERSION_LABEL, __version__
 from ..native_ffi import isa_name, native_available
 
 _THRASH_STATE_MAP = {
@@ -444,8 +445,8 @@ def create_app(
     api_key: str | None = None,
     ping_interval_s: float = 15.0,
 ) -> FastAPI:
-    """Create a production model-agnostic FastAPI application for NEXUS v28.0."""
-    app = FastAPI(title="NEXUS v28.0 OMNI-SINGULARITY API", version="28.0.0")
+    """Create a production model-agnostic FastAPI application for NEXUS."""
+    app = FastAPI(title=f"{VERSION_LABEL} API", version=__version__)
     started_at = time.time()
     effective_api_key = os.environ.get("NEXUS_API_KEY", "") if api_key is None else str(api_key)
 
@@ -601,8 +602,9 @@ def create_app(
     async def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "engine": "nexus-omni-singularity",
-            "version": "28.0.0",
+            "engine": f"nexus-{CODENAME.lower()}",
+            "version": __version__,
+            "codename": CODENAME,
             "model": app.state.model_name,
             "native_lib": native_available,
             "isa": isa_name(),
@@ -700,7 +702,8 @@ def create_app(
         ttft_list = list(ttft_samples_s)
         itl_list = list(itl_samples_s)
         out: dict[str, Any] = {
-            "version": "28.0.0",
+            "version": __version__,
+            "codename": CODENAME,
             "model": app.state.model_name,
             "uptime_s": round(max(0.0, time.time() - started_at), 2),
             "native_lib": native_available,

@@ -18,7 +18,7 @@ import threading
 import time
 import urllib.request
 import zlib
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -43,6 +43,20 @@ ShardHandle = NexusMatrix | QuantMatrix
 
 
 _NEXTER_VAULT_CACHE: tuple[Any, Any, Any, Any] | None = None
+_HOST_UNIT_LOCK = threading.Lock()
+_HOST_UNIT_CACHE: dict[tuple[int, str, float], tuple[float, dict[str, Any]]] = {}
+_HOST_UNIT_TTL_S = 10.0
+
+
+def _volume_cache_key(disk_path: str) -> str:
+    abs_p = os.path.abspath(disk_path)
+    if os.name == "nt":
+        drive = os.path.splitdrive(abs_p)[0].upper()
+        return drive or abs_p
+    try:
+        return str(os.stat(abs_p).st_dev)
+    except OSError:
+        return abs_p
 
 
 def _try_load_nexter_vault() -> tuple[Any, Any, Any, Any]:
@@ -138,6 +152,7 @@ class NexusVaultHypervisor:
                     self._nxar_vault = None
 
         self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
         self._index: dict[str, VaultShardMeta] = {}
         self._nxar_blobs: dict[str, tuple[bytes, bytes]] = {}
         self._hot: OrderedDict[str, tuple[ShardHandle, int]] = OrderedDict()
@@ -148,9 +163,18 @@ class NexusVaultHypervisor:
         self._io_pool: concurrent.futures.ThreadPoolExecutor | None = None
         self._data_fp: Any = None
         self._data_size: int = os.path.getsize(self.data_path) if os.path.exists(self.data_path) else 0
+        self._logical_data_end: int = self._data_size
+        self._has_nxar_put_blob: bool = self._nxar_vault is not None and callable(
+            getattr(self._nxar_vault, "put_blob", None)
+        )
+        self._wb_lock = threading.Lock()
+        self._wb_cv = threading.Condition(self._wb_lock)
+        self._wb_queue: deque[tuple[str, bytes, bytes, int]] = deque()
+        self._wb_busy: bool = False
+        self._wb_stop: bool = False
+        self._wb_thread: threading.Thread | None = None
         self._cached_unit_dict: dict[str, Any] | None = None
         self._cached_unit_ts: float = 0.0
-        self._cached_unit_bpw: float = -1.0
 
         # Telemetry
         self.hits_ram: int = 0
@@ -176,6 +200,7 @@ class NexusVaultHypervisor:
                 self._index[k] = VaultShardMeta(**v)
 
     def save_index(self) -> None:
+        self.flush()
         with self._lock:
             out = {
                 k: {
@@ -390,19 +415,79 @@ class NexusVaultHypervisor:
             self._data_size = self._data_fp.tell()
         return self._data_fp
 
+    def _ensure_wb_thread(self) -> None:
+        with self._wb_lock:
+            if self._wb_thread is None and not self._wb_stop:
+                th = threading.Thread(
+                    target=self._wb_loop,
+                    daemon=True,
+                    name="nxvault-wb",
+                )
+                self._wb_thread = th
+                th.start()
+
+    def _wb_loop(self) -> None:
+        while True:
+            batch: list[tuple[str, bytes, bytes, int]] = []
+            with self._wb_cv:
+                while not self._wb_queue and not self._wb_stop:
+                    self._wb_cv.wait()
+                if not self._wb_queue and self._wb_stop:
+                    self._wb_busy = False
+                    self._wb_cv.notify_all()
+                    return
+                self._wb_busy = True
+                while self._wb_queue:
+                    batch.append(self._wb_queue.popleft())
+
+            try:
+                with self._io_lock:
+                    fp = self._ensure_data_fp()
+                    for key, desc_b, blob_b, offset in batch:
+                        if self._has_nxar_put_blob:
+                            try:
+                                self._nxar_vault.put_blob(key, blob_b, desc_b)
+                            except Exception:
+                                pass
+                        fp.seek(offset)
+                        fp.write(blob_b)
+                        end_pos = offset + len(blob_b)
+                        if end_pos > self._data_size:
+                            self._data_size = end_pos
+                    fp.flush()
+            except Exception:
+                pass
+            finally:
+                with self._wb_cv:
+                    self._wb_busy = False
+                    if not self._wb_queue:
+                        self._wb_cv.notify_all()
+
+    def flush(self) -> None:
+        """Deterministically drain async write-behind NXAR blobs to disk."""
+        with self._wb_cv:
+            if self._wb_thread is None:
+                return
+            while self._wb_queue or self._wb_busy:
+                self._wb_cv.wait(timeout=0.05)
+
     def _append_data(self, raw: bytes) -> int:
-        fp = self._ensure_data_fp()
-        fp.seek(0, os.SEEK_END)
-        offset = fp.tell()
-        fp.write(raw)
-        fp.flush()
-        self._data_size = offset + len(raw)
-        return offset
+        self.flush()
+        with self._io_lock:
+            fp = self._ensure_data_fp()
+            fp.seek(0, os.SEEK_END)
+            offset = fp.tell()
+            fp.write(raw)
+            fp.flush()
+            self._data_size = offset + len(raw)
+            self._logical_data_end = max(self._logical_data_end, self._data_size)
+            return offset
 
     def _read_data(self, offset: int, length: int) -> bytes:
-        fp = self._ensure_data_fp()
-        fp.seek(offset)
-        return fp.read(length)
+        with self._io_lock:
+            fp = self._ensure_data_fp()
+            fp.seek(offset)
+            return fp.read(length)
 
     def _ensure_io_pool(self) -> concurrent.futures.ThreadPoolExecutor:
         if self._io_pool is None:
@@ -411,18 +496,14 @@ class NexusVaultHypervisor:
             )
         return self._io_pool
 
-    def put_nxar_blob(self, key: str, blob: bytes, descriptor: bytes = b"") -> dict[str, Any]:
-        """Store a lossless NXAR blob + 48B descriptor in NxarVault / local cold block cache."""
-        blob_b = bytes(blob)
-        desc_b = bytes(descriptor)
+    def put_nxar_blob(self, key: str, blob: bytes | memoryview, descriptor: bytes | memoryview = b"") -> dict[str, Any]:
+        """Store a lossless NXAR blob + 48B descriptor in RAM with async write-behind disk flush."""
+        blob_b = blob if isinstance(blob, bytes) else bytes(blob)
+        desc_b = descriptor if isinstance(descriptor, bytes) else bytes(descriptor)
         crc = zlib.crc32(blob_b) & 0xFFFFFFFF
         with self._lock:
-            if self._nxar_vault is not None and hasattr(self._nxar_vault, "put_blob"):
-                try:
-                    self._nxar_vault.put_blob(key, blob_b, desc_b)
-                except Exception:
-                    pass
-            offset = self._append_data(blob_b)
+            offset = self._logical_data_end
+            self._logical_data_end = offset + len(blob_b)
             self._nxar_blobs[key] = (desc_b, blob_b)
             self._index[key] = VaultShardMeta(
                 key=key,
@@ -439,6 +520,15 @@ class NexusVaultHypervisor:
                 codec="nxar_blob",
                 descriptor_b64=base64.b64encode(desc_b).decode("ascii") if desc_b else "",
             )
+            with self._wb_cv:
+                if not self._wb_stop:
+                    self._wb_queue.append((key, desc_b, blob_b, offset))
+                    self._wb_cv.notify()
+                    start_wb = self._wb_thread is None
+                else:
+                    start_wb = False
+        if start_wb:
+            self._ensure_wb_thread()
         return {"key": key, "blob_bytes": len(blob_b), "descriptor_bytes": len(desc_b), "crc32": crc}
 
     def get_nxar_blob_if_hot(self, key: str) -> tuple[bytes, bytes] | None:
@@ -457,6 +547,8 @@ class NexusVaultHypervisor:
             if cached is not None:
                 self.hits_ram += 1
                 return cached
+        self.flush()
+        with self._lock:
             meta = self._index.get(key)
             if meta is None or meta.codec != "nxar_blob":
                 return None
@@ -681,23 +773,37 @@ class NexusVaultHypervisor:
             nexter_unit: dict[str, Any]
             if self._detect_nexter_unit is not None:
                 now = time.monotonic()
-                if (
-                    self._cached_unit_dict is None
-                    or (now - self._cached_unit_ts) >= 3.0
-                    or abs(cold_bpw - self._cached_unit_bpw) > 0.05
-                ):
-                    try:
-                        self._cached_unit_dict = self._detect_nexter_unit(
-                            label="vault-host",
-                            disk_path=self.vault_dir,
-                            ram_budget_mb=self.ram_budget_bytes / (1024 * 1024),
-                            entropy_bpb_eff=max(0.1, cold_bpw / 2.0) if cold_bpw > 0 else 8.0,
-                        ).to_dict()
-                    except Exception:
-                        self._cached_unit_dict = {}
-                    self._cached_unit_ts = now
-                    self._cached_unit_bpw = cold_bpw
+                eff_bpb = max(0.1, cold_bpw / 2.0) if cold_bpw > 0 else 8.0
+                if self._cached_unit_dict is None or (now - self._cached_unit_ts) >= _HOST_UNIT_TTL_S:
+                    cache_key = (
+                        id(self._detect_nexter_unit),
+                        _volume_cache_key(self.vault_dir),
+                        round(self.ram_budget_bytes / (1024 * 1024), 2),
+                    )
+                    with _HOST_UNIT_LOCK:
+                        hit = _HOST_UNIT_CACHE.get(cache_key)
+                        if hit is not None and (now - hit[0]) < _HOST_UNIT_TTL_S:
+                            self._cached_unit_ts = hit[0]
+                            self._cached_unit_dict = dict(hit[1])
+                        else:
+                            try:
+                                base_unit = self._detect_nexter_unit(
+                                    label="vault-host",
+                                    disk_path=self.vault_dir,
+                                    ram_budget_mb=self.ram_budget_bytes / (1024 * 1024),
+                                    entropy_bpb_eff=eff_bpb,
+                                ).to_dict()
+                            except Exception:
+                                base_unit = {}
+                            _HOST_UNIT_CACHE[cache_key] = (now, base_unit)
+                            self._cached_unit_ts = now
+                            self._cached_unit_dict = dict(base_unit)
                 nexter_unit = dict(self._cached_unit_dict)
+                clamped_bpb = min(8.0, eff_bpb)
+                nexter_unit["h_rep_bpb"] = round(clamped_bpb, 6)
+                m_cap = float(nexter_unit.get("m_cap_gib", 0.0) or 0.0)
+                if m_cap > 0.0:
+                    nexter_unit["effective_capacity_gib"] = round(m_cap * (8.0 / clamped_bpb), 6)
             else:
                 nexter_unit = {}
             nexter_unit.update(
@@ -744,13 +850,22 @@ class NexusVaultHypervisor:
         if self._io_pool is not None:
             self._io_pool.shutdown(wait=True, cancel_futures=False)
             self._io_pool = None
+        wb_th: threading.Thread | None = None
+        with self._wb_cv:
+            self._wb_stop = True
+            self._wb_cv.notify_all()
+            wb_th = self._wb_thread
+        if wb_th is not None:
+            wb_th.join()
         with self._lock:
-            if self._data_fp is not None:
-                try:
-                    self._data_fp.close()
-                except Exception:
-                    pass
-                self._data_fp = None
+            self._wb_thread = None
+            with self._io_lock:
+                if self._data_fp is not None:
+                    try:
+                        self._data_fp.close()
+                    except Exception:
+                        pass
+                    self._data_fp = None
             for handle, _ in self._hot.values():
                 if isinstance(handle, NexusMatrix):
                     handle.close()

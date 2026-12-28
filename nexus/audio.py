@@ -50,6 +50,8 @@ class StreamingConv1dWrapper(nn.Module):
         self.ctx_len = (self.kernel_size - 1) * self.dilation
         self.eff_k = self.ctx_len + 1
         self._buffer: torch.Tensor | None = None
+        self._cat_buf: torch.Tensor | None = None
+        self._buf_len: int = 0
         self._skip_samples: int = 0
         self.chunks_processed: int = 0
         self.samples_processed: int = 0
@@ -57,6 +59,8 @@ class StreamingConv1dWrapper(nn.Module):
 
     def reset_state(self) -> None:
         self._buffer = None
+        self._cat_buf = None
+        self._buf_len = 0
         self._skip_samples = 0
         self.chunks_processed = 0
         self.samples_processed = 0
@@ -97,6 +101,7 @@ class StreamingConv1dWrapper(nn.Module):
         if (
             self._buffer is None
             or self._buffer.shape[0] != b
+            or self._buffer.shape[1] != c
             or self._buffer.device != chunk.device
             or self._buffer.dtype != chunk.dtype
         ):
@@ -105,23 +110,50 @@ class StreamingConv1dWrapper(nn.Module):
                 if self.ctx_len > 0
                 else chunk.new_zeros((b, c, 0))
             )
+            self._buf_len = self.ctx_len
+            self._cat_buf = None
         else:
             self.buffer_reuses += 1
 
-        x_cat = torch.cat([self._buffer, work], dim=-1) if self._buffer.shape[-1] > 0 else work
-        total_len = int(x_cat.shape[-1])
+        rem_len = self._buf_len
+        work_len = int(work.shape[-1])
+        total_len = rem_len + work_len
+
         if total_len < self.eff_k:
-            self._buffer = x_cat.detach().clone()
+            if work_len > 0:
+                self._buffer[:, :, rem_len:total_len].copy_(work.detach())
+            self._buf_len = total_len
             return chunk.new_zeros((b, self.out_channels, 0))
+
+        if rem_len == 0:
+            x_cat = work
+        elif torch.is_grad_enabled() and work.requires_grad:
+            x_cat = torch.cat([self._buffer[:, :, :rem_len], work], dim=-1)
+        else:
+            if (
+                self._cat_buf is None
+                or self._cat_buf.shape[0] != b
+                or self._cat_buf.shape[1] != c
+                or self._cat_buf.shape[2] < total_len
+                or self._cat_buf.device != chunk.device
+                or self._cat_buf.dtype != chunk.dtype
+            ):
+                self._cat_buf = torch.empty((b, c, total_len), device=chunk.device, dtype=chunk.dtype)
+            x_cat = self._cat_buf[:, :, :total_len]
+            x_cat[:, :, :rem_len].copy_(self._buffer[:, :, :rem_len])
+            x_cat[:, :, rem_len:total_len].copy_(work.detach())
 
         out = self._run_raw_conv(x_cat)
         n_out = int(out.shape[-1])
         next_start = n_out * self.stride
         if next_start <= total_len:
-            self._buffer = x_cat[:, :, next_start:].detach().clone()
+            new_rem = total_len - next_start
+            if new_rem > 0:
+                self._buffer[:, :, :new_rem].copy_(x_cat[:, :, next_start:total_len].detach())
+            self._buf_len = new_rem
             self._skip_samples = 0
         else:
-            self._buffer = chunk.new_zeros((b, c, 0))
+            self._buf_len = 0
             self._skip_samples = next_start - total_len
         return out
 
@@ -163,11 +195,21 @@ class StaticEncoderKVCache:
     """Caches cross-attention `(K, V)` projections of encoder outputs once per utterance."""
 
     def __init__(self) -> None:
-        self._cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._cache: dict[str, tuple[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]]] = {}
         self._single_cache: dict[str, tuple[tuple[Any, ...], torch.Tensor]] = {}
         self.hits: int = 0
         self.misses: int = 0
         self.bytes_cached: int = 0
+
+    @staticmethod
+    def _tensor_sig(t: torch.Tensor) -> tuple[Any, ...]:
+        return (
+            int(t.data_ptr()),
+            int(getattr(t, "_version", 0)),
+            tuple(t.shape),
+            t.dtype,
+            t.device,
+        )
 
     def clear(self) -> None:
         self._cache.clear()
@@ -183,16 +225,20 @@ class StaticEncoderKVCache:
         k_proj: nn.Module | Callable[[torch.Tensor], torch.Tensor],
         v_proj: nn.Module | Callable[[torch.Tensor], torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return cached `(K, V)` for `layer_key`, computing once on utterance miss."""
-        cached = self._cache.get(layer_key)
-        if cached is not None:
+        """Return cached `(K, V)` for `layer_key`, invalidating on pointer/version/shape change."""
+        sig = self._tensor_sig(encoder_hidden)
+        entry = self._cache.get(layer_key)
+        if entry is not None and entry[0] == sig:
             self.hits += 1
-            return cached
+            return entry[1]
 
         with torch.no_grad():
             k = k_proj(encoder_hidden)
             v = v_proj(encoder_hidden)
-        self._cache[layer_key] = (k, v)
+        if entry is not None:
+            old_k, old_v = entry[1]
+            self.bytes_cached -= int(old_k.numel() * old_k.element_size() + old_v.numel() * old_v.element_size())
+        self._cache[layer_key] = (sig, (k, v))
         self.bytes_cached += int(k.numel() * k.element_size() + v.numel() * v.element_size())
         self.misses += 1
         return k, v
@@ -204,13 +250,16 @@ class StaticEncoderKVCache:
         proj: nn.Module | Callable[[torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
         """Cache an individual cross-attention K or V projection per utterance."""
-        sig = (tuple(encoder_hidden.shape), encoder_hidden.dtype, str(encoder_hidden.device))
+        sig = self._tensor_sig(encoder_hidden)
         entry = self._single_cache.get(proj_key)
         if entry is not None and entry[0] == sig:
             self.hits += 1
             return entry[1]
         with torch.no_grad():
             out = proj(encoder_hidden)
+        if entry is not None:
+            old_out = entry[1]
+            self.bytes_cached -= int(old_out.numel() * old_out.element_size())
         self._single_cache[proj_key] = (sig, out)
         self.bytes_cached += int(out.numel() * out.element_size())
         self.misses += 1
@@ -273,10 +322,11 @@ class MultiCodebookStepper:
         self.tokens_emitted: int = 0
 
     def step_logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Project decoder hidden state `[B, D]` -> all codebook logits `[B, K, V]` in one op."""
+        """Project decoder hidden state `[B, D]` -> all codebook logits `[B, K, V]` in one BLAS GEMM."""
         if hidden.ndim != 2:
             raise ValueError(f"Expected [B, D] hidden state, got {tuple(hidden.shape)}")
-        return torch.einsum("bd,kvd->bkv", hidden, self.heads)
+        w = self.heads.reshape(self.num_codebooks * self.vocab_size, self.hidden_dim)
+        return F.linear(hidden, w).reshape(hidden.shape[0], self.num_codebooks, self.vocab_size)
 
     def sample_step(
         self,

@@ -35,6 +35,7 @@ from .codecs import (
     _get_core_lib,
     _get_ctypes_fn,
     _get_ffi,
+    crc32_ieee_fast,
 )
 
 SLAB_FILENAME = "context.nxkv"
@@ -74,6 +75,7 @@ _ENV_FLAG_PIN = 1 << 25
 _ENV_FLAG_UNPIN = 1 << 26
 
 _MAX_COALESCE_BYTES = 16 * 1024 * 1024  # 16 MiB cap per coalesced read run
+_COMPACT_WRITE_BUF_BYTES = 4 * 1024 * 1024  # 4 MiB coalesced compaction write buffer
 _REPLAY_DEDUP_INDEX_LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB eager hash-index threshold on open
 
 
@@ -945,7 +947,7 @@ class LbaKvVault:
         raw = bytes(payload)
         phys_len = len(raw)
         p_crc = (
-            (zlib.crc32(raw) & 0xFFFFFFFF)
+            crc32_ieee_fast(raw)
             if payload_crc32 is None
             else (int(payload_crc32) & 0xFFFFFFFF)
         )
@@ -1034,6 +1036,196 @@ class LbaKvVault:
 
         self._notify_evict(evicted_ids)
         return pid
+
+    def write_pages_batch(self, pages: Sequence[dict[str, Any]]) -> list[int]:
+        """Coalesced multi-page write: 1 slab flush, 1 WAL flush, intra-batch BLAKE2b-128 dedup."""
+        if self.read_only:
+            raise PermissionError("LbaKvVault is opened read-only")
+        if self._closed:
+            raise RuntimeError("LbaKvVault is closed")
+        if not pages:
+            return []
+
+        prepared: list[tuple[int, int, int, int, int, int, bytes, int, int, bool, Optional[int], int, bytes]] = []
+        for item in pages:
+            raw = bytes(item["payload"])
+            phys_len = len(raw)
+            mode_id = int(item["mode_id"])
+            codec_id = int(item["codec_id"])
+            num_tokens = int(item["num_tokens"])
+            num_kv_heads = int(item["num_kv_heads"])
+            head_dim = int(item["head_dim"])
+            logical_bytes = int(item["logical_bytes"])
+            layer_idx = int(item.get("layer_idx", 0))
+            pinned = bool(item.get("pinned", False))
+            explicit_pid = item.get("page_id", None)
+            p_crc_in = item.get("payload_crc32", None)
+            p_crc = crc32_ieee_fast(raw) if p_crc_in is None else (int(p_crc_in) & 0xFFFFFFFF)
+            c_hash = _content_hash(mode_id, codec_id, num_kv_heads, num_tokens, head_dim, raw)
+            prepared.append(
+                (
+                    mode_id,
+                    codec_id,
+                    num_tokens,
+                    num_kv_heads,
+                    head_dim,
+                    logical_bytes,
+                    raw,
+                    phys_len,
+                    layer_idx,
+                    pinned,
+                    int(explicit_pid) if explicit_pid is not None else None,
+                    p_crc,
+                    c_hash,
+                )
+            )
+
+        assigned_ids: list[int] = []
+        evicted_ids: list[int] = []
+        slab_buf = bytearray()
+        wal_buf = bytearray()
+        now_ns = time.monotonic_ns()
+        hdr_len = FRAME_HDR.size
+
+        with self._write_lock:
+            assert self._write_fp is not None and self._wal_fp is not None
+            batch_hash_to_phys: dict[bytes, tuple[int, int]] = {}
+            new_recs: list[tuple[PageRecord, bytes, int, bool]] = []
+            cur_off = self._write_offset
+            total_written_slab = 0
+            new_pid_set: set[int] = set()
+
+            with self._meta_lock:
+                for (
+                    mode_id,
+                    codec_id,
+                    num_tokens,
+                    num_kv_heads,
+                    head_dim,
+                    logical_bytes,
+                    raw,
+                    phys_len,
+                    layer_idx,
+                    pinned,
+                    explicit_pid,
+                    p_crc,
+                    c_hash,
+                ) in prepared:
+                    if explicit_pid is None:
+                        pid = self._next_page_id
+                        self._next_page_id += 1
+                    else:
+                        pid = explicit_pid
+                        self._next_page_id = max(self._next_page_id, pid + 1)
+                    assigned_ids.append(pid)
+                    new_pid_set.add(pid)
+
+                    dedup_off: Optional[int] = None
+                    dedup_entry = self._hash_to_phys.get(c_hash)
+                    if (
+                        dedup_entry is not None
+                        and dedup_entry[1] == phys_len
+                        and self._phys_refcount.get(dedup_entry[0], 0) > 0
+                    ):
+                        dedup_off = dedup_entry[0]
+                    else:
+                        b_entry = batch_hash_to_phys.get(c_hash)
+                        if b_entry is not None and b_entry[1] == phys_len:
+                            dedup_off = b_entry[0]
+
+                    if dedup_off is not None:
+                        offset = dedup_off
+                        written_slab = 0
+                        is_dedup = True
+                    else:
+                        prefix = FRAME_HDR_PREFIX.pack(
+                            FRAME_MAGIC,
+                            mode_id & 0xFF,
+                            codec_id & 0xFF,
+                            num_tokens & 0xFFFF,
+                            num_kv_heads & 0xFFFFFFFF,
+                            head_dim & 0xFFFFFFFF,
+                            logical_bytes & 0xFFFFFFFF,
+                            phys_len & 0xFFFFFFFF,
+                            pid & 0xFFFFFFFFFFFFFFFF,
+                        )
+                        h_crc = _compute_header_crc(prefix, p_crc)
+                        offset = cur_off
+                        slab_buf.extend(prefix)
+                        slab_buf.extend(struct.pack("<II", h_crc, p_crc))
+                        slab_buf.extend(raw)
+                        written_slab = hdr_len + phys_len
+                        cur_off += written_slab
+                        total_written_slab += written_slab
+                        batch_hash_to_phys[c_hash] = (offset, phys_len)
+                        is_dedup = False
+
+                    rec = PageRecord(
+                        page_id=pid,
+                        offset=offset,
+                        layer_idx=layer_idx,
+                        mode_id=mode_id,
+                        codec_id=codec_id,
+                        num_tokens=num_tokens,
+                        num_kv_heads=num_kv_heads,
+                        head_dim=head_dim,
+                        logical_bytes=logical_bytes,
+                        physical_bytes=phys_len,
+                        payload_crc32=p_crc,
+                        pin_count=1 if pinned else 0,
+                        last_access_ns=now_ns,
+                    )
+                    wal_buf.extend(rec.pack_wal_record())
+                    new_recs.append((rec, c_hash, written_slab, is_dedup))
+
+            if slab_buf:
+                self._write_fp.write(slab_buf)
+                self._write_fp.flush()
+                self._write_offset = cur_off
+                self._flushed_offset = cur_off
+            if wal_buf:
+                self._wal_fp.write(wal_buf)
+                self._wal_fp.flush()
+
+            with self._meta_lock:
+                for rec, c_hash, written_slab, is_dedup in new_recs:
+                    old = self._records.pop(rec.page_id, None)
+                    if old is not None:
+                        self._dec_phys_ref_locked(old)
+                    self._records[rec.page_id] = rec
+                    self._inc_phys_ref_locked(rec, content_h=c_hash)
+                    self.writes_total += 1
+                    self.bytes_written += written_slab
+                    if is_dedup:
+                        self.dedup_hits += 1
+                        self.dedup_bytes_saved += hdr_len + rec.physical_bytes
+                    self._uncheckpointed += 1
+
+                # Enforce quota without evicting pages written in this batch
+                if self._live_bytes > self.l3_quota_bytes:
+                    for pid in list(self._records.keys()):
+                        if self._live_bytes <= self.l3_quota_bytes:
+                            break
+                        if pid in new_pid_set:
+                            continue
+                        rec = self._records[pid]
+                        if rec.pin_count > 0:
+                            continue
+                        self._records.pop(pid)
+                        self._dec_phys_ref_locked(rec)
+                        self.evictions += 1
+                        evicted_ids.append(pid)
+                        if self._wal_fp is not None and not self._wal_fp.closed:
+                            self._wal_fp.write(rec.pack_wal_record(env_flags=_ENV_FLAG_TOMBSTONE))
+                            self._uncheckpointed += 1
+                    if evicted_ids and self._wal_fp is not None and not self._wal_fp.closed:
+                        self._wal_fp.flush()
+
+                if self._uncheckpointed >= self.checkpoint_interval:
+                    self._checkpoint_locked()
+
+        self._notify_evict(evicted_ids)
+        return assigned_ids
 
     def _enforce_quota_locked(self, protect_page_id: Optional[int] = None) -> list[int]:
         evicted: list[int] = []
@@ -1207,7 +1399,7 @@ class LbaKvVault:
                 f"Truncated frame payload for page_id={pid}: got {len(payload_mv)}, expected {physical_bytes}"
             )
 
-        calc_payload_crc = zlib.crc32(payload_mv) & 0xFFFFFFFF
+        calc_payload_crc = crc32_ieee_fast(payload_mv)
         if calc_payload_crc != (payload_crc32 & 0xFFFFFFFF):
             with self._meta_lock:
                 self.crc32_failures += 1
@@ -1415,22 +1607,52 @@ class LbaKvVault:
                     self._wal_fp.flush()
                 self._close_io_handles()
 
-                # Phase 1: write compacted slab & WAL temp files verbatim
+                # Phase 1: coalesced sequential batch reads (<=16 MiB) + batched writes (4 MiB)
+                # Preserve dedup sharing via old_to_new_off across all unique live offsets.
+                unique_by_off: dict[int, PageRecord] = {}
+                for rec in live_snapshot:
+                    if rec.offset not in unique_by_off:
+                        unique_by_off[rec.offset] = rec
+
+                sorted_unique = sorted(unique_by_off.values(), key=lambda r: r.offset)
+                runs: list[list[PageRecord]] = []
+                if sorted_unique:
+                    cur_run = [sorted_unique[0]]
+                    run_start = sorted_unique[0].offset
+                    run_end = run_start + FRAME_HDR.size + sorted_unique[0].physical_bytes
+                    for urec in sorted_unique[1:]:
+                        u_len = FRAME_HDR.size + urec.physical_bytes
+                        if urec.offset == run_end and (urec.offset + u_len - run_start) <= _MAX_COALESCE_BYTES:
+                            cur_run.append(urec)
+                            run_end = urec.offset + u_len
+                        else:
+                            runs.append(cur_run)
+                            cur_run = [urec]
+                            run_start = urec.offset
+                            run_end = run_start + u_len
+                    runs.append(cur_run)
+
                 old_to_new_off: dict[int, int] = {}
-                new_records: list[PageRecord] = []
                 new_off = 0
+                write_buf = bytearray()
                 with open(self.slab_path, "rb") as src_fp, open(slab_tmp, "wb") as dst_fp:
-                    for rec in live_snapshot:
-                        mapped_off = old_to_new_off.get(rec.offset)
-                        if mapped_off is None:
-                            src_fp.seek(rec.offset)
+                    for run in runs:
+                        run_start = run[0].offset
+                        last_r = run[-1]
+                        run_len = (last_r.offset + FRAME_HDR.size + last_r.physical_bytes) - run_start
+                        src_fp.seek(run_start)
+                        run_bytes = src_fp.read(run_len)
+                        if len(run_bytes) != run_len:
+                            raise KVCacheCorruptionError(
+                                f"Compact coalesced read truncated at offset={run_start}: "
+                                f"got {len(run_bytes)}, expected {run_len}"
+                            )
+                        run_mv = memoryview(run_bytes)
+                        for rec in run:
                             frame_len = FRAME_HDR.size + rec.physical_bytes
-                            raw_frame = src_fp.read(frame_len)
-                            if len(raw_frame) != frame_len:
-                                raise KVCacheCorruptionError(
-                                    f"Compact read truncated for page_id={rec.page_id} at offset={rec.offset}"
-                                )
-                            prefix = raw_frame[: FRAME_HDR_PREFIX.size]
+                            rel = rec.offset - run_start
+                            frame_mv = run_mv[rel : rel + frame_len]
+                            prefix = bytes(frame_mv[: FRAME_HDR_PREFIX.size])
                             (
                                 magic,
                                 mode_id,
@@ -1443,7 +1665,7 @@ class LbaKvVault:
                                 hdr_page_id,
                                 hdr_crc32,
                                 payload_crc32,
-                            ) = FRAME_HDR.unpack_from(raw_frame, 0)
+                            ) = FRAME_HDR.unpack_from(frame_mv, 0)
                             if magic != FRAME_MAGIC:
                                 raise KVCacheCorruptionError(
                                     f"Compact bad magic {magic!r} for page_id={rec.page_id}"
@@ -1466,29 +1688,36 @@ class LbaKvVault:
                                     f"Compact frame identity mismatch for page_id={rec.page_id}"
                                 )
                             if verify_crc:
-                                payload_mv = memoryview(raw_frame)[FRAME_HDR.size :]
-                                actual_crc = zlib.crc32(payload_mv) & 0xFFFFFFFF
+                                payload_mv = frame_mv[FRAME_HDR.size :]
+                                actual_crc = crc32_ieee_fast(payload_mv)
                                 if actual_crc != (int(payload_crc32) & 0xFFFFFFFF):
                                     raise KVCacheCorruptionError(
                                         f"Compact payload CRC32 mismatch for page_id={rec.page_id}"
                                     )
-                            dst_fp.write(raw_frame)
-                            mapped_off = new_off
-                            old_to_new_off[rec.offset] = mapped_off
+                            old_to_new_off[rec.offset] = new_off
                             new_off += frame_len
-
-                        updated = rec.copy()
-                        updated.offset = mapped_off
-                        new_records.append(updated)
+                            write_buf.extend(frame_mv)
+                            if len(write_buf) >= _COMPACT_WRITE_BUF_BYTES:
+                                dst_fp.write(write_buf)
+                                write_buf.clear()
+                    if write_buf:
+                        dst_fp.write(write_buf)
+                        write_buf.clear()
                     dst_fp.flush()
                     if do_fsync:
                         os.fsync(dst_fp.fileno())
+
+                new_records: list[PageRecord] = []
+                for rec in live_snapshot:
+                    updated = rec.copy()
+                    updated.offset = old_to_new_off[rec.offset]
+                    new_records.append(updated)
 
                 wal_chunks = [WAL_HDR.pack(WAL_MAGIC, 1, 0)]
                 for nrec in new_records:
                     wal_chunks.append(nrec.pack_wal_record())
                 wal_bytes = b"".join(wal_chunks)
-                wal_crc = zlib.crc32(wal_bytes) & 0xFFFFFFFF
+                wal_crc = crc32_ieee_fast(wal_bytes)
                 with open(wal_tmp, "wb") as w_dst:
                     w_dst.write(wal_bytes)
                     w_dst.flush()

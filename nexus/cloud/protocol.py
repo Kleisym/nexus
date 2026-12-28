@@ -334,18 +334,39 @@ def sign_frame_payload(
         h = hmac.new(session_key, aad, hashlib.sha256)
         h.update(mv)
         tag = h.digest()
-        out = bytearray(1 + HMAC_TAG_BYTES + len(mv))
-        out[0] = SIG_SCHEME_HMAC_SHA256
-        out[1 : 1 + HMAC_TAG_BYTES] = tag
-        out[1 + HMAC_TAG_BYTES :] = mv
-        return bytes(out), True
-    raw = mv.tobytes()
+        raw = payload if isinstance(payload, bytes) else mv.tobytes()
+        return bytes((SIG_SCHEME_HMAC_SHA256,)) + tag + raw, True
+    raw = payload if isinstance(payload, bytes) else mv.tobytes()
     if identity is not None:
         sig = _identity_sign(identity, aad + raw)
         if len(sig) == ED25519_SIG_BYTES:
-            return bytes([SIG_SCHEME_ED25519]) + sig + raw, True
-        return bytes([SIG_SCHEME_HMAC_SHA256]) + hashlib.sha256(sig).digest() + raw, True
+            return bytes((SIG_SCHEME_ED25519,)) + sig + raw, True
+        return bytes((SIG_SCHEME_HMAC_SHA256,)) + hashlib.sha256(sig).digest() + raw, True
     return raw, False
+
+
+def sign_frame_payload_parts(
+    payload_parts: Sequence[bytes | memoryview],
+    *,
+    session_key: bytes | None = None,
+    identity: Any | None = None,
+    aad: bytes = b"",
+) -> tuple[tuple[bytes | memoryview, ...], bool]:
+    """Authenticate scatter-gather payload parts without copying large payloads."""
+    non_empty = tuple(p for p in payload_parts if p)
+    if session_key is not None:
+        h = hmac.new(session_key, aad, hashlib.sha256)
+        for part in non_empty:
+            h.update(part)
+        prefix = bytes((SIG_SCHEME_HMAC_SHA256,)) + h.digest()
+        return (prefix, *non_empty), True
+    if identity is not None:
+        raw = b"".join(p if isinstance(p, bytes) else bytes(p) for p in non_empty)
+        sig = _identity_sign(identity, aad + raw)
+        if len(sig) == ED25519_SIG_BYTES:
+            return (bytes((SIG_SCHEME_ED25519,)) + sig, raw), True
+        return (bytes((SIG_SCHEME_HMAC_SHA256,)) + hashlib.sha256(sig).digest(), raw), True
+    return non_empty, False
 
 
 def verify_frame_payload(
@@ -357,17 +378,21 @@ def verify_frame_payload(
     verify_fn: Callable[[bytes, bytes], bool] | None = None,
     aad: bytes = b"",
     require_signed: bool = False,
-) -> tuple[bytes, bool]:
+    zero_copy: bool = False,
+) -> tuple[bytes | memoryview, bool]:
     """Verify and unwrap an authenticated NXC2 frame payload envelope.
 
     Uses streaming HMAC + ``memoryview`` slicing so MAC verification is byte-identical
-    without allocating ``aad + body``.
+    without allocating ``aad + body``. Set ``zero_copy=True`` to return a ``memoryview``
+    slice over ``payload`` instead of copying into ``bytes``.
     """
     mv = memoryview(payload)
     if not signed:
         if require_signed:
             return b"", False
-        return mv.tobytes(), True
+        if zero_copy:
+            return mv, True
+        return payload if isinstance(payload, bytes) else mv.tobytes(), True
     if len(mv) < 1:
         return b"", False
     scheme = mv[0]
@@ -380,17 +405,18 @@ def verify_frame_payload(
         h.update(body_mv)
         expected = h.digest()
         if hmac.compare_digest(tag, expected):
-            return body_mv.tobytes(), True
+            return (body_mv if zero_copy else body_mv.tobytes()), True
         return b"", False
     if scheme == SIG_SCHEME_ED25519:
         if len(mv) < 1 + ED25519_SIG_BYTES:
             return b"", False
         sig = mv[1 : 1 + ED25519_SIG_BYTES].tobytes()
-        body = mv[1 + ED25519_SIG_BYTES :].tobytes()
+        body_mv = mv[1 + ED25519_SIG_BYTES :]
+        body = body_mv.tobytes()
         if verify_fn is not None:
-            return (body, True) if verify_fn(aad + body, sig) else (b"", False)
+            return ((body_mv if zero_copy else body), True) if verify_fn(aad + body, sig) else (b"", False)
         if peer_public_key is not None and _verify_ed25519_sig(peer_public_key, sig, aad + body):
-            return body, True
+            return (body_mv if zero_copy else body), True
         return b"", False
     return b"", False
 
@@ -719,6 +745,92 @@ def make_frame(
     return hdr, out_payload
 
 
+def make_frame_parts(
+    *,
+    magic: int = NXC2_MAGIC_REQ,
+    op: int,
+    req_id: int,
+    payload: bytes | memoryview = b"",
+    payload_parts: Sequence[bytes | memoryview] | None = None,
+    flags: int = 0,
+    layer_id: int = 0,
+    expert_id: int = 0,
+    m_tokens: int = 0,
+    hidden_dim: int = 0,
+    ffn_dim: int = 0,
+    n_routes: int = 0,
+    status: int = STATUS_OK,
+    encoding: int = TENSOR_ENC_BF16,
+    compute_ms: float = 0.0,
+    aux_u64: int = 0,
+    compute_crc: bool = False,
+    session_key: bytes | None = None,
+    identity: Any | None = None,
+) -> tuple[tuple[bytes | memoryview, ...], int]:
+    """Build zero-copy scatter-gather segments `(hdr, *body_parts)` for `writer.writelines`."""
+    signed = bool(flags & FLAG_SIGNED)
+    clean_flags = int(flags) & 0xFF
+    reserved = int(encoding) & RESERVED_ENC_MASK
+    raw_parts: tuple[bytes | memoryview, ...] = (
+        tuple(p for p in payload_parts if p)
+        if payload_parts is not None
+        else ((payload,) if payload else ())
+    )
+
+    if session_key is not None or identity is not None:
+        aad = frame_auth_aad(
+            magic=magic,
+            op=op,
+            req_id=req_id,
+            layer_id=layer_id,
+            expert_id=expert_id,
+            m_tokens=m_tokens,
+            hidden_dim=hidden_dim,
+            ffn_dim=ffn_dim,
+            n_routes=n_routes,
+            status=status,
+            aux_u64=aux_u64,
+        )
+        out_parts, did_sign = sign_frame_payload_parts(
+            raw_parts, session_key=session_key, identity=identity, aad=aad
+        )
+        signed = signed or did_sign
+    else:
+        out_parts = raw_parts
+
+    if signed:
+        reserved |= FLAG_SIGNED
+
+    body_len = sum(len(p) for p in out_parts)
+    crc = 0
+    if compute_crc and body_len > 0:
+        for p in out_parts:
+            crc = zlib.crc32(p, crc)
+        crc &= 0xFFFFFFFF
+        clean_flags |= FLAG_CRC32_VALID
+
+    hdr = Nxc2Header(
+        magic=magic,
+        version=NXC2_VERSION,
+        op=op,
+        flags=clean_flags,
+        req_id=req_id,
+        layer_id=layer_id,
+        expert_id=expert_id,
+        m_tokens=m_tokens,
+        hidden_dim=hidden_dim,
+        ffn_dim=ffn_dim,
+        n_routes=n_routes,
+        payload_bytes=body_len,
+        status=status,
+        reserved=reserved,
+        compute_ms=compute_ms,
+        aux_u64=aux_u64,
+        pad_u32=crc,
+    ).pack()
+    return (hdr, *out_parts), body_len
+
+
 async def read_frame(
     reader: asyncio.StreamReader,
     *,
@@ -838,16 +950,20 @@ def unpack_tensor_put_payload(
     return key, encoding, mode, bool(sflags & 1), rows, cols, orig_cols, body
 
 
-def pack_nxar_put_payload(key: str, descriptor: bytes, blob: bytes) -> bytes:
+def pack_nxar_put_payload(key: str, descriptor: bytes | memoryview, blob: bytes | memoryview) -> bytes:
     """Pack lossless NXAR put payload: key_len(u16), desc_len(u16), blob_len(u32), key, desc, blob."""
     key_b = key.encode("utf-8")
-    desc_b = bytes(descriptor)
-    blob_b = bytes(blob)
+    desc_b = descriptor if isinstance(descriptor, bytes) else bytes(descriptor)
+    blob_b = blob if isinstance(blob, bytes) else bytes(blob)
     hdr = struct.pack("<HHI", len(key_b), len(desc_b), len(blob_b))
     return hdr + key_b + desc_b + blob_b
 
 
-def unpack_nxar_put_payload(payload: bytes | memoryview) -> tuple[str, bytes, bytes]:
+def unpack_nxar_put_payload(
+    payload: bytes | memoryview,
+    *,
+    copy: bool = True,
+) -> tuple[str, bytes | memoryview, bytes | memoryview]:
     """Unpack OP_NXAR_PUT payload -> (key, descriptor_bytes, blob_bytes)."""
     mv = memoryview(payload)
     if len(mv) < 8:
@@ -858,7 +974,10 @@ def unpack_nxar_put_payload(payload: bytes | memoryview) -> tuple[str, bytes, by
     end_b = end_d + blen
     if end_b > len(mv):
         raise ValueError("OP_NXAR_PUT payload truncated")
-    return bytes(mv[8:end_k]).decode("utf-8"), bytes(mv[end_k:end_d]), bytes(mv[end_d:end_b])
+    key = bytes(mv[8:end_k]).decode("utf-8")
+    if copy:
+        return key, bytes(mv[end_k:end_d]), bytes(mv[end_d:end_b])
+    return key, mv[end_k:end_d], mv[end_d:end_b]
 
 
 def pack_nxar_get_response(descriptor: bytes, blob: bytes) -> bytes:
@@ -971,6 +1090,7 @@ __all__ = [
     "identity_pubkey_bytes",
     "load_security_types",
     "make_frame",
+    "make_frame_parts",
     "pack_moe_batch_payload",
     "pack_nxar_get_response",
     "pack_nxar_put_payload",
@@ -979,6 +1099,7 @@ __all__ = [
     "read_frame",
     "shard_key_to_u64",
     "sign_frame_payload",
+    "sign_frame_payload_parts",
     "tune_tcp_socket",
     "unpack_moe_batch_payload",
     "unpack_nxar_get_response",

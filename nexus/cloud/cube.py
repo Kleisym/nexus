@@ -24,6 +24,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from .._version import CODENAME, __version__
 from ..core.planner import (
     CANONICAL_LINKS,
     HardwareProfile,
@@ -180,7 +181,7 @@ class NexusLocalCloudCube:
         if need_tel:
             post_tasks.append(self.coordinator.fetch_peer_telemetry())
         await asyncio.gather(*post_tasks)
-        return self.snapshot()
+        return self.snapshot(include_planner=False)
 
     async def sync_crdt(self) -> dict[str, Any]:
         return await self.coordinator.sync_crdt_all()
@@ -199,18 +200,26 @@ class NexusLocalCloudCube:
                 return True
         return False
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, *, include_planner: bool = True) -> dict[str, Any]:
         alive_count = sum(1 for p in self.coordinator.peers.values() if p.alive)
         pooled_ram_mb = alive_count * self.ram_per_worker_mb
         pooled_threads = alive_count * self.threads_per_worker
-        hw = HardwareProfile(
-            tier_id="local_cube",
-            vram_gib=0.0,
-            ram_gib=pooled_ram_mb / 1024.0,
-        )
-        lp = solve_tier_lp(model_gib=32.0, vram_gib=12.0, ram_gib=32.0, hardware=hw)
-        sig = sigma_nx_phase(nodes=max(1, alive_count), link="10G_ETH", ai_flop_per_byte=64.0)
-        th = thermal_coupled_guard(regime="high_flux_coldplate", v_dd_v=0.45)
+        planner_info: dict[str, Any] = {}
+        if include_planner:
+            hw = HardwareProfile(
+                tier_id="local_cube",
+                vram_gib=0.0,
+                ram_gib=pooled_ram_mb / 1024.0,
+            )
+            lp = solve_tier_lp(model_gib=32.0, vram_gib=12.0, ram_gib=32.0, hardware=hw)
+            sig = sigma_nx_phase(nodes=max(1, alive_count), link="10G_ETH", ai_flop_per_byte=64.0)
+            th = thermal_coupled_guard(regime="high_flux_coldplate", v_dd_v=0.45)
+            planner_info = {
+                "lp_32gib_model": lp.to_dict(),
+                "sigma_nx_10g": sig.to_dict(),
+                "thermal_coldplate": th.to_dict(),
+                "sample_plan": self.planner.plan(ModelProfile(total_params_b=7.0, bpw=12.0), hardware=hw),
+            }
 
         peers_out: list[dict[str, Any]] = []
         for nid, p in sorted(self.coordinator.peers.items()):
@@ -236,8 +245,8 @@ class NexusLocalCloudCube:
         cp_snap = self.control_plane.snapshot() if hasattr(self.control_plane, "snapshot") else {}
 
         return {
-            "cloud_name": "NEXUS v28.0 OMNI-SINGULARITY Local Cloud Cube",
-            "version": "28.0.0",
+            "cloud_name": f"NEXUS v{__version__} {CODENAME} Local Cloud Cube",
+            "version": __version__,
             "protocol": "NXC2",
             "require_auth": self.require_auth,
             "uptime_s": round(max(0.0, time.time() - self.started_at), 2) if self.started_at else 0.0,
@@ -250,12 +259,7 @@ class NexusLocalCloudCube:
             "pooled_nexter_unit": self.pooled_nexter_unit(),
             "nexter_control_plane": cp_snap,
             "wire_stats": self.coordinator.wire_stats(),
-            "planner": {
-                "lp_32gib_model": lp.to_dict(),
-                "sigma_nx_10g": sig.to_dict(),
-                "thermal_coldplate": th.to_dict(),
-                "sample_plan": self.planner.plan(ModelProfile(total_params_b=7.0, bpw=12.0), hardware=hw),
-            },
+            "planner": planner_info,
             "canonical_links": {k: v.to_dict() for k, v in CANONICAL_LINKS.items()},
             "peers": peers_out,
         }
@@ -275,7 +279,7 @@ _DASHBOARD_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>NEXUS v28.0 OMNI-SINGULARITY Local Cloud Cube</title>
+<title>NEXUS v__NEXUS_VER__ __NEXUS_CODENAME__ Local Cloud Cube</title>
 <style>
   :root { --bg:#080c14; --card:#101827; --border:#1f2d45; --acc:#38bdf8; --ok:#34d399; --warn:#fbbf24; --txt:#e2e8f0; --mut:#94a3b8; }
   * { box-sizing:border-box; }
@@ -299,7 +303,7 @@ _DASHBOARD_HTML = """<!doctype html>
 </head>
 <body>
 <div class="wrap">
-  <h1>NEXUS v28.0 OMNI-SINGULARITY &middot; Zero-Trust Cloud Cube</h1>
+  <h1>NEXUS v__NEXUS_VER__ __NEXUS_CODENAME__ &middot; Zero-Trust Cloud Cube</h1>
   <div class="sub">NXC2 Signed Mesh &middot; CRDT Digest Gossip &middot; NXAR Vault &middot; Po2C Routing &middot; R=2 Failover</div>
   <div class="grid">
     <div class="card"><div class="k">Alive Nodes</div><div class="v ok" id="nodes">-</div></div>
@@ -351,7 +355,7 @@ refresh();
 </script>
 </body>
 </html>
-"""
+""".replace("__NEXUS_VER__", __version__).replace("__NEXUS_CODENAME__", CODENAME)
 
 
 def start_dashboard_server(

@@ -54,11 +54,14 @@ class HyperSamMemory:
                     d3[ti] = d3.get(ti, 0) + 1
             self.live_sam.extend_token(ti)
 
-    def propose_chain(self, seq: list[int], max_len: int = 8) -> tuple[list[int], str]:
+    def propose_chain(
+        self, seq: list[int], max_len: int = 8, *, skip_live_sam: bool = False
+    ) -> tuple[list[int], str]:
         """Propose zero-FLOP continuation from live SAM first, falling back to persistent memory."""
-        cand, mlen = self.live_sam.propose(seq, max_len=max_len, min_match=2)
-        if len(cand) >= 2:
-            return cand, f"live_sam(L={mlen})"
+        if not skip_live_sam:
+            cand, mlen = self.live_sam.propose(seq, max_len=max_len, min_match=2)
+            if len(cand) >= 2:
+                return cand, f"live_sam(L={mlen})"
 
         if len(seq) < 2:
             return [], "none"

@@ -21,6 +21,7 @@ import importlib
 import json
 import random
 import secrets
+import struct
 import time
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -62,9 +63,8 @@ from .protocol import (
     hkdf_sha256,
     identity_pubkey_bytes,
     load_security_types,
-    make_frame,
+    make_frame_parts,
     pack_moe_batch_payload,
-    pack_nxar_put_payload,
     pack_prefetch_list,
     pack_tensor_put_payload,
     read_frame,
@@ -238,7 +238,8 @@ class NexusCloudCoordinator:
         peer: PeerConnection,
         *,
         op: int,
-        payload: bytes = b"",
+        payload: bytes | memoryview = b"",
+        payload_parts: Sequence[bytes | memoryview] | None = None,
         flags: int = 0,
         layer_id: int = 0,
         expert_id: int = 0,
@@ -249,7 +250,7 @@ class NexusCloudCoordinator:
         aux_u64: int = 0,
         timeout: float = 15.0,
         traffic_kind: str | None = None,
-    ) -> tuple[Nxc2Header, bytes]:
+    ) -> tuple[Nxc2Header, bytes | memoryview]:
         if not peer.alive or peer.writer is None:
             raise ConnectionError(f"Peer {peer.node_id} is quarantined")
 
@@ -258,11 +259,12 @@ class NexusCloudCoordinator:
         self._req_traffic_kind[(peer.node_id, rid)] = tk
 
         use_session_key = peer.session_key if (peer.authenticated and op != OP_AUTH_HANDSHAKE) else None
-        hdr_b, body_b = make_frame(
+        parts, body_len = make_frame_parts(
             magic=NXC2_MAGIC_REQ,
             op=op,
             req_id=rid,
             payload=payload,
+            payload_parts=payload_parts,
             flags=flags,
             layer_id=layer_id,
             expert_id=expert_id,
@@ -277,7 +279,13 @@ class NexusCloudCoordinator:
         fut: asyncio.Future[tuple[Nxc2Header, bytes]] = loop.create_future()
         peer.pending[rid] = fut
 
-        wire_out = 64 + len(body_b)
+        def _on_timeout() -> None:
+            if not fut.done():
+                peer.pending.pop(rid, None)
+                self._req_traffic_kind.pop((peer.node_id, rid), None)
+                fut.set_exception(asyncio.TimeoutError(f"RPC op={op} timed out on peer {peer.node_id}"))
+
+        wire_out = 64 + body_len
         if self.sim_gbps > 0.0 or self.sim_rtt_ms > 0.0:
             sim_s = (self.sim_rtt_ms / 1000.0) + (
                 (wire_out * 8.0) / (self.sim_gbps * 0.94 * 1e9) if self.sim_gbps > 0.0 else 0.0
@@ -286,9 +294,10 @@ class NexusCloudCoordinator:
                 await asyncio.sleep(sim_s)
 
         peer.inflight += 1
+        timer: asyncio.TimerHandle | None = None
         try:
             async with peer.write_lock:
-                peer.writer.write(hdr_b + bytes(body_b) if body_b else hdr_b)
+                peer.writer.writelines(parts)
                 transport = peer.writer.transport
                 if transport is None or transport.get_write_buffer_size() > 0:
                     await peer.writer.drain()
@@ -301,7 +310,9 @@ class NexusCloudCoordinator:
                 peer.infer_wire_tx_bytes += wire_out
                 self.infer_wire_tx_bytes += wire_out
 
-            rsp_hdr, rsp_body = await asyncio.wait_for(fut, timeout=timeout)
+            if timeout and timeout > 0.0:
+                timer = loop.call_later(timeout, _on_timeout)
+            rsp_hdr, rsp_body = await fut
             if use_session_key is not None and rsp_hdr.is_signed:
                 unwrapped, ok = verify_frame_payload(
                     rsp_body,
@@ -310,13 +321,14 @@ class NexusCloudCoordinator:
                     peer_public_key=peer.peer_public_key,
                     aad=header_auth_aad(rsp_hdr),
                     require_signed=True,
+                    zero_copy=True,
                 )
                 if not ok:
                     raise PermissionError(f"Invalid response MAC from peer {peer.node_id}")
                 rsp_body = unwrapped
             if rsp_hdr.flags & FLAG_ERR:
                 raise RuntimeError(
-                    f"Peer {peer.node_id} returned status={rsp_hdr.status}: {rsp_body[:160]!r}"
+                    f"Peer {peer.node_id} returned status={rsp_hdr.status}: {bytes(rsp_body[:160])!r}"
                 )
             return rsp_hdr, rsp_body
         except Exception:
@@ -324,6 +336,8 @@ class NexusCloudCoordinator:
             self._req_traffic_kind.pop((peer.node_id, rid), None)
             raise
         finally:
+            if timer is not None:
+                timer.cancel()
             peer.inflight = max(0, peer.inflight - 1)
 
     async def authenticate_peer(
@@ -456,7 +470,7 @@ class NexusCloudCoordinator:
         async def _probe(nid: str) -> tuple[str, dict[str, Any] | None]:
             try:
                 _, body = await self._rpc(self.peers[nid], op=OP_CRDT_GOSSIP, payload=probe_payload, timeout=3.0)
-                return nid, json.loads(body.decode("utf-8"))
+                return nid, json.loads(bytes(body).decode("utf-8"))
             except Exception:
                 return nid, None
 
@@ -512,10 +526,14 @@ class NexusCloudCoordinator:
             raise RuntimeError("No target peers available for put_nxar_shard")
         if self.local_vault is not None:
             self.local_vault.put_nxar_blob(key, blob, descriptor)
-        payload = pack_nxar_put_payload(key, descriptor, blob)
+        key_b = key.encode("utf-8")
+        desc_mv = memoryview(descriptor)
+        blob_mv = memoryview(blob)
+        meta_hdr = struct.pack("<HHI", len(key_b), len(desc_mv), len(blob_mv))
+        parts: tuple[bytes | memoryview, ...] = (meta_hdr, key_b, desc_mv, blob_mv)
         await asyncio.gather(
             *(
-                self._rpc(self.peers[nid], op=OP_NXAR_PUT, payload=payload, timeout=30.0, traffic_kind="upload")
+                self._rpc(self.peers[nid], op=OP_NXAR_PUT, payload_parts=parts, timeout=30.0, traffic_kind="upload")
                 for nid in targets
             )
         )
@@ -566,7 +584,7 @@ class NexusCloudCoordinator:
         peer = self.peers[nid]
         payload = json.dumps({"job": job, "args": args}).encode("utf-8")
         _, body = await self._rpc(peer, op=OP_NEXTER_JOB, payload=payload, timeout=timeout, traffic_kind="infer")
-        res = json.loads(body.decode("utf-8"))
+        res = json.loads(bytes(body).decode("utf-8"))
         res["worker"] = nid
         return res
 
@@ -580,7 +598,7 @@ class NexusCloudCoordinator:
         async def _fetch_one(nid: str, peer: PeerConnection) -> tuple[str, dict[str, Any]]:
             try:
                 _, body = await self._rpc(peer, op=OP_PEER_TELEMETRY, timeout=2.0)
-                data = json.loads(body.decode("utf-8"))
+                data = json.loads(bytes(body).decode("utf-8"))
                 data["alive"] = True
                 peer.last_telemetry = data
                 return nid, data
@@ -627,7 +645,7 @@ class NexusCloudCoordinator:
             try:
                 _, body = await self._rpc(peer, op=OP_PING, timeout=2.0)
                 peer.last_rtt_ms = (time.perf_counter() - t0) * 1000.0
-                data = json.loads(body.decode("utf-8"))
+                data = json.loads(bytes(body).decode("utf-8"))
                 data["alive"] = True
                 data["rtt_ms"] = round(peer.last_rtt_ms, 3)
                 peer.last_caps = data
@@ -1031,13 +1049,29 @@ class NexusCloudCoordinator:
         }
 
     async def close(self) -> None:
+        tasks: list[asyncio.Task[None]] = []
         for peer in self.peers.values():
             peer.alive = False
+            for fut in list(peer.pending.values()):
+                if not fut.done():
+                    fut.set_exception(ConnectionError(f"Peer {peer.node_id} closed"))
+            peer.pending.clear()
             if peer.reader_task is not None:
                 peer.reader_task.cancel()
+                tasks.append(peer.reader_task)
             if peer.writer is not None:
                 try:
+                    transport = peer.writer.transport
+                    if transport is not None:
+                        transport.abort()
                     peer.writer.close()
+                except Exception:
+                    pass
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for peer in self.peers.values():
+            if peer.writer is not None:
+                try:
                     await peer.writer.wait_closed()
                 except Exception:
                     pass

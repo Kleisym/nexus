@@ -166,6 +166,9 @@ class TaylorSeerForecaster:
         self._last_step: dict[str, float] = {}
         self._last_curvature: dict[str, float] = {}
         self._orig_dtype: dict[str, torch.dtype] = {}
+        self._finite: dict[str, bool] = {}
+        self._knot0_finite: dict[str, bool] = {}
+        self._scratch: dict[str, torch.Tensor] = {}
         self.updates: int = 0
         self.forecasts: int = 0
         self.non_finite_fallbacks: int = 0
@@ -176,9 +179,19 @@ class TaylorSeerForecaster:
         self._last_step.clear()
         self._last_curvature.clear()
         self._orig_dtype.clear()
+        self._finite.clear()
+        self._knot0_finite.clear()
+        self._scratch.clear()
         self.updates = 0
         self.forecasts = 0
         self.non_finite_fallbacks = 0
+
+    def _get_scratch(self, key: str, ref: torch.Tensor) -> torch.Tensor:
+        buf = self._scratch.get(key)
+        if buf is None or buf.shape != ref.shape or buf.dtype != ref.dtype or buf.device != ref.device:
+            buf = torch.empty_like(ref)
+            self._scratch[key] = buf
+        return buf
 
     def _compute_divided_diffs(
         self, knots: list[tuple[float, torch.Tensor]]
@@ -203,26 +216,59 @@ class TaylorSeerForecaster:
         return coeffs
 
     def update(self, key: str, step_idx: float | int, value: torch.Tensor) -> None:
-        """Record a full-compute keyframe value at `step_idx` and recompute divided differences."""
+        """Record a full-compute keyframe value at `step_idx` with incremental divided differences."""
         val = value.detach().clone()
         t_cur = float(step_idx)
         self._orig_dtype[key] = val.dtype
+        work_dtype = torch.float64 if val.dtype == torch.float64 else torch.float32
+        val_work = val if val.dtype == work_dtype else val.to(work_dtype)
 
         knots = self._knots.get(key)
+        old_diffs = self._diffs.get(key)
+        can_incremental = False
         if not knots:
             new_knots = [(t_cur, val)]
+            diffs = [val_work]
         elif abs(t_cur - knots[0][0]) <= 1e-12:
             # Replace duplicate knot timestamp in place to avoid zero denominator.
             new_knots = [(t_cur, val), *knots[1:]]
+            diffs = self._compute_divided_diffs(new_knots)
         else:
-            # Drop any older knot sharing the exact same t_cur
-            filtered = [(t, v) for t, v in knots if abs(t - t_cur) > 1e-12]
+            has_dup = any(abs(t - t_cur) <= 1e-12 for t, _ in knots)
+            filtered = [(t, v) for t, v in knots if abs(t - t_cur) > 1e-12] if has_dup else knots
             new_knots = [(t_cur, val), *filtered[: self.order]]
+            if (
+                not has_dup
+                and old_diffs
+                and old_diffs[0].shape == val_work.shape
+                and old_diffs[0].dtype == work_dtype
+                and old_diffs[0].device == val_work.device
+            ):
+                can_incremental = True
+                max_k = min(self.order, len(old_diffs), len(new_knots) - 1)
+                diffs = [val_work]
+                for k in range(1, max_k + 1):
+                    dt = t_cur - new_knots[k][0]
+                    if abs(dt) <= 1e-12:
+                        diffs.append(torch.zeros_like(val_work))
+                    else:
+                        diffs.append((diffs[k - 1] - old_diffs[k - 1]) / dt)
+            else:
+                diffs = self._compute_divided_diffs(new_knots)
 
         self._knots[key] = new_knots
-        diffs = self._compute_divided_diffs(new_knots)
         self._diffs[key] = diffs
         self._last_step[key] = t_cur
+
+        # Check finiteness once at update time so forecast() avoids repeated full scans.
+        knot0_ok = bool(torch.isfinite(val_work).all().item())
+        self._knot0_finite[key] = knot0_ok
+        if knot0_ok and can_incremental and len(diffs) > 1:
+            self._finite[key] = all(bool(torch.isfinite(d).all().item()) for d in diffs[1:])
+        elif knot0_ok:
+            self._finite[key] = all(bool(torch.isfinite(d).all().item()) for d in diffs)
+        else:
+            self._finite[key] = False
 
         # Normalized curvature indicator |dt| * ||F[t0,t1,t2]|| / max(||F[t0,t1]||, eps)
         if len(diffs) >= 3 and len(new_knots) >= 2:
@@ -259,6 +305,13 @@ class TaylorSeerForecaster:
     def can_forecast(self, key: str) -> bool:
         return key in self._diffs and len(self._diffs[key]) >= 1
 
+    def _eval_fallback(self, key: str, knots: list[tuple[float, torch.Tensor]], out_dtype: torch.dtype) -> torch.Tensor:
+        self.non_finite_fallbacks += 1
+        fallback = knots[0][1].to(out_dtype)
+        if self._knot0_finite.get(key, True):
+            return fallback
+        return torch.zeros_like(fallback)
+
     def forecast(self, key: str, step_idx: float | int) -> torch.Tensor:
         """Evaluate exact Newton interpolating polynomial at arbitrary target `step_idx`."""
         diffs = self._diffs.get(key)
@@ -268,31 +321,111 @@ class TaylorSeerForecaster:
 
         t_target = float(step_idx)
         out_dtype = self._orig_dtype.get(key, diffs[0].dtype)
+        self.forecasts += 1
         if abs(t_target - knots[0][0]) <= 1e-12 or len(diffs) == 1:
-            self.forecasts += 1
-            pred = knots[0][1].to(out_dtype)
-            if not bool(torch.isfinite(pred).all().item()):
+            if not self._knot0_finite.get(key, True):
                 self.non_finite_fallbacks += 1
-                return torch.zeros_like(pred)
-            return pred
+                return torch.zeros_like(knots[0][1], dtype=out_dtype)
+            return knots[0][1].to(out_dtype)
+
+        if not self._finite.get(key, True):
+            return self._eval_fallback(key, knots, out_dtype)
 
         eff_order = self.recommended_order(key)
-        acc = diffs[0].clone()
+        acc = self._get_scratch(key, diffs[0])
+        acc.copy_(diffs[0])
         basis = 1.0
         for k in range(1, eff_order + 1):
             basis *= t_target - knots[k - 1][0]
+            if not math.isfinite(basis):
+                return self._eval_fallback(key, knots, out_dtype)
             if basis != 0.0:
                 acc.add_(diffs[k], alpha=basis)
 
+        if out_dtype == torch.float16:
+            pred = acc.to(out_dtype)
+            if not bool(torch.isfinite(pred).all().item()):
+                return self._eval_fallback(key, knots, out_dtype)
+            return pred
+        return acc.clone() if acc.dtype == out_dtype else acc.to(out_dtype)
+
+    def forecast_add(
+        self,
+        key: str,
+        step_idx: float | int,
+        base: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        reuse_scratch: bool = False,
+    ) -> torch.Tensor:
+        """Fused `base + forecast(key, step_idx)` (zero-alloc when `out` or `reuse_scratch` is set)."""
+        diffs = self._diffs.get(key)
+        knots = self._knots.get(key)
+        if not diffs or not knots:
+            raise KeyError(f"No cached TaylorSeer state for key {key!r}")
+
+        t_target = float(step_idx)
+        out_dtype = self._orig_dtype.get(key, diffs[0].dtype)
         self.forecasts += 1
-        pred = acc.to(out_dtype)
-        if not bool(torch.isfinite(pred).all().item()):
-            self.non_finite_fallbacks += 1
-            fallback = knots[0][1].to(out_dtype)
-            if bool(torch.isfinite(fallback).all().item()):
-                return fallback
-            return torch.zeros_like(fallback)
-        return pred
+
+        if not self._finite.get(key, True):
+            fb = self._eval_fallback(key, knots, out_dtype)
+            if out is not None:
+                return torch.add(base, fb, out=out)
+            return base + fb
+
+        use_direct = (
+            base.dtype == diffs[0].dtype
+            and base.shape == diffs[0].shape
+            and base.device == diffs[0].device
+        )
+        if abs(t_target - knots[0][0]) <= 1e-12 or len(diffs) == 1:
+            if out is not None:
+                return torch.add(base, diffs[0] if use_direct else diffs[0].to(base.dtype), out=out)
+            if reuse_scratch and use_direct:
+                buf = self._get_scratch(key, diffs[0])
+                torch.add(base, diffs[0], out=buf)
+                return buf
+            return torch.add(base, diffs[0] if use_direct else diffs[0].to(base.dtype))
+
+        eff_order = self.recommended_order(key)
+        if use_direct and (out is not None or reuse_scratch or out_dtype != torch.float16):
+            dst = out if out is not None else (self._get_scratch(key, diffs[0]) if reuse_scratch else torch.add(base, diffs[0]))
+            if out is not None or reuse_scratch:
+                torch.add(base, diffs[0], out=dst)
+            basis = 1.0
+            for k in range(1, eff_order + 1):
+                basis *= t_target - knots[k - 1][0]
+                if not math.isfinite(basis):
+                    fb = self._eval_fallback(key, knots, out_dtype)
+                    if out is not None:
+                        return torch.add(base, fb, out=out)
+                    return base + fb
+                if basis != 0.0:
+                    dst.add_(diffs[k], alpha=basis)
+            return dst
+
+        acc = self._get_scratch(key, diffs[0])
+        acc.copy_(diffs[0])
+        basis = 1.0
+        for k in range(1, eff_order + 1):
+            basis *= t_target - knots[k - 1][0]
+            if not math.isfinite(basis):
+                fb = self._eval_fallback(key, knots, out_dtype)
+                if out is not None:
+                    return torch.add(base, fb, out=out)
+                return base + fb
+            if basis != 0.0:
+                acc.add_(diffs[k], alpha=basis)
+        if out_dtype == torch.float16:
+            pred = acc.to(out_dtype)
+            if not bool(torch.isfinite(pred).all().item()):
+                fb = self._eval_fallback(key, knots, out_dtype)
+                return torch.add(base, fb, out=out) if out is not None else base + fb
+            return torch.add(base, pred, out=out) if out is not None else base + pred
+        if out is not None:
+            return torch.add(base, acc.to(base.dtype), out=out)
+        return base + acc.to(base.dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -305,6 +438,8 @@ class TeaCacheGate:
         self.rel_l1_thresh = float(rel_l1_thresh)
         self.warmup_steps = max(0, int(warmup_steps))
         self._prev_mod_input: dict[str, torch.Tensor] = {}
+        self._prev_l1_norm: dict[str, float] = {}
+        self._scratch: dict[str, torch.Tensor] = {}
         self._accum_drift: dict[str, float] = {}
         self.full_steps: int = 0
         self.cached_steps: int = 0
@@ -312,27 +447,46 @@ class TeaCacheGate:
 
     def reset(self) -> None:
         self._prev_mod_input.clear()
+        self._prev_l1_norm.clear()
+        self._scratch.clear()
         self._accum_drift.clear()
         self.full_steps = 0
         self.cached_steps = 0
         self.last_rel_l1 = 0.0
 
+    def record(self, key: str, modulated_input: torch.Tensor) -> None:
+        """Snapshot reference modulated input and cache its static L1 norm."""
+        snap = modulated_input.detach().clone()
+        self._prev_mod_input[key] = snap
+        with torch.no_grad():
+            self._prev_l1_norm[key] = max(1e-6, float(torch.linalg.vector_norm(snap, ord=1).item()))
+        self._accum_drift[key] = 0.0
+
     def should_refresh(self, key: str, step_idx: int, modulated_input: torch.Tensor) -> bool:
         """Return True when full compute is required, False when cached output may be reused."""
         prev = self._prev_mod_input.get(key)
         if step_idx < self.warmup_steps or prev is None or prev.shape != modulated_input.shape:
-            self._prev_mod_input[key] = modulated_input.detach().clone()
-            self._accum_drift[key] = 0.0
+            self.record(key, modulated_input)
             self.last_rel_l1 = 1.0
             self.full_steps += 1
             return True
 
-        rel = _tensor_rel_l1(modulated_input, prev)
+        denom = self._prev_l1_norm.get(key)
+        if denom is None:
+            with torch.no_grad():
+                denom = max(1e-6, float(torch.linalg.vector_norm(prev, ord=1).item()))
+            self._prev_l1_norm[key] = denom
+        buf = self._scratch.get(key)
+        if buf is None or buf.shape != prev.shape or buf.dtype != prev.dtype or buf.device != prev.device:
+            buf = torch.empty_like(prev)
+            self._scratch[key] = buf
+        with torch.no_grad():
+            torch.sub(modulated_input, prev, out=buf)
+            rel = float(torch.linalg.vector_norm(buf, ord=1).item()) / denom
         self.last_rel_l1 = rel
         self._accum_drift[key] = rel
         if rel >= self.rel_l1_thresh:
-            self._prev_mod_input[key] = modulated_input.detach().clone()
-            self._accum_drift[key] = 0.0
+            self.record(key, modulated_input)
             self.full_steps += 1
             return True
 
@@ -369,7 +523,9 @@ class MagCacheGate:
         self._consec_skips: dict[str, int] = {}
         self._calibrated: dict[str, bool] = {}
         self._prev_probe: dict[str, torch.Tensor] = {}
+        self._prev_probe_l1: dict[str, float] = {}
         self._prev_probe_vel: dict[str, torch.Tensor] = {}
+        self._scratch: dict[str, torch.Tensor] = {}
         self.full_steps: int = 0
         self.cached_steps: int = 0
 
@@ -381,9 +537,17 @@ class MagCacheGate:
         self._consec_skips.clear()
         self._calibrated.clear()
         self._prev_probe.clear()
+        self._prev_probe_l1.clear()
         self._prev_probe_vel.clear()
+        self._scratch.clear()
         self.full_steps = 0
         self.cached_steps = 0
+
+    def _record_probe(self, key: str, probe_input: torch.Tensor) -> None:
+        snap = probe_input.detach().clone()
+        self._prev_probe[key] = snap
+        with torch.no_grad():
+            self._prev_probe_l1[key] = max(self.eps, float(torch.linalg.vector_norm(snap, ord=1).item()))
 
     def observe_full(
         self,
@@ -417,7 +581,7 @@ class MagCacheGate:
                 self._prev_probe_vel[key] = (probe_input.detach() - prev_p) / eff_dt
             else:
                 self._prev_probe_vel.pop(key, None)
-            self._prev_probe[key] = probe_input.detach().clone()
+            self._record_probe(key, probe_input)
         self._last_norm[key] = cur_norm
         self._last_full_step[key] = int(step_idx)
         self._accum_drift[key] = 0.0
@@ -434,7 +598,7 @@ class MagCacheGate:
         if step_idx < self.warmup_steps or not self._calibrated.get(key, False):
             if has_probe:
                 assert probe_input is not None
-                self._prev_probe[key] = probe_input.detach().clone()
+                self._record_probe(key, probe_input)
             return True
         if self._consec_skips.get(key, 0) >= self.max_consecutive_skips:
             return True
@@ -447,22 +611,33 @@ class MagCacheGate:
             prev_probe = self._prev_probe.get(key)
             if prev_probe is not None:
                 if prev_probe.shape != probe_input.shape:
-                    self._prev_probe[key] = probe_input.detach().clone()
+                    self._record_probe(key, probe_input)
                     self._prev_probe_vel.pop(key, None)
                     return True
                 dt = max(1.0, float(step_idx - self._last_full_step.get(key, step_idx - 1)))
-                input_spike = _tensor_rel_l1(probe_input, prev_probe)
-                if not math.isfinite(input_spike) or input_spike >= self.mag_thresh * max(1.0, dt):
-                    return True
-                prev_vel = self._prev_probe_vel.get(key)
-                if prev_vel is not None and prev_vel.shape == probe_input.shape:
-                    expected = prev_probe + prev_vel * dt
-                    accel_spike = _tensor_rel_l1(probe_input, expected)
-                    if not math.isfinite(accel_spike):
+                denom = self._prev_probe_l1.get(key)
+                if denom is None:
+                    with torch.no_grad():
+                        denom = max(self.eps, float(torch.linalg.vector_norm(prev_probe, ord=1).item()))
+                    self._prev_probe_l1[key] = denom
+                buf = self._scratch.get(key)
+                if buf is None or buf.shape != prev_probe.shape or buf.dtype != prev_probe.dtype or buf.device != prev_probe.device:
+                    buf = torch.empty_like(prev_probe)
+                    self._scratch[key] = buf
+                with torch.no_grad():
+                    torch.sub(probe_input, prev_probe, out=buf)
+                    input_spike = float(torch.linalg.vector_norm(buf, ord=1).item()) / denom
+                    if not math.isfinite(input_spike) or input_spike >= self.mag_thresh * max(1.0, dt):
                         return True
-                    step_drift = max(step_drift, accel_spike)
-                else:
-                    step_drift = max(step_drift, input_spike / dt)
+                    prev_vel = self._prev_probe_vel.get(key)
+                    if prev_vel is not None and prev_vel.shape == probe_input.shape:
+                        buf.sub_(prev_vel, alpha=dt)
+                        accel_spike = float(torch.linalg.vector_norm(buf, ord=1).item()) / denom
+                        if not math.isfinite(accel_spike):
+                            return True
+                        step_drift = max(step_drift, accel_spike)
+                    else:
+                        step_drift = max(step_drift, input_spike / dt)
         next_accum = self._accum_drift.get(key, 0.0) + step_drift
         if not math.isfinite(next_accum) or next_accum >= self.mag_thresh:
             return True
@@ -938,10 +1113,10 @@ class _AcceleratedBlockWrapper(nn.Module):
         key = f"blk_{self.block_idx}"
         if acc._step_skip_active and not acc._step_level_active and t_in is not None and acc.forecaster.can_forecast(key):
             fb_before = acc.forecaster.non_finite_fallbacks
-            delta = acc.forecaster.forecast(key, acc._current_step)
-            if acc.forecaster.non_finite_fallbacks == fb_before and bool(torch.isfinite(delta).all().item()):
+            y_pred = acc.forecaster.forecast_add(key, acc._current_step, t_in)
+            if acc.forecaster.non_finite_fallbacks == fb_before:
                 acc._stats.block_calls_skipped += 1
-                return t_in + delta
+                return y_pred
 
         out = self.block(x, *args, **kwargs)
         t_out, _ = _extract_primary_tensor(out)
@@ -1183,21 +1358,26 @@ class NexusDiffusionAccelerator:
             self._step_skip_active = True
             is_forecast = False
             valid_delta = True
+            fused_out: torch.Tensor | None = None
             if self.method == "teacache":
-                delta = self.forecaster._diffs[cache_key][0]
-                if not bool(torch.isfinite(delta).all().item()):
+                if not self.forecaster._finite.get(cache_key, True):
                     valid_delta = False
+                else:
+                    delta = self.forecaster._diffs[cache_key][0]
+                    fused_out = x + delta
             elif self.method == "magcache":
-                delta = self.magcache.scale_residual(cache_key, self.forecaster._diffs[cache_key][0])
-                if not bool(torch.isfinite(delta).all().item()):
+                if not self.forecaster._finite.get(cache_key, True):
                     valid_delta = False
+                else:
+                    delta = self.magcache.scale_residual(cache_key, self.forecaster._diffs[cache_key][0])
+                    fused_out = x + delta
             else:
                 is_forecast = True
                 fb_before = self.forecaster.non_finite_fallbacks
-                delta = self.forecaster.forecast(cache_key, step_idx)
+                fused_out = self.forecaster.forecast_add(cache_key, step_idx, x)
                 if self.forecaster.non_finite_fallbacks > fb_before:
                     valid_delta = False
-            if valid_delta:
+            if valid_delta and fused_out is not None:
                 if is_forecast:
                     self._stats.forecast_steps += 1
                 else:
@@ -1210,7 +1390,7 @@ class NexusDiffusionAccelerator:
                     self._stats.block_calls_skipped += self._discovered_block_count
                 self._step_skip_active = False
                 self._stats.elapsed_ms += (time.perf_counter() - t0) * 1000.0
-                return x + delta
+                return fused_out
             # Non-finite forecast/cached residual: cleanly fall back to full compute.
 
         # Full compute step (skip redundant per-block forecaster updates)
@@ -1266,13 +1446,18 @@ class NexusDiffusionAccelerator:
                         h_prev = max(1.0, float(step_idx) - self._last_full_step)
                         eff_ord = max(1, self.forecaster.recommended_order(cache_key))
                         h_raw = h_prev * ((self.err_tol / max(e_rel, 1e-6)) ** (1.0 / float(eff_ord + 1)))
-                        self._adaptive_interval[cache_key] = max(1, min(self.max_interval, int(round(h_raw))))
+                        eff_max_interval = self.max_interval
+                        if eff_ord >= 2 and e_rel < 0.05 * self.err_tol:
+                            eff_max_interval = max(
+                                self.max_interval,
+                                min(12, self.max_interval + max(1, self.max_interval // 2)),
+                            )
+                        self._adaptive_interval[cache_key] = max(1, min(eff_max_interval, int(round(h_raw))))
             self.forecaster.update(cache_key, step_idx, residual)
             if self.method in ("magcache", "taylor_magcache"):
                 self.magcache.observe_full(cache_key, step_idx, residual, probe_input=probe_tensor)
         if self.method in ("teacache", "taylor_teacache"):
-            self.teacache._prev_mod_input[cache_key] = probe_tensor.detach().clone()
-            self.teacache._accum_drift[cache_key] = 0.0
+            self.teacache.record(cache_key, probe_tensor)
 
         self._last_full_step = float(step_idx)
         self._stats.full_steps += 1

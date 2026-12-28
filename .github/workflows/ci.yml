@@ -1,4 +1,4 @@
-name: NEXUS v31.0 ZENITH CI
+name: NEXUS v32.0 AETHER CI
 
 on:
   push:
@@ -194,7 +194,7 @@ jobs:
           readelf -h "$TEST_PATH" | grep -q "AArch64"
 
   python-tests:
-    name: Python Universal Verification Suite (31 Tests)
+    name: Python Universal Verification Suite (34 Tests)
     runs-on: ubuntu-latest
     needs: [build-linux]
     steps:

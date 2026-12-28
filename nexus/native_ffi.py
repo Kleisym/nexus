@@ -1,4 +1,4 @@
-"""Zero-copy ctypes FFI bindings for NEXUS v30.0 HYPERION native libraries.
+"""Zero-copy ctypes FFI bindings for NEXUS v32.0 AETHER native libraries.
 
 Locates `nexus_core` and `nexus_cloud` shared libraries dynamically across:
   - `NEXUS_LIB_PATH` / `NEXUS_CLOUD_LIB_PATH` environment variables
@@ -916,6 +916,108 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
     )
 
 
+    # v32.0 AETHER locked C-ABI extensions (optional/lazy-bound for older DLL compatibility)
+    _bind_opt(
+        lib,
+        "nexus_crc32_ieee_update_fast",
+        [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t],
+        ctypes.c_uint32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_gemm_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_rmsnorm_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_rope_inplace_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_swiglu_act_f32",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_delta_bp_encode_bf16",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_delta_bp_decode_bf16",
+        [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+
+
+def _env_pos_int(name: str) -> Optional[int]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def apply_env_threads(n_threads: Optional[int] = None) -> int:
+    """Apply explicit thread count or `NEXUS_CPU_THREADS` env var (explicit always wins)."""
+    chosen = int(n_threads) if (n_threads is not None and int(n_threads) > 0) else _env_pos_int("NEXUS_CPU_THREADS")
+    if chosen is not None:
+        set_num_threads(chosen)
+        return chosen
+    return get_num_threads()
+
+
 def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
     _bind_opt(lib, "nexus_cloud_create", [ctypes.c_char_p, ctypes.c_uint32], ctypes.c_void_p)
     _bind_opt(lib, "nexus_cloud_destroy", [ctypes.c_void_p], None)
@@ -1169,6 +1271,9 @@ def load_core_lib(lib_path: Optional[str] = None, force: bool = False) -> Option
     _CORE_LIB = lib
     _CORE_LIB_PATH = path
     native_available = True
+    env_threads = _env_pos_int("NEXUS_CPU_THREADS")
+    if env_threads is not None and hasattr(lib, "nexus_set_num_threads"):
+        lib.nexus_set_num_threads(env_threads)
     return lib
 
 
@@ -1216,6 +1321,9 @@ def get_num_threads() -> int:
     lib = load_core_lib()
     if lib is not None and hasattr(lib, "nexus_get_num_threads"):
         return int(lib.nexus_get_num_threads())
+    env_threads = _env_pos_int("NEXUS_CPU_THREADS")
+    if env_threads is not None:
+        return env_threads
     return max(1, os.cpu_count() or 1)
 
 
@@ -4062,6 +4170,320 @@ def disk_kv_attend_f32(
 
 
 # ---------------------------------------------------------------------------
+# v32.0 AETHER Native Bindings (CRC32, GEMM, RMSNorm, RoPE, SwiGLU, Delta-BP)
+# ---------------------------------------------------------------------------
+_DELTA_BP_MAGIC_V32 = b"NXDB3001"
+_DELTA_BP_PY_MAGIC = b"NXDBPY32"
+_DELTA_BP_PY_HDR = struct.Struct("<8sBBBB4BIIII")  # 32B header aligned with NXDB3001
+
+
+def crc32_ieee_update_fast(
+    seed_crc: int,
+    data: bytes | bytearray | memoryview | np.ndarray,
+) -> int:
+    """Rolling IEEE 802.3 CRC32 update via native SIMD kernel or `zlib.crc32`."""
+    seed = int(seed_crc) & 0xFFFFFFFF
+    buf = _as_readonly_u8(data)
+    if buf.size == 0:
+        return seed
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_crc32_ieee_update_fast"):
+        return int(
+            lib.nexus_crc32_ieee_update_fast(
+                ctypes.c_uint32(seed),
+                buf.ctypes.data,
+                ctypes.c_size_t(int(buf.size)),
+            )
+        ) & 0xFFFFFFFF
+    return int(zlib.crc32(buf.tobytes(), seed)) & 0xFFFFFFFF
+
+
+def gemm_f32(w_f32: np.ndarray, x_f32: np.ndarray) -> np.ndarray:
+    """Compute float32 `x @ w.T` for `w [rows, cols]`, `x [..., cols]` via native kernel or NumPy."""
+    w = np.ascontiguousarray(w_f32, dtype=np.float32)
+    if w.ndim != 2:
+        raise ValueError(f"Expected 2D weight matrix, got shape {w.shape}")
+    rows, cols = int(w.shape[0]), int(w.shape[1])
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    orig_shape = x.shape
+    if orig_shape[-1] != cols:
+        raise ValueError(f"Shape mismatch: X={orig_shape}, W=({rows},{cols})")
+    x2 = x.reshape(-1, cols)
+    M = int(x2.shape[0])
+    if M == 0 or rows == 0:
+        return np.empty((*orig_shape[:-1], rows), dtype=np.float32)
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_gemm_f32"):
+        y = np.empty((M, rows), dtype=np.float32)
+        rc = int(lib.nexus_gemm_f32(w.ctypes.data, rows, cols, x2.ctypes.data, M, y.ctypes.data))
+        if rc == 0:
+            return y.reshape(*orig_shape[:-1], rows)
+    return (x2 @ w.T).astype(np.float32, copy=False).reshape(*orig_shape[:-1], rows)
+
+
+def rmsnorm_f32(
+    x: np.ndarray,
+    weight: Optional[np.ndarray] = None,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """RMSNorm over trailing axis `dim` via native kernel or NumPy."""
+    x_arr = np.ascontiguousarray(x, dtype=np.float32)
+    orig_shape = x_arr.shape
+    dim = int(orig_shape[-1])
+    if x_arr.size == 0 or dim == 0:
+        return x_arr.copy()
+    x2 = x_arr.reshape(-1, dim)
+    M = int(x2.shape[0])
+    w = (
+        np.ones(dim, dtype=np.float32)
+        if weight is None
+        else np.ascontiguousarray(weight, dtype=np.float32).ravel()
+    )
+    if w.size != dim:
+        raise ValueError(f"RMSNorm weight length {w.size} != dim {dim}")
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_rmsnorm_f32"):
+        out = np.empty((M, dim), dtype=np.float32)
+        rc = int(
+            lib.nexus_rmsnorm_f32(
+                x2.ctypes.data,
+                w.ctypes.data,
+                M,
+                dim,
+                ctypes.c_float(float(eps)),
+                out.ctypes.data,
+            )
+        )
+        if rc == 0:
+            return out.reshape(orig_shape)
+    ms = np.mean(x2 * x2, axis=-1, keepdims=True)
+    return ((x2 * np.reciprocal(np.sqrt(ms + np.float32(eps)))) * w).reshape(orig_shape)
+
+
+def rope_inplace_f32(
+    x: np.ndarray,
+    pos_offset: int = 0,
+    theta_base: float = 10000.0,
+) -> np.ndarray:
+    """Apply half-split NeoX RoPE in place to `[n_heads, seq_len, head_dim]` float32 tensor."""
+    if x.ndim != 3:
+        raise ValueError(f"Expected 3D [n_heads, seq_len, head_dim] tensor, got {x.shape}")
+    in_place = x.dtype == np.float32 and x.flags.c_contiguous and x.flags.writeable
+    arr = x if in_place else np.ascontiguousarray(x, dtype=np.float32).copy()
+    n_heads, seq_len, head_dim = int(arr.shape[0]), int(arr.shape[1]), int(arr.shape[2])
+    half = head_dim // 2
+    if n_heads == 0 or seq_len == 0 or half == 0:
+        return arr
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_rope_inplace_f32"):
+        rc = int(
+            lib.nexus_rope_inplace_f32(
+                arr.ctypes.data,
+                n_heads,
+                seq_len,
+                head_dim,
+                int(pos_offset),
+                ctypes.c_float(float(theta_base)),
+            )
+        )
+        if rc == 0:
+            if not in_place and x.flags.writeable and x.dtype == np.float32:
+                x[...] = arr
+                return x
+            return arr
+
+    pos_ids = np.arange(int(pos_offset), int(pos_offset) + seq_len, dtype=np.float32)
+    freqs = np.float32(1.0) / (
+        np.float32(theta_base) ** (np.arange(0, half, dtype=np.float32) * np.float32(2.0) / np.float32(head_dim))
+    )
+    angles = pos_ids[:, None] * freqs[None, :]
+    cos = np.cos(angles)[None, :, :]
+    sin = np.sin(angles)[None, :, :]
+    x1 = arr[:, :, :half].copy()
+    x2 = arr[:, :, half : half * 2].copy()
+    arr[:, :, :half] = x1 * cos - x2 * sin
+    arr[:, :, half : half * 2] = x1 * sin + x2 * cos
+    if not in_place and x.flags.writeable and x.dtype == np.float32:
+        x[...] = arr
+        return x
+    return arr
+
+
+def swiglu_act_f32(
+    gate: np.ndarray,
+    up: np.ndarray,
+    out: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Compute fused elementwise `silu(gate) * up` via native kernel or NumPy."""
+    g = np.ascontiguousarray(gate, dtype=np.float32)
+    u = np.ascontiguousarray(up, dtype=np.float32)
+    if g.shape != u.shape:
+        raise ValueError(f"gate shape {g.shape} != up shape {u.shape}")
+    orig_shape = g.shape
+    n = int(g.size)
+    if out is not None:
+        if out.dtype != np.float32 or not out.flags.c_contiguous or not out.flags.writeable or out.size != n:
+            raise ValueError("out must be a writeable C-contiguous float32 array matching gate shape")
+        y = out.ravel()
+    else:
+        y = np.empty(n, dtype=np.float32)
+    if n == 0:
+        return y.reshape(orig_shape)
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_swiglu_act_f32"):
+        rc = int(lib.nexus_swiglu_act_f32(g.ravel().ctypes.data, u.ravel().ctypes.data, ctypes.c_size_t(n), y.ctypes.data))
+        if rc == 0:
+            return y.reshape(orig_shape)
+    gf = g.ravel()
+    uf = u.ravel()
+    np.multiply(gf / (np.float32(1.0) + np.exp(-np.clip(gf, -60.0, 60.0))), uf, out=y)
+    return y.reshape(orig_shape)
+
+
+def delta_bp_encode_bf16(
+    src_bf16: np.ndarray,
+    n_heads: Optional[int] = None,
+    seq_len: Optional[int] = None,
+    head_dim: Optional[int] = None,
+) -> bytes:
+    """Encode BF16 `[n_heads, seq_len, head_dim]` tensor losslessly via native delta-byte-plane codec.
+
+    Returns `b""` when the native codec signals incompressible fallback (`rc == -4`).
+    """
+    arr = np.ascontiguousarray(src_bf16, dtype=np.uint16)
+    if arr.ndim == 3:
+        h, t, d = int(arr.shape[0]), int(arr.shape[1]), int(arr.shape[2])
+    elif arr.ndim == 2:
+        h, t, d = 1, int(arr.shape[0]), int(arr.shape[1])
+    elif arr.ndim == 1 and n_heads is not None and seq_len is not None and head_dim is not None:
+        h, t, d = int(n_heads), int(seq_len), int(head_dim)
+        if h * t * d != int(arr.size):
+            raise ValueError(f"Element count {arr.size} != {h}*{t}*{d}")
+    else:
+        raise ValueError(f"Expected 3D [H,T,D] BF16 array or explicit (n_heads, seq_len, head_dim), got shape {arr.shape}")
+
+    if h == 0 or t == 0 or d == 0:
+        return b""
+
+    flat = arr.ravel()
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_delta_bp_encode_bf16"):
+        cap = max(512, flat.nbytes * 2 + 512)
+        dst = np.empty(cap, dtype=np.uint8)
+        out_bytes = ctypes.c_size_t(0)
+        rc = int(
+            lib.nexus_delta_bp_encode_bf16(
+                flat.ctypes.data,
+                h,
+                t,
+                d,
+                dst.ctypes.data,
+                ctypes.c_size_t(cap),
+                ctypes.byref(out_bytes),
+            )
+        )
+        if rc == -4:
+            return b""
+        if rc == 0:
+            written = int(out_bytes.value)
+            return dst[:written].tobytes() if written > 0 else b""
+        raise ValueError(f"nexus_delta_bp_encode_bf16 failed rc={rc}")
+
+    # Pure-NumPy lossless fallback (XOR along T on [H,D,T], split byte planes, zlib/raw race).
+    hdt = np.ascontiguousarray(np.transpose(flat.reshape(h, t, d), (0, 2, 1)))
+    delta = np.empty_like(hdt)
+    delta[:, :, 0] = hdt[:, :, 0]
+    if t > 1:
+        delta[:, :, 1:] = hdt[:, :, 1:] ^ hdt[:, :, :-1]
+    d_flat = delta.ravel()
+    hi_raw = ((d_flat >> np.uint16(8)) & np.uint16(0xFF)).astype(np.uint8).tobytes()
+    lo_raw = (d_flat & np.uint16(0xFF)).astype(np.uint8).tobytes()
+    hi_z = zlib.compress(hi_raw, level=3)
+    lo_z = zlib.compress(lo_raw, level=3)
+    c0, b0 = (1, hi_z) if len(hi_z) < len(hi_raw) else (0, hi_raw)
+    c1, b1 = (1, lo_z) if len(lo_z) < len(lo_raw) else (0, lo_raw)
+    lens = struct.pack("<II", len(b0), len(b1))
+    body = b0 + b1
+    if _DELTA_BP_PY_HDR.size + len(lens) + len(body) >= flat.nbytes:
+        return b""
+    crc = zlib.crc32(body) & 0xFFFFFFFF
+    hdr = _DELTA_BP_PY_HDR.pack(_DELTA_BP_PY_MAGIC, 3, 2, 2, 1, c0, c1, 0, 0, h, t, d, crc)
+    return hdr + lens + body
+
+
+def delta_bp_decode_bf16(
+    src: bytes | bytearray | memoryview | np.ndarray,
+    dst_elems: Optional[int] = None,
+) -> tuple[np.ndarray, int, int, int]:
+    """Decode delta-byte-plane BF16 blob returning `(data_u16, n_heads, seq_len, head_dim)`."""
+    buf = _as_readonly_u8(src)
+    if buf.size < _DELTA_BP_PY_HDR.size:
+        raise ValueError(f"Truncated delta_bp buffer ({buf.size} bytes)")
+
+    magic = buf[:8].tobytes()
+    if magic == _DELTA_BP_PY_MAGIC:
+        raw = buf.tobytes()
+        _m, _pred, elem_b, n_planes, _flags, c0, c1, _c2, _c3, h, t, d, body_crc = (
+            _DELTA_BP_PY_HDR.unpack_from(raw, 0)
+        )
+        if elem_b != 2 or n_planes != 2:
+            raise ValueError(f"Unsupported NXDBPY32 descriptor elem={elem_b}, planes={n_planes}")
+        l0, l1 = struct.unpack_from("<II", raw, _DELTA_BP_PY_HDR.size)
+        off = _DELTA_BP_PY_HDR.size + 8
+        if off + l0 + l1 != len(raw):
+            raise ValueError("NXDBPY32 length mismatch")
+        b0 = raw[off : off + l0]
+        b1 = raw[off + l0 : off + l0 + l1]
+        if (zlib.crc32(b0 + b1) & 0xFFFFFFFF) != int(body_crc):
+            raise ValueError("NXDBPY32 body CRC32 mismatch")
+        hi_raw = zlib.decompress(b0) if c0 == 1 else b0
+        lo_raw = zlib.decompress(b1) if c1 == 1 else b1
+        expected = int(h) * int(t) * int(d)
+        if len(hi_raw) != expected or len(lo_raw) != expected:
+            raise ValueError("NXDBPY32 plane size mismatch")
+        if dst_elems is not None and expected > int(dst_elems):
+            raise ValueError(f"NXDBPY32 element count {expected} exceeds dst_elems {dst_elems}")
+        hi = np.frombuffer(hi_raw, dtype=np.uint8).astype(np.uint16)
+        lo = np.frombuffer(lo_raw, dtype=np.uint8).astype(np.uint16)
+        delta = ((hi << np.uint16(8)) | lo).reshape(int(h), int(d), int(t))
+        hdt = np.bitwise_xor.accumulate(delta, axis=-1)
+        out = np.ascontiguousarray(np.transpose(hdt, (0, 2, 1)), dtype=np.uint16)
+        return out, int(h), int(t), int(d)
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_delta_bp_decode_bf16"):
+        cap_elems = int(dst_elems) if dst_elems is not None else 0
+        if cap_elems <= 0 and magic == _DELTA_BP_MAGIC_V32:
+            hdr_h, hdr_t, hdr_d = struct.unpack_from("<III", buf[:32].tobytes(), 16)
+            cap_elems = int(hdr_h) * int(hdr_t) * int(hdr_d)
+        if cap_elems <= 0:
+            raise ValueError("dst_elems must be provided to decode native delta_bp payload")
+        dst = np.empty(cap_elems, dtype=np.uint16)
+        out_h = ctypes.c_uint32(0)
+        out_t = ctypes.c_uint32(0)
+        out_d = ctypes.c_uint32(0)
+        rc = int(
+            lib.nexus_delta_bp_decode_bf16(
+                buf.ctypes.data,
+                ctypes.c_size_t(int(buf.size)),
+                dst.ctypes.data,
+                ctypes.c_size_t(cap_elems),
+                ctypes.byref(out_h),
+                ctypes.byref(out_t),
+                ctypes.byref(out_d),
+            )
+        )
+        if rc != 0:
+            raise ValueError(f"nexus_delta_bp_decode_bf16 failed rc={rc}")
+        h, t, d = int(out_h.value), int(out_t.value), int(out_d.value)
+        total = h * t * d
+        return dst[:total].reshape(h, t, d).copy(), h, t, d
+
+    raise RuntimeError("Unable to decode delta_bp BF16 payload (native library unavailable)")
+
+
+# ---------------------------------------------------------------------------
 # Cloud / Multi-Tier Handle Wrapper (`nexus_cloud`)
 # ---------------------------------------------------------------------------
 class NexusCloudHandle:
@@ -4069,7 +4491,7 @@ class NexusCloudHandle:
 
     def __init__(
         self,
-        endpoints: Iterable[str] | str,
+        endpoints: Iterable[str] | str | None = None,
         timeout_ms: int = 5000,
         lib_path: Optional[str] = None,
     ) -> None:
@@ -4077,10 +4499,14 @@ class NexusCloudHandle:
         if lib is None or not hasattr(lib, "nexus_cloud_create"):
             raise RuntimeError("nexus_cloud shared library is not available")
         self._lib = lib
-        if isinstance(endpoints, str):
+        if endpoints is None:
+            csv = os.environ.get("NEXUS_CLOUD_ENDPOINTS", "").strip()
+        elif isinstance(endpoints, str):
             csv = endpoints.strip()
         else:
             csv = ",".join(str(e).strip() for e in endpoints if str(e).strip())
+        if not csv:
+            csv = "cpu://avx2:1"
         self._handle = lib.nexus_cloud_create(csv.encode("utf-8"), int(timeout_ms))
         if not self._handle:
             raise RuntimeError(f"nexus_cloud_create failed for endpoints: {csv!r}")

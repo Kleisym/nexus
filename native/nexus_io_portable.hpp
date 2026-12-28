@@ -391,7 +391,30 @@ public:
         unsigned hw = std::thread::hardware_concurrency();
         if (hw == 0u) hw = 4u;
         if (hw > static_cast<unsigned>(kMaxThreads)) hw = static_cast<unsigned>(kMaxThreads);
-        resize(static_cast<int32_t>(hw));
+        int32_t target = static_cast<int32_t>(hw);
+        auto parse_env_threads = [&](const char* val) noexcept {
+            if (!val || val[0] == '\0') return;
+            char* endp = nullptr;
+            long parsed = std::strtol(val, &endp, 10);
+            if (endp != val && parsed > 0) {
+                while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
+                if (*endp == '\0') {
+                    if (parsed > kMaxThreads) parsed = kMaxThreads;
+                    target = static_cast<int32_t>(parsed);
+                }
+            }
+        };
+#if defined(_MSC_VER)
+        char* env_buf = nullptr;
+        size_t env_len = 0u;
+        if (_dupenv_s(&env_buf, &env_len, "NEXUS_CPU_THREADS") == 0 && env_buf != nullptr) {
+            parse_env_threads(env_buf);
+            std::free(env_buf);
+        }
+#else
+        parse_env_threads(std::getenv("NEXUS_CPU_THREADS"));
+#endif
+        resize(target);
     }
 
     ~NexusSpinPool() { stop_workers(); }

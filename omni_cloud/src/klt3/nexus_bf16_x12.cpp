@@ -301,6 +301,103 @@ bool nexus_x12_gemm_ref(const uint8_t* blob,
     return true;
 }
 
+bool nexus_x12_v3_encode_from_nx12(const uint8_t* nx12_blob,
+                                   size_t nx12_bytes,
+                                   std::vector<uint8_t>& out_v3) noexcept {
+    if (!nexus_x12_validate_header(nx12_blob, nx12_bytes)) return false;
+    NexusX12MatHeader src_hdr{};
+    std::memcpy(&src_hdr, nx12_blob, sizeof(src_hdr));
+    const uint32_t rows = src_hdr.rows;
+    const uint32_t cols = src_hdr.cols;
+    const uint32_t n_blk = src_hdr.n_blocks_row;
+    const size_t blk_bytes = static_cast<size_t>(rows) * static_cast<size_t>(n_blk) * 48u;
+    const size_t ero_off = nexus_x12_align16(sizeof(NexusX12V3Header) + blk_bytes);
+    const size_t ero_bytes = nexus_x12_esc_row_off_bytes(rows);
+    const size_t ed_off = nexus_x12_align16(ero_off + ero_bytes);
+    const size_t total = nexus_x12_align16(ed_off + static_cast<size_t>(src_hdr.n_esc));
+    try {
+        out_v3.assign(total, 0u);
+    } catch (...) {
+        return false;
+    }
+    NexusX12V3Header vh{};
+    std::memcpy(vh.magic, kNexusX12V3Magic, 4);
+    vh.rows = rows;
+    vh.cols = cols;
+    vh.n_blocks_row = n_blk;
+    vh.n_esc = src_hdr.n_esc;
+    vh.blk_data_off = sizeof(NexusX12V3Header);
+    vh.esc_row_off_off = static_cast<uint32_t>(ero_off);
+    vh.esc_delta_off = static_cast<uint32_t>(ed_off);
+    vh.total_bytes = static_cast<uint32_t>(total);
+    vh.flags = 1u;
+    std::memcpy(vh.exp_lut16, src_hdr.exp_lut16, 16u);
+    std::memcpy(out_v3.data(), &vh, sizeof(vh));
+
+    const uint8_t* src_pa = nx12_blob + src_hdr.plane_a_off;
+    const uint8_t* src_pb = nx12_blob + src_hdr.plane_b_off;
+    const uint8_t* src_ero_b = nx12_blob + src_hdr.esc_row_off_off;
+    const uint8_t* src_ed = nx12_blob + src_hdr.esc_delta_off;
+
+    uint8_t* dst_blk = out_v3.data() + vh.blk_data_off;
+    auto* dst_ero = reinterpret_cast<uint32_t*>(out_v3.data() + vh.esc_row_off_off);
+    uint8_t* dst_ed = out_v3.data() + vh.esc_delta_off;
+
+    // Swizzle map: pa_v3[0..7]=0..7, [8..15]=16..23, [16..23]=8..15, [24..31]=24..31
+    // so AVX2 unpacklo/unpackhi yield linear [0..7|8..15] and [16..23|24..31].
+    static constexpr uint8_t kSwizMap[32] = {
+        0, 1, 2, 3, 4, 5, 6, 7,
+        16, 17, 18, 19, 20, 21, 22, 23,
+        8, 9, 10, 11, 12, 13, 14, 15,
+        24, 25, 26, 27, 28, 29, 30, 31
+    };
+
+    uint32_t dst_esc_cur = 0u;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        dst_ero[r] = dst_esc_cur;
+        uint32_t src_esc_cur = 0u;
+        std::memcpy(&src_esc_cur, src_ero_b + static_cast<size_t>(r) * 4u, 4u);
+        const uint8_t* pa_row = src_pa + static_cast<size_t>(r) * cols;
+        const uint8_t* pb_row = src_pb + static_cast<size_t>(r) * (cols / 2u);
+        uint8_t* out_row = dst_blk + static_cast<size_t>(r) * static_cast<size_t>(n_blk) * 48u;
+
+        for (uint32_t b = 0u; b < n_blk; ++b) {
+            const uint8_t* pab = pa_row + static_cast<size_t>(b) * 32u;
+            const uint8_t* pbb = pb_row + static_cast<size_t>(b) * 16u;
+            uint8_t* out_pa = out_row + static_cast<size_t>(b) * 48u;
+            uint8_t* out_pb = out_pa + 32u;
+
+            uint8_t mlo[32];
+            uint8_t esc_lin[32];
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint8_t bv = pbb[i];
+                mlo[i] = static_cast<uint8_t>(bv & 0x0Fu);
+                mlo[i + 16u] = static_cast<uint8_t>((bv >> 4u) & 0x0Fu);
+            }
+            if (src_hdr.n_esc != 0u) {
+                for (uint32_t j = 0u; j < 32u; ++j) {
+                    const uint8_t c = pab[j];
+                    esc_lin[j] = (((c >> 3u) & 0x0Fu) == 15u) ? src_ed[src_esc_cur++] : 0u;
+                }
+            }
+            for (uint32_t idx = 0u; idx < 32u; ++idx) {
+                const uint8_t lin = kSwizMap[idx];
+                const uint8_t c = pab[lin];
+                out_pa[idx] = c;
+                if (src_hdr.n_esc != 0u && (((c >> 3u) & 0x0Fu) == 15u)) {
+                    dst_ed[dst_esc_cur++] = esc_lin[lin];
+                }
+            }
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                out_pb[i]      = static_cast<uint8_t>(mlo[i]       | (mlo[i + 8u]  << 4u));
+                out_pb[i + 8u] = static_cast<uint8_t>(mlo[i + 16u] | (mlo[i + 24u] << 4u));
+            }
+        }
+    }
+    dst_ero[rows] = dst_esc_cur;
+    return (dst_esc_cur == src_hdr.n_esc);
+}
+
 bool run_nexus_x12_cpu_tests(std::string* report_out) {
     std::ostringstream oss;
     bool all_ok = true;

@@ -168,4 +168,64 @@ bool nexus_x12_gemm_ref(const uint8_t* blob,
 //   - Exact FP32 GEMM parity vs raw BF16 reference (max_abs_diff == 0.0)
 bool run_nexus_x12_cpu_tests(std::string* report_out = nullptr);
 
+// ---- Swizzled BF16-X12 v3 (CPU-tier ONLY; GPU & wire serialization stay linear NX12!) ----
+// Interleaves each 32-weight block as one contiguous 48-byte stream [pa_swiz[32] | pb_swiz[16]]
+// so AVX2 unpacklo/unpackhi yield linear [w(0..7)|w(8..15)] and [w(16..23)|w(24..31)] with 1
+// prefetch stream/row instead of 2, and records esc_delta in exact pa_swiz traversal order.
+inline constexpr char kNexusX12V3Magic[4] = {'N', 'X', '1', '3'};
+
+#pragma pack(push, 4)
+struct NexusX12V3Header {
+    char magic[4];            // "NX13"
+    uint32_t rows;            // N
+    uint32_t cols;            // K (multiple of 32)
+    uint32_t n_blocks_row;    // cols / 32
+    uint32_t n_esc;           // total escaped weights (0 -> zero-escape branchless fast path)
+    uint32_t blk_data_off;    // 64
+    uint32_t esc_row_off_off; // align16(blk_data_off + rows * n_blocks_row * 48)
+    uint32_t esc_delta_off;   // align16(esc_row_off_off + (rows + 1) * 4)
+    uint32_t total_bytes;     // exact byte size of blob
+    uint32_t flags;           // 1 = interleaved 48B swizzled CPU-tier X12 v3
+    uint8_t exp_lut16[16];    // top-15 exponents; [15] = 0
+    uint32_t reserved[2];     // pad to 64 bytes
+};
+#pragma pack(pop)
+
+static_assert(sizeof(NexusX12V3Header) == 64u, "NexusX12V3Header must be exactly 64 bytes");
+
+// Convert a linear NX12 blob into CPU-tier swizzled NX13 format (bit-exact IEEE-754 BF16).
+bool nexus_x12_v3_encode_from_nx12(const uint8_t* nx12_blob,
+                                   size_t nx12_bytes,
+                                   std::vector<uint8_t>& out_v3) noexcept;
+
+// Helper to identify a CPU-tier swizzled NX13 blob.
+inline bool nexus_x12_is_v3_blob(const uint8_t* blob) noexcept {
+    return blob && std::memcmp(blob, kNexusX12V3Magic, 4) == 0;
+}
+
 }  // namespace nexus::klt3
+
+namespace nexus::kernels {
+
+// Pre-pack X[0..n_toks-1] ONCE (outside worker pool) into 64B-aligned linear-quarter chunks
+// [n_chunks][n_blk][4][tc][8] matching swizzled X12 v3 unpack order [0..7, 8..15, 16..23, 24..31].
+void nexus_x12_pack_x_linear_avx2(const float* const* x_ptrs,
+                                  int n_toks,
+                                  uint32_t cols,
+                                  float* dst,
+                                  size_t chunk_stride_floats) noexcept;
+
+// Execute swizzled X12 v3 GEMM over [row_begin, row_end) consuming caller-pre-packed `x_pack_base`
+// (for n_toks > 1) or raw `x_ptrs[0]` (for n_toks == 1). Zero redundant per-worker packing!
+void nexus_x12_gemm_v3_prepacked_avx2(const uint8_t* v3_blob,
+                                      const float* x_pack_base,
+                                      const float* const* x_ptrs,
+                                      float* const* y_ptrs,
+                                      int n_toks,
+                                      int cols,
+                                      int row_begin,
+                                      int row_end,
+                                      size_t chunk_stride_floats,
+                                      bool overwrite = true) noexcept;
+
+}  // namespace nexus::kernels

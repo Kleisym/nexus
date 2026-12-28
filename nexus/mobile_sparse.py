@@ -60,6 +60,19 @@ def _detect_system_ram_gb() -> float:
     return 16.0
 
 
+def _env_int(name: str, *, allow_zero: bool = False) -> Optional[int]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    if allow_zero:
+        return val if val >= 0 else None
+    return val if val > 0 else None
+
+
 @dataclass(frozen=True, slots=True)
 class DeviceProfile:
     """Hardware profile governing hot/cold neuron residency and prefetching."""
@@ -128,7 +141,13 @@ class DeviceProfile:
     @classmethod
     def auto(cls) -> DeviceProfile:
         ram_gb = _detect_system_ram_gb()
-        threads = max(1, os.cpu_count() or 4)
+        env_ram_mb = _env_int("NEXUS_RAM_MB")
+        if env_ram_mb is not None:
+            ram_gb = round(float(env_ram_mb) / 1024.0, 3)
+
+        env_threads = _env_int("NEXUS_CPU_THREADS")
+        threads = env_threads if env_threads is not None else max(1, os.cpu_count() or 4)
+
         mach = platform.machine().lower()
         target = isa_name() if native_available else ("ARM64-NEON" if "arm" in mach or "aarch64" in mach else "x86_64-AVX2+FMA")
         if ram_gb <= 7.0:
@@ -139,10 +158,19 @@ class DeviceProfile:
             base = cls.presets()["pc_16gb"]
         else:
             base = cls.presets()["workstation_64gb"]
+
+        vram_gb = base.vram_gb
+        env_gpu_mode = os.environ.get("NEXUS_GPU_MODE", "").strip().lower()
+        env_vram_mb = _env_int("NEXUS_VRAM_MB", allow_zero=True)
+        if env_gpu_mode == "cpu":
+            vram_gb = 0.0
+        elif env_vram_mb is not None:
+            vram_gb = round(float(env_vram_mb) / 1024.0, 3)
+
         return cls(
             name=f"auto ({base.name})",
             ram_gb=ram_gb,
-            vram_gb=base.vram_gb,
+            vram_gb=vram_gb,
             flash_bw_gbs=base.flash_bw_gbs,
             ram_bw_gbs=base.ram_bw_gbs,
             cpu_threads=threads,

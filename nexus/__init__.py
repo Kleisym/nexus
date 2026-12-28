@@ -1,7 +1,7 @@
-"""NEXUS v31.0 ZENITH — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v32.0 AETHER — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
-__version__ = "31.0.0"
+from ._version import CODENAME, VERSION_LABEL, __version__
 
 from .accelerate import AcceleratedModel, NexusOnnxAccelerator, accelerate
 from .engine import (
@@ -80,6 +80,8 @@ def __getattr__(name: str):
 
 __all__ = [
     "__version__",
+    "CODENAME",
+    "VERSION_LABEL",
     "accelerate",
     "AcceleratedModel",
     "NexusOnnxAccelerator",

@@ -922,7 +922,8 @@ NEXUS_NOINLINE void patch_x12_v3_escapes_avx2(
 
 // Zero-shift AVX2 decode of swizzled X12 v3 block -> u_lo, u_hi (16 BF16 each).
 // Applying unpacklo/hi_epi16(zero, u_lo/u_hi) yields linear [0..7],[8..15],[16..23],[24..31].
-inline void decode_blk32_x12_v3_core_u16_avx2(
+template <bool HAS_ESC>
+inline void decode_blk32_x12_v3_core_u16_avx2_t(
     const uint8_t* code32,
     __m256i v_lut_hi,
     __m256i v_lut_lo,
@@ -931,7 +932,6 @@ inline void decode_blk32_x12_v3_core_u16_avx2(
 ) noexcept {
     const __m256i pa = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(code32));
     const __m256i eidx = _mm256_and_si256(pa, _mm256_set1_epi8(0x0F));
-    const __m256i is_esc = _mm256_cmpeq_epi8(eidx, _mm256_set1_epi8(15));
     __m256i hi_b = _mm256_or_si256(
         _mm256_and_si256(pa, _mm256_set1_epi8(static_cast<char>(0x80))),
         _mm256_shuffle_epi8(v_lut_hi, eidx)
@@ -940,13 +940,27 @@ inline void decode_blk32_x12_v3_core_u16_avx2(
         _mm256_or_si256(_mm256_and_si256(pa, _mm256_set1_epi8(0x70)), _mm256_set1_epi8(8)),
         _mm256_shuffle_epi8(v_lut_lo, eidx)
     );
-    hi_b = _mm256_andnot_si256(is_esc, hi_b);
-    lo_b = _mm256_andnot_si256(is_esc, lo_b);
+    if constexpr (HAS_ESC) {
+        const __m256i is_esc = _mm256_cmpeq_epi8(eidx, _mm256_set1_epi8(15));
+        hi_b = _mm256_andnot_si256(is_esc, hi_b);
+        lo_b = _mm256_andnot_si256(is_esc, lo_b);
+    }
     u_lo = _mm256_unpacklo_epi8(lo_b, hi_b);
     u_hi = _mm256_unpackhi_epi8(lo_b, hi_b);
 }
 
-inline void decode_blk32_x12_v3_exact_u16_avx2(
+inline void decode_blk32_x12_v3_core_u16_avx2(
+    const uint8_t* code32,
+    __m256i v_lut_hi,
+    __m256i v_lut_lo,
+    __m256i& u_lo,
+    __m256i& u_hi
+) noexcept {
+    decode_blk32_x12_v3_core_u16_avx2_t<true>(code32, v_lut_hi, v_lut_lo, u_lo, u_hi);
+}
+
+template <bool HAS_ESC>
+inline void decode_blk32_x12_v3_exact_u16_avx2_t(
     const uint8_t* code32,
     const uint8_t* mlo16,
     __m256i v_lut_hi,
@@ -964,7 +978,6 @@ inline void decode_blk32_x12_v3_exact_u16_avx2(
         _mm_and_si128(pb, m0f128)
     );
     const __m256i eidx = _mm256_and_si256(pa, _mm256_set1_epi8(0x0F));
-    const uint32_t emask32 = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(eidx, _mm256_set1_epi8(15))));
     __m256i hi_b = _mm256_or_si256(
         _mm256_and_si256(pa, _mm256_set1_epi8(static_cast<char>(0x80))),
         _mm256_shuffle_epi8(v_lut_hi, eidx)
@@ -973,11 +986,27 @@ inline void decode_blk32_x12_v3_exact_u16_avx2(
         _mm256_or_si256(_mm256_and_si256(pa, _mm256_set1_epi8(0x70)), mlo32),
         _mm256_shuffle_epi8(v_lut_lo, eidx)
     );
-    if (emask32 != 0u) [[unlikely]] {
-        patch_x12_v3_escapes_avx2(emask32, code32, mlo16, esc_delta, esc_cursor, hi_b, lo_b);
+    if constexpr (HAS_ESC) {
+        const uint32_t emask32 = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(eidx, _mm256_set1_epi8(15))));
+        if (emask32 != 0u) [[unlikely]] {
+            patch_x12_v3_escapes_avx2(emask32, code32, mlo16, esc_delta, esc_cursor, hi_b, lo_b);
+        }
     }
     u_lo = _mm256_unpacklo_epi8(lo_b, hi_b);
     u_hi = _mm256_unpackhi_epi8(lo_b, hi_b);
+}
+
+inline void decode_blk32_x12_v3_exact_u16_avx2(
+    const uint8_t* code32,
+    const uint8_t* mlo16,
+    __m256i v_lut_hi,
+    __m256i v_lut_lo,
+    const uint8_t* esc_delta,
+    uint32_t& esc_cursor,
+    __m256i& u_lo,
+    __m256i& u_hi
+) noexcept {
+    decode_blk32_x12_v3_exact_u16_avx2_t<true>(code32, mlo16, v_lut_hi, v_lut_lo, esc_delta, esc_cursor, u_lo, u_hi);
 }
 
 inline void decode_blk32_x12_core_avx2(
@@ -1313,14 +1342,15 @@ inline float hsum256_ps(__m256 v) noexcept {
 
 // ============================================================================
 // BF16-X12 v3 Decoupled Decode + Pure-FP32 Microkernels (0 bit flips)
-//   - M == 1: NR=4 rows x 4 blocks decoded into alignas(64) float w_tile[4][128]
-//             (all YMMs free during decode, zero spills) -> pure FP32 FMA.
-//   - M >= 2: K-tile by KC=512 (16 blocks) into contiguous 16 KiB packed
-//             X[0..7, k0..k0+511] (kills 8 KiB L1D set conflicts at cols=2048).
-//             Decode NR=3 rows x 4 blocks -> pure FP32 NR=3 x MR=4 FMA (15 YMMs).
+//   - M == 1: K-tiled NR=4 rows x 4 blocks decoded into alignas(64) float
+//             w_tile[4][128] (2 KiB, 1x x load shared across 4 rows, 9 YMMs).
+//   - M >= 2: Hoisted BK=512 (16 blocks) x_pack packed ONCE on the main thread
+//             outside workers (8 x 528 floats = 16.5 KiB < 32 KiB L1D, coprime
+//             64B set stride), then spill-free NR=2 x MR=4 FMA (11 YMMs max).
+//   - <bool HAS_ESC> eliminates escape checks/branches on escape-free rows.
 // ============================================================================
-template <bool EXACT>
-inline void decode_x12_v3_blks_to_f32_avx2(
+template <bool EXACT, bool HAS_ESC>
+inline void decode_x12_v3_blks_to_f32_avx2_t(
     const uint8_t* pa_row,
     const uint8_t* bl_row,
     uint32_t b_start,
@@ -1336,12 +1366,12 @@ inline void decode_x12_v3_blks_to_f32_avx2(
         const uint32_t b = b_start + bi;
         __m256i u_lo, u_hi;
         if constexpr (EXACT) {
-            decode_blk32_x12_v3_exact_u16_avx2(
+            decode_blk32_x12_v3_exact_u16_avx2_t<HAS_ESC>(
                 pa_row + static_cast<size_t>(b) * 32u,
                 bl_row + static_cast<size_t>(b) * 16u,
                 v_lut_hi, v_lut_lo, esc_delta, esc_cur, u_lo, u_hi);
         } else {
-            decode_blk32_x12_v3_core_u16_avx2(
+            decode_blk32_x12_v3_core_u16_avx2_t<HAS_ESC>(
                 pa_row + static_cast<size_t>(b) * 32u,
                 v_lut_hi, v_lut_lo, u_lo, u_hi);
         }
@@ -1353,83 +1383,355 @@ inline void decode_x12_v3_blks_to_f32_avx2(
     }
 }
 
+template <bool EXACT>
+inline void decode_x12_v3_blks_to_f32_row_avx2(
+    const uint8_t* pa_row,
+    const uint8_t* bl_row,
+    uint32_t b_start,
+    uint32_t b_count,
+    bool has_esc,
+    __m256i v_lut_hi,
+    __m256i v_lut_lo,
+    const uint8_t* esc_delta,
+    uint32_t& esc_cur,
+    float* dst_f32
+) noexcept {
+    if (has_esc) {
+        decode_x12_v3_blks_to_f32_avx2_t<EXACT, true>(
+            pa_row, bl_row, b_start, b_count, v_lut_hi, v_lut_lo, esc_delta, esc_cur, dst_f32);
+    } else {
+        decode_x12_v3_blks_to_f32_avx2_t<EXACT, false>(
+            pa_row, bl_row, b_start, b_count, v_lut_hi, v_lut_lo, esc_delta, esc_cur, dst_f32);
+    }
+}
+
 // Forward declarations for register-only X12 v3 microkernels (defined below).
 inline void dot_row2_exact_x12_v3_avx2(const NexusMatrixInternal& mat, uint32_t r0, uint32_t r1, const float* x, float& out0, float& out1) noexcept;
 inline void dot_row2_core_x12_v3_avx2(const NexusMatrixInternal& mat, uint32_t r0, uint32_t r1, const float* x, float& out0, float& out1) noexcept;
 template <int MB> inline void dot_row_exact_x12_v3_avx2_t(const NexusMatrixInternal& mat, uint32_t r, const float* x_base, size_t x_stride, float* out_vals) noexcept;
 template <int MB> inline void dot_row_core_x12_v3_avx2_t(const NexusMatrixInternal& mat, uint32_t r, const float* x_base, size_t x_stride, float* out_vals) noexcept;
 
-template <bool EXACT, int NR>
-inline void gemv_x12_v3_nr_m1_avx2(
+// Spill-free NR=2 x MR<=4 FMA kernel: MR=4 -> 8 acc + 2 w + 1 xv = 11 YMMs.
+template <int MR>
+inline void fma_x12_v3_nr2_avx2(
+    const float* w0,
+    const float* w1,
+    const float* x_pack,
+    uint32_t x_stride,
+    uint32_t chunk_cols,
+    float out[2][MR]
+) noexcept {
+    __m256 a0[MR], a1[MR];
+    for (int m = 0; m < MR; ++m) {
+        a0[m] = _mm256_setzero_ps();
+        a1[m] = _mm256_setzero_ps();
+    }
+    for (uint32_t k = 0u; k < chunk_cols; k += 8u) {
+        const __m256 v0 = _mm256_load_ps(w0 + k);
+        const __m256 v1 = _mm256_load_ps(w1 + k);
+        for (int m = 0; m < MR; ++m) {
+            const __m256 xv = _mm256_load_ps(x_pack + static_cast<size_t>(m) * x_stride + k);
+            a0[m] = _mm256_fmadd_ps(v0, xv, a0[m]);
+            a1[m] = _mm256_fmadd_ps(v1, xv, a1[m]);
+        }
+    }
+    for (int m = 0; m < MR; ++m) {
+        out[0][m] = hsum256_ps(a0[m]);
+        out[1][m] = hsum256_ps(a1[m]);
+    }
+}
+
+template <int MR>
+inline void fma_x12_v3_nr1_avx2(
+    const float* w0,
+    const float* x_pack,
+    uint32_t x_stride,
+    uint32_t chunk_cols,
+    float out[MR]
+) noexcept {
+    __m256 a0[MR];
+    for (int m = 0; m < MR; ++m) a0[m] = _mm256_setzero_ps();
+    for (uint32_t k = 0u; k < chunk_cols; k += 8u) {
+        const __m256 v0 = _mm256_load_ps(w0 + k);
+        for (int m = 0; m < MR; ++m) {
+            a0[m] = _mm256_fmadd_ps(v0, _mm256_load_ps(x_pack + static_cast<size_t>(m) * x_stride + k), a0[m]);
+        }
+    }
+    for (int m = 0; m < MR; ++m) out[m] = hsum256_ps(a0[m]);
+}
+
+// K-tiled NR=4 M=1 kernel: decodes 4 rows x 4 blocks into 2 KiB w_tile (0 spills)
+// and shares 1x x load across all 4 rows (4 acc + 1 xv + 4 w = 9 YMMs).
+template <bool EXACT>
+inline void gemv_x12_v3_nr4_m1_range_avx2(
     const NexusMatrixInternal& mat,
-    uint32_t r0,
-    const float* x,
+    uint32_t r_beg,
+    uint32_t r_end,
+    const float* x_f32,
     float* y_f32
 ) noexcept {
-    // Register-only dispatch (zero stack w_tile stores/reloads).
-    int ri = 0;
-    for (; ri + 2 <= NR; ri += 2) {
+    const uint32_t nb = mat.n_blocks_row;
+    const uint32_t full_blks = mat.cols / 32u;
+    const uint32_t tail = mat.cols % 32u;
+    const __m256i v_lut_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mat.exp_lut_hi)));
+    const __m256i v_lut_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mat.exp_lut_lo)));
+    const uint8_t* esc_delta = mat.esc_delta.data();
+    const uint32_t* esc_off = mat.esc_row_off.data();
+    const size_t pa_stride = static_cast<size_t>(nb) * 32u;
+    const size_t bl_stride = static_cast<size_t>(nb) * 16u;
+
+    alignas(64) float w_tile[4][128];
+    uint32_t r = r_beg;
+    for (; r + 4u <= r_end; r += 4u) {
+        const uint8_t* pa_p[4];
+        const uint8_t* bl_p[4];
+        uint32_t esc_c[4];
+        bool has_e[4];
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t ri = r + static_cast<uint32_t>(i);
+            pa_p[i] = mat.plane_a.data() + static_cast<size_t>(ri) * pa_stride;
+            bl_p[i] = mat.b_low.data() + static_cast<size_t>(ri) * bl_stride;
+            esc_c[i] = esc_off[ri];
+            has_e[i] = (esc_off[ri + 1u] != esc_off[ri]);
+        }
+        const bool any_e = has_e[0] | has_e[1] | has_e[2] | has_e[3];
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+
+        for (uint32_t b0 = 0u; b0 < full_blks; b0 += 4u) {
+            const uint32_t b_cnt = std::min<uint32_t>(4u, full_blks - b0);
+            if (b0 + 8u < full_blks) {
+                for (int i = 0; i < 4; ++i) {
+                    _mm_prefetch(reinterpret_cast<const char*>(pa_p[i] + static_cast<size_t>(b0 + 8u) * 32u), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(pa_p[i] + static_cast<size_t>(b0 + 8u) * 32u + 64u), _MM_HINT_T0);
+                    if constexpr (EXACT) {
+                        _mm_prefetch(reinterpret_cast<const char*>(bl_p[i] + static_cast<size_t>(b0 + 8u) * 16u), _MM_HINT_T0);
+                    }
+                }
+            }
+            if (!any_e) {
+                for (int i = 0; i < 4; ++i) {
+                    decode_x12_v3_blks_to_f32_avx2_t<EXACT, false>(
+                        pa_p[i], bl_p[i], b0, b_cnt, v_lut_hi, v_lut_lo, esc_delta, esc_c[i], w_tile[i]);
+                }
+            } else {
+                for (int i = 0; i < 4; ++i) {
+                    decode_x12_v3_blks_to_f32_row_avx2<EXACT>(
+                        pa_p[i], bl_p[i], b0, b_cnt, has_e[i], v_lut_hi, v_lut_lo, esc_delta, esc_c[i], w_tile[i]);
+                }
+            }
+            const float* xp = x_f32 + static_cast<size_t>(b0) * 32u;
+            const uint32_t sub_cols = b_cnt * 32u;
+            for (uint32_t k = 0u; k < sub_cols; k += 8u) {
+                const __m256 xv = _mm256_loadu_ps(xp + k);
+                acc0 = _mm256_fmadd_ps(_mm256_load_ps(w_tile[0] + k), xv, acc0);
+                acc1 = _mm256_fmadd_ps(_mm256_load_ps(w_tile[1] + k), xv, acc1);
+                acc2 = _mm256_fmadd_ps(_mm256_load_ps(w_tile[2] + k), xv, acc2);
+                acc3 = _mm256_fmadd_ps(_mm256_load_ps(w_tile[3] + k), xv, acc3);
+            }
+        }
+        float o0 = hsum256_ps(acc0), o1 = hsum256_ps(acc1);
+        float o2 = hsum256_ps(acc2), o3 = hsum256_ps(acc3);
+        if (tail > 0u) {
+            for (int i = 0; i < 4; ++i) {
+                decode_x12_v3_blks_to_f32_row_avx2<EXACT>(
+                    pa_p[i], bl_p[i], full_blks, 1u, has_e[i], v_lut_hi, v_lut_lo, esc_delta, esc_c[i], w_tile[i]);
+            }
+            const float* xp = x_f32 + static_cast<size_t>(full_blks) * 32u;
+            for (uint32_t k = 0u; k < tail; ++k) {
+                const float xv = xp[k];
+                o0 += w_tile[0][k] * xv;
+                o1 += w_tile[1][k] * xv;
+                o2 += w_tile[2][k] * xv;
+                o3 += w_tile[3][k] * xv;
+            }
+        }
+        y_f32[r + 0u] = o0;
+        y_f32[r + 1u] = o1;
+        y_f32[r + 2u] = o2;
+        y_f32[r + 3u] = o3;
+    }
+    for (; r + 2u <= r_end; r += 2u) {
         float o0 = 0.0f, o1 = 0.0f;
-        const uint32_t r = r0 + static_cast<uint32_t>(ri);
-        if constexpr (EXACT) dot_row2_exact_x12_v3_avx2(mat, r, r + 1u, x, o0, o1);
-        else                 dot_row2_core_x12_v3_avx2(mat, r, r + 1u, x, o0, o1);
+        if constexpr (EXACT) dot_row2_exact_x12_v3_avx2(mat, r, r + 1u, x_f32, o0, o1);
+        else                 dot_row2_core_x12_v3_avx2(mat, r, r + 1u, x_f32, o0, o1);
         y_f32[r] = o0;
         y_f32[r + 1u] = o1;
     }
-    if (ri < NR) {
+    if (r < r_end) {
         float o0 = 0.0f;
-        const uint32_t r = r0 + static_cast<uint32_t>(ri);
-        if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<1>(mat, r, x, 0u, &o0);
-        else                 dot_row_core_x12_v3_avx2_t<1>(mat, r, x, 0u, &o0);
+        if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<1>(mat, r, x_f32, 0u, &o0);
+        else                 dot_row_core_x12_v3_avx2_t<1>(mat, r, x_f32, 0u, &o0);
         y_f32[r] = o0;
     }
 }
 
-template <int NR, int MR>
-inline void fma_x12_v3_tile_avx2(
-    const float w_tile[][128],
-    const float x_pack[8][512],
-    uint32_t m_sub,
-    uint32_t x_koff,
-    uint32_t sub_cols,
-    float partial[NR][MR]
+template <bool EXACT>
+inline void gemm_x12_v3_dispatch_avx2(
+    const NexusMatrixInternal& mat,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M
 ) noexcept {
-    __m256 acc[NR][MR];
-    for (int r = 0; r < NR; ++r)
-        for (int m = 0; m < MR; ++m)
-            acc[r][m] = _mm256_setzero_ps();
-    for (uint32_t k = 0u; k < sub_cols; k += 8u) {
-        __m256 w[NR];
-        for (int r = 0; r < NR; ++r) w[r] = _mm256_load_ps(w_tile[r] + k);
-        // 12 acc + 3 w = 15 YMMs max (memory operand for x_pack -> 0 spills).
-        for (int m = 0; m < MR; ++m) {
-            const __m256 xv = _mm256_load_ps(x_pack[m_sub + static_cast<uint32_t>(m)] + x_koff + k);
-            for (int r = 0; r < NR; ++r) acc[r][m] = _mm256_fmadd_ps(w[r], xv, acc[r][m]);
-        }
+    if (M == 1u) {
+        global_pool().parallel_for(mat.rows, [&](uint32_t r_beg, uint32_t r_end) {
+            gemv_x12_v3_nr4_m1_range_avx2<EXACT>(mat, r_beg, r_end, x_f32, y_f32);
+        });
+        return;
     }
-    for (int r = 0; r < NR; ++r)
-        for (int m = 0; m < MR; ++m)
-            partial[r][m] += hsum256_ps(acc[r][m]);
-}
 
-template <int NR, int MR>
-inline void fma_x12_v3_chunk_acc_avx2(
-    const float w_tile[][256],
-    const float* x_pack,
-    uint32_t x_stride,
-    uint32_t m_sub,
-    uint32_t c_start,
-    uint32_t sub_cols,
-    __m256 acc[NR][MR]
-) noexcept {
-    // Pure FP32 FMA microkernel keeping NR*MR vector accumulators LIVE across the entire row (zero hsum in K-loop!).
-    // NR=2, MR=4 -> 8 acc + 2 w = 10 YMMs (0 spills!).
-    for (uint32_t k = 0u; k < sub_cols; k += 8u) {
-        __m256 w[NR];
-        for (int r = 0; r < NR; ++r) w[r] = _mm256_load_ps(w_tile[r] + k);
-        for (int m = 0; m < MR; ++m) {
-            const __m256 xv = _mm256_loadu_ps(x_pack + static_cast<size_t>(m_sub + static_cast<uint32_t>(m)) * x_stride + c_start + k);
-            for (int r = 0; r < NR; ++r) acc[r][m] = _mm256_fmadd_ps(w[r], xv, acc[r][m]);
+    // Hoist BK=512 (16-block) x_pack OUTSIDE worker loop:
+    //   8 x 528 floats = 16.5 KiB (< 32 KiB L1D, coprime 64B set stride, 0 worker pack duplication).
+    constexpr uint32_t kBkBlks = 16u;
+    constexpr uint32_t kBkCols = kBkBlks * 32u;
+    constexpr uint32_t kBkStride = kBkCols + 16u; // 528 floats = 33 * 64 B
+
+    const uint32_t nb = mat.n_blocks_row;
+    const uint32_t full_blks = mat.cols / 32u;
+    const uint32_t tail = mat.cols % 32u;
+    const size_t pa_stride = static_cast<size_t>(nb) * 32u;
+    const size_t bl_stride = static_cast<size_t>(nb) * 16u;
+    const __m256i v_lut_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mat.exp_lut_hi)));
+    const __m256i v_lut_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mat.exp_lut_lo)));
+    const uint8_t* esc_delta = mat.esc_delta.data();
+    const uint32_t* esc_off = mat.esc_row_off.data();
+    const bool mat_has_esc = (EXACT && mat.num_escapes > 0ull);
+
+    alignas(64) float x_pack[8u * kBkStride];
+    thread_local std::vector<uint32_t> tl_esc_cur;
+
+    for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+        const uint32_t mb = std::min<uint32_t>(8u, M - m0);
+        if (mat_has_esc) {
+            if (tl_esc_cur.size() < mat.rows) tl_esc_cur.resize(mat.rows);
+            std::memcpy(tl_esc_cur.data(), esc_off, static_cast<size_t>(mat.rows) * sizeof(uint32_t));
+        }
+        uint32_t* const esc_cur_arr = mat_has_esc ? tl_esc_cur.data() : nullptr;
+
+        for (uint32_t b0 = 0u; b0 < full_blks; b0 += kBkBlks) {
+            const uint32_t b_cnt = std::min<uint32_t>(kBkBlks, full_blks - b0);
+            const uint32_t chunk_cols = b_cnt * 32u;
+            const uint32_t c_start = b0 * 32u;
+            const bool first_k = (b0 == 0u);
+
+            // Pack ONCE on main thread before dispatching workers.
+            for (uint32_t m = 0u; m < mb; ++m) {
+                std::memcpy(
+                    x_pack + static_cast<size_t>(m) * kBkStride,
+                    x_f32 + static_cast<size_t>(m0 + m) * mat.cols + c_start,
+                    static_cast<size_t>(chunk_cols) * sizeof(float));
+            }
+
+            global_pool().parallel_for(mat.rows, [&](uint32_t r_beg, uint32_t r_end) {
+                alignas(64) float w_tile[2][kBkCols];
+                uint32_t r = r_beg;
+                for (; r + 2u <= r_end; r += 2u) {
+                    const uint8_t* pa0 = mat.plane_a.data() + static_cast<size_t>(r) * pa_stride;
+                    const uint8_t* bl0 = mat.b_low.data() + static_cast<size_t>(r) * bl_stride;
+                    const uint8_t* pa1 = pa0 + pa_stride;
+                    const uint8_t* bl1 = bl0 + bl_stride;
+                    if (r + 2u < r_end) {
+                        const uint8_t* npa = pa1 + pa_stride + static_cast<size_t>(b0) * 32u;
+                        _mm_prefetch(reinterpret_cast<const char*>(npa), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(npa + 64u), _MM_HINT_T0);
+                        if constexpr (EXACT) {
+                            _mm_prefetch(reinterpret_cast<const char*>(bl1 + bl_stride + static_cast<size_t>(b0) * 16u), _MM_HINT_T0);
+                        }
+                    }
+                    uint32_t dummy0 = 0u, dummy1 = 0u;
+                    uint32_t& ec0 = esc_cur_arr ? esc_cur_arr[r] : dummy0;
+                    uint32_t& ec1 = esc_cur_arr ? esc_cur_arr[r + 1u] : dummy1;
+                    const bool e0 = (esc_off[r + 1u] != esc_off[r]);
+                    const bool e1 = (esc_off[r + 2u] != esc_off[r + 1u]);
+                    decode_x12_v3_blks_to_f32_row_avx2<EXACT>(pa0, bl0, b0, b_cnt, e0, v_lut_hi, v_lut_lo, esc_delta, ec0, w_tile[0]);
+                    decode_x12_v3_blks_to_f32_row_avx2<EXACT>(pa1, bl1, b0, b_cnt, e1, v_lut_hi, v_lut_lo, esc_delta, ec1, w_tile[1]);
+
+                    for (uint32_t ms = 0u; ms < mb; ms += 4u) {
+                        const uint32_t mc = std::min<uint32_t>(4u, mb - ms);
+                        const float* xp = x_pack + static_cast<size_t>(ms) * kBkStride;
+                        float out2[2][4];
+                        if (mc == 4u) {
+                            fma_x12_v3_nr2_avx2<4>(w_tile[0], w_tile[1], xp, kBkStride, chunk_cols, out2);
+                        } else if (mc == 3u) {
+                            float t[2][3];
+                            fma_x12_v3_nr2_avx2<3>(w_tile[0], w_tile[1], xp, kBkStride, chunk_cols, t);
+                            for (int i = 0; i < 2; ++i) for (uint32_t j = 0u; j < 3u; ++j) out2[i][j] = t[i][j];
+                        } else if (mc == 2u) {
+                            float t[2][2];
+                            fma_x12_v3_nr2_avx2<2>(w_tile[0], w_tile[1], xp, kBkStride, chunk_cols, t);
+                            for (int i = 0; i < 2; ++i) for (uint32_t j = 0u; j < 2u; ++j) out2[i][j] = t[i][j];
+                        } else {
+                            float t[2][1];
+                            fma_x12_v3_nr2_avx2<1>(w_tile[0], w_tile[1], xp, kBkStride, chunk_cols, t);
+                            out2[0][0] = t[0][0]; out2[1][0] = t[1][0];
+                        }
+                        if (first_k) {
+                            for (uint32_t j = 0u; j < mc; ++j) {
+                                float* yrow = y_f32 + static_cast<size_t>(m0 + ms + j) * mat.rows + r;
+                                yrow[0] = out2[0][j];
+                                yrow[1] = out2[1][j];
+                            }
+                        } else {
+                            for (uint32_t j = 0u; j < mc; ++j) {
+                                float* yrow = y_f32 + static_cast<size_t>(m0 + ms + j) * mat.rows + r;
+                                yrow[0] += out2[0][j];
+                                yrow[1] += out2[1][j];
+                            }
+                        }
+                    }
+                }
+                if (r < r_end) {
+                    const uint8_t* pa0 = mat.plane_a.data() + static_cast<size_t>(r) * pa_stride;
+                    const uint8_t* bl0 = mat.b_low.data() + static_cast<size_t>(r) * bl_stride;
+                    uint32_t dummy0 = 0u;
+                    uint32_t& ec0 = esc_cur_arr ? esc_cur_arr[r] : dummy0;
+                    const bool e0 = (esc_off[r + 1u] != esc_off[r]);
+                    decode_x12_v3_blks_to_f32_row_avx2<EXACT>(pa0, bl0, b0, b_cnt, e0, v_lut_hi, v_lut_lo, esc_delta, ec0, w_tile[0]);
+                    for (uint32_t ms = 0u; ms < mb; ms += 4u) {
+                        const uint32_t mc = std::min<uint32_t>(4u, mb - ms);
+                        const float* xp = x_pack + static_cast<size_t>(ms) * kBkStride;
+                        float out1[4];
+                        if (mc == 4u) fma_x12_v3_nr1_avx2<4>(w_tile[0], xp, kBkStride, chunk_cols, out1);
+                        else if (mc == 3u) fma_x12_v3_nr1_avx2<3>(w_tile[0], xp, kBkStride, chunk_cols, out1);
+                        else if (mc == 2u) fma_x12_v3_nr1_avx2<2>(w_tile[0], xp, kBkStride, chunk_cols, out1);
+                        else fma_x12_v3_nr1_avx2<1>(w_tile[0], xp, kBkStride, chunk_cols, out1);
+                        if (first_k) {
+                            for (uint32_t j = 0u; j < mc; ++j) y_f32[static_cast<size_t>(m0 + ms + j) * mat.rows + r] = out1[j];
+                        } else {
+                            for (uint32_t j = 0u; j < mc; ++j) y_f32[static_cast<size_t>(m0 + ms + j) * mat.rows + r] += out1[j];
+                        }
+                    }
+                }
+            });
+        }
+
+        if (tail > 0u) {
+            const uint32_t c_off = full_blks * 32u;
+            const bool first_k = (full_blks == 0u);
+            for (uint32_t m = 0u; m < mb; ++m) {
+                std::memcpy(
+                    x_pack + static_cast<size_t>(m) * 32u,
+                    x_f32 + static_cast<size_t>(m0 + m) * mat.cols + c_off,
+                    static_cast<size_t>(tail) * sizeof(float));
+            }
+            global_pool().parallel_for(mat.rows, [&](uint32_t r_beg, uint32_t r_end) {
+                alignas(32) float wbuf[32];
+                for (uint32_t r = r_beg; r < r_end; ++r) {
+                    const uint8_t* pa0 = mat.plane_a.data() + static_cast<size_t>(r) * pa_stride;
+                    const uint8_t* bl0 = mat.b_low.data() + static_cast<size_t>(r) * bl_stride;
+                    uint32_t dummy0 = 0u;
+                    uint32_t& ec0 = esc_cur_arr ? esc_cur_arr[r] : dummy0;
+                    const bool e0 = (esc_off[r + 1u] != esc_off[r]);
+                    decode_x12_v3_blks_to_f32_row_avx2<EXACT>(pa0, bl0, full_blks, 1u, e0, v_lut_hi, v_lut_lo, esc_delta, ec0, wbuf);
+                    for (uint32_t m = 0u; m < mb; ++m) {
+                        const float* xp = x_pack + static_cast<size_t>(m) * 32u;
+                        float s = 0.0f;
+                        for (uint32_t k = 0u; k < tail; ++k) s += wbuf[k] * xp[k];
+                        float& yd = y_f32[static_cast<size_t>(m0 + m) * mat.rows + r];
+                        yd = first_k ? s : (yd + s);
+                    }
+                }
+            });
         }
     }
 }
@@ -1460,12 +1762,8 @@ inline void gemm_x12_v3_range_avx2(
         }
         return;
     }
-
-    // L1D-padded row stride eliminates 4 KiB / 8 KiB set aliasing across M<=8 token streams.
-    // Register-only dot_row_{exact,core}_x12_v3_avx2_t<MB> avoids w_tile stack stores & MSVC spills.
     const uint32_t x_stride = ((mat.cols + 15u) & ~15u) + 16u;
     thread_local std::vector<float> tl_x_pack;
-
     for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
         const uint32_t mb = std::min<uint32_t>(8u, M - m0);
         const size_t need_x = static_cast<size_t>(mb) * x_stride;
@@ -1476,49 +1774,44 @@ inline void gemm_x12_v3_range_avx2(
                         x_f32 + static_cast<size_t>(m0 + j) * mat.cols,
                         static_cast<size_t>(mat.cols) * sizeof(float));
         }
-
-        if (mb == 8u) {
-            float vals[8];
-            for (uint32_t r = r_beg; r < r_end; ++r) {
+        for (uint32_t r = r_beg; r < r_end; ++r) {
+            uint32_t j = 0u;
+            if (mb == 8u) {
+                float vals[8];
                 if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<8>(mat, r, x_pack, x_stride, vals);
                 else                 dot_row_core_x12_v3_avx2_t<8>(mat, r, x_pack, x_stride, vals);
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    y_f32[static_cast<size_t>(m0 + j) * mat.rows + r] = vals[j];
-                }
+                for (uint32_t k = 0u; k < 8u; ++k) y_f32[static_cast<size_t>(m0 + k) * mat.rows + r] = vals[k];
+                continue;
             }
-        } else {
-            for (uint32_t r = r_beg; r < r_end; ++r) {
-                uint32_t j = 0u;
-                if (j + 4u <= mb) {
-                    float vals[4];
-                    const float* xp = x_pack + static_cast<size_t>(j) * x_stride;
-                    if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<4>(mat, r, xp, x_stride, vals);
-                    else                 dot_row_core_x12_v3_avx2_t<4>(mat, r, xp, x_stride, vals);
-                    for (uint32_t k = 0u; k < 4u; ++k) y_f32[static_cast<size_t>(m0 + j + k) * mat.rows + r] = vals[k];
-                    j += 4u;
-                }
-                if (j + 2u <= mb) {
-                    float vals[2];
-                    const float* xp = x_pack + static_cast<size_t>(j) * x_stride;
-                    if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<2>(mat, r, xp, x_stride, vals);
-                    else                 dot_row_core_x12_v3_avx2_t<2>(mat, r, xp, x_stride, vals);
-                    y_f32[static_cast<size_t>(m0 + j + 0u) * mat.rows + r] = vals[0];
-                    y_f32[static_cast<size_t>(m0 + j + 1u) * mat.rows + r] = vals[1];
-                    j += 2u;
-                }
-                if (j < mb) {
-                    float val = 0.0f;
-                    const float* xp = x_pack + static_cast<size_t>(j) * x_stride;
-                    if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<1>(mat, r, xp, 0u, &val);
-                    else                 dot_row_core_x12_v3_avx2_t<1>(mat, r, xp, 0u, &val);
-                    y_f32[static_cast<size_t>(m0 + j) * mat.rows + r] = val;
-                }
+            while (j + 4u <= mb) {
+                float vals[4];
+                const float* xp = x_pack + static_cast<size_t>(j) * x_stride;
+                if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<4>(mat, r, xp, x_stride, vals);
+                else                 dot_row_core_x12_v3_avx2_t<4>(mat, r, xp, x_stride, vals);
+                for (uint32_t k = 0u; k < 4u; ++k) y_f32[static_cast<size_t>(m0 + j + k) * mat.rows + r] = vals[k];
+                j += 4u;
+            }
+            if (j + 2u <= mb) {
+                float vals[2];
+                const float* xp = x_pack + static_cast<size_t>(j) * x_stride;
+                if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<2>(mat, r, xp, x_stride, vals);
+                else                 dot_row_core_x12_v3_avx2_t<2>(mat, r, xp, x_stride, vals);
+                y_f32[static_cast<size_t>(m0 + j + 0u) * mat.rows + r] = vals[0];
+                y_f32[static_cast<size_t>(m0 + j + 1u) * mat.rows + r] = vals[1];
+                j += 2u;
+            }
+            if (j < mb) {
+                float val = 0.0f;
+                const float* xp = x_pack + static_cast<size_t>(j) * x_stride;
+                if constexpr (EXACT) dot_row_exact_x12_v3_avx2_t<1>(mat, r, xp, 0u, &val);
+                else                 dot_row_core_x12_v3_avx2_t<1>(mat, r, xp, 0u, &val);
+                y_f32[static_cast<size_t>(m0 + j) * mat.rows + r] = val;
             }
         }
     }
 }
 
-// NR=2, MR=1 swizzled X12 v3 microkernel: reuses loaded x across 2 rows with 4 accumulators.
+// NR=2, MR=1 swizzled X12 v3 microkernel: reuses loaded x across 2 rows with guarded prefetches.
 inline void dot_row2_exact_x12_v3_avx2(
     const NexusMatrixInternal& mat,
     uint32_t r0,
@@ -1537,6 +1830,8 @@ inline void dot_row2_exact_x12_v3_avx2(
     const uint8_t* bl1 = mat.b_low.data() + static_cast<size_t>(r1) * nb * 16u;
     uint32_t esc0 = mat.esc_row_off[r0];
     uint32_t esc1 = mat.esc_row_off[r1];
+    const bool e0 = (mat.esc_row_off[r0 + 1u] != esc0);
+    const bool e1 = (mat.esc_row_off[r1 + 1u] != esc1);
     const uint8_t* esc_delta = mat.esc_delta.data();
 
     const __m256i v_lut_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mat.exp_lut_hi)));
@@ -1546,46 +1841,51 @@ inline void dot_row2_exact_x12_v3_avx2(
     __m256 r0_a0 = _mm256_setzero_ps(), r0_a1 = _mm256_setzero_ps();
     __m256 r1_a0 = _mm256_setzero_ps(), r1_a1 = _mm256_setzero_ps();
 
-    for (uint32_t b = 0u; b < full_blks; ++b) {
-        if ((b & 3u) == 0u) {
-            _mm_prefetch(reinterpret_cast<const char*>(pa0 + (b + 8u) * 32u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pa0 + (b + 8u) * 32u + 64u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(bl0 + (b + 16u) * 16u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pa1 + (b + 8u) * 32u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pa1 + (b + 8u) * 32u + 64u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(bl1 + (b + 16u) * 16u), _MM_HINT_T0);
+    auto run_loop = [&](auto esc_tag0, auto esc_tag1) {
+        constexpr bool HE0 = decltype(esc_tag0)::value;
+        constexpr bool HE1 = decltype(esc_tag1)::value;
+        for (uint32_t b = 0u; b < full_blks; ++b) {
+            if ((b & 3u) == 0u && b + 8u < full_blks) {
+                _mm_prefetch(reinterpret_cast<const char*>(pa0 + (b + 8u) * 32u), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(pa0 + (b + 8u) * 32u + 64u), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(pa1 + (b + 8u) * 32u), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(pa1 + (b + 8u) * 32u + 64u), _MM_HINT_T0);
+                if (b + 16u < full_blks) {
+                    _mm_prefetch(reinterpret_cast<const char*>(bl0 + (b + 16u) * 16u), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(bl1 + (b + 16u) * 16u), _MM_HINT_T0);
+                }
+            }
+            __m256i u_lo, u_hi;
+            const uint32_t c = b * 32u;
+            const __m256 x0 = _mm256_loadu_ps(x + c + 0u);
+            const __m256 x1 = _mm256_loadu_ps(x + c + 8u);
+            const __m256 x2 = _mm256_loadu_ps(x + c + 16u);
+            const __m256 x3 = _mm256_loadu_ps(x + c + 24u);
+            decode_blk32_x12_v3_exact_u16_avx2_t<HE0>(pa0 + b * 32u, bl0 + b * 16u, v_lut_hi, v_lut_lo, esc_delta, esc0, u_lo, u_hi);
+            r0_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)), x0, r0_a0);
+            r0_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)), x1, r0_a1);
+            r0_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)), x2, r0_a0);
+            r0_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)), x3, r0_a1);
+            decode_blk32_x12_v3_exact_u16_avx2_t<HE1>(pa1 + b * 32u, bl1 + b * 16u, v_lut_hi, v_lut_lo, esc_delta, esc1, u_lo, u_hi);
+            r1_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)), x0, r1_a0);
+            r1_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)), x1, r1_a1);
+            r1_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)), x2, r1_a0);
+            r1_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)), x3, r1_a1);
         }
-        __m256i u_lo, u_hi;
-        const uint32_t c = b * 32u;
-        decode_blk32_x12_v3_exact_u16_avx2(pa0 + b * 32u, bl0 + b * 16u, v_lut_hi, v_lut_lo, esc_delta, esc0, u_lo, u_hi);
-        r0_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)), _mm256_loadu_ps(x + c + 0u), r0_a0);
-        r0_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)), _mm256_loadu_ps(x + c + 8u), r0_a1);
-        r0_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)), _mm256_loadu_ps(x + c + 16u), r0_a0);
-        r0_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)), _mm256_loadu_ps(x + c + 24u), r0_a1);
-        decode_blk32_x12_v3_exact_u16_avx2(pa1 + b * 32u, bl1 + b * 16u, v_lut_hi, v_lut_lo, esc_delta, esc1, u_lo, u_hi);
-        r1_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)), _mm256_loadu_ps(x + c + 0u), r1_a0);
-        r1_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)), _mm256_loadu_ps(x + c + 8u), r1_a1);
-        r1_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)), _mm256_loadu_ps(x + c + 16u), r1_a0);
-        r1_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)), _mm256_loadu_ps(x + c + 24u), r1_a1);
-    }
+    };
+    if (!e0 && !e1) run_loop(std::false_type{}, std::false_type{});
+    else if (e0 && e1) run_loop(std::true_type{}, std::true_type{});
+    else if (e0) run_loop(std::true_type{}, std::false_type{});
+    else run_loop(std::false_type{}, std::true_type{});
 
     out0 = hsum256_ps(_mm256_add_ps(r0_a0, r0_a1));
     out1 = hsum256_ps(_mm256_add_ps(r1_a0, r1_a1));
 
     if (tail > 0u) {
         const uint32_t c_off = full_blks * 32u;
-        __m256i u0_lo, u0_hi, u1_lo, u1_hi;
-        decode_blk32_x12_v3_exact_u16_avx2(pa0 + full_blks * 32u, bl0 + full_blks * 16u, v_lut_hi, v_lut_lo, esc_delta, esc0, u0_lo, u0_hi);
-        decode_blk32_x12_v3_exact_u16_avx2(pa1 + full_blks * 32u, bl1 + full_blks * 16u, v_lut_hi, v_lut_lo, esc_delta, esc1, u1_lo, u1_hi);
         alignas(32) float w0[32], w1[32];
-        _mm256_store_ps(w0 + 0,  _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u0_lo)));
-        _mm256_store_ps(w0 + 8,  _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u0_lo)));
-        _mm256_store_ps(w0 + 16, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u0_hi)));
-        _mm256_store_ps(w0 + 24, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u0_hi)));
-        _mm256_store_ps(w1 + 0,  _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u1_lo)));
-        _mm256_store_ps(w1 + 8,  _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u1_lo)));
-        _mm256_store_ps(w1 + 16, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u1_hi)));
-        _mm256_store_ps(w1 + 24, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u1_hi)));
+        decode_x12_v3_blks_to_f32_row_avx2<true>(pa0, bl0, full_blks, 1u, e0, v_lut_hi, v_lut_lo, esc_delta, esc0, w0);
+        decode_x12_v3_blks_to_f32_row_avx2<true>(pa1, bl1, full_blks, 1u, e1, v_lut_hi, v_lut_lo, esc_delta, esc1, w1);
         float s0 = 0.0f, s1 = 0.0f;
         for (uint32_t k = 0u; k < tail; ++k) {
             const float xv = x[c_off + k];
@@ -1620,7 +1920,7 @@ inline void dot_row2_core_x12_v3_avx2(
     __m256 r1_a0 = _mm256_setzero_ps(), r1_a1 = _mm256_setzero_ps();
 
     for (uint32_t b = 0u; b < full_blks; ++b) {
-        if ((b & 3u) == 0u) {
+        if ((b & 3u) == 0u && b + 8u < full_blks) {
             _mm_prefetch(reinterpret_cast<const char*>(pa0 + (b + 8u) * 32u), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(pa0 + (b + 8u) * 32u + 64u), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(pa1 + (b + 8u) * 32u), _MM_HINT_T0);
@@ -1628,16 +1928,20 @@ inline void dot_row2_core_x12_v3_avx2(
         }
         __m256i u_lo, u_hi;
         const uint32_t c = b * 32u;
+        const __m256 x0 = _mm256_loadu_ps(x + c + 0u);
+        const __m256 x1 = _mm256_loadu_ps(x + c + 8u);
+        const __m256 x2 = _mm256_loadu_ps(x + c + 16u);
+        const __m256 x3 = _mm256_loadu_ps(x + c + 24u);
         decode_blk32_x12_v3_core_u16_avx2(pa0 + b * 32u, v_lut_hi, v_lut_lo, u_lo, u_hi);
-        r0_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)), _mm256_loadu_ps(x + c + 0u), r0_a0);
-        r0_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)), _mm256_loadu_ps(x + c + 8u), r0_a1);
-        r0_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)), _mm256_loadu_ps(x + c + 16u), r0_a0);
-        r0_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)), _mm256_loadu_ps(x + c + 24u), r0_a1);
+        r0_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)), x0, r0_a0);
+        r0_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)), x1, r0_a1);
+        r0_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)), x2, r0_a0);
+        r0_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)), x3, r0_a1);
         decode_blk32_x12_v3_core_u16_avx2(pa1 + b * 32u, v_lut_hi, v_lut_lo, u_lo, u_hi);
-        r1_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)), _mm256_loadu_ps(x + c + 0u), r1_a0);
-        r1_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)), _mm256_loadu_ps(x + c + 8u), r1_a1);
-        r1_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)), _mm256_loadu_ps(x + c + 16u), r1_a0);
-        r1_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)), _mm256_loadu_ps(x + c + 24u), r1_a1);
+        r1_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)), x0, r1_a0);
+        r1_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)), x1, r1_a1);
+        r1_a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)), x2, r1_a0);
+        r1_a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)), x3, r1_a1);
     }
 
     out0 = hsum256_ps(_mm256_add_ps(r0_a0, r0_a1));
@@ -1668,7 +1972,7 @@ inline void dot_row2_core_x12_v3_avx2(
     }
 }
 
-// Zero-spill swizzled X12 v3 row dot using (x_base, x_stride) and streaming f0..f3 one YMM at a time.
+// Zero-spill swizzled X12 v3 row dot using (x_base, x_stride), <HAS_ESC>, and MR=4 chunking for MB=8.
 template <int MB>
 inline void dot_row_exact_x12_v3_avx2_t(
     const NexusMatrixInternal& mat,
@@ -1684,53 +1988,60 @@ inline void dot_row_exact_x12_v3_avx2_t(
     const uint8_t* pa_row = mat.plane_a.data() + static_cast<size_t>(r) * nb * 32u;
     const uint8_t* bl_row = mat.b_low.data() + static_cast<size_t>(r) * nb * 16u;
     uint32_t esc_cur = mat.esc_row_off[r];
+    const bool has_esc = (mat.esc_row_off[r + 1u] != esc_cur);
     const uint8_t* esc_delta = mat.esc_delta.data();
     const __m256i v_lut_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mat.exp_lut_hi)));
     const __m256i v_lut_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mat.exp_lut_lo)));
     const __m256i zero = _mm256_setzero_si256();
 
+    // Plain loop (NO [&] lambda capturing __m256 a0..a7, which forces MSVC stack spills!).
     __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
     __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
     __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
     __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
-
-    for (uint32_t b = 0u; b < full_blks; ++b) {
-        if ((b & 3u) == 0u) {
-            _mm_prefetch(reinterpret_cast<const char*>(pa_row + (b + 8u) * 32u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pa_row + (b + 8u) * 32u + 64u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(bl_row + (b + 16u) * 16u), _MM_HINT_T0);
-        }
-        __m256i u_lo, u_hi;
-        decode_blk32_x12_v3_exact_u16_avx2(pa_row + b * 32u, bl_row + b * 16u, v_lut_hi, v_lut_lo, esc_delta, esc_cur, u_lo, u_hi);
-        const uint32_t c = b * 32u;
-        const float* xc = x_base + c;
-        if constexpr (MB == 1) {
-            a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)), _mm256_loadu_ps(xc + 0u), a0);
-            a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)), _mm256_loadu_ps(xc + 8u), a1);
-            a2 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)), _mm256_loadu_ps(xc + 16u), a2);
-            a3 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)), _mm256_loadu_ps(xc + 24u), a3);
-        } else {
-            auto mac_slice = [&](__m256 f, uint32_t off) {
-                const float* xp = xc + off;
-                a0 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 0 * x_stride), a0);
-                a1 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 1 * x_stride), a1);
-                if constexpr (MB > 2) {
-                    a2 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 2 * x_stride), a2);
-                    a3 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 3 * x_stride), a3);
-                }
-                if constexpr (MB > 4) {
-                    a4 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 4 * x_stride), a4);
-                    a5 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 5 * x_stride), a5);
-                    a6 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 6 * x_stride), a6);
-                    a7 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 7 * x_stride), a7);
-                }
-            };
-            mac_slice(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)), 0u);
-            mac_slice(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)), 8u);
-            mac_slice(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)), 16u);
-            mac_slice(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)), 24u);
-        }
+#define NX_X12_V3_EXACT_LOOP(HE_VAL) \
+    for (uint32_t b = 0u; b < full_blks; ++b) { \
+        if ((b & 3u) == 0u && b + 8u < full_blks) { \
+            _mm_prefetch(reinterpret_cast<const char*>(pa_row + (b + 8u) * 32u), _MM_HINT_T0); \
+            _mm_prefetch(reinterpret_cast<const char*>(pa_row + (b + 8u) * 32u + 64u), _MM_HINT_T0); \
+            if (b + 16u < full_blks) { \
+                _mm_prefetch(reinterpret_cast<const char*>(bl_row + (b + 16u) * 16u), _MM_HINT_T0); \
+            } \
+        } \
+        __m256i u_lo, u_hi; \
+        decode_blk32_x12_v3_exact_u16_avx2_t<HE_VAL>(pa_row + b * 32u, bl_row + b * 16u, v_lut_hi, v_lut_lo, esc_delta, esc_cur, u_lo, u_hi); \
+        const float* xc = x_base + b * 32u; \
+        if constexpr (MB == 1) { \
+            a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)), _mm256_loadu_ps(xc + 0u), a0); \
+            a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)), _mm256_loadu_ps(xc + 8u), a1); \
+            a2 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)), _mm256_loadu_ps(xc + 16u), a2); \
+            a3 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)), _mm256_loadu_ps(xc + 24u), a3); \
+        } else { \
+            const __m256 f0 = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)); \
+            a0 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 0 * x_stride), a0); \
+            a1 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 1 * x_stride), a1); \
+            if constexpr (MB > 2) { a2 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 2 * x_stride), a2); a3 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 3 * x_stride), a3); } \
+            if constexpr (MB > 4) { a4 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 4 * x_stride), a4); a5 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 5 * x_stride), a5); a6 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 6 * x_stride), a6); a7 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 7 * x_stride), a7); } \
+            const __m256 f1 = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)); \
+            a0 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 0 * x_stride), a0); \
+            a1 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 1 * x_stride), a1); \
+            if constexpr (MB > 2) { a2 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 2 * x_stride), a2); a3 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 3 * x_stride), a3); } \
+            if constexpr (MB > 4) { a4 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 4 * x_stride), a4); a5 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 5 * x_stride), a5); a6 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 6 * x_stride), a6); a7 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 7 * x_stride), a7); } \
+            const __m256 f2 = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)); \
+            a0 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 0 * x_stride), a0); \
+            a1 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 1 * x_stride), a1); \
+            if constexpr (MB > 2) { a2 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 2 * x_stride), a2); a3 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 3 * x_stride), a3); } \
+            if constexpr (MB > 4) { a4 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 4 * x_stride), a4); a5 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 5 * x_stride), a5); a6 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 6 * x_stride), a6); a7 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 7 * x_stride), a7); } \
+            const __m256 f3 = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)); \
+            a0 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 0 * x_stride), a0); \
+            a1 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 1 * x_stride), a1); \
+            if constexpr (MB > 2) { a2 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 2 * x_stride), a2); a3 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 3 * x_stride), a3); } \
+            if constexpr (MB > 4) { a4 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 4 * x_stride), a4); a5 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 5 * x_stride), a5); a6 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 6 * x_stride), a6); a7 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 7 * x_stride), a7); } \
+        } \
     }
+    if (has_esc) { NX_X12_V3_EXACT_LOOP(true) }
+    else         { NX_X12_V3_EXACT_LOOP(false) }
+#undef NX_X12_V3_EXACT_LOOP
 
     if constexpr (MB == 1) {
         out_vals[0] = hsum256_ps(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
@@ -1747,13 +2058,9 @@ inline void dot_row_exact_x12_v3_avx2_t(
     }
 
     if (tail > 0u) {
-        __m256i u_lo, u_hi;
-        decode_blk32_x12_v3_exact_u16_avx2(pa_row + full_blks * 32u, bl_row + full_blks * 16u, v_lut_hi, v_lut_lo, esc_delta, esc_cur, u_lo, u_hi);
         alignas(32) float wbuf[32];
-        _mm256_store_ps(wbuf + 0,  _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)));
-        _mm256_store_ps(wbuf + 8,  _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)));
-        _mm256_store_ps(wbuf + 16, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)));
-        _mm256_store_ps(wbuf + 24, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)));
+        decode_x12_v3_blks_to_f32_row_avx2<true>(
+            pa_row, bl_row, full_blks, 1u, has_esc, v_lut_hi, v_lut_lo, esc_delta, esc_cur, wbuf);
         const uint32_t c_off = full_blks * 32u;
         for (int m = 0; m < MB; ++m) {
             float s = 0.0f;
@@ -1777,6 +2084,7 @@ inline void dot_row_core_x12_v3_avx2_t(
     const uint32_t tail = mat.cols % 32u;
 
     const uint8_t* pa_row = mat.plane_a.data() + static_cast<size_t>(r) * nb * 32u;
+    const bool has_esc = (mat.esc_row_off[r + 1u] != mat.esc_row_off[r]);
     const __m256i v_lut_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mat.exp_lut_hi)));
     const __m256i v_lut_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mat.exp_lut_lo)));
     const __m256i zero = _mm256_setzero_si256();
@@ -1785,43 +2093,46 @@ inline void dot_row_core_x12_v3_avx2_t(
     __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
     __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
     __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
-
-    for (uint32_t b = 0u; b < full_blks; ++b) {
-        if ((b & 3u) == 0u) {
-            _mm_prefetch(reinterpret_cast<const char*>(pa_row + (b + 8u) * 32u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pa_row + (b + 8u) * 32u + 64u), _MM_HINT_T0);
-        }
-        __m256i u_lo, u_hi;
-        decode_blk32_x12_v3_core_u16_avx2(pa_row + b * 32u, v_lut_hi, v_lut_lo, u_lo, u_hi);
-        const uint32_t c = b * 32u;
-        const float* xc = x_base + c;
-        if constexpr (MB == 1) {
-            a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)), _mm256_loadu_ps(xc + 0u), a0);
-            a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)), _mm256_loadu_ps(xc + 8u), a1);
-            a2 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)), _mm256_loadu_ps(xc + 16u), a2);
-            a3 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)), _mm256_loadu_ps(xc + 24u), a3);
-        } else {
-            auto mac_slice = [&](__m256 f, uint32_t off) {
-                const float* xp = xc + off;
-                a0 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 0 * x_stride), a0);
-                a1 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 1 * x_stride), a1);
-                if constexpr (MB > 2) {
-                    a2 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 2 * x_stride), a2);
-                    a3 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 3 * x_stride), a3);
-                }
-                if constexpr (MB > 4) {
-                    a4 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 4 * x_stride), a4);
-                    a5 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 5 * x_stride), a5);
-                    a6 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 6 * x_stride), a6);
-                    a7 = _mm256_fmadd_ps(f, _mm256_loadu_ps(xp + 7 * x_stride), a7);
-                }
-            };
-            mac_slice(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)), 0u);
-            mac_slice(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)), 8u);
-            mac_slice(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)), 16u);
-            mac_slice(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)), 24u);
-        }
+#define NX_X12_V3_CORE_LOOP(HE_VAL) \
+    for (uint32_t b = 0u; b < full_blks; ++b) { \
+        if ((b & 3u) == 0u && b + 8u < full_blks) { \
+            _mm_prefetch(reinterpret_cast<const char*>(pa_row + (b + 8u) * 32u), _MM_HINT_T0); \
+            _mm_prefetch(reinterpret_cast<const char*>(pa_row + (b + 8u) * 32u + 64u), _MM_HINT_T0); \
+        } \
+        __m256i u_lo, u_hi; \
+        decode_blk32_x12_v3_core_u16_avx2_t<HE_VAL>(pa_row + b * 32u, v_lut_hi, v_lut_lo, u_lo, u_hi); \
+        const float* xc = x_base + b * 32u; \
+        if constexpr (MB == 1) { \
+            a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)), _mm256_loadu_ps(xc + 0u), a0); \
+            a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)), _mm256_loadu_ps(xc + 8u), a1); \
+            a2 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)), _mm256_loadu_ps(xc + 16u), a2); \
+            a3 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)), _mm256_loadu_ps(xc + 24u), a3); \
+        } else { \
+            const __m256 f0 = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_lo)); \
+            a0 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 0 * x_stride), a0); \
+            a1 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 1 * x_stride), a1); \
+            if constexpr (MB > 2) { a2 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 2 * x_stride), a2); a3 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 3 * x_stride), a3); } \
+            if constexpr (MB > 4) { a4 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 4 * x_stride), a4); a5 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 5 * x_stride), a5); a6 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 6 * x_stride), a6); a7 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xc + 0u + 7 * x_stride), a7); } \
+            const __m256 f1 = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_lo)); \
+            a0 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 0 * x_stride), a0); \
+            a1 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 1 * x_stride), a1); \
+            if constexpr (MB > 2) { a2 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 2 * x_stride), a2); a3 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 3 * x_stride), a3); } \
+            if constexpr (MB > 4) { a4 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 4 * x_stride), a4); a5 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 5 * x_stride), a5); a6 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 6 * x_stride), a6); a7 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xc + 8u + 7 * x_stride), a7); } \
+            const __m256 f2 = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, u_hi)); \
+            a0 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 0 * x_stride), a0); \
+            a1 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 1 * x_stride), a1); \
+            if constexpr (MB > 2) { a2 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 2 * x_stride), a2); a3 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 3 * x_stride), a3); } \
+            if constexpr (MB > 4) { a4 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 4 * x_stride), a4); a5 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 5 * x_stride), a5); a6 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 6 * x_stride), a6); a7 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xc + 16u + 7 * x_stride), a7); } \
+            const __m256 f3 = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, u_hi)); \
+            a0 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 0 * x_stride), a0); \
+            a1 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 1 * x_stride), a1); \
+            if constexpr (MB > 2) { a2 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 2 * x_stride), a2); a3 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 3 * x_stride), a3); } \
+            if constexpr (MB > 4) { a4 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 4 * x_stride), a4); a5 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 5 * x_stride), a5); a6 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 6 * x_stride), a6); a7 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xc + 24u + 7 * x_stride), a7); } \
+        } \
     }
+    if (has_esc) { NX_X12_V3_CORE_LOOP(true) }
+    else         { NX_X12_V3_CORE_LOOP(false) }
+#undef NX_X12_V3_CORE_LOOP
 
     if constexpr (MB == 1) {
         out_vals[0] = hsum256_ps(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
@@ -1891,9 +2202,11 @@ inline void dot_row_exact_avx2_t(
 
     for (uint32_t b = 0; b < full_blks; ++b) {
         if constexpr (MODE == NEXUS_MODE_X12) {
-            if ((b & 3u) == 0u) {
+            if ((b & 3u) == 0u && b + 8u < full_blks) {
                 _mm_prefetch(reinterpret_cast<const char*>(pa_row + (b + 8u) * 32u), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(bl_row + (b + 16u) * 16u), _MM_HINT_T0);
+                if (b + 16u < full_blks) {
+                    _mm_prefetch(reinterpret_cast<const char*>(bl_row + (b + 16u) * 16u), _MM_HINT_T0);
+                }
             }
         }
         __m256 f0, f1, f2, f3;
@@ -2951,13 +3264,15 @@ NEXUS_API int32_t nexus_matrix_decode_core_f32(const NexusMatrixHandle* h, float
 NEXUS_API int32_t nexus_gemm_exact_f32(const NexusMatrixHandle* h, const float* x_f32, float* y_f32, uint32_t M) {
     if (!h || !x_f32 || !y_f32 || M == 0) return -1;
     const auto& mat = h->impl;
-    global_pool().parallel_for(mat.rows, [&](uint32_t r_beg, uint32_t r_end) {
 #if defined(NEXUS_ISA_AVX2)
-        if (mat.mode == NEXUS_MODE_X12 && mat.x12_swizzled_v3) {
+    if (mat.mode == NEXUS_MODE_X12 && mat.x12_swizzled_v3) {
+        global_pool().parallel_for(mat.rows, [&](uint32_t r_beg, uint32_t r_end) {
             gemm_x12_v3_range_avx2<true>(mat, r_beg, r_end, x_f32, y_f32, M);
-            return;
-        }
+        });
+        return 0;
+    }
 #endif
+    global_pool().parallel_for(mat.rows, [&](uint32_t r_beg, uint32_t r_end) {
         const float* x_ptrs[8];
         float vals[8];
         for (uint32_t r = r_beg; r < r_end; ++r) {
@@ -2975,13 +3290,15 @@ NEXUS_API int32_t nexus_gemm_exact_f32(const NexusMatrixHandle* h, const float* 
 NEXUS_API int32_t nexus_gemm_core_f32(const NexusMatrixHandle* h, const float* x_f32, float* y_f32, uint32_t M) {
     if (!h || !x_f32 || !y_f32 || M == 0) return -1;
     const auto& mat = h->impl;
-    global_pool().parallel_for(mat.rows, [&](uint32_t r_beg, uint32_t r_end) {
 #if defined(NEXUS_ISA_AVX2)
-        if (mat.mode == NEXUS_MODE_X12 && mat.x12_swizzled_v3) {
+    if (mat.mode == NEXUS_MODE_X12 && mat.x12_swizzled_v3) {
+        global_pool().parallel_for(mat.rows, [&](uint32_t r_beg, uint32_t r_end) {
             gemm_x12_v3_range_avx2<false>(mat, r_beg, r_end, x_f32, y_f32, M);
-            return;
-        }
+        });
+        return 0;
+    }
 #endif
+    global_pool().parallel_for(mat.rows, [&](uint32_t r_beg, uint32_t r_end) {
         const float* x_ptrs[8];
         float vals[8];
         for (uint32_t r = r_beg; r < r_end; ++r) {
@@ -3420,6 +3737,510 @@ NEXUS_API int32_t nexus_kv_compact_inplace(
             uint8_t* dst = kv_buf + (static_cast<uint64_t>(prefix_len) + k) * slot_stride_bytes;
             std::memcpy(dst, src, static_cast<size_t>(slot_stride_bytes));
         }
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * v32.0 AETHER Native FP32 Kernels (GEMM, RMSNorm, RoPE, SwiGLU)
+ * ============================================================================ */
+#if defined(NEXUS_ISA_AVX2)
+static inline __m256 xplane_fast_exp8_avx2(__m256 x) noexcept {
+    const __m256 lo_lim = _mm256_set1_ps(-87.3f);
+    const __m256 hi_lim = _mm256_set1_ps(88.0f);
+    const __m256 valid = _mm256_cmp_ps(x, lo_lim, _CMP_GE_OQ);
+    x = _mm256_min_ps(hi_lim, _mm256_max_ps(lo_lim, x));
+    const __m256 log2e = _mm256_set1_ps(1.4426950408889634f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693145751953125f);
+    const __m256 ln2_lo = _mm256_set1_ps(1.428606765330187e-6f);
+    const __m256 k_f = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256 r = _mm256_fnmadd_ps(k_f, ln2_lo, _mm256_fnmadd_ps(k_f, ln2_hi, x));
+    __m256 p = _mm256_set1_ps(1.0f / 720.0f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 120.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 24.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 6.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    const __m256i ki = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(k_f), _mm256_set1_epi32(127)), 23);
+    return _mm256_and_ps(_mm256_mul_ps(p, _mm256_castsi256_ps(ki)), valid);
+}
+#endif
+
+#if defined(NEXUS_ISA_NEON)
+static inline float32x4_t xplane_fast_exp4_neon(float32x4_t x) noexcept {
+    const float32x4_t lo_lim = vdupq_n_f32(-87.3f);
+    const float32x4_t hi_lim = vdupq_n_f32(88.0f);
+    const uint32x4_t valid = vcgeq_f32(x, lo_lim);
+    x = vminq_f32(hi_lim, vmaxq_f32(lo_lim, x));
+    const float32x4_t log2e = vdupq_n_f32(1.4426950408889634f);
+    const float32x4_t ln2_hi = vdupq_n_f32(0.693145751953125f);
+    const float32x4_t ln2_lo = vdupq_n_f32(1.428606765330187e-6f);
+    const float32x4_t k_f = vrndnq_f32(vmulq_f32(x, log2e));
+    const float32x4_t r = vfmsq_f32(vfmsq_f32(x, k_f, ln2_hi), k_f, ln2_lo);
+    float32x4_t p = vdupq_n_f32(1.0f / 720.0f);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 120.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 24.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 6.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.5f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+    const int32x4_t ki = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(k_f), vdupq_n_s32(127)), 23);
+    const float32x4_t res = vmulq_f32(p, vreinterpretq_f32_s32(ki));
+    return vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(res), valid));
+}
+#endif
+
+NEXUS_API int32_t nexus_gemm_f32(
+    const float* w_f32,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    uint32_t M,
+    float* y_f32
+) {
+    if (!w_f32 || !x_f32 || !y_f32 || rows == 0u || cols == 0u || M == 0u) return -1;
+
+    const bool use_par = (global_pool().num_threads() > 1 &&
+                          static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) >= 16384ull &&
+                          rows >= 8u);
+
+    auto run_range = [&](uint32_t r_beg, uint32_t r_end, uint32_t m0, uint32_t mb,
+                         const float* xp_base, uint32_t x_stride, uint32_t c_start, uint32_t chunk_cols, bool first_k) noexcept {
+#if defined(NEXUS_ISA_AVX2)
+        if (M == 1u) {
+            uint32_t r = r_beg;
+            for (; r + 4u <= r_end; r += 4u) {
+                const float* w0 = w_f32 + static_cast<size_t>(r + 0u) * cols + c_start;
+                const float* w1 = w0 + cols;
+                const float* w2 = w1 + cols;
+                const float* w3 = w2 + cols;
+                __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+                __m256 b0 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+                __m256 b2 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+                uint32_t k = 0u;
+                for (; k + 16u <= chunk_cols; k += 16u) {
+                    if ((k & 63u) == 0u && k + 64u < chunk_cols) {
+                        _mm_prefetch(reinterpret_cast<const char*>(w0 + k + 64u), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(w1 + k + 64u), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(w2 + k + 64u), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(w3 + k + 64u), _MM_HINT_T0);
+                    }
+                    const __m256 xv0 = _mm256_loadu_ps(xp_base + k);
+                    const __m256 xv1 = _mm256_loadu_ps(xp_base + k + 8u);
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k), xv0, a0);
+                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + k), xv0, a1);
+                    a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + k), xv0, a2);
+                    a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + k), xv0, a3);
+                    b0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k + 8u), xv1, b0);
+                    b1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + k + 8u), xv1, b1);
+                    b2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + k + 8u), xv1, b2);
+                    b3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + k + 8u), xv1, b3);
+                }
+                for (; k + 8u <= chunk_cols; k += 8u) {
+                    const __m256 xv0 = _mm256_loadu_ps(xp_base + k);
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k), xv0, a0);
+                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + k), xv0, a1);
+                    a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + k), xv0, a2);
+                    a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + k), xv0, a3);
+                }
+                float s0 = hsum256_ps(_mm256_add_ps(a0, b0));
+                float s1 = hsum256_ps(_mm256_add_ps(a1, b1));
+                float s2 = hsum256_ps(_mm256_add_ps(a2, b2));
+                float s3 = hsum256_ps(_mm256_add_ps(a3, b3));
+                for (; k < chunk_cols; ++k) {
+                    const float xv = xp_base[k];
+                    s0 += w0[k] * xv; s1 += w1[k] * xv;
+                    s2 += w2[k] * xv; s3 += w3[k] * xv;
+                }
+                if (first_k) {
+                    y_f32[r + 0u] = s0; y_f32[r + 1u] = s1;
+                    y_f32[r + 2u] = s2; y_f32[r + 3u] = s3;
+                } else {
+                    y_f32[r + 0u] += s0; y_f32[r + 1u] += s1;
+                    y_f32[r + 2u] += s2; y_f32[r + 3u] += s3;
+                }
+            }
+            for (; r < r_end; ++r) {
+                const float* w0 = w_f32 + static_cast<size_t>(r) * cols + c_start;
+                __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                uint32_t k = 0u;
+                for (; k + 16u <= chunk_cols; k += 16u) {
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k), _mm256_loadu_ps(xp_base + k), a0);
+                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k + 8u), _mm256_loadu_ps(xp_base + k + 8u), a1);
+                }
+                for (; k + 8u <= chunk_cols; k += 8u) {
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k), _mm256_loadu_ps(xp_base + k), a0);
+                }
+                float s0 = hsum256_ps(_mm256_add_ps(a0, a1));
+                for (; k < chunk_cols; ++k) s0 += w0[k] * xp_base[k];
+                y_f32[r] = first_k ? s0 : (y_f32[r] + s0);
+            }
+            return;
+        }
+        uint32_t r = r_beg;
+        for (; r + 2u <= r_end; r += 2u) {
+            const float* w0 = w_f32 + static_cast<size_t>(r + 0u) * cols + c_start;
+            const float* w1 = w0 + cols;
+            for (uint32_t ms = 0u; ms < mb; ms += 4u) {
+                const uint32_t mc = std::min<uint32_t>(4u, mb - ms);
+                const float* xb = xp_base + static_cast<size_t>(ms) * x_stride;
+                __m256 a0[4], a1[4];
+                for (uint32_t j = 0u; j < mc; ++j) {
+                    a0[j] = _mm256_setzero_ps();
+                    a1[j] = _mm256_setzero_ps();
+                }
+                uint32_t k = 0u;
+                if (mc == 4u) {
+                    for (; k + 8u <= chunk_cols; k += 8u) {
+                        const __m256 v0 = _mm256_loadu_ps(w0 + k);
+                        const __m256 v1 = _mm256_loadu_ps(w1 + k);
+                        const __m256 xv0 = _mm256_loadu_ps(xb + 0 * x_stride + k);
+                        a0[0] = _mm256_fmadd_ps(v0, xv0, a0[0]); a1[0] = _mm256_fmadd_ps(v1, xv0, a1[0]);
+                        const __m256 xv1 = _mm256_loadu_ps(xb + 1 * x_stride + k);
+                        a0[1] = _mm256_fmadd_ps(v0, xv1, a0[1]); a1[1] = _mm256_fmadd_ps(v1, xv1, a1[1]);
+                        const __m256 xv2 = _mm256_loadu_ps(xb + 2 * x_stride + k);
+                        a0[2] = _mm256_fmadd_ps(v0, xv2, a0[2]); a1[2] = _mm256_fmadd_ps(v1, xv2, a1[2]);
+                        const __m256 xv3 = _mm256_loadu_ps(xb + 3 * x_stride + k);
+                        a0[3] = _mm256_fmadd_ps(v0, xv3, a0[3]); a1[3] = _mm256_fmadd_ps(v1, xv3, a1[3]);
+                    }
+                } else {
+                    for (; k + 8u <= chunk_cols; k += 8u) {
+                        const __m256 v0 = _mm256_loadu_ps(w0 + k);
+                        const __m256 v1 = _mm256_loadu_ps(w1 + k);
+                        for (uint32_t j = 0u; j < mc; ++j) {
+                            const __m256 xv = _mm256_loadu_ps(xb + static_cast<size_t>(j) * x_stride + k);
+                            a0[j] = _mm256_fmadd_ps(v0, xv, a0[j]);
+                            a1[j] = _mm256_fmadd_ps(v1, xv, a1[j]);
+                        }
+                    }
+                }
+                for (uint32_t j = 0u; j < mc; ++j) {
+                    float s0 = hsum256_ps(a0[j]);
+                    float s1 = hsum256_ps(a1[j]);
+                    const float* xj = xb + static_cast<size_t>(j) * x_stride;
+                    for (uint32_t kt = k; kt < chunk_cols; ++kt) {
+                        const float xv = xj[kt];
+                        s0 += w0[kt] * xv;
+                        s1 += w1[kt] * xv;
+                    }
+                    float* yd = y_f32 + static_cast<size_t>(m0 + ms + j) * rows + r;
+                    if (first_k) { yd[0] = s0; yd[1] = s1; }
+                    else         { yd[0] += s0; yd[1] += s1; }
+                }
+            }
+        }
+        for (; r < r_end; ++r) {
+            const float* w0 = w_f32 + static_cast<size_t>(r) * cols + c_start;
+            for (uint32_t j = 0u; j < mb; ++j) {
+                const float* xj = xp_base + static_cast<size_t>(j) * x_stride;
+                __m256 a0 = _mm256_setzero_ps();
+                uint32_t k = 0u;
+                for (; k + 8u <= chunk_cols; k += 8u) {
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k), _mm256_loadu_ps(xj + k), a0);
+                }
+                float s0 = hsum256_ps(a0);
+                for (; k < chunk_cols; ++k) s0 += w0[k] * xj[k];
+                float& yd = y_f32[static_cast<size_t>(m0 + j) * rows + r];
+                yd = first_k ? s0 : (yd + s0);
+            }
+        }
+#elif defined(NEXUS_ISA_NEON)
+        for (uint32_t r = r_beg; r < r_end; ++r) {
+            const float* w0 = w_f32 + static_cast<size_t>(r) * cols + c_start;
+            for (uint32_t j = 0u; j < mb; ++j) {
+                const float* xj = xp_base + static_cast<size_t>(j) * x_stride;
+                float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                uint32_t k = 0u;
+                for (; k + 8u <= chunk_cols; k += 8u) {
+                    a0 = vfmaq_f32(a0, vld1q_f32(w0 + k), vld1q_f32(xj + k));
+                    a1 = vfmaq_f32(a1, vld1q_f32(w0 + k + 4u), vld1q_f32(xj + k + 4u));
+                }
+                float s0 = vaddvq_f32(vaddq_f32(a0, a1));
+                for (; k < chunk_cols; ++k) s0 += w0[k] * xj[k];
+                float& yd = y_f32[static_cast<size_t>(m0 + j) * rows + r];
+                yd = first_k ? s0 : (yd + s0);
+            }
+        }
+#else
+        for (uint32_t r = r_beg; r < r_end; ++r) {
+            const float* w0 = w_f32 + static_cast<size_t>(r) * cols + c_start;
+            for (uint32_t j = 0u; j < mb; ++j) {
+                const float* xj = xp_base + static_cast<size_t>(j) * x_stride;
+                float s0 = 0.0f;
+                for (uint32_t k = 0u; k < chunk_cols; ++k) s0 += w0[k] * xj[k];
+                float& yd = y_f32[static_cast<size_t>(m0 + j) * rows + r];
+                yd = first_k ? s0 : (yd + s0);
+            }
+        }
+#endif
+    };
+
+    if (M == 1u) {
+        if (use_par) {
+            global_pool().parallel_for(rows, [&](uint32_t rb, uint32_t re) {
+                run_range(rb, re, 0u, 1u, x_f32, cols, 0u, cols, true);
+            });
+        } else {
+            run_range(0u, rows, 0u, 1u, x_f32, cols, 0u, cols, true);
+        }
+        return 0;
+    }
+
+    constexpr uint32_t kBkCols = 512u;
+    constexpr uint32_t kBkStride = kBkCols + 16u;
+    alignas(64) float x_pack[8u * kBkStride];
+
+    for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+        const uint32_t mb = std::min<uint32_t>(8u, M - m0);
+        for (uint32_t c0 = 0u; c0 < cols; c0 += kBkCols) {
+            const uint32_t chunk_cols = std::min<uint32_t>(kBkCols, cols - c0);
+            const bool first_k = (c0 == 0u);
+            for (uint32_t j = 0u; j < mb; ++j) {
+                std::memcpy(
+                    x_pack + static_cast<size_t>(j) * kBkStride,
+                    x_f32 + static_cast<size_t>(m0 + j) * cols + c0,
+                    static_cast<size_t>(chunk_cols) * sizeof(float));
+            }
+            if (use_par) {
+                global_pool().parallel_for(rows, [&](uint32_t rb, uint32_t re) {
+                    run_range(rb, re, m0, mb, x_pack, kBkStride, c0, chunk_cols, first_k);
+                });
+            } else {
+                run_range(0u, rows, m0, mb, x_pack, kBkStride, c0, chunk_cols, first_k);
+            }
+        }
+    }
+    return 0;
+}
+
+NEXUS_API int32_t nexus_rmsnorm_f32(
+    const float* x,
+    const float* weight,
+    uint32_t M,
+    uint32_t dim,
+    float eps,
+    float* out
+) {
+    if (!x || !out || M == 0u || dim == 0u || eps < 0.0f) return -1;
+    const float inv_dim = 1.0f / static_cast<float>(dim);
+
+    auto norm_rows = [&](uint32_t m_beg, uint32_t m_end) noexcept {
+        for (uint32_t m = m_beg; m < m_end; ++m) {
+            const float* xr = x + static_cast<size_t>(m) * dim;
+            float* out_r = out + static_cast<size_t>(m) * dim;
+            float sum2 = 0.0f;
+            uint32_t d = 0u;
+#if defined(NEXUS_ISA_AVX2)
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            for (; d + 16u <= dim; d += 16u) {
+                const __m256 v0 = _mm256_loadu_ps(xr + d);
+                const __m256 v1 = _mm256_loadu_ps(xr + d + 8u);
+                a0 = _mm256_fmadd_ps(v0, v0, a0);
+                a1 = _mm256_fmadd_ps(v1, v1, a1);
+            }
+            for (; d + 8u <= dim; d += 8u) {
+                const __m256 v0 = _mm256_loadu_ps(xr + d);
+                a0 = _mm256_fmadd_ps(v0, v0, a0);
+            }
+            sum2 = hsum256_ps(_mm256_add_ps(a0, a1));
+#elif defined(NEXUS_ISA_NEON)
+            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+            for (; d + 8u <= dim; d += 8u) {
+                const float32x4_t v0 = vld1q_f32(xr + d);
+                const float32x4_t v1 = vld1q_f32(xr + d + 4u);
+                a0 = vfmaq_f32(a0, v0, v0);
+                a1 = vfmaq_f32(a1, v1, v1);
+            }
+            sum2 = vaddvq_f32(vaddq_f32(a0, a1));
+#endif
+            for (; d < dim; ++d) sum2 += xr[d] * xr[d];
+            const float inv_rms = 1.0f / std::sqrt(sum2 * inv_dim + eps);
+
+            d = 0u;
+#if defined(NEXUS_ISA_AVX2)
+            const __m256 vs = _mm256_set1_ps(inv_rms);
+            if (weight) {
+                for (; d + 8u <= dim; d += 8u) {
+                    _mm256_storeu_ps(out_r + d, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(xr + d), vs), _mm256_loadu_ps(weight + d)));
+                }
+            } else {
+                for (; d + 8u <= dim; d += 8u) {
+                    _mm256_storeu_ps(out_r + d, _mm256_mul_ps(_mm256_loadu_ps(xr + d), vs));
+                }
+            }
+#elif defined(NEXUS_ISA_NEON)
+            const float32x4_t vs = vdupq_n_f32(inv_rms);
+            if (weight) {
+                for (; d + 4u <= dim; d += 4u) {
+                    vst1q_f32(out_r + d, vmulq_f32(vmulq_f32(vld1q_f32(xr + d), vs), vld1q_f32(weight + d)));
+                }
+            } else {
+                for (; d + 4u <= dim; d += 4u) {
+                    vst1q_f32(out_r + d, vmulq_f32(vld1q_f32(xr + d), vs));
+                }
+            }
+#endif
+            if (weight) {
+                for (; d < dim; ++d) out_r[d] = (xr[d] * inv_rms) * weight[d];
+            } else {
+                for (; d < dim; ++d) out_r[d] = xr[d] * inv_rms;
+            }
+        }
+    };
+
+    if (global_pool().num_threads() > 1 && M >= 4u &&
+        static_cast<uint64_t>(M) * static_cast<uint64_t>(dim) >= 65536ull) {
+        global_pool().parallel_for_min(M, 4u, norm_rows);
+    } else {
+        norm_rows(0u, M);
+    }
+    return 0;
+}
+
+NEXUS_API int32_t nexus_rope_inplace_f32(
+    float* x,
+    uint32_t n_heads,
+    uint32_t seq_len,
+    uint32_t head_dim,
+    uint32_t pos_offset,
+    float theta_base
+) {
+    if (!x || n_heads == 0u || seq_len == 0u || head_dim == 0u || theta_base <= 0.0f) return -1;
+    const uint32_t half = head_dim / 2u;
+    if (half == 0u) return 0;
+
+    float freq_stack[256];
+    std::vector<float> freq_heap;
+    float* inv_freq = freq_stack;
+    if (half > 256u) {
+        freq_heap.resize(half);
+        inv_freq = freq_heap.data();
+    }
+    const double d_theta = static_cast<double>(theta_base);
+    const double inv_hd = 2.0 / static_cast<double>(head_dim);
+    for (uint32_t k = 0u; k < half; ++k) {
+        inv_freq[k] = static_cast<float>(1.0 / std::pow(d_theta, static_cast<double>(k) * inv_hd));
+    }
+
+    const size_t head_stride = static_cast<size_t>(seq_len) * head_dim;
+    auto rope_seq_range = [&](uint32_t t_beg, uint32_t t_end) noexcept {
+        float cos_stack[256], sin_stack[256];
+        std::vector<float> cos_heap, sin_heap;
+        float* cv = cos_stack;
+        float* sv = sin_stack;
+        if (half > 256u) {
+            cos_heap.resize(half);
+            sin_heap.resize(half);
+            cv = cos_heap.data();
+            sv = sin_heap.data();
+        }
+        for (uint32_t t = t_beg; t < t_end; ++t) {
+            const float pos = static_cast<float>(pos_offset + t);
+            for (uint32_t k = 0u; k < half; ++k) {
+                const float ang = pos * inv_freq[k];
+                cv[k] = std::cos(ang);
+                sv[k] = std::sin(ang);
+            }
+            const size_t tok_off = static_cast<size_t>(t) * head_dim;
+            for (uint32_t h = 0u; h < n_heads; ++h) {
+                float* row0 = x + static_cast<size_t>(h) * head_stride + tok_off;
+                float* row1 = row0 + half;
+                uint32_t k = 0u;
+#if defined(NEXUS_ISA_AVX2)
+                for (; k + 8u <= half; k += 8u) {
+                    const __m256 x0 = _mm256_loadu_ps(row0 + k);
+                    const __m256 x1 = _mm256_loadu_ps(row1 + k);
+                    const __m256 c  = _mm256_loadu_ps(cv + k);
+                    const __m256 s  = _mm256_loadu_ps(sv + k);
+                    _mm256_storeu_ps(row0 + k, _mm256_fnmadd_ps(x1, s, _mm256_mul_ps(x0, c)));
+                    _mm256_storeu_ps(row1 + k, _mm256_fmadd_ps(x1, c, _mm256_mul_ps(x0, s)));
+                }
+#elif defined(NEXUS_ISA_NEON)
+                for (; k + 4u <= half; k += 4u) {
+                    const float32x4_t x0 = vld1q_f32(row0 + k);
+                    const float32x4_t x1 = vld1q_f32(row1 + k);
+                    const float32x4_t c  = vld1q_f32(cv + k);
+                    const float32x4_t s  = vld1q_f32(sv + k);
+                    vst1q_f32(row0 + k, vfmsq_f32(vmulq_f32(x0, c), x1, s));
+                    vst1q_f32(row1 + k, vfmaq_f32(vmulq_f32(x0, s), x1, c));
+                }
+#endif
+                for (; k < half; ++k) {
+                    const float x0 = row0[k];
+                    const float x1 = row1[k];
+                    const float c = cv[k];
+                    const float s = sv[k];
+                    row0[k] = x0 * c - x1 * s;
+                    row1[k] = x0 * s + x1 * c;
+                }
+            }
+        }
+    };
+
+    const uint64_t total_elems = static_cast<uint64_t>(n_heads) * seq_len * head_dim;
+    if (global_pool().num_threads() > 1 && seq_len >= 4u && total_elems >= 65536ull) {
+        global_pool().parallel_for_min(seq_len, 4u, rope_seq_range);
+    } else {
+        rope_seq_range(0u, seq_len);
+    }
+    return 0;
+}
+
+NEXUS_API int32_t nexus_swiglu_act_f32(
+    const float* gate,
+    const float* up,
+    size_t n,
+    float* out
+) {
+    if (!gate || !up || !out) return -1;
+    if (n == 0u) return 0;
+
+    auto run_slice = [&](size_t i_beg, size_t i_end) noexcept {
+        size_t i = i_beg;
+#if defined(NEXUS_ISA_AVX2)
+        const __m256 ones = _mm256_set1_ps(1.0f);
+        const __m256 zero = _mm256_setzero_ps();
+        const __m256 neg_lim = _mm256_set1_ps(-87.3f);
+        const __m256 pos_lim = _mm256_set1_ps(87.3f);
+        for (; i + 8u <= i_end; i += 8u) {
+            const __m256 g = _mm256_loadu_ps(gate + i);
+            const __m256 u = _mm256_loadu_ps(up + i);
+            const __m256 e = xplane_fast_exp8_avx2(_mm256_sub_ps(zero, g));
+            __m256 s = _mm256_div_ps(g, _mm256_add_ps(ones, e));
+            s = _mm256_blendv_ps(s, zero, _mm256_cmp_ps(g, neg_lim, _CMP_LT_OQ));
+            s = _mm256_blendv_ps(s, g, _mm256_cmp_ps(g, pos_lim, _CMP_GT_OQ));
+            _mm256_storeu_ps(out + i, _mm256_mul_ps(s, u));
+        }
+#elif defined(NEXUS_ISA_NEON)
+        const float32x4_t ones = vdupq_n_f32(1.0f);
+        const float32x4_t zero = vdupq_n_f32(0.0f);
+        const float32x4_t neg_lim = vdupq_n_f32(-87.3f);
+        const float32x4_t pos_lim = vdupq_n_f32(87.3f);
+        for (; i + 4u <= i_end; i += 4u) {
+            const float32x4_t g = vld1q_f32(gate + i);
+            const float32x4_t u = vld1q_f32(up + i);
+            const float32x4_t e = xplane_fast_exp4_neon(vnegq_f32(g));
+            float32x4_t s = vdivq_f32(g, vaddq_f32(ones, e));
+            s = vbslq_f32(vcltq_f32(g, neg_lim), zero, s);
+            s = vbslq_f32(vcgtq_f32(g, pos_lim), g, s);
+            vst1q_f32(out + i, vmulq_f32(s, u));
+        }
+#endif
+        for (; i < i_end; ++i) {
+            const float g = gate[i];
+            const float s = (g < -87.3f) ? 0.0f : ((g > 87.3f) ? g : (g / (1.0f + std::exp(-g))));
+            out[i] = s * up[i];
+        }
+    };
+
+    if (global_pool().num_threads() > 1 && n >= 65536u && n <= static_cast<size_t>(UINT32_MAX)) {
+        global_pool().parallel_for_min(static_cast<uint32_t>(n), 65536u, [&](uint32_t b, uint32_t e) {
+            run_slice(static_cast<size_t>(b), static_cast<size_t>(e));
+        });
+    } else {
+        run_slice(0u, n);
     }
     return 0;
 }

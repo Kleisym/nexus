@@ -1,18 +1,20 @@
-"""NEXUS v30.0 HYPERION — Runnable End-to-End Inference Engine & Session.
+"""NEXUS v32.0 AETHER — Runnable End-to-End Inference Engine & Session.
 
 Provides:
   - `GenerationResult` & `StreamDelta` dataclasses.
   - `ModelWeightLoader`:
-      * `.gguf` via zero-copy `GGUFReader.read_tensor_view`
+      * `.gguf` via zero-copy `GGUFReader.read_tensor_view` (direct `QuantMatrix` load)
       * `.safetensors` via direct-seek file reads (zero mmap paging limits on Windows)
       * PyTorch `nn.Module` state extraction
   - `NexusEngine`: real prefill + decode forward passes over loaded `nn.Module`
-    transformers OR GGUF/safetensors/synthetic layer graphs (RoPE, RMSNorm,
+    transformers OR GGUF/safetensors/synthetic layer graphs (precomputed RoPE +
+    native `rmsnorm_f32` / `rope_inplace_f32` / `swiglu_exact` / `swiglu_act_f32`,
     GQA over `NexusKvTurbo`, SwiGLU/MoE over `NexusLinear`/`MobileSparseEngine`,
-    and certified `NEXUS-HEAD` on BF16-X12 `lm_head`).
+    and single `lm_head` projection + certified `NEXUS-HEAD` on BF16-X12 `lm_head`).
   - `NexusSession`: stateful multi-turn KV (`NexusKvTurbo`) + `NexusSpecEngine`
     (`HyperSamMemory` across turns), supporting `generate(...)`,
-    `async generate_stream(...)`, `save_kv(path)`, and `load_kv(path)`.
+    speculative `async generate_stream(...)` with in-loop `DegenerationGuard`,
+    `save_kv(path)`, and `load_kv(path)`.
 """
 from __future__ import annotations
 
@@ -45,8 +47,15 @@ from .native_ffi import (
     NEXUS_QTYPE_Q8_0,
     NexusMatrix,
     QuantMatrix,
+    TmacQ2Matrix,
     bf16_u16_to_f32,
     f32_to_bf16_u16,
+    load_core_lib,
+    native_available,
+    rmsnorm_f32,
+    rope_inplace_f32,
+    swiglu_act_f32,
+    swiglu_exact,
 )
 from .spec_engine import NexusSpecEngine
 from .universal_adapter import NexusLinear
@@ -65,6 +74,71 @@ _SUPPORTED_QUANT_GGML = {
     int(GGMLType.Q4_K): NEXUS_QTYPE_Q4_K,
     int(GGMLType.IQ4_XS): NEXUS_QTYPE_IQ4_XS,
 }
+
+_QUANT_GNAME: dict[int, str] = {
+    int(GGMLType.Q2_0): "q2_0",
+    int(GGMLType.Q4_0): "q4_0",
+    int(GGMLType.Q8_0): "q8_0",
+    int(GGMLType.Q4_K): "q4_k",
+    int(GGMLType.IQ4_XS): "iq4_xs",
+}
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_int(name: str, *, allow_zero: bool = False) -> Optional[int]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    if allow_zero:
+        return val if val >= 0 else None
+    return val if val > 0 else None
+
+
+def _nexus_linear_from_quant_raw(
+    raw_bytes: bytes,
+    rows: int,
+    cols: int,
+    gtype: int,
+    layer_name: str = "",
+) -> NexusLinear:
+    """Wrap packed GGUF quantized bytes directly into `NexusLinear` with zero FP32 dequant."""
+    qname = _QUANT_GNAME[gtype]
+    obj = NexusLinear.__new__(NexusLinear)
+    if nn is not None:
+        nn.Module.__init__(obj)
+    obj.out_features = int(rows)
+    obj.in_features = int(cols)
+    obj.padded_in_features = int(cols)
+    obj.layer_name = str(layer_name)
+    obj.source_dtype = qname
+    obj.precision = qname
+    obj.original_bytes = len(raw_bytes)
+    obj.compressed_bytes = len(raw_bytes)
+    obj._cloud = None
+    obj._cloud_tid = None
+    obj._cloud_qtype = None
+    obj._cloud_has_bias = False
+    obj._nx_mat = None
+    obj._w_fp16 = None
+    obj._w_fp32 = None
+    obj._bias_np = None
+    if gtype == int(GGMLType.Q2_0):
+        obj._q_mat = None
+        obj._q2_mat = TmacQ2Matrix(raw_bytes, rows=rows, cols=cols, orig_cols=cols, native_packed=False)
+        obj.backend = "gguf_zero_copy_q2_0"
+    else:
+        obj._q2_mat = None
+        obj._q_mat = QuantMatrix(raw_bytes, rows=rows, cols=cols, qtype=_SUPPORTED_QUANT_GGML[gtype])
+        obj.backend = f"{'native' if native_available else 'numpy'}_{qname}_zero_copy"
+    return obj
+
 
 _ST_DTYPE_INFO: dict[str, tuple[np.dtype[Any], int]] = {
     "F32": (np.dtype("<f4"), 4),
@@ -236,7 +310,53 @@ class ModelWeightLoader:
         return t.to(torch.float32).numpy().copy()
 
     def get_tensor_bf16_u16(self, name: str) -> np.ndarray:
+        if self._gguf is not None:
+            info = self._gguf.read_tensor_info(name)
+            if int(info.ggml_type) == int(GGMLType.BF16):
+                shape_rm = tuple(reversed(info.dims)) if len(info.dims) > 1 else info.dims
+                view = self._gguf.read_tensor_view(name)
+                try:
+                    return np.frombuffer(view, dtype=np.uint16).copy().reshape(shape_rm)
+                finally:
+                    view.release()
+        if self._st_file is not None:
+            meta = self._st_header[name]
+            if str(meta["dtype"]) == "BF16":
+                shape = tuple(int(d) for d in meta["shape"])
+                off0, off1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+                self._st_file.seek(self._st_data_offset + off0)
+                raw = self._st_file.read(off1 - off0)
+                return np.frombuffer(raw, dtype="<u2").copy().reshape(shape)
         return f32_to_bf16_u16(self.get_tensor_f32(name))
+
+    def get_tensor_nexus_linear(
+        self,
+        name: str,
+        *,
+        precision: str = "auto",
+        layer_name: str = "",
+    ) -> NexusLinear:
+        """Load a 2D weight tensor into `NexusLinear`, keeping GGUF quant bytes zero-copy."""
+        prec_low = str(precision or "auto").strip().lower()
+        if self._gguf is not None:
+            info = self._gguf.read_tensor_info(name)
+            gtype = int(info.ggml_type)
+            if gtype in _SUPPORTED_QUANT_GGML and prec_low in ("auto", "quant", "gguf", _QUANT_GNAME[gtype]):
+                cols = int(info.dims[0])
+                rows = int(np.prod(info.dims[1:])) if len(info.dims) > 1 else 1
+                view = self._gguf.read_tensor_view(name)
+                try:
+                    raw = bytes(view)
+                finally:
+                    view.release()
+                return _nexus_linear_from_quant_raw(raw, rows=rows, cols=cols, gtype=gtype, layer_name=layer_name or name)
+            if gtype == int(GGMLType.BF16) and prec_low in ("auto", "lossless_bf16"):
+                return NexusLinear.from_weight(
+                    self.get_tensor_bf16_u16(name),
+                    precision="lossless_bf16",
+                    layer_name=layer_name or name,
+                )
+        return NexusLinear.from_weight(self.get_tensor_f32(name), precision=precision, layer_name=layer_name or name)
 
     def close(self) -> None:
         if self._gguf is not None:
@@ -303,20 +423,36 @@ class _SimpleTokenizer:
 # Pure-NumPy Transformer Layer Math (RMSNorm, RoPE, GQA, SwiGLU)
 # ---------------------------------------------------------------------------
 def _rms_norm(x: np.ndarray, weight: np.ndarray, eps: float = 1e-6) -> np.ndarray:
-    ms = np.mean(x * x, axis=-1, keepdims=True)
-    return (x * np.reciprocal(np.sqrt(ms + np.float32(eps)))) * weight
+    return rmsnorm_f32(x, weight, eps=eps)
 
 
-def _apply_rope(x: np.ndarray, pos_ids: np.ndarray, theta: float = 10000.0) -> np.ndarray:
-    """Apply rotary position embedding to `[H, T, D]` or `[T, H, D]` tensor `[H, T, D]`."""
+def _apply_rope(
+    x: np.ndarray,
+    pos_ids: np.ndarray,
+    theta: float = 10000.0,
+    cos_sin: Optional[tuple[np.ndarray, np.ndarray]] = None,
+) -> np.ndarray:
+    """Apply half-split rotary position embedding to `[H, T, D]` tensor."""
     H, T, D = x.shape
     half = D // 2
-    if half == 0:
+    if half == 0 or T == 0:
         return x
-    freqs = 1.0 / (float(theta) ** (np.arange(0, half, dtype=np.float32) * 2.0 / float(D)))
-    angles = pos_ids[:, None].astype(np.float32) * freqs[None, :]  # [T, half]
-    cos = np.cos(angles)[None, :, :]
-    sin = np.sin(angles)[None, :, :]
+    is_contig_seq = bool(T == 1 or np.all(pos_ids[1:] == pos_ids[:-1] + 1))
+    lib = load_core_lib()
+    if is_contig_seq and int(pos_ids[0]) >= 0 and lib is not None and hasattr(lib, "nexus_rope_inplace_f32"):
+        out = np.ascontiguousarray(x, dtype=np.float32).copy()
+        return rope_inplace_f32(out, pos_offset=int(pos_ids[0]), theta_base=float(theta))
+    if cos_sin is not None:
+        cos_tbl, sin_tbl = cos_sin
+        cos = cos_tbl[pos_ids][None, :, :]
+        sin = sin_tbl[pos_ids][None, :, :]
+    else:
+        freqs = np.float32(1.0) / (
+            np.float32(theta) ** (np.arange(0, half, dtype=np.float32) * np.float32(2.0) / np.float32(D))
+        )
+        angles = pos_ids[:, None].astype(np.float32) * freqs[None, :]  # [T, half]
+        cos = np.cos(angles)[None, :, :]
+        sin = np.sin(angles)[None, :, :]
     x1 = x[:, :, :half]
     x2 = x[:, :, half : half * 2]
     out = x.copy()
@@ -402,7 +538,7 @@ class NexusEngine:
         source_dtype: str = "",
         bit_flips: Optional[int] = None,
         disk_context: Any = None,
-        ram_pages: int = 0,
+        ram_pages: Optional[int] = None,
         page_size: int = 64,
         device_profile: str | DeviceProfile = "auto",
         loader: Optional[ModelWeightLoader] = None,
@@ -436,8 +572,19 @@ class NexusEngine:
                 self.kv_mode = "bf16_exact" if "bfloat16" in self.source_dtype.lower() else "fp32_exact"
         self.page_size = int(page_size)
         self.device_profile = DeviceProfile.resolve(device_profile)
-        self.disk_context = disk_context
-        self.ram_pages = int(ram_pages)
+        if disk_context is None and _env_flag("NEXUS_DISK_CONTEXT"):
+            env_dc_dir = os.environ.get("NEXUS_DISK_CONTEXT_DIR", "").strip()
+            self.disk_context = env_dc_dir if env_dc_dir else True
+        else:
+            self.disk_context = disk_context
+        if ram_pages is None:
+            env_rp = _env_int("NEXUS_DISK_CONTEXT_RAM_PAGES", allow_zero=True)
+            self.ram_pages = env_rp if env_rp is not None else 0
+        else:
+            self.ram_pages = int(ram_pages)
+        self._rope_cos: Optional[np.ndarray] = None
+        self._rope_sin: Optional[np.ndarray] = None
+        self._rope_cap: int = 0
 
         self._loader = loader
         self._module = module
@@ -614,7 +761,7 @@ class NexusEngine:
         kv_eps_mass: float = 1e-3,
         quality: str = "auto",
         disk_context: Any = None,
-        ram_pages: int = 0,
+        ram_pages: Optional[int] = None,
         page_size: int = 64,
         device_profile: str | DeviceProfile = "auto",
         build_graph: bool = True,
@@ -683,16 +830,26 @@ class NexusEngine:
 
             head_name = _pick("output.weight", "lm_head.weight")
             if head_name is not None:
-                hw = loader.get_tensor_f32(head_name)
-                vocab_size = int(hw.shape[0])
-                hidden_dim = hidden_dim or int(hw.shape[1])
-                lm_head = NexusLinear.from_weight(hw, precision=precision, layer_name=head_name)
-                lm_head_x12 = NexusMatrix.from_f32(hw, mode=NEXUS_MODE_X12, compute_row_res_l2=True)
+                lm_head = loader.get_tensor_nexus_linear(head_name, precision=precision, layer_name=head_name)
+                vocab_size = int(lm_head.out_features)
+                hidden_dim = hidden_dim or int(lm_head.in_features)
+                if lm_head._nx_mat is not None and lm_head.padded_in_features == lm_head.in_features:
+                    lm_head_x12 = NexusMatrix.from_bf16_u16(
+                        lm_head._nx_mat.decode_exact_bf16(),
+                        mode=NEXUS_MODE_X12,
+                        compute_row_res_l2=True,
+                    )
+                else:
+                    lm_head_x12 = NexusMatrix.from_bf16_u16(
+                        loader.get_tensor_bf16_u16(head_name),
+                        mode=NEXUS_MODE_X12,
+                        compute_row_res_l2=True,
+                    )
             elif embed_w is not None:
                 lm_head = NexusLinear.from_weight(embed_w, precision=precision, layer_name="tied_lm_head")
                 lm_head_x12 = NexusMatrix.from_f32(embed_w, mode=NEXUS_MODE_X12, compute_row_res_l2=True)
 
-            # Assemble transformer blocks if complete GGUF / HF names exist
+            # Assemble transformer blocks if complete GGUF / HF names exist (zero-copy for GGUF quants!)
             if hidden_dim > 0 and num_layers >= 0:
                 li = 0
                 while True:
@@ -707,23 +864,35 @@ class NexusEngine:
                         break
                     an = _pick(f"blk.{li}.attn_norm.weight", f"model.layers.{li}.input_layernorm.weight")
                     fn = _pick(f"blk.{li}.ffn_norm.weight", f"model.layers.{li}.post_attention_layernorm.weight")
-                    wg_f = loader.get_tensor_f32(gn)  # type: ignore[arg-type]
-                    wu_f = loader.get_tensor_f32(un)  # type: ignore[arg-type]
-                    wd_f = loader.get_tensor_f32(dn)  # type: ignore[arg-type]
+                    wg_f = loader.get_tensor_f32(gn) if sparse_tau > 0.0 else None  # type: ignore[arg-type]
+                    wu_f = loader.get_tensor_f32(un) if sparse_tau > 0.0 else None  # type: ignore[arg-type]
+                    wd_f = loader.get_tensor_f32(dn) if sparse_tau > 0.0 else None  # type: ignore[arg-type]
                     layers.append(
                         _LayerGraph(
                             attn_norm=loader.get_tensor_f32(an).ravel() if an else np.ones(hidden_dim, dtype=np.float32),
                             ffn_norm=loader.get_tensor_f32(fn).ravel() if fn else np.ones(hidden_dim, dtype=np.float32),
-                            w_q=NexusLinear.from_weight(loader.get_tensor_f32(qn), precision=precision, layer_name=qn),  # type: ignore[arg-type]
-                            w_k=NexusLinear.from_weight(loader.get_tensor_f32(kn), precision=precision, layer_name=kn),  # type: ignore[arg-type]
-                            w_v=NexusLinear.from_weight(loader.get_tensor_f32(vn), precision=precision, layer_name=vn),  # type: ignore[arg-type]
-                            w_o=NexusLinear.from_weight(loader.get_tensor_f32(on), precision=precision, layer_name=on),  # type: ignore[arg-type]
-                            w_gate=NexusLinear.from_weight(wg_f, precision=precision, layer_name=gn),  # type: ignore[arg-type]
-                            w_up=NexusLinear.from_weight(wu_f, precision=precision, layer_name=un),  # type: ignore[arg-type]
-                            w_down=NexusLinear.from_weight(wd_f, precision=precision, layer_name=dn),  # type: ignore[arg-type]
-                            w_gate_f32=wg_f if sparse_tau > 0.0 else None,
-                            w_up_f32=wu_f if sparse_tau > 0.0 else None,
-                            w_down_cols_f32=np.ascontiguousarray(wd_f.T) if sparse_tau > 0.0 else None,
+                            w_q=loader.get_tensor_nexus_linear(qn, precision=precision, layer_name=qn),  # type: ignore[arg-type]
+                            w_k=loader.get_tensor_nexus_linear(kn, precision=precision, layer_name=kn),  # type: ignore[arg-type]
+                            w_v=loader.get_tensor_nexus_linear(vn, precision=precision, layer_name=vn),  # type: ignore[arg-type]
+                            w_o=loader.get_tensor_nexus_linear(on, precision=precision, layer_name=on),  # type: ignore[arg-type]
+                            w_gate=(
+                                NexusLinear.from_weight(wg_f, precision=precision, layer_name=gn)  # type: ignore[arg-type]
+                                if wg_f is not None
+                                else loader.get_tensor_nexus_linear(gn, precision=precision, layer_name=gn)  # type: ignore[arg-type]
+                            ),
+                            w_up=(
+                                NexusLinear.from_weight(wu_f, precision=precision, layer_name=un)  # type: ignore[arg-type]
+                                if wu_f is not None
+                                else loader.get_tensor_nexus_linear(un, precision=precision, layer_name=un)  # type: ignore[arg-type]
+                            ),
+                            w_down=(
+                                NexusLinear.from_weight(wd_f, precision=precision, layer_name=dn)  # type: ignore[arg-type]
+                                if wd_f is not None
+                                else loader.get_tensor_nexus_linear(dn, precision=precision, layer_name=dn)  # type: ignore[arg-type]
+                            ),
+                            w_gate_f32=wg_f,
+                            w_up_f32=wu_f,
+                            w_down_cols_f32=np.ascontiguousarray(wd_f.T) if wd_f is not None else None,
                         )
                     )
                     li += 1
@@ -774,6 +943,23 @@ class NexusEngine:
             return arr[0]
         return arr
 
+    def _get_rope_tables(self, min_len: int) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        half = self.head_dim // 2
+        if half == 0 or min_len <= 0:
+            return None
+        if self._rope_cos is None or self._rope_sin is None or min_len > self._rope_cap:
+            new_cap = max(256, int(min_len), self._rope_cap * 2 if self._rope_cap > 0 else 256)
+            pos = np.arange(new_cap, dtype=np.float32)
+            freqs = np.float32(1.0) / (
+                np.float32(self.rope_theta)
+                ** (np.arange(0, half, dtype=np.float32) * np.float32(2.0) / np.float32(self.head_dim))
+            )
+            angles = pos[:, None] * freqs[None, :]
+            self._rope_cos = np.cos(angles).astype(np.float32, copy=False)
+            self._rope_sin = np.sin(angles).astype(np.float32, copy=False)
+            self._rope_cap = new_cap
+        return self._rope_cos, self._rope_sin
+
     def _run_graph_hidden(
         self,
         token_ids: Sequence[int],
@@ -794,6 +980,7 @@ class NexusEngine:
         x = self._embed_weight[ids].astype(np.float32, copy=True)  # [T, H]
         T = int(x.shape[0])
         pos_ids = np.arange(pos_offset, pos_offset + T, dtype=np.int64)
+        rope_tbl = self._get_rope_tables(pos_offset + T)
 
         for li, layer in enumerate(self._layers):
             h = _rms_norm(x, layer.attn_norm, self.rms_eps)
@@ -804,8 +991,8 @@ class NexusEngine:
             q_h = np.transpose(q, (1, 0, 2))  # [Hq, T, D]
             k_h = np.transpose(k, (1, 0, 2))  # [Hkv, T, D]
             v_h = np.transpose(v, (1, 0, 2))  # [Hkv, T, D]
-            q_h = _apply_rope(q_h, pos_ids, self.rope_theta)
-            k_h = _apply_rope(k_h, pos_ids, self.rope_theta)
+            q_h = _apply_rope(q_h, pos_ids, self.rope_theta, cos_sin=rope_tbl)
+            k_h = _apply_rope(k_h, pos_ids, self.rope_theta, cos_sin=rope_tbl)
 
             if kv_caches is not None and li < len(kv_caches):
                 kv = kv_caches[li]
@@ -823,7 +1010,7 @@ class NexusEngine:
                 scale = np.float32(1.0 / np.sqrt(float(self.head_dim)))
                 attn_out_h = np.zeros_like(q_h)
                 for hh in range(self.num_heads):
-                    kvh = min(hh, self.num_kv_heads - 1)
+                    kvh = (hh * self.num_kv_heads) // max(1, self.num_heads) if self.num_kv_heads > 0 else 0
                     scores = (q_h[hh] @ k_h[kvh].T) * scale
                     mask = np.triu(np.ones((T, T), dtype=bool), k=1)
                     scores = np.where(mask, np.float32(-1e9), scores)
@@ -851,8 +1038,19 @@ class NexusEngine:
                     tau=self.sparse_tau,
                     layer_name=f"layer_{li}.ffn",
                 )
+            elif (
+                layer.w_gate._nx_mat is not None
+                and layer.w_up._nx_mat is not None
+                and layer.w_down._nx_mat is not None
+                and layer.w_gate._nx_mat.is_native
+                and layer.w_up._nx_mat.is_native
+                and layer.w_down._nx_mat.is_native
+                and layer.w_gate.padded_in_features == layer.w_gate.in_features
+                and layer.w_down.padded_in_features == layer.w_down.in_features
+            ):
+                ff_out = swiglu_exact(layer.w_gate._nx_mat, layer.w_up._nx_mat, layer.w_down._nx_mat, hf)
             else:
-                ff_out = layer.w_down(_silu(layer.w_gate(hf)) * layer.w_up(hf))
+                ff_out = layer.w_down(swiglu_act_f32(layer.w_gate(hf), layer.w_up(hf)))
             x = x + ff_out
 
         if self._final_norm is not None:
@@ -866,14 +1064,14 @@ class NexusEngine:
         kv_caches: Optional[list[NexusKvTurbo]] = None,
         pos_offset: int = 0,
     ) -> np.ndarray:
-        """Compute exact `[T, vocab_size]` logits for `token_ids`."""
+        """Compute exact `[T, vocab_size]` logits for `token_ids` with a single `lm_head` projection."""
         if self._module is not None:
             return self._run_module_logits(token_ids)
         h = self._run_graph_hidden(token_ids, kv_caches=kv_caches, pos_offset=pos_offset)
+        if self._lm_head_x12 is not None and self._lm_head_x12.cols == h.shape[-1]:
+            return self._lm_head_x12.gemm_exact(h)
         if self._lm_head is not None:
             return np.asarray(self._lm_head(h), dtype=np.float32)
-        if self._lm_head_x12 is not None:
-            return self._lm_head_x12.gemm_exact(h)
         # Fallback projection when checkpoint is metadata/partial only
         return np.zeros((h.shape[0], self.vocab_size), dtype=np.float32)
 
@@ -1339,67 +1537,208 @@ class NexusSession:
             seq = [0]
 
         use_kv = (not self.engine.is_module_backed) and (self.engine.num_layers > 0)
-        if use_kv:
+        use_cert_head = (
+            use_kv
+            and temperature <= 0.0
+            and top_p >= 1.0
+            and self.engine._lm_head_x12 is not None
+            and self.engine._lm_head_x12.cols == self.engine.hidden_dim
+        )
+
+        def _sync_kv_lcp(target_prefix: list[int]) -> None:
             lcp = 0
-            max_lcp = min(len(self._cached_ids), max(0, len(seq) - 1))
-            while lcp < max_lcp and self._cached_ids[lcp] == seq[lcp]:
+            max_lcp = min(len(self._cached_ids), len(target_prefix))
+            while lcp < max_lcp and self._cached_ids[lcp] == target_prefix[lcp]:
                 lcp += 1
             if lcp < len(self._cached_ids):
                 for kv in self.kv_caches:
                     if hasattr(kv, "truncate_to"):
                         kv.truncate_to(lcp)
                 del self._cached_ids[lcp:]
-            feed0 = seq[lcp:]
-            logits = self.engine.forward_logits(feed0, kv_caches=self.kv_caches, pos_offset=lcp)
-            self._cached_ids.extend(feed0)
-            pos = len(self._cached_ids)
-            cur_logits = logits[-1]
+
+        if use_kv:
+            _sync_kv_lcp(seq[:-1])
+            feed0 = seq[len(self._cached_ids) :]
+            if use_cert_head:
+                h0 = self.engine._run_graph_hidden(feed0, kv_caches=self.kv_caches, pos_offset=len(self._cached_ids))
+                self._cached_ids.extend(feed0)
+                pos = len(self._cached_ids)
+                first_tok, _first_logit = self.engine.certified_greedy_next(h0[-1], topk=1)
+                cur_logits: Optional[np.ndarray] = None
+            else:
+                logits = self.engine.forward_logits(feed0, kv_caches=self.kv_caches, pos_offset=len(self._cached_ids))
+                self._cached_ids.extend(feed0)
+                pos = len(self._cached_ids)
+                cur_logits = logits[-1]
+                first_tok = None
         else:
             cur_seq = list(seq)
             cur_logits = self.engine.forward_logits(cur_seq)[-1]
             pos = len(cur_seq)
+            first_tok = None
 
         ttft_ms = (time.perf_counter() - t0) * 1e3
         prev_t = time.perf_counter()
         gen_ids: list[int] = []
+        emitted_idx = 0
+        self.spec_engine.sam.extend_many(list(seq))
+        self.spec_engine.hyper_sam.observe_tokens(seq)
 
-        for idx in range(max_new_tokens):
-            lv = self.guard.check_logits(cur_logits)
-            if not lv.ok:
-                break
-            tok = _sample_token(cur_logits, temperature=temperature, top_p=top_p, rng=rng)
+        def _emit_checked(tok: int) -> tuple[bool, Optional[StreamDelta], bool]:
+            nonlocal prev_t, emitted_idx
             piece = self.engine.tokenizer.decode_token(tok)
             ov = self.guard.observe(tok, piece)
+            now = time.perf_counter()
+            itl_ms = 0.0 if emitted_idx == 0 else (now - prev_t) * 1e3
+            prev_t = now
             if not ov.ok:
-                now = time.perf_counter()
-                itl_ms = 0.0 if idx == 0 else (now - prev_t) * 1e3
-                yield StreamDelta(
+                delta = StreamDelta(
                     token_id=tok,
                     text="",
-                    index=idx,
+                    index=emitted_idx,
                     ttft_ms=round(ttft_ms, 3),
                     itl_ms=round(itl_ms, 3),
                     finish_reason=f"guard:{ov.reason}",
                 )
-                break
+                return False, delta, True
             gen_ids.append(tok)
-            text_so_far = self.engine.tokenizer.decode(gen_ids)
-            now = time.perf_counter()
-            itl_ms = 0.0 if idx == 0 else (now - prev_t) * 1e3
-            prev_t = now
-
-            stopped = self._check_stop(text_so_far, tok, stop)
-            is_last = stopped or (idx + 1 >= max_new_tokens)
+            stopped = self._check_stop(self.engine.tokenizer.decode(gen_ids), tok, stop)
+            is_last = stopped or (len(gen_ids) >= max_new_tokens)
             finish_reason = "stop" if stopped else ("length" if is_last else None)
-            yield StreamDelta(
+            delta = StreamDelta(
                 token_id=tok,
                 text=piece,
-                index=idx,
+                index=emitted_idx,
                 ttft_ms=round(ttft_ms, 3),
                 itl_ms=round(itl_ms, 3),
                 finish_reason=finish_reason,
             )
-            if is_last:
+            emitted_idx += 1
+            return True, delta, is_last
+
+        # Speculative KL == 0 greedy streaming over KV-backed engines.
+        if use_kv and temperature <= 0.0 and top_p >= 1.0 and max_new_tokens > 0:
+            if first_tok is None:
+                assert cur_logits is not None
+                lv = self.guard.check_logits(cur_logits)
+                if not lv.ok:
+                    self.engine.refresh_certificate(self.guard)
+                    return
+                pending_tok = int(np.argmax(cur_logits))
+            else:
+                pending_tok = int(first_tok)
+
+            ok, delta, done = _emit_checked(pending_tok)
+            if delta is not None:
+                yield delta
+            if not ok or done:
+                self.history_ids.extend(prompt_ids)
+                self.history_ids.extend(gen_ids)
+                if len(self._cached_ids) > len(self.history_ids):
+                    _sync_kv_lcp(self.history_ids)
+                self.engine.refresh_certificate(self.guard)
+                return
+
+            last_tok = pending_tok
+            self.spec_engine.sam.extend_token(last_tok)
+            self.spec_engine.hyper_sam.observe_tokens([last_tok])
+            stop_stream = False
+            while len(gen_ids) < max_new_tokens and not stop_stream:
+                rem = max_new_tokens - len(gen_ids)
+                k_lim = min(self.spec_engine.max_draft, rem)
+                full_ctx = seq + gen_ids
+                draft, _strat = self.spec_engine._propose_with_strategy(full_ctx, "sam", k_lim)
+                if draft:
+                    base_len = len(self._cached_ids)
+                    feed = [last_tok] + [int(t) for t in draft]
+                    ver_logits = self.engine.forward_logits(feed, kv_caches=self.kv_caches, pos_offset=base_len)
+                    self._cached_ids.extend(feed)
+                    lv = self.guard.check_logits(ver_logits)
+                    if not lv.ok:
+                        _sync_kv_lcp(self._cached_ids[:base_len])
+                        stop_stream = True
+                        break
+                    accepted = 0
+                    next_tok = int(np.argmax(ver_logits[0]))
+                    for j, d_tok in enumerate(draft):
+                        exact_j = int(np.argmax(ver_logits[j]))
+                        if exact_j != int(d_tok):
+                            next_tok = exact_j
+                            break
+                        ok_j, delta_j, done_j = _emit_checked(int(d_tok))
+                        if delta_j is not None:
+                            yield delta_j
+                        if not ok_j:
+                            stop_stream = True
+                            break
+                        accepted += 1
+                        if done_j:
+                            stop_stream = True
+                            break
+                        next_tok = int(np.argmax(ver_logits[j + 1]))
+                    keep_len = base_len + 1 + accepted
+                    if keep_len < len(self._cached_ids):
+                        _sync_kv_lcp(self._cached_ids[:keep_len])
+                    pos = len(self._cached_ids)
+                    if not stop_stream and len(gen_ids) < max_new_tokens:
+                        ok_b, delta_b, done_b = _emit_checked(next_tok)
+                        if delta_b is not None:
+                            yield delta_b
+                        if not ok_b or done_b:
+                            stop_stream = True
+                        else:
+                            accepted_seq = [int(d) for d in draft[:accepted]] + [next_tok]
+                            self.spec_engine.sam.extend_many(accepted_seq)
+                            self.spec_engine.hyper_sam.observe_tokens(accepted_seq)
+                            last_tok = next_tok
+                    await asyncio.sleep(0)
+                else:
+                    if use_cert_head:
+                        h_step = self.engine._run_graph_hidden([last_tok], kv_caches=self.kv_caches, pos_offset=pos)
+                        self._cached_ids.append(last_tok)
+                        pos += 1
+                        next_tok, next_val = self.engine.certified_greedy_next(h_step[-1], topk=1)
+                        if not np.isfinite(next_val):
+                            stop_stream = True
+                            break
+                    else:
+                        step_logits = self.engine.forward_logits([last_tok], kv_caches=self.kv_caches, pos_offset=pos)[-1]
+                        self._cached_ids.append(last_tok)
+                        pos += 1
+                        lv = self.guard.check_logits(step_logits)
+                        if not lv.ok:
+                            stop_stream = True
+                            break
+                        next_tok = int(np.argmax(step_logits))
+                    ok_s, delta_s, done_s = _emit_checked(next_tok)
+                    if delta_s is not None:
+                        yield delta_s
+                    if not ok_s or done_s:
+                        stop_stream = True
+                    else:
+                        self.spec_engine.sam.extend_token(next_tok)
+                        self.spec_engine.hyper_sam.observe_tokens([next_tok])
+                        last_tok = next_tok
+                    await asyncio.sleep(0)
+
+            self.history_ids.extend(prompt_ids)
+            self.history_ids.extend(gen_ids)
+            if len(self._cached_ids) > len(self.history_ids):
+                _sync_kv_lcp(self.history_ids)
+            self.engine.refresh_certificate(self.guard)
+            return
+
+        # Standard sampling / module-backed token-by-token streaming path.
+        for idx in range(max_new_tokens):
+            assert cur_logits is not None
+            lv = self.guard.check_logits(cur_logits)
+            if not lv.ok:
+                break
+            tok = _sample_token(cur_logits, temperature=temperature, top_p=top_p, rng=rng)
+            ok, delta, is_last = _emit_checked(tok)
+            if delta is not None:
+                yield delta
+            if not ok or is_last:
                 break
             await asyncio.sleep(0)
             if use_kv:

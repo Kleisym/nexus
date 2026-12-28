@@ -91,16 +91,19 @@ VALID_COMPRESSION_PROFILES: tuple[str, ...] = (
 _ZC_PLANE_RAW = 0
 _ZC_PLANE_RANS8_12B = 1
 _ZC_PLANE_ZLIB = 2
+_ZC_PLANE_RANS16 = 3
 
 # Plane codec IDs inside NXDB3001 (DELTA_BP)
 _DB_PLANE_RAW = 0
 _DB_PLANE_ZLIB = 1
 _DB_PLANE_LZMA = 2
+_DB_PLANE_RANS16 = 3
 
 # Predictors inside NXDB3001 (DELTA_BP)
 _DB_PRED_ZEXP = 0
 _DB_PRED_CH_XOR = 1
 _DB_PRED_CH_MONO_DELTA = 2
+_DB_PRED_COMPACT_MONO_DELTA = 3
 
 _GROUP_SIZE = 32
 _RANS_FALLBACK_MAGIC = b"NXRANS01"
@@ -193,6 +196,14 @@ def probe_native_capabilities() -> dict[str, bool]:
             and hasattr(lib, "nexus_zexp_compact_encode_bf16")
             and hasattr(lib, "nexus_zexp_compact_decode_bf16")
         ),
+        "crc32_ieee_update_fast": bool(
+            lib is not None and hasattr(lib, "nexus_crc32_ieee_update_fast")
+        ),
+        "delta_bp_bf16": bool(
+            lib is not None
+            and hasattr(lib, "nexus_delta_bp_encode_bf16")
+            and hasattr(lib, "nexus_delta_bp_decode_bf16")
+        ),
         "disk_kv_attend_f32": bool(
             lib is not None
             and hasattr(lib, "nexus_disk_slab_open")
@@ -229,6 +240,48 @@ def _as_byte_mv(buf: bytes | bytearray | memoryview) -> memoryview:
     if not mv.c_contiguous:
         mv = memoryview(mv.tobytes())
     return mv
+
+
+def crc32_ieee_fast(
+    data: bytes | bytearray | memoryview | np.ndarray,
+    seed: int = 0,
+) -> int:
+    """IEEE 802.3 CRC32 using native PCLMULQDQ for >= 8 KiB buffers, else zlib.crc32."""
+    seed_u = int(seed) & 0xFFFFFFFF
+    if isinstance(data, np.ndarray):
+        arr = np.ascontiguousarray(data).view(np.uint8).ravel()
+        n = int(arr.size)
+        if n == 0:
+            return seed_u
+        if n >= 8192:
+            lib = _get_core_lib()
+            if lib is not None:
+                c_fn = _get_ctypes_fn(
+                    lib,
+                    "nexus_crc32_ieee_update_fast",
+                    ctypes.c_uint32,
+                    [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t],
+                )
+                if c_fn is not None:
+                    return int(c_fn(seed_u, arr.ctypes.data, n)) & 0xFFFFFFFF
+        return zlib.crc32(arr, seed_u) & 0xFFFFFFFF
+    mv = _as_byte_mv(data)
+    n = len(mv)
+    if n == 0:
+        return seed_u
+    if n >= 8192:
+        lib = _get_core_lib()
+        if lib is not None:
+            c_fn = _get_ctypes_fn(
+                lib,
+                "nexus_crc32_ieee_update_fast",
+                ctypes.c_uint32,
+                [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t],
+            )
+            if c_fn is not None:
+                arr = np.frombuffer(mv, dtype=np.uint8)
+                return int(c_fn(seed_u, arr.ctypes.data, n)) & 0xFFFFFFFF
+    return zlib.crc32(mv, seed_u) & 0xFFFFFFFF
 
 
 def _plane_entropy_bpb(plane_u8: np.ndarray, *, max_sample: int = 4096) -> float:
@@ -423,7 +476,10 @@ def _decode_zexp_compact_bf16(
             f"NXZC3001 framing mismatch: exp={exp_bytes}, sm={sm_bytes}, total={len(payload_mv)}"
         )
 
-    if exp_codec == _ZC_PLANE_RANS8_12B or sm_codec == _ZC_PLANE_RANS8_12B:
+    if exp_codec in (_ZC_PLANE_RANS8_12B, _ZC_PLANE_RANS16) or sm_codec in (
+        _ZC_PLANE_RANS8_12B,
+        _ZC_PLANE_RANS16,
+    ):
         ffi = _get_ffi()
         lib = _get_core_lib()
         if ffi is not None:
@@ -712,67 +768,299 @@ def _encode_plane_race(plane_u8: np.ndarray, *, allow_lzma: bool) -> tuple[int, 
     return best_codec, best_blob
 
 
+def _compact_mono_encode_bf16(kv_htd: np.ndarray) -> tuple[int, list[np.ndarray]]:
+    """Dense exponent-rank monotonic bijection eliminating zero-crossing gap blowup.
+
+    ``kv_htd`` is ``uint16 [C, T, D]`` (``C = 2*H`` for paired K/V).
+    Returns ``(K_minus_1, [plane0_meta_and_anchors, plane1_hi_deltas, plane2_lo_deltas])``.
+    """
+    C, T, D = int(kv_htd.shape[0]), int(kv_htd.shape[1]), int(kv_htd.shape[2])
+    kv_cdt = np.ascontiguousarray(np.transpose(kv_htd, (0, 2, 1)), dtype=np.uint16)
+    exps = (kv_cdt >> np.uint16(7)) & np.uint16(0xFF)
+    used_exps = np.unique(exps).astype(np.uint8)
+    K = int(used_exps.size)
+    exp_to_rank = np.zeros(256, dtype=np.uint16)
+    exp_to_rank[used_exps] = np.arange(K, dtype=np.uint16)
+    r = exp_to_rank[exps]
+    mag = ((r << np.uint16(7)) | (kv_cdt & np.uint16(0x7F))).astype(np.uint32)
+    base = np.uint32(K * 128)
+    neg = (kv_cdt & np.uint16(0x8000)) != 0
+    code = np.where(neg, base - np.uint32(1) - mag, base + mag).astype(np.uint16)
+
+    anchors_u8 = np.ascontiguousarray(code[:, :, 0], dtype=np.uint16).view(np.uint8).ravel()
+    p0 = np.concatenate(
+        [np.array([K - 1], dtype=np.uint8), used_exps, anchors_u8],
+        axis=0,
+    )
+    if T > 1:
+        with np.errstate(over="ignore"):
+            delta = (code[:, :, 1:] - code[:, :, :-1]).astype(np.uint16)
+        zz = _zigzag_encode_u(delta, is_u32=False).ravel()
+        p1 = ((zz >> np.uint16(8)) & np.uint16(0xFF)).astype(np.uint8)
+        p2 = (zz & np.uint16(0xFF)).astype(np.uint8)
+    else:
+        p1 = np.empty(0, dtype=np.uint8)
+        p2 = np.empty(0, dtype=np.uint8)
+    return K - 1, [p0, p1, p2]
+
+
+def _compact_mono_decode_bf16(
+    p0: np.ndarray,
+    p1: np.ndarray,
+    p2: np.ndarray,
+    C: int,
+    T: int,
+    D: int,
+) -> np.ndarray:
+    """Exact inverse of ``_compact_mono_encode_bf16`` returning ``uint16 [C, T, D]``."""
+    p0_u8 = np.ascontiguousarray(p0, dtype=np.uint8).ravel()
+    if p0_u8.size < 2 + 2 * C * D:
+        raise KVCacheCorruptionError("Truncated NXDB3001 pred_id=3 metadata plane")
+    K = int(p0_u8[0]) + 1
+    expected_p0 = 1 + K + 2 * C * D
+    if int(p0_u8.size) != expected_p0:
+        raise KVCacheCorruptionError(
+            f"NXDB3001 pred_id=3 plane 0 size mismatch: {p0_u8.size} != {expected_p0}"
+        )
+    used_exps = p0_u8[1 : 1 + K].astype(np.uint16)
+    anchors = np.frombuffer(p0_u8[1 + K :].tobytes(), dtype="<u2").reshape(C, D)
+
+    if T > 1:
+        n_deltas = C * D * (T - 1)
+        if p1.size != n_deltas or p2.size != n_deltas:
+            raise KVCacheCorruptionError(
+                f"NXDB3001 pred_id=3 delta plane size mismatch: {p1.size}/{p2.size} != {n_deltas}"
+            )
+        zz = ((p1.astype(np.uint16) << np.uint16(8)) | p2.astype(np.uint16)).reshape(C, D, T - 1)
+        delta = _zigzag_decode_u(zz, is_u32=False)
+        steps = np.empty((C, D, T), dtype=np.uint16)
+        steps[:, :, 0] = anchors
+        steps[:, :, 1:] = delta
+        with np.errstate(over="ignore"):
+            code = np.cumsum(steps, axis=-1, dtype=np.uint16)
+    else:
+        code = anchors[:, :, None]
+
+    base = np.uint32(K * 128)
+    code32 = code.astype(np.uint32)
+    neg = code32 < base
+    mag = np.where(neg, base - np.uint32(1) - code32, code32 - base).astype(np.uint16)
+    r = mag >> np.uint16(7)
+    if np.any(r >= np.uint16(K)):
+        raise KVCacheCorruptionError("Corrupt exponent rank in NXDB3001 pred_id=3 payload")
+    kv_cdt = (
+        np.where(neg, np.uint16(0x8000), np.uint16(0))
+        | (used_exps[r] << np.uint16(7))
+        | (mag & np.uint16(0x7F))
+    ).astype(np.uint16)
+    return np.ascontiguousarray(np.transpose(kv_cdt, (0, 2, 1)), dtype=np.uint16)
+
+
+def _try_native_delta_bp_encode_bf16(kv_htd: np.ndarray) -> Optional[bytes]:
+    """Try native ``nexus_delta_bp_encode_bf16`` returning ``NXDB3001`` bytes or None."""
+    C, T, D = int(kv_htd.shape[0]), int(kv_htd.shape[1]), int(kv_htd.shape[2])
+    flat = np.ascontiguousarray(kv_htd, dtype=np.uint16).ravel()
+    raw_len = int(flat.nbytes)
+    ffi = _get_ffi()
+    lib = _get_core_lib()
+    if lib is not None and hasattr(lib, "nexus_delta_bp_encode_bf16"):
+        c_fn = _get_ctypes_fn(
+            lib,
+            "nexus_delta_bp_encode_bf16",
+            ctypes.c_int32,
+            [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+            ],
+        )
+        if c_fn is not None:
+            try:
+                cap = max(512, raw_len * 2 + 512)
+                dst = np.empty(cap, dtype=np.uint8)
+                out_bytes = ctypes.c_size_t(0)
+                rc = int(c_fn(flat.ctypes.data, C, T, D, dst.ctypes.data, cap, ctypes.byref(out_bytes)))
+                written = int(out_bytes.value)
+                if rc == 0 and 0 < written < raw_len:
+                    blob = dst[:written].tobytes()
+                    if blob[:8] == _DELTA_BP_MAGIC:
+                        return blob
+                return None
+            except Exception:
+                return None
+    if ffi is not None:
+        fn_wrap = getattr(ffi, "delta_bp_encode_bf16", None)
+        if callable(fn_wrap):
+            try:
+                blob = fn_wrap(kv_htd)
+                if blob and 0 < len(blob) < raw_len and blob[:8] == _DELTA_BP_MAGIC:
+                    return bytes(blob)
+            except Exception:
+                pass
+    return None
+
+
+def _try_native_delta_bp_decode_bf16(
+    payload_mv: memoryview,
+    C: int,
+    T: int,
+    D: int,
+) -> np.ndarray:
+    """Decode native ``NXDB3001`` ``pred_id=3`` + ``plane_codec=3`` payload via C++20 kernel."""
+    expected_elems = C * T * D
+    lib = _get_core_lib()
+    if lib is not None and hasattr(lib, "nexus_delta_bp_decode_bf16"):
+        c_fn = _get_ctypes_fn(
+            lib,
+            "nexus_delta_bp_decode_bf16",
+            ctypes.c_int32,
+            [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+            ],
+        )
+        if c_fn is not None:
+            src_u8 = np.frombuffer(payload_mv, dtype=np.uint8)
+            dst = np.empty(expected_elems, dtype=np.uint16)
+            oh = ctypes.c_uint32(0)
+            ot = ctypes.c_uint32(0)
+            od = ctypes.c_uint32(0)
+            rc = int(
+                c_fn(
+                    src_u8.ctypes.data,
+                    int(src_u8.size),
+                    dst.ctypes.data,
+                    expected_elems,
+                    ctypes.byref(oh),
+                    ctypes.byref(ot),
+                    ctypes.byref(od),
+                )
+            )
+            if rc == 0 and int(oh.value) == C and int(ot.value) == T and int(od.value) == D:
+                return dst.reshape(C, T, D)
+            raise KVCacheCorruptionError(
+                f"Native NXDB3001 decode error: rc={rc}, shape=({oh.value},{ot.value},{od.value}), "
+                f"expected=({C},{T},{D})"
+            )
+    ffi = _get_ffi()
+    fn_wrap = getattr(ffi, "delta_bp_decode_bf16", None) if ffi is not None else None
+    if callable(fn_wrap):
+        try:
+            arr, oh, ot, od = fn_wrap(payload_mv, dst_elems=expected_elems)
+            if int(oh) == C and int(ot) == T and int(od) == D:
+                return np.ascontiguousarray(arr, dtype=np.uint16).reshape(C, T, D)
+            raise KVCacheCorruptionError(
+                f"Native NXDB3001 shape mismatch: ({oh},{ot},{od}) != ({C},{T},{D})"
+            )
+        except KVCacheCorruptionError:
+            raise
+        except Exception as exc:
+            raise KVCacheCorruptionError(f"Native NXDB3001 decode failed: {exc}") from exc
+    raise KVCacheCorruptionError(
+        "Cannot decode native RANS16 NXDB3001 payload: nexus.native_ffi core library unavailable"
+    )
+
+
 def _encode_delta_bp(
     k_u: np.ndarray,
     v_u: np.ndarray,
     *,
     allow_lzma: bool = False,
-    predictors: tuple[int, ...] = (_DB_PRED_ZEXP, _DB_PRED_CH_XOR, _DB_PRED_CH_MONO_DELTA),
+    predictors: tuple[int, ...] = (
+        _DB_PRED_COMPACT_MONO_DELTA,
+        _DB_PRED_ZEXP,
+        _DB_PRED_CH_XOR,
+        _DB_PRED_CH_MONO_DELTA,
+    ),
 ) -> tuple[int, bytes]:
     """Transpose K, V independently ``[H,T,D] -> [H,D,T]`` and race predictors & plane codecs."""
     H, T, D = int(k_u.shape[0]), int(k_u.shape[1]), int(k_u.shape[2])
     is_u32 = k_u.dtype == np.uint32
     elem_bytes = 4 if is_u32 else 2
-    num_planes = 4 if is_u32 else 2
     raw_len = 2 * H * T * D * elem_bytes
     if raw_len == 0:
         return CODEC_RAW, b""
 
-    # Exact bijection: transpose K and V independently along [H, T, D] -> [H, D, T]
-    k_hdt = np.ascontiguousarray(np.transpose(k_u, (0, 2, 1)))
-    v_hdt = np.ascontiguousarray(np.transpose(v_u, (0, 2, 1)))
-    kv_cdt = np.ascontiguousarray(np.concatenate([k_hdt, v_hdt], axis=0))
-
     best_blob: Optional[bytes] = None
     best_len = raw_len
 
-    for pred_id in predictors:
-        planes = _split_planes_for_pred(kv_cdt, pred_id, is_u32)
-        p_codecs = [0, 0, 0, 0]
-        p_blobs: list[bytes] = []
-        body_len = num_planes * 4
-        for pi, plane in enumerate(planes):
-            pc, pb = _encode_plane_race(plane, allow_lzma=allow_lzma)
-            p_codecs[pi] = pc
-            p_blobs.append(pb)
-            body_len += len(pb)
-        total_est = _DELTA_BP_HDR.size + body_len
-        if total_est >= best_len:
-            continue
-        crc = 0
-        for pb in p_blobs:
-            crc = zlib.crc32(pb, crc)
-        crc &= 0xFFFFFFFF
-        hdr = _DELTA_BP_HDR.pack(
-            _DELTA_BP_MAGIC,
-            pred_id,
-            elem_bytes,
-            num_planes,
-            1,  # flags bit0: independent [H,T,D]->[H,D,T] transpose
-            p_codecs[0],
-            p_codecs[1],
-            p_codecs[2],
-            p_codecs[3],
-            H,
-            T,
-            D,
-            crc,
-        )
-        lens_hdr = struct.pack(f"<{num_planes}I", *(len(pb) for pb in p_blobs))
-        candidate = hdr + lens_hdr + b"".join(p_blobs)
-        if len(candidate) < best_len:
-            best_len = len(candidate)
-            best_blob = candidate
+    # Fast native pred_id=3 (compact exponent-rank mono delta + rANS16) for BF16
+    kv_htd_bf16: Optional[np.ndarray] = None
+    native_hit = False
+    if not is_u32 and _DB_PRED_COMPACT_MONO_DELTA in predictors:
+        kv_htd_bf16 = np.ascontiguousarray(np.concatenate([k_u, v_u], axis=0), dtype=np.uint16)
+        nat_blob = _try_native_delta_bp_encode_bf16(kv_htd_bf16)
+        if nat_blob is not None and len(nat_blob) < best_len:
+            best_len = len(nat_blob)
+            best_blob = nat_blob
+            native_hit = True
+
+    # On ultra profile (allow_lzma=True) or when native pred_id=3 is unavailable, race Python codecs
+    if allow_lzma or not native_hit:
+        k_hdt = np.ascontiguousarray(np.transpose(k_u, (0, 2, 1)))
+        v_hdt = np.ascontiguousarray(np.transpose(v_u, (0, 2, 1)))
+        kv_cdt = np.ascontiguousarray(np.concatenate([k_hdt, v_hdt], axis=0))
+
+        for pred_id in predictors:
+            if pred_id == _DB_PRED_COMPACT_MONO_DELTA:
+                if is_u32:
+                    continue
+                if kv_htd_bf16 is None:
+                    kv_htd_bf16 = np.ascontiguousarray(
+                        np.concatenate([k_u, v_u], axis=0), dtype=np.uint16
+                    )
+                k_m1, planes = _compact_mono_encode_bf16(kv_htd_bf16)
+                num_planes = 3
+                p_codecs = [0, 0, 0, k_m1 & 0xFF]
+                hdr_H = 2 * H
+            else:
+                planes = _split_planes_for_pred(kv_cdt, pred_id, is_u32)
+                num_planes = 4 if is_u32 else 2
+                p_codecs = [0, 0, 0, 0]
+                hdr_H = H
+
+            p_blobs: list[bytes] = []
+            body_len = num_planes * 4
+            for pi, plane in enumerate(planes):
+                pc, pb = _encode_plane_race(plane, allow_lzma=allow_lzma)
+                p_codecs[pi] = pc
+                p_blobs.append(pb)
+                body_len += len(pb)
+            total_est = _DELTA_BP_HDR.size + body_len
+            if total_est >= best_len:
+                continue
+            crc = 0
+            for pb in p_blobs:
+                crc = crc32_ieee_fast(pb, crc)
+            hdr = _DELTA_BP_HDR.pack(
+                _DELTA_BP_MAGIC,
+                pred_id,
+                elem_bytes,
+                num_planes,
+                1,  # flags bit0: independent [H,T,D]->[H,D,T] transpose
+                p_codecs[0],
+                p_codecs[1],
+                p_codecs[2],
+                p_codecs[3],
+                hdr_H,
+                T,
+                D,
+                crc,
+            )
+            lens_hdr = struct.pack(f"<{num_planes}I", *(len(pb) for pb in p_blobs))
+            candidate = hdr + lens_hdr + b"".join(p_blobs)
+            if len(candidate) < best_len:
+                best_len = len(candidate)
+                best_blob = candidate
 
     if best_blob is not None:
         return CODEC_DELTA_BP, best_blob
@@ -790,7 +1078,6 @@ def _decode_delta_bp(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Decode NXDB3001 DELTA_BP payload back to exact ``(k_u, v_u)`` arrays."""
     expected_elem_bytes = 4 if is_u32 else 2
-    expected_planes = 4 if is_u32 else 2
     if len(payload_mv) < _DELTA_BP_HDR.size:
         raise KVCacheCorruptionError("Truncated NXDB3001 header")
     (
@@ -810,6 +1097,74 @@ def _decode_delta_bp(
     ) = _DELTA_BP_HDR.unpack_from(payload_mv, 0)
     if magic != _DELTA_BP_MAGIC:
         raise KVCacheCorruptionError(f"Invalid NXDB3001 magic: {magic!r}")
+
+    if pred_id == _DB_PRED_COMPACT_MONO_DELTA:
+        if is_u32 or elem_bytes != 2 or num_planes != 3 or (flags & 1) == 0:
+            raise KVCacheCorruptionError(
+                f"Unsupported NXDB3001 pred_id=3 descriptor: elem={elem_bytes}, "
+                f"planes={num_planes}, flags={flags}"
+            )
+        C = 2 * H
+        if int(hdr_H) != C or int(hdr_T) != T or int(hdr_D) != D:
+            raise KVCacheCorruptionError(
+                f"NXDB3001 pred_id=3 shape mismatch: hdr=({hdr_H},{hdr_T},{hdr_D}), expected=({C},{T},{D})"
+            )
+        p_codecs = (c0, c1, c2)
+        if _DB_PLANE_RANS16 in p_codecs:
+            kv_htd = _try_native_delta_bp_decode_bf16(payload_mv, C, T, D)
+            return np.ascontiguousarray(kv_htd[:H]), np.ascontiguousarray(kv_htd[H:])
+
+        lens_off = _DELTA_BP_HDR.size
+        if len(payload_mv) < lens_off + 12:
+            raise KVCacheCorruptionError("Truncated NXDB3001 pred_id=3 plane length table")
+        p_lens = struct.unpack_from("<3I", payload_mv, lens_off)
+        off = lens_off + 12
+        if off + sum(p_lens) != len(payload_mv):
+            raise KVCacheCorruptionError("NXDB3001 pred_id=3 body length mismatch")
+        p_mvs: list[memoryview] = []
+        cur = off
+        for plen in p_lens:
+            p_mvs.append(payload_mv[cur : cur + int(plen)])
+            cur += int(plen)
+        if verify_crc:
+            crc = 0
+            for pmv in p_mvs:
+                crc = crc32_ieee_fast(pmv, crc)
+            if crc != (int(body_crc) & 0xFFFFFFFF):
+                raise KVCacheCorruptionError(
+                    f"NXDB3001 body CRC32 mismatch: actual=0x{crc:08x}, expected=0x{body_crc:08x}"
+                )
+        n_deltas = C * D * max(0, T - 1)
+        expected_lens = (None, n_deltas, n_deltas)
+        planes: list[np.ndarray] = []
+        for pi, (pc, pmv, exp_len) in enumerate(zip(p_codecs, p_mvs, expected_lens)):
+            if pc == _DB_PLANE_RAW:
+                raw_p = bytes(pmv)
+            elif pc == _DB_PLANE_ZLIB:
+                try:
+                    raw_p = zlib.decompress(pmv)
+                except zlib.error as exc:
+                    raise KVCacheCorruptionError(
+                        f"Corrupt zlib plane {pi} in NXDB3001: {exc}"
+                    ) from exc
+            elif pc == _DB_PLANE_LZMA:
+                try:
+                    raw_p = lzma.decompress(pmv)
+                except lzma.LZMAError as exc:
+                    raise KVCacheCorruptionError(
+                        f"Corrupt lzma plane {pi} in NXDB3001: {exc}"
+                    ) from exc
+            else:
+                raise KVCacheCorruptionError(f"Unknown NXDB3001 plane codec={pc}")
+            if exp_len is not None and len(raw_p) != exp_len:
+                raise KVCacheCorruptionError(
+                    f"NXDB3001 pred_id=3 plane {pi} size mismatch: {len(raw_p)} != {exp_len}"
+                )
+            planes.append(np.frombuffer(raw_p, dtype=np.uint8))
+        kv_htd = _compact_mono_decode_bf16(planes[0], planes[1], planes[2], C, T, D)
+        return np.ascontiguousarray(kv_htd[:H]), np.ascontiguousarray(kv_htd[H:])
+
+    expected_planes = 4 if is_u32 else 2
     if (
         pred_id not in (_DB_PRED_ZEXP, _DB_PRED_CH_XOR, _DB_PRED_CH_MONO_DELTA)
         or elem_bytes != expected_elem_bytes
@@ -836,31 +1191,30 @@ def _decode_delta_bp(
         )
 
     p_codecs = (c0, c1, c2, c3)[:num_planes]
-    p_mvs: list[memoryview] = []
+    p_mvs_leg: list[memoryview] = []
     cur = off
     for plen in p_lens:
-        p_mvs.append(payload_mv[cur : cur + int(plen)])
+        p_mvs_leg.append(payload_mv[cur : cur + int(plen)])
         cur += int(plen)
 
     if verify_crc:
         crc = 0
-        for pmv in p_mvs:
-            crc = zlib.crc32(pmv, crc)
-        crc &= 0xFFFFFFFF
+        for pmv in p_mvs_leg:
+            crc = crc32_ieee_fast(pmv, crc)
         if crc != (int(body_crc) & 0xFFFFFFFF):
             raise KVCacheCorruptionError(
                 f"NXDB3001 body CRC32 mismatch: actual=0x{crc:08x}, expected=0x{body_crc:08x}"
             )
 
     plane_count = 2 * H * T * D
-    planes: list[np.ndarray] = []
-    for pi, (pc, pmv) in enumerate(zip(p_codecs, p_mvs)):
+    planes_leg: list[np.ndarray] = []
+    for pi, (pc, pmv) in enumerate(zip(p_codecs, p_mvs_leg)):
         if pc == _DB_PLANE_RAW:
             if len(pmv) != plane_count:
                 raise KVCacheCorruptionError(
                     f"NXDB3001 raw plane {pi} size mismatch: {len(pmv)} != {plane_count}"
                 )
-            planes.append(np.frombuffer(pmv, dtype=np.uint8))
+            planes_leg.append(np.frombuffer(pmv, dtype=np.uint8))
         elif pc == _DB_PLANE_ZLIB:
             try:
                 raw_p = zlib.decompress(pmv)
@@ -872,7 +1226,7 @@ def _decode_delta_bp(
                 raise KVCacheCorruptionError(
                     f"NXDB3001 zlib plane {pi} size mismatch: {len(raw_p)} != {plane_count}"
                 )
-            planes.append(np.frombuffer(raw_p, dtype=np.uint8))
+            planes_leg.append(np.frombuffer(raw_p, dtype=np.uint8))
         elif pc == _DB_PLANE_LZMA:
             try:
                 raw_p = lzma.decompress(pmv)
@@ -884,11 +1238,11 @@ def _decode_delta_bp(
                 raise KVCacheCorruptionError(
                     f"NXDB3001 lzma plane {pi} size mismatch: {len(raw_p)} != {plane_count}"
                 )
-            planes.append(np.frombuffer(raw_p, dtype=np.uint8))
+            planes_leg.append(np.frombuffer(raw_p, dtype=np.uint8))
         else:
             raise KVCacheCorruptionError(f"Unknown NXDB3001 plane codec={pc}")
 
-    return _merge_planes_for_pred(planes, int(pred_id), H, T, D, is_u32)
+    return _merge_planes_for_pred(planes_leg, int(pred_id), H, T, D, is_u32)
 
 
 def _quick_is_correlated(k_u: np.ndarray, v_u: np.ndarray) -> bool:
@@ -1359,7 +1713,7 @@ def encode_kv_page(
         stats = compute_kv_page_stats(k_exact_f32, r_quant=np.zeros(H, dtype=np.float32))
         stats["enc_dim"] = D
         stats["logical_bytes"] = logical_bytes
-        crc = zlib.crc32(payload) & 0xFFFFFFFF
+        crc = crc32_ieee_fast(payload)
         return codec_id, payload, crc, stats
 
     if mode == MODE_FP32_EXACT:
@@ -1551,7 +1905,7 @@ def _verify_crc_mv(
     """Return zero-copy byte ``memoryview`` and whether inner CRC checks should run."""
     mv = _as_byte_mv(payload_bytes)
     if expected_crc32 is not None:
-        actual = zlib.crc32(mv) & 0xFFFFFFFF
+        actual = crc32_ieee_fast(mv)
         exp = int(expected_crc32) & 0xFFFFFFFF
         if actual != exp:
             raise KVCacheCorruptionError(
@@ -1909,6 +2263,7 @@ __all__ = [
     "bf16_u16_to_f32",
     "cert_prune_hybrid",
     "compute_kv_page_stats",
+    "crc32_ieee_fast",
     "decode_kv_page",
     "decode_kv_page_bf16_u16",
     "encode_kv_page",

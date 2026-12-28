@@ -50,18 +50,15 @@ def verify_linear_exact(
         raise ValueError(f"Expected target_logits shape[0]=={k_len + 1}, got {target_logits.shape[0]}")
 
     if temperature <= 0.0:
-        emitted: list[int] = []
-        accepted = 0
-        for i in range(k_len):
-            t_star = int(np.argmax(target_logits[i]))
-            if t_star == int(draft_tokens[i]):
-                emitted.append(t_star)
-                accepted += 1
-            else:
-                emitted.append(t_star)
-                return emitted, accepted
-        emitted.append(int(np.argmax(target_logits[k_len])))
-        return emitted, accepted
+        preds = np.argmax(target_logits, axis=-1)
+        if k_len == 0:
+            return [int(preds[0])], 0
+        draft_arr = np.asarray(draft_tokens, dtype=np.int64)
+        mismatches = np.flatnonzero(preds[:k_len] != draft_arr)
+        if mismatches.size == 0:
+            return preds.tolist(), k_len
+        first_bad = int(mismatches[0])
+        return preds[: first_bad + 1].tolist(), first_bad
 
     if rng is None:
         rng = np.random.default_rng()

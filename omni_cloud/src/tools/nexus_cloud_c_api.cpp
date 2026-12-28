@@ -59,13 +59,14 @@
 namespace {
 
 // NexusSpinPool-grade low-latency persistent thread pool:
-//   - kIdleSpinIters = 2048u (~80 us hot spin for back-to-back CPU layers; 0u parks workers immediately on GPU lock)
+//   - kIdleSpinIters = 8192u (hot spin for back-to-back CPU layers; 0u parks workers immediately on GPU lock)
+//   - alignas(64) on sleepers_, done_, gen_ eliminates cross-core cache-line false sharing
 //   - Lock-free sleepers_ check skips mu_/cv_.notify_all() whenever workers are spinning
 //   - Raw function-pointer + void* context dispatch (zero std::function heap alloc)
 //   - Allocates all hw worker slots so CPU-only runs use all hw cores while split passes active = hw - 1
 class OmniCpuPool {
 public:
-    static constexpr uint32_t kIdleSpinIters = 2048u;
+    static constexpr uint32_t kIdleSpinIters = 8192u;
 
     void start(uint32_t nt) {
         stop();
@@ -188,10 +189,10 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::atomic<bool> stopping_{false};
-    std::atomic<uint32_t> sleepers_{0u};
     std::atomic<uint32_t> active_{1u};
-    std::atomic<uint32_t> done_{0u};
-    std::atomic<uint64_t> gen_{0u};
+    alignas(64) std::atomic<uint32_t> sleepers_{0u};
+    alignas(64) std::atomic<uint32_t> done_{0u};
+    alignas(64) std::atomic<uint64_t> gen_{0u};
 };
 
 struct CpuNx12Tensor {
@@ -385,14 +386,36 @@ void run_cpu_nx12_gemm_range(OmniCpuPool& pool,
                              uint32_t max_threads = 0u) {
     if (row_begin >= row_end || M == 0u || cols == 0u) return;
     const uint32_t rows = row_end - row_begin;
-    const bool use_avx512_bf16 = nexus::kernels::cpu_supports_avx512_bf16();
+    const bool is_v3 = nexus::klt3::nexus_x12_is_v3_blob(blob);
+    const bool use_avx512_bf16 = !is_v3 && nexus::kernels::cpu_supports_avx512_bf16();
     const bool use_avx2 = !use_avx512_bf16 && nexus::kernels::cpu_supports_avx2_fma();
     const uint32_t cap_t = (max_threads > 0u) ? std::min<uint32_t>(pool.num_threads(), max_threads) : pool.num_threads();
-    const uint32_t nt = std::min<uint32_t>(cap_t, std::max<uint32_t>(1u, rows / 16u));
-    // Chunk M in tiles of 16 tokens for optimal L1/L2 reuse!
-    constexpr uint32_t kTileM = 16u;
+    const uint32_t tiles8 = (rows + 7u) >> 3u;
+    const uint32_t nt = std::min<uint32_t>(cap_t, std::max<uint32_t>(1u, tiles8));
+
+    // Tile M=32 in ONE pass (eliminates kTileM=16 double DDR read on M=32!).
+    constexpr uint32_t kTileM = 32u;
+    constexpr uint32_t kMB = 8u;
     float ones[kTileM];
     for (uint32_t i = 0; i < kTileM; ++i) ones[i] = 1.0f;
+
+    struct AlignedPack {
+        float* ptr = nullptr;
+        size_t cap = 0u;
+        ~AlignedPack() { if (ptr) _aligned_free(ptr); }
+        float* ensure(size_t need_floats) noexcept {
+            const size_t af = (need_floats + 15u) & ~size_t(15u);
+            if (ptr && cap >= af) return ptr;
+            if (ptr) { _aligned_free(ptr); ptr = nullptr; cap = 0u; }
+            ptr = static_cast<float*>(_aligned_malloc(std::max<size_t>(af, 16u) * sizeof(float), 64u));
+            if (ptr) cap = std::max<size_t>(af, 16u);
+            return ptr;
+        }
+    };
+    thread_local AlignedPack tl_xpack;
+
+    const uint32_t n_blk = cols / 32u;
+    const size_t chunk_stride = static_cast<size_t>(n_blk) * 32u * kMB + 16u;
 
     for (uint32_t m0 = 0u; m0 < M; m0 += kTileM) {
         const uint32_t mb = std::min<uint32_t>(kTileM, M - m0);
@@ -402,11 +425,27 @@ void run_cpu_nx12_gemm_range(OmniCpuPool& pool,
             x_ptrs[i] = x_f32 + static_cast<size_t>(m0 + i) * cols;
             y_ptrs[i] = y_f32 + static_cast<size_t>(m0 + i) * y_stride_cols + y_col_off;
         }
+        // Pre-pack X ONCE on the calling thread for swizzled X12 v3 (zero redundant per-worker packing!).
+        const float* x_pack_ro = nullptr;
+        if (is_v3 && use_avx2 && mb > 1u && (cols % 32u) == 0u) {
+            const size_t n_chunks = (static_cast<size_t>(mb) + kMB - 1u) / kMB;
+            float* dst = tl_xpack.ensure(n_chunks * chunk_stride);
+            if (dst) {
+                nexus::kernels::nexus_x12_pack_x_linear_avx2(x_ptrs, static_cast<int>(mb), cols, dst, chunk_stride);
+                x_pack_ro = dst;
+            }
+        }
         pool.parallel_for(nt, [&](uint32_t tid, uint32_t nthr) {
-            const uint32_t rb = row_begin + (rows * tid) / nthr;
-            const uint32_t re = row_begin + (rows * (tid + 1u)) / nthr;
+            // 8-row aligned sharding across workers.
+            const uint32_t rb = row_begin + std::min<uint32_t>(rows, ((tiles8 * tid) / nthr) << 3u);
+            const uint32_t re = row_begin + std::min<uint32_t>(rows, ((tiles8 * (tid + 1u)) / nthr) << 3u);
             if (rb >= re) return;
-            if (use_avx512_bf16) {
+            if (is_v3 && use_avx2 && (mb == 1u || x_pack_ro != nullptr)) {
+                nexus::kernels::nexus_x12_gemm_v3_prepacked_avx2(
+                    blob, x_pack_ro, x_ptrs, y_ptrs,
+                    static_cast<int>(mb), static_cast<int>(cols),
+                    static_cast<int>(rb), static_cast<int>(re), chunk_stride, true);
+            } else if (use_avx512_bf16) {
 #if defined(NEXUS_ENABLE_AVX512_KERNELS)
                 nexus::kernels::nexus_x12_expert_down_batch_avx512(
                     blob, x_ptrs, ones, y_ptrs,
@@ -466,21 +505,42 @@ void run_cpu_quant_gemm_strided(OmniCpuPool& pool,
                                 uint32_t max_threads = 0u) {
     if (row_count == 0u || M == 0u || K == 0u) return;
     const uint32_t cap_t = (max_threads > 0u) ? std::min<uint32_t>(pool.num_threads(), max_threads) : pool.num_threads();
-    const uint32_t nt = std::min<uint32_t>(cap_t, std::max<uint32_t>(1u, row_count / 8u));
+    const uint32_t tiles8 = (row_count + 7u) >> 3u;
+    const uint32_t nt = std::min<uint32_t>(cap_t, std::max<uint32_t>(1u, tiles8));
     if (nexus::kernels::cpu_supports_avx2_fma()) {
         thread_local nexus::kernels::ActQ8 tl_x_q8;
-        nexus::kernels::nexus_quantize_x_q8_0_avx2(x_f32, M, K, tl_x_q8);
-        const nexus::kernels::ActQ8& x_q8_ref = tl_x_q8;
-        pool.parallel_for(nt, [&](uint32_t tid, uint32_t nthr) {
-            const uint32_t rb = (row_count * tid) / nthr;
-            const uint32_t re = (row_count * (tid + 1u)) / nthr;
+        tl_x_q8.ensure(M, K);
+        // Bind caller TLS address outside parallel_for: MSVC /O2 /Ob3 can re-resolve thread_local in worker lambdas.
+        nexus::kernels::ActQ8* const x_q8_ptr = &tl_x_q8;
+        constexpr uint32_t kMB = nexus::kernels::ActQ8::kMB;
+        const uint32_t n_chunks = (M + kMB - 1u) / kMB;
+        const uint32_t q_nt = (M >= kMB && static_cast<uint64_t>(M) * K >= 16384ull)
+            ? std::min<uint32_t>(cap_t, n_chunks)
+            : 1u;
+        if (q_nt > 1u) {
+            pool.parallel_for(q_nt, [x_f32, M, K, n_chunks, x_q8_ptr](uint32_t tid, uint32_t nthr) {
+                const uint32_t c0 = (n_chunks * tid) / nthr;
+                const uint32_t c1 = (n_chunks * (tid + 1u)) / nthr;
+                if (c0 < c1) {
+                    nexus::kernels::nexus_quantize_x_q8_0_rows_avx2(
+                        x_f32, M, K, c0 * kMB, c1 * kMB, *x_q8_ptr);
+                }
+            });
+        } else {
+            nexus::kernels::nexus_quantize_x_q8_0_rows_avx2(x_f32, M, K, 0u, M, *x_q8_ptr);
+        }
+        const nexus::kernels::ActQ8* const x_q8_ref_ptr = x_q8_ptr;
+        pool.parallel_for(nt, [qtype, w_ptr, x_q8_ref_ptr, y_f32, M, K, row_count, tiles8, y_stride_cols, y_col_off](uint32_t tid, uint32_t nthr) {
+            // 8-row aligned sharding across workers.
+            const uint32_t rb = std::min<uint32_t>(row_count, ((tiles8 * tid) / nthr) << 3u);
+            const uint32_t re = std::min<uint32_t>(row_count, ((tiles8 * (tid + 1u)) / nthr) << 3u);
             if (rb >= re) return;
             if (qtype == 2) {
                 nexus::kernels::nexus_q4_0_q8_0_gemm_rows_strided_avx2(
-                    w_ptr, x_q8_ref, y_f32, M, y_stride_cols, K, rb, re, y_stride_cols, y_col_off);
+                    w_ptr, *x_q8_ref_ptr, y_f32, M, y_stride_cols, K, rb, re, y_stride_cols, y_col_off);
             } else {
                 nexus::kernels::nexus_q8_0_q8_0_gemm_rows_strided_avx2(
-                    w_ptr, x_q8_ref, y_f32, M, y_stride_cols, K, rb, re, y_stride_cols, y_col_off);
+                    w_ptr, *x_q8_ref_ptr, y_f32, M, y_stride_cols, K, rb, re, y_stride_cols, y_col_off);
             }
         });
         return;
@@ -490,8 +550,8 @@ void run_cpu_quant_gemm_strided(OmniCpuPool& pool,
     const uint32_t blk_bytes = (qtype == 2) ? 18u : 34u;
     const size_t row_stride = static_cast<size_t>(nb) * blk_bytes;
     pool.parallel_for(nt, [&](uint32_t tid, uint32_t nthr) {
-        const uint32_t rb = (row_count * tid) / nthr;
-        const uint32_t re = (row_count * (tid + 1u)) / nthr;
+        const uint32_t rb = std::min<uint32_t>(row_count, ((tiles8 * tid) / nthr) << 3u);
+        const uint32_t re = std::min<uint32_t>(row_count, ((tiles8 * (tid + 1u)) / nthr) << 3u);
         for (uint32_t r = rb; r < re; ++r) {
             const uint8_t* rp = w_ptr + static_cast<size_t>(r) * row_stride;
             for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
@@ -612,6 +672,7 @@ struct NexusCloudHandle {
 
     // Concurrent All-Component OMNI-SPLIT routing & roofline auto-calibration
     bool auto_split_enabled = false;
+    bool roofline_calibrated = false;
     uint32_t split_nt = 1u;
     RooflineEntry rl_gpu[3][2]{}; // [0=BF16-X12, 1=Q4_0, 2=Q8_0][0=M=1, 1=M=8]
     RooflineEntry rl_cpu[3][2]{};
@@ -878,41 +939,13 @@ bool parse_query_str(const std::string& ep, const char* key, std::string& out_va
     return false;
 }
 
-uint32_t choose_auto_gpu_rows(const NexusCloudHandle* h,
+uint32_t choose_auto_gpu_rows(NexusCloudHandle* h,
                               int fmt,
                               uint32_t M,
                               uint32_t rows,
                               uint32_t cols,
                               bool fits_vram,
-                              uint32_t align_mask) {
-    if (!h || !h->gpu || !h->gpu->is_ready() || !h->cpu_enabled) return fits_vram ? rows : 0u;
-    if (M >= 16u && fits_vram) return rows;
-    const int mi = (M <= 1u) ? 0 : 1;
-    const auto& rg = h->rl_gpu[fmt][mi];
-    const auto& rc = h->rl_cpu[fmt][mi];
-    if (!rg.valid || !rc.valid || rg.B_bpms <= 0.0 || rc.B_bpms <= 0.0) {
-        if (fits_vram) return rows;
-        return ((rows * h->default_gpu_split_pct) / 100u) & ~align_mask;
-    }
-    double bpe = 1.5;
-    if (fmt == 1) bpe = 18.0 / 32.0;
-    else if (fmt == 2) bpe = 34.0 / 32.0;
-    const double S = static_cast<double>(rows) * static_cast<double>(cols) * bpe;
-    const double t_g = S / rg.B_bpms;
-    const double t_c = S / rc.B_bpms;
-    double f = ((rc.L_ms - rg.L_ms) + t_c) / std::max(1e-9, t_g + t_c);
-    f = std::max(0.0, std::min(1.0, f));
-    const double t_gpu_only = rg.L_ms + t_g;
-    const double t_cpu_only = rc.L_ms + t_c;
-    const double t_split = std::max(rg.L_ms + f * t_g, rc.L_ms + (1.0 - f) * t_c) + 0.015;
-    if (fits_vram && (t_gpu_only <= t_split || f >= 0.96)) return rows;
-    if (t_cpu_only <= t_split || f <= 0.04) return 0u;
-    uint32_t g_rows = static_cast<uint32_t>(static_cast<double>(rows) * f) & ~align_mask;
-    const uint32_t step = align_mask + 1u;
-    if (g_rows < step) g_rows = step;
-    if (g_rows >= rows) g_rows = (rows > step) ? ((rows - step) & ~align_mask) : rows;
-    return g_rows;
-}
+                              uint32_t align_mask);
 
 void calibrate_omni_roofline(NexusCloudHandle* h) {
     if (!h || !h->gpu || !h->gpu->is_ready() || !h->cpu_enabled) return;
@@ -1028,6 +1061,46 @@ void calibrate_omni_roofline(NexusCloudHandle* h) {
         h->rl_gpu[1][1].B_bpms / 1e6, h->rl_cpu[1][1].B_bpms / 1e6,
         h->rl_gpu[2][0].B_bpms / 1e6, h->rl_cpu[2][0].B_bpms / 1e6,
         h->rl_gpu[2][1].B_bpms / 1e6, h->rl_cpu[2][1].B_bpms / 1e6);
+}
+
+uint32_t choose_auto_gpu_rows(NexusCloudHandle* h,
+                              int fmt,
+                              uint32_t M,
+                              uint32_t rows,
+                              uint32_t cols,
+                              bool fits_vram,
+                              uint32_t align_mask) {
+    if (!h || !h->gpu || !h->gpu->is_ready() || !h->cpu_enabled) return fits_vram ? rows : 0u;
+    if (M >= 16u && fits_vram) return rows;
+    if (!h->roofline_calibrated) {
+        calibrate_omni_roofline(h);
+        h->roofline_calibrated = true;
+    }
+    const int mi = (M <= 1u) ? 0 : 1;
+    const auto& rg = h->rl_gpu[fmt][mi];
+    const auto& rc = h->rl_cpu[fmt][mi];
+    if (!rg.valid || !rc.valid || rg.B_bpms <= 0.0 || rc.B_bpms <= 0.0) {
+        if (fits_vram) return rows;
+        return ((rows * h->default_gpu_split_pct) / 100u) & ~align_mask;
+    }
+    double bpe = 1.5;
+    if (fmt == 1) bpe = 18.0 / 32.0;
+    else if (fmt == 2) bpe = 34.0 / 32.0;
+    const double S = static_cast<double>(rows) * static_cast<double>(cols) * bpe;
+    const double t_g = S / rg.B_bpms;
+    const double t_c = S / rc.B_bpms;
+    double f = ((rc.L_ms - rg.L_ms) + t_c) / std::max(1e-9, t_g + t_c);
+    f = std::max(0.0, std::min(1.0, f));
+    const double t_gpu_only = rg.L_ms + t_g;
+    const double t_cpu_only = rc.L_ms + t_c;
+    const double t_split = std::max(rg.L_ms + f * t_g, rc.L_ms + (1.0 - f) * t_c) + 0.015;
+    if (fits_vram && (t_gpu_only <= t_split || f >= 0.96)) return rows;
+    if (t_cpu_only <= t_split || f <= 0.04) return 0u;
+    uint32_t g_rows = static_cast<uint32_t>(static_cast<double>(rows) * f) & ~align_mask;
+    const uint32_t step = align_mask + 1u;
+    if (g_rows < step) g_rows = step;
+    if (g_rows >= rows) g_rows = (rows > step) ? ((rows - step) & ~align_mask) : rows;
+    return g_rows;
 }
 
 uint64_t parse_query_u64(const std::string& ep, const char* key, uint64_t def_val) {
@@ -1176,9 +1249,7 @@ NEXUS_CLOUD_API void* nexus_cloud_create(const char* endpoints_csv, uint32_t tim
             ? std::max<uint32_t>(1u, std::min<uint32_t>(h->cpu_pool.num_threads(), hw - 1u))
             : h->cpu_pool.num_threads();
     }
-    if (h->auto_split_enabled && h->gpu && h->gpu->is_ready() && h->cpu_enabled) {
-        calibrate_omni_roofline(h);
-    }
+    // Lazy roofline calibration: skip eager calibrate_omni_roofline delay when auto_pareto is active!
     if (h->disk_enabled) {
         h->start_prefetcher();
     }
@@ -1311,8 +1382,15 @@ NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_omni_bf16(void* handle,
                     st.cpu_part.rows = rows;
                     st.cpu_part.cols = cols;
                     st.cpu_part.blob = std::move(full_blob);
-                    (void)nexus::cloud::NexusOpenClGpu::decompose_nx12_blob(
-                        st.cpu_part.blob.data(), st.cpu_part.blob.size(), st.cpu_part.predec);
+                    // Skip eager decompose_nx12_blob when gpu_has_full == true!
+                    // Convert CPU-tier-only copy to swizzled X12 v3 (NX13) on AVX2 hosts (GPU/wire stay linear NX12!).
+                    if (!nexus::kernels::cpu_supports_avx512_bf16() && nexus::kernels::cpu_supports_avx2_fma()) {
+                        std::vector<uint8_t> v3_blob;
+                        if (nexus::klt3::nexus_x12_v3_encode_from_nx12(
+                                st.cpu_part.blob.data(), st.cpu_part.blob.size(), v3_blob)) {
+                            st.cpu_part.blob = std::move(v3_blob);
+                        }
+                    }
                     h->cpu_ram_used += st.cpu_part.blob.size();
                     h->total_raw_bf16_bytes += static_cast<uint64_t>(rows) * cols * 2ull;
                     h->total_x12_bytes += static_cast<uint64_t>(rows) * cols * 3ull / 2ull;
@@ -1375,8 +1453,19 @@ NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_omni_bf16(void* handle,
                     st.cpu_part.rows = r_cpu;
                     st.cpu_part.cols = cols;
                     st.cpu_rows = r_cpu;
-                    (void)nexus::cloud::NexusOpenClGpu::decompose_nx12_blob(
-                        st.cpu_part.blob.data(), st.cpu_part.blob.size(), st.cpu_part.predec);
+                    if (gpu_full_ok) {
+                        // Skip eager decompose_nx12_blob when gpu_has_full == true; use swizzled X12 v3 on AVX2 CPU tier.
+                        if (!nexus::kernels::cpu_supports_avx512_bf16() && nexus::kernels::cpu_supports_avx2_fma()) {
+                            std::vector<uint8_t> v3_blob;
+                            if (nexus::klt3::nexus_x12_v3_encode_from_nx12(
+                                    st.cpu_part.blob.data(), st.cpu_part.blob.size(), v3_blob)) {
+                                st.cpu_part.blob = std::move(v3_blob);
+                            }
+                        }
+                    } else {
+                        (void)nexus::cloud::NexusOpenClGpu::decompose_nx12_blob(
+                            st.cpu_part.blob.data(), st.cpu_part.blob.size(), st.cpu_part.predec);
+                    }
                 } else {
                     ok = false;
                 }
@@ -1627,8 +1716,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_bf16(void* handle,
                 if (rt.mode == 1u) h->cpu_pool.set_spin_limit(0u);
                 return rc;
             }
-            if (rt.locked_calls < 8u && rt.reprobes < 2u) {
-                if (rt.mode == 0u && rt.locked_calls == 4u && rt.reprobes == 0u &&
+            if (rt.locked_calls < 64u && rt.reprobes < 2u) {
+                if (rt.mode == 0u && rt.locked_calls == 32u && rt.reprobes == 0u &&
                     static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) >= 4194304ull) {
                     const double t0 = qpc_now_ms();
                     const int32_t rc = run_gpu_full();
@@ -2282,8 +2371,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                 if (rt.mode == 1u) h->cpu_pool.set_spin_limit(0u);
                 return rc;
             }
-            if (rt.locked_calls < 8u && rt.reprobes < 2u) {
-                if (rt.mode == 0u && rt.locked_calls == 4u && rt.reprobes == 0u &&
+            if (rt.locked_calls < 64u && rt.reprobes < 2u) {
+                if (rt.mode == 0u && rt.locked_calls == 32u && rt.reprobes == 0u &&
                     static_cast<uint64_t>(N) * static_cast<uint64_t>(K) >= 4194304ull) {
                     const double t0 = qpc_now_ms();
                     const int32_t rc = run_gpu_full();

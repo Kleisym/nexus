@@ -611,7 +611,7 @@ class NexusKvTurbo:
             k_cat = np.concatenate(k_parts, axis=1) if k_parts else np.zeros((self.num_kv_heads, 0, D), dtype=np.float32)
             v_cat = np.concatenate(v_parts, axis=1) if v_parts else np.zeros((self.num_kv_heads, 0, D), dtype=np.float32)
             for h in range(H):
-                kv_h = min(h, self.num_kv_heads - 1)
+                kv_h = (h * self.num_kv_heads) // max(1, H) if self.num_kv_heads > 0 else 0
                 for qi in range(Q):
                     end_pos = max(0, min(int(qpos[qi]) + 1, int(k_cat.shape[1])))
                     if end_pos == 0:
@@ -717,7 +717,7 @@ class NexusKvTurbo:
         decoded_pages: dict[int, tuple[np.ndarray, np.ndarray]] = {}
 
         for h in range(H):
-            kv_h = min(h, self.num_kv_heads - 1)
+            kv_h = (h * self.num_kv_heads) // max(1, H) if self.num_kv_heads > 0 else 0
             km_h = np.ascontiguousarray(km_all[:, kv_h, :], dtype=np.float32)
             rp_h = np.ascontiguousarray(rp_all[:, kv_h], dtype=np.float32)
             kmin_h = np.ascontiguousarray(kmin_all[:, kv_h, :], dtype=np.float32)

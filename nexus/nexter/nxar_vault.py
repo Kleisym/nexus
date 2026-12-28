@@ -227,9 +227,9 @@ class NxarVault:
         self._bypass_count: int = 0
         self._evictions: int = 0
         self._crc_errors: int = 0
-        self._pool: concurrent.futures.ThreadPoolExecutor | None = concurrent.futures.ThreadPoolExecutor(
-            max_workers=max(1, int(prefetch_workers)), thread_name_prefix="nxar-prefetch"
-        )
+        self._prefetch_workers = max(1, int(prefetch_workers))
+        self._pool: concurrent.futures.ThreadPoolExecutor | None = None
+        self._dirty: bool = False
 
         self._load_index()
 
@@ -291,6 +291,7 @@ class NxarVault:
         tmp_meta.write_text(json.dumps(meta_list, separators=(",", ":")), encoding="utf-8")
         os.replace(tmp_idx, self.index_path)
         os.replace(tmp_meta, self.meta_path)
+        self._dirty = False
 
     # ------------------------------------------------------------------
     # Windows-safe mmap management
@@ -460,6 +461,7 @@ class NxarVault:
             )
             self._entries[key] = entry
             self._entries.move_to_end(key)
+            self._dirty = True
             self._evict_for_quota_locked(protect_key=key)
             self._save_index_locked()
             return desc
@@ -551,6 +553,7 @@ class NxarVault:
             )
             self._entries[key] = entry
             self._entries.move_to_end(key)
+            self._dirty = True
             self._evict_for_quota_locked(protect_key=key)
             self._save_index_locked()
             return desc
@@ -672,6 +675,7 @@ class NxarVault:
         with self._lock:
             removed = self._remove_entry_locked(key)
             if removed:
+                self._dirty = True
                 self._save_index_locked()
             return removed
 
@@ -679,12 +683,18 @@ class NxarVault:
         """Warm OS page cache / verify CRC asynchronously for ``keys``."""
         futs: list[concurrent.futures.Future[bool]] = []
         with self._lock:
-            pool = self._pool
-            if pool is None or self._closed:
+            if self._closed:
                 return futs
-            for k in keys:
-                if k in self._entries:
-                    futs.append(pool.submit(self._prefetch_one, str(k)))
+            present = [str(k) for k in keys if k in self._entries]
+            if not present:
+                return futs
+            if self._pool is None:
+                self._pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=self._prefetch_workers, thread_name_prefix="nxar-prefetch"
+                )
+            pool = self._pool
+            for k in present:
+                futs.append(pool.submit(self._prefetch_one, k))
         return futs
 
     def _prefetch_one(self, key: str) -> bool:
@@ -723,6 +733,7 @@ class NxarVault:
                     except OSError:
                         pass
             if removed_bad:
+                self._dirty = True
                 self._save_index_locked()
 
         return {
@@ -773,10 +784,11 @@ class NxarVault:
             self._pool = None
             for k in list(self._mmaps.keys()):
                 self._close_mmap_locked(k)
-            try:
-                self._save_index_locked()
-            except Exception:
-                pass
+            if self._dirty:
+                try:
+                    self._save_index_locked()
+                except Exception:
+                    pass
         if pool is not None:
             pool.shutdown(wait=True)
 

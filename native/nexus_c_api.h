@@ -681,7 +681,7 @@ NEXUS_API int32_t nexus_guard_check_logits_f32(
 );
 
 /* Native O(1)-RAM Fused Disk-KV Slab Streaming FlashAttention-2 (zero cached pages).
- * Supports mode_id == 1 (bf16_exact) with codec_id in {0=RAW, 5=NXAR_RANS_LOHI, 11=ZEXP_COMPACT}.
+ * Supports mode_id == 1 (bf16_exact) with codec_id in {0=RAW, 4=DELTA_BP, 5=NXAR_RANS_LOHI, 11=ZEXP_COMPACT}.
  * Returns 0 on success, -2 on CRC32/header integrity failure (with 1-based *out_crc_fail_page_or_null),
  * -4 on unsupported mode_id/codec_id (caller falls back to Python), -1 on invalid args / I/O error.
  */
@@ -694,7 +694,7 @@ typedef struct NexusDiskPageDesc {
     uint32_t start_tok;      /* logical starting token index for causal mask */
     uint32_t payload_crc32;  /* expected IEEE CRC32 of payload */
     uint8_t  mode_id;        /* 1=bf16_exact, 2=fp32_exact, 3=fwht_q4, 4=k8v4, 5=int8, 6=fp16 */
-    uint8_t  codec_id;       /* 0=RAW, 5=NXAR_RANS_LOHI, 11=ZEXP_COMPACT */
+    uint8_t  codec_id;       /* 0=RAW, 4=DELTA_BP, 5=NXAR_RANS_LOHI, 11=ZEXP_COMPACT */
     uint16_t flags;          /* bit0: verify 40B KV29 header CRC32 */
 } NexusDiskPageDesc;
 
@@ -721,6 +721,18 @@ NEXUS_API int32_t nexus_disk_kv_attend_f32(
     uint64_t* out_crc_checks_or_null,
     uint64_t* out_crc_fail_page_or_null
 );
+
+/* ============================================================================
+ * v32.0 AETHER C-ABI Extensions
+ * ============================================================================ */
+
+NEXUS_API uint32_t nexus_crc32_ieee_update_fast(uint32_t seed_crc, const uint8_t* data, size_t len);
+NEXUS_API int32_t nexus_gemm_f32(const float* w_f32, uint32_t rows, uint32_t cols, const float* x_f32, uint32_t M, float* y_f32);
+NEXUS_API int32_t nexus_rmsnorm_f32(const float* x, const float* weight, uint32_t M, uint32_t dim, float eps, float* out);
+NEXUS_API int32_t nexus_rope_inplace_f32(float* x, uint32_t n_heads, uint32_t seq_len, uint32_t head_dim, uint32_t pos_offset, float theta_base);
+NEXUS_API int32_t nexus_swiglu_act_f32(const float* gate, const float* up, size_t n, float* out);
+NEXUS_API int32_t nexus_delta_bp_encode_bf16(const uint16_t* src_bf16, uint32_t n_heads, uint32_t seq_len, uint32_t head_dim, uint8_t* dst, size_t dst_cap, size_t* out_bytes);
+NEXUS_API int32_t nexus_delta_bp_decode_bf16(const uint8_t* src, size_t src_bytes, uint16_t* dst_bf16, size_t dst_elems, uint32_t* out_n_heads, uint32_t* out_seq_len, uint32_t* out_head_dim);
 
 #ifdef __cplusplus
 }

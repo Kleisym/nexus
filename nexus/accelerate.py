@@ -1,4 +1,4 @@
-"""Flagship one-line universal acceleration API for NEXUS v29.0 APEX.
+"""Flagship one-line universal acceleration API for NEXUS v32.0 AETHER.
 
 Performs pure structural modality auto-detection (no model names!) across:
   - ONNX Runtime sessions / `.onnx` paths -> `NexusOnnxAccelerator`
@@ -16,7 +16,7 @@ import hashlib
 import inspect
 import os
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
@@ -263,18 +263,57 @@ def _detect_model_source_dtype(model: Any, file_info: Optional[dict[str, Any]]) 
     return ""
 
 
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_int(name: str, *, allow_zero: bool = False) -> Optional[int]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    if allow_zero:
+        return val if val >= 0 else None
+    return val if val > 0 else None
+
+
+def _infer_num_layers(model: Any, fallback: int = 1) -> int:
+    if model is None:
+        return max(1, int(fallback))
+    for attr in ("layers", "blocks", "transformer_blocks", "h"):
+        seq = getattr(model, attr, None)
+        if seq is not None and hasattr(seq, "__len__"):
+            try:
+                n = len(seq)
+                if n > 0:
+                    return int(n)
+            except Exception:
+                pass
+    cfg = getattr(model, "config", None)
+    if cfg is not None:
+        for attr in ("num_hidden_layers", "n_layer", "num_layers"):
+            val = getattr(cfg, attr, None)
+            if isinstance(val, int) and val > 0:
+                return val
+    return max(1, int(fallback))
+
+
 def _resolve_disk_context(
     disk_context: Any,
     *,
-    ram_pages: int,
-    num_kv_heads: int,
-    head_dim: int,
-    page_size: int,
+    num_layers: int = 1,
+    ram_pages: int = 0,
+    num_kv_heads: int = 1,
+    head_dim: int = 64,
+    page_size: int = 64,
 ) -> Any:
-    """Lazily initialize `MultiLayerDiskContext` when caller provides a path or config."""
-    if disk_context is None:
+    """Lazily initialize `MultiLayerDiskContext` when caller provides a path, bool, or config."""
+    if disk_context is None or disk_context is False:
         return None
-    if hasattr(disk_context, "get_layer") or hasattr(disk_context, "stats"):
+    if hasattr(disk_context, "get_layer") or hasattr(disk_context, "layers") or hasattr(disk_context, "stats"):
         return disk_context
     import importlib
 
@@ -285,22 +324,18 @@ def _resolve_disk_context(
     if isinstance(disk_context, cfg_cls):
         cfg = disk_context
     else:
-        sig = inspect.signature(cfg_cls)
-        params = set(sig.parameters.keys())
-        cfg_kwargs: dict[str, Any] = {}
-        for k, v in (
-            ("root_dir", str(disk_context)),
-            ("store_dir", str(disk_context)),
-            ("path", str(disk_context)),
-            ("ram_pages", int(ram_pages)),
-            ("num_kv_heads", int(num_kv_heads)),
-            ("head_dim", int(head_dim)),
-            ("page_size", int(page_size)),
-        ):
-            if k in params:
-                cfg_kwargs[k] = v
-        cfg = cfg_cls(**cfg_kwargs)
-    return ml_cls(cfg)
+        vault_dir = None if isinstance(disk_context, bool) else os.fspath(disk_context)
+        cfg = cfg_cls(
+            vault_dir=vault_dir,
+            ram_pages=int(ram_pages),
+            page_size=int(page_size),
+        )
+    return ml_cls(
+        num_layers=max(1, int(num_layers)),
+        num_kv_heads=max(1, int(num_kv_heads)),
+        head_dim=max(1, int(head_dim)),
+        config=cfg,
+    )
 
 
 def _lazy_quality_budget(quality: str) -> Any:
@@ -337,13 +372,52 @@ class AcceleratedModel:
     sparse_engine: Optional[MobileSparseEngine] = None
     accelerator: Any = None
     engine: Optional[NexusEngine] = None
-    runtime: Any = None
+    runtime: InitVar[Any] = None
     quality_budget: Any = None
     certificate: Optional[FidelityCertificate] = None
     disk_context: Any = None
     adapter_stats: dict[str, Any] = field(default_factory=dict)
     active_features: list[str] = field(default_factory=list)
     file_info: Optional[dict[str, Any]] = None
+    _runtime: Any = field(default=None, init=False, repr=False)
+    _runtime_factory: Any = field(default=None, init=False, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
+
+    def __post_init__(self, runtime: Any) -> None:
+        # @property def runtime shadows cls.runtime before @dataclass resolves InitVar default.
+        self._runtime = None if isinstance(runtime, property) else runtime
+
+    @property
+    def runtime(self) -> Any:
+        """Lazily construct `NexusRuntime` only when first accessed."""
+        if self._runtime is None and self._runtime_factory is not None:
+            factory = self._runtime_factory
+            self._runtime_factory = None
+            self._runtime = factory()
+        return self._runtime
+
+    @runtime.setter
+    def runtime(self, value: Any) -> None:
+        self._runtime = value
+        self._runtime_factory = None
+
+    def close(self) -> None:
+        """Release owned engine, disk-context, sparse prefetcher, and runtime handles."""
+        if self._closed:
+            return
+        self._closed = True
+        for obj in (self.engine, self.disk_context, self.sparse_engine, self._runtime):
+            if obj is not None and hasattr(obj, "close") and callable(obj.close):
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+
+    def __enter__(self) -> AcceleratedModel:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     def generate(self, prompt_or_ids: Any, **kwargs: Any) -> GenerationResult:
         if self.engine is not None:
@@ -373,7 +447,8 @@ class AcceleratedModel:
             "kv_mode": self.kv_mode,
             "sparse_tau": float(self.sparse_tau),
             "quality_budget_enabled": self.quality_budget is not None,
-            "runtime_attached": self.runtime is not None,
+            "runtime_attached": self._runtime is not None,
+            "runtime_lazy_ready": self._runtime_factory is not None or self._runtime is not None,
             "device_profile": self.device_profile.to_dict(),
             "native_available": bool(native_available),
             "cloud_available": bool(cloud_available),
@@ -425,14 +500,14 @@ def accelerate(
     model: Any,
     mode: str = "auto",
     precision: str = "auto",
-    tiers: str = "auto",
+    tiers: Optional[str] = "auto",
     sparse_tau: float = 0.0,
     kv_mode: str = "fwht_q4",
     device_profile: str | DeviceProfile = "auto",
     quality_budget: Any = None,
     quality: str = "auto",
     disk_context: Any = None,
-    ram_pages: int = 0,
+    ram_pages: Optional[int] = None,
     **kwargs: Any,
 ) -> AcceleratedModel:
     """Wrap any PyTorch model, ONNX session, or checkpoint path in one line."""
@@ -440,6 +515,24 @@ def accelerate(
     valid_q = ("auto", "lossless", "certified", "balanced", "fast")
     if q_mode not in valid_q:
         raise ValueError(f"Unsupported quality {quality!r}; choose from {valid_q}")
+
+    # Auto-honor resource_limiter env vars when args are omitted/"auto".
+    env_tiers = os.environ.get("NEXUS_CLOUD_ENDPOINTS", "").strip()
+    if tiers is None or (str(tiers).strip().lower() == "auto" and env_tiers):
+        eff_tiers = env_tiers if env_tiers else "auto"
+    else:
+        eff_tiers = str(tiers)
+
+    if ram_pages is None:
+        env_rp = _env_int("NEXUS_DISK_CONTEXT_RAM_PAGES", allow_zero=True)
+        eff_ram_pages = env_rp if env_rp is not None else 0
+    else:
+        eff_ram_pages = int(ram_pages)
+
+    eff_disk_arg = disk_context
+    if eff_disk_arg is None and _env_flag("NEXUS_DISK_CONTEXT"):
+        env_dc_dir = os.environ.get("NEXUS_DISK_CONTEXT_DIR", "").strip()
+        eff_disk_arg = env_dc_dir if env_dc_dir else True
 
     profile = DeviceProfile.resolve(device_profile)
     modality = _detect_modality(model, mode)
@@ -457,6 +550,8 @@ def accelerate(
     kv_heads = int(kwargs.pop("num_kv_heads", 1))
     head_dim = int(kwargs.pop("head_dim", 64))
     page_size = int(kwargs.pop("page_size", 64))
+    num_layers_arg = kwargs.pop("num_layers", None)
+    eff_num_layers = int(num_layers_arg) if num_layers_arg is not None else _infer_num_layers(model, fallback=1)
     vault_dir = kwargs.pop("vault_dir", None)
     quota_bytes = kwargs.pop("quota_bytes", None)
     kv_eps_mass = float(kwargs.pop("eps_mass", 0.0 if q_mode == "lossless" else 1e-3))
@@ -504,10 +599,18 @@ def accelerate(
         if modality in ("diffusion", "vision"):
             kwargs["method"] = "none"
 
-    runtime = _try_lazy_runtime(tiers, eff_quality_budget, vault_dir=vault_dir, quota_bytes=quota_bytes)
+    def _runtime_factory(
+        _tiers: str = eff_tiers,
+        _qb: Any = eff_quality_budget,
+        _vd: Any = vault_dir,
+        _qbytes: Optional[int] = quota_bytes,
+    ) -> Any:
+        return _try_lazy_runtime(_tiers, _qb, vault_dir=_vd, quota_bytes=_qbytes)
+
     resolved_disk_ctx = _resolve_disk_context(
-        disk_context,
-        ram_pages=int(ram_pages),
+        eff_disk_arg,
+        num_layers=eff_num_layers,
+        ram_pages=eff_ram_pages,
         num_kv_heads=kv_heads,
         head_dim=head_dim,
         page_size=page_size,
@@ -538,7 +641,7 @@ def accelerate(
                 kv_eps_mass=kv_eps_mass,
                 quality=q_mode,
                 disk_context=resolved_disk_ctx,
-                ram_pages=int(ram_pages),
+                ram_pages=eff_ram_pages,
             )
             model = engine
             eff_precision = engine.precision
@@ -609,8 +712,8 @@ def accelerate(
 
     if eff_quality_budget is not None:
         features.append("entropy_quality_budget")
-    if runtime is not None:
-        features.append("nexter_runtime")
+    if str(eff_tiers or "").strip().lower() not in ("", "none", "local"):
+        features.append("nexter_runtime_lazy")
     if resolved_disk_ctx is not None:
         features.append("disk_context")
     features.append(f"cert_{certificate.mode.lower()}")
@@ -619,11 +722,11 @@ def accelerate(
     if cloud_available:
         features.append("cloud_abi_ready")
 
-    return AcceleratedModel(
+    handle = AcceleratedModel(
         model=model,
         modality=modality,
         precision=eff_precision,
-        tiers=tiers,
+        tiers=eff_tiers,
         kv_mode=eff_kv_mode,
         sparse_tau=eff_sparse_tau,
         device_profile=profile,
@@ -632,7 +735,6 @@ def accelerate(
         sparse_engine=sparse_engine,
         accelerator=accelerator,
         engine=engine,
-        runtime=runtime,
         quality_budget=eff_quality_budget,
         certificate=certificate,
         disk_context=resolved_disk_ctx,
@@ -640,3 +742,6 @@ def accelerate(
         active_features=features,
         file_info=file_info,
     )
+    if str(eff_tiers or "").strip().lower() not in ("", "none", "local"):
+        handle._runtime_factory = _runtime_factory
+    return handle

@@ -30,13 +30,16 @@ import importlib
 import json
 import os
 import secrets
+import struct
 import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
+
+from .._version import __version__
 
 from ..native_ffi import (
     NEXUS_MODE_X12,
@@ -88,8 +91,7 @@ from .protocol import (
     header_auth_aad,
     hkdf_sha256,
     load_security_types,
-    make_frame,
-    pack_nxar_get_response,
+    make_frame_parts,
     read_frame,
     shard_key_to_u64,
     tune_tcp_socket,
@@ -403,6 +405,9 @@ class NexusWorkerServer:
         self._stop_event: asyncio.Event | None = None
         self._client_writers: set[asyncio.StreamWriter] = set()
         self._client_tasks: set[asyncio.Task[Any]] = set()
+        self._ping_cache_key: tuple[Any, ...] | None = None
+        self._ping_cache_bytes: bytes = b""
+        self._ping_cache_ts: float = 0.0
 
         # Advertise self in replicated CRDT
         _crdt_upsert_peer_safe(self.crdt, node_id, {"node_id": node_id, "alive": True, "threads": self.threads})
@@ -485,6 +490,28 @@ class NexusWorkerServer:
             return True, [str(s) for s in data.get("scopes", [])]
         except Exception:
             return False, []
+
+    def _get_ping_bytes(self) -> bytes:
+        """Return cached OP_PING capabilities JSON bytes, invalidated on state changes or TTL."""
+        now = time.monotonic()
+        crdt_dig = getattr(self.crdt, "_cached_digest", None)
+        if crdt_dig is None:
+            crdt_dig = _crdt_digest_safe(self.crdt)
+        key = (
+            self.ops_completed,
+            len(self.vault._index),
+            len(self.vault._hot),
+            len(self.vault._nxar_blobs),
+            self.require_auth,
+            crdt_dig,
+        )
+        if self._ping_cache_key == key and self._ping_cache_bytes and (now - self._ping_cache_ts) < 2.0:
+            return self._ping_cache_bytes
+        raw = json.dumps(self._build_capabilities_payload()).encode("utf-8")
+        self._ping_cache_key = key
+        self._ping_cache_bytes = raw
+        self._ping_cache_ts = now
+        return raw
 
     def _build_capabilities_payload(self, vt: dict[str, Any] | None = None) -> dict[str, Any]:
         vault_tel = vt if vt is not None else self.vault.telemetry()
@@ -660,9 +687,9 @@ class NexusWorkerServer:
         }
         return STATUS_OK, json.dumps(rsp).encode("utf-8"), sess
 
-    def _handle_cap_renew(self, sess: dict[str, Any], payload: bytes) -> tuple[int, bytes]:
+    def _handle_cap_renew(self, sess: dict[str, Any], payload: bytes | memoryview) -> tuple[int, bytes]:
         try:
-            req = json.loads(payload.decode("utf-8"))
+            req = json.loads(bytes(payload).decode("utf-8"))
         except Exception:
             return STATUS_BAD_PAYLOAD, b'{"error":"invalid_renew_json"}'
         nonce = str(req.get("nonce", ""))
@@ -748,8 +775,8 @@ class NexusWorkerServer:
             return STATUS_OK, y_acc.tobytes(), FLAG_FP32_Y | FLAG_REDUCE_LOCAL
         return STATUS_OK, f32_to_bf16_u16(y_acc).tobytes(), FLAG_REDUCE_LOCAL
 
-    def _handle_crdt_gossip(self, payload: bytes) -> tuple[int, bytes]:
-        req = json.loads(payload.decode("utf-8")) if payload else {}
+    def _handle_crdt_gossip(self, payload: bytes | memoryview) -> tuple[int, bytes]:
+        req = json.loads(bytes(payload).decode("utf-8")) if payload else {}
         remote_digest = str(req.get("digest", ""))
         remote_entries = req.get("entries")
         with self._crdt_lock:
@@ -769,8 +796,8 @@ class NexusWorkerServer:
     def _handle_peer_telemetry(self) -> tuple[int, bytes]:
         return STATUS_OK, json.dumps(self._build_telemetry_dict()).encode("utf-8")
 
-    def _handle_nexter_job(self, payload: bytes) -> tuple[int, bytes]:
-        req = json.loads(payload.decode("utf-8"))
+    def _handle_nexter_job(self, payload: bytes | memoryview) -> tuple[int, bytes]:
+        req = json.loads(bytes(payload).decode("utf-8"))
         job = str(req.get("job", ""))
         args = req.get("args", {})
         if job == "lsd_radix_sort":
@@ -798,17 +825,20 @@ class NexusWorkerServer:
         hdr: Nxc2Header,
         status: int,
         rsp_flags: int,
-        rsp_payload: bytes,
+        rsp_payload: bytes | memoryview,
         comp_ms: float,
         session_key: bytes | None = None,
+        *,
+        rsp_parts: Sequence[bytes | memoryview] | None = None,
     ) -> None:
         if status != STATUS_OK:
             rsp_flags |= FLAG_ERR
-        rsp_hdr, rsp_body = make_frame(
+        parts, body_len = make_frame_parts(
             magic=NXC2_MAGIC_RSP,
             op=hdr.op,
             req_id=hdr.req_id,
             payload=rsp_payload,
+            payload_parts=rsp_parts,
             flags=rsp_flags,
             layer_id=hdr.layer_id,
             expert_id=hdr.expert_id,
@@ -822,11 +852,11 @@ class NexusWorkerServer:
             session_key=session_key if hdr.op not in (OP_AUTH_HANDSHAKE,) else None,
         )
         async with write_lock:
-            writer.write(rsp_hdr + bytes(rsp_body) if rsp_body else rsp_hdr)
+            writer.writelines(parts)
             transport = writer.transport
             if transport is None or transport.get_write_buffer_size() > 0:
                 await writer.drain()
-        self.wire_tx_bytes += 64 + len(rsp_body)
+        self.wire_tx_bytes += 64 + body_len
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         sock = writer.get_extra_info("socket")
@@ -892,7 +922,8 @@ class NexusWorkerServer:
                 t0 = time.perf_counter()
                 status = STATUS_OK
                 rsp_flags = 0
-                rsp_payload = b""
+                rsp_payload: bytes | memoryview = b""
+                rsp_parts: Sequence[bytes | memoryview] | None = None
                 should_shutdown = False
 
                 self.inflight_ops += 1
@@ -913,6 +944,7 @@ class NexusWorkerServer:
                                 peer_public_key=sess["peer_public_key"],
                                 aad=header_auth_aad(hdr),
                                 require_signed=True,
+                                zero_copy=True,
                             )
                             if not ok:
                                 status = STATUS_AUTH_FAILED
@@ -931,7 +963,7 @@ class NexusWorkerServer:
                         if hdr.op == OP_CAP_RENEW:
                             status, rsp_payload = self._handle_cap_renew(sess, payload)
                         elif hdr.op == OP_PING:
-                            rsp_payload = json.dumps(self._build_capabilities_payload()).encode("utf-8")
+                            rsp_payload = self._get_ping_bytes()
                         elif hdr.op in (OP_TENSOR_PUT, OP_EXPERT_PUT):
                             status, rsp_payload = await asyncio.to_thread(self._handle_tensor_put, hdr, payload)
                         elif hdr.op == OP_DENSE_LINEAR:
@@ -982,12 +1014,12 @@ class NexusWorkerServer:
                         elif hdr.op == OP_PEER_TELEMETRY:
                             status, rsp_payload = self._handle_peer_telemetry()
                         elif hdr.op == OP_NXAR_PUT:
-                            key, desc, blob = unpack_nxar_put_payload(payload)
-                            meta = await asyncio.to_thread(self.vault.put_nxar_blob, key, blob, desc)
+                            key, desc, blob = unpack_nxar_put_payload(payload, copy=False)
+                            meta = self.vault.put_nxar_blob(key, blob, desc)
                             self._register_key(key)
                             rsp_payload = json.dumps(meta).encode("utf-8")
                         elif hdr.op == OP_NXAR_GET:
-                            key = payload.decode("utf-8")
+                            key = bytes(payload).decode("utf-8")
                             got = self.vault.get_nxar_blob_if_hot(key)
                             if got is None:
                                 got = await asyncio.to_thread(self.vault.get_nxar_blob, key)
@@ -995,11 +1027,12 @@ class NexusWorkerServer:
                                 status = STATUS_MISSING_SHARD
                                 rsp_payload = b'{"error":"nxar_missing"}'
                             else:
-                                rsp_payload = pack_nxar_get_response(got[0], got[1])
+                                desc_g, blob_g = got
+                                rsp_parts = (struct.pack("<II", len(desc_g), len(blob_g)), desc_g, blob_g)
                         elif hdr.op == OP_NEXTER_JOB:
                             status, rsp_payload = await asyncio.to_thread(self._handle_nexter_job, payload)
                         elif hdr.op == OP_TIER_MIGRATE:
-                            req = json.loads(payload.decode("utf-8"))
+                            req = json.loads(bytes(payload).decode("utf-8"))
                             res = await asyncio.to_thread(
                                 self.vault.migrate_tier, str(req["key"]), str(req["action"])
                             )
@@ -1025,6 +1058,7 @@ class NexusWorkerServer:
                     rsp_payload,
                     comp_ms,
                     sess["session_key"] if self.require_auth else None,
+                    rsp_parts=rsp_parts,
                 )
 
                 if should_shutdown and self._stop_event is not None:
@@ -1092,7 +1126,7 @@ class NexusWorkerServer:
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="NEXUS v28.0 NXC2 Worker Node")
+    ap = argparse.ArgumentParser(description=f"NEXUS v{__version__} NXC2 Worker Node")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=9101)
     ap.add_argument("--node-id", default="worker-0")

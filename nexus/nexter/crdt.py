@@ -86,8 +86,18 @@ class GCounter:
             return sum(self._counts.values())
 
     def merge(self, other: GCounter | Dict[str, int]) -> bool:
+        if other is self:
+            return False
+        if isinstance(other, GCounter):
+            with other._lock:
+                if not other._counts:
+                    return False
+                other_snap = dict(other._counts)
+        else:
+            if not other:
+                return False
+            other_snap = other
         changed = False
-        other_snap = other.to_dict() if isinstance(other, GCounter) else other
         with self._lock:
             for k, v in other_snap.items():
                 sk = str(k)
@@ -175,8 +185,25 @@ class LWWMap:
             return {k: v[1] for k, v in sorted(self._entries.items())}
 
     def merge(self, other: LWWMap | Dict[str, Any]) -> bool:
+        if other is self:
+            return False
+        if isinstance(other, LWWMap):
+            with other._lock:
+                if not other._entries:
+                    return False
+                other_snap = dict(other._entries)
+            changed = False
+            with self._lock:
+                for sk, (ts, val) in other_snap.items():
+                    cur = self._entries.get(sk)
+                    if cur is None or ts > cur[0]:
+                        self._entries[sk] = (ts, val)
+                        changed = True
+            return changed
+        if not other:
+            return False
         changed = False
-        other_snap = other.to_dict() if isinstance(other, LWWMap) else other
+        other_snap = other
         with self._lock:
             for k, rec in other_snap.items():
                 sk = str(k)
@@ -290,8 +317,21 @@ class ORSet:
             return len(self._tombstones)
 
     def merge(self, other: ORSet | Dict[str, Any]) -> bool:
+        if other is self:
+            return False
+        if isinstance(other, ORSet):
+            with other._lock:
+                if not other._adds and not other._tombstones:
+                    return False
+                other_snap = {
+                    "adds": {k: dict(v) for k, v in other._adds.items()},
+                    "tombstones": dict(other._tombstones),
+                }
+        else:
+            if not other or (not other.get("adds") and not other.get("tombstones")):
+                return False
+            other_snap = other
         changed = False
-        other_snap = other.to_dict() if isinstance(other, ORSet) else other
         with self._lock:
             for item, tags in other_snap.get("adds", {}).items():
                 dst = self._adds.setdefault(str(item), {})
@@ -351,6 +391,22 @@ class ORSet:
 # ---------------------------------------------------------------------------
 # Unified MeshStateCRDT
 # ---------------------------------------------------------------------------
+_EMPTY_CRDT_DIGEST: str = hashlib.sha256(
+    json.dumps(
+        {
+            "bytes_saved_counter": {},
+            "failover_counter": {},
+            "ops_counter": {},
+            "peer_telemetry": {},
+            "shard_meta": {},
+            "shard_owners": {},
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+).hexdigest()[:16]
+
+
 class MeshStateCRDT:
     """Thread-safe replicated cluster mesh state with HLC, deltas, and Po2C."""
 
@@ -365,8 +421,18 @@ class MeshStateCRDT:
         self.ops_counter = GCounter()
         self.bytes_saved_counter = GCounter()
         self.failover_counter = GCounter()
-        self._cached_digest: str | None = None
+        self._cached_digest: str | None = _EMPTY_CRDT_DIGEST
         self._cached_state_dict: Dict[str, Any] | None = None
+
+    def _is_empty_locked(self) -> bool:
+        return not (
+            self.ops_counter._counts
+            or self.bytes_saved_counter._counts
+            or self.failover_counter._counts
+            or self.shard_meta._entries
+            or self.peer_telemetry._entries
+            or self.shard_owners
+        )
 
     def _invalidate(self) -> None:
         self._cached_digest = None
@@ -516,6 +582,9 @@ class MeshStateCRDT:
         with self._lock:
             if self._cached_digest is not None:
                 return self._cached_digest
+            if self._is_empty_locked():
+                self._cached_digest = _EMPTY_CRDT_DIGEST
+                return _EMPTY_CRDT_DIGEST
             raw = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
             dig = hashlib.sha256(raw).hexdigest()[:16]
             self._cached_digest = dig
@@ -524,6 +593,8 @@ class MeshStateCRDT:
     def delta_since(self, known_digest: str | None) -> Dict[str, Any] | None:
         """Return serialized state delta if ``known_digest`` differs, else ``None``."""
         with self._lock:
+            if known_digest is not None and self._cached_digest == known_digest:
+                return None
             cur = self.digest()
             if known_digest is not None and cur == known_digest:
                 return None
@@ -538,14 +609,32 @@ class MeshStateCRDT:
         if isinstance(other, MeshStateCRDT):
             if other is self:
                 return False
-            other_dig = other.digest()
+            with other._lock:
+                if other._is_empty_locked():
+                    return False
+                other_dig = other._cached_digest
+            if other_dig is None:
+                other_dig = other.digest()
+            if other_dig == _EMPTY_CRDT_DIGEST:
+                return False
             with self._lock:
                 if self._cached_digest is not None and other_dig == self._cached_digest:
                     return False
-                payload = other.to_dict()
-                remote_hlc = other.hlc.current()
+            payload = other.to_dict()
+            remote_hlc = other.hlc.current()
         else:
+            if not other:
+                return False
             payload = other.get("state", other)
+            if not payload or not (
+                payload.get("ops_counter")
+                or payload.get("bytes_saved_counter")
+                or payload.get("failover_counter")
+                or payload.get("shard_meta")
+                or payload.get("peer_telemetry")
+                or payload.get("shard_owners")
+            ):
+                return False
             remote_hlc = None
 
         changed = False

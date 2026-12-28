@@ -41,7 +41,7 @@ echo [NEXUS] Using MSVC environment: %VCVARS%
 call "%VCVARS%" >nul
 if errorlevel 1 exit /b 1
 
-set "COMMON_FLAGS=/nologo /std:c++20 /O2 /EHsc /MD /W3 /D_CRT_SECURE_NO_WARNINGS /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I"%SCRIPT_DIR%\src""
+set "COMMON_FLAGS=/nologo /std:c++20 /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /MD /W3 /D_CRT_SECURE_NO_WARNINGS /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I"%SCRIPT_DIR%\src""
 set "AVX512_DEF="
 set "AVX512_OBJ="
 

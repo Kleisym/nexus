@@ -94,9 +94,9 @@ def visionzip_compress(
         bg_idx = torch.nonzero(is_bg[0], as_tuple=False).squeeze(-1)
         bg_tokens = tokens[0].index_select(dim=0, index=bg_idx)
         anchors = bg_tokens.index_select(dim=0, index=anchor_pos)
-        bg_norm = F.normalize(bg_tokens.float(), dim=-1, eps=1e-6)
-        anc_norm = bg_norm.index_select(dim=0, index=anchor_pos)
-        sim = torch.mm(bg_norm, anc_norm.t())
+        bg_f = bg_tokens if bg_tokens.dtype == torch.float32 else bg_tokens.float()
+        anc_norm = F.normalize(anchors if anchors.dtype == torch.float32 else anchors.float(), dim=-1, eps=1e-6)
+        sim = torch.mm(bg_f, anc_norm.t())
         assign = sim.argmax(dim=-1)
 
         ctx_sum = torch.zeros((k_ctx, d), device=tokens.device, dtype=acc_dtype)
@@ -115,9 +115,9 @@ def visionzip_compress(
         bg_tokens = torch.gather(tokens, dim=1, index=bg_idx.unsqueeze(-1).expand(-1, -1, d))
         anchors = bg_tokens.index_select(dim=1, index=anchor_pos)
 
-        bg_norm = F.normalize(bg_tokens.float(), dim=-1, eps=1e-6)
-        anc_norm = bg_norm.index_select(dim=1, index=anchor_pos)
-        sim = torch.bmm(bg_norm, anc_norm.transpose(1, 2))
+        bg_f = bg_tokens if bg_tokens.dtype == torch.float32 else bg_tokens.float()
+        anc_norm = F.normalize(anchors if anchors.dtype == torch.float32 else anchors.float(), dim=-1, eps=1e-6)
+        sim = torch.bmm(bg_f, anc_norm.transpose(1, 2))
         assign = sim.argmax(dim=-1)
 
         ctx_sum = torch.zeros((b, k_ctx, d), device=tokens.device, dtype=acc_dtype)
@@ -246,9 +246,10 @@ def tome_bipartite_merge(
             merge_i = torch.arange(src_len, dtype=torch.long, device=tokens.device)
             keep_i = merge_i[:0]
         else:
-            order = torch.argsort(node_max, descending=True)
-            merge_i = order[:r_actual]
-            keep_i, _ = torch.sort(order[r_actual:])
+            _, merge_i = torch.topk(node_max, k=r_actual, largest=True, sorted=False)
+            keep_mask = torch.ones(src_len, dtype=torch.bool, device=tokens.device)
+            keep_mask[merge_i] = False
+            keep_i = torch.nonzero(keep_mask, as_tuple=False).squeeze(-1)
         e0 = even_t[0]
         o0 = odd_t[0]
         src_merge = e0.index_select(dim=0, index=merge_i)
@@ -371,6 +372,82 @@ def tome_bipartite_merge(
     return out_tok, r_actual
 
 
+def tome_hierarchical_merge(
+    tokens: torch.Tensor,
+    total_r: int | None = None,
+    *,
+    stages: int = 2,
+    merge_ratio: float = 0.5,
+    keep_cls: bool = False,
+    metric: torch.Tensor | None = None,
+    size_weights: torch.Tensor | None = None,
+    return_sizes: bool = False,
+) -> tuple[torch.Tensor, int] | tuple[torch.Tensor, int, torch.Tensor]:
+    """Multi-stage progressive bipartite ToMe preserving proportional size tracking."""
+    if tokens.ndim != 3:
+        raise ValueError(f"Expected 3D [B, N, D] tokens, got {tuple(tokens.shape)}")
+    b, n, _d = tokens.shape
+    use_sizes = (size_weights is not None) or return_sizes
+    acc_dtype = torch.float32 if tokens.dtype in (torch.float16, torch.bfloat16) else tokens.dtype
+    cur_sizes: torch.Tensor | None = None
+    if use_sizes:
+        cur_sizes = (
+            size_weights.to(device=tokens.device, dtype=acc_dtype)
+            if size_weights is not None
+            else torch.ones((b, n, 1), device=tokens.device, dtype=acc_dtype)
+        )
+    nw = n - (1 if keep_cls else 0)
+    target_r = int(round(nw * float(merge_ratio))) if total_r is None else int(total_r)
+    n_stages = max(1, int(stages))
+    if n <= 2 or nw < 2 or target_r <= 0:
+        if return_sizes:
+            assert cur_sizes is not None
+            return tokens, 0, cur_sizes
+        return tokens, 0
+
+    cur_tok = tokens
+    cur_metric = metric
+    remaining = target_r
+    total_removed = 0
+    for s_idx in range(n_stages):
+        if remaining <= 0:
+            break
+        cur_nw = cur_tok.shape[1] - (1 if keep_cls else 0)
+        if cur_nw < 2:
+            break
+        s_left = n_stages - s_idx
+        step_r = max(1, (remaining + s_left - 1) // s_left)
+        if use_sizes:
+            res = tome_bipartite_merge(
+                cur_tok,
+                r=step_r,
+                keep_cls=keep_cls,
+                metric=cur_metric,
+                size_weights=cur_sizes,
+                return_sizes=True,
+            )
+            cur_tok, rem, cur_sizes = res  # type: ignore[misc]
+        else:
+            res = tome_bipartite_merge(
+                cur_tok,
+                r=step_r,
+                keep_cls=keep_cls,
+                metric=cur_metric,
+            )
+            cur_tok, rem = res  # type: ignore[misc]
+        # Metric tensor only aligns with the first stage once tokens have merged.
+        cur_metric = None
+        total_removed += int(rem)
+        remaining -= int(rem)
+        if rem == 0:
+            break
+
+    if return_sizes:
+        assert cur_sizes is not None
+        return cur_tok, total_removed, cur_sizes
+    return cur_tok, total_removed
+
+
 # ---------------------------------------------------------------------------
 # 3. FastV: Early-Layer Attention Token Pruning
 # ---------------------------------------------------------------------------
@@ -460,21 +537,24 @@ def temporal_dedup_frames(
         nz_cols: torch.Tensor | None = None
         kf_count = t_len
     else:
-        ft_f32 = frames_tokens if frames_tokens.dtype == torch.float32 else frames_tokens.float()
-        normed = F.normalize(ft_f32, dim=-1, eps=1e-6)
+        ft = frames_tokens if frames_tokens.dtype in (torch.float32, torch.float64) else frames_tokens.float()
+        inv_norm = torch.linalg.vector_norm(ft, dim=-1).clamp_min_(1e-6).reciprocal_()
         keep_mask = torch.zeros((t_len, n_patches), dtype=torch.bool, device=frames_tokens.device)
         thresh = float(cos_thresh)
+        buf = torch.empty((n_patches, d_dim), device=ft.device, dtype=ft.dtype)
+        dots_buf = torch.empty((n_patches,), device=ft.device, dtype=ft.dtype)
         kf_count = 0
         for kf in range(0, t_len, step):
             end = min(t_len, kf + step)
             keep_mask[kf] = True
             kf_count += 1
-            if kf + 1 < end:
-                cos_sim = torch.bmm(
-                    normed[kf + 1 : end].transpose(0, 1),
-                    normed[kf].unsqueeze(-1),
-                ).squeeze(-1).t()
-                keep_mask[kf + 1 : end] = cos_sim < thresh
+            ref = ft[kf]
+            inv_ref = inv_norm[kf]
+            for t in range(kf + 1, end):
+                torch.mul(ft[t], ref, out=buf)
+                torch.sum(buf, dim=-1, out=dots_buf)
+                dots_buf.mul_(inv_norm[t]).mul_(inv_ref)
+                torch.lt(dots_buf, thresh, out=keep_mask[t])
 
         row_counts = keep_mask.sum(dim=1).tolist()
         flat_idx = keep_mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
@@ -737,7 +817,7 @@ class NexusVisionAccelerator:
                 if cand.ndim in (2, 3, 4) and cand.shape[-1] == tensor.shape[1]:
                     attn_w = cand
             if attn_w is None:
-                attn_w = tensor.float().norm(dim=-1)
+                attn_w = torch.linalg.vector_norm(tensor, dim=-1)
             pruned, _ = fastv_prune_tokens(
                 tensor,
                 attn_w,
@@ -1082,5 +1162,6 @@ __all__ = [
     "reconstruct_frames",
     "temporal_dedup_frames",
     "tome_bipartite_merge",
+    "tome_hierarchical_merge",
     "visionzip_compress",
 ]

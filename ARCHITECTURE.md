@@ -1,10 +1,10 @@
-# NEXUS v31.0 ZENITH — Architecture
+# NEXUS v32.0 AETHER — Architecture
 
-**NEXUS v31.0 ZENITH (NEXUS × NEXTER × Standalone Ultra-Compact Disk Context × Optional OS Resource Governor)** combines a universal, model-agnostic heterogeneous inference runtime with certified zero-degradation execution (`quality="lossless"`, `FidelityCertificate`, native C++20 `DegenerationGuard`), compact hyper-storage archival (`NXAR v4` + `ZEXP-COMPACT` + `EntropyGate`), an **optional standalone zero-RAM disk KV cache (`disk_context/`)**, **zero-event OpenCL 2.0 GPU + zero-spin `ParetoRoute` `OMNI-SPLIT split=auto`**, an **optional stdlib-only OS/runtime resource limiter (`scripts/resource_limiter.py`)**, a zero-trust `Ed25519`-authenticated `HLC δ-CvRDT` `NXC2` mesh, and multi-ISA `OMNI-HAL` SIMD/LUT/GPU kernels — all behind `nexus.accelerate(model)`.
+**NEXUS v32.0 AETHER (NEXUS × NEXTER × Standalone Ultra-Compact Disk Context × Optional OS Resource Governor)** combines a universal, model-agnostic heterogeneous inference runtime (`nexus/_version.py`: `32.0.0`, `AETHER`) with certified zero-degradation execution (`quality="lossless"`, `FidelityCertificate`, rolling-hash native C++20 `DegenerationGuard`), **16-lane AVX2 rANS16 `NXAR v5` (`0xF0|flags`)** hyper-storage, **standalone zero-RAM `disk_context/` (`NXDB3001 pred_id=3`, `plane_codec=3`)**, **OpenCL 2.0 GPU `Part16` (`30` zero-spill kernels, fixed `use_joint2` FFN fusion)**, CPU-tier swizzled **`NX13`**, an **env-aware optional OS/runtime resource limiter (`scripts/resource_limiter.py`)**, a zero-trust `Ed25519` + `HLC δ-CvRDT` `NXC2` mesh, and multi-ISA `OMNI-HAL` SIMD/LUT/GPU kernels — all behind `nexus.accelerate(model)`.
 
 ---
 
-## Unified NEXUS v31.0 ZENITH System Overview
+## Unified NEXUS v32.0 AETHER System Overview
 
 ```mermaid
 flowchart TB
@@ -128,4 +128,13 @@ flowchart TB
 | **Multi-Head 32K KV** | Native C++20 `BF16`-exact & `FWHT-Q4` `Q8_0×Q4` GQA FlashDecoding + indirect `page_table` + Hybrid pruning | Static layouts | Standard dense KV | Paged/ring Q8/Q4 KV | Static mobile KV |
 | **Distributed Security** | Zero-trust `Ed25519` piggybacked handshake, session tickets, `SIO_LOOPBACK_FAST_PATH`, `MeshStateCRDT` | Single-node | Single-device | Unauthenticated RPC split | Single-device |
 
-For verbatim `v28.0 → v29.0 → v30.0 HYPERION` numbers, `v25.0` historical baselines, and honest caveats, see [BENCHMARKS.md](BENCHMARKS.md).
+## 7. `v32.0 AETHER` Architectural Additions
+
+- **Unified Version & Runtime Governance:** `nexus/_version.py` (`32.0.0`, `AETHER`) powers `__init__`, `cli.py`, `api/server.py`, `cloud/cube.py`, and `cloud/worker.py`. `native_ffi`, `mobile_sparse`, `accelerate`, and `engine` honor `NEXUS_CPU_THREADS`, `NEXUS_RAM_MB`, `NEXUS_VRAM_MB`, `NEXUS_GPU_MODE`, `NEXUS_CLOUD_ENDPOINTS`, `NEXUS_DISK_CONTEXT`, `NEXUS_DISK_CONTEXT_RAM_PAGES`, and `NEXUS_DISK_CONTEXT_DIR` when explicit args are omitted. Fixed `_resolve_disk_context` (`vault_dir`, 4-arg `MultiLayerDiskContext`), `AcceleratedModel.runtime` lazy property + `.close()`/`__enter__`/`__exit__`, and GQA mapping `(h * nkv) // H`.
+- **7 New C-ABI Exports (`native/nexus_c_api.h`):** `nexus_crc32_ieee_update_fast` (runtime PCLMULQDQ folding, `17.61 GB/s`), `nexus_gemm_f32`, `nexus_rmsnorm_f32`, `nexus_rope_inplace_f32`, `nexus_swiglu_act_f32`, `nexus_delta_bp_encode_bf16`, and `nexus_delta_bp_decode_bf16` (all bound with NumPy fallbacks in `nexus/native_ffi.py`).
+- **`NXAR v5` (`0xF0|flags`) & Succinct Kernels:** 16-lane AVX2 rANS16 (`M=4096`, `L=2^16`, 16 KiB single-load LUT, `VPSHUFB` refill), entropy-gated raw `sm8`/`exp8` bypass, fused in-register `zexp_merge`, odd-stride `fast_entropy_bytes`, single-histogram 10-bit `LSDRadixSorter`, and Vigna bit-63 + `_bzhi_u64` 4-way-unrolled `Rank9+BMI2` (**`1,050.751 M q/s`**). Backward-compatible decoding preserved for `v2`/`v3`/`v4`.
+- **`NXDB3001 pred_id=3` (`PRED_COMPACT_MONO_DELTA`) + `plane_codec=3` (`RANS16`):** Bijective 8-bit exponent-rank mapping (`K*128 <= 32768`, zero-crossing-safe, `0` flips across all 65,536 BF16 patterns), cached contiguous `NexusDiskPageDesc` array, contiguous `<= 512 KiB` run coalescing in `nexus_disk_kv_attend_f32`, and coalesced `compact_vault()` / `write_pages_batch()`.
+- **OpenCL `Part16` & `NX13` CPU Tier:** `nx12_gemv_m1_inline_wave64` + double-buffered Split-K `nx12_gemm_db32x64_splitk` (all **30** OpenCL kernels `private_mem_spill=0 B`), `4 KB` pinned DMA threshold, fixed `use_joint2` dead-code bug in `ffn_block_bf16_x12_f32` (inline escapes before `silu*u`, 8 → 2 kernels), CPU-tier swizzled `NX13` format (`st.cpu_part` only), `alignas(64)` `OmniCpuPool`, and MSVC-safe pointer capture for `ActQ8` across `parallel_for`.
+- **Single-Barrier Sparse FFN v3, Anti-Aliased KV, Rolling-Hash Guard & Multimodal:** `y_local[mb][H+16]` + single atomic spin-barrier in `nexus_sparse_ffn_q4_0_v2`, 256-bit `_mm256_shuffle_epi8` `T-MAC Q2_0`, 2-pass 64-float sequential `accum_{bf16,f32}_tile*` (`iid BF16` `1.3787 -> 0.5981 ms`), certified online-softmax V-tile skipping (`eps > 0`), hoisted GQA `FWHT-Q4` unpacking, O(1) cyclic-XOR + AVX2 `vptest` rolling 16-gram `nexus_guard.cpp` (**`21.832 M tok/s`**), fast-ramp `adaptive_horizon=True` `SpecEngine` (`12.3×`), `tome_hierarchical_merge`, and `NxarVault._dirty` + `cube.start(include_planner=False)`.
+
+For verbatim `v29.0 → v30.0 → v31.0 → v32.0 AETHER` numbers and build proofs, see [BENCHMARKS.md](BENCHMARKS.md).

@@ -87,6 +87,30 @@ class _NexusDiskPageDescC(ctypes.Structure):
 
 assert ctypes.sizeof(_NexusDiskPageDescC) == 32
 
+# Exact 32-byte contiguous NumPy mirror matching NexusDiskPageDesc (zero ctypes loop overhead)
+_PAGE_DESC_DTYPE = np.dtype(
+    [
+        ("file_offset", "<u8"),
+        ("physical_bytes", "<u4"),
+        ("num_tokens", "<u4"),
+        ("start_tok", "<u4"),
+        ("payload_crc32", "<u4"),
+        ("mode_id", "u1"),
+        ("codec_id", "u1"),
+        ("flags", "<u2"),
+        ("_pad", "<u4"),
+    ]
+)
+assert _PAGE_DESC_DTYPE.itemsize == 32
+assert _PAGE_DESC_DTYPE.fields["file_offset"][1] == 0
+assert _PAGE_DESC_DTYPE.fields["physical_bytes"][1] == 8
+assert _PAGE_DESC_DTYPE.fields["num_tokens"][1] == 12
+assert _PAGE_DESC_DTYPE.fields["start_tok"][1] == 16
+assert _PAGE_DESC_DTYPE.fields["payload_crc32"][1] == 20
+assert _PAGE_DESC_DTYPE.fields["mode_id"][1] == 24
+assert _PAGE_DESC_DTYPE.fields["codec_id"][1] == 25
+assert _PAGE_DESC_DTYPE.fields["flags"][1] == 26
+
 
 @dataclass
 class DiskContextConfig:
@@ -531,6 +555,13 @@ class DiskContextStore:
         # Internal suppression set while deleting superseded pages during compact/crop
         self._suppress_evict_pids: set[int] = set()
 
+        # Cached contiguous NexusDiskPageDesc NumPy array synced lazily on vault.slab_epoch
+        self._desc_cache_arr: np.ndarray = np.empty(0, dtype=_PAGE_DESC_DTYPE)
+        self._desc_cache_epoch: int = -1
+        self._desc_cache_count: int = 0
+        self._desc_cache_valid: bool = False
+        self._desc_cache_all_native: bool = True
+
         # Telemetry counters
         self.pages_pruned_before_disk: int = 0
         self.total_page_queries: int = 0
@@ -562,6 +593,7 @@ class DiskContextStore:
             if fut is not None and not fut.done():
                 fut.cancel()
         if self._meta.remove_page_id(pid):
+            self._invalidate_desc_cache()
             if self._meta.count > 0:
                 last = self._meta.count - 1
                 self._num_tokens = int(self._meta.page_start_tok[last]) + int(
@@ -573,6 +605,73 @@ class DiskContextStore:
             self._tail_v = None
             self._tail_tokens = 0
             self._tail_is_bf16_u16 = False
+
+    def _invalidate_desc_cache(self) -> None:
+        self._desc_cache_valid = False
+        self._desc_cache_count = 0
+
+    def _sync_desc_cache(self) -> Optional[np.ndarray]:
+        """Lazily sync contiguous 32B ``NexusDiskPageDesc`` array on ``vault.slab_epoch``."""
+        n_sealed = self._meta.count
+        if n_sealed == 0:
+            self._desc_cache_count = 0
+            self._desc_cache_valid = True
+            self._desc_cache_all_native = True
+            return self._desc_cache_arr[:0]
+
+        epoch = self.vault.slab_epoch
+        if (
+            self._desc_cache_valid
+            and self._desc_cache_epoch == epoch
+            and self._desc_cache_count == n_sealed
+        ):
+            return self._desc_cache_arr[:n_sealed]
+
+        # Grow backing array exponentially to avoid reallocations on sequential append
+        if self._desc_cache_arr.shape[0] < n_sealed:
+            new_cap = max(64, self._desc_cache_arr.shape[0] * 2, n_sealed)
+            new_arr = np.zeros(new_cap, dtype=_PAGE_DESC_DTYPE)
+            if (
+                self._desc_cache_valid
+                and self._desc_cache_epoch == epoch
+                and self._desc_cache_count > 0
+            ):
+                new_arr[: self._desc_cache_count] = self._desc_cache_arr[: self._desc_cache_count]
+            self._desc_cache_arr = new_arr
+
+        if (
+            self._desc_cache_valid
+            and self._desc_cache_epoch == epoch
+            and 0 < self._desc_cache_count < n_sealed
+        ):
+            start_i = self._desc_cache_count
+            all_nat = self._desc_cache_all_native
+        else:
+            start_i = 0
+            all_nat = True
+
+        pids = [int(self._meta.page_ids[i]) for i in range(start_i, n_sealed)]
+        recs = self.vault.get_records_batch(pids)
+        arr = self._desc_cache_arr
+        for offset_i, rec in enumerate(recs):
+            idx = start_i + offset_i
+            arr[idx]["file_offset"] = rec.offset
+            arr[idx]["physical_bytes"] = rec.physical_bytes
+            arr[idx]["num_tokens"] = rec.num_tokens
+            arr[idx]["start_tok"] = int(self._meta.page_start_tok[idx])
+            arr[idx]["payload_crc32"] = rec.payload_crc32
+            arr[idx]["mode_id"] = rec.mode_id
+            arr[idx]["codec_id"] = rec.codec_id
+            arr[idx]["flags"] = 1  # bit0: verify 40B KV29 header CRC32
+            arr[idx]["_pad"] = 0
+            if rec.mode_id != 1 or rec.codec_id not in _NATIVE_DISK_CODECS:
+                all_nat = False
+
+        self._desc_cache_epoch = epoch
+        self._desc_cache_count = n_sealed
+        self._desc_cache_valid = True
+        self._desc_cache_all_native = all_nat
+        return arr[:n_sealed]
 
     def _purge_prefetch(self, page_ids: Optional[Sequence[int]] = None) -> None:
         """Cancel and purge queued prefetch futures (all when ``page_ids is None``)."""
@@ -790,6 +889,7 @@ class DiskContextStore:
             self._tail_is_bf16_u16 = False
         self._tail_tokens = last_len
         self._meta.pop_last()
+        self._invalidate_desc_cache()
         self._safe_delete_old_pages((last_pid,))
 
     def append(
@@ -1219,45 +1319,52 @@ class DiskContextStore:
             return None
 
         # Ensure all pages are strictly on disk with native-supported codecs {0, 5, 11}
+        n_sealed = self._meta.count
+        is_full_sealed = (
+            len(sorted_union) == n_sealed
+            and sorted_union[0] == 0
+            and sorted_union[-1] == n_sealed - 1
+        )
         pids = [int(self._meta.page_ids[pi]) for pi in sorted_union]
         for pid in pids:
             if pid in self._l1 or pid in self._l2:
                 return None
-        recs: list[PageRecord] = self.vault.get_records_batch(pids)
-        for rec in recs:
-            if rec.mode_id != 1 or rec.codec_id not in _NATIVE_DISK_CODECS:
-                return None
 
+        desc_all = self._sync_desc_cache()
+        if desc_all is None:
+            return None
+        if is_full_sealed:
+            if not self._desc_cache_all_native:
+                return None
+            desc_view = desc_all
+        else:
+            idx_arr = np.asarray(sorted_union, dtype=np.int64)
+            desc_view = np.ascontiguousarray(desc_all[idx_arr])
+            if not self._desc_cache_all_native:
+                mid = desc_view["mode_id"]
+                cid = desc_view["codec_id"]
+                if not bool(np.all((mid == 1) & ((cid == 0) | (cid == 5) | (cid == 11)))):
+                    return None
+
+        n_p = int(desc_view.shape[0])
         H_q, Q, D = int(q_hqd.shape[0]), int(q_hqd.shape[1]), int(q_hqd.shape[2])
         q_c = np.ascontiguousarray(q_hqd, dtype=np.float32)
         q_pos_arr = (
             np.ascontiguousarray(q_positions, dtype=np.int64) if causal else None
         )
-        start_toks = [int(self._meta.page_start_tok[pi]) for pi in sorted_union]
 
         with self.vault.reader_guard():
             slab_h = self.vault.get_native_slab_handle()
             if not slab_h:
                 return None
 
-            # Option A: optional high-level wrapper on nexus.native_ffi
+            # Option A: high-level wrapper on nexus.native_ffi (accepts contiguous ndarray directly)
             fn_wrap = getattr(ffi, "disk_kv_attend_f32", None) if ffi is not None else None
             if callable(fn_wrap):
                 try:
-                    n_p = len(recs)
-                    desc_arr = (_NexusDiskPageDescC * n_p)()
-                    for i, (rec, st) in enumerate(zip(recs, start_toks)):
-                        desc_arr[i].file_offset = rec.offset
-                        desc_arr[i].physical_bytes = rec.physical_bytes
-                        desc_arr[i].num_tokens = rec.num_tokens
-                        desc_arr[i].start_tok = st
-                        desc_arr[i].payload_crc32 = rec.payload_crc32
-                        desc_arr[i].mode_id = rec.mode_id
-                        desc_arr[i].codec_id = rec.codec_id
-                        desc_arr[i].flags = 1  # verify 40B KV29 header CRC32
                     res = fn_wrap(
                         slab_h,
-                        bytes(desc_arr),
+                        desc_view,
                         q_c,
                         q_pos_arr,
                         H_q,
@@ -1294,7 +1401,7 @@ class DiskContextStore:
                         raise KVCacheCorruptionError(msg) from exc
                     # Fall through to direct C-ABI / Python fallback
 
-            # Option B: direct C-ABI call against nexus_disk_kv_attend_f32
+            # Option B: direct C-ABI call against nexus_disk_kv_attend_f32 (zero-copy pointer)
             if lib is None:
                 return None
             c_fn = _get_ctypes_fn(
@@ -1303,7 +1410,7 @@ class DiskContextStore:
                 ctypes.c_int32,
                 [
                     ctypes.c_void_p,
-                    ctypes.POINTER(_NexusDiskPageDescC),
+                    ctypes.c_void_p,
                     ctypes.c_uint32,
                     ctypes.c_void_p,
                     ctypes.c_void_p,
@@ -1322,18 +1429,6 @@ class DiskContextStore:
             if c_fn is None:
                 return None
 
-            n_p = len(recs)
-            desc_arr = (_NexusDiskPageDescC * n_p)()
-            for i, (rec, st) in enumerate(zip(recs, start_toks)):
-                desc_arr[i].file_offset = rec.offset
-                desc_arr[i].physical_bytes = rec.physical_bytes
-                desc_arr[i].num_tokens = rec.num_tokens
-                desc_arr[i].start_tok = st
-                desc_arr[i].payload_crc32 = rec.payload_crc32
-                desc_arr[i].mode_id = rec.mode_id
-                desc_arr[i].codec_id = rec.codec_id
-                desc_arr[i].flags = 1  # bit0: verify 40B KV29 header CRC32
-
             out_arr = np.empty((H_q, Q, D), dtype=np.float32)
             bytes_read = ctypes.c_uint64(0)
             crc_checks = ctypes.c_uint64(0)
@@ -1341,7 +1436,7 @@ class DiskContextStore:
             rc = int(
                 c_fn(
                     slab_h,
-                    desc_arr,
+                    desc_view.ctypes.data,
                     n_p,
                     q_c.ctypes.data,
                     q_pos_arr.ctypes.data if q_pos_arr is not None else 0,
@@ -1876,6 +1971,7 @@ class DiskContextStore:
 
         # Commit metadata swap & only now unpin/delete superseded tail pages (C3, C4)
         self._meta.truncate(first_tail_page)
+        self._invalidate_desc_cache()
         for pid, nt, st_tok, cid, tier, stats in new_sealed_entries:
             self._meta.push(
                 page_id=pid,
@@ -1943,6 +2039,7 @@ class DiskContextStore:
 
         # Commit metadata swap (keep_in_page < page_size always lives in open tail)
         self._meta.truncate(first_drop)
+        self._invalidate_desc_cache()
         self._tail_k = keep_k
         self._tail_v = keep_v
         self._tail_tokens = keep_in_page if keep_k is not None else 0
@@ -1956,6 +2053,7 @@ class DiskContextStore:
         pids = [int(self._meta.page_ids[i]) for i in range(self._meta.count)]
         self._purge_prefetch()
         self._meta.truncate(0)
+        self._invalidate_desc_cache()
         self._tail_k = None
         self._tail_v = None
         self._tail_tokens = 0

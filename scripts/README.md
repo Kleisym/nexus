@@ -12,10 +12,13 @@ or any external CLI engine) is allowed to consume.
 - **Linux / macOS:** Applies `os.sched_setaffinity` (where supported), `os.nice`,
   and opt-in `RLIMIT_AS` (`--hard-ram-cap`).
 - **All platforms:** Exports matching `NEXUS_CLOUD_ENDPOINTS`, `NEXUS_CPU_THREADS`,
-  `NEXUS_RAM_MB`, `NEXUS_VRAM_MB`, `NEXUS_GPU_SPLIT`, `NEXUS_DISK_CONTEXT`,
+  `NEXUS_RAM_MB`, `NEXUS_VRAM_MB`, `NEXUS_GPU_MODE`, `NEXUS_GPU_SPLIT`,
+  `NEXUS_DISK_CONTEXT`, `NEXUS_DISK_CONTEXT_RAM_PAGES`, `NEXUS_DISK_CONTEXT_DIR`,
   `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`,
   `TORCH_NUM_THREADS`, `LLAMA_ARG_THREADS`, and clears GPU visibility env vars
-  in `--gpu-mode cpu`.
+  in `--gpu-mode cpu`. As of **NEXUS v32.0 AETHER**, `nexus.native_ffi`,
+  `nexus.mobile_sparse`, `nexus.accelerate`, and `nexus.engine` automatically
+  honor these env vars when explicit arguments are omitted.
 
 > RAM hard caps (`--hard-ram-cap`) are opt-in so OpenCL/GPU drivers that reserve
 > large virtual address ranges are not terminated unexpectedly.

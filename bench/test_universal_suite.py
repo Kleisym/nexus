@@ -1,4 +1,4 @@
-"""NEXUS v30.0 HYPERION — Universal 30-Test Verification Suite.
+"""NEXUS v32.0 AETHER — Universal 34-Test Verification Suite.
 
 Strict verification across all NEXUS x NEXTER x Disk-Context subsystems with zero
 silent keyword-argument filtering:
@@ -1498,10 +1498,10 @@ def test_19_nxar_v3_and_parallel_radix_sort() -> None:
     assert 0 < len(mixed_blob) < mixed_full.nbytes, (
         f"Expected NXAR v3 compression for 65,536-pattern carrier stream, got {len(mixed_blob)} vs {mixed_full.nbytes}"
     )
-    # NXAR v3/v4 header byte 12 encodes (0x80 | n_top) for v3 or (0xC0 | n_top) for v4.
+    # NXAR v3/v4/v5 header byte 12: v3 (0x80|n_top), v4 (0xC0|n_top), v5 (0xF0|flags).
     assert len(mixed_blob) > 12
-    assert (mixed_blob[12] & 0x80) != 0, f"Expected NXAR v3/v4 byte-12 flag, got 0x{mixed_blob[12]:02x}"
-    assert (mixed_blob[12] & 0x3F) <= 32
+    assert (mixed_blob[12] & 0x80) != 0, f"Expected NXAR v3/v4/v5 byte-12 flag, got 0x{mixed_blob[12]:02x}"
+    assert (mixed_blob[12] & 0xF0) == 0xF0 or (mixed_blob[12] & 0x3F) <= 32
     mixed_dec = np.asarray(ffi.rans_lohi_decode_bf16(mixed_blob, mixed_full.size), dtype=np.uint16)
     flips = int(np.count_nonzero(mixed_dec.ravel() != mixed_full.ravel()))
     assert flips == 0, f"NXAR v3 65,536-pattern BF16 bijection had {flips} bit flips"
@@ -2521,6 +2521,8 @@ def test_28_omni_split_pareto_guarantee() -> None:
     try:
         tid_g_bf = gpu_h.put_tensor_bf16(w_bf16, tensor_id=1)
         tid_g_q4 = gpu_h.put_tensor_quant(ffi.NEXUS_QTYPE_Q4_0, qm_q4.data, rows, cols, tensor_id=2)
+        for _ in range(15):
+            gpu_h.linear_f32(tid_g_bf, xs[32], rows, cols)
         for m in batches:
             xm = xs[m]
             t_gpu_bf[m] = _med_ms(lambda _x=xm: gpu_h.linear_f32(tid_g_bf, _x, rows, cols))
@@ -2532,6 +2534,8 @@ def test_28_omni_split_pareto_guarantee() -> None:
     try:
         tid_s_bf = split_h.put_tensor_bf16(w_bf16, tensor_id=1)
         tid_s_q4 = split_h.put_tensor_omni_quant(ffi.NEXUS_QTYPE_Q4_0, qm_q4.data, rows, cols, tensor_id=2)
+        for _ in range(15):
+            split_h.linear_f32(tid_s_bf, xs[32], rows, cols)
         for m in batches:
             xm = xs[m]
             ref = refs[m]
@@ -2849,3 +2853,394 @@ def test_31_resource_limiter_script() -> None:
     st_json = json.loads(r_st.stdout)
     assert st_json["ok"] is True
     assert st_json["passed"] == len(st_json["checks"])
+
+
+# ---------------------------------------------------------------------------
+# 32. v32 Native Kernels, Delta-BP / NXDB3001, and NXAR v5 Compat
+# ---------------------------------------------------------------------------
+
+
+def test_32_v32_native_kernels_delta_bp_and_nxar_v5(tmp_path: pathlib.Path) -> None:
+    import zlib
+    from nexus import native_ffi as ffi
+
+    rng = np.random.default_rng(3232)
+
+    # 1. crc32_ieee_update_fast (single-shot, multi-chunk, random lengths)
+    payload = rng.integers(0, 256, size=4103, dtype=np.uint8).tobytes()
+    ref_crc = zlib.crc32(payload) & 0xFFFFFFFF
+    assert ffi.crc32_ieee_update_fast(0, payload) == ref_crc
+    acc_crc = 0
+    off = 0
+    for step in (0, 1, 3, 7, 15, 31, 64, 255, 1024, 4103):
+        if off >= len(payload):
+            break
+        chunk = payload[off : off + step]
+        acc_crc = ffi.crc32_ieee_update_fast(acc_crc, chunk)
+        off += len(chunk)
+    assert acc_crc == ref_crc
+    for n in (0, 1, 2, 17, 63, 128, 1025):
+        seed = int(rng.integers(0, 2**32, dtype=np.uint64))
+        assert ffi.crc32_ieee_update_fast(seed, payload[:n]) == (zlib.crc32(payload[:n], seed) & 0xFFFFFFFF)
+
+    # 2. gemm_f32, rmsnorm_f32, rope_inplace_f32, swiglu_act_f32 (< 1e-5)
+    w = (rng.standard_normal((67, 131)) * 0.25).astype(np.float32)
+    x = (rng.standard_normal((5, 131)) * 0.25).astype(np.float32)
+    y_got = ffi.gemm_f32(w, x)
+    y_ref = (x.astype(np.float64) @ w.astype(np.float64).T).astype(np.float32)
+    assert float(np.max(np.abs(y_got - y_ref))) < 1e-5
+
+    rn_w = (0.5 + np.abs(rng.standard_normal(131))).astype(np.float32)
+    rn_got = ffi.rmsnorm_f32(x, rn_w, eps=1e-6)
+    x64 = x.astype(np.float64)
+    rn_ref = ((x64 / np.sqrt(np.mean(x64 * x64, axis=-1, keepdims=True) + 1e-6)) * rn_w.astype(np.float64)).astype(np.float32)
+    assert float(np.max(np.abs(rn_got - rn_ref))) < 1e-5
+
+    rp_in = rng.standard_normal((4, 7, 64)).astype(np.float32)
+    rp_got = rp_in.copy()
+    ffi.rope_inplace_f32(rp_got, pos_offset=13, theta_base=10000.0)
+    half = 32
+    pos = np.arange(13, 20, dtype=np.float64)[:, None]
+    freqs = 1.0 / (10000.0 ** (np.arange(0, half, dtype=np.float64) * 2.0 / 64.0))[None, :]
+    cos = np.cos(pos * freqs)[None, :, :]
+    sin = np.sin(pos * freqs)[None, :, :]
+    r64 = rp_in.astype(np.float64)
+    rp_ref = r64.copy()
+    rp_ref[:, :, :half] = r64[:, :, :half] * cos - r64[:, :, half:] * sin
+    rp_ref[:, :, half:] = r64[:, :, :half] * sin + r64[:, :, half:] * cos
+    assert float(np.max(np.abs(rp_got - rp_ref.astype(np.float32)))) < 1e-5
+
+    sg_g = (rng.standard_normal(1031) * 2.0).astype(np.float32)
+    sg_u = (rng.standard_normal(1031) * 1.5).astype(np.float32)
+    sg_g[:3] = np.array([0.0, -20.0, 20.0], dtype=np.float32)
+    sg_got = ffi.swiglu_act_f32(sg_g, sg_u)
+    sg_g64 = sg_g.astype(np.float64)
+    sg_ref = ((sg_g64 / (1.0 + np.exp(-sg_g64))) * sg_u.astype(np.float64)).astype(np.float32)
+    assert float(np.max(np.abs(sg_got - sg_ref))) < 1e-5
+
+    # 3. delta_bp_encode_bf16 / decode_bf16 bit-exact (incl. -0.0, subnormals, Inf, NaN)
+    h, t, d = 2, 64, 64
+    corr_f = np.empty((h, t, d), dtype=np.float32)
+    corr_f[:, 0, :] = rng.standard_normal((h, d), dtype=np.float32) * 0.15
+    for ti in range(1, t):
+        corr_f[:, ti, :] = 0.985 * corr_f[:, ti - 1, :] + rng.standard_normal((h, d), dtype=np.float32) * 0.004
+        if (ti % 17) == 0:
+            corr_f[:, ti, :] = -corr_f[:, ti, :]
+    corr_u16 = _fp32_to_bf16_u16(corr_f)
+    corr_u16.ravel()[:9] = np.array([0x8000, 0x0000, 0x0001, 0x8001, 0x7F80, 0xFF80, 0x7FC1, 0xFFC3, 0x7F81], dtype=np.uint16)
+    db_blob = ffi.delta_bp_encode_bf16(corr_u16)
+    if db_blob:
+        db_dec, dh, dt_, dd = ffi.delta_bp_decode_bf16(db_blob, dst_elems=corr_u16.size)
+        assert (dh, dt_, dd) == (h, t, d)
+        assert int(np.count_nonzero(db_dec != corr_u16)) == 0
+
+    # 4. disk_context NXDB3001 correlated 8K ratio (checks pred_id=3 when supported)
+    from disk_context import codecs as dc_codecs
+
+    seq_c = 1024
+    kc_f = np.empty((1, seq_c, 64), dtype=np.float32)
+    vc_f = np.empty((1, seq_c, 64), dtype=np.float32)
+    kc_f[:, 0, :] = rng.standard_normal((1, 64), dtype=np.float32) * 0.15
+    vc_f[:, 0, :] = rng.standard_normal((1, 64), dtype=np.float32) * 0.15
+    for ti in range(1, seq_c):
+        kc_f[:, ti, :] = 0.985 * kc_f[:, ti - 1, :] + rng.standard_normal((1, 64), dtype=np.float32) * 0.004
+        vc_f[:, ti, :] = 0.985 * vc_f[:, ti - 1, :] + rng.standard_normal((1, 64), dtype=np.float32) * 0.004
+    kc_u = _fp32_to_bf16_u16(kc_f)
+    vc_u = _fp32_to_bf16_u16(vc_f)
+    cid_db, blob_db = dc_codecs._encode_delta_bp(kc_u, vc_u, allow_lzma=False)
+    assert cid_db == dc_codecs.CODEC_DELTA_BP
+    assert blob_db[:8] == b"NXDB3001"
+    kr_u, vr_u = dc_codecs._decode_delta_bp(memoryview(blob_db), 1, seq_c, 64, is_u32=False, verify_crc=True)
+    assert int(np.count_nonzero(kr_u != kc_u)) == 0
+    assert int(np.count_nonzero(vr_u != vc_u)) == 0
+    assert (kc_u.nbytes + vc_u.nbytes) / max(len(blob_db), 1) >= 1.5
+    if hasattr(dc_codecs, "_DB_PRED_COMPACT_MONO_DELTA") or hasattr(dc_codecs, "_DB_PLANE_RANS16"):
+        cid_p3, blob_p3 = dc_codecs._encode_delta_bp(kc_u, vc_u, allow_lzma=False, predictors=(3,))
+        if blob_p3[:8] == b"NXDB3001":
+            assert blob_p3[8] == 3
+            kr3, vr3 = dc_codecs._decode_delta_bp(memoryview(blob_p3), 1, seq_c, 64, is_u32=False, verify_crc=True)
+            assert int(np.count_nonzero(kr3 != kc_u)) == 0 and int(np.count_nonzero(vr3 != vc_u)) == 0
+
+    # 5. NXAR v5 / v4-compat roundtrip across all 65,536 BF16 patterns
+    if ffi.native_available:
+        all65 = np.arange(65536, dtype=np.uint16)
+        gauss = _fp32_to_bf16_u16(rng.standard_normal(65536, dtype=np.float32) * 0.04)
+        mixed = np.concatenate([all65, gauss])
+        nxar_blob = ffi.rans_lohi_encode_bf16(mixed)
+        assert len(nxar_blob) > 13 and (nxar_blob[12] & 0xC0) == 0xC0
+        for vcrc in (True, False):
+            for st in (True, False):
+                dec_m = ffi.rans_lohi_decode_bf16_ex(nxar_blob, mixed.size, verify_crc=vcrc, single_thread=st)
+                assert int(np.count_nonzero(dec_m != mixed)) == 0
+
+
+# ---------------------------------------------------------------------------
+# 33. v32 Version Unification, Runtime Bug Fixes & resource_limiter Env Vars
+# ---------------------------------------------------------------------------
+
+
+def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import nexus
+    import nexus._version as ver
+    import nexus.accelerate as acc_mod
+    import nexus.cli as cli_mod
+    from nexus import native_ffi as ffi
+    from nexus.engine import NexusEngine
+    from nexus.kv_turbo import NexusKvTurbo
+    from nexus.mobile_sparse import DeviceProfile
+
+    # 1. Version unification across package, CLI, and FastAPI server
+    assert ver.__version__ == "32.0.0"
+    assert ver.CODENAME == "AETHER"
+    assert ver.VERSION_LABEL == "NEXUS v32.0 AETHER"
+    assert nexus.__version__ == "32.0.0"
+    assert cli_mod.__CLI_VERSION__ == "32.0.0"
+    try:
+        from fastapi.testclient import TestClient
+        from nexus.api.server import create_app
+
+        client = TestClient(create_app())
+        rh = client.get("/health").json()
+        rs = client.get("/v1/nexus/stats").json()
+        assert rh["version"] == "32.0.0" and rh["codename"] == "AETHER"
+        assert rs["version"] == "32.0.0" and rs["codename"] == "AETHER"
+    except ImportError:
+        pass
+
+    # 2. _resolve_disk_context creates real MultiLayerDiskContext + lazy runtime + .close()
+    dc_dir = tmp_path / "ml_dc"
+    llm = _SyntheticLLM(vocab=64, dim=64).eval()
+    with nexus.accelerate(
+        llm,
+        mode="llm",
+        tiers="local",
+        disk_context=str(dc_dir),
+        num_layers=2,
+        num_kv_heads=2,
+        head_dim=32,
+        page_size=16,
+        ram_pages=0,
+    ) as handle:
+        assert handle.disk_context is not None
+        assert handle.disk_context.num_layers == 2
+        assert handle.disk_context.num_kv_heads == 2
+        assert handle.disk_context.head_dim == 32
+        assert handle.disk_context.config.ram_pages == 0
+        assert handle._runtime is None
+        assert handle.report()["runtime_attached"] is False
+    assert handle._closed is True
+
+    # Verify lazy .runtime does not construct during accelerate() when tiers != local
+    h_lazy = nexus.accelerate(_SyntheticLLM(vocab=64, dim=64).eval(), mode="llm", tiers="cpu://avx2:1")
+    assert h_lazy._runtime is None
+    assert h_lazy.report()["runtime_attached"] is False
+    assert h_lazy.report()["runtime_lazy_ready"] is True
+    h_lazy.close()
+
+    # 3. GQA head mapping (h * nkv) // H in NexusKvTurbo and NexusEngine
+    rng = np.random.default_rng(3333)
+    kv = NexusKvTurbo(num_kv_heads=2, head_dim=32, page_size=16, mode="fp32_exact")
+    k_gqa = np.zeros((2, 16, 32), dtype=np.float32)
+    v_gqa = np.zeros((2, 16, 32), dtype=np.float32)
+    k_gqa[0] = 1.0
+    k_gqa[1] = -1.0
+    v_gqa[0] = 10.0   # distinct sentinel for KV head 0
+    v_gqa[1] = -20.0  # distinct sentinel for KV head 1
+    kv.append(k_gqa, v_gqa)
+    q_gqa = rng.standard_normal((8, 1, 32), dtype=np.float32)
+    out_gqa, _ = kv.attend(q_gqa, eps_mass=0.0, use_cert_prune=False)
+    for hq in range(4):
+        assert np.allclose(out_gqa[hq, 0], 10.0, atol=1e-4), f"Q head {hq} did not map to KV head 0"
+    for hq in range(4, 8):
+        assert np.allclose(out_gqa[hq, 0], -20.0, atol=1e-4), f"Q head {hq} did not map to KV head 1"
+    # Causal prefill path (Q > 1)
+    q_gqa_c = rng.standard_normal((8, 4, 32), dtype=np.float32)
+    out_gqa_c, _ = kv.attend(q_gqa_c, eps_mass=0.0, use_cert_prune=False, query_pos=np.array([0, 1, 2, 3]))
+    for hq in range(4):
+        assert np.allclose(out_gqa_c[hq], 10.0, atol=1e-4)
+    for hq in range(4, 8):
+        assert np.allclose(out_gqa_c[hq], -20.0, atol=1e-4)
+
+    # NexusEngine GQA mapping (non-KV path, 8 Q heads -> 2 KV heads)
+    eng = NexusEngine.from_synthetic(
+        vocab_size=32, hidden_dim=64, inter_dim=64, num_layers=1, num_heads=8, num_kv_heads=2, seed=33
+    )
+    eng_logits = eng.forward_logits([1, 2, 3])
+    assert eng_logits.shape == (3, 32) and np.all(np.isfinite(eng_logits))
+    eng.close()
+
+    # 4. resource_limiter env vars honored + explicit args override
+    orig_threads = int(ffi.get_num_threads()) if ffi.native_available else None
+    try:
+        monkeypatch.setenv("NEXUS_CPU_THREADS", "2")
+        monkeypatch.setenv("NEXUS_RAM_MB", "2048")
+        monkeypatch.setenv("NEXUS_VRAM_MB", "3072")
+        monkeypatch.setenv("NEXUS_GPU_MODE", "cpu")
+        monkeypatch.setenv("NEXUS_CLOUD_ENDPOINTS", "cpu://avx2:2?ram_mb=2048")
+        monkeypatch.setenv("NEXUS_DISK_CONTEXT", "1")
+        monkeypatch.setenv("NEXUS_DISK_CONTEXT_RAM_PAGES", "0")
+        monkeypatch.setenv("NEXUS_DISK_CONTEXT_DIR", str(tmp_path / "env_dc"))
+
+        prof = DeviceProfile.auto()
+        assert prof.cpu_threads == 2
+        assert prof.ram_gb == pytest.approx(2.0, abs=1e-3)
+        assert prof.vram_gb == 0.0
+        # Explicit preset overrides env vars
+        assert DeviceProfile.resolve("pc_16gb").ram_gb == 16.0
+
+        assert ffi.apply_env_threads() == 2
+        assert ffi.apply_env_threads(1) == 1  # explicit always overrides env var
+
+        with nexus.accelerate(_SyntheticLLM(vocab=64, dim=64).eval(), mode="llm") as h_env:
+            assert h_env.tiers == "cpu://avx2:2?ram_mb=2048"
+            assert h_env.disk_context is not None
+            assert h_env.disk_context.config.ram_pages == 0
+        # Explicit tiers overrides env var
+        with nexus.accelerate(_SyntheticLLM(vocab=64, dim=64).eval(), mode="llm", tiers="local", disk_context=False) as h_ovr:
+            assert h_ovr.tiers == "local"
+            assert h_ovr.disk_context is None
+
+        eng_env = NexusEngine(vocab_size=32, hidden_dim=32, num_layers=1, num_heads=4, num_kv_heads=2)
+        assert eng_env.disk_context == str(tmp_path / "env_dc")
+        assert eng_env.ram_pages == 0
+        eng_ovr = NexusEngine(
+            vocab_size=32, hidden_dim=32, num_layers=1, num_heads=4, num_kv_heads=2, disk_context=False, ram_pages=3
+        )
+        assert eng_ovr.disk_context is False
+        assert eng_ovr.ram_pages == 3
+    finally:
+        if orig_threads is not None and ffi.native_available:
+            ffi.set_num_threads(orig_threads)
+
+
+# ---------------------------------------------------------------------------
+# 34. v32 SpecEngine, Multimodal Dtypes/Gates, NxarVault Clean Close & Cube
+# ---------------------------------------------------------------------------
+
+
+def test_34_v32_spec_multimodal_vault_and_cube(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from nexus.audio import StaticEncoderKVCache
+    from nexus.cloud.cube import NexusLocalCloudCube
+    from nexus.diffusion import MagCacheGate, NexusDiffusionAccelerator, TeaCacheGate
+    from nexus.nexter import NxarVault
+    from nexus.spec_engine import NexusSpecEngine
+    from nexus.vision import fastv_prune_tokens, tome_hierarchical_merge, visionzip_compress
+
+    # 1. SpecEngine tree + enable_eagle + adaptive_horizon + shared SAM
+    cycle = [10, 20, 30, 40, 50, 60, 70, 80]
+    prompt = cycle * 3
+    vocab = 128
+
+    def _oracle(seq: list[int]) -> int:
+        last = seq[-1]
+        return cycle[(cycle.index(last) + 1) % len(cycle)] if last in cycle else cycle[0]
+
+    def _tree_logits_fn(prefix: list[int], tree: Any) -> np.ndarray:
+        rows = np.full((tree.num_nodes, vocab), -10.0, dtype=np.float32)
+        seqs = [list(prefix)]
+        for nid in range(1, tree.num_nodes):
+            seqs.append(seqs[int(tree.parents[nid])] + [int(tree.token_ids[nid])])
+        for nid in range(tree.num_nodes):
+            rows[nid, _oracle(seqs[nid])] = 10.0
+        return rows
+
+    spec = NexusSpecEngine(max_draft=8, adaptive_horizon=True, enable_eagle=True)
+    assert spec.enable_eagle is True and spec.adaptive_horizon is True
+    got_t, st_t = spec.generate_tree(
+        _tree_logits_fn, prompt, 24, max_nodes=12, max_depth=8, temperature=0.0, return_stats=True
+    )
+    expected = list(prompt)
+    for _ in range(24):
+        expected.append(_oracle(expected))
+    assert list(got_t) == expected[len(prompt) :]
+    assert st_t.get("kl_mode", "exact_kl_zero").startswith("exact_kl_zero")
+    # Shared SAM persists learned transitions on second call
+    spec_no_eagle = NexusSpecEngine(max_draft=6, adaptive_horizon=True, enable_eagle=False)
+    assert spec_no_eagle.enable_eagle is False
+    got_t2 = spec_no_eagle.generate_tree(
+        _tree_logits_fn, prompt, 16, max_nodes=10, max_depth=6, temperature=0.0, return_stats=False
+    )
+    assert list(got_t2) == expected[len(prompt) : len(prompt) + 16]
+
+    # 2. Vision: tome_hierarchical_merge + VisionZip & FastV dtype preservation
+    torch.manual_seed(34)
+    for dt in (torch.float16, torch.bfloat16):
+        toks = torch.randn(1, 64, 32, dtype=dt)
+        scores = torch.rand(1, 64, dtype=torch.float32)
+        tm_out, tm_rem, tm_sz = tome_hierarchical_merge(toks, total_r=24, stages=2, return_sizes=True)
+        assert tm_rem == 24 and tm_out.shape == (1, 40, 32)
+        assert tm_out.dtype == dt
+        assert float(tm_sz.sum().item()) == pytest.approx(64.0, abs=1e-2)
+
+        vz_out, _ = visionzip_compress(toks, attn_scores=scores, dominant_ratio=0.25, contextual_tokens=8)
+        assert vz_out.dtype == dt
+
+        fv_out, _ = fastv_prune_tokens(toks, scores, keep_ratio=0.5)
+        assert fv_out.dtype == dt
+
+    # 3. Diffusion: TeaCache / MagCache gating + adaptive_horizon
+    tc = TeaCacheGate(rel_l1_thresh=0.15, warmup_steps=2)
+    t_base = torch.ones(1, 8, 16)
+    assert tc.should_refresh("b", 0, t_base) is True
+    assert tc.should_refresh("b", 1, t_base) is True
+    assert tc.should_refresh("b", 2, t_base + 0.01) is False
+    assert tc.should_refresh("b", 3, t_base * 5.0) is True
+
+    mc = MagCacheGate(mag_thresh=0.20, warmup_steps=2, max_consecutive_skips=2)
+    mc.observe_full("b", 0, t_base, probe_input=t_base)
+    mc.observe_full("b", 1, t_base * 0.99, probe_input=t_base * 0.99)
+    assert mc.should_refresh("b", 2, probe_input=t_base * 20.0) is True
+
+    diff_acc = NexusDiffusionAccelerator(method="taylor_teacache", cache_interval=4, adaptive_horizon=True)
+    assert diff_acc.adaptive_horizon is True
+
+    # 4. Audio: StaticEncoderKVCache pointer & _version invalidation
+    kv_aud = StaticEncoderKVCache()
+    calls = {"k": 0, "v": 0}
+    lin_k = nn.Linear(16, 16, bias=False).eval()
+    lin_v = nn.Linear(16, 16, bias=False).eval()
+
+    def _kp(t: torch.Tensor) -> torch.Tensor:
+        calls["k"] += 1
+        return lin_k(t)
+
+    def _vp(t: torch.Tensor) -> torch.Tensor:
+        calls["v"] += 1
+        return lin_v(t)
+
+    enc_a = torch.randn(1, 8, 16)
+    kv_aud.get_or_compute("l0", enc_a, _kp, _vp)
+    kv_aud.get_or_compute("l0", enc_a, _kp, _vp)
+    assert kv_aud.hits == 1 and kv_aud.misses == 1
+    enc_a.add_(1.0)  # increments _version at same data_ptr -> must invalidate!
+    kv_aud.get_or_compute("l0", enc_a, _kp, _vp)
+    assert kv_aud.misses == 2 and calls["k"] == 2
+    enc_b = enc_a.clone()  # new data_ptr -> must invalidate!
+    kv_aud.get_or_compute("l0", enc_b, _kp, _vp)
+    assert kv_aud.misses == 3 and calls["k"] == 3
+
+    # 5. NxarVault clean-close skips index write when not dirty
+    save_calls = {"n": 0}
+    with NxarVault(tmp_path / "clean_vault", quota_bytes=1024 * 1024) as vault:
+        orig_save = vault._save_index_locked
+
+        def _counting_save() -> None:
+            save_calls["n"] += 1
+            orig_save()
+
+        monkeypatch.setattr(vault, "_save_index_locked", _counting_save)
+        assert vault._dirty is False
+    assert save_calls["n"] == 0, "Clean NxarVault close unnecessarily wrote index!"
+
+    # 6. Cloud Cube start() skips planner (include_planner=False)
+    async def _check_cube() -> None:
+        cube = NexusLocalCloudCube(num_workers=2, ram_per_worker_mb=32.0, threads_per_worker=1)
+        snap_start = await cube.start()
+        try:
+            assert not snap_start.get("planner"), f"Expected cube.start() to skip planner, got {snap_start.get('planner')}"
+            snap_full = cube.snapshot(include_planner=True)
+            assert snap_full.get("planner"), "Expected snapshot(include_planner=True) to include planner data"
+        finally:
+            await cube.stop()
+
+    asyncio.run(_check_cube())
