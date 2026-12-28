@@ -673,7 +673,7 @@ def temporal_dedup_frames(
             keep_mask[kf] = True
             kf_count += 1
             if kf + 1 < end:
-                dots = torch.einsum("tnd,nd->tn", ft[kf + 1 : end], ft[kf])
+                dots = (ft[kf + 1 : end] * ft[kf].unsqueeze(0)).sum(dim=-1)
                 dots.mul_(inv_norm[kf + 1 : end]).mul_(inv_norm[kf])
                 torch.lt(dots, thresh, out=keep_mask[kf + 1 : end])
 
@@ -756,8 +756,9 @@ def pack_video_windows(
     padded_len = n_win * win
     if padded_len == t_kept:
         return packed_tokens.contiguous().view(n_win, win, d_dim), int(t_kept)
-    windows = packed_tokens.new_full((padded_len, d_dim), pad_value)
+    windows = packed_tokens.new_empty((padded_len, d_dim))
     windows[:t_kept].copy_(packed_tokens)
+    windows[t_kept:].fill_(pad_value)
     return windows.view(n_win, win, d_dim), int(t_kept)
 
 

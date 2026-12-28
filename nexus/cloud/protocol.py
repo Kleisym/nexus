@@ -155,28 +155,47 @@ SHM_REF_STRUCT = struct.Struct("<HII")  # shm_name_len(u16), offset(u32), length
 HOST_BOOT_ID = f"{os.getpid()}-{uuid.getnode():x}-{secrets.token_hex(4)}"
 
 _AESGCM_CLS: Any = None
+_CIPHER_CLS: Any = None
+_AES_ALG: Any = None
+_GCM_MODE: Any = None
 _AESGCM_CHECKED: bool = False
 _AESGCM_CACHE_LOCK = threading.Lock()
 _AESGCM_CACHE: dict[bytes, Any] = {}
+_AES_KEY_CACHE: dict[bytes, Any] = {}
+_GMAC_INCREMENTAL_THRESHOLD = 1024
+_SHM_SLOT_HDR_BYTES = 64
+_SHM_INUSE_OFF = 12
 
 
 def aes_gmac_available() -> bool:
-    """Return True if cryptography AESGCM is importable for NIST SP 800-38D GMAC."""
-    global _AESGCM_CLS, _AESGCM_CHECKED
+    """Return True if cryptography AESGCM/Cipher is importable for NIST SP 800-38D GMAC."""
+    global _AESGCM_CLS, _CIPHER_CLS, _AES_ALG, _GCM_MODE, _AESGCM_CHECKED
     if not _AESGCM_CHECKED:
         try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
             from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
             _AESGCM_CLS = AESGCM
+            _CIPHER_CLS = Cipher
+            _AES_ALG = algorithms.AES
+            _GCM_MODE = modes.GCM
         except Exception:
-            _AESGCM_CLS = None
+            try:
+                from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+                _AESGCM_CLS = AESGCM
+            except Exception:
+                _AESGCM_CLS = None
+            _CIPHER_CLS = None
+            _AES_ALG = None
+            _GCM_MODE = None
         _AESGCM_CHECKED = True
-    return _AESGCM_CLS is not None
+    return _AESGCM_CLS is not None or _CIPHER_CLS is not None
 
 
 def _get_aesgcm(session_key: bytes) -> Any | None:
     """Return a cached AESGCM instance bound to `session_key` (16/24/32 bytes)."""
-    if not aes_gmac_available() or len(session_key) not in (16, 24, 32):
+    if not aes_gmac_available() or _AESGCM_CLS is None or len(session_key) not in (16, 24, 32):
         return None
     with _AESGCM_CACHE_LOCK:
         inst = _AESGCM_CACHE.get(session_key)
@@ -186,6 +205,98 @@ def _get_aesgcm(session_key: bytes) -> Any | None:
             inst = _AESGCM_CLS(session_key)
             _AESGCM_CACHE[session_key] = inst
         return inst
+
+
+def _get_aes_alg(session_key: bytes) -> Any | None:
+    """Return a cached algorithms.AES key object for incremental zero-copy GMAC."""
+    if not aes_gmac_available() or _AES_ALG is None or len(session_key) not in (16, 24, 32):
+        return None
+    with _AESGCM_CACHE_LOCK:
+        alg = _AES_KEY_CACHE.get(session_key)
+        if alg is None:
+            if len(_AES_KEY_CACHE) >= 256:
+                _AES_KEY_CACHE.clear()
+            alg = _AES_ALG(session_key)
+            _AES_KEY_CACHE[session_key] = alg
+        return alg
+
+
+def _gmac_encrypt_tag(
+    session_key: bytes,
+    nonce: bytes,
+    aad: bytes,
+    chunks: Sequence[bytes | memoryview],
+) -> bytes | None:
+    """Compute NIST SP 800-38D AES-256-GMAC tag with zero-copy 2+-chunk path for >= 1 KiB."""
+    if not aes_gmac_available() or len(session_key) not in (16, 24, 32):
+        return None
+    total_len = sum(len(c) for c in chunks)
+    if total_len >= _GMAC_INCREMENTAL_THRESHOLD and _CIPHER_CLS is not None:
+        alg = _get_aes_alg(session_key)
+        if alg is not None:
+            enc = _CIPHER_CLS(alg, _GCM_MODE(nonce)).encryptor()
+            if aad:
+                enc.authenticate_additional_data(aad)
+            for ch in chunks:
+                if ch:
+                    enc.authenticate_additional_data(ch)
+            enc.finalize()
+            return enc.tag
+    aead = _get_aesgcm(session_key)
+    if aead is None:
+        return None
+    if len(chunks) == 1 and isinstance(chunks[0], bytes):
+        mac_aad = aad + chunks[0] if aad else chunks[0]
+    else:
+        buf = bytearray(aad)
+        for ch in chunks:
+            if ch:
+                buf.extend(ch)
+        mac_aad = bytes(buf)
+    return aead.encrypt(nonce, b"", mac_aad)
+
+
+def _gmac_verify_tag(
+    session_key: bytes,
+    nonce: bytes,
+    tag: bytes,
+    aad: bytes,
+    chunks: Sequence[bytes | memoryview],
+) -> bool:
+    """Verify NIST SP 800-38D AES-256-GMAC tag with zero-copy 2+-chunk path for >= 1 KiB."""
+    if not aes_gmac_available() or len(session_key) not in (16, 24, 32):
+        return False
+    total_len = sum(len(c) for c in chunks)
+    if total_len >= _GMAC_INCREMENTAL_THRESHOLD and _CIPHER_CLS is not None:
+        alg = _get_aes_alg(session_key)
+        if alg is not None:
+            try:
+                dec = _CIPHER_CLS(alg, _GCM_MODE(nonce, tag)).decryptor()
+                if aad:
+                    dec.authenticate_additional_data(aad)
+                for ch in chunks:
+                    if ch:
+                        dec.authenticate_additional_data(ch)
+                dec.finalize()
+                return True
+            except Exception:
+                return False
+    aead = _get_aesgcm(session_key)
+    if aead is None:
+        return False
+    if len(chunks) == 1 and isinstance(chunks[0], bytes):
+        mac_aad = aad + chunks[0] if aad else chunks[0]
+    else:
+        buf = bytearray(aad)
+        for ch in chunks:
+            if ch:
+                buf.extend(ch)
+        mac_aad = bytes(buf)
+    try:
+        aead.decrypt(nonce, tag, mac_aad)
+        return True
+    except Exception:
+        return False
 
 
 def gmac_nonce(direction: int, req_id: int) -> bytes:
@@ -210,12 +321,15 @@ def unpack_shm_ref(payload: bytes | memoryview) -> tuple[str, int, int]:
 
 
 class ShmRingSlab:
-    """Persistent same-host shared-memory ring slab with deterministic unlink cleanup."""
+    """Persistent same-host shared-memory ring slab with wrap-safe slot reservation."""
 
     def __init__(self, *, name: str | None = None, size: int = DEFAULT_SHM_SLAB_BYTES, create: bool = True) -> None:
         self.size = max(4096, int(size))
         self._lock = threading.Lock()
-        self._cursor = 0
+        self._cursor = _SHM_SLOT_HDR_BYTES
+        self._next_gen = 1
+        # gen -> (slot_start, slot_end, reader_releases, owner_tag)
+        self._inflight: dict[int, tuple[int, int, bool, int]] = {}
         self._owner = bool(create)
         self._closed = False
         if create:
@@ -228,29 +342,115 @@ class ShmRingSlab:
             self.size = int(self._shm.size)
         self.name: str = str(self._shm.name)
 
-    def write(self, parts: Sequence[bytes | memoryview]) -> tuple[int, int] | None:
-        """Write scatter-gather bytes into ring slab; returns `(offset, length)` or None if too big."""
+    def _prune_reader_freed_locked(self, buf: Any) -> None:
+        if not self._inflight:
+            return
+        freed: list[int] = []
+        for gen, (s_start, _s_end, reader_rel, _owner_tag) in self._inflight.items():
+            if reader_rel and struct.unpack_from("<I", buf, s_start + _SHM_INUSE_OFF)[0] == 0:
+                freed.append(gen)
+        for gen in freed:
+            self._inflight.pop(gen, None)
+
+    def write_slot(
+        self,
+        parts: Sequence[bytes | memoryview],
+        *,
+        reserve: bool = True,
+        reader_releases: bool = False,
+        owner_tag: int = 0,
+    ) -> tuple[int, int, int] | None:
+        """Write scatter-gather bytes into a reserved aligned slot -> `(offset, length, gen)`."""
         total = sum(len(p) for p in parts)
-        if total <= 0 or total > self.size // 2:
+        span = _SHM_SLOT_HDR_BYTES + ((total + 63) & ~63)
+        if total <= 0 or total > self.size // 2 or span > (self.size - _SHM_SLOT_HDR_BYTES):
             return None
         with self._lock:
             if self._closed or self._shm.buf is None:
                 return None
-            # 64-byte align slot start and wrap cleanly to offset 0 when needed.
-            off = (self._cursor + 63) & ~63
-            if off + total > self.size:
-                off = 0
-            pos = off
             buf = self._shm.buf
+            self._prune_reader_freed_locked(buf)
+
+            min_start = _SHM_SLOT_HDR_BYTES
+            start_cand = (self._cursor + 63) & ~63
+            if start_cand < min_start or start_cand + span > self.size:
+                start_cand = min_start
+
+            slot_start = -1
+            cand = start_cand
+            wrapped = False
+            max_iters = len(self._inflight) + 3
+            for _ in range(max_iters):
+                if cand + span > self.size:
+                    if wrapped:
+                        break
+                    cand = min_start
+                    wrapped = True
+                    continue
+                if wrapped and cand >= start_cand:
+                    break
+                c_end = cand + span
+                overlap_end = -1
+                for s_start, s_end, _rr, _ot in self._inflight.values():
+                    if cand < s_end and c_end > s_start:
+                        if s_end > overlap_end:
+                            overlap_end = s_end
+                if overlap_end < 0:
+                    slot_start = cand
+                    break
+                cand = (overlap_end + 63) & ~63
+
+            if slot_start < 0:
+                return None
+
+            gen = self._next_gen
+            self._next_gen += 1
+            struct.pack_into("<QII", buf, slot_start, gen & 0xFFFFFFFFFFFFFFFF, total, 1)
+            data_off = slot_start + _SHM_SLOT_HDR_BYTES
+            pos = data_off
             for p in parts:
                 n = len(p)
                 if n > 0:
                     buf[pos : pos + n] = p
                     pos += n
-            self._cursor = (pos + 63) & ~63
-            if self._cursor >= self.size:
-                self._cursor = 0
-            return off, total
+            slot_end = slot_start + span
+            self._cursor = min_start if slot_end >= self.size else slot_end
+            if reserve:
+                self._inflight[gen] = (slot_start, slot_end, bool(reader_releases), int(owner_tag))
+            return data_off, total, gen
+
+    def write(self, parts: Sequence[bytes | memoryview]) -> tuple[int, int] | None:
+        """Write scatter-gather bytes into ring slab; returns `(offset, length)` or None if too big."""
+        slot = self.write_slot(parts, reserve=False)
+        if slot is None:
+            return None
+        return slot[0], slot[1]
+
+    def release_gen(self, gen: int) -> None:
+        """Release a writer-reserved inflight slot by monotonic generation tag."""
+        with self._lock:
+            rec = self._inflight.pop(gen, None)
+            if rec is not None and not self._closed and self._shm.buf is not None:
+                struct.pack_into("<I", self._shm.buf, rec[0] + _SHM_INUSE_OFF, 0)
+
+    def release_owner(self, owner_tag: int) -> None:
+        """Release all inflight slots owned by a closed connection/tag."""
+        ot = int(owner_tag)
+        with self._lock:
+            drop = [g for g, rec in self._inflight.items() if rec[3] == ot]
+            for g in drop:
+                rec = self._inflight.pop(g)
+                if not self._closed and self._shm.buf is not None:
+                    struct.pack_into("<I", self._shm.buf, rec[0] + _SHM_INUSE_OFF, 0)
+
+    def mark_slot_free(self, offset: int) -> None:
+        """Signal from reader side that a shared-memory payload slice has been copied."""
+        with self._lock:
+            if self._closed or self._shm.buf is None:
+                return
+            slot_start = int(offset) - _SHM_SLOT_HDR_BYTES
+            if 0 <= slot_start and slot_start + _SHM_SLOT_HDR_BYTES <= self.size:
+                struct.pack_into("<I", self._shm.buf, slot_start + _SHM_INUSE_OFF, 0)
 
     def read_bytes(self, offset: int, length: int) -> bytes:
         if offset < 0 or length < 0 or offset + length > self.size or self._shm.buf is None:
@@ -267,6 +467,7 @@ class ShmRingSlab:
             if self._closed:
                 return
             self._closed = True
+            self._inflight.clear()
             shm = self._shm
         try:
             shm.close()
@@ -505,11 +706,10 @@ def sign_frame_payload(
     mv = memoryview(payload)
     if session_key is not None:
         if mac_scheme == "aes_gmac" and nonce is not None and len(nonce) == AES_GMAC_NONCE_BYTES:
-            aead = _get_aesgcm(session_key)
-            if aead is not None:
+            chunks = (mac_data,) if mac_data is not None else (mv,)
+            tag = _gmac_encrypt_tag(session_key, nonce, aad, chunks)
+            if tag is not None:
                 raw = payload if isinstance(payload, bytes) else mv.tobytes()
-                mac_src = mac_data if mac_data is not None else (aad + raw)
-                tag = aead.encrypt(nonce, b"", mac_src if isinstance(mac_src, bytes) else bytes(mac_src))
                 return bytes((SIG_SCHEME_AES_GMAC,)) + nonce + tag + raw, True
         h = hmac.new(session_key, aad, hashlib.sha256)
         if mac_data is not None:
@@ -542,16 +742,9 @@ def sign_frame_payload_parts(
     non_empty = tuple(p for p in payload_parts if p)
     if session_key is not None:
         if mac_scheme == "aes_gmac" and nonce is not None and len(nonce) == AES_GMAC_NONCE_BYTES:
-            aead = _get_aesgcm(session_key)
-            if aead is not None:
-                if mac_data is not None:
-                    mac_aad = aad + (mac_data if isinstance(mac_data, bytes) else bytes(mac_data))
-                else:
-                    buf = bytearray(aad)
-                    for part in non_empty:
-                        buf.extend(part)
-                    mac_aad = bytes(buf)
-                tag = aead.encrypt(nonce, b"", mac_aad)
+            chunks = (mac_data,) if mac_data is not None else non_empty
+            tag = _gmac_encrypt_tag(session_key, nonce, aad, chunks)
+            if tag is not None:
                 prefix = bytes((SIG_SCHEME_AES_GMAC,)) + nonce + tag
                 return (prefix, *non_empty), True
         h = hmac.new(session_key, aad, hashlib.sha256)
@@ -603,22 +796,14 @@ def verify_frame_payload(
         hdr_sz = 1 + AES_GMAC_NONCE_BYTES + AES_GMAC_TAG_BYTES
         if len(mv) < hdr_sz or session_key is None:
             return b"", False
-        aead = _get_aesgcm(session_key)
-        if aead is None:
-            return b"", False
         nonce = mv[1 : 1 + AES_GMAC_NONCE_BYTES].tobytes()
         tag = mv[1 + AES_GMAC_NONCE_BYTES : hdr_sz].tobytes()
         body_mv = mv[hdr_sz:]
         resolved = mac_data_resolver(body_mv) if mac_data_resolver is not None else None
-        if resolved is not None:
-            mac_aad = aad + (resolved if isinstance(resolved, bytes) else bytes(resolved))
-        else:
-            mac_aad = aad + body_mv.tobytes()
-        try:
-            aead.decrypt(nonce, tag, mac_aad)
+        chunks = (resolved,) if resolved is not None else (body_mv,)
+        if _gmac_verify_tag(session_key, nonce, tag, aad, chunks):
             return (body_mv if zero_copy else body_mv.tobytes()), True
-        except Exception:
-            return b"", False
+        return b"", False
     if scheme == SIG_SCHEME_HMAC_SHA256:
         if len(mv) < 1 + HMAC_TAG_BYTES or session_key is None:
             return b"", False

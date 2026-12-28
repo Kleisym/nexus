@@ -455,7 +455,7 @@ inline DetectedCpuTopology detect_cpu_topology() noexcept {
                 RelationProcessorCore,
                 reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
                 &req_bytes)) {
-            struct CoreRec { uint8_t eff; uint32_t logical; };
+            struct CoreRec { uint8_t eff; uint32_t logical; std::vector<int32_t> g0_cpus; };
             std::vector<CoreRec> recs;
             recs.reserve(64u);
             uint8_t min_eff = 255u;
@@ -468,11 +468,20 @@ inline DetectedCpuTopology detect_cpu_topology() noexcept {
                 if (item->Relationship == RelationProcessorCore) {
                     const uint8_t eff = static_cast<uint8_t>(item->Processor.EfficiencyClass);
                     uint32_t cnt = 0u;
+                    std::vector<int32_t> g0_cpus;
                     for (WORD gi = 0u; gi < item->Processor.GroupCount; ++gi) {
-                        cnt += static_cast<uint32_t>(std::popcount(static_cast<uint64_t>(item->Processor.GroupMask[gi].Mask)));
+                        uint64_t gmask = static_cast<uint64_t>(item->Processor.GroupMask[gi].Mask);
+                        cnt += static_cast<uint32_t>(std::popcount(gmask));
+                        if (gi == 0u && item->Processor.GroupMask[gi].Group == 0u) {
+                            while (gmask != 0ull) {
+                                const int32_t cid = static_cast<int32_t>(std::countr_zero(gmask));
+                                g0_cpus.push_back(cid);
+                                gmask &= (gmask - 1ull);
+                            }
+                        }
                     }
                     if (cnt == 0u) cnt = 1u;
-                    recs.push_back({eff, cnt});
+                    recs.push_back({eff, cnt, std::move(g0_cpus)});
                     total_logical += cnt;
                     if (eff < min_eff) min_eff = eff;
                     if (eff > max_eff) max_eff = eff;
@@ -484,8 +493,12 @@ inline DetectedCpuTopology detect_cpu_topology() noexcept {
                 if (max_eff > min_eff) {
                     uint32_t big_cnt = 0u;
                     for (const auto& cr : recs) {
-                        if (cr.eff == max_eff) big_cnt += cr.logical;
+                        if (cr.eff == max_eff) {
+                            big_cnt += cr.logical;
+                            for (int32_t cid : cr.g0_cpus) out.big_cpu_ids.push_back(cid);
+                        }
                     }
+                    std::sort(out.big_cpu_ids.begin(), out.big_cpu_ids.end());
                     if (big_cnt >= 1u && big_cnt < total_logical) {
                         out.info.big_cores = big_cnt;
                         out.info.little_cores = total_logical - big_cnt;
@@ -697,13 +710,13 @@ public:
     }
 
     // Dispatches [0, total_items) across threads when total_items >= min_par_items.
-    // Callback receives (tid, active_nt, beg, end). Uses no dummy padding.
+    // Callback receives (tid, active_nt, beg, end). Static contiguous slice per tid.
     void parallel_for_tid_min(
         uint32_t total_items,
         uint32_t min_par_items,
         const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
     ) {
-        parallel_for_tid_cap(total_items, min_par_items, num_threads_, fn);
+        parallel_for_tid_cap(total_items, min_par_items, num_threads_, false, fn);
     }
 
     // Decode-tuned dispatch: under AUTO or BIG_ONLY on heterogeneous big.LITTLE SoCs,
@@ -714,10 +727,11 @@ public:
         const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
     ) {
         const int32_t cap = decode_threads_.load(std::memory_order_acquire);
-        parallel_for_tid_cap(total_items, min_par_items, cap, fn);
+        parallel_for_tid_cap(total_items, min_par_items, cap, false, fn);
     }
 
     // Dispatches [0, total_items) across threads; callback receives (tid, active_nt, beg, end).
+    // Static contiguous slice per tid (safe for callers relying on single call per tid).
     void parallel_for_tid(
         uint32_t total_items,
         const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
@@ -727,13 +741,13 @@ public:
 
     template <typename Fn>
     void parallel_for_min(uint32_t total_items, uint32_t min_par_items, Fn&& fn) {
-        parallel_for_tid_min(total_items, min_par_items, [&](int32_t, int32_t, uint32_t beg, uint32_t end) {
+        parallel_for_tid_cap(total_items, min_par_items, num_threads_, false, [&](int32_t, int32_t, uint32_t beg, uint32_t end) {
             fn(beg, end);
         });
     }
 
     void parallel_for(uint32_t total_items, const std::function<void(uint32_t, uint32_t)>& fn) {
-        parallel_for_tid_min(total_items, 32u, [&](int32_t, int32_t, uint32_t beg, uint32_t end) {
+        parallel_for_tid_cap(total_items, 32u, num_threads_, false, [&](int32_t, int32_t, uint32_t beg, uint32_t end) {
             fn(beg, end);
         });
     }
@@ -773,6 +787,31 @@ private:
             for (uint32_t cid = 0u; cid < lim; ++cid) CPU_SET(static_cast<int>(cid), &set);
         }
         (void)::sched_setaffinity(0, sizeof(set), &set); // best-effort; ignore EPERM silently
+#elif defined(_WIN32)
+        if (topo_.is_heterogeneous == 0u || big_cpu_ids_.empty()) return;
+        const int32_t pol = core_policy_.load(std::memory_order_acquire);
+        const uint32_t max_bits = static_cast<uint32_t>(sizeof(DWORD_PTR) * 8u);
+        DWORD_PTR mask = 0;
+        if (pol == 0 || pol == 1) {
+            if (tid >= 0 && static_cast<size_t>(tid) < big_cpu_ids_.size()) {
+                const int32_t cid = big_cpu_ids_[static_cast<size_t>(tid)];
+                if (cid >= 0 && static_cast<uint32_t>(cid) < max_bits) {
+                    mask = (static_cast<DWORD_PTR>(1) << cid);
+                }
+            } else {
+                for (int32_t cid : big_cpu_ids_) {
+                    if (cid >= 0 && static_cast<uint32_t>(cid) < max_bits) {
+                        mask |= (static_cast<DWORD_PTR>(1) << cid);
+                    }
+                }
+            }
+        } else {
+            const uint32_t lim = std::min<uint32_t>(topo_.total_cores, max_bits);
+            mask = (lim >= max_bits) ? (~static_cast<DWORD_PTR>(0)) : ((static_cast<DWORD_PTR>(1) << lim) - 1u);
+        }
+        if (mask != 0) {
+            (void)::SetThreadAffinityMask(::GetCurrentThread(), mask);
+        }
 #else
         (void)tid;
 #endif
@@ -782,6 +821,7 @@ private:
         uint32_t total_items,
         uint32_t min_par_items,
         int32_t max_nt,
+        bool dynamic_chunks,
         const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
     ) {
         if (total_items == 0u) return;
@@ -797,9 +837,14 @@ private:
             fn(0, 1, 0u, total_items);
             return;
         }
+        const uint32_t chunk = (dynamic_chunks && total_items >= 64u && total_items <= 0xC0000000u)
+            ? std::max<uint32_t>(8u, total_items / static_cast<uint32_t>(nt * 8))
+            : 0u;
         current_fn_ = &fn;
         current_total_ = total_items;
         active_workers_ = nt;
+        chunk_size_ = chunk;
+        next_tile_.store(0u, std::memory_order_relaxed);
         pending_.store(nt - 1, std::memory_order_release);
         gen_.fetch_add(1u, std::memory_order_seq_cst);
         if (sleeping_.load(std::memory_order_seq_cst) > 0) {
@@ -807,7 +852,7 @@ private:
             wake_cv_.notify_all();
         }
 
-        run_chunk(0, nt, total_items, fn);
+        run_chunk(0, nt, total_items, chunk, fn);
 
         uint32_t spins = 0u;
         while (pending_.load(std::memory_order_acquire) > 0) {
@@ -820,12 +865,22 @@ private:
         current_fn_ = nullptr;
     }
 
-    static void run_chunk(
+    void run_chunk(
         int32_t tid,
         int32_t nt,
         uint32_t total,
+        uint32_t chunk,
         const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
     ) {
+        if (chunk > 0u) {
+            while (true) {
+                const uint32_t beg = next_tile_.fetch_add(chunk, std::memory_order_relaxed);
+                if (beg >= total) break;
+                const uint32_t end = (total - beg > chunk) ? (beg + chunk) : total;
+                fn(tid, nt, beg, end);
+            }
+            return;
+        }
         const uint32_t beg = static_cast<uint32_t>((static_cast<uint64_t>(total) * static_cast<uint64_t>(tid)) / static_cast<uint64_t>(nt));
         const uint32_t end = static_cast<uint32_t>((static_cast<uint64_t>(total) * static_cast<uint64_t>(tid + 1)) / static_cast<uint64_t>(nt));
         if (beg < end) fn(tid, nt, beg, end);
@@ -865,7 +920,7 @@ private:
             seen_gen = cur_gen;
 
             if (tid < active_workers_ && current_fn_ != nullptr) {
-                run_chunk(tid, active_workers_, current_total_, *current_fn_);
+                run_chunk(tid, active_workers_, current_total_, chunk_size_, *current_fn_);
                 pending_.fetch_sub(1, std::memory_order_release);
             }
         }
@@ -892,13 +947,15 @@ private:
     std::vector<int32_t> big_cpu_ids_;
     bool explicit_env_threads_ = false;
     bool explicit_env_policy_ = false;
-    std::atomic<int32_t> core_policy_{0};
-    std::atomic<int32_t> decode_threads_{1};
-    int32_t num_threads_ = 1;
-    std::atomic<bool> stop_{false};
-    const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>* current_fn_ = nullptr;
-    uint32_t current_total_ = 0;
-    int32_t active_workers_ = 0;
+    alignas(64) std::atomic<int32_t> core_policy_{0};
+    alignas(64) std::atomic<int32_t> decode_threads_{1};
+    alignas(64) int32_t num_threads_ = 1;
+    alignas(64) std::atomic<bool> stop_{false};
+    alignas(64) const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>* current_fn_ = nullptr;
+    alignas(64) uint32_t current_total_ = 0;
+    alignas(64) int32_t active_workers_ = 0;
+    alignas(64) uint32_t chunk_size_ = 0;
+    alignas(64) std::atomic<uint32_t> next_tile_{0};
     alignas(64) std::atomic<uint64_t> gen_{0};
     alignas(64) std::atomic<uint64_t> affinity_gen_{0};
     alignas(64) std::atomic<int32_t> pending_{0};

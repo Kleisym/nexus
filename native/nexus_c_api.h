@@ -1,6 +1,6 @@
 #pragma once
 /*
- * NEXUS v33.0 NOVA Native C++20 Engine (nexus_core)
+ * NEXUS v35.0 QUASAR Native C++20 Engine (nexus_core)
  *
  * Bit-Exact Progressive BF16 Engine:
  *   - BF16-X4  (q=2, p=1, G=32): 4.25 bpw Core + exact Plane B (~11.0-11.9 bpw total)
@@ -297,6 +297,12 @@ NEXUS_API int32_t nexus_sparse_ffn_f32(
 /* ============================================================================
  * v28.0 Nexter v5.0 Hyper-Storage & Zero-Loss Kernels
  * ============================================================================ */
+
+NEXUS_API int32_t nexus_f32_to_bf16_u16(
+    const float* src,
+    uint64_t count,
+    uint16_t* dst
+);
 
 NEXUS_API int32_t nexus_zexp_split_bf16(
     const uint16_t* src_bf16,
@@ -845,6 +851,24 @@ NEXUS_API int32_t nexus_ggml_try_swiglu_f32(
     const float* up_f32,
     size_t n,
     float* out_f32
+);
+
+/* Gate-first activation-sparse Q4_0 SwiGLU FFN drop-in bridge for llama.cpp/ggml.
+ * Returns 1 if executed by NEXUS, 0 if hidden%32 != 0 (fallback), <0 on error.
+ */
+NEXUS_API int32_t nexus_ggml_try_sparse_ffn_q4_0_f32(
+    const void* w_gate_q4,
+    const void* w_up_q4,
+    const void* w_down_cols_q4,
+    const float* up_row_norms_or_null,
+    uint32_t hidden,
+    uint32_t inter,
+    const float* x_f32,
+    uint32_t M,
+    float tau_gate,
+    float tau_out,
+    float* y_f32,
+    uint64_t* out_active_neurons_or_null
 );
 
 NEXUS_API int32_t nexus_ggml_supports_type(int32_t ggml_w_type);

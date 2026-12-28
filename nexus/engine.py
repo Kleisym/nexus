@@ -1657,6 +1657,7 @@ class NexusSession:
                         kv.truncate_to(lcp)
                 del self._cached_ids[lcp:]
 
+        live_h: Optional[np.ndarray] = None
         if use_kv:
             _sync_kv_lcp(seq[:-1])
             feed0 = seq[len(self._cached_ids) :]
@@ -1666,7 +1667,8 @@ class NexusSession:
                 )
                 self._cached_ids.extend(feed0)
                 pos = len(self._cached_ids)
-                first_tok, _first_logit = self.engine.certified_greedy_next(h0[-1], topk=1)
+                live_h = np.asarray(h0[-1], dtype=np.float32)
+                first_tok, _first_logit = self.engine.certified_greedy_next(live_h, topk=1)
                 if not np.isfinite(_first_logit):
                     self.guard.check_logits(np.array([_first_logit], dtype=np.float32))
                     self.engine.refresh_certificate(self.guard)
@@ -1695,6 +1697,8 @@ class NexusSession:
         if self.spec_engine.sam is not self.spec_engine.hyper_sam.live_sam:
             self.spec_engine.sam.reset()
             self.spec_engine.sam.extend_many(list(seq))
+        if live_h is not None and self.spec_engine.enable_eagle and live_h.shape[-1] == self.spec_engine.eagle_dim:
+            self.spec_engine._last_hidden = live_h
 
         def _emit_checked(tok: int) -> tuple[bool, Optional[StreamDelta], bool]:
             nonlocal prev_t, emitted_idx
@@ -1845,7 +1849,10 @@ class NexusSession:
                         )
                         self._cached_ids.append(last_tok)
                         pos += 1
-                        next_tok, next_val = self.engine.certified_greedy_next(h_step[-1], topk=1)
+                        live_h = np.asarray(h_step[-1], dtype=np.float32)
+                        if self.spec_engine.enable_eagle and live_h.shape[-1] == self.spec_engine.eagle_dim:
+                            self.spec_engine._last_hidden = live_h
+                        next_tok, next_val = self.engine.certified_greedy_next(live_h, topk=1)
                         if not np.isfinite(next_val):
                             stop_stream = True
                             break

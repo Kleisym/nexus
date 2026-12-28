@@ -25,7 +25,7 @@ import socket
 import struct
 import time
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
@@ -244,6 +244,8 @@ class NexusCloudCoordinator:
         )
         peer.reader_task = asyncio.create_task(self._peer_reader_loop(peer))
         self.peers[node_id] = peer
+        if peer.same_host:
+            self._ensure_shm_tx()
         if self.require_auth:
             await self.authenticate_peer(node_id, timeout=timeout)
         _crdt_upsert_peer_safe(self.crdt, node_id, {"node_id": node_id, "host": host, "port": port, "alive": True})
@@ -295,7 +297,8 @@ class NexusCloudCoordinator:
         timeout: float = 15.0,
         traffic_kind: str | None = None,
         _shm_ref_override: tuple[bytes, memoryview] | None = None,
-    ) -> tuple[Nxc2Header, bytes | memoryview]:
+        _shm_consumer: Callable[[bytes | memoryview], Any] | None = None,
+    ) -> tuple[Nxc2Header, Any]:
         if not peer.alive or peer.writer is None:
             raise ConnectionError(f"Peer {peer.node_id} is quarantined")
 
@@ -310,6 +313,8 @@ class NexusCloudCoordinator:
         eff_ctrl = int(ctrl_flags)
         eff_payload: bytes | memoryview = payload
         eff_parts: Sequence[bytes | memoryview] | None = payload_parts
+        local_tx_slab: ShmRingSlab | None = None
+        local_tx_gen: int | None = None
 
         if _shm_ref_override is not None:
             eff_ctrl |= FLAG_SHM_REF
@@ -324,9 +329,10 @@ class NexusCloudCoordinator:
             raw_len = sum(len(p) for p in src_parts)
             if raw_len >= SHM_THRESHOLD_BYTES:
                 slab = self._ensure_shm_tx()
-                slot = slab.write(src_parts)
+                slot = slab.write_slot(src_parts, reserve=True)
                 if slot is not None:
-                    off, sz = slot
+                    off, sz, local_tx_gen = slot
+                    local_tx_slab = slab
                     eff_ctrl |= FLAG_SHM_REF
                     eff_payload = pack_shm_ref(slab.name, off, sz)
                     eff_parts = None
@@ -376,6 +382,8 @@ class NexusCloudCoordinator:
         peer.inflight += 1
         timer: asyncio.TimerHandle | None = None
         resolved_shm: bytes | memoryview | None = None
+        rx_shm_slab: ShmRingSlab | None = None
+        rx_shm_off: int = -1
         try:
             async with peer.write_lock:
                 write_frame_parts(peer.writer, parts, body_len)
@@ -396,11 +404,13 @@ class NexusCloudCoordinator:
             rsp_hdr, rsp_body = await fut
 
             def _resolve_rsp_mac(body_ref: bytes | memoryview) -> bytes | memoryview | None:
-                nonlocal resolved_shm
+                nonlocal resolved_shm, rx_shm_slab, rx_shm_off
                 if not rsp_hdr.is_shm_ref:
                     return None
                 s_name, s_off, s_len = unpack_shm_ref(body_ref)
-                resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_view(s_off, s_len)
+                rx_shm_slab = open_cached_shm(self._shm_rx_cache, s_name)
+                rx_shm_off = s_off
+                resolved_shm = rx_shm_slab.read_view(s_off, s_len)
                 return resolved_shm
 
             if use_session_key is not None and rsp_hdr.is_signed:
@@ -420,19 +430,19 @@ class NexusCloudCoordinator:
             if rsp_hdr.is_shm_ref:
                 if resolved_shm is None:
                     s_name, s_off, s_len = unpack_shm_ref(rsp_body)
-                    resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_view(s_off, s_len)
-                # OP_NXAR_GET copies once into immutable bytes inside unpack_nxar_get_response.
-                if op == OP_NXAR_GET:
-                    rsp_body = resolved_shm
-                    resolved_shm = None
+                    rx_shm_slab = open_cached_shm(self._shm_rx_cache, s_name)
+                    rx_shm_off = s_off
+                    resolved_shm = rx_shm_slab.read_view(s_off, s_len)
+                if rsp_hdr.flags & FLAG_ERR:
+                    err_preview = bytes(resolved_shm[:160])
+                    raise RuntimeError(
+                        f"Peer {peer.node_id} returned status={rsp_hdr.status}: {err_preview!r}"
+                    )
+                if _shm_consumer is not None:
+                    rsp_body = _shm_consumer(resolved_shm)
                 else:
                     rsp_body = bytes(resolved_shm)
-                    if isinstance(resolved_shm, memoryview):
-                        resolved_shm.release()
-                        resolved_shm = None
-            elif isinstance(resolved_shm, memoryview):
-                resolved_shm.release()
-                resolved_shm = None
+                return rsp_hdr, rsp_body
             if rsp_hdr.flags & FLAG_ERR:
                 err_preview = bytes(rsp_body[:160])
                 if isinstance(rsp_body, memoryview):
@@ -440,14 +450,24 @@ class NexusCloudCoordinator:
                 raise RuntimeError(
                     f"Peer {peer.node_id} returned status={rsp_hdr.status}: {err_preview!r}"
                 )
+            if _shm_consumer is not None:
+                consumed = _shm_consumer(rsp_body)
+                if isinstance(rsp_body, memoryview):
+                    rsp_body.release()
+                return rsp_hdr, consumed
             return rsp_hdr, rsp_body
         except Exception:
-            if isinstance(resolved_shm, memoryview):
-                resolved_shm.release()
             peer.pending.pop(rid, None)
             self._req_traffic_kind.pop((peer.node_id, rid), None)
             raise
         finally:
+            if isinstance(resolved_shm, memoryview):
+                resolved_shm.release()
+                resolved_shm = None
+            if rx_shm_slab is not None and rx_shm_off >= 0:
+                rx_shm_slab.mark_slot_free(rx_shm_off)
+            if local_tx_slab is not None and local_tx_gen is not None:
+                local_tx_slab.release_gen(local_tx_gen)
             if timer is not None:
                 timer.cancel()
             peer.inflight = max(0, peer.inflight - 1)
@@ -467,6 +487,7 @@ class NexusCloudCoordinator:
         ticket = session_ticket if session_ticket is not None else peer.session_ticket
         transcript = f"{self.node_id}|{nonce}|{ts:.3f}".encode("utf-8")
 
+        is_local = peer.host in LOCAL_HOST_NAMES
         req: dict[str, Any] = {
             "node_id": self.node_id,
             "nonce": nonce,
@@ -474,8 +495,10 @@ class NexusCloudCoordinator:
             "scopes": list(scopes),
             "mac_scheme": "aes_gmac" if aes_gmac_available() else "hmac_sha256",
             "host_boot_id": HOST_BOOT_ID,
-            "local_host": peer.host in LOCAL_HOST_NAMES,
+            "local_host": is_local,
         }
+        if is_local:
+            req["shm_tx_name"] = self._ensure_shm_tx().name
         if ticket:
             req["session_ticket"] = ticket
         ikm = b""
@@ -519,11 +542,18 @@ class NexusCloudCoordinator:
         neg_scheme = str(rsp.get("mac_scheme", "hmac_sha256"))
         peer.mac_scheme = "aes_gmac" if (neg_scheme == "aes_gmac" and aes_gmac_available()) else "hmac_sha256"
         peer.same_host = bool(rsp.get("same_host", False) and peer.host in LOCAL_HOST_NAMES)
+        if peer.same_host:
+            shm_rx_name = rsp.get("shm_tx_name")
+            if shm_rx_name:
+                try:
+                    open_cached_shm(self._shm_rx_cache, str(shm_rx_name))
+                except Exception:
+                    pass
         peer.cap_token = rsp.get("capability_token")
         peer.session_ticket = rsp.get("session_ticket") or peer.session_ticket
         peer.authenticated = True
         peer.last_rtt_ms = rtt_ms
-        # Consume piggybacked capabilities, telemetry, and CRDT digest if provided.
+        # Consume piggybacked capabilities, telemetry, and initial CRDT entries if provided.
         caps = rsp.get("capabilities")
         if isinstance(caps, dict):
             caps["alive"] = True
@@ -533,6 +563,9 @@ class NexusCloudCoordinator:
         if isinstance(tel, dict):
             tel["alive"] = True
             peer.last_telemetry = tel
+        crdt_entries = rsp.get("crdt_entries")
+        if isinstance(crdt_entries, dict) and crdt_entries:
+            _crdt_merge_safe(self.crdt, crdt_entries)
         return rsp
 
     def select_peer_po2c(self, candidates: Sequence[str] | None = None) -> str:
@@ -575,19 +608,23 @@ class NexusCloudCoordinator:
         sb = (pb.inflight, pb.last_rtt_ms, float(pb.last_telemetry.get("ram_used_mb", 0.0)))
         return a if sa <= sb else b
 
-    async def sync_crdt_all(self) -> dict[str, Any]:
-        """2-round digest-first CRDT gossip across all alive peers."""
+    async def sync_crdt_all(self, *, push_first: bool = False) -> dict[str, Any]:
+        """Digest-first CRDT gossip (or 1-round push-first on startup) across alive peers."""
         alive_ids = [nid for nid, p in self.peers.items() if p.alive]
         if not alive_ids:
             return {"digest": _crdt_digest_safe(self.crdt), "rounds": 0, "peers_synced": 0, "short_circuited": 0}
 
-        # Round 1: digest probe
         local_digest = _crdt_digest_safe(self.crdt)
-        probe_payload = json.dumps({"digest": local_digest}).encode("utf-8")
+        if push_first:
+            r1_payload = json.dumps(
+                {"digest": local_digest, "entries": _crdt_snapshot_safe(self.crdt)}
+            ).encode("utf-8")
+        else:
+            r1_payload = json.dumps({"digest": local_digest}).encode("utf-8")
 
         async def _probe(nid: str) -> tuple[str, dict[str, Any] | None]:
             try:
-                _, body = await self._rpc(self.peers[nid], op=OP_CRDT_GOSSIP, payload=probe_payload, timeout=3.0)
+                _, body = await self._rpc(self.peers[nid], op=OP_CRDT_GOSSIP, payload=r1_payload, timeout=3.0)
                 return nid, json.loads(bytes(body).decode("utf-8"))
             except Exception:
                 return nid, None
@@ -608,7 +645,7 @@ class NexusCloudCoordinator:
 
         final_digest = _crdt_digest_safe(self.crdt)
         rounds = 1
-        # Round 2: push merged state to any peers whose digest differed
+        # Round 2: push merged state only if any peer differed or merged state changed.
         if out_of_sync or final_digest != local_digest:
             rounds = 2
             targets = alive_ids if final_digest != local_digest else out_of_sync
@@ -651,13 +688,16 @@ class NexusCloudCoordinator:
         parts: tuple[bytes | memoryview, ...] = (meta_hdr, key_b, desc_mv, blob_mv)
         raw_len = len(meta_hdr) + len(key_b) + len(desc_mv) + len(blob_mv)
         shm_override: tuple[bytes, memoryview] | None = None
+        shared_tx_slab: ShmRingSlab | None = None
+        shared_tx_gen: int | None = None
         if raw_len >= SHM_THRESHOLD_BYTES and any(
             nid in self.peers and self.peers[nid].same_host for nid in targets
         ):
             slab = self._ensure_shm_tx()
-            slot = slab.write(parts)
+            slot = slab.write_slot(parts, reserve=True)
             if slot is not None:
-                off, sz = slot
+                off, sz, shared_tx_gen = slot
+                shared_tx_slab = slab
                 # Write SHM slot once; _rpc still authenticates each replica with its own (req_id, nonce, aad, session_key).
                 shm_override = (pack_shm_ref(slab.name, off, sz), slab.read_view(off, sz))
         try:
@@ -677,6 +717,8 @@ class NexusCloudCoordinator:
         finally:
             if shm_override is not None:
                 shm_override[1].release()
+            if shared_tx_slab is not None and shared_tx_gen is not None:
+                shared_tx_slab.release_gen(shared_tx_gen)
         self.nxar_placement[key] = targets
         if hasattr(self.crdt, "add_shard_owner") and callable(self.crdt.add_shard_owner):
             for t_nid in targets:
@@ -699,14 +741,15 @@ class NexusCloudCoordinator:
             if peer is None or not peer.alive:
                 continue
             try:
-                _, body = await self._rpc(
-                    peer, op=OP_NXAR_GET, payload=key.encode("utf-8"), timeout=15.0, traffic_kind="infer"
+                _, parsed = await self._rpc(
+                    peer,
+                    op=OP_NXAR_GET,
+                    payload=key.encode("utf-8"),
+                    timeout=15.0,
+                    traffic_kind="infer",
+                    _shm_consumer=unpack_nxar_get_response,
                 )
-                try:
-                    return unpack_nxar_get_response(body)
-                finally:
-                    if isinstance(body, memoryview):
-                        body.release()
+                return parsed
             except Exception as exc:
                 last_err = exc
         if self.local_vault is not None:

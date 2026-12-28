@@ -1198,7 +1198,7 @@ class _AcceleratedBlockWrapper(nn.Module):
         key = f"blk_{self.block_idx}"
         if acc._step_skip_active and not acc._step_level_active and t_in is not None and acc.forecaster.can_forecast(key):
             fb_before = acc.forecaster.non_finite_fallbacks
-            y_pred = acc.forecaster.forecast_add(key, acc._current_step, t_in)
+            y_pred = acc.forecaster.forecast_add(key, acc._current_step, t_in, reuse_scratch=True)
             if acc.forecaster.non_finite_fallbacks == fb_before:
                 acc._stats.block_calls_skipped += 1
                 return y_pred
@@ -1295,6 +1295,7 @@ class NexusDiffusionAccelerator:
         self._step_level_active: bool = False
         self._last_full_step: float = -1e12
         self._adaptive_interval: dict[str, int] = {}
+        self._last_e_rel: dict[str, float] = {}
         self._stats = DiffusionStats(method=self.method, order=self.order)
 
         if model is not None and auto_wrap and self.enabled:
@@ -1311,6 +1312,7 @@ class NexusDiffusionAccelerator:
         self._step_level_active = False
         self._last_full_step = -1e12
         self._adaptive_interval.clear()
+        self._last_e_rel.clear()
         self._stats = DiffusionStats(method=self.method, order=self.order)
 
     def auto_wrap_model(self, model: nn.Module) -> int:
@@ -1363,6 +1365,12 @@ class NexusDiffusionAccelerator:
         if self.method == "taylor_teacache":
             if (float(step_idx) - self._last_full_step) >= eff_interval:
                 return False
+            # Skip 0th-order TeaCache veto when Richardson certifies high-order accuracy.
+            if (
+                self._last_e_rel.get(key, float("inf")) < 0.05 * self.err_tol
+                and self.forecaster.recommended_order(key) >= 2
+            ):
+                return True
             return not self.teacache.should_refresh(key, step_idx, mod_input)
         if self.method == "taylor_magcache":
             if (float(step_idx) - self._last_full_step) >= eff_interval:
@@ -1410,11 +1418,11 @@ class NexusDiffusionAccelerator:
         probe_tensor = mod_input if mod_input is not None else x
         self._stats.total_steps += 1
 
-        with _cpu_thread_cap_guard(x):
-            if self.method == "first_block" and blocks is not None and len(blocks) >= 2 and self.enabled:
-                prev_step_level = self._step_level_active
-                self._step_level_active = True
-                try:
+        if self.method == "first_block" and blocks is not None and len(blocks) >= 2 and self.enabled:
+            prev_step_level = self._step_level_active
+            self._step_level_active = True
+            try:
+                with _cpu_thread_cap_guard(x):
                     h0_out = blocks[0](x)
                     h0, _ = _extract_primary_tensor(h0_out)
                     if h0 is None:
@@ -1433,60 +1441,61 @@ class NexusDiffusionAccelerator:
                         h_out = blk(h)
                         ht, _ = _extract_primary_tensor(h_out)
                         h = ht if ht is not None else h
-                    self.first_block.update(first_res, h - h0)
-                    self._last_full_step = float(step_idx)
-                    self._stats.full_steps += 1
-                    self._stats.block_calls_full += len(blocks)
-                    self._stats.elapsed_ms += (time.perf_counter() - t0) * 1000.0
-                    return h
-                finally:
-                    self._step_level_active = prev_step_level
+                self.first_block.update(first_res, h - h0)
+                self._last_full_step = float(step_idx)
+                self._stats.full_steps += 1
+                self._stats.block_calls_full += len(blocks)
+                self._stats.elapsed_ms += (time.perf_counter() - t0) * 1000.0
+                return h
+            finally:
+                self._step_level_active = prev_step_level
 
-            skip = self._decide_step_skip(step_idx, probe_tensor, key=cache_key, force_full=force_full)
-            if skip:
-                self._step_skip_active = True
-                is_forecast = False
-                valid_delta = True
-                fused_out: torch.Tensor | None = None
-                if self.method == "teacache":
-                    if not self.forecaster._finite.get(cache_key, True):
-                        valid_delta = False
-                    else:
-                        delta = self.forecaster._diffs[cache_key][0]
-                        fused_out = x + delta
-                elif self.method == "magcache":
-                    if not self.forecaster._finite.get(cache_key, True):
-                        valid_delta = False
-                    else:
-                        delta = self.magcache.scale_residual(cache_key, self.forecaster._diffs[cache_key][0])
-                        fused_out = x + delta
+        skip = self._decide_step_skip(step_idx, probe_tensor, key=cache_key, force_full=force_full)
+        if skip:
+            self._step_skip_active = True
+            is_forecast = False
+            valid_delta = True
+            fused_out: torch.Tensor | None = None
+            if self.method == "teacache":
+                if not self.forecaster._finite.get(cache_key, True):
+                    valid_delta = False
                 else:
-                    is_forecast = True
-                    fb_before = self.forecaster.non_finite_fallbacks
-                    fused_out = self.forecaster.forecast_add(cache_key, step_idx, x)
-                    if self.forecaster.non_finite_fallbacks > fb_before:
-                        valid_delta = False
-                if valid_delta and fused_out is not None:
-                    if is_forecast:
-                        self._stats.forecast_steps += 1
-                    else:
-                        self._stats.cached_steps += 1
-                    if blocks is not None:
-                        self._stats.block_calls_skipped += len(blocks)
-                    elif self._wrapped_blocks is not None:
-                        self._stats.block_calls_skipped += len(self._wrapped_blocks)
-                    elif self._discovered_block_count > 0:
-                        self._stats.block_calls_skipped += self._discovered_block_count
-                    self._step_skip_active = False
-                    self._stats.elapsed_ms += (time.perf_counter() - t0) * 1000.0
-                    return fused_out
-                # Non-finite forecast/cached residual: cleanly fall back to full compute.
+                    delta = self.forecaster._diffs[cache_key][0]
+                    fused_out = x + delta
+            elif self.method == "magcache":
+                if not self.forecaster._finite.get(cache_key, True):
+                    valid_delta = False
+                else:
+                    delta = self.magcache.scale_residual(cache_key, self.forecaster._diffs[cache_key][0])
+                    fused_out = x + delta
+            else:
+                is_forecast = True
+                fb_before = self.forecaster.non_finite_fallbacks
+                fused_out = self.forecaster.forecast_add(cache_key, step_idx, x, reuse_scratch=True)
+                if self.forecaster.non_finite_fallbacks > fb_before:
+                    valid_delta = False
+            if valid_delta and fused_out is not None:
+                if is_forecast:
+                    self._stats.forecast_steps += 1
+                else:
+                    self._stats.cached_steps += 1
+                if blocks is not None:
+                    self._stats.block_calls_skipped += len(blocks)
+                elif self._wrapped_blocks is not None:
+                    self._stats.block_calls_skipped += len(self._wrapped_blocks)
+                elif self._discovered_block_count > 0:
+                    self._stats.block_calls_skipped += self._discovered_block_count
+                self._step_skip_active = False
+                self._stats.elapsed_ms += (time.perf_counter() - t0) * 1000.0
+                return fused_out
+            # Non-finite forecast/cached residual: cleanly fall back to full compute.
 
-            # Full compute step (skip redundant per-block forecaster updates)
-            self._step_skip_active = False
-            prev_step_level = self._step_level_active
-            self._step_level_active = True
-            try:
+        # Full compute step (skip redundant per-block forecaster updates; thread cap only here)
+        self._step_skip_active = False
+        prev_step_level = self._step_level_active
+        self._step_level_active = True
+        try:
+            with _cpu_thread_cap_guard(x):
                 if forward_fn is not None:
                     out_raw = forward_fn(x)
                     out_t, _ = _extract_primary_tensor(out_raw)
@@ -1512,8 +1521,8 @@ class NexusDiffusionAccelerator:
                     out = out_t if out_t is not None else out_raw
                 else:
                     raise ValueError("Provide `forward_fn`, `blocks`, or construct with a callable `model`")
-            finally:
-                self._step_level_active = prev_step_level
+        finally:
+            self._step_level_active = prev_step_level
 
         if torch.is_tensor(out) and out.shape == x.shape:
             residual = out - x
@@ -1549,7 +1558,8 @@ class NexusDiffusionAccelerator:
             self.forecaster.update(cache_key, step_idx, residual, knot0_norm=res_norm_hint)
             if pending_richardson is not None:
                 e_rel, h_prev = pending_richardson
-                next_ord = min(self.order, len(self.forecaster._knots.get(cache_key, ())))
+                self._last_e_rel[cache_key] = e_rel
+                next_ord = min(self.order, max(0, len(self.forecaster._diffs.get(cache_key, ())) - 1))
                 if self.forecaster.adaptive_order and next_ord >= 2 and self.forecaster.curvature(cache_key) > self.forecaster.curvature_thresh:
                     next_ord = 1
                 eff_ord = max(1, next_ord)
@@ -1588,20 +1598,19 @@ class NexusDiffusionAccelerator:
         if reset_first:
             self.reset()
         x = latents
-        with _cpu_thread_cap_guard(x):
-            for i, ts in enumerate(timesteps):
-                mod_in = mod_input_fn(x, ts, i) if mod_input_fn is not None else x
-                pred = self.step(
-                    i,
-                    x,
-                    forward_fn=lambda cur, _ts=ts, _i=i: step_fn(cur, _ts, _i),
-                    mod_input=mod_in,
-                    cache_key="denoise_pred",
-                )
-                if scheduler_step_fn is not None:
-                    x = scheduler_step_fn(pred, x, ts, i)
-                else:
-                    x = pred
+        for i, ts in enumerate(timesteps):
+            mod_in = mod_input_fn(x, ts, i) if mod_input_fn is not None else x
+            pred = self.step(
+                i,
+                x,
+                forward_fn=lambda cur, _ts=ts, _i=i: step_fn(cur, _ts, _i),
+                mod_input=mod_in,
+                cache_key="denoise_pred",
+            )
+            if scheduler_step_fn is not None:
+                x = scheduler_step_fn(pred, x, ts, i)
+            else:
+                x = pred
         return x
 
     def report(self) -> dict[str, Any]:

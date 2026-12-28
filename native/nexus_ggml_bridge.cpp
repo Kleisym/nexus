@@ -114,11 +114,13 @@ inline std::filesystem::path make_tmp_path(const std::filesystem::path& dir, uin
     return dir / name;
 }
 
-bool write_file_atomic(
+bool write_file_atomic_2vec(
     const std::filesystem::path& dst_path,
     const std::filesystem::path& tmp_path,
-    const uint8_t* data,
-    size_t len
+    const uint8_t* p0,
+    size_t len0,
+    const uint8_t* p1,
+    size_t len1
 ) noexcept {
 #if defined(_WIN32)
     HANDLE h = ::CreateFileW(
@@ -133,16 +135,25 @@ bool write_file_atomic(
         return false;
     }
 
-    size_t done = 0u;
-    bool ok = true;
-    while (done < len) {
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - done, 16u << 20));
-        DWORD written = 0u;
-        if (!::WriteFile(h, data + done, chunk, &written, nullptr) || written == 0u) {
-            ok = false;
-            break;
+    auto write_span = [h](const uint8_t* ptr, size_t len) noexcept -> bool {
+        size_t done = 0u;
+        while (done < len) {
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - done, 16u << 20));
+            DWORD written = 0u;
+            if (!::WriteFile(h, ptr + done, chunk, &written, nullptr) || written == 0u) {
+                return false;
+            }
+            done += static_cast<size_t>(written);
         }
-        done += static_cast<size_t>(written);
+        return true;
+    };
+
+    bool ok = true;
+    if (len0 > 0u) {
+        ok = (p0 != nullptr) && write_span(p0, len0);
+    }
+    if (ok && len1 > 0u) {
+        ok = (p1 != nullptr) && write_span(p1, len1);
     }
     if (!::CloseHandle(h)) {
         ok = false;
@@ -162,22 +173,30 @@ bool write_file_atomic(
         return false;
     }
 
-    size_t done = 0u;
-    bool ok = true;
-    while (done < len) {
-        const ssize_t n = ::write(fd, data + done, len - done);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
+    auto write_span = [fd](const uint8_t* ptr, size_t len) noexcept -> bool {
+        size_t done = 0u;
+        while (done < len) {
+            const ssize_t n = ::write(fd, ptr + done, len - done);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return false;
             }
-            ok = false;
-            break;
+            if (n == 0) {
+                return false;
+            }
+            done += static_cast<size_t>(n);
         }
-        if (n == 0) {
-            ok = false;
-            break;
-        }
-        done += static_cast<size_t>(n);
+        return true;
+    };
+
+    bool ok = true;
+    if (len0 > 0u) {
+        ok = (p0 != nullptr) && write_span(p0, len0);
+    }
+    if (ok && len1 > 0u) {
+        ok = (p1 != nullptr) && write_span(p1, len1);
     }
     if (::close(fd) != 0) {
         ok = false;
@@ -192,6 +211,44 @@ bool write_file_atomic(
     }
     return true;
 #endif
+}
+
+bool write_file_atomic(
+    const std::filesystem::path& dst_path,
+    const std::filesystem::path& tmp_path,
+    const uint8_t* data,
+    size_t len
+) noexcept {
+    return write_file_atomic_2vec(dst_path, tmp_path, data, len, nullptr, 0u);
+}
+
+bool should_probe_compress_bf16(const uint8_t* src, uint64_t src_len, uint32_t min_gain_pct) noexcept {
+    if (min_gain_pct == 0u || !src || src_len < 256u || (src_len & 1u) != 0u) {
+        return false;
+    }
+    const uint64_t probe_elems = std::min<uint64_t>(src_len >> 1, 4096ull);
+    uint32_t exp_h[256] = {}, sm_h[256] = {};
+    for (uint64_t i = 0u; i < probe_elems; ++i) {
+        uint16_t w = 0u;
+        std::memcpy(&w, src + (i << 1), 2u);
+        exp_h[(w >> 7) & 0xFFu] += 1u;
+        sm_h[((w >> 8) & 0x80u) | (w & 0x7Fu)] += 1u;
+    }
+    auto shan = [](const uint32_t h[256], uint64_t n) noexcept -> double {
+        const double inv = 1.0 / static_cast<double>(n);
+        double e = 0.0;
+        for (int c = 0; c < 256; ++c) {
+            if (h[c] == 0u) {
+                continue;
+            }
+            const double p = static_cast<double>(h[c]) * inv;
+            e -= p * std::log2(p);
+        }
+        return std::max(0.0, e);
+    };
+    const double proj_bpb = 0.5 * (shan(exp_h, probe_elems) + std::min(8.0, shan(sm_h, probe_elems)));
+    const double proj_gain = 100.0 * (1.0 - proj_bpb / 8.0);
+    return proj_gain >= static_cast<double>(min_gain_pct);
 }
 
 bool read_entire_file(
@@ -333,12 +390,84 @@ void fsync_dir_best_effort(const std::filesystem::path& dir) noexcept {
 #endif
 }
 
+struct PooledBuffer {
+    std::unique_ptr<uint8_t[]> buf;
+    size_t cap = 0u;
+};
+
+struct BlobPool {
+    static constexpr size_t kMaxBlobs = 8u;
+    static constexpr size_t kMaxTotalBytes = 256ull * 1024ull * 1024ull;
+
+    std::mutex mtx;
+    std::vector<PooledBuffer> free_list;
+    size_t free_bytes = 0u;
+    std::atomic<bool> closed{false};
+
+    PooledBuffer acquire(size_t needed) {
+        if (needed == 0u) {
+            return PooledBuffer{};
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            size_t best_idx = free_list.size();
+            size_t best_cap = (std::numeric_limits<size_t>::max)();
+            for (size_t i = 0u; i < free_list.size(); ++i) {
+                const size_t c = free_list[i].cap;
+                if (c >= needed && c < best_cap &&
+                    (c <= needed + (needed >> 1) + 4096u || c <= 65536u)) {
+                    best_cap = c;
+                    best_idx = i;
+                }
+            }
+            if (best_idx < free_list.size()) {
+                PooledBuffer out = std::move(free_list[best_idx]);
+                if (best_idx + 1u < free_list.size()) {
+                    free_list[best_idx] = std::move(free_list.back());
+                }
+                free_list.pop_back();
+                free_bytes -= out.cap;
+                return out;
+            }
+        }
+        return PooledBuffer{std::unique_ptr<uint8_t[]>(new uint8_t[needed]), needed};
+    }
+
+    void recycle(std::unique_ptr<uint8_t[]> buf, size_t cap) noexcept {
+        if (!buf || cap == 0u || cap > kMaxTotalBytes || closed.load(std::memory_order_relaxed)) {
+            return;
+        }
+        try {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (closed.load(std::memory_order_relaxed) ||
+                free_list.size() >= kMaxBlobs ||
+                free_bytes + cap > kMaxTotalBytes) {
+                return;
+            }
+            free_bytes += cap;
+            free_list.push_back(PooledBuffer{std::move(buf), cap});
+        } catch (...) {
+            // Drop cleanly on OOM inside shared_ptr deleter
+        }
+    }
+
+    void shutdown() noexcept {
+        closed.store(true, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(mtx);
+        free_list.clear();
+        free_bytes = 0u;
+    }
+};
+
 struct RawBlob {
     std::unique_ptr<uint8_t[]> buf;
     size_t len = 0u;
+    size_t cap = 0u;
 
     RawBlob() = default;
-    explicit RawBlob(size_t n) : buf(n > 0u ? new uint8_t[n] : nullptr), len(n) {}
+    RawBlob(std::unique_ptr<uint8_t[]> b, size_t n, size_t c) noexcept
+        : buf(std::move(b)), len(n), cap(c) {}
+    explicit RawBlob(size_t n) : buf(n > 0u ? new uint8_t[n] : nullptr), len(n), cap(n) {}
 
     const uint8_t* data() const noexcept { return buf.get(); }
     uint8_t* data() noexcept { return buf.get(); }
@@ -347,6 +476,22 @@ struct RawBlob {
 };
 
 using BlobPtr = std::shared_ptr<const RawBlob>;
+
+inline std::shared_ptr<RawBlob> make_pooled_blob(const std::shared_ptr<BlobPool>& pool, size_t len) {
+    if (len == 0u || !pool) {
+        return std::make_shared<RawBlob>(len);
+    }
+    PooledBuffer pb = pool->acquire(len);
+    RawBlob* raw = new RawBlob(std::move(pb.buf), len, pb.cap);
+    return std::shared_ptr<RawBlob>(raw, [pool](RawBlob* p) noexcept {
+        if (p) {
+            if (p->buf && p->cap > 0u) {
+                pool->recycle(std::move(p->buf), p->cap);
+            }
+            delete p;
+        }
+    });
+}
 
 struct LruEntry {
     uint64_t key_id = 0ull;
@@ -364,6 +509,7 @@ struct NexusAsyncVaultHandle {
     std::filesystem::path dir;
     uint64_t l1_budget_bytes = 0ull;
     uint32_t min_compress_gain_pct = 0u;
+    std::shared_ptr<BlobPool> blob_pool = std::make_shared<BlobPool>();
 
     mutable std::mutex mtx;
     std::condition_variable work_cv;
@@ -460,7 +606,6 @@ struct NexusAsyncVaultHandle {
 
     void writer_loop() {
         std::vector<uint8_t> comp_buf;
-        std::vector<uint8_t> raw_buf;
 
         while (true) {
             WriteJob job;
@@ -484,10 +629,12 @@ struct NexusAsyncVaultHandle {
 
             bool encoded_as_nxst = false;
             bool used_compressed = false;
+            bool have_precomp_crc = false;
+            uint32_t precomp_crc = 0u;
             const uint8_t* out_ptr = nullptr;
             size_t out_len = 0u;
 
-            if (min_compress_gain_pct > 0u && src_len > 0u && src_ptr != nullptr &&
+            if (should_probe_compress_bf16(src_ptr, src_len, min_compress_gain_pct) &&
                 src_len <= (std::numeric_limits<uint64_t>::max)() - 4096ull) {
                 const uint64_t cap = src_len + 4096ull;
                 if (cap <= static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
@@ -498,11 +645,18 @@ struct NexusAsyncVaultHandle {
                         uint64_t comp_bytes = 0ull;
                         const int64_t rc = nexus_state_compress_fast(
                             src_ptr, src_len, comp_buf.data(), cap, min_compress_gain_pct, &comp_bytes);
-                        if (rc > 0 && comp_bytes > 0ull && comp_bytes <= cap) {
-                            encoded_as_nxst = true;
-                            used_compressed = (comp_bytes < src_len + kHeaderBytes);
-                            out_ptr = comp_buf.data();
-                            out_len = static_cast<size_t>(comp_bytes);
+                        if (rc > 0 && comp_bytes >= kHeaderBytes && comp_bytes <= cap) {
+                            if (comp_buf[8] == 0u) {
+                                // ROI-bypass (flags == 0): reuse CRC32 & write 24B NXVR3301 + blob->data() directly
+                                precomp_crc = read_u32_le(comp_buf.data() + 20u);
+                                have_precomp_crc = true;
+                                encoded_as_nxst = false;
+                            } else {
+                                encoded_as_nxst = true;
+                                used_compressed = (comp_bytes < src_len + kHeaderBytes);
+                                out_ptr = comp_buf.data();
+                                out_len = static_cast<size_t>(comp_bytes);
+                            }
                         }
                     } catch (...) {
                         encoded_as_nxst = false;
@@ -515,26 +669,20 @@ struct NexusAsyncVaultHandle {
                 write_ok = write_file_atomic(dst_path, tmp_path, out_ptr, out_len);
             } else if (src_len <= (std::numeric_limits<uint64_t>::max)() - kHeaderBytes &&
                        (src_len + kHeaderBytes) <= static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
-                try {
-                    const size_t total = static_cast<size_t>(kHeaderBytes + src_len);
-                    if (raw_buf.size() < total) {
-                        raw_buf.resize(total);
-                    }
-                    std::memcpy(raw_buf.data(), kVaultRawMagic, 8u);
-                    write_u64_le(raw_buf.data() + 8u, src_len);
-                    const uint32_t crc = (src_len > 0u && src_ptr != nullptr)
+                // Zero-copy ROI-bypass: two sequential writes (24B NXVR3301 header + blob->data())
+                uint8_t hdr[kHeaderBytes];
+                std::memcpy(hdr, kVaultRawMagic, 8u);
+                write_u64_le(hdr + 8u, src_len);
+                const uint32_t crc = have_precomp_crc
+                    ? precomp_crc
+                    : ((src_len > 0u && src_ptr != nullptr)
                         ? nexus_crc32_ieee_update_fast(0u, src_ptr, static_cast<size_t>(src_len))
-                        : 0u;
-                    write_u32_le(raw_buf.data() + 16u, crc);
-                    write_u32_le(raw_buf.data() + 20u, 0u);
-                    if (src_len > 0u && src_ptr != nullptr) {
-                        std::memcpy(raw_buf.data() + kHeaderBytes, src_ptr, static_cast<size_t>(src_len));
-                    }
-                    write_ok = write_file_atomic(dst_path, tmp_path, raw_buf.data(), total);
-                    used_compressed = false;
-                } catch (...) {
-                    write_ok = false;
-                }
+                        : 0u);
+                write_u32_le(hdr + 16u, crc);
+                write_u32_le(hdr + 20u, 0u);
+                write_ok = write_file_atomic_2vec(
+                    dst_path, tmp_path, hdr, kHeaderBytes, src_ptr, static_cast<size_t>(src_len));
+                used_compressed = false;
             }
 
             {
@@ -688,6 +836,43 @@ NEXUS_API int32_t nexus_ggml_try_swiglu_f32(
     return (rc < 0) ? rc : 1;
 }
 
+NEXUS_API int32_t nexus_ggml_try_sparse_ffn_q4_0_f32(
+    const void* w_gate_q4,
+    const void* w_up_q4,
+    const void* w_down_cols_q4,
+    const float* up_row_norms_or_null,
+    uint32_t hidden,
+    uint32_t inter,
+    const float* x_f32,
+    uint32_t M,
+    float tau_gate,
+    float tau_out,
+    float* y_f32,
+    uint64_t* out_active_neurons_or_null
+) {
+    if (hidden == 0u || (hidden % 32u) != 0u) {
+        return 0;
+    }
+    if (!w_gate_q4 || !w_up_q4 || !w_down_cols_q4 || !x_f32 || !y_f32 || inter == 0u || M == 0u) {
+        return -1;
+    }
+    const int32_t rc = nexus_sparse_ffn_q4_0_v2(
+        static_cast<const uint8_t*>(w_gate_q4),
+        static_cast<const uint8_t*>(w_up_q4),
+        static_cast<const uint8_t*>(w_down_cols_q4),
+        up_row_norms_or_null,
+        hidden,
+        inter,
+        x_f32,
+        y_f32,
+        M,
+        tau_gate,
+        tau_out,
+        nullptr,
+        out_active_neurons_or_null);
+    return (rc < 0) ? rc : 1;
+}
+
 /* ============================================================================
  * C-ABI: Async L1-RAM + Background State Vault
  * ============================================================================ */
@@ -730,6 +915,9 @@ NEXUS_API void nexus_async_vault_close(NexusAsyncVaultHandle* h) {
     if (h->writer.joinable()) {
         h->writer.join();
     }
+    if (h->blob_pool) {
+        h->blob_pool->shutdown();
+    }
     delete h;
 }
 
@@ -748,7 +936,7 @@ NEXUS_API int32_t nexus_async_vault_put_async(
 
     BlobPtr blob;
     try {
-        auto raw = std::make_shared<RawBlob>(static_cast<size_t>(len));
+        auto raw = make_pooled_blob(h->blob_pool, static_cast<size_t>(len));
         if (len > 0ull) {
             std::memcpy(raw->data(), data, static_cast<size_t>(len));
         }
@@ -893,7 +1081,7 @@ NEXUS_API int64_t nexus_async_vault_get(
     BlobPtr promote;
     if (h->l1_budget_bytes > 0ull && decoded_len <= h->l1_budget_bytes) {
         try {
-            auto raw = std::make_shared<RawBlob>(static_cast<size_t>(decoded_len));
+            auto raw = make_pooled_blob(h->blob_pool, static_cast<size_t>(decoded_len));
             if (decoded_len > 0ull) {
                 std::memcpy(raw->data(), dst, static_cast<size_t>(decoded_len));
             }

@@ -254,11 +254,17 @@ def _backend_has_guard(backend: Any) -> bool:
         return True
     if getattr(backend, "degeneration_guard", None) is not None:
         return True
+    if callable(getattr(getattr(backend, "guard", None), "observe", None)):
+        return True
     if hasattr(backend, "stats") and callable(backend.stats):
         try:
             bs = backend.stats()
-            if isinstance(bs, dict) and isinstance(bs.get("degeneration_guard"), dict):
-                return bool(bs["degeneration_guard"].get("enabled", True))
+            if isinstance(bs, dict):
+                dg = bs.get("degeneration_guard")
+                if not isinstance(dg, dict):
+                    dg = bs.get("guard")
+                if isinstance(dg, dict):
+                    return bool(dg.get("enabled", True))
         except Exception:
             pass
     return False
@@ -580,6 +586,8 @@ def create_app(
                             bs.get("kv_crc32_failures_total", bs.get("kv_crc32_failures", kv_crc32_failures))
                         )
                     dg = bs.get("degeneration_guard")
+                    if not isinstance(dg, dict):
+                        dg = bs.get("guard")
                     if isinstance(dg, dict):
                         backend_degen_events = int(
                             dg.get("events_total", dg.get("degeneration_events", backend_degen_events))
@@ -832,7 +840,10 @@ def create_app(
                 kv_disk_out = {"available": False, "crc32_failures_total": out["runtime"]["kv_crc32_failures_total"]}
         out["kv_disk"] = kv_disk_out
 
-        dg_be = be_stats.get("degeneration_guard") if isinstance(be_stats.get("degeneration_guard"), dict) else {}
+        dg_raw = be_stats.get("degeneration_guard")
+        if not isinstance(dg_raw, dict):
+            dg_raw = be_stats.get("guard")
+        dg_be = dg_raw if isinstance(dg_raw, dict) else {}
         dg_out = dict(dg_be)
         dg_out.setdefault("available", _degeneration_guard_available())
         dg_out["events_total"] = out["runtime"]["degeneration_events_total"]

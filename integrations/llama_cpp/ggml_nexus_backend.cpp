@@ -59,6 +59,35 @@ int32_t ggml_nexus_try_swiglu(
     return nexus_ggml_try_swiglu_f32(gate_f32, up_f32, n, out_f32);
 }
 
+int32_t ggml_nexus_try_sparse_ffn_q4_0(
+    const void* w_gate_q4,
+    const void* w_up_q4,
+    const void* w_down_cols_q4,
+    const float* up_row_norms_or_null,
+    uint32_t hidden,
+    uint32_t inter,
+    const float* x_f32,
+    uint32_t M,
+    float tau_gate,
+    float tau_out,
+    float* y_f32,
+    uint64_t* out_active_neurons_or_null
+) {
+    return nexus_ggml_try_sparse_ffn_q4_0_f32(
+        w_gate_q4,
+        w_up_q4,
+        w_down_cols_q4,
+        up_row_norms_or_null,
+        hidden,
+        inter,
+        x_f32,
+        M,
+        tau_gate,
+        tau_out,
+        y_f32,
+        out_active_neurons_or_null);
+}
+
 int32_t ggml_nexus_spec_should_disable(
     const NexusSpecGateConfig* cfg,
     float ema_m1_ms,

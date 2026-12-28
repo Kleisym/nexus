@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexus-runtime"
-version = "34.0.0"
-description = "NEXUS v34.0 PULSAR — Universal zero-degradation lossless & quantized heterogeneous inference runtime unifying NXAR v6 storage, Rank9+BMI2 succinct bitmaps, native C++20 DegenerationGuard, big.LITTLE core-policy scheduler, GGML bridge, async L1 NVMe vault, speculative auto-gate, ultra-compact deduplicated crash-safe disk_context with native O(1)-RAM FlashAttention-2, Pareto OMNI-SPLIT, zero-trust Ed25519 NXC2 mesh, and multimodal acceleration"
+version = "35.0.0"
+description = "NEXUS v35.0 QUASAR — Universal zero-degradation lossless & quantized heterogeneous inference runtime unifying NXAR v6 storage, Rank9+BMI2 succinct bitmaps, native C++20 DegenerationGuard, big.LITTLE core-policy scheduler, GGML bridge, async L1 NVMe vault, speculative auto-gate, ultra-compact deduplicated crash-safe disk_context with native O(1)-RAM FlashAttention-2, Pareto OMNI-SPLIT, zero-trust Ed25519 NXC2 mesh, and multimodal acceleration"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

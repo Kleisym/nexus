@@ -229,6 +229,7 @@ def probe_native_capabilities() -> dict[str, bool]:
         ),
         "kv_quant_page_q4_f32": bool(lib is not None and hasattr(lib, "nexus_kv_quant_page_q4_f32")),
         "fwht_f32": bool(lib is not None and hasattr(lib, "nexus_fwht_f32")),
+        "f32_to_bf16_u16": bool(lib is not None and hasattr(lib, "nexus_f32_to_bf16_u16")),
     }
 
 
@@ -315,6 +316,25 @@ def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
     if arr.dtype == np.uint16:
         return np.ascontiguousarray(arr, dtype=np.uint16)
     f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    if f32.size >= 256:
+        lib = _get_core_lib()
+        if lib is not None and hasattr(lib, "nexus_f32_to_bf16_u16"):
+            c_fn = _get_ctypes_fn(
+                lib,
+                "nexus_f32_to_bf16_u16",
+                ctypes.c_int32,
+                [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p],
+            )
+            if c_fn is not None:
+                out_u16 = np.empty(f32.shape, dtype=np.uint16)
+                rc = int(c_fn(f32.ctypes.data, int(f32.size), out_u16.ctypes.data))
+                if rc == 0:
+                    return out_u16
+    if f32.size > 0:
+        ffi = _get_ffi()
+        fn_wrap = getattr(ffi, "f32_to_bf16_u16", None) if ffi is not None else None
+        if callable(fn_wrap):
+            return np.ascontiguousarray(fn_wrap(f32), dtype=np.uint16)
     u32 = f32.view(np.uint32)
     is_nan = (u32 & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
     bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
@@ -2228,6 +2248,7 @@ def encode_kv_page(
     v_f32: np.ndarray,
     mode: str = MODE_BF16_EXACT,
     compression_profile: str = PROFILE_BALANCED,
+    compute_stats: bool = True,
 ) -> tuple[int, bytes, int, dict[str, Any]]:
     """Encode one KV page ``[H, T, D]`` (or ``[T, D]``) in the requested mode.
 
@@ -2235,6 +2256,9 @@ def encode_kv_page(
       - ``"fast"``: ``ZEXP_COMPACT`` (native fused C++20 compatible, lowest latency).
       - ``"balanced"``: ``ZEXP_COMPACT`` + entropy-gated ``DELTA_BP`` race on correlated pages.
       - ``"ultra"``: full ``ZEXP_COMPACT`` + ``DELTA_BP`` (``RAW``/``zlib(6)``/``lzma(0)``) race.
+
+    When ``compute_stats=False``, skips BF16->FP32 widening and float64 page geometry
+    statistics (``k_mean``, ``r_sphere``, ``k_min``, ``k_max``) for fast write-behind.
 
     Returns ``(codec_id, payload_bytes, crc32_u32, stats_dict)``.
     """
@@ -2272,10 +2296,13 @@ def encode_kv_page(
                 codec_id = db_codec
                 payload = db_payload
 
-        k_exact_f32 = bf16_u16_to_f32(k_u16)
-        stats = compute_kv_page_stats(k_exact_f32, r_quant=np.zeros(H, dtype=np.float32))
-        stats["enc_dim"] = D
-        stats["logical_bytes"] = logical_bytes
+        if compute_stats:
+            k_exact_f32 = bf16_u16_to_f32(k_u16)
+            stats = compute_kv_page_stats(k_exact_f32, r_quant=np.zeros(H, dtype=np.float32))
+            stats["enc_dim"] = D
+            stats["logical_bytes"] = logical_bytes
+        else:
+            stats = {"enc_dim": D, "logical_bytes": logical_bytes, "has_stats": False}
         crc = crc32_ieee_fast(payload)
         return codec_id, payload, crc, stats
 
@@ -2321,9 +2348,12 @@ def encode_kv_page(
             if db_codec == CODEC_DELTA_BP and len(db_payload) < len(payload):
                 codec_id, payload = db_codec, db_payload
 
-        stats = compute_kv_page_stats(k_f, r_quant=np.zeros(H, dtype=np.float32))
-        stats["enc_dim"] = D
-        stats["logical_bytes"] = logical_bytes
+        if compute_stats:
+            stats = compute_kv_page_stats(k_f, r_quant=np.zeros(H, dtype=np.float32))
+            stats["enc_dim"] = D
+            stats["logical_bytes"] = logical_bytes
+        else:
+            stats = {"enc_dim": D, "logical_bytes": logical_bytes, "has_stats": False}
         crc = zlib.crc32(payload) & 0xFFFFFFFF
         return codec_id, payload, crc, stats
 
@@ -2335,16 +2365,19 @@ def encode_kv_page(
         k_16 = k_f.astype(np.float16)
         v_16 = v_f.astype(np.float16)
         payload = k_16.tobytes() + v_16.tobytes()
-        k_rec = k_16.astype(np.float32)
-        err = k_rec - k_f
-        r_quant = (
-            np.sqrt(np.max(np.sum(err * err, axis=-1), axis=1)).astype(np.float32)
-            if T > 0
-            else np.zeros(H, dtype=np.float32)
-        )
-        stats = compute_kv_page_stats(k_f, r_quant=r_quant)
-        stats["enc_dim"] = D
-        stats["logical_bytes"] = int(k_16.nbytes + v_16.nbytes)
+        if compute_stats:
+            k_rec = k_16.astype(np.float32)
+            err = k_rec - k_f
+            r_quant = (
+                np.sqrt(np.max(np.sum(err * err, axis=-1), axis=1)).astype(np.float32)
+                if T > 0
+                else np.zeros(H, dtype=np.float32)
+            )
+            stats = compute_kv_page_stats(k_f, r_quant=r_quant)
+            stats["enc_dim"] = D
+            stats["logical_bytes"] = int(k_16.nbytes + v_16.nbytes)
+        else:
+            stats = {"enc_dim": D, "logical_bytes": int(k_16.nbytes + v_16.nbytes), "has_stats": False}
         crc = zlib.crc32(payload) & 0xFFFFFFFF
         return CODEC_RAW, payload, crc, stats
 
@@ -2405,19 +2438,22 @@ def encode_kv_page(
         v_rot = fwht_f32(v_f)
         k_q4, k_sc, enc_dim = _quant_group32_q4(k_rot)
         v_q4, v_sc, _ = _quant_group32_q4(v_rot)
-        k_rec = fwht_f32(_dequant_group32_q4(k_q4, k_sc, enc_dim))[..., :D]
-        err = k_rec - k_f
-        r_quant = (
-            np.sqrt(np.max(np.sum(err * err, axis=-1), axis=1)).astype(np.float32)
-            if T > 0
-            else np.zeros(H, dtype=np.float32)
-        )
         payload = (
             _QUANT_HDR.pack(enc_dim) + k_q4.tobytes() + k_sc.tobytes() + v_q4.tobytes() + v_sc.tobytes()
         )
-        stats = compute_kv_page_stats(k_f, r_quant=r_quant)
-        stats["enc_dim"] = enc_dim
-        stats["logical_bytes"] = logical_bytes
+        if compute_stats:
+            k_rec = fwht_f32(_dequant_group32_q4(k_q4, k_sc, enc_dim))[..., :D]
+            err = k_rec - k_f
+            r_quant = (
+                np.sqrt(np.max(np.sum(err * err, axis=-1), axis=1)).astype(np.float32)
+                if T > 0
+                else np.zeros(H, dtype=np.float32)
+            )
+            stats = compute_kv_page_stats(k_f, r_quant=r_quant)
+            stats["enc_dim"] = enc_dim
+            stats["logical_bytes"] = logical_bytes
+        else:
+            stats = {"enc_dim": enc_dim, "logical_bytes": logical_bytes, "has_stats": False}
         return CODEC_QUANT_Q4_0, payload, zlib.crc32(payload) & 0xFFFFFFFF, stats
 
     if mode == MODE_K8V4:
@@ -2425,37 +2461,43 @@ def encode_kv_page(
         v_rot = fwht_f32(v_f)
         k_q8, k_sc, enc_dim = _quant_group32_q8(k_rot)
         v_q4, v_sc, _ = _quant_group32_q4(v_rot)
-        k_rec = fwht_f32(_dequant_group32_q8(k_q8, k_sc, enc_dim))[..., :D]
-        err = k_rec - k_f
-        r_quant = (
-            np.sqrt(np.max(np.sum(err * err, axis=-1), axis=1)).astype(np.float32)
-            if T > 0
-            else np.zeros(H, dtype=np.float32)
-        )
         payload = (
             _QUANT_HDR.pack(enc_dim) + k_q8.tobytes() + k_sc.tobytes() + v_q4.tobytes() + v_sc.tobytes()
         )
-        stats = compute_kv_page_stats(k_f, r_quant=r_quant)
-        stats["enc_dim"] = enc_dim
-        stats["logical_bytes"] = logical_bytes
+        if compute_stats:
+            k_rec = fwht_f32(_dequant_group32_q8(k_q8, k_sc, enc_dim))[..., :D]
+            err = k_rec - k_f
+            r_quant = (
+                np.sqrt(np.max(np.sum(err * err, axis=-1), axis=1)).astype(np.float32)
+                if T > 0
+                else np.zeros(H, dtype=np.float32)
+            )
+            stats = compute_kv_page_stats(k_f, r_quant=r_quant)
+            stats["enc_dim"] = enc_dim
+            stats["logical_bytes"] = logical_bytes
+        else:
+            stats = {"enc_dim": enc_dim, "logical_bytes": logical_bytes, "has_stats": False}
         return CODEC_QUANT_Q8, payload, zlib.crc32(payload) & 0xFFFFFFFF, stats
 
     if mode == MODE_INT8:
         k_q8, k_sc, enc_dim = _quant_group32_q8(k_f)
         v_q8, v_sc, _ = _quant_group32_q8(v_f)
-        k_rec = _dequant_group32_q8(k_q8, k_sc, enc_dim)[..., :D]
-        err = k_rec - k_f
-        r_quant = (
-            np.sqrt(np.max(np.sum(err * err, axis=-1), axis=1)).astype(np.float32)
-            if T > 0
-            else np.zeros(H, dtype=np.float32)
-        )
         payload = (
             _QUANT_HDR.pack(enc_dim) + k_q8.tobytes() + k_sc.tobytes() + v_q8.tobytes() + v_sc.tobytes()
         )
-        stats = compute_kv_page_stats(k_f, r_quant=r_quant)
-        stats["enc_dim"] = enc_dim
-        stats["logical_bytes"] = logical_bytes
+        if compute_stats:
+            k_rec = _dequant_group32_q8(k_q8, k_sc, enc_dim)[..., :D]
+            err = k_rec - k_f
+            r_quant = (
+                np.sqrt(np.max(np.sum(err * err, axis=-1), axis=1)).astype(np.float32)
+                if T > 0
+                else np.zeros(H, dtype=np.float32)
+            )
+            stats = compute_kv_page_stats(k_f, r_quant=r_quant)
+            stats["enc_dim"] = enc_dim
+            stats["logical_bytes"] = logical_bytes
+        else:
+            stats = {"enc_dim": enc_dim, "logical_bytes": logical_bytes, "has_stats": False}
         return CODEC_QUANT_Q8, payload, zlib.crc32(payload) & 0xFFFFFFFF, stats
 
     raise ValueError(f"Unhandled kv_mode: {mode!r}")

@@ -1,4 +1,4 @@
-# NEXUS v33.0 NOVA — `llama.cpp` / `ggml` Integration Guide
+# NEXUS v35.0 QUASAR — `llama.cpp` / `ggml` Integration Guide
 
 This directory provides a lightweight, vendor-neutral C/C++ bridge (`ggml_nexus_bridge`) that drops `nexus_core` kernels into `llama.cpp` / `ggml` with clean automatic fallback to `ggml-cpu`.
 
@@ -42,6 +42,14 @@ if (ggml_nexus_try_rms_norm(x_f32, weight_or_null, M, dim, eps, out_f32) == 1) r
 
 // 3) SwiGLU activation:
 if (ggml_nexus_try_swiglu(gate_f32, up_f32, n, out_f32) == 1) return;
+
+// 4) Gate-first activation-sparse Q4_0 SwiGLU FFN (0 MB weight repacking;
+//    skips dead W_up / W_down neurons to cut LPDDR4X / DRAM bandwidth at M=1..8):
+uint64_t active_neurons = 0;
+if (ggml_nexus_try_sparse_ffn_q4_0(
+        w_gate_q4, w_up_q4, w_down_cols_q4, /*up_row_norms_or_null=*/nullptr,
+        hidden, inter, x_f32, M, /*tau_gate=*/-1.0f, /*tau_out=*/0.08f,
+        y_f32, &active_neurons) == 1) return;
 ```
 
 Supported upstream `ggml_type` IDs match `NexusGgmlType` verbatim (`F32=0`, `Q4_0=2`, `Q8_0=8`, `Q4_K=12`, `IQ4_XS=23`, `BF16=30`). Quantized rows must satisfy block alignment (`K % 32 == 0` for `Q4_0`/`Q8_0`, `K % 256 == 0` for `Q4_K`/`IQ4_XS`); unaligned shapes automatically return `0` for `ggml-cpu` fallback.
@@ -56,6 +64,10 @@ cmake -S integrations/llama_cpp -B build_nexus_reg \
       -DNEXUS_WITH_GGML_HEADERS=ON \
       -DLLAMA_CPP_DIR=/path/to/llama.cpp
 ```
+
+## 2b. Breaking the Dense `Q4_0` Mobile Bandwidth Wall
+
+On mobile CPUs, dense single-token `Q4_0` decode is capped by LPDDR4X bandwidth (`tok/s <= BW / bytes_per_token`). Unlike weight-repacking paths that consume `~560 MB` extra RAM and delay startup, `nexus_core` stays **zero-repack (0 MB extra weight RAM)** with ARM64 `PRFM PLDL1STRM` streaming prefetch, `Q4_K`/`IQ4_XS` `NR=4` `hadd4_s32_neon` + `x`-hoist, and fused `eval_tmac_even_odd_neon`. When you want to read **fewer bytes per token** from memory, route SwiGLU FFN blocks through `ggml_nexus_try_sparse_ffn_q4_0` (`nexus_ggml_try_sparse_ffn_q4_0_f32`), which dynamically skips inactive `W_up`/`W_down` neurons (measured `1.451×` at `1024×4096 M=1`, `77.12%` sparsity; `4.739×` at `M=4` in `v35_quasar.json`).
 
 ## 3. Heterogeneous big.LITTLE ARM64 Core Affinity
 

@@ -294,7 +294,7 @@ class LbaKvVault:
                 bytes,
                 Optional[
                     tuple[
-                        Callable[[], tuple[int, bytes, int, dict[str, Any]]],
+                        Any,
                         Optional[Callable[[int, int, dict[str, Any]], None]],
                     ]
                 ],
@@ -305,7 +305,7 @@ class LbaKvVault:
             int,
             tuple[
                 PageRecord,
-                Callable[[], tuple[int, bytes, int, dict[str, Any]]],
+                Any,
                 Optional[Callable[[int, int, dict[str, Any]], None]],
             ],
         ] = {}
@@ -1316,7 +1316,7 @@ class LbaKvVault:
 
     def _async_writer_loop(self) -> None:
         while True:
-            raw_batch: list[tuple[int, PageRecord, Optional[bytes], bytes, Optional[tuple[Callable[[], tuple[int, bytes, int, dict[str, Any]]], Optional[Callable[[int, int, dict[str, Any]], None]]]]]] = []
+            raw_batch: list[tuple[int, PageRecord, Optional[bytes], bytes, Optional[tuple[Any, Optional[Callable[[int, int, dict[str, Any]], None]]]]]] = []
             with self._async_cond:
                 while not self._async_queue and not self._async_stop:
                     self._async_cond.wait()
@@ -1332,12 +1332,16 @@ class LbaKvVault:
                     assert raw is not None
                     commit_batch.append((pid, rec, raw, c_hash))
                     continue
-                encode_fn, on_encoded = deferred_fns
+                encode_spec, on_encoded = deferred_fns
                 with self._async_cond:
                     if pid not in self._async_deferred:
                         continue
                 try:
-                    codec_id, raw_enc, p_crc, stats = encode_fn()
+                    if isinstance(encode_spec, tuple):
+                        fn, fn_args = encode_spec
+                        codec_id, raw_enc, p_crc, stats = fn(*fn_args)
+                    else:
+                        codec_id, raw_enc, p_crc, stats = encode_spec()
                     c_hash_enc = _content_hash(
                         rec.mode_id,
                         int(codec_id),
@@ -1627,6 +1631,64 @@ class LbaKvVault:
             self._ensure_async_worker_locked()
             self._async_cond.notify()
         return pid
+
+    def append_pages_deferred_batch(
+        self,
+        items: Sequence[dict[str, Any]],
+    ) -> list[int]:
+        """Enqueue a batch of deferred page encodes in 1 meta lock, 1 async lock & 1 notify()."""
+        if self.read_only:
+            raise PermissionError("LbaKvVault is opened read-only")
+        if self._closed:
+            raise RuntimeError("LbaKvVault is closed")
+        if not items:
+            return []
+
+        now_ns = time.monotonic_ns()
+        assigned_ids: list[int] = []
+        prepared: list[tuple[int, PageRecord, Any, Optional[Callable[[int, int, dict[str, Any]], None]]]] = []
+
+        with self._meta_lock:
+            for item in items:
+                explicit_pid = item.get("page_id", None)
+                if explicit_pid is None:
+                    pid = self._next_page_id
+                    self._next_page_id += 1
+                else:
+                    pid = int(explicit_pid)
+                    self._next_page_id = max(self._next_page_id, pid + 1)
+
+                rec = PageRecord(
+                    page_id=pid,
+                    offset=-1,
+                    layer_idx=int(item.get("layer_idx", 0)),
+                    mode_id=int(item["mode_id"]),
+                    codec_id=CODEC_RAW,
+                    num_tokens=int(item["num_tokens"]),
+                    num_kv_heads=int(item["num_kv_heads"]),
+                    head_dim=int(item["head_dim"]),
+                    logical_bytes=int(item["logical_bytes"]),
+                    physical_bytes=0,
+                    payload_crc32=0,
+                    pin_count=1 if item.get("pinned", False) else 0,
+                    last_access_ns=now_ns,
+                )
+                old = self._records.pop(pid, None)
+                if old is not None and old.offset >= 0:
+                    self._dec_phys_ref_locked(old)
+                self._records[pid] = rec
+                assigned_ids.append(pid)
+                prepared.append((pid, rec, item["encode_fn"], item.get("on_encoded", None)))
+
+        with self._async_cond:
+            for pid, rec, encode_spec, on_encoded in prepared:
+                rec_copy = rec.copy()
+                self._async_deferred[pid] = (rec_copy, encode_spec, on_encoded)
+                self._async_queue[pid] = (rec_copy, None, b"", (encode_spec, on_encoded))
+            self._async_enqueued += len(prepared)
+            self._ensure_async_worker_locked()
+            self._async_cond.notify()
+        return assigned_ids
 
     def flush_background(self, timeout_s: float = 5.0) -> bool:
         """Wait until all enqueued async page writes are drained to the slab & WAL."""

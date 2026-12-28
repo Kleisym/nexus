@@ -59,6 +59,8 @@ _IQ4_NL_LUT = np.array(
 
 _CORE_LIB: Optional[ctypes.CDLL] = None
 _CORE_LIB_PATH: Optional[str] = None
+_FN_F32_TO_BF16_U16 = None
+_FN_GGML_MUL_MAT = None
 _CLOUD_LIB: Optional[ctypes.CDLL] = None
 _CLOUD_LIB_PATH: Optional[str] = None
 
@@ -250,6 +252,15 @@ class MatrixStats:
 def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
     """Convert float32 (or float-convertible) array to IEEE-754 BF16 uint16 (RNE)."""
     x = np.ascontiguousarray(arr, dtype=np.float32)
+    lib = _get_core_lib()
+    fn = _FN_F32_TO_BF16_U16
+    if lib is not None and fn is not None:
+        out = np.empty(x.shape, dtype=np.uint16)
+        if x.size == 0:
+            return out
+        rc = int(fn(x.ctypes.data, int(x.size), out.ctypes.data))
+        if rc == 0:
+            return out
     u32 = x.view(np.uint32)
     rounding_bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
     # Preserve NaNs by avoiding overflow into infinity on quiet/signaling NaN payloads.
@@ -257,7 +268,7 @@ def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
     out = ((u32 + rounding_bias) >> np.uint32(16)).astype(np.uint16)
     if np.any(is_nan):
         out = np.where(is_nan, ((u32 >> np.uint32(16)) | np.uint32(0x0040)).astype(np.uint16), out)
-    return out
+    return np.ascontiguousarray(out, dtype=np.uint16)
 
 
 def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
@@ -1168,6 +1179,25 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
         ],
         ctypes.c_int32,
     )
+    _bind_opt(
+        lib,
+        "nexus_ggml_try_sparse_ffn_q4_0_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int32,
+    )
     _bind_opt(lib, "nexus_ggml_supports_type", [ctypes.c_int32], ctypes.c_int32)
     _bind_opt(
         lib,
@@ -1206,6 +1236,18 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
         [ctypes.c_void_p, ctypes.POINTER(NexusAsyncVaultStatsC)],
         None,
     )
+    # v35.0 QUASAR C-ABI extensions (optional/guarded for older DLL compatibility)
+    global _FN_F32_TO_BF16_U16, _FN_GGML_MUL_MAT
+    _FN_F32_TO_BF16_U16 = None
+    if hasattr(lib, "nexus_f32_to_bf16_u16"):
+        if _bind_opt(
+            lib,
+            "nexus_f32_to_bf16_u16",
+            [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p],
+            ctypes.c_int32,
+        ):
+            _FN_F32_TO_BF16_U16 = lib.nexus_f32_to_bf16_u16
+    _FN_GGML_MUL_MAT = getattr(lib, "nexus_ggml_try_mul_mat_f32", None)
     _bind_opt(
         lib,
         "nexus_spec_recommend_draft_len",
@@ -1453,6 +1495,37 @@ def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
     )
     _bind_opt(
         lib,
+        "nexus_gpu_create_buf",
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p],
+        ctypes.c_uint64,
+    )
+    _bind_opt(
+        lib,
+        "nexus_gpu_destroy_buf",
+        [ctypes.c_void_p, ctypes.c_uint64],
+        None,
+    )
+    _bind_opt(
+        lib,
+        "nexus_gpu_ffn_chain_quant_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
         "nexus_gpu_ffn_block_bf16_x12_dev_bf16",
         [
             ctypes.c_void_p,
@@ -1476,12 +1549,16 @@ def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
 
 def load_core_lib(lib_path: Optional[str] = None, force: bool = False) -> Optional[ctypes.CDLL]:
     """Load `nexus_core` shared library if present; returns None without raising."""
-    global _CORE_LIB, _CORE_LIB_PATH, native_available
+    global _CORE_LIB, _CORE_LIB_PATH, _FN_F32_TO_BF16_U16, _FN_GGML_MUL_MAT, native_available
     if _CORE_LIB is not None and not force and lib_path is None:
         return _CORE_LIB
     path = _find_library("nexus_core", explicit_path=lib_path, env_var="NEXUS_CORE_LIB")
     if path is None:
         if force or lib_path is not None:
+            _CORE_LIB = None
+            _CORE_LIB_PATH = None
+            _FN_F32_TO_BF16_U16 = None
+            _FN_GGML_MUL_MAT = None
             native_available = False
         return None
     try:
@@ -5054,8 +5131,8 @@ def ggml_try_mul_mat_f32(
     if in_place and (y.dtype != np.float32 or not y.flags.c_contiguous or not y.flags.writeable):
         raise ValueError("y_f32 must be a writeable C-contiguous float32 array")
     lib = _get_core_lib()
-    fn = getattr(lib, "nexus_ggml_try_mul_mat_f32", None) if lib is not None else None
-    if fn is None:
+    fn = _FN_GGML_MUL_MAT
+    if lib is None or fn is None:
         return 0 if in_place else (0, y)
     w_buf = _as_readonly_u8(w_data)
     rc = int(
@@ -5127,6 +5204,66 @@ def ggml_try_swiglu_f32(
         )
     )
     return rc if in_place else (rc, out)
+
+
+def ggml_try_sparse_ffn_q4_0_f32(
+    w_gate_q4: bytes | bytearray | memoryview | np.ndarray,
+    w_up_q4: bytes | bytearray | memoryview | np.ndarray,
+    w_down_cols_q4: bytes | bytearray | memoryview | np.ndarray,
+    hidden: int,
+    inter: int,
+    x_f32: np.ndarray,
+    *,
+    up_row_norms: Optional[np.ndarray] = None,
+    tau_gate: float = -1.0,
+    tau_out: float = 0.0,
+    y_f32: Optional[np.ndarray] = None,
+) -> tuple[int, np.ndarray, int]:
+    """Dispatch gate-first sparse Q4_0 SwiGLU FFN through native GGML bridge.
+
+    Returns `(rc, y_out, active_neurons)` where `rc=1` executed, `rc=0` fallback, `<0` error.
+    """
+    h_i = int(hidden)
+    f_i = int(inter)
+    x = (
+        x_f32
+        if (isinstance(x_f32, np.ndarray) and x_f32.dtype == np.float32 and x_f32.flags.c_contiguous)
+        else np.ascontiguousarray(x_f32, dtype=np.float32)
+    )
+    orig_shape = x.shape
+    x2 = x.reshape(-1, h_i)
+    m_i = int(x2.shape[0])
+    y = y_f32 if y_f32 is not None else np.empty((m_i, h_i), dtype=np.float32)
+    lib = _get_core_lib()
+    if lib is None or not hasattr(lib, "nexus_ggml_try_sparse_ffn_q4_0_f32"):
+        return 0, y.reshape(*orig_shape[:-1], h_i), 0
+    g_buf = _as_readonly_u8(w_gate_q4)
+    u_buf = _as_readonly_u8(w_up_q4)
+    d_buf = _as_readonly_u8(w_down_cols_q4)
+    norms = (
+        np.ascontiguousarray(up_row_norms, dtype=np.float32).ravel()
+        if up_row_norms is not None
+        else None
+    )
+    active_c = ctypes.c_uint64(0)
+    rc = int(
+        lib.nexus_ggml_try_sparse_ffn_q4_0_f32(
+            g_buf.ctypes.data if g_buf.size > 0 else 0,
+            u_buf.ctypes.data if u_buf.size > 0 else 0,
+            d_buf.ctypes.data if d_buf.size > 0 else 0,
+            norms.ctypes.data if (norms is not None and norms.size > 0) else 0,
+            h_i,
+            f_i,
+            x2.ctypes.data if x2.size > 0 else 0,
+            m_i,
+            ctypes.c_float(float(tau_gate)),
+            ctypes.c_float(float(tau_out)),
+            y.ctypes.data if y.size > 0 else 0,
+            ctypes.byref(active_c),
+        )
+    )
+    out_y = y if y_f32 is not None else y.reshape(*orig_shape[:-1], h_i)
+    return rc, out_y, int(active_c.value)
 
 
 def async_vault_open(
@@ -5528,6 +5665,95 @@ class NexusCloudHandle:
         u = self.linear_quant_f32(tid_up, NEXUS_QTYPE_Q4_0, h, int(inter_dim), int(hidden_dim))
         y = x2 + self.linear_quant_f32(tid_down, NEXUS_QTYPE_Q4_0, _silu_f32(g) * u, int(hidden_dim), int(inter_dim))
         return y.reshape(*orig_shape[:-1], int(hidden_dim))
+
+    def upload_f32_buf(self, arr: np.ndarray) -> int:
+        """Upload a contiguous float32 array to device memory and return its buffer ID."""
+        if not hasattr(self._lib, "nexus_gpu_create_buf"):
+            raise RuntimeError("nexus_gpu_create_buf is unavailable")
+        a = np.ascontiguousarray(arr, dtype=np.float32).ravel()
+        bid = int(self._lib.nexus_gpu_create_buf(self._handle, int(a.size), a.ctypes.data))
+        if bid == 0:
+            raise RuntimeError("nexus_gpu_create_buf failed")
+        return bid
+
+    def free_f32_buf(self, buf_id: int) -> None:
+        """Release a device float32 buffer created via `upload_f32_buf`."""
+        if buf_id and hasattr(self._lib, "nexus_gpu_destroy_buf"):
+            self._lib.nexus_gpu_destroy_buf(self._handle, int(buf_id))
+
+    def ffn_chain_quant_f32(
+        self,
+        gate_tids: Sequence[int],
+        up_tids: Sequence[int],
+        down_tids: Sequence[int],
+        rms_weights: Sequence[Optional[np.ndarray]],
+        x_f32: np.ndarray,
+        hidden_dim: int,
+        inter_dim: int,
+        *,
+        d_norm_w_bufs: Optional[Sequence[int]] = None,
+        eps: float = 1e-6,
+    ) -> np.ndarray:
+        """Execute N chained quantized FFN layers with a single host<->device upload/download."""
+        n_layers = len(gate_tids)
+        if n_layers == 0 or len(up_tids) != n_layers or len(down_tids) != n_layers or len(rms_weights) != n_layers:
+            raise ValueError("gate_tids, up_tids, down_tids, and rms_weights must be non-empty and equal length")
+        if d_norm_w_bufs is not None and len(d_norm_w_bufs) != n_layers:
+            raise ValueError("d_norm_w_bufs length must match gate_tids")
+        x = np.ascontiguousarray(x_f32, dtype=np.float32)
+        orig_shape = x.shape
+        x2 = x.reshape(-1, int(hidden_dim))
+        M = int(x2.shape[0])
+        if (
+            hasattr(self._lib, "nexus_gpu_ffn_chain_quant_f32")
+            and (
+                d_norm_w_bufs is not None
+                or (hasattr(self._lib, "nexus_gpu_create_buf") and hasattr(self._lib, "nexus_gpu_destroy_buf"))
+            )
+        ):
+            temp_bufs: list[int] = []
+            try:
+                if d_norm_w_bufs is not None:
+                    norm_arr = np.ascontiguousarray(d_norm_w_bufs, dtype=np.uint64)
+                else:
+                    norm_arr = np.zeros(n_layers, dtype=np.uint64)
+                    for i, rw in enumerate(rms_weights):
+                        if rw is not None:
+                            bid = self.upload_f32_buf(rw)
+                            temp_bufs.append(bid)
+                            norm_arr[i] = bid
+                gate_arr = np.ascontiguousarray(gate_tids, dtype=np.uint64)
+                up_arr = np.ascontiguousarray(up_tids, dtype=np.uint64)
+                down_arr = np.ascontiguousarray(down_tids, dtype=np.uint64)
+                y = np.empty((M, int(hidden_dim)), dtype=np.float32)
+                rc = int(
+                    self._lib.nexus_gpu_ffn_chain_quant_f32(
+                        self._handle,
+                        n_layers,
+                        norm_arr.ctypes.data,
+                        gate_arr.ctypes.data,
+                        up_arr.ctypes.data,
+                        down_arr.ctypes.data,
+                        x2.ctypes.data,
+                        y.ctypes.data,
+                        M,
+                        int(hidden_dim),
+                        int(inter_dim),
+                        ctypes.c_float(eps),
+                    )
+                )
+                if rc < 0:
+                    raise RuntimeError(f"nexus_gpu_ffn_chain_quant_f32 failed rc={rc}")
+                return y.reshape(*orig_shape[:-1], int(hidden_dim))
+            finally:
+                for bid in temp_bufs:
+                    self.free_f32_buf(bid)
+        cur = x2
+        for i in range(n_layers):
+            cur = self.ffn_block_quant_f32(
+                gate_tids[i], up_tids[i], down_tids[i], rms_weights[i], cur, hidden_dim, inter_dim, eps=eps
+            )
+        return cur.reshape(*orig_shape[:-1], int(hidden_dim))
 
     def ffn_block_bf16_x12_f32(
         self,

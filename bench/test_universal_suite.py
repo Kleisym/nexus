@@ -1,4 +1,4 @@
-"""NEXUS v33.0 NOVA — Universal 37-Test Verification Suite.
+"""NEXUS v35.0 QUASAR — Universal 43-Test Verification Suite.
 
 Strict verification across all NEXUS x NEXTER x Disk-Context subsystems with zero
 silent keyword-argument filtering:
@@ -1200,6 +1200,7 @@ def test_15_cloud_cube_failover_quant_and_double_bias() -> None:
             await cube.stop()
 
     asyncio.run(_run_cube())
+
 
     # Regression test: NexusLinear with cloud_handle + bias must match nn.Linear (no double bias).
     class _FakeBiasCloud:
@@ -2990,11 +2991,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "34.0.0"
-    assert ver.CODENAME == "PULSAR"
-    assert ver.VERSION_LABEL == "NEXUS v34.0 PULSAR"
-    assert nexus.__version__ == "34.0.0"
-    assert cli_mod.__CLI_VERSION__ == "34.0.0"
+    assert ver.__version__ == "35.0.0"
+    assert ver.CODENAME == "QUASAR"
+    assert ver.VERSION_LABEL == "NEXUS v35.0 QUASAR"
+    assert nexus.__version__ == "35.0.0"
+    assert cli_mod.__CLI_VERSION__ == "35.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3002,8 +3003,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "34.0.0" and rh["codename"] == "PULSAR"
-        assert rs["version"] == "34.0.0" and rs["codename"] == "PULSAR"
+        assert rh["version"] == "35.0.0" and rh["codename"] == "QUASAR"
+        assert rs["version"] == "35.0.0" and rs["codename"] == "QUASAR"
     except ImportError:
         pass
 
@@ -3580,8 +3581,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "34.0.0" and CODENAME == "PULSAR"
-    assert nexus.__version__ == "34.0.0"
+    assert __version__ == "35.0.0" and CODENAME == "QUASAR"
+    assert nexus.__version__ == "35.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -3752,3 +3753,296 @@ def test_40_v34_pulsar_cloud_api_and_ffn() -> None:
             await cube.stop()
 
     asyncio.run(_run_cube())
+
+
+# ---------------------------------------------------------------------------
+# 41. v35.0 QUASAR — NXAR v7 (0xF9 tANS-10b), f32_to_bf16, Sparse Bridge & BlobPool
+# ---------------------------------------------------------------------------
+
+
+def test_41_v35_quasar_nxar_v7_bf16_sparse_bridge_and_vault(tmp_path: pathlib.Path) -> None:
+    from nexus import native_ffi as ffi
+    from disk_context import DiskContextConfig, DiskContextStore
+
+    _require_native(ffi)
+    rng = np.random.default_rng(3541)
+
+    # 1. ISA-adaptive NXAR v6 (0xF5 on AVX2) & v7 (0xF9 gather-free tANS-10b via NEXUS_NXAR_PREFER_V7=1)
+    w_bf = _fp32_to_bf16_u16(rng.standard_normal(262144, dtype=np.float32) * 0.04)
+    prev_v7_env = os.environ.get("NEXUS_NXAR_PREFER_V7")
+    try:
+        os.environ.pop("NEXUS_NXAR_PREFER_V7", None)
+        blob_def = ffi.rans_lohi_encode_bf16(w_bf)
+        assert len(blob_def) > 12 and blob_def[12] in (0xF5, 0xF9), f"Unexpected NXAR tag 0x{blob_def[12]:02x}"
+        assert np.array_equal(ffi.rans_lohi_decode_bf16(blob_def, w_bf.size), w_bf)
+
+        os.environ["NEXUS_NXAR_PREFER_V7"] = "1"
+        blob_v7 = ffi.rans_lohi_encode_bf16(w_bf)
+        assert len(blob_v7) > 12 and (blob_v7[12] & 0xF8) == 0xF8, f"Expected NXAR v7 tag (0xF8..0xFF), got 0x{blob_v7[12]:02x}"
+        assert blob_v7[12] == 0xF9, f"Expected tag 0xF9 (tANS-10b + raw_sm), got 0x{blob_v7[12]:02x}"
+        assert np.array_equal(ffi.rans_lohi_decode_bf16(blob_v7, w_bf.size), w_bf)
+
+        # nnz==1 constant-exponent edge case under v7
+        w_const = np.full(16384, 0x3F80, dtype=np.uint16)
+        w_const ^= (rng.integers(0, 128, size=16384, dtype=np.uint16))
+        b_const = ffi.rans_lohi_encode_bf16(w_const)
+        assert len(b_const) > 0
+        assert np.array_equal(ffi.rans_lohi_decode_bf16(b_const, w_const.size), w_const)
+    finally:
+        if prev_v7_env is None:
+            os.environ.pop("NEXUS_NXAR_PREFER_V7", None)
+        else:
+            os.environ["NEXUS_NXAR_PREFER_V7"] = prev_v7_env
+
+    # All 65,536 BF16 bit patterns bijection
+    all_pat = np.arange(65536, dtype=np.uint16)
+    b_all = ffi.rans_lohi_encode_bf16(all_pat)
+    if b_all:
+        assert np.array_equal(ffi.rans_lohi_decode_bf16(b_all, 65536), all_pat)
+
+    # 2. Native f32_to_bf16_u16 RNE + NaN preservation parity vs numpy reference
+    x_test = rng.standard_normal(4096, dtype=np.float32)
+    x_test[0] = np.float32("nan")
+    x_test[1] = np.float32("inf")
+    x_test[2] = np.float32("-inf")
+    x_test[3] = np.float32("-0.0")
+    x_test[4] = np.float32("1.0")
+    got_bf16 = ffi.f32_to_bf16_u16(x_test)
+    ref_bf16 = _fp32_to_bf16_u16(x_test)
+    assert np.isnan(ffi.bf16_u16_to_f32(got_bf16[:1])[0])
+    assert np.array_equal(got_bf16[1:], ref_bf16[1:])
+
+    # 3. nexus_ggml_try_sparse_ffn_q4_0_f32 bridge (aligned ok, unaligned fallback=0)
+    h_al, f_al = 128, 256
+    wg = (rng.standard_normal((f_al, h_al)) * 0.05).astype(np.float32)
+    wu = (rng.standard_normal((f_al, h_al)) * 0.05).astype(np.float32)
+    wd = np.ascontiguousarray((rng.standard_normal((f_al, h_al)) * 0.05).astype(np.float32))
+    qg = ffi.QuantMatrix.from_f32(wg, ffi.NEXUS_QTYPE_Q4_0).data
+    qu = ffi.QuantMatrix.from_f32(wu, ffi.NEXUS_QTYPE_Q4_0).data
+    qd = ffi.QuantMatrix.from_f32(wd, ffi.NEXUS_QTYPE_Q4_0).data
+    x_ffn = rng.standard_normal((2, h_al)).astype(np.float32)
+    rc_d, y_d, act_d = ffi.ggml_try_sparse_ffn_q4_0_f32(qg, qu, qd, h_al, f_al, x_ffn, tau_out=0.0)
+    assert rc_d == 1 and act_d == 2 * f_al
+    # Reference using dequantized Q4_0 weights
+    dqg = ffi.QuantMatrix(qg, f_al, h_al, ffi.NEXUS_QTYPE_Q4_0).dequant_f32()
+    dqu = ffi.QuantMatrix(qu, f_al, h_al, ffi.NEXUS_QTYPE_Q4_0).dequant_f32()
+    dqd = ffi.QuantMatrix(qd, f_al, h_al, ffi.NEXUS_QTYPE_Q4_0).dequant_f32()
+    g_ref = x_ffn @ dqg.T
+    u_ref = x_ffn @ dqu.T
+    h_ref = (g_ref / (1.0 + np.exp(-g_ref))) * u_ref
+    y_ref = h_ref @ dqd
+    cos_d = float(np.dot(y_d.ravel(), y_ref.ravel()) / (np.linalg.norm(y_d) * np.linalg.norm(y_ref)))
+    assert cos_d > 0.999, f"Expected cos > 0.999, got {cos_d}"
+
+    rc_s, y_s, act_s = ffi.ggml_try_sparse_ffn_q4_0_f32(qg, qu, qd, h_al, f_al, x_ffn, tau_out=0.08)
+    assert rc_s == 1 and 0 <= act_s < act_d and np.all(np.isfinite(y_s))
+    rc_fb, _, _ = ffi.ggml_try_sparse_ffn_q4_0_f32(qg, qu, qd, 40, 16, np.zeros((1, 40), dtype=np.float32))
+    assert rc_fb == 0
+
+    # 4. BlobPool async vault put/get cycles (8x 1 MiB) + flush + close
+    av_dir = tmp_path / "av_v35"
+    av_h = ffi.async_vault_open(av_dir, l1_budget_bytes=4 * 1024 * 1024, min_compress_gain_pct=5)
+    assert av_h
+    try:
+        dst = np.empty(1024 * 1024, dtype=np.uint8)
+        last_buf = b""
+        for i in range(8):
+            last_buf = os.urandom(1024 * 1024)
+            assert ffi.async_vault_put_async(av_h, 100 + i, last_buf) == 0
+        got_n, _got_b, from_l1 = ffi.async_vault_get(av_h, 107, dst)
+        assert got_n == len(last_buf) and from_l1 == 1 and dst.tobytes() == last_buf
+        assert ffi.async_vault_flush(av_h, do_fsync=False) == 0
+    finally:
+        ffi.async_vault_close(av_h)
+
+    # 5. DiskContextStore mobile_fast_l1 deferred batch append + lazy geometry stats on attend()
+    dc_dir = tmp_path / "dc_v35"
+    cfg = DiskContextConfig.mobile_fast_l1(vault_dir=dc_dir, page_size=16)
+    with DiskContextStore(num_kv_heads=2, head_dim=32, config=cfg) as store:
+        k_f32 = rng.standard_normal((2, 64, 32), dtype=np.float32) * 0.2
+        v_f32 = rng.standard_normal((2, 64, 32), dtype=np.float32) * 0.2
+        store.append(k_f32, v_f32)
+        store.flush_to_disk()
+        q = rng.standard_normal((2, 1, 32), dtype=np.float32)
+        out_a, _ = store.attend(q, causal=False, eps_mass=1e-3, use_cert_prune=True)
+        assert out_a.shape == (2, 1, 32) and np.all(np.isfinite(out_a))
+
+
+# ---------------------------------------------------------------------------
+# 42. v35.0 QUASAR — 2-Verify SpecEngine, Zero-Copy GMAC, Lazy Cube & Guard
+# ---------------------------------------------------------------------------
+
+
+def test_42_v35_quasar_spec_2verify_gmac_cube_and_guard() -> None:
+    from nexus.api.server import _backend_has_guard
+    from nexus.cloud import protocol as proto
+    from nexus.cloud.cube import NexusLocalCloudCube
+    from nexus.core.sam_drafter import SuffixAutomatonDrafter
+    from nexus.core.verify import SpecTree
+    from nexus.diffusion import NexusDiffusionAccelerator
+    from nexus.engine import NexusEngine
+    from nexus.spec_engine import NexusSpecEngine
+    from nexus.vision import pack_video_windows, reconstruct_frames, temporal_dedup_frames
+
+    # 1. SAM propose_with_period preserves propose() 2-tuple signature
+    pat = [10, 20, 30, 40, 50, 60, 70, 80]
+    sam = SuffixAutomatonDrafter()
+    sam.extend_many(pat * 4)
+    cand, mlen, per = sam.propose_with_period(pat * 2, max_len=55, min_match=2)
+    assert per == 8 and mlen >= 16 and cand == (pat * 7)[:55]
+    c2, m2 = sam.propose(pat * 2, max_len=8, min_match=2)
+    assert c2 == pat and m2 >= 8
+
+    # 2. SpecEngine 64 periodic tokens in <= 2 verify calls (linear + tree, KL == 0) + SSM bypass
+    prompt = pat * 4
+    expected = (pat * 8)[:64]
+
+    def _lin_target(prefix: list[int], draft: list[int]) -> np.ndarray:
+        full = list(prefix) + list(draft)
+        rows = []
+        for idx in range(len(prefix) - 1, len(full)):
+            nxt = pat[(idx + 1 - len(prompt)) % len(pat)]
+            v = np.full(128, -5.0, dtype=np.float32)
+            v[nxt] = 10.0
+            rows.append(v)
+        return np.stack(rows, axis=0)
+
+    eng_l = NexusSpecEngine(max_draft=8)
+    got_l, st_l = eng_l.generate_tokens(_lin_target, prompt, 64, temperature=0.0, return_stats=True)
+    assert got_l == expected and int(st_l["verify_calls"]) <= 2, st_l
+
+    def _tree_target(prefix: list[int], tree: SpecTree) -> np.ndarray:
+        rows = []
+        for nid in range(tree.num_nodes):
+            pos = len(prefix) - 1 + tree.depths[nid]
+            nxt = pat[(pos + 1 - len(prompt)) % len(pat)]
+            v = np.full(128, -5.0, dtype=np.float32)
+            v[nxt] = 10.0
+            rows.append(v)
+        return np.stack(rows, axis=0)
+
+    eng_t = NexusSpecEngine(max_draft=8)
+    got_t, st_t = eng_t.generate_tree(_tree_target, prompt, 64, max_nodes=12, max_depth=8, return_stats=True)
+    assert got_t == expected and int(st_t["verify_calls"]) <= 2, st_t
+
+    eng_ssm = NexusSpecEngine(max_draft=8)
+    got_ssm, st_ssm = eng_ssm.generate_tokens(
+        _lin_target, prompt, 8, temperature=0.0, has_recurrent_state=True, return_stats=True
+    )
+    assert got_ssm == expected[:8] and int(st_ssm["verify_calls"]) == 8
+
+    # 3. Zero-copy 2-chunk AES-256-GMAC parity + 1-bit tamper rejection
+    key = os.urandom(32)
+    nonce = os.urandom(12)
+    aad = b"nx_v35_aad_01234"
+    p0, p1 = os.urandom(128), os.urandom(4096)
+    env1, ok1 = proto.sign_frame_payload(p0 + p1, session_key=key, aad=aad, mac_scheme="aes_gmac", nonce=nonce)
+    parts2, ok2 = proto.sign_frame_payload_parts((p0, p1), session_key=key, aad=aad, mac_scheme="aes_gmac", nonce=nonce)
+    env2 = bytearray(b"".join(bytes(x) for x in parts2))
+    assert ok1 and ok2 and env1 == bytes(env2)
+    unwrapped, signed = proto.verify_frame_payload(bytes(env2), signed=True, session_key=key, aad=aad, require_signed=True)
+    assert signed and bytes(unwrapped) == p0 + p1
+    env2[-1] ^= 0x01
+    t_out, t_ok = proto.verify_frame_payload(bytes(env2), signed=True, session_key=key, aad=aad, require_signed=True)
+    assert t_ok is False and t_out == b""
+
+    # 4. Lazy nxar/ dir + 10 concurrent 128 KiB SHM puts + 1-round CRDT sync
+    async def _run_cube() -> None:
+        cube = NexusLocalCloudCube(num_workers=3, ram_per_worker_mb=64.0, threads_per_worker=1, require_auth=True)
+        await cube.start()
+        try:
+            assert all(not os.path.exists(os.path.join(w.vault_dir, "nxar")) for w in cube.workers)
+            g0 = await cube.coordinator.sync_crdt_all()
+            assert int(g0["rounds"]) == 1 and int(g0["peers_synced"]) == 3
+            blobs = [os.urandom(131072) for _ in range(10)]
+            await asyncio.gather(
+                *(
+                    cube.coordinator.put_nxar_shard(f"v35_c_{i}", b, replica_nodes=["nx-node-0", "nx-node-1"])
+                    for i, b in enumerate(blobs)
+                )
+            )
+            got_all = await asyncio.gather(*(cube.coordinator.get_nxar_shard(f"v35_c_{i}") for i in range(10)))
+            assert all(g[1] == b for g, b in zip(got_all, blobs))
+        finally:
+            await cube.stop()
+
+    asyncio.run(_run_cube())
+
+    # 5. Guard dedup, Diffusion next_ord degree fix & Vision parity
+    ne = NexusEngine.from_synthetic(vocab_size=64, hidden_dim=32, inter_dim=64, num_layers=2, num_heads=4, num_kv_heads=2)
+    try:
+        assert _backend_has_guard(ne) is True
+    finally:
+        ne.close()
+
+    acc = NexusDiffusionAccelerator(method="taylor_teacache", order=3, cache_interval=4, warmup_steps=2, err_tol=0.02)
+    xd = torch.randn(1, 128, 256)
+    for s in range(6):
+        xd = acc.step(s, xd, lambda z: z * 0.99, mod_input=xd)
+    assert torch.all(torch.isfinite(xd))
+
+    ft = torch.randn(10, 16, 32)
+    ft[1:5] = ft[0]
+    packed, meta, _vst = temporal_dedup_frames(ft, cos_thresh=0.95, keyframe_interval=8)
+    rec = reconstruct_frames(packed, meta)
+    assert torch.allclose(rec[1:5], ft[0].unsqueeze(0).expand(4, -1, -1))
+    win, vlen = pack_video_windows(packed, max_window=64, pad_value=-1.0)
+    assert vlen == packed.shape[0] and torch.all(win.reshape(-1, 32)[vlen:] == -1.0)
+
+
+# ---------------------------------------------------------------------------
+# 43. v35.0 QUASAR — OpenCL Part18 SoA BF16-X12 Split-K & 2L FFN Chain
+# ---------------------------------------------------------------------------
+
+
+def test_43_v35_quasar_opencl_soa_x12_and_ffn_chain() -> None:
+    from nexus import native_ffi as ffi
+
+    if not ffi.cloud_available:
+        pytest.skip("nexus_cloud shared library not available")
+
+    rng = np.random.default_rng(3543)
+    h = ffi.NexusCloudHandle("gpu://opencl:0")
+    try:
+        # 1. Part18 SoA BF16-X12 accuracy across M=1, 8, 32 at 2048x2048
+        rows, cols = 2048, 2048
+        w_f32 = rng.standard_normal((rows, cols), dtype=np.float32) * 0.03
+        w_bf16 = _fp32_to_bf16_u16(w_f32)
+        w_ref = ffi.bf16_u16_to_f32(w_bf16)
+        tid = h.put_tensor_bf16(w_bf16, tensor_id=3501)
+        for m in (1, 8, 32):
+            x = rng.standard_normal((m, cols), dtype=np.float32)
+            y = h.linear_f32(tid, x, rows, cols)
+            ref = x @ w_ref.T
+            cos = float(np.dot(y.ravel(), ref.ravel()) / (np.linalg.norm(y) * np.linalg.norm(ref)))
+            max_err = float(np.max(np.abs(y - ref)))
+            assert cos >= 0.999999 and max_err < 1e-3, f"M={m}: cos={cos}, max_err={max_err}"
+
+        # 2. 2-layer chained Q4_0 FFN parity vs 2x ffn_block_quant_f32
+        ch_h, ch_f = 512, 1024
+        t_g, t_u, t_d, nws = [], [], [], []
+        for _ in range(2):
+            wg = (rng.standard_normal((ch_f, ch_h)) * 0.03).astype(np.float32)
+            wu = (rng.standard_normal((ch_f, ch_h)) * 0.03).astype(np.float32)
+            wd = (rng.standard_normal((ch_h, ch_f)) * 0.03).astype(np.float32)
+            t_g.append(h.put_tensor_quant(ffi.NEXUS_QTYPE_Q4_0, ffi.QuantMatrix.from_f32(wg, ffi.NEXUS_QTYPE_Q4_0).data, ch_f, ch_h))
+            t_u.append(h.put_tensor_quant(ffi.NEXUS_QTYPE_Q4_0, ffi.QuantMatrix.from_f32(wu, ffi.NEXUS_QTYPE_Q4_0).data, ch_f, ch_h))
+            t_d.append(h.put_tensor_quant(ffi.NEXUS_QTYPE_Q4_0, ffi.QuantMatrix.from_f32(wd, ffi.NEXUS_QTYPE_Q4_0).data, ch_h, ch_f))
+            nws.append(np.ones((ch_h,), dtype=np.float32))
+        x_ch = rng.standard_normal((2, ch_h)).astype(np.float32)
+        z = h.ffn_block_quant_f32(t_g[0], t_u[0], t_d[0], nws[0], x_ch, ch_h, ch_f)
+        y_2b = h.ffn_block_quant_f32(t_g[1], t_u[1], t_d[1], nws[1], z, ch_h, ch_f)
+        y_ch = h.ffn_chain_quant_f32(t_g, t_u, t_d, nws, x_ch, ch_h, ch_f)
+        cos_ch = float(np.dot(y_ch.ravel(), y_2b.ravel()) / (np.linalg.norm(y_ch) * np.linalg.norm(y_2b)))
+        assert cos_ch >= 0.9999, f"2L FFN chain cos={cos_ch}"
+    finally:
+        h.close()
+    # Verify VRAM released cleanly after close (via fresh handle check if supported)
+    if hasattr(ffi, "NexusCloudHandle"):
+        h2 = ffi.NexusCloudHandle("gpu://opencl:0")
+        try:
+            info = h2.gpu_info()
+            vram_used = int(info.get("vram_bytes_used", info.get("vram_after", 0)) or 0)
+            assert vram_used == 0, f"Expected vram_bytes_used=0 after close, got {info}"
+        finally:
+            h2.close()

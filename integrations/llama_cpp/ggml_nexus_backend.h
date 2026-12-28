@@ -56,6 +56,24 @@ int32_t ggml_nexus_try_swiglu(
     float* out_f32
 );
 
+/* Gate-first activation-sparse Q4_0 SwiGLU FFN: skips dead W_up/W_down neurons
+ * without weight repacking. Returns 1=executed, 0=fallback (hidden%32 != 0), <0=err.
+ */
+int32_t ggml_nexus_try_sparse_ffn_q4_0(
+    const void* w_gate_q4,
+    const void* w_up_q4,
+    const void* w_down_cols_q4,
+    const float* up_row_norms_or_null,
+    uint32_t hidden,
+    uint32_t inter,
+    const float* x_f32,
+    uint32_t M,
+    float tau_gate,
+    float tau_out,
+    float* y_f32,
+    uint64_t* out_active_neurons_or_null
+);
+
 /* Returns 1 if speculative decoding should be disabled (set n_rs_seq=0), else 0. */
 int32_t ggml_nexus_spec_should_disable(
     const NexusSpecGateConfig* cfg,

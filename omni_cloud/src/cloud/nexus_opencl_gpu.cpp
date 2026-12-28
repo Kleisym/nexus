@@ -63,7 +63,7 @@ constexpr cl_bitfield CL_MAP_WRITE = (1ull << 1);
 constexpr cl_bitfield CL_MAP_WRITE_INVALIDATE_REGION = (1ull << 2);
 constexpr size_t kPinnedDmaThreshold = 4u * 1024u * 1024u;
 constexpr size_t kPersistPinBytes = 1024u * 1024u;
-constexpr uint64_t kSplitKL2Bytes = 1024ull * 1024ull;
+constexpr uint64_t kSplitKL2Bytes = 2048ull * 1024ull;
 constexpr cl_bool CL_TRUE = 1u;
 constexpr cl_bool CL_FALSE = 0u;
 
@@ -4231,6 +4231,114 @@ __kernel void nx12_gemm_db32x64_splitk_bf16io(
 }
 )CL";
 
+// Kernel Part 18 (v35.0 QUASAR): GPU-only 8-row tile-interleaved SoA BF16-X12 Split-K GEMM.
+//   pa_soa: [n_tiles, nb_pad, 2, 8, 4] uint (128 B contiguous per half-block; odd nb_pad breaks 4096 B aliasing).
+//   pb_soa: [n_tiles, nb_pad, 8, 4] uint    (128 B contiguous per block).
+//   Double-buffered As0/As1[16][36] + Bs0/Bs1[16][68] = 13,312 B LDS, 4 barriers/64 K-cols, register uint4 lut_v.
+static const char* kNexusOpenClKernelsPart18 = R"CL(
+__kernel void nx12_gemm_db32x64_soa_splitk(
+  __global const uint* restrict pa_soa,
+  __global const uint* restrict pb_soa,
+  const uint4 lut_v,
+  __global const float4* restrict X4,
+  __global const float* restrict bias,
+  __global float* restrict Y,
+  __global float* restrict Yp,
+  const uint M,
+  const uint N,
+  const uint K,
+  const uint nb_pad,
+  const uint n_tiles,
+  const int has_bias,
+  const int add_to_y) {
+  uint lx=get_local_id(0), ly=get_local_id(1), tid=ly*16u+lx;
+  uint gng=get_num_groups(0), gmg=get_num_groups(1), lin=get_group_id(1)*gng+get_group_id(0);
+  uint swm=(gmg<8u)?gmg:8u, psz=swm*gng, pan=lin/psz, rem=lin-pan*psz, pmb=pan*swm;
+  uint pmh=min(swm,gmg-pmb), bn=rem/pmh, bm=pmb+(rem-bn*pmh), m0=bm*32u, n0=bn*64u;
+  uint ksi=get_group_id(2), kst=get_num_groups(2), nb=K>>5u, ka=K>>2u;
+  uint b_start=(nb*ksi)/kst, b_end=(nb*(ksi+1u))/kst;
+  __local float As0[16][36] __attribute__((aligned(16)));
+  __local float As1[16][36] __attribute__((aligned(16)));
+  __local float Bs0[16][68] __attribute__((aligned(16)));
+  __local float Bs1[16][68] __attribute__((aligned(16)));
+  float4 c0=(float4)(0.0f), c1=(float4)(0.0f), c2=(float4)(0.0f), c3=(float4)(0.0f);
+  uint rx=tid>>2u, qx=tid&3u, kx=qx<<2u, gml=m0+rx;
+  int gm_ok=(gml<M);
+  __global const float4* xr=X4+(ulong)(gm_ok?gml:0u)*(ulong)ka+(ulong)qx;
+  uint t_loc=tid>>5u, r_in=(tid>>2u)&7u, rq_off=(r_in<<2u)+qx;
+  uint tile0=(n0>>3u)+t_loc, tile1=tile0+4u;
+  uint rn0=(t_loc<<3u)+r_in, rn1=rn0+32u;
+  int t0_ok=(tile0<n_tiles), t1_ok=(tile1<n_tiles);
+  ulong t0_b=(ulong)tile0*(ulong)nb_pad, t1_b=(ulong)tile1*(ulong)nb_pad;
+  uint rm0=ly*4u, rn_o=lx*4u;
+  #define X12S_SUB_STEP(bi, k) { \
+    float4 av=*(__local const float4*)(&As##bi[(k)][rm0]); \
+    float4 bv=*(__local const float4*)(&Bs##bi[(k)][rn_o]); \
+    c0=mad((float4)(av.x),bv,c0); c1=mad((float4)(av.y),bv,c1); \
+    c2=mad((float4)(av.z),bv,c2); c3=mad((float4)(av.w),bv,c3); }
+  #define X12S_SUB_DOT(bi) for(uint kk=0u;kk<16u;kk+=4u){ \
+    X12S_SUB_STEP(bi,kk+0u) X12S_SUB_STEP(bi,kk+1u) X12S_SUB_STEP(bi,kk+2u) X12S_SUB_STEP(bi,kk+3u) }
+  if (b_start < b_end) {
+    ulong tb0=t0_b+(ulong)b_start, tb1=t1_b+(ulong)b_start;
+    float4 xv=gm_ok?xr[(ulong)(b_start<<3u)]:(float4)(0.0f);
+    uint pa0=t0_ok?pa_soa[(tb0<<6u)+(ulong)rq_off]:0u;
+    uint pa1=t1_ok?pa_soa[(tb1<<6u)+(ulong)rq_off]:0u;
+    uint pb0=t0_ok?pb_soa[(tb0<<5u)+(ulong)rq_off]:0u;
+    uint pb1=t1_ok?pb_soa[(tb1<<5u)+(ulong)rq_off]:0u;
+    float4 w0=nx12_unpack4_fast(pa0,pb0,lut_v), w1=nx12_unpack4_fast(pa1,pb1,lut_v);
+    As0[kx+0u][rx]=xv.x; As0[kx+1u][rx]=xv.y; As0[kx+2u][rx]=xv.z; As0[kx+3u][rx]=xv.w;
+    Bs0[kx+0u][rn0]=w0.x; Bs0[kx+1u][rn0]=w0.y; Bs0[kx+2u][rn0]=w0.z; Bs0[kx+3u][rn0]=w0.w;
+    Bs0[kx+0u][rn1]=w1.x; Bs0[kx+1u][rn1]=w1.y; Bs0[kx+2u][rn1]=w1.z; Bs0[kx+3u][rn1]=w1.w;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint b = b_start; b < b_end; ++b) {
+      ulong cb0=t0_b+(ulong)b, cb1=t1_b+(ulong)b;
+      xv=gm_ok?xr[(ulong)((b<<3u)+4u)]:(float4)(0.0f);
+      pa0=t0_ok?pa_soa[(cb0<<6u)+32u+(ulong)rq_off]:0u;
+      pa1=t1_ok?pa_soa[(cb1<<6u)+32u+(ulong)rq_off]:0u;
+      X12S_SUB_DOT(0)
+      w0=nx12_unpack4_fast(pa0,pb0>>4u,lut_v); w1=nx12_unpack4_fast(pa1,pb1>>4u,lut_v);
+      As1[kx+0u][rx]=xv.x; As1[kx+1u][rx]=xv.y; As1[kx+2u][rx]=xv.z; As1[kx+3u][rx]=xv.w;
+      Bs1[kx+0u][rn0]=w0.x; Bs1[kx+1u][rn0]=w0.y; Bs1[kx+2u][rn0]=w0.z; Bs1[kx+3u][rn0]=w0.w;
+      Bs1[kx+0u][rn1]=w1.x; Bs1[kx+1u][rn1]=w1.y; Bs1[kx+2u][rn1]=w1.z; Bs1[kx+3u][rn1]=w1.w;
+      barrier(CLK_LOCAL_MEM_FENCE);
+      uint b_nxt=b+1u;
+      if (b_nxt < b_end) {
+        ulong nb0=t0_b+(ulong)b_nxt, nb1=t1_b+(ulong)b_nxt;
+        xv=gm_ok?xr[(ulong)(b_nxt<<3u)]:(float4)(0.0f);
+        pa0=t0_ok?pa_soa[(nb0<<6u)+(ulong)rq_off]:0u;
+        pa1=t1_ok?pa_soa[(nb1<<6u)+(ulong)rq_off]:0u;
+        pb0=t0_ok?pb_soa[(nb0<<5u)+(ulong)rq_off]:0u;
+        pb1=t1_ok?pb_soa[(nb1<<5u)+(ulong)rq_off]:0u;
+      }
+      X12S_SUB_DOT(1)
+      if (b_nxt < b_end) {
+        w0=nx12_unpack4_fast(pa0,pb0,lut_v); w1=nx12_unpack4_fast(pa1,pb1,lut_v);
+        As0[kx+0u][rx]=xv.x; As0[kx+1u][rx]=xv.y; As0[kx+2u][rx]=xv.z; As0[kx+3u][rx]=xv.w;
+        Bs0[kx+0u][rn0]=w0.x; Bs0[kx+1u][rn0]=w0.y; Bs0[kx+2u][rn0]=w0.z; Bs0[kx+3u][rn0]=w0.w;
+        Bs0[kx+0u][rn1]=w1.x; Bs0[kx+1u][rn1]=w1.y; Bs0[kx+2u][rn1]=w1.z; Bs0[kx+3u][rn1]=w1.w;
+        barrier(CLK_LOCAL_MEM_FENCE);
+      }
+    }
+  }
+  #undef X12S_SUB_DOT
+  #undef X12S_SUB_STEP
+  int na4=((N&3u)==0u); uint gm0=m0+rm0, gn0=n0+rn_o;
+  float4 ba=(float4)((kst==1u&&has_bias&&gn0<N)?bias[gn0]:0.0f,(kst==1u&&has_bias&&gn0+1u<N)?bias[gn0+1u]:0.0f,
+                     (kst==1u&&has_bias&&gn0+2u<N)?bias[gn0+2u]:0.0f,(kst==1u&&has_bias&&gn0+3u<N)?bias[gn0+3u]:0.0f);
+  #define SR_S(ro,cv) { uint gm=gm0+(ro); if(gm<M){ ulong yo=(ulong)gm*N+gn0; \
+    if(kst==1u){ float4 rv=(cv)+ba; \
+      if(na4&&gn0+3u<N){ if(add_to_y)*(__global float4*)(Y+yo)+=rv; else *(__global float4*)(Y+yo)=rv; } \
+      else { \
+        if(gn0<N){if(add_to_y)Y[yo]+=rv.x;else Y[yo]=rv.x;} if(gn0+1u<N){if(add_to_y)Y[yo+1u]+=rv.y;else Y[yo+1u]=rv.y;} \
+        if(gn0+2u<N){if(add_to_y)Y[yo+2u]+=rv.z;else Y[yo+2u]=rv.z;} if(gn0+3u<N){if(add_to_y)Y[yo+3u]+=rv.w;else Y[yo+3u]=rv.w;} } \
+    } else { ulong po=(ulong)ksi*M*N+yo; \
+      if(na4&&gn0+3u<N)*(__global float4*)(Yp+po)=(cv); \
+      else{if(gn0<N)Yp[po]=(cv).x;if(gn0+1u<N)Yp[po+1u]=(cv).y;if(gn0+2u<N)Yp[po+2u]=(cv).z;if(gn0+3u<N)Yp[po+3u]=(cv).w;} } } }
+  SR_S(0u,c0) SR_S(1u,c1) SR_S(2u,c2) SR_S(3u,c3)
+  #undef SR_S
+}
+)CL";
+
 struct ParallelNx12Encoded {
     uint32_t rows = 0;
     uint32_t cols = 0;
@@ -4386,6 +4494,12 @@ struct GpuNx12Tensor {
     cl_mem d_plane_b = nullptr;
     uint64_t pa_u32_off = 0;
     uint64_t pb_u32_off = 0;
+    // GPU-only 8-row tile-interleaved SoA planes (allocated when N >= 64 && (K & 31u) == 0u).
+    cl_mem d_pa_soa = nullptr;
+    cl_mem d_pb_soa = nullptr;
+    uint32_t nb_pad_soa = 0;
+    uint32_t n_tiles_soa = 0;
+    uint64_t soa_vram_bytes = 0;
     // Dense CSR sparse-escape descriptors (only used if n_esc_entries > 0!)
     uint32_t n_esc_entries = 0;
     cl_mem d_esc_row_off = nullptr;
@@ -4475,6 +4589,7 @@ struct NexusOpenClGpu::Impl {
     cl_kernel k_gemm_reg2d_32x64 = nullptr;
     cl_kernel k_gemm_bk64_coalesced_splitk = nullptr;
     cl_kernel k_gemm_db32x64_splitk = nullptr;
+    cl_kernel k_gemm_db32x64_soa_splitk = nullptr;
     cl_kernel k_gemm_db32x64_splitk_bf16io = nullptr;
     cl_kernel k_gemm_tiled64x128 = nullptr;
     cl_kernel k_gemv_m1_bf16io = nullptr;
@@ -5092,7 +5207,7 @@ struct NexusOpenClGpu::Impl {
                 if (persist_pin_x_ev) wait_and_release_ev(persist_pin_x_ev);
                 std::memcpy(persist_pin_x_ptr, src_host, bytes);
                 if (api.clEnqueueCopyBuffer(queue, persist_pin_x, dst_dev, 0u, 0u, bytes,
-                                            0u, nullptr, &persist_pin_x_ev) == CL_SUCCESS) {
+                                            0u, nullptr, track_ev ? &persist_pin_x_ev : nullptr) == CL_SUCCESS) {
                     return true;
                 }
             }
@@ -5421,12 +5536,16 @@ struct NexusOpenClGpu::Impl {
         const cl_event* wl = wait_ev ? &wait_ev : nullptr;
         cl_event* main_out_ev = has_esc ? nullptr : out_ev;
 
-        const bool use_db32x64 = (M <= 64u || N < 128u || !k_gemm_tiled64x128) &&
+        const bool use_db32x64_soa = !io_bf16 && (t.d_pa_soa != nullptr) && (t.d_pb_soa != nullptr) &&
+                                     (k_gemm_db32x64_soa_splitk != nullptr) &&
+                                     (M <= 64u || N < 128u || !k_gemm_tiled64x128) &&
+                                     ((K & 31u) == 0u);
+        const bool use_db32x64 = !use_db32x64_soa && (M <= 64u || N < 128u || !k_gemm_tiled64x128) &&
                                  (io_bf16 ? (k_gemm_db32x64_splitk_bf16io != nullptr) : (k_gemm_db32x64_splitk != nullptr)) &&
                                  ((K & 31u) == 0u) && (K <= 2048u);
-        const bool use_bk64 = !use_db32x64 && (M <= 64u || N < 128u || !k_gemm_tiled64x128) && k_gemm_bk64_coalesced_splitk && ((K & 63u) == 0u);
+        const bool use_bk64 = !use_db32x64_soa && !use_db32x64 && (M <= 64u || N < 128u || !k_gemm_tiled64x128) && k_gemm_bk64_coalesced_splitk && ((K & 63u) == 0u);
         const bool use_32x64 = (M <= 64u || N < 128u || !k_gemm_tiled64x128) && k_gemm_reg2d_32x64 && ((K % 32u) == 0u);
-        if (use_db32x64 || use_bk64) {
+        if (use_db32x64_soa || use_db32x64 || use_bk64) {
             const uint32_t nb = K >> 5u;
             const uint32_t np = K >> 6u;
             const uint32_t groups_n = (N + 63u) / 64u;
@@ -5435,7 +5554,7 @@ struct NexusOpenClGpu::Impl {
             uint32_t ks = 1u;
             if (base_wgs < 144u && nb >= 64u) ks = 4u;
             else if (base_wgs < 144u && nb >= 16u) ks = 2u;
-            const uint32_t k_lim = use_db32x64 ? nb : np;
+            const uint32_t k_lim = (use_db32x64_soa || use_db32x64) ? nb : np;
             if (ks > k_lim) ks = (k_lim > 0u) ? k_lim : 1u;
             const uint64_t out_f32_bytes = static_cast<uint64_t>(M) * static_cast<uint64_t>(N) * sizeof(float);
             while (ks > 1u && static_cast<uint64_t>(ks) * out_f32_bytes > kSplitKL2Bytes) {
@@ -5453,7 +5572,30 @@ struct NexusOpenClGpu::Impl {
             const bool need_reduce = (ks > 1u);
             const int k_has_bias = need_reduce ? 0 : has_bias;
             const int k_add_to_y = need_reduce ? 0 : add_to_y;
-            if (use_db32x64) {
+            if (use_db32x64_soa) {
+                cl_kernel k = k_gemm_db32x64_soa_splitk;
+                int ai = 0;
+                st |= api.clSetKernelArg(k, ai++, sizeof(cl_mem), &t.d_pa_soa);
+                st |= api.clSetKernelArg(k, ai++, sizeof(cl_mem), &t.d_pb_soa);
+                st |= api.clSetKernelArg(k, ai++, 16u, t.lut_u32);
+                st |= api.clSetKernelArg(k, ai++, sizeof(cl_mem), &d_x);
+                st |= api.clSetKernelArg(k, ai++, sizeof(cl_mem), &bias_arg);
+                st |= api.clSetKernelArg(k, ai++, sizeof(cl_mem), &d_y);
+                st |= api.clSetKernelArg(k, ai++, sizeof(cl_mem), &y_part_arg);
+                st |= api.clSetKernelArg(k, ai++, sizeof(uint32_t), &M);
+                st |= api.clSetKernelArg(k, ai++, sizeof(uint32_t), &N);
+                st |= api.clSetKernelArg(k, ai++, sizeof(uint32_t), &K);
+                st |= api.clSetKernelArg(k, ai++, sizeof(uint32_t), &t.nb_pad_soa);
+                st |= api.clSetKernelArg(k, ai++, sizeof(uint32_t), &t.n_tiles_soa);
+                st |= api.clSetKernelArg(k, ai++, sizeof(int), &k_has_bias);
+                st |= api.clSetKernelArg(k, ai++, sizeof(int), &k_add_to_y);
+                const size_t local[3] = {16u, 8u, 1u};
+                const size_t global[3] = {static_cast<size_t>(groups_n) * 16u,
+                                          static_cast<size_t>(groups_m) * 8u,
+                                          static_cast<size_t>(ks)};
+                st |= api.clEnqueueNDRangeKernel(queue, k, 3u, nullptr, global, local, nw, wl,
+                                                 (need_reduce || has_esc) ? nullptr : out_ev);
+            } else if (use_db32x64) {
                 cl_kernel k = io_bf16 ? k_gemm_db32x64_splitk_bf16io : k_gemm_db32x64_splitk;
                 int ai = 0;
                 st |= api.clSetKernelArg(k, ai++, sizeof(cl_mem), &t.d_plane_a);
@@ -6174,7 +6316,90 @@ struct NexusOpenClGpu::Impl {
             gt.esc_ent_u2_off      = ee_boff >> 3u;   // uint2 = 8 bytes
         }
 
-        vram_used = net_used + total_vram;
+        if (ctx && device && enc.rows >= 64u && (enc.cols & 31u) == 0u &&
+            pa_b >= static_cast<size_t>(enc.rows) * static_cast<size_t>(enc.cols) &&
+            pb_b >= static_cast<size_t>(enc.rows) * static_cast<size_t>(enc.cols >> 1u)) {
+            const uint32_t nb = enc.cols >> 5u;
+            const uint32_t nb_pad = nb | 1u;
+            const uint32_t rows_pad = (enc.rows + 7u) & ~7u;
+            const uint32_t n_tiles = rows_pad >> 3u;
+            const uint64_t pa_soa_bytes = static_cast<uint64_t>(n_tiles) * static_cast<uint64_t>(nb_pad) * 64ull * sizeof(uint32_t);
+            const uint64_t pb_soa_bytes = static_cast<uint64_t>(n_tiles) * static_cast<uint64_t>(nb_pad) * 32ull * sizeof(uint32_t);
+            const uint64_t soa_total = pa_soa_bytes + pb_soa_bytes;
+            if (pa_soa_bytes <= max_alloc && pb_soa_bytes <= max_alloc &&
+                net_used + total_vram + soa_total <= vram_budget) {
+                try {
+                    std::vector<uint8_t> h_pa_soa(static_cast<size_t>(pa_soa_bytes), 0u);
+                    std::vector<uint8_t> h_pb_soa(static_cast<size_t>(pb_soa_bytes), 0u);
+                    const size_t row_pa_bytes = static_cast<size_t>(enc.cols);
+                    const size_t row_pb_bytes = static_cast<size_t>(enc.cols >> 1u);
+                    auto pack_soa_tiles = [&](uint32_t t0, uint32_t t1) {
+                        for (uint32_t tile = t0; tile < t1; ++tile) {
+                            const uint32_t r_base = tile << 3u;
+                            const uint32_t r_cnt = std::min<uint32_t>(8u, (r_base < enc.rows) ? (enc.rows - r_base) : 0u);
+                            for (uint32_t r_in = 0u; r_in < r_cnt; ++r_in) {
+                                const uint32_t r = r_base + r_in;
+                                const uint8_t* src_pa = enc.plane_a.data() + static_cast<size_t>(r) * row_pa_bytes;
+                                const uint8_t* src_pb = enc.plane_b.data() + static_cast<size_t>(r) * row_pb_bytes;
+                                uint64_t tb = static_cast<uint64_t>(tile) * nb_pad;
+                                for (uint32_t b = 0u; b < nb; ++b, ++tb) {
+                                    const size_t pa_dst0 = static_cast<size_t>(((tb * 2ull + 0ull) * 8ull + r_in) * 16ull);
+                                    const size_t pa_dst1 = static_cast<size_t>(((tb * 2ull + 1ull) * 8ull + r_in) * 16ull);
+                                    const size_t pb_dst  = static_cast<size_t>((tb * 8ull + r_in) * 16ull);
+                                    std::memcpy(h_pa_soa.data() + pa_dst0, src_pa + static_cast<size_t>(b) * 32u, 16u);
+                                    std::memcpy(h_pa_soa.data() + pa_dst1, src_pa + static_cast<size_t>(b) * 32u + 16u, 16u);
+                                    std::memcpy(h_pb_soa.data() + pb_dst,  src_pb + static_cast<size_t>(b) * 16u, 16u);
+                                }
+                            }
+                        }
+                    };
+                    const uint64_t total_tb = static_cast<uint64_t>(n_tiles) * static_cast<uint64_t>(nb);
+                    if (total_tb >= 65536ull && n_tiles >= 4u) {
+                        const uint32_t nt = std::min<uint32_t>(n_tiles, std::max<uint32_t>(1u, std::min<uint32_t>(8u, std::thread::hardware_concurrency())));
+                        std::vector<std::thread> ts;
+                        ts.reserve(nt);
+                        for (uint32_t t = 0u; t < nt; ++t) {
+                            const uint32_t t0 = static_cast<uint32_t>((static_cast<uint64_t>(n_tiles) * t) / nt);
+                            const uint32_t t1 = static_cast<uint32_t>((static_cast<uint64_t>(n_tiles) * (t + 1u)) / nt);
+                            ts.emplace_back(pack_soa_tiles, t0, t1);
+                        }
+                        for (auto& th : ts) th.join();
+                    } else {
+                        pack_soa_tiles(0u, n_tiles);
+                    }
+                    cl_int st = CL_SUCCESS;
+                    cl_mem d_pa_s = api.clCreateBuffer(ctx, CL_MEM_READ_ONLY, static_cast<size_t>(pa_soa_bytes), nullptr, &st);
+                    cl_mem d_pb_s = (st == CL_SUCCESS && d_pa_s)
+                        ? api.clCreateBuffer(ctx, CL_MEM_READ_ONLY, static_cast<size_t>(pb_soa_bytes), nullptr, &st)
+                        : nullptr;
+                    if (st == CL_SUCCESS && d_pa_s && d_pb_s) {
+                        st = api.clEnqueueWriteBuffer(queue, d_pa_s, CL_TRUE, 0u, static_cast<size_t>(pa_soa_bytes), h_pa_soa.data(), 0u, nullptr, nullptr);
+                        if (st == CL_SUCCESS) {
+                            st = api.clEnqueueWriteBuffer(queue, d_pb_s, CL_TRUE, 0u, static_cast<size_t>(pb_soa_bytes), h_pb_soa.data(), 0u, nullptr, nullptr);
+                        }
+                    }
+                    if (st == CL_SUCCESS && d_pa_s && d_pb_s) {
+                        gt.d_pa_soa = d_pa_s;
+                        gt.d_pb_soa = d_pb_s;
+                        gt.nb_pad_soa = nb_pad;
+                        gt.n_tiles_soa = n_tiles;
+                        gt.soa_vram_bytes = soa_total;
+                        gt.vram_bytes += soa_total;
+                    } else {
+                        if (d_pa_s) api.clReleaseMemObject(d_pa_s);
+                        if (d_pb_s) api.clReleaseMemObject(d_pb_s);
+                    }
+                } catch (...) {
+                    // Graceful fallback to AoS db32x64/bk64 if host staging RAM is tight.
+                }
+            }
+        }
+
+        if (existing != tensors.end()) {
+            if (existing->second.d_pa_soa) api.clReleaseMemObject(existing->second.d_pa_soa);
+            if (existing->second.d_pb_soa) api.clReleaseMemObject(existing->second.d_pb_soa);
+        }
+        vram_used = net_used + gt.vram_bytes;
         tensors[tensor_id] = gt;
         return true;
     }
@@ -6258,7 +6483,7 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         impl_->owns_q_dma = false;
     }
 
-    const char* srcs[17] = {
+    const char* srcs[18] = {
         kNexusOpenClKernelsPart1,
         kNexusOpenClKernelsPart2,
         kNexusOpenClKernelsPart3,
@@ -6275,21 +6500,22 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         kNexusOpenClKernelsPart14,
         kNexusOpenClKernelsPart15,
         kNexusOpenClKernelsPart16,
-        kNexusOpenClKernelsPart17};
-    const size_t src_lens[17] = {
+        kNexusOpenClKernelsPart17,
+        kNexusOpenClKernelsPart18};
+    const size_t src_lens[18] = {
         std::strlen(srcs[0]), std::strlen(srcs[1]), std::strlen(srcs[2]),
         std::strlen(srcs[3]), std::strlen(srcs[4]), std::strlen(srcs[5]),
         std::strlen(srcs[6]), std::strlen(srcs[7]), std::strlen(srcs[8]),
         std::strlen(srcs[9]), std::strlen(srcs[10]), std::strlen(srcs[11]),
         std::strlen(srcs[12]), std::strlen(srcs[13]), std::strlen(srcs[14]),
-        std::strlen(srcs[15]), std::strlen(srcs[16])};
-    for (int pi = 0; pi < 17; ++pi) {
+        std::strlen(srcs[15]), std::strlen(srcs[16]), std::strlen(srcs[17])};
+    for (int pi = 0; pi < 18; ++pi) {
         if (src_lens[pi] >= 16380u) {
             if (err_out) *err_out = "OpenCL kernel literal Part" + std::to_string(pi + 1) + " exceeds MSVC C2026 limit";
             return false;
         }
     }
-    impl_->prog = impl_->api.clCreateProgramWithSource(impl_->ctx, 17u, srcs, src_lens, &st);
+    impl_->prog = impl_->api.clCreateProgramWithSource(impl_->ctx, 18u, srcs, src_lens, &st);
     if (st != CL_SUCCESS || !impl_->prog) {
         if (err_out) *err_out = "clCreateProgramWithSource failed rc=" + std::to_string(st);
         return false;
@@ -6323,6 +6549,7 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         !mk("nx12_gemm_reg2d_32x64", impl_->k_gemm_reg2d_32x64) ||
         !mk("nx12_gemm_bk64_coalesced_splitk", impl_->k_gemm_bk64_coalesced_splitk) ||
         !mk("nx12_gemm_db32x64_splitk", impl_->k_gemm_db32x64_splitk) ||
+        !mk("nx12_gemm_db32x64_soa_splitk", impl_->k_gemm_db32x64_soa_splitk) ||
         !mk("nx12_gemm_db32x64_splitk_bf16io", impl_->k_gemm_db32x64_splitk_bf16io) ||
         !mk("nx12_gemm_tiled64x128", impl_->k_gemm_tiled64x128) ||
         !mk("nx12_gemv_m1_bf16io_wave64", impl_->k_gemv_m1_bf16io) ||
@@ -6398,6 +6625,7 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         log_kwg("nx12_gemm_reg2d_32x64", impl_->k_gemm_reg2d_32x64);
         log_kwg("nx12_gemm_bk64_coalesced_splitk", impl_->k_gemm_bk64_coalesced_splitk, false, true);
         log_kwg("nx12_gemm_db32x64_splitk", impl_->k_gemm_db32x64_splitk, false, true);
+        log_kwg("nx12_gemm_db32x64_soa_splitk", impl_->k_gemm_db32x64_soa_splitk, false, true);
         log_kwg("nx12_gemm_db32x64_splitk_bf16io", impl_->k_gemm_db32x64_splitk_bf16io, false, true);
         log_kwg("nx12_gemm_tiled64x128", impl_->k_gemm_tiled64x128);
         log_kwg("nx12_gemv_m1_bf16io_wave64", impl_->k_gemv_m1_bf16io, false, true);
@@ -6466,6 +6694,10 @@ void NexusOpenClGpu::shutdown() noexcept {
     std::lock_guard<std::mutex> lk(impl_->mu);
     if (impl_->queue) impl_->api.clFinish(impl_->queue);
     if (impl_->owns_q_dma && impl_->q_dma) impl_->api.clFinish(impl_->q_dma);
+    for (auto& kv : impl_->tensors) {
+        if (kv.second.d_pa_soa) impl_->api.clReleaseMemObject(kv.second.d_pa_soa);
+        if (kv.second.d_pb_soa) impl_->api.clReleaseMemObject(kv.second.d_pb_soa);
+    }
     impl_->tensors.clear();
     for (auto& kv : impl_->quant_tensors) {
         if (kv.second.d_qs) impl_->api.clReleaseMemObject(kv.second.d_qs);
@@ -6551,7 +6783,7 @@ void NexusOpenClGpu::shutdown() noexcept {
     rel_k(impl_->k_gemv_m1_noesc); rel_k(impl_->k_gemv_m1_csr); rel_k(impl_->k_gemv_m8_csr);
     rel_k(impl_->k_gemv_smallm); rel_k(impl_->k_gemm_tiled);
     rel_k(impl_->k_gemm_reg2d_32x64); rel_k(impl_->k_gemm_bk64_coalesced_splitk);
-    rel_k(impl_->k_gemm_db32x64_splitk); rel_k(impl_->k_gemm_db32x64_splitk_bf16io);
+    rel_k(impl_->k_gemm_db32x64_splitk); rel_k(impl_->k_gemm_db32x64_soa_splitk); rel_k(impl_->k_gemm_db32x64_splitk_bf16io);
     rel_k(impl_->k_gemm_tiled64x128);
     rel_k(impl_->k_gemv_m1_bf16io); rel_k(impl_->k_gemv_m4_bf16io);
     rel_k(impl_->k_gemv_m8_bf16io); rel_k(impl_->k_gemv_m16_bf16io);
@@ -6842,6 +7074,8 @@ void NexusOpenClGpu::remove_tensor(uint64_t tensor_id) noexcept {
     std::lock_guard<std::mutex> lk(impl_->mu);
     auto it = impl_->tensors.find(tensor_id);
     if (it != impl_->tensors.end()) {
+        if (it->second.d_pa_soa) impl_->api.clReleaseMemObject(it->second.d_pa_soa);
+        if (it->second.d_pb_soa) impl_->api.clReleaseMemObject(it->second.d_pb_soa);
         if (impl_->vram_used >= it->second.vram_bytes) impl_->vram_used -= it->second.vram_bytes;
         else impl_->vram_used = 0ull;
         impl_->tensors.erase(it);

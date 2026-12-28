@@ -1,10 +1,10 @@
-# NEXUS v34.0 PULSAR — Architecture
+# NEXUS v35.0 QUASAR — Architecture
 
-**NEXUS v34.0 PULSAR (NEXUS × NEXTER × Direct `llama.cpp`/`ggml` Bridge × Deferred Async Zero-TTFT State/Disk KV Vault × Optional OS Resource Governor)** combines a universal, model-agnostic heterogeneous inference runtime (`nexus/_version.py`: `34.0.0`, `PULSAR`) with certified zero-degradation execution (`quality="lossless"`, `FidelityCertificate`, **`59.8 / 134.6 M tok/s`** native `DegenerationGuard`), **dual 16-lane AVX2 rANS16 `NXAR v6` (`0xF4..0xF7`)** with `skip_sm_buf` + `enc2` + `mult=4`, **1-pass `NXDB3001 pred_id=4` + deferred BF16 `uint16` `mobile_fast_l1` `disk_context/`**, **zero-fill-free `RawBlob` `nexus_async_vault_*` + parallel-CRC32 `NXST3301`**, **zero-spill `BF16-X12 M=8` + fused `T-MAC Q2_0` + single-barrier `GQA`**, **double-buffered OpenCL 2.0 (`35` zero-spill kernels, `2,071 GFLOP/s` Split-K)**, **3-verify `17.9×` `KL == 0` `SpecTree`**, an **AES-GMAC single-SHM `R=2` `NXC2` mesh**, and multi-ISA `OMNI-HAL` SIMD/LUT/GPU kernels.
+**NEXUS v35.0 QUASAR (NEXUS × NEXTER × Direct `llama.cpp`/`ggml` Sparse-FFN Bridge × ISA-Adaptive `NXAR v6`/`v7` × OpenCL `Part18` SoA Split-K × 2-Verify `SpecTree` × Deferred Batched Async L1 Disk KV Vault)** combines a universal, model-agnostic heterogeneous runtime (`nexus/_version.py`: `35.0.0`, `QUASAR`) with certified zero-degradation execution (`quality="lossless"`, `FidelityCertificate`, **`57.981 / 128.025 M tok/s`** native `DegenerationGuard` with duplicate Python guard removed on `NexusEngine`), **zero-repack ARM64 NEON+DotProd (`PRFM PLDL1STRM`, `Q4_K`/`IQ4_XS` `NR=4` `hadd4_s32_neon` + `x`-hoist, fused `eval_tmac_even_odd_neon`)**, **ISA-adaptive `NXAR v6` (`0xf5`, 32-lane AVX2 rANS) / `v7` (`0xf9`, gather-free 4 KiB L1D `tANS-10b` default on ARM64, override `NEXUS_NXAR_PREFER_V7`)**, **`BlobPool` + `append_pages_deferred_batch()` `mobile_fast_l1` (`3.2226 ms`)**, **OpenCL 2.0 `Part18` SoA `nx12_gemm_db32x64_soa_splitk` (`36` zero-spill kernels, `4096² M=32`: `1.2876 ms`, `OMNI-SPLIT`: `0.9498 ms`) + `nexus_gpu_ffn_chain_quant_f32` (`1.267×`)**, **2-verify `27.9×` `KL == 0` `SpecTree`**, and **zero-copy 2-chunk AES-256-GMAC lazy `NexusLocalCloudCube` (`10.396 ms` startup)**.
 
 ---
 
-## Unified NEXUS v34.0 PULSAR System Overview
+## Unified NEXUS v35.0 QUASAR System Overview
 
 ```mermaid
 flowchart TB

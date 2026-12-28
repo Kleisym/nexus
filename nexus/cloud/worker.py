@@ -561,6 +561,35 @@ class NexusWorkerServer:
             payload["vault"] = vt if vt is not None else self.vault.telemetry()
         return payload
 
+    def _build_lightweight_telemetry_dict(self) -> dict[str, Any]:
+        """Lightweight handshake telemetry without invoking detect_host_nexter_unit()."""
+        ram_budget_mb = round(self.vault.ram_budget_bytes / (1024 * 1024), 2)
+        ram_hot_bytes = int(self.vault._hot_bytes)
+        return {
+            "node_id": self.node_id,
+            "ops": self.ops_completed,
+            "inflight": self.inflight_ops,
+            "threads": self.threads,
+            "ram_used_mb": round(ram_hot_bytes / (1024 * 1024), 2),
+            "ram_budget_mb": ram_budget_mb,
+            "vram_used_mb": 0.0,
+            "vram_total_mb": 0.0,
+            "thermal_c": 45.0,
+            "crdt_digest": _crdt_digest_safe(self.crdt),
+            "nexter_vector": {
+                "node_id": self.node_id,
+                "threads": self.threads,
+                "inflight": self.inflight_ops,
+                "ram_hot_bytes": ram_hot_bytes,
+                "ram_budget_bytes": int(self.vault.ram_budget_bytes),
+                "vault_bytes_saved": 0,
+                "vault_cold_bpw": 0.0,
+                "entropy_bypass_count": int(self.vault.entropy_bypass_count),
+                "thrash_guard_state": str(getattr(self.vault._thrash_guard, "state", "NORMAL")),
+            },
+            "vault": {},
+        }
+
     def _build_telemetry_dict(self, vt: dict[str, Any] | None = None) -> dict[str, Any]:
         vault_tel = vt if vt is not None else self.vault.telemetry()
         return {
@@ -696,7 +725,6 @@ class NexusWorkerServer:
             if hasattr(self.identity, "public_key_b64")
             else ""
         )
-        vt = self.vault.telemetry()
         req_scheme = str(req.get("mac_scheme", "hmac_sha256"))
         neg_scheme = "aes_gmac" if (req_scheme == "aes_gmac" and aes_gmac_available()) else "hmac_sha256"
         # Only trust same_host when both ends are loopback and share the same host node ID.
@@ -707,6 +735,16 @@ class NexusWorkerServer:
             and req_boot
             and req_boot.split("-", 2)[1:2] == HOST_BOOT_ID.split("-", 2)[1:2]
         )
+        shm_tx_name = ""
+        if same_host:
+            shm_tx_name = self._ensure_shm_tx().name
+            peer_shm_name = req.get("shm_tx_name")
+            if peer_shm_name:
+                try:
+                    open_cached_shm(self._shm_rx_cache, str(peer_shm_name))
+                except Exception:
+                    pass
+        crdt_snap = _crdt_snapshot_safe(self.crdt)
         rsp = {
             "status": "authenticated",
             "resumed": resumed,
@@ -720,9 +758,13 @@ class NexusWorkerServer:
             "capability_token": cap_dict,
             "session_ticket": ticket_out,
             "crdt_digest": _crdt_digest_safe(self.crdt),
-            "capabilities": self._build_capabilities_payload(vt, include_vault=False),
-            "telemetry": self._build_telemetry_dict(vt),
+            "capabilities": self._build_capabilities_payload(include_vault=False),
+            "telemetry": self._build_lightweight_telemetry_dict(),
         }
+        if shm_tx_name:
+            rsp["shm_tx_name"] = shm_tx_name
+        if isinstance(crdt_snap, dict) and len(crdt_snap) <= 8:
+            rsp["crdt_entries"] = crdt_snap
         sess = {
             "authenticated": True,
             "peer_node_id": client_id,
@@ -919,6 +961,7 @@ class NexusWorkerServer:
         if sock is not None:
             tune_tcp_socket(sock)
         write_lock = asyncio.Lock()
+        conn_id = id(writer)
         self._client_writers.add(writer)
         cur_task = asyncio.current_task()
         if cur_task is not None:
@@ -1097,7 +1140,7 @@ class NexusWorkerServer:
                         elif hdr.op == OP_NXAR_PUT:
                             key, desc, blob = unpack_nxar_put_payload(payload, copy=False)
                             try:
-                                meta = self.vault.put_nxar_blob(key, blob, desc)
+                                self.vault.put_nxar_blob(key, blob, desc)
                             finally:
                                 if isinstance(desc, memoryview):
                                     desc.release()
@@ -1106,7 +1149,7 @@ class NexusWorkerServer:
                                 desc = b""
                                 blob = b""
                             self._register_key(key)
-                            rsp_payload = json.dumps(meta).encode("utf-8")
+                            rsp_payload = b""
                         elif hdr.op == OP_NXAR_GET:
                             key = bytes(payload).decode("utf-8")
                             got = self.vault.get_nxar_blob_if_hot(key)
@@ -1121,9 +1164,14 @@ class NexusWorkerServer:
                                 raw_len_g = len(hdr_g) + len(desc_g) + len(blob_g)
                                 if sess.get("same_host") and raw_len_g >= SHM_THRESHOLD_BYTES:
                                     slab = self._ensure_shm_tx()
-                                    slot = slab.write((hdr_g, desc_g, blob_g))
+                                    slot = slab.write_slot(
+                                        (hdr_g, desc_g, blob_g),
+                                        reserve=True,
+                                        reader_releases=True,
+                                        owner_tag=conn_id,
+                                    )
                                     if slot is not None:
-                                        off, sz = slot
+                                        off, sz, _gen = slot
                                         rsp_ctrl |= FLAG_SHM_REF
                                         rsp_payload = pack_shm_ref(slab.name, off, sz)
                                         rsp_mac_data = slab.read_view(off, sz)
@@ -1183,6 +1231,8 @@ class NexusWorkerServer:
         except asyncio.CancelledError:
             pass
         finally:
+            if self._shm_tx is not None:
+                self._shm_tx.release_owner(conn_id)
             self._client_writers.discard(writer)
             if cur_task is not None:
                 self._client_tasks.discard(cur_task)

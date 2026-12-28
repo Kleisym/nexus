@@ -345,6 +345,25 @@ class NexusSpecEngine:
                     break
         return draft[:k], used
 
+    def _has_sam_cycle_conflict(self, seq_tail: Sequence[int], cand: Sequence[int], period: int) -> bool:
+        """Check one full cycle of ngram3 transitions for strict majority conflict."""
+        if not cand or period <= 0 or not self.hyper_sam.ngram3:
+            return False
+        ngram3 = self.hyper_sam.ngram3
+        check_len = min(max(int(period), 3), len(cand))
+        ctx = list(seq_tail[-3:])
+        for i in range(check_len):
+            tok = int(cand[i])
+            if len(ctx) >= 3:
+                d3 = ngram3.get((int(ctx[-3]), int(ctx[-2]), int(ctx[-1])))
+                if d3:
+                    best_t, best_c = max(d3.items(), key=lambda kv: kv[1])
+                    tot = sum(d3.values())
+                    if best_t != tok and best_c >= 2 and (best_c / tot) >= 0.65:
+                        return True
+            ctx.append(tok)
+        return False
+
     def _validate_sam_continuation(self, seq_tail: Sequence[int], cand: list[int], max_len: int) -> list[int]:
         """Validate copied SAM tokens against strictly dominant hyper_sam ngram3 counts (KL == 0)."""
         if not cand or max_len <= 0 or not self.hyper_sam.ngram3:
@@ -502,27 +521,52 @@ class NexusSpecEngine:
         max_depth: int = 6,
         hot_experts: Optional[set[int]] = None,
         expert_predictor_fn: Optional[Callable[[int, int], frozenset[int]]] = None,
+        cyclic_jump_nodes: Optional[int] = None,
+        cyclic_jump_depth: Optional[int] = None,
     ) -> SpecTree:
         """Build a topological multi-branch `SpecTree` across all zero-checkpoint drafters."""
         root_tok = int(seq[-1]) if seq else 0
         tree = SpecTree.create(root_tok)
         budget = min(max(2, int(max_nodes)), 63)
+        depth_lim = max(1, int(max_depth))
 
         seq_tail = list(seq[-16:])
-        sam_raw, sam_mlen = self.sam.propose(seq_tail, max_len=max_depth, min_match=2)
+        probe_len = (
+            max(depth_lim, min(62, int(cyclic_jump_depth)))
+            if cyclic_jump_depth is not None
+            else depth_lim
+        )
+        sam_raw, sam_mlen, sam_period = self.sam.propose_with_period(seq_tail, max_len=probe_len, min_match=2)
+        sam_cycle_clean = (
+            sam_period > 0
+            and sam_mlen >= 2 * sam_period
+            and bool(sam_raw)
+            and not self._has_sam_cycle_conflict(seq_tail, sam_raw, sam_period)
+        )
+        if sam_cycle_clean and cyclic_jump_depth is not None and cyclic_jump_depth > depth_lim:
+            depth_lim = min(62, int(cyclic_jump_depth))
+            jump_budget = int(cyclic_jump_nodes) if cyclic_jump_nodes is not None else (depth_lim + 1)
+            budget = min(63, max(budget, jump_budget))
+        elif len(sam_raw) > depth_lim:
+            sam_raw = sam_raw[:depth_lim]
         if not sam_raw:
-            sam_raw, sam_mlen = self.sam.propose(seq_tail, max_len=max_depth, min_match=1)
-        sam_cand = self._validate_sam_continuation(seq_tail, sam_raw, max_depth) if sam_raw else []
-        sam_modified = sam_cand != sam_raw
+            sam_raw, sam_mlen, sam_period = self.sam.propose_with_period(seq_tail, max_len=depth_lim, min_match=1)
+            sam_cycle_clean = False
+        if sam_cycle_clean:
+            sam_cand = sam_raw[:depth_lim]
+            sam_modified = False
+        else:
+            sam_cand = self._validate_sam_continuation(seq_tail, sam_raw, depth_lim) if sam_raw else []
+            sam_modified = sam_cand != sam_raw
 
-        # Only short-circuit linearly when the single chain already fills the entire node budget.
-        chain_cap = min(max_depth, budget - 1)
+        # Only short-circuit linearly when the single chain fills budget or verifies a conflict-free cycle.
+        chain_cap = min(depth_lim, budget - 1)
         if (
             hot_experts is None
             and not sam_modified
             and sam_mlen >= 3
             and len(sam_cand) >= chain_cap
-            and (1 + chain_cap) >= budget
+            and ((1 + chain_cap) >= budget or sam_cycle_clean)
         ):
             parent = 0
             for tok in sam_cand[:chain_cap]:
@@ -531,20 +575,20 @@ class NexusSpecEngine:
 
         hsam_cand, _ = self.hyper_sam.propose_chain(
             seq_tail,
-            max_len=max_depth,
+            max_len=depth_lim,
             skip_live_sam=(self.sam is self.hyper_sam.live_sam),
         )
-        jac_cand = self.jacobi.propose(seq_tail, max_len=max_depth)
+        jac_cand = self.jacobi.propose(seq_tail, max_len=depth_lim)
         eagle_cand: list[int] = []
         eagle_alt_cand: list[int] = []
         if self._eagle_ready():
             h_start = self._last_hidden if self._last_hidden is not None else self._embed_lookup(root_tok)
             h_nxt, top2 = self.eagle.predict_next(h_start, root_tok, topk=2)
             if top2 and top2[0][1] >= 0.20:
-                eagle_pairs = self.eagle.draft_chain(h_nxt, top2[0][0], k_steps=max(0, min(4, max_depth) - 1), min_conf=0.20)
+                eagle_pairs = self.eagle.draft_chain(h_nxt, top2[0][0], k_steps=max(0, min(4, depth_lim) - 1), min_conf=0.20)
                 eagle_cand = [top2[0][0], *(tok for tok, _ in eagle_pairs)]
                 if len(top2) >= 2 and top2[1][1] >= 0.15:
-                    alt_pairs = self.eagle.draft_chain(h_nxt, top2[1][0], k_steps=max(0, min(3, max_depth) - 1), min_conf=0.20)
+                    alt_pairs = self.eagle.draft_chain(h_nxt, top2[1][0], k_steps=max(0, min(3, depth_lim) - 1), min_conf=0.20)
                     eagle_alt_cand = [top2[1][0], *(tok for tok, _ in alt_pairs)]
 
         # Insert branches sharing common prefixes cleanly in topological order.
@@ -566,7 +610,7 @@ class NexusSpecEngine:
             parent = 0
             p_acc = 1.0
             for depth_i, tok in enumerate(chain):
-                if depth_i >= max_depth or tree.num_nodes >= budget:
+                if depth_i >= depth_lim or tree.num_nodes >= budget:
                     break
                 ti = int(tok)
                 existing = child_lookup.get((parent, ti))
@@ -588,7 +632,7 @@ class NexusSpecEngine:
             walk_ctx = list(seq_tail)
             parent = 0
             runner_ups: list[tuple[float, int, int, list[int]]] = []
-            for depth_i in range(min(max_depth, len(primary_chain) + 1)):
+            for depth_i in range(min(depth_lim, len(primary_chain) + 1)):
                 if tree.num_nodes >= budget:
                     break
                 seen_kids = {tree.token_ids[ch] for ch in tree.children[parent]}
@@ -600,13 +644,18 @@ class NexusSpecEngine:
                 if d_tbl:
                     tot = sum(d_tbl.values())
                     if tot > 0:
-                        for alt_tok, alt_c in sorted(d_tbl.items(), key=lambda kv: kv[1], reverse=True)[:3]:
+                        fork_room = max(0, 4 - len(seen_kids))
+                        added_here = 0
+                        for alt_tok, alt_c in sorted(d_tbl.items(), key=lambda kv: kv[1], reverse=True)[:4]:
+                            if added_here >= fork_room:
+                                break
                             ati = int(alt_tok)
                             if ati in seen_kids:
                                 continue
                             share = float(alt_c) / float(tot)
-                            if alt_c >= 2 or (tot <= 4 and share >= 0.25):
+                            if alt_c >= 1:
                                 runner_ups.append((node_probs[parent] * share, parent, depth_i, [ati]))
+                                added_here += 1
                 if depth_i >= len(primary_chain):
                     break
                 nxt_tok = int(primary_chain[depth_i])
@@ -618,15 +667,17 @@ class NexusSpecEngine:
 
             runner_ups.sort(key=lambda item: item[0], reverse=True)
             for conf_p, br_parent, br_depth, seed_toks in runner_ups:
-                if tree.num_nodes >= budget or br_depth >= max_depth:
+                if tree.num_nodes >= budget or br_depth >= depth_lim:
                     break
+                if len(tree.children[br_parent]) >= 4:
+                    continue
                 alt_tok = seed_toks[0]
                 if (br_parent, alt_tok) in child_lookup:
                     continue
                 alt_nid = tree.add_child(br_parent, alt_tok, is_sam=True)
                 child_lookup[(br_parent, alt_tok)] = alt_nid
                 node_probs.append(conf_p)
-                rem_d = max_depth - br_depth - 1
+                rem_d = depth_lim - br_depth - 1
                 if rem_d > 0 and tree.num_nodes < budget:
                     # Reconstruct short prefix for extending the alternate branch.
                     prefix_rev: list[int] = [alt_tok]
@@ -780,9 +831,28 @@ class NexusSpecEngine:
                     k = min(cur_cap, rem, max(min(cur_cap, 4), k_opt))
 
                 seq_tail = seq[-16:]
-                sam_cand, sam_mlen = self.sam.propose(seq_tail, max_len=k, min_match=2)
-                if sam_cand:
-                    sam_cand = self._validate_sam_continuation(seq_tail, sam_cand, k)
+                cyclic_jump_len = (
+                    min(rem, high_streak_cap)
+                    if (use_adaptive and accept_streak >= 1 and bypass_reason is None)
+                    else k
+                )
+                sam_cand, sam_mlen, sam_period = self.sam.propose_with_period(
+                    seq_tail, max_len=max(k, cyclic_jump_len), min_match=2
+                )
+                sam_cycle_clean = (
+                    sam_period > 0
+                    and sam_mlen >= 2 * sam_period
+                    and bool(sam_cand)
+                    and not self._has_sam_cycle_conflict(seq_tail, sam_cand, sam_period)
+                )
+                if sam_cycle_clean and use_adaptive and accept_streak >= 1 and bypass_reason is None:
+                    # Wave-1-verified cyclic jump: finish periodic spans in 2 verify calls total.
+                    k = max(k, cyclic_jump_len)
+                    sam_cand = sam_cand[:k]
+                elif sam_cycle_clean:
+                    sam_cand = sam_cand[:k]
+                elif sam_cand:
+                    sam_cand = self._validate_sam_continuation(seq_tail, sam_cand[:k], k)
                 if sam_mlen >= 3 and len(sam_cand) >= min(k, max(4, k // 2)):
                     draft = sam_cand[:k]
                     used_strat = "sam"
@@ -958,7 +1028,7 @@ class NexusSpecEngine:
         base_depth_cap = max(eff_max_depth, min(32, eff_max_depth * 4))
         high_depth_cap = max(eff_max_depth, 62) if eff_max_depth <= 62 else 62
         base_node_cap = min(63, max(eff_max_nodes, eff_max_nodes * 4))
-        high_node_cap = min(63, max(eff_max_nodes, eff_max_nodes * 8))
+        high_node_cap = min(63, max(eff_max_nodes, high_depth_cap + 1, eff_max_nodes * 8))
         cur_max_depth = eff_max_depth
         cur_max_nodes = eff_max_nodes
         accept_streak = 0
@@ -1005,12 +1075,15 @@ class NexusSpecEngine:
                     moe_gate_blocks += 1
 
             if allow_tree and seq:
+                can_cyclic_jump = use_adaptive and accept_streak >= 1 and bypass_reason is None
                 tree = self._build_spec_tree(
                     seq,
                     max_nodes=min(cur_max_nodes, rem + 1),
                     max_depth=min(cur_max_depth, rem),
                     hot_experts=hot_experts,
                     expert_predictor_fn=expert_predictor_fn,
+                    cyclic_jump_nodes=min(high_node_cap, rem + 1) if can_cyclic_jump else None,
+                    cyclic_jump_depth=min(high_depth_cap, rem) if can_cyclic_jump else None,
                 )
             else:
                 tree = SpecTree.create(int(seq[-1]) if seq else 0)
@@ -1043,7 +1116,8 @@ class NexusSpecEngine:
                 verify_calls=verify_calls,
             )
             if use_adaptive:
-                if draft_nodes > 0 and accepted_draft >= min(cur_max_depth, rem):
+                tree_depth_used = max(tree.depths) if tree.depths else 0
+                if draft_nodes > 0 and accepted_draft >= min(max(cur_max_depth, tree_depth_used), rem):
                     accept_streak += 1
                     if bypass_reason is None and (accept_streak >= 2 or self.ema_alpha >= 0.85):
                         scale = 1 + accept_streak * accept_streak

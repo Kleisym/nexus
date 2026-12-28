@@ -279,6 +279,7 @@ class _MetadataTable:
         self.page_ids: np.ndarray = np.empty((0,), dtype=np.uint64)
         self.page_tier: np.ndarray = np.empty((0,), dtype=np.uint8)
         self.page_codec: np.ndarray = np.empty((0,), dtype=np.uint8)
+        self.has_stats: np.ndarray = np.empty((0,), dtype=np.uint8)
         self.page_start_tok: np.ndarray = np.empty((0,), dtype=np.uint64)
         self._mmap_files: list[Path] = []
         self._alloc(self.capacity, copy_old=False)
@@ -295,6 +296,7 @@ class _MetadataTable:
             ("page_ids", (cap,), np.uint64),
             ("page_tier", (cap,), np.uint8),
             ("page_codec", (cap,), np.uint8),
+            ("has_stats", (cap,), np.uint8),
             ("page_start_tok", (cap,), np.uint64),
         ]
 
@@ -360,13 +362,16 @@ class _MetadataTable:
     ) -> int:
         self.ensure_room(1)
         idx = self.count
-        if stats is not None:
+        if stats is not None and "k_mean" in stats:
             self.k_mean[idx] = stats["k_mean"]
             self.r_sphere[idx] = stats["r_sphere"]
             self.r_quant[idx] = stats["r_quant"]
             self.r_eff[idx] = stats["r_eff"]
             self.k_min[idx] = stats["k_min"]
             self.k_max[idx] = stats["k_max"]
+            self.has_stats[idx] = np.uint8(1)
+        else:
+            self.has_stats[idx] = np.uint8(0)
         self.page_lens[idx] = np.uint32(num_tokens)
         self.page_ids[idx] = np.uint64(page_id)
         self.page_tier[idx] = np.uint8(tier)
@@ -388,12 +393,14 @@ class _MetadataTable:
             if matches.size == 0:
                 return False
             idx = int(matches[0])
-        self.k_mean[idx] = stats["k_mean"]
-        self.r_sphere[idx] = stats["r_sphere"]
-        self.r_quant[idx] = stats["r_quant"]
-        self.r_eff[idx] = stats["r_eff"]
-        self.k_min[idx] = stats["k_min"]
-        self.k_max[idx] = stats["k_max"]
+        if "k_mean" in stats:
+            self.k_mean[idx] = stats["k_mean"]
+            self.r_sphere[idx] = stats["r_sphere"]
+            self.r_quant[idx] = stats["r_quant"]
+            self.r_eff[idx] = stats["r_eff"]
+            self.k_min[idx] = stats["k_min"]
+            self.k_max[idx] = stats["k_max"]
+            self.has_stats[idx] = np.uint8(1)
         self.page_codec[idx] = np.uint8(codec_id)
         return True
 
@@ -427,7 +434,7 @@ class _MetadataTable:
         per_row = (
             self.H * self.D * 4 * 3
             + self.H * 4 * 3
-            + 4 + 8 + 1 + 1 + 8
+            + 4 + 8 + 1 + 1 + 1 + 8
         )
         return n * per_row
 
@@ -807,6 +814,10 @@ class DiskContextStore:
             )
         raise ValueError(f"Unsupported KV ndim={out.ndim}")
 
+    def _record_ready_stats(self, pid_e: int, cid_e: int, st_e: dict[str, Any]) -> None:
+        with self._stats_lock:
+            self._ready_stats.append((pid_e, cid_e, st_e))
+
     def _apply_ready_stats(self) -> None:
         with self._stats_lock:
             if not self._ready_stats:
@@ -876,6 +887,7 @@ class DiskContextStore:
     # ------------------------------------------------------------------
     def _spill_page(self, k_htd: np.ndarray, v_htd: np.ndarray, *, start_tok: int) -> int:
         n_tok = int(k_htd.shape[1])
+        want_stats = bool(self.config.use_cert_prune)
         # True async write-behind path: keep BF16 uint16 in _l1 and offload encode/CRC32/BLAKE2b-128/WAL
         if (
             self.config.async_write_behind
@@ -883,40 +895,35 @@ class DiskContextStore:
             and self._l2_budget_bytes == 0
         ):
             k_snap = (
-                k_htd.copy()
+                np.ascontiguousarray(k_htd)
                 if k_htd.dtype == np.uint16
                 else f32_to_bf16_u16(k_htd)
             )
             v_snap = (
-                v_htd.copy()
+                np.ascontiguousarray(v_htd)
                 if v_htd.dtype == np.uint16
                 else f32_to_bf16_u16(v_htd)
             )
             logical_bytes = int(k_snap.nbytes + v_snap.nbytes)
             comp_profile = self.config.compression_profile
 
-            def _encode_deferred() -> tuple[int, bytes, int, dict[str, Any]]:
-                return encode_kv_page(
-                    k_snap,
-                    v_snap,
-                    MODE_BF16_EXACT,
-                    compression_profile=comp_profile,
+            pid = self.vault.append_pages_deferred_batch(
+                (
+                    {
+                        "mode_id": self.mode_id,
+                        "num_tokens": n_tok,
+                        "num_kv_heads": self.num_kv_heads,
+                        "head_dim": self.head_dim,
+                        "logical_bytes": logical_bytes,
+                        "encode_fn": (
+                            encode_kv_page,
+                            (k_snap, v_snap, MODE_BF16_EXACT, comp_profile, want_stats),
+                        ),
+                        "on_encoded": self._record_ready_stats,
+                        "layer_idx": self.layer_idx,
+                    },
                 )
-
-            def _on_encoded(pid_e: int, cid_e: int, st_e: dict[str, Any]) -> None:
-                with self._stats_lock:
-                    self._ready_stats.append((pid_e, cid_e, st_e))
-
-            pid = self.vault.append_page_deferred(
-                mode_id=self.mode_id,
-                num_tokens=n_tok,
-                num_kv_heads=self.num_kv_heads,
-                head_dim=self.head_dim,
-                logical_bytes=logical_bytes,
-                encode_fn=_encode_deferred,
-                on_encoded=_on_encoded,
-                layer_idx=self.layer_idx,
-            )
+            )[0]
             with self._stats_lock:
                 self._pending_stats_pids.add(pid)
             tier = TIER_L3_DISK
@@ -938,6 +945,7 @@ class DiskContextStore:
             v_htd,
             self.mode,
             compression_profile=self.config.compression_profile,
+            compute_stats=want_stats,
         )
         if self.config.async_write_behind:
             pid = self.vault.append_page_async(
@@ -1072,7 +1080,14 @@ class DiskContextStore:
         if self._meta.count > 0 and int(self._meta.page_lens[self._meta.count - 1]) < self.page_size:
             self._reopen_partial_tail_if_needed()
 
+        use_deferred_batch = (
+            self.config.async_write_behind
+            and self.mode == MODE_BF16_EXACT
+            and self._l2_budget_bytes == 0
+        )
+        deferred_batch: list[tuple[int, np.ndarray, np.ndarray, bool]] = []
         spilled_pids: list[int] = []
+        full_spilled_pids: list[int] = []
         pos = 0
         while pos < T:
             if self._tail_tokens > 0:
@@ -1099,8 +1114,12 @@ class DiskContextStore:
                     self._tail_v = None
                     self._tail_tokens = 0
                     self._tail_is_bf16_u16 = False
-                    pid = self._spill_page(k_cat, v_cat, start_tok=start_tok)
-                    spilled_pids.append(pid)
+                    if use_deferred_batch:
+                        deferred_batch.append((start_tok, k_cat, v_cat, True))
+                    else:
+                        pid = self._spill_page(k_cat, v_cat, start_tok=start_tok)
+                        spilled_pids.append(pid)
+                        full_spilled_pids.append(pid)
                 else:
                     self._tail_k = k_cat
                     self._tail_v = v_cat
@@ -1113,27 +1132,79 @@ class DiskContextStore:
                 self._num_tokens += take
                 if take == self.page_size:
                     start_tok = self._num_tokens - self.page_size
-                    pid = self._spill_page(
-                        np.ascontiguousarray(k_sl),
-                        np.ascontiguousarray(v_sl),
-                        start_tok=start_tok,
-                    )
-                    spilled_pids.append(pid)
+                    k_c = np.ascontiguousarray(k_sl)
+                    v_c = np.ascontiguousarray(v_sl)
+                    if use_deferred_batch:
+                        deferred_batch.append((start_tok, k_c, v_c, True))
+                    else:
+                        pid = self._spill_page(k_c, v_c, start_tok=start_tok)
+                        spilled_pids.append(pid)
+                        full_spilled_pids.append(pid)
                 else:
                     self._tail_k = np.ascontiguousarray(k_sl).copy()
                     self._tail_v = np.ascontiguousarray(v_sl).copy()
                     self._tail_is_bf16_u16 = self._tail_k.dtype == np.uint16
                     self._tail_tokens = take
 
-        if token_ids is not None and spilled_pids and self.radix is not None:
+        if use_deferred_batch:
+            if flush_partial and self._tail_tokens > 0 and self._tail_k is not None and self._tail_v is not None:
+                deferred_batch.append(
+                    (self._num_tokens - self._tail_tokens, self._tail_k, self._tail_v, False)
+                )
+                self._tail_k = None
+                self._tail_v = None
+                self._tail_tokens = 0
+                self._tail_is_bf16_u16 = False
+            if deferred_batch:
+                comp_profile = self.config.compression_profile
+                want_stats = bool(self.config.use_cert_prune)
+                items = [
+                    {
+                        "mode_id": self.mode_id,
+                        "num_tokens": int(k_p.shape[1]),
+                        "num_kv_heads": self.num_kv_heads,
+                        "head_dim": self.head_dim,
+                        "logical_bytes": int(k_p.nbytes + v_p.nbytes),
+                        "encode_fn": (
+                            encode_kv_page,
+                            (k_p, v_p, MODE_BF16_EXACT, comp_profile, want_stats),
+                        ),
+                        "on_encoded": self._record_ready_stats,
+                        "layer_idx": self.layer_idx,
+                    }
+                    for _st, k_p, v_p, _is_full in deferred_batch
+                ]
+                batch_pids = self.vault.append_pages_deferred_batch(items)
+                with self._stats_lock:
+                    self._pending_stats_pids.update(batch_pids)
+                self._meta.ensure_room(len(batch_pids))
+                use_l1 = self.config.ram_pages > 0
+                for pid, (start_tok, k_p, v_p, is_full) in zip(batch_pids, deferred_batch):
+                    tier = TIER_L3_DISK
+                    if use_l1:
+                        self._l1_put(pid, k_p, v_p, copy=False)
+                        tier = TIER_L1_RAM
+                    self._meta.push(
+                        page_id=pid,
+                        num_tokens=int(k_p.shape[1]),
+                        start_tok=start_tok,
+                        codec_id=CODEC_RAW,
+                        tier=tier,
+                        stats=None,
+                    )
+                    spilled_pids.append(pid)
+                    if is_full:
+                        full_spilled_pids.append(pid)
+
+        if token_ids is not None and full_spilled_pids and self.radix is not None:
             tids = list(token_ids)
             full_blocks = len(tids) // self.page_size
-            if full_blocks == len(spilled_pids):
+            if full_blocks == len(full_spilled_pids):
                 self.radix.insert_blocks(
-                    tids[: full_blocks * self.page_size], self.layer_idx, spilled_pids
+                    tids[: full_blocks * self.page_size], self.layer_idx, full_spilled_pids
                 )
 
-        if flush_partial:
+        if flush_partial and not use_deferred_batch:
             tail_pid = self.seal()
             if tail_pid is not None:
                 spilled_pids.append(tail_pid)
@@ -1752,6 +1823,19 @@ class DiskContextStore:
             if need_stats_wait:
                 self.vault.flush_background()
                 self._apply_ready_stats()
+            missing = np.nonzero(self._meta.has_stats[:n_sealed] == 0)[0]
+            if missing.size > 0:
+                for mi in missing.tolist():
+                    k_m, _v_m = self._read_decode_page_uncached(mi)
+                    st_m = compute_kv_page_stats(k_m, r_quant=self._meta.r_quant[mi])
+                    self._meta.k_mean[mi] = st_m["k_mean"]
+                    self._meta.r_sphere[mi] = st_m["r_sphere"]
+                    self._meta.r_quant[mi] = st_m["r_quant"]
+                    self._meta.r_eff[mi] = st_m["r_eff"]
+                    self._meta.k_min[mi] = st_m["k_min"]
+                    self._meta.k_max[mi] = st_m["k_max"]
+                    self._meta.has_stats[mi] = np.uint8(1)
+                    del k_m, _v_m
 
         tail_start_tok = self._num_tokens - self._tail_tokens if has_tail else self._num_tokens
         if causal:
@@ -2162,7 +2246,11 @@ class DiskContextStore:
             vs = np.ascontiguousarray(v_new[:, pos : pos + take, :])
             if take == self.page_size:
                 codec_id, payload, crc32, stats = encode_kv_page(
-                    ks, vs, self.mode, compression_profile=self.config.compression_profile
+                    ks,
+                    vs,
+                    self.mode,
+                    compression_profile=self.config.compression_profile,
+                    compute_stats=self.config.use_cert_prune,
                 )
                 pid = self.vault.write_page(
                     mode_id=self.mode_id,

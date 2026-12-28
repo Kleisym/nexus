@@ -1,4 +1,4 @@
-# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v34.0 PULSAR)
+# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v35.0 QUASAR)
 
 An optional, self-contained package that keeps model KV context out of RAM on
 disk/NVMe with bit-exact lossless storage (`0` bit flips across all 65,536
@@ -74,15 +74,19 @@ with DiskContextStore(num_kv_heads=4, head_dim=64, config=cfg) as store:
   Windows, writes verified `context.nxkv.compact.tmp` + `index.nxki.compact.tmp`,
   persists & `fsync`s `compact.commit` (`NXCM2900`, `<8sQQI`), atomically swaps
   via `os.replace`, and rolls forward automatically on crash recovery.
-- **Async L1-RAM write path (`mobile_fast_l1`, v34.0 PULSAR):** Stores BF16
+- **Async L1-RAM write path (`mobile_fast_l1`, v35.0 QUASAR):** Stores BF16
   `uint16` directly in L1 RAM (`2×` lower memory) and uses
-  `append_page_deferred()` to move `ZEXP-COMPACT`, `CRC32`, `BLAKE2b-128`,
-  framing, stats, and WAL packing off the caller thread onto `dkv-async-writer`
-  (**`mobile_fast_l1_async_put_ms: 27.4067 ms`**, **`hot_l1_get_ms: 0.028 ms`**
-  on resident page 127; `do_fsync` opt-in on `compact_vault()`, `6.105 ms`).
-  For raw/FP32 recurrent states in C/C++, use `nexus_async_vault_*` (uninitialized
-  `RawBlob`, **`3.8796 ms`** on 23 MiB) and `nexus_state_compress_fast`
-  (`NXST3301` + `crc32_ieee_parallel`, **`8.6596 ms`** on 23 MiB).
+  `append_pages_deferred_batch()` (single lock, single wakeup, zero per-page
+  closures or snapshots) plus lazy geometry stats on `attend()` to move
+  `ZEXP-COMPACT`, `CRC32`, `BLAKE2b-128`, framing, and WAL packing off the
+  caller thread onto `dkv-async-writer`
+  (**`mobile_fast_l1_async_put_ms: 3.2226 ms`**, **`8.50×` faster vs v34 `27.4067 ms`**,
+  **`hot_l1_get_ms: 0.0848 ms`** on resident page 127; `do_fsync` opt-in on
+  `compact_vault()`, `6.211 ms`).
+  For raw/FP32 recurrent states in C/C++, use `nexus_async_vault_*` (bounded
+  `BlobPool` `8` blobs / `256 MiB` freelist + zero-copy `write_file_atomic_2vec`
+  on ROI-bypass, **`async_vault_l1_get_23mb_ms: 2.6389 ms`**) and
+  `nexus_state_compress_fast` (`NXST3301` + fused `memcpy_crc32_ieee_parallel`).
 - **Index rebuild:** if `index.nxki` is missing or corrupt,
   `rebuild_index_from_slab()` scans and verifies every `KV29` frame linearly.
 

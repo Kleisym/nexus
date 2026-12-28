@@ -117,11 +117,24 @@ class SuffixAutomatonDrafter:
         Returns:
             (proposed_tokens, matched_suffix_len)
         """
+        cont, best_match_len, _period = self.propose_with_period(suffix, max_len=max_len, min_match=min_match)
+        return cont, best_match_len
+
+    def propose_with_period(
+        self, suffix: list[int], max_len: int = 8, min_match: int = 2
+    ) -> tuple[list[int], int, int]:
+        """Find longest matching suffix continuation and detect verified repeating period.
+
+        Returns:
+            (proposed_tokens, matched_suffix_len, period)
+            where ``period = (n - 1) - best_endpos`` when ``best_match_len >= 2 * period``
+            (two consecutive verified periods in stream), else ``0``.
+        """
         n = len(self.tokens)
         mm = max(1, int(min_match))
         ml = int(max_len)
         if ml <= 0 or n < mm + 1 or not suffix:
-            return [], 0
+            return [], 0, 0
 
         tail = suffix[-16:]
         tail_len = len(tail)
@@ -153,7 +166,7 @@ class SuffixAutomatonDrafter:
                     break
                 st = st_obj.link
             if best_endpos < 0:
-                return [], 0
+                return [], 0, 0
         else:
             for start in range(tail_len):
                 span_len = tail_len - start
@@ -205,31 +218,33 @@ class SuffixAutomatonDrafter:
                         break
 
         if best_endpos < 0:
-            return [], 0
+            return [], 0, 0
 
         cont = list(self.tokens[best_endpos + 1 : min(n, best_endpos + 1 + ml)])
         period = (n - 1) - best_endpos
-        if (
+        overlap_ok = (
             best_match_len >= 2
-            and 0 < period < ml
-            and len(cont) == period
+            and period > 0
             and best_endpos + 1 >= best_match_len
             and n >= best_match_len
             and tail_len >= best_match_len
             and self.tokens[n - best_match_len : n] == tail[-best_match_len:]
             and self.tokens[best_endpos - best_match_len + 1 : best_endpos + 1] == self.tokens[n - best_match_len : n]
-        ):
+        )
+        period_out = period if (overlap_ok and best_match_len >= 2 * period) else 0
+        if overlap_ok and period < ml and len(cont) == period:
             while len(cont) < ml:
                 cont.append(cont[len(cont) - period])
         if (
             len(cont) < ml
             and 0 <= best_prev_ep < n - 1
-            and (n - 1 - best_prev_ep) > (n - 1 - best_endpos)
+            and (n - 1 - best_prev_ep) > period
         ):
             alt_cont = list(self.tokens[best_prev_ep + 1 : min(n, best_prev_ep + 1 + ml)])
             if len(alt_cont) > len(cont):
                 cont = alt_cont
-        return cont, best_match_len
+                period_out = 0
+        return cont, best_match_len, period_out
 
 
 __all__ = ["SuffixAutomatonDrafter"]

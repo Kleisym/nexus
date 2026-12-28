@@ -173,10 +173,10 @@ class NexusLocalCloudCube:
             *(self.coordinator.add_peer(srv.node_id, self.host, srv.port) for srv in new_workers)
         )
 
-        # Skip redundant ping/telemetry RPCs when handshake already piggybacked them.
+        # Skip redundant ping/telemetry RPCs when handshake already piggybacked them; 1-round CRDT push.
         need_ping = any(not p.last_caps for p in self.coordinator.peers.values() if p.alive)
         need_tel = any(not p.last_telemetry for p in self.coordinator.peers.values() if p.alive)
-        post_tasks: list[Any] = [self.sync_crdt()]
+        post_tasks: list[Any] = [self.coordinator.sync_crdt_all(push_first=True)]
         if need_ping:
             post_tasks.append(self.coordinator.ping_all())
         if need_tel:
