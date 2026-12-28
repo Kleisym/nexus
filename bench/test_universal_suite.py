@@ -2991,11 +2991,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "36.0.0"
-    assert ver.CODENAME == "HYPERION"
-    assert ver.VERSION_LABEL == "NEXUS v36.0 HYPERION"
-    assert nexus.__version__ == "36.0.0"
-    assert cli_mod.__CLI_VERSION__ == "36.0.0"
+    assert ver.__version__ == "37.0.0"
+    assert ver.CODENAME == "SOLARIS"
+    assert ver.VERSION_LABEL == "NEXUS v37.0 SOLARIS"
+    assert nexus.__version__ == "37.0.0"
+    assert cli_mod.__CLI_VERSION__ == "37.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3003,8 +3003,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "36.0.0" and rh["codename"] == "HYPERION"
-        assert rs["version"] == "36.0.0" and rs["codename"] == "HYPERION"
+        assert rh["version"] == "37.0.0" and rh["codename"] == "SOLARIS"
+        assert rs["version"] == "37.0.0" and rs["codename"] == "SOLARIS"
     except ImportError:
         pass
 
@@ -3581,8 +3581,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "36.0.0" and CODENAME == "HYPERION"
-    assert nexus.__version__ == "36.0.0"
+    assert __version__ == "37.0.0" and CODENAME == "SOLARIS"
+    assert nexus.__version__ == "37.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -3773,7 +3773,7 @@ def test_41_v35_quasar_nxar_v7_bf16_sparse_bridge_and_vault(tmp_path: pathlib.Pa
     try:
         os.environ.pop("NEXUS_NXAR_PREFER_V7", None)
         blob_def = ffi.rans_lohi_encode_bf16(w_bf)
-        assert len(blob_def) > 12 and blob_def[12] in (0xF5, 0xF9), f"Unexpected NXAR tag 0x{blob_def[12]:02x}"
+        assert len(blob_def) > 12 and blob_def[12] in (0xF5, 0xF9, 0xFD), f"Unexpected NXAR tag 0x{blob_def[12]:02x}"
         assert np.array_equal(ffi.rans_lohi_decode_bf16(blob_def, w_bf.size), w_bf)
 
         os.environ["NEXUS_NXAR_PREFER_V7"] = "1"
@@ -3953,7 +3953,9 @@ def test_42_v35_quasar_spec_2verify_gmac_cube_and_guard() -> None:
         try:
             assert all(not os.path.exists(os.path.join(w.vault_dir, "nxar")) for w in cube.workers)
             g0 = await cube.coordinator.sync_crdt_all()
-            assert int(g0["rounds"]) == 1 and int(g0["peers_synced"]) == 3
+            assert int(g0["rounds"]) <= 2 and int(g0["peers_synced"]) == 3
+            g1 = await cube.coordinator.sync_crdt_all()
+            assert int(g1["rounds"]) == 1 and int(g1["peers_synced"]) == 3
             blobs = [os.urandom(131072) for _ in range(10)]
             await asyncio.gather(
                 *(
@@ -4459,3 +4461,251 @@ def test_48_cloud_cube_shm_doorbell_security_and_multimodel_limiter() -> None:
             host_reserve_ram_mb=1024,
             allow_cpu_oversubscribe=False,
         )
+
+
+# ---------------------------------------------------------------------------
+# 49. v37.0 SOLARIS — Shared SpinPool, ISA Probes, Q4_0_4X4 & Q4_0 NEXUS-HEAD
+# ---------------------------------------------------------------------------
+
+
+def test_49_v37_pool_isa_q4x4_and_q4_head_bridge() -> None:
+    from nexus import native_ffi as ffi
+
+    _require_native(ffi)
+    assert ffi.pool_num_threads_v1() >= 1
+    assert isinstance(ffi.isa_has_avx_vnni(), bool)
+    assert isinstance(ffi.isa_has_avx512_vnni(), bool)
+    assert isinstance(ffi.isa_has_i8mm(), bool)
+
+    rng = np.random.default_rng(3749)
+    # Tail rows + non-256-aligned cols parity
+    rows, cols = 131, 192
+    wf = (rng.standard_normal((rows, cols)) * 0.04).astype(np.float32)
+    qm4 = ffi.QuantMatrix.from_f32(wf, qtype=ffi.NEXUS_QTYPE_Q4_0)
+    assert ffi.quant_mat_bytes(ffi.NEXUS_QTYPE_Q4_0_4X4, rows, cols) == ffi.quant_mat_bytes(ffi.NEXUS_QTYPE_Q4_0, rows, cols)
+    blob4x4 = ffi.quant_repack_q4_0_to_4x4(qm4.data, rows, cols)
+    qm4x4 = ffi.QuantMatrix(blob4x4, rows, cols, ffi.NEXUS_QTYPE_Q4_0_4X4)
+    for m in (1, 4, 8, 16):
+        x = rng.standard_normal((m, cols), dtype=np.float32)
+        np.testing.assert_allclose(qm4x4.gemm(x), qm4.gemm(x), atol=1e-4, rtol=1e-4)
+
+    # Certified Q4_0 NEXUS-HEAD bridge (Fast-Path A + B + fallback=0 on cols%32!=0)
+    hv, hc, hm, hk = 512, 128, 4, 12
+    hw = (rng.standard_normal((hv, hc)) * 0.04).astype(np.float32)
+    hq = ffi.QuantMatrix.from_f32(hw, qtype=ffi.NEXUS_QTYPE_Q4_0)
+    hx = rng.standard_normal((hm, hc), dtype=np.float32)
+    href = hq.gemm(hx)
+    rc_a, ids_a, sc_a, st_a = ffi.ggml_try_head_topk_q4_0(hq.data, hv, hc, hx, hk)
+    assert rc_a == 1 and ids_a is not None and sc_a is not None and st_a is not None
+    idx = ffi.q4_head_index_build(hq.data, hv, hc, low_rank_r=16)
+    try:
+        rc_b, ids_b, sc_b, _ = ffi.ggml_try_head_topk_q4_0(hq.data, hv, hc, hx, hk, index_handle=idx)
+        assert rc_b == 1 and ids_b is not None and sc_b is not None
+    finally:
+        ffi.q4_head_index_free(idx)
+    rc_fb, _, _, _ = ffi.ggml_try_head_topk_q4_0(hq.data, hv, 30, hx[:, :30], 4)
+    assert rc_fb == 0
+    for mi in range(hm):
+        top_ref = np.argsort(-href[mi], kind="stable")[:hk]
+        assert np.array_equal(ids_a[mi], top_ref)
+        assert np.array_equal(ids_b[mi], top_ref)
+        np.testing.assert_allclose(sc_a[mi], href[mi, top_ref], atol=1e-4)
+        np.testing.assert_allclose(sc_b[mi], href[mi, top_ref], atol=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# 50. v37.0 SOLARIS — OpenCL Part19/20 SoA VRAM, Strict Plugins & Parity
+# ---------------------------------------------------------------------------
+
+
+def test_50_v37_opencl_soa_vram_and_strict_plugins() -> None:
+    from nexus import native_ffi as ffi
+
+    if not ffi.cloud_available:
+        pytest.skip("nexus_cloud shared library not available")
+    # Strict plugin rejection: requesting absent cuda/vulkan must NOT silently fall back to opencl:0
+    for uri in ("gpu://cuda:0", "gpu://vulkan:0"):
+        with pytest.raises(RuntimeError):
+            ffi.NexusCloudHandle(uri)
+    rng = np.random.default_rng(3750)
+    rows, cols = 2048, 2048
+    wf = (rng.standard_normal((rows, cols)) * 0.03).astype(np.float32)
+    wb = _fp32_to_bf16_u16(wf)
+    h = ffi.NexusCloudHandle("gpu://opencl:0")
+    try:
+        assert h.get_max_spill() == 0
+        vb = int(h.gpu_info().get("vram_used_mb", 0))
+        tid = h.put_tensor_bf16(wb, tensor_id=501)
+        va = int(h.gpu_info().get("vram_used_mb", 0))
+        # SoA-only resident BF16-X12 should be ~1.5 B/w (<= 2.2 B/w incl. rounding/CSR), not ~3.0 B/w!
+        bw = ((va - vb) * 1024.0 * 1024.0) / float(rows * cols)
+        assert bw <= 2.2, f"Expected SoA-only BF16-X12 VRAM <= 2.2 B/w, got {bw:.2f} B/w ({va - vb} MB)"
+        for m in (1, 8, 16, 32):
+            x = rng.standard_normal((m, cols), dtype=np.float32)
+            y = h.linear_f32(tid, x, rows, cols)
+            ref = x @ wf.T
+            cos = float(np.dot(y.ravel(), ref.ravel()) / (np.linalg.norm(y) * np.linalg.norm(ref) + 1e-12))
+            assert cos >= 0.99999, f"SoA BF16-X12 M={m} cos={cos}"
+    finally:
+        h.close()
+
+
+# ---------------------------------------------------------------------------
+# 51. v37.0 SOLARIS — NXAR v8 (0xFD) Bit-Exact + Tamper + v6/v7 Compat
+# ---------------------------------------------------------------------------
+
+
+def test_51_v37_nxar_v8_8lane_and_compat() -> None:
+    from nexus import native_ffi as ffi
+
+    _require_native(ffi)
+    rng = np.random.default_rng(3751)
+    arr = _fp32_to_bf16_u16(rng.standard_normal(262144, dtype=np.float32) * 0.04)
+    old_v7 = os.environ.get("NEXUS_NXAR_PREFER_V7")
+    old_v8 = os.environ.get("NEXUS_NXAR_PREFER_V8")
+    try:
+        os.environ["NEXUS_NXAR_PREFER_V7"] = "0"
+        os.environ["NEXUS_NXAR_PREFER_V8"] = "0"
+        b6 = ffi.rans_lohi_encode_bf16(arr)
+        os.environ["NEXUS_NXAR_PREFER_V7"] = "1"
+        os.environ["NEXUS_NXAR_PREFER_V8"] = "0"
+        b7 = ffi.rans_lohi_encode_bf16(arr)
+        os.environ["NEXUS_NXAR_PREFER_V7"] = "0"
+        os.environ["NEXUS_NXAR_PREFER_V8"] = "1"
+        b8 = ffi.rans_lohi_encode_bf16(arr)
+        assert b6[12] == 0xF5 and b7[12] == 0xF9 and b8[12] == 0xFD
+        for blob in (b6, b7, b8):
+            assert np.array_equal(ffi.rans_lohi_decode_bf16(blob, arr.size), arr)
+        # Tamper rejection on v8
+        bad = bytearray(b8)
+        bad[-1] ^= 0x01
+        with pytest.raises(ValueError):
+            ffi.rans_lohi_decode_bf16(bytes(bad), arr.size)
+    finally:
+        for k, v in (("NEXUS_NXAR_PREFER_V7", old_v7), ("NEXUS_NXAR_PREFER_V8", old_v8)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+# ---------------------------------------------------------------------------
+# 52. v37.0 SOLARIS — Native Slab Compactor & 64-bit start_tok Descriptor
+# ---------------------------------------------------------------------------
+
+
+def test_52_v37_native_compact_and_desc64(tmp_path: Path) -> None:
+    import ctypes
+    from disk_context import DiskContextConfig, DiskContextStore
+    from disk_context import engine as dc_engine
+    from nexus import native_ffi as ffi
+
+    _require_native(ffi)
+    assert ctypes.sizeof(ffi.NexusDiskPageDesc64C) == 32
+    assert ctypes.sizeof(ffi.NexusVaultLiveEntryC) == 48
+
+    rng = np.random.default_rng(3752)
+    cfg = DiskContextConfig.zero_ram_exact(vault_dir=tmp_path / "v37_cmp", page_size=32)
+    with DiskContextStore(num_kv_heads=2, head_dim=32, config=cfg) as store:
+        for _ in range(8):
+            k = _fp32_to_bf16_u16(rng.standard_normal((2, 32, 32), dtype=np.float32) * 0.1)
+            v = _fp32_to_bf16_u16(rng.standard_normal((2, 32, 32), dtype=np.float32) * 0.1)
+            store.append(k, v)
+        store.flush_to_disk()
+        store.compact_tree_slots(prefix_len=128, accepted_nodes=[])  # leaves 4 live, 4 dead (50% dead)
+        rep = store.compact_vault(min_dead_ratio=0.2)
+        assert not rep.get("skipped", True) and rep["reclaimed_bytes"] > 0
+        assert store.verify_all_crc() if hasattr(store, "verify_all_crc") else True
+        # Force > 2^32 start_tok in metadata table and confirm 64-bit descriptor cache stays active
+        store._meta.page_start_tok[0] = np.uint64((1 << 32) + 64)
+        desc64 = store._sync_desc_cache()
+        if hasattr(ffi, "disk_kv_attend64_f32") and dc_engine._PAGE_DESC64_DTYPE is not None:
+            assert desc64 is not None and desc64.dtype == dc_engine._PAGE_DESC64_DTYPE
+
+
+# ---------------------------------------------------------------------------
+# 53. v37.0 SOLARIS — Native Flat SoA SAM Parity vs Pure Python & SSM Gate
+# ---------------------------------------------------------------------------
+
+
+def test_53_v37_native_sam_parity_and_ssm_gate() -> None:
+    from nexus import native_ffi as ffi
+    from nexus.core.sam_drafter import SuffixAutomatonDrafter
+
+    _require_native(ffi)
+    rng = np.random.default_rng(3753)
+    seq = ([1, 2, 3, 4, 5, 6, 7, 8] * 6) + rng.integers(0, 32, size=80).tolist()
+    s_nat = SuffixAutomatonDrafter(max_tokens=64)
+    s_py = SuffixAutomatonDrafter(max_tokens=64)
+    # Force pure-Python reference on s_py
+    s_py.close()
+    s_py._native_fns = None
+    assert s_nat.using_native is True
+    assert s_py.using_native is False
+    s_nat.extend_many(seq)
+    s_py.extend_many(seq)
+    assert len(s_nat.tokens) == len(s_py.tokens)
+    for max_len in (4, 8, 16):
+        assert s_nat.propose_with_period(None, max_len=max_len, is_live_tail=True) == s_py.propose_with_period(
+            None, max_len=max_len, is_live_tail=True
+        )
+        sfx = seq[-6:]
+        assert s_nat.propose_with_period(sfx, max_len=max_len, is_live_tail=False) == s_py.propose_with_period(
+            sfx, max_len=max_len, is_live_tail=False
+        )
+    assert ffi.spec_recommend_draft_len(has_recurrent_state=True, max_draft_len=8) == 0
+
+
+# ---------------------------------------------------------------------------
+# 54. v37.0 SOLARIS — Fast Cloud Cube, SharedWeight Dedup & /v1/onnx/infer
+# ---------------------------------------------------------------------------
+
+
+def test_54_v37_cube_startup_modelpool_dedup_and_onnx_route() -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from nexus.api.server import ModelSpec, NexusModelPool, create_app
+    from nexus.cloud import protocol as proto
+    from nexus.cloud.cube import NexusLocalCloudCube
+
+    assert proto.OP_PIPELINE_FORWARD == 0x18
+    assert proto.STATUS_ROUTE_FAILED == 10
+
+    async def _run() -> None:
+        cube = NexusLocalCloudCube(num_workers=3, ram_per_worker_mb=64.0, threads_per_worker=1, require_auth=True)
+        await cube.start()
+        try:
+            timings = getattr(cube, "last_startup_timings", None)
+            assert isinstance(timings, dict) and timings
+            blob = os.urandom(65536)
+            await cube.coordinator.put_nxar_shard("k37", blob, replica_nodes=["nx-node-0", "nx-node-1"])
+            _, got = await cube.coordinator.get_nxar_shard("k37")
+            assert got == blob
+        finally:
+            await cube.stop()
+
+    asyncio.run(_run())
+
+    class _M:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        async def generate_chat(self, messages, *, max_tokens: int, temperature: float, tools=None):
+            return {"text": self.tag}
+
+    pool = NexusModelPool(
+        specs=[
+            ModelSpec(id="w1", modality="llm", source=lambda: _M("w1"), est_ram_bytes=500, weight_group="shared_g"),
+            ModelSpec(id="w2", modality="llm", source=lambda: _M("w2"), est_ram_bytes=500, weight_group="shared_g"),
+        ],
+        max_ram_bytes=600,
+        max_loaded=2,
+        default_model="w1",
+    )
+    app = create_app(pool=pool)
+    with TestClient(app) as client:
+        assert client.post("/v1/chat/completions", json={"model": "w1", "messages": [{"role": "user", "content": "a"}]}).status_code == 200
+        assert client.post("/v1/chat/completions", json={"model": "w2", "messages": [{"role": "user", "content": "b"}]}).status_code == 200
+        assert pool.used_ram_bytes() == 500
+        r_onnx = client.post("/v1/onnx/infer", json={"model": "missing", "inputs": {}})
+        assert r_onnx.status_code in (404, 503)

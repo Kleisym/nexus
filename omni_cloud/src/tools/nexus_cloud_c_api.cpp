@@ -26,10 +26,14 @@
 #else
 #include <cerrno>
 #include <chrono>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <pthread.h>
+#endif
 #endif
 
 #include <algorithm>
@@ -61,6 +65,7 @@ static inline void nexus_cpu_pause() noexcept {}
 #include <vector>
 
 #include "cloud/nexus_cloud_fabric.hpp"
+#include "cloud/nexus_gpu_backend.hpp"
 #include "cloud/nexus_opencl_gpu.hpp"
 #include "kernels/ggml_quant.hpp"
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
@@ -181,10 +186,22 @@ public:
 
 private:
     void worker_loop(uint32_t tid) {
+        const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+#ifdef _WIN32
+        if (hw <= 64u) {
+            (void)SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(1ull << (tid % hw)));
+        }
+#elif defined(__linux__)
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(static_cast<int>(tid % hw), &cpuset);
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
+#endif
         uint64_t seen = 0u;
+        bool was_active = true;
         for (;;) {
             uint64_t g = gen_.load(std::memory_order_acquire);
-            if (g == seen && !stopping_.load(std::memory_order_acquire)) {
+            if (was_active && g == seen && !stopping_.load(std::memory_order_acquire)) {
                 const uint32_t spin_max = spin_limit_.load(std::memory_order_relaxed);
                 for (uint32_t sp = 0u; sp < spin_max; ++sp) {
                     g = gen_.load(std::memory_order_acquire);
@@ -210,7 +227,8 @@ private:
             if (stopping_.load(std::memory_order_acquire)) return;
             seen = g;
             const uint32_t act = active_.load(std::memory_order_relaxed);
-            if (tid < act) {
+            was_active = (tid < act);
+            if (was_active) {
                 void (*fp)(void*, uint32_t, uint32_t) = fn_ptr_;
                 if (fp) fp(fn_ctx_, tid, act);
                 done_.fetch_add(1u, std::memory_order_release);
@@ -231,6 +249,178 @@ private:
     alignas(64) std::atomic<uint32_t> sleepers_{0u};
     alignas(64) std::atomic<uint32_t> done_{0u};
     alignas(64) std::atomic<uint64_t> gen_{0u};
+};
+
+// Dynamic external pool ABI resolved from loaded nexus_core.dll / process symbols.
+using PfnNexusPoolNumThreadsV1 = uint32_t (*)();
+using PfnNexusPoolRangeFnV1 = void (*)(void* ctx, uint32_t begin, uint32_t end, uint32_t tid);
+using PfnNexusPoolParallelForV1 = void (*)(uint32_t total, uint32_t min_chunk, PfnNexusPoolRangeFnV1 fn, void* ctx);
+
+class SharedCpuPool {
+public:
+    static SharedCpuPool& instance() {
+        // Immortal singleton avoids Windows DLL exit static-dtor thread-join deadlocks.
+        static SharedCpuPool* s_pool = new SharedCpuPool();
+        return *s_pool;
+    }
+
+    void attach(uint32_t req_threads) {
+        std::lock_guard<std::mutex> lk(mu_);
+        resolve_external_locked();
+        if (ext_parallel_for_ && ext_num_threads_) {
+            if (fallback_started_) fallback_.set_spin_limit(0u);
+        } else if (!fallback_started_) {
+            const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+            const uint32_t nt = std::max<uint32_t>(hw, std::min<uint32_t>(req_threads, 32u));
+            fallback_.set_spin_limit(OmniCpuPool::kIdleSpinIters);
+            fallback_.start(nt);
+            fallback_started_ = true;
+        }
+        ++active_handles_;
+    }
+
+    void detach() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (active_handles_ > 0u) --active_handles_;
+        if (active_handles_ == 0u && fallback_started_) {
+            fallback_.set_spin_limit(0u);
+        }
+    }
+
+    void set_spin_limit(uint32_t spins) noexcept {
+        if (!ext_parallel_for_ && fallback_started_) {
+            fallback_.set_spin_limit(spins);
+        }
+    }
+
+    uint32_t available_threads() noexcept {
+        PfnNexusPoolNumThreadsV1 fn_nt = ext_num_threads_.load(std::memory_order_acquire);
+        if (fn_nt && ext_parallel_for_.load(std::memory_order_acquire)) {
+            return std::max<uint32_t>(1u, fn_nt());
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        resolve_external_locked();
+        fn_nt = ext_num_threads_.load(std::memory_order_acquire);
+        if (fn_nt && ext_parallel_for_.load(std::memory_order_acquire)) {
+            return std::max<uint32_t>(1u, fn_nt());
+        }
+        if (fallback_started_) return fallback_.num_threads();
+        return std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+    }
+
+    template <typename Fn>
+    void parallel_for(uint32_t active, Fn&& fn) {
+        using FnType = std::remove_reference_t<Fn>;
+        if (active <= 1u) {
+            fn(0u, 1u);
+            return;
+        }
+        PfnNexusPoolParallelForV1 ext_pf = ext_parallel_for_;
+        PfnNexusPoolNumThreadsV1 ext_nt = ext_num_threads_;
+        if (ext_pf && ext_nt) {
+            const uint32_t nt = std::max<uint32_t>(1u, std::min<uint32_t>(active, ext_nt()));
+            if (nt <= 1u) {
+                fn(0u, 1u);
+                return;
+            }
+            struct Ctx {
+                FnType* fn;
+                uint32_t nt;
+            } ctx{&fn, nt};
+            auto thunk = [](void* raw, uint32_t begin, uint32_t end, uint32_t) {
+                auto* c = static_cast<Ctx*>(raw);
+                for (uint32_t w = begin; w < end; ++w) {
+                    (*c->fn)(w, c->nt);
+                }
+            };
+            ext_pf(nt, 1u, thunk, &ctx);
+            return;
+        }
+        fallback_.parallel_for(active, std::forward<Fn>(fn));
+    }
+
+private:
+    void resolve_external_locked() noexcept {
+        if (ext_num_threads_ && ext_parallel_for_) return;
+        PfnNexusPoolNumThreadsV1 fn_nt = nullptr;
+        PfnNexusPoolParallelForV1 fn_pf = nullptr;
+#ifdef _WIN32
+        HMODULE mods[2] = {GetModuleHandleA("nexus_core.dll"), GetModuleHandleA(nullptr)};
+        for (HMODULE m : mods) {
+            if (!m) continue;
+            auto a = reinterpret_cast<PfnNexusPoolNumThreadsV1>(GetProcAddress(m, "nexus_pool_num_threads_v1"));
+            auto b = reinterpret_cast<PfnNexusPoolParallelForV1>(GetProcAddress(m, "nexus_pool_parallel_for_v1"));
+            if (a && b) { fn_nt = a; fn_pf = b; break; }
+        }
+#else
+        void* self = dlopen(nullptr, RTLD_NOW);
+        if (self) {
+            auto a = reinterpret_cast<PfnNexusPoolNumThreadsV1>(dlsym(self, "nexus_pool_num_threads_v1"));
+            auto b = reinterpret_cast<PfnNexusPoolParallelForV1>(dlsym(self, "nexus_pool_parallel_for_v1"));
+            if (a && b) { fn_nt = a; fn_pf = b; }
+            dlclose(self);
+        }
+#ifdef RTLD_NOLOAD
+        if (!fn_nt || !fn_pf) {
+            void* core = dlopen("libnexus_core.so", RTLD_NOLOAD | RTLD_NOW);
+            if (core) {
+                auto a = reinterpret_cast<PfnNexusPoolNumThreadsV1>(dlsym(core, "nexus_pool_num_threads_v1"));
+                auto b = reinterpret_cast<PfnNexusPoolParallelForV1>(dlsym(core, "nexus_pool_parallel_for_v1"));
+                if (a && b) { fn_nt = a; fn_pf = b; }
+                dlclose(core);
+            }
+        }
+#endif
+#endif
+        if (fn_nt && fn_pf) {
+            ext_num_threads_ = fn_nt;
+            ext_parallel_for_ = fn_pf;
+        }
+    }
+
+    std::mutex mu_;
+    bool fallback_started_ = false;
+    uint32_t active_handles_ = 0u;
+    std::atomic<PfnNexusPoolNumThreadsV1> ext_num_threads_{nullptr};
+    std::atomic<PfnNexusPoolParallelForV1> ext_parallel_for_{nullptr};
+    OmniCpuPool fallback_;
+};
+
+class OmniCpuPoolView {
+public:
+    void attach(uint32_t cap_threads) {
+        if (attached_) detach();
+        SharedCpuPool::instance().attach(cap_threads);
+        cap_threads_ = (cap_threads > 0u) ? std::min<uint32_t>(cap_threads, 32u) : 0u;
+        attached_ = true;
+    }
+
+    void detach() noexcept {
+        if (!attached_) return;
+        SharedCpuPool::instance().detach();
+        attached_ = false;
+    }
+
+    void set_spin_limit(uint32_t spins) noexcept {
+        SharedCpuPool::instance().set_spin_limit(spins);
+    }
+
+    uint32_t num_threads() const noexcept {
+        const uint32_t avail = SharedCpuPool::instance().available_threads();
+        return (cap_threads_ > 0u) ? std::max<uint32_t>(1u, std::min<uint32_t>(cap_threads_, avail)) : avail;
+    }
+
+    template <typename Fn>
+    void parallel_for(uint32_t active, Fn&& fn) {
+        const uint32_t nt = std::max<uint32_t>(1u, std::min<uint32_t>(active, num_threads()));
+        SharedCpuPool::instance().parallel_for(nt, std::forward<Fn>(fn));
+    }
+
+    ~OmniCpuPoolView() { detach(); }
+
+private:
+    bool attached_ = false;
+    uint32_t cap_threads_ = 0u;
 };
 
 struct CpuNx12Tensor {
@@ -422,12 +612,104 @@ struct GpuShard {
     uint32_t row_count = 0u;
 };
 
+struct GpuBackendDeleter {
+    nexus::cloud::PfnNexusGpuPluginDestroy destroy_fn = nullptr;
+    void operator()(nexus::cloud::IGpuBackend* p) const noexcept {
+        if (!p) return;
+        if (destroy_fn) destroy_fn(p);
+        else delete p;
+    }
+};
+
+using GpuBackendPtr = std::unique_ptr<nexus::cloud::IGpuBackend, GpuBackendDeleter>;
+
+static GpuBackendPtr try_create_gpu_backend(const std::string& spec, std::string& err_out) {
+    if (spec.empty() || spec == "auto" || spec == "opencl") {
+        return GpuBackendPtr(new nexus::cloud::NexusOpenClGpu(), GpuBackendDeleter{nullptr});
+    }
+    if (spec != "cuda" && spec != "vulkan") {
+        err_out = "Unsupported GPU backend: " + spec;
+        return GpuBackendPtr(nullptr, GpuBackendDeleter{nullptr});
+    }
+#ifdef _WIN32
+    const char* lib_name = (spec == "cuda") ? "nexus_gpu_cuda.dll" : "nexus_gpu_vulkan.dll";
+    using PluginLib = HMODULE;
+#else
+#ifdef __APPLE__
+    const char* lib_name = (spec == "cuda") ? "libnexus_gpu_cuda.dylib" : "libnexus_gpu_vulkan.dylib";
+#else
+    const char* lib_name = (spec == "cuda") ? "libnexus_gpu_cuda.so" : "libnexus_gpu_vulkan.so";
+#endif
+    using PluginLib = void*;
+#endif
+    struct PluginEntry {
+        PluginLib lib = nullptr;
+        nexus::cloud::PfnNexusGpuPluginCreate create_fn = nullptr;
+        nexus::cloud::PfnNexusGpuPluginDestroy destroy_fn = nullptr;
+    };
+    static std::mutex s_plug_mu;
+    static std::unordered_map<std::string, PluginEntry> s_plugins;
+    PluginEntry entry{};
+    {
+        std::lock_guard<std::mutex> lk(s_plug_mu);
+        auto it = s_plugins.find(spec);
+        if (it != s_plugins.end()) {
+            entry = it->second;
+        } else {
+#ifdef _WIN32
+            PluginLib lib = LoadLibraryA(lib_name);
+            if (!lib) {
+                err_out = std::string("Requested GPU backend plugin not found: ") + lib_name;
+                return GpuBackendPtr(nullptr, GpuBackendDeleter{nullptr});
+            }
+            auto cfn = reinterpret_cast<nexus::cloud::PfnNexusGpuPluginCreate>(GetProcAddress(lib, "nexus_gpu_plugin_create"));
+            auto dfn = reinterpret_cast<nexus::cloud::PfnNexusGpuPluginDestroy>(GetProcAddress(lib, "nexus_gpu_plugin_destroy"));
+            if (!cfn || !dfn) {
+                FreeLibrary(lib);
+                err_out = std::string("GPU backend plugin missing ABI v1 symbols: ") + lib_name;
+                return GpuBackendPtr(nullptr, GpuBackendDeleter{nullptr});
+            }
+            HMODULE pinned = nullptr;
+            (void)GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                reinterpret_cast<LPCSTR>(cfn), &pinned);
+#else
+            const int dl_flags = RTLD_LAZY | RTLD_LOCAL
+#ifdef RTLD_NODELETE
+                | RTLD_NODELETE
+#endif
+                ;
+            PluginLib lib = dlopen(lib_name, dl_flags);
+            if (!lib) {
+                err_out = std::string("Requested GPU backend plugin not found: ") + lib_name;
+                return GpuBackendPtr(nullptr, GpuBackendDeleter{nullptr});
+            }
+            auto cfn = reinterpret_cast<nexus::cloud::PfnNexusGpuPluginCreate>(dlsym(lib, "nexus_gpu_plugin_create"));
+            auto dfn = reinterpret_cast<nexus::cloud::PfnNexusGpuPluginDestroy>(dlsym(lib, "nexus_gpu_plugin_destroy"));
+            if (!cfn || !dfn) {
+                dlclose(lib);
+                err_out = std::string("GPU backend plugin missing ABI v1 symbols: ") + lib_name;
+                return GpuBackendPtr(nullptr, GpuBackendDeleter{nullptr});
+            }
+#endif
+            entry = PluginEntry{lib, cfn, dfn};
+            s_plugins.emplace(spec, entry);
+        }
+    }
+    nexus::cloud::IGpuBackend* inst = entry.create_fn(nexus::cloud::kNexusGpuPluginAbiVersion);
+    if (!inst) {
+        err_out = std::string("GPU backend plugin rejected ABI v1 or failed create: ") + lib_name;
+        return GpuBackendPtr(nullptr, GpuBackendDeleter{nullptr});
+    }
+    return GpuBackendPtr(inst, GpuBackendDeleter{entry.destroy_fn});
+}
+
 struct GpuTier {
     uint32_t dev_idx = 0u;
     uint64_t vram_budget = 0ull;
     uint32_t split_pct = 100u;
     std::string backend_kind = "opencl";
-    std::unique_ptr<nexus::cloud::NexusOpenClGpu> inst;
+    GpuBackendPtr inst;
 };
 
 struct OmniSplitTensor {
@@ -467,7 +749,7 @@ struct RooflineEntry {
     bool valid = false;
 };
 
-void run_cpu_nx12_gemm_range(OmniCpuPool& pool,
+void run_cpu_nx12_gemm_range(OmniCpuPoolView& pool,
                              const uint8_t* blob,
                              const float* x_f32,
                              float* y_f32,
@@ -609,7 +891,7 @@ void run_cpu_nx12_gemm_range(OmniCpuPool& pool,
     }
 }
 
-void run_cpu_nx12_gemm(OmniCpuPool& pool,
+void run_cpu_nx12_gemm(OmniCpuPoolView& pool,
                        const uint8_t* blob,
                        const float* x_f32,
                        float* y_f32,
@@ -622,7 +904,7 @@ void run_cpu_nx12_gemm(OmniCpuPool& pool,
     run_cpu_nx12_gemm_range(pool, blob, x_f32, y_f32, M, 0u, rows, cols, y_stride_cols, y_col_off, max_threads);
 }
 
-void run_cpu_quant_gemm_strided(OmniCpuPool& pool,
+void run_cpu_quant_gemm_strided(OmniCpuPoolView& pool,
                                 int32_t qtype,
                                 const uint8_t* w_ptr,
                                 const float* x_f32,
@@ -637,9 +919,10 @@ void run_cpu_quant_gemm_strided(OmniCpuPool& pool,
     const uint32_t blk_bytes = (qtype == 2) ? 18u : 34u;
     const uint64_t mat_bytes = static_cast<uint64_t>(row_count) * static_cast<uint64_t>(K / 32u) * blk_bytes;
     uint32_t cap_t = (max_threads > 0u) ? std::min<uint32_t>(pool.num_threads(), max_threads) : pool.num_threads();
+    const uint64_t cap4_bytes = (qtype == 2) ? 524288ull : 4194304ull;
     if (mat_bytes <= 524288ull) {
         cap_t = 1u;
-    } else if (mat_bytes <= 4194304ull) {
+    } else if (mat_bytes <= cap4_bytes) {
         cap_t = std::min<uint32_t>(cap_t, 4u);
     }
     const uint32_t tiles8 = (row_count + 7u) >> 3u;
@@ -652,7 +935,10 @@ void run_cpu_quant_gemm_strided(OmniCpuPool& pool,
         nexus::kernels::ActQ8* const x_q8_ptr = &tl_x_q8;
         constexpr uint32_t kMB = nexus::kernels::ActQ8::kMB;
         const uint32_t nb = K / 32u;
-        if (M <= kMB && static_cast<uint64_t>(M) * K >= 65536ull && nb >= 8u && cap_t > 1u) {
+        if (M == 1u) {
+            // Inline single-token quantization on calling thread (no extra barrier).
+            nexus::kernels::nexus_quantize_x_q8_0_rows_avx2(x_f32, 1u, K, 0u, 1u, *x_q8_ptr);
+        } else if (M <= kMB && static_cast<uint64_t>(M) * K >= 65536ull && nb >= 8u && cap_t > 1u) {
             const uint32_t b_tiles = (nb + 7u) >> 3u;
             const uint32_t q_nt = std::min<uint32_t>(cap_t, b_tiles);
             if (q_nt > 1u) {
@@ -756,7 +1042,7 @@ void run_cpu_quant_gemm_strided(OmniCpuPool& pool,
     });
 }
 
-void run_cpu_quant_gemm(OmniCpuPool& pool,
+void run_cpu_quant_gemm(OmniCpuPoolView& pool,
                         const CpuQuantTensor& qt,
                         const float* x_f32,
                         float* y_f32,
@@ -770,7 +1056,7 @@ struct NexusCloudHandle {
     std::vector<GpuTier> gpus;
     std::unique_ptr<nexus::cloud::NexusCloudFabric> fabric;
 
-    nexus::cloud::NexusOpenClGpu* primary_gpu() const noexcept {
+    nexus::cloud::IGpuBackend* primary_gpu() const noexcept {
         for (const auto& g : gpus) {
             if (g.inst && g.inst->is_ready()) return g.inst.get();
         }
@@ -796,7 +1082,7 @@ struct NexusCloudHandle {
     // Tier-1A: Built-in Local Multi-Core AVX-512/AVX2 CPU RAM Pool
     static constexpr uint32_t kGpuSpinParkThreshold = 16u;
     bool cpu_enabled = false;
-    OmniCpuPool cpu_pool;
+    OmniCpuPoolView cpu_pool;
     std::atomic<uint32_t> gpu_only_streak{0u};
     std::atomic<bool> cpu_spin_parked{false};
     uint64_t cpu_ram_budget = 2048ull * 1024ull * 1024ull;
@@ -1096,7 +1382,7 @@ struct NexusCloudHandle {
 
     ~NexusCloudHandle() {
         stop_bg_threads();
-        cpu_pool.stop();
+        cpu_pool.detach();
         if (disk_handle != kInvalidDiskHandle) {
 #ifdef _WIN32
             CloseHandle(disk_handle);
@@ -1146,13 +1432,14 @@ int32_t run_pareto_route(NexusCloudHandle* h,
         return b;
     };
 
-    // Fast 9-call min-of-2 probe with 2 warmup CPU calls + bidirectional reprobe at locked_calls==4/20:
-    //   0: warm CPU (2x), 1: timed CPU (2x -> min), 2: warm GPU (1x),
+    // Fast min-of-2 probe with 3 warmup CPU calls for M<=8 (2 for M>8) + bidirectional reprobe:
+    //   0: warm CPU (3x for M<=8, 2x for M>8), 1: timed CPU (2x -> min), 2: warm GPU (1x),
     //   3: timed GPU (2x -> min), 5: timed split (2x -> min), 6: locked.
     if (rt.state == 0u) {
         const int32_t rc = exec_cpu();
         if (!rc) return 0;
-        if (++rt.sample_idx < 2u) return rc;
+        const uint8_t warm_n = (M <= 8u) ? 3u : 2u;
+        if (++rt.sample_idx < warm_n) return rc;
         rt.sample_idx = 0u;
         rt.state = 1u;
         return rc;
@@ -1165,7 +1452,7 @@ int32_t run_pareto_route(NexusCloudHandle* h,
         if (rt.sample_idx < 2u) return rc;
         rt.t_cpu = std::min(rt.samples[0], rt.samples[1]);
         rt.sample_idx = 0u;
-        const bool tiny_cpu_pref = (M <= 8u && tensor_bytes <= 4ull * 1024ull * 1024ull);
+        const bool tiny_cpu_pref = (M <= 8u && tensor_bytes <= 8ull * 1024ull * 1024ull);
         if (tiny_cpu_pref || rt.t_cpu < 0.25) {
             rt.mode = 0u;
             rt.state = 6u;
@@ -1617,33 +1904,43 @@ NEXUS_CLOUD_API void* nexus_cloud_create(const char* endpoints_csv, uint32_t tim
             std::string spec = base_lo;
             if (spec.rfind("gpu://", 0) == 0) spec = spec.substr(6);
 
-            // Strict backend validation: reject explicit unbuilt GPU backends cleanly instead of hijacking opencl:0!
-            if (spec.rfind("cuda", 0) == 0 || spec.rfind("vulkan", 0) == 0 ||
-                spec.rfind("metal", 0) == 0 || spec.rfind("rocm", 0) == 0) {
-                std::fprintf(stderr, "[ERROR] Requested GPU backend is not built in this binary: %s\n", ep.c_str());
-                delete h;
-                return nullptr;
-            }
+            // Strict backend validation: reject unknown backends cleanly and load cuda/vulkan only via plugin ABI v1.
             GpuReq gr{};
-            gr.backend = "opencl";
+            auto parse_dev_idx = [&](const std::string& idx_s, const char* bname, uint32_t& out_idx) -> bool {
+                if (idx_s.empty() || idx_s == "auto") {
+                    out_idx = 0u;
+                    return true;
+                }
+                char* endp = nullptr;
+                const unsigned long idx = std::strtoul(idx_s.c_str(), &endp, 10);
+                if (endp == idx_s.c_str() || *endp != '\0') {
+                    std::fprintf(stderr, "[ERROR] Invalid %s device index in endpoint: %s\n", bname, ep.c_str());
+                    return false;
+                }
+                out_idx = static_cast<uint32_t>(idx);
+                return true;
+            };
             if (spec.empty() || spec == "auto" || spec == "opencl") {
+                gr.backend = "opencl";
                 gr.dev_idx = 0u;
             } else if (spec.rfind("opencl:", 0) == 0) {
-                const std::string idx_s = spec.substr(7);
-                if (idx_s.empty() || idx_s == "auto") {
-                    gr.dev_idx = 0u;
-                } else {
-                    char* endp = nullptr;
-                    const unsigned long idx = std::strtoul(idx_s.c_str(), &endp, 10);
-                    if (endp == idx_s.c_str() || *endp != '\0') {
-                        std::fprintf(stderr, "[ERROR] Invalid OpenCL device index in endpoint: %s\n", ep.c_str());
-                        delete h;
-                        return nullptr;
-                    }
-                    gr.dev_idx = static_cast<uint32_t>(idx);
-                }
+                gr.backend = "opencl";
+                if (!parse_dev_idx(spec.substr(7), "OpenCL", gr.dev_idx)) { delete h; return nullptr; }
+            } else if (spec == "cuda") {
+                gr.backend = "cuda";
+                gr.dev_idx = 0u;
+            } else if (spec.rfind("cuda:", 0) == 0) {
+                gr.backend = "cuda";
+                if (!parse_dev_idx(spec.substr(5), "CUDA", gr.dev_idx)) { delete h; return nullptr; }
+            } else if (spec == "vulkan") {
+                gr.backend = "vulkan";
+                gr.dev_idx = 0u;
+            } else if (spec.rfind("vulkan:", 0) == 0) {
+                gr.backend = "vulkan";
+                if (!parse_dev_idx(spec.substr(7), "Vulkan", gr.dev_idx)) { delete h; return nullptr; }
             } else if (spec.rfind("auto:", 0) == 0) {
-                gr.dev_idx = static_cast<uint32_t>(std::atoi(spec.c_str() + 5));
+                gr.backend = "opencl";
+                if (!parse_dev_idx(spec.substr(5), "auto", gr.dev_idx)) { delete h; return nullptr; }
             } else {
                 std::fprintf(stderr, "[ERROR] Unsupported GPU endpoint backend: %s\n", ep.c_str());
                 delete h;
@@ -1722,8 +2019,19 @@ NEXUS_CLOUD_API void* nexus_cloud_create(const char* endpoints_csv, uint32_t tim
     }
 
     for (const auto& gr : gpu_reqs) {
-        auto g = std::make_unique<nexus::cloud::NexusOpenClGpu>();
         std::string gerr;
+        GpuBackendPtr g = try_create_gpu_backend(gr.backend, gerr);
+        if (!g) {
+            if (!h->last_error.empty()) h->last_error += " | ";
+            h->last_error += gerr;
+            std::fprintf(stderr, "[ERROR] GPU backend create failed (%s:%u): %s\n",
+                         gr.backend.c_str(), gr.dev_idx, gerr.c_str());
+            if (gr.backend != "opencl") {
+                delete h;
+                return nullptr;
+            }
+            continue;
+        }
         if (g->init(gr.dev_idx, gr.vram_budget, &gerr)) {
             GpuTier tier{};
             tier.dev_idx = gr.dev_idx;
@@ -1735,7 +2043,12 @@ NEXUS_CLOUD_API void* nexus_cloud_create(const char* endpoints_csv, uint32_t tim
         } else {
             if (!h->last_error.empty()) h->last_error += " | ";
             h->last_error += gerr;
-            std::fprintf(stderr, "[ERROR] OpenCL GPU init failed (dev=%u): %s\n", gr.dev_idx, gerr.c_str());
+            std::fprintf(stderr, "[ERROR] GPU init failed (%s:%u): %s\n",
+                         gr.backend.c_str(), gr.dev_idx, gerr.c_str());
+            if (gr.backend != "opencl") {
+                delete h;
+                return nullptr;
+            }
         }
     }
 
@@ -1752,8 +2065,8 @@ NEXUS_CLOUD_API void* nexus_cloud_create(const char* endpoints_csv, uint32_t tim
             max_cpu = (hw > est_shm_threads) ? (hw - est_shm_threads) : 1u;
         }
         if (cpu_threads == 0u || cpu_threads > max_cpu) cpu_threads = max_cpu;
+        h->cpu_pool.attach(cpu_threads);
         h->cpu_pool.set_spin_limit(OmniCpuPool::kIdleSpinIters);
-        h->cpu_pool.start(cpu_threads);
         h->split_nt = (h->primary_gpu() && hw > 1u)
             ? std::max<uint32_t>(1u, std::min<uint32_t>(h->cpu_pool.num_threads(), hw - 1u))
             : h->cpu_pool.num_threads();

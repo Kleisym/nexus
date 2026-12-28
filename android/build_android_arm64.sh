@@ -42,6 +42,7 @@ fi
 
 mkdir -p "${OUT_DIR}"
 
+# Baseline ARM64 flags intentionally exclude +i8mm for ARMv8.2 compatibility.
 COMMON_FLAGS=(
     -std=c++20
     -O3
@@ -51,15 +52,33 @@ COMMON_FLAGS=(
     -I"${NATIVE_DIR}"
 )
 
+EXTRA_DEFS=()
+EXTRA_OBJS=()
+I8MM_OBJ="${OUT_DIR}/nexus_quant_i8mm.o"
 echo "=== Using NDK: ${NDK_PATH} (API ${API_LEVEL}) ==="
+echo "=== Probing isolated ARM64 I8MM kernel TU ==="
+if "${CLANGXX}" -std=c++20 -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 \
+    -march=armv8.2-a+dotprod+fp16+i8mm -DNEXUS_ENABLE_I8MM_KERNELS=1 \
+    -I"${NATIVE_DIR}" -fPIC -c "${NATIVE_DIR}/nexus_quant_i8mm.cpp" \
+    -o "${I8MM_OBJ}" 2>/dev/null; then
+    EXTRA_DEFS+=(-DNEXUS_ENABLE_I8MM_KERNELS=1)
+    EXTRA_OBJS+=("${I8MM_OBJ}")
+    echo "  ARM64 I8MM: enabled"
+else
+    rm -f "${I8MM_OBJ}"
+    echo "  ARM64 I8MM: skipped (NDK clang unsupported)"
+fi
+
 echo "=== Building libnexus_core.so (ARM64 NEON+DotProd+FP16) ==="
-"${CLANGXX}" "${COMMON_FLAGS[@]}" -fPIC -shared -DNEXUS_BUILD_DLL \
+"${CLANGXX}" "${COMMON_FLAGS[@]}" "${EXTRA_DEFS[@]}" -fPIC -shared -DNEXUS_BUILD_DLL \
     "${NATIVE_DIR}/nexus_xplane.cpp" \
     "${NATIVE_DIR}/nexus_quant_kernels.cpp" \
     "${NATIVE_DIR}/nexus_kv_kernels.cpp" \
     "${NATIVE_DIR}/nexus_nexter.cpp" \
     "${NATIVE_DIR}/nexus_guard.cpp" \
     "${NATIVE_DIR}/nexus_ggml_bridge.cpp" \
+    "${NATIVE_DIR}/nexus_sam.cpp" \
+    "${EXTRA_OBJS[@]}" \
     -pthread -llog \
     -o "${OUT_DIR}/libnexus_core.so"
 

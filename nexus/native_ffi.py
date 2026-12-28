@@ -231,6 +231,76 @@ NexusGuardResult = NexusGuardResultC
 NexusDiskPageDesc = NexusDiskPageDescC
 
 
+# ---------------------------------------------------------------------------
+# v37.0 SOLARIS C-ABI Structs
+# ---------------------------------------------------------------------------
+NEXUS_COMPACT_FLAG_VERIFY_CRC = 1
+NEXUS_COMPACT_FLAG_FSYNC = 2
+NEXUS_COMPACT_FLAG_COMMIT = 4
+
+
+class NexusSamProposalC(ctypes.Structure):
+    _fields_ = [
+        ("out_len", ctypes.c_uint32),
+        ("matched_len", ctypes.c_uint32),
+        ("period", ctypes.c_uint32),
+        ("rollovers", ctypes.c_uint32),
+    ]
+
+
+class NexusVaultLiveEntryC(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("page_id", ctypes.c_uint64),
+        ("old_offset", ctypes.c_uint64),
+        ("layer_idx", ctypes.c_uint32),
+        ("logical_bytes", ctypes.c_uint32),
+        ("physical_bytes", ctypes.c_uint32),
+        ("payload_crc32", ctypes.c_uint32),
+        ("num_kv_heads", ctypes.c_uint32),
+        ("head_dim", ctypes.c_uint32),
+        ("num_tokens", ctypes.c_uint16),
+        ("pin_count", ctypes.c_uint16),
+        ("mode_id", ctypes.c_uint8),
+        ("codec_id", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint16),
+    ]
+
+
+class NexusVaultCompactStatsC(ctypes.Structure):
+    _fields_ = [
+        ("old_slab_bytes", ctypes.c_uint64),
+        ("new_slab_bytes", ctypes.c_uint64),
+        ("new_wal_bytes", ctypes.c_uint64),
+        ("reclaimed_bytes", ctypes.c_uint64),
+        ("dedup_frames", ctypes.c_uint64),
+        ("wal_crc32", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("fail_page_id", ctypes.c_uint64),
+    ]
+
+
+class NexusDiskPageDesc64C(ctypes.Structure):
+    """Exact ABI mirror of C `NexusDiskPageDesc64` (32 bytes, zero padding)."""
+
+    _fields_ = [
+        ("file_offset", ctypes.c_uint64),
+        ("start_tok", ctypes.c_uint64),
+        ("physical_bytes", ctypes.c_uint32),
+        ("num_tokens", ctypes.c_uint32),
+        ("payload_crc32", ctypes.c_uint32),
+        ("mode_id", ctypes.c_uint8),
+        ("codec_id", ctypes.c_uint8),
+        ("flags", ctypes.c_uint16),
+    ]
+
+
+NexusSamProposal = NexusSamProposalC
+NexusVaultLiveEntry = NexusVaultLiveEntryC
+NexusVaultCompactStats = NexusVaultCompactStatsC
+NexusDiskPageDesc64 = NexusDiskPageDesc64C
+
+
 @dataclass(slots=True)
 class MatrixStats:
     rows: int
@@ -1338,6 +1408,146 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    # v37.0 SOLARIS bindings
+    _bind_opt(lib, "nexus_pool_num_threads_v1", [], ctypes.c_uint32)
+    _bind_opt(lib, "nexus_isa_has_avx_vnni", [], ctypes.c_int32)
+    _bind_opt(lib, "nexus_isa_has_avx512_vnni", [], ctypes.c_int32)
+    _bind_opt(lib, "nexus_isa_has_i8mm", [], ctypes.c_int32)
+    _bind_opt(
+        lib,
+        "nexus_q4_head_index_build",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_void_p,
+    )
+    _bind_opt(lib, "nexus_q4_head_index_free", [ctypes.c_void_p], None)
+    _bind_opt(
+        lib,
+        "nexus_head_q4_0_certified_topk",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusHeadStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ggml_try_head_topk_q4_0",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusHeadStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(lib, "nexus_sam_create", [ctypes.c_uint32], ctypes.c_void_p)
+    _bind_opt(lib, "nexus_sam_free", [ctypes.c_void_p], None)
+    _bind_opt(lib, "nexus_sam_reset", [ctypes.c_void_p, ctypes.c_int32], None)
+    _bind_opt(
+        lib,
+        "nexus_sam_extend_one",
+        [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_sam_extend_batch",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_sam_propose_with_period",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusSamProposalC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(lib, "nexus_sam_len", [ctypes.c_void_p], ctypes.c_uint32)
+    _bind_opt(lib, "nexus_sam_rollovers", [ctypes.c_void_p], ctypes.c_uint32)
+    _bind_opt(
+        lib,
+        "nexus_sam_get_tail",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32],
+        ctypes.c_uint32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_vault_compact_slab",
+        [
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusVaultCompactStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_disk_kv_attend64_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_zexp_compact_attend_page_bf16_f32_u64",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint64,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
         ],
@@ -5816,6 +6026,381 @@ def spec_recommend_draft_len(
         if net_speedup < max(1.0, float(min_net_speedup)):
             return 0
     return int(max_draft_len)
+
+
+# ---------------------------------------------------------------------------
+# v37.0 SOLARIS Python Wrappers
+# ---------------------------------------------------------------------------
+def pool_num_threads_v1() -> int:
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_pool_num_threads_v1"):
+        return int(lib.nexus_pool_num_threads_v1())
+    return get_num_threads()
+
+
+def isa_has_avx_vnni() -> bool:
+    lib = load_core_lib()
+    return bool(lib is not None and hasattr(lib, "nexus_isa_has_avx_vnni") and lib.nexus_isa_has_avx_vnni())
+
+
+def isa_has_avx512_vnni() -> bool:
+    lib = load_core_lib()
+    return bool(lib is not None and hasattr(lib, "nexus_isa_has_avx512_vnni") and lib.nexus_isa_has_avx512_vnni())
+
+
+def isa_has_i8mm() -> bool:
+    lib = load_core_lib()
+    return bool(lib is not None and hasattr(lib, "nexus_isa_has_i8mm") and lib.nexus_isa_has_i8mm())
+
+
+def q4_head_index_build(
+    w_q4_0: bytes | bytearray | memoryview | np.ndarray,
+    vocab_size: int,
+    cols: int,
+    low_rank_r: int = 0,
+) -> Optional[int]:
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_q4_head_index_build"):
+        return None
+    buf = _as_readonly_u8(w_q4_0)
+    h = lib.nexus_q4_head_index_build(buf.ctypes.data, int(vocab_size), int(cols), int(low_rank_r))
+    return int(h) if h else None
+
+
+def q4_head_index_free(handle: Optional[int]) -> None:
+    if not handle:
+        return
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_q4_head_index_free"):
+        lib.nexus_q4_head_index_free(int(handle))
+
+
+def head_q4_0_certified_topk(
+    w_q4_0: bytes | bytearray | memoryview | np.ndarray,
+    vocab_size: int,
+    cols: int,
+    x_f32: np.ndarray,
+    topk: int,
+    index_handle: Optional[int] = None,
+    *,
+    via_ggml_bridge: bool = False,
+) -> tuple[int, Optional[np.ndarray], Optional[np.ndarray], Optional[dict[str, float | int]]]:
+    lib = load_core_lib()
+    fn_name = "nexus_ggml_try_head_topk_q4_0" if via_ggml_bridge else "nexus_head_q4_0_certified_topk"
+    if lib is None or not hasattr(lib, fn_name):
+        return (0, None, None, None)
+    fn = getattr(lib, fn_name)
+    w_buf = _as_readonly_u8(w_q4_0)
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    M = 1 if x.ndim == 1 else int(x.shape[0])
+    k = int(topk)
+    out_ids = np.empty((M, k), dtype=np.int32)
+    out_scores = np.empty((M, k), dtype=np.float32)
+    stats = NexusHeadStatsC()
+    rc = int(
+        fn(
+            w_buf.ctypes.data,
+            int(vocab_size),
+            int(cols),
+            int(index_handle) if index_handle else 0,
+            x.ctypes.data,
+            M,
+            k,
+            out_ids.ctypes.data,
+            out_scores.ctypes.data,
+            ctypes.byref(stats),
+        )
+    )
+    ok_rc = 1 if via_ggml_bridge else 0
+    if rc != ok_rc:
+        return (rc, None, None, None)
+    info = {
+        "survivors": int(stats.survivors),
+        "vocab_size": int(stats.vocab_size),
+        "pruned_pct": float(stats.pruned_pct),
+    }
+    return (rc, out_ids, out_scores, info)
+
+
+def ggml_try_head_topk_q4_0(
+    w_q4_0: bytes | bytearray | memoryview | np.ndarray,
+    vocab_size: int,
+    cols: int,
+    x_f32: np.ndarray,
+    topk: int,
+    index_handle: Optional[int] = None,
+) -> tuple[int, Optional[np.ndarray], Optional[np.ndarray], Optional[dict[str, float | int]]]:
+    return head_q4_0_certified_topk(
+        w_q4_0, vocab_size, cols, x_f32, topk, index_handle=index_handle, via_ggml_bridge=True
+    )
+
+
+def sam_create(max_tokens: int = 131072) -> Optional[int]:
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_sam_create"):
+        return None
+    h = lib.nexus_sam_create(int(max_tokens))
+    return int(h) if h else None
+
+
+def sam_free(handle: Optional[int]) -> None:
+    if not handle:
+        return
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_sam_free"):
+        lib.nexus_sam_free(int(handle))
+
+
+def sam_reset(handle: int, reset_rollovers: bool = False) -> None:
+    lib = load_core_lib()
+    if handle and lib is not None and hasattr(lib, "nexus_sam_reset"):
+        lib.nexus_sam_reset(int(handle), 1 if reset_rollovers else 0)
+
+
+def sam_extend_one(handle: int, tok: int, max_ep_steps: int = 16) -> int:
+    lib = load_core_lib()
+    if not handle or lib is None or not hasattr(lib, "nexus_sam_extend_one"):
+        return -1
+    return int(lib.nexus_sam_extend_one(int(handle), int(tok), int(max_ep_steps)))
+
+
+def sam_extend_batch(handle: int, toks: Sequence[int] | np.ndarray) -> int:
+    lib = load_core_lib()
+    if not handle or lib is None or not hasattr(lib, "nexus_sam_extend_batch"):
+        return -1
+    arr = np.ascontiguousarray(toks, dtype=np.int64).ravel()
+    if arr.size == 0:
+        return 0
+    return int(lib.nexus_sam_extend_batch(int(handle), arr.ctypes.data, int(arr.size)))
+
+
+def sam_propose_with_period(
+    handle: int,
+    suffix: Optional[Sequence[int] | np.ndarray],
+    max_len: int = 8,
+    min_match: int = 1,
+    is_live_tail: bool = False,
+) -> tuple[list[int], int, int, int]:
+    lib = load_core_lib()
+    if not handle or lib is None or not hasattr(lib, "nexus_sam_propose_with_period"):
+        return ([], 0, 0, 0)
+    ml = max(0, int(max_len))
+    if ml == 0:
+        return ([], 0, 0, sam_rollovers(handle))
+    out_arr = np.empty(ml, dtype=np.int64)
+    meta = NexusSamProposalC()
+    if suffix is None:
+        s_ptr = 0
+        s_len = 0
+        s_arr = None
+    else:
+        s_arr = np.ascontiguousarray(suffix, dtype=np.int64).ravel()
+        s_ptr = s_arr.ctypes.data if s_arr.size > 0 else 0
+        s_len = int(s_arr.size)
+    rc = int(
+        lib.nexus_sam_propose_with_period(
+            int(handle),
+            s_ptr,
+            s_len,
+            ml,
+            max(1, int(min_match)),
+            1 if is_live_tail else 0,
+            out_arr.ctypes.data,
+            ctypes.byref(meta),
+        )
+    )
+    del s_arr
+    if rc < 0:
+        return ([], 0, 0, int(meta.rollovers))
+    n = min(ml, int(meta.out_len))
+    return (out_arr[:n].tolist(), int(meta.matched_len), int(meta.period), int(meta.rollovers))
+
+
+def sam_len(handle: int) -> int:
+    lib = load_core_lib()
+    if not handle or lib is None or not hasattr(lib, "nexus_sam_len"):
+        return 0
+    return int(lib.nexus_sam_len(int(handle)))
+
+
+def sam_rollovers(handle: int) -> int:
+    lib = load_core_lib()
+    if not handle or lib is None or not hasattr(lib, "nexus_sam_rollovers"):
+        return 0
+    return int(lib.nexus_sam_rollovers(int(handle)))
+
+
+def sam_get_tail(handle: int, max_count: int = 3) -> list[int]:
+    lib = load_core_lib()
+    mc = max(0, int(max_count))
+    if not handle or mc == 0 or lib is None or not hasattr(lib, "nexus_sam_get_tail"):
+        return []
+    out_arr = np.empty(mc, dtype=np.int64)
+    n = int(lib.nexus_sam_get_tail(int(handle), out_arr.ctypes.data, mc))
+    return out_arr[: max(0, min(mc, n))].tolist()
+
+
+def vault_compact_slab(
+    vault_dir: str | os.PathLike[str],
+    entries_buf: bytes | bytearray | memoryview | np.ndarray,
+    num_entries: int,
+    flags: int = NEXUS_COMPACT_FLAG_VERIFY_CRC | NEXUS_COMPACT_FLAG_COMMIT,
+) -> tuple[int, Optional[np.ndarray], Optional[dict[str, int]]]:
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_vault_compact_slab"):
+        return (-4, None, None)
+    e_buf = _as_readonly_u8(entries_buf)
+    n = int(num_entries)
+    if e_buf.size < n * ctypes.sizeof(NexusVaultLiveEntryC):
+        raise ValueError("entries buffer too small for NexusVaultLiveEntryC array")
+    new_offsets = np.empty(n, dtype=np.uint64)
+    stats = NexusVaultCompactStatsC()
+    rc = int(
+        lib.nexus_vault_compact_slab(
+            os.fspath(vault_dir).encode("utf-8"),
+            e_buf.ctypes.data if n > 0 else 0,
+            n,
+            int(flags),
+            new_offsets.ctypes.data if n > 0 else 0,
+            ctypes.byref(stats),
+        )
+    )
+    info = {
+        "old_slab_bytes": int(stats.old_slab_bytes),
+        "new_slab_bytes": int(stats.new_slab_bytes),
+        "new_wal_bytes": int(stats.new_wal_bytes),
+        "reclaimed_bytes": int(stats.reclaimed_bytes),
+        "dedup_frames": int(stats.dedup_frames),
+        "wal_crc32": int(stats.wal_crc32),
+        "fail_page_id": int(stats.fail_page_id),
+    }
+    return (rc, new_offsets if rc == 0 else None, info)
+
+
+def disk_kv_attend64_f32(
+    handle: Optional[int],
+    page_descs_bytes_or_array: bytes | bytearray | memoryview | np.ndarray | Sequence[NexusDiskPageDesc64C],
+    q_f32: np.ndarray,
+    q_positions_or_none: Optional[np.ndarray | Sequence[int]],
+    num_q_heads: int,
+    num_kv_heads: int,
+    num_q_tokens: int,
+    head_dim: int,
+    inv_sqrt_d: float,
+    causal: bool = False,
+) -> tuple[int, Optional[np.ndarray], int, int, int]:
+    """Run native O(1)-RAM 64-bit start_tok disk-KV streaming FlashAttention-2."""
+    lib = load_core_lib()
+    if not handle or lib is None or not hasattr(lib, "nexus_disk_kv_attend64_f32"):
+        return (-4, None, 0, 0, 0)
+    desc_size = ctypes.sizeof(NexusDiskPageDesc64C)
+    if isinstance(page_descs_bytes_or_array, (bytes, bytearray, memoryview)):
+        p_buf = np.frombuffer(page_descs_bytes_or_array, dtype=np.uint8)
+        if p_buf.size % desc_size != 0:
+            raise ValueError(f"page_descs64 byte length {p_buf.size} not divisible by {desc_size}")
+        num_pages = int(p_buf.size // desc_size)
+        p_ptr = p_buf.ctypes.data if num_pages > 0 else 0
+    elif isinstance(page_descs_bytes_or_array, np.ndarray):
+        p_buf = np.ascontiguousarray(page_descs_bytes_or_array).view(np.uint8).ravel()
+        if p_buf.size % desc_size != 0:
+            raise ValueError(f"page_descs64 byte length {p_buf.size} not divisible by {desc_size}")
+        num_pages = int(p_buf.size // desc_size)
+        p_ptr = p_buf.ctypes.data if num_pages > 0 else 0
+    elif isinstance(page_descs_bytes_or_array, ctypes.Array):
+        num_pages = int(len(page_descs_bytes_or_array))
+        p_buf = None
+        p_ptr = ctypes.addressof(page_descs_bytes_or_array) if num_pages > 0 else 0
+    else:
+        seq = list(page_descs_bytes_or_array)
+        num_pages = len(seq)
+        if num_pages > 0:
+            arr_c = (NexusDiskPageDesc64C * num_pages)(*seq)
+            p_buf = arr_c
+            p_ptr = ctypes.addressof(arr_c)
+        else:
+            p_buf = None
+            p_ptr = 0
+    hq, hkv, qt, hd = int(num_q_heads), int(num_kv_heads), int(num_q_tokens), int(head_dim)
+    if num_pages == 0:
+        return (0, np.zeros((hq, qt, hd), dtype=np.float32), 0, 0, 0)
+    q = np.ascontiguousarray(q_f32, dtype=np.float32)
+    q_pos = (
+        np.ascontiguousarray(q_positions_or_none, dtype=np.int64).ravel()
+        if q_positions_or_none is not None
+        else None
+    )
+    out = np.empty((hq, qt, hd), dtype=np.float32)
+    bytes_read = ctypes.c_uint64(0)
+    crc_checks = ctypes.c_uint64(0)
+    fail_page = ctypes.c_uint64(0)
+    rc = int(
+        lib.nexus_disk_kv_attend64_f32(
+            int(handle),
+            p_ptr,
+            num_pages,
+            q.ctypes.data,
+            q_pos.ctypes.data if q_pos is not None and q_pos.size > 0 else 0,
+            hq,
+            hkv,
+            qt,
+            hd,
+            ctypes.c_float(float(inv_sqrt_d)),
+            1 if causal else 0,
+            out.ctypes.data,
+            ctypes.byref(bytes_read),
+            ctypes.byref(crc_checks),
+            ctypes.byref(fail_page),
+        )
+    )
+    del p_buf
+    if rc != 0:
+        return (rc, None, int(bytes_read.value), int(crc_checks.value), int(fail_page.value))
+    return (0, out, int(bytes_read.value), int(crc_checks.value), 0)
+
+
+def zexp_compact_attend_page_bf16_f32_u64(
+    payload: bytes | bytearray | memoryview | np.ndarray,
+    q_scaled_f32: np.ndarray,
+    q_positions_or_none: Optional[np.ndarray | Sequence[int]],
+    num_q_heads: int,
+    num_kv_heads: int,
+    num_q_tokens: int,
+    page_tokens: int,
+    start_tok: int,
+    head_dim: int,
+    causal: bool,
+    io_m: np.ndarray,
+    io_l: np.ndarray,
+    io_o: np.ndarray,
+) -> int:
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_zexp_compact_attend_page_bf16_f32_u64"):
+        return -4
+    p_buf = _as_readonly_u8(payload)
+    q = np.ascontiguousarray(q_scaled_f32, dtype=np.float32)
+    q_pos = (
+        np.ascontiguousarray(q_positions_or_none, dtype=np.int64).ravel()
+        if q_positions_or_none is not None
+        else None
+    )
+    return int(
+        lib.nexus_zexp_compact_attend_page_bf16_f32_u64(
+            p_buf.ctypes.data,
+            int(p_buf.size),
+            q.ctypes.data,
+            q_pos.ctypes.data if q_pos is not None and q_pos.size > 0 else 0,
+            int(num_q_heads),
+            int(num_kv_heads),
+            int(num_q_tokens),
+            int(page_tokens),
+            int(start_tok),
+            int(head_dim),
+            1 if causal else 0,
+            io_m.ctypes.data,
+            io_l.ctypes.data,
+            io_o.ctypes.data,
+        )
+    )
 
 
 # ---------------------------------------------------------------------------

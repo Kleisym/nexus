@@ -974,6 +974,183 @@ NEXUS_API int32_t nexus_spec_recommend_draft_len(
     float ema_emitted_tokens
 );
 
+/* ============================================================================
+ * v37.0 SOLARIS C-ABI Extensions
+ * ============================================================================ */
+
+/* Shared process-wide spinpool ABI for dynamic lookup by nexus_cloud.dll */
+typedef void (*NexusPoolTaskFn)(void* ctx, uint32_t begin, uint32_t end, uint32_t tid);
+NEXUS_API uint32_t nexus_pool_num_threads_v1(void);
+NEXUS_API void     nexus_pool_parallel_for_v1(
+    uint32_t total,
+    uint32_t min_chunk,
+    NexusPoolTaskFn fn,
+    void* ctx
+);
+
+/* Runtime SIMD ISA capability probes */
+NEXUS_API int32_t nexus_isa_has_avx_vnni(void);
+NEXUS_API int32_t nexus_isa_has_avx512_vnni(void);
+NEXUS_API int32_t nexus_isa_has_i8mm(void);
+
+/* Certified Q4_0 NEXUS-HEAD Top-K bridge (zero [M, V] allocation on Fast-Path A). */
+typedef struct NexusQ4HeadIndex NexusQ4HeadIndex;
+
+NEXUS_API NexusQ4HeadIndex* nexus_q4_head_index_build(
+    const void* w_q4_0,
+    uint32_t vocab_size,
+    uint32_t cols,
+    uint32_t low_rank_r
+);
+NEXUS_API void nexus_q4_head_index_free(NexusQ4HeadIndex* idx);
+
+NEXUS_API int32_t nexus_head_q4_0_certified_topk(
+    const void* w_q4_0,
+    uint32_t vocab_size,
+    uint32_t cols,
+    const NexusQ4HeadIndex* idx_or_null,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+);
+
+NEXUS_API int32_t nexus_ggml_try_head_topk_q4_0(
+    const void* w_q4_0,
+    uint32_t vocab_size,
+    uint32_t cols,
+    const NexusQ4HeadIndex* idx_or_null,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+);
+
+/* C++20 Flat SoA Suffix Automaton (SAM) Drafter (KL == 0 proposal source). */
+typedef struct NexusSamProposal {
+    uint32_t out_len;
+    uint32_t matched_len;
+    uint32_t period;
+    uint32_t rollovers;
+} NexusSamProposal;
+
+typedef struct NexusSamHandle NexusSamHandle;
+
+NEXUS_API NexusSamHandle* nexus_sam_create(uint32_t max_tokens);
+NEXUS_API void            nexus_sam_free(NexusSamHandle* h);
+NEXUS_API void            nexus_sam_reset(NexusSamHandle* h, int32_t reset_rollovers);
+NEXUS_API int32_t         nexus_sam_extend_one(NexusSamHandle* h, int64_t tok, int32_t max_ep_steps);
+NEXUS_API int32_t         nexus_sam_extend_batch(NexusSamHandle* h, const int64_t* toks, uint32_t count);
+NEXUS_API int32_t         nexus_sam_propose_with_period(
+    const NexusSamHandle* h,
+    const int64_t* suffix_or_null,
+    uint32_t suffix_len,
+    uint32_t max_len,
+    uint32_t min_match,
+    int32_t  is_live_tail,
+    int64_t* out_tokens,
+    NexusSamProposal* out_meta
+);
+NEXUS_API uint32_t        nexus_sam_len(const NexusSamHandle* h);
+NEXUS_API uint32_t        nexus_sam_rollovers(const NexusSamHandle* h);
+NEXUS_API uint32_t        nexus_sam_get_tail(const NexusSamHandle* h, int64_t* out_tokens, uint32_t max_count);
+
+/* Native C++20 crash-safe disk_context slab compactor (KV29 / NXKI2900 / NXCM2900). */
+#pragma pack(push, 1)
+typedef struct NexusVaultLiveEntry {
+    uint64_t page_id;        /* off 0:  != 0 */
+    uint64_t old_offset;     /* off 8:  KV29 frame offset in context.nxkv */
+    uint32_t layer_idx;      /* off 16: low 24 bits in WAL envelope */
+    uint32_t logical_bytes;  /* off 20 */
+    uint32_t physical_bytes; /* off 24 */
+    uint32_t payload_crc32;  /* off 28 */
+    uint32_t num_kv_heads;   /* off 32 */
+    uint32_t head_dim;       /* off 36 */
+    uint16_t num_tokens;     /* off 40 */
+    uint16_t pin_count;      /* off 42: clamped to [0, 65535] */
+    uint8_t  mode_id;        /* off 44 */
+    uint8_t  codec_id;       /* off 45 */
+    uint16_t reserved;       /* off 46: 0 */
+} NexusVaultLiveEntry;       /* 48 B exact */
+#pragma pack(pop)
+
+typedef struct NexusVaultCompactStats {
+    uint64_t old_slab_bytes;
+    uint64_t new_slab_bytes;
+    uint64_t new_wal_bytes;
+    uint64_t reclaimed_bytes;
+    uint64_t dedup_frames;
+    uint32_t wal_crc32;
+    uint32_t reserved;
+    uint64_t fail_page_id;
+} NexusVaultCompactStats;
+
+#define NEXUS_COMPACT_FLAG_VERIFY_CRC 1u
+#define NEXUS_COMPACT_FLAG_FSYNC      2u
+#define NEXUS_COMPACT_FLAG_COMMIT     4u
+
+/* Returns: 0=ok, -1=arg/IO error, -2=KV29 CRC/identity fail,
+ * -3=partial replace AFTER slab replaced (compact.commit preserved), -4=disk/tmp fail (vault untouched). */
+NEXUS_API int32_t nexus_vault_compact_slab(
+    const char* vault_dir_utf8,
+    const NexusVaultLiveEntry* entries,
+    uint32_t num_entries,
+    uint32_t flags,
+    uint64_t* out_new_offsets,
+    NexusVaultCompactStats* out_stats
+);
+
+/* 64-bit start_tok Disk-KV descriptor (32 B exact, zero padding). */
+typedef struct NexusDiskPageDesc64 {
+    uint64_t file_offset;    /* off 0  */
+    uint64_t start_tok;      /* off 8  */
+    uint32_t physical_bytes; /* off 16 */
+    uint32_t num_tokens;     /* off 20 */
+    uint32_t payload_crc32;  /* off 24 */
+    uint8_t  mode_id;        /* off 28 */
+    uint8_t  codec_id;       /* off 29 */
+    uint16_t flags;          /* off 30 */
+} NexusDiskPageDesc64;       /* 32 B exact */
+
+NEXUS_API int32_t nexus_disk_kv_attend64_f32(
+    const NexusDiskSlabHandle* slab,
+    const NexusDiskPageDesc64* pages,
+    uint32_t num_pages,
+    const float* q_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t head_dim,
+    float inv_sqrt_d,
+    int32_t causal,
+    float* out_f32,
+    uint64_t* out_bytes_read_or_null,
+    uint64_t* out_crc_checks_or_null,
+    uint64_t* out_crc_fail_page_or_null
+);
+
+NEXUS_API int32_t nexus_zexp_compact_attend_page_bf16_f32_u64(
+    const uint8_t* payload,
+    uint64_t payload_bytes,
+    const float* q_scaled_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t page_tokens,
+    uint64_t start_tok,
+    uint32_t head_dim,
+    int32_t causal,
+    double* io_m,
+    double* io_l,
+    float* io_o
+);
+
 #ifdef __cplusplus
 }
 #endif

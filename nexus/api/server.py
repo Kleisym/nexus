@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import importlib.util
 import inspect
 import json
 import os
@@ -111,6 +112,8 @@ class ModelSpec:
     tier_hint: str = "auto"
     disk_context: Any = None
     ram_pages: int = 0
+    weight_group: str | None = None
+    shared_key: str | None = None
 
     def __post_init__(self) -> None:
         self.id = str(self.id).strip()
@@ -120,6 +123,10 @@ class ModelSpec:
         self.max_concurrency = max(1, int(self.max_concurrency))
         self.est_ram_bytes = max(0, int(self.est_ram_bytes))
         self.est_vram_bytes = max(0, int(self.est_vram_bytes))
+        if self.weight_group is not None:
+            self.weight_group = str(self.weight_group).strip() or None
+        if self.shared_key is not None:
+            self.shared_key = str(self.shared_key).strip() or None
 
 
 @dataclass
@@ -138,6 +145,7 @@ class ModelSlot:
             "messages_requests": 0,
             "image_requests": 0,
             "audio_requests": 0,
+            "onnx_requests": 0,
             "tokens_generated_total": 0,
             "degeneration_events_total": 0,
         }
@@ -353,8 +361,24 @@ class NexusModelPool:
             return next(iter(self._slots.values()))
         raise ModelNotFoundError(f"No models registered for modality {mod!r}")
 
+    @staticmethod
+    def _weight_group_key(slot: ModelSlot) -> str | None:
+        return slot.spec.weight_group or slot.spec.shared_key
+
     def used_ram_bytes(self) -> int:
-        return sum(s.spec.est_ram_bytes for s in self._slots.values() if s.state in ("loaded", "loading", "evicting"))
+        total = 0
+        shared_max: dict[str, int] = {}
+        for s in self._slots.values():
+            if s.state not in ("loaded", "loading", "evicting"):
+                continue
+            gk = self._weight_group_key(s)
+            if gk is None:
+                total += s.spec.est_ram_bytes
+            else:
+                prev = shared_max.get(gk, 0)
+                if s.spec.est_ram_bytes > prev:
+                    shared_max[gk] = s.spec.est_ram_bytes
+        return total + sum(shared_max.values())
 
     def used_vram_bytes(self) -> int:
         return sum(s.spec.est_vram_bytes for s in self._slots.values() if s.state in ("loaded", "loading", "evicting"))
@@ -363,11 +387,24 @@ class NexusModelPool:
         return sum(1 for s in self._slots.values() if s.state in ("loaded", "loading", "evicting"))
 
     def _fits_budget_for(self, target: ModelSlot) -> bool:
-        other_ram = sum(
-            s.spec.est_ram_bytes
-            for s in self._slots.values()
-            if s is not target and s.state in ("loaded", "loading", "evicting")
-        )
+        target_gk = self._weight_group_key(target)
+        other_unshared_ram = 0
+        shared_max: dict[str, int] = {}
+        for s in self._slots.values():
+            if s is target or s.state not in ("loaded", "loading", "evicting"):
+                continue
+            gk = self._weight_group_key(s)
+            if gk is None:
+                other_unshared_ram += s.spec.est_ram_bytes
+            else:
+                prev = shared_max.get(gk, 0)
+                if s.spec.est_ram_bytes > prev:
+                    shared_max[gk] = s.spec.est_ram_bytes
+        if target_gk is None:
+            proj_ram = other_unshared_ram + sum(shared_max.values()) + target.spec.est_ram_bytes
+        else:
+            shared_max[target_gk] = max(shared_max.get(target_gk, 0), target.spec.est_ram_bytes)
+            proj_ram = other_unshared_ram + sum(shared_max.values())
         other_vram = sum(
             s.spec.est_vram_bytes
             for s in self._slots.values()
@@ -378,7 +415,7 @@ class NexusModelPool:
             for s in self._slots.values()
             if s is not target and s.state in ("loaded", "loading", "evicting")
         )
-        if self.max_ram_bytes > 0 and (other_ram + target.spec.est_ram_bytes) > self.max_ram_bytes:
+        if self.max_ram_bytes > 0 and proj_ram > self.max_ram_bytes:
             return False
         if self.max_vram_bytes > 0 and (other_vram + target.spec.est_vram_bytes) > self.max_vram_bytes:
             return False
@@ -739,6 +776,13 @@ class ImageGenerationRequest(BaseModel):
     response_format: str = "b64_json"
 
 
+class OnnxInferRequest(BaseModel):
+    model: str | None = None
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    output_names: list[str] | None = None
+    providers: list[str] | None = None
+
+
 # ---------------------------------------------------------------------------
 # Latency & Metrics Helpers
 # ---------------------------------------------------------------------------
@@ -1056,6 +1100,7 @@ def create_app(
         "messages_requests": 0,
         "image_requests": 0,
         "audio_requests": 0,
+        "onnx_requests": 0,
         "tokens_generated_total": 0,
         "degeneration_events_total": 0,
     }
@@ -1224,6 +1269,7 @@ def create_app(
             + counters["messages_requests"]
             + counters["image_requests"]
             + counters["audio_requests"]
+            + counters["onnx_requests"]
         )
         ttft_p50 = _percentile(list(ttft_samples_s), 50.0)
         ttft_p95 = _percentile(list(ttft_samples_s), 95.0)
@@ -1299,6 +1345,7 @@ def create_app(
                     + sl.counters["messages_requests"]
                     + sl.counters["image_requests"]
                     + sl.counters["audio_requests"]
+                    + sl.counters["onnx_requests"]
                 )
                 lines.extend([
                     f'nexus_requests_total{{model="{ml}",modality="{mod_l}"}} {sl_reqs}',
@@ -2248,6 +2295,127 @@ def create_app(
                 },
             )
         return await _invoke_aud(aud_be)
+
+    @app.post("/v1/onnx/infer")
+    async def onnx_infer(req: OnnxInferRequest) -> Any:
+        counters["onnx_requests"] += 1
+        active_pool: NexusModelPool | None = app.state.pool
+        has_ort = importlib.util.find_spec("onnxruntime") is not None
+
+        def _jsonable(val: Any) -> Any:
+            if hasattr(val, "tolist") and callable(val.tolist):
+                return val.tolist()
+            if isinstance(val, dict):
+                return {str(k): _jsonable(v) for k, v in val.items()}
+            if isinstance(val, (list, tuple)):
+                return [_jsonable(v) for v in val]
+            return val
+
+        if active_pool is None:
+            if not has_ort:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": {
+                            "type": "missing_dependency",
+                            "message": "onnxruntime is not installed.",
+                        }
+                    },
+                )
+            return JSONResponse(
+                status_code=501,
+                content={"error": {"type": "not_implemented", "message": "No NexusModelPool attached."}},
+            )
+
+        try:
+            slot = active_pool.resolve(req.model, "onnx")
+        except ModelNotFoundError as exc:
+            if not has_ort:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": {
+                            "type": "missing_dependency",
+                            "message": "onnxruntime is not installed.",
+                        }
+                    },
+                )
+            return JSONResponse(
+                status_code=404,
+                content={"error": {"type": "model_not_found", "message": str(exc)}},
+            )
+
+        slot.counters["onnx_requests"] += 1
+        try:
+            async with active_pool.acquire(req.model, "onnx") as lease:
+                handle = lease.handle
+                if handle is None:
+                    if not has_ort:
+                        return JSONResponse(
+                            status_code=503,
+                            content={
+                                "error": {
+                                    "type": "missing_dependency",
+                                    "message": "onnxruntime is not installed.",
+                                }
+                            },
+                        )
+                    return JSONResponse(
+                        status_code=501,
+                        content={"error": {"type": "invalid_backend", "message": "ONNX model handle is empty."}},
+                    )
+                if hasattr(handle, "infer"):
+                    fn = handle.infer
+                    kw = _filter_kwargs(
+                        fn,
+                        {
+                            "inputs": req.inputs,
+                            "output_names": req.output_names,
+                            "providers": req.providers,
+                        },
+                    )
+                    if "inputs" in kw or (
+                        any(p.kind == inspect.Parameter.VAR_KEYWORD for p in inspect.signature(fn).parameters.values())
+                    ):
+                        res = await fn(**kw) if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(fn, **kw)
+                    else:
+                        res = await fn(req.inputs) if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(fn, req.inputs)
+                elif hasattr(handle, "run"):
+                    fn = handle.run
+                    res = (
+                        await fn(req.output_names, req.inputs)
+                        if inspect.iscoroutinefunction(fn)
+                        else await asyncio.to_thread(fn, req.output_names, req.inputs)
+                    )
+                elif callable(handle):
+                    res = await handle(req.inputs) if inspect.iscoroutinefunction(handle) else await asyncio.to_thread(handle, req.inputs)
+                else:
+                    return JSONResponse(
+                        status_code=501,
+                        content={"error": {"type": "invalid_backend", "message": "ONNX backend is not callable."}},
+                    )
+                if inspect.isawaitable(res):
+                    res = await res
+                return {
+                    "model": lease.slot.spec.id,
+                    "outputs": _jsonable(res),
+                }
+        except (ImportError, ModuleNotFoundError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "type": "missing_dependency",
+                        "message": f"onnxruntime unavailable: {exc}",
+                    }
+                },
+            )
+        except PoolExhaustedError as exc:
+            return JSONResponse(
+                status_code=503,
+                content={"error": {"type": "pool_exhausted", "message": str(exc)}},
+                headers={"Retry-After": "1"},
+            )
 
     return app
 

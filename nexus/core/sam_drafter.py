@@ -12,6 +12,34 @@ Paired with exact target verification:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
+
+from .. import native_ffi as _ffi
+
+
+def _resolve_native_sam_fns() -> dict[str, Any] | None:
+    """Resolve optional native C++20 `nexus_sam_*` bindings from `nexus.native_ffi`."""
+    if not bool(getattr(_ffi, "native_available", False)):
+        return None
+    required = (
+        "sam_create",
+        "sam_free",
+        "sam_reset",
+        "sam_extend_one",
+        "sam_propose_with_period",
+        "sam_len",
+    )
+    optional = ("sam_extend_batch", "sam_rollovers", "sam_get_tail")
+    fns: dict[str, Any] = {}
+    for name in required:
+        fn = getattr(_ffi, name, None)
+        if not callable(fn):
+            return None
+        fns[name] = fn
+    for name in optional:
+        fn = getattr(_ffi, name, None)
+        fns[name] = fn if callable(fn) else None
+    return fns
 
 
 @dataclass(slots=True)
@@ -28,36 +56,142 @@ class SuffixAutomatonDrafter:
 
     def __init__(self, max_tokens: int = 131072) -> None:
         self.max_tokens = max(0, int(max_tokens))
-        self.rollovers: int = 0
-        self.reset()
-
-    def reset(self) -> None:
-        self.tokens: list[int] = []
+        self._native_fns: dict[str, Any] | None = _resolve_native_sam_fns()
+        self._native: Any = None
+        self._tail: list[int] = []
+        self._rollovers: int = 0
+        self._tokens: list[int] = []
         self.states: list[_SamState] = [_SamState(length=0, link=-1, endpos=-1)]
         self.last: int = 0
+        if self._native_fns is not None:
+            try:
+                handle = self._native_fns["sam_create"](self.max_tokens)
+                if handle:
+                    self._native = handle
+                else:
+                    self._native_fns = None
+            except Exception:
+                self._native = None
+                self._native_fns = None
+
+    @property
+    def using_native(self) -> bool:
+        return self._native is not None and self._native_fns is not None
+
+    @property
+    def tokens(self) -> list[int]:
+        if self.using_native:
+            fns = self._native_fns
+            assert fns is not None
+            n = int(fns["sam_len"](self._native))
+            if n <= 0:
+                return []
+            get_tail = fns["sam_get_tail"]
+            if get_tail is not None:
+                return [int(x) for x in get_tail(self._native, n)]
+            return list(self._tail)
+        return self._tokens
+
+    @tokens.setter
+    def tokens(self, value: list[int]) -> None:
+        self._tokens = list(value)
+        self._tail = list(value[-3:]) if value else []
+
+    @property
+    def rollovers(self) -> int:
+        if self.using_native:
+            fns = self._native_fns
+            assert fns is not None
+            rfn = fns["sam_rollovers"]
+            if rfn is not None:
+                return int(rfn(self._native))
+        return self._rollovers
+
+    @rollovers.setter
+    def rollovers(self, value: int) -> None:
+        self._rollovers = int(value)
+
+    @property
+    def tail3(self) -> list[int]:
+        """O(1) tiny 3-token tail buffer avoiding full token-list copies."""
+        return self._tail
+
+    def get_tail(self, k: int = 3) -> list[int]:
+        kk = max(0, int(k))
+        if kk == 0:
+            return []
+        if kk <= 3:
+            return self._tail[-kk:]
+        if self.using_native:
+            fns = self._native_fns
+            assert fns is not None
+            get_tail = fns["sam_get_tail"]
+            if get_tail is not None:
+                return [int(x) for x in get_tail(self._native, kk)]
+        return self._tokens[-kk:]
+
+    def __len__(self) -> int:
+        if self.using_native:
+            fns = self._native_fns
+            assert fns is not None
+            return int(fns["sam_len"](self._native))
+        return len(self._tokens)
+
+    def close(self) -> None:
+        h = self._native
+        fns = self._native_fns
+        self._native = None
+        if h is not None and fns is not None:
+            try:
+                fns["sam_free"](h)
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def reset(self) -> None:
+        self._tail = []
+        if self.using_native:
+            fns = self._native_fns
+            assert fns is not None
+            fns["sam_reset"](self._native)
+            return
+        self._tokens = []
+        self.states = [_SamState(length=0, link=-1, endpos=-1)]
+        self.last = 0
+
+    def _push_tail(self, tok_i: int) -> None:
+        self._tail.append(tok_i)
+        if len(self._tail) > 3:
+            del self._tail[:-3]
 
     def _rollover_if_needed(self) -> None:
         """Compact SAM history cleanly while keeping active recent suffix matches intact."""
-        if self.max_tokens <= 0 or len(self.tokens) < self.max_tokens:
+        if self.max_tokens <= 0 or len(self._tokens) < self.max_tokens:
             return
         # Retain half the window (at least 16 tokens when capacity permits) so
         # recent active suffix matches continue seamlessly across rollover.
-        keep = min(len(self.tokens) - 1, max(16, self.max_tokens // 2))
+        keep = min(len(self._tokens) - 1, max(16, self.max_tokens // 2))
         if keep <= 0:
             self.reset()
-            self.rollovers += 1
+            self._rollovers += 1
             return
-        tail = self.tokens[-keep:]
-        self.rollovers += 1
-        self.tokens = []
+        tail = self._tokens[-keep:]
+        self._rollovers += 1
+        self._tokens = []
         self.states = [_SamState(length=0, link=-1, endpos=-1)]
         self.last = 0
         for t in tail:
             self._append_single(int(t))
 
     def _append_single(self, tok_i: int, max_ep_steps: int = 16) -> None:
-        pos = len(self.tokens)
-        self.tokens.append(tok_i)
+        pos = len(self._tokens)
+        self._tokens.append(tok_i)
+        self._push_tail(tok_i)
         cur = len(self.states)
         self.states.append(_SamState(length=self.states[self.last].length + 1, link=0, endpos=pos))
         p = self.last
@@ -101,10 +235,36 @@ class SuffixAutomatonDrafter:
             steps += 1
 
     def extend_token(self, tok: int) -> None:
+        ti = int(tok)
+        if self.using_native:
+            fns = self._native_fns
+            assert fns is not None
+            fns["sam_extend_one"](self._native, ti)
+            self._push_tail(ti)
+            return
         self._rollover_if_needed()
-        self._append_single(int(tok))
+        self._append_single(ti)
 
     def extend_many(self, toks: list[int]) -> None:
+        if not toks:
+            return
+        if self.using_native:
+            fns = self._native_fns
+            assert fns is not None
+            ints = [int(t) for t in toks]
+            ext_batch = fns["sam_extend_batch"]
+            if ext_batch is not None:
+                ext_batch(self._native, ints)
+            else:
+                ext_one = fns["sam_extend_one"]
+                for ti in ints:
+                    ext_one(self._native, ti)
+            if len(ints) >= 3:
+                self._tail = ints[-3:]
+            else:
+                for ti in ints:
+                    self._push_tail(ti)
+            return
         ep_steps = 6 if len(toks) > 16 else 16
         for t in toks:
             self._rollover_if_needed()
@@ -146,7 +306,20 @@ class SuffixAutomatonDrafter:
             where ``period = (n - 1) - best_endpos`` when ``best_match_len >= 2 * period``
             (two consecutive verified periods in stream), else ``0``.
         """
-        tokens = self.tokens
+        if self.using_native:
+            fns = self._native_fns
+            assert fns is not None
+            mm = max(1, int(min_match))
+            ml = int(max_len)
+            if ml <= 0 or (not is_live_tail and not suffix):
+                return [], 0, 0
+            res = fns["sam_propose_with_period"](
+                self._native, suffix, ml, mm, bool(is_live_tail)
+            )
+            cont_r, mlen_r, per_r = res[0], res[1], res[2]
+            return [int(x) for x in cont_r], int(mlen_r), int(per_r)
+
+        tokens = self._tokens
         n = len(tokens)
         mm = max(1, int(min_match))
         ml = int(max_len)

@@ -64,6 +64,51 @@ COMPACT_COMMIT_MAGIC = b"NXCM2900"
 COMPACT_COMMIT_STRUCT = struct.Struct("<8sQQI")  # 28 bytes: magic, new_slab_size, new_wal_size, wal_crc32
 assert COMPACT_COMMIT_STRUCT.size == 28
 
+_COMPACT_FLAG_VERIFY_CRC = 1
+_COMPACT_FLAG_FSYNC = 2
+_COMPACT_FLAG_COMMIT = 4
+
+
+class _NexusVaultCompactStatsC(ctypes.Structure):
+    _fields_ = [
+        ("old_slab_bytes", ctypes.c_uint64),
+        ("new_slab_bytes", ctypes.c_uint64),
+        ("new_wal_bytes", ctypes.c_uint64),
+        ("reclaimed_bytes", ctypes.c_uint64),
+        ("dedup_frames", ctypes.c_uint64),
+        ("wal_crc32", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("fail_page_id", ctypes.c_uint64),
+    ]
+
+
+class _CompactPartialReplaceError(OSError):
+    """Raised when native compaction replaced slab but failed replacing WAL."""
+
+
+def _get_vault_live_entry_dtype() -> Any:
+    import numpy as np
+
+    dt = np.dtype(
+        [
+            ("page_id", "<u8"),
+            ("old_offset", "<u8"),
+            ("layer_idx", "<u4"),
+            ("logical_bytes", "<u4"),
+            ("physical_bytes", "<u4"),
+            ("payload_crc32", "<u4"),
+            ("num_kv_heads", "<u4"),
+            ("head_dim", "<u4"),
+            ("num_tokens", "<u2"),
+            ("pin_count", "<u2"),
+            ("mode_id", "u1"),
+            ("codec_id", "u1"),
+            ("reserved", "<u2"),
+        ]
+    )
+    assert dt.itemsize == 48
+    return dt
+
 # Descriptor flags (aligned with nexus.nexter.spec)
 _FLAG_IMMUTABLE = 1 << 0
 _FLAG_PINNED = 1 << 1
@@ -2256,6 +2301,159 @@ class LbaKvVault:
     # ------------------------------------------------------------------
     # Crash-safe atomic physical slab compaction (2-phase + NXCM2900)
     # ------------------------------------------------------------------
+    def _try_native_compact_slab(
+        self,
+        live_snapshot: list[PageRecord],
+        *,
+        verify_crc: bool,
+        do_fsync: bool,
+    ) -> Optional[tuple[dict[int, int], list[PageRecord], int]]:
+        """Run native ``nexus_vault_compact_slab`` if exported; return ``None`` to fall back."""
+        lib = _get_core_lib()
+        if lib is None:
+            return None
+        c_fn = _get_ctypes_fn(
+            lib,
+            "nexus_vault_compact_slab",
+            ctypes.c_int32,
+            [
+                ctypes.c_char_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.POINTER(_NexusVaultCompactStatsC),
+            ],
+        )
+        if c_fn is None:
+            return None
+        try:
+            import numpy as np
+        except ImportError:
+            return None
+
+        n = len(live_snapshot)
+        if n > 0xFFFFFFFF:
+            return None
+        for r in live_snapshot:
+            if (
+                r.page_id <= 0
+                or r.page_id > 0xFFFFFFFFFFFFFFFF
+                or r.offset < 0
+                or r.offset > 0xFFFFFFFFFFFFFFFF
+                or not (0 <= r.layer_idx <= 0xFFFFFFFF)
+                or not (0 <= r.logical_bytes <= 0xFFFFFFFF)
+                or not (0 <= r.physical_bytes <= 0xFFFFFFFF)
+                or not (0 <= r.payload_crc32 <= 0xFFFFFFFF)
+                or not (0 <= r.num_kv_heads <= 0xFFFFFFFF)
+                or not (0 <= r.head_dim <= 0xFFFFFFFF)
+                or not (0 <= r.num_tokens <= 0xFFFF)
+                or not (0 <= r.mode_id <= 0xFF)
+                or not (0 <= r.codec_id <= 0xFF)
+            ):
+                return None
+
+        entry_dt = _get_vault_live_entry_dtype()
+        entries_arr = np.empty(n, dtype=entry_dt)
+        new_offs_arr = np.empty(n, dtype=np.uint64)
+        for i, r in enumerate(live_snapshot):
+            row = entries_arr[i]
+            row["page_id"] = r.page_id
+            row["old_offset"] = r.offset
+            row["layer_idx"] = r.layer_idx
+            row["logical_bytes"] = r.logical_bytes
+            row["physical_bytes"] = r.physical_bytes
+            row["payload_crc32"] = r.payload_crc32
+            row["num_kv_heads"] = r.num_kv_heads
+            row["head_dim"] = r.head_dim
+            row["num_tokens"] = r.num_tokens
+            row["pin_count"] = min(65535, max(0, int(r.pin_count)))
+            row["mode_id"] = r.mode_id
+            row["codec_id"] = r.codec_id
+            row["reserved"] = 0
+
+        c_flags = _COMPACT_FLAG_COMMIT
+        if verify_crc:
+            c_flags |= _COMPACT_FLAG_VERIFY_CRC
+        if do_fsync:
+            c_flags |= _COMPACT_FLAG_FSYNC
+
+        stats = _NexusVaultCompactStatsC()
+        rc = int(
+            c_fn(
+                str(self.vault_dir).encode("utf-8"),
+                entries_arr.ctypes.data if n > 0 else 0,
+                n,
+                c_flags,
+                new_offs_arr.ctypes.data if n > 0 else 0,
+                ctypes.byref(stats),
+            )
+        )
+        if rc == 0:
+            old_to_new_off: dict[int, int] = {}
+            new_records: list[PageRecord] = []
+            for rec, new_o_raw in zip(live_snapshot, new_offs_arr.tolist()):
+                new_o = int(new_o_raw)
+                old_to_new_off[rec.offset] = new_o
+                updated = rec.copy()
+                updated.offset = new_o
+                new_records.append(updated)
+            return old_to_new_off, new_records, int(stats.new_slab_bytes)
+        if rc == -2:
+            raise KVCacheCorruptionError(
+                f"Native compact KV29/CRC failure for page_id={int(stats.fail_page_id)}"
+            )
+        if rc == -3:
+            raise _CompactPartialReplaceError(
+                f"Native compact partial replace failure after slab replaced "
+                f"(wal_crc32={int(stats.wal_crc32):#x}); compact.commit preserved for roll-forward"
+            )
+        raise OSError(f"Native nexus_vault_compact_slab failed with rc={rc}")
+
+    def _remap_compacted_metadata_locked(
+        self,
+        old_to_new_off: dict[int, int],
+        new_records: list[PageRecord],
+        new_off: int,
+    ) -> None:
+        new_od: OrderedDict[int, PageRecord] = OrderedDict()
+        new_refcount: dict[int, int] = {}
+        new_frame_bytes: dict[int, int] = {}
+        new_off_to_hash: dict[int, bytes] = {}
+        new_hash_to_phys: dict[bytes, tuple[int, int]] = {}
+        old_off_to_hash = self._off_to_hash
+        new_live_unique = 0
+        new_logical_sum = 0
+        for nrec in new_records:
+            new_od[nrec.page_id] = nrec
+            new_logical_sum += nrec.frame_bytes
+            prev_c = new_refcount.get(nrec.offset, 0)
+            new_refcount[nrec.offset] = prev_c + 1
+            if prev_c == 0:
+                new_frame_bytes[nrec.offset] = nrec.frame_bytes
+                new_live_unique += nrec.frame_bytes
+        for old_o, ch in old_off_to_hash.items():
+            new_o = old_to_new_off.get(old_o)
+            if new_o is not None:
+                new_off_to_hash[new_o] = ch
+                new_hash_to_phys[ch] = (
+                    new_o,
+                    new_frame_bytes[new_o] - FRAME_HDR.size,
+                )
+        self._records = new_od
+        self._phys_refcount = new_refcount
+        self._phys_frame_bytes = new_frame_bytes
+        self._off_to_hash = new_off_to_hash
+        self._hash_to_phys = new_hash_to_phys
+        self._live_bytes = new_live_unique
+        self._logical_frame_sum = new_logical_sum
+        self._write_offset = new_off
+        self._flushed_offset = new_off
+        self._uncheckpointed = 0
+        self._slab_epoch += 1
+        self.checkpoints += 1
+        self.compactions += 1
+
     def compact_vault(
         self,
         *,
@@ -2381,6 +2579,33 @@ class LbaKvVault:
                 if self._wal_fp is not None and not self._wal_fp.closed:
                     self._wal_fp.flush()
                 self._close_io_handles()
+
+                # Fast native C++20 compactor when exported by nexus_core DLL
+                try:
+                    native_res = self._try_native_compact_slab(
+                        live_snapshot, verify_crc=verify_crc, do_fsync=do_fsync
+                    )
+                except _CompactPartialReplaceError:
+                    partial_replace_failed = True
+                    commit_written = True
+                    self._faulted = True
+                    raise
+                if native_res is not None:
+                    old_to_new_off_n, new_records_n, new_off_n = native_res
+                    with self._meta_lock:
+                        self._remap_compacted_metadata_locked(
+                            old_to_new_off_n, new_records_n, new_off_n
+                        )
+                        reopen_ok = True
+                    return {
+                        "reclaimed_bytes": max(0, old_slab_bytes - new_off_n),
+                        "old_slab_bytes": old_slab_bytes,
+                        "new_slab_bytes": new_off_n,
+                        "live_pages": len(new_records_n),
+                        "dedup_frames": len(old_to_new_off_n),
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+                        "skipped": False,
+                    }
 
                 # Phase 1: coalesced sequential batch reads into reusable 16 MiB buffer + 4 MiB writes
                 unique_by_off: dict[int, PageRecord] = {}
@@ -2540,43 +2765,7 @@ class LbaKvVault:
 
                 # Remap in-memory metadata & dedup tables atomically
                 with self._meta_lock:
-                    new_od: OrderedDict[int, PageRecord] = OrderedDict()
-                    new_refcount: dict[int, int] = {}
-                    new_frame_bytes: dict[int, int] = {}
-                    new_off_to_hash: dict[int, bytes] = {}
-                    new_hash_to_phys: dict[bytes, tuple[int, int]] = {}
-                    old_off_to_hash = self._off_to_hash
-                    new_live_unique = 0
-                    new_logical_sum = 0
-                    for nrec in new_records:
-                        new_od[nrec.page_id] = nrec
-                        new_logical_sum += nrec.frame_bytes
-                        prev_c = new_refcount.get(nrec.offset, 0)
-                        new_refcount[nrec.offset] = prev_c + 1
-                        if prev_c == 0:
-                            new_frame_bytes[nrec.offset] = nrec.frame_bytes
-                            new_live_unique += nrec.frame_bytes
-                    for old_o, ch in old_off_to_hash.items():
-                        new_o = old_to_new_off.get(old_o)
-                        if new_o is not None:
-                            new_off_to_hash[new_o] = ch
-                            new_hash_to_phys[ch] = (
-                                new_o,
-                                new_frame_bytes[new_o] - FRAME_HDR.size,
-                            )
-                    self._records = new_od
-                    self._phys_refcount = new_refcount
-                    self._phys_frame_bytes = new_frame_bytes
-                    self._off_to_hash = new_off_to_hash
-                    self._hash_to_phys = new_hash_to_phys
-                    self._live_bytes = new_live_unique
-                    self._logical_frame_sum = new_logical_sum
-                    self._write_offset = new_off
-                    self._flushed_offset = new_off
-                    self._uncheckpointed = 0
-                    self._slab_epoch += 1
-                    self.checkpoints += 1
-                    self.compactions += 1
+                    self._remap_compacted_metadata_locked(old_to_new_off, new_records, new_off)
                     reopen_ok = True
 
                 return {

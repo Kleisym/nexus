@@ -1,67 +1,7 @@
 #include <algorithm>
 #include <cstdint>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
-using NexusSock = SOCKET;
-static constexpr NexusSock kInvalidSock = INVALID_SOCKET;
-static inline void nexus_close_sock(NexusSock s) noexcept { ::closesocket(s); }
-static inline int nexus_sock_errno() noexcept { return WSAGetLastError(); }
-static inline bool nexus_is_would_block(int e) noexcept { return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS; }
-static inline void nexus_set_nonblock(NexusSock s, bool nb) noexcept { u_long v = nb ? 1 : 0; ioctlsocket(s, FIONBIO, &v); }
-static inline void nexus_set_sock_timeout(NexusSock s, int opt, uint32_t ms) noexcept {
-    const DWORD to_dw = static_cast<DWORD>(std::max<uint32_t>(250u, ms));
-    ::setsockopt(s, SOL_SOCKET, opt, reinterpret_cast<const char*>(&to_dw), sizeof(to_dw));
-}
-static inline void nexus_fabric_pause() noexcept { _mm_pause(); }
-static inline uint32_t nexus_get_pid() noexcept { return static_cast<uint32_t>(GetCurrentProcessId()); }
-#else
-#include <arpa/inet.h>
-#include <cerrno>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/mman.h>
-#include <sys/select.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
-#if defined(__x86_64__) || defined(__i386__)
-#include <immintrin.h>
-static inline void nexus_fabric_pause() noexcept { _mm_pause(); }
-#elif defined(__aarch64__) || defined(__arm__)
-static inline void nexus_fabric_pause() noexcept { asm volatile("yield" ::: "memory"); }
-#else
-static inline void nexus_fabric_pause() noexcept {}
-#endif
-using NexusSock = int;
-static constexpr NexusSock kInvalidSock = -1;
-static inline void nexus_close_sock(NexusSock s) noexcept { ::close(s); }
-static inline int nexus_sock_errno() noexcept { return errno; }
-static inline bool nexus_is_would_block(int e) noexcept { return e == EWOULDBLOCK || e == EINPROGRESS || e == EAGAIN; }
-static inline void nexus_set_nonblock(NexusSock s, bool nb) noexcept {
-    const int fl = ::fcntl(s, F_GETFL, 0);
-    if (fl >= 0) ::fcntl(s, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
-}
-static inline void nexus_set_sock_timeout(NexusSock s, int opt, uint32_t ms) noexcept {
-    const uint32_t clamped = (ms < 250u) ? 250u : ms;
-    timeval tv{};
-    tv.tv_sec = static_cast<long>(clamped / 1000u);
-    tv.tv_usec = static_cast<long>((clamped % 1000u) * 1000u);
-    ::setsockopt(s, SOL_SOCKET, opt, &tv, sizeof(tv));
-}
-static inline uint32_t nexus_get_pid() noexcept { return static_cast<uint32_t>(::getpid()); }
-#endif
-
+#include "cloud/nexus_sock_util.hpp"
 #include "cloud/nexus_cloud_fabric.hpp"
 #include "cloud/nexus_worker_server.hpp"
 
@@ -77,6 +17,14 @@ static inline uint32_t nexus_get_pid() noexcept { return static_cast<uint32_t>(:
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
 #include "klt3/nexus_bf16_x12.hpp"
@@ -95,40 +43,6 @@ inline uint16_t f32_to_bf16_rne(float f) noexcept {
     }
     const uint32_t lsb = (u >> 16u) & 1u;
     return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16u);
-}
-
-bool recv_exact_to(NexusSock s, void* dst, size_t n) noexcept {
-    auto* p = static_cast<uint8_t*>(dst);
-    size_t got = 0;
-    while (got < n) {
-        const size_t want = std::min<size_t>(n - got, 1u << 20);
-#ifdef _WIN32
-        const int r = ::recv(s, reinterpret_cast<char*>(p + got), static_cast<int>(want), 0);
-#else
-        const ssize_t r = ::recv(s, p + got, want, 0);
-#endif
-        if (r <= 0) return false;
-        got += static_cast<size_t>(r);
-    }
-    return true;
-}
-
-bool send_exact_to(NexusSock s, const void* src, size_t n) noexcept {
-    const auto* p = static_cast<const uint8_t*>(src);
-    size_t sent = 0;
-    while (sent < n) {
-        const size_t want = std::min<size_t>(n - sent, 1u << 20);
-#ifdef _WIN32
-        const int r = ::send(s, reinterpret_cast<const char*>(p + sent), static_cast<int>(want), 0);
-#elif defined(MSG_NOSIGNAL)
-        const ssize_t r = ::send(s, p + sent, want, MSG_NOSIGNAL);
-#else
-        const ssize_t r = ::send(s, p + sent, want, 0);
-#endif
-        if (r <= 0) return false;
-        sent += static_cast<size_t>(r);
-    }
-    return true;
 }
 
 struct ParsedEndpoint {
@@ -320,65 +234,8 @@ struct WorkerPeer {
         }
 
         // TCP_NODELAY persistent connection with non-blocking connect timeout
-        NexusSock s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        NexusSock s = nexus_tcp_connect_nodelay(parsed.host_or_shm, parsed.port, timeout_ms);
         if (s == kInvalidSock) return false;
-
-        addrinfo hints{};
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_protocol = IPPROTO_TCP;
-        addrinfo* res = nullptr;
-        const std::string port_s = std::to_string(parsed.port);
-        if (getaddrinfo(parsed.host_or_shm.c_str(), port_s.c_str(), &hints, &res) != 0 || !res) {
-            nexus_close_sock(s);
-            return false;
-        }
-
-        nexus_set_nonblock(s, true);
-        int rc = ::connect(s, res->ai_addr, static_cast<int>(res->ai_addrlen));
-        freeaddrinfo(res);
-        if (rc != 0) {
-            const int werr = nexus_sock_errno();
-            if (!nexus_is_would_block(werr)) {
-                nexus_close_sock(s);
-                return false;
-            }
-            fd_set wfds;
-            FD_ZERO(&wfds);
-            FD_SET(s, &wfds);
-            timeval tv{};
-            const uint32_t cto = std::min<uint32_t>(timeout_ms, 1500u);
-            tv.tv_sec = static_cast<long>(cto / 1000u);
-            tv.tv_usec = static_cast<long>((cto % 1000u) * 1000u);
-#ifdef _WIN32
-            if (::select(0, nullptr, &wfds, nullptr, &tv) <= 0) {
-#else
-            if (::select(s + 1, nullptr, &wfds, nullptr, &tv) <= 0) {
-#endif
-                nexus_close_sock(s);
-                return false;
-            }
-            int so_err = 0;
-#ifdef _WIN32
-            int so_len = sizeof(so_err);
-            if (::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &so_len) != 0 || so_err != 0) {
-#else
-            socklen_t so_len = sizeof(so_err);
-            if (::getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
-#endif
-                nexus_close_sock(s);
-                return false;
-            }
-        }
-        nexus_set_nonblock(s, false);
-
-        const int one = 1;
-        ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
-        nexus_set_sock_timeout(s, SO_RCVTIMEO, timeout_ms);
-        nexus_set_sock_timeout(s, SO_SNDTIMEO, timeout_ms);
-        const int buf_sz = 4 * 1024 * 1024;
-        ::setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf_sz), sizeof(buf_sz));
-        ::setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buf_sz), sizeof(buf_sz));
         sock = s;
         return true;
     }
@@ -418,7 +275,7 @@ struct WorkerPeer {
             for (int sp = 0; sp < 4000; ++sp) {
                 if (ctrl->rsp_seq.load(std::memory_order_acquire) == seq) break;
                 if (ctrl->worker_alive.load(std::memory_order_acquire) == 0u) return false;
-                nexus_fabric_pause();
+                nexus_sock_pause();
             }
             if (ctrl->rsp_seq.load(std::memory_order_acquire) != seq) {
                 const auto dl = SteadyClock::now() + std::chrono::milliseconds(timeout_ms);
@@ -453,7 +310,7 @@ struct WorkerPeer {
             return false;
         }
         if (!recv_exact_to(sock, &rsp, sizeof(rsp))) return false;
-        if (rsp.magic != kNxc2MagicRsp || rsp.payload_bytes > 128u * 1024u * 1024u) {
+        if (rsp.magic != kNxc2MagicRsp || rsp.payload_bytes > kNxc2MaxTcpPayloadBytes) {
             return false;
         }
         rsp_payload.resize(rsp.payload_bytes);
@@ -1110,7 +967,7 @@ bool NexusCloudFabric::dense_linear_universal(uint64_t tensor_id,
     auto& peer = *impl_->peers[pi];
     const size_t x_f32_bytes = static_cast<size_t>(M) * static_cast<size_t>(cols) * sizeof(float);
     const bool send_f32 = (!peer.parsed.is_shm || x_f32_bytes <= kNxc2ShmMaxPayloadBytes) &&
-                          (x_f32_bytes <= 128u * 1024u * 1024u);
+                          (x_f32_bytes <= kNxc2MaxTcpPayloadBytes);
     std::vector<uint16_t> x_bf16;
     const void* payload_ptr = nullptr;
     uint32_t payload_sz = 0u;

@@ -1,4 +1,4 @@
-# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v36.0 HYPERION)
+# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v37.0 SOLARIS)
 
 An optional, self-contained package that keeps model KV context out of RAM on
 disk/NVMe with bit-exact lossless storage (`0` bit flips across all 65,536
@@ -42,6 +42,11 @@ with DiskContextStore(num_kv_heads=4, head_dim=64, config=cfg) as store:
 | `tiered_lossless` | `bf16_exact` | `balanced` | `16` | `64.0` | `1e-3` | `True` |
 | `tiered_q4_dense` | `fwht_q4` | `balanced` | `16` | `32.0` | `1e-3` | `True` |
 | `mobile_fast_l1` | `bf16_exact` | `fast` | `>=4` (L1 RAM) | `0.0` | `1e-3` | `True` (async bg write, zero sync `fsync`) |
+
+## v37.0 SOLARIS Native Compactor & `Desc64` Additions
+
+- **Packed 48B `NexusVaultLiveEntry` & `nexus_vault_compact_slab`:** Native slab compaction API inside `nexus_core` eliminates Python loop overhead when reclaiming dead slab frames (`rss_delta_mb: 0.027 MB`, `mobile_fast_l1_async_put_ms: 3.2717 ms`, `hot_l1_get_ms: 0.0009 ms`, `radix_prefix_hit: 0.017 ms` / `1,579.86×`, `compact_ms: 13.536 ms` under 6C/6T scheduling jitter vs `5.874 ms` in v36).
+- **Zero-Padding 32B `NexusDiskPageDesc64`:** Added `nexus_disk_kv_attend64_f32` and `nexus_zexp_compact_attend_page_bf16_f32_u64` with explicit 64-bit offsets and `start_tok` overflow guard.
 
 ## v36.0 HYPERION Multi-Model Additions
 

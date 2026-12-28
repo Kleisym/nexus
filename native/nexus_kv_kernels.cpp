@@ -35,6 +35,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -3648,6 +3649,21 @@ static inline void accum_f32_4q_tile_avx2(
 }
 #endif
 
+struct KvMhScratch {
+    std::vector<float> k_tile;
+    std::vector<float> v_tile;
+    std::vector<float> o_tile;
+    std::vector<float> m_tile;
+    std::vector<double> l_tile;
+    std::vector<double> s_tile;
+    std::vector<uint64_t> local_pm;
+};
+
+KvMhScratch& kv_mh_scratch() {
+    thread_local KvMhScratch s;
+    return s;
+}
+
 }  // anonymous namespace
 
 extern "C" {
@@ -4772,13 +4788,14 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_ex_f32(
             alignas(32) float weights[kFlashTileTok];
             alignas(32) float scores4[4][kFlashTileTok];
             alignas(32) float weights4[4][kFlashTileTok];
-            thread_local std::vector<float> tl_k_tile;
-            thread_local std::vector<float> tl_v_tile;
-            thread_local std::vector<float> tl_o_tile;
-            thread_local std::vector<float> tl_m_tile;
-            thread_local std::vector<double> tl_l_tile;
-            thread_local std::vector<double> tl_s_tile;
-            thread_local std::vector<uint64_t> tl_local_pm;
+            auto& _sc = kv_mh_scratch();
+            auto& tl_k_tile = _sc.k_tile;
+            auto& tl_v_tile = _sc.v_tile;
+            auto& tl_o_tile = _sc.o_tile;
+            auto& tl_m_tile = _sc.m_tile;
+            auto& tl_l_tile = _sc.l_tile;
+            auto& tl_s_tile = _sc.s_tile;
+            auto& tl_local_pm = _sc.local_pm;
             if (tl_o_tile.size() < static_cast<size_t>(q_tile_g) * head_dim) {
                 tl_o_tile.resize(static_cast<size_t>(q_tile_g) * head_dim);
             }
@@ -5072,8 +5089,9 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_ex_f32(
         alignas(32) float weights[kFlashTileTok];
         alignas(32) float scores4[4][kFlashTileTok];
         alignas(32) float weights4[4][kFlashTileTok];
-        thread_local std::vector<float> tl_k_tile;
-        thread_local std::vector<float> tl_v_tile;
+        auto& _sc = kv_mh_scratch();
+        auto& tl_k_tile = _sc.k_tile;
+        auto& tl_v_tile = _sc.v_tile;
         for (uint32_t s_idx = sb; s_idx < se; ++s_idx) {
             const uint32_t kvh = s_idx / page_splits;
             const uint32_t ps = s_idx % page_splits;
@@ -5359,9 +5377,9 @@ NEXUS_API void nexus_disk_slab_close(NexusDiskSlabHandle* h) {
     delete h;
 }
 
-NEXUS_API int32_t nexus_disk_kv_attend_f32(
+NEXUS_API int32_t nexus_disk_kv_attend64_f32(
     const NexusDiskSlabHandle* slab,
-    const NexusDiskPageDesc* pages,
+    const NexusDiskPageDesc64* pages,
     uint32_t num_pages,
     const float* q_f32,
     const int64_t* q_positions_or_null,
@@ -5393,11 +5411,14 @@ NEXUS_API int32_t nexus_disk_kv_attend_f32(
 
     uint64_t total_tokens = 0ull;
     for (uint32_t p = 0u; p < num_pages; ++p) {
-        const NexusDiskPageDesc& d = pages[p];
+        const NexusDiskPageDesc64& d = pages[p];
         if (d.mode_id != 1u || (d.codec_id != 0u && d.codec_id != 4u && d.codec_id != 5u && d.codec_id != 11u)) {
             return -4; // Caller falls back cleanly to Python for unsupported modes/codecs.
         }
-        const uint64_t end_tok = static_cast<uint64_t>(d.start_tok) + static_cast<uint64_t>(d.num_tokens);
+        if (d.start_tok > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - static_cast<uint64_t>(d.num_tokens)) {
+            return -1;
+        }
+        const uint64_t end_tok = d.start_tok + static_cast<uint64_t>(d.num_tokens);
         if (end_tok > total_tokens) total_tokens = end_tok;
     }
 
@@ -5445,7 +5466,7 @@ NEXUS_API int32_t nexus_disk_kv_attend_f32(
     std::vector<DiskPageRun> runs;
     runs.reserve(num_pages);
     for (uint32_t p = 0u; p < num_pages; ++p) {
-        const NexusDiskPageDesc& desc = pages[p];
+        const NexusDiskPageDesc64& desc = pages[p];
         if (causal != 0 && static_cast<int64_t>(desc.start_tok) > max_q_pos) continue;
         if (desc.num_tokens == 0u && desc.physical_bytes == 0u) continue;
         const uint64_t frame_bytes = kFrameHdrBytes + static_cast<uint64_t>(desc.physical_bytes);
@@ -5592,7 +5613,7 @@ NEXUS_API int32_t nexus_disk_kv_attend_f32(
                 for (uint32_t k = 0u; k < run.p_count; ++k) {
                     if (status_err.load(std::memory_order_relaxed) != 0) break;
                     const uint32_t p = run.p_start + k;
-                    const NexusDiskPageDesc& desc = pages[p];
+                    const NexusDiskPageDesc64& desc = pages[p];
                     const uint64_t frame_bytes = kFrameHdrBytes + static_cast<uint64_t>(desc.physical_bytes);
                     ++loc_crc;
 
@@ -5695,26 +5716,24 @@ NEXUS_API int32_t nexus_disk_kv_attend_f32(
                             status_err.compare_exchange_strong(expected, -4, std::memory_order_relaxed);
                             break;
                         }
-                        // Direct zero-copy fused decode+attend (ZERO 32 KiB tl_dec buffer!).
-                        if (static_cast<uint64_t>(desc.start_tok) <= 0xFFFFFFFFull) {
-                            ensure_lin();
-                            const int32_t arc = nexus_zexp_compact_attend_page_bf16_f32(
-                                payload, static_cast<uint64_t>(desc.physical_bytes),
-                                q_scaled_ptr, q_positions_or_null,
-                                num_q_heads, num_kv_heads, num_q_tokens,
-                                desc.num_tokens, static_cast<uint32_t>(desc.start_tok),
-                                head_dim, causal,
-                                tl_m_lin_ptr, tl_l_lin_ptr, tl_o_lin_ptr);
-                            if (arc == 0) {
-                                continue;
-                            }
-                            if (arc != -4) {
-                                kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
-                                status_err.store(-2, std::memory_order_relaxed);
-                                break;
-                            }
+                        // Direct zero-copy fused decode+attend (ZERO 32 KiB tl_dec buffer, full 64-bit start_tok!).
+                        ensure_lin();
+                        const int32_t arc = nexus_zexp_compact_attend_page_bf16_f32_u64(
+                            payload, static_cast<uint64_t>(desc.physical_bytes),
+                            q_scaled_ptr, q_positions_or_null,
+                            num_q_heads, num_kv_heads, num_q_tokens,
+                            desc.num_tokens, desc.start_tok,
+                            head_dim, causal,
+                            tl_m_lin_ptr, tl_l_lin_ptr, tl_o_lin_ptr);
+                        if (arc == 0) {
+                            continue;
                         }
-                        // Clean fallback on -4 (or >32-bit start_tok): decode to tl_dec + permuted attend.
+                        if (arc != -4) {
+                            kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
+                            status_err.store(-2, std::memory_order_relaxed);
+                            break;
+                        }
+                        // Clean fallback on -4: decode to tl_dec + permuted attend.
                         if (tl_dec.size() < total_elems) tl_dec.resize(static_cast<size_t>(total_elems));
                         uint64_t got_elems = 0ull;
                         const int32_t drc = nexus_zexp_compact_decode_bf16(
@@ -6006,6 +6025,60 @@ NEXUS_API int32_t nexus_disk_kv_attend_f32(
         }
     }
     return 0;
+}
+
+NEXUS_API int32_t nexus_disk_kv_attend_f32(
+    const NexusDiskSlabHandle* slab,
+    const NexusDiskPageDesc* pages,
+    uint32_t num_pages,
+    const float* q_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t head_dim,
+    float inv_sqrt_d,
+    int32_t causal,
+    float* out_f32,
+    uint64_t* out_bytes_read_or_null,
+    uint64_t* out_crc_checks_or_null,
+    uint64_t* out_crc_fail_page_or_null
+) {
+    if (num_pages == 0u) {
+        return nexus_disk_kv_attend64_f32(
+            slab, nullptr, 0u, q_f32, q_positions_or_null,
+            num_q_heads, num_kv_heads, num_q_tokens, head_dim,
+            inv_sqrt_d, causal, out_f32,
+            out_bytes_read_or_null, out_crc_checks_or_null, out_crc_fail_page_or_null);
+    }
+    if (!pages) {
+        if (out_bytes_read_or_null) *out_bytes_read_or_null = 0ull;
+        if (out_crc_checks_or_null) *out_crc_checks_or_null = 0ull;
+        if (out_crc_fail_page_or_null) *out_crc_fail_page_or_null = 0ull;
+        return -1;
+    }
+    NexusDiskPageDesc64 stack_d64[256];
+    std::vector<NexusDiskPageDesc64> heap_d64;
+    NexusDiskPageDesc64* const d64 = (num_pages <= 256u)
+        ? stack_d64
+        : (heap_d64.resize(num_pages), heap_d64.data());
+    for (uint32_t p = 0u; p < num_pages; ++p) {
+        const NexusDiskPageDesc& s = pages[p];
+        NexusDiskPageDesc64& d = d64[p];
+        d.file_offset = s.file_offset;
+        d.start_tok = static_cast<uint64_t>(s.start_tok);
+        d.physical_bytes = s.physical_bytes;
+        d.num_tokens = s.num_tokens;
+        d.payload_crc32 = s.payload_crc32;
+        d.mode_id = s.mode_id;
+        d.codec_id = s.codec_id;
+        d.flags = s.flags;
+    }
+    return nexus_disk_kv_attend64_f32(
+        slab, d64, num_pages, q_f32, q_positions_or_null,
+        num_q_heads, num_kv_heads, num_q_tokens, head_dim,
+        inv_sqrt_d, causal, out_f32,
+        out_bytes_read_or_null, out_crc_checks_or_null, out_crc_fail_page_or_null);
 }
 
 }  // extern "C"

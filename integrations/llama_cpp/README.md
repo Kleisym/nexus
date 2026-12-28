@@ -1,4 +1,4 @@
-# NEXUS v36.0 HYPERION — `llama.cpp` / `ggml` Integration Guide
+# NEXUS v37.0 SOLARIS — `llama.cpp` / `ggml` Integration Guide
 
 This directory provides a lightweight, vendor-neutral C/C++ bridge (`ggml_nexus_bridge`) that drops `nexus_core` kernels into `llama.cpp` / `ggml` with clean automatic fallback to `ggml-cpu`.
 
@@ -65,12 +65,14 @@ cmake -S integrations/llama_cpp -B build_nexus_reg \
       -DLLAMA_CPP_DIR=/path/to/llama.cpp
 ```
 
-## 2b. Breaking the Dense `Q4_0` Mobile Bandwidth Wall (`v36.0 HYPERION`)
+## 2b. Breaking the Dense `Q4_0` Mobile Bandwidth Wall (`v37.0 SOLARIS`)
 
 On mobile CPUs, dense single-token `Q4_0` decode is capped by LPDDR4X bandwidth (`tok/s <= BW / bytes_per_token`). Unlike weight-repacking paths that consume `~560 MB` extra RAM and delay startup, `nexus_core` stays **zero-extra-RAM**:
-- **`NEXUS_QTYPE_Q4_0_4X4 = 100` (`4.50 bpw` exact, `0` extra bytes vs `Q4_0`, `0 ms` startup repack):** SoA-per-4-row-slab layout with byte-exact round-trip and AVX2 / NEON `vld1q_u8_x4` / scalar GEMM.
-- **Full ARM64 NEON+DotProd sparse FFN:** `ActQ8KMaj` + `NR=8` Gate / `NR=4` Up / 4-col fused Down in `nexus_sparse_ffn_{q4_0,f32}_v2`; **`ggml_nexus_try_sparse_ffn_q4_0`** measured **`0.5018 ms` (`1.487×`, `77.27%` sparsity)** in `v36_hyperion.json`.
-- **Zero-alloc certified `NEXUS-HEAD` bridge:** **`nexus_ggml_try_head_topk_bf16x`** achieves 100% exact Top-K recall (**`8192×1024`: `0.2859 ms`, `98.0%` pruned, `164` survivors**).
+- **`NEXUS_QTYPE_Q4_0_4X4 = 100` (`4.50 bpw` exact, `0` extra bytes vs `Q4_0`, `0 ms` startup repack):** Rewritten AVX2/NEON `Q4_0_4X4` (`vld1q_u8_x4`, `2g_m1`, vectorized tail) measured **`M=1/8: 0.0851 / 0.315 ms`** (`9×`/`3.7×` faster vs v36) with byte-exact round-trip.
+- **Multi-ISA Runtime Dispatch:** `nexus_isa_has_{avx_vnni,avx512_vnni,i8mm}` backed by `nexus_quant_avxvnni.cpp`, `nexus_quant_avx512vnni.cpp` (MSVC enabled), and `nexus_quant_i8mm.cpp` (Android ARM64 NDK 28.2 enabled).
+- **Full ARM64 NEON+DotProd sparse FFN:** `ActQ8KMaj` + `NR=8` Gate / `NR=4` Up / 4-col fused Down in `nexus_sparse_ffn_{q4_0,f32}_v2`; **`ggml_nexus_try_sparse_ffn_q4_0`** measured **`0.5359 ms` (`1.527×`, `77.27%` sparsity)** in `v37_solaris.json`.
+- **Two-Path Zero-Alloc Certified `NEXUS-HEAD` Bridge:** **`nexus_ggml_try_head_topk_q4_0`** (Fast-Path A **`0.0848 ms`**, Fast-Path B `65.53%` pruned in `nexus_tests.exe`) and **`nexus_ggml_try_head_topk_bf16x`** (**`8192×1024`: `0.245 ms`, `98.43%` pruned, `129` survivors**).
+- **C++20 SoA `SAM` Drafter (`native/nexus_sam.cpp`):** **`native_sam_ms: 2.1093 ms`** across `4096` tokens (`SpecTree: 29.078×`, `KL == 0`).
 
 ## 3. Heterogeneous big.LITTLE ARM64 Core Affinity (`M <= 8`)
 

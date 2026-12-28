@@ -80,6 +80,14 @@ OP_NXAR_PUT = 0x14
 OP_NXAR_GET = 0x15
 OP_TIER_MIGRATE = 0x16
 OP_NEXTER_JOB = 0x17
+OP_PIPELINE_FORWARD = 0x18
+
+# Pipeline-forward wire framing matching C++20 Nxc2PipelineMeta (16B) & Nxc2StageDesc (88B)
+MAX_PIPELINE_HOPS = 16
+PIPELINE_META_STRUCT = struct.Struct("<HHBBBBII")
+PIPELINE_STAGE_STRUCT = struct.Struct("<64sQIIIB3s")
+assert PIPELINE_META_STRUCT.size == 16, f"Expected 16-byte PipelineMeta, got {PIPELINE_META_STRUCT.size}"
+assert PIPELINE_STAGE_STRUCT.size == 88, f"Expected 88-byte StageDesc, got {PIPELINE_STAGE_STRUCT.size}"
 
 # Tensor payload dtype tags (non-colliding; DTYPE_FP32=0xFF avoids Q4_0=2 collision)
 DTYPE_BF16 = 0
@@ -328,6 +336,62 @@ def unpack_shm_ref(payload: bytes | memoryview) -> tuple[str, int, int]:
     return bytes(mv[SHM_REF_STRUCT.size : end]).decode("ascii"), int(offset), int(length)
 
 
+_INPROC_SHM_LOCK = threading.Lock()
+_INPROC_SHM_SLABS: dict[str, tuple[str, "ShmRingSlab"]] = {}
+
+
+class _BorrowedShmSlab:
+    """Non-owning handle to an in-process ShmRingSlab (skips OS SharedMemory open & avoids owner unlink)."""
+
+    __slots__ = ("_slab", "name", "size")
+
+    def __init__(self, slab: "ShmRingSlab") -> None:
+        self._slab = slab
+        self.name = slab.name
+        self.size = slab.size
+
+    @property
+    def _closed(self) -> bool:
+        return self._slab._closed
+
+    def mark_slot_free(self, offset: int) -> None:
+        self._slab.mark_slot_free(offset)
+
+    def read_bytes(self, offset: int, length: int) -> bytes:
+        return self._slab.read_bytes(offset, length)
+
+    def read_view(self, offset: int, length: int) -> memoryview:
+        return self._slab.read_view(offset, length)
+
+    def close(self) -> None:
+        return
+
+
+def _register_inproc_shm(slab: "ShmRingSlab") -> None:
+    with _INPROC_SHM_LOCK:
+        _INPROC_SHM_SLABS[slab.name] = (HOST_BOOT_ID, slab)
+
+
+def _unregister_inproc_shm(name: str, slab: "ShmRingSlab") -> None:
+    with _INPROC_SHM_LOCK:
+        entry = _INPROC_SHM_SLABS.get(name)
+        if entry is not None and entry[1] is slab:
+            _INPROC_SHM_SLABS.pop(name, None)
+
+
+def _lookup_inproc_shm(name: str, peer_boot_id: str | None = None) -> _BorrowedShmSlab | None:
+    if peer_boot_id is not None and peer_boot_id != HOST_BOOT_ID:
+        return None
+    with _INPROC_SHM_LOCK:
+        entry = _INPROC_SHM_SLABS.get(name)
+    if entry is None:
+        return None
+    boot_id, slab = entry
+    if boot_id != HOST_BOOT_ID or slab._closed:
+        return None
+    return _BorrowedShmSlab(slab)
+
+
 class ShmRingSlab:
     """Persistent same-host shared-memory ring slab with wrap-safe slot reservation."""
 
@@ -349,6 +413,8 @@ class ShmRingSlab:
             self._shm = shared_memory.SharedMemory(name=name, create=False)
             self.size = int(self._shm.size)
         self.name: str = str(self._shm.name)
+        if self._owner:
+            _register_inproc_shm(self)
 
     def _prune_reader_freed_locked(self, buf: Any) -> None:
         if not self._inflight:
@@ -477,26 +543,39 @@ class ShmRingSlab:
             self._closed = True
             self._inflight.clear()
             shm = self._shm
+            is_owner = self._owner
+            name = self.name
+        if is_owner:
+            _unregister_inproc_shm(name, self)
         try:
             shm.close()
         except Exception:
             pass
-        if self._owner:
+        if is_owner:
             try:
                 shm.unlink()
             except Exception:
                 pass
 
 
-def open_cached_shm(cache: dict[str, ShmRingSlab], name: str) -> ShmRingSlab:
+def open_cached_shm(
+    cache: dict[str, Any],
+    name: str,
+    *,
+    peer_boot_id: str | None = None,
+) -> ShmRingSlab | _BorrowedShmSlab:
     slab = cache.get(name)
     if slab is None or slab._closed:
+        borrowed = _lookup_inproc_shm(name, peer_boot_id=peer_boot_id)
+        if borrowed is not None:
+            cache[name] = borrowed
+            return borrowed
         slab = ShmRingSlab(name=name, create=False)
         cache[name] = slab
     return slab
 
 
-def close_shm_cache(cache: dict[str, ShmRingSlab]) -> None:
+def close_shm_cache(cache: dict[str, Any]) -> None:
     for slab in list(cache.values()):
         slab.close()
     cache.clear()
@@ -579,6 +658,7 @@ STATUS_AUTH_FAILED = 6
 STATUS_REPLAY_DETECTED = 7
 STATUS_CAP_DENIED = 8
 STATUS_PAYLOAD_TOO_LARGE = 9
+STATUS_ROUTE_FAILED = 10
 
 # Route entry in OP_MOE_BATCH: tok_slot(u16), expert_id(u16), weight(f32) = 8 bytes
 MOE_ROUTE_STRUCT = struct.Struct("<HHf")
@@ -1569,6 +1649,118 @@ def unpack_prefetch_list(payload: bytes) -> list[tuple[int, int]]:
     return [(int(a), int(b)) for a, b in arr]
 
 
+@dataclass(slots=True)
+class PipelineStageDesc:
+    """88-byte fixed stage descriptor matching C++20 `Nxc2StageDesc`."""
+
+    host_port: str
+    tensor_id: int = 0
+    layer_id: int = 0
+    rows: int = 0
+    cols: int = 0
+    op: int = OP_DENSE_LINEAR
+
+
+def pack_pipeline_forward_payload(
+    stages: Sequence[PipelineStageDesc],
+    activation: bytes | memoryview,
+    *,
+    cur_stage: int = 0,
+    ttl_hops: int = MAX_PIPELINE_HOPS,
+    act_dtype: int = DTYPE_FP32,
+    reply_mode: int = 0,
+    rsv: int = 0,
+) -> bytes:
+    """Pack OP_PIPELINE_FORWARD payload: 16B PipelineMeta + 88B StageDesc[N] + 64B pad + activation."""
+    n_stages = len(stages)
+    if n_stages <= 0 or n_stages > 128:
+        raise ValueError(f"n_stages={n_stages} out of valid range [1, 128]")
+    if cur_stage < 0 or cur_stage >= n_stages:
+        raise ValueError(f"cur_stage={cur_stage} out of range for n_stages={n_stages}")
+    if ttl_hops <= 0 or ttl_hops > MAX_PIPELINE_HOPS:
+        raise ValueError(f"ttl_hops={ttl_hops} must be in [1, {MAX_PIPELINE_HOPS}]")
+    act_mv = memoryview(activation)
+    meta = PIPELINE_META_STRUCT.pack(
+        int(cur_stage),
+        int(n_stages),
+        int(ttl_hops),
+        int(act_dtype) & 0xFF,
+        int(reply_mode) & 0xFF,
+        0,
+        len(act_mv),
+        int(rsv) & 0xFFFFFFFF,
+    )
+    parts: list[bytes | memoryview] = [meta]
+    for sd in stages:
+        hp = sd.host_port.encode("utf-8")
+        if len(hp) > 64:
+            raise ValueError(f"Stage host_port exceeds 64 bytes: {sd.host_port!r}")
+        parts.append(
+            PIPELINE_STAGE_STRUCT.pack(
+                hp,
+                int(sd.tensor_id) & 0xFFFFFFFFFFFFFFFF,
+                int(sd.layer_id) & 0xFFFFFFFF,
+                int(sd.rows) & 0xFFFFFFFF,
+                int(sd.cols) & 0xFFFFFFFF,
+                int(sd.op) & 0xFF,
+                b"\x00\x00\x00",
+            )
+        )
+    raw_meta = PIPELINE_META_STRUCT.size + n_stages * PIPELINE_STAGE_STRUCT.size
+    align_pad = (64 - (raw_meta % 64)) % 64
+    if align_pad:
+        parts.append(b"\x00" * align_pad)
+    if len(act_mv) > 0:
+        parts.append(act_mv)
+    return b"".join(p if isinstance(p, bytes) else p.tobytes() for p in parts)
+
+
+def unpack_pipeline_forward_payload(
+    payload: bytes | memoryview,
+) -> tuple[dict[str, int], list[PipelineStageDesc], memoryview]:
+    """Unpack OP_PIPELINE_FORWARD payload -> (meta_dict, stages, activation_view)."""
+    mv = memoryview(payload)
+    if len(mv) < PIPELINE_META_STRUCT.size:
+        raise ValueError("Truncated OP_PIPELINE_FORWARD meta header")
+    cur_stage, n_stages, ttl_hops, act_dtype, reply_mode, _rsv0, act_bytes, rsv = (
+        PIPELINE_META_STRUCT.unpack_from(mv, 0)
+    )
+    if n_stages <= 0 or n_stages > 128 or cur_stage >= n_stages or ttl_hops == 0 or ttl_hops > MAX_PIPELINE_HOPS:
+        raise ValueError(
+            f"Invalid pipeline meta: cur={cur_stage} n={n_stages} ttl={ttl_hops}"
+        )
+    raw_meta = PIPELINE_META_STRUCT.size + n_stages * PIPELINE_STAGE_STRUCT.size
+    act_off = (raw_meta + 63) & ~63
+    if act_off + act_bytes > len(mv):
+        raise ValueError("Truncated OP_PIPELINE_FORWARD activation payload")
+    stages: list[PipelineStageDesc] = []
+    off = PIPELINE_META_STRUCT.size
+    for _ in range(n_stages):
+        hp_raw, tid, lid, rows, cols, op, _rsv3 = PIPELINE_STAGE_STRUCT.unpack_from(mv, off)
+        off += PIPELINE_STAGE_STRUCT.size
+        hp = hp_raw.split(b"\x00", 1)[0].decode("utf-8")
+        stages.append(
+            PipelineStageDesc(
+                host_port=hp,
+                tensor_id=int(tid),
+                layer_id=int(lid),
+                rows=int(rows),
+                cols=int(cols),
+                op=int(op),
+            )
+        )
+    meta = {
+        "cur_stage": int(cur_stage),
+        "n_stages": int(n_stages),
+        "ttl_hops": int(ttl_hops),
+        "act_dtype": int(act_dtype),
+        "reply_mode": int(reply_mode),
+        "act_bytes": int(act_bytes),
+        "rsv": int(rsv),
+    }
+    return meta, stages, mv[act_off : act_off + act_bytes]
+
+
 __all__ = [
     "AES_GMAC_NONCE_BYTES",
     "AES_GMAC_TAG_BYTES",
@@ -1599,6 +1791,7 @@ __all__ = [
     "LOCAL_HOST_NAMES",
     "LOOPBACK_PEER_IPS",
     "MAX_FRAME_PAYLOAD_BYTES",
+    "MAX_PIPELINE_HOPS",
     "MOE_ROUTE_STRUCT",
     "NXC2_HDR",
     "NXC2_MAGIC_REQ",
@@ -1619,6 +1812,7 @@ __all__ = [
     "OP_NXAR_PUT",
     "OP_PEER_TELEMETRY",
     "OP_PING",
+    "OP_PIPELINE_FORWARD",
     "OP_PREFETCH_HINT",
     "OP_SHARD_STATUS",
     "OP_SHUTDOWN",
@@ -1626,7 +1820,10 @@ __all__ = [
     "OP_TENSOR_PULL",
     "OP_TENSOR_PUT",
     "OP_TIER_MIGRATE",
+    "PIPELINE_META_STRUCT",
+    "PIPELINE_STAGE_STRUCT",
     "PayloadTooLargeError",
+    "PipelineStageDesc",
     "QTYPE_TO_ENC",
     "RESERVED_ENC_MASK",
     "SHM_REF_STRUCT",
@@ -1644,6 +1841,7 @@ __all__ = [
     "STATUS_OK",
     "STATUS_PAYLOAD_TOO_LARGE",
     "STATUS_REPLAY_DETECTED",
+    "STATUS_ROUTE_FAILED",
     "SeqReplayWindow",
     "ShmRingSlab",
     "TENSOR_ENC_BF16",
@@ -1674,6 +1872,7 @@ __all__ = [
     "pack_moe_batch_payload",
     "pack_nxar_get_response",
     "pack_nxar_put_payload",
+    "pack_pipeline_forward_payload",
     "pack_prefetch_list",
     "pack_shm_ref",
     "pack_tensor_put_payload",
@@ -1686,6 +1885,7 @@ __all__ = [
     "unpack_moe_batch_payload",
     "unpack_nxar_get_response",
     "unpack_nxar_put_payload",
+    "unpack_pipeline_forward_payload",
     "unpack_prefetch_list",
     "unpack_shm_ref",
     "unpack_tensor_put_payload",

@@ -95,11 +95,12 @@ class HyperSamMemory:
     def observe_tokens(self, tokens: list[int], *, update_persistent: bool = True) -> None:
         for t in tokens:
             ti = int(t)
-            prev = self.live_sam.tokens
-            if update_persistent and len(prev) >= 2:
-                self._bump_ngram(self.ngram2, self._ngram2_best, (prev[-2], prev[-1]), ti)
-                if len(prev) >= 3:
-                    self._bump_ngram(self.ngram3, self._ngram3_best, (prev[-3], prev[-2], prev[-1]), ti)
+            if update_persistent:
+                prev = self.live_sam.tail3
+                if len(prev) >= 2:
+                    self._bump_ngram(self.ngram2, self._ngram2_best, (prev[-2], prev[-1]), ti)
+                    if len(prev) >= 3:
+                        self._bump_ngram(self.ngram3, self._ngram3_best, (prev[-3], prev[-2], prev[-1]), ti)
             self.live_sam.extend_token(ti)
 
     def propose_chain(

@@ -1,0 +1,307 @@
+#pragma once
+
+// NEXUS v37.0 SOLARIS Vendor-Agnostic GPU Backend Interface & C Plugin ABI v1.
+//
+// Decouples nexus_cloud_c_api.cpp from concrete GPU runtimes (built-in zero-SDK OpenCL 2.0,
+// optional dynamically-loaded CUDA/Vulkan plugins via nexus_gpu_{cuda,vulkan}.{dll,so}).
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace nexus::cloud {
+
+struct OpenClDeviceInfo {
+    uint32_t index = 0;
+    std::string platform_name;
+    std::string device_name;
+    std::string vendor;
+    uint32_t compute_units = 0;
+    uint32_t max_clock_mhz = 0;
+    uint64_t vram_total_bytes = 0;
+    uint64_t max_alloc_bytes = 0;
+    uint32_t pci_bus_id = 0xFFFFFFFFu;
+};
+
+struct OpenClDeviceSummary {
+    bool available = false;
+    uint32_t device_index = 0;
+    std::string platform_name;
+    std::string device_name;
+    uint32_t compute_units = 0;
+    uint32_t max_clock_mhz = 0;
+    uint64_t vram_total_bytes = 0;
+    uint64_t max_alloc_bytes = 0;
+    uint64_t vram_budget_bytes = 0;
+    uint64_t vram_used_bytes = 0;
+    uint32_t tensors_resident = 0;
+    uint64_t gemm_calls = 0;
+    uint64_t max_private_mem_spill = 0;
+    double total_gpu_ms = 0.0;
+};
+
+struct GpuTransformerLayerDesc {
+    uint64_t ln1_buf;
+    uint64_t ln2_buf;
+    uint64_t qkv_tid;      // Fused [Q; K; V] matrix (if != 0, skips separate q/k/v launches!)
+    uint64_t qkv_bias_buf; // Optional fused [qb; kb; vb]
+    uint64_t q_tid;
+    uint64_t k_tid;
+    uint64_t v_tid;
+    uint64_t o_tid;
+    uint64_t qb_buf;
+    uint64_t kb_buf;
+    uint64_t vb_buf;
+    uint64_t gate_up_tid;  // Fused [Gate; Up] matrix (if != 0, fuses gate+up into ONE launch!)
+    uint64_t gate_tid;
+    uint64_t up_tid;
+    uint64_t down_tid;
+    uint64_t kc_buf;
+    uint64_t vc_buf;
+};
+
+struct GpuTransformerWorkDesc {
+    uint64_t d_x;
+    uint64_t d_norm;
+    uint64_t d_q;
+    uint64_t d_k;
+    uint64_t d_v;
+    uint64_t d_attn;
+    uint64_t d_gate;
+    uint64_t d_up;
+    uint64_t d_logits;
+    uint64_t final_norm_buf;
+    uint64_t lm_head_tid;
+    uint32_t H;
+    uint32_t F;
+    uint32_t V;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t max_seq;
+    float eps;
+    float rope_theta;
+};
+
+struct EscRowMeta {
+    uint32_t row = 0;
+    uint32_t start_idx = 0;
+    uint32_t end_idx = 0;
+    uint32_t pad = 0;
+};
+
+struct EscEntry {
+    uint32_t col = 0;
+    uint32_t f32_bits = 0;
+};
+
+// Pre-decomposed zero-branch GPU-ready BF16-X12 descriptor (eliminates per-call CSR->COO scan!).
+// When `n_esc == 0` in the raw blob, `plane_a`/`plane_b` may be empty and callers stream from raw blob pointers.
+struct PreDecomposedNx12 {
+    uint32_t rows = 0;
+    uint32_t cols = 0;
+    uint32_t lut_u32[4]{};
+    bool has_escapes = false;
+    bool ready = false;
+    std::vector<uint8_t> plane_a;
+    std::vector<uint8_t> plane_b;
+    std::vector<EscRowMeta> esc_meta;
+    std::vector<EscEntry> esc_entries;
+    void clear() noexcept {
+        rows = 0;
+        cols = 0;
+        has_escapes = false;
+        ready = false;
+        plane_a.clear();
+        plane_b.clear();
+        esc_meta.clear();
+        esc_entries.clear();
+    }
+};
+
+class IGpuBackend {
+public:
+    virtual ~IGpuBackend() = default;
+
+    // Lifecycle & introspection
+    virtual bool init(uint32_t device_index = 0u, uint64_t vram_budget_bytes = 0ull, std::string* err_out = nullptr) = 0;
+    virtual void shutdown() noexcept = 0;
+    virtual bool is_ready() const noexcept = 0;
+    virtual OpenClDeviceSummary summary() const = 0;
+    virtual void flush() noexcept = 0;
+    virtual void finish() noexcept = 0;
+
+    // Resident BF16-X12 weight & linear operations
+    virtual bool put_tensor_bf16(uint64_t tensor_id,
+                                 const uint16_t* src_bf16,
+                                 uint32_t rows,
+                                 uint32_t cols,
+                                 std::string* err_out = nullptr) = 0;
+    virtual bool put_tensor_nx12(uint64_t tensor_id,
+                                 const uint8_t* nx12_blob,
+                                 size_t nx12_bytes,
+                                 std::string* err_out = nullptr) = 0;
+    virtual bool has_tensor(uint64_t tensor_id) const noexcept = 0;
+    virtual void remove_tensor(uint64_t tensor_id) noexcept = 0;
+    virtual bool set_tensor_bias(uint64_t tensor_id,
+                                 const float* bias_f32,
+                                 uint32_t rows,
+                                 std::string* err_out = nullptr) = 0;
+
+    virtual bool linear_host(uint64_t tensor_id,
+                             const float* x_f32,
+                             float* y_f32,
+                             uint32_t M,
+                             uint32_t N,
+                             uint32_t K,
+                             const float* bias_f32 = nullptr,
+                             std::string* err_out = nullptr) = 0;
+    virtual bool linear_host_begin(uint64_t tensor_id,
+                                   const float* x_f32,
+                                   uint32_t M,
+                                   uint32_t N,
+                                   uint32_t K,
+                                   std::string* err_out = nullptr) = 0;
+    virtual bool linear_host_end(float* y_f32,
+                                 uint32_t M,
+                                 uint32_t N,
+                                 std::string* err_out = nullptr) = 0;
+    virtual bool linear_host_bf16io(uint64_t tensor_id,
+                                    const uint16_t* x_bf16,
+                                    uint16_t* y_bf16,
+                                    uint32_t M,
+                                    uint32_t N,
+                                    uint32_t K,
+                                    std::string* err_out = nullptr) = 0;
+
+    // Device buffers (FP32 & BF16)
+    virtual uint64_t create_f32_buffer(size_t num_floats, const float* initial_data = nullptr, std::string* err_out = nullptr) = 0;
+    virtual bool write_f32_buffer(uint64_t buf_id, size_t offset_floats, const float* src, size_t count) noexcept = 0;
+    virtual bool read_f32_buffer(uint64_t buf_id, size_t offset_floats, float* dst, size_t count) noexcept = 0;
+    virtual void destroy_buffer(uint64_t buf_id) noexcept = 0;
+
+    virtual uint64_t create_bf16_buffer(size_t num_elems, const uint16_t* initial_data = nullptr, std::string* err_out = nullptr) = 0;
+    virtual bool write_bf16_buffer(uint64_t buf_id, size_t offset_elems, const uint16_t* src, size_t count) noexcept = 0;
+    virtual bool read_bf16_buffer(uint64_t buf_id, size_t offset_elems, uint16_t* dst, size_t count) noexcept = 0;
+    virtual void destroy_bf16_buffer(uint64_t buf_id) noexcept = 0;
+
+    // Resident quantized weight support (qtype 2 = Q4_0, 8 = Q8_0)
+    virtual bool put_tensor_quant(uint64_t tensor_id,
+                                  int32_t qtype,
+                                  const uint8_t* data_ptr,
+                                  uint64_t data_bytes,
+                                  uint32_t rows,
+                                  uint32_t cols,
+                                  std::string* err_out = nullptr) = 0;
+    virtual bool linear_quant_host(uint64_t tensor_id,
+                                   const float* x_f32,
+                                   float* y_f32,
+                                   uint32_t M,
+                                   uint32_t N,
+                                   uint32_t K,
+                                   std::string* err_out = nullptr) = 0;
+    virtual bool linear_quant_host_begin(uint64_t tensor_id,
+                                         const float* x_f32,
+                                         uint32_t M,
+                                         uint32_t N,
+                                         uint32_t K,
+                                         std::string* err_out = nullptr) = 0;
+    virtual bool linear_quant_host_end(float* y_f32,
+                                       uint32_t M,
+                                       uint32_t N,
+                                       std::string* err_out = nullptr) = 0;
+    virtual bool linear_quant_dev(uint64_t tensor_id,
+                                  uint64_t d_x_buf,
+                                  uint64_t d_y_buf,
+                                  uint32_t M,
+                                  uint32_t N,
+                                  uint32_t K,
+                                  uint64_t d_bias_or_zero = 0ull,
+                                  bool add_to_y = false,
+                                  std::string* err_out = nullptr) = 0;
+    virtual bool has_quant_tensor(uint64_t tensor_id) const noexcept = 0;
+    virtual void remove_quant_tensor(uint64_t tensor_id) noexcept = 0;
+
+    // Optional streaming, device-resident ops, fused FFN blocks/chains, & Transformer forward
+    virtual bool stream_linear_nx12_host(uint64_t, const uint8_t*, size_t, const float*, float*,
+                                         uint32_t, uint32_t, uint32_t, uint32_t = 0u, uint32_t = 0u,
+                                         std::string* = nullptr) { return false; }
+    virtual bool stream_linear_predec_host(uint64_t, const PreDecomposedNx12&, const uint8_t*, size_t,
+                                           const float*, float*, uint32_t, uint32_t, uint32_t,
+                                           uint32_t = 0u, uint32_t = 0u, std::string* = nullptr) { return false; }
+    virtual bool stream_linear_nx12_bf16io(uint64_t, const uint8_t*, size_t, const uint16_t*, uint16_t*,
+                                           uint32_t, uint32_t, uint32_t, const float* = nullptr,
+                                           uint32_t = 0u, uint32_t = 0u, std::string* = nullptr) { return false; }
+    virtual bool stream_linear_predec_bf16io(uint64_t, const PreDecomposedNx12&, const uint8_t*, size_t,
+                                             const uint16_t*, uint16_t*, uint32_t, uint32_t, uint32_t,
+                                             const float* = nullptr, uint32_t = 0u, uint32_t = 0u,
+                                             std::string* = nullptr) { return false; }
+    virtual bool prefetch_stream_predec(uint64_t, const PreDecomposedNx12&, const uint8_t* = nullptr,
+                                        size_t = 0u, uint64_t = 0ull) { return false; }
+    virtual bool prefetch_stream_nx12(uint64_t, const uint8_t*, size_t, uint64_t = 0ull) { return false; }
+
+    virtual bool linear_dev_bf16(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t,
+                                 uint64_t = 0ull, int32_t = 0, bool = false, std::string* = nullptr) { return false; }
+    virtual bool stream_linear_predec_dev_bf16(uint64_t, const PreDecomposedNx12&, const uint8_t*, size_t,
+                                               uint64_t, uint64_t, uint32_t, uint32_t, uint32_t,
+                                               const float* = nullptr, int32_t = 0, bool = false,
+                                               std::string* = nullptr) { return false; }
+    virtual bool stream_linear_nx12_dev_bf16(uint64_t, const uint8_t*, size_t,
+                                             uint64_t, uint64_t, uint32_t, uint32_t, uint32_t,
+                                             const float* = nullptr, int32_t = 0, bool = false,
+                                             std::string* = nullptr) { return false; }
+    virtual bool gelu_bf16_dev(uint64_t, uint64_t, uint32_t) { return false; }
+    virtual bool silu_mul_add_k_bf16_dev(uint64_t, uint64_t, uint32_t, uint32_t, float) { return false; }
+    virtual bool add_inplace_bf16_dev(uint64_t, uint64_t, uint32_t) { return false; }
+    virtual bool copy_strided_bf16_dev(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
+
+    virtual bool linear_dev(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t,
+                            uint64_t = 0ull, bool = false, std::string* = nullptr) { return false; }
+    virtual bool rmsnorm_dev(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, float) { return false; }
+    virtual bool rope_and_kv_write_dev(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                       uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float) { return false; }
+    virtual bool gqa_attention_dev(uint64_t, uint64_t, uint64_t, uint64_t,
+                                   uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
+    virtual bool silu_mul_dev(uint64_t, uint64_t, uint64_t, uint32_t) { return false; }
+    virtual bool add_inplace_dev(uint64_t, uint64_t, uint32_t) { return false; }
+    virtual bool argmax_rows_dev(uint64_t, uint32_t, uint32_t, int32_t*) { return false; }
+
+    virtual int32_t ffn_block_quant_f32(uint64_t, const float*, uint64_t, uint64_t, uint64_t,
+                                        const float*, float*, uint32_t, uint32_t, uint32_t, float,
+                                        std::string* = nullptr) { return -1; }
+    virtual int32_t ffn_block_bf16_x12_f32(uint64_t, const float*, uint64_t, uint64_t, uint64_t,
+                                           const float*, float*, uint32_t, uint32_t, uint32_t, float,
+                                           std::string* = nullptr) { return -1; }
+    virtual int32_t ffn_block_bf16_x12_bf16io(uint64_t, const float*, uint64_t, uint64_t, uint64_t,
+                                              const uint16_t*, uint16_t*, uint32_t, uint32_t, uint32_t, float,
+                                              std::string* = nullptr) { return -1; }
+    virtual int32_t ffn_block_quant_dev(uint64_t, uint64_t, uint64_t, uint64_t,
+                                        uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, float,
+                                        std::string* = nullptr) { return -1; }
+    virtual int32_t ffn_block_bf16_x12_dev_bf16(uint64_t, uint64_t, uint64_t, uint64_t,
+                                                uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, float,
+                                                std::string* = nullptr) { return -1; }
+
+    virtual int32_t ffn_chain_quant_f32(uint32_t, const uint64_t*, const float* const*,
+                                        const uint64_t*, const uint64_t*, const uint64_t*,
+                                        const float*, float*, uint32_t, uint32_t, uint32_t, float,
+                                        std::string* = nullptr) { return -1; }
+    virtual int32_t ffn_chain_bf16_x12_f32(const uint32_t*, const uint32_t*, const uint32_t*,
+                                           const uint64_t*, const float* const*, uint32_t,
+                                           uint32_t, uint32_t, uint32_t, float,
+                                           const float*, float*, std::string* = nullptr) { return -1; }
+
+    virtual bool transformer_forward_argmax(const GpuTransformerLayerDesc*, uint32_t,
+                                            const GpuTransformerWorkDesc&, const float*,
+                                            uint32_t, uint32_t, bool, int32_t*,
+                                            std::string* = nullptr) { return false; }
+};
+
+// C Plugin ABI v1 for optional dynamically-loaded GPU backends (nexus_gpu_cuda / nexus_gpu_vulkan).
+// Plugins export `nexus_gpu_plugin_create` and `nexus_gpu_plugin_destroy` with C linkage.
+constexpr uint32_t kNexusGpuPluginAbiVersion = 1u;
+using PfnNexusGpuPluginCreate = IGpuBackend* (*)(uint32_t abi_version);
+using PfnNexusGpuPluginDestroy = void (*)(IGpuBackend* backend);
+
+}  // namespace nexus::cloud

@@ -171,6 +171,8 @@ class PeerConnection:
     last_telemetry: dict[str, Any] = field(default_factory=dict)
     shm_doorbell_id: str = ""
     last_crdt_digest: str = ""
+    expected_crdt_digest: str = ""
+    peer_boot_id: str = ""
 
 
 class NexusCloudCoordinator:
@@ -274,8 +276,6 @@ class NexusCloudCoordinator:
         )
         peer.reader_task = asyncio.create_task(self._peer_reader_loop(peer))
         self.peers[node_id] = peer
-        if peer.same_host:
-            self._ensure_shm_tx()
         if self.require_auth:
             await self.authenticate_peer(node_id, timeout=timeout)
         _crdt_upsert_peer_safe(self.crdt, node_id, {"node_id": node_id, "host": host, "port": port, "alive": True})
@@ -481,7 +481,9 @@ class NexusCloudCoordinator:
                 if not rsp_hdr.is_shm_ref:
                     return None
                 s_name, s_off, s_len = unpack_shm_ref(body_ref)
-                rx_shm_slab = open_cached_shm(self._shm_rx_cache, s_name)
+                rx_shm_slab = open_cached_shm(
+                    self._shm_rx_cache, s_name, peer_boot_id=peer.peer_boot_id or None
+                )
                 rx_shm_off = s_off
                 resolved_shm = rx_shm_slab.read_view(s_off, s_len)
                 return resolved_shm
@@ -503,7 +505,9 @@ class NexusCloudCoordinator:
             if rsp_hdr.is_shm_ref:
                 if resolved_shm is None:
                     s_name, s_off, s_len = unpack_shm_ref(rsp_body)
-                    rx_shm_slab = open_cached_shm(self._shm_rx_cache, s_name)
+                    rx_shm_slab = open_cached_shm(
+                        self._shm_rx_cache, s_name, peer_boot_id=peer.peer_boot_id or None
+                    )
                     rx_shm_off = s_off
                     resolved_shm = rx_shm_slab.read_view(s_off, s_len)
                 if rsp_hdr.flags & FLAG_ERR:
@@ -576,8 +580,8 @@ class NexusCloudCoordinator:
             "host_boot_id": HOST_BOOT_ID,
             "local_host": is_local,
         }
-        if is_local:
-            req["shm_tx_name"] = self._ensure_shm_tx().name
+        if is_local and self._shm_tx is not None and not self._shm_tx._closed:
+            req["shm_tx_name"] = self._shm_tx.name
         init_crdt = _crdt_snapshot_safe(self.crdt)
         if isinstance(init_crdt, dict) and 0 < len(init_crdt) <= 16:
             req["crdt_entries"] = init_crdt
@@ -624,11 +628,14 @@ class NexusCloudCoordinator:
         neg_scheme = str(rsp.get("mac_scheme", "hmac_sha256"))
         peer.mac_scheme = "aes_gmac" if (neg_scheme == "aes_gmac" and aes_gmac_available()) else "hmac_sha256"
         peer.same_host = bool(rsp.get("same_host", False) and peer.host in LOCAL_HOST_NAMES)
+        peer.peer_boot_id = str(rsp.get("host_boot_id", ""))
         if peer.same_host:
             shm_rx_name = rsp.get("shm_tx_name")
             if shm_rx_name:
                 try:
-                    open_cached_shm(self._shm_rx_cache, str(shm_rx_name))
+                    open_cached_shm(
+                        self._shm_rx_cache, str(shm_rx_name), peer_boot_id=peer.peer_boot_id or None
+                    )
                 except Exception:
                     pass
             db_id = str(rsp.get("shm_doorbell_id", ""))
@@ -651,6 +658,11 @@ class NexusCloudCoordinator:
         crdt_entries = rsp.get("crdt_entries")
         if isinstance(crdt_entries, dict) and crdt_entries:
             _crdt_merge_safe(self.crdt, crdt_entries)
+        init_crdt_ok = isinstance(init_crdt, dict) and len(init_crdt) <= 16
+        if init_crdt_ok and (crdt_entries is None or isinstance(crdt_entries, dict)):
+            peer.expected_crdt_digest = peer.last_crdt_digest
+        else:
+            peer.expected_crdt_digest = _crdt_digest_safe(self.crdt)
         return rsp
 
     def select_peer_po2c(self, candidates: Sequence[str] | None = None) -> str:

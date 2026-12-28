@@ -30,6 +30,10 @@ struct Nxc2WorkerConfig {
     size_t ram_budget_bytes = 4096ull * 1024ull * 1024ull;  // Default 4 GiB virtual cloud RAM pool
     uint32_t compute_threads = 0;    // 0 = auto hardware_concurrency
     bool verbose = false;
+    bool require_auth = false;
+    std::string cluster_secret;
+    std::string node_id = "nx-cpp-worker";
+    uint32_t rpc_timeout_ms = 5000u;
 };
 
 struct Nxc2WorkerRuntimeStats {

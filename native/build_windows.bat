@@ -29,11 +29,39 @@ if not defined VCVARS (
 call "%VCVARS%" >nul
 if errorlevel 1 exit /b %errorlevel%
 
+set "EXTRA_DEFS="
+set "EXTRA_OBJS="
+
+echo === Probing isolated AVX-VNNI kernel TU ===
+cl /nologo /std:c++20 /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /arch:AVX2 /DNEXUS_ENABLE_AVXVNNI_KERNELS=1 /c ^
+   "%SCRIPT_DIR%nexus_quant_avxvnni.cpp" ^
+   /Fo:"%BUILD_DIR%\nexus_quant_avxvnni.obj" >nul 2>&1
+if not errorlevel 1 (
+    set "EXTRA_DEFS=!EXTRA_DEFS! /DNEXUS_ENABLE_AVXVNNI_KERNELS=1"
+    set "EXTRA_OBJS=!EXTRA_OBJS! "%BUILD_DIR%\nexus_quant_avxvnni.obj""
+    echo   AVX-VNNI: enabled
+) else (
+    echo   AVX-VNNI: skipped ^(compiler unsupported^)
+)
+
+echo === Probing isolated AVX-512 VNNI kernel TU ===
+cl /nologo /std:c++20 /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /arch:AVX512 /DNEXUS_ENABLE_AVX512VNNI_KERNELS=1 /c ^
+   "%SCRIPT_DIR%nexus_quant_avx512vnni.cpp" ^
+   /Fo:"%BUILD_DIR%\nexus_quant_avx512vnni.obj" >nul 2>&1
+if not errorlevel 1 (
+    set "EXTRA_DEFS=!EXTRA_DEFS! /DNEXUS_ENABLE_AVX512VNNI_KERNELS=1"
+    set "EXTRA_OBJS=!EXTRA_OBJS! "%BUILD_DIR%\nexus_quant_avx512vnni.obj""
+    echo   AVX-512 VNNI: enabled
+) else (
+    echo   AVX-512 VNNI: skipped ^(compiler unsupported^)
+)
+
 echo === Building nexus_core.dll (MSVC C++20 AVX2+FMA+F16C) ===
-cl /nologo /std:c++20 /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /arch:AVX2 /DNEXUS_BUILD_DLL /LD ^
+cl /nologo /std:c++20 /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /arch:AVX2 /DNEXUS_BUILD_DLL !EXTRA_DEFS! /LD ^
    "%SCRIPT_DIR%nexus_xplane.cpp" "%SCRIPT_DIR%nexus_quant_kernels.cpp" ^
    "%SCRIPT_DIR%nexus_kv_kernels.cpp" "%SCRIPT_DIR%nexus_nexter.cpp" ^
    "%SCRIPT_DIR%nexus_guard.cpp" "%SCRIPT_DIR%nexus_ggml_bridge.cpp" ^
+   "%SCRIPT_DIR%nexus_sam.cpp" !EXTRA_OBJS! ^
    /Fo:"%BUILD_DIR%\\" ^
    /Fe:"%BUILD_DIR%\nexus_core.dll"
 if errorlevel 1 exit /b %errorlevel%

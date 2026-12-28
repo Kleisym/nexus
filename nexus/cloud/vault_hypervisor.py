@@ -120,6 +120,7 @@ class NexusVaultHypervisor:
         remote_vault_base_url: str = "",
         prefetch_workers: int = 2,
         on_evict: Callable[[str], None] | None = None,
+        fresh_dir: bool = False,
     ) -> None:
         self.vault_dir = vault_dir
         self.data_path = os.path.join(vault_dir, "nexus_vault.bin")
@@ -161,7 +162,10 @@ class NexusVaultHypervisor:
         self._prefetch_workers = max(1, int(prefetch_workers))
         self._io_pool: concurrent.futures.ThreadPoolExecutor | None = None
         self._data_fp: Any = None
-        self._data_size: int = os.path.getsize(self.data_path) if os.path.exists(self.data_path) else 0
+        if fresh_dir:
+            self._data_size: int = 0
+        else:
+            self._data_size = os.path.getsize(self.data_path) if os.path.exists(self.data_path) else 0
         self._logical_data_end: int = self._data_size
         self._wb_lock = threading.Lock()
         self._wb_cv = threading.Condition(self._wb_lock)
@@ -184,7 +188,8 @@ class NexusVaultHypervisor:
         self.entropy_bypass_count: int = 0
         self.tier_migrations: int = 0
 
-        self._load_index()
+        if not fresh_dir:
+            self._load_index()
 
     def _ensure_vault_dir(self) -> None:
         os.makedirs(self.vault_dir, exist_ok=True)

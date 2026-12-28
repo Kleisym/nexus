@@ -1,60 +1,38 @@
-#include <algorithm>
-#include <cstdint>
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
-using NexusSrvSock = SOCKET;
-static constexpr NexusSrvSock kSrvInvalidSock = INVALID_SOCKET;
-static inline void nexus_srv_close_sock(NexusSrvSock s) noexcept { ::closesocket(s); }
-static inline void nexus_srv_shutdown_sock(NexusSrvSock s) noexcept { ::shutdown(s, SD_BOTH); }
-static inline void nexus_srv_pause() noexcept { _mm_pause(); }
-#else
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/mman.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#if defined(__x86_64__) || defined(__i386__)
-#include <immintrin.h>
-static inline void nexus_srv_pause() noexcept { _mm_pause(); }
-#elif defined(__aarch64__) || defined(__arm__)
-static inline void nexus_srv_pause() noexcept { asm volatile("yield" ::: "memory"); }
-#else
-static inline void nexus_srv_pause() noexcept {}
-#endif
-using NexusSrvSock = int;
-static constexpr NexusSrvSock kSrvInvalidSock = -1;
-static inline void nexus_srv_close_sock(NexusSrvSock s) noexcept { ::close(s); }
-static inline void nexus_srv_shutdown_sock(NexusSrvSock s) noexcept { ::shutdown(s, SHUT_RDWR); }
-#endif
-
+#include "cloud/nexus_sock_util.hpp"
 #include "cloud/nexus_worker_server.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <list>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <shared_mutex>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
+#include "klt3/crc32_sha256.hpp"
 #include "klt3/nexus_bf16_x12.hpp"
 
 namespace nexus::cloud {
@@ -63,6 +41,44 @@ namespace {
 
 using SteadyClock = std::chrono::steady_clock;
 
+// Optional Nxc2WorkerConfig field adapters (compile cleanly with or without extended header fields)
+template <typename C>
+bool cfg_require_auth(const C& c) noexcept {
+    if constexpr (requires { c.require_auth; }) {
+        return static_cast<bool>(c.require_auth);
+    } else {
+        const char* env = std::getenv("NEXUS_REQUIRE_AUTH");
+        return env != nullptr && env[0] == '1';
+    }
+}
+
+template <typename C>
+std::string cfg_cluster_secret(const C& c) {
+    if constexpr (requires { c.cluster_secret; }) {
+        if (!c.cluster_secret.empty()) return c.cluster_secret;
+    }
+    const char* env = std::getenv("NEXUS_CLUSTER_SECRET");
+    return (env != nullptr) ? std::string(env) : std::string{};
+}
+
+template <typename C>
+std::string cfg_node_id(const C& c) {
+    if constexpr (requires { c.node_id; }) {
+        if (!c.node_id.empty()) return c.node_id;
+    }
+    const char* env = std::getenv("NEXUS_NODE_ID");
+    return (env != nullptr && env[0] != '\0') ? std::string(env) : std::string("cpp-worker");
+}
+
+template <typename C>
+uint32_t cfg_rpc_timeout_ms(const C& c) noexcept {
+    if constexpr (requires { c.rpc_timeout_ms; }) {
+        return (c.rpc_timeout_ms > 0u) ? c.rpc_timeout_ms : 5000u;
+    } else {
+        return 5000u;
+    }
+}
+
 inline float bf16_u16_to_f32_scalar(uint16_t u) noexcept {
     const uint32_t bits = static_cast<uint32_t>(u) << 16u;
     float f = 0.0f;
@@ -70,39 +86,1026 @@ inline float bf16_u16_to_f32_scalar(uint16_t u) noexcept {
     return f;
 }
 
-bool recv_exact_sock(NexusSrvSock s, void* dst, size_t n) noexcept {
-    auto* p = static_cast<uint8_t*>(dst);
-    size_t got = 0;
-    while (got < n) {
-        const size_t want = std::min<size_t>(n - got, 1u << 20);
-#ifdef _WIN32
-        const int r = ::recv(s, reinterpret_cast<char*>(p + got), static_cast<int>(want), 0);
-#else
-        const ssize_t r = ::recv(s, p + got, want, 0);
-#endif
-        if (r <= 0) return false;
-        got += static_cast<size_t>(r);
+inline uint16_t f32_to_bf16_rne(float f) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(uint32_t));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<uint16_t>((u >> 16u) | 0x0040u);
+    }
+    const uint32_t lsb = (u >> 16u) & 1u;
+    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16u);
+}
+
+inline uint64_t fnv1a_64(const std::string& s) noexcept {
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 0x100000001B3ull;
+    }
+    return h;
+}
+
+inline double unix_now_s() noexcept {
+    return std::chrono::duration<double>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+// ============================================================================
+// Clean-room Crypto Helpers (reusing klt3::Sha256 & klt3::crc32_compute)
+// ============================================================================
+
+std::array<uint8_t, 32> sha256_bytes(const void* data, size_t len) noexcept {
+    klt3::Sha256 h;
+    if (data && len > 0u) h.update(data, len);
+    return h.finalize();
+}
+
+std::array<uint8_t, 32> hmac_sha256_2(const uint8_t* key, size_t key_len,
+                                      const void* part1, size_t len1,
+                                      const void* part2, size_t len2) noexcept {
+    uint8_t kblock[64]{};
+    if (key_len > 64u) {
+        const auto hk = sha256_bytes(key, key_len);
+        std::memcpy(kblock, hk.data(), 32u);
+    } else if (key && key_len > 0u) {
+        std::memcpy(kblock, key, key_len);
+    }
+    uint8_t ipad[64];
+    uint8_t opad[64];
+    for (size_t i = 0; i < 64u; ++i) {
+        ipad[i] = static_cast<uint8_t>(kblock[i] ^ 0x36u);
+        opad[i] = static_cast<uint8_t>(kblock[i] ^ 0x5Cu);
+    }
+    klt3::Sha256 inner;
+    inner.update(ipad, 64u);
+    if (part1 && len1 > 0u) inner.update(part1, len1);
+    if (part2 && len2 > 0u) inner.update(part2, len2);
+    const auto ih = inner.finalize();
+
+    klt3::Sha256 outer;
+    outer.update(opad, 64u);
+    outer.update(ih.data(), ih.size());
+    return outer.finalize();
+}
+
+std::array<uint8_t, 32> hmac_sha256(const uint8_t* key, size_t key_len,
+                                    const void* data, size_t len) noexcept {
+    return hmac_sha256_2(key, key_len, data, len, nullptr, 0u);
+}
+
+std::array<uint8_t, 32> hkdf_sha256_32(const uint8_t* ikm, size_t ikm_len,
+                                       const uint8_t* salt, size_t salt_len,
+                                       const uint8_t* info, size_t info_len) noexcept {
+    const uint8_t zero_salt[32]{};
+    const uint8_t* eff_salt = (salt && salt_len > 0u) ? salt : zero_salt;
+    const size_t eff_salt_len = (salt && salt_len > 0u) ? salt_len : 32u;
+    const auto prk = hmac_sha256(eff_salt, eff_salt_len, ikm, ikm_len);
+    const uint8_t one = 1u;
+    return hmac_sha256_2(prk.data(), prk.size(), info, info_len, &one, 1u);
+}
+
+bool consttime_eq(const uint8_t* a, const uint8_t* b, size_t n) noexcept {
+    uint8_t diff = 0u;
+    for (size_t i = 0; i < n; ++i) {
+        diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+    }
+    return diff == 0u;
+}
+
+bool hex_to_bytes(const std::string& hex, std::vector<uint8_t>& out) {
+    if ((hex.size() & 1u) != 0u) return false;
+    out.resize(hex.size() / 2u);
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < out.size(); ++i) {
+        const int hi = nib(hex[2u * i]);
+        const int lo = nib(hex[2u * i + 1u]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
     }
     return true;
 }
 
-bool send_exact_sock(NexusSrvSock s, const void* src, size_t n) noexcept {
-    const auto* p = static_cast<const uint8_t*>(src);
-    size_t sent = 0;
-    while (sent < n) {
-        const size_t want = std::min<size_t>(n - sent, 1u << 20);
-#ifdef _WIN32
-        const int r = ::send(s, reinterpret_cast<const char*>(p + sent), static_cast<int>(want), 0);
-#elif defined(MSG_NOSIGNAL)
-        const ssize_t r = ::send(s, p + sent, want, MSG_NOSIGNAL);
-#else
-        const ssize_t r = ::send(s, p + sent, want, 0);
-#endif
-        if (r <= 0) return false;
-        sent += static_cast<size_t>(r);
+std::string base64_encode(const uint8_t* data, size_t len) {
+    static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2u) / 3u) * 4u);
+    size_t i = 0;
+    while (i + 2u < len) {
+        const uint32_t v = (static_cast<uint32_t>(data[i]) << 16u) |
+                           (static_cast<uint32_t>(data[i + 1u]) << 8u) |
+                           static_cast<uint32_t>(data[i + 2u]);
+        out.push_back(kTab[(v >> 18u) & 63u]);
+        out.push_back(kTab[(v >> 12u) & 63u]);
+        out.push_back(kTab[(v >> 6u) & 63u]);
+        out.push_back(kTab[v & 63u]);
+        i += 3u;
+    }
+    if (i < len) {
+        const uint32_t v = (static_cast<uint32_t>(data[i]) << 16u) |
+                           ((i + 1u < len) ? (static_cast<uint32_t>(data[i + 1u]) << 8u) : 0u);
+        out.push_back(kTab[(v >> 18u) & 63u]);
+        out.push_back(kTab[(v >> 12u) & 63u]);
+        out.push_back((i + 1u < len) ? kTab[(v >> 6u) & 63u] : '=');
+        out.push_back('=');
+    }
+    return out;
+}
+
+void random_bytes(uint8_t* dst, size_t n) {
+    static std::mutex rng_mu;
+    static std::atomic<uint64_t> counter{1};
+    std::lock_guard<std::mutex> lk(rng_mu);
+    std::random_device rd;
+    uint64_t mix = static_cast<uint64_t>(SteadyClock::now().time_since_epoch().count()) ^
+                   (counter.fetch_add(1u, std::memory_order_relaxed) * 0x9E3779B97F4A7C15ull) ^
+                   static_cast<uint64_t>(nexus_get_pid());
+    for (size_t i = 0; i < n; ++i) {
+        if ((i & 3u) == 0u) {
+            mix ^= static_cast<uint64_t>(rd()) + 0x9E3779B97F4A7C15ull + (mix << 6u) + (mix >> 2u);
+        }
+        dst[i] = static_cast<uint8_t>((mix >> ((i & 3u) * 8u)) & 0xFFu);
+    }
+}
+
+std::string random_hex(size_t n_bytes) {
+    std::vector<uint8_t> buf(n_bytes);
+    random_bytes(buf.data(), buf.size());
+    return klt3::bytes_to_hex(buf.data(), buf.size());
+}
+
+#pragma pack(push, 1)
+struct Nxc2AuthAad {
+    uint32_t magic;
+    uint8_t  op;
+    uint64_t req_id;
+    uint32_t layer_id;
+    uint32_t expert_id;
+    uint32_t m_tokens;
+    uint32_t hidden_dim;
+    uint32_t ffn_dim;
+    uint32_t n_routes;
+    uint16_t status;
+    uint64_t aux_u64;
+};
+#pragma pack(pop)
+static_assert(sizeof(Nxc2AuthAad) == 47u, "Nxc2AuthAad must match Python <IBQIIIIIIHQ (47B)");
+
+Nxc2AuthAad make_auth_aad(const Nxc2Header& h) noexcept {
+    Nxc2AuthAad a{};
+    a.magic = h.magic;
+    a.op = h.op;
+    a.req_id = h.req_id;
+    a.layer_id = h.layer_id;
+    a.expert_id = h.expert_id;
+    a.m_tokens = h.m_tokens;
+    a.hidden_dim = h.hidden_dim;
+    a.ffn_dim = h.ffn_dim;
+    a.n_routes = h.n_routes;
+    a.status = h.status;
+    a.aux_u64 = h.aux_u64;
+    return a;
+}
+
+// 1024-bit sliding replay window matching Python SeqReplayWindow
+class SeqReplayWindow {
+public:
+    bool check_and_record(uint64_t req_id) noexcept {
+        if (req_id == 0u) return false;
+        if (max_id_ == 0u) {
+            max_id_ = req_id;
+            bits_[0] = 1ull;
+            return true;
+        }
+        if (req_id > max_id_) {
+            const uint64_t shift = req_id - max_id_;
+            if (shift >= 1024u) {
+                bits_.fill(0ull);
+            } else {
+                const size_t wshift = static_cast<size_t>(shift / 64u);
+                const unsigned bshift = static_cast<unsigned>(shift % 64u);
+                for (int i = 15; i >= 0; --i) {
+                    const int src = i - static_cast<int>(wshift);
+                    if (src < 0) {
+                        bits_[static_cast<size_t>(i)] = 0ull;
+                    } else {
+                        uint64_t v = bits_[static_cast<size_t>(src)] << bshift;
+                        if (bshift > 0u && src > 0) {
+                            v |= bits_[static_cast<size_t>(src - 1)] >> (64u - bshift);
+                        }
+                        bits_[static_cast<size_t>(i)] = v;
+                    }
+                }
+            }
+            bits_[0] |= 1ull;
+            max_id_ = req_id;
+            return true;
+        }
+        const uint64_t delta = max_id_ - req_id;
+        if (delta >= 1024u) return false;
+        const size_t wi = static_cast<size_t>(delta / 64u);
+        const uint64_t mask = 1ull << static_cast<unsigned>(delta % 64u);
+        if ((bits_[wi] & mask) != 0ull) return false;
+        bits_[wi] |= mask;
+        return true;
+    }
+
+    void reset() noexcept {
+        max_id_ = 0u;
+        bits_.fill(0ull);
+    }
+
+private:
+    uint64_t max_id_ = 0u;
+    std::array<uint64_t, 16> bits_{};
+};
+
+// Thread-safe TTL-first fail-closed nonce ReplayGuard
+class ReplayGuard {
+public:
+    explicit ReplayGuard(double window_s = 300.0, size_t max_entries = 65536u)
+        : window_s_(window_s), max_entries_(std::max<size_t>(64u, max_entries)) {}
+
+    bool check_and_record(const std::string& nonce, double ts) {
+        if (nonce.empty()) return false;
+        const double now = unix_now_s();
+        if (std::fabs(now - ts) > window_s_) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (seen_.size() >= max_entries_) {
+            const double cutoff = now - window_s_;
+            for (auto it = seen_.begin(); it != seen_.end();) {
+                if (it->second <= cutoff) {
+                    it = seen_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (seen_.find(nonce) != seen_.end()) return false;
+        if (seen_.size() >= max_entries_) return false;
+        seen_.emplace(nonce, ts);
+        return true;
+    }
+
+private:
+    double window_s_;
+    size_t max_entries_;
+    std::mutex mu_;
+    std::unordered_map<std::string, double> seen_;
+};
+
+const char* op_required_scope(Nxc2Op op) noexcept {
+    switch (op) {
+        case Nxc2Op::Ping:
+        case Nxc2Op::PeerTelemetry:
+        case Nxc2Op::ShardStatus:
+        case Nxc2Op::StatusBitset:
+        case Nxc2Op::NxarGet:
+        case Nxc2Op::TensorPull:
+        case Nxc2Op::CapRenew:
+            return "read";
+        case Nxc2Op::TensorPut:
+        case Nxc2Op::ExpertPut:
+        case Nxc2Op::NxarPut:
+            return "write";
+        case Nxc2Op::PrefetchHint:
+        case Nxc2Op::DenseLinear:
+        case Nxc2Op::MoeBatch:
+        case Nxc2Op::NexterJob:
+        case Nxc2Op::PipelineForward:
+            return "compute";
+        case Nxc2Op::CrdtGossip:
+            return "mesh";
+        case Nxc2Op::TierMigrate:
+        case Nxc2Op::Shutdown:
+            return "admin";
+        default:
+            return "admin";
+    }
+}
+
+struct ConnSession {
+    bool authenticated = false;
+    std::array<uint8_t, 32> session_key{};
+    std::string mac_scheme = "hmac_sha256";
+    SeqReplayWindow req_replay{};
+    std::string peer_node_id;
+    bool same_host = false;
+    double cap_expires_at = 0.0;
+    std::vector<std::string> cap_scopes;
+
+    bool cap_allows(const char* scope) const noexcept {
+        if (unix_now_s() > cap_expires_at) return false;
+        for (const auto& s : cap_scopes) {
+            if (s == "*" || s == scope) return true;
+        }
+        return false;
+    }
+};
+
+// ============================================================================
+// Minimal Strict JSON Helpers (zero external deps)
+// ============================================================================
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 2u);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+void json_skip_ws(const std::string& s, size_t& i) noexcept {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+}
+
+bool json_parse_string(const std::string& s, size_t& i, std::string& out) {
+    json_skip_ws(s, i);
+    if (i >= s.size() || s[i] != '"') return false;
+    ++i;
+    out.clear();
+    while (i < s.size()) {
+        const char c = s[i++];
+        if (c == '"') return true;
+        if (c == '\\') {
+            if (i >= s.size()) return false;
+            const char e = s[i++];
+            switch (e) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'u': {
+                    if (i + 4u > s.size()) return false;
+                    uint32_t cp = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        const char hc = s[i++];
+                        cp <<= 4u;
+                        if (hc >= '0' && hc <= '9') cp |= static_cast<uint32_t>(hc - '0');
+                        else if (hc >= 'a' && hc <= 'f') cp |= static_cast<uint32_t>(hc - 'a' + 10);
+                        else if (hc >= 'A' && hc <= 'F') cp |= static_cast<uint32_t>(hc - 'A' + 10);
+                        else return false;
+                    }
+                    if (cp < 0x80u) out.push_back(static_cast<char>(cp));
+                    else out.push_back('?');
+                    break;
+                }
+                default: return false;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+bool json_skip_value(const std::string& s, size_t& i) {
+    json_skip_ws(s, i);
+    if (i >= s.size()) return false;
+    const char c = s[i];
+    if (c == '"') {
+        std::string tmp;
+        return json_parse_string(s, i, tmp);
+    }
+    if (c == '{' || c == '[') {
+        const char close_c = (c == '{') ? '}' : ']';
+        ++i;
+        int depth = 1;
+        bool in_str = false;
+        while (i < s.size() && depth > 0) {
+            const char ch = s[i++];
+            if (in_str) {
+                if (ch == '\\') {
+                    if (i < s.size()) ++i;
+                } else if (ch == '"') {
+                    in_str = false;
+                }
+            } else {
+                if (ch == '"') in_str = true;
+                else if (ch == c) ++depth;
+                else if (ch == close_c) --depth;
+            }
+        }
+        return depth == 0;
+    }
+    while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
+           s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n') {
+        ++i;
     }
     return true;
 }
+
+// Parse top-level JSON object into map<key, raw_value_slice>.
+bool json_parse_object(const std::string& s, std::unordered_map<std::string, std::string>& out) {
+    out.clear();
+    size_t i = 0;
+    json_skip_ws(s, i);
+    if (i >= s.size() || s[i] != '{') return false;
+    ++i;
+    for (;;) {
+        json_skip_ws(s, i);
+        if (i >= s.size()) return false;
+        if (s[i] == '}') return true;
+        std::string k;
+        if (!json_parse_string(s, i, k)) return false;
+        json_skip_ws(s, i);
+        if (i >= s.size() || s[i] != ':') return false;
+        ++i;
+        json_skip_ws(s, i);
+        const size_t val_start = i;
+        if (!json_skip_value(s, i)) return false;
+        out[k] = s.substr(val_start, i - val_start);
+        json_skip_ws(s, i);
+        if (i >= s.size()) return false;
+        if (s[i] == ',') {
+            ++i;
+            continue;
+        }
+        if (s[i] == '}') return true;
+        return false;
+    }
+}
+
+std::string json_raw_to_string(const std::string& raw, const std::string& def = {}) {
+    size_t i = 0;
+    std::string out;
+    if (json_parse_string(raw, i, out)) return out;
+    return def;
+}
+
+double json_raw_to_double(const std::string& raw, double def = 0.0) noexcept {
+    if (raw.empty()) return def;
+    char* end = nullptr;
+    const double v = std::strtod(raw.c_str(), &end);
+    return (end != raw.c_str()) ? v : def;
+}
+
+int64_t json_raw_to_i64(const std::string& raw, int64_t def = 0) noexcept {
+    if (raw.empty()) return def;
+    char* end = nullptr;
+    const long long v = std::strtoll(raw.c_str(), &end, 10);
+    return (end != raw.c_str()) ? static_cast<int64_t>(v) : def;
+}
+
+bool json_parse_string_array(const std::string& raw, std::vector<std::string>& out) {
+    out.clear();
+    size_t i = 0;
+    json_skip_ws(raw, i);
+    if (i >= raw.size() || raw[i] != '[') return false;
+    ++i;
+    for (;;) {
+        json_skip_ws(raw, i);
+        if (i >= raw.size()) return false;
+        if (raw[i] == ']') return true;
+        std::string item;
+        if (!json_parse_string(raw, i, item)) return false;
+        out.push_back(std::move(item));
+        json_skip_ws(raw, i);
+        if (i < raw.size() && raw[i] == ',') { ++i; continue; }
+        if (i < raw.size() && raw[i] == ']') return true;
+        return false;
+    }
+}
+
+bool json_parse_i64_array(const std::string& raw, std::vector<int64_t>& out) {
+    out.clear();
+    size_t i = 0;
+    json_skip_ws(raw, i);
+    if (i >= raw.size() || raw[i] != '[') return false;
+    ++i;
+    for (;;) {
+        json_skip_ws(raw, i);
+        if (i >= raw.size()) return false;
+        if (raw[i] == ']') return true;
+        const size_t st = i;
+        if (!json_skip_value(raw, i)) return false;
+        out.push_back(json_raw_to_i64(raw.substr(st, i - st), 0));
+        json_skip_ws(raw, i);
+        if (i < raw.size() && raw[i] == ',') { ++i; continue; }
+        if (i < raw.size() && raw[i] == ']') return true;
+        return false;
+    }
+}
+
+bool json_parse_u64_array(const std::string& raw, std::vector<uint64_t>& out) {
+    out.clear();
+    size_t i = 0;
+    json_skip_ws(raw, i);
+    if (i >= raw.size() || raw[i] != '[') return false;
+    ++i;
+    for (;;) {
+        json_skip_ws(raw, i);
+        if (i >= raw.size()) return false;
+        if (raw[i] == ']') return true;
+        const size_t st = i;
+        if (!json_skip_value(raw, i)) return false;
+        const std::string tok = raw.substr(st, i - st);
+        char* end = nullptr;
+        out.push_back(static_cast<uint64_t>(std::strtoull(tok.c_str(), &end, 10)));
+        json_skip_ws(raw, i);
+        if (i < raw.size() && raw[i] == ',') { ++i; continue; }
+        if (i < raw.size() && raw[i] == ']') return true;
+        return false;
+    }
+}
+
+bool json_parse_f64_matrix(const std::string& raw, std::vector<std::vector<double>>& out) {
+    out.clear();
+    size_t i = 0;
+    json_skip_ws(raw, i);
+    if (i >= raw.size() || raw[i] != '[') return false;
+    ++i;
+    for (;;) {
+        json_skip_ws(raw, i);
+        if (i >= raw.size()) return false;
+        if (raw[i] == ']') return true;
+        if (raw[i] != '[') return false;
+        ++i;
+        std::vector<double> row;
+        for (;;) {
+            json_skip_ws(raw, i);
+            if (i >= raw.size()) return false;
+            if (raw[i] == ']') { ++i; break; }
+            const size_t st = i;
+            if (!json_skip_value(raw, i)) return false;
+            row.push_back(json_raw_to_double(raw.substr(st, i - st), 0.0));
+            json_skip_ws(raw, i);
+            if (i < raw.size() && raw[i] == ',') { ++i; continue; }
+            if (i < raw.size() && raw[i] == ']') { ++i; break; }
+            return false;
+        }
+        out.push_back(std::move(row));
+        json_skip_ws(raw, i);
+        if (i < raw.size() && raw[i] == ',') { ++i; continue; }
+        if (i < raw.size() && raw[i] == ']') return true;
+        return false;
+    }
+}
+
+// ============================================================================
+// Native C++20 Nexter Jobs (0x17): LSD Radix Sort, Freivalds, CRT-NTT Convolve
+// ============================================================================
+
+void lsd_radix_sort_i64(std::vector<int64_t>& vals) {
+    const size_t n = vals.size();
+    if (n <= 1u) return;
+    std::vector<uint64_t> a(n), b(n);
+    for (size_t i = 0; i < n; ++i) {
+        a[i] = static_cast<uint64_t>(vals[i]) ^ (1ull << 63u);
+    }
+    for (unsigned shift = 0u; shift < 64u; shift += 8u) {
+        size_t counts[256]{};
+        for (size_t i = 0; i < n; ++i) {
+            ++counts[(a[i] >> shift) & 0xFFu];
+        }
+        bool all_same = false;
+        for (size_t k = 0; k < 256u; ++k) {
+            if (counts[k] == n) { all_same = true; break; }
+        }
+        if (all_same) continue;
+        size_t pos = 0;
+        for (size_t k = 0; k < 256u; ++k) {
+            const size_t c = counts[k];
+            counts[k] = pos;
+            pos += c;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t d = static_cast<uint8_t>((a[i] >> shift) & 0xFFu);
+            b[counts[d]++] = a[i];
+        }
+        a.swap(b);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        vals[i] = static_cast<int64_t>(a[i] ^ (1ull << 63u));
+    }
+}
+
+bool freivalds_verify_f64(const std::vector<std::vector<double>>& A,
+                          const std::vector<std::vector<double>>& B,
+                          const std::vector<std::vector<double>>& C,
+                          int k_rounds,
+                          int& mismatches_out) {
+    mismatches_out = 0;
+    const size_t m = A.size();
+    const size_t k = (m > 0u) ? A[0].size() : 0u;
+    const size_t n = (B.size() == k && k > 0u) ? B[0].size() : 0u;
+    if (m == 0u || k == 0u || n == 0u || C.size() != m) {
+        mismatches_out = 1;
+        return false;
+    }
+    for (const auto& r : A) if (r.size() != k) { mismatches_out = 1; return false; }
+    for (const auto& r : B) if (r.size() != n) { mismatches_out = 1; return false; }
+    for (const auto& r : C) if (r.size() != n) { mismatches_out = 1; return false; }
+
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    auto next_bit = [&]() noexcept -> double {
+        rng ^= rng << 13u;
+        rng ^= rng >> 7u;
+        rng ^= rng << 17u;
+        return (rng & 1ull) ? 1.0 : 0.0;
+    };
+    std::vector<double> r(n), br(k);
+    const int rounds = std::max(1, k_rounds);
+    for (int rd = 0; rd < rounds; ++rd) {
+        for (size_t j = 0; j < n; ++j) r[j] = next_bit();
+        for (size_t t = 0; t < k; ++t) {
+            double s = 0.0;
+            for (size_t j = 0; j < n; ++j) s += B[t][j] * r[j];
+            br[t] = s;
+        }
+        for (size_t i = 0; i < m; ++i) {
+            double lhs = 0.0;
+            for (size_t t = 0; t < k; ++t) lhs += A[i][t] * br[t];
+            double rhs = 0.0;
+            for (size_t j = 0; j < n; ++j) rhs += C[i][j] * r[j];
+            const double diff = std::fabs(lhs - rhs);
+            if (!(diff <= 1e-4 + 1e-4 * std::fabs(rhs))) {
+                ++mismatches_out;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+uint64_t mod_pow_u64(uint64_t base, uint64_t exp, uint64_t mod) noexcept {
+    uint64_t res = 1ull;
+    base %= mod;
+    while (exp > 0ull) {
+        if (exp & 1ull) res = (res * base) % mod;
+        base = (base * base) % mod;
+        exp >>= 1u;
+    }
+    return res;
+}
+
+void ntt_u32(std::vector<uint64_t>& a, bool invert, uint64_t mod, uint64_t prim_root) noexcept {
+    const size_t n = a.size();
+    for (size_t i = 1, j = 0; i < n; ++i) {
+        size_t bit = n >> 1u;
+        for (; j & bit; bit >>= 1u) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap(a[i], a[j]);
+    }
+    for (size_t len = 2; len <= n; len <<= 1u) {
+        uint64_t wlen = mod_pow_u64(prim_root, (mod - 1ull) / len, mod);
+        if (invert) wlen = mod_pow_u64(wlen, mod - 2ull, mod);
+        for (size_t i = 0; i < n; i += len) {
+            uint64_t w = 1ull;
+            for (size_t j = 0; j < len / 2u; ++j) {
+                const uint64_t u = a[i + j];
+                const uint64_t v = (a[i + j + len / 2u] * w) % mod;
+                a[i + j] = (u + v < mod) ? (u + v) : (u + v - mod);
+                a[i + j + len / 2u] = (u >= v) ? (u - v) : (u + mod - v);
+                w = (w * wlen) % mod;
+            }
+        }
+    }
+    if (invert) {
+        const uint64_t inv_n = mod_pow_u64(static_cast<uint64_t>(n), mod - 2ull, mod);
+        for (auto& x : a) x = (x * inv_n) % mod;
+    }
+}
+
+void mul_u64_to_u128(uint64_t a, uint64_t b, uint64_t& hi, uint64_t& lo) noexcept {
+    const uint64_t a0 = a & 0xFFFFFFFFull, a1 = a >> 32u;
+    const uint64_t b0 = b & 0xFFFFFFFFull, b1 = b >> 32u;
+    const uint64_t p00 = a0 * b0;
+    const uint64_t p01 = a0 * b1;
+    const uint64_t p10 = a1 * b0;
+    const uint64_t p11 = a1 * b1;
+    const uint64_t mid = (p00 >> 32u) + (p01 & 0xFFFFFFFFull) + (p10 & 0xFFFFFFFFull);
+    lo = (p00 & 0xFFFFFFFFull) | (mid << 32u);
+    hi = p11 + (p01 >> 32u) + (p10 >> 32u) + (mid >> 32u);
+}
+
+void crt_ntt_convolve_u64(const std::vector<uint64_t>& a,
+                          const std::vector<uint64_t>& b,
+                          std::vector<uint64_t>& hi_out,
+                          std::vector<uint64_t>& lo_out) {
+    hi_out.clear();
+    lo_out.clear();
+    if (a.empty() || b.empty()) return;
+    const size_t n_out = a.size() + b.size() - 1u;
+    hi_out.assign(n_out, 0ull);
+    lo_out.assign(n_out, 0ull);
+
+    uint64_t max_a = 0, max_b = 0;
+    for (uint64_t v : a) max_a = std::max(max_a, v);
+    for (uint64_t v : b) max_b = std::max(max_b, v);
+    const bool fits_3prime = (max_a <= (1ull << 26u)) && (max_b <= (1ull << 26u));
+
+    if (!fits_3prime || a.size() * b.size() <= 256u) {
+        // Exact portable 128-bit schoolbook fallback for small or full-64-bit inputs.
+        for (size_t i = 0; i < a.size(); ++i) {
+            for (size_t j = 0; j < b.size(); ++j) {
+                uint64_t ph = 0, pl = 0;
+                mul_u64_to_u128(a[i], b[j], ph, pl);
+                const uint64_t old_lo = lo_out[i + j];
+                lo_out[i + j] = old_lo + pl;
+                const uint64_t carry = (lo_out[i + j] < old_lo) ? 1ull : 0ull;
+                hi_out[i + j] += ph + carry;
+            }
+        }
+        return;
+    }
+
+    size_t n_fft = 1u;
+    while (n_fft < n_out) n_fft <<= 1u;
+    constexpr uint64_t m1 = 998244353ull, m2 = 469762049ull, m3 = 167772161ull, g = 3ull;
+    auto conv_mod = [&](uint64_t mod) {
+        std::vector<uint64_t> fa(n_fft, 0ull), fb(n_fft, 0ull);
+        for (size_t i = 0; i < a.size(); ++i) fa[i] = a[i] % mod;
+        for (size_t i = 0; i < b.size(); ++i) fb[i] = b[i] % mod;
+        ntt_u32(fa, false, mod, g);
+        ntt_u32(fb, false, mod, g);
+        for (size_t i = 0; i < n_fft; ++i) fa[i] = (fa[i] * fb[i]) % mod;
+        ntt_u32(fa, true, mod, g);
+        return fa;
+    };
+    const auto r1 = conv_mod(m1);
+    const auto r2 = conv_mod(m2);
+    const auto r3 = conv_mod(m3);
+    const uint64_t inv_m1_m2 = mod_pow_u64(m1 % m2, m2 - 2ull, m2);
+    const uint64_t inv_m12_m3 = mod_pow_u64(((m1 % m3) * (m2 % m3)) % m3, m3 - 2ull, m3);
+    uint64_t m12_hi = 0, m12_lo = 0;
+    mul_u64_to_u128(m1, m2, m12_hi, m12_lo);
+
+    for (size_t i = 0; i < n_out; ++i) {
+        const uint64_t x1 = r1[i];
+        const uint64_t t2 = ((r2[i] + m2 - (x1 % m2)) % m2) * inv_m1_m2 % m2;
+        const uint64_t x12_mod_m3 = (x1 % m3 + (t2 % m3) * (m1 % m3)) % m3;
+        const uint64_t t3 = ((r3[i] + m3 - x12_mod_m3) % m3) * inv_m12_m3 % m3;
+
+        // value = x1 + t2 * m1 + t3 * (m1 * m2) in exact 128-bit
+        uint64_t p1h = 0, p1l = 0;
+        mul_u64_to_u128(t2, m1, p1h, p1l);
+        uint64_t lo = x1 + p1l;
+        uint64_t hi = p1h + (lo < x1 ? 1ull : 0ull);
+
+        uint64_t p2h = 0, p2l = 0;
+        mul_u64_to_u128(t3, m12_lo, p2h, p2l);
+        const uint64_t p2h_total = p2h + t3 * m12_hi;
+        const uint64_t old_lo = lo;
+        lo += p2l;
+        hi += p2h_total + (lo < old_lo ? 1ull : 0ull);
+        hi_out[i] = hi;
+        lo_out[i] = lo;
+    }
+}
+
+// ============================================================================
+// Persistent Pooled Downstream Forwarder for OP_PIPELINE_FORWARD (0x18)
+// ============================================================================
+
+class PeerForwardPool {
+public:
+    void shutdown() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& kv : peers_) {
+            if (kv.second && kv.second->sock != kInvalidSock) {
+                nexus_shutdown_sock(kv.second->sock);
+                nexus_close_sock(kv.second->sock);
+                kv.second->sock = kInvalidSock;
+            }
+        }
+        peers_.clear();
+    }
+
+    ~PeerForwardPool() { shutdown(); }
+
+    bool forward_rpc(const std::string& host_port,
+                     const std::string& local_node_id,
+                     bool require_auth,
+                     const std::string& cluster_secret,
+                     uint32_t timeout_ms,
+                     Nxc2Header req,
+                     const uint8_t* payload,
+                     size_t payload_len,
+                     Nxc2Header& rsp_out,
+                     std::vector<uint8_t>& rsp_body_out,
+                     std::string& err_out) {
+        std::string host;
+        uint16_t port = 0;
+        if (!nexus_parse_host_port(host_port, host, port)) {
+            err_out = "invalid_stage_endpoint:" + host_port;
+            return false;
+        }
+        std::shared_ptr<Entry> ent;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto& slot = peers_[host_port];
+            if (!slot) slot = std::make_shared<Entry>();
+            ent = slot;
+        }
+        std::lock_guard<std::mutex> plk(ent->io_mu);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (ent->sock == kInvalidSock) {
+                ent->sock = nexus_tcp_connect_nodelay(host, port, timeout_ms);
+                ent->authenticated = false;
+                if (ent->sock == kInvalidSock) {
+                    err_out = "connect_failed:" + host_port;
+                    return false;
+                }
+            }
+            if (require_auth && !ent->authenticated) {
+                if (!do_auth_locked(*ent, local_node_id, cluster_secret, err_out)) {
+                    close_entry_locked(*ent);
+                    return false;
+                }
+            }
+            req.req_id = ent->next_req_id++;
+            req.payload_bytes = static_cast<uint32_t>(payload_len);
+            std::vector<uint8_t> wire_req;
+            const uint8_t* send_ptr = payload;
+            size_t send_len = payload_len;
+            if (require_auth && ent->authenticated) {
+                const auto aad = make_auth_aad(req);
+                const auto tag = hmac_sha256_2(ent->session_key.data(), ent->session_key.size(),
+                                               &aad, sizeof(aad), payload, payload_len);
+                wire_req.resize(1u + kNxc2HmacTagBytes + payload_len);
+                wire_req[0] = kNxc2SigSchemeHmacSha256;
+                std::memcpy(wire_req.data() + 1u, tag.data(), kNxc2HmacTagBytes);
+                if (payload && payload_len > 0u) {
+                    std::memcpy(wire_req.data() + 1u + kNxc2HmacTagBytes, payload, payload_len);
+                }
+                req.reserved |= kNxc2FlagSigned;
+                req.payload_bytes = static_cast<uint32_t>(wire_req.size());
+                send_ptr = wire_req.data();
+                send_len = wire_req.size();
+            }
+
+            bool io_ok = send_exact_to(ent->sock, &req, sizeof(req)) &&
+                         (send_len == 0u || send_exact_to(ent->sock, send_ptr, send_len)) &&
+                         recv_exact_to(ent->sock, &rsp_out, sizeof(rsp_out));
+            if (io_ok) {
+                if (rsp_out.magic != kNxc2MagicRsp || rsp_out.payload_bytes > kNxc2MaxTcpPayloadBytes) {
+                    close_entry_locked(*ent);
+                    err_out = "bad_peer_response_header";
+                    return false;
+                }
+                rsp_body_out.resize(rsp_out.payload_bytes);
+                if (rsp_out.payload_bytes > 0u &&
+                    !recv_exact_to(ent->sock, rsp_body_out.data(), rsp_out.payload_bytes)) {
+                    io_ok = false;
+                }
+            }
+            if (!io_ok) {
+                close_entry_locked(*ent);
+                if (attempt == 0) continue;  // 1 transparent reconnect on stale pooled socket
+                err_out = "peer_io_eof_or_timeout:" + host_port;
+                return false;
+            }
+            if (require_auth && ent->authenticated && (rsp_out.reserved & kNxc2FlagSigned)) {
+                if (rsp_body_out.size() < 1u + kNxc2HmacTagBytes ||
+                    rsp_body_out[0] != kNxc2SigSchemeHmacSha256) {
+                    close_entry_locked(*ent);
+                    err_out = "peer_bad_mac_envelope";
+                    return false;
+                }
+                const auto aad = make_auth_aad(rsp_out);
+                const uint8_t* raw_p = rsp_body_out.data() + 1u + kNxc2HmacTagBytes;
+                const size_t raw_n = rsp_body_out.size() - (1u + kNxc2HmacTagBytes);
+                const auto exp_tag = hmac_sha256_2(ent->session_key.data(), ent->session_key.size(),
+                                                   &aad, sizeof(aad), raw_p, raw_n);
+                if (!consttime_eq(rsp_body_out.data() + 1u, exp_tag.data(), kNxc2HmacTagBytes)) {
+                    close_entry_locked(*ent);
+                    err_out = "peer_mac_verify_failed";
+                    return false;
+                }
+                rsp_body_out.erase(rsp_body_out.begin(),
+                                   rsp_body_out.begin() + static_cast<ptrdiff_t>(1u + kNxc2HmacTagBytes));
+            }
+            return true;
+        }
+        err_out = "forward_exhausted:" + host_port;
+        return false;
+    }
+
+private:
+    struct Entry {
+        std::mutex io_mu;
+        NexusSock sock = kInvalidSock;
+        bool authenticated = false;
+        std::array<uint8_t, 32> session_key{};
+        uint64_t next_req_id = 1u;
+    };
+
+    static void close_entry_locked(Entry& ent) noexcept {
+        if (ent.sock != kInvalidSock) {
+            nexus_close_sock(ent.sock);
+            ent.sock = kInvalidSock;
+        }
+        ent.authenticated = false;
+        ent.session_key.fill(0u);
+    }
+
+    static bool do_auth_locked(Entry& ent,
+                               const std::string& local_node_id,
+                               const std::string& cluster_secret,
+                               std::string& err_out) {
+        if (cluster_secret.empty()) {
+            err_out = "forward_auth_missing_cluster_secret";
+            return false;
+        }
+        const auto psk = sha256_bytes(cluster_secret.data(), cluster_secret.size());
+        const std::string nonce = random_hex(16u);
+        const double ts = unix_now_s();
+        char ts_buf[64];
+        std::snprintf(ts_buf, sizeof(ts_buf), "%.3f", ts);
+        const std::string transcript = local_node_id + "|" + nonce + "|" + ts_buf;
+        const auto cmac = hmac_sha256(psk.data(), psk.size(), transcript.data(), transcript.size());
+        const std::string cmac_hex = klt3::bytes_to_hex(cmac.data(), cmac.size());
+
+        std::ostringstream js;
+        js << "{\"node_id\":\"" << json_escape(local_node_id)
+           << "\",\"nonce\":\"" << nonce
+           << "\",\"timestamp\":" << ts_buf
+           << ",\"scopes\":[\"*\"],\"mac_scheme\":\"hmac_sha256\",\"client_mac\":\"" << cmac_hex << "\"}";
+        const std::string body = js.str();
+
+        Nxc2Header req{};
+        req.magic = kNxc2MagicReq;
+        req.version = kNxc2Version;
+        req.op = static_cast<uint8_t>(Nxc2Op::AuthHandshake);
+        req.req_id = ent.next_req_id++;
+        req.payload_bytes = static_cast<uint32_t>(body.size());
+
+        Nxc2Header rsp{};
+        std::vector<uint8_t> rsp_buf;
+        if (!send_exact_to(ent.sock, &req, sizeof(req)) ||
+            !send_exact_to(ent.sock, body.data(), body.size()) ||
+            !recv_exact_to(ent.sock, &rsp, sizeof(rsp)) ||
+            rsp.magic != kNxc2MagicRsp ||
+            rsp.status != static_cast<uint16_t>(Nxc2Status::Ok) ||
+            rsp.payload_bytes > 1024u * 1024u) {
+            err_out = "forward_auth_handshake_failed";
+            return false;
+        }
+        rsp_buf.resize(rsp.payload_bytes);
+        if (rsp.payload_bytes > 0u && !recv_exact_to(ent.sock, rsp_buf.data(), rsp.payload_bytes)) {
+            err_out = "forward_auth_body_eof";
+            return false;
+        }
+        std::unordered_map<std::string, std::string> obj;
+        if (!json_parse_object(std::string(rsp_buf.begin(), rsp_buf.end()), obj)) {
+            err_out = "forward_auth_bad_json";
+            return false;
+        }
+        const std::string srv_node = json_raw_to_string(obj["node_id"]);
+        const std::string srv_nonce = json_raw_to_string(obj["server_nonce"]);
+        const std::string srv_mac_hex = json_raw_to_string(obj["server_mac"]);
+        if (srv_nonce.empty() || srv_mac_hex.empty()) {
+            err_out = "forward_auth_incomplete_rsp";
+            return false;
+        }
+        const std::string salt = nonce + ":" + srv_nonce;
+        const std::string info = "nxc2-session-v1";
+        const auto skey = hkdf_sha256_32(psk.data(), psk.size(),
+                                         reinterpret_cast<const uint8_t*>(salt.data()), salt.size(),
+                                         reinterpret_cast<const uint8_t*>(info.data()), info.size());
+        const std::string srv_tx = srv_node + "|" + local_node_id + "|" + nonce + "|" + srv_nonce;
+        const auto exp_smac = hmac_sha256(skey.data(), skey.size(), srv_tx.data(), srv_tx.size());
+        std::vector<uint8_t> got_smac;
+        if (!hex_to_bytes(srv_mac_hex, got_smac) || got_smac.size() != 32u ||
+            !consttime_eq(got_smac.data(), exp_smac.data(), 32u)) {
+            err_out = "forward_auth_server_mac_mismatch";
+            return false;
+        }
+        ent.session_key = skey;
+        ent.authenticated = true;
+        return true;
+    }
+
+    std::mutex mu_;
+    std::unordered_map<std::string, std::shared_ptr<Entry>> peers_;
+};
 
 // Persistent spin-wake parallel-for worker pool for ultra-low-latency multi-core BF16-X12 SwiGLU.
 class ComputePool {
@@ -148,7 +1151,6 @@ public:
         std::lock_guard<std::mutex> exec_lk(exec_mu_);
         auto wrapper = [&](int idx) { fn(idx); };
         struct CallThunk {
-            decltype(wrapper)* fn_ptr;
             static void invoke(void* ctx, int idx) noexcept {
                 (*static_cast<decltype(wrapper)*>(ctx))(idx);
             }
@@ -164,7 +1166,6 @@ public:
         }
         cv_.notify_all();
 
-        // Caller participates as thread 0!
         for (;;) {
             const int i = cur_next_.fetch_add(1, std::memory_order_relaxed);
             if (i >= count) break;
@@ -173,7 +1174,7 @@ public:
 
         const uint32_t nw = static_cast<uint32_t>(threads_.size());
         while (done_workers_.load(std::memory_order_acquire) < nw) {
-            nexus_srv_pause();
+            nexus_sock_pause();
         }
         cur_fn_ = nullptr;
         cur_ctx_ = nullptr;
@@ -183,13 +1184,12 @@ private:
     void worker_loop(uint32_t /*tid*/) noexcept {
         uint64_t seen = 0;
         for (;;) {
-            // Brief spin for sub-50us burst wakeup across consecutive layers
             uint64_t cur = epoch_.load(std::memory_order_acquire);
             if (cur == seen) {
                 for (int sp = 0; sp < 4000; ++sp) {
                     cur = epoch_.load(std::memory_order_acquire);
                     if (cur != seen) break;
-                    nexus_srv_pause();
+                    nexus_sock_pause();
                 }
             }
             if (cur == seen) {
@@ -235,8 +1235,36 @@ private:
 
 struct Nxc2WorkerServer::Impl {
     Nxc2WorkerConfig cfg{};
-    uint32_t simd_level = 0;  // 0=scalar, 1=avx2, 2=avx512
+    uint32_t simd_level = 0;
     ComputePool pool;
+
+    // Zero-trust auth / CRDT / NXAR state
+    bool require_auth = false;
+    std::string node_id = "cpp-worker";
+    std::string cluster_secret;
+    std::array<uint8_t, 32> cap_signing_key{};
+    ReplayGuard replay_guard;
+
+    struct CrdtEntry {
+        std::string value_json;
+        double ts = 0.0;
+        std::string origin;
+    };
+    mutable std::mutex crdt_mu;
+    std::unordered_map<std::string, CrdtEntry> crdt_entries;
+
+    struct NxarBlobEntry {
+        std::vector<uint8_t> desc;
+        std::vector<uint8_t> blob;
+        std::list<std::string>::iterator lru_it;
+    };
+    std::mutex nxar_mu;
+    std::unordered_map<std::string, NxarBlobEntry> nxar_blobs;
+    std::list<std::string> nxar_order;
+    size_t nxar_bytes_used = 0;
+    size_t nxar_max_bytes = 256ull * 1024ull * 1024ull;
+
+    PeerForwardPool forward_pool;
 
     // Virtual Cloud RAM Expert Pool (Clock-LRU over aligned contiguous backing arena)
     mutable std::shared_mutex cache_mu;
@@ -244,27 +1272,28 @@ struct Nxc2WorkerServer::Impl {
     uint32_t occupied_slots = 0;
     uint32_t clock_hand = 0;
     std::vector<uint8_t> arena;
-    std::vector<uint32_t> slot_table;     // [n_layers * n_experts] -> slot_idx or UINT32_MAX
-    std::vector<uint32_t> slot_key;       // [capacity_slots] -> flat key or UINT32_MAX
-    std::unique_ptr<std::atomic<uint8_t>[]> slot_ref; // [capacity_slots] -> Clock reference bit (0..3)
+    std::vector<uint32_t> slot_table;
+    std::vector<uint32_t> slot_key;
+    std::unique_ptr<std::atomic<uint8_t>[]> slot_ref;
 
-    // Universal model-agnostic BF16-X12 tensor store (Dense LLMs, Video DiT/UNet, Image, Audio)
     struct UniversalTensorEntry {
         uint32_t rows = 0;
         uint32_t cols = 0;
         std::vector<uint8_t> nx12_blob;
+        std::string key_name;
     };
     std::unordered_map<uint64_t, UniversalTensorEntry> universal_tensors;
+    std::unordered_map<std::string, uint64_t> tensor_id_by_name;
     size_t universal_bytes_used = 0;
 
     // Networking & SHM state
     std::atomic<bool> running{false};
     bool wsa_started = false;
-    NexusSrvSock listen_sock = kSrvInvalidSock;
+    NexusSock listen_sock = kInvalidSock;
     uint16_t bound_port = 0;
     std::thread accept_thread;
     std::mutex client_mu;
-    std::vector<NexusSrvSock> client_socks;
+    std::vector<NexusSock> client_socks;
     std::vector<std::thread> client_threads;
 
 #ifdef _WIN32
@@ -287,8 +1316,170 @@ struct Nxc2WorkerServer::Impl {
     std::atomic<uint64_t> experts_stored{0};
     std::atomic<uint64_t> evictions{0};
     std::atomic<uint64_t> total_compute_us{0};
+    std::atomic<uint64_t> inflight_ops{0};
+    std::atomic<uint64_t> tier_migrations{0};
 
     uint32_t total_keys() const noexcept { return cfg.n_layers * cfg.n_experts; }
+
+    std::string crdt_digest_locked() const {
+        std::vector<std::string> keys;
+        keys.reserve(crdt_entries.size());
+        for (const auto& kv : crdt_entries) keys.push_back(kv.first);
+        std::sort(keys.begin(), keys.end());
+        std::ostringstream oss;
+        oss << "[";
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (i > 0u) oss << ",";
+            const auto& e = crdt_entries.at(keys[i]);
+            char ts_buf[64];
+            std::snprintf(ts_buf, sizeof(ts_buf), "%.6f", e.ts);
+            std::string ts_str(ts_buf);
+            const auto dot = ts_str.find('.');
+            if (dot != std::string::npos) {
+                while (ts_str.size() > dot + 2u && ts_str.back() == '0') ts_str.pop_back();
+            }
+            oss << "[\"" << json_escape(keys[i]) << "\"," << (e.value_json.empty() ? "null" : e.value_json)
+                << "," << ts_str << ",\"" << json_escape(e.origin) << "\"]";
+        }
+        oss << "]";
+        const std::string canon = oss.str();
+        return klt3::sha256_hex(canon.data(), canon.size());
+    }
+
+    std::string crdt_snapshot_json_locked() const {
+        std::ostringstream oss;
+        oss << "{";
+        bool first = true;
+        for (const auto& kv : crdt_entries) {
+            if (!first) oss << ",";
+            first = false;
+            char ts_buf[64];
+            std::snprintf(ts_buf, sizeof(ts_buf), "%.6f", kv.second.ts);
+            oss << "\"" << json_escape(kv.first) << "\":{\"value\":"
+                << (kv.second.value_json.empty() ? "null" : kv.second.value_json)
+                << ",\"ts\":" << ts_buf << ",\"node_id\":\"" << json_escape(kv.second.origin) << "\"}";
+        }
+        oss << "}";
+        return oss.str();
+    }
+
+    size_t crdt_merge_locked(const std::string& entries_json) {
+        std::unordered_map<std::string, std::string> raw_map;
+        if (!json_parse_object(entries_json, raw_map)) return 0u;
+        size_t updated = 0u;
+        for (const auto& kv : raw_map) {
+            std::unordered_map<std::string, std::string> rec;
+            std::string val_json = kv.second;
+            double ts = 0.0;
+            std::string origin;
+            if (json_parse_object(kv.second, rec) && rec.find("ts") != rec.end()) {
+                val_json = rec.count("value") ? rec["value"] : "null";
+                ts = json_raw_to_double(rec["ts"], 0.0);
+                origin = rec.count("node_id") ? json_raw_to_string(rec["node_id"]) : "";
+            }
+            auto it = crdt_entries.find(kv.first);
+            if (it == crdt_entries.end() || ts > it->second.ts ||
+                (ts == it->second.ts && origin > it->second.origin)) {
+                crdt_entries[kv.first] = CrdtEntry{std::move(val_json), ts, std::move(origin)};
+                ++updated;
+            }
+        }
+        return updated;
+    }
+
+    std::string issue_cap_token_json(const std::string& subject,
+                                     const std::vector<std::string>& scopes,
+                                     double ttl_s,
+                                     double& expires_out) const {
+        const double now = unix_now_s();
+        expires_out = now + ttl_s;
+        const std::string tok_id = random_hex(12u);
+        std::vector<std::string> sorted_scopes = scopes;
+        std::ostringstream sc_oss;
+        sc_oss << "[";
+        for (size_t i = 0; i < sorted_scopes.size(); ++i) {
+            if (i > 0u) sc_oss << ",";
+            sc_oss << "\"" << json_escape(sorted_scopes[i]) << "\"";
+        }
+        sc_oss << "]";
+        char iat_buf[64], exp_buf[64];
+        std::snprintf(iat_buf, sizeof(iat_buf), "%.3f", now);
+        std::snprintf(exp_buf, sizeof(exp_buf), "%.3f", expires_out);
+        // Canonical sorted keys matching Python _FallbackCapabilityToken.payload_bytes()
+        std::ostringstream body_oss;
+        body_oss << "{\"expires_at\":" << exp_buf
+                 << ",\"issued_at\":" << iat_buf
+                 << ",\"issuer\":\"" << json_escape(node_id)
+                 << "\",\"scopes\":" << sc_oss.str()
+                 << ",\"subject\":\"" << json_escape(subject)
+                 << "\",\"token_id\":\"" << tok_id << "\"}";
+        const std::string body = body_oss.str();
+        const auto sig = hmac_sha256(cap_signing_key.data(), cap_signing_key.size(), body.data(), body.size());
+        const std::string sig_b64 = base64_encode(sig.data(), sig.size());
+        std::ostringstream full_oss;
+        full_oss << "{\"token_id\":\"" << tok_id
+                 << "\",\"subject\":\"" << json_escape(subject)
+                 << "\",\"issuer\":\"" << json_escape(node_id)
+                 << "\",\"scopes\":" << sc_oss.str()
+                 << ",\"issued_at\":" << iat_buf
+                 << ",\"expires_at\":" << exp_buf
+                 << ",\"signature_b64\":\"" << sig_b64 << "\"}";
+        return full_oss.str();
+    }
+
+    std::string build_telemetry_json(const std::string& crdt_dig) const {
+        const uint64_t ops = requests_total.load(std::memory_order_relaxed);
+        const uint64_t inf = inflight_ops.load(std::memory_order_relaxed);
+        const double ram_budget_mb = static_cast<double>(cfg.ram_budget_bytes) / (1024.0 * 1024.0);
+        size_t ram_used_b = 0;
+        {
+            std::shared_lock<std::shared_mutex> lk(cache_mu);
+            ram_used_b = static_cast<size_t>(occupied_slots) * cfg.expert_slot_bytes + universal_bytes_used;
+        }
+        const double ram_used_mb = static_cast<double>(ram_used_b) / (1024.0 * 1024.0);
+        char rb[64], ru[64];
+        std::snprintf(rb, sizeof(rb), "%.2f", ram_budget_mb);
+        std::snprintf(ru, sizeof(ru), "%.2f", ram_used_mb);
+        std::ostringstream oss;
+        oss << "{\"node_id\":\"" << json_escape(node_id)
+            << "\",\"ops\":" << ops
+            << ",\"inflight\":" << inf
+            << ",\"threads\":" << pool.num_threads()
+            << ",\"ram_used_mb\":" << ru
+            << ",\"ram_budget_mb\":" << rb
+            << ",\"vram_used_mb\":0.0,\"vram_total_mb\":0.0,\"thermal_c\":45.0"
+            << ",\"crdt_digest\":\"" << crdt_dig
+            << "\",\"nexter_vector\":{\"node_id\":\"" << json_escape(node_id)
+            << "\",\"threads\":" << pool.num_threads()
+            << ",\"inflight\":" << inf
+            << ",\"ram_hot_bytes\":" << ram_used_b
+            << ",\"ram_budget_bytes\":" << cfg.ram_budget_bytes
+            << ",\"vault_bytes_saved\":0,\"vault_cold_bpw\":0.0,\"entropy_bypass_count\":0,\"thrash_guard_state\":\"NORMAL\"}"
+            << ",\"vault\":{}}";
+        return oss.str();
+    }
+
+    std::string build_caps_json(const std::string& crdt_dig) const {
+        const char* isa = (simd_level >= 2u) ? "avx512" : (simd_level == 1u ? "avx2" : "scalar");
+        size_t shards = 0;
+        {
+            std::shared_lock<std::shared_mutex> lk(cache_mu);
+            shards = static_cast<size_t>(occupied_slots) + universal_tensors.size();
+        }
+        const double ram_budget_mb = static_cast<double>(cfg.ram_budget_bytes) / (1024.0 * 1024.0);
+        char rb[64];
+        std::snprintf(rb, sizeof(rb), "%.2f", ram_budget_mb);
+        std::ostringstream oss;
+        oss << "{\"node_id\":\"" << json_escape(node_id)
+            << "\",\"protocol\":\"NXC2\",\"ops\":" << requests_total.load(std::memory_order_relaxed)
+            << ",\"threads\":" << pool.num_threads()
+            << ",\"native_lib\":true,\"isa\":\"" << isa
+            << "\",\"ram_budget_mb\":" << rb
+            << ",\"shards_count\":" << shards
+            << ",\"require_auth\":" << (require_auth ? "true" : "false")
+            << ",\"crdt_digest\":\"" << crdt_dig << "\"}";
+        return oss.str();
+    }
 
     bool insert_expert_locked(uint16_t layer, uint16_t eid, const uint8_t* raw_nx12, size_t bytes) noexcept {
         if (layer >= cfg.n_layers || eid >= cfg.n_experts || !raw_nx12 || bytes != cfg.expert_slot_bytes ||
@@ -301,7 +1492,6 @@ struct Nxc2WorkerServer::Impl {
             if (occupied_slots < capacity_slots) {
                 slot = occupied_slots++;
             } else {
-                // Clock-LRU eviction
                 while (true) {
                     const uint32_t cand = clock_hand;
                     clock_hand = (clock_hand + 1u) % capacity_slots;
@@ -391,11 +1581,507 @@ struct Nxc2WorkerServer::Impl {
             down_p, inter_ptrs, w_ptrs, y_ptrs, n_toks, ffn, h_begin, h_end, overwrite);
     }
 
+    static void set_json_rsp(std::vector<uint8_t>& out, const std::string& js) {
+        out.assign(js.begin(), js.end());
+    }
+
+    void handle_auth_handshake(const uint8_t* body, size_t body_len,
+                               Nxc2Header& rsp, std::vector<uint8_t>& rsp_payload,
+                               ConnSession& sess) {
+        std::unordered_map<std::string, std::string> obj;
+        if (!body || body_len == 0u || !json_parse_object(std::string(reinterpret_cast<const char*>(body), body_len), obj)) {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+            set_json_rsp(rsp_payload, "{\"error\":\"invalid_auth_json\"}");
+            return;
+        }
+        const std::string client_id = json_raw_to_string(obj["node_id"]);
+        const std::string nonce = json_raw_to_string(obj["nonce"]);
+        const double ts = json_raw_to_double(obj["timestamp"], 0.0);
+        std::vector<std::string> scopes{"*"};
+        if (obj.count("scopes")) {
+            std::vector<std::string> parsed_s;
+            if (json_parse_string_array(obj["scopes"], parsed_s) && !parsed_s.empty()) {
+                scopes = std::move(parsed_s);
+            }
+        }
+        if (client_id.empty() || nonce.empty()) {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::AuthFailed);
+            set_json_rsp(rsp_payload, "{\"error\":\"missing_identity_or_nonce\"}");
+            return;
+        }
+        if (!replay_guard.check_and_record(client_id + ":" + nonce, ts)) {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::ReplayDetected);
+            set_json_rsp(rsp_payload, "{\"error\":\"replay_detected\"}");
+            return;
+        }
+        if (cluster_secret.empty()) {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::AuthFailed);
+            set_json_rsp(rsp_payload, "{\"error\":\"missing_cluster_secret\"}");
+            return;
+        }
+
+        char ts_buf[64];
+        std::snprintf(ts_buf, sizeof(ts_buf), "%.3f", ts);
+        const std::string transcript = client_id + "|" + nonce + "|" + ts_buf;
+        const auto psk = sha256_bytes(cluster_secret.data(), cluster_secret.size());
+        const auto exp_cmac = hmac_sha256(psk.data(), psk.size(), transcript.data(), transcript.size());
+        std::vector<uint8_t> got_cmac;
+        const std::string cmac_hex = json_raw_to_string(obj["client_mac"]);
+        if (!hex_to_bytes(cmac_hex, got_cmac) || got_cmac.size() != 32u ||
+            !consttime_eq(got_cmac.data(), exp_cmac.data(), 32u)) {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::AuthFailed);
+            set_json_rsp(rsp_payload, "{\"error\":\"invalid_credentials\"}");
+            return;
+        }
+
+        const std::string srv_nonce = random_hex(16u);
+        const std::string salt = nonce + ":" + srv_nonce;
+        const std::string info = "nxc2-session-v1";
+        const auto skey = hkdf_sha256_32(psk.data(), psk.size(),
+                                         reinterpret_cast<const uint8_t*>(salt.data()), salt.size(),
+                                         reinterpret_cast<const uint8_t*>(info.data()), info.size());
+        const std::string srv_tx = node_id + "|" + client_id + "|" + nonce + "|" + srv_nonce;
+        const auto srv_mac = hmac_sha256(skey.data(), skey.size(), srv_tx.data(), srv_tx.size());
+        const std::string srv_mac_hex = klt3::bytes_to_hex(srv_mac.data(), srv_mac.size());
+
+        double cap_exp = 0.0;
+        const std::string cap_json = issue_cap_token_json(client_id, scopes, 3600.0, cap_exp);
+
+        std::string crdt_dig;
+        std::string crdt_snap;
+        size_t crdt_cnt = 0;
+        {
+            std::lock_guard<std::mutex> clk(crdt_mu);
+            if (obj.count("crdt_entries")) {
+                (void)crdt_merge_locked(obj["crdt_entries"]);
+            }
+            crdt_dig = crdt_digest_locked();
+            crdt_cnt = crdt_entries.size();
+            if (crdt_cnt <= 16u) crdt_snap = crdt_snapshot_json_locked();
+        }
+
+        sess.authenticated = true;
+        sess.session_key = skey;
+        sess.mac_scheme = "hmac_sha256";
+        sess.req_replay.reset();
+        sess.peer_node_id = client_id;
+        sess.cap_scopes = std::move(scopes);
+        sess.cap_expires_at = cap_exp;
+
+        std::ostringstream oss;
+        oss << "{\"status\":\"authenticated\",\"resumed\":false"
+            << ",\"node_id\":\"" << json_escape(node_id)
+            << "\",\"server_nonce\":\"" << srv_nonce
+            << "\",\"server_mac\":\"" << srv_mac_hex
+            << "\",\"mac_scheme\":\"hmac_sha256\""
+            << ",\"same_host\":" << (sess.same_host ? "true" : "false")
+            << ",\"capability_token\":" << cap_json
+            << ",\"crdt_digest\":\"" << crdt_dig
+            << "\",\"capabilities\":" << build_caps_json(crdt_dig)
+            << ",\"telemetry\":" << build_telemetry_json(crdt_dig);
+        if (!crdt_snap.empty() && crdt_cnt > 0u) {
+            oss << ",\"crdt_entries\":" << crdt_snap;
+        }
+        oss << "}";
+        set_json_rsp(rsp_payload, oss.str());
+    }
+
+    void handle_dense_linear_core(uint64_t tid, uint32_t M, uint32_t K, uint32_t N,
+                                  const uint8_t* x_ptr, size_t x_bytes,
+                                  Nxc2Header& rsp, std::vector<uint8_t>& rsp_payload) {
+        const auto t0 = SteadyClock::now();
+        const size_t x_bf16_bytes = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(uint16_t);
+        const size_t x_f32_bytes = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(float);
+        const bool is_f32 = (x_bytes == x_f32_bytes);
+        const bool is_bf16 = (x_bytes == x_bf16_bytes);
+        if (tid == 0u || M == 0u || K == 0u || N == 0u || (K % 32u) != 0u ||
+            (!is_f32 && !is_bf16) || x_ptr == nullptr) {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+            return;
+        }
+        std::shared_lock<std::shared_mutex> rlk(cache_mu);
+        auto it = universal_tensors.find(tid);
+        if (it == universal_tensors.end() || it->second.rows != N || it->second.cols != K) {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::MissingShard);
+            return;
+        }
+        const uint8_t* blob = it->second.nx12_blob.data();
+        std::vector<float> x_tmp;
+        const float* x_f32_ptr = nullptr;
+        if (is_f32) {
+            x_f32_ptr = reinterpret_cast<const float*>(x_ptr);
+        } else {
+            const auto* x_bf16 = reinterpret_cast<const uint16_t*>(x_ptr);
+            x_tmp.resize(static_cast<size_t>(M) * static_cast<size_t>(K));
+            for (size_t i = 0; i < x_tmp.size(); ++i) {
+                x_tmp[i] = bf16_u16_to_f32_scalar(x_bf16[i]);
+            }
+            x_f32_ptr = x_tmp.data();
+        }
+        rsp_payload.assign(static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float), 0u);
+        auto* y_f32 = reinterpret_cast<float*>(rsp_payload.data());
+
+        std::vector<const float*> x_ptrs(M);
+        std::vector<float*> y_ptrs(M);
+        std::vector<float> ones(M, 1.0f);
+        for (uint32_t t = 0; t < M; ++t) {
+            x_ptrs[t] = x_f32_ptr + static_cast<size_t>(t) * K;
+            y_ptrs[t] = y_f32 + static_cast<size_t>(t) * N;
+        }
+        const int n_tiles = std::max<int>(1, static_cast<int>(pool.num_threads()) * 2);
+        const int r_step = (static_cast<int>(N) + n_tiles - 1) / n_tiles;
+        pool.parallel_for(n_tiles, [&](int ti) {
+            const int rb = ti * r_step;
+            const int re = std::min<int>(static_cast<int>(N), rb + r_step);
+            if (rb < re) {
+                run_expert_down(blob, x_ptrs.data(), ones.data(), y_ptrs.data(),
+                                static_cast<int>(M), static_cast<int>(K), rb, re, true);
+            }
+        });
+        const double comp_ms = std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
+        rsp.compute_ms = static_cast<float>(comp_ms);
+        rsp.payload_bytes = static_cast<uint32_t>(rsp_payload.size());
+        moe_batches.fetch_add(1u, std::memory_order_relaxed);
+        experts_computed.fetch_add(1u, std::memory_order_relaxed);
+        total_compute_us.fetch_add(static_cast<uint64_t>(comp_ms * 1000.0), std::memory_order_relaxed);
+    }
+
+    void handle_moe_batch_core(uint32_t layer_id, uint32_t M, uint32_t H, uint32_t F, uint32_t R,
+                               const uint8_t* req_payload, size_t req_len,
+                               Nxc2Header& rsp, std::vector<uint8_t>& rsp_payload) {
+        const auto t0 = SteadyClock::now();
+        const size_t routes_bytes = static_cast<size_t>(R) * sizeof(Nxc2Route);
+        const size_t x_bytes = static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(uint16_t);
+
+        const size_t native_sz = routes_bytes + x_bytes;
+        const size_t tok_bytes = static_cast<size_t>(M) * sizeof(uint16_t);
+        const size_t tok_pad = (8u - (tok_bytes % 8u)) % 8u;
+        const size_t py_meta = tok_bytes + tok_pad + routes_bytes;
+        const size_t py_align = (64u - (py_meta % 64u)) % 64u;
+        const size_t py_sz = py_meta + py_align + x_bytes;
+
+        const bool is_native = (req_len == native_sz);
+        const bool is_py = (req_len == py_sz);
+        if (M == 0u || H != cfg.hidden_dim || F != cfg.ffn_dim || R == 0u ||
+            layer_id >= cfg.n_layers || (!is_native && !is_py) || req_payload == nullptr) {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+            return;
+        }
+
+        const Nxc2Route* routes = is_py
+            ? reinterpret_cast<const Nxc2Route*>(req_payload + tok_bytes + tok_pad)
+            : reinterpret_cast<const Nxc2Route*>(req_payload);
+        const uint16_t* x_bf16 = is_py
+            ? reinterpret_cast<const uint16_t*>(req_payload + py_meta + py_align)
+            : reinterpret_cast<const uint16_t*>(req_payload + routes_bytes);
+
+        std::vector<float> x_f32(static_cast<size_t>(M) * static_cast<size_t>(H));
+        for (size_t i = 0; i < x_f32.size(); ++i) {
+            x_f32[i] = bf16_u16_to_f32_scalar(x_bf16[i]);
+        }
+
+        struct ExpGroup {
+            uint16_t eid = 0;
+            const uint8_t* blob = nullptr;
+            std::vector<uint16_t> tok_slots;
+            std::vector<float> weights;
+        };
+        std::vector<ExpGroup> groups;
+        std::vector<uint16_t> missing_eids;
+
+        std::shared_lock<std::shared_mutex> rlk(cache_mu);
+        std::vector<int32_t> eid_to_grp(cfg.n_experts, -1);
+        for (uint32_t r = 0; r < R; ++r) {
+            const uint16_t tslot = routes[r].tok_slot;
+            const uint16_t eid = routes[r].expert_id;
+            if (tslot >= M || eid >= cfg.n_experts) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+                return;
+            }
+            int32_t gi = eid_to_grp[eid];
+            if (gi < 0) {
+                const uint32_t key = layer_id * cfg.n_experts + static_cast<uint32_t>(eid);
+                const uint32_t slot = slot_table[key];
+                if (slot == UINT32_MAX) {
+                    eid_to_grp[eid] = -2;
+                    missing_eids.push_back(eid);
+                    continue;
+                }
+                slot_ref[slot].store(3u, std::memory_order_relaxed);
+                gi = static_cast<int32_t>(groups.size());
+                eid_to_grp[eid] = gi;
+                ExpGroup g{};
+                g.eid = eid;
+                g.blob = arena.data() + static_cast<size_t>(slot) * cfg.expert_slot_bytes;
+                groups.push_back(std::move(g));
+            } else if (gi == -2) {
+                continue;
+            }
+            groups[static_cast<size_t>(gi)].tok_slots.push_back(tslot);
+            groups[static_cast<size_t>(gi)].weights.push_back(routes[r].weight);
+        }
+
+        if (!missing_eids.empty()) {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::MissingShard);
+            rsp.n_routes = static_cast<uint32_t>(missing_eids.size());
+            rsp_payload.resize(missing_eids.size() * sizeof(uint16_t));
+            std::memcpy(rsp_payload.data(), missing_eids.data(), rsp_payload.size());
+            rsp.payload_bytes = static_cast<uint32_t>(rsp_payload.size());
+            return;
+        }
+
+        const size_t n_grp = groups.size();
+        std::vector<std::vector<float>> grp_y(n_grp);
+        for (size_t g = 0; g < n_grp; ++g) {
+            grp_y[g].assign(groups[g].tok_slots.size() * static_cast<size_t>(H), 0.0f);
+        }
+
+        if (n_grp >= static_cast<size_t>(pool.num_threads()) || pool.num_threads() == 1u) {
+            pool.parallel_for(static_cast<int>(n_grp), [&](int gi_i) {
+                const auto& g = groups[static_cast<size_t>(gi_i)];
+                const int nt = static_cast<int>(g.tok_slots.size());
+                const auto ptrs = klt3::make_coalesced_nexus_x12_expert(g.blob, static_cast<int>(H), static_cast<int>(F));
+                std::vector<const float*> x_ptrs(static_cast<size_t>(nt));
+                std::vector<float> inter(static_cast<size_t>(nt) * static_cast<size_t>(F));
+                std::vector<float*> inter_ptrs(static_cast<size_t>(nt));
+                std::vector<float*> y_ptrs(static_cast<size_t>(nt));
+                for (int k = 0; k < nt; ++k) {
+                    x_ptrs[static_cast<size_t>(k)] = x_f32.data() + static_cast<size_t>(g.tok_slots[static_cast<size_t>(k)]) * H;
+                    inter_ptrs[static_cast<size_t>(k)] = inter.data() + static_cast<size_t>(k) * F;
+                    y_ptrs[static_cast<size_t>(k)] = grp_y[static_cast<size_t>(gi_i)].data() + static_cast<size_t>(k) * H;
+                }
+                run_expert_gate_up(ptrs.gate, ptrs.up, x_ptrs.data(), inter_ptrs.data(), nt, static_cast<int>(H), 0, static_cast<int>(F));
+                run_expert_down(ptrs.down, inter_ptrs.data(), g.weights.data(), y_ptrs.data(), nt, static_cast<int>(F), 0, static_cast<int>(H), true);
+            });
+        } else {
+            const int n_tiles_ffn = std::max<int>(1, static_cast<int>(pool.num_threads()) * 2);
+            const int n_tiles_h = std::max<int>(1, static_cast<int>(pool.num_threads()) * 2);
+            const int ffn_step = (static_cast<int>(F) + n_tiles_ffn - 1) / n_tiles_ffn;
+            const int h_step = (static_cast<int>(H) + n_tiles_h - 1) / n_tiles_h;
+            for (size_t gi = 0; gi < n_grp; ++gi) {
+                const auto& g = groups[gi];
+                const int nt = static_cast<int>(g.tok_slots.size());
+                const auto ptrs = klt3::make_coalesced_nexus_x12_expert(g.blob, static_cast<int>(H), static_cast<int>(F));
+                std::vector<const float*> x_ptrs(static_cast<size_t>(nt));
+                std::vector<float> inter(static_cast<size_t>(nt) * static_cast<size_t>(F));
+                std::vector<float*> inter_ptrs(static_cast<size_t>(nt));
+                std::vector<float*> y_ptrs(static_cast<size_t>(nt));
+                for (int k = 0; k < nt; ++k) {
+                    x_ptrs[static_cast<size_t>(k)] = x_f32.data() + static_cast<size_t>(g.tok_slots[static_cast<size_t>(k)]) * H;
+                    inter_ptrs[static_cast<size_t>(k)] = inter.data() + static_cast<size_t>(k) * F;
+                    y_ptrs[static_cast<size_t>(k)] = grp_y[gi].data() + static_cast<size_t>(k) * H;
+                }
+                pool.parallel_for(n_tiles_ffn, [&](int ti) {
+                    const int fb = ti * ffn_step;
+                    const int fe = std::min<int>(static_cast<int>(F), fb + ffn_step);
+                    if (fb < fe) {
+                        run_expert_gate_up(ptrs.gate, ptrs.up, x_ptrs.data(), inter_ptrs.data(), nt, static_cast<int>(H), fb, fe);
+                    }
+                });
+                pool.parallel_for(n_tiles_h, [&](int ti) {
+                    const int hb = ti * h_step;
+                    const int he = std::min<int>(static_cast<int>(H), hb + h_step);
+                    if (hb < he) {
+                        run_expert_down(ptrs.down, inter_ptrs.data(), g.weights.data(), y_ptrs.data(), nt, static_cast<int>(F), hb, he, true);
+                    }
+                });
+            }
+        }
+
+        rsp_payload.assign(static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(float), 0u);
+        auto* out_f32 = reinterpret_cast<float*>(rsp_payload.data());
+        for (size_t gi = 0; gi < n_grp; ++gi) {
+            const auto& g = groups[gi];
+            for (size_t k = 0; k < g.tok_slots.size(); ++k) {
+                const float* src = grp_y[gi].data() + k * H;
+                float* dst = out_f32 + static_cast<size_t>(g.tok_slots[k]) * H;
+                for (uint32_t d = 0; d < H; ++d) {
+                    dst[d] += src[d];
+                }
+            }
+        }
+        const double comp_ms = std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
+        rsp.compute_ms = static_cast<float>(comp_ms);
+        rsp.payload_bytes = static_cast<uint32_t>(rsp_payload.size());
+        moe_batches.fetch_add(1u, std::memory_order_relaxed);
+        experts_computed.fetch_add(static_cast<uint64_t>(n_grp), std::memory_order_relaxed);
+        total_compute_us.fetch_add(static_cast<uint64_t>(comp_ms * 1000.0), std::memory_order_relaxed);
+    }
+
+    void handle_pipeline_forward(const Nxc2Header& req,
+                                 const uint8_t* req_payload,
+                                 size_t req_len,
+                                 Nxc2Header& rsp,
+                                 std::vector<uint8_t>& rsp_payload) {
+        if (!req_payload || req_len < sizeof(Nxc2PipelineMeta)) {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+            set_json_rsp(rsp_payload, "{\"error\":\"truncated_pipeline_meta\"}");
+            return;
+        }
+        Nxc2PipelineMeta meta{};
+        std::memcpy(&meta, req_payload, sizeof(meta));
+        if (meta.n_stages == 0u || meta.n_stages > 128u ||
+            meta.cur_stage >= meta.n_stages ||
+            meta.ttl_hops == 0u || meta.ttl_hops > kNxc2MaxPipelineHops) {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::RouteFailed);
+            rsp.flags |= kNxc2FlagErr;
+            rsp.layer_id = meta.cur_stage;
+            set_json_rsp(rsp_payload, "{\"error\":\"invalid_pipeline_meta_or_ttl\"}");
+            return;
+        }
+        const size_t raw_meta = sizeof(Nxc2PipelineMeta) + static_cast<size_t>(meta.n_stages) * sizeof(Nxc2StageDesc);
+        const size_t act_off = (raw_meta + 63u) & ~size_t(63u);
+        if (act_off > req_len || static_cast<size_t>(meta.act_bytes) > req_len - act_off) {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+            set_json_rsp(rsp_payload, "{\"error\":\"truncated_pipeline_activation\"}");
+            return;
+        }
+
+        const auto* stages = reinterpret_cast<const Nxc2StageDesc*>(req_payload + sizeof(Nxc2PipelineMeta));
+        const Nxc2StageDesc& sd = stages[meta.cur_stage];
+        const uint8_t* act_ptr = req_payload + act_off;
+        const size_t act_len = meta.act_bytes;
+        const size_t elem_sz = (meta.act_dtype == 0xFFu) ? sizeof(float) : sizeof(uint16_t);
+
+        std::vector<uint8_t> y_stage;
+        Nxc2Header stage_rsp{};
+        stage_rsp.status = static_cast<uint16_t>(Nxc2Status::Ok);
+        const uint8_t stage_op = (sd.op == 0u) ? static_cast<uint8_t>(Nxc2Op::DenseLinear) : sd.op;
+        uint32_t M_tokens = req.m_tokens;
+
+        if (stage_op == static_cast<uint8_t>(Nxc2Op::DenseLinear)) {
+            if (sd.cols == 0u || (act_len % (static_cast<size_t>(sd.cols) * elem_sz)) != 0u) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::RouteFailed);
+                rsp.flags |= kNxc2FlagErr;
+                rsp.layer_id = meta.cur_stage;
+                set_json_rsp(rsp_payload, "{\"error\":\"pipeline_act_shape_mismatch\"}");
+                return;
+            }
+            M_tokens = static_cast<uint32_t>(act_len / (static_cast<size_t>(sd.cols) * elem_sz));
+            handle_dense_linear_core(sd.tensor_id, M_tokens, sd.cols, sd.rows, act_ptr, act_len, stage_rsp, y_stage);
+        } else if (stage_op == static_cast<uint8_t>(Nxc2Op::MoeBatch)) {
+            const uint32_t moe_H = (sd.cols > 0u) ? sd.cols : cfg.hidden_dim;
+            const uint32_t moe_F = (sd.rows > 0u) ? sd.rows : cfg.ffn_dim;
+            handle_moe_batch_core(sd.layer_id, M_tokens, moe_H, moe_F, req.n_routes,
+                                  act_ptr, act_len, stage_rsp, y_stage);
+        } else {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::RouteFailed);
+            rsp.flags |= kNxc2FlagErr;
+            rsp.layer_id = meta.cur_stage;
+            set_json_rsp(rsp_payload, "{\"error\":\"unsupported_pipeline_stage_op\"}");
+            return;
+        }
+
+        const float total_ms = req.compute_ms + stage_rsp.compute_ms;
+        if (stage_rsp.status != static_cast<uint16_t>(Nxc2Status::Ok)) {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::RouteFailed);
+            rsp.flags |= kNxc2FlagErr;
+            rsp.layer_id = meta.cur_stage;
+            rsp.compute_ms = total_ms;
+            std::ostringstream oss;
+            oss << "{\"error\":\"local_stage_failed\",\"failed_stage\":" << meta.cur_stage
+                << ",\"stage_status\":" << stage_rsp.status << "}";
+            set_json_rsp(rsp_payload, oss.str());
+            return;
+        }
+
+        // Terminal stage: return final y_stage directly.
+        if (static_cast<uint32_t>(meta.cur_stage) + 1u >= static_cast<uint32_t>(meta.n_stages)) {
+            rsp.status = static_cast<uint16_t>(Nxc2Status::Ok);
+            rsp.flags = static_cast<uint8_t>(kNxc2FlagFp32Y);
+            rsp.layer_id = sd.layer_id;
+            rsp.m_tokens = M_tokens;
+            rsp.hidden_dim = (stage_op == static_cast<uint8_t>(Nxc2Op::MoeBatch)) ? cfg.hidden_dim : sd.rows;
+            rsp.compute_ms = total_ms;
+            rsp.aux_u64 = meta.cur_stage;
+            rsp_payload.swap(y_stage);
+            return;
+        }
+
+        // Forward to next stage via pooled persistent TCP_NODELAY socket (never forwards coordinator key).
+        const uint16_t next_stage = static_cast<uint16_t>(meta.cur_stage + 1u);
+        const Nxc2StageDesc& next_sd = stages[next_stage];
+        size_t hp_len = 0u;
+        while (hp_len < sizeof(next_sd.host_port) && next_sd.host_port[hp_len] != '\0') ++hp_len;
+        std::string next_hp(next_sd.host_port, hp_len);
+
+        Nxc2PipelineMeta next_meta = meta;
+        next_meta.cur_stage = next_stage;
+        next_meta.ttl_hops = static_cast<uint8_t>(meta.ttl_hops - 1u);
+        next_meta.act_dtype = 0xFFu;  // FP32 output from DenseLinear
+        next_meta.act_bytes = static_cast<uint32_t>(y_stage.size());
+
+        std::vector<uint8_t> fwd_payload(act_off + y_stage.size(), 0u);
+        std::memcpy(fwd_payload.data(), &next_meta, sizeof(next_meta));
+        std::memcpy(fwd_payload.data() + sizeof(next_meta), stages,
+                    static_cast<size_t>(meta.n_stages) * sizeof(Nxc2StageDesc));
+        if (!y_stage.empty()) {
+            std::memcpy(fwd_payload.data() + act_off, y_stage.data(), y_stage.size());
+        }
+
+        Nxc2Header fwd_req{};
+        fwd_req.magic = kNxc2MagicReq;
+        fwd_req.version = kNxc2Version;
+        fwd_req.op = static_cast<uint8_t>(Nxc2Op::PipelineForward);
+        fwd_req.layer_id = next_sd.layer_id;
+        fwd_req.m_tokens = M_tokens;
+        fwd_req.hidden_dim = next_sd.cols;
+        fwd_req.ffn_dim = next_sd.rows;
+        fwd_req.compute_ms = total_ms;
+
+        Nxc2Header peer_rsp{};
+        std::vector<uint8_t> peer_body;
+        std::string ferr;
+        const bool fwd_ok = forward_pool.forward_rpc(
+            next_hp, node_id, require_auth, cluster_secret, cfg_rpc_timeout_ms(cfg),
+            fwd_req, fwd_payload.data(), fwd_payload.size(), peer_rsp, peer_body, ferr);
+        if (!fwd_ok || peer_rsp.status != static_cast<uint16_t>(Nxc2Status::Ok) ||
+            (peer_rsp.flags & kNxc2FlagErr)) {
+            const uint32_t failed_stage = (!fwd_ok) ? next_stage : peer_rsp.layer_id;
+            rsp.status = static_cast<uint16_t>(Nxc2Status::RouteFailed);
+            rsp.flags = static_cast<uint8_t>(kNxc2FlagErr | kNxc2FlagFp32Y);
+            rsp.layer_id = failed_stage;
+            rsp.m_tokens = M_tokens;
+            rsp.hidden_dim = sd.rows;
+            rsp.aux_u64 = meta.cur_stage;  // Last completed stage
+            rsp.compute_ms = fwd_ok ? peer_rsp.compute_ms : total_ms;
+            if (meta.reply_mode == 1u) {
+                std::ostringstream oss;
+                oss << "{\"error\":\"" << json_escape(ferr.empty() ? "downstream_stage_failed" : ferr)
+                    << "\",\"failed_stage\":" << failed_stage
+                    << ",\"last_completed_stage\":" << meta.cur_stage
+                    << ",\"y_bytes\":" << y_stage.size()
+                    << ",\"compute_ms\":" << rsp.compute_ms << "}";
+                set_json_rsp(rsp_payload, oss.str());
+            } else {
+                rsp_payload.swap(y_stage);
+            }
+            return;
+        }
+
+        rsp.status = static_cast<uint16_t>(Nxc2Status::Ok);
+        rsp.flags = peer_rsp.flags;
+        rsp.layer_id = peer_rsp.layer_id;
+        rsp.m_tokens = peer_rsp.m_tokens;
+        rsp.hidden_dim = peer_rsp.hidden_dim;
+        rsp.aux_u64 = peer_rsp.aux_u64;
+        rsp.compute_ms = peer_rsp.compute_ms;
+        rsp_payload.swap(peer_body);
+    }
+
     void handle_packet(const Nxc2Header& req,
                        const uint8_t* req_payload,
+                       size_t req_len,
                        Nxc2Header& rsp,
-                       std::vector<uint8_t>& rsp_payload) {
+                       std::vector<uint8_t>& rsp_payload,
+                       ConnSession& sess) {
         requests_total.fetch_add(1u, std::memory_order_relaxed);
+        inflight_ops.fetch_add(1u, std::memory_order_relaxed);
+        struct InflightGuard {
+            std::atomic<uint64_t>& cnt;
+            ~InflightGuard() noexcept { cnt.fetch_sub(1u, std::memory_order_relaxed); }
+        } guard{inflight_ops};
+
         rsp = Nxc2Header{};
         rsp.magic = kNxc2MagicRsp;
         rsp.version = kNxc2Version;
@@ -406,10 +2092,65 @@ struct Nxc2WorkerServer::Impl {
         rsp.m_tokens = req.m_tokens;
         rsp.hidden_dim = req.hidden_dim;
         rsp.ffn_dim = req.ffn_dim;
+        rsp.aux_u64 = req.aux_u64;
         rsp.status = static_cast<uint16_t>(Nxc2Status::Ok);
         rsp_payload.clear();
 
         const auto op = static_cast<Nxc2Op>(req.op);
+
+        if (op == Nxc2Op::AuthHandshake) {
+            handle_auth_handshake(req_payload, req_len, rsp, rsp_payload, sess);
+            rsp.payload_bytes = static_cast<uint32_t>(rsp_payload.size());
+            return;
+        }
+
+        if (require_auth) {
+            if (!sess.authenticated) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::AuthFailed);
+                rsp.flags |= kNxc2FlagErr;
+                set_json_rsp(rsp_payload, "{\"error\":\"auth_required\"}");
+                rsp.payload_bytes = static_cast<uint32_t>(rsp_payload.size());
+                return;
+            }
+            if ((req.reserved & kNxc2FlagSigned) == 0u || !req_payload ||
+                req_len < 1u + kNxc2HmacTagBytes || req_payload[0] != kNxc2SigSchemeHmacSha256) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::AuthFailed);
+                rsp.flags |= kNxc2FlagErr;
+                set_json_rsp(rsp_payload, "{\"error\":\"bad_frame_signature\"}");
+                rsp.payload_bytes = static_cast<uint32_t>(rsp_payload.size());
+                return;
+            }
+            const auto aad = make_auth_aad(req);
+            const uint8_t* body_ptr = req_payload + 1u + kNxc2HmacTagBytes;
+            const size_t body_len = req_len - (1u + kNxc2HmacTagBytes);
+            const auto exp_tag = hmac_sha256_2(sess.session_key.data(), sess.session_key.size(),
+                                               &aad, sizeof(aad), body_ptr, body_len);
+            if (!consttime_eq(req_payload + 1u, exp_tag.data(), kNxc2HmacTagBytes)) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::AuthFailed);
+                rsp.flags |= kNxc2FlagErr;
+                set_json_rsp(rsp_payload, "{\"error\":\"bad_frame_signature\"}");
+                rsp.payload_bytes = static_cast<uint32_t>(rsp_payload.size());
+                return;
+            }
+            if (!sess.req_replay.check_and_record(req.req_id)) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::ReplayDetected);
+                rsp.flags |= kNxc2FlagErr;
+                set_json_rsp(rsp_payload, "{\"error\":\"req_id_replay\"}");
+                rsp.payload_bytes = static_cast<uint32_t>(rsp_payload.size());
+                return;
+            }
+            const char* scope = op_required_scope(op);
+            if (!sess.cap_allows(scope)) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::CapDenied);
+                rsp.flags |= kNxc2FlagErr;
+                set_json_rsp(rsp_payload, std::string("{\"error\":\"cap_denied\",\"scope\":\"") + scope + "\"}");
+                rsp.payload_bytes = static_cast<uint32_t>(rsp_payload.size());
+                return;
+            }
+            req_payload = body_ptr;
+            req_len = body_len;
+        }
+
         if (op == Nxc2Op::Ping || op == Nxc2Op::StatusBitset) {
             std::shared_lock<std::shared_mutex> lk(cache_mu);
             fill_caps_and_bitset_locked(rsp_payload);
@@ -417,8 +2158,324 @@ struct Nxc2WorkerServer::Impl {
             return;
         }
 
+        if (op == Nxc2Op::ShardStatus) {
+            std::string crdt_dig;
+            {
+                std::lock_guard<std::mutex> clk(crdt_mu);
+                crdt_dig = crdt_digest_locked();
+            }
+            std::ostringstream oss;
+            oss << "{\"node_id\":\"" << json_escape(node_id)
+                << "\",\"hot_keys\":[";
+            {
+                std::shared_lock<std::shared_mutex> lk(cache_mu);
+                bool first = true;
+                for (const auto& kv : universal_tensors) {
+                    if (!kv.second.key_name.empty()) {
+                        if (!first) oss << ",";
+                        first = false;
+                        oss << "\"" << json_escape(kv.second.key_name) << "\"";
+                    }
+                }
+            }
+            oss << "],\"vault\":" << build_telemetry_json(crdt_dig) << "}";
+            set_json_rsp(rsp_payload, oss.str());
+            rsp.payload_bytes = static_cast<uint32_t>(rsp_payload.size());
+            return;
+        }
+
+        if (op == Nxc2Op::PrefetchHint) {
+            return;
+        }
+
+        if (op == Nxc2Op::CapRenew) {
+            std::unordered_map<std::string, std::string> obj;
+            if (!req_payload || !json_parse_object(std::string(reinterpret_cast<const char*>(req_payload), req_len), obj)) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+                set_json_rsp(rsp_payload, "{\"error\":\"invalid_renew_json\"}");
+                return;
+            }
+            const std::string nonce = json_raw_to_string(obj["nonce"]);
+            const double ts = json_raw_to_double(obj["timestamp"], unix_now_s());
+            if (nonce.empty() || !replay_guard.check_and_record("renew:" + sess.peer_node_id + ":" + nonce, ts)) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::ReplayDetected);
+                set_json_rsp(rsp_payload, "{\"error\":\"replay_detected\"}");
+                return;
+            }
+            std::vector<std::string> scopes = sess.cap_scopes.empty() ? std::vector<std::string>{"*"} : sess.cap_scopes;
+            if (obj.count("scopes")) {
+                std::vector<std::string> parsed_s;
+                if (json_parse_string_array(obj["scopes"], parsed_s) && !parsed_s.empty()) {
+                    scopes = std::move(parsed_s);
+                }
+            }
+            double exp_out = 0.0;
+            const std::string cap_json = issue_cap_token_json(
+                sess.peer_node_id.empty() ? "peer" : sess.peer_node_id, scopes, 3600.0, exp_out);
+            sess.cap_scopes = std::move(scopes);
+            sess.cap_expires_at = exp_out;
+            set_json_rsp(rsp_payload, "{\"capability_token\":" + cap_json + "}");
+            return;
+        }
+
+        if (op == Nxc2Op::CrdtGossip) {
+            std::unordered_map<std::string, std::string> obj;
+            if (req_payload && req_len > 0u) {
+                (void)json_parse_object(std::string(reinterpret_cast<const char*>(req_payload), req_len), obj);
+            }
+            const std::string remote_dig = obj.count("digest") ? json_raw_to_string(obj["digest"]) : "";
+            const bool has_entries = obj.count("entries") > 0u && obj["entries"] != "null" && obj["entries"] != "{}";
+            std::lock_guard<std::mutex> clk(crdt_mu);
+            const std::string local_dig = crdt_digest_locked();
+            if (!remote_dig.empty() && remote_dig == local_dig && !has_entries) {
+                set_json_rsp(rsp_payload, "{\"in_sync\":true,\"digest\":\"" + local_dig + "\"}");
+                return;
+            }
+            size_t merged = 0u;
+            if (has_entries) merged = crdt_merge_locked(obj["entries"]);
+            const std::string new_dig = crdt_digest_locked();
+            const bool in_sync = (!remote_dig.empty() && remote_dig == new_dig);
+            std::ostringstream oss;
+            oss << "{\"in_sync\":" << (in_sync ? "true" : "false")
+                << ",\"digest\":\"" << new_dig
+                << "\",\"merged\":" << merged;
+            if (!in_sync) oss << ",\"entries\":" << crdt_snapshot_json_locked();
+            oss << "}";
+            set_json_rsp(rsp_payload, oss.str());
+            return;
+        }
+
+        if (op == Nxc2Op::PeerTelemetry) {
+            std::string crdt_dig;
+            {
+                std::lock_guard<std::mutex> clk(crdt_mu);
+                crdt_dig = crdt_digest_locked();
+            }
+            set_json_rsp(rsp_payload, build_telemetry_json(crdt_dig));
+            return;
+        }
+
+        if (op == Nxc2Op::NxarPut) {
+            if (!req_payload || req_len < 8u) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+                return;
+            }
+            uint16_t klen = 0, dlen = 0;
+            uint32_t blen = 0;
+            std::memcpy(&klen, req_payload, 2u);
+            std::memcpy(&dlen, req_payload + 2u, 2u);
+            std::memcpy(&blen, req_payload + 4u, 4u);
+            if (static_cast<size_t>(klen) + static_cast<size_t>(dlen) > req_len - 8u ||
+                static_cast<size_t>(blen) > req_len - 8u - static_cast<size_t>(klen) - static_cast<size_t>(dlen)) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+                return;
+            }
+            const size_t entry_bytes = static_cast<size_t>(dlen) + static_cast<size_t>(blen);
+            if (entry_bytes > nxar_max_bytes) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::PayloadTooLarge);
+                set_json_rsp(rsp_payload, "{\"error\":\"nxar_blob_exceeds_budget\"}");
+                return;
+            }
+            const std::string key(reinterpret_cast<const char*>(req_payload + 8u), klen);
+            const uint8_t* desc_p = req_payload + 8u + klen;
+            const uint8_t* blob_p = desc_p + dlen;
+            std::lock_guard<std::mutex> nlk(nxar_mu);
+            auto old_it = nxar_blobs.find(key);
+            if (old_it != nxar_blobs.end()) {
+                nxar_bytes_used -= (old_it->second.desc.size() + old_it->second.blob.size());
+                nxar_order.erase(old_it->second.lru_it);
+                nxar_blobs.erase(old_it);
+            }
+            while (!nxar_order.empty() && (nxar_bytes_used + entry_bytes > nxar_max_bytes)) {
+                const std::string ev_k = std::move(nxar_order.front());
+                nxar_order.pop_front();
+                auto eit = nxar_blobs.find(ev_k);
+                if (eit != nxar_blobs.end()) {
+                    nxar_bytes_used -= (eit->second.desc.size() + eit->second.blob.size());
+                    nxar_blobs.erase(eit);
+                    evictions.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+            nxar_order.push_back(key);
+            auto lru_it = std::prev(nxar_order.end());
+            NxarBlobEntry e{};
+            e.desc.assign(desc_p, desc_p + dlen);
+            e.blob.assign(blob_p, blob_p + blen);
+            e.lru_it = lru_it;
+            nxar_bytes_used += entry_bytes;
+            nxar_blobs[key] = std::move(e);
+            experts_stored.fetch_add(1u, std::memory_order_relaxed);
+            return;
+        }
+
+        if (op == Nxc2Op::NxarGet) {
+            if (!req_payload) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::MissingShard);
+                return;
+            }
+            const std::string key(reinterpret_cast<const char*>(req_payload), req_len);
+            std::lock_guard<std::mutex> nlk(nxar_mu);
+            auto it = nxar_blobs.find(key);
+            if (it == nxar_blobs.end()) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::MissingShard);
+                set_json_rsp(rsp_payload, "{\"error\":\"nxar_missing\"}");
+                return;
+            }
+            const uint32_t dlen = static_cast<uint32_t>(it->second.desc.size());
+            const uint32_t blen = static_cast<uint32_t>(it->second.blob.size());
+            rsp_payload.resize(8u + dlen + blen);
+            std::memcpy(rsp_payload.data(), &dlen, 4u);
+            std::memcpy(rsp_payload.data() + 4u, &blen, 4u);
+            if (dlen > 0u) std::memcpy(rsp_payload.data() + 8u, it->second.desc.data(), dlen);
+            if (blen > 0u) std::memcpy(rsp_payload.data() + 8u + dlen, it->second.blob.data(), blen);
+            return;
+        }
+
+        if (op == Nxc2Op::TierMigrate) {
+            std::unordered_map<std::string, std::string> obj;
+            if (!req_payload || !json_parse_object(std::string(reinterpret_cast<const char*>(req_payload), req_len), obj)) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+                set_json_rsp(rsp_payload, "{\"error\":\"invalid_tier_migrate_json\"}");
+                return;
+            }
+            const std::string action = json_raw_to_string(obj["action"], "evict");
+            const std::string prefix = obj.count("prefix") ? json_raw_to_string(obj["prefix"]) : "";
+            const std::string key = obj.count("key") ? json_raw_to_string(obj["key"]) : "";
+            size_t keys_matched = 0, affected = 0, freed_bytes = 0;
+
+            auto matches = [&](const std::string& k) -> bool {
+                return !prefix.empty() ? (k.rfind(prefix, 0) == 0) : (!key.empty() && k == key);
+            };
+            if (action == "evict" || action == "demote") {
+                {
+                    std::lock_guard<std::mutex> nlk(nxar_mu);
+                    for (auto it = nxar_blobs.begin(); it != nxar_blobs.end();) {
+                        if (matches(it->first)) {
+                            ++keys_matched;
+                            const size_t sz = it->second.desc.size() + it->second.blob.size();
+                            if (action == "evict") {
+                                nxar_bytes_used -= sz;
+                                freed_bytes += sz;
+                                nxar_order.erase(it->second.lru_it);
+                                it = nxar_blobs.erase(it);
+                                ++affected;
+                                evictions.fetch_add(1u, std::memory_order_relaxed);
+                                continue;
+                            }
+                            ++affected;
+                        }
+                        ++it;
+                    }
+                }
+                {
+                    std::unique_lock<std::shared_mutex> clk(cache_mu);
+                    for (auto it = tensor_id_by_name.begin(); it != tensor_id_by_name.end();) {
+                        if (matches(it->first)) {
+                            ++keys_matched;
+                            auto tit = universal_tensors.find(it->second);
+                            if (tit != universal_tensors.end()) {
+                                const size_t sz = tit->second.nx12_blob.size();
+                                if (action == "evict") {
+                                    universal_bytes_used -= sz;
+                                    freed_bytes += sz;
+                                    universal_tensors.erase(tit);
+                                    evictions.fetch_add(1u, std::memory_order_relaxed);
+                                }
+                                ++affected;
+                            }
+                            if (action == "evict") {
+                                it = tensor_id_by_name.erase(it);
+                                continue;
+                            }
+                        }
+                        ++it;
+                    }
+                }
+                tier_migrations.fetch_add(affected, std::memory_order_relaxed);
+            }
+            std::ostringstream oss;
+            oss << "{\"action\":\"" << json_escape(action) << "\"";
+            if (!prefix.empty()) oss << ",\"prefix\":\"" << json_escape(prefix) << "\"";
+            else oss << ",\"key\":\"" << json_escape(key) << "\"";
+            oss << ",\"keys_matched\":" << keys_matched
+                << ",\"affected\":" << affected
+                << ",\"freed_hot_bytes\":" << freed_bytes << "}";
+            set_json_rsp(rsp_payload, oss.str());
+            return;
+        }
+
+        if (op == Nxc2Op::NexterJob) {
+            std::unordered_map<std::string, std::string> obj;
+            if (!req_payload || !json_parse_object(std::string(reinterpret_cast<const char*>(req_payload), req_len), obj)) {
+                rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+                set_json_rsp(rsp_payload, "{\"error\":\"invalid_nexter_json\"}");
+                return;
+            }
+            const std::string job = json_raw_to_string(obj["job"]);
+            std::unordered_map<std::string, std::string> args;
+            if (obj.count("args")) (void)json_parse_object(obj["args"], args);
+
+            if (job == "lsd_radix_sort") {
+                std::vector<int64_t> vals;
+                if (args.count("values")) (void)json_parse_i64_array(args["values"], vals);
+                lsd_radix_sort_i64(vals);
+                std::ostringstream oss;
+                oss << "{\"job\":\"lsd_radix_sort\",\"sorted\":[";
+                for (size_t i = 0; i < vals.size(); ++i) {
+                    if (i > 0u) oss << ",";
+                    oss << vals[i];
+                }
+                oss << "],\"source\":\"cpp20\"}";
+                set_json_rsp(rsp_payload, oss.str());
+                return;
+            }
+            if (job == "freivalds_verify") {
+                std::vector<std::vector<double>> A, B, C;
+                if (!args.count("A") || !args.count("B") || !args.count("C") ||
+                    !json_parse_f64_matrix(args["A"], A) ||
+                    !json_parse_f64_matrix(args["B"], B) ||
+                    !json_parse_f64_matrix(args["C"], C)) {
+                    rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+                    set_json_rsp(rsp_payload, "{\"error\":\"invalid_freivalds_args\"}");
+                    return;
+                }
+                const int k_rounds = std::max(1, static_cast<int>(json_raw_to_i64(args["k_rounds"], 8)));
+                int mismatches = 0;
+                const bool ok = freivalds_verify_f64(A, B, C, k_rounds, mismatches);
+                std::ostringstream oss;
+                oss << "{\"job\":\"freivalds_verify\",\"ok\":" << (ok ? "true" : "false")
+                    << ",\"k_rounds\":" << k_rounds
+                    << ",\"mismatches\":" << mismatches
+                    << ",\"source\":\"cpp20\"}";
+                set_json_rsp(rsp_payload, oss.str());
+                return;
+            }
+            if (job == "crt_ntt_convolve") {
+                std::vector<uint64_t> a, b, hi, lo;
+                if (args.count("a")) (void)json_parse_u64_array(args["a"], a);
+                if (args.count("b")) (void)json_parse_u64_array(args["b"], b);
+                crt_ntt_convolve_u64(a, b, hi, lo);
+                std::ostringstream oss;
+                oss << "{\"job\":\"crt_ntt_convolve\",\"hi\":[";
+                for (size_t i = 0; i < hi.size(); ++i) { if (i > 0u) oss << ","; oss << hi[i]; }
+                oss << "],\"lo\":[";
+                for (size_t i = 0; i < lo.size(); ++i) { if (i > 0u) oss << ","; oss << lo[i]; }
+                oss << "],\"source\":\"cpp20\"}";
+                set_json_rsp(rsp_payload, oss.str());
+                return;
+            }
+            rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+            set_json_rsp(rsp_payload, "{\"error\":\"unknown_job:" + json_escape(job) + "\"}");
+            return;
+        }
+
+        if (op == Nxc2Op::PipelineForward) {
+            handle_pipeline_forward(req, req_payload, req_len, rsp, rsp_payload);
+            return;
+        }
+
         if (op == Nxc2Op::ExpertPut) {
-            if (req.payload_bytes != cfg.expert_slot_bytes || req_payload == nullptr) {
+            if (req_len != cfg.expert_slot_bytes || req_payload == nullptr) {
                 rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
                 return;
             }
@@ -427,263 +2484,105 @@ struct Nxc2WorkerServer::Impl {
                 std::unique_lock<std::shared_mutex> lk(cache_mu);
                 ok = insert_expert_locked(static_cast<uint16_t>(req.layer_id),
                                           static_cast<uint16_t>(req.expert_id),
-                                          req_payload, req.payload_bytes);
+                                          req_payload, req_len);
                 rsp.aux_u64 = occupied_slots;
             }
-            if (!ok) {
-                rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
-            }
+            if (!ok) rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
             return;
         }
 
         if (op == Nxc2Op::MoeBatch) {
-            const auto t0 = SteadyClock::now();
-            const uint32_t M = req.m_tokens;
-            const uint32_t H = req.hidden_dim;
-            const uint32_t F = req.ffn_dim;
-            const uint32_t R = req.n_routes;
-            const size_t routes_bytes = static_cast<size_t>(R) * sizeof(Nxc2Route);
-            const size_t x_bytes = static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(uint16_t);
-            if (M == 0u || H != cfg.hidden_dim || F != cfg.ffn_dim || R == 0u ||
-                req.layer_id >= cfg.n_layers || req.payload_bytes != routes_bytes + x_bytes ||
-                req_payload == nullptr) {
-                rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
-                return;
-            }
-
-            const auto* routes = reinterpret_cast<const Nxc2Route*>(req_payload);
-            const auto* x_bf16 = reinterpret_cast<const uint16_t*>(req_payload + routes_bytes);
-
-            // Convert BF16 wire activations -> exact FP32 (lossless bit shift << 16)
-            std::vector<float> x_f32(static_cast<size_t>(M) * static_cast<size_t>(H));
-            for (size_t i = 0; i < x_f32.size(); ++i) {
-                x_f32[i] = bf16_u16_to_f32_scalar(x_bf16[i]);
-            }
-
-            // Group routes by unique expert_id (ascending order for deterministic FP32 reduction!)
-            struct ExpGroup {
-                uint16_t eid = 0;
-                const uint8_t* blob = nullptr;
-                std::vector<uint16_t> tok_slots;
-                std::vector<float> weights;
-            };
-            std::vector<ExpGroup> groups;
-            std::vector<uint16_t> missing_eids;
-
-            std::shared_lock<std::shared_mutex> rlk(cache_mu);
-            std::vector<int32_t> eid_to_grp(cfg.n_experts, -1);
-            for (uint32_t r = 0; r < R; ++r) {
-                const uint16_t tslot = routes[r].tok_slot;
-                const uint16_t eid = routes[r].expert_id;
-                if (tslot >= M || eid >= cfg.n_experts) {
-                    rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
-                    return;
-                }
-                int32_t gi = eid_to_grp[eid];
-                if (gi < 0) {
-                    const uint32_t key = req.layer_id * cfg.n_experts + static_cast<uint32_t>(eid);
-                    const uint32_t slot = slot_table[key];
-                    if (slot == UINT32_MAX) {
-                        eid_to_grp[eid] = -2;
-                        missing_eids.push_back(eid);
-                        continue;
-                    }
-                    // Refresh Clock-LRU recency bit (atomic relaxed write under shared_lock)
-                    slot_ref[slot].store(3u, std::memory_order_relaxed);
-                    gi = static_cast<int32_t>(groups.size());
-                    eid_to_grp[eid] = gi;
-                    ExpGroup g{};
-                    g.eid = eid;
-                    g.blob = arena.data() + static_cast<size_t>(slot) * cfg.expert_slot_bytes;
-                    groups.push_back(std::move(g));
-                } else if (gi == -2) {
-                    continue;
-                }
-                groups[static_cast<size_t>(gi)].tok_slots.push_back(tslot);
-                groups[static_cast<size_t>(gi)].weights.push_back(routes[r].weight);
-            }
-
-            if (!missing_eids.empty()) {
-                rsp.status = static_cast<uint16_t>(Nxc2Status::MissingShard);
-                rsp.n_routes = static_cast<uint32_t>(missing_eids.size());
-                rsp_payload.resize(missing_eids.size() * sizeof(uint16_t));
-                std::memcpy(rsp_payload.data(), missing_eids.data(), rsp_payload.size());
-                rsp.payload_bytes = static_cast<uint32_t>(rsp_payload.size());
-                return;
-            }
-
-            // Compute each group into its own disjoint output slice -> parallel across experts,
-            // then deterministic ascending-eid reduction into rsp_payload FP32 [M, H]!
-            const size_t n_grp = groups.size();
-            std::vector<std::vector<float>> grp_y(n_grp);
-            for (size_t g = 0; g < n_grp; ++g) {
-                grp_y[g].assign(groups[g].tok_slots.size() * static_cast<size_t>(H), 0.0f);
-            }
-
-            if (n_grp >= static_cast<size_t>(pool.num_threads()) || pool.num_threads() == 1u) {
-                // Expert-level parallelism (zero false sharing, zero barriers per expert!)
-                pool.parallel_for(static_cast<int>(n_grp), [&](int gi_i) {
-                    const auto& g = groups[static_cast<size_t>(gi_i)];
-                    const int nt = static_cast<int>(g.tok_slots.size());
-                    const auto ptrs = klt3::make_coalesced_nexus_x12_expert(g.blob, static_cast<int>(H), static_cast<int>(F));
-                    std::vector<const float*> x_ptrs(static_cast<size_t>(nt));
-                    std::vector<float> inter(static_cast<size_t>(nt) * static_cast<size_t>(F));
-                    std::vector<float*> inter_ptrs(static_cast<size_t>(nt));
-                    std::vector<float*> y_ptrs(static_cast<size_t>(nt));
-                    for (int k = 0; k < nt; ++k) {
-                        x_ptrs[static_cast<size_t>(k)] = x_f32.data() + static_cast<size_t>(g.tok_slots[static_cast<size_t>(k)]) * H;
-                        inter_ptrs[static_cast<size_t>(k)] = inter.data() + static_cast<size_t>(k) * F;
-                        y_ptrs[static_cast<size_t>(k)] = grp_y[static_cast<size_t>(gi_i)].data() + static_cast<size_t>(k) * H;
-                    }
-                    run_expert_gate_up(ptrs.gate, ptrs.up, x_ptrs.data(), inter_ptrs.data(), nt, static_cast<int>(H), 0, static_cast<int>(F));
-                    run_expert_down(ptrs.down, inter_ptrs.data(), g.weights.data(), y_ptrs.data(), nt, static_cast<int>(F), 0, static_cast<int>(H), true);
-                });
-            } else {
-                // Row-tiled parallelism across ALL CPU cores even when a worker only has 1..3 experts!
-                const int n_tiles_ffn = std::max<int>(1, static_cast<int>(pool.num_threads()) * 2);
-                const int n_tiles_h = std::max<int>(1, static_cast<int>(pool.num_threads()) * 2);
-                const int ffn_step = (static_cast<int>(F) + n_tiles_ffn - 1) / n_tiles_ffn;
-                const int h_step = (static_cast<int>(H) + n_tiles_h - 1) / n_tiles_h;
-                for (size_t gi = 0; gi < n_grp; ++gi) {
-                    const auto& g = groups[gi];
-                    const int nt = static_cast<int>(g.tok_slots.size());
-                    const auto ptrs = klt3::make_coalesced_nexus_x12_expert(g.blob, static_cast<int>(H), static_cast<int>(F));
-                    std::vector<const float*> x_ptrs(static_cast<size_t>(nt));
-                    std::vector<float> inter(static_cast<size_t>(nt) * static_cast<size_t>(F));
-                    std::vector<float*> inter_ptrs(static_cast<size_t>(nt));
-                    std::vector<float*> y_ptrs(static_cast<size_t>(nt));
-                    for (int k = 0; k < nt; ++k) {
-                        x_ptrs[static_cast<size_t>(k)] = x_f32.data() + static_cast<size_t>(g.tok_slots[static_cast<size_t>(k)]) * H;
-                        inter_ptrs[static_cast<size_t>(k)] = inter.data() + static_cast<size_t>(k) * F;
-                        y_ptrs[static_cast<size_t>(k)] = grp_y[gi].data() + static_cast<size_t>(k) * H;
-                    }
-                    pool.parallel_for(n_tiles_ffn, [&](int ti) {
-                        const int fb = ti * ffn_step;
-                        const int fe = std::min<int>(static_cast<int>(F), fb + ffn_step);
-                        if (fb < fe) {
-                            run_expert_gate_up(ptrs.gate, ptrs.up, x_ptrs.data(), inter_ptrs.data(), nt, static_cast<int>(H), fb, fe);
-                        }
-                    });
-                    pool.parallel_for(n_tiles_h, [&](int ti) {
-                        const int hb = ti * h_step;
-                        const int he = std::min<int>(static_cast<int>(H), hb + h_step);
-                        if (hb < he) {
-                            run_expert_down(ptrs.down, inter_ptrs.data(), g.weights.data(), y_ptrs.data(), nt, static_cast<int>(F), hb, he, true);
-                        }
-                    });
-                }
-            }
-
-            // Deterministic reduction into FP32 output buffer [M, H]
-            rsp_payload.assign(static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(float), 0u);
-            auto* out_f32 = reinterpret_cast<float*>(rsp_payload.data());
-            for (size_t gi = 0; gi < n_grp; ++gi) {
-                const auto& g = groups[gi];
-                for (size_t k = 0; k < g.tok_slots.size(); ++k) {
-                    const float* src = grp_y[gi].data() + k * H;
-                    float* dst = out_f32 + static_cast<size_t>(g.tok_slots[k]) * H;
-                    for (uint32_t d = 0; d < H; ++d) {
-                        dst[d] += src[d];
-                    }
-                }
-            }
-            const double comp_ms =
-                std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
-            rsp.compute_ms = static_cast<float>(comp_ms);
-            rsp.payload_bytes = static_cast<uint32_t>(rsp_payload.size());
-            moe_batches.fetch_add(1u, std::memory_order_relaxed);
-            experts_computed.fetch_add(static_cast<uint64_t>(n_grp), std::memory_order_relaxed);
-            total_compute_us.fetch_add(static_cast<uint64_t>(comp_ms * 1000.0), std::memory_order_relaxed);
+            handle_moe_batch_core(req.layer_id, req.m_tokens, req.hidden_dim, req.ffn_dim, req.n_routes,
+                                  req_payload, req_len, rsp, rsp_payload);
             return;
         }
 
         if (op == Nxc2Op::TensorPut) {
-            const uint64_t tid = req.aux_u64;
-            const uint32_t rows = req.ffn_dim;
-            const uint32_t cols = req.hidden_dim;
-            if (tid == 0u || rows == 0u || cols == 0u || (cols % 32u) != 0u ||
-                req.payload_bytes == 0u || req_payload == nullptr ||
-                !klt3::nexus_x12_validate_header(req_payload, req.payload_bytes)) {
+            if (!req_payload || req_len == 0u) {
                 rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
                 return;
             }
-            std::unique_lock<std::shared_mutex> lk(cache_mu);
-            auto it = universal_tensors.find(tid);
-            if (it != universal_tensors.end()) {
-                universal_bytes_used -= it->second.nx12_blob.size();
+            // Path 1: Raw NX12 blob (native C++ client)
+            if (req.aux_u64 != 0u && req.ffn_dim > 0u && req.hidden_dim > 0u &&
+                (req.hidden_dim % 32u) == 0u &&
+                klt3::nexus_x12_validate_header(req_payload, req_len)) {
+                std::unique_lock<std::shared_mutex> lk(cache_mu);
+                auto it = universal_tensors.find(req.aux_u64);
+                if (it != universal_tensors.end()) universal_bytes_used -= it->second.nx12_blob.size();
+                UniversalTensorEntry entry{};
+                entry.rows = req.ffn_dim;
+                entry.cols = req.hidden_dim;
+                entry.nx12_blob.assign(req_payload, req_payload + req_len);
+                universal_bytes_used += entry.nx12_blob.size();
+                universal_tensors[req.aux_u64] = std::move(entry);
+                rsp.aux_u64 = universal_tensors.size();
+                experts_stored.fetch_add(1u, std::memory_order_relaxed);
+                return;
             }
-            UniversalTensorEntry entry{};
-            entry.rows = rows;
-            entry.cols = cols;
-            entry.nx12_blob.assign(req_payload, req_payload + req.payload_bytes);
-            universal_bytes_used += entry.nx12_blob.size();
-            universal_tensors[tid] = std::move(entry);
-            rsp.aux_u64 = universal_tensors.size();
-            experts_stored.fetch_add(1u, std::memory_order_relaxed);
+            // Path 2: Python protocol.py 22B metadata header (<HHBBIIII + key + body)
+            if (req_len >= 22u) {
+                uint16_t klen = 0, encoding = 0;
+                uint8_t mode = 0, sflags = 0;
+                uint32_t rows = 0, cols = 0, orig_cols = 0, blen = 0;
+                std::memcpy(&klen, req_payload + 0u, 2u);
+                std::memcpy(&encoding, req_payload + 2u, 2u);
+                std::memcpy(&mode, req_payload + 4u, 1u);
+                std::memcpy(&sflags, req_payload + 5u, 1u);
+                std::memcpy(&rows, req_payload + 6u, 4u);
+                std::memcpy(&cols, req_payload + 10u, 4u);
+                std::memcpy(&orig_cols, req_payload + 14u, 4u);
+                std::memcpy(&blen, req_payload + 18u, 4u);
+                (void)mode;
+                (void)sflags;
+                (void)orig_cols;
+                if (22u + static_cast<size_t>(klen) <= req_len &&
+                    static_cast<size_t>(blen) == req_len - 22u - static_cast<size_t>(klen) &&
+                    rows > 0u && cols > 0u && (cols % 32u) == 0u) {
+                    const std::string key(reinterpret_cast<const char*>(req_payload + 22u), klen);
+                    const uint8_t* bp = req_payload + 22u + klen;
+                    const uint64_t tid = (req.aux_u64 != 0u) ? req.aux_u64 : fnv1a_64(key);
+                    std::vector<uint8_t> nx12_blob;
+                    if (encoding == 1u) {  // TENSOR_ENC_BF16_X12
+                        if (!klt3::nexus_x12_validate_header(bp, blen)) {
+                            rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+                            return;
+                        }
+                        nx12_blob.assign(bp, bp + blen);
+                    } else if (encoding == 0u) {  // TENSOR_ENC_BF16
+                        const size_t expect = static_cast<size_t>(rows) * static_cast<size_t>(cols) * sizeof(uint16_t);
+                        if (blen != expect ||
+                            !klt3::nexus_x12_encode_bf16_compact(
+                                reinterpret_cast<const uint16_t*>(bp), rows, cols, nx12_blob)) {
+                            rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+                            return;
+                        }
+                    } else {
+                        rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
+                        return;
+                    }
+                    std::unique_lock<std::shared_mutex> lk(cache_mu);
+                    auto it = universal_tensors.find(tid);
+                    if (it != universal_tensors.end()) universal_bytes_used -= it->second.nx12_blob.size();
+                    UniversalTensorEntry entry{};
+                    entry.rows = rows;
+                    entry.cols = cols;
+                    entry.nx12_blob = std::move(nx12_blob);
+                    entry.key_name = key;
+                    universal_bytes_used += entry.nx12_blob.size();
+                    universal_tensors[tid] = std::move(entry);
+                    tensor_id_by_name[key] = tid;
+                    rsp.aux_u64 = universal_tensors.size();
+                    experts_stored.fetch_add(1u, std::memory_order_relaxed);
+                    return;
+                }
+            }
+            rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
             return;
         }
 
         if (op == Nxc2Op::DenseLinear) {
-            const auto t0 = SteadyClock::now();
-            const uint64_t tid = req.aux_u64;
-            const uint32_t M = req.m_tokens;
-            const uint32_t K = req.hidden_dim;
-            const uint32_t N = req.ffn_dim;
-            const size_t x_bf16_bytes = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(uint16_t);
-            const size_t x_f32_bytes = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(float);
-            const bool is_f32 = (req.payload_bytes == x_f32_bytes);
-            const bool is_bf16 = (req.payload_bytes == x_bf16_bytes);
-            if (tid == 0u || M == 0u || K == 0u || N == 0u || (K % 32u) != 0u ||
-                (!is_f32 && !is_bf16) || req_payload == nullptr) {
-                rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
-                return;
-            }
-            std::shared_lock<std::shared_mutex> rlk(cache_mu);
-            auto it = universal_tensors.find(tid);
-            if (it == universal_tensors.end() || it->second.rows != N || it->second.cols != K) {
-                rsp.status = static_cast<uint16_t>(Nxc2Status::MissingShard);
-                return;
-            }
-            const uint8_t* blob = it->second.nx12_blob.data();
-            std::vector<float> x_tmp;
-            const float* x_f32_ptr = nullptr;
-            if (is_f32) {
-                x_f32_ptr = reinterpret_cast<const float*>(req_payload);
-            } else {
-                const auto* x_bf16 = reinterpret_cast<const uint16_t*>(req_payload);
-                x_tmp.resize(static_cast<size_t>(M) * static_cast<size_t>(K));
-                for (size_t i = 0; i < x_tmp.size(); ++i) {
-                    x_tmp[i] = bf16_u16_to_f32_scalar(x_bf16[i]);
-                }
-                x_f32_ptr = x_tmp.data();
-            }
-            rsp_payload.assign(static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float), 0u);
-            auto* y_f32 = reinterpret_cast<float*>(rsp_payload.data());
-
-            std::vector<const float*> x_ptrs(M);
-            std::vector<float*> y_ptrs(M);
-            std::vector<float> ones(M, 1.0f);
-            for (uint32_t t = 0; t < M; ++t) {
-                x_ptrs[t] = x_f32_ptr + static_cast<size_t>(t) * K;
-                y_ptrs[t] = y_f32 + static_cast<size_t>(t) * N;
-            }
-            const int n_tiles = std::max<int>(1, static_cast<int>(pool.num_threads()) * 2);
-            const int r_step = (static_cast<int>(N) + n_tiles - 1) / n_tiles;
-            pool.parallel_for(n_tiles, [&](int ti) {
-                const int rb = ti * r_step;
-                const int re = std::min<int>(static_cast<int>(N), rb + r_step);
-                if (rb < re) {
-                    // Reuse bit-exact BF16-X12 down-projection kernel with weight=1.0 -> exact Y = X @ W^T!
-                    run_expert_down(blob, x_ptrs.data(), ones.data(), y_ptrs.data(),
-                                    static_cast<int>(M), static_cast<int>(K), rb, re, true);
-                }
-            });
-            const double comp_ms = std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
-            rsp.compute_ms = static_cast<float>(comp_ms);
-            rsp.payload_bytes = static_cast<uint32_t>(rsp_payload.size());
-            moe_batches.fetch_add(1u, std::memory_order_relaxed);
-            experts_computed.fetch_add(1u, std::memory_order_relaxed);
-            total_compute_us.fetch_add(static_cast<uint64_t>(comp_ms * 1000.0), std::memory_order_relaxed);
+            handle_dense_linear_core(req.aux_u64, req.m_tokens, req.hidden_dim, req.ffn_dim,
+                                     req_payload, req_len, rsp, rsp_payload);
             return;
         }
 
@@ -695,44 +2594,78 @@ struct Nxc2WorkerServer::Impl {
         rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
     }
 
-    void handle_tcp_client(NexusSrvSock s) {
-        const int one = 1;
-        ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
-        const int buf_sz = 4 * 1024 * 1024;
-        ::setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf_sz), sizeof(buf_sz));
-        ::setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buf_sz), sizeof(buf_sz));
+    void handle_tcp_client(NexusSock s) {
+        const bool is_lo = nexus_is_loopback_peer(s);
+        nexus_enable_tcp_tuning(s, 0u, is_lo);
+
+        ConnSession sess{};
+        sess.same_host = is_lo;
+        sess.authenticated = !require_auth;
 
         std::vector<uint8_t> req_buf;
         std::vector<uint8_t> rsp_buf;
+        std::vector<uint8_t> signed_rsp_buf;
         while (running.load(std::memory_order_acquire)) {
             Nxc2Header req{};
-            if (!recv_exact_sock(s, &req, sizeof(req))) break;
-            if (req.magic != kNxc2MagicReq || req.version != kNxc2Version ||
-                req.payload_bytes > 128u * 1024u * 1024u) {
+            if (!recv_exact_to(s, &req, sizeof(req))) break;
+            if (req.magic != kNxc2MagicReq || req.version != kNxc2Version) {
+                break;
+            }
+            if (req.payload_bytes > kNxc2MaxTcpPayloadBytes) {
+                Nxc2Header err_rsp{};
+                err_rsp.magic = kNxc2MagicRsp;
+                err_rsp.version = kNxc2Version;
+                err_rsp.op = req.op;
+                err_rsp.req_id = req.req_id;
+                err_rsp.flags = kNxc2FlagErr;
+                err_rsp.status = static_cast<uint16_t>(Nxc2Status::PayloadTooLarge);
+                (void)send_exact_to(s, &err_rsp, sizeof(err_rsp));
                 break;
             }
             req_buf.resize(req.payload_bytes);
-            if (req.payload_bytes > 0u && !recv_exact_sock(s, req_buf.data(), req.payload_bytes)) {
+            if (req.payload_bytes > 0u && !recv_exact_to(s, req_buf.data(), req.payload_bytes)) {
                 break;
             }
             Nxc2Header rsp{};
-            handle_packet(req, req_buf.empty() ? nullptr : req_buf.data(), rsp, rsp_buf);
-            if (!send_exact_sock(s, &rsp, sizeof(rsp))) break;
-            if (!rsp_buf.empty() && !send_exact_sock(s, rsp_buf.data(), rsp_buf.size())) break;
+            handle_packet(req, req_buf.empty() ? nullptr : req_buf.data(), req_buf.size(), rsp, rsp_buf, sess);
+            if (rsp.status != static_cast<uint16_t>(Nxc2Status::Ok)) {
+                rsp.flags |= kNxc2FlagErr;
+            }
+
+            const uint8_t* tx_ptr = rsp_buf.empty() ? nullptr : rsp_buf.data();
+            size_t tx_len = rsp_buf.size();
+            if (require_auth && sess.authenticated &&
+                static_cast<Nxc2Op>(req.op) != Nxc2Op::AuthHandshake) {
+                const auto aad = make_auth_aad(rsp);
+                const auto tag = hmac_sha256_2(sess.session_key.data(), sess.session_key.size(),
+                                               &aad, sizeof(aad), tx_ptr, tx_len);
+                signed_rsp_buf.resize(1u + kNxc2HmacTagBytes + tx_len);
+                signed_rsp_buf[0] = kNxc2SigSchemeHmacSha256;
+                std::memcpy(signed_rsp_buf.data() + 1u, tag.data(), kNxc2HmacTagBytes);
+                if (tx_len > 0u) {
+                    std::memcpy(signed_rsp_buf.data() + 1u + kNxc2HmacTagBytes, tx_ptr, tx_len);
+                }
+                rsp.reserved |= kNxc2FlagSigned;
+                tx_ptr = signed_rsp_buf.data();
+                tx_len = signed_rsp_buf.size();
+            }
+            rsp.payload_bytes = static_cast<uint32_t>(tx_len);
+            if (!send_exact_to(s, &rsp, sizeof(rsp))) break;
+            if (tx_len > 0u && !send_exact_to(s, tx_ptr, tx_len)) break;
         }
-        nexus_srv_close_sock(s);
+        nexus_close_sock(s);
     }
 
     void accept_loop() {
         while (running.load(std::memory_order_acquire)) {
-            sockaddr_in peer{};
+            sockaddr_storage peer{};
 #ifdef _WIN32
             int peer_len = sizeof(peer);
 #else
             socklen_t peer_len = sizeof(peer);
 #endif
-            NexusSrvSock cs = ::accept(listen_sock, reinterpret_cast<sockaddr*>(&peer), &peer_len);
-            if (cs == kSrvInvalidSock) {
+            NexusSock cs = ::accept(listen_sock, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+            if (cs == kInvalidSock) {
                 if (!running.load(std::memory_order_acquire)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
@@ -749,6 +2682,10 @@ struct Nxc2WorkerServer::Impl {
         auto* rsp_data = req_data + kNxc2ShmMaxPayloadBytes;
         ctrl->worker_alive.store(1u, std::memory_order_release);
 
+        ConnSession shm_sess{};
+        shm_sess.same_host = true;
+        shm_sess.authenticated = !require_auth;
+
         std::vector<uint8_t> rsp_buf;
         uint32_t last_seq = ctrl->req_seq.load(std::memory_order_acquire);
         while (running.load(std::memory_order_acquire)) {
@@ -757,7 +2694,7 @@ struct Nxc2WorkerServer::Impl {
                 for (int sp = 0; sp < 4000; ++sp) {
                     cur = ctrl->req_seq.load(std::memory_order_acquire);
                     if (cur != last_seq || !running.load(std::memory_order_acquire)) break;
-                    nexus_srv_pause();
+                    nexus_sock_pause();
                 }
             }
             if (!running.load(std::memory_order_acquire)) break;
@@ -780,7 +2717,9 @@ struct Nxc2WorkerServer::Impl {
                 rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
                 rsp_buf.clear();
             } else {
-                handle_packet(req, (req.payload_bytes > 0u) ? req_data : nullptr, rsp, rsp_buf);
+                handle_packet(req, (req.payload_bytes > 0u) ? req_data : nullptr,
+                              req.payload_bytes, rsp, rsp_buf, shm_sess);
+                rsp.payload_bytes = static_cast<uint32_t>(rsp_buf.size());
                 if (rsp_buf.size() > kNxc2ShmMaxPayloadBytes) {
                     rsp.status = static_cast<uint16_t>(Nxc2Status::InternalErr);
                     rsp.payload_bytes = 0u;
@@ -809,6 +2748,16 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
         if (err_out) *err_out = "Nxc2WorkerServer: invalid model geometry";
         return false;
     }
+
+    impl_->require_auth = cfg_require_auth(cfg);
+    impl_->node_id = cfg_node_id(cfg);
+    impl_->cluster_secret = cfg_cluster_secret(cfg);
+    if (!impl_->cluster_secret.empty()) {
+        impl_->cap_signing_key = sha256_bytes(impl_->cluster_secret.data(), impl_->cluster_secret.size());
+    } else {
+        random_bytes(impl_->cap_signing_key.data(), impl_->cap_signing_key.size());
+    }
+    impl_->nxar_max_bytes = std::max<size_t>(cfg.ram_budget_bytes, 64ull * 1024ull * 1024ull);
 
     if (kernels::cpu_supports_avx512_nexus()) {
         impl_->simd_level = 2u;
@@ -840,7 +2789,6 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
     impl_->pool.start(cfg.compute_threads);
     impl_->running.store(true, std::memory_order_release);
 
-    // Optional TCP listener
     if (cfg.tcp_port > 0u || cfg.tcp_ephemeral) {
 #ifdef _WIN32
         WSADATA wsa{};
@@ -852,7 +2800,7 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
         impl_->wsa_started = true;
 #endif
         impl_->listen_sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (impl_->listen_sock == kSrvInvalidSock) {
+        if (impl_->listen_sock == kInvalidSock) {
             if (err_out) *err_out = "socket() failed";
             stop();
             return false;
@@ -887,7 +2835,6 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
         impl_->accept_thread = std::thread([this]() { impl_->accept_loop(); });
     }
 
-    // Optional Shared-Memory zero-copy mailbox
     if (!cfg.shm_name.empty()) {
         const size_t total_shm = sizeof(Nxc2ShmControl) + 2ull * kNxc2ShmMaxPayloadBytes;
 #ifdef _WIN32
@@ -960,9 +2907,10 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
 
 void Nxc2WorkerServer::stop() noexcept {
     impl_->running.store(false, std::memory_order_release);
-    if (impl_->listen_sock != kSrvInvalidSock) {
-        nexus_srv_close_sock(impl_->listen_sock);
-        impl_->listen_sock = kSrvInvalidSock;
+    impl_->forward_pool.shutdown();
+    if (impl_->listen_sock != kInvalidSock) {
+        nexus_close_sock(impl_->listen_sock);
+        impl_->listen_sock = kInvalidSock;
     }
     if (impl_->accept_thread.joinable()) {
         impl_->accept_thread.join();
@@ -971,10 +2919,10 @@ void Nxc2WorkerServer::stop() noexcept {
         std::vector<std::thread> to_join;
         {
             std::lock_guard<std::mutex> lk(impl_->client_mu);
-            for (NexusSrvSock cs : impl_->client_socks) {
-                if (cs != kSrvInvalidSock) {
-                    nexus_srv_shutdown_sock(cs);
-                    nexus_srv_close_sock(cs);
+            for (NexusSock cs : impl_->client_socks) {
+                if (cs != kInvalidSock) {
+                    nexus_shutdown_sock(cs);
+                    nexus_close_sock(cs);
                 }
             }
             impl_->client_socks.clear();

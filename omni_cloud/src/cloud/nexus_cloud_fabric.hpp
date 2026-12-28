@@ -32,22 +32,50 @@ inline constexpr uint32_t kNxc2MagicReq = 0x3243584Eu;  // "NXC2"
 inline constexpr uint32_t kNxc2MagicRsp = 0x3252584Eu;  // "NXR2"
 inline constexpr uint16_t kNxc2Version = 2u;
 
+inline constexpr uint32_t kNxc2MaxTcpPayloadBytes = 256u * 1024u * 1024u;  // 256 MiB
+inline constexpr uint8_t  kNxc2MaxPipelineHops    = 16u;
+inline constexpr uint8_t  kNxc2FlagBf16X          = 1u << 0;
+inline constexpr uint8_t  kNxc2FlagFp32Y          = 1u << 1;
+inline constexpr uint8_t  kNxc2FlagCrc32Valid     = 1u << 2;
+inline constexpr uint8_t  kNxc2FlagErr            = 1u << 7;
+inline constexpr uint16_t kNxc2FlagSigned         = 0x8000u;
+inline constexpr uint8_t  kNxc2SigSchemeHmacSha256 = 0x01u;
+inline constexpr size_t   kNxc2HmacTagBytes       = 32u;
+
 enum class Nxc2Op : uint8_t {
-    Ping         = 1,  // Handshake: returns worker capabilities + full residency bitset
-    MoeBatch     = 2,  // Activation-shipping BF16-X12 SwiGLU batch compute (MoE LLMs)
-    ExpertPut    = 3,  // Replicate a BF16-X12 expert blob into worker's virtual cloud RAM
-    StatusBitset = 4,  // Refresh full residency bitset + live stats
-    Shutdown     = 5,  // Graceful worker shutdown (tests)
-    TensorPut    = 6,  // Universal model-agnostic: store arbitrary BF16-X12 [N, K] tensor (`aux_u64 = tensor_id`)
-    DenseLinear  = 7,  // Universal model-agnostic: exact Y[M,N] = X[M,K] @ W[N,K]^T (LLMs, Video DiT, UNet, Audio)
+    Ping            = 1,     // Handshake: returns worker capabilities + full residency bitset
+    MoeBatch        = 2,     // Activation-shipping BF16-X12 SwiGLU batch compute (MoE LLMs)
+    ExpertPut       = 3,     // Replicate a BF16-X12 expert blob into worker's virtual cloud RAM
+    StatusBitset    = 4,     // Refresh full residency bitset + live stats
+    Shutdown        = 5,     // Graceful worker shutdown (tests)
+    TensorPut       = 6,     // Universal model-agnostic: store arbitrary BF16-X12 [N, K] tensor (`aux_u64 = tensor_id`)
+    DenseLinear     = 7,     // Universal model-agnostic: exact Y[M,N] = X[M,K] @ W[N,K]^T (LLMs, Video DiT, UNet, Audio)
+    PrefetchHint    = 0x08,  // Async disk -> RAM promotion hint
+    ShardStatus     = 0x09,  // Live residency & eviction deltas
+    TensorPull      = 0x0A,  // Pull tensor shard by key/id
+    AuthHandshake   = 0x10,  // Mutual PSK HMAC-SHA256 + HKDF-SHA256 + ReplayGuard + CapabilityToken
+    CapRenew        = 0x11,  // Replay-checked CapabilityToken renewal
+    CrdtGossip      = 0x12,  // LWW CRDT map merge with canonical SHA-256 digest short-circuit
+    PeerTelemetry   = 0x13,  // Live peer memory/ops/CRDT telemetry JSON
+    NxarPut         = 0x14,  // Store lossless NXAR blob + descriptor (<HHI framing)
+    NxarGet         = 0x15,  // Fetch lossless NXAR blob + descriptor (<II response)
+    TierMigrate     = 0x16,  // Promote/demote/evict by exact key or prefix
+    NexterJob       = 0x17,  // Native C++20 lsd_radix_sort / freivalds_verify / crt_ntt_convolve
+    PipelineForward = 0x18,  // Multi-hop pooled activation-shipping pipeline stage forward
 };
 
 enum class Nxc2Status : uint16_t {
-    Ok           = 0,
-    MissingShard = 1,
-    BadPayload   = 2,
-    Busy         = 3,
-    InternalErr  = 4,
+    Ok              = 0,
+    MissingShard    = 1,
+    BadPayload      = 2,
+    Busy            = 3,
+    InternalErr     = 4,
+    BadCrc          = 5,
+    AuthFailed      = 6,
+    ReplayDetected  = 7,
+    CapDenied       = 8,
+    PayloadTooLarge = 9,
+    RouteFailed     = 10,
 };
 
 #pragma pack(push, 1)
@@ -87,11 +115,34 @@ struct Nxc2WorkerCaps {
     uint32_t simd_level = 0;  // 0=scalar, 1=avx2, 2=avx512
     uint32_t flags = 0;
 };
+
+struct Nxc2PipelineMeta {
+    uint16_t cur_stage = 0;
+    uint16_t n_stages = 0;
+    uint8_t  ttl_hops = 0;    // <= kNxc2MaxPipelineHops (16)
+    uint8_t  act_dtype = 0;   // 0=BF16, 0xFF=FP32
+    uint8_t  reply_mode = 0;  // 0=raw last y_stage on err, 1=JSON err envelope on err
+    uint8_t  rsv0 = 0;
+    uint32_t act_bytes = 0;
+    uint32_t rsv = 0;
+};
+
+struct Nxc2StageDesc {
+    char     host_port[64]{};
+    uint64_t tensor_id = 0;
+    uint32_t layer_id = 0;
+    uint32_t rows = 0;
+    uint32_t cols = 0;
+    uint8_t  op = 0;          // Nxc2Op::DenseLinear (7) or Nxc2Op::MoeBatch (2)
+    uint8_t  rsv[3]{};
+};
 #pragma pack(pop)
 
 static_assert(sizeof(Nxc2Header) == 64u, "Nxc2Header must be exactly 64 bytes (1 cache line)");
 static_assert(sizeof(Nxc2Route) == 8u, "Nxc2Route must be exactly 8 bytes");
 static_assert(sizeof(Nxc2WorkerCaps) == 32u, "Nxc2WorkerCaps must be exactly 32 bytes");
+static_assert(sizeof(Nxc2PipelineMeta) == 16u, "Nxc2PipelineMeta must be exactly 16 bytes");
+static_assert(sizeof(Nxc2StageDesc) == 88u, "Nxc2StageDesc must be exactly 88 bytes");
 
 // Shared-Memory mailbox layout for `shm://<name>` zero-copy local virtual cloud IPC.
 inline constexpr uint32_t kNxc2ShmMaxPayloadBytes = 64u * 1024u * 1024u;  // 64 MiB (fits MoE experts + large Video-DiT/LLM BF16-X12 tensors)

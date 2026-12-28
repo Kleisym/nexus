@@ -118,6 +118,64 @@ assert _PAGE_DESC_DTYPE.fields["codec_id"][1] == 25
 assert _PAGE_DESC_DTYPE.fields["flags"][1] == 26
 
 
+# Exact C-ABI layout matching nexus_c_api.h NexusDiskPageDesc64 (32 bytes, zero padding)
+class _NexusDiskPageDesc64C(ctypes.Structure):
+    _fields_ = [
+        ("file_offset", ctypes.c_uint64),
+        ("start_tok", ctypes.c_uint64),
+        ("physical_bytes", ctypes.c_uint32),
+        ("num_tokens", ctypes.c_uint32),
+        ("payload_crc32", ctypes.c_uint32),
+        ("mode_id", ctypes.c_uint8),
+        ("codec_id", ctypes.c_uint8),
+        ("flags", ctypes.c_uint16),
+    ]
+
+
+assert ctypes.sizeof(_NexusDiskPageDesc64C) == 32
+
+_PAGE_DESC64_DTYPE = np.dtype(
+    [
+        ("file_offset", "<u8"),
+        ("start_tok", "<u8"),
+        ("physical_bytes", "<u4"),
+        ("num_tokens", "<u4"),
+        ("payload_crc32", "<u4"),
+        ("mode_id", "u1"),
+        ("codec_id", "u1"),
+        ("flags", "<u2"),
+    ]
+)
+assert _PAGE_DESC64_DTYPE.itemsize == 32
+assert _PAGE_DESC64_DTYPE.fields["file_offset"][1] == 0
+assert _PAGE_DESC64_DTYPE.fields["start_tok"][1] == 8
+assert _PAGE_DESC64_DTYPE.fields["physical_bytes"][1] == 16
+assert _PAGE_DESC64_DTYPE.fields["num_tokens"][1] == 20
+assert _PAGE_DESC64_DTYPE.fields["payload_crc32"][1] == 24
+assert _PAGE_DESC64_DTYPE.fields["mode_id"][1] == 28
+assert _PAGE_DESC64_DTYPE.fields["codec_id"][1] == 29
+assert _PAGE_DESC64_DTYPE.fields["flags"][1] == 30
+
+
+_DISK_ATTEND_ARGTYPES = [
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_float,
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_uint64),
+    ctypes.POINTER(ctypes.c_uint64),
+    ctypes.POINTER(ctypes.c_uint64),
+]
+
+
 def namespace_id_for_model(model_id: str) -> str:
     """Derive a collision-free 16-hex-char safe filesystem/dedup namespace ID."""
     return hashlib.sha256(str(model_id).encode("utf-8")).hexdigest()[:16]
@@ -894,8 +952,9 @@ class DiskContextStore:
         self._pending_stats_pids: set[int] = set()
         self._ready_stats: list[tuple[int, int, dict[str, Any]]] = []
 
-        # Cached contiguous NexusDiskPageDesc NumPy array synced lazily on vault.slab_epoch
+        # Cached contiguous NexusDiskPageDesc / NexusDiskPageDesc64 NumPy array synced lazily on vault.slab_epoch
         self._desc_cache_arr: np.ndarray = np.empty(0, dtype=_PAGE_DESC_DTYPE)
+        self._desc_cache_is_64: bool = False
         self._desc_cache_epoch: int = -1
         self._desc_cache_count: int = 0
         self._desc_cache_valid: bool = False
@@ -953,8 +1012,25 @@ class DiskContextStore:
         self._desc_cache_valid = False
         self._desc_cache_count = 0
 
-    def _sync_desc_cache(self) -> Optional[np.ndarray]:
-        """Lazily sync contiguous 32B ``NexusDiskPageDesc`` array on ``vault.slab_epoch``."""
+    def _sync_desc_cache(self, *, use_64: Optional[bool] = None) -> Optional[np.ndarray]:
+        """Lazily sync contiguous 32B ``NexusDiskPageDesc64`` (or legacy 32-bit) array on ``vault.slab_epoch``."""
+        if use_64 is None:
+            lib = _get_core_lib()
+            use_64 = (
+                lib is not None
+                and _get_ctypes_fn(
+                    lib, "nexus_disk_kv_attend64_f32", ctypes.c_int32, _DISK_ATTEND_ARGTYPES
+                )
+                is not None
+            )
+        target_64 = bool(use_64)
+        target_dtype = _PAGE_DESC64_DTYPE if target_64 else _PAGE_DESC_DTYPE
+        if self._desc_cache_is_64 != target_64:
+            self._desc_cache_is_64 = target_64
+            self._desc_cache_arr = np.empty(0, dtype=target_dtype)
+            self._desc_cache_valid = False
+            self._desc_cache_count = 0
+
         n_sealed = self._meta.count
         if n_sealed == 0:
             self._desc_cache_count = 0
@@ -973,7 +1049,7 @@ class DiskContextStore:
         # Grow backing array exponentially to avoid reallocations on sequential append
         if self._desc_cache_arr.shape[0] < n_sealed:
             new_cap = max(64, self._desc_cache_arr.shape[0] * 2, n_sealed)
-            new_arr = np.zeros(new_cap, dtype=_PAGE_DESC_DTYPE)
+            new_arr = np.zeros(new_cap, dtype=target_dtype)
             if (
                 self._desc_cache_valid
                 and self._desc_cache_epoch == epoch
@@ -999,21 +1075,34 @@ class DiskContextStore:
             if rec.offset < 0:
                 return None
         arr = self._desc_cache_arr
+        int64_max = (1 << 63) - 1
         for offset_i, rec in enumerate(recs):
             idx = start_i + offset_i
             st_tok = int(self._meta.page_start_tok[idx])
-            if st_tok >= (1 << 32):
-                # Guard 32-bit NexusDiskPageDesc.start_tok against silent truncation at >4B tokens
-                return None
-            arr[idx]["file_offset"] = rec.offset
-            arr[idx]["physical_bytes"] = rec.physical_bytes
-            arr[idx]["num_tokens"] = rec.num_tokens
-            arr[idx]["start_tok"] = st_tok
-            arr[idx]["payload_crc32"] = rec.payload_crc32
-            arr[idx]["mode_id"] = rec.mode_id
-            arr[idx]["codec_id"] = rec.codec_id
-            arr[idx]["flags"] = 1  # bit0: verify 40B KV29 header CRC32
-            arr[idx]["_pad"] = 0
+            if target_64:
+                if st_tok < 0 or st_tok > int64_max - int(rec.num_tokens):
+                    return None
+                arr[idx]["file_offset"] = rec.offset
+                arr[idx]["start_tok"] = st_tok
+                arr[idx]["physical_bytes"] = rec.physical_bytes
+                arr[idx]["num_tokens"] = rec.num_tokens
+                arr[idx]["payload_crc32"] = rec.payload_crc32
+                arr[idx]["mode_id"] = rec.mode_id
+                arr[idx]["codec_id"] = rec.codec_id
+                arr[idx]["flags"] = 1  # bit0: verify 40B KV29 header CRC32
+            else:
+                if st_tok < 0 or st_tok >= (1 << 32):
+                    # Guard 32-bit NexusDiskPageDesc.start_tok against silent truncation at >4B tokens
+                    return None
+                arr[idx]["file_offset"] = rec.offset
+                arr[idx]["physical_bytes"] = rec.physical_bytes
+                arr[idx]["num_tokens"] = rec.num_tokens
+                arr[idx]["start_tok"] = st_tok
+                arr[idx]["payload_crc32"] = rec.payload_crc32
+                arr[idx]["mode_id"] = rec.mode_id
+                arr[idx]["codec_id"] = rec.codec_id
+                arr[idx]["flags"] = 1  # bit0: verify 40B KV29 header CRC32
+                arr[idx]["_pad"] = 0
             if rec.mode_id != 1 or rec.codec_id not in _NATIVE_DISK_CODECS:
                 all_nat = False
 
@@ -1962,7 +2051,13 @@ class DiskContextStore:
                 if pid in self._l1 or pid in self._l2:
                     return None
 
-        desc_all = self._sync_desc_cache()
+        c_fn64 = (
+            _get_ctypes_fn(lib, "nexus_disk_kv_attend64_f32", ctypes.c_int32, _DISK_ATTEND_ARGTYPES)
+            if lib is not None
+            else None
+        )
+        use_64 = c_fn64 is not None
+        desc_all = self._sync_desc_cache(use_64=use_64)
         if desc_all is None:
             return None
         if is_full_sealed:
@@ -1996,8 +2091,9 @@ class DiskContextStore:
             if not slab_h:
                 return None
 
-            # Option A: high-level wrapper on nexus.native_ffi (accepts contiguous ndarray directly)
-            fn_wrap = getattr(ffi, "disk_kv_attend_f32", None) if ffi is not None else None
+            # Option A: high-level wrapper on nexus.native_ffi (prefer 64-bit start_tok ABI)
+            fn_name = "disk_kv_attend64_f32" if use_64 else "disk_kv_attend_f32"
+            fn_wrap = getattr(ffi, fn_name, None) if ffi is not None else None
             if callable(fn_wrap):
                 try:
                     res = fn_wrap(
@@ -2026,7 +2122,7 @@ class DiskContextStore:
                             bad_1based = int(fail_page)
                             bad_pid = _fmt_bad_pid(bad_1based)
                             raise KVCacheCorruptionError(
-                                f"Native disk_kv_attend_f32 CRC32/header failure on page_id={bad_pid} "
+                                f"Native {fn_name} CRC32/header failure on page_id={bad_pid} "
                                 f"(desc_idx={bad_1based})"
                             )
                         if rc_a == -4:
@@ -2039,33 +2135,15 @@ class DiskContextStore:
                         raise KVCacheCorruptionError(msg) from exc
                     # Fall through to direct C-ABI / Python fallback
 
-            # Option B: direct C-ABI call against nexus_disk_kv_attend_f32 (zero-copy pointer)
+            # Option B: direct C-ABI call (prefer nexus_disk_kv_attend64_f32; 32-bit fallback on older DLLs)
             if lib is None:
                 return None
-            c_fn = _get_ctypes_fn(
-                lib,
-                "nexus_disk_kv_attend_f32",
-                ctypes.c_int32,
-                [
-                    ctypes.c_void_p,
-                    ctypes.c_void_p,
-                    ctypes.c_uint32,
-                    ctypes.c_void_p,
-                    ctypes.c_void_p,
-                    ctypes.c_uint32,
-                    ctypes.c_uint32,
-                    ctypes.c_uint32,
-                    ctypes.c_uint32,
-                    ctypes.c_float,
-                    ctypes.c_int32,
-                    ctypes.c_void_p,
-                    ctypes.POINTER(ctypes.c_uint64),
-                    ctypes.POINTER(ctypes.c_uint64),
-                    ctypes.POINTER(ctypes.c_uint64),
-                ],
+            c_fn = c_fn64 if use_64 else _get_ctypes_fn(
+                lib, "nexus_disk_kv_attend_f32", ctypes.c_int32, _DISK_ATTEND_ARGTYPES
             )
             if c_fn is None:
                 return None
+            c_sym_name = "disk_kv_attend64_f32" if use_64 else "disk_kv_attend_f32"
 
             out_arr = np.empty((H_q, Q, D), dtype=np.float32)
             bytes_read = ctypes.c_uint64(0)
@@ -2104,7 +2182,7 @@ class DiskContextStore:
                 bad_1based = int(crc_fail_page.value)
                 bad_pid = _fmt_bad_pid(bad_1based)
                 raise KVCacheCorruptionError(
-                    f"Native disk_kv_attend_f32 CRC32/header failure on page_id={bad_pid} "
+                    f"Native {c_sym_name} CRC32/header failure on page_id={bad_pid} "
                     f"(desc_idx={bad_1based})"
                 )
             if rc == -4:

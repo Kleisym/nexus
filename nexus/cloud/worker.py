@@ -384,12 +384,14 @@ class NexusWorkerServer:
         max_payload_bytes: int = MAX_FRAME_PAYLOAD_BYTES,
         crdt: Any | None = None,
         _psk_bytes: bytes | None = None,
+        fresh_dir: bool | None = None,
     ) -> None:
         global _LAST_NUM_THREADS
         self.host = host
         self.bound_port: int = int(port)
         self.port: int = int(port)
         self.node_id = node_id
+        is_fresh = bool(fresh_dir) if fresh_dir is not None else (vault_dir is None)
         self.vault_dir = vault_dir or tempfile.mkdtemp(prefix=f"nxworker_{node_id}_")
         if threads > 0 and int(threads) != _LAST_NUM_THREADS:
             set_num_threads(int(threads))
@@ -427,6 +429,7 @@ class NexusWorkerServer:
             ram_budget_mb=ram_budget_mb,
             default_mode=default_mode,
             on_evict=lambda k: self.evicted_recent.append(k),
+            fresh_dir=is_fresh,
         )
         self.id_to_key: dict[int, str] = {}
         self.moe_triplets: dict[tuple[int, int], tuple[str, str, str]] = {}
@@ -571,6 +574,10 @@ class NexusWorkerServer:
         include_vault: bool = True,
         crdt_digest: str | None = None,
     ) -> dict[str, Any]:
+        if not self.vault._hot and not self.vault._nxar_blobs:
+            shards_count = len(self.vault._index)
+        else:
+            shards_count = len(self.vault.all_keys())
         payload: dict[str, Any] = {
             "node_id": self.node_id,
             "protocol": "NXC2",
@@ -579,7 +586,7 @@ class NexusWorkerServer:
             "native_lib": native_available,
             "isa": _cached_isa_name(),
             "ram_budget_mb": round(self.vault.ram_budget_bytes / (1024 * 1024), 2),
-            "shards_count": len(self.vault.all_keys()),
+            "shards_count": shards_count,
             "require_auth": self.require_auth,
             "crdt_digest": _crdt_digest_safe(self.crdt) if crdt_digest is None else crdt_digest,
         }
@@ -769,13 +776,9 @@ class NexusWorkerServer:
         shm_tx_name = ""
         doorbell_id = ""
         if same_host:
-            shm_tx_name = self._ensure_shm_tx().name
-            peer_shm_name = req.get("shm_tx_name")
-            if peer_shm_name:
-                try:
-                    open_cached_shm(self._shm_rx_cache, str(peer_shm_name))
-                except Exception:
-                    pass
+            # Lazy SHM slab allocation: only advertise if already allocated; otherwise allocate on first >=32 KiB transfer.
+            if self._shm_tx is not None and not self._shm_tx._closed:
+                shm_tx_name = self._shm_tx.name
             if req_boot == HOST_BOOT_ID and self._loop is not None:
                 doorbell_id = f"{self.node_id}:{secrets.token_hex(8)}"
 
@@ -794,6 +797,7 @@ class NexusWorkerServer:
             "session_key": session_key,
             "mac_scheme": neg_scheme,
             "same_host": same_host,
+            "peer_boot_id": req_boot,
             "cap_token": cap_tok,
             "req_replay": SeqReplayWindow(),
             "doorbell_id": doorbell_id,
@@ -1040,7 +1044,9 @@ class NexusWorkerServer:
             if not hdr.is_shm_ref:
                 return None
             s_name, s_off, s_len = unpack_shm_ref(body_ref)
-            resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_view(s_off, s_len)
+            resolved_shm = open_cached_shm(
+                self._shm_rx_cache, s_name, peer_boot_id=sess.get("peer_boot_id")
+            ).read_view(s_off, s_len)
             return resolved_shm
 
         self.inflight_ops += 1
@@ -1089,7 +1095,9 @@ class NexusWorkerServer:
                 else:
                     if resolved_shm is None:
                         s_name, s_off, s_len = unpack_shm_ref(payload)
-                        resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_view(s_off, s_len)
+                        resolved_shm = open_cached_shm(
+                            self._shm_rx_cache, s_name, peer_boot_id=sess.get("peer_boot_id")
+                        ).read_view(s_off, s_len)
                     # Copy once before cross-thread dispatch; OP_NXAR_PUT runs inline and copies once into immutable bytes.
                     payload = resolved_shm if hdr.op == OP_NXAR_PUT else bytes(resolved_shm)
 
@@ -1403,11 +1411,11 @@ class NexusWorkerServer:
             except (Exception, asyncio.CancelledError):
                 pass
 
-    async def start(self) -> None:
+    async def start(self, *, eager_disk_threads: bool = False) -> None:
         self._loop = asyncio.get_running_loop()
         self._stop_event = asyncio.Event()
-        # Pre-start write-behind daemon thread off the timed first-PUT path.
-        self.vault.warm_write_behind()
+        if eager_disk_threads:
+            self.vault.warm_write_behind()
         if self.host in LOCAL_HOST_NAMES:
             raw_sock = create_tuned_loopback_socket(self.host, self.bound_port, is_server=True)
             self._server = await asyncio.start_server(
@@ -1434,13 +1442,10 @@ class NexusWorkerServer:
         self._doorbell_ids.clear()
         if self._stop_event is not None:
             self._stop_event.set()
-        if self._server is not None:
-            self._server.close()
-            try:
-                await self._server.wait_closed()
-            except Exception:
-                pass
-            self._server = None
+        server = self._server
+        self._server = None
+        if server is not None:
+            server.close()
 
         writers = list(self._client_writers)
         self._client_writers.clear()
@@ -1460,6 +1465,12 @@ class NexusWorkerServer:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+        if server is not None:
+            try:
+                await server.wait_closed()
+            except Exception:
+                pass
 
         if self._shm_tx is not None:
             self._shm_tx.close()

@@ -49,6 +49,7 @@ if (-not (Test-Path $Clangxx)) {
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
+# Baseline ARM64 flags intentionally exclude +i8mm for ARMv8.2 compatibility.
 $CommonFlags = @(
     "-std=c++20",
     "-O3",
@@ -58,15 +59,51 @@ $CommonFlags = @(
     "-I$NativeDir"
 )
 
+$ExtraDefs = @()
+$ExtraObjs = @()
+$I8mmObj = Join-Path $OutDir "nexus_quant_i8mm.o"
+
 Write-Host "=== Using NDK: $NdkPath (API $ApiLevel) ==="
+Write-Host "=== Probing isolated ARM64 I8MM kernel TU ==="
+$SavedEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$I8mmFlags = @(
+    "-std=c++20",
+    "-O3",
+    "-DNDEBUG",
+    "-D_FILE_OFFSET_BITS=64",
+    "-march=armv8.2-a+dotprod+fp16+i8mm",
+    "-DNEXUS_ENABLE_I8MM_KERNELS=1",
+    "-I$NativeDir",
+    "-fPIC",
+    "-c",
+    (Join-Path $NativeDir "nexus_quant_i8mm.cpp"),
+    "-o",
+    $I8mmObj
+)
+& $Clangxx @I8mmFlags 2>$null
+$I8mmRc = $LASTEXITCODE
+$ErrorActionPreference = $SavedEap
+
+if ($I8mmRc -eq 0 -and (Test-Path $I8mmObj)) {
+    $ExtraDefs += "-DNEXUS_ENABLE_I8MM_KERNELS=1"
+    $ExtraObjs += $I8mmObj
+    Write-Host "  ARM64 I8MM: enabled"
+} else {
+    if (Test-Path $I8mmObj) { Remove-Item -Force $I8mmObj }
+    Write-Host "  ARM64 I8MM: skipped (NDK clang unsupported)"
+}
+
 Write-Host "=== Building libnexus_core.so (ARM64 NEON+DotProd+FP16) ==="
-& $Clangxx @CommonFlags -fPIC -shared -DNEXUS_BUILD_DLL `
+& $Clangxx @CommonFlags @ExtraDefs -fPIC -shared -DNEXUS_BUILD_DLL `
     (Join-Path $NativeDir "nexus_xplane.cpp") `
     (Join-Path $NativeDir "nexus_quant_kernels.cpp") `
     (Join-Path $NativeDir "nexus_kv_kernels.cpp") `
     (Join-Path $NativeDir "nexus_nexter.cpp") `
     (Join-Path $NativeDir "nexus_guard.cpp") `
     (Join-Path $NativeDir "nexus_ggml_bridge.cpp") `
+    (Join-Path $NativeDir "nexus_sam.cpp") `
+    @ExtraObjs `
     -pthread -llog `
     -o (Join-Path $OutDir "libnexus_core.so")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

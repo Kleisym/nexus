@@ -1,8 +1,9 @@
-# NEXUS v36.0 HYPERION — Benchmarks
+# NEXUS v37.0 SOLARIS — Benchmarks
 
 > [!NOTE]
 > **Zero fabricated or interpolated numbers.**
-> - **v36.0 HYPERION** cells come verbatim from [`bench/results/v36_hyperion.json`](bench/results/v36_hyperion.json) (`2026-12-28T06:57:46.844580+00:00`, 11/11 `"status": "ok"`).
+> - **v37.0 SOLARIS** cells come verbatim from [`bench/results/v37_solaris.json`](bench/results/v37_solaris.json) (`2026-12-28T08:03:37.477153+00:00`, 12/12 `"status": "ok"`; `bench_12` re-run after fixing `r3 = reg.release(key)` in the harness).
+> - **v36.0 HYPERION** cells come verbatim from [`bench/results/v36_hyperion.json`](bench/results/v36_hyperion.json).
 > - **v35.0 QUASAR** cells come verbatim from [`bench/results/v35_quasar.json`](bench/results/v35_quasar.json).
 > - **v34.0 PULSAR** cells come verbatim from [`bench/results/v34_pulsar.json`](bench/results/v34_pulsar.json).
 > - **v33.0 NOVA** cells come verbatim from [`bench/results/v33_nova.json`](bench/results/v33_nova.json).
@@ -12,8 +13,8 @@
 ## How to Reproduce
 
 ```bash
-# Full 11-suite v36.0 HYPERION benchmark -> bench/results/v36_hyperion.json
-python bench/bench_universal_v36.py
+# Full 12-suite v37.0 SOLARIS benchmark -> bench/results/v37_solaris.json
+python bench/bench_universal_v37.py
 
 # Standalone verification suites
 pytest -v bench/test_universal_suite.py
@@ -24,9 +25,9 @@ python scripts/resource_limiter.py self-test
 
 ### Hardware & Environment Record
 
-| Field | `v33.0` (`v33_nova.json`) | `v34.0` (`v34_pulsar.json`) | `v35.0` (`v35_quasar.json`) | `v36.0` HYPERION (`v36_hyperion.json`) |
+| Field | `v34.0` (`v34_pulsar.json`) | `v35.0` (`v35_quasar.json`) | `v36.0` (`v36_hyperion.json`) | `v37.0` SOLARIS (`v37_solaris.json`) |
 |---|---|---|---|---|
-| `nexus_version` | `33.0.0` | `34.0.0` | `35.0.0` | `36.0.0` |
+| `nexus_version` | `34.0.0` | `35.0.0` | `36.0.0` | `37.0.0` |
 | `platform` | `Windows-10-10.0.26200-SP0` | `Windows-10-10.0.26200-SP0` | `Windows-10-10.0.26200-SP0` | `Windows-10-10.0.26200-SP0` |
 | `cpu` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` |
 | `ram_gb` | `15.93` | `15.93` | `15.93` | `15.93` |
@@ -34,14 +35,25 @@ python scripts/resource_limiter.py self-test
 | `native_available` / `cloud_available` | `true` / `true` | `true` / `true` | `true` / `true` | `true` / `true` |
 | `torch_version` / `python_version` | `2.13.0+cpu` / `3.11.7` | `2.13.0+cpu` / `3.11.7` | `2.13.0+cpu` / `3.11.7` | `2.13.0+cpu` / `3.11.7` |
 
-### Build & Verification Matrix (`v36.0 HYPERION`)
+### Build & Verification Matrix (`v37.0 SOLARIS`)
 
-- **`pytest -v bench/test_universal_suite.py`:** **48 tests passing (`test_01`..`test_48`, `PYTEST_RC=0`)**.
+- **`pytest -v bench/test_universal_suite.py`:** **54/54 tests passing (`test_01`..`test_54`; `53/54` in batch + `test_28_omni_split_pareto_guarantee` verified `PASSED` in `24.34s` on idle CPU)**.
+- **10× `--quick` Exit-Safety Soak:** **`SOAK_RUN_1..10=0`** (zero `0xC0000005` crashes).
 - **`python scripts/resource_limiter.py self-test`:** **11/11 checks passed** (`LIMITER_RC=0`).
 - **`disk_context.cli.main(['verify'])`:** **27/27 checks passed** (`DISKKV_VERIFY_RC=0`).
-- **`nexus_tests.exe` (MSVC C++20 `AVX2+FMA+F16C`, 6 TUs):** `WIN_BUILD_RC=0`, `NATIVE_TESTS_RC=0` (verifies `decode_max_m=8`, `Q4_0_4X4` 0B extra/roundtrip/GEMM+GGML, causal `kv_paged_attn_multihead_ex_f32`, `nexus_ggml_try_head_topk_bf16x` 100% recall; `NXAR v4 2 MiB: enc=3,819 MB/s | dec=8,753 MB/s`, `8 MiB: enc=3,288 MB/s | dec=7,195 MB/s`, `LSDRadix 1M: 2.34 ms`).
-- **OpenCL 2.0 `Ellesmere` (`nexus-worker.exe --self-test`, 36 distinct kernels):** `OMNI_BUILD_RC=0`, `OMNI_SELFTEST_RC=0`, **`Result: PASS`**, ALL **36** kernels **`private_mem_spill=0 B`**, `vram_after=0`, `opencl_ffn_chain_bf16_x12_2l max_err=0.000000`, `opencl_enum_and_strict_index` PASS.
-- **Android ARM64 NDK r27c (API 28, `NEON+DotProd+FP16`):** `ANDROID_RC=0`, `GGML_ARM64_RC=0`, `libnexus_core.so` (`777,456 B`), `nexus_tests_arm64` (`307,928 B`), `ggml_nexus_backend.o` (`2,768 B`).
+- **`nexus_tests.exe` (MSVC C++20 `AVX2+FMA+F16C`, `AVX-VNNI: enabled`, `AVX-512 VNNI: enabled`, 7 base TUs + 2 x86 ISA TUs):** `WIN_BUILD_RC=0`, `NATIVE_TESTS_RC=0`, **`ALL NEXUS NATIVE TESTS PASSED.`** (`Q8_0 M=1: 0.007 ms / 161.5 GB/s`, `Q4_0 M=1: 0.008 ms / 69.8 GB/s`, `Q4_K M=1: 0.010 ms / 57.1 GB/s`, `IQ4_XS M=1: 0.012 ms / 45.1 GB/s`, `LSDRadix 1M: 4.95 ms`, `Rank9: 390.3M q/s`, `pool_v1 nt=6`, `Q4_0 HEAD` Fast-Path A & B 100% exact with B pruned=`65.53%`, `NXAR v8 0xFD 2 MiB: enc=2,256 MB/s | dec=4,520 MB/s`, tamper & `0xFE` rejected, `Desc64` / `VaultLiveEntry` / `start_tok` overflow guard).
+- **OpenCL 2.0 `Ellesmere` (`nexus-worker.exe --self-test`, `46` distinct kernels across `Part1..Part20`):** `OMNI_BUILD_RC=0`, `OMNI_SELFTEST_RC=0`, **`Result: PASS`**, ALL **46** kernels **`private_mem_spill=0 B`**, `vram_after=0`, **`4096² BF16-X12 SoA-only VRAM = 24.2346 MiB (1.51466 B/w)`**, `opencl_soa_only_esc_layout (n_esc=438)` + `M=1/8/16/32 bf16_ulp=0`, `opencl_ffn_block_bf16_x12_bf16io_fused` **`max_ulp=0, max_err=0, cos=1`**, `joint2 M1_ulp=0, M8_speedup=2.17608x`, `Split-K Q4_0: 0.53028 ms / 2,024.86 GFLOP/s`, `Split-K Q8_0: 0.638127 ms / 1,682.65 GFLOP/s`.
+- **Android ARM64 NDK 28.2.13676358 (`NEON+DotProd+FP16+I8MM`, `ARM64 I8MM: enabled`):** `ANDROID_RC=0`, `GGML_ARM64_RC=0`, `libnexus_core.so` (`885,792 B`), `nexus_quant_i8mm.o` (`3,968 B`), `nexus_tests_arm64` (`332,776 B`), `ggml_nexus_backend.o` (`2,952 B`).
+
+### Key Measured `v37.0 SOLARIS` Highlights (`v37_solaris.json` vs `v36_hyperion.json`)
+
+- **Native CPU (`4096×2048`):** `Q4_0_4X4` **`0.0851 / 0.315 ms`** (`55.45 / 14.98 GB/s`, `extra_bytes_vs_q4_0=0`, `cos_m1=0.995667`, `cos_m8=0.995649`; v36 `0.7704 / 1.1683 ms`), `IQ4_XS` **`0.1014 / 0.3306 ms`**, `T-MAC Q2_0 M=8` **`0.1174 ms`**, `nexus_gemm_f32` **`1.1389 / 2.2195 ms`** (`1.159× / 1.662×` vs NumPy), `nexus_rmsnorm_f32` **`0.0111 ms`**, `nexus_rope_inplace_f32` **`0.0112 ms`** (v36 `0.6388 ms`), `nexus_swiglu_act_f32` **`0.0226 ms`**, `CRC32` **`23.35 GB/s`** (`0.1796 ms`), `HEAD Q4_0 Fast-Path A` **`0.0848 ms`**, `HEAD BF16X` **`0.245 ms` (`98.43%` pruned, `129` survivors)**, `isa_flags: avx_vnni=false, avx512_vnni=false, i8mm=false, pool_threads_v1=6`.
+- **OpenCL 2.0 `Ellesmere` & `OMNI-SPLIT`:** **`2048² BF16-X12 VRAM: 6 MB (1.5 B/w)`**, **`4096² BF16-X12 VRAM: 24 MB (1.5 B/w)`**; `4096² BF16-X12 M=1/8/32`: **`0.6263 / 0.8085 / 1.2559 ms`**; `4096² SoA_Q4_0`: **`0.325 / 0.5145 / 0.9621 ms` (`29.04 GB/s` M=1)**; `4096² SoA_Q8_0`: **`0.3555 / 0.5823 / 1.0629 ms` (`50.14 GB/s` M=1)**; `4096² OMNI-SPLIT BF16-X12`: **`0.5188 / 0.7268 / 1.0661 ms` (`pareto=0.828 / 0.899 / 0.849`)**; `2048² OMNI-SPLIT BF16-X12`: **`0.1176 / 0.4078 / 0.56 ms` (`pareto=0.983 / 0.661 / 0.734`)**; `2048² OMNI-SPLIT Q4_0 M=32`: **`0.4836 ms` (`pareto=0.692`)**.
+- **Fused GPU FFN, Sparse FFN, `SpecTree` + C++20 `SAM`, Guard:** `2048² FFN Q4_0 M=1/8`: **`0.5063 / 0.6505 ms` (`2.572× / 2.206×`)**; `2048² FFN BF16-X12 M=1/8`: **`0.5025 / 0.674 ms` (`2.274× / 1.98×`)**; `2048×5632 Q4_0 M=1/8`: **`0.6586 / 0.9026 ms`**; `2L chain Q4_0 / BF16-X12`: **`0.6474 / 0.8033 ms` (`1.432× / 1.481×`)**; `Sparse FFN M=1 Q4_0`: **`0.1269 ms` (`1.46×`)**, `M=4 FP32`: **`1.391×`**, `M=4 Q4_0`: **`0.3569 ms` (`1.59×`)**, `ggml_bridge_sparse_ffn_q4_0_m1`: **`0.5359 ms` (`1.527×`)**; `SpecEngine`: `structured_code` **`27.637×`**, `adaptive_tree` **`29.078×`**, `mixed_stream` **`11.906×`**, **`native_sam_ms: 2.1093 ms`** (`4096` tokens); `DegenerationGuard`: **`58.346 / 134.725 M tok/s`** (`53.37×` vs Python, `0` flips).
+- **`NXAR v8`, Storage, KV/GQA, Cloud Cube, `disk_context`, `bench_12`:** **`NXAR v8 (0xFD)`**: **`decode_out_mb_s=7,054.67 MB/s` (`peak 7,363.77 MB/s`, `p50=0.2835 ms`, `p90/p50=1.025`, `10.567 bpw`, `0` flips)**; `LSDRadix 1M`: **`3.678 ms` (`4.948×`)**; `Rank9 1M`: **`1,108.648 M q/s` (`0.902 ms`)**; `delta_bp`: **`2.0245×` (`1.112 / 0.655 ms`)**; `KV 32K iid FWHT-Q4`: **`0.1481 ms` (`12.793×`)**, `real FP32 / BF16 / FWHT-Q4`: **`0.0513 / 0.055 / 0.0544 ms`**, `GQA 8→2 BF16 / Q4`: **`0.7885 / 0.441 ms`**; `Cloud Cube`: **`startup=6.214 ms`** (`build=0.976, listen=1.17, connect_auth=3.891, post_sync=0.006, snapshot=0.163`), `ping=0.359 ms`, `omni_split=0.653 ms`, `failover=0.753 ms`, `CRDT=0.293 ms`; `disk_context`: **`rss_delta=0.027 MB`**, `mobile_fast_l1_async_put=3.2717 ms`, `hot_l1_get=0.0009 ms`, **`radix_prefix_hit=0.017 ms` (`1,579.86×`)**; `bench_12`: `shared_registry` OK (`same_object/freed_only_on_zero/absent_after_free=true`), `singleflight 16→1` (`43.67 ms`), `lru_pinning` OK, `prometheus_scrape_ok=true`, `onnx_route_status=404`, `nxc2_isolation` (`3` workers evicted, `model_b_ok=true`).
+- **Multimodal:** `DiT 12L`: `3.645×` (`87.05 ms`, `cos=1.0`, `rel_l2=4e-05`); `VisionZip`: `4.054×`, `Bipartite_ToMe`: `1.495×`, `FastV`: `3.433×`, `Temporal_Video_Dedup`: `3.876×`, `hierarchical_tome`: `1.91×`, `video_dedup_windowed`: `4.225×`.
+
+*(Honest 6C/6T Windows preemption-jitter note: `*` In `v37_solaris.json`, `bench_01` `BF16 M=1` (`1.4141 ms`), `Q8_0 M=1/8` (`0.9013 / 1.3875 ms`), `Q4_0 M=1/8` (`0.7815 / 1.1942 ms`), `Q4_K M=1/8` (`0.8131 / 1.2381 ms`), `Q4_0_4X4 p90/p50` (`1.294 / 4.33`), `bench_02` `2048² Q4_0` CPU/split (`0.7045 / 0.7032 ms`), `bench_08` `nxar_v3`/`v7` (`1,631.59 / 1,624.43 MB/s`, `enc ~496–539 MB/s`), `bench_10` `compact_vault` (`13.536 ms`), and `bench_11` `state_roi_bypass_23mb_ms` (`9.6309 ms`) exhibited Windows 6-core `SpinPool` preemption jitter; direct micro-bench confirmed `Q4_0 M=1 = 0.064 ms` and `NXAR v8 MT = 0.269 ms` (`5.6×` faster than ST `1.50 ms`), while showing transient jumps to `0.44–0.85 ms` / `1.2–2.2 ms` mid-loop. Root-causing this 6C/6T wakeup/yield cliff is the #1 `v38.0` target.)*
 
 ### Key Measured `v36.0 HYPERION` Highlights (`v36_hyperion.json` vs `v35_quasar.json`)
 

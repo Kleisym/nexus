@@ -21,6 +21,8 @@
 
 #if defined(_MSC_VER)
   #include <intrin.h>
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+  #include <cpuid.h>
 #endif
 
 #if defined(__AVX2__)
@@ -117,17 +119,47 @@ inline nexus::io::NexusSpinPool& global_pool() {
 // ============================================================================
 // Runtime & Compile-Time ISA Feature Detection (Safe without /arch:AVX2)
 // ============================================================================
+#if defined(NEXUS_ARCH_X64)
+inline void x86_cpuidex(int out[4], int leaf, int subleaf) noexcept {
+#if defined(_MSC_VER)
+    __cpuidex(out, leaf, subleaf);
+#elif defined(__GNUC__) || defined(__clang__)
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    __cpuid_count(static_cast<unsigned int>(leaf), static_cast<unsigned int>(subleaf), a, b, c, d);
+    out[0] = static_cast<int>(a);
+    out[1] = static_cast<int>(b);
+    out[2] = static_cast<int>(c);
+    out[3] = static_cast<int>(d);
+#else
+    (void)leaf; (void)subleaf;
+    out[0] = out[1] = out[2] = out[3] = 0;
+#endif
+}
+
+inline uint64_t x86_xgetbv0() noexcept {
+#if defined(_MSC_VER)
+    return static_cast<uint64_t>(_xgetbv(0));
+#elif defined(__GNUC__) || defined(__clang__)
+    uint32_t eax = 0u, edx = 0u;
+    __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(eax), "=d"(edx) : "c"(0));
+    return (static_cast<uint64_t>(edx) << 32) | static_cast<uint64_t>(eax);
+#else
+    return 0ull;
+#endif
+}
+#endif
+
 bool cpuid_avx2_fma() noexcept {
 #if defined(NEXUS_ARCH_X64)
   #if defined(_MSC_VER)
     int cpu_info[4] = {0};
-    __cpuid(cpu_info, 1);
+    x86_cpuidex(cpu_info, 1, 0);
     const bool avx = (cpu_info[2] & (1 << 28)) != 0;
     const bool fma = (cpu_info[2] & (1 << 12)) != 0;
     const bool osxsave = (cpu_info[2] & (1 << 27)) != 0;
     if (!avx || !fma || !osxsave) return false;
-    if ((_xgetbv(0) & 0x6) != 0x6) return false;
-    __cpuidex(cpu_info, 7, 0);
+    if ((x86_xgetbv0() & 0x6ull) != 0x6ull) return false;
+    x86_cpuidex(cpu_info, 7, 0);
     return (cpu_info[1] & (1 << 5)) != 0;
   #elif defined(__GNUC__) || defined(__clang__)
     return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
@@ -139,8 +171,53 @@ bool cpuid_avx2_fma() noexcept {
 #endif
 }
 
+bool cpuid_avx_vnni() noexcept {
+#if defined(NEXUS_ARCH_X64)
+    int info[4] = {0};
+    x86_cpuidex(info, 0, 0);
+    if (info[0] < 7) return false;
+    x86_cpuidex(info, 1, 0);
+    const bool osxsave = (info[2] & (1 << 27)) != 0;
+    if (!osxsave || (x86_xgetbv0() & 0x6ull) != 0x6ull) return false;
+    x86_cpuidex(info, 7, 0);
+    if (info[0] < 1) return false;
+    x86_cpuidex(info, 7, 1);
+    return (info[0] & (1 << 4)) != 0;
+#else
+    return false;
+#endif
+}
+
+bool cpuid_avx512_vnni() noexcept {
+#if defined(NEXUS_ARCH_X64)
+    int info[4] = {0};
+    x86_cpuidex(info, 0, 0);
+    if (info[0] < 7) return false;
+    x86_cpuidex(info, 1, 0);
+    const bool osxsave = (info[2] & (1 << 27)) != 0;
+    if (!osxsave || (x86_xgetbv0() & 0xE6ull) != 0xE6ull) return false;
+    x86_cpuidex(info, 7, 0);
+    const int kAvx512EbxMask = (1 << 16) | (1 << 17) | (1 << 30) | (1 << 31); // F|DQ|BW|VL
+    const bool has_base = (info[1] & kAvx512EbxMask) == kAvx512EbxMask;
+    const bool has_vnni = (info[2] & (1 << 11)) != 0;
+    return has_base && has_vnni;
+#else
+    return false;
+#endif
+}
+
 bool detect_avx2_fma() noexcept {
     static const bool has = cpuid_avx2_fma();
+    return has;
+}
+
+bool detect_avx_vnni() noexcept {
+    static const bool has = cpuid_avx2_fma() && cpuid_avx_vnni();
+    return has;
+}
+
+bool detect_avx512_vnni() noexcept {
+    static const bool has = cpuid_avx512_vnni();
     return has;
 }
 
@@ -166,6 +243,27 @@ bool detect_dotprod() noexcept {
         int val = 0;
         size_t sz = sizeof(val);
         return (::sysctlbyname("hw.optional.arm.FEAT_DotProd", &val, &sz, nullptr, 0) == 0) && (val != 0);
+    }();
+    return has;
+#else
+    return false;
+#endif
+}
+
+bool detect_i8mm() noexcept {
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+    return true;
+#elif defined(__linux__) && defined(__aarch64__)
+  #ifndef HWCAP2_I8MM
+    #define HWCAP2_I8MM (1UL << 13)
+  #endif
+    static const bool has = (::getauxval(AT_HWCAP2) & HWCAP2_I8MM) != 0;
+    return has;
+#elif defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    static const bool has = []() noexcept -> bool {
+        int val = 0;
+        size_t sz = sizeof(val);
+        return (::sysctlbyname("hw.optional.arm.FEAT_I8MM", &val, &sz, nullptr, 0) == 0) && (val != 0);
     }();
     return has;
 #else
@@ -3126,6 +3224,15 @@ extern "C" {
 
 NEXUS_API void nexus_set_num_threads(int32_t n_threads) { global_pool().resize(n_threads); }
 NEXUS_API int32_t nexus_get_num_threads(void) { return global_pool().num_threads(); }
+NEXUS_API uint32_t nexus_pool_num_threads_v1(void) { return nexus::io::pool_num_threads_v1(); }
+NEXUS_API void nexus_pool_parallel_for_v1(
+    uint32_t total,
+    uint32_t min_chunk,
+    NexusPoolTaskFn fn,
+    void* ctx
+) {
+    nexus::io::pool_parallel_for_v1(total, min_chunk, fn, ctx);
+}
 NEXUS_API int32_t nexus_get_cpu_topology(NexusCpuTopology* out_topo) {
     if (!out_topo) return -1;
     const nexus::io::CpuTopologyInfo info = global_pool().topology();
@@ -3153,12 +3260,19 @@ NEXUS_API uint32_t nexus_get_decode_max_m(void) {
 NEXUS_API int32_t nexus_has_avx2(void) { return detect_avx2_fma() ? 1 : 0; }
 NEXUS_API int32_t nexus_has_neon(void) { return detect_neon() ? 1 : 0; }
 NEXUS_API int32_t nexus_has_dotprod(void) { return detect_dotprod() ? 1 : 0; }
+NEXUS_API int32_t nexus_isa_has_avx_vnni(void) { return detect_avx_vnni() ? 1 : 0; }
+NEXUS_API int32_t nexus_isa_has_avx512_vnni(void) { return detect_avx512_vnni() ? 1 : 0; }
+NEXUS_API int32_t nexus_isa_has_i8mm(void) { return detect_i8mm() ? 1 : 0; }
 
 NEXUS_API const char* nexus_isa_name(void) {
 #if defined(NEXUS_ISA_AVX2)
+    if (detect_avx512_vnni()) return "x86_64-AVX512-VNNI";
+    if (detect_avx_vnni()) return "x86_64-AVX2+FMA+AVXVNNI";
     return "x86_64-AVX2+FMA";
 #elif defined(NEXUS_ISA_NEON)
+    if (detect_dotprod() && detect_i8mm()) return "ARM64-NEON+DotProd+I8MM";
     if (detect_dotprod()) return "ARM64-NEON+DotProd";
+    if (detect_i8mm()) return "ARM64-NEON+I8MM";
     return "ARM64-NEON";
 #else
     return "Portable-Scalar";
@@ -4361,7 +4475,7 @@ NEXUS_API int32_t nexus_head_certified_topk(
 
         tl_survivors.clear();
         if (tl_survivors.capacity() < seed_k * 4u) tl_survivors.reserve(seed_k * 4u);
-        if (V >= 32768u && global_pool().num_threads() > 1) {
+        if (V >= 4096u && global_pool().num_threads() > 1) {
             if (tl_keep_flags.size() < V) tl_keep_flags.resize(V);
             uint8_t* const kf = tl_keep_flags.data();
             const float* const res_ptr = mat.row_res_l2_g8.data();

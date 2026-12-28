@@ -111,8 +111,10 @@ class NexusLocalCloudCube:
         self.base_port = int(base_port)
         self.ram_per_worker_mb = float(ram_per_worker_mb)
         self.threads_per_worker = max(1, int(threads_per_worker))
+        self._fresh_vault_root = vault_root is None
         self.vault_root = vault_root or tempfile.mkdtemp(prefix="nexus_cube_")
         os.makedirs(self.vault_root, exist_ok=True)
+        self.last_startup_timings: dict[str, float] = {}
 
         self.require_auth = bool(require_auth)
         node_id_cls, _, _ = load_security_types()
@@ -152,11 +154,15 @@ class NexusLocalCloudCube:
         self.started_at: float = 0.0
 
     async def start(self) -> dict[str, Any]:
+        t_start = time.perf_counter()
         self.started_at = time.time()
+
+        t0 = time.perf_counter()
 
         def _build_worker(i: int) -> NexusWorkerServer:
             port = (self.base_port + i) if self.base_port > 0 else 0
             wdir = os.path.join(self.vault_root, f"node-{i}")
+            is_fresh = self._fresh_vault_root or (not os.path.exists(wdir))
             return NexusWorkerServer(
                 host=self.host,
                 port=port,
@@ -167,27 +173,34 @@ class NexusLocalCloudCube:
                 require_auth=self.require_auth,
                 cluster_secret=self.cluster_secret,
                 _psk_bytes=self._psk_bytes,
+                fresh_dir=is_fresh,
             )
 
         new_workers = [_build_worker(i) for i in range(self.num_workers)]
+        t_build = time.perf_counter()
 
-        # Start listeners and warm SHM slabs directly (avoids ~4-5ms thread-pool spawn overhead).
-        self.coordinator.warm_shm_tx()
-        for srv in new_workers:
-            srv.warm_shm_tx()
-        await asyncio.gather(*(srv.start() for srv in new_workers))
+        # Lazy SHM slabs & lazy write-behind threads eliminate eager OS allocations on startup.
+        await asyncio.gather(*(srv.start(eager_disk_threads=False) for srv in new_workers))
         self.workers.extend(new_workers)
+        t_listen = time.perf_counter()
 
         await asyncio.gather(
             *(self.coordinator.add_peer(srv.node_id, self.host, srv.port) for srv in new_workers)
         )
+        t_conn = time.perf_counter()
 
-        # Skip redundant ping/telemetry/CRDT RPCs when handshake already piggybacked & converged state.
-        coord_digest = _crdt_digest_safe(self.crdt)
+        # Skip redundant ping/telemetry/CRDT RPCs when handshake already piggybacked & matched expected digest.
         alive_peers = [p for p in self.coordinator.peers.values() if p.alive]
         need_ping = any(not p.last_caps for p in alive_peers)
         need_tel = any(not p.last_telemetry for p in alive_peers)
-        need_crdt = any((not p.last_crdt_digest) or (p.last_crdt_digest != coord_digest) for p in alive_peers)
+        need_crdt = any(
+            (not p.last_crdt_digest)
+            or (
+                p.expected_crdt_digest
+                and p.last_crdt_digest != p.expected_crdt_digest
+            )
+            for p in alive_peers
+        )
         post_tasks: list[Any] = []
         if need_crdt:
             post_tasks.append(self.coordinator.sync_crdt_all(push_first=True))
@@ -197,7 +210,19 @@ class NexusLocalCloudCube:
             post_tasks.append(self.coordinator.fetch_peer_telemetry())
         if post_tasks:
             await asyncio.gather(*post_tasks)
-        return self.snapshot(include_planner=False)
+        t_post = time.perf_counter()
+
+        snap = self.snapshot(include_planner=False)
+        t_snap = time.perf_counter()
+        self.last_startup_timings = {
+            "build_workers": round((t_build - t0) * 1000.0, 3),
+            "listen_start": round((t_listen - t_build) * 1000.0, 3),
+            "connect_auth": round((t_conn - t_listen) * 1000.0, 3),
+            "post_sync": round((t_post - t_conn) * 1000.0, 3),
+            "snapshot": round((t_snap - t_post) * 1000.0, 3),
+            "total": round((t_snap - t_start) * 1000.0, 3),
+        }
+        return snap
 
     async def sync_crdt(self) -> dict[str, Any]:
         return await self.coordinator.sync_crdt_all()

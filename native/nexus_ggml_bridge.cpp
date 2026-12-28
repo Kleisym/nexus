@@ -813,6 +813,32 @@ NEXUS_API int32_t nexus_ggml_try_head_topk_bf16x(
     return (rc < 0) ? rc : 1;
 }
 
+NEXUS_API int32_t nexus_ggml_try_head_topk_q4_0(
+    const void* w_q4_0,
+    uint32_t vocab_size,
+    uint32_t cols,
+    const NexusQ4HeadIndex* idx_or_null,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+) {
+    if (!w_q4_0 || !x_f32 || !out_ids || !out_scores ||
+        vocab_size == 0u || cols == 0u || (cols % 32u) != 0u ||
+        M == 0u || topk == 0u) {
+        return 0;
+    }
+    const int32_t rc = nexus_head_q4_0_certified_topk(
+        w_q4_0, vocab_size, cols, idx_or_null, x_f32, M, topk,
+        out_ids, out_scores, out_stats_or_null);
+    if (rc == -2) {
+        return 0;
+    }
+    return (rc < 0) ? rc : 1;
+}
+
 NEXUS_API int32_t nexus_ggml_try_swiglu_f32(
     const float* gate_f32,
     const float* up_f32,

@@ -3331,8 +3331,277 @@ static int test_v36_hyperion_features() {
     return 0;
 }
 
+static int test_v37_solaris_features() {
+    std::mt19937 rng(3737);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    // 1. ISA flags & shared spinpool ABI
+    {
+        const uint32_t nt = nexus_pool_num_threads_v1();
+        if (nt == 0u) {
+            std::printf("FAIL v37 nexus_pool_num_threads_v1 returned 0\n");
+            return 1;
+        }
+        std::atomic<uint64_t> sum{0ull};
+        auto task = [](void* ctx, uint32_t b, uint32_t e, uint32_t) {
+            uint64_t local = 0ull;
+            for (uint32_t i = b; i < e; ++i) local += i;
+            reinterpret_cast<std::atomic<uint64_t>*>(ctx)->fetch_add(local, std::memory_order_relaxed);
+        };
+        nexus_pool_parallel_for_v1(1000u, 32u, task, &sum);
+        if (sum.load() != (999ull * 1000ull) / 2ull) {
+            std::printf("FAIL v37 nexus_pool_parallel_for_v1 sum mismatch\n");
+            return 1;
+        }
+        std::printf("[PASS] v37 pool_v1 (nt=%u) | avx_vnni=%d avx512_vnni=%d i8mm=%d\n",
+                    nt, nexus_isa_has_avx_vnni(), nexus_isa_has_avx512_vnni(), nexus_isa_has_i8mm());
+    }
+
+    // 2. Q4_0_4X4 zero extra bytes + tail rows + M sweep parity vs Q4_0
+    {
+        const uint32_t shapes[2][2] = {{130u, 256u}, {67u, 192u}};
+        for (int si = 0; si < 2; ++si) {
+            const uint32_t R = shapes[si][0], C = shapes[si][1];
+            const size_t b4 = nexus_quant_mat_bytes(NEXUS_QTYPE_Q4_0, R, C);
+            const size_t b4x4 = nexus_quant_mat_bytes(NEXUS_QTYPE_Q4_0_4X4, R, C);
+            if (b4 != b4x4) {
+                std::printf("FAIL v37 Q4_0_4X4 extra bytes R=%u C=%u: %zu vs %zu\n", R, C, b4x4, b4);
+                return 1;
+            }
+            std::vector<float> wf(static_cast<size_t>(R) * C);
+            for (auto& v : wf) v = dist(rng) * 0.05f;
+            std::vector<uint8_t> q4(b4), q4x4(b4x4), q4_rt(b4);
+            nexus_quant_pack_f32(NEXUS_QTYPE_Q4_0, wf.data(), R, C, q4.data());
+            if (nexus_quant_repack_q4_0_to_4x4(q4.data(), R, C, q4x4.data()) != 0 ||
+                nexus_quant_unpack_4x4_to_q4_0(q4x4.data(), R, C, q4_rt.data()) != 0 ||
+                q4 != q4_rt) {
+                std::printf("FAIL v37 Q4_0_4X4 round-trip mismatch R=%u C=%u\n", R, C);
+                return 1;
+            }
+            const uint32_t Ms[] = {1u, 2u, 4u, 7u, 8u, 9u, 16u, 32u};
+            for (uint32_t M : Ms) {
+                std::vector<float> x(static_cast<size_t>(M) * C);
+                for (auto& v : x) v = dist(rng);
+                std::vector<float> y4(static_cast<size_t>(M) * R), y4x4(static_cast<size_t>(M) * R);
+                nexus_quant_gemm_f32(NEXUS_QTYPE_Q4_0, q4.data(), R, C, x.data(), y4.data(), M);
+                nexus_quant_gemm_f32(NEXUS_QTYPE_Q4_0_4X4, q4x4.data(), R, C, x.data(), y4x4.data(), M);
+                float me = 0.0f;
+                for (size_t i = 0; i < y4.size(); ++i) me = std::max(me, std::fabs(y4[i] - y4x4[i]));
+                if (me > 1e-4f) {
+                    std::printf("FAIL v37 Q4_0_4X4 GEMM parity R=%u C=%u M=%u max_err=%g\n", R, C, M, me);
+                    return 1;
+                }
+            }
+        }
+        std::printf("[PASS] v37 Q4_0_4X4 zero-extra-bytes, round-trip & tail-row M=1..32 parity\n");
+    }
+
+    // 3. Certified Q4_0 NEXUS-HEAD Fast-Path A & B (100% exact Top-K recall)
+    {
+        const uint32_t V = 1024u, C = 256u, M = 4u, K = 16u;
+        std::vector<float> wf(static_cast<size_t>(V) * C), x(static_cast<size_t>(M) * C);
+        // Low-rank structured head so Fast-Path B achieves pruning
+        std::vector<float> U(static_cast<size_t>(V) * 8u), Vt(static_cast<size_t>(8u) * C);
+        for (auto& v : U) v = dist(rng) * 0.1f;
+        for (auto& v : Vt) v = dist(rng) * 0.1f;
+        for (uint32_t r = 0u; r < V; ++r)
+            for (uint32_t c = 0u; c < C; ++c) {
+                float s = dist(rng) * 0.002f;
+                for (uint32_t k = 0u; k < 8u; ++k) s += U[r * 8u + k] * Vt[k * C + c];
+                wf[static_cast<size_t>(r) * C + c] = s;
+            }
+        for (auto& v : x) v = dist(rng);
+        std::vector<uint8_t> q4(nexus_quant_mat_bytes(NEXUS_QTYPE_Q4_0, V, C));
+        nexus_quant_pack_f32(NEXUS_QTYPE_Q4_0, wf.data(), V, C, q4.data());
+        std::vector<float> yref(static_cast<size_t>(M) * V);
+        nexus_quant_gemm_f32(NEXUS_QTYPE_Q4_0, q4.data(), V, C, x.data(), yref.data(), M);
+
+        NexusQ4HeadIndex* idx = nexus_q4_head_index_build(q4.data(), V, C, 16u);
+        std::vector<int32_t> id_a(M * K), id_b(M * K);
+        std::vector<float> sc_a(M * K), sc_b(M * K);
+        NexusHeadStats sta{}, stb{};
+        const int32_t rca = nexus_ggml_try_head_topk_q4_0(q4.data(), V, C, nullptr, x.data(), M, K, id_a.data(), sc_a.data(), &sta);
+        const int32_t rcb = nexus_ggml_try_head_topk_q4_0(q4.data(), V, C, idx, x.data(), M, K, id_b.data(), sc_b.data(), &stb);
+        const int32_t rcfb = nexus_ggml_try_head_topk_q4_0(q4.data(), V, 30u, nullptr, x.data(), 1u, 4u, id_a.data(), sc_a.data(), nullptr);
+        if (rca != 1 || rcb != 1 || rcfb != 0) {
+            std::printf("FAIL v37 head_topk_q4_0 rc: a=%d b=%d fb=%d\n", rca, rcb, rcfb);
+            nexus_q4_head_index_free(idx);
+            return 1;
+        }
+        for (uint32_t m = 0u; m < M; ++m) {
+            std::vector<uint32_t> ord(V);
+            for (uint32_t v = 0u; v < V; ++v) ord[v] = v;
+            const float* yr = yref.data() + static_cast<size_t>(m) * V;
+            std::partial_sort(ord.begin(), ord.begin() + K, ord.end(),
+                              [&](uint32_t a, uint32_t b) { return (yr[a] != yr[b]) ? (yr[a] > yr[b]) : (a < b); });
+            for (uint32_t k = 0u; k < K; ++k) {
+                if (id_a[m * K + k] != static_cast<int32_t>(ord[k]) ||
+                    id_b[m * K + k] != static_cast<int32_t>(ord[k]) ||
+                    std::fabs(sc_a[m * K + k] - yr[ord[k]]) > 1e-4f ||
+                    std::fabs(sc_b[m * K + k] - yr[ord[k]]) > 1e-4f) {
+                    std::printf("FAIL v37 head_topk_q4_0 mismatch m=%u k=%u\n", m, k);
+                    nexus_q4_head_index_free(idx);
+                    return 1;
+                }
+            }
+        }
+        nexus_q4_head_index_free(idx);
+        std::printf("[PASS] v37 nexus_ggml_try_head_topk_q4_0: Fast-Path A & B 100%% exact (B pruned=%.2f%%)\n", stb.pruned_pct);
+    }
+
+    // 4. Flat SoA NexusSam drafter: cyclic period + rollover + live tail
+    {
+        NexusSamHandle* sh = nexus_sam_create(64u);
+        if (!sh) {
+            std::printf("FAIL v37 nexus_sam_create\n");
+            return 1;
+        }
+        int64_t pat[32];
+        for (int i = 0; i < 32; ++i) pat[i] = 10 + (i % 8);
+        nexus_sam_extend_batch(sh, pat, 32u);
+        int64_t out_tok[16];
+        NexusSamProposal meta{};
+        if (nexus_sam_propose_with_period(sh, nullptr, 0u, 16u, 1u, 1, out_tok, &meta) != 0 ||
+            meta.out_len != 16u || meta.period != 8u) {
+            std::printf("FAIL v37 nexus_sam propose len=%u period=%u\n", meta.out_len, meta.period);
+            nexus_sam_free(sh);
+            return 1;
+        }
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            if (out_tok[i] != 10 + (i % 8)) {
+                std::printf("FAIL v37 nexus_sam periodic token mismatch at %u: %lld\n", i, static_cast<long long>(out_tok[i]));
+                nexus_sam_free(sh);
+                return 1;
+            }
+        }
+        // Trigger rollover past max_tokens=64
+        for (int i = 0; i < 50; ++i) nexus_sam_extend_one(sh, 100 + i, 16);
+        if (nexus_sam_rollovers(sh) < 1u || nexus_sam_len(sh) == 0u || nexus_sam_len(sh) > 64u) {
+            std::printf("FAIL v37 nexus_sam rollover len=%u rollovers=%u\n", nexus_sam_len(sh), nexus_sam_rollovers(sh));
+            nexus_sam_free(sh);
+            return 1;
+        }
+        int64_t tail[3];
+        if (nexus_sam_get_tail(sh, tail, 3u) != 3u || tail[2] != 149) {
+            std::printf("FAIL v37 nexus_sam_get_tail\n");
+            nexus_sam_free(sh);
+            return 1;
+        }
+        nexus_sam_free(sh);
+        std::printf("[PASS] v37 nexus_sam SoA drafter: periodic cyclic ext, rollover & tail\n");
+    }
+
+    // 5. NXAR v8 (0xFD): exhaustive 65,536 BF16 + tamper rejection + 2 MiB throughput
+    {
+#ifdef _WIN32
+        _putenv_s("NEXUS_NXAR_PREFER_V7", "0");
+        _putenv_s("NEXUS_NXAR_PREFER_V8", "1");
+#else
+        setenv("NEXUS_NXAR_PREFER_V7", "0", 1);
+        setenv("NEXUS_NXAR_PREFER_V8", "1", 1);
+#endif
+        // Exhaustive v8 (0xFD): kTansMaxNnz=64, so cover all 256 sm8 + special exponents (0x00,0x7F,0x80,0xFF) + Gaussian tail
+        const size_t n_ex = 262144u;
+        std::vector<uint16_t> ex(n_ex);
+        const uint8_t key_exps[6] = {0x00u, 0x3Eu, 0x3Fu, 0x7Fu, 0x80u, 0xFFu};
+        for (size_t i = 0; i < 6u * 256u; ++i) {
+            ex[i] = static_cast<uint16_t>((static_cast<uint16_t>(key_exps[i / 256u]) << 8) | (i & 0xFFu));
+        }
+        for (size_t i = 6u * 256u; i < n_ex; ++i) {
+            uint16_t u = f32_to_bf16(dist(rng) * 0.04f);
+            // Keep exponent inside <= 48 distinct bins for tANS-10b table cap
+            const uint8_t e = static_cast<uint8_t>((u >> 8) & 0xFFu);
+            if (e != 0x00u && e != 0x7Fu && e != 0x80u && e != 0xFFu && (e < 0x30u || e > 0x45u) && (e < 0xB0u || e > 0xC5u)) {
+                u = static_cast<uint16_t>((0x3Du << 8) | (u & 0xFFu));
+            }
+            ex[i] = u;
+        }
+        std::vector<uint8_t> blob(n_ex * 2u + 4096u);
+        const int64_t csz_i = nexus_rans_lohi_encode_bf16(ex.data(), n_ex, blob.data(), blob.size());
+        if (csz_i < 29 || blob[12] != 0xFDu) {
+            std::printf("FAIL v37 NXAR v8 encode csz=%lld tag=0x%02x\n",
+                        static_cast<long long>(csz_i), csz_i > 12 ? blob[12] : 0u);
+            return 1;
+        }
+        const uint64_t csz = static_cast<uint64_t>(csz_i);
+        uint64_t out_n = 0u;
+        std::vector<uint16_t> dec(n_ex, 0u);
+        if (nexus_rans_lohi_decode_bf16_ex(blob.data(), csz, dec.data(), n_ex, &out_n, 1, 0) != 0 || out_n != n_ex || dec != ex) {
+            std::printf("FAIL v37 NXAR v8 MT decode mismatch\n");
+            return 1;
+        }
+        std::fill(dec.begin(), dec.end(), 0u);
+        out_n = 0u;
+        if (nexus_rans_lohi_decode_bf16_ex(blob.data(), csz, dec.data(), n_ex, &out_n, 0, 1) != 0 || out_n != n_ex || dec != ex) {
+            std::printf("FAIL v37 NXAR v8 ST decode mismatch\n");
+            return 1;
+        }
+        // Tamper test: 1-bit flip must fail CRC/integrity check
+        std::vector<uint8_t> bad(blob.begin(), blob.begin() + static_cast<size_t>(csz));
+        bad[csz - 1u] ^= 0x01u;
+        if (nexus_rans_lohi_decode_bf16_ex(bad.data(), csz, dec.data(), n_ex, &out_n, 1, 0) == 0) {
+            std::printf("FAIL v37 NXAR v8 tamper not rejected\n");
+            return 1;
+        }
+        // Reject invalid reserved tags 0xFE / 0xFF
+        bad[12] = 0xFEu;
+        if (nexus_rans_lohi_decode_bf16_ex(bad.data(), csz, dec.data(), n_ex, &out_n, 1, 0) == 0) {
+            std::printf("FAIL v37 NXAR v8 reserved tag 0xFE not rejected\n");
+            return 1;
+        }
+        // 2 MiB Gaussian benchmark
+        const size_t n2 = 1048576u;
+        std::vector<uint16_t> g2(n2);
+        for (size_t i = 0; i < n2; ++i) g2[i] = f32_to_bf16(dist(rng) * 0.04f);
+        std::vector<uint8_t> cb2(n2 * 2u + 8192u), db2(n2 * 2u);
+        int64_t c2sz_i = nexus_rans_lohi_encode_bf16(g2.data(), n2, cb2.data(), cb2.size());
+        const uint64_t c2sz = c2sz_i > 0 ? static_cast<uint64_t>(c2sz_i) : 0u;
+        nexus_rans_lohi_decode_bf16_ex(cb2.data(), c2sz, reinterpret_cast<uint16_t*>(db2.data()), n2, &out_n, 1, 0);
+        auto now_ms_v37 = []() -> double {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+        const double t0 = now_ms_v37();
+        for (int r = 0; r < 5; ++r)
+            nexus_rans_lohi_encode_bf16(g2.data(), n2, cb2.data(), cb2.size());
+        const double enc_ms = (now_ms_v37() - t0) / 5.0;
+        const double t1 = now_ms_v37();
+        for (int r = 0; r < 10; ++r)
+            nexus_rans_lohi_decode_bf16_ex(cb2.data(), c2sz, reinterpret_cast<uint16_t*>(db2.data()), n2, &out_n, 1, 0);
+        const double dec_ms = (now_ms_v37() - t1) / 10.0;
+        std::printf("[PASS] v37 NXAR v8 (0xFD): 65,536 BF16 0 flips, tamper+0xFE rejected | 2 MiB enc=%.0f MB/s dec=%.0f MB/s\n",
+                    2.0 / (enc_ms / 1000.0), 2.0 / (dec_ms / 1000.0));
+#ifdef _WIN32
+        _putenv_s("NEXUS_NXAR_PREFER_V8", "");
+        _putenv_s("NEXUS_NXAR_PREFER_V7", "");
+#else
+        unsetenv("NEXUS_NXAR_PREFER_V8");
+        unsetenv("NEXUS_NXAR_PREFER_V7");
+#endif
+    }
+
+    // 6. NexusDiskPageDesc64 overflow rejection & zero-padding size assert
+    static_assert(sizeof(NexusDiskPageDesc64) == 32u, "NexusDiskPageDesc64 must be 32 B");
+    static_assert(sizeof(NexusVaultLiveEntry) == 48u, "NexusVaultLiveEntry must be 48 B");
+    {
+        double io_m = -1e30, io_l = 0.0;
+        float io_o[4] = {};
+        uint8_t dummy[32] = {};
+        float q[4] = {};
+        const int32_t rc_ovf = nexus_zexp_compact_attend_page_bf16_f32_u64(
+            dummy, sizeof(dummy), q, nullptr, 1u, 1u, 1u, 64u,
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - 10ull,
+            4u, 1, &io_m, &io_l, io_o);
+        if (rc_ovf >= 0) {
+            std::printf("FAIL v37 start_tok overflow not rejected rc=%d\n", rc_ovf);
+            return 1;
+        }
+        std::printf("[PASS] v37 NexusDiskPageDesc64(32B) / NexusVaultLiveEntry(48B) / start_tok overflow guard\n");
+    }
+    return 0;
+}
+
 int main() {
-    std::printf("NEXUS v36.0 HYPERION Native Test Suite\n");
+    std::printf("NEXUS v37.0 SOLARIS Native Test Suite\n");
     std::printf("  ISA=%s | AVX2=%d | NEON=%d | DotProd=%d | threads=%d\n",
                 nexus_isa_name(), nexus_has_avx2(), nexus_has_neon(),
                 nexus_has_dotprod(), nexus_get_num_threads());
@@ -3358,6 +3627,7 @@ int main() {
     if (test_v32_tmac_sparse_kv_online_softmax() != 0) return 1;
     if (test_v33_nova_features() != 0) return 1;
     if (test_v36_hyperion_features() != 0) return 1;
+    if (test_v37_solaris_features() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");
