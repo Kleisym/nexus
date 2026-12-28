@@ -60,37 +60,42 @@ _HOST_UNIT_TTL_S = 10.0
 # Single process-wide lazy write-behind daemon thread (replaces per-vault OS threads).
 _SHARED_WB_LOCK = threading.Lock()
 _SHARED_WB_CV = threading.Condition(_SHARED_WB_LOCK)
-_SHARED_WB_QUEUE: deque[tuple[weakref.ref[Any], str, bytes, bytes, int, int]] = deque()
+_SHARED_WB_QUEUE: deque[tuple[weakref.ref[Any], str, bytes, bytes | memoryview, int, int, tuple[Any, int] | None]] = deque()
 _SHARED_WB_THREAD: threading.Thread | None = None
 
 
 def _shared_wb_loop() -> None:
     while True:
-        batch: list[tuple[weakref.ref[Any], str, bytes, bytes, int, int]] = []
+        batch: list[tuple[weakref.ref[Any], str, bytes, bytes | memoryview, int, int, tuple[Any, int] | None]] = []
         with _SHARED_WB_CV:
             while not _SHARED_WB_QUEUE:
                 _SHARED_WB_CV.wait()
             while _SHARED_WB_QUEUE:
                 batch.append(_SHARED_WB_QUEUE.popleft())
 
-        by_vault: dict[int, tuple[Any, list[tuple[str, bytes, bytes, int, int]]]] = {}
-        for vref, key, desc_b, blob_b, offset, gen in batch:
+        by_vault: dict[int, tuple[Any, list[tuple[str, bytes, bytes | memoryview, int, int, tuple[Any, int] | None]]]] = {}
+        for vref, key, desc_b, blob_b, offset, gen, wb_pin in batch:
             vault = vref()
             if vault is None:
+                if wb_pin is not None:
+                    try:
+                        wb_pin[0].unpin_gen(wb_pin[1])
+                    except Exception:
+                        pass
                 continue
             vid = id(vault)
             ent = by_vault.get(vid)
             if ent is None:
-                by_vault[vid] = (vault, [(key, desc_b, blob_b, offset, gen)])
+                by_vault[vid] = (vault, [(key, desc_b, blob_b, offset, gen, wb_pin)])
             else:
-                ent[1].append((key, desc_b, blob_b, offset, gen))
+                ent[1].append((key, desc_b, blob_b, offset, gen, wb_pin))
 
         for vault, items in by_vault.values():
             max_gen = 0
             try:
-                crcs: list[int] = [_fast_crc32(blob_b) for _, _, blob_b, _, _ in items]
+                crcs: list[int] = [_fast_crc32(blob_b) for _, _, blob_b, _, _, _ in items]
                 with vault._lock:
-                    for (key, _, _, _, gen), crc in zip(items, crcs):
+                    for (key, _, _, _, gen, _), crc in zip(items, crcs):
                         if gen > max_gen:
                             max_gen = gen
                         meta = vault._index.get(key)
@@ -100,10 +105,11 @@ def _shared_wb_loop() -> None:
                 with vault._io_lock:
                     if not vault._wb_stop:
                         fp = vault._ensure_data_fp()
-                        for key, desc_b, blob_b, offset, _gen in items:
+                        for key, desc_b, blob_b, offset, _gen, _pin in items:
                             if nxar_vault is not None and vault._has_nxar_put_blob:
                                 try:
-                                    nxar_vault.put_blob(key, blob_b, desc_b)
+                                    b_arg = blob_b if isinstance(blob_b, bytes) else bytes(blob_b)
+                                    nxar_vault.put_blob(key, b_arg, desc_b)
                                 except Exception:
                                     pass
                             fp.seek(offset)
@@ -113,10 +119,21 @@ def _shared_wb_loop() -> None:
                                 vault._data_size = end_pos
                         fp.flush()
             except Exception:
-                for _k, _d, _b, _o, gen in items:
+                for _k, _d, _b, _o, gen, _pin in items:
                     if gen > max_gen:
                         max_gen = gen
             finally:
+                for _k, _d, blob_b, _o, _gen, wb_pin in items:
+                    if wb_pin is not None:
+                        if isinstance(blob_b, memoryview):
+                            try:
+                                blob_b.release()
+                            except Exception:
+                                pass
+                        try:
+                            wb_pin[0].unpin_gen(wb_pin[1])
+                        except Exception:
+                            pass
                 if max_gen > 0:
                     with _SHARED_WB_CV:
                         if max_gen > vault._wb_done_gen:
@@ -234,7 +251,8 @@ class NexusVaultHypervisor:
         self._lock = threading.RLock()
         self._io_lock = threading.Lock()
         self._index: dict[str, VaultShardMeta] = {}
-        self._nxar_blobs: dict[str, tuple[bytes, bytes]] = {}
+        self._nxar_blobs: dict[str, tuple[bytes, bytes | memoryview]] = {}
+        self._nxar_pins: dict[str, tuple[Any, int, int, int]] = {}  # key -> (slab, slot_gen, blob_off, blob_len)
         self._hot: OrderedDict[str, tuple[ShardHandle, int]] = OrderedDict()
         self._freq: dict[str, int] = {}
         self._hot_bytes: int = 0
@@ -570,11 +588,60 @@ class NexusVaultHypervisor:
             )
         return self._io_pool
 
-    def put_nxar_blob(self, key: str, blob: bytes | memoryview, descriptor: bytes | memoryview = b"") -> dict[str, Any]:
-        """Store a lossless NXAR blob + 48B descriptor in RAM with async write-behind CRC + flush."""
-        blob_b = blob if isinstance(blob, bytes) else bytes(blob)
+    def _unpin_nxar_locked(self, key: str) -> None:
+        pin = self._nxar_pins.pop(key, None)
+        if pin is not None:
+            slab, slot_gen, _off, _ln = pin
+            old = self._nxar_blobs.get(key)
+            if old is not None and isinstance(old[1], memoryview):
+                try:
+                    old[1].release()
+                except Exception:
+                    pass
+            try:
+                slab.unpin_gen(slot_gen)
+            except Exception:
+                pass
+
+    def put_nxar_blob(
+        self,
+        key: str,
+        blob: bytes | memoryview,
+        descriptor: bytes | memoryview = b"",
+        *,
+        sealed_pin: tuple[Any, int, int, int] | None = None,
+    ) -> dict[str, Any]:
+        """Store a lossless NXAR blob + 48B descriptor in RAM with async write-behind CRC + flush.
+
+        When `sealed_pin=(slab, slot_gen, payload_off, payload_len)` is supplied for an
+        immutable SHM slot, pins `slot_gen` by refcount and stores a zero-copy `memoryview`
+        instead of allocating `bytes(blob)`.
+        """
         desc_b = descriptor if isinstance(descriptor, bytes) else bytes(descriptor)
+        wb_pin: tuple[Any, int] | None = None
+        wb_blob: bytes | memoryview
+        stored_pin: tuple[Any, int, int, int] | None = None
+        if sealed_pin is not None and isinstance(blob, memoryview):
+            slab, slot_gen, p_off, p_len = sealed_pin
+            if slab.pin_gen(slot_gen):
+                stored_pin = sealed_pin
+                # Create independent zero-copy view so caller can safely release its sub-view.
+                blob_b: bytes | memoryview = memoryview(blob)
+                if slab.pin_gen(slot_gen):
+                    wb_pin = (slab, slot_gen)
+                    wb_blob = memoryview(blob)
+                else:
+                    wb_blob = bytes(blob)
+            else:
+                blob_b = bytes(blob)
+                wb_blob = blob_b
+        else:
+            blob_b = blob if isinstance(blob, bytes) else bytes(blob)
+            wb_blob = blob_b
         with self._lock:
+            self._unpin_nxar_locked(key)
+            if stored_pin is not None:
+                self._nxar_pins[key] = stored_pin
             offset = self._logical_data_end
             self._logical_data_end = offset + len(blob_b)
             self._nxar_blobs[key] = (desc_b, blob_b)
@@ -596,16 +663,29 @@ class NexusVaultHypervisor:
             with _SHARED_WB_CV:
                 if not self._wb_stop:
                     self._wb_enqueued_gen += 1
-                    _SHARED_WB_QUEUE.append((weakref.ref(self), key, desc_b, blob_b, offset, self._wb_enqueued_gen))
+                    _SHARED_WB_QUEUE.append((weakref.ref(self), key, desc_b, wb_blob, offset, self._wb_enqueued_gen, wb_pin))
                     _SHARED_WB_CV.notify()
                     start_wb = _SHARED_WB_THREAD is None or not _SHARED_WB_THREAD.is_alive()
                 else:
                     start_wb = False
+                    if wb_pin is not None:
+                        if isinstance(wb_blob, memoryview):
+                            wb_blob.release()
+                        wb_pin[0].unpin_gen(wb_pin[1])
         if start_wb:
             self._ensure_wb_thread()
         return {"key": key, "blob_bytes": len(blob_b), "descriptor_bytes": len(desc_b), "crc32": 0}
 
-    def get_nxar_blob_if_hot(self, key: str) -> tuple[bytes, bytes] | None:
+    def get_nxar_blob_with_pin(self, key: str) -> tuple[bytes, bytes | memoryview, tuple[Any, int, int, int] | None] | None:
+        """Non-blocking RAM lookup returning `(desc, blob_or_view, sealed_pin_or_none)`."""
+        with self._lock:
+            cached = self._nxar_blobs.get(key)
+            if cached is not None:
+                self.hits_ram += 1
+                return cached[0], cached[1], self._nxar_pins.get(key)
+        return None
+
+    def get_nxar_blob_if_hot(self, key: str) -> tuple[bytes, bytes | memoryview] | None:
         """Non-blocking RAM-only lookup for hot NXAR blobs (avoids thread-pool bounce)."""
         with self._lock:
             cached = self._nxar_blobs.get(key)
@@ -694,6 +774,7 @@ class NexusVaultHypervisor:
                     removed = True
                 if key in self._nxar_blobs:
                     self._nxar_blobs.pop(key, None)
+                    self._unpin_nxar_locked(key)
                     removed = True
                 if key in self._index:
                     self._index.pop(key, None)
@@ -730,6 +811,7 @@ class NexusVaultHypervisor:
                 if act == "evict":
                     if key in self._nxar_blobs:
                         self._nxar_blobs.pop(key, None)
+                        self._unpin_nxar_locked(key)
                         affected += 1
                     if key in self._index:
                         self._index.pop(key, None)
@@ -987,6 +1069,9 @@ class NexusVaultHypervisor:
                     handle.close()
             self._hot.clear()
             self._hot_bytes = 0
+            for nk in list(self._nxar_pins.keys()):
+                self._unpin_nxar_locked(nk)
+            self._nxar_blobs.clear()
             if self._nxar_vault is not None and callable(getattr(self._nxar_vault, "close", None)):
                 try:
                     self._nxar_vault.close()

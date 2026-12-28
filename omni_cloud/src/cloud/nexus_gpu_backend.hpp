@@ -348,6 +348,26 @@ public:
                                            uint32_t, uint32_t, uint32_t, float,
                                            const float*, float*, std::string* = nullptr) { return -1; }
 
+    virtual bool decode_layer_dev(const GpuTransformerLayerDesc*,
+                                  const GpuTransformerWorkDesc&,
+                                  uint32_t /*M*/,
+                                  uint32_t /*pos_start*/,
+                                  bool /*io_bf16*/ = false,
+                                  std::string* /*err_out*/ = nullptr) { return false; }
+    virtual bool decode_layers_dev(const GpuTransformerLayerDesc* layers,
+                                   uint32_t n_layers,
+                                   const GpuTransformerWorkDesc& ws,
+                                   uint32_t M,
+                                   uint32_t pos_start,
+                                   bool io_bf16 = false,
+                                   std::string* err_out = nullptr) {
+        if (!layers || n_layers == 0u || M == 0u) return false;
+        for (uint32_t l = 0u; l < n_layers; ++l) {
+            if (!decode_layer_dev(&layers[l], ws, M, pos_start, io_bf16, err_out)) return false;
+        }
+        return true;
+    }
+
     virtual bool transformer_forward_argmax(const GpuTransformerLayerDesc*, uint32_t,
                                             const GpuTransformerWorkDesc&, const float*,
                                             uint32_t, uint32_t, bool, int32_t*,

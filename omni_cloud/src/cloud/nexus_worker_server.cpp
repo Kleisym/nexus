@@ -1,4 +1,5 @@
 #include "cloud/nexus_sock_util.hpp"
+#include "cloud/nexus_shm_sync.hpp"
 #include "cloud/nexus_worker_server.hpp"
 
 #include <algorithm>
@@ -25,18 +26,11 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#ifdef _MSC_VER
-#pragma comment(lib, "Synchronization.lib")
-#endif
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#ifdef __linux__
-#include <linux/futex.h>
-#include <sys/syscall.h>
-#endif
 #endif
 
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
@@ -48,41 +42,6 @@ namespace nexus::cloud {
 namespace {
 
 using SteadyClock = std::chrono::steady_clock;
-
-#ifdef _WIN32
-inline void ws_futex_wait_u32(std::atomic<uint32_t>* addr, uint32_t expected, uint32_t timeout_ms) noexcept {
-    uint32_t cmp = expected;
-    const DWORD ms = (timeout_ms == 0u) ? 1u : timeout_ms;
-    WaitOnAddress(addr, &cmp, sizeof(uint32_t), ms);
-}
-inline void ws_futex_wake_one_u32(std::atomic<uint32_t>* addr) noexcept {
-    WakeByAddressSingle(addr);
-}
-inline void ws_futex_wake_all_u32(std::atomic<uint32_t>* addr) noexcept {
-    WakeByAddressAll(addr);
-}
-#elif defined(__linux__)
-inline void ws_futex_wait_u32(std::atomic<uint32_t>* addr, uint32_t expected, uint32_t timeout_ms) noexcept {
-    struct timespec ts{};
-    ts.tv_sec = static_cast<time_t>(timeout_ms / 1000u);
-    ts.tv_nsec = static_cast<long>((timeout_ms % 1000u) * 1000000u);
-    ::syscall(SYS_futex, static_cast<void*>(addr), FUTEX_WAIT_PRIVATE, expected, &ts, nullptr, 0);
-}
-inline void ws_futex_wake_one_u32(std::atomic<uint32_t>* addr) noexcept {
-    ::syscall(SYS_futex, static_cast<void*>(addr), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
-}
-inline void ws_futex_wake_all_u32(std::atomic<uint32_t>* addr) noexcept {
-    ::syscall(SYS_futex, static_cast<void*>(addr), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
-}
-#else
-inline void ws_futex_wait_u32(std::atomic<uint32_t>* addr, uint32_t expected, uint32_t /*timeout_ms*/) noexcept {
-    if (addr->load(std::memory_order_acquire) == expected) {
-        std::this_thread::yield();
-    }
-}
-inline void ws_futex_wake_one_u32(std::atomic<uint32_t>* /*addr*/) noexcept {}
-inline void ws_futex_wake_all_u32(std::atomic<uint32_t>* /*addr*/) noexcept {}
-#endif
 
 inline uint32_t ws_alloc_shm_session_id(Nxc2ShmRingControl* ring) noexcept {
     for (;;) {
@@ -1111,6 +1070,7 @@ private:
 #endif
         bool is_shm = false;
         uint32_t shm_session_id = 0u;
+        ShmClientSync shm_sync;
         bool authenticated = false;
         std::array<uint8_t, 32> session_key{};
         uint64_t next_req_id = 1u;
@@ -1174,6 +1134,7 @@ private:
 #endif
         auto* ring = static_cast<Nxc2ShmRingControl*>(ent.shm_view);
         ent.shm_session_id = ws_alloc_shm_session_id(ring);
+        ent.shm_sync.open(shm_tag, ent.shm_session_id, ring->owner_pid);
         return true;
     }
 
@@ -1212,6 +1173,7 @@ private:
                 err_out = "shm_worker_dead";
                 return false;
             }
+            const uint32_t bell = ring->req_slot_free_bell.load(std::memory_order_acquire);
             const uint32_t start = ring->req_head.fetch_add(1u, std::memory_order_relaxed);
             for (uint32_t k = 0; k < ring->n_slots; ++k) {
                 const uint32_t idx = (start + k) & kNxc2ShmRingMask;
@@ -1232,25 +1194,25 @@ private:
                         got_large = true;
                         break;
                     }
-                    if (ring->worker_alive.load(std::memory_order_acquire) == 0u ||
-                        SteadyClock::now() >= dl) {
+                    const uint32_t rem_ms = shm_remaining_ms(dl);
+                    if (ring->worker_alive.load(std::memory_order_acquire) == 0u || rem_ms == 0u) {
                         break;
                     }
-                    ws_futex_wait_u32(&ring->req_large_busy, 1u, 1u);
+                    ent.shm_sync.wait_req_large(ring, 1u, rem_ms);
                 }
                 if (got_large) break;
                 ring->req_slots[req_idx].state.store(kNxc2ShmRingSlotFree, std::memory_order_release);
                 ring->req_slot_free_bell.fetch_add(1u, std::memory_order_acq_rel);
-                ws_futex_wake_all_u32(&ring->req_slot_free_bell);
+                ent.shm_sync.wake_req_free(ring);
                 err_out = "shm_large_timeout";
                 return false;
             }
-            if (SteadyClock::now() >= dl) {
+            const uint32_t rem_ms = shm_remaining_ms(dl);
+            if (rem_ms == 0u) {
                 err_out = "shm_req_ring_full";
                 return false;
             }
-            const uint32_t bell = ring->req_slot_free_bell.load(std::memory_order_acquire);
-            ws_futex_wait_u32(&ring->req_slot_free_bell, bell, 1u);
+            ent.shm_sync.wait_req_free(ring, bell, rem_ms);
         }
 
         auto* arena_base = static_cast<uint8_t*>(ent.shm_view) + ring->arena_offset;
@@ -1279,14 +1241,9 @@ private:
         const uint64_t wait_req_id = req.req_id;
         rslot.state.store(kNxc2ShmRingSlotReady, std::memory_order_release);
         ring->req_bell.fetch_add(1u, std::memory_order_acq_rel);
-        ws_futex_wake_one_u32(&ring->req_bell);
+        ent.shm_sync.wake_req(ring);
 
         const uint32_t half_arena = ring->arena_bytes / 2u;
-        ring->rsp_waiters.fetch_add(1u, std::memory_order_acq_rel);
-        struct WaiterGuard {
-            std::atomic<uint32_t>& w;
-            ~WaiterGuard() noexcept { w.fetch_sub(1u, std::memory_order_acq_rel); }
-        } wg{ring->rsp_waiters};
 
         for (;;) {
             const uint32_t bell_snap = ring->rsp_bell.load(std::memory_order_acquire);
@@ -1335,11 +1292,11 @@ private:
                     s.flags = 0u;
                     if (is_rsp_large) {
                         ring->rsp_large_busy.store(0u, std::memory_order_release);
-                        ws_futex_wake_one_u32(&ring->rsp_large_busy);
+                        ent.shm_sync.wake_rsp_large(ring);
                     }
                     s.state.store(kNxc2ShmRingSlotFree, std::memory_order_release);
                     ring->rsp_slot_free_bell.fetch_add(1u, std::memory_order_acq_rel);
-                    ws_futex_wake_all_u32(&ring->rsp_slot_free_bell);
+                    ent.shm_sync.wake_rsp_free(ring);
                     if (!ok && err_out.empty()) err_out = "shm_bad_rsp_hdr";
                     return ok;
                 }
@@ -1357,14 +1314,12 @@ private:
                 nexus_sock_pause();
             }
             if (ring->rsp_bell.load(std::memory_order_acquire) == bell_snap) {
-                const auto now = SteadyClock::now();
-                if (now >= dl) {
+                const uint32_t rem_ms = shm_remaining_ms(dl);
+                if (rem_ms == 0u) {
                     err_out = "shm_rsp_timeout";
                     return false;
                 }
-                const uint32_t rem_ms = static_cast<uint32_t>(std::min<int64_t>(
-                    2, std::chrono::duration_cast<std::chrono::milliseconds>(dl - now).count() + 1));
-                ws_futex_wait_u32(&ring->rsp_bell, bell_snap, rem_ms);
+                ent.shm_sync.wait_rsp(ring, bell_snap, rem_ms);
             }
         }
     }
@@ -1550,6 +1505,7 @@ private:
             ent.shm_fd = -1;
         }
 #endif
+        ent.shm_sync.close();
         ent.is_shm = false;
         ent.shm_session_id = 0u;
         ent.authenticated = false;
@@ -1838,6 +1794,7 @@ struct Nxc2WorkerServer::Impl {
     size_t shm_size = 0;
 #endif
     std::thread shm_thread;
+    ShmServerSync shm_sync;
     std::mutex shm_sess_mu;
     std::unordered_map<uint32_t, ConnSession> shm_sessions;
     std::mutex shm_rsp_mu;
@@ -2978,7 +2935,16 @@ struct Nxc2WorkerServer::Impl {
             }
             const uint32_t dlen = static_cast<uint32_t>(it->second.desc.size());
             const uint32_t blen = static_cast<uint32_t>(it->second.blob.size());
-            rsp_payload.resize(8u + dlen + blen);
+            const size_t total = 8u + static_cast<size_t>(dlen) + static_cast<size_t>(blen);
+            if (out_arena_ptr && out_arena_cap >= total && out_written_ptr) {
+                std::memcpy(out_arena_ptr, &dlen, 4u);
+                std::memcpy(out_arena_ptr + 4u, &blen, 4u);
+                if (dlen > 0u) std::memcpy(out_arena_ptr + 8u, it->second.desc.data(), dlen);
+                if (blen > 0u) std::memcpy(out_arena_ptr + 8u + dlen, it->second.blob.data(), blen);
+                *out_written_ptr = total;
+                return;
+            }
+            rsp_payload.resize(total);
             std::memcpy(rsp_payload.data(), &dlen, 4u);
             std::memcpy(rsp_payload.data() + 4u, &blen, 4u);
             if (dlen > 0u) std::memcpy(rsp_payload.data() + 8u, it->second.desc.data(), dlen);
@@ -3368,6 +3334,7 @@ struct Nxc2WorkerServer::Impl {
         if (pre_reserved_idx >= 0) {
             ridx = static_cast<uint32_t>(pre_reserved_idx);
             if (!already_in_arena && need_large && !using_large) {
+                const auto ldl = SteadyClock::now() + std::chrono::milliseconds(cfg_rpc_timeout_ms(cfg));
                 for (;;) {
                     {
                         std::lock_guard<std::mutex> rlk(shm_rsp_mu);
@@ -3378,8 +3345,9 @@ struct Nxc2WorkerServer::Impl {
                             break;
                         }
                     }
-                    if (!running.load(std::memory_order_acquire)) return false;
-                    ws_futex_wait_u32(&ring->rsp_large_busy, 1u, 1u);
+                    const uint32_t rem_ms = shm_remaining_ms(ldl);
+                    if (!running.load(std::memory_order_acquire) || rem_ms == 0u) return false;
+                    shm_sync.wait_rsp_large(ring, 1u, rem_ms);
                 }
                 rsp_rel_off = ws_shm_payload_offset(ridx, true, do_sign);
             } else if (!already_in_arena) {
@@ -3389,6 +3357,8 @@ struct Nxc2WorkerServer::Impl {
             const auto dl = SteadyClock::now() + std::chrono::milliseconds(cfg_rpc_timeout_ms(cfg));
             bool claimed = false;
             for (;;) {
+                const uint32_t bell = ring->rsp_slot_free_bell.load(std::memory_order_acquire);
+                bool large_blocked = false;
                 {
                     std::lock_guard<std::mutex> rlk(shm_rsp_mu);
                     for (uint32_t k = 0; k < ring->n_slots; ++k) {
@@ -3408,15 +3378,20 @@ struct Nxc2WorkerServer::Impl {
                                 lexp, 1u, std::memory_order_acq_rel)) {
                             ring->rsp_slots[ridx].state.store(kNxc2ShmRingSlotFree, std::memory_order_release);
                             claimed = false;
+                            large_blocked = true;
                         } else {
                             using_large = true;
                         }
                     }
                 }
                 if (claimed) break;
-                if (!running.load(std::memory_order_acquire) || SteadyClock::now() >= dl) return false;
-                const uint32_t bell = ring->rsp_slot_free_bell.load(std::memory_order_acquire);
-                ws_futex_wait_u32(&ring->rsp_slot_free_bell, bell, 1u);
+                const uint32_t rem_ms = shm_remaining_ms(dl);
+                if (!running.load(std::memory_order_acquire) || rem_ms == 0u) return false;
+                if (large_blocked) {
+                    shm_sync.wait_rsp_large(ring, 1u, rem_ms);
+                } else {
+                    shm_sync.wait_rsp_free(ring, bell, rem_ms);
+                }
             }
             rsp_rel_off = ws_shm_payload_offset(ridx, using_large, do_sign);
         }
@@ -3446,11 +3421,7 @@ struct Nxc2WorkerServer::Impl {
         rslot.hdr = rsp;
         rslot.state.store(kNxc2ShmRingSlotReady, std::memory_order_release);
         ring->rsp_bell.fetch_add(1u, std::memory_order_acq_rel);
-        if (ring->rsp_waiters.load(std::memory_order_acquire) > 1u) {
-            ws_futex_wake_all_u32(&ring->rsp_bell);
-        } else {
-            ws_futex_wake_one_u32(&ring->rsp_bell);
-        }
+        shm_sync.wake_rsp(ring, session_id);
         return true;
     }
 
@@ -3503,6 +3474,7 @@ struct Nxc2WorkerServer::Impl {
         std::vector<uint8_t> rsp_buf;
         uint32_t scan_pos = 0u;
         while (running.load(std::memory_order_acquire)) {
+            const uint32_t bell_snap = ring->req_bell.load(std::memory_order_acquire);
             int found_idx = -1;
             for (uint32_t k = 0; k < ring->n_slots; ++k) {
                 const uint32_t idx = (scan_pos + k) & kNxc2ShmRingMask;
@@ -3513,7 +3485,6 @@ struct Nxc2WorkerServer::Impl {
                 }
             }
             if (found_idx < 0) {
-                const uint32_t bell_snap = ring->req_bell.load(std::memory_order_acquire);
                 for (int sp = 0; sp < 4000; ++sp) {
                     if (ring->req_bell.load(std::memory_order_acquire) != bell_snap ||
                         !running.load(std::memory_order_acquire)) {
@@ -3523,7 +3494,7 @@ struct Nxc2WorkerServer::Impl {
                 }
                 if (!running.load(std::memory_order_acquire)) break;
                 if (ring->req_bell.load(std::memory_order_acquire) == bell_snap) {
-                    ws_futex_wait_u32(&ring->req_bell, bell_snap, 2u);
+                    shm_sync.wait_req(ring, bell_snap, 5000u, running);
                 }
                 continue;
             }
@@ -3542,11 +3513,11 @@ struct Nxc2WorkerServer::Impl {
                 qslot.flags = 0u;
                 if (is_req_large) {
                     ring->req_large_busy.store(0u, std::memory_order_release);
-                    ws_futex_wake_one_u32(&ring->req_large_busy);
+                    shm_sync.wake_req_large(ring);
                 }
                 qslot.state.store(kNxc2ShmRingSlotFree, std::memory_order_release);
                 ring->req_slot_free_bell.fetch_add(1u, std::memory_order_acq_rel);
-                ws_futex_wake_all_u32(&ring->req_slot_free_bell);
+                shm_sync.wake_req_free(ring);
             };
 
             std::lock_guard<std::mutex> slk(shm_sess_mu);
@@ -3645,6 +3616,15 @@ struct Nxc2WorkerServer::Impl {
                 est_sink_bytes = static_cast<size_t>(req.m_tokens) * static_cast<size_t>(req.ffn_dim) * sizeof(float);
             } else if (op == Nxc2Op::MoeBatch && req.m_tokens > 0u && req.hidden_dim > 0u) {
                 est_sink_bytes = static_cast<size_t>(req.m_tokens) * static_cast<size_t>(req.hidden_dim) * sizeof(float);
+            } else if (op == Nxc2Op::NxarGet && req_ptr &&
+                       (!do_sign || (req_len >= 1u + kNxc2HmacTagBytes && req_ptr[0] == kNxc2SigSchemeHmacSha256))) {
+                const uint8_t* kp = do_sign ? (req_ptr + 1u + kNxc2HmacTagBytes) : req_ptr;
+                const size_t kl = do_sign ? (req_len - (1u + kNxc2HmacTagBytes)) : req_len;
+                std::lock_guard<std::mutex> nlk(nxar_mu);
+                auto it = nxar_blobs.find(std::string(reinterpret_cast<const char*>(kp), kl));
+                if (it != nxar_blobs.end()) {
+                    est_sink_bytes = 8u + it->second.desc.size() + it->second.blob.size();
+                }
             }
             const size_t max_small = kNxc2ShmRingSmallSliceBytes - 64u;
             const bool pre_large = (est_sink_bytes > 0u &&
@@ -3700,7 +3680,7 @@ struct Nxc2WorkerServer::Impl {
         }
         ring->worker_alive.store(0u, std::memory_order_release);
         ring->rsp_bell.fetch_add(1u, std::memory_order_acq_rel);
-        ws_futex_wake_all_u32(&ring->rsp_bell);
+        shm_sync.wake_rsp(ring, 0u, true);
     }
 };
 
@@ -3823,6 +3803,7 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
             stop();
             return false;
         }
+        (void)impl_->shm_sync.init(cfg.shm_name);
         std::memset(impl_->shm_view, 0, sizeof(Nxc2ShmRingControl));
         auto* ring = new (impl_->shm_view) Nxc2ShmRingControl();
         ring->magic = kNxc2ShmRingMagic;
@@ -3831,6 +3812,7 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
         ring->arena_offset = arena_off;
         ring->arena_bytes = arena_bytes;
         ring->next_session_id.store(1u, std::memory_order_relaxed);
+        ring->owner_pid = shm_current_pid();
         ring->worker_alive.store(1u, std::memory_order_release);
 #else
         const std::string map_name = "/nexus_shm_" + cfg.shm_name;
@@ -3854,6 +3836,7 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
         }
         impl_->shm_view = view;
         impl_->shm_size = total_shm;
+        (void)impl_->shm_sync.init(cfg.shm_name);
         std::memset(impl_->shm_view, 0, sizeof(Nxc2ShmRingControl));
         auto* ring = new (impl_->shm_view) Nxc2ShmRingControl();
         ring->magic = kNxc2ShmRingMagic;
@@ -3862,6 +3845,7 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
         ring->arena_offset = arena_off;
         ring->arena_bytes = arena_bytes;
         ring->next_session_id.store(1u, std::memory_order_relaxed);
+        ring->owner_pid = shm_current_pid();
         ring->worker_alive.store(1u, std::memory_order_release);
 #endif
         impl_->shm_pipe_threads.reserve(4u);
@@ -3878,15 +3862,7 @@ void Nxc2WorkerServer::stop() noexcept {
     impl_->running.store(false, std::memory_order_release);
     if (impl_->shm_view) {
         auto* ring = static_cast<Nxc2ShmRingControl*>(impl_->shm_view);
-        ring->worker_alive.store(0u, std::memory_order_release);
-        ring->req_bell.fetch_add(1u, std::memory_order_acq_rel);
-        ws_futex_wake_all_u32(&ring->req_bell);
-        ring->rsp_bell.fetch_add(1u, std::memory_order_acq_rel);
-        ws_futex_wake_all_u32(&ring->rsp_bell);
-        ring->req_slot_free_bell.fetch_add(1u, std::memory_order_acq_rel);
-        ws_futex_wake_all_u32(&ring->req_slot_free_bell);
-        ring->rsp_slot_free_bell.fetch_add(1u, std::memory_order_acq_rel);
-        ws_futex_wake_all_u32(&ring->rsp_slot_free_bell);
+        impl_->shm_sync.wake_all_for_stop(ring);
     }
     impl_->shm_pipe_cv.notify_all();
     impl_->forward_pool.shutdown();
@@ -3919,9 +3895,11 @@ void Nxc2WorkerServer::stop() noexcept {
         SetEvent(impl_->shm_req_ev);
     }
 #endif
+    impl_->shm_sync.wake_req_local_on_stop();
     if (impl_->shm_thread.joinable()) {
         impl_->shm_thread.join();
     }
+    impl_->shm_sync.close();
     for (auto& t : impl_->shm_pipe_threads) {
         if (t.joinable()) t.join();
     }

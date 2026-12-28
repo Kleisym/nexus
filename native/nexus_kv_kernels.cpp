@@ -1537,7 +1537,7 @@ inline void dot_q4_4tok_q8_avx2(
 }
 
 // Native batched 4-query x 2-token Q8 x Q4 K-dot for arbitrary head_dim = ng * 32 (<= 12 YMMs, 0 spills):
-// loads & unpacks each Q4 key token ONCE per group across all 4 queries.
+// loads & unpacks each Q4 key token ONCE per group across all 4 queries, uses F16C _mm_cvtph_ps.
 static inline void dot_q4_4q_2tok_q8_avx2(
     const KvQueryQ8& q0,
     const KvQueryQ8& q1,
@@ -1559,7 +1559,8 @@ static inline void dot_q4_4q_2tok_q8_avx2(
     for (uint32_t g = 0u; g < ng; ++g) {
         const __m256i ku0 = kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(k0 + g * 16u)), v_m0f);
         const __m256i ku1 = kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(k1 + g * 16u)), v_m0f);
-        const __m128 ksc01 = _mm_setr_ps(fp16_to_f32(ks0[g]), fp16_to_f32(ks1[g]), 0.0f, 0.0f);
+        const __m128 ksc01 = _mm_cvtph_ps(_mm_set_epi16(0, 0, 0, 0, 0, 0,
+            static_cast<int16_t>(ks1[g]), static_cast<int16_t>(ks0[g])));
         const uint32_t g32 = g * 32u;
 
         {
@@ -1605,8 +1606,7 @@ static inline void dot_q4_4q_2tok_q8_avx2(
     out[3][0] = _mm_cvtss_f32(acc3); out[3][1] = _mm_cvtss_f32(_mm_shuffle_ps(acc3, acc3, _MM_SHUFFLE(1, 1, 1, 1)));
 }
 
-// Native batched 4-query Q4 V accumulate for arbitrary head_dim = ng * 32 (<= 13 YMMs, 0 spills):
-// dequantizes each Q4 V token ONCE in-register and fmadds into o0..o3 (zero tl_v_tile blowup!).
+// Native batched 4-query Q4 V accumulate (fused h=0/h=1 so every vp byte is loaded ONCE, F16C _mm_cvtph_ps!).
 static inline void accum_q4_4q_tile_avx2(
     float* __restrict o0,
     float* __restrict o1,
@@ -1626,33 +1626,52 @@ static inline void accum_q4_4q_tile_avx2(
     const size_t tok_bytes = static_cast<size_t>(ng) * 16u;
     for (uint32_t g = 0u; g < ng; ++g) {
         const uint32_t g16 = g * 16u;
-        for (uint32_t h = 0u; h < 2u; ++h) {
-            const uint32_t off = g * 32u + h * 16u;
-            __m256 a0l = _mm256_loadu_ps(o0 + off), a0h = _mm256_loadu_ps(o0 + off + 8u);
-            __m256 a1l = _mm256_loadu_ps(o1 + off), a1h = _mm256_loadu_ps(o1 + off + 8u);
-            __m256 a2l = _mm256_loadu_ps(o2 + off), a2h = _mm256_loadu_ps(o2 + off + 8u);
-            __m256 a3l = _mm256_loadu_ps(o3 + off), a3h = _mm256_loadu_ps(o3 + off + 8u);
-            for (uint32_t t = 0u; t < tlen; ++t) {
+        const uint32_t off0 = g * 32u;
+        const uint32_t off1 = off0 + 16u;
+        for (uint32_t t0 = 0u; t0 < tlen; t0 += 16u) {
+            const uint32_t tend = std::min<uint32_t>(tlen, t0 + 16u);
+            __m256 a00 = _mm256_loadu_ps(o0 + off0), a01 = _mm256_loadu_ps(o0 + off0 + 8u);
+            __m256 a10 = _mm256_loadu_ps(o1 + off0), a11 = _mm256_loadu_ps(o1 + off0 + 8u);
+            __m256 a20 = _mm256_loadu_ps(o2 + off0), a21 = _mm256_loadu_ps(o2 + off0 + 8u);
+            __m256 a30 = _mm256_loadu_ps(o3 + off0), a31 = _mm256_loadu_ps(o3 + off0 + 8u);
+            __m256 b00 = _mm256_loadu_ps(o0 + off1), b01 = _mm256_loadu_ps(o0 + off1 + 8u);
+            __m256 b10 = _mm256_loadu_ps(o1 + off1), b11 = _mm256_loadu_ps(o1 + off1 + 8u);
+            __m256 b20 = _mm256_loadu_ps(o2 + off1), b21 = _mm256_loadu_ps(o2 + off1 + 8u);
+            __m256 b30 = _mm256_loadu_ps(o3 + off1), b31 = _mm256_loadu_ps(o3 + off1 + 8u);
+            for (uint32_t t = t0; t < tend; ++t) {
                 const uint8_t* vt = vp + static_cast<size_t>(t) * tok_bytes + g16;
-                if (h == 0u && t + 4u < tlen) {
+                if (t + 4u < tend) {
                     _mm_prefetch(reinterpret_cast<const char*>(vt + 4u * tok_bytes), _MM_HINT_T0);
                 }
                 const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(vt));
-                const __m128i sub = (h == 0u)
-                    ? _mm_sub_epi8(_mm_and_si128(raw, m0f), c8)
-                    : _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), c8);
-                const __m256 vl = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(sub));
-                const __m256 vh = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(sub, 8)));
-                const float sc = fp16_to_f32(vsp[static_cast<size_t>(t) * ng + g]);
-                __m256 vw = _mm256_set1_ps(w0[t] * sc); a0l = _mm256_fmadd_ps(vw, vl, a0l); a0h = _mm256_fmadd_ps(vw, vh, a0h);
-                vw = _mm256_set1_ps(w1[t] * sc);        a1l = _mm256_fmadd_ps(vw, vl, a1l); a1h = _mm256_fmadd_ps(vw, vh, a1h);
-                vw = _mm256_set1_ps(w2[t] * sc);        a2l = _mm256_fmadd_ps(vw, vl, a2l); a2h = _mm256_fmadd_ps(vw, vh, a2h);
-                vw = _mm256_set1_ps(w3[t] * sc);        a3l = _mm256_fmadd_ps(vw, vl, a3l); a3h = _mm256_fmadd_ps(vw, vh, a3h);
+                const __m128i sub0 = _mm_sub_epi8(_mm_and_si128(raw, m0f), c8);
+                const __m128i sub1 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), c8);
+                const __m256 v0l = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(sub0));
+                const __m256 v0h = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(sub0, 8)));
+                const __m256 v1l = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(sub1));
+                const __m256 v1h = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(sub1, 8)));
+                const float sc = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(static_cast<int16_t>(vsp[static_cast<size_t>(t) * ng + g]))));
+                __m256 vw = _mm256_set1_ps(w0[t] * sc);
+                a00 = _mm256_fmadd_ps(vw, v0l, a00); a01 = _mm256_fmadd_ps(vw, v0h, a01);
+                b00 = _mm256_fmadd_ps(vw, v1l, b00); b01 = _mm256_fmadd_ps(vw, v1h, b01);
+                vw = _mm256_set1_ps(w1[t] * sc);
+                a10 = _mm256_fmadd_ps(vw, v0l, a10); a11 = _mm256_fmadd_ps(vw, v0h, a11);
+                b10 = _mm256_fmadd_ps(vw, v1l, b10); b11 = _mm256_fmadd_ps(vw, v1h, b11);
+                vw = _mm256_set1_ps(w2[t] * sc);
+                a20 = _mm256_fmadd_ps(vw, v0l, a20); a21 = _mm256_fmadd_ps(vw, v0h, a21);
+                b20 = _mm256_fmadd_ps(vw, v1l, b20); b21 = _mm256_fmadd_ps(vw, v1h, b21);
+                vw = _mm256_set1_ps(w3[t] * sc);
+                a30 = _mm256_fmadd_ps(vw, v0l, a30); a31 = _mm256_fmadd_ps(vw, v0h, a31);
+                b30 = _mm256_fmadd_ps(vw, v1l, b30); b31 = _mm256_fmadd_ps(vw, v1h, b31);
             }
-            _mm256_storeu_ps(o0 + off, a0l); _mm256_storeu_ps(o0 + off + 8u, a0h);
-            _mm256_storeu_ps(o1 + off, a1l); _mm256_storeu_ps(o1 + off + 8u, a1h);
-            _mm256_storeu_ps(o2 + off, a2l); _mm256_storeu_ps(o2 + off + 8u, a2h);
-            _mm256_storeu_ps(o3 + off, a3l); _mm256_storeu_ps(o3 + off + 8u, a3h);
+            _mm256_storeu_ps(o0 + off0, a00); _mm256_storeu_ps(o0 + off0 + 8u, a01);
+            _mm256_storeu_ps(o1 + off0, a10); _mm256_storeu_ps(o1 + off0 + 8u, a11);
+            _mm256_storeu_ps(o2 + off0, a20); _mm256_storeu_ps(o2 + off0 + 8u, a21);
+            _mm256_storeu_ps(o3 + off0, a30); _mm256_storeu_ps(o3 + off0 + 8u, a31);
+            _mm256_storeu_ps(o0 + off1, b00); _mm256_storeu_ps(o0 + off1 + 8u, b01);
+            _mm256_storeu_ps(o1 + off1, b10); _mm256_storeu_ps(o1 + off1 + 8u, b11);
+            _mm256_storeu_ps(o2 + off1, b20); _mm256_storeu_ps(o2 + off1 + 8u, b21);
+            _mm256_storeu_ps(o3 + off1, b30); _mm256_storeu_ps(o3 + off1 + 8u, b31);
         }
     }
 }
@@ -4219,7 +4238,7 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_ex_f32(
         (void)scores4;
         (void)weights4;
         const uint32_t q_tile_tok = (kv_dtype >= NEXUS_KV_Q4_G32 && G_all > 1u)
-            ? ((head_dim <= 256u) ? 32u : 16u)
+            ? ((G_all == 8u && head_dim <= 256u) ? 64u : ((head_dim <= 256u) ? 32u : 16u))
             : kFlashTileTok;
         const uint32_t q_base_idx = kvh * G_all;
         const size_t h_elems = pool_toks * head_dim;
@@ -5004,7 +5023,8 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_ex_f32(
     const uint32_t split_nt = use_decode_pool
         ? static_cast<uint32_t>(std::max<int32_t>(1, pool.decode_threads()))
         : nt_max;
-    uint32_t page_splits = (num_kv_heads < split_nt) ? ((split_nt + num_kv_heads - 1u) / num_kv_heads) : 1u;
+    const uint32_t target_splits = std::max<uint32_t>(num_kv_heads, 2u * split_nt);
+    uint32_t page_splits = (num_kv_heads < target_splits) ? ((target_splits + num_kv_heads - 1u) / num_kv_heads) : 1u;
     if (num_pages < 4u) page_splits = 1u;
     else if (page_splits > num_pages / 2u) page_splits = std::max<uint32_t>(1u, num_pages / 2u);
     const uint32_t total_splits = num_kv_heads * page_splits;
@@ -5015,7 +5035,7 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_ex_f32(
     thread_local std::vector<uint64_t> tl_mh_pmasks;
     thread_local std::vector<uint64_t> tl_mh_pmasks_priv;
     uint64_t* pmask_ptr = nullptr;
-    const bool small_prune = (static_cast<uint64_t>(num_pages) * static_cast<uint64_t>(total_q) <= 4096ull);
+    const bool small_prune = (static_cast<uint64_t>(num_pages) * static_cast<uint64_t>(total_q) <= 512ull);
     const bool fused_prune_in_split = (do_prune && !small_prune && page_splits == 1u);
 
     auto prune_one_kvh = [&](uint32_t kvh, uint64_t* dst_mask, uint32_t* keep_pages, uint64_t& loc_kept) -> int32_t {
@@ -5223,8 +5243,10 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_ex_f32(
         }
     };
 
-    if (use_decode_pool) {
-        pool.parallel_for_decode_tid_min(total_splits, 2u,
+    if (total_splits <= 1u) {
+        run_split_range(0u, total_splits);
+    } else if (use_decode_pool) {
+        pool.parallel_for_decode_steal_min(total_splits, 2u, 1u,
             [&run_split_range](int32_t, int32_t, uint32_t sb, uint32_t se) { run_split_range(sb, se); });
     } else {
         pool.parallel_for_min(total_splits, 2u, run_split_range);
@@ -5599,7 +5621,7 @@ NEXUS_API int32_t nexus_disk_kv_attend64_masked_f32(
     const size_t kMaxCoalesceBytes = static_cast<size_t>(std::min<uint64_t>(
         1024ull * 1024ull,
         std::max<uint64_t>(
-            64ull * 1024ull,
+            512ull * 1024ull,
             total_est_bytes / std::max<uint32_t>(1u, static_cast<uint32_t>(max_nt) * 2u))));
     struct DiskPageRun {
         uint32_t p_start;
@@ -5658,8 +5680,7 @@ NEXUS_API int32_t nexus_disk_kv_attend64_masked_f32(
     const uint32_t max_workers = std::min<uint32_t>(num_runs, static_cast<uint32_t>(max_nt));
     const size_t total_o_elems = static_cast<size_t>(total_q) * head_dim;
 
-    pool.parallel_for_tid_min(max_workers, 1u,
-        [slab, pages, runs_ptr, num_runs, page_q_mask_or_null, q_words, g_words,
+    auto worker_fn = [slab, pages, runs_ptr, num_runs, page_q_mask_or_null, q_words, g_words,
          q_scaled_ptr, q_prep_ptr, q_positions_or_null,
          num_q_heads, num_kv_heads, num_q_tokens, G_all, total_q, total_o_elems, head_dim,
          causal, default_q_pos, kFrameHdrBytes,
@@ -6184,7 +6205,12 @@ NEXUS_API int32_t nexus_disk_kv_attend64_masked_f32(
             }
             bytes_read_acc.fetch_add(loc_bytes, std::memory_order_relaxed);
             crc_checks_acc.fetch_add(loc_crc, std::memory_order_relaxed);
-        });
+        };
+    if (max_workers <= 1u) {
+        worker_fn(0, 1, 0u, 1u);
+    } else {
+        pool.parallel_for_tid_min(max_workers, 1u, worker_fn);
+    }
 
     if (out_bytes_read_or_null) *out_bytes_read_or_null = bytes_read_acc.load(std::memory_order_relaxed);
     if (out_crc_checks_or_null) *out_crc_checks_or_null = crc_checks_acc.load(std::memory_order_relaxed);

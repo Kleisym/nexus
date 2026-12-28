@@ -45,6 +45,7 @@ from .protocol import (
     FLAG_PING_COMPACT,
     FLAG_QUANT_SHARD,
     FLAG_SHM_REF,
+    FLAG_SHM_SEALED_BIT,
     FLAG_XPLANE_SHARD,
     HOST_BOOT_ID,
     LOCAL_HOST_NAMES,
@@ -94,12 +95,14 @@ from .protocol import (
     pack_pipeline_forward_payload,
     pack_prefetch_list,
     pack_shm_ref,
+    pack_shm_sealed_ref,
     pack_tensor_put_payload,
     read_frame,
     shard_key_to_u64,
     tune_tcp_socket,
     unpack_nxar_get_response,
     unpack_shm_ref,
+    unpack_shm_sealed_ref,
     verify_frame_payload,
     write_frame_parts,
 )
@@ -329,6 +332,7 @@ class NexusCloudCoordinator:
         require_auth: bool = False,
         crdt: Any | None = None,
         max_payload_bytes: int = MAX_FRAME_PAYLOAD_BYTES,
+        sealed_shm_imm: bool = False,
         _psk_bytes: bytes | None = None,
     ) -> None:
         self.node_id = node_id
@@ -337,6 +341,7 @@ class NexusCloudCoordinator:
         self.sim_gbps = float(sim_gbps)
         self.sim_rtt_ms = float(sim_rtt_ms)
         self.max_payload_bytes = int(max_payload_bytes)
+        self.sealed_shm_imm = bool(sealed_shm_imm)
         self._req_seq: int = 1
         self._req_traffic_kind: dict[tuple[str, int], str] = {}
 
@@ -468,6 +473,7 @@ class NexusCloudCoordinator:
         traffic_kind: str | None = None,
         model_id: str | None = None,
         _shm_ref_override: tuple[bytes, memoryview] | None = None,
+        _shm_sealed: bool = False,
         _shm_consumer: Callable[[bytes | memoryview], Any] | None = None,
         _raise_on_err: bool = True,
     ) -> tuple[Nxc2Header, Any]:
@@ -488,10 +494,14 @@ class NexusCloudCoordinator:
         local_tx_slab: ShmRingSlab | None = None
         local_tx_gen: int | None = None
 
+        req_shm_sealed = False
         if _shm_ref_override is not None:
             eff_ctrl |= FLAG_SHM_REF
             eff_payload, mac_data = _shm_ref_override
             eff_parts = None
+            if _shm_sealed:
+                req_shm_sealed = True
+                mac_data = None
         elif peer.same_host and op == OP_NXAR_PUT:
             src_parts = (
                 tuple(p for p in payload_parts if p)
@@ -525,6 +535,7 @@ class NexusCloudCoordinator:
             n_routes=n_routes,
             aux_u64=aux_u64,
             ctrl_flags=eff_ctrl,
+            shm_sealed=req_shm_sealed,
             session_key=use_session_key,
             mac_scheme=use_scheme,
             nonce=req_nonce,
@@ -624,7 +635,10 @@ class NexusCloudCoordinator:
                 nonlocal resolved_shm, rx_shm_slab, rx_shm_off
                 if not rsp_hdr.is_shm_ref:
                     return None
-                s_name, s_off, s_len = unpack_shm_ref(body_ref)
+                if rsp_hdr.is_shm_sealed:
+                    s_name, s_off, s_len, _s_gen = unpack_shm_sealed_ref(body_ref)
+                else:
+                    s_name, s_off, s_len = unpack_shm_ref(body_ref)
                 rx_shm_slab = open_cached_shm(
                     self._shm_rx_cache, s_name, peer_boot_id=peer.peer_boot_id or None
                 )
@@ -632,6 +646,9 @@ class NexusCloudCoordinator:
                 resolved_shm = rx_shm_slab.read_view(s_off, s_len)
                 return resolved_shm
 
+            rsp_sealed_ok = bool(
+                rsp_hdr.is_shm_sealed and rsp_hdr.is_shm_ref and peer.same_host and self.sealed_shm_imm
+            )
             if use_session_key is not None and rsp_hdr.is_signed:
                 unwrapped, ok = verify_frame_payload(
                     rsp_body,
@@ -642,13 +659,17 @@ class NexusCloudCoordinator:
                     require_signed=True,
                     zero_copy=True,
                     mac_data_resolver=_resolve_rsp_mac if rsp_hdr.is_shm_ref else None,
+                    sealed_shm_ref=rsp_sealed_ok,
                 )
                 if not ok:
                     raise PermissionError(f"Invalid response MAC from peer {peer.node_id}")
                 rsp_body = unwrapped
             if rsp_hdr.is_shm_ref:
                 if resolved_shm is None:
-                    s_name, s_off, s_len = unpack_shm_ref(rsp_body)
+                    if rsp_hdr.is_shm_sealed:
+                        s_name, s_off, s_len, _s_gen = unpack_shm_sealed_ref(rsp_body)
+                    else:
+                        s_name, s_off, s_len = unpack_shm_ref(rsp_body)
                     rx_shm_slab = open_cached_shm(
                         self._shm_rx_cache, s_name, peer_boot_id=peer.peer_boot_id or None
                     )
@@ -943,7 +964,10 @@ class NexusCloudCoordinator:
                 off, sz, shared_tx_gen = slot
                 shared_tx_slab = slab
                 # Write SHM slot once; _rpc still authenticates each replica with its own (req_id, nonce, aad, session_key).
-                shm_override = (pack_shm_ref(slab.name, off, sz), slab.read_view(off, sz))
+                if self.sealed_shm_imm:
+                    shm_override = (pack_shm_sealed_ref(slab.name, off, sz, shared_tx_gen), slab.read_view(off, sz))
+                else:
+                    shm_override = (pack_shm_ref(slab.name, off, sz), slab.read_view(off, sz))
         try:
             await asyncio.gather(
                 *(
@@ -955,6 +979,7 @@ class NexusCloudCoordinator:
                         traffic_kind="upload",
                         model_id=model_id,
                         _shm_ref_override=shm_override if self.peers[nid].same_host else None,
+                        _shm_sealed=bool(self.sealed_shm_imm and shm_override is not None and self.peers[nid].same_host),
                     )
                     for nid in targets
                 )

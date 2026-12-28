@@ -298,8 +298,53 @@ class GlobalBudgetManager:
                 self._l1_by_ns[key[0]] = max(0, self._l1_by_ns.get(key[0], 0) - old[0])
 
     def notify_l2_delta(self, delta_bytes: int) -> None:
+        evict_targets: list[tuple[Any, int]] = []
         with self._lock:
             self._l2_used_bytes = max(0, self._l2_used_bytes + int(delta_bytes))
+            if self.max_l2_bytes > 0 and self._l2_used_bytes > self.max_l2_bytes:
+                need = self._l2_used_bytes - self.max_l2_bytes
+                for stores in self._stores.values():
+                    for st in stores:
+                        if getattr(st, "_l2_used_bytes", 0) > 0:
+                            evict_targets.append((st, need))
+        if evict_targets:
+            rem = evict_targets[0][1]
+            for st, _ in evict_targets:
+                if rem <= 0:
+                    break
+                l2 = getattr(st, "_l2", None)
+                if not l2:
+                    continue
+                freed = 0
+                while rem > 0 and l2:
+                    _pid, ev = l2.popitem(last=False)
+                    eb = len(ev[1])
+                    st._l2_used_bytes = max(0, st._l2_used_bytes - eb)
+                    freed += eb
+                    rem -= eb
+                if freed > 0:
+                    with self._lock:
+                        self._l2_used_bytes = max(0, self._l2_used_bytes - freed)
+                        self._evictions += 1
+
+    def check_and_enforce_pinned_ratio(self) -> bool:
+        """Return True when aggregate pinned L1 ratio is within ``max_pinned_ratio``."""
+        if self.max_pinned_ratio >= 1.0:
+            return True
+        with self._lock:
+            total_l1 = len(self._l1_entries)
+            if total_l1 == 0:
+                return True
+            stores_snap = [st for lst in self._stores.values() for st in lst]
+        total_pinned = 0
+        for st in stores_snap:
+            vault = getattr(st, "vault", None)
+            if vault is not None:
+                try:
+                    total_pinned += int(vault.stats().get("pinned_pages", 0))
+                except Exception:
+                    pass
+        return (float(total_pinned) / float(max(1, total_l1))) <= self.max_pinned_ratio
 
     def notify_async_delta(self, delta_bytes: int) -> None:
         with self._lock:
@@ -308,10 +353,13 @@ class GlobalBudgetManager:
     def evict_to_target(
         self, bytes_needed: int, *, exclude_ns: Optional[str] = None
     ) -> int:
-        """Evict LRU L1 entries respecting soft ``min_l1_bytes`` and vault ``pin_count > 0``."""
+        """Evict LRU L1 entries respecting soft ``min_l1_bytes``, ``max_pinned_ratio``, and vault ``pin_count > 0``."""
         target = max(0, int(bytes_needed))
         if target <= 0:
             return 0
+        respect_pin = True
+        if self.max_pinned_ratio < 1.0 and not self.check_and_enforce_pinned_ratio():
+            respect_pin = False
         reclaimed = 0
         for respect_min in (True, False):
             if reclaimed >= target:
@@ -329,7 +377,13 @@ class GlobalBudgetManager:
             for key, nb, cb in candidates:
                 if reclaimed >= target:
                     break
-                freed = int(cb(key[2]) or 0)
+                if respect_pin:
+                    freed = int(cb(key[2]) or 0)
+                else:
+                    try:
+                        freed = int(cb(key[2], respect_pin=False) or 0)
+                    except TypeError:
+                        freed = int(cb(key[2]) or 0)
                 if freed > 0:
                     reclaimed += freed
                     with self._lock:
@@ -346,7 +400,21 @@ class GlobalBudgetManager:
         vstats = vault.stats()
         slab_b = int(vstats["slab_bytes"])
         dead_r = float(vstats["dead_ratio"])
-        over_cap = (self.max_disk_bytes > 0 and slab_b > self.max_disk_bytes) or (
+        # Aggregate slab_bytes across ALL unique registered vaults for max_disk_bytes!
+        seen_vaults: set[int] = {id(vault)}
+        agg_slab_bytes = slab_b
+        with self._lock:
+            stores_snap = [st for lst in self._stores.values() for st in lst]
+        for st in stores_snap:
+            sv = getattr(st, "vault", None)
+            if sv is None or id(sv) in seen_vaults:
+                continue
+            seen_vaults.add(id(sv))
+            try:
+                agg_slab_bytes += int(sv.stats()["slab_bytes"])
+            except Exception:
+                pass
+        over_cap = (self.max_disk_bytes > 0 and agg_slab_bytes > self.max_disk_bytes) or (
             slab_b > vault.l3_quota_bytes
         )
         if not over_cap and dead_r < float(auto_compact_dead_ratio):
@@ -399,6 +467,7 @@ class DiskContextConfig:
     auto_cleanup_temp: bool = True
     compression_profile: str = PROFILE_BALANCED
     auto_compact_dead_ratio: float = 0.35
+    background_compact: bool = True
     async_write_behind: bool = False
     model_id: Optional[str] = None
     dedup_scope: str = "namespace"
@@ -432,6 +501,7 @@ class DiskContextConfig:
         self.prefetch_workers = max(1, int(self.prefetch_workers))
         self.checkpoint_interval = max(1, int(self.checkpoint_interval))
         self.auto_compact_dead_ratio = max(0.0, min(1.0, float(self.auto_compact_dead_ratio)))
+        self.background_compact = bool(self.background_compact)
         self.async_write_behind = bool(self.async_write_behind)
         self.max_l1_bytes = max(0, int(self.max_l1_bytes))
         self.max_async_bytes = max(0, int(self.max_async_bytes))
@@ -895,6 +965,8 @@ class DiskContextStore:
                 dedup_scope=self.config.dedup_scope,
                 max_async_bytes=eff_max_async,
                 budget_manager=self._budget_manager,
+                background_compact=self.config.background_compact,
+                auto_compact_dead_ratio=self.config.auto_compact_dead_ratio,
             )
             self._owns_vault = True
 
@@ -1278,7 +1350,7 @@ class DiskContextStore:
                 self.layer_idx,
                 page_id,
                 nb,
-                lambda pid: self._evict_l1_page(pid, respect_pin=True),
+                lambda pid, respect_pin=True: self._evict_l1_page(pid, respect_pin=respect_pin),
             )
         while len(self._l1) > self.config.ram_pages or (
             self.config.max_l1_bytes > 0 and self._l1_bytes > self.config.max_l1_bytes and len(self._l1) > 1
@@ -1293,6 +1365,8 @@ class DiskContextStore:
         self, page_id: int, entry: Optional[tuple[np.ndarray, np.ndarray]] = None
     ) -> tuple[np.ndarray, np.ndarray]:
         self._l1.move_to_end(page_id)
+        if self._budget_manager is not None:
+            self._budget_manager.notify_l1_touch(self._l1_ns_key, self.layer_idx, page_id)
         self.pages_read_from_l1 += 1
         if entry is None:
             entry = self._l1[page_id]
@@ -1322,6 +1396,8 @@ class DiskContextStore:
         self, page_id: int, entry: Optional[tuple[np.ndarray, np.ndarray]] = None
     ) -> tuple[np.ndarray, np.ndarray]:
         self._l1.move_to_end(page_id)
+        if self._budget_manager is not None:
+            self._budget_manager.notify_l1_touch(self._l1_ns_key, self.layer_idx, page_id)
         self.pages_read_from_l1 += 1
         if entry is None:
             entry = self._l1[page_id]
@@ -1563,6 +1639,10 @@ class DiskContextStore:
             and self.mode == MODE_BF16_EXACT
             and self._l2_budget_bytes == 0
         )
+        # Pre-size metadata buffer once before the loop for large appends.
+        est_pages = (self._tail_tokens + T) // self.page_size + (1 if flush_partial else 0)
+        if est_pages > 0:
+            self._meta.ensure_room(est_pages)
         deferred_batch: list[tuple[int, np.ndarray, np.ndarray, bool]] = []
         spilled_pids: list[int] = []
         full_spilled_pids: list[int] = []
@@ -1610,8 +1690,8 @@ class DiskContextStore:
                 self._num_tokens += take
                 if take == self.page_size:
                     start_tok = self._num_tokens - self.page_size
-                    k_c = np.ascontiguousarray(k_sl)
-                    v_c = np.ascontiguousarray(v_sl)
+                    k_c = k_sl if k_sl.flags.c_contiguous else np.ascontiguousarray(k_sl)
+                    v_c = v_sl if v_sl.flags.c_contiguous else np.ascontiguousarray(v_sl)
                     if use_deferred_batch:
                         deferred_batch.append((start_tok, k_c, v_c, True))
                     else:
@@ -1619,8 +1699,8 @@ class DiskContextStore:
                         spilled_pids.append(pid)
                         full_spilled_pids.append(pid)
                 else:
-                    self._tail_k = np.ascontiguousarray(k_sl).copy()
-                    self._tail_v = np.ascontiguousarray(v_sl).copy()
+                    self._tail_k = (k_sl if k_sl.flags.c_contiguous else np.ascontiguousarray(k_sl)).copy()
+                    self._tail_v = (v_sl if v_sl.flags.c_contiguous else np.ascontiguousarray(v_sl)).copy()
                     self._tail_is_bf16_u16 = self._tail_k.dtype == np.uint16
                     self._tail_tokens = take
 
@@ -2492,8 +2572,11 @@ class DiskContextStore:
                 if lib is not None and hasattr(lib, "nexus_disk_kv_attend64_masked_f32"):
                     total_q = H_q * Q
                     q_words = (total_q + 63) // 64
-                    page_to_pos = {pi: idx for idx, pi in enumerate(sorted_u)}
-                    page_q_mask = np.zeros((len(sorted_u), q_words), dtype=np.uint64)
+                    n_u = len(sorted_u)
+                    max_p = sorted_u[-1] + 1
+                    p_lut = np.full(max_p, -1, dtype=np.int32)
+                    p_lut[np.asarray(sorted_u, dtype=np.int64)] = np.arange(n_u, dtype=np.int32)
+                    page_q_mask = np.zeros((n_u, q_words), dtype=np.uint64)
                     for keep_sets in per_kv_keep.values():
                         for (hh, qi), kset in keep_sets.items():
                             if not kset:
@@ -2501,8 +2584,8 @@ class DiskContextStore:
                             q_idx = hh * Q + qi
                             wi = q_idx >> 6
                             bit = np.uint64(1 << (q_idx & 63))
-                            for pi in kset:
-                                page_q_mask[page_to_pos[pi], wi] |= bit
+                            pos_arr = p_lut[np.fromiter(kset, dtype=np.int64, count=len(kset))]
+                            np.bitwise_or.at(page_q_mask[:, wi], pos_arr, bit)
                     can_native = True
             if can_native:
                 native_out = self._try_native_disk_kv_attend_f32(
@@ -2939,6 +3022,9 @@ class DiskContextStore:
         self._tail_tokens = 0
         self._tail_is_bf16_u16 = False
         self._num_tokens = 0
+        if self._budget_manager is not None and self._l1:
+            for ev_pid in list(self._l1.keys()):
+                self._budget_manager.notify_l1_remove(self._l1_ns_key, self.layer_idx, ev_pid)
         self._l1.clear()
         self._l1_bytes = 0
         self._l1_f32.clear()
@@ -3081,6 +3167,8 @@ class MultiLayerDiskContext:
             dedup_scope=self.config.dedup_scope,
             max_async_bytes=eff_max_async,
             budget_manager=self.config.budget_manager,
+            background_compact=self.config.background_compact,
+            auto_compact_dead_ratio=self.config.auto_compact_dead_ratio,
         )
         self.radix: Optional[DiskPrefixRadixTree] = None
         if self.config.enable_radix:
@@ -3174,11 +3262,14 @@ class MultiLayerDiskContext:
     ) -> dict[str, Any]:
         """Atomically compact the shared ``LbaKvVault`` across all layers."""
         ratio = self.config.auto_compact_dead_ratio if min_dead_ratio is None else min_dead_ratio
-        return self.vault.compact_vault(
+        res = self.vault.compact_vault(
             min_dead_ratio=ratio,
             verify_crc=verify_crc,
             fsync=fsync,
         )
+        for store in self.layers:
+            store._apply_ready_stats()
+        return res
 
     def flush_to_disk(self) -> None:
         for store in self.layers:

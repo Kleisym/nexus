@@ -118,6 +118,55 @@ int32_t ggml_nexus_try_head_topk_q4_0_4x4(
     NexusHeadStats* out_stats_or_null
 );
 
+/* Certified exact Q4_0_4X4 LM-head Top-K v2 (hybrid ORTHO + OUTLIER_GROUPS, 0 extra weight RAM).
+ * Returns 1=executed, 0=fallback (cols%32 != 0 or bad args), <0=err.
+ */
+int32_t ggml_nexus_try_head_topk_q4_0_4x4_v2(
+    const void* w_q4_0_4x4,
+    uint32_t vocab_size,
+    uint32_t cols,
+    const NexusQ4HeadIndex* idx_or_null,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+);
+
+/* Gate-first activation-sparse Q4_0_4X4 SwiGLU FFN (W_gate/W_up in 4x4, W_down_cols in Q4_0).
+ * Returns 1=executed, 0=fallback (hidden%32 != 0), <0=err.
+ */
+int32_t ggml_nexus_try_sparse_ffn_q4_0_4x4(
+    const void* w_gate_4x4,
+    const void* w_up_4x4,
+    const void* w_down_cols_q4_0,
+    const float* up_row_norms_or_null,
+    uint32_t hidden,
+    uint32_t inter,
+    const float* x_f32,
+    uint32_t M,
+    float tau_gate,
+    float tau_out,
+    float* y_f32,
+    uint64_t* out_active_neurons_or_null
+);
+
+/* L2-tiled full-layer fused Q4_0_4X4 Gate+Up+SwiGLU -> act_q8 -> Down FFN in one dispatch.
+ * Returns 1=executed, 0=fallback (hidden%32 != 0 or inter%32 != 0), <0=err.
+ */
+int32_t ggml_nexus_try_q4_0_4x4_ffn_full_f32(
+    const void* w_gate_4x4,
+    const void* w_up_4x4,
+    const void* w_down_4x4,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t act_flags,
+    float* out_y_f32
+);
+
 /* Fused Q4_0_4X4 Gate+Up+SwiGLU FFN projection (1x activation quant, 1x pool dispatch).
  * Returns 1=executed, 0=fallback (hidden%32 != 0), <0=err.
  */

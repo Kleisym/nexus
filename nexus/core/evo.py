@@ -98,17 +98,19 @@ class HyperSamMemory:
             return
         ints = [int(t) for t in tokens]
         if update_persistent:
-            if self.live_sam.using_native:
+            using_nat = bool(self.live_sam.using_native)
+            if using_nat:
                 self.live_sam.ngram_record(ints)
-            prev = list(self.live_sam.tail3)
-            for ti in ints:
-                if len(prev) >= 2:
-                    self._bump_ngram(self.ngram2, self._ngram2_best, (prev[-2], prev[-1]), ti)
-                    if len(prev) >= 3:
-                        self._bump_ngram(self.ngram3, self._ngram3_best, (prev[-3], prev[-2], prev[-1]), ti)
-                prev.append(ti)
-                if len(prev) > 3:
-                    del prev[:-3]
+            if not using_nat or self.persist_path is not None or not self._native_ngram_synced:
+                prev = list(self.live_sam.tail3)
+                for ti in ints:
+                    if len(prev) >= 2:
+                        self._bump_ngram(self.ngram2, self._ngram2_best, (prev[-2], prev[-1]), ti)
+                        if len(prev) >= 3:
+                            self._bump_ngram(self.ngram3, self._ngram3_best, (prev[-3], prev[-2], prev[-1]), ti)
+                    prev.append(ti)
+                    if len(prev) > 3:
+                        del prev[:-3]
         self.live_sam.extend_many(ints)
 
     def propose_chain(
@@ -144,10 +146,11 @@ class HyperSamMemory:
             ctx.append(nxt)
         return out, ("persistent_ngram" if out else "none")
 
-    def save(self, path: str | None = None) -> None:
-        p = path or self.persist_path
-        if not p:
+    def save(self, path: str | os.PathLike[str] | None = None) -> None:
+        raw_p = path or self.persist_path
+        if not raw_p:
             return
+        p = os.fspath(raw_p)
         parent = os.path.dirname(p)
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -159,6 +162,36 @@ class HyperSamMemory:
         with open(tmp, "w", encoding="utf-8") as fp:
             json.dump(data, fp)
         os.replace(tmp, p)
+
+    def _sync_native_ngrams(self) -> bool:
+        if not self.live_sam.using_native or not self.live_sam.native_handle:
+            return False
+        from .. import native_ffi as _ffi
+
+        fn_load = getattr(_ffi, "spec_ngram_load_kv", None)
+        if not callable(fn_load):
+            return False
+        ok = True
+        for key_len, tbl in ((2, self.ngram2), (3, self.ngram3)):
+            if not tbl:
+                continue
+            keys_list: list[int] = []
+            vals_list: list[int] = []
+            cnts_list: list[int] = []
+            for k_tup, d in tbl.items():
+                for tk, cnt in d.items():
+                    c_i = int(cnt)
+                    if c_i <= 0:
+                        continue
+                    keys_list.extend(int(x) for x in k_tup)
+                    vals_list.append(int(tk))
+                    cnts_list.append(c_i)
+            if vals_list:
+                rc = int(fn_load(self.live_sam.native_handle, keys_list, key_len, vals_list, cnts_list))
+                if rc != 0:
+                    ok = False
+        self._native_ngram_synced = ok
+        return ok
 
     def load(self, path: str) -> None:
         with open(path, "r", encoding="utf-8") as fp:
@@ -178,6 +211,7 @@ class HyperSamMemory:
             if d3:
                 bt, bc = max(d3.items(), key=lambda kv: kv[1])
                 self._ngram3_best[(a, b, c)] = (int(bt), int(bc), int(sum(d3.values())))
+        self._sync_native_ngrams()
 
 
 # ---------------------------------------------------------------------------

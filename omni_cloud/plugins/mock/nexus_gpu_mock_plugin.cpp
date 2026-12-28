@@ -3,8 +3,10 @@
 // BF16-IO, async split, device buffers, and peer-to-peer copy across 2 virtual devices.
 
 #include "cloud/nexus_gpu_plugin_abi.h"
+#include "klt3/nexus_bf16_x12.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -154,12 +156,14 @@ static int32_t mk_summary(void* raw, NexusGpuDeviceSummaryC* out) {
     out->vram_budget_bytes = c->vram_budget;
     out->vram_used_bytes = c->vram_used;
     out->gemm_calls = c->gemm_calls;
-    out->capabilities = NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_BF16_IO | NEXUS_GPU_CAP_ASYNC_SPLIT | NEXUS_GPU_CAP_P2P_DIRECT;
+    out->capabilities = NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_BF16_IO | NEXUS_GPU_CAP_FUSED_FFN |
+                        NEXUS_GPU_CAP_FFN_CHAIN | NEXUS_GPU_CAP_ASYNC_SPLIT | NEXUS_GPU_CAP_P2P_DIRECT;
     return 1;
 }
 
 static uint64_t mk_capabilities(void*) {
-    return NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_BF16_IO | NEXUS_GPU_CAP_ASYNC_SPLIT | NEXUS_GPU_CAP_P2P_DIRECT;
+    return NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_BF16_IO | NEXUS_GPU_CAP_FUSED_FFN |
+           NEXUS_GPU_CAP_FFN_CHAIN | NEXUS_GPU_CAP_ASYNC_SPLIT | NEXUS_GPU_CAP_P2P_DIRECT;
 }
 static void mk_flush(void*) {}
 static void mk_finish(void*) {}
@@ -185,9 +189,74 @@ static int32_t mk_put_bf16(void* raw, uint64_t tid, const uint16_t* src, uint32_
     return 1;
 }
 
-static int32_t mk_put_nx12(void*, uint64_t, const uint8_t*, size_t, char* err_buf, uint32_t err_cap) {
-    set_err(err_buf, err_cap, "Mock plugin put_tensor_nx12 not supported (use put_tensor_bf16)");
-    return 0;
+static int32_t mk_put_nx12(void* raw, uint64_t tid, const uint8_t* blob, size_t bytes, char* err_buf, uint32_t err_cap) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c || !blob || bytes < sizeof(nexus::klt3::NexusX12MatHeader)) {
+        set_err(err_buf, err_cap, "Mock put_tensor_nx12: invalid blob");
+        return 0;
+    }
+    nexus::klt3::NexusX12MatHeader hdr{};
+    std::memcpy(&hdr, blob, sizeof(hdr));
+    if (hdr.rows == 0u || hdr.cols == 0u || (hdr.cols % 32u) != 0u) {
+        set_err(err_buf, err_cap, "Mock put_tensor_nx12: invalid shape");
+        return 0;
+    }
+    const size_t pa_b = static_cast<size_t>(hdr.rows) * hdr.cols;
+    const size_t pb_b = static_cast<size_t>(hdr.rows) * (hdr.cols / 2u);
+    if (static_cast<size_t>(hdr.plane_a_off) > bytes || pa_b > bytes - static_cast<size_t>(hdr.plane_a_off) ||
+        static_cast<size_t>(hdr.plane_b_off) > bytes || pb_b > bytes - static_cast<size_t>(hdr.plane_b_off)) {
+        set_err(err_buf, err_cap, "Mock put_tensor_nx12: truncated plane payload");
+        return 0;
+    }
+    if (hdr.n_esc > 0u) {
+        const size_t ero_b = (static_cast<size_t>(hdr.rows) + 1u) * 4u;
+        if (static_cast<size_t>(hdr.esc_row_off_off) > bytes || ero_b > bytes - static_cast<size_t>(hdr.esc_row_off_off) ||
+            static_cast<size_t>(hdr.esc_delta_off) > bytes || static_cast<size_t>(hdr.n_esc) > bytes - static_cast<size_t>(hdr.esc_delta_off)) {
+            set_err(err_buf, err_cap, "Mock put_tensor_nx12: truncated escape payload");
+            return 0;
+        }
+    }
+    std::vector<uint16_t> decoded(static_cast<size_t>(hdr.rows) * hdr.cols, 0u);
+    const uint8_t* src_pa = blob + hdr.plane_a_off;
+    const uint8_t* src_pb = blob + hdr.plane_b_off;
+    const uint8_t* ero_bytes = (hdr.n_esc > 0u) ? (blob + hdr.esc_row_off_off) : nullptr;
+    const uint8_t* ed = (hdr.n_esc > 0u) ? (blob + hdr.esc_delta_off) : nullptr;
+    const uint32_t n_blk = hdr.cols / 32u;
+    for (uint32_t r = 0u; r < hdr.rows; ++r) {
+        uint32_t es = 0u, ee = 0u;
+        if (ero_bytes) {
+            std::memcpy(&es, ero_bytes + static_cast<size_t>(r) * 4u, 4u);
+            std::memcpy(&ee, ero_bytes + static_cast<size_t>(r + 1u) * 4u, 4u);
+            if (ee > hdr.n_esc || es > ee) {
+                set_err(err_buf, err_cap, "Mock put_tensor_nx12: invalid escape CSR offsets");
+                return 0;
+            }
+        }
+        uint32_t cur = es;
+        const uint8_t* pa_row = src_pa + static_cast<size_t>(r) * hdr.cols;
+        const uint8_t* pb_row = src_pb + static_cast<size_t>(r) * (hdr.cols / 2u);
+        uint16_t* dst = decoded.data() + static_cast<size_t>(r) * hdr.cols;
+        for (uint32_t b = 0u; b < n_blk; ++b) {
+            const uint32_t cbase = b * 32u;
+            const uint8_t* pab = pa_row + cbase;
+            const uint8_t* pbb = pb_row + b * 16u;
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                const uint8_t a0 = pab[j];
+                const uint8_t e4 = (a0 >> 3u) & 0x0Fu;
+                const uint8_t exp8 = (e4 == 15u && cur < ee) ? ed[cur++] : hdr.exp_lut16[e4];
+                const uint8_t mlo0 = pbb[j] & 0x0Fu;
+                dst[cbase + j] = static_cast<uint16_t>(((a0 & 0x80u) << 8u) | (static_cast<uint16_t>(exp8) << 7u) | ((a0 & 0x07u) << 4u) | mlo0);
+            }
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                const uint8_t a1 = pab[j + 16u];
+                const uint8_t e4 = (a1 >> 3u) & 0x0Fu;
+                const uint8_t exp8 = (e4 == 15u && cur < ee) ? ed[cur++] : hdr.exp_lut16[e4];
+                const uint8_t mlo1 = (pbb[j] >> 4u) & 0x0Fu;
+                dst[cbase + j + 16u] = static_cast<uint16_t>(((a1 & 0x80u) << 8u) | (static_cast<uint16_t>(exp8) << 7u) | ((a1 & 0x07u) << 4u) | mlo1);
+            }
+        }
+    }
+    return mk_put_bf16(raw, tid, decoded.data(), hdr.rows, hdr.cols, err_buf, err_cap);
 }
 
 static int32_t mk_has_tensor(void* raw, uint64_t tid) {
@@ -555,6 +624,342 @@ static int32_t mk_lin_q_bf16io(void* raw, uint64_t tid, const uint16_t* xb, uint
     return 1;
 }
 
+struct MockLayerDesc {
+    uint64_t ln1_buf;
+    uint64_t ln2_buf;
+    uint64_t qkv_tid;
+    uint64_t qkv_bias_buf;
+    uint64_t q_tid;
+    uint64_t k_tid;
+    uint64_t v_tid;
+    uint64_t o_tid;
+    uint64_t qb_buf;
+    uint64_t kb_buf;
+    uint64_t vb_buf;
+    uint64_t gate_up_tid;
+    uint64_t gate_tid;
+    uint64_t up_tid;
+    uint64_t down_tid;
+    uint64_t kc_buf;
+    uint64_t vc_buf;
+};
+
+struct MockWorkDesc {
+    uint64_t d_x;
+    uint64_t d_norm;
+    uint64_t d_q;
+    uint64_t d_k;
+    uint64_t d_v;
+    uint64_t d_attn;
+    uint64_t d_gate;
+    uint64_t d_up;
+    uint64_t d_logits;
+    uint64_t final_norm_buf;
+    uint64_t lm_head_tid;
+    uint32_t H;
+    uint32_t F;
+    uint32_t V;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t max_seq;
+    float eps;
+    float rope_theta;
+};
+
+static bool mk_lin_any_locked(MockCtx* c, uint64_t tid, const float* x, float* y,
+                              uint32_t M, uint32_t N, uint32_t K,
+                              uint32_t row_off, const float* bias, bool add_to_y) noexcept {
+    auto it = c->tensors.find(tid);
+    if (it != c->tensors.end()) {
+        if (row_off + N > it->second.rows || it->second.cols != K) return false;
+        const float* b = bias ? bias : (it->second.bias.size() >= row_off + N ? (it->second.bias.data() + row_off) : nullptr);
+        for (uint32_t m = 0u; m < M; ++m) {
+            const float* xr = x + static_cast<size_t>(m) * K;
+            float* yr = y + static_cast<size_t>(m) * N;
+            for (uint32_t r = 0u; r < N; ++r) {
+                const float* wr = it->second.w_f32.data() + static_cast<size_t>(row_off + r) * K;
+                double acc = b ? static_cast<double>(b[r]) : 0.0;
+                for (uint32_t k = 0u; k < K; ++k) acc += static_cast<double>(xr[k]) * wr[k];
+                yr[r] = add_to_y ? (yr[r] + static_cast<float>(acc)) : static_cast<float>(acc);
+            }
+        }
+        c->gemm_calls++;
+        return true;
+    }
+    auto iq = c->quant_tensors.find(tid);
+    if (iq != c->quant_tensors.end()) {
+        const auto& qt = iq->second;
+        if (row_off + N > qt.rows || qt.cols != K) return false;
+        const uint32_t nb = K / 32u;
+        const size_t blk_b = (qt.qtype == 2) ? 18u : 34u;
+        const size_t row_b = static_cast<size_t>(nb) * blk_b;
+        for (uint32_t m = 0u; m < M; ++m) {
+            const float* xr = x + static_cast<size_t>(m) * K;
+            float* yr = y + static_cast<size_t>(m) * N;
+            for (uint32_t r = 0u; r < N; ++r) {
+                const uint8_t* rp = qt.raw.data() + static_cast<size_t>(row_off + r) * row_b;
+                double acc = bias ? static_cast<double>(bias[r]) : 0.0;
+                for (uint32_t b = 0u; b < nb; ++b) {
+                    const uint8_t* bp = rp + static_cast<size_t>(b) * blk_b;
+                    const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
+                    const float d = f16_to_f32(dh);
+                    const uint32_t col0 = b * 32u;
+                    double blk = 0.0;
+                    if (qt.qtype == 2) {
+                        for (uint32_t j = 0u; j < 16u; ++j) {
+                            const uint8_t q = bp[2u + j];
+                            blk += static_cast<double>(static_cast<int>(q & 0x0Fu) - 8) * xr[col0 + j];
+                            blk += static_cast<double>(static_cast<int>(q >> 4u) - 8) * xr[col0 + j + 16u];
+                        }
+                    } else {
+                        const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2u);
+                        for (uint32_t j = 0u; j < 32u; ++j) blk += static_cast<double>(qs[j]) * xr[col0 + j];
+                    }
+                    acc += static_cast<double>(d) * blk;
+                }
+                yr[r] = add_to_y ? (yr[r] + static_cast<float>(acc)) : static_cast<float>(acc);
+            }
+        }
+        c->gemm_calls++;
+        return true;
+    }
+    return false;
+}
+
+static void mk_rmsnorm_rows(const float* x, const float* w, float* out, uint32_t M, uint32_t H, float eps) noexcept {
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float* xr = x + static_cast<size_t>(m) * H;
+        float* yr = out + static_cast<size_t>(m) * H;
+        double ss = 0.0;
+        for (uint32_t i = 0u; i < H; ++i) ss += static_cast<double>(xr[i]) * xr[i];
+        const float ir = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(H)) + eps);
+        for (uint32_t i = 0u; i < H; ++i) yr[i] = xr[i] * ir * (w ? w[i] : 1.0f);
+    }
+}
+
+static inline float mk_silu(float g) noexcept {
+    const float ng = std::max(-88.0f, std::min(88.0f, -g));
+    return g / (1.0f + std::exp(ng));
+}
+
+static int32_t mk_ffn_chain_impl(void* raw, const uint64_t* gate_tids, const uint64_t* up_tids, const uint64_t* down_tids,
+                                 const uint64_t* d_norm_w_bufs, const float* const* norm_w_hosts,
+                                 uint32_t num_layers, uint32_t M, uint32_t H, uint32_t F, float eps,
+                                 const float* x_in, float* x_out, bool io_bf16, char* err_buf, uint32_t err_cap) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c || !gate_tids || !down_tids || !x_in || !x_out || num_layers == 0u || M == 0u || H == 0u || F == 0u) {
+        set_err(err_buf, err_cap, "Mock ffn_chain: invalid args");
+        return -1;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    if (!c->ready) { set_err(err_buf, err_cap, "Mock backend not initialized"); return -1; }
+    std::vector<float> x(x_in, x_in + static_cast<size_t>(M) * H);
+    if (io_bf16) for (float& v : x) v = bf16_to_f32(f32_to_bf16_rne(v));
+    std::vector<float> xn(x.size()), g(static_cast<size_t>(M) * F), u(static_cast<size_t>(M) * F);
+    for (uint32_t l = 0u; l < num_layers; ++l) {
+        const float* nw = nullptr;
+        if (d_norm_w_bufs && d_norm_w_bufs[l] != 0ull) {
+            auto iw = c->f32_bufs.find(d_norm_w_bufs[l]);
+            if (iw == c->f32_bufs.end() || iw->second.size() < H) { set_err(err_buf, err_cap, "Mock ffn_chain: bad norm buf"); return -2; }
+            nw = iw->second.data();
+        } else if (norm_w_hosts && norm_w_hosts[l]) {
+            nw = norm_w_hosts[l];
+        }
+        mk_rmsnorm_rows(x.data(), nw, xn.data(), M, H, eps);
+        if (io_bf16) for (float& v : xn) v = bf16_to_f32(f32_to_bf16_rne(v));
+        const uint64_t up_tid = up_tids ? up_tids[l] : 0ull;
+        const bool ok_gu = (up_tid == 0ull)
+            ? (mk_lin_any_locked(c, gate_tids[l], xn.data(), g.data(), M, F, H, 0u, nullptr, false) &&
+               mk_lin_any_locked(c, gate_tids[l], xn.data(), u.data(), M, F, H, F, nullptr, false))
+            : (mk_lin_any_locked(c, gate_tids[l], xn.data(), g.data(), M, F, H, 0u, nullptr, false) &&
+               mk_lin_any_locked(c, up_tid, xn.data(), u.data(), M, F, H, 0u, nullptr, false));
+        if (!ok_gu) { set_err(err_buf, err_cap, "Mock ffn_chain: gate/up failed"); return -2; }
+        for (size_t i = 0u; i < g.size(); ++i) {
+            g[i] = mk_silu(g[i]) * u[i];
+            if (io_bf16) g[i] = bf16_to_f32(f32_to_bf16_rne(g[i]));
+        }
+        if (!mk_lin_any_locked(c, down_tids[l], g.data(), x.data(), M, H, F, 0u, nullptr, true)) {
+            set_err(err_buf, err_cap, "Mock ffn_chain: down failed");
+            return -2;
+        }
+        if (io_bf16) for (float& v : x) v = bf16_to_f32(f32_to_bf16_rne(v));
+    }
+    std::memcpy(x_out, x.data(), x.size() * sizeof(float));
+    return 0;
+}
+
+static int32_t mk_ffn_chain_x12_f32(void* r, const uint64_t* g, const uint64_t* u, const uint64_t* d,
+                                    const uint64_t* dnw, const float* const* nw, uint32_t L, uint32_t M,
+                                    uint32_t H, uint32_t F, float eps, const float* xi, float* xo,
+                                    char* eb, uint32_t ec) {
+    return mk_ffn_chain_impl(r, g, u, d, dnw, nw, L, M, H, F, eps, xi, xo, false, eb, ec);
+}
+static int32_t mk_ffn_chain_x12_bf16(void* r, const uint64_t* g, const uint64_t* u, const uint64_t* d,
+                                     const uint64_t* dnw, const float* const* nw, uint32_t L, uint32_t M,
+                                     uint32_t H, uint32_t F, float eps, const float* xi, float* xo,
+                                     char* eb, uint32_t ec) {
+    return mk_ffn_chain_impl(r, g, u, d, dnw, nw, L, M, H, F, eps, xi, xo, true, eb, ec);
+}
+static int32_t mk_ffn_chain_q_bf16(void* r, const uint64_t* g, const uint64_t* u, const uint64_t* d,
+                                   const uint64_t* dnw, const float* const* nw, uint32_t L, uint32_t M,
+                                   uint32_t H, uint32_t F, float eps, const float* xi, float* xo,
+                                   char* eb, uint32_t ec) {
+    return mk_ffn_chain_impl(r, g, u, d, dnw, nw, L, M, H, F, eps, xi, xo, true, eb, ec);
+}
+
+static int32_t mk_decode_layer_dev(void* raw, const void* layer_desc, const void* work_desc,
+                                   uint32_t pos_start, char* err_buf, uint32_t err_cap) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c || !layer_desc || !work_desc) {
+        set_err(err_buf, err_cap, "Mock decode_layer_dev: null arg");
+        return 0;
+    }
+    const auto* ld = static_cast<const MockLayerDesc*>(layer_desc);
+    const auto* ws = static_cast<const MockWorkDesc*>(work_desc);
+    if (ws->H == 0u || ws->F == 0u || ws->n_heads == 0u || ws->n_kv_heads == 0u ||
+        ws->head_dim == 0u || (ws->head_dim & 1u) != 0u || (ws->n_heads % ws->n_kv_heads) != 0u ||
+        ws->H != ws->n_heads * ws->head_dim || pos_start >= ws->max_seq) {
+        set_err(err_buf, err_cap, "Mock decode_layer_dev: invalid layer dimensions or pos");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    if (!c->ready) { set_err(err_buf, err_cap, "Mock backend not initialized"); return 0; }
+    auto get_f = [&](uint64_t id, size_t need) -> std::vector<float>* {
+        auto it = c->f32_bufs.find(id);
+        return (it != c->f32_bufs.end() && it->second.size() >= need) ? &it->second : nullptr;
+    };
+    const uint32_t kv_dim = ws->n_kv_heads * ws->head_dim;
+    const size_t kv_cache_n = static_cast<size_t>(ws->n_kv_heads) * ws->max_seq * ws->head_dim;
+    auto* bx = get_f(ws->d_x, ws->H);
+    auto* bnorm = get_f(ws->d_norm, ws->H);
+    auto* bq = get_f(ws->d_q, ws->H);
+    auto* bk = get_f(ws->d_k, kv_dim);
+    auto* bv = get_f(ws->d_v, kv_dim);
+    auto* battn = get_f(ws->d_attn, ws->H);
+    auto* bg = get_f(ws->d_gate, ws->F);
+    auto* bu = get_f(ws->d_up, ws->F);
+    auto* ln1 = get_f(ld->ln1_buf, ws->H);
+    auto* ln2 = get_f(ld->ln2_buf, ws->H);
+    auto* kc = get_f(ld->kc_buf, kv_cache_n);
+    auto* vc = get_f(ld->vc_buf, kv_cache_n);
+    if (!bx || !bnorm || !bq || !bk || !bv || !battn || !bg || !bu || !ln1 || !ln2 || !kc || !vc) {
+        set_err(err_buf, err_cap, "Mock decode_layer_dev: missing or undersized FP32 buffer");
+        return 0;
+    }
+
+    mk_rmsnorm_rows(bx->data(), ln1->data(), bnorm->data(), 1u, ws->H, ws->eps);
+    if (ld->qkv_tid != 0ull) {
+        const float* qb = nullptr;
+        const float* kb = nullptr;
+        const float* vb = nullptr;
+        if (ld->qkv_bias_buf != 0ull) {
+            auto* bqkv = get_f(ld->qkv_bias_buf, ws->H + 2u * kv_dim);
+            if (!bqkv) { set_err(err_buf, err_cap, "Mock decode_layer_dev: invalid qkv_bias_buf"); return 0; }
+            qb = bqkv->data();
+            kb = bqkv->data() + ws->H;
+            vb = bqkv->data() + ws->H + kv_dim;
+        }
+        if (!mk_lin_any_locked(c, ld->qkv_tid, bnorm->data(), bq->data(), 1u, ws->H, ws->H, 0u, qb, false) ||
+            !mk_lin_any_locked(c, ld->qkv_tid, bnorm->data(), bk->data(), 1u, kv_dim, ws->H, ws->H, kb, false) ||
+            !mk_lin_any_locked(c, ld->qkv_tid, bnorm->data(), bv->data(), 1u, kv_dim, ws->H, ws->H + kv_dim, vb, false)) {
+            set_err(err_buf, err_cap, "Mock decode_layer_dev: fused qkv projection failed");
+            return 0;
+        }
+    } else {
+        const float* qb = ld->qb_buf ? (get_f(ld->qb_buf, ws->H) ? get_f(ld->qb_buf, ws->H)->data() : nullptr) : nullptr;
+        const float* kb = ld->kb_buf ? (get_f(ld->kb_buf, kv_dim) ? get_f(ld->kb_buf, kv_dim)->data() : nullptr) : nullptr;
+        const float* vb = ld->vb_buf ? (get_f(ld->vb_buf, kv_dim) ? get_f(ld->vb_buf, kv_dim)->data() : nullptr) : nullptr;
+        if (!mk_lin_any_locked(c, ld->q_tid, bnorm->data(), bq->data(), 1u, ws->H, ws->H, 0u, qb, false) ||
+            !mk_lin_any_locked(c, ld->k_tid, bnorm->data(), bk->data(), 1u, kv_dim, ws->H, 0u, kb, false) ||
+            !mk_lin_any_locked(c, ld->v_tid, bnorm->data(), bv->data(), 1u, kv_dim, ws->H, 0u, vb, false)) {
+            set_err(err_buf, err_cap, "Mock decode_layer_dev: separate q/k/v projection failed");
+            return 0;
+        }
+    }
+
+    const uint32_t hd = ws->head_dim >> 1u;
+    const float theta = (ws->rope_theta > 0.0f) ? ws->rope_theta : 10000.0f;
+    for (uint32_t h = 0u; h < ws->n_heads; ++h) {
+        float* qr = bq->data() + static_cast<size_t>(h) * ws->head_dim;
+        for (uint32_t i = 0u; i < hd; ++i) {
+            const float ang = static_cast<float>(pos_start) * std::pow(theta, -2.0f * static_cast<float>(i) / static_cast<float>(ws->head_dim));
+            const float cs = std::cos(ang), sn = std::sin(ang);
+            const float a = qr[i], b = qr[i + hd];
+            qr[i] = a * cs - b * sn;
+            qr[i + hd] = b * cs + a * sn;
+        }
+    }
+    for (uint32_t kv = 0u; kv < ws->n_kv_heads; ++kv) {
+        const float* kr = bk->data() + static_cast<size_t>(kv) * ws->head_dim;
+        const float* vr = bv->data() + static_cast<size_t>(kv) * ws->head_dim;
+        float* kd = kc->data() + (static_cast<size_t>(kv) * ws->max_seq + pos_start) * ws->head_dim;
+        float* vd = vc->data() + (static_cast<size_t>(kv) * ws->max_seq + pos_start) * ws->head_dim;
+        for (uint32_t i = 0u; i < hd; ++i) {
+            const float ang = static_cast<float>(pos_start) * std::pow(theta, -2.0f * static_cast<float>(i) / static_cast<float>(ws->head_dim));
+            const float cs = std::cos(ang), sn = std::sin(ang);
+            const float a = kr[i], b = kr[i + hd];
+            kd[i] = a * cs - b * sn;
+            kd[i + hd] = b * cs + a * sn;
+            vd[i] = vr[i];
+            vd[i + hd] = vr[i + hd];
+        }
+    }
+
+    const uint32_t n_rep = ws->n_heads / ws->n_kv_heads;
+    const float inv_sd = 1.0f / std::sqrt(static_cast<float>(ws->head_dim));
+    std::vector<float> scores(static_cast<size_t>(pos_start) + 1u, 0.0f);
+    for (uint32_t h = 0u; h < ws->n_heads; ++h) {
+        const uint32_t kv = h / n_rep;
+        const float* qr = bq->data() + static_cast<size_t>(h) * ws->head_dim;
+        float m_max = -1e30f;
+        for (uint32_t t = 0u; t <= pos_start; ++t) {
+            const float* kt = kc->data() + (static_cast<size_t>(kv) * ws->max_seq + t) * ws->head_dim;
+            double dot = 0.0;
+            for (uint32_t d = 0u; d < ws->head_dim; ++d) dot += static_cast<double>(qr[d]) * kt[d];
+            scores[t] = static_cast<float>(dot) * inv_sd;
+            if (scores[t] > m_max) m_max = scores[t];
+        }
+        double l_sum = 0.0;
+        for (uint32_t t = 0u; t <= pos_start; ++t) {
+            scores[t] = std::exp(scores[t] - m_max);
+            l_sum += scores[t];
+        }
+        const float inv_l = (l_sum > 0.0) ? static_cast<float>(1.0 / l_sum) : 0.0f;
+        float* ar = battn->data() + static_cast<size_t>(h) * ws->head_dim;
+        for (uint32_t d = 0u; d < ws->head_dim; ++d) {
+            double acc = 0.0;
+            for (uint32_t t = 0u; t <= pos_start; ++t) {
+                const float* vt = vc->data() + (static_cast<size_t>(kv) * ws->max_seq + t) * ws->head_dim;
+                acc += static_cast<double>(scores[t]) * vt[d];
+            }
+            ar[d] = static_cast<float>(acc) * inv_l;
+        }
+    }
+
+    if (!mk_lin_any_locked(c, ld->o_tid, battn->data(), bx->data(), 1u, ws->H, ws->H, 0u, nullptr, true)) {
+        set_err(err_buf, err_cap, "Mock decode_layer_dev: o_proj failed");
+        return 0;
+    }
+
+    mk_rmsnorm_rows(bx->data(), ln2->data(), bnorm->data(), 1u, ws->H, ws->eps);
+    const bool ok_ffn = (ld->gate_up_tid != 0ull)
+        ? (mk_lin_any_locked(c, ld->gate_up_tid, bnorm->data(), bg->data(), 1u, ws->F, ws->H, 0u, nullptr, false) &&
+           mk_lin_any_locked(c, ld->gate_up_tid, bnorm->data(), bu->data(), 1u, ws->F, ws->H, ws->F, nullptr, false))
+        : (mk_lin_any_locked(c, ld->gate_tid, bnorm->data(), bg->data(), 1u, ws->F, ws->H, 0u, nullptr, false) &&
+           mk_lin_any_locked(c, ld->up_tid, bnorm->data(), bu->data(), 1u, ws->F, ws->H, 0u, nullptr, false));
+    if (!ok_ffn) {
+        set_err(err_buf, err_cap, "Mock decode_layer_dev: gate/up projection failed");
+        return 0;
+    }
+    for (uint32_t i = 0u; i < ws->F; ++i) (*bg)[i] = mk_silu((*bg)[i]) * (*bu)[i];
+    if (!mk_lin_any_locked(c, ld->down_tid, bg->data(), bx->data(), 1u, ws->H, ws->F, 0u, nullptr, true)) {
+        set_err(err_buf, err_cap, "Mock decode_layer_dev: down projection failed");
+        return 0;
+    }
+    return 1;
+}
+
 static int32_t mk_can_peer(void* raw, uint32_t peer_idx) {
     auto* c = static_cast<MockCtx*>(raw);
     if (!c || !c->ready || peer_idx >= kMockDeviceCount) return 0;
@@ -641,11 +1046,11 @@ NEXUS_PLUGIN_API int32_t nexus_gpu_plugin_query_v2(uint32_t requested_abi, Nexus
     vt.linear_quant_dev = mk_lin_q_dev;
     vt.has_quant_tensor = mk_has_quant;
     vt.remove_quant_tensor = mk_rm_quant;
-    vt.ffn_chain_bf16_x12_f32_u64 = nullptr;
-    vt.ffn_chain_bf16_x12_bf16io = nullptr;
-    vt.ffn_chain_quant_bf16io = nullptr;
+    vt.ffn_chain_bf16_x12_f32_u64 = mk_ffn_chain_x12_f32;
+    vt.ffn_chain_bf16_x12_bf16io = mk_ffn_chain_x12_bf16;
+    vt.ffn_chain_quant_bf16io = mk_ffn_chain_q_bf16;
     vt.linear_quant_host_bf16io = mk_lin_q_bf16io;
-    vt.decode_layer_dev = nullptr;
+    vt.decode_layer_dev = mk_decode_layer_dev;
     vt.can_access_peer = mk_can_peer;
     vt.p2p_copy_buf = mk_p2p_copy;
 

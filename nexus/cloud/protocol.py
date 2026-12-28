@@ -144,11 +144,12 @@ FLAG_SIGNED = 0x8000
 RESERVED_ENC_MASK = 0x7FFF
 
 # Extra wire-level control flags carried in reserved bits 13..14 (non-colliding with encoding/FLAG_SIGNED).
+FLAG_SHM_SEALED_BIT = 0x1000
 FLAG_PING_COMPACT = 1 << 0
 FLAG_SHM_REF = 1 << 1
 _RESERVED_CTRL_SHIFT = 13
 _RESERVED_CTRL_MASK = 0x6000
-_RESERVED_ENC_ONLY_MASK = 0x1FFF
+_RESERVED_ENC_ONLY_MASK = 0x0FFF
 
 # Authenticated payload tag schemes (1-byte prefix inside signed frame body)
 SIG_SCHEME_HMAC_SHA256 = 0x01
@@ -170,6 +171,7 @@ def is_loopback_ip(ip: str | None) -> bool:
 DEFAULT_SHM_SLAB_BYTES = 2 * 1024 * 1024  # 2 MiB persistent same-host ring
 SHM_THRESHOLD_BYTES = 32 * 1024  # >= 32 KiB
 SHM_REF_STRUCT = struct.Struct("<HII")  # shm_name_len(u16), offset(u32), length(u32)
+SHM_SEALED_REF_STRUCT = struct.Struct("<HIII")  # shm_name_len(u16), offset(u32), length(u32), slot_gen(u32)
 HOST_BOOT_ID = f"{os.getpid()}-{uuid.getnode():x}-{secrets.token_hex(4)}"
 
 _AESGCM_CLS: Any = None
@@ -338,6 +340,22 @@ def unpack_shm_ref(payload: bytes | memoryview) -> tuple[str, int, int]:
     return bytes(mv[SHM_REF_STRUCT.size : end]).decode("ascii"), int(offset), int(length)
 
 
+def pack_shm_sealed_ref(shm_name: str, offset: int, length: int, slot_gen: int) -> bytes:
+    nb = shm_name.encode("ascii")
+    return SHM_SEALED_REF_STRUCT.pack(len(nb), int(offset), int(length), int(slot_gen) & 0xFFFFFFFF) + nb
+
+
+def unpack_shm_sealed_ref(payload: bytes | memoryview) -> tuple[str, int, int, int]:
+    mv = memoryview(payload)
+    if len(mv) < SHM_SEALED_REF_STRUCT.size:
+        raise ValueError("Truncated sealed SHM reference payload")
+    nlen, offset, length, slot_gen = SHM_SEALED_REF_STRUCT.unpack_from(mv, 0)
+    end = SHM_SEALED_REF_STRUCT.size + nlen
+    if end > len(mv):
+        raise ValueError("Truncated sealed SHM reference name")
+    return bytes(mv[SHM_SEALED_REF_STRUCT.size : end]).decode("ascii"), int(offset), int(length), int(slot_gen)
+
+
 _INPROC_SHM_LOCK = threading.Lock()
 _INPROC_SHM_SLABS: dict[str, tuple[str, "ShmRingSlab"]] = {}
 
@@ -358,6 +376,12 @@ class _BorrowedShmSlab:
 
     def mark_slot_free(self, offset: int) -> None:
         self._slab.mark_slot_free(offset)
+
+    def pin_gen(self, gen: int) -> bool:
+        return self._slab.pin_gen(gen)
+
+    def unpin_gen(self, gen: int) -> None:
+        self._slab.unpin_gen(gen)
 
     def read_bytes(self, offset: int, length: int) -> bytes:
         return self._slab.read_bytes(offset, length)
@@ -461,6 +485,8 @@ class ShmRingSlab:
                     if cand._shm is not None and getattr(cand._shm, "buf", None) is not None:
                         cand._cursor = _SHM_SLOT_HDR_BYTES
                         cand._inflight.clear()
+                        cand._slot_pins.clear()
+                        cand._writer_done.clear()
                         cand._closed = False
                         cand._pool_reused = True
                         _register_inproc_shm(cand)
@@ -486,6 +512,8 @@ class ShmRingSlab:
         self._next_gen = 1
         # gen -> (slot_start, slot_end, reader_releases, owner_tag)
         self._inflight: dict[int, tuple[int, int, bool, int]] = {}
+        self._slot_pins: dict[int, int] = {}
+        self._writer_done: set[int] = set()
         self._owner = bool(create)
         self._closed = False
         self._inproc = bool(create and inproc)
@@ -510,10 +538,13 @@ class ShmRingSlab:
             return
         freed: list[int] = []
         for gen, (s_start, _s_end, reader_rel, _owner_tag) in self._inflight.items():
+            if self._slot_pins.get(gen, 0) > 0:
+                continue
             if reader_rel and struct.unpack_from("<I", buf, s_start + _SHM_INUSE_OFF)[0] == 0:
                 freed.append(gen)
         for gen in freed:
             self._inflight.pop(gen, None)
+            self._writer_done.discard(gen)
 
     def write_slot(
         self,
@@ -589,30 +620,62 @@ class ShmRingSlab:
             return None
         return slot[0], slot[1]
 
+    def pin_gen(self, gen: int) -> bool:
+        """Increment refcount pin on an active immutable slot so ring wraparound cannot reuse it."""
+        with self._lock:
+            if self._closed or self._shm is None or self._shm.buf is None:
+                return False
+            if gen not in self._inflight:
+                return False
+            self._slot_pins[gen] = self._slot_pins.get(gen, 0) + 1
+            return True
+
+    def unpin_gen(self, gen: int) -> None:
+        """Release one immutable slot pin; frees the slot when pins reach 0 and writer is done."""
+        with self._lock:
+            cnt = self._slot_pins.get(gen, 0) - 1
+            if cnt > 0:
+                self._slot_pins[gen] = cnt
+                return
+            self._slot_pins.pop(gen, None)
+            if gen in self._writer_done:
+                self._writer_done.discard(gen)
+                rec = self._inflight.pop(gen, None)
+                if rec is not None and not self._closed and self._shm is not None and self._shm.buf is not None:
+                    struct.pack_into("<I", self._shm.buf, rec[0] + _SHM_INUSE_OFF, 0)
+
     def release_gen(self, gen: int) -> None:
         """Release a writer-reserved inflight slot by monotonic generation tag."""
         with self._lock:
+            if self._slot_pins.get(gen, 0) > 0:
+                self._writer_done.add(gen)
+                return
+            self._writer_done.discard(gen)
             rec = self._inflight.pop(gen, None)
-            if rec is not None and not self._closed and self._shm.buf is not None:
+            if rec is not None and not self._closed and self._shm is not None and self._shm.buf is not None:
                 struct.pack_into("<I", self._shm.buf, rec[0] + _SHM_INUSE_OFF, 0)
 
     def release_owner(self, owner_tag: int) -> None:
         """Release all inflight slots owned by a closed connection/tag."""
         ot = int(owner_tag)
         with self._lock:
-            drop = [g for g, rec in self._inflight.items() if rec[3] == ot]
+            drop = [g for g, rec in self._inflight.items() if rec[3] == ot and self._slot_pins.get(g, 0) <= 0]
             for g in drop:
+                self._writer_done.discard(g)
                 rec = self._inflight.pop(g)
-                if not self._closed and self._shm.buf is not None:
+                if not self._closed and self._shm is not None and self._shm.buf is not None:
                     struct.pack_into("<I", self._shm.buf, rec[0] + _SHM_INUSE_OFF, 0)
 
     def mark_slot_free(self, offset: int) -> None:
         """Signal from reader side that a shared-memory payload slice has been copied."""
         with self._lock:
-            if self._closed or self._shm.buf is None:
+            if self._closed or self._shm is None or self._shm.buf is None:
                 return
             slot_start = int(offset) - _SHM_SLOT_HDR_BYTES
             if 0 <= slot_start and slot_start + _SHM_SLOT_HDR_BYTES <= self.size:
+                gen = struct.unpack_from("<Q", self._shm.buf, slot_start)[0]
+                if self._slot_pins.get(gen, 0) > 0:
+                    return
                 struct.pack_into("<I", self._shm.buf, slot_start + _SHM_INUSE_OFF, 0)
 
     def read_bytes(self, offset: int, length: int) -> bytes:
@@ -830,6 +893,10 @@ class Nxc2Header:
     def is_shm_ref(self) -> bool:
         return bool(self.ctrl_flags & FLAG_SHM_REF)
 
+    @property
+    def is_shm_sealed(self) -> bool:
+        return bool(self.reserved & FLAG_SHM_SEALED_BIT)
+
     def pack(self) -> bytes:
         return NXC2_HDR.pack(
             self.magic,
@@ -1037,12 +1104,15 @@ def verify_frame_payload(
     require_signed: bool = False,
     zero_copy: bool = False,
     mac_data_resolver: Callable[[bytes | memoryview], bytes | memoryview | None] | None = None,
+    sealed_shm_ref: bool = False,
 ) -> tuple[bytes | memoryview, bool]:
     """Verify and unwrap an authenticated NXC2 frame payload envelope.
 
     Supports AES-256-GMAC (`SIG_SCHEME_AES_GMAC`), HMAC-SHA256, and Ed25519.
     For `FLAG_SHM_REF` frames, pass `mac_data_resolver` so verification covers
-    the full shared-memory payload (zero-trust integrity).
+    the full shared-memory payload (zero-trust integrity). Only when the caller
+    explicitly verifies single-writer sealed immutability (`sealed_shm_ref=True`)
+    may the MAC cover the descriptor `(aad || shm_name || offset || len || slot_gen)`.
     """
     mv = memoryview(payload)
     if not signed:
@@ -1061,7 +1131,7 @@ def verify_frame_payload(
         nonce = mv[1 : 1 + AES_GMAC_NONCE_BYTES].tobytes()
         tag = mv[1 + AES_GMAC_NONCE_BYTES : hdr_sz].tobytes()
         body_mv = mv[hdr_sz:]
-        resolved = mac_data_resolver(body_mv) if mac_data_resolver is not None else None
+        resolved = None if sealed_shm_ref else (mac_data_resolver(body_mv) if mac_data_resolver is not None else None)
         chunks = (resolved,) if resolved is not None else (body_mv,)
         if _gmac_verify_tag(session_key, nonce, tag, aad, chunks):
             return (body_mv if zero_copy else body_mv.tobytes()), True
@@ -1071,7 +1141,7 @@ def verify_frame_payload(
             return b"", False
         tag = mv[1 : 1 + HMAC_TAG_BYTES].tobytes()
         body_mv = mv[1 + HMAC_TAG_BYTES :]
-        resolved = mac_data_resolver(body_mv) if mac_data_resolver is not None else None
+        resolved = None if sealed_shm_ref else (mac_data_resolver(body_mv) if mac_data_resolver is not None else None)
         h = hmac.new(session_key, aad, hashlib.sha256)
         h.update(resolved if resolved is not None else body_mv)
         expected = h.digest()
@@ -1525,6 +1595,7 @@ def make_frame_parts(
     session_key: bytes | None = None,
     identity: Any | None = None,
     ctrl_flags: int = 0,
+    shm_sealed: bool = False,
     mac_scheme: str = "hmac_sha256",
     nonce: bytes | None = None,
     mac_data: bytes | memoryview | None = None,
@@ -1533,6 +1604,8 @@ def make_frame_parts(
     signed = bool(flags & FLAG_SIGNED)
     clean_flags = int(flags) & 0xFF
     reserved = (int(encoding) & _RESERVED_ENC_ONLY_MASK) | ((int(ctrl_flags) << _RESERVED_CTRL_SHIFT) & _RESERVED_CTRL_MASK)
+    if shm_sealed:
+        reserved |= FLAG_SHM_SEALED_BIT
     raw_parts: tuple[bytes | memoryview, ...] = (
         tuple(p for p in payload_parts if p)
         if payload_parts is not None

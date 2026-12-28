@@ -1745,12 +1745,114 @@ NEXUS_API int32_t nexus_spec_verify_tree_exact_f32(
         }
     }
 
-    std::vector<double> probs;
-    try {
-        probs.resize(vocab);
-    } catch (...) {
-        return -2;
+    // Exact helper: find max(row[v] * inv_t), compute exp & normalize into probs[0..vocab-1].
+    // Uses thread_local scratch (or stack buffer for vocab <= 4096) + AVX2 when available.
+    double stack_probs[4096];
+    double* probs = stack_probs;
+    static thread_local std::vector<double> tls_probs;
+    if (vocab > 4096u) {
+        try {
+            if (tls_probs.size() < vocab) tls_probs.resize(vocab);
+            probs = tls_probs.data();
+        } catch (...) {
+            return -2;
+        }
     }
+
+    auto fill_softmax_row = [&](const float* row, double inv_t, double& out_max_z, double& out_sum_e) noexcept {
+        double max_z = static_cast<double>(row[0]) * inv_t;
+        uint32_t v = 0u;
+#if NEXUS_SAM_HAS_AVX2
+        const __m256d inv_tv = _mm256_set1_pd(inv_t);
+        __m256d max_v = _mm256_set1_pd(max_z);
+        for (; v + 4u <= vocab; v += 4u) {
+            const __m128 xf = _mm_loadu_ps(row + v);
+            const __m256d xd = _mm256_mul_pd(_mm256_cvtps_pd(xf), inv_tv);
+            max_v = _mm256_max_pd(max_v, xd);
+        }
+        alignas(32) double tmp_max[4];
+        _mm256_store_pd(tmp_max, max_v);
+        max_z = std::max(std::max(tmp_max[0], tmp_max[1]), std::max(tmp_max[2], tmp_max[3]));
+#endif
+        for (; v < vocab; ++v) {
+            const double z = static_cast<double>(row[v]) * inv_t;
+            if (z > max_z) max_z = z;
+        }
+        out_max_z = max_z;
+
+        double sum_e = 0.0;
+        v = 0u;
+#if NEXUS_SAM_HAS_AVX2
+        const __m256d max_bv = _mm256_set1_pd(max_z);
+        const __m256d floor_v = _mm256_set1_pd(-745.0);
+        // Cephes-style vectorized double exp(x) for x in (-745, 0] (<= 2 ulp, zero NaN/Inf).
+        const __m256d log2e = _mm256_set1_pd(1.44269504088896340736);
+        const __m256d ln2_hi = _mm256_set1_pd(0.69314718036912381649);
+        const __m256d ln2_lo = _mm256_set1_pd(1.90821492927058770002e-10);
+        const __m256d c1 = _mm256_set1_pd(1.0);
+        const __m256d c2 = _mm256_set1_pd(0.5);
+        const __m256d c3 = _mm256_set1_pd(1.66666666666666657415e-01);
+        const __m256d c4 = _mm256_set1_pd(4.16666666666666643537e-02);
+        const __m256d c5 = _mm256_set1_pd(8.33333333333333321769e-03);
+        const __m256d c6 = _mm256_set1_pd(1.38888888888888894189e-03);
+        const __m256d c7 = _mm256_set1_pd(1.98412698412698412698e-04);
+        const __m256d c8 = _mm256_set1_pd(2.48015873015873015873e-05);
+        const __m256d c9 = _mm256_set1_pd(2.75573192239858925074e-06);
+        const __m256d c10 = _mm256_set1_pd(2.75573192239858882722e-07);
+        const __m256d c11 = _mm256_set1_pd(2.50521083854417187751e-08);
+        const __m256d c12 = _mm256_set1_pd(2.08767569878680989792e-09);
+        const __m256i bias = _mm256_set1_epi64x(1023);
+        __m256d sum_v = _mm256_setzero_pd();
+        for (; v + 4u <= vocab; v += 4u) {
+            const __m128 xf = _mm_loadu_ps(row + v);
+            __m256d z = _mm256_sub_pd(_mm256_mul_pd(_mm256_cvtps_pd(xf), inv_tv), max_bv);
+            const __m256d active = _mm256_cmp_pd(z, floor_v, _CMP_GT_OQ);
+            z = _mm256_max_pd(z, _mm256_set1_pd(-708.0));
+            const __m256d n_d = _mm256_round_pd(_mm256_mul_pd(z, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            const __m256d r = _mm256_sub_pd(_mm256_sub_pd(z, _mm256_mul_pd(n_d, ln2_hi)), _mm256_mul_pd(n_d, ln2_lo));
+            __m256d p = c12;
+            p = _mm256_fmadd_pd(p, r, c11);
+            p = _mm256_fmadd_pd(p, r, c10);
+            p = _mm256_fmadd_pd(p, r, c9);
+            p = _mm256_fmadd_pd(p, r, c8);
+            p = _mm256_fmadd_pd(p, r, c7);
+            p = _mm256_fmadd_pd(p, r, c6);
+            p = _mm256_fmadd_pd(p, r, c5);
+            p = _mm256_fmadd_pd(p, r, c4);
+            p = _mm256_fmadd_pd(p, r, c3);
+            p = _mm256_fmadd_pd(p, r, c2);
+            p = _mm256_fmadd_pd(p, r, c1);
+            p = _mm256_fmadd_pd(p, r, c1);
+            const __m128i ni32 = _mm256_cvtpd_epi32(n_d);
+            const __m256i ni64 = _mm256_add_epi64(_mm256_cvtepi32_epi64(ni32), bias);
+            const __m256d scale = _mm256_castsi256_pd(_mm256_slli_epi64(ni64, 52));
+            __m256d e = _mm256_and_pd(_mm256_mul_pd(p, scale), active);
+            _mm256_storeu_pd(probs + v, e);
+            sum_v = _mm256_add_pd(sum_v, e);
+        }
+        alignas(32) double tmp_sum[4];
+        _mm256_store_pd(tmp_sum, sum_v);
+        sum_e = (tmp_sum[0] + tmp_sum[1]) + (tmp_sum[2] + tmp_sum[3]);
+#endif
+        for (; v < vocab; ++v) {
+            const double z = static_cast<double>(row[v]) * inv_t - max_z;
+            const double e = (z <= -745.0) ? 0.0 : std::exp(z);
+            probs[v] = e;
+            sum_e += e;
+        }
+        out_sum_e = sum_e;
+        const double inv_sum = (sum_e > 0.0) ? (1.0 / sum_e) : 0.0;
+        v = 0u;
+#if NEXUS_SAM_HAS_AVX2
+        const __m256d inv_sv = _mm256_set1_pd(inv_sum);
+        for (; v + 4u <= vocab; v += 4u) {
+            _mm256_storeu_pd(probs + v, _mm256_mul_pd(_mm256_loadu_pd(probs + v), inv_sv));
+        }
+#endif
+        for (; v < vocab; ++v) {
+            probs[v] *= inv_sum;
+        }
+    };
 
     const double inv_t = 1.0 / std::max<double>(static_cast<double>(temperature), 1e-6);
     uint64_t rng_state = (rng_seed == 0ull) ? 0x243F6A8885A308D3ull : rng_seed;
@@ -1762,22 +1864,9 @@ NEXUS_API int32_t nexus_spec_verify_tree_exact_f32(
 
     while (em_len < tree->num_nodes + 1u) {
         const float* row = logits_f32 + static_cast<size_t>(cur) * static_cast<size_t>(vocab);
-        double max_z = static_cast<double>(row[0]) * inv_t;
-        for (uint32_t v = 1u; v < vocab; ++v) {
-            const double z = static_cast<double>(row[v]) * inv_t;
-            if (z > max_z) max_z = z;
-        }
+        double max_z = 0.0;
         double sum_e = 0.0;
-        for (uint32_t v = 0u; v < vocab; ++v) {
-            const double z = static_cast<double>(row[v]) * inv_t - max_z;
-            const double e = (z <= -745.0) ? 0.0 : std::exp(z);
-            probs[v] = e;
-            sum_e += e;
-        }
-        const double inv_sum = (sum_e > 0.0) ? (1.0 / sum_e) : 0.0;
-        for (uint32_t v = 0u; v < vocab; ++v) {
-            probs[v] *= inv_sum;
-        }
+        fill_softmax_row(row, inv_t, max_z, sum_e);
 
         double rem_mass = 1.0;
         int32_t accepted_child = -1;
@@ -1834,6 +1923,137 @@ NEXUS_API int32_t nexus_spec_verify_tree_exact_f32(
 
     *out_emitted_len = em_len;
     *out_accepted_len = acc_len;
+    return 0;
+}
+
+NEXUS_API int32_t nexus_spec_ngram_load_kv(
+    NexusSamHandle* h,
+    const int64_t* keys_flat,
+    uint32_t key_len,
+    const int32_t* vals,
+    const uint32_t* counts,
+    uint32_t num_entries
+) {
+    if (!h) return -1;
+    if (key_len != 2u && key_len != 3u) return -1;
+    if (num_entries == 0u) return 0;
+    if (!keys_flat || !vals || !counts) return -1;
+    try {
+        auto& tbl = (key_len == 3u) ? h->ng3 : h->ng2;
+        size_t& used = (key_len == 3u) ? h->ng3_used : h->ng2_used;
+        for (uint32_t i = 0u; i < num_entries; ++i) {
+            const uint32_t c = counts[i];
+            if (c == 0u) continue;
+            const int64_t* kp = keys_flat + static_cast<size_t>(i) * static_cast<size_t>(key_len);
+            if (!fits_i32(kp[0]) || !fits_i32(kp[1]) || (key_len == 3u && !fits_i32(kp[2]))) {
+                continue;
+            }
+            const int32_t k0 = static_cast<int32_t>(kp[0]);
+            const int32_t k1 = static_cast<int32_t>(kp[1]);
+            const int32_t k2 = (key_len == 3u) ? static_cast<int32_t>(kp[2]) : 0;
+            const int32_t nxt = vals[i];
+            h->ng_rehash_if_needed(tbl, used);
+            const size_t mask = tbl.size() - 1u;
+            const uint64_t hh = (key_len == 3u) ? hash_ng3(k0, k1, k2) : hash_ng2(k0, k1);
+            size_t slot = static_cast<size_t>(hh) & mask;
+            Top4NgramEntry* target = nullptr;
+            for (size_t probe = 0u; probe < tbl.size(); ++probe) {
+                auto& e = tbl[slot];
+                if (e.order == 0u) {
+                    if (used * 10u >= tbl.size() * 8u) break;
+                    e.k0 = k0; e.k1 = k1; e.k2 = k2;
+                    e.order = static_cast<uint8_t>(key_len);
+                    e.total = 0u; e.used = 0u;
+                    ++used;
+                    target = &e;
+                    break;
+                }
+                if (e.order == key_len && e.k0 == k0 && e.k1 == k1 && e.k2 == k2) {
+                    target = &e;
+                    break;
+                }
+                slot = (slot + 1u) & mask;
+            }
+            if (!target) continue;
+            target->total += c;
+            int found = -1;
+            for (int j = 0; j < static_cast<int>(target->used); ++j) {
+                if (target->tok[j] == nxt) { found = j; break; }
+            }
+            if (found >= 0) {
+                target->cnt[found] += c;
+                while (found > 0 &&
+                       (target->cnt[found] > target->cnt[found - 1] ||
+                        (target->cnt[found] == target->cnt[found - 1] &&
+                         target->tok[found] < target->tok[found - 1]))) {
+                    std::swap(target->cnt[found], target->cnt[found - 1]);
+                    std::swap(target->tok[found], target->tok[found - 1]);
+                    --found;
+                }
+            } else if (target->used < 4u) {
+                int j = static_cast<int>(target->used++);
+                target->tok[j] = nxt;
+                target->cnt[j] = c;
+                while (j > 0 &&
+                       (target->cnt[j] > target->cnt[j - 1] ||
+                        (target->cnt[j] == target->cnt[j - 1] && target->tok[j] < target->tok[j - 1]))) {
+                    std::swap(target->cnt[j], target->cnt[j - 1]);
+                    std::swap(target->tok[j], target->tok[j - 1]);
+                    --j;
+                }
+            } else if (c > target->cnt[3] || (c == target->cnt[3] && nxt < target->tok[3])) {
+                target->tok[3] = nxt;
+                target->cnt[3] = c;
+                int j = 3;
+                while (j > 0 &&
+                       (target->cnt[j] > target->cnt[j - 1] ||
+                        (target->cnt[j] == target->cnt[j - 1] && target->tok[j] < target->tok[j - 1]))) {
+                    std::swap(target->cnt[j], target->cnt[j - 1]);
+                    std::swap(target->tok[j], target->tok[j - 1]);
+                    --j;
+                }
+            }
+        }
+        return 0;
+    } catch (...) {
+        return -2;
+    }
+}
+
+NEXUS_API int32_t nexus_spec_verify_tree_exact_batch_f32(
+    const NexusSpecTreeBuf* const* trees,
+    const float* const* logits_f32,
+    uint32_t batch_size,
+    uint32_t vocab,
+    float temperature,
+    const uint64_t* rng_seeds,
+    int32_t* out_emitted_flat,
+    uint32_t out_stride,
+    uint32_t* out_emitted_lens,
+    int32_t* out_accepted_flat,
+    uint32_t* out_accepted_lens
+) {
+    if (batch_size == 0u) return 0;
+    if (!trees || !logits_f32 || vocab == 0u || !out_emitted_flat ||
+        !out_emitted_lens || !out_accepted_flat || !out_accepted_lens || out_stride == 0u) {
+        return -1;
+    }
+    for (uint32_t b = 0u; b < batch_size; ++b) {
+        const NexusSpecTreeBuf* tr = trees[b];
+        const float* lg = logits_f32[b];
+        if (!tr || !lg || tr->num_nodes == 0u || tr->num_nodes > 64u ||
+            out_stride < tr->num_nodes + 1u) {
+            return -1;
+        }
+        const uint64_t seed = rng_seeds ? rng_seeds[b] : 0ull;
+        const int32_t rc = nexus_spec_verify_tree_exact_f32(
+            tr, lg, vocab, temperature, seed,
+            out_emitted_flat + static_cast<size_t>(b) * static_cast<size_t>(out_stride),
+            &out_emitted_lens[b],
+            out_accepted_flat + static_cast<size_t>(b) * 64u,
+            &out_accepted_lens[b]);
+        if (rc != 0) return rc;
+    }
     return 0;
 }
 

@@ -1471,6 +1471,137 @@ NEXUS_API int32_t nexus_spec_verify_tree_exact_f32(
     uint32_t* out_accepted_len
 );
 
+/* ---- NEXUS v40.0 CHRONOS Append-Only C-ABI Extensions ---- */
+
+/* (1) Pool-v2 tuning, full-layer Q4_0_4X4 FFN, Sparse FFN v3, and Vision AVX2 */
+#define NEXUS_POOL_FLAG_TAIL_FETCHADD 8u
+
+NEXUS_API void nexus_pool_set_barrier_spin_us_v2(uint64_t spin_us);
+NEXUS_API void nexus_pool_set_cooldown_enabled_v2(int32_t enabled);
+
+NEXUS_API int32_t nexus_q4_0_4x4_ffn_full_f32(
+    const void* w_gate_4x4,
+    const void* w_up_4x4,
+    const void* w_down_4x4,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t act_flags,
+    float* out_y_f32
+);
+
+#define NEXUS_FFN_SPARSE_CLUSTER_TOKENS 1u
+
+NEXUS_API int32_t nexus_sparse_ffn_f32_v3(
+    const float* w_gate,
+    const float* w_up,
+    const float* w_down_cols,
+    const float* up_row_norms_or_null,
+    const float* down_col_norms_or_null,
+    const void* gate_shadow_q_or_null,
+    int32_t gate_shadow_qtype,
+    uint32_t hidden,
+    uint32_t inter,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M,
+    float tau_gate,
+    float tau_out,
+    uint32_t flags,
+    uint64_t* out_gate_passed_or_null,
+    uint64_t* out_active_neurons_or_null
+);
+
+NEXUS_API int32_t nexus_tome_bipartite_merge_f32(
+    const float* x_f32,
+    const float* metric_f32,
+    const float* size_or_null,
+    uint32_t N,
+    uint32_t D,
+    uint32_t D_m,
+    uint32_t r,
+    int32_t emit_merged_metric,
+    float* out_x_f32,
+    float* out_size_f32,
+    float* out_metric_or_null,
+    uint32_t* out_n
+);
+
+NEXUS_API int32_t nexus_visionzip_pool_f32(
+    const float* rem_x_f32,
+    const float* rem_norm_f32,
+    uint32_t n_rem,
+    const float* ctx_norm_f32,
+    uint32_t k_ctx,
+    uint32_t D,
+    float* out_ctx_f32
+);
+
+NEXUS_API int32_t nexus_temporal_dedup_mask_f32(
+    const float* cur_f32,
+    const float* ref_f32,
+    uint32_t T,
+    uint32_t N,
+    uint32_t D,
+    float threshold,
+    uint8_t* out_keep_mask
+);
+
+/* (2) NXAR v9 single-pass encode, DELTA_BP_EX pred_id=5, persistent VaultCompactSession */
+#define NEXUS_NXAR_ENC_FORCE_V9 4u
+#define NEXUS_DB_PRED_MASK_P5   (1u << 5)
+
+typedef struct NexusVaultCompactSession NexusVaultCompactSession;
+
+NEXUS_API NexusVaultCompactSession* nexus_vault_compact_session_open(
+    const char* vault_dir_utf8,
+    const NexusVaultLiveEntry* entries,
+    uint32_t num_entries,
+    uint32_t flags
+);
+
+NEXUS_API int32_t nexus_vault_compact_session_step(
+    NexusVaultCompactSession* sess,
+    uint64_t max_chunk_bytes,
+    uint64_t* out_done,
+    uint64_t* out_bytes_copied
+);
+
+NEXUS_API int32_t nexus_vault_compact_session_finish(
+    NexusVaultCompactSession* sess,
+    uint64_t* out_new_offsets,
+    NexusVaultCompactStats* out_stats
+);
+
+NEXUS_API void nexus_vault_compact_session_close(
+    NexusVaultCompactSession* sess
+);
+
+/* (3) Native SpecTree n-gram bulk load & batched exact verifier (strict KL == 0) */
+NEXUS_API int32_t nexus_spec_ngram_load_kv(
+    NexusSamHandle* h,
+    const int64_t* keys_flat,
+    uint32_t key_len,
+    const int32_t* vals,
+    const uint32_t* counts,
+    uint32_t num_entries
+);
+
+NEXUS_API int32_t nexus_spec_verify_tree_exact_batch_f32(
+    const NexusSpecTreeBuf* const* trees,
+    const float* const* logits_f32,
+    uint32_t batch_size,
+    uint32_t vocab,
+    float temperature,
+    const uint64_t* rng_seeds,
+    int32_t* out_emitted_flat,
+    uint32_t out_stride,
+    uint32_t* out_emitted_lens,
+    int32_t* out_accepted_flat,
+    uint32_t* out_accepted_lens
+);
+
 #ifdef __cplusplus
 }
 #endif

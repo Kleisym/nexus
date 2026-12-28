@@ -165,7 +165,12 @@ static int32_t cu_summary(void* raw, NexusGpuDeviceSummaryC* out) {
     std::snprintf(out->platform_name, sizeof(out->platform_name), "CUDA");
     std::snprintf(out->device_name, sizeof(out->device_name), "%s", c->ready ? c->prop.name : "");
     out->compute_units = c->ready ? static_cast<uint32_t>(c->prop.multiProcessorCount) : 0u;
-    out->max_clock_mhz = c->ready ? static_cast<uint32_t>(c->prop.clockRate / 1000) : 0u;
+    int khz = 0;
+    if (c->ready && cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, static_cast<int>(c->device_index)) == cudaSuccess && khz > 0) {
+        out->max_clock_mhz = static_cast<uint32_t>(khz / 1000);
+    } else {
+        out->max_clock_mhz = 0u;
+    }
     out->tensors_resident = static_cast<uint32_t>(c->tensors.size());
     out->vram_total_bytes = c->ready ? static_cast<uint64_t>(c->prop.totalGlobalMem) : 0ull;
     out->max_alloc_bytes = out->vram_total_bytes;
@@ -513,6 +518,12 @@ static int32_t cu_p2p_copy_buf(void* raw_dst, uint64_t dst_buf, void* raw_src, u
             (void)cudaSetDevice(static_cast<int>(d->device_index));
             rc = cudaMemcpy(dp, sp, bytes, cudaMemcpyDeviceToDevice);
         } else {
+            int can = 0;
+            if (cudaDeviceCanAccessPeer(&can, static_cast<int>(d->device_index), static_cast<int>(s->device_index)) == cudaSuccess && can) {
+                (void)cudaSetDevice(static_cast<int>(d->device_index));
+                cudaError_t prc = cudaDeviceEnablePeerAccess(static_cast<int>(s->device_index), 0u);
+                if (prc == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
+            }
             rc = cudaMemcpyPeer(dp, static_cast<int>(d->device_index), sp, static_cast<int>(s->device_index), bytes);
         }
         if (rc != cudaSuccess) {

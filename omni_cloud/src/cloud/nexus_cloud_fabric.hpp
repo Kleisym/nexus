@@ -40,6 +40,8 @@ inline constexpr uint8_t  kNxc2FlagCrc32Valid     = 1u << 2;
 inline constexpr uint8_t  kNxc2FlagErr            = 1u << 7;
 inline constexpr uint16_t kNxc2FlagSigned         = 0x8000u;
 inline constexpr uint16_t kNxc2FlagShmRef         = 0x4000u;
+inline constexpr uint16_t kNxc2FlagShmSealed      = 0x1000u;
+inline constexpr uint32_t kNxc2ShmRefFlagSealed   = 1u << 0;
 inline constexpr uint8_t  kNxc2SigSchemeHmacSha256 = 0x01u;
 inline constexpr size_t   kNxc2HmacTagBytes       = 32u;
 
@@ -151,6 +153,12 @@ struct Nxc2StageDesc {
     uint8_t  op = 0;          // Nxc2Op::DenseLinear (7) or Nxc2Op::MoeBatch (2)
     uint8_t  rsv[3]{};
 };
+struct Nxc2ShmSlotRef {
+    uint32_t slot_off = 0u;
+    uint32_t len = 0u;
+    uint32_t slot_gen = 0u;
+    uint32_t flags = 0u;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(Nxc2Header) == 64u, "Nxc2Header must be exactly 64 bytes (1 cache line)");
@@ -158,6 +166,7 @@ static_assert(sizeof(Nxc2Route) == 8u, "Nxc2Route must be exactly 8 bytes");
 static_assert(sizeof(Nxc2WorkerCaps) == 32u, "Nxc2WorkerCaps must be exactly 32 bytes");
 static_assert(sizeof(Nxc2PipelineMeta) == 16u, "Nxc2PipelineMeta must be exactly 16 bytes");
 static_assert(sizeof(Nxc2StageDesc) == 88u, "Nxc2StageDesc must be exactly 88 bytes");
+static_assert(sizeof(Nxc2ShmSlotRef) == 16u, "Nxc2ShmSlotRef must be exactly 16 bytes");
 
 // Shared-Memory mailbox layout for `shm://<name>` zero-copy local virtual cloud IPC.
 inline constexpr uint32_t kNxc2ShmMaxPayloadBytes = 64u * 1024u * 1024u;  // 64 MiB (fits MoE experts + large Video-DiT/LLM BF16-X12 tensors)
@@ -214,7 +223,8 @@ struct alignas(64) Nxc2ShmRingControl {
     std::atomic<uint32_t> req_slot_free_bell{0};
     std::atomic<uint32_t> rsp_slot_free_bell{0};
     std::atomic<uint32_t> next_session_id{1};
-    uint8_t pad0_[8]{};
+    std::atomic<uint32_t> req_waiters{0};
+    uint32_t owner_pid = 0u;
 
     alignas(64) std::atomic<uint32_t> req_head{0};
     uint8_t pad_req_h_[60]{};

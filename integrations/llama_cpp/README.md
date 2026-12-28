@@ -1,4 +1,4 @@
-# NEXUS v39.0 ECLIPSE — `llama.cpp` / `ggml` Integration Guide
+# NEXUS v40.0 CHRONOS — `llama.cpp` / `ggml` Integration Guide
 
 This directory provides a lightweight, vendor-neutral C/C++ bridge (`ggml_nexus_bridge`) that drops `nexus_core` kernels into `llama.cpp` / `ggml` with clean automatic fallback to `ggml-cpu`.
 
@@ -65,9 +65,10 @@ cmake -S integrations/llama_cpp -B build_nexus_reg \
       -DLLAMA_CPP_DIR=/path/to/llama.cpp
 ```
 
-## 2b. Breaking the Dense `Q4_0` Mobile Bandwidth Wall (`v39.0 ECLIPSE`)
+## 2b. Breaking the Dense `Q4_0` Mobile Bandwidth Wall (`v40.0 CHRONOS`)
 
 On mobile CPUs, dense single-token `Q4_0` decode is capped by LPDDR4X bandwidth (`tok/s <= BW / bytes_per_token`). Unlike weight-repacking paths that consume `~560 MB` extra RAM and delay startup, `nexus_core` stays **zero-extra-RAM**:
+- **8 Base Native TUs (`nexus_vision.cpp` AVX2), `Q4_0_4X4` Fused Ops & `sparse_ffn_f32_v3` (`v40.0 CHRONOS`):** Added `native/nexus_vision.cpp` (thread-safe hoisted `src_inv_ptr`/`dst_inv_ptr`), restored `kDefaultIdleSpinUs=300`, `Q4_K`/`IQ4_XS`/`BF16-X12` `M=8` paths, `q4_0_4x4_inplace_repack_mb_s: 12,633.35 MB/s`, fused `Gate+Up+SwiGLU` (`M=1: 1.241×`, `M=8: 1.488×`), `QKV` (`M=1: 1.233×`, `M=8: 1.189×`), L2 single-tile `q4_0_4x4_ffn_full` (`M=1: 0.065 → 0.0642 ms, 1.012×`, `M=8: 0.1902 → 0.1956 ms, 0.972×`), and `sparse_ffn_f32_v3` shadow Q4 clustering (`M=4: 2.6671 → 2.3505 ms, 1.135×, cos=0.933752`). Android ARM64 NDK 28.2 (`ARM64 I8MM: enabled`): `libnexus_core.so` (`1,324,696 B`), `nexus_quant_i8mm.o` (`47,424 B`), `nexus_tests_arm64` (`389,512 B`).
 - **Guided `SpinPool` v2 & Fused `Q4_0_4X4` Hooks (`ggml_nexus_backend.h`):** Added `nexus_pool_{get_idle_spin_us_v1,decode_threads_v2,parallel_for_steal_v2}` (`DECODE|GUIDED|ALLOW_STEAL`), `ggml_nexus_try_q4_0_4x4_{gate_up_swiglu,qkv}_f32` (`M=1 Gate+Up+SwiGLU: 1.394×`, `QKV: 1.14×`), in-place/streaming `Q4_0 <-> Q4_0_4X4` repack (`8,906.48 MB/s`, `0 B` extra RAM), `nexus_sparse_ffn_q4_0_4x4_v2` (`M=1: 1.839×`, `M=4: 2.996×`), and unified `Q4_0_4X4 HEAD v2` (`ORTHO | OUTLIER_GROUPS`, `0.1133 ms`, `99.23%` pruned, `63` survivors).
 - **Lock-Free `SpinPool` Stealing & Portable `WaitOnAddress`/`SYS_futex`:** Packed 64-bit `job_state_` work stealing (`parallel_for_[decode_]steal_min`), `kDefaultBarrierSpinUs=200` / `kDefaultIdleSpinUs=300`, woken-worker spin recovery, `nexus_pool_set_idle_spin_us_v1`, and `nexus_pool_park_v1`.
 - **`NEXUS_QTYPE_Q4_0_4X4 = 100` (`4.50 bpw` exact, `0` extra bytes vs `Q4_0`, `0 ms` startup repack):** Dual-row 256-bit `vbroadcasti128` AVX2 and NEON+I8MM `b`-outer `NR=4×MR<=8` loop inversion (`m1_dist min=0.0652, p50=0.0688, p90=0.1367 ms`, `M=8: 0.2745 ms`).

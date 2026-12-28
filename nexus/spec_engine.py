@@ -336,6 +336,8 @@ class NexusSpecEngine:
         # Lazy draft-KV sync tracker
         self.synced_pos: int = 0
         self.last_stats: dict[str, Any] = {}
+        cbuf_cls = getattr(_ffi, "NexusSpecTreeBufC", None)
+        self._spec_cbuf = cbuf_cls() if cbuf_cls is not None else None
 
     def sync_draft_pos(self, pos: int) -> None:
         """Record latest verified KV position synced to the draft state."""
@@ -578,7 +580,7 @@ class NexusSpecEngine:
             raise ValueError(f"Expected {K + 1} logit rows from target_step_fn, got shape {out.shape}")
         return out
 
-    def _build_spec_tree(
+    def _build_spec_tree_buf(
         self,
         seq: Sequence[int],
         *,
@@ -590,13 +592,12 @@ class NexusSpecEngine:
         cyclic_jump_depth: Optional[int] = None,
         head_topk_ids: Optional[Sequence[int] | np.ndarray] = None,
         head_topk_probs: Optional[Sequence[float] | np.ndarray] = None,
-    ) -> SpecTree:
-        """Build a topological multi-branch `SpecTree` across all zero-checkpoint drafters."""
+    ) -> tuple[Any | None, SpecTree | None]:
+        """Build a native `NexusSpecTreeBufC` when eligible (zero SpecTree round-trip), else Python `SpecTree`."""
         root_tok = int(seq[-1]) if seq else 0
         budget = min(max(2, int(max_nodes)), 63)
         depth_lim = max(1, int(max_depth))
 
-        # Native C++20 multi-branch SpecTree builder fast path (strict KL == 0).
         if (
             hot_experts is None
             and not self._eagle_ready()
@@ -619,10 +620,69 @@ class NexusSpecEngine:
                     cyclic_jump_depth=int(cyclic_jump_depth or 0),
                     head_topk_ids=head_topk_ids,
                     head_topk_probs=head_topk_probs,
+                    out_buf=self._spec_cbuf,
                 )
                 if cbuf is not None and int(cbuf.num_nodes) >= 1:
-                    return spec_tree_from_c_buf(cbuf)
+                    return cbuf, None
+        return None, self._build_spec_tree_py(
+            seq,
+            max_nodes=budget,
+            max_depth=depth_lim,
+            hot_experts=hot_experts,
+            expert_predictor_fn=expert_predictor_fn,
+            cyclic_jump_nodes=cyclic_jump_nodes,
+            cyclic_jump_depth=cyclic_jump_depth,
+            head_topk_ids=head_topk_ids,
+            head_topk_probs=head_topk_probs,
+        )
 
+    def _build_spec_tree(
+        self,
+        seq: Sequence[int],
+        *,
+        max_nodes: int = 12,
+        max_depth: int = 6,
+        hot_experts: Optional[set[int]] = None,
+        expert_predictor_fn: Optional[Callable[[int, int], frozenset[int]]] = None,
+        cyclic_jump_nodes: Optional[int] = None,
+        cyclic_jump_depth: Optional[int] = None,
+        head_topk_ids: Optional[Sequence[int] | np.ndarray] = None,
+        head_topk_probs: Optional[Sequence[float] | np.ndarray] = None,
+    ) -> SpecTree:
+        """Build a topological multi-branch `SpecTree` across all zero-checkpoint drafters."""
+        cbuf, tree = self._build_spec_tree_buf(
+            seq,
+            max_nodes=max_nodes,
+            max_depth=max_depth,
+            hot_experts=hot_experts,
+            expert_predictor_fn=expert_predictor_fn,
+            cyclic_jump_nodes=cyclic_jump_nodes,
+            cyclic_jump_depth=cyclic_jump_depth,
+            head_topk_ids=head_topk_ids,
+            head_topk_probs=head_topk_probs,
+        )
+        if cbuf is not None:
+            return spec_tree_from_c_buf(cbuf)
+        assert tree is not None
+        return tree
+
+    def _build_spec_tree_py(
+        self,
+        seq: Sequence[int],
+        *,
+        max_nodes: int = 12,
+        max_depth: int = 6,
+        hot_experts: Optional[set[int]] = None,
+        expert_predictor_fn: Optional[Callable[[int, int], frozenset[int]]] = None,
+        cyclic_jump_nodes: Optional[int] = None,
+        cyclic_jump_depth: Optional[int] = None,
+        head_topk_ids: Optional[Sequence[int] | np.ndarray] = None,
+        head_topk_probs: Optional[Sequence[float] | np.ndarray] = None,
+    ) -> SpecTree:
+        """Pure-Python fallback multi-branch `SpecTree` builder."""
+        root_tok = int(seq[-1]) if seq else 0
+        budget = min(max(2, int(max_nodes)), 63)
+        depth_lim = max(1, int(max_depth))
         tree = SpecTree.create(root_tok)
 
         seq_tail = list(seq[-16:])
@@ -1137,6 +1197,18 @@ class NexusSpecEngine:
         cur_max_nodes = eff_max_nodes
         accept_streak = 0
 
+        use_native_only = (
+            self.sam is self.hyper_sam.live_sam
+            and self.sam.using_native
+            and getattr(self.hyper_sam, "_native_ngram_synced", False)
+            and self.hyper_sam.persist_path is None
+            and not self._eagle_ready()
+            and hot_experts is None
+        )
+        accepts_cbuf = bool(getattr(target_tree_fn, "accepts_c_buf", False))
+        fn_verify_cbuf = getattr(_ffi, "spec_verify_tree_exact_f32", None)
+        can_verify_cbuf = bool(callable(fn_verify_cbuf) and getattr(_ffi, "native_available", False))
+
         seq = [int(t) for t in prompt_ids]
         self.hyper_sam.reset_session()
         if self.sam is not self.hyper_sam.live_sam:
@@ -1144,9 +1216,10 @@ class NexusSpecEngine:
         self.hyper_sam.observe_tokens(seq)
         if self.sam is not self.hyper_sam.live_sam:
             self.sam.extend_many(seq)
-        self.jacobi.record(seq)
         if self.sam.using_native:
             self.sam.jacobi_record(seq, max_win=self.jacobi.ngram_n)
+        if not use_native_only:
+            self.jacobi.record(seq)
         self._last_hidden = None
         if seq and self.enable_eagle:
             # Keep initial prompt distillation bounded for low TTFT overhead.
@@ -1180,9 +1253,11 @@ class NexusSpecEngine:
                     allow_tree = False
                     moe_gate_blocks += 1
 
+            cbuf: Any | None = None
+            tree: SpecTree | None = None
             if allow_tree and seq:
                 can_cyclic_jump = use_adaptive and accept_streak >= 1 and bypass_reason is None
-                tree = self._build_spec_tree(
+                cbuf, tree = self._build_spec_tree_buf(
                     seq,
                     max_nodes=min(cur_max_nodes, rem + 1),
                     max_depth=min(cur_max_depth, rem),
@@ -1191,27 +1266,49 @@ class NexusSpecEngine:
                     cyclic_jump_nodes=min(high_node_cap, rem + 1) if can_cyclic_jump else None,
                     cyclic_jump_depth=min(high_depth_cap, rem) if can_cyclic_jump else None,
                 )
+                if cbuf is not None and not accepts_cbuf:
+                    tree = spec_tree_from_c_buf(cbuf)
             else:
                 tree = SpecTree.create(int(seq[-1]) if seq else 0)
 
+            tree_arg: Any = cbuf if (cbuf is not None and accepts_cbuf) else tree
             tv0 = time.perf_counter()
             if is_two_arg:
-                logits = np.asarray(target_tree_fn(seq, tree), dtype=np.float32)
+                logits = np.asarray(target_tree_fn(seq, tree_arg), dtype=np.float32)
             else:
-                logits = np.asarray(target_tree_fn(tree), dtype=np.float32)
+                logits = np.asarray(target_tree_fn(tree_arg), dtype=np.float32)
             tv_ms = (time.perf_counter() - tv0) * 1e3
             if logits.ndim == 1:
                 logits = logits[None, :]
             verify_calls += 1
-            draft_nodes = max(0, tree.num_nodes - 1)
+            n_tree_nodes = int(cbuf.num_nodes) if cbuf is not None else int(tree.num_nodes)  # type: ignore[union-attr]
+            draft_nodes = max(0, n_tree_nodes - 1)
             total_draft_nodes += draft_nodes
 
-            emitted, accepted_nodes = verify_tree_exact(
-                tree,
-                logits,
-                temperature=float(temperature),
-                rng=rng,
-            )
+            # Direct C-buffer exact verification for BOTH T == 0 and T > 0 (strict KL == 0).
+            nat_ver: Optional[tuple[list[int], list[int]]] = None
+            if cbuf is not None and can_verify_cbuf and 0 < n_tree_nodes <= 64:
+                # Enforce strict KL == 0 invariant: all(is_sam[1:]) and no parent_draft_probs.
+                if all(int(cbuf.is_sam[i]) != 0 for i in range(1, n_tree_nodes)):
+                    seed_u64 = (
+                        int(rng.integers(1, (1 << 63) - 1, dtype=np.int64))
+                        if float(temperature) > 0.0
+                        else 0
+                    )
+                    nat_ver = fn_verify_cbuf(
+                        cbuf, logits, temperature=float(temperature), rng_seed=seed_u64
+                    )
+            if nat_ver is not None:
+                emitted, accepted_nodes = nat_ver
+            else:
+                if tree is None:
+                    tree = spec_tree_from_c_buf(cbuf)
+                emitted, accepted_nodes = verify_tree_exact(
+                    tree,
+                    logits,
+                    temperature=float(temperature),
+                    rng=rng,
+                )
             accepted_draft = max(0, len(accepted_nodes) - 1)
             total_accepted += accepted_draft
             self._update_breakeven_gate(
@@ -1222,7 +1319,10 @@ class NexusSpecEngine:
                 verify_calls=verify_calls,
             )
             if use_adaptive:
-                tree_depth_used = max(tree.depths) if tree.depths else 0
+                if cbuf is not None:
+                    tree_depth_used = max((int(cbuf.depths[i]) for i in range(n_tree_nodes)), default=0)
+                else:
+                    tree_depth_used = max(tree.depths) if (tree is not None and tree.depths) else 0
                 if draft_nodes > 0 and accepted_draft >= min(max(cur_max_depth, tree_depth_used), rem):
                     accept_streak += 1
                     if bypass_reason is None and (accept_streak >= 2 or self.ema_alpha >= 0.85):
@@ -1247,7 +1347,7 @@ class NexusSpecEngine:
             copies = compact_kv_indices(prefix_len, accepted_nodes)
             if copies:
                 kv_compactions += 1
-            if kv_cache is not None and hasattr(kv_cache, "compact_tree_slots") and kv_cache.num_tokens >= prefix_len + tree.num_nodes:
+            if kv_cache is not None and hasattr(kv_cache, "compact_tree_slots") and kv_cache.num_tokens >= prefix_len + n_tree_nodes:
                 kv_cache.compact_tree_slots(prefix_len, accepted_nodes)
 
             stopped = False
@@ -1268,9 +1368,10 @@ class NexusSpecEngine:
             if self.sam is not self.hyper_sam.live_sam:
                 self.sam.extend_many(accepted_emit)
             jac_slice = seq[-(len(accepted_emit) + self.jacobi.ngram_n) :]
-            self.jacobi.record(jac_slice)
             if self.sam.using_native:
                 self.sam.jacobi_record(jac_slice, max_win=self.jacobi.ngram_n)
+            if not use_native_only:
+                self.jacobi.record(jac_slice)
             if self.enable_eagle and (accepted_draft < draft_nodes or accepted_draft == 0):
                 self._observe_hidden_transitions(prev_tail, accepted_emit)
             elif accepted_emit and self.enable_eagle:

@@ -1,4 +1,4 @@
-# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v39.0 ECLIPSE)
+# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v40.0 CHRONOS)
 
 An optional, self-contained package that keeps model KV context out of RAM on
 disk/NVMe with bit-exact lossless storage (`0` bit flips across all 65,536
@@ -42,6 +42,11 @@ with DiskContextStore(num_kv_heads=4, head_dim=64, config=cfg) as store:
 | `tiered_lossless` | `bf16_exact` | `balanced` | `16` | `64.0` | `1e-3` | `True` |
 | `tiered_q4_dense` | `fwht_q4` | `balanced` | `16` | `32.0` | `1e-3` | `True` |
 | `mobile_fast_l1` | `bf16_exact` | `fast` | `>=4` (L1 RAM) | `0.0` | `1e-3` | `True` (async bg write, zero sync `fsync`) |
+
+## v40.0 CHRONOS `VaultCompactSession`, `DELTA_BP_EX pred_id=5` & Native Fixes
+
+- **Session-Based Compaction (`VaultCompactSession`) & Verified `27/27` Suite:** Fixed structured-array `_as_readonly_u8` casting in `nexus/native_ffi.py` (`.view(np.uint8)`), `eb_ao[2048]` AVX2 buffer overflow, single-thread `enc_part5`/`dec_part5` loops, and `P3`/`P4`/`P5` byte-size racing in `native/nexus_nexter.cpp` (strict smallest wins; ties keep `P4`/`P3`). Measured in [`v40_chronos.json`](../bench/results/v40_chronos.json): `rss_delta_mb: 0.109 MB`, `bf16_exact_eps0: 4.9994 ms` (`0` flips), `landmark: 0.2122 ms` (`99.22%` bypass), **`correlated_8k` `balanced`/`ultra`: `1.8384×` (`2,286,656 B`, `0` flips)**, `pred_id=3: 1.8332×`, `pred_id=4: 1.8879×`, `mobile_fast_l1_async_put_ms: 4.6742 ms`, `hot_l1_get_ms: 0.0009 ms`, **`compact_vault: 4.443 ms`** (`details.elapsed_ms: 4.198 ms`, `1,393,545 B` reclaimed, CRC OK), `radix_prefix_hit: 0.0291 ms` (`1,367.33×`).
+- **SIMD `DELTA_BP_EX pred_id=5`:** Verified `65,536`-pattern bijection (`0` flips), **`2.0317×` compression**, **`336.25 MB/s` encode**, **`729.93 MB/s` decode**.
 
 ## v39.0 ECLIPSE Incremental Compaction, Native `DELTA_BP_EX` & Masked GQA
 

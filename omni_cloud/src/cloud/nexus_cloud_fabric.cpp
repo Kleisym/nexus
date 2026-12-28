@@ -4,6 +4,7 @@
 
 #include "cloud/nexus_sock_util.hpp"
 #include "cloud/nexus_cloud_fabric.hpp"
+#include "cloud/nexus_shm_sync.hpp"
 #include "cloud/nexus_worker_server.hpp"
 
 #include <algorithm>
@@ -21,18 +22,11 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#ifdef _MSC_VER
-#pragma comment(lib, "Synchronization.lib")
-#endif
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#ifdef __linux__
-#include <linux/futex.h>
-#include <sys/syscall.h>
-#endif
 #endif
 
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
@@ -44,41 +38,6 @@ namespace nexus::cloud {
 namespace {
 
 using SteadyClock = std::chrono::steady_clock;
-
-#ifdef _WIN32
-inline void cf_futex_wait_u32(std::atomic<uint32_t>* addr, uint32_t expected, uint32_t timeout_ms) noexcept {
-    uint32_t cmp = expected;
-    const DWORD ms = (timeout_ms == 0u) ? 1u : timeout_ms;
-    WaitOnAddress(addr, &cmp, sizeof(uint32_t), ms);
-}
-inline void cf_futex_wake_one_u32(std::atomic<uint32_t>* addr) noexcept {
-    WakeByAddressSingle(addr);
-}
-inline void cf_futex_wake_all_u32(std::atomic<uint32_t>* addr) noexcept {
-    WakeByAddressAll(addr);
-}
-#elif defined(__linux__)
-inline void cf_futex_wait_u32(std::atomic<uint32_t>* addr, uint32_t expected, uint32_t timeout_ms) noexcept {
-    struct timespec ts{};
-    ts.tv_sec = static_cast<time_t>(timeout_ms / 1000u);
-    ts.tv_nsec = static_cast<long>((timeout_ms % 1000u) * 1000000u);
-    ::syscall(SYS_futex, static_cast<void*>(addr), FUTEX_WAIT_PRIVATE, expected, &ts, nullptr, 0);
-}
-inline void cf_futex_wake_one_u32(std::atomic<uint32_t>* addr) noexcept {
-    ::syscall(SYS_futex, static_cast<void*>(addr), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
-}
-inline void cf_futex_wake_all_u32(std::atomic<uint32_t>* addr) noexcept {
-    ::syscall(SYS_futex, static_cast<void*>(addr), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
-}
-#else
-inline void cf_futex_wait_u32(std::atomic<uint32_t>* addr, uint32_t expected, uint32_t /*timeout_ms*/) noexcept {
-    if (addr->load(std::memory_order_acquire) == expected) {
-        std::this_thread::yield();
-    }
-}
-inline void cf_futex_wake_one_u32(std::atomic<uint32_t>* /*addr*/) noexcept {}
-inline void cf_futex_wake_all_u32(std::atomic<uint32_t>* /*addr*/) noexcept {}
-#endif
 
 #pragma pack(push, 1)
 struct CfAuthAad {
@@ -192,12 +151,14 @@ inline uint32_t cf_alloc_shm_session_id(Nxc2ShmRingControl* ring) noexcept {
 }
 
 inline bool cf_acquire_req_slot(Nxc2ShmRingControl* ring,
+                                ShmClientSync& shm_sync,
                                 uint32_t& slot_idx_out,
                                 bool need_large,
                                 uint32_t timeout_ms) noexcept {
     const auto dl = SteadyClock::now() + std::chrono::milliseconds(timeout_ms);
     for (;;) {
         if (ring->worker_alive.load(std::memory_order_acquire) == 0u) return false;
+        const uint32_t bell = ring->req_slot_free_bell.load(std::memory_order_acquire);
         const uint32_t start = ring->req_head.fetch_add(1u, std::memory_order_relaxed);
         for (uint32_t k = 0; k < ring->n_slots; ++k) {
             const uint32_t idx = (start + k) & kNxc2ShmRingMask;
@@ -212,26 +173,26 @@ inline bool cf_acquire_req_slot(Nxc2ShmRingControl* ring,
                             lexp, 1u, std::memory_order_acq_rel)) {
                         return true;
                     }
-                    if (ring->worker_alive.load(std::memory_order_acquire) == 0u ||
-                        SteadyClock::now() >= dl) {
+                    const uint32_t rem_ms = shm_remaining_ms(dl);
+                    if (ring->worker_alive.load(std::memory_order_acquire) == 0u || rem_ms == 0u) {
                         ring->req_slots[idx].state.store(kNxc2ShmRingSlotFree, std::memory_order_release);
                         ring->req_slot_free_bell.fetch_add(1u, std::memory_order_acq_rel);
-                        cf_futex_wake_all_u32(&ring->req_slot_free_bell);
+                        shm_sync.wake_req_free(ring);
                         return false;
                     }
-                    cf_futex_wait_u32(&ring->req_large_busy, 1u, 1u);
+                    shm_sync.wait_req_large(ring, 1u, rem_ms);
                 }
             }
         }
-        if (SteadyClock::now() >= dl) return false;
-        const uint32_t bell = ring->req_slot_free_bell.load(std::memory_order_acquire);
         for (int sp = 0; sp < 512; ++sp) {
             if (ring->req_slot_free_bell.load(std::memory_order_acquire) != bell) break;
             if (ring->worker_alive.load(std::memory_order_acquire) == 0u) return false;
             nexus_sock_pause();
         }
         if (ring->req_slot_free_bell.load(std::memory_order_acquire) == bell) {
-            cf_futex_wait_u32(&ring->req_slot_free_bell, bell, 1u);
+            const uint32_t rem_ms = shm_remaining_ms(dl);
+            if (rem_ms == 0u) return false;
+            shm_sync.wait_req_free(ring, bell, rem_ms);
         }
     }
 }
@@ -305,6 +266,7 @@ struct WorkerPeer {
     NexusSock sock = kInvalidSock;
     bool shm_is_v3 = false;
     uint32_t shm_session_id = 0u;
+    ShmClientSync shm_sync;
     bool authenticated = false;
     std::array<uint8_t, 32> session_key{};
     std::atomic<uint64_t> auth_req_seq{1u};
@@ -396,6 +358,7 @@ struct WorkerPeer {
             shm_fd = -1;
         }
 #endif
+        shm_sync.close();
         shm_is_v3 = false;
         shm_session_id = 0u;
         authenticated = false;
@@ -451,6 +414,7 @@ struct WorkerPeer {
                 }
                 shm_is_v3 = true;
                 shm_session_id = cf_alloc_shm_session_id(ring);
+                shm_sync.open(parsed.host_or_shm, shm_session_id, ring->owner_pid);
                 return true;
             }
             if (magic == kNxc2ShmMagic && version == kNxc2Version) {
@@ -508,6 +472,7 @@ struct WorkerPeer {
                 }
                 shm_is_v3 = true;
                 shm_session_id = cf_alloc_shm_session_id(ring);
+                shm_sync.open(parsed.host_or_shm, shm_session_id, ring->owner_pid);
                 return true;
             }
             if (magic == kNxc2ShmMagic && version == kNxc2Version) {
@@ -619,7 +584,7 @@ struct WorkerPeer {
         if (wire_len > kNxc2ShmMaxPayloadBytes + (do_sign ? 33u : 0u)) return false;
 
         uint32_t req_idx = 0u;
-        if (!cf_acquire_req_slot(ring, req_idx, need_large, timeout_ms)) return false;
+        if (!cf_acquire_req_slot(ring, shm_sync, req_idx, need_large, timeout_ms)) return false;
 
         auto* arena_base = static_cast<uint8_t*>(shm_view) + ring->arena_offset;
         const uint32_t req_off = cf_shm_req_payload_offset(req_idx, need_large, do_sign);
@@ -650,16 +615,11 @@ struct WorkerPeer {
         const uint64_t wait_req_id = req.req_id;
         rslot.state.store(kNxc2ShmRingSlotReady, std::memory_order_release);
         ring->req_bell.fetch_add(1u, std::memory_order_acq_rel);
-        cf_futex_wake_one_u32(&ring->req_bell);
+        shm_sync.wake_req(ring);
 
-        // Wait on rsp_bell with short spin then WaitOnAddress / SYS_futex
+        // Wait on rsp_bell with short spin then cross-process Event / shared FUTEX (full remaining deadline)
         const auto dl = SteadyClock::now() + std::chrono::milliseconds(timeout_ms);
         const uint32_t half_arena = ring->arena_bytes / 2u;
-        ring->rsp_waiters.fetch_add(1u, std::memory_order_acq_rel);
-        struct WaiterGuard {
-            std::atomic<uint32_t>& w;
-            ~WaiterGuard() noexcept { w.fetch_sub(1u, std::memory_order_acq_rel); }
-        } wg{ring->rsp_waiters};
 
         for (;;) {
             const uint32_t bell_snap = ring->rsp_bell.load(std::memory_order_acquire);
@@ -707,11 +667,11 @@ struct WorkerPeer {
                     s.flags = 0u;
                     if (is_rsp_large) {
                         ring->rsp_large_busy.store(0u, std::memory_order_release);
-                        cf_futex_wake_one_u32(&ring->rsp_large_busy);
+                        shm_sync.wake_rsp_large(ring);
                     }
                     s.state.store(kNxc2ShmRingSlotFree, std::memory_order_release);
                     ring->rsp_slot_free_bell.fetch_add(1u, std::memory_order_acq_rel);
-                    cf_futex_wake_all_u32(&ring->rsp_slot_free_bell);
+                    shm_sync.wake_rsp_free(ring);
                     return ok;
                 }
             }
@@ -722,11 +682,9 @@ struct WorkerPeer {
                 nexus_sock_pause();
             }
             if (ring->rsp_bell.load(std::memory_order_acquire) == bell_snap) {
-                const auto now = SteadyClock::now();
-                if (now >= dl) return false;
-                const uint32_t rem_ms = static_cast<uint32_t>(std::min<int64_t>(
-                    2, std::chrono::duration_cast<std::chrono::milliseconds>(dl - now).count() + 1));
-                cf_futex_wait_u32(&ring->rsp_bell, bell_snap, rem_ms);
+                const uint32_t rem_ms = shm_remaining_ms(dl);
+                if (rem_ms == 0u) return false;
+                shm_sync.wait_rsp(ring, bell_snap, rem_ms);
             }
         }
     }
@@ -757,15 +715,13 @@ struct WorkerPeer {
             }
             ctrl->req_hdr = req;
             const uint32_t seq = ctrl->req_seq.load(std::memory_order_relaxed) + 1u;
+            ctrl->req_seq.store(seq, std::memory_order_release);
+            shm_local_wake_one_u32(&ctrl->req_seq);
 #ifdef _WIN32
-            ctrl->req_seq.store(seq, std::memory_order_release);
-            cf_futex_wake_one_u32(&ctrl->req_seq);
-#else
-            ctrl->req_seq.store(seq, std::memory_order_release);
-            cf_futex_wake_one_u32(&ctrl->req_seq);
+            if (shm_req_ev) SetEvent(shm_req_ev);
 #endif
 
-            // Spin briefly (<50 us) before WaitOnAddress / SYS_futex
+            // Spin briefly (<50 us) before cross-process Event / shared FUTEX
             for (int sp = 0; sp < 4000; ++sp) {
                 if (ctrl->rsp_seq.load(std::memory_order_acquire) == seq) break;
                 if (ctrl->worker_alive.load(std::memory_order_acquire) == 0u) return false;
@@ -775,11 +731,17 @@ struct WorkerPeer {
                 const auto dl = SteadyClock::now() + std::chrono::milliseconds(timeout_ms);
                 while (ctrl->rsp_seq.load(std::memory_order_acquire) != seq) {
                     if (ctrl->worker_alive.load(std::memory_order_acquire) == 0u) return false;
-                    const auto now = SteadyClock::now();
-                    if (now >= dl) return false;
-                    const uint32_t rem = static_cast<uint32_t>(std::min<int64_t>(
-                        2, std::chrono::duration_cast<std::chrono::milliseconds>(dl - now).count() + 1));
-                    cf_futex_wait_u32(&ctrl->rsp_seq, ctrl->rsp_seq.load(std::memory_order_acquire), rem);
+                    const uint32_t rem = shm_remaining_ms(dl);
+                    if (rem == 0u) return false;
+#ifdef _WIN32
+                    if (shm_rsp_ev) {
+                        (void)WaitForSingleObject(shm_rsp_ev, static_cast<DWORD>(rem));
+                    } else {
+                        shm_local_wait_u32(&ctrl->rsp_seq, ctrl->rsp_seq.load(std::memory_order_acquire), rem);
+                    }
+#else
+                    shm_local_wait_u32(&ctrl->rsp_seq, ctrl->rsp_seq.load(std::memory_order_acquire), rem);
+#endif
                 }
             }
             rsp = ctrl->rsp_hdr;
@@ -2266,10 +2228,12 @@ bool run_nexus_cloud_fabric_cpu_tests(std::string* report_out) {
                 Nxc2Header pfrsp{};
                 std::vector<uint8_t> pfout;
                 bool boom_ok = false;
+                bool boom_rpc_ok = false;
                 {
                     auto& peerA = *f3.impl_->peers[0];
                     std::lock_guard<std::mutex> iolk(peerA.io_mu);
-                    boom_ok = up_ok && peerA.rpc_locked(pfreq, pf3.data(), pfrsp, pfout, 3000u) &&
+                    boom_rpc_ok = peerA.rpc_locked(pfreq, pf3.data(), pfrsp, pfout, 3000u);
+                    boom_ok = up_ok && boom_rpc_ok &&
                               pfrsp.status == static_cast<uint16_t>(Nxc2Status::Ok) &&
                               ((pfrsp.reserved & kNxc2FlagShmRef) != 0u) &&
                               pfout.size() == static_cast<size_t>(PM) * PD * sizeof(float);
@@ -2280,7 +2244,12 @@ bool run_nexus_cloud_fabric_cpu_tests(std::string* report_out) {
                         if (std::fabs(yf[i] - 8.0f) > 1e-4f) { boom_ok = false; break; }
                     }
                 }
-                check("nxc2_shmv3_0x18_boomerang_A_B_A", boom_ok);
+                check("nxc2_shmv3_0x18_boomerang_A_B_A", boom_ok,
+                      "up=" + std::to_string(up_ok ? 1 : 0) +
+                      " rpc=" + std::to_string(boom_rpc_ok ? 1 : 0) +
+                      " st=" + std::to_string(pfrsp.status) +
+                      " res=" + std::to_string(pfrsp.reserved) +
+                      " sz=" + std::to_string(pfout.size()));
 
                 // 2-hop self-hop: shm://A -> shm://A (I*x + x repeated 2x => 4.0f)
                 Nxc2StageDesc sd_self[2]{sd[0], sd[0]};

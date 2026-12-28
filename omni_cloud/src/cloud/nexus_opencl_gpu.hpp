@@ -423,6 +423,20 @@ public:
     bool add_inplace_dev(uint64_t d_dst_buf, uint64_t d_src_buf, uint32_t total_elems) override;
     bool argmax_rows_dev(uint64_t d_logits_buf, uint32_t M, uint32_t V, int32_t* out_ids) override;
 
+    bool decode_layer_dev(const GpuTransformerLayerDesc* layer,
+                          const GpuTransformerWorkDesc& ws,
+                          uint32_t M,
+                          uint32_t pos_start,
+                          bool io_bf16 = false,
+                          std::string* err_out = nullptr) override;
+    bool decode_layers_dev(const GpuTransformerLayerDesc* layers,
+                           uint32_t n_layers,
+                           const GpuTransformerWorkDesc& ws,
+                           uint32_t M,
+                           uint32_t pos_start,
+                           bool io_bf16 = false,
+                           std::string* err_out = nullptr) override;
+
     // Zero-overhead single-call C++ forward across ALL N layers + final RMSNorm + LM head + Argmax!
     // Eliminates ~340 Python/FFI crossings per token!
     bool transformer_forward_argmax(const GpuTransformerLayerDesc* layers,

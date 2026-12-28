@@ -212,16 +212,13 @@ def verify_tree_exact(
     """
     if target_logits.shape[0] != tree.num_nodes:
         raise ValueError(f"Expected target_logits shape[0]=={tree.num_nodes}, got {target_logits.shape[0]}")
-    if temperature <= 0.0 and tree.num_nodes > 0 and target_logits.dtype == np.float32:
-        fn_verify = getattr(_ffi, "spec_verify_tree_greedy_f32", None)
-        if callable(fn_verify) and bool(getattr(_ffi, "native_available", False)):
-            nat_res = fn_verify(tree.parents, tree.token_ids, target_logits)
-            if nat_res is not None:
-                return nat_res
+    logits_f32 = (
+        target_logits
+        if target_logits.dtype == np.float32
+        else np.asarray(target_logits, dtype=np.float32)
+    )
     if (
-        temperature > 0.0
-        and 0 < tree.num_nodes <= 64
-        and target_logits.dtype == np.float32
+        0 < tree.num_nodes <= 64
         and not tree.parent_draft_probs
         and all(tree.is_sam[1:])
         and bool(getattr(_ffi, "native_available", False))
@@ -232,12 +229,22 @@ def verify_tree_exact(
             if cbuf is not None:
                 seed_u64 = (
                     int(rng.integers(1, (1 << 63) - 1, dtype=np.int64))
-                    if rng is not None
-                    else int(np.random.default_rng().integers(1, (1 << 63) - 1, dtype=np.int64))
+                    if (temperature > 0.0 and rng is not None)
+                    else (
+                        int(np.random.default_rng().integers(1, (1 << 63) - 1, dtype=np.int64))
+                        if temperature > 0.0
+                        else 0
+                    )
                 )
-                nat_ex = fn_exact(cbuf, target_logits, temperature=float(temperature), rng_seed=seed_u64)
+                nat_ex = fn_exact(cbuf, logits_f32, temperature=float(temperature), rng_seed=seed_u64)
                 if nat_ex is not None:
                     return nat_ex
+    if temperature <= 0.0 and tree.num_nodes > 0:
+        fn_verify = getattr(_ffi, "spec_verify_tree_greedy_f32", None)
+        if callable(fn_verify) and bool(getattr(_ffi, "native_available", False)):
+            nat_res = fn_verify(tree.parents, tree.token_ids, logits_f32)
+            if nat_res is not None:
+                return nat_res
     if rng is None and temperature > 0.0:
         rng = np.random.default_rng()
 

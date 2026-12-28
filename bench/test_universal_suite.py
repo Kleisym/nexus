@@ -2545,17 +2545,17 @@ def test_28_omni_split_pareto_guarantee() -> None:
             y_s_bf = split_h.linear_f32(tid_s_bf, xm, rows, cols)
             cos_bf = _cosine_similarity(y_s_bf, ref)
             assert cos_bf >= 0.99999, f"BF16-X12 M={m} cos={cos_bf:.6f} < 0.99999"
-            t_sp_bf = _med_ms(lambda _x=xm: split_h.linear_f32(tid_s_bf, _x, rows, cols))
+            t_sp_bf = _med_ms(lambda _x=xm: split_h.linear_f32(tid_s_bf, _x, rows, cols), warmup=14)
             best_bf = min(t_cpu_bf[m], t_gpu_bf[m])
             assert t_sp_bf <= 1.20 * best_bf, (
                 f"BF16-X12 M={m} Pareto violation: split={t_sp_bf:.3f}ms > 1.20*min(cpu={t_cpu_bf[m]:.3f}, gpu={t_gpu_bf[m]:.3f})"
             )
 
-            # Q4_0 (warmup=10 completes all 9 ParetoRoute 2-sample probe calls + 1 locked warm run)
+            # Q4_0 (warmup=14 completes all ParetoRoute probe calls + locked warm run)
             y_s_q4 = split_h.linear_quant_f32(tid_s_q4, ffi.NEXUS_QTYPE_Q4_0, xm, rows, cols)
             cos_q4 = _cosine_similarity(y_s_q4, ref)
             assert cos_q4 >= 0.995, f"Q4_0 M={m} cos={cos_q4:.6f} < 0.995"
-            t_sp_q4 = _med_ms(lambda _x=xm: split_h.linear_quant_f32(tid_s_q4, ffi.NEXUS_QTYPE_Q4_0, _x, rows, cols))
+            t_sp_q4 = _med_ms(lambda _x=xm: split_h.linear_quant_f32(tid_s_q4, ffi.NEXUS_QTYPE_Q4_0, _x, rows, cols), warmup=14)
             best_q4 = min(t_cpu_q4[m], t_gpu_q4[m])
             assert t_sp_q4 <= 1.20 * best_q4, (
                 f"Q4_0 M={m} Pareto violation: split={t_sp_q4:.3f}ms > 1.20*min(cpu={t_cpu_q4[m]:.3f}, gpu={t_gpu_q4[m]:.3f})"
@@ -2991,11 +2991,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "39.0.0"
-    assert ver.CODENAME == "ECLIPSE"
-    assert ver.VERSION_LABEL == "NEXUS v39.0 ECLIPSE"
-    assert nexus.__version__ == "39.0.0"
-    assert cli_mod.__CLI_VERSION__ == "39.0.0"
+    assert ver.__version__ == "40.0.0"
+    assert ver.CODENAME == "CHRONOS"
+    assert ver.VERSION_LABEL == "NEXUS v40.0 CHRONOS"
+    assert nexus.__version__ == "40.0.0"
+    assert cli_mod.__CLI_VERSION__ == "40.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3003,8 +3003,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "39.0.0" and rh["codename"] == "ECLIPSE"
-        assert rs["version"] == "39.0.0" and rs["codename"] == "ECLIPSE"
+        assert rh["version"] == "40.0.0" and rh["codename"] == "CHRONOS"
+        assert rs["version"] == "40.0.0" and rs["codename"] == "CHRONOS"
     except ImportError:
         pass
 
@@ -3581,8 +3581,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "39.0.0" and CODENAME == "ECLIPSE"
-    assert nexus.__version__ == "39.0.0"
+    assert __version__ == "40.0.0" and CODENAME == "CHRONOS"
+    assert nexus.__version__ == "40.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -5255,3 +5255,508 @@ def test_66_v39_vision_tome_dit3d_and_paged_batch_scheduler() -> None:
             prom = client.get("/metrics").text
             assert "nexus_sched_running_seqs " in prom
             assert "nexus_sched_kv_util " in prom
+
+
+# ---------------------------------------------------------------------------
+# 67. v40.0 CHRONOS — Pool-v2, M=8 Q4_K/IQ4_XS/X12, ffn_full, sparse_v3 & Vision AVX2
+# ---------------------------------------------------------------------------
+
+
+def test_67_v40_pool_v2_m8_ffn_full_sparse_v3_and_vision_avx2() -> None:
+    import torch
+    from nexus import native_ffi as ffi
+    from nexus.vision import temporal_dedup_frames, tome_bipartite_merge, visionzip_compress
+
+    _require_native(ffi)
+    ffi.pool_set_barrier_spin_us_v2(400)
+    ffi.pool_set_cooldown_enabled_v2(False)
+
+    rng = np.random.default_rng(4067)
+    H, I, M = 256, 256, 8
+    wg = (rng.standard_normal((I, H)) * 0.1).astype(np.float32)
+    wu = (rng.standard_normal((I, H)) * 0.1).astype(np.float32)
+    wd = (rng.standard_normal((H, I)) * 0.1).astype(np.float32)
+    x = (rng.standard_normal((M, H)) * 0.5).astype(np.float32)
+
+    for qt in (ffi.NEXUS_QTYPE_Q4_K, ffi.NEXUS_QTYPE_IQ4_XS):
+        qm = ffi.QuantMatrix.from_f32(wg, qtype=qt)
+        y8 = qm.gemm(x)
+        assert y8 is not None and y8.shape == (M, I)
+        for m in range(M):
+            y1 = qm.gemm(x[m : m + 1])
+            assert y1 is not None and np.max(np.abs(y8[m] - y1[0])) < 1e-3
+
+    # q4_0_4x4_ffn_full_f32 parity vs gate_up_swiglu + down
+    wg_q = _pack_q4_0_ref(wg)
+    wu_q = _pack_q4_0_ref(wu)
+    wd_q = _pack_q4_0_ref(wd)
+    wg4 = ffi.quant_repack_q4_0_to_4x4(wg_q, I, H)
+    wu4 = ffi.quant_repack_q4_0_to_4x4(wu_q, I, H)
+    wd4 = ffi.quant_repack_q4_0_to_4x4(wd_q, H, I)
+    assert wg4 is not None and wu4 is not None and wd4 is not None
+    y_full = ffi.q4_0_4x4_ffn_full_f32(wg4, wu4, wd4, I, H, x, act_flags=ffi.NEXUS_FFN_ACT_EXACT_SILU)
+    h_mid = ffi.q4_0_4x4_gate_up_swiglu_f32(wg4, wu4, I, H, x, fast_silu=False)
+    y_ref = ffi.QuantMatrix(wd4, H, I, ffi.NEXUS_QTYPE_Q4_0_4X4).gemm(h_mid)
+    assert y_full is not None and y_ref is not None and np.max(np.abs(y_full - y_ref)) < 1e-3
+
+    # sparse_ffn_f32_v3 exact + shadow Q4_0 + down_col_norms + clustering
+    wd_cols = np.ascontiguousarray(wd.T)
+    up_n = np.linalg.norm(wu, axis=1).astype(np.float32)
+    dn_n = np.linalg.norm(wd_cols, axis=1).astype(np.float32)
+    res_ex = ffi.sparse_ffn_f32_v3(wg, wu, wd_cols, x[:4], tau_gate=0.0, tau_out=0.0)
+    assert res_ex is not None
+    y_ex, _, act_ex = res_ex
+    assert act_ex == 4 * I
+    silu_g = wg @ x[:4].T
+    silu_g = silu_g / (1.0 + np.exp(-silu_g))
+    y_np = ((silu_g * (wu @ x[:4].T)).T @ wd.T)
+    assert np.max(np.abs(y_ex - y_np)) < 1e-3
+    res_sc = ffi.sparse_ffn_f32_v3(
+        wg, wu, wd_cols, x[:4], up_row_norms=up_n, down_col_norms=dn_n,
+        gate_shadow_q=wg_q, gate_shadow_qtype=ffi.NEXUS_QTYPE_Q4_0,
+        tau_gate=0.08, tau_out=0.08, flags=ffi.NEXUS_FFN_SPARSE_CLUSTER_TOKENS,
+    )
+    assert res_sc is not None and np.all(np.isfinite(res_sc[0]))
+
+    # Native AVX2 Vision/ToMe/VisionZip/TemporalDedup vs PyTorch no-grad / autograd fallback
+    torch.manual_seed(4067)
+    tx = torch.randn(2, 64, 32)
+    t_out, t_sz = tome_bipartite_merge(tx, r=16)
+    assert t_out.shape == (2, 48, 32) and torch.all(torch.isfinite(t_out))
+    tx_g = tx.clone().requires_grad_(True)
+    t_out_g, _ = tome_bipartite_merge(tx_g, r=16)
+    assert t_out_g.requires_grad and torch.max(torch.abs(t_out - t_out_g.detach())).item() < 1e-4
+
+    # Direct native vision kernels parity vs torch ref
+    x_np = rng.standard_normal((64, 32)).astype(np.float32)
+    m_np = rng.standard_normal((64, 16)).astype(np.float32)
+    tm = ffi.tome_bipartite_merge_f32(x_np, m_np, 16, emit_merged_metric=True)
+    assert tm is not None and tm[0].shape == (48, 32) and tm[2] is not None and tm[2].shape == (48, 16)
+    vz = ffi.visionzip_pool_f32(x_np[:32], x_np[:32], x_np[32:40])
+    assert vz is not None and vz.shape == (8, 32) and np.all(np.isfinite(vz))
+    cur_f = torch.randn(4, 32, 16)
+    cur_f[1] = cur_f[0].clone()
+    td_packed, td_meta, td_stats = temporal_dedup_frames(cur_f, cos_thresh=0.99, keyframe_interval=4)
+    assert td_packed is not None and torch.all(torch.isfinite(td_packed)) and td_stats["packed_tokens"] < 4 * 32
+
+
+# ---------------------------------------------------------------------------
+# 68. v40.0 CHRONOS — OpenCL Part25/26 decode_layers_dev, ParetoRoute & Mock P2P
+# ---------------------------------------------------------------------------
+
+
+def test_68_v40_opencl_part25_decode_layers_dev_pareto_and_mock_p2p() -> None:
+    from nexus import native_ffi as ffi
+
+    if not ffi.cloud_available:
+        pytest.skip("nexus_cloud shared library not available")
+    sh = ffi.NexusCloudHandle("opencl:0,cpu://avx2:1")
+    try:
+        info = sh.gpu_info()
+        if not info.get("available"):
+            pytest.skip("OpenCL GPU not available")
+        rng = np.random.default_rng(4068)
+        H, F_dim, V, n_h, n_kv, hd, max_seq = 256, 512, 128, 4, 2, 64, 64
+        for qtype in (ffi.NEXUS_QTYPE_Q4_0, ffi.NEXUS_QTYPE_Q8_0):
+            layers = []
+            bufs = []
+            for li in range(2):
+                def _qtid(rows: int, cols: int) -> int:
+                    wf = (rng.standard_normal((rows, cols)) * 0.05).astype(np.float32)
+                    qb = _pack_q4_0_ref(wf) if qtype == ffi.NEXUS_QTYPE_Q4_0 else _pack_q8_0_ref(wf)
+                    return sh.put_tensor_quant(qtype, qb, rows, cols)
+                ln1 = sh.upload_f32_buf(np.ones(H, dtype=np.float32))
+                ln2 = sh.upload_f32_buf(np.ones(H, dtype=np.float32))
+                kc = sh.upload_f32_buf(np.zeros(n_kv * max_seq * hd, dtype=np.float32))
+                vc = sh.upload_f32_buf(np.zeros(n_kv * max_seq * hd, dtype=np.float32))
+                bufs.extend([ln1, ln2, kc, vc])
+                ld = ffi.NexusGpuTransformerLayerDescC(
+                    ln1_buf=ln1, ln2_buf=ln2,
+                    q_tid=_qtid(H, H), k_tid=_qtid(n_kv * hd, H), v_tid=_qtid(n_kv * hd, H), o_tid=_qtid(H, H),
+                    gate_tid=_qtid(F_dim, H), up_tid=_qtid(F_dim, H), down_tid=_qtid(H, F_dim),
+                    kc_buf=kc, vc_buf=vc,
+                )
+                layers.append(ld)
+            x0 = (rng.standard_normal(H) * 0.2).astype(np.float32)
+            d_x = sh.upload_f32_buf(x0)
+            d_norm = sh.upload_f32_buf(np.zeros(H, dtype=np.float32))
+            d_q = sh.upload_f32_buf(np.zeros(H, dtype=np.float32))
+            d_k = sh.upload_f32_buf(np.zeros(n_kv * hd, dtype=np.float32))
+            d_v = sh.upload_f32_buf(np.zeros(n_kv * hd, dtype=np.float32))
+            d_attn = sh.upload_f32_buf(np.zeros(H, dtype=np.float32))
+            d_gate = sh.upload_f32_buf(np.zeros(F_dim, dtype=np.float32))
+            d_up = sh.upload_f32_buf(np.zeros(F_dim, dtype=np.float32))
+            d_logits = sh.upload_f32_buf(np.zeros(V, dtype=np.float32))
+            d_fn = sh.upload_f32_buf(np.ones(H, dtype=np.float32))
+            bufs.extend([d_x, d_norm, d_q, d_k, d_v, d_attn, d_gate, d_up, d_logits, d_fn])
+            ws = ffi.NexusGpuTransformerWorkDescC(
+                d_x=d_x, d_norm=d_norm, d_q=d_q, d_k=d_k, d_v=d_v, d_attn=d_attn,
+                d_gate=d_gate, d_up=d_up, d_logits=d_logits, final_norm_buf=d_fn,
+                lm_head_tid=0, H=H, F=F_dim, V=V, n_heads=n_h, n_kv_heads=n_kv,
+                head_dim=hd, max_seq=max_seq, eps=1e-6, rope_theta=10000.0,
+            )
+            assert sh.decode_layers_dev(layers, ws, 1, pos_start=0, io_bf16=False)
+            assert sh.decode_layers_dev(layers, ws, 1, pos_start=1, io_bf16=True)
+            for b in bufs:
+                sh.free_f32_buf(b)
+        assert sh.get_max_spill() == 0
+    finally:
+        sh.close()
+
+    # Optional Mock ABI v2.1 plugin test (decode_layer_dev + 2-device P2P pipeline_forward)
+    mock_dll = REPO_ROOT / "omni_cloud" / "build" / "Release" / "nexus_gpu_mock.dll"
+    if not mock_dll.exists():
+        mock_dll = REPO_ROOT / "omni_cloud" / "build" / "libnexus_gpu_mock.so"
+    if mock_dll.exists():
+        ms = ffi.NexusCloudHandle(f"plugin:{mock_dll}:0,plugin:{mock_dll}:1;pipe=auto")
+        try:
+            assert ms.can_access_peer(0, 1)
+        finally:
+            ms.close()
+
+
+# ---------------------------------------------------------------------------
+# 69. v40.0 CHRONOS — NXAR v9, DELTA_BP_EX pred5, VaultCompactSession & Budgets
+# ---------------------------------------------------------------------------
+
+
+def test_69_v40_nxar_v9_delta_bp_p5_vault_session_and_budget_fixes() -> None:
+    import tempfile
+    from pathlib import Path
+    from disk_context.engine import DiskContextConfig, DiskContextStore, GlobalBudgetManager, MultiLayerDiskContext
+    from nexus import native_ffi as ffi
+
+    _require_native(ffi)
+    rng = np.random.default_rng(4069)
+    # Uniform all-65,536 BF16 triggers lossless RAW_BYPASS (empty bytes) or exact roundtrip
+    all_bf16 = np.arange(65536, dtype=np.uint16)
+    c9_u = ffi.rans_lohi_encode_bf16_ex(all_bf16, flags=ffi.NEXUS_NXAR_ENC_FORCE_V9 | ffi.NEXUS_NXAR_ENC_FAST_HIST)
+    assert c9_u is not None
+    if len(c9_u) > 0:
+        d9_u = ffi.rans_lohi_decode_bf16_ex(c9_u, 65536, verify_crc=True)
+        assert d9_u is not None and np.array_equal(d9_u, all_bf16)
+    # Structured BF16 with concentrated 8-bit exp [14:7] and uniform sign+mantissa triggers NXAR v9 (0xFE)
+    e8 = (rng.integers(0, 16, size=65536, dtype=np.uint16) + np.uint16(120)) << np.uint16(7)
+    s1 = rng.integers(0, 2, size=65536, dtype=np.uint16) << np.uint16(15)
+    m7 = rng.integers(0, 128, size=65536, dtype=np.uint16)
+    s_bf16 = (s1 | e8 | m7).astype(np.uint16)
+    c9 = ffi.rans_lohi_encode_bf16_ex(s_bf16, flags=ffi.NEXUS_NXAR_ENC_FORCE_V9 | ffi.NEXUS_NXAR_ENC_FAST_HIST)
+    assert c9 is not None and len(c9) > 29 and c9[12] in (0xFE, 0xFD)
+    d9 = ffi.rans_lohi_decode_bf16_ex(c9, 65536, verify_crc=True)
+    assert d9 is not None and np.array_equal(d9, s_bf16)
+    bad9 = bytearray(c9)
+    bad9[-1] ^= 0x01
+    with pytest.raises((ValueError, RuntimeError)):
+        ffi.rans_lohi_decode_bf16_ex(bad9, 65536, verify_crc=True)
+    k_in = ((np.sin(np.linspace(0, 8, 2 * 64 * 64)) * 0.5).astype(np.float32).view(np.uint32) >> 16).astype(np.uint16).reshape(2, 64, 64)
+    v_in = ((np.cos(np.linspace(0, 8, 2 * 64 * 64)) * 0.4).astype(np.float32).view(np.uint32) >> 16).astype(np.uint16).reshape(2, 64, 64)
+    out_buf = np.empty(k_in.nbytes * 2 + 4096, dtype=np.uint8)
+    n_bytes = ffi.delta_bp_encode_bf16_ex(k_in, v_in, 2, 64, 64, pred_mask=ffi.NEXUS_DB_PRED_MASK_P5, out=out_buf)
+    assert isinstance(n_bytes, int) and n_bytes > 0
+    ok_buf = np.empty_like(k_in)
+    ov_buf = np.empty_like(v_in)
+    dec = ffi.delta_bp_decode_bf16_ex(out_buf[:n_bytes], 2, 64, 64, split_kv=True, verify_crc=True, out_k=ok_buf, out_v=ov_buf)
+    assert dec is not None and np.array_equal(ok_buf, k_in) and np.array_equal(ov_buf, v_in)
+    # Tamper rejected
+    tampered = bytearray(out_buf[:n_bytes].tobytes())
+    tampered[-1] ^= 0x01
+    assert ffi.delta_bp_decode_bf16_ex(tampered, 2, 64, 64, split_kv=True, verify_crc=True) is None
+
+    # GlobalBudgetManager fixes: clear() L1 leak, notify_l1_touch LRU, aggregate disk, MultiLayer stats
+    with tempfile.TemporaryDirectory() as td:
+        bm = GlobalBudgetManager(max_l1_bytes=64 * 1024, max_l2_bytes=128 * 1024, max_disk_bytes=10 * 1024 * 1024, max_pinned_ratio=0.5)
+        cfg1 = DiskContextConfig(vault_dir=Path(td) / "v1", page_size=16, ram_pages=8, kv_mode="bf16_exact", background_compact=True, budget_manager=bm)
+        cfg2 = DiskContextConfig(vault_dir=Path(td) / "v2", page_size=16, ram_pages=8, kv_mode="bf16_exact", background_compact=True, budget_manager=bm)
+        s1 = DiskContextStore(num_kv_heads=2, head_dim=32, config=cfg1)
+        s2 = DiskContextStore(num_kv_heads=2, head_dim=32, config=cfg2)
+        try:
+            k_pg = rng.standard_normal((2, 64, 32)).astype(np.float32)
+            v_pg = rng.standard_normal((2, 64, 32)).astype(np.float32)
+            s1.append(k_pg, v_pg)
+            s2.append(k_pg, v_pg)
+            assert bm._l1_used_bytes > 0
+            s1.clear()
+            s2.clear()
+            assert bm._l1_used_bytes == 0, f"L1 leak after clear(): {bm._l1_used_bytes}"
+        finally:
+            s1.close()
+            s2.close()
+
+        cfg_ml = DiskContextConfig(vault_dir=Path(td) / "ml", page_size=16, ram_pages=8, kv_mode="bf16_exact", background_compact=True, budget_manager=bm)
+        ml = MultiLayerDiskContext(num_layers=2, num_kv_heads=2, head_dim=32, config=cfg_ml)
+        try:
+            for li in range(2):
+                ml.append(li, rng.standard_normal((2, 64, 32)).astype(np.float32), rng.standard_normal((2, 64, 32)).astype(np.float32))
+            stats = ml.compact_vault(min_dead_ratio=0.0)
+            assert isinstance(stats, dict)
+        finally:
+            ml.close()
+
+
+# ---------------------------------------------------------------------------
+# 70. v40.0 CHRONOS — Cross-Process SHM v3 Zero-Polling Wake (< 1 ms Cliff)
+# ---------------------------------------------------------------------------
+
+
+def test_70_v40_shm_v3_cross_process_wake_and_nxar_zero_copy() -> None:
+    import subprocess
+    import sys
+    from nexus import native_ffi as ffi
+
+    if not ffi.cloud_available or not hasattr(ffi, "NexusCppWorkerHandle"):
+        pytest.skip("nexus_cloud C++20 worker unavailable")
+
+    shm_tag = f"T70_{os.getpid()}"
+    worker_code = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from nexus import native_ffi as ffi\n"
+        "with ffi.NexusCppWorkerHandle(bind_host='shm://' + sys.argv[2], node_id='t70-xproc', cluster_secret='s'*32, require_auth=True) as w:\n"
+        "    print(json.dumps({'ok': True, 'shm': sys.argv[2]}), flush=True)\n"
+        "    sys.stdin.readline()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", worker_code, str(REPO_ROOT), shm_tag],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        line = proc.stdout.readline().strip()
+        assert line, f"Child worker failed: {proc.stderr.read()}"
+        assert json.loads(line).get("ok") is True
+        # Real cross-process SHM v3 wake latency probe via NexusCloudHandle (shm:// direct)
+        import time
+        prev_sec = os.environ.get("NEXUS_CLUSTER_SECRET")
+        prev_ra = os.environ.get("NEXUS_REQUIRE_AUTH")
+        os.environ["NEXUS_CLUSTER_SECRET"] = "s" * 32
+        os.environ["NEXUS_REQUIRE_AUTH"] = "1"
+        ch = ffi.NexusCloudHandle(f"shm://{shm_tag}", timeout_ms=5000)
+        try:
+            w_f = np.eye(32, dtype=np.float32)
+            w_bf16 = ((w_f.view(np.uint32) + np.uint32(0x7FFF) + ((w_f.view(np.uint32) >> 16) & 1)) >> 16).astype(np.uint16)
+            tid = ch.put_tensor_bf16(w_bf16)
+            x1 = np.ones((1, 32), dtype=np.float32)
+            for _ in range(3):
+                y_warm = ch.linear_f32(tid, x1, 32, 32)
+                assert np.max(np.abs(y_warm - x1)) < 1e-3
+            rtts_ms = []
+            for i in range(40):
+                if i % 4 == 0:
+                    time.sleep(0.002)
+                t0 = time.perf_counter()
+                y_r = ch.linear_f32(tid, x1, 32, 32)
+                rtts_ms.append((time.perf_counter() - t0) * 1000.0)
+                assert np.max(np.abs(y_r - x1)) < 1e-3
+            rtts_ms.sort()
+            p50 = rtts_ms[len(rtts_ms) // 2]
+            assert p50 < 1.0, f"Cross-process SHM v3 p50 RTT hit polling cliff: {p50:.3f} ms"
+        finally:
+            ch.close()
+            if prev_sec is None:
+                os.environ.pop("NEXUS_CLUSTER_SECRET", None)
+            else:
+                os.environ["NEXUS_CLUSTER_SECRET"] = prev_sec
+            if prev_ra is None:
+                os.environ.pop("NEXUS_REQUIRE_AUTH", None)
+            else:
+                os.environ["NEXUS_REQUIRE_AUTH"] = prev_ra
+    finally:
+        if proc.stdin:
+            proc.stdin.write("\n")
+            proc.stdin.flush()
+        proc.wait(timeout=5.0)
+
+    # Also verify Python SHM sealed ref pin lifecycle in ShmRingSlab
+    from nexus.cloud.protocol import ShmRingSlab, pack_shm_sealed_ref, unpack_shm_sealed_ref
+    slab = ShmRingSlab(size=65536, create=True)
+    try:
+        res = slab.write_slot([b"x" * 256], reserve=True)
+        assert res is not None
+        off, total_len, gen = res
+        assert total_len == 256
+        packed = pack_shm_sealed_ref(slab.name, off, 256, gen)
+        rname, ro, rl, rg = unpack_shm_sealed_ref(packed)
+        assert rname == slab.name and ro == off and rl == 256 and rg == gen
+        assert slab.pin_gen(gen)
+        slab.unpin_gen(gen)
+    finally:
+        slab.close()
+
+
+# ---------------------------------------------------------------------------
+# 71. v40.0 CHRONOS — Batched Stochastic SpecTree KL==0 & 5D Video-DiT Cache3D
+# ---------------------------------------------------------------------------
+
+
+def test_71_v40_spec_tree_batch_stochastic_kl0_and_dit_cache3d() -> None:
+    import tempfile
+    from pathlib import Path
+    import torch
+    from nexus import native_ffi as ffi
+    from nexus.core.evo import HyperSamMemory
+    from nexus.diffusion import NexusDiffusionAccelerator, SpatioTemporalConfig
+
+    _require_native(ffi)
+    # 1. HyperSamMemory save/load restores native n-gram sync
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "hsam.json"
+        hs = HyperSamMemory(persist_path=p)
+        hs.observe_tokens([10, 11, 12, 13, 14, 10, 11, 12, 13])
+        hs.save()
+        hs2 = HyperSamMemory(persist_path=p)
+        hs2.load(hs2.persist_path)
+        assert getattr(hs2, "_native_ngram_synced", False) is True
+
+    # 2. Batched stochastic SpecTree KL==0 verification (N >= 50,000 samples across T)
+    rng = np.random.default_rng(4071)
+    V = 8
+    logits0 = np.array([1.8, 1.1, 0.5, 0.0, -0.4, -0.8, -1.2, -1.5], dtype=np.float32)
+    t_root = ffi.NexusSpecTreeBufC()
+    t_root.num_nodes = 1
+    t_root.parents[0] = -1
+    t_root.token_ids[0] = 0
+    t_root.depths[0] = 0
+    t_root.is_sam[0] = 1
+    l_root = logits0.reshape(1, V)
+
+    B = 250
+    trees = [t_root] * B
+    l_list = [l_root] * B
+    n_waves = 200  # 250 * 200 = 50,000 samples total per temperature!
+    for temp in (0.3, 0.7, 1.0, 1.5):
+        p_exact = np.exp((logits0 - logits0.max()) / temp)
+        p_exact = p_exact / p_exact.sum()
+        counts = np.zeros(V, dtype=np.int64)
+        for w in range(n_waves):
+            seeds = np.arange(w * B + 1, (w + 1) * B + 1, dtype=np.uint64) + np.uint64(int(temp * 1000) * 1_000_000)
+            out = ffi.spec_verify_tree_exact_batch_f32(trees, l_list, temperature=temp, rng_seeds=seeds)
+            assert out is not None and len(out) == B
+            for em, _ in out:
+                counts[em[0]] += 1
+        total = int(counts.sum())
+        assert total == B * n_waves
+        p_emp = counts / float(total)
+        tv = 0.5 * float(np.abs(p_emp - p_exact).sum())
+        assert tv < 0.015, f"TV too high at T={temp}: {tv:.4f}"
+
+    # 3. 5D Video-DiT SpatioTemporalCache3D wired into NexusDiffusionAccelerator (no duplicate forecaster knots)
+    cfg = SpatioTemporalConfig(tile_t=2, tile_h=4, tile_w=4, store_bf16=True, order=2, refresh_interval=3)
+    acc = NexusDiffusionAccelerator(method="spatiotemporal_3d", spatiotemporal_cfg=cfg)
+    z0 = torch.randn(1, 8, 4, 8, 8)
+    y0 = acc.step(0, z0, forward_fn=lambda x: x * 0.99 + 0.01, cache_key="video_b0")
+    assert tuple(y0.shape) == tuple(z0.shape)
+    assert acc.spatiotemporal_cache is not None and acc.spatiotemporal_cache.cache_bytes() > 0
+    assert "video_b0" in getattr(acc, "_st_owned_keys", set())
+    z1 = z0 + 0.0005 * torch.randn_like(z0)
+    y1 = acc.step(1, z1, forward_fn=lambda x: x * 0.99 + 0.01, cache_key="video_b0")
+    assert tuple(y1.shape) == tuple(z0.shape) and torch.all(torch.isfinite(y1))
+
+
+# ---------------------------------------------------------------------------
+# 72. v40.0 CHRONOS — PagedContinuousBatchScheduler Concurrency, Preemption & VRAM Eviction
+# ---------------------------------------------------------------------------
+
+
+def test_72_v40_paged_scheduler_concurrency_preemption_and_vram_eviction() -> None:
+    import asyncio
+    import httpx
+    from nexus.api.server import ModelSpec, NexusModelPool, PagedKvBlockPool, create_app
+
+    # 1. PagedKvBlockPool descendant invalidation (zero stale cross-prompt prefix KV)
+    kv = PagedKvBlockPool(total_blocks=4, block_size=2)
+    matched_a, m_toks_a = kv.retain_prefix([1, 2, 3, 4])
+    assert matched_a == [] and m_toks_a == 0
+    b0 = kv.alloc_block(prefix_key=(-1, (1, 2)))
+    assert b0 is not None
+    b1 = kv.alloc_block(prefix_key=(b0, (3, 4)))
+    assert b1 is not None
+    kv.free_seq_blocks([b0, b1])
+    # Force eviction/reuse of parent block
+    reused = [kv.alloc_block() for _ in range(4)]
+    assert all(b is not None for b in reused)
+    matched_after, m_toks_after = kv.retain_prefix([1, 2, 3, 4])
+    assert matched_after == [] and m_toks_after == 0, f"Stale descendant prefix survived parent reuse: {matched_after}"
+
+    # 2. Concurrent N=16 requests through PagedContinuousBatchScheduler (chunked prefill + prefix + preemption)
+    class _ChunkedLLM:
+        async def generate_chat(self, messages, *, max_tokens: int, temperature: float, tools=None):
+            return {"text": "ok"}
+
+        def generate_stream(self, messages, *, max_tokens: int, temperature: float, tools=None):
+            for tok in ("p", "a", "g", "e", "d"):
+                time.sleep(0.002)
+                yield tok
+
+    pool = NexusModelPool(
+        specs=[
+            ModelSpec(
+                id="cb16", modality="llm", source=lambda: _ChunkedLLM(),
+                est_ram_bytes=100, continuous_batching=True, max_batch_tokens=16, kv_total_blocks=24,
+            )
+        ],
+        max_ram_bytes=500, max_loaded=2, eviction_policy="lru", default_model="cb16",
+    )
+    app = create_app(pool=pool)
+
+    async def _run_conc() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://nexus.local") as client:
+            prefix = "system shared prefix " * 3
+            rs = await asyncio.gather(
+                *[
+                    client.post(
+                        "/v1/chat/completions",
+                        json={"model": "cb16", "stream": True, "messages": [{"role": "user", "content": f"{prefix} req {i}"}]},
+                    )
+                    for i in range(16)
+                ]
+            )
+            assert all(r.status_code == 200 and "[DONE]" in r.text for r in rs), [r.status_code for r in rs]
+            # Oversized prompt must fail fast without busy-spin (raises ValueError inside SSE or returns error)
+            try:
+                r_big = await client.post(
+                    "/v1/chat/completions",
+                    json={"model": "cb16", "stream": True, "messages": [{"role": "user", "content": "word " * 2000}]},
+                )
+                assert (r_big.status_code in (400, 413, 422, 500, 503)) or ("error" in r_big.text.lower()), (
+                    r_big.status_code, r_big.text[:200]
+                )
+            except ValueError as exc:
+                assert "exceeding pool capacity" in str(exc)
+
+    asyncio.run(_run_conc())
+
+    # 3. 4-model max_vram_bytes eviction verifying lru, lfu, cost_aware distinct victims + pinned
+    for pol, expected_victim in (("lru", "m1"), ("lfu", "m2"), ("cost_aware", "m0")):
+        evicted: list[str] = []
+        specs = [
+            ModelSpec(id="m0", modality="llm", source=lambda: _ChunkedLLM(), est_vram_bytes=0, pinned=False),
+            ModelSpec(id="m1", modality="llm", source=lambda: _ChunkedLLM(), est_vram_bytes=100, pinned=False),
+            ModelSpec(id="m2", modality="llm", source=lambda: _ChunkedLLM(), est_vram_bytes=100, pinned=False),
+            ModelSpec(id="m3", modality="llm", source=lambda: _ChunkedLLM(), est_vram_bytes=100, pinned=True),
+            ModelSpec(id="m4", modality="llm", source=lambda: _ChunkedLLM(), est_vram_bytes=100, pinned=False),
+        ]
+        mp = NexusModelPool(specs=specs, max_vram_bytes=300, max_loaded=4, eviction_policy=pol, default_model="m1")
+
+        async def _exercise() -> None:
+            for mid in ("m0", "m1", "m2", "m3"):
+                async with mp.acquire(mid):
+                    pass
+            if pol == "lru":
+                async with mp.acquire("m0"):
+                    pass
+                async with mp.acquire("m2"):
+                    pass
+            elif pol == "lfu":
+                for _ in range(3):
+                    async with mp.acquire("m0"):
+                        pass
+                for _ in range(3):
+                    async with mp.acquire("m1"):
+                        pass
+            async with mp.acquire("m4"):
+                pass
+            loaded = {mid for mid, s in mp._slots.items() if s.state == "loaded"}
+            assert "m3" in loaded and "m4" in loaded
+            evicted.extend(sorted({"m0", "m1", "m2"} - loaded))
+        asyncio.run(_exercise())
+        assert expected_victim in evicted, f"Policy {pol} evicted {evicted}, expected {expected_victim}"

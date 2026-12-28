@@ -326,6 +326,8 @@ class LbaKvVault:
         dedup_scope: str = "namespace",
         max_async_bytes: int = 0,
         budget_manager: Any = None,
+        background_compact: bool = True,
+        auto_compact_dead_ratio: float = 0.35,
     ) -> None:
         self.vault_dir = Path(vault_dir)
         self.slab_path = self.vault_dir / SLAB_FILENAME
@@ -335,6 +337,8 @@ class LbaKvVault:
         self.checkpoint_interval = max(1, int(checkpoint_interval))
         self.sync_on_checkpoint = bool(sync_on_checkpoint)
         self.read_only = bool(read_only)
+        self.background_compact = bool(background_compact)
+        self.auto_compact_dead_ratio = max(0.0, min(1.0, float(auto_compact_dead_ratio)))
         self.namespace_id = str(namespace_id) if namespace_id else None
         if dedup_scope not in ("namespace", "global"):
             raise ValueError(f"Invalid dedup_scope {dedup_scope!r}; expected 'namespace' or 'global'")
@@ -1509,14 +1513,34 @@ class LbaKvVault:
     def _async_writer_loop(self) -> None:
         while True:
             raw_batch: list[tuple[int, PageRecord, Optional[bytes], bytes, Optional[tuple[Any, Optional[Callable[[int, int, dict[str, Any]], None]]]]]] = []
+            run_idle_compact = False
             with self._async_cond:
                 while not self._async_queue and not self._async_stop:
-                    self._async_cond.wait()
+                    self._async_cond.wait(timeout=0.5 if self.background_compact else None)
+                    if not self._async_queue and not self._async_stop and self.background_compact:
+                        run_idle_compact = True
+                        break
                 if not self._async_queue and self._async_stop:
                     break
                 while self._async_queue and len(raw_batch) < 64:
                     pid, (rec, raw, c_hash, deferred_fns) = self._async_queue.popitem(last=False)
                     raw_batch.append((pid, rec, raw, c_hash, deferred_fns))
+
+            if run_idle_compact and not raw_batch:
+                try:
+                    if not self._closed and not self.read_only and not self._faulted and self.auto_compact_dead_ratio > 0.0:
+                        with self._meta_lock:
+                            slab_sz = int(self.slab_path.stat().st_size) if self.slab_path.exists() else 0
+                            dead_r = (
+                                float(max(0, slab_sz - self._live_bytes)) / float(slab_sz)
+                                if slab_sz > 0
+                                else 0.0
+                            )
+                        if slab_sz > 0 and dead_r >= self.auto_compact_dead_ratio:
+                            self.compact_vault(min_dead_ratio=self.auto_compact_dead_ratio)
+                except Exception:
+                    pass
+                continue
 
             commit_batch: list[tuple[int, PageRecord, bytes, bytes]] = []
             for pid, rec, raw, c_hash, deferred_fns in raw_batch:
@@ -1905,6 +1929,8 @@ class LbaKvVault:
 
     def flush_background(self, timeout_s: float = 5.0) -> bool:
         """Wait until all enqueued async page writes are drained to the slab & WAL."""
+        if not self._async_queue and not self._async_pending and not self._async_deferred and self._async_error is None:
+            return True
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         with self._async_cond:
             while self._async_queue or self._async_pending or self._async_deferred:
@@ -2519,7 +2545,50 @@ class LbaKvVault:
         verify_crc: bool,
         chunk_bytes: int = _MAX_COALESCE_BYTES,
     ) -> Optional[tuple[dict[int, int], int]]:
-        """Phase-1 zero-pause native shadow copy into ``context.nxkv.compact.tmp``."""
+        """Phase-1 zero-pause native shadow copy into ``context.nxkv.compact.tmp``.
+
+        Prefers persistent ``NexusVaultCompactSession`` (O(N log N) sort/dedup once)
+        and falls back cleanly to ``nexus_vault_compact_copy_step`` if unavailable.
+        """
+        entries_arr = self._build_native_compact_entries(live_snapshot)
+        if entries_arr is None:
+            return None
+        n = len(live_snapshot)
+        c_flags = _COMPACT_FLAG_COPY_ONLY | (_COMPACT_FLAG_VERIFY_CRC if verify_crc else 0)
+        ffi = _get_ffi()
+        sess_open = getattr(ffi, "vault_compact_session_open", None) if ffi is not None else None
+        sess_step = getattr(ffi, "vault_compact_session_step", None) if ffi is not None else None
+        sess_finish = getattr(ffi, "vault_compact_session_finish", None) if ffi is not None else None
+        sess_close = getattr(ffi, "vault_compact_session_close", None) if ffi is not None else None
+        if callable(sess_open) and callable(sess_step) and callable(sess_finish) and callable(sess_close):
+            sess = sess_open(self.vault_dir, entries_arr, n, c_flags)
+            if sess:
+                try:
+                    step_sz = max(1, int(chunk_bytes))
+                    while True:
+                        rc, done, _copied = sess_step(sess, step_sz)
+                        if rc == -2:
+                            raise KVCacheCorruptionError("Native compact session KV29/CRC failure")
+                        if rc != 0:
+                            raise OSError(f"Native vault_compact_session_step failed with rc={rc}")
+                        if done:
+                            break
+                    rc_f, new_offs_arr, stats_d = sess_finish(sess, n)
+                    if rc_f == -2:
+                        fail_pid = stats_d.get("fail_page_id", 0) if stats_d else 0
+                        raise KVCacheCorruptionError(
+                            f"Native compact session KV29/CRC failure for page_id={fail_pid}"
+                        )
+                    if rc_f != 0 or new_offs_arr is None:
+                        raise OSError(f"Native vault_compact_session_finish failed with rc={rc_f}")
+                    old_to_new_off: dict[int, int] = {}
+                    for rec, new_o_raw in zip(live_snapshot, new_offs_arr.tolist()):
+                        old_to_new_off[rec.offset] = int(new_o_raw)
+                    new_slab_b = int(stats_d["new_slab_bytes"]) if stats_d else 0
+                    return old_to_new_off, new_slab_b
+                finally:
+                    sess_close(sess)
+
         lib = _get_core_lib()
         if lib is None or not hasattr(lib, "nexus_vault_compact_copy_step"):
             return None
@@ -2539,19 +2608,14 @@ class LbaKvVault:
         )
         if c_fn is None:
             return None
-        entries_arr = self._build_native_compact_entries(live_snapshot)
-        if entries_arr is None:
-            return None
         import numpy as np
 
-        n = len(live_snapshot)
         new_offs_arr = np.empty(n, dtype=np.uint64)
         cursor = _NexusVaultCopyCursorC()
         cursor.next_unique_idx = 0
         cursor.tmp_write_offset = 0
         cursor.max_chunk_bytes = max(1, int(chunk_bytes))
         cursor.done = 0
-        c_flags = _COMPACT_FLAG_COPY_ONLY | (_COMPACT_FLAG_VERIFY_CRC if verify_crc else 0)
         vault_dir_b = str(self.vault_dir).encode("utf-8")
         stats = _NexusVaultCompactStatsC()
         while True:
@@ -2574,7 +2638,7 @@ class LbaKvVault:
                 raise OSError(f"Native nexus_vault_compact_copy_step failed with rc={rc}")
             if int(cursor.done) != 0:
                 break
-        old_to_new_off: dict[int, int] = {}
+        old_to_new_off = {}
         for rec, new_o_raw in zip(live_snapshot, new_offs_arr.tolist()):
             old_to_new_off[rec.offset] = int(new_o_raw)
         return old_to_new_off, int(cursor.tmp_write_offset)

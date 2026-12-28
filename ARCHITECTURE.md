@@ -1,4 +1,12 @@
-# NEXUS v39.0 ECLIPSE — Architecture
+# NEXUS v40.0 CHRONOS — Architecture
+
+**NEXUS v40.0 CHRONOS (`nexus/_version.py`: `40.0.0`, `CHRONOS`) advances v39.0 ECLIPSE across 8 base native TUs (adding `native/nexus_vision.cpp`), `Q4_K`/`IQ4_XS`/`BF16-X12` `M=8` & `sparse_ffn_f32_v3`, OpenCL 2.0 `Part25`/`Part26` (`84` logged zero-spill / `92` `__kernel void` definitions), `NXAR v9` (`0xFE`) + SIMD `DELTA_BP_EX pred_id=5` + `VaultCompactSession`, Win32 Event-backed `SHM v3` dual-ring `NXC2` (`sealed_shm_imm`), 5D Video-DiT `SpatioTemporalCache3D`, and `PagedContinuousBatchScheduler`:**
+- **8th Base Native TU `native/nexus_vision.cpp` & Multi-ISA `M=8` (`native/`):** Adds AVX2 vision/pooling kernels (hoisting caller `thread_local` `src_inv_ptr`/`dst_inv_ptr` before `parallel_for_min` to eliminate worker-thread dangling TLS references), restores `kDefaultIdleSpinUs = 300ull` (`native/nexus_io_portable.hpp`), adds `Q4_K`/`IQ4_XS`/`BF16-X12` `M=8` paths, L2 single-tile `nexus_q4_0_4x4_ffn_full_f32` (`kGTile = 512u`, `M=1: 1.012×`, `M=8: 0.972×`), and `sparse_ffn_f32_v3` with shadow Q4 clustering (`NEXUS_FFN_SPARSE_CLUSTER_TOKENS`, `1.135×` at `M=4`).
+- **OpenCL 2.0 `Part25`/`Part26` (`84` Logged Zero-Spill / `92` `__kernel void` Kernels) & `decode_layers_dev` (`omni_cloud/`):** Adds small-M `gateup` BF16-IO (`Part26`, verified `q4_cos=0.999984, q8_cos=0.999987`), device-resident `decode_layers_dev` (`0.0170–0.0191 ms` on 2L `512×1024`), removes asymmetric `cpu_jitter = 1.15` penalty inside `run_pareto_route` (`nexus_cloud_c_api.cpp`), and preserves zero-SDK default `NEXUS_ENABLE_{CUDA,VULKAN,MOCK_GPU}_PLUGIN=OFF`. `kNexusOpenClKernelsPart2` remains untouched (`15,875 B` CRLF).
+- **`NXAR v9` (`0xFE`), `NXAR v8` (`24`-blk balanced), SIMD `DELTA_BP_EX pred_id=5` & `VaultCompactSession` (`native/nexus_nexter.cpp`, `disk_context/`):** Fixed `eb_ao[256] → eb_ao[2048]` AVX2 stack buffer overflow, single-thread `enc_part5`/`dec_part5` multi-part loops, `P3`/`P4`/`P5` byte-size race (`correlated_8k`: `1.8384×` restored), `v8` `24`-block balance & `run_half_4` GPR-spill fix, and exact parallel exponent histogram for `NEXUS_NXAR_ENC_FORCE_V9` so Gaussian BF16 tensors emit **`0xFE`** directly (`911.62 / 2,516.04 MB/s`, `0` flips). `DELTA_BP_EX pred_id=5` achieves `2.0317×`, `336.25 / 729.93 MB/s`, `65,536` bijection.
+- **Win32 Event `SHM v3`, `sealed_shm_imm` & `_as_readonly_u8` Fix (`omni_cloud/src/cloud/nexus_shm_sync.hpp`, `nexus/`):** Replaced Win32 virtual-address-keyed `WaitOnAddress` with named Win32 Events + manual-reset `stop_ev_` and closed `bell_snap`-before-scan lost-wakeup races in `nexus_worker_server.cpp` / `nexus_cloud_fabric.cpp`; wired `NEXUS_REQUIRE_AUTH`/`NEXUS_CLUSTER_SECRET` and `shm://` in `nexus_cloud_c_api.cpp`; fixed `_as_readonly_u8` structured-dtype `.view(np.uint8)` in `nexus/native_ffi.py` and `os.fspath(raw_p)` in `nexus/core/evo.py`.
+
+### Prior v39.0 ECLIPSE Baseline Summary
 
 **NEXUS v39.0 ECLIPSE (`nexus/_version.py`: `39.0.0`, `ECLIPSE`) advances v38.0 HELIOS with guided `SpinPool` v2, zero-extra-RAM fused `Q4_0_4X4` Gate+Up+SwiGLU/QKV, OpenCL 2.0 `Part23`/`Part24` (`89` zero-spill kernels), Plugin ABI v2.1, `NXAR v8 FAST_HIST`, native `DELTA_BP_EX`, incremental `vault_compact_copy_step`, masked GQA Disk-KV, `SHM v3` dual-ring `NXC2`, native `SpecTree`, zero-copy `Bipartite_ToMe`, `SpatioTemporalCache3D`, and opt-in `PagedContinuousBatchScheduler`:**
 - **Guided `SpinPool` v2, Fused `Q4_0_4X4` & `HEAD v2` (`native/nexus_io_portable.hpp`, `native/nexus_xplane.cpp`, `native/nexus_quant_*.cpp`):** `nexus_pool_{get_idle_spin_us_v1,decode_threads_v2,parallel_for_steal_v2}` (`DECODE|GUIDED|ALLOW_STEAL`), `big_work_seq_` per-tier decode wakeup, fused `nexus_q4_0_4x4_{gate_up_swiglu,qkv}_f32`, in-place/streaming `Q4_0 <-> Q4_0_4X4` repack (`0 B` extra RAM), `nexus_sparse_ffn_q4_0_4x4_v2`, wired `Q4_K`/`IQ4_XS` 4-row AVX2/VNNI/I8MM kernels, and unified `Q4_0_4X4 HEAD v2` (`ORTHO | OUTLIER_GROUPS`).
@@ -17,7 +25,7 @@
 
 ---
 
-## Unified NEXUS v39.0 ECLIPSE System Overview
+## Unified NEXUS v40.0 CHRONOS System Overview
 
 ```mermaid
 flowchart TB

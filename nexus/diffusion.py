@@ -942,7 +942,7 @@ class SpatioTemporalCache3D:
         return total
 
     def classify(self, key: str, value: torch.Tensor) -> dict[str, Any]:
-        """Classify 3D tiles as `static`, `smooth`, or `dynamic` via one batched D2H norm sync."""
+        """Classify 3D tiles as `static`, `smooth`, or `dynamic` via vectorized norm reduction."""
         x5, _ = self._as_5d(value)
         grid, bounds = self._tiles_for(tuple(x5.shape))
         knots = self._knots.get(key)
@@ -960,36 +960,39 @@ class SpatioTemporalCache3D:
 
         prev_f = knots[0][1].to(dtype=torch.float32)
         cur_f = x5.detach().to(dtype=torch.float32)
+        b_sz, c_sz, t_len, h_len, w_len = x5.shape
+        tt, th, tw = self.cfg.tile_t, self.cfg.tile_h, self.cfg.tile_w
+        n_t, n_h, n_w = grid
         with torch.no_grad():
-            num_list: list[torch.Tensor] = []
-            den_list: list[torch.Tensor] = []
-            for t0, t1, h0, h1, w0, w1 in bounds:
-                pt = prev_f[:, :, t0:t1, h0:h1, w0:w1]
-                ct = cur_f[:, :, t0:t1, h0:h1, w0:w1]
-                num_list.append((ct - pt).norm())
-                den_list.append(pt.norm())
-            vals = torch.stack(num_list + den_list).tolist()
-        n_tiles = len(bounds)
+            if (t_len % tt == 0) and (h_len % th == 0) and (w_len % tw == 0):
+                # Fully vectorized tile reduction (zero Python tile loop).
+                pt_v = prev_f.view(b_sz, c_sz, n_t, tt, n_h, th, n_w, tw).permute(2, 4, 6, 0, 1, 3, 5, 7).reshape(len(bounds), -1)
+                ct_v = cur_f.view(b_sz, c_sz, n_t, tt, n_h, th, n_w, tw).permute(2, 4, 6, 0, 1, 3, 5, 7).reshape(len(bounds), -1)
+                nums = torch.linalg.vector_norm(ct_v - pt_v, dim=1)
+                dens = torch.linalg.vector_norm(pt_v, dim=1)
+            else:
+                # Pad remainder edge tiles cleanly before vectorized reshape.
+                pt_pad = (0, n_w * tw - w_len, 0, n_h * th - h_len, 0, n_t * tt - t_len)
+                pf_p = torch.nn.functional.pad(prev_f, pt_pad)
+                cf_p = torch.nn.functional.pad(cur_f, pt_pad)
+                pt_v = pf_p.view(b_sz, c_sz, n_t, tt, n_h, th, n_w, tw).permute(2, 4, 6, 0, 1, 3, 5, 7).reshape(len(bounds), -1)
+                ct_v = cf_p.view(b_sz, c_sz, n_t, tt, n_h, th, n_w, tw).permute(2, 4, 6, 0, 1, 3, 5, 7).reshape(len(bounds), -1)
+                nums = torch.linalg.vector_norm(ct_v - pt_v, dim=1)
+                dens = torch.linalg.vector_norm(pt_v, dim=1)
+            rel_t = nums / (dens + self.cfg.eps)
+            drifts = rel_t.tolist()
+            dyn_mask = (rel_t > self.cfg.dynamic_thresh).view(grid)
         classes = []
-        drifts = []
         counts = {"static": 0, "smooth": 0, "dynamic": 0}
-        dyn_flags: list[bool] = []
-        eps = self.cfg.eps
-        for i in range(n_tiles):
-            rel = float(vals[i]) / (float(vals[n_tiles + i]) + eps)
-            drifts.append(rel)
+        for rel in drifts:
             if rel <= self.cfg.static_thresh:
                 cls = "static"
-                dyn_flags.append(False)
             elif rel <= self.cfg.dynamic_thresh:
                 cls = "smooth"
-                dyn_flags.append(False)
             else:
                 cls = "dynamic"
-                dyn_flags.append(True)
             classes.append(cls)
             counts[cls] += 1
-        dyn_mask = torch.tensor(dyn_flags, dtype=torch.bool, device=x5.device).view(grid)
         return {
             "grid": grid,
             "classes": classes,
@@ -1086,7 +1089,14 @@ class SpatioTemporalCache3D:
             self.tiles_reused += len(bounds)
             return out5.squeeze(2) if self._was_4d.get(key, False) else out5
 
-        # Precompute scalar Newton weights over knots (at most order + 1 <= 4 terms).
+        has_smooth = any(c == "smooth" for c in classes)
+        if not has_smooth:
+            # Skip FP32 widening and divided-difference math when zero tiles are smooth.
+            out5 = k0_v.to(out_dtype)
+            self.tiles_reused += len(bounds)
+            return out5.squeeze(2) if self._was_4d.get(key, False) else out5
+
+        # Lazily compute Newton divided differences only when >= 1 tile is smooth.
         m = min(len(knots), self.cfg.order + 1)
         ts = [knots[j][0] for j in range(m)]
         k_f32 = [knots[j][1].to(torch.float32) for j in range(m)]
@@ -1595,9 +1605,10 @@ class NexusDiffusionAccelerator:
       - `"teacache"`        : Relative-L1 drift cache reuse.
       - `"magcache"`        : Residual magnitude decay gate (`gamma_t`) with calibration.
       - `"first_block"`     : Block-0 residual probe skipping deep blocks.
-      - `"taylor_teacache"` : TeaCache refresh gate + TaylorSeer forecasting (default).
-      - `"taylor_magcache"` : MagCache decay gate + TaylorSeer forecasting.
-      - `"none"`            : Pass-through baseline.
+      - `"taylor_teacache"`  : TeaCache refresh gate + TaylorSeer forecasting (default).
+      - `"taylor_magcache"`  : MagCache decay gate + TaylorSeer forecasting.
+      - `"spatiotemporal_3d"`: 3D tile-selective BF16 SpatioTemporalCache3D (Video-DiT).
+      - `"none"`             : Pass-through baseline.
     """
 
     def __init__(
@@ -1627,6 +1638,7 @@ class NexusDiffusionAccelerator:
             "first_block",
             "taylor_teacache",
             "taylor_magcache",
+            "spatiotemporal_3d",
             "none",
         }
         if method not in valid:
@@ -1659,9 +1671,12 @@ class NexusDiffusionAccelerator:
         self.first_block = FirstBlockCache(fb_thresh=self.fb_thresh, warmup_steps=self.warmup_steps)
         self.offload = offload_scheduler
         self.spatiotemporal_cfg = spatiotemporal_cfg
+        if method == "spatiotemporal_3d" and spatiotemporal_cfg is None:
+            self.spatiotemporal_cfg = SpatioTemporalConfig(warmup_steps=self.warmup_steps, refresh_interval=self.cache_interval)
         self.spatiotemporal_cache: SpatioTemporalCache3D | None = (
-            SpatioTemporalCache3D(spatiotemporal_cfg) if spatiotemporal_cfg is not None else None
+            SpatioTemporalCache3D(self.spatiotemporal_cfg) if self.spatiotemporal_cfg is not None else None
         )
+        self._st_owned_keys: set[str] = set()
 
         self._wrapped_blocks: nn.ModuleList | None = None
         self._discovered_block_count: int = 0
@@ -1684,6 +1699,7 @@ class NexusDiffusionAccelerator:
         self.first_block.reset()
         if self.spatiotemporal_cache is not None:
             self.spatiotemporal_cache.reset()
+        self._st_owned_keys.clear()
         self._current_step = 0.0
         self._call_step = 0
         self._step_skip_active = False
@@ -1789,12 +1805,94 @@ class NexusDiffusionAccelerator:
         mod_input: torch.Tensor | None = None,
         cache_key: str = "model",
         force_full: bool = False,
+        tile_forward_fn: Callable[[torch.Tensor, tuple[int, int, int, int, int, int]], torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Execute one denoising step using TaylorSeer / TeaCache / MagCache / FirstBlockCache."""
+        """Execute one denoising step using TaylorSeer / TeaCache / MagCache / FirstBlockCache / SpatioTemporalCache3D."""
         t0 = time.perf_counter()
         self._current_step = float(step_idx)
         probe_tensor = mod_input if mod_input is not None else x
         self._stats.total_steps += 1
+
+        use_st3d = (
+            self.enabled
+            and self.spatiotemporal_cache is not None
+            and (
+                self.method == "spatiotemporal_3d"
+                or (x.ndim == 5 and self.spatiotemporal_cfg is not None)
+            )
+            and x.ndim in (4, 5)
+        )
+        if use_st3d and self.spatiotemporal_cache is not None:
+            self._st_owned_keys.add(cache_key)
+            st = self.spatiotemporal_cache
+            if tile_forward_fn is not None:
+                is_warm = (
+                    not force_full
+                    and step_idx >= st.cfg.warmup_steps
+                    and cache_key in st._knots
+                )
+                mask_before = st.needs_refresh_mask(cache_key, step_idx) if is_warm else None
+                res_out = st.selective_step(cache_key, step_idx, x, tile_forward_fn)
+                if is_warm and (mask_before is None or not bool(mask_before.any().item())):
+                    self._stats.cached_steps += 1
+                elif is_warm and mask_before is not None and not bool(mask_before.all().item()):
+                    self._stats.forecast_steps += 1
+                else:
+                    self._last_full_step = float(step_idx)
+                    self._stats.full_steps += 1
+                self._stats.elapsed_ms += (time.perf_counter() - t0) * 1000.0
+                return x + res_out if res_out.shape == x.shape else res_out
+
+            if (
+                not force_full
+                and step_idx >= st.cfg.warmup_steps
+                and cache_key in st._knots
+            ):
+                mask_r = st.needs_refresh_mask(cache_key, step_idx)
+                if mask_r is not None and not bool(mask_r.any().item()):
+                    res_pred = st.forecast(cache_key, step_idx)
+                    self._stats.forecast_steps += 1
+                    self._stats.elapsed_ms += (time.perf_counter() - t0) * 1000.0
+                    return x + res_pred
+
+            # Full step for spatiotemporal_3d key (bypass self.forecaster to avoid duplicate knots).
+            prev_step_level = self._step_level_active
+            self._step_level_active = True
+            try:
+                with _cpu_thread_cap_guard(x):
+                    if forward_fn is not None:
+                        out_raw = forward_fn(x)
+                        out_t, _ = _extract_primary_tensor(out_raw)
+                        out = out_t if out_t is not None else out_raw
+                    elif blocks is not None:
+                        h = x
+                        for blk in blocks:
+                            h_raw = blk(h)
+                            ht, _ = _extract_primary_tensor(h_raw)
+                            h = ht if ht is not None else h
+                        out = h
+                        self._stats.block_calls_full += len(blocks)
+                    elif self._wrapped_blocks is not None:
+                        h = x
+                        for blk in self._wrapped_blocks:
+                            h_raw = blk(h)
+                            ht, _ = _extract_primary_tensor(h_raw)
+                            h = ht if ht is not None else h
+                        out = h
+                    elif self.model is not None:
+                        out_raw = self.model(x)
+                        out_t, _ = _extract_primary_tensor(out_raw)
+                        out = out_t if out_t is not None else out_raw
+                    else:
+                        raise ValueError("Provide `forward_fn`, `blocks`, or construct with a callable `model`")
+            finally:
+                self._step_level_active = prev_step_level
+            if torch.is_tensor(out) and out.shape == x.shape:
+                st.update(cache_key, step_idx, out - x)
+            self._last_full_step = float(step_idx)
+            self._stats.full_steps += 1
+            self._stats.elapsed_ms += (time.perf_counter() - t0) * 1000.0
+            return out
 
         if self.method == "first_block" and blocks is not None and len(blocks) >= 2 and self.enabled:
             prev_step_level = self._step_level_active
@@ -1937,8 +2035,10 @@ class NexusDiffusionAccelerator:
                     e_rel = e_num / e_den
                     if math.isfinite(e_rel):
                         pending_richardson = (e_rel, max(1.0, float(step_idx) - self._last_full_step), pred_ord)
-            self.forecaster.update(cache_key, step_idx, residual, knot0_norm=res_norm_hint)
+            if cache_key not in self._st_owned_keys:
+                self.forecaster.update(cache_key, step_idx, residual, knot0_norm=res_norm_hint)
             if self.spatiotemporal_cache is not None and residual.ndim in (4, 5):
+                self._st_owned_keys.add(cache_key)
                 self.spatiotemporal_cache.update(cache_key, step_idx, residual)
             if pending_richardson is not None:
                 e_rel, h_prev, used_ord = pending_richardson
@@ -1978,6 +2078,7 @@ class NexusDiffusionAccelerator:
         scheduler_step_fn: Callable[[torch.Tensor, torch.Tensor, Any, int], torch.Tensor] | None = None,
         *,
         mod_input_fn: Callable[[torch.Tensor, Any, int], torch.Tensor] | None = None,
+        tile_forward_fn: Callable[[torch.Tensor, tuple[int, int, int, int, int, int]], torch.Tensor] | None = None,
         reset_first: bool = True,
     ) -> torch.Tensor:
         """Run a full accelerated denoising loop over `timesteps`."""
@@ -1993,6 +2094,7 @@ class NexusDiffusionAccelerator:
                     forward_fn=lambda cur, _ts=ts, _i=i: step_fn(cur, _ts, _i),
                     mod_input=mod_in,
                     cache_key="denoise_pred",
+                    tile_forward_fn=tile_forward_fn,
                 )
                 if scheduler_step_fn is not None:
                     x = scheduler_step_fn(pred, x, ts, i)

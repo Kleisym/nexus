@@ -151,14 +151,58 @@ class PagedKvBlockPool:
         self._free: deque[int] = deque(range(self.total_blocks))
         self.prefix_index: dict[tuple[int, tuple[int, ...]], int] = {}
         self._block_to_prefix: dict[int, tuple[int, tuple[int, ...]]] = {}
+        self._prefix_children: dict[int, set[int]] = {}
         self._prefix_lru: deque[int] = deque()
         self.prefix_hits: int = 0
         self.prefix_lookups: int = 0
 
+    def _touch_prefix_lru_locked(self, bid: int) -> None:
+        try:
+            self._prefix_lru.remove(bid)
+        except ValueError:
+            pass
+        self._prefix_lru.append(bid)
+
     def _evict_prefix_entry_locked(self, bid: int) -> None:
-        pk = self._block_to_prefix.pop(bid, None)
-        if pk is not None and self.prefix_index.get(pk) == bid:
-            self.prefix_index.pop(pk, None)
+        stack = [bid]
+        seen: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            children = self._prefix_children.pop(cur, None)
+            if children:
+                stack.extend(children)
+            pk = self._block_to_prefix.pop(cur, None)
+            if pk is not None:
+                if self.prefix_index.get(pk) == cur:
+                    self.prefix_index.pop(pk, None)
+                parent_id = pk[0]
+                if parent_id >= 0:
+                    ps = self._prefix_children.get(parent_id)
+                    if ps is not None:
+                        ps.discard(cur)
+                        if not ps:
+                            self._prefix_children.pop(parent_id, None)
+            try:
+                self._prefix_lru.remove(cur)
+            except ValueError:
+                pass
+
+    def _pop_free_block_locked(self) -> int | None:
+        if not self._free:
+            return None
+        # Recycle unreferenced non-prefix blocks before evicting hot prefix blocks.
+        for cand in self._free:
+            if cand not in self._block_to_prefix:
+                self._free.remove(cand)
+                return cand
+        for lru_bid in list(self._prefix_lru):
+            if self.block_refs.get(lru_bid, 0) == 0 and lru_bid in self._free:
+                self._free.remove(lru_bid)
+                return lru_bid
+        return self._free.popleft()
 
     def alloc_block(self, prefix_key: tuple[int, tuple[int, ...]] | None = None) -> int | None:
         with self._lock:
@@ -173,15 +217,20 @@ class PagedKvBlockPool:
                         except ValueError:
                             pass
                     self.block_refs[hit] += 1
+                    self._touch_prefix_lru_locked(hit)
                     return hit
-            if not self._free:
+            bid = self._pop_free_block_locked()
+            if bid is None:
                 return None
-            bid = self._free.popleft()
             self._evict_prefix_entry_locked(bid)
             self.block_refs[bid] = 1
             if prefix_key is not None:
                 self.prefix_index[prefix_key] = bid
                 self._block_to_prefix[bid] = prefix_key
+                parent_id = prefix_key[0]
+                if parent_id >= 0:
+                    self._prefix_children.setdefault(parent_id, set()).add(bid)
+                self._touch_prefix_lru_locked(bid)
             return bid
 
     def register_prefix(self, block_id: int, prefix_key: tuple[int, tuple[int, ...]]) -> None:
@@ -191,6 +240,10 @@ class PagedKvBlockPool:
             self._evict_prefix_entry_locked(block_id)
             self.prefix_index[prefix_key] = block_id
             self._block_to_prefix[block_id] = prefix_key
+            parent_id = prefix_key[0]
+            if parent_id >= 0:
+                self._prefix_children.setdefault(parent_id, set()).add(block_id)
+            self._touch_prefix_lru_locked(block_id)
 
     def retain_prefix(self, token_ids: Sequence[int]) -> tuple[list[int], int]:
         """Match and retain the longest full-block prefix chain in `prefix_index`."""
@@ -215,6 +268,7 @@ class PagedKvBlockPool:
                     except ValueError:
                         pass
                 self.block_refs[bid] += 1
+                self._touch_prefix_lru_locked(bid)
                 matched.append(bid)
                 parent_id = bid
         return matched, len(matched) * bs
@@ -230,9 +284,9 @@ class PagedKvBlockPool:
         with self._lock:
             if self.block_refs.get(block_id, 0) <= 1:
                 return block_id
-            if not self._free:
+            new_id = self._pop_free_block_locked()
+            if new_id is None:
                 return None
-            new_id = self._free.popleft()
             self._evict_prefix_entry_locked(new_id)
             self.block_refs[block_id] -= 1
             self.block_refs[new_id] = 1
@@ -283,6 +337,7 @@ class SeqState:
     generated_ids: list[int] = field(default_factory=list)
     block_table: list[int] = field(default_factory=list)
     prefilled_tokens: int = 0
+    emitted_count: int = 0
     max_new_tokens: int = 256
     status: str = "waiting"  # waiting | running | preempted | finished | cancelled
     event_queue: asyncio.Queue[Any] | None = None
@@ -327,12 +382,24 @@ class PagedContinuousBatchScheduler:
         )
         self._thread.start()
 
-    @staticmethod
-    def _prompt_pseudo_ids(messages: list[dict[str, Any]]) -> list[int]:
+    def _prompt_pseudo_ids(self, messages: list[dict[str, Any]]) -> list[int]:
         text = _format_messages_prompt(messages)
         if not text:
             return [0]
-        return [int(zlib.crc32(tok.encode("utf-8", errors="replace")) & 0x7FFFFFFF) for tok in text.split()] or [0]
+        enc_fn = getattr(self.handle, "encode", None) if self.handle is not None else None
+        if callable(enc_fn):
+            try:
+                toks = enc_fn(text)
+                if toks:
+                    return [int(t) for t in toks]
+            except Exception:
+                pass
+        import hashlib
+
+        return [
+            int.from_bytes(hashlib.blake2b(tok.encode("utf-8", errors="replace"), digest_size=8).digest(), "little")
+            for tok in text.split()
+        ] or [0]
 
     def _emit_bounded(self, seq: SeqState, val: Any, *, is_control: bool = False) -> bool:
         loop = seq.loop
@@ -390,10 +457,20 @@ class PagedContinuousBatchScheduler:
             return None
         victim = max(cands, key=lambda s: s.created_ns)
         self._running.remove(victim)
+        if victim.stream_iter is not None:
+            close_fn = getattr(victim.stream_iter, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            victim.stream_iter = None
         if victim.block_table:
             self.kv_pool.free_seq_blocks(victim.block_table)
             victim.block_table.clear()
         victim.prefilled_tokens = 0
+        victim.emitted_count = max(victim.emitted_count, len(victim.generated_ids))
+        victim.generated_ids.clear()
         victim.status = "preempted"
         self._waiting.appendleft(victim)
         self._preemptions_total += 1
@@ -461,10 +538,23 @@ class PagedContinuousBatchScheduler:
                 self._waiting = kept_wait
 
                 # Admit waiting requests while under KV watermark and concurrency limit
+                oversized_fail: list[tuple[SeqState, ValueError]] = []
                 while self._waiting and len(self._running) < self.max_running_seqs:
                     if self.kv_pool.pressure() >= self.watermark_preempt and self._running:
                         break
                     nxt = self._waiting[0]
+                    need_total_blocks = (max(1, len(nxt.prompt_ids)) + self.kv_block_size - 1) // self.kv_block_size
+                    if need_total_blocks > self.kv_pool.total_blocks:
+                        self._waiting.popleft()
+                        oversized_fail.append(
+                            (
+                                nxt,
+                                ValueError(
+                                    f"Prompt requires {need_total_blocks} KV blocks, exceeding pool capacity {self.kv_pool.total_blocks}"
+                                ),
+                            )
+                        )
+                        continue
                     if not nxt.block_table:
                         matched, n_tok = self.kv_pool.retain_prefix(nxt.prompt_ids)
                         if matched:
@@ -476,9 +566,12 @@ class PagedContinuousBatchScheduler:
                     self._waiting.popleft()
                     nxt.status = "running"
                     self._running.append(nxt)
+                for os_seq, os_exc in oversized_fail:
+                    self._finish_seq(os_seq, exc=os_exc)
 
                 # Chunked prefill + decode budget allocation
                 budget = self.max_batch_tokens
+                batch_cost: dict[int, int] = {}
                 still_running: list[SeqState] = []
                 for seq in self._running:
                     if seq.cancel_event.is_set():
@@ -492,6 +585,15 @@ class PagedContinuousBatchScheduler:
                         take = min(rem_p, budget)
                         new_pos = seq.prefilled_tokens + take
                         if not self._ensure_blocks_for(seq, new_pos):
+                            need_blocks = (new_pos + self.kv_block_size - 1) // self.kv_block_size
+                            if len(self._running) <= 1 and need_blocks > self.kv_pool.total_blocks:
+                                self._finish_seq(
+                                    seq,
+                                    exc=ValueError(
+                                        f"Prompt requires {need_blocks} KV blocks, exceeding pool capacity {self.kv_pool.total_blocks}"
+                                    ),
+                                )
+                                continue
                             if self.kv_pool.pressure() >= self.watermark_preempt:
                                 victim = self._preempt_one_locked(exclude=seq)
                                 if victim is not None:
@@ -499,12 +601,24 @@ class PagedContinuousBatchScheduler:
                                         still_running.remove(victim)
                                     if victim in batch:
                                         batch.remove(victim)
+                                        budget += batch_cost.pop(id(victim), 0)
                             still_running.append(seq)
                             continue
                         seq.prefilled_tokens = new_pos
                         budget -= take
+                        batch_cost[id(seq)] = take
                     else:
-                        if not self._ensure_blocks_for(seq, len(seq.prompt_ids) + len(seq.generated_ids) + 1):
+                        target_pos = len(seq.prompt_ids) + len(seq.generated_ids) + 1
+                        if not self._ensure_blocks_for(seq, target_pos):
+                            need_blocks = (target_pos + self.kv_block_size - 1) // self.kv_block_size
+                            if len(self._running) <= 1 and need_blocks > self.kv_pool.total_blocks:
+                                self._finish_seq(
+                                    seq,
+                                    exc=ValueError(
+                                        f"Sequence requires {need_blocks} KV blocks, exceeding pool capacity {self.kv_pool.total_blocks}"
+                                    ),
+                                )
+                                continue
                             if self.kv_pool.pressure() >= self.watermark_preempt:
                                 victim = self._preempt_one_locked(exclude=seq)
                                 if victim is not None:
@@ -512,14 +626,19 @@ class PagedContinuousBatchScheduler:
                                         still_running.remove(victim)
                                     if victim in batch:
                                         batch.remove(victim)
+                                        budget += batch_cost.pop(id(victim), 0)
                             still_running.append(seq)
                             continue
                         budget -= 1
+                        batch_cost[id(seq)] = 1
                     still_running.append(seq)
                     batch.append(seq)
                 self._running = still_running
 
             if not batch:
+                if not self._running and not self._waiting:
+                    continue
+                time.sleep(0.001)
                 continue
 
             if has_step_batch:
@@ -543,8 +662,11 @@ class PagedContinuousBatchScheduler:
                     ev_d = _coerce_stream_event(ev)
                     if ev_d.get("token_id") is not None:
                         s.generated_ids.append(int(ev_d["token_id"]))
-                    self._emit_bounded(s, ev_d)
-                    if ev_d.get("finish_reason") or len(s.generated_ids) >= s.max_new_tokens:
+                    if s.emitted_count > 0:
+                        s.emitted_count -= 1
+                    else:
+                        self._emit_bounded(s, ev_d)
+                    if ev_d.get("finish_reason") or (len(s.generated_ids) >= s.max_new_tokens and s.emitted_count == 0):
                         done_seqs.append(s)
                 if done_seqs:
                     with self._cv:
@@ -576,6 +698,9 @@ class PagedContinuousBatchScheduler:
                 ev_d = _coerce_stream_event(item)
                 if ev_d.get("token_id") is not None:
                     s.generated_ids.append(int(ev_d["token_id"]))
+                if s.emitted_count > 0:
+                    s.emitted_count -= 1
+                    continue
                 if not self._emit_bounded(s, ev_d):
                     done_seqs.append(s)
             if done_seqs:
@@ -1105,14 +1230,18 @@ class NexusModelPool:
         if pol == "lfu":
             return min(cands, key=lambda s: (s.access_count, s.last_used_ns))
         if pol == "cost_aware":
-            return min(
-                cands,
-                key=lambda s: (
-                    (max(0.001, s.load_seconds) * float(1 + s.access_count))
-                    / float(max(1, s.spec.est_ram_bytes + s.spec.est_vram_bytes)),
+            def _cost_key(s: ModelSlot) -> tuple[int, float, int]:
+                est_bytes = int(s.spec.est_ram_bytes + s.spec.est_vram_bytes)
+                if est_bytes <= 0:
+                    # Zero-byte models are treated as lowest-cost evictable entries instead of beating multi-GB models.
+                    return (0, max(0.001, s.load_seconds) * float(1 + s.access_count), s.last_used_ns)
+                return (
+                    1,
+                    (max(0.001, s.load_seconds) * float(1 + s.access_count)) / float(est_bytes),
                     s.last_used_ns,
-                ),
-            )
+                )
+
+            return min(cands, key=_cost_key)
         return min(cands, key=lambda s: s.last_used_ns)
 
     async def _close_handle(self, handle: Any, scheduler: PagedContinuousBatchScheduler | None = None) -> None:
@@ -1210,6 +1339,10 @@ class NexusModelPool:
     async def load_model(self, model_id: str) -> ModelSlot:
         slot = self.resolve(model_id)
         await self._ensure_loaded(slot)
+        _, cond = self._ensure_cond()
+        async with cond:
+            slot.access_count += 1
+            slot.last_used_ns = time.monotonic_ns()
         return slot
 
     def prefetch_model(self, model_id: str) -> dict[str, Any]:
@@ -1260,14 +1393,16 @@ class NexusModelPool:
         slot = self.resolve(req_model, modality)
         _, cond = self._ensure_cond()
         _, exec_sem = slot._ensure_sync_primitives()
-        # Protect in-flight request/SSE stream BEFORE awaiting load or eviction.
+        # Protect in-flight request/SSE stream BEFORE awaiting load or eviction; bump access_count only after load succeeds.
         async with cond:
             slot.active_refs += 1
-            slot.access_count += 1
             slot.last_used_ns = time.monotonic_ns()
         sem_acquired = False
         try:
             handle = await self._ensure_loaded(slot)
+            async with cond:
+                slot.access_count += 1
+                slot.last_used_ns = time.monotonic_ns()
             await exec_sem.acquire()
             sem_acquired = True
             yield ModelLease(slot=slot, handle=handle)

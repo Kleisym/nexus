@@ -25,6 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from . import native_ffi
 from .diffusion import _cpu_thread_cap_guard
 
 
@@ -112,6 +113,30 @@ def visionzip_compress(
             anchors_ng = bg_tokens_ng.index_select(dim=0, index=anchor_pos)
             bg_f = bg_tokens_ng if bg_tokens_ng.dtype == torch.float32 else bg_tokens_ng.float()
             anc_norm = F.normalize(anchors_ng if anchors_ng.dtype == torch.float32 else anchors_ng.float(), dim=-1, eps=1e-6)
+            if (
+                tokens.device.type == "cpu"
+                and not tokens.requires_grad
+                and tokens.dtype in (torch.float32, torch.bfloat16)
+                and native_ffi.native_available
+            ):
+                bg_np = bg_f.contiguous().numpy()
+                anc_np = anc_norm.contiguous().numpy()
+                ctx_np = native_ffi.visionzip_pool_f32(bg_np, bg_np, anc_np)
+                if ctx_np is not None:
+                    dom_sel = tokens[0].index_select(0, dom_idx[0])
+                    out = tokens.new_empty((1, k_dom + k_ctx, d))
+                    out[0, :k_dom].copy_(dom_sel)
+                    ctx_t = torch.from_numpy(ctx_np)
+                    out[0, k_dom:].copy_(ctx_t if tokens.dtype == torch.float32 else ctx_t.to(tokens.dtype))
+                    kept = out.shape[1]
+                    return out, {
+                        "orig_tokens": n,
+                        "kept_tokens": kept,
+                        "dominant": k_dom,
+                        "contextual": k_ctx,
+                        "compression_x": round(n / max(1, kept), 3),
+                        "dominant_indices": dom_idx,
+                    }
             sim = torch.mm(bg_f, anc_norm.t())
             assign = sim.argmax(dim=-1)
             # Zero-matrix contextual pooling counts via bincount (avoids [k_ctx, rem] allocation).
@@ -152,6 +177,37 @@ def visionzip_compress(
             anchors_ng = bg_tokens_ng.index_select(dim=1, index=anchor_pos)
             bg_f = bg_tokens_ng if bg_tokens_ng.dtype == torch.float32 else bg_tokens_ng.float()
             anc_norm = F.normalize(anchors_ng if anchors_ng.dtype == torch.float32 else anchors_ng.float(), dim=-1, eps=1e-6)
+            if (
+                tokens.device.type == "cpu"
+                and not tokens.requires_grad
+                and tokens.dtype in (torch.float32, torch.bfloat16)
+                and native_ffi.native_available
+            ):
+                ctx_chunks: list[torch.Tensor] = []
+                native_ok = True
+                for bi in range(b):
+                    bg_np = bg_f[bi].contiguous().numpy()
+                    anc_np = anc_norm[bi].contiguous().numpy()
+                    ctx_np = native_ffi.visionzip_pool_f32(bg_np, bg_np, anc_np)
+                    if ctx_np is None:
+                        native_ok = False
+                        break
+                    ctx_chunks.append(torch.from_numpy(ctx_np))
+                if native_ok:
+                    dom_tokens = torch.gather(tokens, dim=1, index=dom_idx.unsqueeze(-1).expand(-1, -1, d))
+                    out = tokens.new_empty((b, k_dom + k_ctx, d))
+                    out[:, :k_dom].copy_(dom_tokens)
+                    ctx_all = torch.stack(ctx_chunks, dim=0)
+                    out[:, k_dom:].copy_(ctx_all if tokens.dtype == torch.float32 else ctx_all.to(tokens.dtype))
+                    kept = out.shape[1]
+                    return out, {
+                        "orig_tokens": n,
+                        "kept_tokens": kept,
+                        "dominant": k_dom,
+                        "contextual": k_ctx,
+                        "compression_x": round(n / max(1, kept), 3),
+                        "dominant_indices": dom_idx,
+                    }
             sim = torch.bmm(bg_f, anc_norm.transpose(1, 2))
             assign = sim.argmax(dim=-1)
             ctx_cnt = torch.zeros((b, k_ctx, 1), device=tokens.device, dtype=acc_dtype)
@@ -297,6 +353,66 @@ def tome_bipartite_merge(
     r_actual = max(0, min(r_target, src_max - (1 if src_max == 1 else 0), a_idx_len))
     if r_actual <= 0:
         return _pack_ret(tokens, 0, cur_sizes, (met_norm_all if met_norm_all is not None else _norm_full_met()) if return_metric else None)
+
+    # Native zero-materialization AVX2/NEON ToMe fast path (CPU, no autograd, f32/bf16 only).
+    if (
+        tokens.device.type == "cpu"
+        and not tokens.requires_grad
+        and tokens.dtype in (torch.float32, torch.bfloat16)
+        and not (metric is not None and metric.requires_grad)
+        and native_ffi.native_available
+    ):
+        wt_f32 = (work_tok if work_tok.dtype == torch.float32 else work_tok.float()).contiguous()
+        wm_f32 = (work_met if work_met.dtype == torch.float32 else work_met.float()).contiguous()
+        ws_f32 = (
+            work_sz.to(device=tokens.device, dtype=torch.float32).contiguous()
+            if (work_sz is not None and size_weights is not None)
+            else None
+        )
+        cls_len_n = 1 if cls_tok is not None else 0
+        out_x_list: list[torch.Tensor] = []
+        out_s_list: list[torch.Tensor] = []
+        out_m_list: list[torch.Tensor] = []
+        native_ok = True
+        for bi in range(b):
+            res_n = native_ffi.tome_bipartite_merge_f32(
+                wt_f32[bi].numpy(),
+                wm_f32[bi].numpy(),
+                r_actual,
+                size_f32=ws_f32[bi, :, 0].numpy() if ws_f32 is not None else None,
+                emit_merged_metric=return_metric,
+            )
+            if res_n is None:
+                native_ok = False
+                break
+            ox_np, os_np, om_np = res_n
+            out_x_list.append(torch.from_numpy(ox_np))
+            out_s_list.append(torch.from_numpy(os_np).unsqueeze(-1))
+            if return_metric:
+                assert om_np is not None
+                out_m_list.append(torch.from_numpy(om_np))
+        if native_ok:
+            merged_n = int(out_x_list[0].shape[0])
+            out_tok_n = tokens.new_empty((b, cls_len_n + merged_n, d))
+            if cls_tok is not None:
+                out_tok_n[:, :1].copy_(cls_tok)
+            x_stack = torch.stack(out_x_list, dim=0)
+            out_tok_n[:, cls_len_n:].copy_(x_stack if tokens.dtype == torch.float32 else x_stack.to(tokens.dtype))
+            out_sz_n: torch.Tensor | None = None
+            if use_sizes:
+                assert work_sz is not None
+                out_sz_n = work_sz.new_empty((b, cls_len_n + merged_n, 1))
+                if cls_size is not None:
+                    out_sz_n[:, :1].copy_(cls_size)
+                s_stack = torch.stack(out_s_list, dim=0)
+                out_sz_n[:, cls_len_n:].copy_(s_stack if out_sz_n.dtype == torch.float32 else s_stack.to(out_sz_n.dtype))
+            out_met_n: torch.Tensor | None = None
+            if return_metric:
+                out_met_n = wm_f32.new_empty((b, cls_len_n + merged_n, wm_f32.shape[-1]))
+                if cls_met is not None:
+                    out_met_n[:, :1].copy_(cls_met.to(dtype=torch.float32))
+                out_met_n[:, cls_len_n:].copy_(torch.stack(out_m_list, dim=0))
+            return _pack_ret(out_tok_n, r_actual, out_sz_n, out_met_n)
 
     half = nw // 2
     dm = work_met.shape[-1]
@@ -775,6 +891,18 @@ def temporal_dedup_frames(
                 keep_mask[kf] = True
                 kf_count += 1
                 if kf + 1 < end:
+                    if (
+                        frames_tokens.device.type == "cpu"
+                        and not frames_tokens.requires_grad
+                        and frames_tokens.dtype in (torch.float32, torch.bfloat16)
+                        and native_ffi.native_available
+                    ):
+                        cur_np = ft[kf + 1 : end].contiguous().numpy()
+                        ref_np = ft[kf].contiguous().numpy()
+                        m_np = native_ffi.temporal_dedup_mask_f32(cur_np, ref_np, thresh)
+                        if m_np is not None:
+                            keep_mask[kf + 1 : end].copy_(torch.from_numpy(m_np))
+                            continue
                     # Zero-intermediate normalized dot product (avoids [end-kf-1, N, D] allocation).
                     dots = torch.einsum("tnd,nd->tn", ft[kf + 1 : end], ft[kf])
                     dots.mul_(inv_norm[kf + 1 : end]).mul_(inv_norm[kf])

@@ -22,6 +22,7 @@ set(NEXUS_CORE_SOURCES
     native/nexus_guard.cpp
     native/nexus_ggml_bridge.cpp
     native/nexus_sam.cpp
+    native/nexus_vision.cpp
 )
 
 if(NEXUS_BUILD_STATIC)

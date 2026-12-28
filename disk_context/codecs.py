@@ -92,6 +92,7 @@ _ZC_PLANE_RAW = 0
 _ZC_PLANE_RANS8_12B = 1
 _ZC_PLANE_ZLIB = 2
 _ZC_PLANE_RANS16 = 3
+_ZC_PLANE_TANS10 = 4
 
 # Plane codec IDs inside NXDB3001 (DELTA_BP)
 _DB_PLANE_RAW = 0
@@ -99,6 +100,7 @@ _DB_PLANE_ZLIB = 1
 _DB_PLANE_LZMA = 2
 _DB_PLANE_RANS16 = 3
 _DB_PLANE_RANS16_4L = 4
+_DB_PLANE_TANS10_8L = 5
 
 # Predictors inside NXDB3001 (DELTA_BP)
 _DB_PRED_ZEXP = 0
@@ -106,6 +108,7 @@ _DB_PRED_CH_XOR = 1
 _DB_PRED_CH_MONO_DELTA = 2
 _DB_PRED_COMPACT_MONO_DELTA = 3
 _DB_PRED_ZERO_COLLAPSE_RICE = 4
+_DB_PRED_HEAD_PART_P5 = 5
 
 _RANS_M = 4096
 _RANS_MASK = _RANS_M - 1
@@ -511,7 +514,7 @@ def _decode_zexp_compact_bf16(
             f"NXZC3001 framing mismatch: exp={exp_bytes}, sm={sm_bytes}, total={len(payload_mv)}"
         )
 
-    if exp_codec in (_ZC_PLANE_RANS8_12B, _ZC_PLANE_RANS16) or sm_codec in (
+    if exp_codec in (_ZC_PLANE_RANS8_12B, _ZC_PLANE_RANS16, _ZC_PLANE_TANS10) or sm_codec in (
         _ZC_PLANE_RANS8_12B,
         _ZC_PLANE_RANS16,
     ):
@@ -895,7 +898,11 @@ def _try_native_delta_bp_encode_bf16(
     k_bf16: np.ndarray,
     v_bf16: Optional[np.ndarray] = None,
     *,
-    pred_mask: int = (1 << _DB_PRED_COMPACT_MONO_DELTA) | (1 << _DB_PRED_ZERO_COLLAPSE_RICE),
+    pred_mask: int = (
+        (1 << _DB_PRED_COMPACT_MONO_DELTA)
+        | (1 << _DB_PRED_ZERO_COLLAPSE_RICE)
+        | (1 << _DB_PRED_HEAD_PART_P5)
+    ),
 ) -> Optional[bytes]:
     """Try native ``nexus_delta_bp_encode_bf16_ex`` (zero-concat) returning ``NXDB3001`` bytes or None."""
     ka = np.ascontiguousarray(k_bf16, dtype=np.uint16)
@@ -1573,6 +1580,7 @@ def _encode_delta_bp(
     *,
     allow_lzma: bool = False,
     predictors: tuple[int, ...] = (
+        _DB_PRED_HEAD_PART_P5,
         _DB_PRED_ZERO_COLLAPSE_RICE,
         _DB_PRED_COMPACT_MONO_DELTA,
         _DB_PRED_ZEXP,
@@ -1596,7 +1604,8 @@ def _encode_delta_bp(
     native_hit = False
     nat_pred = -1
     nat_pred_mask = (
-        ((1 << _DB_PRED_ZERO_COLLAPSE_RICE) if _DB_PRED_ZERO_COLLAPSE_RICE in predictors else 0)
+        ((1 << _DB_PRED_HEAD_PART_P5) if _DB_PRED_HEAD_PART_P5 in predictors else 0)
+        | ((1 << _DB_PRED_ZERO_COLLAPSE_RICE) if _DB_PRED_ZERO_COLLAPSE_RICE in predictors else 0)
         | ((1 << _DB_PRED_COMPACT_MONO_DELTA) if _DB_PRED_COMPACT_MONO_DELTA in predictors else 0)
     )
     if not is_u32 and nat_pred_mask != 0:
@@ -1610,12 +1619,14 @@ def _encode_delta_bp(
 
     # On ultra profile (allow_lzma=True), skip redundant Python pred_id=0..4 re-races
     # when native pred_id=4 already won (pred_id=4 does not race zlib/lzma planes).
-    if not native_hit or (allow_lzma and nat_pred != _DB_PRED_ZERO_COLLAPSE_RICE):
+    if not native_hit or (allow_lzma and nat_pred not in (_DB_PRED_ZERO_COLLAPSE_RICE, _DB_PRED_HEAD_PART_P5)):
         k_hdt = np.ascontiguousarray(np.transpose(k_u, (0, 2, 1)))
         v_hdt = np.ascontiguousarray(np.transpose(v_u, (0, 2, 1)))
         kv_cdt = np.ascontiguousarray(np.concatenate([k_hdt, v_hdt], axis=0))
 
         for pred_id in predictors:
+            if pred_id == _DB_PRED_HEAD_PART_P5:
+                continue
             if pred_id == _DB_PRED_ZERO_COLLAPSE_RICE:
                 if is_u32:
                     continue
@@ -1751,6 +1762,22 @@ def _decode_delta_bp(
     ) = _DELTA_BP_HDR.unpack_from(payload_mv, 0)
     if magic != _DELTA_BP_MAGIC:
         raise KVCacheCorruptionError(f"Invalid NXDB3001 magic: {magic!r}")
+
+    if pred_id == _DB_PRED_HEAD_PART_P5:
+        if is_u32 or elem_bytes != 2 or num_planes != 0 or (flags & 1) == 0:
+            raise KVCacheCorruptionError(
+                f"Unsupported NXDB3001 pred_id=5 descriptor: elem={elem_bytes}, "
+                f"planes={num_planes}, flags={flags}"
+            )
+        C = 2 * H
+        if int(hdr_H) != C or int(hdr_T) != T or int(hdr_D) != D:
+            raise KVCacheCorruptionError(
+                f"NXDB3001 pred_id=5 shape mismatch: hdr=({hdr_H},{hdr_T},{hdr_D}), expected=({C},{T},{D})"
+            )
+        dec_res5 = _try_native_delta_bp_decode_bf16(
+            payload_mv, C, T, D, split_kv=True, verify_crc=verify_crc
+        )
+        return dec_res5  # type: ignore[return-value]
 
     if pred_id == _DB_PRED_ZERO_COLLAPSE_RICE:
         if is_u32 or elem_bytes != 2 or num_planes != 4 or (flags & 1) == 0:

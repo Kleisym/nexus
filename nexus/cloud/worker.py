@@ -112,6 +112,7 @@ from .protocol import (
     open_cached_shm,
     pack_pipeline_forward_payload,
     pack_shm_ref,
+    pack_shm_sealed_ref,
     read_frame,
     register_shm_doorbell,
     shard_key_to_u64,
@@ -121,6 +122,7 @@ from .protocol import (
     unpack_pipeline_forward_payload,
     unpack_prefetch_list,
     unpack_shm_ref,
+    unpack_shm_sealed_ref,
     unpack_tensor_put_payload,
     unregister_shm_doorbell,
     verify_frame_payload,
@@ -1308,6 +1310,7 @@ class NexusWorkerServer:
         rsp_parts: Sequence[bytes | memoryview] | None = None,
         mac_scheme: str = "hmac_sha256",
         ctrl_flags: int = 0,
+        shm_sealed: bool = False,
         mac_data: bytes | memoryview | None = None,
     ) -> None:
         if status != STATUS_OK:
@@ -1331,6 +1334,7 @@ class NexusWorkerServer:
             compute_ms=comp_ms,
             aux_u64=hdr.aux_u64,
             ctrl_flags=ctrl_flags,
+            shm_sealed=shm_sealed,
             session_key=use_key,
             mac_scheme=mac_scheme,
             nonce=rsp_nonce,
@@ -1356,21 +1360,27 @@ class NexusWorkerServer:
         status = STATUS_OK
         rsp_flags = 0
         rsp_ctrl = 0
+        rsp_shm_sealed = False
         rsp_mac_data: bytes | memoryview | None = None
         rsp_payload: bytes | memoryview = b""
         rsp_parts: Sequence[bytes | memoryview] | None = None
         should_shutdown = False
         new_sess_out: dict[str, Any] | None = None
         resolved_shm: bytes | memoryview | None = None
+        rx_slab_info: tuple[Any, int, int, int] | None = None
 
         def _resolve_req_mac(body_ref: bytes | memoryview) -> bytes | memoryview | None:
-            nonlocal resolved_shm
+            nonlocal resolved_shm, rx_slab_info
             if not hdr.is_shm_ref:
                 return None
-            s_name, s_off, s_len = unpack_shm_ref(body_ref)
-            resolved_shm = open_cached_shm(
-                self._shm_rx_cache, s_name, peer_boot_id=sess.get("peer_boot_id")
-            ).read_view(s_off, s_len)
+            if hdr.is_shm_sealed:
+                s_name, s_off, s_len, s_gen = unpack_shm_sealed_ref(body_ref)
+            else:
+                s_name, s_off, s_len = unpack_shm_ref(body_ref)
+                s_gen = 0
+            slab_r = open_cached_shm(self._shm_rx_cache, s_name, peer_boot_id=sess.get("peer_boot_id"))
+            rx_slab_info = (slab_r, s_off, s_len, s_gen)
+            resolved_shm = slab_r.read_view(s_off, s_len)
             return resolved_shm
 
         self.inflight_ops += 1
@@ -1384,6 +1394,7 @@ class NexusWorkerServer:
                     status = STATUS_AUTH_FAILED
                     rsp_payload = b'{"error":"auth_required"}'
                 else:
+                    req_sealed_ok = bool(hdr.is_shm_sealed and hdr.is_shm_ref and sess.get("same_host"))
                     unwrapped, ok = verify_frame_payload(
                         payload,
                         signed=hdr.is_signed,
@@ -1393,6 +1404,7 @@ class NexusWorkerServer:
                         require_signed=True,
                         zero_copy=True,
                         mac_data_resolver=_resolve_req_mac if hdr.is_shm_ref else None,
+                        sealed_shm_ref=req_sealed_ok,
                     )
                     if not ok:
                         status = STATUS_AUTH_FAILED
@@ -1418,11 +1430,17 @@ class NexusWorkerServer:
                     rsp_payload = b'{"error":"shm_denied_non_loopback"}'
                 else:
                     if resolved_shm is None:
-                        s_name, s_off, s_len = unpack_shm_ref(payload)
-                        resolved_shm = open_cached_shm(
+                        if hdr.is_shm_sealed:
+                            s_name, s_off, s_len, s_gen = unpack_shm_sealed_ref(payload)
+                        else:
+                            s_name, s_off, s_len = unpack_shm_ref(payload)
+                            s_gen = 0
+                        slab_r = open_cached_shm(
                             self._shm_rx_cache, s_name, peer_boot_id=sess.get("peer_boot_id")
-                        ).read_view(s_off, s_len)
-                    # Copy once before cross-thread dispatch; OP_NXAR_PUT runs inline and copies once into immutable bytes.
+                        )
+                        rx_slab_info = (slab_r, s_off, s_len, s_gen)
+                        resolved_shm = slab_r.read_view(s_off, s_len)
+                    # Copy once before cross-thread dispatch; OP_NXAR_PUT runs inline and pins/copies once.
                     payload = resolved_shm if hdr.op == OP_NXAR_PUT else bytes(resolved_shm)
 
             if status == STATUS_OK and hdr.op != OP_AUTH_HANDSHAKE:
@@ -1485,8 +1503,19 @@ class NexusWorkerServer:
                     status, rsp_payload = self._handle_peer_telemetry()
                 elif hdr.op == OP_NXAR_PUT:
                     key, desc, blob = unpack_nxar_put_payload(payload, copy=False)
+                    sealed_pin: tuple[Any, int, int, int] | None = None
+                    if (
+                        hdr.is_shm_sealed
+                        and hdr.is_shm_ref
+                        and rx_slab_info is not None
+                        and rx_slab_info[3] > 0
+                        and isinstance(blob, memoryview)
+                    ):
+                        slab_r, s_off, _s_len, s_gen = rx_slab_info
+                        blob_off = s_off + 8 + len(key.encode("utf-8")) + len(desc)
+                        sealed_pin = (slab_r, s_gen, blob_off, len(blob))
                     try:
-                        self.vault.put_nxar_blob(key, blob, desc)
+                        self.vault.put_nxar_blob(key, blob, desc, sealed_pin=sealed_pin)
                     finally:
                         if isinstance(desc, memoryview):
                             desc.release()
@@ -1517,10 +1546,15 @@ class NexusWorkerServer:
                                 owner_tag=conn_id,
                             )
                             if slot is not None:
-                                off, sz, _gen = slot
+                                off, sz, gen_g = slot
                                 rsp_ctrl |= FLAG_SHM_REF
-                                rsp_payload = pack_shm_ref(slab.name, off, sz)
-                                rsp_mac_data = slab.read_view(off, sz)
+                                if hdr.is_shm_sealed and sess.get("same_host"):
+                                    rsp_shm_sealed = True
+                                    rsp_payload = pack_shm_sealed_ref(slab.name, off, sz, gen_g)
+                                    rsp_mac_data = None
+                                else:
+                                    rsp_payload = pack_shm_ref(slab.name, off, sz)
+                                    rsp_mac_data = slab.read_view(off, sz)
                             else:
                                 rsp_parts = (hdr_g, desc_g, blob_g)
                         else:
@@ -1555,7 +1589,7 @@ class NexusWorkerServer:
             if isinstance(resolved_shm, memoryview):
                 resolved_shm.release()
 
-        return status, rsp_flags, rsp_payload, rsp_parts, rsp_ctrl, rsp_mac_data, should_shutdown, new_sess_out
+        return status, rsp_flags, rsp_payload, rsp_parts, rsp_ctrl, rsp_shm_sealed, rsp_mac_data, should_shutdown, new_sess_out
 
     async def _dispatch_doorbell_frame(
         self,
@@ -1569,7 +1603,7 @@ class NexusWorkerServer:
         t0 = time.perf_counter()
         rsp_mac_data: bytes | memoryview | None = None
         try:
-            status, rsp_flags, rsp_payload, rsp_parts, rsp_ctrl, rsp_mac_data, should_shutdown, _ = (
+            status, rsp_flags, rsp_payload, rsp_parts, rsp_ctrl, rsp_shm_sealed, rsp_mac_data, should_shutdown, _ = (
                 await self._dispatch_frame(sess, conn_id, hdr, payload, peer_is_loopback=True)
             )
             if status != STATUS_OK:
@@ -1595,6 +1629,7 @@ class NexusWorkerServer:
                 compute_ms=comp_ms,
                 aux_u64=hdr.aux_u64,
                 ctrl_flags=rsp_ctrl,
+                shm_sealed=rsp_shm_sealed,
                 session_key=use_key,
                 mac_scheme=mac_scheme,
                 nonce=rsp_nonce,
@@ -1683,7 +1718,7 @@ class NexusWorkerServer:
                 self.wire_rx_bytes += 64 + len(payload)
                 t0 = time.perf_counter()
                 rsp_mac_data: bytes | memoryview | None = None
-                status, rsp_flags, rsp_payload, rsp_parts, rsp_ctrl, rsp_mac_data, should_shutdown, new_sess = (
+                status, rsp_flags, rsp_payload, rsp_parts, rsp_ctrl, rsp_shm_sealed, rsp_mac_data, should_shutdown, new_sess = (
                     await self._dispatch_frame(
                         sess, conn_id, hdr, payload, peer_is_loopback=peer_is_loopback
                     )
@@ -1709,6 +1744,7 @@ class NexusWorkerServer:
                         rsp_parts=rsp_parts,
                         mac_scheme=str(sess.get("mac_scheme", "hmac_sha256")),
                         ctrl_flags=rsp_ctrl,
+                        shm_sealed=rsp_shm_sealed,
                         mac_data=rsp_mac_data,
                     )
                 finally:

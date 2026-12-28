@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexus-runtime"
-version = "39.0.0"
-description = "NEXUS v39.0 ECLIPSE — Cross-device zero-degradation heterogeneous inference runtime with guided lock-free steal_v2 pool ABI, fused Q4_0_4X4 Gate+Up+SwiGLU/QKV & zero-RAM in-place GGUF streaming, dead-code Q4_K/IQ4_XS 4-row & BF16-X12 P5-offload kernels, HEAD v2 hybrid ORTHO+OUTLIER_GROUPS, OpenCL Part23/24 zero-spill BF16-IO quant & fused decode layer, load-adaptive ParetoRoute hysteresis, CUDA/Vulkan Plugin ABI v2 skeletons, multi-GPU pipeline sharding, NXAR v8 4-lane encode/decode, native DELTA_BP_EX pred3/4, incremental 3-phase compact_vault, masked GQA disk attention, SHM v3 zero-copy NXC2 dual-ring, native C++20 SpecTree builder, Video-DiT SpatioTemporalCache3D, and ModelPool paged continuous batching"
+version = "40.0.0"
+description = "NEXUS v40.0 CHRONOS — Cross-device zero-degradation heterogeneous inference runtime with tuned Pool-v2 burst/tail-fetchadd, zero-spill M=8 Q4_K/IQ4_XS/BF16-X12, fused Q4_0_4X4 Gate+Up+SwiGLU/QKV/full-FFN, Sparse FFN v3, native AVX2 Vision/ToMe, OpenCL Part25/26 Q8_0 fused decode_layers_dev & ParetoRoute fixes, NXAR v9 single-pass encode & DELTA_BP_EX pred5 SIMD, persistent VaultCompactSession & budget enforcement, cross-process SHM v3 zero-polling wake, direct SpecTree C-buffer & batched KL=0 verifier, Video-DiT SpatioTemporalCache3D routing, and hardened PagedContinuousBatchScheduler"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
