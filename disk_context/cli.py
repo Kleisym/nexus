@@ -1,4 +1,4 @@
-"""Command-line interface for standalone ``disk_context`` (NEXUS v30.0 HYPERION).
+"""Command-line interface for standalone ``disk_context`` (NEXUS v36.0 HYPERION).
 
 Subcommands:
   - ``info``          : Show capabilities, codecs, presets, and optional packages.
@@ -58,7 +58,7 @@ from .codecs import (
     f32_to_bf16_u16,
     probe_native_capabilities,
 )
-from .engine import DiskContextConfig, DiskContextStore, MultiLayerDiskContext
+from .engine import DiskContextConfig, DiskContextStore, GlobalBudgetManager, MultiLayerDiskContext
 from .lba_vault import (
     COMPACT_COMMIT_FILENAME,
     COMPACT_COMMIT_MAGIC,
@@ -72,7 +72,7 @@ from .lba_vault import (
 )
 from .radix_tree import RADIX_FILENAME, DiskPrefixRadixTree
 
-PACKAGE_VERSION = "30.0.0"
+PACKAGE_VERSION = "36.0.0"
 
 
 # ---------------------------------------------------------------------------
@@ -112,6 +112,43 @@ def measure_rss_bytes() -> tuple[int, str]:
         except Exception:
             pass
     else:
+        if sys.platform.startswith("linux"):
+            try:
+                statm = Path("/proc/self/statm").read_text(encoding="ascii").split()
+                if len(statm) >= 2:
+                    page_sz = int(os.sysconf("SC_PAGE_SIZE"))
+                    return int(statm[1]) * page_sz, "linux_proc_statm"
+            except Exception:
+                pass
+        elif sys.platform == "darwin":
+            try:
+                class _MachTaskBasicInfo(ctypes.Structure):
+                    _fields_ = [
+                        ("virtual_size", ctypes.c_uint64),
+                        ("resident_size", ctypes.c_uint64),
+                        ("resident_size_max", ctypes.c_uint64),
+                        ("user_time", ctypes.c_uint64),
+                        ("system_time", ctypes.c_uint64),
+                        ("policy", ctypes.c_int32),
+                        ("suspend_count", ctypes.c_int32),
+                    ]
+
+                libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                libc.mach_task_self.restype = ctypes.c_uint32
+                libc.task_info.argtypes = [
+                    ctypes.c_uint32,
+                    ctypes.c_int32,
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_uint32),
+                ]
+                libc.task_info.restype = ctypes.c_int32
+                info = _MachTaskBasicInfo()
+                # MACH_TASK_BASIC_INFO = 20, count in natural_t (uint32) units
+                count = ctypes.c_uint32(ctypes.sizeof(info) // 4)
+                if libc.task_info(libc.mach_task_self(), 20, ctypes.byref(info), ctypes.byref(count)) == 0:
+                    return int(info.resident_size), "darwin_mach_resident"
+            except Exception:
+                pass
         try:
             import resource as _res
 
@@ -174,6 +211,7 @@ def cmd_info(_args: argparse.Namespace) -> int:
             "zero_ram_certified",
             "tiered_lossless",
             "tiered_q4_dense",
+            "mobile_fast_l1",
         ],
         "optional_packages": {
             "numpy": str(np.__version__),
@@ -784,6 +822,43 @@ def cmd_verify(_args: argparse.Namespace) -> int:
                     and oh.shape == q_in.shape,
                 )
 
+        # 25. v36 multi-model namespace isolation, GlobalBudgetManager, pinned-descendant radix & zero-alloc L1 cache
+        vdir_ns = root_tmp / "multi_ns"
+        gbm = GlobalBudgetManager(max_l1_bytes=128 * 1024, max_disk_bytes=64 * 1024 * 1024)
+        cfg_a = DiskContextConfig.mobile_fast_l1(
+            vault_dir=vdir_ns, model_id="model_alpha", page_size=8, budget_manager=gbm
+        )
+        cfg_b = DiskContextConfig.mobile_fast_l1(
+            vault_dir=vdir_ns, model_id="model_beta", page_size=8, budget_manager=gbm
+        )
+        with DiskContextStore(1, 16, config=cfg_a) as sa, DiskContextStore(1, 16, config=cfg_b) as sb:
+            ka = f32_to_bf16_u16(rng.standard_normal((1, 32, 16)).astype(np.float32))
+            va = f32_to_bf16_u16(rng.standard_normal((1, 32, 16)).astype(np.float32))
+            sa.append(ka, va)
+            sb.append(ka, va)  # identical bytes in separate namespace
+            sa.flush_to_disk()
+            sb.flush_to_disk()
+            ku_ro, _ = sa.get_page_bf16_u16(0)
+            kf1, _ = sa.get_page_kv(0)
+            kf2, _ = sa.get_page_kv(0)
+            ns_ok = (
+                sa.vault_dir != sb.vault_dir
+                and (not ku_ro.flags.writeable)
+                and (kf1 is kf2)
+                and gbm.stats()["models"] == 2
+                and sa.vault.stats()["dedup_hits"] == 0
+                and sb.vault.stats()["dedup_hits"] == 0
+            )
+        # Skeleton ancestor preserved when descendant is pinned and parent page is evicted
+        vdir_skel = root_tmp / "radix_skel"
+        rt_sk = DiskPrefixRadixTree(vdir_skel, page_size=4, kv_mode=MODE_BF16_EXACT)
+        hs_sk = rt_sk.insert_blocks([1, 2, 3, 4, 5, 6, 7, 8], layer_idx=0, page_ids=[10, 20])
+        rt_sk.pin_path(hs_sk[1:2])  # pin child ONLY, not parent
+        rt_sk.evict_page(10)  # evict parent page -> skeleton must remain!
+        pm_sk = rt_sk.match_prefix([1, 2, 3, 4, 5, 6, 7, 8])
+        skel_ok = pm_sk.matched_tokens == 8 and (0 not in pm_sk.layer_pages)
+        _record("v36_multimodel_gbm_radix_skel_zeroalloc_l1", ns_ok and skel_ok, {"ns_a": str(sa.vault_dir.name), "ns_b": str(sb.vault_dir.name), "skel_matched": pm_sk.matched_tokens})
+
         print(json.dumps({"ok": True, "passed": len(checks), "checks": checks}, indent=2))
         return 0
     except Exception as exc:
@@ -891,7 +966,7 @@ def cmd_demo_zero_ram(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="disk_context",
-        description="Standalone Zero-RAM Disk Context Offloader (NEXUS v30.0 HYPERION)",
+        description="Standalone Zero-RAM Disk Context Offloader (NEXUS v36.0 HYPERION)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

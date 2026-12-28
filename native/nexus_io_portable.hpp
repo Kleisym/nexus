@@ -29,6 +29,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #if defined(_WIN32)
@@ -40,6 +41,9 @@
   #endif
   #include <windows.h>
   #include <malloc.h>
+  #if defined(_MSC_VER)
+    #include <intrin.h>
+  #endif
 #else
   #include <cerrno>
   #include <fcntl.h>
@@ -47,6 +51,9 @@
   #include <unistd.h>
   #if defined(__linux__)
     #include <sched.h>
+  #elif defined(__APPLE__)
+    #include <pthread.h>
+    #include <sys/sysctl.h>
   #endif
 #endif
 
@@ -62,11 +69,64 @@ namespace nexus::io {
 inline void nexus_cpu_pause() noexcept {
 #if defined(NEXUS_PORTABLE_X86)
     _mm_pause();
-#elif defined(NEXUS_PORTABLE_ARM64) && !defined(_MSC_VER)
+#elif defined(NEXUS_PORTABLE_ARM64) && defined(_MSC_VER)
+    __yield();
+#elif defined(NEXUS_PORTABLE_ARM64)
     asm volatile("yield" ::: "memory");
 #else
     std::this_thread::yield();
 #endif
+}
+
+inline std::string read_env_portable(const char* name) {
+    if (!name || name[0] == '\0') return {};
+#if defined(_WIN32)
+    char buf[128];
+    const DWORD n = ::GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
+    if (n == 0u) return {};
+    if (n < sizeof(buf)) return std::string(buf, n);
+    std::string out(n, '\0');
+    const DWORD n2 = ::GetEnvironmentVariableA(name, out.data(), n);
+    if (n2 == 0u || n2 >= n) return {};
+    out.resize(n2);
+    return out;
+#else
+    const char* val = std::getenv(name);
+    return val ? std::string(val) : std::string();
+#endif
+}
+
+inline uint32_t parse_initial_decode_max_m() noexcept {
+    const std::string s = read_env_portable("NEXUS_DECODE_MAX_M");
+    if (!s.empty()) {
+        const char* val = s.c_str();
+        char* endp = nullptr;
+        const unsigned long parsed = std::strtoul(val, &endp, 10);
+        if (endp != val) {
+            while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
+            if (*endp == '\0') {
+                if (parsed < 1ul) return 1u;
+                if (parsed > 64ul) return 64u;
+                return static_cast<uint32_t>(parsed);
+            }
+        }
+    }
+    return 8u;
+}
+
+inline std::atomic<uint32_t>& decode_max_m_state() noexcept {
+    static std::atomic<uint32_t> val{parse_initial_decode_max_m()};
+    return val;
+}
+
+inline uint32_t get_decode_max_m() noexcept {
+    return decode_max_m_state().load(std::memory_order_acquire);
+}
+
+inline int32_t set_decode_max_m(uint32_t max_m) noexcept {
+    if (max_m < 1u || max_m > 64u) return -1;
+    decode_max_m_state().store(max_m, std::memory_order_release);
+    return 0;
 }
 
 inline void* aligned_alloc_page(size_t bytes, size_t alignment = 4096u) noexcept {
@@ -257,18 +317,25 @@ public:
         }
 
         // Transparent sector-aligned staging for unaligned FILE_FLAG_NO_BUFFERING reads
+        // using a persistent TLS 1 MiB sector-aligned buffer (avoids per-read alloc/free churn).
         const uint64_t aligned_off = offset & ~(kSectorAlign - 1u);
         const uint64_t end_off = offset + len;
         const uint64_t aligned_end = (end_off + kSectorAlign - 1u) & ~(kSectorAlign - 1u);
         const uint64_t stage_bytes = aligned_end - aligned_off;
-        const size_t max_chunk = 1u << 20; // 1 MiB chunk
-        const size_t alloc_sz = static_cast<size_t>(std::min<uint64_t>(stage_bytes, max_chunk));
-
-        uint8_t* stage = static_cast<uint8_t*>(aligned_alloc_page(alloc_sz, static_cast<size_t>(kSectorAlign)));
+        static constexpr size_t kMaxStageChunk = 1u << 20; // 1 MiB chunk
+        struct TlStageBuf {
+            uint8_t* ptr = nullptr;
+            TlStageBuf() noexcept
+                : ptr(static_cast<uint8_t*>(aligned_alloc_page(kMaxStageChunk, static_cast<size_t>(kSectorAlign)))) {}
+            ~TlStageBuf() noexcept { aligned_free_page(ptr); }
+        };
+        thread_local TlStageBuf tl_stage;
+        uint8_t* stage = tl_stage.ptr;
         if (!stage) {
             if (err) *err = "aligned_alloc_page failed";
             return false;
         }
+        const size_t alloc_sz = static_cast<size_t>(std::min<uint64_t>(stage_bytes, kMaxStageChunk));
 
         uint8_t* out = static_cast<uint8_t*>(dst);
         size_t copied = 0;
@@ -291,7 +358,6 @@ public:
             }
             cur_off += chunk;
         }
-        aligned_free_page(stage);
         return ok;
 #else
         uint8_t* out = static_cast<uint8_t*>(dst);
@@ -413,9 +479,16 @@ struct CpuTopologyInfo {
     uint32_t decode_threads = 1u;
 };
 
+struct WinCpuGroupSlot {
+    uint16_t group = 0u;
+    uint64_t mask = 0ull;
+};
+
 struct DetectedCpuTopology {
     CpuTopologyInfo info;
     std::vector<int32_t> big_cpu_ids;
+    std::vector<WinCpuGroupSlot> big_win_slots;
+    std::vector<WinCpuGroupSlot> all_win_groups;
 };
 
 #if defined(__linux__)
@@ -455,12 +528,17 @@ inline DetectedCpuTopology detect_cpu_topology() noexcept {
                 RelationProcessorCore,
                 reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
                 &req_bytes)) {
-            struct CoreRec { uint8_t eff; uint32_t logical; std::vector<int32_t> g0_cpus; };
+            struct CoreRec {
+                uint8_t eff;
+                uint32_t logical;
+                std::vector<WinCpuGroupSlot> slots;
+            };
             std::vector<CoreRec> recs;
             recs.reserve(64u);
             uint8_t min_eff = 255u;
             uint8_t max_eff = 0u;
             uint32_t total_logical = 0u;
+            std::vector<WinCpuGroupSlot> all_groups;
             size_t off = 0u;
             while (off + sizeof(DWORD) * 2u <= req_bytes) {
                 const auto* item = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
@@ -468,26 +546,32 @@ inline DetectedCpuTopology detect_cpu_topology() noexcept {
                 if (item->Relationship == RelationProcessorCore) {
                     const uint8_t eff = static_cast<uint8_t>(item->Processor.EfficiencyClass);
                     uint32_t cnt = 0u;
-                    std::vector<int32_t> g0_cpus;
+                    std::vector<WinCpuGroupSlot> slots;
                     for (WORD gi = 0u; gi < item->Processor.GroupCount; ++gi) {
+                        const uint16_t grp = static_cast<uint16_t>(item->Processor.GroupMask[gi].Group);
                         uint64_t gmask = static_cast<uint64_t>(item->Processor.GroupMask[gi].Mask);
+                        if (gmask == 0ull) continue;
+                        bool found_g = false;
+                        for (auto& ag : all_groups) {
+                            if (ag.group == grp) { ag.mask |= gmask; found_g = true; break; }
+                        }
+                        if (!found_g) all_groups.push_back({grp, gmask});
                         cnt += static_cast<uint32_t>(std::popcount(gmask));
-                        if (gi == 0u && item->Processor.GroupMask[gi].Group == 0u) {
-                            while (gmask != 0ull) {
-                                const int32_t cid = static_cast<int32_t>(std::countr_zero(gmask));
-                                g0_cpus.push_back(cid);
-                                gmask &= (gmask - 1ull);
-                            }
+                        while (gmask != 0ull) {
+                            const uint32_t bit = static_cast<uint32_t>(std::countr_zero(gmask));
+                            slots.push_back({grp, 1ull << bit});
+                            gmask &= (gmask - 1ull);
                         }
                     }
                     if (cnt == 0u) cnt = 1u;
-                    recs.push_back({eff, cnt, std::move(g0_cpus)});
+                    recs.push_back({eff, cnt, std::move(slots)});
                     total_logical += cnt;
                     if (eff < min_eff) min_eff = eff;
                     if (eff > max_eff) max_eff = eff;
                 }
                 off += item->Size;
             }
+            out.all_win_groups = std::move(all_groups);
             if (!recs.empty() && total_logical > 0u) {
                 out.info.total_cores = total_logical;
                 if (max_eff > min_eff) {
@@ -495,10 +579,20 @@ inline DetectedCpuTopology detect_cpu_topology() noexcept {
                     for (const auto& cr : recs) {
                         if (cr.eff == max_eff) {
                             big_cnt += cr.logical;
-                            for (int32_t cid : cr.g0_cpus) out.big_cpu_ids.push_back(cid);
+                            for (const auto& sl : cr.slots) {
+                                out.big_win_slots.push_back(sl);
+                                if (sl.group == 0u && sl.mask != 0ull) {
+                                    out.big_cpu_ids.push_back(static_cast<int32_t>(std::countr_zero(sl.mask)));
+                                }
+                            }
                         }
                     }
                     std::sort(out.big_cpu_ids.begin(), out.big_cpu_ids.end());
+                    std::sort(out.big_win_slots.begin(), out.big_win_slots.end(),
+                              [](const WinCpuGroupSlot& a, const WinCpuGroupSlot& b) {
+                                  if (a.group != b.group) return a.group < b.group;
+                                  return a.mask < b.mask;
+                              });
                     if (big_cnt >= 1u && big_cnt < total_logical) {
                         out.info.big_cores = big_cnt;
                         out.info.little_cores = total_logical - big_cnt;
@@ -545,8 +639,9 @@ inline DetectedCpuTopology detect_cpu_topology() noexcept {
         }
         if (peak > 0ull) {
             uint32_t big_cnt = 0u;
+            const uint64_t pct = (lo * 100ull < peak * 65ull) ? 65ull : 85ull;
             for (const auto& kv : metric) {
-                if (kv.second * 100ull >= peak * 85ull) {
+                if (kv.second * 100ull >= peak * pct) {
                     out.big_cpu_ids.push_back(kv.first);
                     ++big_cnt;
                 }
@@ -569,6 +664,21 @@ inline DetectedCpuTopology detect_cpu_topology() noexcept {
             }
         }
     }
+#elif defined(__APPLE__)
+    int p_cores = 0, e_cores = 0;
+    size_t sz = sizeof(p_cores);
+    if (::sysctlbyname("hw.perflevel0.logicalcpu", &p_cores, &sz, nullptr, 0) == 0 && p_cores > 0) {
+        sz = sizeof(e_cores);
+        if (::sysctlbyname("hw.perflevel1.logicalcpu", &e_cores, &sz, nullptr, 0) != 0 || e_cores < 0) {
+            e_cores = 0;
+        }
+        const uint32_t tot = static_cast<uint32_t>(p_cores + e_cores);
+        out.info.total_cores = tot;
+        out.info.big_cores = static_cast<uint32_t>(p_cores);
+        out.info.little_cores = static_cast<uint32_t>(e_cores);
+        out.info.is_heterogeneous = (e_cores > 0) ? 1u : 0u;
+        out.info.decode_threads = (e_cores > 0) ? static_cast<uint32_t>(p_cores) : tot;
+    }
 #endif
     return out;
 }
@@ -578,7 +688,7 @@ inline DetectedCpuTopology detect_cpu_topology() noexcept {
 // ============================================================================
 class NexusSpinPool {
 public:
-    static constexpr int32_t kMaxThreads = 64;
+    static constexpr int32_t kMaxThreads = 256;
     static constexpr uint32_t kBarrierSpinIters = 4096u;
     static constexpr uint32_t kIdleSpinIters = 16384u;
 
@@ -586,29 +696,15 @@ public:
         DetectedCpuTopology det = detect_cpu_topology();
         topo_ = det.info;
         big_cpu_ids_ = std::move(det.big_cpu_ids);
+        big_win_slots_ = std::move(det.big_win_slots);
+        all_win_groups_ = std::move(det.all_win_groups);
 
         uint32_t hw = topo_.total_cores;
         if (hw == 0u) hw = 4u;
         if (hw > static_cast<uint32_t>(kMaxThreads)) hw = static_cast<uint32_t>(kMaxThreads);
         int32_t target = static_cast<int32_t>(hw);
 
-        auto read_env_str = [](const char* name) -> std::string {
-#if defined(_MSC_VER)
-            char* env_buf = nullptr;
-            size_t env_len = 0u;
-            std::string res;
-            if (_dupenv_s(&env_buf, &env_len, name) == 0 && env_buf != nullptr) {
-                res.assign(env_buf);
-                std::free(env_buf);
-            }
-            return res;
-#else
-            const char* val = std::getenv(name);
-            return val ? std::string(val) : std::string();
-#endif
-        };
-
-        const std::string env_threads = read_env_str("NEXUS_CPU_THREADS");
+        const std::string env_threads = read_env_portable("NEXUS_CPU_THREADS");
         if (!env_threads.empty()) {
             const char* val = env_threads.c_str();
             char* endp = nullptr;
@@ -624,7 +720,7 @@ public:
         }
 
         int32_t init_policy = 0; // AUTO
-        const std::string env_pol = read_env_str("NEXUS_CORE_POLICY");
+        const std::string env_pol = read_env_portable("NEXUS_CORE_POLICY");
         if (!env_pol.empty()) {
             std::string s;
             for (char ch : env_pol) {
@@ -709,47 +805,59 @@ public:
         return decode_threads_.load(std::memory_order_acquire);
     }
 
-    // Dispatches [0, total_items) across threads when total_items >= min_par_items.
-    // Callback receives (tid, active_nt, beg, end). Static contiguous slice per tid.
-    void parallel_for_tid_min(
-        uint32_t total_items,
-        uint32_t min_par_items,
-        const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
-    ) {
-        parallel_for_tid_cap(total_items, min_par_items, num_threads_, false, fn);
+    using TaskFn = void(*)(void* ctx, int32_t tid, int32_t nt, uint32_t beg, uint32_t end);
+
+    // Zero-heap-allocation trampoline dispatch helpers.
+    // Dense homogeneous loops stay strictly static (dynamic_chunks = false).
+    template <typename Fn>
+    void parallel_for_tid_min(uint32_t total_items, uint32_t min_par_items, Fn&& fn) {
+        using F = std::remove_reference_t<Fn>;
+        auto tramp = [](void* ctx, int32_t tid, int32_t nt, uint32_t beg, uint32_t end) {
+            (*static_cast<F*>(ctx))(tid, nt, beg, end);
+        };
+        parallel_for_tid_cap(total_items, min_par_items, num_threads_, false, tramp, &fn);
+    }
+
+    // Opt-in dynamic stealing dispatch for variable-cost sparse/pruned loops.
+    template <typename Fn>
+    void parallel_for_dynamic_tid_min(uint32_t total_items, uint32_t min_par_items, Fn&& fn) {
+        using F = std::remove_reference_t<Fn>;
+        auto tramp = [](void* ctx, int32_t tid, int32_t nt, uint32_t beg, uint32_t end) {
+            (*static_cast<F*>(ctx))(tid, nt, beg, end);
+        };
+        parallel_for_tid_cap(total_items, min_par_items, num_threads_, true, tramp, &fn);
     }
 
     // Decode-tuned dispatch: under AUTO or BIG_ONLY on heterogeneous big.LITTLE SoCs,
     // caps active threads to decode_threads (big_cores when heterogeneous).
-    void parallel_for_decode_tid_min(
-        uint32_t total_items,
-        uint32_t min_par_items,
-        const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
-    ) {
+    template <typename Fn>
+    void parallel_for_decode_tid_min(uint32_t total_items, uint32_t min_par_items, Fn&& fn) {
         const int32_t cap = decode_threads_.load(std::memory_order_acquire);
-        parallel_for_tid_cap(total_items, min_par_items, cap, false, fn);
+        using F = std::remove_reference_t<Fn>;
+        auto tramp = [](void* ctx, int32_t tid, int32_t nt, uint32_t beg, uint32_t end) {
+            (*static_cast<F*>(ctx))(tid, nt, beg, end);
+        };
+        parallel_for_tid_cap(total_items, min_par_items, cap, false, tramp, &fn);
     }
 
-    // Dispatches [0, total_items) across threads; callback receives (tid, active_nt, beg, end).
     // Static contiguous slice per tid (safe for callers relying on single call per tid).
-    void parallel_for_tid(
-        uint32_t total_items,
-        const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
-    ) {
-        parallel_for_tid_min(total_items, 32u, fn);
+    template <typename Fn>
+    void parallel_for_tid(uint32_t total_items, Fn&& fn) {
+        parallel_for_tid_min(total_items, 32u, std::forward<Fn>(fn));
     }
 
     template <typename Fn>
     void parallel_for_min(uint32_t total_items, uint32_t min_par_items, Fn&& fn) {
-        parallel_for_tid_cap(total_items, min_par_items, num_threads_, false, [&](int32_t, int32_t, uint32_t beg, uint32_t end) {
-            fn(beg, end);
-        });
+        using F = std::remove_reference_t<Fn>;
+        auto tramp = [](void* ctx, int32_t, int32_t, uint32_t beg, uint32_t end) {
+            (*static_cast<F*>(ctx))(beg, end);
+        };
+        parallel_for_tid_cap(total_items, min_par_items, num_threads_, false, tramp, &fn);
     }
 
-    void parallel_for(uint32_t total_items, const std::function<void(uint32_t, uint32_t)>& fn) {
-        parallel_for_tid_cap(total_items, 32u, num_threads_, false, [&](int32_t, int32_t, uint32_t beg, uint32_t end) {
-            fn(beg, end);
-        });
+    template <typename Fn>
+    void parallel_for(uint32_t total_items, Fn&& fn) {
+        parallel_for_min(total_items, 32u, std::forward<Fn>(fn));
     }
 
 private:
@@ -787,30 +895,50 @@ private:
             for (uint32_t cid = 0u; cid < lim; ++cid) CPU_SET(static_cast<int>(cid), &set);
         }
         (void)::sched_setaffinity(0, sizeof(set), &set); // best-effort; ignore EPERM silently
-#elif defined(_WIN32)
-        if (topo_.is_heterogeneous == 0u || big_cpu_ids_.empty()) return;
+#elif defined(__APPLE__)
+        (void)tid;
+        if (topo_.is_heterogeneous == 0u) return;
         const int32_t pol = core_policy_.load(std::memory_order_acquire);
-        const uint32_t max_bits = static_cast<uint32_t>(sizeof(DWORD_PTR) * 8u);
-        DWORD_PTR mask = 0;
+        const qos_class_t qc = (pol == 2) ? QOS_CLASS_USER_INITIATED : QOS_CLASS_USER_INTERACTIVE;
+        (void)::pthread_set_qos_class_self_np(qc, 0);
+#elif defined(_WIN32)
+        if (topo_.is_heterogeneous == 0u && all_win_groups_.size() <= 1u) return;
+        const int32_t pol = core_policy_.load(std::memory_order_acquire);
         if (pol == 0 || pol == 1) {
-            if (tid >= 0 && static_cast<size_t>(tid) < big_cpu_ids_.size()) {
-                const int32_t cid = big_cpu_ids_[static_cast<size_t>(tid)];
-                if (cid >= 0 && static_cast<uint32_t>(cid) < max_bits) {
-                    mask = (static_cast<DWORD_PTR>(1) << cid);
-                }
+            if (topo_.is_heterogeneous == 0u || big_win_slots_.empty()) return;
+            GROUP_AFFINITY ga{};
+            if (tid >= 0 && static_cast<size_t>(tid) < big_win_slots_.size()) {
+                const auto& sl = big_win_slots_[static_cast<size_t>(tid)];
+                ga.Group = static_cast<WORD>(sl.group);
+                ga.Mask = static_cast<KAFFINITY>(sl.mask);
             } else {
-                for (int32_t cid : big_cpu_ids_) {
-                    if (cid >= 0 && static_cast<uint32_t>(cid) < max_bits) {
-                        mask |= (static_cast<DWORD_PTR>(1) << cid);
-                    }
+                const uint16_t grp0 = big_win_slots_[0].group;
+                bool single_group = true;
+                uint64_t gmask = 0ull;
+                for (const auto& sl : big_win_slots_) {
+                    if (sl.group != grp0) { single_group = false; break; }
+                    gmask |= sl.mask;
+                }
+                if (single_group && gmask != 0ull) {
+                    ga.Group = static_cast<WORD>(grp0);
+                    ga.Mask = static_cast<KAFFINITY>(gmask);
+                } else {
+                    const auto& sl = big_win_slots_[static_cast<size_t>(std::max<int32_t>(0, tid)) % big_win_slots_.size()];
+                    ga.Group = static_cast<WORD>(sl.group);
+                    ga.Mask = static_cast<KAFFINITY>(sl.mask);
                 }
             }
-        } else {
-            const uint32_t lim = std::min<uint32_t>(topo_.total_cores, max_bits);
-            mask = (lim >= max_bits) ? (~static_cast<DWORD_PTR>(0)) : ((static_cast<DWORD_PTR>(1) << lim) - 1u);
-        }
-        if (mask != 0) {
-            (void)::SetThreadAffinityMask(::GetCurrentThread(), mask);
+            if (ga.Mask != 0) {
+                (void)::SetThreadGroupAffinity(::GetCurrentThread(), &ga, nullptr);
+            }
+        } else if (!all_win_groups_.empty()) {
+            const auto& grp = all_win_groups_[static_cast<size_t>(std::max<int32_t>(0, tid)) % all_win_groups_.size()];
+            if (grp.mask != 0ull) {
+                GROUP_AFFINITY ga{};
+                ga.Group = static_cast<WORD>(grp.group);
+                ga.Mask = static_cast<KAFFINITY>(grp.mask);
+                (void)::SetThreadGroupAffinity(::GetCurrentThread(), &ga, nullptr);
+            }
         }
 #else
         (void)tid;
@@ -822,25 +950,27 @@ private:
         uint32_t min_par_items,
         int32_t max_nt,
         bool dynamic_chunks,
-        const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
+        TaskFn fn,
+        void* ctx
     ) {
-        if (total_items == 0u) return;
+        if (total_items == 0u || !fn) return;
         const uint32_t min_par = (min_par_items == 0u) ? 1u : min_par_items;
         const int32_t eff_cap = std::max<int32_t>(1, std::min<int32_t>(num_threads_, max_nt));
         if (eff_cap <= 1 || total_items < min_par) {
-            fn(0, 1, 0u, total_items);
+            fn(ctx, 0, 1, 0u, total_items);
             return;
         }
         std::lock_guard<std::mutex> lk(api_mtx_);
         const int32_t nt = std::min<int32_t>(eff_cap, static_cast<int32_t>(total_items));
         if (nt <= 1) {
-            fn(0, 1, 0u, total_items);
+            fn(ctx, 0, 1, 0u, total_items);
             return;
         }
         const uint32_t chunk = (dynamic_chunks && total_items >= 64u && total_items <= 0xC0000000u)
             ? std::max<uint32_t>(8u, total_items / static_cast<uint32_t>(nt * 8))
             : 0u;
-        current_fn_ = &fn;
+        current_fn_ = fn;
+        current_ctx_ = ctx;
         current_total_ = total_items;
         active_workers_ = nt;
         chunk_size_ = chunk;
@@ -852,7 +982,7 @@ private:
             wake_cv_.notify_all();
         }
 
-        run_chunk(0, nt, total_items, chunk, fn);
+        run_chunk(0, nt, total_items, chunk, fn, ctx);
 
         uint32_t spins = 0u;
         while (pending_.load(std::memory_order_acquire) > 0) {
@@ -863,6 +993,7 @@ private:
             }
         }
         current_fn_ = nullptr;
+        current_ctx_ = nullptr;
     }
 
     void run_chunk(
@@ -870,20 +1001,21 @@ private:
         int32_t nt,
         uint32_t total,
         uint32_t chunk,
-        const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>& fn
+        TaskFn fn,
+        void* ctx
     ) {
         if (chunk > 0u) {
             while (true) {
                 const uint32_t beg = next_tile_.fetch_add(chunk, std::memory_order_relaxed);
                 if (beg >= total) break;
                 const uint32_t end = (total - beg > chunk) ? (beg + chunk) : total;
-                fn(tid, nt, beg, end);
+                fn(ctx, tid, nt, beg, end);
             }
             return;
         }
         const uint32_t beg = static_cast<uint32_t>((static_cast<uint64_t>(total) * static_cast<uint64_t>(tid)) / static_cast<uint64_t>(nt));
         const uint32_t end = static_cast<uint32_t>((static_cast<uint64_t>(total) * static_cast<uint64_t>(tid + 1)) / static_cast<uint64_t>(nt));
-        if (beg < end) fn(tid, nt, beg, end);
+        if (beg < end) fn(ctx, tid, nt, beg, end);
     }
 
     void worker_loop(int32_t tid, uint64_t seen_gen) {
@@ -920,7 +1052,7 @@ private:
             seen_gen = cur_gen;
 
             if (tid < active_workers_ && current_fn_ != nullptr) {
-                run_chunk(tid, active_workers_, current_total_, chunk_size_, *current_fn_);
+                run_chunk(tid, active_workers_, current_total_, chunk_size_, current_fn_, current_ctx_);
                 pending_.fetch_sub(1, std::memory_order_release);
             }
         }
@@ -945,13 +1077,16 @@ private:
     std::vector<std::thread> workers_;
     CpuTopologyInfo topo_{};
     std::vector<int32_t> big_cpu_ids_;
+    std::vector<WinCpuGroupSlot> big_win_slots_;
+    std::vector<WinCpuGroupSlot> all_win_groups_;
     bool explicit_env_threads_ = false;
     bool explicit_env_policy_ = false;
     alignas(64) std::atomic<int32_t> core_policy_{0};
     alignas(64) std::atomic<int32_t> decode_threads_{1};
     alignas(64) int32_t num_threads_ = 1;
     alignas(64) std::atomic<bool> stop_{false};
-    alignas(64) const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>* current_fn_ = nullptr;
+    alignas(64) TaskFn current_fn_ = nullptr;
+    void* current_ctx_ = nullptr;
     alignas(64) uint32_t current_total_ = 0;
     alignas(64) int32_t active_workers_ = 0;
     alignas(64) uint32_t chunk_size_ = 0;

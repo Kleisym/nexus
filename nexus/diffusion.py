@@ -22,6 +22,7 @@ import importlib
 import io
 import math
 import os
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -53,9 +54,43 @@ def _tensor_rel_l1(cur: torch.Tensor, ref: torch.Tensor, eps: float = 1e-6) -> f
         return float((diff / denom).item())
 
 
+def _select_best_device() -> str:
+    """Select best available PyTorch compute device across CUDA/ROCm, MPS, XPU, and CPU."""
+    if torch.cuda.is_available():
+        return "cuda"
+    mps_be = getattr(torch.backends, "mps", None)
+    if mps_be is not None and mps_be.is_available():
+        return "mps"
+    xpu_be = getattr(torch, "xpu", None)
+    if xpu_be is not None and hasattr(xpu_be, "is_available") and xpu_be.is_available():
+        return "xpu"
+    return "cpu"
+
+
+def _empty_device_cache(device: torch.device) -> None:
+    """Release backend allocator cache across CUDA/ROCm, MPS, and XPU."""
+    dt = device.type
+    if dt == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif dt == "mps":
+        mps_mod = getattr(torch, "mps", None)
+        if mps_mod is not None and hasattr(mps_mod, "empty_cache"):
+            mps_mod.empty_cache()
+    elif dt == "xpu":
+        xpu_mod = getattr(torch, "xpu", None)
+        if xpu_mod is not None and hasattr(xpu_mod, "empty_cache"):
+            xpu_mod.empty_cache()
+
+
+_THREAD_CAP_LOCK = threading.Lock()
+_THREAD_CAP_DEPTH = 0
+_THREAD_CAP_SAVED: int | None = None
+
+
 @contextmanager
 def _cpu_thread_cap_guard(x: torch.Tensor | None):
-    """Cap PyTorch intra-op CPU threads to <= 4 for small blocks (avoids thread contention)."""
+    """Refcounted intra-op CPU thread cap to <= 4 for small blocks (safe across pooled threads)."""
+    global _THREAD_CAP_DEPTH, _THREAD_CAP_SAVED
     if x is None or not torch.is_tensor(x) or x.device.type != "cpu":
         yield
         return
@@ -71,16 +106,28 @@ def _cpu_thread_cap_guard(x: torch.Tensor | None):
     if not (256 <= d_dim <= 512 and 128 <= n_tok <= 256):
         yield
         return
-    prev_threads = int(torch.get_num_threads())
-    target_threads = min(4, prev_threads)
-    if target_threads >= prev_threads or target_threads < 1:
-        yield
-        return
-    torch.set_num_threads(target_threads)
+    acquired = False
+    with _THREAD_CAP_LOCK:
+        if _THREAD_CAP_DEPTH == 0:
+            prev_threads = int(torch.get_num_threads())
+            target_threads = min(4, prev_threads)
+            if 1 <= target_threads < prev_threads:
+                _THREAD_CAP_SAVED = prev_threads
+                torch.set_num_threads(target_threads)
+                _THREAD_CAP_DEPTH = 1
+                acquired = True
+        else:
+            _THREAD_CAP_DEPTH += 1
+            acquired = True
     try:
         yield
     finally:
-        torch.set_num_threads(prev_threads)
+        if acquired:
+            with _THREAD_CAP_LOCK:
+                _THREAD_CAP_DEPTH -= 1
+                if _THREAD_CAP_DEPTH == 0 and _THREAD_CAP_SAVED is not None:
+                    torch.set_num_threads(_THREAD_CAP_SAVED)
+                    _THREAD_CAP_SAVED = None
 
 
 def _tensor_l2_norm(x: torch.Tensor) -> float:
@@ -300,12 +347,16 @@ class TaylorSeerForecaster:
         self._diffs[key] = diffs
         self._last_step[key] = t_cur
 
-        # Cache freshly computed L2 norms + finiteness check to avoid redundant tensor scans.
+        # Batch L2 norms into a single device->host sync instead of up to 4 .item() stalls.
         with torch.no_grad():
-            if knot0_norm is not None:
-                d_norms = [float(knot0_norm), *(float(d.norm().item()) for d in diffs[1:])]
+            to_norm = diffs[1:] if knot0_norm is not None else diffs
+            if len(to_norm) == 1:
+                batched = [float(to_norm[0].norm().item())]
+            elif len(to_norm) > 1:
+                batched = [float(v) for v in torch.stack([d.norm() for d in to_norm]).tolist()]
             else:
-                d_norms = [float(d.norm().item()) for d in diffs]
+                batched = []
+            d_norms = [float(knot0_norm), *batched] if knot0_norm is not None else batched
         self._diff_norms[key] = d_norms
         knot0_ok = math.isfinite(d_norms[0])
         self._knot0_finite[key] = knot0_ok
@@ -808,14 +859,14 @@ class StageOffloadScheduler:
         self,
         stages: Mapping[str, nn.Module] | None = None,
         *,
-        active_device: str | torch.device = "cuda" if torch.cuda.is_available() else "cpu",
+        active_device: str | torch.device | None = None,
         offload_device: str | torch.device = "cpu",
         disk_offload_dir: str | None = None,
         stage_order: Sequence[str] = ("text_encoder", "dit", "vae"),
         nxar_vault: Any | None = None,
     ) -> None:
         self.stages: dict[str, nn.Module] = dict(stages or {})
-        self.active_device = torch.device(active_device)
+        self.active_device = torch.device(_select_best_device() if active_device is None else active_device)
         self.offload_device = torch.device(offload_device)
         self.disk_offload_dir = disk_offload_dir
         self.stage_order: tuple[str, ...] = tuple(stage_order)
@@ -985,8 +1036,7 @@ class StageOffloadScheduler:
                 self.offload_bytes_freed += self._release_tensor_storage(name, mod)
         else:
             mod.to(self.offload_device)
-        if self.active_device.type == "cuda" and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        _empty_device_cache(self.active_device)
 
     def stats(self) -> dict[str, Any]:
         return {

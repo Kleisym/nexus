@@ -55,7 +55,7 @@ class SuffixAutomatonDrafter:
         for t in tail:
             self._append_single(int(t))
 
-    def _append_single(self, tok_i: int) -> None:
+    def _append_single(self, tok_i: int, max_ep_steps: int = 16) -> None:
         pos = len(self.tokens)
         self.tokens.append(tok_i)
         cur = len(self.states)
@@ -92,7 +92,7 @@ class SuffixAutomatonDrafter:
         # Keep endpos + prev_endpos fresh along suffix link chain (bounded depth for speed)
         s = self.states[cur].link
         steps = 0
-        while s > 0 and steps < 16:
+        while s > 0 and steps < max_ep_steps:
             st_s = self.states[s]
             if st_s.endpos != pos:
                 st_s.prev_endpos = st_s.endpos
@@ -105,10 +105,19 @@ class SuffixAutomatonDrafter:
         self._append_single(int(tok))
 
     def extend_many(self, toks: list[int]) -> None:
+        ep_steps = 6 if len(toks) > 16 else 16
         for t in toks:
-            self.extend_token(int(t))
+            self._rollover_if_needed()
+            self._append_single(int(t), max_ep_steps=ep_steps)
 
-    def propose(self, suffix: list[int], max_len: int = 8, min_match: int = 2) -> tuple[list[int], int]:
+    def propose(
+        self,
+        suffix: list[int],
+        max_len: int = 8,
+        min_match: int = 2,
+        *,
+        is_live_tail: bool = False,
+    ) -> tuple[list[int], int]:
         """Find the longest matching suffix in the SAM and return its continuation tokens.
 
         Supports optional ``min_match=1`` fallback and LZ77 self-overlapping cyclic
@@ -117,11 +126,18 @@ class SuffixAutomatonDrafter:
         Returns:
             (proposed_tokens, matched_suffix_len)
         """
-        cont, best_match_len, _period = self.propose_with_period(suffix, max_len=max_len, min_match=min_match)
+        cont, best_match_len, _period = self.propose_with_period(
+            suffix, max_len=max_len, min_match=min_match, is_live_tail=is_live_tail
+        )
         return cont, best_match_len
 
     def propose_with_period(
-        self, suffix: list[int], max_len: int = 8, min_match: int = 2
+        self,
+        suffix: list[int],
+        max_len: int = 8,
+        min_match: int = 2,
+        *,
+        is_live_tail: bool = False,
     ) -> tuple[list[int], int, int]:
         """Find longest matching suffix continuation and detect verified repeating period.
 
@@ -130,21 +146,32 @@ class SuffixAutomatonDrafter:
             where ``period = (n - 1) - best_endpos`` when ``best_match_len >= 2 * period``
             (two consecutive verified periods in stream), else ``0``.
         """
-        n = len(self.tokens)
+        tokens = self.tokens
+        n = len(tokens)
         mm = max(1, int(min_match))
         ml = int(max_len)
         if ml <= 0 or n < mm + 1 or not suffix:
             return [], 0, 0
 
-        tail = suffix[-16:]
-        tail_len = len(tail)
+        suf_len = len(suffix)
+        tail_start = suf_len - 16 if suf_len > 16 else 0
+        tail_len = suf_len - tail_start
         states = self.states
         best_match_len = 0
         best_endpos = -1
         best_prev_ep = -1
 
+        tail_matches_live = is_live_tail
+        if not tail_matches_live and n >= tail_len:
+            base = n - tail_len
+            tail_matches_live = True
+            for i in range(tail_len):
+                if tokens[base + i] != suffix[tail_start + i]:
+                    tail_matches_live = False
+                    break
+
         # O(depth) suffix-link fast path when query tail matches the live stream tail.
-        if n >= tail_len and self.tokens[n - tail_len : n] == tail:
+        if tail_matches_live and n >= tail_len:
             st = states[self.last].link
             while st > 0:
                 st_obj = states[st]
@@ -174,8 +201,8 @@ class SuffixAutomatonDrafter:
                     break
                 st = 0
                 ok = True
-                for tok in tail[start:]:
-                    nxt = states[st].next_map.get(tok)
+                for i in range(tail_start + start, suf_len):
+                    nxt = states[st].next_map.get(suffix[i])
                     if nxt is None:
                         ok = False
                         break
@@ -220,17 +247,30 @@ class SuffixAutomatonDrafter:
         if best_endpos < 0:
             return [], 0, 0
 
-        cont = list(self.tokens[best_endpos + 1 : min(n, best_endpos + 1 + ml)])
+        cont = tokens[best_endpos + 1 : min(n, best_endpos + 1 + ml)]
         period = (n - 1) - best_endpos
-        overlap_ok = (
+        overlap_ok = False
+        if (
             best_match_len >= 2
             and period > 0
             and best_endpos + 1 >= best_match_len
             and n >= best_match_len
             and tail_len >= best_match_len
-            and self.tokens[n - best_match_len : n] == tail[-best_match_len:]
-            and self.tokens[best_endpos - best_match_len + 1 : best_endpos + 1] == self.tokens[n - best_match_len : n]
-        )
+        ):
+            n_base = n - best_match_len
+            ep_base = best_endpos - best_match_len + 1
+            sf_base = suf_len - best_match_len
+            overlap_ok = True
+            if not is_live_tail:
+                for i in range(best_match_len):
+                    if tokens[n_base + i] != suffix[sf_base + i]:
+                        overlap_ok = False
+                        break
+            if overlap_ok:
+                for i in range(best_match_len):
+                    if tokens[ep_base + i] != tokens[n_base + i]:
+                        overlap_ok = False
+                        break
         period_out = period if (overlap_ok and best_match_len >= 2 * period) else 0
         if overlap_ok and period < ml and len(cont) == period:
             while len(cont) < ml:
@@ -240,9 +280,9 @@ class SuffixAutomatonDrafter:
             and 0 <= best_prev_ep < n - 1
             and (n - 1 - best_prev_ep) > period
         ):
-            alt_cont = list(self.tokens[best_prev_ep + 1 : min(n, best_prev_ep + 1 + ml)])
-            if len(alt_cont) > len(cont):
-                cont = alt_cont
+            alt_end = min(n, best_prev_ep + 1 + ml)
+            if (alt_end - (best_prev_ep + 1)) > len(cont):
+                cont = tokens[best_prev_ep + 1 : alt_end]
                 period_out = 0
         return cont, best_match_len, period_out
 

@@ -25,8 +25,11 @@ import time
 import uuid
 import zlib
 from collections import deque
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
 import re
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Sequence
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
@@ -34,6 +37,11 @@ from pydantic import BaseModel, Field
 
 from .._version import CODENAME, VERSION_LABEL, __version__
 from ..native_ffi import isa_name, native_available
+
+try:
+    import torch as _torch  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    _torch = None  # type: ignore[assignment]
 
 _THRASH_STATE_MAP = {
     "NORMAL": 0,
@@ -46,6 +54,534 @@ _FIDELITY_MODE_MAP = {
     "BOUNDED_CERTIFIED": 1,
     "LOSSLESS_BIT_EXACT": 2,
 }
+
+
+def _prom_escape(value: str) -> str:
+    return str(value).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+def _empty_device_caches() -> None:
+    if _torch is None:
+        return
+    try:
+        if _torch.cuda.is_available():
+            _torch.cuda.empty_cache()
+    except Exception:
+        pass
+    try:
+        mps_mod = getattr(_torch, "mps", None)
+        if mps_mod is not None and hasattr(mps_mod, "empty_cache"):
+            mps_be = getattr(_torch.backends, "mps", None)
+            if mps_be is not None and mps_be.is_available():
+                mps_mod.empty_cache()
+    except Exception:
+        pass
+    try:
+        xpu_mod = getattr(_torch, "xpu", None)
+        if xpu_mod is not None and hasattr(xpu_mod, "is_available") and xpu_mod.is_available():
+            xpu_mod.empty_cache()
+    except Exception:
+        pass
+
+
+class ModelNotFoundError(KeyError):
+    """Raised when an explicit model ID is not registered in NexusModelPool."""
+
+
+class PoolExhaustedError(TimeoutError):
+    """Raised when NexusModelPool cannot free capacity within wait_timeout_s."""
+
+
+@dataclass
+class ModelSpec:
+    """Declarative specification for a model managed by `NexusModelPool`."""
+
+    id: str
+    modality: str = "llm"
+    source: Any = None
+    aliases: tuple[str, ...] = ()
+    est_ram_bytes: int = 0
+    est_vram_bytes: int = 0
+    precision: str = "auto"
+    kv_mode: str = "fwht_q4"
+    quality: str = "auto"
+    pinned: bool = False
+    max_concurrency: int = 4
+    lazy_load: bool = True
+    tier_hint: str = "auto"
+    disk_context: Any = None
+    ram_pages: int = 0
+
+    def __post_init__(self) -> None:
+        self.id = str(self.id).strip()
+        self.modality = str(self.modality or "llm").strip().lower()
+        if isinstance(self.aliases, list):
+            self.aliases = tuple(str(a).strip() for a in self.aliases if str(a).strip())
+        self.max_concurrency = max(1, int(self.max_concurrency))
+        self.est_ram_bytes = max(0, int(self.est_ram_bytes))
+        self.est_vram_bytes = max(0, int(self.est_vram_bytes))
+
+
+@dataclass
+class ModelSlot:
+    """Live state, locks, and telemetry for one pooled model."""
+
+    spec: ModelSpec
+    handle: Any = None
+    state: str = "unloaded"  # unloaded | loading | loaded | evicting
+    loaded_at: float = 0.0
+    last_used_ns: int = 0
+    active_refs: int = 0
+    counters: dict[str, int] = field(
+        default_factory=lambda: {
+            "chat_requests": 0,
+            "messages_requests": 0,
+            "image_requests": 0,
+            "audio_requests": 0,
+            "tokens_generated_total": 0,
+            "degeneration_events_total": 0,
+        }
+    )
+    ttft_s: deque[float] = field(default_factory=lambda: deque(maxlen=512))
+    itl_s: deque[float] = field(default_factory=lambda: deque(maxlen=2048))
+    fidelity_certificate: dict[str, Any] | None = None
+    kv_disk_stats: dict[str, Any] | None = None
+    backend_degen_events_total: int = 0
+    evictions_total: int = 0
+    load_seconds: float = 0.0
+    _loop_id: int = 0
+    _load_lock: asyncio.Lock | None = field(default=None, repr=False)
+    _exec_sem: asyncio.Semaphore | None = field(default=None, repr=False)
+
+    def _ensure_sync_primitives(self) -> tuple[asyncio.Lock, asyncio.Semaphore]:
+        lid = id(asyncio.get_running_loop())
+        if self._loop_id != lid or self._load_lock is None or self._exec_sem is None:
+            self._loop_id = lid
+            self._load_lock = asyncio.Lock()
+            self._exec_sem = asyncio.Semaphore(self.spec.max_concurrency)
+        return self._load_lock, self._exec_sem
+
+
+@dataclass
+class ModelLease:
+    slot: ModelSlot
+    handle: Any
+
+
+def _instantiate_model_spec(spec: ModelSpec) -> Any:
+    """Materialize a backend handle from `ModelSpec.source` (path, callable, or live object)."""
+    src = spec.source
+    if src is None:
+        return None
+    if isinstance(src, (str, os.PathLike)):
+        p = Path(src)
+        if spec.modality in ("llm", "text") and p.suffix.lower() in (".gguf", ".safetensors"):
+            from ..engine import NexusEngine
+
+            return NexusEngine.from_path(
+                p,
+                precision=spec.precision,
+                kv_mode=spec.kv_mode,
+                quality=spec.quality,
+                disk_context=spec.disk_context,
+                ram_pages=spec.ram_pages,
+            )
+        from ..accelerate import accelerate
+
+        return accelerate(
+            p,
+            mode=spec.modality if spec.modality not in ("llm", "text") else "auto",
+            precision=spec.precision,
+            kv_mode=spec.kv_mode,
+            quality=spec.quality,
+            disk_context=spec.disk_context,
+            ram_pages=spec.ram_pages,
+        )
+    if callable(src) and not any(
+        hasattr(src, attr) for attr in ("generate_chat", "generate_stream", "generate_images", "transcribe")
+    ):
+        sig = inspect.signature(src)
+        if len(sig.parameters) == 0:
+            return src()
+    return src
+
+
+def _extract_handle_telemetry(handle: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "spec_acceptance_ratio": 0.0,
+        "kv_memory_bytes": 0,
+        "nxar_vault_bytes": 0,
+        "thrash_guard_state": "NORMAL",
+        "fidelity_mode": "QUANTIZED_FAST",
+        "fidelity_certificate": None,
+        "kv_disk": None,
+        "kv_crc32_failures_total": 0,
+        "backend_degen_events": 0,
+        "nan_inf_logits_total": 0,
+    }
+    if handle is None or not hasattr(handle, "stats") or not callable(handle.stats):
+        return out
+    try:
+        bs = handle.stats()
+    except Exception:
+        return out
+    if not isinstance(bs, dict):
+        return out
+    out["spec_acceptance_ratio"] = float(bs.get("spec_acceptance_ratio", bs.get("acceptance_rate", 0.0)))
+    out["kv_memory_bytes"] = int(bs.get("kv_memory_bytes", 0))
+    out["nxar_vault_bytes"] = int(bs.get("nxar_vault_bytes", 0))
+    out["thrash_guard_state"] = str(bs.get("thrash_guard_state", "NORMAL"))
+    fc = bs.get("fidelity_certificate")
+    if isinstance(fc, dict):
+        out["fidelity_certificate"] = fc
+        out["fidelity_mode"] = str(fc.get("mode", "QUANTIZED_FAST"))
+    elif "fidelity_mode" in bs:
+        out["fidelity_mode"] = str(bs.get("fidelity_mode", "QUANTIZED_FAST"))
+    kvd = bs.get("kv_disk")
+    if isinstance(kvd, dict):
+        out["kv_disk"] = kvd
+        out["kv_crc32_failures_total"] = int(
+            kvd.get("crc32_failures_total", kvd.get("kv_crc32_failures", 0))
+        )
+    else:
+        out["kv_crc32_failures_total"] = int(
+            bs.get("kv_crc32_failures_total", bs.get("kv_crc32_failures", 0))
+        )
+    dg = bs.get("degeneration_guard")
+    if not isinstance(dg, dict):
+        dg = bs.get("guard")
+    if isinstance(dg, dict):
+        out["backend_degen_events"] = int(dg.get("events_total", dg.get("degeneration_events", 0)))
+        out["nan_inf_logits_total"] = int(dg.get("nan_inf_logits_total", dg.get("nan_inf_events", 0)))
+    else:
+        out["backend_degen_events"] = int(bs.get("degeneration_events_total", bs.get("degeneration_events", 0)))
+        out["nan_inf_logits_total"] = int(bs.get("nan_inf_logits_total", bs.get("nan_inf_events", 0)))
+    return out
+
+
+class NexusModelPool:
+    """Bounded-memory multi-model pool with singleflight load, LRU eviction, and active-ref pinning."""
+
+    def __init__(
+        self,
+        specs: Sequence[ModelSpec] = (),
+        *,
+        max_ram_bytes: int = 0,
+        max_vram_bytes: int = 0,
+        max_loaded: int = 0,
+        default_model: str | None = None,
+        eviction_policy: str = "lru",
+        wait_timeout_s: float = 30.0,
+    ) -> None:
+        self.max_ram_bytes = max(0, int(max_ram_bytes))
+        self.max_vram_bytes = max(0, int(max_vram_bytes))
+        self.max_loaded = max(0, int(max_loaded))
+        self.default_model = default_model
+        self.eviction_policy = str(eviction_policy or "lru").strip().lower()
+        self.wait_timeout_s = max(0.01, float(wait_timeout_s))
+        self._slots: dict[str, ModelSlot] = {}
+        self._aliases: dict[str, str] = {}
+        self._loop_id: int = 0
+        self._meta_lock: asyncio.Lock | None = None
+        self._cond: asyncio.Condition | None = None
+        self._rr_cursor: int = 0
+
+        for sp in specs:
+            self.register(sp)
+
+    def _ensure_cond(self) -> tuple[asyncio.Lock, asyncio.Condition]:
+        lid = id(asyncio.get_running_loop())
+        if self._loop_id != lid or self._meta_lock is None or self._cond is None:
+            self._loop_id = lid
+            self._meta_lock = asyncio.Lock()
+            self._cond = asyncio.Condition(self._meta_lock)
+        return self._meta_lock, self._cond
+
+    def register(self, spec: ModelSpec) -> ModelSlot:
+        slot = ModelSlot(spec=spec)
+        self._slots[spec.id] = slot
+        for alias in spec.aliases:
+            self._aliases[alias] = spec.id
+        if self.default_model is None:
+            self.default_model = spec.id
+        # If caller supplied a pre-instantiated live object (not path/factory), mark loaded when non-lazy.
+        if (
+            not spec.lazy_load
+            and spec.source is not None
+            and not isinstance(spec.source, (str, os.PathLike))
+            and not (
+                callable(spec.source)
+                and not any(
+                    hasattr(spec.source, attr)
+                    for attr in ("generate_chat", "generate_stream", "generate_images", "transcribe")
+                )
+            )
+        ):
+            slot.handle = spec.source
+            slot.state = "loaded"
+            slot.loaded_at = time.time()
+            slot.last_used_ns = time.monotonic_ns()
+        return slot
+
+    def specs(self) -> list[ModelSpec]:
+        return [s.spec for s in self._slots.values()]
+
+    def slots(self) -> list[ModelSlot]:
+        return list(self._slots.values())
+
+    def resolve(self, req_model: str | None, modality: str = "llm") -> ModelSlot:
+        mod = str(modality or "llm").strip().lower()
+        if req_model:
+            key = str(req_model).strip()
+            if key in self._slots:
+                return self._slots[key]
+            aliased = self._aliases.get(key)
+            if aliased is not None and aliased in self._slots:
+                return self._slots[aliased]
+            raise ModelNotFoundError(f"Model {key!r} is not registered in NexusModelPool")
+
+        if self.default_model and self.default_model in self._slots:
+            ds = self._slots[self.default_model]
+            if ds.spec.modality == mod or mod == "llm":
+                return ds
+        for sl in self._slots.values():
+            if sl.spec.modality == mod:
+                return sl
+        if self.default_model and self.default_model in self._slots:
+            return self._slots[self.default_model]
+        if self._slots:
+            return next(iter(self._slots.values()))
+        raise ModelNotFoundError(f"No models registered for modality {mod!r}")
+
+    def used_ram_bytes(self) -> int:
+        return sum(s.spec.est_ram_bytes for s in self._slots.values() if s.state in ("loaded", "loading", "evicting"))
+
+    def used_vram_bytes(self) -> int:
+        return sum(s.spec.est_vram_bytes for s in self._slots.values() if s.state in ("loaded", "loading", "evicting"))
+
+    def loaded_count(self) -> int:
+        return sum(1 for s in self._slots.values() if s.state in ("loaded", "loading", "evicting"))
+
+    def _fits_budget_for(self, target: ModelSlot) -> bool:
+        other_ram = sum(
+            s.spec.est_ram_bytes
+            for s in self._slots.values()
+            if s is not target and s.state in ("loaded", "loading", "evicting")
+        )
+        other_vram = sum(
+            s.spec.est_vram_bytes
+            for s in self._slots.values()
+            if s is not target and s.state in ("loaded", "loading", "evicting")
+        )
+        other_cnt = sum(
+            1
+            for s in self._slots.values()
+            if s is not target and s.state in ("loaded", "loading", "evicting")
+        )
+        if self.max_ram_bytes > 0 and (other_ram + target.spec.est_ram_bytes) > self.max_ram_bytes:
+            return False
+        if self.max_vram_bytes > 0 and (other_vram + target.spec.est_vram_bytes) > self.max_vram_bytes:
+            return False
+        if self.max_loaded > 0 and (other_cnt + 1) > self.max_loaded:
+            return False
+        return True
+
+    def _pick_evict_victim_locked(self, exclude: ModelSlot) -> ModelSlot | None:
+        cands = [
+            s
+            for s in self._slots.values()
+            if s is not exclude and s.state == "loaded" and s.active_refs == 0 and not s.spec.pinned
+        ]
+        if not cands:
+            return None
+        return min(cands, key=lambda s: s.last_used_ns)
+
+    async def _close_handle(self, handle: Any) -> None:
+        if handle is None:
+            return
+        close_fn = getattr(handle, "close", None)
+        if callable(close_fn):
+            try:
+                if inspect.iscoroutinefunction(close_fn):
+                    await close_fn()
+                else:
+                    await asyncio.to_thread(close_fn)
+            except Exception:
+                pass
+        _empty_device_caches()
+
+    async def _ensure_loaded(self, slot: ModelSlot) -> Any:
+        load_lock, _exec_sem = slot._ensure_sync_primitives()
+        _, cond = self._ensure_cond()
+        async with load_lock:
+            if slot.state == "loaded":
+                slot.last_used_ns = time.monotonic_ns()
+                return slot.handle
+
+            deadline = time.monotonic() + self.wait_timeout_s
+            while True:
+                victim: ModelSlot | None = None
+                v_handle: Any = None
+                async with cond:
+                    if self._fits_budget_for(slot):
+                        slot.state = "loading"
+                        break
+                    victim = self._pick_evict_victim_locked(slot)
+                    if victim is not None:
+                        victim.state = "evicting"
+                        v_handle = victim.handle
+                        victim.handle = None
+                        victim.evictions_total += 1
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            raise PoolExhaustedError(
+                                f"Model pool capacity exhausted waiting to load {slot.spec.id!r}"
+                            )
+                        try:
+                            await asyncio.wait_for(cond.wait(), timeout=remaining)
+                        except asyncio.TimeoutError as exc:
+                            raise PoolExhaustedError(
+                                f"Model pool capacity exhausted waiting to load {slot.spec.id!r}"
+                            ) from exc
+                        continue
+                await self._close_handle(v_handle)
+                async with cond:
+                    victim.state = "unloaded"
+                    cond.notify_all()
+
+            t0 = time.perf_counter()
+            try:
+                handle = await asyncio.to_thread(_instantiate_model_spec, slot.spec)
+            except Exception:
+                async with cond:
+                    slot.state = "unloaded"
+                    slot.handle = None
+                    cond.notify_all()
+                raise
+            elapsed = max(0.0, time.perf_counter() - t0)
+            tel = _extract_handle_telemetry(handle)
+            async with cond:
+                slot.handle = handle
+                slot.state = "loaded"
+                slot.loaded_at = time.time()
+                slot.last_used_ns = time.monotonic_ns()
+                slot.load_seconds = elapsed
+                slot.fidelity_certificate = tel["fidelity_certificate"]
+                slot.kv_disk_stats = tel["kv_disk"]
+                cond.notify_all()
+            return handle
+
+    async def load_model(self, model_id: str) -> ModelSlot:
+        slot = self.resolve(model_id)
+        await self._ensure_loaded(slot)
+        return slot
+
+    async def unload_model(self, model_id: str, *, force: bool = False) -> bool:
+        slot = self.resolve(model_id)
+        _, cond = self._ensure_cond()
+        handle_to_close: Any = None
+        async with cond:
+            if slot.state != "loaded":
+                return False
+            if slot.active_refs > 0 and not force:
+                return False
+            slot.state = "evicting"
+            handle_to_close = slot.handle
+            slot.handle = None
+            slot.evictions_total += 1
+        await self._close_handle(handle_to_close)
+        async with cond:
+            slot.state = "unloaded"
+            cond.notify_all()
+        return True
+
+    @asynccontextmanager
+    async def acquire(self, req_model: str | None = None, modality: str = "llm") -> AsyncIterator[ModelLease]:
+        slot = self.resolve(req_model, modality)
+        _, cond = self._ensure_cond()
+        _, exec_sem = slot._ensure_sync_primitives()
+        # Protect in-flight request/SSE stream BEFORE awaiting load or eviction.
+        async with cond:
+            slot.active_refs += 1
+            slot.last_used_ns = time.monotonic_ns()
+        sem_acquired = False
+        try:
+            handle = await self._ensure_loaded(slot)
+            await exec_sem.acquire()
+            sem_acquired = True
+            yield ModelLease(slot=slot, handle=handle)
+        finally:
+            if sem_acquired:
+                exec_sem.release()
+            async with cond:
+                slot.active_refs = max(0, slot.active_refs - 1)
+                slot.last_used_ns = time.monotonic_ns()
+                cond.notify_all()
+
+    async def close(self) -> None:
+        _, cond = self._ensure_cond()
+        handles: list[Any] = []
+        async with cond:
+            for slot in self._slots.values():
+                if slot.handle is not None:
+                    handles.append(slot.handle)
+                    slot.handle = None
+                slot.state = "unloaded"
+                slot.active_refs = 0
+            cond.notify_all()
+        for h in handles:
+            await self._close_handle(h)
+
+    def slot_info(self, slot: ModelSlot) -> dict[str, Any]:
+        tel = _extract_handle_telemetry(slot.handle) if slot.state == "loaded" else {
+            "fidelity_mode": (
+                str(slot.fidelity_certificate.get("mode", "QUANTIZED_FAST"))
+                if isinstance(slot.fidelity_certificate, dict)
+                else "QUANTIZED_FAST"
+            ),
+            "fidelity_certificate": slot.fidelity_certificate,
+            "kv_disk": slot.kv_disk_stats,
+            "backend_degen_events": slot.backend_degen_events_total,
+            "spec_acceptance_ratio": 0.0,
+            "kv_memory_bytes": 0,
+            "nxar_vault_bytes": 0,
+            "kv_crc32_failures_total": 0,
+            "nan_inf_logits_total": 0,
+        }
+        ttft_list = list(slot.ttft_s)
+        itl_list = list(slot.itl_s)
+        return {
+            "id": slot.spec.id,
+            "object": "model",
+            "created": int(slot.loaded_at or time.time()),
+            "owned_by": "nexus",
+            "modality": slot.spec.modality,
+            "aliases": list(slot.spec.aliases),
+            "loaded": slot.state == "loaded",
+            "state": slot.state,
+            "pinned": slot.spec.pinned,
+            "active_requests": slot.active_refs,
+            "est_ram_bytes": slot.spec.est_ram_bytes,
+            "est_vram_bytes": slot.spec.est_vram_bytes,
+            "load_seconds": round(slot.load_seconds, 4),
+            "evictions_total": slot.evictions_total,
+            "fidelity_mode": tel["fidelity_mode"],
+            "fidelity_certificate": tel["fidelity_certificate"] or {"available": False, "mode": tel["fidelity_mode"]},
+            "kv_disk": tel["kv_disk"] or {"available": False, "crc32_failures_total": tel["kv_crc32_failures_total"]},
+            "degeneration_guard": {
+                "available": _degeneration_guard_available(),
+                "events_total": int(tel["backend_degen_events"]) + int(slot.counters["degeneration_events_total"]),
+            },
+            "latency": {
+                "ttft_p50_ms": round(_percentile(ttft_list, 50.0) * 1000.0, 3),
+                "ttft_p95_ms": round(_percentile(ttft_list, 95.0) * 1000.0, 3),
+                "itl_p50_ms": round(_percentile(itl_list, 50.0) * 1000.0, 3),
+                "itl_p95_ms": round(_percentile(itl_list, 95.0) * 1000.0, 3),
+            },
+            "requests": dict(slot.counters),
+            "runtime": tel,
+        }
 
 
 def _degeneration_guard_available() -> bool:
@@ -504,9 +1040,14 @@ def create_app(
     vault: Any = None,
     api_key: str | None = None,
     ping_interval_s: float = 15.0,
+    pool: NexusModelPool | None = None,
+    lifespan: Any = None,
 ) -> FastAPI:
-    """Create a production model-agnostic FastAPI application for NEXUS."""
-    app = FastAPI(title=f"{VERSION_LABEL} API", version=__version__)
+    """Create a production model-agnostic FastAPI application for NEXUS (single or multi-model pool)."""
+    app_kwargs: dict[str, Any] = {"title": f"{VERSION_LABEL} API", "version": __version__}
+    if lifespan is not None:
+        app_kwargs["lifespan"] = lifespan
+    app = FastAPI(**app_kwargs)
     started_at = time.time()
     effective_api_key = os.environ.get("NEXUS_API_KEY", "") if api_key is None else str(api_key)
 
@@ -530,6 +1071,7 @@ def create_app(
     app.state.vault = vault
     app.state.model_name = model_name
     app.state.api_key = effective_api_key
+    app.state.pool = pool
 
     @app.middleware("http")
     async def request_id_and_auth_middleware(request: Request, call_next):
@@ -656,9 +1198,7 @@ def create_app(
             "fidelity_mode": fidelity_mode,
             "fidelity_mode_num": _FIDELITY_MODE_MAP.get(fidelity_mode.upper(), 0),
             "kv_crc32_failures_total": kv_crc32_failures,
-            "degeneration_events_total": (
-                backend_degen_events if backend_degen_events > 0 else counters["degeneration_events_total"]
-            ),
+            "degeneration_events_total": backend_degen_events + counters["degeneration_events_total"],
             "nan_inf_logits_total": nan_inf_logits,
         }
 
@@ -739,17 +1279,77 @@ def create_app(
             "# TYPE nexus_nan_inf_logits_total counter",
             f"nexus_nan_inf_logits_total {rt['nan_inf_logits_total']}",
         ]
+        active_pool: NexusModelPool | None = app.state.pool
+        if active_pool is not None:
+            lines.extend([
+                "# HELP nexus_pool_ram_used_bytes Estimated RAM used by loaded pooled models.",
+                "# TYPE nexus_pool_ram_used_bytes gauge",
+                f"nexus_pool_ram_used_bytes {active_pool.used_ram_bytes()}",
+                "# HELP nexus_pool_vram_used_bytes Estimated VRAM used by loaded pooled models.",
+                "# TYPE nexus_pool_vram_used_bytes gauge",
+                f"nexus_pool_vram_used_bytes {active_pool.used_vram_bytes()}",
+            ])
+            for sl in active_pool.slots():
+                ml = _prom_escape(sl.spec.id)
+                mod_l = _prom_escape(sl.spec.modality)
+                sinfo = active_pool.slot_info(sl)
+                srt = sinfo["runtime"]
+                sl_reqs = (
+                    sl.counters["chat_requests"]
+                    + sl.counters["messages_requests"]
+                    + sl.counters["image_requests"]
+                    + sl.counters["audio_requests"]
+                )
+                lines.extend([
+                    f'nexus_requests_total{{model="{ml}",modality="{mod_l}"}} {sl_reqs}',
+                    f'nexus_tokens_generated_total{{model="{ml}"}} {sl.counters["tokens_generated_total"]}',
+                    f'nexus_ttft_seconds{{model="{ml}",quantile="0.5"}} {_percentile(list(sl.ttft_s), 50.0):.6f}',
+                    f'nexus_ttft_seconds{{model="{ml}",quantile="0.95"}} {_percentile(list(sl.ttft_s), 95.0):.6f}',
+                    f'nexus_itl_seconds{{model="{ml}",quantile="0.5"}} {_percentile(list(sl.itl_s), 50.0):.6f}',
+                    f'nexus_itl_seconds{{model="{ml}",quantile="0.95"}} {_percentile(list(sl.itl_s), 95.0):.6f}',
+                    f'nexus_spec_acceptance_ratio{{model="{ml}"}} {srt["spec_acceptance_ratio"]:.6f}',
+                    f'nexus_kv_memory_bytes{{model="{ml}"}} {srt["kv_memory_bytes"]}',
+                    f'nexus_nxar_vault_bytes{{model="{ml}"}} {srt["nxar_vault_bytes"]}',
+                    f'nexus_fidelity_mode{{model="{ml}"}} {_FIDELITY_MODE_MAP.get(str(srt["fidelity_mode"]).upper(), 0)}',
+                    f'nexus_kv_crc32_failures_total{{model="{ml}"}} {srt["kv_crc32_failures_total"]}',
+                    f'nexus_degeneration_events_total{{model="{ml}"}} {sinfo["degeneration_guard"]["events_total"]}',
+                    f'nexus_nan_inf_logits_total{{model="{ml}"}} {srt["nan_inf_logits_total"]}',
+                    f'nexus_model_loaded{{model="{ml}"}} {1 if sl.state == "loaded" else 0}',
+                    f'nexus_model_active_requests{{model="{ml}"}} {sl.active_refs}',
+                    f'nexus_model_evictions_total{{model="{ml}"}} {sl.evictions_total}',
+                    f'nexus_model_load_seconds{{model="{ml}"}} {sl.load_seconds:.6f}',
+                ])
+        else:
+            ml = _prom_escape(app.state.model_name)
+            lines.extend([
+                f'nexus_requests_total{{model="{ml}",modality="llm"}} {total_reqs}',
+                f'nexus_tokens_generated_total{{model="{ml}"}} {counters["tokens_generated_total"]}',
+                f'nexus_model_loaded{{model="{ml}"}} {1 if app.state.backend is not None else 0}',
+                f'nexus_model_active_requests{{model="{ml}"}} 0',
+                f'nexus_model_evictions_total{{model="{ml}"}} 0',
+                f'nexus_model_load_seconds{{model="{ml}"}} 0.000000',
+            ])
         return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
 
     @app.get("/v1/models")
     async def list_models() -> dict[str, Any]:
+        active_pool: NexusModelPool | None = app.state.pool
+        if active_pool is not None:
+            models = [active_pool.slot_info(sl) for sl in active_pool.slots()]
+            return {"object": "list", "data": models}
         now = int(time.time())
+        rt = _collect_runtime_telemetry()
         models = [
             {
                 "id": app.state.model_name,
                 "object": "model",
                 "created": now,
                 "owned_by": "nexus",
+                "loaded": app.state.backend is not None,
+                "active_requests": 0,
+                "fidelity_mode": rt["fidelity_mode"],
+                "est_ram_bytes": 0,
+                "est_vram_bytes": 0,
                 "capabilities": {
                     "text": True,
                     "tools": True,
@@ -760,6 +1360,69 @@ def create_app(
             }
         ]
         return {"object": "list", "data": models}
+
+    @app.post("/v1/models/load")
+    async def admin_load_model(request: Request) -> Any:
+        active_pool: NexusModelPool | None = app.state.pool
+        if active_pool is None:
+            return JSONResponse(
+                status_code=501,
+                content={"error": {"type": "not_implemented", "message": "No NexusModelPool attached."}},
+            )
+        body = await request.json()
+        model_id = str(body.get("model") or body.get("id") or "").strip()
+        try:
+            slot = await active_pool.load_model(model_id)
+        except ModelNotFoundError as exc:
+            return JSONResponse(status_code=404, content={"error": {"type": "model_not_found", "message": str(exc)}})
+        except PoolExhaustedError as exc:
+            return JSONResponse(
+                status_code=503,
+                content={"error": {"type": "pool_exhausted", "message": str(exc)}},
+                headers={"Retry-After": "1"},
+            )
+        return active_pool.slot_info(slot)
+
+    @app.post("/v1/models/unload")
+    async def admin_unload_model(request: Request) -> Any:
+        active_pool: NexusModelPool | None = app.state.pool
+        if active_pool is None:
+            return JSONResponse(
+                status_code=501,
+                content={"error": {"type": "not_implemented", "message": "No NexusModelPool attached."}},
+            )
+        body = await request.json()
+        model_id = str(body.get("model") or body.get("id") or "").strip()
+        force = bool(body.get("force", False))
+        try:
+            unloaded = await active_pool.unload_model(model_id, force=force)
+        except ModelNotFoundError as exc:
+            return JSONResponse(status_code=404, content={"error": {"type": "model_not_found", "message": str(exc)}})
+        return {"model": model_id, "unloaded": unloaded}
+
+    @app.get("/v1/models/{model_id}")
+    async def get_model_detail(model_id: str) -> Any:
+        active_pool: NexusModelPool | None = app.state.pool
+        if active_pool is not None:
+            try:
+                slot = active_pool.resolve(model_id)
+            except ModelNotFoundError as exc:
+                return JSONResponse(status_code=404, content={"error": {"type": "model_not_found", "message": str(exc)}})
+            return active_pool.slot_info(slot)
+        if model_id != app.state.model_name:
+            return JSONResponse(
+                status_code=404,
+                content={"error": {"type": "model_not_found", "message": f"Unknown model {model_id!r}"}},
+            )
+        rt = _collect_runtime_telemetry()
+        return {
+            "id": app.state.model_name,
+            "object": "model",
+            "owned_by": "nexus",
+            "loaded": app.state.backend is not None,
+            "active_requests": 0,
+            "fidelity_mode": rt["fidelity_mode"],
+        }
 
     @app.get("/v1/nexus/stats")
     async def nexus_stats() -> dict[str, Any]:
@@ -848,12 +1511,34 @@ def create_app(
         dg_out.setdefault("available", _degeneration_guard_available())
         dg_out["events_total"] = out["runtime"]["degeneration_events_total"]
         out["degeneration_guard"] = dg_out
+        active_pool: NexusModelPool | None = app.state.pool
+        if active_pool is not None:
+            out["models"] = {sl.spec.id: active_pool.slot_info(sl) for sl in active_pool.slots()}
+            out["pool"] = {
+                "max_ram_bytes": active_pool.max_ram_bytes,
+                "used_ram_bytes": active_pool.used_ram_bytes(),
+                "max_vram_bytes": active_pool.max_vram_bytes,
+                "used_vram_bytes": active_pool.used_vram_bytes(),
+                "max_loaded": active_pool.max_loaded,
+                "loaded_count": active_pool.loaded_count(),
+                "eviction_policy": active_pool.eviction_policy,
+            }
         return out
 
     @app.post("/v1/chat/completions")
     async def chat_completions(req: ChatCompletionRequest) -> Any:
+        active_pool: NexusModelPool | None = app.state.pool
+        target_slot: ModelSlot | None = None
+        if active_pool is not None:
+            try:
+                target_slot = active_pool.resolve(req.model, "llm")
+            except ModelNotFoundError as exc:
+                return JSONResponse(status_code=404, content={"error": {"type": "model_not_found", "message": str(exc)}})
+            model_id = target_slot.spec.id
+            target_slot.counters["chat_requests"] += 1
+        else:
+            model_id = req.model or app.state.model_name
         counters["chat_requests"] += 1
-        model_id = req.model or app.state.model_name
         msgs = [m.model_dump(exclude_none=True) for m in req.messages]
         created = int(time.time())
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
@@ -890,146 +1575,193 @@ def create_app(
                 backend_finish_reason: str | None = None
                 stop_hit = False
                 pending = ""
-                use_server_guard = not _backend_has_guard(app.state.backend)
-                guard = _try_create_degeneration_guard() if use_server_guard else None
 
-                first_chunk = {
-                    "id": req_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model_id,
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
-                }
-                yield f"data: {json.dumps(first_chunk)}\n\n"
+                lease_cm = active_pool.acquire(model_id, "llm") if active_pool is not None else None
+                lease = await lease_cm.__aenter__() if lease_cm is not None else None
+                try:
+                    eff_be = lease.handle if lease is not None else app.state.backend
+                    use_server_guard = not _backend_has_guard(eff_be)
+                    guard = _try_create_degeneration_guard() if use_server_guard else None
 
-                async for ev in _stream_backend_tokens(app.state.backend, msgs, options=options):
-                    now = time.perf_counter()
-                    if t_prev is None:
-                        ttft_samples_s.append(max(0.0, now - t_start))
-                    else:
-                        itl_samples_s.append(max(0.0, now - t_prev))
-                    t_prev = now
+                    first_chunk = {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(first_chunk)}\n\n"
 
-                    ev_fr = ev.get("finish_reason")
-                    if ev_fr:
-                        backend_finish_reason = str(ev_fr)
-
-                    tok = ev.get("token")
-                    if tok:
-                        piece = str(tok)
-                        if use_server_guard:
-                            triggered, reason, _trim = _guard_observe_chunk(
-                                guard, piece, token_id=ev.get("token_id")
-                            )
-                            if triggered:
-                                counters["degeneration_events_total"] += 1
-                                finish_reason = f"degeneration_guard:{reason}"
-                                break
-                        if stops_list:
-                            pending += piece
-                            cut_pos: int | None = None
-                            for s in stops_list:
-                                idx = pending.find(s)
-                                if idx >= 0 and (cut_pos is None or idx < cut_pos):
-                                    cut_pos = idx
-                            if cut_pos is not None:
-                                flush_piece = pending[:cut_pos]
-                                pending = ""
-                                stop_hit = True
-                            elif len(pending) >= max_stop_len:
-                                keep = max(0, max_stop_len - 1)
-                                flush_piece = pending[: len(pending) - keep]
-                                pending = pending[len(pending) - keep :]
-                            else:
-                                flush_piece = ""
+                    async for ev in _stream_backend_tokens(eff_be, msgs, options=options):
+                        now = time.perf_counter()
+                        if t_prev is None:
+                            dt = max(0.0, now - t_start)
+                            ttft_samples_s.append(dt)
+                            if lease is not None:
+                                lease.slot.ttft_s.append(dt)
                         else:
-                            flush_piece = piece
-                        if flush_piece:
-                            emitted_text += flush_piece
-                            comp_tok += 1
+                            dt = max(0.0, now - t_prev)
+                            itl_samples_s.append(dt)
+                            if lease is not None:
+                                lease.slot.itl_s.append(dt)
+                        t_prev = now
+
+                        ev_fr = ev.get("finish_reason")
+                        if ev_fr:
+                            backend_finish_reason = str(ev_fr)
+
+                        tok = ev.get("token")
+                        if tok:
+                            piece = str(tok)
+                            if use_server_guard:
+                                triggered, reason, _trim = _guard_observe_chunk(
+                                    guard, piece, token_id=ev.get("token_id")
+                                )
+                                if triggered:
+                                    counters["degeneration_events_total"] += 1
+                                    if lease is not None:
+                                        lease.slot.counters["degeneration_events_total"] += 1
+                                    finish_reason = f"degeneration_guard:{reason}"
+                                    break
+                            if stops_list:
+                                pending += piece
+                                cut_pos: int | None = None
+                                for s in stops_list:
+                                    idx = pending.find(s)
+                                    if idx >= 0 and (cut_pos is None or idx < cut_pos):
+                                        cut_pos = idx
+                                if cut_pos is not None:
+                                    flush_piece = pending[:cut_pos]
+                                    pending = ""
+                                    stop_hit = True
+                                elif len(pending) >= max_stop_len:
+                                    keep = max(0, max_stop_len - 1)
+                                    flush_piece = pending[: len(pending) - keep]
+                                    pending = pending[len(pending) - keep :]
+                                else:
+                                    flush_piece = ""
+                            else:
+                                flush_piece = piece
+                            if flush_piece:
+                                emitted_text += flush_piece
+                                comp_tok += 1
+                                payload = {
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_id,
+                                    "choices": [{"index": 0, "delta": {"content": flush_piece}, "finish_reason": None}],
+                                }
+                                yield f"data: {json.dumps(payload)}\n\n"
+                            if stop_hit:
+                                finish_reason = "stop"
+                                break
+
+                        if ev.get("tool_calls"):
+                            calls = _normalize_tool_calls(ev["tool_calls"])
+                            emitted_calls.extend(calls)
                             payload = {
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
                                 "created": created,
                                 "model": model_id,
-                                "choices": [{"index": 0, "delta": {"content": flush_piece}, "finish_reason": None}],
+                                "choices": [{"index": 0, "delta": {"tool_calls": calls}, "finish_reason": None}],
                             }
                             yield f"data: {json.dumps(payload)}\n\n"
-                        if stop_hit:
-                            finish_reason = "stop"
-                            break
 
-                    if ev.get("tool_calls"):
-                        calls = _normalize_tool_calls(ev["tool_calls"])
-                        emitted_calls.extend(calls)
+                    if pending and not stop_hit and not finish_reason.startswith("degeneration_guard:"):
+                        emitted_text += pending
+                        comp_tok += 1
                         payload = {
                             "id": req_id,
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": model_id,
-                            "choices": [{"index": 0, "delta": {"tool_calls": calls}, "finish_reason": None}],
+                            "choices": [{"index": 0, "delta": {"content": pending}, "finish_reason": None}],
                         }
                         yield f"data: {json.dumps(payload)}\n\n"
 
-                if pending and not stop_hit and not finish_reason.startswith("degeneration_guard:"):
-                    emitted_text += pending
-                    comp_tok += 1
-                    payload = {
+                    counters["tokens_generated_total"] += comp_tok
+                    if lease is not None:
+                        lease.slot.counters["tokens_generated_total"] += comp_tok
+                    if not finish_reason.startswith("degeneration_guard:") and not stop_hit:
+                        if backend_finish_reason:
+                            finish_reason = backend_finish_reason
+                        elif emitted_calls:
+                            finish_reason = "tool_calls"
+                        else:
+                            finish_reason = "stop"
+                    end_chunk = {
                         "id": req_id,
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": model_id,
-                        "choices": [{"index": 0, "delta": {"content": pending}, "finish_reason": None}],
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                     }
-                    yield f"data: {json.dumps(payload)}\n\n"
+                    yield f"data: {json.dumps(end_chunk)}\n\n"
 
-                counters["tokens_generated_total"] += comp_tok
-                if not finish_reason.startswith("degeneration_guard:") and not stop_hit:
-                    if backend_finish_reason:
-                        finish_reason = backend_finish_reason
-                    elif emitted_calls:
-                        finish_reason = "tool_calls"
-                    else:
-                        finish_reason = "stop"
-                end_chunk = {
-                    "id": req_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model_id,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                }
-                yield f"data: {json.dumps(end_chunk)}\n\n"
-
-                if include_usage:
-                    usage_chunk = {
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [],
-                        "usage": {
-                            "prompt_tokens": prompt_tok,
-                            "completion_tokens": max(comp_tok, _estimate_tokens(emitted_text)),
-                            "total_tokens": prompt_tok + max(comp_tok, _estimate_tokens(emitted_text)),
-                        },
-                    }
-                    yield f"data: {json.dumps(usage_chunk)}\n\n"
-                yield "data: [DONE]\n\n"
+                    if include_usage:
+                        usage_chunk = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": prompt_tok,
+                                "completion_tokens": max(comp_tok, _estimate_tokens(emitted_text)),
+                                "total_tokens": prompt_tok + max(comp_tok, _estimate_tokens(emitted_text)),
+                            },
+                        }
+                        yield f"data: {json.dumps(usage_chunk)}\n\n"
+                    yield "data: [DONE]\n\n"
+                finally:
+                    if lease_cm is not None:
+                        await lease_cm.__aexit__(None, None, None)
 
             return StreamingResponse(_sse_openai(), media_type="text/event-stream", headers=sse_headers)
 
         t0 = time.perf_counter()
-        result = await _call_text_backend(app.state.backend, msgs, options=options)
-        ttft_samples_s.append(max(0.0, time.perf_counter() - t0))
-        text, finish_reason = _apply_stop(result["text"], req.stop)
-        if not _backend_has_guard(app.state.backend):
-            guard = _try_create_degeneration_guard()
-            triggered, reason, safe_text = _guard_check_text(guard, text)
-            if triggered:
-                counters["degeneration_events_total"] += 1
-                text = safe_text
-                finish_reason = f"degeneration_guard:{reason}"
-        tool_calls = result["tool_calls"]
+        if active_pool is not None:
+            try:
+                async with active_pool.acquire(model_id, "llm") as lease:
+                    eff_be = lease.handle
+                    result = await _call_text_backend(eff_be, msgs, options=options)
+                    dt0 = max(0.0, time.perf_counter() - t0)
+                    ttft_samples_s.append(dt0)
+                    lease.slot.ttft_s.append(dt0)
+                    text, finish_reason = _apply_stop(result["text"], req.stop)
+                    if not _backend_has_guard(eff_be):
+                        guard = _try_create_degeneration_guard()
+                        triggered, reason, safe_text = _guard_check_text(guard, text)
+                        if triggered:
+                            counters["degeneration_events_total"] += 1
+                            lease.slot.counters["degeneration_events_total"] += 1
+                            text = safe_text
+                            finish_reason = f"degeneration_guard:{reason}"
+                    tool_calls = result["tool_calls"]
+                    comp_tok = _estimate_tokens(text) + len(tool_calls)
+                    lease.slot.counters["tokens_generated_total"] += comp_tok
+            except PoolExhaustedError as exc:
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": {"type": "pool_exhausted", "message": str(exc)}},
+                    headers={"Retry-After": "1"},
+                )
+        else:
+            result = await _call_text_backend(app.state.backend, msgs, options=options)
+            ttft_samples_s.append(max(0.0, time.perf_counter() - t0))
+            text, finish_reason = _apply_stop(result["text"], req.stop)
+            if not _backend_has_guard(app.state.backend):
+                guard = _try_create_degeneration_guard()
+                triggered, reason, safe_text = _guard_check_text(guard, text)
+                if triggered:
+                    counters["degeneration_events_total"] += 1
+                    text = safe_text
+                    finish_reason = f"degeneration_guard:{reason}"
+            tool_calls = result["tool_calls"]
+            comp_tok = _estimate_tokens(text) + len(tool_calls)
+
         message: dict[str, Any] = {"role": "assistant", "content": text if (text or not tool_calls) else None}
         if tool_calls:
             message["tool_calls"] = [
@@ -1043,7 +1775,6 @@ def create_app(
             if not finish_reason.startswith("degeneration_guard:"):
                 finish_reason = "tool_calls"
 
-        comp_tok = _estimate_tokens(text) + len(tool_calls)
         counters["tokens_generated_total"] += comp_tok
         return {
             "id": req_id,
@@ -1066,8 +1797,17 @@ def create_app(
 
     @app.post("/v1/messages")
     async def anthropic_messages(req: AnthropicMessagesRequest) -> Any:
+        active_pool: NexusModelPool | None = app.state.pool
+        if active_pool is not None:
+            try:
+                target_slot = active_pool.resolve(req.model, "llm")
+            except ModelNotFoundError as exc:
+                return JSONResponse(status_code=404, content={"error": {"type": "model_not_found", "message": str(exc)}})
+            model_id = target_slot.spec.id
+            target_slot.counters["messages_requests"] += 1
+        else:
+            model_id = req.model or app.state.model_name
         counters["messages_requests"] += 1
-        model_id = req.model or app.state.model_name
         msgs: list[dict[str, Any]] = []
         if req.system:
             msgs.append({"role": "system", "content": _flatten_content(req.system)})
@@ -1107,13 +1847,16 @@ def create_app(
                 yield f"event: message_start\ndata: {json.dumps(start_ev)}\n\n"
                 yield f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
 
-                stream_iter = _stream_backend_tokens(app.state.backend, msgs, options=options).__aiter__()
+                lease_cm = active_pool.acquire(model_id, "llm") if active_pool is not None else None
+                lease = await lease_cm.__aenter__() if lease_cm is not None else None
+                eff_be = lease.handle if lease is not None else app.state.backend
+                stream_iter = _stream_backend_tokens(eff_be, msgs, options=options).__aiter__()
                 emitted_text = ""
                 tool_calls_acc: list[dict[str, Any]] = []
                 text_block_open = False
                 blk_idx = 0
                 comp_tok = 0
-                use_server_guard = not _backend_has_guard(app.state.backend)
+                use_server_guard = not _backend_has_guard(eff_be)
                 guard = _try_create_degeneration_guard() if use_server_guard else None
                 degen_stop_reason: str | None = None
                 backend_finish_reason: str | None = None
@@ -1145,9 +1888,15 @@ def create_app(
 
                         now = time.perf_counter()
                         if t_prev is None:
-                            ttft_samples_s.append(max(0.0, now - t_start))
+                            dt = max(0.0, now - t_start)
+                            ttft_samples_s.append(dt)
+                            if lease is not None:
+                                lease.slot.ttft_s.append(dt)
                         else:
-                            itl_samples_s.append(max(0.0, now - t_prev))
+                            dt = max(0.0, now - t_prev)
+                            itl_samples_s.append(dt)
+                            if lease is not None:
+                                lease.slot.itl_s.append(dt)
                         t_prev = now
 
                         ev_fr = ev.get("finish_reason")
@@ -1163,6 +1912,8 @@ def create_app(
                                 )
                                 if triggered:
                                     counters["degeneration_events_total"] += 1
+                                    if lease is not None:
+                                        lease.slot.counters["degeneration_events_total"] += 1
                                     degen_stop_reason = f"degeneration_guard:{reason}"
                                     break
                             if stops_list:
@@ -1239,6 +1990,8 @@ def create_app(
                             await aclose()
                         except Exception:
                             pass
+                    if lease_cm is not None:
+                        await lease_cm.__aexit__(None, None, None)
 
                 if text_block_open:
                     yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': blk_idx})}\n\n"
@@ -1273,6 +2026,8 @@ def create_app(
                     blk_idx += 1
 
                 counters["tokens_generated_total"] += comp_tok
+                if lease is not None:
+                    lease.slot.counters["tokens_generated_total"] += comp_tok
                 if degen_stop_reason is not None:
                     stop_reason = degen_stop_reason
                 elif stop_seq_hit is not None:
@@ -1292,23 +2047,51 @@ def create_app(
             return StreamingResponse(_sse_anthropic(), media_type="text/event-stream", headers=sse_headers)
 
         t0 = time.perf_counter()
-        res = await _call_text_backend(app.state.backend, msgs, options=options)
-        ttft_samples_s.append(max(0.0, time.perf_counter() - t0))
-        text, _ = _apply_stop(res["text"], req.stop_sequences)
-        stop_reason_ns: str | None = None
-        if not _backend_has_guard(app.state.backend):
-            guard = _try_create_degeneration_guard()
-            triggered, reason, safe_text = _guard_check_text(guard, text)
-            if triggered:
-                counters["degeneration_events_total"] += 1
-                text = safe_text
-                stop_reason_ns = f"degeneration_guard:{reason}"
-        tool_blocks = _openai_calls_to_anthropic_blocks(res["tool_calls"])
+        if active_pool is not None:
+            try:
+                async with active_pool.acquire(model_id, "llm") as lease:
+                    eff_be = lease.handle
+                    res = await _call_text_backend(eff_be, msgs, options=options)
+                    dt0 = max(0.0, time.perf_counter() - t0)
+                    ttft_samples_s.append(dt0)
+                    lease.slot.ttft_s.append(dt0)
+                    text, _ = _apply_stop(res["text"], req.stop_sequences)
+                    stop_reason_ns: str | None = None
+                    if not _backend_has_guard(eff_be):
+                        guard = _try_create_degeneration_guard()
+                        triggered, reason, safe_text = _guard_check_text(guard, text)
+                        if triggered:
+                            counters["degeneration_events_total"] += 1
+                            lease.slot.counters["degeneration_events_total"] += 1
+                            text = safe_text
+                            stop_reason_ns = f"degeneration_guard:{reason}"
+                    tool_blocks = _openai_calls_to_anthropic_blocks(res["tool_calls"])
+                    comp_tok = _estimate_tokens(text) + len(tool_blocks)
+                    lease.slot.counters["tokens_generated_total"] += comp_tok
+            except PoolExhaustedError as exc:
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": {"type": "pool_exhausted", "message": str(exc)}},
+                    headers={"Retry-After": "1"},
+                )
+        else:
+            res = await _call_text_backend(app.state.backend, msgs, options=options)
+            ttft_samples_s.append(max(0.0, time.perf_counter() - t0))
+            text, _ = _apply_stop(res["text"], req.stop_sequences)
+            stop_reason_ns = None
+            if not _backend_has_guard(app.state.backend):
+                guard = _try_create_degeneration_guard()
+                triggered, reason, safe_text = _guard_check_text(guard, text)
+                if triggered:
+                    counters["degeneration_events_total"] += 1
+                    text = safe_text
+                    stop_reason_ns = f"degeneration_guard:{reason}"
+            tool_blocks = _openai_calls_to_anthropic_blocks(res["tool_calls"])
+            comp_tok = _estimate_tokens(text) + len(tool_blocks)
         content_blocks: list[dict[str, Any]] = []
         if text or not tool_blocks:
             content_blocks.append({"type": "text", "text": text})
         content_blocks.extend(tool_blocks)
-        comp_tok = _estimate_tokens(text) + len(tool_blocks)
         counters["tokens_generated_total"] += comp_tok
         return {
             "id": msg_id,
@@ -1324,6 +2107,50 @@ def create_app(
     @app.post("/v1/images/generations")
     async def image_generations(req: ImageGenerationRequest) -> Any:
         counters["image_requests"] += 1
+        active_pool: NexusModelPool | None = app.state.pool
+
+        async def _invoke_diff(diff_be: Any) -> Any:
+            if hasattr(diff_be, "generate_images"):
+                fn = diff_be.generate_images
+                kw = {
+                    "prompt": req.prompt,
+                    "n": req.n,
+                    "size": req.size,
+                    "steps": req.steps,
+                    "guidance_scale": req.guidance_scale,
+                    "response_format": req.response_format,
+                }
+                res = await fn(**kw) if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(fn, **kw)
+            elif callable(diff_be):
+                res = await diff_be(req.model_dump()) if inspect.iscoroutinefunction(diff_be) else await asyncio.to_thread(diff_be, req.model_dump())
+            else:
+                return JSONResponse(
+                    status_code=501,
+                    content={"error": {"type": "invalid_backend", "message": "Diffusion backend is not callable."}},
+                )
+            if inspect.isawaitable(res):
+                res = await res
+            return res if isinstance(res, dict) else {"created": int(time.time()), "data": res}
+
+        if active_pool is not None and (req.model is not None or app.state.diffusion_backend is None):
+            try:
+                slot = active_pool.resolve(req.model, "diffusion")
+            except ModelNotFoundError as exc:
+                if req.model is not None:
+                    return JSONResponse(status_code=404, content={"error": {"type": "model_not_found", "message": str(exc)}})
+                slot = None
+            if slot is not None and slot.spec.modality == "diffusion":
+                slot.counters["image_requests"] += 1
+                try:
+                    async with active_pool.acquire(slot.spec.id, "diffusion") as lease:
+                        return await _invoke_diff(lease.handle)
+                except PoolExhaustedError as exc:
+                    return JSONResponse(
+                        status_code=503,
+                        content={"error": {"type": "pool_exhausted", "message": str(exc)}},
+                        headers={"Retry-After": "1"},
+                    )
+
         diff_be = app.state.diffusion_backend
         if diff_be is None:
             return JSONResponse(
@@ -1335,42 +2162,12 @@ def create_app(
                     }
                 },
             )
-        if hasattr(diff_be, "generate_images"):
-            fn = diff_be.generate_images
-            kw = {
-                "prompt": req.prompt,
-                "n": req.n,
-                "size": req.size,
-                "steps": req.steps,
-                "guidance_scale": req.guidance_scale,
-                "response_format": req.response_format,
-            }
-            res = await fn(**kw) if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(fn, **kw)
-        elif callable(diff_be):
-            res = await diff_be(req.model_dump()) if inspect.iscoroutinefunction(diff_be) else await asyncio.to_thread(diff_be, req.model_dump())
-        else:
-            return JSONResponse(
-                status_code=501,
-                content={"error": {"type": "invalid_backend", "message": "Diffusion backend is not callable."}},
-            )
-        if inspect.isawaitable(res):
-            res = await res
-        return res if isinstance(res, dict) else {"created": int(time.time()), "data": res}
+        return await _invoke_diff(diff_be)
 
     @app.post("/v1/audio/transcriptions")
     async def audio_transcriptions(request: Request) -> Any:
         counters["audio_requests"] += 1
-        aud_be = app.state.audio_backend
-        if aud_be is None:
-            return JSONResponse(
-                status_code=501,
-                content={
-                    "error": {
-                        "type": "not_implemented",
-                        "message": "No audio transcription backend attached to this NEXUS server.",
-                    }
-                },
-            )
+        active_pool: NexusModelPool | None = app.state.pool
         ct = (request.headers.get("content-type") or "").lower()
         file_obj: Any = None
         model: str | None = request.query_params.get("model")
@@ -1402,23 +2199,65 @@ def create_app(
             raw_audio = bytes(file_obj)
         else:
             raw_audio = await request.body()
-        if hasattr(aud_be, "transcribe"):
-            fn = aud_be.transcribe
-            kw = {"filename": filename, "model": model, "language": language}
-            res = await fn(raw_audio, **kw) if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(fn, raw_audio, **kw)
-        elif callable(aud_be):
-            kw = {"filename": filename, "model": model, "language": language}
-            res = await aud_be(raw_audio, **kw) if inspect.iscoroutinefunction(aud_be) else await asyncio.to_thread(aud_be, raw_audio, **kw)
-        else:
+
+        async def _invoke_aud(aud_be: Any) -> Any:
+            if hasattr(aud_be, "transcribe"):
+                fn = aud_be.transcribe
+                kw = {"filename": filename, "model": model, "language": language}
+                res = await fn(raw_audio, **kw) if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(fn, raw_audio, **kw)
+            elif callable(aud_be):
+                kw = {"filename": filename, "model": model, "language": language}
+                res = await aud_be(raw_audio, **kw) if inspect.iscoroutinefunction(aud_be) else await asyncio.to_thread(aud_be, raw_audio, **kw)
+            else:
+                return JSONResponse(
+                    status_code=501,
+                    content={"error": {"type": "invalid_backend", "message": "Audio backend is not callable."}},
+                )
+            if inspect.isawaitable(res):
+                res = await res
+            return res if isinstance(res, dict) else {"text": str(res)}
+
+        if active_pool is not None and (model is not None or app.state.audio_backend is None):
+            try:
+                slot = active_pool.resolve(model, "audio")
+            except ModelNotFoundError as exc:
+                if model is not None:
+                    return JSONResponse(status_code=404, content={"error": {"type": "model_not_found", "message": str(exc)}})
+                slot = None
+            if slot is not None and slot.spec.modality == "audio":
+                slot.counters["audio_requests"] += 1
+                try:
+                    async with active_pool.acquire(slot.spec.id, "audio") as lease:
+                        return await _invoke_aud(lease.handle)
+                except PoolExhaustedError as exc:
+                    return JSONResponse(
+                        status_code=503,
+                        content={"error": {"type": "pool_exhausted", "message": str(exc)}},
+                        headers={"Retry-After": "1"},
+                    )
+
+        aud_be = app.state.audio_backend
+        if aud_be is None:
             return JSONResponse(
                 status_code=501,
-                content={"error": {"type": "invalid_backend", "message": "Audio backend is not callable."}},
+                content={
+                    "error": {
+                        "type": "not_implemented",
+                        "message": "No audio transcription backend attached to this NEXUS server.",
+                    }
+                },
             )
-        if inspect.isawaitable(res):
-            res = await res
-        return res if isinstance(res, dict) else {"text": str(res)}
+        return await _invoke_aud(aud_be)
 
     return app
 
 
-__all__ = ["create_app"]
+__all__ = [
+    "ModelLease",
+    "ModelNotFoundError",
+    "ModelSlot",
+    "ModelSpec",
+    "NexusModelPool",
+    "PoolExhaustedError",
+    "create_app",
+]

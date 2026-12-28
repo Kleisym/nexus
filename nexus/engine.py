@@ -22,6 +22,7 @@ import asyncio
 import json
 import os
 import struct
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -195,11 +196,63 @@ class StreamDelta:
         return asdict(self)
 
 
+class SharedWeightRegistry:
+    """Thread-safe refcounted weight registry sharing immutable engine weights across aliases."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._entries: dict[tuple[str, int, int, str, float], tuple[int, dict[str, Any]]] = {}
+
+    @staticmethod
+    def make_key(path: str | os.PathLike[str], precision: str, sparse_tau: float) -> tuple[str, int, int, str, float]:
+        real = os.path.realpath(os.fspath(path))
+        st = os.stat(real)
+        return (real, int(st.st_mtime_ns), int(st.st_size), str(precision).strip().lower(), float(sparse_tau))
+
+    def acquire(self, key: tuple[str, int, int, str, float]) -> Optional[dict[str, Any]]:
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                return None
+            refcnt, bundle = item
+            self._entries[key] = (refcnt + 1, bundle)
+            return bundle
+
+    def register(self, key: tuple[str, int, int, str, float], bundle: dict[str, Any]) -> None:
+        with self._lock:
+            if key in self._entries:
+                refcnt, _ = self._entries[key]
+                self._entries[key] = (refcnt + 1, bundle)
+            else:
+                self._entries[key] = (1, bundle)
+
+    def release(self, key: tuple[str, int, int, str, float]) -> Optional[dict[str, Any]]:
+        """Decrement refcount and return weight bundle only when refcount reaches 0."""
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                return None
+            refcnt, bundle = item
+            if refcnt <= 1:
+                self._entries.pop(key, None)
+                return bundle
+            self._entries[key] = (refcnt - 1, bundle)
+            return None
+
+    def refcount(self, key: tuple[str, int, int, str, float]) -> int:
+        with self._lock:
+            item = self._entries.get(key)
+            return int(item[0]) if item is not None else 0
+
+
+GLOBAL_WEIGHT_REGISTRY = SharedWeightRegistry()
+
+
 # ---------------------------------------------------------------------------
 # Weight Loader (GGUF zero-copy, Safetensors direct-seek, PyTorch nn.Module)
 # ---------------------------------------------------------------------------
 class ModelWeightLoader:
-    """Unified lazy weight reader without Windows mmap paging exhaustion."""
+    """Thread-safe lazy weight reader without Windows mmap paging exhaustion."""
 
     def __init__(self, source: str | os.PathLike[str] | Any) -> None:
         self.source = source
@@ -207,6 +260,7 @@ class ModelWeightLoader:
         self.metadata: dict[str, Any] = {}
         self._gguf: Optional[GGUFReader] = None
         self._st_file: Optional[BinaryIO] = None
+        self._st_lock = threading.Lock()
         self._st_header: dict[str, Any] = {}
         self._st_data_offset: int = 0
         self._module: Any = None
@@ -262,8 +316,9 @@ class ModelWeightLoader:
         if self._st_file is not None:
             meta = self._st_header[name]
             off0, off1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
-            self._st_file.seek(self._st_data_offset + off0)
-            return memoryview(self._st_file.read(off1 - off0))
+            with self._st_lock:
+                self._st_file.seek(self._st_data_offset + off0)
+                return memoryview(self._st_file.read(off1 - off0))
         t = self._state_map[name].detach().cpu().contiguous()
         return memoryview(t.numpy().tobytes())
 
@@ -297,8 +352,9 @@ class ModelWeightLoader:
             np_dt, _ = _ST_DTYPE_INFO[dt_name]
             shape = tuple(int(d) for d in meta["shape"])
             off0, off1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
-            self._st_file.seek(self._st_data_offset + off0)
-            raw = self._st_file.read(off1 - off0)
+            with self._st_lock:
+                self._st_file.seek(self._st_data_offset + off0)
+                raw = self._st_file.read(off1 - off0)
             arr = np.frombuffer(raw, dtype=np_dt).copy().reshape(shape)
             if dt_name == "BF16":
                 return bf16_u16_to_f32(arr)
@@ -324,8 +380,9 @@ class ModelWeightLoader:
             if str(meta["dtype"]) == "BF16":
                 shape = tuple(int(d) for d in meta["shape"])
                 off0, off1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
-                self._st_file.seek(self._st_data_offset + off0)
-                raw = self._st_file.read(off1 - off0)
+                with self._st_lock:
+                    self._st_file.seek(self._st_data_offset + off0)
+                    raw = self._st_file.read(off1 - off0)
                 return np.frombuffer(raw, dtype="<u2").copy().reshape(shape)
         return f32_to_bf16_u16(self.get_tensor_f32(name))
 
@@ -585,6 +642,9 @@ class NexusEngine:
         self._rope_cos: Optional[np.ndarray] = None
         self._rope_sin: Optional[np.ndarray] = None
         self._rope_cap: int = 0
+        self._causal_mask_cache: dict[int, np.ndarray] = {}
+        self._shared_reg_key: Optional[tuple[str, int, int, str, float]] = None
+        self._closed: bool = False
 
         self._loader = loader
         self._module = module
@@ -637,13 +697,14 @@ class NexusEngine:
     def refresh_certificate(self, guard: Optional[DegenerationGuard] = None) -> FidelityCertificate:
         g = guard or self.guard
         st = g.stats()
-        self.certificate = self._build_certificate(
+        cert = self._build_certificate(
             nan_inf_events=int(st["nan_inf_events"]),
             degeneration_events=int(st["degeneration_events"]),
             kv_crc32_checks=int(st["kv_crc32_checks"]),
             kv_crc32_failures=int(st["kv_crc32_failures"]),
         )
-        return self.certificate
+        self.certificate = cert
+        return cert
 
     @classmethod
     def from_synthetic(
@@ -771,9 +832,58 @@ class NexusEngine:
         page_size: int = 64,
         device_profile: str | DeviceProfile = "auto",
         build_graph: bool = True,
+        use_shared_registry: bool = True,
+        file_info: Optional[dict[str, Any]] = None,
     ) -> NexusEngine:
-        """Load a `.gguf` or `.safetensors` file cleanly via `ModelWeightLoader`."""
+        """Load a `.gguf` or `.safetensors` file cleanly with optional refcounted weight sharing."""
         p = Path(path)
+        del file_info  # accepted so callers avoid redundant inspect_model_file() probes
+        reg_key: Optional[tuple[str, int, int, str, float]] = None
+        if use_shared_registry and build_graph and p.is_file():
+            try:
+                reg_key = SharedWeightRegistry.make_key(p, precision, sparse_tau)
+                cached = GLOBAL_WEIGHT_REGISTRY.acquire(reg_key)
+                if cached is not None:
+                    eff_prec = str(cached["precision"])
+                    eff_kv = str(kv_mode)
+                    eff_eps = float(kv_eps_mass)
+                    eff_tau = float(sparse_tau)
+                    src_dt = str(cached["source_dtype"])
+                    if str(quality).strip().lower() == "lossless":
+                        eff_kv = "bf16_exact" if "bfloat16" in src_dt else "fp32_exact"
+                        eff_eps = 0.0
+                        eff_tau = 0.0
+                    eng = cls(
+                        model_name=str(cached["model_name"]),
+                        vocab_size=int(cached["vocab_size"]),
+                        hidden_dim=int(cached["hidden_dim"]),
+                        num_layers=int(cached["num_layers"]),
+                        num_heads=int(cached["num_heads"]),
+                        num_kv_heads=int(cached["num_kv_heads"]),
+                        rope_theta=float(cached["rope_theta"]),
+                        precision=eff_prec,
+                        sparse_tau=eff_tau,
+                        kv_mode=eff_kv,
+                        kv_eps_mass=eff_eps,
+                        quality=quality,
+                        source_dtype=src_dt,
+                        disk_context=disk_context,
+                        ram_pages=ram_pages,
+                        page_size=page_size,
+                        device_profile=device_profile,
+                        loader=cached["loader"],
+                        embed_weight=cached["embed_weight"],
+                        final_norm=cached["final_norm"],
+                        layers=cached["layers"],
+                        lm_head=cached["lm_head"],
+                        lm_head_x12=cached["lm_head_x12"],
+                        tokenizer=cached["tokenizer"],
+                    )
+                    eng._shared_reg_key = reg_key
+                    return eng
+            except OSError:
+                reg_key = None
+
         loader = ModelWeightLoader(p)
         meta = loader.metadata
         names = set(loader.tensor_names())
@@ -911,7 +1021,7 @@ class NexusEngine:
                     num_layers = len(layers)
                     num_kv_heads = max(1, layers[0].w_k.out_features // max(1, hidden_dim // max(1, num_heads)))
 
-        return cls(
+        eng = cls(
             model_name=str(meta.get("general.name", p.stem)),
             vocab_size=max(1, vocab_size),
             hidden_dim=max(1, hidden_dim or 64),
@@ -937,10 +1047,38 @@ class NexusEngine:
             lm_head_x12=lm_head_x12,
             tokenizer=tokenizer,
         )
+        if reg_key is not None:
+            GLOBAL_WEIGHT_REGISTRY.register(
+                reg_key,
+                {
+                    "model_name": eng.model_name,
+                    "vocab_size": eng.vocab_size,
+                    "hidden_dim": eng.hidden_dim,
+                    "num_layers": eng.num_layers,
+                    "num_heads": eng.num_heads,
+                    "num_kv_heads": eng.num_kv_heads,
+                    "rope_theta": eng.rope_theta,
+                    "precision": eng.precision,
+                    "source_dtype": eng.source_dtype,
+                    "loader": loader,
+                    "embed_weight": embed_w,
+                    "final_norm": final_norm,
+                    "layers": layers,
+                    "lm_head": lm_head,
+                    "lm_head_x12": lm_head_x12,
+                    "tokenizer": tokenizer,
+                },
+            )
+            eng._shared_reg_key = reg_key
+        return eng
 
     def _run_module_logits(self, token_ids: Sequence[int]) -> np.ndarray:
         assert torch is not None and self._module is not None
-        ids = torch.tensor([[int(t) for t in token_ids]], dtype=torch.long)
+        try:
+            target_dev = next(self._module.parameters()).device
+        except StopIteration:
+            target_dev = torch.device("cpu")
+        ids = torch.tensor([[int(t) for t in token_ids]], dtype=torch.long, device=target_dev)
         with torch.no_grad():
             out = self._module(ids)
         if hasattr(out, "logits"):
@@ -1015,10 +1153,15 @@ class NexusEngine:
                     query_pos=pos_ids if T > 1 else None,
                 )
             else:
-                # Causal self-attention over current span
+                # Causal self-attention over current span (cached mask by T)
                 scale = np.float32(1.0 / np.sqrt(float(self.head_dim)))
                 attn_out_h = np.zeros_like(q_h)
-                mask = np.triu(np.ones((T, T), dtype=bool), k=1)
+                mask = self._causal_mask_cache.get(T)
+                if mask is None:
+                    mask = np.triu(np.ones((T, T), dtype=bool), k=1)
+                    if len(self._causal_mask_cache) >= 64:
+                        self._causal_mask_cache.clear()
+                    self._causal_mask_cache[T] = mask
                 for hh in range(self.num_heads):
                     kvh = (hh * self.num_kv_heads) // max(1, self.num_heads) if self.num_kv_heads > 0 else 0
                     scores = (q_h[hh] @ k_h[kvh].T) * scale
@@ -1191,6 +1334,18 @@ class NexusEngine:
         }
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._shared_reg_key is not None:
+            reg_key = self._shared_reg_key
+            self._shared_reg_key = None
+            bundle = GLOBAL_WEIGHT_REGISTRY.release(reg_key)
+            if bundle is None:
+                # Sibling engines still hold references to the shared weights.
+                self._lm_head_x12 = None
+                self._loader = None
+                return
         seen_mats: set[int] = set()
 
         def _free_nx_mat(mat: Any) -> None:
@@ -1241,6 +1396,7 @@ class NexusSession:
         self.kv_mode = str(kv_mode)
         self.kv_eps_mass = float(engine.kv_eps_mass if kv_eps_mass is None else kv_eps_mass)
         self.guard = DegenerationGuard(recovery=guard_recovery)
+        self.certificate: FidelityCertificate = engine.certificate
         self.disk_context = disk_context
         self.disk_adapter: Any = None
         self._disk_ctx: Any = None
@@ -1596,6 +1752,7 @@ class NexusSession:
         if use_kv and len(self._cached_ids) > len(self.history_ids):
             _sync_kv_lcp(self.history_ids)
         cert = self.engine.refresh_certificate(self.guard)
+        self.certificate = cert
         text = self.engine.tokenizer.decode(gen_ids)
         tok_per_s = (float(n_gen) / (total_ms / 1000.0)) if total_ms > 0.0 else 0.0
         return GenerationResult(
@@ -1697,6 +1854,7 @@ class NexusSession:
         if self.spec_engine.sam is not self.spec_engine.hyper_sam.live_sam:
             self.spec_engine.sam.reset()
             self.spec_engine.sam.extend_many(list(seq))
+        self.spec_engine.jacobi.record(seq)
         if live_h is not None and self.spec_engine.enable_eagle and live_h.shape[-1] == self.spec_engine.eagle_dim:
             self.spec_engine._last_hidden = live_h
 
@@ -1769,23 +1927,73 @@ class NexusSession:
             )
             cur_cap = eff_max_draft
             accept_streak = 0
+            verify_calls_s = 0
             while len(gen_ids) < max_new_tokens and not stop_stream:
                 rem = max_new_tokens - len(gen_ids)
+                arm_name = ""
+                td0 = time.perf_counter()
                 if ssm_bypass:
                     draft: list[int] = []
                     _strat = "bypass_ssm_m1"
+                elif self.spec_engine.spec_paused:
+                    draft = []
+                    _strat = "paused_m1"
                 else:
                     k_lim = min(cur_cap, rem)
                     full_ctx = seq + gen_ids
-                    draft, _strat = self.spec_engine._propose_with_strategy(full_ctx, "sam", k_lim)
-                    if draft and _strat == "sam":
-                        draft = self.spec_engine._validate_sam_continuation(full_ctx[-16:], draft, k_lim)
+                    seq_tail = full_ctx[-16:]
+                    sam_cand, sam_mlen, sam_period = self.spec_engine.sam.propose_with_period(
+                        seq_tail, max_len=k_lim, min_match=2, is_live_tail=True
+                    )
+                    if sam_period > 0 and sam_mlen >= 2 * sam_period and sam_cand and not self.spec_engine._has_sam_cycle_conflict(seq_tail, sam_cand, sam_period):
+                        draft = sam_cand[:k_lim]
+                        _strat = "sam"
+                        arm_name = "sam"
+                    elif sam_cand:
+                        draft = self.spec_engine._validate_sam_continuation(seq_tail, sam_cand[:k_lim], k_lim)
+                        _strat = "sam"
+                        arm_name = "sam"
+                    else:
+                        cands: dict[str, list[int]] = {}
+                        sam_fb, _ = self.spec_engine.sam.propose(seq_tail, max_len=k_lim, min_match=1, is_live_tail=True)
+                        if sam_fb:
+                            cands["sam"] = self.spec_engine._validate_sam_continuation(seq_tail, sam_fb, k_lim)
+                        hsam_c, _ = self.spec_engine.hyper_sam.propose_chain(
+                            seq_tail,
+                            max_len=k_lim,
+                            skip_live_sam=(self.spec_engine.sam is self.spec_engine.hyper_sam.live_sam),
+                        )
+                        if hsam_c:
+                            cands["hyper_sam"] = hsam_c
+                        jac_c = self.spec_engine.jacobi.propose(seq_tail, max_len=k_lim)
+                        if jac_c:
+                            cands["jacobi"] = jac_c
+                        if seq_tail and self.spec_engine._eagle_ready():
+                            h_st = (
+                                self.spec_engine._last_hidden
+                                if self.spec_engine._last_hidden is not None
+                                else self.spec_engine._embed_lookup(int(seq_tail[-1]))
+                            )
+                            pairs = self.spec_engine.eagle.draft_chain(h_st, int(seq_tail[-1]), k_steps=k_lim, min_conf=0.20)
+                            if pairs:
+                                cands["eagle"] = [tok for tok, _ in pairs]
+                        if cands:
+                            arm_name = self.spec_engine.bandit.select(available=list(cands.keys()))
+                            _strat = arm_name
+                            draft = cands[arm_name][:k_lim]
+                        else:
+                            draft = []
+                            _strat = "none"
+                td_ms = (time.perf_counter() - td0) * 1e3
                 if draft:
                     base_len = len(self._cached_ids)
                     feed = [last_tok] + [int(t) for t in draft]
+                    tv0 = time.perf_counter()
                     ver_logits = await asyncio.to_thread(
                         self.engine.forward_logits, feed, kv_caches=self.kv_caches, pos_offset=base_len
                     )
+                    tv_ms = (time.perf_counter() - tv0) * 1e3
+                    verify_calls_s += 1
                     self._cached_ids.extend(feed)
                     lv = self.guard.check_logits(ver_logits)
                     if not lv.ok:
@@ -1810,8 +2018,16 @@ class NexusSession:
                             stop_stream = True
                             break
                         next_tok = int(np.argmax(ver_logits[j + 1]))
-                    step_alpha = float(accepted) / float(max(1, len(draft)))
-                    self.spec_engine.ema_alpha = 0.75 * self.spec_engine.ema_alpha + 0.25 * step_alpha
+                    emitted_cnt = accepted + (0 if stop_stream else 1)
+                    self.spec_engine._update_breakeven_gate(
+                        draft_len=len(draft),
+                        emitted_len=max(1, emitted_cnt),
+                        accepted_len=accepted,
+                        verify_ms=tv_ms,
+                        verify_calls=verify_calls_s,
+                    )
+                    if arm_name:
+                        self.spec_engine.bandit.update(arm_name, accepted=accepted, drafted=len(draft), draft_ms=td_ms)
                     if self.spec_engine.adaptive_horizon:
                         if accepted == len(draft):
                             accept_streak += 1
@@ -1837,12 +2053,14 @@ class NexusSession:
                             self.spec_engine.hyper_sam.observe_tokens(accepted_seq)
                             if self.spec_engine.sam is not self.spec_engine.hyper_sam.live_sam:
                                 self.spec_engine.sam.extend_many(accepted_seq)
+                            self.spec_engine.jacobi.record((seq + gen_ids)[-(len(accepted_seq) + self.spec_engine.jacobi.ngram_n) :])
                             last_tok = next_tok
                     await asyncio.sleep(0)
                 else:
                     if self.spec_engine.adaptive_horizon:
                         accept_streak = 0
                         cur_cap = eff_max_draft
+                    tv0 = time.perf_counter()
                     if use_cert_head:
                         h_step = await asyncio.to_thread(
                             self.engine._run_graph_hidden, [last_tok], kv_caches=self.kv_caches, pos_offset=pos
@@ -1869,6 +2087,15 @@ class NexusSession:
                             stop_stream = True
                             break
                         next_tok = int(np.argmax(step_logits))
+                    tv_ms = (time.perf_counter() - tv0) * 1e3
+                    verify_calls_s += 1
+                    self.spec_engine._update_breakeven_gate(
+                        draft_len=0,
+                        emitted_len=1,
+                        accepted_len=0,
+                        verify_ms=tv_ms,
+                        verify_calls=verify_calls_s,
+                    )
                     ok_s, delta_s, done_s = _emit_checked(next_tok)
                     if delta_s is not None:
                         yield delta_s
@@ -1878,6 +2105,7 @@ class NexusSession:
                         self.spec_engine.hyper_sam.observe_tokens([next_tok])
                         if self.spec_engine.sam is not self.spec_engine.hyper_sam.live_sam:
                             self.spec_engine.sam.extend_token(next_tok)
+                        self.spec_engine.jacobi.record((seq + gen_ids)[-(1 + self.spec_engine.jacobi.ngram_n) :])
                         last_tok = next_tok
                     await asyncio.sleep(0)
 
@@ -1964,9 +2192,11 @@ class NexusSession:
 
 
 __all__ = [
+    "GLOBAL_WEIGHT_REGISTRY",
     "GenerationResult",
     "ModelWeightLoader",
     "NexusEngine",
     "NexusSession",
+    "SharedWeightRegistry",
     "StreamDelta",
 ]

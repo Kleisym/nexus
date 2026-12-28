@@ -63,7 +63,6 @@ constexpr uint8_t kVaultRawMagic[8]   = {'N', 'X', 'V', 'R', '3', '3', '0', '1'}
 constexpr size_t  kHeaderBytes        = 24u;
 constexpr uint64_t kSsmMaxStateBytes  = 1048576ull; // 1 MiB
 constexpr uint32_t kMaxDraftLenCap    = 32u;
-constexpr uint32_t kMaxTlsOnesDim     = 65536u;
 
 inline std::filesystem::path path_from_utf8(const std::string& utf8) {
     std::u8string u8;
@@ -723,6 +722,7 @@ NEXUS_API int32_t nexus_ggml_supports_type(int32_t ggml_w_type) {
         case NEXUS_GGML_TYPE_Q4_K:
         case NEXUS_GGML_TYPE_IQ4_XS:
         case NEXUS_GGML_TYPE_BF16:
+        case NEXUS_GGML_TYPE_Q4_0_4X4:
             return 1;
         default:
             return 0;
@@ -756,6 +756,7 @@ NEXUS_API int32_t nexus_ggml_try_mul_mat_f32(
                 static_cast<const uint16_t*>(w_data), N, K, x_f32, y_f32, M);
             break;
         case NEXUS_GGML_TYPE_Q4_0:
+        case NEXUS_GGML_TYPE_Q4_0_4X4:
         case NEXUS_GGML_TYPE_Q8_0:
             if ((K % 32u) != 0u) {
                 return 0;
@@ -788,36 +789,28 @@ NEXUS_API int32_t nexus_ggml_try_rms_norm_f32(
     if (!x_f32 || !out_f32 || M == 0u || dim == 0u) {
         return -1;
     }
-    if (weight_or_null != nullptr) {
-        const int32_t rc = nexus_rmsnorm_f32(x_f32, weight_or_null, M, dim, eps, out_f32);
-        return (rc < 0) ? rc : 1;
-    }
+    const int32_t rc = nexus_rmsnorm_f32(x_f32, weight_or_null, M, dim, eps, out_f32);
+    return (rc < 0) ? rc : 1;
+}
 
-    if (dim <= kMaxTlsOnesDim) {
-        thread_local std::vector<float> tl_ones;
-        if (tl_ones.size() < dim) {
-            tl_ones.assign(dim, 1.0f);
-        }
-        const int32_t rc = nexus_rmsnorm_f32(x_f32, tl_ones.data(), M, dim, eps, out_f32);
-        return (rc < 0) ? rc : 1;
+NEXUS_API int32_t nexus_ggml_try_head_topk_bf16x(
+    const NexusMatrixHandle* lm_head,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+) {
+    if (!lm_head || !x_f32 || !out_ids || !out_scores || M == 0u || topk == 0u) {
+        return -1;
     }
-
-    // Portable zero-allocation fallback for oversized unit-weight RMSNorm rows
-    const double inv_dim = 1.0 / static_cast<double>(dim);
-    for (uint32_t m = 0u; m < M; ++m) {
-        const float* row_in = x_f32 + static_cast<size_t>(m) * static_cast<size_t>(dim);
-        float* row_out = out_f32 + static_cast<size_t>(m) * static_cast<size_t>(dim);
-        double ss = 0.0;
-        for (uint32_t j = 0u; j < dim; ++j) {
-            const double v = static_cast<double>(row_in[j]);
-            ss += v * v;
-        }
-        const float inv_rms = 1.0f / std::sqrt(static_cast<float>(ss * inv_dim) + eps);
-        for (uint32_t j = 0u; j < dim; ++j) {
-            row_out[j] = row_in[j] * inv_rms;
-        }
+    const int32_t rc = nexus_head_certified_topk(
+        lm_head, x_f32, M, topk, out_ids, out_scores, out_stats_or_null);
+    if (rc == -2) {
+        return 0; // Encoded without 8-group Cauchy-Schwarz norms -> clean fallback.
     }
-    return 1;
+    return (rc < 0) ? rc : 1;
 }
 
 NEXUS_API int32_t nexus_ggml_try_swiglu_f32(

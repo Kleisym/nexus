@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexus-runtime"
-version = "35.0.0"
-description = "NEXUS v35.0 QUASAR — Universal zero-degradation lossless & quantized heterogeneous inference runtime unifying NXAR v6 storage, Rank9+BMI2 succinct bitmaps, native C++20 DegenerationGuard, big.LITTLE core-policy scheduler, GGML bridge, async L1 NVMe vault, speculative auto-gate, ultra-compact deduplicated crash-safe disk_context with native O(1)-RAM FlashAttention-2, Pareto OMNI-SPLIT, zero-trust Ed25519 NXC2 mesh, and multimodal acceleration"
+version = "36.0.0"
+description = "NEXUS v36.0 HYPERION — Cross-device zero-degradation heterogeneous inference runtime with zero-extra-RAM Q4_0_4X4, ARM64 NEON+DotProd sparse FFN & big.LITTLE M<=8 decode, certified NEXUS-HEAD GGML bridge, multi-GPU OpenCL GpuShard & zero-roundtrip FFN chains, NexusModelPool, SharedWeightRegistry, SHM-doorbell zero-trust Cloud Cube, multi-model disk_context with GlobalBudgetManager, NXAR v6/v7 SIMD codecs, Rank9 u64, and cross-OS MultiModelBudgetPlan resource limiter"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

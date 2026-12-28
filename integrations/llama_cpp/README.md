@@ -1,4 +1,4 @@
-# NEXUS v35.0 QUASAR — `llama.cpp` / `ggml` Integration Guide
+# NEXUS v36.0 HYPERION — `llama.cpp` / `ggml` Integration Guide
 
 This directory provides a lightweight, vendor-neutral C/C++ bridge (`ggml_nexus_bridge`) that drops `nexus_core` kernels into `llama.cpp` / `ggml` with clean automatic fallback to `ggml-cpu`.
 
@@ -65,13 +65,16 @@ cmake -S integrations/llama_cpp -B build_nexus_reg \
       -DLLAMA_CPP_DIR=/path/to/llama.cpp
 ```
 
-## 2b. Breaking the Dense `Q4_0` Mobile Bandwidth Wall
+## 2b. Breaking the Dense `Q4_0` Mobile Bandwidth Wall (`v36.0 HYPERION`)
 
-On mobile CPUs, dense single-token `Q4_0` decode is capped by LPDDR4X bandwidth (`tok/s <= BW / bytes_per_token`). Unlike weight-repacking paths that consume `~560 MB` extra RAM and delay startup, `nexus_core` stays **zero-repack (0 MB extra weight RAM)** with ARM64 `PRFM PLDL1STRM` streaming prefetch, `Q4_K`/`IQ4_XS` `NR=4` `hadd4_s32_neon` + `x`-hoist, and fused `eval_tmac_even_odd_neon`. When you want to read **fewer bytes per token** from memory, route SwiGLU FFN blocks through `ggml_nexus_try_sparse_ffn_q4_0` (`nexus_ggml_try_sparse_ffn_q4_0_f32`), which dynamically skips inactive `W_up`/`W_down` neurons (measured `1.451×` at `1024×4096 M=1`, `77.12%` sparsity; `4.739×` at `M=4` in `v35_quasar.json`).
+On mobile CPUs, dense single-token `Q4_0` decode is capped by LPDDR4X bandwidth (`tok/s <= BW / bytes_per_token`). Unlike weight-repacking paths that consume `~560 MB` extra RAM and delay startup, `nexus_core` stays **zero-extra-RAM**:
+- **`NEXUS_QTYPE_Q4_0_4X4 = 100` (`4.50 bpw` exact, `0` extra bytes vs `Q4_0`, `0 ms` startup repack):** SoA-per-4-row-slab layout with byte-exact round-trip and AVX2 / NEON `vld1q_u8_x4` / scalar GEMM.
+- **Full ARM64 NEON+DotProd sparse FFN:** `ActQ8KMaj` + `NR=8` Gate / `NR=4` Up / 4-col fused Down in `nexus_sparse_ffn_{q4_0,f32}_v2`; **`ggml_nexus_try_sparse_ffn_q4_0`** measured **`0.5018 ms` (`1.487×`, `77.27%` sparsity)** in `v36_hyperion.json`.
+- **Zero-alloc certified `NEXUS-HEAD` bridge:** **`nexus_ggml_try_head_topk_bf16x`** achieves 100% exact Top-K recall (**`8192×1024`: `0.2859 ms`, `98.0%` pruned, `164` survivors**).
 
-## 3. Heterogeneous big.LITTLE ARM64 Core Affinity
+## 3. Heterogeneous big.LITTLE ARM64 Core Affinity (`M <= 8`)
 
-On heterogeneous big.LITTLE ARM64 SoCs (for example, 2x big + 6x LITTLE configurations), single-token decode (`M <= 4`) stalls on slower LITTLE cores during barrier joins. Call once at startup:
+On heterogeneous big.LITTLE ARM64 SoCs (for example, 2x big + 6x LITTLE configurations), single-token and small-batch decode (`M <= 8`, default `NEXUS_DECODE_MAX_M=8`, raised from `M <= 4` in `v36.0`) stalls on slower LITTLE cores during barrier joins. Call once at startup:
 
 ```cpp
 NexusCpuTopology topo{};

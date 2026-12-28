@@ -1,4 +1,4 @@
-"""Standalone Zero-RAM Disk Context Offloader (NEXUS v29.0).
+"""Standalone Zero-RAM Disk Context Offloader (NEXUS v36.0).
 
 Requires only ``numpy`` and the Python standard library. Optional C++20
 acceleration (via ``nexus.native_ffi``), ``torch``, and ``transformers``
@@ -25,6 +25,7 @@ from .codecs import (
     MODE_K8V4,
     VALID_MODES,
     bf16_u16_to_f32,
+    bf16_u16_to_f32_into,
     cert_prune_hybrid,
     compute_kv_page_stats,
     decode_kv_page,
@@ -36,16 +37,18 @@ from .codecs import (
 from .engine import (
     DiskContextConfig,
     DiskContextStore,
+    GlobalBudgetManager,
     MultiLayerDiskContext,
     TIER_L1_RAM,
     TIER_L2_COMPRESSED,
     TIER_L3_DISK,
     TIER_OPEN,
+    namespace_id_for_model,
 )
 from .lba_vault import LbaKvVault, PageRecord, RawPageFrame
 from .radix_tree import DiskPrefixRadixTree, PrefixMatch
 
-__version__ = "29.0.0"
+__version__ = "36.0.0"
 
 __all__ = [
     "CODEC_NAMES",
@@ -59,6 +62,7 @@ __all__ = [
     "DiskContextError",
     "DiskContextStore",
     "DiskPrefixRadixTree",
+    "GlobalBudgetManager",
     "KVCacheCorruptionError",
     "LbaKvVault",
     "MODE_BF16_EXACT",
@@ -78,11 +82,13 @@ __all__ = [
     "VALID_MODES",
     "__version__",
     "bf16_u16_to_f32",
+    "bf16_u16_to_f32_into",
     "cert_prune_hybrid",
     "compute_kv_page_stats",
     "decode_kv_page",
     "decode_kv_page_bf16_u16",
     "encode_kv_page",
     "f32_to_bf16_u16",
+    "namespace_id_for_model",
     "probe_native_capabilities",
 ]

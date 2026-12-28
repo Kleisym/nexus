@@ -20,11 +20,15 @@ from __future__ import annotations
 
 import concurrent.futures
 import ctypes
+import hashlib
 import math
+import mmap
 import os
 import shutil
+import struct
 import tempfile
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -54,6 +58,7 @@ from .codecs import (
     _get_ctypes_fn,
     _get_ffi,
     bf16_u16_to_f32,
+    bf16_u16_to_f32_into,
     cert_prune_hybrid,
     compute_kv_page_stats,
     decode_kv_page,
@@ -113,6 +118,187 @@ assert _PAGE_DESC_DTYPE.fields["codec_id"][1] == 25
 assert _PAGE_DESC_DTYPE.fields["flags"][1] == 26
 
 
+def namespace_id_for_model(model_id: str) -> str:
+    """Derive a collision-free 16-hex-char safe filesystem/dedup namespace ID."""
+    return hashlib.sha256(str(model_id).encode("utf-8")).hexdigest()[:16]
+
+
+class GlobalBudgetManager:
+    """Process-wide thread-safe byte budget coordinator across concurrent model vaults."""
+
+    def __init__(
+        self,
+        *,
+        max_l1_bytes: int = 0,
+        max_l2_bytes: int = 0,
+        max_async_bytes: int = 0,
+        max_disk_bytes: int = 0,
+        max_pinned_ratio: float = 0.85,
+    ) -> None:
+        self.max_l1_bytes = max(0, int(max_l1_bytes))
+        self.max_l2_bytes = max(0, int(max_l2_bytes))
+        self.max_async_bytes = max(0, int(max_async_bytes))
+        self.max_disk_bytes = max(0, int(max_disk_bytes))
+        self.max_pinned_ratio = max(0.0, min(1.0, float(max_pinned_ratio)))
+
+        self._lock = threading.RLock()
+        self._stores: dict[str, list[Any]] = {}
+        self._weights: dict[str, float] = {}
+        self._min_l1_bytes: dict[str, int] = {}
+        self._l1_entries: OrderedDict[tuple[str, int, int], tuple[int, Any]] = OrderedDict()
+        self._l1_by_ns: dict[str, int] = {}
+        self._l1_used_bytes: int = 0
+        self._l2_used_bytes: int = 0
+        self._async_used_bytes: int = 0
+        self._evictions: int = 0
+        self._auto_compactions: int = 0
+
+    def register_store(
+        self, ns_id: str, store: Any, *, weight: float = 1.0, min_l1_bytes: int = 0
+    ) -> None:
+        with self._lock:
+            lst = self._stores.setdefault(ns_id, [])
+            if store not in lst:
+                lst.append(store)
+            self._weights[ns_id] = max(0.01, float(weight))
+            self._min_l1_bytes[ns_id] = max(0, int(min_l1_bytes))
+
+    def unregister_store(self, ns_id: str, store: Any = None) -> None:
+        with self._lock:
+            if store is None:
+                self._stores.pop(ns_id, None)
+                self._weights.pop(ns_id, None)
+                self._min_l1_bytes.pop(ns_id, None)
+            else:
+                lst = self._stores.get(ns_id)
+                if lst is not None:
+                    try:
+                        lst.remove(store)
+                    except ValueError:
+                        pass
+                    if not lst:
+                        self._stores.pop(ns_id, None)
+                        self._weights.pop(ns_id, None)
+                        self._min_l1_bytes.pop(ns_id, None)
+            stale = [k for k in self._l1_entries if k[0] == ns_id and store is None]
+            for k in stale:
+                nb, _cb = self._l1_entries.pop(k)
+                self._l1_used_bytes = max(0, self._l1_used_bytes - nb)
+                self._l1_by_ns[ns_id] = max(0, self._l1_by_ns.get(ns_id, 0) - nb)
+
+    def notify_l1_put(
+        self, ns_id: str, layer_idx: int, page_id: int, nbytes: int, evict_cb: Any
+    ) -> None:
+        key = (str(ns_id), int(layer_idx), int(page_id))
+        nb = max(0, int(nbytes))
+        need = 0
+        with self._lock:
+            old = self._l1_entries.pop(key, None)
+            if old is not None:
+                self._l1_used_bytes = max(0, self._l1_used_bytes - old[0])
+                self._l1_by_ns[key[0]] = max(0, self._l1_by_ns.get(key[0], 0) - old[0])
+            self._l1_entries[key] = (nb, evict_cb)
+            self._l1_entries.move_to_end(key)
+            self._l1_used_bytes += nb
+            self._l1_by_ns[key[0]] = self._l1_by_ns.get(key[0], 0) + nb
+            if self.max_l1_bytes > 0 and self._l1_used_bytes > self.max_l1_bytes:
+                need = self._l1_used_bytes - self.max_l1_bytes
+        if need > 0:
+            self.evict_to_target(need)
+
+    def notify_l1_touch(self, ns_id: str, layer_idx: int, page_id: int) -> None:
+        key = (str(ns_id), int(layer_idx), int(page_id))
+        with self._lock:
+            if key in self._l1_entries:
+                self._l1_entries.move_to_end(key)
+
+    def notify_l1_remove(self, ns_id: str, layer_idx: int, page_id: int) -> None:
+        key = (str(ns_id), int(layer_idx), int(page_id))
+        with self._lock:
+            old = self._l1_entries.pop(key, None)
+            if old is not None:
+                self._l1_used_bytes = max(0, self._l1_used_bytes - old[0])
+                self._l1_by_ns[key[0]] = max(0, self._l1_by_ns.get(key[0], 0) - old[0])
+
+    def notify_l2_delta(self, delta_bytes: int) -> None:
+        with self._lock:
+            self._l2_used_bytes = max(0, self._l2_used_bytes + int(delta_bytes))
+
+    def notify_async_delta(self, delta_bytes: int) -> None:
+        with self._lock:
+            self._async_used_bytes = max(0, self._async_used_bytes + int(delta_bytes))
+
+    def evict_to_target(
+        self, bytes_needed: int, *, exclude_ns: Optional[str] = None
+    ) -> int:
+        """Evict LRU L1 entries respecting soft ``min_l1_bytes`` and vault ``pin_count > 0``."""
+        target = max(0, int(bytes_needed))
+        if target <= 0:
+            return 0
+        reclaimed = 0
+        for respect_min in (True, False):
+            if reclaimed >= target:
+                break
+            candidates: list[tuple[tuple[str, int, int], int, Any]] = []
+            with self._lock:
+                for key, (nb, cb) in self._l1_entries.items():
+                    if exclude_ns is not None and key[0] == exclude_ns:
+                        continue
+                    if respect_min:
+                        ns_used = self._l1_by_ns.get(key[0], 0)
+                        if ns_used <= self._min_l1_bytes.get(key[0], 0):
+                            continue
+                    candidates.append((key, nb, cb))
+            for key, nb, cb in candidates:
+                if reclaimed >= target:
+                    break
+                freed = int(cb(key[2]) or 0)
+                if freed > 0:
+                    reclaimed += freed
+                    with self._lock:
+                        old = self._l1_entries.pop(key, None)
+                        if old is not None:
+                            self._l1_used_bytes = max(0, self._l1_used_bytes - old[0])
+                            self._l1_by_ns[key[0]] = max(0, self._l1_by_ns.get(key[0], 0) - old[0])
+                        self._evictions += 1
+        return reclaimed
+
+    def check_and_enforce_disk(
+        self, vault: LbaKvVault, *, auto_compact_dead_ratio: float = 0.35
+    ) -> Optional[dict[str, Any]]:
+        vstats = vault.stats()
+        slab_b = int(vstats["slab_bytes"])
+        dead_r = float(vstats["dead_ratio"])
+        over_cap = (self.max_disk_bytes > 0 and slab_b > self.max_disk_bytes) or (
+            slab_b > vault.l3_quota_bytes
+        )
+        if not over_cap and dead_r < float(auto_compact_dead_ratio):
+            return None
+        if dead_r <= 0.0:
+            return None
+        res = vault.compact_vault(min_dead_ratio=0.0 if over_cap else auto_compact_dead_ratio)
+        if not res.get("skipped", True):
+            with self._lock:
+                self._auto_compactions += 1
+        return res
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "models": len(self._stores),
+                "l1_used_bytes": self._l1_used_bytes,
+                "max_l1_bytes": self.max_l1_bytes,
+                "l2_used_bytes": self._l2_used_bytes,
+                "max_l2_bytes": self.max_l2_bytes,
+                "async_used_bytes": self._async_used_bytes,
+                "max_async_bytes": self.max_async_bytes,
+                "max_disk_bytes": self.max_disk_bytes,
+                "evictions": self._evictions,
+                "auto_compactions": self._auto_compactions,
+                "per_namespace_l1_bytes": dict(self._l1_by_ns),
+            }
+
+
 @dataclass
 class DiskContextConfig:
     """Configuration for ``DiskContextStore`` and ``MultiLayerDiskContext``."""
@@ -137,6 +323,12 @@ class DiskContextConfig:
     compression_profile: str = PROFILE_BALANCED
     auto_compact_dead_ratio: float = 0.35
     async_write_behind: bool = False
+    model_id: Optional[str] = None
+    dedup_scope: str = "namespace"
+    budget_manager: Optional[GlobalBudgetManager] = None
+    max_l1_bytes: int = 0
+    max_async_bytes: int = 0
+    max_fp32_cache_bytes: int = -1
 
     def __post_init__(self) -> None:
         if self.kv_mode not in VALID_MODES:
@@ -150,6 +342,10 @@ class DiskContextConfig:
                 f"Invalid compression_profile {self.compression_profile!r}; "
                 f"choose from {VALID_COMPRESSION_PROFILES}"
             )
+        if self.dedup_scope not in ("namespace", "global"):
+            raise ValueError(
+                f"Invalid dedup_scope {self.dedup_scope!r}; choose 'namespace' or 'global'"
+            )
         self.page_size = max(1, int(self.page_size))
         self.ram_pages = max(0, int(self.ram_pages))
         self.l2_budget_mb = max(0.0, float(self.l2_budget_mb))
@@ -160,6 +356,12 @@ class DiskContextConfig:
         self.checkpoint_interval = max(1, int(self.checkpoint_interval))
         self.auto_compact_dead_ratio = max(0.0, min(1.0, float(self.auto_compact_dead_ratio)))
         self.async_write_behind = bool(self.async_write_behind)
+        self.max_l1_bytes = max(0, int(self.max_l1_bytes))
+        self.max_async_bytes = max(0, int(self.max_async_bytes))
+        if self.max_fp32_cache_bytes < 0:
+            self.max_fp32_cache_bytes = (32 * 1024 * 1024) if self.ram_pages > 0 else 0
+        if self.model_id is not None:
+            self.model_id = str(self.model_id)
 
     @classmethod
     def zero_ram_exact(cls, vault_dir: Optional[str | Path] = None, **kwargs: Any) -> DiskContextConfig:
@@ -250,7 +452,12 @@ def _close_memmap(arr: Optional[np.ndarray]) -> None:
 
 
 class _MetadataTable:
-    """Growable per-page geometry & tier metadata backed by RAM or Windows-safe mmap."""
+    """Growable per-page geometry & tier metadata backed by RAM or 1 packed aligned mmap file."""
+
+    _PACKED_HDR = struct.Struct("<8sIIII")  # magic, version, cap, H, D
+    _PACKED_MAGIC = b"NXMT3600"
+    _SECTION_COUNT = 12
+    _HDR_BYTES = 256  # padded header (24 + 12*16 = 216 -> 256B, 64B-aligned)
 
     def __init__(
         self,
@@ -260,12 +467,14 @@ class _MetadataTable:
         vault_dir: Path,
         layer_idx: int,
         initial_cap: int = 64,
+        namespace_id: Optional[str] = None,
     ) -> None:
         self.H = int(num_kv_heads)
         self.D = int(head_dim)
         self.tier = str(tier)
         self.vault_dir = Path(vault_dir)
         self.layer_idx = int(layer_idx)
+        self.namespace_id = str(namespace_id) if namespace_id else None
         self.count = 0
         self.capacity = max(8, int(initial_cap))
 
@@ -277,11 +486,14 @@ class _MetadataTable:
         self.k_max: np.ndarray = np.empty((0,), dtype=np.float32)
         self.page_lens: np.ndarray = np.empty((0,), dtype=np.uint32)
         self.page_ids: np.ndarray = np.empty((0,), dtype=np.uint64)
+        self.page_ids_list: list[int] = []
         self.page_tier: np.ndarray = np.empty((0,), dtype=np.uint8)
         self.page_codec: np.ndarray = np.empty((0,), dtype=np.uint8)
         self.has_stats: np.ndarray = np.empty((0,), dtype=np.uint8)
         self.page_start_tok: np.ndarray = np.empty((0,), dtype=np.uint64)
         self._mmap_files: list[Path] = []
+        self._mm: Optional[mmap.mmap] = None
+        self._mm_fd: Optional[int] = None
         self._alloc(self.capacity, copy_old=False)
 
     def _field_specs(self, cap: int) -> list[tuple[str, tuple[int, ...], Any]]:
@@ -300,10 +512,46 @@ class _MetadataTable:
             ("page_start_tok", (cap,), np.uint64),
         ]
 
+    def _packed_path(self) -> Path:
+        ns_tag = f"{self.namespace_id}_" if self.namespace_id else ""
+        return self.vault_dir / f".meta_{ns_tag}l{self.layer_idx}.bin"
+
+    def _close_packed_mm(self) -> None:
+        for name, _shape, _dt in self._field_specs(self.capacity):
+            setattr(self, name, np.empty((0,), dtype=np.uint8))
+        if self._mm is not None:
+            try:
+                self._mm.flush()
+            except Exception:
+                pass
+            try:
+                self._mm.close()
+            except Exception:
+                pass
+            self._mm = None
+        if self._mm_fd is not None:
+            try:
+                os.close(self._mm_fd)
+            except OSError:
+                pass
+            self._mm_fd = None
+
+    def _open_packed_views(self, path: Path, specs: list[tuple[str, tuple[int, ...], Any]], layout: list[tuple[int, int]]) -> None:
+        fd = os.open(str(path), os.O_RDWR)
+        mm = mmap.mmap(fd, 0, access=mmap.ACCESS_WRITE)
+        self._mm_fd = fd
+        self._mm = mm
+        for (name, shape, dt), (off, _nbytes) in zip(specs, layout):
+            cnt = 1
+            for dim in shape:
+                cnt *= int(dim)
+            setattr(self, name, np.frombuffer(mm, dtype=dt, count=cnt, offset=off).reshape(shape))
+
     def _alloc(self, new_cap: int, *, copy_old: bool) -> None:
         old_n = self.count
+        specs = self._field_specs(new_cap)
         if self.tier == "ram":
-            for name, shape, dt in self._field_specs(new_cap):
+            for name, shape, dt in specs:
                 new_arr = np.zeros(shape, dtype=dt)
                 if copy_old and old_n > 0:
                     new_arr[:old_n] = getattr(self, name)[:old_n]
@@ -311,36 +559,40 @@ class _MetadataTable:
             self.capacity = new_cap
             return
 
+        # Pack all 12 metadata fields into 1 single 64B-aligned mmap file (1 FD/layer!)
         self.vault_dir.mkdir(parents=True, exist_ok=True)
-        old_arrays: dict[str, np.ndarray] = {}
-        tmp_paths: dict[str, Path] = {}
-        dst_paths: dict[str, Path] = {}
-        new_files: list[Path] = []
+        layout: list[tuple[int, int]] = []
+        cursor = self._HDR_BYTES
+        for _name, shape, dt in specs:
+            cnt = 1
+            for dim in shape:
+                cnt *= int(dim)
+            nbytes = cnt * np.dtype(dt).itemsize
+            layout.append((cursor, nbytes))
+            cursor = (cursor + nbytes + 63) & ~63
+        total_bytes = cursor
 
-        for name, shape, dt in self._field_specs(new_cap):
-            dst = self.vault_dir / f".meta_l{self.layer_idx}_{name}.bin"
-            tmp = self.vault_dir / f".meta_l{self.layer_idx}_{name}.bin.tmp"
-            mm = np.memmap(tmp, dtype=dt, mode="w+", shape=shape)
+        dst = self._packed_path()
+        tmp = dst.with_suffix(".bin.tmp")
+        hdr = bytearray(self._HDR_BYTES)
+        self._PACKED_HDR.pack_into(hdr, 0, self._PACKED_MAGIC, 1, int(new_cap), self.H, self.D)
+        for idx, (off, nbytes) in enumerate(layout):
+            struct.pack_into("<QQ", hdr, self._PACKED_HDR.size + idx * 16, off, nbytes)
+
+        with open(tmp, "wb+") as fp:
+            fp.truncate(total_bytes)
+            fp.seek(0)
+            fp.write(hdr)
             if copy_old and old_n > 0:
-                mm[:old_n] = getattr(self, name)[:old_n]
-            mm.flush()
-            _close_memmap(mm)
-            del mm
-            old_arrays[name] = getattr(self, name)
-            tmp_paths[name] = tmp
-            dst_paths[name] = dst
-            new_files.append(dst)
+                for (name, _shape, _dt), (off, _nbytes) in zip(specs, layout):
+                    fp.seek(off)
+                    fp.write(np.ascontiguousarray(getattr(self, name)[:old_n]).tobytes())
+            fp.flush()
 
-        for name in old_arrays:
-            _close_memmap(old_arrays[name])
-            setattr(self, name, np.empty((0,), dtype=np.uint8))
-        old_arrays.clear()
-
-        for name, shape, dt in self._field_specs(new_cap):
-            os.replace(tmp_paths[name], dst_paths[name])
-            setattr(self, name, np.memmap(dst_paths[name], dtype=dt, mode="r+", shape=shape))
-
-        self._mmap_files = new_files
+        self._close_packed_mm()
+        os.replace(tmp, dst)
+        self._open_packed_views(dst, specs, layout)
+        self._mmap_files = [dst]
         self.capacity = new_cap
 
     def ensure_room(self, extra: int = 1) -> None:
@@ -372,8 +624,10 @@ class _MetadataTable:
             self.has_stats[idx] = np.uint8(1)
         else:
             self.has_stats[idx] = np.uint8(0)
+        pid_int = int(page_id)
         self.page_lens[idx] = np.uint32(num_tokens)
-        self.page_ids[idx] = np.uint64(page_id)
+        self.page_ids[idx] = np.uint64(pid_int)
+        self.page_ids_list.append(pid_int)
         self.page_tier[idx] = np.uint8(tier)
         self.page_codec[idx] = np.uint8(codec_id)
         self.page_start_tok[idx] = np.uint64(start_tok)
@@ -385,14 +639,14 @@ class _MetadataTable:
         n = self.count
         if n <= 0:
             return False
-        target = np.uint64(page_id)
-        if self.page_ids[n - 1] == target:
+        pid_int = int(page_id)
+        if self.page_ids_list[n - 1] == pid_int:
             idx = n - 1
         else:
-            matches = np.nonzero(self.page_ids[:n] == target)[0]
-            if matches.size == 0:
+            try:
+                idx = self.page_ids_list.index(pid_int)
+            except ValueError:
                 return False
-            idx = int(matches[0])
         if "k_mean" in stats:
             self.k_mean[idx] = stats["k_mean"]
             self.r_sphere[idx] = stats["r_sphere"]
@@ -408,22 +662,24 @@ class _MetadataTable:
         if self.count <= 0:
             raise IndexError("Metadata table is empty")
         self.count -= 1
-        return int(self.page_ids[self.count])
+        return self.page_ids_list.pop()
 
     def truncate(self, new_count: int) -> None:
-        self.count = max(0, min(int(new_count), self.count))
+        nc = max(0, min(int(new_count), self.count))
+        self.count = nc
+        del self.page_ids_list[nc:]
 
     def remove_page_id(self, page_id: int) -> bool:
         """Truncate table from first occurrence of an evicted ``page_id`` so no row dangles."""
-        target = np.uint64(page_id)
         n = self.count
         if n <= 0:
             return False
-        matches = np.nonzero(self.page_ids[:n] == target)[0]
-        if matches.size == 0:
+        try:
+            first_idx = self.page_ids_list.index(int(page_id))
+        except ValueError:
             return False
-        first_idx = int(matches[0])
         self.count = first_idx
+        del self.page_ids_list[first_idx:]
         return True
 
     @property
@@ -439,11 +695,14 @@ class _MetadataTable:
         return n * per_row
 
     def close(self) -> None:
-        for name, _shape, _dt in self._field_specs(self.capacity):
-            arr = getattr(self, name, None)
-            _close_memmap(arr)
-            if isinstance(arr, np.memmap):
-                setattr(self, name, np.empty((0,), dtype=np.uint8))
+        if self.tier == "disk_mmap":
+            self._close_packed_mm()
+        else:
+            for name, _shape, _dt in self._field_specs(self.capacity):
+                arr = getattr(self, name, None)
+                _close_memmap(arr)
+                if isinstance(arr, np.memmap):
+                    setattr(self, name, np.empty((0,), dtype=np.uint8))
 
 
 def _online_softmax_merge(
@@ -524,6 +783,11 @@ class DiskContextStore:
         self.mode_id = MODE_TO_ID[self.mode]
         self.page_size = self.config.page_size
 
+        self.namespace_id: Optional[str] = (
+            namespace_id_for_model(self.config.model_id) if self.config.model_id else None
+        )
+        self._budget_manager: Optional[GlobalBudgetManager] = self.config.budget_manager
+
         self._owns_temp_dir = False
         if vault is not None:
             self.vault_dir = vault.vault_dir
@@ -531,16 +795,29 @@ class DiskContextStore:
             self._owns_vault = False
         else:
             if self.config.vault_dir is None:
-                self.vault_dir = Path(tempfile.mkdtemp(prefix="nexus_dkv_"))
+                base_tmp = Path(tempfile.mkdtemp(prefix="nexus_dkv_"))
                 self._owns_temp_dir = bool(self.config.auto_cleanup_temp)
+                self._temp_root = base_tmp
             else:
-                self.vault_dir = Path(self.config.vault_dir)
-                self.vault_dir.mkdir(parents=True, exist_ok=True)
+                base_tmp = Path(self.config.vault_dir)
+                self._temp_root = None
+            if self.namespace_id:
+                self.vault_dir = base_tmp / "models" / self.namespace_id
+            else:
+                self.vault_dir = base_tmp
+            self.vault_dir.mkdir(parents=True, exist_ok=True)
+            eff_max_async = self.config.max_async_bytes
+            if eff_max_async <= 0 and self._budget_manager is not None:
+                eff_max_async = self._budget_manager.max_async_bytes
             self.vault = LbaKvVault(
                 self.vault_dir,
                 l3_quota_bytes=self.config.l3_quota_bytes,
                 checkpoint_interval=self.config.checkpoint_interval,
                 sync_on_checkpoint=self.config.sync_on_checkpoint,
+                namespace_id=self.namespace_id,
+                dedup_scope=self.config.dedup_scope,
+                max_async_bytes=eff_max_async,
+                budget_manager=self._budget_manager,
             )
             self._owns_vault = True
 
@@ -577,6 +854,7 @@ class DiskContextStore:
             self.config.metadata_tier,
             self.vault_dir,
             self.layer_idx,
+            namespace_id=self.namespace_id,
         )
 
         # Open partial tail staging buffer (at most < page_size tokens)
@@ -587,11 +865,19 @@ class DiskContextStore:
         self._num_tokens: int = 0
 
         # Optional L1 hot RAM LRU (empty & 0 bytes when ram_pages == 0)
+        # Values stay 2-tuples (k_store, v_store) for bridge compatibility.
         self._l1: OrderedDict[int, tuple[np.ndarray, np.ndarray]] = OrderedDict()
+        self._l1_bytes: int = 0
+        self._l1_f32: OrderedDict[int, tuple[np.ndarray, np.ndarray]] = OrderedDict()
+        self._l1_f32_bytes: int = 0
+        self._l1_f32_budget_bytes: int = max(0, int(self.config.max_fp32_cache_bytes))
+        self._l1_ns_key: str = self.namespace_id or str(self.vault_dir)
         # Optional L2 compressed RAM LRU (empty & 0 bytes when l2_budget_mb == 0)
         self._l2_budget_bytes = int(round(self.config.l2_budget_mb * 1024.0 * 1024.0))
         self._l2: OrderedDict[int, tuple[int, bytes, int, int, int]] = OrderedDict()
         self._l2_used_bytes: int = 0
+        if self._budget_manager is not None:
+            self._budget_manager.register_store(self._l1_ns_key, self)
 
         # Bounded async prefetch cache
         self._prefetch_lock = threading.Lock()
@@ -639,10 +925,12 @@ class DiskContextStore:
             return
         with self._stats_lock:
             self._pending_stats_pids.discard(pid)
-        self._l1.pop(pid, None)
+        self._evict_l1_page(pid)
         ev = self._l2.pop(pid, None)
         if ev is not None:
             self._l2_used_bytes -= len(ev[1])
+            if self._budget_manager is not None:
+                self._budget_manager.notify_l2_delta(-len(ev[1]))
         with self._prefetch_lock:
             fut = self._prefetch_futs.pop(pid, None)
             if fut is not None and not fut.done():
@@ -705,7 +993,7 @@ class DiskContextStore:
             start_i = 0
             all_nat = True
 
-        pids = [int(self._meta.page_ids[i]) for i in range(start_i, n_sealed)]
+        pids = self._meta.page_ids_list[start_i:n_sealed]
         recs = self.vault.get_records_batch(pids)
         for rec in recs:
             if rec.offset < 0:
@@ -713,10 +1001,14 @@ class DiskContextStore:
         arr = self._desc_cache_arr
         for offset_i, rec in enumerate(recs):
             idx = start_i + offset_i
+            st_tok = int(self._meta.page_start_tok[idx])
+            if st_tok >= (1 << 32):
+                # Guard 32-bit NexusDiskPageDesc.start_tok against silent truncation at >4B tokens
+                return None
             arr[idx]["file_offset"] = rec.offset
             arr[idx]["physical_bytes"] = rec.physical_bytes
             arr[idx]["num_tokens"] = rec.num_tokens
-            arr[idx]["start_tok"] = int(self._meta.page_start_tok[idx])
+            arr[idx]["start_tok"] = st_tok
             arr[idx]["payload_crc32"] = rec.payload_crc32
             arr[idx]["mode_id"] = rec.mode_id
             arr[idx]["codec_id"] = rec.codec_id
@@ -832,6 +1124,27 @@ class DiskContextStore:
     # ------------------------------------------------------------------
     # Tiered L1/L2 insertion & eviction (stores BF16 uint16 directly for bf16_exact)
     # ------------------------------------------------------------------
+    def _drop_l1_f32_entry(self, page_id: int) -> None:
+        ev = self._l1_f32.pop(page_id, None)
+        if ev is not None:
+            self._l1_f32_bytes -= int(ev[0].nbytes + ev[1].nbytes)
+
+    def _evict_l1_page(self, page_id: int, *, respect_pin: bool = False) -> int:
+        if respect_pin:
+            rec = self.vault.get_record(page_id)
+            if rec is not None and rec.pin_count > 0:
+                return 0
+        old = self._l1.pop(page_id, None)
+        if old is None:
+            self._drop_l1_f32_entry(page_id)
+            return 0
+        freed = int(old[0].nbytes + old[1].nbytes)
+        self._l1_bytes = max(0, self._l1_bytes - freed)
+        self._drop_l1_f32_entry(page_id)
+        if self._budget_manager is not None:
+            self._budget_manager.notify_l1_remove(self._l1_ns_key, self.layer_idx, page_id)
+        return freed
+
     def _l1_put(
         self, page_id: int, k_arr: np.ndarray, v_arr: np.ndarray, *, copy: bool = True
     ) -> None:
@@ -843,25 +1156,74 @@ class DiskContextStore:
         else:
             k_store = k_arr.copy() if copy else k_arr
             v_store = v_arr.copy() if copy else v_arr
+        old = self._l1.pop(page_id, None)
+        if old is not None:
+            self._l1_bytes = max(0, self._l1_bytes - int(old[0].nbytes + old[1].nbytes))
+        self._drop_l1_f32_entry(page_id)
+        nb = int(k_store.nbytes + v_store.nbytes)
         self._l1[page_id] = (k_store, v_store)
         self._l1.move_to_end(page_id)
-        while len(self._l1) > self.config.ram_pages:
-            self._l1.popitem(last=False)
+        self._l1_bytes += nb
+        if self._budget_manager is not None:
+            self._budget_manager.notify_l1_put(
+                self._l1_ns_key,
+                self.layer_idx,
+                page_id,
+                nb,
+                lambda pid: self._evict_l1_page(pid, respect_pin=True),
+            )
+        while len(self._l1) > self.config.ram_pages or (
+            self.config.max_l1_bytes > 0 and self._l1_bytes > self.config.max_l1_bytes and len(self._l1) > 1
+        ):
+            ev_pid, ev_pair = self._l1.popitem(last=False)
+            self._l1_bytes = max(0, self._l1_bytes - int(ev_pair[0].nbytes + ev_pair[1].nbytes))
+            self._drop_l1_f32_entry(ev_pid)
+            if self._budget_manager is not None:
+                self._budget_manager.notify_l1_remove(self._l1_ns_key, self.layer_idx, ev_pid)
 
-    def _l1_get_f32(self, page_id: int) -> tuple[np.ndarray, np.ndarray]:
+    def _l1_get_f32(
+        self, page_id: int, entry: Optional[tuple[np.ndarray, np.ndarray]] = None
+    ) -> tuple[np.ndarray, np.ndarray]:
         self._l1.move_to_end(page_id)
         self.pages_read_from_l1 += 1
-        k_arr, v_arr = self._l1[page_id]
-        if k_arr.dtype == np.uint16:
-            return bf16_u16_to_f32(k_arr), bf16_u16_to_f32(v_arr)
-        return k_arr, v_arr
-
-    def _l1_get_bf16_u16(self, page_id: int) -> tuple[np.ndarray, np.ndarray]:
-        self._l1.move_to_end(page_id)
-        self.pages_read_from_l1 += 1
-        k_arr, v_arr = self._l1[page_id]
-        if k_arr.dtype == np.uint16:
+        if entry is None:
+            entry = self._l1[page_id]
+        k_arr, v_arr = entry
+        if k_arr.dtype != np.uint16:
             return k_arr, v_arr
+        # Zero-allocation read-only FP32 cache slot for repeated hot L1 get_page_kv() hits
+        cached = self._l1_f32.get(page_id)
+        if cached is not None:
+            self._l1_f32.move_to_end(page_id)
+            return cached
+        kf = bf16_u16_to_f32(k_arr)
+        vf = bf16_u16_to_f32(v_arr)
+        if self._l1_f32_budget_bytes > 0:
+            need = int(kf.nbytes + vf.nbytes)
+            if need <= self._l1_f32_budget_bytes:
+                kf.setflags(write=False)
+                vf.setflags(write=False)
+                while self._l1_f32_bytes + need > self._l1_f32_budget_bytes and self._l1_f32:
+                    _ep, evp = self._l1_f32.popitem(last=False)
+                    self._l1_f32_bytes = max(0, self._l1_f32_bytes - int(evp[0].nbytes + evp[1].nbytes))
+                self._l1_f32[page_id] = (kf, vf)
+                self._l1_f32_bytes += need
+        return kf, vf
+
+    def _l1_get_bf16_u16(
+        self, page_id: int, entry: Optional[tuple[np.ndarray, np.ndarray]] = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        self._l1.move_to_end(page_id)
+        self.pages_read_from_l1 += 1
+        if entry is None:
+            entry = self._l1[page_id]
+        k_arr, v_arr = entry
+        if k_arr.dtype == np.uint16:
+            kv = k_arr.view()
+            vv = v_arr.view()
+            kv.setflags(write=False)
+            vv.setflags(write=False)
+            return kv, vv
         return f32_to_bf16_u16(k_arr), f32_to_bf16_u16(v_arr)
 
     def _l2_put(
@@ -875,12 +1237,18 @@ class DiskContextStore:
         old = self._l2.pop(page_id, None)
         if old is not None:
             self._l2_used_bytes -= len(old[1])
+            if self._budget_manager is not None:
+                self._budget_manager.notify_l2_delta(-len(old[1]))
         self._l2[page_id] = (codec_id, payload, crc32, n_tok, self.mode_id)
         self._l2.move_to_end(page_id)
         self._l2_used_bytes += plen
+        if self._budget_manager is not None:
+            self._budget_manager.notify_l2_delta(plen)
         while self._l2_used_bytes > self._l2_budget_bytes and self._l2:
             _, evicted = self._l2.popitem(last=False)
             self._l2_used_bytes -= len(evicted[1])
+            if self._budget_manager is not None:
+                self._budget_manager.notify_l2_delta(-len(evicted[1]))
 
     # ------------------------------------------------------------------
     # Append, spill, seal, prefix attach
@@ -1000,10 +1368,12 @@ class DiskContextStore:
             for pid in old_pids:
                 self._pending_stats_pids.discard(pid)
         for pid in old_pids:
-            self._l1.pop(pid, None)
+            self._evict_l1_page(pid)
             ev = self._l2.pop(pid, None)
             if ev is not None:
                 self._l2_used_bytes -= len(ev[1])
+                if self._budget_manager is not None:
+                    self._budget_manager.notify_l2_delta(-len(ev[1]))
             self._suppress_evict_pids.add(pid)
             try:
                 rec = self.vault.get_record(pid)
@@ -1241,11 +1611,15 @@ class DiskContextStore:
         return res
 
     def flush_to_disk(self) -> None:
-        """Seal partial tail, drain async writes, checkpoint WAL, and save radix tree."""
+        """Seal partial tail, drain async writes, checkpoint WAL, auto-compact if needed, and save radix tree."""
         self.seal()
         self.vault.flush_background()
         self._apply_ready_stats()
         self.vault.flush()
+        if self._budget_manager is not None:
+            self._budget_manager.check_and_enforce_disk(
+                self.vault, auto_compact_dead_ratio=self.config.auto_compact_dead_ratio
+            )
         if self.radix is not None:
             self.radix.save()
 
@@ -1290,8 +1664,10 @@ class DiskContextStore:
     # ------------------------------------------------------------------
     def _load_page_by_id(self, page_id: int) -> tuple[np.ndarray, np.ndarray]:
         pid = int(page_id)
-        if self.config.ram_pages > 0 and pid in self._l1:
-            return self._l1_get_f32(pid)
+        if self.config.ram_pages > 0:
+            entry = self._l1.get(pid)
+            if entry is not None:
+                return self._l1_get_f32(pid, entry)
 
         if self._l2_budget_bytes > 0 and pid in self._l2:
             codec_id, payload, crc32, n_tok, _mid = self._l2[pid]
@@ -1353,9 +1729,11 @@ class DiskContextStore:
         return k_f, v_f
 
     def _read_decode_page_uncached(self, page_idx: int) -> tuple[np.ndarray, np.ndarray]:
-        pid = int(self._meta.page_ids[page_idx])
-        if self.config.ram_pages > 0 and pid in self._l1:
-            return self._l1_get_f32(pid)
+        pid = self._meta.page_ids_list[page_idx]
+        if self.config.ram_pages > 0:
+            entry = self._l1.get(pid)
+            if entry is not None:
+                return self._l1_get_f32(pid, entry)
         if self._l2_budget_bytes > 0 and pid in self._l2:
             codec_id, payload, crc32, n_tok, _mid = self._l2[pid]
             self._l2.move_to_end(pid)
@@ -1384,9 +1762,11 @@ class DiskContextStore:
 
     def _read_decode_page_bf16_u16(self, page_idx: int) -> tuple[np.ndarray, np.ndarray]:
         """Read one ``bf16_exact`` sealed page directly as ``uint16 [H, T, D]`` (no FP32 sNaN loss)."""
-        pid = int(self._meta.page_ids[page_idx])
-        if self.config.ram_pages > 0 and pid in self._l1:
-            return self._l1_get_bf16_u16(pid)
+        pid = self._meta.page_ids_list[page_idx]
+        if self.config.ram_pages > 0:
+            entry = self._l1.get(pid)
+            if entry is not None:
+                return self._l1_get_bf16_u16(pid, entry)
         if self._l2_budget_bytes > 0 and pid in self._l2:
             codec_id, payload, crc32, n_tok, _mid = self._l2[pid]
             self._l2.move_to_end(pid)
@@ -1407,9 +1787,11 @@ class DiskContextStore:
         )
 
     def _load_page_for_stream(self, page_idx: int) -> tuple[np.ndarray, np.ndarray]:
-        pid = int(self._meta.page_ids[page_idx])
-        if self.config.ram_pages > 0 and pid in self._l1:
-            return self._l1_get_f32(pid)
+        pid = self._meta.page_ids_list[page_idx]
+        if self.config.ram_pages > 0:
+            entry = self._l1.get(pid)
+            if entry is not None:
+                return self._l1_get_f32(pid, entry)
         if self._l2_budget_bytes > 0 and pid in self._l2:
             codec_id, payload, crc32, n_tok, _mid = self._l2[pid]
             self._l2.move_to_end(pid)
@@ -1437,10 +1819,12 @@ class DiskContextStore:
         disk_needed: list[tuple[int, int]] = []
 
         for pi in page_indices:
-            pid = int(self._meta.page_ids[pi])
-            if self.config.ram_pages > 0 and pid in self._l1:
-                resolved[pi] = self._l1_get_f32(pid)
-                continue
+            pid = self._meta.page_ids_list[pi]
+            if self.config.ram_pages > 0:
+                entry = self._l1.get(pid)
+                if entry is not None:
+                    resolved[pi] = self._l1_get_f32(pid, entry)
+                    continue
             if self._l2_budget_bytes > 0 and pid in self._l2:
                 codec_id, payload, crc32, n_tok, _mid = self._l2[pid]
                 self._l2.move_to_end(pid)
@@ -2368,6 +2752,11 @@ class DiskContextStore:
         self._tail_is_bf16_u16 = False
         self._num_tokens = 0
         self._l1.clear()
+        self._l1_bytes = 0
+        self._l1_f32.clear()
+        self._l1_f32_bytes = 0
+        if self._l2_used_bytes > 0 and self._budget_manager is not None:
+            self._budget_manager.notify_l2_delta(-self._l2_used_bytes)
         self._l2.clear()
         self._l2_used_bytes = 0
         with self._stats_lock:
@@ -2383,7 +2772,7 @@ class DiskContextStore:
         tail_bytes = 0
         if self._tail_k is not None and self._tail_v is not None:
             tail_bytes = int(self._tail_k.nbytes + self._tail_v.nbytes)
-        l1_bytes = sum(int(k.nbytes + v.nbytes) for k, v in self._l1.values())
+        l1_bytes = self._l1_bytes
         return {
             "layer_idx": self.layer_idx,
             "num_tokens": self._num_tokens,
@@ -2395,7 +2784,8 @@ class DiskContextStore:
             "page_size": self.page_size,
             "ram_pages": self.config.ram_pages,
             "ram_resident_pages": len(self._l1),
-            "l1_bytes": l1_bytes,
+            "l1_bytes": self._l1_bytes,
+            "l1_f32_cache_bytes": self._l1_f32_bytes,
             "l2_resident_pages": len(self._l2),
             "l2_bytes": self._l2_used_bytes,
             "open_tail_bytes": tail_bytes,
@@ -2438,16 +2828,22 @@ class DiskContextStore:
                 self._pinned_prefix_hashes.clear()
             if self._owns_radix and self.radix is not None:
                 self.radix.close()
+            if self._budget_manager is not None:
+                self._budget_manager.unregister_store(self._l1_ns_key, self)
             self._meta.close()
             if self._owns_vault:
                 self.vault.close()
             self._l1.clear()
+            self._l1_bytes = 0
+            self._l1_f32.clear()
+            self._l1_f32_bytes = 0
             self._l2.clear()
             self._tail_k = None
             self._tail_v = None
         finally:
-            if self._owns_temp_dir and self.vault_dir.exists():
-                shutil.rmtree(self.vault_dir, ignore_errors=True)
+            cleanup_dir = getattr(self, "_temp_root", None) or self.vault_dir
+            if self._owns_temp_dir and cleanup_dir.exists():
+                shutil.rmtree(cleanup_dir, ignore_errors=True)
 
     def __enter__(self) -> DiskContextStore:
         return self
@@ -2471,19 +2867,32 @@ class MultiLayerDiskContext:
         self.head_dim = int(head_dim)
         self.config = config if config is not None else DiskContextConfig.zero_ram_exact()
 
+        self.namespace_id: Optional[str] = (
+            namespace_id_for_model(self.config.model_id) if self.config.model_id else None
+        )
         self._owns_temp_dir = False
         if self.config.vault_dir is None:
-            self.vault_dir = Path(tempfile.mkdtemp(prefix="nexus_mdkv_"))
+            base_dir = Path(tempfile.mkdtemp(prefix="nexus_mdkv_"))
             self._owns_temp_dir = bool(self.config.auto_cleanup_temp)
+            self._temp_root: Optional[Path] = base_dir
         else:
-            self.vault_dir = Path(self.config.vault_dir)
-            self.vault_dir.mkdir(parents=True, exist_ok=True)
+            base_dir = Path(self.config.vault_dir)
+            self._temp_root = None
+        self.vault_dir = (base_dir / "models" / self.namespace_id) if self.namespace_id else base_dir
+        self.vault_dir.mkdir(parents=True, exist_ok=True)
 
+        eff_max_async = self.config.max_async_bytes
+        if eff_max_async <= 0 and self.config.budget_manager is not None:
+            eff_max_async = self.config.budget_manager.max_async_bytes
         self.vault = LbaKvVault(
             self.vault_dir,
             l3_quota_bytes=self.config.l3_quota_bytes,
             checkpoint_interval=self.config.checkpoint_interval,
             sync_on_checkpoint=self.config.sync_on_checkpoint,
+            namespace_id=self.namespace_id,
+            dedup_scope=self.config.dedup_scope,
+            max_async_bytes=eff_max_async,
+            budget_manager=self.config.budget_manager,
         )
         self.radix: Optional[DiskPrefixRadixTree] = None
         if self.config.enable_radix:
@@ -2635,8 +3044,9 @@ class MultiLayerDiskContext:
                 self.radix.close()
             self.vault.close()
         finally:
-            if self._owns_temp_dir and self.vault_dir.exists():
-                shutil.rmtree(self.vault_dir, ignore_errors=True)
+            cleanup_dir = getattr(self, "_temp_root", None) or self.vault_dir
+            if self._owns_temp_dir and cleanup_dir.exists():
+                shutil.rmtree(cleanup_dir, ignore_errors=True)
 
     def __enter__(self) -> MultiLayerDiskContext:
         return self
@@ -2648,9 +3058,11 @@ class MultiLayerDiskContext:
 __all__ = [
     "DiskContextConfig",
     "DiskContextStore",
+    "GlobalBudgetManager",
     "MultiLayerDiskContext",
     "TIER_L1_RAM",
     "TIER_L2_COMPRESSED",
     "TIER_L3_DISK",
     "TIER_OPEN",
+    "namespace_id_for_model",
 ]

@@ -18,9 +18,20 @@ fi
 
 HOST_OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 case "${HOST_OS}" in
-    linux)  HOST_TAG="linux-x86_64" ;;
-    darwin) HOST_TAG="darwin-x86_64" ;;
-    *)      echo "[ERROR] Unsupported host OS: ${HOST_OS}" >&2; exit 1 ;;
+    linux)
+        HOST_TAG="linux-x86_64"
+        ;;
+    darwin)
+        if [[ -d "${NDK_PATH}/toolchains/llvm/prebuilt/darwin-arm64/bin" ]]; then
+            HOST_TAG="darwin-arm64"
+        else
+            HOST_TAG="darwin-x86_64"
+        fi
+        ;;
+    *)
+        echo "[ERROR] Unsupported host OS: ${HOST_OS}" >&2
+        exit 1
+        ;;
 esac
 
 CLANGXX="${NDK_PATH}/toolchains/llvm/prebuilt/${HOST_TAG}/bin/aarch64-linux-android${API_LEVEL}-clang++"
@@ -34,6 +45,8 @@ mkdir -p "${OUT_DIR}"
 COMMON_FLAGS=(
     -std=c++20
     -O3
+    -DNDEBUG
+    -D_FILE_OFFSET_BITS=64
     -march=armv8.2-a+dotprod+fp16
     -I"${NATIVE_DIR}"
 )

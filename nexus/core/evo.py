@@ -33,6 +33,9 @@ class HyperSamMemory:
         self.live_sam = SuffixAutomatonDrafter()
         self.ngram2: dict[tuple[int, int], dict[int, int]] = {}
         self.ngram3: dict[tuple[int, int, int], dict[int, int]] = {}
+        # O(1) cached (best_tok, best_cnt, total_cnt) summaries
+        self._ngram2_best: dict[tuple[int, int], tuple[int, int, int]] = {}
+        self._ngram3_best: dict[tuple[int, int, int], tuple[int, int, int]] = {}
         if persist_path and os.path.exists(persist_path):
             self.load(persist_path)
 
@@ -40,18 +43,63 @@ class HyperSamMemory:
         """Reset per-prompt live SAM while preserving cross-session persistent n-grams."""
         self.live_sam.reset()
 
+    def _bump_ngram(
+        self,
+        table: dict[Any, dict[int, int]],
+        best_cache: dict[Any, tuple[int, int, int]],
+        key: Any,
+        ti: int,
+    ) -> None:
+        d = table.get(key)
+        if d is None:
+            table[key] = {ti: 1}
+            best_cache[key] = (ti, 1, 1)
+            return
+        new_c = d.get(ti, 0) + 1
+        d[ti] = new_c
+        prev = best_cache.get(key)
+        if prev is None:
+            bt, bc = max(d.items(), key=lambda kv: kv[1])
+            best_cache[key] = (int(bt), int(bc), int(sum(d.values())))
+        else:
+            bt, bc, tot = prev
+            if new_c > bc or (new_c == bc and ti < bt):
+                best_cache[key] = (ti, new_c, tot + 1)
+            else:
+                best_cache[key] = (bt, bc, tot + 1)
+
+    def top_ngram3(self, key: tuple[int, int, int]) -> tuple[int, int, int] | None:
+        cached = self._ngram3_best.get(key)
+        if cached is not None:
+            return cached
+        d = self.ngram3.get(key)
+        if not d:
+            return None
+        bt, bc = max(d.items(), key=lambda kv: kv[1])
+        rec = (int(bt), int(bc), int(sum(d.values())))
+        self._ngram3_best[key] = rec
+        return rec
+
+    def top_ngram2(self, key: tuple[int, int]) -> tuple[int, int, int] | None:
+        cached = self._ngram2_best.get(key)
+        if cached is not None:
+            return cached
+        d = self.ngram2.get(key)
+        if not d:
+            return None
+        bt, bc = max(d.items(), key=lambda kv: kv[1])
+        rec = (int(bt), int(bc), int(sum(d.values())))
+        self._ngram2_best[key] = rec
+        return rec
+
     def observe_tokens(self, tokens: list[int], *, update_persistent: bool = True) -> None:
         for t in tokens:
             ti = int(t)
             prev = self.live_sam.tokens
             if update_persistent and len(prev) >= 2:
-                k2 = (prev[-2], prev[-1])
-                d2 = self.ngram2.setdefault(k2, {})
-                d2[ti] = d2.get(ti, 0) + 1
+                self._bump_ngram(self.ngram2, self._ngram2_best, (prev[-2], prev[-1]), ti)
                 if len(prev) >= 3:
-                    k3 = (prev[-3], prev[-2], prev[-1])
-                    d3 = self.ngram3.setdefault(k3, {})
-                    d3[ti] = d3.get(ti, 0) + 1
+                    self._bump_ngram(self.ngram3, self._ngram3_best, (prev[-3], prev[-2], prev[-1]), ti)
             self.live_sam.extend_token(ti)
 
     def propose_chain(
@@ -70,17 +118,15 @@ class HyperSamMemory:
         for _ in range(max_len):
             nxt = None
             if len(ctx) >= 3:
-                d3 = self.ngram3.get((ctx[-3], ctx[-2], ctx[-1]))
-                if d3:
-                    best_t, best_c = max(d3.items(), key=lambda kv: kv[1])
-                    tot = sum(d3.values())
+                top3 = self.top_ngram3((ctx[-3], ctx[-2], ctx[-1]))
+                if top3 is not None:
+                    best_t, best_c, tot = top3
                     if best_c >= 2 and (best_c / tot) >= 0.55:
                         nxt = best_t
             if nxt is None and len(ctx) >= 2:
-                d2 = self.ngram2.get((ctx[-2], ctx[-1]))
-                if d2:
-                    best_t, best_c = max(d2.items(), key=lambda kv: kv[1])
-                    tot = sum(d2.values())
+                top2 = self.top_ngram2((ctx[-2], ctx[-1]))
+                if top2 is not None:
+                    best_t, best_c, tot = top2
                     if best_c >= 3 and (best_c / tot) >= 0.65:
                         nxt = best_t
             if nxt is None:
@@ -110,10 +156,18 @@ class HyperSamMemory:
             data = json.load(fp)
         for ks, v in data.get("ngram2", {}).items():
             a, b = (int(x) for x in ks.split(","))
-            self.ngram2[(a, b)] = {int(tk): int(c) for tk, c in v.items()}
+            d2 = {int(tk): int(c) for tk, c in v.items()}
+            self.ngram2[(a, b)] = d2
+            if d2:
+                bt, bc = max(d2.items(), key=lambda kv: kv[1])
+                self._ngram2_best[(a, b)] = (int(bt), int(bc), int(sum(d2.values())))
         for ks, v in data.get("ngram3", {}).items():
             a, b, c = (int(x) for x in ks.split(","))
-            self.ngram3[(a, b, c)] = {int(tk): int(c) for tk, c in v.items()}
+            d3 = {int(tk): int(c) for tk, c in v.items()}
+            self.ngram3[(a, b, c)] = d3
+            if d3:
+                bt, bc = max(d3.items(), key=lambda kv: kv[1])
+                self._ngram3_best[(a, b, c)] = (int(bt), int(bc), int(sum(d3.values())))
 
 
 # ---------------------------------------------------------------------------
@@ -147,8 +201,11 @@ class OnlineEagleMicroDrafter:
         self.max_shortlist = 4096
         self.tok_to_slot: dict[int, int] = {}
         self.slot_to_tok: list[int] = []
-        self.W_cls = np.zeros((0, self.H), dtype=np.float32)
-        self.b_cls = np.zeros((0,), dtype=np.float32)
+        # Pre-allocate classifier shortlist buffers to eliminate O(V^2 H) vstack copies.
+        self._W_cls_buf = np.zeros((self.max_shortlist, self.H), dtype=np.float32)
+        self._b_cls_buf = np.zeros((self.max_shortlist,), dtype=np.float32)
+        self.W_cls = self._W_cls_buf[:0]
+        self.b_cls = self._b_cls_buf[:0]
 
         self.online_updates: int = 0
         self.loss_ema: float = 0.0
@@ -177,12 +234,11 @@ class OnlineEagleMicroDrafter:
         self.tok_to_slot[tok_id] = slot
         self.slot_to_tok.append(tok_id)
         row_init = self._norm(self.embed_lookup(tok_id)) * 1.5
-        if self.W_cls.shape[0] == 0:
-            self.W_cls = row_init[None, :].copy()
-            self.b_cls = np.zeros((1,), dtype=np.float32)
-        else:
-            self.W_cls = np.vstack([self.W_cls, row_init[None, :]])
-            self.b_cls = np.append(self.b_cls, np.float32(0.0))
+        self._W_cls_buf[slot] = row_init
+        self._b_cls_buf[slot] = np.float32(0.0)
+        n_slots = slot + 1
+        self.W_cls = self._W_cls_buf[:n_slots]
+        self.b_cls = self._b_cls_buf[:n_slots]
         return slot
 
     def predict_next(

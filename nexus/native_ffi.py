@@ -35,6 +35,7 @@ NEXUS_QTYPE_Q8_0 = 8
 NEXUS_QTYPE_Q4_K = 12
 NEXUS_QTYPE_IQ4_XS = 23
 NEXUS_QTYPE_Q2_0 = 42
+NEXUS_QTYPE_Q4_0_4X4 = 100
 
 # KV cache storage format IDs (exact locked ABI enum)
 NEXUS_KV_F32 = 0
@@ -50,6 +51,7 @@ _QUANT_GEOM: dict[int, tuple[int, int]] = {
     NEXUS_QTYPE_Q4_K: (256, 144),
     NEXUS_QTYPE_IQ4_XS: (256, 136),
     NEXUS_QTYPE_Q2_0: (64, 18),
+    NEXUS_QTYPE_Q4_0_4X4: (32, 18),
 }
 
 _IQ4_NL_LUT = np.array(
@@ -1259,6 +1261,88 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
         ],
         ctypes.c_int32,
     )
+    # v36.0 HYPERION C-ABI extensions (optional/lazy-bound for older DLL compatibility)
+    _bind_opt(
+        lib,
+        "nexus_quant_mat_bytes",
+        [ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_size_t,
+    )
+    _bind_opt(
+        lib,
+        "nexus_quant_repack_q4_0_to_4x4",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_quant_unpack_4x4_to_q4_0",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_kv_paged_attn_multihead_ex_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ggml_try_head_topk_bf16x",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusHeadStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(lib, "nexus_set_decode_max_m", [ctypes.c_uint32], ctypes.c_int32)
+    _bind_opt(lib, "nexus_get_decode_max_m", [], ctypes.c_uint32)
+    _bind_opt(
+        lib,
+        "nexus_bitmap_contains_and_rank_batch_u64",
+        [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
 
 
 def _env_pos_int(name: str) -> Optional[int]:
@@ -1545,6 +1629,49 @@ def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
     _bind_opt(lib, "nexus_cloud_stats_json", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32], ctypes.c_int32)
     _bind_opt(lib, "nexus_cloud_get_omni_stats", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32], ctypes.c_int32)
     _bind_opt(lib, "nexus_gpu_get_info", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32], ctypes.c_int32)
+    # v36.0 HYPERION Multi-GPU OpenCL & BF16-X12 FFN Chain extensions
+    _bind_opt(lib, "nexus_gpu_get_device_count", [ctypes.c_void_p], ctypes.c_int32)
+    _bind_opt(
+        lib,
+        "nexus_gpu_get_device_info",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_gpu_get_max_spill",
+        [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_gpu_ffn_chain_bf16_x12_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
 
 
 def load_core_lib(lib_path: Optional[str] = None, force: bool = False) -> Optional[ctypes.CDLL]:
@@ -4267,6 +4394,276 @@ def bitmap_contains_and_rank_batch(
     return out_hits, out_ranks
 
 
+# ---------------------------------------------------------------------------
+# v36.0 HYPERION Zero-Extra-RAM Q4_0_4X4, Decode Max-M, Causal KV & Head Bridge
+# ---------------------------------------------------------------------------
+
+
+def quant_mat_bytes(qtype: int, rows: int, cols: int) -> int:
+    """Exact serialized weight byte size (Q4_0_4X4 guarantees 0 extra bytes vs Q4_0)."""
+    lib = _get_core_lib()
+    if lib is not None and hasattr(lib, "nexus_quant_mat_bytes"):
+        return int(lib.nexus_quant_mat_bytes(int(qtype), int(rows), int(cols)))
+    qt = int(qtype)
+    if qt == NEXUS_QTYPE_Q4_0_4X4:
+        qt = NEXUS_QTYPE_Q4_0
+    return int(quant_row_bytes(qt, int(cols))) * int(rows)
+
+
+def quant_repack_q4_0_to_4x4(
+    src_q4_0: bytes | bytearray | memoryview | np.ndarray,
+    rows: int,
+    cols: int,
+) -> bytes:
+    """Lossless zero-extra-RAM repack from row-wise Q4_0 to 4-row SoA Q4_0_4X4."""
+    r_i, c_i = int(rows), int(cols)
+    need = quant_mat_bytes(NEXUS_QTYPE_Q4_0_4X4, r_i, c_i)
+    src = _as_readonly_u8(src_q4_0)
+    if src.size < need:
+        raise ValueError(f"Q4_0 buffer too small: {src.size} < {need}")
+    dst = np.empty(need, dtype=np.uint8)
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_quant_repack_q4_0_to_4x4"):
+        raise RuntimeError("nexus_quant_repack_q4_0_to_4x4 is unavailable")
+    rc = int(lib.nexus_quant_repack_q4_0_to_4x4(src.ctypes.data, r_i, c_i, dst.ctypes.data))
+    if rc != 0:
+        raise RuntimeError(f"nexus_quant_repack_q4_0_to_4x4 failed rc={rc}")
+    return dst.tobytes()
+
+
+def quant_unpack_4x4_to_q4_0(
+    src_4x4: bytes | bytearray | memoryview | np.ndarray,
+    rows: int,
+    cols: int,
+) -> bytes:
+    """Lossless inverse unpack from 4-row SoA Q4_0_4X4 back to row-wise Q4_0."""
+    r_i, c_i = int(rows), int(cols)
+    need = quant_mat_bytes(NEXUS_QTYPE_Q4_0, r_i, c_i)
+    src = _as_readonly_u8(src_4x4)
+    if src.size < need:
+        raise ValueError(f"Q4_0_4X4 buffer too small: {src.size} < {need}")
+    dst = np.empty(need, dtype=np.uint8)
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_quant_unpack_4x4_to_q4_0"):
+        raise RuntimeError("nexus_quant_unpack_4x4_to_q4_0 is unavailable")
+    rc = int(lib.nexus_quant_unpack_4x4_to_q4_0(src.ctypes.data, r_i, c_i, dst.ctypes.data))
+    if rc != 0:
+        raise RuntimeError(f"nexus_quant_unpack_4x4_to_q4_0 failed rc={rc}")
+    return dst.tobytes()
+
+
+def set_decode_max_m(max_m: int) -> int:
+    """Configure heterogeneous big-core decode threshold M (default 8, clamped [1, 64])."""
+    lib = load_core_lib()
+    if lib is None or not hasattr(lib, "nexus_set_decode_max_m"):
+        raise RuntimeError("nexus_set_decode_max_m is unavailable")
+    return int(lib.nexus_set_decode_max_m(int(max_m)))
+
+
+def get_decode_max_m() -> int:
+    """Query active heterogeneous big-core decode threshold M."""
+    lib = _get_core_lib()
+    if lib is not None and hasattr(lib, "nexus_get_decode_max_m"):
+        return int(lib.nexus_get_decode_max_m())
+    return 8
+
+
+def bitmap_contains_and_rank_batch_u64(
+    words: np.ndarray,
+    rank9_dir_or_none: Optional[np.ndarray],
+    queries: np.ndarray | Sequence[int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Server-scale 64-bit fused contains + inclusive rank returning `(hits_u8, inc_ranks_u64)`."""
+    w = np.ascontiguousarray(words, dtype=np.uint64).ravel()
+    q = np.ascontiguousarray(queries, dtype=np.uint64).ravel()
+    nq = int(q.size)
+    if nq == 0:
+        return np.empty(0, dtype=np.uint8), np.empty(0, dtype=np.uint64)
+    r9 = (
+        np.ascontiguousarray(rank9_dir_or_none, dtype=np.uint64).ravel()
+        if rank9_dir_or_none is not None
+        else None
+    )
+    out_hits = np.empty(nq, dtype=np.uint8)
+    out_ranks = np.empty(nq, dtype=np.uint64)
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_bitmap_contains_and_rank_batch_u64"):
+        rc = int(
+            lib.nexus_bitmap_contains_and_rank_batch_u64(
+                w.ctypes.data if w.size > 0 else 0,
+                int(w.size),
+                r9.ctypes.data if r9 is not None and r9.size > 0 else 0,
+                q.ctypes.data,
+                nq,
+                out_hits.ctypes.data,
+                out_ranks.ctypes.data,
+            )
+        )
+        if rc == -2:
+            raise ValueError("Query out of bitmap bounds")
+        if rc != 0:
+            raise RuntimeError(f"nexus_bitmap_contains_and_rank_batch_u64 failed rc={rc}")
+        return out_hits, out_ranks
+    h_u32, r_u32 = bitmap_contains_and_rank_batch(w, int(w.size) * 64, r9, q)
+    return h_u32, r_u32.astype(np.uint64)
+
+
+def kv_paged_attn_multihead_ex_f32(
+    q_f32: np.ndarray,
+    k_pool: np.ndarray,
+    v_pool: np.ndarray,
+    k_means_f32: Optional[np.ndarray] = None,
+    r_pages_f32: Optional[np.ndarray] = None,
+    k_mins_f32: Optional[np.ndarray] = None,
+    k_maxs_f32: Optional[np.ndarray] = None,
+    page_lens: Optional[np.ndarray] = None,
+    *,
+    k_scales: Optional[np.ndarray] = None,
+    v_scales: Optional[np.ndarray] = None,
+    page_table: Optional[np.ndarray] = None,
+    kv_format: Optional[int] = None,
+    mode: Optional[str] = None,
+    is_fwht: Optional[bool] = None,
+    eps_mass: float = 0.0,
+    inv_sqrt_d: Optional[float] = None,
+    q_positions: Optional[np.ndarray] = None,
+    causal: bool = False,
+    return_kept: Optional[bool] = None,
+) -> Any:
+    """Multi-head GQA paged attention with optional exact causal masking and `q_positions`."""
+    q_in = np.ascontiguousarray(q_f32, dtype=np.float32)
+    squeeze_t = False
+    if q_in.ndim == 2:
+        q = q_in[:, None, :]
+        squeeze_t = True
+    elif q_in.ndim == 3:
+        q = q_in
+    else:
+        raise ValueError(f"Expected 2D [Hq, D] or 3D [Hq, T, D] query, got {q_in.shape}")
+
+    kp = np.ascontiguousarray(k_pool)
+    vp = np.ascontiguousarray(v_pool)
+    num_q_heads, num_q_tokens, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    num_kv_heads, num_phys_pages, page_size = int(kp.shape[0]), int(kp.shape[1]), int(kp.shape[2])
+    pt = np.ascontiguousarray(page_table, dtype=np.uint32).ravel() if page_table is not None else None
+    num_pages = int(pt.size) if pt is not None else num_phys_pages
+    if kv_format is None:
+        if mode is not None:
+            kv_dtype = _KV_MODE_STR_TO_ID[str(mode).lower()]
+        else:
+            kv_dtype = NEXUS_KV_BF16 if kp.dtype == np.uint16 else NEXUS_KV_F32
+    else:
+        kv_dtype = int(kv_format)
+    fwht_flag = (mode == "fwht_q4") if is_fwht is None else bool(is_fwht)
+    want_kept = (return_kept is True) or (return_kept is None and squeeze_t)
+
+    if num_pages == 0 or num_phys_pages == 0:
+        z = np.zeros((num_q_heads, head_dim) if squeeze_t else (num_q_heads, num_q_tokens, head_dim), dtype=np.float32)
+        return (z, 0) if want_kept else z
+
+    scale = float(1.0 / np.sqrt(head_dim)) if inv_sqrt_d is None else float(inv_sqrt_d)
+    km = np.ascontiguousarray(k_means_f32, dtype=np.float32) if k_means_f32 is not None else None
+    rp = np.ascontiguousarray(r_pages_f32, dtype=np.float32) if r_pages_f32 is not None else None
+    kmin = np.ascontiguousarray(k_mins_f32, dtype=np.float32) if k_mins_f32 is not None else None
+    kmax = np.ascontiguousarray(k_maxs_f32, dtype=np.float32) if k_maxs_f32 is not None else None
+    ksc = np.ascontiguousarray(k_scales, dtype=np.float16).view(np.uint16) if k_scales is not None else None
+    vsc = np.ascontiguousarray(v_scales, dtype=np.float16).view(np.uint16) if v_scales is not None else None
+    pl = np.ascontiguousarray(page_lens, dtype=np.uint32).ravel() if page_lens is not None else None
+    if pl is not None and pl.size > num_pages and pt is not None:
+        pl_log = np.ascontiguousarray(pl[pt], dtype=np.uint32)
+    else:
+        pl_log = pl
+    qp = np.ascontiguousarray(q_positions, dtype=np.int64).ravel() if q_positions is not None else None
+
+    lib = load_core_lib()
+    if lib is not None and hasattr(lib, "nexus_kv_paged_attn_multihead_ex_f32"):
+        out = np.empty((num_q_heads, num_q_tokens, head_dim), dtype=np.float32)
+        kept_total = ctypes.c_uint64(0)
+        rc = int(
+            lib.nexus_kv_paged_attn_multihead_ex_f32(
+                q.ctypes.data,
+                kp.ctypes.data,
+                ksc.ctypes.data if ksc is not None else 0,
+                vp.ctypes.data,
+                vsc.ctypes.data if vsc is not None else 0,
+                kv_dtype,
+                1 if fwht_flag else 0,
+                pt.ctypes.data if pt is not None else 0,
+                km.ctypes.data if km is not None else 0,
+                rp.ctypes.data if rp is not None else 0,
+                kmin.ctypes.data if kmin is not None else 0,
+                kmax.ctypes.data if kmax is not None else 0,
+                pl_log.ctypes.data if pl_log is not None else 0,
+                num_q_heads,
+                num_kv_heads,
+                num_q_tokens,
+                num_pages,
+                num_phys_pages,
+                page_size,
+                head_dim,
+                ctypes.c_float(scale),
+                ctypes.c_float(eps_mass),
+                qp.ctypes.data if qp is not None else 0,
+                1 if causal else 0,
+                out.ctypes.data,
+                ctypes.byref(kept_total),
+            )
+        )
+        if rc == 0:
+            res = out[:, 0, :] if squeeze_t else out
+            return (res, int(kept_total.value)) if want_kept else res
+        raise RuntimeError(f"nexus_kv_paged_attn_multihead_ex_f32 failed rc={rc}")
+    if causal or qp is not None:
+        raise RuntimeError("nexus_kv_paged_attn_multihead_ex_f32 is required for causal masking")
+    return kv_paged_attn_multihead_f32(
+        q_f32, k_pool, v_pool, k_means_f32, r_pages_f32, k_mins_f32, k_maxs_f32, page_lens,
+        k_scales=k_scales, v_scales=v_scales, page_table=page_table, kv_format=kv_format,
+        mode=mode, is_fwht=is_fwht, eps_mass=eps_mass, inv_sqrt_d=inv_sqrt_d, return_kept=return_kept,
+    )
+
+
+def ggml_try_head_topk_bf16x(
+    lm_head: "NexusMatrix",
+    x_f32: np.ndarray,
+    topk: int,
+) -> tuple[int, np.ndarray, np.ndarray, Optional[dict[str, float]]]:
+    """Certified exact LM-head Top-K bridge (`rc=1` ok, `0` fallback, `<0` err)."""
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    x2 = x.reshape(1, -1) if x.ndim == 1 else x
+    m_i = int(x2.shape[0])
+    k_i = int(topk)
+    out_ids = np.empty((m_i, k_i), dtype=np.int32)
+    out_scores = np.empty((m_i, k_i), dtype=np.float32)
+    lib = _get_core_lib()
+    if lib is None or not hasattr(lib, "nexus_ggml_try_head_topk_bf16x") or getattr(lm_head, "_handle", None) is None:
+        return 0, out_ids, out_scores, None
+    st = NexusHeadStatsC()
+    rc = int(
+        lib.nexus_ggml_try_head_topk_bf16x(
+            lm_head._handle,
+            x2.ctypes.data,
+            m_i,
+            k_i,
+            out_ids.ctypes.data,
+            out_scores.ctypes.data,
+            ctypes.byref(st),
+        )
+    )
+    stats = (
+        {
+            "vocab_size": int(st.vocab_size),
+            "survivors": int(st.survivors),
+            "topk": int(st.topk),
+            "pruned_pct": float(st.pruned_pct),
+            "stage1_ms": float(st.stage1_ms),
+            "stage2_ms": float(st.stage2_ms),
+        }
+        if rc == 1
+        else None
+    )
+    return rc, out_ids, out_scores, stats
+
+
 def guard_create(
     max_rep_single: int = 16,
     max_rep_short: int = 8,
@@ -5915,6 +6312,122 @@ class NexusCloudHandle:
         )
         if rc < 0:
             raise RuntimeError(f"nexus_gpu_ffn_block_bf16_x12_dev_bf16 failed rc={rc}")
+
+    def get_device_count(self) -> int:
+        fn = getattr(self._lib, "nexus_gpu_get_device_count", None)
+        if fn is None:
+            return 0
+        return int(fn(self._handle))
+
+    def get_device_info(self, gpu_idx: int = 0) -> dict:
+        fn = getattr(self._lib, "nexus_gpu_get_device_info", None)
+        if fn is None:
+            return {}
+        name_buf = ctypes.create_string_buffer(256)
+        cus = ctypes.c_uint32(0)
+        clk = ctypes.c_uint32(0)
+        vram = ctypes.c_uint64(0)
+        max_alloc = ctypes.c_uint64(0)
+        rc = int(
+            fn(
+                self._handle,
+                int(gpu_idx),
+                name_buf,
+                256,
+                ctypes.byref(cus),
+                ctypes.byref(clk),
+                ctypes.byref(vram),
+                ctypes.byref(max_alloc),
+            )
+        )
+        if rc != 1:
+            raise RuntimeError(f"nexus_gpu_get_device_info({gpu_idx}) failed rc={rc}")
+        return {
+            "index": int(gpu_idx),
+            "name": name_buf.value.decode("utf-8", errors="replace"),
+            "cus": int(cus.value),
+            "clock_mhz": int(clk.value),
+            "vram_bytes": int(vram.value),
+            "max_alloc_bytes": int(max_alloc.value),
+        }
+
+    def get_max_spill(self) -> int:
+        fn = getattr(self._lib, "nexus_gpu_get_max_spill", None)
+        if fn is None or not self._handle:
+            return 0
+        spill = ctypes.c_uint64(0)
+        rc = int(fn(self._handle, ctypes.byref(spill)))
+        if rc != 1:
+            raise RuntimeError(f"nexus_gpu_get_max_spill failed rc={rc}")
+        return int(spill.value)
+
+    def ffn_chain_bf16_x12_f32(
+        self,
+        gate_tids: Sequence[int],
+        up_tids: Sequence[int],
+        down_tids: Sequence[int],
+        rms_weights: Sequence[Optional[np.ndarray]],
+        x_f32: np.ndarray,
+        hidden_dim: int,
+        inter_dim: int,
+        *,
+        d_norm_w_bufs: Optional[Sequence[int]] = None,
+        eps: float = 1e-6,
+    ) -> np.ndarray:
+        """Execute N chained BF16-X12 FFN layers under one lock with persistent staging."""
+        n_layers = len(gate_tids)
+        if n_layers == 0 or len(up_tids) != n_layers or len(down_tids) != n_layers or len(rms_weights) != n_layers:
+            raise ValueError("gate_tids, up_tids, down_tids, and rms_weights must be non-empty and equal length")
+        if d_norm_w_bufs is not None and len(d_norm_w_bufs) != n_layers:
+            raise ValueError("d_norm_w_bufs length must match gate_tids")
+        x = np.ascontiguousarray(x_f32, dtype=np.float32)
+        orig_shape = x.shape
+        x2 = x.reshape(-1, int(hidden_dim))
+        M = int(x2.shape[0])
+        if hasattr(self._lib, "nexus_gpu_ffn_chain_bf16_x12_f32"):
+            gate_arr = np.ascontiguousarray(gate_tids, dtype=np.uint32)
+            up_arr = np.ascontiguousarray(up_tids, dtype=np.uint32)
+            down_arr = np.ascontiguousarray(down_tids, dtype=np.uint32)
+            d_nw_arr = np.ascontiguousarray(d_norm_w_bufs, dtype=np.uint64) if d_norm_w_bufs is not None else None
+            keep_nw: list[np.ndarray] = []
+            host_ptrs_c = None
+            if d_nw_arr is None:
+                ptr_arr = (ctypes.c_void_p * n_layers)()
+                for i, rw in enumerate(rms_weights):
+                    if rw is not None:
+                        a = np.ascontiguousarray(rw, dtype=np.float32).ravel()
+                        keep_nw.append(a)
+                        ptr_arr[i] = ctypes.c_void_p(a.ctypes.data)
+                    else:
+                        ptr_arr[i] = ctypes.c_void_p(0)
+                host_ptrs_c = ctypes.byref(ptr_arr)
+            y = np.empty((M, int(hidden_dim)), dtype=np.float32)
+            rc = int(
+                self._lib.nexus_gpu_ffn_chain_bf16_x12_f32(
+                    self._handle,
+                    gate_arr.ctypes.data,
+                    up_arr.ctypes.data,
+                    down_arr.ctypes.data,
+                    d_nw_arr.ctypes.data if d_nw_arr is not None else 0,
+                    host_ptrs_c if host_ptrs_c is not None else 0,
+                    n_layers,
+                    M,
+                    int(hidden_dim),
+                    int(inter_dim),
+                    ctypes.c_float(eps),
+                    x2.ctypes.data,
+                    y.ctypes.data,
+                )
+            )
+            if rc < 0:
+                raise RuntimeError(f"nexus_gpu_ffn_chain_bf16_x12_f32 failed rc={rc}")
+            return y.reshape(*orig_shape[:-1], int(hidden_dim))
+        cur = x2
+        for i in range(n_layers):
+            cur = self.ffn_block_bf16_x12_f32(
+                gate_tids[i], up_tids[i], down_tids[i], rms_weights[i], cur, hidden_dim, inter_dim, eps=eps
+            )
+        return cur.reshape(*orig_shape[:-1], int(hidden_dim))
 
     def stats_json(self) -> dict:
         fn = getattr(self._lib, "nexus_cloud_stats_json", None) or getattr(

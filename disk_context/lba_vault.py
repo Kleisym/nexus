@@ -19,7 +19,9 @@ import contextlib
 import ctypes
 import hashlib
 import os
+import shutil
 import struct
+import sys
 import threading
 import time
 import zlib
@@ -76,6 +78,8 @@ _ENV_FLAG_UNPIN = 1 << 26
 
 _MAX_COALESCE_BYTES = 16 * 1024 * 1024  # 16 MiB cap per coalesced read run
 _COMPACT_WRITE_BUF_BYTES = 4 * 1024 * 1024  # 4 MiB coalesced compaction write buffer
+_WAL_STREAM_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB streaming WAL read/write chunk
+_MAX_READER_HANDLES = 8  # Bounded Windows reader handle pool
 _REPLAY_DEDUP_INDEX_LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB eager hash-index threshold on open
 
 
@@ -107,9 +111,13 @@ def _content_hash(
     num_tokens: int,
     head_dim: int,
     payload: bytes | bytearray | memoryview,
+    person: bytes = b"",
 ) -> bytes:
-    """BLAKE2b-128 content hash for lossless block deduplication."""
-    h = hashlib.blake2b(digest_size=16)
+    """BLAKE2b-128 content hash (optionally namespace-salted) for lossless block deduplication."""
+    if person:
+        h = hashlib.blake2b(digest_size=16, person=person[:16])
+    else:
+        h = hashlib.blake2b(digest_size=16)
     h.update(
         struct.pack(
             "<BBIII",
@@ -124,6 +132,23 @@ def _content_hash(
     return h.digest()
 
 
+def _fsync_fd(fd: int) -> None:
+    """Power-loss durable fsync (uses F_FULLFSYNC on macOS when available)."""
+    if os.name == "nt":
+        return
+    if sys.platform == "darwin":
+        try:
+            import fcntl
+
+            fullfsync = getattr(fcntl, "F_FULLFSYNC", 51)
+            fcntl.fcntl(fd, fullfsync)
+            return
+        except OSError:
+            pass
+    if hasattr(os, "fsync"):
+        os.fsync(fd)
+
+
 def _fsync_dir(dir_path: Path) -> None:
     """Best-effort POSIX directory fsync (no-op on Windows where dir O_RDONLY fails)."""
     if os.name == "nt" or not hasattr(os, "fsync"):
@@ -131,7 +156,7 @@ def _fsync_dir(dir_path: Path) -> None:
     try:
         fd = os.open(str(dir_path), os.O_RDONLY)
         try:
-            os.fsync(fd)
+            _fsync_fd(fd)
         finally:
             os.close(fd)
     except OSError:
@@ -241,6 +266,10 @@ class LbaKvVault:
         sync_on_checkpoint: bool = False,
         read_only: bool = False,
         on_evict: Optional[Callable[[int], None]] = None,
+        namespace_id: Optional[str] = None,
+        dedup_scope: str = "namespace",
+        max_async_bytes: int = 0,
+        budget_manager: Any = None,
     ) -> None:
         self.vault_dir = Path(vault_dir)
         self.slab_path = self.vault_dir / SLAB_FILENAME
@@ -250,6 +279,18 @@ class LbaKvVault:
         self.checkpoint_interval = max(1, int(checkpoint_interval))
         self.sync_on_checkpoint = bool(sync_on_checkpoint)
         self.read_only = bool(read_only)
+        self.namespace_id = str(namespace_id) if namespace_id else None
+        if dedup_scope not in ("namespace", "global"):
+            raise ValueError(f"Invalid dedup_scope {dedup_scope!r}; expected 'namespace' or 'global'")
+        self.dedup_scope = str(dedup_scope)
+        self._dedup_person: bytes = (
+            self.namespace_id.encode("utf-8")[:16]
+            if (self.namespace_id and self.dedup_scope == "namespace")
+            else b""
+        )
+        self.max_async_bytes = max(0, int(max_async_bytes))
+        self._budget_manager = budget_manager
+        self._faulted = False
 
         # C7: multi-listener eviction callbacks
         self._evict_listeners: list[Callable[[int], None]] = []
@@ -273,7 +314,7 @@ class LbaKvVault:
         self._slab_epoch: int = 0
 
         self._tls = threading.local()
-        self._reader_handles: list[Any] = []
+        self._reader_pool: OrderedDict[int, Any] = OrderedDict()
         self._read_fd: Optional[int] = None
         self._write_fp: Optional[Any] = None
         self._wal_fp: Optional[Any] = None
@@ -281,6 +322,7 @@ class LbaKvVault:
         self._native_slab_epoch: int = -1
         self._native_slab_via_ffi: bool = False
         self._closed = False
+        self._async_queued_bytes: int = 0
 
         # Async write-behind daemon queue state (zero fsync on inference path)
         self._async_lock = threading.Lock()
@@ -504,13 +546,13 @@ class LbaKvVault:
                 pass
             self._write_fp = None
         with self._handle_lock:
-            for fp in self._reader_handles:
+            for fp in self._reader_pool.values():
                 try:
                     if not fp.closed:
                         fp.close()
                 except Exception:
                     pass
-            self._reader_handles.clear()
+            self._reader_pool.clear()
         if self._read_fd is not None:
             try:
                 os.close(self._read_fd)
@@ -588,10 +630,18 @@ class LbaKvVault:
                     raise ValueError("missing compact target files")
                 if int(slab_src.stat().st_size) != int(new_slab_sz):
                     raise ValueError("compact slab size mismatch")
-                wal_bytes = wal_src.read_bytes()
-                if len(wal_bytes) != int(new_wal_sz):
+                actual_wal_sz = 0
+                actual_wal_crc = 0
+                with open(wal_src, "rb") as wchk:
+                    while True:
+                        chunk = wchk.read(_WAL_STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        actual_wal_sz += len(chunk)
+                        actual_wal_crc = zlib.crc32(chunk, actual_wal_crc)
+                if actual_wal_sz != int(new_wal_sz):
                     raise ValueError("compact wal size mismatch")
-                if (zlib.crc32(wal_bytes) & 0xFFFFFFFF) != (int(exp_wal_crc) & 0xFFFFFFFF):
+                if (actual_wal_crc & 0xFFFFFFFF) != (int(exp_wal_crc) & 0xFFFFFFFF):
                     raise ValueError("compact wal crc32 mismatch")
 
                 # Roll forward atomically
@@ -749,6 +799,7 @@ class LbaKvVault:
                         rep.num_tokens,
                         rep.head_dim,
                         payload,
+                        person=self._dedup_person,
                     )
                     self._hash_to_phys[ch] = (off, rep.physical_bytes)
                     self._off_to_hash[off] = ch
@@ -785,6 +836,7 @@ class LbaKvVault:
                     parsed.num_tokens,
                     parsed.head_dim,
                     payload,
+                    person=self._dedup_person,
                 )
                 old = self._records.pop(parsed.page_id, None)
                 if old is not None:
@@ -805,19 +857,41 @@ class LbaKvVault:
 
         if not self.read_only:
             tmp_path = self.wal_path.with_suffix(".nxki.tmp")
-            chunks = [WAL_HDR.pack(WAL_MAGIC, 1, 0)]
-            for rec in self._records.values():
-                chunks.append(rec.pack_wal_record())
-            with open(tmp_path, "wb") as tfp:
-                tfp.write(b"".join(chunks))
-                tfp.flush()
-                if self.sync_on_checkpoint:
-                    os.fsync(tfp.fileno())
+            self._write_wal_records_streaming(tmp_path, self._records.values(), do_fsync=self.sync_on_checkpoint)
             os.replace(tmp_path, self.wal_path)
             _fsync_dir(self.vault_dir)
             self._uncheckpointed = 0
             self.checkpoints += 1
         return recovered
+
+    def _write_wal_records_streaming(
+        self,
+        dst_path: Path,
+        records: Any,
+        *,
+        do_fsync: bool,
+    ) -> tuple[int, int]:
+        """Stream WAL header + 64B records in 4 MiB chunks; return ``(bytes_written, crc32)``."""
+        buf = bytearray(WAL_HDR.pack(WAL_MAGIC, 1, 0))
+        total_bytes = 0
+        crc = 0
+        with open(dst_path, "wb") as tfp:
+            for rec in records:
+                buf.extend(rec.pack_wal_record())
+                if len(buf) >= _WAL_STREAM_CHUNK_BYTES:
+                    crc = zlib.crc32(buf, crc)
+                    total_bytes += len(buf)
+                    tfp.write(buf)
+                    buf.clear()
+            if buf:
+                crc = zlib.crc32(buf, crc)
+                total_bytes += len(buf)
+                tfp.write(buf)
+                buf.clear()
+            tfp.flush()
+            if do_fsync:
+                _fsync_fd(tfp.fileno())
+        return total_bytes, (crc & 0xFFFFFFFF)
 
     def _replay_wal(self, slab_size: int) -> bool:
         self._wal_corrupt = False
@@ -830,6 +904,7 @@ class LbaKvVault:
                 self._torn_tail_truncated_bytes = raw_size
             return False
 
+        wal_row_struct = struct.Struct("<QIIHBBBBHIQQIQII")
         with open(self.wal_path, "rb") as fp:
             hdr = fp.read(WAL_HDR.size)
             magic, ver, _ = WAL_HDR.unpack(hdr)
@@ -840,81 +915,92 @@ class LbaKvVault:
                 return False
 
             valid_end = WAL_HDR.size
-            while True:
-                rec_bytes = fp.read(WAL_RECORD_SIZE)
-                if not rec_bytes:
+            carry = b""
+            stop_replay = False
+            while not stop_replay:
+                chunk = fp.read(_WAL_STREAM_CHUNK_BYTES)
+                if not chunk:
                     break
-                if len(rec_bytes) < WAL_RECORD_SIZE:
-                    break
-                body = rec_bytes[:-4]
-                (stored_crc,) = struct.unpack_from("<I", rec_bytes, WAL_RECORD_SIZE - 4)
-                if (zlib.crc32(body) & 0xFFFFFFFF) != (stored_crc & 0xFFFFFFFF):
-                    break
+                data = (carry + chunk) if carry else chunk
+                full_len = (len(data) // WAL_RECORD_SIZE) * WAL_RECORD_SIZE
+                carry = data[full_len:]
+                if full_len == 0:
+                    continue
+                mv = memoryview(data)[:full_len]
+                for idx, row in enumerate(wal_row_struct.iter_unpack(mv)):
+                    rec_off = idx * WAL_RECORD_SIZE
+                    if (zlib.crc32(mv[rec_off : rec_off + WAL_RECORD_SIZE - 4]) & 0xFFFFFFFF) != (
+                        row[15] & 0xFFFFFFFF
+                    ):
+                        stop_replay = True
+                        break
+                    (
+                        _nexter_id,
+                        logical_b,
+                        physical_b,
+                        _flags,
+                        codec_id,
+                        _entropy_q8,
+                        _res_mask,
+                        _pin_epoch,
+                        refcount,
+                        owner_layer,
+                        phys_off,
+                        version_epoch,
+                        payload_crc,
+                        env_page_id,
+                        laf,
+                        _stored_crc,
+                    ) = row
+                    valid_end += WAL_RECORD_SIZE
 
-                (
-                    _nexter_id,
-                    logical_b,
-                    physical_b,
-                    _flags,
-                    codec_id,
-                    _entropy_q8,
-                    _res_mask,
-                    _pin_epoch,
-                    refcount,
-                    owner_layer,
-                    phys_off,
-                    version_epoch,
-                    payload_crc,
-                ) = BLOCK_DESC_STRUCT.unpack_from(rec_bytes, 0)
-                env_page_id, laf, _ = WAL_ENV_STRUCT.unpack_from(rec_bytes, BLOCK_DESC_STRUCT.size)
-                valid_end += WAL_RECORD_SIZE
+                    op_flags = laf & ~_ENV_LAYER_MASK
+                    layer_idx = int(laf & _ENV_LAYER_MASK)
+                    page_id = int(env_page_id)
+                    self._next_page_id = max(self._next_page_id, page_id + 1)
 
-                op_flags = laf & ~_ENV_LAYER_MASK
-                layer_idx = int(laf & _ENV_LAYER_MASK)
-                page_id = int(env_page_id)
-                self._next_page_id = max(self._next_page_id, page_id + 1)
+                    if op_flags & _ENV_FLAG_TOMBSTONE:
+                        old = self._records.pop(page_id, None)
+                        if old is not None:
+                            self._dec_phys_ref_locked(old)
+                        continue
+                    if op_flags & _ENV_FLAG_PIN:
+                        rec = self._records.get(page_id)
+                        if rec is not None:
+                            rec.pin_count = int(refcount)
+                        continue
+                    if op_flags & _ENV_FLAG_UNPIN:
+                        rec = self._records.get(page_id)
+                        if rec is not None:
+                            rec.pin_count = int(refcount)
+                        continue
 
-                if op_flags & _ENV_FLAG_TOMBSTONE:
+                    if int(phys_off) + FRAME_HDR.size + int(physical_b) > slab_size:
+                        valid_end -= WAL_RECORD_SIZE
+                        stop_replay = True
+                        break
+
+                    mode_id, n_tok, n_kv_h, head_dim = _unpack_version_epoch(version_epoch)
                     old = self._records.pop(page_id, None)
                     if old is not None:
                         self._dec_phys_ref_locked(old)
-                    continue
-                if op_flags & _ENV_FLAG_PIN:
-                    rec = self._records.get(page_id)
-                    if rec is not None:
-                        rec.pin_count = int(refcount)
-                    continue
-                if op_flags & _ENV_FLAG_UNPIN:
-                    rec = self._records.get(page_id)
-                    if rec is not None:
-                        rec.pin_count = int(refcount)
-                    continue
-
-                if int(phys_off) + FRAME_HDR.size + int(physical_b) > slab_size:
-                    valid_end -= WAL_RECORD_SIZE
-                    break
-
-                mode_id, n_tok, n_kv_h, head_dim = _unpack_version_epoch(version_epoch)
-                old = self._records.pop(page_id, None)
-                if old is not None:
-                    self._dec_phys_ref_locked(old)
-                rec = PageRecord(
-                    page_id=page_id,
-                    offset=int(phys_off),
-                    layer_idx=layer_idx if layer_idx >= 0 else int(owner_layer),
-                    mode_id=mode_id,
-                    codec_id=int(codec_id),
-                    num_tokens=n_tok,
-                    num_kv_heads=n_kv_h,
-                    head_dim=head_dim,
-                    logical_bytes=int(logical_b),
-                    physical_bytes=int(physical_b),
-                    payload_crc32=int(payload_crc),
-                    pin_count=int(refcount),
-                    last_access_ns=time.monotonic_ns(),
-                )
-                self._records[page_id] = rec
-                self._inc_phys_ref_locked(rec)
+                    rec = PageRecord(
+                        page_id=page_id,
+                        offset=int(phys_off),
+                        layer_idx=layer_idx if layer_idx >= 0 else int(owner_layer),
+                        mode_id=mode_id,
+                        codec_id=int(codec_id),
+                        num_tokens=n_tok,
+                        num_kv_heads=n_kv_h,
+                        head_dim=head_dim,
+                        logical_bytes=int(logical_b),
+                        physical_bytes=int(physical_b),
+                        payload_crc32=int(payload_crc),
+                        pin_count=int(refcount),
+                        last_access_ns=time.monotonic_ns(),
+                    )
+                    self._records[page_id] = rec
+                    self._inc_phys_ref_locked(rec)
 
         if valid_end < raw_size and not self.read_only:
             self._torn_tail_truncated_bytes = raw_size - valid_end
@@ -924,11 +1010,23 @@ class LbaKvVault:
         return True
 
     # ------------------------------------------------------------------
-    # Positional read handles (POSIX pread; Windows thread-local striped)
+    # Positional read handles (POSIX preadv/pread; bounded Windows pool)
     # ------------------------------------------------------------------
     def _pread_exact(self, offset: int, size: int) -> bytes:
-        if self._closed:
-            raise RuntimeError("LbaKvVault is closed")
+        if self._closed or self._faulted:
+            raise RuntimeError("LbaKvVault is closed or faulted")
+        if self._read_fd is not None and hasattr(os, "preadv"):
+            want = int(size)
+            buf = bytearray(want)
+            mv = memoryview(buf)
+            done = 0
+            pos = int(offset)
+            while done < want:
+                got = os.preadv(self._read_fd, [mv[done:]], pos + done)
+                if got <= 0:
+                    break
+                done += got
+            return bytes(mv[:done]) if done < want else bytes(buf)
         if self._read_fd is not None and hasattr(os, "pread"):
             buf = bytearray()
             pos = int(offset)
@@ -942,16 +1040,26 @@ class LbaKvVault:
                 rem -= len(chunk)
             return bytes(buf)
 
-        fp = getattr(self._tls, "read_fp", None)
+        tid = threading.get_ident()
         epoch = self._slab_epoch
-        if fp is None or fp.closed or getattr(self._tls, "read_epoch", -1) != epoch:
-            fp = open(self.slab_path, "rb")
-            self._tls.read_fp = fp
-            self._tls.read_epoch = epoch
-            with self._handle_lock:
-                self._reader_handles.append(fp)
-        fp.seek(int(offset))
-        return fp.read(int(size))
+        with self._handle_lock:
+            entry = self._reader_pool.get(tid)
+            fp = entry if (entry is not None and not entry.closed and getattr(self._tls, "read_epoch", -1) == epoch) else None
+            if fp is None:
+                fp = open(self.slab_path, "rb")
+                self._reader_pool[tid] = fp
+                self._tls.read_epoch = epoch
+                while len(self._reader_pool) > _MAX_READER_HANDLES:
+                    _, old_fp = self._reader_pool.popitem(last=False)
+                    try:
+                        if not old_fp.closed:
+                            old_fp.close()
+                    except Exception:
+                        pass
+            else:
+                self._reader_pool.move_to_end(tid)
+            fp.seek(int(offset))
+            return fp.read(int(size))
 
     # ------------------------------------------------------------------
     # Write (with BLAKE2b-128 dedup), Pin, Unpin, Delete, Quota Evict
@@ -984,7 +1092,9 @@ class LbaKvVault:
             if payload_crc32 is None
             else (int(payload_crc32) & 0xFFFFFFFF)
         )
-        c_hash = _content_hash(mode_id, codec_id, num_kv_heads, num_tokens, head_dim, raw)
+        c_hash = _content_hash(
+            mode_id, codec_id, num_kv_heads, num_tokens, head_dim, raw, person=self._dedup_person
+        )
 
         evicted_ids: list[int] = []
         with self._write_lock:
@@ -1094,7 +1204,9 @@ class LbaKvVault:
             explicit_pid = item.get("page_id", None)
             p_crc_in = item.get("payload_crc32", None)
             p_crc = crc32_ieee_fast(raw) if p_crc_in is None else (int(p_crc_in) & 0xFFFFFFFF)
-            c_hash = _content_hash(mode_id, codec_id, num_kv_heads, num_tokens, head_dim, raw)
+            c_hash = _content_hash(
+                mode_id, codec_id, num_kv_heads, num_tokens, head_dim, raw, person=self._dedup_person
+            )
             prepared.append(
                 (
                     mode_id,
@@ -1288,6 +1400,29 @@ class LbaKvVault:
         with self._async_lock:
             return len(self._async_pending) + len(self._async_deferred)
 
+    @property
+    def pending_async_bytes(self) -> int:
+        with self._async_lock:
+            return self._async_queued_bytes
+
+    def _async_delta_bytes_locked(self, delta: int) -> None:
+        self._async_queued_bytes = max(0, self._async_queued_bytes + int(delta))
+        if self._budget_manager is not None:
+            self._budget_manager.notify_async_delta(delta)
+
+    def _wait_async_backpressure_locked(self, incoming_bytes: int) -> None:
+        cap = self.max_async_bytes
+        if cap <= 0 and self._budget_manager is not None:
+            cap = int(getattr(self._budget_manager, "max_async_bytes", 0) or 0)
+        if cap <= 0:
+            return
+        deadline = time.monotonic() + 2.0
+        while self._async_queued_bytes + incoming_bytes > cap and self._async_queue:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            self._async_cond.wait(timeout=min(rem, 0.05))
+
     def _wait_if_deferred(self, page_ids: Sequence[int]) -> None:
         if not self._async_deferred:
             return
@@ -1349,6 +1484,7 @@ class LbaKvVault:
                         rec.num_tokens,
                         rec.head_dim,
                         raw_enc,
+                        person=self._dedup_person,
                     )
                 except BaseException as exc:
                     with self._async_cond:
@@ -1356,6 +1492,7 @@ class LbaKvVault:
                             self._async_error = exc
                         self._async_deferred.pop(pid, None)
                         self._async_pending.pop(pid, None)
+                        self._async_delta_bytes_locked(-int(rec.logical_bytes))
                         self._async_cond.notify_all()
                     continue
 
@@ -1366,8 +1503,10 @@ class LbaKvVault:
                 rec_enc.offset = -1
                 with self._async_cond:
                     if pid not in self._async_deferred:
+                        self._async_delta_bytes_locked(-int(rec.logical_bytes))
                         continue
                     self._async_pending[pid] = (rec_enc.copy(), raw_enc)
+                    self._async_delta_bytes_locked(len(raw_enc) - int(rec.logical_bytes))
                     if on_encoded is not None:
                         try:
                             on_encoded(pid, int(codec_id), stats)
@@ -1386,14 +1525,22 @@ class LbaKvVault:
                 with self._async_cond:
                     if self._async_error is None:
                         self._async_error = exc
-                    for pid, _rec, _raw, _ch in commit_batch:
-                        self._async_pending.pop(pid, None)
+                    freed = 0
+                    for pid, _rec, raw_c, _ch in commit_batch:
+                        if self._async_pending.pop(pid, None) is not None:
+                            freed += len(raw_c)
+                    if freed:
+                        self._async_delta_bytes_locked(-freed)
                     self._async_cond.notify_all()
                 continue
             with self._async_cond:
                 self._async_flushed += len(commit_batch)
-                for pid, _rec, _raw, _ch in commit_batch:
-                    self._async_pending.pop(pid, None)
+                freed = 0
+                for pid, _rec, raw_c, _ch in commit_batch:
+                    if self._async_pending.pop(pid, None) is not None:
+                        freed += len(raw_c)
+                if freed:
+                    self._async_delta_bytes_locked(-freed)
                 self._async_cond.notify_all()
 
     def _commit_async_batch(self, batch: list[tuple[int, PageRecord, bytes, bytes]]) -> None:
@@ -1538,7 +1685,9 @@ class LbaKvVault:
             if payload_crc32 is None
             else (int(payload_crc32) & 0xFFFFFFFF)
         )
-        c_hash = _content_hash(mode_id, codec_id, num_kv_heads, num_tokens, head_dim, raw)
+        c_hash = _content_hash(
+            mode_id, codec_id, num_kv_heads, num_tokens, head_dim, raw, person=self._dedup_person
+        )
 
         with self._meta_lock:
             if page_id is None:
@@ -1569,8 +1718,10 @@ class LbaKvVault:
             self._records[pid] = rec
 
         with self._async_cond:
+            self._wait_async_backpressure_locked(phys_len)
             self._async_pending[pid] = (rec.copy(), raw)
             self._async_queue[pid] = (rec.copy(), raw, c_hash, None)
+            self._async_delta_bytes_locked(phys_len)
             self._async_enqueued += 1
             self._ensure_async_worker_locked()
             self._async_cond.notify()
@@ -1625,8 +1776,10 @@ class LbaKvVault:
             self._records[pid] = rec
 
         with self._async_cond:
+            self._wait_async_backpressure_locked(int(logical_bytes))
             self._async_deferred[pid] = (rec.copy(), encode_fn, on_encoded)
             self._async_queue[pid] = (rec.copy(), None, b"", (encode_fn, on_encoded))
+            self._async_delta_bytes_locked(int(logical_bytes))
             self._async_enqueued += 1
             self._ensure_async_worker_locked()
             self._async_cond.notify()
@@ -1680,11 +1833,14 @@ class LbaKvVault:
                 assigned_ids.append(pid)
                 prepared.append((pid, rec, item["encode_fn"], item.get("on_encoded", None)))
 
+        batch_bytes = sum(int(rec.logical_bytes) for _pid, rec, _es, _oe in prepared)
         with self._async_cond:
+            self._wait_async_backpressure_locked(batch_bytes)
             for pid, rec, encode_spec, on_encoded in prepared:
                 rec_copy = rec.copy()
                 self._async_deferred[pid] = (rec_copy, encode_spec, on_encoded)
                 self._async_queue[pid] = (rec_copy, None, b"", (encode_spec, on_encoded))
+            self._async_delta_bytes_locked(batch_bytes)
             self._async_enqueued += len(prepared)
             self._ensure_async_worker_locked()
             self._async_cond.notify()
@@ -2119,17 +2275,28 @@ class LbaKvVault:
             raise RuntimeError("LbaKvVault is closed")
 
         t0 = time.perf_counter()
-        do_fsync = self.sync_on_checkpoint if fsync is None else bool(fsync)
+        do_fsync = True if fsync is None else bool(fsync)
         min_ratio = max(0.0, float(min_dead_ratio))
-        self.flush_background()
+        if not self.flush_background(timeout_s=30.0):
+            old_sz = int(self.slab_path.stat().st_size) if self.slab_path.exists() else 0
+            return {
+                "reclaimed_bytes": 0,
+                "old_slab_bytes": old_sz,
+                "new_slab_bytes": old_sz,
+                "live_pages": len(self._records),
+                "dedup_frames": len(self._phys_refcount),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+                "skipped": True,
+                "reason": "flush_timeout",
+            }
 
         with self._write_lock:
             # Acquire exclusive reader-writer compaction barrier
             with self._meta_lock:
                 while self._compacting:
                     self._rw_cond.wait()
-                if self._closed:
-                    raise RuntimeError("LbaKvVault is closed")
+                if self._closed or self._faulted:
+                    raise RuntimeError("LbaKvVault is closed or faulted")
                 self._compacting = True
                 while self._active_readers > 0:
                     self._rw_cond.wait()
@@ -2138,6 +2305,20 @@ class LbaKvVault:
                     (r.copy() for r in self._records.values()),
                     key=lambda r: (r.layer_idx, r.page_id),
                 )
+                if any(r.offset < 0 for r in live_snapshot):
+                    self._compacting = False
+                    self._rw_cond.notify_all()
+                    old_sz = int(self.slab_path.stat().st_size) if self.slab_path.exists() else 0
+                    return {
+                        "reclaimed_bytes": 0,
+                        "old_slab_bytes": old_sz,
+                        "new_slab_bytes": old_sz,
+                        "live_pages": len(live_snapshot),
+                        "dedup_frames": len(self._phys_refcount),
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+                        "skipped": True,
+                        "reason": "unmaterialized_record",
+                    }
                 unique_live_bytes = self._live_bytes
                 old_slab_bytes = int(self.slab_path.stat().st_size) if self.slab_path.exists() else 0
                 dead_ratio = (
@@ -2158,22 +2339,50 @@ class LbaKvVault:
                         "skipped": True,
                     }
 
+            # Pre-flight disk space check (>16 GiB vault safety)
+            est_needed = (
+                unique_live_bytes
+                + len(live_snapshot) * WAL_RECORD_SIZE
+                + WAL_HDR.size
+                + 4096
+            )
+            try:
+                free_bytes = int(shutil.disk_usage(self.vault_dir).free)
+                if free_bytes < est_needed:
+                    with self._meta_lock:
+                        self._compacting = False
+                        self._rw_cond.notify_all()
+                    return {
+                        "reclaimed_bytes": 0,
+                        "old_slab_bytes": old_slab_bytes,
+                        "new_slab_bytes": old_slab_bytes,
+                        "live_pages": len(live_snapshot),
+                        "dedup_frames": len(self._phys_refcount),
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+                        "skipped": True,
+                        "reason": "insufficient_disk",
+                        "free_bytes": free_bytes,
+                        "required_bytes": est_needed,
+                    }
+            except OSError:
+                pass
+
             slab_tmp = self.vault_dir / f"{SLAB_FILENAME}.compact.tmp"
             wal_tmp = self.vault_dir / f"{WAL_FILENAME}.compact.tmp"
             commit_written = False
+            partial_replace_failed = False
             reopen_ok = False
             try:
                 # Flush live streams before closing for Windows WinError 32 safety
                 if self._write_fp is not None and not self._write_fp.closed:
                     self._write_fp.flush()
                     if do_fsync:
-                        os.fsync(self._write_fp.fileno())
+                        _fsync_fd(self._write_fp.fileno())
                 if self._wal_fp is not None and not self._wal_fp.closed:
                     self._wal_fp.flush()
                 self._close_io_handles()
 
-                # Phase 1: coalesced sequential batch reads (<=16 MiB) + batched writes (4 MiB)
-                # Preserve dedup sharing via old_to_new_off across all unique live offsets.
+                # Phase 1: coalesced sequential batch reads into reusable 16 MiB buffer + 4 MiB writes
                 unique_by_off: dict[int, PageRecord] = {}
                 for rec in live_snapshot:
                     if rec.offset not in unique_by_off:
@@ -2200,19 +2409,36 @@ class LbaKvVault:
                 old_to_new_off: dict[int, int] = {}
                 new_off = 0
                 write_buf = bytearray()
+                max_run_bytes = max(
+                    (
+                        (r[-1].offset + FRAME_HDR.size + r[-1].physical_bytes) - r[0].offset
+                        for r in runs
+                    ),
+                    default=0,
+                )
+                copy_buf = bytearray(min(_MAX_COALESCE_BYTES, max(1, max_run_bytes))) if runs else bytearray()
+                copy_mv = memoryview(copy_buf)
                 with open(self.slab_path, "rb") as src_fp, open(slab_tmp, "wb") as dst_fp:
                     for run in runs:
                         run_start = run[0].offset
                         last_r = run[-1]
                         run_len = (last_r.offset + FRAME_HDR.size + last_r.physical_bytes) - run_start
+                        if run_len > len(copy_buf):
+                            copy_buf = bytearray(run_len)
+                            copy_mv = memoryview(copy_buf)
                         src_fp.seek(run_start)
-                        run_bytes = src_fp.read(run_len)
-                        if len(run_bytes) != run_len:
+                        got = 0
+                        while got < run_len:
+                            n_r = src_fp.readinto(copy_mv[got:run_len])
+                            if not n_r:
+                                break
+                            got += n_r
+                        if got != run_len:
                             raise KVCacheCorruptionError(
                                 f"Compact coalesced read truncated at offset={run_start}: "
-                                f"got {len(run_bytes)}, expected {run_len}"
+                                f"got {got}, expected {run_len}"
                             )
-                        run_mv = memoryview(run_bytes)
+                        run_mv = copy_mv[:run_len]
                         for rec in run:
                             frame_len = FRAME_HDR.size + rec.physical_bytes
                             rel = rec.offset - run_start
@@ -2271,7 +2497,7 @@ class LbaKvVault:
                         write_buf.clear()
                     dst_fp.flush()
                     if do_fsync:
-                        os.fsync(dst_fp.fileno())
+                        _fsync_fd(dst_fp.fileno())
 
                 new_records: list[PageRecord] = []
                 for rec in live_snapshot:
@@ -2279,33 +2505,37 @@ class LbaKvVault:
                     updated.offset = old_to_new_off[rec.offset]
                     new_records.append(updated)
 
-                wal_chunks = [WAL_HDR.pack(WAL_MAGIC, 1, 0)]
-                for nrec in new_records:
-                    wal_chunks.append(nrec.pack_wal_record())
-                wal_bytes = b"".join(wal_chunks)
-                wal_crc = crc32_ieee_fast(wal_bytes)
-                with open(wal_tmp, "wb") as w_dst:
-                    w_dst.write(wal_bytes)
-                    w_dst.flush()
-                    if do_fsync:
-                        os.fsync(w_dst.fileno())
+                wal_len, wal_crc = self._write_wal_records_streaming(
+                    wal_tmp, new_records, do_fsync=do_fsync
+                )
 
-                # Phase 2: write commit marker (fsync only when do_fsync), atomically replace both files
+                # Phase 2: write commit marker (fsynced before replace), atomically replace both files
                 with open(self.compact_commit_path, "wb") as cfp:
                     cfp.write(
                         COMPACT_COMMIT_STRUCT.pack(
-                            COMPACT_COMMIT_MAGIC, new_off, len(wal_bytes), wal_crc
+                            COMPACT_COMMIT_MAGIC, new_off, wal_len, wal_crc
                         )
                     )
                     cfp.flush()
                     if do_fsync:
-                        os.fsync(cfp.fileno())
+                        _fsync_fd(cfp.fileno())
+                _fsync_dir(self.vault_dir)
                 commit_written = True
 
-                os.replace(slab_tmp, self.slab_path)
-                os.replace(wal_tmp, self.wal_path)
+                slab_replaced = False
+                try:
+                    os.replace(slab_tmp, self.slab_path)
+                    slab_replaced = True
+                    os.replace(wal_tmp, self.wal_path)
+                except OSError:
+                    if slab_replaced:
+                        # Never reopen NEW slab with OLD WAL — leave compact.commit for roll-forward!
+                        partial_replace_failed = True
+                        self._faulted = True
+                    raise
                 _fsync_dir(self.vault_dir)
                 self.compact_commit_path.unlink(missing_ok=True)
+                _fsync_dir(self.vault_dir)
                 commit_written = False
 
                 # Remap in-memory metadata & dedup tables atomically
@@ -2365,7 +2595,7 @@ class LbaKvVault:
                             tp.unlink(missing_ok=True)
                         except OSError:
                             pass
-                if not self._closed:
+                if not self._closed and not partial_replace_failed:
                     self._open_io_handles()
                 with self._meta_lock:
                     self._compacting = False
@@ -2384,14 +2614,7 @@ class LbaKvVault:
                 os.fsync(self._write_fp.fileno())
 
         tmp_path = self.wal_path.with_suffix(".nxki.tmp")
-        chunks = [WAL_HDR.pack(WAL_MAGIC, 1, 0)]
-        for rec in self._records.values():
-            chunks.append(rec.pack_wal_record())
-        with open(tmp_path, "wb") as tfp:
-            tfp.write(b"".join(chunks))
-            tfp.flush()
-            if self.sync_on_checkpoint:
-                os.fsync(tfp.fileno())
+        self._write_wal_records_streaming(tmp_path, self._records.values(), do_fsync=self.sync_on_checkpoint)
 
         # Close live WAL handle before atomic replace on Windows (avoids WinError 32!)
         if self._wal_fp is not None and not self._wal_fp.closed:

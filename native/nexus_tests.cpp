@@ -2996,8 +2996,343 @@ static int test_v33_nova_features() {
     return 0;
 }
 
+static int test_v36_hyperion_features() {
+    std::mt19937 rng(36001);
+    std::normal_distribution<float> dist(0.0f, 0.25f);
+
+    // 1. Configurable decode_max_m (default 8, valid [1..64], invalid rejected)
+    {
+        const uint32_t orig_m = nexus_get_decode_max_m();
+        if (orig_m < 1u || orig_m > 64u) {
+            std::printf("FAIL v36 initial nexus_get_decode_max_m=%u out of [1,64]\n", orig_m);
+            return 1;
+        }
+        if (nexus_set_decode_max_m(8u) != 0 || nexus_get_decode_max_m() != 8u) {
+            std::printf("FAIL v36 nexus_set_decode_max_m(8)\n");
+            nexus_set_decode_max_m(orig_m);
+            return 1;
+        }
+        if (nexus_set_decode_max_m(0u) >= 0 || nexus_set_decode_max_m(65u) >= 0 || nexus_get_decode_max_m() != 8u) {
+            std::printf("FAIL v36 nexus_set_decode_max_m did not reject out-of-range values\n");
+            nexus_set_decode_max_m(orig_m);
+            return 1;
+        }
+        nexus_set_decode_max_m(orig_m);
+        std::printf("\n[PASS] v36 decode_max_m: default=%u, set(8) exact, 0/65 rejected\n", orig_m);
+    }
+
+    // 2. Q4_0_4X4: 0 extra bytes vs Q4_0, exact repack<->unpack roundtrip, 0.0 dequant diff, GEMM parity & GGML bridge
+    {
+        if (!nexus_ggml_supports_type(NEXUS_GGML_TYPE_Q4_0_4X4)) {
+            std::printf("FAIL v36 nexus_ggml_supports_type(Q4_0_4X4) == 0\n");
+            return 1;
+        }
+        struct Shape { uint32_t R, C; };
+        const Shape shapes[2] = {{131u, 160u}, {256u, 256u}}; // covers rows%4!=0, cols%256!=0, and aligned
+        for (const Shape& sh : shapes) {
+            const uint32_t R = sh.R, C = sh.C;
+            const size_t b_q4 = nexus_quant_mat_bytes(NEXUS_QTYPE_Q4_0, R, C);
+            const size_t b_4x4 = nexus_quant_mat_bytes(NEXUS_QTYPE_Q4_0_4X4, R, C);
+            if (b_q4 == 0u || b_4x4 != b_q4) {
+                std::printf("FAIL v36 Q4_0_4X4 mat_bytes (%u,%u): got=%zu expect=%zu\n", R, C, b_4x4, b_q4);
+                return 1;
+            }
+            std::vector<float> w(static_cast<size_t>(R) * C);
+            for (auto& v : w) v = dist(rng) * 0.4f;
+            std::vector<uint8_t> q4(b_q4), p4x4(b_4x4), q4_rt(b_q4);
+            if (nexus_quant_pack_f32(NEXUS_QTYPE_Q4_0, w.data(), R, C, q4.data()) != 0 ||
+                nexus_quant_repack_q4_0_to_4x4(q4.data(), R, C, p4x4.data()) != 0 ||
+                nexus_quant_unpack_4x4_to_q4_0(p4x4.data(), R, C, q4_rt.data()) != 0) {
+                std::printf("FAIL v36 Q4_0_4X4 repack/unpack (%u,%u)\n", R, C);
+                return 1;
+            }
+            if (q4_rt != q4) {
+                std::printf("FAIL v36 Q4_0_4X4 roundtrip byte mismatch (%u,%u)\n", R, C);
+                return 1;
+            }
+            std::vector<float> dq_q4(w.size()), dq_4x4(w.size());
+            if (nexus_quant_dequant_f32(NEXUS_QTYPE_Q4_0, q4.data(), R, C, dq_q4.data()) != 0 ||
+                nexus_quant_dequant_f32(NEXUS_QTYPE_Q4_0_4X4, p4x4.data(), R, C, dq_4x4.data()) != 0) {
+                std::printf("FAIL v36 Q4_0_4X4 dequant (%u,%u)\n", R, C);
+                return 1;
+            }
+            for (size_t i = 0; i < w.size(); ++i) {
+                if (dq_q4[i] != dq_4x4[i]) {
+                    std::printf("FAIL v36 Q4_0_4X4 exact 0.0 weight diff broken at (%u,%u)[%zu]: %g vs %g\n",
+                                R, C, i, dq_q4[i], dq_4x4[i]);
+                    return 1;
+                }
+            }
+            for (uint32_t M : {1u, 4u, 8u, 32u}) {
+                std::vector<float> x(static_cast<size_t>(M) * C);
+                for (auto& v : x) v = dist(rng);
+                std::vector<float> y_ref(static_cast<size_t>(M) * R);
+                std::vector<float> y_q4(static_cast<size_t>(M) * R);
+                std::vector<float> y_4x4(static_cast<size_t>(M) * R);
+                std::vector<float> y_ggml(static_cast<size_t>(M) * R);
+                ref_gemm_f32(dq_q4.data(), R, C, x.data(), y_ref.data(), M);
+                if (nexus_quant_gemm_f32(NEXUS_QTYPE_Q4_0, q4.data(), R, C, x.data(), y_q4.data(), M) != 0 ||
+                    nexus_quant_gemm_f32(NEXUS_QTYPE_Q4_0_4X4, p4x4.data(), R, C, x.data(), y_4x4.data(), M) != 0 ||
+                    nexus_ggml_try_mul_mat_f32(NEXUS_GGML_TYPE_Q4_0_4X4, p4x4.data(), R, C, x.data(), M, y_ggml.data()) != 1) {
+                    std::printf("FAIL v36 Q4_0_4X4 GEMM (%u,%u,M=%u)\n", R, C, M);
+                    return 1;
+                }
+                const double c_4x4 = cosine_sim(y_ref, y_4x4);
+                const double c_q4_vs_4x4 = cosine_sim(y_q4, y_4x4);
+                const double c_ggml = cosine_sim(y_ref, y_ggml);
+                if (c_4x4 < 0.9999 || c_q4_vs_4x4 < 0.9999 || c_ggml < 0.9999) {
+                    std::printf("FAIL v36 Q4_0_4X4 parity (%u,%u,M=%u): ref=%.6f q4=%.6f ggml=%.6f\n",
+                                R, C, M, c_4x4, c_q4_vs_4x4, c_ggml);
+                    return 1;
+                }
+            }
+        }
+        std::printf("[PASS] v36 Q4_0_4X4: 0B extra RAM, exact roundtrip & 0.0 weight diff, GEMM+GGML parity (tail+aligned, M=1,4,8,32)\n");
+    }
+
+    // 3. nexus_kv_paged_attn_multihead_ex_f32 causal exactness (GQA 8->2, d=64/128, QT=1,4,8,32, F32/BF16/Q4_G32)
+    {
+        const uint32_t QH = 8u, KVH = 2u, P = 8u, PS = 16u;
+        const uint32_t total_tok = P * PS;
+        for (uint32_t D : {64u, 128u}) {
+            const uint32_t NG = D / 32u;
+            const float inv_sd = 1.0f / std::sqrt(static_cast<float>(D));
+            std::vector<float> k_f32(static_cast<size_t>(KVH) * total_tok * D);
+            std::vector<float> v_f32(static_cast<size_t>(KVH) * total_tok * D);
+            std::vector<uint16_t> k_bf(k_f32.size()), v_bf(v_f32.size());
+            std::vector<float> k_bf_f(k_f32.size()), v_bf_f(v_f32.size());
+            std::vector<uint8_t> k_q4(static_cast<size_t>(KVH) * total_tok * (D / 2u));
+            std::vector<uint8_t> v_q4(static_cast<size_t>(KVH) * total_tok * (D / 2u));
+            std::vector<uint16_t> k_sc(static_cast<size_t>(KVH) * total_tok * NG);
+            std::vector<uint16_t> v_sc(static_cast<size_t>(KVH) * total_tok * NG);
+            std::vector<float> k_q4_f(k_f32.size()), v_q4_f(v_f32.size());
+            std::vector<float> km(static_cast<size_t>(KVH) * P * D), rp(static_cast<size_t>(KVH) * P);
+            std::vector<float> kmin(km.size()), kmax(km.size());
+            std::vector<float> km_q(km.size()), rp_q(rp.size()), kmin_q(km.size()), kmax_q(km.size());
+
+            for (size_t i = 0; i < k_f32.size(); ++i) {
+                k_f32[i] = dist(rng);
+                v_f32[i] = dist(rng);
+            }
+            // Inject extreme future values on last page so any causal leak fails loudly!
+            for (uint32_t kh = 0u; kh < KVH; ++kh) {
+                for (uint32_t t = 90u; t < total_tok; ++t) {
+                    const size_t base = (static_cast<size_t>(kh) * total_tok + t) * D;
+                    k_f32[base] = 50.0f;
+                    v_f32[base] = 1000.0f;
+                }
+            }
+            auto fp16_to_f32_ref = [](uint16_t h) -> float {
+                const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+                uint32_t exp = (h >> 10) & 0x1Fu;
+                uint32_t mant = h & 0x03FFu;
+                uint32_t u = 0u;
+                if (exp == 0u) {
+                    if (mant != 0u) {
+                        exp = 127u - 14u;
+                        while ((mant & 0x0400u) == 0u) { mant <<= 1; --exp; }
+                        mant &= 0x03FFu;
+                        u = sign | (exp << 23) | (mant << 13);
+                    } else {
+                        u = sign;
+                    }
+                } else if (exp == 31u) {
+                    u = sign | 0x7F800000u | (mant << 13);
+                } else {
+                    u = sign | ((exp + 112u) << 23) | (mant << 13);
+                }
+                float f = 0.0f;
+                std::memcpy(&f, &u, 4);
+                return f;
+            };
+            for (uint32_t kh = 0u; kh < KVH; ++kh) {
+                for (uint32_t p = 0u; p < P; ++p) {
+                    const size_t fp_off = (static_cast<size_t>(kh) * P + p) * PS * D;
+                    const size_t q_off = (static_cast<size_t>(kh) * P + p) * PS * (D / 2u);
+                    const size_t s_off = (static_cast<size_t>(kh) * P + p) * PS * NG;
+                    const size_t st_off = (static_cast<size_t>(kh) * P + p) * D;
+                    nexus_kv_page_stats_f32(
+                        k_f32.data() + fp_off, v_f32.data() + fp_off, PS, D,
+                        km.data() + st_off, &rp[kh * P + p], kmin.data() + st_off, kmax.data() + st_off,
+                        k_bf.data() + fp_off, v_bf.data() + fp_off, nullptr);
+                    nexus_kv_quant_page_q4_f32(
+                        k_f32.data() + fp_off, v_f32.data() + fp_off, PS, D, 0,
+                        k_q4.data() + q_off, k_sc.data() + s_off,
+                        v_q4.data() + q_off, v_sc.data() + s_off,
+                        km_q.data() + st_off, &rp_q[kh * P + p], kmin_q.data() + st_off, kmax_q.data() + st_off);
+                }
+            }
+            for (size_t i = 0; i < k_f32.size(); ++i) {
+                uint32_t ku = static_cast<uint32_t>(k_bf[i]) << 16;
+                uint32_t vu = static_cast<uint32_t>(v_bf[i]) << 16;
+                std::memcpy(&k_bf_f[i], &ku, 4);
+                std::memcpy(&v_bf_f[i], &vu, 4);
+            }
+            for (uint32_t kh = 0u; kh < KVH; ++kh) {
+                for (uint32_t t = 0u; t < total_tok; ++t) {
+                    const size_t fbase = (static_cast<size_t>(kh) * total_tok + t) * D;
+                    const size_t qbase = (static_cast<size_t>(kh) * total_tok + t) * (D / 2u);
+                    const size_t sbase = (static_cast<size_t>(kh) * total_tok + t) * NG;
+                    for (uint32_t g = 0u; g < NG; ++g) {
+                        const float ks = fp16_to_f32_ref(k_sc[sbase + g]);
+                        const float vs = fp16_to_f32_ref(v_sc[sbase + g]);
+                        for (uint32_t j = 0u; j < 16u; ++j) {
+                            const uint8_t kb = k_q4[qbase + g * 16u + j];
+                            const uint8_t vb = v_q4[qbase + g * 16u + j];
+                            k_q4_f[fbase + g * 32u + j]       = ks * static_cast<float>(static_cast<int>(kb & 0x0Fu) - 8);
+                            k_q4_f[fbase + g * 32u + j + 16u] = ks * static_cast<float>(static_cast<int>(kb >> 4) - 8);
+                            v_q4_f[fbase + g * 32u + j]       = vs * static_cast<float>(static_cast<int>(vb & 0x0Fu) - 8);
+                            v_q4_f[fbase + g * 32u + j + 16u] = vs * static_cast<float>(static_cast<int>(vb >> 4) - 8);
+                        }
+                    }
+                }
+            }
+
+            auto causal_ref = [&](const std::vector<float>& q, const std::vector<float>& kr, const std::vector<float>& vr,
+                                  const std::vector<int64_t>& qpos, uint32_t QT, std::vector<float>& out) {
+                out.assign(static_cast<size_t>(QH) * QT * D, 0.0f);
+                const uint32_t grp = QH / KVH;
+                for (uint32_t qh = 0u; qh < QH; ++qh) {
+                    const uint32_t kh = qh / grp;
+                    for (uint32_t qt = 0u; qt < QT; ++qt) {
+                        const int64_t qp = qpos[qt];
+                        if (qp < 0) continue;
+                        const size_t qrow = static_cast<size_t>(qh) * QT + qt;
+                        const float* qv = q.data() + qrow * D;
+                        const uint32_t lim = std::min<uint32_t>(total_tok, static_cast<uint32_t>(qp) + 1u);
+                        double mx = -1e300;
+                        std::vector<double> sc(lim);
+                        for (uint32_t t = 0u; t < lim; ++t) {
+                            const float* kt = kr.data() + (static_cast<size_t>(kh) * total_tok + t) * D;
+                            double s = 0.0;
+                            for (uint32_t d = 0u; d < D; ++d) s += static_cast<double>(qv[d]) * static_cast<double>(kt[d]);
+                            s *= static_cast<double>(inv_sd);
+                            sc[t] = s;
+                            if (s > mx) mx = s;
+                        }
+                        std::vector<double> acc(D, 0.0);
+                        double z = 0.0;
+                        for (uint32_t t = 0u; t < lim; ++t) {
+                            const double w = std::exp(sc[t] - mx);
+                            z += w;
+                            const float* vt = vr.data() + (static_cast<size_t>(kh) * total_tok + t) * D;
+                            for (uint32_t d = 0u; d < D; ++d) acc[d] += w * static_cast<double>(vt[d]);
+                        }
+                        for (uint32_t d = 0u; d < D; ++d) out[qrow * D + d] = static_cast<float>(acc[d] / z);
+                    }
+                }
+            };
+
+            for (uint32_t QT : {1u, 4u, 8u, 32u}) {
+                std::vector<float> q(static_cast<size_t>(QH) * QT * D);
+                for (auto& v : q) v = dist(rng);
+                std::vector<int64_t> qpos(QT);
+                for (uint32_t qt = 0u; qt < QT; ++qt) qpos[qt] = static_cast<int64_t>(20u + qt * 2u); // strictly < 90!
+                std::vector<float> ref_f, ref_b, ref_q;
+                causal_ref(q, k_f32, v_f32, qpos, QT, ref_f);
+                causal_ref(q, k_bf_f, v_bf_f, qpos, QT, ref_b);
+                causal_ref(q, k_q4_f, v_q4_f, qpos, QT, ref_q);
+
+                std::vector<float> out_f(ref_f.size()), out_b(ref_b.size()), out_q(ref_q.size());
+                std::vector<float> out_b_pr(ref_b.size()), out_q_pr(ref_q.size());
+                uint64_t kept_f = 0u, kept_b_pr = 0u, kept_q_pr = 0u;
+                if (nexus_kv_paged_attn_multihead_ex_f32(
+                        q.data(), k_f32.data(), nullptr, v_f32.data(), nullptr, NEXUS_KV_F32, 0,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        QH, KVH, QT, P, P, PS, D, inv_sd, 0.0f, qpos.data(), 1, out_f.data(), &kept_f) != 0 ||
+                    nexus_kv_paged_attn_multihead_ex_f32(
+                        q.data(), k_bf.data(), nullptr, v_bf.data(), nullptr, NEXUS_KV_BF16, 0,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        QH, KVH, QT, P, P, PS, D, inv_sd, 0.0f, qpos.data(), 1, out_b.data(), nullptr) != 0 ||
+                    nexus_kv_paged_attn_multihead_ex_f32(
+                        q.data(), k_bf.data(), nullptr, v_bf.data(), nullptr, NEXUS_KV_BF16, 0,
+                        nullptr, km.data(), rp.data(), kmin.data(), kmax.data(), nullptr,
+                        QH, KVH, QT, P, P, PS, D, inv_sd, 1e-3f, qpos.data(), 1, out_b_pr.data(), &kept_b_pr) != 0 ||
+                    nexus_kv_paged_attn_multihead_ex_f32(
+                        q.data(), k_q4.data(), k_sc.data(), v_q4.data(), v_sc.data(), NEXUS_KV_Q4_G32, 0,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        QH, KVH, QT, P, P, PS, D, inv_sd, 0.0f, qpos.data(), 1, out_q.data(), nullptr) != 0 ||
+                    nexus_kv_paged_attn_multihead_ex_f32(
+                        q.data(), k_q4.data(), k_sc.data(), v_q4.data(), v_sc.data(), NEXUS_KV_Q4_G32, 0,
+                        nullptr, km_q.data(), rp_q.data(), kmin_q.data(), kmax_q.data(), nullptr,
+                        QH, KVH, QT, P, P, PS, D, inv_sd, 1e-3f, qpos.data(), 1, out_q_pr.data(), &kept_q_pr) != 0) {
+                    std::printf("FAIL v36 multihead_ex_f32 call failed (D=%u QT=%u)\n", D, QT);
+                    return 1;
+                }
+                float ef = 0.0f, eb = 0.0f, ebp = 0.0f, eqp = 0.0f;
+                for (size_t i = 0; i < ref_f.size(); ++i) {
+                    ef = std::max(ef, std::fabs(out_f[i] - ref_f[i]));
+                    eb = std::max(eb, std::fabs(out_b[i] - ref_b[i]));
+                    ebp = std::max(ebp, std::fabs(out_b_pr[i] - ref_b[i]));
+                    eqp = std::max(eqp, std::fabs(out_q_pr[i] - out_q[i]));
+                }
+                const double cos_q = cosine_sim(ref_q, out_q);
+                if (ef > 5e-4f || eb > 5e-4f || ebp > 5e-3f || cos_q < 0.995 || eqp > 5e-3f || kept_f == 0u || kept_b_pr == 0u || kept_q_pr == 0u) {
+                    std::printf("FAIL v36 multihead_ex causal (D=%u QT=%u): ef=%g eb=%g ebp=%g cos_q=%.5f eqp=%g kept=(%llu,%llu,%llu)\n",
+                                D, QT, ef, eb, ebp, cos_q, eqp,
+                                static_cast<unsigned long long>(kept_f),
+                                static_cast<unsigned long long>(kept_b_pr),
+                                static_cast<unsigned long long>(kept_q_pr));
+                    return 1;
+                }
+            }
+        }
+        std::printf("[PASS] v36 nexus_kv_paged_attn_multihead_ex_f32: causal exactness GQA 8->2 (d=64/128, QT=1,4,8,32, F32/BF16/Q4_G32, eps=0/1e-3)\n");
+    }
+
+    // 4. nexus_ggml_try_head_topk_bf16x: 100% Top-K recall + clean fallback=0 when encoded without norms
+    {
+        const uint32_t V = 4096u, H = 256u, M = 8u, K = 16u;
+        std::vector<uint16_t> w(static_cast<size_t>(V) * H);
+        std::vector<float> x(static_cast<size_t>(M) * H);
+        for (auto& v : w) v = f32_to_bf16(dist(rng) * 0.12f);
+        for (auto& v : x) v = dist(rng) * 2.0f;
+        for (uint32_t m = 0u; m < M; ++m) {
+            const uint32_t hot = (m * 503u + 17u) % V;
+            for (uint32_t c = 0u; c < H; ++c) w[static_cast<size_t>(hot) * H + c] = f32_to_bf16(0.15f * x[m * H + c]);
+        }
+        std::vector<float> y_ref(static_cast<size_t>(M) * V);
+        nexus_gemm_raw_bf16_f32(w.data(), V, H, x.data(), y_ref.data(), M);
+
+        NexusMatrixHandle* h_ok = nexus_matrix_encode_bf16(w.data(), V, H, NEXUS_MODE_X12, 1);
+        NexusMatrixHandle* h_nonorm = nexus_matrix_encode_bf16(w.data(), V, H, NEXUS_MODE_X12, 0);
+        std::vector<int32_t> ids(static_cast<size_t>(M) * K);
+        std::vector<float> scores(static_cast<size_t>(M) * K);
+        NexusHeadStats st{};
+        const int32_t rc_fb = nexus_ggml_try_head_topk_bf16x(h_nonorm, x.data(), M, K, ids.data(), scores.data(), &st);
+        const int32_t rc_ok = nexus_ggml_try_head_topk_bf16x(h_ok, x.data(), M, K, ids.data(), scores.data(), &st);
+        if (rc_fb != 0 || rc_ok != 1) {
+            std::printf("FAIL v36 nexus_ggml_try_head_topk_bf16x rc_fb=%d rc_ok=%d\n", rc_fb, rc_ok);
+            nexus_matrix_free(h_ok);
+            nexus_matrix_free(h_nonorm);
+            return 1;
+        }
+        for (uint32_t m = 0u; m < M; ++m) {
+            std::vector<uint32_t> ord(V);
+            for (uint32_t v = 0u; v < V; ++v) ord[v] = v;
+            const float* yr = y_ref.data() + static_cast<size_t>(m) * V;
+            std::partial_sort(ord.begin(), ord.begin() + K, ord.end(),
+                              [&](uint32_t a, uint32_t b) { return yr[a] > yr[b]; });
+            for (uint32_t k = 0u; k < K; ++k) {
+                if (ids[m * K + k] != static_cast<int32_t>(ord[k]) ||
+                    std::fabs(scores[m * K + k] - yr[ord[k]]) > 1e-5f) {
+                    std::printf("FAIL v36 head_topk_bf16x mismatch m=%u k=%u\n", m, k);
+                    nexus_matrix_free(h_ok);
+                    nexus_matrix_free(h_nonorm);
+                    return 1;
+                }
+            }
+        }
+        nexus_matrix_free(h_ok);
+        nexus_matrix_free(h_nonorm);
+        std::printf("[PASS] v36 nexus_ggml_try_head_topk_bf16x (V=%u, M=%u, K=%u): 100%% exact Top-%u, nonorm fallback=0, pruned=%.2f%%\n",
+                    V, M, K, K, st.pruned_pct);
+    }
+    return 0;
+}
+
 int main() {
-    std::printf("NEXUS v33.0 NOVA Native Test Suite\n");
+    std::printf("NEXUS v36.0 HYPERION Native Test Suite\n");
     std::printf("  ISA=%s | AVX2=%d | NEON=%d | DotProd=%d | threads=%d\n",
                 nexus_isa_name(), nexus_has_avx2(), nexus_has_neon(),
                 nexus_has_dotprod(), nexus_get_num_threads());
@@ -3022,6 +3357,7 @@ int main() {
     if (test_v32_radix_rank9_and_guard() != 0) return 1;
     if (test_v32_tmac_sparse_kv_online_softmax() != 0) return 1;
     if (test_v33_nova_features() != 0) return 1;
+    if (test_v36_hyperion_features() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");

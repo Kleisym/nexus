@@ -148,7 +148,15 @@ HMAC_TAG_BYTES = 32
 ED25519_SIG_BYTES = 64
 AES_GMAC_TAG_BYTES = 16
 AES_GMAC_NONCE_BYTES = 12
-LOCAL_HOST_NAMES = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+LOCAL_HOST_NAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+LOOPBACK_PEER_IPS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+
+
+def is_loopback_ip(ip: str | None) -> bool:
+    """Strictly verify an actual socket peer IP is loopback (never trusts 0.0.0.0)."""
+    if not ip:
+        return False
+    return str(ip).strip().lower() in LOOPBACK_PEER_IPS
 DEFAULT_SHM_SLAB_BYTES = 2 * 1024 * 1024  # 2 MiB persistent same-host ring
 SHM_THRESHOLD_BYTES = 32 * 1024  # >= 32 KiB
 SHM_REF_STRUCT = struct.Struct("<HII")  # shm_name_len(u16), offset(u32), length(u32)
@@ -492,6 +500,73 @@ def close_shm_cache(cache: dict[str, ShmRingSlab]) -> None:
     for slab in list(cache.values()):
         slab.close()
     cache.clear()
+
+
+# ---------------------------------------------------------------------------
+# Authenticated Same-Host SHM SPSC Command/Completion Doorbell Registry
+# ---------------------------------------------------------------------------
+# Transports authenticated NXC2 frames (header + AES-256-GMAC + nonce + tag +
+# SHM ref/payload) directly across same-process asyncio loops with sub-100us
+# notification, preserving identical verification/replay/capability invariants.
+_DOORBELL_LOCK = threading.Lock()
+_DOORBELL_ENDPOINTS: dict[str, tuple[asyncio.AbstractEventLoop, Callable[[Nxc2Header, bytes, Callable[[Nxc2Header, bytes], None]], None]]] = {}
+
+
+def register_shm_doorbell(
+    endpoint_id: str,
+    loop: asyncio.AbstractEventLoop,
+    handler: Callable[[Nxc2Header, bytes, Callable[[Nxc2Header, bytes], None]], None],
+) -> None:
+    with _DOORBELL_LOCK:
+        _DOORBELL_ENDPOINTS[str(endpoint_id)] = (loop, handler)
+
+
+def unregister_shm_doorbell(endpoint_id: str) -> None:
+    with _DOORBELL_LOCK:
+        _DOORBELL_ENDPOINTS.pop(str(endpoint_id), None)
+
+
+def get_shm_doorbell(
+    endpoint_id: str,
+) -> tuple[asyncio.AbstractEventLoop, Callable[[Nxc2Header, bytes, Callable[[Nxc2Header, bytes], None]], None]] | None:
+    with _DOORBELL_LOCK:
+        return _DOORBELL_ENDPOINTS.get(str(endpoint_id))
+
+
+class SeqReplayWindow:
+    """Intra-session sliding-window replay detector for strictly unique `hdr.req_id`."""
+
+    def __init__(self, window_bits: int = 1024) -> None:
+        self.window_bits = max(64, int(window_bits))
+        self._max_id: int = 0
+        self._bitmap: int = 0
+        self._lock = threading.Lock()
+
+    def check_and_record(self, req_id: int) -> bool:
+        rid = int(req_id)
+        if rid <= 0:
+            return False
+        with self._lock:
+            if self._max_id == 0:
+                self._max_id = rid
+                self._bitmap = 1
+                return True
+            if rid > self._max_id:
+                shift = rid - self._max_id
+                if shift >= self.window_bits:
+                    self._bitmap = 1
+                else:
+                    self._bitmap = ((self._bitmap << shift) | 1) & ((1 << self.window_bits) - 1)
+                self._max_id = rid
+                return True
+            delta = self._max_id - rid
+            if delta >= self.window_bits:
+                return False
+            bit = 1 << delta
+            if self._bitmap & bit:
+                return False
+            self._bitmap |= bit
+            return True
 
 # Status codes (aligned with C++ Nxc2Status + zero-trust / DoS extensions)
 STATUS_OK = 0
@@ -879,7 +954,7 @@ class _FallbackNodeIdentity:
 
 
 class _FallbackReplayGuard:
-    """Thread-safe nonce + timestamp sliding-window replay detector."""
+    """Thread-safe nonce + timestamp sliding-window replay detector (TTL-first, fail-closed)."""
 
     def __init__(self, window_s: float = 300.0, max_entries: int = 65536) -> None:
         self.window_s = float(window_s)
@@ -888,23 +963,26 @@ class _FallbackReplayGuard:
         self._seen: dict[str, float] = {}
 
     def check_and_record(self, nonce: str, timestamp: float | None = None) -> bool:
-        """Return True if fresh and recorded, False if replayed or outside clock window."""
+        """Return True iff fresh and recorded; False if replayed, expired, or saturated (fail-closed)."""
+        if not nonce:
+            return False
         now = time.time()
         ts = now if timestamp is None else float(timestamp)
         if abs(now - ts) > self.window_s:
             return False
         with self._lock:
-            if nonce in self._seen:
-                return False
-            # Prune expired entries periodically when table fills up
+            # Step 1: TTL eviction FIRST so expired entries never crowd out live ones.
             if len(self._seen) >= self.max_entries:
                 cutoff = now - self.window_s
-                stale = [k for k, v in self._seen.items() if v < cutoff]
+                stale = [k for k, v in self._seen.items() if v <= cutoff]
                 for k in stale:
                     self._seen.pop(k, None)
-                if len(self._seen) >= self.max_entries:
-                    oldest = min(self._seen, key=lambda k: self._seen[k])
-                    self._seen.pop(oldest, None)
+            # Step 2: Reject duplicate nonce.
+            if nonce in self._seen:
+                return False
+            # Step 3: Fail-closed when full of active unexpired nonces (prevents flood replay).
+            if len(self._seen) >= self.max_entries:
+                return False
             self._seen[nonce] = ts
             return True
 
@@ -1101,10 +1179,10 @@ def create_tuned_loopback_socket(
     is_server: bool = False,
     backlog: int = 128,
 ) -> socket.socket:
-    """Create a raw TCP socket with pre-bind/pre-connect loopback fast path enabled."""
+    """Create a raw TCP socket with single-pass loopback fast path + buffer tuning."""
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_STREAM)
-    enable_loopback_fast_path_raw(sock)
+    # Single-pass tuning (avoids redundant double/triple SIO_LOOPBACK_FAST_PATH ioctls).
     tune_tcp_socket(sock)
     if is_server:
         try:
@@ -1519,6 +1597,7 @@ __all__ = [
     "HMAC_TAG_BYTES",
     "HOST_BOOT_ID",
     "LOCAL_HOST_NAMES",
+    "LOOPBACK_PEER_IPS",
     "MAX_FRAME_PAYLOAD_BYTES",
     "MOE_ROUTE_STRUCT",
     "NXC2_HDR",
@@ -1565,6 +1644,7 @@ __all__ = [
     "STATUS_OK",
     "STATUS_PAYLOAD_TOO_LARGE",
     "STATUS_REPLAY_DETECTED",
+    "SeqReplayWindow",
     "ShmRingSlab",
     "TENSOR_ENC_BF16",
     "TENSOR_ENC_BF16_X12",
@@ -1581,10 +1661,12 @@ __all__ = [
     "enable_loopback_fast_path_raw",
     "f32_to_bf16_u16",
     "frame_auth_aad",
+    "get_shm_doorbell",
     "gmac_nonce",
     "header_auth_aad",
     "hkdf_sha256",
     "identity_pubkey_bytes",
+    "is_loopback_ip",
     "load_security_types",
     "make_frame",
     "make_frame_parts",
@@ -1596,6 +1678,7 @@ __all__ = [
     "pack_shm_ref",
     "pack_tensor_put_payload",
     "read_frame",
+    "register_shm_doorbell",
     "shard_key_to_u64",
     "sign_frame_payload",
     "sign_frame_payload_parts",
@@ -1606,6 +1689,7 @@ __all__ = [
     "unpack_prefetch_list",
     "unpack_shm_ref",
     "unpack_tensor_put_payload",
+    "unregister_shm_doorbell",
     "verify_frame_payload",
     "write_frame_parts",
 ]

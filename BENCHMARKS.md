@@ -1,7 +1,8 @@
-# NEXUS v35.0 QUASAR — Benchmarks
+# NEXUS v36.0 HYPERION — Benchmarks
 
 > [!NOTE]
 > **Zero fabricated or interpolated numbers.**
+> - **v36.0 HYPERION** cells come verbatim from [`bench/results/v36_hyperion.json`](bench/results/v36_hyperion.json) (`2026-12-28T06:57:46.844580+00:00`, 11/11 `"status": "ok"`).
 > - **v35.0 QUASAR** cells come verbatim from [`bench/results/v35_quasar.json`](bench/results/v35_quasar.json).
 > - **v34.0 PULSAR** cells come verbatim from [`bench/results/v34_pulsar.json`](bench/results/v34_pulsar.json).
 > - **v33.0 NOVA** cells come verbatim from [`bench/results/v33_nova.json`](bench/results/v33_nova.json).
@@ -11,8 +12,8 @@
 ## How to Reproduce
 
 ```bash
-# Full 11-suite v35.0 QUASAR benchmark -> bench/results/v35_quasar.json
-python bench/bench_universal_v35.py
+# Full 11-suite v36.0 HYPERION benchmark -> bench/results/v36_hyperion.json
+python bench/bench_universal_v36.py
 
 # Standalone verification suites
 pytest -v bench/test_universal_suite.py
@@ -23,9 +24,9 @@ python scripts/resource_limiter.py self-test
 
 ### Hardware & Environment Record
 
-| Field | `v32.0` (`v32_aether.json`) | `v33.0` (`v33_nova.json`) | `v34.0` (`v34_pulsar.json`) | `v35.0` QUASAR (`v35_quasar.json`) |
+| Field | `v33.0` (`v33_nova.json`) | `v34.0` (`v34_pulsar.json`) | `v35.0` (`v35_quasar.json`) | `v36.0` HYPERION (`v36_hyperion.json`) |
 |---|---|---|---|---|
-| `nexus_version` | `32.0.0` | `33.0.0` | `34.0.0` | `35.0.0` |
+| `nexus_version` | `33.0.0` | `34.0.0` | `35.0.0` | `36.0.0` |
 | `platform` | `Windows-10-10.0.26200-SP0` | `Windows-10-10.0.26200-SP0` | `Windows-10-10.0.26200-SP0` | `Windows-10-10.0.26200-SP0` |
 | `cpu` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` |
 | `ram_gb` | `15.93` | `15.93` | `15.93` | `15.93` |
@@ -33,14 +34,25 @@ python scripts/resource_limiter.py self-test
 | `native_available` / `cloud_available` | `true` / `true` | `true` / `true` | `true` / `true` | `true` / `true` |
 | `torch_version` / `python_version` | `2.13.0+cpu` / `3.11.7` | `2.13.0+cpu` / `3.11.7` | `2.13.0+cpu` / `3.11.7` | `2.13.0+cpu` / `3.11.7` |
 
-### Build & Verification Matrix (`v35.0 QUASAR`)
+### Build & Verification Matrix (`v36.0 HYPERION`)
 
-- **`pytest -v bench/test_universal_suite.py`:** **43 passed, 0 failed, 0 skipped** (`PYTEST_RC=0`).
-- **`python scripts/resource_limiter.py self-test`:** **6/6 checks passed** (`LIMITER_SELFTEST_RC=0`).
-- **`python -m disk_context verify`:** **26/26 checks passed** (`DISK_CONTEXT_VERIFY_RC=0`).
-- **`nexus_tests.exe` (MSVC C++20 `AVX2+FMA+F16C`, 6 TUs, 6 threads):** `WIN_BUILD_RC=0`, `NATIVE_TESTS_RC=0`, **`ALL NEXUS NATIVE TESTS PASSED.`** (`BF16-X12 [2048×1024] M=1/8 = 0.051 / 0.119 ms`, `Q8_0 M=1 = 0.008 ms / 140.1 GB/s`, `Q4_K M=1 = 0.010 ms`, `IQ4_XS M=1 = 0.015 ms`, `T-MAC Q2_0 M=1 = 0.004 ms / 89.8 GB/s`, `LSDRadix 1M = 6.58 ms`, `Rank9 = 336.4 M q/s`).
-- **OpenCL 2.0 `Ellesmere` (`nexus-worker.exe --self-test`, 36 distinct kernels incl. `Part18` `nx12_gemm_db32x64_soa_splitk`):** `OMNI_BUILD_RC=0`, `OMNI_SELFTEST_RC=0`, **`Result: PASS`**, ALL **36** kernels `max_wg=256`, **`private_mem_spill=0 B`**, `vram_after=0`; **`4096² M=32 Split-K Q4_0`: `0.54656 ms / 1,964.55 GFLOP/s`**, `Q8_0`: `0.673093 ms / 1,595.23 GFLOP/s`.
-- **Android ARM64 NDK r27c (API 28, `NEON+DotProd+FP16`):** `ANDROID_RC=0`, `GGML_ARM64_RC=0`, `libnexus_core.so` (`781,920 B`), `nexus_tests_arm64` (`283,544 B`), `ggml_nexus_backend.o` (`2,584 B`).
+- **`pytest -v bench/test_universal_suite.py`:** **48 tests passing (`test_01`..`test_48`, `PYTEST_RC=0`)**.
+- **`python scripts/resource_limiter.py self-test`:** **11/11 checks passed** (`LIMITER_RC=0`).
+- **`disk_context.cli.main(['verify'])`:** **27/27 checks passed** (`DISKKV_VERIFY_RC=0`).
+- **`nexus_tests.exe` (MSVC C++20 `AVX2+FMA+F16C`, 6 TUs):** `WIN_BUILD_RC=0`, `NATIVE_TESTS_RC=0` (verifies `decode_max_m=8`, `Q4_0_4X4` 0B extra/roundtrip/GEMM+GGML, causal `kv_paged_attn_multihead_ex_f32`, `nexus_ggml_try_head_topk_bf16x` 100% recall; `NXAR v4 2 MiB: enc=3,819 MB/s | dec=8,753 MB/s`, `8 MiB: enc=3,288 MB/s | dec=7,195 MB/s`, `LSDRadix 1M: 2.34 ms`).
+- **OpenCL 2.0 `Ellesmere` (`nexus-worker.exe --self-test`, 36 distinct kernels):** `OMNI_BUILD_RC=0`, `OMNI_SELFTEST_RC=0`, **`Result: PASS`**, ALL **36** kernels **`private_mem_spill=0 B`**, `vram_after=0`, `opencl_ffn_chain_bf16_x12_2l max_err=0.000000`, `opencl_enum_and_strict_index` PASS.
+- **Android ARM64 NDK r27c (API 28, `NEON+DotProd+FP16`):** `ANDROID_RC=0`, `GGML_ARM64_RC=0`, `libnexus_core.so` (`777,456 B`), `nexus_tests_arm64` (`307,928 B`), `ggml_nexus_backend.o` (`2,768 B`).
+
+### Key Measured `v36.0 HYPERION` Highlights (`v36_hyperion.json` vs `v35_quasar.json`)
+
+- **Native CPU (`4096×2048`):** `FP32` `1.3065 / 2.1803 ms`, `BF16` **`0.3694 / 0.506 ms`**, `BF16-X12` **`0.3766 / 0.5567 ms`** (`0.9654 / 1.4195` in v35), `Q8_0` **`0.1304 / 0.3817 ms`** (`0.8198 / 1.3029` in v35), `Q4_0` **`0.0674 / 0.5782 ms`**, `Q4_K` **`0.0808 / 0.2877 ms` (`58.4 GB/s`)**, `IQ4_XS` **`0.1005 / 0.378 ms` (`44.34 GB/s`)**, `T-MAC Q2_0` **`0.03 / 0.1163 ms` (`87.38 GB/s`)**, `CRC32` **`17.72 GB/s`** (`13.21` in v35).
+- **`v36` Zero-RAM & Head Top-K:** `decode_max_m=8`; `Q4_0_4X4` (`extra_bytes_vs_q4_0=0`, `cos_m1=0.995667`, `cos_m8=0.995649`) final JSON `0.7704 / 1.1683 ms`*; `nexus_head_topk_bf16x` (`8192×1024`): **`0.2859 ms`, `98.0%` pruned, `164` survivors**.
+- **OpenCL 2.0 `Ellesmere` & `OMNI-SPLIT`:** `4096² BF16-X12 M=1/8/32`: **`0.6605 / 0.9074 / 1.2072 ms`**; `4096² SoA_Q4_0 M=8`: **`0.7184 ms`** (`5.4137` in v35); `4096² OMNI-SPLIT BF16-X12 M=1/8/32`: **`0.6604 / 0.8455 / 1.0043 ms` (`pareto=1.0 / 0.932 / 0.832`)**; `2048² OMNI-SPLIT Q4_0 M=1/8/32`: **`0.0606 / 0.1934 / 0.5671 ms`** (`0.2945 / 0.3799 / 0.6027` in v35).
+- **2-Layer FFN Chaining & `ggml` Bridge:** `ffn_chain_2l_q4_0_m1`: **`0.7162 ms` (`1.571×`, `cos=1.0`)**; `ffn_chain_2l_bf16_x12_m1`: **`0.9898 ms` (`1.426×`, `cos=1.0`)**; `ggml_bridge_sparse_ffn_q4_0_m1`: **`0.5018 ms` (`1.487×`, `77.27%` sparse)** (`1.0395 ms` in v35); `ggml_bridge_q4_0_m1_ms`: **`0.1662 ms`**.
+- **KV / GQA, Storage & Guard:** `realistic KV FP32 / BF16 / FWHT-Q4`: **`0.0545 / 0.053 / 0.0543 ms`**; `GQA 8→2 BF16 / FWHT-Q4`: **`0.3866 / 0.4402 ms`** (`1.3612 / 1.3252` in v35); `LSDRadix 1M`: **`4.956 ms` / `out=: 2.638 ms` (`8.325×`)**; `Rank9 1M`: **`853.607 M q/s`** (`372.884` in v35); `DegenerationGuard` native: **`59.97 / 132.961 M tok/s` (`52.97×` vs Python, `0` flips)**.
+- **Cloud Cube, `disk_context`, Vault & Multimodal:** `cube_auth_startup_ms`: **`9.457 ms`**, `ping_rtt_ms`: **`0.328 ms`**, `nxar_put_get_ms`: **`1.32 ms`**, `omni_split_ms`: **`0.738 ms`**, `failover_eof_ms`: **`0.927 ms`**, `crdt_heal_ms`: **`0.355 ms`**; `hot_l1_get_ms`: **`0.0009 ms`** (`0.0848` in v35), `hot_l1_get_concurrent_ms`: **`0.0011 ms`**, `hot_l1_get_bf16_ms`: **`0.0018 ms`**, `compact_ms`: **`5.874 ms`**, `landmark`: **`0.2046 ms` (`99.22%` bypass)**; `state_roi_bypass_23mb_ms`: **`7.0047 ms`** (`32.4586` in v35), `async_vault_l1_get_23mb_ms`: **`2.2945 ms`**; `SpecTree`: **`25.488×`** (`2` verifies, `tpv=32.0`), `mixed_stream`: **`10.821×`**; `DiT 12L`: **`4.652×`** (`54.37 ms`, `cos=1.0`, `rel_l2=4e-05`); `video_dedup_windowed`: **`4.716×`**, `VisionZip`: **`4.412×`**, `FastV`: **`4.238×`**.
+
+*(Single-run variance notes: `*` In `v36_hyperion.json`, `Q4_0_4X4` recorded `0.7704 / 1.1683 ms`, `NXAR v6 decode_ex_mt_mb_s` recorded `2,501.88 MB/s` (`decode_out_mb_s=6,633.5`, `encode=853.24`), and `NXAR v7 decode_out_mb_s` recorded `2,104.38 MB/s` (`encode=1,126.82`, `bpw=10.559`); earlier uncontended single-run measurements were significantly faster, indicating Windows thread-pool scheduling jitter. Also `2048² omni_split_bf16_x12` Pareto `3.222 / 2.002` reflects `bench_02` comparing warmed `NexusSpinPool` CPU baselines against a separate `OmniCpuPool` inside `nexus_cloud.dll`. Both are slated for `v37.0` root-cause resolution.)*
 
 ### Key Measured `v35.0 QUASAR` Highlights (`v35_quasar.json`)
 

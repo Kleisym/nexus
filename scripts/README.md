@@ -9,8 +9,11 @@ or any external CLI engine) is allowed to consume.
 - **Windows:** Attaches a real Win32 **Job Object** (`CpuRateControl` hard cap,
   process affinity mask, priority class, `KILL_ON_JOB_CLOSE`, and opt-in commit
   limit via `--hard-ram-cap`).
-- **Linux / macOS:** Applies `os.sched_setaffinity` (where supported), `os.nice`,
-  and opt-in `RLIMIT_AS` (`--hard-ram-cap`).
+- **Linux / macOS / Android:** Applies Linux cgroups v2 (where writable), macOS
+  `taskpolicy`/`vm_stat` awareness, `os.sched_setaffinity` (where supported),
+  `os.nice`, and opt-in `RLIMIT_AS` (`--hard-ram-cap`). Includes
+  `MultiModelBudgetPlan` for partitioning CPU/RAM/VRAM across concurrent model
+  slots in `NexusModelPool`.
 - **All platforms:** Exports matching `NEXUS_CLOUD_ENDPOINTS`, `NEXUS_CPU_THREADS`,
   `NEXUS_CORE_POLICY` (`auto`|`big_only`|`all`), `NEXUS_RAM_MB`, `NEXUS_VRAM_MB`,
   `NEXUS_GPU_MODE`, `NEXUS_GPU_SPLIT`, `NEXUS_DISK_CONTEXT`,
@@ -51,7 +54,7 @@ python scripts/resource_limiter.py env --cpu-threads 4 --vram-mb 2048 --ram-gb 4
 python scripts/resource_limiter.py run --preset gaming_safe -- python -m nexus serve --model ./model.gguf
 python scripts/resource_limiter.py run --cpu-pct 40 --cpu-rate-pct 40 --pin-cores --core-policy big_only --priority below_normal --ram-gb 4 --gpu-mode cpu -- python my_infer.py
 
-# Verify structs, presets, URI formatting, core policy, and child Job Object execution (6/6 checks)
+# Verify structs, presets, URI formatting, core policy, multi-model budgets & child Job Object execution (11/11 checks)
 python scripts/resource_limiter.py self-test
 ```
 

@@ -15,6 +15,7 @@ any ViT, CLIP, SigLIP, or VLM visual encoder:
 
 from __future__ import annotations
 
+import contextvars
 import math
 import time
 from dataclasses import dataclass
@@ -23,6 +24,16 @@ from typing import Any, Mapping, Sequence
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+def _safe_bincount(idx: torch.Tensor, minlength: int, dtype: torch.dtype) -> torch.Tensor:
+    """Count occurrences in 1D index tensor with MPS scatter_add_ fallback."""
+    if idx.device.type != "mps":
+        return torch.bincount(idx, minlength=minlength).to(dtype)
+    counts = torch.zeros(minlength, device=idx.device, dtype=dtype)
+    if idx.numel() > 0:
+        counts.scatter_add_(0, idx, torch.ones_like(idx, dtype=dtype))
+    return counts
 
 
 # ---------------------------------------------------------------------------
@@ -100,7 +111,7 @@ def visionzip_compress(
         assign = sim.argmax(dim=-1)
 
         # Zero-matrix contextual pooling via index_add_ (avoids [k_ctx, rem] allocation).
-        ctx_cnt = torch.bincount(assign, minlength=k_ctx).to(acc_dtype)
+        ctx_cnt = _safe_bincount(assign, minlength=k_ctx, dtype=acc_dtype)
         empty_idx = torch.nonzero(ctx_cnt == 0, as_tuple=False).squeeze(-1)
         out = tokens.new_empty((1, k_dom + k_ctx, d))
         torch.index_select(tokens[0], 0, dom_idx[0], out=out[0, :k_dom])
@@ -315,7 +326,7 @@ def tome_bipartite_merge(
                 out_tok[0, :1].copy_(cls_tok[0])
             if keep_len > 0 and keep_i is not None:
                 torch.index_select(e0, 0, keep_i, out=out_tok[0, cls_len : cls_len + keep_len])
-            dst_cnt = torch.bincount(dst_targets, minlength=dst_len).to(acc_dtype).add_(1.0)
+            dst_cnt = _safe_bincount(dst_targets, minlength=dst_len, dtype=acc_dtype).add_(1.0)
             dst_view = out_tok[0, cls_len + keep_len :]
             if tok_is_acc:
                 dst_view.copy_(o0)
@@ -357,7 +368,7 @@ def tome_bipartite_merge(
             torch.index_select(src_sz_1, 0, keep_i, out=out_sz[0, cls_len : cls_len + keep_len])
         dst_sz_out = out_sz[0, cls_len + keep_len :]
         if size_weights is None:
-            dst_sz_out.copy_(torch.bincount(dst_targets, minlength=dst_len).to(acc_dtype).add_(1.0).unsqueeze(-1))
+            dst_sz_out.copy_(_safe_bincount(dst_targets, minlength=dst_len, dtype=acc_dtype).add_(1.0).unsqueeze(-1))
         else:
             dst_sz_out.copy_(dst_sz_1)
             dst_sz_out.index_add_(0, dst_targets, src_merge_sz)
@@ -765,18 +776,39 @@ def pack_video_windows(
 def reconstruct_frames(packed_tokens: torch.Tensor, metadata: Mapping[str, Any]) -> torch.Tensor:
     """Reconstruct `[T, N, D]` tensor from `temporal_dedup_frames(...)` output."""
     t_len, n_patches, d_dim = metadata["shape"]
+    if t_len == 0:
+        return packed_tokens.new_empty((0, n_patches, d_dim))
     out = packed_tokens.new_empty((t_len, n_patches, d_dim))
-    for t, fm in enumerate(metadata["frames"]):
+    frames = metadata["frames"]
+    # Batch keyframe assignments and group non-keyframe deltas by reference frame.
+    deltas_by_ref: dict[int, list[tuple[int, int, int, torch.Tensor]]] = {}
+    ref_targets: dict[int, list[int]] = {}
+    for t, fm in enumerate(frames):
         off = int(fm["pack_offset"])
         cnt = int(fm["pack_count"])
         if fm["is_keyframe"]:
             out[t].copy_(packed_tokens[off : off + cnt])
         else:
             ref_t = int(fm["ref_frame"])
-            out[t].copy_(out[ref_t])
+            ref_targets.setdefault(ref_t, []).append(t)
             if cnt > 0:
-                idx = fm["patch_indices"].to(device=packed_tokens.device)
-                out[t].index_copy_(0, idx, packed_tokens[off : off + cnt])
+                deltas_by_ref.setdefault(ref_t, []).append((t, off, cnt, fm["patch_indices"]))
+    for ref_t, dst_list in ref_targets.items():
+        if len(dst_list) == 1:
+            out[dst_list[0]].copy_(out[ref_t])
+        else:
+            idx_t = torch.tensor(dst_list, dtype=torch.long, device=packed_tokens.device)
+            out.index_copy_(0, idx_t, out[ref_t : ref_t + 1].expand(len(dst_list), -1, -1))
+    for _ref_t, items in deltas_by_ref.items():
+        row_parts: list[torch.Tensor] = []
+        src_parts: list[torch.Tensor] = []
+        for t, off, cnt, pidx in items:
+            pidx_dev = pidx.to(device=packed_tokens.device, dtype=torch.long)
+            row_parts.append(pidx_dev + (t * n_patches))
+            src_parts.append(packed_tokens[off : off + cnt])
+        flat_dst = torch.cat(row_parts, dim=0)
+        flat_src = torch.cat(src_parts, dim=0)
+        out.view(-1, d_dim).index_copy_(0, flat_dst, flat_src)
     return out
 
 
@@ -888,11 +920,32 @@ class NexusVisionAccelerator:
         self._wrapped_block_count: int = 0
         self._hook_handles: list[Any] = []
         self._hooked_summary: dict[str, int] = {"tome_blocks": 0, "visionzip_encoders": 0, "fastv_layers": 0}
-        self._active_sizes: torch.Tensor | None = None
-        self.last_attn_log_bias: torch.Tensor | None = None
+        # Request/thread-isolated proportional attention state for concurrent pooled requests.
+        self._active_sizes_var: contextvars.ContextVar[torch.Tensor | None] = contextvars.ContextVar(
+            f"nexus_vision_sizes_{id(self)}", default=None
+        )
+        self._last_bias_var: contextvars.ContextVar[torch.Tensor | None] = contextvars.ContextVar(
+            f"nexus_vision_bias_{id(self)}", default=None
+        )
 
         if model is not None and auto_hook and self.enabled:
             self.hook_vlm_or_vit(model)
+
+    @property
+    def _active_sizes(self) -> torch.Tensor | None:
+        return self._active_sizes_var.get()
+
+    @_active_sizes.setter
+    def _active_sizes(self, value: torch.Tensor | None) -> None:
+        self._active_sizes_var.set(value)
+
+    @property
+    def last_attn_log_bias(self) -> torch.Tensor | None:
+        return self._last_bias_var.get()
+
+    @last_attn_log_bias.setter
+    def last_attn_log_bias(self, value: torch.Tensor | None) -> None:
+        self._last_bias_var.set(value)
 
     def reset_stats(self) -> None:
         self._counters = _VisionCounters()

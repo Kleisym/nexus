@@ -314,8 +314,70 @@ void nexus_q4_0_q8_0_gemm_rows_strided_avx2(const uint8_t* w_q4_0,
         return;
     }
 
-    // M > 1: row-tiles outer / m0 chunks inner so M > 8 reads Q4_0 W 1x (L1d hit across chunks!).
+    // M > 1: row-tiles outer. For M > 8 (e.g. M=32) use L1d-friendly K-panel (BK=16 blocks = 512 weights)
+    // so Q4_0 weights are unpacked ONCE per panel and stay strictly inside L1d even at K=8192+!
     uint32_t r = rb;
+    if (M > ActQ8::kMB && M <= 64u && nb >= 16u) {
+        constexpr uint32_t kPanel = 16u;
+        alignas(32) __m256i qw_p[kPanel][4];
+        alignas(32) __m256 wd_p[kPanel];
+        for (; r + 3u < re; r += 4u) {
+            const BlockQ4_0* rp[4];
+            for (uint32_t j = 0u; j < 4u; ++j) rp[j] = w_blks + static_cast<size_t>(r + j) * nb;
+            alignas(32) float acc_all[64][4]{};
+            for (uint32_t b0 = 0u; b0 < nb; b0 += kPanel) {
+                const uint32_t bc = std::min<uint32_t>(kPanel, nb - b0);
+                if (b0 + kPanel < nb) {
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        _mm_prefetch(reinterpret_cast<const char*>(&rp[j][b0 + kPanel]), _MM_HINT_T0);
+                    }
+                }
+                for (uint32_t bi = 0u; bi < bc; ++bi) {
+                    const uint32_t b = b0 + bi;
+                    qw_p[bi][0] = unpack_q4_0_qw_avx2(rp[0][b], m0f);
+                    qw_p[bi][1] = unpack_q4_0_qw_avx2(rp[1][b], m0f);
+                    qw_p[bi][2] = unpack_q4_0_qw_avx2(rp[2][b], m0f);
+                    qw_p[bi][3] = unpack_q4_0_qw_avx2(rp[3][b], m0f);
+                    const __m128 wd4 = load_fp16_4_avx2(rp[0][b].d, rp[1][b].d, rp[2][b].d, rp[3][b].d);
+                    wd_p[bi] = _mm256_insertf128_ps(_mm256_castps128_ps256(wd4), wd4, 1);
+                }
+                for (uint32_t m0 = 0u; m0 < M; m0 += ActQ8::kMB) {
+                    const uint32_t mc = std::min<uint32_t>(ActQ8::kMB, M - m0);
+                    const size_t chunk_base = static_cast<size_t>(m0) * nb + static_cast<size_t>(b0) * mc;
+                    const int8_t* qp = qs_all + chunk_base * 32u;
+                    const float* dp = d_all + chunk_base;
+                    const int32_t* sp4 = sq4_all + chunk_base;
+                    __m256 acc[ActQ8::kMB];
+                    for (uint32_t k = 0u; k < mc; ++k) acc[k] = _mm256_setzero_ps();
+                    for (uint32_t bi = 0u; bi < bc; ++bi, qp += mc * 32u, dp += mc, sp4 += mc) {
+                        const __m256i qw0 = qw_p[bi][0];
+                        const __m256i qw1 = qw_p[bi][1];
+                        const __m256i qw2 = qw_p[bi][2];
+                        const __m256i qw3 = qw_p[bi][3];
+                        const __m256 wd2 = wd_p[bi];
+                        for (uint32_t k = 0u; k < mc; ++k) {
+                            const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qp + k * 32u));
+                            const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qw0, qx), ones16);
+                            const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(qw1, qx), ones16);
+                            const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(qw2, qx), ones16);
+                            const __m256i p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(qw3, qx), ones16);
+                            const __m256i pk = _mm256_sub_epi32(pack4_epi32_avx2(p0, p1, p2, p3), _mm256_set1_epi32(sp4[k]));
+                            acc[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pk), _mm256_mul_ps(wd2, _mm256_set1_ps(dp[k])), acc[k]);
+                        }
+                    }
+                    for (uint32_t k = 0u; k < mc; ++k) {
+                        const __m128 sum4 = _mm_add_ps(_mm256_castps256_ps128(acc[k]), _mm256_extractf128_ps(acc[k], 1));
+                        const __m128 prev = _mm_loadu_ps(acc_all[m0 + k]);
+                        _mm_storeu_ps(acc_all[m0 + k], _mm_add_ps(prev, sum4));
+                    }
+                }
+            }
+            const uint32_t ycol = y_col_off + r;
+            for (uint32_t m = 0u; m < M; ++m) {
+                _mm_storeu_ps(y_f32 + static_cast<size_t>(m) * y_stride_cols + ycol, _mm_loadu_ps(acc_all[m]));
+            }
+        }
+    }
     for (; r + 3u < re; r += 4u) {
         const BlockQ4_0* rp[4];
         for (uint32_t j = 0u; j < 4u; ++j) rp[j] = w_blks + static_cast<size_t>(r + j) * nb;
@@ -488,6 +550,81 @@ void nexus_q8_0_q8_0_gemm_rows_strided_avx2(const uint8_t* w_q8_0,
     const uint32_t m_full = M & ~(ActQ8::kMB - 1u);
     const uint32_t m_tail = M - m_full;
     if (m_full > 0u) {
+        if (m_full >= 16u && M <= 64u && nb >= 16u) {
+            // K-panel tiled Q8_0 for M=16..64: decodes abs_epi8(wi) and fp16 scale ONCE per panel
+            // and keeps 1.1 KiB panel resident in L1d even at K=8192+!
+            constexpr uint32_t kPanel = 16u;
+            alignas(32) __m256i wi_p[kPanel];
+            alignas(32) __m256i aw_p[kPanel];
+            alignas(32) float dw_p[kPanel];
+            for (uint32_t r = rb; r < re; ++r) {
+                const BlockQ8_0* rp = w_blks + static_cast<size_t>(r) * nb;
+                const uint32_t ycol = y_col_off + r;
+                float acc_all[64]{};
+                for (uint32_t b0 = 0u; b0 < nb; b0 += kPanel) {
+                    const uint32_t bc = std::min<uint32_t>(kPanel, nb - b0);
+                    if (b0 + kPanel < nb) {
+                        _mm_prefetch(reinterpret_cast<const char*>(&rp[b0 + kPanel]), _MM_HINT_T0);
+                    }
+                    for (uint32_t bi = 0u; bi < bc; ++bi) {
+                        const uint32_t b = b0 + bi;
+                        const __m256i wi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rp[b].qs));
+                        wi_p[bi] = wi;
+                        aw_p[bi] = _mm256_abs_epi8(wi);
+                        dw_p[bi] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(rp[b].d))));
+                    }
+                    for (uint32_t m0 = 0u; m0 < m_full; m0 += ActQ8::kMB) {
+                        const size_t chunk_base = static_cast<size_t>(m0) * nb + static_cast<size_t>(b0) * 8u;
+                        const int8_t* qp = qs_all + chunk_base * 32u;
+                        const float* dp = d_all + chunk_base;
+                        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+                        __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
+                        __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
+                        for (uint32_t bi = 0u; bi < bc; ++bi, qp += 256u, dp += 8u) {
+                            const __m256i wi = wi_p[bi];
+                            const __m256i aw = aw_p[bi];
+                            const float dw = dw_p[bi];
+                            #define Q8_PNL_MR8(k) do { \
+                                const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qp + (k) * 32u)); \
+                                const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(qx, wi)), ones16); \
+                                a##k = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(dw * dp[(k)]), a##k); \
+                            } while (0)
+                            Q8_PNL_MR8(0); Q8_PNL_MR8(1); Q8_PNL_MR8(2); Q8_PNL_MR8(3);
+                            Q8_PNL_MR8(4); Q8_PNL_MR8(5); Q8_PNL_MR8(6); Q8_PNL_MR8(7);
+                            #undef Q8_PNL_MR8
+                        }
+                        acc_all[m0 + 0u] += hsum256_ps(a0);
+                        acc_all[m0 + 1u] += hsum256_ps(a1);
+                        acc_all[m0 + 2u] += hsum256_ps(a2);
+                        acc_all[m0 + 3u] += hsum256_ps(a3);
+                        acc_all[m0 + 4u] += hsum256_ps(a4);
+                        acc_all[m0 + 5u] += hsum256_ps(a5);
+                        acc_all[m0 + 6u] += hsum256_ps(a6);
+                        acc_all[m0 + 7u] += hsum256_ps(a7);
+                    }
+                    if (m_tail > 0u) {
+                        const size_t chunk_base = static_cast<size_t>(m_full) * nb + static_cast<size_t>(b0) * m_tail;
+                        const int8_t* qp = qs_all + chunk_base * 32u;
+                        const float* dp = d_all + chunk_base;
+                        for (uint32_t bi = 0u; bi < bc; ++bi, qp += m_tail * 32u, dp += m_tail) {
+                            const __m256i wi = wi_p[bi];
+                            const __m256i aw = aw_p[bi];
+                            const float dw = dw_p[bi];
+                            for (uint32_t k = 0u; k < m_tail; ++k) {
+                                const __m256i qx = _mm256_load_si256(reinterpret_cast<const __m256i*>(qp + k * 32u));
+                                const int32_t p32 = hsum256_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(qx, wi)), ones16));
+                                acc_all[m_full + k] += static_cast<float>(p32) * (dw * dp[k]);
+                            }
+                        }
+                    }
+                }
+                for (uint32_t m = 0u; m < M; ++m) {
+                    y_f32[static_cast<size_t>(m) * y_stride_cols + ycol] = acc_all[m];
+                }
+            }
+            return;
+        }
         for (uint32_t r = rb; r < re; ++r) {
             const BlockQ8_0* rp = w_blks + static_cast<size_t>(r) * nb;
             const uint32_t ycol = y_col_off + r;

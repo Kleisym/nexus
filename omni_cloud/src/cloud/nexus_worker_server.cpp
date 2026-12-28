@@ -1,13 +1,42 @@
+#include <algorithm>
+#include <cstdint>
+
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+using NexusSrvSock = SOCKET;
+static constexpr NexusSrvSock kSrvInvalidSock = INVALID_SOCKET;
+static inline void nexus_srv_close_sock(NexusSrvSock s) noexcept { ::closesocket(s); }
+static inline void nexus_srv_shutdown_sock(NexusSrvSock s) noexcept { ::shutdown(s, SD_BOTH); }
+static inline void nexus_srv_pause() noexcept { _mm_pause(); }
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+static inline void nexus_srv_pause() noexcept { _mm_pause(); }
+#elif defined(__aarch64__) || defined(__arm__)
+static inline void nexus_srv_pause() noexcept { asm volatile("yield" ::: "memory"); }
+#else
+static inline void nexus_srv_pause() noexcept {}
+#endif
+using NexusSrvSock = int;
+static constexpr NexusSrvSock kSrvInvalidSock = -1;
+static inline void nexus_srv_close_sock(NexusSrvSock s) noexcept { ::close(s); }
+static inline void nexus_srv_shutdown_sock(NexusSrvSock s) noexcept { ::shutdown(s, SHUT_RDWR); }
+#endif
 
 #include "cloud/nexus_worker_server.hpp"
 
@@ -41,24 +70,34 @@ inline float bf16_u16_to_f32_scalar(uint16_t u) noexcept {
     return f;
 }
 
-bool recv_exact_sock(SOCKET s, void* dst, size_t n) noexcept {
+bool recv_exact_sock(NexusSrvSock s, void* dst, size_t n) noexcept {
     auto* p = static_cast<uint8_t*>(dst);
     size_t got = 0;
     while (got < n) {
-        const int want = static_cast<int>(std::min<size_t>(n - got, 1u << 20));
-        const int r = ::recv(s, reinterpret_cast<char*>(p + got), want, 0);
+        const size_t want = std::min<size_t>(n - got, 1u << 20);
+#ifdef _WIN32
+        const int r = ::recv(s, reinterpret_cast<char*>(p + got), static_cast<int>(want), 0);
+#else
+        const ssize_t r = ::recv(s, p + got, want, 0);
+#endif
         if (r <= 0) return false;
         got += static_cast<size_t>(r);
     }
     return true;
 }
 
-bool send_exact_sock(SOCKET s, const void* src, size_t n) noexcept {
+bool send_exact_sock(NexusSrvSock s, const void* src, size_t n) noexcept {
     const auto* p = static_cast<const uint8_t*>(src);
     size_t sent = 0;
     while (sent < n) {
-        const int want = static_cast<int>(std::min<size_t>(n - sent, 1u << 20));
-        const int r = ::send(s, reinterpret_cast<const char*>(p + sent), want, 0);
+        const size_t want = std::min<size_t>(n - sent, 1u << 20);
+#ifdef _WIN32
+        const int r = ::send(s, reinterpret_cast<const char*>(p + sent), static_cast<int>(want), 0);
+#elif defined(MSG_NOSIGNAL)
+        const ssize_t r = ::send(s, p + sent, want, MSG_NOSIGNAL);
+#else
+        const ssize_t r = ::send(s, p + sent, want, 0);
+#endif
         if (r <= 0) return false;
         sent += static_cast<size_t>(r);
     }
@@ -134,7 +173,7 @@ public:
 
         const uint32_t nw = static_cast<uint32_t>(threads_.size());
         while (done_workers_.load(std::memory_order_acquire) < nw) {
-            _mm_pause();
+            nexus_srv_pause();
         }
         cur_fn_ = nullptr;
         cur_ctx_ = nullptr;
@@ -150,7 +189,7 @@ private:
                 for (int sp = 0; sp < 4000; ++sp) {
                     cur = epoch_.load(std::memory_order_acquire);
                     if (cur != seen) break;
-                    _mm_pause();
+                    nexus_srv_pause();
                 }
             }
             if (cur == seen) {
@@ -221,17 +260,24 @@ struct Nxc2WorkerServer::Impl {
     // Networking & SHM state
     std::atomic<bool> running{false};
     bool wsa_started = false;
-    SOCKET listen_sock = INVALID_SOCKET;
+    NexusSrvSock listen_sock = kSrvInvalidSock;
     uint16_t bound_port = 0;
     std::thread accept_thread;
     std::mutex client_mu;
-    std::vector<SOCKET> client_socks;
+    std::vector<NexusSrvSock> client_socks;
     std::vector<std::thread> client_threads;
 
+#ifdef _WIN32
     HANDLE shm_map = nullptr;
     void* shm_view = nullptr;
     HANDLE shm_req_ev = nullptr;
     HANDLE shm_rsp_ev = nullptr;
+#else
+    int shm_fd = -1;
+    std::string shm_posix_name;
+    void* shm_view = nullptr;
+    size_t shm_size = 0;
+#endif
     std::thread shm_thread;
 
     // Telemetry
@@ -306,31 +352,43 @@ struct Nxc2WorkerServer::Impl {
     void run_expert_gate_up(const uint8_t* gate_p, const uint8_t* up_p,
                             const float* const* x_ptrs, float* const* inter_ptrs,
                             int n_toks, int H, int ffn_begin, int ffn_end) const noexcept {
+#if defined(NEXUS_ENABLE_AVX512_KERNELS)
         if (simd_level >= 2u) {
             kernels::nexus_x12_expert_gate_up_swiglu_batch_avx512(
                 gate_p, up_p, x_ptrs, inter_ptrs, n_toks, H, ffn_begin, ffn_end);
-        } else if (simd_level == 1u) {
+            return;
+        }
+#endif
+#if defined(NEXUS_ENABLE_AVX2_KERNELS) || defined(_WIN32)
+        if (simd_level >= 1u) {
             kernels::nexus_x12_expert_gate_up_swiglu_batch_avx2(
                 gate_p, up_p, x_ptrs, inter_ptrs, n_toks, H, ffn_begin, ffn_end);
-        } else {
-            kernels::nexus_x12_expert_gate_up_swiglu_batch_scalar(
-                gate_p, up_p, x_ptrs, inter_ptrs, n_toks, H, ffn_begin, ffn_end);
+            return;
         }
+#endif
+        kernels::nexus_x12_expert_gate_up_swiglu_batch_scalar(
+            gate_p, up_p, x_ptrs, inter_ptrs, n_toks, H, ffn_begin, ffn_end);
     }
 
     void run_expert_down(const uint8_t* down_p, const float* const* inter_ptrs,
                          const float* w_ptrs, float* const* y_ptrs,
                          int n_toks, int ffn, int h_begin, int h_end, bool overwrite) const noexcept {
+#if defined(NEXUS_ENABLE_AVX512_KERNELS)
         if (simd_level >= 2u) {
             kernels::nexus_x12_expert_down_batch_avx512(
                 down_p, inter_ptrs, w_ptrs, y_ptrs, n_toks, ffn, h_begin, h_end, overwrite);
-        } else if (simd_level == 1u) {
+            return;
+        }
+#endif
+#if defined(NEXUS_ENABLE_AVX2_KERNELS) || defined(_WIN32)
+        if (simd_level >= 1u) {
             kernels::nexus_x12_expert_down_batch_avx2(
                 down_p, inter_ptrs, w_ptrs, y_ptrs, n_toks, ffn, h_begin, h_end, overwrite);
-        } else {
-            kernels::nexus_x12_expert_down_batch_scalar(
-                down_p, inter_ptrs, w_ptrs, y_ptrs, n_toks, ffn, h_begin, h_end, overwrite);
+            return;
         }
+#endif
+        kernels::nexus_x12_expert_down_batch_scalar(
+            down_p, inter_ptrs, w_ptrs, y_ptrs, n_toks, ffn, h_begin, h_end, overwrite);
     }
 
     void handle_packet(const Nxc2Header& req,
@@ -637,7 +695,7 @@ struct Nxc2WorkerServer::Impl {
         rsp.status = static_cast<uint16_t>(Nxc2Status::BadPayload);
     }
 
-    void handle_tcp_client(SOCKET s) {
+    void handle_tcp_client(NexusSrvSock s) {
         const int one = 1;
         ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
         const int buf_sz = 4 * 1024 * 1024;
@@ -662,15 +720,19 @@ struct Nxc2WorkerServer::Impl {
             if (!send_exact_sock(s, &rsp, sizeof(rsp))) break;
             if (!rsp_buf.empty() && !send_exact_sock(s, rsp_buf.data(), rsp_buf.size())) break;
         }
-        ::closesocket(s);
+        nexus_srv_close_sock(s);
     }
 
     void accept_loop() {
         while (running.load(std::memory_order_acquire)) {
             sockaddr_in peer{};
+#ifdef _WIN32
             int peer_len = sizeof(peer);
-            SOCKET cs = ::accept(listen_sock, reinterpret_cast<sockaddr*>(&peer), &peer_len);
-            if (cs == INVALID_SOCKET) {
+#else
+            socklen_t peer_len = sizeof(peer);
+#endif
+            NexusSrvSock cs = ::accept(listen_sock, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+            if (cs == kSrvInvalidSock) {
                 if (!running.load(std::memory_order_acquire)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
@@ -695,12 +757,16 @@ struct Nxc2WorkerServer::Impl {
                 for (int sp = 0; sp < 4000; ++sp) {
                     cur = ctrl->req_seq.load(std::memory_order_acquire);
                     if (cur != last_seq || !running.load(std::memory_order_acquire)) break;
-                    _mm_pause();
+                    nexus_srv_pause();
                 }
             }
             if (!running.load(std::memory_order_acquire)) break;
             if (cur == last_seq) {
+#ifdef _WIN32
                 WaitForSingleObject(shm_req_ev, 50);
+#else
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+#endif
                 continue;
             }
             last_seq = cur;
@@ -725,7 +791,9 @@ struct Nxc2WorkerServer::Impl {
             }
             ctrl->rsp_hdr = rsp;
             ctrl->rsp_seq.store(cur, std::memory_order_release);
+#ifdef _WIN32
             SetEvent(shm_rsp_ev);
+#endif
         }
         ctrl->worker_alive.store(0u, std::memory_order_release);
     }
@@ -774,6 +842,7 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
 
     // Optional TCP listener
     if (cfg.tcp_port > 0u || cfg.tcp_ephemeral) {
+#ifdef _WIN32
         WSADATA wsa{};
         if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
             if (err_out) *err_out = "WSAStartup failed";
@@ -781,8 +850,9 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
             return false;
         }
         impl_->wsa_started = true;
+#endif
         impl_->listen_sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (impl_->listen_sock == INVALID_SOCKET) {
+        if (impl_->listen_sock == kSrvInvalidSock) {
             if (err_out) *err_out = "socket() failed";
             stop();
             return false;
@@ -804,7 +874,11 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
             return false;
         }
         sockaddr_in bound{};
+#ifdef _WIN32
         int blen = sizeof(bound);
+#else
+        socklen_t blen = sizeof(bound);
+#endif
         if (::getsockname(impl_->listen_sock, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
             impl_->bound_port = ntohs(bound.sin_port);
         } else {
@@ -813,9 +887,10 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
         impl_->accept_thread = std::thread([this]() { impl_->accept_loop(); });
     }
 
-    // Optional Win32 Shared-Memory zero-copy mailbox (`Local\NexusCloudShm_<shm_name>`)
+    // Optional Shared-Memory zero-copy mailbox
     if (!cfg.shm_name.empty()) {
         const size_t total_shm = sizeof(Nxc2ShmControl) + 2ull * kNxc2ShmMaxPayloadBytes;
+#ifdef _WIN32
         const std::string map_name = "Local\\NexusCloudShm_" + cfg.shm_name;
         const std::string ev_req_name = "Local\\NexusCloudReq_" + cfg.shm_name;
         const std::string ev_rsp_name = "Local\\NexusCloudRsp_" + cfg.shm_name;
@@ -848,6 +923,35 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
             stop();
             return false;
         }
+#else
+        const std::string map_name = "/nexus_shm_" + cfg.shm_name;
+        impl_->shm_fd = ::shm_open(map_name.c_str(), O_CREAT | O_RDWR, 0600);
+        if (impl_->shm_fd < 0) {
+            if (err_out) *err_out = "shm_open failed for " + map_name;
+            stop();
+            return false;
+        }
+        impl_->shm_posix_name = map_name;
+        if (::ftruncate(impl_->shm_fd, static_cast<off_t>(total_shm)) != 0) {
+            if (err_out) *err_out = "ftruncate failed for " + map_name;
+            stop();
+            return false;
+        }
+        void* view = ::mmap(nullptr, total_shm, PROT_READ | PROT_WRITE, MAP_SHARED, impl_->shm_fd, 0);
+        if (view == MAP_FAILED) {
+            if (err_out) *err_out = "mmap failed for " + map_name;
+            stop();
+            return false;
+        }
+        impl_->shm_view = view;
+        impl_->shm_size = total_shm;
+        std::memset(impl_->shm_view, 0, sizeof(Nxc2ShmControl));
+        auto* ctrl = new (impl_->shm_view) Nxc2ShmControl();
+        ctrl->magic = kNxc2ShmMagic;
+        ctrl->version = kNxc2Version;
+        ctrl->max_payload_bytes = kNxc2ShmMaxPayloadBytes;
+        ctrl->worker_alive.store(1u, std::memory_order_release);
+#endif
         impl_->shm_thread = std::thread([this]() { impl_->shm_loop(); });
     }
 
@@ -856,9 +960,9 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
 
 void Nxc2WorkerServer::stop() noexcept {
     impl_->running.store(false, std::memory_order_release);
-    if (impl_->listen_sock != INVALID_SOCKET) {
-        ::closesocket(impl_->listen_sock);
-        impl_->listen_sock = INVALID_SOCKET;
+    if (impl_->listen_sock != kSrvInvalidSock) {
+        nexus_srv_close_sock(impl_->listen_sock);
+        impl_->listen_sock = kSrvInvalidSock;
     }
     if (impl_->accept_thread.joinable()) {
         impl_->accept_thread.join();
@@ -867,10 +971,10 @@ void Nxc2WorkerServer::stop() noexcept {
         std::vector<std::thread> to_join;
         {
             std::lock_guard<std::mutex> lk(impl_->client_mu);
-            for (SOCKET cs : impl_->client_socks) {
-                if (cs != INVALID_SOCKET) {
-                    ::shutdown(cs, SD_BOTH);
-                    ::closesocket(cs);
+            for (NexusSrvSock cs : impl_->client_socks) {
+                if (cs != kSrvInvalidSock) {
+                    nexus_srv_shutdown_sock(cs);
+                    nexus_srv_close_sock(cs);
                 }
             }
             impl_->client_socks.clear();
@@ -880,12 +984,15 @@ void Nxc2WorkerServer::stop() noexcept {
             if (t.joinable()) t.join();
         }
     }
+#ifdef _WIN32
     if (impl_->shm_req_ev) {
         SetEvent(impl_->shm_req_ev);
     }
+#endif
     if (impl_->shm_thread.joinable()) {
         impl_->shm_thread.join();
     }
+#ifdef _WIN32
     if (impl_->shm_view) {
         UnmapViewOfFile(impl_->shm_view);
         impl_->shm_view = nullptr;
@@ -902,11 +1009,28 @@ void Nxc2WorkerServer::stop() noexcept {
         CloseHandle(impl_->shm_rsp_ev);
         impl_->shm_rsp_ev = nullptr;
     }
+#else
+    if (impl_->shm_view) {
+        ::munmap(impl_->shm_view, impl_->shm_size);
+        impl_->shm_view = nullptr;
+        impl_->shm_size = 0;
+    }
+    if (impl_->shm_fd >= 0) {
+        ::close(impl_->shm_fd);
+        impl_->shm_fd = -1;
+    }
+    if (!impl_->shm_posix_name.empty()) {
+        ::shm_unlink(impl_->shm_posix_name.c_str());
+        impl_->shm_posix_name.clear();
+    }
+#endif
     impl_->pool.stop();
+#ifdef _WIN32
     if (impl_->wsa_started) {
         WSACleanup();
         impl_->wsa_started = false;
     }
+#endif
 }
 
 bool Nxc2WorkerServer::is_running() const noexcept {

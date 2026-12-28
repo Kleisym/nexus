@@ -24,7 +24,9 @@ import ctypes
 import json
 import math
 import os
+import platform
 import shlex
+import shutil
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
@@ -64,9 +66,12 @@ _JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 
 _JOB_INFO_EXTENDED_LIMIT = 9
+_JOB_INFO_GROUP_AFFINITY = 14
 _JOB_INFO_CPU_RATE_CONTROL = 15
 _JOB_CPU_RATE_ENABLE = 0x00000001
+_JOB_CPU_RATE_WEIGHT_BASED = 0x00000002
 _JOB_CPU_RATE_HARD_CAP = 0x00000004
+_IN_PROCESS_JOB_HANDLES: list[int] = []
 
 
 # ---------------------------------------------------------------------------
@@ -127,6 +132,13 @@ if sys.platform == "win32":
             ("CpuRate", wintypes.DWORD),
         ]
 
+    class _GROUP_AFFINITY(ctypes.Structure):
+        _fields_ = [
+            ("Mask", ctypes.c_size_t),
+            ("Group", wintypes.WORD),
+            ("Reserved", wintypes.WORD * 3),
+        ]
+
 
 # ---------------------------------------------------------------------------
 # Data Models
@@ -145,6 +157,7 @@ class ResourceBudget:
 
     ram_mb: Optional[int] = None
     hard_ram_cap: bool = False
+    hard_vas_cap: bool = False
 
     gpu_mode: str = "auto"
     gpu_device: int = 0
@@ -156,6 +169,13 @@ class ResourceBudget:
     kv_ram_pages: Optional[int] = None
     kv_vault_dir: Optional[str] = None
     disk_tier_dir: Optional[str] = None
+
+    model_id: Optional[str] = None
+    global_ram_budget_bytes: Optional[int] = None
+    disk_quota_bytes: Optional[int] = None
+    max_l1_bytes: Optional[int] = None
+    cpu_weight: Optional[int] = None
+    io_max: Optional[str] = None
 
     def validate(self) -> None:
         if self.cpu_pct is not None and not (1.0 <= float(self.cpu_pct) <= 100.0):
@@ -169,12 +189,20 @@ class ResourceBudget:
                 raise ValueError(f"cpu_cores indices must be >= 0, got {self.cpu_cores}")
         if self.cpu_rate_pct is not None and not (1.0 <= float(self.cpu_rate_pct) <= 100.0):
             raise ValueError(f"cpu_rate_pct must be in [1, 100], got {self.cpu_rate_pct}")
+        if self.cpu_weight is not None and not (1 <= int(self.cpu_weight) <= 10000):
+            raise ValueError(f"cpu_weight must be in [1, 10000], got {self.cpu_weight}")
         if self.priority not in VALID_PRIORITIES:
             raise ValueError(f"priority must be one of {VALID_PRIORITIES}, got {self.priority!r}")
         if str(self.core_policy).strip().lower() not in VALID_CORE_POLICIES:
             raise ValueError(f"core_policy must be one of {VALID_CORE_POLICIES}, got {self.core_policy!r}")
         if self.ram_mb is not None and int(self.ram_mb) < 64:
             raise ValueError(f"ram_mb must be >= 64, got {self.ram_mb}")
+        if self.global_ram_budget_bytes is not None and int(self.global_ram_budget_bytes) < 0:
+            raise ValueError(f"global_ram_budget_bytes must be >= 0, got {self.global_ram_budget_bytes}")
+        if self.disk_quota_bytes is not None and int(self.disk_quota_bytes) < 0:
+            raise ValueError(f"disk_quota_bytes must be >= 0, got {self.disk_quota_bytes}")
+        if self.max_l1_bytes is not None and int(self.max_l1_bytes) < 0:
+            raise ValueError(f"max_l1_bytes must be >= 0, got {self.max_l1_bytes}")
         if self.gpu_mode not in VALID_GPU_MODES:
             raise ValueError(f"gpu_mode must be one of {VALID_GPU_MODES}, got {self.gpu_mode!r}")
         if int(self.gpu_device) < 0:
@@ -211,6 +239,7 @@ class ResolvedBudget:
     core_policy: str
     ram_mb: Optional[int]
     hard_ram_cap: bool
+    hard_vas_cap: bool
     gpu_mode: str
     gpu_device: int
     vram_mb: Optional[int]
@@ -221,10 +250,48 @@ class ResolvedBudget:
     kv_vault_dir: Optional[str]
     disk_tier_dir: Optional[str]
     cloud_endpoints: str
+    model_id: Optional[str] = None
+    global_ram_budget_bytes: Optional[int] = None
+    disk_quota_bytes: Optional[int] = None
+    max_l1_bytes: Optional[int] = None
+    cpu_weight: Optional[int] = None
+    io_max: Optional[str] = None
     notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass
+class MultiModelBudgetPlan:
+    """Validated concurrent multi-model slice plan with disjoint P/E core partitioning."""
+
+    host_reserve_ram_mb: int
+    host_reserve_vram_mb: int
+    host_reserve_cores: int
+    slices: dict[str, ResourceBudget]
+    resolved: dict[str, ResolvedBudget]
+    total_ram_mb: int
+    total_vram_mb: int
+    total_cpu_rate_pct: float
+    total_disk_quota_bytes: int
+    cpu_oversubscribed: bool
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "host_reserve_ram_mb": self.host_reserve_ram_mb,
+            "host_reserve_vram_mb": self.host_reserve_vram_mb,
+            "host_reserve_cores": self.host_reserve_cores,
+            "total_ram_mb": self.total_ram_mb,
+            "total_vram_mb": self.total_vram_mb,
+            "total_cpu_rate_pct": self.total_cpu_rate_pct,
+            "total_disk_quota_bytes": self.total_disk_quota_bytes,
+            "cpu_oversubscribed": self.cpu_oversubscribed,
+            "slices": {k: v.to_dict() for k, v in self.slices.items()},
+            "resolved": {k: v.to_dict() for k, v in self.resolved.items()},
+            "warnings": list(self.warnings),
+        }
 
 
 PRESETS: dict[str, str] = {
@@ -239,8 +306,78 @@ PRESETS: dict[str, str] = {
 # ---------------------------------------------------------------------------
 # Host Detection & Optional NEXUS Integration
 # ---------------------------------------------------------------------------
+def _is_android() -> bool:
+    return bool(os.environ.get("ANDROID_ROOT")) or Path("/system/build.prop").is_file()
+
+
+def _detect_cpu_isa() -> str:
+    mach = platform.machine().strip().lower()
+    if mach in ("arm64", "aarch64", "armv8l", "armv7l", "arm"):
+        return "neon"
+    if mach in ("x86_64", "amd64", "x64"):
+        return "avx2"
+    return "auto"
+
+
+def _read_linux_cgroup_mem_mb() -> tuple[Optional[int], Optional[int]]:
+    cg_max = Path("/sys/fs/cgroup/memory.max")
+    cg_cur = Path("/sys/fs/cgroup/memory.current")
+    if not cg_max.is_file():
+        return None, None
+    try:
+        raw_max = cg_max.read_text(encoding="ascii").strip()
+        if not raw_max or raw_max == "max":
+            return None, None
+        max_b = int(raw_max)
+        cur_b = int(cg_cur.read_text(encoding="ascii").strip()) if cg_cur.is_file() else 0
+        if max_b > 0:
+            return max(1, max_b // (1024 * 1024)), max(1, max(0, max_b - cur_b) // (1024 * 1024))
+    except Exception:
+        pass
+    return None, None
+
+
+def _detect_linux_cgroup_cpus() -> Optional[int]:
+    cg_cpu = Path("/sys/fs/cgroup/cpu.max")
+    if not cg_cpu.is_file():
+        return None
+    try:
+        parts = cg_cpu.read_text(encoding="ascii").strip().split()
+        if len(parts) >= 2 and parts[0] != "max":
+            quota = int(parts[0])
+            period = max(1, int(parts[1]))
+            if quota > 0:
+                return max(1, int(math.ceil(float(quota) / float(period))))
+    except Exception:
+        pass
+    return None
+
+
+def _detect_macos_avail_mb(total_mb: int) -> int:
+    try:
+        out = subprocess.check_output(["vm_stat"], text=True, timeout=3)
+        page_sz = 4096
+        avail_pages = 0
+        for line in out.splitlines():
+            ls = line.strip()
+            if "page size of" in ls:
+                tokens = ls.split()
+                for idx, tok in enumerate(tokens):
+                    if tok == "of" and idx + 1 < len(tokens):
+                        page_sz = int(tokens[idx + 1])
+                        break
+            elif ls.startswith(("Pages free:", "Pages inactive:", "Pages speculative:", "Pages purgeable:")):
+                val = ls.split(":", 1)[1].strip().rstrip(".")
+                avail_pages += int(val)
+        if avail_pages > 0:
+            return max(1, min(total_mb, (avail_pages * page_sz) // (1024 * 1024)))
+    except Exception:
+        pass
+    return max(1, total_mb // 2)
+
+
 def _detect_ram_mb() -> tuple[int, int]:
-    """Return (total_ram_mb, avail_ram_mb) using stdlib/OS APIs only."""
+    """Return (total_ram_mb, avail_ram_mb) using container-aware stdlib/OS APIs only."""
     if sys.platform == "win32":
         try:
             ms = _MEMORYSTATUSEX()
@@ -265,14 +402,21 @@ def _detect_ram_mb() -> tuple[int, int]:
                 elif line.startswith("MemAvailable:"):
                     avail_kb = int(line.split()[1])
             if total_kb > 0:
-                return max(1, total_kb // 1024), max(1, (avail_kb or total_kb // 2) // 1024)
+                tot_mb = max(1, total_kb // 1024)
+                av_mb = max(1, (avail_kb or total_kb // 2) // 1024)
+                cg_tot, cg_av = _read_linux_cgroup_mem_mb()
+                if cg_tot is not None and cg_tot < tot_mb:
+                    tot_mb = cg_tot
+                if cg_av is not None and cg_av < av_mb:
+                    av_mb = cg_av
+                return tot_mb, av_mb
         except Exception:
             pass
     elif sys.platform == "darwin":
         try:
             out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip()
             total_mb = max(1, int(out) // (1024 * 1024))
-            return total_mb, total_mb // 2
+            return total_mb, _detect_macos_avail_mb(total_mb)
         except Exception:
             pass
     return 16384, 8192
@@ -310,11 +454,31 @@ def _probe_nexus() -> dict[str, Any]:
 
 def detect_host_resources() -> dict[str, Any]:
     total_mb, avail_mb = _detect_ram_mb()
+    cpu_count = max(1, int(os.cpu_count() or 1))
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            aff = os.sched_getaffinity(0)
+            if aff:
+                cpu_count = max(1, min(cpu_count, len(aff)))
+        except OSError:
+            pass
+    if sys.platform.startswith("linux"):
+        cg_cpus = _detect_linux_cgroup_cpus()
+        if cg_cpus is not None:
+            cpu_count = max(1, min(cpu_count, cg_cpus))
+    free_disk_bytes = 0
+    try:
+        free_disk_bytes = int(shutil.disk_usage(Path.cwd()).free)
+    except OSError:
+        pass
     return {
         "platform": sys.platform,
-        "cpu_count": max(1, int(os.cpu_count() or 1)),
+        "is_android": _is_android(),
+        "isa": _detect_cpu_isa(),
+        "cpu_count": cpu_count,
         "ram_total_mb": total_mb,
         "ram_avail_mb": avail_mb,
+        "free_disk_bytes": free_disk_bytes,
         "nexus": _probe_nexus(),
     }
 
@@ -410,9 +574,11 @@ def build_cloud_endpoints(
     vram_mb: Optional[int] = None,
     gpu_split: Optional[str] = None,
     disk_tier_dir: Optional[str] = None,
+    cpu_isa: Optional[str] = None,
 ) -> str:
-    """Build exact `nexus_cloud_create(...)` endpoint CSV matching the C++ parser."""
-    cpu_ep = f"cpu://avx2:{max(1, int(cpu_threads))}"
+    """Build arch-aware `nexus_cloud_create(...)` endpoint CSV matching the C++ parser."""
+    isa = str(cpu_isa).strip().lower() if cpu_isa else _detect_cpu_isa()
+    cpu_ep = f"cpu://{isa}:{max(1, int(cpu_threads))}"
     if ram_mb is not None and int(ram_mb) >= 8:
         cpu_ep += f"?ram_mb={int(ram_mb)}"
 
@@ -483,6 +649,9 @@ def resolve_budget(
         gpu_split = str(budget.gpu_split or "auto").strip().lower()
 
     kv_ram_pages = 0 if (budget.zero_ram_kv and budget.kv_ram_pages is None) else budget.kv_ram_pages
+    core_policy = str(budget.core_policy).strip().lower()
+    if core_policy == "auto" and (info.get("is_android") or _is_android()):
+        core_policy = "big_only"
 
     endpoints = build_cloud_endpoints(
         gpu_mode=budget.gpu_mode,
@@ -492,6 +661,7 @@ def resolve_budget(
         vram_mb=vram_mb,
         gpu_split=gpu_split,
         disk_tier_dir=budget.disk_tier_dir,
+        cpu_isa=str(info.get("isa")) if info.get("isa") else None,
     )
 
     return ResolvedBudget(
@@ -503,9 +673,10 @@ def resolve_budget(
         cpu_cores=cpu_cores,
         cpu_rate_pct=float(budget.cpu_rate_pct) if budget.cpu_rate_pct is not None else None,
         priority=budget.priority,
-        core_policy=str(budget.core_policy).strip().lower(),
+        core_policy=core_policy,
         ram_mb=ram_mb,
         hard_ram_cap=bool(budget.hard_ram_cap),
+        hard_vas_cap=bool(budget.hard_vas_cap),
         gpu_mode=budget.gpu_mode,
         gpu_device=int(budget.gpu_device),
         vram_mb=vram_mb,
@@ -516,7 +687,146 @@ def resolve_budget(
         kv_vault_dir=budget.kv_vault_dir,
         disk_tier_dir=budget.disk_tier_dir,
         cloud_endpoints=endpoints,
+        model_id=str(budget.model_id) if budget.model_id else None,
+        global_ram_budget_bytes=(
+            int(budget.global_ram_budget_bytes)
+            if budget.global_ram_budget_bytes is not None
+            else None
+        ),
+        disk_quota_bytes=(
+            int(budget.disk_quota_bytes) if budget.disk_quota_bytes is not None else None
+        ),
+        max_l1_bytes=int(budget.max_l1_bytes) if budget.max_l1_bytes is not None else None,
+        cpu_weight=int(budget.cpu_weight) if budget.cpu_weight is not None else None,
+        io_max=str(budget.io_max) if budget.io_max else None,
         notes=notes,
+    )
+
+
+def plan_multi_model_budgets(
+    requests: Mapping[str, ResourceBudget],
+    *,
+    host: Optional[Mapping[str, Any]] = None,
+    host_reserve_ram_mb: int = 1024,
+    host_reserve_vram_mb: int = 256,
+    host_reserve_cores: int = 0,
+    vram_budget_mb: Optional[int] = None,
+    free_disk_bytes: Optional[int] = None,
+    allow_cpu_oversubscribe: bool = False,
+) -> MultiModelBudgetPlan:
+    """Validate admission control and assign disjoint P/E core slices across concurrent models."""
+    if not requests:
+        raise ValueError("requests must contain at least one model slice")
+    info = dict(host) if host is not None else detect_host_resources()
+    host_cpus = max(1, int(info.get("cpu_count", 1)))
+    host_avail_ram = max(64, int(info.get("ram_avail_mb", info.get("ram_total_mb", 16384))))
+    usable_ram = max(0, host_avail_ram - max(0, int(host_reserve_ram_mb)))
+    usable_cores = max(1, host_cpus - max(0, int(host_reserve_cores)))
+    eff_free_disk = (
+        int(free_disk_bytes)
+        if free_disk_bytes is not None
+        else int(info.get("free_disk_bytes", 0))
+    )
+
+    warnings: list[str] = []
+    # Validate individual requests & check aggregate admission control
+    total_ram = 0
+    total_vram = 0
+    total_cpu_rate = 0.0
+    total_disk = 0
+    for mid, req in requests.items():
+        req.validate()
+        total_ram += int(req.ram_mb or 0)
+        if req.gpu_mode != "cpu":
+            total_vram += int(req.vram_mb or 0)
+        total_cpu_rate += float(req.cpu_rate_pct or req.cpu_pct or 0.0)
+        total_disk += int(req.disk_quota_bytes or 0)
+
+    if total_ram > usable_ram:
+        raise ValueError(
+            f"RAM admission rejected: sum(ram_mb)={total_ram} exceeds usable_ram_mb={usable_ram} "
+            f"(avail={host_avail_ram}, reserve={host_reserve_ram_mb})"
+        )
+    if vram_budget_mb is not None:
+        usable_vram = max(0, int(vram_budget_mb) - max(0, int(host_reserve_vram_mb)))
+        if total_vram > usable_vram:
+            raise ValueError(
+                f"VRAM admission rejected: sum(vram_mb)={total_vram} exceeds usable_vram_mb={usable_vram}"
+            )
+    if eff_free_disk > 0 and total_disk > int(eff_free_disk * 0.90):
+        raise ValueError(
+            f"Disk admission rejected: sum(disk_quota_bytes)={total_disk} exceeds 90% of free_disk={eff_free_disk}"
+        )
+
+    cpu_oversub = total_cpu_rate > 100.0
+    if cpu_oversub and not allow_cpu_oversubscribe:
+        raise ValueError(
+            f"CPU admission rejected: sum(cpu_rate_pct)={total_cpu_rate:.1f}% > 100.0% "
+            "(set allow_cpu_oversubscribe=True to switch to proportional cpu_weight sharing)"
+        )
+
+    # Disjoint P/E core partitioning: higher-priority slices receive big cores first
+    topo = ((info.get("nexus") or {}).get("cpu_topology") or {}) if isinstance(info.get("nexus"), Mapping) else {}
+    big_n = int(topo.get("big_cores", usable_cores) or usable_cores)
+    big_n = max(1, min(usable_cores, big_n))
+    all_core_pool = list(range(usable_cores))
+    prio_rank = {"high": 0, "above_normal": 1, "normal": 2, "below_normal": 3, "low": 4}
+    ordered_ids = sorted(requests.keys(), key=lambda m: (prio_rank.get(requests[m].priority, 2), m))
+
+    slices: dict[str, ResourceBudget] = {}
+    resolved_map: dict[str, ResolvedBudget] = {}
+    cursor = 0
+    for mid in ordered_ids:
+        req = requests[mid]
+        req_dict = req.to_dict()
+        req_dict["model_id"] = req.model_id or mid
+        if req.cpu_threads is not None:
+            need_c = max(1, int(req.cpu_threads))
+        elif req.cpu_pct is not None:
+            need_c = max(1, int(math.floor(usable_cores * float(req.cpu_pct) / 100.0 + 0.5)))
+        else:
+            need_c = max(1, usable_cores // len(ordered_ids))
+
+        if req.cpu_cores is None:
+            if cursor + need_c <= len(all_core_pool):
+                # Interactive/high-priority slices pull from front (big cores), background from remaining
+                if prio_rank.get(req.priority, 2) >= 3 and len(all_core_pool) - cursor >= need_c and cursor < big_n:
+                    chosen = all_core_pool[-need_c:]
+                    all_core_pool = all_core_pool[:-need_c]
+                else:
+                    chosen = all_core_pool[cursor : cursor + need_c]
+                    cursor += need_c
+                req_dict["cpu_cores"] = chosen
+            elif not allow_cpu_oversubscribe:
+                raise ValueError(
+                    f"Core partition rejected for {mid!r}: need {need_c} disjoint cores, only {max(0, len(all_core_pool) - cursor)} left"
+                )
+            else:
+                warnings.append(f"Oversubscribing cores for {mid!r}; sharing pool proportionally via cpu_weight.")
+
+        if cpu_oversub:
+            share = float(req.cpu_rate_pct or req.cpu_pct or (100.0 / len(ordered_ids)))
+            req_dict["cpu_weight"] = max(10, min(10000, int(round(100.0 * share / max(1.0, total_cpu_rate) * len(ordered_ids)))))
+            req_dict["cpu_rate_pct"] = None
+            warnings.append(f"CPU oversubscribed ({total_cpu_rate:.1f}%); switched {mid!r} to cpu_weight={req_dict['cpu_weight']}.")
+
+        sl = ResourceBudget(**req_dict)
+        sl.validate()
+        slices[mid] = sl
+        resolved_map[mid] = resolve_budget(sl, host=info)
+
+    return MultiModelBudgetPlan(
+        host_reserve_ram_mb=int(host_reserve_ram_mb),
+        host_reserve_vram_mb=int(host_reserve_vram_mb),
+        host_reserve_cores=int(host_reserve_cores),
+        slices=slices,
+        resolved=resolved_map,
+        total_ram_mb=total_ram,
+        total_vram_mb=total_vram,
+        total_cpu_rate_pct=round(total_cpu_rate, 2),
+        total_disk_quota_bytes=total_disk,
+        cpu_oversubscribed=cpu_oversub,
+        warnings=warnings,
     )
 
 
@@ -552,10 +862,20 @@ def build_env(resolved: ResolvedBudget, base_env: Optional[Mapping[str, str]] = 
         env["NEXUS_DISK_CONTEXT_RAM_PAGES"] = str(resolved.kv_ram_pages)
     if resolved.kv_vault_dir:
         env["NEXUS_DISK_CONTEXT_DIR"] = resolved.kv_vault_dir
+    if resolved.model_id:
+        env["NEXUS_MODEL_ID"] = resolved.model_id
+    if resolved.global_ram_budget_bytes is not None:
+        env["NEXUS_GLOBAL_RAM_BUDGET_BYTES"] = str(resolved.global_ram_budget_bytes)
+    if resolved.disk_quota_bytes is not None:
+        env["NEXUS_DISK_QUOTA_BYTES"] = str(resolved.disk_quota_bytes)
+    if resolved.max_l1_bytes is not None:
+        env["NEXUS_MAX_L1_BYTES"] = str(resolved.max_l1_bytes)
     if resolved.gpu_mode == "cpu":
         env["CUDA_VISIBLE_DEVICES"] = ""
         env["HIP_VISIBLE_DEVICES"] = ""
         env["ROCR_VISIBLE_DEVICES"] = ""
+        env["GGML_VK_VISIBLE_DEVICES"] = ""
+        env["GPU_DEVICE_ORDINAL"] = ""
 
     if base_env is not None:
         merged = dict(base_env)
@@ -606,8 +926,10 @@ def _win32_setup_k32() -> Any:
     return k32
 
 
-def _apply_windows_job_to_handle(proc_handle: int, resolved: ResolvedBudget) -> tuple[Optional[int], list[str]]:
-    """Attach a Windows Job Object to an already-started process handle."""
+def _apply_windows_job_to_handle(
+    proc_handle: int, resolved: ResolvedBudget, *, kill_on_close: bool = True
+) -> tuple[Optional[int], list[str]]:
+    """Attach a Windows Job Object to an already-started process handle (supports >64 cores & weight sharing)."""
     warnings: list[str] = []
     k32 = _win32_setup_k32()
 
@@ -618,11 +940,12 @@ def _apply_windows_job_to_handle(proc_handle: int, resolved: ResolvedBudget) -> 
         return None, warnings
 
     ext = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-    flags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    flags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE if kill_on_close else 0
     if resolved.priority in _WIN_PRIORITY_CLASS:
         flags |= _JOB_OBJECT_LIMIT_PRIORITY_CLASS
         ext.BasicLimitInformation.PriorityClass = _WIN_PRIORITY_CLASS[resolved.priority]
-    if resolved.cpu_cores:
+    use_group_affinity = bool(resolved.cpu_cores and any(int(c) >= 64 for c in resolved.cpu_cores))
+    if resolved.cpu_cores and not use_group_affinity:
         flags |= _JOB_OBJECT_LIMIT_AFFINITY
         ext.BasicLimitInformation.Affinity = _cores_to_mask(resolved.cpu_cores)
     if resolved.hard_ram_cap and resolved.ram_mb is not None:
@@ -635,12 +958,32 @@ def _apply_windows_job_to_handle(proc_handle: int, resolved: ResolvedBudget) -> 
     if not k32.SetInformationJobObject(job, _JOB_INFO_EXTENDED_LIMIT, ctypes.byref(ext), ctypes.sizeof(ext)):
         warnings.append(f"SetInformationJobObject(ExtendedLimit) failed (winerr={k32.GetLastError()}).")
 
+    if use_group_affinity and resolved.cpu_cores:
+        by_group: dict[int, int] = {}
+        for c in resolved.cpu_cores:
+            grp = int(c) // 64
+            by_group[grp] = by_group.get(grp, 0) | (1 << (int(c) % 64))
+        arr_t = _GROUP_AFFINITY * len(by_group)
+        arr = arr_t()
+        for idx, (grp, mask) in enumerate(sorted(by_group.items())):
+            arr[idx].Mask = mask
+            arr[idx].Group = grp
+        if not k32.SetInformationJobObject(job, _JOB_INFO_GROUP_AFFINITY, ctypes.byref(arr), ctypes.sizeof(arr)):
+            warnings.append(f"SetInformationJobObject(GroupAffinity) failed (winerr={k32.GetLastError()}).")
+
     if resolved.cpu_rate_pct is not None:
         rate = _JOBOBJECT_CPU_RATE_CONTROL_INFORMATION()
         rate.ControlFlags = _JOB_CPU_RATE_ENABLE | _JOB_CPU_RATE_HARD_CAP
         rate.CpuRate = max(100, min(10000, int(round(float(resolved.cpu_rate_pct) * 100.0))))
         if not k32.SetInformationJobObject(job, _JOB_INFO_CPU_RATE_CONTROL, ctypes.byref(rate), ctypes.sizeof(rate)):
             warnings.append(f"SetInformationJobObject(CpuRateControl) failed (winerr={k32.GetLastError()}).")
+    elif resolved.cpu_weight is not None:
+        rate = _JOBOBJECT_CPU_RATE_CONTROL_INFORMATION()
+        rate.ControlFlags = _JOB_CPU_RATE_ENABLE | _JOB_CPU_RATE_WEIGHT_BASED
+        # Map Linux cgroup v2 weight [1..10000] to Win32 weight [1..9]
+        rate.CpuRate = max(1, min(9, int(round(float(resolved.cpu_weight) * 9.0 / 1000.0))))
+        if not k32.SetInformationJobObject(job, _JOB_INFO_CPU_RATE_CONTROL, ctypes.byref(rate), ctypes.sizeof(rate)):
+            warnings.append(f"SetInformationJobObject(CpuRateWeight) failed (winerr={k32.GetLastError()}).")
 
     if not k32.AssignProcessToJobObject(job, ctypes.c_void_p(int(proc_handle))):
         err = k32.GetLastError()
@@ -659,9 +1002,11 @@ def _apply_windows_proc_attrs(proc_handle: int, resolved: ResolvedBudget, warnin
     ph = ctypes.c_void_p(int(proc_handle))
     if not k32.SetPriorityClass(ph, _WIN_PRIORITY_CLASS[resolved.priority]):
         warnings.append(f"SetPriorityClass failed (winerr={k32.GetLastError()}).")
-    if resolved.cpu_cores:
+    if resolved.cpu_cores and all(int(c) < 64 for c in resolved.cpu_cores):
         if not k32.SetProcessAffinityMask(ph, _cores_to_mask(resolved.cpu_cores)):
             warnings.append(f"SetProcessAffinityMask failed (winerr={k32.GetLastError()}).")
+    elif resolved.cpu_cores:
+        warnings.append("Direct SetProcessAffinityMask skipped for >64-core group affinity.")
 
 
 def _apply_windows_job_to_pid(pid: int, resolved: ResolvedBudget) -> tuple[Optional[int], list[str]]:
@@ -681,33 +1026,107 @@ def _apply_windows_job_to_pid(pid: int, resolved: ResolvedBudget) -> tuple[Optio
         k32.CloseHandle(handle)
 
 
-def _apply_posix_to_current(resolved: ResolvedBudget, warnings: list[str]) -> None:
+def _safe_cgroup_slug(model_id: Optional[str], pid: int) -> str:
+    raw = str(model_id or f"pid_{pid}").strip()
+    cleaned = "".join(ch if (ch.isalnum() or ch in ("-", "_", ".")) else "_" for ch in raw)
+    return (cleaned[:48] or f"pid_{pid}")
+
+
+def _setup_linux_cgroup_v2(pid: int, resolved: ResolvedBudget, warnings: list[str]) -> Optional[Path]:
+    """Apply Linux cgroups v2 limits under /sys/fs/cgroup/nexus/<model_id> with graceful fallback."""
+    if not sys.platform.startswith("linux"):
+        return None
+    cg_root = Path("/sys/fs/cgroup")
+    if not (cg_root / "cgroup.controllers").is_file():
+        return None
+    cg_dir = cg_root / "nexus" / _safe_cgroup_slug(resolved.model_id, pid)
+    try:
+        cg_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        warnings.append(f"cgroup v2 unavailable ({cg_dir}): {exc}")
+        return None
+
+    def _write_cg(fname: str, val: str) -> None:
+        target = cg_dir / fname
+        try:
+            target.write_text(val + "\n", encoding="ascii")
+        except OSError as exc:
+            warnings.append(f"cgroup v2 write {fname}={val!r} failed: {exc}")
+
+    if resolved.cpu_rate_pct is not None:
+        period_us = 100000
+        quota_us = max(1000, int(round(period_us * (float(resolved.cpu_rate_pct) / 100.0) * resolved.host_cpus)))
+        _write_cg("cpu.max", f"{quota_us} {period_us}")
+    if resolved.cpu_weight is not None:
+        _write_cg("cpu.weight", str(max(1, min(10000, int(resolved.cpu_weight)))))
+    if resolved.ram_mb is not None:
+        mem_b = int(resolved.ram_mb) * 1024 * 1024
+        _write_cg("memory.high", str(int(mem_b * 0.90)))
+        if resolved.hard_ram_cap:
+            _write_cg("memory.max", str(mem_b))
+    if resolved.cpu_cores:
+        _write_cg("cpuset.cpus", ",".join(str(int(c)) for c in resolved.cpu_cores))
+    if resolved.io_max:
+        _write_cg("io.max", resolved.io_max)
+    _write_cg("cgroup.procs", str(int(pid)))
+    return cg_dir
+
+
+def _apply_posix_to_pid(pid: int, resolved: ResolvedBudget, warnings: list[str]) -> bool:
+    """Apply POSIX limits post-spawn from parent (fork-safe, absolute nice, optional cgroup v2 & macOS taskpolicy)."""
+    enforced = False
     if hasattr(os, "sched_setaffinity") and resolved.cpu_cores:
         try:
-            os.sched_setaffinity(0, set(resolved.cpu_cores))
+            os.sched_setaffinity(int(pid), set(resolved.cpu_cores))
+            enforced = True
         except OSError as exc:
-            warnings.append(f"sched_setaffinity failed: {exc}")
-    nice_delta = _POSIX_NICE.get(resolved.priority, 0)
-    if nice_delta != 0 and hasattr(os, "nice"):
+            warnings.append(f"sched_setaffinity({pid}) failed: {exc}")
+    target_nice = _POSIX_NICE.get(resolved.priority, 0)
+    if hasattr(os, "setpriority") and hasattr(os, "PRIO_PROCESS"):
         try:
-            os.nice(nice_delta)
+            os.setpriority(os.PRIO_PROCESS, int(pid), int(target_nice))
+            enforced = True
         except OSError as exc:
-            warnings.append(f"os.nice({nice_delta}) failed: {exc}")
-    if resolved.hard_ram_cap and resolved.ram_mb is not None:
+            warnings.append(f"setpriority(PRIO_PROCESS, {pid}, {target_nice}) failed: {exc}")
+    if sys.platform.startswith("linux"):
+        if _setup_linux_cgroup_v2(int(pid), resolved, warnings) is not None:
+            enforced = True
+    elif sys.platform == "darwin":
+        tp_flag = "-b" if resolved.priority in ("low", "below_normal") else ("-B" if resolved.priority == "high" else None)
+        if tp_flag:
+            try:
+                rc_tp = subprocess.run(["taskpolicy", tp_flag, "-p", str(int(pid))], check=False, capture_output=True)
+                if rc_tp.returncode == 0:
+                    enforced = True
+                else:
+                    warnings.append(f"taskpolicy {tp_flag} -p {pid} returned {rc_tp.returncode}")
+            except OSError as exc:
+                warnings.append(f"taskpolicy failed: {exc}")
+    if resolved.hard_vas_cap and resolved.ram_mb is not None:
+        # Opt-in ONLY (RLIMIT_AS breaks mmap/GPU virtual reservations if enabled by default!)
         try:
             import resource
 
             limit = int(resolved.ram_mb) * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+            if int(pid) in (0, os.getpid()):
+                resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+                enforced = True
+            elif hasattr(resource, "prlimit"):
+                resource.prlimit(int(pid), resource.RLIMIT_AS, (limit, limit))
+                enforced = True
+            else:
+                warnings.append("hard_vas_cap (RLIMIT_AS) requires Linux resource.prlimit for child processes.")
         except (ImportError, OSError, ValueError) as exc:
             warnings.append(f"RLIMIT_AS failed: {exc}")
+    elif resolved.hard_ram_cap and not sys.platform.startswith("linux"):
+        warnings.append(
+            "hard_ram_cap avoids RLIMIT_AS by default (mmap/GPU safe); pass --hard-vas-cap to opt into virtual-address capping."
+        )
+    return enforced
 
 
-def _make_posix_preexec(resolved: ResolvedBudget) -> Callable[[], None]:
-    def _preexec() -> None:
-        _apply_posix_to_current(resolved, [])
-
-    return _preexec
+def _apply_posix_to_current(resolved: ResolvedBudget, warnings: list[str]) -> bool:
+    return _apply_posix_to_pid(os.getpid(), resolved, warnings)
 
 
 # ---------------------------------------------------------------------------
@@ -729,7 +1148,12 @@ def apply_budget(
     if apply_os_limits:
         if sys.platform == "win32":
             k32 = _win32_setup_k32()
-            _apply_windows_proc_attrs(int(k32.GetCurrentProcess()), resolved, warnings)
+            jh, jwarn = _apply_windows_job_to_handle(
+                int(k32.GetCurrentProcess()), resolved, kill_on_close=False
+            )
+            warnings.extend(jwarn)
+            if jh is not None:
+                _IN_PROCESS_JOB_HANDLES.append(jh)
         else:
             _apply_posix_to_current(resolved, warnings)
 
@@ -801,18 +1225,18 @@ def run_limited(
         popen_kwargs["stdout"] = subprocess.PIPE
         popen_kwargs["stderr"] = subprocess.PIPE
         popen_kwargs["text"] = text
-    if sys.platform != "win32" and apply_os_cap:
-        popen_kwargs["preexec_fn"] = _make_posix_preexec(resolved)
-        os_enforced = True
 
     proc = subprocess.Popen(list(command), **popen_kwargs)
     stdout_data: Any = None
     stderr_data: Any = None
     try:
-        if sys.platform == "win32" and apply_os_cap:
-            job_handle, jwarn = _apply_windows_job_to_handle(int(proc._handle), resolved)
-            warnings.extend(jwarn)
-            os_enforced = job_handle is not None
+        if apply_os_cap:
+            if sys.platform == "win32":
+                job_handle, jwarn = _apply_windows_job_to_handle(int(proc._handle), resolved)
+                warnings.extend(jwarn)
+                os_enforced = job_handle is not None
+            else:
+                os_enforced = _apply_posix_to_pid(int(proc.pid), resolved, warnings)
         if capture_output:
             stdout_data, stderr_data = proc.communicate()
             rc = int(proc.returncode)
@@ -896,7 +1320,14 @@ def _add_budget_args(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument("--ram-mb", type=int, default=None, help="RAM budget in MiB (>=64)")
     p.add_argument("--ram-gb", type=float, default=None, help="RAM budget in GiB (converted to MiB)")
-    p.add_argument("--hard-ram-cap", action="store_true", help="Opt-in hard OS commit/virtual memory cap")
+    p.add_argument("--hard-ram-cap", action="store_true", help="Hard OS RAM limit (Win32 Job / Linux cgroup v2 memory.max)")
+    p.add_argument("--hard-vas-cap", action="store_true", help="Opt-in POSIX RLIMIT_AS virtual address cap (unsafe for mmap/GPU)")
+    p.add_argument("--model-id", type=str, default=None, help="Optional model ID for isolated namespaces / cgroup v2")
+    p.add_argument("--cpu-weight", type=int, default=None, help="Proportional CPU weight (1..10000 cgroup v2; scaled 1..9 Win32)")
+    p.add_argument("--disk-quota-bytes", type=int, default=None, help="Optional KV vault disk quota in bytes")
+    p.add_argument("--max-l1-bytes", type=int, default=None, help="Optional L1 RAM byte budget")
+    p.add_argument("--global-ram-budget-bytes", type=int, default=None, help="Optional cross-model RAM byte budget")
+    p.add_argument("--io-max", type=str, default=None, help="Optional Linux cgroup v2 io.max rule")
     p.add_argument("--gpu-mode", choices=VALID_GPU_MODES, default=None, help="Execution mode: auto|gpu|cpu|split")
     p.add_argument("--gpu-device", type=int, default=None, help="GPU device index (default: 0)")
     p.add_argument("--vram-mb", type=int, default=None, help="VRAM budget in MiB (>=16)")
@@ -934,6 +1365,20 @@ def _budget_from_args(args: argparse.Namespace, host: Mapping[str, Any]) -> Reso
         b.ram_mb = max(64, int(round(float(args.ram_gb) * 1024.0)))
     if args.hard_ram_cap:
         b.hard_ram_cap = True
+    if getattr(args, "hard_vas_cap", False):
+        b.hard_vas_cap = True
+    if getattr(args, "model_id", None) is not None:
+        b.model_id = str(args.model_id)
+    if getattr(args, "cpu_weight", None) is not None:
+        b.cpu_weight = int(args.cpu_weight)
+    if getattr(args, "disk_quota_bytes", None) is not None:
+        b.disk_quota_bytes = int(args.disk_quota_bytes)
+    if getattr(args, "max_l1_bytes", None) is not None:
+        b.max_l1_bytes = int(args.max_l1_bytes)
+    if getattr(args, "global_ram_budget_bytes", None) is not None:
+        b.global_ram_budget_bytes = int(args.global_ram_budget_bytes)
+    if getattr(args, "io_max", None) is not None:
+        b.io_max = str(args.io_max)
     if args.gpu_mode is not None:
         b.gpu_mode = str(args.gpu_mode)
     if args.gpu_device is not None:
@@ -965,7 +1410,12 @@ def _cmd_self_test() -> int:
     if sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8:
         ext_sz = ctypes.sizeof(_JOBOBJECT_EXTENDED_LIMIT_INFORMATION)
         rate_sz = ctypes.sizeof(_JOBOBJECT_CPU_RATE_CONTROL_INFORMATION)
-        _rec("win32_job_struct_sizes", ext_sz == 144 and rate_sz == 8, {"ext": ext_sz, "rate": rate_sz})
+        grp_sz = ctypes.sizeof(_GROUP_AFFINITY)
+        _rec(
+            "win32_job_struct_sizes",
+            ext_sz == 144 and rate_sz == 8 and grp_sz == 16,
+            {"ext": ext_sz, "rate": rate_sz, "group_affinity": grp_sz},
+        )
     else:
         _rec("win32_job_struct_sizes", True, {"skipped_non_win64": sys.platform})
 
@@ -977,15 +1427,114 @@ def _cmd_self_test() -> int:
             preset_ok = False
     _rec("all_presets_resolve", preset_ok, {"presets": list(PRESETS.keys())})
 
-    ep_cpu = build_cloud_endpoints(gpu_mode="cpu", gpu_device=0, cpu_threads=2, ram_mb=1024)
+    ep_neon = build_cloud_endpoints(gpu_mode="cpu", gpu_device=0, cpu_threads=2, ram_mb=1024, cpu_isa="neon")
+    ep_cpu = build_cloud_endpoints(gpu_mode="cpu", gpu_device=0, cpu_threads=2, ram_mb=1024, cpu_isa="avx2")
     ep_split = build_cloud_endpoints(
-        gpu_mode="split", gpu_device=0, cpu_threads=3, ram_mb=2048, vram_mb=3072, gpu_split="40", disk_tier_dir="D:/kv"
+        gpu_mode="split",
+        gpu_device=0,
+        cpu_threads=3,
+        ram_mb=2048,
+        vram_mb=3072,
+        gpu_split="40",
+        disk_tier_dir="D:/kv",
+        cpu_isa="avx2",
     )
+    ep_host = build_cloud_endpoints(gpu_mode="cpu", gpu_device=0, cpu_threads=2)
     _rec(
         "endpoint_uri_format",
         ep_cpu == "cpu://avx2:2?ram_mb=1024"
-        and ep_split == "gpu://opencl:0?split=40&vram_mb=3072,cpu://avx2:3?ram_mb=2048,disk://D:/kv",
-        {"cpu": ep_cpu, "split": ep_split},
+        and ep_neon == "cpu://neon:2?ram_mb=1024"
+        and ep_split == "gpu://opencl:0?split=40&vram_mb=3072,cpu://avx2:3?ram_mb=2048,disk://D:/kv"
+        and ep_host.startswith(f"cpu://{_detect_cpu_isa()}:2"),
+        {"cpu": ep_cpu, "neon": ep_neon, "split": ep_split, "host": ep_host},
+    )
+
+    rb_vas = resolve_budget(ResourceBudget(ram_mb=512, hard_ram_cap=True), host=host)
+    _rec(
+        "hard_vas_cap_opt_in_default_false",
+        rb_vas.hard_ram_cap and (not rb_vas.hard_vas_cap),
+        {"hard_ram_cap": rb_vas.hard_ram_cap, "hard_vas_cap": rb_vas.hard_vas_cap},
+    )
+
+    rb_mm_env = build_env(
+        resolve_budget(
+            ResourceBudget(
+                model_id="slice_a",
+                global_ram_budget_bytes=268435456,
+                disk_quota_bytes=536870912,
+                max_l1_bytes=33554432,
+                gpu_mode="cpu",
+            ),
+            host=host,
+        )
+    )
+    _rec(
+        "env_multimodel_exports",
+        rb_mm_env.get("NEXUS_MODEL_ID") == "slice_a"
+        and rb_mm_env.get("NEXUS_GLOBAL_RAM_BUDGET_BYTES") == "268435456"
+        and rb_mm_env.get("NEXUS_DISK_QUOTA_BYTES") == "536870912"
+        and rb_mm_env.get("NEXUS_MAX_L1_BYTES") == "33554432"
+        and rb_mm_env.get("GGML_VK_VISIBLE_DEVICES") == ""
+        and rb_mm_env.get("GPU_DEVICE_ORDINAL") == "",
+        {k: rb_mm_env.get(k) for k in ("NEXUS_MODEL_ID", "NEXUS_GLOBAL_RAM_BUDGET_BYTES", "NEXUS_DISK_QUOTA_BYTES", "NEXUS_MAX_L1_BYTES")},
+    )
+
+    fake_host = {
+        "platform": sys.platform,
+        "is_android": False,
+        "isa": "neon",
+        "cpu_count": 8,
+        "ram_total_mb": 16384,
+        "ram_avail_mb": 12288,
+        "free_disk_bytes": 10 * 1024 ** 3,
+        "nexus": {"cpu_topology": {"total_cores": 8, "big_cores": 4, "little_cores": 4}},
+    }
+    mm_plan = plan_multi_model_budgets(
+        {
+            "chat": ResourceBudget(cpu_threads=4, cpu_rate_pct=50.0, priority="high", ram_mb=4096, vram_mb=2048, disk_quota_bytes=2 * 1024 ** 3),
+            "embed": ResourceBudget(cpu_threads=2, cpu_rate_pct=25.0, priority="low", ram_mb=1024, gpu_mode="cpu", disk_quota_bytes=1 * 1024 ** 3),
+        },
+        host=fake_host,
+        host_reserve_ram_mb=1024,
+        vram_budget_mb=4096,
+        host_reserve_vram_mb=512,
+    )
+    cores_chat = set(mm_plan.resolved["chat"].cpu_cores or [])
+    cores_emb = set(mm_plan.resolved["embed"].cpu_cores or [])
+    _rec(
+        "multi_model_budget_plan_disjoint_cores",
+        len(cores_chat) == 4 and len(cores_emb) == 2 and cores_chat.isdisjoint(cores_emb) and "cpu://neon:" in mm_plan.resolved["embed"].cloud_endpoints,
+        {"chat_cores": sorted(cores_chat), "embed_cores": sorted(cores_emb)},
+    )
+
+    rej_ok = False
+    try:
+        plan_multi_model_budgets(
+            {
+                "m1": ResourceBudget(ram_mb=8192, cpu_rate_pct=60.0),
+                "m2": ResourceBudget(ram_mb=8192, cpu_rate_pct=60.0),
+            },
+            host=fake_host,
+            host_reserve_ram_mb=1024,
+        )
+    except ValueError:
+        rej_ok = True
+    _rec("multi_model_budget_plan_admission_reject", rej_ok)
+
+    ov_plan = plan_multi_model_budgets(
+        {
+            "a": ResourceBudget(cpu_rate_pct=60.0, ram_mb=1024),
+            "b": ResourceBudget(cpu_rate_pct=60.0, ram_mb=1024),
+        },
+        host=fake_host,
+        allow_cpu_oversubscribe=True,
+    )
+    _rec(
+        "multi_model_budget_plan_weight_oversubscribe",
+        ov_plan.cpu_oversubscribed
+        and ov_plan.resolved["a"].cpu_weight is not None
+        and ov_plan.resolved["b"].cpu_weight is not None,
+        {"w_a": ov_plan.resolved["a"].cpu_weight, "w_b": ov_plan.resolved["b"].cpu_weight},
     )
 
     orig_env = dict(os.environ)

@@ -15,10 +15,11 @@ from __future__ import annotations
 import hashlib
 import inspect
 import os
+import threading
 from collections import OrderedDict
-from dataclasses import InitVar, dataclass, field
+from dataclasses import InitVar, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import numpy as np
 
@@ -36,8 +37,40 @@ except ImportError:  # pragma: no cover
     nn = None  # type: ignore[assignment]
 
 
+def select_onnx_providers(device: str = "auto", available: Optional[Sequence[str]] = None) -> list[str]:
+    """Order ONNX Runtime execution providers across CUDA/ROCm, CoreML/MPS, OpenCL, and CPU."""
+    avail = list(available or ())
+    dev = str(device or "auto").strip().lower()
+    if dev == "cpu":
+        order = ["CPUExecutionProvider"]
+    elif dev == "cuda":
+        order = ["CUDAExecutionProvider", "TensorrtExecutionProvider", "CPUExecutionProvider"]
+    elif dev == "rocm":
+        order = ["ROCMExecutionProvider", "MIGraphXExecutionProvider", "CPUExecutionProvider"]
+    elif dev in ("mps", "coreml"):
+        order = ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+    elif dev == "opencl":
+        order = ["OpenVINOExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
+    else:
+        order = [
+            "CUDAExecutionProvider",
+            "ROCMExecutionProvider",
+            "CoreMLExecutionProvider",
+            "DmlExecutionProvider",
+            "OpenVINOExecutionProvider",
+            "CPUExecutionProvider",
+        ]
+    if not avail:
+        return order
+    picked = [p for p in order if p in avail]
+    for p in avail:
+        if p not in picked:
+            picked.append(p)
+    return picked
+
+
 class NexusOnnxAccelerator:
-    """ONNX Runtime optimizer with graph optimization ALL and bounded LRU output cache."""
+    """Thread-safe ONNX Runtime optimizer with graph optimization ALL and zero-copy LRU cache."""
 
     def __init__(
         self,
@@ -46,9 +79,11 @@ class NexusOnnxAccelerator:
         threads: int = 0,
         cache_size: int = 64,
         providers: Optional[list[str]] = None,
+        device: str = "auto",
     ) -> None:
         self.source = model_or_session
         self.cache_size = max(0, int(cache_size))
+        self._lock = threading.RLock()
         self._cache: OrderedDict[str, Any] = OrderedDict()
         self.cache_hits = 0
         self.cache_misses = 0
@@ -66,7 +101,7 @@ class NexusOnnxAccelerator:
             nt = int(threads) if int(threads) > 0 else max(1, os.cpu_count() or 1)
             so.intra_op_num_threads = nt
             so.inter_op_num_threads = max(1, nt // 2)
-            provs = providers or ort.get_available_providers()
+            provs = providers or select_onnx_providers(device, ort.get_available_providers())
             self.session = ort.InferenceSession(str(model_or_session), sess_options=so, providers=provs)
             self.runtime_active = True
 
@@ -77,7 +112,8 @@ class NexusOnnxAccelerator:
             h.update(k.encode("utf-8"))
             h.update(str(arr.shape).encode("ascii"))
             h.update(str(arr.dtype).encode("ascii"))
-            h.update(arr.tobytes())
+            with memoryview(arr) as mv:
+                h.update(mv)
         return h.hexdigest()
 
     def run(self, output_names: Any, input_feed: dict[str, Any], **kwargs: Any) -> Any:
@@ -85,15 +121,18 @@ class NexusOnnxAccelerator:
             raise RuntimeError("onnxruntime is not installed or failed to open the ONNX model")
         if self.cache_size > 0:
             key = self._hash_feed(input_feed)
-            if key in self._cache:
-                self.cache_hits += 1
-                self._cache.move_to_end(key)
-                return self._cache[key]
-            self.cache_misses += 1
+            with self._lock:
+                if key in self._cache:
+                    self.cache_hits += 1
+                    self._cache.move_to_end(key)
+                    return self._cache[key]
             out = self.session.run(output_names, input_feed, **kwargs)
-            self._cache[key] = out
-            if len(self._cache) > self.cache_size:
-                self._cache.popitem(last=False)
+            with self._lock:
+                self.cache_misses += 1
+                self._cache[key] = out
+                self._cache.move_to_end(key)
+                while len(self._cache) > self.cache_size:
+                    self._cache.popitem(last=False)
             return out
         return self.session.run(output_names, input_feed, **kwargs)
 
@@ -251,7 +290,7 @@ def _detect_model_source_dtype(model: Any, file_info: Optional[dict[str, Any]]) 
         if any("float16" in d for d in dtypes):
             return "float16"
     if file_info:
-        breakdown = file_info.get("dtype_breakdown") or {}
+        breakdown = file_info.get("dtype_breakdown") or file_info.get("quant_breakdown") or {}
         if isinstance(breakdown, dict):
             keys = {str(k).upper() for k in breakdown.keys()}
             if "F32" in keys or "FLOAT32" in keys:
@@ -508,6 +547,7 @@ def accelerate(
     quality: str = "auto",
     disk_context: Any = None,
     ram_pages: Optional[int] = None,
+    device: str = "auto",
     **kwargs: Any,
 ) -> AcceleratedModel:
     """Wrap any PyTorch model, ONNX session, or checkpoint path in one line."""
@@ -515,6 +555,10 @@ def accelerate(
     valid_q = ("auto", "lossless", "certified", "balanced", "fast")
     if q_mode not in valid_q:
         raise ValueError(f"Unsupported quality {quality!r}; choose from {valid_q}")
+    eff_device = str(device or "auto").strip().lower()
+    valid_dev = ("auto", "cpu", "cuda", "mps", "rocm", "opencl")
+    if eff_device not in valid_dev:
+        raise ValueError(f"Unsupported device {device!r}; choose from {valid_dev}")
 
     # Auto-honor resource_limiter env vars when args are omitted/"auto".
     env_tiers = os.environ.get("NEXUS_CLOUD_ENDPOINTS", "").strip()
@@ -522,6 +566,12 @@ def accelerate(
         eff_tiers = env_tiers if env_tiers else "auto"
     else:
         eff_tiers = str(tiers)
+
+    env_ram_mb = _env_int("NEXUS_RAM_MB")
+    env_vram_mb = _env_int("NEXUS_VRAM_MB", allow_zero=True)
+    env_gpu_mode = os.environ.get("NEXUS_GPU_MODE", "").strip().lower()
+    env_gpu_split = os.environ.get("NEXUS_GPU_SPLIT", "").strip()
+    env_core_policy = os.environ.get("NEXUS_CORE_POLICY", "").strip().lower()
 
     if ram_pages is None:
         env_rp = _env_int("NEXUS_DISK_CONTEXT_RAM_PAGES", allow_zero=True)
@@ -535,6 +585,12 @@ def accelerate(
         eff_disk_arg = env_dc_dir if env_dc_dir else True
 
     profile = DeviceProfile.resolve(device_profile)
+    if env_ram_mb is not None or env_vram_mb is not None:
+        profile = replace(
+            profile,
+            ram_gb=min(float(profile.ram_gb), float(env_ram_mb) / 1024.0) if env_ram_mb is not None else profile.ram_gb,
+            vram_gb=min(float(profile.vram_gb), float(env_vram_mb) / 1024.0) if env_vram_mb is not None else profile.vram_gb,
+        )
     modality = _detect_modality(model, mode)
     features: list[str] = []
     adapter_stats: dict[str, Any] = {}
@@ -621,6 +677,7 @@ def accelerate(
             model,
             threads=int(kwargs.pop("threads", profile.cpu_threads)),
             cache_size=int(kwargs.pop("cache_size", 64)),
+            device=eff_device,
         )
         features.extend(["onnx_graph_opt_all", "onnx_lru_cache"])
         if isinstance(model, (str, os.PathLike)) and Path(model).is_file():
@@ -642,6 +699,7 @@ def accelerate(
                 quality=q_mode,
                 disk_context=resolved_disk_ctx,
                 ram_pages=eff_ram_pages,
+                file_info=file_info,
             )
             model = engine
             eff_precision = engine.precision
@@ -717,6 +775,14 @@ def accelerate(
     if resolved_disk_ctx is not None:
         features.append("disk_context")
     features.append(f"cert_{certificate.mode.lower()}")
+    if env_gpu_mode:
+        features.append(f"gpu_mode_{env_gpu_mode}")
+    if env_gpu_split:
+        features.append(f"gpu_split_{env_gpu_split}")
+    if env_core_policy:
+        features.append(f"core_policy_{env_core_policy}")
+    if eff_device != "auto":
+        features.append(f"device_{eff_device}")
     if native_available:
         features.append(f"native_{isa_name()}")
     if cloud_available:
@@ -745,3 +811,41 @@ def accelerate(
     if str(eff_tiers or "").strip().lower() not in ("", "none", "local"):
         handle._runtime_factory = _runtime_factory
     return handle
+
+
+def accelerate_pool(
+    specs: Sequence[Any],
+    *,
+    max_ram_mb: Optional[float] = None,
+    max_vram_mb: Optional[float] = None,
+    max_loaded: int = 0,
+    eviction_policy: str = "lru",
+    default_model: Optional[str] = None,
+    wait_timeout_s: float = 30.0,
+) -> Any:
+    """Build a multi-model `NexusModelPool` wired to `SharedWeightRegistry`."""
+    from .api.server import ModelSpec, NexusModelPool
+
+    env_ram = _env_int("NEXUS_RAM_MB")
+    env_vram = _env_int("NEXUS_VRAM_MB", allow_zero=True)
+    ram_lim = float(max_ram_mb) if max_ram_mb is not None else (float(env_ram) if env_ram is not None else 0.0)
+    vram_lim = float(max_vram_mb) if max_vram_mb is not None else (float(env_vram) if env_vram is not None else 0.0)
+
+    norm_specs: list[ModelSpec] = []
+    for item in specs:
+        if isinstance(item, ModelSpec):
+            norm_specs.append(item)
+        elif isinstance(item, dict):
+            norm_specs.append(ModelSpec(**item))
+        else:
+            raise TypeError(f"Expected ModelSpec or dict in accelerate_pool, got {type(item).__name__}")
+
+    return NexusModelPool(
+        norm_specs,
+        max_ram_bytes=int(max(0.0, ram_lim) * 1024 * 1024),
+        max_vram_bytes=int(max(0.0, vram_lim) * 1024 * 1024),
+        max_loaded=int(max_loaded),
+        default_model=default_model,
+        eviction_policy=eviction_policy,
+        wait_timeout_s=float(wait_timeout_s),
+    )

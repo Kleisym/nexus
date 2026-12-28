@@ -67,7 +67,10 @@ struct AlignedPackBuf {
 #ifdef _MSC_VER
         ptr = static_cast<float*>(_aligned_malloc(bytes, 64u));
 #else
-        ptr = static_cast<float*>(std::aligned_alloc(64u, (bytes + 63u) & ~size_t(63u)));
+        void* mem = nullptr;
+        if (posix_memalign(&mem, 64u, (bytes + 63u) & ~size_t(63u)) == 0) {
+            ptr = static_cast<float*>(mem);
+        }
 #endif
         if (ptr) cap = std::max<size_t>(aligned_floats, 16u);
         return ptr;

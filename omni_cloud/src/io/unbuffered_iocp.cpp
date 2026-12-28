@@ -1,12 +1,22 @@
 #include "io/unbuffered_iocp.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace nexus::io {
 
+#ifdef _WIN32
 namespace {
 
 std::string format_win32_error(const char* op, DWORD err) {
@@ -418,6 +428,160 @@ bool UnbufferedIocpReader::read_batch(const IoReadReq* reqs, size_t count, uint3
     }
     return !failed;
 }
+
+#else
+
+struct UnbufferedIocpReader::BatchPool {};
+
+SectorBuffer::SectorBuffer(size_t min_bytes) {
+    ensure_capacity(min_bytes);
+}
+
+SectorBuffer::~SectorBuffer() {
+    reset();
+}
+
+SectorBuffer::SectorBuffer(SectorBuffer&& other) noexcept
+    : ptr_(other.ptr_), cap_(other.cap_) {
+    other.ptr_ = nullptr;
+    other.cap_ = 0;
+}
+
+SectorBuffer& SectorBuffer::operator=(SectorBuffer&& other) noexcept {
+    if (this != &other) {
+        reset();
+        ptr_ = other.ptr_;
+        cap_ = other.cap_;
+        other.ptr_ = nullptr;
+        other.cap_ = 0;
+    }
+    return *this;
+}
+
+bool SectorBuffer::ensure_capacity(size_t min_bytes) noexcept {
+    if (min_bytes == 0) return true;
+    const size_t aligned = static_cast<size_t>(klt3::align_up(min_bytes, klt3::kSectorSize));
+    if (ptr_ != nullptr && cap_ >= aligned) return true;
+    void* mem = nullptr;
+    if (posix_memalign(&mem, klt3::kSectorSize, aligned) != 0 || !mem) return false;
+    reset();
+    ptr_ = static_cast<uint8_t*>(mem);
+    cap_ = aligned;
+    return true;
+}
+
+void SectorBuffer::reset() noexcept {
+    if (ptr_ != nullptr) {
+        std::free(ptr_);
+        ptr_ = nullptr;
+        cap_ = 0;
+    }
+}
+
+UnbufferedIocpReader::UnbufferedIocpReader() noexcept = default;
+
+UnbufferedIocpReader::~UnbufferedIocpReader() {
+    close();
+}
+
+std::wstring UnbufferedIocpReader::utf8_to_wide(const std::string& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (unsigned char c : s) out.push_back(static_cast<wchar_t>(c));
+    return out;
+}
+
+bool UnbufferedIocpReader::open_utf8(const std::string& path, std::string* err_out) {
+    close();
+    path_utf8_ = path;
+    if (path.empty()) {
+        if (err_out) *err_out = "Empty file path";
+        return false;
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        if (err_out) *err_out = std::string("open failed: ") + std::strerror(errno);
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        const int e = errno;
+        ::close(fd);
+        if (err_out) *err_out = std::string("fstat failed: ") + std::strerror(e);
+        return false;
+    }
+    file_handle_ = reinterpret_cast<void*>(static_cast<intptr_t>(fd + 1));
+    file_size_ = static_cast<uint64_t>(st.st_size);
+    return true;
+}
+
+bool UnbufferedIocpReader::open_wide(const std::wstring& path, std::string* err_out) {
+    std::string utf8;
+    utf8.reserve(path.size());
+    for (wchar_t ch : path) utf8.push_back(static_cast<char>(ch));
+    return open_utf8(utf8, err_out);
+}
+
+void UnbufferedIocpReader::close() noexcept {
+    if (file_handle_) {
+        const int fd = static_cast<int>(reinterpret_cast<intptr_t>(file_handle_) - 1);
+        if (fd >= 0) ::close(fd);
+        file_handle_ = nullptr;
+    }
+    iocp_handle_ = nullptr;
+    sync_event_ = nullptr;
+    file_size_ = 0;
+    std::lock_guard<std::mutex> lock(sync_mu_);
+    sync_bounce_.reset();
+}
+
+bool UnbufferedIocpReader::read_exact(uint64_t offset, void* dst, size_t nbytes, std::string* err_out) const {
+    if (nbytes == 0) return true;
+    if (!file_handle_ || !dst) {
+        if (err_out) *err_out = "UnbufferedIocpReader not open or null destination";
+        return false;
+    }
+    if (offset > file_size_ || nbytes > (file_size_ - offset)) {
+        if (err_out) *err_out = "Read out of bounds of file_size";
+        return false;
+    }
+    const int fd = static_cast<int>(reinterpret_cast<intptr_t>(file_handle_) - 1);
+    auto* out_ptr = static_cast<uint8_t*>(dst);
+    uint64_t cur_off = offset;
+    size_t remaining = nbytes;
+    while (remaining > 0) {
+        const ssize_t got = ::pread(fd, out_ptr, remaining, static_cast<off_t>(cur_off));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            if (err_out) *err_out = std::string("pread failed: ") + std::strerror(errno);
+            return false;
+        }
+        if (got == 0) {
+            if (err_out) *err_out = "Short pread before EOF";
+            return false;
+        }
+        out_ptr += got;
+        cur_off += static_cast<uint64_t>(got);
+        remaining -= static_cast<size_t>(got);
+    }
+    return true;
+}
+
+bool UnbufferedIocpReader::read_batch(const IoReadReq* reqs, size_t count, uint32_t /*max_qd*/,
+                                      std::string* err_out) const {
+    if (count == 0) return true;
+    if (!reqs) {
+        if (err_out) *err_out = "Null request array";
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (reqs[i].length == 0) continue;
+        if (!read_exact(reqs[i].offset, reqs[i].dst, reqs[i].length, err_out)) return false;
+    }
+    return true;
+}
+
+#endif
 
 UnbufferedSeqReader::UnbufferedSeqReader(const UnbufferedIocpReader& reader,
                                          uint64_t base_offset,

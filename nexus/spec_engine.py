@@ -67,11 +67,15 @@ class JacobiLookaheadPool:
             if len(table) > max_pool:
                 del table[next(iter(table))]
 
-    def record(self, tokens: Sequence[int]) -> None:
-        seq = [int(t) for t in tokens]
-        seq_len = len(seq)
-        if seq_len < 2:
+    def record(self, tokens: Sequence[int], *, max_window: int = 4096) -> None:
+        n_tok = len(tokens)
+        if n_tok < 2:
             return
+        if max_window > 0 and n_tok > max_window:
+            seq = [int(t) for t in tokens[-max_window:]]
+        else:
+            seq = [int(t) for t in tokens]
+        seq_len = len(seq)
         n_win = self.ngram_n
         max_pool = self.max_pool
         by_1 = self._by_1
@@ -207,6 +211,68 @@ def verify_linear_exact(
 
     p_bonus = _softmax_f64(target_logits[k_len], temperature)
     emitted.append(int(rng.choice(len(p_bonus), p=p_bonus)))
+    return emitted, accepted
+
+
+def verify_linear_exact_torch(
+    draft_tokens: Sequence[int],
+    target_logits: Any,
+    *,
+    temperature: float = 0.0,
+    generator: Any = None,
+) -> tuple[list[int], int]:
+    """Device-native exact KL == 0 verifier on CUDA/ROCm/MPS/CPU torch tensors.
+
+    Avoids pulling `[K+1, V]` logits over PCIe to CPU NumPy and avoids `float64`
+    on Apple MPS devices (uses single-pass `float32` softmax on MPS).
+    """
+    import torch
+
+    k_len = len(draft_tokens)
+    if target_logits.shape[0] != k_len + 1:
+        raise ValueError(f"Expected target_logits shape[0]=={k_len + 1}, got {target_logits.shape[0]}")
+
+    dev = target_logits.device
+    if temperature <= 0.0:
+        preds = torch.argmax(target_logits, dim=-1).tolist()
+        if k_len == 0:
+            return [int(preds[0])], 0
+        for i in range(k_len):
+            if int(preds[i]) != int(draft_tokens[i]):
+                return [int(x) for x in preds[: i + 1]], i
+        return [int(x) for x in preds], k_len
+
+    inv_t = 1.0 / max(float(temperature), 1e-6)
+    work_dtype = torch.float32 if dev.type == "mps" else torch.float64
+    emitted: list[int] = []
+    accepted = 0
+    for i in range(k_len):
+        z = target_logits[i].to(work_dtype) * inv_t
+        z = z - z.max()
+        p = torch.exp(z.clamp_min(-80.0))
+        p = p / p.sum().clamp_min(1e-30)
+        x = int(draft_tokens[i])
+        px = float(p[x].item())
+        u = float(torch.rand((), device=dev, generator=generator).item())
+        if u < px:
+            emitted.append(x)
+            accepted += 1
+        else:
+            p[x] = 0.0
+            rem = float(p.sum().item())
+            if rem <= 1e-15:
+                emitted.append(x)
+            else:
+                p = p / rem
+                nxt = int(torch.multinomial(p.to(torch.float32), num_samples=1, generator=generator).item())
+                emitted.append(nxt)
+            return emitted, accepted
+
+    zb = target_logits[k_len].to(work_dtype) * inv_t
+    zb = zb - zb.max()
+    pb = torch.exp(zb.clamp_min(-80.0))
+    pb = pb / pb.sum().clamp_min(1e-30)
+    emitted.append(int(torch.multinomial(pb.to(torch.float32), num_samples=1, generator=generator).item()))
     return emitted, accepted
 
 
@@ -346,19 +412,18 @@ class NexusSpecEngine:
         return draft[:k], used
 
     def _has_sam_cycle_conflict(self, seq_tail: Sequence[int], cand: Sequence[int], period: int) -> bool:
-        """Check one full cycle of ngram3 transitions for strict majority conflict."""
+        """Check one full cycle of ngram3 transitions for strict majority conflict (O(1) cached lookup)."""
         if not cand or period <= 0 or not self.hyper_sam.ngram3:
             return False
-        ngram3 = self.hyper_sam.ngram3
+        top3_fn = self.hyper_sam.top_ngram3
         check_len = min(max(int(period), 3), len(cand))
         ctx = list(seq_tail[-3:])
         for i in range(check_len):
             tok = int(cand[i])
             if len(ctx) >= 3:
-                d3 = ngram3.get((int(ctx[-3]), int(ctx[-2]), int(ctx[-1])))
-                if d3:
-                    best_t, best_c = max(d3.items(), key=lambda kv: kv[1])
-                    tot = sum(d3.values())
+                top3 = top3_fn((int(ctx[-3]), int(ctx[-2]), int(ctx[-1])))
+                if top3 is not None:
+                    best_t, best_c, tot = top3
                     if best_t != tok and best_c >= 2 and (best_c / tot) >= 0.65:
                         return True
             ctx.append(tok)
@@ -368,7 +433,8 @@ class NexusSpecEngine:
         """Validate copied SAM tokens against strictly dominant hyper_sam ngram3 counts (KL == 0)."""
         if not cand or max_len <= 0 or not self.hyper_sam.ngram3:
             return cand[:max_len]
-        ngram3 = self.hyper_sam.ngram3
+        top3_fn = self.hyper_sam.top_ngram3
+        top2_fn = self.hyper_sam.top_ngram2
         ctx = list(seq_tail[-16:])
         out: list[int] = []
         cur_cand = cand
@@ -376,10 +442,9 @@ class NexusSpecEngine:
         while i < len(cur_cand) and len(out) < max_len:
             tok = int(cur_cand[i])
             if len(ctx) >= 3:
-                d3 = ngram3.get((int(ctx[-3]), int(ctx[-2]), int(ctx[-1])))
-                if d3:
-                    best_t, best_c = max(d3.items(), key=lambda kv: kv[1])
-                    tot = sum(d3.values())
+                top3 = top3_fn((int(ctx[-3]), int(ctx[-2]), int(ctx[-1])))
+                if top3 is not None:
+                    best_t, best_c, tot = top3
                     if best_t != tok and best_c >= 2 and (best_c / tot) >= 0.65:
                         tok = int(best_t)
                         out.append(tok)
@@ -399,22 +464,20 @@ class NexusSpecEngine:
                                 )
                                 ext = list(h_cand[:rem_len]) if h_cand else []
                             if len(ext) < rem_len:
-                                ngram2 = getattr(self.hyper_sam, "ngram2", None)
+                                has_ngram2 = bool(getattr(self.hyper_sam, "ngram2", None))
                                 sim_ctx = re_tail + ext
                                 while len(ext) < rem_len:
                                     nxt_tok: Optional[int] = None
                                     if len(sim_ctx) >= 3:
-                                        nd3 = ngram3.get((int(sim_ctx[-3]), int(sim_ctx[-2]), int(sim_ctx[-1])))
-                                        if nd3:
-                                            bt3, bc3 = max(nd3.items(), key=lambda kv: kv[1])
-                                            tot3 = sum(nd3.values())
+                                        nt3 = top3_fn((int(sim_ctx[-3]), int(sim_ctx[-2]), int(sim_ctx[-1])))
+                                        if nt3 is not None:
+                                            bt3, bc3, tot3 = nt3
                                             if bc3 >= 1 and (bc3 / max(1, tot3)) >= 0.5:
                                                 nxt_tok = int(bt3)
-                                    if nxt_tok is None and ngram2 and len(sim_ctx) >= 2:
-                                        nd2 = ngram2.get((int(sim_ctx[-2]), int(sim_ctx[-1])))
-                                        if nd2:
-                                            bt2, bc2 = max(nd2.items(), key=lambda kv: kv[1])
-                                            tot2 = sum(nd2.values())
+                                    if nxt_tok is None and has_ngram2 and len(sim_ctx) >= 2:
+                                        nt2 = top2_fn((int(sim_ctx[-2]), int(sim_ctx[-1])))
+                                        if nt2 is not None:
+                                            bt2, bc2, tot2 = nt2
                                             if bc2 >= 1 and (bc2 / max(1, tot2)) >= 0.5:
                                                 nxt_tok = int(bt2)
                                     if nxt_tok is None:
@@ -536,7 +599,9 @@ class NexusSpecEngine:
             if cyclic_jump_depth is not None
             else depth_lim
         )
-        sam_raw, sam_mlen, sam_period = self.sam.propose_with_period(seq_tail, max_len=probe_len, min_match=2)
+        sam_raw, sam_mlen, sam_period = self.sam.propose_with_period(
+            seq_tail, max_len=probe_len, min_match=2, is_live_tail=True
+        )
         sam_cycle_clean = (
             sam_period > 0
             and sam_mlen >= 2 * sam_period
@@ -550,7 +615,9 @@ class NexusSpecEngine:
         elif len(sam_raw) > depth_lim:
             sam_raw = sam_raw[:depth_lim]
         if not sam_raw:
-            sam_raw, sam_mlen, sam_period = self.sam.propose_with_period(seq_tail, max_len=depth_lim, min_match=1)
+            sam_raw, sam_mlen, sam_period = self.sam.propose_with_period(
+                seq_tail, max_len=depth_lim, min_match=1, is_live_tail=True
+            )
             sam_cycle_clean = False
         if sam_cycle_clean:
             sam_cand = sam_raw[:depth_lim]
@@ -837,7 +904,7 @@ class NexusSpecEngine:
                     else k
                 )
                 sam_cand, sam_mlen, sam_period = self.sam.propose_with_period(
-                    seq_tail, max_len=max(k, cyclic_jump_len), min_match=2
+                    seq_tail, max_len=max(k, cyclic_jump_len), min_match=2, is_live_tail=True
                 )
                 sam_cycle_clean = (
                     sam_period > 0
@@ -862,7 +929,7 @@ class NexusSpecEngine:
                     if sam_cand:
                         cands["sam"] = sam_cand
                     else:
-                        sam_fb, _ = self.sam.propose(seq_tail, max_len=k, min_match=1)
+                        sam_fb, _ = self.sam.propose(seq_tail, max_len=k, min_match=1, is_live_tail=True)
                         if sam_fb:
                             cands["sam"] = self._validate_sam_continuation(seq_tail, sam_fb, k)
                     hsam_cand, _ = self.hyper_sam.propose_chain(
@@ -1263,4 +1330,5 @@ __all__ = [
     "SuffixAutomatonDrafter",
     "Ucb1DraftBandit",
     "verify_linear_exact",
+    "verify_linear_exact_torch",
 ]

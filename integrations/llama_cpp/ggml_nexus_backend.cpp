@@ -88,6 +88,19 @@ int32_t ggml_nexus_try_sparse_ffn_q4_0(
         out_active_neurons_or_null);
 }
 
+int32_t ggml_nexus_try_head_topk(
+    const NexusMatrixHandle* lm_head,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+) {
+    return nexus_ggml_try_head_topk_bf16x(
+        lm_head, x_f32, M, topk, out_ids, out_scores, out_stats_or_null);
+}
+
 int32_t ggml_nexus_spec_should_disable(
     const NexusSpecGateConfig* cfg,
     float ema_m1_ms,
@@ -100,6 +113,11 @@ int32_t ggml_nexus_spec_should_disable(
 } /* extern "C" */
 
 #ifdef NEXUS_WITH_GGML_HEADERS
+
+#if !defined(GGML_BACKEND_API_VERSION)
+#error "NEXUS ggml backend requires ggml-backend-impl.h defining GGML_BACKEND_API_VERSION."
+#endif
+static_assert(GGML_BACKEND_API_VERSION >= 1, "Unsupported GGML_BACKEND_API_VERSION");
 
 /*
  * Optional ggml_backend registration skeleton.

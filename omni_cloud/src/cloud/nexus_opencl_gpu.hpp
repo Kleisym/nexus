@@ -21,6 +21,18 @@
 
 namespace nexus::cloud {
 
+struct OpenClDeviceInfo {
+    uint32_t index = 0;
+    std::string platform_name;
+    std::string device_name;
+    std::string vendor;
+    uint32_t compute_units = 0;
+    uint32_t max_clock_mhz = 0;
+    uint64_t vram_total_bytes = 0;
+    uint64_t max_alloc_bytes = 0;
+    uint32_t pci_bus_id = 0xFFFFFFFFu;
+};
+
 struct OpenClDeviceSummary {
     bool available = false;
     uint32_t device_index = 0;
@@ -34,6 +46,7 @@ struct OpenClDeviceSummary {
     uint64_t vram_used_bytes = 0;
     uint32_t tensors_resident = 0;
     uint64_t gemm_calls = 0;
+    uint64_t max_private_mem_spill = 0;
     double total_gpu_ms = 0.0;
 };
 
@@ -123,6 +136,8 @@ public:
 
     NexusOpenClGpu(const NexusOpenClGpu&) = delete;
     NexusOpenClGpu& operator=(const NexusOpenClGpu&) = delete;
+
+    static std::vector<OpenClDeviceInfo> enumerate_devices(bool include_accelerators = false);
 
     bool init(uint32_t device_index = 0u, uint64_t vram_budget_bytes = 0ull, std::string* err_out = nullptr);
     void shutdown() noexcept;
@@ -260,6 +275,34 @@ public:
                                         uint32_t F,
                                         float eps,
                                         std::string* err_out = nullptr);
+
+    // Zero-roundtrip multi-layer FFN chains holding impl_->mu once and reusing persistent impl_->ffn_x.
+    int32_t ffn_chain_quant_f32(uint32_t num_layers,
+                                const uint64_t* d_norm_w_bufs,
+                                const float* const* norm_w_hosts,
+                                const uint64_t* gate_tids,
+                                const uint64_t* up_tids,
+                                const uint64_t* down_tids,
+                                const float* x_f32,
+                                float* y_f32,
+                                uint32_t M,
+                                uint32_t H,
+                                uint32_t F,
+                                float eps,
+                                std::string* err_out = nullptr);
+    int32_t ffn_chain_bf16_x12_f32(const uint32_t* gate_tids,
+                                   const uint32_t* up_tids,
+                                   const uint32_t* down_tids,
+                                   const uint64_t* d_norm_w_bufs_or_null,
+                                   const float* const* norm_w_hosts_or_null,
+                                   uint32_t num_layers,
+                                   uint32_t M,
+                                   uint32_t H,
+                                   uint32_t F,
+                                   float eps,
+                                   const float* x_in,
+                                   float* x_out,
+                                   std::string* err_out = nullptr);
 
     bool linear_host(uint64_t tensor_id,
                      const float* x_f32,

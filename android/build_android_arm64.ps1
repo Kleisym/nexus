@@ -52,6 +52,8 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $CommonFlags = @(
     "-std=c++20",
     "-O3",
+    "-DNDEBUG",
+    "-D_FILE_OFFSET_BITS=64",
     "-march=armv8.2-a+dotprod+fp16",
     "-I$NativeDir"
 )

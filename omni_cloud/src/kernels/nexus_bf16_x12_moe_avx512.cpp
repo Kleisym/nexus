@@ -16,13 +16,52 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#ifdef _MSC_VER
+#include <malloc.h>
+#endif
 
 namespace nexus::kernels {
 
 namespace {
 
 using namespace nexus::klt3;
+
+struct AlignedBf16Scratch {
+    uint16_t* ptr = nullptr;
+    size_t cap = 0u;
+    ~AlignedBf16Scratch() {
+        if (!ptr) return;
+#ifdef _MSC_VER
+        _aligned_free(ptr);
+#else
+        std::free(ptr);
+#endif
+    }
+    uint16_t* ensure(size_t need_elems) noexcept {
+        const size_t aligned = (std::max<size_t>(need_elems, 64u) + 63u) & ~size_t(63u);
+        if (ptr && cap >= aligned) return ptr;
+        if (ptr) {
+#ifdef _MSC_VER
+            _aligned_free(ptr);
+#else
+            std::free(ptr);
+#endif
+            ptr = nullptr;
+            cap = 0u;
+        }
+        const size_t bytes = aligned * sizeof(uint16_t);
+#ifdef _MSC_VER
+        ptr = static_cast<uint16_t*>(_aligned_malloc(bytes, 64u));
+#else
+        void* mem = nullptr;
+        if (posix_memalign(&mem, 64u, bytes) == 0) ptr = static_cast<uint16_t*>(mem);
+#endif
+        if (ptr) cap = aligned;
+        return ptr;
+    }
+};
 
 static inline bool cpu_has_avx512_bf16() noexcept {
     return cpu_supports_avx512_bf16();
@@ -153,19 +192,22 @@ void nexus_x12_expert_gate_up_swiglu_batch_avx512(const uint8_t* gate_nx12,
     const uint8_t* u_pa_base = up_nx12 + uhdr.plane_a_off;
     const uint8_t* u_pb_base = up_nx12 + uhdr.plane_b_off;
 
-    constexpr int kMaxStackDim = 4096;
-    if (cpu_has_avx512_bf16() && hidden_dim <= kMaxStackDim) {
-        // Native AVX512_BF16 path: pre-pack up to 4 tokens of X into L1d (4 KiB/tok),
-        // then stream 1 row at a time with ZERO ZMM spills and 1 vdpbf16ps per 32 weights!
-        alignas(64) uint16_t x_bf16_buf[4][kMaxStackDim];
-        for (int t0 = 0; t0 < n_toks; t0 += 4) {
-            const int cnt = std::min(4, n_toks - t0);
-            for (int k = 0; k < cnt; ++k) {
-                pack_f32_to_perm_bf16_avx512(x_ptrs[t0 + k], x_bf16_buf[k], n_blk);
+    if (cpu_has_avx512_bf16() && hidden_dim > 0) {
+        // Native AVX512_BF16 single-pass path: grow-only TLS aligned buffer supports arbitrary H
+        // (5120/8192/...) and r-outer/t0-inner reads each weight row ONCE even at M=32!
+        constexpr int kBatchToks = 32;
+        thread_local AlignedBf16Scratch tl_x_bf16;
+        const size_t row_stride = static_cast<size_t>(hidden_dim);
+        for (int t_base = 0; t_base < n_toks; t_base += kBatchToks) {
+            const int bt = std::min(kBatchToks, n_toks - t_base);
+            uint16_t* x_bf16_base = tl_x_bf16.ensure(static_cast<size_t>(bt) * row_stride);
+            if (!x_bf16_base) break;
+            for (int k = 0; k < bt; ++k) {
+                pack_f32_to_perm_bf16_avx512(x_ptrs[t_base + k], x_bf16_base + static_cast<size_t>(k) * row_stride, n_blk);
             }
-            if (cnt == 1) {
-                const uint16_t* xb0 = x_bf16_buf[0];
-                float* ip0 = inter_ptrs[t0];
+            if (bt == 1) {
+                const uint16_t* xb0 = x_bf16_base;
+                float* ip0 = inter_ptrs[t_base];
                 for (int r = ffn_begin; r < ffn_end; ++r) {
                     const uint8_t* gpa = g_pa_base + static_cast<size_t>(r) * hidden_dim;
                     const uint8_t* gpb = g_pb_base + static_cast<size_t>(r) * (hidden_dim >> 1);
@@ -194,53 +236,60 @@ void nexus_x12_expert_gate_up_swiglu_batch_avx512(const uint8_t* gate_nx12,
                     const uint8_t* gpb = g_pb_base + static_cast<size_t>(r) * (hidden_dim >> 1);
                     const uint8_t* upa = u_pa_base + static_cast<size_t>(r) * hidden_dim;
                     const uint8_t* upb = u_pb_base + static_cast<size_t>(r) * (hidden_dim >> 1);
-                    uint32_t ge = g_ero[r], ue = u_ero[r];
-                    __m512 ga0 = _mm512_setzero_ps(), ga1 = _mm512_setzero_ps(), ga2 = _mm512_setzero_ps(), ga3 = _mm512_setzero_ps();
-                    __m512 ua0 = _mm512_setzero_ps(), ua1 = _mm512_setzero_ps(), ua2 = _mm512_setzero_ps(), ua3 = _mm512_setzero_ps();
-                    for (uint32_t b = 0; b < n_blk; ++b) {
-                        const size_t c0 = static_cast<size_t>(b) * 32u;
-                        const size_t pbo = static_cast<size_t>(b) * 16u;
-                        const __m512bh wg = decode_blk32_x12_zmm_bf16(gpa + c0, gpb + pbo, vlut_g, g_ed, ge);
-                        const __m512bh wu = decode_blk32_x12_zmm_bf16(upa + c0, upb + pbo, vlut_u, u_ed, ue);
-                        {
-                            const __m512i xi = _mm512_load_si512(reinterpret_cast<const __m512i*>(x_bf16_buf[0] + c0));
-                            const __m512bh xv = reinterpret_cast<const __m512bh&>(xi);
-                            ga0 = _mm512_dpbf16_ps(ga0, wg, xv);
-                            ua0 = _mm512_dpbf16_ps(ua0, wu, xv);
+                    for (int t0 = 0; t0 < bt; t0 += 4) {
+                        const int cnt = std::min(4, bt - t0);
+                        uint32_t ge = g_ero[r], ue = u_ero[r];
+                        __m512 ga0 = _mm512_setzero_ps(), ga1 = _mm512_setzero_ps(), ga2 = _mm512_setzero_ps(), ga3 = _mm512_setzero_ps();
+                        __m512 ua0 = _mm512_setzero_ps(), ua1 = _mm512_setzero_ps(), ua2 = _mm512_setzero_ps(), ua3 = _mm512_setzero_ps();
+                        const uint16_t* xb0 = x_bf16_base + static_cast<size_t>(t0 + 0) * row_stride;
+                        const uint16_t* xb1 = (cnt > 1) ? (x_bf16_base + static_cast<size_t>(t0 + 1) * row_stride) : nullptr;
+                        const uint16_t* xb2 = (cnt > 2) ? (x_bf16_base + static_cast<size_t>(t0 + 2) * row_stride) : nullptr;
+                        const uint16_t* xb3 = (cnt > 3) ? (x_bf16_base + static_cast<size_t>(t0 + 3) * row_stride) : nullptr;
+                        for (uint32_t b = 0; b < n_blk; ++b) {
+                            const size_t c0 = static_cast<size_t>(b) * 32u;
+                            const size_t pbo = static_cast<size_t>(b) * 16u;
+                            const __m512bh wg = decode_blk32_x12_zmm_bf16(gpa + c0, gpb + pbo, vlut_g, g_ed, ge);
+                            const __m512bh wu = decode_blk32_x12_zmm_bf16(upa + c0, upb + pbo, vlut_u, u_ed, ue);
+                            {
+                                const __m512i xi = _mm512_load_si512(reinterpret_cast<const __m512i*>(xb0 + c0));
+                                const __m512bh xv = reinterpret_cast<const __m512bh&>(xi);
+                                ga0 = _mm512_dpbf16_ps(ga0, wg, xv);
+                                ua0 = _mm512_dpbf16_ps(ua0, wu, xv);
+                            }
+                            if (cnt > 1) {
+                                const __m512i xi = _mm512_load_si512(reinterpret_cast<const __m512i*>(xb1 + c0));
+                                const __m512bh xv = reinterpret_cast<const __m512bh&>(xi);
+                                ga1 = _mm512_dpbf16_ps(ga1, wg, xv);
+                                ua1 = _mm512_dpbf16_ps(ua1, wu, xv);
+                            }
+                            if (cnt > 2) {
+                                const __m512i xi = _mm512_load_si512(reinterpret_cast<const __m512i*>(xb2 + c0));
+                                const __m512bh xv = reinterpret_cast<const __m512bh&>(xi);
+                                ga2 = _mm512_dpbf16_ps(ga2, wg, xv);
+                                ua2 = _mm512_dpbf16_ps(ua2, wu, xv);
+                            }
+                            if (cnt > 3) {
+                                const __m512i xi = _mm512_load_si512(reinterpret_cast<const __m512i*>(xb3 + c0));
+                                const __m512bh xv = reinterpret_cast<const __m512bh&>(xi);
+                                ga3 = _mm512_dpbf16_ps(ga3, wg, xv);
+                                ua3 = _mm512_dpbf16_ps(ua3, wu, xv);
+                            }
                         }
-                        if (cnt > 1) {
-                            const __m512i xi = _mm512_load_si512(reinterpret_cast<const __m512i*>(x_bf16_buf[1] + c0));
-                            const __m512bh xv = reinterpret_cast<const __m512bh&>(xi);
-                            ga1 = _mm512_dpbf16_ps(ga1, wg, xv);
-                            ua1 = _mm512_dpbf16_ps(ua1, wu, xv);
+                        const float gs[4] = {
+                            _mm512_reduce_add_ps(ga0),
+                            cnt > 1 ? _mm512_reduce_add_ps(ga1) : 0.0f,
+                            cnt > 2 ? _mm512_reduce_add_ps(ga2) : 0.0f,
+                            cnt > 3 ? _mm512_reduce_add_ps(ga3) : 0.0f
+                        };
+                        const float us[4] = {
+                            _mm512_reduce_add_ps(ua0),
+                            cnt > 1 ? _mm512_reduce_add_ps(ua1) : 0.0f,
+                            cnt > 2 ? _mm512_reduce_add_ps(ua2) : 0.0f,
+                            cnt > 3 ? _mm512_reduce_add_ps(ua3) : 0.0f
+                        };
+                        for (int k = 0; k < cnt; ++k) {
+                            inter_ptrs[t_base + t0 + k][r] = (gs[k] / (1.0f + std::exp(-gs[k]))) * us[k];
                         }
-                        if (cnt > 2) {
-                            const __m512i xi = _mm512_load_si512(reinterpret_cast<const __m512i*>(x_bf16_buf[2] + c0));
-                            const __m512bh xv = reinterpret_cast<const __m512bh&>(xi);
-                            ga2 = _mm512_dpbf16_ps(ga2, wg, xv);
-                            ua2 = _mm512_dpbf16_ps(ua2, wu, xv);
-                        }
-                        if (cnt > 3) {
-                            const __m512i xi = _mm512_load_si512(reinterpret_cast<const __m512i*>(x_bf16_buf[3] + c0));
-                            const __m512bh xv = reinterpret_cast<const __m512bh&>(xi);
-                            ga3 = _mm512_dpbf16_ps(ga3, wg, xv);
-                            ua3 = _mm512_dpbf16_ps(ua3, wu, xv);
-                        }
-                    }
-                    const float gs[4] = {
-                        _mm512_reduce_add_ps(ga0),
-                        cnt > 1 ? _mm512_reduce_add_ps(ga1) : 0.0f,
-                        cnt > 2 ? _mm512_reduce_add_ps(ga2) : 0.0f,
-                        cnt > 3 ? _mm512_reduce_add_ps(ga3) : 0.0f
-                    };
-                    const float us[4] = {
-                        _mm512_reduce_add_ps(ua0),
-                        cnt > 1 ? _mm512_reduce_add_ps(ua1) : 0.0f,
-                        cnt > 2 ? _mm512_reduce_add_ps(ua2) : 0.0f,
-                        cnt > 3 ? _mm512_reduce_add_ps(ua3) : 0.0f
-                    };
-                    for (int k = 0; k < cnt; ++k) {
-                        inter_ptrs[t0 + k][r] = (gs[k] / (1.0f + std::exp(-gs[k]))) * us[k];
                     }
                 }
             }
@@ -338,20 +387,23 @@ void nexus_x12_expert_down_batch_avx512(const uint8_t* down_nx12,
     const uint8_t* d_pa_base = down_nx12 + dhdr.plane_a_off;
     const uint8_t* d_pb_base = down_nx12 + dhdr.plane_b_off;
 
-    constexpr int kMaxStackFfn = 2048;
-    if (cpu_has_avx512_bf16() && ffn_dim <= kMaxStackFfn) {
-        // Native AVX512_BF16 path: pre-pack inter [512] into 1 KiB L1d buffer,
-        // stream rows with 1 vdpbf16ps per 32 weights and ZERO ZMM spills!
-        alignas(64) uint16_t i_bf16_buf[4][kMaxStackFfn];
-        for (int t0 = 0; t0 < n_toks; t0 += 4) {
-            const int cnt = std::min(4, n_toks - t0);
-            for (int k = 0; k < cnt; ++k) {
-                pack_f32_to_perm_bf16_avx512(inter_ptrs[t0 + k], i_bf16_buf[k], n_blk);
+    if (cpu_has_avx512_bf16() && ffn_dim > 0) {
+        // Native AVX512_BF16 single-pass path: grow-only TLS aligned buffer supports arbitrary F
+        // (4096/11008/14336/28672) and r-outer/t0-inner reads each weight row ONCE even at M=32!
+        constexpr int kBatchToks = 32;
+        thread_local AlignedBf16Scratch tl_i_bf16;
+        const size_t row_stride = static_cast<size_t>(ffn_dim);
+        for (int t_base = 0; t_base < n_toks; t_base += kBatchToks) {
+            const int bt = std::min(kBatchToks, n_toks - t_base);
+            uint16_t* i_bf16_base = tl_i_bf16.ensure(static_cast<size_t>(bt) * row_stride);
+            if (!i_bf16_base) break;
+            for (int k = 0; k < bt; ++k) {
+                pack_f32_to_perm_bf16_avx512(inter_ptrs[t_base + k], i_bf16_base + static_cast<size_t>(k) * row_stride, n_blk);
             }
-            if (cnt == 1) {
-                const uint16_t* ib0 = i_bf16_buf[0];
-                const float wt0 = weights[t0];
-                float* yp0 = y_ptrs[t0];
+            if (bt == 1) {
+                const uint16_t* ib0 = i_bf16_base;
+                const float wt0 = weights[t_base];
+                float* yp0 = y_ptrs[t_base];
                 int r = h_begin;
                 // Clean 2-row down unroll for M=1: only 2 ZMM accumulators (zero spills!), 2x inter reuse!
                 for (; r + 1 < h_end; r += 2) {
@@ -401,40 +453,47 @@ void nexus_x12_expert_down_batch_avx512(const uint8_t* down_nx12,
                 for (int r = h_begin; r < h_end; ++r) {
                     const uint8_t* dpa = d_pa_base + static_cast<size_t>(r) * ffn_dim;
                     const uint8_t* dpb = d_pb_base + static_cast<size_t>(r) * (ffn_dim >> 1);
-                    uint32_t de = d_ero[r];
-                    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
-                    for (uint32_t b = 0; b < n_blk; ++b) {
-                        const size_t c0 = static_cast<size_t>(b) * 32u;
-                        const __m512bh wd = decode_blk32_x12_zmm_bf16(dpa + c0, dpb + static_cast<size_t>(b) * 16u, vlut_d, d_ed, de);
-                        {
-                            const __m512i ii = _mm512_load_si512(reinterpret_cast<const __m512i*>(i_bf16_buf[0] + c0));
-                            a0 = _mm512_dpbf16_ps(a0, wd, reinterpret_cast<const __m512bh&>(ii));
+                    for (int t0 = 0; t0 < bt; t0 += 4) {
+                        const int cnt = std::min(4, bt - t0);
+                        uint32_t de = d_ero[r];
+                        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+                        const uint16_t* ib0 = i_bf16_base + static_cast<size_t>(t0 + 0) * row_stride;
+                        const uint16_t* ib1 = (cnt > 1) ? (i_bf16_base + static_cast<size_t>(t0 + 1) * row_stride) : nullptr;
+                        const uint16_t* ib2 = (cnt > 2) ? (i_bf16_base + static_cast<size_t>(t0 + 2) * row_stride) : nullptr;
+                        const uint16_t* ib3 = (cnt > 3) ? (i_bf16_base + static_cast<size_t>(t0 + 3) * row_stride) : nullptr;
+                        for (uint32_t b = 0; b < n_blk; ++b) {
+                            const size_t c0 = static_cast<size_t>(b) * 32u;
+                            const __m512bh wd = decode_blk32_x12_zmm_bf16(dpa + c0, dpb + static_cast<size_t>(b) * 16u, vlut_d, d_ed, de);
+                            {
+                                const __m512i ii = _mm512_load_si512(reinterpret_cast<const __m512i*>(ib0 + c0));
+                                a0 = _mm512_dpbf16_ps(a0, wd, reinterpret_cast<const __m512bh&>(ii));
+                            }
+                            if (cnt > 1) {
+                                const __m512i ii = _mm512_load_si512(reinterpret_cast<const __m512i*>(ib1 + c0));
+                                a1 = _mm512_dpbf16_ps(a1, wd, reinterpret_cast<const __m512bh&>(ii));
+                            }
+                            if (cnt > 2) {
+                                const __m512i ii = _mm512_load_si512(reinterpret_cast<const __m512i*>(ib2 + c0));
+                                a2 = _mm512_dpbf16_ps(a2, wd, reinterpret_cast<const __m512bh&>(ii));
+                            }
+                            if (cnt > 3) {
+                                const __m512i ii = _mm512_load_si512(reinterpret_cast<const __m512i*>(ib3 + c0));
+                                a3 = _mm512_dpbf16_ps(a3, wd, reinterpret_cast<const __m512bh&>(ii));
+                            }
                         }
-                        if (cnt > 1) {
-                            const __m512i ii = _mm512_load_si512(reinterpret_cast<const __m512i*>(i_bf16_buf[1] + c0));
-                            a1 = _mm512_dpbf16_ps(a1, wd, reinterpret_cast<const __m512bh&>(ii));
-                        }
-                        if (cnt > 2) {
-                            const __m512i ii = _mm512_load_si512(reinterpret_cast<const __m512i*>(i_bf16_buf[2] + c0));
-                            a2 = _mm512_dpbf16_ps(a2, wd, reinterpret_cast<const __m512bh&>(ii));
-                        }
-                        if (cnt > 3) {
-                            const __m512i ii = _mm512_load_si512(reinterpret_cast<const __m512i*>(i_bf16_buf[3] + c0));
-                            a3 = _mm512_dpbf16_ps(a3, wd, reinterpret_cast<const __m512bh&>(ii));
-                        }
-                    }
-                    const float ds[4] = {
-                        _mm512_reduce_add_ps(a0),
-                        cnt > 1 ? _mm512_reduce_add_ps(a1) : 0.0f,
-                        cnt > 2 ? _mm512_reduce_add_ps(a2) : 0.0f,
-                        cnt > 3 ? _mm512_reduce_add_ps(a3) : 0.0f
-                    };
-                    for (int k = 0; k < cnt; ++k) {
-                        const float val = weights[t0 + k] * ds[k];
-                        if (overwrite) {
-                            y_ptrs[t0 + k][r] = val;
-                        } else {
-                            y_ptrs[t0 + k][r] += val;
+                        const float ds[4] = {
+                            _mm512_reduce_add_ps(a0),
+                            cnt > 1 ? _mm512_reduce_add_ps(a1) : 0.0f,
+                            cnt > 2 ? _mm512_reduce_add_ps(a2) : 0.0f,
+                            cnt > 3 ? _mm512_reduce_add_ps(a3) : 0.0f
+                        };
+                        for (int k = 0; k < cnt; ++k) {
+                            const float val = weights[t_base + t0 + k] * ds[k];
+                            if (overwrite) {
+                                y_ptrs[t_base + t0 + k][r] = val;
+                            } else {
+                                y_ptrs[t_base + t0 + k][r] += val;
+                            }
                         }
                     }
                 }

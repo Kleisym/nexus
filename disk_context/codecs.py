@@ -354,6 +354,15 @@ def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
     return (arr.astype(np.uint32) << np.uint32(16)).view(np.float32)
 
 
+def bf16_u16_to_f32_into(u16: np.ndarray, out_f32: np.ndarray) -> np.ndarray:
+    """Widen BF16 uint16 bit-patterns into caller-owned float32 buffer (0 allocations)."""
+    arr = np.asarray(u16, dtype=np.uint16)
+    out_u32 = out_f32.view(np.uint32)
+    np.copyto(out_u32, arr)
+    np.left_shift(out_u32, np.uint32(16), out=out_u32)
+    return out_f32
+
+
 def _zexp_split_bf16_np(u16: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     flat = np.ascontiguousarray(u16, dtype=np.uint16).ravel()
     exp_hi = ((flat >> np.uint16(7)) & np.uint16(0xFF)).astype(np.uint8)
@@ -2866,6 +2875,7 @@ __all__ = [
     "VALID_COMPRESSION_PROFILES",
     "VALID_MODES",
     "bf16_u16_to_f32",
+    "bf16_u16_to_f32_into",
     "cert_prune_hybrid",
     "compute_kv_page_stats",
     "crc32_ieee_fast",

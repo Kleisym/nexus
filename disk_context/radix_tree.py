@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import struct
+import sys
 import threading
 import time
 import warnings
@@ -33,13 +34,29 @@ def _blake2b_128(data: bytes) -> bytes:
     return hashlib.blake2b(data, digest_size=16).digest()
 
 
+def _fsync_fd(fd: int) -> None:
+    if os.name == "nt":
+        return
+    if sys.platform == "darwin":
+        try:
+            import fcntl
+
+            fullfsync = getattr(fcntl, "F_FULLFSYNC", 51)
+            fcntl.fcntl(fd, fullfsync)
+            return
+        except OSError:
+            pass
+    if hasattr(os, "fsync"):
+        os.fsync(fd)
+
+
 def _fsync_dir(dir_path: Path) -> None:
     if os.name == "nt" or not hasattr(os, "fsync"):
         return
     try:
         fd = os.open(str(dir_path), os.O_RDONLY)
         try:
-            os.fsync(fd)
+            _fsync_fd(fd)
         finally:
             os.close(fd)
     except OSError:
@@ -106,8 +123,11 @@ class DiskPrefixRadixTree:
             self._load()
 
     def _chain_hash(self, parent_hash: bytes, block_tokens: Sequence[int]) -> bytes:
-        arr = np.asarray(block_tokens, dtype=np.int64).ravel()
-        return _blake2b_128(parent_hash + struct.pack("<I", int(arr.size)) + arr.tobytes())
+        if isinstance(block_tokens, np.ndarray):
+            arr = np.ascontiguousarray(block_tokens, dtype=np.int64).ravel()
+            return _blake2b_128(parent_hash + struct.pack("<I", int(arr.size)) + arr.tobytes())
+        n = len(block_tokens)
+        return _blake2b_128(parent_hash + struct.pack(f"<I{n}q", n, *block_tokens))
 
     def _chunk_tokens(self, token_ids: Sequence[int]) -> list[Sequence[int]]:
         n = len(token_ids)
@@ -212,19 +232,39 @@ class DiskPrefixRadixTree:
                 self._page_to_refs.pop(pid, None)
 
     def _remove_subtree_locked(self, root_h: bytes) -> None:
-        """Recursively remove orphaned unpinned descendant nodes from ``root_h``."""
+        """Recursively remove orphaned unpinned descendant nodes while preserving skeleton ancestors of pinned nodes."""
+        root_node = self._nodes.get(root_h)
+        if root_node is None:
+            self._children.pop(root_h, None)
+            return
+
+        # Collect full subtree rooted at root_h and keep any pinned node + all its ancestors up to root_h
+        subtree: list[bytes] = []
         stack = [root_h]
+        keep_set: set[bytes] = set()
         while stack:
             cur_h = stack.pop()
             node = self._nodes.get(cur_h)
             if node is None:
-                self._children.pop(cur_h, None)
                 continue
+            subtree.append(cur_h)
             if node.pin_count > 0:
+                walk = cur_h
+                while walk in self._nodes and walk not in keep_set:
+                    keep_set.add(walk)
+                    if walk == root_h:
+                        break
+                    walk = self._nodes[walk].parent_hash
+            stack.extend(self._children.get(cur_h, ()))
+
+        # Remove only nodes not in keep_set (post-order: deepest first)
+        for cur_h in reversed(subtree):
+            if cur_h in keep_set:
                 continue
-            children = list(self._children.pop(cur_h, ()))
-            stack.extend(children)
-            self._nodes.pop(cur_h, None)
+            node = self._nodes.pop(cur_h, None)
+            self._children.pop(cur_h, None)
+            if node is None:
+                continue
             parent_set = self._children.get(node.parent_hash)
             if parent_set is not None:
                 parent_set.discard(cur_h)
@@ -339,7 +379,7 @@ class DiskPrefixRadixTree:
                 fp.write(hdr)
                 fp.write(payload)
                 fp.flush()
-                os.fsync(fp.fileno())
+                _fsync_fd(fp.fileno())
             os.replace(tmp, self.path)
             _fsync_dir(self.vault_dir)
             self._dirty = False

@@ -61,6 +61,7 @@ from .protocol import (
     OP_PING,
     OP_PREFETCH_HINT,
     OP_TENSOR_PUT,
+    OP_TIER_MIGRATE,
     QTYPE_TO_ENC,
     SHM_THRESHOLD_BYTES,
     TENSOR_ENC_BF16,
@@ -70,6 +71,7 @@ from .protocol import (
     aes_gmac_available,
     close_shm_cache,
     create_tuned_loopback_socket,
+    get_shm_doorbell,
     gmac_nonce,
     header_auth_aad,
     hkdf_sha256,
@@ -101,6 +103,21 @@ from .worker import (
 )
 
 _UPLOAD_OPS = frozenset({OP_TENSOR_PUT, OP_EXPERT_PUT, OP_NXAR_PUT})
+
+_QUANT_ROW_STRIDE: dict[int, tuple[int, int]] = {
+    2: (32, 18),    # Q4_0
+    8: (32, 34),    # Q8_0
+    12: (256, 144), # Q4_K
+    23: (256, 136), # IQ4_XS
+}
+
+
+def model_shard_key(model_id: str | None, layer_key: str) -> str:
+    """Namespace shard/CRDT keys by model_id while staying 100% backward compatible."""
+    mid = str(model_id or "").strip()
+    if not mid or layer_key.startswith(f"m:{mid}:"):
+        return layer_key
+    return f"m:{mid}:{layer_key}"
 
 
 _PO2C_FN: Any = None
@@ -152,6 +169,8 @@ class PeerConnection:
     last_rtt_ms: float = 0.0
     last_caps: dict[str, Any] = field(default_factory=dict)
     last_telemetry: dict[str, Any] = field(default_factory=dict)
+    shm_doorbell_id: str = ""
+    last_crdt_digest: str = ""
 
 
 class NexusCloudCoordinator:
@@ -169,6 +188,7 @@ class NexusCloudCoordinator:
         require_auth: bool = False,
         crdt: Any | None = None,
         max_payload_bytes: int = MAX_FRAME_PAYLOAD_BYTES,
+        _psk_bytes: bytes | None = None,
     ) -> None:
         self.node_id = node_id
         self.peers: dict[str, PeerConnection] = {}
@@ -182,6 +202,11 @@ class NexusCloudCoordinator:
         node_id_cls, _, _ = load_security_types()
         self.identity = identity if identity is not None else node_id_cls(node_id)
         self.cluster_secret = cluster_secret
+        self._psk_bytes: bytes | None = (
+            bytes(_psk_bytes)
+            if _psk_bytes is not None
+            else (hashlib.sha256(cluster_secret.encode("utf-8")).digest() if cluster_secret else None)
+        )
         self.require_auth = bool(require_auth)
         self.crdt: Any = crdt if crdt is not None else _make_crdt(node_id)
 
@@ -189,6 +214,7 @@ class NexusCloudCoordinator:
         self.split_placement: dict[str, list[tuple[str, int, int]]] = {}
         self.moe_placement: dict[tuple[int, int], list[str]] = {}
         self.nxar_placement: dict[str, list[str]] = {}
+        self._model_inflight: dict[tuple[str, str], int] = {}
 
         self.total_wire_tx_bytes: int = 0
         self.total_wire_rx_bytes: int = 0
@@ -208,6 +234,10 @@ class NexusCloudCoordinator:
         if self._shm_tx is None or self._shm_tx._closed:
             self._shm_tx = ShmRingSlab(size=DEFAULT_SHM_SLAB_BYTES, create=True)
         return self._shm_tx
+
+    def warm_shm_tx(self) -> ShmRingSlab:
+        """Pre-allocate coordinator 2 MiB SHM TX slab off the serial event-loop path."""
+        return self._ensure_shm_tx()
 
     def _next_req_id(self) -> int:
         rid = self._req_seq
@@ -296,6 +326,7 @@ class NexusCloudCoordinator:
         ctrl_flags: int = 0,
         timeout: float = 15.0,
         traffic_kind: str | None = None,
+        model_id: str | None = None,
         _shm_ref_override: tuple[bytes, memoryview] | None = None,
         _shm_consumer: Callable[[bytes | memoryview], Any] | None = None,
     ) -> tuple[Nxc2Header, Any]:
@@ -380,16 +411,58 @@ class NexusCloudCoordinator:
                 await asyncio.sleep(sim_s)
 
         peer.inflight += 1
+        mid_key = (peer.node_id, str(model_id)) if model_id else None
+        if mid_key is not None:
+            self._model_inflight[mid_key] = self._model_inflight.get(mid_key, 0) + 1
         timer: asyncio.TimerHandle | None = None
         resolved_shm: bytes | memoryview | None = None
         rx_shm_slab: ShmRingSlab | None = None
         rx_shm_off: int = -1
         try:
-            async with peer.write_lock:
-                write_frame_parts(peer.writer, parts, body_len)
-                transport = peer.writer.transport
-                if transport is None or transport.get_write_buffer_size() > 0:
-                    await peer.writer.drain()
+            db_entry = (
+                get_shm_doorbell(peer.shm_doorbell_id)
+                if (
+                    peer.shm_doorbell_id
+                    and op not in (OP_AUTH_HANDSHAKE, 5)  # OP_SHUTDOWN stays on TCP
+                    and self.sim_gbps == 0.0
+                    and self.sim_rtt_ms == 0.0
+                )
+                else None
+            )
+            if db_entry is not None:
+                db_loop, db_handler = db_entry
+                req_hdr_obj = Nxc2Header.unpack(parts[0])
+                req_body_bytes = (
+                    parts[1]
+                    if (len(parts) == 2 and isinstance(parts[1], bytes))
+                    else b"".join(p if isinstance(p, bytes) else bytes(p) for p in parts[1:])
+                )
+
+                def _on_db_reply(r_hdr: Nxc2Header, r_body: bytes) -> None:
+                    wire_in = 64 + len(r_body)
+                    peer.wire_rx_bytes += wire_in
+                    self.total_wire_rx_bytes += wire_in
+                    tk_r = self._req_traffic_kind.pop((peer.node_id, r_hdr.req_id), tk)
+                    if tk_r == "upload":
+                        peer.upload_wire_rx_bytes += wire_in
+                        self.upload_wire_rx_bytes += wire_in
+                    else:
+                        peer.infer_wire_rx_bytes += wire_in
+                        self.infer_wire_rx_bytes += wire_in
+                    f_wait = peer.pending.pop(r_hdr.req_id, None)
+                    if f_wait is not None and not f_wait.done():
+                        f_wait.set_result((r_hdr, r_body))
+
+                if db_loop is loop:
+                    db_handler(req_hdr_obj, req_body_bytes, _on_db_reply)
+                else:
+                    db_loop.call_soon_threadsafe(db_handler, req_hdr_obj, req_body_bytes, _on_db_reply)
+            else:
+                async with peer.write_lock:
+                    write_frame_parts(peer.writer, parts, body_len)
+                    transport = peer.writer.transport
+                    if transport is None or transport.get_write_buffer_size() > 0:
+                        await peer.writer.drain()
             peer.wire_tx_bytes += wire_out
             self.total_wire_tx_bytes += wire_out
             if tk == "upload":
@@ -470,6 +543,12 @@ class NexusCloudCoordinator:
                 local_tx_slab.release_gen(local_tx_gen)
             if timer is not None:
                 timer.cancel()
+            if mid_key is not None:
+                rem_m = self._model_inflight.get(mid_key, 1) - 1
+                if rem_m <= 0:
+                    self._model_inflight.pop(mid_key, None)
+                else:
+                    self._model_inflight[mid_key] = rem_m
             peer.inflight = max(0, peer.inflight - 1)
 
     async def authenticate_peer(
@@ -499,11 +578,14 @@ class NexusCloudCoordinator:
         }
         if is_local:
             req["shm_tx_name"] = self._ensure_shm_tx().name
+        init_crdt = _crdt_snapshot_safe(self.crdt)
+        if isinstance(init_crdt, dict) and 0 < len(init_crdt) <= 16:
+            req["crdt_entries"] = init_crdt
         if ticket:
             req["session_ticket"] = ticket
         ikm = b""
         if self.cluster_secret:
-            psk = hashlib.sha256(self.cluster_secret.encode("utf-8")).digest()
+            psk = self._psk_bytes if self._psk_bytes is not None else hashlib.sha256(self.cluster_secret.encode("utf-8")).digest()
             req["client_mac"] = hmac.new(psk, transcript, hashlib.sha256).hexdigest()
             ikm = psk
         else:
@@ -516,7 +598,7 @@ class NexusCloudCoordinator:
         _, body = await self._rpc(
             peer,
             op=OP_AUTH_HANDSHAKE,
-            payload=json.dumps(req).encode("utf-8"),
+            payload=json.dumps(req, separators=(",", ":")).encode("utf-8"),
             timeout=timeout,
             traffic_kind="infer",
         )
@@ -549,10 +631,13 @@ class NexusCloudCoordinator:
                     open_cached_shm(self._shm_rx_cache, str(shm_rx_name))
                 except Exception:
                     pass
+            db_id = str(rsp.get("shm_doorbell_id", ""))
+            peer.shm_doorbell_id = db_id if (db_id and get_shm_doorbell(db_id) is not None) else ""
         peer.cap_token = rsp.get("capability_token")
         peer.session_ticket = rsp.get("session_ticket") or peer.session_ticket
         peer.authenticated = True
         peer.last_rtt_ms = rtt_ms
+        peer.last_crdt_digest = str(rsp.get("crdt_digest", ""))
         # Consume piggybacked capabilities, telemetry, and initial CRDT entries if provided.
         caps = rsp.get("capabilities")
         if isinstance(caps, dict):
@@ -674,14 +759,17 @@ class NexusCloudCoordinator:
         blob: bytes,
         descriptor: bytes = b"",
         replica_nodes: Sequence[str] | None = None,
+        *,
+        model_id: str | None = None,
     ) -> dict[str, Any]:
         """Replicate a lossless NXAR blob + 48B descriptor to target replicas."""
+        eff_key = model_shard_key(model_id, key)
         targets = list(replica_nodes) if replica_nodes is not None else [n for n, p in self.peers.items() if p.alive][:2]
         if not targets:
             raise RuntimeError("No target peers available for put_nxar_shard")
         if self.local_vault is not None:
-            self.local_vault.put_nxar_blob(key, blob, descriptor)
-        key_b = key.encode("utf-8")
+            self.local_vault.put_nxar_blob(eff_key, blob, descriptor)
+        key_b = eff_key.encode("utf-8")
         desc_mv = memoryview(descriptor)
         blob_mv = memoryview(blob)
         meta_hdr = struct.pack("<HHI", len(key_b), len(desc_mv), len(blob_mv))
@@ -709,6 +797,7 @@ class NexusCloudCoordinator:
                         payload_parts=None if (shm_override is not None and self.peers[nid].same_host) else parts,
                         timeout=30.0,
                         traffic_kind="upload",
+                        model_id=model_id,
                         _shm_ref_override=shm_override if self.peers[nid].same_host else None,
                     )
                     for nid in targets
@@ -719,44 +808,53 @@ class NexusCloudCoordinator:
                 shm_override[1].release()
             if shared_tx_slab is not None and shared_tx_gen is not None:
                 shared_tx_slab.release_gen(shared_tx_gen)
-        self.nxar_placement[key] = targets
+        self.nxar_placement[eff_key] = targets
         if hasattr(self.crdt, "add_shard_owner") and callable(self.crdt.add_shard_owner):
             for t_nid in targets:
-                self.crdt.add_shard_owner(f"nxar.{key}", t_nid, meta={"size": len(blob)})
+                self.crdt.add_shard_owner(f"nxar.{eff_key}", t_nid, meta={"size": len(blob)})
         else:
-            _crdt_set_meta_safe(self.crdt, f"nxar.{key}", {"replicas": targets, "size": len(blob)})
-        return {"key": key, "replicas": targets, "blob_bytes": len(blob), "descriptor_bytes": len(descriptor)}
+            _crdt_set_meta_safe(self.crdt, f"nxar.{eff_key}", {"replicas": targets, "size": len(blob)})
+        return {"key": eff_key, "replicas": targets, "blob_bytes": len(blob), "descriptor_bytes": len(descriptor)}
 
     async def get_nxar_shard(
         self,
         key: str,
         *,
         preferred_nodes: Sequence[str] | None = None,
+        model_id: str | None = None,
     ) -> tuple[bytes, bytes]:
-        """Fetch `(descriptor_bytes, blob_bytes)` from replicas with local vault fallback."""
-        candidates = list(preferred_nodes) if preferred_nodes is not None else list(self.nxar_placement.get(key, []))
+        """Fetch `(descriptor_bytes, blob_bytes)` preferring same_host / lowest-inflight replica."""
+        eff_key = model_shard_key(model_id, key)
+        raw_cands = list(preferred_nodes) if preferred_nodes is not None else list(self.nxar_placement.get(eff_key, []))
+        candidates = sorted(
+            (nid for nid in raw_cands if nid in self.peers and self.peers[nid].alive),
+            key=lambda nid: (
+                not self.peers[nid].same_host,
+                self.peers[nid].inflight,
+                self.peers[nid].last_rtt_ms,
+            ),
+        )
         last_err: Exception | None = None
         for nid in candidates:
-            peer = self.peers.get(nid)
-            if peer is None or not peer.alive:
-                continue
+            peer = self.peers[nid]
             try:
                 _, parsed = await self._rpc(
                     peer,
                     op=OP_NXAR_GET,
-                    payload=key.encode("utf-8"),
+                    payload=eff_key.encode("utf-8"),
                     timeout=15.0,
                     traffic_kind="infer",
+                    model_id=model_id,
                     _shm_consumer=unpack_nxar_get_response,
                 )
                 return parsed
             except Exception as exc:
                 last_err = exc
         if self.local_vault is not None:
-            got = self.local_vault.get_nxar_blob(key)
+            got = self.local_vault.get_nxar_blob(eff_key)
             if got is not None:
                 return got
-        raise RuntimeError(f"NXAR shard {key!r} unavailable across {candidates}: {last_err}")
+        raise RuntimeError(f"NXAR shard {eff_key!r} unavailable across {candidates}: {last_err}")
 
     async def dispatch_nexter_job(
         self,
@@ -973,6 +1071,98 @@ class NexusCloudCoordinator:
         await asyncio.gather(*tasks)
         self.split_placement[key] = meta
         return meta
+
+    async def upload_omni_split_quant(
+        self,
+        key: str,
+        qmat: QuantMatrix,
+        worker_nodes: Sequence[str],
+        *,
+        model_id: str | None = None,
+        replication: int = 1,
+        pin_hot: bool = True,
+    ) -> list[tuple[str, int, int]]:
+        """OMNI-SPLIT for GGML quantized matrices aligned to row/block boundaries."""
+        nodes = list(worker_nodes)
+        if not nodes:
+            raise ValueError("worker_nodes must be non-empty for upload_omni_split_quant")
+        qtype = int(qmat.qtype)
+        if qtype not in _QUANT_ROW_STRIDE:
+            raise ValueError(f"Unsupported qtype={qtype} for upload_omni_split_quant")
+        blk_elems, blk_bytes = _QUANT_ROW_STRIDE[qtype]
+        rows = int(qmat.rows)
+        cols = int(qmat.cols)
+        if cols % blk_elems != 0:
+            raise ValueError(f"cols={cols} must be a multiple of block size {blk_elems} for qtype={qtype}")
+        row_bytes = (cols // blk_elems) * blk_bytes
+        raw = qmat.data
+        n_shards = min(len(nodes), rows)
+        edges = np.linspace(0, rows, n_shards + 1, dtype=int)
+        eff_key = model_shard_key(model_id, key)
+
+        meta: list[tuple[str, int, int]] = []
+        tasks = []
+        for idx in range(n_shards):
+            r0, r1 = int(edges[idx]), int(edges[idx + 1])
+            skey = f"{eff_key}#split{idx}"
+            shard_bytes = raw[r0 * row_bytes : r1 * row_bytes]
+            shard_qmat = QuantMatrix(shard_bytes, r1 - r0, cols, qtype, orig_cols=qmat.orig_cols)
+            reps = [nodes[(idx + r) % len(nodes)] for r in range(min(replication, len(nodes)))]
+            meta.append((skey, r0, r1))
+            tasks.append(self.upload_quant_shard(skey, shard_qmat, reps, pin_hot=pin_hot))
+        await asyncio.gather(*tasks)
+        self.split_placement[eff_key] = meta
+        return meta
+
+    async def evict_model(
+        self,
+        model_id: str,
+        *,
+        action: str = "evict",
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        """Gracefully drain in-flight RPCs, batch-evict prefix on workers, and publish CRDT tombstones."""
+        act = str(action).strip().lower()
+        if act not in ("demote", "evict"):
+            raise ValueError(f"Unsupported evict_model action: {action!r}")
+        mid = str(model_id).strip()
+        prefix = f"m:{mid}:"
+
+        deadline = time.perf_counter() + max(0.0, float(timeout))
+        while any(m == mid and cnt > 0 for (_nid, m), cnt in self._model_inflight.items()):
+            if time.perf_counter() >= deadline:
+                break
+            await asyncio.sleep(0.005)
+
+        alive_ids = [nid for nid, p in self.peers.items() if p.alive]
+        payload = json.dumps({"model_id": mid, "prefix": prefix, "action": act}, separators=(",", ":")).encode("utf-8")
+
+        async def _migrate_one(nid: str) -> tuple[str, dict[str, Any]]:
+            try:
+                _, body = await self._rpc(self.peers[nid], op=OP_TIER_MIGRATE, payload=payload, timeout=10.0)
+                return nid, json.loads(bytes(body).decode("utf-8"))
+            except Exception as exc:
+                return nid, {"error": str(exc)}
+
+        worker_results: dict[str, Any] = {}
+        if alive_ids:
+            for nid, res in await asyncio.gather(*(_migrate_one(nid) for nid in alive_ids)):
+                worker_results[nid] = res
+
+        pruned = 0
+        if act == "evict":
+            for d in (self.linear_placement, self.split_placement, self.nxar_placement, self.linear_bytes_catalog):
+                for k in [key for key in d if key.startswith(prefix)]:
+                    d.pop(k, None)
+                    pruned += 1
+        _crdt_set_meta_safe(self.crdt, f"tombstone.{prefix}", {"tombstone": True, "action": act, "ts": time.time()})
+        return {
+            "model_id": mid,
+            "prefix": prefix,
+            "action": act,
+            "workers": worker_results,
+            "pruned_placements": pruned,
+        }
 
     async def linear_omni_split(self, key: str, x_f32: np.ndarray, *, fp32_return: bool = True) -> np.ndarray:
         """Execute OMNI-SPLIT row-sharded linear projection concurrently and concatenate outputs."""

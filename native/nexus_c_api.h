@@ -52,10 +52,11 @@ typedef enum NexusMode {
 } NexusMode;
 
 typedef enum NexusQuantType {
-    NEXUS_QTYPE_Q4_0   = 2,
-    NEXUS_QTYPE_Q8_0   = 8,
-    NEXUS_QTYPE_Q4_K   = 12,
-    NEXUS_QTYPE_IQ4_XS = 23
+    NEXUS_QTYPE_Q4_0     = 2,
+    NEXUS_QTYPE_Q8_0     = 8,
+    NEXUS_QTYPE_Q4_K     = 12,
+    NEXUS_QTYPE_IQ4_XS   = 23,
+    NEXUS_QTYPE_Q4_0_4X4 = 100
 } NexusQuantType;
 
 typedef struct NexusMatrixHandle NexusMatrixHandle;
@@ -235,6 +236,19 @@ NEXUS_API int32_t nexus_kv_compact_inplace(
  * ============================================================================ */
 
 NEXUS_API uint64_t nexus_quant_row_bytes(int32_t qtype, uint32_t cols);
+NEXUS_API size_t nexus_quant_mat_bytes(int32_t qtype, uint32_t rows, uint32_t cols);
+NEXUS_API int32_t nexus_quant_repack_q4_0_to_4x4(
+    const void* src_q4_0,
+    uint32_t rows,
+    uint32_t cols,
+    void* dst_4x4
+);
+NEXUS_API int32_t nexus_quant_unpack_4x4_to_q4_0(
+    const void* src_4x4,
+    uint32_t rows,
+    uint32_t cols,
+    void* dst_q4_0
+);
 
 NEXUS_API int32_t nexus_quant_pack_f32(
     int32_t qtype,
@@ -552,6 +566,17 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_f32(
     uint32_t num_pages, uint32_t num_phys_pages, uint32_t page_size, uint32_t head_dim,
     float inv_sqrt_d, float eps_mass, float* out_f32, uint64_t* out_total_kept_pages_or_null);
 
+NEXUS_API int32_t nexus_kv_paged_attn_multihead_ex_f32(
+    const float* q_f32, const void* k_pool, const uint16_t* k_scales_f16_or_null,
+    const void* v_pool, const uint16_t* v_scales_f16_or_null, int32_t kv_dtype, int32_t is_fwht,
+    const uint32_t* page_table_or_null, const float* k_means_or_null, const float* r_pages_or_null,
+    const float* k_mins_or_null, const float* k_maxs_or_null, const uint32_t* page_lens_or_null,
+    uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t num_q_tokens,
+    uint32_t num_pages, uint32_t num_phys_pages, uint32_t page_size, uint32_t head_dim,
+    float inv_sqrt_d, float eps_mass,
+    const int64_t* q_positions_or_null, int32_t causal,
+    float* out_f32, uint64_t* out_total_kept_pages_or_null);
+
 /* Multi-head GQA certified page pruning union bitmask.
  * Writes out_kv_page_mask[num_kv_heads, (num_pages + 63) / 64] where bit p is 1 if any
  * mapped (q_head, q_token) retains page p; *out_total_kept_or_null receives total set bits.
@@ -628,6 +653,16 @@ NEXUS_API int32_t nexus_bitmap_contains_and_rank_batch(
     uint64_t num_queries,
     uint8_t* out_hits,
     uint32_t* out_inc_ranks
+);
+
+NEXUS_API int32_t nexus_bitmap_contains_and_rank_batch_u64(
+    const uint64_t* words,
+    size_t n_words,
+    const uint64_t* rank9_dir_or_null,
+    const uint64_t* queries,
+    size_t num_queries,
+    uint8_t* out_hits,
+    uint64_t* out_inc_ranks
 );
 
 /* Native C++20 DegenerationGuard (100% parity with nexus/guard.py). */
@@ -769,6 +804,8 @@ typedef struct NexusCpuTopology {
 NEXUS_API int32_t nexus_get_cpu_topology(NexusCpuTopology* out_topo);
 NEXUS_API int32_t nexus_set_core_policy(int32_t policy);
 NEXUS_API int32_t nexus_get_core_policy(void);
+NEXUS_API int32_t nexus_set_decode_max_m(uint32_t max_m);
+NEXUS_API uint32_t nexus_get_decode_max_m(void);
 
 /* Fused in-register NXZC3001 decode -> direct FP32 K-dot + V-FMA FlashAttention-2 update.
  * Returns 0 on success, -4 if unsupported/fallback to decode+attend, <0 on corruption/error.
@@ -818,12 +855,13 @@ NEXUS_API void nexus_nexter_trim_scratch(void);
 
 /* Drop-in llama.cpp / ggml graph compute bridge (exact upstream ggml_type IDs). */
 typedef enum NexusGgmlType {
-    NEXUS_GGML_TYPE_F32    = 0,
-    NEXUS_GGML_TYPE_Q4_0   = 2,
-    NEXUS_GGML_TYPE_Q8_0   = 8,
-    NEXUS_GGML_TYPE_Q4_K   = 12,
-    NEXUS_GGML_TYPE_IQ4_XS = 23,
-    NEXUS_GGML_TYPE_BF16   = 30
+    NEXUS_GGML_TYPE_F32      = 0,
+    NEXUS_GGML_TYPE_Q4_0     = 2,
+    NEXUS_GGML_TYPE_Q8_0     = 8,
+    NEXUS_GGML_TYPE_Q4_K     = 12,
+    NEXUS_GGML_TYPE_IQ4_XS   = 23,
+    NEXUS_GGML_TYPE_BF16     = 30,
+    NEXUS_GGML_TYPE_Q4_0_4X4 = 100
 } NexusGgmlType;
 
 /* Returns 1 if executed by NEXUS kernels, 0 if unsupported (caller falls back to ggml-cpu), <0 on error. */
@@ -872,6 +910,16 @@ NEXUS_API int32_t nexus_ggml_try_sparse_ffn_q4_0_f32(
 );
 
 NEXUS_API int32_t nexus_ggml_supports_type(int32_t ggml_w_type);
+
+NEXUS_API int32_t nexus_ggml_try_head_topk_bf16x(
+    const NexusMatrixHandle* lm_head,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+);
 
 /* Native C/C++ Async L1-RAM + Background RAW State Vault (zero TTFT stall, zero blocking fsync). */
 typedef struct NexusAsyncVaultHandle NexusAsyncVaultHandle;

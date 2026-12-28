@@ -2991,11 +2991,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "35.0.0"
-    assert ver.CODENAME == "QUASAR"
-    assert ver.VERSION_LABEL == "NEXUS v35.0 QUASAR"
-    assert nexus.__version__ == "35.0.0"
-    assert cli_mod.__CLI_VERSION__ == "35.0.0"
+    assert ver.__version__ == "36.0.0"
+    assert ver.CODENAME == "HYPERION"
+    assert ver.VERSION_LABEL == "NEXUS v36.0 HYPERION"
+    assert nexus.__version__ == "36.0.0"
+    assert cli_mod.__CLI_VERSION__ == "36.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3003,8 +3003,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "35.0.0" and rh["codename"] == "QUASAR"
-        assert rs["version"] == "35.0.0" and rs["codename"] == "QUASAR"
+        assert rh["version"] == "36.0.0" and rh["codename"] == "HYPERION"
+        assert rs["version"] == "36.0.0" and rs["codename"] == "HYPERION"
     except ImportError:
         pass
 
@@ -3581,8 +3581,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "35.0.0" and CODENAME == "QUASAR"
-    assert nexus.__version__ == "35.0.0"
+    assert __version__ == "36.0.0" and CODENAME == "HYPERION"
+    assert nexus.__version__ == "36.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -4046,3 +4046,416 @@ def test_43_v35_quasar_opencl_soa_x12_and_ffn_chain() -> None:
             assert vram_used == 0, f"Expected vram_bytes_used=0 after close, got {info}"
         finally:
             h2.close()
+
+
+# ---------------------------------------------------------------------------
+# 44. v36.0 HYPERION — Q4_0_4X4 Zero-RAM, Decode Max-M, Head Bridge & Causal KV
+# ---------------------------------------------------------------------------
+
+
+def test_44_q4_0_4x4_zero_ram_repack_and_decode_max_m_and_head_bridge() -> None:
+    from nexus import native_ffi as ffi
+
+    assert ffi.native_available, "nexus_core shared library required"
+    rng = np.random.default_rng(3644)
+
+    # 1. Decode max-M default 8 + runtime update + clamp/restore
+    orig_m = ffi.get_decode_max_m()
+    assert orig_m == 8, f"Expected default decode_max_m=8, got {orig_m}"
+    assert ffi.set_decode_max_m(6) == 0 and ffi.get_decode_max_m() == 6
+    assert ffi.set_decode_max_m(0) != 0 and ffi.get_decode_max_m() == 6
+    assert ffi.set_decode_max_m(65) != 0 and ffi.get_decode_max_m() == 6
+    assert ffi.set_decode_max_m(8) == 0 and ffi.get_decode_max_m() == 8
+
+    # 2. Q4_0_4X4 zero extra RAM, exact roundtrip & GEMM parity (tail & aligned)
+    for rows, cols in ((131, 160), (256, 256)):
+        q4_b = ffi.quant_mat_bytes(ffi.NEXUS_QTYPE_Q4_0, rows, cols)
+        q4x4_b = ffi.quant_mat_bytes(ffi.NEXUS_QTYPE_Q4_0_4X4, rows, cols)
+        assert q4x4_b == q4_b, f"Q4_0_4X4 must have 0 extra bytes: {q4x4_b} != {q4_b}"
+
+        w = (rng.standard_normal((rows, cols)) * 0.05).astype(np.float32)
+        qm4 = ffi.QuantMatrix.from_f32(w, ffi.NEXUS_QTYPE_Q4_0)
+        blob_4x4 = ffi.quant_repack_q4_0_to_4x4(qm4.data, rows, cols)
+        assert len(blob_4x4) == q4_b
+        unpacked = ffi.quant_unpack_4x4_to_q4_0(blob_4x4, rows, cols)
+        assert unpacked == bytes(qm4.data), "Q4_0_4X4 round-trip must be byte-exact"
+
+        qm4x4 = ffi.QuantMatrix(blob_4x4, rows, cols, ffi.NEXUS_QTYPE_Q4_0_4X4)
+        for m in (1, 4, 8, 32):
+            x = rng.standard_normal((m, cols)).astype(np.float32)
+            y_ref = qm4.gemm(x)
+            y_4x4 = qm4x4.gemm(x)
+            assert np.allclose(y_4x4, y_ref, atol=1e-4, rtol=1e-4), (
+                f"Q4_0_4X4 parity failed ({rows}x{cols}, M={m}): max={np.max(np.abs(y_4x4 - y_ref))}"
+            )
+
+    # 3. Certified NEXUS-HEAD BF16-X12 bridge: 100% exact Top-K recall
+    v_sz, h_dim, k_top = 4096, 128, 16
+    w_bf16 = _fp32_to_bf16_u16(rng.standard_normal((v_sz, h_dim), dtype=np.float32) * 0.04)
+    w_ref = ffi.bf16_u16_to_f32(w_bf16)
+    hm_norm = ffi.NexusMatrix.from_bf16_u16(w_bf16, mode=ffi.NEXUS_MODE_X12, compute_row_res_l2=True)
+    hm_nonorm = ffi.NexusMatrix.from_bf16_u16(w_bf16, mode=ffi.NEXUS_MODE_X12, compute_row_res_l2=False)
+    x_h = rng.standard_normal((4, h_dim), dtype=np.float32)
+    rc_fb, _, _, _ = ffi.ggml_try_head_topk_bf16x(hm_nonorm, x_h, k_top)
+    assert rc_fb == 0
+    rc_h, ids_h, scores_h, st_h = ffi.ggml_try_head_topk_bf16x(hm_norm, x_h, k_top)
+    assert rc_h == 1 and st_h is not None and st_h["pruned_pct"] > 50.0
+    logits_ref = x_h @ w_ref.T
+    for mi in range(x_h.shape[0]):
+        top_ref = np.argsort(-logits_ref[mi])[:k_top]
+        assert set(ids_h[mi].tolist()) == set(top_ref.tolist())
+        assert np.allclose(np.sort(scores_h[mi]), np.sort(logits_ref[mi, top_ref]), atol=1e-4, rtol=1e-4)
+
+    # 4. nexus_kv_paged_attn_multihead_ex_f32 causal exactness with future spike
+    hq, hkv, pages, ps, d_h = 8, 2, 4, 16, 64
+    k_pool = (rng.standard_normal((hkv, pages, ps, d_h)) * 0.2).astype(np.float32)
+    v_pool = (rng.standard_normal((hkv, pages, ps, d_h)) * 0.2).astype(np.float32)
+    # Huge spike in future pages 2..3 that MUST be completely masked out for pos < 32
+    k_pool[:, 2:, :, :] = 20.0
+    v_pool[:, 2:, :, :] = 1000.0
+    q_mh = rng.standard_normal((hq, 8, d_h)).astype(np.float32)
+    q_pos = np.arange(8, 16, dtype=np.int64)
+    out_ex, kept_ex = ffi.kv_paged_attn_multihead_ex_f32(
+        q_mh, k_pool, v_pool, kv_format=ffi.NEXUS_KV_F32, q_positions=q_pos, causal=True, return_kept=True
+    )
+    assert kept_ex > 0 and np.all(np.isfinite(out_ex))
+    assert float(np.max(np.abs(out_ex))) < 10.0, f"Future page leaked into causal output: max={np.max(np.abs(out_ex))}"
+
+
+# ---------------------------------------------------------------------------
+# 45. v36.0 HYPERION — Multi-GPU Enum, Strict Backend, BF16 Chain & Pareto
+# ---------------------------------------------------------------------------
+
+
+def test_45_multigpu_enum_strict_backend_bf16_chain_and_pareto() -> None:
+    from nexus import native_ffi as ffi
+
+    assert ffi.cloud_available, "nexus_cloud shared library required"
+    rng = np.random.default_rng(3645)
+
+    # 1. Strict backend rejection & out-of-range index failure (never silently clamp to 0)
+    with pytest.raises(RuntimeError):
+        ffi.NexusCloudHandle("gpu://cuda:99")
+    with pytest.raises(RuntimeError):
+        ffi.NexusCloudHandle("gpu://opencl:99")
+
+    # 2. Device enumeration + 0 B private_mem_spill + BF16-X12 2L chain parity
+    h = ffi.NexusCloudHandle("gpu://opencl:0")
+    try:
+        n_devs = h.get_device_count()
+        assert n_devs >= 1
+        d0 = h.get_device_info(0)
+        assert d0["cus"] > 0 and d0["vram_bytes"] > 0 and d0["name"]
+        assert h.get_max_spill() == 0, f"Expected 0 B OpenCL private mem spill, got {h.get_max_spill()}"
+
+        ch_h, ch_f = 512, 1024
+        tg, tu, td, nws = [], [], [], []
+        for _ in range(2):
+            tg.append(h.put_tensor_bf16(_fp32_to_bf16_u16(rng.standard_normal((ch_f, ch_h), dtype=np.float32) * 0.03)))
+            tu.append(h.put_tensor_bf16(_fp32_to_bf16_u16(rng.standard_normal((ch_f, ch_h), dtype=np.float32) * 0.03)))
+            td.append(h.put_tensor_bf16(_fp32_to_bf16_u16(rng.standard_normal((ch_h, ch_f), dtype=np.float32) * 0.03)))
+            nws.append(np.ones((ch_h,), dtype=np.float32))
+        x_bf = rng.standard_normal((2, ch_h), dtype=np.float32)
+        z = h.ffn_block_bf16_x12_f32(tg[0], tu[0], td[0], nws[0], x_bf, ch_h, ch_f)
+        y_2b = h.ffn_block_bf16_x12_f32(tg[1], tu[1], td[1], nws[1], z, ch_h, ch_f)
+        y_ch = h.ffn_chain_bf16_x12_f32(tg, tu, td, nws, x_bf, ch_h, ch_f)
+        cos_ch = float(np.dot(y_ch.ravel(), y_2b.ravel()) / (np.linalg.norm(y_ch) * np.linalg.norm(y_2b)))
+        assert cos_ch >= 0.99999, f"BF16-X12 2L chain cos={cos_ch}"
+    finally:
+        h.close()
+
+    # 3. 2048x2048 Q4_0 Pareto guarantee (must not lock slow split over fast L3 CPU)
+    rows, cols = 2048, 2048
+    w_q = (rng.standard_normal((rows, cols)) * 0.03).astype(np.float32)
+    qm4 = ffi.QuantMatrix.from_f32(w_q, ffi.NEXUS_QTYPE_Q4_0)
+    x1 = rng.standard_normal((1, cols), dtype=np.float32)
+    # Warm CPU
+    for _ in range(4):
+        _ = qm4.gemm(x1)
+    t_cpu = min(
+        (lambda t0=time.perf_counter(): (qm4.gemm(x1), (time.perf_counter() - t0) * 1000.0)[1])()
+        for _ in range(8)
+    )
+    hs = ffi.NexusCloudHandle("gpu://opencl:0?split=auto,cpu://avx2:6")
+    try:
+        tid = hs.put_tensor_omni_quant(ffi.NEXUS_QTYPE_Q4_0, qm4.data, rows, cols, gpu_pct=0)
+        for _ in range(20):
+            _ = hs.linear_quant_f32(tid, ffi.NEXUS_QTYPE_Q4_0, x1, rows, cols)
+        t_split = sorted(
+            (lambda t0=time.perf_counter(): (hs.linear_quant_f32(tid, ffi.NEXUS_QTYPE_Q4_0, x1, rows, cols), (time.perf_counter() - t0) * 1000.0)[1])()
+            for _ in range(9)
+        )[4]
+        assert t_split <= max(t_cpu * 1.45, t_cpu + 0.08), f"Pareto regression: split={t_split:.4f} vs cpu={t_cpu:.4f}"
+        assert hs.get_max_spill() == 0
+    finally:
+        hs.close()
+
+    h_chk = ffi.NexusCloudHandle("gpu://opencl:0")
+    try:
+        info = h_chk.gpu_info()
+        assert int(info.get("vram_bytes_used", 0) or 0) == 0
+    finally:
+        h_chk.close()
+
+
+# ---------------------------------------------------------------------------
+# 46. v36.0 HYPERION — Multi-Model disk_context, Crash-Safe Compact, Rank9 u64
+# ---------------------------------------------------------------------------
+
+
+def test_46_multimodel_disk_context_budget_crash_safe_and_rank9_u64(tmp_path: pathlib.Path) -> None:
+    from disk_context import DiskContextConfig, DiskContextStore, GlobalBudgetManager, namespace_id_for_model
+    from nexus import native_ffi as ffi
+
+    rng = np.random.default_rng(3646)
+
+    # 1. Isolated multi-model namespaces + shared GlobalBudgetManager byte eviction
+    gbm = GlobalBudgetManager(max_l1_bytes=64 * 1024, max_disk_bytes=16 * 1024 * 1024)
+    root = tmp_path / "mm_vault"
+    cfg_a = DiskContextConfig(
+        vault_dir=root, kv_mode="bf16_exact", page_size=16, ram_pages=8,
+        model_id="model-alpha", dedup_scope="namespace", budget_manager=gbm,
+    )
+    cfg_b = DiskContextConfig(
+        vault_dir=root, kv_mode="bf16_exact", page_size=16, ram_pages=8,
+        model_id="model-beta", dedup_scope="namespace", budget_manager=gbm,
+    )
+    assert namespace_id_for_model("model-alpha") != namespace_id_for_model("model-beta")
+    with DiskContextStore(num_kv_heads=2, head_dim=32, config=cfg_a) as sa, DiskContextStore(
+        num_kv_heads=2, head_dim=32, config=cfg_b
+    ) as sb:
+        ka = rng.standard_normal((2, 64, 32), dtype=np.float32) * 0.2
+        va = rng.standard_normal((2, 64, 32), dtype=np.float32) * 0.2
+        kb = rng.standard_normal((2, 64, 32), dtype=np.float32) * 0.2
+        vb = rng.standard_normal((2, 64, 32), dtype=np.float32) * 0.2
+        sa.append(ka, va)
+        sb.append(kb, vb)
+        sa.flush_to_disk()
+        sb.flush_to_disk()
+        # Separate model subdirectories exist; zero metadata collision
+        assert (root / "models" / namespace_id_for_model("model-alpha")).is_dir()
+        assert (root / "models" / namespace_id_for_model("model-beta")).is_dir()
+        # Zero-copy BF16 L1 view + zero-alloc FP32 get
+        k_u16, v_u16 = sa.get_page_bf16_u16(3)
+        assert k_u16.dtype == np.uint16 and v_u16.dtype == np.uint16 and not k_u16.flags.writeable
+        st_gbm = gbm.stats()
+        assert st_gbm["l1_used_bytes"] <= st_gbm["max_l1_bytes"]
+
+        # Crash-safe compact_vault checks flush_background + fsync + CRC32
+        sa.compact_tree_slots(prefix_len=32, accepted_nodes=[])
+        c_res = sa.compact_vault(min_dead_ratio=0.0)
+        assert c_res.get("skipped") is False and int(c_res["live_pages"]) == 2
+        assert int(c_res["reclaimed_bytes"]) > 0 or int(gbm.stats().get("auto_compactions", 0)) > 0 or int(c_res["new_slab_bytes"]) <= int(c_res["old_slab_bytes"])
+
+    # 2. Rank9 64-bit batch contains+rank matches exact Python reference
+    words = rng.integers(0, (1 << 64) - 1, size=2048, dtype=np.uint64)
+    r9_dir = ffi.bitmap_build_rank9_dir(words)
+    queries = rng.integers(0, 2048 * 64, size=10000, dtype=np.uint64)
+    h_u64, r_u64 = ffi.bitmap_contains_and_rank_batch_u64(words, r9_dir, queries)
+    h_u32, r_u32 = ffi.bitmap_contains_and_rank_batch(words, 2048 * 64, r9_dir, queries)
+    assert np.array_equal(h_u64, h_u32)
+    assert np.array_equal(r_u64, r_u32.astype(np.uint64))
+
+    # 3. NXAR v6 & v7 both decode with 0 bit flips
+    bf_data = _fp32_to_bf16_u16(rng.standard_normal(262144, dtype=np.float32) * 0.2)
+    old_pref = os.environ.get("NEXUS_NXAR_PREFER_V7")
+    try:
+        os.environ["NEXUS_NXAR_PREFER_V7"] = "0"
+        b6 = ffi.rans_lohi_encode_bf16(bf_data)
+        assert np.array_equal(ffi.rans_lohi_decode_bf16(b6, bf_data.size), bf_data)
+        os.environ["NEXUS_NXAR_PREFER_V7"] = "1"
+        b7 = ffi.rans_lohi_encode_bf16(bf_data)
+        assert np.array_equal(ffi.rans_lohi_decode_bf16(b7, bf_data.size), bf_data)
+    finally:
+        if old_pref is None:
+            os.environ.pop("NEXUS_NXAR_PREFER_V7", None)
+        else:
+            os.environ["NEXUS_NXAR_PREFER_V7"] = old_pref
+
+
+# ---------------------------------------------------------------------------
+# 47. v36.0 HYPERION — NexusModelPool, SharedWeightRegistry & MM Concurrency
+# ---------------------------------------------------------------------------
+
+
+def test_47_nexus_model_pool_shared_weights_and_multimodal_concurrency() -> None:
+    pytest.importorskip("fastapi")
+    import threading
+
+    from fastapi.testclient import TestClient
+
+    from nexus.api.server import ModelSpec, NexusModelPool, create_app
+    from nexus.audio import StaticEncoderKVCache, audio_stream_scope
+    from nexus.engine import SharedWeightRegistry
+    from nexus.vision import NexusVisionAccelerator
+
+    # 1. NexusModelPool multi-model routing + LRU eviction + active_refs protection + model= Prom labels
+    closed: list[str] = []
+
+    class _MockLLM:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        async def generate_chat(self, messages, *, max_tokens: int, temperature: float, tools=None):
+            return {"text": f"reply:{self.tag}"}
+
+        def close(self) -> None:
+            closed.append(self.tag)
+
+    pool = NexusModelPool(
+        specs=[
+            ModelSpec(id="alpha", modality="llm", source=lambda: _MockLLM("alpha"), est_ram_bytes=100, aliases=("a",)),
+            ModelSpec(id="beta", modality="llm", source=lambda: _MockLLM("beta"), est_ram_bytes=100),
+            ModelSpec(id="gamma", modality="llm", source=lambda: _MockLLM("gamma"), est_ram_bytes=100),
+        ],
+        max_ram_bytes=220,
+        max_loaded=2,
+        default_model="alpha",
+    )
+    app = create_app(pool=pool)
+    with TestClient(app) as client:
+        r_m = client.get("/v1/models")
+        assert r_m.status_code == 200
+        ids = {d["id"] for d in r_m.json()["data"]}
+        assert ids == {"alpha", "beta", "gamma"}
+
+        r_a = client.post("/v1/chat/completions", json={"model": "a", "messages": [{"role": "user", "content": "hi"}]})
+        assert r_a.status_code == 200 and "reply:alpha" in r_a.text
+        r_b = client.post("/v1/chat/completions", json={"model": "beta", "messages": [{"role": "user", "content": "hi"}]})
+        assert r_b.status_code == 200 and "reply:beta" in r_b.text
+        # Loading gamma must evict LRU alpha (max_loaded=2)
+        r_g = client.post("/v1/chat/completions", json={"model": "gamma", "messages": [{"role": "user", "content": "hi"}]})
+        assert r_g.status_code == 200 and "reply:gamma" in r_g.text
+        assert "alpha" in closed
+        # Unknown explicit model -> 404
+        r_404 = client.post("/v1/chat/completions", json={"model": "nope", "messages": [{"role": "user", "content": "hi"}]})
+        assert r_404.status_code == 404
+        # Prometheus keeps unlabeled aggregate AND emits model= series
+        prom = client.get("/metrics").text
+        assert "nexus_requests_total " in prom
+        assert 'model="gamma"' in prom and "nexus_model_evictions_total" in prom
+
+    # 2. SharedWeightRegistry refcount safety
+    reg = SharedWeightRegistry()
+    key = ("k", 1, 16, "f32", 0.0)
+    bundle = {"sentinel": object()}
+    reg.register(key, bundle)
+    got1 = reg.acquire(key)
+    assert got1 is bundle
+    assert reg.release(key) is None
+    assert reg.release(key) is bundle
+    assert reg.acquire(key) is None
+
+    # 3. Audio stream-scoped StaticEncoderKVCache + Vision ContextVar isolation
+    lin_k = torch.nn.Linear(16, 16, bias=False)
+    lin_v = torch.nn.Linear(16, 16, bias=False)
+    enc = torch.randn(1, 8, 16)
+    kv_cache = StaticEncoderKVCache()
+    with audio_stream_scope("s1"):
+        k1, v1 = kv_cache.get_or_compute("l0", enc, lin_k, lin_v)
+    with audio_stream_scope("s2"):
+        k2, v2 = kv_cache.get_or_compute("l0", enc * 2.0, lin_k, lin_v)
+    with audio_stream_scope("s1"):
+        k1b, v1b = kv_cache.get_or_compute("l0", enc, lin_k, lin_v)
+    assert torch.equal(k1, k1b) and torch.equal(v1, v1b) and kv_cache.hits >= 1
+    assert not torch.allclose(k1, k2)
+
+    vis = NexusVisionAccelerator(method="visionzip", dominant_ratio=0.25, contextual_tokens=4)
+    errs: list[Exception] = []
+
+    def _run_vis(toks: int) -> None:
+        try:
+            x = torch.randn(1, toks, 32)
+            out, _vst = vis.compress_image_tokens(x)
+            assert out.shape[1] < toks
+        except Exception as exc:
+            errs.append(exc)
+
+    th1 = threading.Thread(target=_run_vis, args=(24,))
+    th2 = threading.Thread(target=_run_vis, args=(48,))
+    th1.start()
+    th2.start()
+    th1.join()
+    th2.join()
+    assert not errs, f"Concurrent vision errors: {errs}"
+
+
+# ---------------------------------------------------------------------------
+# 48. v36.0 HYPERION — Cloud Cube Security, evict_model & MultiModel Limiter
+# ---------------------------------------------------------------------------
+
+
+def test_48_cloud_cube_shm_doorbell_security_and_multimodel_limiter() -> None:
+    from nexus.cloud import protocol as proto
+    from nexus.cloud.cube import NexusLocalCloudCube
+    from nexus.cloud.worker import SeqReplayWindow
+    from scripts import resource_limiter as rl
+
+    # 1. Loopback IP validation closes 0.0.0.0 bypass
+    assert proto.is_loopback_ip("127.0.0.1") is True
+    assert proto.is_loopback_ip("::1") is True
+    assert proto.is_loopback_ip("::ffff:127.0.0.1") is True
+    assert proto.is_loopback_ip("0.0.0.0") is False
+    assert proto.is_loopback_ip("10.20.30.40") is False
+    assert "0.0.0.0" not in proto.LOCAL_HOST_NAMES
+
+    # 2. Intra-session req_id replay rejection
+    win = SeqReplayWindow(window_bits=64)
+    assert win.check_and_record(10) is True
+    assert win.check_and_record(10) is False
+    assert win.check_and_record(11) is True
+    assert win.check_and_record(9) is True
+    assert win.check_and_record(9) is False
+
+    # 3. _FallbackReplayGuard fail-closed when full
+    fg = proto._FallbackReplayGuard(window_s=60.0, max_entries=64)
+    for idx in range(64):
+        assert fg.check_and_record(f"n{idx}") is True
+    assert fg.check_and_record("n64") is False  # fail-closed!
+
+    # 4. Cloud Cube SHM doorbell + evict_model
+    async def _run_cube() -> None:
+        cube = NexusLocalCloudCube(num_workers=2, ram_per_worker_mb=64.0, threads_per_worker=1, require_auth=True)
+        await cube.start()
+        try:
+            blob = os.urandom(131072)
+            await cube.coordinator.put_nxar_shard(
+                "layer0", blob, model_id="m_test", replica_nodes=["nx-node-0", "nx-node-1"]
+            )
+            _, got = await cube.coordinator.get_nxar_shard("layer0", model_id="m_test")
+            assert got == blob
+            ev = await cube.coordinator.evict_model("m_test", action="evict")
+            assert len(ev.get("workers", {})) == 2
+            assert all(int(w.get("keys_matched", 0)) >= 1 for w in ev["workers"].values())
+        finally:
+            await cube.stop()
+
+    asyncio.run(_run_cube())
+
+    # 5. MultiModelBudgetPlan disjoint core partitioning + admission rejection
+    host = {"cpu_count": 8, "ram_total_mb": 16384, "ram_avail_mb": 16384, "free_disk_bytes": 10 * 1024 * 1024 * 1024}
+    plan = rl.plan_multi_model_budgets(
+        {
+            "m1": rl.ResourceBudget(cpu_pct=50.0, ram_mb=4096, vram_mb=2048, pin_cores=True),
+            "m2": rl.ResourceBudget(cpu_pct=50.0, ram_mb=4096, vram_mb=2048, pin_cores=True),
+        },
+        host=host,
+        host_reserve_ram_mb=1024,
+        host_reserve_vram_mb=256,
+        vram_budget_mb=8192,
+        free_disk_bytes=10 * 1024 * 1024 * 1024,
+    )
+    assert set(plan.slices.keys()) == {"m1", "m2"}
+    c1 = set(plan.slices["m1"].cpu_cores or [])
+    c2 = set(plan.slices["m2"].cpu_cores or [])
+    assert c1 and c2 and c1.isdisjoint(c2)
+    with pytest.raises(ValueError):
+        rl.plan_multi_model_budgets(
+            {
+                "big1": rl.ResourceBudget(cpu_pct=60.0, ram_mb=10000),
+                "big2": rl.ResourceBudget(cpu_pct=60.0, ram_mb=10000),
+            },
+            host=host,
+            host_reserve_ram_mb=1024,
+            allow_cpu_oversubscribe=False,
+        )

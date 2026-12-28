@@ -1,11 +1,12 @@
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-
 #include <windows.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -28,6 +29,7 @@ namespace {
 
 std::atomic<bool> g_stop{false};
 
+#ifdef _WIN32
 BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
         g_stop.store(true, std::memory_order_release);
@@ -35,6 +37,11 @@ BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     }
     return FALSE;
 }
+#else
+void posix_sig_handler(int) {
+    g_stop.store(true, std::memory_order_release);
+}
+#endif
 
 void print_usage() {
     std::cout
@@ -60,7 +67,12 @@ void print_usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+#else
+    std::signal(SIGINT, posix_sig_handler);
+    std::signal(SIGTERM, posix_sig_handler);
+#endif
 
     nexus::cloud::Nxc2WorkerConfig cfg{};
     cfg.bind_host = "0.0.0.0";

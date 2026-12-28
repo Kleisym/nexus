@@ -18,8 +18,10 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import os
 import sys
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -186,21 +188,142 @@ def _cmd_pack(args: argparse.Namespace) -> None:
     print(json.dumps({"ok": True, "output": str(out_path), "tensor_count": 1}, indent=2))
 
 
+def _parse_model_spec_flag(raw: str, *, default_precision: str, default_kv: str, default_quality: str, default_dc: Any, default_ram_pages: int) -> dict[str, Any]:
+    """Parse `--models id=path[:modality][:precision]` flag safely (handles Windows drive letters)."""
+    if "=" not in raw:
+        raise ValueError(f"Expected --models entry 'id=path[:modality][:precision]', got {raw!r}")
+    model_id, rest = raw.split("=", 1)
+    model_id = model_id.strip()
+    if not model_id:
+        raise ValueError(f"Empty model id in --models entry {raw!r}")
+    modality = "llm"
+    precision = default_precision
+    # Preserve Windows drive letter prefix like C:\...
+    prefix = ""
+    body = rest
+    if len(rest) >= 2 and rest[1] == ":" and rest[0].isalpha():
+        prefix = rest[:2]
+        body = rest[2:]
+    parts = body.split(":")
+    source = prefix + parts[0]
+    if len(parts) >= 2 and parts[1].strip():
+        modality = parts[1].strip().lower()
+    if len(parts) >= 3 and parts[2].strip():
+        precision = parts[2].strip().lower()
+    est_ram = 0
+    try:
+        p = Path(source)
+        if p.is_file():
+            est_ram = int(p.stat().st_size)
+    except OSError:
+        pass
+    return {
+        "id": model_id,
+        "source": source,
+        "modality": modality,
+        "precision": precision,
+        "kv_mode": default_kv,
+        "quality": default_quality,
+        "est_ram_bytes": est_ram,
+        "disk_context": default_dc,
+        "ram_pages": default_ram_pages,
+    }
+
+
 def _cmd_serve(args: argparse.Namespace) -> None:
     try:
         import uvicorn  # type: ignore[import-not-found]
-        from .api.server import create_app  # type: ignore[import-not-found]
+        from .api.server import ModelSpec, NexusModelPool, create_app  # type: ignore[import-not-found]
 
+        api_key = args.api_key if args.api_key is not None else os.environ.get("NEXUS_API_KEY", "")
+        disk_ctx: Any = None
+        if args.disk_context:
+            disk_ctx = True if args.disk_context == "auto" else args.disk_context
+        raw_specs: list[ModelSpec] = []
+        if args.pool_config:
+            cfg = json.loads(Path(args.pool_config).read_text(encoding="utf-8"))
+            items = cfg.get("models", cfg) if isinstance(cfg, dict) else cfg
+            for entry in items:
+                if isinstance(entry, dict):
+                    entry.setdefault("precision", str(args.precision))
+                    entry.setdefault("kv_mode", str(args.kv_mode))
+                    entry.setdefault("quality", str(args.quality))
+                    if disk_ctx is not None:
+                        entry.setdefault("disk_context", disk_ctx)
+                    if args.ram_pages:
+                        entry.setdefault("ram_pages", int(args.ram_pages))
+                    raw_specs.append(ModelSpec(**entry))
+        for m_raw in (args.models or []):
+            d = _parse_model_spec_flag(
+                m_raw,
+                default_precision=str(args.precision),
+                default_kv=str(args.kv_mode),
+                default_quality=str(args.quality),
+                default_dc=disk_ctx,
+                default_ram_pages=int(args.ram_pages or 0),
+            )
+            raw_specs.append(ModelSpec(**d))
+
+        pool: NexusModelPool | None = None
         backend: Any = None
         model_name = "nexus-universal"
-        if args.model:
+        if raw_specs:
+            max_ram_mb = float(args.max_ram_mb) if args.max_ram_mb > 0 else float(os.environ.get("NEXUS_RAM_MB", "0") or 0)
+            max_vram_mb = float(args.max_vram_mb) if args.max_vram_mb > 0 else float(os.environ.get("NEXUS_VRAM_MB", "0") or 0)
+            preload_set = set()
+            if args.preload:
+                preload_set = {s.strip() for s in str(args.preload).split(",") if s.strip()}
+                if "all" in preload_set:
+                    for sp in raw_specs:
+                        sp.lazy_load = False
+                else:
+                    for sp in raw_specs:
+                        if sp.id in preload_set:
+                            sp.lazy_load = False
+            pool = NexusModelPool(
+                raw_specs,
+                max_ram_bytes=int(max(0.0, max_ram_mb) * 1024 * 1024),
+                max_vram_bytes=int(max(0.0, max_vram_mb) * 1024 * 1024),
+                max_loaded=int(args.max_loaded or 0),
+                default_model=raw_specs[0].id,
+                eviction_policy=str(args.eviction_policy),
+            )
+            model_name = raw_specs[0].id
+        elif args.model:
             backend = NexusEngine.from_path(
                 args.model,
                 precision=str(args.precision),
                 kv_mode=str(args.kv_mode),
+                quality=str(args.quality),
+                disk_context=disk_ctx,
+                ram_pages=int(args.ram_pages or 0),
             )
             model_name = backend.model_name
-        app = create_app(backend=backend, model_name=model_name)
+
+        @asynccontextmanager
+        async def _lifespan(_app: Any):
+            if pool is not None:
+                for sp in pool.specs():
+                    if not sp.lazy_load:
+                        try:
+                            await pool.load_model(sp.id)
+                        except Exception:
+                            pass
+            try:
+                yield
+            finally:
+                if pool is not None:
+                    await pool.close()
+                elif backend is not None and hasattr(backend, "close"):
+                    backend.close()
+
+        app = create_app(
+            backend=backend,
+            model_name=model_name,
+            api_key=api_key,
+            pool=pool,
+            lifespan=_lifespan,
+        )
         uvicorn.run(app, host=args.host, port=int(args.port))
     except Exception as exc:
         print(json.dumps({"ok": False, "error": f"API server unavailable: {exc}"}, indent=2))
@@ -350,16 +473,37 @@ def _cmd_certify(args: argparse.Namespace) -> None:
 
     try:
         bit_flips = int(verify_fn())
+        source_dtype = ""
+        if getattr(args, "model", ""):
+            try:
+                finfo = inspect_model_file(args.model)
+                bd = finfo.get("dtype_breakdown") or finfo.get("quant_breakdown") or {}
+                if isinstance(bd, dict):
+                    keys = {str(k).upper() for k in bd.keys()}
+                    if "F32" in keys or "FLOAT32" in keys:
+                        source_dtype = "float32"
+                    elif "BF16" in keys or "BFLOAT16" in keys:
+                        source_dtype = "bfloat16"
+                    elif "F16" in keys or "FLOAT16" in keys:
+                        source_dtype = "float16"
+            except Exception:
+                source_dtype = ""
+        exact_prec = (
+            "lossless_bf16"
+            if "bfloat16" in source_dtype
+            else ("fp16" if "float16" in source_dtype else ("fp32" if "float32" in source_dtype else "bf16_x12"))
+        )
+        exact_kv = "bf16_exact" if "bfloat16" in source_dtype else ("fp32_exact" if source_dtype else "bf16_exact")
         quality_profiles: dict[str, dict[str, Any]] = {
             "lossless": {
-                "weight_precision": "bf16_x12",
-                "kv_mode": "bf16_exact",
+                "weight_precision": exact_prec,
+                "kv_mode": exact_kv,
                 "kv_eps_mass": 0.0,
                 "sparse_tau": 0.0,
             },
             "certified": {
-                "weight_precision": "bf16_x12",
-                "kv_mode": "bf16_exact",
+                "weight_precision": exact_prec,
+                "kv_mode": exact_kv,
                 "kv_eps_mass": 1e-4,
                 "sparse_tau": 0.0,
             },
@@ -382,6 +526,8 @@ def _cmd_certify(args: argparse.Namespace) -> None:
         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
         cert_kwargs: dict[str, Any] = dict(profile)
         cert_kwargs["bit_flips"] = bit_flips
+        if source_dtype:
+            cert_kwargs["source_dtype"] = source_dtype
         if not has_var_kw:
             cert_kwargs = {k: v for k, v in cert_kwargs.items() if k in sig.parameters}
         cert = cert_fn(**cert_kwargs)
@@ -435,6 +581,18 @@ def main(argv: list[str] | None = None) -> None:
     p_sv.add_argument("--host", default="127.0.0.1")
     p_sv.add_argument("--port", type=int, default=8080)
     p_sv.add_argument("--model", default="", help="Optional .gguf or .safetensors model path")
+    p_sv.add_argument("--models", action="append", default=[], help="Repeatable id=path[:modality][:precision]")
+    p_sv.add_argument("--pool-config", default="", help="Optional JSON pool configuration path")
+    p_sv.add_argument("--max-ram-mb", type=float, default=0.0)
+    p_sv.add_argument("--max-vram-mb", type=float, default=0.0)
+    p_sv.add_argument("--max-loaded", type=int, default=0)
+    p_sv.add_argument("--eviction-policy", default="lru", choices=["lru"])
+    p_sv.add_argument("--preload", default="", help="Comma-separated model IDs or 'all' to preload")
+    p_sv.add_argument("--api-key", default=None, help="Bearer token (defaults to NEXUS_API_KEY env)")
+    p_sv.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps", "rocm", "opencl"])
+    p_sv.add_argument("--quality", default="auto", choices=["auto", "lossless", "certified", "balanced", "fast"])
+    p_sv.add_argument("--disk-context", default="", help="Optional disk_context vault dir or 'auto'")
+    p_sv.add_argument("--ram-pages", type=int, default=0)
     p_sv.add_argument("--precision", default="auto")
     p_sv.add_argument("--kv-mode", default="fwht_q4")
 
@@ -453,6 +611,7 @@ def main(argv: list[str] | None = None) -> None:
         choices=["lossless", "certified", "balanced", "fast"],
         help="Target fidelity certification quality tier",
     )
+    p_ct.add_argument("--model", default="", help="Optional checkpoint path to preserve source precision (e.g. fp32)")
 
     args = ap.parse_args(raw_argv)
     if args.cmd == "info":

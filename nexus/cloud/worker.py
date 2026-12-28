@@ -93,6 +93,7 @@ from .protocol import (
     TENSOR_ENC_BF16_X12,
     Nxc2Header,
     PayloadTooLargeError,
+    SeqReplayWindow,
     ShmRingSlab,
     aes_gmac_available,
     close_shm_cache,
@@ -100,11 +101,13 @@ from .protocol import (
     gmac_nonce,
     header_auth_aad,
     hkdf_sha256,
+    is_loopback_ip,
     load_security_types,
     make_frame_parts,
     open_cached_shm,
     pack_shm_ref,
     read_frame,
+    register_shm_doorbell,
     shard_key_to_u64,
     tune_tcp_socket,
     unpack_moe_batch_payload,
@@ -112,6 +115,7 @@ from .protocol import (
     unpack_prefetch_list,
     unpack_shm_ref,
     unpack_tensor_put_payload,
+    unregister_shm_doorbell,
     verify_frame_payload,
     write_frame_parts,
 )
@@ -349,6 +353,17 @@ def _crdt_merge_safe(crdt: Any, entries: dict[str, Any]) -> bool:
     return False
 
 
+_LAST_NUM_THREADS: int = -1
+_CACHED_ISA_NAME: str | None = None
+
+
+def _cached_isa_name() -> str:
+    global _CACHED_ISA_NAME
+    if _CACHED_ISA_NAME is None:
+        _CACHED_ISA_NAME = isa_name()
+    return _CACHED_ISA_NAME
+
+
 class NexusWorkerServer:
     """Zero-trust async multiplexed NXC2 worker backed by NexusVaultHypervisor."""
 
@@ -368,14 +383,17 @@ class NexusWorkerServer:
         replay_guard: Any | None = None,
         max_payload_bytes: int = MAX_FRAME_PAYLOAD_BYTES,
         crdt: Any | None = None,
+        _psk_bytes: bytes | None = None,
     ) -> None:
+        global _LAST_NUM_THREADS
         self.host = host
         self.bound_port: int = int(port)
         self.port: int = int(port)
         self.node_id = node_id
         self.vault_dir = vault_dir or tempfile.mkdtemp(prefix=f"nxworker_{node_id}_")
-        if threads > 0:
+        if threads > 0 and int(threads) != _LAST_NUM_THREADS:
             set_num_threads(int(threads))
+            _LAST_NUM_THREADS = int(threads)
         self.threads = int(threads)
         self.max_payload_bytes = int(max_payload_bytes)
 
@@ -383,11 +401,12 @@ class NexusWorkerServer:
         self._cap_cls = cap_cls
         self.require_auth = bool(require_auth)
         self.cluster_secret = cluster_secret
-        self._cap_signing_key: bytes = (
-            hashlib.sha256(cluster_secret.encode("utf-8")).digest()
-            if cluster_secret
-            else secrets.token_bytes(32)
-        )
+        if _psk_bytes is not None:
+            self._cap_signing_key = bytes(_psk_bytes)
+        elif cluster_secret:
+            self._cap_signing_key = hashlib.sha256(cluster_secret.encode("utf-8")).digest()
+        else:
+            self._cap_signing_key = secrets.token_bytes(32)
         if identity is not None:
             self.identity = identity
         elif cluster_secret:
@@ -424,6 +443,8 @@ class NexusWorkerServer:
         self._ping_cache_ts: float = 0.0
         self._shm_tx: ShmRingSlab | None = None
         self._shm_rx_cache: dict[str, ShmRingSlab] = {}
+        self._doorbell_ids: set[str] = set()
+        self._loop: asyncio.AbstractEventLoop | None = None
 
         # Advertise self in replicated CRDT
         _crdt_upsert_peer_safe(self.crdt, node_id, {"node_id": node_id, "alive": True, "threads": self.threads})
@@ -432,6 +453,10 @@ class NexusWorkerServer:
         if self._shm_tx is None or self._shm_tx._closed:
             self._shm_tx = ShmRingSlab(size=DEFAULT_SHM_SLAB_BYTES, create=True)
         return self._shm_tx
+
+    def warm_shm_tx(self) -> ShmRingSlab:
+        """Pre-allocate the 2 MiB SHM TX slab off the serial handshake event-loop path."""
+        return self._ensure_shm_tx()
 
     def _register_key(self, key: str) -> int:
         sid = shard_key_to_u64(key)
@@ -544,6 +569,7 @@ class NexusWorkerServer:
         vt: dict[str, Any] | None = None,
         *,
         include_vault: bool = True,
+        crdt_digest: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "node_id": self.node_id,
@@ -551,17 +577,17 @@ class NexusWorkerServer:
             "ops": self.ops_completed,
             "threads": self.threads,
             "native_lib": native_available,
-            "isa": isa_name(),
+            "isa": _cached_isa_name(),
             "ram_budget_mb": round(self.vault.ram_budget_bytes / (1024 * 1024), 2),
             "shards_count": len(self.vault.all_keys()),
             "require_auth": self.require_auth,
-            "crdt_digest": _crdt_digest_safe(self.crdt),
+            "crdt_digest": _crdt_digest_safe(self.crdt) if crdt_digest is None else crdt_digest,
         }
         if include_vault:
             payload["vault"] = vt if vt is not None else self.vault.telemetry()
         return payload
 
-    def _build_lightweight_telemetry_dict(self) -> dict[str, Any]:
+    def _build_lightweight_telemetry_dict(self, *, crdt_digest: str | None = None) -> dict[str, Any]:
         """Lightweight handshake telemetry without invoking detect_host_nexter_unit()."""
         ram_budget_mb = round(self.vault.ram_budget_bytes / (1024 * 1024), 2)
         ram_hot_bytes = int(self.vault._hot_bytes)
@@ -575,7 +601,7 @@ class NexusWorkerServer:
             "vram_used_mb": 0.0,
             "vram_total_mb": 0.0,
             "thermal_c": 45.0,
-            "crdt_digest": _crdt_digest_safe(self.crdt),
+            "crdt_digest": _crdt_digest_safe(self.crdt) if crdt_digest is None else crdt_digest,
             "nexter_vector": {
                 "node_id": self.node_id,
                 "threads": self.threads,
@@ -617,7 +643,13 @@ class NexusWorkerServer:
             "vault": vault_tel,
         }
 
-    def _handle_auth_handshake(self, payload: bytes) -> tuple[int, bytes, dict[str, Any] | None]:
+    def _handle_auth_handshake(
+        self,
+        payload: bytes,
+        *,
+        peer_is_loopback: bool = False,
+        conn_id: int = 0,
+    ) -> tuple[int, bytes, dict[str, Any] | None]:
         try:
             req = json.loads(payload.decode("utf-8"))
         except Exception:
@@ -640,11 +672,11 @@ class NexusWorkerServer:
         resumed = False
         ikm = b""
 
+        psk = self._cap_signing_key if self.cluster_secret else b""
         ticket_in = req.get("session_ticket")
         if ticket_in and self.cluster_secret:
             t_ok, t_scopes = self._verify_session_ticket(str(ticket_in), client_id)
             if t_ok:
-                psk = hashlib.sha256(self.cluster_secret.encode("utf-8")).digest()
                 client_mac_hex = str(req.get("client_mac", ""))
                 expected = hmac.new(psk, transcript, hashlib.sha256).hexdigest()
                 if client_mac_hex and hmac.compare_digest(client_mac_hex, expected):
@@ -681,7 +713,6 @@ class NexusWorkerServer:
 
         if not verified and self.cluster_secret:
             client_mac_hex = str(req.get("client_mac", ""))
-            psk = hashlib.sha256(self.cluster_secret.encode("utf-8")).digest()
             expected = hmac.new(psk, transcript, hashlib.sha256).hexdigest()
             if client_mac_hex and hmac.compare_digest(client_mac_hex, expected):
                 verified = True
@@ -727,15 +758,16 @@ class NexusWorkerServer:
         )
         req_scheme = str(req.get("mac_scheme", "hmac_sha256"))
         neg_scheme = "aes_gmac" if (req_scheme == "aes_gmac" and aes_gmac_available()) else "hmac_sha256"
-        # Only trust same_host when both ends are loopback and share the same host node ID.
+        # Strictly verify actual client socket peer IP is loopback (never trusts self.host == 0.0.0.0).
         req_boot = str(req.get("host_boot_id", ""))
         same_host = bool(
             req.get("local_host", False)
-            and self.host in LOCAL_HOST_NAMES
+            and peer_is_loopback
             and req_boot
             and req_boot.split("-", 2)[1:2] == HOST_BOOT_ID.split("-", 2)[1:2]
         )
         shm_tx_name = ""
+        doorbell_id = ""
         if same_host:
             shm_tx_name = self._ensure_shm_tx().name
             peer_shm_name = req.get("shm_tx_name")
@@ -744,8 +776,42 @@ class NexusWorkerServer:
                     open_cached_shm(self._shm_rx_cache, str(peer_shm_name))
                 except Exception:
                     pass
-        crdt_snap = _crdt_snapshot_safe(self.crdt)
-        rsp = {
+            if req_boot == HOST_BOOT_ID and self._loop is not None:
+                doorbell_id = f"{self.node_id}:{secrets.token_hex(8)}"
+
+        # Merge piggybacked coordinator CRDT entries before computing the single digest.
+        remote_crdt = req.get("crdt_entries")
+        with self._crdt_lock:
+            if isinstance(remote_crdt, dict) and remote_crdt:
+                _crdt_merge_safe(self.crdt, remote_crdt)
+            crdt_digest = _crdt_digest_safe(self.crdt)
+            crdt_snap = _crdt_snapshot_safe(self.crdt)
+
+        sess: dict[str, Any] = {
+            "authenticated": True,
+            "peer_node_id": client_id,
+            "peer_public_key": peer_pk,
+            "session_key": session_key,
+            "mac_scheme": neg_scheme,
+            "same_host": same_host,
+            "cap_token": cap_tok,
+            "req_replay": SeqReplayWindow(),
+            "doorbell_id": doorbell_id,
+        }
+        if doorbell_id and self._loop is not None:
+            def _on_doorbell(
+                d_hdr: Nxc2Header,
+                d_payload: bytes,
+                reply_cb: Any,
+                _sess: dict[str, Any] = sess,
+                _cid: int = conn_id,
+            ) -> None:
+                asyncio.create_task(self._dispatch_doorbell_frame(_sess, _cid, d_hdr, d_payload, reply_cb))
+
+            register_shm_doorbell(doorbell_id, self._loop, _on_doorbell)
+            self._doorbell_ids.add(doorbell_id)
+
+        rsp: dict[str, Any] = {
             "status": "authenticated",
             "resumed": resumed,
             "node_id": self.node_id,
@@ -757,24 +823,17 @@ class NexusWorkerServer:
             "same_host": same_host,
             "capability_token": cap_dict,
             "session_ticket": ticket_out,
-            "crdt_digest": _crdt_digest_safe(self.crdt),
-            "capabilities": self._build_capabilities_payload(include_vault=False),
-            "telemetry": self._build_lightweight_telemetry_dict(),
+            "crdt_digest": crdt_digest,
+            "capabilities": self._build_capabilities_payload(include_vault=False, crdt_digest=crdt_digest),
+            "telemetry": self._build_lightweight_telemetry_dict(crdt_digest=crdt_digest),
         }
         if shm_tx_name:
             rsp["shm_tx_name"] = shm_tx_name
-        if isinstance(crdt_snap, dict) and len(crdt_snap) <= 8:
+        if doorbell_id:
+            rsp["shm_doorbell_id"] = doorbell_id
+        if isinstance(crdt_snap, dict) and len(crdt_snap) <= 16:
             rsp["crdt_entries"] = crdt_snap
-        sess = {
-            "authenticated": True,
-            "peer_node_id": client_id,
-            "peer_public_key": peer_pk,
-            "session_key": session_key,
-            "mac_scheme": neg_scheme,
-            "same_host": same_host,
-            "cap_token": cap_tok,
-        }
-        return STATUS_OK, json.dumps(rsp).encode("utf-8"), sess
+        return STATUS_OK, json.dumps(rsp, separators=(",", ":")).encode("utf-8"), sess
 
     def _handle_cap_renew(self, sess: dict[str, Any], payload: bytes | memoryview) -> tuple[int, bytes]:
         try:
@@ -956,10 +1015,276 @@ class NexusWorkerServer:
                 await writer.drain()
         self.wire_tx_bytes += 64 + body_len
 
+    async def _dispatch_frame(
+        self,
+        sess: dict[str, Any],
+        conn_id: int,
+        hdr: Nxc2Header,
+        payload: bytes | memoryview,
+        *,
+        peer_is_loopback: bool = False,
+    ) -> tuple[int, int, bytes | memoryview, Sequence[bytes | memoryview] | None, int, bytes | memoryview | None, bool, dict[str, Any] | None]:
+        """Verify, authorize, and execute one NXC2 frame (shared by TCP and SHM doorbell)."""
+        status = STATUS_OK
+        rsp_flags = 0
+        rsp_ctrl = 0
+        rsp_mac_data: bytes | memoryview | None = None
+        rsp_payload: bytes | memoryview = b""
+        rsp_parts: Sequence[bytes | memoryview] | None = None
+        should_shutdown = False
+        new_sess_out: dict[str, Any] | None = None
+        resolved_shm: bytes | memoryview | None = None
+
+        def _resolve_req_mac(body_ref: bytes | memoryview) -> bytes | memoryview | None:
+            nonlocal resolved_shm
+            if not hdr.is_shm_ref:
+                return None
+            s_name, s_off, s_len = unpack_shm_ref(body_ref)
+            resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_view(s_off, s_len)
+            return resolved_shm
+
+        self.inflight_ops += 1
+        try:
+            if hdr.op == OP_AUTH_HANDSHAKE:
+                status, rsp_payload, new_sess_out = self._handle_auth_handshake(
+                    bytes(payload), peer_is_loopback=peer_is_loopback, conn_id=conn_id
+                )
+            elif self.require_auth:
+                if not sess["authenticated"] or sess["session_key"] is None:
+                    status = STATUS_AUTH_FAILED
+                    rsp_payload = b'{"error":"auth_required"}'
+                else:
+                    unwrapped, ok = verify_frame_payload(
+                        payload,
+                        signed=hdr.is_signed,
+                        session_key=sess["session_key"],
+                        peer_public_key=sess["peer_public_key"],
+                        aad=header_auth_aad(hdr),
+                        require_signed=True,
+                        zero_copy=True,
+                        mac_data_resolver=_resolve_req_mac if hdr.is_shm_ref else None,
+                    )
+                    if not ok:
+                        status = STATUS_AUTH_FAILED
+                        rsp_payload = b'{"error":"bad_frame_signature"}'
+                    else:
+                        req_replay: SeqReplayWindow | None = sess.get("req_replay")
+                        if req_replay is not None and not req_replay.check_and_record(hdr.req_id):
+                            status = STATUS_REPLAY_DETECTED
+                            rsp_payload = b'{"error":"req_id_replay"}'
+                        else:
+                            payload = unwrapped
+                            req_scope = _OP_REQUIRED_SCOPE.get(hdr.op, "admin")
+                            cap = sess.get("cap_token")
+                            cap_expired = bool(cap.is_expired()) if (cap is not None and hasattr(cap, "is_expired")) else False
+                            cap_ok = bool(cap.allows(req_scope)) if (cap is not None and hasattr(cap, "allows")) else (cap is not None)
+                            if cap is None or cap_expired or not cap_ok:
+                                status = STATUS_CAP_DENIED
+                                rsp_payload = f'{{"error":"cap_denied","scope":"{req_scope}"}}'.encode("utf-8")
+
+            if status == STATUS_OK and hdr.op != OP_AUTH_HANDSHAKE and hdr.is_shm_ref:
+                if not sess.get("same_host"):
+                    status = STATUS_AUTH_FAILED
+                    rsp_payload = b'{"error":"shm_denied_non_loopback"}'
+                else:
+                    if resolved_shm is None:
+                        s_name, s_off, s_len = unpack_shm_ref(payload)
+                        resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_view(s_off, s_len)
+                    # Copy once before cross-thread dispatch; OP_NXAR_PUT runs inline and copies once into immutable bytes.
+                    payload = resolved_shm if hdr.op == OP_NXAR_PUT else bytes(resolved_shm)
+
+            if status == STATUS_OK and hdr.op != OP_AUTH_HANDSHAKE:
+                if hdr.op == OP_CAP_RENEW:
+                    status, rsp_payload = self._handle_cap_renew(sess, payload)
+                elif hdr.op == OP_PING:
+                    rsp_payload = (
+                        self._get_ping_compact_bytes()
+                        if hdr.is_ping_compact
+                        else self._get_ping_bytes()
+                    )
+                elif hdr.op in (OP_TENSOR_PUT, OP_EXPERT_PUT):
+                    status, rsp_payload = await asyncio.to_thread(self._handle_tensor_put, hdr, payload)
+                elif hdr.op == OP_DENSE_LINEAR:
+                    key_dl = self.id_to_key.get(hdr.aux_u64)
+                    meta_dl = self.vault._index.get(key_dl) if key_dl else None
+                    inline_ok = False
+                    if key_dl and self.vault.is_hot(key_dl):
+                        if meta_dl is not None:
+                            inline_ok = (hdr.m_tokens * meta_dl.rows * meta_dl.cols) <= 2_000_000
+                        else:
+                            h_dl = self.vault._hot.get(key_dl)
+                            if h_dl is not None:
+                                mat_dl = h_dl[0]
+                                r_dl = int(getattr(mat_dl, "rows", 0))
+                                c_dl = int(getattr(mat_dl, "cols", 0))
+                                inline_ok = (hdr.m_tokens * r_dl * c_dl) <= 2_000_000
+                    if inline_ok:
+                        status, rsp_payload, rsp_flags = self._handle_dense_linear(hdr, payload)
+                    else:
+                        status, rsp_payload, rsp_flags = await asyncio.to_thread(
+                            self._handle_dense_linear, hdr, payload
+                        )
+                elif hdr.op == OP_MOE_BATCH:
+                    status, rsp_payload, rsp_flags = await asyncio.to_thread(
+                        self._handle_moe_batch, hdr, payload
+                    )
+                elif hdr.op == OP_PREFETCH_HINT:
+                    pairs = unpack_prefetch_list(payload)
+                    keys_to_pf: list[str] = []
+                    for li, ei in pairs:
+                        trip = self.moe_triplets.get((li, ei))
+                        if trip:
+                            keys_to_pf.extend(k for k in trip if k)
+                    self.vault.prefetch(keys_to_pf)
+                elif hdr.op in (OP_SHARD_STATUS, OP_STATUS_BITSET):
+                    ev = list(self.evicted_recent)
+                    self.evicted_recent.clear()
+                    info = {
+                        "node_id": self.node_id,
+                        "hot_keys": self.vault.hot_keys(),
+                        "all_keys": self.vault.all_keys(),
+                        "evicted_since_last": ev,
+                        "vault": self.vault.telemetry(),
+                    }
+                    rsp_payload = json.dumps(info, separators=(",", ":")).encode("utf-8")
+                elif hdr.op == OP_CRDT_GOSSIP:
+                    status, rsp_payload = self._handle_crdt_gossip(payload)
+                elif hdr.op == OP_PEER_TELEMETRY:
+                    status, rsp_payload = self._handle_peer_telemetry()
+                elif hdr.op == OP_NXAR_PUT:
+                    key, desc, blob = unpack_nxar_put_payload(payload, copy=False)
+                    try:
+                        self.vault.put_nxar_blob(key, blob, desc)
+                    finally:
+                        if isinstance(desc, memoryview):
+                            desc.release()
+                        if isinstance(blob, memoryview):
+                            blob.release()
+                        desc = b""
+                        blob = b""
+                    self._register_key(key)
+                    rsp_payload = b""
+                elif hdr.op == OP_NXAR_GET:
+                    key = bytes(payload).decode("utf-8")
+                    got = self.vault.get_nxar_blob_if_hot(key)
+                    if got is None:
+                        got = await asyncio.to_thread(self.vault.get_nxar_blob, key)
+                    if got is None:
+                        status = STATUS_MISSING_SHARD
+                        rsp_payload = b'{"error":"nxar_missing"}'
+                    else:
+                        desc_g, blob_g = got
+                        hdr_g = struct.pack("<II", len(desc_g), len(blob_g))
+                        raw_len_g = len(hdr_g) + len(desc_g) + len(blob_g)
+                        if sess.get("same_host") and raw_len_g >= SHM_THRESHOLD_BYTES:
+                            slab = self._ensure_shm_tx()
+                            slot = slab.write_slot(
+                                (hdr_g, desc_g, blob_g),
+                                reserve=True,
+                                reader_releases=True,
+                                owner_tag=conn_id,
+                            )
+                            if slot is not None:
+                                off, sz, _gen = slot
+                                rsp_ctrl |= FLAG_SHM_REF
+                                rsp_payload = pack_shm_ref(slab.name, off, sz)
+                                rsp_mac_data = slab.read_view(off, sz)
+                            else:
+                                rsp_parts = (hdr_g, desc_g, blob_g)
+                        else:
+                            rsp_parts = (hdr_g, desc_g, blob_g)
+                elif hdr.op == OP_NEXTER_JOB:
+                    status, rsp_payload = await asyncio.to_thread(self._handle_nexter_job, payload)
+                elif hdr.op == OP_TIER_MIGRATE:
+                    req = json.loads(bytes(payload).decode("utf-8"))
+                    if req.get("prefix"):
+                        res = await asyncio.to_thread(
+                            self.vault.migrate_prefix, str(req["prefix"]), str(req["action"])
+                        )
+                    else:
+                        res = await asyncio.to_thread(
+                            self.vault.migrate_tier, str(req["key"]), str(req["action"])
+                        )
+                    rsp_payload = json.dumps(res, separators=(",", ":")).encode("utf-8")
+                elif hdr.op == OP_SHUTDOWN:
+                    rsp_payload = b'{"status":"shutting_down"}'
+                    should_shutdown = True
+                else:
+                    status = STATUS_BAD_PAYLOAD
+        except Exception as exc:
+            status = STATUS_INTERNAL_ERR
+            rsp_payload = str(exc).encode("utf-8")
+        finally:
+            self.inflight_ops = max(0, self.inflight_ops - 1)
+            if isinstance(payload, memoryview):
+                payload.release()
+            if isinstance(resolved_shm, memoryview):
+                resolved_shm.release()
+
+        return status, rsp_flags, rsp_payload, rsp_parts, rsp_ctrl, rsp_mac_data, should_shutdown, new_sess_out
+
+    async def _dispatch_doorbell_frame(
+        self,
+        sess: dict[str, Any],
+        conn_id: int,
+        hdr: Nxc2Header,
+        payload: bytes,
+        reply_cb: Any,
+    ) -> None:
+        self.wire_rx_bytes += 64 + len(payload)
+        t0 = time.perf_counter()
+        rsp_mac_data: bytes | memoryview | None = None
+        try:
+            status, rsp_flags, rsp_payload, rsp_parts, rsp_ctrl, rsp_mac_data, should_shutdown, _ = (
+                await self._dispatch_frame(sess, conn_id, hdr, payload, peer_is_loopback=True)
+            )
+            if status != STATUS_OK:
+                rsp_flags |= FLAG_ERR
+            use_key = sess["session_key"] if self.require_auth else None
+            mac_scheme = str(sess.get("mac_scheme", "hmac_sha256"))
+            rsp_nonce = gmac_nonce(1, hdr.req_id) if (use_key is not None and mac_scheme == "aes_gmac") else None
+            comp_ms = float((time.perf_counter() - t0) * 1000.0)
+            parts, body_len = make_frame_parts(
+                magic=NXC2_MAGIC_RSP,
+                op=hdr.op,
+                req_id=hdr.req_id,
+                payload=rsp_payload,
+                payload_parts=rsp_parts,
+                flags=rsp_flags,
+                layer_id=hdr.layer_id,
+                expert_id=hdr.expert_id,
+                m_tokens=hdr.m_tokens,
+                hidden_dim=hdr.hidden_dim,
+                ffn_dim=hdr.ffn_dim,
+                n_routes=hdr.n_routes,
+                status=status,
+                compute_ms=comp_ms,
+                aux_u64=hdr.aux_u64,
+                ctrl_flags=rsp_ctrl,
+                session_key=use_key,
+                mac_scheme=mac_scheme,
+                nonce=rsp_nonce,
+                mac_data=rsp_mac_data,
+            )
+            rsp_hdr_obj = Nxc2Header.unpack(parts[0])
+            rsp_body = parts[1] if (len(parts) == 2 and isinstance(parts[1], bytes)) else b"".join(
+                p if isinstance(p, bytes) else bytes(p) for p in parts[1:]
+            )
+            self.wire_tx_bytes += 64 + body_len
+            reply_cb(rsp_hdr_obj, rsp_body)
+            if should_shutdown and self._stop_event is not None:
+                self._stop_event.set()
+        finally:
+            if isinstance(rsp_mac_data, memoryview):
+                rsp_mac_data.release()
+
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         sock = writer.get_extra_info("socket")
         if sock is not None:
             tune_tcp_socket(sock)
+        peername = writer.get_extra_info("peername")
+        peer_ip = str(peername[0]) if (isinstance(peername, (tuple, list)) and peername) else ""
+        peer_is_loopback = is_loopback_ip(peer_ip)
         write_lock = asyncio.Lock()
         conn_id = id(writer)
         self._client_writers.add(writer)
@@ -973,8 +1298,10 @@ class NexusWorkerServer:
             "peer_public_key": None,
             "session_key": None,
             "mac_scheme": "hmac_sha256",
-            "same_host": (not self.require_auth and self.host in LOCAL_HOST_NAMES),
+            "same_host": (not self.require_auth and peer_is_loopback),
             "cap_token": None,
+            "req_replay": None,
+            "doorbell_id": "",
         }
 
         try:
@@ -1021,188 +1348,18 @@ class NexusWorkerServer:
 
                 self.wire_rx_bytes += 64 + len(payload)
                 t0 = time.perf_counter()
-                status = STATUS_OK
-                rsp_flags = 0
-                rsp_ctrl = 0
                 rsp_mac_data: bytes | memoryview | None = None
-                rsp_payload: bytes | memoryview = b""
-                rsp_parts: Sequence[bytes | memoryview] | None = None
-                should_shutdown = False
-                resolved_shm: bytes | memoryview | None = None
-
-                def _resolve_req_mac(body_ref: bytes | memoryview) -> bytes | memoryview | None:
-                    nonlocal resolved_shm
-                    if not hdr.is_shm_ref:
-                        return None
-                    s_name, s_off, s_len = unpack_shm_ref(body_ref)
-                    resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_view(s_off, s_len)
-                    return resolved_shm
-
-                self.inflight_ops += 1
-                try:
-                    if hdr.op == OP_AUTH_HANDSHAKE:
-                        status, rsp_payload, new_sess = self._handle_auth_handshake(payload)
-                        if new_sess is not None:
-                            sess = new_sess
-                    elif self.require_auth:
-                        if not sess["authenticated"] or sess["session_key"] is None:
-                            status = STATUS_AUTH_FAILED
-                            rsp_payload = b'{"error":"auth_required"}'
-                        else:
-                            unwrapped, ok = verify_frame_payload(
-                                payload,
-                                signed=hdr.is_signed,
-                                session_key=sess["session_key"],
-                                peer_public_key=sess["peer_public_key"],
-                                aad=header_auth_aad(hdr),
-                                require_signed=True,
-                                zero_copy=True,
-                                mac_data_resolver=_resolve_req_mac if hdr.is_shm_ref else None,
-                            )
-                            if not ok:
-                                status = STATUS_AUTH_FAILED
-                                rsp_payload = b'{"error":"bad_frame_signature"}'
-                            else:
-                                payload = unwrapped
-                                req_scope = _OP_REQUIRED_SCOPE.get(hdr.op, "admin")
-                                cap = sess.get("cap_token")
-                                cap_expired = bool(cap.is_expired()) if (cap is not None and hasattr(cap, "is_expired")) else False
-                                cap_ok = bool(cap.allows(req_scope)) if (cap is not None and hasattr(cap, "allows")) else (cap is not None)
-                                if cap is None or cap_expired or not cap_ok:
-                                    status = STATUS_CAP_DENIED
-                                    rsp_payload = f'{{"error":"cap_denied","scope":"{req_scope}"}}'.encode("utf-8")
-
-                    if status == STATUS_OK and hdr.op != OP_AUTH_HANDSHAKE and hdr.is_shm_ref:
-                        if resolved_shm is None:
-                            s_name, s_off, s_len = unpack_shm_ref(payload)
-                            resolved_shm = open_cached_shm(self._shm_rx_cache, s_name).read_view(s_off, s_len)
-                        # Copy once before cross-thread dispatch; OP_NXAR_PUT runs inline and copies once into immutable bytes.
-                        payload = resolved_shm if hdr.op == OP_NXAR_PUT else bytes(resolved_shm)
-
-                    if status == STATUS_OK and hdr.op != OP_AUTH_HANDSHAKE:
-                        if hdr.op == OP_CAP_RENEW:
-                            status, rsp_payload = self._handle_cap_renew(sess, payload)
-                        elif hdr.op == OP_PING:
-                            rsp_payload = (
-                                self._get_ping_compact_bytes()
-                                if hdr.is_ping_compact
-                                else self._get_ping_bytes()
-                            )
-                        elif hdr.op in (OP_TENSOR_PUT, OP_EXPERT_PUT):
-                            status, rsp_payload = await asyncio.to_thread(self._handle_tensor_put, hdr, payload)
-                        elif hdr.op == OP_DENSE_LINEAR:
-                            key_dl = self.id_to_key.get(hdr.aux_u64)
-                            meta_dl = self.vault._index.get(key_dl) if key_dl else None
-                            inline_ok = False
-                            if key_dl and self.vault.is_hot(key_dl):
-                                if meta_dl is not None:
-                                    inline_ok = (hdr.m_tokens * meta_dl.rows * meta_dl.cols) <= 2_000_000
-                                else:
-                                    h_dl = self.vault._hot.get(key_dl)
-                                    if h_dl is not None:
-                                        mat_dl = h_dl[0]
-                                        r_dl = int(getattr(mat_dl, "rows", 0))
-                                        c_dl = int(getattr(mat_dl, "cols", 0))
-                                        inline_ok = (hdr.m_tokens * r_dl * c_dl) <= 2_000_000
-                            if inline_ok:
-                                status, rsp_payload, rsp_flags = self._handle_dense_linear(hdr, payload)
-                            else:
-                                status, rsp_payload, rsp_flags = await asyncio.to_thread(
-                                    self._handle_dense_linear, hdr, payload
-                                )
-                        elif hdr.op == OP_MOE_BATCH:
-                            status, rsp_payload, rsp_flags = await asyncio.to_thread(
-                                self._handle_moe_batch, hdr, payload
-                            )
-                        elif hdr.op == OP_PREFETCH_HINT:
-                            pairs = unpack_prefetch_list(payload)
-                            keys_to_pf: list[str] = []
-                            for li, ei in pairs:
-                                trip = self.moe_triplets.get((li, ei))
-                                if trip:
-                                    keys_to_pf.extend(k for k in trip if k)
-                            self.vault.prefetch(keys_to_pf)
-                        elif hdr.op in (OP_SHARD_STATUS, OP_STATUS_BITSET):
-                            ev = list(self.evicted_recent)
-                            self.evicted_recent.clear()
-                            info = {
-                                "node_id": self.node_id,
-                                "hot_keys": self.vault.hot_keys(),
-                                "all_keys": self.vault.all_keys(),
-                                "evicted_since_last": ev,
-                                "vault": self.vault.telemetry(),
-                            }
-                            rsp_payload = json.dumps(info).encode("utf-8")
-                        elif hdr.op == OP_CRDT_GOSSIP:
-                            status, rsp_payload = self._handle_crdt_gossip(payload)
-                        elif hdr.op == OP_PEER_TELEMETRY:
-                            status, rsp_payload = self._handle_peer_telemetry()
-                        elif hdr.op == OP_NXAR_PUT:
-                            key, desc, blob = unpack_nxar_put_payload(payload, copy=False)
-                            try:
-                                self.vault.put_nxar_blob(key, blob, desc)
-                            finally:
-                                if isinstance(desc, memoryview):
-                                    desc.release()
-                                if isinstance(blob, memoryview):
-                                    blob.release()
-                                desc = b""
-                                blob = b""
-                            self._register_key(key)
-                            rsp_payload = b""
-                        elif hdr.op == OP_NXAR_GET:
-                            key = bytes(payload).decode("utf-8")
-                            got = self.vault.get_nxar_blob_if_hot(key)
-                            if got is None:
-                                got = await asyncio.to_thread(self.vault.get_nxar_blob, key)
-                            if got is None:
-                                status = STATUS_MISSING_SHARD
-                                rsp_payload = b'{"error":"nxar_missing"}'
-                            else:
-                                desc_g, blob_g = got
-                                hdr_g = struct.pack("<II", len(desc_g), len(blob_g))
-                                raw_len_g = len(hdr_g) + len(desc_g) + len(blob_g)
-                                if sess.get("same_host") and raw_len_g >= SHM_THRESHOLD_BYTES:
-                                    slab = self._ensure_shm_tx()
-                                    slot = slab.write_slot(
-                                        (hdr_g, desc_g, blob_g),
-                                        reserve=True,
-                                        reader_releases=True,
-                                        owner_tag=conn_id,
-                                    )
-                                    if slot is not None:
-                                        off, sz, _gen = slot
-                                        rsp_ctrl |= FLAG_SHM_REF
-                                        rsp_payload = pack_shm_ref(slab.name, off, sz)
-                                        rsp_mac_data = slab.read_view(off, sz)
-                                    else:
-                                        rsp_parts = (hdr_g, desc_g, blob_g)
-                                else:
-                                    rsp_parts = (hdr_g, desc_g, blob_g)
-                        elif hdr.op == OP_NEXTER_JOB:
-                            status, rsp_payload = await asyncio.to_thread(self._handle_nexter_job, payload)
-                        elif hdr.op == OP_TIER_MIGRATE:
-                            req = json.loads(bytes(payload).decode("utf-8"))
-                            res = await asyncio.to_thread(
-                                self.vault.migrate_tier, str(req["key"]), str(req["action"])
-                            )
-                            rsp_payload = json.dumps(res).encode("utf-8")
-                        elif hdr.op == OP_SHUTDOWN:
-                            rsp_payload = b'{"status":"shutting_down"}'
-                            should_shutdown = True
-                        else:
-                            status = STATUS_BAD_PAYLOAD
-                except Exception as exc:
-                    status = STATUS_INTERNAL_ERR
-                    rsp_payload = str(exc).encode("utf-8")
-                finally:
-                    self.inflight_ops = max(0, self.inflight_ops - 1)
-                    if isinstance(payload, memoryview):
-                        payload.release()
-                    if isinstance(resolved_shm, memoryview):
-                        resolved_shm.release()
-                    payload = b""
-                    resolved_shm = None
+                status, rsp_flags, rsp_payload, rsp_parts, rsp_ctrl, rsp_mac_data, should_shutdown, new_sess = (
+                    await self._dispatch_frame(
+                        sess, conn_id, hdr, payload, peer_is_loopback=peer_is_loopback
+                    )
+                )
+                if new_sess is not None:
+                    old_db = str(sess.get("doorbell_id", ""))
+                    if old_db:
+                        unregister_shm_doorbell(old_db)
+                        self._doorbell_ids.discard(old_db)
+                    sess = new_sess
 
                 comp_ms = float((time.perf_counter() - t0) * 1000.0)
                 try:
@@ -1231,6 +1388,10 @@ class NexusWorkerServer:
         except asyncio.CancelledError:
             pass
         finally:
+            db_id = str(sess.get("doorbell_id", ""))
+            if db_id:
+                unregister_shm_doorbell(db_id)
+                self._doorbell_ids.discard(db_id)
             if self._shm_tx is not None:
                 self._shm_tx.release_owner(conn_id)
             self._client_writers.discard(writer)
@@ -1243,7 +1404,10 @@ class NexusWorkerServer:
                 pass
 
     async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
         self._stop_event = asyncio.Event()
+        # Pre-start write-behind daemon thread off the timed first-PUT path.
+        self.vault.warm_write_behind()
         if self.host in LOCAL_HOST_NAMES:
             raw_sock = create_tuned_loopback_socket(self.host, self.bound_port, is_server=True)
             self._server = await asyncio.start_server(
@@ -1265,6 +1429,9 @@ class NexusWorkerServer:
 
     async def stop(self) -> None:
         """Stop listener and immediately sever all active client sockets/tasks for deterministic EOF."""
+        for db_id in list(self._doorbell_ids):
+            unregister_shm_doorbell(db_id)
+        self._doorbell_ids.clear()
         if self._stop_event is not None:
             self._stop_event.set()
         if self._server is not None:

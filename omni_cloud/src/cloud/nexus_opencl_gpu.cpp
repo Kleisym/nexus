@@ -1,6 +1,14 @@
 #include "cloud/nexus_opencl_gpu.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+using ClLibHandle = HMODULE;
+#define CL_API_CALL __stdcall
+#else
+#include <dlfcn.h>
+using ClLibHandle = void*;
+#define CL_API_CALL
+#endif
 
 #include <algorithm>
 #include <array>
@@ -44,12 +52,16 @@ using cl_event = void*;
 
 constexpr cl_int CL_SUCCESS = 0;
 constexpr cl_device_type CL_DEVICE_TYPE_GPU = (1ull << 2);
+constexpr cl_device_type CL_DEVICE_TYPE_ACCELERATOR = (1ull << 3);
 constexpr cl_uint CL_PLATFORM_NAME = 0x0902u;
 constexpr cl_uint CL_DEVICE_MAX_COMPUTE_UNITS = 0x1002u;
 constexpr cl_uint CL_DEVICE_MAX_CLOCK_FREQUENCY = 0x100Cu;
 constexpr cl_uint CL_DEVICE_MAX_MEM_ALLOC_SIZE = 0x1010u;
 constexpr cl_uint CL_DEVICE_GLOBAL_MEM_SIZE = 0x101Fu;
 constexpr cl_uint CL_DEVICE_NAME = 0x102Bu;
+constexpr cl_uint CL_DEVICE_VENDOR = 0x102Cu;
+constexpr cl_uint CL_DEVICE_TOPOLOGY_AMD = 0x4037u;
+constexpr cl_uint CL_DEVICE_PCI_BUS_INFO_KHR = 0x410Fu;
 constexpr cl_uint CL_PROGRAM_BUILD_LOG = 0x1183u;
 constexpr cl_uint CL_KERNEL_WORK_GROUP_SIZE = 0x11B0u;
 constexpr cl_uint CL_KERNEL_PRIVATE_MEM_SIZE = 0x11B4u;
@@ -66,8 +78,6 @@ constexpr size_t kPersistPinBytes = 1024u * 1024u;
 constexpr uint64_t kSplitKL2Bytes = 2048ull * 1024ull;
 constexpr cl_bool CL_TRUE = 1u;
 constexpr cl_bool CL_FALSE = 0u;
-
-#define CL_API_CALL __stdcall
 
 using PfnGetPlatformIDs = cl_int(CL_API_CALL*)(cl_uint, cl_platform_id*, cl_uint*);
 using PfnGetPlatformInfo = cl_int(CL_API_CALL*)(cl_platform_id, cl_uint, size_t, void*, size_t*);
@@ -99,7 +109,7 @@ using PfnWaitForEvents = cl_int(CL_API_CALL*)(cl_uint, const cl_event*);
 using PfnReleaseEvent = cl_int(CL_API_CALL*)(cl_event);
 
 struct OpenClApi {
-    HMODULE dll = nullptr;
+    ClLibHandle dll = nullptr;
     PfnGetPlatformIDs clGetPlatformIDs = nullptr;
     PfnGetPlatformInfo clGetPlatformInfo = nullptr;
     PfnGetDeviceIDs clGetDeviceIDs = nullptr;
@@ -131,6 +141,7 @@ struct OpenClApi {
 
     bool load(std::string* err) {
         if (dll) return true;
+#ifdef _WIN32
         dll = LoadLibraryA("OpenCL.dll");
         if (!dll) {
             if (err) *err = "OpenCL.dll not found on system";
@@ -140,8 +151,33 @@ struct OpenClApi {
     fn = reinterpret_cast<decltype(fn)>(GetProcAddress(dll, #fn));            \
     if (!fn) {                                                                \
         if (err) *err = std::string("Missing OpenCL symbol: ") + #fn;         \
+        unload();                                                             \
         return false;                                                         \
     }
+#else
+        const char* candidates[] = {
+            "libOpenCL.so.1",
+            "libOpenCL.so",
+#ifdef __APPLE__
+            "/System/Library/Frameworks/OpenCL.framework/OpenCL",
+#endif
+        };
+        for (const char* libname : candidates) {
+            dll = dlopen(libname, RTLD_LAZY | RTLD_LOCAL);
+            if (dll) break;
+        }
+        if (!dll) {
+            if (err) *err = "OpenCL shared library (libOpenCL.so.1 / libOpenCL.so) not found on system";
+            return false;
+        }
+#define LOAD_CL(fn)                                                           \
+    fn = reinterpret_cast<decltype(fn)>(dlsym(dll, #fn));                     \
+    if (!fn) {                                                                \
+        if (err) *err = std::string("Missing OpenCL symbol: ") + #fn;         \
+        unload();                                                             \
+        return false;                                                         \
+    }
+#endif
         LOAD_CL(clGetPlatformIDs);
         LOAD_CL(clGetPlatformInfo);
         LOAD_CL(clGetDeviceIDs);
@@ -172,6 +208,45 @@ struct OpenClApi {
         LOAD_CL(clReleaseEvent);
 #undef LOAD_CL
         return true;
+    }
+
+    void unload() noexcept {
+        if (dll) {
+#ifdef _WIN32
+            FreeLibrary(dll);
+#else
+            dlclose(dll);
+#endif
+            dll = nullptr;
+        }
+        clGetPlatformIDs = nullptr;
+        clGetPlatformInfo = nullptr;
+        clGetDeviceIDs = nullptr;
+        clGetDeviceInfo = nullptr;
+        clCreateContext = nullptr;
+        clReleaseContext = nullptr;
+        clCreateCommandQueue = nullptr;
+        clReleaseCommandQueue = nullptr;
+        clCreateBuffer = nullptr;
+        clReleaseMemObject = nullptr;
+        clEnqueueWriteBuffer = nullptr;
+        clEnqueueReadBuffer = nullptr;
+        clEnqueueCopyBuffer = nullptr;
+        clEnqueueMapBuffer = nullptr;
+        clEnqueueUnmapMemObject = nullptr;
+        clCreateProgramWithSource = nullptr;
+        clBuildProgram = nullptr;
+        clGetProgramBuildInfo = nullptr;
+        clReleaseProgram = nullptr;
+        clCreateKernel = nullptr;
+        clReleaseKernel = nullptr;
+        clGetKernelWorkGroupInfo = nullptr;
+        clSetKernelArg = nullptr;
+        clEnqueueNDRangeKernel = nullptr;
+        clFlush = nullptr;
+        clFinish = nullptr;
+        clWaitForEvents = nullptr;
+        clReleaseEvent = nullptr;
     }
 };
 
@@ -6326,7 +6401,10 @@ struct NexusOpenClGpu::Impl {
             const uint64_t pa_soa_bytes = static_cast<uint64_t>(n_tiles) * static_cast<uint64_t>(nb_pad) * 64ull * sizeof(uint32_t);
             const uint64_t pb_soa_bytes = static_cast<uint64_t>(n_tiles) * static_cast<uint64_t>(nb_pad) * 32ull * sizeof(uint32_t);
             const uint64_t soa_total = pa_soa_bytes + pb_soa_bytes;
-            if (pa_soa_bytes <= max_alloc && pb_soa_bytes <= max_alloc &&
+            const uint64_t avail_vram = (vram_budget > net_used) ? (vram_budget - net_used) : 0ull;
+            const bool soa_headroom_ok = (static_cast<double>(avail_vram) >= 2.2 * static_cast<double>(total_vram));
+            if (soa_headroom_ok &&
+                pa_soa_bytes <= max_alloc && pb_soa_bytes <= max_alloc &&
                 net_used + total_vram + soa_total <= vram_budget) {
                 try {
                     std::vector<uint8_t> h_pa_soa(static_cast<size_t>(pa_soa_bytes), 0u);
@@ -6405,6 +6483,123 @@ struct NexusOpenClGpu::Impl {
     }
 };
 
+struct FoundOpenClDev {
+    cl_platform_id plat = nullptr;
+    cl_device_id dev = nullptr;
+    OpenClDeviceInfo info{};
+};
+
+static uint32_t query_pci_bus_id(OpenClApi& api, cl_device_id dev) noexcept {
+    struct PciBusInfoKhr {
+        uint32_t pci_domain = 0;
+        uint32_t pci_bus = 0;
+        uint32_t pci_device = 0;
+        uint32_t pci_function = 0;
+    };
+    PciBusInfoKhr khr{};
+    if (api.clGetDeviceInfo(dev, CL_DEVICE_PCI_BUS_INFO_KHR, sizeof(khr), &khr, nullptr) == CL_SUCCESS) {
+        return ((khr.pci_bus & 0xFFu) << 16u) | ((khr.pci_device & 0xFFu) << 8u) | (khr.pci_function & 0xFFu);
+    }
+    struct TopologyAmd {
+        uint32_t type = 0;
+        uint8_t unused[17]{};
+        uint8_t bus = 0;
+        uint8_t device = 0;
+        uint8_t function = 0;
+    };
+    TopologyAmd amd{};
+    if (api.clGetDeviceInfo(dev, CL_DEVICE_TOPOLOGY_AMD, sizeof(amd), &amd, nullptr) == CL_SUCCESS && amd.type == 1u) {
+        return (static_cast<uint32_t>(amd.bus) << 16u) |
+               (static_cast<uint32_t>(amd.device) << 8u) |
+               static_cast<uint32_t>(amd.function);
+    }
+    return 0xFFFFFFFFu;
+}
+
+static bool enumerate_opencl_devs_internal(OpenClApi& api,
+                                           bool include_accelerators,
+                                           std::vector<FoundOpenClDev>& out_devs,
+                                           std::string* err_out) {
+    out_devs.clear();
+    cl_uint n_plat = 0;
+    if (api.clGetPlatformIDs(0, nullptr, &n_plat) != CL_SUCCESS || n_plat == 0) {
+        if (err_out) *err_out = "No OpenCL platforms found";
+        return false;
+    }
+    std::vector<cl_platform_id> plats(n_plat);
+    api.clGetPlatformIDs(n_plat, plats.data(), nullptr);
+
+    char buf[256]{};
+    auto append_type = [&](cl_platform_id p, const std::string& pname, cl_device_type dtype) {
+        cl_uint nd = 0;
+        if (api.clGetDeviceIDs(p, dtype, 0, nullptr, &nd) != CL_SUCCESS || nd == 0) return;
+        std::vector<cl_device_id> ds(nd);
+        api.clGetDeviceIDs(p, dtype, nd, ds.data(), nullptr);
+        for (cl_device_id d : ds) {
+            bool dup = false;
+            for (const auto& ex : out_devs) {
+                if (ex.dev == d) { dup = true; break; }
+            }
+            if (dup) continue;
+            FoundOpenClDev fd{};
+            fd.plat = p;
+            fd.dev = d;
+            fd.info.platform_name = pname;
+            std::memset(buf, 0, sizeof(buf));
+            api.clGetDeviceInfo(d, CL_DEVICE_NAME, sizeof(buf) - 1, buf, nullptr);
+            fd.info.device_name = buf;
+            std::memset(buf, 0, sizeof(buf));
+            api.clGetDeviceInfo(d, CL_DEVICE_VENDOR, sizeof(buf) - 1, buf, nullptr);
+            fd.info.vendor = buf;
+            api.clGetDeviceInfo(d, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(fd.info.compute_units), &fd.info.compute_units, nullptr);
+            api.clGetDeviceInfo(d, CL_DEVICE_MAX_CLOCK_FREQUENCY, sizeof(fd.info.max_clock_mhz), &fd.info.max_clock_mhz, nullptr);
+            api.clGetDeviceInfo(d, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(fd.info.vram_total_bytes), &fd.info.vram_total_bytes, nullptr);
+            api.clGetDeviceInfo(d, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(fd.info.max_alloc_bytes), &fd.info.max_alloc_bytes, nullptr);
+            fd.info.pci_bus_id = query_pci_bus_id(api, d);
+            out_devs.push_back(std::move(fd));
+        }
+    };
+
+    for (cl_platform_id p : plats) {
+        std::memset(buf, 0, sizeof(buf));
+        api.clGetPlatformInfo(p, CL_PLATFORM_NAME, sizeof(buf) - 1, buf, nullptr);
+        const std::string pname = buf;
+        append_type(p, pname, CL_DEVICE_TYPE_GPU);
+        if (include_accelerators) {
+            append_type(p, pname, CL_DEVICE_TYPE_ACCELERATOR);
+        }
+    }
+    if (out_devs.empty()) {
+        if (err_out) *err_out = "No OpenCL GPU devices available";
+        return false;
+    }
+    std::stable_sort(out_devs.begin(), out_devs.end(), [](const FoundOpenClDev& a, const FoundOpenClDev& b) {
+        if (a.info.pci_bus_id != b.info.pci_bus_id) return a.info.pci_bus_id < b.info.pci_bus_id;
+        if (a.info.vendor != b.info.vendor) return a.info.vendor < b.info.vendor;
+        if (a.info.device_name != b.info.device_name) return a.info.device_name < b.info.device_name;
+        if (a.info.platform_name != b.info.platform_name) return a.info.platform_name < b.info.platform_name;
+        return a.info.vram_total_bytes > b.info.vram_total_bytes;
+    });
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(out_devs.size()); ++i) {
+        out_devs[i].info.index = i;
+    }
+    return true;
+}
+
+std::vector<OpenClDeviceInfo> NexusOpenClGpu::enumerate_devices(bool include_accelerators) {
+    std::vector<OpenClDeviceInfo> out;
+    OpenClApi api;
+    std::string err;
+    if (!api.load(&err)) return out;
+    std::vector<FoundOpenClDev> found;
+    if (enumerate_opencl_devs_internal(api, include_accelerators, found, &err)) {
+        out.reserve(found.size());
+        for (auto& fd : found) out.push_back(std::move(fd.info));
+    }
+    api.unload();
+    return out;
+}
+
 NexusOpenClGpu::NexusOpenClGpu() : impl_(std::make_unique<Impl>()) {}
 NexusOpenClGpu::~NexusOpenClGpu() { shutdown(); }
 
@@ -6413,49 +6608,29 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
     std::lock_guard<std::mutex> lk(impl_->mu);
     if (!impl_->api.load(err_out)) return false;
 
-    cl_uint n_plat = 0;
-    if (impl_->api.clGetPlatformIDs(0, nullptr, &n_plat) != CL_SUCCESS || n_plat == 0) {
-        if (err_out) *err_out = "No OpenCL platforms found";
+    std::vector<FoundOpenClDev> gpus;
+    if (!enumerate_opencl_devs_internal(impl_->api, false, gpus, err_out)) {
+        impl_->api.unload();
         return false;
     }
-    std::vector<cl_platform_id> plats(n_plat);
-    impl_->api.clGetPlatformIDs(n_plat, plats.data(), nullptr);
-
-    struct FoundDev { cl_platform_id plat; cl_device_id dev; std::string pname; std::string dname; uint64_t vram; };
-    std::vector<FoundDev> gpus;
-    char buf[256]{};
-    for (cl_platform_id p : plats) {
-        std::memset(buf, 0, sizeof(buf));
-        impl_->api.clGetPlatformInfo(p, CL_PLATFORM_NAME, sizeof(buf) - 1, buf, nullptr);
-        std::string pname = buf;
-        cl_uint nd = 0;
-        if (impl_->api.clGetDeviceIDs(p, CL_DEVICE_TYPE_GPU, 0, nullptr, &nd) != CL_SUCCESS || nd == 0) continue;
-        std::vector<cl_device_id> ds(nd);
-        impl_->api.clGetDeviceIDs(p, CL_DEVICE_TYPE_GPU, nd, ds.data(), nullptr);
-        for (cl_device_id d : ds) {
-            std::memset(buf, 0, sizeof(buf));
-            impl_->api.clGetDeviceInfo(d, CL_DEVICE_NAME, sizeof(buf) - 1, buf, nullptr);
-            cl_ulong mem = 0;
-            impl_->api.clGetDeviceInfo(d, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(mem), &mem, nullptr);
-            gpus.push_back(FoundDev{p, d, pname, std::string(buf), mem});
+    if (device_index >= gpus.size()) {
+        if (err_out) {
+            *err_out = "OpenCL device_index " + std::to_string(device_index) +
+                       " out of range (found " + std::to_string(gpus.size()) + " device(s))";
         }
-    }
-    if (gpus.empty()) {
-        if (err_out) *err_out = "No OpenCL GPU devices available";
+        impl_->api.unload();
         return false;
     }
-    std::stable_sort(gpus.begin(), gpus.end(), [](const FoundDev& a, const FoundDev& b) { return a.vram > b.vram; });
-    if (device_index >= gpus.size()) device_index = 0u;
 
     const auto& chosen = gpus[device_index];
     impl_->dev_idx = device_index;
     impl_->device = chosen.dev;
-    impl_->platform_name = chosen.pname;
-    impl_->device_name = chosen.dname;
-    impl_->vram_total = chosen.vram;
-    impl_->api.clGetDeviceInfo(chosen.dev, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(impl_->compute_units), &impl_->compute_units, nullptr);
-    impl_->api.clGetDeviceInfo(chosen.dev, CL_DEVICE_MAX_CLOCK_FREQUENCY, sizeof(impl_->max_clock_mhz), &impl_->max_clock_mhz, nullptr);
-    impl_->api.clGetDeviceInfo(chosen.dev, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(impl_->max_alloc), &impl_->max_alloc, nullptr);
+    impl_->platform_name = chosen.info.platform_name;
+    impl_->device_name = chosen.info.device_name;
+    impl_->vram_total = chosen.info.vram_total_bytes;
+    impl_->compute_units = chosen.info.compute_units;
+    impl_->max_clock_mhz = chosen.info.max_clock_mhz;
+    impl_->max_alloc = chosen.info.max_alloc_bytes;
 
     if (vram_budget_bytes > 0ull) {
         impl_->vram_budget = std::min<uint64_t>(vram_budget_bytes, (impl_->vram_total * 85ull) / 100ull);
@@ -6815,6 +6990,7 @@ void NexusOpenClGpu::shutdown() noexcept {
     if (impl_->ctx) { impl_->api.clReleaseContext(impl_->ctx); impl_->ctx = nullptr; }
     impl_->vram_used = 0;
     impl_->ready = false;
+    impl_->api.unload();
 }
 
 bool NexusOpenClGpu::is_ready() const noexcept { return impl_->ready; }
@@ -6834,6 +7010,7 @@ OpenClDeviceSummary NexusOpenClGpu::summary() const {
     s.vram_used_bytes = impl_->vram_used;
     s.tensors_resident = static_cast<uint32_t>(impl_->tensors.size() + impl_->quant_tensors.size());
     s.gemm_calls = impl_->gemm_calls;
+    s.max_private_mem_spill = impl_->all_max_private_mem_spill;
     s.total_gpu_ms = impl_->total_gpu_ms;
     return s;
 }
@@ -7422,16 +7599,17 @@ int32_t NexusOpenClGpu::ffn_block_quant_f32(uint64_t d_norm_w_buf,
         if (!impl_->enqueue_quant_kernel_member(ig->second, impl_->ffn_norm, impl_->ffn_gate, M, 2u * F, H)) return -3;
         if (!impl_->enqueue_swiglu_gateup_v2(impl_->k_swiglu_gateup_f32, impl_->ffn_gate, impl_->ffn_up, M, F)) return -3;
         act_buf = impl_->ffn_up;
-        impl_->gemm_calls += 2u;
+        impl_->gemm_calls += 1u;
     } else {
         if (!impl_->enqueue_quant_kernel_member(ig->second, impl_->ffn_norm, impl_->ffn_gate, M, F, H)) return -3;
         if (!impl_->enqueue_quant_kernel_member(*t_up, impl_->ffn_norm, impl_->ffn_up, M, F, H)) return -3;
         if (!impl_->enqueue_swiglu_mul_v2(impl_->k_swiglu_mul_f32, impl_->ffn_gate, impl_->ffn_up, impl_->ffn_gate, M * F)) return -3;
         act_buf = impl_->ffn_gate;
-        impl_->gemm_calls += 3u;
+        impl_->gemm_calls += 2u;
     }
     // Residual add fused directly into down-projection (ffn_x holds input residual).
     if (!impl_->enqueue_quant_kernel_member(id->second, act_buf, impl_->ffn_x, M, H, F, nullptr, 0, 1)) return -3;
+    impl_->gemm_calls += 1u;
     if (!impl_->dma_download(impl_->ffn_x, y_f32, x_b)) return -3;
     return 0;
 }
@@ -7661,20 +7839,20 @@ int32_t NexusOpenClGpu::ffn_block_quant_dev(uint64_t d_norm_w_buf,
             return -3;
         }
         act_buf = impl_->ffn_gate;
-        impl_->gemm_calls += 2u;
+        impl_->gemm_calls += 1u;
     } else {
         if (!impl_->enqueue_rmsnorm_v2(impl_->k_rmsnorm_f32, ix->second.mem, w_mem, impl_->ffn_norm, M, H, eps, has_w)) return -3;
         if (fused_gu) {
             if (!impl_->enqueue_quant_kernel_member(ig->second, impl_->ffn_norm, impl_->ffn_gate, M, 2u * F, H)) return -3;
             if (!impl_->enqueue_swiglu_gateup_v2(impl_->k_swiglu_gateup_f32, impl_->ffn_gate, impl_->ffn_up, M, F)) return -3;
             act_buf = impl_->ffn_up;
-            impl_->gemm_calls += 2u;
+            impl_->gemm_calls += 1u;
         } else {
             if (!impl_->enqueue_quant_kernel_member(ig->second, impl_->ffn_norm, impl_->ffn_gate, M, F, H)) return -3;
             if (!impl_->enqueue_quant_kernel_member(*t_up, impl_->ffn_norm, impl_->ffn_up, M, F, H)) return -3;
             if (!impl_->enqueue_swiglu_mul_v2(impl_->k_swiglu_mul_f32, impl_->ffn_gate, impl_->ffn_up, impl_->ffn_gate, M * F)) return -3;
             act_buf = impl_->ffn_gate;
-            impl_->gemm_calls += 3u;
+            impl_->gemm_calls += 2u;
         }
     }
     if (d_x_buf == d_y_buf) {
@@ -7683,6 +7861,7 @@ int32_t NexusOpenClGpu::ffn_block_quant_dev(uint64_t d_norm_w_buf,
         if (!impl_->enqueue_quant_kernel_member(id->second, act_buf, impl_->ffn_out, M, H, F, nullptr, 0, 0)) return -3;
         if (!impl_->enqueue_add_residual_v2(impl_->k_add_residual_f32, ix->second.mem, impl_->ffn_out, iy->second.mem, M * H)) return -3;
     }
+    impl_->gemm_calls += 1u;
     return 0;
 }
 
@@ -7755,6 +7934,270 @@ int32_t NexusOpenClGpu::ffn_block_bf16_x12_dev_bf16(uint64_t d_norm_w_buf,
         if (!impl_->enqueue_linear_bf16io(id->second, act_buf, impl_->ffn_out, M, H, F, impl_->dummy_f32, 0, 0, 0, nullptr, nullptr, err_out)) return -3;
         if (!impl_->enqueue_add_residual_v2(impl_->k_add_residual_bf16, ix->second.mem, impl_->ffn_out, iy->second.mem, M * H)) return -3;
     }
+    return 0;
+}
+
+int32_t NexusOpenClGpu::ffn_chain_quant_f32(uint32_t num_layers,
+                                            const uint64_t* d_norm_w_bufs,
+                                            const float* const* norm_w_hosts,
+                                            const uint64_t* gate_tids,
+                                            const uint64_t* up_tids,
+                                            const uint64_t* down_tids,
+                                            const float* x_f32,
+                                            float* y_f32,
+                                            uint32_t M,
+                                            uint32_t H,
+                                            uint32_t F,
+                                            float eps,
+                                            std::string* err_out) {
+    if (!impl_->ready || num_layers == 0u || !gate_tids || !down_tids || !x_f32 || !y_f32 ||
+        M == 0u || H == 0u || F == 0u || (H % 32u) != 0u || (F % 32u) != 0u) {
+        if (err_out) *err_out = "ffn_chain_quant_f32: invalid args or GPU not ready";
+        return -1;
+    }
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    struct ResolvedLayer {
+        const GpuQuantTensor* tg = nullptr;
+        const GpuQuantTensor* tu = nullptr;
+        const GpuQuantTensor* td = nullptr;
+        cl_mem w_mem = nullptr;
+        const float* w_host = nullptr;
+        int has_w = 0;
+        bool fused_gu = false;
+        bool use_joint2 = false;
+    };
+    constexpr uint32_t kStackLayers = 128u;
+    ResolvedLayer stack_layers[kStackLayers]{};
+    std::vector<ResolvedLayer> heap_layers;
+    ResolvedLayer* layers = stack_layers;
+    if (num_layers > kStackLayers) {
+        heap_layers.resize(num_layers);
+        layers = heap_layers.data();
+    }
+    bool need_unfused_scratch = false;
+    size_t max_g_elems = static_cast<size_t>(M) * F;
+    for (uint32_t l = 0u; l < num_layers; ++l) {
+        auto ig = impl_->quant_tensors.find(gate_tids[l]);
+        auto id = impl_->quant_tensors.find(down_tids[l]);
+        if (ig == impl_->quant_tensors.end() || id == impl_->quant_tensors.end()) {
+            if (err_out) *err_out = "ffn_chain_quant_f32: missing gate/down quant tensor";
+            return -2;
+        }
+        const uint64_t up_tid = up_tids ? up_tids[l] : 0ull;
+        const bool fused_gu = (up_tid == 0ull);
+        const uint32_t gate_rows_need = fused_gu ? (2u * F) : F;
+        const GpuQuantTensor* tu = nullptr;
+        if (!fused_gu) {
+            auto iu = impl_->quant_tensors.find(up_tid);
+            if (iu == impl_->quant_tensors.end() || iu->second.rows < F || iu->second.cols != H) {
+                if (err_out) *err_out = "ffn_chain_quant_f32: invalid up quant tensor";
+                return -2;
+            }
+            tu = &iu->second;
+        }
+        if (ig->second.rows < gate_rows_need || ig->second.cols != H ||
+            id->second.rows < H || id->second.cols != F) {
+            if (err_out) *err_out = "ffn_chain_quant_f32: weight shape mismatch";
+            return -2;
+        }
+        cl_mem w_mem = impl_->dummy_f32;
+        const float* w_host = nullptr;
+        int has_w = 0;
+        const uint64_t d_nw = d_norm_w_bufs ? d_norm_w_bufs[l] : 0ull;
+        if (d_nw != 0ull) {
+            auto iw = impl_->f32_bufs.find(d_nw);
+            if (iw == impl_->f32_bufs.end() || iw->second.num_floats < H) return -2;
+            w_mem = iw->second.mem;
+            has_w = 1;
+        } else if (norm_w_hosts && norm_w_hosts[l] != nullptr) {
+            w_host = norm_w_hosts[l];
+            has_w = 1;
+        }
+        const bool use_joint2 = (M <= 8u) && (fused_gu || (ig->second.qtype == tu->qtype));
+        if (!use_joint2) need_unfused_scratch = true;
+        if (fused_gu) max_g_elems = std::max(max_g_elems, static_cast<size_t>(M) * 2u * F);
+        layers[l] = ResolvedLayer{&ig->second, tu, &id->second, w_mem, w_host, has_w, fused_gu, use_joint2};
+    }
+
+    const size_t x_b = static_cast<size_t>(M) * H * sizeof(float);
+    const size_t g_b = max_g_elems * sizeof(float);
+    const size_t u_b = static_cast<size_t>(M) * F * sizeof(float);
+    if (!impl_->ensure_scratch(impl_->ffn_x, impl_->ffn_x_bytes, x_b) ||
+        !impl_->ensure_scratch(impl_->ffn_gate, impl_->ffn_gate_bytes, g_b) ||
+        (need_unfused_scratch && (!impl_->ensure_scratch(impl_->ffn_norm, impl_->ffn_norm_bytes, x_b) ||
+                                  !impl_->ensure_scratch(impl_->ffn_up, impl_->ffn_up_bytes, u_b)))) {
+        return -3;
+    }
+    if (!impl_->dma_upload(impl_->ffn_x, x_f32, x_b)) return -3;
+
+    for (uint32_t l = 0u; l < num_layers; ++l) {
+        const auto& rl = layers[l];
+        cl_mem w_mem = rl.w_mem;
+        if (rl.w_host != nullptr) {
+            if (!impl_->ensure_cached_norm_w(rl.w_host, H, w_mem)) return -3;
+        }
+        cl_mem act_buf = nullptr;
+        if (rl.use_joint2) {
+            const GpuQuantTensor& tu_ref = rl.fused_gu ? *rl.tg : *rl.tu;
+            const uint64_t u_tile_base = rl.fused_gu ? static_cast<uint64_t>(F >> 3u) : 0ull;
+            if (!impl_->enqueue_quant_gateup_swiglu(*rl.tg, tu_ref, 0ull, u_tile_base,
+                                                    impl_->ffn_x, w_mem, impl_->ffn_gate,
+                                                    M, F, H, eps, rl.has_w)) {
+                return -3;
+            }
+            act_buf = impl_->ffn_gate;
+            impl_->gemm_calls += 1u;
+        } else {
+            if (!impl_->enqueue_rmsnorm_v2(impl_->k_rmsnorm_f32, impl_->ffn_x, w_mem, impl_->ffn_norm, M, H, eps, rl.has_w)) return -3;
+            if (rl.fused_gu) {
+                if (!impl_->enqueue_quant_kernel_member(*rl.tg, impl_->ffn_norm, impl_->ffn_gate, M, 2u * F, H)) return -3;
+                if (!impl_->enqueue_swiglu_gateup_v2(impl_->k_swiglu_gateup_f32, impl_->ffn_gate, impl_->ffn_up, M, F)) return -3;
+                act_buf = impl_->ffn_up;
+                impl_->gemm_calls += 1u;
+            } else {
+                if (!impl_->enqueue_quant_kernel_member(*rl.tg, impl_->ffn_norm, impl_->ffn_gate, M, F, H)) return -3;
+                if (!impl_->enqueue_quant_kernel_member(*rl.tu, impl_->ffn_norm, impl_->ffn_up, M, F, H)) return -3;
+                if (!impl_->enqueue_swiglu_mul_v2(impl_->k_swiglu_mul_f32, impl_->ffn_gate, impl_->ffn_up, impl_->ffn_gate, M * F)) return -3;
+                act_buf = impl_->ffn_gate;
+                impl_->gemm_calls += 2u;
+            }
+        }
+        if (!impl_->enqueue_quant_kernel_member(*rl.td, act_buf, impl_->ffn_x, M, H, F, nullptr, 0, 1)) return -3;
+        impl_->gemm_calls += 1u;
+    }
+    if (!impl_->dma_download(impl_->ffn_x, y_f32, x_b)) return -3;
+    return 0;
+}
+
+int32_t NexusOpenClGpu::ffn_chain_bf16_x12_f32(const uint32_t* gate_tids,
+                                               const uint32_t* up_tids,
+                                               const uint32_t* down_tids,
+                                               const uint64_t* d_norm_w_bufs_or_null,
+                                               const float* const* norm_w_hosts_or_null,
+                                               uint32_t num_layers,
+                                               uint32_t M,
+                                               uint32_t H,
+                                               uint32_t F,
+                                               float eps,
+                                               const float* x_in,
+                                               float* x_out,
+                                               std::string* err_out) {
+    if (!impl_->ready || num_layers == 0u || !gate_tids || !down_tids || !x_in || !x_out ||
+        M == 0u || H == 0u || F == 0u || (H % 32u) != 0u || (F % 32u) != 0u) {
+        if (err_out) *err_out = "ffn_chain_bf16_x12_f32: invalid args or GPU not ready";
+        return -1;
+    }
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    struct ResolvedLayer {
+        const GpuNx12Tensor* tg = nullptr;
+        const GpuNx12Tensor* tu = nullptr;
+        const GpuNx12Tensor* td = nullptr;
+        cl_mem w_mem = nullptr;
+        const float* w_host = nullptr;
+        int has_w = 0;
+        bool fused_gu = false;
+    };
+    constexpr uint32_t kStackLayers = 128u;
+    ResolvedLayer stack_layers[kStackLayers]{};
+    std::vector<ResolvedLayer> heap_layers;
+    ResolvedLayer* layers = stack_layers;
+    if (num_layers > kStackLayers) {
+        heap_layers.resize(num_layers);
+        layers = heap_layers.data();
+    }
+    const bool use_joint2 = (M <= 8u);
+    size_t max_g_elems = static_cast<size_t>(M) * F;
+    for (uint32_t l = 0u; l < num_layers; ++l) {
+        auto ig = impl_->tensors.find(static_cast<uint64_t>(gate_tids[l]));
+        auto id = impl_->tensors.find(static_cast<uint64_t>(down_tids[l]));
+        if (ig == impl_->tensors.end() || id == impl_->tensors.end()) {
+            if (err_out) *err_out = "ffn_chain_bf16_x12_f32: missing gate/down tensor";
+            return -2;
+        }
+        const uint64_t up_tid = up_tids ? static_cast<uint64_t>(up_tids[l]) : 0ull;
+        const bool fused_gu = (up_tid == 0ull);
+        const uint32_t gate_rows_need = fused_gu ? (2u * F) : F;
+        const GpuNx12Tensor* tu = nullptr;
+        if (!fused_gu) {
+            auto iu = impl_->tensors.find(up_tid);
+            if (iu == impl_->tensors.end() || iu->second.rows < F || iu->second.cols != H) {
+                if (err_out) *err_out = "ffn_chain_bf16_x12_f32: invalid up tensor";
+                return -2;
+            }
+            tu = &iu->second;
+        }
+        if (ig->second.rows < gate_rows_need || ig->second.cols != H ||
+            id->second.rows < H || id->second.cols != F) {
+            if (err_out) *err_out = "ffn_chain_bf16_x12_f32: weight shape mismatch";
+            return -2;
+        }
+        cl_mem w_mem = impl_->dummy_f32;
+        const float* w_host = nullptr;
+        int has_w = 0;
+        const uint64_t d_nw = d_norm_w_bufs_or_null ? d_norm_w_bufs_or_null[l] : 0ull;
+        if (d_nw != 0ull) {
+            auto iw = impl_->f32_bufs.find(d_nw);
+            if (iw == impl_->f32_bufs.end() || iw->second.num_floats < H) return -2;
+            w_mem = iw->second.mem;
+            has_w = 1;
+        } else if (norm_w_hosts_or_null && norm_w_hosts_or_null[l] != nullptr) {
+            w_host = norm_w_hosts_or_null[l];
+            has_w = 1;
+        }
+        if (fused_gu) max_g_elems = std::max(max_g_elems, static_cast<size_t>(M) * 2u * F);
+        layers[l] = ResolvedLayer{&ig->second, tu, &id->second, w_mem, w_host, has_w, fused_gu};
+    }
+
+    const size_t x_b = static_cast<size_t>(M) * H * sizeof(float);
+    const size_t g_b = max_g_elems * sizeof(float);
+    const size_t u_b = static_cast<size_t>(M) * F * sizeof(float);
+    if (!impl_->ensure_scratch(impl_->ffn_x, impl_->ffn_x_bytes, x_b) ||
+        !impl_->ensure_scratch(impl_->ffn_gate, impl_->ffn_gate_bytes, g_b) ||
+        (!use_joint2 && (!impl_->ensure_scratch(impl_->ffn_norm, impl_->ffn_norm_bytes, x_b) ||
+                         !impl_->ensure_scratch(impl_->ffn_up, impl_->ffn_up_bytes, u_b)))) {
+        return -3;
+    }
+    if (!impl_->dma_upload(impl_->ffn_x, x_in, x_b)) return -3;
+
+    for (uint32_t l = 0u; l < num_layers; ++l) {
+        const auto& rl = layers[l];
+        cl_mem w_mem = rl.w_mem;
+        if (rl.w_host != nullptr) {
+            if (!impl_->ensure_cached_norm_w(rl.w_host, H, w_mem)) return -3;
+        }
+        if (use_joint2) {
+            const GpuNx12Tensor& tu_ref = rl.fused_gu ? *rl.tg : *rl.tu;
+            const uint64_t pau_off = rl.fused_gu ? (rl.tg->pa_u32_off + static_cast<uint64_t>(F) * (H >> 2u)) : tu_ref.pa_u32_off;
+            const uint64_t pbu_off = rl.fused_gu ? (rl.tg->pb_u32_off + static_cast<uint64_t>(F) * (H >> 3u)) : tu_ref.pb_u32_off;
+            const uint32_t u_row_base = rl.fused_gu ? F : 0u;
+            if (!impl_->enqueue_nx12_gateup_swiglu(*rl.tg, tu_ref, pau_off, pbu_off, 0u, u_row_base,
+                                                   impl_->ffn_x, w_mem, impl_->ffn_gate,
+                                                   M, F, H, eps, rl.has_w)) {
+                impl_->api.clFinish(impl_->queue);
+                return -3;
+            }
+            if (!impl_->enqueue_linear_internal(*rl.td, impl_->ffn_gate, impl_->ffn_x, M, H, F, impl_->dummy_f32, 0, 1, err_out)) {
+                impl_->api.clFinish(impl_->queue);
+                return -3;
+            }
+            impl_->gemm_calls += 1u;
+        } else {
+            if (!impl_->enqueue_rmsnorm_v2(impl_->k_rmsnorm_f32, impl_->ffn_x, w_mem, impl_->ffn_norm, M, H, eps, rl.has_w)) return -3;
+            cl_mem act_buf = nullptr;
+            if (rl.fused_gu) {
+                if (!impl_->enqueue_linear_internal(*rl.tg, impl_->ffn_norm, impl_->ffn_gate, M, 2u * F, H, impl_->dummy_f32, 0, 0, err_out)) return -3;
+                if (!impl_->enqueue_swiglu_gateup_v2(impl_->k_swiglu_gateup_f32, impl_->ffn_gate, impl_->ffn_up, M, F)) return -3;
+                act_buf = impl_->ffn_up;
+            } else {
+                if (!impl_->enqueue_linear_internal(*rl.tg, impl_->ffn_norm, impl_->ffn_gate, M, F, H, impl_->dummy_f32, 0, 0, err_out)) return -3;
+                if (!impl_->enqueue_linear_internal(*rl.tu, impl_->ffn_norm, impl_->ffn_up, M, F, H, impl_->dummy_f32, 0, 0, err_out)) return -3;
+                if (!impl_->enqueue_swiglu_mul_v2(impl_->k_swiglu_mul_f32, impl_->ffn_gate, impl_->ffn_up, impl_->ffn_gate, M * F)) return -3;
+                act_buf = impl_->ffn_gate;
+            }
+            if (!impl_->enqueue_linear_internal(*rl.td, act_buf, impl_->ffn_x, M, H, F, impl_->dummy_f32, 0, 1, err_out)) return -3;
+        }
+    }
+    if (!impl_->dma_download(impl_->ffn_x, x_out, x_b)) return -3;
     return 0;
 }
 
@@ -9183,6 +9626,26 @@ bool NexusOpenClGpu::run_self_test(std::string* report_out) {
                 << ",at=" << bad3 << "),max_err=" << eb3 << ",cos=" << cos3;
             check("opencl_ffn_block_bf16_x12_bf16io_fused", rb2 == 0 && ulp2 <= 2 && cos2 > 0.99999, d2s.str());
             check("opencl_ffn_block_bf16_x12_dev_bf16", rdb3 && rdb3f && rdb3s && ulp3 <= 2 && ulp3f <= 2 && ulp3s <= 2 && cos3 > 0.99999, d3s.str());
+
+            // 2-layer zero-roundtrip FFN chain parity (BF16-X12)
+            std::vector<float> y_2b(fx.size(), 0.0f), y_2b_tmp(fx.size(), 0.0f), y_ch_b(fx.size(), 0.0f);
+            const uint32_t g32[2] = {611u, 611u}, u32[2] = {612u, 612u}, d32[2] = {613u, 613u};
+            const float* nw_h[2] = {fnw.data(), fnw.data()};
+            const int32_t rbc = (upb &&
+                                 gpu.ffn_block_bf16_x12_f32(0ull, fnw.data(), 611ull, 612ull, 613ull, fx.data(), y_2b_tmp.data(), fM, fH, fF, feps, &err) == 0 &&
+                                 gpu.ffn_block_bf16_x12_f32(0ull, fnw.data(), 611ull, 612ull, 613ull, y_2b_tmp.data(), y_2b.data(), fM, fH, fF, feps, &err) == 0 &&
+                                 gpu.ffn_chain_bf16_x12_f32(g32, u32, d32, nullptr, nw_h, 2u, fM, fH, fF, feps, fx.data(), y_ch_b.data(), &err) == 0) ? 0 : -1;
+            const float ech_b = max_abs(y_2b, y_ch_b);
+            check("opencl_ffn_chain_bf16_x12_2l", rbc == 0 && ech_b < 1e-5f, "max_err=" + std::to_string(ech_b));
+
+            // Strict device index rejection + enumeration check
+            const auto devs = NexusOpenClGpu::enumerate_devices(false);
+            NexusOpenClGpu bad_gpu;
+            std::string bad_err;
+            const bool bad_rejected = !bad_gpu.init(999u, 0ull, &bad_err) && !bad_err.empty();
+            check("opencl_enum_and_strict_index", !devs.empty() && bad_rejected,
+                  "devs=" + std::to_string(devs.size()) + ",err=" + bad_err);
+
             gpu.remove_tensor(611ull);
             gpu.remove_tensor(612ull);
             gpu.remove_tensor(613ull);

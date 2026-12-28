@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import importlib
+import itertools
 import json
 import os
 import threading
@@ -628,6 +629,10 @@ class NexusVaultHypervisor:
         with self._lock:
             return sorted(set(self._hot.keys()) | set(self._index.keys()) | set(self._nxar_blobs.keys()))
 
+    def warm_write_behind(self) -> None:
+        """Pre-start the write-behind daemon thread off the timed first-PUT path."""
+        self._ensure_wb_thread()
+
     def migrate_tier(self, key: str, action: str) -> dict[str, Any]:
         """Execute explicit tier migration hint: promote, demote, or evict."""
         act = str(action).strip().lower()
@@ -667,6 +672,47 @@ class NexusVaultHypervisor:
             return {"key": key, "action": act, "removed": removed}
         raise ValueError(f"Unsupported tier migration action: {action!r}")
 
+    def migrate_prefix(self, prefix: str, action: str) -> dict[str, Any]:
+        """Batch-demote or evict all shards/blobs matching a model namespace prefix."""
+        act = str(action).strip().lower()
+        if act not in ("demote", "evict"):
+            raise ValueError(f"Unsupported prefix tier migration action: {action!r}")
+        pref = str(prefix)
+        with self._lock:
+            keys = sorted(
+                {k for k in self._hot if k.startswith(pref)}
+                | {k for k in self._nxar_blobs if k.startswith(pref)}
+                | {k for k in self._index if k.startswith(pref)}
+            )
+            affected = 0
+            freed_bytes = 0
+            for key in keys:
+                entry = self._hot.pop(key, None)
+                if entry is not None:
+                    handle, nb = entry
+                    self._hot_bytes -= nb
+                    freed_bytes += nb
+                    self.evictions += 1
+                    if act == "evict" and isinstance(handle, NexusMatrix):
+                        handle.close()
+                    affected += 1
+                if act == "evict":
+                    if key in self._nxar_blobs:
+                        self._nxar_blobs.pop(key, None)
+                        affected += 1
+                    if key in self._index:
+                        self._index.pop(key, None)
+                        affected += 1
+            if affected:
+                self.tier_migrations += affected
+        return {
+            "prefix": pref,
+            "action": act,
+            "keys_matched": len(keys),
+            "affected": affected,
+            "freed_hot_bytes": freed_bytes,
+        }
+
     def _estimate_bytes(self, handle: ShardHandle) -> int:
         if isinstance(handle, QuantMatrix):
             return int(handle.nbytes)
@@ -683,8 +729,7 @@ class NexusVaultHypervisor:
             if len(self._freq) > 16384:
                 self._freq = {k: v >> 1 for k, v in self._freq.items() if (v >> 1) > 0}
             while self._hot and (self._hot_bytes + nbytes > self.ram_budget_bytes):
-                cand_keys = list(self._hot.keys())[:4]
-                victim = min(cand_keys, key=lambda k: self._freq.get(k, 0))
+                victim = min(itertools.islice(self._hot.keys(), 4), key=lambda k: self._freq.get(k, 0))
                 _, v_b = self._hot.pop(victim)
                 self._hot_bytes -= v_b
                 self.evictions += 1

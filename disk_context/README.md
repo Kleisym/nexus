@@ -1,4 +1,4 @@
-# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v35.0 QUASAR)
+# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v36.0 HYPERION)
 
 An optional, self-contained package that keeps model KV context out of RAM on
 disk/NVMe with bit-exact lossless storage (`0` bit flips across all 65,536
@@ -42,6 +42,12 @@ with DiskContextStore(num_kv_heads=4, head_dim=64, config=cfg) as store:
 | `tiered_lossless` | `bf16_exact` | `balanced` | `16` | `64.0` | `1e-3` | `True` |
 | `tiered_q4_dense` | `fwht_q4` | `balanced` | `16` | `32.0` | `1e-3` | `True` |
 | `mobile_fast_l1` | `bf16_exact` | `fast` | `>=4` (L1 RAM) | `0.0` | `1e-3` | `True` (async bg write, zero sync `fsync`) |
+
+## v36.0 HYPERION Multi-Model Additions
+
+- **`GlobalBudgetManager`:** Enforces a shared L1 RAM / disk budget across multiple concurrent model vaults inside `NexusModelPool` / multi-tenant servers.
+- **Packed single-file mmap metadata & crash-safe streaming `compact_vault()`:** Keeps resident metadata compact while reclaiming dead slab frames atomically (`hot_l1_get_ms: 0.0009 ms`, `hot_l1_get_concurrent_ms: 0.0011 ms`, `hot_l1_get_bf16_ms: 0.0018 ms`, `compact_ms: 5.874 ms`, `bf16_exact_eps0: 3.6494 ms`, `landmark: 0.2046 ms` / `99.22%` bypass in `v36_hyperion.json`).
+- **Verification:** `27/27` checks pass via `disk_context.cli.main(['verify'])` (`python -c "from disk_context.cli import main; raise SystemExit(main(['verify']))"`).
 
 ## v30–v33.0 Lossless Codecs & Profiles
 

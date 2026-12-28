@@ -120,15 +120,18 @@ class NexusLocalCloudCube:
             self.cluster_secret: str | None = secrets.token_hex(32)
         else:
             self.cluster_secret = cluster_secret
+        import hashlib
+
+        self._psk_bytes: bytes | None = (
+            hashlib.sha256(self.cluster_secret.encode("utf-8")).digest()
+            if self.cluster_secret
+            else None
+        )
         if identity is not None:
             self.identity = identity
-        elif self.cluster_secret:
-            import hashlib
-
+        elif self._psk_bytes is not None:
             try:
-                self.identity = node_id_cls(
-                    "cube-cluster", cluster_secret=hashlib.sha256(self.cluster_secret.encode("utf-8")).digest()
-                )
+                self.identity = node_id_cls("cube-cluster", cluster_secret=self._psk_bytes)
             except TypeError:
                 self.identity = node_id_cls("cube-cluster")
         else:
@@ -142,6 +145,7 @@ class NexusLocalCloudCube:
             cluster_secret=self.cluster_secret,
             require_auth=self.require_auth,
             crdt=self.crdt,
+            _psk_bytes=self._psk_bytes,
         )
         self.planner = OmniPlanner()
         self.control_plane = _make_control_plane(self.coordinator, self.planner, self.crdt)
@@ -162,10 +166,15 @@ class NexusLocalCloudCube:
                 threads=self.threads_per_worker,
                 require_auth=self.require_auth,
                 cluster_secret=self.cluster_secret,
+                _psk_bytes=self._psk_bytes,
             )
 
         new_workers = [_build_worker(i) for i in range(self.num_workers)]
 
+        # Start listeners and warm SHM slabs directly (avoids ~4-5ms thread-pool spawn overhead).
+        self.coordinator.warm_shm_tx()
+        for srv in new_workers:
+            srv.warm_shm_tx()
         await asyncio.gather(*(srv.start() for srv in new_workers))
         self.workers.extend(new_workers)
 
@@ -173,15 +182,21 @@ class NexusLocalCloudCube:
             *(self.coordinator.add_peer(srv.node_id, self.host, srv.port) for srv in new_workers)
         )
 
-        # Skip redundant ping/telemetry RPCs when handshake already piggybacked them; 1-round CRDT push.
-        need_ping = any(not p.last_caps for p in self.coordinator.peers.values() if p.alive)
-        need_tel = any(not p.last_telemetry for p in self.coordinator.peers.values() if p.alive)
-        post_tasks: list[Any] = [self.coordinator.sync_crdt_all(push_first=True)]
+        # Skip redundant ping/telemetry/CRDT RPCs when handshake already piggybacked & converged state.
+        coord_digest = _crdt_digest_safe(self.crdt)
+        alive_peers = [p for p in self.coordinator.peers.values() if p.alive]
+        need_ping = any(not p.last_caps for p in alive_peers)
+        need_tel = any(not p.last_telemetry for p in alive_peers)
+        need_crdt = any((not p.last_crdt_digest) or (p.last_crdt_digest != coord_digest) for p in alive_peers)
+        post_tasks: list[Any] = []
+        if need_crdt:
+            post_tasks.append(self.coordinator.sync_crdt_all(push_first=True))
         if need_ping:
             post_tasks.append(self.coordinator.ping_all())
         if need_tel:
             post_tasks.append(self.coordinator.fetch_peer_telemetry())
-        await asyncio.gather(*post_tasks)
+        if post_tasks:
+            await asyncio.gather(*post_tasks)
         return self.snapshot(include_planner=False)
 
     async def sync_crdt(self) -> dict[str, Any]:
