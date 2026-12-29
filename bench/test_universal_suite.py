@@ -5425,12 +5425,12 @@ def test_68_v40_opencl_part25_decode_layers_dev_pareto_and_mock_p2p() -> None:
 
     if not ffi.cloud_available:
         pytest.skip("nexus_cloud shared library not available")
-    # Optional Mock ABI v2.1 plugin test (decode_layer_dev + 2-device P2P pipeline_forward)
+    # Optional Mock ABI v2/v3 plugin test (decode_layer_dev + 2-device P2P pipeline_forward)
     mock_dll = REPO_ROOT / "omni_cloud" / "build" / "Release" / "nexus_gpu_mock.dll"
     if not mock_dll.exists():
         mock_dll = REPO_ROOT / "omni_cloud" / "build" / "libnexus_gpu_mock.so"
     if mock_dll.exists():
-        ms = ffi.NexusCloudHandle(f"plugin:{mock_dll}:0,plugin:{mock_dll}:1;pipe=auto")
+        ms = ffi.NexusCloudHandle("gpu://mock:0,gpu://mock:1?pipe=auto")
         try:
             assert ms.can_access_peer(0, 1)
         finally:
