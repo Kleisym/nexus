@@ -49,15 +49,16 @@ struct ActQ8 {
 
     static void* alloc64(size_t bytes) noexcept {
         const size_t aligned = (std::max<size_t>(bytes, 64u) + 63u) & ~size_t(63u);
-#ifdef _MSC_VER
+#ifdef _WIN32
         return _aligned_malloc(aligned, 64u);
 #else
-        return std::aligned_alloc(64u, aligned);
+        void* p = nullptr;
+        return (posix_memalign(&p, 64u, aligned) == 0) ? p : nullptr;
 #endif
     }
     static void free64(void* p) noexcept {
         if (!p) return;
-#ifdef _MSC_VER
+#ifdef _WIN32
         _aligned_free(p);
 #else
         std::free(p);

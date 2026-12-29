@@ -21,7 +21,26 @@ from .planner import (
     sigma_nx_phase,
     solve_tier_lp,
 )
+from .ngram_k4v import NEXUS_TREE_SRC_NGRAM_K4V, NgramMapK4VDrafter
 from .sam_drafter import SuffixAutomatonDrafter
+from .spec_router import (
+    AdaptiveSpecRouter,
+    HwTier,
+    ModelArchClass,
+    RouterDecision,
+    SpecRouterConfig,
+    SpecStrategy,
+)
+from .ssm_spec import (
+    NEXUS_SSM_MODE_BIT_EXACT_COW,
+    NEXUS_SSM_MODE_HYBRID_EXACT,
+    NEXUS_SSM_MODE_INVERSE_ONLY,
+    NEXUS_SSM_RC_COW_BUDGET_FULL,
+    NEXUS_SSM_RC_OK,
+    NEXUS_SSM_RC_SINGULAR_ALPHA,
+    SsmSpecConfig,
+    SsmSpecStateManager,
+)
 from .spectral import (
     CoalesceCandidate,
     SpectralBankStats,
@@ -40,18 +59,34 @@ from .verify import (
 )
 
 __all__ = [
+    "AdaptiveSpecRouter",
     "CoalesceCandidate",
     "HardwareProfile",
+    "HwTier",
     "HyperSamMemory",
     "LPPlanResult",
+    "ModelArchClass",
     "ModelProfile",
+    "NEXUS_SSM_MODE_BIT_EXACT_COW",
+    "NEXUS_SSM_MODE_HYBRID_EXACT",
+    "NEXUS_SSM_MODE_INVERSE_ONLY",
+    "NEXUS_SSM_RC_COW_BUDGET_FULL",
+    "NEXUS_SSM_RC_OK",
+    "NEXUS_SSM_RC_SINGULAR_ALPHA",
+    "NEXUS_TREE_SRC_NGRAM_K4V",
     "NexusInfinityRegistry",
+    "NgramMapK4VDrafter",
     "OmniPlanner",
     "OnlineEagleMicroDrafter",
+    "RouterDecision",
     "SigmaNxAdvice",
+    "SpecRouterConfig",
+    "SpecStrategy",
     "SpecTree",
     "SpectralBankStats",
     "SpectralExpertBank",
+    "SsmSpecConfig",
+    "SsmSpecStateManager",
     "SuffixAutomatonDrafter",
     "ThrashGuardFSM",
     "Ucb1DraftBandit",

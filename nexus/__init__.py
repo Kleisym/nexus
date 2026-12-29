@@ -1,4 +1,4 @@
-"""NEXUS v41.0 TITAN — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v42.0 OMEGA — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -74,6 +74,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "GroupedMoEBlock": (".moe_mla", "GroupedMoEBlock"),
     "MLALatentKVCache": (".moe_mla", "MLALatentKVCache"),
     "AbsorbedMLAAttention": (".moe_mla", "AbsorbedMLAAttention"),
+    # v42.0 OMEGA lazy exports
+    "NgramMapK4VDrafter": (".core.ngram_k4v", "NgramMapK4VDrafter"),
+    "SsmSpecStateManager": (".core.ssm_spec", "SsmSpecStateManager"),
+    "SsmSpecConfig": (".core.ssm_spec", "SsmSpecConfig"),
+    "AdaptiveSpecRouter": (".core.spec_router", "AdaptiveSpecRouter"),
+    "SpecStrategy": (".core.spec_router", "SpecStrategy"),
+    "PrefixSlotVault": ("disk_context", "PrefixSlotVault"),
 }
 
 
@@ -168,4 +175,11 @@ __all__ = [
     "GroupedMoEBlock",
     "MLALatentKVCache",
     "AbsorbedMLAAttention",
+    # v42.0 OMEGA exports
+    "NgramMapK4VDrafter",
+    "SsmSpecStateManager",
+    "SsmSpecConfig",
+    "AdaptiveSpecRouter",
+    "SpecStrategy",
+    "PrefixSlotVault",
 ]

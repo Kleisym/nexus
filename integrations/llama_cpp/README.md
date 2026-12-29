@@ -1,4 +1,4 @@
-# NEXUS v41.0 TITAN — `llama.cpp` / `ggml` Integration Guide
+# NEXUS v42.0 OMEGA — `llama.cpp` / `ggml` Integration Guide
 
 This directory provides a lightweight, vendor-neutral C/C++ bridge (`ggml_nexus_bridge`) that drops `nexus_core` kernels into `llama.cpp` / `ggml` with clean automatic fallback to `ggml-cpu`.
 
@@ -65,9 +65,15 @@ cmake -S integrations/llama_cpp -B build_nexus_reg \
       -DLLAMA_CPP_DIR=/path/to/llama.cpp
 ```
 
-## 2b. Breaking the Dense `Q4_0` Mobile Bandwidth Wall (`v41.0 TITAN`)
+## 2b. Breaking the Dense `Q4_0` Mobile Bandwidth Wall (`v42.0 OMEGA`)
 
 On mobile CPUs, dense single-token `Q4_0` decode is capped by LPDDR4X bandwidth (`tok/s <= BW / bytes_per_token`). Unlike weight-repacking paths that consume `~560 MB` extra RAM and delay startup, `nexus_core` stays **zero-extra-RAM**:
+- **Drop-In `GGML_BACKEND_DL` Bridges & Ultra-Compact IQ Kernels (`v42.0 OMEGA`):** Adds `ggml_try_mul_mat_id_f32` (grouped MoE dispatch), `ggml_try_flash_attn_paged_f32` (paged BF16/quant KV FlashAttention with indirect `page_table`), `ggml_try_sparse_ffn_q4_0_f32` (gate-first sparse Q4_0 FFN), and `apply_to_llama_cpp.py` integration tooling alongside `ggml_nexus_integration_test`. Measured in [`v42_omega.json`](../../bench/results/v42_omega.json):
+  - `bench_11`: `ggml_bridge_q4_0_m1_ms: 0.0617 ms`, **`ggml_bridge_sparse_ffn_q4_0_m1: 0.1499 → 0.1073 ms (1.397×, 78.47% sparse)`**, `state_roi_bypass_23mb_ms: 6.5409 ms`, `async_vault_put_23mb_ms: 5.5554 ms`, `async_vault_l1_get_23mb_ms: 3.1628 ms`.
+  - `bench_14` Workload H: `mul_mat_id_rc: 1` (`0.6364 ms`, finite), `flash_attn_paged_rc: 1` (`shape=[2, 4, 32]`, `kept=32`).
+  - `bench_01` ultra-compact CPU formats (`4096×2048`): `Q6_K` (`0.8203 bpw`, `0.1909 / 0.3482 ms`), `IQ3_S` (`0.4297 bpw`, `0.3572 / 0.5747 ms`), `IQ2_XS` (`0.2891 bpw`, `0.2482 / 0.7579 ms`), `IQ2_XXS` (`0.2578 bpw`, `0.2005 / 0.4158 ms`), `IQ1_S` (`0.1953 bpw`, `0.2283 / 0.7263 ms`), `T-MAC Q2_0` (`0.3125 bpw`, `0.0399 / 0.1736 ms`, `13.481×` vs BF16).
+  - `bench_13` Workload B (`Dense-Q4-Transformer`, `q4_0_4x4_extra_bytes: 0`, `ffn_full_max_abs_err: 0.0`): **`12.95×` structured / `7.544×` novel** (`1,773.552×` / `1,094.144×` vs dequant, `KL == 0`, `Q4_K`/`Q8_0` 4L parity `1.0`/`0.0`); Workload C `Sparse-MoE-MLA-64E-K8` `Q4_0`: **`33.274×`** (`14.222×` KV compression).
+  - `bench_01` fused `Q4_0_4X4` (`2048×4096`): `q4_0_4x4_inplace_repack_mb_s: 94,240.92 MB/s`, `gate_up_swiglu M=1/8: 1.457× / 1.31×`, `qkv M=1/8: 1.241× / 1.201×`, `head_q4_0_4x4_v2_hybrid: 0.2816 ms (68.43% pruned)`.
 - **9 Base Native TUs (`nexus_moe_hypervisor.cpp`), Fused `Q4_0_4X4` & Absorbed MLA (`v41.0 TITAN`):** Adds `native/nexus_moe_hypervisor.cpp` (grouped MoE `BF16-X12` & `Q4_0_4X4`, hot-expert cache hypervisor), `SparseBarrier`/`ReuseBarrier` spin cap (`4096u`), tuned `q4_0_4x4_ffn_full_f32` (`kGTile=1024u`, `M=1: 1.066×`, `M=8: 1.362×`, `max_abs_err=0.0`), `q4_0_4x4_gate_up_swiglu_f32` (`M=1: 1.509×`, `M=8: 1.665×`), `q4_0_4x4_qkv_f32` (`M=8: 2.391×`), `ggml_bridge_q4_0_m1_ms: 0.0506 ms`, and Android ARM64 NDK (`NEON+DotProd+FP16+I8MM`): `libnexus_core.so` (`15,119,040 B`), `nexus_tests` (`3,835,128 B`), 0 errors/warnings. In `bench_13`, `Dense-Q4-Transformer` reaches **`9.754×` structured / `6.323×` novel** (`KL == 0`, `q4_0_4x4_extra_bytes: 0`) and `Sparse-MoE-MLA-64E-K8` `Q4_0` reaches **`58.896×`** (`14.222×` KV compression).
 - **8 Base Native TUs (`nexus_vision.cpp` AVX2), `Q4_0_4X4` Fused Ops & `sparse_ffn_f32_v3` (`v40.0 CHRONOS`):** Added `native/nexus_vision.cpp` (thread-safe hoisted `src_inv_ptr`/`dst_inv_ptr`), restored `kDefaultIdleSpinUs=300`, `Q4_K`/`IQ4_XS`/`BF16-X12` `M=8` paths, `q4_0_4x4_inplace_repack_mb_s: 12,633.35 MB/s`, fused `Gate+Up+SwiGLU` (`M=1: 1.241×`, `M=8: 1.488×`), `QKV` (`M=1: 1.233×`, `M=8: 1.189×`), L2 single-tile `q4_0_4x4_ffn_full` (`M=1: 0.065 → 0.0642 ms, 1.012×`, `M=8: 0.1902 → 0.1956 ms, 0.972×`), and `sparse_ffn_f32_v3` shadow Q4 clustering (`M=4: 2.6671 → 2.3505 ms, 1.135×, cos=0.933752`).
 - **Guided `SpinPool` v2 & Fused `Q4_0_4X4` Hooks (`ggml_nexus_backend.h`):** Added `nexus_pool_{get_idle_spin_us_v1,decode_threads_v2,parallel_for_steal_v2}` (`DECODE|GUIDED|ALLOW_STEAL`), `ggml_nexus_try_q4_0_4x4_{gate_up_swiglu,qkv}_f32` (`M=1 Gate+Up+SwiGLU: 1.394×`, `QKV: 1.14×`), in-place/streaming `Q4_0 <-> Q4_0_4X4` repack (`8,906.48 MB/s`, `0 B` extra RAM), `nexus_sparse_ffn_q4_0_4x4_v2` (`M=1: 1.839×`, `M=4: 2.996×`), and unified `Q4_0_4X4 HEAD v2` (`ORTHO | OUTLIER_GROUPS`, `0.1133 ms`, `99.23%` pruned, `63` survivors).

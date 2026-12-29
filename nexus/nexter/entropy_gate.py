@@ -1,9 +1,11 @@
-"""NEXUS v28.0 OMNI-SINGULARITY — Nexter v5.0 Entropy Gate.
+"""NEXUS v42.0 OMEGA — Nexter v5.1 Entropy Gate.
 
-Routes each tensor or byte block to its exact ``(hot_format, cold_format)`` pair
-under a ``QualityBudget`` by combining native/NumPy multi-stride entropy probing,
-BF16 exponent-plane entropy, kurtosis/outlier detection, and the canonical
-``ThrashGuardFSM`` imported from ``nexus.core.planner``.
+Routes each tensor, opaque byte block, or KV-cache page to its exact
+``(hot_format, cold_format, codec_id, qtype, enc_flags)`` decision under a
+``QualityBudget`` by combining native/NumPy multi-stride entropy probing,
+BF16 exponent-plane entropy, sign-magnitude monotonic temporal-delta entropy
+for KV pages, kurtosis/outlier detection, and the canonical ``ThrashGuardFSM``
+imported from ``nexus.core.planner``.
 """
 
 from __future__ import annotations
@@ -15,12 +17,85 @@ import numpy as np
 
 from nexus.core.planner import ThrashGuardFSM, probe_byte_entropy
 
-QualityMode = Literal["lossless", "high_fidelity", "balanced", "compact"]
+from .spec import (
+    CODEC_BPW,
+    CODEC_DELTA_BP,
+    CODEC_DELTA_BP_P5,
+    CODEC_NXAR_V9,
+    CODEC_QUANT_IQ1_S,
+    CODEC_QUANT_IQ2_XS,
+    CODEC_QUANT_IQ2_XXS,
+    CODEC_QUANT_IQ3_S,
+    CODEC_QUANT_IQ4_XS,
+    CODEC_QUANT_Q4_0,
+    CODEC_QUANT_Q4_0_4X4,
+    CODEC_QUANT_Q4_K,
+    CODEC_QUANT_Q6_K,
+    CODEC_QUANT_Q8,
+    CODEC_QUANT_TMAC_Q2,
+    CODEC_RANS_LOHI,
+    CODEC_RAW,
+    CODEC_ZEXP_SPLIT,
+    CODEC_ZLIB,
+    FLAG_ZERO_RAM_REPACK,
+    _probe_cpu_topology,
+    codec_to_qtype,
+)
+
+QualityMode = Literal[
+    "lossless",
+    "near_lossless",
+    "high_fidelity",
+    "balanced",
+    "compact",
+    "ultra_compact",
+]
+
+# Native encoder flag constants (match nexus.native_ffi)
+_NXAR_ENC_FAST_HIST = 2
+_NXAR_ENC_FORCE_V9 = 4
+_NXAR_ENC_V9_FLAGS = _NXAR_ENC_FORCE_V9 | _NXAR_ENC_FAST_HIST  # 6
+_DB_PRED_MASK_P5 = 1 << 5  # 32
 
 _PROTECTED_ROLES = frozenset(
-    {"norm", "rmsnorm", "layernorm", "router", "gate_router", "moe_router", "bias", "scale"}
+    {
+        "norm",
+        "rmsnorm",
+        "layernorm",
+        "pre_norm",
+        "post_norm",
+        "qk_norm",
+        "router",
+        "gate_router",
+        "moe_router",
+        "bias",
+        "scale",
+    }
 )
-_HEAD_ROLES = frozenset({"lm_head", "embed", "embedding", "embed_tokens"})
+_PROTECTED_SUFFIXES: tuple[str, ...] = (
+    "_norm",
+    ".norm",
+    "_rmsnorm",
+    ".rmsnorm",
+    "_layernorm",
+    ".layernorm",
+    "pre_norm",
+    "post_norm",
+    "qk_norm",
+    "_router",
+    ".router",
+    "_bias",
+    ".bias",
+    "_scale",
+    ".scale",
+)
+_HEAD_ROLES = frozenset({"lm_head", "embed", "embedding", "embed_tokens", "wte", "output_head"})
+
+_KV_SAMPLE_ELEMS = 32_768
+
+
+def _is_protected_role(role_l: str) -> bool:
+    return role_l in _PROTECTED_ROLES or role_l.endswith(_PROTECTED_SUFFIXES)
 
 
 def _get_native_entropy_probe():
@@ -56,6 +131,55 @@ def _to_bf16_u16_and_f32(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return u16, f32
 
 
+def _normalize_kv_htd_u16(page: np.ndarray) -> np.ndarray:
+    """Convert an arbitrary KV page tensor to canonical ``(H, T, D)`` BF16 ``uint16``."""
+    arr = np.asarray(page)
+    if arr.size == 0:
+        return np.empty((0, 0, 0), dtype=np.uint16)
+    u16, _ = _to_bf16_u16_and_f32(arr)
+    if u16.ndim == 1:
+        return u16.reshape(1, u16.shape[0], 1)
+    if u16.ndim == 2:
+        return u16.reshape(1, u16.shape[0], u16.shape[1])
+    if u16.ndim == 3:
+        return u16
+    return u16.reshape(-1, u16.shape[-2], u16.shape[-1])
+
+
+def _bf16_temporal_delta_sample(page_htd: np.ndarray, max_elems: int = _KV_SAMPLE_ELEMS) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(raw_u16_sample, mono_tdelta_u16_sample)`` along temporal axis ``T``."""
+    h, t, d = page_htd.shape
+    if h == 0 or t < 2 or d == 0:
+        raw_flat = page_htd.ravel()
+        if raw_flat.size > max_elems:
+            raw_flat = raw_flat[:: max(1, raw_flat.size // max_elems)][:max_elems]
+        return np.ascontiguousarray(raw_flat, dtype=np.uint16), np.empty(0, dtype=np.uint16)
+
+    # Slice heads/dims before computing deltas on very large pages so adjacent T pairs stay intact
+    sub = page_htd
+    if h * t * d > max_elems * 2:
+        d_step = max(1, d // min(d, max(1, max_elems // max(2, t))))
+        sub = sub[:, :, ::d_step]
+        if sub.shape[0] * sub.shape[1] * sub.shape[2] > max_elems * 2:
+            h_lim = max(1, (max_elems * 2) // max(1, sub.shape[1] * sub.shape[2]))
+            sub = sub[:h_lim, :, :]
+        if sub.shape[0] * sub.shape[1] * sub.shape[2] > max_elems * 2:
+            t_lim = max(2, (max_elems * 2) // max(1, sub.shape[0] * sub.shape[2]))
+            sub = sub[:, :t_lim, :]
+
+    mask = np.where((sub & np.uint16(0x8000)) != 0, np.uint16(0xFFFF), np.uint16(0x8000))
+    mono = np.bitwise_xor(sub, mask).astype(np.uint16, copy=False)
+    tdelta = (mono[:, 1:, :] - mono[:, :-1, :]).astype(np.uint16, copy=False)
+
+    raw_s = sub.ravel()
+    if raw_s.size > max_elems:
+        raw_s = raw_s[:: max(1, raw_s.size // max_elems)][:max_elems]
+    td_s = tdelta.ravel()
+    if td_s.size > max_elems:
+        td_s = td_s[:: max(1, td_s.size // max_elems)][:max_elems]
+    return np.ascontiguousarray(raw_s, dtype=np.uint16), np.ascontiguousarray(td_s, dtype=np.uint16)
+
+
 @dataclass(frozen=True)
 class QualityBudget:
     """Per-tensor or model-wide fidelity and bit-rate constraint."""
@@ -70,6 +194,10 @@ class QualityBudget:
         return cls("lossless", 1.0, 16.0, prefer_compute_ready)
 
     @classmethod
+    def near_lossless(cls, *, max_bpw: float = 6.6) -> QualityBudget:
+        return cls("near_lossless", 0.997, max_bpw, True)
+
+    @classmethod
     def high_fidelity(cls, *, max_bpw: float = 8.0) -> QualityBudget:
         return cls("high_fidelity", 0.999, max_bpw, True)
 
@@ -80,6 +208,10 @@ class QualityBudget:
     @classmethod
     def compact(cls, *, max_bpw: float = 2.5) -> QualityBudget:
         return cls("compact", 0.95, max_bpw, True)
+
+    @classmethod
+    def ultra_compact(cls, *, max_bpw: float = 2.1) -> QualityBudget:
+        return cls("ultra_compact", 0.92, max_bpw, True)
 
 
 @dataclass(frozen=True)
@@ -95,6 +227,9 @@ class CodecDecision:
     reason: str
     best_stride: int = 1
     thrash_state: str = "NORMAL"
+    codec_id: int = CODEC_RAW
+    qtype: int | None = None
+    enc_flags: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -113,6 +248,10 @@ class EntropyGate:
         outlier_sigma: float = 6.0,
         outlier_kurtosis: float = 12.0,
         strides: Sequence[int] = (1, 2, 4, 8, 16),
+        is_weak_cpu_edge: bool | None = None,
+        prefer_zero_ram_repack: bool | None = None,
+        kv_delta_gain_bpb: float = 0.25,
+        use_nxar_v9: bool = True,
     ) -> None:
         self.thrash_guard = thrash_guard if thrash_guard is not None else ThrashGuardFSM(h_high_bpb=h_high_bpb)
         self.h_high_bpb = float(h_high_bpb)
@@ -121,6 +260,15 @@ class EntropyGate:
         self.outlier_sigma = float(outlier_sigma)
         self.outlier_kurtosis = float(outlier_kurtosis)
         self.strides = tuple(int(s) for s in strides if int(s) >= 1) or (1, 2, 4, 8, 16)
+        if is_weak_cpu_edge is None:
+            self.is_weak_cpu_edge = bool(_probe_cpu_topology().get("is_weak_cpu_edge", False))
+        else:
+            self.is_weak_cpu_edge = bool(is_weak_cpu_edge)
+        self.prefer_zero_ram_repack = (
+            bool(prefer_zero_ram_repack) if prefer_zero_ram_repack is not None else None
+        )
+        self.kv_delta_gain_bpb = float(kv_delta_gain_bpb)
+        self.use_nxar_v9 = bool(use_nxar_v9)
 
     def probe_bytes(self, data: bytes | bytearray | memoryview) -> tuple[float, float, int]:
         """Return ``(h_raw_bpb, h_delta_bpb, best_stride)`` via native FFI or NumPy."""
@@ -187,7 +335,18 @@ class EntropyGate:
         """Decide cold storage format for an opaque byte blob."""
         del budget
         if len(data) == 0:
-            return CodecDecision("raw_bytes", "raw_bypass", 0.0, 0.0, 0.0, 0.0, "EMPTY_PAYLOAD")
+            return CodecDecision(
+                "raw_bytes",
+                "raw_bypass",
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                "EMPTY_PAYLOAD",
+                codec_id=CODEC_RAW,
+                qtype=None,
+                enc_flags=0,
+            )
 
         h_raw, h_delta, stride = self.probe_bytes(data)
         action = "COMPRESS"
@@ -205,9 +364,14 @@ class EntropyGate:
                 reason="INCOMPRESSIBLE_OR_THRASH_GUARD",
                 best_stride=stride,
                 thrash_state=self.thrash_guard.state,
+                codec_id=CODEC_RAW,
+                qtype=None,
+                enc_flags=0,
             )
 
-        cold = "delta_bp" if (h_delta + 0.20 < h_raw) else "zlib"
+        is_delta = h_delta + 0.20 < h_raw
+        cold = "delta_bp" if is_delta else "zlib"
+        cid = CODEC_DELTA_BP if is_delta else CODEC_ZLIB
         est_bpb = max(0.5, min(8.0, min(h_raw, h_delta) * 1.05))
         return CodecDecision(
             hot_format="raw_bytes",
@@ -216,9 +380,12 @@ class EntropyGate:
             h_exp_bpb=round(h_raw, 4),
             h_delta_bpb=round(h_delta, 4),
             est_cold_bpw=round(est_bpb, 3),
-            reason="DELTA_ENTROPY_WIN" if cold == "delta_bp" else "COMPRESSIBLE_BYTES",
+            reason="DELTA_ENTROPY_WIN" if is_delta else "COMPRESSIBLE_BYTES",
             best_stride=stride,
             thrash_state=self.thrash_guard.state,
+            codec_id=cid,
+            qtype=None,
+            enc_flags=0,
         )
 
     def evaluate_tensor(
@@ -228,17 +395,31 @@ class EntropyGate:
         *,
         role: str = "linear",
         thrash_check: bool = True,
+        is_weak_cpu_edge: bool | None = None,
+        prefer_zero_ram_repack: bool | None = None,
     ) -> CodecDecision:
-        """Select exact ``(hot_format, cold_format)`` for a weight/activation tensor."""
+        """Select exact ``(hot_format, cold_format, codec_id, qtype, enc_flags)`` for a tensor."""
         b = budget if budget is not None else QualityBudget.lossless()
         role_l = str(role).strip().lower()
         t_arr = np.asarray(arr)
         is_small = t_arr.size < self.min_quant_elems or t_arr.ndim < 2
 
-        # Never quantize norms, routers, biases, 1-D vectors, or tiny tensors.
-        if role_l in _PROTECTED_ROLES or is_small:
+        eff_weak = self.is_weak_cpu_edge if is_weak_cpu_edge is None else bool(is_weak_cpu_edge)
+        if prefer_zero_ram_repack is not None:
+            use_4x4 = bool(prefer_zero_ram_repack)
+        elif self.prefer_zero_ram_repack is not None:
+            use_4x4 = bool(self.prefer_zero_ram_repack)
+        else:
+            use_4x4 = eff_weak
+
+        # Never quantize norms, routers, biases, scales, 1-D vectors, or tiny tensors.
+        if _is_protected_role(role_l) or is_small:
             raw_fmt = "fp32" if t_arr.dtype == np.float32 else "raw_bf16"
-            u16, _ = _to_bf16_u16_and_f32(t_arr) if t_arr.size else (np.empty(0, dtype=np.uint16), np.empty(0, dtype=np.float32))
+            u16, _ = (
+                _to_bf16_u16_and_f32(t_arr)
+                if t_arr.size
+                else (np.empty(0, dtype=np.uint16), np.empty(0, dtype=np.float32))
+            )
             h_exp = self.probe_bf16_exponent_entropy(u16)
             raw_bytes = t_arr.tobytes()
             h_raw, h_delta, stride = self.probe_bytes(raw_bytes) if raw_bytes else (0.0, 0.0, 1)
@@ -253,6 +434,9 @@ class EntropyGate:
                 reason="PROTECTED_ROLE_OR_SMALL_TENSOR",
                 best_stride=stride,
                 thrash_state=self.thrash_guard.state,
+                codec_id=CODEC_RAW,
+                qtype=None,
+                enc_flags=0,
             )
 
         u16, f32 = _to_bf16_u16_and_f32(t_arr)
@@ -264,117 +448,334 @@ class EntropyGate:
         if thrash_check:
             thrash_action, _ = self.thrash_guard.decide(raw_bf16)
 
-        is_lossless = (
-            b.mode == "lossless"
-            or b.min_cosine >= 0.9999
-            or (role_l in _HEAD_ROLES and b.mode == "lossless")
-        )
+        def _make_quant(
+            fmt: str,
+            cid: int,
+            reason: str,
+            *,
+            cold_fmt: str | None = None,
+            enc_flags: int = 0,
+            est_bpw: float | None = None,
+        ) -> CodecDecision:
+            return CodecDecision(
+                hot_format=fmt,
+                cold_format=fmt if cold_fmt is None else cold_fmt,
+                h_raw_bpb=round(h_raw, 4),
+                h_exp_bpb=round(h_exp, 4),
+                h_delta_bpb=round(h_delta, 4),
+                est_cold_bpw=CODEC_BPW[cid] if est_bpw is None else est_bpw,
+                reason=reason,
+                best_stride=stride,
+                thrash_state=self.thrash_guard.state,
+                codec_id=cid,
+                qtype=codec_to_qtype(cid),
+                enc_flags=enc_flags,
+            )
+
+        def _raw_fallback(reason: str) -> CodecDecision:
+            return CodecDecision(
+                hot_format="raw_bf16",
+                cold_format="raw_bypass",
+                h_raw_bpb=round(h_raw, 4),
+                h_exp_bpb=round(h_exp, 4),
+                h_delta_bpb=round(h_delta, 4),
+                est_cold_bpw=16.0,
+                reason=reason,
+                best_stride=stride,
+                thrash_state=self.thrash_guard.state,
+                codec_id=CODEC_RAW,
+                qtype=None,
+                enc_flags=0,
+            )
+
+        is_lossless = b.mode == "lossless" or b.min_cosine >= 0.9999
         if is_lossless:
-            if h_raw >= self.h_high_bpb or thrash_action == "BYPASS_RAW":
-                if h_exp < self.h_exp_compressible_bpb and thrash_action != "BYPASS_RAW":
-                    est = min(16.0, max(8.5, h_exp + 8.15))
-                    return CodecDecision(
-                        hot_format="bf16_x12" if b.prefer_compute_ready else "raw_bf16",
-                        cold_format="nxar_rans",
-                        h_raw_bpb=round(h_raw, 4),
-                        h_exp_bpb=round(h_exp, 4),
-                        h_delta_bpb=round(h_delta, 4),
-                        est_cold_bpw=round(est, 3),
-                        reason="LOSSLESS_LOW_EXP_ENTROPY",
-                        best_stride=stride,
-                        thrash_state=self.thrash_guard.state,
-                    )
-                return CodecDecision(
-                    hot_format="raw_bf16",
-                    cold_format="raw_bypass",
-                    h_raw_bpb=round(h_raw, 4),
-                    h_exp_bpb=round(h_exp, 4),
-                    h_delta_bpb=round(h_delta, 4),
-                    est_cold_bpw=16.0,
-                    reason="LOSSLESS_INCOMPRESSIBLE_BYPASS",
-                    best_stride=stride,
-                    thrash_state=self.thrash_guard.state,
-                )
+            if thrash_action == "BYPASS_RAW":
+                return _raw_fallback("LOSSLESS_THRASH_GUARD_BYPASS")
             if h_exp < self.h_exp_compressible_bpb:
-                est = min(16.0, max(8.5, h_exp + 8.15))
+                est = min(16.0, max(8.5, h_exp + (7.95 if self.use_nxar_v9 else 8.15)))
+                cold_fmt = "nxar_v9" if self.use_nxar_v9 else "nxar_rans"
+                cid = CODEC_NXAR_V9 if self.use_nxar_v9 else CODEC_RANS_LOHI
+                eflags = _NXAR_ENC_V9_FLAGS if self.use_nxar_v9 else 0
+                reason = (
+                    "LOSSLESS_LOW_EXP_ENTROPY"
+                    if h_raw >= self.h_high_bpb
+                    else "LOSSLESS_NXAR_V9_EXP_WIN" if self.use_nxar_v9 else "LOSSLESS_NXAR_RANS_EXP_WIN"
+                )
                 return CodecDecision(
-                    hot_format="bf16_x12",
-                    cold_format="nxar_rans",
+                    hot_format="bf16_x12" if b.prefer_compute_ready else "raw_bf16",
+                    cold_format=cold_fmt,
                     h_raw_bpb=round(h_raw, 4),
                     h_exp_bpb=round(h_exp, 4),
                     h_delta_bpb=round(h_delta, 4),
                     est_cold_bpw=round(est, 3),
-                    reason="LOSSLESS_NXAR_RANS_EXP_WIN",
+                    reason=reason,
                     best_stride=stride,
                     thrash_state=self.thrash_guard.state,
+                    codec_id=cid,
+                    qtype=None,
+                    enc_flags=eflags,
+                )
+            if h_raw >= self.h_high_bpb or h_exp >= 7.2:
+                return _raw_fallback(
+                    "LOSSLESS_INCOMPRESSIBLE_BYPASS" if h_raw >= self.h_high_bpb else "LOSSLESS_HIGH_EXP_BYPASS"
                 )
             return CodecDecision(
                 hot_format="bf16_x12" if b.prefer_compute_ready else "raw_bf16",
-                cold_format="zexp_zlib" if h_exp < 7.2 else "raw_bypass",
+                cold_format="zexp_zlib",
                 h_raw_bpb=round(h_raw, 4),
                 h_exp_bpb=round(h_exp, 4),
                 h_delta_bpb=round(h_delta, 4),
-                est_cold_bpw=round(min(16.0, max(8.5, h_exp + 8.4)) if h_exp < 7.2 else 16.0, 3),
-                reason="LOSSLESS_ZEXP_FALLBACK" if h_exp < 7.2 else "LOSSLESS_HIGH_EXP_BYPASS",
+                est_cold_bpw=round(min(16.0, max(8.5, h_exp + 8.4)), 3),
+                reason="LOSSLESS_ZEXP_FALLBACK",
                 best_stride=stride,
                 thrash_state=self.thrash_guard.state,
+                codec_id=CODEC_ZEXP_SPLIT,
+                qtype=None,
+                enc_flags=0,
             )
 
         # Lossy quantization allowed under QualityBudget
-        max_sigma, excess_kurt = self._distribution_stats(f32)
         cols = int(t_arr.shape[-1])
+        rows = int(t_arr.size // max(1, cols))
+        align_32 = cols % 32 == 0
+        align_64 = cols % 64 == 0
+        align_256 = cols % 256 == 0
+
+        # Guard A: embeddings / output heads never drop below Q6_K (or Q8_0 if not 256-aligned)
+        if role_l in _HEAD_ROLES:
+            if b.max_bpw >= 8.5 and align_32:
+                return _make_quant("q8_0", CODEC_QUANT_Q8, "HEAD_ROLE_GUARD_Q8_0")
+            if align_256:
+                return _make_quant("q6_k", CODEC_QUANT_Q6_K, "HEAD_ROLE_GUARD_Q6_K")
+            if align_32:
+                return _make_quant("q8_0", CODEC_QUANT_Q8, "HEAD_ROLE_GUARD_Q8_0")
+            return _raw_fallback("HEAD_ROLE_UNALIGNED_BYPASS")
+
+        # Guard B: heavy-tailed / outlier tensors remain at Q8_0
+        max_sigma, excess_kurt = self._distribution_stats(f32)
         if max_sigma > self.outlier_sigma or excess_kurt > self.outlier_kurtosis:
-            cold = "nxar_rans" if (h_raw < self.h_high_bpb and thrash_action != "BYPASS_RAW") else "q8_0"
+            if align_32:
+                if h_raw < self.h_high_bpb and thrash_action != "BYPASS_RAW":
+                    cold = "nxar_v9" if self.use_nxar_v9 else "nxar_rans"
+                    eflags = _NXAR_ENC_V9_FLAGS if self.use_nxar_v9 else 0
+                else:
+                    cold = "q8_0"
+                    eflags = 0
+                return _make_quant(
+                    "q8_0",
+                    CODEC_QUANT_Q8,
+                    "HIGH_KURTOSIS_OR_OUTLIER_GUARD_Q8",
+                    cold_fmt=cold,
+                    enc_flags=eflags,
+                )
+            return _raw_fallback("OUTLIER_UNALIGNED_BYPASS")
+
+        def _q4_0_or_4x4(reason_4x4: str, reason_q4: str) -> CodecDecision:
+            if use_4x4 and rows >= 4 and align_32:
+                return _make_quant(
+                    "q4_0_4x4",
+                    CODEC_QUANT_Q4_0_4X4,
+                    reason_4x4,
+                    enc_flags=FLAG_ZERO_RAM_REPACK,
+                )
+            if align_32:
+                return _make_quant("q4_0", CODEC_QUANT_Q4_0, reason_q4)
+            return _raw_fallback("UNALIGNED_BYPASS")
+
+        # Full v42 quantization ladder
+        bpw_max = float(b.max_bpw)
+        if bpw_max >= 8.5:
+            if align_32:
+                return _make_quant("q8_0", CODEC_QUANT_Q8, "HIGH_FIDELITY_Q8_0")
+            return _raw_fallback("UNALIGNED_BYPASS")
+
+        if 6.5625 <= bpw_max < 8.5:
+            if align_256:
+                return _make_quant("q6_k", CODEC_QUANT_Q6_K, "SUPERBLOCK_ALIGNED_Q6_K")
+            if b.mode in ("high_fidelity", "near_lossless"):
+                if align_32:
+                    return _make_quant("q8_0", CODEC_QUANT_Q8, "HIGH_FIDELITY_GUARD_Q8_0")
+                return _raw_fallback("UNALIGNED_BYPASS")
+            return _q4_0_or_4x4("ZERO_RAM_REPACK_Q4_0_4X4", "DEFAULT_LOSSY_Q4_0")
+
+        if bpw_max <= 1.75:
+            if align_256:
+                return _make_quant("iq1_s", CODEC_QUANT_IQ1_S, "ULTRA_COMPACT_IQ1_S")
+            if align_64:
+                return _make_quant("tmac_q2", CODEC_QUANT_TMAC_Q2, "COMPACT_BUDGET_TMAC_Q2")
+            if align_32:
+                return _make_quant("q4_0", CODEC_QUANT_Q4_0, "FALLBACK_Q4_0")
+            return _raw_fallback("UNALIGNED_BYPASS")
+
+        if 1.75 < bpw_max <= 2.15:
+            if align_256:
+                return _make_quant("iq2_xxs", CODEC_QUANT_IQ2_XXS, "ULTRA_COMPACT_IQ2_XXS")
+            if align_64:
+                return _make_quant("tmac_q2", CODEC_QUANT_TMAC_Q2, "COMPACT_BUDGET_TMAC_Q2")
+            if align_32:
+                return _make_quant("q4_0", CODEC_QUANT_Q4_0, "FALLBACK_Q4_0")
+            return _raw_fallback("UNALIGNED_BYPASS")
+
+        if 2.15 < bpw_max <= 2.6:
+            if align_256 and bpw_max >= 2.3125:
+                return _make_quant("iq2_xs", CODEC_QUANT_IQ2_XS, "COMPACT_SUPERBLOCK_IQ2_XS")
+            if align_256:
+                return _make_quant("iq2_xxs", CODEC_QUANT_IQ2_XXS, "COMPACT_SUPERBLOCK_IQ2_XXS")
+            if align_64:
+                return _make_quant("tmac_q2", CODEC_QUANT_TMAC_Q2, "COMPACT_BUDGET_TMAC_Q2")
+            if align_32:
+                return _make_quant("q4_0", CODEC_QUANT_Q4_0, "FALLBACK_Q4_0")
+            return _raw_fallback("UNALIGNED_BYPASS")
+
+        if 2.6 < bpw_max <= 3.8:
+            if align_256 and bpw_max >= 3.4375:
+                return _make_quant("iq3_s", CODEC_QUANT_IQ3_S, "SUPERBLOCK_ALIGNED_IQ3_S")
+            if align_256:
+                return _make_quant("iq2_xs", CODEC_QUANT_IQ2_XS, "SUPERBLOCK_ALIGNED_IQ2_XS")
+            if align_64:
+                return _make_quant("tmac_q2", CODEC_QUANT_TMAC_Q2, "COMPACT_BUDGET_TMAC_Q2")
+            if align_32:
+                return _make_quant("q4_0", CODEC_QUANT_Q4_0, "FALLBACK_Q4_0")
+            return _raw_fallback("UNALIGNED_BYPASS")
+
+        if 3.8 < bpw_max <= 4.35:
+            if align_256 and bpw_max >= 4.25:
+                return _make_quant("iq4_xs", CODEC_QUANT_IQ4_XS, "SUPERBLOCK_ALIGNED_IQ4_XS")
+            if align_256:
+                return _make_quant("iq3_s", CODEC_QUANT_IQ3_S, "SUPERBLOCK_ALIGNED_IQ3_S")
+            return _q4_0_or_4x4("ZERO_RAM_REPACK_Q4_0_4X4", "DEFAULT_LOSSY_Q4_0")
+
+        # 4.35 < bpw_max < 6.5625
+        if use_4x4 and rows >= 4 and align_32:
+            return _make_quant(
+                "q4_0_4x4",
+                CODEC_QUANT_Q4_0_4X4,
+                "ZERO_RAM_REPACK_Q4_0_4X4",
+                enc_flags=FLAG_ZERO_RAM_REPACK,
+            )
+        if align_256:
+            return _make_quant("q4_k", CODEC_QUANT_Q4_K, "SUPERBLOCK_ALIGNED_Q4_K")
+        if align_32:
+            return _make_quant("q4_0", CODEC_QUANT_Q4_0, "DEFAULT_LOSSY_Q4_0")
+        return _raw_fallback("UNALIGNED_BYPASS")
+
+    def evaluate_kv_page(
+        self,
+        k_page: np.ndarray,
+        v_page: np.ndarray | None = None,
+        *,
+        budget: QualityBudget | None = None,
+        kv_mode: str = "bf16_exact",
+        thrash_check: bool = True,
+    ) -> CodecDecision:
+        """Route a KV-cache page using sign-magnitude monotonic temporal-delta entropy."""
+        del budget
+        k_htd = _normalize_kv_htd_u16(k_page)
+        if k_htd.size == 0:
             return CodecDecision(
-                hot_format="q8_0",
-                cold_format=cold,
-                h_raw_bpb=round(h_raw, 4),
-                h_exp_bpb=round(h_exp, 4),
-                h_delta_bpb=round(h_delta, 4),
-                est_cold_bpw=8.5,
-                reason="HIGH_KURTOSIS_OR_OUTLIER_GUARD_Q8",
-                best_stride=stride,
+                hot_format=str(kv_mode),
+                cold_format="raw_bypass",
+                h_raw_bpb=0.0,
+                h_exp_bpb=0.0,
+                h_delta_bpb=0.0,
+                est_cold_bpw=0.0,
+                reason="EMPTY_KV_PAGE",
+                best_stride=1,
                 thrash_state=self.thrash_guard.state,
+                codec_id=CODEC_RAW,
+                qtype=None,
+                enc_flags=0,
             )
 
-        if b.max_bpw <= 2.6:
+        if v_page is not None:
+            v_htd = _normalize_kv_htd_u16(v_page)
+        else:
+            v_htd = np.empty((0, 0, 0), dtype=np.uint16)
+
+        if v_htd.size > 0:
+            per_half = max(1, _KV_SAMPLE_ELEMS // 2)
+            k_raw_s, k_td_s = _bf16_temporal_delta_sample(k_htd, max_elems=per_half)
+            v_raw_s, v_td_s = _bf16_temporal_delta_sample(v_htd, max_elems=per_half)
+            raw_s = np.concatenate([k_raw_s, v_raw_s])
+            td_s = np.concatenate([k_td_s, v_td_s]) if (k_td_s.size or v_td_s.size) else np.empty(0, dtype=np.uint16)
+        else:
+            raw_s, td_s = _bf16_temporal_delta_sample(k_htd, max_elems=_KV_SAMPLE_ELEMS)
+
+        raw_bytes = raw_s.tobytes()
+        h_raw, _, stride = self.probe_bytes(raw_bytes)
+        h_exp = self.probe_bf16_exponent_entropy(raw_s)
+
+        if td_s.size == 0:
             return CodecDecision(
-                hot_format="tmac_q2",
-                cold_format="tmac_q2",
+                hot_format=str(kv_mode),
+                cold_format="raw_bypass",
                 h_raw_bpb=round(h_raw, 4),
                 h_exp_bpb=round(h_exp, 4),
-                h_delta_bpb=round(h_delta, 4),
-                est_cold_bpw=2.25,
-                reason="COMPACT_BUDGET_TMAC_Q2",
+                h_delta_bpb=round(h_raw, 4),
+                est_cold_bpw=16.0,
+                reason="KV_PAGE_SINGLE_STEP_BYPASS",
                 best_stride=stride,
                 thrash_state=self.thrash_guard.state,
+                codec_id=CODEC_RAW,
+                qtype=None,
+                enc_flags=0,
             )
 
-        if b.max_bpw <= 5.0 and cols % 256 == 0:
-            fmt = "iq4_xs" if b.max_bpw <= 4.35 else "q4_k"
-            est = 4.25 if fmt == "iq4_xs" else 4.5
+        td_bytes = td_s.tobytes()
+        h_tdelta_bpb = _shannon_entropy_u8(td_s.view(np.uint8))
+
+        thrash_action = "COMPRESS"
+        if thrash_check:
+            thrash_action, _ = self.thrash_guard.decide(td_bytes)
+
+        if thrash_action == "BYPASS_RAW":
             return CodecDecision(
-                hot_format=fmt,
-                cold_format=fmt,
+                hot_format=str(kv_mode),
+                cold_format="raw_bypass",
                 h_raw_bpb=round(h_raw, 4),
                 h_exp_bpb=round(h_exp, 4),
-                h_delta_bpb=round(h_delta, 4),
-                est_cold_bpw=est,
-                reason=f"SUPERBLOCK_ALIGNED_{fmt.upper()}",
+                h_delta_bpb=round(h_tdelta_bpb, 4),
+                est_cold_bpw=16.0,
+                reason="KV_THRASH_GUARD_BYPASS",
                 best_stride=stride,
                 thrash_state=self.thrash_guard.state,
+                codec_id=CODEC_RAW,
+                qtype=None,
+                enc_flags=0,
+            )
+
+        delta_win = (h_tdelta_bpb + self.kv_delta_gain_bpb < h_raw) or (h_tdelta_bpb < 0.5)
+        if delta_win and h_tdelta_bpb < self.h_high_bpb:
+            est_bpw = max(0.5, min(16.0, 2.0 * h_tdelta_bpb * 1.05))
+            return CodecDecision(
+                hot_format=str(kv_mode),
+                cold_format="delta_bp_p5",
+                h_raw_bpb=round(h_raw, 4),
+                h_exp_bpb=round(h_exp, 4),
+                h_delta_bpb=round(h_tdelta_bpb, 4),
+                est_cold_bpw=round(est_bpw, 3),
+                reason="KV_TEMPORAL_DELTA_P5_WIN",
+                best_stride=stride,
+                thrash_state=self.thrash_guard.state,
+                codec_id=CODEC_DELTA_BP_P5,
+                qtype=None,
+                enc_flags=_DB_PRED_MASK_P5,
             )
 
         return CodecDecision(
-            hot_format="q4_0",
-            cold_format="q4_0",
+            hot_format=str(kv_mode),
+            cold_format="raw_bypass",
             h_raw_bpb=round(h_raw, 4),
             h_exp_bpb=round(h_exp, 4),
-            h_delta_bpb=round(h_delta, 4),
-            est_cold_bpw=4.5,
-            reason="DEFAULT_LOSSY_Q4_0",
+            h_delta_bpb=round(h_tdelta_bpb, 4),
+            est_cold_bpw=16.0,
+            reason="KV_INCOMPRESSIBLE_BYPASS",
             best_stride=stride,
             thrash_state=self.thrash_guard.state,
+            codec_id=CODEC_RAW,
+            qtype=None,
+            enc_flags=0,
         )
 
 

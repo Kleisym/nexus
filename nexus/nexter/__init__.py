@@ -1,6 +1,17 @@
-"""NEXUS v28.0 OMNI-SINGULARITY — Nexter v5.0 Core Package."""
+"""NEXUS v28.0 OMNI-SINGULARITY — Nexter v6.0 OMEGA Core Package."""
 
 from __future__ import annotations
+
+from nexus.core.ngram_k4v import NgramMapK4VDrafter
+from nexus.core.spec_router import (
+    AdaptiveSpecRouter,
+    HwTier,
+    ModelArchClass,
+    RouterDecision,
+    SpecRouterConfig,
+    SpecStrategy,
+)
+from nexus.core.ssm_spec import SsmSpecConfig, SsmSpecStateManager
 
 from .algorithms import (
     BitmapRankSelect,
@@ -15,10 +26,12 @@ from .algorithms import (
     NTT_P1,
     NTT_P2,
     NTT_P3,
+    QuantFreivaldsResult,
     SparseCSRDispatcher,
     StructuredTelemetryCodec,
 )
 from .control_plane import (
+    ExpertTelemetry,
     LayerTelemetry,
     MigrationAction,
     NexterControlPlane,
@@ -40,18 +53,51 @@ from .runtime import Nexus, NexusRuntime
 from .security import (
     CapabilityToken,
     ClusterAuthError,
+    KNOWN_CAPABILITY_SCOPES,
     NodeIdentity,
     ReplayGuard,
+    SCOPE_ADMIN,
+    SCOPE_COMPUTE,
+    SCOPE_GPU_PLUGIN,
+    SCOPE_KV_STREAM,
+    SCOPE_MESH,
+    SCOPE_MOE_EXPERT,
+    SCOPE_PREFIX_SLOT,
+    SCOPE_READ,
+    SCOPE_WRITE,
     SessionKeyDeriver,
     SignedEnvelope,
+    V42_CAPABILITY_SCOPES,
     backend_name,
+    blake2b128_mac,
+    blake2b128_prefix_chain,
+    blake2b128_verify,
     generate_cluster_secret,
     hmac_sign,
     hmac_verify,
 )
 from .spec import (
     BLOCK_DESC_STRUCT,
+    CODEC_BLOCK_ALIGN,
+    CODEC_BPW,
+    CODEC_DELTA_BP_P5,
+    CODEC_NXAR_V9,
+    CODEC_NXPS4200,
+    CODEC_QUANT_IQ1_S,
+    CODEC_QUANT_IQ2_XS,
+    CODEC_QUANT_IQ2_XXS,
+    CODEC_QUANT_IQ3_S,
+    CODEC_QUANT_Q4_0_4X4,
+    CODEC_QUANT_Q6_K,
+    CODEC_ZEXP_COMPACT,
     E_LANDAUER_300K_J,
+    FLAG_DEDUP_SHARED,
+    FLAG_DELTA_BP_P5,
+    FLAG_NXAR_V9,
+    FLAG_PREFIX_DELTA,
+    FLAG_VERIFIED_CRC32,
+    FLAG_ZERO_RAM_REPACK,
+    GPU_CAP_NAMES,
     HBAR,
     K_B,
     ML_OPS_PER_J,
@@ -60,15 +106,41 @@ from .spec import (
     NexterVector,
     T_ROOM_K,
     TierPolicy,
+    codec_to_qtype,
     coupling_kappa,
+    decode_gpu_capabilities,
     detect_host_nexter_unit,
+    probe_gpu_plugin_backends,
     probe_os_memory,
+    qtype_to_codec,
 )
 
+__nexter_version__ = "6.0.0"
+
 __all__ = [
+    "__nexter_version__",
     # spec
     "BLOCK_DESC_STRUCT",
+    "CODEC_BLOCK_ALIGN",
+    "CODEC_BPW",
+    "CODEC_DELTA_BP_P5",
+    "CODEC_NXAR_V9",
+    "CODEC_NXPS4200",
+    "CODEC_QUANT_IQ1_S",
+    "CODEC_QUANT_IQ2_XS",
+    "CODEC_QUANT_IQ2_XXS",
+    "CODEC_QUANT_IQ3_S",
+    "CODEC_QUANT_Q4_0_4X4",
+    "CODEC_QUANT_Q6_K",
+    "CODEC_ZEXP_COMPACT",
     "E_LANDAUER_300K_J",
+    "FLAG_DEDUP_SHARED",
+    "FLAG_DELTA_BP_P5",
+    "FLAG_NXAR_V9",
+    "FLAG_PREFIX_DELTA",
+    "FLAG_VERIFIED_CRC32",
+    "FLAG_ZERO_RAM_REPACK",
+    "GPU_CAP_NAMES",
     "HBAR",
     "K_B",
     "ML_OPS_PER_J",
@@ -77,9 +149,13 @@ __all__ = [
     "NexterVector",
     "T_ROOM_K",
     "TierPolicy",
+    "codec_to_qtype",
     "coupling_kappa",
+    "decode_gpu_capabilities",
     "detect_host_nexter_unit",
+    "probe_gpu_plugin_backends",
     "probe_os_memory",
+    "qtype_to_codec",
     # entropy_gate
     "CodecDecision",
     "EntropyGate",
@@ -88,6 +164,7 @@ __all__ = [
     # nxar_vault
     "NxarVault",
     # control_plane
+    "ExpertTelemetry",
     "LayerTelemetry",
     "MigrationAction",
     "NexterControlPlane",
@@ -95,11 +172,25 @@ __all__ = [
     # security
     "CapabilityToken",
     "ClusterAuthError",
+    "KNOWN_CAPABILITY_SCOPES",
     "NodeIdentity",
     "ReplayGuard",
+    "SCOPE_ADMIN",
+    "SCOPE_COMPUTE",
+    "SCOPE_GPU_PLUGIN",
+    "SCOPE_KV_STREAM",
+    "SCOPE_MESH",
+    "SCOPE_MOE_EXPERT",
+    "SCOPE_PREFIX_SLOT",
+    "SCOPE_READ",
+    "SCOPE_WRITE",
     "SessionKeyDeriver",
     "SignedEnvelope",
+    "V42_CAPABILITY_SCOPES",
     "backend_name",
+    "blake2b128_mac",
+    "blake2b128_prefix_chain",
+    "blake2b128_verify",
     "generate_cluster_secret",
     "hmac_sign",
     "hmac_verify",
@@ -125,9 +216,40 @@ __all__ = [
     "NTT_P1",
     "NTT_P2",
     "NTT_P3",
+    "QuantFreivaldsResult",
     "SparseCSRDispatcher",
     "StructuredTelemetryCodec",
+    # integrated v42 primitives
+    "AdaptiveSpecRouter",
+    "HwTier",
+    "ModelArchClass",
+    "NgramMapK4VDrafter",
+    "RouterDecision",
+    "SpecRouterConfig",
+    "SpecStrategy",
+    "SsmSpecConfig",
+    "SsmSpecStateManager",
     # runtime
     "Nexus",
     "NexusRuntime",
 ]
+
+# Guarded optional NXPS4200 prefix-slot exports (zero circular imports)
+try:
+    from disk_context.prefix_slot import (
+        PrefixRestoreResult,
+        PrefixSlotCheckpoint,
+        PrefixSlotVault,
+    )
+except Exception:  # pragma: no cover
+    PrefixRestoreResult = None  # type: ignore[assignment,misc]
+    PrefixSlotCheckpoint = None  # type: ignore[assignment,misc]
+    PrefixSlotVault = None  # type: ignore[assignment,misc]
+else:
+    __all__.extend(
+        [
+            "PrefixRestoreResult",
+            "PrefixSlotCheckpoint",
+            "PrefixSlotVault",
+        ]
+    )

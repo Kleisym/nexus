@@ -528,6 +528,196 @@ struct WriteJob {
     BlobPtr  data;
 };
 
+inline uint32_t ggml_type_k_align(int32_t ggml_w_type) noexcept {
+    switch (ggml_w_type) {
+        case NEXUS_GGML_TYPE_F32:
+        case NEXUS_GGML_TYPE_BF16:
+            return 1u;
+        case NEXUS_GGML_TYPE_Q4_0:
+        case NEXUS_GGML_TYPE_Q4_0_4X4:
+        case NEXUS_GGML_TYPE_Q8_0:
+            return 32u;
+        case NEXUS_GGML_TYPE_Q4_K:
+        case NEXUS_GGML_TYPE_Q6_K:
+        case NEXUS_GGML_TYPE_IQ2_XXS:
+        case NEXUS_GGML_TYPE_IQ2_XS:
+        case NEXUS_GGML_TYPE_IQ1_S:
+        case NEXUS_GGML_TYPE_IQ3_S:
+        case NEXUS_GGML_TYPE_IQ4_XS:
+            return 256u;
+        default:
+            return 0u;
+    }
+}
+
+inline uint64_t ggml_mat_min_bytes(int32_t ggml_w_type, uint32_t rows, uint32_t cols) noexcept {
+    if (ggml_w_type == NEXUS_GGML_TYPE_F32) {
+        return static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) * 4ull;
+    }
+    if (ggml_w_type == NEXUS_GGML_TYPE_BF16) {
+        return static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) * 2ull;
+    }
+    return static_cast<uint64_t>(nexus_quant_mat_bytes(ggml_w_type, rows, cols));
+}
+
+inline void transpose_hq_nq_d_to_nq_hq_d(
+    const float* src,
+    uint32_t num_q_heads,
+    uint32_t num_q_tokens,
+    uint32_t dim,
+    float* dst
+) noexcept {
+    const size_t row_bytes = static_cast<size_t>(dim) * sizeof(float);
+    for (uint32_t qt = 0u; qt < num_q_tokens; ++qt) {
+        for (uint32_t h = 0u; h < num_q_heads; ++h) {
+            const float* s = src + (static_cast<size_t>(h) * num_q_tokens + qt) * dim;
+            float* d = dst + (static_cast<size_t>(qt) * num_q_heads + h) * dim;
+            std::memcpy(d, s, row_bytes);
+        }
+    }
+}
+
+int32_t moe_grouped_dense_f32_or_bf16(
+    int32_t ggml_w_type,
+    const void* w_gate_3d,
+    uint64_t gate_expert_stride_bytes,
+    const void* w_up_3d,
+    uint64_t up_expert_stride_bytes,
+    const void* w_down_3d,
+    uint64_t down_expert_stride_bytes,
+    uint32_t num_experts,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t flags,
+    float* out_y_f32,
+    NexusMoeGemmStats* out_stats_or_null
+) {
+    if (out_stats_or_null) {
+        std::memset(out_stats_or_null, 0, sizeof(*out_stats_or_null));
+    }
+    const uint64_t min_gu = ggml_mat_min_bytes(ggml_w_type, inter, hidden);
+    const uint64_t min_d = ggml_mat_min_bytes(ggml_w_type, hidden, inter);
+    if (gate_expert_stride_bytes < min_gu || up_expert_stride_bytes < min_gu || down_expert_stride_bytes < min_d) {
+        return -1;
+    }
+    const uint64_t total_slots64 = static_cast<uint64_t>(M) * static_cast<uint64_t>(top_k);
+    if (total_slots64 > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+        return -1;
+    }
+
+    thread_local std::vector<uint32_t> tl_counts, tl_offsets, tl_cursor, tl_slot_tok, tl_active;
+    thread_local std::vector<float> tl_slot_wt, tl_xb, tl_gb, tl_ub, tl_hb, tl_db;
+
+    if (tl_counts.size() < num_experts) tl_counts.resize(num_experts);
+    std::memset(tl_counts.data(), 0, static_cast<size_t>(num_experts) * sizeof(uint32_t));
+    uint32_t valid_slots = 0u;
+    for (uint32_t m = 0u; m < M; ++m) {
+        const size_t base = static_cast<size_t>(m) * top_k;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            const int32_t eid = expert_ids[base + k];
+            if (eid < 0 || static_cast<uint32_t>(eid) >= num_experts) continue;
+            ++tl_counts[static_cast<uint32_t>(eid)];
+            ++valid_slots;
+        }
+    }
+
+    const bool accumulate = (flags & NEXUS_MOE_FLAG_ACCUMULATE) != 0u;
+    if (!accumulate) {
+        std::memset(out_y_f32, 0, static_cast<size_t>(M) * hidden * sizeof(float));
+    }
+    if (valid_slots == 0u) {
+        return 1;
+    }
+
+    if (tl_offsets.size() < static_cast<size_t>(num_experts) + 1u) {
+        tl_offsets.resize(static_cast<size_t>(num_experts) + 1u);
+    }
+    if (tl_cursor.size() < num_experts) tl_cursor.resize(num_experts);
+    tl_active.clear();
+    tl_offsets[0] = 0u;
+    uint32_t max_toks = 0u;
+    for (uint32_t e = 0u; e < num_experts; ++e) {
+        const uint32_t c = tl_counts[e];
+        tl_cursor[e] = tl_offsets[e];
+        tl_offsets[e + 1u] = tl_offsets[e] + c;
+        if (c > 0u) {
+            tl_active.push_back(e);
+            if (c > max_toks) max_toks = c;
+        }
+    }
+    if (tl_slot_tok.size() < valid_slots) tl_slot_tok.resize(valid_slots);
+    if (tl_slot_wt.size() < valid_slots) tl_slot_wt.resize(valid_slots);
+    for (uint32_t m = 0u; m < M; ++m) {
+        const size_t base = static_cast<size_t>(m) * top_k;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            const int32_t eid = expert_ids[base + k];
+            if (eid < 0 || static_cast<uint32_t>(eid) >= num_experts) continue;
+            const uint32_t pos = tl_cursor[static_cast<uint32_t>(eid)]++;
+            tl_slot_tok[pos] = m;
+            tl_slot_wt[pos] = expert_weights[base + k];
+        }
+    }
+
+    const size_t need_xh = static_cast<size_t>(max_toks) * hidden;
+    const size_t need_i = static_cast<size_t>(max_toks) * inter;
+    if (tl_xb.size() < need_xh) tl_xb.resize(need_xh);
+    if (tl_gb.size() < need_i) tl_gb.resize(need_i);
+    if (tl_ub.size() < need_i) tl_ub.resize(need_i);
+    if (tl_hb.size() < need_i) tl_hb.resize(need_i);
+    if (tl_db.size() < need_xh) tl_db.resize(need_xh);
+
+    const auto* gb = static_cast<const uint8_t*>(w_gate_3d);
+    const auto* ub = static_cast<const uint8_t*>(w_up_3d);
+    const auto* db = static_cast<const uint8_t*>(w_down_3d);
+
+    for (uint32_t e : tl_active) {
+        const uint32_t beg = tl_offsets[e];
+        const uint32_t cnt = tl_offsets[e + 1u] - beg;
+        for (uint32_t j = 0u; j < cnt; ++j) {
+            std::memcpy(
+                tl_xb.data() + static_cast<size_t>(j) * hidden,
+                x_f32 + static_cast<size_t>(tl_slot_tok[beg + j]) * hidden,
+                static_cast<size_t>(hidden) * sizeof(float));
+        }
+        const void* wg = gb + static_cast<uint64_t>(e) * gate_expert_stride_bytes;
+        const void* wu = ub + static_cast<uint64_t>(e) * up_expert_stride_bytes;
+        const void* wd = db + static_cast<uint64_t>(e) * down_expert_stride_bytes;
+
+        int32_t rc = nexus_ggml_try_mul_mat_f32(ggml_w_type, wg, inter, hidden, tl_xb.data(), cnt, tl_gb.data());
+        if (rc <= 0) return rc;
+        rc = nexus_ggml_try_mul_mat_f32(ggml_w_type, wu, inter, hidden, tl_xb.data(), cnt, tl_ub.data());
+        if (rc <= 0) return rc;
+        rc = nexus_swiglu_act_f32(tl_gb.data(), tl_ub.data(), static_cast<size_t>(cnt) * inter, tl_hb.data());
+        if (rc < 0) return rc;
+        rc = nexus_ggml_try_mul_mat_f32(ggml_w_type, wd, hidden, inter, tl_hb.data(), cnt, tl_db.data());
+        if (rc <= 0) return rc;
+
+        for (uint32_t j = 0u; j < cnt; ++j) {
+            const float wt = tl_slot_wt[beg + j];
+            float* dst = out_y_f32 + static_cast<size_t>(tl_slot_tok[beg + j]) * hidden;
+            const float* src = tl_db.data() + static_cast<size_t>(j) * hidden;
+            for (uint32_t d = 0u; d < hidden; ++d) {
+                dst[d] += wt * src[d];
+            }
+        }
+    }
+
+    if (out_stats_or_null) {
+        out_stats_or_null->active_experts = static_cast<uint32_t>(tl_active.size());
+        out_stats_or_null->total_slots = valid_slots;
+        out_stats_or_null->max_tokens_expert = max_toks;
+        out_stats_or_null->outer_parallel = 0u;
+        out_stats_or_null->weight_bytes_read =
+            static_cast<uint64_t>(tl_active.size()) * (min_gu * 2ull + min_d);
+    }
+    return 1;
+}
+
 } // namespace
 
 struct NexusAsyncVaultHandle {
@@ -741,18 +931,7 @@ struct NexusAsyncVaultHandle {
 extern "C" {
 
 NEXUS_API int32_t nexus_ggml_supports_type(int32_t ggml_w_type) {
-    switch (ggml_w_type) {
-        case NEXUS_GGML_TYPE_F32:
-        case NEXUS_GGML_TYPE_Q4_0:
-        case NEXUS_GGML_TYPE_Q8_0:
-        case NEXUS_GGML_TYPE_Q4_K:
-        case NEXUS_GGML_TYPE_IQ4_XS:
-        case NEXUS_GGML_TYPE_BF16:
-        case NEXUS_GGML_TYPE_Q4_0_4X4:
-            return 1;
-        default:
-            return 0;
-    }
+    return (ggml_type_k_align(ggml_w_type) != 0u) ? 1 : 0;
 }
 
 NEXUS_API int32_t nexus_ggml_try_mul_mat_f32(
@@ -764,11 +943,15 @@ NEXUS_API int32_t nexus_ggml_try_mul_mat_f32(
     uint32_t M,
     float* y_f32
 ) {
-    if (!nexus_ggml_supports_type(ggml_w_type)) {
+    const uint32_t align_k = ggml_type_k_align(ggml_w_type);
+    if (align_k == 0u) {
         return 0;
     }
     if (!w_data || !x_f32 || !y_f32 || N == 0u || K == 0u || M == 0u) {
         return -1;
+    }
+    if ((K % align_k) != 0u) {
+        return 0;
     }
 
     int32_t rc = -1;
@@ -784,17 +967,13 @@ NEXUS_API int32_t nexus_ggml_try_mul_mat_f32(
         case NEXUS_GGML_TYPE_Q4_0:
         case NEXUS_GGML_TYPE_Q4_0_4X4:
         case NEXUS_GGML_TYPE_Q8_0:
-            if ((K % 32u) != 0u) {
-                return 0;
-            }
-            rc = nexus_quant_gemm_f32(
-                ggml_w_type, static_cast<const uint8_t*>(w_data), N, K, x_f32, y_f32, M);
-            break;
         case NEXUS_GGML_TYPE_Q4_K:
+        case NEXUS_GGML_TYPE_Q6_K:
+        case NEXUS_GGML_TYPE_IQ2_XXS:
+        case NEXUS_GGML_TYPE_IQ2_XS:
+        case NEXUS_GGML_TYPE_IQ1_S:
+        case NEXUS_GGML_TYPE_IQ3_S:
         case NEXUS_GGML_TYPE_IQ4_XS:
-            if ((K % 256u) != 0u) {
-                return 0;
-            }
             rc = nexus_quant_gemm_f32(
                 ggml_w_type, static_cast<const uint8_t*>(w_data), N, K, x_f32, y_f32, M);
             break;
@@ -1239,7 +1418,7 @@ NEXUS_API int32_t nexus_spec_recommend_draft_len(
     const float min_sp = (cfg->min_net_speedup > 0.5f) ? cfg->min_net_speedup : 1.04f;
     if (ema_m1_ms > 0.0f && ema_verify_ms > 0.0f && ema_emitted_tokens > 0.0f &&
         std::isfinite(ema_m1_ms) && std::isfinite(ema_verify_ms) && std::isfinite(ema_emitted_tokens)) {
-        if ((ema_verify_ms / ema_emitted_tokens) > (ema_m1_ms * min_sp)) {
+        if ((ema_verify_ms * min_sp) > (ema_m1_ms * ema_emitted_tokens)) {
             return 0;
         }
     }
@@ -1267,7 +1446,7 @@ NEXUS_API int32_t nexus_spec_recommend_regime_v2(
     const float min_sp = (cfg->min_net_speedup > 0.5f) ? cfg->min_net_speedup : 1.04f;
     if (ema_m1_ms > 0.0f && ema_verify_ms > 0.0f && ema_emitted_tokens > 0.0f &&
         std::isfinite(ema_m1_ms) && std::isfinite(ema_verify_ms) && std::isfinite(ema_emitted_tokens)) {
-        if ((ema_verify_ms / ema_emitted_tokens) > (ema_m1_ms * min_sp)) {
+        if ((ema_verify_ms * min_sp) > (ema_m1_ms * ema_emitted_tokens)) {
             return NEXUS_SPEC_REGIME_BYPASS;
         }
     }
@@ -1319,14 +1498,10 @@ NEXUS_API int32_t nexus_ggml_try_moe_grouped_f32(
     float* out_y_f32,
     NexusMoeGemmStats* out_stats_or_null
 ) {
-    if (ggml_w_type != NEXUS_GGML_TYPE_Q4_0 &&
-        ggml_w_type != NEXUS_GGML_TYPE_Q8_0 &&
-        ggml_w_type != NEXUS_GGML_TYPE_Q4_K &&
-        ggml_w_type != NEXUS_GGML_TYPE_IQ4_XS &&
-        ggml_w_type != NEXUS_GGML_TYPE_Q4_0_4X4) {
+    const uint32_t align_k = ggml_type_k_align(ggml_w_type);
+    if (align_k == 0u) {
         return 0;
     }
-    const uint32_t align_k = (ggml_w_type == NEXUS_GGML_TYPE_Q4_K || ggml_w_type == NEXUS_GGML_TYPE_IQ4_XS) ? 256u : 32u;
     if (hidden == 0u || inter == 0u || (hidden % align_k) != 0u || (inter % align_k) != 0u) {
         return 0;
     }
@@ -1335,7 +1510,28 @@ NEXUS_API int32_t nexus_ggml_try_moe_grouped_f32(
         gate_expert_stride_bytes == 0ull || up_expert_stride_bytes == 0ull || down_expert_stride_bytes == 0ull) {
         return -1;
     }
-    std::vector<const void*> g_ptrs(num_experts), u_ptrs(num_experts), d_ptrs(num_experts);
+    if (ggml_w_type == NEXUS_GGML_TYPE_F32 || ggml_w_type == NEXUS_GGML_TYPE_BF16) {
+        return moe_grouped_dense_f32_or_bf16(
+            ggml_w_type, w_gate_3d, gate_expert_stride_bytes,
+            w_up_3d, up_expert_stride_bytes, w_down_3d, down_expert_stride_bytes,
+            num_experts, inter, hidden, x_f32, expert_ids, expert_weights,
+            M, top_k, flags, out_y_f32, out_stats_or_null);
+    }
+    const void* stack_g[256];
+    const void* stack_u[256];
+    const void* stack_d[256];
+    thread_local std::vector<const void*> tl_g, tl_u, tl_d;
+    const void** g_ptrs = stack_g;
+    const void** u_ptrs = stack_u;
+    const void** d_ptrs = stack_d;
+    if (num_experts > 256u) {
+        if (tl_g.size() < num_experts) tl_g.resize(num_experts);
+        if (tl_u.size() < num_experts) tl_u.resize(num_experts);
+        if (tl_d.size() < num_experts) tl_d.resize(num_experts);
+        g_ptrs = tl_g.data();
+        u_ptrs = tl_u.data();
+        d_ptrs = tl_d.data();
+    }
     const auto* gb = static_cast<const uint8_t*>(w_gate_3d);
     const auto* ub = static_cast<const uint8_t*>(w_up_3d);
     const auto* db = static_cast<const uint8_t*>(w_down_3d);
@@ -1346,10 +1542,10 @@ NEXUS_API int32_t nexus_ggml_try_moe_grouped_f32(
     }
     const int32_t rc = (ggml_w_type == NEXUS_GGML_TYPE_Q4_0_4X4)
         ? nexus_moe_grouped_gemm_q4_0_4x4_f32(
-            g_ptrs.data(), u_ptrs.data(), d_ptrs.data(), num_experts, inter, hidden,
+            g_ptrs, u_ptrs, d_ptrs, num_experts, inter, hidden,
             x_f32, expert_ids, expert_weights, M, top_k, flags, out_y_f32, out_stats_or_null)
         : nexus_moe_grouped_gemm_quant_f32(
-            ggml_w_type, g_ptrs.data(), u_ptrs.data(), d_ptrs.data(), num_experts, inter, hidden,
+            ggml_w_type, g_ptrs, u_ptrs, d_ptrs, num_experts, inter, hidden,
             x_f32, expert_ids, expert_weights, M, top_k, flags, out_y_f32, out_stats_or_null);
     return (rc < 0) ? rc : 1;
 }
@@ -1390,6 +1586,337 @@ NEXUS_API int32_t nexus_ggml_try_mla_absorbed_attn_f32(
             num_heads, M, seq_len, d_c, d_rope, scale, mask_mode,
             q_positions_or_null, tree_prefix_len, tree_anc_masks_or_null, out_lat_f32);
     return (rc < 0) ? rc : 1;
+}
+
+/* ============================================================================
+ * NEXUS v42.0 OMEGA: Direct GGML MUL_MAT_ID & Paged/SSD Disk-KV/Disk-MLA FA
+ * ============================================================================ */
+
+NEXUS_API int32_t nexus_ggml_try_mul_mat_id_f32(
+    int32_t ggml_w_type,
+    const void* w_3d,
+    uint64_t expert_stride_bytes,
+    uint32_t num_experts,
+    uint32_t N,
+    uint32_t K,
+    const float* x_f32,
+    uint32_t x_n_expert,
+    uint32_t M,
+    const int32_t* ids,
+    uint32_t top_k,
+    uint32_t ids_row_stride_i32,
+    float* out_f32
+) {
+    const uint32_t align_k = ggml_type_k_align(ggml_w_type);
+    if (align_k == 0u) {
+        return 0;
+    }
+    if (!w_3d || !x_f32 || !ids || !out_f32 ||
+        num_experts == 0u || N == 0u || K == 0u || M == 0u || top_k == 0u ||
+        expert_stride_bytes == 0ull) {
+        return -1;
+    }
+    if ((K % align_k) != 0u) {
+        return 0;
+    }
+    if (x_n_expert != 1u && x_n_expert != top_k) {
+        return 0;
+    }
+    const uint32_t ids_stride = (ids_row_stride_i32 == 0u) ? top_k : ids_row_stride_i32;
+    if (ids_stride < top_k) {
+        return -1;
+    }
+    const uint64_t min_mat = ggml_mat_min_bytes(ggml_w_type, N, K);
+    if (expert_stride_bytes < min_mat) {
+        return -1;
+    }
+    const uint64_t total_slots64 = static_cast<uint64_t>(M) * static_cast<uint64_t>(top_k);
+    if (total_slots64 > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+        return -1;
+    }
+
+    thread_local std::vector<uint32_t> tl_counts, tl_offsets, tl_cursor, tl_slot_m, tl_slot_k, tl_active;
+    thread_local std::vector<float> tl_x_buf, tl_y_buf;
+
+    if (tl_counts.size() < num_experts) tl_counts.resize(num_experts);
+    std::memset(tl_counts.data(), 0, static_cast<size_t>(num_experts) * sizeof(uint32_t));
+    uint32_t valid_slots = 0u;
+    for (uint32_t m = 0u; m < M; ++m) {
+        const int32_t* id_row = ids + static_cast<size_t>(m) * ids_stride;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            const int32_t eid = id_row[k];
+            if (eid < 0 || static_cast<uint32_t>(eid) >= num_experts) {
+                std::memset(
+                    out_f32 + (static_cast<size_t>(m) * top_k + k) * N,
+                    0,
+                    static_cast<size_t>(N) * sizeof(float));
+                continue;
+            }
+            ++tl_counts[static_cast<uint32_t>(eid)];
+            ++valid_slots;
+        }
+    }
+    if (valid_slots == 0u) {
+        return 1;
+    }
+
+    if (tl_offsets.size() < static_cast<size_t>(num_experts) + 1u) {
+        tl_offsets.resize(static_cast<size_t>(num_experts) + 1u);
+    }
+    if (tl_cursor.size() < num_experts) tl_cursor.resize(num_experts);
+    tl_active.clear();
+    tl_offsets[0] = 0u;
+    uint32_t max_cnt = 0u;
+    for (uint32_t e = 0u; e < num_experts; ++e) {
+        const uint32_t c = tl_counts[e];
+        tl_cursor[e] = tl_offsets[e];
+        tl_offsets[e + 1u] = tl_offsets[e] + c;
+        if (c > 0u) {
+            tl_active.push_back(e);
+            if (c > max_cnt) max_cnt = c;
+        }
+    }
+    if (tl_slot_m.size() < valid_slots) tl_slot_m.resize(valid_slots);
+    if (tl_slot_k.size() < valid_slots) tl_slot_k.resize(valid_slots);
+    for (uint32_t m = 0u; m < M; ++m) {
+        const int32_t* id_row = ids + static_cast<size_t>(m) * ids_stride;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            const int32_t eid = id_row[k];
+            if (eid < 0 || static_cast<uint32_t>(eid) >= num_experts) continue;
+            const uint32_t pos = tl_cursor[static_cast<uint32_t>(eid)]++;
+            tl_slot_m[pos] = m;
+            tl_slot_k[pos] = k;
+        }
+    }
+
+    if (max_cnt > 1u) {
+        const size_t need_x = static_cast<size_t>(max_cnt) * K;
+        const size_t need_y = static_cast<size_t>(max_cnt) * N;
+        if (tl_x_buf.size() < need_x) tl_x_buf.resize(need_x);
+        if (tl_y_buf.size() < need_y) tl_y_buf.resize(need_y);
+    }
+
+    const auto* wb = static_cast<const uint8_t*>(w_3d);
+    const size_t k_bytes = static_cast<size_t>(K) * sizeof(float);
+    const size_t n_bytes = static_cast<size_t>(N) * sizeof(float);
+    const bool broadcast_x = (x_n_expert == 1u);
+
+    for (uint32_t e : tl_active) {
+        const uint32_t beg = tl_offsets[e];
+        const uint32_t cnt = tl_offsets[e + 1u] - beg;
+        const void* w_e = wb + static_cast<uint64_t>(e) * expert_stride_bytes;
+        if (cnt == 1u) {
+            const uint32_t m = tl_slot_m[beg];
+            const uint32_t k = tl_slot_k[beg];
+            const size_t x_row = broadcast_x ? static_cast<size_t>(m) : (static_cast<size_t>(m) * top_k + k);
+            const size_t y_row = static_cast<size_t>(m) * top_k + k;
+            const int32_t rc = nexus_ggml_try_mul_mat_f32(
+                ggml_w_type, w_e, N, K, x_f32 + x_row * K, 1u, out_f32 + y_row * N);
+            if (rc <= 0) {
+                return rc;
+            }
+            continue;
+        }
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            const uint32_t m = tl_slot_m[beg + i];
+            const uint32_t k = tl_slot_k[beg + i];
+            const size_t x_row = broadcast_x ? static_cast<size_t>(m) : (static_cast<size_t>(m) * top_k + k);
+            std::memcpy(tl_x_buf.data() + static_cast<size_t>(i) * K, x_f32 + x_row * K, k_bytes);
+        }
+        const int32_t rc = nexus_ggml_try_mul_mat_f32(
+            ggml_w_type, w_e, N, K, tl_x_buf.data(), cnt, tl_y_buf.data());
+        if (rc <= 0) {
+            return rc;
+        }
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            const uint32_t m = tl_slot_m[beg + i];
+            const uint32_t k = tl_slot_k[beg + i];
+            const size_t y_row = static_cast<size_t>(m) * top_k + k;
+            std::memcpy(out_f32 + y_row * N, tl_y_buf.data() + static_cast<size_t>(i) * N, n_bytes);
+        }
+    }
+    return 1;
+}
+
+NEXUS_API int32_t nexus_ggml_try_flash_attn_disk_kv_f32(
+    const NexusDiskSlabHandle* slab,
+    const NexusDiskPageDesc64* pages,
+    uint32_t num_pages,
+    const uint64_t* page_q_mask_or_null,
+    const float* q_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t head_dim,
+    float scale,
+    float max_bias,
+    float logit_softcap,
+    int32_t causal,
+    uint32_t out_layout,
+    float* out_f32,
+    uint64_t* out_bytes_read_or_null,
+    uint64_t* out_crc_checks_or_null,
+    uint64_t* out_crc_fail_page_or_null
+) {
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return 0;
+    }
+    if (out_layout != NEXUS_FA_OUT_LAYOUT_HQ_NQ_D && out_layout != NEXUS_FA_OUT_LAYOUT_NQ_HQ_D) {
+        return 0;
+    }
+    if (!slab || !q_f32 || !out_f32 ||
+        num_q_heads == 0u || num_kv_heads == 0u || num_q_tokens == 0u || head_dim == 0u) {
+        return -1;
+    }
+    const bool need_transpose =
+        (out_layout == NEXUS_FA_OUT_LAYOUT_NQ_HQ_D && num_q_tokens > 1u && num_q_heads > 1u);
+    float* dst = out_f32;
+    thread_local std::vector<float> tl_fa_tmp;
+    if (need_transpose) {
+        const size_t total = static_cast<size_t>(num_q_heads) * num_q_tokens * head_dim;
+        if (tl_fa_tmp.size() < total) tl_fa_tmp.resize(total);
+        dst = tl_fa_tmp.data();
+    }
+    const int32_t rc = nexus_disk_kv_attend64_masked_f32(
+        slab, pages, num_pages, page_q_mask_or_null, q_f32, q_positions_or_null,
+        num_q_heads, num_kv_heads, num_q_tokens, head_dim, scale, causal, dst,
+        out_bytes_read_or_null, out_crc_checks_or_null, out_crc_fail_page_or_null);
+    if (rc == 0) {
+        if (need_transpose) {
+            transpose_hq_nq_d_to_nq_hq_d(dst, num_q_heads, num_q_tokens, head_dim, out_f32);
+        }
+        return 1;
+    }
+    if (rc == -4) {
+        return 0;
+    }
+    return rc;
+}
+
+NEXUS_API int32_t nexus_ggml_try_flash_attn_disk_mla_f32(
+    const NexusDiskSlabHandle* slab,
+    const NexusDiskPageDesc64* pages,
+    uint32_t num_pages,
+    const uint64_t* page_q_mask_or_null,
+    const float* q_abs_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_q_tokens,
+    uint32_t d_c,
+    uint32_t d_rope,
+    float scale,
+    float max_bias,
+    float logit_softcap,
+    int32_t causal,
+    uint32_t out_layout,
+    float* out_lat_f32,
+    uint64_t* out_bytes_read_or_null,
+    uint64_t* out_crc_checks_or_null,
+    uint64_t* out_crc_fail_page_or_null
+) {
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return 0;
+    }
+    if (out_layout != NEXUS_FA_OUT_LAYOUT_HQ_NQ_D && out_layout != NEXUS_FA_OUT_LAYOUT_NQ_HQ_D) {
+        return 0;
+    }
+    if (!slab || !q_abs_f32 || !out_lat_f32 ||
+        num_q_heads == 0u || num_q_tokens == 0u || d_c == 0u) {
+        return -1;
+    }
+    const bool need_transpose =
+        (out_layout == NEXUS_FA_OUT_LAYOUT_NQ_HQ_D && num_q_tokens > 1u && num_q_heads > 1u);
+    float* dst = out_lat_f32;
+    thread_local std::vector<float> tl_fa_tmp;
+    if (need_transpose) {
+        const size_t total = static_cast<size_t>(num_q_heads) * num_q_tokens * d_c;
+        if (tl_fa_tmp.size() < total) tl_fa_tmp.resize(total);
+        dst = tl_fa_tmp.data();
+    }
+    const int32_t rc = nexus_disk_mla_attend64_masked_f32(
+        slab, pages, num_pages, page_q_mask_or_null, q_abs_f32, q_positions_or_null,
+        num_q_heads, num_q_tokens, d_c, d_rope, scale, causal, dst,
+        out_bytes_read_or_null, out_crc_checks_or_null, out_crc_fail_page_or_null);
+    if (rc == 0) {
+        if (need_transpose) {
+            transpose_hq_nq_d_to_nq_hq_d(dst, num_q_heads, num_q_tokens, d_c, out_lat_f32);
+        }
+        return 1;
+    }
+    if (rc == -4) {
+        return 0;
+    }
+    return rc;
+}
+
+NEXUS_API int32_t nexus_ggml_try_flash_attn_paged_f32(
+    const float* q_f32,
+    const void* k_pool,
+    const uint16_t* k_scales_f16_or_null,
+    const void* v_pool,
+    const uint16_t* v_scales_f16_or_null,
+    int32_t kv_dtype,
+    int32_t is_fwht,
+    const uint32_t* page_table_or_null,
+    const float* k_means_or_null,
+    const float* r_pages_or_null,
+    const float* k_mins_or_null,
+    const float* k_maxs_or_null,
+    const uint32_t* page_lens_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t num_pages,
+    uint32_t num_phys_pages,
+    uint32_t page_size,
+    uint32_t head_dim,
+    float scale,
+    float max_bias,
+    float logit_softcap,
+    float eps_mass,
+    const int64_t* q_positions_or_null,
+    int32_t causal,
+    uint32_t out_layout,
+    float* out_f32,
+    uint64_t* out_total_kept_pages_or_null
+) {
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return 0;
+    }
+    if (out_layout != NEXUS_FA_OUT_LAYOUT_HQ_NQ_D && out_layout != NEXUS_FA_OUT_LAYOUT_NQ_HQ_D) {
+        return 0;
+    }
+    if (!q_f32 || !k_pool || !v_pool || !out_f32 ||
+        num_q_heads == 0u || num_kv_heads == 0u || num_q_tokens == 0u ||
+        num_pages == 0u || num_phys_pages == 0u || page_size == 0u || head_dim == 0u) {
+        return -1;
+    }
+    const bool need_transpose =
+        (out_layout == NEXUS_FA_OUT_LAYOUT_NQ_HQ_D && num_q_tokens > 1u && num_q_heads > 1u);
+    float* dst = out_f32;
+    thread_local std::vector<float> tl_fa_tmp;
+    if (need_transpose) {
+        const size_t total = static_cast<size_t>(num_q_heads) * num_q_tokens * head_dim;
+        if (tl_fa_tmp.size() < total) tl_fa_tmp.resize(total);
+        dst = tl_fa_tmp.data();
+    }
+    const int32_t rc = nexus_kv_paged_attn_multihead_ex_f32(
+        q_f32, k_pool, k_scales_f16_or_null, v_pool, v_scales_f16_or_null,
+        kv_dtype, is_fwht, page_table_or_null,
+        k_means_or_null, r_pages_or_null, k_mins_or_null, k_maxs_or_null, page_lens_or_null,
+        num_q_heads, num_kv_heads, num_q_tokens, num_pages, num_phys_pages, page_size, head_dim,
+        scale, eps_mass, q_positions_or_null, causal, dst, out_total_kept_pages_or_null);
+    if (rc == 0) {
+        if (need_transpose) {
+            transpose_hq_nq_d_to_nq_hq_d(dst, num_q_heads, num_q_tokens, head_dim, out_f32);
+        }
+        return 1;
+    }
+    if (rc == -4) {
+        return 0;
+    }
+    return rc;
 }
 
 } // extern "C"

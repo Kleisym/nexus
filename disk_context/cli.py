@@ -1,11 +1,12 @@
-"""Command-line interface for standalone ``disk_context`` (NEXUS v36.0 HYPERION).
+"""Command-line interface for standalone ``disk_context`` (NEXUS v42.0 OMEGA).
 
 Subcommands:
   - ``info``          : Show capabilities, codecs, presets, and optional packages.
   - ``bench``         : Measure real zero-RAM streaming latency & SSD bypass % (JSON).
   - ``verify``        : Run exhaustive round-trip, ZEXP-COMPACT, DELTA_BP, dedup,
-                        compaction, crash recovery, CRC32 tamper, WAL, radix, and
-                        zero-RAM accuracy tests (24 checks).
+                        compaction, crash recovery, CRC32 tamper, WAL, radix,
+                        PrefixSlotVault, hierarchical 1M pruning, and zero-RAM
+                        accuracy tests (27 checks).
   - ``compact <dir>`` : Atomically compact physical slab frames & reclaim dead bytes.
   - ``inspect <dir>`` : Inspect an existing vault directory read-only.
   - ``demo-zero-ram`` : Measure real process RSS while scaling 2K -> 32K tokens
@@ -72,7 +73,7 @@ from .lba_vault import (
 )
 from .radix_tree import RADIX_FILENAME, DiskPrefixRadixTree
 
-PACKAGE_VERSION = "36.0.0"
+PACKAGE_VERSION = "42.0.0"
 
 
 # ---------------------------------------------------------------------------
@@ -859,6 +860,101 @@ def cmd_verify(_args: argparse.Namespace) -> int:
         skel_ok = pm_sk.matched_tokens == 8 and (0 not in pm_sk.layer_pages)
         _record("v36_multimodel_gbm_radix_skel_zeroalloc_l1", ns_ok and skel_ok, {"ns_a": str(sa.vault_dir.name), "ns_b": str(sb.vault_dir.name), "skel_matched": pm_sk.matched_tokens})
 
+        # 26. v42.0 PrefixSlotVault delta stacking, lazy restore & CRC32 tamper check
+        from .prefix_slot import PrefixSlotVault
+
+        ps_dir = root_tmp / "prefix_slots_v42"
+        toks_sys = list(range(1001, 1001 + 64))
+        toks_tls = toks_sys + list(range(2001, 2001 + 64))
+        toks_rep = toks_tls + list(range(3001, 3001 + 32))
+        cfg_ps = DiskContextConfig.zero_ram_exact(vault_dir=ps_dir / "kv", page_size=32, ram_pages=0)
+        with PrefixSlotVault(ps_dir / "slots", page_size=32) as psv:
+            ssm_blob = (np.sin(np.arange(1024, dtype=np.float32) * 0.05)).tobytes()
+            with MultiLayerDiskContext(num_layers=2, num_kv_heads=1, head_dim=16, config=cfg_ps) as m_ps:
+                for li in range(2):
+                    m_ps.append(li, f32_to_bf16_u16(rng.standard_normal((1, len(toks_rep), 16)).astype(np.float32)),
+                                f32_to_bf16_u16(rng.standard_normal((1, len(toks_rep), 16)).astype(np.float32)),
+                                token_ids=toks_rep)
+                m_ps.flush_to_disk()
+                c_sys = psv.save_from_session("sys", m_ps, toks_sys, ssm_state=ssm_blob)
+                c_tls = psv.save_from_session("tools", m_ps, toks_tls, ssm_state=ssm_blob, parent_slot_id="sys")
+                c_rep = psv.save_from_session("repo", m_ps, toks_rep, ssm_state=ssm_blob, parent_slot_id="tools")
+            with MultiLayerDiskContext(num_layers=2, num_kv_heads=1, head_dim=16, config=cfg_ps) as m_ps2:
+                hit = psv.match_prefix(toks_rep)
+                rest = psv.attach_to_session(hit.slot_id, m_ps2, lazy_stats=True) if hit is not None else None
+            tamper_caught = False
+            manifest_path = Path(c_rep.manifest_path)
+            if manifest_path.is_file():
+                raw_m = bytearray(manifest_path.read_bytes())
+                raw_m[-1] ^= 0x01
+                manifest_path.write_bytes(bytes(raw_m))
+                try:
+                    psv.restore_prefix_slot(c_rep.slot_id)
+                except KVCacheCorruptionError:
+                    tamper_caught = True
+            matched = int(rest.checkpoint.prefix_tokens) if rest is not None else 0
+            ps_ok = (
+                c_sys.prefix_tokens == 64
+                and c_tls.parent_tokens == 64
+                and c_rep.parent_tokens == 128
+                and matched == len(toks_rep)
+                and tamper_caught
+            )
+            _record("v42_prefix_slot_vault", ps_ok, {"matched": matched, "tamper_caught": tamper_caught})
+
+        # 27. v42.0 Hierarchical 1M-class SSD KV certified pruning
+        from .codecs import cert_prune_hierarchical
+
+        cfg_1m = DiskContextConfig.zero_ram_1m(vault_dir=root_tmp / "kv_1m", page_size=64)
+        n_hp, hd_hp, ps_hp = 1024, 32, 64
+        num_sb_hp = (n_hp + 63) // 64
+        qh = rng.standard_normal((hd_hp,), dtype=np.float32)
+        qh /= np.linalg.norm(qh)
+        qh *= float(np.sqrt(hd_hp))
+        pkm = rng.standard_normal((n_hp, hd_hp)).astype(np.float32) * 0.05
+        pkm[7] = qh * 3.5
+        pre = np.full((n_hp,), 0.05, dtype=np.float32)
+        pmin = pkm - 0.05
+        pmax = pkm + 0.05
+        plens = np.full((n_hp,), ps_hp, dtype=np.uint32)
+        sb_km = np.empty((num_sb_hp, hd_hp), dtype=np.float32)
+        sb_re = np.empty((num_sb_hp,), dtype=np.float32)
+        sb_mn = np.empty((num_sb_hp, hd_hp), dtype=np.float32)
+        sb_mx = np.empty((num_sb_hp, hd_hp), dtype=np.float32)
+        sb_rk = np.empty((num_sb_hp, hd_hp), dtype=np.float32)
+        sb_tk = np.empty((num_sb_hp,), dtype=np.uint32)
+        sb_rl = np.empty((num_sb_hp,), dtype=np.uint32)
+        for sbi in range(num_sb_hp):
+            lo, hi = sbi * 64, min(n_hp, (sbi + 1) * 64)
+            sb_km[sbi] = np.mean(pkm[lo:hi], axis=0)
+            sb_mn[sbi] = np.min(pmin[lo:hi], axis=0)
+            sb_mx[sbi] = np.max(pmax[lo:hi], axis=0)
+            dists = np.linalg.norm(pkm[lo:hi] - sb_km[sbi], axis=1) + pre[lo:hi]
+            sb_re[sbi] = float(np.max(dists))
+            sb_rk[sbi] = pkm[lo]
+            sb_tk[sbi] = int(np.sum(plens[lo:hi]))
+            sb_rl[sbi] = int(plens[lo])
+        keep_hp, sb_kept_hp = cert_prune_hierarchical(
+            qh, sb_km, sb_re, sb_mn, sb_mx, sb_tk,
+            pkm, pre, pmin, pmax, plens,
+            sb_rep_k=sb_rk, sb_rep_lens=sb_rl,
+            page_size=ps_hp, inv_sqrt_d=1.0 / math.sqrt(hd_hp), eps_mass=1e-3, sb_size=64,
+        )
+        # Verify pruned attention stays accurate against full page-center softmax
+        sc_all = (pkm @ qh) / math.sqrt(hd_hp)
+        sc_all -= np.max(sc_all)
+        w_all = np.exp(sc_all)
+        w_all /= np.sum(w_all)
+        kept_idx = np.asarray(keep_hp, dtype=np.int64)
+        sc_kp = (pkm[kept_idx] @ qh) / math.sqrt(hd_hp)
+        sc_kp -= np.max(sc_kp)
+        w_kp = np.exp(sc_kp)
+        w_kp /= np.sum(w_kp)
+        v_mock = rng.standard_normal((n_hp, hd_hp)).astype(np.float32) * 0.25
+        err_hp = float(np.max(np.abs(w_kp @ v_mock[kept_idx] - w_all @ v_mock)))
+        hp_ok = cfg_1m.ram_pages == 0 and int(sb_kept_hp) < num_sb_hp and int(kept_idx.size) < n_hp and err_hp < 1e-2
+        _record("v42_hierarchical_1m_pruning", hp_ok, {"kept": int(kept_idx.size), "total": n_hp, "sb_kept": int(sb_kept_hp), "err_inf": round(err_hp, 7)})
+
         print(json.dumps({"ok": True, "passed": len(checks), "checks": checks}, indent=2))
         return 0
     except Exception as exc:
@@ -966,7 +1062,7 @@ def cmd_demo_zero_ram(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="disk_context",
-        description="Standalone Zero-RAM Disk Context Offloader (NEXUS v36.0 HYPERION)",
+        description="Standalone Zero-RAM Disk Context Offloader (NEXUS v42.0 OMEGA)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

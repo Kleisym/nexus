@@ -1,8 +1,10 @@
-// NEXUS v39.0 ECLIPSE Mock GPU Backend Plugin (ABI v2.1 test harness, default OFF).
+// NEXUS v42.0 OMEGA Mock GPU Backend Plugin (ABI v3 + v2 test harness, default OFF).
 // Zero external SDK deps. Provides real host-RAM reference compute for BF16, Q4_0, Q8_0,
-// BF16-IO, async split, device buffers, and peer-to-peer copy across 2 virtual devices.
+// IQ2_XXS, IQ3_S, U32 bufs, BF16-IO, async split, device primitives, batched decode + tree mask,
+// absorbed MLA, grouped MoE, ffn_block_*, ffn_chain_quant_f32, and P2P copy across 2 virtual devices.
 
 #include "cloud/nexus_gpu_plugin_abi.h"
+#include "kernels/nexus_iq_tables.hpp"
 #include "klt3/nexus_bf16_x12.hpp"
 
 #include <algorithm>
@@ -92,6 +94,7 @@ struct MockCtx {
     std::unordered_map<uint64_t, MockQuantTensor> quant_tensors;
     std::unordered_map<uint64_t, std::vector<float>> f32_bufs;
     std::unordered_map<uint64_t, std::vector<uint16_t>> bf16_bufs;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> u32_bufs;
     std::vector<float> pending_y;
     uint32_t pending_M = 0u;
     uint32_t pending_N = 0u;
@@ -110,6 +113,7 @@ static int32_t mk_init(void* raw, uint32_t device_index, uint64_t vram_budget_by
     c->quant_tensors.clear();
     c->f32_bufs.clear();
     c->bf16_bufs.clear();
+    c->u32_bufs.clear();
     c->pending_y.clear();
     c->has_pending = false;
     c->device_index = device_index;
@@ -128,6 +132,7 @@ static void mk_shutdown(void* raw) {
     c->quant_tensors.clear();
     c->f32_bufs.clear();
     c->bf16_bufs.clear();
+    c->u32_bufs.clear();
     c->pending_y.clear();
     c->has_pending = false;
     c->vram_used = 0ull;
@@ -157,13 +162,19 @@ static int32_t mk_summary(void* raw, NexusGpuDeviceSummaryC* out) {
     out->vram_used_bytes = c->vram_used;
     out->gemm_calls = c->gemm_calls;
     out->capabilities = NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_BF16_IO | NEXUS_GPU_CAP_FUSED_FFN |
-                        NEXUS_GPU_CAP_FFN_CHAIN | NEXUS_GPU_CAP_ASYNC_SPLIT | NEXUS_GPU_CAP_P2P_DIRECT;
+                        NEXUS_GPU_CAP_FFN_CHAIN | NEXUS_GPU_CAP_ASYNC_SPLIT | NEXUS_GPU_CAP_P2P_DIRECT |
+                        NEXUS_GPU_CAP_U32_BUF | NEXUS_GPU_CAP_BATCH_DECODE | NEXUS_GPU_CAP_TREE_MASK |
+                        NEXUS_GPU_CAP_MLA | NEXUS_GPU_CAP_GROUPED_MOE |
+                        NEXUS_GPU_CAP_IQ2_XXS | NEXUS_GPU_CAP_IQ3_S;
     return 1;
 }
 
 static uint64_t mk_capabilities(void*) {
     return NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_BF16_IO | NEXUS_GPU_CAP_FUSED_FFN |
-           NEXUS_GPU_CAP_FFN_CHAIN | NEXUS_GPU_CAP_ASYNC_SPLIT | NEXUS_GPU_CAP_P2P_DIRECT;
+           NEXUS_GPU_CAP_FFN_CHAIN | NEXUS_GPU_CAP_ASYNC_SPLIT | NEXUS_GPU_CAP_P2P_DIRECT |
+           NEXUS_GPU_CAP_U32_BUF | NEXUS_GPU_CAP_BATCH_DECODE | NEXUS_GPU_CAP_TREE_MASK |
+           NEXUS_GPU_CAP_MLA | NEXUS_GPU_CAP_GROUPED_MOE |
+           NEXUS_GPU_CAP_IQ2_XXS | NEXUS_GPU_CAP_IQ3_S;
 }
 static void mk_flush(void*) {}
 static void mk_finish(void*) {}
@@ -466,35 +477,117 @@ static void mk_destroy_bf16(void* raw, uint64_t id) {
     c->bf16_bufs.erase(it);
 }
 
+static inline uint64_t mk_quant_row_bytes(int32_t qtype, uint32_t cols) noexcept {
+    if (qtype == 2) return static_cast<uint64_t>(cols / 32u) * 18ull;
+    if (qtype == 8) return static_cast<uint64_t>(cols / 32u) * 34ull;
+    if (qtype == 16) return static_cast<uint64_t>(cols / 256u) * 66ull;
+    if (qtype == 21) return static_cast<uint64_t>(cols / 256u) * 110ull;
+    return 0ull;
+}
+
+static inline bool mk_quant_valid(int32_t qtype, uint32_t cols) noexcept {
+    if (cols == 0u) return false;
+    if (qtype == 2 || qtype == 8) return (cols % 32u) == 0u;
+    if (qtype == 16 || qtype == 21) return (cols % 256u) == 0u;
+    return false;
+}
+
+static double mk_dot_quant_row(int32_t qtype, const uint8_t* rp, const float* xr, uint32_t K) noexcept {
+    double acc = 0.0;
+    if (qtype == 2) {
+        const uint32_t nb = K / 32u;
+        for (uint32_t b = 0u; b < nb; ++b) {
+            const uint8_t* bp = rp + static_cast<size_t>(b) * 18u;
+            const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
+            const float d = f16_to_f32(dh);
+            const uint32_t col0 = b * 32u;
+            double blk = 0.0;
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                const uint8_t q = bp[2u + j];
+                blk += static_cast<double>(static_cast<int>(q & 0x0Fu) - 8) * xr[col0 + j];
+                blk += static_cast<double>(static_cast<int>(q >> 4u) - 8) * xr[col0 + j + 16u];
+            }
+            acc += static_cast<double>(d) * blk;
+        }
+    } else if (qtype == 8) {
+        const uint32_t nb = K / 32u;
+        for (uint32_t b = 0u; b < nb; ++b) {
+            const uint8_t* bp = rp + static_cast<size_t>(b) * 34u;
+            const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
+            const float d = f16_to_f32(dh);
+            const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2u);
+            const uint32_t col0 = b * 32u;
+            double blk = 0.0;
+            for (uint32_t j = 0u; j < 32u; ++j) blk += static_cast<double>(qs[j]) * xr[col0 + j];
+            acc += static_cast<double>(d) * blk;
+        }
+    } else if (qtype == 16) {
+        const uint32_t nsb = K / 256u;
+        for (uint32_t sb = 0u; sb < nsb; ++sb) {
+            const uint8_t* bp = rp + static_cast<size_t>(sb) * 66u;
+            const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
+            const float d = f16_to_f32(dh);
+            for (uint32_t ib = 0u; ib < 8u; ++ib) {
+                uint32_t aux[2]{};
+                std::memcpy(aux, bp + 2u + ib * 8u, 8u);
+                const float db = d * (0.5f + static_cast<float>(aux[1] >> 28u)) * 0.25f;
+                const uint32_t col0 = sb * 256u + ib * 32u;
+                double blk = 0.0;
+                for (uint32_t l = 0u; l < 4u; ++l) {
+                    const uint64_t g64 = nexus::iq::kIq2XxsGrid[(aux[0] >> (l * 8u)) & 0xFFu];
+                    const uint8_t sgn = nexus::iq::kSignsIq2Xs[(aux[1] >> (l * 7u)) & 127u];
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        const double w = static_cast<double>((g64 >> (j * 8u)) & 0xFFu) *
+                                         ((sgn & nexus::iq::kMaskIq2Xs[j]) ? -1.0 : 1.0);
+                        blk += w * xr[col0 + l * 8u + j];
+                    }
+                }
+                acc += static_cast<double>(db) * blk;
+            }
+        }
+    } else if (qtype == 21) {
+        const uint32_t nsb = K / 256u;
+        for (uint32_t sb = 0u; sb < nsb; ++sb) {
+            const uint8_t* bp = rp + static_cast<size_t>(sb) * 110u;
+            const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
+            const float d = f16_to_f32(dh);
+            const uint8_t* qs = bp + 2u;
+            const uint8_t* qh = bp + 66u;
+            const uint8_t* sg = bp + 74u;
+            const uint8_t* sc = bp + 106u;
+            for (uint32_t ib = 0u; ib < 8u; ++ib) {
+                const uint32_t sc4 = (ib & 1u) ? (sc[ib >> 1u] >> 4u) : (sc[ib >> 1u] & 0x0Fu);
+                const float db = d * static_cast<float>(1u + 2u * sc4);
+                const uint32_t col0 = sb * 256u + ib * 32u;
+                double blk = 0.0;
+                for (uint32_t l = 0u; l < 4u; ++l) {
+                    const uint32_t idx1 = static_cast<uint32_t>(qs[ib * 8u + 2u * l + 0u]) | ((static_cast<uint32_t>(qh[ib]) << (8u - 2u * l)) & 256u);
+                    const uint32_t idx2 = static_cast<uint32_t>(qs[ib * 8u + 2u * l + 1u]) | ((static_cast<uint32_t>(qh[ib]) << (7u - 2u * l)) & 256u);
+                    const uint32_t g1 = nexus::iq::kIq3SGrid[idx1];
+                    const uint32_t g2 = nexus::iq::kIq3SGrid[idx2];
+                    const uint8_t sgn = sg[ib * 4u + l];
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        const double w1 = static_cast<double>((g1 >> (j * 8u)) & 0xFFu) * ((sgn & nexus::iq::kMaskIq2Xs[j]) ? -1.0 : 1.0);
+                        const double w2 = static_cast<double>((g2 >> (j * 8u)) & 0xFFu) * ((sgn & nexus::iq::kMaskIq2Xs[j + 4u]) ? -1.0 : 1.0);
+                        blk += w1 * xr[col0 + l * 8u + j] + w2 * xr[col0 + l * 8u + j + 4u];
+                    }
+                }
+                acc += static_cast<double>(db) * blk;
+            }
+        }
+    }
+    return acc;
+}
+
 static void run_quant_f32(const MockQuantTensor& t, const float* x, float* y,
                           uint32_t M, uint32_t N, uint32_t K, const float* bias, bool add_to_y) noexcept {
-    const uint32_t nb = K / 32u;
-    const size_t blk_b = (t.qtype == 2) ? 18u : 34u;
-    const size_t row_b = static_cast<size_t>(nb) * blk_b;
+    const size_t row_b = static_cast<size_t>(mk_quant_row_bytes(t.qtype, K));
     for (uint32_t m = 0u; m < M; ++m) {
         const float* xr = x + static_cast<size_t>(m) * K;
         float* yr = y + static_cast<size_t>(m) * N;
         for (uint32_t r = 0u; r < N; ++r) {
             const uint8_t* rp = t.raw.data() + static_cast<size_t>(r) * row_b;
-            double acc = bias ? static_cast<double>(bias[r]) : 0.0;
-            for (uint32_t b = 0u; b < nb; ++b) {
-                const uint8_t* bp = rp + static_cast<size_t>(b) * blk_b;
-                const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
-                const float d = f16_to_f32(dh);
-                const uint32_t col0 = b * 32u;
-                double blk = 0.0;
-                if (t.qtype == 2) {
-                    for (uint32_t j = 0u; j < 16u; ++j) {
-                        const uint8_t q = bp[2u + j];
-                        blk += static_cast<double>(static_cast<int>(q & 0x0Fu) - 8) * xr[col0 + j];
-                        blk += static_cast<double>(static_cast<int>(q >> 4u) - 8) * xr[col0 + j + 16u];
-                    }
-                } else {
-                    const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2u);
-                    for (uint32_t j = 0u; j < 32u; ++j) blk += static_cast<double>(qs[j]) * xr[col0 + j];
-                }
-                acc += static_cast<double>(d) * blk;
-            }
+            const double acc = (bias ? static_cast<double>(bias[r]) : 0.0) + mk_dot_quant_row(t.qtype, rp, xr, K);
             yr[r] = add_to_y ? (yr[r] + static_cast<float>(acc)) : static_cast<float>(acc);
         }
     }
@@ -503,11 +596,11 @@ static void run_quant_f32(const MockQuantTensor& t, const float* x, float* y,
 static int32_t mk_put_quant(void* raw, uint64_t tid, int32_t qtype, const uint8_t* data, uint64_t bytes,
                             uint32_t rows, uint32_t cols, char* err_buf, uint32_t err_cap) {
     auto* c = static_cast<MockCtx*>(raw);
-    if (!c || !data || rows == 0u || cols == 0u || (cols % 32u) != 0u || (qtype != 2 && qtype != 8)) {
+    if (!c || !data || rows == 0u || !mk_quant_valid(qtype, cols)) {
         set_err(err_buf, err_cap, "Mock put_tensor_quant: invalid args");
         return 0;
     }
-    const uint64_t need = static_cast<uint64_t>(rows) * (cols / 32u) * (qtype == 2 ? 18ull : 34ull);
+    const uint64_t need = static_cast<uint64_t>(rows) * mk_quant_row_bytes(qtype, cols);
     if (bytes < need) { set_err(err_buf, err_cap, "Mock put_tensor_quant: buffer too small"); return 0; }
     std::lock_guard<std::mutex> lk(c->mu);
     if (!c->ready) return 0;
@@ -691,33 +784,13 @@ static bool mk_lin_any_locked(MockCtx* c, uint64_t tid, const float* x, float* y
     if (iq != c->quant_tensors.end()) {
         const auto& qt = iq->second;
         if (row_off + N > qt.rows || qt.cols != K) return false;
-        const uint32_t nb = K / 32u;
-        const size_t blk_b = (qt.qtype == 2) ? 18u : 34u;
-        const size_t row_b = static_cast<size_t>(nb) * blk_b;
+        const size_t row_b = static_cast<size_t>(mk_quant_row_bytes(qt.qtype, K));
         for (uint32_t m = 0u; m < M; ++m) {
             const float* xr = x + static_cast<size_t>(m) * K;
             float* yr = y + static_cast<size_t>(m) * N;
             for (uint32_t r = 0u; r < N; ++r) {
                 const uint8_t* rp = qt.raw.data() + static_cast<size_t>(row_off + r) * row_b;
-                double acc = bias ? static_cast<double>(bias[r]) : 0.0;
-                for (uint32_t b = 0u; b < nb; ++b) {
-                    const uint8_t* bp = rp + static_cast<size_t>(b) * blk_b;
-                    const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
-                    const float d = f16_to_f32(dh);
-                    const uint32_t col0 = b * 32u;
-                    double blk = 0.0;
-                    if (qt.qtype == 2) {
-                        for (uint32_t j = 0u; j < 16u; ++j) {
-                            const uint8_t q = bp[2u + j];
-                            blk += static_cast<double>(static_cast<int>(q & 0x0Fu) - 8) * xr[col0 + j];
-                            blk += static_cast<double>(static_cast<int>(q >> 4u) - 8) * xr[col0 + j + 16u];
-                        }
-                    } else {
-                        const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2u);
-                        for (uint32_t j = 0u; j < 32u; ++j) blk += static_cast<double>(qs[j]) * xr[col0 + j];
-                    }
-                    acc += static_cast<double>(d) * blk;
-                }
+                const double acc = (bias ? static_cast<double>(bias[r]) : 0.0) + mk_dot_quant_row(qt.qtype, rp, xr, K);
                 yr[r] = add_to_y ? (yr[r] + static_cast<float>(acc)) : static_cast<float>(acc);
             }
         }
@@ -1003,6 +1076,607 @@ static int32_t mk_p2p_copy(void* raw_dst, uint64_t dst_buf, void* raw_src, uint6
     return copy_locked();
 }
 
+/* ===== ABI v3 extensions ===== */
+
+static int32_t mk_enumerate_devices(void*, NexusGpuDeviceInfoC* out_devs, uint32_t max_devs, uint32_t* out_count) {
+    if (out_count) *out_count = kMockDeviceCount;
+    if (!out_devs || max_devs == 0u) return 1;
+    const uint32_t n = std::min<uint32_t>(max_devs, kMockDeviceCount);
+    for (uint32_t i = 0u; i < n; ++i) {
+        std::memset(&out_devs[i], 0, sizeof(out_devs[i]));
+        out_devs[i].index = i;
+        out_devs[i].compute_units = 4u;
+        std::snprintf(out_devs[i].platform_name, sizeof(out_devs[i].platform_name), "NEXUS Mock");
+        std::snprintf(out_devs[i].device_name, sizeof(out_devs[i].device_name), "NEXUS Mock GPU #%u", i);
+        std::snprintf(out_devs[i].vendor, sizeof(out_devs[i].vendor), "NEXUS");
+        out_devs[i].max_clock_mhz = 1000u;
+        out_devs[i].pci_bus_id = i;
+        out_devs[i].vram_total_bytes = kMockTotalVram;
+        out_devs[i].max_alloc_bytes = kMockTotalVram;
+        out_devs[i].capabilities = mk_capabilities(nullptr);
+    }
+    return 1;
+}
+
+static uint64_t mk_create_u32(void* raw, size_t count, const uint32_t* init_data, char*, uint32_t) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c || !c->ready || count == 0u) return 0ull;
+    std::lock_guard<std::mutex> lk(c->mu);
+    const uint64_t id = c->next_buf_id++;
+    std::vector<uint32_t> v(count, 0u);
+    if (init_data) std::memcpy(v.data(), init_data, count * sizeof(uint32_t));
+    c->u32_bufs[id] = std::move(v);
+    c->vram_used += count * sizeof(uint32_t);
+    return id;
+}
+static int32_t mk_write_u32(void* raw, uint64_t id, size_t off, const uint32_t* src, size_t cnt) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c || !src) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto it = c->u32_bufs.find(id);
+    if (it == c->u32_bufs.end() || off + cnt > it->second.size()) return 0;
+    std::memcpy(it->second.data() + off, src, cnt * sizeof(uint32_t));
+    return 1;
+}
+static void mk_destroy_u32(void* raw, uint64_t id) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c) return;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto it = c->u32_bufs.find(id);
+    if (it == c->u32_bufs.end()) return;
+    const uint64_t b = it->second.size() * sizeof(uint32_t);
+    if (c->vram_used >= b) c->vram_used -= b; else c->vram_used = 0ull;
+    c->u32_bufs.erase(it);
+}
+
+static int32_t mk_linear_dev(void* raw, uint64_t tid, uint64_t dx, uint64_t dy,
+                             uint32_t M, uint32_t N, uint32_t K, uint64_t db, int32_t add_to_y,
+                             char* err_buf, uint32_t err_cap) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c || M == 0u || N == 0u || K == 0u) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto ix = c->f32_bufs.find(dx);
+    auto iy = c->f32_bufs.find(dy);
+    if (!c->ready || ix == c->f32_bufs.end() || iy == c->f32_bufs.end()) {
+        set_err(err_buf, err_cap, "Mock linear_dev: missing buffer");
+        return 0;
+    }
+    const float* bias = nullptr;
+    if (db != 0ull) {
+        auto ib = c->f32_bufs.find(db);
+        if (ib == c->f32_bufs.end() || ib->second.size() < N) return 0;
+        bias = ib->second.data();
+    }
+    if (!mk_lin_any_locked(c, tid, ix->second.data(), iy->second.data(), M, N, K, 0u, bias, add_to_y != 0)) {
+        set_err(err_buf, err_cap, "Mock linear_dev: missing tensor or shape mismatch");
+        return 0;
+    }
+    return 1;
+}
+
+static int32_t mk_rmsnorm_dev(void* raw, uint64_t dx, uint64_t dw, uint64_t dout, uint32_t M, uint32_t H, float eps) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c || M == 0u || H == 0u) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto ix = c->f32_bufs.find(dx);
+    auto io = c->f32_bufs.find(dout);
+    if (!c->ready || ix == c->f32_bufs.end() || io == c->f32_bufs.end()) return 0;
+    const float* w = nullptr;
+    if (dw != 0ull) {
+        auto iw = c->f32_bufs.find(dw);
+        if (iw == c->f32_bufs.end() || iw->second.size() < H) return 0;
+        w = iw->second.data();
+    }
+    mk_rmsnorm_rows(ix->second.data(), w, io->second.data(), M, H, eps);
+    return 1;
+}
+
+static int32_t mk_rope_kv_dev(void* raw, uint64_t dq, uint64_t dk, uint64_t dv, uint64_t dkc, uint64_t dvc,
+                              uint32_t M, uint32_t pos_start, uint32_t nh, uint32_t nkv, uint32_t hd,
+                              uint32_t max_seq, float theta) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c || M == 0u || hd == 0u || (hd & 1u) != 0u || pos_start + M > max_seq) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto bq = c->f32_bufs.find(dq);
+    auto bk = c->f32_bufs.find(dk);
+    auto bv = c->f32_bufs.find(dv);
+    auto bkc = c->f32_bufs.find(dkc);
+    auto bvc = c->f32_bufs.find(dvc);
+    if (!c->ready || bq == c->f32_bufs.end() || bk == c->f32_bufs.end() || bv == c->f32_bufs.end() ||
+        bkc == c->f32_bufs.end() || bvc == c->f32_bufs.end()) return 0;
+    const uint32_t half = hd >> 1u;
+    const float th = (theta > 0.0f) ? theta : 10000.0f;
+    for (uint32_t m = 0u; m < M; ++m) {
+        const uint32_t pos = pos_start + m;
+        for (uint32_t h = 0u; h < nh; ++h) {
+            float* qr = bq->second.data() + (static_cast<size_t>(m) * nh + h) * hd;
+            for (uint32_t i = 0u; i < half; ++i) {
+                const float ang = static_cast<float>(pos) * std::pow(th, -2.0f * static_cast<float>(i) / static_cast<float>(hd));
+                const float cs = std::cos(ang), sn = std::sin(ang);
+                const float a = qr[i], b = qr[i + half];
+                qr[i] = a * cs - b * sn; qr[i + half] = b * cs + a * sn;
+            }
+        }
+        for (uint32_t kv = 0u; kv < nkv; ++kv) {
+            const float* kr = bk->second.data() + (static_cast<size_t>(m) * nkv + kv) * hd;
+            const float* vr = bv->second.data() + (static_cast<size_t>(m) * nkv + kv) * hd;
+            float* kd = bkc->second.data() + (static_cast<size_t>(kv) * max_seq + pos) * hd;
+            float* vd = bvc->second.data() + (static_cast<size_t>(kv) * max_seq + pos) * hd;
+            for (uint32_t i = 0u; i < half; ++i) {
+                const float ang = static_cast<float>(pos) * std::pow(th, -2.0f * static_cast<float>(i) / static_cast<float>(hd));
+                const float cs = std::cos(ang), sn = std::sin(ang);
+                const float a = kr[i], b = kr[i + half];
+                kd[i] = a * cs - b * sn; kd[i + half] = b * cs + a * sn;
+                vd[i] = vr[i]; vd[i + half] = vr[i + half];
+            }
+        }
+    }
+    return 1;
+}
+
+static int32_t mk_gqa_attn_dev(void* raw, uint64_t dq, uint64_t dkc, uint64_t dvc, uint64_t dout,
+                               uint32_t M, uint32_t pos_start, uint32_t nh, uint32_t nkv, uint32_t hd, uint32_t max_seq) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c || M == 0u || nh == 0u || nkv == 0u || (nh % nkv) != 0u || pos_start + M > max_seq) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto bq = c->f32_bufs.find(dq);
+    auto bkc = c->f32_bufs.find(dkc);
+    auto bvc = c->f32_bufs.find(dvc);
+    auto bo = c->f32_bufs.find(dout);
+    if (!c->ready || bq == c->f32_bufs.end() || bkc == c->f32_bufs.end() || bvc == c->f32_bufs.end() || bo == c->f32_bufs.end()) return 0;
+    const uint32_t n_rep = nh / nkv;
+    const float inv_sd = 1.0f / std::sqrt(static_cast<float>(hd));
+    for (uint32_t m = 0u; m < M; ++m) {
+        const uint32_t t_end = pos_start + m;
+        std::vector<float> scores(static_cast<size_t>(t_end) + 1u);
+        for (uint32_t h = 0u; h < nh; ++h) {
+            const uint32_t kv = h / n_rep;
+            const float* qr = bq->second.data() + (static_cast<size_t>(m) * nh + h) * hd;
+            float mx = -1e30f;
+            for (uint32_t t = 0u; t <= t_end; ++t) {
+                const float* kt = bkc->second.data() + (static_cast<size_t>(kv) * max_seq + t) * hd;
+                double dot = 0.0;
+                for (uint32_t d = 0u; d < hd; ++d) dot += static_cast<double>(qr[d]) * kt[d];
+                scores[t] = static_cast<float>(dot) * inv_sd;
+                mx = std::max(mx, scores[t]);
+            }
+            double ls = 0.0;
+            for (uint32_t t = 0u; t <= t_end; ++t) { scores[t] = std::exp(scores[t] - mx); ls += scores[t]; }
+            const float inv_l = (ls > 0.0) ? static_cast<float>(1.0 / ls) : 0.0f;
+            float* ar = bo->second.data() + (static_cast<size_t>(m) * nh + h) * hd;
+            for (uint32_t d = 0u; d < hd; ++d) {
+                double acc = 0.0;
+                for (uint32_t t = 0u; t <= t_end; ++t) acc += static_cast<double>(scores[t]) * bvc->second[(static_cast<size_t>(kv) * max_seq + t) * hd + d];
+                ar[d] = static_cast<float>(acc) * inv_l;
+            }
+        }
+    }
+    return 1;
+}
+
+static int32_t mk_silu_mul_dev(void* raw, uint64_t dg, uint64_t du, uint64_t dout, uint32_t n) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto bg = c->f32_bufs.find(dg);
+    auto bu = c->f32_bufs.find(du);
+    auto bo = c->f32_bufs.find(dout);
+    if (!c->ready || bg == c->f32_bufs.end() || bu == c->f32_bufs.end() || bo == c->f32_bufs.end()) return 0;
+    if (bg->second.size() < n || bu->second.size() < n || bo->second.size() < n) return 0;
+    for (uint32_t i = 0u; i < n; ++i) bo->second[i] = mk_silu(bg->second[i]) * bu->second[i];
+    return 1;
+}
+
+static int32_t mk_add_inplace_dev(void* raw, uint64_t ddst, uint64_t dsrc, uint32_t n) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto bd = c->f32_bufs.find(ddst);
+    auto bs = c->f32_bufs.find(dsrc);
+    if (!c->ready || bd == c->f32_bufs.end() || bs == c->f32_bufs.end()) return 0;
+    if (bd->second.size() < n || bs->second.size() < n) return 0;
+    for (uint32_t i = 0u; i < n; ++i) bd->second[i] += bs->second[i];
+    return 1;
+}
+
+static int32_t mk_argmax_rows_dev(void* raw, uint64_t dlogits, uint32_t M, uint32_t V, int32_t* out_ids) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c || !out_ids || M == 0u || V == 0u) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto bl = c->f32_bufs.find(dlogits);
+    if (!c->ready || bl == c->f32_bufs.end() || bl->second.size() < static_cast<size_t>(M) * V) return 0;
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float* row = bl->second.data() + static_cast<size_t>(m) * V;
+        int32_t best_i = 0;
+        float best_v = row[0];
+        for (uint32_t v = 1u; v < V; ++v) {
+            if (row[v] > best_v) { best_v = row[v]; best_i = static_cast<int32_t>(v); }
+        }
+        out_ids[m] = best_i;
+    }
+    return 1;
+}
+
+static int32_t mk_ffn_block_quant_f32(void* r, uint64_t dnw, const float* nw, uint64_t gt, uint64_t ut, uint64_t dt,
+                                      const float* x, float* y, uint32_t M, uint32_t H, uint32_t F, float eps, char* eb, uint32_t ec) {
+    return mk_ffn_chain_impl(r, &gt, &ut, &dt, dnw ? &dnw : nullptr, nw ? &nw : nullptr, 1u, M, H, F, eps, x, y, false, eb, ec);
+}
+static int32_t mk_ffn_block_x12_f32(void* r, uint64_t dnw, const float* nw, uint64_t gt, uint64_t ut, uint64_t dt,
+                                    const float* x, float* y, uint32_t M, uint32_t H, uint32_t F, float eps, char* eb, uint32_t ec) {
+    return mk_ffn_chain_impl(r, &gt, &ut, &dt, dnw ? &dnw : nullptr, nw ? &nw : nullptr, 1u, M, H, F, eps, x, y, false, eb, ec);
+}
+static int32_t mk_ffn_block_x12_bf16io(void* r, uint64_t dnw, const float* nw, uint64_t gt, uint64_t ut, uint64_t dt,
+                                       const uint16_t* xb, uint16_t* yb, uint32_t M, uint32_t H, uint32_t F, float eps, char* eb, uint32_t ec) {
+    if (!xb || !yb) return -1;
+    std::vector<float> xf(static_cast<size_t>(M) * H), yf(xf.size());
+    for (size_t i = 0u; i < xf.size(); ++i) xf[i] = bf16_to_f32(xb[i]);
+    const int32_t rc = mk_ffn_chain_impl(r, &gt, &ut, &dt, dnw ? &dnw : nullptr, nw ? &nw : nullptr, 1u, M, H, F, eps, xf.data(), yf.data(), true, eb, ec);
+    if (rc == 0) for (size_t i = 0u; i < yf.size(); ++i) yb[i] = f32_to_bf16_rne(yf[i]);
+    return rc;
+}
+static int32_t mk_ffn_block_quant_dev(void* raw, uint64_t dnw, uint64_t gt, uint64_t ut, uint64_t dt,
+                                      uint64_t dx, uint64_t dy, uint32_t M, uint32_t H, uint32_t F, float eps, char* eb, uint32_t ec) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c) return -1;
+    std::vector<float> x, y(static_cast<size_t>(M) * H);
+    {
+        std::lock_guard<std::mutex> lk(c->mu);
+        auto ix = c->f32_bufs.find(dx);
+        if (ix == c->f32_bufs.end() || ix->second.size() < y.size()) return -2;
+        x = ix->second;
+    }
+    const int32_t rc = mk_ffn_chain_impl(raw, &gt, &ut, &dt, dnw ? &dnw : nullptr, nullptr, 1u, M, H, F, eps, x.data(), y.data(), false, eb, ec);
+    if (rc == 0) {
+        std::lock_guard<std::mutex> lk(c->mu);
+        auto iy = c->f32_bufs.find(dy);
+        if (iy == c->f32_bufs.end() || iy->second.size() < y.size()) return -2;
+        std::memcpy(iy->second.data(), y.data(), y.size() * sizeof(float));
+    }
+    return rc;
+}
+static int32_t mk_ffn_block_x12_dev_bf16(void* raw, uint64_t dnw, uint64_t gt, uint64_t ut, uint64_t dt,
+                                         uint64_t dx, uint64_t dy, uint32_t M, uint32_t H, uint32_t F, float eps, char* eb, uint32_t ec) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c) return -1;
+    std::vector<float> x(static_cast<size_t>(M) * H), y(static_cast<size_t>(M) * H);
+    {
+        std::lock_guard<std::mutex> lk(c->mu);
+        auto ix = c->bf16_bufs.find(dx);
+        if (ix == c->bf16_bufs.end() || ix->second.size() < x.size()) return -2;
+        for (size_t i = 0u; i < x.size(); ++i) x[i] = bf16_to_f32(ix->second[i]);
+    }
+    const int32_t rc = mk_ffn_chain_impl(raw, &gt, &ut, &dt, dnw ? &dnw : nullptr, nullptr, 1u, M, H, F, eps, x.data(), y.data(), true, eb, ec);
+    if (rc == 0) {
+        std::lock_guard<std::mutex> lk(c->mu);
+        auto iy = c->bf16_bufs.find(dy);
+        if (iy == c->bf16_bufs.end() || iy->second.size() < y.size()) return -2;
+        for (size_t i = 0u; i < y.size(); ++i) iy->second[i] = f32_to_bf16_rne(y[i]);
+    }
+    return rc;
+}
+static int32_t mk_ffn_chain_q_f32(void* r, uint32_t L, const uint64_t* dnw, const float* const* nw,
+                                  const uint64_t* g, const uint64_t* u, const uint64_t* d,
+                                  const float* xi, float* xo, uint32_t M, uint32_t H, uint32_t F,
+                                  float eps, char* eb, uint32_t ec) {
+    return mk_ffn_chain_impl(r, g, u, d, dnw, nw, L, M, H, F, eps, xi, xo, false, eb, ec);
+}
+
+static int32_t mk_decode_layers_batch_dev(void* raw, const NexusGpuTransformerLayerDescC* layers, uint32_t n_layers,
+                                          const NexusGpuTransformerWorkDescC* ws, const NexusGpuSpecBatchDescC* batch,
+                                          char* err_buf, uint32_t err_cap) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c || !layers || !ws || !batch || n_layers == 0u || batch->M_tokens == 0u) {
+        set_err(err_buf, err_cap, "Mock decode_layers_batch_dev: invalid args");
+        return 0;
+    }
+    const uint32_t M = batch->M_tokens;
+    const bool io_bf16 = (batch->flags & 1u) != 0u;
+    std::lock_guard<std::mutex> lk(c->mu);
+    if (!c->ready) { set_err(err_buf, err_cap, "Mock backend not initialized"); return 0; }
+    auto get_f = [&](uint64_t id, size_t need) -> std::vector<float>* {
+        auto it = c->f32_bufs.find(id);
+        return (it != c->f32_bufs.end() && it->second.size() >= need) ? &it->second : nullptr;
+    };
+    const uint32_t kv_dim = ws->n_kv_heads * ws->head_dim;
+    const size_t kv_n = static_cast<size_t>(ws->n_kv_heads) * ws->max_seq * ws->head_dim;
+    auto* bx = get_f(ws->d_x, static_cast<size_t>(M) * ws->H);
+    auto* bnorm = get_f(ws->d_norm, static_cast<size_t>(M) * ws->H);
+    auto* bq = get_f(ws->d_q, static_cast<size_t>(M) * ws->H);
+    auto* bk = get_f(ws->d_k, static_cast<size_t>(M) * kv_dim);
+    auto* bv = get_f(ws->d_v, static_cast<size_t>(M) * kv_dim);
+    auto* battn = get_f(ws->d_attn, static_cast<size_t>(M) * ws->H);
+    auto* bg = get_f(ws->d_gate, static_cast<size_t>(M) * ws->F);
+    auto* bu = get_f(ws->d_up, static_cast<size_t>(M) * ws->F);
+    if (!bx || !bnorm || !bq || !bk || !bv || !battn || !bg || !bu) {
+        set_err(err_buf, err_cap, "Mock decode_layers_batch_dev: missing work buffers");
+        return 0;
+    }
+    const std::vector<uint32_t>* pos_ids = nullptr;
+    if (batch->d_pos_ids_u32 != 0ull) {
+        auto ip = c->u32_bufs.find(batch->d_pos_ids_u32);
+        if (ip == c->u32_bufs.end() || ip->second.size() < M) return 0;
+        pos_ids = &ip->second;
+    }
+    const std::vector<uint32_t>* tree_mask = nullptr;
+    if (batch->d_tree_mask_u32 != 0ull) {
+        auto im = c->u32_bufs.find(batch->d_tree_mask_u32);
+        if (im == c->u32_bufs.end() || im->second.size() < M) return 0;
+        tree_mask = &im->second;
+    }
+    const uint32_t hd = ws->head_dim >> 1u;
+    const uint32_t n_rep = ws->n_heads / ws->n_kv_heads;
+    const float theta = (ws->rope_theta > 0.0f) ? ws->rope_theta : 10000.0f;
+    const float inv_sd = 1.0f / std::sqrt(static_cast<float>(ws->head_dim));
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        const auto& ld = layers[l];
+        auto* ln1 = get_f(ld.ln1_buf, ws->H);
+        auto* ln2 = get_f(ld.ln2_buf, ws->H);
+        auto* kc = get_f(ld.kc_buf, kv_n);
+        auto* vc = get_f(ld.vc_buf, kv_n);
+        if (!ln1 || !ln2 || !kc || !vc) { set_err(err_buf, err_cap, "Mock decode_layers_batch_dev: bad layer bufs"); return 0; }
+        mk_rmsnorm_rows(bx->data(), ln1->data(), bnorm->data(), M, ws->H, ws->eps);
+        if (io_bf16) for (size_t i = 0u; i < static_cast<size_t>(M) * ws->H; ++i) (*bnorm)[i] = bf16_to_f32(f32_to_bf16_rne((*bnorm)[i]));
+        if (ld.qkv_tid != 0ull) {
+            if (!mk_lin_any_locked(c, ld.qkv_tid, bnorm->data(), bq->data(), M, ws->H, ws->H, 0u, nullptr, false) ||
+                !mk_lin_any_locked(c, ld.qkv_tid, bnorm->data(), bk->data(), M, kv_dim, ws->H, ws->H, nullptr, false) ||
+                !mk_lin_any_locked(c, ld.qkv_tid, bnorm->data(), bv->data(), M, kv_dim, ws->H, ws->H + kv_dim, nullptr, false)) return 0;
+        } else {
+            if (!mk_lin_any_locked(c, ld.q_tid, bnorm->data(), bq->data(), M, ws->H, ws->H, 0u, nullptr, false) ||
+                !mk_lin_any_locked(c, ld.k_tid, bnorm->data(), bk->data(), M, kv_dim, ws->H, 0u, nullptr, false) ||
+                !mk_lin_any_locked(c, ld.v_tid, bnorm->data(), bv->data(), M, kv_dim, ws->H, 0u, nullptr, false)) return 0;
+        }
+        for (uint32_t m = 0u; m < M; ++m) {
+            const uint32_t pos = pos_ids ? (*pos_ids)[m] : (batch->pos_start + m);
+            const uint32_t slot = batch->pos_start + m;
+            if (slot >= ws->max_seq) return 0;
+            for (uint32_t h = 0u; h < ws->n_heads; ++h) {
+                float* qr = bq->data() + (static_cast<size_t>(m) * ws->n_heads + h) * ws->head_dim;
+                for (uint32_t i = 0u; i < hd; ++i) {
+                    const float ang = static_cast<float>(pos) * std::pow(theta, -2.0f * static_cast<float>(i) / static_cast<float>(ws->head_dim));
+                    const float cs = std::cos(ang), sn = std::sin(ang);
+                    const float a = qr[i], b = qr[i + hd];
+                    qr[i] = a * cs - b * sn; qr[i + hd] = b * cs + a * sn;
+                }
+            }
+            for (uint32_t kv = 0u; kv < ws->n_kv_heads; ++kv) {
+                const float* kr = bk->data() + (static_cast<size_t>(m) * ws->n_kv_heads + kv) * ws->head_dim;
+                const float* vr = bv->data() + (static_cast<size_t>(m) * ws->n_kv_heads + kv) * ws->head_dim;
+                float* kd = kc->data() + (static_cast<size_t>(kv) * ws->max_seq + slot) * ws->head_dim;
+                float* vd = vc->data() + (static_cast<size_t>(kv) * ws->max_seq + slot) * ws->head_dim;
+                for (uint32_t i = 0u; i < hd; ++i) {
+                    const float ang = static_cast<float>(pos) * std::pow(theta, -2.0f * static_cast<float>(i) / static_cast<float>(ws->head_dim));
+                    const float cs = std::cos(ang), sn = std::sin(ang);
+                    const float a = kr[i], b = kr[i + hd];
+                    kd[i] = a * cs - b * sn; kd[i + hd] = b * cs + a * sn;
+                    vd[i] = vr[i]; vd[i + hd] = vr[i + hd];
+                }
+            }
+        }
+        const uint32_t total_kv = batch->pos_start + M;
+        for (uint32_t m = 0u; m < M; ++m) {
+            const uint32_t mask = tree_mask ? (*tree_mask)[m] : 0u;
+            for (uint32_t h = 0u; h < ws->n_heads; ++h) {
+                const uint32_t kv = h / n_rep;
+                const float* qr = bq->data() + (static_cast<size_t>(m) * ws->n_heads + h) * ws->head_dim;
+                std::vector<float> scores(total_kv, -1e30f);
+                float mx = -1e30f;
+                for (uint32_t t = 0u; t < total_kv; ++t) {
+                    const bool ok = (t < batch->pos_start) || (tree_mask ? (((mask >> (t - batch->pos_start)) & 1u) != 0u) : (t <= batch->pos_start + m));
+                    if (!ok) continue;
+                    const float* kt = kc->data() + (static_cast<size_t>(kv) * ws->max_seq + t) * ws->head_dim;
+                    double dot = 0.0;
+                    for (uint32_t d = 0u; d < ws->head_dim; ++d) dot += static_cast<double>(qr[d]) * kt[d];
+                    scores[t] = static_cast<float>(dot) * inv_sd;
+                    mx = std::max(mx, scores[t]);
+                }
+                double ls = 0.0;
+                for (uint32_t t = 0u; t < total_kv; ++t) {
+                    if (scores[t] > -1e29f) { scores[t] = std::exp(scores[t] - mx); ls += scores[t]; }
+                    else scores[t] = 0.0f;
+                }
+                const float inv_l = (ls > 0.0) ? static_cast<float>(1.0 / ls) : 0.0f;
+                float* ar = battn->data() + (static_cast<size_t>(m) * ws->n_heads + h) * ws->head_dim;
+                for (uint32_t d = 0u; d < ws->head_dim; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t t = 0u; t < total_kv; ++t) acc += static_cast<double>(scores[t]) * (*vc)[(static_cast<size_t>(kv) * ws->max_seq + t) * ws->head_dim + d];
+                    ar[d] = static_cast<float>(acc) * inv_l;
+                }
+            }
+        }
+        if (!mk_lin_any_locked(c, ld.o_tid, battn->data(), bx->data(), M, ws->H, ws->H, 0u, nullptr, true)) return 0;
+        mk_rmsnorm_rows(bx->data(), ln2->data(), bnorm->data(), M, ws->H, ws->eps);
+        const bool ok_ffn = (ld.gate_up_tid != 0ull)
+            ? (mk_lin_any_locked(c, ld.gate_up_tid, bnorm->data(), bg->data(), M, ws->F, ws->H, 0u, nullptr, false) &&
+               mk_lin_any_locked(c, ld.gate_up_tid, bnorm->data(), bu->data(), M, ws->F, ws->H, ws->F, nullptr, false))
+            : (mk_lin_any_locked(c, ld.gate_tid, bnorm->data(), bg->data(), M, ws->F, ws->H, 0u, nullptr, false) &&
+               mk_lin_any_locked(c, ld.up_tid, bnorm->data(), bu->data(), M, ws->F, ws->H, 0u, nullptr, false));
+        if (!ok_ffn) return 0;
+        for (size_t i = 0u; i < static_cast<size_t>(M) * ws->F; ++i) (*bg)[i] = mk_silu((*bg)[i]) * (*bu)[i];
+        if (!mk_lin_any_locked(c, ld.down_tid, bg->data(), bx->data(), M, ws->H, ws->F, 0u, nullptr, true)) return 0;
+    }
+    return 1;
+}
+
+static int32_t mk_decode_layers_dev(void* raw, const NexusGpuTransformerLayerDescC* layers, uint32_t n_layers,
+                                    const NexusGpuTransformerWorkDescC* ws, uint32_t M, uint32_t pos_start,
+                                    int32_t io_bf16, char* err_buf, uint32_t err_cap) {
+    NexusGpuSpecBatchDescC bd{};
+    bd.M_tokens = M;
+    bd.pos_start = pos_start;
+    bd.flags = io_bf16 ? 1u : 0u;
+    return mk_decode_layers_batch_dev(raw, layers, n_layers, ws, &bd, err_buf, err_cap);
+}
+
+static int32_t mk_transformer_fwd_argmax(void* raw, const NexusGpuTransformerLayerDescC* layers, uint32_t n_layers,
+                                         const NexusGpuTransformerWorkDescC* ws, const float* x_host_f32,
+                                         uint32_t M, uint32_t pos_start, int32_t only_last_logits,
+                                         int32_t* out_ids, char* err_buf, uint32_t err_cap) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c || !layers || !ws || !x_host_f32 || !out_ids || M == 0u) return 0;
+    if (!mk_write_f32(raw, ws->d_x, 0u, x_host_f32, static_cast<size_t>(M) * ws->H)) return 0;
+    if (!mk_decode_layers_dev(raw, layers, n_layers, ws, M, pos_start, 0, err_buf, err_cap)) return 0;
+    if (!mk_rmsnorm_dev(raw, ws->d_x, ws->final_norm_buf, ws->d_norm, M, ws->H, ws->eps)) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto bn = c->f32_bufs.find(ws->d_norm);
+    auto bl = c->f32_bufs.find(ws->d_logits);
+    if (bn == c->f32_bufs.end() || bl == c->f32_bufs.end()) return 0;
+    const uint32_t m_rows = only_last_logits ? 1u : M;
+    const float* np = bn->second.data() + (only_last_logits ? static_cast<size_t>(M - 1u) * ws->H : 0u);
+    if (!mk_lin_any_locked(c, ws->lm_head_tid, np, bl->second.data(), m_rows, ws->V, ws->H, 0u, nullptr, false)) return 0;
+    for (uint32_t m = 0u; m < m_rows; ++m) {
+        const float* row = bl->second.data() + static_cast<size_t>(m) * ws->V;
+        int32_t bi = 0; float bv = row[0];
+        for (uint32_t v = 1u; v < ws->V; ++v) if (row[v] > bv) { bv = row[v]; bi = static_cast<int32_t>(v); }
+        out_ids[m] = bi;
+    }
+    return 1;
+}
+
+static int32_t mk_spec_verify_fwd(void* raw, const NexusGpuTransformerLayerDescC* layers, uint32_t n_layers,
+                                  const NexusGpuTransformerWorkDescC* ws, const NexusGpuSpecBatchDescC* batch,
+                                  const float* x_host_f32, const uint32_t* pos_ids, const uint32_t* tree_mask,
+                                  float* out_logits, int32_t* out_ids, char* err_buf, uint32_t err_cap) {
+    if (!raw || !ws || !batch || !x_host_f32) return 0;
+    const uint32_t M = batch->M_tokens;
+    NexusGpuSpecBatchDescC bd = *batch;
+    uint64_t tmp_pos = 0ull, tmp_mask = 0ull;
+    if (pos_ids && bd.d_pos_ids_u32 == 0ull) {
+        tmp_pos = mk_create_u32(raw, M, pos_ids, err_buf, err_cap);
+        bd.d_pos_ids_u32 = tmp_pos;
+    }
+    if (tree_mask && bd.d_tree_mask_u32 == 0ull) {
+        tmp_mask = mk_create_u32(raw, M, tree_mask, err_buf, err_cap);
+        bd.d_tree_mask_u32 = tmp_mask;
+    }
+    int32_t ok = mk_write_f32(raw, ws->d_x, 0u, x_host_f32, static_cast<size_t>(M) * ws->H);
+    if (ok) ok = mk_decode_layers_batch_dev(raw, layers, n_layers, ws, &bd, err_buf, err_cap);
+    if (ok) ok = mk_rmsnorm_dev(raw, ws->d_x, ws->final_norm_buf, ws->d_norm, M, ws->H, ws->eps);
+    const bool only_last = (bd.flags & 2u) != 0u;
+    const uint32_t m_rows = only_last ? 1u : M;
+    if (ok) {
+        auto* c = static_cast<MockCtx*>(raw);
+        std::lock_guard<std::mutex> lk(c->mu);
+        auto bn = c->f32_bufs.find(ws->d_norm);
+        auto bl = c->f32_bufs.find(ws->d_logits);
+        if (bn != c->f32_bufs.end() && bl != c->f32_bufs.end()) {
+            const float* np = bn->second.data() + (only_last ? static_cast<size_t>(M - 1u) * ws->H : 0u);
+            ok = mk_lin_any_locked(c, ws->lm_head_tid, np, bl->second.data(), m_rows, ws->V, ws->H, 0u, nullptr, false) ? 1 : 0;
+            if (ok && out_logits) std::memcpy(out_logits, bl->second.data(), static_cast<size_t>(m_rows) * ws->V * sizeof(float));
+            if (ok && out_ids) {
+                for (uint32_t m = 0u; m < m_rows; ++m) {
+                    const float* row = bl->second.data() + static_cast<size_t>(m) * ws->V;
+                    int32_t bi = 0; float bv = row[0];
+                    for (uint32_t v = 1u; v < ws->V; ++v) if (row[v] > bv) { bv = row[v]; bi = static_cast<int32_t>(v); }
+                    out_ids[m] = bi;
+                }
+            }
+        } else { ok = 0; }
+    }
+    if (tmp_pos) mk_destroy_u32(raw, tmp_pos);
+    if (tmp_mask) mk_destroy_u32(raw, tmp_mask);
+    return ok;
+}
+
+static int32_t mk_mla_attend_dev(void* raw, uint64_t dq_nope, uint64_t dq_pe, uint64_t dckv, uint64_t dkpe,
+                                 uint64_t dout, uint32_t M, uint32_t pos_start, uint32_t nh,
+                                 uint32_t d_latent, uint32_t d_rope, uint32_t max_seq, float scale,
+                                 uint64_t d_tree_mask_u32, int32_t io_bf16, char* err_buf, uint32_t err_cap) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c || M == 0u || nh == 0u || d_latent == 0u || pos_start + M > max_seq) {
+        set_err(err_buf, err_cap, "Mock mla_attend_dev: invalid args");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto bqn = c->f32_bufs.find(dq_nope);
+    auto bqp = c->f32_bufs.find(dq_pe);
+    auto bck = c->f32_bufs.find(dckv);
+    auto bkp = c->f32_bufs.find(dkpe);
+    auto bo = c->f32_bufs.find(dout);
+    if (!c->ready || bqn == c->f32_bufs.end() || bqp == c->f32_bufs.end() ||
+        bck == c->f32_bufs.end() || bkp == c->f32_bufs.end() || bo == c->f32_bufs.end()) return 0;
+    const std::vector<uint32_t>* tm = nullptr;
+    if (d_tree_mask_u32 != 0ull) {
+        auto im = c->u32_bufs.find(d_tree_mask_u32);
+        if (im != c->u32_bufs.end() && im->second.size() >= M) tm = &im->second;
+    }
+    const uint32_t total_kv = pos_start + M;
+    for (uint32_t m = 0u; m < M; ++m) {
+        const uint32_t mask = tm ? (*tm)[m] : 0u;
+        for (uint32_t h = 0u; h < nh; ++h) {
+            const float* qn = bqn->second.data() + (static_cast<size_t>(m) * nh + h) * d_latent;
+            const float* qp = bqp->second.data() + (static_cast<size_t>(m) * nh + h) * d_rope;
+            std::vector<float> scores(total_kv, -1e30f);
+            float mx = -1e30f;
+            for (uint32_t t = 0u; t < total_kv; ++t) {
+                const bool ok = (t < pos_start) || (tm ? (((mask >> (t - pos_start)) & 1u) != 0u) : (t <= pos_start + m));
+                if (!ok) continue;
+                const float* ck = bck->second.data() + static_cast<size_t>(t) * d_latent;
+                const float* kp = bkp->second.data() + static_cast<size_t>(t) * d_rope;
+                double dot = 0.0;
+                for (uint32_t d = 0u; d < d_latent; ++d) dot += static_cast<double>(qn[d]) * ck[d];
+                for (uint32_t d = 0u; d < d_rope; ++d) dot += static_cast<double>(qp[d]) * kp[d];
+                scores[t] = static_cast<float>(dot) * scale;
+                mx = std::max(mx, scores[t]);
+            }
+            double ls = 0.0;
+            for (uint32_t t = 0u; t < total_kv; ++t) {
+                if (scores[t] > -1e29f) { scores[t] = std::exp(scores[t] - mx); ls += scores[t]; }
+                else scores[t] = 0.0f;
+            }
+            const float inv_l = (ls > 0.0) ? static_cast<float>(1.0 / ls) : 0.0f;
+            float* ar = bo->second.data() + (static_cast<size_t>(m) * nh + h) * d_latent;
+            for (uint32_t d = 0u; d < d_latent; ++d) {
+                double acc = 0.0;
+                for (uint32_t t = 0u; t < total_kv; ++t) acc += static_cast<double>(scores[t]) * bck->second[static_cast<size_t>(t) * d_latent + d];
+                float v = static_cast<float>(acc) * inv_l;
+                if (io_bf16) v = bf16_to_f32(f32_to_bf16_rne(v));
+                ar[d] = v;
+            }
+        }
+    }
+    return 1;
+}
+
+static int32_t mk_moe_grouped_ffn_dev(void* raw, uint64_t gt, uint64_t ut, uint64_t dt, uint64_t dx, uint64_t dy,
+                                      uint64_t d_eids, uint64_t d_eoff, uint64_t d_tidx, uint64_t d_tass, uint64_t d_rw,
+                                      uint32_t M, uint32_t H, uint32_t F, uint32_t n_act, uint32_t top_k,
+                                      uint32_t, int32_t add_to_y, char* err_buf, uint32_t err_cap) {
+    auto* c = static_cast<MockCtx*>(raw);
+    if (!c || M == 0u || H == 0u || F == 0u || top_k == 0u) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto bx = c->f32_bufs.find(dx);
+    auto by = c->f32_bufs.find(dy);
+    auto brw = c->f32_bufs.find(d_rw);
+    auto bei = c->u32_bufs.find(d_eids);
+    auto beo = c->u32_bufs.find(d_eoff);
+    auto bti = c->u32_bufs.find(d_tidx);
+    auto bta = c->u32_bufs.find(d_tass);
+    if (!c->ready || bx == c->f32_bufs.end() || by == c->f32_bufs.end() || brw == c->f32_bufs.end() ||
+        bei == c->u32_bufs.end() || beo == c->u32_bufs.end() || bti == c->u32_bufs.end() || bta == c->u32_bufs.end()) {
+        set_err(err_buf, err_cap, "Mock moe_grouped_ffn_dev: missing buffer");
+        return 0;
+    }
+    if (!add_to_y) std::fill_n(by->second.begin(), static_cast<size_t>(M) * H, 0.0f);
+    std::vector<float> g(F), u(F), d_out(H);
+    for (uint32_t grp = 0u; grp < n_act; ++grp) {
+        const uint32_t eid = bei->second[grp];
+        const uint32_t s0 = beo->second[grp], s1 = beo->second[grp + 1u];
+        for (uint32_t s = s0; s < s1; ++s) {
+            const uint32_t tm = bti->second[s];
+            float wt = 0.0f;
+            for (uint32_t k = 0u; k < top_k; ++k) if (bta->second[tm * top_k + k] == s) wt = brw->second[tm * top_k + k];
+            const float* xr = bx->second.data() + static_cast<size_t>(tm) * H;
+            if (!mk_lin_any_locked(c, gt, xr, g.data(), 1u, F, H, eid * F, nullptr, false) ||
+                !mk_lin_any_locked(c, ut, xr, u.data(), 1u, F, H, eid * F, nullptr, false)) return 0;
+            for (uint32_t f = 0u; f < F; ++f) g[f] = mk_silu(g[f]) * u[f];
+            if (!mk_lin_any_locked(c, dt, g.data(), d_out.data(), 1u, H, F, eid * H, nullptr, false)) return 0;
+            float* yr = by->second.data() + static_cast<size_t>(tm) * H;
+            for (uint32_t h = 0u; h < H; ++h) yr[h] += wt * d_out[h];
+        }
+    }
+    return 1;
+}
+
 }  // namespace
 
 NEXUS_PLUGIN_API int32_t nexus_gpu_plugin_query_v2(uint32_t requested_abi, NexusGpuPluginVTableV2* out_vtable, void** out_ctx) {
@@ -1064,4 +1738,47 @@ NEXUS_PLUGIN_API void nexus_gpu_plugin_destroy_v2(void* ctx) {
     auto* c = static_cast<MockCtx*>(ctx);
     mk_shutdown(c);
     delete c;
+}
+
+NEXUS_PLUGIN_API int32_t nexus_gpu_plugin_query_v3(uint32_t requested_abi, NexusGpuPluginVTableV3* out_vtable, void** out_ctx) {
+    if (requested_abi != NEXUS_GPU_PLUGIN_ABI_VERSION_V3 || !out_vtable || !out_ctx) return 0;
+    NexusGpuPluginVTableV2 v2{};
+    void* ctx = nullptr;
+    if (!nexus_gpu_plugin_query_v2(NEXUS_GPU_PLUGIN_ABI_VERSION_V2, &v2, &ctx)) return 0;
+
+    NexusGpuPluginVTableV3 vt3{};
+    vt3.v2 = v2;
+    vt3.v3_struct_size = sizeof(NexusGpuPluginVTableV3);
+    vt3.v3_abi_version = NEXUS_GPU_PLUGIN_ABI_VERSION_V3;
+    vt3.enumerate_devices = mk_enumerate_devices;
+    vt3.create_u32_buffer = mk_create_u32;
+    vt3.write_u32_buffer = mk_write_u32;
+    vt3.destroy_u32_buffer = mk_destroy_u32;
+    vt3.linear_dev = mk_linear_dev;
+    vt3.rmsnorm_dev = mk_rmsnorm_dev;
+    vt3.rope_and_kv_write_dev = mk_rope_kv_dev;
+    vt3.gqa_attention_dev = mk_gqa_attn_dev;
+    vt3.silu_mul_dev = mk_silu_mul_dev;
+    vt3.add_inplace_dev = mk_add_inplace_dev;
+    vt3.argmax_rows_dev = mk_argmax_rows_dev;
+    vt3.ffn_block_quant_f32 = mk_ffn_block_quant_f32;
+    vt3.ffn_block_bf16_x12_f32 = mk_ffn_block_x12_f32;
+    vt3.ffn_block_bf16_x12_bf16io = mk_ffn_block_x12_bf16io;
+    vt3.ffn_block_quant_dev = mk_ffn_block_quant_dev;
+    vt3.ffn_block_bf16_x12_dev_bf16 = mk_ffn_block_x12_dev_bf16;
+    vt3.ffn_chain_quant_f32 = mk_ffn_chain_q_f32;
+    vt3.decode_layers_dev = mk_decode_layers_dev;
+    vt3.transformer_forward_argmax = mk_transformer_fwd_argmax;
+    vt3.decode_layers_batch_dev = mk_decode_layers_batch_dev;
+    vt3.spec_verify_forward_dev = mk_spec_verify_fwd;
+    vt3.mla_attend_dev = mk_mla_attend_dev;
+    vt3.moe_grouped_ffn_dev = mk_moe_grouped_ffn_dev;
+
+    *out_vtable = vt3;
+    *out_ctx = ctx;
+    return 1;
+}
+
+NEXUS_PLUGIN_API void nexus_gpu_plugin_destroy_v3(void* ctx) {
+    nexus_gpu_plugin_destroy_v2(ctx);
 }

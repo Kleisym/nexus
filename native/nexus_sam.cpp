@@ -16,19 +16,32 @@
 #include "nexus_c_api.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <new>
 #include <unordered_map>
 #include <vector>
 
+#if defined(_WIN32)
+  #include <malloc.h>
+#endif
+
 #if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
   #include <immintrin.h>
   #define NEXUS_SAM_HAS_AVX2 1
 #else
   #define NEXUS_SAM_HAS_AVX2 0
+#endif
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+  #include <arm_neon.h>
+  #define NEXUS_SAM_HAS_NEON 1
+#else
+  #define NEXUS_SAM_HAS_NEON 0
 #endif
 
 namespace {
@@ -2445,6 +2458,431 @@ NEXUS_API int32_t nexus_spec_verify_tree_exact_v2_batch_f32(
         if (rc != 0) return rc;
     }
     return 0;
+}
+
+} // extern "C"
+
+/* ============================================================================
+ * NEXUS v42.0 OMEGA: L1/L2-Resident 4-Way Set-Associative NgramMapK4V Drafter
+ * ============================================================================ */
+
+namespace {
+
+constexpr uint32_t kK4vDefaultSlots = 4096u;
+constexpr uint32_t kK4vMinSlots = 4u;
+constexpr uint32_t kK4vMaxSlots = 1u << 22;
+
+inline void* k4v_aligned_alloc(size_t bytes, size_t alignment) noexcept {
+    if (bytes == 0u) return nullptr;
+    if (alignment < sizeof(void*)) alignment = sizeof(void*);
+#if defined(_WIN32)
+    return _aligned_malloc(bytes, alignment);
+#else
+    void* ptr = nullptr;
+    if (::posix_memalign(&ptr, alignment, bytes) != 0) return nullptr;
+    return ptr;
+#endif
+}
+
+inline void k4v_aligned_free(void* ptr) noexcept {
+    if (!ptr) return;
+#if defined(_WIN32)
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
+
+inline uint64_t k4v_hash_key4(const int32_t k[4]) noexcept {
+    const uint64_t lo = (static_cast<uint64_t>(static_cast<uint32_t>(k[0])) << 32) |
+                        static_cast<uint32_t>(k[1]);
+    const uint64_t hi = (static_cast<uint64_t>(static_cast<uint32_t>(k[2])) << 32) |
+                        static_cast<uint32_t>(k[3]);
+    return mix64(lo ^ mix64(hi ^ 0x9E3779B97F4A7C15ull));
+}
+
+inline bool k4v_keys_equal(const int32_t slot_key[4], const int32_t q_key[4]) noexcept {
+#if NEXUS_SAM_HAS_AVX2
+    const __m128i va = _mm_load_si128(reinterpret_cast<const __m128i*>(slot_key));
+    const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q_key));
+    const __m128i eq = _mm_cmpeq_epi32(va, vb);
+    return _mm_movemask_epi8(eq) == 0xFFFF;
+#elif defined(__aarch64__)
+    const int32x4_t va = vld1q_s32(slot_key);
+    const int32x4_t vb = vld1q_s32(q_key);
+    const uint32x4_t eq = vceqq_s32(va, vb);
+    return vminvq_u32(eq) == 0xFFFFFFFFu;
+#elif NEXUS_SAM_HAS_NEON
+    const int32x4_t va = vld1q_s32(slot_key);
+    const int32x4_t vb = vld1q_s32(q_key);
+    const uint32x4_t eq = vceqq_s32(va, vb);
+    const uint32x2_t p = vand_u32(vget_low_u32(eq), vget_high_u32(eq));
+    return (vget_lane_u32(p, 0) & vget_lane_u32(p, 1)) == 0xFFFFFFFFu;
+#else
+    return slot_key[0] == q_key[0] && slot_key[1] == q_key[1] &&
+           slot_key[2] == q_key[2] && slot_key[3] == q_key[3];
+#endif
+}
+
+struct alignas(64) NgramK4VSlot {
+    int32_t  key[4];      // 16 B (off 0..15)
+    int32_t  val[4];      // 16 B (off 16..31)
+    uint16_t cnt[4];      //  8 B (off 32..39)
+    uint32_t recency[4];  // 16 B (off 40..55)
+    uint32_t last_seen;   //  4 B (off 56..59)
+    uint16_t total_cnt;   //  2 B (off 60..61)
+    uint8_t  used;        //  1 B (off 62)
+    uint8_t  flags;       //  1 B (off 63) bit0=occupied
+};
+
+static_assert(sizeof(NgramK4VSlot) == 64, "NgramK4VSlot must be exactly 64 bytes");
+static_assert(alignof(NgramK4VSlot) == 64, "NgramK4VSlot must be 64-byte aligned");
+
+inline bool k4v_entry_beats(uint16_t ca, uint32_t ra, uint16_t cb, uint32_t rb) noexcept {
+    return (ca > cb) || (ca == cb && ra > rb);
+}
+
+inline void k4v_sort_slot_desc(NgramK4VSlot& s) noexcept {
+    for (uint8_t i = 1u; i < s.used; ++i) {
+        uint8_t j = i;
+        while (j > 0u && k4v_entry_beats(s.cnt[j], s.recency[j], s.cnt[j - 1u], s.recency[j - 1u])) {
+            std::swap(s.val[j], s.val[j - 1u]);
+            std::swap(s.cnt[j], s.cnt[j - 1u]);
+            std::swap(s.recency[j], s.recency[j - 1u]);
+            --j;
+        }
+    }
+}
+
+inline void k4v_halve_slot(NgramK4VSlot& s) noexcept {
+    uint32_t sum = 0u;
+    for (uint8_t j = 0u; j < s.used; ++j) {
+        uint16_t nc = static_cast<uint16_t>(s.cnt[j] >> 1);
+        if (nc == 0u && s.cnt[j] != 0u) nc = 1u;
+        s.cnt[j] = nc;
+        sum += nc;
+    }
+    const uint32_t halved_tot = static_cast<uint32_t>(s.total_cnt >> 1);
+    const uint32_t new_tot = (sum > halved_tot) ? sum : halved_tot;
+    s.total_cnt = static_cast<uint16_t>((new_tot > 0xFFFFu) ? 0xFFFFu : new_tot);
+    k4v_sort_slot_desc(s);
+}
+
+} // anonymous namespace
+
+struct NexusNgramK4VHandle {
+    NgramK4VSlot* slots = nullptr;
+    uint32_t num_slots = 0u;
+    uint32_t set_mask = 0u;
+    uint32_t slots_used = 0u;
+    uint32_t clock = 0u;
+    int32_t  tail4[4]{};
+    uint8_t  tail_len = 0u;
+    uint64_t updates = 0ull;
+    mutable uint64_t lookups = 0ull;
+    mutable uint64_t hits = 0ull;
+    uint64_t evictions = 0ull;
+
+    ~NexusNgramK4VHandle() {
+        k4v_aligned_free(slots);
+        slots = nullptr;
+    }
+
+    uint32_t next_tick() noexcept {
+        ++clock;
+        if (clock == 0u) {
+            for (uint32_t i = 0u; i < num_slots; ++i) {
+                slots[i].last_seen = 0u;
+                for (uint8_t j = 0u; j < 4u; ++j) slots[i].recency[j] = 0u;
+            }
+            clock = 1u;
+        }
+        return clock;
+    }
+
+    const NgramK4VSlot* find_slot(const int32_t key[4]) const noexcept {
+        const size_t base = static_cast<size_t>(k4v_hash_key4(key) & static_cast<uint64_t>(set_mask)) << 2;
+        for (size_t w = 0u; w < 4u; ++w) {
+            const NgramK4VSlot& s = slots[base + w];
+            if ((s.flags & 1u) != 0u && k4v_keys_equal(s.key, key)) {
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    void update_key4(const int32_t key[4], int32_t nxt) noexcept {
+        const uint32_t tick = next_tick();
+        const size_t base = static_cast<size_t>(k4v_hash_key4(key) & static_cast<uint64_t>(set_mask)) << 2;
+        int match_w = -1;
+        int empty_w = -1;
+        int lru_w = 0;
+        uint32_t lru_seen = 0xFFFFFFFFu;
+        for (int w = 0; w < 4; ++w) {
+            const NgramK4VSlot& s = slots[base + static_cast<size_t>(w)];
+            if ((s.flags & 1u) == 0u) {
+                if (empty_w < 0) empty_w = w;
+                continue;
+            }
+            if (k4v_keys_equal(s.key, key)) {
+                match_w = w;
+                break;
+            }
+            if (s.last_seen < lru_seen) {
+                lru_seen = s.last_seen;
+                lru_w = w;
+            }
+        }
+
+        NgramK4VSlot* target = nullptr;
+        if (match_w >= 0) {
+            target = &slots[base + static_cast<size_t>(match_w)];
+        } else if (empty_w >= 0) {
+            target = &slots[base + static_cast<size_t>(empty_w)];
+            std::memset(target, 0, sizeof(NgramK4VSlot));
+            std::memcpy(target->key, key, 4u * sizeof(int32_t));
+            target->flags = 1u;
+            ++slots_used;
+        } else {
+            target = &slots[base + static_cast<size_t>(lru_w)];
+            std::memset(target, 0, sizeof(NgramK4VSlot));
+            std::memcpy(target->key, key, 4u * sizeof(int32_t));
+            target->flags = 1u;
+            ++evictions;
+        }
+
+        target->last_seen = tick;
+        ++updates;
+
+        int found = -1;
+        for (int j = 0; j < static_cast<int>(target->used); ++j) {
+            if (target->val[j] == nxt) {
+                found = j;
+                break;
+            }
+        }
+
+        if (found >= 0) {
+            if (target->cnt[found] == 0xFFFFu || target->total_cnt == 0xFFFFu) {
+                k4v_halve_slot(*target);
+                found = -1;
+                for (int j = 0; j < static_cast<int>(target->used); ++j) {
+                    if (target->val[j] == nxt) {
+                        found = j;
+                        break;
+                    }
+                }
+            }
+            if (found >= 0) {
+                target->cnt[found] = static_cast<uint16_t>(target->cnt[found] + 1u);
+                target->recency[found] = tick;
+                target->total_cnt = static_cast<uint16_t>(target->total_cnt + 1u);
+                int j = found;
+                while (j > 0 && k4v_entry_beats(target->cnt[j], target->recency[j],
+                                                target->cnt[j - 1], target->recency[j - 1])) {
+                    std::swap(target->val[j], target->val[j - 1]);
+                    std::swap(target->cnt[j], target->cnt[j - 1]);
+                    std::swap(target->recency[j], target->recency[j - 1]);
+                    --j;
+                }
+                return;
+            }
+        }
+
+        if (target->total_cnt == 0xFFFFu) {
+            k4v_halve_slot(*target);
+        }
+
+        if (target->used < 4u) {
+            int j = static_cast<int>(target->used++);
+            target->val[j] = nxt;
+            target->cnt[j] = 1u;
+            target->recency[j] = tick;
+            target->total_cnt = static_cast<uint16_t>(target->total_cnt + 1u);
+            while (j > 0 && k4v_entry_beats(target->cnt[j], target->recency[j],
+                                            target->cnt[j - 1], target->recency[j - 1])) {
+                std::swap(target->val[j], target->val[j - 1]);
+                std::swap(target->cnt[j], target->cnt[j - 1]);
+                std::swap(target->recency[j], target->recency[j - 1]);
+                --j;
+            }
+        } else {
+            // Exact-safe Misra-Gries replacement keeping winner sorted at idx 0
+            target->total_cnt = static_cast<uint16_t>(target->total_cnt + 1u);
+            if (target->cnt[3] > 1u) {
+                target->cnt[3] = static_cast<uint16_t>(target->cnt[3] - 1u);
+            } else {
+                target->val[3] = nxt;
+                target->cnt[3] = 1u;
+                target->recency[3] = tick;
+                int j = 3;
+                while (j > 0 && k4v_entry_beats(target->cnt[j], target->recency[j],
+                                                target->cnt[j - 1], target->recency[j - 1])) {
+                    std::swap(target->val[j], target->val[j - 1]);
+                    std::swap(target->cnt[j], target->cnt[j - 1]);
+                    std::swap(target->recency[j], target->recency[j - 1]);
+                    --j;
+                }
+            }
+        }
+    }
+};
+
+extern "C" {
+
+NEXUS_API NexusNgramK4VHandle* nexus_ngram_k4v_create(uint32_t num_slots) {
+    uint32_t req = (num_slots == 0u) ? kK4vDefaultSlots : num_slots;
+    if (req < kK4vMinSlots) req = kK4vMinSlots;
+    if (req > kK4vMaxSlots) return nullptr;
+    const uint32_t cap = std::bit_ceil(req);
+    if (cap < kK4vMinSlots || cap > kK4vMaxSlots) return nullptr;
+    const size_t bytes = static_cast<size_t>(cap) * sizeof(NgramK4VSlot);
+    auto* slots = static_cast<NgramK4VSlot*>(k4v_aligned_alloc(bytes, alignof(NgramK4VSlot)));
+    if (!slots) return nullptr;
+    std::memset(slots, 0, bytes);
+    auto* h = new (std::nothrow) NexusNgramK4VHandle();
+    if (!h) {
+        k4v_aligned_free(slots);
+        return nullptr;
+    }
+    h->slots = slots;
+    h->num_slots = cap;
+    h->set_mask = (cap >> 2) - 1u;
+    return h;
+}
+
+NEXUS_API void nexus_ngram_k4v_free(NexusNgramK4VHandle* h) {
+    delete h;
+}
+
+NEXUS_API void nexus_ngram_k4v_reset(NexusNgramK4VHandle* h, int32_t clear_table) {
+    if (!h) return;
+    h->tail_len = 0u;
+    std::memset(h->tail4, 0, sizeof(h->tail4));
+    if (clear_table != 0 && h->slots && h->num_slots > 0u) {
+        std::memset(h->slots, 0, static_cast<size_t>(h->num_slots) * sizeof(NgramK4VSlot));
+        h->slots_used = 0u;
+        h->clock = 0u;
+        h->updates = 0ull;
+        h->lookups = 0ull;
+        h->hits = 0ull;
+        h->evictions = 0ull;
+    }
+}
+
+NEXUS_API int32_t nexus_ngram_k4v_extend_one(NexusNgramK4VHandle* h, int64_t tok) {
+    if (!h || !h->slots) return -1;
+    if (!fits_i32(tok)) {
+        h->tail_len = 0u;
+        return 0;
+    }
+    const int32_t ti = static_cast<int32_t>(tok);
+    if (h->tail_len == 4u) {
+        h->update_key4(h->tail4, ti);
+        h->tail4[0] = h->tail4[1];
+        h->tail4[1] = h->tail4[2];
+        h->tail4[2] = h->tail4[3];
+        h->tail4[3] = ti;
+    } else {
+        h->tail4[h->tail_len++] = ti;
+    }
+    return 0;
+}
+
+NEXUS_API int32_t nexus_ngram_k4v_extend_batch(NexusNgramK4VHandle* h, const int64_t* toks, uint32_t count) {
+    if (!h || !h->slots || (count > 0u && !toks)) return -1;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const int32_t rc = nexus_ngram_k4v_extend_one(h, toks[i]);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+NEXUS_API int32_t nexus_ngram_k4v_lookup_top4(
+    const NexusNgramK4VHandle* h,
+    const int32_t* key4_or_null,
+    NexusNgramK4VTop4* out_top4
+) {
+    if (!h || !h->slots || !out_top4) return -1;
+    std::memset(out_top4, 0, sizeof(NexusNgramK4VTop4));
+    ++h->lookups;
+    const int32_t* kp = key4_or_null;
+    if (!kp) {
+        if (h->tail_len < 4u) return 0;
+        kp = h->tail4;
+    }
+    const NgramK4VSlot* s = h->find_slot(kp);
+    if (!s || s->used == 0u) return 0;
+    ++h->hits;
+    for (uint8_t j = 0u; j < s->used; ++j) {
+        out_top4->tokens[j] = s->val[j];
+        out_top4->counts[j] = s->cnt[j];
+        out_top4->recency[j] = s->recency[j];
+    }
+    out_top4->total_cnt = s->total_cnt;
+    out_top4->used = s->used;
+    return 1;
+}
+
+NEXUS_API int32_t nexus_ngram_k4v_propose(
+    const NexusNgramK4VHandle* h,
+    const int64_t* suffix_or_null,
+    uint32_t suffix_len,
+    uint32_t max_len,
+    uint32_t min_count,
+    float    min_conf,
+    int64_t* out_tokens,
+    uint32_t* out_len
+) {
+    if (!h || !h->slots || !out_len || (max_len > 0u && !out_tokens)) return -1;
+    *out_len = 0u;
+    if (max_len == 0u) return 0;
+
+    int32_t ctx[4]{};
+    if (suffix_or_null && suffix_len > 0u) {
+        if (suffix_len < 4u) return 0;
+        const uint32_t base = suffix_len - 4u;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (!fits_i32(suffix_or_null[base + i])) return 0;
+            ctx[i] = static_cast<int32_t>(suffix_or_null[base + i]);
+        }
+    } else {
+        if (h->tail_len < 4u) return 0;
+        std::memcpy(ctx, h->tail4, 4u * sizeof(int32_t));
+    }
+
+    const uint32_t eff_min_cnt = (min_count == 0u) ? 1u : min_count;
+    const float eff_min_conf = std::isfinite(min_conf) ? min_conf : 0.0f;
+    uint32_t produced = 0u;
+    for (uint32_t step = 0u; step < max_len; ++step) {
+        ++h->lookups;
+        const NgramK4VSlot* s = h->find_slot(ctx);
+        if (!s || s->used == 0u || s->total_cnt == 0u) break;
+        const uint16_t c0 = s->cnt[0];
+        if (static_cast<uint32_t>(c0) < eff_min_cnt) break;
+        const float conf = static_cast<float>(c0) / static_cast<float>(s->total_cnt);
+        if (eff_min_conf > 0.0f && conf < eff_min_conf) break;
+        ++h->hits;
+        const int32_t nxt = s->val[0];
+        out_tokens[produced++] = static_cast<int64_t>(nxt);
+        ctx[0] = ctx[1];
+        ctx[1] = ctx[2];
+        ctx[2] = ctx[3];
+        ctx[3] = nxt;
+    }
+    *out_len = produced;
+    return 0;
+}
+
+NEXUS_API void nexus_ngram_k4v_stats(const NexusNgramK4VHandle* h, NexusNgramK4VStats* out_stats) {
+    if (!h || !out_stats) return;
+    out_stats->num_slots = h->num_slots;
+    out_stats->slots_used = h->slots_used;
+    out_stats->table_bytes = static_cast<uint64_t>(h->num_slots) * static_cast<uint64_t>(sizeof(NgramK4VSlot));
+    out_stats->updates = h->updates;
+    out_stats->lookups = h->lookups;
+    out_stats->hits = h->hits;
+    out_stats->evictions = h->evictions;
 }
 
 } // extern "C"

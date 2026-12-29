@@ -39,7 +39,10 @@ public:
 
     OpenClDeviceSummary summary() const override;
     uint64_t capabilities() const noexcept override {
-        return kCapQuant | kCapBf16Io | kCapFusedFfn | kCapFfnChain | kCapAsyncSplit;
+        return kCapQuant | kCapBf16Io | kCapFusedFfn | kCapFfnChain | kCapAsyncSplit |
+               NEXUS_GPU_CAP_U32_BUF | NEXUS_GPU_CAP_BATCH_DECODE | NEXUS_GPU_CAP_TREE_MASK |
+               NEXUS_GPU_CAP_MLA | NEXUS_GPU_CAP_GROUPED_MOE |
+               NEXUS_GPU_CAP_IQ2_XXS | NEXUS_GPU_CAP_IQ3_S;
     }
 
     // Pre-decompose CSR escapes from a compact NX12 blob off the hot path (returns true if valid).
@@ -77,8 +80,10 @@ public:
     void remove_tensor(uint64_t tensor_id) noexcept override;
 
     // Portable OpenCL 2.0 quantized weight support:
-    //   qtype == 2 (`Q4_0`: 18 B / 32 weights)
-    //   qtype == 8 (`Q8_0`: 34 B / 32 weights)
+    //   qtype == 2  (`Q4_0`:    18 B / 32 weights)
+    //   qtype == 8  (`Q8_0`:    34 B / 32 weights)
+    //   qtype == 16 (`IQ2_XXS`: 66 B / 256 weights)
+    //   qtype == 21 (`IQ3_S`:  110 B / 256 weights)
     bool put_tensor_quant(uint64_t tensor_id,
                           int32_t qtype,
                           const uint8_t* data_ptr,

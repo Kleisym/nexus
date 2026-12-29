@@ -60,6 +60,7 @@ from .codecs import (
     _get_ffi,
     bf16_u16_to_f32,
     bf16_u16_to_f32_into,
+    cert_prune_hierarchical,
     cert_prune_hybrid,
     compute_kv_page_stats,
     decode_kv_page,
@@ -575,6 +576,22 @@ class DiskContextConfig:
         return replace(base, **kwargs) if kwargs else base
 
     @classmethod
+    def zero_ram_1m(cls, vault_dir: Optional[str | Path] = None, **kwargs: Any) -> DiskContextConfig:
+        """1M-token zero-RAM preset with disk_mmap metadata and hierarchical certified pruning."""
+        base = cls(
+            vault_dir=vault_dir,
+            kv_mode=MODE_BF16_EXACT,
+            page_size=64,
+            ram_pages=0,
+            l2_budget_mb=0.0,
+            eps_mass=1e-3,
+            use_cert_prune=True,
+            metadata_tier="disk_mmap",
+            compression_profile=PROFILE_FAST,
+        )
+        return replace(base, **kwargs) if kwargs else base
+
+    @classmethod
     def zero_ram_certified(
         cls, vault_dir: Optional[str | Path] = None, **kwargs: Any
     ) -> DiskContextConfig:
@@ -648,6 +665,182 @@ def _close_memmap(arr: Optional[np.ndarray]) -> None:
                 pass
 
 
+class _SuperBlockIndex:
+    """Two-level 64-page super-block geometry index with lazy dirty-block rebuild."""
+
+    SB_SIZE = 64
+
+    def __init__(self, num_kv_heads: int, head_dim: int) -> None:
+        self.H = int(num_kv_heads)
+        self.D = int(head_dim)
+        self.cap_sb = 0
+        self.num_sb = 0
+        self.dirty: set[int] = set()
+        self.k_mean: np.ndarray = np.empty((0, self.H, self.D), dtype=np.float32)
+        self.r_eff: np.ndarray = np.empty((0, self.H), dtype=np.float32)
+        self.k_min: np.ndarray = np.empty((0, self.H, self.D), dtype=np.float32)
+        self.k_max: np.ndarray = np.empty((0, self.H, self.D), dtype=np.float32)
+        self.rep_k: np.ndarray = np.empty((0, self.H, self.D), dtype=np.float32)
+        self.tokens: np.ndarray = np.empty((0,), dtype=np.uint32)
+        self.rep_len: np.ndarray = np.empty((0, self.H), dtype=np.uint32)
+
+    def _ensure_cap(self, need_sb: int) -> None:
+        if need_sb <= self.cap_sb:
+            return
+        new_cap = max(8, self.cap_sb if self.cap_sb > 0 else 8)
+        while new_cap < need_sb:
+            new_cap *= 2
+        old = self.num_sb
+        for name, tail_shape, dt in (
+            ("k_mean", (self.H, self.D), np.float32),
+            ("r_eff", (self.H,), np.float32),
+            ("k_min", (self.H, self.D), np.float32),
+            ("k_max", (self.H, self.D), np.float32),
+            ("rep_k", (self.H, self.D), np.float32),
+            ("tokens", (), np.uint32),
+            ("rep_len", (self.H,), np.uint32),
+        ):
+            arr = np.zeros((new_cap,) + tail_shape, dtype=dt)
+            if old > 0:
+                arr[:old] = getattr(self, name)[:old]
+            setattr(self, name, arr)
+        self.cap_sb = new_cap
+
+    def mark_page_dirty(self, page_idx: int) -> None:
+        if page_idx >= 0:
+            self.dirty.add(page_idx // self.SB_SIZE)
+
+    def mark_range_dirty_from(self, page_idx: int) -> None:
+        if page_idx < 0:
+            page_idx = 0
+        sb0 = page_idx // self.SB_SIZE
+        self.dirty = {s for s in self.dirty if s < sb0}
+        if sb0 < self.num_sb:
+            self.num_sb = sb0
+
+    def ensure_synced(self, meta: _MetadataTable, num_pages: int) -> int:
+        """Rebuild dirty full super-blocks covering ``[0 .. num_pages // 64)``."""
+        need_sb = int(num_pages) // self.SB_SIZE
+        if need_sb <= 0:
+            return 0
+        self._ensure_cap(need_sb)
+        if need_sb > self.num_sb:
+            for sb in range(self.num_sb, need_sb):
+                self.dirty.add(sb)
+            self.num_sb = need_sb
+        to_build = sorted(s for s in self.dirty if 0 <= s < need_sb)
+        if not to_build:
+            return need_sb
+
+        lib = _get_core_lib()
+        c_sb_fn = (
+            _get_ctypes_fn(
+                lib,
+                "nexus_kv_superblock_build_f32",
+                ctypes.c_int32,
+                [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                ],
+            )
+            if lib is not None and hasattr(lib, "nexus_kv_superblock_build_f32")
+            else None
+        )
+
+        for sb in to_build:
+            p0 = sb * self.SB_SIZE
+            p1 = min(int(meta.count), p0 + self.SB_SIZE)
+            if p1 <= p0:
+                self.tokens[sb] = np.uint32(0)
+                self.rep_len[sb] = np.uint32(0)
+                self.r_eff[sb] = np.float32(0.0)
+                self.k_mean[sb] = 0.0
+                self.k_min[sb] = 0.0
+                self.k_max[sb] = 0.0
+                self.rep_k[sb] = 0.0
+                self.dirty.discard(sb)
+                continue
+            pl = np.ascontiguousarray(meta.page_lens[p0:p1], dtype=np.uint32)
+            nz = np.nonzero(pl > 0)[0]
+            if nz.size == 0:
+                self.tokens[sb] = np.uint32(0)
+                self.rep_len[sb] = np.uint32(0)
+                self.r_eff[sb] = np.float32(0.0)
+                self.k_mean[sb] = 0.0
+                self.k_min[sb] = 0.0
+                self.k_max[sb] = 0.0
+                self.rep_k[sb] = 0.0
+                self.dirty.discard(sb)
+                continue
+            sb_tok = int(np.sum(pl, dtype=np.uint64))
+            self.tokens[sb] = np.uint32(sb_tok)
+            for h in range(self.H):
+                km_h = np.ascontiguousarray(meta.k_mean[p0:p1, h, :], dtype=np.float32)
+                re_h = np.ascontiguousarray(meta.r_eff[p0:p1, h], dtype=np.float32)
+                mn_h = np.ascontiguousarray(meta.k_min[p0:p1, h, :], dtype=np.float32)
+                mx_h = np.ascontiguousarray(meta.k_max[p0:p1, h, :], dtype=np.float32)
+                if c_sb_fn is not None:
+                    o_km = np.empty((1, self.D), dtype=np.float32)
+                    o_re = np.empty((1,), dtype=np.float32)
+                    o_mn = np.empty((1, self.D), dtype=np.float32)
+                    o_mx = np.empty((1, self.D), dtype=np.float32)
+                    o_rk = np.empty((1, self.D), dtype=np.float32)
+                    o_tk = np.empty((1,), dtype=np.uint32)
+                    o_rl = np.empty((1,), dtype=np.uint32)
+                    rc = int(
+                        c_sb_fn(
+                            km_h.ctypes.data,
+                            re_h.ctypes.data,
+                            mn_h.ctypes.data,
+                            mx_h.ctypes.data,
+                            pl.ctypes.data,
+                            int(p1 - p0),
+                            self.D,
+                            o_km.ctypes.data,
+                            o_re.ctypes.data,
+                            o_mn.ctypes.data,
+                            o_mx.ctypes.data,
+                            o_rk.ctypes.data,
+                            o_tk.ctypes.data,
+                            o_rl.ctypes.data,
+                        )
+                    )
+                    if rc == 0:
+                        self.k_mean[sb, h] = o_km[0]
+                        self.r_eff[sb, h] = o_re[0]
+                        self.k_min[sb, h] = o_mn[0]
+                        self.k_max[sb, h] = o_mx[0]
+                        self.rep_k[sb, h] = o_rk[0]
+                        self.rep_len[sb, h] = o_rl[0]
+                        continue
+                w = pl[nz].astype(np.float64)
+                km_nz = km_h[nz].astype(np.float64)
+                mean_h = (w[:, None] * km_nz).sum(axis=0) / float(sb_tok)
+                self.k_mean[sb, h] = mean_h.astype(np.float32)
+                self.k_min[sb, h] = mn_h[nz].min(axis=0)
+                self.k_max[sb, h] = mx_h[nz].max(axis=0)
+                dists = np.linalg.norm(km_nz - mean_h[None, :], axis=1)
+                self.r_eff[sb, h] = np.float32(np.max(dists + np.maximum(0.0, re_h[nz].astype(np.float64))))
+                # Representative page: largest len, breaking ties by closest centroid distance
+                rep_local = int(np.argmax(pl[nz].astype(np.float64) * 1e6 - dists))
+                self.rep_k[sb, h] = km_h[int(nz[rep_local])]
+                self.rep_len[sb, h] = pl[int(nz[rep_local])]
+            self.dirty.discard(sb)
+        return need_sb
+
+
 class _MetadataTable:
     """Growable per-page geometry & tier metadata backed by RAM or 1 packed aligned mmap file."""
 
@@ -684,6 +877,8 @@ class _MetadataTable:
         self.page_lens: np.ndarray = np.empty((0,), dtype=np.uint32)
         self.page_ids: np.ndarray = np.empty((0,), dtype=np.uint64)
         self.page_ids_list: list[int] = []
+        self._pid_to_idx: dict[int, int] = {}
+        self.sb_index = _SuperBlockIndex(self.H, self.D)
         self.page_tier: np.ndarray = np.empty((0,), dtype=np.uint8)
         self.page_codec: np.ndarray = np.empty((0,), dtype=np.uint8)
         self.has_stats: np.ndarray = np.empty((0,), dtype=np.uint8)
@@ -825,25 +1020,23 @@ class _MetadataTable:
         self.page_lens[idx] = np.uint32(num_tokens)
         self.page_ids[idx] = np.uint64(pid_int)
         self.page_ids_list.append(pid_int)
+        self._pid_to_idx[pid_int] = idx
         self.page_tier[idx] = np.uint8(tier)
         self.page_codec[idx] = np.uint8(codec_id)
         self.page_start_tok[idx] = np.uint64(start_tok)
         self.count += 1
+        self.sb_index.mark_page_dirty(idx)
         return idx
 
     def update_stats(self, page_id: int, codec_id: int, stats: dict[str, Any]) -> bool:
-        """Populate deferred page geometry stats and codec ID once async encode completes."""
+        """Populate deferred page geometry stats and codec ID in O(1) via ``_pid_to_idx``."""
         n = self.count
         if n <= 0:
             return False
         pid_int = int(page_id)
-        if self.page_ids_list[n - 1] == pid_int:
-            idx = n - 1
-        else:
-            try:
-                idx = self.page_ids_list.index(pid_int)
-            except ValueError:
-                return False
+        idx = self._pid_to_idx.get(pid_int)
+        if idx is None or idx >= n:
+            return False
         if "k_mean" in stats:
             self.k_mean[idx] = stats["k_mean"]
             self.r_sphere[idx] = stats["r_sphere"]
@@ -852,6 +1045,7 @@ class _MetadataTable:
             self.k_min[idx] = stats["k_min"]
             self.k_max[idx] = stats["k_max"]
             self.has_stats[idx] = np.uint8(1)
+            self.sb_index.mark_page_dirty(idx)
         self.page_codec[idx] = np.uint8(codec_id)
         return True
 
@@ -859,24 +1053,32 @@ class _MetadataTable:
         if self.count <= 0:
             raise IndexError("Metadata table is empty")
         self.count -= 1
-        return self.page_ids_list.pop()
+        pid = self.page_ids_list.pop()
+        self._pid_to_idx.pop(pid, None)
+        self.sb_index.mark_range_dirty_from(self.count)
+        return pid
 
     def truncate(self, new_count: int) -> None:
         nc = max(0, min(int(new_count), self.count))
+        for pid in self.page_ids_list[nc:]:
+            self._pid_to_idx.pop(pid, None)
         self.count = nc
         del self.page_ids_list[nc:]
+        self.sb_index.mark_range_dirty_from(nc)
 
     def remove_page_id(self, page_id: int) -> bool:
-        """Truncate table from first occurrence of an evicted ``page_id`` so no row dangles."""
+        """Truncate table from first occurrence of an evicted ``page_id`` in O(1) lookup."""
         n = self.count
         if n <= 0:
             return False
-        try:
-            first_idx = self.page_ids_list.index(int(page_id))
-        except ValueError:
+        first_idx = self._pid_to_idx.get(int(page_id))
+        if first_idx is None or first_idx >= n:
             return False
+        for pid in self.page_ids_list[first_idx:]:
+            self._pid_to_idx.pop(pid, None)
         self.count = first_idx
         del self.page_ids_list[first_idx:]
+        self.sb_index.mark_range_dirty_from(first_idx)
         return True
 
     @property
@@ -1112,6 +1314,8 @@ class DiskContextStore:
         self.total_attention_calls: int = 0
         self.streaming_batches_executed: int = 0
         self.native_attn_hits: int = 0
+        self.hierarchical_prune_calls: int = 0
+        self.last_sb_kept: int = 0
         self._pinned_prefix_hashes: list[bytes] = []
         self._closed = False
 
@@ -2302,11 +2506,37 @@ class DiskContextStore:
         if self.radix is not None:
             self.radix.save()
 
-    def attach_prefix_pages(self, page_ids: Sequence[int]) -> int:
-        """Attach already-persisted prefix pages from ``LbaKvVault``."""
+    def attach_prefix_pages(
+        self,
+        page_ids: Sequence[int],
+        *,
+        lazy_stats: Optional[bool] = None,
+    ) -> int:
+        """Attach already-persisted prefix pages from ``LbaKvVault`` (lazy stats avoids disk decode)."""
+        use_lazy = (
+            (not self.config.use_cert_prune) or (self.config.metadata_tier == "disk_mmap")
+            if lazy_stats is None
+            else bool(lazy_stats)
+        )
         attached_tokens = 0
         for pid_raw in page_ids:
             pid = int(pid_raw)
+            if use_lazy and hasattr(self.vault, "get_record"):
+                rec = self.vault.get_record(pid)
+                if rec is not None:
+                    start_tok = self._num_tokens
+                    self._meta.push(
+                        page_id=pid,
+                        num_tokens=rec.num_tokens,
+                        start_tok=start_tok,
+                        codec_id=rec.codec_id,
+                        tier=TIER_L3_DISK,
+                        stats=None,
+                    )
+                    self._num_tokens += rec.num_tokens
+                    attached_tokens += rec.num_tokens
+                    self.prefix_hits += 1
+                    continue
             frame = self.vault.read_page(pid)
             self.pages_read_from_disk += 1
             self.bytes_read_from_disk += frame.physical_bytes
@@ -2952,6 +3182,7 @@ class DiskContextStore:
                     self._meta.k_min[mi] = st_m["k_min"]
                     self._meta.k_max[mi] = st_m["k_max"]
                     self._meta.has_stats[mi] = np.uint8(1)
+                    self._meta.sb_index.mark_page_dirty(mi)
                     del k_m, _v_m
 
         tail_start_tok = self._num_tokens - self._tail_tokens if has_tail else self._num_tokens
@@ -2969,6 +3200,7 @@ class DiskContextStore:
         sealed_lens = self._meta.page_lens[:n_sealed]
 
         # Step 1: Pre-disk certified Hybrid Sphere+AABB pruning per (kv_h, hh, qi)
+        # Uses O(log N) np.searchsorted causal slicing + 2-level hierarchical pruning when n_full >= 256.
         per_kv_keep: dict[int, dict[tuple[int, int], set[int]]] = {}
         per_kv_union: dict[int, list[int]] = {}
         per_kv_tail: dict[int, bool] = {}
@@ -2986,20 +3218,21 @@ class DiskContextStore:
             for qi in range(Q):
                 t_q = q_positions[qi]
                 if causal:
-                    vis_idx = [pi for pi in range(n_sealed) if int(sealed_starts[pi]) <= t_q]
-                    full_vis = [
-                        pi
-                        for pi in vis_idx
-                        if int(sealed_starts[pi]) + int(sealed_lens[pi]) - 1 <= t_q
-                    ]
-                    boundary_vis = [
-                        pi
-                        for pi in vis_idx
-                        if int(sealed_starts[pi]) + int(sealed_lens[pi]) - 1 > t_q
-                    ]
+                    vis_end = int(np.searchsorted(sealed_starts, np.uint64(max(0, t_q)), side="right")) if t_q >= 0 else 0
+                    n_full = vis_end
+                    boundary_vis: list[int] = []
+                    while n_full > 0:
+                        lp = n_full - 1
+                        if int(sealed_starts[lp]) + int(sealed_lens[lp]) - 1 > t_q:
+                            boundary_vis.append(lp)
+                            n_full -= 1
+                        else:
+                            break
+                    if boundary_vis:
+                        boundary_vis.reverse()
                     tail_vis = has_tail and (tail_start_tok <= t_q)
                 else:
-                    full_vis = list(range(n_sealed))
+                    n_full = n_sealed
                     boundary_vis = []
                     tail_vis = has_tail
 
@@ -3007,11 +3240,58 @@ class DiskContextStore:
                     tail_needed_any = True
 
                 for hh in qheads:
-                    call_total_cand += len(full_vis)
+                    call_total_cand += n_full
                     if prune_eligible:
-                        self.total_page_queries += len(full_vis)
-                    if prune_eligible and len(full_vis) > 1:
-                        fv = np.asarray(full_vis, dtype=np.int64)
+                        self.total_page_queries += n_full
+                    if prune_eligible and n_full >= 256:
+                        num_sb_full = self._meta.sb_index.ensure_synced(self._meta, n_full)
+                        n_hier = num_sb_full * self._meta.sb_index.SB_SIZE
+                        kept_hier, sb_kept = cert_prune_hierarchical(
+                            q_hqd[hh, qi],
+                            self._meta.sb_index.k_mean[:num_sb_full, kv_h, :],
+                            self._meta.sb_index.r_eff[:num_sb_full, kv_h],
+                            self._meta.sb_index.k_min[:num_sb_full, kv_h, :],
+                            self._meta.sb_index.k_max[:num_sb_full, kv_h, :],
+                            self._meta.sb_index.tokens[:num_sb_full],
+                            self._meta.k_mean[:n_hier],
+                            self._meta.r_eff[:n_hier],
+                            self._meta.k_min[:n_hier],
+                            self._meta.k_max[:n_hier],
+                            self._meta.page_lens[:n_hier],
+                            sb_rep_k=self._meta.sb_index.rep_k[:num_sb_full, kv_h, :],
+                            sb_rep_lens=self._meta.sb_index.rep_len[:num_sb_full, kv_h],
+                            sb_size=self._meta.sb_index.SB_SIZE,
+                            page_size=self.page_size,
+                            eps_mass=eps,
+                            inv_sqrt_d=scale,
+                            kv_head=kv_h,
+                        )
+                        self.hierarchical_prune_calls += 1
+                        self.last_sb_kept = int(sb_kept)
+                        kept_sealed = kept_hier.tolist()
+                        if n_full > n_hier:
+                            rem_idx = np.arange(n_hier, n_full, dtype=np.int64)
+                            if rem_idx.size > 1:
+                                rem_kept = cert_prune_hybrid(
+                                    q_hqd[hh, qi],
+                                    self._meta.k_mean[rem_idx, kv_h, :],
+                                    self._meta.r_sphere[rem_idx, kv_h],
+                                    self._meta.r_quant[rem_idx, kv_h],
+                                    self._meta.k_min[rem_idx, kv_h, :],
+                                    self._meta.k_max[rem_idx, kv_h, :],
+                                    self._meta.page_lens[rem_idx],
+                                    page_size=self.page_size,
+                                    eps_mass=eps,
+                                    inv_sqrt_d=scale,
+                                )
+                                kept_sealed.extend(int(n_hier + k_i) for k_i in rem_kept.tolist())
+                            else:
+                                kept_sealed.extend(int(x) for x in rem_idx.tolist())
+                        pruned_here = n_full - len(kept_sealed)
+                        call_pruned += pruned_here
+                        self.pages_pruned_before_disk += pruned_here
+                    elif prune_eligible and n_full > 1:
+                        fv = np.arange(n_full, dtype=np.int64)
                         kept_local = cert_prune_hybrid(
                             q_hqd[hh, qi],
                             self._meta.k_mean[fv, kv_h, :],
@@ -3024,12 +3304,12 @@ class DiskContextStore:
                             eps_mass=eps,
                             inv_sqrt_d=scale,
                         )
-                        kept_sealed = [full_vis[int(k_i)] for k_i in kept_local.tolist()]
-                        pruned_here = len(full_vis) - len(kept_sealed)
+                        kept_sealed = [int(k_i) for k_i in kept_local.tolist()]
+                        pruned_here = n_full - len(kept_sealed)
                         call_pruned += pruned_here
                         self.pages_pruned_before_disk += pruned_here
                     else:
-                        kept_sealed = full_vis
+                        kept_sealed = list(range(n_full))
 
                     kset = set(kept_sealed) | set(boundary_vis)
                     keep_sets[(hh, qi)] = kset
@@ -3277,6 +3557,8 @@ class DiskContextStore:
             "cumulative_ssd_bypass_pct": round(self.cumulative_ssd_bypass_pct, 2),
             "streaming_batches_executed": self.streaming_batches_executed,
             "native_attn_hits": self.native_attn_hits,
+            "hierarchical_prune_calls": self.hierarchical_prune_calls,
+            "last_sb_kept": self.last_sb_kept,
         }
 
     # ------------------------------------------------------------------
@@ -3575,6 +3857,7 @@ class DiskContextStore:
             "total_attention_calls": self.total_attention_calls,
             "streaming_batches_executed": self.streaming_batches_executed,
             "native_attn_hits": self.native_attn_hits,
+            "hierarchical_prune_calls": self.hierarchical_prune_calls,
             "crc32_checks": vstats["crc32_checks"],
             "crc32_failures": vstats["crc32_failures"],
         }

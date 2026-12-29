@@ -1,9 +1,11 @@
 #pragma once
 
-/* Pure-C GPU Backend Plugin ABI v2 for NEXUS v38.0 HELIOS.
+/* Pure-C GPU Backend Plugin ABI v2/v3 for NEXUS v42.0 OMEGA.
  *
  * Strictly C-linkage POD structs and function pointers (zero C++ ABI / STL across DLL boundaries).
- * Plugins export:
+ * Plugins export (v3 preferred, v2 legacy fallback):
+ *   int32_t nexus_gpu_plugin_query_v3(uint32_t requested_abi, NexusGpuPluginVTableV3* out_vtable, void** out_ctx);
+ *   void    nexus_gpu_plugin_destroy_v3(void* ctx);
  *   int32_t nexus_gpu_plugin_query_v2(uint32_t requested_abi, NexusGpuPluginVTableV2* out_vtable, void** out_ctx);
  *   void    nexus_gpu_plugin_destroy_v2(void* ctx);
  */
@@ -16,6 +18,7 @@ extern "C" {
 #endif
 
 #define NEXUS_GPU_PLUGIN_ABI_VERSION_V2 2u
+#define NEXUS_GPU_PLUGIN_ABI_VERSION_V3 3u
 
 /* Capability bitmask flags returned by capabilities(). */
 #define NEXUS_GPU_CAP_QUANT       (1ull << 0)
@@ -24,6 +27,16 @@ extern "C" {
 #define NEXUS_GPU_CAP_FFN_CHAIN   (1ull << 3)
 #define NEXUS_GPU_CAP_ASYNC_SPLIT (1ull << 4)
 #define NEXUS_GPU_CAP_P2P_DIRECT  (1ull << 5)
+#define NEXUS_GPU_CAP_U32_BUF       (1ull << 6)
+#define NEXUS_GPU_CAP_BATCH_DECODE  (1ull << 7)
+#define NEXUS_GPU_CAP_TREE_MASK     (1ull << 8)
+#define NEXUS_GPU_CAP_MLA           (1ull << 9)
+#define NEXUS_GPU_CAP_GROUPED_MOE   (1ull << 10)
+#define NEXUS_GPU_CAP_IQ2_XXS       (1ull << 11)
+#define NEXUS_GPU_CAP_IQ3_S         (1ull << 12)
+#define NEXUS_GPU_CAP_CUDA_GRAPH    (1ull << 13)
+#define NEXUS_GPU_CAP_HIP_ROCM      (1ull << 14)
+#define NEXUS_GPU_CAP_SYCL_ONEAPI   (1ull << 15)
 
 typedef struct NexusGpuDeviceSummaryC {
     uint32_t available;
@@ -118,6 +131,168 @@ typedef struct NexusGpuPluginVTableV2 {
 
 typedef int32_t (*PfnNexusGpuPluginQueryV2)(uint32_t requested_abi, NexusGpuPluginVTableV2* out_vtable, void** out_ctx);
 typedef void (*PfnNexusGpuPluginDestroyV2)(void* ctx);
+
+/* ===== Append-only ABI v3 POD structs & VTable (v2 embedded at offset 0) ===== */
+
+typedef struct NexusGpuDeviceInfoC {
+    uint32_t index;
+    uint32_t compute_units;
+    char platform_name[128];
+    char device_name[128];
+    char vendor[64];
+    uint32_t max_clock_mhz;
+    uint32_t pci_bus_id;
+    uint64_t vram_total_bytes;
+    uint64_t max_alloc_bytes;
+    uint64_t capabilities;
+} NexusGpuDeviceInfoC;
+
+typedef struct NexusGpuTransformerLayerDescC {
+    uint64_t ln1_buf;
+    uint64_t ln2_buf;
+    uint64_t qkv_tid;
+    uint64_t qkv_bias_buf;
+    uint64_t q_tid;
+    uint64_t k_tid;
+    uint64_t v_tid;
+    uint64_t o_tid;
+    uint64_t qb_buf;
+    uint64_t kb_buf;
+    uint64_t vb_buf;
+    uint64_t gate_up_tid;
+    uint64_t gate_tid;
+    uint64_t up_tid;
+    uint64_t down_tid;
+    uint64_t kc_buf;
+    uint64_t vc_buf;
+} NexusGpuTransformerLayerDescC;
+
+typedef struct NexusGpuTransformerWorkDescC {
+    uint64_t d_x;
+    uint64_t d_norm;
+    uint64_t d_q;
+    uint64_t d_k;
+    uint64_t d_v;
+    uint64_t d_attn;
+    uint64_t d_gate;
+    uint64_t d_up;
+    uint64_t d_logits;
+    uint64_t final_norm_buf;
+    uint64_t lm_head_tid;
+    uint32_t H;
+    uint32_t F;
+    uint32_t V;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t max_seq;
+    float eps;
+    float rope_theta;
+} NexusGpuTransformerWorkDescC;
+
+typedef NexusGpuTransformerWorkDescC NexusGpuWorkDescC;
+
+typedef struct NexusGpuSpecBatchDescC {
+    uint32_t M_tokens;
+    uint32_t pos_start;
+    uint64_t d_pos_ids_u32;
+    uint64_t d_tree_mask_u32;
+    uint32_t flags;
+    uint32_t reserved;
+} NexusGpuSpecBatchDescC;
+
+typedef struct NexusGpuPluginVTableV3 {
+    NexusGpuPluginVTableV2 v2;
+    uint32_t v3_struct_size;
+    uint32_t v3_abi_version;
+
+    /* Device enumeration */
+    int32_t (*enumerate_devices)(void* ctx, NexusGpuDeviceInfoC* out_devs, uint32_t max_devs, uint32_t* out_count);
+
+    /* U32 device buffers (pos_ids, tree_mask, MoE routing tables) */
+    uint64_t (*create_u32_buffer)(void* ctx, size_t count, const uint32_t* init_or_null, char* err_buf, uint32_t err_cap);
+    int32_t (*write_u32_buffer)(void* ctx, uint64_t buf_id, size_t offset, const uint32_t* src, size_t count);
+    void (*destroy_u32_buffer)(void* ctx, uint64_t buf_id);
+
+    /* Device primitives */
+    int32_t (*linear_dev)(void* ctx, uint64_t tensor_id, uint64_t d_x_buf, uint64_t d_y_buf,
+                          uint32_t M, uint32_t N, uint32_t K, uint64_t d_bias_or_zero, int32_t add_to_y,
+                          char* err_buf, uint32_t err_cap);
+    int32_t (*rmsnorm_dev)(void* ctx, uint64_t d_x_buf, uint64_t d_w_buf, uint64_t d_out_buf,
+                           uint32_t M, uint32_t H, float eps);
+    int32_t (*rope_and_kv_write_dev)(void* ctx, uint64_t d_q_buf, uint64_t d_k_buf, uint64_t d_v_buf,
+                                     uint64_t d_kcache_buf, uint64_t d_vcache_buf,
+                                     uint32_t M, uint32_t pos_start,
+                                     uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+                                     uint32_t max_seq, float rope_theta);
+    int32_t (*gqa_attention_dev)(void* ctx, uint64_t d_q_buf, uint64_t d_kcache_buf, uint64_t d_vcache_buf,
+                                 uint64_t d_out_buf, uint32_t M, uint32_t pos_start,
+                                 uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim, uint32_t max_seq);
+    int32_t (*silu_mul_dev)(void* ctx, uint64_t d_gate_buf, uint64_t d_up_buf, uint64_t d_out_buf, uint32_t total_elems);
+    int32_t (*add_inplace_dev)(void* ctx, uint64_t d_dst_buf, uint64_t d_src_buf, uint32_t total_elems);
+    int32_t (*argmax_rows_dev)(void* ctx, uint64_t d_logits_buf, uint32_t M, uint32_t V, int32_t* out_ids);
+
+    /* Fused FFN block & chain entrypoints */
+    int32_t (*ffn_block_quant_f32)(void* ctx, uint64_t d_norm_w_buf, const float* norm_w_host,
+                                   uint64_t gate_tid, uint64_t up_tid, uint64_t down_tid,
+                                   const float* x_f32, float* y_f32, uint32_t M, uint32_t H, uint32_t F,
+                                   float eps, char* err_buf, uint32_t err_cap);
+    int32_t (*ffn_block_bf16_x12_f32)(void* ctx, uint64_t d_norm_w_buf, const float* norm_w_host,
+                                      uint64_t gate_tid, uint64_t up_tid, uint64_t down_tid,
+                                      const float* x_f32, float* y_f32, uint32_t M, uint32_t H, uint32_t F,
+                                      float eps, char* err_buf, uint32_t err_cap);
+    int32_t (*ffn_block_bf16_x12_bf16io)(void* ctx, uint64_t d_norm_w_buf, const float* norm_w_host,
+                                         uint64_t gate_tid, uint64_t up_tid, uint64_t down_tid,
+                                         const uint16_t* x_bf16, uint16_t* y_bf16, uint32_t M, uint32_t H, uint32_t F,
+                                         float eps, char* err_buf, uint32_t err_cap);
+    int32_t (*ffn_block_quant_dev)(void* ctx, uint64_t d_norm_w_buf,
+                                   uint64_t gate_tid, uint64_t up_tid, uint64_t down_tid,
+                                   uint64_t d_x_buf, uint64_t d_y_buf, uint32_t M, uint32_t H, uint32_t F,
+                                   float eps, char* err_buf, uint32_t err_cap);
+    int32_t (*ffn_block_bf16_x12_dev_bf16)(void* ctx, uint64_t d_norm_w_buf,
+                                           uint64_t gate_tid, uint64_t up_tid, uint64_t down_tid,
+                                           uint64_t d_x_bf16, uint64_t d_y_bf16, uint32_t M, uint32_t H, uint32_t F,
+                                           float eps, char* err_buf, uint32_t err_cap);
+    int32_t (*ffn_chain_quant_f32)(void* ctx, uint32_t num_layers, const uint64_t* d_norm_w_bufs,
+                                   const float* const* norm_w_hosts,
+                                   const uint64_t* gate_tids, const uint64_t* up_tids, const uint64_t* down_tids,
+                                   const float* x_f32, float* y_f32, uint32_t M, uint32_t H, uint32_t F,
+                                   float eps, char* err_buf, uint32_t err_cap);
+
+    /* Transformer decode, speculative tree verify, absorbed MLA, grouped MoE */
+    int32_t (*decode_layers_dev)(void* ctx, const NexusGpuTransformerLayerDescC* layers, uint32_t n_layers,
+                                 const NexusGpuTransformerWorkDescC* ws, uint32_t M, uint32_t pos_start,
+                                 int32_t io_bf16, char* err_buf, uint32_t err_cap);
+    int32_t (*transformer_forward_argmax)(void* ctx, const NexusGpuTransformerLayerDescC* layers, uint32_t n_layers,
+                                          const NexusGpuTransformerWorkDescC* ws, const float* x_host_f32,
+                                          uint32_t M, uint32_t pos_start, int32_t only_last_logits,
+                                          int32_t* out_ids, char* err_buf, uint32_t err_cap);
+    int32_t (*decode_layers_batch_dev)(void* ctx, const NexusGpuTransformerLayerDescC* layers, uint32_t n_layers,
+                                       const NexusGpuTransformerWorkDescC* ws, const NexusGpuSpecBatchDescC* batch,
+                                       char* err_buf, uint32_t err_cap);
+    int32_t (*spec_verify_forward_dev)(void* ctx, const NexusGpuTransformerLayerDescC* layers, uint32_t n_layers,
+                                       const NexusGpuTransformerWorkDescC* ws, const NexusGpuSpecBatchDescC* batch,
+                                       const float* x_host_f32, const uint32_t* pos_ids_or_null,
+                                       const uint32_t* tree_mask_or_null, float* out_logits_or_null,
+                                       int32_t* out_ids_or_null, char* err_buf, uint32_t err_cap);
+    int32_t (*mla_attend_dev)(void* ctx, uint64_t d_q_nope, uint64_t d_q_pe,
+                              uint64_t d_ckv, uint64_t d_kpe, uint64_t d_out,
+                              uint32_t M, uint32_t pos_start, uint32_t n_heads,
+                              uint32_t d_latent, uint32_t d_rope, uint32_t max_seq,
+                              float scale, uint64_t d_tree_mask_u32, int32_t io_bf16,
+                              char* err_buf, uint32_t err_cap);
+    int32_t (*moe_grouped_ffn_dev)(void* ctx, uint64_t gate_stack_tid, uint64_t up_stack_tid,
+                                   uint64_t down_stack_tid, uint64_t d_x, uint64_t d_y,
+                                   uint64_t d_expert_ids, uint64_t d_expert_offsets,
+                                   uint64_t d_token_idx, uint64_t d_tok_assign_idx,
+                                   uint64_t d_routing_weights, uint32_t M, uint32_t H, uint32_t F,
+                                   uint32_t n_active_experts, uint32_t top_k,
+                                   uint32_t max_toks_per_expert, int32_t add_to_y,
+                                   char* err_buf, uint32_t err_cap);
+} NexusGpuPluginVTableV3;
+
+typedef int32_t (*PfnNexusGpuPluginQueryV3)(uint32_t requested_abi, NexusGpuPluginVTableV3* out_vtable, void** out_ctx);
+typedef void (*PfnNexusGpuPluginDestroyV3)(void* ctx);
 
 #ifdef __cplusplus
 }

@@ -55,6 +55,11 @@ typedef enum NexusQuantType {
     NEXUS_QTYPE_Q4_0     = 2,
     NEXUS_QTYPE_Q8_0     = 8,
     NEXUS_QTYPE_Q4_K     = 12,
+    NEXUS_QTYPE_Q6_K     = 14,
+    NEXUS_QTYPE_IQ2_XXS  = 16,
+    NEXUS_QTYPE_IQ2_XS   = 17,
+    NEXUS_QTYPE_IQ1_S    = 19,
+    NEXUS_QTYPE_IQ3_S    = 21,
     NEXUS_QTYPE_IQ4_XS   = 23,
     NEXUS_QTYPE_Q4_0_4X4 = 100
 } NexusQuantType;
@@ -859,6 +864,11 @@ typedef enum NexusGgmlType {
     NEXUS_GGML_TYPE_Q4_0     = 2,
     NEXUS_GGML_TYPE_Q8_0     = 8,
     NEXUS_GGML_TYPE_Q4_K     = 12,
+    NEXUS_GGML_TYPE_Q6_K     = 14,
+    NEXUS_GGML_TYPE_IQ2_XXS  = 16,
+    NEXUS_GGML_TYPE_IQ2_XS   = 17,
+    NEXUS_GGML_TYPE_IQ1_S    = 19,
+    NEXUS_GGML_TYPE_IQ3_S    = 21,
     NEXUS_GGML_TYPE_IQ4_XS   = 23,
     NEXUS_GGML_TYPE_BF16     = 30,
     NEXUS_GGML_TYPE_Q4_0_4X4 = 100
@@ -1414,6 +1424,7 @@ NEXUS_API int32_t nexus_zexp_compact_attend_page_gqa_f32_u64(
 #define NEXUS_TREE_SRC_HYPER_NG  (1u << 1)
 #define NEXUS_TREE_SRC_JACOBI    (1u << 2)
 #define NEXUS_TREE_SRC_HEAD_TOPK (1u << 3)
+#define NEXUS_TREE_SRC_NGRAM_K4V (1u << 4)
 
 typedef struct NexusSpecTreeBuf {
     int32_t  token_ids[64];
@@ -1868,6 +1879,11 @@ typedef enum NexusMoeExpertFmt {
     NEXUS_MOE_FMT_Q4_0     = 2,
     NEXUS_MOE_FMT_Q8_0     = 8,
     NEXUS_MOE_FMT_Q4_K     = 12,
+    NEXUS_MOE_FMT_Q6_K     = 14,
+    NEXUS_MOE_FMT_IQ2_XXS  = 16,
+    NEXUS_MOE_FMT_IQ2_XS   = 17,
+    NEXUS_MOE_FMT_IQ1_S    = 19,
+    NEXUS_MOE_FMT_IQ3_S    = 21,
     NEXUS_MOE_FMT_IQ4_XS   = 23,
     NEXUS_MOE_FMT_Q4_0_4X4 = 100,
     NEXUS_MOE_FMT_BF16_X12 = 112
@@ -2064,6 +2080,426 @@ NEXUS_API int32_t nexus_ggml_try_mla_absorbed_attn_f32(
     uint32_t tree_prefix_len,
     const uint64_t* tree_anc_masks_or_null,
     float* out_lat_f32
+);
+
+/* =========================================================================
+ * NEXUS v42.0 OMEGA Append-Only C-ABI Extensions
+ * ========================================================================= */
+
+/* (1) Direct GGML MUL_MAT_ID & Paged/SSD Disk-KV/Disk-MLA FlashAttention */
+#define NEXUS_FA_OUT_LAYOUT_HQ_NQ_D 0u
+#define NEXUS_FA_OUT_LAYOUT_NQ_HQ_D 1u
+
+NEXUS_API int32_t nexus_ggml_try_mul_mat_id_f32(
+    int32_t ggml_w_type,
+    const void* w_3d,
+    uint64_t expert_stride_bytes,
+    uint32_t num_experts,
+    uint32_t N,
+    uint32_t K,
+    const float* x_f32,
+    uint32_t x_n_expert,
+    uint32_t M,
+    const int32_t* ids,
+    uint32_t top_k,
+    uint32_t ids_row_stride_i32,
+    float* out_f32
+);
+
+NEXUS_API int32_t nexus_ggml_try_flash_attn_disk_kv_f32(
+    const NexusDiskSlabHandle* slab,
+    const NexusDiskPageDesc64* pages,
+    uint32_t num_pages,
+    const uint64_t* page_q_mask_or_null,
+    const float* q_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t head_dim,
+    float scale,
+    float max_bias,
+    float logit_softcap,
+    int32_t causal,
+    uint32_t out_layout,
+    float* out_f32,
+    uint64_t* out_bytes_read_or_null,
+    uint64_t* out_crc_checks_or_null,
+    uint64_t* out_crc_fail_page_or_null
+);
+
+NEXUS_API int32_t nexus_ggml_try_flash_attn_disk_mla_f32(
+    const NexusDiskSlabHandle* slab,
+    const NexusDiskPageDesc64* pages,
+    uint32_t num_pages,
+    const uint64_t* page_q_mask_or_null,
+    const float* q_abs_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_q_tokens,
+    uint32_t d_c,
+    uint32_t d_rope,
+    float scale,
+    float max_bias,
+    float logit_softcap,
+    int32_t causal,
+    uint32_t out_layout,
+    float* out_lat_f32,
+    uint64_t* out_bytes_read_or_null,
+    uint64_t* out_crc_checks_or_null,
+    uint64_t* out_crc_fail_page_or_null
+);
+
+NEXUS_API int32_t nexus_ggml_try_flash_attn_paged_f32(
+    const float* q_f32,
+    const void* k_pool,
+    const uint16_t* k_scales_f16_or_null,
+    const void* v_pool,
+    const uint16_t* v_scales_f16_or_null,
+    int32_t kv_dtype,
+    int32_t is_fwht,
+    const uint32_t* page_table_or_null,
+    const float* k_means_or_null,
+    const float* r_pages_or_null,
+    const float* k_mins_or_null,
+    const float* k_maxs_or_null,
+    const uint32_t* page_lens_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t num_pages,
+    uint32_t num_phys_pages,
+    uint32_t page_size,
+    uint32_t head_dim,
+    float scale,
+    float max_bias,
+    float logit_softcap,
+    float eps_mass,
+    const int64_t* q_positions_or_null,
+    int32_t causal,
+    uint32_t out_layout,
+    float* out_f32,
+    uint64_t* out_total_kept_pages_or_null
+);
+
+/* (2) L1/L2-Resident NgramMapK4V Drafter (zero weights, zero hot-path alloc) */
+typedef struct NexusNgramK4VHandle NexusNgramK4VHandle;
+
+typedef struct NexusNgramK4VTop4 {
+    int32_t  tokens[4];
+    uint16_t counts[4];
+    uint16_t total_cnt;
+    uint32_t recency[4];
+    uint8_t  used;
+    uint8_t  pad[3];
+} NexusNgramK4VTop4;
+
+typedef struct NexusNgramK4VStats {
+    uint32_t num_slots;
+    uint32_t slots_used;
+    uint64_t table_bytes;
+    uint64_t updates;
+    uint64_t lookups;
+    uint64_t hits;
+    uint64_t evictions;
+} NexusNgramK4VStats;
+
+NEXUS_API NexusNgramK4VHandle* nexus_ngram_k4v_create(uint32_t num_slots);
+NEXUS_API void    nexus_ngram_k4v_free(NexusNgramK4VHandle* h);
+NEXUS_API void    nexus_ngram_k4v_reset(NexusNgramK4VHandle* h, int32_t clear_table);
+NEXUS_API int32_t nexus_ngram_k4v_extend_one(NexusNgramK4VHandle* h, int64_t tok);
+NEXUS_API int32_t nexus_ngram_k4v_extend_batch(NexusNgramK4VHandle* h, const int64_t* toks, uint32_t count);
+NEXUS_API int32_t nexus_ngram_k4v_lookup_top4(
+    const NexusNgramK4VHandle* h,
+    const int32_t* key4_or_null,
+    NexusNgramK4VTop4* out_top4
+);
+NEXUS_API int32_t nexus_ngram_k4v_propose(
+    const NexusNgramK4VHandle* h,
+    const int64_t* suffix_or_null,
+    uint32_t suffix_len,
+    uint32_t max_len,
+    uint32_t min_count,
+    float    min_conf,
+    int64_t* out_tokens,
+    uint32_t* out_len
+);
+NEXUS_API void    nexus_ngram_k4v_stats(const NexusNgramK4VHandle* h, NexusNgramK4VStats* out_stats);
+
+/* (3) Exact CoW / Rank-1 Reversible Recurrent State Manager (Linear Attn / Gated DeltaNet / Conv1D) */
+typedef enum NexusSsmRollbackMode {
+    NEXUS_SSM_MODE_HYBRID_EXACT  = 0,
+    NEXUS_SSM_MODE_BIT_EXACT_COW = 1,
+    NEXUS_SSM_MODE_INVERSE_ONLY  = 2
+} NexusSsmRollbackMode;
+
+#define NEXUS_SSM_RC_OK              0
+#define NEXUS_SSM_RC_COW_BUDGET_FULL 1
+#define NEXUS_SSM_RC_SINGULAR_ALPHA  -3
+
+typedef struct NexusSsmSpecConfig {
+    uint32_t num_layers;
+    uint32_t num_heads;
+    uint32_t d_k;
+    uint32_t d_v;
+    uint32_t conv_dim;
+    uint32_t conv_width;
+    uint32_t max_draft_k;
+    uint32_t alpha_is_vector;
+    int32_t  mode;
+    float    alpha_min;
+    float    prod_alpha_min;
+    uint64_t cow_budget_bytes;
+} NexusSsmSpecConfig;
+
+typedef struct NexusSsmSpecStats {
+    uint64_t full_state_bytes;
+    uint64_t delta_log_bytes;
+    uint64_t cow_bytes_used;
+    uint64_t cow_bytes_peak;
+    uint64_t waves_total;
+    uint64_t inv_head_rollbacks;
+    uint64_t cow_head_rollbacks;
+    uint64_t replay_head_rollbacks;
+    uint64_t zero_copy_commits;
+    float    max_cond_amp;
+    float    mem_reduction_ratio;
+} NexusSsmSpecStats;
+
+typedef struct NexusSsmSpecHandle NexusSsmSpecHandle;
+
+NEXUS_API NexusSsmSpecHandle* nexus_ssm_spec_create(const NexusSsmSpecConfig* cfg);
+NEXUS_API void    nexus_ssm_spec_free(NexusSsmSpecHandle* h);
+NEXUS_API int32_t nexus_ssm_spec_begin_wave(NexusSsmSpecHandle* h);
+NEXUS_API int32_t nexus_ssm_spec_step_rank1_f32(
+    NexusSsmSpecHandle* h,
+    uint32_t layer_idx,
+    float* state_h_dk_dv,
+    const float* alpha_or_vec,
+    const float* k_h_dk,
+    const float* w_h_dv,
+    float* conv_state_or_null,
+    const float* conv_in_or_null
+);
+NEXUS_API int32_t nexus_ssm_spec_step_deltanet_f32(
+    NexusSsmSpecHandle* h,
+    uint32_t layer_idx,
+    float* state_h_dk_dv,
+    const float* alpha_or_vec,
+    const float* beta_h,
+    const float* k_h_dk,
+    const float* v_h_dv,
+    float* conv_state_or_null,
+    const float* conv_in_or_null,
+    float* out_w_h_dv_or_null
+);
+NEXUS_API int32_t nexus_ssm_spec_rollback_layer_f32(
+    NexusSsmSpecHandle* h,
+    uint32_t layer_idx,
+    uint32_t target_step,
+    float* state_h_dk_dv,
+    float* conv_state_or_null
+);
+NEXUS_API int32_t nexus_ssm_spec_commit(NexusSsmSpecHandle* h, uint32_t accepted_steps);
+NEXUS_API void    nexus_ssm_spec_stats(const NexusSsmSpecHandle* h, NexusSsmSpecStats* out_stats);
+
+/* (4) Cost-Aware Online Micro-Bench Auto-Router (AdaptiveSpecRouter) */
+typedef enum NexusSpecStrategy {
+    NEXUS_SPEC_STRAT_BYPASS             = 0,
+    NEXUS_SPEC_STRAT_NGRAM_K4V          = 1,
+    NEXUS_SPEC_STRAT_SAM                = 2,
+    NEXUS_SPEC_STRAT_SELF_SPEC_MTP_TREE = 3
+} NexusSpecStrategy;
+
+typedef enum NexusHwTier {
+    NEXUS_HW_TIER_AUTO           = 0,
+    NEXUS_HW_TIER_WEAK_CPU_EDGE  = 1,
+    NEXUS_HW_TIER_DESKTOP_CPU    = 2,
+    NEXUS_HW_TIER_GPU_OR_HIGH_BW = 3
+} NexusHwTier;
+
+typedef enum NexusModelArchClass {
+    NEXUS_ARCH_DENSE                  = 0,
+    NEXUS_ARCH_MOE                    = 1,
+    NEXUS_ARCH_HYBRID_SSM_NO_ROLLBACK = 2,
+    NEXUS_ARCH_HYBRID_SSM_REVERSIBLE  = 3
+} NexusModelArchClass;
+
+typedef struct NexusSpecRouterConfig {
+    int32_t  hw_tier;
+    int32_t  arch_class;
+    uint32_t has_mtp_or_self_drafter;
+    uint64_t ssm_state_bytes;
+    uint32_t max_draft_k;
+    float    min_net_speedup;
+    float    ema_decay;
+    uint32_t canary_base_cooldown;
+    uint32_t canary_max_cooldown;
+} NexusSpecRouterConfig;
+
+typedef struct NexusSpecRouterDecision {
+    int32_t  strategy;
+    uint32_t recommended_k;
+    int32_t  regime;
+    int32_t  is_probe;
+    float    expected_speedup;
+    float    ema_t_ar_m1_ms;
+    float    ema_accept_len;
+} NexusSpecRouterDecision;
+
+typedef struct NexusSpecArmTelemetry {
+    float    ema_t_draft_ms;
+    float    ema_t_verify_ms;
+    float    ema_t_rollback_ms;
+    float    ema_accept_len;
+    float    net_speedup;
+    uint32_t pulls;
+    uint32_t blacklisted;
+} NexusSpecArmTelemetry;
+
+typedef struct NexusSpecRouterTelemetry {
+    NexusSpecArmTelemetry arms[4];
+    int32_t  active_strategy;
+    int32_t  detected_hw_tier;
+    float    ema_t_ar_m1_ms;
+    uint32_t demotions;
+    uint32_t promotions;
+    uint32_t bypass_steps;
+} NexusSpecRouterTelemetry;
+
+typedef struct NexusSpecRouterHandle NexusSpecRouterHandle;
+
+NEXUS_API NexusSpecRouterHandle* nexus_spec_router_create(const NexusSpecRouterConfig* cfg);
+NEXUS_API void    nexus_spec_router_free(NexusSpecRouterHandle* h);
+NEXUS_API void    nexus_spec_router_reset(NexusSpecRouterHandle* h, int32_t keep_calibration);
+NEXUS_API int32_t nexus_spec_router_decide(
+    NexusSpecRouterHandle* h,
+    uint32_t remaining_tokens,
+    NexusSpecRouterDecision* out_dec
+);
+NEXUS_API int32_t nexus_spec_router_observe(
+    NexusSpecRouterHandle* h,
+    int32_t  strategy,
+    uint32_t draft_k,
+    uint32_t accepted_k,
+    uint32_t emitted_tokens,
+    float    t_draft_ms,
+    float    t_verify_ms,
+    float    t_rollback_ms
+);
+NEXUS_API void    nexus_spec_router_telemetry(
+    const NexusSpecRouterHandle* h,
+    NexusSpecRouterTelemetry* out_tel
+);
+
+/* (5) PrefixSlotVault (NXPS4200) & Two-Level 1M+ Hierarchical Certified Pruning */
+#define NEXUS_PS_CODEC_RAW         0u
+#define NEXUS_PS_CODEC_NXST3301    1u
+#define NEXUS_PS_CODEC_DELTA_BP_P5 4u
+#define NEXUS_PS_CODEC_NXAR_V9     5u
+
+#pragma pack(push, 1)
+typedef struct NexusPrefixSlotHeader {
+    char     magic[8];
+    uint16_t version;
+    uint16_t flags;
+    uint32_t page_size;
+    uint32_t num_layers;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint8_t  kv_mode_id;
+    uint8_t  ssm_codec_id;
+    uint16_t reserved;
+    uint8_t  slot_hash[16];
+    uint8_t  parent_hash[16];
+    uint8_t  model_fp_hash[16];
+    uint64_t prefix_tokens;
+    uint64_t parent_tokens;
+    uint32_t delta_blocks;
+    uint32_t tail_tokens;
+    uint64_t ssm_raw_bytes;
+    uint64_t ssm_comp_bytes;
+    uint64_t ssm_slab_off;
+    uint32_t ssm_crc32;
+    uint32_t header_crc32;
+    uint32_t body_crc32;
+    uint32_t body_bytes;
+} NexusPrefixSlotHeader;
+#pragma pack(pop)
+
+NEXUS_API int64_t nexus_prefix_slot_encode_state(
+    const uint8_t* src,
+    uint64_t src_bytes,
+    uint32_t min_gain_pct,
+    uint32_t allow_nxar_v9,
+    uint8_t* dst,
+    uint64_t dst_cap,
+    uint8_t* out_codec_id,
+    uint32_t* out_raw_crc32
+);
+
+NEXUS_API int32_t nexus_prefix_slot_decode_state(
+    const uint8_t* src,
+    uint64_t src_bytes,
+    uint8_t codec_id,
+    uint32_t expected_raw_crc32,
+    int32_t verify_crc,
+    uint8_t* dst,
+    uint64_t dst_cap,
+    uint64_t* out_bytes
+);
+
+NEXUS_API int32_t nexus_prefix_chain_blake2b128(
+    const uint8_t root_hash[16],
+    const int64_t* token_ids,
+    uint64_t num_tokens,
+    uint32_t page_size,
+    uint8_t* out_block_hashes_16b,
+    uint32_t* out_num_blocks
+);
+
+NEXUS_API int32_t nexus_kv_superblock_build_f32(
+    const float* page_k_means,
+    const float* page_r_eff,
+    const float* page_k_mins,
+    const float* page_k_maxs,
+    const uint32_t* page_lens,
+    uint32_t n_pages,
+    uint32_t head_dim,
+    float* out_sb_k_mean,
+    float* out_sb_r_eff,
+    float* out_sb_k_min,
+    float* out_sb_k_max,
+    float* out_sb_rep_k,
+    uint32_t* out_sb_tokens,
+    uint32_t* out_sb_rep_len
+);
+
+NEXUS_API int32_t nexus_attn_cert_prune_hierarchical_f32(
+    const float* q_f32,
+    const float* sb_k_means,
+    const float* sb_r_eff,
+    const float* sb_k_mins,
+    const float* sb_k_maxs,
+    const float* sb_rep_k_or_null,
+    const uint32_t* sb_tokens,
+    const uint32_t* sb_rep_lens_or_null,
+    uint32_t num_sb,
+    uint32_t sb_size,
+    const float* page_k_means,
+    const float* page_r_eff,
+    const float* page_k_mins,
+    const float* page_k_maxs,
+    const uint32_t* page_lens,
+    uint32_t num_pages,
+    uint32_t page_vec_stride,
+    uint32_t page_scalar_stride,
+    uint32_t head_dim,
+    uint32_t page_size,
+    float inv_sqrt_d,
+    float eps_mass,
+    uint32_t* out_keep_pages,
+    uint32_t* out_sb_kept_or_null
 );
 
 #ifdef __cplusplus

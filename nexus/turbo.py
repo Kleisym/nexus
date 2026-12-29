@@ -19,6 +19,7 @@ from typing import Any, Callable, Optional, Sequence
 import numpy as np
 
 from . import native_ffi as _ffi
+from .core.ngram_k4v import NgramMapK4VDrafter
 from .core.sam_drafter import SuffixAutomatonDrafter
 from .core.self_spec import (
     LayerSkipSelfDrafter,
@@ -27,6 +28,8 @@ from .core.self_spec import (
     PrecisionTierSelfDrafter,
     SelfDraftProposal,
 )
+from .core.spec_router import AdaptiveSpecRouter, HwTier, ModelArchClass, SpecStrategy
+from .core.ssm_spec import SsmSpecStateManager
 from .core.verify import SpecTree, verify_tree_exact_v2
 
 
@@ -250,19 +253,45 @@ class SelfSpeculativeEngine:
         *,
         max_draft: int = 4,
         enable_sam: bool = True,
+        enable_ngram_k4v: bool = True,
+        ngram_k4v_slots: int = 4096,
         has_recurrent_state: bool = False,
         ssm_state_bytes: int = 0,
         ssm_rollback_capable: bool = False,
+        ssm_manager: Optional[SsmSpecStateManager] = None,
         min_net_speedup: float = 1.04,
+        hw_tier: int = int(HwTier.AUTO),
+        arch_class: Optional[int] = None,
     ) -> None:
         self.drafter = drafter
         self.max_draft = max(1, int(max_draft))
         self.enable_sam = bool(enable_sam)
+        self.enable_ngram_k4v = bool(enable_ngram_k4v)
         self.has_recurrent_state = bool(has_recurrent_state)
         self.ssm_state_bytes = max(0, int(ssm_state_bytes))
-        self.ssm_rollback_capable = bool(ssm_rollback_capable)
+        self.ssm_manager = ssm_manager
+        self.ssm_rollback_capable = bool(ssm_rollback_capable or (ssm_manager is not None))
         self.min_net_speedup = float(min_net_speedup)
         self.sam = SuffixAutomatonDrafter() if enable_sam else None
+        self.ngram_k4v: Optional[NgramMapK4VDrafter] = (
+            NgramMapK4VDrafter(num_slots=int(ngram_k4v_slots)) if enable_ngram_k4v else None
+        )
+        if arch_class is not None:
+            eff_arch_class = int(arch_class)
+        elif self.has_recurrent_state and self.ssm_rollback_capable:
+            eff_arch_class = int(ModelArchClass.HYBRID_SSM_REVERSIBLE)
+        elif self.has_recurrent_state:
+            eff_arch_class = int(ModelArchClass.HYBRID_SSM_NO_ROLLBACK)
+        else:
+            eff_arch_class = int(ModelArchClass.DENSE)
+        self.spec_router = AdaptiveSpecRouter(
+            hw_tier=int(hw_tier),
+            arch_class=eff_arch_class,
+            has_mtp_or_self_drafter=(drafter is not None),
+            ssm_state_bytes=self.ssm_state_bytes,
+            max_draft_k=self.max_draft,
+            min_net_speedup=self.min_net_speedup,
+        )
         self.ema_m1_ms: float = 0.0
         self.ema_verify_ms: float = 0.0
         self.ema_emitted: float = 1.0
@@ -304,42 +333,67 @@ class SelfSpeculativeEngine:
         h_penultimate: Optional[np.ndarray],
         temperature: float,
         rng: np.random.Generator,
-    ) -> tuple[SelfDraftProposal, bool]:
+        preferred_strategy: Optional[SpecStrategy] = None,
+    ) -> tuple[SelfDraftProposal, bool, bool]:
         k = min(self.max_draft, rem)
         if k <= 0 or not seq:
-            return SelfDraftProposal(tokens=[], strategy="none"), False
+            return SelfDraftProposal(tokens=[], strategy="none"), False, False
+
+        # On weak CPUs / router NGRAM_K4V selection, prefer ultra-cheap L1/L2 4-gram lookup first.
+        if preferred_strategy == SpecStrategy.NGRAM_K4V and self.ngram_k4v is not None:
+            k4v_cand = self.ngram_k4v.propose(seq, max_len=k)
+            if k4v_cand:
+                return SelfDraftProposal(tokens=[int(t) for t in k4v_cand[:k]], strategy="ngram_k4v"), False, True
 
         # Prefer SAM on repeated spans with strong match length >= 3.
         if self.sam is not None:
             sam_cand, sam_mlen = self.sam.propose(seq[-16:], max_len=k, min_match=3)
             if sam_cand and sam_mlen >= 3:
-                return SelfDraftProposal(tokens=[int(t) for t in sam_cand[:k]], strategy="sam"), True
+                return SelfDraftProposal(tokens=[int(t) for t in sam_cand[:k]], strategy="sam"), True, False
+
+        if preferred_strategy == SpecStrategy.SAM and self.ngram_k4v is not None:
+            k4v_cand = self.ngram_k4v.propose(seq, max_len=k)
+            if k4v_cand:
+                return SelfDraftProposal(tokens=[int(t) for t in k4v_cand[:k]], strategy="ngram_k4v"), False, True
 
         if draft_fn is not None:
             raw = draft_fn(list(seq), k)
             if isinstance(raw, SelfDraftProposal):
-                return raw, False
+                return raw, False, False
             return SelfDraftProposal(
                 tokens=[int(t) for t in list(raw)[:k]],
                 strategy=getattr(self.drafter, "strategy_name", "self_spec"),
-            ), False
+            ), False, False
+
+        if isinstance(self.drafter, NgramMapK4VDrafter):
+            toks = self.drafter.propose(seq, max_len=k)
+            return SelfDraftProposal(tokens=[int(t) for t in toks[:k]], strategy="ngram_k4v"), False, bool(toks)
+
+        if isinstance(self.drafter, SuffixAutomatonDrafter):
+            toks, _ = self.drafter.propose(seq[-16:], max_len=k, min_match=2)
+            return SelfDraftProposal(tokens=[int(t) for t in toks[:k]], strategy="sam"), bool(toks), False
 
         if isinstance(self.drafter, MTPNativeDrafter):
             prop = self.drafter.draft(
                 seq, k, h_penultimate=h_penultimate, temperature=temperature, rng=rng
             )
-            return prop, False
+            return prop, False, False
 
         if isinstance(self.drafter, LayerSkipSelfDrafter):
             prop = self.drafter.draft(seq, k, temperature=temperature, rng=rng)
-            return prop, False
+            return prop, False, False
 
         if hasattr(self.drafter, "draft") and callable(self.drafter.draft):
             prop = self.drafter.draft(seq, k)
             if isinstance(prop, SelfDraftProposal):
-                return prop, False
+                return prop, False, False
 
-        return SelfDraftProposal(tokens=[], strategy="none"), False
+        if self.ngram_k4v is not None:
+            k4v_cand = self.ngram_k4v.propose(seq, max_len=k)
+            if k4v_cand:
+                return SelfDraftProposal(tokens=[int(t) for t in k4v_cand[:k]], strategy="ngram_k4v"), False, True
+
+        return SelfDraftProposal(tokens=[], strategy="none"), False, False
 
     def generate(
         self,
@@ -365,39 +419,58 @@ class SelfSpeculativeEngine:
         if self.sam is not None:
             self.sam.reset()
             self.sam.extend_many(seq)
+        if self.ngram_k4v is not None:
+            self.ngram_k4v.reset(clear_table=False)
+            self.ngram_k4v.extend_batch(seq)
         if hasattr(self.drafter, "reset"):
             self.drafter.reset()
+
+        # Sync router calibration if caller pre-seeded ema_m1_ms directly.
+        if self.ema_m1_ms > 0.0 and self.spec_router.telemetry()["ema_t_ar_m1_ms"] <= 0.0:
+            self.spec_router.observe(SpecStrategy.BYPASS, 0, 0, 1, 0.0, self.ema_m1_ms, 0.0)
 
         generated: list[int] = []
         verify_calls = 0
         total_drafted = 0
         total_accepted = 0
         sam_hits = 0
+        ngram_k4v_hits = 0
         t0 = time.perf_counter()
 
         while len(generated) < max_new_tokens:
             rem = max_new_tokens - len(generated)
             regime = self.recommend_regime()
+            router_dec = self.spec_router.decide(rem)
             used_sam = False
+            used_k4v = False
             prop = SelfDraftProposal(tokens=[], strategy="bypass")
+            td_ms = 0.0
 
-            if regime != _ffi.NEXUS_SPEC_REGIME_BYPASS and seq:
+            allow_spec = (
+                regime != _ffi.NEXUS_SPEC_REGIME_BYPASS
+                and router_dec.strategy != SpecStrategy.BYPASS
+                and bool(seq)
+            )
+            if allow_spec:
+                td0 = time.perf_counter()
                 h_pen = hidden_fn(seq) if hidden_fn is not None else None
-                prop, used_sam = self._propose(
+                prop, used_sam, used_k4v = self._propose(
                     seq,
                     rem,
                     draft_fn=draft_fn,
                     h_penultimate=h_pen,
                     temperature=float(temperature),
                     rng=rng,
+                    preferred_strategy=router_dec.strategy,
                 )
+                td_ms = (time.perf_counter() - td0) * 1e3
 
             if prop.tree is not None:
                 tree = prop.tree
             else:
                 tree = SpecTree.create(int(seq[-1]) if seq else 0)
                 parent = 0
-                is_sam_node = used_sam or (prop.is_sparse_dist is None)
+                is_sam_node = used_sam or used_k4v or (prop.is_sparse_dist is None)
                 for tok in prop.tokens[:rem]:
                     parent = tree.add_child(parent, int(tok), is_sam=is_sam_node)
 
@@ -426,12 +499,22 @@ class SelfSpeculativeEngine:
             total_accepted += acc
             if used_sam and acc > 0:
                 sam_hits += acc
+            if used_k4v and acc > 0:
+                ngram_k4v_hits += acc
 
             if draft_nodes == 0:
                 self.ema_m1_ms = tv_ms if self.ema_m1_ms <= 0.0 else (0.75 * self.ema_m1_ms + 0.25 * tv_ms)
+                obs_strat = SpecStrategy.BYPASS
             else:
                 self.ema_verify_ms = tv_ms if self.ema_verify_ms <= 0.0 else (0.75 * self.ema_verify_ms + 0.25 * tv_ms)
                 self.ema_emitted = 0.75 * self.ema_emitted + 0.25 * float(len(emitted))
+                if used_k4v:
+                    obs_strat = SpecStrategy.NGRAM_K4V
+                elif used_sam:
+                    obs_strat = SpecStrategy.SAM
+                else:
+                    obs_strat = SpecStrategy.SELF_SPEC_MTP_TREE
+            self.spec_router.observe(obs_strat, draft_nodes, acc, len(emitted), td_ms, tv_ms, 0.0)
 
             stopped = False
             chunk: list[int] = []
@@ -448,6 +531,8 @@ class SelfSpeculativeEngine:
             generated.extend(chunk)
             if self.sam is not None:
                 self.sam.extend_many(chunk)
+            if self.ngram_k4v is not None:
+                self.ngram_k4v.extend_batch(chunk)
             if stopped:
                 break
 
@@ -464,9 +549,12 @@ class SelfSpeculativeEngine:
             "e2e_speedup_vs_ar": round(tpv, 3),
             "acceptance_rate": round(acc_rate, 4),
             "sam_hits": int(sam_hits),
+            "ngram_k4v_hits": int(ngram_k4v_hits),
+            "ema_m1_ms": round(self.ema_m1_ms, 4),
+            "spec_router_telemetry": self.spec_router.telemetry(),
             "exact_kl_zero": True,
             "elapsed_ms": round(elapsed_ms, 2),
-            "strategy": getattr(self.drafter, "strategy_name", "self_spec"),
+            "strategy": getattr(self.drafter, "strategy_name", type(self.drafter).__name__),
         }
         return generated, dict(self.last_stats)
 
@@ -484,19 +572,25 @@ class NexusUniversalTurbo:
         num_layers: int = 1,
         max_draft: int = 4,
         ssm_rollback_capable: bool = False,
+        ssm_manager: Optional[SsmSpecStateManager] = None,
     ) -> None:
         self.profile = profile
         self.num_layers = max(1, int(getattr(profile, "num_layers", 0) or num_layers))
         self.max_draft = max(1, int(max_draft))
-        self.ssm_rollback_capable = bool(ssm_rollback_capable)
+        self.ssm_manager = ssm_manager
+        self.ssm_rollback_capable = bool(ssm_rollback_capable or (ssm_manager is not None))
         self.plan = self._build_plan(profile)
         self.drafter = self._build_drafter()
+        hw_tier = int(HwTier.WEAK_CPU_EDGE) if self.plan.get("is_weak_cpu") else int(HwTier.DESKTOP_CPU)
         self.self_engine = SelfSpeculativeEngine(
             self.drafter,
             max_draft=self.max_draft,
             enable_sam=True,
+            enable_ngram_k4v=True,
             has_recurrent_state=bool(self.plan["has_ssm"]),
             ssm_rollback_capable=self.ssm_rollback_capable,
+            ssm_manager=self.ssm_manager,
+            hw_tier=hw_tier,
         )
 
     def _build_plan(self, profile: Any) -> dict[str, Any]:
@@ -508,10 +602,44 @@ class NexusUniversalTurbo:
         dominant_dtype = str(getattr(profile, "dominant_dtype", "bf16") or "bf16").lower()
         is_quant = any(t in dominant_dtype for t in ("q4", "q8", "iq4", "int4", "int8", "q2"))
 
+        topo: dict[str, int] = {}
+        topo_fn = getattr(_ffi, "get_cpu_topology", None)
+        if callable(topo_fn):
+            try:
+                topo = dict(topo_fn() or {})
+            except Exception:
+                topo = {}
+        total_cores = int(topo.get("total_cores", 8))
+        big_cores = int(topo.get("big_cores", total_cores))
+        is_hetero = int(topo.get("is_heterogeneous", 0))
+        max_freq_mhz = int(topo.get("max_freq_mhz", 0))
+        is_weak_cpu = bool(
+            total_cores <= 4
+            or (is_hetero != 0 and big_cores <= 2)
+            or (0 < max_freq_mhz < 2600)
+        )
+
         kv_mode = "mla_latent_bf16" if has_mla else ("bf16_exact" if "bf16" in dominant_dtype else "fwht_q4")
         head_backend = "q4_0_4x4_v2_certified" if is_quant else ("bf16_x12_certified" if "bf16" in dominant_dtype else "fp32_exact")
 
-        if has_mtp:
+        if has_ssm and not self.ssm_rollback_capable:
+            regime = "bypass"
+            spec_strategy = "bypass"
+        elif has_ssm and self.ssm_rollback_capable:
+            regime = "linear_only"
+            spec_strategy = "ngram_k4v" if is_weak_cpu else "sam"
+        elif is_weak_cpu:
+            regime = "linear_only"
+            spec_strategy = "ngram_k4v"
+        else:
+            regime = "full_tree"
+            spec_strategy = "self_spec_mtp_tree" if has_mtp else "sam"
+
+        if is_weak_cpu and not (has_ssm and not self.ssm_rollback_capable):
+            drafter_kind = "ngram_k4v"
+        elif has_ssm and self.ssm_rollback_capable and not has_mtp and not has_moe:
+            drafter_kind = "ngram_k4v" if is_weak_cpu else "sam"
+        elif has_mtp:
             drafter_kind = f"mtp_{mtp_mode}"
         elif has_moe:
             drafter_kind = "moe_sparse"
@@ -520,31 +648,32 @@ class NexusUniversalTurbo:
         else:
             drafter_kind = "layer_skip"
 
-        if has_ssm and not self.ssm_rollback_capable:
-            regime = "bypass"
-        elif has_ssm and self.ssm_rollback_capable:
-            regime = "linear_only"
-        else:
-            regime = "full_tree"
-
         return {
             "family": getattr(profile, "family", "dense_bf16"),
             "has_mla": has_mla,
             "has_moe": has_moe,
             "has_mtp": has_mtp,
             "has_ssm": has_ssm,
+            "ssm_rollback_capable": self.ssm_rollback_capable,
             "mtp_mode": mtp_mode,
             "dominant_dtype": dominant_dtype,
             "kv_mode": kv_mode,
             "head_backend": head_backend,
             "drafter_kind": drafter_kind,
+            "spec_strategy": spec_strategy,
             "recommended_regime": regime,
+            "is_weak_cpu": is_weak_cpu,
+            "cpu_topology": topo,
             "protect_router_precision": bool(has_moe),
             "exact_kl_zero": True,
         }
 
     def _build_drafter(self) -> Any:
         kind = self.plan["drafter_kind"]
+        if kind == "ngram_k4v":
+            return NgramMapK4VDrafter()
+        if kind == "sam":
+            return SuffixAutomatonDrafter()
         if kind.startswith("mtp_"):
             return MTPNativeDrafter(mode=self.plan["mtp_mode"])
         if kind == "moe_sparse":

@@ -7,11 +7,59 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 find_package(Vulkan REQUIRED)
+find_program(NEXUS_GLSLC glslc)
+find_program(NEXUS_GLSLANG glslangValidator)
+
+set(NEXUS_VK_HAS_SPV 0)
+set(NEXUS_VK_GEN_HEADERS "")
+set(NEXUS_VK_SHADERS q4_0_gemv q8_0_gemv rmsnorm silu_mul)
+
+if(NEXUS_GLSLC OR NEXUS_GLSLANG)
+    set(NEXUS_VK_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_spv")
+    file(MAKE_DIRECTORY "${NEXUS_VK_GEN_DIR}")
+    foreach(sh ${NEXUS_VK_SHADERS})
+        set(src_comp "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${sh}.comp")
+        set(out_spv "${NEXUS_VK_GEN_DIR}/${sh}.spv")
+        set(out_hdr "${NEXUS_VK_GEN_DIR}/${sh}_spv.hpp")
+        if(NEXUS_GLSLC)
+            add_custom_command(
+                OUTPUT "${out_spv}"
+                COMMAND "${NEXUS_GLSLC}" --target-env=vulkan1.2 -O "${src_comp}" -o "${out_spv}"
+                DEPENDS "${src_comp}"
+                COMMENT "Compiling Vulkan GLSL shader ${sh}.comp -> ${sh}.spv"
+            )
+        else()
+            add_custom_command(
+                OUTPUT "${out_spv}"
+                COMMAND "${NEXUS_GLSLANG}" -V --target-env vulkan1.2 -o "${out_spv}" "${src_comp}"
+                DEPENDS "${src_comp}"
+                COMMENT "Compiling Vulkan GLSL shader ${sh}.comp -> ${sh}.spv"
+            )
+        endif()
+        add_custom_command(
+            OUTPUT "${out_hdr}"
+            COMMAND "${CMAKE_COMMAND}"
+                -DSPV_INPUT="${out_spv}"
+                -DHEADER_OUTPUT="${out_hdr}"
+                -DSYMBOL_NAME="k_${sh}_spv"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spv.cmake"
+            DEPENDS "${out_spv}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spv.cmake"
+            COMMENT "Embedding SPIR-V ${sh}.spv -> ${sh}_spv.hpp"
+        )
+        list(APPEND NEXUS_VK_GEN_HEADERS "${out_hdr}")
+    endforeach()
+    set(NEXUS_VK_HAS_SPV 1)
+endif()
 
 add_library(nexus_gpu_vulkan SHARED
     nexus_gpu_vulkan_plugin.cpp
+    ${NEXUS_VK_GEN_HEADERS}
 )
-target_include_directories(nexus_gpu_vulkan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+target_include_directories(nexus_gpu_vulkan PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src
+    ${CMAKE_CURRENT_BINARY_DIR}/generated_spv
+)
+target_compile_definitions(nexus_gpu_vulkan PRIVATE NEXUS_VK_HAS_SPV=${NEXUS_VK_HAS_SPV})
 target_link_libraries(nexus_gpu_vulkan PRIVATE Vulkan::Vulkan)
 if(WIN32)
     set_target_properties(nexus_gpu_vulkan PROPERTIES PREFIX "")

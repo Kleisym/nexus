@@ -914,6 +914,7 @@ public:
     static constexpr int32_t kMaxThreads = 256;
     static constexpr uint64_t kDefaultBarrierSpinUs = 200ull;
     static constexpr uint64_t kDefaultIdleSpinUs = 300ull;
+    static constexpr int64_t kCooldownThreshUs = 500;
     static constexpr uint32_t kSpinSampleMask = 63u; // sample steady_clock every 64 pauses
     static constexpr uint64_t kInFlightMask = 0xFFFFull;
     static constexpr uint32_t kPoolFlagDecode = 1u;
@@ -940,6 +941,11 @@ public:
           idle_spin_us_(parse_initial_idle_spin_us(kDefaultIdleSpinUs)) {
         DetectedCpuTopology det = detect_cpu_topology();
         topo_ = det.info;
+#if defined(_WIN32)
+        if (topo_.is_heterogeneous == 0u && topo_.total_cores >= 4u && topo_.total_cores <= 8u) {
+            cooldown_enabled_.store(true, std::memory_order_relaxed);
+        }
+#endif
         phys_cores_ = std::max<uint32_t>(1u, det.phys_cores);
         big_cpu_ids_ = std::move(det.big_cpu_ids);
         little_cpu_ids_ = std::move(det.little_cpu_ids);
@@ -1099,7 +1105,7 @@ public:
         auto tramp = [](void* ctx, int32_t tid, int32_t nt, uint32_t beg, uint32_t end) {
             (*static_cast<F*>(ctx))(tid, nt, beg, end);
         };
-        parallel_for_tid_cap(total_items, min_par_items, num_threads_, false, 0u, false, false, tramp, &fn);
+        parallel_for_tid_cap(total_items, min_par_items, num_threads_, false, 0u, false, false, tramp, &fn, false, false);
     }
 
     // Straggler-immune lock-free epoch-guarded work-stealing dispatch.
@@ -1179,7 +1185,7 @@ public:
         auto tramp = [](void* ctx, int32_t tid, int32_t nt, uint32_t beg, uint32_t end) {
             (*static_cast<F*>(ctx))(tid, nt, beg, end);
         };
-        parallel_for_tid_cap(total_items, min_par_items, cap, false, 0u, true, false, tramp, &fn);
+        parallel_for_tid_cap(total_items, min_par_items, cap, false, 0u, true, false, tramp, &fn, false, false);
     }
 
     // Static contiguous slice per tid (safe for callers relying on single call per tid).
@@ -1456,7 +1462,7 @@ private:
 #if defined(_WIN32)
         if (track_contention) {
             const auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - t_wait_start).count();
-            if (wait_us > 2000) {
+            if (wait_us > kCooldownThreshUs) {
                 const uint32_t c = consec_stall_count_.fetch_add(1u, std::memory_order_relaxed) + 1u;
                 if (c >= 2u) {
                     static_cooldown_dispatches_.store(8u, std::memory_order_relaxed);
@@ -1508,7 +1514,7 @@ private:
 #if defined(_WIN32)
         if (track_contention) {
             const auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - t_wait_start).count();
-            if (wait_us > 2000) {
+            if (wait_us > kCooldownThreshUs) {
                 const uint32_t c = consec_stall_count_.fetch_add(1u, std::memory_order_relaxed) + 1u;
                 if (c >= 2u) {
                     static_cooldown_dispatches_.store(8u, std::memory_order_relaxed);
@@ -1532,7 +1538,8 @@ private:
         bool is_guided,
         TaskFn fn,
         void* ctx,
-        bool is_tail_fetchadd = false
+        bool is_tail_fetchadd = false,
+        bool allow_cooldown = true
     ) {
         if (total_items == 0u || !fn) return;
         const uint32_t min_par = (min_par_items == 0u) ? 1u : min_par_items;
@@ -1546,7 +1553,7 @@ private:
         ScopedCallerAffinity caller_aff(*this, pin_caller);
         std::lock_guard<std::mutex> lk(api_mtx_);
         int32_t eff_cap = std::max<int32_t>(1, std::min<int32_t>(num_threads_, max_nt));
-        if (!is_steal && cooldown_enabled_.load(std::memory_order_relaxed)) {
+        if (!is_steal && allow_cooldown && cooldown_enabled_.load(std::memory_order_relaxed)) {
             const uint32_t cd = static_cooldown_dispatches_.load(std::memory_order_relaxed);
             if (cd > 1u) {
                 static_cooldown_dispatches_.store(cd - 1u, std::memory_order_relaxed);
@@ -1618,8 +1625,8 @@ private:
             const uint64_t total64 = static_cast<uint64_t>(total);
             const uint64_t g64 = (grain == 0u) ? 1ull : static_cast<uint64_t>(grain);
             const uint64_t nt64 = static_cast<uint64_t>(std::max<int32_t>(1, nt));
-            const uint64_t denom64 = nt64 * 4ull;
-            const uint64_t tail_thresh64 = is_tail_fetchadd ? (nt64 * 2ull * g64) : 0ull;
+            const uint64_t denom64 = nt64 * 6ull;
+            const uint64_t tail_thresh64 = is_tail_fetchadd ? (nt64 * 4ull * g64) : 0ull;
             while (true) {
                 uint64_t cur = next_item_.load(std::memory_order_relaxed);
                 if (cur >= total64) break;

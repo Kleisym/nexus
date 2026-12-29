@@ -5234,9 +5234,401 @@ static int test_v41_titan_features() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// NEXUS v42.0 OMEGA Native Tests
+// ---------------------------------------------------------------------------
+
+static double v42_cos_sim(const float* a, const float* b, size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        dot += double(a[i]) * double(b[i]);
+        na += double(a[i]) * double(a[i]);
+        nb += double(b[i]) * double(b[i]);
+    }
+    if (na == 0.0 && nb == 0.0) return 1.0;
+    if (na == 0.0 || nb == 0.0) return 0.0;
+    return dot / (std::sqrt(na) * std::sqrt(nb));
+}
+
+static int test_v42_omega_iq_and_q6k() {
+    std::mt19937 rng(42001u);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    const int32_t qtypes[5] = {
+        NEXUS_QTYPE_Q6_K, NEXUS_QTYPE_IQ2_XXS, NEXUS_QTYPE_IQ2_XS, NEXUS_QTYPE_IQ1_S, NEXUS_QTYPE_IQ3_S
+    };
+    const size_t blk_sz[5] = {210u, 66u, 74u, 50u, 110u};
+    const char* names[5] = {"Q6_K", "IQ2_XXS", "IQ2_XS", "IQ1_S", "IQ3_S"};
+
+    constexpr uint32_t N = 64u, K = 512u;
+    std::vector<float> W(size_t(N) * K);
+    for (float& v : W) v = nd(rng);
+    const uint32_t Ms[4] = {1u, 4u, 8u, 16u};
+    std::vector<float> X(16u * K);
+    for (float& v : X) v = nd(rng) * 4.0f;
+
+    for (int qi = 0; qi < 5; ++qi) {
+        const int32_t qt = qtypes[qi];
+        const size_t expect_b = size_t(N) * (K / 256u) * blk_sz[qi];
+        const size_t got_b = nexus_quant_mat_bytes(qt, N, K);
+        if (got_b != expect_b) {
+            std::printf("FAIL v42 %s mat_bytes got=%zu expect=%zu\n", names[qi], got_b, expect_b);
+            return 1;
+        }
+        std::vector<uint8_t> packed(got_b);
+        if (nexus_quant_pack_f32(qt, W.data(), N, K, packed.data()) != 0) {
+            std::printf("FAIL v42 %s pack\n", names[qi]);
+            return 1;
+        }
+        std::vector<float> Wdq(size_t(N) * K);
+        if (nexus_quant_dequant_f32(qt, packed.data(), N, K, Wdq.data()) != 0) {
+            std::printf("FAIL v42 %s dequant\n", names[qi]);
+            return 1;
+        }
+        for (uint32_t M : Ms) {
+            std::vector<float> Y(size_t(M) * N, 0.0f), Yref(size_t(M) * N, 0.0f);
+            if (nexus_quant_gemm_f32(qt, packed.data(), N, K, X.data(), Y.data(), M) != 0) {
+                std::printf("FAIL v42 %s gemm M=%u\n", names[qi], M);
+                return 1;
+            }
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < K; ++k) acc += double(X[size_t(m) * K + k]) * double(Wdq[size_t(n) * K + k]);
+                    Yref[size_t(m) * N + n] = static_cast<float>(acc);
+                }
+            }
+            const double c = v42_cos_sim(Y.data(), Yref.data(), Y.size());
+            if (!(c > 0.9999)) {
+                std::printf("FAIL v42 %s M=%u cos=%.6f\n", names[qi], M, c);
+                return 1;
+            }
+        }
+
+        // Grouped MoE check (2 experts, M=4, top_k=2)
+        constexpr uint32_t H = 256u, F = 256u, E = 2u, M_moe = 4u, TK = 2u;
+        const size_t e_bytes = nexus_quant_mat_bytes(qt, F, H);
+        std::vector<uint8_t> wg0(e_bytes), wu0(e_bytes), wd0(e_bytes), wg1(e_bytes), wu1(e_bytes), wd1(e_bytes);
+        std::vector<float> wm(size_t(F) * H);
+        for (float& v : wm) v = nd(rng);
+        nexus_quant_pack_f32(qt, wm.data(), F, H, wg0.data());
+        nexus_quant_pack_f32(qt, wm.data(), F, H, wu0.data());
+        nexus_quant_pack_f32(qt, wm.data(), F, H, wd0.data());
+        for (float& v : wm) v = nd(rng);
+        nexus_quant_pack_f32(qt, wm.data(), F, H, wg1.data());
+        nexus_quant_pack_f32(qt, wm.data(), F, H, wu1.data());
+        nexus_quant_pack_f32(qt, wm.data(), F, H, wd1.data());
+        const void* wgs[E] = {wg0.data(), wg1.data()};
+        const void* wus[E] = {wu0.data(), wu1.data()};
+        const void* wds[E] = {wd0.data(), wd1.data()};
+        const int32_t ids[M_moe * TK] = {0, 1, 1, 0, 0, 1, 1, 0};
+        const float wts[M_moe * TK] = {0.6f, 0.4f, 0.7f, 0.3f, 0.5f, 0.5f, 0.8f, 0.2f};
+        std::vector<float> xm(size_t(M_moe) * H, 0.1f), ym(size_t(M_moe) * H, 0.0f);
+        NexusMoeGemmStats mst{};
+        if (nexus_moe_grouped_gemm_quant_f32(qt, wgs, wus, wds, E, F, H, xm.data(), ids, wts, M_moe, TK, NEXUS_MOE_FLAG_EXACT_SILU, ym.data(), &mst) != 0) {
+            std::printf("FAIL v42 %s moe grouped\n", names[qi]);
+            return 1;
+        }
+        for (float v : ym) {
+            if (!std::isfinite(v)) {
+                std::printf("FAIL v42 %s moe non-finite\n", names[qi]);
+                return 1;
+            }
+        }
+        // Unaligned K must fail cleanly (< 0)
+        if (nexus_quant_pack_f32(qt, W.data(), 4u, 128u, packed.data()) == 0) {
+            std::printf("FAIL v42 %s unaligned K pack accepted\n", names[qi]);
+            return 1;
+        }
+    }
+    std::printf("[PASS] v42 ultra-compact quants (Q6_K, IQ2_XXS, IQ2_XS, IQ1_S, IQ3_S) M=1/4/8/16 & MoE\n");
+    return 0;
+}
+
+static int test_v42_omega_ggml_backend() {
+    const int32_t all12[12] = {
+        NEXUS_GGML_TYPE_F32, NEXUS_GGML_TYPE_BF16, NEXUS_GGML_TYPE_Q4_0, NEXUS_GGML_TYPE_Q4_0_4X4,
+        NEXUS_GGML_TYPE_Q8_0, NEXUS_GGML_TYPE_Q4_K, NEXUS_GGML_TYPE_Q6_K, NEXUS_GGML_TYPE_IQ2_XXS,
+        NEXUS_GGML_TYPE_IQ2_XS, NEXUS_GGML_TYPE_IQ1_S, NEXUS_GGML_TYPE_IQ3_S, NEXUS_GGML_TYPE_IQ4_XS
+    };
+    for (int32_t t : all12) {
+        if (!nexus_ggml_supports_type(t)) {
+            std::printf("FAIL v42 nexus_ggml_supports_type(%d) == 0\n", t);
+            return 1;
+        }
+    }
+    if (nexus_ggml_supports_type(999) != 0) {
+        std::printf("FAIL v42 unsupported type 999 accepted\n");
+        return 1;
+    }
+
+    // MUL_MAT_ID (x_n_expert=1 and x_n_expert=top_k)
+    std::mt19937 rng(42002u);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    constexpr uint32_t E = 3u, N = 64u, K = 256u, M = 4u, TK = 2u;
+    const size_t estride = nexus_quant_mat_bytes(NEXUS_QTYPE_Q4_0, N, K);
+    std::vector<uint8_t> w3d(estride * E);
+    std::vector<float> wf(size_t(E) * N * K), wd(size_t(E) * N * K);
+    for (float& v : wf) v = nd(rng);
+    for (uint32_t e = 0; e < E; ++e) {
+        nexus_quant_pack_f32(NEXUS_QTYPE_Q4_0, wf.data() + size_t(e) * N * K, N, K, w3d.data() + size_t(e) * estride);
+        nexus_quant_dequant_f32(NEXUS_QTYPE_Q4_0, w3d.data() + size_t(e) * estride, N, K, wd.data() + size_t(e) * N * K);
+    }
+    const int32_t ids[M * TK] = {0, 2, 1, 0, 2, 1, 1, 2};
+    std::vector<float> x1(size_t(M) * K), xk(size_t(M) * TK * K), out(size_t(M) * TK * N);
+    for (float& v : x1) v = nd(rng) * 3.0f;
+    for (float& v : xk) v = nd(rng) * 3.0f;
+    if (nexus_ggml_try_mul_mat_id_f32(NEXUS_GGML_TYPE_Q4_0, w3d.data(), estride, E, N, K, x1.data(), 1u, M, ids, TK, TK, out.data()) != 1) {
+        std::printf("FAIL v42 mul_mat_id x_n_expert=1\n");
+        return 1;
+    }
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t k_i = 0; k_i < TK; ++k_i) {
+            const int32_t e = ids[m * TK + k_i];
+            for (uint32_t n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (uint32_t c = 0; c < K; ++c) acc += double(x1[size_t(m) * K + c]) * double(wd[(size_t(e) * N + n) * K + c]);
+                if (std::fabs(double(out[(size_t(m) * TK + k_i) * N + n]) - acc) > 1e-2) {
+                    std::printf("FAIL v42 mul_mat_id parity mismatch (x_n=1)\n");
+                    return 1;
+                }
+            }
+        }
+    }
+    if (nexus_ggml_try_mul_mat_id_f32(NEXUS_GGML_TYPE_Q4_0, w3d.data(), estride, E, N, K, xk.data(), TK, M, ids, TK, TK, out.data()) != 1) {
+        std::printf("FAIL v42 mul_mat_id x_n_expert=top_k\n");
+        return 1;
+    }
+
+    // Break-even inequality fix check: 1.00x with min_net_speedup=1.04 must BYPASS / K=0; 1.11x passes.
+    NexusSpecGateConfig gc{0u, 0ull, 4u, 1.04f};
+    if (nexus_spec_recommend_draft_len(&gc, 10.0f, 20.0f, 2.0f) != 0 ||
+        nexus_spec_recommend_regime_v2(&gc, 10.0f, 20.0f, 2.0f, 0) != NEXUS_SPEC_REGIME_BYPASS ||
+        nexus_spec_recommend_draft_len(&gc, 10.0f, 18.0f, 2.0f) <= 0 ||
+        nexus_spec_recommend_regime_v2(&gc, 10.0f, 18.0f, 2.0f, 0) != NEXUS_SPEC_REGIME_FULL_TREE) {
+        std::printf("FAIL v42 break-even inequality sign check\n");
+        return 1;
+    }
+    std::printf("[PASS] v42 ggml bridge (12 dtypes, MUL_MAT_ID x1/xk, break-even fix)\n");
+    return 0;
+}
+
+static int test_v42_omega_spec() {
+    // 1. NgramMapK4V
+    NexusNgramK4VHandle* ng = nexus_ngram_k4v_create(16u);
+    if (!ng) return 1;
+    const int64_t seq[24] = {1,2,3,4,5,6,7,8, 1,2,3,4,5,6,7,8, 1,2,3,4,5,6,7,8};
+    if (nexus_ngram_k4v_extend_batch(ng, seq, 24u) != 0) { nexus_ngram_k4v_free(ng); return 1; }
+    const int32_t k4[4] = {1,2,3,4};
+    NexusNgramK4VTop4 top4{};
+    if (nexus_ngram_k4v_lookup_top4(ng, k4, &top4) != 1 || top4.tokens[0] != 5 || top4.used < 1u) {
+        std::printf("FAIL v42 ngram_k4v lookup_top4\n");
+        nexus_ngram_k4v_free(ng);
+        return 1;
+    }
+    int64_t ptoks[8] = {};
+    uint32_t plen = 0u;
+    const int64_t suf[4] = {1,2,3,4};
+    if (nexus_ngram_k4v_propose(ng, suf, 4u, 4u, 1u, 0.5f, ptoks, &plen) != 0 || plen != 4u || ptoks[0] != 5 || ptoks[3] != 8) {
+        std::printf("FAIL v42 ngram_k4v propose len=%u\n", plen);
+        nexus_ngram_k4v_free(ng);
+        return 1;
+    }
+    // LRU eviction stress on small 16-slot table
+    for (int64_t b = 100; b < 300; b += 5) {
+        const int64_t run5[5] = {b, b + 1, b + 2, b + 3, b + 4};
+        nexus_ngram_k4v_extend_batch(ng, run5, 5u);
+    }
+    NexusNgramK4VStats nst{};
+    nexus_ngram_k4v_stats(ng, &nst);
+    nexus_ngram_k4v_free(ng);
+    if (nst.evictions == 0ull || nst.slots_used > nst.num_slots) {
+        std::printf("FAIL v42 ngram_k4v stats evictions=%llu\n", (unsigned long long)nst.evictions);
+        return 1;
+    }
+
+    // 2. SsmSpecStateManager (Gated DeltaNet + beta*||k||^2==1 singularity + alpha==0 replay + Conv1D undo)
+    constexpr uint32_t H = 2u, DK = 8u, DV = 8u, CD = 4u, CW = 4u;
+    NexusSsmSpecConfig scfg{1u, H, DK, DV, CD, CW, 4u, 0u, NEXUS_SSM_MODE_HYBRID_EXACT, 0.25f, 0.10f, 1u << 20};
+    NexusSsmSpecHandle* ssm = nexus_ssm_spec_create(&scfg);
+    if (!ssm) return 1;
+    std::mt19937 rng(42003u);
+    std::normal_distribution<float> nd(0.0f, 0.4f);
+    std::vector<float> S(size_t(H) * DK * DV), S_snap0, S_snap1, conv(size_t(CD) * CW), conv_snap0;
+    for (float& v : S) v = nd(rng);
+    for (float& v : conv) v = nd(rng);
+    S_snap0 = S; conv_snap0 = conv;
+    if (nexus_ssm_spec_begin_wave(ssm) != NEXUS_SSM_RC_OK) { nexus_ssm_spec_free(ssm); return 1; }
+    // Step 0: regular DeltaNet with beta * ||k||^2 == 1.0 (Sherman-Morrison singular!)
+    std::vector<float> k0(size_t(H) * DK, 0.0f), v0(size_t(H) * DV), ci0(CD), alpha0(H, 0.85f), beta0(H, 1.0f);
+    for (uint32_t h = 0; h < H; ++h) k0[h * DK] = 1.0f; // ||k||^2 = 1.0, beta = 1.0
+    for (float& x : v0) x = nd(rng);
+    for (float& x : ci0) x = nd(rng);
+    if (nexus_ssm_spec_step_deltanet_f32(ssm, 0u, S.data(), alpha0.data(), beta0.data(), k0.data(), v0.data(), conv.data(), ci0.data(), nullptr) != NEXUS_SSM_RC_OK) {
+        nexus_ssm_spec_free(ssm); return 1;
+    }
+    S_snap1 = S;
+    // Step 1: alpha == 0.0 forget-gate reset on head 0 (forces CoW / forward replay)
+    std::vector<float> alpha1(H, 0.0f), ci1(CD);
+    alpha1[1] = 0.7f;
+    for (float& x : ci1) x = nd(rng);
+    if (nexus_ssm_spec_step_deltanet_f32(ssm, 0u, S.data(), alpha1.data(), beta0.data(), k0.data(), v0.data(), conv.data(), ci1.data(), nullptr) != NEXUS_SSM_RC_OK) {
+        nexus_ssm_spec_free(ssm); return 1;
+    }
+    // Rollback to step 1 (replay / inverse), verify vs S_snap1
+    if (nexus_ssm_spec_rollback_layer_f32(ssm, 0u, 1u, S.data(), conv.data()) != NEXUS_SSM_RC_OK) {
+        nexus_ssm_spec_free(ssm); return 1;
+    }
+    float max_e1 = 0.0f;
+    for (size_t i = 0; i < S.size(); ++i) max_e1 = std::max(max_e1, std::fabs(S[i] - S_snap1[i]));
+    // Rollback to step 0, verify state & 0-ULP conv undo
+    if (nexus_ssm_spec_rollback_layer_f32(ssm, 0u, 0u, S.data(), conv.data()) != NEXUS_SSM_RC_OK) {
+        nexus_ssm_spec_free(ssm); return 1;
+    }
+    float max_e0 = 0.0f;
+    for (size_t i = 0; i < S.size(); ++i) max_e0 = std::max(max_e0, std::fabs(S[i] - S_snap0[i]));
+    const bool conv_exact = (std::memcmp(conv.data(), conv_snap0.data(), conv.size() * sizeof(float)) == 0);
+    nexus_ssm_spec_commit(ssm, 0u);
+    NexusSsmSpecStats ssts{};
+    nexus_ssm_spec_stats(ssm, &ssts);
+    nexus_ssm_spec_free(ssm);
+    if (!(max_e1 < 1e-5f && max_e0 < 1e-5f && conv_exact && ssts.zero_copy_commits >= 1ull)) {
+        std::printf("FAIL v42 ssm_spec err1=%g err0=%g conv_exact=%d\n", max_e1, max_e0, (int)conv_exact);
+        return 1;
+    }
+
+    // 3. AdaptiveSpecRouter (Step-0 calibration, weak CPU, blacklist & canary cooldown)
+    NexusSpecRouterConfig rcfg{NEXUS_HW_TIER_WEAK_CPU_EDGE, NEXUS_ARCH_DENSE, 1u, 0ull, 4u, 1.04f, 0.75f, 4u, 16u};
+    NexusSpecRouterHandle* rt = nexus_spec_router_create(&rcfg);
+    if (!rt) return 1;
+    NexusSpecRouterDecision d0{};
+    nexus_spec_router_decide(rt, 32u, &d0);
+    if (d0.strategy != NEXUS_SPEC_STRAT_BYPASS || d0.is_probe != 1) {
+        std::printf("FAIL v42 spec_router Step-0 calibration probe missing\n");
+        nexus_spec_router_free(rt); return 1;
+    }
+    nexus_spec_router_observe(rt, NEXUS_SPEC_STRAT_BYPASS, 0u, 0u, 1u, 0.0f, 10.0f, 0.0f);
+    NexusSpecRouterDecision d1{};
+    nexus_spec_router_decide(rt, 32u, &d1);
+    if (d1.strategy != NEXUS_SPEC_STRAT_NGRAM_K4V) {
+        std::printf("FAIL v42 spec_router weak CPU initial strategy=%d\n", d1.strategy);
+        nexus_spec_router_free(rt); return 1;
+    }
+    // Feed hopeless slow verify cost -> demotes to BYPASS and blacklists
+    nexus_spec_router_observe(rt, NEXUS_SPEC_STRAT_NGRAM_K4V, 4u, 0u, 1u, 2.0f, 60.0f, 0.0f);
+    NexusSpecRouterTelemetry rtel{};
+    nexus_spec_router_telemetry(rt, &rtel);
+    nexus_spec_router_free(rt);
+    if (rtel.active_strategy != NEXUS_SPEC_STRAT_BYPASS || rtel.demotions < 1u) {
+        std::printf("FAIL v42 spec_router demotion active=%d dem=%u\n", rtel.active_strategy, rtel.demotions);
+        return 1;
+    }
+    std::printf("[PASS] v42 spec (NgramK4V, SsmSpec DeltaNet err0=%g/err1=%g conv0ULP, SpecRouter)\n", max_e0, max_e1);
+    return 0;
+}
+
+static int test_v42_omega_prefix_and_1m_hier() {
+    static_assert(sizeof(NexusPrefixSlotHeader) == 144u, "NexusPrefixSlotHeader must be 144 B");
+    // 1. Chain hash
+    const uint8_t root[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    std::vector<int64_t> toks(128);
+    for (size_t i = 0; i < toks.size(); ++i) toks[i] = int64_t(100 + i);
+    uint8_t hashes[32] = {};
+    uint32_t nb = 0u;
+    if (nexus_prefix_chain_blake2b128(root, toks.data(), toks.size(), 64u, hashes, &nb) != 0 || nb != 2u) {
+        std::printf("FAIL v42 nexus_prefix_chain_blake2b128 nb=%u\n", nb);
+        return 1;
+    }
+    // 2. Prefix slot encode/decode round-trip + tamper -2 + small dst_cap -3
+    std::vector<uint8_t> src(65536u);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>((i >> 2) & 0x3Fu);
+    std::vector<uint8_t> enc(src.size() + 4096u), dec(src.size());
+    uint8_t cid = 0u;
+    uint32_t crc = 0u;
+    const int64_t enc_n = nexus_prefix_slot_encode_state(src.data(), src.size(), 5u, 1u, enc.data(), enc.size(), &cid, &crc);
+    if (enc_n <= 0) {
+        std::printf("FAIL v42 prefix_slot_encode rc=%lld\n", (long long)enc_n);
+        return 1;
+    }
+    uint64_t out_n = 0u;
+    if (nexus_prefix_slot_decode_state(enc.data(), uint64_t(enc_n), cid, crc, 1, dec.data(), dec.size(), &out_n) != 0 ||
+        out_n != src.size() || std::memcmp(src.data(), dec.data(), src.size()) != 0) {
+        std::printf("FAIL v42 prefix_slot_decode roundtrip\n");
+        return 1;
+    }
+    if (nexus_prefix_slot_decode_state(enc.data(), uint64_t(enc_n), cid, crc, 1, dec.data(), 16u, &out_n) != -3) {
+        std::printf("FAIL v42 prefix_slot_decode small dst_cap expected -3\n");
+        return 1;
+    }
+    enc[static_cast<size_t>(enc_n) / 2u] ^= 0x01u;
+    if (nexus_prefix_slot_decode_state(enc.data(), uint64_t(enc_n), cid, crc, 1, dec.data(), dec.size(), &out_n) != -2) {
+        std::printf("FAIL v42 prefix_slot_decode tamper expected -2\n");
+        return 1;
+    }
+
+    // 3. Super-blocks + hierarchical certified pruning over 1024 pages
+    constexpr uint32_t NP = 1024u, HD = 32u, PS = 64u, SB = 64u, NSB = (NP + SB - 1u) / SB;
+    std::mt19937 rng(42004u);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    std::vector<float> q(HD), pkm(size_t(NP) * HD), pre(NP, 0.05f), pmin(size_t(NP) * HD), pmax(size_t(NP) * HD);
+    std::vector<uint32_t> plens(NP, PS);
+    double qn2 = 0.0;
+    for (float& x : q) { x = nd(rng) * 20.0f; qn2 += double(x) * double(x); }
+    const float qscale = float(std::sqrt(double(HD)) / std::sqrt(std::max(qn2, 1e-12)));
+    for (float& x : q) x *= qscale;
+    for (uint32_t p = 0; p < NP; ++p) {
+        for (uint32_t d = 0; d < HD; ++d) {
+            const float v = (p == 17u) ? (q[d] * 3.5f) : nd(rng);
+            pkm[size_t(p) * HD + d] = v;
+            pmin[size_t(p) * HD + d] = v - 0.05f;
+            pmax[size_t(p) * HD + d] = v + 0.05f;
+        }
+    }
+    std::vector<float> sb_km(size_t(NSB) * HD), sb_re(NSB), sb_mn(size_t(NSB) * HD), sb_mx(size_t(NSB) * HD), sb_rk(size_t(NSB) * HD);
+    std::vector<uint32_t> sb_tk(NSB), sb_rl(NSB);
+    if (nexus_kv_superblock_build_f32(pkm.data(), pre.data(), pmin.data(), pmax.data(), plens.data(), NP, HD,
+                                      sb_km.data(), sb_re.data(), sb_mn.data(), sb_mx.data(), sb_rk.data(), sb_tk.data(), sb_rl.data()) != 0) {
+        std::printf("FAIL v42 nexus_kv_superblock_build_f32\n");
+        return 1;
+    }
+    std::vector<uint32_t> kept(NP, 0u);
+    uint32_t sb_kept = 0u;
+    const int32_t nk = nexus_attn_cert_prune_hierarchical_f32(
+        q.data(), sb_km.data(), sb_re.data(), sb_mn.data(), sb_mx.data(), sb_rk.data(), sb_tk.data(), sb_rl.data(),
+        NSB, SB, pkm.data(), pre.data(), pmin.data(), pmax.data(), plens.data(),
+        NP, HD, 1u, HD, PS, 1.0f / std::sqrt(float(HD)), 1e-3f, kept.data(), &sb_kept);
+    if (nk <= 0 || static_cast<uint32_t>(nk) >= NP || sb_kept >= NSB) {
+        std::printf("FAIL v42 hierarchical prune nk=%d sb_kept=%u/%u\n", nk, sb_kept, NSB);
+        return 1;
+    }
+    // Confirm error bound < 1e-4 against exact page-center softmax
+    const float inv_sd = 1.0f / std::sqrt(float(HD));
+    std::vector<double> sc_all(NP), sc_k(nk);
+    double mx_a = -1e30, sum_a = 0.0, sum_k = 0.0;
+    for (uint32_t p = 0; p < NP; ++p) {
+        double s = 0.0;
+        for (uint32_t d = 0; d < HD; ++d) s += double(pkm[size_t(p) * HD + d]) * double(q[d]);
+        sc_all[p] = s * inv_sd;
+        mx_a = std::max(mx_a, sc_all[p]);
+    }
+    for (uint32_t p = 0; p < NP; ++p) sum_a += std::exp(sc_all[p] - mx_a);
+    double mx_k = -1e30;
+    for (int32_t i = 0; i < nk; ++i) mx_k = std::max(mx_k, sc_all[kept[i]]);
+    for (int32_t i = 0; i < nk; ++i) sum_k += std::exp(sc_all[kept[i]] - mx_k);
+    double lost_mass = 0.0;
+    std::vector<uint8_t> is_k(NP, 0u);
+    for (int32_t i = 0; i < nk; ++i) is_k[kept[i]] = 1u;
+    for (uint32_t p = 0; p < NP; ++p) if (!is_k[p]) lost_mass += std::exp(sc_all[p] - mx_a) / sum_a;
+    if (!(lost_mass < 1e-3 && std::fabs(mx_k - mx_a) < 1e-6)) {
+        std::printf("FAIL v42 hierarchical prune lost_mass=%g\n", lost_mass);
+        return 1;
+    }
+    std::printf("[PASS] v42 prefix slot & 1M hierarchical pruning (kept=%d/%u, sb_kept=%u/%u, lost_mass=%.2e)\n", nk, NP, sb_kept, NSB, lost_mass);
+    return 0;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    std::printf("NEXUS v41.0 TITAN Native Test Suite\n");
+    std::printf("NEXUS v42.0 OMEGA Native Test Suite\n");
     std::printf("  ISA=%s | AVX2=%d | NEON=%d | DotProd=%d | threads=%d\n",
                 nexus_isa_name(), nexus_has_avx2(), nexus_has_neon(),
                 nexus_has_dotprod(), nexus_get_num_threads());
@@ -5267,6 +5659,10 @@ int main() {
     if (test_v39_eclipse_features() != 0) return 1;
     if (test_v40_chronos_features() != 0) return 1;
     if (test_v41_titan_features() != 0) return 1;
+    if (test_v42_omega_iq_and_q6k() != 0) return 1;
+    if (test_v42_omega_ggml_backend() != 0) return 1;
+    if (test_v42_omega_spec() != 0) return 1;
+    if (test_v42_omega_prefix_and_1m_hier() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");

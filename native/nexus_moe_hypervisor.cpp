@@ -69,6 +69,11 @@ inline bool is_supported_moe_fmt(uint32_t fmt) noexcept {
         case NEXUS_MOE_FMT_Q4_0:
         case NEXUS_MOE_FMT_Q8_0:
         case NEXUS_MOE_FMT_Q4_K:
+        case NEXUS_MOE_FMT_Q6_K:
+        case NEXUS_MOE_FMT_IQ2_XXS:
+        case NEXUS_MOE_FMT_IQ2_XS:
+        case NEXUS_MOE_FMT_IQ1_S:
+        case NEXUS_MOE_FMT_IQ3_S:
         case NEXUS_MOE_FMT_IQ4_XS:
         case NEXUS_MOE_FMT_Q4_0_4X4:
         case NEXUS_MOE_FMT_BF16_X12:

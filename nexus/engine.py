@@ -1275,6 +1275,7 @@ class NexusEngine:
         ram_pages: int = 0,
         quality: str = "auto",
         guard_recovery: str = "stop",
+        ssm_manager: Optional[Any] = None,
     ) -> NexusSession:
         q_mode = str(quality or self.quality or "auto").strip().lower()
         eff_kv_mode = kv_mode or self.kv_mode
@@ -1294,6 +1295,7 @@ class NexusEngine:
             disk_context=disk_context if disk_context is not None else self.disk_context,
             ram_pages=int(ram_pages or self.ram_pages),
             guard_recovery=guard_recovery,
+            ssm_manager=ssm_manager,
         )
 
     def generate(
@@ -1430,6 +1432,7 @@ class NexusSession:
         disk_context: Any = None,
         ram_pages: int = 0,
         guard_recovery: str = "stop",
+        ssm_manager: Optional[Any] = None,
     ) -> None:
         self.engine = engine
         self.kv_mode = str(kv_mode)
@@ -1441,6 +1444,7 @@ class NexusSession:
         self._disk_ctx: Any = None
         self._owns_disk_ctx: bool = False
         self.ram_pages = int(ram_pages)
+        self.ssm_manager = ssm_manager
 
         # Inject engine's real embedding table into NexusSpecEngine's EAGLE drafter!
         embed_fn = None
@@ -1455,11 +1459,16 @@ class NexusSession:
 
             embed_fn = _embed_lookup
 
+        has_ssm = bool(getattr(engine.arch_profile, "has_ssm", False))
         self.spec_engine = NexusSpecEngine(
             max_draft=max_draft,
             eagle_dim=eagle_dim,
             embed_lookup_fn=embed_fn,
+            has_recurrent_state=has_ssm,
+            ssm_manager=ssm_manager,
         )
+        self.ngram_k4v = self.spec_engine.ngram_k4v
+        self.spec_router = self.spec_engine.spec_router
 
         n_layers = max(1, engine.num_layers)
         if disk_context is not None:
@@ -1894,6 +1903,9 @@ class NexusSession:
             self.spec_engine.sam.reset()
             self.spec_engine.sam.extend_many(list(seq))
         self.spec_engine.jacobi.record(seq)
+        if self.spec_engine.ngram_k4v is not None:
+            self.spec_engine.ngram_k4v.reset(clear_table=False)
+            self.spec_engine.ngram_k4v.extend_batch(seq)
         if live_h is not None and self.spec_engine.enable_eagle and live_h.shape[-1] == self.spec_engine.eagle_dim:
             self.spec_engine._last_hidden = live_h
 
@@ -1961,8 +1973,8 @@ class NexusSession:
             base_streak_cap = max(eff_max_draft, min(32, eff_max_draft * 4))
             high_streak_cap = max(eff_max_draft, min(64, eff_max_draft * 8))
             ssm_bypass = (
-                self.spec_engine.has_recurrent_state
-                or self.spec_engine.ssm_state_bytes > self.spec_engine.max_ssm_copy_bytes
+                (self.spec_engine.has_recurrent_state or self.spec_engine.ssm_state_bytes > self.spec_engine.max_ssm_copy_bytes)
+                and self.spec_engine.ssm_manager is None
             )
             cur_cap = eff_max_draft
             accept_streak = 0
@@ -2092,6 +2104,8 @@ class NexusSession:
                             self.spec_engine.hyper_sam.observe_tokens(accepted_seq)
                             if self.spec_engine.sam is not self.spec_engine.hyper_sam.live_sam:
                                 self.spec_engine.sam.extend_many(accepted_seq)
+                            if self.spec_engine.ngram_k4v is not None:
+                                self.spec_engine.ngram_k4v.extend_batch(accepted_seq)
                             self.spec_engine.jacobi.record((seq + gen_ids)[-(len(accepted_seq) + self.spec_engine.jacobi.ngram_n) :])
                             last_tok = next_tok
                     await asyncio.sleep(0)
@@ -2144,6 +2158,8 @@ class NexusSession:
                         self.spec_engine.hyper_sam.observe_tokens([next_tok])
                         if self.spec_engine.sam is not self.spec_engine.hyper_sam.live_sam:
                             self.spec_engine.sam.extend_token(next_tok)
+                        if self.spec_engine.ngram_k4v is not None:
+                            self.spec_engine.ngram_k4v.extend_one(next_tok)
                         self.spec_engine.jacobi.record((seq + gen_ids)[-(1 + self.spec_engine.jacobi.ngram_n) :])
                         last_tok = next_tok
                     await asyncio.sleep(0)

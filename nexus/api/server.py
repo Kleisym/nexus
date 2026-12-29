@@ -16,6 +16,7 @@ and live Nexter/Mesh telemetry:
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import importlib.util
 import inspect
@@ -1945,6 +1946,8 @@ def create_app(
     cloud_cube: Any = None,
     coordinator: Any = None,
     vault: Any = None,
+    prefix_vault: Any = None,
+    nexter_runtime: Any = None,
     api_key: str | None = None,
     ping_interval_s: float = 15.0,
     pool: NexusModelPool | None = None,
@@ -1977,6 +1980,8 @@ def create_app(
     app.state.cloud_cube = cloud_cube
     app.state.coordinator = coordinator
     app.state.vault = vault
+    app.state.prefix_vault = prefix_vault
+    app.state.nexter_runtime = nexter_runtime
     app.state.model_name = model_name
     app.state.api_key = effective_api_key
     app.state.pool = pool
@@ -2111,6 +2116,35 @@ def create_app(
             try:
                 pu = cube.pooled_nexter_unit()
                 peers_alive = int(pu.get("alive_peers", peers_alive))
+            except Exception:
+                pass
+
+        nr = getattr(app.state, "nexter_runtime", None)
+        if nr is not None:
+            try:
+                ns_fn = getattr(nr, "telemetry_snapshot", None) or getattr(nr, "status", None)
+                ns = ns_fn() if callable(ns_fn) else None
+                if isinstance(ns, dict):
+                    nv = ns.get("vault") if isinstance(ns.get("vault"), dict) else {}
+                    ncp = ns.get("control_plane") if isinstance(ns.get("control_plane"), dict) else {}
+                    nmig = ncp.get("migrator") if isinstance(ncp.get("migrator"), dict) else {}
+                    nmoe = ncp.get("moe_residency") if isinstance(ncp.get("moe_residency"), dict) else (
+                        nmig.get("moe_residency") if isinstance(nmig.get("moe_residency"), dict) else {}
+                    )
+                    nmesh = ns.get("mesh") if isinstance(ns.get("mesh"), dict) else {}
+                    if nxar_bytes == 0 and nv:
+                        nxar_bytes = int(nv.get("bytes_stored", 0))
+                    if thrash_state == "NORMAL" and ncp.get("thrash_state"):
+                        thrash_state = str(ncp["thrash_state"])
+                    tier_migrations += int(nmig.get("total_migrations", 0))
+                    if moe_cache_hit_rate == 0.0 and nmoe:
+                        moe_cache_hit_rate = float(nmoe.get("cache_hit_rate", moe_cache_hit_rate))
+                    if peers_alive == 0 and nmesh:
+                        peers_alive = int(
+                            nmesh.get("alive_peers", nmesh.get("peers_alive", nmesh.get("peers", peers_alive)))
+                        )
+                    if failovers == 0 and nmesh:
+                        failovers = int(nmesh.get("failovers", failovers))
             except Exception:
                 pass
 
@@ -2315,6 +2349,44 @@ def create_app(
                 f'nexus_model_evictions_total{{model="{ml}"}} 0',
                 f'nexus_model_load_seconds{{model="{ml}"}} 0.000000',
             ])
+        pv_obj = getattr(app.state, "prefix_vault", None)
+        if pv_obj is not None and hasattr(pv_obj, "stats") and callable(pv_obj.stats):
+            try:
+                pvs = pv_obj.stats()
+                if isinstance(pvs, dict):
+                    lines.extend([
+                        "# HELP nexus_prefix_slots_count Active persisted NXPS4200 prefix slots.",
+                        "# TYPE nexus_prefix_slots_count gauge",
+                        f"nexus_prefix_slots_count {int(pvs.get('slots', 0))}",
+                        "# HELP nexus_prefix_slot_saves_total Total PrefixSlotVault saves.",
+                        "# TYPE nexus_prefix_slot_saves_total counter",
+                        f"nexus_prefix_slot_saves_total {int(pvs.get('saves_total', 0))}",
+                        "# HELP nexus_prefix_slot_restores_total Total PrefixSlotVault restores.",
+                        "# TYPE nexus_prefix_slot_restores_total counter",
+                        f"nexus_prefix_slot_restores_total {int(pvs.get('restores_total', 0))}",
+                        "# HELP nexus_prefix_slot_hits_total Total PrefixSlotVault prefix match hits.",
+                        "# TYPE nexus_prefix_slot_hits_total counter",
+                        f"nexus_prefix_slot_hits_total {int(pvs.get('prefix_hits', 0))}",
+                        "# HELP nexus_prefix_slot_misses_total Total PrefixSlotVault prefix match misses.",
+                        "# TYPE nexus_prefix_slot_misses_total counter",
+                        f"nexus_prefix_slot_misses_total {int(pvs.get('prefix_misses', 0))}",
+                        "# HELP nexus_prefix_slot_ssm_slab_bytes SSM state slab footprint in bytes.",
+                        "# TYPE nexus_prefix_slot_ssm_slab_bytes gauge",
+                        f"nexus_prefix_slot_ssm_slab_bytes {int(pvs.get('ssm_slab_bytes', 0))}",
+                        "# HELP nexus_prefix_slot_crc_failures_total Total PrefixSlotVault CRC32 failures.",
+                        "# TYPE nexus_prefix_slot_crc_failures_total counter",
+                        f"nexus_prefix_slot_crc_failures_total {int(pvs.get('crc_failures', 0))}",
+                    ])
+            except Exception:
+                pass
+        nr = getattr(app.state, "nexter_runtime", None)
+        if nr is not None and callable(getattr(nr, "prometheus_metrics", None)):
+            try:
+                nr_prom = nr.prometheus_metrics()
+                if isinstance(nr_prom, str) and nr_prom.strip():
+                    lines.extend(nr_prom.strip().splitlines())
+            except Exception:
+                pass
         return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
 
     @app.get("/v1/models")
@@ -2470,6 +2542,20 @@ def create_app(
                 out["vault"] = app.state.vault.telemetry()
             except Exception as exc:
                 out["vault"] = {"error": str(exc)}
+        nr = getattr(app.state, "nexter_runtime", None)
+        if nr is not None:
+            try:
+                ns_fn = getattr(nr, "telemetry_snapshot", None) or getattr(nr, "status", None)
+                out["nexter"] = ns_fn() if callable(ns_fn) else {"attached": True}
+            except Exception as exc:
+                out["nexter"] = {"error": str(exc)}
+        if app.state.prefix_vault is not None and hasattr(app.state.prefix_vault, "stats") and callable(app.state.prefix_vault.stats):
+            try:
+                out["prefix_vault"] = app.state.prefix_vault.stats()
+            except Exception as exc:
+                out["prefix_vault"] = {"error": str(exc)}
+        else:
+            out["prefix_vault"] = {"available": False}
         if app.state.cloud_cube is not None and hasattr(app.state.cloud_cube, "snapshot"):
             try:
                 out["mesh"] = app.state.cloud_cube.snapshot()
@@ -2531,6 +2617,184 @@ def create_app(
                 "eviction_policy": active_pool.eviction_policy,
             }
         return out
+
+    def _prefix_slot_to_dict(ckpt: Any) -> dict[str, Any]:
+        sh = getattr(ckpt, "slot_hash", b"")
+        ph = getattr(ckpt, "parent_hash", b"")
+        return {
+            "slot_id": getattr(ckpt, "slot_id", ""),
+            "slot_hash": sh.hex() if isinstance(sh, (bytes, bytearray)) else str(sh),
+            "parent_slot_id": getattr(ckpt, "parent_slot_id", None),
+            "parent_hash": ph.hex() if isinstance(ph, (bytes, bytearray)) else str(ph),
+            "model_fingerprint": getattr(ckpt, "model_fingerprint", ""),
+            "kv_mode": getattr(ckpt, "kv_mode", ""),
+            "page_size": int(getattr(ckpt, "page_size", 0)),
+            "num_layers": int(getattr(ckpt, "num_layers", 0)),
+            "num_kv_heads": int(getattr(ckpt, "num_kv_heads", 0)),
+            "head_dim": int(getattr(ckpt, "head_dim", 0)),
+            "prefix_tokens": int(getattr(ckpt, "prefix_tokens", 0)),
+            "parent_tokens": int(getattr(ckpt, "parent_tokens", 0)),
+            "delta_blocks": int(getattr(ckpt, "delta_blocks", 0)),
+            "tail_tokens": int(getattr(ckpt, "tail_tokens", 0)),
+            "has_ssm_state": bool(getattr(ckpt, "has_ssm_state", False)),
+            "ssm_codec_id": int(getattr(ckpt, "ssm_codec_id", 0)),
+            "ssm_raw_bytes": int(getattr(ckpt, "ssm_raw_bytes", 0)),
+            "ssm_comp_bytes": int(getattr(ckpt, "ssm_comp_bytes", 0)),
+            "ssm_slab_off": int(getattr(ckpt, "ssm_slab_off", 0)),
+            "ssm_crc32": int(getattr(ckpt, "ssm_crc32", 0)),
+            "metadata": dict(getattr(ckpt, "metadata", {}) or {}),
+            "created_at_s": float(getattr(ckpt, "created_at_s", 0.0)),
+        }
+
+    def _prefix_vault_unavailable() -> JSONResponse:
+        return JSONResponse(
+            status_code=501,
+            content={"error": {"type": "not_implemented", "message": "PrefixSlotVault is not configured."}},
+        )
+
+    @app.get("/v1/nexus/prefix_slots/stats")
+    async def prefix_slots_stats() -> Any:
+        pv = getattr(app.state, "prefix_vault", None)
+        if pv is None:
+            return _prefix_vault_unavailable()
+        return pv.stats()
+
+    @app.get("/v1/nexus/prefix_slots")
+    async def prefix_slots_list() -> Any:
+        pv = getattr(app.state, "prefix_vault", None)
+        if pv is None:
+            return _prefix_vault_unavailable()
+        slots = pv.list_slots()
+        return {"slots": [_prefix_slot_to_dict(s) for s in slots], "count": len(slots)}
+
+    @app.post("/v1/nexus/prefix_slots/save")
+    async def prefix_slots_save(request: Request) -> Any:
+        pv = getattr(app.state, "prefix_vault", None)
+        if pv is None:
+            return _prefix_vault_unavailable()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body."}},
+            )
+        if not isinstance(body, dict) or not body.get("slot_id"):
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": "slot_id is required."}},
+            )
+        slot_id = str(body["slot_id"])
+        token_ids = body.get("token_ids") or []
+        raw_lp = body.get("layer_pages")
+        ssm_b64 = body.get("ssm_state_b64")
+        ssm_bytes = None
+        if ssm_b64 is not None:
+            try:
+                ssm_bytes = base64.b64decode(str(ssm_b64), validate=True)
+            except Exception as exc:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": {"type": "invalid_request_error", "message": f"Invalid ssm_state_b64: {exc}"}},
+                )
+        try:
+            if raw_lp is not None:
+                lp = {int(k): [int(p) for p in v] for k, v in dict(raw_lp).items()}
+                ckpt = pv.save_prefix_slot(
+                    slot_id,
+                    token_ids,
+                    lp,
+                    ssm_state=ssm_bytes,
+                    parent_slot_id=body.get("parent_slot_id"),
+                    kv_mode=body.get("kv_mode"),
+                    num_kv_heads=int(body.get("num_kv_heads", 0)),
+                    head_dim=int(body.get("head_dim", 0)),
+                    min_gain_pct=int(body.get("min_gain_pct", 5)),
+                    allow_nxar_v9=bool(body.get("allow_nxar_v9", True)),
+                    metadata=dict(body.get("metadata") or {}),
+                    overwrite=bool(body.get("overwrite", False)),
+                )
+            else:
+                sess = getattr(app.state, "kv_disk", None) or getattr(app.state.backend, "disk_context", None)
+                if sess is None:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"error": {"type": "invalid_request_error", "message": "layer_pages or active disk_context session is required."}},
+                    )
+                ckpt = pv.save_from_session(
+                    slot_id,
+                    sess,
+                    token_ids,
+                    ssm_state=ssm_bytes,
+                    parent_slot_id=body.get("parent_slot_id"),
+                    metadata=dict(body.get("metadata") or {}),
+                    overwrite=bool(body.get("overwrite", False)),
+                )
+        except FileExistsError as exc:
+            return JSONResponse(status_code=409, content={"error": {"type": "conflict", "message": str(exc)}})
+        except PermissionError as exc:
+            return JSONResponse(status_code=403, content={"error": {"type": "forbidden", "message": str(exc)}})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": {"type": "invalid_request_error", "message": str(exc)}})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": {"type": "prefix_slot_error", "message": str(exc)}})
+        return {"slot": _prefix_slot_to_dict(ckpt)}
+
+    @app.post("/v1/nexus/prefix_slots/restore")
+    async def prefix_slots_restore(request: Request) -> Any:
+        pv = getattr(app.state, "prefix_vault", None)
+        if pv is None:
+            return _prefix_vault_unavailable()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body."}},
+            )
+        if not isinstance(body, dict) or not body.get("slot_id"):
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": "slot_id is required."}},
+            )
+        slot_id = str(body["slot_id"])
+        verify_crc = bool(body.get("verify_crc", True))
+        try:
+            res = pv.restore_prefix_slot(slot_id, verify_crc=verify_crc)
+        except FileNotFoundError as exc:
+            return JSONResponse(status_code=404, content={"error": {"type": "not_found", "message": str(exc)}})
+        except Exception as exc:
+            if type(exc).__name__ == "KVCacheCorruptionError":
+                return JSONResponse(status_code=422, content={"error": {"type": "corruption_error", "message": str(exc)}})
+            return JSONResponse(status_code=500, content={"error": {"type": "prefix_slot_error", "message": str(exc)}})
+        out_res: dict[str, Any] = {
+            "slot": _prefix_slot_to_dict(res.checkpoint),
+            "chain_slot_ids": list(res.chain_slot_ids),
+            "layer_pages": {str(k): v for k, v in res.layer_pages.items()},
+            "tail_token_ids": list(res.tail_token_ids),
+            "restore_ms": float(res.restore_ms),
+        }
+        if isinstance(res.ssm_state, (bytes, bytearray)):
+            out_res["ssm_state_b64"] = base64.b64encode(bytes(res.ssm_state)).decode("ascii")
+        return out_res
+
+    @app.delete("/v1/nexus/prefix_slots/{slot_id}")
+    async def prefix_slots_delete(slot_id: str, cascade: bool = False) -> Any:
+        pv = getattr(app.state, "prefix_vault", None)
+        if pv is None:
+            return _prefix_vault_unavailable()
+        try:
+            deleted = pv.delete_slot(slot_id, cascade=cascade)
+        except PermissionError as exc:
+            return JSONResponse(status_code=403, content={"error": {"type": "forbidden", "message": str(exc)}})
+        except ValueError as exc:
+            return JSONResponse(status_code=409, content={"error": {"type": "conflict", "message": str(exc)}})
+        if not deleted:
+            return JSONResponse(
+                status_code=404,
+                content={"error": {"type": "not_found", "message": f"Prefix slot {slot_id!r} not found."}},
+            )
+        return {"deleted": True, "slot_id": slot_id}
 
     @app.post("/v1/chat/completions")
     async def chat_completions(req: ChatCompletionRequest) -> Any:

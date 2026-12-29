@@ -24,6 +24,7 @@ set(NEXUS_CORE_SOURCES
     native/nexus_sam.cpp
     native/nexus_vision.cpp
     native/nexus_moe_hypervisor.cpp
+    native/nexus_ssm_spec.cpp
 )
 
 if(NEXUS_BUILD_STATIC)
@@ -169,4 +170,9 @@ else()
         target_compile_options(nexus_core PRIVATE -O3 -fPIC)
         target_compile_options(nexus_tests PRIVATE -O3)
     endif()
+endif()
+
+option(NEXUS_BUILD_LLAMA_INTEGRATION "Build integrations/llama_cpp bridge and standalone integration test" ON)
+if(NEXUS_BUILD_LLAMA_INTEGRATION AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/integrations/llama_cpp/CMakeLists.txt")
+    add_subdirectory(integrations/llama_cpp)
 endif()

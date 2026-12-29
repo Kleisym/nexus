@@ -26,9 +26,12 @@ import numpy as np
 
 from . import native_ffi as _ffi
 from .core.evo import HyperSamMemory, OnlineEagleMicroDrafter, Ucb1DraftBandit
+from .core.ngram_k4v import NgramMapK4VDrafter
 from .core.planner import moe_spec_gate
 from .core.sam_drafter import SuffixAutomatonDrafter
+from .core.spec_router import AdaptiveSpecRouter, HwTier, ModelArchClass, SpecStrategy
 from .core.spectral import CoalesceCandidate, coalesce_moe_tree
+from .core.ssm_spec import SsmSpecStateManager
 from .core.verify import (
     SpecTree,
     compact_kv_indices,
@@ -297,6 +300,11 @@ class NexusSpecEngine:
         big_little_heterogeneous: bool = False,
         auto_calibrate_m1: Optional[bool] = None,
         self_drafter: Any = None,
+        ssm_manager: Optional[SsmSpecStateManager] = None,
+        enable_ngram_k4v: bool = True,
+        ngram_k4v_slots: int = 4096,
+        hw_tier: int = int(HwTier.AUTO),
+        arch_class: Optional[int] = None,
     ) -> None:
         self.max_draft = max(1, int(max_draft))
         self.eagle_dim = int(eagle_dim)
@@ -308,9 +316,28 @@ class NexusSpecEngine:
         self.big_little_heterogeneous = bool(big_little_heterogeneous)
         self.auto_calibrate_m1 = auto_calibrate_m1
         self.self_drafter = self_drafter
+        self.ssm_manager = ssm_manager
         self._embed_lookup = embed_lookup_fn or _make_hashed_embed_fn(self.eagle_dim)
         self.hyper_sam = HyperSamMemory(persist_path=persist_path)
         self.sam = self.hyper_sam.live_sam
+        self.ngram_k4v: Optional[NgramMapK4VDrafter] = (
+            NgramMapK4VDrafter(num_slots=int(ngram_k4v_slots)) if enable_ngram_k4v else None
+        )
+        if arch_class is not None:
+            eff_arch_class = int(arch_class)
+        elif self.has_recurrent_state and self.ssm_manager is not None:
+            eff_arch_class = int(ModelArchClass.HYBRID_SSM_REVERSIBLE)
+        elif self.has_recurrent_state or self.ssm_state_bytes > self.max_ssm_copy_bytes:
+            eff_arch_class = int(ModelArchClass.HYBRID_SSM_NO_ROLLBACK)
+        else:
+            eff_arch_class = int(ModelArchClass.DENSE)
+        self.spec_router = AdaptiveSpecRouter(
+            hw_tier=int(hw_tier),
+            arch_class=eff_arch_class,
+            has_mtp_or_self_drafter=(self_drafter is not None),
+            ssm_state_bytes=self.ssm_state_bytes,
+            max_draft_k=self.max_draft,
+        )
         self.jacobi = JacobiLookaheadPool(ngram_n=max(12, self.max_draft + 4))
         self.eagle = OnlineEagleMicroDrafter(
             hidden_dim=self.eagle_dim,
@@ -350,6 +377,8 @@ class NexusSpecEngine:
         self.hyper_sam.reset_session()
         if self.sam is not self.hyper_sam.live_sam:
             self.sam.reset()
+        if self.ngram_k4v is not None:
+            self.ngram_k4v.reset(clear_table=not keep_cross_turn)
         self._last_hidden = None
         self.synced_pos = 0
         if not keep_cross_turn:
@@ -360,6 +389,7 @@ class NexusSpecEngine:
                 embed_lookup_fn=self._embed_lookup,
                 bottleneck_rank=min(32, max(8, self.eagle_dim)),
             )
+            self.spec_router.reset(keep_calibration=False)
             self.ema_t_m1 = 0.0
             self.ema_t_ver = 0.0
             self.ema_emit = 1.0
@@ -399,6 +429,8 @@ class NexusSpecEngine:
                 return cand
             if name == "jacobi":
                 return self.jacobi.propose(seq_tail, max_len=k)
+            if name == "ngram_k4v" and self.ngram_k4v is not None:
+                return self.ngram_k4v.propose(seq_tail, max_len=k)
             if name == "eagle" and seq_tail and self._eagle_ready():
                 h_start = self._last_hidden if self._last_hidden is not None else self._embed_lookup(int(seq_tail[-1]))
                 pairs = self.eagle.draft_chain(h_start, int(seq_tail[-1]), k_steps=k, min_conf=0.20)
@@ -408,7 +440,7 @@ class NexusSpecEngine:
         draft = _run(strategy)
         used = strategy
         if not draft:
-            for alt in ("sam", "hyper_sam", "jacobi", "eagle"):
+            for alt in ("sam", "ngram_k4v", "hyper_sam", "jacobi", "eagle"):
                 if alt == strategy:
                     continue
                 draft = _run(alt)
@@ -739,6 +771,7 @@ class NexusSpecEngine:
             max_len=depth_lim,
             skip_live_sam=(self.sam is self.hyper_sam.live_sam),
         )
+        k4v_cand = self.ngram_k4v.propose(seq_tail, max_len=depth_lim) if self.ngram_k4v is not None else []
         jac_cand = self.jacobi.propose(seq_tail, max_len=depth_lim)
         eagle_cand: list[int] = []
         eagle_alt_cand: list[int] = []
@@ -757,6 +790,7 @@ class NexusSpecEngine:
         if sam_modified and sam_raw:
             branches.append((sam_raw, True, 0.68))
         branches.extend([
+            (k4v_cand, True, 0.72),
             (hsam_cand, True, 0.65),
             (jac_cand, True, 0.55),
             (eagle_cand, False, 0.42),
@@ -929,7 +963,7 @@ class NexusSpecEngine:
         eff_auto_cal = (eff_big_little or max_new_tokens >= 128) if raw_auto_cal is None else bool(raw_auto_cal)
         bypass_reason: Optional[str] = (
             "recurrent_ssm_state"
-            if (eff_has_recurrent or eff_ssm_bytes > eff_max_ssm_bytes)
+            if ((eff_has_recurrent or eff_ssm_bytes > eff_max_ssm_bytes) and self.ssm_manager is None)
             else None
         )
         cur_cap = eff_max_draft
@@ -941,6 +975,7 @@ class NexusSpecEngine:
         if not keep_cross_turn:
             self.hyper_sam = HyperSamMemory()
             self.sam = self.hyper_sam.live_sam
+            self.spec_router.reset(keep_calibration=False)
         else:
             self.hyper_sam.reset_session()
             if self.sam is not self.hyper_sam.live_sam:
@@ -948,6 +983,9 @@ class NexusSpecEngine:
         self.hyper_sam.observe_tokens(seq)
         if self.sam is not self.hyper_sam.live_sam:
             self.sam.extend_many(seq)
+        if self.ngram_k4v is not None:
+            self.ngram_k4v.reset(clear_table=not keep_cross_turn)
+            self.ngram_k4v.extend_batch(seq)
         self.jacobi.record(seq)
         if self.sam.using_native:
             self.sam.jacobi_record(seq, max_win=self.jacobi.ngram_n)
@@ -967,6 +1005,8 @@ class NexusSpecEngine:
         while len(generated) < max_new_tokens:
             rem = max_new_tokens - len(generated)
             arm_name = ""
+            used_strat = ""
+            router_dec = self.spec_router.decide(rem) if (eff_auto_cal or bypass_reason is not None) else None
 
             if bypass_reason is not None:
                 draft: list[int] = []
@@ -999,70 +1039,87 @@ class NexusSpecEngine:
                     if (use_adaptive and accept_streak >= 1 and bypass_reason is None)
                     else k
                 )
-                sam_cand, sam_mlen, sam_period = self.sam.propose_with_period(
-                    None, max_len=max(k, cyclic_jump_len), min_match=2, is_live_tail=True
-                )
-                sam_cycle_clean = (
-                    sam_period > 0
-                    and sam_mlen >= 2 * sam_period
-                    and bool(sam_cand)
-                    and not self._has_sam_cycle_conflict(seq_tail, sam_cand, sam_period)
-                )
-                if sam_cycle_clean and use_adaptive and accept_streak >= 1 and bypass_reason is None:
-                    # Wave-1-verified cyclic jump: finish periodic spans in 2 verify calls total.
-                    k = max(k, cyclic_jump_len)
-                    sam_cand = sam_cand[:k]
-                elif sam_cycle_clean:
-                    sam_cand = sam_cand[:k]
-                elif sam_cand:
-                    sam_cand = self._validate_sam_continuation(seq_tail, sam_cand[:k], k)
-                if sam_mlen >= 3 and len(sam_cand) >= min(k, max(4, k // 2)):
-                    draft = sam_cand[:k]
-                    used_strat = "sam"
-                    arm_name = "sam"
+                k4v_fast: list[int] = []
+                if (
+                    router_dec is not None
+                    and router_dec.strategy == SpecStrategy.NGRAM_K4V
+                    and self.ngram_k4v is not None
+                ):
+                    k4v_fast = self.ngram_k4v.propose(seq_tail, max_len=k)
+                if k4v_fast:
+                    draft = k4v_fast[:k]
+                    used_strat = "ngram_k4v"
+                    arm_name = ""
                 else:
-                    cands: dict[str, list[int]] = {}
-                    if sam_cand:
-                        cands["sam"] = sam_cand
-                    else:
-                        sam_fb, _ = self.sam.propose(None, max_len=k, min_match=1, is_live_tail=True)
-                        if sam_fb:
-                            cands["sam"] = self._validate_sam_continuation(seq_tail, sam_fb, k)
-                    hsam_cand, _ = self.hyper_sam.propose_chain(
-                        seq_tail,
-                        max_len=k,
-                        skip_live_sam=(self.sam is self.hyper_sam.live_sam),
+                    sam_cand, sam_mlen, sam_period = self.sam.propose_with_period(
+                        None, max_len=max(k, cyclic_jump_len), min_match=2, is_live_tail=True
                     )
-                    if hsam_cand:
-                        cands["hyper_sam"] = hsam_cand
-                    jac_cand = self.jacobi.propose(seq_tail, max_len=k)
-                    if jac_cand:
-                        cands["jacobi"] = jac_cand
-                    if seq_tail and self._eagle_ready():
-                        h_start = self._last_hidden if self._last_hidden is not None else self._embed_lookup(int(seq_tail[-1]))
-                        pairs = self.eagle.draft_chain(h_start, int(seq_tail[-1]), k_steps=k, min_conf=0.20)
-                        if pairs:
-                            cands["eagle"] = [tok for tok, _ in pairs]
-                    if not cands and self.self_drafter is not None and hasattr(self.self_drafter, "draft"):
-                        try:
-                            sd_prop = self.self_drafter.draft(seq, k)
-                            sd_toks = list(getattr(sd_prop, "tokens", ()) or ())
-                            if sd_toks:
-                                cands["self_draft"] = [int(t) for t in sd_toks[:k]]
-                        except Exception:
-                            pass
-                    if cands:
-                        if "self_draft" in cands and len(cands) == 1:
-                            arm_name = "self_draft"
-                            used_strat = "self_draft"
-                            draft = cands["self_draft"][:k]
-                        else:
-                            arm_name = self.bandit.select(available=list(cands.keys()))
-                            used_strat = arm_name
-                            draft = cands[arm_name][:k]
+                    sam_cycle_clean = (
+                        sam_period > 0
+                        and sam_mlen >= 2 * sam_period
+                        and bool(sam_cand)
+                        and not self._has_sam_cycle_conflict(seq_tail, sam_cand, sam_period)
+                    )
+                    if sam_cycle_clean and use_adaptive and accept_streak >= 1 and bypass_reason is None:
+                        # Wave-1-verified cyclic jump: finish periodic spans in 2 verify calls total.
+                        k = max(k, cyclic_jump_len)
+                        sam_cand = sam_cand[:k]
+                    elif sam_cycle_clean:
+                        sam_cand = sam_cand[:k]
+                    elif sam_cand:
+                        sam_cand = self._validate_sam_continuation(seq_tail, sam_cand[:k], k)
+                    if sam_mlen >= 3 and len(sam_cand) >= min(k, max(4, k // 2)):
+                        draft = sam_cand[:k]
+                        used_strat = "sam"
+                        arm_name = "sam"
                     else:
-                        draft = []
-                        used_strat = "none"
+                        cands: dict[str, list[int]] = {}
+                        if sam_cand:
+                            cands["sam"] = sam_cand
+                        else:
+                            sam_fb, _ = self.sam.propose(None, max_len=k, min_match=1, is_live_tail=True)
+                            if sam_fb:
+                                cands["sam"] = self._validate_sam_continuation(seq_tail, sam_fb, k)
+                        hsam_cand, _ = self.hyper_sam.propose_chain(
+                            seq_tail,
+                            max_len=k,
+                            skip_live_sam=(self.sam is self.hyper_sam.live_sam),
+                        )
+                        if hsam_cand:
+                            cands["hyper_sam"] = hsam_cand
+                        jac_cand = self.jacobi.propose(seq_tail, max_len=k)
+                        if jac_cand:
+                            cands["jacobi"] = jac_cand
+                        k4v_cand = self.ngram_k4v.propose(seq_tail, max_len=k) if self.ngram_k4v is not None else []
+                        if seq_tail and self._eagle_ready():
+                            h_start = self._last_hidden if self._last_hidden is not None else self._embed_lookup(int(seq_tail[-1]))
+                            pairs = self.eagle.draft_chain(h_start, int(seq_tail[-1]), k_steps=k, min_conf=0.20)
+                            if pairs:
+                                cands["eagle"] = [tok for tok, _ in pairs]
+                        if not cands and k4v_cand:
+                            arm_name = ""
+                            used_strat = "ngram_k4v"
+                            draft = k4v_cand[:k]
+                        elif not cands and self.self_drafter is not None and hasattr(self.self_drafter, "draft"):
+                            try:
+                                sd_prop = self.self_drafter.draft(seq, k)
+                                sd_toks = list(getattr(sd_prop, "tokens", ()) or ())
+                                if sd_toks:
+                                    cands["self_draft"] = [int(t) for t in sd_toks[:k]]
+                            except Exception:
+                                pass
+                        if cands:
+                            if "self_draft" in cands and len(cands) == 1:
+                                arm_name = "self_draft"
+                                used_strat = "self_draft"
+                                draft = cands["self_draft"][:k]
+                            else:
+                                arm_name = self.bandit.select(available=list(cands.keys()))
+                                used_strat = arm_name
+                                draft = cands[arm_name][:k]
+                        elif used_strat != "ngram_k4v":
+                            draft = []
+                            used_strat = "none"
                 td_ms = (time.perf_counter() - td0) * 1e3
 
             tv0 = time.perf_counter()
@@ -1086,9 +1143,23 @@ class NexusSpecEngine:
                 verify_ms=tv_ms,
                 verify_calls=verify_calls,
             )
+            if len(draft) == 0:
+                obs_strat = SpecStrategy.BYPASS
+            elif used_strat == "ngram_k4v":
+                obs_strat = SpecStrategy.NGRAM_K4V
+            elif used_strat in ("sam", "hyper_sam", "jacobi"):
+                obs_strat = SpecStrategy.SAM
+            elif used_strat in ("eagle", "self_draft"):
+                obs_strat = SpecStrategy.SELF_SPEC_MTP_TREE
+            else:
+                obs_strat = SpecStrategy.SAM
+            self.spec_router.observe(
+                obs_strat, len(draft), accepted, len(emitted), td_ms, tv_ms, 0.0
+            )
             if draft:
                 strategy_hits[used_strat] += accepted
-                self.bandit.update(used_strat, accepted=accepted, drafted=len(draft), draft_ms=td_ms)
+                if arm_name and arm_name in self.bandit.arms:
+                    self.bandit.update(used_strat, accepted=accepted, drafted=len(draft), draft_ms=td_ms)
                 if use_adaptive:
                     if accepted == len(draft):
                         accept_streak += 1
@@ -1121,6 +1192,8 @@ class NexusSpecEngine:
             self.hyper_sam.observe_tokens(accepted_emit)
             if self.sam is not self.hyper_sam.live_sam:
                 self.sam.extend_many(accepted_emit)
+            if self.ngram_k4v is not None:
+                self.ngram_k4v.extend_batch(accepted_emit)
             jac_slice = seq[-(len(accepted_emit) + self.jacobi.ngram_n) :]
             self.jacobi.record(jac_slice)
             if self.sam.using_native:
@@ -1157,6 +1230,8 @@ class NexusSpecEngine:
             "ema_t_ver_ms": round(self.ema_t_ver, 4),
             "elapsed_ms": round(elapsed_ms, 2),
             "kl_mode": "exact_kl_zero",
+            "ngram_k4v_stats": self.ngram_k4v.stats() if self.ngram_k4v is not None else None,
+            "spec_router_telemetry": self.spec_router.telemetry(),
         }
         if return_stats:
             return generated, dict(self.last_stats)
@@ -1199,7 +1274,7 @@ class NexusSpecEngine:
         eff_auto_cal = (eff_big_little or max_new_tokens >= 128) if raw_auto_cal is None else bool(raw_auto_cal)
         bypass_reason: Optional[str] = (
             "recurrent_ssm_state"
-            if (eff_has_recurrent or eff_ssm_bytes > eff_max_ssm_bytes)
+            if ((eff_has_recurrent or eff_ssm_bytes > eff_max_ssm_bytes) and self.ssm_manager is None)
             else None
         )
         eff_max_depth = max(1, int(max_depth))
@@ -1231,6 +1306,9 @@ class NexusSpecEngine:
         self.hyper_sam.observe_tokens(seq)
         if self.sam is not self.hyper_sam.live_sam:
             self.sam.extend_many(seq)
+        if self.ngram_k4v is not None:
+            self.ngram_k4v.reset(clear_table=False)
+            self.ngram_k4v.extend_batch(seq)
         if self.sam.using_native:
             self.sam.jacobi_record(seq, max_win=self.jacobi.ngram_n)
         if not use_native_only:
@@ -1382,6 +1460,8 @@ class NexusSpecEngine:
             self.hyper_sam.observe_tokens(accepted_emit)
             if self.sam is not self.hyper_sam.live_sam:
                 self.sam.extend_many(accepted_emit)
+            if self.ngram_k4v is not None:
+                self.ngram_k4v.extend_batch(accepted_emit)
             jac_slice = seq[-(len(accepted_emit) + self.jacobi.ngram_n) :]
             if self.sam.using_native:
                 self.sam.jacobi_record(jac_slice, max_win=self.jacobi.ngram_n)
@@ -1416,6 +1496,8 @@ class NexusSpecEngine:
             "spec_bypass_reason": bypass_reason,
             "elapsed_ms": round(elapsed_ms, 2),
             "kl_mode": "exact_kl_zero_tree",
+            "ngram_k4v_stats": self.ngram_k4v.stats() if self.ngram_k4v is not None else None,
+            "spec_router_telemetry": self.spec_router.telemetry(),
         }
         if return_stats:
             return generated, dict(self.last_stats)
@@ -1480,11 +1562,15 @@ class NexusSpecEngine:
 
 
 __all__ = [
+    "AdaptiveSpecRouter",
     "DiscountedUCBBandit",
     "HyperSamMemory",
     "JacobiLookaheadPool",
     "NexusSpecEngine",
+    "NgramMapK4VDrafter",
     "OnlineEagleMicroDrafter",
+    "SpecStrategy",
+    "SsmSpecStateManager",
     "SuffixAutomatonDrafter",
     "Ucb1DraftBandit",
     "verify_linear_exact",

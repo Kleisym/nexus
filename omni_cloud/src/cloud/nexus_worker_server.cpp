@@ -3719,17 +3719,32 @@ bool Nxc2WorkerServer::start(const Nxc2WorkerConfig& cfg, std::string* err_out) 
     impl_->occupied_slots = 0u;
     impl_->clock_hand = 0u;
 
-    try {
-        impl_->arena.resize(static_cast<size_t>(impl_->capacity_slots) * cfg.expert_slot_bytes);
-        impl_->slot_table.assign(max_possible, UINT32_MAX);
-        impl_->slot_key.assign(impl_->capacity_slots, UINT32_MAX);
-        impl_->slot_ref = std::make_unique<std::atomic<uint8_t>[]>(impl_->capacity_slots);
-        for (uint32_t i = 0; i < impl_->capacity_slots; ++i) {
-            impl_->slot_ref[i].store(0u, std::memory_order_relaxed);
+    while (true) {
+        try {
+            impl_->arena.resize(static_cast<size_t>(impl_->capacity_slots) * cfg.expert_slot_bytes);
+            impl_->slot_table.assign(max_possible, UINT32_MAX);
+            impl_->slot_key.assign(impl_->capacity_slots, UINT32_MAX);
+            impl_->slot_ref = std::make_unique<std::atomic<uint8_t>[]>(impl_->capacity_slots);
+            for (uint32_t i = 0; i < impl_->capacity_slots; ++i) {
+                impl_->slot_ref[i].store(0u, std::memory_order_relaxed);
+            }
+            break;
+        } catch (const std::bad_alloc& e) {
+            impl_->arena.clear();
+            impl_->arena.shrink_to_fit();
+            impl_->slot_table.clear();
+            impl_->slot_key.clear();
+            impl_->slot_ref.reset();
+            if (impl_->capacity_slots > 1u) {
+                impl_->capacity_slots = std::max<uint32_t>(1u, impl_->capacity_slots / 2u);
+                continue;
+            }
+            if (err_out) *err_out = std::string("Nxc2WorkerServer RAM arena alloc failed: ") + e.what();
+            return false;
+        } catch (const std::exception& e) {
+            if (err_out) *err_out = std::string("Nxc2WorkerServer RAM arena alloc failed: ") + e.what();
+            return false;
         }
-    } catch (const std::exception& e) {
-        if (err_out) *err_out = std::string("Nxc2WorkerServer RAM arena alloc failed: ") + e.what();
-        return false;
     }
 
     impl_->pool.start(cfg.compute_threads);

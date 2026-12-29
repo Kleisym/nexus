@@ -232,6 +232,12 @@ def probe_native_capabilities() -> dict[str, bool]:
         "cert_prune_hybrid": bool(
             lib is not None and hasattr(lib, "nexus_attn_cert_prune_pages_hybrid_f32")
         ),
+        "kv_superblock_build_f32": bool(
+            lib is not None and hasattr(lib, "nexus_kv_superblock_build_f32")
+        ),
+        "attn_cert_prune_hierarchical_f32": bool(
+            lib is not None and hasattr(lib, "nexus_attn_cert_prune_hierarchical_f32")
+        ),
         "kv_paged_attn_f32": bool(lib is not None and hasattr(lib, "nexus_kv_paged_attn_f32")),
         "kv_paged_attn_bf16_f32": bool(
             lib is not None and hasattr(lib, "nexus_kv_paged_attn_bf16_f32")
@@ -3039,6 +3045,334 @@ def cert_prune_hybrid(
     return np.sort(order[skip_cnt:]).astype(np.uint32)
 
 
+def cert_prune_hierarchical(
+    q_f32: np.ndarray,
+    sb_k_means: np.ndarray,
+    sb_r_eff: np.ndarray,
+    sb_k_mins: np.ndarray,
+    sb_k_maxs: np.ndarray,
+    sb_tokens: np.ndarray,
+    page_k_means: np.ndarray,
+    page_r_eff: np.ndarray,
+    page_k_mins: np.ndarray,
+    page_k_maxs: np.ndarray,
+    page_lens: np.ndarray,
+    *,
+    sb_rep_k: Optional[np.ndarray] = None,
+    sb_rep_lens: Optional[np.ndarray] = None,
+    sb_size: int = 64,
+    page_size: int = 64,
+    eps_mass: float = 1e-3,
+    inv_sqrt_d: float = 1.0,
+    page_vec_stride: int = 0,
+    page_scalar_stride: int = 0,
+    kv_head: int = 0,
+) -> tuple[np.ndarray, int]:
+    """Two-level hierarchical certified Sphere+AABB pruning over super-blocks and strided pages.
+
+    Returns ``(keep_pages_uint32_sorted, sb_kept)``. Guarantees certified error bound
+    ``<= 2 * eps_mass * V_max`` and avoids touching cold super-block page metadata.
+    """
+    n_pages = int(page_k_means.shape[0])
+    num_sb = int(sb_k_means.shape[0])
+    if n_pages == 0:
+        return np.empty(0, dtype=np.uint32), 0
+    if n_pages == 1 or eps_mass <= 0.0:
+        return np.arange(n_pages, dtype=np.uint32), num_sb
+
+    q = np.ascontiguousarray(q_f32, dtype=np.float32).ravel()
+    head_dim = int(q.size)
+    pl = np.ascontiguousarray(page_lens, dtype=np.uint32).ravel()
+    sb_tok = np.ascontiguousarray(sb_tokens, dtype=np.uint32).ravel()
+    sb_km = np.ascontiguousarray(sb_k_means, dtype=np.float32)
+    sb_re = np.ascontiguousarray(sb_r_eff, dtype=np.float32).ravel()
+    sb_mn = np.ascontiguousarray(sb_k_mins, dtype=np.float32)
+    sb_mx = np.ascontiguousarray(sb_k_maxs, dtype=np.float32)
+    sb_rk = np.ascontiguousarray(sb_rep_k, dtype=np.float32) if sb_rep_k is not None else None
+    sb_rl = np.ascontiguousarray(sb_rep_lens, dtype=np.uint32).ravel() if sb_rep_lens is not None else None
+
+    # Resolve zero-copy strided pointers for [cap, H, D] / [cap, H] views
+    if page_k_means.ndim == 3:
+        h_dim = int(page_k_means.shape[1])
+        pvs = int(page_vec_stride) if page_vec_stride > 0 else h_dim * head_dim
+        pss = int(page_scalar_stride) if page_scalar_stride > 0 else int(page_r_eff.shape[1])
+        pkm_view = page_k_means[:, kv_head, :]
+        pmin_view = page_k_mins[:, kv_head, :]
+        pmax_view = page_k_maxs[:, kv_head, :]
+        pre_view = page_r_eff[:, kv_head]
+    else:
+        pkm_view = page_k_means
+        pmin_view = page_k_mins
+        pmax_view = page_k_maxs
+        pre_view = page_r_eff
+        if page_vec_stride > 0:
+            pvs = int(page_vec_stride)
+        elif pkm_view.ndim == 2 and pkm_view.dtype == np.float32 and pkm_view.strides[1] == 4 and (pkm_view.strides[0] % 4 == 0):
+            pvs = int(pkm_view.strides[0] // 4)
+        else:
+            pkm_view = np.ascontiguousarray(pkm_view, dtype=np.float32)
+            pmin_view = np.ascontiguousarray(pmin_view, dtype=np.float32)
+            pmax_view = np.ascontiguousarray(pmax_view, dtype=np.float32)
+            pvs = head_dim
+        if page_scalar_stride > 0:
+            pss = int(page_scalar_stride)
+        elif pre_view.dtype == np.float32 and pre_view.strides[0] % 4 == 0:
+            pss = int(pre_view.strides[0] // 4)
+        else:
+            pre_view = np.ascontiguousarray(pre_view, dtype=np.float32)
+            pss = 1
+
+    ffi_ok = (
+        pkm_view.dtype == np.float32
+        and pmin_view.dtype == np.float32
+        and pmax_view.dtype == np.float32
+        and pre_view.dtype == np.float32
+        and (pkm_view.ndim == 2 and pkm_view.strides[1] == 4)
+        and (pmin_view.ndim == 2 and pmin_view.strides[1] == 4 and pmin_view.strides[0] == pvs * 4)
+        and (pmax_view.ndim == 2 and pmax_view.strides[1] == 4 and pmax_view.strides[0] == pvs * 4)
+        and (pre_view.strides[0] == pss * 4)
+    )
+
+    ffi = _get_ffi()
+    lib = _get_core_lib()
+    if ffi_ok and ffi is not None:
+        fn_wrap = getattr(ffi, "attn_cert_prune_hierarchical_f32", None)
+        if callable(fn_wrap):
+            try:
+                res = fn_wrap(
+                    q,
+                    sb_km,
+                    sb_re,
+                    sb_mn,
+                    sb_mx,
+                    sb_rk,
+                    sb_tok,
+                    sb_rl,
+                    num_sb,
+                    int(sb_size),
+                    pkm_view,
+                    pre_view,
+                    pmin_view,
+                    pmax_view,
+                    pl,
+                    n_pages,
+                    pvs,
+                    pss,
+                    head_dim,
+                    int(page_size),
+                    float(inv_sqrt_d),
+                    float(eps_mass),
+                )
+                if isinstance(res, tuple) and len(res) == 2:
+                    keep_arr = np.ascontiguousarray(res[0], dtype=np.uint32)
+                    if keep_arr.size > 0:
+                        return keep_arr, int(res[1])
+            except Exception:
+                pass
+
+    if ffi_ok and lib is not None and hasattr(lib, "nexus_attn_cert_prune_hierarchical_f32"):
+        c_fn = _get_ctypes_fn(
+            lib,
+            "nexus_attn_cert_prune_hierarchical_f32",
+            ctypes.c_int32,
+            [
+                ctypes.c_void_p,  # q
+                ctypes.c_void_p,  # sb_k_means
+                ctypes.c_void_p,  # sb_r_eff
+                ctypes.c_void_p,  # sb_k_mins
+                ctypes.c_void_p,  # sb_k_maxs
+                ctypes.c_void_p,  # sb_rep_k_or_null
+                ctypes.c_void_p,  # sb_tokens
+                ctypes.c_void_p,  # sb_rep_lens_or_null
+                ctypes.c_uint32,  # num_sb
+                ctypes.c_uint32,  # sb_size
+                ctypes.c_void_p,  # page_k_means
+                ctypes.c_void_p,  # page_r_eff
+                ctypes.c_void_p,  # page_k_mins
+                ctypes.c_void_p,  # page_k_maxs
+                ctypes.c_void_p,  # page_lens
+                ctypes.c_uint32,  # num_pages
+                ctypes.c_uint32,  # page_vec_stride
+                ctypes.c_uint32,  # page_scalar_stride
+                ctypes.c_uint32,  # head_dim
+                ctypes.c_uint32,  # page_size
+                ctypes.c_float,   # inv_sqrt_d
+                ctypes.c_float,   # eps_mass
+                ctypes.c_void_p,  # out_keep_pages
+                ctypes.c_void_p,  # out_sb_kept_or_null
+            ],
+        )
+        if c_fn is not None:
+            try:
+                out_keep = np.empty(n_pages, dtype=np.uint32)
+                out_sb_kept = ctypes.c_uint32(0)
+                rc = int(
+                    c_fn(
+                        q.ctypes.data,
+                        sb_km.ctypes.data if num_sb > 0 else 0,
+                        sb_re.ctypes.data if num_sb > 0 else 0,
+                        sb_mn.ctypes.data if num_sb > 0 else 0,
+                        sb_mx.ctypes.data if num_sb > 0 else 0,
+                        sb_rk.ctypes.data if (sb_rk is not None and num_sb > 0) else 0,
+                        sb_tok.ctypes.data if num_sb > 0 else 0,
+                        sb_rl.ctypes.data if (sb_rl is not None and num_sb > 0) else 0,
+                        num_sb,
+                        int(sb_size),
+                        pkm_view.ctypes.data,
+                        pre_view.ctypes.data,
+                        pmin_view.ctypes.data,
+                        pmax_view.ctypes.data,
+                        pl.ctypes.data,
+                        n_pages,
+                        pvs,
+                        pss,
+                        head_dim,
+                        int(page_size),
+                        float(inv_sqrt_d),
+                        float(eps_mass),
+                        out_keep.ctypes.data,
+                        ctypes.byref(out_sb_kept),
+                    )
+                )
+                if rc >= 0:
+                    return np.ascontiguousarray(out_keep[:rc], dtype=np.uint32), int(out_sb_kept.value)
+            except Exception:
+                pass
+
+    # Exact float64 pure-NumPy 2-level fallback
+    eff_sb = max(1, int(sb_size))
+    zeros_rq = np.zeros(n_pages, dtype=np.float32)
+    if num_sb == 0:
+        return (
+            cert_prune_hybrid(
+                q,
+                pkm_view,
+                pre_view,
+                zeros_rq,
+                pmin_view,
+                pmax_view,
+                pl,
+                page_size=int(page_size),
+                eps_mass=float(eps_mass),
+                inv_sqrt_d=float(inv_sqrt_d),
+            ),
+            0,
+        )
+
+    q64 = q.astype(np.float64)
+    q_norm = float(np.linalg.norm(q64))
+    q_pos = np.maximum(q64, 0.0)
+    q_neg = np.minimum(q64, 0.0)
+    inv_sd = float(inv_sqrt_d)
+
+    sb_nz = np.nonzero(sb_tok > 0)[0]
+    if sb_nz.size == 0:
+        return np.empty(0, dtype=np.uint32), 0
+
+    sb_c = (sb_km[sb_nz].astype(np.float64) @ q64) * inv_sd
+    sb_sph = sb_c + q_norm * np.maximum(0.0, sb_re[sb_nz].astype(np.float64)) * inv_sd
+    sb_box = ((sb_mx[sb_nz].astype(np.float64) @ q_pos) + (sb_mn[sb_nz].astype(np.float64) @ q_neg)) * inv_sd
+    sb_ub = np.maximum(sb_c, np.minimum(sb_sph, sb_box))
+    if sb_rk is not None and sb_rl is not None:
+        sb_rep_s = (sb_rk[sb_nz].astype(np.float64) @ q64) * inv_sd
+        has_rep = sb_rl[sb_nz] > 0
+        sb_ub = np.where(has_rep, np.maximum(sb_ub, sb_rep_s), sb_ub)
+        sb_key = np.where(has_rep, np.maximum(sb_c, sb_rep_s), sb_c)
+    else:
+        sb_rep_s = sb_c
+        has_rep = np.zeros(sb_nz.size, dtype=bool)
+        sb_key = sb_c
+
+    shift_l1 = float(np.max(sb_key))
+    # Seed top-2 super-blocks for tighter Z_lb
+    seed_ord = np.argsort(-sb_key)[: min(2, int(sb_nz.size))]
+    seed_sb_set = {int(sb_nz[i]) for i in seed_ord.tolist()}
+    seed_pages: list[np.ndarray] = []
+    for sbi in seed_sb_set:
+        p0 = sbi * eff_sb
+        p1 = min(n_pages, p0 + eff_sb)
+        if p1 > p0:
+            seed_pages.append(np.arange(p0, p1, dtype=np.int64))
+    seed_idx = np.concatenate(seed_pages) if seed_pages else np.empty(0, dtype=np.int64)
+    seed_idx = seed_idx[pl[seed_idx] > 0]
+    seed_c = (pkm_view[seed_idx].astype(np.float64) @ q64) * inv_sd if seed_idx.size > 0 else np.empty(0, dtype=np.float64)
+    if seed_c.size > 0:
+        shift_l1 = max(shift_l1, float(np.max(seed_c)))
+
+    z_lb_l1 = float(np.sum(pl[seed_idx].astype(np.float64) * np.exp(np.clip(seed_c - shift_l1, -500.0, 0.0))))
+    sb_tok_f = sb_tok[sb_nz].astype(np.float64)
+    lm_mean = sb_tok_f * np.exp(np.clip(sb_c - shift_l1, -500.0, 0.0))
+    if sb_rl is not None:
+        lm_rep = np.where(has_rep, sb_rl[sb_nz].astype(np.float64) * np.exp(np.clip(sb_rep_s - shift_l1, -500.0, 0.0)), 0.0)
+        lm_sb = np.maximum(lm_mean, lm_rep)
+    else:
+        lm_sb = lm_mean
+    for pos_i, sbi in enumerate(sb_nz.tolist()):
+        if sbi not in seed_sb_set:
+            z_lb_l1 += float(lm_sb[pos_i])
+
+    ub_m_sb = sb_tok_f * np.exp(np.clip(sb_ub - shift_l1, -500.0, 60.0))
+    l1_order = np.argsort(ub_m_sb, kind="stable")
+    l1_budget = 0.5 * float(eps_mass) * max(z_lb_l1, 1e-300)
+    accum_l1 = 0.0
+    pruned_pos: set[int] = set()
+    for pos_i in l1_order[:-1].tolist():
+        val = float(ub_m_sb[pos_i])
+        if accum_l1 + val <= l1_budget:
+            accum_l1 += val
+            pruned_pos.add(pos_i)
+        else:
+            break
+
+    surv_sbs = [int(sb_nz[i]) for i in range(int(sb_nz.size)) if i not in pruned_pos]
+    kept_sb = len(surv_sbs)
+    if sb_nz.size > 4 and kept_sb * 2 > int(sb_nz.size):
+        keep_flat = cert_prune_hybrid(
+            q,
+            pkm_view,
+            pre_view,
+            zeros_rq,
+            pmin_view,
+            pmax_view,
+            pl,
+            page_size=int(page_size),
+            eps_mass=float(eps_mass),
+            inv_sqrt_d=inv_sd,
+        )
+        return keep_flat, int(sb_nz.size)
+
+    p_chunks = [np.arange(s * eff_sb, min(n_pages, (s + 1) * eff_sb), dtype=np.int64) for s in surv_sbs]
+    surv_idx = np.concatenate(p_chunks) if p_chunks else np.empty(0, dtype=np.int64)
+    surv_idx = surv_idx[pl[surv_idx] > 0]
+    if surv_idx.size <= 1:
+        return surv_idx.astype(np.uint32), kept_sb
+
+    p_dots = pkm_view[surv_idx].astype(np.float64) @ q64
+    p_c = p_dots * inv_sd
+    p_sph = p_dots + q_norm * np.maximum(0.0, pre_view[surv_idx].astype(np.float64))
+    p_box = (pmax_view[surv_idx].astype(np.float64) @ q_pos) + (pmin_view[surv_idx].astype(np.float64) @ q_neg)
+    p_ub = np.maximum(p_c, np.minimum(p_sph, p_box) * inv_sd)
+
+    shift_l2 = max(shift_l1, float(np.max(p_c)))
+    pl_f = pl[surv_idx].astype(np.float64)
+    z_lb_l2 = float(np.sum(pl_f * np.exp(np.clip(p_c - shift_l2, -500.0, 0.0))))
+    accum_l1_sh = accum_l1 * float(np.exp(min(0.0, shift_l1 - shift_l2)))
+    rem_budget = max(0.0, float(eps_mass) * z_lb_l2 - accum_l1_sh)
+
+    ub_m_p = pl_f * np.exp(np.clip(p_ub - shift_l2, -500.0, 60.0))
+    order = np.argsort(ub_m_p, kind="stable")
+    accum_l2 = 0.0
+    skip_cnt = 0
+    for idx in order.tolist():
+        val = float(ub_m_p[idx])
+        if skip_cnt < int(surv_idx.size) - 1 and accum_l2 + val <= rem_budget:
+            accum_l2 += val
+            skip_cnt += 1
+        else:
+            break
+    return np.sort(surv_idx[order[skip_cnt:]]).astype(np.uint32), kept_sb
+
+
 def paged_attn_native_f32(
     q_f32: np.ndarray,
     k_pages_f32: np.ndarray,
@@ -3125,6 +3459,7 @@ __all__ = [
     "VALID_MODES",
     "bf16_u16_to_f32",
     "bf16_u16_to_f32_into",
+    "cert_prune_hierarchical",
     "cert_prune_hybrid",
     "compute_kv_page_stats",
     "crc32_ieee_fast",

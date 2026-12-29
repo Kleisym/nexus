@@ -15,6 +15,7 @@
 #include <cstring>
 #include <type_traits>
 
+#include "nexus_iq_tables.hpp"
 #if defined(NEXUS_ENABLE_AVX512VNNI_KERNELS)
   #include <immintrin.h>
 #endif
@@ -44,12 +45,50 @@ struct BlockIq4Xs {
     uint8_t  scales_l[4];
     uint8_t  qs[128];
 };
+struct BlockQ6_K {
+    uint8_t  ql[128];
+    uint8_t  qh[64];
+    int8_t   scales[16];
+    uint16_t d;
+};
+struct BlockIq2Xxs {
+    uint16_t d;
+    uint16_t qs[32];
+};
+struct BlockIq2Xs {
+    uint16_t d;
+    uint16_t qs[32];
+    uint8_t  scales[8];
+};
+struct BlockIq1S {
+    uint16_t d;
+    uint8_t  qs[32];
+    uint16_t qh[8];
+};
+struct BlockIq3S {
+    uint16_t d;
+    uint8_t  qs[64];
+    uint8_t  qh[8];
+    uint8_t  signs[32];
+    uint8_t  scales[4];
+};
 #pragma pack(pop)
 
 static_assert(sizeof(BlockQ4_0) == 18, "BlockQ4_0 size mismatch");
 static_assert(sizeof(BlockQ8_0) == 34, "BlockQ8_0 size mismatch");
 static_assert(sizeof(BlockQ4_K) == 144, "BlockQ4_K size mismatch");
 static_assert(sizeof(BlockIq4Xs) == 136, "BlockIq4Xs size mismatch");
+static_assert(sizeof(BlockQ6_K) == 210 && offsetof(BlockQ6_K, d) == 208, "BlockQ6_K layout mismatch");
+static_assert(sizeof(BlockIq2Xxs) == 66, "BlockIq2Xxs size mismatch");
+static_assert(sizeof(BlockIq2Xs) == 74, "BlockIq2Xs size mismatch");
+static_assert(sizeof(BlockIq1S) == 50, "BlockIq1S size mismatch");
+static_assert(sizeof(BlockIq3S) == 110, "BlockIq3S size mismatch");
+
+static inline __m128i load_bsum8_from_bsum16_512(const int16_t bs16[16]) noexcept {
+    const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bs16));
+    const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bs16 + 8));
+    return _mm_hadd_epi16(b0, b1);
+}
 
 alignas(16) static constexpr int8_t kIq4NlLut512[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
@@ -82,6 +121,10 @@ static inline int32_t hsum128_epi32_512(__m128i x) noexcept {
 
 static inline int32_t hsum256_epi32_512(__m256i v) noexcept {
     return hsum128_epi32_512(_mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1)));
+}
+
+static inline int32_t hsum512_epi32_512(__m512i v) noexcept {
+    return hsum256_epi32_512(_mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti32x8_epi32(v, 1)));
 }
 
 static inline __m512i pair_256_to_512(__m256i lo, __m256i hi) noexcept {
@@ -518,7 +561,7 @@ static inline void tile_q4_k_4r_avx512vnni(
                     _mm512_castsi512_si256(isum01[m]), _mm512_extracti32x8_epi32(isum01[m], 1),
                     _mm512_castsi512_si256(isum23[m]), _mm512_extracti32x8_epi32(isum23[m], 1));
                 const float xd = x_d[bm_base + static_cast<size_t>(mi)];
-                const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_bsums + (bm_base + static_cast<size_t>(mi)) * 8u));
+                const __m128i vb = load_bsum8_from_bsum16_512(x_bsums + (bm_base + static_cast<size_t>(mi)) * 16u);
                 const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(pk), _mm256_extracti128_si256(pk, 1));
                 const __m128i md4 = _mm_hadd_epi32(
                     _mm_hadd_epi32(_mm_madd_epi16(vmn[0], vb), _mm_madd_epi16(vmn[1], vb)),
@@ -1182,6 +1225,416 @@ void eval_q4_0_4x4_down_slice_2g_m1_avx512vnni(
     out8[5] = hsum256_ps_512(_mm512_extractf32x8_ps(a45, 1));
     out8[6] = hsum256_ps_512(_mm512_castps512_ps256(a67));
     out8[7] = hsum256_ps_512(_mm512_extractf32x8_ps(a67, 1));
+}
+
+template <int MR>
+static inline void tile_q6_k_row_avx512vnni(
+    const BlockQ6_K* rp, uint32_t nb, const int8_t* x_qs, const float* x_d, const int16_t* x_bsum16, float out_m[MR]
+) noexcept {
+    const __m512i m0f = _mm512_set1_epi8(0x0F);
+    const __m512i m03 = _mm512_set1_epi8(0x03);
+    const __m512i z = _mm512_setzero_si512();
+    const uint32_t ms = static_cast<uint32_t>(MR);
+    float facc[MR] = {};
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b + 2u < nb) _mm_prefetch(reinterpret_cast<const char*>(&rp[b + 2u]), _MM_HINT_T0);
+        const BlockQ6_K& blk = rp[b];
+        const float wd = fp16_to_f32_512(blk.d);
+        __m512i isum[MR];
+        for (int m = 0; m < MR; ++m) isum[m] = z;
+        const size_t bg_base = static_cast<size_t>(b) * 8u;
+        for (int half = 0; half < 2; ++half) {
+            const __m512i ql64 = _mm512_loadu_si512(reinterpret_cast<const void*>(blk.ql + half * 64));
+            const __m256i qh256 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk.qh + half * 32));
+            const __m512i qh_lo = bcast_256_to_512(qh256);
+            const __m512i u01 = _mm512_or_si512(
+                _mm512_and_si512(ql64, m0f),
+                _mm512_slli_epi16(_mm512_and_si512(
+                    pair_256_to_512(qh256, _mm256_srli_epi16(qh256, 2)), m03), 4));
+            const __m512i u23 = _mm512_or_si512(
+                _mm512_and_si512(_mm512_srli_epi16(ql64, 4), m0f),
+                _mm512_slli_epi16(_mm512_and_si512(
+                    pair_256_to_512(_mm256_srli_epi16(qh256, 4), _mm256_srli_epi16(qh256, 6)), m03), 4));
+            (void)qh_lo;
+            const int8_t* sc_h = blk.scales + half * 8;
+            const __m512i vsc01 = pair_256_to_512(
+                _mm256_set_m128i(_mm_set1_epi32(sc_h[1]), _mm_set1_epi32(sc_h[0])),
+                _mm256_set_m128i(_mm_set1_epi32(sc_h[3]), _mm_set1_epi32(sc_h[2])));
+            const __m512i vsc23 = pair_256_to_512(
+                _mm256_set_m128i(_mm_set1_epi32(sc_h[5]), _mm_set1_epi32(sc_h[4])),
+                _mm256_set_m128i(_mm_set1_epi32(sc_h[7]), _mm_set1_epi32(sc_h[6])));
+            const int8_t* x0_b = x_qs + ((bg_base + static_cast<size_t>(half * 4 + 0)) * ms) * 32u;
+            const int8_t* x1_b = x_qs + ((bg_base + static_cast<size_t>(half * 4 + 1)) * ms) * 32u;
+            const int8_t* x2_b = x_qs + ((bg_base + static_cast<size_t>(half * 4 + 2)) * ms) * 32u;
+            const int8_t* x3_b = x_qs + ((bg_base + static_cast<size_t>(half * 4 + 3)) * ms) * 32u;
+            for (int m = 0; m < MR; ++m) {
+                const __m512i xv01 = pair_256_to_512(
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(x0_b + m * 32)),
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(x1_b + m * 32)));
+                const __m512i xv23 = pair_256_to_512(
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(x2_b + m * 32)),
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(x3_b + m * 32)));
+                isum[m] = _mm512_add_epi32(isum[m], _mm512_mullo_epi32(_mm512_dpbusd_epi32(z, u01, xv01), vsc01));
+                isum[m] = _mm512_add_epi32(isum[m], _mm512_mullo_epi32(_mm512_dpbusd_epi32(z, u23, xv23), vsc23));
+            }
+        }
+        const __m256i vsc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk.scales)));
+        const size_t bm_base = static_cast<size_t>(b) * ms;
+        for (int m = 0; m < MR; ++m) {
+            const __m256i vbs16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_bsum16 + (bm_base + m) * 16u));
+            const __m256i vmd = _mm256_madd_epi16(vsc16, vbs16);
+            const int32_t tot = hsum512_epi32_512(isum[m]) - (hsum256_epi32_512(vmd) * 32);
+            facc[m] += (wd * x_d[bm_base + m]) * static_cast<float>(tot);
+        }
+    }
+    for (int m = 0; m < MR; ++m) out_m[m] = facc[m];
+}
+
+template <int MR>
+static inline void tile_iq2_xxs_row_avx512vnni(
+    const BlockIq2Xxs* rp, uint32_t nb, const int8_t* x_qs, const float* x_d, float out_m[MR]
+) noexcept {
+    const __m256i vrep = _mm256_setr_epi8(
+        0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
+        2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
+    const __m512i vmask = bcast_256_to_512(_mm256_setr_epi8(
+        0x01,0x02,0x04,0x08,0x10,0x20,0x40,static_cast<char>(0x80),
+        0x01,0x02,0x04,0x08,0x10,0x20,0x40,static_cast<char>(0x80),
+        0x01,0x02,0x04,0x08,0x10,0x20,0x40,static_cast<char>(0x80),
+        0x01,0x02,0x04,0x08,0x10,0x20,0x40,static_cast<char>(0x80)));
+    const __m512i z = _mm512_setzero_si512();
+    const uint32_t ms = static_cast<uint32_t>(MR);
+    float facc[MR] = {};
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b + 2u < nb) _mm_prefetch(reinterpret_cast<const char*>(&rp[b + 2u]), _MM_HINT_T0);
+        const BlockIq2Xxs& blk = rp[b];
+        const float wd = fp16_to_f32_512(blk.d) * 0.125f;
+        const uint8_t* qp = reinterpret_cast<const uint8_t*>(blk.qs);
+        __m512i isum[MR];
+        for (int m = 0; m < MR; ++m) isum[m] = z;
+        const size_t bg_base = static_cast<size_t>(b) * 8u;
+        for (int ib = 0; ib < 8; ib += 2) {
+            const uint32_t a0 = load_u32_le_512(qp + ib * 8 + 0), a1 = load_u32_le_512(qp + ib * 8 + 4);
+            const uint32_t b0 = load_u32_le_512(qp + ib * 8 + 8), b1 = load_u32_le_512(qp + ib * 8 + 12);
+            const __m512i vls = pair_256_to_512(
+                _mm256_set1_epi32(static_cast<int32_t>(2u * (a1 >> 28) + 1u)),
+                _mm256_set1_epi32(static_cast<int32_t>(2u * (b1 >> 28) + 1u)));
+            const __m512i ug = pair_256_to_512(
+                _mm256_set_epi64x(
+                    static_cast<int64_t>(nexus::iq::kIq2XxsGrid[(a0 >> 24) & 0xFFu]),
+                    static_cast<int64_t>(nexus::iq::kIq2XxsGrid[(a0 >> 16) & 0xFFu]),
+                    static_cast<int64_t>(nexus::iq::kIq2XxsGrid[(a0 >>  8) & 0xFFu]),
+                    static_cast<int64_t>(nexus::iq::kIq2XxsGrid[(a0 >>  0) & 0xFFu])),
+                _mm256_set_epi64x(
+                    static_cast<int64_t>(nexus::iq::kIq2XxsGrid[(b0 >> 24) & 0xFFu]),
+                    static_cast<int64_t>(nexus::iq::kIq2XxsGrid[(b0 >> 16) & 0xFFu]),
+                    static_cast<int64_t>(nexus::iq::kIq2XxsGrid[(b0 >>  8) & 0xFFu]),
+                    static_cast<int64_t>(nexus::iq::kIq2XxsGrid[(b0 >>  0) & 0xFFu])));
+            const uint32_t s0 =
+                static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[(a1 >>  0) & 0x7Fu]) |
+                (static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[(a1 >>  7) & 0x7Fu]) << 8) |
+                (static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[(a1 >> 14) & 0x7Fu]) << 16) |
+                (static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[(a1 >> 21) & 0x7Fu]) << 24);
+            const uint32_t s1 =
+                static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[(b1 >>  0) & 0x7Fu]) |
+                (static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[(b1 >>  7) & 0x7Fu]) << 8) |
+                (static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[(b1 >> 14) & 0x7Fu]) << 16) |
+                (static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[(b1 >> 21) & 0x7Fu]) << 24);
+            const __m512i vb_sign = pair_256_to_512(
+                _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int32_t>(s0)), vrep),
+                _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int32_t>(s1)), vrep));
+            const __mmask64 neg = _mm512_test_epi8_mask(vb_sign, vmask);
+            const int8_t* x0_b = x_qs + ((bg_base + static_cast<size_t>(ib)) * ms) * 32u;
+            const int8_t* x1_b = x_qs + ((bg_base + static_cast<size_t>(ib + 1)) * ms) * 32u;
+            for (int m = 0; m < MR; ++m) {
+                const __m512i xv = pair_256_to_512(
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(x0_b + m * 32)),
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(x1_b + m * 32)));
+                const __m512i sx = _mm512_mask_sub_epi8(xv, neg, z, xv);
+                isum[m] = _mm512_add_epi32(isum[m], _mm512_mullo_epi32(_mm512_dpbusd_epi32(z, ug, sx), vls));
+            }
+        }
+        const size_t bm_base = static_cast<size_t>(b) * ms;
+        for (int m = 0; m < MR; ++m) facc[m] += (wd * x_d[bm_base + m]) * static_cast<float>(hsum512_epi32_512(isum[m]));
+    }
+    for (int m = 0; m < MR; ++m) out_m[m] = facc[m];
+}
+
+template <int MR>
+static inline void tile_iq2_xs_row_avx512vnni(
+    const BlockIq2Xs* rp, uint32_t nb, const int8_t* x_qs, const float* x_d, float out_m[MR]
+) noexcept {
+    const __m256i vrep = _mm256_setr_epi8(
+        0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
+        2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
+    const __m512i vmask = bcast_256_to_512(_mm256_setr_epi8(
+        0x01,0x02,0x04,0x08,0x10,0x20,0x40,static_cast<char>(0x80),
+        0x01,0x02,0x04,0x08,0x10,0x20,0x40,static_cast<char>(0x80),
+        0x01,0x02,0x04,0x08,0x10,0x20,0x40,static_cast<char>(0x80),
+        0x01,0x02,0x04,0x08,0x10,0x20,0x40,static_cast<char>(0x80)));
+    const __m512i z = _mm512_setzero_si512();
+    const uint32_t ms = static_cast<uint32_t>(MR);
+    float facc[MR] = {};
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b + 2u < nb) _mm_prefetch(reinterpret_cast<const char*>(&rp[b + 2u]), _MM_HINT_T0);
+        const BlockIq2Xs& blk = rp[b];
+        const float wd = fp16_to_f32_512(blk.d) * 0.125f;
+        __m512i isum[MR];
+        for (int m = 0; m < MR; ++m) isum[m] = z;
+        const size_t bg_base = static_cast<size_t>(b) * 8u;
+        for (int ib = 0; ib < 8; ib += 2) {
+            const uint8_t sb0 = blk.scales[ib], sb1 = blk.scales[ib + 1];
+            const __m512i vls = pair_256_to_512(
+                _mm256_set_m128i(_mm_set1_epi32(2 * (sb0 >> 4) + 1), _mm_set1_epi32(2 * (sb0 & 0x0F) + 1)),
+                _mm256_set_m128i(_mm_set1_epi32(2 * (sb1 >> 4) + 1), _mm_set1_epi32(2 * (sb1 & 0x0F) + 1)));
+            const uint16_t* qa = blk.qs + ib * 4;
+            const __m512i ug = pair_256_to_512(
+                _mm256_set_epi64x(
+                    static_cast<int64_t>(nexus::iq::kIq2XsGrid[qa[3] & 0x1FFu]),
+                    static_cast<int64_t>(nexus::iq::kIq2XsGrid[qa[2] & 0x1FFu]),
+                    static_cast<int64_t>(nexus::iq::kIq2XsGrid[qa[1] & 0x1FFu]),
+                    static_cast<int64_t>(nexus::iq::kIq2XsGrid[qa[0] & 0x1FFu])),
+                _mm256_set_epi64x(
+                    static_cast<int64_t>(nexus::iq::kIq2XsGrid[qa[7] & 0x1FFu]),
+                    static_cast<int64_t>(nexus::iq::kIq2XsGrid[qa[6] & 0x1FFu]),
+                    static_cast<int64_t>(nexus::iq::kIq2XsGrid[qa[5] & 0x1FFu]),
+                    static_cast<int64_t>(nexus::iq::kIq2XsGrid[qa[4] & 0x1FFu])));
+            const uint32_t s0 =
+                static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[qa[0] >> 9]) |
+                (static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[qa[1] >> 9]) << 8) |
+                (static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[qa[2] >> 9]) << 16) |
+                (static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[qa[3] >> 9]) << 24);
+            const uint32_t s1 =
+                static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[qa[4] >> 9]) |
+                (static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[qa[5] >> 9]) << 8) |
+                (static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[qa[6] >> 9]) << 16) |
+                (static_cast<uint32_t>(nexus::iq::kSignsIq2Xs[qa[7] >> 9]) << 24);
+            const __m512i vb_sign = pair_256_to_512(
+                _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int32_t>(s0)), vrep),
+                _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int32_t>(s1)), vrep));
+            const __mmask64 neg = _mm512_test_epi8_mask(vb_sign, vmask);
+            const int8_t* x0_b = x_qs + ((bg_base + static_cast<size_t>(ib)) * ms) * 32u;
+            const int8_t* x1_b = x_qs + ((bg_base + static_cast<size_t>(ib + 1)) * ms) * 32u;
+            for (int m = 0; m < MR; ++m) {
+                const __m512i xv = pair_256_to_512(
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(x0_b + m * 32)),
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(x1_b + m * 32)));
+                const __m512i sx = _mm512_mask_sub_epi8(xv, neg, z, xv);
+                isum[m] = _mm512_add_epi32(isum[m], _mm512_mullo_epi32(_mm512_dpbusd_epi32(z, ug, sx), vls));
+            }
+        }
+        const size_t bm_base = static_cast<size_t>(b) * ms;
+        for (int m = 0; m < MR; ++m) facc[m] += (wd * x_d[bm_base + m]) * static_cast<float>(hsum512_epi32_512(isum[m]));
+    }
+    for (int m = 0; m < MR; ++m) out_m[m] = facc[m];
+}
+
+template <int MR>
+static inline void tile_iq1_s_row_avx512vnni(
+    const BlockIq1S* rp, uint32_t nb, const int8_t* x_qs, const float* x_d, const int16_t* x_bsum16, float out_m[MR]
+) noexcept {
+    const __m512i v1 = _mm512_set1_epi8(1);
+    const __m512i z = _mm512_setzero_si512();
+    const uint32_t ms = static_cast<uint32_t>(MR);
+    float facc[MR] = {};
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b + 2u < nb) _mm_prefetch(reinterpret_cast<const char*>(&rp[b + 2u]), _MM_HINT_T0);
+        const BlockIq1S& blk = rp[b];
+        const float wd = fp16_to_f32_512(blk.d) * 0.125f;
+        __m512i isum_u[MR];
+        int32_t bsum_term[MR] = {};
+        for (int m = 0; m < MR; ++m) isum_u[m] = z;
+        const size_t bg_base = static_cast<size_t>(b) * 8u;
+        const size_t bm_base = static_cast<size_t>(b) * ms;
+        for (int ib = 0; ib < 8; ib += 2) {
+            const uint16_t qh0 = blk.qh[ib], qh1 = blk.qh[ib + 1];
+            const int32_t dl0 = static_cast<int32_t>(2u * ((qh0 >> 12) & 7u) + 1u);
+            const int32_t dl1 = static_cast<int32_t>(2u * ((qh1 >> 12) & 7u) + 1u);
+            const int32_t bc0 = dl0 * (((qh0 & 0x8000u) != 0u) ? -9 : -7);
+            const int32_t bc1 = dl1 * (((qh1 & 0x8000u) != 0u) ? -9 : -7);
+            const __m512i vdl = pair_256_to_512(_mm256_set1_epi32(dl0), _mm256_set1_epi32(dl1));
+            const uint8_t* qa = blk.qs + ib * 4;
+            const __m512i ug = _mm512_add_epi8(pair_256_to_512(
+                _mm256_set_epi64x(
+                    static_cast<int64_t>(nexus::iq::kIq1SGrid[static_cast<uint32_t>(qa[3]) | ((static_cast<uint32_t>(qh0 >> 9) & 7u) << 8)]),
+                    static_cast<int64_t>(nexus::iq::kIq1SGrid[static_cast<uint32_t>(qa[2]) | ((static_cast<uint32_t>(qh0 >> 6) & 7u) << 8)]),
+                    static_cast<int64_t>(nexus::iq::kIq1SGrid[static_cast<uint32_t>(qa[1]) | ((static_cast<uint32_t>(qh0 >> 3) & 7u) << 8)]),
+                    static_cast<int64_t>(nexus::iq::kIq1SGrid[static_cast<uint32_t>(qa[0]) | ((static_cast<uint32_t>(qh0 >> 0) & 7u) << 8)])),
+                _mm256_set_epi64x(
+                    static_cast<int64_t>(nexus::iq::kIq1SGrid[static_cast<uint32_t>(qa[7]) | ((static_cast<uint32_t>(qh1 >> 9) & 7u) << 8)]),
+                    static_cast<int64_t>(nexus::iq::kIq1SGrid[static_cast<uint32_t>(qa[6]) | ((static_cast<uint32_t>(qh1 >> 6) & 7u) << 8)]),
+                    static_cast<int64_t>(nexus::iq::kIq1SGrid[static_cast<uint32_t>(qa[5]) | ((static_cast<uint32_t>(qh1 >> 3) & 7u) << 8)]),
+                    static_cast<int64_t>(nexus::iq::kIq1SGrid[static_cast<uint32_t>(qa[4]) | ((static_cast<uint32_t>(qh1 >> 0) & 7u) << 8)]))), v1);
+            const int8_t* x0_b = x_qs + ((bg_base + static_cast<size_t>(ib)) * ms) * 32u;
+            const int8_t* x1_b = x_qs + ((bg_base + static_cast<size_t>(ib + 1)) * ms) * 32u;
+            for (int m = 0; m < MR; ++m) {
+                const __m512i xv = pair_256_to_512(
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(x0_b + m * 32)),
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(x1_b + m * 32)));
+                isum_u[m] = _mm512_add_epi32(isum_u[m], _mm512_mullo_epi32(_mm512_dpbusd_epi32(z, ug, xv), vdl));
+                const int16_t* bs = x_bsum16 + (bm_base + m) * 16u + ib * 2;
+                bsum_term[m] += bc0 * (static_cast<int32_t>(bs[0]) + static_cast<int32_t>(bs[1]))
+                              + bc1 * (static_cast<int32_t>(bs[2]) + static_cast<int32_t>(bs[3]));
+            }
+        }
+        for (int m = 0; m < MR; ++m) {
+            const int32_t tot_x8 = hsum512_epi32_512(isum_u[m]) * 8 + bsum_term[m];
+            facc[m] += (wd * x_d[bm_base + m]) * static_cast<float>(tot_x8);
+        }
+    }
+    for (int m = 0; m < MR; ++m) out_m[m] = facc[m];
+}
+
+template <int MR>
+static inline void tile_iq3_s_row_avx512vnni(
+    const BlockIq3S* rp, uint32_t nb, const int8_t* x_qs, const float* x_d, float out_m[MR]
+) noexcept {
+    const __m256i vrep4 = _mm256_setr_epi8(
+        0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3,
+        0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3);
+    const __m512i vmask4 = _mm512_set1_epi32(0x08040201);
+    const __m512i z = _mm512_setzero_si512();
+    const uint32_t ms = static_cast<uint32_t>(MR);
+    float facc[MR] = {};
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b + 2u < nb) _mm_prefetch(reinterpret_cast<const char*>(&rp[b + 2u]), _MM_HINT_T0);
+        const BlockIq3S& blk = rp[b];
+        const float wd = fp16_to_f32_512(blk.d);
+        __m512i isum[MR];
+        for (int m = 0; m < MR; ++m) isum[m] = z;
+        const size_t bg_base = static_cast<size_t>(b) * 8u;
+        for (int i32 = 0; i32 < 4; ++i32) {
+            const uint8_t sc_b = blk.scales[i32];
+            const __m512i vls = pair_256_to_512(
+                _mm256_set1_epi32(static_cast<int32_t>(2u * (sc_b & 0x0Fu) + 1u)),
+                _mm256_set1_epi32(static_cast<int32_t>(2u * (sc_b >> 4) + 1u)));
+            const uint32_t qh0 = blk.qh[i32 * 2 + 0], qh1 = blk.qh[i32 * 2 + 1];
+            const uint8_t* qa0 = blk.qs + i32 * 16;
+            const uint8_t* qa1 = qa0 + 8;
+            const __m512i ug = pair_256_to_512(
+                _mm256_setr_epi32(
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa0[0]) | ((qh0 << 8) & 256u)]),
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa0[1]) | ((qh0 << 7) & 256u)]),
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa0[2]) | ((qh0 << 6) & 256u)]),
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa0[3]) | ((qh0 << 5) & 256u)]),
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa0[4]) | ((qh0 << 4) & 256u)]),
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa0[5]) | ((qh0 << 3) & 256u)]),
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa0[6]) | ((qh0 << 2) & 256u)]),
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa0[7]) | ((qh0 << 1) & 256u)])),
+                _mm256_setr_epi32(
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa1[0]) | ((qh1 << 8) & 256u)]),
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa1[1]) | ((qh1 << 7) & 256u)]),
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa1[2]) | ((qh1 << 6) & 256u)]),
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa1[3]) | ((qh1 << 5) & 256u)]),
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa1[4]) | ((qh1 << 4) & 256u)]),
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa1[5]) | ((qh1 << 3) & 256u)]),
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa1[6]) | ((qh1 << 2) & 256u)]),
+                    static_cast<int32_t>(nexus::iq::kIq3SGrid[static_cast<uint32_t>(qa1[7]) | ((qh1 << 1) & 256u)])));
+            auto pack_sg = [](const uint8_t* sg) noexcept -> __m256i {
+                const uint32_t lo = static_cast<uint32_t>(sg[0] & 0x0Fu) | (static_cast<uint32_t>(sg[0] >> 4) << 8) |
+                                    (static_cast<uint32_t>(sg[1] & 0x0Fu) << 16) | (static_cast<uint32_t>(sg[1] >> 4) << 24);
+                const uint32_t hi = static_cast<uint32_t>(sg[2] & 0x0Fu) | (static_cast<uint32_t>(sg[2] >> 4) << 8) |
+                                    (static_cast<uint32_t>(sg[3] & 0x0Fu) << 16) | (static_cast<uint32_t>(sg[3] >> 4) << 24);
+                return _mm256_set_m128i(_mm_set1_epi32(static_cast<int32_t>(hi)), _mm_set1_epi32(static_cast<int32_t>(lo)));
+            };
+            const __m512i vb_sign = pair_256_to_512(
+                _mm256_shuffle_epi8(pack_sg(blk.signs + i32 * 8), vrep4),
+                _mm256_shuffle_epi8(pack_sg(blk.signs + i32 * 8 + 4), vrep4));
+            const __mmask64 neg = _mm512_test_epi8_mask(vb_sign, vmask4);
+            const int8_t* x0_b = x_qs + ((bg_base + static_cast<size_t>(i32 * 2 + 0)) * ms) * 32u;
+            const int8_t* x1_b = x_qs + ((bg_base + static_cast<size_t>(i32 * 2 + 1)) * ms) * 32u;
+            for (int m = 0; m < MR; ++m) {
+                const __m512i xv = pair_256_to_512(
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(x0_b + m * 32)),
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(x1_b + m * 32)));
+                const __m512i sx = _mm512_mask_sub_epi8(xv, neg, z, xv);
+                isum[m] = _mm512_add_epi32(isum[m], _mm512_mullo_epi32(_mm512_dpbusd_epi32(z, ug, sx), vls));
+            }
+        }
+        const size_t bm_base = static_cast<size_t>(b) * ms;
+        for (int m = 0; m < MR; ++m) facc[m] += (wd * x_d[bm_base + m]) * static_cast<float>(hsum512_epi32_512(isum[m]));
+    }
+    for (int m = 0; m < MR; ++m) out_m[m] = facc[m];
+}
+
+void gemm_q6_k_kmaj_range_avx512vnni(
+    const uint8_t* w_q, uint64_t row_bytes, uint32_t nb,
+    const int8_t* x_qs, const float* x_d, const int16_t* x_bsum16,
+    uint32_t m0, uint32_t mb, uint32_t m_pad, uint32_t rows, float* y_f32, uint32_t r_beg, uint32_t r_end
+) noexcept {
+    for (uint32_t r = r_beg; r < r_end; ++r) {
+        const auto* rp = reinterpret_cast<const BlockQ6_K*>(w_q + static_cast<size_t>(r) * row_bytes);
+        float vals[8] = {};
+        if (m_pad == 1u)      tile_q6_k_row_avx512vnni<1>(rp, nb, x_qs, x_d, x_bsum16, vals);
+        else if (m_pad == 2u) tile_q6_k_row_avx512vnni<2>(rp, nb, x_qs, x_d, x_bsum16, vals);
+        else if (m_pad == 4u) tile_q6_k_row_avx512vnni<4>(rp, nb, x_qs, x_d, x_bsum16, vals);
+        else                  tile_q6_k_row_avx512vnni<8>(rp, nb, x_qs, x_d, x_bsum16, vals);
+        for (uint32_t j = 0u; j < mb; ++j) y_f32[static_cast<size_t>(m0 + j) * rows + r] = vals[j];
+    }
+}
+
+void gemm_iq2_xxs_kmaj_range_avx512vnni(
+    const uint8_t* w_q, uint64_t row_bytes, uint32_t nb,
+    const int8_t* x_qs, const float* x_d,
+    uint32_t m0, uint32_t mb, uint32_t m_pad, uint32_t rows, float* y_f32, uint32_t r_beg, uint32_t r_end
+) noexcept {
+    for (uint32_t r = r_beg; r < r_end; ++r) {
+        const auto* rp = reinterpret_cast<const BlockIq2Xxs*>(w_q + static_cast<size_t>(r) * row_bytes);
+        float vals[8] = {};
+        if (m_pad == 1u)      tile_iq2_xxs_row_avx512vnni<1>(rp, nb, x_qs, x_d, vals);
+        else if (m_pad == 2u) tile_iq2_xxs_row_avx512vnni<2>(rp, nb, x_qs, x_d, vals);
+        else if (m_pad == 4u) tile_iq2_xxs_row_avx512vnni<4>(rp, nb, x_qs, x_d, vals);
+        else                  tile_iq2_xxs_row_avx512vnni<8>(rp, nb, x_qs, x_d, vals);
+        for (uint32_t j = 0u; j < mb; ++j) y_f32[static_cast<size_t>(m0 + j) * rows + r] = vals[j];
+    }
+}
+
+void gemm_iq2_xs_kmaj_range_avx512vnni(
+    const uint8_t* w_q, uint64_t row_bytes, uint32_t nb,
+    const int8_t* x_qs, const float* x_d,
+    uint32_t m0, uint32_t mb, uint32_t m_pad, uint32_t rows, float* y_f32, uint32_t r_beg, uint32_t r_end
+) noexcept {
+    for (uint32_t r = r_beg; r < r_end; ++r) {
+        const auto* rp = reinterpret_cast<const BlockIq2Xs*>(w_q + static_cast<size_t>(r) * row_bytes);
+        float vals[8] = {};
+        if (m_pad == 1u)      tile_iq2_xs_row_avx512vnni<1>(rp, nb, x_qs, x_d, vals);
+        else if (m_pad == 2u) tile_iq2_xs_row_avx512vnni<2>(rp, nb, x_qs, x_d, vals);
+        else if (m_pad == 4u) tile_iq2_xs_row_avx512vnni<4>(rp, nb, x_qs, x_d, vals);
+        else                  tile_iq2_xs_row_avx512vnni<8>(rp, nb, x_qs, x_d, vals);
+        for (uint32_t j = 0u; j < mb; ++j) y_f32[static_cast<size_t>(m0 + j) * rows + r] = vals[j];
+    }
+}
+
+void gemm_iq1_s_kmaj_range_avx512vnni(
+    const uint8_t* w_q, uint64_t row_bytes, uint32_t nb,
+    const int8_t* x_qs, const float* x_d, const int16_t* x_bsum16,
+    uint32_t m0, uint32_t mb, uint32_t m_pad, uint32_t rows, float* y_f32, uint32_t r_beg, uint32_t r_end
+) noexcept {
+    for (uint32_t r = r_beg; r < r_end; ++r) {
+        const auto* rp = reinterpret_cast<const BlockIq1S*>(w_q + static_cast<size_t>(r) * row_bytes);
+        float vals[8] = {};
+        if (m_pad == 1u)      tile_iq1_s_row_avx512vnni<1>(rp, nb, x_qs, x_d, x_bsum16, vals);
+        else if (m_pad == 2u) tile_iq1_s_row_avx512vnni<2>(rp, nb, x_qs, x_d, x_bsum16, vals);
+        else if (m_pad == 4u) tile_iq1_s_row_avx512vnni<4>(rp, nb, x_qs, x_d, x_bsum16, vals);
+        else                  tile_iq1_s_row_avx512vnni<8>(rp, nb, x_qs, x_d, x_bsum16, vals);
+        for (uint32_t j = 0u; j < mb; ++j) y_f32[static_cast<size_t>(m0 + j) * rows + r] = vals[j];
+    }
+}
+
+void gemm_iq3_s_kmaj_range_avx512vnni(
+    const uint8_t* w_q, uint64_t row_bytes, uint32_t nb,
+    const int8_t* x_qs, const float* x_d,
+    uint32_t m0, uint32_t mb, uint32_t m_pad, uint32_t rows, float* y_f32, uint32_t r_beg, uint32_t r_end
+) noexcept {
+    for (uint32_t r = r_beg; r < r_end; ++r) {
+        const auto* rp = reinterpret_cast<const BlockIq3S*>(w_q + static_cast<size_t>(r) * row_bytes);
+        float vals[8] = {};
+        if (m_pad == 1u)      tile_iq3_s_row_avx512vnni<1>(rp, nb, x_qs, x_d, vals);
+        else if (m_pad == 2u) tile_iq3_s_row_avx512vnni<2>(rp, nb, x_qs, x_d, vals);
+        else if (m_pad == 4u) tile_iq3_s_row_avx512vnni<4>(rp, nb, x_qs, x_d, vals);
+        else                  tile_iq3_s_row_avx512vnni<8>(rp, nb, x_qs, x_d, vals);
+        for (uint32_t j = 0u; j < mb; ++j) y_f32[static_cast<size_t>(m0 + j) * rows + r] = vals[j];
+    }
 }
 
 #endif  // NEXUS_ENABLE_AVX512VNNI_KERNELS

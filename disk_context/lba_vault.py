@@ -430,6 +430,11 @@ class LbaKvVault:
         self._flushed_offset: int = 0
         self._live_bytes: int = 0  # unique live physical frame bytes (dedup-aware)
         self._logical_frame_sum: int = 0  # sum of frame_bytes across all page_id entries
+        self._logical_bytes_total: int = 0  # O(1) incremental sum of rec.logical_bytes
+        self._physical_bytes_total: int = 0  # O(1) incremental sum of rec.physical_bytes
+        self._pinned_pages_count: int = 0  # O(1) incremental count of rec.pin_count > 0
+        self._mode_counts: dict[str, int] = {}
+        self._codec_counts: dict[int, int] = {}
         self._uncheckpointed: int = 0
         self._torn_tail_truncated_bytes: int = 0
 
@@ -640,6 +645,50 @@ class LbaKvVault:
     # ------------------------------------------------------------------
     # Refcount & hash-table maintenance
     # ------------------------------------------------------------------
+    def _stats_reset_locked(self) -> None:
+        self._logical_bytes_total = 0
+        self._physical_bytes_total = 0
+        self._pinned_pages_count = 0
+        self._mode_counts.clear()
+        self._codec_counts.clear()
+
+    def _stats_add_rec_locked(self, rec: PageRecord) -> None:
+        self._logical_bytes_total += int(rec.logical_bytes)
+        self._physical_bytes_total += int(rec.physical_bytes)
+        if rec.pin_count > 0:
+            self._pinned_pages_count += 1
+        m = rec.mode
+        self._mode_counts[m] = self._mode_counts.get(m, 0) + 1
+        c = int(rec.codec_id)
+        self._codec_counts[c] = self._codec_counts.get(c, 0) + 1
+
+    def _stats_remove_rec_locked(self, rec: PageRecord) -> None:
+        self._logical_bytes_total -= int(rec.logical_bytes)
+        self._physical_bytes_total -= int(rec.physical_bytes)
+        if rec.pin_count > 0 and self._pinned_pages_count > 0:
+            self._pinned_pages_count -= 1
+        m = rec.mode
+        mc = self._mode_counts.get(m, 0)
+        if mc <= 1:
+            self._mode_counts.pop(m, None)
+        else:
+            self._mode_counts[m] = mc - 1
+        c = int(rec.codec_id)
+        cc = self._codec_counts.get(c, 0)
+        if cc <= 1:
+            self._codec_counts.pop(c, None)
+        else:
+            self._codec_counts[c] = cc - 1
+
+    def _stats_set_pin_locked(self, rec: PageRecord, new_pin: int) -> None:
+        old_pos = rec.pin_count > 0
+        new_pos = new_pin > 0
+        rec.pin_count = new_pin
+        if old_pos and not new_pos and self._pinned_pages_count > 0:
+            self._pinned_pages_count -= 1
+        elif not old_pos and new_pos:
+            self._pinned_pages_count += 1
+
     def _inc_phys_ref_locked(self, rec: PageRecord, content_h: Optional[bytes] = None) -> None:
         off = rec.offset
         prev = self._phys_refcount.get(off, 0)
@@ -879,6 +928,7 @@ class LbaKvVault:
         self._phys_frame_bytes.clear()
         self._live_bytes = 0
         self._logical_frame_sum = 0
+        self._stats_reset_locked()
         self._next_page_id = 1
 
         off = 0
@@ -901,8 +951,10 @@ class LbaKvVault:
                 )
                 old = self._records.pop(parsed.page_id, None)
                 if old is not None:
+                    self._stats_remove_rec_locked(old)
                     self._dec_phys_ref_locked(old)
                 self._records[parsed.page_id] = parsed
+                self._stats_add_rec_locked(parsed)
                 self._inc_phys_ref_locked(parsed, content_h=ch)
                 self._next_page_id = max(self._next_page_id, parsed.page_id + 1)
                 off += fb
@@ -1023,17 +1075,18 @@ class LbaKvVault:
                     if op_flags & _ENV_FLAG_TOMBSTONE:
                         old = self._records.pop(page_id, None)
                         if old is not None:
+                            self._stats_remove_rec_locked(old)
                             self._dec_phys_ref_locked(old)
                         continue
                     if op_flags & _ENV_FLAG_PIN:
                         rec = self._records.get(page_id)
                         if rec is not None:
-                            rec.pin_count = int(refcount)
+                            self._stats_set_pin_locked(rec, int(refcount))
                         continue
                     if op_flags & _ENV_FLAG_UNPIN:
                         rec = self._records.get(page_id)
                         if rec is not None:
-                            rec.pin_count = int(refcount)
+                            self._stats_set_pin_locked(rec, int(refcount))
                         continue
 
                     if int(phys_off) + FRAME_HDR.size + int(physical_b) > slab_size:
@@ -1044,6 +1097,7 @@ class LbaKvVault:
                     mode_id, n_tok, n_kv_h, head_dim = _unpack_version_epoch(version_epoch)
                     old = self._records.pop(page_id, None)
                     if old is not None:
+                        self._stats_remove_rec_locked(old)
                         self._dec_phys_ref_locked(old)
                     rec = PageRecord(
                         page_id=page_id,
@@ -1061,6 +1115,7 @@ class LbaKvVault:
                         last_access_ns=time.monotonic_ns(),
                     )
                     self._records[page_id] = rec
+                    self._stats_add_rec_locked(rec)
                     self._inc_phys_ref_locked(rec)
 
         if valid_end < raw_size and not self.read_only:
@@ -1224,8 +1279,10 @@ class LbaKvVault:
             with self._meta_lock:
                 old = self._records.pop(pid, None)
                 if old is not None:
+                    self._stats_remove_rec_locked(old)
                     self._dec_phys_ref_locked(old)
                 self._records[pid] = rec
+                self._stats_add_rec_locked(rec)
                 self._inc_phys_ref_locked(rec, content_h=c_hash)
                 self.writes_total += 1
                 self.bytes_written += written_slab
@@ -1397,8 +1454,10 @@ class LbaKvVault:
                 for rec, c_hash, written_slab, is_dedup in new_recs:
                     old = self._records.pop(rec.page_id, None)
                     if old is not None:
+                        self._stats_remove_rec_locked(old)
                         self._dec_phys_ref_locked(old)
                     self._records[rec.page_id] = rec
+                    self._stats_add_rec_locked(rec)
                     self._inc_phys_ref_locked(rec, content_h=c_hash)
                     self.writes_total += 1
                     self.bytes_written += written_slab
@@ -1418,6 +1477,7 @@ class LbaKvVault:
                         if rec.pin_count > 0:
                             continue
                         self._records.pop(pid)
+                        self._stats_remove_rec_locked(rec)
                         self._dec_phys_ref_locked(rec)
                         self.evictions += 1
                         evicted_ids.append(pid)
@@ -1446,6 +1506,7 @@ class LbaKvVault:
             if rec.pin_count > 0:
                 continue
             self._records.pop(pid)
+            self._stats_remove_rec_locked(rec)
             self._dec_phys_ref_locked(rec)
             self.evictions += 1
             evicted.append(pid)
@@ -1705,7 +1766,9 @@ class LbaKvVault:
                     cur_rec = self._records.get(rec.page_id)
                     if cur_rec is None:
                         continue
+                    self._stats_remove_rec_locked(cur_rec)
                     self._records[rec.page_id] = rec
+                    self._stats_add_rec_locked(rec)
                     self._inc_phys_ref_locked(rec, content_h=c_hash)
                     self.writes_total += 1
                     self.bytes_written += written_slab
@@ -1724,6 +1787,7 @@ class LbaKvVault:
                         if rec.pin_count > 0 or rec.offset < 0:
                             continue
                         self._records.pop(pid)
+                        self._stats_remove_rec_locked(rec)
                         self._dec_phys_ref_locked(rec)
                         self.evictions += 1
                         evicted_ids.append(pid)
@@ -1794,9 +1858,12 @@ class LbaKvVault:
                 last_access_ns=time.monotonic_ns(),
             )
             old = self._records.pop(pid, None)
-            if old is not None and old.offset >= 0:
-                self._dec_phys_ref_locked(old)
+            if old is not None:
+                self._stats_remove_rec_locked(old)
+                if old.offset >= 0:
+                    self._dec_phys_ref_locked(old)
             self._records[pid] = rec
+            self._stats_add_rec_locked(rec)
 
         with self._async_cond:
             self._wait_async_backpressure_locked(phys_len)
@@ -1852,9 +1919,12 @@ class LbaKvVault:
                 last_access_ns=time.monotonic_ns(),
             )
             old = self._records.pop(pid, None)
-            if old is not None and old.offset >= 0:
-                self._dec_phys_ref_locked(old)
+            if old is not None:
+                self._stats_remove_rec_locked(old)
+                if old.offset >= 0:
+                    self._dec_phys_ref_locked(old)
             self._records[pid] = rec
+            self._stats_add_rec_locked(rec)
 
         with self._async_cond:
             self._wait_async_backpressure_locked(int(logical_bytes))
@@ -1908,9 +1978,12 @@ class LbaKvVault:
                     last_access_ns=now_ns,
                 )
                 old = self._records.pop(pid, None)
-                if old is not None and old.offset >= 0:
-                    self._dec_phys_ref_locked(old)
+                if old is not None:
+                    self._stats_remove_rec_locked(old)
+                    if old.offset >= 0:
+                        self._dec_phys_ref_locked(old)
                 self._records[pid] = rec
+                self._stats_add_rec_locked(rec)
                 assigned_ids.append(pid)
                 prepared.append((pid, rec, item["encode_fn"], item.get("on_encoded", None)))
 
@@ -1961,6 +2034,7 @@ class LbaKvVault:
                 if rec is None or rec.pin_count > 0:
                     return False
                 self._records.pop(pid)
+                self._stats_remove_rec_locked(rec)
                 if rec.offset >= 0:
                     self._dec_phys_ref_locked(rec)
                 self.evictions += 1
@@ -1982,7 +2056,7 @@ class LbaKvVault:
                 rec = self._records.get(pid)
                 if rec is None:
                     return
-                rec.pin_count += 1
+                self._stats_set_pin_locked(rec, rec.pin_count + 1)
                 if rec.offset >= 0 and not self.read_only and self._wal_fp is not None and not self._wal_fp.closed:
                     self._wal_fp.write(rec.pack_wal_record(env_flags=_ENV_FLAG_PIN))
                     self._wal_fp.flush()
@@ -1998,7 +2072,7 @@ class LbaKvVault:
                 rec = self._records.get(pid)
                 if rec is None or rec.pin_count <= 0:
                     return
-                rec.pin_count -= 1
+                self._stats_set_pin_locked(rec, rec.pin_count - 1)
                 if rec.offset >= 0 and not self.read_only and self._wal_fp is not None and not self._wal_fp.closed:
                     self._wal_fp.write(rec.pack_wal_record(env_flags=_ENV_FLAG_UNPIN))
                     self._wal_fp.flush()
@@ -2462,8 +2536,10 @@ class LbaKvVault:
         old_off_to_hash = self._off_to_hash
         new_live_unique = 0
         new_logical_sum = 0
+        self._stats_reset_locked()
         for nrec in new_records:
             new_od[nrec.page_id] = nrec
+            self._stats_add_rec_locked(nrec)
             new_logical_sum += nrec.frame_bytes
             prev_c = new_refcount.get(nrec.offset, 0)
             new_refcount[nrec.offset] = prev_c + 1
@@ -2879,7 +2955,94 @@ class LbaKvVault:
             entered_barrier = False
             handles_closed = False
 
+            # Fast path (FIX dead code): detect tail-only already_packed (zero interior holes)
+            # or quiescent small vault (<= 16 MiB && _active_readers == 0) and invoke native
+            # nexus_vault_compact_slab (ALLOW_TRUNCATE).
+            already_packed = False
+            no_pending = self.pending_async_writes == 0
+            if no_pending and unique_live_bytes < old_slab_bytes:
+                with self._meta_lock:
+                    spans = sorted(
+                        (int(off), int(fb)) for off, fb in self._phys_frame_bytes.items()
+                    )
+                    cur_pos = 0
+                    packed = True
+                    for s_off, s_fb in spans:
+                        if s_off != cur_pos:
+                            packed = False
+                            break
+                        cur_pos += s_fb
+                    already_packed = packed and (cur_pos == unique_live_bytes)
+                    quiescent_small = (
+                        unique_live_bytes <= 16 * 1024 * 1024
+                        and self._active_readers == 0
+                    )
+            else:
+                quiescent_small = False
+
             try:
+                if no_pending and (already_packed or quiescent_small):
+                    with self._write_lock:
+                        with self._meta_lock:
+                            while self._compacting:
+                                self._rw_cond.wait()
+                            if self._closed or self._faulted:
+                                raise RuntimeError("LbaKvVault is closed or faulted")
+                            if self._active_readers == 0 and self.pending_async_writes == 0:
+                                cur_snap = sorted(
+                                    (r.copy() for r in self._records.values()),
+                                    key=lambda r: (r.layer_idx, r.page_id),
+                                )
+                                if not any(r.offset < 0 for r in cur_snap):
+                                    self._compacting = True
+                                    entered_barrier = True
+                                    if self._write_fp is not None and not self._write_fp.closed:
+                                        self._write_fp.flush()
+                                        if do_fsync:
+                                            _fsync_fd(self._write_fp.fileno())
+                                    if self._wal_fp is not None and not self._wal_fp.closed:
+                                        self._wal_fp.flush()
+                                    old_slab_bytes = (
+                                        int(self.slab_path.stat().st_size)
+                                        if self.slab_path.exists()
+                                        else old_slab_bytes
+                                    )
+                                    self._close_io_handles()
+                                    handles_closed = True
+                                    try:
+                                        native_fast = self._try_native_compact_slab(
+                                            cur_snap,
+                                            verify_crc=verify_crc,
+                                            do_fsync=do_fsync,
+                                        )
+                                    except _CompactPartialReplaceError:
+                                        partial_replace_failed = True
+                                        self._faulted = True
+                                        raise
+                                    if native_fast is not None:
+                                        old_to_new_off, new_records, new_off = native_fast
+                                        with self._meta_lock:
+                                            self._remap_compacted_metadata_locked(
+                                                old_to_new_off, new_records, new_off
+                                            )
+                                            reopen_ok = True
+                                        return {
+                                            "reclaimed_bytes": max(0, old_slab_bytes - new_off),
+                                            "old_slab_bytes": old_slab_bytes,
+                                            "new_slab_bytes": new_off,
+                                            "live_pages": len(new_records),
+                                            "dedup_frames": len({r.offset for r in new_records}),
+                                            "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+                                            "skipped": False,
+                                            "fast_native_slab": True,
+                                        }
+                                    # Native lib unavailable: reopen handles and fall through to 3-phase
+                                    self._open_io_handles()
+                                    handles_closed = False
+                                    self._compacting = False
+                                    entered_barrier = False
+                                    self._rw_cond.notify_all()
+
                 # Phase 1: zero-pause shadow copy into context.nxkv.compact.tmp (NO _write_lock / barrier!)
                 native_p1 = self._try_native_compact_copy_step(
                     live_snapshot, verify_crc=verify_crc, chunk_bytes=_MAX_COALESCE_BYTES
@@ -3110,19 +3273,11 @@ class LbaKvVault:
         with self._meta_lock:
             slab_bytes = int(self.slab_path.stat().st_size) if self.slab_path.exists() else 0
             wal_bytes = int(self.wal_path.stat().st_size) if self.wal_path.exists() else 0
-            mode_counts: dict[str, int] = {}
-            codec_counts: dict[int, int] = {}
-            pinned = 0
-            logical_total = 0
-            physical_total = 0
-            for rec in self._records.values():
-                m = rec.mode
-                mode_counts[m] = mode_counts.get(m, 0) + 1
-                codec_counts[rec.codec_id] = codec_counts.get(rec.codec_id, 0) + 1
-                if rec.pin_count > 0:
-                    pinned += 1
-                logical_total += rec.logical_bytes
-                physical_total += rec.physical_bytes
+            logical_total = self._logical_bytes_total
+            physical_total = self._physical_bytes_total
+            pinned = self._pinned_pages_count
+            mode_counts = dict(self._mode_counts)
+            codec_counts = dict(self._codec_counts)
             dead_bytes = max(0, slab_bytes - self._live_bytes)
             dead_ratio = float(dead_bytes) / float(slab_bytes) if slab_bytes > 0 else 0.0
             return {

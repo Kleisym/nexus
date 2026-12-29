@@ -1,4 +1,4 @@
-"""NEXUS v41.0 TITAN — Universal 78-Test Verification Suite.
+"""NEXUS v42.0 OMEGA — Universal 86-Test Verification Suite.
 
 Strict verification across all NEXUS x NEXTER x Disk-Context subsystems with zero
 silent keyword-argument filtering:
@@ -3044,11 +3044,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "41.0.0"
-    assert ver.CODENAME == "TITAN"
-    assert ver.VERSION_LABEL == "NEXUS v41.0 TITAN"
-    assert nexus.__version__ == "41.0.0"
-    assert cli_mod.__CLI_VERSION__ == "41.0.0"
+    assert ver.__version__ == "42.0.0"
+    assert ver.CODENAME == "OMEGA"
+    assert ver.VERSION_LABEL == "NEXUS v42.0 OMEGA"
+    assert nexus.__version__ == "42.0.0"
+    assert cli_mod.__CLI_VERSION__ == "42.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3056,8 +3056,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "41.0.0" and rh["codename"] == "TITAN"
-        assert rs["version"] == "41.0.0" and rs["codename"] == "TITAN"
+        assert rh["version"] == "42.0.0" and rh["codename"] == "OMEGA"
+        assert rs["version"] == "42.0.0" and rs["codename"] == "OMEGA"
     except ImportError:
         pass
 
@@ -3634,8 +3634,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "41.0.0" and CODENAME == "TITAN"
-    assert nexus.__version__ == "41.0.0"
+    assert __version__ == "42.0.0" and CODENAME == "OMEGA"
+    assert nexus.__version__ == "42.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -6464,3 +6464,908 @@ def test_78_v41_opencl_gpu_finish_batched_decode_and_pareto_fix() -> None:
         assert int(chk.gpu_info().get("vram_used_mb", 0)) == 0
     finally:
         chk.close()
+
+
+# ---------------------------------------------------------------------------
+# 79. v42.0 OMEGA — Ultra-Compact Quants (Q6_K/IQ2_XXS/IQ2_XS/IQ1_S/IQ3_S) & MoE
+# ---------------------------------------------------------------------------
+
+
+def test_79_v42_ultra_compact_quants_and_moe() -> None:
+    from nexus import native_ffi as ffi
+    from nexus.core import iq_tables as iqt
+
+    _require_native(ffi)
+    rng = np.random.default_rng(4279)
+    rows, cols = 64, 512
+    wf = rng.standard_normal((rows, cols), dtype=np.float32) * np.float32(0.04)
+    xs = {m: rng.standard_normal((m, cols), dtype=np.float32) * np.float32(0.2) for m in (1, 4, 8, 16)}
+    specs = [
+        (ffi.NEXUS_QTYPE_Q6_K, 210, iqt.dequant_q6_k),
+        (ffi.NEXUS_QTYPE_IQ2_XXS, 66, iqt.dequant_iq2_xxs),
+        (ffi.NEXUS_QTYPE_IQ2_XS, 74, iqt.dequant_iq2_xs),
+        (ffi.NEXUS_QTYPE_IQ1_S, 50, iqt.dequant_iq1_s),
+        (ffi.NEXUS_QTYPE_IQ3_S, 110, iqt.dequant_iq3_s),
+    ]
+    for qtype, blk_bytes, py_dq in specs:
+        expect = rows * (cols // 256) * blk_bytes
+        qm = ffi.QuantMatrix.from_f32(wf, qtype=qtype)
+        assert len(qm.data) == expect
+        assert int(ffi.quant_mat_bytes(qtype, rows, cols)) == expect
+        wdq_nat = qm.dequant_f32()
+        wdq_py = py_dq(qm.data, rows, cols)
+        assert float(np.max(np.abs(wdq_nat - wdq_py))) < 1e-5
+        for m, xm in xs.items():
+            y = qm.gemm(xm)
+            ref = xm @ wdq_py.T
+            assert _cosine_similarity(y, ref) > 0.9999
+        # Grouped MoE smoke check
+        h, f_dim = 256, 256
+        wg = [ffi.QuantMatrix.from_f32(rng.standard_normal((f_dim, h), dtype=np.float32) * 0.03, qtype).data for _ in range(2)]
+        wu = [ffi.QuantMatrix.from_f32(rng.standard_normal((f_dim, h), dtype=np.float32) * 0.03, qtype).data for _ in range(2)]
+        wd = [ffi.QuantMatrix.from_f32(rng.standard_normal((h, f_dim), dtype=np.float32) * 0.03, qtype).data for _ in range(2)]
+        xm_moe = rng.standard_normal((4, h), dtype=np.float32) * 0.1
+        ids = np.array([[0, 1], [1, 0], [0, 1], [1, 0]], dtype=np.int32)
+        wts = np.full((4, 2), 0.5, dtype=np.float32)
+        ym = ffi.moe_grouped_gemm_quant_f32(qtype, wg, wu, wd, f_dim, h, xm_moe, ids, wts)
+        assert ym is not None and np.all(np.isfinite(ym))
+
+
+# ---------------------------------------------------------------------------
+# 80. v42.0 OMEGA — GGML MUL_MAT_ID, FlashAttn Bridges, Break-Even & Script
+# ---------------------------------------------------------------------------
+
+
+def test_80_v42_ggml_mul_mat_id_and_flash_attn_bridges() -> None:
+    import subprocess
+    import sys
+    import tempfile
+    from nexus import native_ffi as ffi
+
+    _require_native(ffi)
+    for t in (
+        ffi.NEXUS_GGML_F32, ffi.NEXUS_GGML_BF16, ffi.NEXUS_GGML_Q4_0, ffi.NEXUS_QTYPE_Q4_0_4X4,
+        ffi.NEXUS_GGML_Q8_0, ffi.NEXUS_GGML_Q4_K, ffi.NEXUS_GGML_Q6_K, ffi.NEXUS_GGML_IQ2_XXS,
+        ffi.NEXUS_GGML_IQ2_XS, ffi.NEXUS_GGML_IQ1_S, ffi.NEXUS_GGML_IQ3_S, ffi.NEXUS_GGML_IQ4_XS,
+    ):
+        assert ffi.ggml_supports_type(t) is True
+    assert ffi.ggml_supports_type(999) is False
+
+    rng = np.random.default_rng(4280)
+    E, N, K, M, TK = 3, 64, 256, 4, 2
+    wf = rng.standard_normal((E, N, K), dtype=np.float32) * 0.04
+    blobs = [ffi.QuantMatrix.from_f32(wf[e], ffi.NEXUS_QTYPE_Q4_0).data for e in range(E)]
+    wdq = [ffi.QuantMatrix(blobs[e], N, K, ffi.NEXUS_QTYPE_Q4_0).dequant_f32() for e in range(E)]
+    estride = len(blobs[0])
+    w3d = b"".join(blobs)
+    ids = np.array([[0, 2], [1, 0], [2, 1], [1, 2]], dtype=np.int32)
+    x = rng.standard_normal((M, K), dtype=np.float32) * 0.2
+    rc, y_id = ffi.ggml_try_mul_mat_id_f32(ffi.NEXUS_GGML_Q4_0, w3d, estride, E, N, K, x, ids, x_n_expert=1, top_k=TK)
+    assert rc == 1 and y_id is not None
+    for m_i in range(M):
+        for k_i in range(TK):
+            assert _cosine_similarity(y_id[m_i, k_i], x[m_i] @ wdq[int(ids[m_i, k_i])].T) > 0.9999
+
+    # Paged FlashAttn bridge (layout 0 and layout 1 + unsupported bias/softcap fallback=0)
+    nh, nkv, nq, npg, ps, hd = 4, 2, 2, 4, 16, 32
+    k_p = _fp32_to_bf16_u16(rng.standard_normal((nkv, npg, ps, hd), dtype=np.float32) * 0.2)
+    v_p = _fp32_to_bf16_u16(rng.standard_normal((nkv, npg, ps, hd), dtype=np.float32) * 0.2)
+    q_p = rng.standard_normal((nh, nq, hd), dtype=np.float32) * 0.2
+    pt = np.arange(npg, dtype=np.uint32)
+    pl = np.full((npg,), ps, dtype=np.uint32)
+    qp = np.array([npg * ps - 2, npg * ps - 1], dtype=np.int64)
+    rc0, y0, _ = ffi.ggml_try_flash_attn_paged_f32(
+        q_p, k_p, v_p, ffi.NEXUS_KV_BF16, page_table=pt, page_lens=pl,
+        num_q_heads=nh, num_kv_heads=nkv, num_q_tokens=nq, num_pages=npg, num_phys_pages=npg,
+        page_size=ps, head_dim=hd, scale=1.0 / np.sqrt(hd), q_positions=qp,
+        out_layout=ffi.NEXUS_FA_OUT_LAYOUT_HQ_NQ_D,
+    )
+    rc1, y1, _ = ffi.ggml_try_flash_attn_paged_f32(
+        q_p, k_p, v_p, ffi.NEXUS_KV_BF16, page_table=pt, page_lens=pl,
+        num_q_heads=nh, num_kv_heads=nkv, num_q_tokens=nq, num_pages=npg, num_phys_pages=npg,
+        page_size=ps, head_dim=hd, scale=1.0 / np.sqrt(hd), q_positions=qp,
+        out_layout=ffi.NEXUS_FA_OUT_LAYOUT_NQ_HQ_D,
+    )
+    assert rc0 == 1 and rc1 == 1 and y0 is not None and y1 is not None
+    assert float(np.max(np.abs(np.transpose(y0, (1, 0, 2)) - y1))) < 1e-6
+    rc_fb, _, _ = ffi.ggml_try_flash_attn_paged_f32(
+        q_p, k_p, v_p, ffi.NEXUS_KV_BF16, max_bias=1.0,
+        num_q_heads=nh, num_kv_heads=nkv, num_q_tokens=nq, num_pages=npg, num_phys_pages=npg,
+        page_size=ps, head_dim=hd, scale=1.0 / np.sqrt(hd),
+    )
+    assert rc_fb == 0
+
+    # Fixed break-even inequality: 1.00x < 1.04 must bypass; 1.11x >= 1.04 must allow.
+    assert ffi.spec_recommend_draft_len(ema_m1_ms=10.0, ema_verify_ms=20.0, ema_emitted_tokens=2.0, min_net_speedup=1.04, max_draft_len=4) == 0
+    assert ffi.spec_recommend_draft_len(ema_m1_ms=10.0, ema_verify_ms=18.0, ema_emitted_tokens=2.0, min_net_speedup=1.04, max_draft_len=4) > 0
+
+    # apply_to_llama_cpp.py --dry-run check (zero mutation)
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    script = repo_root / "integrations" / "llama_cpp" / "apply_to_llama_cpp.py"
+    with tempfile.TemporaryDirectory(prefix="nx_llama_dry_") as td:
+        (pathlib.Path(td) / "ggml").mkdir()
+        proc = subprocess.run(
+            [sys.executable, str(script), "--llama-dir", td, "--mode", "plugin", "--dry-run"],
+            capture_output=True, text=True, check=False,
+        )
+        assert proc.returncode == 0, f"apply_to_llama_cpp.py dry-run failed: {proc.stderr}"
+        assert (pathlib.Path(td) / "ggml" / "src" / "ggml-nexus").exists() is False
+
+
+# ---------------------------------------------------------------------------
+# 81. v42.0 OMEGA — NgramMapK4V, Reversible Gated DeltaNet & AdaptiveSpecRouter
+# ---------------------------------------------------------------------------
+
+
+def test_81_v42_ngram_k4v_ssm_deltanet_and_spec_router() -> None:
+    from nexus import AdaptiveSpecRouter, NgramMapK4VDrafter, SpecStrategy, SsmSpecConfig, SsmSpecStateManager
+    from nexus import native_ffi as ffi
+    from nexus.core.spec_router import HwTier, SpecRouterConfig
+
+    # 1. NgramMapK4V native vs Python parity
+    seq = [1, 2, 3, 4, 5, 6, 7, 8] * 3
+    for use_nat in ((False, True) if ffi.native_available else (False,)):
+        ng = NgramMapK4VDrafter(num_slots=64, use_native=use_nat)
+        try:
+            ng.extend_batch(seq)
+            top = ng.lookup_top4([1, 2, 3, 4])
+            assert top is not None and top["tokens"][0] == 5
+            prop = ng.propose([1, 2, 3, 4], max_len=4, min_count=1, min_conf=0.5)
+            assert prop == [5, 6, 7, 8]
+        finally:
+            ng.close()
+
+    # 2. Gated DeltaNet (beta*||k||^2==1 singularity + alpha==0 replay + 0-ULP Conv1D undo)
+    rng = np.random.default_rng(4281)
+    cfg = SsmSpecConfig(num_layers=1, num_heads=2, d_k=8, d_v=8, conv_dim=4, conv_width=4, max_draft_k=4)
+    for use_nat in ((False, True) if ffi.native_available else (False,)):
+        mgr = SsmSpecStateManager(cfg, use_native=use_nat)
+        try:
+            S = (rng.standard_normal((2, 8, 8)) * 0.3).astype(np.float32)
+            conv = (rng.standard_normal((4, 4)) * 0.3).astype(np.float32)
+            S0, c0 = S.copy(), conv.copy()
+            mgr.begin_wave()
+            k0 = np.zeros((2, 8), dtype=np.float32)
+            k0[:, 0] = 1.0
+            v0 = (rng.standard_normal((2, 8)) * 0.3).astype(np.float32)
+            a0 = np.full((2,), 0.85, dtype=np.float32)
+            b0 = np.ones((2,), dtype=np.float32)
+            ci0 = (rng.standard_normal((4,)) * 0.3).astype(np.float32)
+            mgr.step_deltanet(0, S, a0, b0, k0, v0, conv_state=conv, conv_in=ci0)
+            S1 = S.copy()
+            a1 = np.array([0.0, 0.7], dtype=np.float32)
+            mgr.step_deltanet(0, S, a1, b0, k0, v0, conv_state=conv, conv_in=ci0)
+            assert mgr.rollback_layer(0, 1, S, conv_state=conv) == 0
+            assert float(np.max(np.abs(S - S1))) < 1e-5
+            assert mgr.rollback_layer(0, 0, S, conv_state=conv) == 0
+            assert float(np.max(np.abs(S - S0))) < 1e-5
+            assert np.array_equal(conv.view(np.uint32), c0.view(np.uint32))
+            assert mgr.commit(0) == 0
+        finally:
+            mgr.close()
+
+    # 3. AdaptiveSpecRouter Step-0 calibration & weak-CPU demotion/bypass
+    for use_nat in ((False, True) if ffi.native_available else (False,)):
+        rt = AdaptiveSpecRouter(SpecRouterConfig(hw_tier=int(HwTier.WEAK_CPU_EDGE), max_draft_k=4, min_net_speedup=1.04), use_native=use_nat)
+        try:
+            d0 = rt.decide(32)
+            assert d0.strategy == SpecStrategy.BYPASS and d0.is_probe is True
+            rt.observe(SpecStrategy.BYPASS, 0, 0, 1, 0.0, 10.0, 0.0)
+            d1 = rt.decide(32)
+            assert d1.strategy == SpecStrategy.NGRAM_K4V
+            rt.observe(SpecStrategy.NGRAM_K4V, 4, 0, 1, 2.0, 60.0, 0.0)
+            tel = rt.telemetry()
+            assert int(tel["active_strategy"]) == int(SpecStrategy.BYPASS)
+            assert int(tel["demotions"]) >= 1
+        finally:
+            rt.close()
+
+
+# ---------------------------------------------------------------------------
+# 82. v42.0 OMEGA — GPU Plugin ABI v3 (Mock live) & OpenCL Part31 IQ2_XXS/IQ3_S
+# ---------------------------------------------------------------------------
+
+
+def test_82_v42_gpu_plugin_abi_v3_and_opencl_part31() -> None:
+    from nexus import native_ffi as ffi
+
+    if not ffi.cloud_available:
+        pytest.skip("nexus_cloud shared library not available")
+    rng = np.random.default_rng(4282)
+
+    # 1. Mock ABI v3 plugin (runs live on CI when built!)
+    mock_ok = False
+    try:
+        mh = ffi.NexusCloudHandle("gpu://mock:0")
+        mock_ok = True
+    except Exception:
+        mh = None
+    if mh is not None:
+        try:
+            info = mh.gpu_info()
+            assert info.get("available") is True
+            if ffi.native_available:
+                for qt in (ffi.NEXUS_QTYPE_Q4_0, ffi.NEXUS_QTYPE_IQ2_XXS, ffi.NEXUS_QTYPE_IQ3_S):
+                    wf = (rng.standard_normal((64, 256)) * 0.04).astype(np.float32)
+                    qm = ffi.QuantMatrix.from_f32(wf, qt)
+                    tid = mh.put_tensor_quant(qt, qm.data, 64, 256)
+                    xm = (rng.standard_normal((2, 256)) * 0.2).astype(np.float32)
+                    ym = mh.linear_quant_f32(tid, qt, xm, 64, 256)
+                    assert np.all(np.isfinite(ym))
+            # Absent vendor plugins MUST fail strictly (never silently fall back to OpenCL).
+            for ep in ("gpu://cuda:0", "gpu://sycl:0", "gpu://hip:0"):
+                with pytest.raises(Exception):
+                    bad = ffi.NexusCloudHandle(ep)
+                    bad.close()
+        finally:
+            mh.close()
+
+    # 2. Live OpenCL Part31 IQ2_XXS / IQ3_S + spill==0 + vram_after==0 (skip cleanly on headless CI)
+    ocl_ok = False
+    try:
+        oh = ffi.NexusCloudHandle("gpu://opencl:0")
+        ocl_ok = bool(oh.gpu_info().get("available"))
+        if not ocl_ok:
+            oh.close()
+            oh = None
+    except Exception:
+        oh = None
+    if oh is None:
+        if not mock_ok:
+            pytest.skip("Neither nexus_gpu_mock nor OpenCL GPU available")
+        return
+    try:
+        if ffi.native_available:
+            r_o, c_o = 256, 512
+            wf = (rng.standard_normal((r_o, c_o)) * 0.04).astype(np.float32)
+            x1 = (rng.standard_normal((1, c_o)) * 0.2).astype(np.float32)
+            x8 = (rng.standard_normal((8, c_o)) * 0.2).astype(np.float32)
+            for qt in (ffi.NEXUS_QTYPE_IQ2_XXS, ffi.NEXUS_QTYPE_IQ3_S):
+                qm = ffi.QuantMatrix.from_f32(wf, qt)
+                wdq = qm.dequant_f32()
+                tid = oh.put_tensor_quant(qt, qm.data, r_o, c_o)
+                y1 = oh.linear_quant_f32(tid, qt, x1, r_o, c_o)
+                y8 = oh.linear_quant_f32(tid, qt, x8, r_o, c_o)
+                oh.gpu_finish()
+                assert _cosine_similarity(y1, x1 @ wdq.T) > 0.9999
+                assert _cosine_similarity(y8, x8 @ wdq.T) > 0.9999
+            assert int(oh.get_max_spill()) == 0
+    finally:
+        oh.close()
+    chk = ffi.NexusCloudHandle("gpu://opencl:0")
+    try:
+        assert int(chk.gpu_info().get("vram_used_mb", 0)) == 0
+    finally:
+        chk.close()
+
+
+# ---------------------------------------------------------------------------
+# 83. v42.0 OMEGA — PrefixSlotVault Delta Stacking & FastAPI Routes
+# ---------------------------------------------------------------------------
+
+
+def test_83_v42_prefix_slot_vault_delta_and_api(tmp_path: pathlib.Path) -> None:
+    from disk_context import DiskContextConfig, MultiLayerDiskContext, PrefixSlotVault
+    from disk_context.codecs import KVCacheCorruptionError
+    from disk_context.radix_tree import DiskPrefixRadixTree
+    from nexus import native_ffi as ffi
+
+    rng = np.random.default_rng(4283)
+    toks_sys = list(range(10, 10 + 64))
+    toks_tls = toks_sys + list(range(200, 200 + 64))
+    toks_rep = toks_tls + list(range(400, 400 + 32))
+
+    # Native-vs-Python BLAKE2b-128 chain hash parity
+    if ffi.native_available and hasattr(ffi, "prefix_chain_blake2b128"):
+        rt = DiskPrefixRadixTree(tmp_path / "rt_chk", page_size=32)
+        py_hashes = [rt._chain_hash(b"\x00" * 16, toks_sys[:32])]
+        py_hashes.append(rt._chain_hash(py_hashes[0], toks_sys[32:64]))
+        nat_h = ffi.prefix_chain_blake2b128(b"\x00" * 16, toks_sys, 32)
+        assert nat_h is not None and nat_h.shape == (2, 16)
+        assert bytes(nat_h[0]) == py_hashes[0] and bytes(nat_h[1]) == py_hashes[1]
+
+    cfg = DiskContextConfig.zero_ram_exact(vault_dir=tmp_path / "kv", page_size=32, ram_pages=0)
+    with PrefixSlotVault(tmp_path / "slots", page_size=32) as psv:
+        ssm = np.sin(np.arange(1024, dtype=np.float32) * 0.05).tobytes()
+        with MultiLayerDiskContext(num_layers=2, num_kv_heads=1, head_dim=16, config=cfg) as ml:
+            for li in range(2):
+                ml.append(li, _fp32_to_bf16_u16(rng.standard_normal((1, len(toks_rep), 16), dtype=np.float32)),
+                          _fp32_to_bf16_u16(rng.standard_normal((1, len(toks_rep), 16), dtype=np.float32)),
+                          token_ids=toks_rep)
+            ml.flush_to_disk()
+            c0 = psv.save_from_session("sys", ml, toks_sys, ssm_state=ssm)
+            c1 = psv.save_from_session("tools", ml, toks_tls, ssm_state=ssm, parent_slot_id="sys")
+            c2 = psv.save_from_session("repo", ml, toks_rep, ssm_state=ssm, parent_slot_id="tools")
+        assert c0.prefix_tokens == 64 and c1.parent_tokens == 64 and c2.parent_tokens == 128
+        with MultiLayerDiskContext(num_layers=2, num_kv_heads=1, head_dim=16, config=cfg) as ml2:
+            hit = psv.match_prefix(toks_rep)
+            assert hit is not None
+            rest = psv.attach_to_session(hit.slot_id, ml2, lazy_stats=True)
+            assert rest is not None and int(rest.checkpoint.prefix_tokens) == len(toks_rep)
+
+        # CRC32 tamper check
+        m_path = pathlib.Path(c2.manifest_path)
+        assert m_path.is_file()
+        raw_b = bytearray(m_path.read_bytes())
+        raw_b[-1] ^= 0x01
+        m_path.write_bytes(bytes(raw_b))
+        with pytest.raises(KVCacheCorruptionError):
+            psv.restore_prefix_slot("repo")
+
+        # FastAPI endpoints (if fastapi installed)
+        pytest.importorskip("fastapi")
+        from fastapi.testclient import TestClient
+        from nexus.api.server import create_app
+
+        app = create_app(prefix_vault=psv)
+        client = TestClient(app)
+        assert client.get("/v1/nexus/prefix_slots").status_code == 200
+        assert client.get("/v1/nexus/prefix_slots/stats").status_code == 200
+        prom = client.get("/metrics")
+        assert prom.status_code == 200 and "nexus_prefix_slots" in prom.text
+
+
+# ---------------------------------------------------------------------------
+# 84. v42.0 OMEGA — Hierarchical 1M SSD-KV, O(1) Stats & Fast Compact
+# ---------------------------------------------------------------------------
+
+
+def test_84_v42_hierarchical_1m_ssd_kv_and_fast_compact(tmp_path: pathlib.Path) -> None:
+    from disk_context import DiskContextConfig, DiskContextStore
+    from disk_context.codecs import cert_prune_hierarchical
+    from nexus import native_ffi as ffi
+
+    rng = np.random.default_rng(4284)
+    cfg = DiskContextConfig.zero_ram_1m(vault_dir=tmp_path / "kv_1m", page_size=64)
+    assert cfg.ram_pages == 0
+    # Hierarchical certified pruning over 1024 pages
+    npages, hd, ps = 1024, 32, 64
+    num_sb = npages // 64
+    q = rng.standard_normal((hd,), dtype=np.float32)
+    q = q * (np.sqrt(hd) / np.linalg.norm(q))
+    pkm = rng.standard_normal((npages, hd), dtype=np.float32) * 0.05
+    pkm[17] = q * 3.5
+    pre = np.full((npages,), 0.05, dtype=np.float32)
+    pmin = pkm - 0.05
+    pmax = pkm + 0.05
+    plens = np.full((npages,), ps, dtype=np.uint32)
+    if ffi.native_available and hasattr(ffi, "kv_superblock_build_f32"):
+        built = ffi.kv_superblock_build_f32(pkm, pre, pmin, pmax, plens)
+        assert built is not None
+        sb_km, sb_re, sb_mn, sb_mx, sb_rk, sb_tk, sb_rl = built
+    else:
+        sb_km = np.stack([np.mean(pkm[i * 64 : (i + 1) * 64], axis=0) for i in range(num_sb)])
+        sb_mn = np.stack([np.min(pmin[i * 64 : (i + 1) * 64], axis=0) for i in range(num_sb)])
+        sb_mx = np.stack([np.max(pmax[i * 64 : (i + 1) * 64], axis=0) for i in range(num_sb)])
+        sb_re = np.array([float(np.max(np.linalg.norm(pkm[i * 64 : (i + 1) * 64] - sb_km[i], axis=1) + pre[i * 64 : (i + 1) * 64])) for i in range(num_sb)], dtype=np.float32)
+        sb_rk = np.stack([pkm[i * 64] for i in range(num_sb)])
+        sb_tk = np.full((num_sb,), 64 * ps, dtype=np.uint32)
+        sb_rl = np.full((num_sb,), ps, dtype=np.uint32)
+    kept, sb_kept = cert_prune_hierarchical(
+        q, sb_km, sb_re, sb_mn, sb_mx, sb_tk,
+        pkm, pre, pmin, pmax, plens,
+        sb_rep_k=sb_rk, sb_rep_lens=sb_rl,
+        page_size=ps, inv_sqrt_d=1.0 / np.sqrt(hd), eps_mass=1e-3, sb_size=64,
+    )
+    assert int(sb_kept) < num_sb and 0 < len(kept) < npages
+
+    # Fast compact_vault & O(1) LbaKvVault stats check
+    c_cfg = DiskContextConfig.zero_ram_exact(vault_dir=tmp_path / "compact_v42", page_size=64)
+    with DiskContextStore(1, 32, config=c_cfg) as st:
+        k = rng.standard_normal((1, 1024, 32), dtype=np.float32)
+        v = rng.standard_normal((1, 1024, 32), dtype=np.float32)
+        st.append(_fp32_to_bf16_u16(k), _fp32_to_bf16_u16(v))
+        st.flush_to_disk()
+        vs = st.vault.stats()
+        assert int(vs["logical_bytes"]) > 0
+        st.crop(512)
+        st.flush_to_disk()
+        rep = st.compact_vault()
+        assert isinstance(rep, dict)
+        assert int(st.verify_all_crc32(raise_on_error=False)["failed_pages"]) == 0
+
+
+# ---------------------------------------------------------------------------
+# 85. v42.0 OMEGA — CPU Regression Fixes, Sparse FFN, NXAR v9 & pred5
+# ---------------------------------------------------------------------------
+
+
+def test_85_v42_cpu_regression_fixes_sparse_ffn_and_pool() -> None:
+    from nexus import native_ffi as ffi
+
+    _require_native(ffi)
+    rng = np.random.default_rng(4285)
+    h, inter = 256, 512
+    wg = rng.standard_normal((inter, h), dtype=np.float32) * 0.03
+    wu = rng.standard_normal((inter, h), dtype=np.float32) * 0.03
+    wd = np.ascontiguousarray(rng.standard_normal((inter, h), dtype=np.float32) * 0.03)
+    qg = ffi.QuantMatrix.from_f32(wg, ffi.NEXUS_QTYPE_Q4_0).data
+    qu = ffi.QuantMatrix.from_f32(wu, ffi.NEXUS_QTYPE_Q4_0).data
+    qd = ffi.QuantMatrix.from_f32(wd, ffi.NEXUS_QTYPE_Q4_0).data
+    x4 = rng.standard_normal((4, h), dtype=np.float32)
+    x4[rng.random((4, h)) < 0.8] *= 0.02
+    if hasattr(ffi, "sparse_ffn_f32_v3"):
+        up_n = np.linalg.norm(wu, axis=1).astype(np.float32)
+        dn_n = np.linalg.norm(wd, axis=1).astype(np.float32)
+        y_ref, _ = ffi.sparse_ffn_f32_v2(wg, wu, wd, x4, tau=0.0)
+        y_v3_exact, _, act_exact = ffi.sparse_ffn_f32_v3(
+            wg, wu, wd, x4, tau_gate=0.0, tau_out=0.0, flags=0,
+        )
+        assert float(np.max(np.abs(y_v3_exact - y_ref))) < 1e-4
+        assert _cosine_similarity(y_v3_exact, y_ref) > 0.99999
+        assert act_exact == 4 * inter
+        y_v3, _, act_s = ffi.sparse_ffn_f32_v3(
+            wg, wu, wd, x4, up_row_norms=up_n, down_col_norms=dn_n,
+            gate_shadow_q=qg, gate_shadow_qtype=ffi.NEXUS_QTYPE_Q4_0,
+            tau_gate=0.08, tau_out=0.08, flags=ffi.NEXUS_FFN_SPARSE_CLUSTER_TOKENS,
+        )
+        assert np.all(np.isfinite(y_v3))
+        assert act_s < 4 * inter
+    if hasattr(ffi, "ggml_try_sparse_ffn_q4_0_f32"):
+        y_g = np.empty((1, h), dtype=np.float32)
+        rc, _, _ = ffi.ggml_try_sparse_ffn_q4_0_f32(qg, qu, qd, h, inter, x4[:1], tau_out=0.08, y_f32=y_g)
+        assert rc == 1 and np.all(np.isfinite(y_g))
+
+    # NXAR v9 FAST_HIST & DELTA_BP_EX pred5 0-bit-flip round-trip
+    w_bf = _fp32_to_bf16_u16(rng.standard_normal(65536, dtype=np.float32) * 0.04)
+    if hasattr(ffi, "rans_lohi_encode_bf16_ex"):
+        blob9 = ffi.rans_lohi_encode_bf16_ex(w_bf, flags=ffi.NEXUS_NXAR_ENC_FORCE_V9 | ffi.NEXUS_NXAR_ENC_FAST_HIST)
+        assert len(blob9) > 13 and blob9[12] == 0xFE
+        dec9 = ffi.rans_lohi_decode_bf16_ex(blob9, w_bf.size, verify_crc=True, single_thread=False)
+        assert np.array_equal(dec9, w_bf)
+    if hasattr(ffi, "delta_bp_encode_bf16_ex"):
+        k5 = _fp32_to_bf16_u16(rng.standard_normal((1, 256, 64), dtype=np.float32) * 0.05)
+        v5 = _fp32_to_bf16_u16(rng.standard_normal((1, 256, 64), dtype=np.float32) * 0.05)
+        b5 = ffi.delta_bp_encode_bf16_ex(k5, v5, 1, 256, 64, pred_mask=ffi.NEXUS_DB_PRED_MASK_P5)
+        assert b5 is not None and len(b5) > 16
+        res5 = ffi.delta_bp_decode_bf16_ex(b5, 1, 256, 64, verify_crc=True)
+        assert res5 is not None
+        rk5, rv5 = res5
+        assert np.array_equal(rk5, k5) and np.array_equal(rv5, v5)
+
+
+# ---------------------------------------------------------------------------
+# 86. v42.0 OMEGA — bench_13 + bench_14 Zero-Sleep AST & Quick Smoke Run
+# ---------------------------------------------------------------------------
+
+
+def test_86_v42_bench_14_zero_sleep_ast_and_quick_run() -> None:
+    import importlib.util
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    b42_path = repo_root / "bench" / "bench_universal_v42.py"
+    spec = importlib.util.spec_from_file_location("bench_universal_v42", b42_path)
+    assert spec is not None and spec.loader is not None
+    b42 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(b42)
+
+    ast_res = b42._verify_zero_sleep_in_bench13_and_14()
+    assert ast_res["verified"] is True, f"sleep() detected in bench_13/14: {ast_res['hits']}"
+    res = b42.bench_14_v42_omega_real_world_gaps(quick=True)
+    assert res["status"] == "ok"
+    assert res["summary"]["zero_sleep_verified"] is True
+    assert res["summary"]["all_kl_zero"] is True
+    assert res["summary"]["all_exact_match"] is True
+    assert res["summary"]["bit_flips"] == 0
+    assert res["summary"]["gpu_max_spill"] == 0
+    assert res["summary"]["vram_after_mb"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 87. v42.0 OMEGA — Nexter v6.0 Spec, EntropyGate, NxarVault, ControlPlane & Runtime
+# ---------------------------------------------------------------------------
+
+
+def test_87_v42_nexter_v6_omega_spec_vault_control_and_runtime(tmp_path: pathlib.Path) -> None:
+    import hashlib
+    import os
+    import zlib
+    from nexus import native_ffi as ffi
+    from nexus.core.planner import ModelProfile
+    from nexus.core.ssm_spec import SsmSpecConfig
+    from nexus.nexter.spec import CODEC_DELTA_BP
+    from nexus.nexter import (
+        BLOCK_DESC_STRUCT,
+        CODEC_DELTA_BP_P5,
+        CODEC_NXAR_V9,
+        CODEC_NXPS4200,
+        CODEC_QUANT_IQ1_S,
+        CODEC_QUANT_IQ2_XS,
+        CODEC_QUANT_IQ2_XXS,
+        CODEC_QUANT_IQ3_S,
+        CODEC_QUANT_Q4_0_4X4,
+        CODEC_QUANT_Q6_K,
+        CODEC_ZEXP_COMPACT,
+        FLAG_ZERO_RAM_REPACK,
+        EntropyGate,
+        MeasurementTag,
+        NexterControlPlane,
+        NexterVector,
+        NexusRuntime,
+        NxarVault,
+        QualityBudget,
+        TierPolicy,
+        codec_to_qtype,
+        detect_host_nexter_unit,
+        qtype_to_codec,
+    )
+    from nexus.nexter.control_plane import TelemetryTierMigrator
+
+    # 1. spec.py invariants, codecs 11..20, qtype bijection, monoidal compose, roofline
+    assert BLOCK_DESC_STRUCT.size == 48
+    assert (
+        CODEC_ZEXP_COMPACT,
+        CODEC_QUANT_Q6_K,
+        CODEC_QUANT_IQ2_XXS,
+        CODEC_QUANT_IQ2_XS,
+        CODEC_QUANT_IQ1_S,
+        CODEC_QUANT_IQ3_S,
+        CODEC_QUANT_Q4_0_4X4,
+        CODEC_NXAR_V9,
+        CODEC_DELTA_BP_P5,
+        CODEC_NXPS4200,
+    ) == (11, 12, 13, 14, 15, 16, 17, 18, 19, 20)
+    assert TierPolicy.COLD_SSD_KV.value == "COLD_SSD_KV"
+    for qt in (2, 8, 12, 14, 16, 17, 19, 21, 23, 42, 100):
+        cid = qtype_to_codec(qt)
+        assert cid is not None and codec_to_qtype(cid) == qt
+
+    u_host = detect_host_nexter_unit(label="host-chk")
+    u_pair = NexterVector.monoidal_compose([u_host, u_host])
+    assert u_pair.tags["_cores"] == u_host.tags["_cores"] * 2
+    ceil_bf16 = u_host.effective_decode_toks_ceiling(7e9, 16.0, total_params=7e9)
+    ceil_iq2 = u_host.effective_decode_toks_ceiling(7e9, 2.0625, total_params=7e9)
+    assert ceil_iq2["levers"]["bpw_vs_bf16"] > 7.5
+    assert ceil_iq2["ceiling_tok_s"] >= ceil_bf16["ceiling_tok_s"]
+    assert ceil_iq2["is_lossy_quant"] is True
+    assert "shannon_lossless_floor_bpw" in ceil_iq2
+
+    if ffi.cloud_available:
+        try:
+            mh = ffi.NexusCloudHandle("gpu://mock:0")
+        except Exception:
+            mh = None
+        if mh is not None:
+            try:
+                u_mock = detect_host_nexter_unit(cloud_handle=mh, label="mock-chk")
+                assert u_mock.tags.get("vram") == MeasurementTag.SIMULATED.value
+            finally:
+                mh.close()
+
+    # 2. EntropyGate v6.0 ladder & temporal-delta KV routing
+    rng = np.random.default_rng(4287)
+    gate = EntropyGate()
+    w256 = (rng.standard_normal((64, 256)) * 0.04).astype(np.float32)
+    d_nl = gate.evaluate_tensor(w256, budget=QualityBudget.near_lossless())
+    assert d_nl.hot_format == "q6_k" and d_nl.qtype == 14
+    d_uc = gate.evaluate_tensor(w256, budget=QualityBudget.ultra_compact())
+    assert d_uc.hot_format in ("iq2_xxs", "iq1_s")
+    d_uc1 = gate.evaluate_tensor(w256, budget=QualityBudget.ultra_compact(max_bpw=1.6))
+    assert d_uc1.hot_format == "iq1_s" and d_uc1.qtype == 19
+    d_weak = gate.evaluate_tensor(w256, budget=QualityBudget.balanced(), is_weak_cpu_edge=True)
+    assert d_weak.hot_format == "q4_0_4x4" and (d_weak.enc_flags & FLAG_ZERO_RAM_REPACK) != 0
+    d_hf = gate.evaluate_tensor(w256, budget=QualityBudget.high_fidelity(max_bpw=8.0))
+    assert d_hf.hot_format == "q6_k"
+    d_ll = gate.evaluate_tensor(_fp32_to_bf16_u16(w256), budget=QualityBudget.lossless())
+    assert d_ll.cold_format in ("nxar_v9", "nxar_rans", "zexp_zlib")
+    kv_smooth = np.empty((1, 128, 64), dtype=np.float32)
+    kv_smooth[:, 0, :] = rng.standard_normal((1, 64), dtype=np.float32) * 0.1
+    for t_i in range(1, 128):
+        kv_smooth[:, t_i, :] = 0.98 * kv_smooth[:, t_i - 1, :] + rng.standard_normal((1, 64), dtype=np.float32) * 0.005
+    d_kvs = gate.evaluate_kv_page(_fp32_to_bf16_u16(kv_smooth))
+    assert d_kvs.cold_format == "delta_bp_p5" and d_kvs.codec_id == CODEC_DELTA_BP_P5
+    kv_rand = _fp32_to_bf16_u16(rng.standard_normal((1, 128, 64), dtype=np.float32))
+    d_kvr = gate.evaluate_kv_page(kv_rand)
+    assert d_kvr.cold_format == "raw_bypass"
+
+    # 3. NxarVault v6.0 (NXAR v9, DELTA_BP P5 + legacy zlib, Quant zero-copy, Dedup, Integrity, Compact)
+    vdir = tmp_path / "vault_v6"
+    with NxarVault(vdir, quota_bytes=64 << 20) as vault:
+        w_bf = _fp32_to_bf16_u16(rng.standard_normal((128, 256), dtype=np.float32) * 0.04)
+        dw = vault.put_tensor("bf_w", w_bf)
+        if ffi.native_available:
+            assert dw.codec_id in (CODEC_NXAR_V9, 5)
+        rb_w = vault.get_tensor_bf16("bf_w", verify_crc=True)
+        assert np.array_equal(rb_w.ravel(), w_bf.ravel())
+
+        ks_u16 = _fp32_to_bf16_u16(kv_smooth)
+        dkv = vault.put_kv_page("kv_p5", ks_u16, ks_u16)
+        if ffi.native_available:
+            assert dkv.codec_id == CODEC_DELTA_BP_P5
+        r_k, r_v = vault.get_kv_page("kv_p5", verify_crc=True)
+        assert r_v is not None and np.array_equal(r_k, ks_u16) and np.array_equal(r_v, ks_u16)
+
+        # Legacy non-NXDB CODEC_DELTA_BP (zlib) read compatibility
+        import dataclasses
+        legacy_raw = b"LEGACY_KV_BYTES_" * 64
+        legacy_z = zlib.compress(legacy_raw, level=3)
+        vault.put_bytes("legacy_kv", legacy_z, force_codec="raw")
+        vault._entries["legacy_kv"].desc = dataclasses.replace(
+            vault._entries["legacy_kv"].desc,
+            logical_size_bytes=len(legacy_raw),
+            codec_id=CODEC_DELTA_BP,
+        )
+        assert vault.get_bytes("legacy_kv") == legacy_raw
+
+        # Zero-copy quantized tensor storage across v42 formats
+        q_formats = (2, 100) if not ffi.native_available else (2, 100, 14, 16, 21)
+        wf_q = (rng.standard_normal((64, 256)) * 0.04).astype(np.float32)
+        for qt in q_formats:
+            k_name = f"q_{qt}"
+            vault.put_quant_tensor(k_name, wf_q, qtype=qt)
+            qm_rb = vault.get_quant_tensor(k_name, dequant=False)
+            mv, _ = vault.get_view(k_name)
+            try:
+                assert bytes(mv) == bytes(qm_rb.data)
+            finally:
+                mv.release()
+            dq_rb = vault.get_quant_tensor(k_name, dequant=True)
+            assert dq_rb.shape == (64, 256) and np.all(np.isfinite(dq_rb))
+
+        # Deduplication + refcount safety on delete
+        dup_data = b"DEDUP_CAS_BLOCK_" * 256
+        d_a, hit_a = vault.put_bytes_dedup("dup_a", dup_data)
+        d_b, hit_b = vault.put_bytes_dedup("dup_b", dup_data)
+        assert hit_a is False and hit_b is True
+        assert d_a.physical_size_bytes == d_b.physical_size_bytes
+        vault.delete("dup_a")
+        assert vault.get_bytes("dup_b") == dup_data
+
+        # Orphan + stale .tmp reclaim via compact()
+        (vault.blobs_dir / "orphan_dead.nxb").write_bytes(b"ORPHAN" * 16)
+        (vault.blobs_dir / "stale.tmp").write_bytes(b"TMP")
+        crep = vault.compact(verify_crc=True)
+        assert len(crep["removed_orphans"]) >= 1 and len(crep["removed_tmp"]) >= 1
+        assert vault.verify_integrity()["healthy"] is True
+
+    # Read-only reopen keeps _dirty == False
+    with NxarVault(vdir, quota_bytes=64 << 20) as vault_ro:
+        assert vault_ro.verify_integrity()["healthy"] is True
+        assert vault_ro._dirty is False
+        assert vault_ro.get_bytes("dup_b") == dup_data
+
+    # 4. ControlPlane + Migrator + Runtime v6.0 + FastAPI /v1/nexus/stats & /metrics
+    mig = TelemetryTierMigrator(vram_budget_bytes=128 << 20, ram_budget_bytes=256 << 20, cooldown_steps=4)
+    mig.observe_expert_access(0, 3, latency_ms=1.2, routing_weight=0.9, size_bytes=8 << 20, tier="COLD_NXAR")
+    assert len(mig.hot_experts(top_k=4, layer_idx=0)) == 1
+    pf = mig.plan_moe_prefetch(0, candidate_expert_ids=[3], top_k=2, dst_tier="HOT_RAM", commit=True)
+    assert len(pf) == 1 and pf[0].dst_tier == "HOT_RAM"
+    mig.register_kv_page("kv.L0.P0", 16 << 20, tier="HOT_RAM", layer_idx=0)
+    kv_acts = mig.step_plan(0, 16 << 20, zero_ram_1m_mode=True)
+    assert any(a.dst_tier == "COLD_SSD_KV" for a in kv_acts)
+
+    cp = NexterControlPlane(migrator=mig, has_recurrent_state=True, ssm_state_bytes=32 << 20)
+    mp = cp.check_memory_pressure(fault_rate=0.01)
+    assert "level" in mp
+    prof = ModelProfile(total_params_b=7.0, bpw=4.5)
+    plan = cp.plan_deployment(prof)
+    for lk in ("tier_id", "topology", "model", "model_size_gib", "lp_plan", "sigma_nx", "estimated_wave_ms", "estimated_tok_s"):
+        assert lk in plan
+    for vk in ("quant_recommendation", "kv_1m_plan", "prefix_slot_plan", "gpu_plugin_plan", "spec_strategy_plan", "bottleneck_analysis"):
+        assert vk in plan
+    assert cp.audit()["version"].startswith("6.") if "version" in cp.audit() else isinstance(cp.audit(), dict)
+    cp.close()
+
+    # NexusRuntime v6.0 end-to-end + temp vault cleanup on close()
+    rt = NexusRuntime(node_id="nx-rt-v6")
+    temp_dir = rt._vault_dir
+    assert os.path.isdir(temp_dir)
+    # telemetry_snapshot must be side-effect free (does not eagerly create lazy handles)
+    snap0 = rt.telemetry_snapshot()
+    assert snap0["version"] == "6.0.0"
+    assert rt._prefix_vault is None and rt._spec_router is None and rt._ngram_k4v is None
+    ssm_mgr = rt.create_ssm_spec_manager(
+        SsmSpecConfig(num_layers=1, num_heads=2, d_k=8, d_v=8, conv_dim=4, conv_width=4, max_draft_k=4)
+    )
+    assert ssm_mgr is not None
+    dec_s = rt.control_plane.decide_speculation(32, ema_m1_ms=10.0, ema_verify_ms=14.0, ema_emitted_tokens=2.5)
+    assert dec_s["regime"] in (0, 1)  # Reversible SSM clamped <= LINEAR_ONLY (1)
+    rt.put_quant_tensor("rt_q4", wf_q, qtype="q4_0")
+    rt_qm = rt.get_quant_tensor("rt_q4", dequant=True)
+    assert rt_qm.shape == (64, 256)
+    rt.put_kv_page("rt_kv", ks_u16, ks_u16)
+    rk, rv = rt.get_kv_page("rt_kv")
+    assert rv is not None and np.array_equal(rk, ks_u16)
+    # PrefixSlotVault + zero_ram_1m disk context
+    toks = list(range(10, 10 + 64))
+    with rt.open_disk_context(num_layers=1, num_kv_heads=1, head_dim=16, zero_ram_1m=True, page_size=32) as ml:
+        ml.append(0, _fp32_to_bf16_u16(rng.standard_normal((1, 64, 16), dtype=np.float32)),
+                  _fp32_to_bf16_u16(rng.standard_normal((1, 64, 16), dtype=np.float32)),
+                  token_ids=toks)
+        ml.flush_to_disk()
+        rt.save_prefix_slot("sys0", toks, session=ml)
+        hit = rt.match_prefix_slot(toks)
+        assert hit is not None and hit.prefix_tokens == 64
+        rest = rt.attach_prefix_slot("sys0", session=ml)
+        assert int(rest.checkpoint.prefix_tokens) == 64
+    prom_txt = rt.prometheus_metrics()
+    assert "nexus_nexter_" in prom_txt
+
+    # FastAPI integration (optional) + unchanged default create_app()
+    fastapi = pytest.importorskip("fastapi")
+    del fastapi
+    from fastapi.testclient import TestClient
+    from nexus.api.server import create_app
+
+    c_def = TestClient(create_app())
+    assert "nexter" not in c_def.get("/v1/nexus/stats").json()
+    c_nx = TestClient(create_app(nexter_runtime=rt))
+    st_nx = c_nx.get("/v1/nexus/stats").json()
+    assert "nexter" in st_nx and st_nx["nexter"]["version"] == "6.0.0"
+    m_nx = c_nx.get("/metrics")
+    assert m_nx.status_code == 200 and "nexus_nexter_" in m_nx.text
+
+    rt.close()
+    assert not os.path.exists(temp_dir), f"Temp vault dir leaked after close(): {temp_dir}"
+
+
+# ---------------------------------------------------------------------------
+# 88. v42.0 OMEGA — Nexter v6.0 Algos, Security & Delta-State CRDT
+# ---------------------------------------------------------------------------
+
+
+def test_88_v42_nexter_v6_omega_algos_security_and_delta_crdt() -> None:
+    import hashlib
+    import json
+    from nexus import native_ffi as ffi
+    from nexus.nexter import (
+        BitmapRankSelect,
+        CapabilityToken,
+        EliasFano,
+        FreivaldsVerifier,
+        MeshStateCRDT,
+        NodeIdentity,
+        QuantFreivaldsResult,
+        ReplayGuard,
+        SCOPE_GPU_PLUGIN,
+        SCOPE_KV_STREAM,
+        SCOPE_MOE_EXPERT,
+        SCOPE_PREFIX_SLOT,
+        SignedEnvelope,
+        StructuredTelemetryCodec,
+        V42_CAPABILITY_SCOPES,
+        blake2b128_mac,
+        blake2b128_prefix_chain,
+        blake2b128_verify,
+        verify_convergence,
+    )
+    from nexus.nexter.crdt import _EMPTY_CRDT_DIGEST
+
+    rng = np.random.default_rng(4288)
+
+    # 1. Native Elias-Fano & BitmapRankSelect 64-bit OOB guard
+    assert EliasFano.dispatch(np.array([-5, -1], dtype=np.int64))[0] == "REFUSED_NEGATIVE_VALUES"
+    gaps = rng.integers(1, 32, size=50000, dtype=np.uint64)
+    mono = np.cumsum(gaps, dtype=np.uint64)
+    tag, ef = EliasFano.dispatch(mono)
+    assert tag == "ELIAS_FANO_SUCCINCT" and ef is not None
+    qs_u64 = rng.integers(0, int(mono[-1]) + 10, size=4096, dtype=np.uint64)
+    assert np.array_equal(ef.batch_next_geq(qs_u64), np.searchsorted(mono, qs_u64, side="left"))
+    neg_qs = np.array([-5, -1, 0, int(mono[0])], dtype=np.int64)
+    neg_res = ef.batch_next_geq(neg_qs)
+    assert int(neg_res[0]) == 0 and int(neg_res[1]) == 0
+    idxs = rng.integers(0, mono.size, size=4096, dtype=np.int64)
+    assert np.array_equal(ef.batch_access(idxs), mono[idxs])
+
+    keys = np.array([1, 5, 9, 17, 19], dtype=np.uint64)
+    brs = BitmapRankSelect.from_keys(keys, universe=20)
+    h64, r64 = brs.batch_contains_and_rank_u64(np.array([1, 2, 19], dtype=np.uint64))
+    assert h64.tolist() == [1, 0, 1] and r64.tolist() == [1, 1, 5]
+    with pytest.raises(ValueError):
+        brs.batch_contains_and_rank_u64(np.array([25], dtype=np.uint64))
+
+    # 2. FreivaldsVerifier.verify_quant_gemm (exact, single-element tamper, NaN, left/right)
+    fv = FreivaldsVerifier(k_rounds=16)
+    wf = rng.standard_normal((128, 256), dtype=np.float32) * np.float32(0.04)
+    xf = rng.standard_normal((64, 256), dtype=np.float32) * np.float32(0.2)
+    target_w = ffi.QuantMatrix.from_f32(wf, ffi.NEXUS_QTYPE_Q4_0) if ffi.native_available else wf
+    y_ok = target_w.gemm(xf) if hasattr(target_w, "gemm") else (xf @ target_w.T)
+    res_l = fv.verify_quant_gemm(xf, target_w, y_ok, k_rounds=16, side="left")
+    res_r = fv.verify_quant_gemm(xf, target_w, y_ok, k_rounds=16, side="right")
+    assert isinstance(res_l, QuantFreivaldsResult) and res_l.ok and res_r.ok
+    assert res_l.fp_bound == 2.0 ** (-16) and res_l.epistemic_tag == "[PROB-VERIFIED]"
+    y_bad = y_ok.copy()
+    y_bad[17, 42] += np.float32(5.0)
+    assert fv.verify_quant_gemm(xf, target_w, y_bad, k_rounds=16).ok is False
+    y_nan = y_ok.copy()
+    y_nan[0, 0] = np.float32("nan")
+    res_nan = fv.verify_quant_gemm(xf, target_w, y_nan, k_rounds=16)
+    assert res_nan.ok is False and res_nan.all_finite is False
+
+    # 3. StructuredTelemetryCodec v2 CRC32 + v1 backward compatibility
+    n_fr, n_ch = 256, 8
+    arr_f = np.ascontiguousarray(rng.standard_normal((n_fr, n_ch), dtype=np.float32) * 0.1)
+    arr_i = rng.integers(-1000, 1000, size=(n_fr, n_ch), dtype=np.int16)
+    tc_v2 = StructuredTelemetryCodec(crc32_frame=True)
+    tc_v1 = StructuredTelemetryCodec(crc32_frame=False)
+    ef2 = tc_v2.encode_f32(arr_f, n_ch)
+    assert ef2[:4] == b"NXT2"
+    assert np.array_equal(np.frombuffer(tc_v2.decode_f32(ef2, n_fr, n_ch), dtype=np.uint32), arr_f.ravel().view(np.uint32))
+    bad_ef2 = bytearray(ef2)
+    bad_ef2[-1] ^= 0x01
+    with pytest.raises(ValueError):
+        tc_v2.decode_f32(bytes(bad_ef2), n_fr, n_ch)
+    ei1 = tc_v1.encode_i16(arr_i, n_ch)
+    assert np.array_equal(np.frombuffer(tc_v2.decode_i16(ei1, n_fr, n_ch), dtype=np.int16), arr_i.ravel())
+
+    # 4. Zero-Trust Security v6.0 (BLAKE2b-128, non-multiple chain fix, rotation, ReplayGuard)
+    sec1, sec2 = b"S" * 32, b"T" * 32
+    msg = b"nexus-v6-omega-frame"
+    mac = blake2b128_mac(sec1, msg)
+    assert len(mac) == 16 and mac == hashlib.blake2b(msg, digest_size=16, key=sec1).digest()
+    assert blake2b128_verify(sec1, msg, mac) is True
+    assert blake2b128_verify(sec1, msg, bytes([mac[0] ^ 1]) + mac[1:]) is False
+    # Non-multiple token length (70 % 32 != 0) verifies prefix_chain_blake2b128 heap-overflow fix!
+    toks_70 = list(range(1, 71))
+    ch = blake2b128_prefix_chain(b"\x00" * 16, toks_70, 32)
+    assert ch.shape == (3, 16)
+    nid = NodeIdentity("w0", cluster_secret=sec1)
+    env_b = SignedEnvelope.pack_signed(nid, {"ts": 1000.0, "nonce": "n1"}, msg, mac_scheme="blake2b-128")
+    meta_b, body_b = SignedEnvelope.unpack_and_verify(
+        env_b, verify_fn=lambda m, p, s: nid.verify_blake2b128(p, s, now_s=1000.0)
+    )
+    assert body_b == msg and meta_b["nonce"] == "n1"
+
+    assert V42_CAPABILITY_SCOPES == frozenset({SCOPE_PREFIX_SLOT, SCOPE_MOE_EXPERT, SCOPE_GPU_PLUGIN, SCOPE_KV_STREAM})
+    tok = CapabilityToken(
+        token_id="t1",
+        subject_node_id="worker-0",
+        issuer_node_id="coord",
+        scopes=(SCOPE_PREFIX_SLOT,),
+        max_payload_bytes=4096,
+        issued_at=900.0,
+        expires_at=2000.0,
+    )
+    assert tok.allows(SCOPE_PREFIX_SLOT, 128) is True
+    assert tok.allows(SCOPE_MOE_EXPERT, 128) is False
+    assert tok.allows(SCOPE_PREFIX_SLOT, -1) is False
+
+    s_old = nid.sign_blake2b128(msg)
+    t_old = nid.issue_token("w0", (SCOPE_PREFIX_SLOT,), ttl_s=600.0, now_s=1000.0)
+    assert nid.rotate_cluster_secret(sec2, grace_s=60.0, now_s=1000.0) == 1
+    s_new = nid.sign_blake2b128(msg)
+    assert nid.verify_blake2b128(msg, s_old, now_s=1030.0) is True
+    assert nid.verify_token(t_old, expected_subject="w0", now_s=1030.0) is True
+    assert nid.verify_blake2b128(msg, s_new, now_s=1030.0) is True
+    assert nid.verify_blake2b128(msg, s_old, now_s=1061.0) is False
+    assert nid.verify_token(t_old, expected_subject="w0", now_s=1061.0) is False
+    assert nid.verify_blake2b128(msg, s_new, now_s=1061.0) is True
+
+    # ReplayGuard future-timestamp bypass fix + bounded heap
+    rg = ReplayGuard(max_skew_s=120.0, max_entries=1024)
+    assert rg.check_and_record("future-x", 1119.0, now_s=1000.0) is True
+    assert rg.check_and_record("future-x", 1119.0, now_s=1121.0) is False
+    for i in range(25000):
+        rg.check_and_record(f"stream-{i}", 2000.0 + float(i) * 0.25, now_s=2000.0 + float(i) * 0.25)
+    assert len(rg) <= 1024 and len(rg._exp_heap) <= 2048
+
+    # 5. Delta-State CRDT O(delta), NTP-lagged peer safety, v42 helpers & empty digest parity
+    assert MeshStateCRDT("empty").digest() == _EMPTY_CRDT_DIGEST
+    n0, n1, n2 = MeshStateCRDT("n0"), MeshStateCRDT("n1"), MeshStateCRDT("n2")
+    for i in range(500):
+        n0.add_shard_owner(f"sh_{i:04d}", f"node_{i % 3}")
+    n1.merge(n0.to_dict())
+    n2.merge(n0.to_dict())
+    wm = n0.hlc.current()
+    n0.publish_node_capabilities({"isa": "avx2", "vram_gib": 0.0}, node_id="n0")
+    n0.publish_prefix_slot("slot-sys", {"tokens": 256})
+    n0.publish_hot_experts(4, [2, 7, 19])
+    # NTP-lagged write merged from n1 into n0
+    lag_ts = (max(0, wm[0] - 500_000_000), 0, "n1")
+    n1.shard_meta.set("lagged_key", {"v": 1}, lag_ts)
+    n0.merge(n1.to_dict())
+    d_pkt = n0.export_delta(wm)
+    assert len(json.dumps(d_pkt)) < 0.15 * len(json.dumps(n0.to_dict()))
+    n2.merge_delta(d_pkt)
+    n2.merge_delta(d_pkt)  # idempotent redelivery
+    n1.merge_delta(d_pkt)
+    assert verify_convergence([n0, n1, n2]) is True
+    assert n2.find_nodes_with_prefix_slot("slot-sys") == ["n0"]
+    n1.publish_prefix_slot("slot-sys", {"tokens": 256})
+    n2.merge_delta(n1.export_delta(wm))
+    assert n2.find_nodes_with_prefix_slot("slot-sys") == ["n0", "n1"]
+    assert n2.find_nodes_with_expert(4, 7) == ["n0"]
+    n0.publish_hot_experts(4, [7, 31])
+    n2.merge_delta(n0.export_delta(wm))
+    assert n2.find_nodes_with_expert(4, 2) == []
+    assert n2.find_nodes_with_expert(4, 31) == ["n0"]

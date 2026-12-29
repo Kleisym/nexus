@@ -1,4 +1,4 @@
-# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v41.0 TITAN)
+# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v42.0 OMEGA)
 
 An optional, self-contained package that keeps model KV context out of RAM on
 disk/NVMe with bit-exact lossless storage (`0` bit flips across all 65,536
@@ -42,6 +42,13 @@ with DiskContextStore(num_kv_heads=4, head_dim=64, config=cfg) as store:
 | `tiered_lossless` | `bf16_exact` | `balanced` | `16` | `64.0` | `1e-3` | `True` |
 | `tiered_q4_dense` | `fwht_q4` | `balanced` | `16` | `32.0` | `1e-3` | `True` |
 | `mobile_fast_l1` | `bf16_exact` | `fast` | `>=4` (L1 RAM) | `0.0` | `1e-3` | `True` (async bg write, zero sync `fsync`) |
+
+## v42.0 OMEGA — `PrefixSlotVault` (`NXPS4200`), 1M-Token Zero-RAM SSD-KV & `NxarVault` v6 Integration
+
+- **`PrefixSlotVault` (`NXPS4200`, `CODEC_NXPS4200 = 20`) & Cold-Prefill Elimination:** Persists shared system/agent prefix KV + recurrent states with parent-chain delta links (`[0, 1024, 2560]`), BLAKE2b-128 block deduplication (`0` duplicate KV bytes, `ssm_dedup_bytes_saved: 29,830 B`), and per-slot CRC32 tamper detection (`tamper_crc_caught: true`). Measured in [`v42_omega.json`](../bench/results/v42_omega.json) (`bench_14` Workload F): `3,940` tokens, `85.29 ms → 2.6463 ms` (**`32.23×` TTFT speedup**, `0` bit flips, `delta_page_links: 244`).
+- **2-Level Hierarchical 1M-Token Zero-RAM SSD-KV Streaming (`ram_pages=0`):** Streams **`1,048,576` tokens (`16,384` pages)** across `256` superblocks with `ram_pages=0`, keeping `sb_kept: 1/256` and `pages_kept: 1/16,384` (**`99.994%` SSD bypass**, `prune_ms: 1.0647 ms`, `max_abs_err: 2.399e-05`).
+- **`bench_10_disk_context_zero_ram` (`v42_omega.json`, `quick=false`, `ram_pages=0`, `8K` seq):** `rss_delta_mb: 0.16 MB`, `bf16_exact_eps0: 2.0614 ms` (`0` flips, `err=1.2e-07`), `landmark: 0.2269 ms` (`99.22%` bypass, `err=8e-07`), `correlated_8k balanced/ultra: 1.8384×` (`2,286,656 B`, `0` flips), `pred_id=3: 1.8332×`, `pred_id=4: 1.8879×`, `mobile_fast_l1_async_put_ms: 7.2246 ms`, **`hot_l1_get_ms: 0.0009 ms`**, **`compact_vault: 4.942 ms`** (`details.elapsed_ms: 4.637 ms`, `1,393,545 B` reclaimed, CRC OK, `fast_native_slab: true`), **`radix_prefix_hit: 0.0239 ms` (`2,598.36×`)**.
+- **Nexter v6.0 OMEGA `NxarVault` & `DELTA_BP_P5` (`CODEC_DELTA_BP_P5 = 19`):** `NxarVault.put_kv_page()` / `get_kv_page()` routes temporal-delta KV pages through `DELTA_BP_P5` (`0` bit flips, legacy zlib `CODEC_DELTA_BP` read compatibility retained) and integrates content-addressed refcounted dedup (`put_bytes_dedup()`). `delta_bp_ex_pred5`: `1.9898×` (`364.01 / 223.77 MB/s`, `0` flips); `delta_bp_ex_p3p4`: `2.0523×` (`80.54 / 161.46 MB/s`).
 
 ## v41.0 TITAN Verification (`v41_titan.json`, `27/27` Verify Suite)
 

@@ -2146,13 +2146,12 @@ inline void gemv_x12_v3_nr4_m1_range_avx2(
         if (!EXACT || !any_e) {
             uint32_t dummy_esc = 0u;
             for (uint32_t b = 0u; b < full_blks; ++b) {
-                if ((b & 3u) == 0u && b + 8u < full_blks) {
-                    for (int i = 0; i < 4; ++i) {
-                        _mm_prefetch(reinterpret_cast<const char*>(pa_p[i] + static_cast<size_t>(b + 8u) * 32u), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(pa_p[i] + static_cast<size_t>(b + 8u) * 32u + 64u), _MM_HINT_T0);
-                        if constexpr (EXACT) {
-                            _mm_prefetch(reinterpret_cast<const char*>(bl_p[i] + static_cast<size_t>(b + 8u) * 16u), _MM_HINT_T0);
-                        }
+                if (b + 8u < full_blks) {
+                    const int i = static_cast<int>(b & 3u);
+                    _mm_prefetch(reinterpret_cast<const char*>(pa_p[i] + static_cast<size_t>(b + 8u) * 32u), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(pa_p[i] + static_cast<size_t>(b + 8u) * 32u + 64u), _MM_HINT_T0);
+                    if constexpr (EXACT) {
+                        _mm_prefetch(reinterpret_cast<const char*>(bl_p[i] + static_cast<size_t>(b + 8u) * 16u), _MM_HINT_T0);
                     }
                 }
                 const float* xp = x_swiz_f32 + static_cast<size_t>(b) * 32u;
@@ -2194,12 +2193,11 @@ inline void gemv_x12_v3_nr4_m1_range_avx2(
         } else {
             // Single-row escape handling in-register without spilling all 4 rows to u_tile.
             for (uint32_t b = 0u; b < full_blks; ++b) {
-                if ((b & 3u) == 0u && b + 8u < full_blks) {
-                    for (int i = 0; i < 4; ++i) {
-                        _mm_prefetch(reinterpret_cast<const char*>(pa_p[i] + static_cast<size_t>(b + 8u) * 32u), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(pa_p[i] + static_cast<size_t>(b + 8u) * 32u + 64u), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(bl_p[i] + static_cast<size_t>(b + 8u) * 16u), _MM_HINT_T0);
-                    }
+                if (b + 8u < full_blks) {
+                    const int i = static_cast<int>(b & 3u);
+                    _mm_prefetch(reinterpret_cast<const char*>(pa_p[i] + static_cast<size_t>(b + 8u) * 32u), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(pa_p[i] + static_cast<size_t>(b + 8u) * 32u + 64u), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(bl_p[i] + static_cast<size_t>(b + 8u) * 16u), _MM_HINT_T0);
                 }
                 const float* xp = x_swiz_f32 + static_cast<size_t>(b) * 32u;
                 const size_t pa_off = static_cast<size_t>(b) * 32u;
@@ -5711,7 +5709,7 @@ NEXUS_API int32_t nexus_rope_inplace_f32(
     };
 
     const uint64_t total_elems = static_cast<uint64_t>(n_heads) * seq_len * head_dim;
-    if (global_pool().num_threads() > 1 && seq_len >= 4u && total_elems >= 65536ull) {
+    if (global_pool().num_threads() > 1 && seq_len >= 4u && total_elems >= 262144ull) {
         global_pool().parallel_for_min(seq_len, 4u, rope_seq_range);
     } else {
         rope_seq_range(0u, seq_len);

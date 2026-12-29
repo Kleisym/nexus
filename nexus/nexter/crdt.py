@@ -9,16 +9,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
 import threading
 import time
-from typing import Any, Dict, Iterable, Sequence, Tuple
+from typing import Any, Dict, Iterable, Mapping, Sequence, Tuple
 
 HLCTimestamp = Tuple[int, int, str]
 
 
 class HLC:
     """Thread-safe Hybrid Logical Clock: ``(wall_ms, logical, node_id)``."""
+
+    ZERO: HLCTimestamp = (0, 0, "")
 
     def __init__(self, node_id: str) -> None:
         self.node_id = str(node_id)
@@ -59,6 +62,12 @@ class HLC:
     def current(self) -> HLCTimestamp:
         with self._lock:
             return (self._wall_ms, self._logical, self.node_id)
+
+    @staticmethod
+    def normalize(ts: Any, node_id: str = "") -> HLCTimestamp:
+        if isinstance(ts, (tuple, list)) and len(ts) == 3:
+            return (int(ts[0]), int(ts[1]), str(ts[2]))
+        return (int(ts), 0, str(node_id))
 
     @staticmethod
     def compare(a: HLCTimestamp, b: HLCTimestamp) -> int:
@@ -108,6 +117,20 @@ class GCounter:
                     changed = True
         return changed
 
+    def delta_since(self, known: GCounter | Mapping[str, int]) -> Dict[str, int]:
+        """Return entries whose counter value strictly exceeds ``known``."""
+        if isinstance(known, GCounter):
+            with known._lock:
+                known_snap = dict(known._counts)
+        else:
+            known_snap = dict(known or {})
+        with self._lock:
+            return {
+                k: v
+                for k, v in sorted(self._counts.items())
+                if v > int(known_snap.get(k, 0))
+            }
+
     def to_dict(self) -> Dict[str, int]:
         with self._lock:
             return dict(sorted(self._counts.items()))
@@ -135,9 +158,15 @@ class PNCounter:
     def value(self) -> int:
         return self._pos.value() - self._neg.value()
 
-    def merge(self, other: PNCounter) -> bool:
-        c1 = self._pos.merge(other._pos)
-        c2 = self._neg.merge(other._neg)
+    def merge(self, other: PNCounter | Mapping[str, Any]) -> bool:
+        if isinstance(other, PNCounter):
+            c1 = self._pos.merge(other._pos)
+            c2 = self._neg.merge(other._neg)
+            return c1 or c2
+        if not other:
+            return False
+        c1 = self._pos.merge(dict(other.get("p", {})))
+        c2 = self._neg.merge(dict(other.get("n", {})))
         return c1 or c2
 
     def to_dict(self) -> Dict[str, Dict[str, int]]:
@@ -149,9 +178,7 @@ class PNCounter:
 
 
 def _normalize_hlc(ts: Any, node_id: str) -> HLCTimestamp:
-    if isinstance(ts, (tuple, list)) and len(ts) == 3:
-        return (int(ts[0]), int(ts[1]), str(ts[2]))
-    return (int(ts), 0, str(node_id))
+    return HLC.normalize(ts, node_id)
 
 
 class LWWMap:
@@ -162,7 +189,8 @@ class LWWMap:
         self._entries: Dict[str, Tuple[HLCTimestamp, Any]] = dict(entries or {})
 
     def set(self, key: str, value: Any, hlc_ts: HLCTimestamp) -> bool:
-        ts = _normalize_hlc(hlc_ts, hlc_ts[2] if len(hlc_ts) == 3 else "")
+        fallback_node = hlc_ts[2] if isinstance(hlc_ts, (tuple, list)) and len(hlc_ts) == 3 else ""
+        ts = _normalize_hlc(hlc_ts, fallback_node)
         with self._lock:
             cur = self._entries.get(str(key))
             if cur is None or ts >= cur[0]:
@@ -170,6 +198,16 @@ class LWWMap:
                 self._entries[str(key)] = (ts, value)
                 return changed
             return False
+
+    def delta_since(self, min_hlc: HLCTimestamp) -> Dict[str, list[Any]]:
+        """Return serialized entries with HLC strictly greater than ``min_hlc``."""
+        cutoff = HLC.normalize(min_hlc)
+        with self._lock:
+            return {
+                k: [[v[0][0], v[0][1], v[0][2]], v[1]]
+                for k, v in sorted(self._entries.items())
+                if v[0] > cutoff
+            }
 
     def get(self, key: str, default: Any = None) -> Any:
         with self._lock:
@@ -252,6 +290,22 @@ class ORSet:
             str(k): {str(t): int(ep) for t, ep in v.items()} for k, v in (adds or {}).items()
         }
         self._tombstones: Dict[str, int] = {str(t): int(ep) for t, ep in (tombstones or {}).items()}
+        prefix = f"{self.node_id}:"
+        max_seq = 0
+        for tags in self._adds.values():
+            for t in tags:
+                if t.startswith(prefix):
+                    try:
+                        max_seq = max(max_seq, int(t[len(prefix) :]))
+                    except ValueError:
+                        pass
+        for t in self._tombstones:
+            if t.startswith(prefix):
+                try:
+                    max_seq = max(max_seq, int(t[len(prefix) :]))
+                except ValueError:
+                    pass
+        self._seq = max_seq
 
     def add(self, item: str, *, tag: str | None = None, epoch: int = 0) -> str:
         ep = int(epoch)
@@ -407,8 +461,58 @@ _EMPTY_CRDT_DIGEST: str = hashlib.sha256(
 ).hexdigest()[:16]
 
 
+def _merge_gcounter_track(
+    target: GCounter,
+    src: Any,
+    recv_map: Dict[str, HLCTimestamp],
+    next_stamp: Any,
+) -> bool:
+    if not src:
+        return False
+    changed = False
+    with target._lock:
+        for k, v in src.items():
+            sk = str(k)
+            iv = int(v)
+            cur = target._counts.get(sk, 0)
+            if iv > cur:
+                target._counts[sk] = iv
+                recv_map[sk] = next_stamp()
+                changed = True
+    return changed
+
+
+def _merge_lww_track(
+    target: LWWMap,
+    src: Any,
+    recv_map: Dict[str, HLCTimestamp],
+    next_stamp: Any,
+) -> bool:
+    if not src:
+        return False
+    changed = False
+    with target._lock:
+        for k, rec in src.items():
+            sk = str(k)
+            if len(rec) == 3 and not isinstance(rec[0], (list, tuple)):
+                ts: HLCTimestamp = (int(rec[0]), 0, str(rec[1]))
+                val = rec[2]
+            else:
+                ts = _normalize_hlc(
+                    rec[0],
+                    rec[0][2] if isinstance(rec[0], (list, tuple)) and len(rec[0]) == 3 else "",
+                )
+                val = rec[1]
+            cur = target._entries.get(sk)
+            if cur is None or ts > cur[0]:
+                target._entries[sk] = (ts, val)
+                recv_map[sk] = next_stamp()
+                changed = True
+    return changed
+
+
 class MeshStateCRDT:
-    """Thread-safe replicated cluster mesh state with HLC, deltas, and Po2C."""
+    """Thread-safe replicated cluster mesh state with HLC, O(delta) sync, and Po2C."""
 
     def __init__(self, node_id: str) -> None:
         self.node_id = str(node_id)
@@ -421,6 +525,20 @@ class MeshStateCRDT:
         self.ops_counter = GCounter()
         self.bytes_saved_counter = GCounter()
         self.failover_counter = GCounter()
+        # v42 typed LWW maps (omitted from to_dict()/digest() when empty for compat).
+        self.node_capabilities = LWWMap()
+        self.prefix_slots = LWWMap()
+        self.hot_experts = LWWMap()
+        # Local monotonic receipt HLCs for NTP-skew-safe O(delta) export (excluded from digest).
+        self._ops_recv_hlc: Dict[str, HLCTimestamp] = {}
+        self._bytes_recv_hlc: Dict[str, HLCTimestamp] = {}
+        self._failover_recv_hlc: Dict[str, HLCTimestamp] = {}
+        self._shard_meta_recv_hlc: Dict[str, HLCTimestamp] = {}
+        self._peer_recv_hlc: Dict[str, HLCTimestamp] = {}
+        self._shard_owner_recv_hlc: Dict[str, HLCTimestamp] = {}
+        self._node_cap_recv_hlc: Dict[str, HLCTimestamp] = {}
+        self._prefix_slot_recv_hlc: Dict[str, HLCTimestamp] = {}
+        self._hot_expert_recv_hlc: Dict[str, HLCTimestamp] = {}
         self._cached_digest: str | None = _EMPTY_CRDT_DIGEST
         self._cached_state_dict: Dict[str, Any] | None = None
 
@@ -432,6 +550,9 @@ class MeshStateCRDT:
             or self.shard_meta._entries
             or self.peer_telemetry._entries
             or self.shard_owners
+            or self.node_capabilities._entries
+            or self.prefix_slots._entries
+            or self.hot_experts._entries
         )
 
     def _invalidate(self) -> None:
@@ -445,25 +566,162 @@ class MeshStateCRDT:
 
     def record_ops(self, count: int = 1, bytes_saved: int = 0) -> None:
         with self._lock:
+            stamp: HLCTimestamp | None = None
             if count > 0:
                 self.ops_counter.inc(self.node_id, count)
+                stamp = self.hlc.now()
+                self._ops_recv_hlc[self.node_id] = stamp
             if bytes_saved > 0:
                 self.bytes_saved_counter.inc(self.node_id, bytes_saved)
+                if stamp is None:
+                    stamp = self.hlc.now()
+                self._bytes_recv_hlc[self.node_id] = stamp
             self._invalidate()
 
     def record_failover(self, count: int = 1) -> None:
         with self._lock:
             if count > 0:
                 self.failover_counter.inc(self.node_id, count)
+                self._failover_recv_hlc[self.node_id] = self.hlc.now()
                 self._invalidate()
 
     def upsert_peer(self, peer_id: str, telemetry: Dict[str, Any], *, ts: HLCTimestamp | None = None) -> None:
         with self._lock:
+            pid = str(peer_id)
             stamp = self.hlc.update(ts) if ts is not None else self.hlc.now()
             rec = dict(telemetry)
             rec.setdefault("last_seen_s", time.time())
-            self.peer_telemetry.set(str(peer_id), rec, stamp)
-            self._invalidate()
+            if self.peer_telemetry.set(pid, rec, stamp):
+                self._peer_recv_hlc[pid] = stamp
+                self._invalidate()
+
+    def publish_node_capabilities(
+        self,
+        caps: Mapping[str, Any],
+        *,
+        node_id: str | None = None,
+        ts: HLCTimestamp | None = None,
+    ) -> HLCTimestamp:
+        """Publish typed node capability metadata into the replicated ``node_capabilities`` map."""
+        key = str(node_id or self.node_id)
+        with self._lock:
+            stamp = self.hlc.update(ts) if ts is not None else self.hlc.now()
+            rec = dict(caps)
+            rec.setdefault("node_id", key)
+            if self.node_capabilities.set(key, rec, stamp):
+                self._node_cap_recv_hlc[key] = stamp
+                self._invalidate()
+            return stamp
+
+    def get_node_capabilities(self, node_id: str) -> Dict[str, Any] | None:
+        with self._lock:
+            val = self.node_capabilities.get(str(node_id))
+            return dict(val) if isinstance(val, dict) else None
+
+    def all_node_capabilities(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            return {
+                k: (dict(v) if isinstance(v, dict) else v)
+                for k, v in self.node_capabilities.items().items()
+            }
+
+    def publish_prefix_slot(
+        self,
+        slot_id: str,
+        meta: Mapping[str, Any] | None = None,
+        *,
+        owner_node_id: str | None = None,
+        ts: HLCTimestamp | None = None,
+    ) -> HLCTimestamp:
+        """Publish an active prefix slot keyed by ``f'{slot_id}::{owner}'``."""
+        sid = str(slot_id)
+        owner = str(owner_node_id or self.node_id)
+        key = f"{sid}::{owner}"
+        with self._lock:
+            stamp = self.hlc.update(ts) if ts is not None else self.hlc.now()
+            rec = dict(meta or {})
+            rec["slot_id"] = sid
+            rec["owner_node_id"] = owner
+            rec["evicted"] = False
+            if self.prefix_slots.set(key, rec, stamp):
+                self._prefix_slot_recv_hlc[key] = stamp
+                self._invalidate()
+            return stamp
+
+    def evict_prefix_slot(
+        self,
+        slot_id: str,
+        *,
+        owner_node_id: str | None = None,
+        ts: HLCTimestamp | None = None,
+    ) -> HLCTimestamp:
+        """Mark a prefix slot evicted for ``owner_node_id`` using LWW HLC ordering."""
+        sid = str(slot_id)
+        owner = str(owner_node_id or self.node_id)
+        key = f"{sid}::{owner}"
+        with self._lock:
+            stamp = self.hlc.update(ts) if ts is not None else self.hlc.now()
+            rec = {"slot_id": sid, "owner_node_id": owner, "evicted": True}
+            if self.prefix_slots.set(key, rec, stamp):
+                self._prefix_slot_recv_hlc[key] = stamp
+                self._invalidate()
+            return stamp
+
+    def find_nodes_with_prefix_slot(self, slot_id: str) -> list[str]:
+        """Return sorted node IDs currently holding non-evicted ``slot_id``."""
+        sid = str(slot_id)
+        prefix = f"{sid}::"
+        with self._lock:
+            owners: set[str] = set()
+            for key, rec in self.prefix_slots.items().items():
+                if not isinstance(rec, dict) or rec.get("evicted", False):
+                    continue
+                if rec.get("slot_id") == sid or key.startswith(prefix):
+                    owner = rec.get("owner_node_id")
+                    if owner is not None:
+                        owners.add(str(owner))
+            return sorted(owners)
+
+    def publish_hot_experts(
+        self,
+        layer_id: int,
+        expert_ids: Iterable[int],
+        *,
+        owner_node_id: str | None = None,
+        ts: HLCTimestamp | None = None,
+    ) -> HLCTimestamp:
+        """Publish hot MoE expert IDs for ``layer_id`` keyed by ``f'{int(layer_id)}::{owner}'``."""
+        lid = int(layer_id)
+        owner = str(owner_node_id or self.node_id)
+        key = f"{lid}::{owner}"
+        with self._lock:
+            stamp = self.hlc.update(ts) if ts is not None else self.hlc.now()
+            rec = {
+                "layer_id": lid,
+                "owner_node_id": owner,
+                "expert_ids": sorted({int(e) for e in expert_ids}),
+            }
+            if self.hot_experts.set(key, rec, stamp):
+                self._hot_expert_recv_hlc[key] = stamp
+                self._invalidate()
+            return stamp
+
+    def find_nodes_with_expert(self, layer_id: int, expert_id: int) -> list[str]:
+        """Return sorted node IDs advertising ``expert_id`` hot on ``layer_id``."""
+        lid = int(layer_id)
+        eid = int(expert_id)
+        with self._lock:
+            owners: set[str] = set()
+            for rec in self.hot_experts.items().values():
+                if not isinstance(rec, dict):
+                    continue
+                if int(rec.get("layer_id", -1)) != lid:
+                    continue
+                if eid in rec.get("expert_ids", ()):
+                    owner = rec.get("owner_node_id")
+                    if owner is not None:
+                        owners.add(str(owner))
+            return sorted(owners)
 
     def add_shard_owner(
         self,
@@ -474,21 +732,26 @@ class MeshStateCRDT:
         tag: str | None = None,
     ) -> str:
         with self._lock:
+            sk = str(shard_key)
             stamp = self.hlc.now()
-            orset = self.shard_owners.setdefault(str(shard_key), ORSet(node_id=self.node_id))
+            orset = self.shard_owners.setdefault(sk, ORSet(node_id=self.node_id))
             assigned = orset.add(str(owner_node_id), tag=tag, epoch=self.epoch)
+            self._shard_owner_recv_hlc[sk] = stamp
             if meta is not None:
-                self.shard_meta.set(str(shard_key), dict(meta), stamp)
+                if self.shard_meta.set(sk, dict(meta), stamp):
+                    self._shard_meta_recv_hlc[sk] = stamp
             self._invalidate()
             return assigned
 
     def remove_shard_owner(self, shard_key: str, owner_node_id: str) -> int:
         with self._lock:
-            orset = self.shard_owners.get(str(shard_key))
+            sk = str(shard_key)
+            orset = self.shard_owners.get(sk)
             if orset is None:
                 return 0
             n = orset.remove(str(owner_node_id), epoch=self.epoch)
             if n:
+                self._shard_owner_recv_hlc[sk] = self.hlc.now()
                 self._invalidate()
             return n
 
@@ -548,6 +811,8 @@ class MeshStateCRDT:
             info = self.peer_telemetry.get(pid)
             if not isinstance(info, dict):
                 return (0.0, 0.0, 0.0)
+            if info.get("alive", True) is False:
+                return (math.inf, math.inf, math.inf)
             return (
                 float(info.get("inflight", 0.0)),
                 float(info.get("temp_c", 0.0)),
@@ -559,8 +824,8 @@ class MeshStateCRDT:
     def to_dict(self) -> Dict[str, Any]:
         with self._lock:
             if self._cached_state_dict is not None:
-                return self._cached_state_dict
-            state = {
+                return dict(self._cached_state_dict)
+            state: Dict[str, Any] = {
                 "ops_counter": self.ops_counter.to_dict(),
                 "bytes_saved_counter": self.bytes_saved_counter.to_dict(),
                 "failover_counter": self.failover_counter.to_dict(),
@@ -568,8 +833,14 @@ class MeshStateCRDT:
                 "peer_telemetry": self.peer_telemetry.to_dict(),
                 "shard_owners": {k: v.to_dict() for k, v in sorted(self.shard_owners.items())},
             }
+            if self.node_capabilities._entries:
+                state["node_capabilities"] = self.node_capabilities.to_dict()
+            if self.prefix_slots._entries:
+                state["prefix_slots"] = self.prefix_slots.to_dict()
+            if self.hot_experts._entries:
+                state["hot_experts"] = self.hot_experts.to_dict()
             self._cached_state_dict = state
-            return state
+            return dict(state)
 
     @classmethod
     def from_dict(cls, node_id: str, data: Dict[str, Any]) -> MeshStateCRDT:
@@ -604,7 +875,114 @@ class MeshStateCRDT:
                 "state": self.to_dict(),
             }
 
-    def merge(self, other: MeshStateCRDT | Dict[str, Any]) -> bool:
+    @staticmethod
+    def _export_gcounter_delta(
+        counter: GCounter,
+        recv_map: Dict[str, HLCTimestamp],
+        cutoff: HLCTimestamp,
+        include_all: bool,
+    ) -> Dict[str, int]:
+        out: Dict[str, int] = {}
+        with counter._lock:
+            for k, v in sorted(counter._counts.items()):
+                if include_all or recv_map.get(k, HLC.ZERO) > cutoff:
+                    out[k] = v
+        return out
+
+    @staticmethod
+    def _export_lww_delta(
+        lww: LWWMap,
+        recv_map: Dict[str, HLCTimestamp],
+        cutoff: HLCTimestamp,
+        include_all: bool,
+    ) -> Dict[str, list[Any]]:
+        out: Dict[str, list[Any]] = {}
+        with lww._lock:
+            for k, (ts, val) in sorted(lww._entries.items()):
+                if include_all or recv_map.get(k, ts) > cutoff:
+                    out[k] = [[ts[0], ts[1], ts[2]], val]
+        return out
+
+    def export_delta(self, since_hlc: HLCTimestamp | None = None) -> Dict[str, Any]:
+        """Export an O(delta) causal delta envelope tracked by local receipt HLCs."""
+        include_all = since_hlc is None
+        cutoff = HLC.ZERO if since_hlc is None else HLC.normalize(since_hlc)
+        with self._lock:
+            state: Dict[str, Any] = {}
+            ops_d = self._export_gcounter_delta(
+                self.ops_counter, self._ops_recv_hlc, cutoff, include_all
+            )
+            if ops_d:
+                state["ops_counter"] = ops_d
+            bytes_d = self._export_gcounter_delta(
+                self.bytes_saved_counter, self._bytes_recv_hlc, cutoff, include_all
+            )
+            if bytes_d:
+                state["bytes_saved_counter"] = bytes_d
+            fo_d = self._export_gcounter_delta(
+                self.failover_counter, self._failover_recv_hlc, cutoff, include_all
+            )
+            if fo_d:
+                state["failover_counter"] = fo_d
+            sm_d = self._export_lww_delta(
+                self.shard_meta, self._shard_meta_recv_hlc, cutoff, include_all
+            )
+            if sm_d:
+                state["shard_meta"] = sm_d
+            pt_d = self._export_lww_delta(
+                self.peer_telemetry, self._peer_recv_hlc, cutoff, include_all
+            )
+            if pt_d:
+                state["peer_telemetry"] = pt_d
+            so_d: Dict[str, Any] = {}
+            for sk, orset in sorted(self.shard_owners.items()):
+                if not include_all and self._shard_owner_recv_hlc.get(sk, HLC.ZERO) <= cutoff:
+                    continue
+                od = orset.to_dict()
+                if od.get("adds") or od.get("tombstones"):
+                    so_d[sk] = od
+            if so_d:
+                state["shard_owners"] = so_d
+            nc_d = self._export_lww_delta(
+                self.node_capabilities, self._node_cap_recv_hlc, cutoff, include_all
+            )
+            if nc_d:
+                state["node_capabilities"] = nc_d
+            ps_d = self._export_lww_delta(
+                self.prefix_slots, self._prefix_slot_recv_hlc, cutoff, include_all
+            )
+            if ps_d:
+                state["prefix_slots"] = ps_d
+            he_d = self._export_lww_delta(
+                self.hot_experts, self._hot_expert_recv_hlc, cutoff, include_all
+            )
+            if he_d:
+                state["hot_experts"] = he_d
+            return {
+                "format": "nexter-crdt-delta-v6",
+                "source_node_id": self.node_id,
+                "since_hlc": list(cutoff),
+                "max_hlc": list(self.hlc.current()),
+                "digest": self.digest(),
+                "state": state,
+            }
+
+    def merge_delta(self, delta: Mapping[str, Any] | MeshStateCRDT) -> bool:
+        """Merge an ``export_delta`` envelope (or replica) preserving exact CRDT laws."""
+        if isinstance(delta, MeshStateCRDT):
+            return self.merge(delta)
+        if not delta:
+            return False
+        payload = delta.get("state", delta)
+        if not payload:
+            return False
+        remote_hlc_raw = delta.get("max_hlc")
+        if remote_hlc_raw is not None:
+            with self._lock:
+                self.hlc.update(HLC.normalize(remote_hlc_raw))
+        return self.merge({"state": payload})
+
+    def merge(self, other: MeshStateCRDT | Mapping[str, Any]) -> bool:
         """Merge another replica or serialized dict in place; return ``True`` if state changed."""
         if isinstance(other, MeshStateCRDT):
             if other is self:
@@ -621,7 +999,7 @@ class MeshStateCRDT:
                 if self._cached_digest is not None and other_dig == self._cached_digest:
                     return False
             payload = other.to_dict()
-            remote_hlc = other.hlc.current()
+            remote_hlc: HLCTimestamp | None = other.hlc.current()
         else:
             if not other:
                 return False
@@ -633,6 +1011,9 @@ class MeshStateCRDT:
                 or payload.get("shard_meta")
                 or payload.get("peer_telemetry")
                 or payload.get("shard_owners")
+                or payload.get("node_capabilities")
+                or payload.get("prefix_slots")
+                or payload.get("hot_experts")
             ):
                 return False
             remote_hlc = None
@@ -641,19 +1022,77 @@ class MeshStateCRDT:
         with self._lock:
             if remote_hlc is not None:
                 self.hlc.update(remote_hlc)
-            if self.ops_counter.merge(payload.get("ops_counter", {})):
+            stamp_box: list[HLCTimestamp] = []
+
+            def _next_stamp() -> HLCTimestamp:
+                if not stamp_box:
+                    stamp_box.append(self.hlc.now())
+                return stamp_box[0]
+
+            if _merge_gcounter_track(
+                self.ops_counter, payload.get("ops_counter", {}), self._ops_recv_hlc, _next_stamp
+            ):
                 changed = True
-            if self.bytes_saved_counter.merge(payload.get("bytes_saved_counter", {})):
+            if _merge_gcounter_track(
+                self.bytes_saved_counter,
+                payload.get("bytes_saved_counter", {}),
+                self._bytes_recv_hlc,
+                _next_stamp,
+            ):
                 changed = True
-            if self.failover_counter.merge(payload.get("failover_counter", {})):
+            if _merge_gcounter_track(
+                self.failover_counter,
+                payload.get("failover_counter", {}),
+                self._failover_recv_hlc,
+                _next_stamp,
+            ):
                 changed = True
-            if self.shard_meta.merge(payload.get("shard_meta", {})):
+            if _merge_lww_track(
+                self.shard_meta,
+                payload.get("shard_meta", {}),
+                self._shard_meta_recv_hlc,
+                _next_stamp,
+            ):
                 changed = True
-            if self.peer_telemetry.merge(payload.get("peer_telemetry", {})):
+            if _merge_lww_track(
+                self.peer_telemetry,
+                payload.get("peer_telemetry", {}),
+                self._peer_recv_hlc,
+                _next_stamp,
+            ):
+                changed = True
+            if _merge_lww_track(
+                self.node_capabilities,
+                payload.get("node_capabilities", {}),
+                self._node_cap_recv_hlc,
+                _next_stamp,
+            ):
+                changed = True
+            if _merge_lww_track(
+                self.prefix_slots,
+                payload.get("prefix_slots", {}),
+                self._prefix_slot_recv_hlc,
+                _next_stamp,
+            ):
+                changed = True
+            if _merge_lww_track(
+                self.hot_experts,
+                payload.get("hot_experts", {}),
+                self._hot_expert_recv_hlc,
+                _next_stamp,
+            ):
                 changed = True
             for sk, os_data in payload.get("shard_owners", {}).items():
-                orset = self.shard_owners.setdefault(str(sk), ORSet(node_id=self.node_id))
+                if isinstance(os_data, ORSet):
+                    with os_data._lock:
+                        if not os_data._adds and not os_data._tombstones:
+                            continue
+                elif not os_data or (not os_data.get("adds") and not os_data.get("tombstones")):
+                    continue
+                ssk = str(sk)
+                orset = self.shard_owners.setdefault(ssk, ORSet(node_id=self.node_id))
                 if orset.merge(os_data):
+                    self._shard_owner_recv_hlc[ssk] = _next_stamp()
                     changed = True
             if changed:
                 self._invalidate()
