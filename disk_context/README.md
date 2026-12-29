@@ -1,4 +1,6 @@
-# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v42.0 OMEGA)
+# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v43.0 SUPERNOVA)
+
+> **v43.0 SUPERNOVA (`43.0.0`) Note:** `disk_context` now pairs with the 11th base native TU `AsyncLayerStreamer` (`NXLS4300`, double-buffered NVMe layer streaming with real `NXAR v9` lossless + CRC32 tamper detection), `UniversalPrefillEngine` (exact prefix skip + bounded-RAM chunked prefill), and `ElasticModelHypervisor` (`7.938×` oversub / `11.094×` wave `Q4_0_4X4`; `5.519×` oversub / `12.681×` wave `FP32` `KL=0.0`). `python -m disk_context verify` passed **`29/29`** checks on v43.0.
 
 An optional, self-contained package that keeps model KV context out of RAM on
 disk/NVMe with bit-exact lossless storage (`0` bit flips across all 65,536

@@ -2502,6 +2502,201 @@ NEXUS_API int32_t nexus_attn_cert_prune_hierarchical_f32(
     uint32_t* out_sb_kept_or_null
 );
 
+/* ============================================================================
+ * NEXUS v43.0 SUPERNOVA Section 1: CPU Prefill Ceiling-Breaker C-ABI
+ * ============================================================================ */
+
+NEXUS_API int32_t nexus_sparse_ffn_prefill_q4_0_f32(
+    const void* w_gate_q4_0,
+    const void* w_up_q4_0,
+    const void* w_down_q4_0,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    uint32_t M,
+    float threshold,
+    float* out_y_f32,
+    uint64_t* out_active_neurons_or_null,
+    uint64_t* out_total_neurons_or_null
+);
+
+NEXUS_API int32_t nexus_kv_prefill_flash_causal_f32(
+    const float* q_f32,
+    const void* k_data,
+    const void* v_data,
+    int32_t kv_dtype,
+    const uint16_t* k_scales_f16_or_null,
+    const uint16_t* v_scales_f16_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t seq_len,
+    uint32_t head_dim,
+    uint32_t pos_offset,
+    const int64_t* q_positions_or_null,
+    float scale,
+    float logit_softcap,
+    int32_t causal,
+    float eps_mass,
+    const float* k_block_means_or_null,
+    const float* k_block_radii_or_null,
+    float* out_f32,
+    uint64_t* out_blocks_total_or_null,
+    uint64_t* out_blocks_kept_or_null
+);
+
+NEXUS_API int32_t nexus_ggml_try_flash_attn_prefill_f32(
+    const float* q_f32,
+    const void* k_data,
+    const void* v_data,
+    int32_t kv_dtype,
+    const uint16_t* k_scales_f16_or_null,
+    const uint16_t* v_scales_f16_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t seq_len,
+    uint32_t head_dim,
+    uint32_t pos_offset,
+    const int64_t* q_positions_or_null,
+    float scale,
+    float logit_softcap,
+    int32_t causal,
+    float eps_mass,
+    const float* k_block_means_or_null,
+    const float* k_block_radii_or_null,
+    float* out_f32,
+    uint64_t* out_blocks_total_or_null,
+    uint64_t* out_blocks_kept_or_null
+);
+
+/* ============================================================================
+ * NEXUS v43.0 SUPERNOVA Section 2: Native AsyncLayerStreamer & NXLS4300 ABI
+ * ============================================================================ */
+#ifndef NEXUS_LAYER_STREAMER_ABI_DEFINED
+#define NEXUS_LAYER_STREAMER_ABI_DEFINED
+
+#define NEXUS_LAYER_SLAB_MAGIC       "NXLS4300"
+#define NEXUS_LAYER_SLAB_VERSION     1u
+#define NEXUS_LAYER_SLAB_ALIGN       64u
+
+#define NEXUS_LAYER_CODEC_RAW        0u
+#define NEXUS_LAYER_CODEC_NXAR_V9    1u
+
+#define NEXUS_LAYER_DTYPE_FP32       0u
+#define NEXUS_LAYER_DTYPE_BF16       1u
+#define NEXUS_LAYER_DTYPE_BF16_X12   2u
+#define NEXUS_LAYER_DTYPE_Q4_0       3u
+#define NEXUS_LAYER_DTYPE_Q4_0_4X4   4u
+#define NEXUS_LAYER_DTYPE_Q8_0       5u
+#define NEXUS_LAYER_DTYPE_Q6_K       6u
+#define NEXUS_LAYER_DTYPE_IQ3_S      7u
+#define NEXUS_LAYER_DTYPE_IQ2_XXS    8u
+#define NEXUS_LAYER_DTYPE_IQ2_XS     9u
+#define NEXUS_LAYER_DTYPE_IQ1_S      10u
+#define NEXUS_LAYER_DTYPE_RAW_BYTES  11u
+
+#define NEXUS_LAYER_REC_FLAG_PINNED_HINT  (1u << 0)
+#define NEXUS_LAYER_REC_FLAG_RAW_FALLBACK (1u << 1)
+
+#define NEXUS_LAYER_OK               0
+#define NEXUS_LAYER_ERR_INVALID_ARG  (-1)
+#define NEXUS_LAYER_ERR_IO           (-2)
+#define NEXUS_LAYER_ERR_NOT_FOUND    (-3)
+#define NEXUS_LAYER_ERR_OOM_BUDGET   (-4)
+#define NEXUS_LAYER_ERR_CRC          (-5)
+#define NEXUS_LAYER_ERR_CODEC        (-6)
+
+typedef struct NexusLayerRecordDesc {
+    uint64_t record_id;
+    uint32_t codec;
+    uint32_t dtype_tag;
+    uint32_t rows;
+    uint32_t cols;
+    uint64_t file_offset;
+    uint64_t disk_bytes;
+    uint64_t raw_bytes;
+    uint32_t crc32;
+    uint32_t flags;
+    uint64_t reserved;
+} NexusLayerRecordDesc;
+
+typedef struct NexusLayerStreamerStats {
+    uint64_t ram_bytes_current;
+    uint64_t ram_bytes_peak;
+    uint64_t ram_budget_bytes;
+    uint64_t slab_disk_bytes;
+    uint64_t slab_raw_bytes;
+    uint64_t num_records;
+    uint64_t disk_bytes_read;
+    uint64_t raw_bytes_served;
+    uint64_t prefetch_submitted;
+    uint64_t prefetch_hits;
+    uint64_t hot_hits;
+    uint64_t cold_faults;
+    uint64_t crc_checks;
+    uint64_t crc_errors;
+    double   io_wait_ms;
+    double   nxar_decode_ms;
+} NexusLayerStreamerStats;
+
+typedef struct NexusLayerSlabWriter NexusLayerSlabWriter;
+typedef struct NexusLayerStreamer   NexusLayerStreamer;
+
+NEXUS_API NexusLayerSlabWriter* nexus_layer_slab_writer_create(const char* path_utf8);
+NEXUS_API int32_t nexus_layer_slab_writer_append(
+    NexusLayerSlabWriter* w,
+    uint64_t record_id,
+    uint32_t codec,
+    uint32_t dtype_tag,
+    uint32_t rows,
+    uint32_t cols,
+    const void* raw_data,
+    uint64_t raw_bytes,
+    uint32_t flags
+);
+NEXUS_API int32_t nexus_layer_slab_writer_finalize(
+    NexusLayerSlabWriter* w,
+    uint64_t* out_total_disk_bytes_or_null,
+    uint64_t* out_total_raw_bytes_or_null
+);
+NEXUS_API void nexus_layer_slab_writer_free(NexusLayerSlabWriter* w);
+
+NEXUS_API NexusLayerStreamer* nexus_layer_streamer_open(
+    const char* slab_path_utf8,
+    uint64_t max_ram_bytes,
+    int32_t enable_hot_cache
+);
+NEXUS_API int32_t nexus_layer_streamer_prefetch(NexusLayerStreamer* h, uint64_t record_id);
+NEXUS_API int32_t nexus_layer_streamer_prefetch_batch(
+    NexusLayerStreamer* h,
+    const uint64_t* record_ids,
+    uint32_t count
+);
+NEXUS_API int32_t nexus_layer_streamer_acquire(
+    NexusLayerStreamer* h,
+    uint64_t record_id,
+    const void** out_ptr,
+    uint64_t* out_raw_bytes,
+    uint32_t* out_dtype_tag,
+    uint32_t* out_rows,
+    uint32_t* out_cols
+);
+NEXUS_API int32_t nexus_layer_streamer_release(NexusLayerStreamer* h, uint64_t record_id);
+NEXUS_API int32_t nexus_layer_streamer_record_count(const NexusLayerStreamer* h);
+NEXUS_API int32_t nexus_layer_streamer_get_record_desc(
+    const NexusLayerStreamer* h,
+    uint32_t index,
+    NexusLayerRecordDesc* out_desc
+);
+NEXUS_API void nexus_layer_streamer_stats(
+    const NexusLayerStreamer* h,
+    NexusLayerStreamerStats* out_stats
+);
+NEXUS_API void nexus_layer_streamer_close(NexusLayerStreamer* h);
+
+#endif /* NEXUS_LAYER_STREAMER_ABI_DEFINED */
+
 #ifdef __cplusplus
 }
 #endif

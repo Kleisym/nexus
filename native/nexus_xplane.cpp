@@ -724,6 +724,126 @@ static inline void gemm_x12_v3_neon_dispatch(
         return;
     }
 
+    // v43.0 SUPERNOVA: L1-tiled M>=32 prefill (M_tile=128, N_blk=32, kBkTile=8 -> u_tile[32][256]=16 KiB)
+    // decodes plane_a + b_low strips ONCE per 128 tokens (4x fewer weight decodes than m0+=32).
+    if (M >= 32u) {
+        constexpr uint32_t kMTile = 128u;
+        constexpr uint32_t kNBlk = 32u;
+        constexpr uint32_t kBkTile8 = 8u; // 8 * 32 = 256 cols -> 32 * 256 * 2B = 16 KiB L1D tile
+        const uint32_t n_blk_cnt = (mat.rows + kNBlk - 1u) / kNBlk;
+        for (uint32_t m0 = 0u; m0 < M; m0 += kMTile) {
+            const uint32_t mb = std::min<uint32_t>(kMTile, M - m0);
+            auto run_mge32 = [&](int32_t, int32_t, uint32_t nb_beg, uint32_t nb_end) {
+                alignas(32) uint16_t u_tile[kNBlk][kBkTile8 * 32u];
+                uint32_t ec_cur[kNBlk];
+                bool he_row[kNBlk];
+                for (uint32_t nbi = nb_beg; nbi < nb_end; ++nbi) {
+                    const uint32_t r0 = nbi * kNBlk;
+                    const uint32_t nr = std::min<uint32_t>(kNBlk, mat.rows - r0);
+                    for (uint32_t i = 0u; i < nr; ++i) {
+                        ec_cur[i] = esc_off[r0 + i];
+                        he_row[i] = (esc_off[r0 + i + 1u] != ec_cur[i]);
+                    }
+                    for (uint32_t b0 = 0u; b0 < full_blks; b0 += kBkTile8) {
+                        const uint32_t b_cnt = std::min<uint32_t>(kBkTile8, full_blks - b0);
+                        const uint32_t chunk_cols = b_cnt * 32u;
+                        const uint32_t c_start = b0 * 32u;
+                        const bool first_tile = (b0 == 0u);
+                        for (uint32_t i = 0u; i < nr; ++i) {
+                            const uint8_t* pa = mat.plane_a.data() + static_cast<size_t>(r0 + i) * pa_stride;
+                            const uint8_t* bl = mat.b_low.data() + static_cast<size_t>(r0 + i) * bl_stride;
+                            if constexpr (EXACT) {
+                                if (he_row[i]) decode_x12_v3_blks_to_u16_row_neon<true, true>(pa, bl, b0, b_cnt, vlut_hi, vlut_lo, esc_delta, ec_cur[i], u_tile[i]);
+                                else           decode_x12_v3_blks_to_u16_row_neon<true, false>(pa, bl, b0, b_cnt, vlut_hi, vlut_lo, esc_delta, ec_cur[i], u_tile[i]);
+                            } else {
+                                decode_x12_v3_blks_to_u16_row_neon<false, false>(pa, bl, b0, b_cnt, vlut_hi, vlut_lo, esc_delta, ec_cur[i], u_tile[i]);
+                            }
+                        }
+                        for (uint32_t ms = 0u; ms < mb; ms += 4u) {
+                            const uint32_t mc = std::min<uint32_t>(4u, mb - ms);
+                            const float* x_base = x_f32 + static_cast<size_t>(m0 + ms) * mat.cols + c_start;
+                            uint32_t i = 0u;
+                            for (; i + 2u <= nr; i += 2u) {
+                                float32x4_t a0[4], a1[4];
+                                for (uint32_t j = 0u; j < mc; ++j) {
+                                    a0[j] = vdupq_n_f32(0.0f);
+                                    a1[j] = vdupq_n_f32(0.0f);
+                                }
+                                for (uint32_t c = 0u; c < chunk_cols; c += 8u) {
+                                    const uint16x8_t h0 = vld1q_u16(u_tile[i] + c);
+                                    const uint16x8_t h1 = vld1q_u16(u_tile[i + 1u] + c);
+                                    const float32x4_t w0l = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h0), 16));
+                                    const float32x4_t w0h = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(h0), 16));
+                                    const float32x4_t w1l = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h1), 16));
+                                    const float32x4_t w1h = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(h1), 16));
+                                    for (uint32_t j = 0u; j < mc; ++j) {
+                                        const float* xp = x_base + static_cast<size_t>(j) * mat.cols + c;
+                                        const float32x4_t x0 = vld1q_f32(xp + 0u);
+                                        const float32x4_t x1 = vld1q_f32(xp + 4u);
+                                        a0[j] = vfmaq_f32(a0[j], w0l, x0); a0[j] = vfmaq_f32(a0[j], w0h, x1);
+                                        a1[j] = vfmaq_f32(a1[j], w1l, x0); a1[j] = vfmaq_f32(a1[j], w1h, x1);
+                                    }
+                                }
+                                for (uint32_t j = 0u; j < mc; ++j) {
+                                    float* yd = y_f32 + static_cast<size_t>(m0 + ms + j) * mat.rows + r0 + i;
+                                    const float s0 = vaddvq_f32(a0[j]);
+                                    const float s1 = vaddvq_f32(a1[j]);
+                                    if (first_tile) { yd[0] = s0; yd[1] = s1; }
+                                    else            { yd[0] += s0; yd[1] += s1; }
+                                }
+                            }
+                            if (i < nr) {
+                                float32x4_t a0[4];
+                                for (uint32_t j = 0u; j < mc; ++j) a0[j] = vdupq_n_f32(0.0f);
+                                for (uint32_t c = 0u; c < chunk_cols; c += 8u) {
+                                    const uint16x8_t h0 = vld1q_u16(u_tile[i] + c);
+                                    const float32x4_t w0l = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h0), 16));
+                                    const float32x4_t w0h = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(h0), 16));
+                                    for (uint32_t j = 0u; j < mc; ++j) {
+                                        const float* xp = x_base + static_cast<size_t>(j) * mat.cols + c;
+                                        a0[j] = vfmaq_f32(a0[j], w0l, vld1q_f32(xp + 0u));
+                                        a0[j] = vfmaq_f32(a0[j], w0h, vld1q_f32(xp + 4u));
+                                    }
+                                }
+                                for (uint32_t j = 0u; j < mc; ++j) {
+                                    float* yd = y_f32 + static_cast<size_t>(m0 + ms + j) * mat.rows + r0 + i;
+                                    const float s0 = vaddvq_f32(a0[j]);
+                                    if (first_tile) *yd = s0;
+                                    else            *yd += s0;
+                                }
+                            }
+                        }
+                    }
+                    if (tail > 0u) {
+                        const uint32_t c_off = full_blks * 32u;
+                        for (uint32_t i = 0u; i < nr; ++i) {
+                            const uint8_t* pa = mat.plane_a.data() + static_cast<size_t>(r0 + i) * pa_stride;
+                            const uint8_t* bl = mat.b_low.data() + static_cast<size_t>(r0 + i) * bl_stride;
+                            float32x4_t w0[8];
+                            if constexpr (EXACT) {
+                                decode_blk32_x12_v3_exact_neon_t<true>(pa + full_blks * 32u, bl + full_blks * 16u, vlut_hi, vlut_lo, esc_delta, ec_cur[i], w0);
+                            } else {
+                                decode_blk32_x12_v3_core_neon(pa + full_blks * 32u, vlut_hi, vlut_lo, w0);
+                            }
+                            alignas(16) float tb0[32];
+                            for (int k = 0; k < 8; ++k) vst1q_f32(tb0 + k * 4, w0[k]);
+                            for (uint32_t j = 0u; j < mb; ++j) {
+                                const float* xp = x_f32 + static_cast<size_t>(m0 + j) * mat.cols + c_off;
+                                float s = 0.0f;
+                                for (uint32_t k = 0u; k < tail; ++k) s += tb0[k] * xp[k];
+                                float* yd = y_f32 + static_cast<size_t>(m0 + j) * mat.rows + r0 + i;
+                                if (full_blks == 0u) *yd = s;
+                                else                 *yd += s;
+                            }
+                        }
+                    }
+                }
+            };
+            global_pool().parallel_for_steal_min(n_blk_cnt, 2u, 1u, run_mge32);
+        }
+        return;
+    }
+
     // K-tiled M>=2 dispatch: decode 16-block tile into 2 KiB u_tile[2][512] ONCE across mb<=32 tokens!
     for (uint32_t m0 = 0u; m0 < M; m0 += 32u) {
         const uint32_t mb = std::min<uint32_t>(32u, M - m0);
@@ -2423,7 +2543,126 @@ inline void gemm_x12_v3_dispatch_avx2(
 
     const uint32_t x_stride = ((mat.cols + 15u) & ~15u) + 16u;
 
-    // Single-panel dispatch up to M=32 per wave (1 weight stream instead of 4x re-reads at M=32!).
+    // v43.0 SUPERNOVA: L1-tiled M>=32 prefill (M_tile=128, N_blk=32, kBkTile=8 -> u_tile[32][256]=16 KiB)
+    // decodes plane_a + b_low strips ONCE per 128 tokens (4x fewer weight decodes than m0+=32).
+    if (M >= 32u) {
+        constexpr uint32_t kMTile = 128u;
+        constexpr uint32_t kNBlk = 32u;
+        constexpr uint32_t kBkTile8 = 8u; // 8 * 32 = 256 cols -> 32 * 256 * 2B = 16 KiB L1D tile
+        const uint32_t nb = mat.n_blocks_row;
+        const uint32_t full_blks = mat.cols / 32u;
+        const uint32_t tail = mat.cols % 32u;
+        const size_t pa_stride = static_cast<size_t>(nb) * 32u;
+        const size_t bl_stride = static_cast<size_t>(nb) * 16u;
+        const uint8_t* esc_delta = mat.esc_delta.data();
+        const uint32_t* esc_off = mat.esc_row_off.data();
+        const uint32_t n_blk_cnt = (mat.rows + kNBlk - 1u) / kNBlk;
+
+        for (uint32_t m0 = 0u; m0 < M; m0 += kMTile) {
+            const uint32_t mb = std::min<uint32_t>(kMTile, M - m0);
+            const size_t need_x = static_cast<size_t>(mb) * x_stride;
+            if (tl_x12_xpack.size() < need_x) tl_x12_xpack.resize(need_x);
+            float* const xp_ptr = tl_x12_xpack.data();
+            if (static_cast<size_t>(mb) * mat.cols >= 131072u && global_pool().num_threads() > 1) {
+                global_pool().parallel_for_steal_min(mb, 8u, 2u, [&mat, m0, x_f32, xp_ptr, x_stride](uint32_t j_beg, uint32_t j_end) {
+                    for (uint32_t j = j_beg; j < j_end; ++j) {
+                        swizzle_x12_v3_row_avx2(
+                            x_f32 + static_cast<size_t>(m0 + j) * mat.cols,
+                            xp_ptr + static_cast<size_t>(j) * x_stride,
+                            mat.cols);
+                    }
+                });
+            } else {
+                for (uint32_t j = 0u; j < mb; ++j) {
+                    swizzle_x12_v3_row_avx2(
+                        x_f32 + static_cast<size_t>(m0 + j) * mat.cols,
+                        xp_ptr + static_cast<size_t>(j) * x_stride,
+                        mat.cols);
+                }
+            }
+
+            global_pool().parallel_for_steal_min(n_blk_cnt, 2u, 1u,
+                [&mat, m0, mb, xp_ptr, x_stride, y_f32, full_blks, tail, pa_stride, bl_stride, esc_delta, esc_off]
+                (int32_t, int32_t, uint32_t nb_beg, uint32_t nb_end) {
+                    const __m256i v_lut32 = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mat.exp_lut)));
+                    alignas(32) uint16_t u_tile[kNBlk][kBkTile8 * 32u];
+                    alignas(32) float acc_tmp[2][4][8];
+                    uint32_t ec_cur[kNBlk];
+                    bool he_row[kNBlk];
+                    for (uint32_t nbi = nb_beg; nbi < nb_end; ++nbi) {
+                        const uint32_t r0 = nbi * kNBlk;
+                        const uint32_t nr = std::min<uint32_t>(kNBlk, mat.rows - r0);
+                        for (uint32_t i = 0u; i < nr; ++i) {
+                            ec_cur[i] = esc_off[r0 + i];
+                            he_row[i] = (esc_off[r0 + i + 1u] != ec_cur[i]);
+                        }
+                        for (uint32_t b0 = 0u; b0 < full_blks; b0 += kBkTile8) {
+                            const uint32_t b_cnt = std::min<uint32_t>(kBkTile8, full_blks - b0);
+                            const uint32_t chunk_cols = b_cnt * 32u;
+                            const uint32_t c_start = b0 * 32u;
+                            const bool first_tile = (b0 == 0u);
+                            for (uint32_t i = 0u; i < nr; ++i) {
+                                const uint8_t* pa = mat.plane_a.data() + static_cast<size_t>(r0 + i) * pa_stride;
+                                const uint8_t* bl = mat.b_low.data() + static_cast<size_t>(r0 + i) * bl_stride;
+                                decode_x12_v3_blks_to_u16_row_avx2<EXACT>(pa, bl, b0, b_cnt, he_row[i], v_lut32, esc_delta, ec_cur[i], u_tile[i]);
+                            }
+                            for (uint32_t ms = 0u; ms < mb; ms += 4u) {
+                                const uint32_t mc = std::min<uint32_t>(4u, mb - ms);
+                                const float* xp = xp_ptr + static_cast<size_t>(ms) * x_stride + c_start;
+                                uint32_t i = 0u;
+                                for (; i + 2u <= nr; i += 2u) {
+                                    std::memset(acc_tmp, 0, sizeof(acc_tmp));
+                                    if (mc == 4u)      fma_x12_v3_nr2_u16_acc_avx2<4>(u_tile[i], u_tile[i + 1u], xp, x_stride, chunk_cols, acc_tmp[0], acc_tmp[1]);
+                                    else if (mc == 3u) fma_x12_v3_nr2_u16_acc_avx2<3>(u_tile[i], u_tile[i + 1u], xp, x_stride, chunk_cols, acc_tmp[0], acc_tmp[1]);
+                                    else if (mc == 2u) fma_x12_v3_nr2_u16_acc_avx2<2>(u_tile[i], u_tile[i + 1u], xp, x_stride, chunk_cols, acc_tmp[0], acc_tmp[1]);
+                                    else               fma_x12_v3_nr2_u16_acc_avx2<1>(u_tile[i], u_tile[i + 1u], xp, x_stride, chunk_cols, acc_tmp[0], acc_tmp[1]);
+                                    for (uint32_t j = 0u; j < mc; ++j) {
+                                        float* yd = y_f32 + static_cast<size_t>(m0 + ms + j) * mat.rows + r0 + i;
+                                        const float s0 = hsum256_ps(_mm256_load_ps(acc_tmp[0][j]));
+                                        const float s1 = hsum256_ps(_mm256_load_ps(acc_tmp[1][j]));
+                                        if (first_tile) { yd[0] = s0; yd[1] = s1; }
+                                        else            { yd[0] += s0; yd[1] += s1; }
+                                    }
+                                }
+                                if (i < nr) {
+                                    std::memset(acc_tmp[0], 0, sizeof(acc_tmp[0]));
+                                    if (mc == 4u)      fma_x12_v3_nr1_u16_acc_avx2<4>(u_tile[i], xp, x_stride, chunk_cols, acc_tmp[0]);
+                                    else if (mc == 3u) fma_x12_v3_nr1_u16_acc_avx2<3>(u_tile[i], xp, x_stride, chunk_cols, acc_tmp[0]);
+                                    else if (mc == 2u) fma_x12_v3_nr1_u16_acc_avx2<2>(u_tile[i], xp, x_stride, chunk_cols, acc_tmp[0]);
+                                    else               fma_x12_v3_nr1_u16_acc_avx2<1>(u_tile[i], xp, x_stride, chunk_cols, acc_tmp[0]);
+                                    for (uint32_t j = 0u; j < mc; ++j) {
+                                        float* yd = y_f32 + static_cast<size_t>(m0 + ms + j) * mat.rows + r0 + i;
+                                        const float s0 = hsum256_ps(_mm256_load_ps(acc_tmp[0][j]));
+                                        if (first_tile) *yd = s0;
+                                        else            *yd += s0;
+                                    }
+                                }
+                            }
+                        }
+                        if (tail > 0u) {
+                            const uint32_t c_off = full_blks * 32u;
+                            alignas(32) float tw[32];
+                            for (uint32_t i = 0u; i < nr; ++i) {
+                                const uint8_t* pa = mat.plane_a.data() + static_cast<size_t>(r0 + i) * pa_stride;
+                                const uint8_t* bl = mat.b_low.data() + static_cast<size_t>(r0 + i) * bl_stride;
+                                decode_x12_v3_blks_to_f32_row_avx2<EXACT>(pa, bl, full_blks, 1u, he_row[i], v_lut32, esc_delta, ec_cur[i], tw);
+                                for (uint32_t j = 0u; j < mb; ++j) {
+                                    const float* xp = xp_ptr + static_cast<size_t>(j) * x_stride + c_off;
+                                    float s = 0.0f;
+                                    for (uint32_t k = 0u; k < tail; ++k) s += tw[k] * xp[k];
+                                    float* yd = y_f32 + static_cast<size_t>(m0 + j) * mat.rows + r0 + i;
+                                    if (full_blks == 0u) *yd = s;
+                                    else                 *yd += s;
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+        return;
+    }
+
+    // Single-panel dispatch up to M=31 per wave (1 weight stream instead of 4x re-reads!).
     for (uint32_t m0 = 0u; m0 < M; m0 += 32u) {
         const uint32_t mb = std::min<uint32_t>(32u, M - m0);
         const size_t need_x = static_cast<size_t>(mb) * x_stride;
@@ -4566,6 +4805,112 @@ NEXUS_API int32_t nexus_gemm_raw_bf16_f32(
         });
         if (pair_cnt == 0u && has_odd) {
             gemm_raw_bf16_m1_range_avx2(w_bf16_u16, cols, xp_ptr, y_f32, 0u, 1u);
+        }
+        return 0;
+    }
+
+    // v43.0 SUPERNOVA: L2-blocked M>=32 raw BF16 prefill (M_tile=128, N_blk=32, kBkCols=256).
+    if (M >= 32u) {
+        constexpr uint32_t kMTile = 128u;
+        constexpr uint32_t kNBlk = 32u;
+        constexpr uint32_t kBkCols = 256u;
+        const uint32_t cols16 = cols & ~15u;
+        const uint32_t n_blk_cnt = (rows + kNBlk - 1u) / kNBlk;
+        for (uint32_t m0 = 0u; m0 < M; m0 += kMTile) {
+            const uint32_t mb = std::min<uint32_t>(kMTile, M - m0);
+            const size_t need_x = static_cast<size_t>(mb) * x_pad_stride;
+            if (tl_bf16_xpack.size() < need_x) tl_bf16_xpack.resize(need_x);
+            float* const xp_ptr = tl_bf16_xpack.data();
+            if (static_cast<size_t>(mb) * cols >= 131072u && global_pool().num_threads() > 1) {
+                global_pool().parallel_for_steal_min(mb, 8u, 2u, [m0, cols, x_f32, xp_ptr, x_pad_stride](uint32_t j_beg, uint32_t j_end) {
+                    for (uint32_t j = j_beg; j < j_end; ++j) {
+                        permute_bf16_row_avx2(
+                            x_f32 + static_cast<size_t>(m0 + j) * cols,
+                            xp_ptr + static_cast<size_t>(j) * x_pad_stride,
+                            cols);
+                    }
+                });
+            } else {
+                for (uint32_t j = 0u; j < mb; ++j) {
+                    permute_bf16_row_avx2(
+                        x_f32 + static_cast<size_t>(m0 + j) * cols,
+                        xp_ptr + static_cast<size_t>(j) * x_pad_stride,
+                        cols);
+                }
+            }
+            global_pool().parallel_for_steal_min(n_blk_cnt, 2u, 1u,
+                [w_bf16_u16, rows, cols, cols16, m0, mb, xp_ptr, x_pad_stride, y_f32]
+                (int32_t, int32_t, uint32_t nb_beg, uint32_t nb_end) {
+                    alignas(32) float acc_tmp[2][8][8];
+                    const __m256i mask_hi16 = _mm256_set1_epi32(static_cast<int>(0xFFFF0000u));
+                    for (uint32_t nbi = nb_beg; nbi < nb_end; ++nbi) {
+                        const uint32_t r0 = nbi * kNBlk;
+                        const uint32_t nr = std::min<uint32_t>(kNBlk, rows - r0);
+                        for (uint32_t c0 = 0u; c0 < cols16; c0 += kBkCols) {
+                            const uint32_t chunk_cols = std::min<uint32_t>(kBkCols, cols16 - c0);
+                            const bool first_tile = (c0 == 0u);
+                            uint32_t i = 0u;
+                            for (; i + 2u <= nr; i += 2u) {
+                                const uint16_t* wr0 = w_bf16_u16 + static_cast<size_t>(r0 + i) * cols + c0;
+                                const uint16_t* wr1 = wr0 + cols;
+                                for (uint32_t ms = 0u; ms < mb; ms += 4u) {
+                                    const uint32_t mc = std::min<uint32_t>(4u, mb - ms);
+                                    const float* xp = xp_ptr + static_cast<size_t>(ms) * x_pad_stride + c0;
+                                    std::memset(acc_tmp, 0, sizeof(acc_tmp));
+                                    if (mc == 4u)      gemm_raw_bf16_nr2_acc_avx2<4>(wr0, wr1, xp, x_pad_stride, chunk_cols, acc_tmp, 0u);
+                                    else if (mc == 3u) gemm_raw_bf16_nr2_acc_avx2<3>(wr0, wr1, xp, x_pad_stride, chunk_cols, acc_tmp, 0u);
+                                    else if (mc == 2u) gemm_raw_bf16_nr2_acc_avx2<2>(wr0, wr1, xp, x_pad_stride, chunk_cols, acc_tmp, 0u);
+                                    else               gemm_raw_bf16_nr2_acc_avx2<1>(wr0, wr1, xp, x_pad_stride, chunk_cols, acc_tmp, 0u);
+                                    for (uint32_t j = 0u; j < mc; ++j) {
+                                        float* yd = y_f32 + static_cast<size_t>(m0 + ms + j) * rows + r0 + i;
+                                        const float s0 = hsum256_ps(_mm256_load_ps(acc_tmp[0][j]));
+                                        const float s1 = hsum256_ps(_mm256_load_ps(acc_tmp[1][j]));
+                                        if (first_tile) { yd[0] = s0; yd[1] = s1; }
+                                        else            { yd[0] += s0; yd[1] += s1; }
+                                    }
+                                }
+                            }
+                            if (i < nr) {
+                                const uint16_t* wr = w_bf16_u16 + static_cast<size_t>(r0 + i) * cols + c0;
+                                for (uint32_t ms = 0u; ms < mb; ms += 4u) {
+                                    const uint32_t mc = std::min<uint32_t>(4u, mb - ms);
+                                    __m256 a[4];
+                                    for (uint32_t m = 0u; m < mc; ++m) a[m] = _mm256_setzero_ps();
+                                    for (uint32_t c = 0u; c < chunk_cols; c += 16u) {
+                                        const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + c));
+                                        const __m256 w0 = _mm256_castsi256_ps(_mm256_slli_epi32(raw, 16));
+                                        for (uint32_t m = 0u; m < mc; ++m) {
+                                            a[m] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp_ptr + static_cast<size_t>(ms + m) * x_pad_stride + c0 + c), a[m]);
+                                        }
+                                        const __m256 w1 = _mm256_castsi256_ps(_mm256_and_si256(raw, mask_hi16));
+                                        for (uint32_t m = 0u; m < mc; ++m) {
+                                            a[m] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp_ptr + static_cast<size_t>(ms + m) * x_pad_stride + c0 + c + 8u), a[m]);
+                                        }
+                                    }
+                                    for (uint32_t m = 0u; m < mc; ++m) {
+                                        float* yd = y_f32 + static_cast<size_t>(m0 + ms + m) * rows + r0 + i;
+                                        const float s = hsum256_ps(a[m]);
+                                        if (first_tile) *yd = s;
+                                        else            *yd += s;
+                                    }
+                                }
+                            }
+                        }
+                        if (cols16 < cols) {
+                            for (uint32_t i = 0u; i < nr; ++i) {
+                                const uint16_t* wr = w_bf16_u16 + static_cast<size_t>(r0 + i) * cols;
+                                for (uint32_t j = 0u; j < mb; ++j) {
+                                    const float* xp = xp_ptr + static_cast<size_t>(j) * x_pad_stride;
+                                    float s = 0.0f;
+                                    for (uint32_t k = cols16; k < cols; ++k) s += bf16_u16_to_f32(wr[k]) * xp[k];
+                                    float* yd = y_f32 + static_cast<size_t>(m0 + j) * rows + r0 + i;
+                                    if (cols16 == 0u) *yd = s;
+                                    else              *yd += s;
+                                }
+                            }
+                        }
+                    }
+                });
         }
         return 0;
     }

@@ -6264,6 +6264,278 @@ NX31_DB_BODY(nx_iq3_s_gemm_db32x64_splitk_bf16io,uint4,NX31_D3,NX31_P3,ushort4,N
 #undef NX31_SWZ
 )CL";
 
+// Kernel Part 32 (v43.0 SUPERNOVA): 2D-Tiled 64x64 Quantized Prefill GEMM (Q4_0 & Q8_0).
+//   local = {16, 16} (256 WIs), 64x64 output tile (4x4 scalar regs/WI), BK = 32, ks = 1.
+//   Bank-conflict-free LDS: As[64][33] + Bs[64][33] = 16,896 B (zero fma, zero volatile __local, zero spill).
+static const char* kNexusOpenClKernelsPart32 = R"CL(
+#define NX32_SWZ(tm,tn) \
+uint _gng=get_num_groups(0),_gmg=get_num_groups(1),_lin=get_group_id(1)*_gng+get_group_id(0);\
+uint _swm=(_gmg<8u)?_gmg:8u,_psz=_swm*_gng,_pan=_lin/_psz,_rem=_lin-_pan*_psz,_pmb=_pan*_swm;\
+uint _pmh=min(_swm,_gmg-_pmb),_bn=_rem/_pmh,_bm=_pmb+(_rem-_bn*_pmh),m0=_bm*(tm),n0_s=_bn*(tn);
+#define NX32_DOT4(k) { \
+float a0=As[rm0+0u][(k)],a1=As[rm0+1u][(k)],a2=As[rm0+2u][(k)],a3=As[rm0+3u][(k)]; \
+float b0=Bs[rn0+0u][(k)],b1=Bs[rn0+1u][(k)],b2=Bs[rn0+2u][(k)],b3=Bs[rn0+3u][(k)]; \
+c00=mad(a0,b0,c00);c01=mad(a0,b1,c01);c02=mad(a0,b2,c02);c03=mad(a0,b3,c03); \
+c10=mad(a1,b0,c10);c11=mad(a1,b1,c11);c12=mad(a1,b2,c12);c13=mad(a1,b3,c13); \
+c20=mad(a2,b0,c20);c21=mad(a2,b1,c21);c22=mad(a2,b2,c22);c23=mad(a2,b3,c23); \
+c30=mad(a3,b0,c30);c31=mad(a3,b1,c31);c32=mad(a3,b2,c32);c33=mad(a3,b3,c33); }
+#define NX32_LD_F32(x) (x)
+#define NX32_LD_B16(x) bf16x4_u_to_f32x4(x)
+#define NX32_ST4_F32(r,v0,v1,v2,v3) { \
+uint _gm=gm0+(r);if(_gm<M){ulong _yo=(ulong)_gm*N+gn0;float4 _rv=(float4)((v0),(v1),(v2),(v3))+ba; \
+if(na4&&gn0+3u<N){__global float4*_p=(__global float4*)(Y+_yo);if(add_to_y)*_p+=_rv;else *_p=_rv;} \
+else{if(gn0<N){if(add_to_y)Y[_yo]+=_rv.x;else Y[_yo]=_rv.x;}if(gn0+1u<N){if(add_to_y)Y[_yo+1u]+=_rv.y;else Y[_yo+1u]=_rv.y;} \
+if(gn0+2u<N){if(add_to_y)Y[_yo+2u]+=_rv.z;else Y[_yo+2u]=_rv.z;}if(gn0+3u<N){if(add_to_y)Y[_yo+3u]+=_rv.w;else Y[_yo+3u]=_rv.w;}}}}
+#define NX32_ST4_B16(r,v0,v1,v2,v3) { \
+uint _gm=gm0+(r);if(_gm<M){ulong _yo=(ulong)_gm*N+gn0;float4 _rv=(float4)((v0),(v1),(v2),(v3))+ba; \
+if(gn0<N)Y[_yo]=f32_to_bf16_rne_cl((add_to_y?as_float(((uint)Y[_yo])<<16u):0.0f)+_rv.x); \
+if(gn0+1u<N)Y[_yo+1u]=f32_to_bf16_rne_cl((add_to_y?as_float(((uint)Y[_yo+1u])<<16u):0.0f)+_rv.y); \
+if(gn0+2u<N)Y[_yo+2u]=f32_to_bf16_rne_cl((add_to_y?as_float(((uint)Y[_yo+2u])<<16u):0.0f)+_rv.z); \
+if(gn0+3u<N)Y[_yo+3u]=f32_to_bf16_rne_cl((add_to_y?as_float(((uint)Y[_yo+3u])<<16u):0.0f)+_rv.w);}}
+#define NX32_LDA(XT,XL) { \
+uint ar=tid>>2u,aq=tid&3u,ak=aq<<2u,gm=m0+ar; \
+float4 x0=(gm<M)?XL(X4[(ulong)gm*kx4+(b<<3u)+aq]):(float4)(0.0f); \
+float4 x1=(gm<M)?XL(X4[(ulong)gm*kx4+(b<<3u)+aq+4u]):(float4)(0.0f); \
+As[ar][ak+0u]=x0.x;As[ar][ak+1u]=x0.y;As[ar][ak+2u]=x0.z;As[ar][ak+3u]=x0.w; \
+As[ar][ak+16u]=x1.x;As[ar][ak+17u]=x1.y;As[ar][ak+18u]=x1.z;As[ar][ak+19u]=x1.w; }
+#define NX32_Q4_BODY(NM,XT,XL,YT,ST4) \
+__kernel void NM(__global const uint*restrict W_qs,__global const ushort*restrict W_sc, \
+__global const XT*restrict X4,__global const float*restrict bias,__global YT*restrict Y, \
+const uint M,const uint N,const uint K,const uint n_tiles,const int has_bias,const int add_to_y){ \
+uint tx=get_local_id(0),ty=get_local_id(1),tid=ty*16u+tx;NX32_SWZ(64u,64u) \
+uint nb=K>>5u,kx4=K>>2u,rm0=ty*4u,rn0=tx*4u; \
+__local float As[64][33],Bs[64][33]; \
+float c00=0,c01=0,c02=0,c03=0,c10=0,c11=0,c12=0,c13=0; \
+float c20=0,c21=0,c22=0,c23=0,c30=0,c31=0,c32=0,c33=0; \
+uint tl=tid>>5u,ri=(tid>>2u)&7u,qw=tid&3u,kw=qw<<2u,rq=(ri<<2u)+qw,t_base=n0_s>>3u; \
+for(uint b=0u;b<nb;++b){ \
+NX32_LDA(XT,XL) \
+for(uint hf=0u;hf<2u;++hf){ \
+uint t=t_base+(hf<<2u)+tl,rn=(hf<<5u)+(tl<<3u)+ri; \
+float4 wl=(float4)(0.0f),wh=(float4)(0.0f); \
+if(t<n_tiles){ulong tb=(ulong)t*nb+b;uint qv=W_qs[(tb<<5u)+rq]; \
+float dv=nx_f16_to_f32_fast(W_sc[(tb<<3u)+ri]);wl=nx21_q4_lo(qv,dv);wh=nx21_q4_hi(qv,dv);} \
+Bs[rn][kw+0u]=wl.x;Bs[rn][kw+1u]=wl.y;Bs[rn][kw+2u]=wl.z;Bs[rn][kw+3u]=wl.w; \
+Bs[rn][kw+16u]=wh.x;Bs[rn][kw+17u]=wh.y;Bs[rn][kw+18u]=wh.z;Bs[rn][kw+19u]=wh.w;} \
+barrier(CLK_LOCAL_MEM_FENCE); \
+for(uint k=0u;k<32u;k+=4u){NX32_DOT4(k)NX32_DOT4(k+1u)NX32_DOT4(k+2u)NX32_DOT4(k+3u)} \
+barrier(CLK_LOCAL_MEM_FENCE);} \
+int na4=((N&3u)==0u);uint gm0=m0+rm0,gn0=n0_s+rn0; \
+float4 ba=(float4)((has_bias&&gn0<N)?bias[gn0]:0.0f,(has_bias&&gn0+1u<N)?bias[gn0+1u]:0.0f, \
+(has_bias&&gn0+2u<N)?bias[gn0+2u]:0.0f,(has_bias&&gn0+3u<N)?bias[gn0+3u]:0.0f); \
+ST4(0u,c00,c01,c02,c03)ST4(1u,c10,c11,c12,c13)ST4(2u,c20,c21,c22,c23)ST4(3u,c30,c31,c32,c33)}
+#define NX32_Q8_BODY(NM,XT,XL,YT,ST4) \
+__kernel void NM(__global const uint*restrict W_qs,__global const ushort*restrict W_sc, \
+__global const XT*restrict X4,__global const float*restrict bias,__global YT*restrict Y, \
+const uint M,const uint N,const uint K,const uint n_tiles,const int has_bias,const int add_to_y){ \
+uint tx=get_local_id(0),ty=get_local_id(1),tid=ty*16u+tx;NX32_SWZ(64u,64u) \
+uint nb=K>>5u,kx4=K>>2u,rm0=ty*4u,rn0=tx*4u; \
+__local float As[64][33],Bs[64][33]; \
+float c00=0,c01=0,c02=0,c03=0,c10=0,c11=0,c12=0,c13=0; \
+float c20=0,c21=0,c22=0,c23=0,c30=0,c31=0,c32=0,c33=0; \
+uint tl=tid>>5u,ri=(tid>>2u)&7u,qw=tid&3u,kw=qw<<2u,rq=(ri<<2u)+qw,t_base=n0_s>>3u; \
+for(uint b=0u;b<nb;++b){ \
+NX32_LDA(XT,XL) \
+for(uint hf=0u;hf<2u;++hf){ \
+uint t=t_base+(hf<<2u)+tl,rn=(hf<<5u)+(tl<<3u)+ri; \
+float4 wl=(float4)(0.0f),wh=(float4)(0.0f); \
+if(t<n_tiles){ulong tb=(ulong)t*nb+b;float dv=nx_f16_to_f32_fast(W_sc[(tb<<3u)+ri]); \
+ulong bq=tb<<6u;wl=nx_q8_u4(W_qs[bq+rq])*dv;wh=nx_q8_u4(W_qs[bq+32u+rq])*dv;} \
+Bs[rn][kw+0u]=wl.x;Bs[rn][kw+1u]=wl.y;Bs[rn][kw+2u]=wl.z;Bs[rn][kw+3u]=wl.w; \
+Bs[rn][kw+16u]=wh.x;Bs[rn][kw+17u]=wh.y;Bs[rn][kw+18u]=wh.z;Bs[rn][kw+19u]=wh.w;} \
+barrier(CLK_LOCAL_MEM_FENCE); \
+for(uint k=0u;k<32u;k+=4u){NX32_DOT4(k)NX32_DOT4(k+1u)NX32_DOT4(k+2u)NX32_DOT4(k+3u)} \
+barrier(CLK_LOCAL_MEM_FENCE);} \
+int na4=((N&3u)==0u);uint gm0=m0+rm0,gn0=n0_s+rn0; \
+float4 ba=(float4)((has_bias&&gn0<N)?bias[gn0]:0.0f,(has_bias&&gn0+1u<N)?bias[gn0+1u]:0.0f, \
+(has_bias&&gn0+2u<N)?bias[gn0+2u]:0.0f,(has_bias&&gn0+3u<N)?bias[gn0+3u]:0.0f); \
+ST4(0u,c00,c01,c02,c03)ST4(1u,c10,c11,c12,c13)ST4(2u,c20,c21,c22,c23)ST4(3u,c30,c31,c32,c33)}
+NX32_Q4_BODY(nx_q4_0_gemm_prefill_64x64,float4,NX32_LD_F32,float,NX32_ST4_F32)
+NX32_Q4_BODY(nx_q4_0_gemm_prefill_64x64_bf16io,ushort4,NX32_LD_B16,ushort,NX32_ST4_B16)
+NX32_Q8_BODY(nx_q8_0_gemm_prefill_64x64,float4,NX32_LD_F32,float,NX32_ST4_F32)
+NX32_Q8_BODY(nx_q8_0_gemm_prefill_64x64_bf16io,ushort4,NX32_LD_B16,ushort,NX32_ST4_B16)
+#undef NX32_Q8_BODY
+#undef NX32_Q4_BODY
+#undef NX32_LDA
+#undef NX32_ST4_B16
+#undef NX32_ST4_F32
+#undef NX32_LD_B16
+#undef NX32_LD_F32
+#undef NX32_DOT4
+#undef NX32_SWZ
+)CL";
+
+// Kernel Part 33 (v43.0 SUPERNOVA): 2D-Tiled 64x64 Quantized Prefill GEMM (IQ2_XXS & IQ3_S).
+//   local = {16, 16} (256 WIs), 64x64 output tile (4x4 scalar regs/WI), BK = 32, ks = 1.
+//   Bank-conflict-free LDS: As[64][33] + Bs[64][33] = 16,896 B (zero fma, zero volatile __local, zero spill).
+static const char* kNexusOpenClKernelsPart33 = R"CL(
+#define NX33_SWZ(tm,tn) \
+uint _gng=get_num_groups(0),_gmg=get_num_groups(1),_lin=get_group_id(1)*_gng+get_group_id(0);\
+uint _swm=(_gmg<8u)?_gmg:8u,_psz=_swm*_gng,_pan=_lin/_psz,_rem=_lin-_pan*_psz,_pmb=_pan*_swm;\
+uint _pmh=min(_swm,_gmg-_pmb),_bn=_rem/_pmh,_bm=_pmb+(_rem-_bn*_pmh),m0=_bm*(tm),n0_s=_bn*(tn);
+#define NX33_DOT4(k) { \
+float a0=As[rm0+0u][(k)],a1=As[rm0+1u][(k)],a2=As[rm0+2u][(k)],a3=As[rm0+3u][(k)]; \
+float b0=Bs[rn0+0u][(k)],b1=Bs[rn0+1u][(k)],b2=Bs[rn0+2u][(k)],b3=Bs[rn0+3u][(k)]; \
+c00=mad(a0,b0,c00);c01=mad(a0,b1,c01);c02=mad(a0,b2,c02);c03=mad(a0,b3,c03); \
+c10=mad(a1,b0,c10);c11=mad(a1,b1,c11);c12=mad(a1,b2,c12);c13=mad(a1,b3,c13); \
+c20=mad(a2,b0,c20);c21=mad(a2,b1,c21);c22=mad(a2,b2,c22);c23=mad(a2,b3,c23); \
+c30=mad(a3,b0,c30);c31=mad(a3,b1,c31);c32=mad(a3,b2,c32);c33=mad(a3,b3,c33); }
+#define NX33_LD_F32(x) (x)
+#define NX33_LD_B16(x) bf16x4_u_to_f32x4(x)
+#define NX33_ST4_F32(r,v0,v1,v2,v3) { \
+uint _gm=gm0+(r);if(_gm<M){ulong _yo=(ulong)_gm*N+gn0;float4 _rv=(float4)((v0),(v1),(v2),(v3))+ba; \
+if(na4&&gn0+3u<N){__global float4*_p=(__global float4*)(Y+_yo);if(add_to_y)*_p+=_rv;else *_p=_rv;} \
+else{if(gn0<N){if(add_to_y)Y[_yo]+=_rv.x;else Y[_yo]=_rv.x;}if(gn0+1u<N){if(add_to_y)Y[_yo+1u]+=_rv.y;else Y[_yo+1u]=_rv.y;} \
+if(gn0+2u<N){if(add_to_y)Y[_yo+2u]+=_rv.z;else Y[_yo+2u]=_rv.z;}if(gn0+3u<N){if(add_to_y)Y[_yo+3u]+=_rv.w;else Y[_yo+3u]=_rv.w;}}}}
+#define NX33_ST4_B16(r,v0,v1,v2,v3) { \
+uint _gm=gm0+(r);if(_gm<M){ulong _yo=(ulong)_gm*N+gn0;float4 _rv=(float4)((v0),(v1),(v2),(v3))+ba; \
+if(gn0<N)Y[_yo]=f32_to_bf16_rne_cl((add_to_y?as_float(((uint)Y[_yo])<<16u):0.0f)+_rv.x); \
+if(gn0+1u<N)Y[_yo+1u]=f32_to_bf16_rne_cl((add_to_y?as_float(((uint)Y[_yo+1u])<<16u):0.0f)+_rv.y); \
+if(gn0+2u<N)Y[_yo+2u]=f32_to_bf16_rne_cl((add_to_y?as_float(((uint)Y[_yo+2u])<<16u):0.0f)+_rv.z); \
+if(gn0+3u<N)Y[_yo+3u]=f32_to_bf16_rne_cl((add_to_y?as_float(((uint)Y[_yo+3u])<<16u):0.0f)+_rv.w);}}
+#define NX33_P2 __constant uint2*g2,__constant uchar*sg
+#define NX33_P3 __constant uint*g3
+#define NX33_D2(w,d,ls) nx31_iq2(w,d,ls,g2,sg)
+#define NX33_D3(w,d,ls) nx31_iq3(w,d,ls,g3)
+#define NX33_IQ_BODY(NM,WT,DEC,PARAMS,XT,XL,YT,ST4) \
+__kernel void NM(__global const WT*restrict W_qs,__global const ushort*restrict W_sc,PARAMS, \
+__global const XT*restrict X4,__global const float*restrict bias,__global YT*restrict Y, \
+const uint M,const uint N,const uint K,const uint n_tiles,const int has_bias,const int add_to_y){ \
+uint tx=get_local_id(0),ty=get_local_id(1),tid=ty*16u+tx;NX33_SWZ(64u,64u) \
+uint nb=K>>5u,nsb=K>>8u,kx4=K>>2u,rm0=ty*4u,rn0=tx*4u; \
+__local float As[64][33],Bs[64][33]; \
+float c00=0,c01=0,c02=0,c03=0,c10=0,c11=0,c12=0,c13=0; \
+float c20=0,c21=0,c22=0,c23=0,c30=0,c31=0,c32=0,c33=0; \
+uint tl=tid>>5u,ri=(tid>>2u)&7u,qw=tid&3u,kw=qw<<2u,t_base=n0_s>>3u; \
+uint ar=tid>>2u,aq=tid&3u,ak=aq<<2u,gm=m0+ar; \
+for(uint b=0u;b<nb;++b){uint sb=b>>3u; \
+float4 x0=(gm<M)?XL(X4[(ulong)gm*kx4+(b<<3u)+aq]):(float4)(0.0f); \
+float4 x1=(gm<M)?XL(X4[(ulong)gm*kx4+(b<<3u)+aq+4u]):(float4)(0.0f); \
+As[ar][ak+0u]=x0.x;As[ar][ak+1u]=x0.y;As[ar][ak+2u]=x0.z;As[ar][ak+3u]=x0.w; \
+As[ar][ak+16u]=x1.x;As[ar][ak+17u]=x1.y;As[ar][ak+18u]=x1.z;As[ar][ak+19u]=x1.w; \
+for(uint hf=0u;hf<2u;++hf){ \
+uint t=t_base+(hf<<2u)+tl,rn=(hf<<5u)+(tl<<3u)+ri; \
+float4 wl=(float4)(0.0f),wh=(float4)(0.0f); \
+if(t<n_tiles){WT wv=W_qs[(((ulong)t*nb+b)<<3u)+ri]; \
+float dv=nx_f16_to_f32_fast(W_sc[(((ulong)t*nsb+sb)<<3u)+ri]); \
+wl=DEC(wv,dv,qw);wh=DEC(wv,dv,qw+4u);} \
+Bs[rn][kw+0u]=wl.x;Bs[rn][kw+1u]=wl.y;Bs[rn][kw+2u]=wl.z;Bs[rn][kw+3u]=wl.w; \
+Bs[rn][kw+16u]=wh.x;Bs[rn][kw+17u]=wh.y;Bs[rn][kw+18u]=wh.z;Bs[rn][kw+19u]=wh.w;} \
+barrier(CLK_LOCAL_MEM_FENCE); \
+for(uint k=0u;k<32u;k+=4u){NX33_DOT4(k)NX33_DOT4(k+1u)NX33_DOT4(k+2u)NX33_DOT4(k+3u)} \
+barrier(CLK_LOCAL_MEM_FENCE);} \
+int na4=((N&3u)==0u);uint gm0=m0+rm0,gn0=n0_s+rn0; \
+float4 ba=(float4)((has_bias&&gn0<N)?bias[gn0]:0.0f,(has_bias&&gn0+1u<N)?bias[gn0+1u]:0.0f, \
+(has_bias&&gn0+2u<N)?bias[gn0+2u]:0.0f,(has_bias&&gn0+3u<N)?bias[gn0+3u]:0.0f); \
+ST4(0u,c00,c01,c02,c03)ST4(1u,c10,c11,c12,c13)ST4(2u,c20,c21,c22,c23)ST4(3u,c30,c31,c32,c33)}
+NX33_IQ_BODY(nx_iq2_xxs_gemm_prefill_64x64,uint2,NX33_D2,NX33_P2,float4,NX33_LD_F32,float,NX33_ST4_F32)
+NX33_IQ_BODY(nx_iq2_xxs_gemm_prefill_64x64_bf16io,uint2,NX33_D2,NX33_P2,ushort4,NX33_LD_B16,ushort,NX33_ST4_B16)
+NX33_IQ_BODY(nx_iq3_s_gemm_prefill_64x64,uint4,NX33_D3,NX33_P3,float4,NX33_LD_F32,float,NX33_ST4_F32)
+NX33_IQ_BODY(nx_iq3_s_gemm_prefill_64x64_bf16io,uint4,NX33_D3,NX33_P3,ushort4,NX33_LD_B16,ushort,NX33_ST4_B16)
+#undef NX33_IQ_BODY
+#undef NX33_D3
+#undef NX33_D2
+#undef NX33_P3
+#undef NX33_P2
+#undef NX33_ST4_B16
+#undef NX33_ST4_F32
+#undef NX33_LD_B16
+#undef NX33_LD_F32
+#undef NX33_DOT4
+#undef NX33_SWZ
+)CL";
+
+// Kernel Part 34 (v43.0 SUPERNOVA): 2D-Tiled Causal FlashAttention-2 Prefill (FP32 & BF16-IO).
+//   Layout: Q[M, num_q_heads, D], K[seq_len, num_kv_heads, D], V[seq_len, num_kv_heads, D], O[M, num_q_heads, D].
+//   local = {64, 4} (256 WIs, Br=4 query rows/WG, Bc=16 K/V rows/tile loaded cooperatively into LDS).
+//   Wavefront-partitioned D<=256: max 4 scalar regs o0..o3/lane -> 0 B spill on AMD Ellesmere/GCN.
+//   Exact causal upper-triangle early break + online FP32 softmax + optional tanh logit softcap.
+static const char* kNexusOpenClKernelsPart34 = R"CL(
+#define NX34_LD_F32(v) (v)
+#define NX34_LD_B16(v) as_float(((uint)(v))<<16u)
+#define NX34_ST_F32(v) (v)
+#define NX34_ST_B16(v) f32_to_bf16_rne_cl(v)
+#define NX34_FLASH_BODY(NM,T,LD,ST) \
+__kernel void NM(__global const T*restrict Q,__global const T*restrict K,__global const T*restrict V, \
+__global T*restrict O,const uint M,const uint seq_len,const uint num_q_heads,const uint num_kv_heads, \
+const uint head_dim,const uint pos_offset,const float scale,const float logit_softcap,const int causal){ \
+uint lane=get_local_id(0),wf=get_local_id(1); \
+uint q0_row=get_group_id(0)*4u,q_row=q0_row+wf,qh=get_group_id(1); \
+if(qh>=num_q_heads||head_dim>256u||num_kv_heads==0u)return; \
+int q_ok=(q_row<M);uint kvh=qh/(num_q_heads/num_kv_heads); \
+uint q_pos=pos_offset+q_row,q_tile_end=pos_offset+min(M,q0_row+4u)-1u; \
+uint q_stride=num_q_heads*head_dim,kv_stride=num_kv_heads*head_dim; \
+ulong q_base=(ulong)(q_ok?q_row:0u)*q_stride+(ulong)qh*head_dim; \
+float q0=(q_ok&&lane<head_dim)?LD(Q[q_base+lane]):0.0f; \
+float q1=(q_ok&&lane+64u<head_dim)?LD(Q[q_base+lane+64u]):0.0f; \
+float q2=(q_ok&&lane+128u<head_dim)?LD(Q[q_base+lane+128u]):0.0f; \
+float q3=(q_ok&&lane+192u<head_dim)?LD(Q[q_base+lane+192u]):0.0f; \
+float o0=0.0f,o1=0.0f,o2=0.0f,o3=0.0f,m_i=-1e30f,l_i=0.0f; \
+__local float KV_s[16][65],red[4][65],sc[4][16],wt[4][16],bc_s[4][3]; \
+int use_sc=(logit_softcap>0.0f);float inv_sc=use_sc?native_recip(logit_softcap):0.0f; \
+uint n_dc=(head_dim+63u)>>6u; \
+for(uint k_start=0u;k_start<seq_len;k_start+=16u){ \
+if(causal!=0&&k_start>q_tile_end)break; \
+uint k_cnt=min(16u,seq_len-k_start); \
+float m_blk=m_i; \
+for(uint j=0u;j<k_cnt;++j){ \
+ulong kv_base=(ulong)(k_start+j)*kv_stride+(ulong)kvh*head_dim; \
+uint kj=k_start+j; \
+int vis=q_ok&&(causal==0||kj<=q_pos); \
+float pd=0.0f; \
+if(wf==0u){KV_s[j][lane]=(lane<head_dim)?LD(K[kv_base+lane]):0.0f;} \
+barrier(CLK_LOCAL_MEM_FENCE); \
+if(vis){ \
+if(lane<head_dim)pd=mad(q0,KV_s[j][lane],pd); \
+if(n_dc>1u&&lane+64u<head_dim)pd=mad(q1,LD(K[kv_base+lane+64u]),pd); \
+if(n_dc>2u&&lane+128u<head_dim)pd=mad(q2,LD(K[kv_base+lane+128u]),pd); \
+if(n_dc>3u&&lane+192u<head_dim)pd=mad(q3,LD(K[kv_base+lane+192u]),pd);} \
+red[wf][lane]=pd;barrier(CLK_LOCAL_MEM_FENCE); \
+if(lane<32u)red[wf][lane]+=red[wf][lane+32u];barrier(CLK_LOCAL_MEM_FENCE); \
+if(lane<16u)red[wf][lane]+=red[wf][lane+16u];barrier(CLK_LOCAL_MEM_FENCE); \
+if(lane<8u)red[wf][lane]+=red[wf][lane+8u];barrier(CLK_LOCAL_MEM_FENCE); \
+if(lane<4u)red[wf][lane]+=red[wf][lane+4u];barrier(CLK_LOCAL_MEM_FENCE); \
+if(lane==0u){float s=-1e30f; \
+if(vis){s=(red[wf][0]+red[wf][1]+red[wf][2]+red[wf][3])*scale; \
+if(use_sc)s=logit_softcap*tanh(s*inv_sc);if(s>m_blk)m_blk=s;} \
+sc[wf][j]=s;} \
+barrier(CLK_LOCAL_MEM_FENCE);} \
+if(lane==0u){ \
+float alpha=(l_i>0.0f)?native_exp2(clamp((m_i-m_blk)*1.4426950408889634f,-126.0f,0.0f)):0.0f; \
+float ws=0.0f; \
+for(uint j=0u;j<k_cnt;++j){float sv=sc[wf][j]; \
+float wj=(sv>-1e29f)?native_exp2(clamp((sv-m_blk)*1.4426950408889634f,-126.0f,0.0f)):0.0f; \
+wt[wf][j]=wj;ws+=wj;} \
+bc_s[wf][0]=alpha;bc_s[wf][1]=ws;bc_s[wf][2]=m_blk;} \
+barrier(CLK_LOCAL_MEM_FENCE); \
+float alpha=bc_s[wf][0],ws=bc_s[wf][1];m_i=bc_s[wf][2]; \
+o0*=alpha;o1*=alpha;o2*=alpha;o3*=alpha;l_i=mad(l_i,alpha,ws); \
+for(uint j=0u;j<k_cnt;++j){ \
+ulong kv_base=(ulong)(k_start+j)*kv_stride+(ulong)kvh*head_dim; \
+uint kj=k_start+j; \
+if(wf==0u){KV_s[j][lane]=(lane<head_dim)?LD(V[kv_base+lane]):0.0f;} \
+barrier(CLK_LOCAL_MEM_FENCE); \
+if(q_ok&&(causal==0||kj<=q_pos)){ \
+float wj=wt[wf][j]; \
+if(lane<head_dim)o0=mad(wj,KV_s[j][lane],o0); \
+if(n_dc>1u&&lane+64u<head_dim)o1=mad(wj,LD(V[kv_base+lane+64u]),o1); \
+if(n_dc>2u&&lane+128u<head_dim)o2=mad(wj,LD(V[kv_base+lane+128u]),o2); \
+if(n_dc>3u&&lane+192u<head_dim)o3=mad(wj,LD(V[kv_base+lane+192u]),o3);} \
+barrier(CLK_LOCAL_MEM_FENCE);}} \
+if(q_ok){float inv_l=(l_i>0.0f)?native_recip(l_i):0.0f; \
+if(lane<head_dim)O[q_base+lane]=ST(o0*inv_l); \
+if(lane+64u<head_dim)O[q_base+lane+64u]=ST(o1*inv_l); \
+if(lane+128u<head_dim)O[q_base+lane+128u]=ST(o2*inv_l); \
+if(lane+192u<head_dim)O[q_base+lane+192u]=ST(o3*inv_l);}}
+NX34_FLASH_BODY(nx_gqa_prefill_flash_causal_f32,float,NX34_LD_F32,NX34_ST_F32)
+NX34_FLASH_BODY(nx_gqa_prefill_flash_causal_bf16io,ushort,NX34_LD_B16,NX34_ST_B16)
+#undef NX34_FLASH_BODY
+#undef NX34_ST_B16
+#undef NX34_ST_F32
+#undef NX34_LD_B16
+#undef NX34_LD_F32
+)CL";
+
 struct ParallelNx12Encoded {
     uint32_t rows = 0;
     uint32_t cols = 0;
@@ -6646,6 +6918,17 @@ struct NexusOpenClGpu::Impl {
     cl_kernel k_iq3_s_gemv_smallm_bf16io = nullptr;
     cl_kernel k_iq3_s_gemm_db32x64_splitk = nullptr;
     cl_kernel k_iq3_s_gemm_db32x64_splitk_bf16io = nullptr;
+    // v43.0 SUPERNOVA Part32/Part33/Part34 kernels (64x64 quantized prefill GEMM + causal FlashAttention-2 prefill)
+    cl_kernel k_q4_0_gemm_prefill_64x64 = nullptr;
+    cl_kernel k_q4_0_gemm_prefill_64x64_bf16io = nullptr;
+    cl_kernel k_q8_0_gemm_prefill_64x64 = nullptr;
+    cl_kernel k_q8_0_gemm_prefill_64x64_bf16io = nullptr;
+    cl_kernel k_iq2_xxs_gemm_prefill_64x64 = nullptr;
+    cl_kernel k_iq2_xxs_gemm_prefill_64x64_bf16io = nullptr;
+    cl_kernel k_iq3_s_gemm_prefill_64x64 = nullptr;
+    cl_kernel k_iq3_s_gemm_prefill_64x64_bf16io = nullptr;
+    cl_kernel k_gqa_prefill_flash_causal_f32 = nullptr;
+    cl_kernel k_gqa_prefill_flash_causal_bf16io = nullptr;
     cl_mem d_iq2_xxs_grid = nullptr;
     cl_mem d_iq2_signs = nullptr;
     cl_mem d_iq3_s_grid = nullptr;
@@ -7283,6 +7566,33 @@ struct NexusOpenClGpu::Impl {
             const bool is_iq2 = (qt.qtype == 16);
             cl_mem c_g2 = d_iq2_xxs_grid, c_sg = d_iq2_signs, c_g3 = d_iq3_s_grid;
             if (is_iq2 ? (!c_g2 || !c_sg) : !c_g3) return false;
+            if (M >= 64u && (K & 255u) == 0u) {
+                cl_kernel kp = io_bf16 ? (is_iq2 ? k_iq2_xxs_gemm_prefill_64x64_bf16io : k_iq3_s_gemm_prefill_64x64_bf16io)
+                                       : (is_iq2 ? k_iq2_xxs_gemm_prefill_64x64 : k_iq3_s_gemm_prefill_64x64);
+                if (kp) {
+                    const uint32_t groups_n = (N + 63u) / 64u;
+                    const uint32_t groups_m = (M + 63u) / 64u;
+                    const uint32_t n_tiles_pad = qt.rows_pad >> 3u;
+                    int ai = 0;
+                    st |= api.clSetKernelArg(kp, ai++, sizeof(cl_mem), &qt.d_qs);
+                    st |= api.clSetKernelArg(kp, ai++, sizeof(cl_mem), &qt.d_scales);
+                    if (is_iq2) { st |= api.clSetKernelArg(kp, ai++, sizeof(cl_mem), &c_g2); st |= api.clSetKernelArg(kp, ai++, sizeof(cl_mem), &c_sg); }
+                    else { st |= api.clSetKernelArg(kp, ai++, sizeof(cl_mem), &c_g3); }
+                    st |= api.clSetKernelArg(kp, ai++, sizeof(cl_mem), &x_buf);
+                    st |= api.clSetKernelArg(kp, ai++, sizeof(cl_mem), &bias_arg);
+                    st |= api.clSetKernelArg(kp, ai++, sizeof(cl_mem), &y_buf);
+                    st |= api.clSetKernelArg(kp, ai++, sizeof(uint32_t), &M);
+                    st |= api.clSetKernelArg(kp, ai++, sizeof(uint32_t), &N);
+                    st |= api.clSetKernelArg(kp, ai++, sizeof(uint32_t), &K);
+                    st |= api.clSetKernelArg(kp, ai++, sizeof(uint32_t), &n_tiles_pad);
+                    st |= api.clSetKernelArg(kp, ai++, sizeof(int), &has_bias);
+                    st |= api.clSetKernelArg(kp, ai++, sizeof(int), &add_to_y);
+                    const size_t local[2] = {16u, 16u};
+                    const size_t global[2] = {static_cast<size_t>(groups_n) * 16u, static_cast<size_t>(groups_m) * 16u};
+                    st |= api.clEnqueueNDRangeKernel(queue, kp, 2u, nullptr, global, local, 0u, nullptr, nullptr);
+                    return st == CL_SUCCESS;
+                }
+            }
             if (M == 1u) {
                 cl_kernel k = io_bf16 ? (is_iq2 ? k_iq2_xxs_gemv_m1_bf16io : k_iq3_s_gemv_m1_bf16io)
                                       : (is_iq2 ? k_iq2_xxs_gemv_m1 : k_iq3_s_gemv_m1);
@@ -7511,6 +7821,30 @@ struct NexusOpenClGpu::Impl {
             const size_t gx_tiles = use_2tile ? ((n_tiles + 1u) / 2u) : n_tiles;
             const size_t global[2] = {gx_tiles * 64u, m_tiles * 4u};
             st |= api.clEnqueueNDRangeKernel(queue, k, 2u, nullptr, global, local, 0u, nullptr, nullptr);
+        } else if (M >= 64u && (K & 31u) == 0u &&
+                   (io_bf16 ? ((qt.qtype == 2) ? k_q4_0_gemm_prefill_64x64_bf16io : k_q8_0_gemm_prefill_64x64_bf16io)
+                            : ((qt.qtype == 2) ? k_q4_0_gemm_prefill_64x64 : k_q8_0_gemm_prefill_64x64)) != nullptr) {
+            const uint32_t groups_n = (N + 63u) / 64u;
+            const uint32_t groups_m = (M + 63u) / 64u;
+            const uint32_t n_tiles_pad = qt.rows_pad >> 3u;
+            cl_kernel kp = io_bf16
+                ? ((qt.qtype == 2) ? k_q4_0_gemm_prefill_64x64_bf16io : k_q8_0_gemm_prefill_64x64_bf16io)
+                : ((qt.qtype == 2) ? k_q4_0_gemm_prefill_64x64 : k_q8_0_gemm_prefill_64x64);
+            int ai = 0;
+            st |= api.clSetKernelArg(kp, ai++, sizeof(cl_mem), &qt.d_qs);
+            st |= api.clSetKernelArg(kp, ai++, sizeof(cl_mem), &qt.d_scales);
+            st |= api.clSetKernelArg(kp, ai++, sizeof(cl_mem), &x_buf);
+            st |= api.clSetKernelArg(kp, ai++, sizeof(cl_mem), &bias_arg);
+            st |= api.clSetKernelArg(kp, ai++, sizeof(cl_mem), &y_buf);
+            st |= api.clSetKernelArg(kp, ai++, sizeof(uint32_t), &M);
+            st |= api.clSetKernelArg(kp, ai++, sizeof(uint32_t), &N);
+            st |= api.clSetKernelArg(kp, ai++, sizeof(uint32_t), &K);
+            st |= api.clSetKernelArg(kp, ai++, sizeof(uint32_t), &n_tiles_pad);
+            st |= api.clSetKernelArg(kp, ai++, sizeof(int), &has_bias);
+            st |= api.clSetKernelArg(kp, ai++, sizeof(int), &add_to_y);
+            const size_t local[2] = {16u, 16u};
+            const size_t global[2] = {static_cast<size_t>(groups_n) * 16u, static_cast<size_t>(groups_m) * 16u};
+            st |= api.clEnqueueNDRangeKernel(queue, kp, 2u, nullptr, global, local, 0u, nullptr, nullptr);
         } else {
             const uint32_t nb = K >> 5u;
             const uint32_t groups_n = (N + 63u) / 64u;
@@ -10128,6 +10462,11 @@ struct NexusOpenClGpu::Impl {
         rel_k(k_iq3_s_gemv_m1); rel_k(k_iq3_s_gemv_m1_bf16io);
         rel_k(k_iq3_s_gemv_smallm); rel_k(k_iq3_s_gemv_smallm_bf16io);
         rel_k(k_iq3_s_gemm_db32x64_splitk); rel_k(k_iq3_s_gemm_db32x64_splitk_bf16io);
+        rel_k(k_q4_0_gemm_prefill_64x64); rel_k(k_q4_0_gemm_prefill_64x64_bf16io);
+        rel_k(k_q8_0_gemm_prefill_64x64); rel_k(k_q8_0_gemm_prefill_64x64_bf16io);
+        rel_k(k_iq2_xxs_gemm_prefill_64x64); rel_k(k_iq2_xxs_gemm_prefill_64x64_bf16io);
+        rel_k(k_iq3_s_gemm_prefill_64x64); rel_k(k_iq3_s_gemm_prefill_64x64_bf16io);
+        rel_k(k_gqa_prefill_flash_causal_f32); rel_k(k_gqa_prefill_flash_causal_bf16io);
 
         if (prog) { api.clReleaseProgram(prog); prog = nullptr; }
         if (owns_q_dma && q_dma) { api.clReleaseCommandQueue(q_dma); }
@@ -10321,7 +10660,7 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         impl_->owns_q_dma = false;
     }
 
-    const char* srcs[31] = {
+    const char* srcs[34] = {
         kNexusOpenClKernelsPart1,
         kNexusOpenClKernelsPart2,
         kNexusOpenClKernelsPart3,
@@ -10352,8 +10691,11 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         kNexusOpenClKernelsPart29,
         kNexusOpenClKernelsPart28,
         kNexusOpenClKernelsPart30,
-        kNexusOpenClKernelsPart31};
-    const size_t src_lens[31] = {
+        kNexusOpenClKernelsPart31,
+        kNexusOpenClKernelsPart32,
+        kNexusOpenClKernelsPart33,
+        kNexusOpenClKernelsPart34};
+    const size_t src_lens[34] = {
         std::strlen(srcs[0]), std::strlen(srcs[1]), std::strlen(srcs[2]),
         std::strlen(srcs[3]), std::strlen(srcs[4]), std::strlen(srcs[5]),
         std::strlen(srcs[6]), std::strlen(srcs[7]), std::strlen(srcs[8]),
@@ -10364,14 +10706,15 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         std::strlen(srcs[21]), std::strlen(srcs[22]), std::strlen(srcs[23]),
         std::strlen(srcs[24]), std::strlen(srcs[25]), std::strlen(srcs[26]),
         std::strlen(srcs[27]), std::strlen(srcs[28]), std::strlen(srcs[29]),
-        std::strlen(srcs[30])};
-    for (int pi = 0; pi < 31; ++pi) {
+        std::strlen(srcs[30]), std::strlen(srcs[31]), std::strlen(srcs[32]),
+        std::strlen(srcs[33])};
+    for (int pi = 0; pi < 34; ++pi) {
         if (src_lens[pi] >= 16380u) {
             if (err_out) *err_out = "OpenCL kernel literal Part" + std::to_string(pi + 1) + " exceeds MSVC C2026 limit";
             return false;
         }
     }
-    impl_->prog = impl_->api.clCreateProgramWithSource(impl_->ctx, 31u, srcs, src_lens, &st);
+    impl_->prog = impl_->api.clCreateProgramWithSource(impl_->ctx, 34u, srcs, src_lens, &st);
     if (st != CL_SUCCESS || !impl_->prog) {
         if (err_out) *err_out = "clCreateProgramWithSource failed rc=" + std::to_string(st);
         return false;
@@ -10529,7 +10872,17 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         !mk("nx_iq3_s_gemv_smallm_wave64", impl_->k_iq3_s_gemv_smallm) ||
         !mk("nx_iq3_s_gemv_smallm_bf16io_wave64", impl_->k_iq3_s_gemv_smallm_bf16io) ||
         !mk("nx_iq3_s_gemm_db32x64_splitk", impl_->k_iq3_s_gemm_db32x64_splitk) ||
-        !mk("nx_iq3_s_gemm_db32x64_splitk_bf16io", impl_->k_iq3_s_gemm_db32x64_splitk_bf16io)) {
+        !mk("nx_iq3_s_gemm_db32x64_splitk_bf16io", impl_->k_iq3_s_gemm_db32x64_splitk_bf16io) ||
+        !mk("nx_q4_0_gemm_prefill_64x64", impl_->k_q4_0_gemm_prefill_64x64) ||
+        !mk("nx_q4_0_gemm_prefill_64x64_bf16io", impl_->k_q4_0_gemm_prefill_64x64_bf16io) ||
+        !mk("nx_q8_0_gemm_prefill_64x64", impl_->k_q8_0_gemm_prefill_64x64) ||
+        !mk("nx_q8_0_gemm_prefill_64x64_bf16io", impl_->k_q8_0_gemm_prefill_64x64_bf16io) ||
+        !mk("nx_iq2_xxs_gemm_prefill_64x64", impl_->k_iq2_xxs_gemm_prefill_64x64) ||
+        !mk("nx_iq2_xxs_gemm_prefill_64x64_bf16io", impl_->k_iq2_xxs_gemm_prefill_64x64_bf16io) ||
+        !mk("nx_iq3_s_gemm_prefill_64x64", impl_->k_iq3_s_gemm_prefill_64x64) ||
+        !mk("nx_iq3_s_gemm_prefill_64x64_bf16io", impl_->k_iq3_s_gemm_prefill_64x64_bf16io) ||
+        !mk("nx_gqa_prefill_flash_causal_f32", impl_->k_gqa_prefill_flash_causal_f32) ||
+        !mk("nx_gqa_prefill_flash_causal_bf16io", impl_->k_gqa_prefill_flash_causal_bf16io)) {
         return false;
     }
 
@@ -10683,6 +11036,16 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         log_kwg("nx_iq3_s_gemv_smallm_bf16io_wave64", impl_->k_iq3_s_gemv_smallm_bf16io, true, true);
         log_kwg("nx_iq3_s_gemm_db32x64_splitk", impl_->k_iq3_s_gemm_db32x64_splitk, true, true);
         log_kwg("nx_iq3_s_gemm_db32x64_splitk_bf16io", impl_->k_iq3_s_gemm_db32x64_splitk_bf16io, true, true);
+        log_kwg("nx_q4_0_gemm_prefill_64x64", impl_->k_q4_0_gemm_prefill_64x64, true, true);
+        log_kwg("nx_q4_0_gemm_prefill_64x64_bf16io", impl_->k_q4_0_gemm_prefill_64x64_bf16io, true, true);
+        log_kwg("nx_q8_0_gemm_prefill_64x64", impl_->k_q8_0_gemm_prefill_64x64, true, true);
+        log_kwg("nx_q8_0_gemm_prefill_64x64_bf16io", impl_->k_q8_0_gemm_prefill_64x64_bf16io, true, true);
+        log_kwg("nx_iq2_xxs_gemm_prefill_64x64", impl_->k_iq2_xxs_gemm_prefill_64x64, true, true);
+        log_kwg("nx_iq2_xxs_gemm_prefill_64x64_bf16io", impl_->k_iq2_xxs_gemm_prefill_64x64_bf16io, true, true);
+        log_kwg("nx_iq3_s_gemm_prefill_64x64", impl_->k_iq3_s_gemm_prefill_64x64, true, true);
+        log_kwg("nx_iq3_s_gemm_prefill_64x64_bf16io", impl_->k_iq3_s_gemm_prefill_64x64_bf16io, true, true);
+        log_kwg("nx_gqa_prefill_flash_causal_f32", impl_->k_gqa_prefill_flash_causal_f32, false, true);
+        log_kwg("nx_gqa_prefill_flash_causal_bf16io", impl_->k_gqa_prefill_flash_causal_bf16io, false, true);
     }
 
     float zero_f[4]{0.0f, 0.0f, 0.0f, 0.0f};
@@ -13193,6 +13556,143 @@ bool NexusOpenClGpu::gqa_attention_dev(uint64_t d_q, uint64_t d_kc, uint64_t d_v
     if (iq == impl_->f32_bufs.end() || ikc == impl_->f32_bufs.end() || ivc == impl_->f32_bufs.end() || io == impl_->f32_bufs.end()) return false;
     return impl_->enqueue_gqa_attn(iq->second.mem, ikc->second.mem, ivc->second.mem, io->second.mem,
                                    M, pos_start, n_heads, n_kv_heads, head_dim, max_seq);
+}
+
+bool NexusOpenClGpu::gqa_prefill_flash_causal_dev(uint64_t d_q_buf,
+                                                  uint64_t d_k_buf,
+                                                  uint64_t d_v_buf,
+                                                  uint64_t d_out_buf,
+                                                  uint32_t M,
+                                                  uint32_t seq_len,
+                                                  uint32_t num_q_heads,
+                                                  uint32_t num_kv_heads,
+                                                  uint32_t head_dim,
+                                                  uint32_t pos_offset,
+                                                  float scale,
+                                                  float logit_softcap,
+                                                  bool causal,
+                                                  bool use_bf16io,
+                                                  std::string* err_out) {
+    if (!impl_->ready || M == 0u || seq_len == 0u || num_q_heads == 0u || num_kv_heads == 0u ||
+        (num_q_heads % num_kv_heads) != 0u || head_dim == 0u || head_dim > 256u) {
+        if (err_out) *err_out = "gqa_prefill_flash_causal_dev: invalid args or GPU not ready";
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    auto get_buf = [&](uint64_t id) -> cl_mem {
+        if (use_bf16io) {
+            auto it = impl_->bf16_bufs.find(id);
+            return (it != impl_->bf16_bufs.end()) ? it->second.mem : nullptr;
+        }
+        auto it = impl_->f32_bufs.find(id);
+        return (it != impl_->f32_bufs.end()) ? it->second.mem : nullptr;
+    };
+    cl_mem mq = get_buf(d_q_buf), mk = get_buf(d_k_buf), mv = get_buf(d_v_buf), mo = get_buf(d_out_buf);
+    if (!mq || !mk || !mv || !mo) {
+        if (err_out) *err_out = "gqa_prefill_flash_causal_dev: invalid device buffer";
+        return false;
+    }
+    cl_kernel k = use_bf16io ? impl_->k_gqa_prefill_flash_causal_bf16io : impl_->k_gqa_prefill_flash_causal_f32;
+    if (!k) {
+        if (err_out) *err_out = "gqa_prefill_flash_causal_dev: kernel unavailable";
+        return false;
+    }
+    const float sc = (scale > 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    const int c_flag = causal ? 1 : 0;
+    cl_int st = CL_SUCCESS;
+    int ai = 0;
+    st |= impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &mq);
+    st |= impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &mk);
+    st |= impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &mv);
+    st |= impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &mo);
+    st |= impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &M);
+    st |= impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &seq_len);
+    st |= impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &num_q_heads);
+    st |= impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &num_kv_heads);
+    st |= impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &head_dim);
+    st |= impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &pos_offset);
+    st |= impl_->api.clSetKernelArg(k, ai++, sizeof(float), &sc);
+    st |= impl_->api.clSetKernelArg(k, ai++, sizeof(float), &logit_softcap);
+    st |= impl_->api.clSetKernelArg(k, ai++, sizeof(int), &c_flag);
+    const size_t groups_m = (static_cast<size_t>(M) + 3u) / 4u;
+    const size_t local[2] = {64u, 4u};
+    const size_t global[2] = {groups_m * 64u, static_cast<size_t>(num_q_heads) * 4u};
+    st |= impl_->api.clEnqueueNDRangeKernel(impl_->queue, k, 2u, nullptr, global, local, 0u, nullptr, nullptr);
+    if (st != CL_SUCCESS && err_out) {
+        *err_out = "gqa_prefill_flash_causal_dev: enqueue failed rc=" + std::to_string(st);
+    }
+    return st == CL_SUCCESS;
+}
+
+bool NexusOpenClGpu::gqa_prefill_flash_causal_host(const float* q_f32,
+                                                   const float* k_f32,
+                                                   const float* v_f32,
+                                                   float* out_f32,
+                                                   uint32_t M,
+                                                   uint32_t seq_len,
+                                                   uint32_t num_q_heads,
+                                                   uint32_t num_kv_heads,
+                                                   uint32_t head_dim,
+                                                   uint32_t pos_offset,
+                                                   float scale,
+                                                   float logit_softcap,
+                                                   bool causal,
+                                                   bool use_bf16io,
+                                                   std::string* err_out) {
+    if (!impl_->ready || !q_f32 || !k_f32 || !v_f32 || !out_f32 ||
+        M == 0u || seq_len == 0u || num_q_heads == 0u || num_kv_heads == 0u ||
+        (num_q_heads % num_kv_heads) != 0u || head_dim == 0u || head_dim > 256u) {
+        if (err_out) *err_out = "gqa_prefill_flash_causal_host: invalid args or GPU not ready";
+        return false;
+    }
+    const size_t q_cnt = static_cast<size_t>(M) * num_q_heads * head_dim;
+    const size_t kv_cnt = static_cast<size_t>(seq_len) * num_kv_heads * head_dim;
+    uint64_t dq = 0ull, dk = 0ull, dv = 0ull, d_o = 0ull;
+    bool ok = false;
+    if (use_bf16io) {
+        std::vector<uint16_t> qb(q_cnt), kb(kv_cnt), vb(kv_cnt), ob(q_cnt, 0u);
+        auto to_b16 = [](float f) -> uint16_t {
+            uint32_t u = 0u;
+            std::memcpy(&u, &f, 4u);
+            return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
+        };
+        for (size_t i = 0u; i < q_cnt; ++i) qb[i] = to_b16(q_f32[i]);
+        for (size_t i = 0u; i < kv_cnt; ++i) { kb[i] = to_b16(k_f32[i]); vb[i] = to_b16(v_f32[i]); }
+        dq = create_bf16_buffer(q_cnt, qb.data(), err_out);
+        dk = dq ? create_bf16_buffer(kv_cnt, kb.data(), err_out) : 0ull;
+        dv = dk ? create_bf16_buffer(kv_cnt, vb.data(), err_out) : 0ull;
+        d_o = dv ? create_bf16_buffer(q_cnt, nullptr, err_out) : 0ull;
+        if (dq && dk && dv && d_o) {
+            ok = gqa_prefill_flash_causal_dev(dq, dk, dv, d_o, M, seq_len, num_q_heads, num_kv_heads,
+                                              head_dim, pos_offset, scale, logit_softcap, causal, true, err_out) &&
+                 read_bf16_buffer(d_o, 0u, ob.data(), q_cnt);
+            if (ok) {
+                for (size_t i = 0u; i < q_cnt; ++i) {
+                    const uint32_t u = static_cast<uint32_t>(ob[i]) << 16u;
+                    std::memcpy(out_f32 + i, &u, 4u);
+                }
+            }
+        }
+        if (dq) destroy_bf16_buffer(dq);
+        if (dk) destroy_bf16_buffer(dk);
+        if (dv) destroy_bf16_buffer(dv);
+        if (d_o) destroy_bf16_buffer(d_o);
+    } else {
+        dq = create_f32_buffer(q_cnt, q_f32, err_out);
+        dk = dq ? create_f32_buffer(kv_cnt, k_f32, err_out) : 0ull;
+        dv = dk ? create_f32_buffer(kv_cnt, v_f32, err_out) : 0ull;
+        d_o = dv ? create_f32_buffer(q_cnt, nullptr, err_out) : 0ull;
+        if (dq && dk && dv && d_o) {
+            ok = gqa_prefill_flash_causal_dev(dq, dk, dv, d_o, M, seq_len, num_q_heads, num_kv_heads,
+                                              head_dim, pos_offset, scale, logit_softcap, causal, false, err_out) &&
+                 read_f32_buffer(d_o, 0u, out_f32, q_cnt);
+        }
+        if (dq) destroy_buffer(dq);
+        if (dk) destroy_buffer(dk);
+        if (dv) destroy_buffer(dv);
+        if (d_o) destroy_buffer(d_o);
+    }
+    return ok;
 }
 
 bool NexusOpenClGpu::silu_mul_dev(uint64_t d_gate, uint64_t d_up, uint64_t d_out, uint32_t total_elems) {
@@ -15855,6 +16355,191 @@ bool NexusOpenClGpu::run_self_test(std::string* report_out) {
                                   ",bf16_ulp=" + std::to_string(iq_max_ulp) +
                                   ",all_spill=" + std::to_string(gpu.impl_->all_max_private_mem_spill) +
                                   ",vram_delta=" + std::to_string(static_cast<int64_t>(gpu.summary().vram_used_bytes) - static_cast<int64_t>(vram_t42)));
+                        }
+
+                        // ===== v43.0 SUPERNOVA Self-Tests (64x64 Quant Prefill + Causal FlashAttention-2 Prefill) =====
+                        {
+                            const uint64_t vram_t43 = gpu.summary().vram_used_bytes;
+                            const uint32_t pK = 512u, pN = 195u, pNsb = pK / 256u;
+                            std::vector<uint8_t> q4_r, q8_r;
+                            std::vector<float> f4_r, f8_r;
+                            mk_q4_l(pN, pK, 0x4301u, q4_r, f4_r);
+                            mk_q8_l(pN, pK, 0x4302u, q8_r, f8_r);
+                            std::vector<uint8_t> iq2_p(static_cast<size_t>(pN) * pNsb * 66u, 0u);
+                            std::vector<uint8_t> iq3_p(static_cast<size_t>(pN) * pNsb * 110u, 0u);
+                            std::vector<float> fi2_p(static_cast<size_t>(pN) * pK, 0.0f), fi3_p(static_cast<size_t>(pN) * pK, 0.0f);
+                            auto lcg43 = [](uint32_t& s) -> uint32_t { s = s * 1664525u + 1013904223u; return s; };
+                            uint32_t rs42 = 0x55AA1234u, rs43 = 0x77BB5678u;
+                            const uint16_t d42 = f32_to_f16_bits(0.015f), d43 = f32_to_f16_bits(0.008f);
+                            for (uint32_t r = 0u; r < pN; ++r) {
+                                for (uint32_t sb = 0u; sb < pNsb; ++sb) {
+                                    uint8_t* p2 = iq2_p.data() + (static_cast<size_t>(r) * pNsb + sb) * 66u;
+                                    std::memcpy(p2, &d42, 2u);
+                                    for (size_t i = 2u; i < 66u; ++i) p2[i] = static_cast<uint8_t>(lcg43(rs42) >> 24u);
+                                    const float fd2 = kernels::fp16_bits_to_f32(d42);
+                                    for (uint32_t ib = 0u; ib < 8u; ++ib) {
+                                        uint32_t aux[2]{};
+                                        std::memcpy(aux, p2 + 2u + ib * 8u, 8u);
+                                        const float db = fd2 * (0.5f + static_cast<float>(aux[1] >> 28u)) * 0.25f;
+                                        for (uint32_t l = 0u; l < 4u; ++l) {
+                                            const uint64_t g64 = nexus::iq::kIq2XxsGrid[(aux[0] >> (l * 8u)) & 0xFFu];
+                                            const uint8_t sgn = nexus::iq::kSignsIq2Xs[(aux[1] >> (l * 7u)) & 127u];
+                                            for (uint32_t j = 0u; j < 8u; ++j) {
+                                                fi2_p[static_cast<size_t>(r) * pK + sb * 256u + ib * 32u + l * 8u + j] =
+                                                    db * static_cast<float>((g64 >> (j * 8u)) & 0xFFu) * ((sgn & nexus::iq::kMaskIq2Xs[j]) ? -1.0f : 1.0f);
+                                            }
+                                        }
+                                    }
+                                    uint8_t* p3 = iq3_p.data() + (static_cast<size_t>(r) * pNsb + sb) * 110u;
+                                    std::memcpy(p3, &d43, 2u);
+                                    for (size_t i = 2u; i < 110u; ++i) p3[i] = static_cast<uint8_t>(lcg43(rs43) >> 24u);
+                                    const float fd3 = kernels::fp16_bits_to_f32(d43);
+                                    const uint8_t* qs = p3 + 2u; const uint8_t* qh = p3 + 66u;
+                                    const uint8_t* sg = p3 + 74u; const uint8_t* sc = p3 + 106u;
+                                    for (uint32_t ib = 0u; ib < 8u; ++ib) {
+                                        const uint32_t sc4 = (ib & 1u) ? (sc[ib >> 1u] >> 4u) : (sc[ib >> 1u] & 0x0Fu);
+                                        const float db = fd3 * static_cast<float>(1u + 2u * sc4);
+                                        for (uint32_t l = 0u; l < 4u; ++l) {
+                                            const uint32_t idx1 = static_cast<uint32_t>(qs[ib * 8u + 2u * l + 0u]) | ((static_cast<uint32_t>(qh[ib]) << (8u - 2u * l)) & 256u);
+                                            const uint32_t idx2 = static_cast<uint32_t>(qs[ib * 8u + 2u * l + 1u]) | ((static_cast<uint32_t>(qh[ib]) << (7u - 2u * l)) & 256u);
+                                            const uint32_t g1 = nexus::iq::kIq3SGrid[idx1], g2 = nexus::iq::kIq3SGrid[idx2];
+                                            const uint8_t sgn = sg[ib * 4u + l];
+                                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                                const size_t base = static_cast<size_t>(r) * pK + sb * 256u + ib * 32u + l * 8u;
+                                                fi3_p[base + j] = db * static_cast<float>((g1 >> (j * 8u)) & 0xFFu) * ((sgn & nexus::iq::kMaskIq2Xs[j]) ? -1.0f : 1.0f);
+                                                fi3_p[base + j + 4u] = db * static_cast<float>((g2 >> (j * 8u)) & 0xFFu) * ((sgn & nexus::iq::kMaskIq2Xs[j + 4u]) ? -1.0f : 1.0f);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            bool p_ok = gpu.put_tensor_quant(1001ull, 2, q4_r.data(), q4_r.size(), pN, pK, &err) &&
+                                        gpu.put_tensor_quant(1002ull, 8, q8_r.data(), q8_r.size(), pN, pK, &err) &&
+                                        gpu.put_tensor_quant(1003ull, 16, iq2_p.data(), iq2_p.size(), pN, pK, &err) &&
+                                        gpu.put_tensor_quant(1004ull, 21, iq3_p.data(), iq3_p.size(), pN, pK, &err);
+                            float p_max_f32 = 0.0f, p_max_b16_err = 0.0f, p_ulp_yref = 0.0f, p_ulp_yg = 0.0f;
+                            uint32_t p_max_ulp = 0u, p_ulp_tid = 0u, p_ulp_m = 0u;
+                            for (uint32_t M : {64u, 128u}) {
+                                std::vector<float> xf(static_cast<size_t>(M) * pK);
+                                std::vector<uint16_t> xb(xf.size());
+                                for (size_t i = 0u; i < xf.size(); ++i) {
+                                    xf[i] = std::sin(static_cast<float>(i) * 0.031f) * 0.25f;
+                                    uint32_t u = 0u; std::memcpy(&u, &xf[i], 4u);
+                                    xb[i] = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
+                                    uint32_t ub = static_cast<uint32_t>(xb[i]) << 16u;
+                                    std::memcpy(&xf[i], &ub, 4u);
+                                }
+                                auto chk_p = [&](uint64_t tid, const std::vector<float>& wr) {
+                                    std::vector<float> yref(static_cast<size_t>(M) * pN, 0.0f), yg(yref.size(), 0.0f);
+                                    std::vector<uint16_t> ygb(yref.size(), 0u);
+                                    for (uint32_t m = 0u; m < M; ++m) {
+                                        for (uint32_t r = 0u; r < pN; ++r) {
+                                            double acc = 0.0;
+                                            for (uint32_t k = 0u; k < pK; ++k) acc += static_cast<double>(xf[static_cast<size_t>(m) * pK + k]) * wr[static_cast<size_t>(r) * pK + k];
+                                            yref[static_cast<size_t>(m) * pN + r] = static_cast<float>(acc);
+                                        }
+                                    }
+                                    p_ok = p_ok && gpu.linear_quant_host(tid, xf.data(), yg.data(), M, pN, pK, &err);
+                                    if (p_ok) p_max_f32 = std::max(p_max_f32, max_abs(yref, yg));
+                                    p_ok = p_ok && gpu.linear_quant_host_bf16io(tid, xb.data(), ygb.data(), M, pN, pK, &err);
+                                    if (p_ok) {
+                                        for (size_t i = 0u; i < ygb.size(); ++i) {
+                                            uint32_t bu = static_cast<uint32_t>(ygb[i]) << 16u;
+                                            float bf = 0.0f; std::memcpy(&bf, &bu, 4u);
+                                            p_max_b16_err = std::max(p_max_b16_err, std::fabs(yref[i] - bf));
+                                            uint32_t ru = 0u; std::memcpy(&ru, &yref[i], 4u);
+                                            const uint16_t rb16 = static_cast<uint16_t>((ru + 0x7FFFu + ((ru >> 16u) & 1u)) >> 16u);
+                                            const uint32_t du = (ygb[i] >= rb16) ? (ygb[i] - rb16) : (rb16 - ygb[i]);
+                                            if (du > p_max_ulp) {
+                                                p_max_ulp = du; p_ulp_yref = yref[i]; p_ulp_yg = yg[i];
+                                                p_ulp_tid = static_cast<uint32_t>(tid); p_ulp_m = M;
+                                            }
+                                        }
+                                    }
+                                };
+                                chk_p(1001ull, f4_r);
+                                chk_p(1002ull, f8_r);
+                                chk_p(1003ull, fi2_p);
+                                chk_p(1004ull, fi3_p);
+                            }
+                            for (uint64_t t : {1001ull, 1002ull, 1003ull, 1004ull}) gpu.remove_quant_tensor(t);
+                            check("opencl_v43_prefill_64x64_q4_q8_iq2_iq3_M64_M128_zero_spill",
+                                  p_ok && p_max_f32 < 1e-3f && p_max_b16_err < 0.05f &&
+                                  gpu.impl_->all_max_private_mem_spill == 0ull &&
+                                  gpu.impl_->quant_max_private_mem_spill == 0ull &&
+                                  gpu.summary().vram_used_bytes == vram_t43,
+                                  "f32_err=" + std::to_string(p_max_f32) +
+                                  ",bf16_err=" + std::to_string(p_max_b16_err) +
+                                  ",bf16_ulp=" + std::to_string(p_max_ulp) +
+                                  "(tid=" + std::to_string(p_ulp_tid) + ",M=" + std::to_string(p_ulp_m) +
+                                  ",yref=" + std::to_string(p_ulp_yref) + ",yg=" + std::to_string(p_ulp_yg) + ")" +
+                                  ",all_spill=" + std::to_string(gpu.impl_->all_max_private_mem_spill) +
+                                  ",quant_spill=" + std::to_string(gpu.impl_->quant_max_private_mem_spill) +
+                                  ",vram_delta=" + std::to_string(static_cast<int64_t>(gpu.summary().vram_used_bytes) - static_cast<int64_t>(vram_t43)));
+                        }
+                        {
+                            const uint64_t vram_fa = gpu.summary().vram_used_bytes;
+                            const uint32_t fM = 64u, fSeq = 128u, fQh = 4u, fKvh = 2u, fD = 64u, fPos = 64u;
+                            const float fScale = 1.0f / std::sqrt(static_cast<float>(fD));
+                            std::vector<float> q(static_cast<size_t>(fM) * fQh * fD), k(static_cast<size_t>(fSeq) * fKvh * fD), v(static_cast<size_t>(fSeq) * fKvh * fD);
+                            for (size_t i = 0u; i < q.size(); ++i) q[i] = bf16_u16_to_f32(f32_to_bf16_u16(std::sin(static_cast<float>(i) * 0.029f) * 0.4f));
+                            for (size_t i = 0u; i < k.size(); ++i) k[i] = bf16_u16_to_f32(f32_to_bf16_u16(std::cos(static_cast<float>(i) * 0.017f) * 0.4f));
+                            for (size_t i = 0u; i < v.size(); ++i) v[i] = bf16_u16_to_f32(f32_to_bf16_u16(std::sin(static_cast<float>(i) * 0.023f) * 0.35f));
+                            bool fa_ok = true;
+                            float fa_ef = 0.0f, fa_eb = 0.0f;
+                            for (int causal_i : {1, 0}) {
+                                for (float softcap : {0.0f, 30.0f}) {
+                                    std::vector<float> oref(q.size(), 0.0f), of(q.size(), 0.0f), ob(q.size(), 0.0f);
+                                    for (uint32_t m = 0u; m < fM; ++m) {
+                                        const uint32_t q_pos = fPos + m;
+                                        for (uint32_t qh = 0u; qh < fQh; ++qh) {
+                                            const uint32_t kvh = qh / (fQh / fKvh);
+                                            const uint32_t lim = (causal_i != 0) ? std::min<uint32_t>(fSeq, q_pos + 1u) : fSeq;
+                                            std::vector<double> lg(lim);
+                                            double mx = -1e30;
+                                            for (uint32_t t = 0u; t < lim; ++t) {
+                                                double d = 0.0;
+                                                for (uint32_t c = 0u; c < fD; ++c) {
+                                                    d += static_cast<double>(q[(static_cast<size_t>(m) * fQh + qh) * fD + c]) *
+                                                         static_cast<double>(k[(static_cast<size_t>(t) * fKvh + kvh) * fD + c]);
+                                                }
+                                                double s = d * fScale;
+                                                if (softcap > 0.0f) s = static_cast<double>(softcap) * std::tanh(s / static_cast<double>(softcap));
+                                                lg[t] = s;
+                                                if (s > mx) mx = s;
+                                            }
+                                            double ls = 0.0;
+                                            for (uint32_t t = 0u; t < lim; ++t) { lg[t] = std::exp(lg[t] - mx); ls += lg[t]; }
+                                            for (uint32_t c = 0u; c < fD; ++c) {
+                                                double a = 0.0;
+                                                for (uint32_t t = 0u; t < lim; ++t) {
+                                                    a += lg[t] * static_cast<double>(v[(static_cast<size_t>(t) * fKvh + kvh) * fD + c]);
+                                                }
+                                                oref[(static_cast<size_t>(m) * fQh + qh) * fD + c] = static_cast<float>(a / ls);
+                                            }
+                                        }
+                                    }
+                                    fa_ok = fa_ok &&
+                                            gpu.gqa_prefill_flash_causal_host(q.data(), k.data(), v.data(), of.data(),
+                                                                              fM, fSeq, fQh, fKvh, fD, fPos, fScale, softcap,
+                                                                              causal_i != 0, false, &err) &&
+                                            gpu.gqa_prefill_flash_causal_host(q.data(), k.data(), v.data(), ob.data(),
+                                                                              fM, fSeq, fQh, fKvh, fD, fPos, fScale, softcap,
+                                                                              causal_i != 0, true, &err);
+                                    if (fa_ok) {
+                                        fa_ef = std::max(fa_ef, max_abs(oref, of));
+                                        fa_eb = std::max(fa_eb, max_abs(oref, ob));
+                                    }
+                                }
+                            }
+                            check("opencl_v43_prefill_flash_causal_f32_bf16_M64_seq128",
+                                  fa_ok && fa_ef < 1e-4f && fa_eb < 0.02f &&
+                                  gpu.impl_->all_max_private_mem_spill == 0ull &&
+                                  gpu.summary().vram_used_bytes == vram_fa,
+                                  "f32_err=" + std::to_string(fa_ef) +
+                                  ",bf16_err=" + std::to_string(fa_eb) +
+                                  ",all_spill=" + std::to_string(gpu.impl_->all_max_private_mem_spill) +
+                                  ",vram_delta=" + std::to_string(static_cast<int64_t>(gpu.summary().vram_used_bytes) - static_cast<int64_t>(vram_fa)));
                         }
                     }
                 }

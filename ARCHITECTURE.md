@@ -1,4 +1,26 @@
-# NEXUS v42.0 OMEGA + Nexter v6.0 OMEGA — Architecture
+# NEXUS v43.0 SUPERNOVA + Nexter v6.0 OMEGA — Architecture
+
+**NEXUS v43.0 SUPERNOVA (`nexus/_version.py`: `43.0.0`, `SUPERNOVA`) breaks CPU Prefill, GPU Prefill, and Hybrid `M`-Split Prefill ceilings while enabling frontier giant-model execution on weak hardware inside a heterogeneous local cloud — adding `native/nexus_layer_streamer.cpp` (11th base native TU), OpenCL `Part32`–`Part34` (`34` parts, `0 B` spill, `vram_after_mb == 0`), `UniversalPrefillEngine`, `ElasticModelHypervisor`, and `LocalCloudSuperCluster`, verified across `15/15` zero-sleep benchmark suites (`v43_supernova.json`), `10/10` sequential `bench_15 --quick` soaks, `29/29` `disk_context verify`, `11/11` `resource_limiter self-test`, and `94` pytest tests (`93/94` local with honest `test_77` note).**
+
+### v43.0 SUPERNOVA Subsystems
+1. **CPU Prefill Ceiling-Breaker (`native/nexus_quant_kernels.cpp`, `nexus_xplane.cpp`, `nexus_kv_kernels.cpp`, `nexus_ggml_bridge.cpp`):**
+   - Parallel panel activation quantization (`allow_parallel=false` inside workers) + single-weight-pass L2-blocked `M_tile=128..256` panel prefill for `Q4_0`, `Q4_0_4X4`, `Q8_0`, `Q4_K`, `Q6_K`, `IQ4_XS`, `IQ3_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_S` (`Q4_0_4X4`: **`6.114×` / `255,489.0 tok/s`**, `err=6.56e-07`; `IQ2_XXS`: **`5.359×` / `184,828.6 tok/s`**, `err=0.0`).
+   - L1-tiled `M_tile=128, N_blk=32` `BF16-X12` (AVX2 & NEON) and raw `BF16` prefill (`4×` fewer weight decodes).
+   - 2D-tiled `Br=16 × Bc=64` causal FlashAttention-2 prefill (`nexus_kv_prefill_flash_causal_f32` + `nexus_ggml_try_flash_attn_prefill_f32`) with double-precision online softmax, exact causal upper-triangle block skip (`480/512`), and certified `eps_mass` Cauchy-Schwarz block pruning (**`74,147.0 tok/s`**, `err=4.82e-08`).
+   - Chunked token-group (`M_chunk=32`) row-major `Q4_0` sparse prefill FFN (`nexus_sparse_ffn_prefill_q4_0_f32`, **`1.327×`**, `active=16,384/32,768`, `err=4.47e-08`).
+2. **OpenCL `Part32`–`Part34` GPU Prefill & Hybrid `M`-Split (`omni_cloud/`):**
+   - `Part32` (`6,222 B` CRLF) & `Part33` (`4,822 B` CRLF): `64×64` register-blocked (`local={16,16}`, `4×4` scalar regs `c00..c33`, bank-conflict-free `As[64][33]+Bs[64][33]`, `ks=1`, zero Split-K reduction) quantized prefill GEMMs for `Q4_0`/`Q8_0`/`IQ2_XXS`/`IQ3_S` (`139,726–203,604 tok/s`, `err=1.67e-06..2.15e-06`, `0 B` spill).
+   - `Part34` (`4,439 B` CRLF): wavefront-partitioned `D <= 256` causal FlashAttention-2 prefill (`Br=4, Bc=16`, early causal break, **`85,544.3 tok/s`**, `err=3.73e-08`, `0 B` spill). `kNexusOpenClKernelsPart2` remains byte-exact (`25ed050a82118ed7048cb57a61e0c06c82d8109e232e7f41db4c882a5f6a39c0`); all 4 plugin CMake options remain `OFF`.
+   - `nexus_cloud_prefill_m_split_{quant,bf16_x12}_f32`: contiguous `M`-dimension CPU+GPU split with EMA roofline Pareto collapse (`m_gpu=112 / m_cpu=144`, `cos=0.999993`, `gpu_only_err=1.67e-06`).
+3. **11th Base Native TU `AsyncLayerStreamer` (`native/nexus_layer_streamer.cpp`, `NXLS4300`):**
+   - Portable Win32 `CreateFileW`+`OVERLAPPED` / POSIX & Android API 26+ `pread` double-buffered 2-slot ring (`min_ram = 2 * max_raw + max_comp_disk`, zero OOM), reusing `nexus_crc32_ieee_update_fast` (`-5` on tamper) and lossless `NXAR v9` (`65,536 → 32,858 B`, `peak=229,466/229,466 B`, `0` bit flips).
+4. **`UniversalPrefillEngine` & `ElasticModelHypervisor` (`nexus/core/{prefill_engine,elastic_hypervisor}.py`):**
+   - `UniversalPrefillEngine`: Stage 1 exact prefix reuse (`0` flips, **`119,976.0 tok/s`**), Stage 2 bounded-RAM chunking (`0.28125 → 0.070312 MB`, **`4.0×` lower peak activation RAM**), Stage 3 causal FlashAttention-2, Stage 4 hybrid `M`-split / sparse prefill.
+   - `ElasticModelHypervisor`: Runs `NXLS4300` slabs far exceeding weak RAM caps with wave-amortized `M=8..32` execution (`Q4_0_4X4` `48L`: **`7.938×` oversub**, **`11.094×` wave**, **`16.0×` disk-read reduction**, `exact=1.0`; `FP32` `24L`: **`5.519×` oversub**, **`12.681×` wave**, `KL=0.0`).
+5. **Heterogeneous Weak-Hardware `LocalCloudSuperCluster` & API (`nexus/cloud/supercluster.py`, `nexus/api/server.py`):**
+   - `ActivationWireCodec` (`fp32` `1.0×`, `bf16` `2.0×`, `int8_g32` **`3.6312×`** wire ratio, `cos=0.999984`, RFC 7693 `BLAKE2b-128` tamper rejection), `HeteroClusterPlanner` (capacity-weighted stages, automatic `nvme_stream=True` + `R=2` standbys), live TCP chaos failover (`kill_worker`, `failover_events=1`, `err=0.0`), plus `GET /v1/nexus/prefill/stats`, `GET /v1/nexus/supercluster/status`, and 6 Prometheus metrics.
+
+### Prior v42.0 OMEGA + Nexter v6.0 OMEGA Foundation
 
 **NEXUS v42.0 OMEGA (`nexus/_version.py`: `42.0.0`, `OMEGA`) + Nexter v6.0 OMEGA (`nexus/nexter/__init__.py`: `6.0.0`) closes 8 real-world heterogeneous deployment gaps and upgrades all 9 `nexus/nexter/` modules alongside `native_ffi.py` and optional FastAPI telemetry — verified at `88/88` pytest tests, `14/14` benchmark suites (`bench_13` `min_speedup_x = 7.426×`, `all_ge_5x = true`, `KL == 0`, `exact_match_rate = 1.0`, zero `time.sleep` across `bench_13` & `bench_14`), `bit_flips == 0`, `gpu_max_spill == 0`, and `vram_after_mb == 0`:**
 

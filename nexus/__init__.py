@@ -1,4 +1,4 @@
-"""NEXUS v42.0 OMEGA — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v43.0 SUPERNOVA — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -81,6 +81,16 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AdaptiveSpecRouter": (".core.spec_router", "AdaptiveSpecRouter"),
     "SpecStrategy": (".core.spec_router", "SpecStrategy"),
     "PrefixSlotVault": ("disk_context", "PrefixSlotVault"),
+    # v43.0 SUPERNOVA lazy exports
+    "UniversalPrefillEngine": (".core.prefill_engine", "UniversalPrefillEngine"),
+    "PrefillResult": (".core.prefill_engine", "PrefillResult"),
+    "ElasticModelHypervisor": (".core.elastic_hypervisor", "ElasticModelHypervisor"),
+    "NativeLayerStreamer": (".native_ffi", "NativeLayerStreamer"),
+    "LocalCloudSuperCluster": (".cloud.supercluster", "LocalCloudSuperCluster"),
+    "HeteroClusterPlanner": (".cloud.supercluster", "HeteroClusterPlanner"),
+    "WeakNodeProfile": (".cloud.supercluster", "WeakNodeProfile"),
+    "ActivationWireCodec": (".cloud.supercluster", "ActivationWireCodec"),
+    "StagePlacementPlan": (".cloud.supercluster", "StagePlacementPlan"),
 }
 
 
@@ -182,4 +192,14 @@ __all__ = [
     "AdaptiveSpecRouter",
     "SpecStrategy",
     "PrefixSlotVault",
+    # v43.0 SUPERNOVA exports
+    "UniversalPrefillEngine",
+    "PrefillResult",
+    "ElasticModelHypervisor",
+    "NativeLayerStreamer",
+    "LocalCloudSuperCluster",
+    "HeteroClusterPlanner",
+    "WeakNodeProfile",
+    "ActivationWireCodec",
+    "StagePlacementPlan",
 ]

@@ -62,7 +62,8 @@ cl /nologo /std:c++20 /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /arch:AVX2 /DNEXUS_BUIL
    "%SCRIPT_DIR%nexus_kv_kernels.cpp" "%SCRIPT_DIR%nexus_nexter.cpp" ^
    "%SCRIPT_DIR%nexus_guard.cpp" "%SCRIPT_DIR%nexus_ggml_bridge.cpp" ^
    "%SCRIPT_DIR%nexus_sam.cpp" "%SCRIPT_DIR%nexus_vision.cpp" ^
-   "%SCRIPT_DIR%nexus_moe_hypervisor.cpp" "%SCRIPT_DIR%nexus_ssm_spec.cpp" !EXTRA_OBJS! Synchronization.lib ^
+   "%SCRIPT_DIR%nexus_moe_hypervisor.cpp" "%SCRIPT_DIR%nexus_ssm_spec.cpp" ^
+   "%SCRIPT_DIR%nexus_layer_streamer.cpp" !EXTRA_OBJS! Synchronization.lib ^
    /Fo:"%BUILD_DIR%\\" ^
    /Fe:"%BUILD_DIR%\nexus_core.dll"
 if errorlevel 1 exit /b %errorlevel%

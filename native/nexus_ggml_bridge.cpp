@@ -1919,4 +1919,80 @@ NEXUS_API int32_t nexus_ggml_try_flash_attn_paged_f32(
     return rc;
 }
 
+/* ============================================================================
+ * NEXUS v43.0 SUPERNOVA: Direct GGML 2D-Tiled Causal FlashAttention-2 Prefill
+ * ============================================================================ */
+
+NEXUS_API int32_t nexus_kv_prefill_flash_causal_f32(
+    const float* q_f32,
+    const void* k_data,
+    const void* v_data,
+    int32_t kv_dtype,
+    const uint16_t* k_scales_f16_or_null,
+    const uint16_t* v_scales_f16_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t seq_len,
+    uint32_t head_dim,
+    uint32_t pos_offset,
+    const int64_t* q_positions_or_null,
+    float scale,
+    float logit_softcap,
+    int32_t causal,
+    float eps_mass,
+    const float* k_block_means_or_null,
+    const float* k_block_radii_or_null,
+    float* out_f32,
+    uint64_t* out_blocks_total_or_null,
+    uint64_t* out_blocks_kept_or_null);
+
+NEXUS_API int32_t nexus_ggml_try_flash_attn_prefill_f32(
+    const float* q_f32,
+    const void* k_data,
+    const void* v_data,
+    int32_t kv_dtype,
+    const uint16_t* k_scales_f16_or_null,
+    const uint16_t* v_scales_f16_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t seq_len,
+    uint32_t head_dim,
+    uint32_t pos_offset,
+    const int64_t* q_positions_or_null,
+    float scale,
+    float logit_softcap,
+    int32_t causal,
+    float eps_mass,
+    const float* k_block_means_or_null,
+    const float* k_block_radii_or_null,
+    float* out_f32,
+    uint64_t* out_blocks_total_or_null,
+    uint64_t* out_blocks_kept_or_null
+) {
+    if (kv_dtype < 0 || kv_dtype > 2) {
+        return 0;
+    }
+    if (kv_dtype == 2 && (head_dim % 32u) != 0u) {
+        return 0;
+    }
+    if (!q_f32 || !k_data || !v_data || !out_f32 ||
+        num_q_heads == 0u || num_kv_heads == 0u || num_q_tokens == 0u || head_dim == 0u ||
+        num_q_heads < num_kv_heads || (num_q_heads % num_kv_heads) != 0u ||
+        ((k_scales_f16_or_null == nullptr) != (v_scales_f16_or_null == nullptr)) ||
+        ((k_block_means_or_null == nullptr) != (k_block_radii_or_null == nullptr)) ||
+        !std::isfinite(scale) || !std::isfinite(logit_softcap) || logit_softcap < 0.0f) {
+        return -1;
+    }
+    const int32_t rc = nexus_kv_prefill_flash_causal_f32(
+        q_f32, k_data, v_data, kv_dtype,
+        k_scales_f16_or_null, v_scales_f16_or_null,
+        num_q_heads, num_kv_heads, num_q_tokens, seq_len, head_dim,
+        pos_offset, q_positions_or_null, scale, logit_softcap, causal,
+        eps_mass, k_block_means_or_null, k_block_radii_or_null,
+        out_f32, out_blocks_total_or_null, out_blocks_kept_or_null);
+    return (rc < 0) ? rc : 1;
+}
+
 } // extern "C"

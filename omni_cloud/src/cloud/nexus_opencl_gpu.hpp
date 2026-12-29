@@ -429,6 +429,38 @@ public:
                            uint32_t M, uint32_t pos_start,
                            uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
                            uint32_t max_seq) override;
+    // v43.0 SUPERNOVA: 2D-Tiled Causal FlashAttention-2 Prefill (FP32 & BF16-IO).
+    // Layout: Q[M, num_q_heads, D], K[seq_len, num_kv_heads, D], V[seq_len, num_kv_heads, D], O[M, num_q_heads, D].
+    bool gqa_prefill_flash_causal_dev(uint64_t d_q_buf,
+                                      uint64_t d_k_buf,
+                                      uint64_t d_v_buf,
+                                      uint64_t d_out_buf,
+                                      uint32_t M,
+                                      uint32_t seq_len,
+                                      uint32_t num_q_heads,
+                                      uint32_t num_kv_heads,
+                                      uint32_t head_dim,
+                                      uint32_t pos_offset,
+                                      float scale,
+                                      float logit_softcap,
+                                      bool causal,
+                                      bool use_bf16io,
+                                      std::string* err_out = nullptr);
+    bool gqa_prefill_flash_causal_host(const float* q_f32,
+                                       const float* k_f32,
+                                       const float* v_f32,
+                                       float* out_f32,
+                                       uint32_t M,
+                                       uint32_t seq_len,
+                                       uint32_t num_q_heads,
+                                       uint32_t num_kv_heads,
+                                       uint32_t head_dim,
+                                       uint32_t pos_offset,
+                                       float scale,
+                                       float logit_softcap,
+                                       bool causal,
+                                       bool use_bf16io,
+                                       std::string* err_out = nullptr);
     bool silu_mul_dev(uint64_t d_gate_buf, uint64_t d_up_buf, uint64_t d_out_buf, uint32_t total_elems) override;
     bool add_inplace_dev(uint64_t d_dst_buf, uint64_t d_src_buf, uint32_t total_elems) override;
     bool argmax_rows_dev(uint64_t d_logits_buf, uint32_t M, uint32_t V, int32_t* out_ids) override;

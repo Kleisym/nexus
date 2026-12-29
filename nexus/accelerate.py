@@ -1,4 +1,4 @@
-"""Flagship one-line universal acceleration API for NEXUS v32.0 AETHER.
+"""Flagship one-line universal acceleration API for NEXUS v43.0 SUPERNOVA.
 
 Performs pure structural modality auto-detection (no model names!) across:
   - ONNX Runtime sessions / `.onnx` paths -> `NexusOnnxAccelerator`
@@ -423,6 +423,9 @@ class AcceleratedModel:
     active_features: list[str] = field(default_factory=list)
     file_info: Optional[dict[str, Any]] = None
     architecture_profile: Optional[dict[str, Any]] = None
+    prefill_mode: str = "auto"
+    weak_hw_streaming: bool = False
+    ram_budget_mb: Optional[float] = None
     _runtime: Any = field(default=None, init=False, repr=False)
     _runtime_factory: Any = field(default=None, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
@@ -497,6 +500,9 @@ class AcceleratedModel:
             "native_available": bool(native_available),
             "cloud_available": bool(cloud_available),
             "native_isa": isa_name(),
+            "prefill_mode": self.prefill_mode,
+            "weak_hw_streaming": bool(self.weak_hw_streaming),
+            "ram_budget_mb": self.ram_budget_mb,
         }
         if self.accelerator is not None:
             if hasattr(self.accelerator, "report") and callable(self.accelerator.report):
@@ -555,6 +561,9 @@ def accelerate(
     disk_context: Any = None,
     ram_pages: Optional[int] = None,
     device: str = "auto",
+    prefill_mode: str = "auto",
+    weak_hw_streaming: bool = False,
+    ram_budget_mb: Optional[float] = None,
     **kwargs: Any,
 ) -> AcceleratedModel:
     """Wrap any PyTorch model, ONNX session, or checkpoint path in one line."""
@@ -566,6 +575,16 @@ def accelerate(
     valid_dev = ("auto", "cpu", "cuda", "mps", "rocm", "opencl")
     if eff_device not in valid_dev:
         raise ValueError(f"Unsupported device {device!r}; choose from {valid_dev}")
+    eff_prefill_mode = str(prefill_mode or "auto").strip().lower()
+    valid_prefill = ("auto", "exact", "flash", "hybrid", "sparse")
+    if eff_prefill_mode not in valid_prefill:
+        raise ValueError(f"Unsupported prefill_mode {prefill_mode!r}; choose from {valid_prefill}")
+    eff_weak_hw_streaming = bool(weak_hw_streaming)
+    eff_ram_budget_mb: Optional[float] = None
+    if ram_budget_mb is not None:
+        eff_ram_budget_mb = float(ram_budget_mb)
+        if eff_ram_budget_mb <= 0.0:
+            raise ValueError(f"ram_budget_mb must be positive when provided, got {ram_budget_mb!r}")
 
     # Auto-honor resource_limiter env vars when args are omitted/"auto".
     env_tiers = os.environ.get("NEXUS_CLOUD_ENDPOINTS", "").strip()
@@ -592,10 +611,13 @@ def accelerate(
         eff_disk_arg = env_dc_dir if env_dc_dir else True
 
     profile = DeviceProfile.resolve(device_profile)
-    if env_ram_mb is not None or env_vram_mb is not None:
+    cap_ram_mb: Optional[float] = float(env_ram_mb) if env_ram_mb is not None else None
+    if eff_ram_budget_mb is not None:
+        cap_ram_mb = eff_ram_budget_mb if cap_ram_mb is None else min(cap_ram_mb, eff_ram_budget_mb)
+    if cap_ram_mb is not None or env_vram_mb is not None:
         profile = replace(
             profile,
-            ram_gb=min(float(profile.ram_gb), float(env_ram_mb) / 1024.0) if env_ram_mb is not None else profile.ram_gb,
+            ram_gb=min(float(profile.ram_gb), cap_ram_mb / 1024.0) if cap_ram_mb is not None else profile.ram_gb,
             vram_gb=min(float(profile.vram_gb), float(env_vram_mb) / 1024.0) if env_vram_mb is not None else profile.vram_gb,
         )
     modality = _detect_modality(model, mode)
@@ -797,6 +819,10 @@ def accelerate(
         features.append(f"core_policy_{env_core_policy}")
     if eff_device != "auto":
         features.append(f"device_{eff_device}")
+    if eff_prefill_mode != "auto":
+        features.append(f"prefill_{eff_prefill_mode}")
+    if eff_weak_hw_streaming:
+        features.append("weak_hw_streaming")
     if native_available:
         features.append(f"native_{isa_name()}")
     if cloud_available:
@@ -822,6 +848,9 @@ def accelerate(
         active_features=features,
         file_info=file_info,
         architecture_profile=architecture_profile,
+        prefill_mode=eff_prefill_mode,
+        weak_hw_streaming=eff_weak_hw_streaming,
+        ram_budget_mb=eff_ram_budget_mb,
     )
     if str(eff_tiers or "").strip().lower() not in ("", "none", "local"):
         handle._runtime_factory = _runtime_factory

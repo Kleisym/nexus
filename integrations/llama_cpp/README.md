@@ -1,4 +1,6 @@
-# NEXUS v42.0 OMEGA — `llama.cpp` / `ggml` Integration Guide
+# NEXUS v43.0 SUPERNOVA — `llama.cpp` / `ggml` Integration Guide
+
+> **v43.0 SUPERNOVA (`43.0.0`) Additions:** Adds `nexus_ggml_try_flash_attn_prefill_f32` (`Br=16 × Bc=64` 2D-tiled causal FlashAttention-2 prefill with double-precision online softmax, exact causal upper-triangle block skip, and certified `eps_mass` Cauchy-Schwarz block pruning; `74,147.0 tok/s`, `err=4.82e-08` in [`v43_supernova.json`](../../bench/results/v43_supernova.json)), row-major `nexus_sparse_ffn_prefill_q4_0_f32` (`1.327×`, `err=4.47e-08`), parallel L2-blocked `M_tile=128..256` CPU prefill (`Q4_0_4X4` **`6.114×` / `255,489.0 tok/s`**, `IQ2_XXS` **`5.359×` / `184,828.6 tok/s`**), and the 11th base native TU `native/nexus_layer_streamer.cpp` (`NXLS4300` double-buffered NVMe layer streaming for weak-RAM devices, `NXAR v9` `65,536B → 32,858B`, CRC32 tamper OK). Both `nexus_tests.exe` and `ggml_nexus_integration_test.exe` passed on MSVC 2022 (`11` base + `2` ISA TUs).
 
 This directory provides a lightweight, vendor-neutral C/C++ bridge (`ggml_nexus_bridge`) that drops `nexus_core` kernels into `llama.cpp` / `ggml` with clean automatic fallback to `ggml-cpu`.
 

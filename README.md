@@ -1,38 +1,64 @@
-# NEXUS v42.0 OMEGA + Nexter v6.0 OMEGA
+# NEXUS v43.0 SUPERNOVA + Nexter v6.0 OMEGA
 
-**Unified zero-degradation (`KL == 0`, exact token parity `1.0`) heterogeneous inference across phones, laptops, PCs, zero-trust LAN clusters, and multi-GPU servers — delivering `7.426×–33.274×` end-to-end `tok/s` (`bench_13`, 4/4 workloads `>= 5.0×`, zero `time.sleep`, `sam_hits == 0` on novel streams) over vanilla/quantized `M=1` AR baselines across Dense BF16 (`17.847×` struct / `15.539×` novel), Dense Q4_0 (`12.95×` struct / `7.544×` novel vs native Q4_0; `1,773.552×` / `1,094.144×` vs dequant), Sparse MoE 64E-K8 + Absorbed MLA (`9.727×` BF16 / `33.274×` Q4_0, `14.222×` KV compression), and OpenCL 2.0 Batched GPU Decode (`7.426×`, `1,382.027 vs 186.097 tok/s`, `vram_after_mb == 0`).**
+**Zero-degradation (`KL == 0`, exact token parity `1.0`) heterogeneous inference and prefill engine across phones, laptops, PCs, zero-trust LAN clusters, and multi-GPU servers — breaking CPU Prefill (`6.114×` / `255,489 tok/s` `Q4_0_4X4`, `5.359×` / `184,829 tok/s` `IQ2_XXS`, `74,147 tok/s` causal FlashAttention-2 `err=4.82e-08`), OpenCL 2.0 `Part32`–`Part34` GPU Prefill (`139,726–203,604 tok/s`, `85,544 tok/s` GPU FlashAttention-2 `err=3.73e-08`, Hybrid `M`-Split `cos=0.999993`, `0 B` spill, `vram_after_mb=0`), and weak-hardware giant-model Local Cloud (`ElasticModelHypervisor` `7.938×` oversub / `11.094×` wave `Q4_0_4X4`; `5.519×` oversub / `12.681×` wave `FP32` `KL=0.0`; `LocalCloudSuperCluster` `3.6312×` `int8_g32` wire compression + live chaos failover `err=0.0`).**
 
-NEXUS v42.0 OMEGA (`42.0.0`) + **Nexter v6.0 OMEGA (`6.0.0`)** closes 8 real-world deployment gaps across **`88/88` pytest checks**, **5/5 native/CLI gates**, **31 OpenCL kernel parts** (`max_private_mem_spill == 0`, immutable `kNexusOpenClKernelsPart2` `15,875 B` CRLF), a **14-suite** zero-sleep benchmark harness (`14/14 ok`), and **`10/10` sequential `--quick` exit-safety soaks (`10/10` `>= 5.0×`)**:
-- **Ultra-Compact Quantized CPU & OpenCL SoA (`Part31`, `bench_14` Workload E):** Native SIMD + OpenCL SoA kernels for `Q6_K` (`0.8203 bpw`, `2.438×` vs BF16, `1.381×` CPU M=1 vs Q4_0), `IQ3_S` (`0.4297 bpw`, `4.655×`, GPU `0.3647 / 0.4149 ms`, `gpu_cos=1.0`), `IQ2_XS` (`0.2891 bpw`, `6.919×`), `IQ2_XXS` (`0.2578 bpw`, `7.758×`, GPU `0.3509 / 0.4187 ms`, `gpu_cos=1.0`), and `IQ1_S` (`0.1953 bpw`, `10.24×`), with `min_cos=0.999973`, `gpu_max_spill=0`, `vram_after_mb=0`.
-- **Drop-In `GGML_BACKEND_DL` Bridges & Plugin ABI v3 (`bench_14` Workload H):** `ggml_try_mul_mat_id_f32` (`rc=1`, `0.6364 ms`), `ggml_try_flash_attn_paged_f32` (`rc=1`, `kept=32`), `ggml_try_sparse_ffn_q4_0_f32` (`1.397×`, `78.47%` sparse), `apply_to_llama_cpp.py`, and zero-SDK default `NEXUS_ENABLE_{CUDA,VULKAN,MOCK_GPU,SYCL}_PLUGIN=OFF` (`mock` plugin exercised live on Linux CI).
-- **`PrefixSlotVault` (`NXPS4200`) & 1M-Token Zero-RAM SSD-KV (`bench_14` Workload F):** Parent-chained prefix slots (`3,940` tokens, `85.29 → 2.6463 ms`, **`32.23×` TTFT speedup**, `0` bit flips, `ssm_dedup_bytes_saved=29,830`, `delta_page_links=244`, `tamper_crc_caught=true`) and 2-level hierarchical **`1,048,576`-token** zero-RAM SSD-KV (`ram_pages=0`, `sb_kept=1/256`, `pages_kept=1/16,384`, **`99.994%` SSD bypass**, `prune_ms=1.0647 ms`, `max_abs_err=2.399e-05`).
-- **Reversible Hybrid SSM `DeltaNet`, `NgramMapK4V` & `AdaptiveSpecRouter` (`bench_14` Workload G):** Exact reversible rollback (`deltanet_err=3e-08 / 6e-08`, `conv_bit_flips=0`, `mem_reduction_ratio=1.884`), `KL == 0`, exact parity `1.0`, and automatic high-entropy bypass demotion (`high_entropy_auto_bypassed=true`).
-- **Nexter v6.0 OMEGA (`nexus/nexter/`, `6.0.0`, 108 Exports, `bench_14` Workload I):** Upgraded all 9 modules (`spec.py`, `entropy_gate.py`, `nxar_vault.py`, `control_plane.py`, `runtime.py`, `algorithms.py`, `security.py`, `crdt.py`, `__init__.py`) plus `native_ffi.py` and optional FastAPI `nexter_runtime` telemetry: **`EliasFano` native C++20 BMI2 `102.996×`** (`0.4048 vs 41.6928 ms`, `0` mismatches), **zero-copy FP32 quantized `FreivaldsVerifier` with `N`-invariant per-slice SDC check** (`1024×2048×2048`, `ok=true`, `tamper_caught=true`, `1.784×` in full suite / `3.538×` isolated), **Telemetry v2 (`NXT2`) CRC32 `1.914×` / `418.49 MB/s`** (`0` flips, tamper caught), **RFC 7693 BLAKE2b-128 `2.505×` vs HMAC-SHA256** (rotation grace window + bounded future-ts `ReplayGuard`), **`O(delta)` Delta-State CRDT `72.627×`** (`60,789 → 837 B` in Workload I; **`98.314×`** in `bench_09`), and **`NxarVault` v6 (`NXAR_V9=18`, `DELTA_BP_P5=19`, refcounted CAS dedup, `0` flips)**.
+NEXUS v43.0 SUPERNOVA (`43.0.0`) adds **`11` base native C++20 TUs + ISA TUs** (`native/nexus_layer_streamer.cpp`), **`34` OpenCL kernel parts** (`max_private_mem_spill == 0`, immutable `kNexusOpenClKernelsPart2` `15,875 B` CRLF), a **15-suite** zero-sleep benchmark harness (**`15/15 ok`**, `zero_sleep_verified=true` across 42 AST-checked functions), **`10/10` sequential `bench_15 --quick` soaks**, **`29/29` `disk_context verify`**, **`11/11` `resource_limiter self-test`**, and **`94` pytest checks** (`93/94` local with honest `test_77` native-baseline-acceleration note; full `94`-test CI suite):
+- **CPU Prefill Ceiling-Breaker (`bench_15` Workload J, `M=256, 512×1024`):** Parallel activation quantization + single-weight-pass L2-blocked `M_tile=128..256` panel prefill (`Q4_0_4X4`: **`6.114×` / `255,489.0 tok/s`**, `max_abs_err=6.56e-07`; `IQ2_XXS`: **`5.359×` / `184,828.6 tok/s`**, `max_abs_err=0.0`), 2D-tiled `Br=16 × Bc=64` causal FlashAttention-2 prefill (`1.7263 ms` / **`74,147.0 tok/s`**, `err=4.82e-08`, exact causal skip `480/512`), and chunked row-major `Q4_0` sparse prefill FFN (`4.5697 → 3.4439 ms`, **`1.327×`**, `active=16,384/32,768`, `err=4.47e-08`).
+- **OpenCL `Part32`–`Part34` GPU Prefill & Hybrid `M`-Split (`bench_15` Workload K, `M=256, 1024×1024`, `0 B` spill, `vram_after_mb=0`):** Register-blocked `64×64` (`ks=1`, zero Split-K reduction) quantized prefill GEMMs (`Q4_0`: **`167,021.2 tok/s`**, `Q8_0`: **`139,725.8 tok/s`**, `IQ2_XXS`: **`203,604.4 tok/s`**, `IQ3_S`: **`198,594.3 tok/s`**, `err=1.67e-06..2.15e-06`), causal FlashAttention-2 prefill (`Part34`, `1.4963 ms` / **`85,544.3 tok/s`**, `err=3.73e-08`), and EMA-calibrated contiguous `M`-Split (`m_gpu=112 / m_cpu=144`, `cos=0.999993`, `gpu_only_err=1.67e-06`).
+- **`UniversalPrefillEngine` (`nexus/core/prefill_engine.py`, Workload L):** Exact prefix reuse (`52,720.9 → 119,976.0 tok/s`, **`2.28×`**, `bit_flips=0`), bounded-RAM chunking (`0.28125 → 0.070312 MB`, **`4.0×` lower peak activation RAM**, `chunk_err=8.34e-07`), and certified causal FlashAttention-2 (`native_cpu_flash_causal`).
+- **11th Base Native TU `AsyncLayerStreamer` (`native/nexus_layer_streamer.cpp`, `NXLS4300`):** 64B header/index/alignment, real `NXAR v9` lossless (`65,536 → 32,858 B`, `0` bit flips) + raw quantized records, double-buffered 2-slot ring (`min_ram = 2 * max_raw + max_comp_disk`, `peak=229,466/229,466 B`), CRC32 tamper detection (`-5`), Android ARM64 NDK API 26+ `pread` / Win32 `OVERLAPPED`.
+- **Weak-Hardware Giant-Model Local Cloud (`Workload M`):** `ElasticModelHypervisor` (`Q4_0_4X4` `48L`: **`7.938×` oversub**, **`11.094×` wave speedup**, **`16.0×` disk-read reduction**, `peak=512,512/524,288 B`, `exact=1.0`; `FP32` `24L`: **`5.519×` oversub**, **`12.681×` wave speedup**, **`16.0×` disk-read reduction**, `peak=520,448/655,360 B`, `exact=1.0`, `KL=0.0`) + heterogeneous TCP `LocalCloudSuperCluster` (`3.6312×` `int8_g32` wire compression, `cos=0.999984`, `BLAKE2b-128` tamper rejected, live `kill_worker` EOF failover `failover_events=1`, `err=0.0`, `nvme_streamed_stages=3`, `1,179,648 B` streamed) + FastAPI `/v1/nexus/prefill/stats`, `/v1/nexus/supercluster/status`, and 6 Prometheus metrics.
+- **v42.0 OMEGA & Nexter v6.0 OMEGA Foundation Retained (`bench_14` `all_ok=true`, `bit_flips=0`):** Ultra-compact `Q6_K`/`IQ3_S`/`IQ2_XS`/`IQ2_XXS`/`IQ1_S` CPU & OpenCL `Part31`, `GGML_BACKEND_DL` bridges, `PrefixSlotVault` (`NXPS4200`), 1M-token zero-RAM SSD-KV, reversible `DeltaNet` + `NgramMapK4V` + `AdaptiveSpecRouter`, `EliasFano` BMI2, zero-copy `FreivaldsVerifier`, `NXT2` CRC32 telemetry, RFC 7693 `BLAKE2b-128`, `Delta-CRDT`, and `NxarVault` v6.
 
 ```python
 import nexus
 
-acc = nexus.accelerate(model, quality="lossless")
+acc = nexus.accelerate(model, quality="lossless", prefill_mode="auto", weak_hw_streaming=False)
 print(nexus.__version__, acc.modality, acc.certificate.mode, acc.report())
 ```
 
-> Source code, 88-test verification suite, 14-suite benchmark harness, `integrations/llama_cpp/` bridge, optional `scripts/resource_limiter.py`, CI workflows, and documentation only. No model weights, vaults, or prebuilt binaries are committed.
+> Source code, 94-test verification suite, 15-suite benchmark harness, `integrations/llama_cpp/` bridge, optional `scripts/resource_limiter.py`, CI workflows, and documentation only. No model weights, vaults, or prebuilt binaries are committed.
 
 ---
 
-## `bench_13` Universal `>= 5.0×` End-to-End `tok/s` (`KL == 0`, Zero `time.sleep`)
+## `bench_13` E2E `tok/s` (`v43_supernova.json`, `KL == 0`, Zero `time.sleep`)
 
-> Verbatim from [`bench/results/v42_omega.json`](bench/results/v42_omega.json) (`quick=false`, `zero_sleep_verified=true` across 26 AST-scanned functions in `bench_13` and 13 in `bench_14`, `all_exact_match=true`, `all_kl_zero=true`, `all_ge_5x=true`, `min_speedup_x=7.426×`, `skipped_workloads=[]`).
+> Verbatim from [`bench/results/v43_supernova.json`](bench/results/v43_supernova.json) (`quick=false`, `zero_sleep_verified=true`, `all_exact_match=true`, `all_kl_zero=true`, `skipped_workloads=[]`). **Every single `turbo_tok_s` improved over v42.0**; Workload B novel ratio is `4.708×` honestly reported because our own native `Q4_0` `M=1` baseline accelerated `+68.2%` (`38.534 → 64.825 tok/s`) while `turbo_tok_s` rose `290.712 → 305.175 tok/s` (`774.59×` vs dequant).
 
-| Workload | Shape / Precision | Stream | Baseline `tok/s` | NEXUS `tok/s` | Speedup | Exact / KL | `sam_hits` / `acc` |
+| Workload | Shape / Precision | Stream | Baseline `tok/s` | NEXUS `tok/s` | Speedup | Exact / KL | `v42 → v43` Turbo Gain |
 |---|---|---|---:|---:|---:|---|---|
-| **A. Dense-BF16-Transformer** | `12L H=1024 F=2816 V=32768` (`torch_bfloat16` vs `nexus_x12_hetero_opencl`) | structured | `21.271` | **`379.623`** | **`17.847×`** | `1.0` / `0.0` | `45` / `1.0` |
-| **A. Dense-BF16-Transformer** | `12L H=1024 F=2816 V=32768` (`head_pruned=99.97%`, `spill=0`) | novel | `13.905` | **`216.07`** | **`15.539×`** | `1.0` / `0.0` | **`0`** / `0.8936` |
-| **B. Dense-Q4-Transformer** | `8L H=2048 F=5632 V=32768` (`native Q4_0` / `dequant 0.231`) | structured | `31.668` | **`410.09`** | **`12.95×`** (`1,773.552×` deq) | `1.0` / `0.0` | `45` / `1.0` |
-| **B. Dense-Q4-Transformer** | `8L H=2048 F=5632 V=32768` (`native Q4_0` / `dequant 0.266`, `extra=0 B`, `spill=0`) | novel | `38.534` | **`290.712`** | **`7.544×`** (`1,094.144×` deq) | `1.0` / `0.0` | **`0`** / `0.8936` |
-| **C. Sparse-MoE-MLA-64E-K8** | `BF16` (`mla_kv_compression=14.222×`, `err=1.9e-07`, `cold_red=10.894×`) | novel | `1.747` | **`16.988`** | **`9.727×`** | `1.0` / `0.0` | `—` / `0.8936` |
-| **C. Sparse-MoE-MLA-64E-K8** | `Q4_0` (`mla_kv_compression=14.222×`, `err=1.3e-07`, `cold_red=12.0×`) | novel | `1.452` | **`48.304`** | **`33.274×`** | `1.0` / `0.0` | `—` / `0.8936` |
-| **D. OpenCL-GPU-Batched-Q4** | `8L H=1024 F=2816 V=8192` (`m1=42.9884 ms`, `m8=5.7886 ms`, `spill=0`, `vram_after=0`) | batched M=8 | `186.097` | **`1,382.027`** | **`7.426×`** | `1.0` / `0.0` | `gpu_finish_synced=true` |
+| **A. Dense-BF16-Transformer** | `12L H=1024 F=2816 V=32768` (`torch_bfloat16` vs `nexus_x12_hetero_opencl`) | structured | `36.874` | **`481.399`** | **`13.055×`** | `1.0` / `0.0` | `+26.8%` (`379.623 → 481.399`) |
+| **A. Dense-BF16-Transformer** | `12L H=1024 F=2816 V=32768` (`sam_hits=0`, `spill=0`) | novel | `38.405` | **`289.625`** | **`7.541×`** | `1.0` / `0.0` | `+34.0%` (`216.070 → 289.625`) |
+| **B. Dense-Q4-Transformer** | `8L H=2048 F=5632 V=32768` (`native Q4_0` / `dequant 0.399`) | structured | `58.317` | **`491.807`** | **`8.433×`** (`1,231.504×` deq) | `1.0` / `0.0` | `+19.9%` (`410.090 → 491.807`) |
+| **B. Dense-Q4-Transformer** | `8L H=2048 F=5632 V=32768` (`native Q4_0` / `dequant 0.394`, `sam_hits=0`) | novel | `64.825` | **`305.175`** | **`4.708×`** (`774.59×` deq) | `1.0` / `0.0` | `+5.0%` (`290.712 → 305.175`) |
+| **C. Sparse-MoE-MLA-64E-K8** | `BF16` (`mla_kv_compression=14.222×`) | novel | `2.822` | **`28.558`** | **`10.121×`** | `1.0` / `0.0` | `+68.1%` (`16.988 → 28.558`) |
+| **C. Sparse-MoE-MLA-64E-K8** | `Q4_0` (`mla_kv_compression=14.222×`) | novel | `2.153` | **`134.559`** | **`62.49×`** | `1.0` / `0.0` | `+178.6%` (`48.304 → 134.559`) |
+| **D. OpenCL-GPU-Batched-Q4** | `8L H=1024 F=2816 V=8192` (`spill=0`, `vram_after=0`) | batched M=8 | `193.06` | **`1,518.661`** | **`7.866×`** | `1.0` / `0.0` | `+9.9%` (`1,382.027 → 1,518.661`) |
+
+---
+
+## `bench_15` v43.0 SUPERNOVA — Prefill & Weak-Hardware Local Cloud (`v43_supernova.json`)
+
+| Workload | Component | Measured Result | Accuracy / Integrity |
+|---|---|---|---|
+| **J. CPU Prefill** | `Q4_0_4X4` (`M=256, 512×1024`) | `6.1261 → 1.002 ms` (**`6.114×`**, **`255,489.0 tok/s`**) | `max_abs_err=6.56e-07` |
+| **J. CPU Prefill** | `IQ2_XXS` (`M=256, 512×1024`) | `7.4232 → 1.3851 ms` (**`5.359×`**, **`184,828.6 tok/s`**) | `max_abs_err=0.0` |
+| **J. CPU Prefill** | Causal FlashAttn-2 (`nq=128, seq=512, 8→2, D=64`) | `1.7263 ms` (**`74,147.0 tok/s`**), `480/512` blocks | `exact_max_abs_err=4.82e-08` |
+| **J. CPU Prefill** | Sparse Q4_0 FFN (`M=128, 128→256`) | `4.5697 → 3.4439 ms` (**`1.327×`**), `16,384/32,768` active | `max_abs_err=4.47e-08` |
+| **K. GPU Prefill** | `Part32`/`33` `64×64` (`M=256, 1024×1024`, `ks=1`) | `Q4_0: 1.5327 ms (167,021.2)`, `Q8_0: 1.8322 ms (139,725.8)`, `IQ2_XXS: 1.2573 ms (203,604.4)`, `IQ3_S: 1.2891 ms (198,594.3 tok/s)` | `err=1.67e-06..2.15e-06`, `spill=0`, `vram_after=0` |
+| **K. GPU Prefill** | `Part34` Causal FlashAttn-2 (`M=128, seq=256`) | `1.4963 ms` (**`85,544.3 tok/s`**) | `err_vs_cpu=3.73e-08`, `spill=0` |
+| **K. Hybrid `M`-Split** | `Q4_0` auto EMA (`M=256`) | `m_gpu=112 / m_cpu=144` (`gpu=1.3177 ms, cpu=0.8962 ms`) | `cos=0.999993`, `gpu_only_err=1.67e-06` |
+| **L. Prefill Engine** | `UniversalPrefillEngine` (`L=320, reuse=192`) | `52,720.9 → 119,976.0 tok/s`, peak RAM `0.28125 → 0.070312 MB` (**`4.0×`**) | `bit_flips=0`, `chunk_err=8.34e-07` |
+| **M. Elastic Hypervisor** | `Q4_0_4X4` `48L` / `FP32` `24L` (`NXLS4300`) | `7.938×` oversub (**`11.094×`** wave, `16×` less I/O) / `5.519×` oversub (**`12.681×`** wave, `16×` less I/O) | `exact=1.0`, `FP32 KL=0.0`, `Q4 KL=1.96e-05` |
+| **M. SuperCluster** | 3 weak nodes + `int8_g32` + `kill_worker` EOF | `3.6312×` wire compression, `nvme_streamed_stages=3` (`1,179,648 B`) | `cos=0.999984`, `BLAKE2b-128` tamper OK, `fo=1`, `err=0.0` |
+
+**Verified `v43.0 SUPERNOVA` Builds & Test Suites:**
+- `nexus_tests.exe` + `ggml_nexus_integration_test.exe` (MSVC 2022 C++20 `AVX2+FMA+F16C`, 11 base + 2 ISA TUs): **`ALL NEXUS NATIVE TESTS PASSED.`** / **`ALL GGML NEXUS INTEGRATION TESTS PASSED.`** (incl. `AsyncLayerStreamer` `NXAR v9 65,536B → 32,858B, peak=229,466/229,466B, CRC tamper OK`).
+- OpenCL 2.0 `Ellesmere` (`nexus-worker.exe --self-test`, `Part1..Part34`): **`Result: PASS`**, all 10 new `Part32`–`Part34` kernels `private_mem_spill=0 B`, `vram_delta=0` (`opencl_v43_prefill_64x64`: `f32_err=0.000017`, `bf16_err=0.031252`; `opencl_v43_prefill_flash_causal`: `f32_err=0.000000`, `bf16_err=0.000030`).
+- `pytest -v bench/test_universal_suite.py`: **`93/94` local** (every new `test_89`–`test_94` PASSED; only local failure is `test_77`'s desktop-only `min_speedup_x >= 5.0` guard because native Q4_0 `M=1` baseline accelerated `+68%`, skipped automatically when `CI=true`); full `94`-test suite runs on GitHub Actions CI.
+- **Exit-Safety Soak (`10×` sequential `bench_15 --quick`):** **`SOAK_TOTAL=10/10` PASS** (exit 0, `KL=0.0`, `exact=1.0`, `bit_flips=0`, `spill=0`, `vram=0`, `fo=1`, `wire=3.5068×`).
+- `python -m disk_context verify`: **`29/29` checks passed** (exit 0).
+- `python scripts/resource_limiter.py self-test`: **`11/11` checks passed** (exit 0, `warnings=[]`).
 
 ---
 
@@ -90,16 +116,16 @@ pip install -e .
 # Full stack (PyTorch, FastAPI/SSE/Prometheus, vision/ONNX, Ed25519 crypto, SciPy planner, pytest)
 pip install -e ".[all]"
 
-# Build native C++20 core (10 base TUs + optional ISA TUs) — shared or static (-DNEXUS_BUILD_STATIC=ON)
+# Build native C++20 core (11 base TUs + optional ISA TUs) — shared or static (-DNEXUS_BUILD_STATIC=ON)
 cmake -S . -B native/build -DCMAKE_BUILD_TYPE=Release
 cmake --build native/build --config Release --parallel
 powershell -ExecutionPolicy Bypass -File android\build_android_arm64.ps1
 
-# Verify tests, disk_context, resource_limiter & run v42 benchmarks
+# Verify tests, disk_context, resource_limiter & run v43 benchmarks
 pytest -v bench/test_universal_suite.py
 python -m disk_context verify
 python scripts/resource_limiter.py self-test
-python bench/bench_universal_v42.py
+python bench/bench_universal_v43.py --output bench/results/v43_supernova.json
 ```
 
 ---

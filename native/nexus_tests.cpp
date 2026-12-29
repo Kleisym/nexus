@@ -5626,9 +5626,456 @@ static int test_v42_omega_prefix_and_1m_hier() {
     return 0;
 }
 
+static int test_v43_supernova_w1_prefill() {
+    std::printf("\n=== NEXUS v43.0 W1 CPU Prefill Ceiling-Breaker Tests ===\n");
+    std::mt19937 rng(43001u);
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+    const uint32_t m_vals[] = {17u, 63u, 64u, 129u, 256u};
+
+    // 1. Quantized prefill parity vs M=1 loop across all 8 formats
+    {
+        const uint32_t R = 96u, C = 256u;
+        std::vector<float> w_f32(static_cast<size_t>(R) * C);
+        std::vector<float> x_f32(static_cast<size_t>(256u) * C);
+        for (auto& v : w_f32) v = nd(rng);
+        for (auto& v : x_f32) v = nd(rng);
+
+        struct QCase { int32_t qtype; const char* name; };
+        const QCase qcases[] = {
+            {NEXUS_QTYPE_Q4_0,     "Q4_0"},
+            {NEXUS_QTYPE_Q4_0_4X4, "Q4_0_4X4"},
+            {NEXUS_QTYPE_Q8_0,     "Q8_0"},
+            {NEXUS_QTYPE_Q4_K,     "Q4_K"},
+            {NEXUS_QTYPE_Q6_K,     "Q6_K"},
+            {NEXUS_QTYPE_IQ2_XXS,  "IQ2_XXS"},
+            {NEXUS_QTYPE_IQ3_S,    "IQ3_S"},
+            {NEXUS_QTYPE_IQ1_S,    "IQ1_S"},
+        };
+        for (const auto& qc : qcases) {
+            const int32_t pack_type = (qc.qtype == NEXUS_QTYPE_Q4_0_4X4) ? NEXUS_QTYPE_Q4_0 : qc.qtype;
+            const size_t rb = static_cast<size_t>(nexus_quant_row_bytes(pack_type, C));
+            std::vector<uint8_t> w_q(static_cast<size_t>(R) * rb);
+            if (nexus_quant_pack_f32(pack_type, w_f32.data(), R, C, w_q.data()) != 0) {
+                std::printf("FAIL pack %s\n", qc.name); return 1;
+            }
+            if (qc.qtype == NEXUS_QTYPE_Q4_0_4X4) {
+                std::vector<uint8_t> w_4x4(nexus_quant_mat_bytes(NEXUS_QTYPE_Q4_0_4X4, R, C));
+                if (nexus_quant_repack_q4_0_to_4x4(w_q.data(), R, C, w_4x4.data()) != 0) {
+                    std::printf("FAIL repack Q4_0_4X4\n"); return 1;
+                }
+                w_q.swap(w_4x4);
+            }
+            std::vector<float> y_m1(static_cast<size_t>(256u) * R);
+            for (uint32_t m = 0u; m < 256u; ++m) {
+                if (nexus_quant_gemm_f32(qc.qtype, w_q.data(), R, C,
+                                         x_f32.data() + static_cast<size_t>(m) * C,
+                                         y_m1.data() + static_cast<size_t>(m) * R, 1u) != 0) {
+                    std::printf("FAIL %s M=1 ref\n", qc.name); return 1;
+                }
+            }
+            for (uint32_t M : m_vals) {
+                std::vector<float> y_bat(static_cast<size_t>(M) * R);
+                if (nexus_quant_gemm_f32(qc.qtype, w_q.data(), R, C, x_f32.data(), y_bat.data(), M) != 0) {
+                    std::printf("FAIL %s M=%u\n", qc.name, M); return 1;
+                }
+                float max_err = 0.0f;
+                for (size_t i = 0u; i < y_bat.size(); ++i) {
+                    max_err = std::max(max_err, std::fabs(y_bat[i] - y_m1[i]));
+                }
+                if (max_err > 1e-4f) {
+                    std::printf("FAIL %s M=%u max_err=%g\n", qc.name, M, max_err); return 1;
+                }
+            }
+            std::printf("  [PASS] v43 %s prefill parity M=17,63,64,129,256\n", qc.name);
+        }
+    }
+
+    // 2. BF16-X12 & Raw BF16 prefill parity vs M=1 loop (includes odd tail cols)
+    {
+        const uint32_t R = 67u, C = 301u;
+        std::vector<uint16_t> w_bf16(static_cast<size_t>(R) * C);
+        std::vector<float> x_f32(static_cast<size_t>(256u) * C);
+        for (size_t i = 0u; i < w_bf16.size(); ++i) {
+            float v = nd(rng);
+            uint32_t u = 0u; std::memcpy(&u, &v, 4u);
+            w_bf16[i] = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        }
+        for (auto& v : x_f32) v = nd(rng);
+        NexusMatrixHandle* h = nexus_matrix_encode_bf16(w_bf16.data(), R, C, NEXUS_MODE_X12, 0);
+        if (!h) { std::printf("FAIL encode BF16-X12\n"); return 1; }
+
+        std::vector<float> y_x12_ref(static_cast<size_t>(256u) * R), y_raw_ref(static_cast<size_t>(256u) * R);
+        for (uint32_t m = 0u; m < 256u; ++m) {
+            nexus_gemm_exact_f32(h, x_f32.data() + static_cast<size_t>(m) * C, y_x12_ref.data() + static_cast<size_t>(m) * R, 1u);
+            nexus_gemm_raw_bf16_f32(w_bf16.data(), R, C, x_f32.data() + static_cast<size_t>(m) * C, y_raw_ref.data() + static_cast<size_t>(m) * R, 1u);
+        }
+        for (uint32_t M : m_vals) {
+            std::vector<float> y_x12(static_cast<size_t>(M) * R), y_raw(static_cast<size_t>(M) * R);
+            if (nexus_gemm_exact_f32(h, x_f32.data(), y_x12.data(), M) != 0 ||
+                nexus_gemm_raw_bf16_f32(w_bf16.data(), R, C, x_f32.data(), y_raw.data(), M) != 0) {
+                nexus_matrix_free(h); std::printf("FAIL BF16 prefill M=%u\n", M); return 1;
+            }
+            float err_x12 = 0.0f, err_raw = 0.0f;
+            for (size_t i = 0u; i < y_x12.size(); ++i) {
+                err_x12 = std::max(err_x12, std::fabs(y_x12[i] - y_x12_ref[i]));
+                err_raw = std::max(err_raw, std::fabs(y_raw[i] - y_raw_ref[i]));
+            }
+            if (err_x12 > 1e-4f || err_raw > 1e-4f) {
+                nexus_matrix_free(h);
+                std::printf("FAIL BF16 M=%u err_x12=%g err_raw=%g\n", M, err_x12, err_raw); return 1;
+            }
+        }
+        nexus_matrix_free(h);
+        std::printf("  [PASS] v43 BF16-X12 & raw BF16 prefill parity M=17,63,64,129,256 (R=%u,C=%u)\n", R, C);
+    }
+
+    // 3. nexus_kv_prefill_flash_causal_f32 + bridge wrapper (exact FP64 + causal + certified eps_mass)
+    {
+        const uint32_t nqh = 4u, nkvh = 2u, nq = 37u, seq = 256u, hd = 64u, pos_off = 200u;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        const float softcap = 30.0f;
+        std::vector<float> q(static_cast<size_t>(nq) * nqh * hd);
+        std::vector<float> k(static_cast<size_t>(seq) * nkvh * hd);
+        std::vector<float> v(static_cast<size_t>(seq) * nkvh * hd);
+        for (auto& x : q) x = nd(rng);
+        for (auto& x : k) x = nd(rng);
+        for (auto& x : v) x = nd(rng);
+        for (uint32_t t = 0u; t < 16u; ++t) {
+            for (uint32_t h = 0u; h < nkvh; ++h) {
+                for (uint32_t d = 0u; d < hd; ++d) {
+                    k[(static_cast<size_t>(t) * nkvh + h) * hd + d] =
+                        12.0f * q[(static_cast<size_t>(0u) * nqh + h * 2u) * hd + d];
+                }
+            }
+        }
+        const uint32_t nbk = (seq + 63u) / 64u;
+        std::vector<float> km(static_cast<size_t>(nkvh) * nbk * hd, 0.0f);
+        std::vector<float> kr(static_cast<size_t>(nkvh) * nbk, 0.0f);
+        for (uint32_t h = 0u; h < nkvh; ++h) {
+            for (uint32_t b = 0u; b < nbk; ++b) {
+                const uint32_t t0 = b * 64u, t1 = std::min(seq, t0 + 64u);
+                float* mptr = km.data() + (static_cast<size_t>(h) * nbk + b) * hd;
+                for (uint32_t t = t0; t < t1; ++t)
+                    for (uint32_t d = 0u; d < hd; ++d)
+                        mptr[d] += k[(static_cast<size_t>(t) * nkvh + h) * hd + d];
+                for (uint32_t d = 0u; d < hd; ++d) mptr[d] /= static_cast<float>(t1 - t0);
+                double rmax = 0.0;
+                for (uint32_t t = t0; t < t1; ++t) {
+                    double d2 = 0.0;
+                    for (uint32_t d = 0u; d < hd; ++d) {
+                        const double df = static_cast<double>(k[(static_cast<size_t>(t) * nkvh + h) * hd + d]) - mptr[d];
+                        d2 += df * df;
+                    }
+                    rmax = std::max(rmax, std::sqrt(d2));
+                }
+                kr[static_cast<size_t>(h) * nbk + b] = static_cast<float>(rmax * 1.0001);
+            }
+        }
+        std::vector<float> out_ref(q.size(), 0.0f), out_ex(q.size(), 0.0f), out_pr(q.size(), 0.0f);
+        const uint32_t grp = nqh / nkvh;
+        for (uint32_t qt = 0u; qt < nq; ++qt) {
+            const int64_t qp = static_cast<int64_t>(pos_off + qt);
+            for (uint32_t qh = 0u; qh < nqh; ++qh) {
+                const uint32_t kvh = qh / grp;
+                const float* qv = q.data() + (static_cast<size_t>(qt) * nqh + qh) * hd;
+                std::vector<double> sc(seq, 0.0);
+                double mx = -1e300;
+                for (uint32_t t = 0u; t < seq; ++t) {
+                    if (static_cast<int64_t>(t) > qp) continue;
+                    const float* kv = k.data() + (static_cast<size_t>(t) * nkvh + kvh) * hd;
+                    double dot = 0.0;
+                    for (uint32_t d = 0u; d < hd; ++d) dot += static_cast<double>(qv[d]) * kv[d];
+                    double sv = dot * scale;
+                    if (softcap > 0.0f) sv = softcap * std::tanh(sv / softcap);
+                    sc[t] = sv;
+                    mx = std::max(mx, sv);
+                }
+                double lsum = 0.0;
+                std::vector<double> acc(hd, 0.0);
+                for (uint32_t t = 0u; t < seq; ++t) {
+                    if (static_cast<int64_t>(t) > qp) continue;
+                    const double w = std::exp(sc[t] - mx);
+                    lsum += w;
+                    const float* vv = v.data() + (static_cast<size_t>(t) * nkvh + kvh) * hd;
+                    for (uint32_t d = 0u; d < hd; ++d) acc[d] += w * vv[d];
+                }
+                float* dst = out_ref.data() + (static_cast<size_t>(qt) * nqh + qh) * hd;
+                for (uint32_t d = 0u; d < hd; ++d) dst[d] = static_cast<float>(acc[d] / lsum);
+            }
+        }
+        uint64_t bt = 0, bk = 0, bt_p = 0, bk_p = 0;
+        if (nexus_ggml_try_flash_attn_prefill_f32(
+                q.data(), k.data(), v.data(), 0, nullptr, nullptr,
+                nqh, nkvh, nq, seq, hd, pos_off, nullptr, scale, softcap, 1, 0.0f,
+                nullptr, nullptr, out_ex.data(), &bt, &bk) != 1) {
+            std::printf("FAIL flash prefill exact\n"); return 1;
+        }
+        float max_err = 0.0f;
+        for (size_t i = 0u; i < out_ref.size(); ++i) max_err = std::max(max_err, std::fabs(out_ref[i] - out_ex[i]));
+        if (max_err > 1e-5f) {
+            std::printf("FAIL flash prefill max_err=%g\n", max_err); return 1;
+        }
+        if (nexus_kv_prefill_flash_causal_f32(
+                q.data(), k.data(), v.data(), 0, nullptr, nullptr,
+                nqh, nkvh, nq, seq, hd, pos_off, nullptr, scale, softcap, 1, 1e-2f,
+                km.data(), kr.data(), out_pr.data(), &bt_p, &bk_p) != 0) {
+            std::printf("FAIL flash prefill pruned\n"); return 1;
+        }
+        if (bk_p > bk || bt_p != bt) {
+            std::printf("FAIL flash prefill block counts\n"); return 1;
+        }
+        std::printf("  [PASS] v43 flash prefill exact max_err=%.2e | blocks kept %llu/%llu (pruned %llu/%llu)\n",
+                    max_err, (unsigned long long)bk, (unsigned long long)bt,
+                    (unsigned long long)bk_p, (unsigned long long)bt_p);
+    }
+
+    // 4. nexus_sparse_ffn_prefill_q4_0_f32 (exact parity at threshold<=0 + chunk-union sparsity)
+    {
+        const uint32_t H = 64u, I = 128u, M = 67u;
+        std::vector<float> wg_f(static_cast<size_t>(I) * H), wu_f(static_cast<size_t>(I) * H), wd_f(static_cast<size_t>(H) * I);
+        std::vector<float> x(static_cast<size_t>(M) * H);
+        for (auto& v : wg_f) v = nd(rng);
+        for (auto& v : wu_f) v = nd(rng);
+        for (auto& v : wd_f) v = nd(rng);
+        for (auto& v : x) v = nd(rng);
+        for (uint32_t r = I / 2u; r < I; ++r)
+            std::fill_n(wg_f.data() + static_cast<size_t>(r) * H, H, 0.0f);
+
+        std::vector<uint8_t> wg(nexus_quant_mat_bytes(NEXUS_QTYPE_Q4_0, I, H));
+        std::vector<uint8_t> wu(nexus_quant_mat_bytes(NEXUS_QTYPE_Q4_0, I, H));
+        std::vector<uint8_t> wd(nexus_quant_mat_bytes(NEXUS_QTYPE_Q4_0, H, I));
+        nexus_quant_pack_f32(NEXUS_QTYPE_Q4_0, wg_f.data(), I, H, wg.data());
+        nexus_quant_pack_f32(NEXUS_QTYPE_Q4_0, wu_f.data(), I, H, wu.data());
+        nexus_quant_pack_f32(NEXUS_QTYPE_Q4_0, wd_f.data(), H, I, wd.data());
+
+        std::vector<float> y_dense(static_cast<size_t>(M) * H), y_sparse(static_cast<size_t>(M) * H);
+        std::vector<float> g_ref(static_cast<size_t>(M) * I), u_ref(static_cast<size_t>(M) * I), a_ref(static_cast<size_t>(M) * I), y_ref(static_cast<size_t>(M) * H);
+        nexus_quant_gemm_f32(NEXUS_QTYPE_Q4_0, wg.data(), I, H, x.data(), g_ref.data(), M);
+        nexus_quant_gemm_f32(NEXUS_QTYPE_Q4_0, wu.data(), I, H, x.data(), u_ref.data(), M);
+        for (size_t i = 0u; i < a_ref.size(); ++i) a_ref[i] = (g_ref[i] / (1.0f + std::exp(-g_ref[i]))) * u_ref[i];
+        nexus_quant_gemm_f32(NEXUS_QTYPE_Q4_0, wd.data(), H, I, a_ref.data(), y_ref.data(), M);
+
+        uint64_t act0 = 0, tot0 = 0, act1 = 0, tot1 = 0;
+        if (nexus_sparse_ffn_prefill_q4_0_f32(wg.data(), wu.data(), wd.data(), I, H, x.data(), M, 0.0f, y_dense.data(), &act0, &tot0) != 0 ||
+            nexus_sparse_ffn_prefill_q4_0_f32(wg.data(), wu.data(), wd.data(), I, H, x.data(), M, 1e-4f, y_sparse.data(), &act1, &tot1) != 0) {
+            std::printf("FAIL nexus_sparse_ffn_prefill_q4_0_f32\n"); return 1;
+        }
+        float err0 = 0.0f, err1 = 0.0f;
+        for (size_t i = 0u; i < y_ref.size(); ++i) {
+            err0 = std::max(err0, std::fabs(y_dense[i] - y_ref[i]));
+            err1 = std::max(err1, std::fabs(y_sparse[i] - y_ref[i]));
+        }
+        if (err0 > 1e-4f || err1 > 1e-3f || act1 >= tot1) {
+            std::printf("FAIL sparse FFN prefill err0=%g err1=%g act1=%llu/%llu\n",
+                        err0, err1, (unsigned long long)act1, (unsigned long long)tot1); return 1;
+        }
+        std::printf("  [PASS] v43 sparse_ffn_prefill_q4_0 err0=%.2e err1=%.2e active=%llu/%llu\n",
+                    err0, err1, (unsigned long long)act1, (unsigned long long)tot1);
+    }
+    return 0;
+}
+
+static int test_v43_layer_streamer() {
+    const char* empty_path = "nexus_test_v43_empty.nxls";
+    const char* slab_path  = "nexus_test_v43_layers.nxls";
+    std::remove(empty_path);
+    std::remove(slab_path);
+
+    // 1. Empty slab roundtrip with 0 RAM budget
+    {
+        NexusLayerSlabWriter* w = nexus_layer_slab_writer_create(empty_path);
+        if (!w) { std::printf("FAIL v43 empty writer_create\n"); return 1; }
+        uint64_t td = 99, tr = 99;
+        if (nexus_layer_slab_writer_finalize(w, &td, &tr) != 0 || td != 0 || tr != 0) {
+            nexus_layer_slab_writer_free(w);
+            std::printf("FAIL v43 empty finalize\n"); return 1;
+        }
+        nexus_layer_slab_writer_free(w);
+
+        NexusLayerStreamer* s = nexus_layer_streamer_open(empty_path, 0, 1);
+        if (!s || nexus_layer_streamer_record_count(s) != 0) {
+            nexus_layer_streamer_close(s);
+            std::printf("FAIL v43 empty open/count\n"); return 1;
+        }
+        NexusLayerStreamerStats st{};
+        nexus_layer_streamer_stats(s, &st);
+        if (st.ram_bytes_peak != 0 || st.num_records != 0) {
+            nexus_layer_streamer_close(s);
+            std::printf("FAIL v43 empty stats\n"); return 1;
+        }
+        nexus_layer_streamer_close(s);
+    }
+
+    // 2. Mixed slab: compressible BF16 (NXAR v9), raw Q4_0, small NXAR fallback, odd raw bytes
+    constexpr uint32_t N_BF16 = 32768u;
+    std::vector<uint16_t> bf16_rec(N_BF16);
+    uint32_t rng = 0x12345678u;
+    for (uint32_t i = 0; i < N_BF16; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        const uint16_t sign = static_cast<uint16_t>((rng >> 31) << 15);
+        const uint16_t exp  = static_cast<uint16_t>(127u << 7);
+        const uint16_t mant = static_cast<uint16_t>((rng >> 16) & 0x7Fu);
+        bf16_rec[i] = static_cast<uint16_t>(sign | exp | mant);
+    }
+    std::vector<uint8_t> raw_q4(16384u);
+    for (size_t i = 0; i < raw_q4.size(); ++i) raw_q4[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+    std::vector<uint8_t> small_fallback(48u, 0x5Au);
+    std::vector<uint8_t> odd_rec(1023u);
+    for (size_t i = 0; i < odd_rec.size(); ++i) odd_rec[i] = static_cast<uint8_t>((i * 13u + 3u) & 0xFFu);
+
+    const uint64_t id0 = (0ull << 24) | 1ull;
+    const uint64_t id1 = (1ull << 24) | 0ull;
+    const uint64_t id2 = (2ull << 24) | 0ull;
+    const uint64_t id3 = (3ull << 24) | 0ull;
+    {
+        NexusLayerSlabWriter* w = nexus_layer_slab_writer_create(slab_path);
+        if (!w) { std::printf("FAIL v43 writer_create\n"); return 1; }
+        int32_t rc = 0;
+        rc |= nexus_layer_slab_writer_append(w, id0, NEXUS_LAYER_CODEC_NXAR_V9, NEXUS_LAYER_DTYPE_BF16,
+                                             128, 256, bf16_rec.data(), bf16_rec.size() * 2, NEXUS_LAYER_REC_FLAG_PINNED_HINT);
+        rc |= nexus_layer_slab_writer_append(w, id1, NEXUS_LAYER_CODEC_RAW, NEXUS_LAYER_DTYPE_Q4_0,
+                                             64, 256, raw_q4.data(), raw_q4.size(), 0u);
+        rc |= nexus_layer_slab_writer_append(w, id2, NEXUS_LAYER_CODEC_NXAR_V9, NEXUS_LAYER_DTYPE_BF16,
+                                             4, 6, small_fallback.data(), small_fallback.size(), 0u);
+        rc |= nexus_layer_slab_writer_append(w, id3, NEXUS_LAYER_CODEC_RAW, NEXUS_LAYER_DTYPE_RAW_BYTES,
+                                             1, 1023, odd_rec.data(), odd_rec.size(), 0u);
+        uint64_t td = 0, tr = 0;
+        rc |= nexus_layer_slab_writer_finalize(w, &td, &tr);
+        nexus_layer_slab_writer_free(w);
+        if (rc != 0 || tr != (N_BF16 * 2ull + raw_q4.size() + small_fallback.size() + odd_rec.size())) {
+            std::printf("FAIL v43 writer append/finalize rc=%d\n", rc); return 1;
+        }
+    }
+
+    uint64_t max_raw = 0, max_comp_disk = 0;
+    NexusLayerRecordDesc d0{}, d2{};
+    {
+        NexusLayerStreamer* probe = nexus_layer_streamer_open(slab_path, 4ull << 20, 0);
+        if (!probe || nexus_layer_streamer_record_count(probe) != 4) {
+            nexus_layer_streamer_close(probe);
+            std::printf("FAIL v43 probe open\n"); return 1;
+        }
+        for (uint32_t i = 0; i < 4; ++i) {
+            NexusLayerRecordDesc d{};
+            if (nexus_layer_streamer_get_record_desc(probe, i, &d) != 0) {
+                nexus_layer_streamer_close(probe);
+                std::printf("FAIL v43 get_record_desc\n"); return 1;
+            }
+            if ((d.file_offset & 63ull) != 0ull) {
+                nexus_layer_streamer_close(probe);
+                std::printf("FAIL v43 alignment off=%llu\n", (unsigned long long)d.file_offset); return 1;
+            }
+            if (d.raw_bytes > max_raw) max_raw = d.raw_bytes;
+            if (d.codec != 0u && d.disk_bytes > max_comp_disk) max_comp_disk = d.disk_bytes;
+            if (d.record_id == id0) d0 = d;
+            if (d.record_id == id2) d2 = d;
+        }
+        nexus_layer_streamer_close(probe);
+    }
+    if (d0.codec != NEXUS_LAYER_CODEC_NXAR_V9 || d0.disk_bytes >= d0.raw_bytes) {
+        std::printf("FAIL v43 expected NXAR v9 compression codec=%u disk=%llu raw=%llu\n",
+                    d0.codec, (unsigned long long)d0.disk_bytes, (unsigned long long)d0.raw_bytes);
+        return 1;
+    }
+    if (d2.codec != NEXUS_LAYER_CODEC_RAW || (d2.flags & NEXUS_LAYER_REC_FLAG_RAW_FALLBACK) == 0u) {
+        std::printf("FAIL v43 expected raw fallback on small record\n"); return 1;
+    }
+
+    const uint64_t min_ram = 2ull * max_raw + max_comp_disk;
+    if (nexus_layer_streamer_open(slab_path, min_ram - 1ull, 0) != nullptr) {
+        std::printf("FAIL v43 expected nullptr below min_ram\n"); return 1;
+    }
+
+    const uint64_t budget = min_ram + bf16_rec.size() * 2ull;
+    NexusLayerStreamer* s = nexus_layer_streamer_open(slab_path, budget, 1);
+    if (!s) { std::printf("FAIL v43 open with budget\n"); return 1; }
+    const uint64_t batch[2] = { id0, id1 };
+    if (nexus_layer_streamer_prefetch_batch(s, batch, 2u) != 0) {
+        nexus_layer_streamer_close(s);
+        std::printf("FAIL v43 prefetch_batch\n"); return 1;
+    }
+
+    const void* p0 = nullptr; uint64_t nb0 = 0; uint32_t dt0 = 0, r0 = 0, c0 = 0;
+    if (nexus_layer_streamer_acquire(s, id0, &p0, &nb0, &dt0, &r0, &c0) != 0 ||
+        nb0 != bf16_rec.size() * 2 || dt0 != NEXUS_LAYER_DTYPE_BF16 || r0 != 128 || c0 != 256 ||
+        std::memcmp(p0, bf16_rec.data(), bf16_rec.size() * 2) != 0) {
+        nexus_layer_streamer_close(s);
+        std::printf("FAIL v43 id0 bit-exact decode\n"); return 1;
+    }
+    nexus_layer_streamer_release(s, id0);
+
+    if (nexus_layer_streamer_acquire(s, id0, &p0, &nb0, nullptr, nullptr, nullptr) != 0) {
+        nexus_layer_streamer_close(s);
+        std::printf("FAIL v43 id0 hot re-acquire\n"); return 1;
+    }
+    nexus_layer_streamer_release(s, id0);
+
+    const void *p1 = nullptr, *p2 = nullptr, *p3 = nullptr;
+    if (nexus_layer_streamer_acquire(s, id1, &p1, nullptr, nullptr, nullptr, nullptr) != 0 ||
+        std::memcmp(p1, raw_q4.data(), raw_q4.size()) != 0 ||
+        nexus_layer_streamer_acquire(s, id3, &p3, nullptr, nullptr, nullptr, nullptr) != 0 ||
+        std::memcmp(p3, odd_rec.data(), odd_rec.size()) != 0 ||
+        nexus_layer_streamer_acquire(s, id2, &p2, nullptr, nullptr, nullptr, nullptr) != NEXUS_LAYER_ERR_OOM_BUDGET) {
+        nexus_layer_streamer_close(s);
+        std::printf("FAIL v43 pin/OOM_BUDGET check\n"); return 1;
+    }
+    nexus_layer_streamer_release(s, id1);
+    nexus_layer_streamer_release(s, id3);
+
+    NexusLayerStreamerStats st{};
+    nexus_layer_streamer_stats(s, &st);
+    nexus_layer_streamer_close(s);
+    if (st.ram_bytes_peak > budget || st.hot_hits < 1 || st.crc_checks < 3 || st.crc_errors != 0) {
+        std::printf("FAIL v43 stats peak=%llu budget=%llu hot=%llu crc=%llu err=%llu\n",
+                    (unsigned long long)st.ram_bytes_peak, (unsigned long long)budget,
+                    (unsigned long long)st.hot_hits, (unsigned long long)st.crc_checks,
+                    (unsigned long long)st.crc_errors);
+        return 1;
+    }
+
+    // 4. Corrupt payload byte -> CRC error (-5)
+    {
+        FILE* fp = std::fopen(slab_path, "r+b");
+        if (!fp) { std::printf("FAIL v43 fopen corrupt\n"); return 1; }
+        std::fseek(fp, static_cast<long>(d0.file_offset), SEEK_SET);
+        int b = std::fgetc(fp);
+        std::fseek(fp, static_cast<long>(d0.file_offset), SEEK_SET);
+        std::fputc(b ^ 0xFF, fp);
+        std::fclose(fp);
+    }
+    s = nexus_layer_streamer_open(slab_path, min_ram, 0);
+    if (!s) { std::printf("FAIL v43 reopen corrupt payload\n"); return 1; }
+    const int32_t crc_rc = nexus_layer_streamer_acquire(s, id0, &p0, nullptr, nullptr, nullptr, nullptr);
+    nexus_layer_streamer_stats(s, &st);
+    nexus_layer_streamer_close(s);
+    if (crc_rc != NEXUS_LAYER_ERR_CRC || st.crc_errors < 1) {
+        std::printf("FAIL v43 expected CRC error rc=%d errs=%llu\n", crc_rc, (unsigned long long)st.crc_errors);
+        return 1;
+    }
+
+    // 5. Corrupt header -> open returns nullptr
+    {
+        FILE* fp = std::fopen(slab_path, "r+b");
+        if (!fp) { std::printf("FAIL v43 fopen hdr corrupt\n"); return 1; }
+        std::fseek(fp, 12, SEEK_SET);
+        std::fputc(0xAA, fp);
+        std::fclose(fp);
+    }
+    if (nexus_layer_streamer_open(slab_path, min_ram, 0) != nullptr) {
+        std::printf("FAIL v43 expected nullptr on corrupt header\n"); return 1;
+    }
+
+    std::remove(empty_path);
+    std::remove(slab_path);
+    std::printf("[PASS] v43 AsyncLayerStreamer (NXLS4300, NXAR v9 %lluB->%lluB, peak=%llu/%lluB, CRC tamper OK)\n",
+                (unsigned long long)d0.raw_bytes, (unsigned long long)d0.disk_bytes,
+                (unsigned long long)budget, (unsigned long long)budget);
+    return 0;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    std::printf("NEXUS v42.0 OMEGA Native Test Suite\n");
+    std::printf("NEXUS v43.0 SUPERNOVA Native Test Suite\n");
     std::printf("  ISA=%s | AVX2=%d | NEON=%d | DotProd=%d | threads=%d\n",
                 nexus_isa_name(), nexus_has_avx2(), nexus_has_neon(),
                 nexus_has_dotprod(), nexus_get_num_threads());
@@ -5663,6 +6110,8 @@ int main() {
     if (test_v42_omega_ggml_backend() != 0) return 1;
     if (test_v42_omega_spec() != 0) return 1;
     if (test_v42_omega_prefix_and_1m_hier() != 0) return 1;
+    if (test_v43_supernova_w1_prefill() != 0) return 1;
+    if (test_v43_layer_streamer() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");

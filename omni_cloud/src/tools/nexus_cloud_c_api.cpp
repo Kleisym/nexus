@@ -25,7 +25,6 @@
 #include <malloc.h>
 #else
 #include <cerrno>
-#include <chrono>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sched.h>
@@ -40,6 +39,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
@@ -5608,4 +5608,443 @@ NEXUS_CLOUD_API int32_t nexus_cpp_worker_stats(void* w, char* out_json, uint32_t
         st.total_compute_ms);
     if (n < 0 || static_cast<uint32_t>(n) >= cap) return -2;
     return n;
+}
+
+// ============================================================================
+// v43.0 SUPERNOVA: Causal FlashAttention-2 Prefill & Contiguous M-Split C-ABI
+// ============================================================================
+namespace {
+
+struct PrefillEmaEntry {
+    double gpu_ms_per_tok = 0.0;
+    double cpu_ms_per_tok = 0.0;
+    bool gpu_valid = false;
+    bool cpu_valid = false;
+};
+
+struct PrefillEmaTracker {
+    std::mutex mu;
+    std::unordered_map<int32_t, PrefillEmaEntry> entries; // key: qtype (2,8,16,21) or 1000 for BF16-X12
+
+    static void update_ema(double& dst, bool& valid, double sample) noexcept {
+        if (!(sample > 0.0) || !std::isfinite(sample)) return;
+        if (!valid) {
+            dst = sample;
+            valid = true;
+        } else {
+            dst = 0.7 * dst + 0.3 * sample;
+        }
+    }
+
+    uint32_t choose_m_gpu(int32_t key, uint32_t M, float forced_gpu_frac) {
+        if (M == 0u) return 0u;
+        if (forced_gpu_frac >= 0.0f && forced_gpu_frac <= 1.0f) {
+            if (forced_gpu_frac <= 0.0f) return 0u;
+            if (forced_gpu_frac >= 1.0f) return M;
+            uint32_t mg = static_cast<uint32_t>(std::lround(static_cast<double>(M) * forced_gpu_frac));
+            mg = (mg + 8u) & ~15u;
+            return std::min<uint32_t>(M, mg);
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = entries.find(key);
+        if (it == entries.end() || !it->second.gpu_valid || !it->second.cpu_valid) {
+            // Default bootstrap split: ~75% GPU / 25% CPU rounded to 16
+            if (M <= 16u) return M;
+            const uint32_t mg = std::min<uint32_t>(M, (static_cast<uint32_t>(M * 3u / 4u) + 8u) & ~15u);
+            return (mg == 0u) ? M : mg;
+        }
+        const double tg = it->second.gpu_ms_per_tok;
+        const double tc = it->second.cpu_ms_per_tok;
+        // Strict Pareto collapse when one tier is > 6x slower
+        if (tc > 6.0 * tg) return M;
+        if (tg > 6.0 * tc) return 0u;
+        const double gpu_frac = tc / (tg + tc);
+        uint32_t mg = static_cast<uint32_t>(std::lround(static_cast<double>(M) * gpu_frac));
+        mg = (mg + 8u) & ~15u;
+        return std::min<uint32_t>(M, mg);
+    }
+
+    void record(int32_t key, uint32_t m_gpu, double gpu_ms, uint32_t m_cpu, double cpu_ms) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto& e = entries[key];
+        if (m_gpu > 0u && gpu_ms > 0.0) update_ema(e.gpu_ms_per_tok, e.gpu_valid, gpu_ms / static_cast<double>(m_gpu));
+        if (m_cpu > 0u && cpu_ms > 0.0) update_ema(e.cpu_ms_per_tok, e.cpu_valid, cpu_ms / static_cast<double>(m_cpu));
+    }
+};
+
+static PrefillEmaTracker& prefill_ema_tracker() {
+    static PrefillEmaTracker* s_tracker = new PrefillEmaTracker();
+    return *s_tracker;
+}
+
+static void apply_bias_and_add_rows(float* dst,
+                                    const float* src,
+                                    uint32_t M,
+                                    uint32_t N,
+                                    const float* bias_or_null,
+                                    int32_t add_to_y) noexcept {
+    for (uint32_t m = 0u; m < M; ++m) {
+        float* dr = dst + static_cast<size_t>(m) * N;
+        const float* sr = src + static_cast<size_t>(m) * N;
+        if (bias_or_null && add_to_y) {
+            for (uint32_t n = 0u; n < N; ++n) dr[n] += sr[n] + bias_or_null[n];
+        } else if (bias_or_null) {
+            for (uint32_t n = 0u; n < N; ++n) dr[n] = sr[n] + bias_or_null[n];
+        } else if (add_to_y) {
+            for (uint32_t n = 0u; n < N; ++n) dr[n] += sr[n];
+        } else if (dr != sr) {
+            std::memcpy(dr, sr, static_cast<size_t>(N) * sizeof(float));
+        }
+    }
+}
+
+static inline uint16_t f32_to_bf16_v43(float f) noexcept {
+    uint32_t u = 0u;
+    std::memcpy(&u, &f, 4u);
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+static inline float bf16_to_f32_v43(uint16_t b) noexcept {
+    const uint32_t u = static_cast<uint32_t>(b) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4u);
+    return f;
+}
+
+static double run_ms_now() noexcept {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+}  // namespace
+
+NEXUS_CLOUD_API int32_t nexus_gpu_gqa_prefill_flash_causal_f32(
+    void* handle,
+    const float* q_f32,
+    const float* k_f32,
+    const float* v_f32,
+    float* out_f32,
+    uint32_t M,
+    uint32_t seq_len,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t pos_offset,
+    float scale,
+    float logit_softcap,
+    int32_t causal,
+    int32_t use_bf16io) {
+    if (!q_f32 || !k_f32 || !v_f32 || !out_f32 ||
+        M == 0u || seq_len == 0u || num_q_heads == 0u || num_kv_heads == 0u ||
+        (num_q_heads % num_kv_heads) != 0u || head_dim == 0u || head_dim > 256u) {
+        return -1;
+    }
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    auto* pg = h ? h->primary_gpu() : nullptr;
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(pg);
+    if (!ocl || !ocl->is_ready()) return 0;
+    const bool ok = ocl->gqa_prefill_flash_causal_host(
+        q_f32, k_f32, v_f32, out_f32,
+        M, seq_len, num_q_heads, num_kv_heads, head_dim,
+        pos_offset, scale, logit_softcap, causal != 0, use_bf16io != 0, &h->last_error);
+    return ok ? 1 : -2;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_prefill_m_split_quant_f32(
+    void* handle,
+    uint64_t tensor_id,
+    int32_t qtype,
+    const void* w_host_or_null,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    const float* bias_or_null,
+    int32_t add_to_y,
+    int32_t use_bf16io,
+    float forced_gpu_frac,
+    uint32_t* out_m_gpu_or_null,
+    uint32_t* out_m_cpu_or_null,
+    double* out_gpu_ms_or_null,
+    double* out_cpu_ms_or_null) {
+    if (!handle || !x_f32 || !y_f32 || M == 0u || N == 0u || K == 0u || !nexus_quant_valid_shape(qtype, K)) {
+        return -1;
+    }
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    auto* pg = h->primary_gpu();
+    const uint64_t row_bytes = nexus_quant_row_bytes(qtype, K);
+    const uint64_t data_bytes = static_cast<uint64_t>(N) * row_bytes;
+
+    // Resolve host quantized weight pointer for CPU tier
+    const uint8_t* w_cpu = static_cast<const uint8_t*>(w_host_or_null);
+    if (!w_cpu) {
+        auto qit = h->cpu_quant_tensors.find(tensor_id);
+        if (qit != h->cpu_quant_tensors.end() && qit->second.qtype == qtype &&
+            qit->second.rows >= N && qit->second.cols == K) {
+            w_cpu = qit->second.data.data();
+        } else {
+            auto sqit = h->split_quant_tensors.find(tensor_id);
+            if (sqit != h->split_quant_tensors.end() && sqit->second.qtype == qtype &&
+                sqit->second.cpu_row_base == 0u && sqit->second.total_rows >= N && sqit->second.cols == K) {
+                w_cpu = sqit->second.cpu_part.data.data();
+            }
+        }
+    }
+
+    // Ensure GPU tensor is resident if requested and we have host weights
+    bool gpu_ready = (pg != nullptr && pg->is_ready());
+    bool gpu_has = gpu_ready && (pg->has_quant_tensor(tensor_id) || h->gpu_quant_tids.count(tensor_id) != 0u);
+    uint64_t gpu_tid = tensor_id;
+    if (gpu_ready && !gpu_has) {
+        auto sqit = h->split_quant_tensors.find(tensor_id);
+        if (sqit != h->split_quant_tensors.end() && sqit->second.gpu_has_full &&
+            sqit->second.qtype == qtype && sqit->second.total_rows >= N && sqit->second.cols == K) {
+            gpu_tid = sqit->second.gpu_sub_tid;
+            gpu_has = true;
+        }
+    }
+    if (gpu_ready && !gpu_has && w_cpu != nullptr) {
+        if (pg->put_tensor_quant(tensor_id, qtype, w_cpu, data_bytes, N, K, &h->last_error)) {
+            h->gpu_quant_tids.insert(tensor_id);
+            gpu_has = true;
+        } else {
+            gpu_ready = false;
+        }
+    }
+
+    const bool cpu_avail = (w_cpu != nullptr);
+    if (!gpu_has && !cpu_avail) return 0;
+
+    uint32_t m_gpu = 0u;
+    if (gpu_has && !cpu_avail) {
+        m_gpu = M;
+    } else if (!gpu_has && cpu_avail) {
+        m_gpu = 0u;
+    } else {
+        m_gpu = prefill_ema_tracker().choose_m_gpu(qtype, M, forced_gpu_frac);
+    }
+    const uint32_t m_cpu = M - m_gpu;
+
+    double gpu_ms = 0.0;
+    double cpu_ms = 0.0;
+    bool gpu_ok = true;
+    std::vector<float> gpu_y_tmp;
+    std::vector<float> cpu_y_tmp;
+    std::vector<uint16_t> gpu_xb_tmp, gpu_yb_tmp;
+    std::thread cpu_th;
+
+    // Launch GPU half asynchronously when supported (FP32 non-bias direct async split)
+    const bool use_async_gpu = (m_gpu > 0u && m_cpu > 0u && use_bf16io == 0);
+    const double t_gpu0 = run_ms_now();
+    if (use_async_gpu) {
+        gpu_ok = pg->linear_quant_host_begin(gpu_tid, x_f32, m_gpu, N, K, &h->last_error);
+        if (!gpu_ok) return -2;
+    } else if (m_gpu > 0u) {
+        // Run CPU concurrently in a thread while GPU executes synchronously
+        if (m_cpu > 0u) {
+            cpu_y_tmp.assign(static_cast<size_t>(m_cpu) * N, 0.0f);
+            cpu_th = std::thread([&]() {
+                const double tc0 = run_ms_now();
+                const float* xc = x_f32 + static_cast<size_t>(m_gpu) * K;
+                if ((qtype == 2 || qtype == 8) &&
+                    SharedCpuPool::instance().core_quant_gemm_f32(qtype, w_cpu, N, K, xc, cpu_y_tmp.data(), m_cpu)) {
+                    // computed via nexus_core
+                } else {
+                    run_cpu_quant_gemm_strided(h->cpu_pool, qtype, w_cpu, xc, cpu_y_tmp.data(),
+                                               m_cpu, N, K, N, 0u, h->cpu_pool.num_threads());
+                }
+                cpu_ms = run_ms_now() - tc0;
+            });
+        }
+        if (use_bf16io != 0) {
+            gpu_xb_tmp.resize(static_cast<size_t>(m_gpu) * K);
+            gpu_yb_tmp.resize(static_cast<size_t>(m_gpu) * N);
+            for (size_t i = 0u; i < gpu_xb_tmp.size(); ++i) gpu_xb_tmp[i] = f32_to_bf16_v43(x_f32[i]);
+            gpu_ok = pg->linear_quant_host_bf16io(gpu_tid, gpu_xb_tmp.data(), gpu_yb_tmp.data(), m_gpu, N, K, &h->last_error);
+            if (gpu_ok) {
+                gpu_y_tmp.resize(static_cast<size_t>(m_gpu) * N);
+                for (size_t i = 0u; i < gpu_y_tmp.size(); ++i) gpu_y_tmp[i] = bf16_to_f32_v43(gpu_yb_tmp[i]);
+            }
+        } else {
+            gpu_y_tmp.resize(static_cast<size_t>(m_gpu) * N);
+            gpu_ok = pg->linear_quant_host(gpu_tid, x_f32, gpu_y_tmp.data(), m_gpu, N, K, &h->last_error);
+        }
+        gpu_ms = run_ms_now() - t_gpu0;
+        if (cpu_th.joinable()) cpu_th.join();
+        if (!gpu_ok) return -2;
+        apply_bias_and_add_rows(y_f32, gpu_y_tmp.data(), m_gpu, N, bias_or_null, add_to_y);
+        if (m_cpu > 0u) {
+            apply_bias_and_add_rows(y_f32 + static_cast<size_t>(m_gpu) * N, cpu_y_tmp.data(), m_cpu, N, bias_or_null, add_to_y);
+        }
+    }
+
+    if (use_async_gpu) {
+        cpu_y_tmp.assign(static_cast<size_t>(m_cpu) * N, 0.0f);
+        const double tc0 = run_ms_now();
+        const float* xc = x_f32 + static_cast<size_t>(m_gpu) * K;
+        if ((qtype == 2 || qtype == 8) &&
+            SharedCpuPool::instance().core_quant_gemm_f32(qtype, w_cpu, N, K, xc, cpu_y_tmp.data(), m_cpu)) {
+            // computed via nexus_core
+        } else {
+            run_cpu_quant_gemm_strided(h->cpu_pool, qtype, w_cpu, xc, cpu_y_tmp.data(),
+                                       m_cpu, N, K, N, 0u, h->cpu_pool.num_threads());
+        }
+        cpu_ms = run_ms_now() - tc0;
+        gpu_y_tmp.resize(static_cast<size_t>(m_gpu) * N);
+        gpu_ok = pg->linear_quant_host_end(gpu_y_tmp.data(), m_gpu, N, &h->last_error);
+        pg->finish();
+        gpu_ms = run_ms_now() - t_gpu0;
+        if (!gpu_ok) return -2;
+        apply_bias_and_add_rows(y_f32, gpu_y_tmp.data(), m_gpu, N, bias_or_null, add_to_y);
+        apply_bias_and_add_rows(y_f32 + static_cast<size_t>(m_gpu) * N, cpu_y_tmp.data(), m_cpu, N, bias_or_null, add_to_y);
+    } else if (m_gpu == 0u && m_cpu > 0u) {
+        cpu_y_tmp.assign(static_cast<size_t>(m_cpu) * N, 0.0f);
+        const double tc0 = run_ms_now();
+        if ((qtype == 2 || qtype == 8) &&
+            SharedCpuPool::instance().core_quant_gemm_f32(qtype, w_cpu, N, K, x_f32, cpu_y_tmp.data(), m_cpu)) {
+            // computed via nexus_core
+        } else {
+            run_cpu_quant_gemm_strided(h->cpu_pool, qtype, w_cpu, x_f32, cpu_y_tmp.data(),
+                                       m_cpu, N, K, N, 0u, h->cpu_pool.num_threads());
+        }
+        cpu_ms = run_ms_now() - tc0;
+        apply_bias_and_add_rows(y_f32, cpu_y_tmp.data(), m_cpu, N, bias_or_null, add_to_y);
+    }
+
+    if (m_gpu > 0u) h->stat_gpu_calls++;
+    if (m_cpu > 0u) h->stat_cpu_calls++;
+    if (m_gpu > 0u && m_cpu > 0u) h->stat_omni_split_calls++;
+    prefill_ema_tracker().record(qtype, m_gpu, gpu_ms, m_cpu, cpu_ms);
+
+    if (out_m_gpu_or_null) *out_m_gpu_or_null = m_gpu;
+    if (out_m_cpu_or_null) *out_m_cpu_or_null = m_cpu;
+    if (out_gpu_ms_or_null) *out_gpu_ms_or_null = gpu_ms;
+    if (out_cpu_ms_or_null) *out_cpu_ms_or_null = cpu_ms;
+    return 1;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_prefill_m_split_bf16_x12_f32(
+    void* handle,
+    uint64_t tensor_id,
+    const void* nx12_host_or_null,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    const float* bias_or_null,
+    int32_t add_to_y,
+    float forced_gpu_frac,
+    uint32_t* out_m_gpu_or_null,
+    uint32_t* out_m_cpu_or_null,
+    double* out_gpu_ms_or_null,
+    double* out_cpu_ms_or_null) {
+    if (!handle || !x_f32 || !y_f32 || M == 0u || N == 0u || K == 0u) return -1;
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    auto* pg = h->primary_gpu();
+    static constexpr int32_t kEmaKeyBf16X12 = 1000;
+
+    const uint8_t* nx12_cpu = static_cast<const uint8_t*>(nx12_host_or_null);
+    void* core_mat = nullptr;
+    if (!nx12_cpu) {
+        auto cit = h->cpu_tensors.find(tensor_id);
+        if (cit != h->cpu_tensors.end() && cit->second.rows >= N && cit->second.cols == K) {
+            nx12_cpu = cit->second.blob.data();
+        } else {
+            auto sit = h->split_tensors.find(tensor_id);
+            if (sit != h->split_tensors.end() && sit->second.cpu_row_base == 0u &&
+                sit->second.total_rows >= N && sit->second.cols == K) {
+                nx12_cpu = sit->second.cpu_part.blob.data();
+                core_mat = sit->second.core_bf16_mat;
+            }
+        }
+    }
+
+    bool gpu_ready = (pg != nullptr && pg->is_ready());
+    uint64_t gpu_tid = tensor_id;
+    bool gpu_has = gpu_ready && (pg->has_tensor(tensor_id) || h->gpu_tids.count(tensor_id) != 0u);
+    if (gpu_ready && !gpu_has) {
+        auto sit = h->split_tensors.find(tensor_id);
+        if (sit != h->split_tensors.end() && sit->second.gpu_has_full &&
+            sit->second.total_rows >= N && sit->second.cols == K) {
+            gpu_tid = sit->second.gpu_sub_tid;
+            gpu_has = true;
+        }
+    }
+    if (gpu_ready && !gpu_has && nx12_cpu != nullptr) {
+        nexus::klt3::NexusX12MatHeader hdr{};
+        std::memcpy(&hdr, nx12_cpu, sizeof(hdr));
+        const size_t est_bytes = static_cast<size_t>(std::max<uint32_t>(hdr.plane_a_off, hdr.plane_b_off)) +
+                                 static_cast<size_t>(hdr.rows) * hdr.cols;
+        size_t blob_bytes = est_bytes;
+        if (hdr.n_esc > 0u) {
+            blob_bytes = std::max(blob_bytes, static_cast<size_t>(hdr.esc_delta_off) + static_cast<size_t>(hdr.n_esc));
+        } else {
+            blob_bytes = std::max(static_cast<size_t>(hdr.plane_a_off) + static_cast<size_t>(hdr.rows) * hdr.cols,
+                                  static_cast<size_t>(hdr.plane_b_off) + static_cast<size_t>(hdr.rows) * (hdr.cols / 2u));
+        }
+        if (pg->put_tensor_nx12(tensor_id, nx12_cpu, blob_bytes, &h->last_error)) {
+            h->gpu_tids.insert(tensor_id);
+            gpu_has = true;
+        } else {
+            gpu_ready = false;
+        }
+    }
+
+    const bool cpu_avail = (nx12_cpu != nullptr);
+    if (!gpu_has && !cpu_avail) return 0;
+
+    uint32_t m_gpu = 0u;
+    if (gpu_has && !cpu_avail) m_gpu = M;
+    else if (!gpu_has && cpu_avail) m_gpu = 0u;
+    else m_gpu = prefill_ema_tracker().choose_m_gpu(kEmaKeyBf16X12, M, forced_gpu_frac);
+    const uint32_t m_cpu = M - m_gpu;
+
+    double gpu_ms = 0.0;
+    double cpu_ms = 0.0;
+    std::vector<float> gpu_y_tmp, cpu_y_tmp;
+
+    if (m_gpu > 0u && m_cpu > 0u) {
+        const double tg0 = run_ms_now();
+        if (!pg->linear_host_begin(gpu_tid, x_f32, m_gpu, N, K, &h->last_error)) return -2;
+        cpu_y_tmp.assign(static_cast<size_t>(m_cpu) * N, 0.0f);
+        const double tc0 = run_ms_now();
+        const float* xc = x_f32 + static_cast<size_t>(m_gpu) * K;
+        if (!(core_mat && SharedCpuPool::instance().core_gemm_exact_f32(core_mat, xc, cpu_y_tmp.data(), m_cpu))) {
+            run_cpu_nx12_gemm_range(h->cpu_pool, nx12_cpu, xc, cpu_y_tmp.data(), m_cpu, 0u, N, K, N, 0u, h->cpu_pool.num_threads());
+        }
+        cpu_ms = run_ms_now() - tc0;
+        gpu_y_tmp.resize(static_cast<size_t>(m_gpu) * N);
+        if (!pg->linear_host_end(gpu_y_tmp.data(), m_gpu, N, &h->last_error)) return -2;
+        pg->finish();
+        gpu_ms = run_ms_now() - tg0;
+        apply_bias_and_add_rows(y_f32, gpu_y_tmp.data(), m_gpu, N, bias_or_null, add_to_y);
+        apply_bias_and_add_rows(y_f32 + static_cast<size_t>(m_gpu) * N, cpu_y_tmp.data(), m_cpu, N, bias_or_null, add_to_y);
+    } else if (m_gpu > 0u) {
+        const double tg0 = run_ms_now();
+        gpu_y_tmp.resize(static_cast<size_t>(m_gpu) * N);
+        if (!pg->linear_host(gpu_tid, x_f32, gpu_y_tmp.data(), m_gpu, N, K, nullptr, &h->last_error)) return -2;
+        pg->finish();
+        gpu_ms = run_ms_now() - tg0;
+        apply_bias_and_add_rows(y_f32, gpu_y_tmp.data(), m_gpu, N, bias_or_null, add_to_y);
+    } else if (m_cpu > 0u) {
+        cpu_y_tmp.assign(static_cast<size_t>(m_cpu) * N, 0.0f);
+        const double tc0 = run_ms_now();
+        if (!(core_mat && SharedCpuPool::instance().core_gemm_exact_f32(core_mat, x_f32, cpu_y_tmp.data(), m_cpu))) {
+            run_cpu_nx12_gemm_range(h->cpu_pool, nx12_cpu, x_f32, cpu_y_tmp.data(), m_cpu, 0u, N, K, N, 0u, h->cpu_pool.num_threads());
+        }
+        cpu_ms = run_ms_now() - tc0;
+        apply_bias_and_add_rows(y_f32, cpu_y_tmp.data(), m_cpu, N, bias_or_null, add_to_y);
+    }
+
+    if (m_gpu > 0u) h->stat_gpu_calls++;
+    if (m_cpu > 0u) h->stat_cpu_calls++;
+    if (m_gpu > 0u && m_cpu > 0u) h->stat_omni_split_calls++;
+    prefill_ema_tracker().record(kEmaKeyBf16X12, m_gpu, gpu_ms, m_cpu, cpu_ms);
+
+    if (out_m_gpu_or_null) *out_m_gpu_or_null = m_gpu;
+    if (out_m_cpu_or_null) *out_m_cpu_or_null = m_cpu;
+    if (out_gpu_ms_or_null) *out_gpu_ms_or_null = gpu_ms;
+    if (out_cpu_ms_or_null) *out_cpu_ms_or_null = cpu_ms;
+    return 1;
 }

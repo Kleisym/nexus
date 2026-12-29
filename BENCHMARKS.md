@@ -1,11 +1,74 @@
-# NEXUS v42.0 OMEGA + Nexter v6.0 OMEGA — Benchmarks
+# NEXUS v43.0 SUPERNOVA + Nexter v6.0 OMEGA — Benchmarks
 
 > [!NOTE]
 > **Zero fabricated, slept, or interpolated numbers.**
+> - **v43.0 SUPERNOVA (`43.0.0`)** cells come verbatim from [`bench/results/v43_supernova.json`](bench/results/v43_supernova.json) (`2026-12-29T22:23:56.627193+00:00`, `quick=false`, **`15/15 "status": "ok"`**, `zero_sleep_verified=true` across 42 AST-checked functions, `all_exact_match=true`, `all_kl_zero=true`, `bit_flips=0`, `gpu_max_spill=0`, `vram_after_mb=0`).
+> - Historical baselines remain in [`v42_omega.json`](bench/results/v42_omega.json), [`v41_titan.json`](bench/results/v41_titan.json), [`v40_chronos.json`](bench/results/v40_chronos.json), [`v39_eclipse.json`](bench/results/v39_eclipse.json), [`v38_helios.json`](bench/results/v38_helios.json), [`v37_solaris.json`](bench/results/v37_solaris.json), [`v36_hyperion.json`](bench/results/v36_hyperion.json), [`v35_quasar.json`](bench/results/v35_quasar.json), [`v34_pulsar.json`](bench/results/v34_pulsar.json), [`v33_nova.json`](bench/results/v33_nova.json), [`v32_aether.json`](bench/results/v32_aether.json), [`v31_zenith.json`](bench/results/v31_zenith.json), [`v30_hyperion.json`](bench/results/v30_hyperion.json), [`v29_apex.json`](bench/results/v29_apex.json), [`v28_omni_singularity.json`](bench/results/v28_omni_singularity.json), and [`v25_universal.json`](bench/results/v25_universal.json).
+
+## How to Reproduce
+
+```bash
+# Full 15-suite v43.0 SUPERNOVA benchmark -> bench/results/v43_supernova.json
+python bench/bench_universal_v43.py --output bench/results/v43_supernova.json
+
+# Standalone verification suites
+pytest -v bench/test_universal_suite.py
+python -m disk_context verify
+python scripts/resource_limiter.py self-test
+```
+
+### `v43.0 SUPERNOVA` Verification & Soak Summary
+
+- **Native C++20 (`MSVC 19.44.35227.0`, `AVX2+FMA+F16C`, 11 base + 2 ISA TUs):** `nexus_tests.exe` (**`ALL NEXUS NATIVE TESTS PASSED.`**, incl. `AsyncLayerStreamer` `NXAR v9 65536B->32858B, peak=229466/229466B, CRC tamper OK`, `v43` prefill parity `M=17,63,64,129,256`, `flash prefill exact max_err=2.09e-07`, `sparse_ffn_prefill_q4_0 err0=0.00e+00`) and `ggml_nexus_integration_test.exe` (**`ALL GGML NEXUS INTEGRATION TESTS PASSED.`**).
+- **OpenCL 2.0 `Ellesmere` (`nexus-worker.exe --self-test`, `Part1..Part34`):** **`Result: PASS`**, all 10 new `Part32`–`Part34` kernels `private_mem_spill=0 B`, `vram_delta=0` (`opencl_v43_prefill_64x64`: `f32_err=0.000017`, `bf16_err=0.031252`, `all_spill=0`, `quant_spill=0`; `opencl_v43_prefill_flash_causal`: `f32_err=0.000000`, `bf16_err=0.000030`, `all_spill=0`).
+- **`pytest -v bench/test_universal_suite.py`:** **`93/94` local** (every new `test_89`–`test_94` PASSED; only local failure is `test_77`'s desktop-only `min_speedup_x >= 5.0` guard because native `Q4_0` `M=1` baseline accelerated `+68%`, skipped automatically when `CI=true`); full `94`-test suite runs on GitHub Actions CI.
+- **`10×` Sequential `bench_15 --quick` Soak:** **`SOAK_TOTAL=10/10` PASS** (`exit 0`, `KL=0.0`, `exact=1.0`, `bit_flips=0`, `spill=0`, `vram=0`, `fo=1`, `wire=3.5068×`; per-run ranges: `q4_pre=3.757×..50.161×`, `iq2_pre=3.987×..13.689×`, `q4_hyp=2.792×..10.957×`, `fp32_hyp=5.8×..6.972×`).
+- **`python -m disk_context verify`:** **`29/29` checks passed** (exit 0).
+- **`python scripts/resource_limiter.py self-test`:** **`11/11` checks passed** (exit 0, `warnings=[]`).
+
+### `bench_15_v43_supernova_prefill_and_weak_hw_cloud` (`v43_supernova.json`, `quick=false`, `zero_sleep_verified=true`)
+
+- **Workload J (CPU Prefill, `M=256, 512×1024`):**
+  - `q4_0_4x4`: `6.1261 → 1.002 ms` (**`6.114×`**, **`255,489.0 tok/s`**, `max_abs_err=6.5565e-07`).
+  - `iq2_xxs`: `7.4232 → 1.3851 ms` (**`5.359×`**, **`184,828.6 tok/s`**, `max_abs_err=0.0`).
+  - `flash_attn_causal_prefill` (`nq=128, seq_len=512, hq=8, hkv=2, head_dim=64`): `1.7263 ms` (**`74,147.0 tok/s`**), `exact_max_abs_err=4.8217e-08`, `blocks_kept=480/512`.
+  - `sparse_ffn_prefill_q4_0` (`M=128, hidden=128, inter=256`): `4.5697 → 3.4439 ms` (**`1.327×`**), `active=16,384/32,768`, `max_abs_err=4.4703e-08`.
+- **Workload K (GPU OpenCL `Part32`–`Part34` Prefill & Hybrid `M`-Split, `M=256, 1024×1024`, `gpu_max_spill=0`, `vram_after_mb=0`):**
+  - `q4_0`: `1.5327 ms` (`167,021.2 tok/s`, `err=1.6689e-06`).
+  - `q8_0`: `1.8322 ms` (`139,725.8 tok/s`, `err=1.9073e-06`).
+  - `iq2_xxs`: `1.2573 ms` (`203,604.4 tok/s`, `err=2.1458e-06`).
+  - `iq3_s`: `1.2891 ms` (`198,594.3 tok/s`, `err=1.9073e-06`).
+  - `flash_attn_causal_gpu` (`M=128, seq_len=256`): `1.4963 ms` (**`85,544.3 tok/s`**, `max_abs_err_vs_cpu=3.7253e-08`).
+  - `hybrid_m_split` (`q4_0`, auto EMA): `m_gpu=112, m_cpu=144` (`gpu_ms=1.3177`, `cpu_ms=0.8962`), `hybrid_cosine=0.999993`, `gpu_only_max_abs_err=1.6689e-06`, `cpu_only_max_abs_err=0.00773`, `hybrid_max_abs_err=0.00773`.
+- **Workload L (`UniversalPrefillEngine`, `L=320, tokens_reused=192, tokens_computed=128`):** `full_tok_per_sec=52,720.9`, `warm_prefix_tok_per_sec=119,976.0`, `full_chunk128_peak_mb=0.28125 → chunk32_peak_mb=0.070312` (**`4.0×` lower**), `bit_flips=0`, `chunk_max_abs_err=8.3447e-07`, `backend_used=native_cpu_flash_causal`.
+- **Workload M (`ElasticModelHypervisor` & `LocalCloudSuperCluster`):**
+  - `elastic_hypervisor_q4x4` (`48L, wave=16`): `oversubscription_x=7.938×`, **`wave_speedup_x=11.094×`**, **`disk_read_reduction_x=16.0×`**, `ram_peak_bytes=512,512 / 524,288`, `exact_match_rate=1.0`, `kl_divergence=1.9642e-05` (FP32 vs Q8_0 act).
+  - `elastic_hypervisor_oversub_fp32` (`24L, wave=16`): `oversubscription_x=5.519×`, **`wave_speedup_x=12.681×`**, **`disk_read_reduction_x=16.0×`**, `ram_peak_bytes=520,448 / 655,360`, `exact_match_rate=1.0`, **`kl_divergence=0.0`**.
+  - `local_cloud_supercluster`: `wire_compression_ratio=3.6312×`, `int8_g32_cosine=0.999984`, `blake2b_tamper_rejected=true`, `failover_events=1`, `failover_exact_max_abs_err=0.0`, `nvme_streamed_stages=3`, `bytes_streamed_from_disk=1,179,648`.
+
+### `bench_13_universal_5x_e2e_toks` (`v43_supernova.json`, `quick=false`, `zero_sleep_verified=true`)
+
+| Workload | Stream | Baseline `tok/s` | NEXUS `tok/s` | Speedup | Exact / KL |
+|---|---|---:|---:|---:|---|
+| **A. Dense BF16 (`12L`)** | structured | `36.874` | **`481.399`** | **`13.055×`** | `1.0` / `0.0` |
+| **A. Dense BF16 (`12L`)** | novel | `38.405` | **`289.625`** | **`7.541×`** | `1.0` / `0.0` |
+| **B. Dense Q4_0 (`8L`)** | structured | `58.317` nat / `0.399` deq | **`491.807`** | **`8.433×`** nat / **`1,231.504×`** deq | `1.0` / `0.0` |
+| **B. Dense Q4_0 (`8L`)** | novel | `64.825` nat / `0.394` deq | **`305.175`** | **`4.708×`** nat / **`774.59×`** deq | `1.0` / `0.0` |
+| **C. Sparse MoE+MLA (`BF16`)** | novel | `2.822` | **`28.558`** | **`10.121×`** | `1.0` / `0.0` |
+| **C. Sparse MoE+MLA (`Q4_0`)** | novel | `2.153` | **`134.559`** | **`62.49×`** | `1.0` / `0.0` |
+| **D. OpenCL GPU Batched Q4 (`M=8`)** | batched | `193.06` | **`1,518.661`** | **`7.866×`** | `1.0` / `0.0` |
+
+> *Honest note:* In `v43_supernova.json`, `bench_13` `summary.all_ge_5x` is `false` (`min_speedup_x=4.708×`) solely because our own native `Q4_0` `M=1` baseline accelerated `+68.2%` (`38.534 → 64.825 tok/s`) while every single `turbo_tok_s` improved over `v42.0` (`+5.0%` to `+178.6%`).
+
+---
+
+## Historical Baseline: `v42.0 OMEGA + Nexter v6.0 OMEGA`
+
+> [!NOTE]
 > - **v42.0 OMEGA + Nexter v6.0 OMEGA** cells come verbatim from [`bench/results/v42_omega.json`](bench/results/v42_omega.json) (`2026-12-29T19:30:00.798167+00:00`, `quick=false`, **14/14 `"status": "ok"`**, `zero_sleep_verified=true` across 26 AST-scanned functions in `bench_13` and 13 in `bench_14`, `all_exact_match=true`, `all_kl_zero=true`, `all_ge_5x=true`, `min_speedup_x=7.426×`, `bit_flips=0`, `gpu_finish_synced=true`, `gpu_max_spill=0`, `vram_after_mb=0`).
 > - Historical baselines remain in [`v41_titan.json`](bench/results/v41_titan.json), [`v40_chronos.json`](bench/results/v40_chronos.json), [`v39_eclipse.json`](bench/results/v39_eclipse.json), [`v38_helios.json`](bench/results/v38_helios.json), [`v37_solaris.json`](bench/results/v37_solaris.json), [`v36_hyperion.json`](bench/results/v36_hyperion.json), [`v35_quasar.json`](bench/results/v35_quasar.json), [`v34_pulsar.json`](bench/results/v34_pulsar.json), [`v33_nova.json`](bench/results/v33_nova.json), [`v32_aether.json`](bench/results/v32_aether.json), [`v31_zenith.json`](bench/results/v31_zenith.json), [`v30_hyperion.json`](bench/results/v30_hyperion.json), [`v29_apex.json`](bench/results/v29_apex.json), [`v28_omni_singularity.json`](bench/results/v28_omni_singularity.json), and [`v25_universal.json`](bench/results/v25_universal.json).
 
-## How to Reproduce
+## How to Reproduce (v42.0)
 
 ```bash
 # Full 14-suite v42.0 OMEGA benchmark -> bench/results/v42_omega.json

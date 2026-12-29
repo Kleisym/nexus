@@ -1,4 +1,4 @@
-"""Zero-copy ctypes FFI bindings for NEXUS v42.0 OMEGA native libraries.
+"""Zero-copy ctypes FFI bindings for NEXUS v43.0 SUPERNOVA native libraries.
 
 Locates `nexus_core` and `nexus_cloud` shared libraries dynamically across:
   - `NEXUS_LIB_PATH` / `NEXUS_CLOUD_LIB_PATH` environment variables
@@ -16,7 +16,10 @@ import os
 import platform
 import struct
 import threading
+import time
 import zlib
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
@@ -731,6 +734,78 @@ NexusSpecRouterDecision = NexusSpecRouterDecisionC
 NexusSpecArmTelemetry = NexusSpecArmTelemetryC
 NexusSpecRouterTelemetry = NexusSpecRouterTelemetryC
 NexusPrefixSlotHeader = NexusPrefixSlotHeaderC
+
+# ---- NEXUS v43.0 SUPERNOVA Constants & C-ABI Structs ----
+NXLS_MAGIC_V43 = b"NXLS4300"
+NXLS_VERSION_V43 = 1
+NXLS_HEADER_SIZE = 64
+NXLS_CODEC_RAW = 0
+NXLS_CODEC_NXAR = 1
+NXLS_CODEC_ZLIB = 2
+
+NXLS_DTYPE_F32 = 0
+NXLS_DTYPE_BF16 = 1
+NXLS_DTYPE_BF16_X12 = 2
+NXLS_DTYPE_Q4_0 = 3
+NXLS_DTYPE_Q4_0_4X4 = 4
+NXLS_DTYPE_Q8_0 = 5
+NXLS_DTYPE_Q6_K = 6
+NXLS_DTYPE_IQ3_S = 7
+NXLS_DTYPE_IQ2_XXS = 8
+NXLS_DTYPE_IQ2_XS = 9
+NXLS_DTYPE_IQ1_S = 10
+NXLS_DTYPE_RAW = 11
+NXLS_DTYPE_F16 = 12
+NXLS_DTYPE_Q4_K = 13
+NXLS_DTYPE_IQ4_XS = 14
+
+_NXLS_HDR_V43 = struct.Struct("<8sIIQQQQIIII")   # 64 B exact
+_NXLS_DESC_V43 = struct.Struct("<QIIIIQQQIIQ")   # 64 B exact
+
+
+class NexusLayerRecordDescC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusLayerRecordDesc` (64 bytes)."""
+
+    _fields_ = [
+        ("record_id", ctypes.c_uint64),
+        ("codec", ctypes.c_uint32),
+        ("dtype_tag", ctypes.c_uint32),
+        ("rows", ctypes.c_uint32),
+        ("cols", ctypes.c_uint32),
+        ("file_offset", ctypes.c_uint64),
+        ("disk_bytes", ctypes.c_uint64),
+        ("raw_bytes", ctypes.c_uint64),
+        ("crc32", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint64),
+    ]
+
+
+class NexusLayerStreamerStatsC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusLayerStreamerStats` (128 bytes)."""
+
+    _fields_ = [
+        ("ram_bytes_current", ctypes.c_uint64),
+        ("ram_bytes_peak", ctypes.c_uint64),
+        ("ram_budget_bytes", ctypes.c_uint64),
+        ("slab_disk_bytes", ctypes.c_uint64),
+        ("slab_raw_bytes", ctypes.c_uint64),
+        ("num_records", ctypes.c_uint64),
+        ("disk_bytes_read", ctypes.c_uint64),
+        ("raw_bytes_served", ctypes.c_uint64),
+        ("prefetch_submitted", ctypes.c_uint64),
+        ("prefetch_hits", ctypes.c_uint64),
+        ("hot_hits", ctypes.c_uint64),
+        ("cold_faults", ctypes.c_uint64),
+        ("crc_checks", ctypes.c_uint64),
+        ("crc_errors", ctypes.c_uint64),
+        ("io_wait_ms", ctypes.c_double),
+        ("nxar_decode_ms", ctypes.c_double),
+    ]
+
+
+NexusLayerRecordDesc = NexusLayerRecordDescC
+NexusLayerStreamerStats = NexusLayerStreamerStatsC
 
 
 @dataclass(slots=True)
@@ -3295,6 +3370,87 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
         ],
         ctypes.c_int32,
     )
+    # v43.0 SUPERNOVA core extensions (exact C-ABI match with native/nexus_c_api.h)
+    _v43_fa_sig = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_float, ctypes.c_float, ctypes.c_int32, ctypes.c_float,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+    ]
+    _bind_opt(lib, "nexus_kv_prefill_flash_causal_f32", _v43_fa_sig, ctypes.c_int32)
+    _bind_opt(lib, "nexus_ggml_try_flash_attn_prefill_f32", _v43_fa_sig, ctypes.c_int32)
+    _bind_opt(
+        lib,
+        "nexus_sparse_ffn_prefill_q4_0_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_float, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(lib, "nexus_layer_slab_writer_create", [ctypes.c_char_p], ctypes.c_void_p)
+    _bind_opt(
+        lib,
+        "nexus_layer_slab_writer_append",
+        [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_layer_slab_writer_finalize",
+        [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)],
+        ctypes.c_int32,
+    )
+    _bind_opt(lib, "nexus_layer_slab_writer_free", [ctypes.c_void_p], None)
+    _bind_opt(
+        lib,
+        "nexus_layer_streamer_open",
+        [ctypes.c_char_p, ctypes.c_uint64, ctypes.c_int32],
+        ctypes.c_void_p,
+    )
+    _bind_opt(lib, "nexus_layer_streamer_prefetch", [ctypes.c_void_p, ctypes.c_uint64], ctypes.c_int32)
+    _bind_opt(
+        lib,
+        "nexus_layer_streamer_prefetch_batch",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_layer_streamer_acquire",
+        [
+            ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(lib, "nexus_layer_streamer_release", [ctypes.c_void_p, ctypes.c_uint64], ctypes.c_int32)
+    _bind_opt(lib, "nexus_layer_streamer_record_count", [ctypes.c_void_p], ctypes.c_int32)
+    _bind_opt(
+        lib,
+        "nexus_layer_streamer_get_record_desc",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(NexusLayerRecordDescC)],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_layer_streamer_stats",
+        [ctypes.c_void_p, ctypes.POINTER(NexusLayerStreamerStatsC)],
+        None,
+    )
+    _bind_opt(lib, "nexus_layer_streamer_close", [ctypes.c_void_p], None)
 
 
 def _env_pos_int(name: str) -> Optional[int]:
@@ -3790,6 +3946,44 @@ def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
             ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
             ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
             ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32,
+        ],
+        ctypes.c_int32,
+    )
+    # v43.0 SUPERNOVA cloud extensions (exact C-ABI match with omni_cloud/src/tools/nexus_cloud_c_api.cpp)
+    _bind_opt(
+        lib,
+        "nexus_gpu_gqa_prefill_flash_causal_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, ctypes.c_float,
+            ctypes.c_int32, ctypes.c_int32,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_cloud_prefill_m_split_quant_f32",
+        [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_float,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_cloud_prefill_m_split_bf16_x12_f32",
+        [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_int32, ctypes.c_float,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ],
         ctypes.c_int32,
     )
@@ -4522,6 +4716,7 @@ class NexusMatrix:
             self.close()
         except Exception:
             pass
+
 
 
 # ---------------------------------------------------------------------------
@@ -12204,6 +12399,7 @@ class NexusCloudHandle:
             pass
 
 
+
 class NexusCppWorkerHandle:
     """In-process wrapper for C++20 Nxc2WorkerServer exported by nexus_cloud."""
 
@@ -12276,3 +12472,1155 @@ class NexusCppWorkerHandle:
             self.close()
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# NEXUS v43.0 SUPERNOVA: FlashAttention-2 Prefill, Sparse Prefill FFN,
+# Hybrid M-Split Cloud Prefill, and NXLS4300 Elastic Layer Streamer
+# ---------------------------------------------------------------------------
+def _nxls_hdr_crc32(hdr64: bytes | bytearray | memoryview) -> int:
+    return zlib.crc32(hdr64[:60], 0) & 0xFFFFFFFF
+
+
+def _nxls_desc_to_dict(d: NexusLayerRecordDescC) -> dict[str, int]:
+    return {
+        "record_id": int(getattr(d, "record_id", 0)),
+        "codec": int(getattr(d, "codec", 0)),
+        "dtype_tag": int(getattr(d, "dtype_tag", 0)),
+        "rows": int(getattr(d, "rows", 0)),
+        "cols": int(getattr(d, "cols", 0)),
+        "file_offset": int(getattr(d, "file_offset", 0)),
+        "disk_bytes": int(getattr(d, "disk_bytes", 0)),
+        "raw_bytes": int(getattr(d, "raw_bytes", 0)),
+        "crc32": int(getattr(d, "crc32", 0)) & 0xFFFFFFFF,
+        "flags": int(getattr(d, "flags", 0)),
+    }
+
+
+def _nxls_stats_to_dict(s: NexusLayerStreamerStatsC, backend: str) -> dict[str, int | float | str]:
+    return {
+        "ram_bytes_current": int(getattr(s, "ram_bytes_current", 0)),
+        "ram_bytes_peak": int(getattr(s, "ram_bytes_peak", 0)),
+        "ram_budget_bytes": int(getattr(s, "ram_budget_bytes", 0)),
+        "slab_disk_bytes": int(getattr(s, "slab_disk_bytes", 0)),
+        "slab_raw_bytes": int(getattr(s, "slab_raw_bytes", 0)),
+        "num_records": int(getattr(s, "num_records", 0)),
+        "disk_bytes_read": int(getattr(s, "disk_bytes_read", 0)),
+        "raw_bytes_served": int(getattr(s, "raw_bytes_served", 0)),
+        "prefetch_submitted": int(getattr(s, "prefetch_submitted", 0)),
+        "prefetch_hits": int(getattr(s, "prefetch_hits", 0)),
+        "hot_hits": int(getattr(s, "hot_hits", 0)),
+        "cold_faults": int(getattr(s, "cold_faults", 0)),
+        "crc_checks": int(getattr(s, "crc_checks", 0)),
+        "crc_errors": int(getattr(s, "crc_errors", 0)),
+        "io_wait_ms": float(getattr(s, "io_wait_ms", 0.0)),
+        "nxar_decode_ms": float(getattr(s, "nxar_decode_ms", 0.0)),
+        "backend": backend,
+    }
+
+
+def _compute_kv_block_bounds_np(
+    k_f32: np.ndarray,
+    block_n: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute vectorized per-block `(k_means [H_kv, n_b, D], r_blocks [H_kv, n_b])`."""
+    h_kv, kv_len, hd = int(k_f32.shape[0]), int(k_f32.shape[1]), int(k_f32.shape[2])
+    bn = max(1, int(block_n))
+    n_blocks = (kv_len + bn - 1) // bn
+    k_means = np.empty((h_kv, n_blocks, hd), dtype=np.float32)
+    r_blocks = np.empty((h_kv, n_blocks), dtype=np.float32)
+    for b in range(n_blocks):
+        k0 = b * bn
+        k1 = min(kv_len, k0 + bn)
+        blk = k_f32[:, k0:k1, :]
+        mu = np.mean(blk, axis=1, dtype=np.float64).astype(np.float32)
+        diff = blk - mu[:, None, :]
+        rad = np.max(np.linalg.norm(diff, axis=-1), axis=1).astype(np.float32)
+        k_means[:, b, :] = mu
+        r_blocks[:, b] = rad
+    return k_means, r_blocks
+
+
+def kv_prefill_flash_causal_f32(
+    q_f32: np.ndarray,
+    k_f32: np.ndarray,
+    v_f32: np.ndarray,
+    *,
+    pos_offset: int = 0,
+    scale: Optional[float] = None,
+    eps_mass: float = 0.0,
+    k_means: Optional[np.ndarray] = None,
+    r_blocks: Optional[np.ndarray] = None,
+    block_m: int = 32,
+    block_n: int = 64,
+    causal: bool = True,
+    use_native: bool = True,
+) -> tuple[np.ndarray, int, int]:
+    """2D-tiled causal FlashAttention-2 prefill (`[H_q, Q, D]`, `[H_kv, KV, D]`).
+
+    Uses native `nexus_kv_prefill_flash_causal_f32` when available, else an exact
+    pure-NumPy online-softmax FlashAttention-2 fallback (FP64 accumulators, FP32 out)
+    with causal upper-triangle block skip and certified `eps_mass` block pruning.
+
+    Returns `(out_f32, blocks_total, blocks_kept)`.
+    """
+    q = np.ascontiguousarray(q_f32, dtype=np.float32)
+    k = np.ascontiguousarray(k_f32, dtype=np.float32)
+    v = np.ascontiguousarray(v_f32, dtype=np.float32)
+    if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
+        raise ValueError(f"Expected 3D Q/K/V tensors, got {q.shape}, {k.shape}, {v.shape}")
+    hq, q_len, hd = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    hkv, kv_len, hd_k = int(k.shape[0]), int(k.shape[1]), int(k.shape[2])
+    if hd_k != hd or int(v.shape[0]) != hkv or int(v.shape[1]) != kv_len or int(v.shape[2]) != hd:
+        raise ValueError(f"Mismatched Q/K/V shapes: {q.shape}, {k.shape}, {v.shape}")
+    if hkv <= 0 or hq <= 0 or (hq % hkv) != 0:
+        raise ValueError(f"num_q_heads ({hq}) must be divisible by num_kv_heads ({hkv})")
+    if q_len == 0 or kv_len == 0:
+        return np.zeros((hq, q_len, hd), dtype=np.float32), 0, 0
+
+    sc = float(1.0 / np.sqrt(float(max(1, hd)))) if (scale is None or float(scale) <= 0.0) else float(scale)
+    eps = max(0.0, float(eps_mass))
+    bn = max(1, int(block_n))
+    bm = max(1, int(block_m))
+    poff = max(0, int(pos_offset))
+
+    km_arr: Optional[np.ndarray] = None
+    rb_arr: Optional[np.ndarray] = None
+    if eps > 0.0:
+        if k_means is not None and r_blocks is not None:
+            km_arr = np.ascontiguousarray(k_means, dtype=np.float32)
+            rb_arr = np.ascontiguousarray(r_blocks, dtype=np.float32)
+        else:
+            km_arr, rb_arr = _compute_kv_block_bounds_np(k, bn)
+
+    if use_native:
+        lib = load_core_lib()
+        fn = getattr(lib, "nexus_kv_prefill_flash_causal_f32", None) if lib is not None else None
+        if fn is not None and bn == 64:
+            # W1 native layout: q/out [Q, H_q, D], k/v [KV, H_kv, D], k_means [H_kv, n_kb, D], r_blocks [H_kv, n_kb]
+            q_n = np.ascontiguousarray(q.transpose(1, 0, 2), dtype=np.float32)
+            k_n = np.ascontiguousarray(k.transpose(1, 0, 2), dtype=np.float32)
+            v_n = np.ascontiguousarray(v.transpose(1, 0, 2), dtype=np.float32)
+            out_n = np.empty((q_len, hq, hd), dtype=np.float32)
+            bt = ctypes.c_uint64(0)
+            bk = ctypes.c_uint64(0)
+            rc = int(
+                fn(
+                    q_n.ctypes.data,
+                    k_n.ctypes.data,
+                    v_n.ctypes.data,
+                    0,  # kv_dtype=0 (FP32)
+                    None,
+                    None,
+                    hq,
+                    hkv,
+                    q_len,
+                    kv_len,
+                    hd,
+                    poff,
+                    None,
+                    ctypes.c_float(sc),
+                    ctypes.c_float(0.0),  # logit_softcap
+                    1 if causal else 0,
+                    ctypes.c_float(eps),
+                    km_arr.ctypes.data if (eps > 0.0 and km_arr is not None) else None,
+                    rb_arr.ctypes.data if (eps > 0.0 and rb_arr is not None) else None,
+                    out_n.ctypes.data,
+                    ctypes.byref(bt),
+                    ctypes.byref(bk),
+                )
+            )
+            if rc == 0:
+                return np.ascontiguousarray(out_n.transpose(1, 0, 2)), int(bt.value), int(bk.value)
+
+    # Exact 2D-tiled online softmax FlashAttention-2 (FP64 accumulators -> FP32 output)
+    out = np.zeros((hq, q_len, hd), dtype=np.float32)
+    group_sz = hq // hkv
+    n_kb = (kv_len + bn - 1) // bn
+    blocks_total = 0
+    blocks_kept = 0
+    sc_f64 = np.float64(sc)
+
+    for head_q in range(hq):
+        head_kv = head_q // group_sz
+        k_h = k[head_kv]
+        v_h = v[head_kv]
+        for q0 in range(0, q_len, bm):
+            q1 = min(q_len, q0 + bm)
+            qt = q1 - q0
+            q_tile = q[head_q, q0:q1].astype(np.float64)
+            q_pos = np.arange(poff + q0, poff + q1, dtype=np.int64)
+            q_norms = np.linalg.norm(q_tile, axis=1) if eps > 0.0 else None
+
+            m_i = np.full(qt, -np.inf, dtype=np.float64)
+            l_i = np.zeros(qt, dtype=np.float64)
+            acc = np.zeros((qt, hd), dtype=np.float64)
+
+            max_q_pos = poff + q1 - 1
+            min_q_pos = poff + q0
+
+            for b in range(n_kb):
+                blocks_total += 1
+                k0 = b * bn
+                k1 = min(kv_len, k0 + bn)
+                # Causal upper-triangle block skip
+                if causal and k0 > max_q_pos:
+                    continue
+
+                # Certified eps_mass Cauchy-Schwarz upper-bound block skip
+                if eps > 0.0 and km_arr is not None and rb_arr is not None and np.all(l_i > 0.0):
+                    assert q_norms is not None
+                    ub_dot = q_tile @ km_arr[head_kv, b].astype(np.float64) + q_norms * np.float64(rb_arr[head_kv, b])
+                    ub_score = ub_dot * sc_f64
+                    # Sum over all skipped blocks stays strictly <= eps * final_denom
+                    blk_len_f = np.float64(k1 - k0)
+                    ub_mass = blk_len_f * np.exp(np.clip(ub_score - m_i, -700.0, 80.0))
+                    per_blk_cap = (np.float64(eps) / np.float64(max(1, n_kb))) * l_i
+                    if bool(np.all(ub_mass <= per_blk_cap)):
+                        continue
+
+                blocks_kept += 1
+                k_tile = k_h[k0:k1].astype(np.float64)
+                v_tile = v_h[k0:k1].astype(np.float64)
+                scores = (q_tile @ k_tile.T) * sc_f64
+
+                if causal and (k1 - 1) > min_q_pos:
+                    k_pos = np.arange(k0, k1, dtype=np.int64)
+                    mask = k_pos[None, :] > q_pos[:, None]
+                    scores = np.where(mask, -np.inf, scores)
+
+                row_max = np.max(scores, axis=1)
+                m_new = np.maximum(m_i, row_max)
+                valid_m = np.isfinite(m_new)
+                alpha = np.where(
+                    valid_m & np.isfinite(m_i),
+                    np.exp(np.where(valid_m & np.isfinite(m_i), m_i - m_new, 0.0)),
+                    0.0,
+                )
+                s_shift = np.where(np.isfinite(scores), scores - m_new[:, None], -np.inf)
+                p = np.where(np.isfinite(s_shift), np.exp(np.clip(s_shift, -700.0, 0.0)), 0.0)
+                l_i = l_i * alpha + np.sum(p, axis=1)
+                acc = acc * alpha[:, None] + (p @ v_tile)
+                m_i = m_new
+
+            safe_l = np.where(l_i > 0.0, l_i, 1.0)
+            tile_out = np.where((l_i > 0.0)[:, None], acc / safe_l[:, None], 0.0)
+            out[head_q, q0:q1] = tile_out.astype(np.float32)
+
+    return out, int(blocks_total), int(blocks_kept)
+
+
+def ggml_try_flash_attn_prefill_f32(
+    q_f32: np.ndarray,
+    k_f32: np.ndarray,
+    v_f32: np.ndarray,
+    *,
+    pos_offset: int = 0,
+    scale: Optional[float] = None,
+    causal: bool = True,
+    out_layout: int = NEXUS_FA_OUT_LAYOUT_HQ_NQ_D,
+) -> tuple[int, Optional[np.ndarray]]:
+    """Optional GGML bridge wrapper for `nexus_ggml_try_flash_attn_prefill_f32`."""
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_ggml_try_flash_attn_prefill_f32", None) if lib is not None else None
+    if fn is None:
+        return (0, None)
+    q_n = np.ascontiguousarray(np.ascontiguousarray(q_f32, dtype=np.float32).transpose(1, 0, 2))
+    k_n = np.ascontiguousarray(np.ascontiguousarray(k_f32, dtype=np.float32).transpose(1, 0, 2))
+    v_n = np.ascontiguousarray(np.ascontiguousarray(v_f32, dtype=np.float32).transpose(1, 0, 2))
+    q_len, hq, hd = int(q_n.shape[0]), int(q_n.shape[1]), int(q_n.shape[2])
+    kv_len, hkv = int(k_n.shape[0]), int(k_n.shape[1])
+    sc = float(1.0 / np.sqrt(float(max(1, hd)))) if (scale is None or float(scale) <= 0.0) else float(scale)
+    out_n = np.empty((q_len, hq, hd), dtype=np.float32)
+    rc = int(
+        fn(
+            q_n.ctypes.data, k_n.ctypes.data, v_n.ctypes.data, 0, None, None,
+            hq, hkv, q_len, kv_len, hd, max(0, int(pos_offset)), None,
+            ctypes.c_float(sc), ctypes.c_float(0.0), 1 if causal else 0, ctypes.c_float(0.0),
+            None, None, out_n.ctypes.data, None, None,
+        )
+    )
+    if rc != 1:
+        return (rc, None)
+    out = np.ascontiguousarray(out_n.transpose(1, 0, 2)) if out_layout == NEXUS_FA_OUT_LAYOUT_HQ_NQ_D else out_n
+    return (rc, out)
+
+
+def sparse_ffn_prefill_q4_0_f32(
+    w_gate_q4: bytes | bytearray | memoryview | np.ndarray,
+    w_up_q4: bytes | bytearray | memoryview | np.ndarray,
+    w_down_q4: bytes | bytearray | memoryview | np.ndarray,
+    hidden: int,
+    inter: int,
+    x_f32: np.ndarray,
+    *,
+    tau_gate: float = 0.05,
+    tau_out: float = 0.05,
+    w_down_is_rowmajor: bool = False,
+    use_native: bool = True,
+) -> tuple[np.ndarray, int]:
+    """Activation-sparse SwiGLU prefill FFN over Q4_0 weights `[inter, hidden]`.
+
+    When `w_down_is_rowmajor=True` (`w_down_q4` has standard row-major shape `[hidden, inter]`),
+    calls native `nexus_sparse_ffn_prefill_q4_0_f32` directly. Otherwise falls back to
+    `sparse_ffn_q4_0_v2` (transposed `w_down_cols_q4`).
+    Returns `(y_f32, active_neurons)`.
+    """
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    is_1d = x.ndim == 1
+    x2 = x[None, :] if is_1d else x.reshape(-1, int(hidden))
+    M = int(x2.shape[0])
+    if use_native and w_down_is_rowmajor and (int(hidden) % 32 == 0) and (int(inter) % 32 == 0):
+        lib = load_core_lib()
+        fn = getattr(lib, "nexus_sparse_ffn_prefill_q4_0_f32", None) if lib is not None else None
+        if fn is not None:
+            g_buf = _as_readonly_u8(w_gate_q4)
+            u_buf = _as_readonly_u8(w_up_q4)
+            d_buf = _as_readonly_u8(w_down_q4)
+            y = np.zeros((M, int(hidden)), dtype=np.float32)
+            active = ctypes.c_uint64(0)
+            total = ctypes.c_uint64(0)
+            rc = int(
+                fn(
+                    g_buf.ctypes.data,
+                    u_buf.ctypes.data,
+                    d_buf.ctypes.data,
+                    int(inter),
+                    int(hidden),
+                    x2.ctypes.data,
+                    M,
+                    ctypes.c_float(float(tau_out)),
+                    y.ctypes.data,
+                    ctypes.byref(active),
+                    ctypes.byref(total),
+                )
+            )
+            if rc == 0:
+                return (y[0] if is_1d else y.reshape(x.shape)), int(active.value)
+    if w_down_is_rowmajor:
+        # Pure-NumPy exact row-major Q4_0 fallback when native disabled/unavailable
+        wg = _dequant_q4_0_np(_as_readonly_u8(w_gate_q4), int(inter), int(hidden))
+        wu = _dequant_q4_0_np(_as_readonly_u8(w_up_q4), int(inter), int(hidden))
+        wd = _dequant_q4_0_np(_as_readonly_u8(w_down_q4), int(hidden), int(inter))
+        g = x2 @ wg.T
+        u = x2 @ wu.T
+        act = (g / (1.0 + np.exp(-np.clip(g, -80.0, 80.0)))) * u
+        thr = float(tau_out)
+        if thr > 0.0:
+            mask = np.max(np.abs(act), axis=0) > thr
+            y = act[:, mask] @ wd[:, mask].T if np.any(mask) else np.zeros((M, int(hidden)), dtype=np.float32)
+            active_n = int(M * int(np.sum(mask)))
+        else:
+            y = act @ wd.T
+            active_n = int(M * int(inter))
+        return (y[0] if is_1d else y.reshape(x.shape)).astype(np.float32), active_n
+    y_fb, active_fb = sparse_ffn_q4_0_v2(
+        w_gate_q4, w_up_q4, w_down_q4, int(hidden), int(inter), x, tau=float(tau_out), tau_gate=float(tau_gate)
+    )
+    return y_fb, int(active_fb)
+
+
+def write_layer_slab(
+    path: str | os.PathLike[str],
+    records: Iterable[dict | tuple],
+    *,
+    codec: int = NXLS_CODEC_RAW,
+    allow_zlib_fallback: bool = False,
+    flags: int = 0,
+    use_native: bool = True,
+) -> dict[str, int | str]:
+    """Write an `NXLS4300` elastic layer slab (native writer or exact pure-Python fallback).
+
+    Each item in `records` may be:
+      - a dict: `{"record_id": int, "data": bytes|ndarray, "codec": int, "dtype_tag": int, "rows": int, "cols": int, "flags": int}`
+      - a tuple: `(record_id, data)`, `(record_id, data, dtype_tag, rows, cols)`,
+        or `(record_id, data, codec, dtype_tag, rows, cols, flags)`.
+    """
+    dst_path = Path(path)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    norm_records: list[tuple[int, bytes, int, int, int, int, int]] = []
+    for item in records:
+        if isinstance(item, dict):
+            rid = int(item["record_id"])
+            raw_obj = item["data"]
+            rec_codec = int(item.get("codec", codec))
+            dtype_tag = int(item.get("dtype_tag", NXLS_DTYPE_RAW))
+            rows = int(item.get("rows", 0))
+            cols = int(item.get("cols", 0))
+            rflags = int(item.get("flags", 0))
+        elif isinstance(item, tuple):
+            if len(item) == 2:
+                rid, raw_obj = int(item[0]), item[1]
+                rec_codec, dtype_tag, rows, cols, rflags = int(codec), NXLS_DTYPE_RAW, 0, 0, 0
+            elif len(item) == 5:
+                rid, raw_obj, dtype_tag, rows, cols = (
+                    int(item[0]), item[1], int(item[2]), int(item[3]), int(item[4])
+                )
+                rec_codec, rflags = int(codec), 0
+            elif len(item) == 7:
+                rid, raw_obj, rec_codec, dtype_tag, rows, cols, rflags = (
+                    int(item[0]), item[1], int(item[2]), int(item[3]),
+                    int(item[4]), int(item[5]), int(item[6]),
+                )
+            else:
+                raise ValueError(f"Unsupported layer slab record tuple length {len(item)}")
+        else:
+            raise TypeError(f"Unsupported layer slab record type {type(item).__name__}")
+
+        if isinstance(raw_obj, np.ndarray):
+            raw_bytes = np.ascontiguousarray(raw_obj).tobytes()
+        elif isinstance(raw_obj, (bytes, bytearray, memoryview)):
+            raw_bytes = bytes(raw_obj)
+        else:
+            raise TypeError(f"Record data must be bytes-like or ndarray, got {type(raw_obj).__name__}")
+        norm_records.append((rid, raw_bytes, rec_codec, dtype_tag, rows, cols, rflags))
+
+    if use_native and all(rc_item[2] in (NXLS_CODEC_RAW, NXLS_CODEC_NXAR) for rc_item in norm_records):
+        lib = load_core_lib()
+        req = (
+            "nexus_layer_slab_writer_create",
+            "nexus_layer_slab_writer_append",
+            "nexus_layer_slab_writer_finalize",
+            "nexus_layer_slab_writer_free",
+        )
+        if lib is not None and all(hasattr(lib, nm) for nm in req):
+            w = lib.nexus_layer_slab_writer_create(os.fspath(dst_path).encode("utf-8"))
+            if w:
+                total_disk = ctypes.c_uint64(0)
+                total_raw_c = ctypes.c_uint64(0)
+                ok = True
+                try:
+                    for rid, raw_bytes, rec_codec, dtype_tag, rows, cols, rflags in norm_records:
+                        buf = np.frombuffer(raw_bytes, dtype=np.uint8)
+                        rc = int(
+                            lib.nexus_layer_slab_writer_append(
+                                w,
+                                int(rid),
+                                int(rec_codec),
+                                int(dtype_tag),
+                                int(rows),
+                                int(cols),
+                                buf.ctypes.data if buf.size else 0,
+                                int(len(raw_bytes)),
+                                int(rflags),
+                            )
+                        )
+                        if rc != 0:
+                            ok = False
+                            break
+                    if ok and int(
+                        lib.nexus_layer_slab_writer_finalize(
+                            w, ctypes.byref(total_disk), ctypes.byref(total_raw_c)
+                        )
+                    ) == 0:
+                        return {
+                            "path": str(dst_path),
+                            "num_records": len(norm_records),
+                            "slab_disk_bytes": int(dst_path.stat().st_size) if dst_path.is_file() else int(total_disk.value),
+                            "slab_raw_bytes": int(total_raw_c.value),
+                            "backend": "native",
+                        }
+                finally:
+                    lib.nexus_layer_slab_writer_free(w)
+
+    # Pure-Python NXLS4300 atomic writer matching W3 C++ layout (64B header + 64B-aligned payloads + 64B index)
+    tmp_path = dst_path.with_name(f"{dst_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    descs: list[bytes] = []
+    total_raw = 0
+    total_disk = 0
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(b"\x00" * NXLS_HEADER_SIZE)
+            cur_off = NXLS_HEADER_SIZE
+            for rid, raw_bytes, rec_codec, dtype_tag, rows, cols, rflags in norm_records:
+                raw_len = len(raw_bytes)
+                eff_codec = NXLS_CODEC_RAW
+                payload = raw_bytes
+                eff_flags = int(rflags)
+                if rec_codec == NXLS_CODEC_ZLIB or (rec_codec == NXLS_CODEC_NXAR and allow_zlib_fallback):
+                    comp = zlib.compress(raw_bytes, level=1)
+                    if len(comp) < raw_len:
+                        payload = comp
+                        eff_codec = NXLS_CODEC_ZLIB
+                    else:
+                        eff_flags |= 2  # NEXUS_LAYER_REC_FLAG_RAW_FALLBACK
+                elif rec_codec == NXLS_CODEC_NXAR:
+                    eff_flags |= 2
+                pad_n = (64 - (cur_off & 63)) & 63
+                if pad_n:
+                    f.write(b"\x00" * pad_n)
+                    cur_off += pad_n
+                file_off = cur_off
+                f.write(payload)
+                disk_len = len(payload)
+                crc = zlib.crc32(payload) & 0xFFFFFFFF
+                cur_off += disk_len
+                total_raw += raw_len
+                total_disk += disk_len
+                descs.append(
+                    _NXLS_DESC_V43.pack(
+                        int(rid),
+                        int(eff_codec),
+                        int(dtype_tag),
+                        int(rows),
+                        int(cols),
+                        int(file_off),
+                        int(disk_len),
+                        int(raw_len),
+                        int(crc),
+                        int(eff_flags),
+                        0,
+                    )
+                )
+            pad_dir = (64 - (cur_off & 63)) & 63
+            if pad_dir:
+                f.write(b"\x00" * pad_dir)
+                cur_off += pad_dir
+            dir_offset = cur_off
+            dir_blob = b"".join(descs)
+            f.write(dir_blob)
+            idx_crc = zlib.crc32(dir_blob) & 0xFFFFFFFF
+
+            hdr_wo_crc = _NXLS_HDR_V43.pack(
+                NXLS_MAGIC_V43,
+                NXLS_VERSION_V43,
+                int(flags),
+                len(norm_records),
+                int(dir_offset),
+                int(total_disk),
+                int(total_raw),
+                int(idx_crc),
+                0,
+                0,
+                0,
+            )
+            hcrc = _nxls_hdr_crc32(hdr_wo_crc)
+            hdr = _NXLS_HDR_V43.pack(
+                NXLS_MAGIC_V43,
+                NXLS_VERSION_V43,
+                int(flags),
+                len(norm_records),
+                int(dir_offset),
+                int(total_disk),
+                int(total_raw),
+                int(idx_crc),
+                0,
+                0,
+                int(hcrc),
+            )
+            f.seek(0)
+            f.write(hdr)
+            f.flush()
+        os.replace(tmp_path, dst_path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+    return {
+        "path": str(dst_path),
+        "num_records": len(norm_records),
+        "slab_disk_bytes": int(dst_path.stat().st_size),
+        "slab_raw_bytes": int(total_raw),
+        "backend": "python",
+    }
+
+
+class NativeLayerStreamer:
+    """Double-buffered, RAM-capped `NXLS4300` elastic layer streamer.
+
+    Prefers native C++20 `nexus_layer_streamer_*` when present and compatible,
+    otherwise runs an exact pure-Python `ThreadPoolExecutor` double-buffered ring
+    enforcing `ram_bytes_peak <= ram_budget_bytes` and CRC32 integrity verification.
+    """
+
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        ram_budget_bytes: int,
+        *,
+        num_slots: int = 2,
+        io_threads: int = 1,
+        verify_crc: bool = True,
+        use_native: bool = True,
+    ) -> None:
+        self.path = str(path)
+        self.ram_budget_bytes = max(0, int(ram_budget_bytes))
+        self.num_slots = max(1, int(num_slots))
+        self.io_threads = max(1, int(io_threads))
+        self.verify_crc = bool(verify_crc)
+        self._closed = False
+        self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
+        self._native_lib: Optional[ctypes.CDLL] = None
+        self._native_handle: Optional[int] = None
+        self._backend = "python"
+
+        # Try native streamer if all required exports are bound and open succeeds.
+        if use_native:
+            lib = load_core_lib()
+            req = (
+                "nexus_layer_streamer_open",
+                "nexus_layer_streamer_prefetch",
+                "nexus_layer_streamer_prefetch_batch",
+                "nexus_layer_streamer_acquire",
+                "nexus_layer_streamer_release",
+                "nexus_layer_streamer_record_count",
+                "nexus_layer_streamer_get_record_desc",
+                "nexus_layer_streamer_stats",
+                "nexus_layer_streamer_close",
+            )
+            if lib is not None and all(hasattr(lib, nm) for nm in req):
+                h = lib.nexus_layer_streamer_open(
+                    self.path.encode("utf-8"),
+                    int(self.ram_budget_bytes),
+                    1,
+                )
+                if h:
+                    self._native_lib = lib
+                    self._native_handle = int(h)
+                    self._backend = "native"
+                    return
+
+        # Pure-Python NXLS4300 streamer fallback (exact W3 64B header + 64B index)
+        self._fp = open(self.path, "rb")
+        try:
+            self._slab_file_bytes = int(os.fstat(self._fp.fileno()).st_size)
+            if self._slab_file_bytes < NXLS_HEADER_SIZE:
+                raise ValueError(f"NXLS4300 file too small: {self._slab_file_bytes} bytes")
+            hdr = self._fp.read(NXLS_HEADER_SIZE)
+            magic, ver, _flags, n_rec, dir_off, _tot_disk, _tot_raw, idx_crc, _r0, _r1, hcrc = (
+                _NXLS_HDR_V43.unpack(hdr)
+            )
+            if magic != NXLS_MAGIC_V43:
+                raise ValueError(f"Invalid NXLS magic {magic!r}, expected {NXLS_MAGIC_V43!r}")
+            if ver != NXLS_VERSION_V43:
+                raise ValueError(f"Unsupported NXLS version {ver}")
+            if self.verify_crc and _nxls_hdr_crc32(hdr) != (hcrc & 0xFFFFFFFF):
+                raise ValueError("NXLS4300 header CRC32 mismatch")
+            dir_bytes = n_rec * _NXLS_DESC_V43.size
+            if dir_off + dir_bytes > self._slab_file_bytes:
+                raise ValueError("NXLS4300 directory bounds invalid")
+            self._fp.seek(dir_off)
+            dir_blob = self._fp.read(dir_bytes)
+            if self.verify_crc and n_rec > 0 and (zlib.crc32(dir_blob) & 0xFFFFFFFF) != (idx_crc & 0xFFFFFFFF):
+                raise ValueError("NXLS4300 index CRC32 mismatch")
+            self._descs: list[dict[str, int]] = []
+            self._by_id: dict[int, dict[str, int]] = {}
+            self._slab_raw_bytes = 0
+            for i in range(n_rec):
+                vals = _NXLS_DESC_V43.unpack_from(dir_blob, i * _NXLS_DESC_V43.size)
+                d = {
+                    "record_id": int(vals[0]),
+                    "codec": int(vals[1]),
+                    "dtype_tag": int(vals[2]),
+                    "rows": int(vals[3]),
+                    "cols": int(vals[4]),
+                    "file_offset": int(vals[5]),
+                    "disk_bytes": int(vals[6]),
+                    "raw_bytes": int(vals[7]),
+                    "crc32": int(vals[8]) & 0xFFFFFFFF,
+                    "flags": int(vals[9]),
+                }
+                self._descs.append(d)
+                self._by_id[d["record_id"]] = d
+                self._slab_raw_bytes += d["raw_bytes"]
+        except Exception:
+            self._fp.close()
+            raise
+
+        self._executor = ThreadPoolExecutor(max_workers=self.io_threads, thread_name_prefix="nxls-io")
+        self._resident: OrderedDict[int, list] = OrderedDict()  # rid -> [raw_bytes, refcount]
+        self._inflight: dict[int, tuple[Future, int]] = {}      # rid -> (future, reserved_bytes)
+        self._ram_bytes_current = 0
+        self._ram_bytes_peak = 0
+        self._disk_bytes_read = 0
+        self._raw_bytes_served = 0
+        self._prefetch_submitted = 0
+        self._prefetch_hits = 0
+        self._hot_hits = 0
+        self._cold_faults = 0
+        self._crc_checks = 0
+        self._crc_errors = 0
+        self._io_wait_ms = 0.0
+        self._nxar_decode_ms = 0.0
+
+    @property
+    def backend(self) -> str:
+        return self._backend
+
+    def __enter__(self) -> "NativeLayerStreamer":
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def record_count(self) -> int:
+        if self._native_handle is not None and self._native_lib is not None:
+            return int(self._native_lib.nexus_layer_streamer_record_count(self._native_handle))
+        return len(self._descs)
+
+    def get_record_desc(self, index: int) -> dict[str, int]:
+        if self._native_handle is not None and self._native_lib is not None:
+            d = NexusLayerRecordDescC()
+            rc = int(
+                self._native_lib.nexus_layer_streamer_get_record_desc(
+                    self._native_handle, int(index), ctypes.byref(d)
+                )
+            )
+            if rc != 0:
+                raise IndexError(f"Record index {index} out of range (rc={rc})")
+            return _nxls_desc_to_dict(d)
+        return dict(self._descs[int(index)])
+
+    def find_record_desc(self, record_id: int) -> Optional[dict[str, int]]:
+        rid = int(record_id)
+        if self._native_handle is not None and self._native_lib is not None:
+            n = self.record_count()
+            for i in range(n):
+                d = self.get_record_desc(i)
+                if d["record_id"] == rid:
+                    return d
+            return None
+        d = self._by_id.get(rid)
+        return dict(d) if d is not None else None
+
+    def _evict_locked(self, need_bytes: int, *, respect_slots: bool = False) -> None:
+        while self._resident:
+            over_budget = (self._ram_bytes_current + need_bytes) > self.ram_budget_bytes
+            over_slots = respect_slots and (len(self._resident) + len(self._inflight)) >= self.num_slots
+            if not over_budget and not over_slots:
+                break
+            evict_rid: Optional[int] = None
+            for k, entry in self._resident.items():
+                if entry[1] == 0:
+                    evict_rid = k
+                    break
+            if evict_rid is None:
+                break
+            ev = self._resident.pop(evict_rid)
+            self._ram_bytes_current -= len(ev[0])
+
+    def _read_and_decode(self, d: dict[str, int]) -> tuple[bytes, float]:
+        with self._io_lock:
+            self._fp.seek(d["file_offset"])
+            payload = self._fp.read(d["disk_bytes"])
+        if len(payload) != d["disk_bytes"]:
+            raise IOError(f"Short read for record_id={d['record_id']}: {len(payload)} != {d['disk_bytes']}")
+        t_dec0 = time.perf_counter()
+        if self.verify_crc:
+            got_crc = zlib.crc32(payload) & 0xFFFFFFFF
+            with self._lock:
+                self._crc_checks += 1
+                if got_crc != d["crc32"]:
+                    self._crc_errors += 1
+                    raise ValueError(
+                        f"NXLS4300 CRC32 mismatch on record_id={d['record_id']}: "
+                        f"got 0x{got_crc:08x} != expected 0x{d['crc32']:08x}"
+                    )
+        codec = d["codec"]
+        if codec == NXLS_CODEC_RAW:
+            raw = payload
+        elif codec == NXLS_CODEC_ZLIB:
+            raw = zlib.decompress(payload)
+        elif codec == NXLS_CODEC_NXAR:
+            raw_u8 = np.frombuffer(payload, dtype=np.uint8)
+            lib = load_core_lib()
+            fn = getattr(lib, "nexus_rans_lohi_decode_bf16_ex", None) if lib is not None else None
+            if fn is None or (d["raw_bytes"] & 1) != 0:
+                raise RuntimeError(f"NXAR decoder unavailable for record_id={d['record_id']}")
+            out_u16 = np.empty(d["raw_bytes"] // 2, dtype=np.uint16)
+            out_elems = ctypes.c_uint64(0)
+            rc = int(
+                fn(
+                    raw_u8.ctypes.data, int(raw_u8.size),
+                    out_u16.ctypes.data, int(out_u16.size),
+                    ctypes.byref(out_elems), 0, 1,
+                )
+            )
+            if rc != 0:
+                raise ValueError(f"NXAR decode failed for record_id={d['record_id']} rc={rc}")
+            raw = out_u16.tobytes()
+        else:
+            raise ValueError(f"Unsupported NXLS4300 codec={codec}")
+        dec_ms = (time.perf_counter() - t_dec0) * 1e3 if codec != NXLS_CODEC_RAW else 0.0
+        if len(raw) != d["raw_bytes"]:
+            raise ValueError(
+                f"NXLS4300 decoded size mismatch for record_id={d['record_id']}: {len(raw)} != {d['raw_bytes']}"
+            )
+        with self._lock:
+            self._disk_bytes_read += d["disk_bytes"]
+            self._nxar_decode_ms += dec_ms
+        return raw, dec_ms
+
+    def prefetch(self, record_id: int) -> bool:
+        rid = int(record_id)
+        if self._closed:
+            return False
+        if self._native_handle is not None and self._native_lib is not None:
+            return int(self._native_lib.nexus_layer_streamer_prefetch(self._native_handle, rid)) == 0
+        with self._lock:
+            d = self._by_id.get(rid)
+            if d is None:
+                return False
+            if rid in self._resident:
+                self._resident.move_to_end(rid)
+                return True
+            if rid in self._inflight:
+                return True
+            need = d["raw_bytes"]
+            if need > self.ram_budget_bytes:
+                return False
+            self._evict_locked(need, respect_slots=True)
+            if self._ram_bytes_current + need > self.ram_budget_bytes:
+                return False
+            self._ram_bytes_current += need
+            if self._ram_bytes_current > self._ram_bytes_peak:
+                self._ram_bytes_peak = self._ram_bytes_current
+            self._prefetch_submitted += 1
+            fut = self._executor.submit(self._read_and_decode, d)
+            self._inflight[rid] = (fut, need)
+            return True
+
+    def prefetch_batch(self, record_ids: Sequence[int]) -> int:
+        if self._closed or not record_ids:
+            return 0
+        if self._native_handle is not None and self._native_lib is not None:
+            arr = np.ascontiguousarray([int(r) for r in record_ids], dtype=np.uint64)
+            rc = int(
+                self._native_lib.nexus_layer_streamer_prefetch_batch(
+                    self._native_handle, arr.ctypes.data, int(arr.size)
+                )
+            )
+            return int(arr.size) if rc == 0 else 0
+        ok = 0
+        for rid in record_ids:
+            if self.prefetch(int(rid)):
+                ok += 1
+        return ok
+
+    def acquire(self, record_id: int) -> tuple[bytes, dict[str, int]]:
+        rid = int(record_id)
+        if self._closed:
+            raise RuntimeError("NativeLayerStreamer is closed")
+        if self._native_handle is not None and self._native_lib is not None:
+            ptr = ctypes.c_void_p(0)
+            out_bytes = ctypes.c_uint64(0)
+            dtype_tag = ctypes.c_uint32(0)
+            rows = ctypes.c_uint32(0)
+            cols = ctypes.c_uint32(0)
+            rc = int(
+                self._native_lib.nexus_layer_streamer_acquire(
+                    self._native_handle,
+                    rid,
+                    ctypes.byref(ptr),
+                    ctypes.byref(out_bytes),
+                    ctypes.byref(dtype_tag),
+                    ctypes.byref(rows),
+                    ctypes.byref(cols),
+                )
+            )
+            if rc != 0:
+                raise RuntimeError(f"nexus_layer_streamer_acquire({rid}) failed rc={rc}")
+            nbytes = int(out_bytes.value)
+            raw = ctypes.string_at(ptr.value, nbytes) if (ptr.value and nbytes > 0) else b""
+            desc = {
+                "record_id": rid,
+                "codec": 0,
+                "dtype_tag": int(dtype_tag.value),
+                "rows": int(rows.value),
+                "cols": int(cols.value),
+                "file_offset": 0,
+                "disk_bytes": nbytes,
+                "raw_bytes": nbytes,
+                "crc32": 0,
+                "flags": 0,
+            }
+            return raw, desc
+
+        with self._lock:
+            d = self._by_id.get(rid)
+            if d is None:
+                raise KeyError(f"Unknown NXLS4300 record_id={rid}")
+            ent = self._resident.get(rid)
+            if ent is not None:
+                ent[1] += 1
+                self._resident.move_to_end(rid)
+                self._hot_hits += 1
+                self._raw_bytes_served += len(ent[0])
+                return ent[0], dict(d)
+            infl = self._inflight.pop(rid, None)
+
+        if infl is not None:
+            fut, reserved = infl
+            t0 = time.perf_counter()
+            try:
+                raw, _dec_ms = fut.result()
+            except Exception:
+                with self._lock:
+                    self._ram_bytes_current = max(0, self._ram_bytes_current - reserved)
+                raise
+            wait_ms = (time.perf_counter() - t0) * 1e3
+            with self._lock:
+                self._io_wait_ms += wait_ms
+                self._prefetch_hits += 1
+                self._raw_bytes_served += len(raw)
+                # Reserved bytes already charged when prefetch was submitted
+                self._resident[rid] = [raw, 1]
+                self._resident.move_to_end(rid)
+                return raw, dict(d)
+
+        # Cold fault: evict LRU unpinned records before reading from disk
+        with self._lock:
+            need = d["raw_bytes"]
+            if need > self.ram_budget_bytes:
+                raise MemoryError(
+                    f"NXLS4300 record_id={rid} ({need}B) exceeds ram_budget_bytes ({self.ram_budget_bytes}B)"
+                )
+            self._evict_locked(need, respect_slots=False)
+            if self._ram_bytes_current + need > self.ram_budget_bytes:
+                raise MemoryError(
+                    f"Cannot fit record_id={rid} ({need}B) inside ram_budget_bytes "
+                    f"({self.ram_budget_bytes}B; {self._ram_bytes_current}B pinned)"
+                )
+            self._ram_bytes_current += need
+            if self._ram_bytes_current > self._ram_bytes_peak:
+                self._ram_bytes_peak = self._ram_bytes_current
+
+        t0 = time.perf_counter()
+        try:
+            raw, _dec_ms = self._read_and_decode(d)
+        except Exception:
+            with self._lock:
+                self._ram_bytes_current = max(0, self._ram_bytes_current - need)
+            raise
+        wait_ms = (time.perf_counter() - t0) * 1e3
+        with self._lock:
+            self._io_wait_ms += wait_ms
+            self._cold_faults += 1
+            self._raw_bytes_served += len(raw)
+            self._resident[rid] = [raw, 1]
+            self._resident.move_to_end(rid)
+            return raw, dict(d)
+
+    def release(self, record_id: int) -> None:
+        rid = int(record_id)
+        if self._native_handle is not None and self._native_lib is not None:
+            self._native_lib.nexus_layer_streamer_release(self._native_handle, rid)
+            return
+        with self._lock:
+            ent = self._resident.get(rid)
+            if ent is not None and ent[1] > 0:
+                ent[1] -= 1
+
+    def stats(self) -> dict[str, int | float | str]:
+        if self._native_handle is not None and self._native_lib is not None:
+            s = NexusLayerStreamerStatsC()
+            self._native_lib.nexus_layer_streamer_stats(self._native_handle, ctypes.byref(s))
+            return _nxls_stats_to_dict(s, "native")
+        with self._lock:
+            return {
+                "ram_bytes_current": int(self._ram_bytes_current),
+                "ram_bytes_peak": int(self._ram_bytes_peak),
+                "ram_budget_bytes": int(self.ram_budget_bytes),
+                "slab_disk_bytes": int(self._slab_file_bytes),
+                "slab_raw_bytes": int(self._slab_raw_bytes),
+                "num_records": len(self._descs),
+                "disk_bytes_read": int(self._disk_bytes_read),
+                "raw_bytes_served": int(self._raw_bytes_served),
+                "prefetch_submitted": int(self._prefetch_submitted),
+                "prefetch_hits": int(self._prefetch_hits),
+                "hot_hits": int(self._hot_hits),
+                "cold_faults": int(self._cold_faults),
+                "crc_checks": int(self._crc_checks),
+                "crc_errors": int(self._crc_errors),
+                "io_wait_ms": float(self._io_wait_ms),
+                "nxar_decode_ms": float(self._nxar_decode_ms),
+                "backend": "python",
+            }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._native_handle is not None and self._native_lib is not None:
+            try:
+                self._native_lib.nexus_layer_streamer_close(self._native_handle)
+            finally:
+                self._native_handle = None
+                self._native_lib = None
+            return
+        with self._lock:
+            infl = list(self._inflight.values())
+            self._inflight.clear()
+        for fut, _reserved in infl:
+            fut.cancel()
+        try:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+        except Exception:
+            pass
+        with self._lock:
+            self._resident.clear()
+            self._ram_bytes_current = 0
+        try:
+            self._fp.close()
+        except Exception:
+            pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def _unwrap_cloud_handle(handle) -> int:
+    if handle is None:
+        return 0
+    raw = getattr(handle, "_handle", handle)
+    return int(raw) if raw else 0
+
+
+def gpu_gqa_prefill_flash_causal_f32(
+    cloud_handle,
+    q_f32: np.ndarray,
+    k_f32: np.ndarray,
+    v_f32: np.ndarray,
+    *,
+    pos_offset: int = 0,
+    scale: Optional[float] = None,
+    eps_mass: float = 0.0,
+    logit_softcap: float = 0.0,
+    causal: bool = True,
+    use_bf16io: bool = False,
+) -> Optional[np.ndarray]:
+    """Optional GPU OpenCL Part34 causal GQA FlashAttention-2 prefill (`[H_q, Q, D]`)."""
+    if float(eps_mass) > 0.0:
+        return None
+    h = _unwrap_cloud_handle(cloud_handle)
+    lib = load_cloud_lib()
+    fn = getattr(lib, "nexus_gpu_gqa_prefill_flash_causal_f32", None) if lib is not None else None
+    if not h or fn is None:
+        return None
+    q_n = np.ascontiguousarray(np.ascontiguousarray(q_f32, dtype=np.float32).transpose(1, 0, 2))
+    k_n = np.ascontiguousarray(np.ascontiguousarray(k_f32, dtype=np.float32).transpose(1, 0, 2))
+    v_n = np.ascontiguousarray(np.ascontiguousarray(v_f32, dtype=np.float32).transpose(1, 0, 2))
+    q_len, hq, hd = int(q_n.shape[0]), int(q_n.shape[1]), int(q_n.shape[2])
+    kv_len, hkv = int(k_n.shape[0]), int(k_n.shape[1])
+    sc = float(1.0 / np.sqrt(float(max(1, hd)))) if (scale is None or float(scale) <= 0.0) else float(scale)
+    out_n = np.empty((q_len, hq, hd), dtype=np.float32)
+    rc = int(
+        fn(
+            ctypes.c_void_p(h),
+            q_n.ctypes.data, k_n.ctypes.data, v_n.ctypes.data, out_n.ctypes.data,
+            q_len, kv_len, hq, hkv, hd, max(0, int(pos_offset)),
+            ctypes.c_float(sc), ctypes.c_float(float(logit_softcap)),
+            1 if causal else 0, 1 if use_bf16io else 0,
+        )
+    )
+    return np.ascontiguousarray(out_n.transpose(1, 0, 2)) if rc == 1 else None
+
+
+def cloud_prefill_m_split_quant_f32(
+    cloud_handle,
+    tensor_id: int,
+    x_f32: np.ndarray,
+    rows: int,
+    cols: int,
+    *,
+    qtype: int = NEXUS_QTYPE_Q4_0,
+    w_host: Optional[bytes | bytearray | memoryview | np.ndarray] = None,
+    bias: Optional[np.ndarray] = None,
+    add_to_y: bool = False,
+    use_bf16io: bool = False,
+    gpu_frac: float = -1.0,
+    return_stats: bool = False,
+) -> Any:
+    """Optional hybrid M-split CPU+GPU quantized prefill GEMM (`gpu_frac < 0` = auto EMA)."""
+    h = _unwrap_cloud_handle(cloud_handle)
+    lib = load_cloud_lib()
+    fn = getattr(lib, "nexus_cloud_prefill_m_split_quant_f32", None) if lib is not None else None
+    if not h or fn is None:
+        return None
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    orig_shape = x.shape
+    x2 = x.reshape(-1, int(cols))
+    M = int(x2.shape[0])
+    y = np.zeros((M, int(rows)), dtype=np.float32)
+    w_buf = _as_readonly_u8(w_host) if w_host is not None else None
+    b_buf = np.ascontiguousarray(bias, dtype=np.float32) if bias is not None else None
+    mg = ctypes.c_uint32(0)
+    mc = ctypes.c_uint32(0)
+    gm = ctypes.c_double(0.0)
+    cm = ctypes.c_double(0.0)
+    fg = float(gpu_frac) if float(gpu_frac) < 0.0 else float(np.clip(gpu_frac, 0.0, 1.0))
+    rc = int(
+        fn(
+            ctypes.c_void_p(h), int(tensor_id), int(qtype),
+            w_buf.ctypes.data if w_buf is not None else None,
+            x2.ctypes.data, y.ctypes.data,
+            M, int(rows), int(cols),
+            b_buf.ctypes.data if b_buf is not None else None,
+            1 if add_to_y else 0, 1 if use_bf16io else 0, ctypes.c_float(fg),
+            ctypes.byref(mg), ctypes.byref(mc), ctypes.byref(gm), ctypes.byref(cm),
+        )
+    )
+    if rc != 1:
+        return None
+    out = y.reshape(*orig_shape[:-1], int(rows))
+    if return_stats:
+        return out, {"m_gpu": int(mg.value), "m_cpu": int(mc.value), "gpu_ms": float(gm.value), "cpu_ms": float(cm.value)}
+    return out
+
+
+def cloud_prefill_m_split_bf16_x12_f32(
+    cloud_handle,
+    tensor_id: int,
+    x_f32: np.ndarray,
+    rows: int,
+    cols: int,
+    *,
+    nx12_host: Optional[bytes | bytearray | memoryview | np.ndarray] = None,
+    bias: Optional[np.ndarray] = None,
+    add_to_y: bool = False,
+    gpu_frac: float = -1.0,
+    return_stats: bool = False,
+) -> Any:
+    """Optional hybrid M-split CPU+GPU BF16-X12 prefill GEMM (`gpu_frac < 0` = auto EMA)."""
+    h = _unwrap_cloud_handle(cloud_handle)
+    lib = load_cloud_lib()
+    fn = getattr(lib, "nexus_cloud_prefill_m_split_bf16_x12_f32", None) if lib is not None else None
+    if not h or fn is None:
+        return None
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    orig_shape = x.shape
+    x2 = x.reshape(-1, int(cols))
+    M = int(x2.shape[0])
+    y = np.zeros((M, int(rows)), dtype=np.float32)
+    w_buf = _as_readonly_u8(nx12_host) if nx12_host is not None else None
+    b_buf = np.ascontiguousarray(bias, dtype=np.float32) if bias is not None else None
+    mg = ctypes.c_uint32(0)
+    mc = ctypes.c_uint32(0)
+    gm = ctypes.c_double(0.0)
+    cm = ctypes.c_double(0.0)
+    fg = float(gpu_frac) if float(gpu_frac) < 0.0 else float(np.clip(gpu_frac, 0.0, 1.0))
+    rc = int(
+        fn(
+            ctypes.c_void_p(h), int(tensor_id),
+            w_buf.ctypes.data if w_buf is not None else None,
+            x2.ctypes.data, y.ctypes.data,
+            M, int(rows), int(cols),
+            b_buf.ctypes.data if b_buf is not None else None,
+            1 if add_to_y else 0, ctypes.c_float(fg),
+            ctypes.byref(mg), ctypes.byref(mc), ctypes.byref(gm), ctypes.byref(cm),
+        )
+    )
+    if rc != 1:
+        return None
+    out = y.reshape(*orig_shape[:-1], int(rows))
+    if return_stats:
+        return out, {"m_gpu": int(mg.value), "m_cpu": int(mc.value), "gpu_ms": float(gm.value), "cpu_ms": float(cm.value)}
+    return out

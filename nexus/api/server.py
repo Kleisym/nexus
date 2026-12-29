@@ -1952,6 +1952,8 @@ def create_app(
     ping_interval_s: float = 15.0,
     pool: NexusModelPool | None = None,
     lifespan: Any = None,
+    prefill_engine: Any = None,
+    supercluster: Any = None,
 ) -> FastAPI:
     """Create a production model-agnostic FastAPI application for NEXUS (single or multi-model pool)."""
     app_kwargs: dict[str, Any] = {"title": f"{VERSION_LABEL} API", "version": __version__}
@@ -1985,6 +1987,8 @@ def create_app(
     app.state.model_name = model_name
     app.state.api_key = effective_api_key
     app.state.pool = pool
+    app.state.prefill_engine = prefill_engine
+    app.state.supercluster = supercluster
 
     @app.middleware("http")
     async def request_id_and_auth_middleware(request: Request, call_next):
@@ -2167,6 +2171,59 @@ def create_app(
             "selfspec_tokens_per_verify": selfspec_tokens_per_verify,
             "e2e_speedup_vs_ar": e2e_speedup_vs_ar,
         }
+
+    def _collect_prefill_stats() -> dict[str, Any]:
+        default_stats: dict[str, Any] = {
+            "status": "idle",
+            "tokens_total": 0,
+            "tokens_reused_total": 0,
+            "last_tok_per_sec": 0.0,
+            "prefix_hit_rate": 0.0,
+            "requests_total": 0,
+        }
+        pe = getattr(app.state, "prefill_engine", None)
+        if pe is None:
+            return default_stats
+        fn = getattr(pe, "get_stats", None)
+        if not callable(fn):
+            return default_stats
+        try:
+            res = fn()
+            return dict(res) if isinstance(res, dict) else default_stats
+        except Exception as exc:
+            out = dict(default_stats)
+            out["status"] = "error"
+            out["error"] = str(exc)
+            return out
+
+    def _collect_supercluster_status() -> dict[str, Any]:
+        default_status: dict[str, Any] = {
+            "status": "idle",
+            "active_workers": 0,
+            "dead_workers": 0,
+            "total_workers": 0,
+            "nvme_streamed_stages": 0,
+            "wire_bytes_sent": 0,
+            "raw_fp32_bytes": 0,
+            "wire_compression_ratio": 1.0,
+            "stage_latencies_ms": [],
+            "failover_events": 0,
+            "bytes_streamed_from_disk": 0,
+        }
+        sc = getattr(app.state, "supercluster", None)
+        if sc is None:
+            return default_status
+        fn = getattr(sc, "status", None)
+        if not callable(fn):
+            return default_status
+        try:
+            res = fn()
+            return dict(res) if isinstance(res, dict) else default_status
+        except Exception as exc:
+            out = dict(default_status)
+            out["status"] = "error"
+            out["error"] = str(exc)
+            return out
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -2379,6 +2436,28 @@ def create_app(
                     ])
             except Exception:
                 pass
+        pf_stats = _collect_prefill_stats()
+        sc_stats = _collect_supercluster_status()
+        lines.extend([
+            "# HELP nexus_prefill_tokens_total Total prompt prefill tokens processed.",
+            "# TYPE nexus_prefill_tokens_total counter",
+            f"nexus_prefill_tokens_total {int(pf_stats.get('tokens_total', 0))}",
+            "# HELP nexus_prefill_tokens_reused_total Total prompt prefill tokens reused from cache.",
+            "# TYPE nexus_prefill_tokens_reused_total counter",
+            f"nexus_prefill_tokens_reused_total {int(pf_stats.get('tokens_reused_total', 0))}",
+            "# HELP nexus_prefill_last_tok_per_sec Last prefill pass throughput in tokens per second.",
+            "# TYPE nexus_prefill_last_tok_per_sec gauge",
+            f"nexus_prefill_last_tok_per_sec {float(pf_stats.get('last_tok_per_sec', 0.0)):.6f}",
+            "# HELP nexus_supercluster_active_workers Active worker nodes in the local-cloud supercluster.",
+            "# TYPE nexus_supercluster_active_workers gauge",
+            f"nexus_supercluster_active_workers {int(sc_stats.get('active_workers', 0))}",
+            "# HELP nexus_supercluster_failover_events_total Total supercluster stage failover events.",
+            "# TYPE nexus_supercluster_failover_events_total counter",
+            f"nexus_supercluster_failover_events_total {int(sc_stats.get('failover_events', 0))}",
+            "# HELP nexus_supercluster_wire_compression_ratio Supercluster activation wire compression ratio vs FP32.",
+            "# TYPE nexus_supercluster_wire_compression_ratio gauge",
+            f"nexus_supercluster_wire_compression_ratio {float(sc_stats.get('wire_compression_ratio', 1.0)):.6f}",
+        ])
         nr = getattr(app.state, "nexter_runtime", None)
         if nr is not None and callable(getattr(nr, "prometheus_metrics", None)):
             try:
@@ -2497,6 +2576,14 @@ def create_app(
             "active_requests": 0,
             "fidelity_mode": rt["fidelity_mode"],
         }
+
+    @app.get("/v1/nexus/prefill/stats")
+    async def nexus_prefill_stats() -> dict[str, Any]:
+        return _collect_prefill_stats()
+
+    @app.get("/v1/nexus/supercluster/status")
+    async def nexus_supercluster_status() -> dict[str, Any]:
+        return _collect_supercluster_status()
 
     @app.get("/v1/nexus/stats")
     async def nexus_stats() -> dict[str, Any]:

@@ -3061,11 +3061,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "42.0.0"
-    assert ver.CODENAME == "OMEGA"
-    assert ver.VERSION_LABEL == "NEXUS v42.0 OMEGA"
-    assert nexus.__version__ == "42.0.0"
-    assert cli_mod.__CLI_VERSION__ == "42.0.0"
+    assert ver.__version__ == "43.0.0"
+    assert ver.CODENAME == "SUPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v43.0 SUPERNOVA"
+    assert nexus.__version__ == "43.0.0"
+    assert cli_mod.__CLI_VERSION__ == "43.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3073,8 +3073,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "42.0.0" and rh["codename"] == "OMEGA"
-        assert rs["version"] == "42.0.0" and rs["codename"] == "OMEGA"
+        assert rh["version"] == "43.0.0" and rh["codename"] == "SUPERNOVA"
+        assert rs["version"] == "43.0.0" and rs["codename"] == "SUPERNOVA"
     except ImportError:
         pass
 
@@ -3651,8 +3651,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "42.0.0" and CODENAME == "OMEGA"
-    assert nexus.__version__ == "42.0.0"
+    assert __version__ == "43.0.0" and CODENAME == "SUPERNOVA"
+    assert nexus.__version__ == "43.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -7383,3 +7383,431 @@ def test_88_v42_nexter_v6_omega_algos_security_and_delta_crdt() -> None:
     n2.merge_delta(n0.export_delta(wm))
     assert n2.find_nodes_with_expert(4, 2) == []
     assert n2.find_nodes_with_expert(4, 31) == ["n0"]
+
+
+# ---------------------------------------------------------------------------
+# 89. v43.0 SUPERNOVA — CPU Prefill L2-Blocked Panel, Causal FlashAttn-2 & Sparse FFN
+# ---------------------------------------------------------------------------
+
+
+def test_89_v43_cpu_prefill_l2_panel_flash_causal_and_sparse_ffn() -> None:
+    from nexus import native_ffi as ffi
+
+    rng = np.random.default_rng(4389)
+    if ffi.native_available:
+        lib = ffi.load_core_lib()
+        assert lib is not None
+        R, C = 96, 256
+        w_f32 = (rng.standard_normal((R, C)) * 0.04).astype(np.float32)
+        x_256 = (rng.standard_normal((256, C)) * 0.25).astype(np.float32)
+        qtypes = [
+            ffi.NEXUS_QTYPE_Q4_0,
+            ffi.NEXUS_QTYPE_Q4_0_4X4,
+            ffi.NEXUS_QTYPE_Q8_0,
+            ffi.NEXUS_QTYPE_Q4_K,
+            ffi.NEXUS_QTYPE_Q6_K,
+            ffi.NEXUS_QTYPE_IQ2_XXS,
+            ffi.NEXUS_QTYPE_IQ3_S,
+            ffi.NEXUS_QTYPE_IQ1_S,
+        ]
+        for qt in qtypes:
+            pack_qt = ffi.NEXUS_QTYPE_Q4_0 if qt == ffi.NEXUS_QTYPE_Q4_0_4X4 else qt
+            qm = ffi.QuantMatrix.from_f32(w_f32, pack_qt)
+            w_bytes = qm.data
+            if qt == ffi.NEXUS_QTYPE_Q4_0_4X4:
+                wa = np.frombuffer(w_bytes, dtype=np.uint8)
+                w4 = np.empty_like(wa)
+                assert int(lib.nexus_quant_repack_q4_0_to_4x4(wa.ctypes.data, R, C, w4.ctypes.data)) == 0
+                w_bytes = w4.tobytes()
+            wu = np.frombuffer(w_bytes, dtype=np.uint8)
+            y_m1 = np.empty((256, R), dtype=np.float32)
+            for m in range(256):
+                assert int(
+                    lib.nexus_quant_gemm_f32(
+                        qt, wu.ctypes.data, R, C,
+                        x_256[m : m + 1].ctypes.data, y_m1[m : m + 1].ctypes.data, 1,
+                    )
+                ) == 0
+            for M in (17, 64, 128, 256):
+                yb = np.empty((M, R), dtype=np.float32)
+                assert int(lib.nexus_quant_gemm_f32(qt, wu.ctypes.data, R, C, x_256[:M].ctypes.data, yb.ctypes.data, M)) == 0
+                assert float(np.max(np.abs(yb - y_m1[:M]))) < 1e-3
+
+        # BF16-X12 prefill parity
+        w_bf16 = ffi.f32_to_bf16_u16(w_f32)
+        if hasattr(ffi, "XplaneMatrix"):
+            xm = ffi.XplaneMatrix.from_bf16(w_bf16)
+            y1 = np.vstack([xm.gemm_exact_f32(x_256[m : m + 1]) for m in range(128)])
+            y128 = xm.gemm_exact_f32(x_256[:128])
+            assert float(np.max(np.abs(y128 - y1))) < 1e-3
+
+        # Row-major Q4_0 sparse prefill FFN (exact at tau=0, sparse at tau>0)
+        H, I, Mf = 64, 128, 67
+        wg_f = (rng.standard_normal((I, H)) * 0.1).astype(np.float32)
+        wg_f[I // 2 :, :] = 0.0
+        wu_f = (rng.standard_normal((I, H)) * 0.1).astype(np.float32)
+        wd_f = (rng.standard_normal((H, I)) * 0.1).astype(np.float32)
+        xf = (rng.standard_normal((Mf, H)) * 0.3).astype(np.float32)
+        wg_q = ffi.QuantMatrix.from_f32(wg_f, ffi.NEXUS_QTYPE_Q4_0).data
+        wu_q = ffi.QuantMatrix.from_f32(wu_f, ffi.NEXUS_QTYPE_Q4_0).data
+        wd_q = ffi.QuantMatrix.from_f32(wd_f, ffi.NEXUS_QTYPE_Q4_0).data
+        yd, act_d = ffi.sparse_ffn_prefill_q4_0_f32(wg_q, wu_q, wd_q, H, I, xf, tau_out=0.0, w_down_is_rowmajor=True)
+        ys, act_s = ffi.sparse_ffn_prefill_q4_0_f32(wg_q, wu_q, wd_q, H, I, xf, tau_out=1e-4, w_down_is_rowmajor=True)
+        assert float(np.max(np.abs(ys - yd))) < 1e-3
+        assert act_s < act_d
+
+    # Causal FlashAttention-2 prefill (native when available, else exact NumPy fallback)
+    hq, hkv, nq, seq, hd, pos_off = 4, 2, 37, 256, 64, 200
+    q = (rng.standard_normal((hq, nq, hd)) * 0.25).astype(np.float32)
+    k = (rng.standard_normal((hkv, seq, hd)) * 0.25).astype(np.float32)
+    v = (rng.standard_normal((hkv, seq, hd)) * 0.25).astype(np.float32)
+    k[:, :16, :] = 10.0 * q[::2, :1, :]
+    out_ex, bt, bk_ex = ffi.kv_prefill_flash_causal_f32(
+        q, k, v, pos_offset=pos_off, eps_mass=0.0, block_m=16, block_n=64, causal=True
+    )
+    out_pr, bt_p, bk_pr = ffi.kv_prefill_flash_causal_f32(
+        q, k, v, pos_offset=pos_off, eps_mass=1e-2, block_m=16, block_n=64, causal=True
+    )
+    assert bt == bt_p and bk_pr <= bk_ex
+    sc = 1.0 / np.sqrt(float(hd))
+    for qt_i in (0, nq - 1):
+        qp = pos_off + qt_i
+        for qh_i in range(hq):
+            kvh_i = qh_i // 2
+            lg = (k[kvh_i, : qp + 1].astype(np.float64) @ q[qh_i, qt_i].astype(np.float64)) * sc
+            lg -= np.max(lg)
+            wt = np.exp(lg)
+            ref = (wt @ v[kvh_i, : qp + 1].astype(np.float64)) / np.sum(wt)
+            assert float(np.max(np.abs(out_ex[qh_i, qt_i].astype(np.float64) - ref))) < 1e-4
+    assert np.all(np.isfinite(out_pr))
+
+
+# ---------------------------------------------------------------------------
+# 90. v43.0 SUPERNOVA — OpenCL Part32-34 64x64 Quant, FlashAttn-2 & Hybrid M-Split
+# ---------------------------------------------------------------------------
+
+
+def test_90_v43_gpu_prefill_64x64_flash_causal_and_hybrid_msplit() -> None:
+    from nexus import native_ffi as ffi
+
+    if not ffi.cloud_available:
+        pytest.skip("nexus_cloud shared library not available")
+    try:
+        oh = ffi.NexusCloudHandle("gpu://opencl:0")
+        if not oh.gpu_info().get("available"):
+            oh.close()
+            pytest.skip("No OpenCL GPU device available")
+    except Exception as exc:
+        pytest.skip(f"OpenCL unavailable: {exc}")
+
+    rng = np.random.default_rng(4390)
+    try:
+        if ffi.native_available:
+            N, K = 256, 512
+            wf = (rng.standard_normal((N, K)) * 0.04).astype(np.float32)
+            for qt in (
+                ffi.NEXUS_QTYPE_Q4_0,
+                ffi.NEXUS_QTYPE_Q8_0,
+                ffi.NEXUS_QTYPE_IQ2_XXS,
+                ffi.NEXUS_QTYPE_IQ3_S,
+            ):
+                qm = ffi.QuantMatrix.from_f32(wf, qt)
+                wdq = qm.dequant_f32()
+                tid = oh.put_tensor_quant(qt, qm.data, N, K)
+                for M in (64, 128):
+                    xm = (rng.standard_normal((M, K)) * 0.25).astype(np.float32)
+                    yg = oh.linear_quant_f32(tid, qt, xm, N, K)
+                    oh.gpu_finish()
+                    assert float(np.max(np.abs(yg - (xm @ wdq.T)))) < 1e-3
+                if qt == ffi.NEXUS_QTYPE_Q4_0:
+                    xm = (rng.standard_normal((128, K)) * 0.25).astype(np.float32)
+                    ref_f32 = xm @ wdq.T
+                    yh, st_h = ffi.cloud_prefill_m_split_quant_f32(
+                        oh, tid, xm, N, K, qtype=qt, w_host=qm.data, gpu_frac=-1.0, return_stats=True
+                    )
+                    assert yh is not None
+                    m_g = int(st_h["m_gpu"])
+                    m_c = int(st_h["m_cpu"])
+                    assert m_g + m_c == 128
+                    if m_g > 0:
+                        assert float(np.max(np.abs(yh[:m_g] - ref_f32[:m_g]))) < 1e-4
+                    # CPU Q4_0 uses Q8_0 activation quantization (ActQ8KMaj): cos > 0.9999 & max_err < 1e-2
+                    assert _cosine_similarity(yh, ref_f32) > 0.9999
+                    assert float(np.max(np.abs(yh - ref_f32))) < 1e-2
+
+        # Part34 causal FlashAttention-2 prefill
+        fq, fseq, fhq, fhkv, fhd, fpos = 64, 128, 4, 2, 64, 64
+        q = (rng.standard_normal((fhq, fq, fhd)) * 0.25).astype(np.float32)
+        k = (rng.standard_normal((fhkv, fseq, fhd)) * 0.25).astype(np.float32)
+        v = (rng.standard_normal((fhkv, fseq, fhd)) * 0.25).astype(np.float32)
+        og = ffi.gpu_gqa_prefill_flash_causal_f32(oh, q, k, v, pos_offset=fpos, causal=True)
+        oh.gpu_finish()
+        assert og is not None
+        oc, _, _ = ffi.kv_prefill_flash_causal_f32(q, k, v, pos_offset=fpos, eps_mass=0.0, block_m=16, block_n=64, causal=True)
+        assert float(np.max(np.abs(og - oc))) < 1e-4
+        assert int(oh.get_max_spill()) == 0
+    finally:
+        oh.close()
+    chk = ffi.NexusCloudHandle("gpu://opencl:0")
+    try:
+        assert int(chk.gpu_info().get("vram_used_mb", 0)) == 0
+    finally:
+        chk.close()
+
+
+# ---------------------------------------------------------------------------
+# 91. v43.0 SUPERNOVA — Native AsyncLayerStreamer (NXLS4300, Zero-OOM, CRC32)
+# ---------------------------------------------------------------------------
+
+
+def test_91_v43_native_async_layer_streamer_zero_oom_and_crc(tmp_path: pathlib.Path) -> None:
+    from nexus import native_ffi as ffi
+
+    rng = np.random.default_rng(4391)
+    slab_path = tmp_path / "layers_v43.nxls"
+    n_layers = 12
+    rec_bytes = 65536
+    # Construct compressible BF16 (constant exponent + random mantissa triggers NXAR v9 on native)
+    sign = (rng.integers(0, 2, size=rec_bytes // 2, dtype=np.uint16) << 15)
+    mant = rng.integers(0, 128, size=rec_bytes // 2, dtype=np.uint16)
+    bf16_payload = (sign | np.uint16(127 << 7) | mant).tobytes()
+
+    records = []
+    expected: dict[int, bytes] = {}
+    for i in range(n_layers):
+        rid = (i << 24) | 1
+        data = bf16_payload if (i % 2 == 0) else rng.bytes(rec_bytes)
+        codec = ffi.NXLS_CODEC_NXAR if (i % 2 == 0 and ffi.native_available) else ffi.NXLS_CODEC_RAW
+        dtype = ffi.NXLS_DTYPE_BF16 if (i % 2 == 0) else ffi.NXLS_DTYPE_Q4_0_4X4
+        records.append({
+            "record_id": rid,
+            "data": data,
+            "codec": codec,
+            "dtype_tag": dtype,
+            "rows": 128,
+            "cols": 256,
+            "flags": 1 if i == 0 else 0,
+        })
+        expected[rid] = data
+
+    meta = ffi.write_layer_slab(slab_path, records)
+    assert meta["num_records"] == n_layers
+
+    # Calculate exact minimum budget (2 * max_raw + max_comp_disk)
+    probe = ffi.NativeLayerStreamer(slab_path, 4 * 1024 * 1024)
+    try:
+        max_raw = 0
+        max_comp_disk = 0
+        first_desc = None
+        for i in range(probe.record_count()):
+            d = probe.get_record_desc(i)
+            max_raw = max(max_raw, int(d["raw_bytes"]))
+            if d["codec"] != 0:
+                max_comp_disk = max(max_comp_disk, int(d["disk_bytes"]))
+            if i == 0:
+                first_desc = d
+    finally:
+        probe.close()
+    assert first_desc is not None
+    # Strictly << total slab raw bytes (12 * 64 KiB = 768 KiB >> ~160 KiB budget)
+    budget = 2 * max_raw + max_comp_disk
+    assert budget * 3 < n_layers * rec_bytes
+
+    with ffi.NativeLayerStreamer(slab_path, budget) as strm:
+        rids = [(i << 24) | 1 for i in range(n_layers)]
+        strm.prefetch_batch(rids[:2])
+        for i, rid in enumerate(rids):
+            if i + 1 < n_layers:
+                strm.prefetch(rids[i + 1])
+            got, _desc = strm.acquire(rid)
+            assert got == expected[rid]
+            strm.release(rid)
+        st = strm.stats()
+        assert int(st["ram_bytes_peak"]) <= budget
+        assert int(st["crc_checks"]) >= n_layers
+        assert int(st["crc_errors"]) == 0
+        assert (int(st["prefetch_hits"]) + int(st["hot_hits"]) + int(st["cold_faults"])) >= n_layers
+
+    # 1-byte payload tamper MUST fail CRC32 check
+    blob = bytearray(slab_path.read_bytes())
+    blob[int(first_desc["file_offset"])] ^= 0xFF
+    bad_path = tmp_path / "layers_bad.nxls"
+    bad_path.write_bytes(bytes(blob))
+    with ffi.NativeLayerStreamer(bad_path, budget) as strm_bad:
+        with pytest.raises((RuntimeError, ValueError)):
+            strm_bad.acquire(rids[0])
+        assert int(strm_bad.stats()["crc_errors"]) >= 1
+
+
+# ---------------------------------------------------------------------------
+# 92. v43.0 SUPERNOVA — UniversalPrefillEngine & FastAPI /v1/nexus/prefill/stats
+# ---------------------------------------------------------------------------
+
+
+def test_92_v43_universal_prefill_engine_prefix_chunked_and_certified() -> None:
+    from nexus.core.prefill_engine import UniversalPrefillEngine
+
+    rng = np.random.default_rng(4392)
+    H, I, n_layers = 64, 128, 2
+    kv_dim = 2 * (H // 4)  # num_kv_heads=2, head_dim=16 -> 32
+    weights = [
+        {
+            "rms1": np.ones(H, dtype=np.float32),
+            "rms2": np.ones(H, dtype=np.float32),
+            "w_q": (rng.standard_normal((H, H)) * 0.08).astype(np.float32),
+            "w_k": (rng.standard_normal((kv_dim, H)) * 0.08).astype(np.float32),
+            "w_v": (rng.standard_normal((kv_dim, H)) * 0.08).astype(np.float32),
+            "w_o": (rng.standard_normal((H, H)) * 0.08).astype(np.float32),
+            "w_gate": (rng.standard_normal((I, H)) * 0.08).astype(np.float32),
+            "w_up": (rng.standard_normal((I, H)) * 0.08).astype(np.float32),
+            "w_down": (rng.standard_normal((H, I)) * 0.08).astype(np.float32),
+        }
+        for _ in range(n_layers)
+    ]
+    embed = (rng.standard_normal((256, H)) * 0.1).astype(np.float32)
+    toks = rng.integers(0, 256, size=192, dtype=np.int64)
+
+    eng_full = UniversalPrefillEngine(
+        H, num_q_heads=4, num_kv_heads=2, inter_dim=I, num_layers=n_layers,
+        chunk_size=128, exact_mode=True, layer_weights=weights, embed_weight=embed,
+    )
+    r_full = eng_full.prefill(toks, use_prefix_cache=False, cache_prefix=False)
+
+    eng_ch = UniversalPrefillEngine(
+        H, num_q_heads=4, num_kv_heads=2, inter_dim=I, num_layers=n_layers,
+        chunk_size=32, exact_mode=True, layer_weights=weights, embed_weight=embed,
+    )
+    r_cold = eng_ch.prefill(toks[:128], use_prefix_cache=True, cache_prefix=True)
+    r_warm = eng_ch.prefill(toks, use_prefix_cache=True, cache_prefix=True)
+    assert r_warm.tokens_reused == 128 and r_warm.tokens_computed == 64
+    assert np.array_equal(r_warm.hidden_states[:128].view(np.uint32), r_cold.hidden_states.view(np.uint32))
+    assert float(np.max(np.abs(r_warm.hidden_states - r_full.hidden_states))) < 1e-4
+    assert r_cold.peak_activation_mb < r_full.peak_activation_mb
+
+    r_cert = eng_ch.prefill(toks, use_prefix_cache=False, cache_prefix=False, exact_mode=False, eps_mass=1e-2)
+    assert np.all(np.isfinite(r_cert.hidden_states))
+    stats = eng_ch.get_stats()
+    assert int(stats["tokens_total"]) >= 384 and int(stats["tokens_reused"]) >= 128
+
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from nexus.api.server import create_app
+
+    app = create_app(prefill_engine=eng_ch)
+    client = TestClient(app)
+    resp = client.get("/v1/nexus/prefill/stats")
+    assert resp.status_code == 200
+    assert int(resp.json()["tokens_reused"]) >= 128
+    met = client.get("/metrics")
+    assert met.status_code == 200
+    assert "nexus_prefill_tokens_total" in met.text
+    assert "nexus_prefill_tokens_reused_total" in met.text
+
+
+# ---------------------------------------------------------------------------
+# 93. v43.0 SUPERNOVA — ElasticModelHypervisor, LocalCloudSuperCluster & Failover
+# ---------------------------------------------------------------------------
+
+
+def test_93_v43_elastic_hypervisor_and_weak_hw_supercluster_failover(tmp_path: pathlib.Path) -> None:
+    from nexus.cloud.supercluster import (
+        ActivationWireCodec,
+        HeteroClusterPlanner,
+        LocalCloudSuperCluster,
+        WeakNodeProfile,
+    )
+    from nexus.core.elastic_hypervisor import ElasticModelHypervisor, StreamingModelSpec
+
+    # 1. ElasticModelHypervisor running a model > 5x larger than RAM budget with KL == 0
+    slab_path = tmp_path / "elastic_24l.nxls"
+    spec = StreamingModelSpec(
+        num_layers=24, hidden_dim=64, inter_dim=128,
+        num_q_heads=4, num_kv_heads=2, vocab_size=128, weight_fmt="fp32",
+    )
+    budget = 640 * 1024
+    with ElasticModelHypervisor.build_slab(slab_path, spec, seed=4393, ram_budget_bytes=budget) as hyp:
+        st = hyp.stats()
+        assert float(st["slab_raw_bytes"]) >= 5.0 * float(budget)
+        toks = np.arange(1, 9, dtype=np.int64) % spec.vocab_size
+        bw = hyp.benchmark_wave_vs_cold(toks, wave_size=8)
+        assert int(bw["ram_peak_bytes"]) <= budget
+        assert float(bw["kl_divergence"]) == 0.0
+        assert float(bw["exact_match_rate"]) == 1.0
+        assert int(hyp.stats()["streamer_stats"]["crc_errors"]) == 0
+
+    # 2. ActivationWireCodec (fp32/bf16/int8_g32) + BLAKE2b-128 tamper rejection
+    rng = np.random.default_rng(4394)
+    x = (rng.standard_normal((8, 128)) * 0.3).astype(np.float32)
+    key = b"nexus-v43-sc-key"
+    for mode, min_ratio, min_cos in (("fp32", 0.99, 1.0), ("bf16", 1.9, 0.9999), ("int8_g32", 3.5, 0.9999)):
+        pkt = ActivationWireCodec.encode(x, mode=mode, key=key)
+        xd, _meta = ActivationWireCodec.decode(pkt, key=key)
+        cos = float(np.sum(x * xd) / max(float(np.linalg.norm(x) * np.linalg.norm(xd)), 1e-12))
+        assert ActivationWireCodec.compression_ratio(8, 128, mode) >= min_ratio
+        assert cos >= min_cos
+        bad = bytearray(pkt)
+        bad[-1] ^= 0x80
+        with pytest.raises(ValueError, match="BLAKE2b-128"):
+            ActivationWireCodec.decode(bytes(bad), key=key)
+
+    # 3. Heterogeneous planner + live LocalCloudSuperCluster chaos failover + API endpoint
+    nodes = [
+        WeakNodeProfile("node-phone", ram_mb=2.0, cpu_gflops=4.0, net_bw_mbps=100.0),
+        WeakNodeProfile("node-laptop", ram_mb=4.0, cpu_gflops=12.0, net_bw_mbps=300.0),
+        WeakNodeProfile("node-edge", ram_mb=6.0, cpu_gflops=20.0, net_bw_mbps=500.0),
+    ]
+    plans = HeteroClusterPlanner.plan(nodes, [4 * 1024 * 1024] * 6, replication=2)
+    assert all(p.nvme_stream for p in plans) and all(p.standby_node is not None for p in plans)
+
+    with LocalCloudSuperCluster(
+        nodes, n_layers=6, hidden_dim=64, ffn_dim=128, replication=2,
+        seed=4395, slab_dir=str(tmp_path), force_nvme_stream=True,
+    ) as sc:
+        _ = sc.forward_pipeline(x[:, :64], compression="int8_g32")
+        assert sc.wire_compression_ratio >= 3.0
+        y_ref = sc.forward_pipeline(x[:, :64], compression="fp32")
+        sc.kill_worker("node-phone")
+        y_after = sc.forward_pipeline(x[:, :64], compression="fp32")
+        assert float(np.max(np.abs(y_after - y_ref))) == 0.0
+        assert int(sc.status()["failover_events"]) >= 1
+
+        pytest.importorskip("fastapi")
+        from fastapi.testclient import TestClient
+        from nexus.api.server import create_app
+
+        client = TestClient(create_app(supercluster=sc))
+        sresp = client.get("/v1/nexus/supercluster/status")
+        assert sresp.status_code == 200
+        assert int(sresp.json()["failover_events"]) >= 1
+        met = client.get("/metrics")
+        assert met.status_code == 200
+        assert "nexus_supercluster_failover_events_total" in met.text
+        assert "nexus_supercluster_wire_compression_ratio" in met.text
+
+
+# ---------------------------------------------------------------------------
+# 94. v43.0 SUPERNOVA — bench_universal_v43 AST Zero-Sleep Audit & Smoke Run
+# ---------------------------------------------------------------------------
+
+
+def test_94_v43_bench_supernova_ast_zero_sleep_and_smoke() -> None:
+    import importlib.util
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    b43_path = repo_root / "bench" / "bench_universal_v43.py"
+    spec = importlib.util.spec_from_file_location("bench_universal_v43", b43_path)
+    assert spec is not None and spec.loader is not None
+    b43 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(b43)
+
+    ast_res = b43._verify_zero_sleep_in_bench13_14_15()
+    assert ast_res["verified"] is True, f"sleep() detected in bench_13/14/15: {ast_res['hits']}"
+    res = b43.bench_15_v43_supernova_prefill_and_weak_hw_cloud(quick=True)
+    assert res["status"] == "ok", f"bench_15 quick failed: {res}"
+    assert res["summary"]["zero_sleep_verified"] is True
+    assert res["summary"]["all_ok"] is True
+    assert res["summary"]["kl_divergence"] == 0.0
+    assert res["summary"]["exact_match_rate"] == 1.0
+    assert res["summary"]["bit_flips"] == 0
+    assert res["summary"]["gpu_max_spill"] == 0
+    assert res["summary"]["vram_after_mb"] == 0
