@@ -727,9 +727,9 @@ static inline void gemm_x12_v3_neon_dispatch(
     // v43.0 SUPERNOVA: L1-tiled M>=32 prefill (M_tile=128, N_blk=32, kBkTile=8 -> u_tile[32][256]=16 KiB)
     // decodes plane_a + b_low strips ONCE per 128 tokens (4x fewer weight decodes than m0+=32).
     if (M >= 32u) {
-        constexpr uint32_t kMTile = 128u;
-        constexpr uint32_t kNBlk = 32u;
-        constexpr uint32_t kBkTile8 = 8u; // 8 * 32 = 256 cols -> 32 * 256 * 2B = 16 KiB L1D tile
+        static constexpr uint32_t kMTile = 128u;
+        static constexpr uint32_t kNBlk = 32u;
+        static constexpr uint32_t kBkTile8 = 8u; // 8 * 32 = 256 cols -> 32 * 256 * 2B = 16 KiB L1D tile
         const uint32_t n_blk_cnt = (mat.rows + kNBlk - 1u) / kNBlk;
         for (uint32_t m0 = 0u; m0 < M; m0 += kMTile) {
             const uint32_t mb = std::min<uint32_t>(kMTile, M - m0);
@@ -2546,9 +2546,9 @@ inline void gemm_x12_v3_dispatch_avx2(
     // v43.0 SUPERNOVA: L1-tiled M>=32 prefill (M_tile=128, N_blk=32, kBkTile=8 -> u_tile[32][256]=16 KiB)
     // decodes plane_a + b_low strips ONCE per 128 tokens (4x fewer weight decodes than m0+=32).
     if (M >= 32u) {
-        constexpr uint32_t kMTile = 128u;
-        constexpr uint32_t kNBlk = 32u;
-        constexpr uint32_t kBkTile8 = 8u; // 8 * 32 = 256 cols -> 32 * 256 * 2B = 16 KiB L1D tile
+        static constexpr uint32_t kMTile = 128u;
+        static constexpr uint32_t kNBlk = 32u;
+        static constexpr uint32_t kBkTile8 = 8u; // 8 * 32 = 256 cols -> 32 * 256 * 2B = 16 KiB L1D tile
         const uint32_t nb = mat.n_blocks_row;
         const uint32_t full_blks = mat.cols / 32u;
         const uint32_t tail = mat.cols % 32u;
@@ -4811,9 +4811,9 @@ NEXUS_API int32_t nexus_gemm_raw_bf16_f32(
 
     // v43.0 SUPERNOVA: L2-blocked M>=32 raw BF16 prefill (M_tile=128, N_blk=32, kBkCols=256).
     if (M >= 32u) {
-        constexpr uint32_t kMTile = 128u;
-        constexpr uint32_t kNBlk = 32u;
-        constexpr uint32_t kBkCols = 256u;
+        static constexpr uint32_t kMTile = 128u;
+        static constexpr uint32_t kNBlk = 32u;
+        static constexpr uint32_t kBkCols = 256u;
         const uint32_t cols16 = cols & ~15u;
         const uint32_t n_blk_cnt = (rows + kNBlk - 1u) / kNBlk;
         for (uint32_t m0 = 0u; m0 < M; m0 += kMTile) {
