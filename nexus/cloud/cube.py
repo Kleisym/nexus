@@ -26,6 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from .._version import CODENAME, __version__
+from ..native_ffi import get_num_threads, native_available, set_num_threads
 from ..core.planner import (
     CANONICAL_LINKS,
     HardwareProfile,
@@ -37,6 +38,7 @@ from ..core.planner import (
 )
 from .coordinator import NexusCloudCoordinator
 from .protocol import load_security_types
+from . import worker as _worker_mod
 from .worker import (
     NexusWorkerServer,
     _crdt_digest_safe,
@@ -116,6 +118,7 @@ class NexusLocalCloudCube:
         self.vault_root = vault_root or tempfile.mkdtemp(prefix="nexus_cube_")
         os.makedirs(self.vault_root, exist_ok=True)
         self.last_startup_timings: dict[str, float] = {}
+        self._prev_num_threads: int | None = None
 
         self.require_auth = bool(require_auth)
         node_id_cls, _, _ = load_security_types()
@@ -156,6 +159,8 @@ class NexusLocalCloudCube:
     async def start(self) -> dict[str, Any]:
         t_start = time.perf_counter()
         self.started_at = time.time()
+        if self._prev_num_threads is None and native_available:
+            self._prev_num_threads = int(get_num_threads())
 
         t0 = time.perf_counter()
 
@@ -306,13 +311,21 @@ class NexusLocalCloudCube:
         }
 
     async def stop(self) -> None:
-        await self.coordinator.close()
-        for srv in self.workers:
-            try:
-                await srv.stop()
-            except Exception:
-                pass
-        self.workers.clear()
+        try:
+            await self.coordinator.close()
+            for srv in self.workers:
+                try:
+                    await srv.stop()
+                except Exception:
+                    pass
+            self.workers.clear()
+        finally:
+            if self._prev_num_threads is not None and self._prev_num_threads > 0:
+                prev_nt = int(self._prev_num_threads)
+                self._prev_num_threads = None
+                if native_available:
+                    set_num_threads(prev_nt)
+                _worker_mod._LAST_NUM_THREADS = prev_nt
 
 
 _DASHBOARD_HTML = """<!doctype html>

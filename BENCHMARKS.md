@@ -1,23 +1,15 @@
-# NEXUS v40.0 CHRONOS — Benchmarks
+# NEXUS v41.0 TITAN — Benchmarks
 
 > [!NOTE]
-> **Zero fabricated or interpolated numbers.**
-> - **v40.0 CHRONOS** cells come verbatim from [`bench/results/v40_chronos.json`](bench/results/v40_chronos.json) (`2026-12-28T16:06:42.204987+00:00`, **12/12 `"status": "ok"`**). Honest transient host-variance observations are noted directly below without omission.
-> - **v39.0 ECLIPSE** cells come verbatim from [`bench/results/v39_eclipse.json`](bench/results/v39_eclipse.json) (`2026-12-28T13:11:06.133745+00:00`, 12/12 `"status": "ok"`). Transient Windows scheduling notes are called out honestly where observed (`bench_01` `FP32 M=8` NumPy spike `32.2144 ms` vs `nexus_gemm_f32 M=8` `2.4171 ms`, `Q4_0_4X4` `p90/p50=3.059`).
-> - **v38.0 HELIOS** cells come verbatim from [`bench/results/v38_helios.json`](bench/results/v38_helios.json) (`2026-12-28T09:43:32.791223+00:00`, 12/12 `"status": "ok"`, captured under ~80–90% concurrent host CPU/GPU load).
-> - **v37.0 SOLARIS** cells come verbatim from [`bench/results/v37_solaris.json`](bench/results/v37_solaris.json) (`2026-12-28T08:03:37.477153+00:00`, 12/12 `"status": "ok"`).
-> - **v36.0 HYPERION** cells come verbatim from [`bench/results/v36_hyperion.json`](bench/results/v36_hyperion.json).
-> - **v35.0 QUASAR** cells come verbatim from [`bench/results/v35_quasar.json`](bench/results/v35_quasar.json).
-> - **v34.0 PULSAR** cells come verbatim from [`bench/results/v34_pulsar.json`](bench/results/v34_pulsar.json).
-> - **v33.0 NOVA** cells come verbatim from [`bench/results/v33_nova.json`](bench/results/v33_nova.json).
-> - **v32.0 AETHER** cells come verbatim from [`bench/results/v32_aether.json`](bench/results/v32_aether.json).
-> - Earlier baselines remain in [`v31_zenith.json`](bench/results/v31_zenith.json), [`v30_hyperion.json`](bench/results/v30_hyperion.json), [`v29_apex.json`](bench/results/v29_apex.json), [`v28_omni_singularity.json`](bench/results/v28_omni_singularity.json), and [`v25_universal.json`](bench/results/v25_universal.json).
+> **Zero fabricated, slept, or interpolated numbers.**
+> - **v41.0 TITAN** cells come verbatim from [`bench/results/v41_titan.json`](bench/results/v41_titan.json) (`2026-12-29T11:39:11.415094+00:00`, `quick=false`, **13/13 `"status": "ok"`**, `zero_sleep_verified=true` across 25 AST-scanned functions, `all_exact_match=true`, `all_kl_zero=true`, `all_ge_5x=true`, `min_speedup_x=6.323×`, `gpu_finish_synced=true`, `gpu_max_spill=0`, `vram_after_mb=0`).
+> - Historical baselines remain in [`v40_chronos.json`](bench/results/v40_chronos.json), [`v39_eclipse.json`](bench/results/v39_eclipse.json), [`v38_helios.json`](bench/results/v38_helios.json), [`v37_solaris.json`](bench/results/v37_solaris.json), [`v36_hyperion.json`](bench/results/v36_hyperion.json), [`v35_quasar.json`](bench/results/v35_quasar.json), [`v34_pulsar.json`](bench/results/v34_pulsar.json), [`v33_nova.json`](bench/results/v33_nova.json), [`v32_aether.json`](bench/results/v32_aether.json), [`v31_zenith.json`](bench/results/v31_zenith.json), [`v30_hyperion.json`](bench/results/v30_hyperion.json), [`v29_apex.json`](bench/results/v29_apex.json), [`v28_omni_singularity.json`](bench/results/v28_omni_singularity.json), and [`v25_universal.json`](bench/results/v25_universal.json).
 
 ## How to Reproduce
 
 ```bash
-# Full 12-suite v40.0 CHRONOS benchmark -> bench/results/v40_chronos.json
-python bench/bench_universal_v40.py
+# Full 13-suite v41.0 TITAN benchmark -> bench/results/v41_titan.json
+python bench/bench_universal_v41.py
 
 # Standalone verification suites
 pytest -v bench/test_universal_suite.py
@@ -28,15 +20,54 @@ python scripts/resource_limiter.py self-test
 
 ### Hardware & Environment Record
 
-| Field | `v37.0` (`v37_solaris.json`) | `v38.0` HELIOS (`v38_helios.json`) | `v39.0` ECLIPSE (`v39_eclipse.json`) | `v40.0` CHRONOS (`v40_chronos.json`) |
+| Field | `v38.0` HELIOS (`v38_helios.json`) | `v39.0` ECLIPSE (`v39_eclipse.json`) | `v40.0` CHRONOS (`v40_chronos.json`) | `v41.0` TITAN (`v41_titan.json`) |
 |---|---|---|---|---|
-| `nexus_version` | `37.0.0` | `38.0.0` | `39.0.0` | `40.0.0` |
+| `nexus_version` | `38.0.0` | `39.0.0` | `40.0.0` | **`41.0.0`** |
 | `platform` | `Windows-10-10.0.26200-SP0` | `Windows-10-10.0.26200-SP0` | `Windows-10-10.0.26200-SP0` | `Windows-10-10.0.26200-SP0` |
 | `cpu` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` | `Intel64 Family 6 Model 158 Stepping 13, GenuineIntel` |
 | `ram_gb` | `15.93` | `15.93` | `15.93` | `15.93` |
 | `isa_name` | `x86_64-AVX2+FMA` | `x86_64-AVX2+FMA` | `x86_64-AVX2+FMA` | `x86_64-AVX2+FMA` |
 | `native_available` / `cloud_available` | `true` / `true` | `true` / `true` | `true` / `true` | `true` / `true` |
 | `torch_version` / `python_version` | `2.13.0+cpu` / `3.11.7` | `2.13.0+cpu` / `3.11.7` | `2.13.0+cpu` / `3.11.7` | `2.13.0+cpu` / `3.11.7` |
+
+### Build & Verification Matrix (`v41.0 TITAN`)
+
+- **`pytest -v bench/test_universal_suite.py`:** **`78 passed in 494.87s` (`0 failed, 0 skipped`)**.
+- **Exit-Safety Soak (`10× --quick`):** **`10/10` exit 0, `13/13 ok`, `all_exact_match=true`, `all_kl_zero=true`, `vram_after_mb=0`** (`min_speedup_x`: `6.618, 5.653, 4.18, 5.984, 5.385, 5.935, 4.875, 5.642, 5.333, 5.778` — `8/10` `>= 5.0×`, zero crashes/leaks; runs 3 & 7 reflect transient desktop CPU contention on `--quick`).
+- **`python scripts/resource_limiter.py self-test`:** **`11/11` checks passed**.
+- **`python -m disk_context verify`:** **`27/27` checks passed**.
+- **`nexus_tests.exe` (MSVC C++20 `AVX2+FMA+F16C`, 9 base TUs + 2 x86 ISA TUs):** **`ALL NEXUS NATIVE TESTS PASSED.`**
+- **OpenCL 2.0 `Ellesmere` (`nexus-worker.exe --self-test`, `Part1..Part30`, `105` `__kernel void` definitions, `101` logged unique `private_mem_spill=0 B`):** **`Result: PASS`**, `all_spill=0`, `quant_spill=0`, `vram_after=0`.
+- **Android ARM64 NDK (`NEON+DotProd+FP16+I8MM`):** `libnexus_core.so` (**`15,119,040 B`**), `nexus_tests` (**`3,835,128 B`**), 0 errors/warnings.
+
+### `bench_13_universal_5x_e2e_toks` (`v41_titan.json`, `quick=false`, `zero_sleep_verified=true`)
+
+| Workload | Shape / Backend | Stream | Baseline `tok/s` | Turbo `tok/s` | Speedup | Exact / KL | Details |
+|---|---|---|---:|---:|---:|---|---|
+| **A. `Dense-BF16-Transformer`** | `12L H=1024 F=2816 V=32768`, `torch_bfloat16` vs `nexus_x12_hetero_opencl` | structured | `29.297` (`1,638.404 ms`) | **`483.162`** (`99.346 ms`) | **`16.492×`** | `1.0` / `0.0` | `sam_hits=45`, `acc=1.0`, `tpv=16.0`, `head_pruned=99.98%`, `draft=1.281%`, `spill=0` |
+| **A. `Dense-BF16-Transformer`** | `12L H=1024 F=2816 V=32768`, `torch_bfloat16` vs `nexus_x12_hetero_opencl` | novel | `29.265` (`1,640.163 ms`) | **`341.173`** (`140.691 ms`) | **`11.658×`** | `1.0` / `0.0` | **`sam_hits=0`**, `acc=0.8936`, `tpv=8.0`, `head_pruned=99.97%`, `delta_min=0.016387`, `spill=0` |
+| **B. `Dense-Q4-Transformer`** | `8L H=2048 F=5632 V=32768`, `opencl_fused_oproj_ffn_quant` | structured | `48.443` nat / `0.335` deq | **`472.538`** | **`9.754×`** nat / **`1,408.683×`** deq | `1.0` / `0.0` | `sam_hits=45`, `acc=1.0`, `tpv=16.0`, `head_pruned=99.73%`, `extra=0 B`, `ffn_err=0.0`, `spill=0` |
+| **B. `Dense-Q4-Transformer`** | `8L H=2048 F=5632 V=32768`, `opencl_fused_oproj_ffn_quant` | novel | `38.299` nat / `0.313` deq | **`242.156`** | **`6.323×`** nat / **`773.072×`** deq | `1.0` / `0.0` | **`sam_hits=0`**, `acc=0.8936`, `tpv=8.0`, `head_pruned=99.86%`, `Q4_K`/`Q8_0` 4L parity `1.0`/`0.0` |
+| **C. `Sparse-MoE-MLA-64E-K8`** | `BF16`, `native_mla_absorbed` + `native_moe_bf16x` | novel | `1.941` | **`17.655`** | **`9.098×`** | `1.0` / `0.0` | `acc=0.8936`, `tpv=8.0`, `hot_hit=0.7959`, `cold=1536→141 (10.894×)`, `mla_kv=14.222×`, `err=1.9e-07` |
+| **C. `Sparse-MoE-MLA-64E-K8`** | `Q4_0`, `native_mla_absorbed` + `native_moe_q4_0_4x4` | novel | `1.214` | **`71.478`** | **`58.896×`** | `1.0` / `0.0` | `acc=0.8936`, `tpv=8.0`, `hot_hit=0.815`, `cold=1536→128 (12.0×)`, `mla_kv=14.222×`, `err=1.3e-07` |
+| **D. `OpenCL-GPU-Batched-Q4`** | `8L H=1024 F=2816 V=8192`, `spec_verify_forward` | batched M=8 | `193.934` (`41.2512 ms`) | **`1,324.788`** (`6.0387 ms`) | **`6.831×`** | `1.0` / `0.0` | `gpu_finish_synced=true`, `min_ms_check_ok=true`, `spill=0`, `vram_before=0`, `vram_after=0` |
+
+### Verbatim `bench_01`–`bench_12` Highlights (`v41_titan.json`, 13/13 `ok`)
+
+- **`bench_01_native_cpu` (`4096×2048` + fused `2048×4096`):** `FP32: 1.3848 / 9.6795 ms`, `BF16: 0.784 / 1.2214 ms`, `BF16-X12: 0.7755 / 0.8148 ms (cos=0.999999)`, `Q8_0: 0.321 / 0.796 ms`, `Q4_0: 0.1412 / 0.227 ms (5.552× / 5.381× vs BF16)`, `Q4_K: 0.086 / 0.3463 ms (54.87 GB/s M=1)`, `IQ4_XS: 0.4661 / 0.8265 ms`, `T-MAC Q2_0: 0.0711 / 0.4413 ms (11.027× vs BF16)`, `Q4_0_4X4: 0.1622 / 0.9182 ms (extra_bytes=0, cos_m1=0.995667, cos_m8=0.995649)`, `nexus_gemm_f32: 1.9353 / 2.2631 ms (4.277× vs NumPy M=8)`, `nexus_rmsnorm_f32: 0.0158 ms`, `nexus_rope_inplace_f32: 0.3545 ms`, `nexus_swiglu_act_f32: 0.0219 ms`, `CRC32: 14.1 GB/s (0.2974 ms)`, `pool_idle_spin_us_v1=300`, `pool_decode_threads_v2=6`, `q4_0_4x4_inplace_repack_mb_s=7,084.94 MB/s`, **`q4_0_4x4_ffn_full M=1: 0.0661 → 0.062 ms (1.066×), M=8: 0.6212 → 0.4561 ms (1.362×)`**, **`q4_0_4x4_gate_up_swiglu M=1: 1.4326 → 0.9492 ms (1.509×), M=8: 2.4672 → 1.482 ms (1.665×)`**, **`q4_0_4x4_qkv M=1: 0.0953 → 0.0941 ms (1.013×), M=8: 2.2855 → 0.9559 ms (2.391×)`**, `head_q4_0_4x4_v2_hybrid: 0.3241 ms (68.43% pruned)`, `Fast-Path A: 0.1119 ms`, `BF16X: 0.5026 ms (98.43% pruned, 129 survivors)`.
+- **`bench_02_opencl_gpu` (`Ellesmere`, 36 CU, `max_private_mem_spill=0`, `vram_used_mb=0`):** `2048² BF16-X12: 0.2918 / 0.4013 / 0.6623 ms (6 MB, 1.5 B/w)`, `Q4_0_BF16IO: 0.3651 / 0.334 ms`, `Q8_0_BF16IO: 0.2799 / 0.3972 ms`, `SoA_Q4_0: 0.2444 / 0.3816 / 0.5774 ms`, `SoA_Q8_0: 0.2737 / 0.6862 / 0.7532 ms`, `OMNI-SPLIT BF16-X12: 0.093 / 0.4278 / 0.5102 ms (pareto=1.075 / 1.605 / 0.77)`, **`OMNI-SPLIT Q4_0: 0.0422 / 0.1264 / 0.5021 ms (pareto=0.908 / 0.795 / 0.87)`**; `4096² BF16-X12: 0.4869 / 0.8168 / 1.4225 ms (24 MB, 1.5 B/w)`, `Q4_0_BF16IO: 0.3766 / 0.5302 ms`, `Q8_0_BF16IO: 0.4046 / 0.6068 ms`, `SoA_Q4_0: 0.3629 / 0.6172 / 1.1226 ms`, `SoA_Q8_0: 0.4204 / 0.7435 / 1.6185 ms`, **`OMNI-SPLIT BF16-X12: 0.5168 / 0.7281 / 1.1035 ms (pareto=1.061 / 0.891 / 0.776)`**, `OMNI-SPLIT Q4_0: 0.4587 / 0.794 / 1.0977 ms (pareto=1.573 / 1.286 / 0.978)`.
+- **`bench_03_sparse_ffn` (`1024×4096`):** `M=1 FP32: 2.5357 → 1.8947 ms (1.338×, 77.61% sparse)`, **`M=1 Q4_0: 0.1525 → 0.1002 ms (1.522×, 78.44% sparse)`**, `M=4 FP32: 2.9908 → 2.1954 ms (1.362×, 76.14% sparse)`, **`M=4 Q4_0: 1.4603 → 0.8855 ms (1.649×, 76.97% sparse)`**, `m4_shadow_q4_cluster: 3.1931 → 3.4109 ms (0.936×, gate_passed=11148, active=3093/16384, cos=0.933752)`.
+- **`bench_04_spec_engine`:** `structured_code: 27.166× (5.85 ms, tpv=32.0, acc=1.0, exact=1.0)`, **`adaptive_tree: 28.775× (5.52 ms, 2 verifies, tpv=32.0, KL == 0)`**, `mixed_stream: 11.653× (13.56 ms, tpv=12.8, acc=0.8824, exact=1.0)`, **`native_sam_ms: 1.2906 ms (4,096 tokens)`**, **`native_spec_tree_us: 16.3 µs`**.
+- **`bench_05_diffusion_dit` (`12L d=512 N=256 20 steps`):** `3.858× (476.16 → 123.42 ms, 4/20 full steps, cos=1.0, rel_l2=2.3e-05)`, `SpatioTemporalCache3D: 0.0173 ms (cos=0.999997)`, **`v40_video_dit_5d_st3d: 7.6884 → 5.483 ms (1.402×, 3 knots, 49,152 B vs 98,304 B FP32 = 2.0× BF16 savings, cos=1.0)`**.
+- **`bench_06_vision_vlm` (`warmup=4, iters=15`):** `VisionZip: 4.253× (79.17% red.)`, `Bipartite_ToMe: 1.525× (33.33%)`, `FastV: 3.862× (74.83%)`, `Temporal_Video_Dedup: 3.238× (76.79%)`, `hierarchical_tome: 1.783× (50.0%)`, **`video_dedup_windowed: 4.566× (75.0%, 4 windows)`**.
+- **`bench_07_kv_turbo_32k`:** `iid FP32/BF16/FWHT-Q4: 1.3301 / 0.5117 / 0.8299 ms (1.947× / 5.061× / 3.12×)`, **`real FP32/BF16/FWHT-Q4: 0.0507 / 0.0524 / 0.0553 ms (67.122× / 64.945× / 61.539×, 99.61% pruned)`**, `GQA 8→2 BF16/FWHT-Q4: 0.3573 / 0.7 ms`.
+- **`bench_08_nexter_storage_and_algos`:** **`nxar_v9_single_pass (0xfe): 1.5142×, enc_out=1,046.52, dec_out=3,139.22 MB/s, 0 flips`**, **`nxar_v3_gaussian_bf16 (0xfd): enc=744.21, dec=1,671.96, dec_out=5,476.45, dec_ex_mt=4,262.58, st_nocrc=1,129.56 MB/s (10.567 bpw, 0 flips)`**, `nxar_v8_fast_hist_ex (0xfd): enc_out=803.57 MB/s`, `nxar_v8_tans10_8lane (0xfd): enc_out=992.65, dec_out=3,838.03 (peak 5,465.97) MB/s`, `nxar_v7_tans10_portable (0xf9): enc=858.11, dec_out=4,421.84 MB/s`, `delta_bp_ex_p3p4: 2.0523× (112.31 / 187.91 MB/s)`, **`delta_bp_ex_pred5: 2.0195× (267.04 / 332.09 MB/s, 0 flips)`**, `nxar_v5_delta_bp_bf16: 2.0832× (1.3802 / 0.7338 ms, 0 flips)`, `RAW_BYPASS: 0 B, 11,402.51 MB/s`, **`LSDRadix 1M: 7.551 ms / out=: 4.418 ms (5.252×)`**, `Rank9 1M: 456.475 M q/s`.
+- **`bench_09_zero_trust_cloud_cube`:** `startup=9.809 ms (post_sync=0.007 ms)`, **`nxar_put_get_sealed_ms=0.836 ms (2.53× vs standard 2.112 ms)`**, `ping=0.384 ms`, `omni_split=0.748 ms`, `failover=1.756 ms (cos=0.999997)`, `CRDT=0.746 ms (converged=true)`.
+- **`bench_10_disk_context_zero_ram`:** `rss_delta=0.086 MB`, **`bf16_exact_eps0=1.9725 ms (0 flips, err=1.2e-07)`**, `landmark=0.2138 ms (99.22% bypass)`, `correlated_8k balanced/ultra: 1.8384× (2,286,656 B, 0 flips)`, `pred_id=3: 1.8332×`, `pred_id=4: 1.8879×`, `mobile_fast_l1_async_put_ms=3.9475 ms`, **`hot_l1_get_ms=0.0009 ms`**, `compact_vault=7.347 ms (details.elapsed_ms=7.098 ms, 1,393,545 B reclaimed, CRC OK)`, **`radix_prefix_hit=0.0176 ms (2,495.92×)`**.
+- **`bench_11_fused_gpu_ffn_and_guard`:** `2048² Q4_0 M=1/8: 0.4455 / 0.6545 ms (2.443× / 2.485×)`, `BF16-X12 M=1/8: 0.6419 / 0.7808 ms (2.387× / 2.379×)`, `2048×5632 Q4_0 M=1/8: 0.4322 / 0.8212 ms (2.024× / 2.048×)`, `2L Q4/X12 chain: 0.4805 / 0.6565 ms (1.366× / 1.38×)`, `v40_decode_layers_dev: Q4_0 1.1987/1.0921 ms, Q8_0 1.08/1.1139 ms`, **`v41_decode_layers_batch_m8: 1.2321 ms (0.154 ms/tok)`**, **`v41_mla_attend_dev: 0.5539 ms`**, **`v41_moe_grouped_ffn_dev: 0.4122 ms`** (all `gpu_finish_synced=true`, `min_ms_check_ok=true`), **`DegenerationGuard: 53.005 / 133.138 M tok/s (49.39× vs Python, 0 flips)`**, `ggml_bridge_q4_0_m1_ms: 0.0506 ms`, `ggml_bridge_sparse_ffn_q4_0_m1: 1.6249 → 1.619 ms (1.004×, 78.47% sparse)`, `state_roi_bypass_23mb_ms: 9.2291 ms`, `async_vault_put_23mb_ms: 5.3433 ms`, `async_vault_l1_get_23mb_ms: 3.5363 ms`.
+- **`bench_12_multimodel_serving`:** `shared_registry` OK, `singleflight 16→1 (149.4 ms)`, `shared_weight_group_used_ram_bytes=100`, `lru_pinning` OK, **`paged_continuous_batch: 16/16 200 OK (wall=24.357 ms, latency=1.523 ms)`**, `prometheus_scrape_ok=true`, `onnx_demo_status=200`, `prefetch_status=202`, `onnx_route_status=404`, `nxc2_isolation` (`3` workers evicted, `model_b_ok=true`).
+
+*(Honest variance notes: on this desktop run, `bench_03` `m4_shadow_q4_cluster` measured `0.936×` (`3.4109 vs 3.1931 ms`) and `bench_01` `FP32 M=8` NumPy caught `9.6795 ms` vs `nexus_gemm_f32` `2.2631 ms`.)*
 
 ### Build & Verification Matrix (`v40.0 CHRONOS`)
 

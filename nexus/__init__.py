@@ -1,4 +1,4 @@
-"""NEXUS v32.0 AETHER — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v41.0 TITAN — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -26,10 +26,22 @@ from .kv_turbo import NexusKvTurbo, fwht
 from .mobile_sparse import DeviceProfile, MobileSparseEngine
 from .native_ffi import TmacQ2Matrix
 from .spec_engine import NexusSpecEngine
+from .core.self_spec import (
+    LayerSkipSelfDrafter,
+    MTPNativeDrafter,
+    MoESparseSelfDrafter,
+    PrecisionTierSelfDrafter,
+    SelfDraftProposal,
+)
+from .core.verify import verify_tree_exact_v2
+from .turbo import CertifiedHeadV2, NexusUniversalTurbo, SelfSpeculativeEngine
 from .universal_adapter import (
+    ModelArchitectureProfile,
     NexusLinear,
     NexusModelAdapter,
     NexusSparseMoELayer,
+    detect_checkpoint_architecture,
+    detect_module_architecture,
     inspect_model_file,
 )
 
@@ -56,6 +68,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "DiskContextConfig": ("disk_context", "DiskContextConfig"),
     "DiskContextStore": ("disk_context", "DiskContextStore"),
     "MultiLayerDiskContext": ("disk_context", "MultiLayerDiskContext"),
+    # v41.0 TITAN MoE/MLA lazy exports (`nexus.moe_mla`, owned by W3)
+    "ExpertDescriptor": (".moe_mla", "ExpertDescriptor"),
+    "MoEExpertHypervisor": (".moe_mla", "MoEExpertHypervisor"),
+    "GroupedMoEBlock": (".moe_mla", "GroupedMoEBlock"),
+    "MLALatentKVCache": (".moe_mla", "MLALatentKVCache"),
+    "AbsorbedMLAAttention": (".moe_mla", "AbsorbedMLAAttention"),
 }
 
 
@@ -132,4 +150,22 @@ __all__ = [
     "DiskContextConfig",
     "DiskContextStore",
     "MultiLayerDiskContext",
+    # v41.0 TITAN exports
+    "CertifiedHeadV2",
+    "SelfSpeculativeEngine",
+    "NexusUniversalTurbo",
+    "LayerSkipSelfDrafter",
+    "MoESparseSelfDrafter",
+    "MTPNativeDrafter",
+    "PrecisionTierSelfDrafter",
+    "SelfDraftProposal",
+    "verify_tree_exact_v2",
+    "ModelArchitectureProfile",
+    "detect_checkpoint_architecture",
+    "detect_module_architecture",
+    "ExpertDescriptor",
+    "MoEExpertHypervisor",
+    "GroupedMoEBlock",
+    "MLALatentKVCache",
+    "AbsorbedMLAAttention",
 ]

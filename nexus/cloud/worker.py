@@ -47,6 +47,7 @@ from ..native_ffi import (
     QuantMatrix,
     bf16_u16_to_f32,
     f32_to_bf16_u16,
+    get_num_threads,
     isa_name,
     native_available,
     set_num_threads,
@@ -403,7 +404,12 @@ class NexusWorkerServer:
         self.node_id = node_id
         is_fresh = bool(fresh_dir) if fresh_dir is not None else (vault_dir is None)
         self.vault_dir = vault_dir or tempfile.mkdtemp(prefix=f"nxworker_{node_id}_")
-        if threads > 0 and int(threads) != _LAST_NUM_THREADS:
+        if threads > 0 and native_available:
+            cur_threads = int(get_num_threads())
+            if int(threads) != cur_threads:
+                set_num_threads(int(threads))
+            _LAST_NUM_THREADS = int(threads)
+        elif threads > 0 and int(threads) != _LAST_NUM_THREADS:
             set_num_threads(int(threads))
             _LAST_NUM_THREADS = int(threads)
         self.threads = int(threads)

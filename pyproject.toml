@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexus-runtime"
-version = "40.0.0"
-description = "NEXUS v40.0 CHRONOS — Cross-device zero-degradation heterogeneous inference runtime with tuned Pool-v2 burst/tail-fetchadd, zero-spill M=8 Q4_K/IQ4_XS/BF16-X12, fused Q4_0_4X4 Gate+Up+SwiGLU/QKV/full-FFN, Sparse FFN v3, native AVX2 Vision/ToMe, OpenCL Part25/26 Q8_0 fused decode_layers_dev & ParetoRoute fixes, NXAR v9 single-pass encode & DELTA_BP_EX pred5 SIMD, persistent VaultCompactSession & budget enforcement, cross-process SHM v3 zero-polling wake, direct SpecTree C-buffer & batched KL=0 verifier, Video-DiT SpatioTemporalCache3D routing, and hardened PagedContinuousBatchScheduler"
+version = "41.0.0"
+description = "NEXUS v41.0 TITAN — Universal zero-degradation (>=5x real E2E tok/s, KL=0) heterogeneous inference runtime with native Grouped MoE GEMM, Absorbed MLA & latent Disk-KV, 3-tier MoE Expert Hypervisor with router lookahead prefetch, zero-RAM BF16-X4/X8 & top-1/MTP/layer-skip self-speculation, exact O(S) SpecTree Verifier v2, OpenCL Part27/28 batched M=1..16 decode/MLA/MoE & fixed Pareto routing, restored NXAR v8/v9 & DELTA_BP_EX pred5 SIMD throughput, fused Q4_0_4X4 full-FFN, and zero-sleep E2E verification"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

@@ -324,6 +324,17 @@ class GGUFReader:
 
         arch = self.metadata.get("general.architecture", "unknown")
         model_name = self.metadata.get("general.name", self.path.stem)
+        arch_profile_dict: Optional[dict[str, Any]] = None
+        try:
+            from .universal_adapter import detect_checkpoint_architecture
+
+            arch_profile_dict = detect_checkpoint_architecture(
+                list(self.tensors.keys()),
+                self.metadata,
+                quant_breakdown={k: {"tensors": quant_counts[k], "bytes": quant_bytes[k]} for k in quant_counts},
+            ).to_dict()
+        except Exception:
+            arch_profile_dict = None
         return {
             "path": str(self.path),
             "format": "gguf",
@@ -340,6 +351,7 @@ class GGUFReader:
                 for k in sorted(quant_counts)
             },
             "metadata_keys": sorted(self.metadata.keys()),
+            "architecture_profile": arch_profile_dict,
         }
 
     def close(self) -> None:

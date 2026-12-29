@@ -1246,4 +1246,150 @@ NEXUS_API int32_t nexus_spec_recommend_draft_len(
     return static_cast<int32_t>(std::min<uint32_t>(cfg->max_draft_len, kMaxDraftLenCap));
 }
 
+/* ============================================================================
+ * NEXUS v41.0 TITAN: ggml Bridge Extensions & 3-Regime Spec Guard
+ * ============================================================================ */
+
+NEXUS_API int32_t nexus_spec_recommend_regime_v2(
+    const NexusSpecGateConfig* cfg,
+    float ema_m1_ms,
+    float ema_verify_ms,
+    float ema_emitted_tokens,
+    int32_t is_ssm_rollback_capable
+) {
+    if (!cfg || cfg->max_draft_len == 0u) {
+        return NEXUS_SPEC_REGIME_BYPASS;
+    }
+    const bool has_rec = (cfg->has_recurrent_state != 0u || cfg->ssm_state_bytes > kSsmMaxStateBytes);
+    if (has_rec && is_ssm_rollback_capable == 0) {
+        return NEXUS_SPEC_REGIME_BYPASS;
+    }
+    const float min_sp = (cfg->min_net_speedup > 0.5f) ? cfg->min_net_speedup : 1.04f;
+    if (ema_m1_ms > 0.0f && ema_verify_ms > 0.0f && ema_emitted_tokens > 0.0f &&
+        std::isfinite(ema_m1_ms) && std::isfinite(ema_verify_ms) && std::isfinite(ema_emitted_tokens)) {
+        if ((ema_verify_ms / ema_emitted_tokens) > (ema_m1_ms * min_sp)) {
+            return NEXUS_SPEC_REGIME_BYPASS;
+        }
+    }
+    if (has_rec && is_ssm_rollback_capable != 0) {
+        return NEXUS_SPEC_REGIME_LINEAR_ONLY;
+    }
+    return (cfg->max_draft_len >= 2u) ? NEXUS_SPEC_REGIME_FULL_TREE : NEXUS_SPEC_REGIME_LINEAR_ONLY;
+}
+
+NEXUS_API int32_t nexus_ggml_try_q4_0_4x4_ffn_full_f32(
+    const void* w_gate_4x4,
+    const void* w_up_4x4,
+    const void* w_down_4x4,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t act_flags,
+    float* out_y_f32
+) {
+    if (hidden == 0u || inter == 0u || (hidden % 32u) != 0u || (inter % 32u) != 0u) {
+        return 0;
+    }
+    if (!w_gate_4x4 || !w_up_4x4 || !w_down_4x4 || !x_f32 || !out_y_f32 || M == 0u) {
+        return -1;
+    }
+    const int32_t rc = nexus_q4_0_4x4_ffn_full_f32(
+        w_gate_4x4, w_up_4x4, w_down_4x4, inter, hidden, x_f32, M, act_flags, out_y_f32);
+    return (rc < 0) ? rc : 1;
+}
+
+NEXUS_API int32_t nexus_ggml_try_moe_grouped_f32(
+    int32_t ggml_w_type,
+    const void* w_gate_3d,
+    uint64_t gate_expert_stride_bytes,
+    const void* w_up_3d,
+    uint64_t up_expert_stride_bytes,
+    const void* w_down_3d,
+    uint64_t down_expert_stride_bytes,
+    uint32_t num_experts,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t flags,
+    float* out_y_f32,
+    NexusMoeGemmStats* out_stats_or_null
+) {
+    if (ggml_w_type != NEXUS_GGML_TYPE_Q4_0 &&
+        ggml_w_type != NEXUS_GGML_TYPE_Q8_0 &&
+        ggml_w_type != NEXUS_GGML_TYPE_Q4_K &&
+        ggml_w_type != NEXUS_GGML_TYPE_IQ4_XS &&
+        ggml_w_type != NEXUS_GGML_TYPE_Q4_0_4X4) {
+        return 0;
+    }
+    const uint32_t align_k = (ggml_w_type == NEXUS_GGML_TYPE_Q4_K || ggml_w_type == NEXUS_GGML_TYPE_IQ4_XS) ? 256u : 32u;
+    if (hidden == 0u || inter == 0u || (hidden % align_k) != 0u || (inter % align_k) != 0u) {
+        return 0;
+    }
+    if (!w_gate_3d || !w_up_3d || !w_down_3d || !x_f32 || !expert_ids || !expert_weights || !out_y_f32 ||
+        num_experts == 0u || M == 0u || top_k == 0u ||
+        gate_expert_stride_bytes == 0ull || up_expert_stride_bytes == 0ull || down_expert_stride_bytes == 0ull) {
+        return -1;
+    }
+    std::vector<const void*> g_ptrs(num_experts), u_ptrs(num_experts), d_ptrs(num_experts);
+    const auto* gb = static_cast<const uint8_t*>(w_gate_3d);
+    const auto* ub = static_cast<const uint8_t*>(w_up_3d);
+    const auto* db = static_cast<const uint8_t*>(w_down_3d);
+    for (uint32_t e = 0u; e < num_experts; ++e) {
+        g_ptrs[e] = gb + static_cast<uint64_t>(e) * gate_expert_stride_bytes;
+        u_ptrs[e] = ub + static_cast<uint64_t>(e) * up_expert_stride_bytes;
+        d_ptrs[e] = db + static_cast<uint64_t>(e) * down_expert_stride_bytes;
+    }
+    const int32_t rc = (ggml_w_type == NEXUS_GGML_TYPE_Q4_0_4X4)
+        ? nexus_moe_grouped_gemm_q4_0_4x4_f32(
+            g_ptrs.data(), u_ptrs.data(), d_ptrs.data(), num_experts, inter, hidden,
+            x_f32, expert_ids, expert_weights, M, top_k, flags, out_y_f32, out_stats_or_null)
+        : nexus_moe_grouped_gemm_quant_f32(
+            ggml_w_type, g_ptrs.data(), u_ptrs.data(), d_ptrs.data(), num_experts, inter, hidden,
+            x_f32, expert_ids, expert_weights, M, top_k, flags, out_y_f32, out_stats_or_null);
+    return (rc < 0) ? rc : 1;
+}
+
+NEXUS_API int32_t nexus_ggml_try_mla_absorbed_attn_f32(
+    int32_t kv_dtype,
+    const float* q_nope_f32,
+    const float* q_pe_f32_or_null,
+    const void* c_kv,
+    const void* k_pe_or_null,
+    uint32_t num_heads,
+    uint32_t M,
+    uint32_t seq_len,
+    uint32_t d_c,
+    uint32_t d_rope,
+    float scale,
+    int32_t mask_mode,
+    const int64_t* q_positions_or_null,
+    uint32_t tree_prefix_len,
+    const uint64_t* tree_anc_masks_or_null,
+    float* out_lat_f32
+) {
+    if (kv_dtype != NEXUS_KV_F32 && kv_dtype != NEXUS_KV_BF16) {
+        return 0;
+    }
+    if (!q_nope_f32 || !c_kv || !out_lat_f32 || num_heads == 0u || M == 0u || d_c == 0u) {
+        return -1;
+    }
+    const int32_t rc = (kv_dtype == NEXUS_KV_BF16)
+        ? nexus_mla_absorbed_attn_bf16_f32(
+            q_nope_f32, q_pe_f32_or_null,
+            static_cast<const uint16_t*>(c_kv), static_cast<const uint16_t*>(k_pe_or_null),
+            num_heads, M, seq_len, d_c, d_rope, scale, mask_mode,
+            q_positions_or_null, tree_prefix_len, tree_anc_masks_or_null, out_lat_f32)
+        : nexus_mla_absorbed_attn_f32(
+            q_nope_f32, q_pe_f32_or_null,
+            static_cast<const float*>(c_kv), static_cast<const float*>(k_pe_or_null),
+            num_heads, M, seq_len, d_c, d_rope, scale, mask_mode,
+            q_positions_or_null, tree_prefix_len, tree_anc_masks_or_null, out_lat_f32);
+    return (rc < 0) ? rc : 1;
+}
+
 } // extern "C"

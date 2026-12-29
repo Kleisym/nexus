@@ -23,6 +23,7 @@ from .codecs import (
     MODE_FWHT_Q4,
     MODE_INT8,
     MODE_K8V4,
+    MODE_MLA_LATENT_BF16,
     VALID_MODES,
     bf16_u16_to_f32,
     bf16_u16_to_f32_into,
@@ -30,7 +31,9 @@ from .codecs import (
     compute_kv_page_stats,
     decode_kv_page,
     decode_kv_page_bf16_u16,
+    decode_mla_latent_page_bf16_u16,
     encode_kv_page,
+    encode_mla_latent_page,
     f32_to_bf16_u16,
     probe_native_capabilities,
 )
@@ -44,6 +47,7 @@ from .engine import (
     TIER_L3_DISK,
     TIER_OPEN,
     namespace_id_for_model,
+    verify_mla_disk_context,
 )
 from .lba_vault import LbaKvVault, PageRecord, RawPageFrame
 from .radix_tree import DiskPrefixRadixTree, PrefixMatch
@@ -71,6 +75,7 @@ __all__ = [
     "MODE_FWHT_Q4",
     "MODE_INT8",
     "MODE_K8V4",
+    "MODE_MLA_LATENT_BF16",
     "MultiLayerDiskContext",
     "PageRecord",
     "PrefixMatch",
@@ -87,8 +92,11 @@ __all__ = [
     "compute_kv_page_stats",
     "decode_kv_page",
     "decode_kv_page_bf16_u16",
+    "decode_mla_latent_page_bf16_u16",
     "encode_kv_page",
+    "encode_mla_latent_page",
     "f32_to_bf16_u16",
     "namespace_id_for_model",
     "probe_native_capabilities",
+    "verify_mla_disk_context",
 ]

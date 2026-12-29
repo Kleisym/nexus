@@ -204,6 +204,105 @@ int32_t ggml_nexus_spec_should_disable(
     float ema_emitted_tokens
 );
 
+/* ---- NEXUS v41.0 TITAN Drop-In Wrappers ---- */
+int32_t ggml_nexus_try_q4_0_4x4_ffn_full(
+    const void* w_gate_4x4,
+    const void* w_up_4x4,
+    const void* w_down_4x4,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t act_flags,
+    float* out_y_f32
+);
+
+int32_t ggml_nexus_try_moe_grouped_f32(
+    int32_t ggml_w_type,
+    const void* w_gate_3d,
+    uint64_t gate_expert_stride_bytes,
+    const void* w_up_3d,
+    uint64_t up_expert_stride_bytes,
+    const void* w_down_3d,
+    uint64_t down_expert_stride_bytes,
+    uint32_t num_experts,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t flags,
+    float* out_y_f32,
+    NexusMoeGemmStats* out_stats_or_null
+);
+
+int32_t ggml_nexus_try_moe_grouped_bf16x_f32(
+    const NexusMatrixHandle* const* w_gate,
+    const NexusMatrixHandle* const* w_up,
+    const NexusMatrixHandle* const* w_down,
+    uint32_t num_experts,
+    const float* x_f32,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t flags,
+    float* out_y_f32,
+    NexusMoeGemmStats* out_stats_or_null
+);
+
+int32_t ggml_nexus_try_mla_absorbed_attn_f32(
+    int32_t kv_dtype,
+    const float* q_nope_f32,
+    const float* q_pe_f32_or_null,
+    const void* c_kv,
+    const void* k_pe_or_null,
+    uint32_t num_heads,
+    uint32_t M,
+    uint32_t seq_len,
+    uint32_t d_c,
+    uint32_t d_rope,
+    float scale,
+    int32_t mask_mode,
+    const int64_t* q_positions_or_null,
+    uint32_t tree_prefix_len,
+    const uint64_t* tree_anc_masks_or_null,
+    float* out_lat_f32
+);
+
+int32_t ggml_nexus_try_gemm_draft_view_bf16x(
+    const NexusMatrixHandle* h,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M,
+    uint32_t draft_mode,
+    float block_keep_frac
+);
+
+int32_t ggml_nexus_try_swiglu_draft_view_bf16x(
+    const NexusMatrixHandle* w_gate,
+    const NexusMatrixHandle* w_up,
+    const NexusMatrixHandle* w_down,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M,
+    uint32_t draft_mode,
+    float block_keep_frac,
+    float tau_gate,
+    const float* row_weights_or_null,
+    int32_t accumulate
+);
+
+int32_t ggml_nexus_spec_recommend_regime_v2(
+    const NexusSpecGateConfig* cfg,
+    float ema_m1_ms,
+    float ema_verify_ms,
+    float ema_emitted_tokens,
+    int32_t is_ssm_rollback_capable
+);
+
 #ifdef __cplusplus
 }
 #endif

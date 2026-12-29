@@ -606,6 +606,8 @@ class NexusEngine:
         lm_head: Optional[NexusLinear] = None,
         lm_head_x12: Optional[NexusMatrix] = None,
         tokenizer: Optional[_SimpleTokenizer] = None,
+        moe_hypervisor: Any = None,
+        arch_profile: Any = None,
     ) -> None:
         self.model_name = str(model_name)
         self.vocab_size = int(vocab_size)
@@ -653,6 +655,9 @@ class NexusEngine:
         self._layers: list[_LayerGraph] = layers or []
         self._lm_head = lm_head
         self._lm_head_x12 = lm_head_x12
+        self._moe_hypervisor = moe_hypervisor
+        self._step_id: int = 0
+        self.arch_profile = arch_profile
         self.tokenizer = tokenizer or _SimpleTokenizer(vocab_size=self.vocab_size)
         self.sparse_engine = (
             MobileSparseEngine(profile=self.device_profile) if self.sparse_tau > 0.0 else None
@@ -887,6 +892,13 @@ class NexusEngine:
         loader = ModelWeightLoader(p)
         meta = loader.metadata
         names = set(loader.tensor_names())
+        arch_profile_obj: Any = None
+        try:
+            from .universal_adapter import detect_checkpoint_architecture
+
+            arch_profile_obj = detect_checkpoint_architecture(names, meta)
+        except Exception:
+            arch_profile_obj = None
         source_dtype = ""
         if loader._st_header:
             dts = {str(v.get("dtype", "")).upper() for v in loader._st_header.values()}
@@ -1046,6 +1058,7 @@ class NexusEngine:
             lm_head=lm_head,
             lm_head_x12=lm_head_x12,
             tokenizer=tokenizer,
+            arch_profile=arch_profile_obj,
         )
         if reg_key is not None:
             GLOBAL_WEIGHT_REGISTRY.register(
@@ -1174,6 +1187,14 @@ class NexusEngine:
             attn_flat = np.transpose(attn_out_h, (1, 0, 2)).reshape(T, -1)
             x = x + layer.w_o(attn_flat)
 
+            if self._moe_hypervisor is not None and li + 1 < len(self._layers):
+                prefetch_fn = getattr(self._moe_hypervisor, "prefetch_lookahead", None)
+                if callable(prefetch_fn):
+                    try:
+                        prefetch_fn(li + 1, x, step_id=self._step_id)
+                    except Exception:
+                        pass
+
             hf = _rms_norm(x, layer.ffn_norm, self.rms_eps)
             if (
                 self.sparse_engine is not None
@@ -1207,6 +1228,7 @@ class NexusEngine:
 
         if self._final_norm is not None:
             x = _rms_norm(x, self._final_norm, self.rms_eps)
+        self._step_id += 1
         return x
 
     def forward_logits(
@@ -1314,6 +1336,18 @@ class NexusEngine:
             yield delta
 
     def stats(self) -> dict[str, Any]:
+        moe_hit_rate = 0.0
+        if self._moe_hypervisor is not None and hasattr(self._moe_hypervisor, "stats"):
+            try:
+                ms = self._moe_hypervisor.stats()
+                if isinstance(ms, dict):
+                    hits = float(ms.get("tier0_vram_hits", 0)) + float(ms.get("tier1_ram_hits", 0))
+                    faults = float(ms.get("tier2_disk_faults", 0))
+                    tot = hits + faults
+                    moe_hit_rate = (hits / tot) if tot > 0.0 else float(ms.get("cache_hit_rate", 0.0))
+            except Exception:
+                moe_hit_rate = 0.0
+        arch_dict = self.arch_profile.to_dict() if hasattr(self.arch_profile, "to_dict") else self.arch_profile
         return {
             "model_name": self.model_name,
             "vocab_size": self.vocab_size,
@@ -1331,6 +1365,11 @@ class NexusEngine:
             "disk_context_attached": self.disk_context is not None,
             "guard": self.guard.stats(),
             "fidelity_certificate": self.certificate.to_dict(),
+            "architecture_profile": arch_dict,
+            "moe_cache_hit_rate": round(moe_hit_rate, 6),
+            "mla_kv_compression_ratio": 1.0,
+            "selfspec_tokens_per_verify": 1.0,
+            "e2e_speedup_vs_ar": 1.0,
         }
 
     def close(self) -> None:

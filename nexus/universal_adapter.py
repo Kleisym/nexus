@@ -14,6 +14,7 @@ import json
 import os
 import struct
 import zipfile
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence
 
@@ -78,6 +79,232 @@ _ALIGN_MAP: dict[str, int] = {
 
 def align_for_precision(precision: str) -> int:
     return _ALIGN_MAP.get(precision, 1)
+
+
+@dataclass
+class ModelArchitectureProfile:
+    """Purely structural, vendor-neutral model architecture descriptor."""
+
+    family: str = "dense_bf16"
+    has_mla: bool = False
+    has_moe: bool = False
+    has_mtp: bool = False
+    has_ssm: bool = False
+    mtp_mode: str = "sequential"
+    num_layers: int = 0
+    num_experts: int = 0
+    has_shared_experts: bool = False
+    kv_lora_rank: int = 0
+    q_lora_rank: int = 0
+    dominant_dtype: str = "bf16"
+    protected_router_keys: list[str] = field(default_factory=list)
+    detected_signals: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "family": self.family,
+            "has_mla": bool(self.has_mla),
+            "has_moe": bool(self.has_moe),
+            "has_mtp": bool(self.has_mtp),
+            "has_ssm": bool(self.has_ssm),
+            "mtp_mode": self.mtp_mode,
+            "num_layers": int(self.num_layers),
+            "num_experts": int(self.num_experts),
+            "has_shared_experts": bool(self.has_shared_experts),
+            "kv_lora_rank": int(self.kv_lora_rank),
+            "q_lora_rank": int(self.q_lora_rank),
+            "dominant_dtype": self.dominant_dtype,
+            "protected_router_keys": list(self.protected_router_keys),
+            "detected_signals": list(self.detected_signals),
+        }
+
+
+def _is_router_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    if low in ("router", "gate_inp", "moe_router", "gate_router"):
+        return True
+    return any(
+        tok in low
+        for tok in (".router.", "moe_router", "gate_router", "ffn_gate_inp", ".gate_inp")
+    ) or low.endswith((".router", "router.weight", "gate_inp.weight"))
+
+
+def _infer_dominant_dtype(
+    dtype_breakdown: Optional[dict[str, Any]] = None,
+    metadata: Optional[dict[str, Any]] = None,
+) -> str:
+    if isinstance(dtype_breakdown, dict) and dtype_breakdown:
+        best_k = ""
+        best_v = -1
+        for k, v in dtype_breakdown.items():
+            cnt = int(v.get("bytes", v.get("tensors", 0))) if isinstance(v, dict) else int(v)
+            if cnt > best_v:
+                best_v = cnt
+                best_k = str(k).lower()
+        if best_k:
+            if "bf16" in best_k or "bfloat16" in best_k:
+                return "bf16"
+            if "f16" in best_k or "float16" in best_k:
+                return "fp16"
+            if "f32" in best_k or "float32" in best_k:
+                return "fp32"
+            return best_k
+    if isinstance(metadata, dict):
+        ft = str(metadata.get("general.file_type", "")).lower()
+        if ft:
+            return ft
+    return "bf16"
+
+
+def detect_checkpoint_architecture(
+    tensor_names: Iterable[str],
+    metadata: Optional[dict[str, Any]] = None,
+    *,
+    dtype_breakdown: Optional[dict[str, Any]] = None,
+    quant_breakdown: Optional[dict[str, Any]] = None,
+) -> ModelArchitectureProfile:
+    """Detect MLA, MoE, MTP, and SSM structure purely from tensor/metadata keys."""
+    names = [str(n) for n in tensor_names]
+    low_names = [n.lower() for n in names]
+    meta = metadata if isinstance(metadata, dict) else {}
+    low_meta_keys = {str(k).lower(): v for k, v in meta.items()}
+
+    signals: list[str] = []
+    router_keys: list[str] = []
+    has_mla = False
+    has_moe = False
+    has_shared = False
+    has_mtp = False
+    has_ssm = False
+    mtp_mode = "sequential"
+    kv_lora_rank = 0
+    q_lora_rank = 0
+    num_layers = 0
+    num_experts = 0
+
+    for k, v in low_meta_keys.items():
+        if "kv_lora_rank" in k or "attention.kv_lora_rank" in k:
+            try:
+                kv_lora_rank = max(kv_lora_rank, int(v))
+                if kv_lora_rank > 0:
+                    has_mla = True
+                    signals.append("meta:kv_lora_rank")
+            except (TypeError, ValueError):
+                pass
+        if "q_lora_rank" in k or "attention.q_lora_rank" in k:
+            try:
+                q_lora_rank = max(q_lora_rank, int(v))
+            except (TypeError, ValueError):
+                pass
+        if k.endswith(".block_count") or k in ("num_hidden_layers", "n_layer", "num_layers"):
+            try:
+                num_layers = max(num_layers, int(v))
+            except (TypeError, ValueError):
+                pass
+        if "expert_count" in k or k in ("num_local_experts", "num_experts", "n_routed_experts"):
+            try:
+                num_experts = max(num_experts, int(v))
+                if num_experts > 1:
+                    has_moe = True
+                    signals.append("meta:expert_count")
+            except (TypeError, ValueError):
+                pass
+
+    layer_ids: set[int] = set()
+    for raw_n, ln in zip(names, low_names):
+        if any(tag in ln for tag in ("kv_a_proj", "kv_b_proj", "kv_lora_rank", "kv_a_layernorm")):
+            has_mla = True
+            signals.append("tensor:mla")
+        if any(tag in ln for tag in ("experts", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "shared_experts")):
+            has_moe = True
+            signals.append("tensor:moe")
+            if "shared_experts" in ln or "shexp" in ln:
+                has_shared = True
+        if _is_router_key(ln):
+            has_moe = True
+            router_keys.append(raw_n)
+            signals.append("tensor:router")
+        if any(tag in ln for tag in ("medusa_head", "mtp", "nextn")):
+            has_mtp = True
+            signals.append("tensor:mtp")
+            if "medusa_head" in ln:
+                mtp_mode = "medusa"
+            elif "eh_proj" in ln:
+                mtp_mode = "sequential"
+            elif "bottleneck" in ln and mtp_mode != "medusa":
+                mtp_mode = "bottleneck"
+        if any(tag in ln for tag in ("ssm_a", "a_log", "delta_net", "rwkv")):
+            has_ssm = True
+            signals.append("tensor:ssm")
+
+        parts = ln.split(".")
+        for i, tok in enumerate(parts[:-1]):
+            if tok in ("layers", "blk", "blocks", "h") and parts[i + 1].isdigit():
+                layer_ids.add(int(parts[i + 1]))
+
+    if num_layers == 0 and layer_ids:
+        num_layers = max(layer_ids) + 1
+
+    dom = _infer_dominant_dtype(quant_breakdown or dtype_breakdown, meta)
+    is_quant = any(t in dom for t in ("q4", "q8", "iq4", "q2", "int4", "int8"))
+    if has_ssm:
+        family = "hybrid_ssm"
+    elif has_moe and has_mla:
+        family = "sparse_moe_mla"
+    elif has_moe:
+        family = "sparse_moe"
+    elif has_mla:
+        family = "dense_mla"
+    elif is_quant:
+        family = "dense_quant"
+    elif "bf16" in dom:
+        family = "dense_bf16"
+    else:
+        family = f"dense_{dom}"
+
+    return ModelArchitectureProfile(
+        family=family,
+        has_mla=has_mla,
+        has_moe=has_moe,
+        has_mtp=has_mtp,
+        has_ssm=has_ssm,
+        mtp_mode=mtp_mode,
+        num_layers=num_layers,
+        num_experts=num_experts,
+        has_shared_experts=has_shared,
+        kv_lora_rank=kv_lora_rank,
+        q_lora_rank=q_lora_rank,
+        dominant_dtype=dom,
+        protected_router_keys=sorted(set(router_keys)),
+        detected_signals=sorted(set(signals)),
+    )
+
+
+def detect_module_architecture(module: Any) -> ModelArchitectureProfile:
+    """Detect MLA, MoE, MTP, and SSM structure on an in-memory Python / `nn.Module`."""
+    tensor_names: list[str] = []
+    meta: dict[str, Any] = {}
+    dtypes: dict[str, int] = {}
+
+    cfg = getattr(module, "config", None)
+    if cfg is not None:
+        for attr in ("kv_lora_rank", "q_lora_rank", "num_hidden_layers", "n_layer", "num_layers", "num_local_experts", "n_routed_experts", "num_experts"):
+            val = getattr(cfg, attr, None)
+            if isinstance(val, (int, float)):
+                meta[attr] = int(val)
+
+    if nn is not None and isinstance(module, nn.Module):
+        for pname, param in module.named_parameters():
+            tensor_names.append(pname)
+            dt = str(param.dtype).replace("torch.", "").lower()
+            dtypes[dt] = dtypes.get(dt, 0) + int(param.numel())
+        for mname, _mod in module.named_modules():
+            if mname:
+                tensor_names.append(mname)
+    elif hasattr(module, "named_parameters") and callable(module.named_parameters):
+        for pname, _ in module.named_parameters():
+            tensor_names.append(str(pname))
+    return detect_checkpoint_architecture(tensor_names, meta, dtype_breakdown=dtypes)
 
 
 _HOT_FORMAT_MAP: dict[str, str] = {
@@ -574,9 +801,13 @@ class NexusModelAdapter:
                 if n_params < self.min_params:
                     self.skipped_layers += 1
                     continue
+                layer_prec = self.precision
+                if _is_router_key(full) and str(layer_prec).lower() in ("auto", "q4_0", "q8_0", "q4_k", "iq4_xs", "q2_0"):
+                    w_dt = str(getattr(child.weight, "dtype", "")).lower()
+                    layer_prec = "lossless_bf16" if ("bfloat16" in w_dt or "bf16" in w_dt) else "fp32"
                 wrapped = NexusLinear.from_linear(
                     child,
-                    precision=self.precision,
+                    precision=layer_prec,
                     cloud_handle=self.cloud_handle,
                     quality_budget=self.quality_budget,
                     layer_name=full,
@@ -661,17 +892,21 @@ def _inspect_safetensors(path: Path) -> dict[str, Any]:
             raise ValueError(f"Safetensors header unreasonably large ({hdr_len} bytes): {path}")
         header = json.loads(f.read(hdr_len).decode("utf-8"))
     dtypes: dict[str, int] = {}
+    tensor_names: list[str] = []
     tensor_count = 0
     total_bytes = 0
     for k, meta in header.items():
         if k == "__metadata__":
             continue
+        tensor_names.append(k)
         tensor_count += 1
         dt = str(meta.get("dtype", "UNKNOWN"))
         dtypes[dt] = dtypes.get(dt, 0) + 1
         offs = meta.get("data_offsets", [0, 0])
         if len(offs) == 2:
             total_bytes += max(0, int(offs[1]) - int(offs[0]))
+    file_meta = header.get("__metadata__", {})
+    profile = detect_checkpoint_architecture(tensor_names, file_meta, dtype_breakdown=dtypes)
     return {
         "path": str(path),
         "format": "safetensors",
@@ -679,7 +914,8 @@ def _inspect_safetensors(path: Path) -> dict[str, Any]:
         "tensor_count": tensor_count,
         "total_param_bytes": total_bytes,
         "dtype_breakdown": dtypes,
-        "metadata": header.get("__metadata__", {}),
+        "metadata": file_meta,
+        "architecture_profile": profile.to_dict(),
     }
 
 

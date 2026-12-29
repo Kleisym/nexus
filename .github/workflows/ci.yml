@@ -1,4 +1,4 @@
-name: NEXUS v40.0 CHRONOS CI
+name: NEXUS v41.0 TITAN CI
 
 on:
   push:
@@ -92,10 +92,68 @@ jobs:
               for item in failures:
                   print("  -", item)
               sys.exit(1)
-          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files.")
+
+          # Verify immutable OpenCL Part2 kernel checksum (LF-normalized).
+          import ast
+          import hashlib
+
+          ocl_path = pathlib.Path("omni_cloud/src/cloud/nexus_opencl_gpu.cpp")
+          ocl_txt = ocl_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+          m_p2 = re.search(
+              r'static const char\* kNexusOpenClKernelsPart2 = R"CL\((.*?)\)CL";',
+              ocl_txt,
+              re.S,
+          )
+          if not m_p2:
+              print("Hygiene audit failed: kNexusOpenClKernelsPart2 not found in", ocl_path)
+              sys.exit(1)
+          p2_sha = hashlib.sha256(m_p2.group(1).encode("utf-8")).hexdigest()
+          expected_p2_sha = "25ed050a82118ed7048cb57a61e0c06c82d8109e232e7f41db4c882a5f6a39c0"
+          if p2_sha != expected_p2_sha:
+              print(f"Hygiene audit failed: kNexusOpenClKernelsPart2 SHA-256 mismatch: got {p2_sha}, expected {expected_p2_sha}")
+              sys.exit(1)
+
+          # AST zero-sleep integrity check on bench_13_universal_5x_e2e_toks and its callees.
+          b41_path = pathlib.Path("bench/bench_universal_v41.py")
+          b41_src = b41_path.read_text(encoding="utf-8")
+          if b41_src.startswith("\ufeff"):
+              print("Hygiene audit failed: UTF-8 BOM detected in", b41_path)
+              sys.exit(1)
+          b41_tree = ast.parse(b41_src, filename=str(b41_path))
+          top_fns = {
+              n.name: n
+              for n in b41_tree.body
+              if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+          }
+          entry = "bench_13_universal_5x_e2e_toks"
+          if entry not in top_fns:
+              print(f"Hygiene audit failed: {entry} missing from {b41_path}")
+              sys.exit(1)
+          seen = set()
+          stack = [entry]
+          sleep_hits = []
+          while stack:
+              fn_name = stack.pop()
+              if fn_name in seen or fn_name not in top_fns:
+                  continue
+              seen.add(fn_name)
+              for node in ast.walk(top_fns[fn_name]):
+                  if isinstance(node, ast.Call):
+                      callee = node.func
+                      if isinstance(callee, ast.Attribute) and callee.attr == "sleep":
+                          sleep_hits.append(f"{fn_name}:L{node.lineno}:.{callee.attr}")
+                      elif isinstance(callee, ast.Name):
+                          if callee.id == "sleep":
+                              sleep_hits.append(f"{fn_name}:L{node.lineno}:{callee.id}")
+                          elif callee.id in top_fns and callee.id not in seen:
+                              stack.append(callee.id)
+          if sleep_hits:
+              print("Hygiene audit failed: sleep() call detected in bench_13 graph:", sleep_hits)
+              sys.exit(1)
+          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (Part2 SHA-256 + bench_13 AST zero-sleep verified).")
 
   build-linux:
-    name: Build & Test (Linux x86-64, 8 base native TUs + ISA TUs)
+    name: Build & Test (Linux x86-64, 9 base native TUs + ISA TUs)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -105,7 +163,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake ninja-build g++
       - name: Configure CMake
         run: cmake -S . -B native/build -G Ninja -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }}
-      - name: Build native library (8 base TUs + ISA TUs) and nexus_tests
+      - name: Build native library (9 base native TUs + ISA TUs) and nexus_tests
         run: cmake --build native/build --parallel
       - name: Verify native TU count in CMakeLists.txt
         shell: python3 {0}
@@ -115,8 +173,8 @@ jobs:
           tus = re.findall(r"native/[A-Za-z0-9_]+\.cpp", cmake_txt)
           lib_tus = [t for t in tus if "tests" not in t]
           print("Detected native library TUs:", lib_tus)
-          if len(lib_tus) < 7:
-              print(f"Expected >= 7 native library TUs in CMakeLists.txt, found {len(lib_tus)}")
+          if len(lib_tus) < 12:
+              print(f"Expected >= 12 native library TUs in CMakeLists.txt, found {len(lib_tus)}")
               sys.exit(1)
       - name: Run native nexus_tests
         run: |
@@ -131,7 +189,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Build & Test (Windows MSVC x64, 8 base native TUs + ISA TUs)
+    name: Build & Test (Windows MSVC x64, 9 base native TUs + ISA TUs)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -194,7 +252,7 @@ jobs:
           readelf -h "$TEST_PATH" | grep -q "AArch64"
 
   python-tests:
-    name: Python Universal Verification Suite (72 Tests)
+    name: Python Universal Verification Suite (78 Tests)
     runs-on: ubuntu-latest
     needs: [build-linux]
     steps:
@@ -216,5 +274,22 @@ jobs:
         run: python -m disk_context verify
       - name: Verify optional resource_limiter CLI
         run: python scripts/resource_limiter.py self-test
+      - name: Verify collected pytest count (>= 78 tests)
+        shell: python3 {0}
+        run: |
+          import re, subprocess, sys
+          out = subprocess.check_output(
+              [sys.executable, "-m", "pytest", "--collect-only", "-q", "bench/test_universal_suite.py"],
+              text=True,
+          )
+          lines = [ln.strip() for ln in out.splitlines() if "::test_" in ln]
+          count = len(lines)
+          print(f"Collected {count} tests from bench/test_universal_suite.py")
+          if count < 78:
+              m = re.search(r"(\d+)\s+tests?\s+collected", out)
+              alt = int(m.group(1)) if m else count
+              if alt < 78:
+                  print(f"Expected >= 78 collected tests, found {alt}")
+                  sys.exit(1)
       - name: Run universal pytest suite
         run: pytest -v bench/test_universal_suite.py

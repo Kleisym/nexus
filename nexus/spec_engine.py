@@ -296,6 +296,7 @@ class NexusSpecEngine:
         max_ssm_copy_bytes: int = 1024 * 1024,
         big_little_heterogeneous: bool = False,
         auto_calibrate_m1: Optional[bool] = None,
+        self_drafter: Any = None,
     ) -> None:
         self.max_draft = max(1, int(max_draft))
         self.eagle_dim = int(eagle_dim)
@@ -306,6 +307,7 @@ class NexusSpecEngine:
         self.max_ssm_copy_bytes = max(0, int(max_ssm_copy_bytes))
         self.big_little_heterogeneous = bool(big_little_heterogeneous)
         self.auto_calibrate_m1 = auto_calibrate_m1
+        self.self_drafter = self_drafter
         self._embed_lookup = embed_lookup_fn or _make_hashed_embed_fn(self.eagle_dim)
         self.hyper_sam = HyperSamMemory(persist_path=persist_path)
         self.sam = self.hyper_sam.live_sam
@@ -1041,10 +1043,23 @@ class NexusSpecEngine:
                         pairs = self.eagle.draft_chain(h_start, int(seq_tail[-1]), k_steps=k, min_conf=0.20)
                         if pairs:
                             cands["eagle"] = [tok for tok, _ in pairs]
+                    if not cands and self.self_drafter is not None and hasattr(self.self_drafter, "draft"):
+                        try:
+                            sd_prop = self.self_drafter.draft(seq, k)
+                            sd_toks = list(getattr(sd_prop, "tokens", ()) or ())
+                            if sd_toks:
+                                cands["self_draft"] = [int(t) for t in sd_toks[:k]]
+                        except Exception:
+                            pass
                     if cands:
-                        arm_name = self.bandit.select(available=list(cands.keys()))
-                        used_strat = arm_name
-                        draft = cands[arm_name][:k]
+                        if "self_draft" in cands and len(cands) == 1:
+                            arm_name = "self_draft"
+                            used_strat = "self_draft"
+                            draft = cands["self_draft"][:k]
+                        else:
+                            arm_name = self.bandit.select(available=list(cands.keys()))
+                            used_strat = arm_name
+                            draft = cands[arm_name][:k]
                     else:
                         draft = []
                         used_strat = "none"

@@ -29,7 +29,11 @@ from .kv_turbo import NexusKvTurbo
 from .mobile_sparse import DeviceProfile, MobileSparseEngine
 from .native_ffi import cloud_available, isa_name, native_available
 from .spec_engine import NexusSpecEngine
-from .universal_adapter import NexusModelAdapter, inspect_model_file
+from .universal_adapter import (
+    NexusModelAdapter,
+    detect_module_architecture,
+    inspect_model_file,
+)
 
 try:
     import torch.nn as nn
@@ -418,6 +422,7 @@ class AcceleratedModel:
     adapter_stats: dict[str, Any] = field(default_factory=dict)
     active_features: list[str] = field(default_factory=list)
     file_info: Optional[dict[str, Any]] = None
+    architecture_profile: Optional[dict[str, Any]] = None
     _runtime: Any = field(default=None, init=False, repr=False)
     _runtime_factory: Any = field(default=None, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
@@ -502,6 +507,8 @@ class AcceleratedModel:
             out["engine"] = self.engine.stats()
         if self.file_info is not None:
             out["file_info"] = self.file_info
+        if self.architecture_profile is not None:
+            out["architecture_profile"] = self.architecture_profile
         if self.certificate is not None:
             out["fidelity_certificate"] = self.certificate.to_dict()
         else:
@@ -600,6 +607,7 @@ def accelerate(
     accelerator: Any = None
     engine: Optional[NexusEngine] = None
     file_info: Optional[dict[str, Any]] = None
+    architecture_profile: Optional[dict[str, Any]] = None
 
     min_params = int(kwargs.pop("min_params", 1024))
     cloud_handle = kwargs.pop("cloud_handle", None)
@@ -615,6 +623,12 @@ def accelerate(
     if modality == "file":
         p_probe = Path(model)
         file_info = inspect_model_file(p_probe)
+        architecture_profile = file_info.get("architecture_profile")
+    elif nn is not None and isinstance(model, nn.Module):
+        try:
+            architecture_profile = detect_module_architecture(model).to_dict()
+        except Exception:
+            architecture_profile = None
 
     source_dtype = _detect_model_source_dtype(model, file_info)
 
@@ -807,6 +821,7 @@ def accelerate(
         adapter_stats=adapter_stats,
         active_features=features,
         file_info=file_info,
+        architecture_profile=architecture_profile,
     )
     if str(eff_tiers or "").strip().lower() not in ("", "none", "local"):
         handle._runtime_factory = _runtime_factory

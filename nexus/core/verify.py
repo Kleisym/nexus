@@ -339,6 +339,319 @@ def verify_tree_exact(
         return emitted, accepted_nodes
 
 
+def _apply_sampling_filters(
+    logits: np.ndarray,
+    temperature: float,
+    *,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    min_p: float = 0.0,
+) -> np.ndarray:
+    """Compute exact float64 probability vector after temperature, top_k, min_p, and top_p."""
+    z = np.asarray(logits, dtype=np.float64).ravel()
+    if z.size == 0:
+        raise ValueError("Empty logits vector")
+    inv_t = 1.0 / max(float(temperature), 1e-6)
+    z = z * inv_t
+    z = z - np.max(z)
+    p = np.exp(np.clip(z, -80.0, 0.0))
+    s = float(np.sum(p))
+    if not np.isfinite(s) or s <= 0.0:
+        out = np.zeros_like(p)
+        out[int(np.argmax(logits))] = 1.0
+        return out
+    p /= s
+
+    tk = int(top_k)
+    if 0 < tk < p.size:
+        idx = np.argpartition(p, -tk)[-tk:]
+        mask = np.zeros(p.size, dtype=bool)
+        mask[idx] = True
+        p = np.where(mask, p, 0.0)
+
+    mp = float(min_p)
+    if mp > 0.0:
+        pmax = float(np.max(p))
+        if pmax > 0.0:
+            p = np.where(p >= mp * pmax, p, 0.0)
+
+    tp = float(top_p)
+    if 0.0 < tp < 1.0:
+        order = np.argsort(-p, kind="stable")
+        csum = np.cumsum(p[order])
+        keep = csum <= tp
+        keep[0] = True
+        if not np.all(keep):
+            first_false = int(np.argmax(~keep))
+            keep[first_false] = True
+        mask = np.zeros(p.size, dtype=bool)
+        mask[order[keep]] = True
+        p = np.where(mask, p, 0.0)
+
+    rem = float(np.sum(p))
+    if rem <= 1e-30:
+        out = np.zeros_like(p)
+        out[int(np.argmax(logits))] = 1.0
+        return out
+    return p / rem
+
+
+def spec_tree_v2_to_c_buf(
+    tree: SpecTree,
+    *,
+    is_sparse_dist: Sequence[bool] | None = None,
+    draft_top_ids: Sequence[Sequence[int] | np.ndarray | None] | None = None,
+    draft_top_probs: Sequence[Sequence[float] | np.ndarray | None] | None = None,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    min_p: float = 0.0,
+) -> Any | None:
+    """Convert a `SpecTree` (`<= 64` nodes) + optional sparse top-S distributions to `NexusSpecTreeV2BufC`."""
+    cls = getattr(_ffi, "NexusSpecTreeV2BufC", None)
+    if cls is None or tree.num_nodes <= 0 or tree.num_nodes > 64:
+        return None
+    buf = cls()
+    n = tree.num_nodes
+    base = buf.base
+    for i in range(n):
+        base.token_ids[i] = int(tree.token_ids[i])
+        base.parents[i] = int(tree.parents[i])
+        base.depths[i] = int(tree.depths[i])
+        base.is_sam[i] = 1 if tree.is_sam[i] else 0
+        base.anc_masks[i] = int(tree.anc_masks[i])
+        base.node_probs[i] = 1.0 if i == 0 else 0.5
+        if is_sparse_dist is not None and i < len(is_sparse_dist) and is_sparse_dist[i]:
+            if (
+                draft_top_ids is not None
+                and draft_top_probs is not None
+                and i < len(draft_top_ids)
+                and i < len(draft_top_probs)
+                and draft_top_ids[i] is not None
+                and draft_top_probs[i] is not None
+            ):
+                tids = np.asarray(draft_top_ids[i], dtype=np.int32).ravel()
+                tprs = np.asarray(draft_top_probs[i], dtype=np.float32).ravel()
+                s_cnt = min(64, int(tids.size), int(tprs.size))
+                if s_cnt > 0:
+                    buf.is_sparse_dist[i] = 1
+                    buf.top_s[i] = int(s_cnt)
+                    row_off = i * 64
+                    for j in range(s_cnt):
+                        buf.draft_top_ids[row_off + j] = int(tids[j])
+                        buf.draft_top_probs[row_off + j] = float(tprs[j])
+    base.num_nodes = int(n)
+    buf.top_k = max(0, int(top_k))
+    buf.top_p = float(top_p)
+    buf.min_p = float(min_p)
+    buf.reserved_v2 = 0
+    return buf
+
+
+def verify_tree_exact_v2(
+    tree: SpecTree,
+    target_logits: np.ndarray,
+    *,
+    temperature: float = 0.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    min_p: float = 0.0,
+    is_sparse_dist: Sequence[bool] | None = None,
+    draft_top_ids: Sequence[Sequence[int] | np.ndarray | None] | None = None,
+    draft_top_probs: Sequence[Sequence[float] | np.ndarray | None] | None = None,
+    rng: np.random.Generator | None = None,
+) -> tuple[list[int], list[int]]:
+    """Exact KL == 0 multi-branch tree verifier v2 (Type-1 point-mass + Type-2 sparse top-S).
+
+    Supports exact argmax parity for `temperature <= 0` and exact `top_k`/`top_p`/`min_p`
+    filtered categorical sampling for `temperature > 0`, calling native
+    `nexus_spec_verify_tree_exact_v2_f32` when available with an exact O(S) sparse
+    residual Python fallback.
+    """
+    if target_logits.shape[0] != tree.num_nodes:
+        raise ValueError(f"Expected target_logits shape[0]=={tree.num_nodes}, got {target_logits.shape[0]}")
+    logits_f32 = (
+        target_logits
+        if target_logits.dtype == np.float32
+        else np.asarray(target_logits, dtype=np.float32)
+    )
+    if rng is None and temperature > 0.0:
+        rng = np.random.default_rng()
+
+    # Try native v2 verifier when tree fits 64-node bitmask and no dense dict overrides are attached.
+    if (
+        0 < tree.num_nodes <= 64
+        and not tree.parent_draft_probs
+        and bool(getattr(_ffi, "native_available", False))
+    ):
+        fn_v2 = getattr(_ffi, "spec_verify_tree_exact_v2_f32", None)
+        if callable(fn_v2):
+            cbuf = spec_tree_v2_to_c_buf(
+                tree,
+                is_sparse_dist=is_sparse_dist,
+                draft_top_ids=draft_top_ids,
+                draft_top_probs=draft_top_probs,
+                top_k=top_k,
+                top_p=top_p,
+                min_p=min_p,
+            )
+            if cbuf is not None:
+                seed_u64 = (
+                    int(rng.integers(1, (1 << 63) - 1, dtype=np.int64))
+                    if (temperature > 0.0 and rng is not None)
+                    else 0
+                )
+                nat_res = fn_v2(cbuf, logits_f32, temperature=float(temperature), rng_seed=seed_u64)
+                if nat_res is not None:
+                    return nat_res
+
+    # Exact Python O(S) sparse residual fallback.
+    accepted_nodes: list[int] = [0]
+    emitted: list[int] = []
+    cur = 0
+    while True:
+        kids = tree.children[cur]
+        if temperature <= 0.0:
+            t_star = int(np.argmax(logits_f32[cur]))
+            matched_child = -1
+            for ch in kids:
+                if tree.token_ids[ch] == t_star:
+                    matched_child = ch
+                    break
+            emitted.append(t_star)
+            if matched_child >= 0:
+                accepted_nodes.append(matched_child)
+                cur = matched_child
+                continue
+            return emitted, accepted_nodes
+
+        assert rng is not None
+        p_orig = _apply_sampling_filters(
+            logits_f32[cur],
+            temperature,
+            top_k=top_k,
+            top_p=top_p,
+            min_p=min_p,
+        )
+        if not kids:
+            emitted.append(int(rng.choice(len(p_orig), p=p_orig)))
+            return emitted, accepted_nodes
+
+        p_rem = p_orig.copy()
+        mass_rem = 1.0
+        rejected_set: set[int] = set()
+        accepted_child = -1
+
+        node_is_sparse = (
+            is_sparse_dist is not None
+            and cur < len(is_sparse_dist)
+            and bool(is_sparse_dist[cur])
+            and draft_top_ids is not None
+            and draft_top_probs is not None
+            and cur < len(draft_top_ids)
+            and cur < len(draft_top_probs)
+            and draft_top_ids[cur] is not None
+            and draft_top_probs[cur] is not None
+        )
+        sparse_pairs: list[tuple[int, float]] = []
+        if node_is_sparse:
+            tids_raw = np.asarray(draft_top_ids[cur], dtype=np.int64).ravel()  # type: ignore[index]
+            tprs_raw = np.asarray(draft_top_probs[cur], dtype=np.float64).ravel()  # type: ignore[index]
+            lim = min(int(tids_raw.size), int(tprs_raw.size))
+            vocab_sz = int(p_orig.size)
+            for j in range(lim):
+                tid = int(tids_raw[j])
+                pr = float(tprs_raw[j])
+                if 0 <= tid < vocab_sz and pr > 0.0:
+                    sparse_pairs.append((tid, pr))
+
+        dense_draft = tree.parent_draft_probs.get(cur)
+
+        for ch in kids:
+            x = int(tree.token_ids[ch])
+            if x in rejected_set or mass_rem <= 1e-15:
+                continue
+            qx = float(p_rem[x]) / mass_rem
+
+            if sparse_pairs and not tree.is_sam[ch]:
+                active = [(tid, pr) for tid, pr in sparse_pairs if tid not in rejected_set]
+                p_sum = sum(pr for _, pr in active)
+                px_raw = 0.0
+                for tid, pr in active:
+                    if tid == x:
+                        px_raw += pr
+                if p_sum <= 1e-15 or px_raw <= 0.0:
+                    # Type-1 exact point-mass fallback when draft mass at x is zero.
+                    if float(rng.random()) < qx:
+                        accepted_child = ch
+                        emitted.append(x)
+                        break
+                    rejected_set.add(x)
+                    mass_rem -= float(p_rem[x])
+                    p_rem[x] = 0.0
+                    continue
+                px = px_raw / p_sum
+                acc_prob = min(1.0, qx / px)
+                if float(rng.random()) < acc_prob:
+                    accepted_child = ch
+                    emitted.append(x)
+                    break
+                rejected_set.add(x)
+                # O(S) sparse residual update: touches only active top-S entries.
+                scale_q = mass_rem / p_sum
+                for tid, pr in active:
+                    old_v = float(p_rem[tid])
+                    new_v = max(0.0, old_v - scale_q * pr)
+                    p_rem[tid] = new_v
+                    mass_rem -= (old_v - new_v)
+            elif dense_draft is not None and not tree.is_sam[ch]:
+                p_cond = dense_draft.astype(np.float64, copy=True)
+                for r_tok in rejected_set:
+                    p_cond[r_tok] = 0.0
+                p_sum = float(np.sum(p_cond))
+                if p_sum <= 1e-15 or float(p_cond[x]) <= 0.0:
+                    if float(rng.random()) < qx:
+                        accepted_child = ch
+                        emitted.append(x)
+                        break
+                    rejected_set.add(x)
+                    mass_rem -= float(p_rem[x])
+                    p_rem[x] = 0.0
+                    continue
+                p_cond /= p_sum
+                acc_prob = min(1.0, qx / float(p_cond[x]))
+                if float(rng.random()) < acc_prob:
+                    accepted_child = ch
+                    emitted.append(x)
+                    break
+                rejected_set.add(x)
+                new_rem = np.maximum(0.0, p_rem - mass_rem * p_cond)
+                p_rem = new_rem
+                mass_rem = float(np.sum(p_rem))
+            else:
+                # Type-1 point-mass (deterministic / SAM child).
+                if float(rng.random()) < qx:
+                    accepted_child = ch
+                    emitted.append(x)
+                    break
+                rejected_set.add(x)
+                mass_rem -= float(p_rem[x])
+                p_rem[x] = 0.0
+
+        if accepted_child >= 0:
+            accepted_nodes.append(accepted_child)
+            cur = accepted_child
+            continue
+
+        if mass_rem <= 1e-15:
+            bonus = int(rng.choice(len(p_orig), p=p_orig))
+        else:
+            probs_bon = p_rem / mass_rem
+            probs_bon /= max(float(np.sum(probs_bon)), 1e-30)
+            bonus = int(rng.choice(len(probs_bon), p=probs_bon))
+        emitted.append(bonus)
+        return emitted, accepted_nodes
+
+
 def compact_kv_indices(prefix_len: int, accepted_nodes: Sequence[int]) -> list[tuple[int, int]]:
     """Return exact O(a) in-place (src_slot, dst_slot) KV copies with zero overwrite hazards."""
     copies: list[tuple[int, int]] = []
@@ -450,6 +763,8 @@ __all__ = [
     "optimal_moe_tree_budget",
     "spec_tree_from_c_buf",
     "spec_tree_to_c_buf",
+    "spec_tree_v2_to_c_buf",
     "verify_linear_exact",
     "verify_tree_exact",
+    "verify_tree_exact_v2",
 ]

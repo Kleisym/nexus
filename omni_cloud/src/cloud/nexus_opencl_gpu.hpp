@@ -68,6 +68,11 @@ public:
     bool read_bf16_buffer(uint64_t buf_id, size_t offset_elems, uint16_t* dst, size_t count) noexcept override;
     void destroy_bf16_buffer(uint64_t buf_id) noexcept override;
 
+    // v41.0 TITAN U32 device buffers (pos_ids, tree_mask, MoE routing indices)
+    uint64_t create_u32_buffer(size_t count, const uint32_t* init_or_null = nullptr, std::string* err_out = nullptr) override;
+    bool write_u32_buffer(uint64_t buf_id, size_t offset, const uint32_t* src, size_t count) noexcept override;
+    void destroy_u32_buffer(uint64_t buf_id) noexcept override;
+
     bool has_tensor(uint64_t tensor_id) const noexcept override;
     void remove_tensor(uint64_t tensor_id) noexcept override;
 
@@ -448,6 +453,40 @@ public:
                                     bool only_last_logits,
                                     int32_t* out_ids,
                                     std::string* err_out = nullptr) override;
+
+    // v41.0 TITAN: Batched speculative tree decode, absorbed MLA, grouped MoE
+    bool decode_layers_batch_dev(const GpuTransformerLayerDesc* layers,
+                                 uint32_t n_layers,
+                                 const GpuTransformerWorkDesc& ws,
+                                 const GpuSpecBatchDesc& batch,
+                                 std::string* err_out = nullptr) override;
+    bool spec_verify_forward_dev(const GpuTransformerLayerDesc* layers,
+                                 uint32_t n_layers,
+                                 const GpuTransformerWorkDesc& ws,
+                                 const GpuSpecBatchDesc& batch,
+                                 const float* x_host_f32,
+                                 const uint32_t* pos_ids_or_null,
+                                 const uint32_t* tree_mask_or_null,
+                                 float* out_logits_or_null,
+                                 int32_t* out_ids_or_null,
+                                 std::string* err_out = nullptr) override;
+    bool mla_attend_dev(uint64_t d_q_nope, uint64_t d_q_pe,
+                        uint64_t d_ckv, uint64_t d_kpe, uint64_t d_out,
+                        uint32_t M, uint32_t pos_start,
+                        uint32_t n_heads, uint32_t d_latent, uint32_t d_rope,
+                        uint32_t max_seq, float scale,
+                        uint64_t d_tree_mask_u32, bool io_bf16,
+                        std::string* err_out = nullptr) override;
+    bool moe_grouped_ffn_dev(uint64_t gate_stack_tid, uint64_t up_stack_tid,
+                             uint64_t down_stack_tid,
+                             uint64_t d_x, uint64_t d_y,
+                             uint64_t d_expert_ids, uint64_t d_expert_offsets,
+                             uint64_t d_token_idx, uint64_t d_tok_assign_idx,
+                             uint64_t d_routing_weights,
+                             uint32_t M, uint32_t H, uint32_t F,
+                             uint32_t n_active_experts, uint32_t top_k,
+                             uint32_t max_toks_per_expert, bool add_to_y,
+                             std::string* err_out = nullptr) override;
 
     void flush() noexcept override;
     void finish() noexcept override;

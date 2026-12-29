@@ -405,6 +405,134 @@ NexusVaultLiveEntry = NexusVaultLiveEntryC
 NexusVaultCompactStats = NexusVaultCompactStatsC
 NexusDiskPageDesc64 = NexusDiskPageDesc64C
 
+# ---- NEXUS v41.0 TITAN Constants & C-ABI Structs ----
+NEXUS_MOE_FLAG_EXACT_SILU = 0
+NEXUS_MOE_FLAG_FAST_SILU = 1 << 0
+NEXUS_MOE_FLAG_ACCUMULATE = 1 << 1
+NEXUS_MOE_FLAG_BF16X_CORE_ONLY = 1 << 2
+NEXUS_MOE_FLAG_BF16X_SKIM_50 = 1 << 3
+
+NEXUS_MLA_MASK_NONE = 0
+NEXUS_MLA_MASK_CAUSAL = 1
+NEXUS_MLA_MASK_TREE = 2
+NEXUS_DISK_MODE_MLA_LATENT_BF16 = 7
+
+NEXUS_DRAFT_VIEW_X8_CORE = 0
+NEXUS_DRAFT_VIEW_X8_SKIM_BLOCKS = 1
+
+NEXUS_SPEC_REGIME_BYPASS = 0
+NEXUS_SPEC_REGIME_LINEAR_ONLY = 1
+NEXUS_SPEC_REGIME_FULL_TREE = 2
+
+NEXUS_MOE_FMT_Q4_0 = 2
+NEXUS_MOE_FMT_Q8_0 = 8
+NEXUS_MOE_FMT_Q4_K = 12
+NEXUS_MOE_FMT_IQ4_XS = 23
+NEXUS_MOE_FMT_Q4_0_4X4 = 100
+NEXUS_MOE_FMT_BF16_X12 = 112
+
+NEXUS_MOE_TIER_VRAM = 0
+NEXUS_MOE_TIER_RAM = 1
+NEXUS_MOE_TIER_DISK = 2
+
+NEXUS_MOE_DESC_PIN_SHARED = 1 << 0
+NEXUS_MOE_DESC_VERIFY_CRC32 = 1 << 1
+NEXUS_MOE_DESC_PRE_REPACKED = 1 << 2
+NEXUS_MOE_SHARED_EXPERT_ID = 0xFFFFFFFF
+
+
+class NexusMoeGemmStatsC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusMoeGemmStats` (24 bytes)."""
+
+    _fields_ = [
+        ("active_experts", ctypes.c_uint32),
+        ("total_slots", ctypes.c_uint32),
+        ("max_tokens_expert", ctypes.c_uint32),
+        ("outer_parallel", ctypes.c_uint32),
+        ("weight_bytes_read", ctypes.c_uint64),
+    ]
+
+
+class NexusSpecTreeV2BufC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusSpecTreeV2Buf`."""
+
+    _fields_ = [
+        ("base", NexusSpecTreeBufC),
+        ("is_sparse_dist", ctypes.c_uint8 * 64),
+        ("top_s", ctypes.c_uint16 * 64),
+        ("draft_top_ids", ctypes.c_int32 * (64 * 64)),
+        ("draft_top_probs", ctypes.c_float * (64 * 64)),
+        ("top_k", ctypes.c_uint32),
+        ("top_p", ctypes.c_float),
+        ("min_p", ctypes.c_float),
+        ("reserved_v2", ctypes.c_uint32),
+    ]
+
+
+class NexusMoeExpertDescC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusMoeExpertDesc` (64 bytes)."""
+
+    _fields_ = [
+        ("layer_id", ctypes.c_uint32),
+        ("expert_id", ctypes.c_uint32),
+        ("hidden_dim", ctypes.c_uint32),
+        ("inter_dim", ctypes.c_uint32),
+        ("fmt", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("file_offset", ctypes.c_uint64),
+        ("gate_rel_off", ctypes.c_uint64),
+        ("up_rel_off", ctypes.c_uint64),
+        ("down_rel_off", ctypes.c_uint64),
+        ("total_bytes", ctypes.c_uint32),
+        ("crc32", ctypes.c_uint32),
+    ]
+
+
+class NexusMoeConfigC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusMoeConfig` (56 bytes)."""
+
+    _fields_ = [
+        ("vram_budget_bytes", ctypes.c_uint64),
+        ("ram_budget_bytes", ctypes.c_uint64),
+        ("num_layers", ctypes.c_uint32),
+        ("num_experts", ctypes.c_uint32),
+        ("top_k", ctypes.c_uint32),
+        ("io_workers", ctypes.c_uint32),
+        ("use_direct_io", ctypes.c_uint32),
+        ("pin_host_memory", ctypes.c_uint32),
+        ("lookahead_extra", ctypes.c_uint32),
+        ("lookahead_min_prob", ctypes.c_float),
+        ("wtinylfu_window_pct", ctypes.c_uint32),
+        ("vram_promo_hysteresis", ctypes.c_uint32),
+    ]
+
+
+class NexusMoeHypervisorStatsC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusMoeHypervisorStats` (104 bytes)."""
+
+    _fields_ = [
+        ("tier0_vram_hits", ctypes.c_uint64),
+        ("tier1_ram_hits", ctypes.c_uint64),
+        ("tier2_disk_faults", ctypes.c_uint64),
+        ("prefetch_submitted", ctypes.c_uint64),
+        ("prefetch_hits", ctypes.c_uint64),
+        ("prefetch_inflight_join", ctypes.c_uint64),
+        ("prefetch_cancelled", ctypes.c_uint64),
+        ("wtinylfu_rejections", ctypes.c_uint64),
+        ("vram_promotions", ctypes.c_uint64),
+        ("disk_bytes_read", ctypes.c_uint64),
+        ("disk_stall_ms", ctypes.c_double),
+        ("tier0_bytes_used", ctypes.c_uint64),
+        ("tier1_bytes_used", ctypes.c_uint64),
+    ]
+
+
+NexusMoeGemmStats = NexusMoeGemmStatsC
+NexusSpecTreeV2Buf = NexusSpecTreeV2BufC
+NexusMoeExpertDesc = NexusMoeExpertDescC
+NexusMoeConfig = NexusMoeConfigC
+NexusMoeHypervisorStats = NexusMoeHypervisorStatsC
+
 
 @dataclass(slots=True)
 class MatrixStats:
@@ -2550,6 +2678,229 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
         ],
         ctypes.c_int32,
     )
+    # v41.0 TITAN core extensions
+    _bind_opt(
+        lib,
+        "nexus_moe_grouped_gemm_q4_0_4x4_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.POINTER(NexusMoeGemmStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_moe_grouped_gemm_quant_f32",
+        [
+            ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.POINTER(NexusMoeGemmStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_moe_grouped_gemm_bf16x_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.POINTER(NexusMoeGemmStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_mla_absorbed_attn_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_mla_absorbed_attn_bf16_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_kv_paged_mla_attn_bf16_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, ctypes.c_int32, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_disk_mla_attend64_masked_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_kv_paged_attn_tree_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_gemm_draft_view_f32",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_swiglu_draft_view_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_float, ctypes.c_float,
+            ctypes.c_void_p, ctypes.c_int32,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(lib, "nexus_matrix_view_from_buf", [ctypes.c_void_p, ctypes.c_uint64], ctypes.c_void_p)
+    _bind_opt(
+        lib,
+        "nexus_spec_self_draft_select_layers",
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_float,
+            ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_verify_tree_exact_v2_f32",
+        [
+            ctypes.POINTER(NexusSpecTreeV2BufC), ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_uint64, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_verify_tree_exact_v2_batch_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_float, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_spec_recommend_regime_v2",
+        [ctypes.POINTER(NexusSpecGateConfigC), ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_moe_hypervisor_create",
+        [ctypes.c_char_p, ctypes.POINTER(NexusMoeConfigC), ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p],
+        ctypes.c_void_p,
+    )
+    _bind_opt(lib, "nexus_moe_hypervisor_destroy", [ctypes.c_void_p], None)
+    _bind_opt(
+        lib,
+        "nexus_moe_register_router_f32",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_moe_prefetch_lookahead_f32",
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_moe_prefetch_experts",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_moe_forward_layer_f32",
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_moe_get_stats",
+        [ctypes.c_void_p, ctypes.POINTER(NexusMoeHypervisorStatsC)],
+        None,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ggml_try_q4_0_4x4_ffn_full_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ggml_try_moe_grouped_f32",
+        [
+            ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.POINTER(NexusMoeGemmStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ggml_try_mla_absorbed_attn_f32",
+        [
+            ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
 
 
 def _env_pos_int(name: str) -> Optional[int]:
@@ -2991,6 +3342,63 @@ def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
         ctypes.c_int32,
     )
     _bind_opt(lib, "nexus_gpu_destroy_bf16_buf", [ctypes.c_void_p, ctypes.c_uint64], None)
+    # v41.0 TITAN cloud extensions
+    _bind_opt(lib, "nexus_gpu_finish", [ctypes.c_void_p], None)
+    _bind_opt(
+        lib,
+        "nexus_gpu_create_u32_buffer",
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p],
+        ctypes.c_uint64,
+    )
+    _bind_opt(
+        lib,
+        "nexus_gpu_write_u32_buffer",
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64],
+        ctypes.c_int32,
+    )
+    _bind_opt(lib, "nexus_gpu_destroy_u32_buffer", [ctypes.c_void_p, ctypes.c_uint64], None)
+    _bind_opt(
+        lib,
+        "nexus_gpu_decode_layers_batch_dev",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_gpu_spec_verify_forward",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_gpu_mla_attend_dev",
+        [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_uint64, ctypes.c_int32,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_gpu_moe_grouped_ffn_dev",
+        [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32,
+        ],
+        ctypes.c_int32,
+    )
 
 
 def load_core_lib(lib_path: Optional[str] = None, force: bool = False) -> Optional[ctypes.CDLL]:
@@ -3610,6 +4018,30 @@ class NexusMatrix:
             }
         return (idx[0], logits[0], info) if is_1d else (idx, logits, info)
 
+    def gemm_draft_view(
+        self,
+        x_f32: np.ndarray,
+        *,
+        draft_mode: int = NEXUS_DRAFT_VIEW_X8_CORE,
+        block_keep_frac: float = 0.5,
+    ) -> np.ndarray:
+        """Zero-extra-RAM BF16-X4/X8 draft-only GEMM view over this matrix."""
+        x = np.ascontiguousarray(x_f32, dtype=np.float32)
+        orig_shape = x.shape
+        if orig_shape[-1] != self.cols:
+            raise ValueError(f"Shape mismatch: X={orig_shape}, W=({self.rows},{self.cols})")
+        x2 = x.reshape(-1, self.cols)
+        if self.is_native:
+            out = gemm_draft_view_f32(
+                self._handle,
+                x2,
+                draft_mode=int(draft_mode),
+                block_keep_frac=float(block_keep_frac),
+            )
+            if out is not None:
+                return out.reshape(*orig_shape[:-1], self.rows)
+        return self.gemm_core(x_f32)
+
     def gemm(self, x_f32: np.ndarray) -> np.ndarray:
         return self.gemm_exact(x_f32)
 
@@ -3717,6 +4149,59 @@ class QuantMatrix:
         w = _dequant_np(self.qtype, self.data, self.rows, self.cols)
         y = x @ w.T
         return y.reshape(*orig_shape[:-1], self.rows)
+
+    @classmethod
+    def moe_grouped_gemm(
+        cls,
+        w_gate_experts: Sequence["QuantMatrix"],
+        w_up_experts: Sequence["QuantMatrix"],
+        w_down_experts: Sequence["QuantMatrix"],
+        x_f32: np.ndarray,
+        expert_ids: np.ndarray,
+        expert_weights: np.ndarray,
+        *,
+        flags: int = NEXUS_MOE_FLAG_EXACT_SILU,
+        return_stats: bool = False,
+    ) -> np.ndarray | tuple[np.ndarray, Optional[dict[str, int]]]:
+        """Run grouped MoE SwiGLU across aligned `QuantMatrix` experts."""
+        if not w_gate_experts:
+            raise ValueError("w_gate_experts must be non-empty")
+        q0 = int(w_gate_experts[0].qtype)
+        inter = int(w_gate_experts[0].rows)
+        hidden = int(w_gate_experts[0].cols)
+        g_bufs = [m.data for m in w_gate_experts]
+        u_bufs = [m.data for m in w_up_experts]
+        d_bufs = [m.data for m in w_down_experts]
+        if q0 == NEXUS_QTYPE_Q4_0_4X4:
+            res = moe_grouped_gemm_q4_0_4x4_f32(
+                g_bufs, u_bufs, d_bufs, inter, hidden, x_f32, expert_ids, expert_weights,
+                flags=flags, return_stats=True,
+            )
+        else:
+            res = moe_grouped_gemm_quant_f32(
+                q0, g_bufs, u_bufs, d_bufs, inter, hidden, x_f32, expert_ids, expert_weights,
+                flags=flags, return_stats=True,
+            )
+        if res is not None:
+            y_nat, st = res
+            return (y_nat, st) if return_stats else y_nat
+        # Pure-NumPy fallback when native symbol is unavailable.
+        x = np.ascontiguousarray(x_f32, dtype=np.float32)
+        e_ids = np.ascontiguousarray(expert_ids, dtype=np.int32)
+        e_w = np.ascontiguousarray(expert_weights, dtype=np.float32)
+        M, top_k = int(e_ids.shape[0]), int(e_ids.shape[1])
+        y = np.zeros((M, hidden), dtype=np.float32)
+        for t in range(M):
+            xt = x[t : t + 1]
+            for s in range(top_k):
+                eid = int(e_ids[t, s])
+                if eid < 0 or eid >= len(w_gate_experts):
+                    continue
+                g = w_gate_experts[eid].gemm(xt)
+                u = w_up_experts[eid].gemm(xt)
+                act = (g / (np.float32(1.0) + np.exp(-np.clip(g, -60.0, 60.0)))) * u
+                y[t] += np.float32(e_w[t, s]) * w_down_experts[eid].gemm(act)[0]
+        return (y, None) if return_stats else y
 
 
 # ---------------------------------------------------------------------------
@@ -8257,6 +8742,849 @@ def spec_verify_tree_exact_batch_f32(
     ]
 
 
+# ---------------------------------------------------------------------------
+# NEXUS v41.0 TITAN Core FFI Wrappers (graceful None fallback on older DLLs)
+# ---------------------------------------------------------------------------
+def _unpack_moe_stats(st: NexusMoeGemmStatsC) -> dict[str, int]:
+    return {
+        "active_experts": int(st.active_experts),
+        "total_slots": int(st.total_slots),
+        "max_tokens_expert": int(st.max_tokens_expert),
+        "outer_parallel": int(st.outer_parallel),
+        "weight_bytes_read": int(st.weight_bytes_read),
+    }
+
+
+def _pack_ptr_array_u8(bufs: Sequence[bytes | bytearray | memoryview | np.ndarray | None]):
+    n = len(bufs)
+    ptrs = (ctypes.c_void_p * n)()
+    keep: list[np.ndarray] = []
+    for i, b in enumerate(bufs):
+        if b is None:
+            ptrs[i] = ctypes.c_void_p(0)
+        else:
+            arr = _as_readonly_u8(b)
+            keep.append(arr)
+            ptrs[i] = ctypes.c_void_p(arr.ctypes.data)
+    return ptrs, keep
+
+
+def moe_grouped_gemm_q4_0_4x4_f32(
+    w_gate_4x4: Sequence[bytes | bytearray | memoryview | np.ndarray | None],
+    w_up_4x4: Sequence[bytes | bytearray | memoryview | np.ndarray | None],
+    w_down_4x4: Sequence[bytes | bytearray | memoryview | np.ndarray | None],
+    inter: int,
+    hidden: int,
+    x_f32: np.ndarray,
+    expert_ids: np.ndarray,
+    expert_weights: np.ndarray,
+    *,
+    flags: int = NEXUS_MOE_FLAG_EXACT_SILU,
+    out_y: Optional[np.ndarray] = None,
+    return_stats: bool = False,
+) -> Optional[np.ndarray | tuple[np.ndarray, dict[str, int]]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_moe_grouped_gemm_q4_0_4x4_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    n_exp = len(w_gate_4x4)
+    if n_exp == 0 or len(w_up_4x4) != n_exp or len(w_down_4x4) != n_exp:
+        raise ValueError("Expert weight pointer lists must be non-empty and equal length")
+    g_ptrs, g_keep = _pack_ptr_array_u8(w_gate_4x4)
+    u_ptrs, u_keep = _pack_ptr_array_u8(w_up_4x4)
+    d_ptrs, d_keep = _pack_ptr_array_u8(w_down_4x4)
+    _ = (g_keep, u_keep, d_keep)
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    e_ids = np.ascontiguousarray(expert_ids, dtype=np.int32)
+    e_w = np.ascontiguousarray(expert_weights, dtype=np.float32)
+    M, top_k = int(e_ids.shape[0]), int(e_ids.shape[1])
+    y = np.ascontiguousarray(out_y, dtype=np.float32) if out_y is not None else np.zeros((M, int(hidden)), dtype=np.float32)
+    st = NexusMoeGemmStatsC()
+    rc = int(
+        fn(
+            ctypes.byref(g_ptrs), ctypes.byref(u_ptrs), ctypes.byref(d_ptrs),
+            n_exp, int(inter), int(hidden),
+            x.ctypes.data, e_ids.ctypes.data, e_w.ctypes.data,
+            M, top_k, int(flags), y.ctypes.data, ctypes.byref(st),
+        )
+    )
+    if rc != 0:
+        return None
+    return (y, _unpack_moe_stats(st)) if return_stats else y
+
+
+def moe_grouped_gemm_quant_f32(
+    qtype: int,
+    w_gate_q: Sequence[bytes | bytearray | memoryview | np.ndarray | None],
+    w_up_q: Sequence[bytes | bytearray | memoryview | np.ndarray | None],
+    w_down_q: Sequence[bytes | bytearray | memoryview | np.ndarray | None],
+    inter: int,
+    hidden: int,
+    x_f32: np.ndarray,
+    expert_ids: np.ndarray,
+    expert_weights: np.ndarray,
+    *,
+    flags: int = NEXUS_MOE_FLAG_EXACT_SILU,
+    out_y: Optional[np.ndarray] = None,
+    return_stats: bool = False,
+) -> Optional[np.ndarray | tuple[np.ndarray, dict[str, int]]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_moe_grouped_gemm_quant_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    n_exp = len(w_gate_q)
+    if n_exp == 0 or len(w_up_q) != n_exp or len(w_down_q) != n_exp:
+        raise ValueError("Expert weight pointer lists must be non-empty and equal length")
+    g_ptrs, g_keep = _pack_ptr_array_u8(w_gate_q)
+    u_ptrs, u_keep = _pack_ptr_array_u8(w_up_q)
+    d_ptrs, d_keep = _pack_ptr_array_u8(w_down_q)
+    _ = (g_keep, u_keep, d_keep)
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    e_ids = np.ascontiguousarray(expert_ids, dtype=np.int32)
+    e_w = np.ascontiguousarray(expert_weights, dtype=np.float32)
+    M, top_k = int(e_ids.shape[0]), int(e_ids.shape[1])
+    y = np.ascontiguousarray(out_y, dtype=np.float32) if out_y is not None else np.zeros((M, int(hidden)), dtype=np.float32)
+    st = NexusMoeGemmStatsC()
+    rc = int(
+        fn(
+            int(qtype), ctypes.byref(g_ptrs), ctypes.byref(u_ptrs), ctypes.byref(d_ptrs),
+            n_exp, int(inter), int(hidden),
+            x.ctypes.data, e_ids.ctypes.data, e_w.ctypes.data,
+            M, top_k, int(flags), y.ctypes.data, ctypes.byref(st),
+        )
+    )
+    if rc != 0:
+        return None
+    return (y, _unpack_moe_stats(st)) if return_stats else y
+
+
+def moe_grouped_gemm_bf16x_f32(
+    w_gate_handles: Sequence[int],
+    w_up_handles: Sequence[int],
+    w_down_handles: Sequence[int],
+    x_f32: np.ndarray,
+    expert_ids: np.ndarray,
+    expert_weights: np.ndarray,
+    *,
+    hidden: int,
+    flags: int = NEXUS_MOE_FLAG_EXACT_SILU,
+    out_y: Optional[np.ndarray] = None,
+    return_stats: bool = False,
+) -> Optional[np.ndarray | tuple[np.ndarray, dict[str, int]]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_moe_grouped_gemm_bf16x_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    n_exp = len(w_gate_handles)
+    if n_exp == 0 or len(w_up_handles) != n_exp or len(w_down_handles) != n_exp:
+        raise ValueError("Expert handle lists must be non-empty and equal length")
+    g_ptrs = (ctypes.c_void_p * n_exp)(*(int(h) for h in w_gate_handles))
+    u_ptrs = (ctypes.c_void_p * n_exp)(*(int(h) for h in w_up_handles))
+    d_ptrs = (ctypes.c_void_p * n_exp)(*(int(h) for h in w_down_handles))
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    e_ids = np.ascontiguousarray(expert_ids, dtype=np.int32)
+    e_w = np.ascontiguousarray(expert_weights, dtype=np.float32)
+    M, top_k = int(e_ids.shape[0]), int(e_ids.shape[1])
+    y = np.ascontiguousarray(out_y, dtype=np.float32) if out_y is not None else np.zeros((M, int(hidden)), dtype=np.float32)
+    st = NexusMoeGemmStatsC()
+    rc = int(
+        fn(
+            ctypes.byref(g_ptrs), ctypes.byref(u_ptrs), ctypes.byref(d_ptrs),
+            n_exp, x.ctypes.data, e_ids.ctypes.data, e_w.ctypes.data,
+            M, top_k, int(flags), y.ctypes.data, ctypes.byref(st),
+        )
+    )
+    if rc != 0:
+        return None
+    return (y, _unpack_moe_stats(st)) if return_stats else y
+
+
+def mla_absorbed_attn_f32(
+    q_nope_f32: np.ndarray,
+    c_kv_f32: np.ndarray,
+    *,
+    q_pe_f32: Optional[np.ndarray] = None,
+    k_pe_f32: Optional[np.ndarray] = None,
+    scale: Optional[float] = None,
+    mask_mode: int = NEXUS_MLA_MASK_CAUSAL,
+    q_positions: Optional[np.ndarray] = None,
+    tree_prefix_len: int = 0,
+    tree_anc_masks: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_mla_absorbed_attn_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    qn = np.ascontiguousarray(q_nope_f32, dtype=np.float32)
+    ckv = np.ascontiguousarray(c_kv_f32, dtype=np.float32)
+    num_heads, M, d_c = int(qn.shape[0]), int(qn.shape[1]), int(qn.shape[2])
+    seq_len = int(ckv.shape[0])
+    qp = np.ascontiguousarray(q_pe_f32, dtype=np.float32) if q_pe_f32 is not None else None
+    kp = np.ascontiguousarray(k_pe_f32, dtype=np.float32) if k_pe_f32 is not None else None
+    d_rope = int(qp.shape[2]) if qp is not None else (int(kp.shape[1]) if kp is not None else 0)
+    eff_scale = float(scale) if scale is not None else float(1.0 / np.sqrt(float(max(1, d_c + d_rope))))
+    qpos = np.ascontiguousarray(q_positions, dtype=np.int64).ravel() if q_positions is not None else None
+    anc = np.ascontiguousarray(tree_anc_masks, dtype=np.uint64).ravel() if tree_anc_masks is not None else None
+    out = np.empty((num_heads, M, d_c), dtype=np.float32)
+    rc = int(
+        fn(
+            qn.ctypes.data,
+            qp.ctypes.data if qp is not None else 0,
+            ckv.ctypes.data,
+            kp.ctypes.data if kp is not None else 0,
+            num_heads, M, seq_len, d_c, d_rope,
+            ctypes.c_float(eff_scale), int(mask_mode),
+            qpos.ctypes.data if qpos is not None else 0,
+            int(tree_prefix_len),
+            anc.ctypes.data if anc is not None else 0,
+            out.ctypes.data,
+        )
+    )
+    return out if rc == 0 else None
+
+
+def mla_absorbed_attn_bf16_f32(
+    q_nope_f32: np.ndarray,
+    c_kv_bf16: np.ndarray,
+    *,
+    q_pe_f32: Optional[np.ndarray] = None,
+    k_pe_bf16: Optional[np.ndarray] = None,
+    scale: Optional[float] = None,
+    mask_mode: int = NEXUS_MLA_MASK_CAUSAL,
+    q_positions: Optional[np.ndarray] = None,
+    tree_prefix_len: int = 0,
+    tree_anc_masks: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_mla_absorbed_attn_bf16_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    qn = np.ascontiguousarray(q_nope_f32, dtype=np.float32)
+    ckv = np.ascontiguousarray(c_kv_bf16, dtype=np.uint16)
+    num_heads, M, d_c = int(qn.shape[0]), int(qn.shape[1]), int(qn.shape[2])
+    seq_len = int(ckv.shape[0])
+    qp = np.ascontiguousarray(q_pe_f32, dtype=np.float32) if q_pe_f32 is not None else None
+    kp = np.ascontiguousarray(k_pe_bf16, dtype=np.uint16) if k_pe_bf16 is not None else None
+    d_rope = int(qp.shape[2]) if qp is not None else (int(kp.shape[1]) if kp is not None else 0)
+    eff_scale = float(scale) if scale is not None else float(1.0 / np.sqrt(float(max(1, d_c + d_rope))))
+    qpos = np.ascontiguousarray(q_positions, dtype=np.int64).ravel() if q_positions is not None else None
+    anc = np.ascontiguousarray(tree_anc_masks, dtype=np.uint64).ravel() if tree_anc_masks is not None else None
+    out = np.empty((num_heads, M, d_c), dtype=np.float32)
+    rc = int(
+        fn(
+            qn.ctypes.data,
+            qp.ctypes.data if qp is not None else 0,
+            ckv.ctypes.data,
+            kp.ctypes.data if kp is not None else 0,
+            num_heads, M, seq_len, d_c, d_rope,
+            ctypes.c_float(eff_scale), int(mask_mode),
+            qpos.ctypes.data if qpos is not None else 0,
+            int(tree_prefix_len),
+            anc.ctypes.data if anc is not None else 0,
+            out.ctypes.data,
+        )
+    )
+    return out if rc == 0 else None
+
+
+def kv_paged_mla_attn_bf16_f32(
+    q_abs_f32: np.ndarray,
+    lat_pool_bf16: np.ndarray,
+    *,
+    page_table: Optional[np.ndarray] = None,
+    page_lens: Optional[np.ndarray] = None,
+    q_positions: Optional[np.ndarray] = None,
+    num_pages: Optional[int] = None,
+    page_size: int = 64,
+    d_c: int = 512,
+    d_rope: int = 64,
+    inv_sqrt_d: Optional[float] = None,
+    causal: bool = True,
+) -> Optional[np.ndarray]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_kv_paged_mla_attn_bf16_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    q = np.ascontiguousarray(q_abs_f32, dtype=np.float32)
+    pool = np.ascontiguousarray(lat_pool_bf16, dtype=np.uint16)
+    num_q_heads, num_q_tokens = int(q.shape[0]), int(q.shape[1])
+    num_phys_pages = int(pool.shape[0])
+    eff_npages = int(num_pages) if num_pages is not None else num_phys_pages
+    pt = np.ascontiguousarray(page_table, dtype=np.uint32).ravel() if page_table is not None else None
+    pl = np.ascontiguousarray(page_lens, dtype=np.uint32).ravel() if page_lens is not None else None
+    qp = np.ascontiguousarray(q_positions, dtype=np.int64).ravel() if q_positions is not None else None
+    scale = float(inv_sqrt_d) if inv_sqrt_d is not None else float(1.0 / np.sqrt(float(max(1, d_c + d_rope))))
+    out = np.empty((num_q_heads, num_q_tokens, int(d_c)), dtype=np.float32)
+    rc = int(
+        fn(
+            q.ctypes.data, pool.ctypes.data,
+            pt.ctypes.data if pt is not None else 0,
+            pl.ctypes.data if pl is not None else 0,
+            qp.ctypes.data if qp is not None else 0,
+            num_q_heads, num_q_tokens, eff_npages, num_phys_pages,
+            int(page_size), int(d_c), int(d_rope),
+            ctypes.c_float(scale), 1 if causal else 0, out.ctypes.data,
+        )
+    )
+    return out if rc == 0 else None
+
+
+def disk_mla_attend64_masked_f32(
+    slab_handle: int,
+    pages_buf: bytes | bytearray | memoryview | np.ndarray,
+    num_pages: int,
+    q_abs_f32: np.ndarray,
+    *,
+    page_q_mask: Optional[np.ndarray] = None,
+    q_positions: Optional[np.ndarray] = None,
+    d_c: int = 512,
+    d_rope: int = 64,
+    inv_sqrt_d: Optional[float] = None,
+    causal: bool = True,
+) -> Optional[tuple[np.ndarray, int, int, int]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_disk_mla_attend64_masked_f32", None) if lib is not None else None
+    if fn is None or not slab_handle:
+        return None
+    pb = _as_readonly_u8(pages_buf)
+    q = np.ascontiguousarray(q_abs_f32, dtype=np.float32)
+    num_q_heads, num_q_tokens = int(q.shape[0]), int(q.shape[1])
+    pm = np.ascontiguousarray(page_q_mask, dtype=np.uint64).ravel() if page_q_mask is not None else None
+    qp = np.ascontiguousarray(q_positions, dtype=np.int64).ravel() if q_positions is not None else None
+    scale = float(inv_sqrt_d) if inv_sqrt_d is not None else float(1.0 / np.sqrt(float(max(1, d_c + d_rope))))
+    out = np.empty((num_q_heads, num_q_tokens, int(d_c)), dtype=np.float32)
+    bytes_read = ctypes.c_uint64(0)
+    crc_checks = ctypes.c_uint64(0)
+    crc_fail = ctypes.c_uint64(0)
+    rc = int(
+        fn(
+            int(slab_handle), pb.ctypes.data, int(num_pages),
+            pm.ctypes.data if pm is not None else 0,
+            q.ctypes.data,
+            qp.ctypes.data if qp is not None else 0,
+            num_q_heads, num_q_tokens, int(d_c), int(d_rope),
+            ctypes.c_float(scale), 1 if causal else 0, out.ctypes.data,
+            ctypes.byref(bytes_read), ctypes.byref(crc_checks), ctypes.byref(crc_fail),
+        )
+    )
+    if rc != 0:
+        return None
+    return (out, int(bytes_read.value), int(crc_checks.value), int(crc_fail.value))
+
+
+def kv_paged_attn_tree_f32(
+    q_f32: np.ndarray,
+    k_pool: np.ndarray,
+    v_pool: np.ndarray,
+    *,
+    k_scales: Optional[np.ndarray] = None,
+    v_scales: Optional[np.ndarray] = None,
+    kv_dtype: int = NEXUS_KV_F32,
+    is_fwht: bool = False,
+    page_table: Optional[np.ndarray] = None,
+    page_lens: Optional[np.ndarray] = None,
+    num_kv_heads: int = 1,
+    num_pages: Optional[int] = None,
+    page_size: int = 64,
+    inv_sqrt_d: Optional[float] = None,
+    tree_prefix_len: int = 0,
+    tree_anc_masks: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_kv_paged_attn_tree_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    q = np.ascontiguousarray(q_f32, dtype=np.float32)
+    kp = np.ascontiguousarray(k_pool)
+    vp = np.ascontiguousarray(v_pool)
+    ks = np.ascontiguousarray(k_scales, dtype=np.uint16) if k_scales is not None else None
+    vs = np.ascontiguousarray(v_scales, dtype=np.uint16) if v_scales is not None else None
+    pt = np.ascontiguousarray(page_table, dtype=np.uint32).ravel() if page_table is not None else None
+    pl = np.ascontiguousarray(page_lens, dtype=np.uint32).ravel() if page_lens is not None else None
+    anc = np.ascontiguousarray(tree_anc_masks, dtype=np.uint64).ravel() if tree_anc_masks is not None else None
+    num_q_heads, num_q_tokens, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    num_phys_pages = int(kp.shape[1]) if kp.ndim >= 3 else int(kp.shape[0])
+    eff_npages = int(num_pages) if num_pages is not None else num_phys_pages
+    scale = float(inv_sqrt_d) if inv_sqrt_d is not None else float(1.0 / np.sqrt(float(max(1, head_dim))))
+    out = np.empty((num_q_heads, num_q_tokens, head_dim), dtype=np.float32)
+    rc = int(
+        fn(
+            q.ctypes.data, kp.ctypes.data,
+            ks.ctypes.data if ks is not None else 0,
+            vp.ctypes.data,
+            vs.ctypes.data if vs is not None else 0,
+            int(kv_dtype), 1 if is_fwht else 0,
+            pt.ctypes.data if pt is not None else 0,
+            pl.ctypes.data if pl is not None else 0,
+            num_q_heads, int(num_kv_heads), num_q_tokens, eff_npages, num_phys_pages,
+            int(page_size), head_dim, ctypes.c_float(scale),
+            int(tree_prefix_len),
+            anc.ctypes.data if anc is not None else 0,
+            out.ctypes.data,
+        )
+    )
+    return out if rc == 0 else None
+
+
+def gemm_draft_view_f32(
+    handle: int,
+    x_f32: np.ndarray,
+    *,
+    draft_mode: int = NEXUS_DRAFT_VIEW_X8_CORE,
+    block_keep_frac: float = 0.5,
+) -> Optional[np.ndarray]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_gemm_draft_view_f32", None) if lib is not None else None
+    if fn is None or not handle:
+        return None
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    x2 = x.reshape(-1, x.shape[-1])
+    st = NexusMatrixStatsC()
+    lib.nexus_matrix_get_stats(int(handle), ctypes.byref(st))
+    y = np.empty((int(x2.shape[0]), int(st.rows)), dtype=np.float32)
+    rc = int(
+        fn(
+            int(handle), x2.ctypes.data, y.ctypes.data,
+            int(x2.shape[0]), int(draft_mode), ctypes.c_float(block_keep_frac),
+        )
+    )
+    if rc != 0:
+        return None
+    return y.reshape(*x.shape[:-1], int(st.rows))
+
+
+def swiglu_draft_view_f32(
+    w_gate_handle: int,
+    w_up_handle: int,
+    w_down_handle: int,
+    x_f32: np.ndarray,
+    *,
+    draft_mode: int = NEXUS_DRAFT_VIEW_X8_CORE,
+    block_keep_frac: float = 0.5,
+    tau_gate: float = 0.0,
+    row_weights: Optional[np.ndarray] = None,
+    accumulate: bool = False,
+    out_y: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_swiglu_draft_view_f32", None) if lib is not None else None
+    if fn is None or not (w_gate_handle and w_up_handle and w_down_handle):
+        return None
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    x2 = x.reshape(-1, x.shape[-1])
+    M = int(x2.shape[0])
+    rw = np.ascontiguousarray(row_weights, dtype=np.float32).ravel() if row_weights is not None else None
+    y = np.ascontiguousarray(out_y, dtype=np.float32) if out_y is not None else np.zeros((M, int(x2.shape[1])), dtype=np.float32)
+    rc = int(
+        fn(
+            int(w_gate_handle), int(w_up_handle), int(w_down_handle),
+            x2.ctypes.data, y.ctypes.data, M,
+            int(draft_mode), ctypes.c_float(block_keep_frac), ctypes.c_float(tau_gate),
+            rw.ctypes.data if rw is not None else 0,
+            1 if accumulate else 0,
+        )
+    )
+    return y.reshape(x.shape) if rc == 0 else None
+
+
+def matrix_view_from_buf(buf: bytes | bytearray | memoryview | np.ndarray) -> int:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_matrix_view_from_buf", None) if lib is not None else None
+    if fn is None:
+        return 0
+    arr = _as_readonly_u8(buf)
+    return int(fn(arr.ctypes.data, int(arr.size)) or 0)
+
+
+def spec_self_draft_select_layers(
+    layer_cos_drifts: Sequence[float] | np.ndarray,
+    *,
+    keep_ratio: float = 0.5,
+    max_gap: int = 4,
+) -> Optional[list[int]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_spec_self_draft_select_layers", None) if lib is not None else None
+    if fn is None:
+        return None
+    drifts = np.ascontiguousarray(layer_cos_drifts, dtype=np.float32).ravel()
+    n = int(drifts.size)
+    if n == 0:
+        return []
+    out_sel = np.empty(n, dtype=np.uint32)
+    out_cnt = ctypes.c_uint32(0)
+    rc = int(
+        fn(
+            drifts.ctypes.data, n, ctypes.c_float(keep_ratio),
+            int(max_gap), out_sel.ctypes.data, ctypes.byref(out_cnt),
+        )
+    )
+    if rc != 0:
+        return None
+    return [int(x) for x in out_sel[: int(out_cnt.value)].tolist()]
+
+
+def spec_verify_tree_exact_v2_f32(
+    tree_buf: NexusSpecTreeV2BufC,
+    logits_f32: np.ndarray,
+    *,
+    temperature: float = 0.0,
+    rng_seed: int = 0,
+) -> Optional[tuple[list[int], list[int]]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_spec_verify_tree_exact_v2_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    lg = np.ascontiguousarray(logits_f32, dtype=np.float32)
+    if lg.ndim != 2 or int(lg.shape[0]) != int(tree_buf.base.num_nodes):
+        return None
+    tls = _get_spec_tls()
+    out_em = tls.out_em
+    out_acc = tls.out_acc
+    em_len = tls.em_len
+    acc_len = tls.acc_len
+    em_len.value = 0
+    acc_len.value = 0
+    rc = int(
+        fn(
+            ctypes.byref(tree_buf), lg.ctypes.data, int(lg.shape[1]),
+            ctypes.c_float(temperature), ctypes.c_uint64(rng_seed),
+            out_em.ctypes.data, ctypes.byref(em_len),
+            out_acc.ctypes.data, ctypes.byref(acc_len),
+        )
+    )
+    if rc != 0:
+        return None
+    return (out_em[: int(em_len.value)].tolist(), out_acc[: int(acc_len.value)].tolist())
+
+
+def spec_verify_tree_exact_v2_batch_f32(
+    tree_bufs: Sequence[NexusSpecTreeV2BufC],
+    logits_list: Sequence[np.ndarray],
+    *,
+    temperature: float = 0.0,
+    rng_seeds: Optional[Sequence[int] | np.ndarray] = None,
+) -> Optional[list[tuple[list[int], list[int]]]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_spec_verify_tree_exact_v2_batch_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    B = len(tree_bufs)
+    if B == 0 or len(logits_list) != B:
+        return None
+    t_ptrs = (ctypes.POINTER(NexusSpecTreeV2BufC) * B)()
+    l_ptrs = (ctypes.c_void_p * B)()
+    keep_lg: list[np.ndarray] = []
+    vocab = int(logits_list[0].shape[1])
+    for i in range(B):
+        t_ptrs[i] = ctypes.pointer(tree_bufs[i])
+        lg = np.ascontiguousarray(logits_list[i], dtype=np.float32)
+        if lg.ndim != 2 or int(lg.shape[0]) != int(tree_bufs[i].base.num_nodes) or int(lg.shape[1]) != vocab:
+            return None
+        keep_lg.append(lg)
+        l_ptrs[i] = ctypes.c_void_p(lg.ctypes.data)
+    seeds_arr = (
+        np.ascontiguousarray(rng_seeds, dtype=np.uint64).ravel()
+        if rng_seeds is not None
+        else np.zeros(B, dtype=np.uint64)
+    )
+    stride = 65
+    out_em = np.empty((B, stride), dtype=np.int32)
+    out_em_len = np.empty(B, dtype=np.uint32)
+    out_acc = np.empty((B, 64), dtype=np.int32)
+    out_acc_len = np.empty(B, dtype=np.uint32)
+    rc = int(
+        fn(
+            ctypes.byref(t_ptrs), ctypes.byref(l_ptrs), B, vocab,
+            ctypes.c_float(temperature), seeds_arr.ctypes.data,
+            out_em.ctypes.data, stride, out_em_len.ctypes.data,
+            out_acc.ctypes.data, out_acc_len.ctypes.data,
+        )
+    )
+    if rc != 0:
+        return None
+    return [
+        (out_em[i, : int(out_em_len[i])].tolist(), out_acc[i, : int(out_acc_len[i])].tolist())
+        for i in range(B)
+    ]
+
+
+def spec_recommend_regime_v2(
+    cfg: NexusSpecGateConfigC,
+    ema_m1_ms: float,
+    ema_verify_ms: float,
+    ema_emitted_tokens: float,
+    *,
+    is_ssm_rollback_capable: bool = False,
+) -> Optional[int]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_spec_recommend_regime_v2", None) if lib is not None else None
+    if fn is None:
+        return None
+    return int(
+        fn(
+            ctypes.byref(cfg),
+            ctypes.c_float(ema_m1_ms),
+            ctypes.c_float(ema_verify_ms),
+            ctypes.c_float(ema_emitted_tokens),
+            1 if is_ssm_rollback_capable else 0,
+        )
+    )
+
+
+def moe_hypervisor_create(
+    slab_path: str | os.PathLike[str],
+    cfg: NexusMoeConfigC,
+    experts: Sequence[NexusMoeExpertDescC],
+    *,
+    gpu_hooks_ptr: int = 0,
+) -> int:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_moe_hypervisor_create", None) if lib is not None else None
+    if fn is None:
+        return 0
+    n_exp = len(experts)
+    arr = (NexusMoeExpertDescC * n_exp)(*experts) if n_exp > 0 else None
+    return int(
+        fn(
+            os.fspath(slab_path).encode("utf-8"),
+            ctypes.byref(cfg),
+            ctypes.byref(arr) if arr is not None else 0,
+            n_exp,
+            gpu_hooks_ptr or 0,
+        )
+        or 0
+    )
+
+
+def moe_hypervisor_destroy(handle: int) -> None:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_moe_hypervisor_destroy", None) if lib is not None else None
+    if handle and fn is not None:
+        fn(int(handle))
+
+
+def moe_register_router_f32(
+    handle: int,
+    layer_id: int,
+    w_router_f32: np.ndarray,
+    *,
+    ffn_norm: Optional[np.ndarray] = None,
+    rms_eps: float = 1e-6,
+) -> int:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_moe_register_router_f32", None) if lib is not None else None
+    if not handle or fn is None:
+        return -1
+    wr = np.ascontiguousarray(w_router_f32, dtype=np.float32)
+    nm = np.ascontiguousarray(ffn_norm, dtype=np.float32).ravel() if ffn_norm is not None else None
+    return int(
+        fn(int(handle), int(layer_id), wr.ctypes.data, nm.ctypes.data if nm is not None else 0, ctypes.c_float(rms_eps))
+    )
+
+
+def moe_prefetch_lookahead_f32(
+    handle: int,
+    target_layer: int,
+    step_id: int,
+    h_mid_f32: np.ndarray,
+    *,
+    max_predicted: int = 16,
+) -> Optional[list[int]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_moe_prefetch_lookahead_f32", None) if lib is not None else None
+    if not handle or fn is None:
+        return None
+    hm = np.ascontiguousarray(h_mid_f32, dtype=np.float32)
+    M = int(hm.shape[0]) if hm.ndim >= 2 else 1
+    out_ids = np.empty(max(1, int(max_predicted)), dtype=np.uint32)
+    out_n = ctypes.c_uint32(0)
+    rc = int(
+        fn(int(handle), int(target_layer), int(step_id), hm.ctypes.data, M, out_ids.ctypes.data, ctypes.byref(out_n))
+    )
+    if rc != 0:
+        return None
+    return [int(x) for x in out_ids[: min(int(out_n.value), out_ids.size)].tolist()]
+
+
+def moe_prefetch_experts(
+    handle: int,
+    layer_id: int,
+    step_id: int,
+    expert_ids: Sequence[int] | np.ndarray,
+) -> int:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_moe_prefetch_experts", None) if lib is not None else None
+    if not handle or fn is None:
+        return -1
+    ids = np.ascontiguousarray(expert_ids, dtype=np.uint32).ravel()
+    return int(fn(int(handle), int(layer_id), int(step_id), ids.ctypes.data if ids.size else 0, int(ids.size)))
+
+
+def moe_forward_layer_f32(
+    handle: int,
+    layer_id: int,
+    step_id: int,
+    x_f32: np.ndarray,
+    topk_ids: np.ndarray,
+    topk_weights: np.ndarray,
+    *,
+    out_y: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_moe_forward_layer_f32", None) if lib is not None else None
+    if not handle or fn is None:
+        return None
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    ids = np.ascontiguousarray(topk_ids, dtype=np.uint32)
+    w = np.ascontiguousarray(topk_weights, dtype=np.float32)
+    M, top_k = int(ids.shape[0]), int(ids.shape[1])
+    y = np.ascontiguousarray(out_y, dtype=np.float32) if out_y is not None else np.zeros((M, int(x.shape[-1])), dtype=np.float32)
+    rc = int(
+        fn(int(handle), int(layer_id), int(step_id), x.ctypes.data, M, ids.ctypes.data, w.ctypes.data, top_k, y.ctypes.data)
+    )
+    return y if rc == 0 else None
+
+
+def moe_get_stats(handle: int) -> Optional[dict[str, int | float]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_moe_get_stats", None) if lib is not None else None
+    if not handle or fn is None:
+        return None
+    st = NexusMoeHypervisorStatsC()
+    fn(int(handle), ctypes.byref(st))
+    return {
+        "tier0_vram_hits": int(st.tier0_vram_hits),
+        "tier1_ram_hits": int(st.tier1_ram_hits),
+        "tier2_disk_faults": int(st.tier2_disk_faults),
+        "prefetch_submitted": int(st.prefetch_submitted),
+        "prefetch_hits": int(st.prefetch_hits),
+        "prefetch_inflight_join": int(st.prefetch_inflight_join),
+        "prefetch_cancelled": int(st.prefetch_cancelled),
+        "wtinylfu_rejections": int(st.wtinylfu_rejections),
+        "vram_promotions": int(st.vram_promotions),
+        "disk_bytes_read": int(st.disk_bytes_read),
+        "disk_stall_ms": float(st.disk_stall_ms),
+        "tier0_bytes_used": int(st.tier0_bytes_used),
+        "tier1_bytes_used": int(st.tier1_bytes_used),
+    }
+
+
+def ggml_try_q4_0_4x4_ffn_full_f32(
+    w_gate_4x4: bytes | bytearray | memoryview | np.ndarray,
+    w_up_4x4: bytes | bytearray | memoryview | np.ndarray,
+    w_down_4x4: bytes | bytearray | memoryview | np.ndarray,
+    inter: int,
+    hidden: int,
+    x_f32: np.ndarray,
+    *,
+    act_flags: int = NEXUS_FFN_ACT_FAST_SILU,
+) -> tuple[int, Optional[np.ndarray]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_ggml_try_q4_0_4x4_ffn_full_f32", None) if lib is not None else None
+    if fn is None:
+        return (0, None)
+    wg = _as_readonly_u8(w_gate_4x4)
+    wu = _as_readonly_u8(w_up_4x4)
+    wd = _as_readonly_u8(w_down_4x4)
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    x2 = x.reshape(-1, int(hidden))
+    y = np.empty((int(x2.shape[0]), int(hidden)), dtype=np.float32)
+    rc = int(
+        fn(wg.ctypes.data, wu.ctypes.data, wd.ctypes.data, int(inter), int(hidden), x2.ctypes.data, int(x2.shape[0]), int(act_flags), y.ctypes.data)
+    )
+    return (rc, y.reshape(x.shape) if rc == 1 else None)
+
+
+def ggml_try_moe_grouped_f32(
+    ggml_w_type: int,
+    w_gate_3d: bytes | bytearray | memoryview | np.ndarray,
+    gate_expert_stride_bytes: int,
+    w_up_3d: bytes | bytearray | memoryview | np.ndarray,
+    up_expert_stride_bytes: int,
+    w_down_3d: bytes | bytearray | memoryview | np.ndarray,
+    down_expert_stride_bytes: int,
+    num_experts: int,
+    inter: int,
+    hidden: int,
+    x_f32: np.ndarray,
+    expert_ids: np.ndarray,
+    expert_weights: np.ndarray,
+    *,
+    flags: int = NEXUS_MOE_FLAG_EXACT_SILU,
+) -> tuple[int, Optional[np.ndarray], Optional[dict[str, int]]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_ggml_try_moe_grouped_f32", None) if lib is not None else None
+    if fn is None:
+        return (0, None, None)
+    wg = _as_readonly_u8(w_gate_3d)
+    wu = _as_readonly_u8(w_up_3d)
+    wd = _as_readonly_u8(w_down_3d)
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    e_ids = np.ascontiguousarray(expert_ids, dtype=np.int32)
+    e_w = np.ascontiguousarray(expert_weights, dtype=np.float32)
+    M, top_k = int(e_ids.shape[0]), int(e_ids.shape[1])
+    y = np.zeros((M, int(hidden)), dtype=np.float32)
+    st = NexusMoeGemmStatsC()
+    rc = int(
+        fn(
+            int(ggml_w_type),
+            wg.ctypes.data, int(gate_expert_stride_bytes),
+            wu.ctypes.data, int(up_expert_stride_bytes),
+            wd.ctypes.data, int(down_expert_stride_bytes),
+            int(num_experts), int(inter), int(hidden),
+            x.ctypes.data, e_ids.ctypes.data, e_w.ctypes.data,
+            M, top_k, int(flags), y.ctypes.data, ctypes.byref(st),
+        )
+    )
+    return (rc, y if rc == 1 else None, _unpack_moe_stats(st) if rc == 1 else None)
+
+
+def ggml_try_mla_absorbed_attn_f32(
+    kv_dtype: int,
+    q_nope_f32: np.ndarray,
+    c_kv: np.ndarray,
+    *,
+    q_pe_f32: Optional[np.ndarray] = None,
+    k_pe: Optional[np.ndarray] = None,
+    scale: Optional[float] = None,
+    mask_mode: int = NEXUS_MLA_MASK_CAUSAL,
+    q_positions: Optional[np.ndarray] = None,
+    tree_prefix_len: int = 0,
+    tree_anc_masks: Optional[np.ndarray] = None,
+) -> tuple[int, Optional[np.ndarray]]:
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_ggml_try_mla_absorbed_attn_f32", None) if lib is not None else None
+    if fn is None:
+        return (0, None)
+    qn = np.ascontiguousarray(q_nope_f32, dtype=np.float32)
+    ckv = np.ascontiguousarray(c_kv)
+    num_heads, M, d_c = int(qn.shape[0]), int(qn.shape[1]), int(qn.shape[2])
+    seq_len = int(ckv.shape[0])
+    qp = np.ascontiguousarray(q_pe_f32, dtype=np.float32) if q_pe_f32 is not None else None
+    kp = np.ascontiguousarray(k_pe) if k_pe is not None else None
+    d_rope = int(qp.shape[2]) if qp is not None else (int(kp.shape[1]) if kp is not None else 0)
+    eff_scale = float(scale) if scale is not None else float(1.0 / np.sqrt(float(max(1, d_c + d_rope))))
+    qpos = np.ascontiguousarray(q_positions, dtype=np.int64).ravel() if q_positions is not None else None
+    anc = np.ascontiguousarray(tree_anc_masks, dtype=np.uint64).ravel() if tree_anc_masks is not None else None
+    out = np.empty((num_heads, M, d_c), dtype=np.float32)
+    rc = int(
+        fn(
+            int(kv_dtype),
+            qn.ctypes.data,
+            qp.ctypes.data if qp is not None else 0,
+            ckv.ctypes.data,
+            kp.ctypes.data if kp is not None else 0,
+            num_heads, M, seq_len, d_c, d_rope,
+            ctypes.c_float(eff_scale), int(mask_mode),
+            qpos.ctypes.data if qpos is not None else 0,
+            int(tree_prefix_len),
+            anc.ctypes.data if anc is not None else 0,
+            out.ctypes.data,
+        )
+    )
+    return (rc, out if rc == 1 else None)
+
+
 def sam_len(handle: int) -> int:
     lib = load_core_lib()
     if not handle or lib is None or not hasattr(lib, "nexus_sam_len"):
@@ -9373,6 +10701,167 @@ class NexusCloudHandle:
             raise RuntimeError("nexus_gpu_p2p_copy_buf is unavailable")
         return bool(
             fn(self._handle, int(dst_gpu_idx), int(dst_buf), int(src_gpu_idx), int(src_buf), int(nbytes))
+        )
+
+    def gpu_finish(self) -> None:
+        """Synchronize all active GPU command queues (wraps `nexus_gpu_finish`)."""
+        fn = getattr(self._lib, "nexus_gpu_finish", None)
+        if fn is not None and self._handle:
+            fn(self._handle)
+
+    def create_u32_buffer(
+        self,
+        count: int,
+        init_or_null: Optional[Sequence[int] | np.ndarray] = None,
+    ) -> int:
+        fn = getattr(self._lib, "nexus_gpu_create_u32_buffer", None)
+        if fn is None:
+            raise RuntimeError("nexus_gpu_create_u32_buffer is unavailable")
+        arr = np.ascontiguousarray(init_or_null, dtype=np.uint32).ravel() if init_or_null is not None else None
+        return int(fn(self._handle, int(count), arr.ctypes.data if (arr is not None and arr.size > 0) else 0))
+
+    def write_u32_buffer(
+        self,
+        buf_id: int,
+        offset: int,
+        src: Sequence[int] | np.ndarray,
+        count: Optional[int] = None,
+    ) -> int:
+        fn = getattr(self._lib, "nexus_gpu_write_u32_buffer", None)
+        if fn is None:
+            raise RuntimeError("nexus_gpu_write_u32_buffer is unavailable")
+        arr = np.ascontiguousarray(src, dtype=np.uint32).ravel()
+        n = int(count) if count is not None else int(arr.size)
+        return int(fn(self._handle, int(buf_id), int(offset), arr.ctypes.data if n > 0 else 0, n))
+
+    def destroy_u32_buffer(self, buf_id: int) -> None:
+        fn = getattr(self._lib, "nexus_gpu_destroy_u32_buffer", None)
+        if fn is not None and self._handle and buf_id:
+            fn(self._handle, int(buf_id))
+
+    def decode_layers_batch_dev(
+        self,
+        layers: Sequence[NexusGpuTransformerLayerDescC],
+        ws: NexusGpuTransformerWorkDescC,
+        M_tokens: int,
+        pos_start: int = 0,
+        *,
+        d_pos_ids_u32: int = 0,
+        d_tree_mask_u32: int = 0,
+        flags: int = 0,
+    ) -> int:
+        fn = getattr(self._lib, "nexus_gpu_decode_layers_batch_dev", None)
+        if fn is None:
+            raise RuntimeError("nexus_gpu_decode_layers_batch_dev is unavailable")
+        n = len(layers)
+        if n == 0:
+            return 0
+        arr = (NexusGpuTransformerLayerDescC * n)(*layers)
+        return int(
+            fn(
+                self._handle, ctypes.byref(arr), n, ctypes.byref(ws),
+                int(M_tokens), int(pos_start), int(d_pos_ids_u32), int(d_tree_mask_u32), int(flags),
+            )
+        )
+
+    def spec_verify_forward(
+        self,
+        layers: Sequence[NexusGpuTransformerLayerDescC],
+        ws: NexusGpuTransformerWorkDescC,
+        x_host_f32: np.ndarray,
+        pos_start: int = 0,
+        *,
+        pos_ids: Optional[Sequence[int] | np.ndarray] = None,
+        tree_mask: Optional[Sequence[int] | np.ndarray] = None,
+        flags: int = 0,
+        return_logits: bool = True,
+        return_ids: bool = True,
+    ) -> tuple[int, Optional[np.ndarray], Optional[np.ndarray]]:
+        fn = getattr(self._lib, "nexus_gpu_spec_verify_forward", None)
+        if fn is None:
+            raise RuntimeError("nexus_gpu_spec_verify_forward is unavailable")
+        n = len(layers)
+        arr = (NexusGpuTransformerLayerDescC * n)(*layers)
+        x = np.ascontiguousarray(x_host_f32, dtype=np.float32)
+        M = int(x.reshape(-1, int(ws.H)).shape[0])
+        p_arr = np.ascontiguousarray(pos_ids, dtype=np.uint32).ravel() if pos_ids is not None else None
+        tm_arr = np.ascontiguousarray(tree_mask, dtype=np.uint32).ravel() if tree_mask is not None else None
+        out_logits = np.empty((M, int(ws.V)), dtype=np.float32) if return_logits else None
+        out_ids = np.empty(M, dtype=np.int32) if return_ids else None
+        rc = int(
+            fn(
+                self._handle, ctypes.byref(arr), n, ctypes.byref(ws),
+                M, int(pos_start), x.ctypes.data,
+                p_arr.ctypes.data if p_arr is not None else 0,
+                tm_arr.ctypes.data if tm_arr is not None else 0,
+                int(flags),
+                out_logits.ctypes.data if out_logits is not None else 0,
+                out_ids.ctypes.data if out_ids is not None else 0,
+            )
+        )
+        return (rc, out_logits, out_ids)
+
+    def mla_attend_dev(
+        self,
+        d_q_nope: int,
+        d_q_pe: int,
+        d_ckv: int,
+        d_kpe: int,
+        d_out: int,
+        M: int,
+        pos_start: int,
+        n_heads: int,
+        d_latent: int,
+        d_rope: int,
+        max_seq: int,
+        scale: float,
+        *,
+        d_tree_mask_u32: int = 0,
+        io_bf16: bool = False,
+    ) -> int:
+        fn = getattr(self._lib, "nexus_gpu_mla_attend_dev", None)
+        if fn is None:
+            raise RuntimeError("nexus_gpu_mla_attend_dev is unavailable")
+        return int(
+            fn(
+                self._handle, int(d_q_nope), int(d_q_pe), int(d_ckv), int(d_kpe), int(d_out),
+                int(M), int(pos_start), int(n_heads), int(d_latent), int(d_rope), int(max_seq),
+                ctypes.c_float(scale), int(d_tree_mask_u32), 1 if io_bf16 else 0,
+            )
+        )
+
+    def moe_grouped_ffn_dev(
+        self,
+        gate_stack_tid: int,
+        up_stack_tid: int,
+        down_stack_tid: int,
+        d_x: int,
+        d_y: int,
+        d_expert_ids: int,
+        d_expert_offsets: int,
+        d_token_idx: int,
+        d_tok_assign_idx: int,
+        d_routing_weights: int,
+        M: int,
+        H: int,
+        F: int,
+        n_active_experts: int,
+        top_k: int,
+        max_toks_per_expert: int,
+        *,
+        add_to_y: bool = False,
+    ) -> int:
+        fn = getattr(self._lib, "nexus_gpu_moe_grouped_ffn_dev", None)
+        if fn is None:
+            raise RuntimeError("nexus_gpu_moe_grouped_ffn_dev is unavailable")
+        return int(
+            fn(
+                self._handle, int(gate_stack_tid), int(up_stack_tid), int(down_stack_tid),
+                int(d_x), int(d_y), int(d_expert_ids), int(d_expert_offsets),
+                int(d_token_idx), int(d_tok_assign_idx), int(d_routing_weights),
+                int(M), int(H), int(F), int(n_active_experts), int(top_k),
+                int(max_toks_per_expert), 1 if add_to_y else 0,
+            )
         )
 
     def __del__(self) -> None:

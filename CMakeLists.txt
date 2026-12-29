@@ -23,6 +23,7 @@ set(NEXUS_CORE_SOURCES
     native/nexus_ggml_bridge.cpp
     native/nexus_sam.cpp
     native/nexus_vision.cpp
+    native/nexus_moe_hypervisor.cpp
 )
 
 if(NEXUS_BUILD_STATIC)

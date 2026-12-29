@@ -2057,4 +2057,394 @@ NEXUS_API int32_t nexus_spec_verify_tree_exact_batch_f32(
     return 0;
 }
 
+/* ============================================================================
+ * NEXUS v41.0 TITAN: Self-Spec Layer Selector & Exact Verifier v2 (KL == 0)
+ * ============================================================================ */
+
+NEXUS_API int32_t nexus_spec_self_draft_select_layers(
+    const float* layer_cos_drifts,
+    uint32_t num_layers,
+    float keep_ratio,
+    uint32_t max_gap,
+    uint32_t* out_selected_layers,
+    uint32_t* out_count
+) {
+    if (!layer_cos_drifts || !out_selected_layers || !out_count || num_layers == 0u) return -1;
+    if (num_layers == 1u) {
+        out_selected_layers[0] = 0u;
+        *out_count = 1u;
+        return 0;
+    }
+    if (num_layers == 2u) {
+        out_selected_layers[0] = 0u;
+        out_selected_layers[1] = 1u;
+        *out_count = 2u;
+        return 0;
+    }
+    float kr = keep_ratio;
+    if (!std::isfinite(kr) || kr < 0.0f) kr = 0.5f;
+    if (kr > 1.0f) kr = 1.0f;
+    uint32_t target = static_cast<uint32_t>(std::ceil(static_cast<double>(num_layers) * static_cast<double>(kr)));
+    if (target < 2u) target = 2u;
+    if (target > num_layers) target = num_layers;
+
+    std::vector<uint8_t> sel(num_layers, 0u);
+    sel[0] = 1u;
+    sel[num_layers - 1u] = 1u;
+    uint32_t cur_cnt = 2u;
+
+    std::vector<uint32_t> interior;
+    interior.reserve(num_layers - 2u);
+    for (uint32_t l = 1u; l + 1u < num_layers; ++l) interior.push_back(l);
+    std::sort(interior.begin(), interior.end(), [&](uint32_t a, uint32_t b) noexcept {
+        if (layer_cos_drifts[a] != layer_cos_drifts[b]) return layer_cos_drifts[a] > layer_cos_drifts[b];
+        return a < b;
+    });
+    for (uint32_t l : interior) {
+        if (cur_cnt >= target) break;
+        sel[l] = 1u;
+        ++cur_cnt;
+    }
+
+    // Enforce max_gap between consecutive kept layers by inserting midpoints.
+    if (max_gap > 0u) {
+        bool inserted = true;
+        while (inserted) {
+            inserted = false;
+            uint32_t prev = 0u;
+            for (uint32_t l = 1u; l < num_layers; ++l) {
+                if (!sel[l]) continue;
+                if (l - prev > max_gap) {
+                    const uint32_t mid = prev + (l - prev) / 2u;
+                    if (!sel[mid]) {
+                        sel[mid] = 1u;
+                        ++cur_cnt;
+                        inserted = true;
+                    }
+                }
+                prev = l;
+            }
+        }
+    }
+
+    uint32_t out_n = 0u;
+    for (uint32_t l = 0u; l < num_layers; ++l) {
+        if (sel[l]) out_selected_layers[out_n++] = l;
+    }
+    *out_count = out_n;
+    return 0;
+}
+
+static inline void apply_sampling_trunc_exact_v2(
+    double* probs,
+    uint32_t vocab,
+    uint32_t top_k,
+    float top_p,
+    float min_p
+) noexcept {
+    const bool do_k = (top_k > 0u && top_k < vocab);
+    const bool do_p = (std::isfinite(top_p) && top_p > 0.0f && top_p < 1.0f);
+    const bool do_m = (std::isfinite(min_p) && min_p > 0.0f);
+    if (!do_k && !do_p && !do_m) return;
+
+    if (do_m) {
+        double pmax = 0.0;
+        for (uint32_t v = 0u; v < vocab; ++v) {
+            if (probs[v] > pmax) pmax = probs[v];
+        }
+        const double thresh = static_cast<double>(min_p) * pmax;
+        for (uint32_t v = 0u; v < vocab; ++v) {
+            if (probs[v] < thresh) probs[v] = 0.0;
+        }
+    }
+
+    if (do_k || do_p) {
+        thread_local std::vector<uint32_t> tl_ord;
+        tl_ord.clear();
+        tl_ord.reserve(vocab);
+        for (uint32_t v = 0u; v < vocab; ++v) {
+            if (probs[v] > 0.0) tl_ord.push_back(v);
+        }
+        if (!tl_ord.empty()) {
+            const size_t n_nz = tl_ord.size();
+            const size_t keep_k = do_k ? (std::min)(static_cast<size_t>(top_k), n_nz) : n_nz;
+            if (do_k && keep_k < n_nz) {
+                std::partial_sort(tl_ord.begin(), tl_ord.begin() + keep_k, tl_ord.end(),
+                                  [&](uint32_t a, uint32_t b) noexcept {
+                                      return (probs[a] != probs[b]) ? (probs[a] > probs[b]) : (a < b);
+                                  });
+                for (size_t i = keep_k; i < n_nz; ++i) probs[tl_ord[i]] = 0.0;
+                tl_ord.resize(keep_k);
+            } else if (do_p) {
+                std::sort(tl_ord.begin(), tl_ord.end(), [&](uint32_t a, uint32_t b) noexcept {
+                    return (probs[a] != probs[b]) ? (probs[a] > probs[b]) : (a < b);
+                });
+            }
+            if (do_p) {
+                double tot = 0.0;
+                for (uint32_t idx : tl_ord) tot += probs[idx];
+                const double cutoff = static_cast<double>(top_p) * tot;
+                double cum = 0.0;
+                size_t cut = tl_ord.size();
+                for (size_t i = 0u; i < tl_ord.size(); ++i) {
+                    cum += probs[tl_ord[i]];
+                    if (cum >= cutoff) { cut = i + 1u; break; }
+                }
+                for (size_t i = cut; i < tl_ord.size(); ++i) probs[tl_ord[i]] = 0.0;
+            }
+        }
+    }
+
+    double sum = 0.0;
+    for (uint32_t v = 0u; v < vocab; ++v) sum += probs[v];
+    if (sum > 0.0) {
+        const double inv = 1.0 / sum;
+        for (uint32_t v = 0u; v < vocab; ++v) probs[v] *= inv;
+    }
+}
+
+NEXUS_API int32_t nexus_spec_verify_tree_exact_v2_f32(
+    const NexusSpecTreeV2Buf* tree,
+    const float* logits_f32,
+    uint32_t vocab,
+    float temperature,
+    uint64_t rng_seed,
+    int32_t* out_emitted,
+    uint32_t* out_emitted_len,
+    int32_t* out_accepted_nodes,
+    uint32_t* out_accepted_len
+) {
+    if (!tree || !logits_f32 || !out_emitted || !out_emitted_len ||
+        !out_accepted_nodes || !out_accepted_len ||
+        tree->base.num_nodes == 0u || tree->base.num_nodes > 64u || vocab == 0u) {
+        return -1;
+    }
+    const NexusSpecTreeBuf& base = tree->base;
+    if (temperature <= 0.0f) {
+        return nexus_spec_verify_tree_greedy_f32(
+            base.parents, base.token_ids, base.num_nodes,
+            logits_f32, vocab,
+            out_emitted, out_emitted_len,
+            out_accepted_nodes, out_accepted_len);
+    }
+
+    int32_t head[64], tail[64], next_sib[64];
+    for (uint32_t i = 0u; i < base.num_nodes; ++i) {
+        head[i] = -1; tail[i] = -1; next_sib[i] = -1;
+    }
+    for (uint32_t i = 1u; i < base.num_nodes; ++i) {
+        const int32_t p = base.parents[i];
+        if (p < 0 || static_cast<uint32_t>(p) >= i) return -1;
+        if (head[p] < 0) { head[p] = static_cast<int32_t>(i); tail[p] = static_cast<int32_t>(i); }
+        else { next_sib[tail[p]] = static_cast<int32_t>(i); tail[p] = static_cast<int32_t>(i); }
+    }
+
+    double stack_probs[4096];
+    double* probs = stack_probs;
+    static thread_local std::vector<double> tls_probs;
+    if (vocab > 4096u) {
+        try {
+            if (tls_probs.size() < vocab) tls_probs.resize(vocab);
+            probs = tls_probs.data();
+        } catch (...) {
+            return -2;
+        }
+    }
+
+    auto fill_target_row = [&](const float* row, double inv_t) noexcept -> double {
+        double max_z = static_cast<double>(row[0]) * inv_t;
+        for (uint32_t v = 1u; v < vocab; ++v) {
+            const double z = static_cast<double>(row[v]) * inv_t;
+            if (z > max_z) max_z = z;
+        }
+        double sum_e = 0.0;
+        for (uint32_t v = 0u; v < vocab; ++v) {
+            const double z = static_cast<double>(row[v]) * inv_t - max_z;
+            const double e = (z <= -745.0) ? 0.0 : std::exp(z);
+            probs[v] = e;
+            sum_e += e;
+        }
+        const double inv_s = (sum_e > 0.0) ? (1.0 / sum_e) : 0.0;
+        for (uint32_t v = 0u; v < vocab; ++v) probs[v] *= inv_s;
+        apply_sampling_trunc_exact_v2(probs, vocab, tree->top_k, tree->top_p, tree->min_p);
+        double norm_s = 0.0;
+        for (uint32_t v = 0u; v < vocab; ++v) norm_s += probs[v];
+        return norm_s;
+    };
+
+    const double inv_t = 1.0 / (std::max)(static_cast<double>(temperature), 1e-6);
+    uint64_t rng_state = (rng_seed == 0ull) ? 0x243F6A8885A308D3ull : rng_seed;
+
+    uint32_t acc_len = 0u;
+    uint32_t em_len = 0u;
+    int32_t cur = 0;
+    out_accepted_nodes[acc_len++] = 0;
+
+    while (em_len < base.num_nodes + 1u) {
+        const float* row = logits_f32 + static_cast<size_t>(cur) * static_cast<size_t>(vocab);
+        double total_mass = fill_target_row(row, inv_t);
+        if (total_mass <= 0.0) {
+            out_emitted[em_len++] = argmax_f32_exact(row, vocab);
+            break;
+        }
+
+        // Exact O(S) running residual scale trick for mixed Type-1 (point-mass) & Type-2 (sparse top-S) children:
+        // Wait: when processing a node with children, if a child is Type-2 (is_sparse_dist[ch] != 0)
+        // we compute exact Leviathan accept probability min(1, p_eff(x) / q(x)) and update residual
+        // scale factor in O(S) touching ONLY <= 64 entries of probs[]!
+        double rem_mass = total_mass;
+        int32_t accepted_child = -1;
+        bool need_fallback_residual_norm = false;
+
+        for (int32_t ch = head[cur]; ch >= 0; ch = next_sib[ch]) {
+            const int32_t x = base.token_ids[ch];
+            if (x < 0 || static_cast<uint32_t>(x) >= vocab) continue;
+            if (tree->is_sparse_dist[ch] != 0u && tree->top_s[ch] > 0u) {
+                const uint32_t S = (std::min)(static_cast<uint32_t>(tree->top_s[ch]), 64u);
+                const int32_t* d_ids = tree->draft_top_ids + static_cast<size_t>(ch) * 64u;
+                const float* d_pr = tree->draft_top_probs + static_cast<size_t>(ch) * 64u;
+
+                double q_sum = 0.0;
+                double q_x = 0.0;
+                for (uint32_t si = 0u; si < S; ++si) {
+                    const int32_t tid = d_ids[si];
+                    const double qv = (std::isfinite(d_pr[si]) && d_pr[si] > 0.0f) ? static_cast<double>(d_pr[si]) : 0.0;
+                    if (tid < 0 || static_cast<uint32_t>(tid) >= vocab || qv <= 0.0) continue;
+                    q_sum += qv;
+                    if (tid == x) q_x += qv;
+                }
+                if (q_sum <= 1e-15 || q_x <= 0.0) {
+                    // Invalid/zero draft mass on x -> treat as point-mass check (strict KL == 0).
+                    const double px = probs[static_cast<uint32_t>(x)];
+                    if (px <= 0.0) continue;
+                    const double alpha = (rem_mass <= 1e-15) ? 1.0 : (std::min)(1.0, px / rem_mass);
+                    if (rng_uniform_f64(rng_state) < alpha) {
+                        accepted_child = ch;
+                        out_emitted[em_len++] = x;
+                        break;
+                    }
+                    rem_mass = (std::max)(0.0, rem_mass - px);
+                    probs[static_cast<uint32_t>(x)] = 0.0;
+                    if (rem_mass <= 1e-15) break;
+                    continue;
+                }
+
+                // Exact sparse Type-2 verification against normalized residual target p_rem(v) = probs[v] / rem_mass:
+                //   Accept probability = min(1, p_rem(x) / q_norm(x)).
+                //   On reject: residual distribution is max(0, p_rem(v) - q_norm(v)), touching ONLY the <= 64 sparse IDs
+                //   plus a single double factor `scale = rem_mass`!
+                const double inv_q = 1.0 / q_sum;
+                const double q_x_norm = q_x * inv_q;
+                const double p_x_rem = (rem_mass > 1e-15) ? (probs[static_cast<uint32_t>(x)] / rem_mass) : 0.0;
+                const double accept_p = (p_x_rem >= q_x_norm) ? 1.0 : (p_x_rem / q_x_norm);
+                if (rng_uniform_f64(rng_state) < accept_p) {
+                    accepted_child = ch;
+                    out_emitted[em_len++] = x;
+                    break;
+                }
+                // Update ONLY the <= 64 sparse entries in probs[] for exact residual max(0, p_rem - q_norm).
+                double sub_total = 0.0;
+                for (uint32_t si = 0u; si < S; ++si) {
+                    const int32_t tid = d_ids[si];
+                    const double qv = (std::isfinite(d_pr[si]) && d_pr[si] > 0.0f) ? (static_cast<double>(d_pr[si]) * inv_q) : 0.0;
+                    if (tid < 0 || static_cast<uint32_t>(tid) >= vocab || qv <= 0.0) continue;
+                    const double old_p = probs[static_cast<uint32_t>(tid)];
+                    const double delta = (std::min)(old_p, qv * rem_mass);
+                    probs[static_cast<uint32_t>(tid)] = old_p - delta;
+                    sub_total += delta;
+                }
+                rem_mass = (std::max)(0.0, rem_mass - sub_total);
+                need_fallback_residual_norm = true;
+                if (rem_mass <= 1e-15) break;
+            } else {
+                // Type-1: exact without-replacement point-mass rejection sampling.
+                const double px = probs[static_cast<uint32_t>(x)];
+                if (px <= 0.0) continue;
+                const double qx = (rem_mass <= 1e-15) ? 1.0 : (std::min)(1.0, px / rem_mass);
+                if (rng_uniform_f64(rng_state) < qx) {
+                    accepted_child = ch;
+                    out_emitted[em_len++] = x;
+                    break;
+                }
+                rem_mass = (std::max)(0.0, rem_mass - px);
+                probs[static_cast<uint32_t>(x)] = 0.0;
+                if (rem_mass <= 1e-15) break;
+            }
+        }
+
+        if (accepted_child >= 0 && acc_len < base.num_nodes) {
+            out_accepted_nodes[acc_len++] = accepted_child;
+            cur = accepted_child;
+            continue;
+        }
+
+        // Bonus draw from exact residual distribution probs / rem_mass
+        (void)need_fallback_residual_norm;
+        int32_t bonus = 0;
+        if (rem_mass <= 1e-15) {
+            (void)fill_target_row(row, inv_t);
+            const double target = rng_uniform_f64(rng_state);
+            double cdf = 0.0;
+            for (uint32_t v = 0u; v < vocab; ++v) {
+                cdf += probs[v];
+                bonus = static_cast<int32_t>(v);
+                if (cdf >= target) break;
+            }
+        } else {
+            const double target = rng_uniform_f64(rng_state) * rem_mass;
+            double cdf = 0.0;
+            for (uint32_t v = 0u; v < vocab; ++v) {
+                const double pv = probs[v];
+                if (pv <= 0.0) continue;
+                cdf += pv;
+                bonus = static_cast<int32_t>(v);
+                if (cdf >= target) break;
+            }
+        }
+        out_emitted[em_len++] = bonus;
+        break;
+    }
+
+    *out_emitted_len = em_len;
+    *out_accepted_len = acc_len;
+    return 0;
+}
+
+NEXUS_API int32_t nexus_spec_verify_tree_exact_v2_batch_f32(
+    const NexusSpecTreeV2Buf* const* trees,
+    const float* const* logits_f32,
+    uint32_t batch_size,
+    uint32_t vocab,
+    float temperature,
+    const uint64_t* rng_seeds,
+    int32_t* out_emitted_flat,
+    uint32_t out_stride,
+    uint32_t* out_emitted_lens,
+    int32_t* out_accepted_flat,
+    uint32_t* out_accepted_lens
+) {
+    if (batch_size == 0u) return 0;
+    if (!trees || !logits_f32 || vocab == 0u || !out_emitted_flat ||
+        !out_emitted_lens || !out_accepted_flat || !out_accepted_lens || out_stride == 0u) {
+        return -1;
+    }
+    for (uint32_t b = 0u; b < batch_size; ++b) {
+        const NexusSpecTreeV2Buf* tr = trees[b];
+        const float* lg = logits_f32[b];
+        if (!tr || !lg || tr->base.num_nodes == 0u || tr->base.num_nodes > 64u ||
+            out_stride < tr->base.num_nodes + 1u) {
+            return -1;
+        }
+        const uint64_t seed = rng_seeds ? rng_seeds[b] : 0ull;
+        const int32_t rc = nexus_spec_verify_tree_exact_v2_f32(
+            tr, lg, vocab, temperature, seed,
+            out_emitted_flat + static_cast<size_t>(b) * static_cast<size_t>(out_stride),
+            &out_emitted_lens[b],
+            out_accepted_flat + static_cast<size_t>(b) * 64u,
+            &out_accepted_lens[b]);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
 } // extern "C"

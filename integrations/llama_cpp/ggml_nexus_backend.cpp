@@ -264,6 +264,140 @@ int32_t ggml_nexus_spec_should_disable(
     return (nexus_spec_recommend_draft_len(cfg, ema_m1_ms, ema_verify_ms, ema_emitted_tokens) == 0) ? 1 : 0;
 }
 
+int32_t ggml_nexus_try_q4_0_4x4_ffn_full(
+    const void* w_gate_4x4,
+    const void* w_up_4x4,
+    const void* w_down_4x4,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t act_flags,
+    float* out_y_f32
+) {
+    return nexus_ggml_try_q4_0_4x4_ffn_full_f32(
+        w_gate_4x4, w_up_4x4, w_down_4x4, inter, hidden, x_f32, M, act_flags, out_y_f32);
+}
+
+int32_t ggml_nexus_try_moe_grouped_f32(
+    int32_t ggml_w_type,
+    const void* w_gate_3d,
+    uint64_t gate_expert_stride_bytes,
+    const void* w_up_3d,
+    uint64_t up_expert_stride_bytes,
+    const void* w_down_3d,
+    uint64_t down_expert_stride_bytes,
+    uint32_t num_experts,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t flags,
+    float* out_y_f32,
+    NexusMoeGemmStats* out_stats_or_null
+) {
+    return nexus_ggml_try_moe_grouped_f32(
+        ggml_w_type, w_gate_3d, gate_expert_stride_bytes,
+        w_up_3d, up_expert_stride_bytes, w_down_3d, down_expert_stride_bytes,
+        num_experts, inter, hidden, x_f32, expert_ids, expert_weights,
+        M, top_k, flags, out_y_f32, out_stats_or_null);
+}
+
+int32_t ggml_nexus_try_moe_grouped_bf16x_f32(
+    const NexusMatrixHandle* const* w_gate,
+    const NexusMatrixHandle* const* w_up,
+    const NexusMatrixHandle* const* w_down,
+    uint32_t num_experts,
+    const float* x_f32,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t flags,
+    float* out_y_f32,
+    NexusMoeGemmStats* out_stats_or_null
+) {
+    if (!w_gate || !w_up || !w_down || !x_f32 || !expert_ids || !expert_weights || !out_y_f32 ||
+        num_experts == 0u || M == 0u || top_k == 0u) {
+        return -1;
+    }
+    const int32_t rc = nexus_moe_grouped_gemm_bf16x_f32(
+        w_gate, w_up, w_down, num_experts, x_f32, expert_ids, expert_weights,
+        M, top_k, flags, out_y_f32, out_stats_or_null);
+    return (rc < 0) ? rc : 1;
+}
+
+int32_t ggml_nexus_try_mla_absorbed_attn_f32(
+    int32_t kv_dtype,
+    const float* q_nope_f32,
+    const float* q_pe_f32_or_null,
+    const void* c_kv,
+    const void* k_pe_or_null,
+    uint32_t num_heads,
+    uint32_t M,
+    uint32_t seq_len,
+    uint32_t d_c,
+    uint32_t d_rope,
+    float scale,
+    int32_t mask_mode,
+    const int64_t* q_positions_or_null,
+    uint32_t tree_prefix_len,
+    const uint64_t* tree_anc_masks_or_null,
+    float* out_lat_f32
+) {
+    return nexus_ggml_try_mla_absorbed_attn_f32(
+        kv_dtype, q_nope_f32, q_pe_f32_or_null, c_kv, k_pe_or_null,
+        num_heads, M, seq_len, d_c, d_rope, scale, mask_mode,
+        q_positions_or_null, tree_prefix_len, tree_anc_masks_or_null, out_lat_f32);
+}
+
+int32_t ggml_nexus_try_gemm_draft_view_bf16x(
+    const NexusMatrixHandle* h,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M,
+    uint32_t draft_mode,
+    float block_keep_frac
+) {
+    if (!h || !x_f32 || !y_f32 || M == 0u) return -1;
+    const int32_t rc = nexus_gemm_draft_view_f32(h, x_f32, y_f32, M, draft_mode, block_keep_frac);
+    return (rc < 0) ? rc : 1;
+}
+
+int32_t ggml_nexus_try_swiglu_draft_view_bf16x(
+    const NexusMatrixHandle* w_gate,
+    const NexusMatrixHandle* w_up,
+    const NexusMatrixHandle* w_down,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M,
+    uint32_t draft_mode,
+    float block_keep_frac,
+    float tau_gate,
+    const float* row_weights_or_null,
+    int32_t accumulate
+) {
+    if (!w_gate || !w_up || !w_down || !x_f32 || !y_f32 || M == 0u) return -1;
+    const int32_t rc = nexus_swiglu_draft_view_f32(
+        w_gate, w_up, w_down, x_f32, y_f32, M,
+        draft_mode, block_keep_frac, tau_gate, row_weights_or_null, accumulate);
+    return (rc < 0) ? rc : 1;
+}
+
+int32_t ggml_nexus_spec_recommend_regime_v2(
+    const NexusSpecGateConfig* cfg,
+    float ema_m1_ms,
+    float ema_verify_ms,
+    float ema_emitted_tokens,
+    int32_t is_ssm_rollback_capable
+) {
+    return nexus_spec_recommend_regime_v2(
+        cfg, ema_m1_ms, ema_verify_ms, ema_emitted_tokens, is_ssm_rollback_capable);
+}
+
 } /* extern "C" */
 
 #ifdef NEXUS_WITH_GGML_HEADERS
@@ -487,6 +621,45 @@ static enum ggml_status nexus_backend_graph_compute(ggml_backend_t /*backend*/, 
         struct ggml_tensor* node = cgraph->nodes[i];
         if (!node || ggml_is_empty(node) || node->op == GGML_OP_NONE) {
             continue;
+        }
+        // Pattern 0: 4-node MUL_MAT(W_gate) + MUL_MAT(W_up) + GLU(SWIGLU) + MUL_MAT(W_down) -> single fused call.
+        if (i + 3 < cgraph->n_nodes) {
+            struct ggml_tensor* n0 = node;
+            struct ggml_tensor* n1 = cgraph->nodes[i + 1];
+            struct ggml_tensor* n2 = cgraph->nodes[i + 2];
+            struct ggml_tensor* n3 = cgraph->nodes[i + 3];
+            if (n0 && n1 && n2 && n3 &&
+                nexus_is_q4_0_4x4_mul_mat(n0) &&
+                nexus_is_q4_0_4x4_mul_mat(n1) &&
+                n2->op == GGML_OP_GLU &&
+                ggml_get_glu_op(n2) == GGML_GLU_OP_SWIGLU &&
+                n2->type == GGML_TYPE_F32 &&
+                nexus_is_q4_0_4x4_mul_mat(n3) &&
+                n0->src[1] == n1->src[1] &&
+                n0->src[0]->ne[0] == n1->src[0]->ne[0] &&
+                n0->src[0]->ne[1] == n1->src[0]->ne[1] &&
+                n2->src[0] == n0 && n2->src[1] == n1 &&
+                n3->src[1] == n2 &&
+                n3->src[0]->ne[0] == n0->src[0]->ne[1] &&
+                (n3->src[0]->ne[0] % 32) == 0 &&
+                !nexus_tensor_used_after(cgraph, i + 4, n0) &&
+                !nexus_tensor_used_after(cgraph, i + 4, n1) &&
+                !nexus_tensor_used_after(cgraph, i + 4, n2)) {
+                const uint32_t H = static_cast<uint32_t>(n0->src[0]->ne[0]);
+                const uint32_t I = static_cast<uint32_t>(n0->src[0]->ne[1]);
+                const uint32_t M = static_cast<uint32_t>(n0->src[1]->ne[1]);
+                if (static_cast<uint32_t>(n3->src[0]->ne[1]) == H) {
+                    const int32_t frc = ggml_nexus_try_q4_0_4x4_ffn_full(
+                        n0->src[0]->data, n1->src[0]->data, n3->src[0]->data,
+                        I, H, static_cast<const float*>(n0->src[1]->data), M,
+                        NEXUS_FFN_ACT_FAST_SILU, static_cast<float*>(n3->data));
+                    if (frc <= 0) {
+                        return GGML_STATUS_FAILED;
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
         }
         // Pattern 1: MUL_MAT(W_gate) + MUL_MAT(W_up) + GLU(SWIGLU) -> single fused Q4_0_4X4 call.
         if (i + 2 < cgraph->n_nodes) {

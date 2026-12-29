@@ -493,6 +493,89 @@ static inline void dot_row2_x12_v3_m1_avx2(
     *out1 = hsum256_ps(_mm256_add_ps(b0, b1));
 }
 
+template <bool kZeroEsc>
+static inline void dot_row4_x12_v3_m1_shiftmask_avx2(
+    const uint8_t* r0, uint32_t esc0,
+    const uint8_t* r1, uint32_t esc1,
+    const uint8_t* r2, uint32_t esc2,
+    const uint8_t* r3, uint32_t esc3,
+    __m256i vlut_hi, __m256i vlut_lo,
+    const uint8_t* esc_delta,
+    uint32_t n_blk,
+    const float* x0,
+    float* out0, float* out1, float* out2, float* out3) noexcept {
+    uint32_t ec0 = esc0, ec1 = esc1, ec2 = esc2, ec3 = esc3;
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    const __m256i mask_hi16 = _mm256_set1_epi32(static_cast<int>(0xFFFF0000u));
+    for (uint32_t b = 0u; b < n_blk; ++b) {
+        if ((b & 1u) == 0u && b + 8u < n_blk) {
+            const size_t pfo = static_cast<size_t>(b + 8u) * 48u;
+            _mm_prefetch(reinterpret_cast<const char*>(r0 + pfo), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(r1 + pfo), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(r2 + pfo), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(r3 + pfo), _MM_HINT_T0);
+        }
+        const float* xp = x0 + static_cast<size_t>(b) * 32u;
+        const __m256 q0 = _mm256_loadu_ps(xp + 0);
+        const __m256 q1 = _mm256_loadu_ps(xp + 8);
+        const __m256 lo01 = _mm256_permute2f128_ps(q0, q1, 0x20);
+        const __m256 hi01 = _mm256_permute2f128_ps(q0, q1, 0x31);
+        const __m256 xev0 = _mm256_shuffle_ps(lo01, hi01, 0x88);
+        const __m256 xod0 = _mm256_shuffle_ps(lo01, hi01, 0xDD);
+        const __m256 q2 = _mm256_loadu_ps(xp + 16);
+        const __m256 q3 = _mm256_loadu_ps(xp + 24);
+        const __m256 lo23 = _mm256_permute2f128_ps(q2, q3, 0x20);
+        const __m256 hi23 = _mm256_permute2f128_ps(q2, q3, 0x31);
+        const __m256 xev1 = _mm256_shuffle_ps(lo23, hi23, 0x88);
+        const __m256 xod1 = _mm256_shuffle_ps(lo23, hi23, 0xDD);
+        const size_t off = static_cast<size_t>(b) * 48u;
+        __m256i bf_a, bf_b;
+#define NX_X12_SM_ROW(rptr, ec_v, acc_v) do { \
+    decode_blk32_x12_bf_avx2<kZeroEsc>((rptr) + off, (rptr) + off + 32u, vlut_hi, vlut_lo, esc_delta, (ec_v), bf_a, bf_b); \
+    (acc_v) = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_slli_epi32(bf_a, 16)), xev0, (acc_v)); \
+    (acc_v) = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_and_si256(bf_a, mask_hi16)), xod0, (acc_v)); \
+    (acc_v) = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_slli_epi32(bf_b, 16)), xev1, (acc_v)); \
+    (acc_v) = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_and_si256(bf_b, mask_hi16)), xod1, (acc_v)); \
+} while (0)
+        NX_X12_SM_ROW(r0, ec0, a0);
+        NX_X12_SM_ROW(r1, ec1, a1);
+        NX_X12_SM_ROW(r2, ec2, a2);
+        NX_X12_SM_ROW(r3, ec3, a3);
+#undef NX_X12_SM_ROW
+    }
+    *out0 = hsum256_ps(a0);
+    *out1 = hsum256_ps(a1);
+    *out2 = hsum256_ps(a2);
+    *out3 = hsum256_ps(a3);
+}
+
+template <bool kZeroEsc>
+static inline void decode_k_tile_u16_v3_avx2(
+    const uint8_t* blk_row,
+    __m256i vlut_hi,
+    __m256i vlut_lo,
+    const uint8_t* esc_delta,
+    uint32_t& ec,
+    uint32_t b0,
+    uint32_t bc,
+    uint16_t* dst) noexcept {
+    for (uint32_t j = 0u; j < bc; ++j) {
+        const uint8_t* p = blk_row + static_cast<size_t>(b0 + j) * 48u;
+        __m256i bf_a, bf_b;
+        decode_blk32_x12_bf_avx2<kZeroEsc>(p, p + 32u, vlut_hi, vlut_lo, esc_delta, ec, bf_a, bf_b);
+        uint16_t* out = dst + static_cast<size_t>(j) * 32u;
+        _mm_store_si128(reinterpret_cast<__m128i*>(out +  0), _mm256_castsi256_si128(bf_a));
+        _mm_store_si128(reinterpret_cast<__m128i*>(out +  8), _mm256_extracti128_si256(bf_a, 1));
+        _mm_store_si128(reinterpret_cast<__m128i*>(out + 16), _mm256_castsi256_si128(bf_b));
+        _mm_store_si128(reinterpret_cast<__m128i*>(out + 24), _mm256_extracti128_si256(bf_b, 1));
+    }
+}
+
+static inline __m256 bf16_u16_8_to_f32_avx2(const uint16_t* p) noexcept {
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(p))), 16));
+}
+
 template <bool kZeroEsc, bool kInterleaved48>
 static inline void decode_k_tile_linear_avx2(
     const uint8_t* row_a,
@@ -557,7 +640,18 @@ static void exec_x12_v3_prepacked_impl(const NexusX12V3Header* vh,
         const float* x0 = x_ptrs[0];
         float* y0 = y_ptrs[0];
         int r = row_begin;
-        // Register-only NR=2 M=1 loop (zero w_tile4 spill/overhead on 2048^2 M=1).
+        // NR=4 shift+mask M=1 loop (zero vextracti128/vpmovzxwd, 4x X reuse!).
+        for (; r + 3 < row_end; r += 4) {
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            dot_row4_x12_v3_m1_shiftmask_avx2<kZeroEsc>(
+                blk_base + static_cast<size_t>(r + 0) * row_stride, ero[r + 0],
+                blk_base + static_cast<size_t>(r + 1) * row_stride, ero[r + 1],
+                blk_base + static_cast<size_t>(r + 2) * row_stride, ero[r + 2],
+                blk_base + static_cast<size_t>(r + 3) * row_stride, ero[r + 3],
+                lut_hi, lut_lo, ed, n_blk, x0, &d0, &d1, &d2, &d3);
+            if (overwrite) { y0[r] = d0; y0[r + 1] = d1; y0[r + 2] = d2; y0[r + 3] = d3; }
+            else { y0[r] += d0; y0[r + 1] += d1; y0[r + 2] += d2; y0[r + 3] += d3; }
+        }
         for (; r + 1 < row_end; r += 2) {
             float d0 = 0.0f, d1 = 0.0f;
             dot_row2_x12_v3_m1_avx2<kZeroEsc>(
@@ -578,44 +672,44 @@ static void exec_x12_v3_prepacked_impl(const NexusX12V3Header* vh,
     }
 
     constexpr int kMB = 8;
+    constexpr uint32_t kBkTile = 16u;
     const int n_chunks = (n_toks + kMB - 1) / kMB;
-    alignas(64) float w_tile2[2][256];
+    alignas(64) uint16_t u_tile[2][kBkTile * 32u];
     for (int c = 0; c < n_chunks; ++c) {
         const int t0 = c * kMB;
         const int tc = std::min(kMB, n_toks - t0);
-        const float* xp_c = x_pack_base + static_cast<size_t>(c) * chunk_stride_floats;
+        const float* xp_c = x_pack_base ? (x_pack_base + static_cast<size_t>(c) * chunk_stride_floats) : nullptr;
         int r = row_begin;
         if (tc >= 4) {
-            // K-tiled NR=2 x MR=4 (BK=256, 2 KiB w_tile[2][256], 11 YMMs, 0 spills!).
+            // kBkTile=16 uint16_t u_tile[2][512] with outer-K YMM accum (2 KiB L1d, 0 spills, single hsum!).
             for (; r + 1 < row_end; r += 2) {
                 const uint8_t* rp0 = blk_base + static_cast<size_t>(r + 0) * row_stride;
                 const uint8_t* rp1 = blk_base + static_cast<size_t>(r + 1) * row_stride;
                 uint32_t ec0 = ero[r + 0], ec1 = ero[r + 1];
-                float acc_s[2][kMB]{};
-                for (uint32_t b0 = 0u; b0 < n_blk; b0 += 8u) {
-                    const uint32_t bc = std::min<uint32_t>(8u, n_blk - b0);
-                    const uint32_t bk = bc * 32u;
-                    const size_t k0 = static_cast<size_t>(b0) * 32u;
-                    if (b0 + 8u < n_blk) {
-                        const size_t pfo = static_cast<size_t>(b0 + 8u) * 48u;
-                        _mm_prefetch(reinterpret_cast<const char*>(rp0 + pfo), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(rp1 + pfo), _MM_HINT_T0);
-                    }
-                    decode_k_tile_linear_avx2<kZeroEsc, true>(rp0, nullptr, lut_hi, lut_lo, ed, ec0, b0, bc, w_tile2[0]);
-                    decode_k_tile_linear_avx2<kZeroEsc, true>(rp1, nullptr, lut_hi, lut_lo, ed, ec1, b0, bc, w_tile2[1]);
-                    int m0 = 0;
-                    for (; m0 + 4 <= tc; m0 += 4) {
-                        const float* x0 = x_ptrs[t0 + m0 + 0] + k0;
-                        const float* x1 = x_ptrs[t0 + m0 + 1] + k0;
-                        const float* x2 = x_ptrs[t0 + m0 + 2] + k0;
-                        const float* x3 = x_ptrs[t0 + m0 + 3] + k0;
-                        __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
-                        __m256 a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
-                        __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
-                        __m256 a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+                alignas(32) float acc_y[2][kMB][8]{};
+                if (tc == 4) {
+                    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+                    __m256 a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
+                    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+                    __m256 a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+                    for (uint32_t b0 = 0u; b0 < n_blk; b0 += kBkTile) {
+                        const uint32_t bc = std::min<uint32_t>(kBkTile, n_blk - b0);
+                        const uint32_t bk = bc * 32u;
+                        const size_t k0 = static_cast<size_t>(b0) * 32u;
+                        if (b0 + kBkTile < n_blk) {
+                            const size_t pfo = static_cast<size_t>(b0 + kBkTile) * 48u;
+                            _mm_prefetch(reinterpret_cast<const char*>(rp0 + pfo), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(rp1 + pfo), _MM_HINT_T0);
+                        }
+                        decode_k_tile_u16_v3_avx2<kZeroEsc>(rp0, lut_hi, lut_lo, ed, ec0, b0, bc, u_tile[0]);
+                        decode_k_tile_u16_v3_avx2<kZeroEsc>(rp1, lut_hi, lut_lo, ed, ec1, b0, bc, u_tile[1]);
+                        const float* x0 = x_ptrs[t0 + 0] + k0;
+                        const float* x1 = x_ptrs[t0 + 1] + k0;
+                        const float* x2 = x_ptrs[t0 + 2] + k0;
+                        const float* x3 = x_ptrs[t0 + 3] + k0;
                         for (uint32_t kk = 0u; kk < bk; kk += 8u) {
-                            const __m256 w0 = _mm256_load_ps(w_tile2[0] + kk);
-                            const __m256 w1 = _mm256_load_ps(w_tile2[1] + kk);
+                            const __m256 w0 = bf16_u16_8_to_f32_avx2(u_tile[0] + kk);
+                            const __m256 w1 = bf16_u16_8_to_f32_avx2(u_tile[1] + kk);
                             __m256 xv = _mm256_loadu_ps(x0 + kk);
                             a00 = _mm256_fmadd_ps(w0, xv, a00); a10 = _mm256_fmadd_ps(w1, xv, a10);
                             xv = _mm256_loadu_ps(x1 + kk);
@@ -625,32 +719,83 @@ static void exec_x12_v3_prepacked_impl(const NexusX12V3Header* vh,
                             xv = _mm256_loadu_ps(x3 + kk);
                             a03 = _mm256_fmadd_ps(w0, xv, a03); a13 = _mm256_fmadd_ps(w1, xv, a13);
                         }
-                        acc_s[0][m0 + 0] += hsum256_ps(a00); acc_s[1][m0 + 0] += hsum256_ps(a10);
-                        acc_s[0][m0 + 1] += hsum256_ps(a01); acc_s[1][m0 + 1] += hsum256_ps(a11);
-                        acc_s[0][m0 + 2] += hsum256_ps(a02); acc_s[1][m0 + 2] += hsum256_ps(a12);
-                        acc_s[0][m0 + 3] += hsum256_ps(a03); acc_s[1][m0 + 3] += hsum256_ps(a13);
+                    }
+                    const float d00 = hsum256_ps(a00), d10 = hsum256_ps(a10);
+                    const float d01 = hsum256_ps(a01), d11 = hsum256_ps(a11);
+                    const float d02 = hsum256_ps(a02), d12 = hsum256_ps(a12);
+                    const float d03 = hsum256_ps(a03), d13 = hsum256_ps(a13);
+                    if (overwrite) {
+                        y_ptrs[t0 + 0][r + 0] = d00; y_ptrs[t0 + 0][r + 1] = d10;
+                        y_ptrs[t0 + 1][r + 0] = d01; y_ptrs[t0 + 1][r + 1] = d11;
+                        y_ptrs[t0 + 2][r + 0] = d02; y_ptrs[t0 + 2][r + 1] = d12;
+                        y_ptrs[t0 + 3][r + 0] = d03; y_ptrs[t0 + 3][r + 1] = d13;
+                    } else {
+                        y_ptrs[t0 + 0][r + 0] += d00; y_ptrs[t0 + 0][r + 1] += d10;
+                        y_ptrs[t0 + 1][r + 0] += d01; y_ptrs[t0 + 1][r + 1] += d11;
+                        y_ptrs[t0 + 2][r + 0] += d02; y_ptrs[t0 + 2][r + 1] += d12;
+                        y_ptrs[t0 + 3][r + 0] += d03; y_ptrs[t0 + 3][r + 1] += d13;
+                    }
+                    continue;
+                }
+                for (uint32_t b0 = 0u; b0 < n_blk; b0 += kBkTile) {
+                    const uint32_t bc = std::min<uint32_t>(kBkTile, n_blk - b0);
+                    const uint32_t bk = bc * 32u;
+                    const size_t k0 = static_cast<size_t>(b0) * 32u;
+                    if (b0 + kBkTile < n_blk) {
+                        const size_t pfo = static_cast<size_t>(b0 + kBkTile) * 48u;
+                        _mm_prefetch(reinterpret_cast<const char*>(rp0 + pfo), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(rp1 + pfo), _MM_HINT_T0);
+                    }
+                    decode_k_tile_u16_v3_avx2<kZeroEsc>(rp0, lut_hi, lut_lo, ed, ec0, b0, bc, u_tile[0]);
+                    decode_k_tile_u16_v3_avx2<kZeroEsc>(rp1, lut_hi, lut_lo, ed, ec1, b0, bc, u_tile[1]);
+                    int m0 = 0;
+                    for (; m0 + 4 <= tc; m0 += 4) {
+                        const float* x0 = x_ptrs[t0 + m0 + 0] + k0;
+                        const float* x1 = x_ptrs[t0 + m0 + 1] + k0;
+                        const float* x2 = x_ptrs[t0 + m0 + 2] + k0;
+                        const float* x3 = x_ptrs[t0 + m0 + 3] + k0;
+                        __m256 a00 = _mm256_load_ps(acc_y[0][m0 + 0]), a01 = _mm256_load_ps(acc_y[0][m0 + 1]);
+                        __m256 a02 = _mm256_load_ps(acc_y[0][m0 + 2]), a03 = _mm256_load_ps(acc_y[0][m0 + 3]);
+                        __m256 a10 = _mm256_load_ps(acc_y[1][m0 + 0]), a11 = _mm256_load_ps(acc_y[1][m0 + 1]);
+                        __m256 a12 = _mm256_load_ps(acc_y[1][m0 + 2]), a13 = _mm256_load_ps(acc_y[1][m0 + 3]);
+                        for (uint32_t kk = 0u; kk < bk; kk += 8u) {
+                            const __m256 w0 = bf16_u16_8_to_f32_avx2(u_tile[0] + kk);
+                            const __m256 w1 = bf16_u16_8_to_f32_avx2(u_tile[1] + kk);
+                            __m256 xv = _mm256_loadu_ps(x0 + kk);
+                            a00 = _mm256_fmadd_ps(w0, xv, a00); a10 = _mm256_fmadd_ps(w1, xv, a10);
+                            xv = _mm256_loadu_ps(x1 + kk);
+                            a01 = _mm256_fmadd_ps(w0, xv, a01); a11 = _mm256_fmadd_ps(w1, xv, a11);
+                            xv = _mm256_loadu_ps(x2 + kk);
+                            a02 = _mm256_fmadd_ps(w0, xv, a02); a12 = _mm256_fmadd_ps(w1, xv, a12);
+                            xv = _mm256_loadu_ps(x3 + kk);
+                            a03 = _mm256_fmadd_ps(w0, xv, a03); a13 = _mm256_fmadd_ps(w1, xv, a13);
+                        }
+                        _mm256_store_ps(acc_y[0][m0 + 0], a00); _mm256_store_ps(acc_y[0][m0 + 1], a01);
+                        _mm256_store_ps(acc_y[0][m0 + 2], a02); _mm256_store_ps(acc_y[0][m0 + 3], a03);
+                        _mm256_store_ps(acc_y[1][m0 + 0], a10); _mm256_store_ps(acc_y[1][m0 + 1], a11);
+                        _mm256_store_ps(acc_y[1][m0 + 2], a12); _mm256_store_ps(acc_y[1][m0 + 3], a13);
                     }
                     for (; m0 < tc; ++m0) {
                         const float* xm = x_ptrs[t0 + m0] + k0;
-                        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                        __m256 a0 = _mm256_load_ps(acc_y[0][m0]), a1 = _mm256_load_ps(acc_y[1][m0]);
                         for (uint32_t kk = 0u; kk < bk; kk += 8u) {
                             const __m256 xv = _mm256_loadu_ps(xm + kk);
-                            a0 = _mm256_fmadd_ps(_mm256_load_ps(w_tile2[0] + kk), xv, a0);
-                            a1 = _mm256_fmadd_ps(_mm256_load_ps(w_tile2[1] + kk), xv, a1);
+                            a0 = _mm256_fmadd_ps(bf16_u16_8_to_f32_avx2(u_tile[0] + kk), xv, a0);
+                            a1 = _mm256_fmadd_ps(bf16_u16_8_to_f32_avx2(u_tile[1] + kk), xv, a1);
                         }
-                        acc_s[0][m0] += hsum256_ps(a0);
-                        acc_s[1][m0] += hsum256_ps(a1);
+                        _mm256_store_ps(acc_y[0][m0], a0);
+                        _mm256_store_ps(acc_y[1][m0], a1);
                     }
                 }
                 if (overwrite) {
                     for (int k = 0; k < tc; ++k) {
-                        y_ptrs[t0 + k][r + 0] = acc_s[0][k];
-                        y_ptrs[t0 + k][r + 1] = acc_s[1][k];
+                        y_ptrs[t0 + k][r + 0] = hsum256_ps(_mm256_load_ps(acc_y[0][k]));
+                        y_ptrs[t0 + k][r + 1] = hsum256_ps(_mm256_load_ps(acc_y[1][k]));
                     }
                 } else {
                     for (int k = 0; k < tc; ++k) {
-                        y_ptrs[t0 + k][r + 0] += acc_s[0][k];
-                        y_ptrs[t0 + k][r + 1] += acc_s[1][k];
+                        y_ptrs[t0 + k][r + 0] += hsum256_ps(_mm256_load_ps(acc_y[0][k]));
+                        y_ptrs[t0 + k][r + 1] += hsum256_ps(_mm256_load_ps(acc_y[1][k]));
                     }
                 }
             }
@@ -661,6 +806,24 @@ static void exec_x12_v3_prepacked_impl(const NexusX12V3Header* vh,
             float dd[kMB]{};
             if (tc == 1) {
                 dot_row_x12_v3_m1_avx2<kZeroEsc>(row_ptr, lut_hi, lut_lo, ed, es, n_blk, x_ptrs[t0], dd);
+            } else if (tc >= 4 && !xp_c) {
+                uint32_t ec0 = es;
+                alignas(32) float acc_y1[kMB][8]{};
+                for (uint32_t b0 = 0u; b0 < n_blk; b0 += kBkTile) {
+                    const uint32_t bc = std::min<uint32_t>(kBkTile, n_blk - b0);
+                    const uint32_t bk = bc * 32u;
+                    const size_t k0 = static_cast<size_t>(b0) * 32u;
+                    decode_k_tile_u16_v3_avx2<kZeroEsc>(row_ptr, lut_hi, lut_lo, ed, ec0, b0, bc, u_tile[0]);
+                    for (int k = 0; k < tc; ++k) {
+                        const float* xm = x_ptrs[t0 + k] + k0;
+                        __m256 a0 = _mm256_load_ps(acc_y1[k]);
+                        for (uint32_t kk = 0u; kk < bk; kk += 8u) {
+                            a0 = _mm256_fmadd_ps(bf16_u16_8_to_f32_avx2(u_tile[0] + kk), _mm256_loadu_ps(xm + kk), a0);
+                        }
+                        _mm256_store_ps(acc_y1[k], a0);
+                    }
+                }
+                for (int k = 0; k < tc; ++k) dd[k] = hsum256_ps(_mm256_load_ps(acc_y1[k]));
             } else {
                 dot_row_x12_packed_impl_avx2<kZeroEsc, true>(row_ptr, nullptr, lut_hi, lut_lo, ed, es, n_blk, xp_c, tc, dd);
             }

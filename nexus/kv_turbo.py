@@ -41,13 +41,15 @@ from .native_ffi import (
     kv_paged_attn_f32,
     kv_paged_attn_multihead_f32,
     kv_paged_attn_quant_f32,
+    kv_paged_mla_attn_bf16_f32,
     kv_quant_page_q4_f32,
+    mla_absorbed_attn_bf16_f32,
 )
 
 _NXKV_MAGIC_V25 = b"NXKV2500"
 _NXKV_MAGIC_V28 = b"NXKV2800"
-_VALID_MODES = ("fwht_q4", "k8v4", "int8", "fp16", "bf16_exact", "fp32_exact")
-_EXACT_MODES = ("bf16_exact", "fp32_exact")
+_VALID_MODES = ("fwht_q4", "k8v4", "int8", "fp16", "bf16_exact", "fp32_exact", "mla_latent_bf16")
+_EXACT_MODES = ("bf16_exact", "fp32_exact", "mla_latent_bf16")
 _GROUP_SIZE = 32
 _FAST_PATH_KEEP_FRAC = 0.85
 
@@ -161,7 +163,7 @@ def _encode_kv(x: np.ndarray, mode: str, is_key: bool) -> tuple[np.ndarray, Opti
     if mode == "fp32_exact":
         arr = np.ascontiguousarray(x, dtype=np.float32)
         return arr, None, int(arr.shape[-1])
-    if mode == "bf16_exact":
+    if mode == "bf16_exact" or mode == "mla_latent_bf16":
         arr = f32_to_bf16_u16(x)
         return arr, None, int(arr.shape[-1])
     if mode == "fp16":
@@ -194,7 +196,7 @@ def _decode_kv(
 ) -> np.ndarray:
     if mode == "fp32_exact":
         return np.ascontiguousarray(data, dtype=np.float32)[..., :head_dim]
-    if mode == "bf16_exact":
+    if mode == "bf16_exact" or mode == "mla_latent_bf16":
         return bf16_u16_to_f32(data)[..., :head_dim]
     if mode == "fp16":
         return data.astype(np.float32)[..., :head_dim]
@@ -225,6 +227,9 @@ class NexusKvTurbo:
         head_dim: int = 64,
         page_size: int = 64,
         mode: str = "fwht_q4",
+        *,
+        d_rope: int = 0,
+        mla_num_heads: int = 0,
     ) -> None:
         if mode not in _VALID_MODES:
             raise ValueError(f"Invalid kv mode {mode!r}; choose from {_VALID_MODES}")
@@ -232,10 +237,15 @@ class NexusKvTurbo:
         self.head_dim = int(head_dim)
         self.page_size = max(1, int(page_size))
         self.mode = str(mode)
+        self.d_rope = max(0, int(d_rope))
+        self.mla_num_heads = max(0, int(mla_num_heads))
         self.pages: list[_KvPage] = []
         self.num_tokens: int = 0
         self.fast_path_hits: int = 0
         self.quant_domain_hits: int = 0
+        self._mla_c_kv_pages: list[np.ndarray] = []
+        self._mla_k_pe_pages: list[Optional[np.ndarray]] = []
+        self._mla_d_c: int = max(0, self.head_dim - self.d_rope) if self.mode == "mla_latent_bf16" else 0
         # Growable doubling contiguous metadata slabs in [Hkv, cap, ...] layout (zero transpose/copy!)
         self._meta_cap: int = 0
         self._meta_len: int = 0
@@ -367,10 +377,17 @@ class NexusKvTurbo:
 
     @property
     def memory_bytes(self) -> int:
+        if self.mode == "mla_latent_bf16" and self._mla_c_kv_pages:
+            total = sum(int(c.nbytes) for c in self._mla_c_kv_pages)
+            total += sum(int(kp.nbytes) for kp in self._mla_k_pe_pages if kp is not None)
+            return total
         return sum(p.storage_bytes for p in self.pages)
 
     @property
     def fp16_equiv_bytes(self) -> int:
+        if self.mode == "mla_latent_bf16" and self.mla_num_heads > 0:
+            # Compare against standard un-compressed multi-head FP16 K+V cache.
+            return self.num_tokens * self.mla_num_heads * max(1, self.head_dim) * 4
         return self.num_tokens * self.num_kv_heads * self.head_dim * 4
 
     @property
@@ -382,9 +399,148 @@ class NexusKvTurbo:
 
     def clear(self) -> None:
         self.pages.clear()
+        self._mla_c_kv_pages.clear()
+        self._mla_k_pe_pages.clear()
         self.num_tokens = 0
         self._meta_len = 0
         self._slab_len = 0
+
+    def append_latent(self, c_kv_f32: np.ndarray, k_pe_f32: Optional[np.ndarray] = None) -> None:
+        """Append MLA compressed latent `[T, d_c]` (and optional `[T, d_rope]` k_pe) in BF16."""
+        if self.mode != "mla_latent_bf16":
+            raise ValueError(f"append_latent requires mode='mla_latent_bf16', got {self.mode!r}")
+        c_arr = np.asarray(c_kv_f32, dtype=np.float32)
+        if c_arr.ndim == 1:
+            c_arr = c_arr[None, :]
+        if c_arr.ndim != 2:
+            raise ValueError(f"Expected c_kv shape [T, d_c], got {c_arr.shape}")
+        T, d_c = int(c_arr.shape[0]), int(c_arr.shape[1])
+        self._mla_d_c = d_c
+        kp_bf16: Optional[np.ndarray] = None
+        if k_pe_f32 is not None:
+            kp_arr = np.asarray(k_pe_f32, dtype=np.float32)
+            if kp_arr.ndim == 1:
+                kp_arr = kp_arr[None, :]
+            if int(kp_arr.shape[0]) != T:
+                raise ValueError(f"k_pe tokens {kp_arr.shape[0]} != c_kv tokens {T}")
+            self.d_rope = int(kp_arr.shape[1])
+            kp_bf16 = f32_to_bf16_u16(kp_arr)
+        self._mla_c_kv_pages.append(f32_to_bf16_u16(c_arr))
+        self._mla_k_pe_pages.append(kp_bf16)
+        self.num_tokens += T
+
+    def attend_latent(
+        self,
+        q_nope_f32: np.ndarray,
+        q_pe_f32: Optional[np.ndarray] = None,
+        *,
+        scale: Optional[float] = None,
+        causal: bool = True,
+        mask_mode: Optional[int] = None,
+        q_positions: Optional[np.ndarray] = None,
+        tree_prefix_len: int = 0,
+        tree_anc_masks: Optional[np.ndarray] = None,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Run absorbed MLA attention over BF16-stored latent vectors (`c_kv`, `k_pe`)."""
+        if self.mode != "mla_latent_bf16":
+            raise ValueError(f"attend_latent requires mode='mla_latent_bf16', got {self.mode!r}")
+        qn = np.ascontiguousarray(q_nope_f32, dtype=np.float32)
+        if qn.ndim == 2:
+            qn = qn[:, None, :]
+        num_heads, M, d_c = int(qn.shape[0]), int(qn.shape[1]), int(qn.shape[2])
+        if self.num_tokens == 0 or not self._mla_c_kv_pages:
+            return np.zeros((num_heads, M, d_c), dtype=np.float32), {
+                "mode": self.mode,
+                "num_tokens": 0,
+                "compression_ratio": 1.0,
+                "memory_bytes": 0,
+            }
+        c_kv_bf16 = np.ascontiguousarray(np.concatenate(self._mla_c_kv_pages, axis=0), dtype=np.uint16)
+        has_kpe = all(kp is not None for kp in self._mla_k_pe_pages) and self.d_rope > 0
+        k_pe_bf16 = (
+            np.ascontiguousarray(np.concatenate([kp for kp in self._mla_k_pe_pages if kp is not None], axis=0), dtype=np.uint16)
+            if has_kpe
+            else None
+        )
+        qp = np.ascontiguousarray(q_pe_f32, dtype=np.float32) if q_pe_f32 is not None else None
+        if qp is not None and qp.ndim == 2:
+            qp = qp[:, None, :]
+        d_rope = int(qp.shape[2]) if qp is not None else 0
+        eff_scale = float(scale) if scale is not None else float(1.0 / np.sqrt(float(max(1, d_c + d_rope))))
+        eff_mask = int(mask_mode) if mask_mode is not None else (1 if causal else 0)
+
+        out = mla_absorbed_attn_bf16_f32(
+            qn,
+            c_kv_bf16,
+            q_pe_f32=qp,
+            k_pe_bf16=k_pe_bf16,
+            scale=eff_scale,
+            mask_mode=eff_mask,
+            q_positions=q_positions,
+            tree_prefix_len=tree_prefix_len,
+            tree_anc_masks=tree_anc_masks,
+        )
+        if out is None and eff_mask != 2 and k_pe_bf16 is not None and qp is not None:
+            # Try paged MLA BF16 kernel on packed latent+rope pool.
+            seq_len = int(c_kv_bf16.shape[0])
+            n_pages = (seq_len + self.page_size - 1) // self.page_size
+            pool = np.zeros((n_pages, self.page_size, d_c + d_rope), dtype=np.uint16)
+            plens = np.zeros(n_pages, dtype=np.uint32)
+            for pi in range(n_pages):
+                st = pi * self.page_size
+                ed = min(seq_len, st + self.page_size)
+                nt = ed - st
+                pool[pi, :nt, :d_c] = c_kv_bf16[st:ed]
+                pool[pi, :nt, d_c : d_c + d_rope] = k_pe_bf16[st:ed]
+                plens[pi] = np.uint32(nt)
+            q_abs = np.concatenate([qn, qp], axis=-1)
+            out = kv_paged_mla_attn_bf16_f32(
+                q_abs,
+                pool,
+                page_lens=plens,
+                q_positions=q_positions,
+                num_pages=n_pages,
+                page_size=self.page_size,
+                d_c=d_c,
+                d_rope=d_rope,
+                inv_sqrt_d=eff_scale,
+                causal=bool(causal),
+            )
+        if out is None:
+            # Exact pure-NumPy fallback over BF16-decoded latents.
+            c_f32 = bf16_u16_to_f32(c_kv_bf16)
+            k_f32 = bf16_u16_to_f32(k_pe_bf16) if k_pe_bf16 is not None else None
+            seq_len = int(c_f32.shape[0])
+            out = np.zeros((num_heads, M, d_c), dtype=np.float32)
+            for h in range(num_heads):
+                scores = (qn[h] @ c_f32.T)
+                if qp is not None and k_f32 is not None:
+                    scores = scores + (qp[h] @ k_f32.T)
+                scores = scores * np.float32(eff_scale)
+                for m_i in range(M):
+                    row = scores[m_i].copy()
+                    if eff_mask == 1:
+                        qpos = int(q_positions[m_i]) if q_positions is not None else (seq_len - M + m_i)
+                        if qpos + 1 < seq_len:
+                            row[max(0, qpos + 1) :] = np.float32(-1e9)
+                    elif eff_mask == 2 and tree_anc_masks is not None:
+                        am = int(tree_anc_masks[m_i])
+                        for j in range(max(0, seq_len - int(tree_prefix_len))):
+                            if not ((am >> j) & 1):
+                                row[int(tree_prefix_len) + j] = np.float32(-1e9)
+                    row -= np.max(row)
+                    w = np.exp(np.clip(row, -80.0, 0.0))
+                    w /= np.maximum(np.sum(w), 1e-30)
+                    out[h, m_i] = w @ c_f32
+        return out, {
+            "mode": self.mode,
+            "num_tokens": self.num_tokens,
+            "d_c": d_c,
+            "d_rope": d_rope,
+            "memory_bytes": self.memory_bytes,
+            "fp16_equiv_bytes": self.fp16_equiv_bytes,
+            "compression_ratio": round(self.compression_ratio, 3),
+        }
 
     def _normalize_kv(self, arr: np.ndarray) -> np.ndarray:
         x = np.asarray(arr, dtype=np.float32)
@@ -683,7 +839,7 @@ class NexusKvTurbo:
         kv_fmt_opt: Optional[int] = None
         if self.mode == "fp32_exact":
             kv_fmt_opt = NEXUS_KV_F32
-        elif self.mode == "bf16_exact":
+        elif self.mode == "bf16_exact" or self.mode == "mla_latent_bf16":
             kv_fmt_opt = NEXUS_KV_BF16
         elif self.mode == "fwht_q4" and self.pages[0].enc_dim == D and self._k_sc_slab is not None and self._v_sc_slab is not None:
             kv_fmt_opt = NEXUS_KV_Q4_G32

@@ -1602,6 +1602,470 @@ NEXUS_API int32_t nexus_spec_verify_tree_exact_batch_f32(
     uint32_t* out_accepted_lens
 );
 
+/* ---- NEXUS v41.0 TITAN Append-Only C-ABI Extensions ---- */
+
+/* (1) Grouped MoE Batched GEMM & SwiGLU (Q4_0_4X4, generic quantized, BF16-X12/X8/X4) */
+#define NEXUS_MOE_FLAG_EXACT_SILU      0u
+#define NEXUS_MOE_FLAG_FAST_SILU       (1u << 0)
+#define NEXUS_MOE_FLAG_ACCUMULATE      (1u << 1)
+#define NEXUS_MOE_FLAG_BF16X_CORE_ONLY (1u << 2)
+#define NEXUS_MOE_FLAG_BF16X_SKIM_50   (1u << 3)
+
+typedef struct NexusMoeGemmStats {
+    uint32_t active_experts;
+    uint32_t total_slots;
+    uint32_t max_tokens_expert;
+    uint32_t outer_parallel;
+    uint64_t weight_bytes_read;
+} NexusMoeGemmStats;
+
+NEXUS_API int32_t nexus_moe_grouped_gemm_q4_0_4x4_f32(
+    const void* const* w_gate_4x4,
+    const void* const* w_up_4x4,
+    const void* const* w_down_4x4,
+    uint32_t num_experts,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t flags,
+    float* out_y_f32,
+    NexusMoeGemmStats* out_stats_or_null
+);
+
+NEXUS_API int32_t nexus_moe_grouped_gemm_quant_f32(
+    int32_t qtype,
+    const void* const* w_gate_q,
+    const void* const* w_up_q,
+    const void* const* w_down_q,
+    uint32_t num_experts,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t flags,
+    float* out_y_f32,
+    NexusMoeGemmStats* out_stats_or_null
+);
+
+NEXUS_API int32_t nexus_moe_grouped_gemm_bf16x_f32(
+    const NexusMatrixHandle* const* w_gate,
+    const NexusMatrixHandle* const* w_up,
+    const NexusMatrixHandle* const* w_down,
+    uint32_t num_experts,
+    const float* x_f32,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t flags,
+    float* out_y_f32,
+    NexusMoeGemmStats* out_stats_or_null
+);
+
+/* (2) Absorbed MLA (Multi-Head Latent Attention), Paged/Disk MLA & SpecTree GQA */
+#define NEXUS_MLA_MASK_NONE             0
+#define NEXUS_MLA_MASK_CAUSAL           1
+#define NEXUS_MLA_MASK_TREE             2
+#define NEXUS_DISK_MODE_MLA_LATENT_BF16 7
+
+NEXUS_API int32_t nexus_mla_absorbed_attn_f32(
+    const float* q_nope_f32,
+    const float* q_pe_f32_or_null,
+    const float* c_kv_f32,
+    const float* k_pe_f32_or_null,
+    uint32_t num_heads,
+    uint32_t M,
+    uint32_t seq_len,
+    uint32_t d_c,
+    uint32_t d_rope,
+    float scale,
+    int32_t mask_mode,
+    const int64_t* q_positions_or_null,
+    uint32_t tree_prefix_len,
+    const uint64_t* tree_anc_masks_or_null,
+    float* out_lat_f32
+);
+
+NEXUS_API int32_t nexus_mla_absorbed_attn_bf16_f32(
+    const float* q_nope_f32,
+    const float* q_pe_f32_or_null,
+    const uint16_t* c_kv_bf16,
+    const uint16_t* k_pe_bf16_or_null,
+    uint32_t num_heads,
+    uint32_t M,
+    uint32_t seq_len,
+    uint32_t d_c,
+    uint32_t d_rope,
+    float scale,
+    int32_t mask_mode,
+    const int64_t* q_positions_or_null,
+    uint32_t tree_prefix_len,
+    const uint64_t* tree_anc_masks_or_null,
+    float* out_lat_f32
+);
+
+NEXUS_API int32_t nexus_kv_paged_mla_attn_bf16_f32(
+    const float* q_abs_f32,
+    const uint16_t* lat_pool_bf16,
+    const uint32_t* page_table_or_null,
+    const uint32_t* page_lens_or_null,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_q_tokens,
+    uint32_t num_pages,
+    uint32_t num_phys_pages,
+    uint32_t page_size,
+    uint32_t d_c,
+    uint32_t d_rope,
+    float inv_sqrt_d,
+    int32_t causal,
+    float* out_lat_f32
+);
+
+NEXUS_API int32_t nexus_disk_mla_attend64_masked_f32(
+    const NexusDiskSlabHandle* slab,
+    const NexusDiskPageDesc64* pages,
+    uint32_t num_pages,
+    const uint64_t* page_q_mask_or_null,
+    const float* q_abs_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_q_tokens,
+    uint32_t d_c,
+    uint32_t d_rope,
+    float inv_sqrt_d,
+    int32_t causal,
+    float* out_lat_f32,
+    uint64_t* out_bytes_read_or_null,
+    uint64_t* out_crc_checks_or_null,
+    uint64_t* out_crc_fail_page_or_null
+);
+
+NEXUS_API int32_t nexus_kv_paged_attn_tree_f32(
+    const float* q_f32,
+    const void* k_pool,
+    const uint16_t* k_scales_f16_or_null,
+    const void* v_pool,
+    const uint16_t* v_scales_f16_or_null,
+    int32_t kv_dtype,
+    int32_t is_fwht,
+    const uint32_t* page_table_or_null,
+    const uint32_t* page_lens_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t num_pages,
+    uint32_t num_phys_pages,
+    uint32_t page_size,
+    uint32_t head_dim,
+    float inv_sqrt_d,
+    uint32_t tree_prefix_len,
+    const uint64_t* tree_anc_masks_or_null,
+    float* out_f32
+);
+
+/* (3) Zero-RAM BF16-X4/X8 Draft View & Non-Owning Buffer View */
+#define NEXUS_DRAFT_VIEW_X8_CORE        0u
+#define NEXUS_DRAFT_VIEW_X8_SKIM_BLOCKS 1u
+
+NEXUS_API int32_t nexus_gemm_draft_view_f32(
+    const NexusMatrixHandle* h,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M,
+    uint32_t draft_mode,
+    float block_keep_frac
+);
+
+NEXUS_API int32_t nexus_swiglu_draft_view_f32(
+    const NexusMatrixHandle* w_gate,
+    const NexusMatrixHandle* w_up,
+    const NexusMatrixHandle* w_down,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M,
+    uint32_t draft_mode,
+    float block_keep_frac,
+    float tau_gate,
+    const float* row_weights_or_null,
+    int32_t accumulate
+);
+
+NEXUS_API NexusMatrixHandle* nexus_matrix_view_from_buf(
+    const uint8_t* buf,
+    uint64_t buf_len
+);
+
+/* (4) Self-Speculative KL == 0 Tree Verifier v2, Layer Selector & 3-Regime Guard */
+#define NEXUS_SPEC_REGIME_BYPASS      0
+#define NEXUS_SPEC_REGIME_LINEAR_ONLY 1
+#define NEXUS_SPEC_REGIME_FULL_TREE   2
+
+typedef struct NexusSpecTreeV2Buf {
+    NexusSpecTreeBuf base;
+    uint8_t  is_sparse_dist[64];
+    uint16_t top_s[64];
+    int32_t  draft_top_ids[64 * 64];
+    float    draft_top_probs[64 * 64];
+    uint32_t top_k;
+    float    top_p;
+    float    min_p;
+    uint32_t reserved_v2;
+} NexusSpecTreeV2Buf;
+
+NEXUS_API int32_t nexus_spec_self_draft_select_layers(
+    const float* layer_cos_drifts,
+    uint32_t num_layers,
+    float keep_ratio,
+    uint32_t max_gap,
+    uint32_t* out_selected_layers,
+    uint32_t* out_count
+);
+
+NEXUS_API int32_t nexus_spec_verify_tree_exact_v2_f32(
+    const NexusSpecTreeV2Buf* tree,
+    const float* logits_f32,
+    uint32_t vocab,
+    float temperature,
+    uint64_t rng_seed,
+    int32_t* out_emitted,
+    uint32_t* out_emitted_len,
+    int32_t* out_accepted_nodes,
+    uint32_t* out_accepted_len
+);
+
+NEXUS_API int32_t nexus_spec_verify_tree_exact_v2_batch_f32(
+    const NexusSpecTreeV2Buf* const* trees,
+    const float* const* logits_f32,
+    uint32_t batch_size,
+    uint32_t vocab,
+    float temperature,
+    const uint64_t* rng_seeds,
+    int32_t* out_emitted_flat,
+    uint32_t out_stride,
+    uint32_t* out_emitted_lens,
+    int32_t* out_accepted_flat,
+    uint32_t* out_accepted_lens
+);
+
+NEXUS_API int32_t nexus_spec_recommend_regime_v2(
+    const NexusSpecGateConfig* cfg,
+    float ema_m1_ms,
+    float ema_verify_ms,
+    float ema_emitted_tokens,
+    int32_t is_ssm_rollback_capable
+);
+
+/* (5) 3-Tier MoE Expert Hypervisor (VRAM / Pinned RAM Slab / Direct NVMe or Mmap) */
+typedef enum NexusMoeExpertFmt {
+    NEXUS_MOE_FMT_Q4_0     = 2,
+    NEXUS_MOE_FMT_Q8_0     = 8,
+    NEXUS_MOE_FMT_Q4_K     = 12,
+    NEXUS_MOE_FMT_IQ4_XS   = 23,
+    NEXUS_MOE_FMT_Q4_0_4X4 = 100,
+    NEXUS_MOE_FMT_BF16_X12 = 112
+} NexusMoeExpertFmt;
+
+typedef enum NexusMoeTier {
+    NEXUS_MOE_TIER_VRAM = 0,
+    NEXUS_MOE_TIER_RAM  = 1,
+    NEXUS_MOE_TIER_DISK = 2
+} NexusMoeTier;
+
+#define NEXUS_MOE_DESC_PIN_SHARED   (1u << 0)
+#define NEXUS_MOE_DESC_VERIFY_CRC32 (1u << 1)
+#define NEXUS_MOE_DESC_PRE_REPACKED (1u << 2)
+#define NEXUS_MOE_SHARED_EXPERT_ID  0xFFFFFFFFu
+
+typedef struct NexusMoeExpertDesc {
+    uint32_t layer_id;
+    uint32_t expert_id;
+    uint32_t hidden_dim;
+    uint32_t inter_dim;
+    uint32_t fmt;
+    uint32_t flags;
+    uint64_t file_offset;
+    uint64_t gate_rel_off;
+    uint64_t up_rel_off;
+    uint64_t down_rel_off;
+    uint32_t total_bytes;
+    uint32_t crc32;
+} NexusMoeExpertDesc;
+
+typedef struct NexusMoeGpuHooks {
+    void* gpu_ctx;
+    int32_t (*upload_expert)(
+        void* ctx,
+        uint64_t slot_tid,
+        uint32_t fmt,
+        const uint8_t* blob,
+        uint32_t total_bytes,
+        uint64_t gate_off,
+        uint64_t up_off,
+        uint64_t down_off,
+        uint32_t hidden,
+        uint32_t inter
+    );
+    void (*evict_expert)(void* ctx, uint64_t slot_tid, uint32_t fmt);
+    int32_t (*exec_swiglu_f32)(
+        void* ctx,
+        uint64_t slot_tid,
+        uint32_t fmt,
+        uint32_t hidden,
+        uint32_t inter,
+        const float* x_f32,
+        uint32_t M,
+        const float* row_weights_or_null,
+        float* y_accum_f32
+    );
+} NexusMoeGpuHooks;
+
+typedef struct NexusMoeConfig {
+    uint64_t vram_budget_bytes;
+    uint64_t ram_budget_bytes;
+    uint32_t num_layers;
+    uint32_t num_experts;
+    uint32_t top_k;
+    uint32_t io_workers;
+    uint32_t use_direct_io;
+    uint32_t pin_host_memory;
+    uint32_t lookahead_extra;
+    float    lookahead_min_prob;
+    uint32_t wtinylfu_window_pct;
+    uint32_t vram_promo_hysteresis;
+} NexusMoeConfig;
+
+typedef struct NexusMoeHypervisor NexusMoeHypervisor;
+
+typedef struct NexusMoeHypervisorStats {
+    uint64_t tier0_vram_hits;
+    uint64_t tier1_ram_hits;
+    uint64_t tier2_disk_faults;
+    uint64_t prefetch_submitted;
+    uint64_t prefetch_hits;
+    uint64_t prefetch_inflight_join;
+    uint64_t prefetch_cancelled;
+    uint64_t wtinylfu_rejections;
+    uint64_t vram_promotions;
+    uint64_t disk_bytes_read;
+    double   disk_stall_ms;
+    uint64_t tier0_bytes_used;
+    uint64_t tier1_bytes_used;
+} NexusMoeHypervisorStats;
+
+NEXUS_API NexusMoeHypervisor* nexus_moe_hypervisor_create(
+    const char* slab_path_utf8,
+    const NexusMoeConfig* cfg,
+    const NexusMoeExpertDesc* experts,
+    uint32_t num_experts,
+    const NexusMoeGpuHooks* gpu_hooks_or_null
+);
+
+NEXUS_API void nexus_moe_hypervisor_destroy(NexusMoeHypervisor* h);
+
+NEXUS_API int32_t nexus_moe_register_router_f32(
+    NexusMoeHypervisor* h,
+    uint32_t layer_id,
+    const float* w_router_f32,
+    const float* ffn_norm_or_null,
+    float rms_eps
+);
+
+NEXUS_API int32_t nexus_moe_prefetch_lookahead_f32(
+    NexusMoeHypervisor* h,
+    uint32_t target_layer,
+    uint64_t step_id,
+    const float* h_mid_f32,
+    uint32_t M,
+    uint32_t* out_predicted_ids_or_null,
+    uint32_t* out_num_scheduled_or_null
+);
+
+NEXUS_API int32_t nexus_moe_prefetch_experts(
+    NexusMoeHypervisor* h,
+    uint32_t layer_id,
+    uint64_t step_id,
+    const uint32_t* expert_ids,
+    uint32_t count
+);
+
+NEXUS_API int32_t nexus_moe_forward_layer_f32(
+    NexusMoeHypervisor* h,
+    uint32_t layer_id,
+    uint64_t step_id,
+    const float* x_f32,
+    uint32_t M,
+    const uint32_t* topk_ids,
+    const float* topk_weights,
+    uint32_t top_k,
+    float* out_y_f32
+);
+
+NEXUS_API void nexus_moe_get_stats(
+    const NexusMoeHypervisor* h,
+    NexusMoeHypervisorStats* out_stats
+);
+
+/* (6) llama.cpp / ggml Bridge v41.0 Extensions (1=executed, 0=fallback, <0=err) */
+NEXUS_API int32_t nexus_ggml_try_q4_0_4x4_ffn_full_f32(
+    const void* w_gate_4x4,
+    const void* w_up_4x4,
+    const void* w_down_4x4,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t act_flags,
+    float* out_y_f32
+);
+
+NEXUS_API int32_t nexus_ggml_try_moe_grouped_f32(
+    int32_t ggml_w_type,
+    const void* w_gate_3d,
+    uint64_t gate_expert_stride_bytes,
+    const void* w_up_3d,
+    uint64_t up_expert_stride_bytes,
+    const void* w_down_3d,
+    uint64_t down_expert_stride_bytes,
+    uint32_t num_experts,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t flags,
+    float* out_y_f32,
+    NexusMoeGemmStats* out_stats_or_null
+);
+
+NEXUS_API int32_t nexus_ggml_try_mla_absorbed_attn_f32(
+    int32_t kv_dtype,
+    const float* q_nope_f32,
+    const float* q_pe_f32_or_null,
+    const void* c_kv,
+    const void* k_pe_or_null,
+    uint32_t num_heads,
+    uint32_t M,
+    uint32_t seq_len,
+    uint32_t d_c,
+    uint32_t d_rope,
+    float scale,
+    int32_t mask_mode,
+    const int64_t* q_positions_or_null,
+    uint32_t tree_prefix_len,
+    const uint64_t* tree_anc_masks_or_null,
+    float* out_lat_f32
+);
+
 #ifdef __cplusplus
 }
 #endif

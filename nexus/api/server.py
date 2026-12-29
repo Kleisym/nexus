@@ -2011,6 +2011,10 @@ def create_app(
         kv_crc32_failures = 0
         backend_degen_events = 0
         nan_inf_logits = 0
+        moe_cache_hit_rate = 0.0
+        mla_kv_compression_ratio = 1.0
+        selfspec_tokens_per_verify = 1.0
+        e2e_speedup_vs_ar = 1.0
 
         be = app.state.backend
         if be is not None and hasattr(be, "stats") and callable(be.stats):
@@ -2051,6 +2055,22 @@ def create_app(
                         )
                     nan_inf_logits = int(
                         bs.get("nan_inf_logits_total", bs.get("nan_inf_events", nan_inf_logits))
+                    )
+                    moe_cache_hit_rate = float(bs.get("moe_cache_hit_rate", moe_cache_hit_rate))
+                    mla_kv_compression_ratio = float(
+                        bs.get("mla_kv_compression_ratio", mla_kv_compression_ratio)
+                    )
+                    selfspec_tokens_per_verify = float(
+                        bs.get(
+                            "selfspec_tokens_per_verify",
+                            bs.get("tokens_per_verify", selfspec_tokens_per_verify),
+                        )
+                    )
+                    e2e_speedup_vs_ar = float(
+                        bs.get(
+                            "e2e_speedup_vs_ar",
+                            bs.get("effective_speedup", e2e_speedup_vs_ar),
+                        )
                     )
             except Exception:
                 pass
@@ -2108,6 +2128,10 @@ def create_app(
             "kv_crc32_failures_total": kv_crc32_failures,
             "degeneration_events_total": backend_degen_events + counters["degeneration_events_total"],
             "nan_inf_logits_total": nan_inf_logits,
+            "moe_cache_hit_rate": moe_cache_hit_rate,
+            "mla_kv_compression_ratio": mla_kv_compression_ratio,
+            "selfspec_tokens_per_verify": selfspec_tokens_per_verify,
+            "e2e_speedup_vs_ar": e2e_speedup_vs_ar,
         }
 
     @app.get("/health")
@@ -2187,6 +2211,18 @@ def create_app(
             "# HELP nexus_nan_inf_logits_total Total non-finite NaN/Inf logit detections.",
             "# TYPE nexus_nan_inf_logits_total counter",
             f"nexus_nan_inf_logits_total {rt['nan_inf_logits_total']}",
+            "# HELP nexus_moe_cache_hit_rate MoE expert hypervisor tier0+tier1 cache hit rate.",
+            "# TYPE nexus_moe_cache_hit_rate gauge",
+            f"nexus_moe_cache_hit_rate {rt['moe_cache_hit_rate']:.6f}",
+            "# HELP nexus_mla_kv_compression_ratio MLA latent KV compression ratio vs multi-head FP16 KV.",
+            "# TYPE nexus_mla_kv_compression_ratio gauge",
+            f"nexus_mla_kv_compression_ratio {rt['mla_kv_compression_ratio']:.6f}",
+            "# HELP nexus_selfspec_tokens_per_verify Mean exact tokens emitted per self-speculative verify step.",
+            "# TYPE nexus_selfspec_tokens_per_verify gauge",
+            f"nexus_selfspec_tokens_per_verify {rt['selfspec_tokens_per_verify']:.6f}",
+            "# HELP nexus_e2e_speedup_vs_ar End-to-end decoding speedup relative to autoregressive baseline.",
+            "# TYPE nexus_e2e_speedup_vs_ar gauge",
+            f"nexus_e2e_speedup_vs_ar {rt['e2e_speedup_vs_ar']:.6f}",
         ]
         active_pool: NexusModelPool | None = app.state.pool
         sched_running = 0
@@ -2394,6 +2430,7 @@ def create_app(
     async def nexus_stats() -> dict[str, Any]:
         ttft_list = list(ttft_samples_s)
         itl_list = list(itl_samples_s)
+        rt_stats = _collect_runtime_telemetry()
         out: dict[str, Any] = {
             "version": __version__,
             "codename": CODENAME,
@@ -2408,7 +2445,11 @@ def create_app(
                 "itl_p50_ms": round(_percentile(itl_list, 50.0) * 1000.0, 3),
                 "itl_p95_ms": round(_percentile(itl_list, 95.0) * 1000.0, 3),
             },
-            "runtime": _collect_runtime_telemetry(),
+            "runtime": rt_stats,
+            "moe_cache_hit_rate": rt_stats["moe_cache_hit_rate"],
+            "mla_kv_compression_ratio": rt_stats["mla_kv_compression_ratio"],
+            "selfspec_tokens_per_verify": rt_stats["selfspec_tokens_per_verify"],
+            "e2e_speedup_vs_ar": rt_stats["e2e_speedup_vs_ar"],
         }
         for label, obj in (
             ("text_backend", app.state.backend),

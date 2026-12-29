@@ -48,6 +48,7 @@ from .codecs import (
     MODE_FWHT_Q4,
     MODE_INT8,
     MODE_K8V4,
+    MODE_MLA_LATENT_BF16,
     MODE_TO_ID,
     PROFILE_BALANCED,
     PROFILE_FAST,
@@ -63,7 +64,9 @@ from .codecs import (
     compute_kv_page_stats,
     decode_kv_page,
     decode_kv_page_bf16_u16,
+    decode_mla_latent_page_bf16_u16,
     encode_kv_page,
+    encode_mla_latent_page,
     f32_to_bf16_u16,
 )
 from .lba_vault import LbaKvVault, PageRecord
@@ -176,6 +179,25 @@ _DISK_ATTEND_ARGTYPES = [
 ]
 
 _DISK_ATTEND_MASKED_ARGTYPES = [
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_float,
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_uint64),
+    ctypes.POINTER(ctypes.c_uint64),
+    ctypes.POINTER(ctypes.c_uint64),
+]
+
+_DISK_MLA_ATTEND_MASKED_ARGTYPES = [
     ctypes.c_void_p,
     ctypes.c_void_p,
     ctypes.c_uint32,
@@ -475,6 +497,8 @@ class DiskContextConfig:
     max_l1_bytes: int = 0
     max_async_bytes: int = 0
     max_fp32_cache_bytes: int = -1
+    mla_latent_dim: int = 0
+    mla_rope_dim: int = 0
 
     def __post_init__(self) -> None:
         if self.kv_mode not in VALID_MODES:
@@ -505,10 +529,36 @@ class DiskContextConfig:
         self.async_write_behind = bool(self.async_write_behind)
         self.max_l1_bytes = max(0, int(self.max_l1_bytes))
         self.max_async_bytes = max(0, int(self.max_async_bytes))
+        self.mla_latent_dim = max(0, int(self.mla_latent_dim))
+        self.mla_rope_dim = max(0, int(self.mla_rope_dim))
         if self.max_fp32_cache_bytes < 0:
             self.max_fp32_cache_bytes = (32 * 1024 * 1024) if self.ram_pages > 0 else 0
         if self.model_id is not None:
             self.model_id = str(self.model_id)
+
+    @classmethod
+    def mla_zero_ram_exact(
+        cls,
+        mla_latent_dim: int,
+        mla_rope_dim: int = 0,
+        vault_dir: Optional[str | Path] = None,
+        **kwargs: Any,
+    ) -> DiskContextConfig:
+        """True Zero-RAM lossless BF16 absorbed MLA compressed latent Disk-KV preset."""
+        d_c = max(1, int(mla_latent_dim))
+        d_r = max(0, int(mla_rope_dim))
+        base = cls(
+            vault_dir=vault_dir,
+            kv_mode=MODE_MLA_LATENT_BF16,
+            ram_pages=0,
+            l2_budget_mb=0.0,
+            eps_mass=0.0,
+            use_cert_prune=False,
+            compression_profile=PROFILE_FAST,
+            mla_latent_dim=d_c,
+            mla_rope_dim=d_r,
+        )
+        return replace(base, **kwargs) if kwargs else base
 
     @classmethod
     def zero_ram_exact(cls, vault_dir: Optional[str | Path] = None, **kwargs: Any) -> DiskContextConfig:
@@ -1194,7 +1244,7 @@ class DiskContextStore:
                 arr[idx]["codec_id"] = rec.codec_id
                 arr[idx]["flags"] = 1  # bit0: verify 40B KV29 header CRC32
                 arr[idx]["_pad"] = 0
-            if rec.mode_id != 1 or rec.codec_id not in _NATIVE_DISK_CODECS:
+            if rec.mode_id not in (1, 7) or rec.codec_id not in _NATIVE_DISK_CODECS:
                 all_nat = False
 
         self._desc_cache_epoch = epoch
@@ -1543,6 +1593,438 @@ class DiskContextStore:
         del payload
         return pid
 
+    def _spill_mla_page(self, lat_td: np.ndarray, *, start_tok: int) -> int:
+        n_tok = int(lat_td.shape[0])
+        want_stats = bool(self.config.use_cert_prune)
+        codec_id, payload, crc32, stats = encode_mla_latent_page(
+            lat_td,
+            compression_profile=self.config.compression_profile,
+            compute_stats=want_stats,
+        )
+        d_lat = int(lat_td.shape[1])
+        pid = self.vault.write_page(
+            mode_id=MODE_TO_ID[MODE_MLA_LATENT_BF16],
+            codec_id=codec_id,
+            num_tokens=n_tok,
+            num_kv_heads=1,
+            head_dim=d_lat,
+            logical_bytes=int(stats["logical_bytes"]),
+            payload=payload,
+            payload_crc32=crc32,
+            layer_idx=self.layer_idx,
+        )
+        self._meta.push(
+            page_id=pid,
+            num_tokens=n_tok,
+            start_tok=start_tok,
+            codec_id=codec_id,
+            tier=TIER_L3_DISK,
+            stats=stats,
+        )
+        return pid
+
+    def append_mla(
+        self,
+        c_kv: np.ndarray,
+        k_pe: Optional[np.ndarray] = None,
+        *,
+        flush_partial: bool = False,
+    ) -> list[int]:
+        """Append absorbed MLA compressed latent vectors ``c_kv [T, d_c]`` (+ optional ``k_pe [T, d_rope]``)."""
+        if self._closed:
+            raise RuntimeError("DiskContextStore is closed")
+        c_arr = np.asarray(c_kv)
+        if c_arr.ndim != 2:
+            raise ValueError(f"Expected c_kv shape [T, d_c], got {c_arr.shape}")
+        T, d_c = int(c_arr.shape[0]), int(c_arr.shape[1])
+        if k_pe is not None:
+            kp_arr = np.asarray(k_pe)
+            if kp_arr.ndim == 3 and kp_arr.shape[1] == 1:
+                kp_arr = kp_arr[:, 0, :]
+            if kp_arr.ndim != 2 or int(kp_arr.shape[0]) != T:
+                raise ValueError(f"Expected k_pe shape [{T}, d_rope], got {kp_arr.shape}")
+            d_r = int(kp_arr.shape[1])
+            c_u16 = c_arr if c_arr.dtype == np.uint16 else f32_to_bf16_u16(c_arr)
+            kp_u16 = kp_arr if kp_arr.dtype == np.uint16 else f32_to_bf16_u16(kp_arr)
+            lat = np.ascontiguousarray(np.concatenate([c_u16, kp_u16], axis=-1), dtype=np.uint16)
+        else:
+            d_r = 0
+            lat = (
+                np.ascontiguousarray(c_arr, dtype=np.uint16)
+                if c_arr.dtype == np.uint16
+                else f32_to_bf16_u16(c_arr)
+            )
+        d_lat = d_c + d_r
+        if self.num_kv_heads != 1 or self.head_dim != d_lat:
+            raise ValueError(
+                f"MLA store expects num_kv_heads=1, head_dim={d_lat}; "
+                f"got ({self.num_kv_heads}, {self.head_dim})"
+            )
+        if T == 0:
+            if flush_partial and self._tail_tokens > 0 and self._tail_k is not None:
+                st_tok = self._num_tokens - self._tail_tokens
+                t_buf = self._tail_k
+                self._tail_k = None
+                self._tail_v = None
+                self._tail_tokens = 0
+                self._tail_is_bf16_u16 = False
+                return [self._spill_mla_page(t_buf, start_tok=st_tok)]
+            return []
+
+        # Reopen partial sealed tail if present
+        if self._meta.count > 0 and int(self._meta.page_lens[self._meta.count - 1]) < self.page_size:
+            last_idx = self._meta.count - 1
+            last_len = int(self._meta.page_lens[last_idx])
+            last_pid = int(self._meta.page_ids[last_idx])
+            frame = self.vault.read_page(last_pid)
+            self.pages_read_from_disk += 1
+            self.bytes_read_from_disk += frame.physical_bytes
+            self._tail_k = decode_mla_latent_page_bf16_u16(
+                frame.codec_id, frame.payload, frame.num_tokens, frame.head_dim, expected_crc32=None
+            )
+            self._tail_v = None
+            self._tail_is_bf16_u16 = True
+            self._tail_tokens = last_len
+            self._meta.pop_last()
+            self._invalidate_desc_cache()
+            self._safe_delete_old_pages((last_pid,))
+
+        spilled_pids: list[int] = []
+        pos = 0
+        while pos < T:
+            if self._tail_tokens > 0 and self._tail_k is not None:
+                take = min(self.page_size - self._tail_tokens, T - pos)
+                chunk = lat[pos : pos + take]
+                cat = np.ascontiguousarray(np.concatenate([self._tail_k, chunk], axis=0), dtype=np.uint16)
+                pos += take
+                self._num_tokens += take
+                if int(cat.shape[0]) == self.page_size:
+                    st_tok = self._num_tokens - self.page_size
+                    self._tail_k = None
+                    self._tail_v = None
+                    self._tail_tokens = 0
+                    self._tail_is_bf16_u16 = False
+                    spilled_pids.append(self._spill_mla_page(cat, start_tok=st_tok))
+                else:
+                    self._tail_k = cat
+                    self._tail_tokens = int(cat.shape[0])
+            else:
+                take = min(self.page_size, T - pos)
+                chunk = np.ascontiguousarray(lat[pos : pos + take], dtype=np.uint16)
+                pos += take
+                self._num_tokens += take
+                if take == self.page_size:
+                    st_tok = self._num_tokens - self.page_size
+                    spilled_pids.append(self._spill_mla_page(chunk, start_tok=st_tok))
+                else:
+                    self._tail_k = chunk.copy()
+                    self._tail_v = None
+                    self._tail_is_bf16_u16 = True
+                    self._tail_tokens = take
+
+        if flush_partial and self._tail_tokens > 0 and self._tail_k is not None:
+            st_tok = self._num_tokens - self._tail_tokens
+            t_buf = self._tail_k
+            self._tail_k = None
+            self._tail_v = None
+            self._tail_tokens = 0
+            self._tail_is_bf16_u16 = False
+            spilled_pids.append(self._spill_mla_page(t_buf, start_tok=st_tok))
+        return spilled_pids
+
+    def attend_mla(
+        self,
+        q_nope_f32: np.ndarray,
+        q_pe_f32: Optional[np.ndarray] = None,
+        *,
+        d_c: Optional[int] = None,
+        d_rope: Optional[int] = None,
+        eps_mass: Optional[float] = None,
+        use_cert_prune: Optional[bool] = None,
+        causal: bool = False,
+        pos_offset: Optional[int] = None,
+        inv_sqrt_d: Optional[float] = None,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Run absorbed MLA attention over compressed BF16 latent Disk-KV pages.
+
+        Accepts ``q_nope_f32`` shaped ``[H_q, Q, d_c]`` or ``[H_q, d_c]`` (and
+        optional ``q_pe_f32`` shaped ``[H_q, Q, d_rope]`` or ``[H_q, d_rope]``).
+        Calls native ``nexus_disk_mla_attend64_masked_f32`` when loaded, with an
+        exact float64 online-softmax NumPy fallback when absent.
+        """
+        if self._closed:
+            raise RuntimeError("DiskContextStore is closed")
+        self.total_attention_calls += 1
+
+        qn = np.asarray(q_nope_f32, dtype=np.float32)
+        orig_ndim = qn.ndim
+        if orig_ndim == 2:
+            qn = qn[:, None, :]
+        elif orig_ndim != 3:
+            raise ValueError(f"Expected q_nope_f32 [H_q, Q, d_c] or [H_q, d_c], got {qn.shape}")
+        H_q, Q, q_dc = int(qn.shape[0]), int(qn.shape[1]), int(qn.shape[2])
+        eff_dc = q_dc if d_c is None else int(d_c)
+        if eff_dc != q_dc:
+            raise ValueError(f"q_nope last dim {q_dc} != d_c={eff_dc}")
+
+        if q_pe_f32 is not None:
+            qp = np.asarray(q_pe_f32, dtype=np.float32)
+            if qp.ndim == 2:
+                qp = qp[:, None, :]
+            if qp.shape[:2] != (H_q, Q):
+                raise ValueError(f"q_pe shape {qp.shape} incompatible with q_nope shape {qn.shape}")
+            eff_dr = int(qp.shape[2]) if d_rope is None else int(d_rope)
+            if int(qp.shape[2]) != eff_dr:
+                raise ValueError(f"q_pe last dim {qp.shape[2]} != d_rope={eff_dr}")
+            q_abs = np.ascontiguousarray(np.concatenate([qn, qp], axis=-1), dtype=np.float32)
+        else:
+            eff_dr = 0 if d_rope is None else int(d_rope)
+            if eff_dr > 0:
+                q_abs = np.ascontiguousarray(
+                    np.concatenate([qn, np.zeros((H_q, Q, eff_dr), dtype=np.float32)], axis=-1),
+                    dtype=np.float32,
+                )
+            else:
+                q_abs = np.ascontiguousarray(qn, dtype=np.float32)
+
+        d_lat = eff_dc + eff_dr
+        if self.head_dim != d_lat:
+            raise ValueError(f"Store head_dim={self.head_dim} != d_c+d_rope={d_lat}")
+
+        eps = self.config.eps_mass if eps_mass is None else max(0.0, float(eps_mass))
+        do_prune = self.config.use_cert_prune if use_cert_prune is None else bool(use_cert_prune)
+        prune_eligible = bool(do_prune and eps > 0.0)
+        scale = float(1.0 / math.sqrt(float(d_lat))) if inv_sqrt_d is None else float(inv_sqrt_d)
+
+        n_sealed = self._meta.count
+        has_tail = self._tail_tokens > 0 and self._tail_k is not None
+        total_pages = n_sealed + (1 if has_tail else 0)
+        if self._num_tokens == 0 or total_pages == 0:
+            z = np.zeros((H_q, Q, eff_dc), dtype=np.float32)
+            out_z = z[:, 0, :] if orig_ndim == 2 else z
+            return out_z, self._build_attn_stats(
+                total_pages=0, kept_pages=0, pruned_pages=0, call_total_cand=0, do_prune=do_prune, eps=eps
+            )
+
+        if causal:
+            p_off = (self._num_tokens - Q) if pos_offset is None else int(pos_offset)
+            q_positions = [p_off + qi for qi in range(Q)]
+        else:
+            q_positions = [self._num_tokens - 1 for _ in range(Q)]
+
+        sealed_starts = self._meta.page_start_tok[:n_sealed]
+        sealed_lens = self._meta.page_lens[:n_sealed]
+
+        if prune_eligible:
+            missing = np.nonzero(self._meta.has_stats[:n_sealed] == 0)[0]
+            for mi in missing.tolist():
+                pid_m = int(self._meta.page_ids[mi])
+                frame_m = self.vault.read_page(pid_m)
+                lat_u16_m = decode_mla_latent_page_bf16_u16(
+                    frame_m.codec_id, frame_m.payload, frame_m.num_tokens, frame_m.head_dim, expected_crc32=None
+                )
+                st_m = compute_kv_page_stats(
+                    bf16_u16_to_f32(lat_u16_m[None, :, :]), r_quant=np.zeros(1, dtype=np.float32)
+                )
+                self._meta.k_mean[mi] = st_m["k_mean"]
+                self._meta.r_sphere[mi] = st_m["r_sphere"]
+                self._meta.r_quant[mi] = st_m["r_quant"]
+                self._meta.r_eff[mi] = st_m["r_eff"]
+                self._meta.k_min[mi] = st_m["k_min"]
+                self._meta.k_max[mi] = st_m["k_max"]
+                self._meta.has_stats[mi] = np.uint8(1)
+
+        keep_sets: dict[tuple[int, int], set[int]] = {}
+        union_sealed: set[int] = set()
+        call_pruned = 0
+        call_total_cand = 0
+        call_kept_sum = 0
+        call_kept_cnt = 0
+        tail_start_tok = self._num_tokens - self._tail_tokens if has_tail else self._num_tokens
+
+        for qi in range(Q):
+            t_q = q_positions[qi]
+            if causal:
+                vis_idx = [pi for pi in range(n_sealed) if int(sealed_starts[pi]) <= t_q]
+                full_vis = [pi for pi in vis_idx if int(sealed_starts[pi]) + int(sealed_lens[pi]) - 1 <= t_q]
+                boundary_vis = [pi for pi in vis_idx if int(sealed_starts[pi]) + int(sealed_lens[pi]) - 1 > t_q]
+                tail_vis = has_tail and (tail_start_tok <= t_q)
+            else:
+                full_vis = list(range(n_sealed))
+                boundary_vis = []
+                tail_vis = has_tail
+
+            for hh in range(H_q):
+                call_total_cand += len(full_vis)
+                if prune_eligible:
+                    self.total_page_queries += len(full_vis)
+                if prune_eligible and len(full_vis) > 1:
+                    fv = np.asarray(full_vis, dtype=np.int64)
+                    kept_local = cert_prune_hybrid(
+                        q_abs[hh, qi],
+                        self._meta.k_mean[fv, 0, :],
+                        self._meta.r_sphere[fv, 0],
+                        self._meta.r_quant[fv, 0],
+                        self._meta.k_min[fv, 0, :],
+                        self._meta.k_max[fv, 0, :],
+                        self._meta.page_lens[fv],
+                        page_size=self.page_size,
+                        eps_mass=eps,
+                        inv_sqrt_d=scale,
+                    )
+                    kept_sealed = [full_vis[int(k_i)] for k_i in kept_local.tolist()]
+                    pruned_here = len(full_vis) - len(kept_sealed)
+                    call_pruned += pruned_here
+                    self.pages_pruned_before_disk += pruned_here
+                else:
+                    kept_sealed = full_vis
+                kset = set(kept_sealed) | set(boundary_vis)
+                keep_sets[(hh, qi)] = kset
+                union_sealed.update(kset)
+                call_kept_sum += len(kset) + (1 if tail_vis else 0)
+                call_kept_cnt += 1
+
+        sorted_u = sorted(union_sealed)
+        avg_kept = int(round(call_kept_sum / max(1, call_kept_cnt)))
+
+        # Try native fused C++20 nexus_disk_mla_attend64_masked_f32 when all surviving pages are on disk
+        if not has_tail and sorted_u:
+            lib = _get_core_lib()
+            c_mla = (
+                _get_ctypes_fn(
+                    lib,
+                    "nexus_disk_mla_attend64_masked_f32",
+                    ctypes.c_int32,
+                    _DISK_MLA_ATTEND_MASKED_ARGTYPES,
+                )
+                if lib is not None
+                else None
+            )
+            if c_mla is not None:
+                desc_all = self._sync_desc_cache(use_64=True)
+                if desc_all is not None:
+                    desc_view = np.ascontiguousarray(desc_all[np.asarray(sorted_u, dtype=np.int64)])
+                    mid = desc_view["mode_id"]
+                    cid = desc_view["codec_id"]
+                    if bool(np.all((mid == 7) & ((cid == 0) | (cid == 4) | (cid == 5) | (cid == 11)))):
+                        total_q = H_q * Q
+                        q_words = (total_q + 63) // 64
+                        n_u = len(sorted_u)
+                        max_p = sorted_u[-1] + 1
+                        p_lut = np.full(max_p, -1, dtype=np.int32)
+                        p_lut[np.asarray(sorted_u, dtype=np.int64)] = np.arange(n_u, dtype=np.int32)
+                        page_q_mask = np.zeros((n_u, q_words), dtype=np.uint64)
+                        for (hh, qi), kset in keep_sets.items():
+                            if not kset:
+                                continue
+                            q_idx = hh * Q + qi
+                            wi = q_idx >> 6
+                            bit = np.uint64(1 << (q_idx & 63))
+                            pos_arr = p_lut[np.fromiter(kset, dtype=np.int64, count=len(kset))]
+                            np.bitwise_or.at(page_q_mask[:, wi], pos_arr, bit)
+                        q_pos_arr = np.ascontiguousarray(q_positions, dtype=np.int64) if causal else None
+                        out_nat = np.empty((H_q, Q, eff_dc), dtype=np.float32)
+                        bytes_read = ctypes.c_uint64(0)
+                        crc_checks = ctypes.c_uint64(0)
+                        crc_fail_page = ctypes.c_uint64(0)
+                        with self.vault.reader_guard():
+                            slab_h = self.vault.get_native_slab_handle()
+                            if slab_h:
+                                rc = int(
+                                    c_mla(
+                                        slab_h,
+                                        desc_view.ctypes.data,
+                                        n_u,
+                                        page_q_mask.ctypes.data,
+                                        q_abs.ctypes.data,
+                                        q_pos_arr.ctypes.data if q_pos_arr is not None else 0,
+                                        H_q,
+                                        Q,
+                                        eff_dc,
+                                        eff_dr,
+                                        ctypes.c_float(scale),
+                                        1 if causal else 0,
+                                        out_nat.ctypes.data,
+                                        ctypes.byref(bytes_read),
+                                        ctypes.byref(crc_checks),
+                                        ctypes.byref(crc_fail_page),
+                                    )
+                                )
+                                if rc == 0:
+                                    b_read = int(bytes_read.value)
+                                    c_chk = int(crc_checks.value)
+                                    self.pages_read_from_disk += n_u
+                                    self.bytes_read_from_disk += b_read
+                                    self.vault.reads_total += n_u
+                                    self.vault.bytes_read += b_read
+                                    self.vault.crc32_checks += c_chk
+                                    self.native_attn_hits += 1
+                                    out_res = out_nat[:, 0, :] if orig_ndim == 2 else out_nat
+                                    return out_res, self._build_attn_stats(
+                                        total_pages=total_pages,
+                                        kept_pages=avg_kept,
+                                        pruned_pages=call_pruned,
+                                        call_total_cand=call_total_cand,
+                                        do_prune=do_prune,
+                                        eps=eps,
+                                    )
+                                if rc == -2:
+                                    self.vault.crc32_failures += 1
+                                    fail_1 = int(crc_fail_page.value)
+                                    bad_pid = int(self._meta.page_ids[sorted_u[fail_1 - 1]]) if 1 <= fail_1 <= n_u else -1
+                                    raise KVCacheCorruptionError(
+                                        f"Native disk_mla_attend64_masked_f32 CRC failure on page_id={bad_pid}"
+                                    )
+
+        # Exact float64 online-softmax NumPy fallback over compressed BF16 latent pages
+        G = H_q * Q
+        gq_map: list[tuple[int, int]] = [(hh, qi) for hh in range(H_q) for qi in range(Q)]
+        q_mat = np.stack([q_abs[hh, qi] for hh, qi in gq_map], axis=0).astype(np.float64)
+        m_cur = np.full(G, -np.inf, dtype=np.float64)
+        l_cur = np.zeros(G, dtype=np.float64)
+        o_cur = np.zeros((G, eff_dc), dtype=np.float64)
+
+        if sorted_u:
+            pids = [self._meta.page_ids_list[pi] for pi in sorted_u]
+            frames = self.vault.read_pages_batch(pids)
+            for pi, frame in zip(sorted_u, frames):
+                self.pages_read_from_disk += 1
+                self.bytes_read_from_disk += frame.physical_bytes
+                lat_u16 = decode_mla_latent_page_bf16_u16(
+                    frame.codec_id, frame.payload, frame.num_tokens, frame.head_dim, expected_crc32=None
+                )
+                lat_f64 = bf16_u16_to_f32(lat_u16).astype(np.float64)
+                st_tok = int(self._meta.page_start_tok[pi])
+                scores = (q_mat @ lat_f64.T) * scale
+                pos_t = np.arange(st_tok, st_tok + int(lat_f64.shape[0]), dtype=np.int64)
+                for gi, (hh, qi) in enumerate(gq_map):
+                    if pi not in keep_sets[(hh, qi)]:
+                        scores[gi] = -np.inf
+                    elif causal:
+                        scores[gi] = np.where(pos_t <= q_positions[qi], scores[gi], -np.inf)
+                m_cur, l_cur, o_cur = _online_softmax_merge(m_cur, l_cur, o_cur, scores, lat_f64[:, :eff_dc])
+
+        if has_tail and self._tail_k is not None:
+            lat_tail = bf16_u16_to_f32(self._tail_k).astype(np.float64)
+            scores = (q_mat @ lat_tail.T) * scale
+            if causal:
+                pos_t = np.arange(tail_start_tok, tail_start_tok + int(lat_tail.shape[0]), dtype=np.int64)
+                for gi, (_hh, qi) in enumerate(gq_map):
+                    scores[gi] = np.where(pos_t <= q_positions[qi], scores[gi], -np.inf)
+            m_cur, l_cur, o_cur = _online_softmax_merge(m_cur, l_cur, o_cur, scores, lat_tail[:, :eff_dc])
+
+        denom = np.maximum(l_cur, 1e-300)[:, None]
+        res = (o_cur / denom).astype(np.float32).reshape(H_q, Q, eff_dc)
+        out = res[:, 0, :] if orig_ndim == 2 else res
+        return out, self._build_attn_stats(
+            total_pages=total_pages,
+            kept_pages=avg_kept,
+            pruned_pages=call_pruned,
+            call_total_cand=call_total_cand,
+            do_prune=do_prune,
+            eps=eps,
+        )
+
     def _safe_delete_old_pages(self, old_pids: Sequence[int]) -> None:
         """Unpin (if needed), purge prefetch/L1/L2, and delete superseded tail pages."""
         if not old_pids:
@@ -1770,7 +2252,16 @@ class DiskContextStore:
 
     def seal(self) -> Optional[int]:
         """Spill any open partial tail page to disk so zero KV tokens stay in RAM."""
-        if self._tail_tokens <= 0 or self._tail_k is None or self._tail_v is None:
+        if self._tail_tokens <= 0 or self._tail_k is None:
+            return None
+        if self.mode == MODE_MLA_LATENT_BF16 and self._tail_v is None:
+            t_buf = self._tail_k
+            start_tok = self._num_tokens - self._tail_tokens
+            self._tail_k = None
+            self._tail_tokens = 0
+            self._tail_is_bf16_u16 = False
+            return self._spill_mla_page(t_buf, start_tok=start_tok)
+        if self._tail_v is None:
             return None
         k_t = self._tail_k
         v_t = self._tail_v
@@ -3334,6 +3825,70 @@ class MultiLayerDiskContext:
         self.close()
 
 
+def verify_mla_disk_context() -> dict[str, Any]:
+    """Run lossless round-trip + causal/pruned absorbed MLA Disk-KV verification checks."""
+    rng = np.random.default_rng(4100)
+    d_c, d_rope, h_q, t_seq, q_len, page_sz = 32, 16, 4, 140, 5, 32
+    d_lat = d_c + d_rope
+
+    # 1. Codec round-trip with 0 bit flips on BF16-rounded latent page
+    t_ax = np.linspace(0.0, 2.0, 64, dtype=np.float32)[:, None]
+    lat_f = (0.4 * np.sin(t_ax) + rng.standard_normal((64, d_lat)).astype(np.float32) * 0.01).astype(np.float32)
+    lat_u16 = f32_to_bf16_u16(lat_f)
+    cid, blob, crc, st = encode_mla_latent_page(lat_u16, compression_profile=PROFILE_ULTRA)
+    dec_u16 = decode_mla_latent_page_bf16_u16(cid, blob, 64, d_lat, expected_crc32=crc)
+    flips = int(np.sum(dec_u16 != lat_u16))
+    if flips != 0:
+        raise AssertionError(f"MLA codec round-trip bit flips={flips}")
+
+    # 2. End-to-end DiskContextStore.mla_zero_ram_exact append_mla + attend_mla (causal + pruned)
+    c_kv = f32_to_bf16_u16(rng.standard_normal((t_seq, d_c)).astype(np.float32) * 0.5)
+    k_pe = f32_to_bf16_u16(rng.standard_normal((t_seq, d_rope)).astype(np.float32) * 0.5)
+    q_nope = rng.standard_normal((h_q, q_len, d_c)).astype(np.float32) * 0.5
+    q_pe = rng.standard_normal((h_q, q_len, d_rope)).astype(np.float32) * 0.5
+
+    cfg = DiskContextConfig.mla_zero_ram_exact(d_c, d_rope, page_size=page_sz)
+    with DiskContextStore(num_kv_heads=1, head_dim=d_lat, config=cfg) as store:
+        store.append_mla(c_kv, k_pe, flush_partial=True)
+        out_disk, stats_disk = store.attend_mla(q_nope, q_pe, causal=True)
+        out_pruned, stats_pruned = store.attend_mla(
+            q_nope, q_pe, causal=True, use_cert_prune=True, eps_mass=1e-2
+        )
+
+    # Exact float64 reference over BF16-widened latents
+    lat_ref = np.concatenate([bf16_u16_to_f32(c_kv), bf16_u16_to_f32(k_pe)], axis=-1).astype(np.float64)
+    q_abs = np.concatenate([q_nope, q_pe], axis=-1).astype(np.float64)
+    scale = 1.0 / math.sqrt(float(d_lat))
+    q_pos = np.arange(t_seq - q_len, t_seq, dtype=np.int64)
+    ref = np.zeros((h_q, q_len, d_c), dtype=np.float64)
+    for hh in range(h_q):
+        for qi in range(q_len):
+            sc = (lat_ref @ q_abs[hh, qi]) * scale
+            sc = np.where(np.arange(t_seq) <= q_pos[qi], sc, -np.inf)
+            sc = sc - np.max(sc)
+            w = np.exp(sc)
+            w /= np.sum(w)
+            ref[hh, qi] = w @ lat_ref[:, :d_c]
+    max_err = float(np.max(np.abs(out_disk.astype(np.float64) - ref)))
+    prune_err = float(np.max(np.abs(out_pruned.astype(np.float64) - ref)))
+    if max_err > 1e-5:
+        raise AssertionError(f"MLA disk attend max_err={max_err}")
+    if prune_err > 0.05:
+        raise AssertionError(f"MLA pruned attend prune_err={prune_err}")
+
+    return {
+        "ok": True,
+        "codec_id": int(cid),
+        "bit_flips": flips,
+        "logical_bytes": int(st["logical_bytes"]),
+        "physical_bytes": len(blob),
+        "max_err": max_err,
+        "prune_err": prune_err,
+        "stats": stats_disk,
+        "pruned_stats": stats_pruned,
+    }
+
+
 __all__ = [
     "DiskContextConfig",
     "DiskContextStore",
@@ -3344,4 +3899,5 @@ __all__ = [
     "TIER_L3_DISK",
     "TIER_OPEN",
     "namespace_id_for_model",
+    "verify_mla_disk_context",
 ]

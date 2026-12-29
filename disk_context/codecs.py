@@ -38,6 +38,7 @@ MODE_FWHT_Q4 = "fwht_q4"
 MODE_K8V4 = "k8v4"
 MODE_INT8 = "int8"
 MODE_FP16 = "fp16"
+MODE_MLA_LATENT_BF16 = "mla_latent_bf16"
 
 VALID_MODES: tuple[str, ...] = (
     MODE_BF16_EXACT,
@@ -46,6 +47,7 @@ VALID_MODES: tuple[str, ...] = (
     MODE_K8V4,
     MODE_INT8,
     MODE_FP16,
+    MODE_MLA_LATENT_BF16,
 )
 
 MODE_TO_ID: dict[str, int] = {
@@ -55,6 +57,7 @@ MODE_TO_ID: dict[str, int] = {
     MODE_K8V4: 4,
     MODE_INT8: 5,
     MODE_FP16: 6,
+    MODE_MLA_LATENT_BF16: 7,
 }
 ID_TO_MODE: dict[int, str] = {v: k for k, v in MODE_TO_ID.items()}
 
@@ -218,6 +221,12 @@ def probe_native_capabilities() -> dict[str, bool]:
             and hasattr(lib, "nexus_disk_slab_open")
             and hasattr(lib, "nexus_disk_slab_close")
             and hasattr(lib, "nexus_disk_kv_attend_f32")
+        ),
+        "disk_mla_attend64_masked_f32": bool(
+            lib is not None
+            and hasattr(lib, "nexus_disk_slab_open")
+            and hasattr(lib, "nexus_disk_slab_close")
+            and hasattr(lib, "nexus_disk_mla_attend64_masked_f32")
         ),
         "kv_page_stats_f32": bool(lib is not None and hasattr(lib, "nexus_kv_page_stats_f32")),
         "cert_prune_hybrid": bool(
@@ -2432,6 +2441,9 @@ def encode_kv_page(
             f"Unsupported compression_profile {profile!r}; choose from {VALID_COMPRESSION_PROFILES}"
         )
 
+    if mode == MODE_MLA_LATENT_BF16:
+        raise ValueError("Use encode_mla_latent_page() for MODE_MLA_LATENT_BF16")
+
     k_in, v_in = _normalize_kv_htd(k_f32, v_f32)
     H, T, D = int(k_in.shape[0]), int(k_in.shape[1]), int(k_in.shape[2])
 
@@ -2851,6 +2863,89 @@ def decode_kv_page(
     raise KVCacheCorruptionError(f"Unhandled mode={mode!r}")
 
 
+def encode_mla_latent_page(
+    lat_bf16_or_f32: np.ndarray,
+    compression_profile: str = PROFILE_BALANCED,
+    compute_stats: bool = True,
+) -> tuple[int, bytes, int, dict[str, Any]]:
+    """Encode one absorbed MLA compressed latent page ``[T, D_lat]`` (or ``[1, T, D_lat]``).
+
+    Uses ``ZEXP_COMPACT`` (or ``RAW`` bypass) plus optional native ``DELTA_BP``
+    with ``v_bf16_or_null=None`` when strictly smaller, guaranteeing 0 bit flips
+    against the BF16-rounded latent tensor and exact latent page geometry stats
+    (``k_mean``, ``r_sphere``, ``k_min``, ``k_max``).
+
+    Returns ``(codec_id, payload_bytes, crc32_u32, stats_dict)``.
+    """
+    profile = str(compression_profile)
+    if profile not in VALID_COMPRESSION_PROFILES:
+        raise ValueError(
+            f"Unsupported compression_profile {profile!r}; choose from {VALID_COMPRESSION_PROFILES}"
+        )
+    arr = np.asarray(lat_bf16_or_f32)
+    if arr.ndim == 2:
+        lat_1td = arr[None, :, :]
+    elif arr.ndim == 3 and int(arr.shape[0]) == 1:
+        lat_1td = arr
+    else:
+        raise ValueError(
+            f"Expected 2D [T, D_lat] or 3D [1, T, D_lat] MLA latent array, got {arr.shape}"
+        )
+    T = int(lat_1td.shape[1])
+    D_lat = int(lat_1td.shape[2])
+    lat_u16 = (
+        np.ascontiguousarray(lat_1td, dtype=np.uint16)
+        if arr.dtype == np.uint16
+        else f32_to_bf16_u16(lat_1td)
+    )
+    logical_bytes = int(lat_u16.nbytes)
+
+    codec_id, payload = _encode_zexp_compact_bf16(lat_u16.ravel())
+    best_len = len(payload) if codec_id != CODEC_RAW else logical_bytes
+
+    run_delta = (profile == PROFILE_ULTRA) or (
+        profile == PROFILE_BALANCED and T >= 4 and _quick_is_correlated(lat_u16, lat_u16)
+    )
+    if run_delta and T > 0:
+        db_blob = _try_native_delta_bp_encode_bf16(lat_u16, v_bf16=None)
+        if db_blob is not None and len(db_blob) < best_len:
+            codec_id = CODEC_DELTA_BP
+            payload = db_blob
+
+    if compute_stats:
+        lat_exact_f32 = bf16_u16_to_f32(lat_u16)
+        stats = compute_kv_page_stats(lat_exact_f32, r_quant=np.zeros(1, dtype=np.float32))
+        stats["enc_dim"] = D_lat
+        stats["logical_bytes"] = logical_bytes
+    else:
+        stats = {"enc_dim": D_lat, "logical_bytes": logical_bytes, "has_stats": False}
+
+    crc = crc32_ieee_fast(payload)
+    return codec_id, payload, crc, stats
+
+
+def decode_mla_latent_page_bf16_u16(
+    codec_id: int,
+    payload_bytes: bytes | bytearray | memoryview,
+    num_tokens: int,
+    latent_dim: int,
+    expected_crc32: Optional[int] = None,
+) -> np.ndarray:
+    """Decode an absorbed MLA latent BF16 page to exact ``uint16 [T, D_lat]`` (0 bit flips)."""
+    mv, verify_inner = _verify_crc_mv(payload_bytes, expected_crc32)
+    T = int(num_tokens)
+    D_lat = int(latent_dim)
+    n_elems = T * D_lat
+    cid = int(codec_id)
+    if cid == CODEC_DELTA_BP:
+        arr = _try_native_delta_bp_decode_bf16(
+            mv, 1, T, D_lat, split_kv=False, verify_crc=verify_inner
+        )
+        return np.ascontiguousarray(arr, dtype=np.uint16).reshape(T, D_lat)
+    flat = _decode_bf16_stream(cid, mv, n_elems, verify_crc=verify_inner)
+    return np.ascontiguousarray(flat, dtype=np.uint16).reshape(T, D_lat)
+
+
 # ---------------------------------------------------------------------------
 # Hybrid Sphere+AABB certified pruning (native or exact float64 fallback)
 # ---------------------------------------------------------------------------
@@ -3021,6 +3116,7 @@ __all__ = [
     "MODE_FWHT_Q4",
     "MODE_INT8",
     "MODE_K8V4",
+    "MODE_MLA_LATENT_BF16",
     "MODE_TO_ID",
     "PROFILE_BALANCED",
     "PROFILE_FAST",
@@ -3034,7 +3130,9 @@ __all__ = [
     "crc32_ieee_fast",
     "decode_kv_page",
     "decode_kv_page_bf16_u16",
+    "decode_mla_latent_page_bf16_u16",
     "encode_kv_page",
+    "encode_mla_latent_page",
     "f32_to_bf16_u16",
     "fwht_f32",
     "paged_attn_native_bf16_f32",

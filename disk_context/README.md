@@ -1,4 +1,4 @@
-# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v40.0 CHRONOS)
+# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v41.0 TITAN)
 
 An optional, self-contained package that keeps model KV context out of RAM on
 disk/NVMe with bit-exact lossless storage (`0` bit flips across all 65,536
@@ -42,6 +42,11 @@ with DiskContextStore(num_kv_heads=4, head_dim=64, config=cfg) as store:
 | `tiered_lossless` | `bf16_exact` | `balanced` | `16` | `64.0` | `1e-3` | `True` |
 | `tiered_q4_dense` | `fwht_q4` | `balanced` | `16` | `32.0` | `1e-3` | `True` |
 | `mobile_fast_l1` | `bf16_exact` | `fast` | `>=4` (L1 RAM) | `0.0` | `1e-3` | `True` (async bg write, zero sync `fsync`) |
+
+## v41.0 TITAN Verification (`v41_titan.json`, `27/27` Verify Suite)
+
+- Measured in [`v41_titan.json`](../bench/results/v41_titan.json) (`quick=false`, `ram_pages=0`, `8K` seq): `rss_delta_mb: 0.086 MB`, `bf16_exact_eps0: 1.9725 ms` (`0` flips, `err=1.2e-07`), `landmark: 0.2138 ms` (`99.22%` bypass, `err=8e-07`), **`correlated_8k` `balanced`/`ultra`: `1.8384×` (`2,286,656 B`, `0` flips)**, `pred_id=3: 1.8332×`, `pred_id=4: 1.8879×`, `mobile_fast_l1_async_put_ms: 3.9475 ms`, **`hot_l1_get_ms: 0.0009 ms`**, `compact_vault: 7.347 ms` (`details.elapsed_ms: 7.098 ms`, `1,393,545 B` reclaimed, CRC OK), **`radix_prefix_hit: 0.0176 ms` (`2,495.92×`)**.
+- `python -m disk_context verify`: **`27/27` checks passed**; `DELTA_BP_EX pred_id=5`: **`2.0195×` (`267.04 / 332.09 MB/s`, `0` flips)**.
 
 ## v40.0 CHRONOS `VaultCompactSession`, `DELTA_BP_EX pred_id=5` & Native Fixes
 
