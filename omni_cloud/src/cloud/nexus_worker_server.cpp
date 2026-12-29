@@ -28,6 +28,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -3280,14 +3281,26 @@ struct Nxc2WorkerServer::Impl {
     }
 
     void accept_loop() {
+        const NexusSock ls = listen_sock;
         while (running.load(std::memory_order_acquire)) {
+#ifndef _WIN32
+            struct pollfd pfd{};
+            pfd.fd = ls;
+            pfd.events = POLLIN;
+            const int pr = ::poll(&pfd, 1, 50);
+            if (pr == 0) continue;
+            if (pr < 0) {
+                if (!running.load(std::memory_order_acquire)) break;
+                continue;
+            }
+#endif
             sockaddr_storage peer{};
 #ifdef _WIN32
             int peer_len = sizeof(peer);
 #else
             socklen_t peer_len = sizeof(peer);
 #endif
-            NexusSock cs = ::accept(listen_sock, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+            NexusSock cs = ::accept(ls, reinterpret_cast<sockaddr*>(&peer), &peer_len);
             if (cs == kInvalidSock) {
                 if (!running.load(std::memory_order_acquire)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -3881,12 +3894,20 @@ void Nxc2WorkerServer::stop() noexcept {
     }
     impl_->shm_pipe_cv.notify_all();
     impl_->forward_pool.shutdown();
-    if (impl_->listen_sock != kInvalidSock) {
-        nexus_close_sock(impl_->listen_sock);
-        impl_->listen_sock = kInvalidSock;
+    NexusSock ls = impl_->listen_sock;
+    impl_->listen_sock = kInvalidSock;
+    if (ls != kInvalidSock) {
+        nexus_shutdown_sock(ls);
+#ifdef _WIN32
+        nexus_close_sock(ls);
+        ls = kInvalidSock;
+#endif
     }
     if (impl_->accept_thread.joinable()) {
         impl_->accept_thread.join();
+    }
+    if (ls != kInvalidSock) {
+        nexus_close_sock(ls);
     }
     {
         std::vector<std::thread> to_join;

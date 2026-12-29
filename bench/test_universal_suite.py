@@ -61,6 +61,20 @@ nn = torch.nn
 # ---------------------------------------------------------------------------
 
 
+def _open_opencl_or_skip(ffi: Any, uri: str = "gpu://opencl:0") -> Any:
+    if not ffi.cloud_available:
+        pytest.skip("nexus_cloud shared library not available")
+    try:
+        h = ffi.NexusCloudHandle(uri)
+    except Exception as exc:
+        pytest.skip(f"OpenCL GPU not available ({exc})")
+    info = h.gpu_info()
+    if not info.get("available"):
+        h.close()
+        pytest.skip("OpenCL GPU not available")
+    return h
+
+
 def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     af = np.asarray(a, dtype=np.float64).ravel()
     bf = np.asarray(b, dtype=np.float64).ravel()
@@ -718,7 +732,10 @@ def test_10_planner_cloud_loopback_and_opencl() -> None:
     asyncio.run(_run_loopback())
 
     if ffi.cloud_available:
-        handle = ffi.NexusCloudHandle("gpu://opencl:0,cpu://avx2:4")
+        try:
+            handle = ffi.NexusCloudHandle("gpu://opencl:0,cpu://avx2:4")
+        except Exception:
+            handle = ffi.NexusCloudHandle("cpu://avx2:4")
         try:
             assert handle.stats_json() is not None
             assert handle.supports_quant
@@ -1789,7 +1806,7 @@ def test_21_opencl_fused_ffn_block_and_auto_omni_split() -> None:
     x1 = rng.standard_normal((1, hidden), dtype=np.float32)
     x8 = rng.standard_normal((8, hidden), dtype=np.float32)
 
-    handle = ffi.NexusCloudHandle("gpu://opencl:0")
+    handle = _open_opencl_or_skip(ffi)
     try:
         qg = ffi.QuantMatrix.from_f32(w_gate, ffi.NEXUS_QTYPE_Q4_0)
         qu = ffi.QuantMatrix.from_f32(w_up, ffi.NEXUS_QTYPE_Q4_0)
@@ -2505,7 +2522,7 @@ def test_28_omni_split_pareto_guarantee() -> None:
     # Measure GPU-only first and close gpu_h so only one OpenCL context exists at a time.
     t_gpu_bf: dict[int, float] = {}
     t_gpu_q4: dict[int, float] = {}
-    gpu_h = ffi.NexusCloudHandle("gpu://opencl:0")
+    gpu_h = _open_opencl_or_skip(ffi)
     try:
         tid_g_bf = gpu_h.put_tensor_bf16(w_bf16, tensor_id=1)
         tid_g_q4 = gpu_h.put_tensor_quant(ffi.NEXUS_QTYPE_Q4_0, qm_q4.data, rows, cols, tensor_id=2)
@@ -4057,7 +4074,7 @@ def test_43_v35_quasar_opencl_soa_x12_and_ffn_chain() -> None:
         pytest.skip("nexus_cloud shared library not available")
 
     rng = np.random.default_rng(3543)
-    h = ffi.NexusCloudHandle("gpu://opencl:0")
+    h = _open_opencl_or_skip(ffi)
     try:
         # 1. Part18 SoA BF16-X12 accuracy across M=1, 8, 32 at 2048x2048
         rows, cols = 2048, 2048
@@ -4196,7 +4213,7 @@ def test_45_multigpu_enum_strict_backend_bf16_chain_and_pareto() -> None:
         ffi.NexusCloudHandle("gpu://opencl:99")
 
     # 2. Device enumeration + 0 B private_mem_spill + BF16-X12 2L chain parity
-    h = ffi.NexusCloudHandle("gpu://opencl:0")
+    h = _open_opencl_or_skip(ffi)
     try:
         n_devs = h.get_device_count()
         assert n_devs >= 1
@@ -4585,7 +4602,7 @@ def test_50_v37_opencl_soa_vram_and_strict_plugins() -> None:
     rows, cols = 2048, 2048
     wf = (rng.standard_normal((rows, cols)) * 0.03).astype(np.float32)
     wb = _fp32_to_bf16_u16(wf)
-    h = ffi.NexusCloudHandle("gpu://opencl:0")
+    h = _open_opencl_or_skip(ffi)
     try:
         assert h.get_max_spill() == 0
         vb = int(h.gpu_info().get("vram_used_mb", 0))
@@ -4847,7 +4864,12 @@ def test_57_v38_opencl_bf16io_chains_and_cpp_worker() -> None:
 
     if not ffi.cloud_available:
         pytest.skip("nexus_cloud shared library not available")
-    h = ffi.NexusCloudHandle("gpu://opencl:0")
+    if hasattr(ffi, "NexusCppWorkerHandle"):
+        with ffi.NexusCppWorkerHandle(node_id="t57-cpp", cluster_secret="s" * 32, require_auth=True) as w:
+            assert w.port > 0
+            st = w.stats_json()
+            assert isinstance(st, dict)
+    h = _open_opencl_or_skip(ffi)
     try:
         assert h.get_max_spill() == 0
         rng = np.random.default_rng(3857)
@@ -4868,12 +4890,6 @@ def test_57_v38_opencl_bf16io_chains_and_cpp_worker() -> None:
         assert int(h.gpu_info().get("vram_used_mb", 0)) >= 0
     finally:
         h.close()
-
-    if hasattr(ffi, "NexusCppWorkerHandle"):
-        with ffi.NexusCppWorkerHandle(node_id="t57-cpp", cluster_secret="s" * 32, require_auth=True) as w:
-            assert w.port > 0
-            st = w.stats_json()
-            assert isinstance(st, dict)
 
 
 # ---------------------------------------------------------------------------
@@ -5177,7 +5193,7 @@ def test_64_v39_opencl_bf16io_quant_and_pareto_hysteresis() -> None:
     rng = np.random.default_rng(3964)
     rows, cols = 256, 256
     w_f32 = rng.standard_normal((rows, cols), dtype=np.float32) * 0.04
-    h = ffi.NexusCloudHandle("gpu://opencl:0")
+    h = _open_opencl_or_skip(ffi)
     try:
         assert h.get_max_spill() == 0
         for qtype in (ffi.NEXUS_QTYPE_Q4_0, ffi.NEXUS_QTYPE_Q8_0):
@@ -5409,7 +5425,18 @@ def test_68_v40_opencl_part25_decode_layers_dev_pareto_and_mock_p2p() -> None:
 
     if not ffi.cloud_available:
         pytest.skip("nexus_cloud shared library not available")
-    sh = ffi.NexusCloudHandle("opencl:0,cpu://avx2:1")
+    # Optional Mock ABI v2.1 plugin test (decode_layer_dev + 2-device P2P pipeline_forward)
+    mock_dll = REPO_ROOT / "omni_cloud" / "build" / "Release" / "nexus_gpu_mock.dll"
+    if not mock_dll.exists():
+        mock_dll = REPO_ROOT / "omni_cloud" / "build" / "libnexus_gpu_mock.so"
+    if mock_dll.exists():
+        ms = ffi.NexusCloudHandle(f"plugin:{mock_dll}:0,plugin:{mock_dll}:1;pipe=auto")
+        try:
+            assert ms.can_access_peer(0, 1)
+        finally:
+            ms.close()
+
+    sh = _open_opencl_or_skip(ffi, "opencl:0,cpu://avx2:1")
     try:
         info = sh.gpu_info()
         if not info.get("available"):
@@ -5461,17 +5488,6 @@ def test_68_v40_opencl_part25_decode_layers_dev_pareto_and_mock_p2p() -> None:
         assert sh.get_max_spill() == 0
     finally:
         sh.close()
-
-    # Optional Mock ABI v2.1 plugin test (decode_layer_dev + 2-device P2P pipeline_forward)
-    mock_dll = REPO_ROOT / "omni_cloud" / "build" / "Release" / "nexus_gpu_mock.dll"
-    if not mock_dll.exists():
-        mock_dll = REPO_ROOT / "omni_cloud" / "build" / "libnexus_gpu_mock.so"
-    if mock_dll.exists():
-        ms = ffi.NexusCloudHandle(f"plugin:{mock_dll}:0,plugin:{mock_dll}:1;pipe=auto")
-        try:
-            assert ms.can_access_peer(0, 1)
-        finally:
-            ms.close()
 
 
 # ---------------------------------------------------------------------------
@@ -6338,9 +6354,7 @@ def test_77_v41_nxar_v8v9_decode_fix_and_bench13_integrity() -> None:
 def test_78_v41_opencl_gpu_finish_batched_decode_and_pareto_fix() -> None:
     from nexus import native_ffi as ffi
 
-    if not ffi.cloud_available:
-        pytest.skip("nexus_cloud shared library not available")
-    handle = ffi.NexusCloudHandle("gpu://opencl:0")
+    handle = _open_opencl_or_skip(ffi)
     bufs: list[int] = []
     try:
         info = handle.gpu_info()

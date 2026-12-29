@@ -18,6 +18,7 @@ jobs:
   hygiene-audit:
     name: Hygiene & Binary Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Enforce zero banned strings and zero committed binaries
@@ -195,6 +196,7 @@ jobs:
   build-linux:
     name: Build & Test (Linux x86-64, 10 base native TUs + ISA TUs)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install build tools
@@ -246,6 +248,7 @@ jobs:
   build-windows:
     name: Build & Test (Windows MSVC x64, 10 base native TUs + ISA TUs)
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Configure CMake (MSVC)
@@ -269,6 +272,7 @@ jobs:
   build-android-arm64:
     name: Cross-Compile (Android ARM64 NDK)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install build tools and Android NDK
@@ -313,6 +317,7 @@ jobs:
   python-tests:
     name: Python Universal Verification Suite (88 Tests)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [build-linux]
     steps:
       - uses: actions/checkout@v4
