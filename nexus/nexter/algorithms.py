@@ -1655,12 +1655,18 @@ class StructuredTelemetryCodec:
             return body
         if tag == 1:
             dec = zlib.decompressobj()
-            out = dec.decompress(body, max_size + 1)
+            try:
+                out = dec.decompress(body, max_size + 1)
+            except zlib.error as exc:
+                raise ValueError(f"Telemetry zlib payload corrupt: {exc}") from exc
             if len(out) > max_size or dec.unconsumed_tail:
                 raise ValueError(
                     "Telemetry zlib payload exceeds max_size (decompression bomb guard)"
                 )
-            tail = dec.flush()
+            try:
+                tail = dec.flush()
+            except zlib.error as exc:
+                raise ValueError(f"Telemetry zlib payload corrupt on flush: {exc}") from exc
             if tail:
                 out += tail
                 if len(out) > max_size:

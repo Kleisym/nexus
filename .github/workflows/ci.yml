@@ -230,6 +230,7 @@ jobs:
         run: |
           cmake -S omni_cloud -B omni_cloud/build -G Ninja -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }} -DNEXUS_ENABLE_MOCK_GPU_PLUGIN=ON
           cmake --build omni_cloud/build --parallel
+          cp -f omni_cloud/build/plugins/mock/*.so* omni_cloud/build/
       - name: Upload Linux native library artifact
         uses: actions/upload-artifact@v4
         with:
@@ -240,9 +241,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: nexus-cloud-linux-x86_64
-          path: |
-            omni_cloud/build/*.so*
-            omni_cloud/build/plugins/mock/*.so*
+          path: omni_cloud/build/*.so*
           if-no-files-found: error
 
   build-windows:

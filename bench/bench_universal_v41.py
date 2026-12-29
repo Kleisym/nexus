@@ -4876,7 +4876,10 @@ def _b13_workload_d_opencl_gpu(quick: bool, ffi: Any) -> dict[str, Any]:
     """Workload D: OpenCL GPU Batched M=8 Verify + mandatory gpu_finish sync."""
     if ffi is None or not getattr(ffi, "cloud_available", False):
         return {"status": "skipped", "reason": "OpenCL GPU unavailable"}
-    handle = ffi.NexusCloudHandle("gpu://opencl:0")
+    try:
+        handle = ffi.NexusCloudHandle("gpu://opencl:0")
+    except Exception as exc:
+        return {"status": "skipped", "reason": f"OpenCL GPU unavailable ({exc})"}
     bufs: list[int] = []
     try:
         info = handle.gpu_info()
