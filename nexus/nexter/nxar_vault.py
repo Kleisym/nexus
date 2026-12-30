@@ -40,6 +40,7 @@ from .spec import (
     CODEC_DELTA_BP_P5,
     CODEC_NAMES,
     CODEC_NXAR_V9,
+    CODEC_NXAR_QUANT,
     CODEC_NXQ2_E8,
     CODEC_NXQ2_H,
     CODEC_NXQ4_H,
@@ -134,6 +135,104 @@ def _ffi_mod():
         return ffi
     except Exception:
         return None
+
+
+_NXAR_QUANT_BLOCK_BYTES: dict[int, int] = {2: 18, 8: 34, 40: 18, 41: 10, 43: 10}
+
+
+def _nxar_quant_core_lib():
+    ffi = _ffi_mod()
+    if ffi is None:
+        return None
+    loader = getattr(ffi, "load_core_lib", None)
+    if not callable(loader):
+        return None
+    try:
+        return loader()
+    except Exception:
+        return None
+
+
+def _nxar_quant_encode(raw: bytes, qtype: int, enc_flags: int = 0) -> bytes | None:
+    """Losslessly compress packed quant blocks via NXAQ3101 (returns None on bypass/unavail)."""
+    if qtype not in _NXAR_QUANT_BLOCK_BYTES or not raw:
+        return None
+    lib = _nxar_quant_core_lib()
+    if lib is None or not hasattr(lib, "nexus_nxar_quant_encode"):
+        return None
+    try:
+        import ctypes
+
+        raw_sym = getattr(lib, "nexus_nxar_quant_encode")
+        addr = ctypes.cast(raw_sym, ctypes.c_void_p).value
+        if not addr:
+            return None
+        fn = ctypes.CFUNCTYPE(
+            ctypes.c_int64,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint32,
+        )(addr)
+        src_arr = np.frombuffer(raw, dtype=np.uint8)
+        out_arr = np.empty(len(raw), dtype=np.uint8)
+        rc = int(
+            fn(
+                src_arr.ctypes.data,
+                len(raw),
+                int(qtype),
+                out_arr.ctypes.data,
+                len(raw),
+                int(enc_flags) & 0xFFFFFFFF,
+            )
+        )
+        if 0 < rc < len(raw):
+            return out_arr[:rc].tobytes()
+        return None
+    except Exception:
+        return None
+
+
+def _nxar_quant_decode(stored: bytes, expected_qtype: int, expected_out_bytes: int, *, verify_crc: bool = True) -> bytes:
+    """Decompress NXAQ3101 payload back to exact packed GGML/NXQ blocks."""
+    lib = _nxar_quant_core_lib()
+    if lib is None or not hasattr(lib, "nexus_nxar_quant_decode"):
+        raise RuntimeError("Native nexus_nxar_quant_decode unavailable to decode CODEC_NXAR_QUANT blob")
+    import ctypes
+
+    raw_sym = getattr(lib, "nexus_nxar_quant_decode")
+    addr = ctypes.cast(raw_sym, ctypes.c_void_p).value
+    if not addr:
+        raise RuntimeError("Native nexus_nxar_quant_decode symbol address is NULL")
+    fn = ctypes.CFUNCTYPE(
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_int32,
+    )(addr)
+    src_arr = np.frombuffer(stored, dtype=np.uint8)
+    out_arr = np.empty(max(0, int(expected_out_bytes)), dtype=np.uint8)
+    out_bytes = ctypes.c_uint64(0)
+    rc = int(
+        fn(
+            src_arr.ctypes.data,
+            len(stored),
+            int(expected_qtype),
+            out_arr.ctypes.data if expected_out_bytes > 0 else 0,
+            max(0, int(expected_out_bytes)),
+            ctypes.byref(out_bytes),
+            1 if verify_crc else 0,
+        )
+    )
+    if rc != 0:
+        raise ValueError(f"NXAQ3101 decode failed with rc={rc} for qtype={expected_qtype}")
+    return out_arr[: int(out_bytes.value)].tobytes()
 
 
 def _ffi_fn(name: str):
@@ -1237,8 +1336,9 @@ class NxarVault:
         tier: TierPolicy = TierPolicy.COLD_RAW,
         version_epoch: int | None = None,
         verify_dequant: bool = False,
+        compress_cold: bool = False,
     ) -> NexterBlockDescriptor:
-        """Quantize and store headerless packed GGML bytes for zero-copy ``mmap`` access."""
+        """Quantize and store packed GGML/NXQ bytes (headerless mmap on ``COLD_RAW``, optional NXAQ3101 on ``COLD_NXAR``/``compress_cold=True``)."""
         is_qm = (
             not isinstance(arr_f32, np.ndarray)
             and hasattr(arr_f32, "data")
@@ -1272,16 +1372,24 @@ class NxarVault:
                 raise ValueError(f"Quantization dequant verification failed for key {key!r} qtype={qt}")
 
         stored = packed
+        store_cid = cid
+        flags = FLAG_IMMUTABLE | FLAG_INPLACE_CPU
+        if (compress_cold or tier is TierPolicy.COLD_NXAR) and qt in _NXAR_QUANT_BLOCK_BYTES:
+            comp = _nxar_quant_encode(packed, qt)
+            if comp is not None and 0 < len(comp) < len(packed):
+                stored = comp
+                store_cid = CODEC_NXAR_QUANT
+                flags = FLAG_IMMUTABLE | FLAG_COMPRESSED
         if len(stored) > self.quota_bytes:
             raise ValueError(f"Packed quant tensor ({len(stored)} B) exceeds vault quota ({self.quota_bytes} B)")
 
-        probe_slice = stored[: min(len(stored), 65536)]
+        probe_slice = packed[: min(len(packed), 65536)]
         h_raw, _, _ = self.entropy_gate.probe_bytes(probe_slice) if probe_slice else (0.0, 0.0, 1)
         ent_q8 = int(min(255, max(0, round((h_raw / 8.0) * 255.0))))
         crc = _crc32_fast(stored)
         logical_bytes = rows * orig_cols * 4
-        flags = FLAG_IMMUTABLE | FLAG_INPLACE_CPU
-        codec_name = CODEC_NAMES.get(cid, f"quant_{qt}").lower()
+        hot_name = CODEC_NAMES.get(cid, f"quant_{qt}").lower()
+        cold_name = CODEC_NAMES.get(store_cid, hot_name).lower()
         blob_name = self._make_blob_name(key)
 
         with self._lock:
@@ -1293,7 +1401,7 @@ class NxarVault:
                 logical_size_bytes=logical_bytes,
                 physical_size_bytes=len(stored),
                 flags=flags,
-                codec_id=cid,
+                codec_id=store_cid,
                 entropy_q8=ent_q8,
                 residency_mask=tier.to_residency_mask(),
                 owner_node_id=self.owner_node_id,
@@ -1307,10 +1415,10 @@ class NxarVault:
                 desc=desc,
                 is_tensor=True,
                 shape=(rows, orig_cols),
-                dtype=codec_name,
+                dtype=hot_name,
                 role="quant_weight",
-                hot_format=codec_name,
-                cold_format=codec_name,
+                hot_format=hot_name,
+                cold_format=cold_name,
                 last_access_ns=time.time_ns(),
                 quant_qtype=qt,
                 quant_rows=rows,
@@ -1428,6 +1536,16 @@ class NxarVault:
             return self._decode_zexp_compact_bf16(
                 stored, entry.desc.logical_size_bytes // 2, verify_crc=verify_crc
             ).tobytes()
+        if cid == CODEC_NXAR_QUANT:
+            qt = entry.quant_qtype
+            if qt is None or qt not in _NXAR_QUANT_BLOCK_BYTES:
+                raise ValueError(f"Unsupported NXAR_QUANT qtype={qt!r} for key {entry.key!r}")
+            exp_bytes = int(entry.quant_rows) * (int(entry.quant_cols) // 32) * _NXAR_QUANT_BLOCK_BYTES[qt]
+            try:
+                return _nxar_quant_decode(stored, qt, exp_bytes, verify_crc=verify_crc)
+            except Exception as exc:
+                self._record_crc_error()
+                raise ValueError(f"NXAQ3101 decode failed for key {entry.key!r}: {exc}") from exc
         if cid == CODEC_RANS_LOHI or cid == CODEC_NXAR_V9:
             return self._decode_rans_bf16(
                 stored, entry.desc.logical_size_bytes // 2, verify_crc=verify_crc
@@ -1530,6 +1648,15 @@ class NxarVault:
         qt = entry.quant_qtype if entry.quant_qtype is not None else _CODEC_TO_QTYPE.get(entry.desc.codec_id)
         if qt is None:
             raise ValueError(f"Entry {key!r} is not a quantized tensor (codec_id={entry.desc.codec_id})")
+        if entry.desc.codec_id == CODEC_NXAR_QUANT:
+            if qt not in _NXAR_QUANT_BLOCK_BYTES:
+                raise ValueError(f"Unsupported NXAR_QUANT qtype={qt!r} for key {key!r}")
+            exp_bytes = int(entry.quant_rows) * (int(entry.quant_cols) // 32) * _NXAR_QUANT_BLOCK_BYTES[qt]
+            try:
+                stored = _nxar_quant_decode(stored, qt, exp_bytes, verify_crc=verify_crc)
+            except Exception as exc:
+                self._record_crc_error()
+                raise ValueError(f"NXAQ3101 decode failed for key {key!r}: {exc}") from exc
         from nexus import native_ffi as _ffi
 
         if qt in (40, 41, 43):

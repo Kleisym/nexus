@@ -31,6 +31,7 @@
 #include "nexus_io_portable.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -267,6 +268,155 @@ inline void conv1d_undo(
     }
 }
 
+inline float silu_scalar(float x) noexcept {
+    const float xc = std::max(-60.0f, std::min(60.0f, x));
+    return x / (1.0f + std::exp(-xc));
+}
+
+inline float dot_f32_ssm(const float* a, const float* b, uint32_t n) noexcept {
+    uint32_t i = 0u;
+#if NEXUS_SSM_HAS_AVX2
+    __m256 acc = _mm256_setzero_ps();
+    for (; i + 8u <= n; i += 8u) {
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+    }
+    __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+    float s = _mm_cvtss_f32(lo);
+#elif NEXUS_SSM_HAS_NEON
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (; i + 4u <= n; i += 4u) {
+        acc = vmlaq_f32(acc, vld1q_f32(a + i), vld1q_f32(b + i));
+    }
+    float s = vaddvq_f32(acc);
+#else
+    float s = 0.0f;
+#endif
+    for (; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+
+inline void l2_norm_inplace_ssm(float* x, uint32_t n) noexcept {
+    const float n2 = dot_f32_ssm(x, x, n);
+    const float inv = 1.0f / std::max(std::sqrt(std::max(0.0f, n2)), 1e-6f);
+    uint32_t i = 0u;
+#if NEXUS_SSM_HAS_AVX2
+    const __m256 vinv = _mm256_set1_ps(inv);
+    for (; i + 8u <= n; i += 8u) {
+        _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), vinv));
+    }
+#elif NEXUS_SSM_HAS_NEON
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    for (; i + 4u <= n; i += 4u) {
+        vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vinv));
+    }
+#endif
+    for (; i < n; ++i) x[i] *= inv;
+}
+
+inline void conv1d_step_channel_ring(
+    const float* src_row,
+    float* dst_row,
+    const float* w_row,
+    uint32_t cw,
+    float x_in,
+    float& out_val
+) noexcept {
+    if (cw == 0u || !w_row) {
+        out_val = x_in;
+        return;
+    }
+    float acc = 0.0f;
+    for (uint32_t w = 0u; w + 1u < cw; ++w) {
+        const float sv = src_row[w + 1u];
+        dst_row[w] = sv;
+        acc += sv * w_row[w];
+    }
+    dst_row[cw - 1u] = x_in;
+    acc += x_in * w_row[cw - 1u];
+    out_val = silu_scalar(acc);
+}
+
+// Fused ring-slot DeltaNet step: reads S_src directly into S_dst (zero pre-copy!)
+// and fuses query readout y_t = S_dst^T q_t into the write pass.
+inline void deltanet_ring_step_head(
+    const float* S_src,
+    float* S_dst,
+    uint32_t d_k,
+    uint32_t d_v,
+    const float* alpha_ptr,
+    bool alpha_is_vec,
+    float beta,
+    const float* q_ptr,
+    const float* k_ptr,
+    const float* v_ptr,
+    float* u_scratch,
+    float* w_scratch,
+    float* y_out
+) noexcept {
+    deltanet_proj_head(S_src, d_k, d_v, alpha_ptr, alpha_is_vec, k_ptr, u_scratch);
+    deltanet_compute_w_head(d_v, beta, v_ptr, u_scratch, w_scratch);
+    std::memset(y_out, 0, static_cast<size_t>(d_v) * sizeof(float));
+
+    const float a_scalar = alpha_is_vec ? 0.0f : alpha_ptr[0];
+    for (uint32_t i = 0u; i < d_k; ++i) {
+        const float a = alpha_is_vec ? alpha_ptr[i] : a_scalar;
+        const float ki = k_ptr[i];
+        const float qi = q_ptr[i];
+        const float* srow = S_src + static_cast<size_t>(i) * static_cast<size_t>(d_v);
+        float* drow = S_dst + static_cast<size_t>(i) * static_cast<size_t>(d_v);
+        uint32_t j = 0u;
+#if NEXUS_SSM_HAS_AVX2
+        const __m256 va = _mm256_set1_ps(a);
+        const __m256 vk = _mm256_set1_ps(ki);
+        const __m256 vq = _mm256_set1_ps(qi);
+        for (; j + 8u <= d_v; j += 8u) {
+            const __m256 vs = _mm256_loadu_ps(srow + j);
+            const __m256 vw = _mm256_loadu_ps(w_scratch + j);
+            const __m256 vd = _mm256_add_ps(_mm256_mul_ps(va, vs), _mm256_mul_ps(vk, vw));
+            _mm256_storeu_ps(drow + j, vd);
+            const __m256 vy = _mm256_loadu_ps(y_out + j);
+            _mm256_storeu_ps(y_out + j, _mm256_add_ps(vy, _mm256_mul_ps(vq, vd)));
+        }
+#elif NEXUS_SSM_HAS_NEON
+        const float32x4_t va = vdupq_n_f32(a);
+        const float32x4_t vk = vdupq_n_f32(ki);
+        const float32x4_t vq = vdupq_n_f32(qi);
+        for (; j + 4u <= d_v; j += 4u) {
+            const float32x4_t vs = vld1q_f32(srow + j);
+            const float32x4_t vw = vld1q_f32(w_scratch + j);
+            const float32x4_t vd = vaddq_f32(vmulq_f32(va, vs), vmulq_f32(vk, vw));
+            vst1q_f32(drow + j, vd);
+            const float32x4_t vy = vld1q_f32(y_out + j);
+            vst1q_f32(y_out + j, vaddq_f32(vy, vmulq_f32(vq, vd)));
+        }
+#endif
+        for (; j < d_v; ++j) {
+            const float dv_val = a * srow[j] + ki * w_scratch[j];
+            drow[j] = dv_val;
+            y_out[j] += qi * dv_val;
+        }
+    }
+}
+
+struct RingReplayLayer {
+    uint32_t T = 0u;
+    uint32_t qkv_dim = 0u;
+    uint32_t conv_width = 0u;
+    uint32_t num_heads = 0u;
+    uint32_t d_k = 0u;
+    uint32_t d_v = 0u;
+    uint32_t alpha_stride_h = 1u;
+    std::vector<int32_t> parents;
+    std::vector<float> x_qkv_in;
+    std::vector<float> conv_w;
+    std::vector<float> alpha;
+    std::vector<float> beta;
+};
+
 struct SsmHeadMeta {
     uint64_t cow_gen = 0ull;
     uint32_t cow_slot = 0u;
@@ -318,7 +468,121 @@ struct NexusSsmSpecHandle {
     uint64_t zero_copy_commits = 0ull;
     float    max_cond_amp = 1.0f;
 
+    // v48.0 O(1) Ring-Slot / Ping-Pong SSM State
+    bool     ring_enabled = false;
+    bool     ring_pingpong = false;
+    uint32_t ring_num_slots = 0u;
+    uint64_t ring_max_bytes = 0ull;
+    uint32_t ring_num_heads = 0u;
+    uint32_t ring_d_k = 0u;
+    uint32_t ring_d_v = 0u;
+    uint32_t ring_conv_dim = 0u;
+    uint32_t ring_conv_width = 0u;
+    size_t   ring_s_slot_elems = 0u;
+    size_t   ring_c_slot_elems = 0u;
+    std::vector<std::vector<float*>> s_ring;     // [L][R]
+    std::vector<std::vector<float*>> c_ring;     // [L][R]
+    std::vector<uint32_t> active_slot;           // [L]
+    std::vector<std::vector<uint32_t>> wave_slot;// [L][T]
+    std::vector<uint8_t> wave_touched;           // [L]
+    std::vector<uint8_t> wave_used_pingpong;     // [L]
+    std::vector<RingReplayLayer> wave_replay;    // [L] (only populated in ping-pong fallback with T >= R)
+
+    void free_ring_buffers() noexcept {
+        for (auto& layer_slots : s_ring) {
+            for (float* p : layer_slots) {
+                nexus::io::aligned_free_page(p);
+            }
+        }
+        for (auto& layer_slots : c_ring) {
+            for (float* p : layer_slots) {
+                nexus::io::aligned_free_page(p);
+            }
+        }
+        s_ring.clear();
+        c_ring.clear();
+        active_slot.clear();
+        wave_slot.clear();
+        wave_touched.clear();
+        wave_used_pingpong.clear();
+        wave_replay.clear();
+        ring_enabled = false;
+        ring_pingpong = false;
+        ring_num_slots = 0u;
+        ring_s_slot_elems = 0u;
+        ring_c_slot_elems = 0u;
+    }
+
+    bool ensure_ring_layer_dims(
+        uint32_t layer_idx,
+        uint32_t num_heads,
+        uint32_t d_k,
+        uint32_t d_v,
+        uint32_t conv_dim,
+        uint32_t conv_width
+    ) noexcept {
+        if (!ring_enabled || layer_idx >= cfg.num_layers || ring_num_slots < 2u) return false;
+        const size_t need_s = static_cast<size_t>(num_heads) * static_cast<size_t>(d_k) * static_cast<size_t>(d_v);
+        const size_t need_c = (conv_dim > 0u && conv_width > 0u)
+            ? (static_cast<size_t>(conv_dim) * static_cast<size_t>(conv_width))
+            : 0u;
+        try {
+            if (s_ring.size() != cfg.num_layers) {
+                s_ring.resize(cfg.num_layers);
+                c_ring.resize(cfg.num_layers);
+                active_slot.assign(cfg.num_layers, 0u);
+                wave_slot.resize(cfg.num_layers);
+                wave_touched.assign(cfg.num_layers, 0u);
+                wave_used_pingpong.assign(cfg.num_layers, 0u);
+                wave_replay.resize(cfg.num_layers);
+            }
+            const bool need_s_alloc =
+                (s_ring[layer_idx].size() != ring_num_slots) ||
+                (ring_s_slot_elems != need_s) ||
+                (!s_ring[layer_idx].empty() && s_ring[layer_idx][0] == nullptr);
+            if (need_s_alloc && need_s > 0u) {
+                for (float* p : s_ring[layer_idx]) nexus::io::aligned_free_page(p);
+                s_ring[layer_idx].assign(ring_num_slots, nullptr);
+                for (uint32_t r = 0u; r < ring_num_slots; ++r) {
+                    auto* mem = static_cast<float*>(nexus::io::aligned_alloc_page(need_s * sizeof(float), 64u));
+                    if (!mem) return false;
+                    std::memset(mem, 0, need_s * sizeof(float));
+                    s_ring[layer_idx][r] = mem;
+                }
+                if (layer_idx == 0u || ring_s_slot_elems != need_s) {
+                    ring_num_heads = num_heads;
+                    ring_d_k = d_k;
+                    ring_d_v = d_v;
+                    ring_s_slot_elems = need_s;
+                }
+            }
+            const bool need_c_alloc = (need_c > 0u) && (
+                (c_ring[layer_idx].size() != ring_num_slots) ||
+                (ring_c_slot_elems < need_c) ||
+                (!c_ring[layer_idx].empty() && c_ring[layer_idx][0] == nullptr));
+            if (need_c_alloc) {
+                for (float* p : c_ring[layer_idx]) nexus::io::aligned_free_page(p);
+                c_ring[layer_idx].assign(ring_num_slots, nullptr);
+                for (uint32_t r = 0u; r < ring_num_slots; ++r) {
+                    auto* mem = static_cast<float*>(nexus::io::aligned_alloc_page(need_c * sizeof(float), 64u));
+                    if (!mem) return false;
+                    std::memset(mem, 0, need_c * sizeof(float));
+                    c_ring[layer_idx][r] = mem;
+                }
+                if (need_c > ring_c_slot_elems) {
+                    ring_conv_dim = conv_dim;
+                    ring_conv_width = conv_width;
+                    ring_c_slot_elems = need_c;
+                }
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
     ~NexusSsmSpecHandle() {
+        free_ring_buffers();
         for (float* p : cow_pool) {
             nexus::io::aligned_free_page(p);
         }
@@ -508,7 +772,7 @@ struct NexusSsmSpecHandle {
 
 namespace {
 
-constexpr int32_t kRouterNumArms = 4;
+constexpr int32_t kRouterNumArms = 5;
 
 inline bool router_is_arm_eligible(const NexusSpecRouterConfig& cfg, int32_t strat) noexcept {
     if (strat == NEXUS_SPEC_STRAT_BYPASS) return true;
@@ -517,7 +781,7 @@ inline bool router_is_arm_eligible(const NexusSpecRouterConfig& cfg, int32_t str
         return (strat == NEXUS_SPEC_STRAT_NGRAM_K4V || strat == NEXUS_SPEC_STRAT_SAM);
     }
     if (strat == NEXUS_SPEC_STRAT_NGRAM_K4V || strat == NEXUS_SPEC_STRAT_SAM) return true;
-    if (strat == NEXUS_SPEC_STRAT_SELF_SPEC_MTP_TREE) {
+    if (strat == NEXUS_SPEC_STRAT_SELF_SPEC_MTP_TREE || strat == NEXUS_SPEC_STRAT_QUANT_SHADOW) {
         return (cfg.has_mtp_or_self_drafter != 0u);
     }
     return false;
@@ -548,6 +812,12 @@ inline int32_t router_initial_strategy(const NexusSpecRouterConfig& cfg, int32_t
     if (cfg.arch_class == NEXUS_ARCH_HYBRID_SSM_REVERSIBLE) {
         return NEXUS_SPEC_STRAT_SAM;
     }
+    if (cfg.arch_class == NEXUS_ARCH_HYBRID_SSM_RING_TREE) {
+        if (cfg.has_mtp_or_self_drafter != 0u) {
+            return NEXUS_SPEC_STRAT_SELF_SPEC_MTP_TREE;
+        }
+        return NEXUS_SPEC_STRAT_SAM;
+    }
     if (cfg.has_mtp_or_self_drafter != 0u) {
         return NEXUS_SPEC_STRAT_SELF_SPEC_MTP_TREE;
     }
@@ -561,6 +831,7 @@ inline int32_t router_regime_for(const NexusSpecRouterConfig& cfg, int32_t strat
     if (cfg.arch_class == NEXUS_ARCH_HYBRID_SSM_REVERSIBLE || strat == NEXUS_SPEC_STRAT_NGRAM_K4V) {
         return NEXUS_SPEC_REGIME_LINEAR_ONLY;
     }
+    // NEXUS_ARCH_HYBRID_SSM_RING_TREE is tree-eligible!
     return NEXUS_SPEC_REGIME_FULL_TREE;
 }
 
@@ -580,6 +851,8 @@ struct NexusSpecRouterHandle {
     uint32_t bypass_steps = 0u;
     uint32_t backoff_level = 0u;
     uint32_t canary_cooldown_left = 0u;
+    uint32_t probe_zero_accepts[kRouterNumArms]{};
+    uint8_t  phase2_unlocked[kRouterNumArms]{};
     NexusSpecArmTelemetry arms[kRouterNumArms]{};
 
     uint32_t compute_cooldown(uint32_t level) const noexcept {
@@ -604,7 +877,7 @@ struct NexusSpecRouterHandle {
     }
 
     int32_t best_canary_arm() const noexcept {
-        const int32_t start = (initial_strategy > NEXUS_SPEC_STRAT_BYPASS) ? initial_strategy : NEXUS_SPEC_STRAT_SELF_SPEC_MTP_TREE;
+        const int32_t start = (initial_strategy > NEXUS_SPEC_STRAT_BYPASS) ? initial_strategy : (kRouterNumArms - 1);
         for (int32_t s = start; s >= NEXUS_SPEC_STRAT_NGRAM_K4V; --s) {
             if (router_is_arm_eligible(cfg, s) && arms[s].blacklisted == 0u) {
                 return s;
@@ -615,6 +888,8 @@ struct NexusSpecRouterHandle {
 
     void reset(bool keep_calibration) noexcept {
         std::memset(arms, 0, sizeof(arms));
+        std::memset(probe_zero_accepts, 0, sizeof(probe_zero_accepts));
+        std::memset(phase2_unlocked, 0, sizeof(phase2_unlocked));
         for (int i = 0; i < kRouterNumArms; ++i) {
             arms[i].ema_accept_len = 1.0f;
             arms[i].net_speedup = 1.0f;
@@ -896,6 +1171,465 @@ NEXUS_API void nexus_ssm_spec_stats(const NexusSsmSpecHandle* h, NexusSsmSpecSta
 }
 
 /* ============================================================================
+ * NEXUS v48.0 O(1) Ring-Slot / Ping-Pong SSM Wave & Commit C-ABI Exports
+ * ============================================================================ */
+
+NEXUS_API int32_t nexus_ssm_spec_enable_ring_slots(
+    NexusSsmSpecHandle* h,
+    uint32_t num_slots,
+    uint64_t max_ring_bytes
+) {
+    if (!h || num_slots < 2u || max_ring_bytes == 0ull) {
+        return -1;
+    }
+    h->free_ring_buffers();
+
+    const uint64_t L = static_cast<uint64_t>(h->cfg.num_layers);
+    const uint64_t H = static_cast<uint64_t>(h->cfg.num_heads);
+    const uint64_t dk = static_cast<uint64_t>(h->cfg.d_k);
+    const uint64_t dv = static_cast<uint64_t>(h->cfg.d_v);
+    const uint64_t cd = static_cast<uint64_t>(h->cfg.conv_dim);
+    const uint64_t cw = static_cast<uint64_t>(h->cfg.conv_width);
+
+    const uint64_t s_elems = H * dk * dv;
+    const uint64_t c_elems = cd * cw;
+    const uint64_t per_layer_bytes = (s_elems + c_elems) * sizeof(float);
+    const uint64_t state_bytes = L * per_layer_bytes;
+
+    const bool overflow = (num_slots > 0u && state_bytes > 0ull &&
+                           static_cast<uint64_t>(num_slots) > (std::numeric_limits<uint64_t>::max() / state_bytes));
+    const uint64_t requested_bytes = overflow ? std::numeric_limits<uint64_t>::max()
+                                              : (static_cast<uint64_t>(num_slots) * state_bytes);
+    const bool use_pingpong = (requested_bytes > max_ring_bytes);
+    const uint32_t eff_slots = use_pingpong ? 2u : num_slots;
+
+    try {
+        h->ring_enabled = true;
+        h->ring_pingpong = use_pingpong;
+        h->ring_num_slots = eff_slots;
+        h->ring_max_bytes = max_ring_bytes;
+        h->ring_num_heads = h->cfg.num_heads;
+        h->ring_d_k = h->cfg.d_k;
+        h->ring_d_v = h->cfg.d_v;
+        h->ring_conv_dim = h->cfg.conv_dim;
+        h->ring_conv_width = h->cfg.conv_width;
+        h->ring_s_slot_elems = static_cast<size_t>(s_elems);
+        h->ring_c_slot_elems = static_cast<size_t>(c_elems);
+        h->s_ring.resize(h->cfg.num_layers);
+        h->c_ring.resize(h->cfg.num_layers);
+        h->active_slot.assign(h->cfg.num_layers, 0u);
+        h->wave_slot.resize(h->cfg.num_layers);
+        h->wave_touched.assign(h->cfg.num_layers, 0u);
+        h->wave_used_pingpong.assign(h->cfg.num_layers, 0u);
+        h->wave_replay.resize(h->cfg.num_layers);
+
+        for (uint32_t l = 0u; l < h->cfg.num_layers; ++l) {
+            if (!h->ensure_ring_layer_dims(l, h->cfg.num_heads, h->cfg.d_k, h->cfg.d_v, h->cfg.conv_dim, h->cfg.conv_width)) {
+                h->free_ring_buffers();
+                return -2;
+            }
+        }
+        return use_pingpong ? 2 : 1;
+    } catch (...) {
+        h->free_ring_buffers();
+        return -2;
+    }
+}
+
+NEXUS_API int32_t nexus_ssm_spec_wave_deltanet_f32(
+    NexusSsmSpecHandle* h,
+    uint32_t layer_idx,
+    uint32_t T,
+    const int32_t* parents_or_null,
+    const float* x_qkv_in,
+    uint32_t qkv_dim,
+    const float* conv_w,
+    uint32_t conv_width,
+    const float* alpha,
+    const float* beta,
+    uint32_t num_heads,
+    uint32_t d_k,
+    uint32_t d_v,
+    float* out_y
+) {
+    if (!h || layer_idx >= h->cfg.num_layers || T == 0u ||
+        !x_qkv_in || !alpha || !beta || !out_y ||
+        num_heads == 0u || d_k == 0u || d_v == 0u) {
+        return -1;
+    }
+    const uint32_t exp_qkv = num_heads * (2u * d_k + d_v);
+    if (qkv_dim < exp_qkv) {
+        return -1;
+    }
+    if (conv_width > 0u && !conv_w) {
+        return -1;
+    }
+    if (parents_or_null) {
+        for (uint32_t i = 0u; i < T; ++i) {
+            const int32_t p = parents_or_null[i];
+            if (p < -1 || (i == 0u && p > 0) || (i > 0u && p >= static_cast<int32_t>(i))) {
+                return -1;
+            }
+        }
+    }
+
+    if (!h->ring_enabled) {
+        const uint32_t auto_slots = std::max<uint32_t>(2u, T + 1u);
+        const uint64_t auto_budget = std::numeric_limits<uint64_t>::max() / 2ull;
+        if (nexus_ssm_spec_enable_ring_slots(h, auto_slots, auto_budget) < 0) {
+            return -2;
+        }
+    }
+    const uint32_t eff_conv_dim = (conv_width > 0u) ? qkv_dim : 0u;
+    if (!h->ensure_ring_layer_dims(layer_idx, num_heads, d_k, d_v, eff_conv_dim, conv_width)) {
+        return -2;
+    }
+
+    const uint32_t R = h->ring_num_slots;
+    const uint32_t act = h->active_slot[layer_idx] % R;
+    const bool a_vec = (h->cfg.alpha_is_vector != 0u);
+    const uint32_t a_sh = a_vec ? d_k : 1u;
+    const size_t head_s_elems = static_cast<size_t>(d_k) * static_cast<size_t>(d_v);
+    const bool use_conv = (conv_width > 0u && conv_w != nullptr);
+    const bool use_direct_ring = (!h->ring_pingpong && T < R);
+
+    h->wave_touched[layer_idx] = 1u;
+    h->wave_used_pingpong[layer_idx] = use_direct_ring ? 0u : 1u;
+    auto& wslots = h->wave_slot[layer_idx];
+    wslots.resize(T);
+
+    if (use_direct_ring) {
+        for (uint32_t i = 0u; i < T; ++i) {
+            wslots[i] = (act + 1u + i) % R;
+        }
+        auto& s_layer = h->s_ring[layer_idx];
+        auto& c_layer = h->c_ring[layer_idx];
+        const size_t q_off_base = 0u;
+        const size_t k_off_base = static_cast<size_t>(num_heads) * d_k;
+        const size_t v_off_base = k_off_base + static_cast<size_t>(num_heads) * d_k;
+        const auto* wslots_ptr = wslots.data();
+
+        auto run_head = [&](uint32_t h_beg, uint32_t h_end) noexcept {
+            thread_local std::vector<float> tl_q, tl_k, tl_v, tl_u, tl_w;
+            if (tl_q.size() < d_k) tl_q.resize(d_k);
+            if (tl_k.size() < d_k) tl_k.resize(d_k);
+            if (tl_v.size() < d_v) tl_v.resize(d_v);
+            if (tl_u.size() < d_v) tl_u.resize(d_v);
+            if (tl_w.size() < d_v) tl_w.resize(d_v);
+
+            for (uint32_t hd = h_beg; hd < h_end; ++hd) {
+                const size_t q_ch0 = q_off_base + static_cast<size_t>(hd) * d_k;
+                const size_t k_ch0 = k_off_base + static_cast<size_t>(hd) * d_k;
+                const size_t v_ch0 = v_off_base + static_cast<size_t>(hd) * d_v;
+                const size_t s_hd_off = static_cast<size_t>(hd) * head_s_elems;
+
+                for (uint32_t i = 0u; i < T; ++i) {
+                    const uint32_t src_slot = (i == 0u)
+                        ? act
+                        : (parents_or_null
+                            ? ((parents_or_null[i] < 0) ? act : wslots_ptr[parents_or_null[i]])
+                            : wslots_ptr[i - 1u]);
+                    const uint32_t dst_slot = wslots_ptr[i];
+                    const float* xin = x_qkv_in + static_cast<size_t>(i) * qkv_dim;
+
+                    if (use_conv) {
+                        const float* csrc = c_layer[src_slot];
+                        float* cdst = c_layer[dst_slot];
+                        for (uint32_t j = 0u; j < d_k; ++j) {
+                            const size_t cq = q_ch0 + j;
+                            conv1d_step_channel_ring(
+                                csrc + cq * conv_width, cdst + cq * conv_width,
+                                conv_w + cq * conv_width, conv_width, xin[cq], tl_q[j]);
+                            const size_t ck = k_ch0 + j;
+                            conv1d_step_channel_ring(
+                                csrc + ck * conv_width, cdst + ck * conv_width,
+                                conv_w + ck * conv_width, conv_width, xin[ck], tl_k[j]);
+                        }
+                        for (uint32_t j = 0u; j < d_v; ++j) {
+                            const size_t cv = v_ch0 + j;
+                            conv1d_step_channel_ring(
+                                csrc + cv * conv_width, cdst + cv * conv_width,
+                                conv_w + cv * conv_width, conv_width, xin[cv], tl_v[j]);
+                        }
+                    } else {
+                        std::memcpy(tl_q.data(), xin + q_ch0, static_cast<size_t>(d_k) * sizeof(float));
+                        std::memcpy(tl_k.data(), xin + k_ch0, static_cast<size_t>(d_k) * sizeof(float));
+                        std::memcpy(tl_v.data(), xin + v_ch0, static_cast<size_t>(d_v) * sizeof(float));
+                    }
+
+                    l2_norm_inplace_ssm(tl_q.data(), d_k);
+                    l2_norm_inplace_ssm(tl_k.data(), d_k);
+
+                    const float* ap = alpha + (static_cast<size_t>(i) * num_heads + hd) * a_sh;
+                    const float bval = beta[static_cast<size_t>(i) * num_heads + hd];
+                    const float* S_src = s_layer[src_slot] + s_hd_off;
+                    float* S_dst = s_layer[dst_slot] + s_hd_off;
+                    float* y_ptr = out_y + (static_cast<size_t>(i) * num_heads + hd) * d_v;
+
+                    deltanet_ring_step_head(
+                        S_src, S_dst, d_k, d_v, ap, a_vec, bval,
+                        tl_q.data(), tl_k.data(), tl_v.data(),
+                        tl_u.data(), tl_w.data(), y_ptr);
+                }
+            }
+        };
+
+        auto& pool = nexus::io::nexus_global_spin_pool();
+        if (num_heads > 1u && pool.num_threads() > 1) {
+            pool.parallel_for_min(num_heads, 1u, run_head);
+        } else {
+            run_head(0u, num_heads);
+        }
+        return NEXUS_SSM_RC_OK;
+    }
+
+    // 2-slot ping-pong fallback (handles arbitrary wave length & trees without overwriting active_slot!).
+    // Keep persistent storage to 2 slots; save wave replay inputs for commit_slot(accepted_node_idx).
+    for (uint32_t i = 0u; i < T; ++i) {
+        wslots[i] = act ^ 1u;
+    }
+    try {
+        RingReplayLayer& rp = h->wave_replay[layer_idx];
+        rp.T = T;
+        rp.qkv_dim = qkv_dim;
+        rp.conv_width = conv_width;
+        rp.num_heads = num_heads;
+        rp.d_k = d_k;
+        rp.d_v = d_v;
+        rp.alpha_stride_h = a_sh;
+        rp.parents.resize(T);
+        for (uint32_t i = 0u; i < T; ++i) {
+            rp.parents[i] = (i == 0u) ? -1 : (parents_or_null ? parents_or_null[i] : static_cast<int32_t>(i - 1u));
+        }
+        rp.x_qkv_in.assign(x_qkv_in, x_qkv_in + static_cast<size_t>(T) * qkv_dim);
+        if (use_conv) {
+            rp.conv_w.assign(conv_w, conv_w + static_cast<size_t>(qkv_dim) * conv_width);
+        } else {
+            rp.conv_w.clear();
+        }
+        rp.alpha.assign(alpha, alpha + static_cast<size_t>(T) * num_heads * a_sh);
+        rp.beta.assign(beta, beta + static_cast<size_t>(T) * num_heads);
+    } catch (...) {
+        return -2;
+    }
+
+    auto& s_layer = h->s_ring[layer_idx];
+    auto& c_layer = h->c_ring[layer_idx];
+    const size_t k_off_base = static_cast<size_t>(num_heads) * d_k;
+    const size_t v_off_base = k_off_base + static_cast<size_t>(num_heads) * d_k;
+    const auto& rp = h->wave_replay[layer_idx];
+
+    auto run_head_pp = [&](uint32_t h_beg, uint32_t h_end) noexcept {
+        thread_local std::vector<float> tl_q, tl_k, tl_v, tl_u, tl_w, tl_states, tl_convs;
+        if (tl_q.size() < d_k) tl_q.resize(d_k);
+        if (tl_k.size() < d_k) tl_k.resize(d_k);
+        if (tl_v.size() < d_v) tl_v.resize(d_v);
+        if (tl_u.size() < d_v) tl_u.resize(d_v);
+        if (tl_w.size() < d_v) tl_w.resize(d_v);
+        const size_t need_st = static_cast<size_t>(T) * head_s_elems;
+        if (tl_states.size() < need_st) tl_states.resize(need_st);
+        const size_t hd_cw = static_cast<size_t>(2u * d_k + d_v) * conv_width;
+        if (use_conv && tl_convs.size() < static_cast<size_t>(T) * hd_cw) {
+            tl_convs.resize(static_cast<size_t>(T) * hd_cw);
+        }
+
+        for (uint32_t hd = h_beg; hd < h_end; ++hd) {
+            const size_t q_ch0 = static_cast<size_t>(hd) * d_k;
+            const size_t k_ch0 = k_off_base + static_cast<size_t>(hd) * d_k;
+            const size_t v_ch0 = v_off_base + static_cast<size_t>(hd) * d_v;
+            const size_t s_hd_off = static_cast<size_t>(hd) * head_s_elems;
+
+            for (uint32_t i = 0u; i < T; ++i) {
+                const int32_t p = rp.parents[i];
+                const float* S_src = (p < 0)
+                    ? (s_layer[act] + s_hd_off)
+                    : (tl_states.data() + static_cast<size_t>(p) * head_s_elems);
+                float* S_dst = tl_states.data() + static_cast<size_t>(i) * head_s_elems;
+                const float* xin = rp.x_qkv_in.data() + static_cast<size_t>(i) * qkv_dim;
+
+                if (use_conv) {
+                    const float* c_active = c_layer[act];
+                    const float* c_prev = (p < 0) ? nullptr : (tl_convs.data() + static_cast<size_t>(p) * hd_cw);
+                    float* c_dst = tl_convs.data() + static_cast<size_t>(i) * hd_cw;
+                    for (uint32_t j = 0u; j < d_k; ++j) {
+                        const size_t cq = q_ch0 + j;
+                        const float* src_q = c_prev ? (c_prev + static_cast<size_t>(j) * conv_width) : (c_active + cq * conv_width);
+                        conv1d_step_channel_ring(src_q, c_dst + static_cast<size_t>(j) * conv_width,
+                                                 rp.conv_w.data() + cq * conv_width, conv_width, xin[cq], tl_q[j]);
+                        const size_t ck = k_ch0 + j;
+                        const float* src_k = c_prev ? (c_prev + static_cast<size_t>(d_k + j) * conv_width) : (c_active + ck * conv_width);
+                        conv1d_step_channel_ring(src_k, c_dst + static_cast<size_t>(d_k + j) * conv_width,
+                                                 rp.conv_w.data() + ck * conv_width, conv_width, xin[ck], tl_k[j]);
+                    }
+                    for (uint32_t j = 0u; j < d_v; ++j) {
+                        const size_t cv = v_ch0 + j;
+                        const float* src_v = c_prev ? (c_prev + static_cast<size_t>(2u * d_k + j) * conv_width) : (c_active + cv * conv_width);
+                        conv1d_step_channel_ring(src_v, c_dst + static_cast<size_t>(2u * d_k + j) * conv_width,
+                                                 rp.conv_w.data() + cv * conv_width, conv_width, xin[cv], tl_v[j]);
+                    }
+                } else {
+                    std::memcpy(tl_q.data(), xin + q_ch0, static_cast<size_t>(d_k) * sizeof(float));
+                    std::memcpy(tl_k.data(), xin + k_ch0, static_cast<size_t>(d_k) * sizeof(float));
+                    std::memcpy(tl_v.data(), xin + v_ch0, static_cast<size_t>(d_v) * sizeof(float));
+                }
+
+                l2_norm_inplace_ssm(tl_q.data(), d_k);
+                l2_norm_inplace_ssm(tl_k.data(), d_k);
+
+                const float* ap = rp.alpha.data() + (static_cast<size_t>(i) * num_heads + hd) * a_sh;
+                const float bval = rp.beta[static_cast<size_t>(i) * num_heads + hd];
+                float* y_ptr = out_y + (static_cast<size_t>(i) * num_heads + hd) * d_v;
+
+                deltanet_ring_step_head(
+                    S_src, S_dst, d_k, d_v, ap, a_vec, bval,
+                    tl_q.data(), tl_k.data(), tl_v.data(),
+                    tl_u.data(), tl_w.data(), y_ptr);
+            }
+        }
+    };
+
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    if (num_heads > 1u && pool.num_threads() > 1) {
+        pool.parallel_for_min(num_heads, 1u, run_head_pp);
+    } else {
+        run_head_pp(0u, num_heads);
+    }
+    return NEXUS_SSM_RC_OK;
+}
+
+NEXUS_API int32_t nexus_ssm_spec_commit_slot(
+    NexusSsmSpecHandle* h,
+    int32_t accepted_node_idx
+) {
+    if (!h || !h->ring_enabled) return -1;
+    if (accepted_node_idx < 0) {
+        // Full reject: O(1) zero-copy keep active_slot unchanged!
+        for (uint32_t l = 0u; l < h->cfg.num_layers; ++l) {
+            h->wave_touched[l] = 0u;
+            h->wave_used_pingpong[l] = 0u;
+        }
+        ++h->zero_copy_commits;
+        return NEXUS_SSM_RC_OK;
+    }
+
+    const uint32_t idx = static_cast<uint32_t>(accepted_node_idx);
+    for (uint32_t l = 0u; l < h->cfg.num_layers; ++l) {
+        if (h->wave_touched[l] == 0u) continue;
+        if (h->wave_used_pingpong[l] == 0u) {
+            // O(1) 1-ns integer assignment! Zero memcpy!
+            if (idx >= h->wave_slot[l].size()) return -1;
+            h->active_slot[l] = h->wave_slot[l][idx];
+        } else {
+            // Ping-pong fallback: replay ONLY the accepted root->node path into standby slot, then flip.
+            const auto& rp = h->wave_replay[l];
+            if (idx >= rp.T) return -1;
+            std::vector<uint32_t> path;
+            int32_t cur = static_cast<int32_t>(idx);
+            while (cur >= 0) {
+                path.push_back(static_cast<uint32_t>(cur));
+                cur = rp.parents[cur];
+            }
+            std::reverse(path.begin(), path.end());
+
+            const uint32_t R = h->ring_num_slots;
+            const uint32_t act = h->active_slot[l] % R;
+            const uint32_t standby = act ^ 1u;
+            const uint32_t num_heads = rp.num_heads;
+            const uint32_t d_k = rp.d_k;
+            const uint32_t d_v = rp.d_v;
+            const uint32_t a_sh = rp.alpha_stride_h;
+            const bool a_vec = (a_sh > 1u);
+            const bool use_conv = (rp.conv_width > 0u && !rp.conv_w.empty());
+            const size_t head_s_elems = static_cast<size_t>(d_k) * static_cast<size_t>(d_v);
+            const size_t k_off_base = static_cast<size_t>(num_heads) * d_k;
+            const size_t v_off_base = k_off_base + static_cast<size_t>(num_heads) * d_k;
+            auto& s_layer = h->s_ring[l];
+            auto& c_layer = h->c_ring[l];
+
+            for (size_t step_i = 0u; step_i < path.size(); ++step_i) {
+                const uint32_t node = path[step_i];
+                const uint32_t s_src_id = (step_i == 0u) ? act : standby;
+                const uint32_t s_dst_id = standby;
+                const bool in_place = (s_src_id == s_dst_id);
+                const float* xin = rp.x_qkv_in.data() + static_cast<size_t>(node) * rp.qkv_dim;
+
+                auto replay_hd = [&](uint32_t h_beg, uint32_t h_end) noexcept {
+                    thread_local std::vector<float> tl_q, tl_k, tl_v, tl_u, tl_w, tl_y, tl_tmp_s, tl_tmp_c;
+                    if (tl_q.size() < d_k) tl_q.resize(d_k);
+                    if (tl_k.size() < d_k) tl_k.resize(d_k);
+                    if (tl_v.size() < d_v) tl_v.resize(d_v);
+                    if (tl_u.size() < d_v) tl_u.resize(d_v);
+                    if (tl_w.size() < d_v) tl_w.resize(d_v);
+                    if (tl_y.size() < d_v) tl_y.resize(d_v);
+                    if (in_place && tl_tmp_s.size() < head_s_elems) tl_tmp_s.resize(head_s_elems);
+                    if (in_place && use_conv && tl_tmp_c.size() < rp.conv_width) tl_tmp_c.resize(rp.conv_width);
+
+                    for (uint32_t hd = h_beg; hd < h_end; ++hd) {
+                        const size_t q_ch0 = static_cast<size_t>(hd) * d_k;
+                        const size_t k_ch0 = k_off_base + static_cast<size_t>(hd) * d_k;
+                        const size_t v_ch0 = v_off_base + static_cast<size_t>(hd) * d_v;
+                        const size_t s_hd_off = static_cast<size_t>(hd) * head_s_elems;
+
+                        if (use_conv) {
+                            const float* csrc_base = c_layer[s_src_id];
+                            float* cdst_base = c_layer[s_dst_id];
+                            auto step_c = [&](size_t ch, float& out_val) {
+                                if (in_place) {
+                                    conv1d_step_channel_ring(
+                                        csrc_base + ch * rp.conv_width, tl_tmp_c.data(),
+                                        rp.conv_w.data() + ch * rp.conv_width, rp.conv_width, xin[ch], out_val);
+                                    std::memcpy(cdst_base + ch * rp.conv_width, tl_tmp_c.data(), rp.conv_width * sizeof(float));
+                                } else {
+                                    conv1d_step_channel_ring(
+                                        csrc_base + ch * rp.conv_width, cdst_base + ch * rp.conv_width,
+                                        rp.conv_w.data() + ch * rp.conv_width, rp.conv_width, xin[ch], out_val);
+                                }
+                            };
+                            for (uint32_t j = 0u; j < d_k; ++j) {
+                                step_c(q_ch0 + j, tl_q[j]);
+                                step_c(k_ch0 + j, tl_k[j]);
+                            }
+                            for (uint32_t j = 0u; j < d_v; ++j) {
+                                step_c(v_ch0 + j, tl_v[j]);
+                            }
+                        } else {
+                            std::memcpy(tl_q.data(), xin + q_ch0, static_cast<size_t>(d_k) * sizeof(float));
+                            std::memcpy(tl_k.data(), xin + k_ch0, static_cast<size_t>(d_k) * sizeof(float));
+                            std::memcpy(tl_v.data(), xin + v_ch0, static_cast<size_t>(d_v) * sizeof(float));
+                        }
+                        l2_norm_inplace_ssm(tl_q.data(), d_k);
+                        l2_norm_inplace_ssm(tl_k.data(), d_k);
+                        const float* ap = rp.alpha.data() + (static_cast<size_t>(node) * num_heads + hd) * a_sh;
+                        const float bval = rp.beta[static_cast<size_t>(node) * num_heads + hd];
+                        const float* S_src = s_layer[s_src_id] + s_hd_off;
+                        float* S_dst = s_layer[s_dst_id] + s_hd_off;
+                        if (in_place) {
+                            std::memcpy(tl_tmp_s.data(), S_src, head_s_elems * sizeof(float));
+                            S_src = tl_tmp_s.data();
+                        }
+                        deltanet_ring_step_head(
+                            S_src, S_dst, d_k, d_v, ap, a_vec, bval,
+                            tl_q.data(), tl_k.data(), tl_v.data(),
+                            tl_u.data(), tl_w.data(), tl_y.data());
+                    }
+                };
+                auto& pool = nexus::io::nexus_global_spin_pool();
+                if (num_heads > 1u && pool.num_threads() > 1) {
+                    pool.parallel_for_min(num_heads, 1u, replay_hd);
+                } else {
+                    replay_hd(0u, num_heads);
+                }
+            }
+            h->active_slot[l] = standby;
+        }
+        h->wave_touched[l] = 0u;
+        h->wave_used_pingpong[l] = 0u;
+    }
+    ++h->zero_copy_commits;
+    return NEXUS_SSM_RC_OK;
+}
+
+/* ============================================================================
  * AdaptiveSpecRouter C-ABI Exports
  * ============================================================================ */
 
@@ -913,8 +1647,8 @@ NEXUS_API NexusSpecRouterHandle* nexus_spec_router_create(const NexusSpecRouterC
         if (!std::isfinite(h->cfg.ema_decay) || h->cfg.ema_decay <= 0.0f || h->cfg.ema_decay >= 1.0f) {
             h->cfg.ema_decay = 0.75f;
         }
-        if (h->cfg.canary_base_cooldown == 0u) h->cfg.canary_base_cooldown = 32u;
-        if (h->cfg.canary_max_cooldown == 0u) h->cfg.canary_max_cooldown = 512u;
+        if (h->cfg.canary_base_cooldown == 0u) h->cfg.canary_base_cooldown = 16u;
+        if (h->cfg.canary_max_cooldown == 0u) h->cfg.canary_max_cooldown = 256u;
         if (h->cfg.canary_max_cooldown < h->cfg.canary_base_cooldown) {
             h->cfg.canary_max_cooldown = h->cfg.canary_base_cooldown;
         }
@@ -988,7 +1722,8 @@ NEXUS_API int32_t nexus_spec_router_decide(
         h->probe_pending = true;
         h->pending_probe_strat = cand;
         out_dec->strategy = cand;
-        out_dec->recommended_k = k_lim;
+        // Two-Phase Break-Even Controller: ALWAYS force recommended_k = 1 when is_probe != 0!
+        out_dec->recommended_k = 1u;
         out_dec->regime = router_regime_for(h->cfg, cand);
         out_dec->is_probe = 1;
         out_dec->expected_speedup = (h->arms[cand].pulls > 0u) ? h->arms[cand].net_speedup : 1.0f;
@@ -1010,10 +1745,12 @@ NEXUS_API int32_t nexus_spec_router_decide(
         }
     }
 
+    // Two-Phase Break-Even Controller: Phase 1 probes unverified arm with k = 1.
+    const bool need_phase1_probe = (h->arms[s].pulls == 0u) && (h->phase2_unlocked[s] == 0u);
     out_dec->strategy = s;
-    out_dec->recommended_k = k_lim;
+    out_dec->recommended_k = need_phase1_probe ? 1u : k_lim;
     out_dec->regime = router_regime_for(h->cfg, s);
-    out_dec->is_probe = 0;
+    out_dec->is_probe = need_phase1_probe ? 1 : 0;
     out_dec->expected_speedup = (h->arms[s].pulls > 0u) ? h->arms[s].net_speedup : 1.0f;
     out_dec->ema_accept_len = h->arms[s].ema_accept_len;
     return 0;
@@ -1069,23 +1806,42 @@ NEXUS_API int32_t nexus_spec_router_observe(
 
     const float arm_cost = a.ema_t_draft_ms + a.ema_t_verify_ms + a.ema_t_rollback_ms;
     const float denom = (arm_cost > 1e-6f) ? arm_cost : 1e-6f;
+    const float obs_cost = std::max(td + tv + tr, 1e-6f);
     if (h->calibrated && h->ema_t_ar_m1_ms > 0.0f) {
         a.net_speedup = (h->ema_t_ar_m1_ms * a.ema_accept_len) / denom;
-        // Impossible-breakeven check: even 100% acceptance (1 + draft_k tokens) fails min_net_speedup.
+        // Two-Phase instant 1-probe hardware ceiling blacklist:
+        //   (1) Draft overhead alone >= 0.65 * ema_t_ar_m1 (on k=1 probe)
+        //   (2) 2 * ema_t_ar_m1 / (t_draft_1 + t_verify_2 + t_rb) < min_net_speedup (on k=1 probe)
+        //   (3) General 100%-accept ceiling < min_net_speedup (any k)
         const float ceiling = (h->ema_t_ar_m1_ms * (1.0f + static_cast<float>(draft_k))) / denom;
-        if (ceiling < h->cfg.min_net_speedup) {
+        const bool probe_k1_fail = (draft_k == 1u) && (
+            (td >= 0.65f * h->ema_t_ar_m1_ms) ||
+            ((2.0f * h->ema_t_ar_m1_ms) / obs_cost < h->cfg.min_net_speedup));
+        if (ceiling < h->cfg.min_net_speedup || probe_k1_fail) {
             a.blacklisted = 1u;
         }
     } else {
         a.net_speedup = 1.0f;
     }
 
+    if (accepted_k == 0u) {
+        if (h->probe_zero_accepts[strategy] < 1000u) {
+            ++h->probe_zero_accepts[strategy];
+        }
+    } else {
+        h->probe_zero_accepts[strategy] = 0u;
+        if (a.blacklisted == 0u && a.net_speedup >= h->cfg.min_net_speedup) {
+            h->phase2_unlocked[strategy] = 1u;
+        }
+    }
+
     // Handle canary probe resolution when active_strategy == BYPASS.
     if (h->probe_pending && strategy == h->pending_probe_strat) {
         h->probe_pending = false;
         h->pending_probe_strat = NEXUS_SPEC_STRAT_BYPASS;
-        if (a.blacklisted == 0u && a.net_speedup >= h->cfg.min_net_speedup) {
+        if (a.blacklisted == 0u && accepted_k > 0u && a.net_speedup >= h->cfg.min_net_speedup) {
             h->active_strategy = strategy;
+            h->phase2_unlocked[strategy] = 1u;
             h->backoff_level = 0u;
             h->canary_cooldown_left = 0u;
             ++h->promotions;
@@ -1098,10 +1854,15 @@ NEXUS_API int32_t nexus_spec_router_observe(
         return 0;
     }
 
-    // Hysteresis demotion along SELF_SPEC_MTP_TREE -> SAM -> NGRAM_K4V -> BYPASS.
+    // Hysteresis demotion & fast 1-2 probe zero-accept bypass along strategy ladder.
     if (strategy == h->active_strategy && strategy > NEXUS_SPEC_STRAT_BYPASS) {
         const float demote_floor = 1.0f / h->cfg.min_net_speedup;
-        const bool should_demote = (a.blacklisted != 0u) || (a.pulls >= 2u && a.net_speedup < demote_floor);
+        const bool fast_zero_accept_bypass =
+            (h->phase2_unlocked[strategy] == 0u) && (h->probe_zero_accepts[strategy] >= 2u);
+        const bool should_demote =
+            (a.blacklisted != 0u) ||
+            fast_zero_accept_bypass ||
+            (a.pulls >= 2u && a.net_speedup < demote_floor);
         if (should_demote) {
             const int32_t nxt = h->next_lower_arm(strategy);
             h->active_strategy = nxt;
@@ -1121,7 +1882,8 @@ NEXUS_API void nexus_spec_router_telemetry(
 ) {
     if (!h || !out_tel) return;
     std::memset(out_tel, 0, sizeof(NexusSpecRouterTelemetry));
-    for (int i = 0; i < kRouterNumArms; ++i) {
+    // Public ABI struct has arms[4]; copy 0..3 safely without overflowing.
+    for (int i = 0; i < 4; ++i) {
         out_tel->arms[i] = h->arms[i];
     }
     out_tel->active_strategy = h->active_strategy;

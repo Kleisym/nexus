@@ -17,7 +17,13 @@ from typing import Any, Optional, Sequence
 import numpy as np
 
 from ..gguf_loader import GGMLType, GGUFReader
-from ..native_ffi import bf16_u16_to_f32, rmsnorm_f32, temporal_dedup_mask_f32, visionzip_pool_f32
+from ..native_ffi import (
+    bf16_u16_to_f32,
+    rmsnorm_f32,
+    temporal_dedup_mask_f32,
+    video_select_keyframes_f32,
+    visionzip_pool_f32,
+)
 
 
 def _gelu(x: np.ndarray) -> np.ndarray:
@@ -466,33 +472,41 @@ class MmprojVisionEncoder:
         keep_mask[0] = True
         if n_f > 1:
             thr = float(dedup_threshold)
-            cur = np.ascontiguousarray(descs[1:, None, :], dtype=np.float32)
-            ref = np.ascontiguousarray(descs[0:1, None, :], dtype=np.float32)
-            # Compare sequentially against the most recently kept keyframe so gradual motion is kept.
-            last_kept_desc = descs[0:1]
-            for ti in range(1, n_f):
-                cand = np.ascontiguousarray(descs[ti : ti + 1, None, :], dtype=np.float32)
-                rk = np.ascontiguousarray(last_kept_desc[:, None, :], dtype=np.float32)
-                cn = float(np.linalg.norm(cand))
-                rn = float(np.linalg.norm(rk))
-                if cn <= 1e-12 and rn <= 1e-12:
-                    is_keep = False
-                elif cn <= 1e-12 or rn <= 1e-12:
-                    is_keep = True
-                else:
-                    m = temporal_dedup_mask_f32(cand, rk, threshold=thr)
-                    if m is not None and m.size >= 1:
-                        is_keep = bool(m.ravel()[0])
+            native_idx = video_select_keyframes_f32(
+                np.ascontiguousarray(descs[:, None, :], dtype=np.float32),
+                sim_thresh=thr,
+                max_gap=0,
+            )
+            if native_idx is not None and native_idx.size > 0:
+                keep_idx = [int(i) for i in native_idx.tolist()]
+                keep_mask[:] = False
+                for idx in keep_idx:
+                    keep_mask[idx] = True
+            else:
+                # Compare sequentially against the most recently kept keyframe so gradual motion is kept.
+                last_kept_desc = descs[0:1]
+                for ti in range(1, n_f):
+                    cand = np.ascontiguousarray(descs[ti : ti + 1, None, :], dtype=np.float32)
+                    rk = np.ascontiguousarray(last_kept_desc[:, None, :], dtype=np.float32)
+                    cn = float(np.linalg.norm(cand))
+                    rn = float(np.linalg.norm(rk))
+                    if cn <= 1e-12 and rn <= 1e-12:
+                        is_keep = False
+                    elif cn <= 1e-12 or rn <= 1e-12:
+                        is_keep = True
                     else:
-                        a = cand.ravel()
-                        b = rk.ravel()
-                        cos = float(np.dot(a, b) / max(1e-12, cn * rn))
-                        is_keep = cos < thr
-                if is_keep:
-                    keep_idx.append(ti)
-                    keep_mask[ti] = True
-                    last_kept_desc = descs[ti : ti + 1]
-            del cur, ref
+                        m = temporal_dedup_mask_f32(cand, rk, threshold=thr)
+                        if m is not None and m.size >= 1:
+                            is_keep = bool(m.ravel()[0])
+                        else:
+                            a = cand.ravel()
+                            b = rk.ravel()
+                            cos = float(np.dot(a, b) / max(1e-12, cn * rn))
+                            is_keep = cos < thr
+                    if is_keep:
+                        keep_idx.append(ti)
+                        keep_mask[ti] = True
+                        last_kept_desc = descs[ti : ti + 1]
         if max_frames > 0 and len(keep_idx) > max_frames:
             pick = np.linspace(0, len(keep_idx) - 1, max_frames).astype(np.int64)
             keep_idx = [keep_idx[int(p)] for p in pick]

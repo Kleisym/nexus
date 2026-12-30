@@ -5,6 +5,7 @@
 
 #include "cloud/nexus_gpu_plugin_abi.h"
 #include "kernels/nexus_iq_tables.hpp"
+#include "kernels/nexus_nxq_tables.hpp"
 #include "klt3/nexus_bf16_x12.hpp"
 
 #include <algorithm>
@@ -144,6 +145,16 @@ static int32_t mk_is_ready(void* raw) {
     return (c && c->ready) ? 1 : 0;
 }
 
+static inline uint64_t mk_caps_mask() noexcept {
+    return NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_BF16_IO | NEXUS_GPU_CAP_FUSED_FFN |
+           NEXUS_GPU_CAP_FFN_CHAIN | NEXUS_GPU_CAP_ASYNC_SPLIT | NEXUS_GPU_CAP_P2P_DIRECT |
+           NEXUS_GPU_CAP_U32_BUF | NEXUS_GPU_CAP_BATCH_DECODE | NEXUS_GPU_CAP_TREE_MASK |
+           NEXUS_GPU_CAP_MLA | NEXUS_GPU_CAP_GROUPED_MOE |
+           NEXUS_GPU_CAP_IQ2_XXS | NEXUS_GPU_CAP_IQ3_S |
+           NEXUS_GPU_CAP_NXQ4_H | NEXUS_GPU_CAP_NXQ2_H | NEXUS_GPU_CAP_NXQ2_E8 |
+           NEXUS_GPU_CAP_NXQ_FUSED_SWIGLU;
+}
+
 static int32_t mk_summary(void* raw, NexusGpuDeviceSummaryC* out) {
     auto* c = static_cast<MockCtx*>(raw);
     if (!c || !out) return 0;
@@ -161,20 +172,12 @@ static int32_t mk_summary(void* raw, NexusGpuDeviceSummaryC* out) {
     out->vram_budget_bytes = c->vram_budget;
     out->vram_used_bytes = c->vram_used;
     out->gemm_calls = c->gemm_calls;
-    out->capabilities = NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_BF16_IO | NEXUS_GPU_CAP_FUSED_FFN |
-                        NEXUS_GPU_CAP_FFN_CHAIN | NEXUS_GPU_CAP_ASYNC_SPLIT | NEXUS_GPU_CAP_P2P_DIRECT |
-                        NEXUS_GPU_CAP_U32_BUF | NEXUS_GPU_CAP_BATCH_DECODE | NEXUS_GPU_CAP_TREE_MASK |
-                        NEXUS_GPU_CAP_MLA | NEXUS_GPU_CAP_GROUPED_MOE |
-                        NEXUS_GPU_CAP_IQ2_XXS | NEXUS_GPU_CAP_IQ3_S;
+    out->capabilities = mk_caps_mask();
     return 1;
 }
 
 static uint64_t mk_capabilities(void*) {
-    return NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_BF16_IO | NEXUS_GPU_CAP_FUSED_FFN |
-           NEXUS_GPU_CAP_FFN_CHAIN | NEXUS_GPU_CAP_ASYNC_SPLIT | NEXUS_GPU_CAP_P2P_DIRECT |
-           NEXUS_GPU_CAP_U32_BUF | NEXUS_GPU_CAP_BATCH_DECODE | NEXUS_GPU_CAP_TREE_MASK |
-           NEXUS_GPU_CAP_MLA | NEXUS_GPU_CAP_GROUPED_MOE |
-           NEXUS_GPU_CAP_IQ2_XXS | NEXUS_GPU_CAP_IQ3_S;
+    return mk_caps_mask();
 }
 static void mk_flush(void*) {}
 static void mk_finish(void*) {}
@@ -477,17 +480,23 @@ static void mk_destroy_bf16(void* raw, uint64_t id) {
     c->bf16_bufs.erase(it);
 }
 
+static inline bool mk_is_nxq(int32_t qtype) noexcept {
+    return qtype == 40 || qtype == 41 || qtype == 43;
+}
+
 static inline uint64_t mk_quant_row_bytes(int32_t qtype, uint32_t cols) noexcept {
     if (qtype == 2) return static_cast<uint64_t>(cols / 32u) * 18ull;
     if (qtype == 8) return static_cast<uint64_t>(cols / 32u) * 34ull;
     if (qtype == 16) return static_cast<uint64_t>(cols / 256u) * 66ull;
     if (qtype == 21) return static_cast<uint64_t>(cols / 256u) * 110ull;
+    if (qtype == 40) return static_cast<uint64_t>(cols / 32u) * 18ull;
+    if (qtype == 41 || qtype == 43) return static_cast<uint64_t>(cols / 32u) * 10ull;
     return 0ull;
 }
 
 static inline bool mk_quant_valid(int32_t qtype, uint32_t cols) noexcept {
     if (cols == 0u) return false;
-    if (qtype == 2 || qtype == 8) return (cols % 32u) == 0u;
+    if (qtype == 2 || qtype == 8 || qtype == 40 || qtype == 41 || qtype == 43) return (cols % 32u) == 0u;
     if (qtype == 16 || qtype == 21) return (cols % 256u) == 0u;
     return false;
 }
@@ -575,15 +584,79 @@ static double mk_dot_quant_row(int32_t qtype, const uint8_t* rp, const float* xr
                 acc += static_cast<double>(db) * blk;
             }
         }
+    } else if (qtype == 40) {
+        const uint32_t nb = K / 32u;
+        for (uint32_t b = 0u; b < nb; ++b) {
+            const uint8_t* bp = rp + static_cast<size_t>(b) * 18u;
+            const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
+            const float d = f16_to_f32(dh) * nexus::nxq::kNxq4InvScale;
+            const uint32_t col0 = b * 32u;
+            double blk = 0.0;
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                const uint8_t q = bp[2u + j];
+                blk += static_cast<double>(nexus::nxq::kNxq4LutI8[q & 0x0Fu]) * xr[col0 + j];
+                blk += static_cast<double>(nexus::nxq::kNxq4LutI8[q >> 4u]) * xr[col0 + j + 16u];
+            }
+            acc += static_cast<double>(d) * blk;
+        }
+    } else if (qtype == 41) {
+        const uint32_t nb = K / 32u;
+        for (uint32_t b = 0u; b < nb; ++b) {
+            const uint8_t* bp = rp + static_cast<size_t>(b) * 10u;
+            const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
+            const float d = f16_to_f32(dh) * nexus::nxq::kNxq2InvScale;
+            const uint32_t col0 = b * 32u;
+            double blk = 0.0;
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint8_t q = bp[2u + j];
+                blk += static_cast<double>(nexus::nxq::kNxq2LutI8[(q >> 0u) & 3u]) * xr[col0 + j];
+                blk += static_cast<double>(nexus::nxq::kNxq2LutI8[(q >> 2u) & 3u]) * xr[col0 + j + 8u];
+                blk += static_cast<double>(nexus::nxq::kNxq2LutI8[(q >> 4u) & 3u]) * xr[col0 + j + 16u];
+                blk += static_cast<double>(nexus::nxq::kNxq2LutI8[(q >> 6u) & 3u]) * xr[col0 + j + 24u];
+            }
+            acc += static_cast<double>(d) * blk;
+        }
+    } else if (qtype == 43) {
+        const uint32_t nb = K / 32u;
+        for (uint32_t b = 0u; b < nb; ++b) {
+            const uint8_t* bp = rp + static_cast<size_t>(b) * 10u;
+            const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
+            const float d = f16_to_f32(dh) * nexus::nxq::kNxq2E8InvScale;
+            const uint32_t col0 = b * 32u;
+            double blk = 0.0;
+            for (uint32_t sub = 0u; sub < 4u; ++sub) {
+                const uint8_t idx1 = bp[2u + sub * 2u];
+                const uint8_t idx2 = bp[3u + sub * 2u];
+                const int8_t* c1 = nexus::nxq::kNxq2E8Lut512.e8[idx1];
+                const int8_t* c2 = nexus::nxq::kNxq2E8Lut512.e8[256u + idx2];
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const int8_t w = static_cast<int8_t>(c1[j] + c2[j]);
+                    blk += static_cast<double>(w) * xr[col0 + sub * 8u + j];
+                }
+            }
+            acc += static_cast<double>(d) * blk;
+        }
     }
     return acc;
 }
 
 static void run_quant_f32(const MockQuantTensor& t, const float* x, float* y,
-                          uint32_t M, uint32_t N, uint32_t K, const float* bias, bool add_to_y) noexcept {
+                          uint32_t M, uint32_t N, uint32_t K, const float* bias, bool add_to_y,
+                          const float* x_pre_rot = nullptr) noexcept {
+    std::vector<float> x_rot_buf;
+    const float* xp = x;
+    if (mk_is_nxq(t.qtype)) {
+        if (x_pre_rot) {
+            xp = x_pre_rot;
+        } else {
+            x_rot_buf.resize(static_cast<size_t>(M) * K);
+            nexus::nxq::fwht32_rows_f32(x, x_rot_buf.data(), M, K);
+            xp = x_rot_buf.data();
+        }
+    }
     const size_t row_b = static_cast<size_t>(mk_quant_row_bytes(t.qtype, K));
     for (uint32_t m = 0u; m < M; ++m) {
-        const float* xr = x + static_cast<size_t>(m) * K;
+        const float* xr = xp + static_cast<size_t>(m) * K;
         float* yr = y + static_cast<size_t>(m) * N;
         for (uint32_t r = 0u; r < N; ++r) {
             const uint8_t* rp = t.raw.data() + static_cast<size_t>(r) * row_b;
@@ -762,7 +835,8 @@ struct MockWorkDesc {
 
 static bool mk_lin_any_locked(MockCtx* c, uint64_t tid, const float* x, float* y,
                               uint32_t M, uint32_t N, uint32_t K,
-                              uint32_t row_off, const float* bias, bool add_to_y) noexcept {
+                              uint32_t row_off, const float* bias, bool add_to_y,
+                              const float* x_pre_rot = nullptr) noexcept {
     auto it = c->tensors.find(tid);
     if (it != c->tensors.end()) {
         if (row_off + N > it->second.rows || it->second.cols != K) return false;
@@ -784,9 +858,20 @@ static bool mk_lin_any_locked(MockCtx* c, uint64_t tid, const float* x, float* y
     if (iq != c->quant_tensors.end()) {
         const auto& qt = iq->second;
         if (row_off + N > qt.rows || qt.cols != K) return false;
+        std::vector<float> x_rot_buf;
+        const float* xp = x;
+        if (mk_is_nxq(qt.qtype)) {
+            if (x_pre_rot) {
+                xp = x_pre_rot;
+            } else {
+                x_rot_buf.resize(static_cast<size_t>(M) * K);
+                nexus::nxq::fwht32_rows_f32(x, x_rot_buf.data(), M, K);
+                xp = x_rot_buf.data();
+            }
+        }
         const size_t row_b = static_cast<size_t>(mk_quant_row_bytes(qt.qtype, K));
         for (uint32_t m = 0u; m < M; ++m) {
-            const float* xr = x + static_cast<size_t>(m) * K;
+            const float* xr = xp + static_cast<size_t>(m) * K;
             float* yr = y + static_cast<size_t>(m) * N;
             for (uint32_t r = 0u; r < N; ++r) {
                 const uint8_t* rp = qt.raw.data() + static_cast<size_t>(row_off + r) * row_b;
@@ -842,11 +927,22 @@ static int32_t mk_ffn_chain_impl(void* raw, const uint64_t* gate_tids, const uin
         mk_rmsnorm_rows(x.data(), nw, xn.data(), M, H, eps);
         if (io_bf16) for (float& v : xn) v = bf16_to_f32(f32_to_bf16_rne(v));
         const uint64_t up_tid = up_tids ? up_tids[l] : 0ull;
+        auto ig = c->quant_tensors.find(gate_tids[l]);
+        auto iu = (up_tid != 0ull) ? c->quant_tensors.find(up_tid) : ig;
+        const bool both_nxq = (ig != c->quant_tensors.end() && iu != c->quant_tensors.end() &&
+                               mk_is_nxq(ig->second.qtype) && mk_is_nxq(iu->second.qtype));
+        std::vector<float> xn_rot;
+        const float* x_pre = nullptr;
+        if (both_nxq) {
+            xn_rot.resize(xn.size());
+            nexus::nxq::fwht32_rows_f32(xn.data(), xn_rot.data(), M, H);
+            x_pre = xn_rot.data();
+        }
         const bool ok_gu = (up_tid == 0ull)
-            ? (mk_lin_any_locked(c, gate_tids[l], xn.data(), g.data(), M, F, H, 0u, nullptr, false) &&
-               mk_lin_any_locked(c, gate_tids[l], xn.data(), u.data(), M, F, H, F, nullptr, false))
-            : (mk_lin_any_locked(c, gate_tids[l], xn.data(), g.data(), M, F, H, 0u, nullptr, false) &&
-               mk_lin_any_locked(c, up_tid, xn.data(), u.data(), M, F, H, 0u, nullptr, false));
+            ? (mk_lin_any_locked(c, gate_tids[l], xn.data(), g.data(), M, F, H, 0u, nullptr, false, x_pre) &&
+               mk_lin_any_locked(c, gate_tids[l], xn.data(), u.data(), M, F, H, F, nullptr, false, x_pre))
+            : (mk_lin_any_locked(c, gate_tids[l], xn.data(), g.data(), M, F, H, 0u, nullptr, false, x_pre) &&
+               mk_lin_any_locked(c, up_tid, xn.data(), u.data(), M, F, H, 0u, nullptr, false, x_pre));
         if (!ok_gu) { set_err(err_buf, err_cap, "Mock ffn_chain: gate/up failed"); return -2; }
         for (size_t i = 0u; i < g.size(); ++i) {
             g[i] = mk_silu(g[i]) * u[i];

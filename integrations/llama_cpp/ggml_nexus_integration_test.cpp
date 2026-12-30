@@ -1436,6 +1436,141 @@ bool test_8_fused_nxq_ffn_swiglu() {
     return true;
 }
 
+static bool test_9_deep_cpu_rope_qkv_fa_fallback() {
+    std::mt19937 rng(48009u);
+    std::normal_distribution<float> dist(0.0f, 0.4f);
+
+    // 1. ROPE parity: normal (0), NeoX (2), and YaRN (ext_factor > 0)
+    const uint32_t M = 4u, NH = 4u, HD = 32u, ND = 32u;
+    std::vector<float> x_rope(static_cast<size_t>(M) * NH * HD);
+    for (float& v : x_rope) v = dist(rng);
+    std::vector<int32_t> pos = {0, 3, 7, 15};
+    std::vector<float> out_norm(x_rope.size(), 0.0f), out_neox(x_rope.size(), 0.0f), out_yarn(x_rope.size(), 0.0f);
+    CHECK_TRUE(ggml_nexus_try_rope(x_rope.data(), pos.data(), nullptr, M, NH, HD, ND, 0,
+                                   10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, out_norm.data()) == 1,
+               "ROPE normal failed");
+    CHECK_TRUE(ggml_nexus_try_rope(x_rope.data(), pos.data(), nullptr, M, NH, HD, ND, 2,
+                                   10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, out_neox.data()) == 1,
+               "ROPE NeoX failed");
+    CHECK_TRUE(ggml_nexus_try_rope(x_rope.data(), pos.data(), nullptr, M, NH, HD, ND, 2,
+                                   10000.0f, 0.5f, 1.0f, 1.0f, 32.0f, 1.0f, out_yarn.data()) == 1,
+               "ROPE YaRN failed");
+    // pos=0 must be identity for normal and NeoX.
+    for (uint32_t i = 0u; i < NH * HD; ++i) {
+        CHECK_TRUE(std::fabs(out_norm[i] - x_rope[i]) < 1e-5f, "ROPE normal pos=0 not identity");
+        CHECK_TRUE(std::fabs(out_neox[i] - x_rope[i]) < 1e-5f, "ROPE NeoX pos=0 not identity");
+    }
+    // Check pos=3 interleaved reference for normal mode.
+    const float theta_scale = std::pow(10000.0f, -2.0f / static_cast<float>(ND));
+    float max_rope_err = 0.0f;
+    for (uint32_t m = 0u; m < M; ++m) {
+        for (uint32_t h = 0u; h < NH; ++h) {
+            float th = static_cast<float>(pos[m]);
+            for (uint32_t i = 0u; i < ND; i += 2u) {
+                const size_t base = (static_cast<size_t>(m) * NH + h) * HD;
+                const float c = std::cos(th), s = std::sin(th);
+                const float r0 = x_rope[base + i] * c - x_rope[base + i + 1u] * s;
+                const float r1 = x_rope[base + i] * s + x_rope[base + i + 1u] * c;
+                max_rope_err = (std::max)(max_rope_err, std::fabs(out_norm[base + i] - r0));
+                max_rope_err = (std::max)(max_rope_err, std::fabs(out_norm[base + i + 1u] - r1));
+                th *= theta_scale;
+            }
+        }
+    }
+    CHECK_TRUE(max_rope_err < 1e-5f, "ROPE normal parity err=%g", max_rope_err);
+    CHECK_TRUE(std::isfinite(out_yarn[NH * HD]), "ROPE YaRN non-finite");
+
+    // 2. QKV NXQ (NXQ2_E8) parity vs separate calls
+    const uint32_t H = 64u, QR = 64u, KR = 32u, VR = 32u, MQ = 6u;
+    std::vector<float> wq_f(QR * H), wk_f(KR * H), wv_f(VR * H), xq(MQ * H);
+    for (float& v : wq_f) v = dist(rng);
+    for (float& v : wk_f) v = dist(rng);
+    for (float& v : wv_f) v = dist(rng);
+    for (float& v : xq) v = dist(rng);
+    std::vector<uint8_t> wq_q(nexus_quant_mat_bytes(NEXUS_QTYPE_NXQ2_E8, QR, H));
+    std::vector<uint8_t> wk_q(nexus_quant_mat_bytes(NEXUS_QTYPE_NXQ2_E8, KR, H));
+    std::vector<uint8_t> wv_q(nexus_quant_mat_bytes(NEXUS_QTYPE_NXQ2_E8, VR, H));
+    CHECK_TRUE(nexus_nxq2_e8_pack_f32(wq_f.data(), QR, H, 1, wq_q.data()) == 0, "pack wq");
+    CHECK_TRUE(nexus_nxq2_e8_pack_f32(wk_f.data(), KR, H, 1, wk_q.data()) == 0, "pack wk");
+    CHECK_TRUE(nexus_nxq2_e8_pack_f32(wv_f.data(), VR, H, 1, wv_q.data()) == 0, "pack wv");
+    std::vector<float> yq_got(MQ * QR), yk_got(MQ * KR), yv_got(MQ * VR);
+    std::vector<float> yq_ref(MQ * QR), yk_ref(MQ * KR), yv_ref(MQ * VR);
+    CHECK_TRUE(ggml_nexus_try_qkv_nxq(wq_q.data(), wk_q.data(), wv_q.data(), QR, KR, VR, H,
+                                      NEXUS_GGML_TYPE_NXQ2_E8, nullptr, nullptr, nullptr,
+                                      xq.data(), MQ, yq_got.data(), yk_got.data(), yv_got.data()) == 1,
+               "qkv nxq failed");
+    CHECK_TRUE(nexus_nxq2_e8_gemm_f32(wq_q.data(), QR, H, xq.data(), MQ, 0, nullptr, nullptr, yq_ref.data()) == 0, "ref q");
+    CHECK_TRUE(nexus_nxq2_e8_gemm_f32(wk_q.data(), KR, H, xq.data(), MQ, 0, nullptr, nullptr, yk_ref.data()) == 0, "ref k");
+    CHECK_TRUE(nexus_nxq2_e8_gemm_f32(wv_q.data(), VR, H, xq.data(), MQ, 0, nullptr, nullptr, yv_ref.data()) == 0, "ref v");
+    const float qkv_err = (std::max)(max_abs_diff(yq_got, yq_ref),
+                          (std::max)(max_abs_diff(yk_got, yk_ref), max_abs_diff(yv_got, yv_ref)));
+    CHECK_TRUE(qkv_err < 1e-4f, "qkv nxq err=%g", qkv_err);
+
+    // 3. ggml_nexus_cpu_graph_run: ADD + ROPE + FLASH_ATTN_EXT prefill + unsupported op fallback
+    const uint32_t FA_NQ = 4u, FA_SEQ = 8u, FA_QH = 2u, FA_KVH = 2u, FA_HD = 32u;
+    std::vector<float> fa_q(FA_NQ * FA_QH * FA_HD), fa_k(FA_SEQ * FA_KVH * FA_HD), fa_v(FA_SEQ * FA_KVH * FA_HD), fa_out(fa_q.size(), 0.0f);
+    for (float& v : fa_q) v = dist(rng);
+    for (float& v : fa_k) v = dist(rng);
+    for (float& v : fa_v) v = dist(rng);
+    std::vector<float> add_a(64u, 1.5f), add_b(64u, 2.25f), add_out(64u, 0.0f);
+    std::vector<int32_t> fa_pos = {0, 1, 2, 3};
+
+    NexusGgmlTensorDesc t_a{}, t_b{}, t_add{}, t_x{}, t_pos{}, t_rope{};
+    NexusGgmlTensorDesc t_fq{}, t_fk{}, t_fv{}, t_fa{}, t_unsup{};
+    t_a.type = NEXUS_GGML_TYPE_F32; t_a.ne[0] = 64; t_a.ne[1] = 1; t_a.ne[2] = 1; t_a.ne[3] = 1; t_a.data = add_a.data();
+    t_b.type = NEXUS_GGML_TYPE_F32; t_b.ne[0] = 64; t_b.ne[1] = 1; t_b.ne[2] = 1; t_b.ne[3] = 1; t_b.data = add_b.data();
+    t_add.op = NEXUS_GGML_OP_ADD; t_add.type = NEXUS_GGML_TYPE_F32;
+    t_add.ne[0] = 64; t_add.ne[1] = 1; t_add.ne[2] = 1; t_add.ne[3] = 1;
+    t_add.src[0] = &t_a; t_add.src[1] = &t_b; t_add.data = add_out.data();
+
+    t_x.type = NEXUS_GGML_TYPE_F32; t_x.ne[0] = HD; t_x.ne[1] = NH; t_x.ne[2] = M; t_x.ne[3] = 1; t_x.data = x_rope.data();
+    t_pos.type = NEXUS_GGML_TYPE_I32_ID; t_pos.ne[0] = M; t_pos.ne[1] = 1; t_pos.ne[2] = 1; t_pos.ne[3] = 1; t_pos.data = fa_pos.data();
+    t_rope.op = NEXUS_GGML_OP_ROPE; t_rope.type = NEXUS_GGML_TYPE_F32;
+    t_rope.ne[0] = HD; t_rope.ne[1] = NH; t_rope.ne[2] = M; t_rope.ne[3] = 1;
+    t_rope.src[0] = &t_x; t_rope.src[1] = &t_pos; t_rope.data = out_norm.data();
+    t_rope.op_params[1] = static_cast<int32_t>(ND);
+    t_rope.op_params[2] = 0;
+    const float fbase = 10000.0f, fscale = 1.0f, afac = 1.0f;
+    std::memcpy(&t_rope.op_params[5], &fbase, 4u);
+    std::memcpy(&t_rope.op_params[6], &fscale, 4u);
+    std::memcpy(&t_rope.op_params[8], &afac, 4u);
+
+    t_fq.type = NEXUS_GGML_TYPE_F32; t_fq.ne[0] = FA_HD; t_fq.ne[1] = FA_NQ; t_fq.ne[2] = FA_QH; t_fq.ne[3] = 1; t_fq.data = fa_q.data();
+    t_fk.type = NEXUS_GGML_TYPE_F32; t_fk.ne[0] = FA_HD; t_fk.ne[1] = FA_SEQ; t_fk.ne[2] = FA_KVH; t_fk.ne[3] = 1; t_fk.data = fa_k.data();
+    t_fv.type = NEXUS_GGML_TYPE_F32; t_fv.ne[0] = FA_HD; t_fv.ne[1] = FA_SEQ; t_fv.ne[2] = FA_KVH; t_fv.ne[3] = 1; t_fv.data = fa_v.data();
+    t_fa.op = NEXUS_GGML_OP_FLASH_ATTN_EXT; t_fa.type = NEXUS_GGML_TYPE_F32;
+    t_fa.ne[0] = FA_HD; t_fa.ne[1] = FA_NQ; t_fa.ne[2] = FA_QH; t_fa.ne[3] = 1;
+    t_fa.src[0] = &t_fq; t_fa.src[1] = &t_fk; t_fa.src[2] = &t_fv; t_fa.data = fa_out.data();
+    const float fa_scale = 1.0f / std::sqrt(static_cast<float>(FA_HD));
+    std::memcpy(&t_fa.op_params[0], &fa_scale, 4u);
+    t_fa.flags = NEXUS_GGML_TENSOR_FLAG_CAUSAL;
+
+    t_unsup.op = 999; // unknown op -> must hit fallback callback without failing graph
+    const NexusGgmlTensorDesc* nodes[] = {&t_add, &t_rope, &t_fa, &t_unsup};
+    NexusGgmlGraphDesc gd{nodes, 4u, 0u};
+    uint32_t fb_hits = 0u;
+    NexusGgmlCpuGraphOptions opts{};
+    opts.n_threads = 2;
+    opts.cpu_fallback_node_fn = [](const NexusGgmlTensorDesc* n, void* ud) -> int32_t {
+        if (n && n->op == 999) {
+            ++(*static_cast<uint32_t*>(ud));
+            return 1;
+        }
+        return 0;
+    };
+    opts.user_data = &fb_hits;
+    NexusGgmlPlanStats st{};
+    CHECK_TRUE(ggml_nexus_cpu_graph_run(&gd, nullptr, &opts, &st) == 1, "cpu_graph_run failed");
+    CHECK_TRUE(fb_hits == 1u && st.fallback_nodes == 1u, "expected 1 fallback hit");
+    CHECK_TRUE(st.add_ops == 1u && st.rope_ops == 1u && st.flash_attn_prefill == 1u, "unexpected op stats");
+    CHECK_TRUE(std::fabs(add_out[0] - 3.75f) < 1e-6f, "ADD result mismatch");
+    CHECK_TRUE(std::isfinite(fa_out[0]), "FA prefill non-finite");
+
+    std::printf("[PASS] Test 9: Deep CPU ROPE (normal/NeoX/YaRN), QKV NXQ2_E8, FA prefill & mixed-op fallback (rope_err=%g, qkv_err=%g, fb=%u)\n",
+                max_rope_err, qkv_err, fb_hits);
+    return true;
+}
+
 } /* namespace */
 
 int main() {
@@ -1447,6 +1582,7 @@ int main() {
     if (!test_6_nxq_h_dense_and_outliers()) return 1;
     if (!test_7_nxq2_e8_dense_and_outliers()) return 1;
     if (!test_8_fused_nxq_ffn_swiglu()) return 1;
+    if (!test_9_deep_cpu_rope_qkv_fa_fallback()) return 1;
     std::printf("ALL GGML NEXUS INTEGRATION TESTS PASSED.\n");
     return 0;
 }

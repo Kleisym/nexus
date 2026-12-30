@@ -29,6 +29,8 @@ NEXUS_SSM_RC_OK = 0
 NEXUS_SSM_RC_COW_BUDGET_FULL = 1
 NEXUS_SSM_RC_SINGULAR_ALPHA = -3
 
+NEXUS_ARCH_HYBRID_SSM_RING_TREE = 4
+
 
 @dataclass
 class SsmSpecConfig:
@@ -172,6 +174,14 @@ class SsmSpecStateManager:
         self._replay_head_rollbacks = 0
         self._zero_copy_commits = 0
         self._max_cond_amp = 1.0
+        self._ring_slots_active = False
+        self._ring_num_slots = 0
+        self._ring_pingpong = False
+        self._ring_max_bytes = 0
+        self._ring_states: dict[int, list[np.ndarray]] = {}
+        self._ring_active_slot: dict[int, int] = {}
+        self._ring_wave_slots: dict[int, list[int]] = {}
+        self._ring_conv_states: dict[int, list[Optional[np.ndarray]]] = {}
         self._layers: list[_PyLayerLog] = [
             _PyLayerLog(
                 cur_step=0,
@@ -188,6 +198,151 @@ class SsmSpecStateManager:
     @property
     def using_native(self) -> bool:
         return self._native is not None and self._native_fns is not None
+
+    @property
+    def ring_slots_active(self) -> bool:
+        return bool(self._ring_slots_active)
+
+    def enable_ring_slots(self, num_slots: int = 8, max_ring_bytes: int = 64 * 1024 * 1024) -> int:
+        """Enable O(1) ring-slot SSM state buffering (returns 1=ring active, 2=ping-pong, <0=err)."""
+        ns = max(2, int(num_slots))
+        mb = max(0, int(max_ring_bytes))
+        if self.using_native:
+            fn = getattr(_ffi, "ssm_spec_enable_ring_slots", None)
+            if callable(fn):
+                rc = int(fn(self._native, ns, mb))
+                if rc in (1, 2):
+                    self._ring_slots_active = True
+                    self._ring_num_slots = ns
+                    self._ring_pingpong = (rc == 2)
+                    self._ring_max_bytes = mb
+                return rc
+        slot_bytes = max(1, self._full_state_bytes)
+        if mb > 0 and ns * slot_bytes > mb:
+            self._ring_num_slots = 2
+            self._ring_pingpong = True
+            self._ring_slots_active = True
+            self._ring_max_bytes = mb
+            return 2
+        self._ring_num_slots = ns
+        self._ring_pingpong = False
+        self._ring_slots_active = True
+        self._ring_max_bytes = mb
+        return 1
+
+    def wave_deltanet(
+        self,
+        layer_idx: int,
+        x_qkv_in: np.ndarray,
+        conv_w: Optional[np.ndarray],
+        alpha: np.ndarray,
+        beta: np.ndarray,
+        num_heads: int,
+        d_k: int,
+        d_v: int,
+        parents: Optional[np.ndarray] = None,
+    ) -> Optional[np.ndarray]:
+        """Run a ring-slot Gated DeltaNet speculative wave over `T` tokens/tree nodes."""
+        li = int(layer_idx)
+        if self.using_native:
+            fn = getattr(_ffi, "ssm_spec_wave_deltanet_f32", None)
+            if callable(fn):
+                out = fn(
+                    self._native,
+                    li,
+                    x_qkv_in,
+                    conv_w,
+                    alpha,
+                    beta,
+                    int(num_heads),
+                    int(d_k),
+                    int(d_v),
+                    parents=parents,
+                )
+                if out is not None:
+                    self._ring_slots_active = True
+                return out
+        # Pure-NumPy ring-slot fallback
+        if not self._ring_slots_active:
+            self.enable_ring_slots(max(2, int(x_qkv_in.shape[0]) + 1))
+        xq = np.ascontiguousarray(x_qkv_in, dtype=np.float32)
+        T = int(xq.shape[0])
+        nh, dk, dv = int(num_heads), int(d_k), int(d_v)
+        R = max(2, self._ring_num_slots)
+        if li not in self._ring_states:
+            self._ring_states[li] = [np.zeros((nh, dk, dv), dtype=np.float32) for _ in range(R)]
+            self._ring_active_slot[li] = 0
+            cw_w = int(conv_w.shape[-1]) if (conv_w is not None and conv_w.ndim >= 2) else 0
+            cdim = int(xq.shape[1]) if xq.ndim >= 2 else int(xq.size)
+            self._ring_conv_states[li] = [
+                np.zeros((cdim, cw_w), dtype=np.float32) if cw_w > 0 else None for _ in range(R)
+            ]
+        act = self._ring_active_slot[li] % R
+        p_arr = None if parents is None else np.asarray(parents, dtype=np.int32).ravel()
+        a_arr = np.asarray(alpha, dtype=np.float32).reshape(T, nh, -1)
+        b_arr = np.asarray(beta, dtype=np.float32).reshape(T, nh)
+        out_y = np.empty((T, nh, dv), dtype=np.float32)
+        node_slots: list[int] = []
+        free_cursor = (act + 1) % R
+        for t in range(T):
+            par = int(p_arr[t]) if p_arr is not None else (t - 1)
+            src_slot = act if par < 0 else node_slots[par]
+            dst_slot = free_cursor
+            free_cursor = (free_cursor + 1) % R
+            if dst_slot == act:
+                dst_slot = (dst_slot + 1) % R
+            st = self._ring_states[li][src_slot].copy()
+            cs_src = self._ring_conv_states[li][src_slot]
+            row = xq[t]
+            if conv_w is not None and cs_src is not None:
+                cw = np.ascontiguousarray(conv_w, dtype=np.float32)
+                cs = cs_src.copy()
+                if cs.shape[1] > 1:
+                    cs[:, :-1] = cs[:, 1:]
+                cs[:, -1] = row
+                c_raw = np.sum(cs * cw, axis=1)
+                row_act = c_raw / (np.float32(1.0) + np.exp(-np.clip(c_raw, -60.0, 60.0)))
+                self._ring_conv_states[li][dst_slot] = cs
+            else:
+                row_act = row
+                self._ring_conv_states[li][dst_slot] = None
+            q_t = row_act[: nh * dk].reshape(nh, dk)
+            k_t = row_act[nh * dk : 2 * nh * dk].reshape(nh, dk)
+            v_t = row_act[2 * nh * dk : 2 * nh * dk + nh * dv].reshape(nh, dv)
+            q_t = q_t / np.maximum(np.linalg.norm(q_t, axis=-1, keepdims=True), np.float32(1e-6))
+            k_t = k_t / np.maximum(np.linalg.norm(k_t, axis=-1, keepdims=True), np.float32(1e-6))
+            for h_i in range(nh):
+                a_h = a_arr[t, h_i]
+                b_h = np.float32(b_arr[t, h_i])
+                ak = (a_h * k_t[h_i]) if a_h.size > 1 else (np.float32(a_h[0]) * k_t[h_i])
+                u_h = ak @ st[h_i]
+                w_h = b_h * (v_t[h_i] - u_h)
+                if a_h.size > 1:
+                    st[h_i] = a_h[:, None] * st[h_i] + k_t[h_i][:, None] * w_h[None, :]
+                else:
+                    st[h_i] = np.float32(a_h[0]) * st[h_i] + k_t[h_i][:, None] * w_h[None, :]
+                out_y[t, h_i] = q_t[h_i] @ st[h_i]
+            self._ring_states[li][dst_slot] = st
+            node_slots.append(dst_slot)
+        self._ring_wave_slots[li] = node_slots
+        return out_y
+
+    def commit_slot(self, accepted_node_idx: int) -> int:
+        """O(1) commit of accepted ring slot (`<0` keeps current active slot unchanged)."""
+        idx = int(accepted_node_idx)
+        if self.using_native:
+            fn = getattr(_ffi, "ssm_spec_commit_slot", None)
+            if callable(fn):
+                return int(fn(self._native, idx))
+        if not self._ring_slots_active:
+            return -1
+        if idx >= 0:
+            for li, slots in self._ring_wave_slots.items():
+                if idx < len(slots):
+                    self._ring_active_slot[li] = slots[idx]
+        self._ring_wave_slots.clear()
+        self._zero_copy_commits += 1
+        return NEXUS_SSM_RC_OK
 
     def close(self) -> None:
         h = self._native
@@ -505,6 +660,7 @@ class SsmSpecStateManager:
 
 
 __all__ = [
+    "NEXUS_ARCH_HYBRID_SSM_RING_TREE",
     "NEXUS_SSM_MODE_BIT_EXACT_COW",
     "NEXUS_SSM_MODE_HYBRID_EXACT",
     "NEXUS_SSM_MODE_INVERSE_ONLY",

@@ -28,6 +28,7 @@ from ..native_ffi import (
     NexusNxqShadowLayerDescC,
     NxqMatrix,
     NxqMixMatrix,
+    NxqShadowRunner,
     QuantMatrix,
     TmacQ2Matrix,
     fwht32_f32,
@@ -204,6 +205,7 @@ class QuantDraftConfig:
     tree_branching: int = 2
     tree_depth_primary: int = 4
     tree_depth_secondary: int = 3
+    enable_breakeven_gate: bool = True
 
     def __post_init__(self) -> None:
         p = str(self.precision or "nxq2_h").strip().lower()
@@ -298,6 +300,8 @@ class _FastShadowRunner:
         self._native_inter_dim: int = 0
         self._native_shadow_fn: Any = None
         self._native_shadow_gen: int = -1
+        self._native_runner: Optional[NxqShadowRunner] = None
+        self._native_embed_f32: Optional[np.ndarray] = None
         self._init_native_shadow_cache()
 
     def _init_native_shadow_cache(self) -> None:
@@ -438,6 +442,80 @@ class _FastShadowRunner:
         self._native_inter_dim = inter_dim
         self._native_shadow_ready = True
         self._refresh_native_shadow_fn()
+        self._init_persistent_runner()
+
+    def _init_persistent_runner(self) -> None:
+        if not self._native_shadow_ready or self._native_lm_head_mode not in ("f32", "q"):
+            return
+        if self._eng._embed_weight is None:
+            return
+        try:
+            embed_f32 = np.ascontiguousarray(self._eng._embed_weight, dtype=np.float32)
+            runner = NxqShadowRunner(
+                self._native_layers_arr,
+                self.num_active_layers,
+                embed_f32,
+                self._native_final_norm,
+                self._native_lm_head_f32,
+                self._native_lm_head_q,
+                self._native_lm_head_qtype,
+                self._native_lm_head_outliers,
+                int(self._eng.vocab_size),
+                self.hidden_dim,
+                self._native_inter_dim,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.rms_eps,
+                self.rope_theta,
+                self._max_seq,
+                keepalive=self._native_keepalive + [embed_f32],
+            )
+            if runner.valid:
+                self._native_embed_f32 = embed_f32
+                self._native_runner = runner
+            else:
+                runner.close()
+        except Exception:
+            self._native_runner = None
+
+    def close_native(self) -> None:
+        r = self._native_runner
+        self._native_runner = None
+        if r is not None:
+            try:
+                r.close()
+            except Exception:
+                pass
+
+    def draft_tree_native(
+        self,
+        root_token: int,
+        prefix_len: int,
+        d1_len: int,
+        d2_len: int,
+    ) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        if self._native_runner is None or not self._native_runner.valid:
+            return None
+        needed = int(prefix_len) + 1 + int(d1_len) + max(0, int(d2_len))
+        if needed > self._max_seq:
+            self._ensure_kv_cap(needed)
+        if needed > self._native_runner.max_seq:
+            self.close_native()
+            self._init_persistent_runner()
+            if self._native_runner is None or not self._native_runner.valid or needed > self._native_runner.max_seq:
+                return None
+        res = self._native_runner.draft_tree_f32(
+            int(root_token),
+            int(prefix_len),
+            int(d1_len),
+            max(0, int(d2_len)),
+            self.k_buf,
+            self.v_buf,
+        )
+        if res is not None:
+            self.native_shadow_used = True
+        return res
 
     def _refresh_native_shadow_fn(self) -> Any:
         cur_gen = _ffi._CORE_LIB_GEN
@@ -603,12 +681,37 @@ class _FastShadowRunner:
             mask_bool = None
             total_kv = total_len
 
-        # Single-call native C++20 shadow forward fast path (v47.0 APOTHEOSIS).
+        # Single-call native C++20 shadow forward fast path (v48 persistent handle first, then v47).
         if self._native_shadow_ready and (mask_bool is None or (mask_bool.shape == (M, total_len))):
+            pos_i32 = None if pos_ids is None else np.ascontiguousarray(p_ids, dtype=np.int32)
+            mask_f32 = None if mask_bool is None else np.ascontiguousarray(mask_bool, dtype=np.float32)
+            if self._native_runner is not None and self._native_runner.valid:
+                if total_len > self._native_runner.max_seq:
+                    self.close_native()
+                    self._init_persistent_runner()
+                if self._native_runner is not None and self._native_runner.valid and total_len <= self._native_runner.max_seq:
+                    out_l_p = np.empty((M, self._eng.vocab_size), dtype=np.float32)
+                    ids_i32 = np.ascontiguousarray(ids, dtype=np.int32)
+                    rc_p = self._native_runner.forward_handle_f32(
+                        ids_i32,
+                        None,
+                        M,
+                        pos_i32,
+                        mask_f32,
+                        base,
+                        self.k_buf,
+                        self.v_buf,
+                        False,
+                        None,
+                        out_l_p,
+                    )
+                    if rc_p == 0:
+                        self.native_shadow_used = True
+                        if commit_kv:
+                            self.seq_len = max(self.seq_len, total_len)
+                        return out_l_p
             nfn = self._refresh_native_shadow_fn()
             if nfn is not None:
-                pos_i32 = None if pos_ids is None else np.ascontiguousarray(p_ids, dtype=np.int32)
-                mask_f32 = None if mask_bool is None else np.ascontiguousarray(mask_bool, dtype=np.float32)
                 out_h: Optional[np.ndarray] = None
                 out_l: Optional[np.ndarray] = None
                 if self._native_lm_head_mode in ("f32", "q"):
@@ -1174,6 +1277,102 @@ class NexusLosslessQuantDrafter(_BaseSelfDrafter):
         self.accepted_tokens: int = 0
         self.total_draft_ms: float = 0.0
         self.lcp_truncations: int = 0
+        self._draft_ssm_manager: Any = None
+        # v48 Two-Phase Break-Even Auto-Bypass state
+        self.enable_breakeven_gate: bool = bool(getattr(self.config, "enable_breakeven_gate", True))
+        self._be_ema_ar_ms: float = 0.0
+        self._be_calibrated: bool = False
+        self._be_probe_unlocked: bool = False
+        self._be_zero_accept_probes: int = 0
+        self._be_bypassed: bool = False
+        self._be_cooldown_left: int = 0
+        self._be_backoff_idx: int = 0
+        self._be_canary_schedule: tuple[int, ...] = (16, 64, 256)
+        self.breakeven_bypasses: int = 0
+        self.breakeven_probes: int = 0
+
+    def attach_ssm_manager(self, ssm_manager: Any) -> None:
+        """Attach an optional `SsmSpecStateManager` for O(1) ring-slot draft rollback."""
+        self._draft_ssm_manager = ssm_manager
+
+    @property
+    def breakeven_bypassed(self) -> bool:
+        return bool(self._be_bypassed)
+
+    def _be_reset(self) -> None:
+        self._be_ema_ar_ms = 0.0
+        self._be_calibrated = False
+        self._be_probe_unlocked = False
+        self._be_zero_accept_probes = 0
+        self._be_bypassed = False
+        self._be_cooldown_left = 0
+        self._be_backoff_idx = 0
+
+    def _be_next_k(self, k_lim: int) -> tuple[int, bool]:
+        """Return `(effective_k, is_probe)` under Two-Phase Break-Even Auto-Bypass."""
+        if not self.enable_breakeven_gate or k_lim <= 0:
+            return k_lim, False
+        if not self._be_calibrated:
+            return 0, True
+        if self._be_bypassed:
+            if self._be_cooldown_left > 0:
+                self._be_cooldown_left -= 1
+                return 0, False
+            self.breakeven_probes += 1
+            return 1, True
+        if not self._be_probe_unlocked:
+            self.breakeven_probes += 1
+            return 1, True
+        return k_lim, False
+
+    def record_step_timing(
+        self,
+        draft_k: int,
+        accepted_k: int,
+        draft_ms: float,
+        verify_ms: float,
+    ) -> None:
+        """Update Two-Phase Break-Even gate with measured step timings."""
+        if not self.enable_breakeven_gate:
+            return
+        dk = max(0, int(draft_k))
+        ak = max(0, int(accepted_k))
+        dm = max(0.0, float(draft_ms))
+        vm = max(0.0, float(verify_ms))
+        if dk == 0:
+            if not self._be_calibrated or self._be_ema_ar_ms <= 0.0:
+                self._be_ema_ar_ms = vm
+            else:
+                self._be_ema_ar_ms = 0.75 * self._be_ema_ar_ms + 0.25 * vm
+            self._be_calibrated = True
+            return
+        if self._be_ema_ar_ms <= 1e-6:
+            return
+        emitted = float(ak + 1)
+        cost_ratio = (dm + vm) / (self._be_ema_ar_ms * emitted)
+        if ak == 0:
+            self._be_zero_accept_probes += 1
+        else:
+            self._be_zero_accept_probes = 0
+        instant_bypass = (
+            cost_ratio >= 1.35
+            or (not self._be_probe_unlocked and self._be_zero_accept_probes >= 2)
+            or (self._be_bypassed and (ak == 0 or cost_ratio >= 1.35))
+        )
+        if instant_bypass:
+            if not self._be_bypassed:
+                self._be_bypassed = True
+                self.breakeven_bypasses += 1
+                self._be_backoff_idx = 0
+            else:
+                self._be_backoff_idx = min(self._be_backoff_idx + 1, len(self._be_canary_schedule) - 1)
+            self._be_cooldown_left = self._be_canary_schedule[self._be_backoff_idx]
+            self._be_probe_unlocked = False
+        elif ak > 0 and cost_ratio < 1.0:
+            self._be_probe_unlocked = True
+            self._be_bypassed = False
+            self._be_backoff_idx = 0
+            self._be_cooldown_left = 0
 
     @classmethod
     def from_engine(
@@ -1253,6 +1452,20 @@ class NexusLosslessQuantDrafter(_BaseSelfDrafter):
                 return lcp
             has_dn = bool(self.shadow_graph is not None and self.shadow_graph.has_deltanet)
             if has_dn or self.draft_ssm_states:
+                mgr = self._draft_ssm_manager
+                if mgr is not None and getattr(mgr, "ring_slots_active", False):
+                    try:
+                        if int(mgr.commit_slot(-1)) == 0:
+                            for kv in self.draft_kv_caches:
+                                kv.truncate_to(lcp)
+                            for li in list(self.draft_indexer_k_caches.keys()):
+                                kc = self.draft_indexer_k_caches[li]
+                                if kc.shape[0] > lcp:
+                                    self.draft_indexer_k_caches[li] = kc[:lcp]
+                            del self._draft_cached_ids[lcp:]
+                            return lcp
+                    except Exception:
+                        pass
                 # Reset private draft SSM/KV only (never touches target session!).
                 self.draft_ssm_states.clear()
                 self.draft_conv_states.clear()
@@ -1334,13 +1547,29 @@ class NexusLosslessQuantDrafter(_BaseSelfDrafter):
                 else:
                     has_dn = bool(self.shadow_graph is not None and self.shadow_graph.has_deltanet)
                     if has_dn or self.draft_ssm_states:
-                        self.draft_ssm_states.clear()
-                        self.draft_conv_states.clear()
-                        self.draft_indexer_k_caches.clear()
-                        for kv in self.draft_kv_caches:
-                            kv.clear()
-                        self._draft_cached_ids.clear()
-                        lcp = 0
+                        mgr = self._draft_ssm_manager
+                        rewound = False
+                        if mgr is not None and getattr(mgr, "ring_slots_active", False):
+                            try:
+                                if int(mgr.commit_slot(-1)) == 0:
+                                    for kv in self.draft_kv_caches:
+                                        kv.truncate_to(lcp)
+                                    for li in list(self.draft_indexer_k_caches.keys()):
+                                        kc = self.draft_indexer_k_caches[li]
+                                        if kc.shape[0] > lcp:
+                                            self.draft_indexer_k_caches[li] = kc[:lcp]
+                                    del self._draft_cached_ids[lcp:]
+                                    rewound = True
+                            except Exception:
+                                rewound = False
+                        if not rewound:
+                            self.draft_ssm_states.clear()
+                            self.draft_conv_states.clear()
+                            self.draft_indexer_k_caches.clear()
+                            for kv in self.draft_kv_caches:
+                                kv.clear()
+                            self._draft_cached_ids.clear()
+                            lcp = 0
                     else:
                         for kv in self.draft_kv_caches:
                             kv.truncate_to(lcp)
@@ -1499,9 +1728,13 @@ class NexusLosslessQuantDrafter(_BaseSelfDrafter):
 
         while len(generated) < max_new_tokens:
             rem = max_new_tokens - len(generated)
-            k = min(k_lim, rem - 1) if rem > 1 else 0
+            raw_k = min(k_lim, rem - 1) if rem > 1 else 0
+            k, _is_probe = self._be_next_k(raw_k) if raw_k > 0 else (0, False)
+            td_step_ms = 0.0
             if k > 0:
+                td0 = time.perf_counter()
                 prop = self.draft(seq, k, temperature=float(temperature), rng=rng)
+                td_step_ms = (time.perf_counter() - td0) * 1e3
                 draft_toks = prop.tokens
             else:
                 prop = SelfDraftProposal(tokens=[], strategy=self.strategy_name)
@@ -1513,13 +1746,15 @@ class NexusLosslessQuantDrafter(_BaseSelfDrafter):
             else:
                 raw = np.asarray(target_step_fn(seq + draft_toks), dtype=np.float32)
                 logits = raw[None, :] if raw.ndim == 1 else raw[-(len(draft_toks) + 1) :]
-            total_verify_ms += (time.perf_counter() - tv0) * 1e3
+            tv_step_ms = (time.perf_counter() - tv0) * 1e3
+            total_verify_ms += tv_step_ms
             verify_calls += 1
             total_drafted += len(draft_toks)
 
             emitted, accepted = self.verify_and_emit(
                 prop, logits, temperature=float(temperature), rng=rng
             )
+            self.record_step_timing(len(draft_toks), accepted, td_step_ms, tv_step_ms)
             total_accepted += accepted
 
             stopped = False
@@ -1575,6 +1810,8 @@ class NexusLosslessQuantDrafter(_BaseSelfDrafter):
             return
         self._closed = True
         self.reset()
+        if self._fast_runner is not None:
+            self._fast_runner.close_native()
         if self._owns_shadow_graph and self.shadow_graph is not None:
             self.shadow_graph.close()
 
@@ -1683,6 +1920,56 @@ class NxqTreeSpecDrafter(NexusLosslessQuantDrafter):
         # Sync prefix [0 .. len(cur_seq)-1) so root token cur_seq[-1] sits at index base_len-1.
         base_len = len(cur_seq)
         use_fast = self._fast_runner is not None
+        if (
+            use_fast
+            and eff_temp <= 0.0
+            and self._fast_runner is not None
+            and self._fast_runner._native_runner is not None
+            and self._fast_runner._native_runner.valid
+        ):
+            pref_only = cur_seq[:-1]
+            lcp = self.sync_prefix(pref_only)
+            if lcp < len(pref_only):
+                self._fast_runner.forward(pref_only[lcp:], kv_base=lcp, commit_kv=True)
+                self._draft_cached_ids.extend(pref_only[lcp:])
+            nat_tree = self._fast_runner.draft_tree_native(
+                cur_seq[-1],
+                len(pref_only),
+                d1,
+                d2 if use_two_branch else 0,
+            )
+            if nat_tree is not None:
+                ntoks, npars, _ndeps = nat_tree
+                if int(ntoks.size) >= 2:
+                    for ni in range(1, int(ntoks.size)):
+                        tree.add_child(int(npars[ni]), int(ntoks[ni]), is_sam=True)
+                    self._draft_cached_ids.append(cur_seq[-1])
+                    self._fast_runner.rollback(base_len)
+                    p_chain: list[int] = [int(ntoks[1])]
+                    for ni in range(2, int(ntoks.size)):
+                        if int(npars[ni]) == 1:
+                            p_chain.append(int(ntoks[ni]))
+                            break
+                    dt_ms = (time.perf_counter() - t0) * 1e3
+                    self.tree_calls += 1
+                    self.tree_nodes_drafted += max(0, tree.num_nodes - 1)
+                    self.draft_calls += 1
+                    self.drafted_tokens += max(0, tree.num_nodes - 1)
+                    self.total_draft_ms += dt_ms
+                    return SelfDraftProposal(
+                        tokens=p_chain,
+                        tree=tree,
+                        strategy=self.strategy_name,
+                        metadata={
+                            "precision": self.config.precision,
+                            "draft_ms": dt_ms,
+                            "tree_nodes": tree.num_nodes,
+                            "primary_depth": d1,
+                            "secondary_depth": d2 if use_two_branch else 0,
+                            "native_draft_tree": True,
+                        },
+                    )
+
         if use_fast:
             assert self._fast_runner is not None
             lcp = self.sync_prefix(cur_seq)

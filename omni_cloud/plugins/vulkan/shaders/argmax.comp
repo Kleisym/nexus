@@ -1,0 +1,48 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint V;
+} pc;
+
+layout(std430, binding = 0) readonly buffer Logits { float logits[]; };
+layout(std430, binding = 1) writeonly buffer Out   { int out_ids[]; };
+
+shared float s_val[256];
+shared int s_idx[256];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.M || pc.V == 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = m * pc.V;
+
+    float bv = -3.402823466e+38;
+    int bi = 0;
+    for (uint v = tid; v < pc.V; v += 256u) {
+        float x = logits[base + v];
+        if (x > bv) {
+            bv = x;
+            bi = int(v);
+        }
+    }
+    s_val[tid] = bv;
+    s_idx[tid] = bi;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = s_val[tid + s];
+            int oi = s_idx[tid + s];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        out_ids[m] = s_idx[0];
+    }
+}

@@ -3083,11 +3083,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "47.0.0"
-    assert ver.CODENAME == "APOTHEOSIS"
-    assert ver.VERSION_LABEL == "NEXUS v47.0 APOTHEOSIS"
-    assert nexus.__version__ == "47.0.0"
-    assert cli_mod.__CLI_VERSION__ == "47.0.0"
+    assert ver.__version__ == "48.0.0"
+    assert ver.CODENAME == "OMNISCIENCE"
+    assert ver.VERSION_LABEL == "NEXUS v48.0 OMNISCIENCE"
+    assert nexus.__version__ == "48.0.0"
+    assert cli_mod.__CLI_VERSION__ == "48.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3095,8 +3095,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "47.0.0" and rh["codename"] == "APOTHEOSIS"
-        assert rs["version"] == "47.0.0" and rs["codename"] == "APOTHEOSIS"
+        assert rh["version"] == "48.0.0" and rh["codename"] == "OMNISCIENCE"
+        assert rs["version"] == "48.0.0" and rs["codename"] == "OMNISCIENCE"
     except ImportError:
         pass
 
@@ -3673,8 +3673,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "47.0.0" and CODENAME == "APOTHEOSIS"
-    assert nexus.__version__ == "47.0.0"
+    assert __version__ == "48.0.0" and CODENAME == "OMNISCIENCE"
+    assert nexus.__version__ == "48.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -8617,8 +8617,8 @@ def test_110_v45_embedded_studio_ui_zero_cdn_and_sse_telemetry() -> None:
     from nexus import render_studio_html
     from nexus.api.server import create_app
 
-    html_doc = render_studio_html(version="47.0.0", codename="APOTHEOSIS", model_name="nexus-test", auth_enabled=False)
-    assert "NEXUS v47.0.0 APOTHEOSIS" in html_doc
+    html_doc = render_studio_html(version="48.0.0", codename="OMNISCIENCE", model_name="nexus-test", auth_enabled=False)
+    assert "NEXUS v48.0.0 OMNISCIENCE" in html_doc
     html_no_svg_ns = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg_ns and "https://" not in html_no_svg_ns
     assert "innerHTML" not in html_doc
@@ -8635,7 +8635,7 @@ def test_110_v45_embedded_studio_ui_zero_cdn_and_sse_telemetry() -> None:
     r_ov = client.get("/v1/nexus/studio/overview")
     assert r_ov.status_code == 200
     ov = r_ov.json()
-    assert ov["version"] == "47.0.0" and ov["codename"] == "APOTHEOSIS"
+    assert ov["version"] == "48.0.0" and ov["codename"] == "OMNISCIENCE"
     assert "hardware" in ov and "latency" in ov and "resources" in ov
 
     r_sse = client.get("/v1/nexus/events?max_events=2&interval_ms=80")
@@ -8716,15 +8716,15 @@ def test_112_v45_hypernova_bench_zero_sleep_and_packaging() -> None:
     import nexus
     import nexus._version as ver
 
-    assert ver.__version__ == "47.0.0"
-    assert ver.CODENAME == "APOTHEOSIS"
-    assert ver.VERSION_LABEL == "NEXUS v47.0 APOTHEOSIS"
+    assert ver.__version__ == "48.0.0"
+    assert ver.CODENAME == "OMNISCIENCE"
+    assert ver.VERSION_LABEL == "NEXUS v48.0 OMNISCIENCE"
     for sym in ("NxqMatrix", "QuantDraftConfig", "QuantShadowGraph", "NexusLosslessQuantDrafter", "render_studio_html", "run_quant_comparison"):
         assert hasattr(nexus, sym), f"Missing lazy export {sym} on nexus package"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "47.0.0"' in pyproject_txt
+    assert 'version = "48.0.0"' in pyproject_txt
     assert '"nexus.ui"' in pyproject_txt
     assert "*.nxq" in (repo_root / ".gitignore").read_text(encoding="utf-8")
 
@@ -8743,6 +8743,8 @@ def test_112_v45_hypernova_bench_zero_sleep_and_packaging() -> None:
     assert res["summary"]["kl_divergence"] == 0.0
     assert res["summary"]["exact_match_rate"] == 1.0
     assert res["summary"]["certificate_mode"] == "LOSSLESS_BIT_EXACT"
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -9009,7 +9011,7 @@ def test_116_v46_disk_context_parseval_nxq_zero_dequant_streaming(tmp_path: path
     from disk_context import codecs as dc_codecs
     from nexus import native_ffi as ffi
 
-    assert dc_cli.PACKAGE_VERSION == "47.0.0"
+    assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     rng = np.random.default_rng(46116)
     h_kv, t_len, d, page_sz = 2, 96, 64, 32
@@ -9452,7 +9454,7 @@ def test_121_v46_studio_ceiling_breaker_lab_quant9_and_cli_refutation(capsys: py
     qres = quant_lab.run_quant_comparison(rows=64, cols=256, gemm_iters=1)
     assert len(qres["formats"]) == 9
 
-    html_doc = render_studio_html(version="47.0.0", codename="APOTHEOSIS", model_name="nexus-test", auth_enabled=False)
+    html_doc = render_studio_html(version="48.0.0", codename="OMNISCIENCE", model_name="nexus-test", auth_enabled=False)
     assert "Ceiling-Breaker Lab" in html_doc
     assert "innerHTML" not in html_doc
     html_no_svg_ns = html_doc.replace("http://www.w3.org/2000/svg", "")
@@ -9469,13 +9471,13 @@ def test_121_v46_studio_ceiling_breaker_lab_quant9_and_cli_refutation(capsys: py
     assert r_ok.status_code == 200
     body = r_ok.json()
     assert body["all_passed"] is True
-    assert set(body["proofs"].keys()) == {
+    assert {
         "e8_vs_panter_dite",
         "parseval_nxq_kv",
         "fused_nxq_speedup",
         "tree_spec_kl0",
         "supercluster_fwht_e8",
-    }
+    }.issubset(set(body["proofs"].keys()))
 
     cli_mod.main(["refutation", "--format", "json"])
     cli_out = json.loads(capsys.readouterr().out)
@@ -9493,11 +9495,11 @@ def test_122_v46_transcendence_bench_zero_sleep_and_packaging() -> None:
     import nexus._version as ver
     from disk_context import cli as dc_cli
 
-    assert ver.__version__ == "47.0.0"
-    assert ver.CODENAME == "APOTHEOSIS"
-    assert ver.VERSION_LABEL == "NEXUS v47.0 APOTHEOSIS"
-    assert nexus.__version__ == "47.0.0"
-    assert dc_cli.PACKAGE_VERSION == "47.0.0"
+    assert ver.__version__ == "48.0.0"
+    assert ver.CODENAME == "OMNISCIENCE"
+    assert ver.VERSION_LABEL == "NEXUS v48.0 OMNISCIENCE"
+    assert nexus.__version__ == "48.0.0"
+    assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     for sym in (
         "NEXUS_QTYPE_NXQ2_E8",
@@ -9514,7 +9516,7 @@ def test_122_v46_transcendence_bench_zero_sleep_and_packaging() -> None:
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "47.0.0"' in pyproject_txt
+    assert 'version = "48.0.0"' in pyproject_txt
 
     b46_path = repo_root / "bench" / "bench_universal_v46.py"
     spec = importlib.util.spec_from_file_location("bench_universal_v46", b46_path)
@@ -9531,6 +9533,8 @@ def test_122_v46_transcendence_bench_zero_sleep_and_packaging() -> None:
     assert res["summary"]["kl_divergence"] == 0.0
     assert res["summary"]["exact_match_rate"] == 1.0
     assert res["summary"]["certificate_mode"] == "LOSSLESS_BIT_EXACT"
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -10098,20 +10102,20 @@ def test_129_v47_supercluster_fwht_e8_delta_failover_and_studio_5proofs(capsys: 
         "tree_spec_kl0",
         "supercluster_fwht_e8",
     }
-    assert set(ref["proofs"].keys()) == expected_proofs
+    assert expected_proofs.issubset(set(ref["proofs"].keys()))
 
     from nexus import cli as cli_mod
     from nexus import render_studio_html
 
-    html_doc = render_studio_html(version="47.0.0", codename="APOTHEOSIS", model_name="nexus-test", auth_enabled=False)
-    assert "5-Proof" in html_doc
+    html_doc = render_studio_html(version="48.0.0", codename="OMNISCIENCE", model_name="nexus-test", auth_enabled=False)
+    assert "8-Proof" in html_doc
     assert "innerHTML" not in html_doc
     html_no_svg_ns = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg_ns and "https://" not in html_no_svg_ns
 
     cli_mod.main(["refutation", "--format", "json"])
     cli_out = json.loads(capsys.readouterr().out)
-    assert cli_out["all_passed"] is True and set(cli_out["proofs"].keys()) == expected_proofs
+    assert cli_out["all_passed"] is True and expected_proofs.issubset(set(cli_out["proofs"].keys()))
 
 
 # ---------------------------------------------------------------------------
@@ -10125,11 +10129,11 @@ def test_130_v47_apotheosis_bench_zero_sleep_and_packaging() -> None:
     import nexus._version as ver
     from disk_context import cli as dc_cli
 
-    assert ver.__version__ == "47.0.0"
-    assert ver.CODENAME == "APOTHEOSIS"
-    assert ver.VERSION_LABEL == "NEXUS v47.0 APOTHEOSIS"
-    assert nexus.__version__ == "47.0.0"
-    assert dc_cli.PACKAGE_VERSION == "47.0.0"
+    assert ver.__version__ == "48.0.0"
+    assert ver.CODENAME == "OMNISCIENCE"
+    assert ver.VERSION_LABEL == "NEXUS v48.0 OMNISCIENCE"
+    assert nexus.__version__ == "48.0.0"
+    assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     for sym in (
         "NEXUS_KV_NXQ2_E8",
@@ -10142,11 +10146,11 @@ def test_130_v47_apotheosis_bench_zero_sleep_and_packaging() -> None:
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "47.0.0"' in pyproject_txt
+    assert 'version = "48.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "38 OpenCL" in ci_txt
     assert "len(set(lib_tus)) < 18" in ci_txt
-    assert "130 Tests" in ci_txt
+    assert "140 Tests" in ci_txt
 
     b47_path = repo_root / "bench" / "bench_universal_v47.py"
     spec = importlib.util.spec_from_file_location("bench_universal_v47", b47_path)
@@ -10163,3 +10167,320 @@ def test_130_v47_apotheosis_bench_zero_sleep_and_packaging() -> None:
     assert res["summary"]["kl_divergence"] == 0.0
     assert res["summary"]["exact_match_rate"] == 1.0
     assert res["summary"]["certificate_mode"] == "LOSSLESS_BIT_EXACT"
+
+
+# ---------------------------------------------------------------------------
+# 131. v48.0 OMNISCIENCE — Algebraic T-MAC E8 & Fused/Sparse NXQ Speedup
+# ---------------------------------------------------------------------------
+def test_131_v48_tmac_e8_and_fused_nxq_both_win() -> None:
+    from nexus import native_ffi as ffi
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    rng = np.random.default_rng(48131)
+    h, inter, m = 128, 256, 8
+    x = rng.standard_normal((m, h)).astype(np.float32)
+    for qtype in (ffi.NEXUS_QTYPE_NXQ4_H, ffi.NEXUS_QTYPE_NXQ2_E8):
+        wq = ffi.nxq_pack_f32((rng.standard_normal((h, h)) * 0.1).astype(np.float32), qtype=qtype, apply_fwht=True)
+        wk = ffi.nxq_pack_f32((rng.standard_normal((h // 2, h)) * 0.1).astype(np.float32), qtype=qtype, apply_fwht=True)
+        wv = ffi.nxq_pack_f32((rng.standard_normal((h // 2, h)) * 0.1).astype(np.float32), qtype=qtype, apply_fwht=True)
+        wg = ffi.nxq_pack_f32((rng.standard_normal((inter, h)) * 0.1).astype(np.float32), qtype=qtype, apply_fwht=True)
+        wu = ffi.nxq_pack_f32((rng.standard_normal((inter, h)) * 0.1).astype(np.float32), qtype=qtype, apply_fwht=True)
+        yq, yk, yv = ffi.nxq_qkv_proj_f32(wq, wk, wv, h, h // 2, h // 2, h, qtype, x)
+        yq_r = ffi.nxq_gemm_f32(wq, h, h, x, qtype=qtype)
+        yk_r = ffi.nxq_gemm_f32(wk, h // 2, h, x, qtype=qtype)
+        yv_r = ffi.nxq_gemm_f32(wv, h // 2, h, x, qtype=qtype)
+        assert float(np.max(np.abs(yq - yq_r))) < 1e-4
+        assert float(np.max(np.abs(yk - yk_r))) < 1e-4
+        assert float(np.max(np.abs(yv - yv_r))) < 1e-4
+        yg_r = ffi.nxq_gemm_f32(wg, inter, h, x, qtype=qtype)
+        yu_r = ffi.nxq_gemm_f32(wu, inter, h, x, qtype=qtype)
+        ref = (yg_r / (1.0 + np.exp(-np.clip(yg_r, -80.0, 80.0)))) * yu_r
+        yf, _ = ffi.nxq_ffn_swiglu_f32(wg, wu, inter, h, qtype, x, gate_threshold=0.0)
+        assert float(np.max(np.abs(yf - ref))) < 1e-4
+        thr = float(np.median(np.abs(yg_r)))
+        ysp, n_act = ffi.nxq_ffn_swiglu_f32(wg, wu, inter, h, qtype, x, gate_threshold=thr)
+        assert 0 < n_act < m * inter
+        assert np.all(np.isfinite(ysp))
+
+
+# ---------------------------------------------------------------------------
+# 132. v48.0 OMNISCIENCE — Persistent NxqShadowRunner, draft_tree & Break-Even
+# ---------------------------------------------------------------------------
+def test_132_v48_persistent_shadow_runner_and_breakeven_gate() -> None:
+    from nexus import native_ffi as ffi
+    from nexus.core.quant_spec import NexusLosslessQuantDrafter, NxqTreeSpecDrafter, QuantDraftConfig
+    from nexus.engine import NexusEngine
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    eng = NexusEngine.from_synthetic(
+        num_layers=2, hidden_dim=64, inter_dim=128, num_heads=4, num_kv_heads=2, vocab_size=64, seed=48132,
+    )
+    try:
+        cfg = QuantDraftConfig(precision="nxq2_e8", enable_breakeven_gate=True)
+        drafter = NxqTreeSpecDrafter.from_engine(eng, config=cfg)
+        try:
+            prop = drafter.draft_tree([1, 2, 3], depth_primary=3, depth_secondary=2)
+            assert drafter._fast_runner is not None and drafter._fast_runner.native_shadow_used is True
+            assert prop.tree is not None and prop.tree.num_nodes == 6 and prop.tree.parents[0] == -1
+        finally:
+            drafter.close()
+
+        # Break-even gate must auto-bypass when cost_ratio >= 1.35 and escalate cooldown 16->64
+        d_be = NexusLosslessQuantDrafter.from_engine(
+            eng, config=QuantDraftConfig(precision="nxq2_h", enable_breakeven_gate=True)
+        )
+        try:
+            d_be.record_step_timing(draft_k=0, accepted_k=0, draft_ms=0.0, verify_ms=1.0)
+            d_be.record_step_timing(draft_k=1, accepted_k=0, draft_ms=1.2, verify_ms=0.5)
+            assert d_be.breakeven_bypassed is True
+            assert d_be._be_cooldown_left >= 16
+            d_be.record_step_timing(draft_k=1, accepted_k=0, draft_ms=1.2, verify_ms=0.5)
+            assert d_be._be_cooldown_left >= 64
+        finally:
+            d_be.close()
+    finally:
+        eng.close()
+
+
+# ---------------------------------------------------------------------------
+# 133. v48.0 OMNISCIENCE — O(1) Ring-Slot SSM Wave, Commit & 2-Phase Router
+# ---------------------------------------------------------------------------
+def test_133_v48_ring_slot_ssm_and_two_phase_router() -> None:
+    from nexus.core.spec_router import AdaptiveSpecRouter, ModelArchClass, SpecStrategy
+    from nexus.core.ssm_spec import SsmSpecConfig, SsmSpecStateManager
+
+    cfg = SsmSpecConfig(num_layers=2, num_heads=2, d_k=8, d_v=8, conv_dim=48, conv_width=3, max_draft_k=8)
+    mgr = SsmSpecStateManager(cfg)
+    rc = mgr.enable_ring_slots(num_slots=8, max_ring_bytes=4 * 1024 * 1024)
+    assert rc == 1 and mgr.ring_slots_active is True
+    rng = np.random.default_rng(48133)
+    x_qkv = rng.standard_normal((4, 48)).astype(np.float32) * 0.2
+    conv_w = np.full((48, 3), 0.2, dtype=np.float32)
+    alpha = np.full((4, 2), 0.9, dtype=np.float32)
+    beta = np.full((4, 2), 0.2, dtype=np.float32)
+    parents = np.array([-1, 0, 1, 1], dtype=np.int32)
+    y = mgr.wave_deltanet(0, x_qkv, conv_w, alpha, beta, num_heads=2, d_k=8, d_v=8, parents=parents)
+    assert y is not None and y.shape == (4, 2, 8) and np.all(np.isfinite(y))
+    assert mgr.commit_slot(2) == 0
+    assert mgr.commit_slot(-1) == 0
+
+    router = AdaptiveSpecRouter(arch_class=ModelArchClass.HYBRID_SSM_RING_TREE)
+    assert SpecStrategy.QUANT_SHADOW == 4 and ModelArchClass.HYBRID_SSM_RING_TREE == 4
+    dec = router.decide(remaining_tokens=16)
+    assert dec.is_probe is False or dec.recommended_k <= 1
+
+
+# ---------------------------------------------------------------------------
+# 134. v48.0 OMNISCIENCE — NXAR-Q Lossless Quant Codec & RAW_BYPASS on Noise
+# ---------------------------------------------------------------------------
+def test_134_v48_nxar_q_lossless_and_noise_raw_bypass() -> None:
+    import tempfile
+    from nexus import native_ffi as ffi
+    from nexus.nexter import CODEC_NXAR_QUANT, NxarVault
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    assert CODEC_NXAR_QUANT == 25
+    rng = np.random.default_rng(48134)
+    w = (rng.standard_normal((256, 256)) * 0.04).astype(np.float32)
+    for qtype, bsz in ((ffi.NEXUS_QTYPE_NXQ4_H, 18), (ffi.NEXUS_QTYPE_NXQ2_E8, 10), (ffi.NEXUS_QTYPE_NXQ2_H, 10)):
+        raw = ffi.nxq_pack_f32(w, qtype=qtype, apply_fwht=True)
+        enc = ffi.nxar_quant_encode(raw, qtype)
+        assert enc is not None and len(enc) < len(raw)
+        dec = ffi.nxar_quant_decode(enc, qtype, out_nbytes=None, verify_crc=True)
+        assert dec == raw
+        noise = rng.integers(0, 256, size=1024 * bsz, dtype=np.uint8).tobytes()
+        assert ffi.nxar_quant_encode(noise, qtype) is None
+    with tempfile.TemporaryDirectory() as td:
+        qm_h = ffi.NxqMatrix.from_f32(w, qtype=ffi.NEXUS_QTYPE_NXQ4_H, outlier_pct=0.0)
+        with NxarVault(td) as vault:
+            desc = vault.put_quant_tensor("w_h4", qm_h, compress_cold=True)
+            assert int(desc.codec_id) == CODEC_NXAR_QUANT
+            got_qm = vault.get_quant_tensor("w_h4")
+            assert got_qm.data == qm_h.data
+
+
+# ---------------------------------------------------------------------------
+# 135. v48.0 OMNISCIENCE — DiskContext Causal, Tail, Pruned & Tiered Parseval
+# ---------------------------------------------------------------------------
+def test_135_v48_disk_context_causal_tail_pruned_and_tiered() -> None:
+    import tempfile
+    from disk_context import DiskContextConfig, DiskContextStore, f32_to_bf16_u16
+
+    rng = np.random.default_rng(48135)
+    n_tok = 157  # 2 sealed pages + 29 tail tokens
+    k = rng.standard_normal((4, n_tok, 64)).astype(np.float32)
+    v = rng.standard_normal((4, n_tok, 64)).astype(np.float32)
+    q = rng.standard_normal((4, 3, 64)).astype(np.float32)
+    with tempfile.TemporaryDirectory() as td:
+        cfg = DiskContextConfig.zero_ram_certified(vault_dir=td, page_size=64, kv_mode="nxq2_e8_kv")
+        with DiskContextStore(num_kv_heads=4, head_dim=64, config=cfg) as st:
+            st.append(f32_to_bf16_u16(k), f32_to_bf16_u16(v))
+            st.flush_to_disk()
+            out, stats = st.attend(q, causal=True)
+            assert out.shape == (4, 3, 64) and np.all(np.isfinite(out))
+            assert stats.get("parseval_domain_used") is True
+    with tempfile.TemporaryDirectory() as td:
+        cfg_t = DiskContextConfig.tiered_nxq4_kv(vault_dir=td, page_size=64, ram_pages=2)
+        with DiskContextStore(num_kv_heads=4, head_dim=64, config=cfg_t) as st:
+            st.append(f32_to_bf16_u16(k), f32_to_bf16_u16(v))
+            st.flush_to_disk()
+            out_t, stats_t = st.attend(q, causal=True)
+            assert out_t.shape == (4, 3, 64) and np.all(np.isfinite(out_t))
+            assert stats_t.get("parseval_domain_used") is True
+
+
+# ---------------------------------------------------------------------------
+# 136. v48.0 OMNISCIENCE — DegenerationGuard Native Sync & Single-Token Dispatch
+# ---------------------------------------------------------------------------
+def test_136_v48_guard_native_chars_sync_and_single_observe() -> None:
+    from nexus.guard import DegenerationGuard
+
+    g = DegenerationGuard(recovery="stop")
+    assert g.observe_batch([1, 2, 3], ["a", "b", "c"]).ok is True
+    assert g.observe_batch([4, 5, 6], ["d", "e", "f"]).ok is True
+    if getattr(g, "_native", None) is not None:
+        assert int(getattr(g, "_native_synced_chars", 0)) >= 6
+    assert g.observe(7, "g").ok is True
+    bad = np.array([0.1, float("nan"), 0.2], dtype=np.float32)
+    assert g.check_logits(bad).ok is False
+    g_rep = DegenerationGuard(recovery="stop")
+    triggered = any(not g_rep.observe(42, "x").ok for _ in range(30))
+    assert triggered is True
+
+
+# ---------------------------------------------------------------------------
+# 137. v48.0 OMNISCIENCE — Multimodal Diffusion & Vision SIMD Exactness
+# ---------------------------------------------------------------------------
+def test_137_v48_multimodal_simd_diffusion_and_tome_multibatch() -> None:
+    from nexus import native_ffi as ffi
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    rng = np.random.default_rng(48137)
+    base = rng.standard_normal(512).astype(np.float32)
+    d0 = rng.standard_normal(512).astype(np.float32) * 0.1
+    d1 = rng.standard_normal(512).astype(np.float32) * 0.05
+    y = ffi.taylor_forecast_add_f32(base, d0, d1=d1, c1=0.5)
+    assert y is not None and float(np.max(np.abs(y - (base + d0 + 0.5 * d1)))) < 1e-5
+    ld, la = ffi.diffusion_drift_gate_f32(base, d0, prev_vel=d1, dt=0.5)
+    assert ld > 0.0 and la > 0.0
+    # Verify nested-spinpool fix in nexus_tome_hierarchical_merge_f32 for B > 1
+    tok = rng.standard_normal((3, 64, 32)).astype(np.float32)
+    out_b3 = ffi.tome_hierarchical_merge_f32(tok, [48, 32])
+    assert out_b3 is not None and out_b3.shape == (3, 32, 32) and np.all(np.isfinite(out_b3))
+    for bi in range(3):
+        out_b1 = ffi.tome_hierarchical_merge_f32(tok[bi : bi + 1], [48, 32])
+        assert float(np.max(np.abs(out_b3[bi] - out_b1[0]))) < 1e-5
+
+
+# ---------------------------------------------------------------------------
+# 138. v48.0 OMNISCIENCE — Native C++20 NXAC Wire Codec & Keep-Alive NXR2 TCP
+# ---------------------------------------------------------------------------
+def test_138_v48_native_wire_codec_and_nxr2_keepalive() -> None:
+    from nexus import native_ffi as ffi
+    from nexus.cloud.supercluster import ActivationWireCodec
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    rng = np.random.default_rng(48138)
+    x = rng.standard_normal((8, 1024)).astype(np.float32)
+    key32 = bytes(range(32))
+    c = ActivationWireCodec(key=key32)
+    for mode in ("fp32", "bf16", "int8_g32", "fwht_nxq4", "fwht_e8"):
+        pkt = c.encode(x, mode=mode)
+        dec, _ = c.decode(pkt)
+        assert dec.shape == x.shape and np.all(np.isfinite(dec))
+        tampered = bytearray(pkt)
+        tampered[-1] ^= 0x01
+        with pytest.raises((ValueError, RuntimeError)):
+            c.decode(bytes(tampered))
+    pkt_kf = c.encode_delta(x, prev_f32=None, mode="fwht_e8_delta")
+    pkt_dl = c.encode_delta(x, prev_f32=x, mode="fwht_e8_delta")
+    assert len(pkt_dl) < len(pkt_kf)
+    dec_dl, meta_dl = c.decode_delta(pkt_dl, prev_f32=x)
+    assert float(meta_dl["delta_skip_ratio"]) == 1.0
+    assert float(np.max(np.abs(dec_dl - x))) == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 139. v48.0 OMNISCIENCE — Zero-Copy Layer Streamer & Hybrid Sub-ms Kernels
+# ---------------------------------------------------------------------------
+def test_139_v48_zero_copy_layer_streamer_and_hybrid_kernels() -> None:
+    import tempfile
+    from nexus import native_ffi as ffi
+    from nexus.core.elastic_hypervisor import ElasticModelHypervisor, StreamingModelSpec
+    from nexus.engine import NexusEngine
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    eng_h = NexusEngine.from_hybrid_synthetic(
+        num_layers=4, hidden_dim=64, inter_dim=96, vocab_size=128,
+        hc_streams=4, num_experts=4, moe_top_k=2, ple_dim=16, seed=48139,
+    )
+    try:
+        lg = eng_h.forward_logits([1, 2, 3, 4, 5, 6])
+        assert lg.shape == (6, 128) and np.all(np.isfinite(lg))
+    finally:
+        eng_h.close()
+    with tempfile.TemporaryDirectory() as td:
+        slab_p = pathlib.Path(td) / "v48_zc.nxls"
+        spec_h = StreamingModelSpec(
+            num_layers=4, hidden_dim=64, inter_dim=128,
+            num_q_heads=4, num_kv_heads=2, vocab_size=128, weight_fmt="nxq2_e8",
+        )
+        with ElasticModelHypervisor.build_slab(
+            slab_p, spec_h, seed=48139, ram_budget_bytes=256 * 1024, num_slots=4, io_threads=2,
+        ) as hyp:
+            view, dtype_tag = hyp.streamer.acquire_view(0)
+            try:
+                assert isinstance(view, memoryview) and len(view) > 0 and dtype_tag > 0
+            finally:
+                view.release()
+                hyp.streamer.release(0)
+            res_h = hyp.forward_tokens([1, 3, 5])
+            assert res_h.logits.shape == (3, 128) and np.all(np.isfinite(res_h.logits))
+
+
+# ---------------------------------------------------------------------------
+# 140. v48.0 OMNISCIENCE — 8-Proof Refutation Lab, Bench v48 & Packaging
+# ---------------------------------------------------------------------------
+def test_140_v48_omniscience_8proofs_bench_and_packaging() -> None:
+    import importlib.util
+    import nexus
+    import nexus._version as ver
+    from disk_context import cli as dc_cli
+    from nexus.ui import render_studio_html, run_refutation_suite
+
+    assert ver.__version__ == "48.0.0"
+    assert ver.CODENAME == "OMNISCIENCE"
+    assert ver.VERSION_LABEL == "NEXUS v48.0 OMNISCIENCE"
+    assert nexus.__version__ == "48.0.0"
+    assert dc_cli.PACKAGE_VERSION == "48.0.0"
+    for sym in ("NxqShadowRunner", "nxar_quant_encode", "nxar_quant_decode", "wire_pack_f32", "wire_unpack_f32", "CODEC_NXAR_QUANT"):
+        assert hasattr(nexus, sym), f"Missing lazy export {sym}"
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    assert 'version = "48.0.0"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "NEXUS v48.0 OMNISCIENCE CI" in ci_txt and "140 Tests" in ci_txt and "bench_20_v48_omniscience_breakthroughs" in ci_txt
+
+    ref = run_refutation_suite(seed=46, quick=True)
+    assert ref["all_passed"] is True and len(ref["proofs"]) == 8
+    html_doc = render_studio_html(version="48.0.0", codename="OMNISCIENCE", model_name="nexus-test", auth_enabled=False)
+    assert "8-Proof" in html_doc and "innerHTML" not in html_doc
+    html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
+    assert "http://" not in html_no_svg and "https://" not in html_no_svg
+
+    b48_path = repo_root / "bench" / "bench_universal_v48.py"
+    spec = importlib.util.spec_from_file_location("bench_universal_v48", b48_path)
+    assert spec is not None and spec.loader is not None
+    b48 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(b48)
+    zs = b48._verify_zero_sleep_ast(b48_path, ["bench_20_v48_omniscience_breakthroughs"])
+    assert zs["verified"] is True and zs["functions_checked"] == 1
+    res = b48.bench_20_v48_omniscience_breakthroughs(quick=True)
+    assert res["status"] == "ok", f"bench_20 quick failed: {res}"
+

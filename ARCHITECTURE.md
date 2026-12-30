@@ -1,4 +1,23 @@
-# NEXUS v47.0 APOTHEOSIS + Nexter v6.0 OMEGA — Architecture
+# NEXUS v48.0 OMNISCIENCE + Nexter v6.0 OMEGA — Architecture
+
+**NEXUS v48.0 OMNISCIENCE (`nexus/_version.py`: `48.0.0`, `OMNISCIENCE`) upgrades the full C++20 / OpenCL / Python stack in place (`15` base + `3` ISA = `18` unique native TUs, `38` OpenCL parts, `Part2` SHA-256 immutable, 4 plugin CMake options `OFF`, `BLOCK_DESC_STRUCT=48 B`, `NXD5`, Nexter `6.0.0`) with zero regressions and honest physical-limit enforcement (Shannon uniform-noise `RAW_BYPASS`; LPDDR4X `M=1` BW floor).**
+
+### v48.0 OMNISCIENCE Upgrades
+1. **CPU Kernels, Algebraic T-MAC $E_8$ & Deep GGML (`native/nexus_{lattice,nxq,fused_nxq,quant,ggml_bridge}.cpp`, `integrations/llama_cpp/`):**
+   - Algebraic T-MAC $E_8$ unit-codebook LUT (`32*c_hat + 19*c_hat`), K-major `MR=1..8`, `pack4_epi32_avx2` halved per-lane bias, out-of-line `NEXUS_FNXQ_NOINLINE`, compacted active-token sparse `wup`, persistent `NexusNxqShadowRunnerHandle` + native `draft_tree`, parallel GQA, `logits_last_only`, and `4096ull` parallel threshold.
+   - Gate-First `sparse_ffn_prefill_q4_0` (`kMChunk=min(M,128)`, `NR=4` sparse `W_down`, `1.778×`), 64-bit FP16 scale loads, and deep CPU `ggml_nexus_cpu_graph_run` hooks (`nexus_ggml_try_{rope,qkv_nxq}_f32`, Test 9 `9/9 PASS`).
+2. **OpenCL `Part35`–`Part38`, `ParetoRoute` & 4 Optional Plugins (`omni_cloud/`):**
+   - Pre-allocated 64 KiB `scratch_*` + 64 B `d_nxq4_lut` (excluded from `vram_used`), 1-WG warmup in `init()`, sync `dma_upload`, 3-barrier ping-pong FWHT + 64 B LDS `lut4` (`Part35`/`Part38`, `0 B` spill, `vram_after_mb=0`), ultra-thin `state==6` fast path, zero-copy `m_split` with affine roofline collapse (`auto_ms=1.3143 ms` vs `gpu_only=1.3841 ms` = `0.95×`).
+   - Upgraded `mock` (NXQ 40/41/43 + caps 16..19), `vulkan` (fixed `shared` scope + 8 GLSL 450 shaders; zero `.spv` committed), `cuda` (NXQ 40/41/43 + async pinned), and `sycl` (persistent scratch + subgroup NXQ).
+3. **`NXAR-Q` Codec, 4Q Parseval Disk-KV, `DegenerationGuard` & `EntropyGate` (`native/nexus_{nexter,kv_kernels,guard}.cpp`, `disk_context/`, `nexus/nexter/`):**
+   - `NXAR-Q` (`"NXAQ3101"`, `CODEC_NXAR_QUANT=25` re-exported from `nexus.nexter`): lossless tANS-10b/rANS16 quantized-block codec (`0` flips, `q4_0=1.1366×`, `nxq4_h=1.1023×`, `nxq2_e8=1.0809×`, `0 B` uniform-noise `RAW_BYPASS`), bounded `64 MiB` wave loop for `NXAR v9`, and BF16 `EntropyGate` passing `min(h_raw, h_exp)` so `ThrashGuardFSM` preserves `NXAR v9` on compressible BF16 exponents.
+   - Vectorized `compute_tile_exp2_sum`, `dot_nxq_parseval_4q_f32`, `g`-outer `accum_nxq_parseval`, causal + tail + non-homogeneous `page_q_mask` in `disk_context` (`157` tok `nexus_disk_kv_attend64_masked_f32`), and native `_native_synced_chars` single-token `observe()` + 4× branchless logits + 128-bit bitset FSM in `DegenerationGuard`.
+4. **O(1) Ring-Slot SSM, Sub-ms Hybrid, Multimodal SIMD, Native `NXAC` Wire & 8-Proof Lab:**
+   - `native/nexus_ssm_spec.cpp`: O(1) Ring-Slot / 2-slot ping-pong, multi-threaded `wave_deltanet_f32` (`[T, H, d_v]`), O(1) `commit_slot`, `NEXUS_ARCH_HYBRID_SSM_RING_TREE=4`, `NEXUS_SPEC_STRAT_QUANT_SHADOW=4`, Two-Phase Break-Even cooldown `16→64` (preserving `spec_engine.py` `<128`-token auto-calibration guard).
+   - `native/nexus_{hybrid_kernels,vision,layer_streamer}.cpp`: `nexus_hc_{pre_rmsnorm,post_mix_mean}_f32`, `nexus_deltanet_forward_f32`, `nexus_moe_ffn_f32`, 9 multimodal SIMD exports (fixed compact `[B, M, D]` reshape in `tome_hierarchical_merge_f32` + sequential batch loop), and `open_ex` (`2..8` slots, `1..4` I/O threads, zero-copy `acquire_view` + `_FlatKvSlab`).
+   - Native C++20 `nexus_wire_{pack,unpack}_f32` (32 B BLAKE2b-128 keyed parity, `20.959×` speedup) + keep-alive `b"NXR2"` TCP pool in `supercluster.py`; 8-Proof Refutation Lab (`nexus/ui/{refutation,studio,routes}.py`, `nexus/cli.py`).
+
+### Prior v47.0 APOTHEOSIS Subsystems
 
 **NEXUS v47.0 APOTHEOSIS (`nexus/_version.py`: `47.0.0`, `APOTHEOSIS`) adds the 15th base native C++20 TU (`native/nexus_fused_nxq.cpp`, `15` base + `3` ISA = `18` unique library TUs) for single-pass fused `NXQ` QKV/Gate-First-SwiGLU/Shadow forward, OpenCL 2.0 `Part38` fused `NXQ4_H`/`NXQ2_E8` GPU FFN (`38` parts, `0 B` spill, `vram_delta=0`), `NXQ2_E8` Parseval-domain FlashAttention-2 (`NEXUS_KV_NXQ2_E8=7`, `disk_context` mode `10`/codec `23`), native `NXLS` slabs for `NXQ` (`40/41/43/44`), SuperCluster `fwht_e8_delta` (`mode_id=6`), and the 5-proof Studio Ceiling-Breaker Lab.**
 

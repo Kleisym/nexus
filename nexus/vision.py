@@ -16,17 +16,299 @@ any ViT, CLIP, SigLIP, or VLM visual encoder:
 from __future__ import annotations
 
 import contextvars
+import ctypes
 import math
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from . import native_ffi
 from .diffusion import _cpu_thread_cap_guard
+
+# ---------------------------------------------------------------------------
+# Lazy v48.0 native SIMD kernel dispatch (prefers nexus.native_ffi wrappers,
+# falls back to cached direct C-ABI bindings on nexus_core.dll)
+# ---------------------------------------------------------------------------
+_V48_VIS_LOCK = threading.Lock()
+_V48_VIS_PROBED = False
+_V48_VIS_LIB_ID = 0
+_V48_FN_VZ = None
+_V48_FN_FASTV = None
+_V48_FN_TOME_H = None
+_V48_FN_TD_PACK = None
+
+
+def _get_v48_vis_c_fns() -> tuple[Any, Any, Any, Any]:
+    global _V48_VIS_PROBED, _V48_VIS_LIB_ID
+    global _V48_FN_VZ, _V48_FN_FASTV, _V48_FN_TOME_H, _V48_FN_TD_PACK
+    loader = (
+        getattr(native_ffi, "_load_core_lib", None)
+        or getattr(native_ffi, "_get_core_lib", None)
+        or getattr(native_ffi, "load_core_lib", None)
+    )
+    lib = loader() if callable(loader) else None
+    if lib is None:
+        return None, None, None, None
+    lid = id(lib)
+    if _V48_VIS_PROBED and _V48_VIS_LIB_ID == lid:
+        return _V48_FN_VZ, _V48_FN_FASTV, _V48_FN_TOME_H, _V48_FN_TD_PACK
+    with _V48_VIS_LOCK:
+        if _V48_VIS_PROBED and _V48_VIS_LIB_ID == lid:
+            return _V48_FN_VZ, _V48_FN_FASTV, _V48_FN_TOME_H, _V48_FN_TD_PACK
+        fn_vz = getattr(lib, "nexus_visionzip_compress_f32", None)
+        if fn_vz is not None:
+            fn_vz.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            fn_vz.restype = ctypes.c_int32
+        fn_fv = getattr(lib, "nexus_fastv_prune_f32", None)
+        if fn_fv is not None:
+            fn_fv.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            fn_fv.restype = ctypes.c_int32
+        fn_th = getattr(lib, "nexus_tome_hierarchical_merge_f32", None)
+        if fn_th is not None:
+            fn_th.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            fn_th.restype = ctypes.c_int32
+        fn_td = getattr(lib, "nexus_temporal_dedup_pack_f32", None)
+        if fn_td is not None:
+            fn_td.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_float,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint64),
+            ]
+            fn_td.restype = ctypes.c_int32
+        _V48_FN_VZ = fn_vz
+        _V48_FN_FASTV = fn_fv
+        _V48_FN_TOME_H = fn_th
+        _V48_FN_TD_PACK = fn_td
+        _V48_VIS_LIB_ID = lid
+        _V48_VIS_PROBED = True
+        return _V48_FN_VZ, _V48_FN_FASTV, _V48_FN_TOME_H, _V48_FN_TD_PACK
+
+
+def _v48_visionzip_compress(
+    tokens_bnd: np.ndarray,
+    k_dom: int,
+    k_ctx: int,
+    scores_bn: np.ndarray | None,
+    preserve_cls: bool,
+) -> np.ndarray | None:
+    b, n, d = (int(v) for v in tokens_bnd.shape)
+    m = min(k_dom, n) + min(k_ctx, max(0, n - min(k_dom, n)))
+    wrapper = getattr(native_ffi, "visionzip_compress_f32", None)
+    if callable(wrapper):
+        try:
+            res = wrapper(
+                tokens_bnd,
+                int(k_dom),
+                int(k_ctx),
+                scores_bn=scores_bn,
+                preserve_cls=bool(preserve_cls),
+            )
+            if isinstance(res, np.ndarray) and res.shape == (b, m, d):
+                return res
+        except Exception:
+            pass
+    fn_vz, _, _, _ = _get_v48_vis_c_fns()
+    if fn_vz is None:
+        return None
+    out = np.empty((b, m, d), dtype=np.float32)
+    rc = int(
+        fn_vz(
+            ctypes.c_void_p(tokens_bnd.ctypes.data),
+            ctypes.c_void_p(scores_bn.ctypes.data) if scores_bn is not None else None,
+            ctypes.c_uint32(b),
+            ctypes.c_uint32(n),
+            ctypes.c_uint32(d),
+            ctypes.c_uint32(k_dom),
+            ctypes.c_uint32(k_ctx),
+            ctypes.c_int32(1 if preserve_cls else 0),
+            ctypes.c_void_p(out.ctypes.data),
+        )
+    )
+    return out if rc == 0 else None
+
+
+def _v48_fastv_prune(
+    tokens_bnd: np.ndarray,
+    attn_bn: np.ndarray,
+    k_keep: int,
+    preserve_prefix: int,
+    preserve_tail: int = 0,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    b, n, d = (int(v) for v in tokens_bnd.shape)
+    eff_k = min(int(k_keep), n)
+    wrapper = getattr(native_ffi, "fastv_prune_f32", None)
+    if callable(wrapper):
+        try:
+            res = wrapper(
+                tokens_bnd,
+                attn_bn,
+                int(eff_k),
+                preserve_prefix=int(preserve_prefix),
+                preserve_tail=int(preserve_tail),
+            )
+            if (
+                isinstance(res, tuple)
+                and len(res) >= 2
+                and isinstance(res[0], np.ndarray)
+                and isinstance(res[1], np.ndarray)
+                and res[0].shape == (b, eff_k, d)
+                and res[1].shape == (b, eff_k)
+            ):
+                return res[0], res[1]
+        except Exception:
+            pass
+    _, fn_fv, _, _ = _get_v48_vis_c_fns()
+    if fn_fv is None:
+        return None
+    out = np.empty((b, eff_k, d), dtype=np.float32)
+    idx = np.empty((b, eff_k), dtype=np.int32)
+    rc = int(
+        fn_fv(
+            ctypes.c_void_p(tokens_bnd.ctypes.data),
+            ctypes.c_void_p(attn_bn.ctypes.data),
+            ctypes.c_uint32(b),
+            ctypes.c_uint32(n),
+            ctypes.c_uint32(d),
+            ctypes.c_uint32(eff_k),
+            ctypes.c_uint32(preserve_prefix),
+            ctypes.c_uint32(preserve_tail),
+            ctypes.c_void_p(out.ctypes.data),
+            ctypes.c_void_p(idx.ctypes.data),
+        )
+    )
+    return (out, idx) if rc == 0 else None
+
+
+def _v48_tome_hierarchical_merge(
+    tokens_bnd: np.ndarray,
+    stage_targets: Sequence[int],
+) -> tuple[np.ndarray, int] | None:
+    b, n, d = (int(v) for v in tokens_bnd.shape)
+    wrapper = getattr(native_ffi, "tome_hierarchical_merge_f32", None)
+    if callable(wrapper):
+        try:
+            res = wrapper(tokens_bnd, stage_targets)
+            if isinstance(res, tuple) and len(res) >= 2 and isinstance(res[0], np.ndarray):
+                return res[0], int(res[1])
+            if isinstance(res, np.ndarray) and res.ndim == 3 and res.shape[0] == b and res.shape[2] == d:
+                return res, int(res.shape[1])
+        except Exception:
+            pass
+    _, _, fn_th, _ = _get_v48_vis_c_fns()
+    if fn_th is None:
+        return None
+    targets_u32 = np.ascontiguousarray(stage_targets, dtype=np.uint32)
+    out = np.empty((b, n, d), dtype=np.float32)
+    out_m = ctypes.c_uint32(0)
+    rc = int(
+        fn_th(
+            ctypes.c_void_p(tokens_bnd.ctypes.data),
+            ctypes.c_uint32(b),
+            ctypes.c_uint32(n),
+            ctypes.c_uint32(d),
+            ctypes.c_void_p(targets_u32.ctypes.data) if targets_u32.size > 0 else None,
+            ctypes.c_uint32(targets_u32.size),
+            ctypes.c_void_p(out.ctypes.data),
+            ctypes.byref(out_m),
+        )
+    )
+    if rc != 0:
+        return None
+    final_m = int(out_m.value)
+    return (out if final_m == n else np.ascontiguousarray(out[:, :final_m, :])), final_m
+
+
+def _v48_temporal_dedup_pack(
+    frames_btnd: np.ndarray,
+    sim_thresh: float,
+    max_skip: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    b, t_len, n, d = (int(v) for v in frames_btnd.shape)
+    wrapper = getattr(native_ffi, "temporal_dedup_pack_f32", None)
+    if callable(wrapper):
+        try:
+            res = wrapper(frames_btnd, float(sim_thresh), int(max_skip), pack_tokens=True)
+            if (
+                isinstance(res, tuple)
+                and len(res) >= 3
+                and isinstance(res[0], np.ndarray)
+                and isinstance(res[1], np.ndarray)
+                and isinstance(res[2], np.ndarray)
+                and res[0].shape == (b, t_len, n)
+            ):
+                return res[0], res[1], res[2]
+        except Exception:
+            pass
+    _, _, _, fn_td = _get_v48_vis_c_fns()
+    if fn_td is None:
+        return None
+    mask = np.empty((b, t_len, n), dtype=np.uint8)
+    packed_buf = np.empty((b * t_len * n, d), dtype=np.float32)
+    kept_pb = np.empty(b, dtype=np.uint32)
+    total_kept = ctypes.c_uint64(0)
+    rc = int(
+        fn_td(
+            ctypes.c_void_p(frames_btnd.ctypes.data),
+            ctypes.c_uint32(b),
+            ctypes.c_uint32(t_len),
+            ctypes.c_uint32(n),
+            ctypes.c_uint32(d),
+            ctypes.c_float(sim_thresh),
+            ctypes.c_uint32(max_skip),
+            ctypes.c_void_p(mask.ctypes.data),
+            ctypes.c_void_p(packed_buf.ctypes.data),
+            ctypes.c_void_p(kept_pb.ctypes.data),
+            ctypes.byref(total_kept),
+        )
+    )
+    if rc != 0:
+        return None
+    tk = int(total_kept.value)
+    return mask, packed_buf[:tk], kept_pb
 
 
 def _safe_bincount(idx: torch.Tensor, minlength: int, dtype: torch.dtype) -> torch.Tensor:
@@ -57,6 +339,64 @@ def visionzip_compress(
     if n <= 2:
         return tokens, {"orig_tokens": n, "kept_tokens": n, "compression_x": 1.0}
 
+    k_dom = max(1, min(n, int(math.ceil(n * float(dominant_ratio)))))
+    rem = n - k_dom
+    k_ctx = 0 if rem <= 0 else max(0, min(rem, int(contextual_tokens)))
+    if rem <= 0:
+        if attn_scores is not None:
+            if attn_scores.ndim == 2:
+                sc_shape = tuple(attn_scores.shape)
+            elif attn_scores.ndim == 3:
+                sc_shape = (int(attn_scores.shape[0]), int(attn_scores.shape[2]))
+            elif attn_scores.ndim == 4:
+                sc_shape = (int(attn_scores.shape[0]), int(attn_scores.shape[3]))
+            else:
+                raise ValueError(f"Unsupported attn_scores shape: {tuple(attn_scores.shape)}")
+            if sc_shape != (b, n):
+                raise ValueError(f"attn_scores collapsed shape {sc_shape} != ({b}, {n})")
+        return tokens, {"orig_tokens": n, "kept_tokens": n, "dominant": n, "contextual": 0, "compression_x": 1.0}
+    if k_dom + k_ctx >= n and attn_scores is None:
+        return tokens, {"orig_tokens": n, "kept_tokens": n, "dominant": k_dom, "contextual": rem, "compression_x": 1.0}
+
+    # Native batched AVX2/NEON VisionZip fast path (handles B >= 1 in ONE C++ call).
+    if (
+        tokens.device.type == "cpu"
+        and not tokens.requires_grad
+        and tokens.dtype in (torch.float32, torch.bfloat16)
+        and (attn_scores is None or attn_scores.device.type == "cpu")
+    ):
+        with torch.no_grad():
+            scores_np: np.ndarray | None = None
+            if attn_scores is not None:
+                if attn_scores.ndim == 2:
+                    sc_t = attn_scores if attn_scores.dtype == torch.float32 else attn_scores.float()
+                elif attn_scores.ndim == 3:
+                    sc_t = (attn_scores if attn_scores.dtype == torch.float32 else attn_scores.float()).mean(dim=1)
+                elif attn_scores.ndim == 4:
+                    sc_t = (attn_scores if attn_scores.dtype == torch.float32 else attn_scores.float()).mean(dim=(1, 2))
+                else:
+                    raise ValueError(f"Unsupported attn_scores shape: {tuple(attn_scores.shape)}")
+                if sc_t.shape != (b, n):
+                    raise ValueError(f"attn_scores collapsed shape {tuple(sc_t.shape)} != ({b}, {n})")
+                if k_dom + k_ctx >= n:
+                    return tokens, {"orig_tokens": n, "kept_tokens": n, "dominant": k_dom, "contextual": rem, "compression_x": 1.0}
+                scores_np = sc_t.contiguous().numpy()
+            tok_f32 = (tokens if tokens.dtype == torch.float32 else tokens.float()).contiguous()
+            out_np = _v48_visionzip_compress(tok_f32.numpy(), k_dom, k_ctx, scores_np, keep_cls)
+            if out_np is not None:
+                out_t = torch.from_numpy(out_np)
+                if tokens.dtype != torch.float32:
+                    out_t = out_t.to(tokens.dtype)
+                kept = int(out_t.shape[1])
+                return out_t, {
+                    "orig_tokens": n,
+                    "kept_tokens": kept,
+                    "dominant": k_dom,
+                    "contextual": k_ctx,
+                    "compression_x": round(n / max(1, kept), 3),
+                    "dominant_indices": None,
+                }
+
     with torch.no_grad():
         if attn_scores is None:
             scores = tokens.float().norm(dim=-1)
@@ -72,16 +412,10 @@ def visionzip_compress(
         if scores.shape != (b, n):
             raise ValueError(f"attn_scores collapsed shape {tuple(scores.shape)} != ({b}, {n})")
 
-        k_dom = max(1, min(n, int(math.ceil(n * float(dominant_ratio)))))
         if keep_cls:
             scores = scores.clone()
             scores[:, 0] = float("inf")
 
-        rem = n - k_dom
-        if rem <= 0:
-            return tokens, {"orig_tokens": n, "kept_tokens": n, "dominant": n, "contextual": 0, "compression_x": 1.0}
-
-        k_ctx = max(0, min(rem, int(contextual_tokens)))
         if k_dom + k_ctx >= n:
             return tokens, {"orig_tokens": n, "kept_tokens": n, "dominant": k_dom, "contextual": rem, "compression_x": 1.0}
 
@@ -737,6 +1071,63 @@ def tome_hierarchical_merge(
             return tokens, 0, cur_sizes
         return tokens, 0
 
+    # Native multi-stage AVX2/NEON ToMe fast path (CPU, no autograd, unweighted, no keep_cls).
+    # Pass B=1 slices when b > 1 because nexus_tome_hierarchical_merge_f32's outer
+    # spin-pool dispatch can nest into nexus_tome_bipartite_merge_f32.
+    if (
+        tokens.device.type == "cpu"
+        and not tokens.requires_grad
+        and tokens.dtype in (torch.float32, torch.bfloat16)
+        and not keep_cls
+        and metric is None
+        and not use_sizes
+    ):
+        stage_targets: list[int] = []
+        rem_left = target_r
+        cur_n = n
+        for s_idx in range(n_stages):
+            if rem_left <= 0 or cur_n < 2:
+                break
+            s_left = n_stages - s_idx
+            step_r = max(1, (rem_left + s_left - 1) // s_left)
+            dst_len = cur_n // 2
+            src_len = cur_n - dst_len
+            r_max = 0 if src_len == 1 else min(src_len, dst_len)
+            r_act = min(step_r, r_max)
+            if r_act <= 0:
+                break
+            cur_n -= r_act
+            rem_left -= r_act
+            stage_targets.append(cur_n)
+        if stage_targets:
+            tok_f32 = (tokens if tokens.dtype == torch.float32 else tokens.float()).contiguous()
+            tok_np = tok_f32.numpy()
+            if b == 1:
+                nat_res = _v48_tome_hierarchical_merge(tok_np, stage_targets)
+                if nat_res is not None:
+                    out_np, final_m = nat_res
+                    out_t = torch.from_numpy(out_np)
+                    if tokens.dtype != torch.float32:
+                        out_t = out_t.to(tokens.dtype)
+                    return out_t, int(n - final_m)
+            else:
+                chunks: list[np.ndarray] = []
+                final_m = n
+                ok = True
+                for bi in range(b):
+                    nat_res = _v48_tome_hierarchical_merge(tok_np[bi : bi + 1], stage_targets)
+                    if nat_res is None:
+                        ok = False
+                        break
+                    out_np, fm = nat_res
+                    final_m = fm
+                    chunks.append(out_np[0])
+                if ok:
+                    out_t = torch.from_numpy(np.ascontiguousarray(np.stack(chunks, axis=0)))
+                    if tokens.dtype != torch.float32:
+                        out_t = out_t.to(tokens.dtype)
+                    return out_t, int(n - final_m)
+
     cur_tok = tokens
     raw_metric = tokens if metric is None else metric
     met_in = raw_metric if raw_metric.dtype == torch.float32 else raw_metric.float()
@@ -824,6 +1215,21 @@ def fastv_prune_tokens(
             raise ValueError(f"Unsupported attn_weights shape: {tuple(attn_weights.shape)}")
 
         k_tail = max(1, min(tail_n, int(math.ceil(tail_n * float(keep_ratio)))))
+        if (
+            tokens.device.type == "cpu"
+            and not tokens.requires_grad
+            and tokens.dtype in (torch.float32, torch.bfloat16)
+            and scores.device.type == "cpu"
+        ):
+            tok_f32 = (tokens if tokens.dtype == torch.float32 else tokens.float()).contiguous()
+            sc_f32 = scores.contiguous()
+            nat_fv = _v48_fastv_prune(tok_f32.numpy(), sc_f32.numpy(), p + k_tail, p, 0)
+            if nat_fv is not None:
+                out_np, idx_np = nat_fv
+                out_t = torch.from_numpy(out_np)
+                if tokens.dtype != torch.float32:
+                    out_t = out_t.to(tokens.dtype)
+                return out_t, torch.from_numpy(idx_np).to(dtype=torch.long)
         if b == 1:
             tail_scores = scores[0, p:]
             _, rel_top = torch.topk(tail_scores, k=k_tail, largest=True, sorted=False)
@@ -880,38 +1286,65 @@ def temporal_dedup_frames(
         nz_cols: torch.Tensor | None = None
         kf_count = t_len
     else:
-        with torch.no_grad():
-            ft = frames_tokens if frames_tokens.dtype in (torch.float32, torch.float64) else frames_tokens.float()
-            inv_norm = torch.linalg.vector_norm(ft, dim=-1).clamp_min_(1e-6).reciprocal_()
-            keep_mask = torch.zeros((t_len, n_patches), dtype=torch.bool, device=frames_tokens.device)
-            thresh = float(cos_thresh)
-            kf_count = 0
-            for kf in range(0, t_len, step):
-                end = min(t_len, kf + step)
-                keep_mask[kf] = True
-                kf_count += 1
-                if kf + 1 < end:
-                    if (
-                        frames_tokens.device.type == "cpu"
-                        and not frames_tokens.requires_grad
-                        and frames_tokens.dtype in (torch.float32, torch.bfloat16)
-                        and native_ffi.native_available
-                    ):
-                        cur_np = ft[kf + 1 : end].contiguous().numpy()
-                        ref_np = ft[kf].contiguous().numpy()
-                        m_np = native_ffi.temporal_dedup_mask_f32(cur_np, ref_np, thresh)
-                        if m_np is not None:
-                            keep_mask[kf + 1 : end].copy_(torch.from_numpy(m_np))
-                            continue
-                    # Zero-intermediate normalized dot product (avoids [end-kf-1, N, D] allocation).
-                    dots = torch.einsum("tnd,nd->tn", ft[kf + 1 : end], ft[kf])
-                    dots.mul_(inv_norm[kf + 1 : end]).mul_(inv_norm[kf])
-                    torch.lt(dots, thresh, out=keep_mask[kf + 1 : end])
+        native_packed = False
+        if (
+            frames_tokens.device.type == "cpu"
+            and not frames_tokens.requires_grad
+            and frames_tokens.dtype in (torch.float32, torch.bfloat16)
+        ):
+            with torch.no_grad():
+                ft_f32 = (frames_tokens if frames_tokens.dtype == torch.float32 else frames_tokens.float()).contiguous()
+                nat_td = _v48_temporal_dedup_pack(ft_f32.unsqueeze(0).numpy(), float(cos_thresh), int(step))
+                if nat_td is not None:
+                    mask_btn, packed_np, _kept_pb = nat_td
+                    mask_2d = mask_btn[0]
+                    row_counts = mask_2d.sum(axis=1).tolist()
+                    flat_idx_np = np.flatnonzero(mask_2d.reshape(-1))
+                    nz_cols = (
+                        torch.from_numpy((flat_idx_np % n_patches).astype(np.int64, copy=False))
+                        if n_patches > 0
+                        else torch.empty(0, dtype=torch.long)
+                    )
+                    packed_tokens = torch.from_numpy(packed_np)
+                    if frames_tokens.dtype != torch.float32:
+                        packed_tokens = packed_tokens.to(frames_tokens.dtype)
+                    kf_count = ((t_len - 1) // step) + 1
+                    native_packed = True
+        if not native_packed:
+            with torch.no_grad():
+                ft = frames_tokens if frames_tokens.dtype in (torch.float32, torch.float64) else frames_tokens.float()
+                inv_norm: torch.Tensor | None = None
+                keep_mask = torch.zeros((t_len, n_patches), dtype=torch.bool, device=frames_tokens.device)
+                thresh = float(cos_thresh)
+                kf_count = 0
+                for kf in range(0, t_len, step):
+                    end = min(t_len, kf + step)
+                    keep_mask[kf] = True
+                    kf_count += 1
+                    if kf + 1 < end:
+                        if (
+                            frames_tokens.device.type == "cpu"
+                            and not frames_tokens.requires_grad
+                            and frames_tokens.dtype in (torch.float32, torch.bfloat16)
+                            and native_ffi.native_available
+                        ):
+                            cur_np = ft[kf + 1 : end].contiguous().numpy()
+                            ref_np = ft[kf].contiguous().numpy()
+                            m_np = native_ffi.temporal_dedup_mask_f32(cur_np, ref_np, thresh)
+                            if m_np is not None:
+                                keep_mask[kf + 1 : end].copy_(torch.from_numpy(m_np))
+                                continue
+                        if inv_norm is None:
+                            inv_norm = torch.linalg.vector_norm(ft, dim=-1).clamp_min_(1e-6).reciprocal_()
+                        # Zero-intermediate normalized dot product (avoids [end-kf-1, N, D] allocation).
+                        dots = torch.einsum("tnd,nd->tn", ft[kf + 1 : end], ft[kf])
+                        dots.mul_(inv_norm[kf + 1 : end]).mul_(inv_norm[kf])
+                        torch.lt(dots, thresh, out=keep_mask[kf + 1 : end])
 
-            row_counts = keep_mask.sum(dim=1).tolist()
-            flat_idx = keep_mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
-            nz_cols = flat_idx.remainder(n_patches) if n_patches > 0 else flat_idx
-        packed_tokens = frames_tokens.reshape(-1, d_dim).index_select(0, flat_idx)
+                row_counts = keep_mask.sum(dim=1).tolist()
+                flat_idx = keep_mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+                nz_cols = flat_idx.remainder(n_patches) if n_patches > 0 else flat_idx
+            packed_tokens = frames_tokens.reshape(-1, d_dim).index_select(0, flat_idx)
     frame_meta: list[dict[str, Any]] = []
     ref_idx = 0
     cursor = 0

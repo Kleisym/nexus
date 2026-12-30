@@ -2871,6 +2871,30 @@ class LbaKvVault:
         t0 = time.perf_counter()
         do_fsync = self.sync_on_checkpoint if fsync is None else bool(fsync)
         min_ratio = max(0.0, float(min_dead_ratio))
+        if min_ratio > 0.0:
+            with self._meta_lock:
+                if self._closed or self._faulted:
+                    raise RuntimeError("LbaKvVault is closed or faulted")
+                fast_live = self._live_bytes
+                fast_pages = len(self._records)
+                fast_dedup = len(self._phys_refcount)
+                has_unmat = any(r.offset < 0 for r in self._records.values())
+            fast_slab = int(self.slab_path.stat().st_size) if self.slab_path.exists() else 0
+            fast_dead_ratio = (
+                0.0
+                if fast_slab <= 0
+                else max(0.0, float(fast_slab - fast_live) / float(fast_slab))
+            )
+            if not has_unmat and (fast_slab == 0 or fast_dead_ratio < min_ratio):
+                return {
+                    "reclaimed_bytes": 0,
+                    "old_slab_bytes": fast_slab,
+                    "new_slab_bytes": fast_slab,
+                    "live_pages": fast_pages,
+                    "dedup_frames": fast_dedup,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+                    "skipped": True,
+                }
         if not self.flush_background(timeout_s=30.0):
             old_sz = int(self.slab_path.stat().st_size) if self.slab_path.exists() else 0
             return {

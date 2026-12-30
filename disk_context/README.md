@@ -1,4 +1,6 @@
-# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v45.0 HYPERNOVA)
+# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v48.0 OMNISCIENCE)
+
+> **v48.0 OMNISCIENCE (`48.0.0`) Note:** Fixed causal, tail-merge (`has_tail`), and non-homogeneous `page_q_mask` streaming in `disk_context`, wired real vectorized 4Q-tiled **`nexus_disk_kv_attend64_masked_f32`** (`g`-outer `accum_nxq_parseval`, `compute_tile_exp2_sum`, `tiered_nxq*` L1/L2 packed Parseval, native `nexus_prefix_chain_blake2b128` + `crc32_ieee_fast`), and verified `157`-token causal + tail (`2` sealed pages + `29` tail tokens, `parseval_domain_used=true, native_attn_hits=1`, `disk_ctx_causal_cosine=0.934101` in `nexus refutation`). **`python -m disk_context verify` passed `29/29` checks** (`PACKAGE_VERSION="48.0.0"`).
 
 > **v45.0 HYPERNOVA (`45.0.0`) Note:** Added block-32 FWHT + Lloyd-Max KV modes **`nxq4_kv`** (`mode_id=8`, `CODEC_NXQ4_H=21`, **`7.044×` vs FP32 / `3.522×` vs BF16, `attn_cos=0.995044`**) and **`nxq2_kv`** (`mode_id=9`, `CODEC_NXQ2_H=22`, **`12.584×` vs FP32 / `6.292×` vs BF16, `attn_cos=0.937203`**) with aliases `fwht_nxq4`/`fwht_nxq2`, exact per-head `r_quant` certified pruning, and `tiered_nxq{4,2}_kv` presets. Bumped `disk_context/cli.py` to `45.0.0` (all `%` escaped as `%%`). `python -m disk_context verify` passed **`29/29`** checks on v45.0.
 

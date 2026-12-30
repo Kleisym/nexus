@@ -204,6 +204,11 @@ typedef struct NexusGgmlPlanStats {
     uint32_t flash_attn_disk_kv;
     uint32_t flash_attn_disk_mla;
     uint32_t flash_attn_paged;
+    uint32_t flash_attn_prefill;
+    uint32_t rope_ops;
+    uint32_t add_ops;
+    uint32_t softmax_ops;
+    uint32_t fallback_nodes;
     uint32_t mul_mat_ops;
     uint32_t rms_norm_ops;
     uint32_t swiglu_ops;
@@ -622,6 +627,65 @@ int32_t ggml_nexus_spec_recommend_regime_v2(
     float ema_verify_ms,
     float ema_emitted_tokens,
     int32_t is_ssm_rollback_capable
+);
+
+/* ============================================================================
+ * NEXUS v48.0 OMNISCIENCE: Deep CPU Graph Runner (ADD/ROPE/SOFT_MAX/FA/NXQ)
+ * ============================================================================ */
+
+typedef int32_t (*NexusGgmlNodeFallbackFn)(const NexusGgmlTensorDesc* node, void* user_data);
+
+typedef struct NexusGgmlCpuGraphOptions {
+    int32_t                  n_threads;            /* <=0 leaves current pool count unchanged */
+    NexusGgmlNodeFallbackFn  cpu_fallback_node_fn; /* optional per-node CPU fallback (never fails graph) */
+    void*                    user_data;
+} NexusGgmlCpuGraphOptions;
+
+int32_t ggml_nexus_try_rope(
+    const float* x_in,
+    const int32_t* pos,
+    const float* freq_factors_or_null,
+    uint32_t M,
+    uint32_t n_heads,
+    uint32_t head_dim,
+    uint32_t n_dims,
+    int32_t mode,
+    float freq_base,
+    float freq_scale,
+    float ext_factor,
+    float attn_factor,
+    float beta_fast,
+    float beta_slow,
+    float* out
+);
+
+int32_t ggml_nexus_try_qkv_nxq(
+    const uint8_t* wq,
+    const uint8_t* wk,
+    const uint8_t* wv,
+    uint32_t q_rows,
+    uint32_t k_rows,
+    uint32_t v_rows,
+    uint32_t cols,
+    int32_t qtype,
+    const NexusSparseOutliers* oq,
+    const NexusSparseOutliers* ok,
+    const NexusSparseOutliers* ov,
+    const float* x_f32,
+    uint32_t M,
+    float* out_q,
+    float* out_k,
+    float* out_v
+);
+
+/* Executes a full graph with cached topology signature, thread-count sync,
+ * ADD/ROPE/SOFT_MAX/FLASH_ATTN_EXT prefill/NXQ QKV & SwiGLU fusion, and
+ * per-node fallback via cpu_fallback_node_fn (returns 1 on success, <0 only on hard error). */
+int32_t ggml_nexus_cpu_graph_run(
+    const NexusGgmlGraphDesc* graph,
+    const NexusGgmlContext* ctx_or_null,
+    const NexusGgmlCpuGraphOptions* opts_or_null,
+    NexusGgmlPlanStats* out_stats_or_null
 );
 
 #ifdef __cplusplus

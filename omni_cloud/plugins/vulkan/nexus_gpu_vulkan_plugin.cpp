@@ -1,9 +1,14 @@
-// NEXUS v42.0 OMEGA Vulkan Compute Backend Plugin (ABI v3 + v2, default OFF).
+// NEXUS v48.0 OMEGA Vulkan Compute Backend Plugin (ABI v3 + v2, default OFF).
 // Uses build-time compiled GLSL subgroup compute shaders via cmake/embed_spv.cmake (zero committed .spv).
-// Provides real VkInstance/VkDevice enumeration, VRAM buffers, Q4_0/Q8_0/RMSNorm/SiLU*Mul compute dispatch,
-// and honest error reporting for ops whose shaders are not compiled or not yet present.
+// Features:
+//   - Persistent scratch buffers (scratch_x, scratch_y, scratch_x_rot, d_e8_lut)
+//   - Reusable command buffer + fence (replaces per-dispatch alloc/free + vkQueueWaitIdle)
+//   - DEVICE_LOCAL weight staging buffers with host-visible staging fallback
+//   - Full quantized support: Q4_0 (2), Q8_0 (8), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43) + FWHT-32
+//   - Device primitives: rmsnorm, silu_mul, add_inplace, rope_and_kv_write, gqa_attention, argmax_rows
 
 #include "cloud/nexus_gpu_plugin_abi.h"
+#include "kernels/nexus_nxq_tables.hpp"
 
 #include <vulkan/vulkan.h>
 
@@ -12,6 +17,14 @@
 #include "q8_0_gemv_spv.hpp"
 #include "rmsnorm_spv.hpp"
 #include "silu_mul_spv.hpp"
+#include "add_inplace_spv.hpp"
+#include "fwht32_spv.hpp"
+#include "nxq4_h_gemv_spv.hpp"
+#include "nxq2_h_gemv_spv.hpp"
+#include "nxq2_e8_gemv_spv.hpp"
+#include "rope_kv_spv.hpp"
+#include "gqa_attn_spv.hpp"
+#include "argmax_spv.hpp"
 #endif
 
 #include <algorithm>
@@ -36,11 +49,28 @@ static void set_err(char* err_buf, uint32_t err_cap, const std::string& msg) noe
     std::snprintf(err_buf, err_cap, "%s", msg.c_str());
 }
 
+static inline bool vk_is_nxq(int32_t qtype) noexcept {
+    return qtype == 40 || qtype == 41 || qtype == 43;
+}
+
+static inline uint64_t vk_quant_row_bytes(int32_t qtype, uint32_t cols) noexcept {
+    if (qtype == 2 || qtype == 40) return static_cast<uint64_t>(cols / 32u) * 18ull;
+    if (qtype == 8) return static_cast<uint64_t>(cols / 32u) * 34ull;
+    if (qtype == 41 || qtype == 43) return static_cast<uint64_t>(cols / 32u) * 10ull;
+    return 0ull;
+}
+
+static inline bool vk_quant_valid(int32_t qtype, uint32_t cols) noexcept {
+    if (cols == 0u || (cols % 32u) != 0u) return false;
+    return qtype == 2 || qtype == 8 || qtype == 40 || qtype == 41 || qtype == 43;
+}
+
 struct VkBuf {
     VkBuffer buf = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     size_t bytes = 0u;
     void* mapped = nullptr;
+    bool device_local = false;
 };
 
 struct VkQuantTensor {
@@ -55,6 +85,7 @@ struct VkPipe {
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipe = VK_NULL_HANDLE;
+    uint32_t num_bindings = 0u;
 };
 
 struct VulkanCtx {
@@ -72,10 +103,14 @@ struct VulkanCtx {
     VkDevice device = VK_NULL_HANDLE;
     VkQueue compute_queue = VK_NULL_HANDLE;
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
+    VkFence cmd_fence = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties mem_props{};
-    VkPipe p_q4{}, p_q8{}, p_rms{}, p_silu{};
+    VkPipe p_q4{}, p_q8{}, p_rms{}, p_silu{}, p_add{}, p_fwht{};
+    VkPipe p_nxq4{}, p_nxq2{}, p_nxq2_e8{}, p_rope{}, p_gqa{}, p_argmax{};
+    VkBuf scratch_x{}, scratch_y{}, scratch_x_rot{}, scratch_ids{}, d_e8_lut{};
     std::unordered_map<uint64_t, VkQuantTensor> quant_tensors;
     std::unordered_map<uint64_t, VkBuf> f32_bufs;
     std::unordered_map<uint64_t, VkBuf> bf16_bufs;
@@ -87,6 +122,7 @@ struct VulkanCtx {
         if (b.buf != VK_NULL_HANDLE) { vkDestroyBuffer(device, b.buf, nullptr); b.buf = VK_NULL_HANDLE; }
         if (b.mem != VK_NULL_HANDLE) { vkFreeMemory(device, b.mem, nullptr); b.mem = VK_NULL_HANDLE; }
         b.bytes = 0u;
+        b.device_local = false;
     }
 
     void destroy_pipe(VkPipe& p) noexcept {
@@ -95,6 +131,7 @@ struct VulkanCtx {
         if (p.layout != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device, p.layout, nullptr); p.layout = VK_NULL_HANDLE; }
         if (p.dsl != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(device, p.dsl, nullptr); p.dsl = VK_NULL_HANDLE; }
         if (p.mod != VK_NULL_HANDLE) { vkDestroyShaderModule(device, p.mod, nullptr); p.mod = VK_NULL_HANDLE; }
+        p.num_bindings = 0u;
     }
 
     uint32_t find_mem_type(uint32_t bits, VkMemoryPropertyFlags req) const noexcept {
@@ -104,12 +141,24 @@ struct VulkanCtx {
         return UINT32_MAX;
     }
 
-    bool create_host_buf(size_t bytes, const void* init, VkBuf& out) noexcept {
+    bool submit_and_wait_fence() noexcept {
+        if (cmd_buf == VK_NULL_HANDLE || cmd_fence == VK_NULL_HANDLE) return false;
+        (void)vkResetFences(device, 1u, &cmd_fence);
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1u;
+        si.pCommandBuffers = &cmd_buf;
+        if (vkQueueSubmit(compute_queue, 1u, &si, cmd_fence) != VK_SUCCESS) return false;
+        return vkWaitForFences(device, 1u, &cmd_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+    }
+
+    bool create_host_buf(size_t bytes, const void* init, VkBuf& out, VkBufferUsageFlags extra_usage = 0u) noexcept {
         const size_t alloc_b = std::max<size_t>((bytes + 3u) & ~size_t(3u), 16u);
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.size = alloc_b;
-        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT | extra_usage;
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         if (vkCreateBuffer(device, &bci, nullptr, &out.buf) != VK_SUCCESS) return false;
         VkMemoryRequirements mr{};
@@ -128,9 +177,60 @@ struct VulkanCtx {
             return false;
         }
         out.bytes = bytes;
+        out.device_local = false;
         if (init && bytes > 0u) std::memcpy(out.mapped, init, bytes);
         else std::memset(out.mapped, 0, alloc_b);
         return true;
+    }
+
+    // Stages weights into DEVICE_LOCAL VRAM via host-visible staging buffer; falls back to host-visible if unavailable.
+    bool create_device_buf_staged(size_t bytes, const void* init, VkBuf& out) noexcept {
+        const size_t alloc_b = std::max<size_t>((bytes + 3u) & ~size_t(3u), 16u);
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = alloc_b;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(device, &bci, nullptr, &out.buf) == VK_SUCCESS) {
+            VkMemoryRequirements mr{};
+            vkGetBufferMemoryRequirements(device, out.buf, &mr);
+            const uint32_t mt = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (mt != UINT32_MAX) {
+                VkMemoryAllocateInfo mai{};
+                mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                mai.allocationSize = mr.size;
+                mai.memoryTypeIndex = mt;
+                if (vkAllocateMemory(device, &mai, nullptr, &out.mem) == VK_SUCCESS &&
+                    vkBindBufferMemory(device, out.buf, out.mem, 0u) == VK_SUCCESS) {
+                    out.bytes = bytes;
+                    out.device_local = true;
+                    if (!init || bytes == 0u) return true;
+                    VkBuf stg{};
+                    if (create_host_buf(bytes, init, stg)) {
+                        (void)vkResetCommandBuffer(cmd_buf, 0u);
+                        VkCommandBufferBeginInfo cbbi{};
+                        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                        bool ok = (vkBeginCommandBuffer(cmd_buf, &cbbi) == VK_SUCCESS);
+                        if (ok) {
+                            VkBufferCopy cp{0u, 0u, alloc_b};
+                            vkCmdCopyBuffer(cmd_buf, stg.buf, out.buf, 1u, &cp);
+                            ok = (vkEndCommandBuffer(cmd_buf) == VK_SUCCESS) && submit_and_wait_fence();
+                        }
+                        destroy_buf(stg);
+                        if (ok) return true;
+                    }
+                }
+            }
+            destroy_buf(out);
+        }
+        return create_host_buf(bytes, init, out);
+    }
+
+    bool ensure_scratch(VkBuf& b, size_t need) noexcept {
+        if (b.buf != VK_NULL_HANDLE && b.bytes >= need) return true;
+        destroy_buf(b);
+        return create_host_buf(std::max<size_t>(need, 64u * 1024u), nullptr, b);
     }
 
     bool create_pipe(const uint32_t* code, size_t code_bytes, uint32_t num_bindings, uint32_t push_bytes, VkPipe& out) noexcept {
@@ -173,12 +273,16 @@ struct VulkanCtx {
             destroy_pipe(out);
             return false;
         }
+        out.num_bindings = num_bindings;
         return true;
     }
 
-    bool dispatch3(const VkPipe& p, const VkBuf& b0, const VkBuf& b1, const VkBuf& b2,
-                   const void* pc, uint32_t pc_bytes, uint32_t gx, uint32_t gy, uint32_t gz) noexcept {
-        if (p.pipe == VK_NULL_HANDLE || desc_pool == VK_NULL_HANDLE || cmd_pool == VK_NULL_HANDLE) return false;
+    bool dispatch_n(const VkPipe& p, const VkBuf* const* bufs, uint32_t nb,
+                    const void* pc, uint32_t pc_bytes, uint32_t gx, uint32_t gy, uint32_t gz) noexcept {
+        if (p.pipe == VK_NULL_HANDLE || nb != p.num_bindings || nb > 6u ||
+            desc_pool == VK_NULL_HANDLE || cmd_buf == VK_NULL_HANDLE || cmd_fence == VK_NULL_HANDLE) {
+            return false;
+        }
         VkDescriptorSetAllocateInfo dsai{};
         dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         dsai.descriptorPool = desc_pool;
@@ -186,13 +290,10 @@ struct VulkanCtx {
         dsai.pSetLayouts = &p.dsl;
         VkDescriptorSet ds = VK_NULL_HANDLE;
         if (vkAllocateDescriptorSets(device, &dsai, &ds) != VK_SUCCESS) return false;
-        VkDescriptorBufferInfo bi[3]{
-            {b0.buf, 0u, VK_WHOLE_SIZE},
-            {b1.buf, 0u, VK_WHOLE_SIZE},
-            {b2.buf, 0u, VK_WHOLE_SIZE},
-        };
-        VkWriteDescriptorSet ws[3]{};
-        for (uint32_t i = 0u; i < 3u; ++i) {
+        VkDescriptorBufferInfo bi[6]{};
+        VkWriteDescriptorSet ws[6]{};
+        for (uint32_t i = 0u; i < nb; ++i) {
+            bi[i] = {bufs[i]->buf, 0u, VK_WHOLE_SIZE};
             ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             ws[i].dstSet = ds;
             ws[i].dstBinding = i;
@@ -200,35 +301,36 @@ struct VulkanCtx {
             ws[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             ws[i].pBufferInfo = &bi[i];
         }
-        vkUpdateDescriptorSets(device, 3u, ws, 0u, nullptr);
+        vkUpdateDescriptorSets(device, nb, ws, 0u, nullptr);
 
-        VkCommandBufferAllocateInfo cbai{};
-        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        cbai.commandPool = cmd_pool;
-        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cbai.commandBufferCount = 1u;
-        VkCommandBuffer cb = VK_NULL_HANDLE;
-        bool ok = (vkAllocateCommandBuffers(device, &cbai, &cb) == VK_SUCCESS);
+        (void)vkResetCommandBuffer(cmd_buf, 0u);
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        bool ok = (vkBeginCommandBuffer(cmd_buf, &cbbi) == VK_SUCCESS);
         if (ok) {
-            VkCommandBufferBeginInfo cbbi{};
-            cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-            cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            vkBeginCommandBuffer(cb, &cbbi);
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0u, 1u, &ds, 0u, nullptr);
-            if (pc && pc_bytes > 0u) vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, pc_bytes, pc);
-            vkCmdDispatch(cb, gx, gy, gz);
-            vkEndCommandBuffer(cb);
-            VkSubmitInfo si{};
-            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            si.commandBufferCount = 1u;
-            si.pCommandBuffers = &cb;
-            ok = (vkQueueSubmit(compute_queue, 1u, &si, VK_NULL_HANDLE) == VK_SUCCESS) &&
-                 (vkQueueWaitIdle(compute_queue) == VK_SUCCESS);
-            vkFreeCommandBuffers(device, cmd_pool, 1u, &cb);
+            vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
+            vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0u, 1u, &ds, 0u, nullptr);
+            if (pc && pc_bytes > 0u) vkCmdPushConstants(cmd_buf, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, pc_bytes, pc);
+            vkCmdDispatch(cmd_buf, gx, gy, gz);
+            ok = (vkEndCommandBuffer(cmd_buf) == VK_SUCCESS) && submit_and_wait_fence();
         }
         (void)vkFreeDescriptorSets(device, desc_pool, 1u, &ds);
         return ok;
+    }
+
+    bool dispatch3(const VkPipe& p, const VkBuf& b0, const VkBuf& b1, const VkBuf& b2,
+                   const void* pc, uint32_t pc_bytes, uint32_t gx, uint32_t gy, uint32_t gz) noexcept {
+        const VkBuf* bs[3]{&b0, &b1, &b2};
+        return dispatch_n(p, bs, 3u, pc, pc_bytes, gx, gy, gz);
+    }
+
+    bool dispatch_fwht32(const VkBuf& src_x, const VkBuf& dst_x_rot, uint32_t M, uint32_t K) noexcept {
+        if (p_fwht.pipe == VK_NULL_HANDLE || (K & 31u) != 0u) return false;
+        const uint32_t total_blocks = M * (K >> 5u);
+        const VkBuf* bs[2]{&src_x, &dst_x_rot};
+        return dispatch_n(p_fwht, bs, 2u, &total_blocks, sizeof(total_blocks),
+                          (total_blocks + 7u) / 8u, 1u, 1u);
     }
 
     void release_locked() noexcept {
@@ -242,7 +344,19 @@ struct VulkanCtx {
             bf16_bufs.clear();
             for (auto& kv : u32_bufs) destroy_buf(kv.second);
             u32_bufs.clear();
+            destroy_buf(scratch_x);
+            destroy_buf(scratch_y);
+            destroy_buf(scratch_x_rot);
+            destroy_buf(scratch_ids);
+            destroy_buf(d_e8_lut);
             destroy_pipe(p_q4); destroy_pipe(p_q8); destroy_pipe(p_rms); destroy_pipe(p_silu);
+            destroy_pipe(p_add); destroy_pipe(p_fwht); destroy_pipe(p_nxq4); destroy_pipe(p_nxq2);
+            destroy_pipe(p_nxq2_e8); destroy_pipe(p_rope); destroy_pipe(p_gqa); destroy_pipe(p_argmax);
+            if (cmd_fence != VK_NULL_HANDLE) { vkDestroyFence(device, cmd_fence, nullptr); cmd_fence = VK_NULL_HANDLE; }
+            if (cmd_buf != VK_NULL_HANDLE && cmd_pool != VK_NULL_HANDLE) {
+                vkFreeCommandBuffers(device, cmd_pool, 1u, &cmd_buf);
+                cmd_buf = VK_NULL_HANDLE;
+            }
             if (desc_pool != VK_NULL_HANDLE) { vkDestroyDescriptorPool(device, desc_pool, nullptr); desc_pool = VK_NULL_HANDLE; }
             if (cmd_pool != VK_NULL_HANDLE) { vkDestroyCommandPool(device, cmd_pool, nullptr); cmd_pool = VK_NULL_HANDLE; }
             vkDestroyDevice(device, nullptr);
@@ -261,7 +375,7 @@ struct VulkanCtx {
 static uint64_t vk_caps() noexcept {
     uint64_t caps = NEXUS_GPU_CAP_U32_BUF;
 #if defined(NEXUS_VK_HAS_SPV) && NEXUS_VK_HAS_SPV
-    caps |= NEXUS_GPU_CAP_QUANT;
+    caps |= NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_NXQ4_H | NEXUS_GPU_CAP_NXQ2_H | NEXUS_GPU_CAP_NXQ2_E8;
 #endif
     return caps;
 }
@@ -318,20 +432,54 @@ static int32_t vk_init(void* raw, uint32_t device_index, uint64_t vram_budget_by
     cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     cpci.queueFamilyIndex = comp_idx;
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    (void)vkCreateCommandPool(c->device, &cpci, nullptr, &c->cmd_pool);
-    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96u};
+    if (vkCreateCommandPool(c->device, &cpci, nullptr, &c->cmd_pool) != VK_SUCCESS) {
+        c->release_locked();
+        set_err(err_buf, err_cap, "vkCreateCommandPool failed");
+        return 0;
+    }
+    VkCommandBufferAllocateInfo cbai{};
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = c->cmd_pool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1u;
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vkAllocateCommandBuffers(c->device, &cbai, &c->cmd_buf) != VK_SUCCESS ||
+        vkCreateFence(c->device, &fci, nullptr, &c->cmd_fence) != VK_SUCCESS) {
+        c->release_locked();
+        set_err(err_buf, err_cap, "Vulkan reusable cmdbuf/fence init failed");
+        return 0;
+    }
+    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256u};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dpci.maxSets = 32u;
+    dpci.maxSets = 64u;
     dpci.poolSizeCount = 1u;
     dpci.pPoolSizes = &dps;
     (void)vkCreateDescriptorPool(c->device, &dpci, nullptr, &c->desc_pool);
+
+    // Pre-allocate persistent scratch buffers + canonical 4096 B E8 codebook LUT.
+    (void)c->ensure_scratch(c->scratch_x, 64u * 1024u);
+    (void)c->ensure_scratch(c->scratch_y, 64u * 1024u);
+    (void)c->ensure_scratch(c->scratch_x_rot, 64u * 1024u);
+    (void)c->ensure_scratch(c->scratch_ids, 4096u);
+    (void)c->create_device_buf_staged(sizeof(nexus::nxq::kNxq2E8Lut512.e8),
+                                      nexus::nxq::kNxq2E8Lut512.e8, c->d_e8_lut);
+
 #if defined(NEXUS_VK_HAS_SPV) && NEXUS_VK_HAS_SPV
     (void)c->create_pipe(nexus::vk_spv::k_q4_0_gemv_spv, sizeof(nexus::vk_spv::k_q4_0_gemv_spv), 3u, 16u, c->p_q4);
     (void)c->create_pipe(nexus::vk_spv::k_q8_0_gemv_spv, sizeof(nexus::vk_spv::k_q8_0_gemv_spv), 3u, 16u, c->p_q8);
     (void)c->create_pipe(nexus::vk_spv::k_rmsnorm_spv, sizeof(nexus::vk_spv::k_rmsnorm_spv), 3u, 16u, c->p_rms);
     (void)c->create_pipe(nexus::vk_spv::k_silu_mul_spv, sizeof(nexus::vk_spv::k_silu_mul_spv), 3u, 4u, c->p_silu);
+    (void)c->create_pipe(nexus::vk_spv::k_add_inplace_spv, sizeof(nexus::vk_spv::k_add_inplace_spv), 2u, 4u, c->p_add);
+    (void)c->create_pipe(nexus::vk_spv::k_fwht32_spv, sizeof(nexus::vk_spv::k_fwht32_spv), 2u, 4u, c->p_fwht);
+    (void)c->create_pipe(nexus::vk_spv::k_nxq4_h_gemv_spv, sizeof(nexus::vk_spv::k_nxq4_h_gemv_spv), 3u, 16u, c->p_nxq4);
+    (void)c->create_pipe(nexus::vk_spv::k_nxq2_h_gemv_spv, sizeof(nexus::vk_spv::k_nxq2_h_gemv_spv), 3u, 16u, c->p_nxq2);
+    (void)c->create_pipe(nexus::vk_spv::k_nxq2_e8_gemv_spv, sizeof(nexus::vk_spv::k_nxq2_e8_gemv_spv), 4u, 16u, c->p_nxq2_e8);
+    (void)c->create_pipe(nexus::vk_spv::k_rope_kv_spv, sizeof(nexus::vk_spv::k_rope_kv_spv), 5u, 28u, c->p_rope);
+    (void)c->create_pipe(nexus::vk_spv::k_gqa_attn_spv, sizeof(nexus::vk_spv::k_gqa_attn_spv), 4u, 24u, c->p_gqa);
+    (void)c->create_pipe(nexus::vk_spv::k_argmax_spv, sizeof(nexus::vk_spv::k_argmax_spv), 2u, 8u, c->p_argmax);
 #endif
     uint64_t dev_local = 0ull;
     for (uint32_t i = 0u; i < c->mem_props.memoryHeapCount; ++i) {
@@ -380,7 +528,9 @@ static void vk_finish(void* raw) {
     auto* c = static_cast<VulkanCtx*>(raw);
     if (!c) return;
     std::lock_guard<std::mutex> lk(c->mu);
-    if (c->ready && c->device != VK_NULL_HANDLE) (void)vkDeviceWaitIdle(c->device);
+    if (c->ready && c->device != VK_NULL_HANDLE && c->cmd_fence != VK_NULL_HANDLE) {
+        (void)vkWaitForFences(c->device, 1u, &c->cmd_fence, VK_TRUE, UINT64_MAX);
+    }
 }
 static int32_t vk_unimpl(char* e, uint32_t ec, const char* op) noexcept {
     set_err(e, ec, std::string("Vulkan shader not available for ") + op);
@@ -455,15 +605,18 @@ static void vk_destroy_u32(void* r, uint64_t id) {
 
 static int32_t vk_put_quant(void* r, uint64_t tid, int32_t qtype, const uint8_t* data, uint64_t bytes, uint32_t rows, uint32_t cols, char* e, uint32_t ec) {
     auto* c = static_cast<VulkanCtx*>(r);
-    if (!c || !data || rows == 0u || cols == 0u || (cols % 32u) != 0u || (qtype != 2 && qtype != 8)) {
+    if (!c || !data || rows == 0u || !vk_quant_valid(qtype, cols)) {
         return vk_unimpl(e, ec, "put_tensor_quant (unsupported qtype)");
     }
-    const uint64_t need = static_cast<uint64_t>(rows) * (cols / 32u) * (qtype == 2 ? 18ull : 34ull);
+    const uint64_t need = static_cast<uint64_t>(rows) * vk_quant_row_bytes(qtype, cols);
     if (bytes < need) { set_err(e, ec, "Vulkan put_tensor_quant: buffer too small"); return 0; }
     std::lock_guard<std::mutex> lk(c->mu);
     if (!c->ready) return 0;
     VkBuf b{};
-    if (!c->create_host_buf(static_cast<size_t>(need), data, b)) { set_err(e, ec, "Vulkan quant buffer alloc failed"); return 0; }
+    if (!c->create_device_buf_staged(static_cast<size_t>(need), data, b)) {
+        set_err(e, ec, "Vulkan quant buffer alloc failed");
+        return 0;
+    }
     auto old = c->quant_tensors.find(tid);
     if (old != c->quant_tensors.end()) {
         if (c->vram_used >= old->second.storage.bytes) c->vram_used -= old->second.storage.bytes;
@@ -472,6 +625,35 @@ static int32_t vk_put_quant(void* r, uint64_t tid, int32_t qtype, const uint8_t*
     c->quant_tensors[tid] = VkQuantTensor{qtype, rows, cols, b};
     c->vram_used += need;
     return 1;
+}
+
+static bool vk_dispatch_quant_locked(VulkanCtx* c, const VkQuantTensor& qt, const VkBuf& bx, const VkBuf& by,
+                                     uint32_t M, uint32_t N, uint32_t K, int32_t add_to_y, char* e, uint32_t ec) noexcept {
+    const VkBuf* x_use = &bx;
+    if (vk_is_nxq(qt.qtype)) {
+        if (!c->ensure_scratch(c->scratch_x_rot, static_cast<size_t>(M) * K * sizeof(float)) ||
+            !c->dispatch_fwht32(bx, c->scratch_x_rot, M, K)) {
+            set_err(e, ec, "Vulkan FWHT-32 dispatch failed");
+            return false;
+        }
+        x_use = &c->scratch_x_rot;
+    }
+    const uint32_t pc[4]{M, N, K, add_to_y ? 1u : 0u};
+    bool ok = false;
+    if (qt.qtype == 2) ok = c->dispatch3(c->p_q4, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
+    else if (qt.qtype == 8) ok = c->dispatch3(c->p_q8, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
+    else if (qt.qtype == 40) ok = c->dispatch3(c->p_nxq4, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
+    else if (qt.qtype == 41) ok = c->dispatch3(c->p_nxq2, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
+    else if (qt.qtype == 43) {
+        const VkBuf* bs[4]{&qt.storage, x_use, &by, &c->d_e8_lut};
+        ok = c->dispatch_n(c->p_nxq2_e8, bs, 4u, pc, sizeof(pc), N, M, 1u);
+    }
+    if (!ok) {
+        (void)vk_unimpl(e, ec, "linear_quant_dev (compile .comp shaders with glslc)");
+        return false;
+    }
+    c->gemm_calls++;
+    return true;
 }
 
 static int32_t vk_lin_q_dev(void* r, uint64_t tid, uint64_t dx, uint64_t dy, uint32_t M, uint32_t N, uint32_t K, uint64_t, int32_t add_to_y, char* e, uint32_t ec) {
@@ -483,24 +665,28 @@ static int32_t vk_lin_q_dev(void* r, uint64_t tid, uint64_t dx, uint64_t dy, uin
     if (!c->ready || it == c->quant_tensors.end() || ix == c->f32_bufs.end() || iy == c->f32_bufs.end()) {
         set_err(e, ec, "Vulkan linear_quant_dev: missing tensor or buffer"); return 0;
     }
-    const VkPipe& p = (it->second.qtype == 2) ? c->p_q4 : c->p_q8;
-    if (p.pipe == VK_NULL_HANDLE) return vk_unimpl(e, ec, "linear_quant_dev (compile .comp shaders with glslc)");
-    const uint32_t pc[4]{M, N, K, add_to_y ? 1u : 0u};
-    if (!c->dispatch3(p, it->second.storage, ix->second, iy->second, pc, sizeof(pc), N, M, 1u)) {
-        set_err(e, ec, "Vulkan compute dispatch failed"); return 0;
-    }
-    c->gemm_calls++;
-    return 1;
+    return vk_dispatch_quant_locked(c, it->second, ix->second, iy->second, M, N, K, add_to_y, e, ec) ? 1 : 0;
 }
 
 static int32_t vk_lin_quant(void* r, uint64_t tid, const float* x, float* y, uint32_t M, uint32_t N, uint32_t K, char* e, uint32_t ec) {
-    const uint64_t dx = vk_create_f32(r, static_cast<size_t>(M) * K, x, e, ec);
-    const uint64_t dy = vk_create_f32(r, static_cast<size_t>(M) * N, nullptr, e, ec);
-    int32_t ok = (dx && dy) ? vk_lin_q_dev(r, tid, dx, dy, M, N, K, 0ull, 0, e, ec) : 0;
-    if (ok) ok = vk_read_f32(r, dy, 0u, y, static_cast<size_t>(M) * N);
-    if (dx) vk_destroy_f32(r, dx);
-    if (dy) vk_destroy_f32(r, dy);
-    return ok;
+    auto* c = static_cast<VulkanCtx*>(r);
+    if (!c || !x || !y || M == 0u || N == 0u || K == 0u) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto it = c->quant_tensors.find(tid);
+    if (!c->ready || it == c->quant_tensors.end() || N > it->second.rows || it->second.cols != K) {
+        set_err(e, ec, "Vulkan linear_quant_host: missing tensor or shape mismatch");
+        return 0;
+    }
+    const size_t x_b = static_cast<size_t>(M) * K * sizeof(float);
+    const size_t y_b = static_cast<size_t>(M) * N * sizeof(float);
+    if (!c->ensure_scratch(c->scratch_x, x_b) || !c->ensure_scratch(c->scratch_y, y_b)) {
+        set_err(e, ec, "Vulkan scratch alloc failed");
+        return 0;
+    }
+    std::memcpy(c->scratch_x.mapped, x, x_b);
+    if (!vk_dispatch_quant_locked(c, it->second, c->scratch_x, c->scratch_y, M, N, K, 0, e, ec)) return 0;
+    std::memcpy(y, c->scratch_y.mapped, y_b);
+    return 1;
 }
 
 static int32_t vk_has_quant(void* r, uint64_t tid) { auto* c = static_cast<VulkanCtx*>(r); if (!c) return 0; std::lock_guard<std::mutex> lk(c->mu); return c->quant_tensors.count(tid) ? 1 : 0; }
@@ -525,6 +711,52 @@ static int32_t vk_silu_mul_dev(void* r, uint64_t dg, uint64_t du, uint64_t dout,
     std::lock_guard<std::mutex> lk(c->mu);
     if (!c->ready || c->p_silu.pipe == VK_NULL_HANDLE || !c->f32_bufs.count(dg) || !c->f32_bufs.count(du) || !c->f32_bufs.count(dout)) return 0;
     return c->dispatch3(c->p_silu, c->f32_bufs[dg], c->f32_bufs[du], c->f32_bufs[dout], &total, sizeof(total), (total + 127u) / 128u, 1u, 1u) ? 1 : 0;
+}
+
+static int32_t vk_add_inplace_dev(void* r, uint64_t ddst, uint64_t dsrc, uint32_t total) {
+    auto* c = static_cast<VulkanCtx*>(r); if (!c) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    if (!c->ready || c->p_add.pipe == VK_NULL_HANDLE || !c->f32_bufs.count(ddst) || !c->f32_bufs.count(dsrc)) return 0;
+    const VkBuf* bs[2]{&c->f32_bufs[ddst], &c->f32_bufs[dsrc]};
+    return c->dispatch_n(c->p_add, bs, 2u, &total, sizeof(total), (total + 127u) / 128u, 1u, 1u) ? 1 : 0;
+}
+
+static int32_t vk_rope_kv_dev(void* r, uint64_t dq, uint64_t dk, uint64_t dv, uint64_t dkc, uint64_t dvc,
+                              uint32_t M, uint32_t pos_start, uint32_t nh, uint32_t nkv, uint32_t hd,
+                              uint32_t max_seq, float theta) {
+    auto* c = static_cast<VulkanCtx*>(r); if (!c) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    if (!c->ready || c->p_rope.pipe == VK_NULL_HANDLE ||
+        !c->f32_bufs.count(dq) || !c->f32_bufs.count(dk) || !c->f32_bufs.count(dv) ||
+        !c->f32_bufs.count(dkc) || !c->f32_bufs.count(dvc)) return 0;
+    struct { uint32_t M, pos_start, nh, nkv, hd, max_seq; float theta; } pc{M, pos_start, nh, nkv, hd, max_seq, theta};
+    const VkBuf* bs[5]{&c->f32_bufs[dq], &c->f32_bufs[dk], &c->f32_bufs[dv], &c->f32_bufs[dkc], &c->f32_bufs[dvc]};
+    return c->dispatch_n(c->p_rope, bs, 5u, &pc, sizeof(pc), ((hd >> 1u) + 63u) / 64u, M, 1u) ? 1 : 0;
+}
+
+static int32_t vk_gqa_attn_dev(void* r, uint64_t dq, uint64_t dkc, uint64_t dvc, uint64_t dout,
+                               uint32_t M, uint32_t pos_start, uint32_t nh, uint32_t nkv, uint32_t hd, uint32_t max_seq) {
+    auto* c = static_cast<VulkanCtx*>(r); if (!c) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    if (!c->ready || c->p_gqa.pipe == VK_NULL_HANDLE ||
+        !c->f32_bufs.count(dq) || !c->f32_bufs.count(dkc) || !c->f32_bufs.count(dvc) || !c->f32_bufs.count(dout)) return 0;
+    struct { uint32_t M, pos_start, nh, nkv, hd, max_seq; } pc{M, pos_start, nh, nkv, hd, max_seq};
+    const VkBuf* bs[4]{&c->f32_bufs[dq], &c->f32_bufs[dkc], &c->f32_bufs[dvc], &c->f32_bufs[dout]};
+    return c->dispatch_n(c->p_gqa, bs, 4u, &pc, sizeof(pc), nh, M, 1u) ? 1 : 0;
+}
+
+static int32_t vk_argmax_rows_dev(void* r, uint64_t dlogits, uint32_t M, uint32_t V, int32_t* out_ids) {
+    auto* c = static_cast<VulkanCtx*>(r);
+    if (!c || !out_ids || M == 0u || V == 0u) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto il = c->f32_bufs.find(dlogits);
+    if (!c->ready || c->p_argmax.pipe == VK_NULL_HANDLE || il == c->f32_bufs.end()) return 0;
+    if (!c->ensure_scratch(c->scratch_ids, static_cast<size_t>(M) * sizeof(int32_t))) return 0;
+    const uint32_t pc[2]{M, V};
+    const VkBuf* bs[2]{&il->second, &c->scratch_ids};
+    if (!c->dispatch_n(c->p_argmax, bs, 2u, pc, sizeof(pc), M, 1u, 1u)) return 0;
+    std::memcpy(out_ids, c->scratch_ids.mapped, static_cast<size_t>(M) * sizeof(int32_t));
+    return 1;
 }
 
 static int32_t vk_enumerate_devices(void*, NexusGpuDeviceInfoC* out_devs, uint32_t max_devs, uint32_t* out_count) {
@@ -642,7 +874,11 @@ NEXUS_PLUGIN_API int32_t nexus_gpu_plugin_query_v3(uint32_t requested_abi, Nexus
     vt3.write_u32_buffer = vk_write_u32;
     vt3.destroy_u32_buffer = vk_destroy_u32;
     vt3.rmsnorm_dev = vk_rmsnorm_dev;
+    vt3.rope_and_kv_write_dev = vk_rope_kv_dev;
+    vt3.gqa_attention_dev = vk_gqa_attn_dev;
     vt3.silu_mul_dev = vk_silu_mul_dev;
+    vt3.add_inplace_dev = vk_add_inplace_dev;
+    vt3.argmax_rows_dev = vk_argmax_rows_dev;
     *out_vtable = vt3;
     *out_ctx = ctx;
     return 1;

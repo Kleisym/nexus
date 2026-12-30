@@ -197,11 +197,16 @@ def _bench_workload_q(quick: bool) -> dict[str, Any]:
                     per_m: dict[str, Any] = {}
                     for m_val in (1, 8, 64):
                         xm = rng.standard_normal((m_val, g_cols)).astype(np.float32)
-                        t0 = time.perf_counter()
-                        yg = handle.linear_quant_f32(tid, qtype, xm, g_rows, g_cols)
-                        if hasattr(handle, "gpu_finish"):
-                            handle.gpu_finish()
-                        dt_ms = (time.perf_counter() - t0) * 1e3
+                        for _ in range(2):
+                            handle.linear_quant_f32(tid, qtype, xm, g_rows, g_cols)
+                        ts_ms: list[float] = []
+                        yg = None
+                        for _ in range(5):
+                            t0 = time.perf_counter()
+                            yg = handle.linear_quant_f32(tid, qtype, xm, g_rows, g_cols)
+                            ts_ms.append((time.perf_counter() - t0) * 1e3)
+                        ts_ms.sort()
+                        dt_ms = ts_ms[len(ts_ms) // 2]
                         y_ref = xm @ ref_w.T
                         per_m[f"M{m_val}"] = {
                             "ms": round(dt_ms, 4),

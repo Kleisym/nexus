@@ -22,6 +22,7 @@
 #include "nexus_io_portable.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -29,6 +30,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -565,6 +567,7 @@ struct NexusLayerStreamer {
         uint64_t record_id = 0ull;
         uint32_t record_index = 0u;
         uint64_t raw_bytes = 0ull;
+        uint64_t alloc_bytes = 0ull;  // actual heap allocation size (ring_slot_bytes on O(1) swap, else raw_bytes)
         uint32_t dtype_tag = 0u;
         uint32_t rows = 0u;
         uint32_t cols = 0u;
@@ -576,6 +579,7 @@ struct NexusLayerStreamer {
     PositionalReader rf;
     std::vector<NexusLayerRecordDesc> records;
     std::unordered_map<uint64_t, uint32_t> id_to_index;
+    std::unique_ptr<std::atomic<uint8_t>[]> crc_verified;
 
     uint64_t max_ram_bytes = 0ull;
     uint64_t ring_slot_bytes = 0ull;
@@ -583,11 +587,14 @@ struct NexusLayerStreamer {
     uint64_t ring_total_bytes = 0ull;
     uint64_t hot_budget_bytes = 0ull;
     uint64_t hot_bytes_used = 0ull;
+    uint32_t num_slots = 2u;
+    uint32_t io_threads = 1u;
+    bool     verify_crc = true;
     bool     enable_hot_cache = false;
 
-    RingSlot slots[2]{};
-    uint8_t* comp_scratch = nullptr;
-    bool     comp_scratch_busy = false;
+    std::vector<RingSlot> slots;
+    std::vector<uint8_t*> comp_scratches;
+    std::vector<uint8_t>  comp_scratch_busy;
 
     std::unordered_map<uint64_t, HotEntry> hot_cache;
 
@@ -600,7 +607,7 @@ struct NexusLayerStreamer {
     uint64_t access_seq = 1ull;
 
     NexusLayerStreamerStats stats{};
-    std::thread worker;
+    std::vector<std::thread> workers;
 
     ~NexusLayerStreamer() {
         stop_and_free();
@@ -612,9 +619,10 @@ struct NexusLayerStreamer {
             closing = true;
             cv.notify_all();
         }
-        if (worker.joinable()) {
-            worker.join();
+        for (auto& th : workers) {
+            if (th.joinable()) th.join();
         }
+        workers.clear();
         for (auto& kv : hot_cache) {
             if (kv.second.buf) {
                 nexus::io::aligned_free_page(kv.second.buf);
@@ -623,16 +631,18 @@ struct NexusLayerStreamer {
         }
         hot_cache.clear();
         hot_bytes_used = 0ull;
-        for (int i = 0; i < 2; ++i) {
-            if (slots[i].buf) {
-                nexus::io::aligned_free_page(slots[i].buf);
-                slots[i].buf = nullptr;
+        for (auto& sl : slots) {
+            if (sl.buf) {
+                nexus::io::aligned_free_page(sl.buf);
+                sl.buf = nullptr;
             }
         }
-        if (comp_scratch) {
-            nexus::io::aligned_free_page(comp_scratch);
-            comp_scratch = nullptr;
+        slots.clear();
+        for (uint8_t* p : comp_scratches) {
+            if (p) nexus::io::aligned_free_page(p);
         }
+        comp_scratches.clear();
+        comp_scratch_busy.clear();
         stats.ram_bytes_current = 0ull;
         rf.close();
     }
@@ -647,9 +657,9 @@ struct NexusLayerStreamer {
     }
 
     int find_slot_by_id_locked(uint64_t record_id) const noexcept {
-        for (int i = 0; i < 2; ++i) {
+        for (size_t i = 0u; i < slots.size(); ++i) {
             if (slots[i].state != SlotState::Empty && slots[i].record_id == record_id) {
-                return i;
+                return static_cast<int>(i);
             }
         }
         return -1;
@@ -658,14 +668,14 @@ struct NexusLayerStreamer {
     int pick_victim_slot_locked() const noexcept {
         int best = -1;
         uint64_t best_seq = std::numeric_limits<uint64_t>::max();
-        for (int i = 0; i < 2; ++i) {
+        for (size_t i = 0u; i < slots.size(); ++i) {
             if (slots[i].state == SlotState::Loading) continue;
             if (slots[i].refcount != 0u) continue;
             if (slots[i].waiters != 0u) continue;
-            if (slots[i].state == SlotState::Empty) return i;
+            if (slots[i].state == SlotState::Empty) return static_cast<int>(i);
             if (slots[i].last_access_seq < best_seq) {
                 best_seq = slots[i].last_access_seq;
-                best = i;
+                best = static_cast<int>(i);
             }
         }
         return best;
@@ -683,7 +693,13 @@ struct NexusLayerStreamer {
         }
     }
 
-    bool evict_hot_for_locked(uint64_t need_bytes, bool allow_evict_pinned) {
+    bool evict_hot_for_locked(
+        uint64_t need_bytes,
+        bool allow_evict_pinned,
+        uint64_t prefer_recycle_bytes = 0ull,
+        uint8_t** out_recycled_buf = nullptr
+    ) {
+        if (out_recycled_buf) *out_recycled_buf = nullptr;
         if (need_bytes > hot_budget_bytes) return false;
         while (need_bytes > hot_budget_bytes - hot_bytes_used) {
             auto victim = hot_cache.end();
@@ -709,8 +725,12 @@ struct NexusLayerStreamer {
             if (victim == hot_cache.end()) {
                 return false;
             }
-            const uint64_t freed = victim->second.raw_bytes;
-            if (victim->second.buf) {
+            const uint64_t freed = victim->second.alloc_bytes;
+            if (out_recycled_buf && !*out_recycled_buf && prefer_recycle_bytes > 0ull &&
+                freed == prefer_recycle_bytes && victim->second.buf) {
+                *out_recycled_buf = victim->second.buf;
+                victim->second.buf = nullptr;
+            } else if (victim->second.buf) {
                 nexus::io::aligned_free_page(victim->second.buf);
             }
             hot_cache.erase(victim);
@@ -719,8 +739,8 @@ struct NexusLayerStreamer {
         return true;
     }
 
-    // Performs disk I/O + CRC32 + optional NXAR decode outside state_mtx.
-    // Caller must already own slot_idx in SlotState::Loading.
+    // Performs disk I/O + CRC32 (always on first read, optional skip when verify_crc==0)
+    // + optional NXAR decode outside state_mtx.
     int32_t load_record_into_slot(
         int slot_idx,
         uint32_t rec_idx,
@@ -738,12 +758,16 @@ struct NexusLayerStreamer {
 
         const NexusLayerRecordDesc& desc = records[rec_idx];
         uint8_t* const dst_buf = slots[slot_idx].buf;
+        const bool need_crc = verify_crc || (crc_verified[rec_idx].load(std::memory_order_acquire) == 0u);
 
         if (desc.raw_bytes == 0ull) {
-            out_crc_checks = 1ull;
-            if (desc.disk_bytes != 0ull || desc.crc32 != 0u) {
-                out_crc_errors = 1ull;
-                return NEXUS_LAYER_ERR_CRC;
+            if (need_crc) {
+                out_crc_checks = 1ull;
+                if (desc.disk_bytes != 0ull || desc.crc32 != 0u) {
+                    out_crc_errors = 1ull;
+                    return NEXUS_LAYER_ERR_CRC;
+                }
+                crc_verified[rec_idx].store(1u, std::memory_order_release);
             }
             return NEXUS_LAYER_OK;
         }
@@ -757,11 +781,14 @@ struct NexusLayerStreamer {
             out_io_ms = elapsed_ms(t0, t1);
             if (!ok) return NEXUS_LAYER_ERR_IO;
             out_bytes_read = desc.disk_bytes;
-            const uint32_t got_crc = compute_crc32(dst_buf, desc.disk_bytes);
-            out_crc_checks = 1ull;
-            if (got_crc != desc.crc32) {
-                out_crc_errors = 1ull;
-                return NEXUS_LAYER_ERR_CRC;
+            if (need_crc) {
+                const uint32_t got_crc = compute_crc32(dst_buf, desc.disk_bytes);
+                out_crc_checks = 1ull;
+                if (got_crc != desc.crc32) {
+                    out_crc_errors = 1ull;
+                    return NEXUS_LAYER_ERR_CRC;
+                }
+                crc_verified[rec_idx].store(1u, std::memory_order_release);
             }
             return NEXUS_LAYER_OK;
         }
@@ -773,33 +800,50 @@ struct NexusLayerStreamer {
             return NEXUS_LAYER_ERR_CODEC;
         }
 
-        // Acquire the single reusable compressed scratch buffer (never creates a lock cycle).
+        // Acquire an idle compressed scratch buffer from the bounded pool.
+        size_t s_idx = 0u;
         {
             std::unique_lock<std::mutex> lk(state_mtx);
-            cv.wait(lk, [&]() { return !comp_scratch_busy; });
-            comp_scratch_busy = true;
+            cv.wait(lk, [&]() {
+                for (size_t k = 0u; k < comp_scratch_busy.size(); ++k) {
+                    if (comp_scratch_busy[k] == 0u) {
+                        s_idx = k;
+                        return true;
+                    }
+                }
+                return false;
+            });
+            comp_scratch_busy[s_idx] = 1u;
         }
+        uint8_t* const scratch = comp_scratches[s_idx];
 
         int32_t rc = NEXUS_LAYER_OK;
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = rf.read_at(desc.file_offset, comp_scratch, desc.disk_bytes);
+        const bool ok = rf.read_at(desc.file_offset, scratch, desc.disk_bytes);
         const auto t1 = std::chrono::steady_clock::now();
         out_io_ms = elapsed_ms(t0, t1);
         if (!ok) {
             rc = NEXUS_LAYER_ERR_IO;
         } else {
             out_bytes_read = desc.disk_bytes;
-            const uint32_t got_crc = compute_crc32(comp_scratch, desc.disk_bytes);
-            out_crc_checks = 1ull;
-            if (got_crc != desc.crc32) {
-                out_crc_errors = 1ull;
-                rc = NEXUS_LAYER_ERR_CRC;
-            } else {
+            bool crc_ok = true;
+            if (need_crc) {
+                const uint32_t got_crc = compute_crc32(scratch, desc.disk_bytes);
+                out_crc_checks = 1ull;
+                if (got_crc != desc.crc32) {
+                    out_crc_errors = 1ull;
+                    rc = NEXUS_LAYER_ERR_CRC;
+                    crc_ok = false;
+                } else {
+                    crc_verified[rec_idx].store(1u, std::memory_order_release);
+                }
+            }
+            if (crc_ok) {
                 const uint64_t expected_elems = desc.raw_bytes >> 1;
                 uint64_t got_elems = 0ull;
                 const auto d0 = std::chrono::steady_clock::now();
                 const int32_t dec_rc = nexus_rans_lohi_decode_bf16_ex(
-                    comp_scratch,
+                    scratch,
                     desc.disk_bytes,
                     reinterpret_cast<uint16_t*>(dst_buf),
                     expected_elems,
@@ -816,7 +860,7 @@ struct NexusLayerStreamer {
 
         {
             std::lock_guard<std::mutex> lk(state_mtx);
-            comp_scratch_busy = false;
+            comp_scratch_busy[s_idx] = 0u;
             cv.notify_all();
         }
         return rc;
@@ -1074,15 +1118,22 @@ NEXUS_API void nexus_layer_slab_writer_free(NexusLayerSlabWriter* w) {
 }
 
 // ============================================================================
-// Double-Buffered Zero-OOM Async Streamer C-ABI
+// Multi-Slot Zero-OOM Zero-Copy Async Streamer C-ABI
 // ============================================================================
 
-NEXUS_API NexusLayerStreamer* nexus_layer_streamer_open(
+namespace {
+
+NexusLayerStreamer* open_streamer_impl(
     const char* slab_path_utf8,
     uint64_t max_ram_bytes,
-    int32_t enable_hot_cache
+    uint32_t num_slots_req,
+    uint32_t io_threads_req,
+    int32_t verify_crc,
+    bool enable_hot_cache
 ) {
     if (!slab_path_utf8 || slab_path_utf8[0] == '\0') return nullptr;
+    const uint32_t num_slots = (num_slots_req == 0u) ? 2u : std::clamp<uint32_t>(num_slots_req, 2u, 8u);
+    const uint32_t io_threads = (io_threads_req == 0u) ? 1u : std::clamp<uint32_t>(io_threads_req, 1u, 4u);
 
     auto* h = new (std::nothrow) NexusLayerStreamer();
     if (!h) return nullptr;
@@ -1190,12 +1241,16 @@ NEXUS_API NexusLayerStreamer* nexus_layer_streamer_open(
     }
 
     // Exact minimum RAM budget formula (zero-OOM):
-    //   min_ram_bytes = 2 * max_record_raw_bytes + max_compressed_disk_bytes
-    // (max_compressed_disk_bytes == 0 when all records are RAW, or 0 for empty slabs.)
-    uint64_t two_slots = 0ull;
+    //   min_ram_bytes = num_slots * max_record_raw_bytes + max_compressed_disk_bytes
+    uint64_t slots_bytes = 0ull;
+    for (uint32_t s = 0u; s < num_slots; ++s) {
+        if (add_overflow_u64(slots_bytes, max_raw, slots_bytes)) {
+            delete h;
+            return nullptr;
+        }
+    }
     uint64_t min_ram = 0ull;
-    if (add_overflow_u64(max_raw, max_raw, two_slots) ||
-        add_overflow_u64(two_slots, max_comp_disk, min_ram)) {
+    if (add_overflow_u64(slots_bytes, max_comp_disk, min_ram)) {
         delete h;
         return nullptr;
     }
@@ -1204,43 +1259,94 @@ NEXUS_API NexusLayerStreamer* nexus_layer_streamer_open(
         return nullptr;
     }
 
+    // Allocate extra per-worker compressed scratch buffers only if they fit within budget.
+    uint32_t num_scratches = (max_comp_disk > 0ull) ? 1u : 0u;
+    uint64_t ring_total = min_ram;
+    if (max_comp_disk > 0ull && io_threads > 1u) {
+        while (num_scratches < io_threads) {
+            uint64_t next_total = 0ull;
+            if (add_overflow_u64(ring_total, max_comp_disk, next_total) || next_total > max_ram_bytes) {
+                break;
+            }
+            ring_total = next_total;
+            ++num_scratches;
+        }
+    }
+
     h->max_ram_bytes = max_ram_bytes;
     h->ring_slot_bytes = max_raw;
     h->comp_scratch_bytes = max_comp_disk;
-    h->ring_total_bytes = min_ram;
-    h->enable_hot_cache = (enable_hot_cache != 0);
-    h->hot_budget_bytes = h->enable_hot_cache ? (max_ram_bytes - min_ram) : 0ull;
-
-    if (max_raw > 0ull) {
-        h->slots[0].buf = static_cast<uint8_t*>(nexus::io::aligned_alloc_page(static_cast<size_t>(max_raw), 64u));
-        h->slots[1].buf = static_cast<uint8_t*>(nexus::io::aligned_alloc_page(static_cast<size_t>(max_raw), 64u));
-        if (!h->slots[0].buf || !h->slots[1].buf) {
-            delete h;
-            return nullptr;
-        }
-    }
-    if (max_comp_disk > 0ull) {
-        h->comp_scratch = static_cast<uint8_t*>(nexus::io::aligned_alloc_page(static_cast<size_t>(max_comp_disk), 64u));
-        if (!h->comp_scratch) {
-            delete h;
-            return nullptr;
-        }
-    }
-
-    h->stats.ram_bytes_current = min_ram;
-    h->stats.ram_bytes_peak = min_ram;
-    h->stats.ram_budget_bytes = max_ram_bytes;
-    h->stats.slab_disk_bytes = sum_disk;
-    h->stats.slab_raw_bytes = sum_raw;
-    h->stats.num_records = hdr.num_records;
+    h->ring_total_bytes = ring_total;
+    h->num_slots = num_slots;
+    h->io_threads = io_threads;
+    h->verify_crc = (verify_crc != 0);
+    h->enable_hot_cache = enable_hot_cache;
+    h->hot_budget_bytes = h->enable_hot_cache ? (max_ram_bytes - ring_total) : 0ull;
 
     try {
-        h->worker = std::thread([h]() { h->worker_loop(); });
+        h->slots.resize(num_slots);
+        if (!h->records.empty()) {
+            h->crc_verified.reset(new std::atomic<uint8_t>[h->records.size()]);
+            for (size_t i = 0u; i < h->records.size(); ++i) {
+                h->crc_verified[i].store(0u, std::memory_order_relaxed);
+            }
+        }
+        if (max_raw > 0ull) {
+            for (uint32_t s = 0u; s < num_slots; ++s) {
+                h->slots[s].buf = static_cast<uint8_t*>(nexus::io::aligned_alloc_page(static_cast<size_t>(max_raw), 64u));
+                if (!h->slots[s].buf) {
+                    delete h;
+                    return nullptr;
+                }
+            }
+        }
+        if (num_scratches > 0u) {
+            h->comp_scratches.assign(num_scratches, nullptr);
+            h->comp_scratch_busy.assign(num_scratches, 0u);
+            for (uint32_t k = 0u; k < num_scratches; ++k) {
+                h->comp_scratches[k] = static_cast<uint8_t*>(nexus::io::aligned_alloc_page(static_cast<size_t>(max_comp_disk), 64u));
+                if (!h->comp_scratches[k]) {
+                    delete h;
+                    return nullptr;
+                }
+            }
+        }
+        h->stats.ram_bytes_current = ring_total;
+        h->stats.ram_bytes_peak = ring_total;
+        h->stats.ram_budget_bytes = max_ram_bytes;
+        h->stats.slab_disk_bytes = sum_disk;
+        h->stats.slab_raw_bytes = sum_raw;
+        h->stats.num_records = hdr.num_records;
+
+        h->workers.reserve(io_threads);
+        for (uint32_t t = 0u; t < io_threads; ++t) {
+            h->workers.emplace_back([h]() { h->worker_loop(); });
+        }
     } catch (...) {
         delete h;
         return nullptr;
     }
     return h;
+}
+
+}  // namespace
+
+NEXUS_API NexusLayerStreamer* nexus_layer_streamer_open(
+    const char* slab_path_utf8,
+    uint64_t max_ram_bytes,
+    int32_t enable_hot_cache
+) {
+    return open_streamer_impl(slab_path_utf8, max_ram_bytes, 2u, 1u, 1, enable_hot_cache != 0);
+}
+
+NEXUS_API NexusLayerStreamer* nexus_layer_streamer_open_ex(
+    const char* path,
+    uint64_t ram_budget_bytes,
+    uint32_t num_slots,
+    uint32_t io_threads,
+    int32_t verify_crc
+) {
+    return open_streamer_impl(path, ram_budget_bytes, num_slots, io_threads, verify_crc, true);
 }
 
 NEXUS_API int32_t nexus_layer_streamer_prefetch(NexusLayerStreamer* h, uint64_t record_id) {
@@ -1334,6 +1440,45 @@ NEXUS_API int32_t nexus_layer_streamer_acquire(
         if (sl.refcount != 0u) return nullptr;
         if (h->hot_cache.find(record_id) != h->hot_cache.end()) return nullptr;
         const bool is_pinned = (desc.flags & NEXUS_LAYER_REC_FLAG_PINNED_HINT) != 0u;
+
+        // O(1) pointer swap (zero memcpy!) when ring_slot_bytes fits in hot_budget_bytes.
+        if (h->ring_slot_bytes > 0ull && h->ring_slot_bytes <= h->hot_budget_bytes) {
+            uint8_t* recycled_buf = nullptr;
+            if (h->evict_hot_for_locked(h->ring_slot_bytes, is_pinned, h->ring_slot_bytes, &recycled_buf)) {
+                uint8_t* replacement = recycled_buf
+                    ? recycled_buf
+                    : static_cast<uint8_t*>(nexus::io::aligned_alloc_page(static_cast<size_t>(h->ring_slot_bytes), 64u));
+                if (replacement) {
+                    uint8_t* hbuf = sl.buf;
+                    sl.buf = replacement;
+                    // Clear ring slot ownership since HotEntry now owns hbuf.
+                    sl.state = NexusLayerStreamer::SlotState::Empty;
+                    sl.last_error = NEXUS_LAYER_OK;
+                    sl.record_id = 0ull;
+                    sl.record_index = std::numeric_limits<uint32_t>::max();
+                    sl.is_prefetch = false;
+                    sl.last_access_seq = h->access_seq++;
+
+                    NexusLayerStreamer::HotEntry entry{};
+                    entry.buf = hbuf;
+                    entry.record_id = record_id;
+                    entry.record_index = rec_idx;
+                    entry.raw_bytes = desc.raw_bytes;
+                    entry.alloc_bytes = h->ring_slot_bytes;
+                    entry.dtype_tag = desc.dtype_tag;
+                    entry.rows = desc.rows;
+                    entry.cols = desc.cols;
+                    entry.refcount = 1u;
+                    entry.last_access_seq = h->access_seq++;
+                    entry.pinned_hint = is_pinned;
+                    h->hot_cache.emplace(record_id, entry);
+                    h->update_ram_locked(h->hot_bytes_used + h->ring_slot_bytes);
+                    return hbuf;
+                }
+            }
+        }
+
+        // Heterogeneous tight-budget fallback (only when raw_bytes fits but ring_slot_bytes does not).
         if (!h->evict_hot_for_locked(desc.raw_bytes, is_pinned)) {
             return nullptr;
         }
@@ -1346,6 +1491,7 @@ NEXUS_API int32_t nexus_layer_streamer_acquire(
         entry.record_id = record_id;
         entry.record_index = rec_idx;
         entry.raw_bytes = desc.raw_bytes;
+        entry.alloc_bytes = desc.raw_bytes;
         entry.dtype_tag = desc.dtype_tag;
         entry.rows = desc.rows;
         entry.cols = desc.cols;
@@ -1501,6 +1647,30 @@ NEXUS_API int32_t nexus_layer_streamer_acquire(
     sl.refcount += 1u;
     fill_meta((desc.raw_bytes == 0ull) ? static_cast<const void*>("") : sl.buf);
     h->cv.notify_all();
+    return NEXUS_LAYER_OK;
+}
+
+NEXUS_API int32_t nexus_layer_streamer_acquire_ptr(
+    NexusLayerStreamer* h,
+    uint64_t record_id,
+    const uint8_t** out_ptr,
+    uint64_t* out_bytes,
+    int32_t* out_dtype
+) {
+    if (!h || !out_ptr) return NEXUS_LAYER_ERR_INVALID_ARG;
+    const void* raw_p = nullptr;
+    uint64_t raw_b = 0ull;
+    uint32_t dtype_u = 0u;
+    const int32_t rc = nexus_layer_streamer_acquire(h, record_id, &raw_p, &raw_b, &dtype_u, nullptr, nullptr);
+    if (rc != NEXUS_LAYER_OK) {
+        *out_ptr = nullptr;
+        if (out_bytes) *out_bytes = 0ull;
+        if (out_dtype) *out_dtype = 0;
+        return rc;
+    }
+    *out_ptr = static_cast<const uint8_t*>(raw_p);
+    if (out_bytes) *out_bytes = raw_b;
+    if (out_dtype) *out_dtype = static_cast<int32_t>(dtype_u);
     return NEXUS_LAYER_OK;
 }
 

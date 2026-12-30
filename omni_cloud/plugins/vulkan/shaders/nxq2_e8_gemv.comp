@@ -1,0 +1,71 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint add_to_y;
+} pc;
+
+layout(std430, binding = 0) readonly buffer Weights { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer InputX  { float x_vals[]; };
+layout(std430, binding = 2) buffer OutputY          { float y_vals[]; };
+layout(std430, binding = 3) readonly buffer E8Lut   { uint e8_words[]; };
+
+shared float partial[8];
+
+uint read_byte(uint byte_off) {
+    uint w = w_words[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+int unpack_i8(uint word, uint byte_i) {
+    int v = int((word >> (byte_i << 3u)) & 0xFFu);
+    return (v >= 128) ? (v - 256) : v;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    if (row >= pc.N || m >= pc.M) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    uint nb = pc.K >> 5u;
+    uint row_base = row * nb * 10u;
+    uint x_base = m * pc.K;
+    float acc = 0.0;
+    for (uint b = lane; b < nb; b += 64u) {
+        uint bp = row_base + b * 10u;
+        uint d_bits = read_byte(bp) | (read_byte(bp + 1u) << 8u);
+        float d = unpackHalf2x16(d_bits).x * (1.0 / 64.0);
+        uint col0 = b << 5u;
+        float blk = 0.0;
+        for (uint sub = 0u; sub < 4u; ++sub) {
+            uint idx1 = read_byte(bp + 2u + sub * 2u);
+            uint idx2 = read_byte(bp + 3u + sub * 2u);
+            uint c1_lo = e8_words[idx1 * 2u];
+            uint c1_hi = e8_words[idx1 * 2u + 1u];
+            uint c2_lo = e8_words[(256u + idx2) * 2u];
+            uint c2_hi = e8_words[(256u + idx2) * 2u + 1u];
+            uint c0 = col0 + sub * 8u;
+            for (uint k = 0u; k < 4u; ++k) {
+                float w0 = float(unpack_i8(c1_lo, k) + unpack_i8(c2_lo, k));
+                float w1 = float(unpack_i8(c1_hi, k) + unpack_i8(c2_hi, k));
+                blk += w0 * x_vals[x_base + c0 + k];
+                blk += w1 * x_vals[x_base + c0 + k + 4u];
+            }
+        }
+        acc += d * blk;
+    }
+    float total = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) partial[gl_SubgroupID] = total;
+    barrier();
+    if (lane == 0u) {
+        float sum = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[s];
+        uint yi = m * pc.N + row;
+        y_vals[yi] = (pc.add_to_y != 0u) ? (y_vals[yi] + sum) : sum;
+    }
+}

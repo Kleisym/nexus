@@ -17,6 +17,7 @@ Provides:
 
 from __future__ import annotations
 
+import ctypes
 import functools
 import hashlib
 import hmac
@@ -40,6 +41,19 @@ _NXAC_MAGIC = b"NXAC"
 _NXAC_VERSION = 1
 _NXAC_HDR = struct.Struct("<4sBBHIIII")
 assert _NXAC_HDR.size == 24, f"Expected 24-byte NXAC header, got {_NXAC_HDR.size}"
+
+# Compact 32-byte binary RPC frame header for keep-alive TCP supercluster RPC.
+# magic(4s), op(u8), mode_id(u8), flags(u16), stage_id(i32),
+# layer_start_or_exec(u32), layer_end_or_us(u32), seq_or_disk_bytes(u64), pkt_len(u32).
+_NXR2_MAGIC = b"NXR2"
+_NXR2_HDR = struct.Struct("<4sBBHiIIQI")
+assert _NXR2_HDR.size == 32, f"Expected 32-byte NXR2 header, got {_NXR2_HDR.size}"
+_NXR2_OP_REQ = 1
+_NXR2_OP_RESP_OK = 2
+_NXR2_OP_RESP_ERR = 3
+_NXR2_FLAG_NVME = 1 << 0
+_NXR2_FLAG_DELTA_RESET = 1 << 1
+_NXR2_FLAG_KEEP_ALIVE = 1 << 2
 
 _NXAC_TAG_BYTES = 16
 _FLAG_WAS_1D = 1 << 0
@@ -122,6 +136,229 @@ def _get_native_ffi() -> Any:
         return ffi
     except Exception:
         return None
+
+
+_V48_WIRE_LOCK = threading.Lock()
+_V48_WIRE_PROBED = False
+_V48_WIRE_LIB_ID = 0
+_V48_FN_WIRE_PACK = None
+_V48_FN_WIRE_UNPACK = None
+
+
+def _get_v48_wire_c_fns() -> tuple[Any, Any]:
+    global _V48_WIRE_PROBED, _V48_WIRE_LIB_ID, _V48_FN_WIRE_PACK, _V48_FN_WIRE_UNPACK
+    ffi = _get_native_ffi()
+    if ffi is None:
+        return None, None
+    loader = (
+        getattr(ffi, "_load_core_lib", None)
+        or getattr(ffi, "_get_core_lib", None)
+        or getattr(ffi, "load_core_lib", None)
+    )
+    lib = loader() if callable(loader) else None
+    if lib is None:
+        return None, None
+    lid = id(lib)
+    if _V48_WIRE_PROBED and _V48_WIRE_LIB_ID == lid:
+        return _V48_FN_WIRE_PACK, _V48_FN_WIRE_UNPACK
+    with _V48_WIRE_LOCK:
+        if _V48_WIRE_PROBED and _V48_WIRE_LIB_ID == lid:
+            return _V48_FN_WIRE_PACK, _V48_FN_WIRE_UNPACK
+        fn_p = getattr(lib, "nexus_wire_pack_f32", None)
+        if fn_p is not None:
+            fn_p.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_float,
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint64,
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            fn_p.restype = ctypes.c_int32
+        fn_u = getattr(lib, "nexus_wire_unpack_f32", None)
+        if fn_u is not None:
+            fn_u.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            fn_u.restype = ctypes.c_int32
+        _V48_FN_WIRE_PACK = fn_p
+        _V48_FN_WIRE_UNPACK = fn_u
+        _V48_WIRE_LIB_ID = lid
+        _V48_WIRE_PROBED = True
+        return _V48_FN_WIRE_PACK, _V48_FN_WIRE_UNPACK
+
+
+def _wire_pack_max_bytes(rows: int, cols: int, mode_id: int) -> int:
+    hdr_tag = _NXAC_HDR.size + _NXAC_TAG_BYTES
+    n_groups = (cols + _GROUP_SIZE - 1) // _GROUP_SIZE
+    n_blocks = rows * n_groups
+    if mode_id == _MODE_FP32:
+        return hdr_tag + rows * cols * 4
+    if mode_id == _MODE_BF16:
+        return hdr_tag + rows * cols * 2
+    if mode_id == _MODE_INT8_G32:
+        return hdr_tag + rows * (n_groups * 2 + cols)
+    if mode_id == _MODE_FWHT_NXQ4:
+        return hdr_tag + n_blocks * _NXQ4_BLOCK_BYTES
+    if mode_id == _MODE_FWHT_E8:
+        return hdr_tag + n_blocks * _NXQ2_E8_BLOCK_BYTES
+    mask_len = (n_blocks + 7) // 8
+    blk_b = _NXQ4_BLOCK_BYTES if mode_id == _MODE_FWHT_NXQ4_DELTA else _NXQ2_E8_BLOCK_BYTES
+    return hdr_tag + 4 + mask_len + n_blocks * blk_b
+
+
+def _v48_wire_pack(
+    arr2d: np.ndarray,
+    mode_id: int,
+    *,
+    prev2d: np.ndarray | None = None,
+    delta_rms_thresh: float = 0.02,
+    seq_id: int = 0,
+    mac_key: bytes,
+) -> bytes | None:
+    """Native C++20 NXAC wire encoder (exact byte + 32B-key BLAKE2b-128 parity)."""
+    if len(mac_key) != 32:
+        return None
+    key_arg = None if mac_key == _DEFAULT_MAC_KEY else mac_key
+    ffi = _get_native_ffi()
+    wrapper = getattr(ffi, "wire_pack_f32", None) if ffi is not None else None
+    if callable(wrapper):
+        try:
+            res = wrapper(
+                arr2d,
+                int(mode_id),
+                prev=prev2d,
+                delta_rms_thresh=float(delta_rms_thresh),
+                seq_id=int(seq_id) & 0xFFFFFFFF,
+                key=key_arg,
+            )
+            if isinstance(res, tuple) and len(res) >= 1 and isinstance(res[0], (bytes, bytearray, memoryview)):
+                return bytes(res[0])
+        except Exception:
+            pass
+    fn_p, _ = _get_v48_wire_c_fns()
+    if fn_p is None:
+        return None
+    rows, cols = int(arr2d.shape[0]), int(arr2d.shape[1])
+    cap = _wire_pack_max_bytes(rows, cols, mode_id)
+    out_buf = ctypes.create_string_buffer(cap)
+    out_bytes = ctypes.c_uint64(0)
+    out_flags = ctypes.c_uint32(0)
+    key_ptr = None
+    key_buf = None
+    if key_arg is not None:
+        key_buf = ctypes.create_string_buffer(key_arg, 32)
+        key_ptr = ctypes.cast(key_buf, ctypes.c_void_p)
+    rc = int(
+        fn_p(
+            ctypes.c_void_p(arr2d.ctypes.data) if arr2d.size > 0 else None,
+            ctypes.c_void_p(prev2d.ctypes.data) if (prev2d is not None and prev2d.size > 0) else None,
+            ctypes.c_uint32(rows),
+            ctypes.c_uint32(cols),
+            ctypes.c_uint32(mode_id),
+            ctypes.c_float(delta_rms_thresh),
+            ctypes.c_uint64(int(seq_id) & 0xFFFFFFFF),
+            key_ptr,
+            ctypes.cast(out_buf, ctypes.c_void_p),
+            ctypes.c_uint64(cap),
+            ctypes.byref(out_bytes),
+            ctypes.byref(out_flags),
+        )
+    )
+    if rc != 0:
+        return None
+    return out_buf.raw[: int(out_bytes.value)]
+
+
+def _v48_wire_unpack(
+    pkt_bytes: bytes | memoryview,
+    *,
+    rows: int,
+    cols: int,
+    prev2d: np.ndarray | None = None,
+    mac_key: bytes,
+) -> tuple[int, np.ndarray | None, int, int, int]:
+    """Native C++20 NXAC wire decoder.
+
+    Returns (rc, arr2d, mode_id, seq_id, flags); rc==99 means native unavailable/fallback.
+    """
+    if len(mac_key) != 32:
+        return 99, None, 0, 0, 0
+    key_arg = None if mac_key == _DEFAULT_MAC_KEY else mac_key
+    ffi = _get_native_ffi()
+    wrapper = getattr(ffi, "wire_unpack_f32", None) if ffi is not None else None
+    if callable(wrapper):
+        try:
+            pkt_b = bytes(pkt_bytes)
+            res = wrapper(
+                pkt_b,
+                prev=prev2d,
+                key=key_arg,
+                max_rows=int(rows),
+                max_cols=int(cols),
+            )
+            if isinstance(res, tuple) and len(res) >= 4 and isinstance(res[0], np.ndarray):
+                arr_out, m_id, s_id, flg = res[0], int(res[1]), int(res[2]), int(res[3])
+                return 0, arr_out.reshape(rows, cols), m_id, s_id, flg
+        except ValueError as exc:
+            msg = str(exc)
+            if "BLAKE2b-128" in msg or "MAC" in msg or "rc=-2" in msg:
+                return -2, None, 0, 0, 0
+            if "prev_f32" in msg or "rc=-5" in msg:
+                return -5, None, 0, 0, 0
+        except Exception:
+            pass
+    _, fn_u = _get_v48_wire_c_fns()
+    if fn_u is None:
+        return 99, None, 0, 0, 0
+    pkt_b = pkt_bytes if isinstance(pkt_bytes, bytes) else bytes(pkt_bytes)
+    out_arr = np.empty((rows, cols), dtype=np.float32)
+    out_r = ctypes.c_uint32(0)
+    out_c = ctypes.c_uint32(0)
+    out_m = ctypes.c_uint32(0)
+    out_seq = ctypes.c_uint64(0)
+    out_flg = ctypes.c_uint32(0)
+    key_ptr = None
+    key_buf = None
+    if key_arg is not None:
+        key_buf = ctypes.create_string_buffer(key_arg, 32)
+        key_ptr = ctypes.cast(key_buf, ctypes.c_void_p)
+    rc = int(
+        fn_u(
+            ctypes.c_char_p(pkt_b),
+            ctypes.c_uint64(len(pkt_b)),
+            ctypes.c_void_p(prev2d.ctypes.data) if (prev2d is not None and prev2d.size > 0) else None,
+            key_ptr,
+            ctypes.c_void_p(out_arr.ctypes.data) if out_arr.size > 0 else None,
+            ctypes.c_uint32(rows),
+            ctypes.c_uint32(cols),
+            ctypes.byref(out_r),
+            ctypes.byref(out_c),
+            ctypes.byref(out_m),
+            ctypes.byref(out_seq),
+            ctypes.byref(out_flg),
+        )
+    )
+    if rc != 0:
+        return rc, None, 0, 0, 0
+    return 0, out_arr, int(out_m.value), int(out_seq.value), int(out_flg.value)
 
 _DEFAULT_MAC_KEY = hashlib.blake2b(b"nexus.cloud.supercluster.nxac.v1", digest_size=32).digest()
 
@@ -791,6 +1028,23 @@ class ActivationWireCodec:
                 raise ValueError(f"ActivationWireCodec expects 1D or 2D prev_f32, got shape {parr.shape}")
 
         rows, cols = int(cur2d.shape[0]), int(cur2d.shape[1])
+        mac_key = (
+            _normalize_mac_key(key)
+            if key is not None
+            else (self_or_none.key if self_or_none is not None else _DEFAULT_MAC_KEY)
+        )
+        if not (flags & _FLAG_WAS_1D) and float(abs_tol) == 1e-5 and float(skip_tol) > 0.0:
+            nat_pkt = _v48_wire_pack(
+                cur2d,
+                mode_id,
+                prev2d=prev2d,
+                delta_rms_thresh=float(skip_tol),
+                seq_id=int(seq) & 0xFFFFFFFF,
+                mac_key=mac_key,
+            )
+            if nat_pkt is not None:
+                return nat_pkt
+
         if mode_id == _MODE_FWHT_E8_DELTA:
             payload, _n_act, _n_blk, is_keyframe = _encode_fwht_e8_delta(
                 cur2d,
@@ -808,11 +1062,6 @@ class ActivationWireCodec:
         if is_keyframe:
             flags |= _FLAG_DELTA_KEYFRAME
 
-        mac_key = (
-            _normalize_mac_key(key)
-            if key is not None
-            else (self_or_none.key if self_or_none is not None else _DEFAULT_MAC_KEY)
-        )
         hdr = _NXAC_HDR.pack(
             _NXAC_MAGIC,
             _NXAC_VERSION,
@@ -846,6 +1095,73 @@ class ActivationWireCodec:
             if key is not None
             else (self_or_none.key if self_or_none is not None else _DEFAULT_MAC_KEY)
         )
+        if len(mac_key) == 32:
+            hdr_magic, hdr_ver, hdr_mode, hdr_flags, hdr_rows, hdr_cols, hdr_plen, hdr_seq = _NXAC_HDR.unpack_from(buf, 0)
+            if (
+                hdr_magic == _NXAC_MAGIC
+                and hdr_ver == _NXAC_VERSION
+                and hdr_mode <= 6
+                and _NXAC_HDR.size + hdr_plen + _NXAC_TAG_BYTES == len(buf)
+            ):
+                prev2d_nat: np.ndarray | None = None
+                shape_err: str | None = None
+                if hdr_mode in (_MODE_FWHT_NXQ4_DELTA, _MODE_FWHT_E8_DELTA) and prev_f32 is not None and not (hdr_flags & _FLAG_DELTA_KEYFRAME):
+                    parr = np.ascontiguousarray(prev_f32, dtype=np.float32)
+                    if hdr_flags & _FLAG_WAS_1D:
+                        if parr.ndim != 1 or parr.shape[0] != hdr_cols:
+                            shape_err = f"Delta prev_f32 shape mismatch: got {parr.shape}, expected ({hdr_cols},)"
+                        else:
+                            prev2d_nat = parr.reshape(1, hdr_cols)
+                    else:
+                        if parr.ndim != 2 or parr.shape != (hdr_rows, hdr_cols):
+                            shape_err = f"Delta prev_f32 shape mismatch: got {parr.shape}, expected {(hdr_rows, hdr_cols)}"
+                        else:
+                            prev2d_nat = parr
+                if shape_err is None:
+                    rc_u, arr2d_nat, m_id_u, seq_u, flg_u = _v48_wire_unpack(
+                        buf, rows=int(hdr_rows), cols=int(hdr_cols), prev2d=prev2d_nat, mac_key=mac_key
+                    )
+                    if rc_u == -2:
+                        raise ValueError("BLAKE2b-128 MAC mismatch")
+                    if rc_u == -5:
+                        raise ValueError("Delta packet requires prev_f32 when keyframe flag is unset")
+                    if rc_u == 0 and arr2d_nat is not None:
+                        mode_name_u = _MODE_ID_TO_NAME[m_id_u]
+                        out_u = arr2d_nat.reshape(hdr_cols) if (flg_u & _FLAG_WAS_1D) else arr2d_nat
+                        raw_fp32_bytes = int(hdr_rows) * int(hdr_cols) * 4
+                        meta_u: dict[str, Any] = {
+                            "version": int(hdr_ver),
+                            "mode": mode_name_u,
+                            "mode_id": int(m_id_u),
+                            "flags": int(flg_u),
+                            "rows": int(hdr_rows),
+                            "cols": int(hdr_cols),
+                            "seq": int(seq_u),
+                            "payload_bytes": int(hdr_plen),
+                            "wire_bytes": int(len(buf)),
+                            "raw_fp32_bytes": int(raw_fp32_bytes),
+                            "compression_ratio": (
+                                float(raw_fp32_bytes) / float(max(1, hdr_plen)) if raw_fp32_bytes > 0 else 1.0
+                            ),
+                            "wire_compression_ratio": (
+                                float(raw_fp32_bytes) / float(max(1, len(buf))) if raw_fp32_bytes > 0 else 1.0
+                            ),
+                            "mac_algorithm": "BLAKE2b-128",
+                        }
+                        if m_id_u in (_MODE_FWHT_NXQ4_DELTA, _MODE_FWHT_E8_DELTA) and hdr_plen >= 4:
+                            (n_act_u,) = struct.unpack_from("<I", buf, _NXAC_HDR.size)
+                            n_blk_u = int(hdr_rows) * ((int(hdr_cols) + _GROUP_SIZE - 1) // _GROUP_SIZE)
+                            skip_ratio_u = (1.0 - float(n_act_u) / float(n_blk_u)) if n_blk_u > 0 else 0.0
+                            meta_u.update(
+                                {
+                                    "is_keyframe": bool(flg_u & _FLAG_DELTA_KEYFRAME),
+                                    "n_active": int(n_act_u),
+                                    "n_blocks": int(n_blk_u),
+                                    "delta_skip_ratio": round(skip_ratio_u, 6),
+                                }
+                            )
+                        return out_u, meta_u
+
         body = buf[:-_NXAC_TAG_BYTES]
         got_tag = bytes(buf[-_NXAC_TAG_BYTES:])
         expected_tag = _compute_mac(body, mac_key)
@@ -977,6 +1293,23 @@ class ActivationWireCodec:
             raise ValueError(f"ActivationWireCodec expects 1D or 2D array, got shape {arr.shape}")
 
         rows, cols = int(arr2d.shape[0]), int(arr2d.shape[1])
+        mac_key = (
+            _normalize_mac_key(key)
+            if key is not None
+            else (self_or_none.key if self_or_none is not None else _DEFAULT_MAC_KEY)
+        )
+        if not (flags & _FLAG_WAS_1D):
+            nat_pkt = _v48_wire_pack(
+                arr2d,
+                mode_id,
+                prev2d=None,
+                delta_rms_thresh=0.02,
+                seq_id=int(seq) & 0xFFFFFFFF,
+                mac_key=mac_key,
+            )
+            if nat_pkt is not None:
+                return nat_pkt
+
         if mode_id == _MODE_FP32:
             payload = arr2d.astype("<f4", copy=False).tobytes()
         elif mode_id == _MODE_BF16:
@@ -988,11 +1321,6 @@ class ActivationWireCodec:
         else:
             payload = _encode_int8_g32(arr2d)
 
-        mac_key = (
-            _normalize_mac_key(key)
-            if key is not None
-            else (self_or_none.key if self_or_none is not None else _DEFAULT_MAC_KEY)
-        )
         hdr = _NXAC_HDR.pack(
             _NXAC_MAGIC,
             _NXAC_VERSION,
@@ -1284,7 +1612,7 @@ def _layer_forward_f32(h: np.ndarray, w1: np.ndarray, w2: np.ndarray) -> np.ndar
 
 
 class _DiskSlabStore:
-    """Contiguous on-disk FP32 layer weight slab for real on-demand streaming."""
+    """Contiguous on-disk FP32 layer weight slab with a persistent read handle."""
 
     def __init__(
         self,
@@ -1297,6 +1625,8 @@ class _DiskSlabStore:
         self.owns_dir = owns_dir
         self.slab_path = os.path.join(slab_dir, "nexus_supercluster_weights.slab")
         self._offsets: list[tuple[int, int, tuple[int, int], int, int, tuple[int, int]]] = []
+        self._io_lock = threading.Lock()
+        self._fh: Any = None
         os.makedirs(slab_dir, exist_ok=True)
         pos = 0
         with open(self.slab_path, "wb") as f:
@@ -1313,27 +1643,52 @@ class _DiskSlabStore:
                 pos += len(b2)
                 self._offsets.append((off1, len(b1), w1_c.shape, off2, len(b2), w2_c.shape))
         self.total_bytes = pos
+        self._fh = open(self.slab_path, "rb")
 
     def layer_nbytes(self, layer_id: int) -> int:
         _o1, n1, _s1, _o2, n2, _s2 = self._offsets[layer_id]
         return n1 + n2
 
+    @staticmethod
+    def _read_exact_into(fh: Any, dst_u8: memoryview, expected: int) -> None:
+        got = 0
+        while got < expected:
+            n = fh.readinto(dst_u8[got:])
+            if not n:
+                raise IOError(f"Short read from weight slab: got {got}/{expected} bytes")
+            got += n
+
     def read_layer(self, layer_id: int) -> tuple[np.ndarray, np.ndarray, int]:
         o1, n1, s1, o2, n2, s2 = self._offsets[layer_id]
-        with open(self.slab_path, "rb") as f:
-            f.seek(o1)
-            b1 = f.read(n1)
-            f.seek(o2)
-            b2 = f.read(n2)
-        if len(b1) != n1 or len(b2) != n2:
-            raise IOError(f"Short read from weight slab for layer {layer_id}")
-        w1 = np.frombuffer(b1, dtype="<f4").reshape(s1).astype(np.float32, copy=True)
-        w2 = np.frombuffer(b2, dtype="<f4").reshape(s2).astype(np.float32, copy=True)
-        return w1, w2, n1 + n2
+        w1 = np.empty(s1, dtype="<f4")
+        w2 = np.empty(s2, dtype="<f4")
+        with self._io_lock:
+            fh = self._fh
+            if fh is None:
+                raise IOError("Weight slab handle is closed")
+            fh.seek(o1)
+            self._read_exact_into(fh, memoryview(w1).cast("B"), n1)
+            fh.seek(o2)
+            self._read_exact_into(fh, memoryview(w2).cast("B"), n2)
+        return w1.astype(np.float32, copy=False), w2.astype(np.float32, copy=False), n1 + n2
 
     def close(self) -> None:
+        with self._io_lock:
+            fh = self._fh
+            self._fh = None
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
         if self.owns_dir and os.path.isdir(self.slab_dir):
             shutil.rmtree(self.slab_dir, ignore_errors=True)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -1359,6 +1714,49 @@ def _send_framed_rpc(
     frame = _FRAME_LEN.pack(len(meta_bytes)) + meta_bytes + _FRAME_LEN.pack(len(pkt)) + pkt
     sock.sendall(frame)
     return len(frame)
+
+
+def _send_nxr2_rpc(
+    sock: socket.socket,
+    *,
+    op: int,
+    mode_id: int,
+    flags: int,
+    stage_id: int,
+    arg0: int,
+    arg1: int,
+    arg64: int,
+    payload: bytes,
+) -> int:
+    hdr = _NXR2_HDR.pack(
+        _NXR2_MAGIC,
+        int(op) & 0xFF,
+        int(mode_id) & 0xFF,
+        int(flags) & 0xFFFF,
+        int(stage_id),
+        int(arg0) & 0xFFFFFFFF,
+        int(arg1) & 0xFFFFFFFF,
+        int(arg64) & 0xFFFFFFFFFFFFFFFF,
+        len(payload),
+    )
+    sock.sendall(hdr + payload if len(payload) <= 65536 else hdr)
+    if len(payload) > 65536:
+        sock.sendall(payload)
+    return _NXR2_HDR.size + len(payload)
+
+
+def _recv_exact_or_eof(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray(n)
+    mv = memoryview(buf)
+    got = 0
+    while got < n:
+        chunk = sock.recv_into(mv[got:])
+        if chunk == 0:
+            if got == 0:
+                return b""
+            raise EOFError(f"Unexpected EOF after {got}/{n} bytes")
+        got += chunk
+    return bytes(buf)
 
 
 def _recv_framed_rpc(sock: socket.socket) -> tuple[dict[str, Any], bytes, int]:
@@ -1395,6 +1793,7 @@ class _SuperClusterWorker:
         self._stop_event = threading.Event()
         self._listen_sock: socket.socket | None = None
         self._active_socks: set[socket.socket] = set()
+        self._conn_threads: set[threading.Thread] = set()
         self._thread: threading.Thread | None = None
         self._delta_in_prev: dict[int, np.ndarray] = {}
         self._delta_out_prev: dict[int, np.ndarray] = {}
@@ -1457,96 +1856,197 @@ class _SuperClusterWorker:
             conn.settimeout(5.0)
             with self._lock:
                 self._active_socks.add(conn)
-            try:
-                self._handle_conn(conn)
-            finally:
-                with self._lock:
-                    self._active_socks.discard(conn)
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-
-    def _handle_conn(self, conn: socket.socket) -> None:
-        try:
-            meta, pkt, _n = _recv_framed_rpc(conn)
-            t0 = time.perf_counter()
-            stage_id = int(meta.get("stage_id", -1))
-            delta_reset = bool(meta.get("delta_reset", False))
-            with self._lock:
-                prev_in = None if delta_reset else self._delta_in_prev.get(stage_id)
-            x_in, in_meta = ActivationWireCodec.decode_delta(pkt, prev_f32=prev_in, key=self.mac_key)
-            layer_start = int(meta["layer_start"])
-            layer_end = int(meta["layer_end"])
-            mode = str(meta.get("compression") or in_meta["mode"]).strip().lower()
-            seq = int(meta.get("seq", in_meta["seq"]))
-            force_disk = bool(meta.get("nvme_stream", False))
-
-            if delta_reset:
-                with self._lock:
-                    self._delta_in_prev.pop(stage_id, None)
-                    self._delta_out_prev.pop(stage_id, None)
-
-            h = x_in
-            disk_bytes = 0
-            for layer_id in range(layer_start, layer_end):
-                cached = None if force_disk else self._resident.get(layer_id)
-                if cached is not None:
-                    w1, w2 = cached
-                else:
-                    w1, w2, n_read = self.slab_store.read_layer(layer_id)
-                    disk_bytes += n_read
-                h = _layer_forward_f32(h, w1, w2)
-
-            resp_skip_ratio: float | None = None
-            if mode in _DELTA_MODES:
-                with self._lock:
-                    prev_out = None if delta_reset else self._delta_out_prev.get(stage_id)
-                if prev_out is not None and prev_out.shape != h.shape:
-                    prev_out = None
-                out_pkt = ActivationWireCodec.encode_delta(
-                    h, prev_out, key=self.mac_key, seq=seq, mode=mode
-                )
-                with self._lock:
-                    self._delta_in_prev[stage_id] = x_in.copy()
-                    self._delta_out_prev[stage_id] = h.copy()
-                if "delta_skip_ratio" in in_meta:
-                    resp_skip_ratio = float(in_meta["delta_skip_ratio"])
-            else:
-                out_pkt = ActivationWireCodec.encode(h, mode=mode, key=self.mac_key, seq=seq)
-                with self._lock:
-                    self._delta_in_prev.pop(stage_id, None)
-                    self._delta_out_prev.pop(stage_id, None)
-
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            with self._lock:
-                self.bytes_streamed_from_disk += disk_bytes
-                self.ops_completed += 1
-            resp_meta: dict[str, Any] = {
-                "status": "ok",
-                "node_id": self.profile.node_id,
-                "stage_ms": elapsed_ms,
-                "bytes_from_disk": disk_bytes,
-                "layers_executed": max(0, layer_end - layer_start),
-            }
-            if resp_skip_ratio is not None:
-                resp_meta["delta_skip_ratio"] = resp_skip_ratio
-            resp_meta_bytes = json.dumps(resp_meta, separators=(",", ":")).encode("utf-8")
-            conn.sendall(
-                b"\x00"
-                + _FRAME_LEN.pack(len(resp_meta_bytes))
-                + resp_meta_bytes
-                + _FRAME_LEN.pack(len(out_pkt))
-                + out_pkt
+            ct = threading.Thread(
+                target=self._serve_conn,
+                args=(conn,),
+                name=f"nx-sc-c-{self.profile.node_id}",
+                daemon=True,
             )
-        except Exception as exc:
-            if self._stop_event.is_set():
-                return
-            err_bytes = str(exc).encode("utf-8", errors="replace")[:256]
+            with self._lock:
+                self._conn_threads.add(ct)
+            ct.start()
+
+    def _serve_conn(self, conn: socket.socket) -> None:
+        try:
+            self._handle_conn(conn)
+        finally:
+            with self._lock:
+                self._active_socks.discard(conn)
+                self._conn_threads.discard(threading.current_thread())
             try:
-                conn.sendall(b"\x01" + _FRAME_LEN.pack(len(err_bytes)) + err_bytes)
+                conn.close()
             except OSError:
                 pass
+
+    def _execute_stage(
+        self,
+        *,
+        stage_id: int,
+        layer_start: int,
+        layer_end: int,
+        mode_override: str | None,
+        seq_override: int | None,
+        force_disk: bool,
+        delta_reset: bool,
+        pkt: bytes,
+    ) -> tuple[bytes, str, int, int, int, float, float | None]:
+        t0 = time.perf_counter()
+        with self._lock:
+            prev_in = None if delta_reset else self._delta_in_prev.get(stage_id)
+        x_in, in_meta = ActivationWireCodec.decode_delta(pkt, prev_f32=prev_in, key=self.mac_key)
+        mode = (mode_override or in_meta["mode"]).strip().lower()
+        seq = int(in_meta["seq"] if seq_override is None else seq_override)
+
+        if delta_reset:
+            with self._lock:
+                self._delta_in_prev.pop(stage_id, None)
+                self._delta_out_prev.pop(stage_id, None)
+
+        h = x_in
+        disk_bytes = 0
+        for layer_id in range(layer_start, layer_end):
+            cached = None if force_disk else self._resident.get(layer_id)
+            if cached is not None:
+                w1, w2 = cached
+            else:
+                w1, w2, n_read = self.slab_store.read_layer(layer_id)
+                disk_bytes += n_read
+            h = _layer_forward_f32(h, w1, w2)
+
+        resp_skip_ratio: float | None = None
+        if mode in _DELTA_MODES:
+            with self._lock:
+                prev_out = None if delta_reset else self._delta_out_prev.get(stage_id)
+            if prev_out is not None and prev_out.shape != h.shape:
+                prev_out = None
+            out_pkt = ActivationWireCodec.encode_delta(
+                h, prev_out, key=self.mac_key, seq=seq, mode=mode
+            )
+            with self._lock:
+                self._delta_in_prev[stage_id] = x_in.copy()
+                self._delta_out_prev[stage_id] = h.copy()
+            if "delta_skip_ratio" in in_meta:
+                resp_skip_ratio = float(in_meta["delta_skip_ratio"])
+        else:
+            out_pkt = ActivationWireCodec.encode(h, mode=mode, key=self.mac_key, seq=seq)
+            with self._lock:
+                self._delta_in_prev.pop(stage_id, None)
+                self._delta_out_prev.pop(stage_id, None)
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        with self._lock:
+            self.bytes_streamed_from_disk += disk_bytes
+            self.ops_completed += 1
+        layers_exec = max(0, layer_end - layer_start)
+        mode_id = _MODE_NAME_TO_ID.get(mode, _MODE_FP32)
+        return out_pkt, mode, mode_id, disk_bytes, layers_exec, elapsed_ms, resp_skip_ratio
+
+    def _handle_conn(self, conn: socket.socket) -> None:
+        while not self._stop_event.is_set():
+            try:
+                hdr4 = _recv_exact_or_eof(conn, 4)
+            except (socket.timeout,):
+                continue
+            except (OSError, EOFError):
+                return
+            if not hdr4:
+                return
+
+            if hdr4 == _NXR2_MAGIC:
+                stage_id = -1
+                try:
+                    rest = _recv_exact(conn, _NXR2_HDR.size - 4)
+                    _mg, op, mode_id, rflags, stage_id, l_start, l_end, seq_val, pkt_len = _NXR2_HDR.unpack(hdr4 + rest)
+                    if op != _NXR2_OP_REQ:
+                        raise ValueError(f"Unexpected NXR2 op: {op}")
+                    pkt = _recv_exact(conn, pkt_len)
+                    mode_name = _MODE_ID_TO_NAME.get(mode_id)
+                    out_pkt, _mode, out_mode_id, disk_b, layers_exec, elapsed_ms, _sr = self._execute_stage(
+                        stage_id=int(stage_id),
+                        layer_start=int(l_start),
+                        layer_end=int(l_end),
+                        mode_override=mode_name,
+                        seq_override=int(seq_val),
+                        force_disk=bool(rflags & _NXR2_FLAG_NVME),
+                        delta_reset=bool(rflags & _NXR2_FLAG_DELTA_RESET),
+                        pkt=pkt,
+                    )
+                    _send_nxr2_rpc(
+                        conn,
+                        op=_NXR2_OP_RESP_OK,
+                        mode_id=out_mode_id,
+                        flags=rflags,
+                        stage_id=int(stage_id),
+                        arg0=layers_exec,
+                        arg1=min(0xFFFFFFFF, int(elapsed_ms * 1000.0)),
+                        arg64=disk_b,
+                        payload=out_pkt,
+                    )
+                    if not (rflags & _NXR2_FLAG_KEEP_ALIVE):
+                        return
+                except Exception as exc:
+                    if self._stop_event.is_set():
+                        return
+                    err_bytes = str(exc).encode("utf-8", errors="replace")[:256]
+                    try:
+                        _send_nxr2_rpc(
+                            conn,
+                            op=_NXR2_OP_RESP_ERR,
+                            mode_id=0,
+                            flags=0,
+                            stage_id=int(stage_id),
+                            arg0=0,
+                            arg1=0,
+                            arg64=0,
+                            payload=err_bytes,
+                        )
+                    except OSError:
+                        return
+                    return
+            else:
+                # Legacy JSON header framing (single request/response compatibility).
+                try:
+                    meta_len = _FRAME_LEN.unpack(hdr4)[0]
+                    meta_bytes = _recv_exact(conn, meta_len)
+                    pkt_len = _FRAME_LEN.unpack(_recv_exact(conn, 4))[0]
+                    pkt = _recv_exact(conn, pkt_len)
+                    meta = json.loads(meta_bytes.decode("utf-8"))
+                    out_pkt, _mode, _mid, disk_b, layers_exec, elapsed_ms, resp_skip_ratio = self._execute_stage(
+                        stage_id=int(meta.get("stage_id", -1)),
+                        layer_start=int(meta["layer_start"]),
+                        layer_end=int(meta["layer_end"]),
+                        mode_override=str(meta["compression"]) if meta.get("compression") else None,
+                        seq_override=int(meta["seq"]) if "seq" in meta else None,
+                        force_disk=bool(meta.get("nvme_stream", False)),
+                        delta_reset=bool(meta.get("delta_reset", False)),
+                        pkt=pkt,
+                    )
+                    resp_meta: dict[str, Any] = {
+                        "status": "ok",
+                        "node_id": self.profile.node_id,
+                        "stage_ms": elapsed_ms,
+                        "bytes_from_disk": disk_b,
+                        "layers_executed": layers_exec,
+                    }
+                    if resp_skip_ratio is not None:
+                        resp_meta["delta_skip_ratio"] = resp_skip_ratio
+                    resp_meta_bytes = json.dumps(resp_meta, separators=(",", ":")).encode("utf-8")
+                    conn.sendall(
+                        b"\x00"
+                        + _FRAME_LEN.pack(len(resp_meta_bytes))
+                        + resp_meta_bytes
+                        + _FRAME_LEN.pack(len(out_pkt))
+                        + out_pkt
+                    )
+                except Exception as exc:
+                    if self._stop_event.is_set():
+                        return
+                    err_bytes = str(exc).encode("utf-8", errors="replace")[:256]
+                    try:
+                        conn.sendall(b"\x01" + _FRAME_LEN.pack(len(err_bytes)) + err_bytes)
+                    except OSError:
+                        pass
+                return
 
     def kill(self) -> None:
         self._stop_event.set()
@@ -1556,6 +2056,7 @@ class _SuperClusterWorker:
             self._listen_sock = None
             conns = list(self._active_socks)
             self._active_socks.clear()
+            conn_threads = list(self._conn_threads)
         if srv is not None:
             try:
                 srv.close()
@@ -1574,6 +2075,10 @@ class _SuperClusterWorker:
         self._thread = None
         if thr is not None and thr.is_alive() and thr is not threading.current_thread():
             thr.join(timeout=2.0)
+        me = threading.current_thread()
+        for ct in conn_threads:
+            if ct is not me and ct.is_alive():
+                ct.join(timeout=1.0)
         self._resident.clear()
         self.resident_bytes = 0
 
@@ -1661,6 +2166,8 @@ class LocalCloudSuperCluster:
         }
 
         self._lock = threading.Lock()
+        self._sock_lock = threading.Lock()
+        self._sock_pool: dict[tuple[str, int], list[socket.socket]] = {}
         self._seq = 1
         self._started = False
         self._closed = False
@@ -1724,12 +2231,57 @@ class LocalCloudSuperCluster:
                 w.start()
             self._started = True
 
+    @staticmethod
+    def _close_sock(sock: socket.socket) -> None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _acquire_worker_socket(self, host: str, port: int) -> tuple[socket.socket, bool]:
+        key = (host, port)
+        with self._sock_lock:
+            bucket = self._sock_pool.get(key)
+            if bucket:
+                return bucket.pop(), True
+        sock = socket.create_connection((host, port), timeout=self.rpc_timeout_s)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.settimeout(self.rpc_timeout_s)
+        return sock, False
+
+    def _release_worker_socket(self, host: str, port: int, sock: socket.socket) -> None:
+        if self._closed:
+            self._close_sock(sock)
+            return
+        key = (host, port)
+        with self._sock_lock:
+            if self._closed:
+                self._close_sock(sock)
+                return
+            self._sock_pool.setdefault(key, []).append(sock)
+
+    def _evict_worker_sockets(self, host: str, port: int) -> None:
+        with self._sock_lock:
+            socks = self._sock_pool.pop((host, port), [])
+        for s in socks:
+            self._close_sock(s)
+
+    def _close_all_sockets(self) -> None:
+        with self._sock_lock:
+            all_socks = [s for bucket in self._sock_pool.values() for s in bucket]
+            self._sock_pool.clear()
+        for s in all_socks:
+            self._close_sock(s)
+
     def kill_worker(self, node_id: str) -> None:
         """Immediately shut down and close the specified worker's TCP listener."""
         worker = self.workers.get(node_id)
         if worker is None:
             raise KeyError(f"Unknown supercluster worker {node_id!r}")
+        port = worker.port
         worker.kill()
+        if port > 0:
+            self._evict_worker_sockets("127.0.0.1", port)
 
     def _call_worker_stage(
         self,
@@ -1757,31 +2309,78 @@ class LocalCloudSuperCluster:
         else:
             pkt = ActivationWireCodec.encode(x_f32, mode=mode, key=self.mac_key, seq=seq)
         raw_bytes = int(np.asarray(x_f32, dtype=np.float32).nbytes)
-        req_meta = {
-            "stage_id": stage.stage_id,
-            "layer_start": stage.layer_start,
-            "layer_end": stage.layer_end,
-            "compression": mode,
-            "seq": seq,
-            "nvme_stream": bool(stage.nvme_stream or self.force_nvme_stream),
-            "delta_reset": bool(delta_reset),
-        }
+        mode_id = _MODE_NAME_TO_ID[mode]
+        rflags = _NXR2_FLAG_KEEP_ALIVE
+        if stage.nvme_stream or self.force_nvme_stream:
+            rflags |= _NXR2_FLAG_NVME
+        if delta_reset:
+            rflags |= _NXR2_FLAG_DELTA_RESET
+
+        host = "127.0.0.1"
+        port = worker.port
         t0 = time.perf_counter()
-        with socket.create_connection(("127.0.0.1", worker.port), timeout=self.rpc_timeout_s) as sock:
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.settimeout(self.rpc_timeout_s)
-            tx_frame_bytes = _send_framed_rpc(sock, req_meta, pkt)
-            status_b = _recv_exact(sock, 1)
-            if status_b == b"\x01":
-                err_len = _FRAME_LEN.unpack(_recv_exact(sock, 4))[0]
-                err_msg = _recv_exact(sock, err_len).decode("utf-8", errors="replace")
-                raise RuntimeError(f"Worker {worker.profile.node_id} stage error: {err_msg}")
-            if status_b != b"\x00":
-                raise ConnectionError(f"Invalid response status byte from {worker.profile.node_id}: {status_b!r}")
-            resp_meta_len = _FRAME_LEN.unpack(_recv_exact(sock, 4))[0]
-            resp_meta = json.loads(_recv_exact(sock, resp_meta_len).decode("utf-8"))
-            resp_pkt_len = _FRAME_LEN.unpack(_recv_exact(sock, 4))[0]
-            resp_pkt = _recv_exact(sock, resp_pkt_len)
+        tx_frame_bytes = 0
+        rx_frame_bytes = 0
+        resp_pkt = b""
+        disk_bytes = 0
+        for attempt in range(2):
+            sock, reused = self._acquire_worker_socket(host, port)
+            try:
+                sock.settimeout(self.rpc_timeout_s)
+                tx_frame_bytes = _send_nxr2_rpc(
+                    sock,
+                    op=_NXR2_OP_REQ,
+                    mode_id=mode_id,
+                    flags=rflags,
+                    stage_id=stage.stage_id,
+                    arg0=stage.layer_start,
+                    arg1=stage.layer_end,
+                    arg64=seq,
+                    payload=pkt,
+                )
+                hdr4 = _recv_exact(sock, 4)
+                if hdr4 == _NXR2_MAGIC:
+                    rest = _recv_exact(sock, _NXR2_HDR.size - 4)
+                    _mg, rop, _rmode, _rflg, _rstg, _lexec, _sus, rdisk, resp_pkt_len = _NXR2_HDR.unpack(hdr4 + rest)
+                    if rop == _NXR2_OP_RESP_ERR:
+                        err_msg = _recv_exact(sock, resp_pkt_len).decode("utf-8", errors="replace")
+                        self._close_sock(sock)
+                        raise RuntimeError(f"Worker {worker.profile.node_id} stage error: {err_msg}")
+                    if rop != _NXR2_OP_RESP_OK:
+                        self._close_sock(sock)
+                        raise ConnectionError(f"Invalid NXR2 response op from {worker.profile.node_id}: {rop}")
+                    resp_pkt = _recv_exact(sock, resp_pkt_len)
+                    rx_frame_bytes = _NXR2_HDR.size + resp_pkt_len
+                    disk_bytes = int(rdisk)
+                elif hdr4[:1] == b"\x00":
+                    # Legacy JSON response compatibility.
+                    meta_len_bytes = hdr4[1:] + _recv_exact(sock, 1)
+                    resp_meta_len = _FRAME_LEN.unpack(meta_len_bytes)[0]
+                    resp_meta = json.loads(_recv_exact(sock, resp_meta_len).decode("utf-8"))
+                    resp_pkt_len = _FRAME_LEN.unpack(_recv_exact(sock, 4))[0]
+                    resp_pkt = _recv_exact(sock, resp_pkt_len)
+                    rx_frame_bytes = 1 + 8 + resp_meta_len + resp_pkt_len
+                    disk_bytes = int(resp_meta.get("bytes_from_disk", 0))
+                    self._close_sock(sock)
+                    break
+                elif hdr4[:1] == b"\x01":
+                    err_len = _FRAME_LEN.unpack(hdr4[1:] + _recv_exact(sock, 1))[0]
+                    err_msg = _recv_exact(sock, err_len).decode("utf-8", errors="replace")
+                    self._close_sock(sock)
+                    raise RuntimeError(f"Worker {worker.profile.node_id} stage error: {err_msg}")
+                else:
+                    self._close_sock(sock)
+                    raise ConnectionError(f"Invalid response magic from {worker.profile.node_id}: {hdr4!r}")
+                if worker.alive and not self._closed:
+                    self._release_worker_socket(host, port, sock)
+                else:
+                    self._close_sock(sock)
+                break
+            except (OSError, EOFError, BrokenPipeError, ConnectionResetError, TimeoutError):
+                self._close_sock(sock)
+                if reused and attempt == 0 and worker.alive and not self._closed:
+                    continue
+                raise
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         y_out, out_meta = ActivationWireCodec.decode_delta(
             resp_pkt,
@@ -1798,8 +2397,6 @@ class LocalCloudSuperCluster:
                     self.delta_skip_ratio = float(self._delta_skipped_blocks) / float(
                         max(1, self._delta_total_blocks)
                     )
-        rx_frame_bytes = 1 + 8 + resp_meta_len + resp_pkt_len
-        disk_bytes = int(resp_meta.get("bytes_from_disk", 0))
         return y_out, len(pkt), raw_bytes, tx_frame_bytes + rx_frame_bytes, elapsed_ms, disk_bytes
 
     def _run_stage_local_fallback(
@@ -2004,9 +2601,16 @@ class LocalCloudSuperCluster:
                 return
             self._closed = True
             workers = list(self.workers.values())
+        self._close_all_sockets()
         for w in workers:
             w.kill()
         self._slab_store.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def __enter__(self) -> "LocalCloudSuperCluster":
         self.start()

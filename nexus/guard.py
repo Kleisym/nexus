@@ -540,9 +540,11 @@ class DegenerationGuard:
         self._native: Any = None
         self._native_free_fn: Any = None
         self._native_reset_fn: Any = None
+        self._native_one_fn: Any = None
         self._native_batch_fn: Any = None
         self._native_logits_fn: Any = None
         self._native_synced_tokens: int = 0
+        self._native_synced_chars: int = 0
         if self.use_native:
             try:
                 from . import native_ffi as ffi
@@ -564,6 +566,7 @@ class DegenerationGuard:
                         self._native = handle
                         self._native_free_fn = free_fn
                         self._native_reset_fn = getattr(ffi, "guard_reset", None)
+                        self._native_one_fn = getattr(ffi, "guard_observe_one", None)
                         self._native_batch_fn = getattr(ffi, "guard_observe_batch", None)
             except Exception:
                 self._native = None
@@ -606,6 +609,7 @@ class DegenerationGuard:
         self._win_alnum = 0
         self._win_non_alnum_ok = True
         self._native_synced_tokens = 0
+        self._native_synced_chars = 0
 
         if self._native is not None and callable(self._native_reset_fn):
             try:
@@ -729,7 +733,7 @@ class DegenerationGuard:
             self._native is not None
             and callable(self._native_batch_fn)
             and self._native_synced_tokens == self._tokens_observed
-            and self._chars_observed == 0
+            and self._native_synced_chars == self._chars_observed
         ):
             try:
                 tok_arr = None if token_ids is None else np.ascontiguousarray(token_ids, dtype=np.int64).ravel()
@@ -755,6 +759,7 @@ class DegenerationGuard:
                 if text_deltas is not None:
                     limit = (trig_idx + 1) if not ok else len(text_deltas)
                     self._chars_observed += sum(len(s) for s in text_deltas[:limit] if s)
+                    self._native_synced_chars = self._chars_observed
                 if ok:
                     return _OK_VERDICT
                 reason = _GUARD_REASON_MAP.get(rcode, "repeat_single")
@@ -793,6 +798,39 @@ class DegenerationGuard:
 
     def observe(self, token_id: Optional[int], text_delta: str = "") -> GuardVerdict:
         """Observe one newly emitted token (or text-only delta when token_id is None) in O(1) time."""
+        if (
+            self._native is not None
+            and callable(self._native_one_fn)
+            and self._native_synced_tokens == self._tokens_observed
+            and self._native_synced_chars == self._chars_observed
+        ):
+            if token_id is None and not text_delta:
+                return _OK_VERDICT
+            try:
+                txt_s = "" if not text_delta else (text_delta if type(text_delta) is str else str(text_delta))
+                res = self._native_one_fn(self._native, token_id, txt_s)
+                ok, rcode, _idx, tc, tt, da, db = _parse_native_guard_result(res)
+                if token_id is not None:
+                    self._tokens_observed += 1
+                    self._native_synced_tokens = self._tokens_observed
+                if txt_s:
+                    self._chars_observed += len(txt_s)
+                    self._native_synced_chars = self._chars_observed
+                if ok:
+                    return _OK_VERDICT
+                reason = _GUARD_REASON_MAP.get(rcode, "repeat_single")
+                self._degeneration_events += 1
+                return self._fail(
+                    reason,
+                    f"Native guard triggered (code={rcode}, detail_a={da}, detail_b={db})",
+                    trim_chars=tc,
+                    trim_tokens=tt,
+                )
+            except NexusIntegrityError:
+                raise
+            except Exception:
+                pass
+
         # 1. Token stream check (lazy-compacted prev_same occurrence chain)
         if token_id is not None:
             tid = token_id if type(token_id) is int else int(token_id)

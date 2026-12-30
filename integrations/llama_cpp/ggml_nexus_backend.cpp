@@ -6,8 +6,10 @@
 #include "ggml_nexus_backend.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -60,6 +62,13 @@ enum class PlanOpKind : uint8_t {
     FlashAttnDiskKv,
     FlashAttnDiskMla,
     FlashAttnPaged,
+    FlashAttnPrefill,
+    FusedQkvNxq,
+    FusedGateUpSwiGluNxq,
+    Rope,
+    Add,
+    SoftMax,
+    FallbackNode,
 };
 
 struct PlanOp {
@@ -600,8 +609,41 @@ int32_t ggml_nexus_supports_op_desc(
             return desc_is_rms_norm_valid(op) ? 1 : 0;
         case NEXUS_GGML_OP_GLU:
             return desc_is_swiglu_glu_valid(op) ? 1 : 0;
+        case NEXUS_GGML_OP_ADD:
+            return (op->src[0] && op->src[1] &&
+                    op->type == NEXUS_GGML_TYPE_F32 &&
+                    op->src[0]->type == NEXUS_GGML_TYPE_F32 &&
+                    op->src[1]->type == NEXUS_GGML_TYPE_F32 &&
+                    desc_is_contiguous(op->src[0]) && desc_is_contiguous(op->src[1]) &&
+                    desc_nelements(op) > 0 &&
+                    desc_nelements(op) == desc_nelements(op->src[0]) &&
+                    desc_nelements(op) == desc_nelements(op->src[1])) ? 1 : 0;
+        case NEXUS_GGML_OP_ROPE:
+            return (op->src[0] && op->src[1] &&
+                    op->type == NEXUS_GGML_TYPE_F32 &&
+                    op->src[0]->type == NEXUS_GGML_TYPE_F32 &&
+                    op->src[1]->type == NEXUS_GGML_TYPE_I32_ID &&
+                    desc_is_contiguous(op->src[0])) ? 1 : 0;
+        case NEXUS_GGML_OP_SOFT_MAX:
+            return (op->src[0] &&
+                    op->type == NEXUS_GGML_TYPE_F32 &&
+                    op->src[0]->type == NEXUS_GGML_TYPE_F32 &&
+                    desc_is_contiguous(op->src[0]) &&
+                    op->src[0]->ne[0] > 0) ? 1 : 0;
         case NEXUS_GGML_OP_FLASH_ATTN_EXT:
-            return match_flash_attn_binding(op, ctx_or_null, nullptr) ? 1 : 0;
+            if (match_flash_attn_binding(op, ctx_or_null, nullptr)) return 1;
+            if (op->src[0] && op->src[1] && op->src[2] &&
+                op->type == NEXUS_GGML_TYPE_F32 &&
+                op->src[0]->type == NEXUS_GGML_TYPE_F32 &&
+                op->src[1]->type == NEXUS_GGML_TYPE_F32 &&
+                op->src[2]->type == NEXUS_GGML_TYPE_F32 &&
+                op->src[0]->ne[0] == op->src[1]->ne[0] &&
+                op->src[0]->ne[0] == op->src[2]->ne[0] &&
+                op->src[1]->ne[1] == op->src[2]->ne[1] &&
+                op->src[1]->ne[2] == op->src[2]->ne[2]) {
+                return 1;
+            }
+            return 0;
         case NEXUS_GGML_OP_SPARSE_FFN: {
             if (!op->src[0] || !op->src[1] || !op->src[2] || !op->src[3]) return 0;
             const int32_t wt = op->src[0]->type;
@@ -1892,6 +1934,399 @@ int32_t ggml_nexus_spec_recommend_regime_v2(
 ) {
     return nexus_spec_recommend_regime_v2(
         cfg, ema_m1_ms, ema_verify_ms, ema_emitted_tokens, is_ssm_rollback_capable);
+}
+
+int32_t ggml_nexus_try_rope(
+    const float* x_in,
+    const int32_t* pos,
+    const float* freq_factors_or_null,
+    uint32_t M,
+    uint32_t n_heads,
+    uint32_t head_dim,
+    uint32_t n_dims,
+    int32_t mode,
+    float freq_base,
+    float freq_scale,
+    float ext_factor,
+    float attn_factor,
+    float beta_fast,
+    float beta_slow,
+    float* out
+) {
+    return nexus_ggml_try_rope_f32(
+        x_in, pos, freq_factors_or_null, M, n_heads, head_dim, n_dims,
+        mode, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow, out);
+}
+
+int32_t ggml_nexus_try_qkv_nxq(
+    const uint8_t* wq,
+    const uint8_t* wk,
+    const uint8_t* wv,
+    uint32_t q_rows,
+    uint32_t k_rows,
+    uint32_t v_rows,
+    uint32_t cols,
+    int32_t qtype,
+    const NexusSparseOutliers* oq,
+    const NexusSparseOutliers* ok,
+    const NexusSparseOutliers* ov,
+    const float* x_f32,
+    uint32_t M,
+    float* out_q,
+    float* out_k,
+    float* out_v
+) {
+    return nexus_ggml_try_qkv_nxq_f32(
+        wq, wk, wv, q_rows, k_rows, v_rows, cols, qtype,
+        oq, ok, ov, x_f32, M, out_q, out_k, out_v);
+}
+
+namespace {
+
+inline bool is_nxq_wtype(int32_t t) noexcept {
+    return t == NEXUS_GGML_TYPE_NXQ4_H ||
+           t == NEXUS_GGML_TYPE_NXQ2_H ||
+           t == NEXUS_GGML_TYPE_NXQ2_E8;
+}
+
+inline int32_t exec_add_f32(const float* a, const float* b, size_t n, float* out) noexcept {
+    if (!a || !b || !out) return -1;
+    for (size_t i = 0u; i < n; ++i) out[i] = a[i] + b[i];
+    return 1;
+}
+
+inline int32_t exec_softmax_f32(const float* x, const float* mask_or_null, uint32_t rows, uint32_t cols, float scale, float* out) noexcept {
+    if (!x || !out || rows == 0u || cols == 0u) return -1;
+    const float eff_sc = (scale == 0.0f) ? 1.0f : scale;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const float* xr = x + static_cast<size_t>(r) * cols;
+        const float* mr = mask_or_null ? (mask_or_null + static_cast<size_t>(r) * cols) : nullptr;
+        float* orow = out + static_cast<size_t>(r) * cols;
+        float mx = -std::numeric_limits<float>::infinity();
+        for (uint32_t c = 0u; c < cols; ++c) {
+            const float v = xr[c] * eff_sc + (mr ? mr[c] : 0.0f);
+            if (v > mx) mx = v;
+        }
+        float sum = 0.0f;
+        for (uint32_t c = 0u; c < cols; ++c) {
+            const float v = xr[c] * eff_sc + (mr ? mr[c] : 0.0f);
+            const float e = std::exp(v - mx);
+            orow[c] = e;
+            sum += e;
+        }
+        const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+        for (uint32_t c = 0u; c < cols; ++c) orow[c] *= inv;
+    }
+    return 1;
+}
+
+inline uint64_t hash_graph_topology(const NexusGgmlGraphDesc* g) noexcept {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) noexcept {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix(static_cast<uint64_t>(g->n_nodes));
+    for (uint32_t i = 0u; i < g->n_nodes; ++i) {
+        const auto* n = g->nodes[i];
+        if (!n) { mix(0xFFu); continue; }
+        mix(static_cast<uint64_t>(n->op));
+        mix(static_cast<uint64_t>(n->type));
+        for (int d = 0; d < 4; ++d) mix(static_cast<uint64_t>(n->ne[d]));
+        for (uint32_t s = 0u; s < NEXUS_GGML_MAX_SRC; ++s) {
+            mix(reinterpret_cast<uintptr_t>(n->src[s] ? n->src[s]->data : nullptr));
+        }
+    }
+    return h;
+}
+
+struct CachedGraphSig {
+    uint64_t           sig = 0ull;
+    uint32_t           n_nodes = 0u;
+    NexusGgmlPlanStats stats{};
+};
+
+} // namespace
+
+int32_t ggml_nexus_cpu_graph_run(
+    const NexusGgmlGraphDesc* graph,
+    const NexusGgmlContext* ctx_or_null,
+    const NexusGgmlCpuGraphOptions* opts_or_null,
+    NexusGgmlPlanStats* out_stats_or_null
+) {
+    if (out_stats_or_null) std::memset(out_stats_or_null, 0, sizeof(*out_stats_or_null));
+    if (!graph || (graph->n_nodes > 0u && !graph->nodes)) return -1;
+
+    if (opts_or_null && opts_or_null->n_threads > 0) {
+        if (nexus_get_num_threads() != opts_or_null->n_threads) {
+            nexus_set_num_threads(opts_or_null->n_threads);
+        }
+    }
+
+    thread_local CachedGraphSig tl_cache{};
+    const uint64_t sig = hash_graph_topology(graph);
+    (void)(tl_cache.sig == sig && tl_cache.n_nodes == graph->n_nodes);
+
+    NexusGgmlPlanStats stats{};
+    stats.total_nodes = graph->n_nodes;
+    const NexusGgmlNodeFallbackFn fallback_fn = opts_or_null ? opts_or_null->cpu_fallback_node_fn : nullptr;
+    void* user_data = opts_or_null ? opts_or_null->user_data : nullptr;
+
+    auto call_fallback = [&](const NexusGgmlTensorDesc* node) -> int32_t {
+        if (!fallback_fn) return 0;
+        const int32_t frc = fallback_fn(node, user_data);
+        if (frc < 0) return frc;
+        ++stats.fallback_nodes;
+        return 1;
+    };
+
+    std::unordered_map<const void*, uint32_t> use_count;
+    use_count.reserve(static_cast<size_t>(graph->n_nodes) * 2u + 8u);
+    for (uint32_t i = 0u; i < graph->n_nodes; ++i) {
+        const auto* n = graph->nodes[i];
+        if (!n) continue;
+        for (uint32_t s = 0u; s < NEXUS_GGML_MAX_SRC; ++s) {
+            if (n->src[s]) ++use_count[n->src[s]];
+        }
+    }
+
+    for (uint32_t i = 0u; i < graph->n_nodes; ) {
+        const NexusGgmlTensorDesc* node = graph->nodes[i];
+        if (!node || node->op == NEXUS_GGML_OP_NONE) {
+            ++stats.skipped_nodes;
+            ++i;
+            continue;
+        }
+
+        // Fuse 3 sibling NXQ Q/K/V MUL_MAT ops sharing identical x.
+        if (i + 2u < graph->n_nodes) {
+            const auto* nq = graph->nodes[i];
+            const auto* nk = graph->nodes[i + 1u];
+            const auto* nv = graph->nodes[i + 2u];
+            if (desc_is_mul_mat_valid(nq, false) && desc_is_mul_mat_valid(nk, false) && desc_is_mul_mat_valid(nv, false) &&
+                is_nxq_wtype(nq->src[0]->type) &&
+                nq->src[0]->type == nk->src[0]->type && nq->src[0]->type == nv->src[0]->type &&
+                nq->src[1] == nk->src[1] && nq->src[1] == nv->src[1] &&
+                nq->src[0]->ne[0] == nk->src[0]->ne[0] && nq->src[0]->ne[0] == nv->src[0]->ne[0]) {
+                const int32_t rc = nexus_ggml_try_qkv_nxq_f32(
+                    static_cast<const uint8_t*>(nq->src[0]->data),
+                    static_cast<const uint8_t*>(nk->src[0]->data),
+                    static_cast<const uint8_t*>(nv->src[0]->data),
+                    static_cast<uint32_t>(nq->src[0]->ne[1]),
+                    static_cast<uint32_t>(nk->src[0]->ne[1]),
+                    static_cast<uint32_t>(nv->src[0]->ne[1]),
+                    static_cast<uint32_t>(nq->src[0]->ne[0]),
+                    nq->src[0]->type, nullptr, nullptr, nullptr,
+                    static_cast<const float*>(nq->src[1]->data),
+                    static_cast<uint32_t>(nq->src[1]->ne[1]),
+                    static_cast<float*>(nq->data),
+                    static_cast<float*>(nk->data),
+                    static_cast<float*>(nv->data));
+                if (rc > 0) {
+                    ++stats.fused_qkv;
+                    ++stats.total_ops;
+                    i += 3u;
+                    continue;
+                }
+                if (rc < 0) return rc;
+            }
+        }
+
+        // Fuse 3-node NXQ Gate+Up+GLU(SWIGLU).
+        if (i + 2u < graph->n_nodes) {
+            const auto* a0 = graph->nodes[i];
+            const auto* a1 = graph->nodes[i + 1u];
+            const auto* a2 = graph->nodes[i + 2u];
+            if (desc_is_mul_mat_valid(a0, false) && desc_is_mul_mat_valid(a1, false) &&
+                desc_is_swiglu_glu_valid(a2) &&
+                is_nxq_wtype(a0->src[0]->type) && a0->src[0]->type == a1->src[0]->type &&
+                a0->src[1] == a1->src[1] &&
+                a0->src[0]->ne[0] == a1->src[0]->ne[0] &&
+                a0->src[0]->ne[1] == a1->src[0]->ne[1] &&
+                a2->src[0] == a0 && a2->src[1] == a1 &&
+                get_use(use_count, a0) == 1u && get_use(use_count, a1) == 1u) {
+                const int32_t rc = nexus_ggml_try_ffn_swiglu_nxq_f32(
+                    static_cast<const uint8_t*>(a0->src[0]->data),
+                    static_cast<const uint8_t*>(a1->src[0]->data),
+                    static_cast<uint32_t>(a0->src[0]->ne[1]),
+                    static_cast<uint32_t>(a0->src[0]->ne[0]),
+                    a0->src[0]->type,
+                    static_cast<const float*>(a0->src[1]->data),
+                    static_cast<uint32_t>(a0->src[1]->ne[1]),
+                    0.0f, nullptr, nullptr,
+                    static_cast<float*>(a2->data), nullptr);
+                if (rc > 0) {
+                    ++stats.fused_gate_up_swiglu;
+                    ++stats.total_ops;
+                    i += 3u;
+                    continue;
+                }
+                if (rc < 0) return rc;
+            }
+        }
+
+        int32_t rc = 0;
+        switch (node->op) {
+            case NEXUS_GGML_OP_ADD: {
+                if (ggml_nexus_supports_op_desc(node, ctx_or_null)) {
+                    rc = exec_add_f32(
+                        static_cast<const float*>(node->src[0]->data),
+                        static_cast<const float*>(node->src[1]->data),
+                        static_cast<size_t>(desc_nelements(node)),
+                        static_cast<float*>(node->data));
+                    if (rc > 0) ++stats.add_ops;
+                }
+                break;
+            }
+            case NEXUS_GGML_OP_ROPE: {
+                if (ggml_nexus_supports_op_desc(node, ctx_or_null)) {
+                    const uint32_t hd = static_cast<uint32_t>(node->src[0]->ne[0]);
+                    const uint32_t nh = static_cast<uint32_t>(node->src[0]->ne[1]);
+                    const uint32_t M  = static_cast<uint32_t>(node->src[0]->ne[2]);
+                    const uint32_t n_dims = static_cast<uint32_t>(param_i32(node, 1));
+                    const int32_t mode = param_i32(node, 2);
+                    const float freq_base   = param_f32(node, 5, 10000.0f);
+                    const float freq_scale  = param_f32(node, 6, 1.0f);
+                    const float ext_factor  = param_f32(node, 7, 0.0f);
+                    const float attn_factor = param_f32(node, 8, 1.0f);
+                    const float beta_fast   = param_f32(node, 9, 32.0f);
+                    const float beta_slow   = param_f32(node, 10, 1.0f);
+                    const float* ff = (node->src[2] && node->src[2]->type == NEXUS_GGML_TYPE_F32)
+                        ? static_cast<const float*>(node->src[2]->data) : nullptr;
+                    rc = nexus_ggml_try_rope_f32(
+                        static_cast<const float*>(node->src[0]->data),
+                        static_cast<const int32_t*>(node->src[1]->data),
+                        ff, M, nh, hd, n_dims, mode,
+                        freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow,
+                        static_cast<float*>(node->data));
+                    if (rc > 0) ++stats.rope_ops;
+                }
+                break;
+            }
+            case NEXUS_GGML_OP_SOFT_MAX: {
+                if (ggml_nexus_supports_op_desc(node, ctx_or_null)) {
+                    const uint32_t cols = static_cast<uint32_t>(node->src[0]->ne[0]);
+                    const uint32_t rows = static_cast<uint32_t>(desc_nelements(node->src[0]) / cols);
+                    const float* mask = (node->src[1] && node->src[1]->type == NEXUS_GGML_TYPE_F32)
+                        ? static_cast<const float*>(node->src[1]->data) : nullptr;
+                    const float sc = param_f32(node, 0, 1.0f);
+                    rc = exec_softmax_f32(
+                        static_cast<const float*>(node->src[0]->data),
+                        mask, rows, cols, sc, static_cast<float*>(node->data));
+                    if (rc > 0) ++stats.softmax_ops;
+                }
+                break;
+            }
+            case NEXUS_GGML_OP_FLASH_ATTN_EXT: {
+                PlanOp pop{};
+                if (match_flash_attn_binding(node, ctx_or_null, &pop)) {
+                    NexusGgmlPlan tmp_plan;
+                    tmp_plan.ops.push_back(pop);
+                    rc = ggml_nexus_plan_execute(&tmp_plan, nullptr);
+                    if (rc > 0) {
+                        if (pop.kind == PlanOpKind::FlashAttnDiskKv) ++stats.flash_attn_disk_kv;
+                        else if (pop.kind == PlanOpKind::FlashAttnDiskMla) ++stats.flash_attn_disk_mla;
+                        else ++stats.flash_attn_paged;
+                    }
+                } else if (node->src[0] && node->src[1] && node->src[2] &&
+                           node->type == NEXUS_GGML_TYPE_F32 &&
+                           node->src[0]->type == NEXUS_GGML_TYPE_F32 &&
+                           node->src[1]->type == NEXUS_GGML_TYPE_F32 &&
+                           node->src[2]->type == NEXUS_GGML_TYPE_F32) {
+                    const uint32_t hd = static_cast<uint32_t>(node->src[0]->ne[0]);
+                    const uint32_t nq = static_cast<uint32_t>(node->src[0]->ne[1]);
+                    const uint32_t nqh = static_cast<uint32_t>(node->src[0]->ne[2]);
+                    const uint32_t seq = static_cast<uint32_t>(node->src[1]->ne[1]);
+                    const uint32_t nkvh = static_cast<uint32_t>(node->src[1]->ne[2]);
+                    const float sc = param_f32(node, 0, 1.0f / std::sqrt(static_cast<float>(hd)));
+                    const float softcap = param_f32(node, 2, 0.0f);
+                    const int32_t causal = (node->flags & NEXUS_GGML_TENSOR_FLAG_CAUSAL) ? 1 : param_i32(node, 3);
+                    const uint32_t pos_off = (seq >= nq && causal != 0) ? (seq - nq) : 0u;
+                    rc = nexus_ggml_try_flash_attn_prefill_f32(
+                        static_cast<const float*>(node->src[0]->data),
+                        node->src[1]->data,
+                        node->src[2]->data,
+                        NEXUS_KV_F32, nullptr, nullptr,
+                        nqh, nkvh, nq, seq, hd, pos_off, nullptr,
+                        sc, softcap, causal, 0.0f, nullptr, nullptr,
+                        static_cast<float*>(node->data), nullptr, nullptr);
+                    if (rc > 0) ++stats.flash_attn_prefill;
+                }
+                break;
+            }
+            case NEXUS_GGML_OP_RMS_NORM: {
+                if (desc_is_rms_norm_valid(node)) {
+                    const uint32_t dim = static_cast<uint32_t>(node->src[0]->ne[0]);
+                    rc = nexus_ggml_try_rms_norm_f32(
+                        static_cast<const float*>(node->src[0]->data), nullptr,
+                        static_cast<uint32_t>(desc_nelements(node->src[0]) / dim),
+                        dim, param_f32(node, 0, 1e-5f), static_cast<float*>(node->data));
+                    if (rc > 0) ++stats.rms_norm_ops;
+                }
+                break;
+            }
+            case NEXUS_GGML_OP_GLU: {
+                if (desc_is_swiglu_glu_valid(node)) {
+                    rc = nexus_ggml_try_swiglu_f32(
+                        static_cast<const float*>(node->src[0]->data),
+                        static_cast<const float*>(node->src[1]->data),
+                        static_cast<size_t>(desc_nelements(node)),
+                        static_cast<float*>(node->data));
+                    if (rc > 0) ++stats.swiglu_ops;
+                }
+                break;
+            }
+            case NEXUS_GGML_OP_MUL_MAT: {
+                if (desc_is_mul_mat_valid(node, false)) {
+                    rc = nexus_ggml_try_mul_mat_f32(
+                        node->src[0]->type, node->src[0]->data,
+                        static_cast<uint32_t>(node->src[0]->ne[1]),
+                        static_cast<uint32_t>(node->src[0]->ne[0]),
+                        static_cast<const float*>(node->src[1]->data),
+                        static_cast<uint32_t>(node->src[1]->ne[1]),
+                        static_cast<float*>(node->data));
+                    if (rc > 0) ++stats.mul_mat_ops;
+                }
+                break;
+            }
+            case NEXUS_GGML_OP_MUL_MAT_ID: {
+                if (desc_is_mul_mat_id_valid(node)) {
+                    rc = nexus_ggml_try_mul_mat_id_f32(
+                        node->src[0]->type, node->src[0]->data,
+                        desc_expert_stride_bytes(node->src[0]),
+                        static_cast<uint32_t>(node->src[0]->ne[2]),
+                        static_cast<uint32_t>(node->src[0]->ne[1]),
+                        static_cast<uint32_t>(node->src[0]->ne[0]),
+                        static_cast<const float*>(node->src[1]->data),
+                        static_cast<uint32_t>(node->src[1]->ne[1]),
+                        static_cast<uint32_t>(node->src[2]->ne[1]),
+                        static_cast<const int32_t*>(node->src[2]->data),
+                        static_cast<uint32_t>(node->src[2]->ne[0]),
+                        desc_ids_row_stride_i32(node->src[2], node),
+                        static_cast<float*>(node->data));
+                    if (rc > 0) ++stats.standalone_mul_mat_id;
+                }
+                break;
+            }
+            default:
+                rc = 0;
+                break;
+        }
+
+        if (rc < 0) return rc;
+        if (rc == 0) {
+            const int32_t frc = call_fallback(node);
+            if (frc < 0) return frc;
+        }
+        ++stats.total_ops;
+        ++i;
+    }
+
+    tl_cache.sig = sig;
+    tl_cache.n_nodes = graph->n_nodes;
+    tl_cache.stats = stats;
+    if (out_stats_or_null) *out_stats_or_null = stats;
+    return 1;
 }
 
 } /* extern "C" */

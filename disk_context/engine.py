@@ -68,6 +68,8 @@ from .codecs import (
     _NXQ2_E8_BLOCK_BYTES,
     _NXQ4_BLOCK_BYTES,
     _NXQ4_CENTROIDS,
+    _dequant_nxq2_e8,
+    _dequant_nxq_h,
     _fwht32_f32,
     _get_core_lib,
     _get_ctypes_fn,
@@ -320,6 +322,26 @@ _DISK_MLA_ATTEND_MASKED_ARGTYPES = [
     ctypes.POINTER(ctypes.c_uint64),
     ctypes.POINTER(ctypes.c_uint64),
     ctypes.POINTER(ctypes.c_uint64),
+]
+
+_ZEXP_ATTEND_GQA_ARGTYPES = [
+    ctypes.c_void_p,
+    ctypes.c_uint64,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
 ]
 
 
@@ -1737,6 +1759,9 @@ class DiskContextStore:
         if self.mode == MODE_BF16_EXACT:
             k_store = f32_to_bf16_u16(k_arr) if k_arr.dtype != np.uint16 else (k_arr.copy() if copy else k_arr)
             v_store = f32_to_bf16_u16(v_arr) if v_arr.dtype != np.uint16 else (v_arr.copy() if copy else v_arr)
+        elif self.mode in _NXQ_PARSEVAL_MODES and k_arr.dtype == np.uint8 and v_arr.dtype == np.uint8:
+            k_store = k_arr.copy() if copy else k_arr
+            v_store = v_arr.copy() if copy else v_arr
         else:
             k_store = k_arr.copy() if copy else k_arr
             v_store = v_arr.copy() if copy else v_arr
@@ -1775,6 +1800,34 @@ class DiskContextStore:
         if entry is None:
             entry = self._l1[page_id]
         k_arr, v_arr = entry
+        if k_arr.dtype == np.uint8 and self.mode in _NXQ_PARSEVAL_MODES:
+            cached = self._l1_f32.get(page_id)
+            if cached is not None:
+                self._l1_f32.move_to_end(page_id)
+                return cached
+            _mid, _cid, bits = _NXQ_MODE_SPEC[self.mode]
+            blk_b = _NXQ2_E8_BLOCK_BYTES if bits == 28 else (_NXQ4_BLOCK_BYTES if bits == 4 else _NXQ2_BLOCK_BYTES)
+            H_k, T_k, row_b = int(k_arr.shape[0]), int(k_arr.shape[1]), int(k_arr.shape[2])
+            enc_dim = (row_b // blk_b) * 32
+            if bits == 28:
+                kf = _dequant_nxq2_e8(k_arr.tobytes(), (H_k, T_k, enc_dim))[..., : self.head_dim]
+                vf = _dequant_nxq2_e8(v_arr.tobytes(), (H_k, T_k, enc_dim))[..., : self.head_dim]
+            else:
+                kf = _dequant_nxq_h(k_arr.tobytes(), (H_k, T_k, enc_dim), bits=bits)[..., : self.head_dim]
+                vf = _dequant_nxq_h(v_arr.tobytes(), (H_k, T_k, enc_dim), bits=bits)[..., : self.head_dim]
+            kf = np.ascontiguousarray(kf, dtype=np.float32)
+            vf = np.ascontiguousarray(vf, dtype=np.float32)
+            if self._l1_f32_budget_bytes > 0:
+                need = int(kf.nbytes + vf.nbytes)
+                if need <= self._l1_f32_budget_bytes:
+                    kf.setflags(write=False)
+                    vf.setflags(write=False)
+                    while self._l1_f32_bytes + need > self._l1_f32_budget_bytes and self._l1_f32:
+                        _ep, evp = self._l1_f32.popitem(last=False)
+                        self._l1_f32_bytes = max(0, self._l1_f32_bytes - int(evp[0].nbytes + evp[1].nbytes))
+                    self._l1_f32[page_id] = (kf, vf)
+                    self._l1_f32_bytes += need
+            return kf, vf
         if k_arr.dtype != np.uint16:
             return k_arr, v_arr
         # Zero-allocation read-only FP32 cache slot for repeated hot L1 get_page_kv() hits
@@ -1930,7 +1983,16 @@ class DiskContextStore:
 
         tier = TIER_L3_DISK
         if self.config.ram_pages > 0:
-            self._l1_put(pid, k_htd, v_htd, copy=True)
+            if self.mode in _NXQ_PARSEVAL_MODES:
+                try:
+                    k_raw, v_raw, _enc_d = extract_nxq_raw_kv(
+                        codec_id, payload, n_tok, self.num_kv_heads, self.head_dim, expected_crc32=None
+                    )
+                    self._l1_put(pid, k_raw, v_raw, copy=False)
+                except Exception:
+                    self._l1_put(pid, k_htd, v_htd, copy=True)
+            else:
+                self._l1_put(pid, k_htd, v_htd, copy=True)
             tier = TIER_L1_RAM
         elif self._l2_budget_bytes > 0 and len(payload) <= self._l2_budget_bytes:
             self._l2_put(pid, codec_id, payload, crc32, n_tok)
@@ -2746,6 +2808,14 @@ class DiskContextStore:
                 )
                 self._l1_put(pid, k_u, v_u, copy=False)
                 return bf16_u16_to_f32(k_u), bf16_u16_to_f32(v_u)
+            if self.mode in _NXQ_PARSEVAL_MODES and self.config.ram_pages > 0:
+                try:
+                    k_raw, v_raw, enc_d = extract_nxq_raw_kv(
+                        codec_id, payload, n_tok, self.num_kv_heads, self.head_dim, expected_crc32=crc32
+                    )
+                    self._l1_put(pid, k_raw, v_raw, copy=False)
+                except Exception:
+                    pass
             k_f, v_f = decode_kv_page(
                 codec_id,
                 payload,
@@ -2755,7 +2825,7 @@ class DiskContextStore:
                 self.head_dim,
                 expected_crc32=crc32,
             )
-            if self.config.ram_pages > 0:
+            if self.config.ram_pages > 0 and pid not in self._l1:
                 self._l1_put(pid, k_f, v_f, copy=False)
             return k_f, v_f
 
@@ -3239,15 +3309,17 @@ class DiskContextStore:
         sorted_union: list[int],
         scale: float,
         causal: bool,
+        *,
+        page_q_mask: Optional[np.ndarray] = None,
     ) -> Optional[np.ndarray]:
-        """Try direct native disk slab streaming for NXQ4_KV (8), NXQ2_KV (9), or NXQ2_E8_KV (10)."""
+        """Dispatch direct native disk slab streaming for NXQ4_KV/NXQ2_KV/NXQ2_E8_KV via nexus_disk_kv_attend64_masked_f32."""
         spec = _NXQ_MODE_SPEC.get(self.mode)
         if spec is None or (self.head_dim % 32) != 0:
             return None
         if not sorted_union:
             return None
         lib = _get_core_lib()
-        if lib is None or not hasattr(lib, "nexus_disk_kv_attend_nxq_parseval_f32"):
+        if lib is None or not hasattr(lib, "nexus_disk_kv_attend64_masked_f32"):
             return None
         if self.config.ram_pages > 0 or self._l2_budget_bytes > 0:
             for pi in sorted_union:
@@ -3264,9 +3336,9 @@ class DiskContextStore:
             return None
         c_fn = _get_ctypes_fn(
             lib,
-            "nexus_disk_kv_attend_nxq_parseval_f32",
+            "nexus_disk_kv_attend64_masked_f32",
             ctypes.c_int32,
-            _DISK_ATTEND_ARGTYPES,
+            _DISK_ATTEND_MASKED_ARGTYPES,
         )
         if c_fn is None:
             return None
@@ -3274,6 +3346,11 @@ class DiskContextStore:
         H_q, Q, D = int(q_hqd.shape[0]), int(q_hqd.shape[1]), int(q_hqd.shape[2])
         q_c = np.ascontiguousarray(q_hqd, dtype=np.float32)
         q_pos_arr = np.ascontiguousarray(q_positions, dtype=np.int64) if causal else None
+        mask_arr = (
+            np.ascontiguousarray(page_q_mask, dtype=np.uint64)
+            if page_q_mask is not None
+            else None
+        )
         out_arr = np.empty((H_q, Q, D), dtype=np.float32)
         bytes_read = ctypes.c_uint64(0)
         crc_checks = ctypes.c_uint64(0)
@@ -3287,6 +3364,7 @@ class DiskContextStore:
                     slab_h,
                     desc_view.ctypes.data,
                     n_p,
+                    mask_arr.ctypes.data if mask_arr is not None else 0,
                     q_c.ctypes.data,
                     q_pos_arr.ctypes.data if q_pos_arr is not None else 0,
                     H_q,
@@ -3311,7 +3389,156 @@ class DiskContextStore:
             self.vault.crc32_checks += c_chk
             self.native_attn_hits += 1
             return out_arr
+        if rc == -2:
+            self.vault.crc32_failures += 1
+            bad_1based = int(crc_fail_page.value)
+            bad_pid = int(self._meta.page_ids[sorted_union[bad_1based - 1]]) if 1 <= bad_1based <= n_p else -1
+            raise KVCacheCorruptionError(
+                f"Native disk_kv_attend64_masked_f32 (NXQ) CRC32/header failure on page_id={bad_pid} "
+                f"(desc_idx={bad_1based})"
+            )
         return None
+
+    def _try_native_zexp_compact_with_tail_f32(
+        self,
+        q_hqd: np.ndarray,
+        sorted_u: list[int],
+        per_kv_keep: dict[int, dict[tuple[int, int], set[int]]],
+        kv_to_qheads: dict[int, list[int]],
+        q_positions: list[int],
+        scale: float,
+        causal: bool,
+        tail_kv_f32: tuple[np.ndarray, np.ndarray],
+        tail_start_tok: int,
+        per_kv_tail: dict[int, bool],
+    ) -> Optional[np.ndarray]:
+        """Attend sealed ZEXP_COMPACT BF16 pages natively returning (io_m, io_l, io_o), then merge tail in 1 step."""
+        if self.mode != MODE_BF16_EXACT or not sorted_u:
+            return None
+        lib = _get_core_lib()
+        if lib is None or not hasattr(lib, "nexus_zexp_compact_attend_page_gqa_f32_u64"):
+            return None
+        c_zxc = _get_ctypes_fn(
+            lib,
+            "nexus_zexp_compact_attend_page_gqa_f32_u64",
+            ctypes.c_int32,
+            _ZEXP_ATTEND_GQA_ARGTYPES,
+        )
+        if c_zxc is None:
+            return None
+        H_q, Q, D = int(q_hqd.shape[0]), int(q_hqd.shape[1]), int(q_hqd.shape[2])
+        if (H_q % self.num_kv_heads) != 0:
+            return None
+        q_group = H_q // self.num_kv_heads
+        G_all = q_group * Q
+        g_words = (G_all + 63) // 64
+        # Verify L1/L2 don't hold any BF16 page we'd bypass; fetch sealed payloads cleanly.
+        if self.config.ram_pages > 0:
+            for pi in sorted_u:
+                if self._meta.page_ids_list[pi] in self._l1:
+                    return None
+        pids = [self._meta.page_ids_list[pi] for pi in sorted_u]
+        recs = self.vault.get_records_batch(pids)
+        if any(r.codec_id != CODEC_ZEXP_COMPACT or r.mode_id != 1 for r in recs):
+            return None
+
+        payloads: list[tuple[int, int, int, bytes]] = []
+        disk_idx: list[int] = []
+        disk_pids: list[int] = []
+        by_pos: dict[int, tuple[int, int, int, bytes]] = {}
+        for pos_i, (pi, pid) in enumerate(zip(sorted_u, pids)):
+            if self._l2_budget_bytes > 0 and pid in self._l2:
+                cid, pay, _crc, n_tok, _mid = self._l2[pid]
+                if cid != CODEC_ZEXP_COMPACT:
+                    return None
+                self._l2.move_to_end(pid)
+                self.pages_read_from_l2 += 1
+                by_pos[pos_i] = (pi, n_tok, int(self._meta.page_start_tok[pi]), pay)
+            else:
+                disk_idx.append(pos_i)
+                disk_pids.append(pid)
+        if disk_pids:
+            frames = self.vault.read_pages_batch(disk_pids)
+            for pos_i, fr in zip(disk_idx, frames):
+                if fr.codec_id != CODEC_ZEXP_COMPACT:
+                    return None
+                pi = sorted_u[pos_i]
+                self.pages_read_from_disk += 1
+                self.bytes_read_from_disk += fr.physical_bytes
+                by_pos[pos_i] = (pi, int(fr.num_tokens), int(self._meta.page_start_tok[pi]), fr.payload)
+        for pos_i in range(len(sorted_u)):
+            payloads.append(by_pos[pos_i])
+
+        log2e = 1.4426950408889634
+        ln2 = math.log(2.0)
+        q_scaled_l2 = np.ascontiguousarray(q_hqd * np.float32(scale * log2e), dtype=np.float32)
+        q_pos_arr = np.ascontiguousarray(q_positions, dtype=np.int64) if causal else None
+        total_q = H_q * Q
+        io_m = np.full(total_q, -1e300, dtype=np.float64)
+        io_l = np.zeros(total_q, dtype=np.float64)
+        io_o = np.zeros((total_q, D), dtype=np.float32)
+        sw_scratch = np.empty(total_q * max(1, max(nt for _pi, nt, _st, _p in payloads)), dtype=np.float32)
+        kvh_g_mask = np.zeros((self.num_kv_heads, g_words), dtype=np.uint64)
+
+        for pi, n_tok, st_tok, pay in payloads:
+            kvh_g_mask.fill(0)
+            for kv_h, qheads in kv_to_qheads.items():
+                keep_sets = per_kv_keep[kv_h]
+                for gh, hh in enumerate(qheads):
+                    for qi in range(Q):
+                        if pi in keep_sets[(hh, qi)]:
+                            g = gh * Q + qi
+                            kvh_g_mask[kv_h, g >> 6] |= np.uint64(1 << (g & 63))
+            p_arr = np.frombuffer(pay, dtype=np.uint8)
+            rc = int(
+                c_zxc(
+                    p_arr.ctypes.data,
+                    len(pay),
+                    q_scaled_l2.ctypes.data,
+                    q_pos_arr.ctypes.data if q_pos_arr is not None else 0,
+                    kvh_g_mask.ctypes.data,
+                    g_words,
+                    H_q,
+                    self.num_kv_heads,
+                    Q,
+                    n_tok,
+                    st_tok,
+                    D,
+                    1 if causal else 0,
+                    io_m.ctypes.data,
+                    io_l.ctypes.data,
+                    io_o.ctypes.data,
+                    sw_scratch.ctypes.data,
+                )
+            )
+            if rc != 0:
+                return None
+
+        # Merge exact (m_sealed, l_sealed, o_sealed) with 1..63 tail tokens in ONE online-softmax step
+        out_hqd = np.zeros((H_q, Q, D), dtype=np.float32)
+        m_ln_all = np.where(io_l > 0.0, io_m * ln2, -np.inf)
+        for kv_h, qheads in kv_to_qheads.items():
+            gq_map = [(hh, qi) for hh in qheads for qi in range(Q)]
+            q_idx_arr = np.asarray([hh * Q + qi for hh, qi in gq_map], dtype=np.int64)
+            m_cur = m_ln_all[q_idx_arr].copy()
+            l_cur = io_l[q_idx_arr].copy()
+            o_cur = io_o[q_idx_arr].astype(np.float64, copy=True)
+            if per_kv_tail[kv_h]:
+                kt = tail_kv_f32[0][kv_h]
+                vt = tail_kv_f32[1][kv_h].astype(np.float64, copy=False)
+                q_mat_f32 = np.stack([q_hqd[hh, qi] for hh, qi in gq_map], axis=0)
+                scores = (q_mat_f32 @ kt.T).astype(np.float64) * scale
+                if causal:
+                    pos_t = np.arange(tail_start_tok, tail_start_tok + kt.shape[0], dtype=np.int64)
+                    for gi, (_hh, qi) in enumerate(gq_map):
+                        scores[gi] = np.where(pos_t <= q_positions[qi], scores[gi], -np.inf)
+                m_cur, l_cur, o_cur = _online_softmax_merge(m_cur, l_cur, o_cur, scores, vt)
+            denom = np.maximum(l_cur, 1e-300)[:, None]
+            res = (o_cur / denom).astype(np.float32)
+            for gi, (hh, qi) in enumerate(gq_map):
+                out_hqd[hh, qi] = res[gi]
+        self.native_attn_hits += 1
+        return out_hqd
 
     def _try_nxq_parseval_streaming(
         self,
@@ -3320,8 +3547,14 @@ class DiskContextStore:
         q_positions: list[int],
         scale: float,
         causal: bool,
+        *,
+        page_q_mask: Optional[np.ndarray] = None,
+        tail_kv_f32: Optional[tuple[np.ndarray, np.ndarray]] = None,
+        tail_start_tok: int = 0,
+        tail_needed_any: bool = False,
+        per_kv_keep: Optional[dict[int, dict[tuple[int, int], set[int]]]] = None,
     ) -> Optional[np.ndarray]:
-        """Zero-dequant Parseval streaming path for NXQ4_KV / NXQ2_KV / NXQ2_E8_KV sealed pages."""
+        """Zero-dequant Parseval streaming path for NXQ4_KV / NXQ2_KV / NXQ2_E8_KV (L1/L2/L3 + causal + tail + masked prune)."""
         spec = _NXQ_MODE_SPEC.get(self.mode)
         if spec is None or not sorted_u:
             return None
@@ -3330,31 +3563,44 @@ class DiskContextStore:
             return None
         _mid, exp_cid, bits = spec
 
-        disk_out = self._try_native_disk_nxq_parseval_attend_f32(
-            q_hqd, q_positions, sorted_u, scale, causal
-        )
-        if disk_out is not None:
-            return disk_out
+        if not tail_needed_any:
+            disk_out = self._try_native_disk_nxq_parseval_attend_f32(
+                q_hqd, q_positions, sorted_u, scale, causal, page_q_mask=page_q_mask
+            )
+            if disk_out is not None:
+                return disk_out
 
-        if self.config.ram_pages > 0:
-            for pi in sorted_u:
-                if self._meta.page_ids_list[pi] in self._l1:
-                    return None
-
-        k_slices: list[np.ndarray] = []
-        v_slices: list[np.ndarray] = []
-        pos_parts: list[np.ndarray] = []
+        # Gather packed raw NXQ bytes from L1 (packed uint8) / L2 (compressed payload) / L3 (batch read)
         disk_needed: list[tuple[int, int]] = []
         raw_by_pi: dict[int, tuple[np.ndarray, np.ndarray, int, int]] = {}
+        l1l2_hits = 0
 
         for pi in sorted_u:
             pid = self._meta.page_ids_list[pi]
+            if self.config.ram_pages > 0:
+                entry = self._l1.get(pid)
+                if entry is not None and entry[0].dtype == np.uint8 and entry[1].dtype == np.uint8:
+                    self._l1.move_to_end(pid)
+                    if self._budget_manager is not None:
+                        self._budget_manager.notify_l1_touch(self._l1_ns_key, self.layer_idx, pid)
+                    self.pages_read_from_l1 += 1
+                    l1l2_hits += 1
+                    raw_by_pi[pi] = (
+                        entry[0],
+                        entry[1],
+                        int(self._meta.page_start_tok[pi]),
+                        int(entry[0].shape[1]),
+                    )
+                    continue
+                if entry is not None:
+                    return None
             if self._l2_budget_bytes > 0 and pid in self._l2:
-                codec_id, payload, crc32, n_tok, _mid = self._l2[pid]
+                codec_id, payload, crc32, n_tok, _mid_l2 = self._l2[pid]
                 if codec_id != exp_cid:
                     return None
                 self._l2.move_to_end(pid)
                 self.pages_read_from_l2 += 1
+                l1l2_hits += 1
                 k_raw, v_raw, enc_dim = extract_nxq_raw_kv(
                     codec_id, payload, n_tok, self.num_kv_heads, D, expected_crc32=crc32
                 )
@@ -3388,33 +3634,36 @@ class DiskContextStore:
                     int(frame.num_tokens),
                 )
 
-        for pi in sorted_u:
-            kr, vr, st_tok, n_tok = raw_by_pi[pi]
-            k_slices.append(kr)
-            v_slices.append(vr)
-            if causal:
-                pos_parts.append(np.arange(st_tok, st_tok + n_tok, dtype=np.int64))
-
-        k_all = np.ascontiguousarray(np.concatenate(k_slices, axis=1), dtype=np.uint8)
-        v_all = np.ascontiguousarray(np.concatenate(v_slices, axis=1), dtype=np.uint8)
-        tok_pos = np.concatenate(pos_parts, axis=0) if (causal and pos_parts) else None
-        t_tot = int(k_all.shape[1])
-
-        if not causal:
+        # Native C++ paged Parseval path for L1/L2 (or mixed L1/L2+L3) when no visible tail and homogeneous mask
+        if not tail_needed_any and page_q_mask is None:
             lib = _get_core_lib()
-            c_pf = (
-                _get_ctypes_fn(
+            # Check contiguity when causal=True so page indices match logical token positions
+            contiguous_from_zero = True
+            if causal:
+                for idx_i, pi in enumerate(sorted_u):
+                    if int(self._meta.page_start_tok[pi]) != idx_i * self.page_size:
+                        contiguous_from_zero = False
+                        break
+
+            # Build paged pool [H_kv, num_pages, page_size, row_bytes] for nexus_kv_paged_attend_nxq_parseval_f32
+            row_b = int(raw_by_pi[sorted_u[0]][0].shape[2])
+            if (not causal or contiguous_from_zero) and lib is not None and hasattr(lib, "nexus_kv_paged_attend_nxq_parseval_f32"):
+                c_paged = _get_ctypes_fn(
                     lib,
-                    "nexus_kv_attend_nxq_parseval_f32",
+                    "nexus_kv_paged_attend_nxq_parseval_f32",
                     ctypes.c_int32,
                     [
                         ctypes.c_void_p,   # q_f32
-                        ctypes.c_void_p,   # k_nxq
-                        ctypes.c_void_p,   # v_nxq
+                        ctypes.c_void_p,   # k_pool_nxq
+                        ctypes.c_void_p,   # v_pool_nxq
+                        ctypes.c_void_p,   # page_table_or_null
+                        ctypes.c_void_p,   # page_lens_or_null
                         ctypes.c_uint32,   # num_q_heads
                         ctypes.c_uint32,   # num_kv_heads
                         ctypes.c_uint32,   # num_q_tokens
-                        ctypes.c_uint32,   # seq_len
+                        ctypes.c_uint32,   # num_pages
+                        ctypes.c_uint32,   # num_phys_pages
+                        ctypes.c_uint32,   # page_size
                         ctypes.c_uint32,   # head_dim
                         ctypes.c_int32,    # nxq_bits
                         ctypes.c_int32,    # use_rademacher
@@ -3424,70 +3673,177 @@ class DiskContextStore:
                         ctypes.c_void_p,   # out_f32
                     ],
                 )
-                if lib is not None and hasattr(lib, "nexus_kv_attend_nxq_parseval_f32")
-                else None
-            )
-            if c_pf is not None:
-                q_c = np.ascontiguousarray(q_hqd, dtype=np.float32)
-                out_arr = np.empty((H_q, Q, D), dtype=np.float32)
-                rc = int(
-                    c_pf(
-                        q_c.ctypes.data,
-                        k_all.ctypes.data,
-                        v_all.ctypes.data,
-                        H_q,
-                        self.num_kv_heads,
-                        Q,
-                        t_tot,
-                        D,
-                        bits,
-                        1,
-                        ctypes.c_float(scale),
-                        0,
-                        0,
-                        out_arr.ctypes.data,
-                    )
-                )
-                if rc == 0:
-                    self.native_attn_hits += 1
-                    return out_arr
-
-            ffi = _get_ffi()
-            parseval_fn = getattr(ffi, "kv_attend_nxq_parseval_f32", None) if ffi is not None else None
-            if callable(parseval_fn) and lib is None and bits in (2, 4):
-                try:
-                    g_sz = max(1, H_q // self.num_kv_heads)
+                if c_paged is not None and all(raw_by_pi[pi][3] <= self.page_size for pi in sorted_u):
+                    n_pg = len(sorted_u)
+                    k_pool = np.zeros((self.num_kv_heads, n_pg, self.page_size, row_b), dtype=np.uint8)
+                    v_pool = np.zeros((self.num_kv_heads, n_pg, self.page_size, row_b), dtype=np.uint8)
+                    p_lens = np.empty(n_pg, dtype=np.uint32)
+                    for idx_i, pi in enumerate(sorted_u):
+                        kr, vr, _st, n_tok = raw_by_pi[pi]
+                        k_pool[:, idx_i, :n_tok, :] = kr
+                        v_pool[:, idx_i, :n_tok, :] = vr
+                        p_lens[idx_i] = np.uint32(n_tok)
+                    q_c = np.ascontiguousarray(q_hqd, dtype=np.float32)
+                    q_pos_arr = np.ascontiguousarray(q_positions, dtype=np.int64) if causal else None
                     out_arr = np.empty((H_q, Q, D), dtype=np.float32)
-                    for hh in range(H_q):
-                        kvh = hh // g_sz
-                        for qi in range(Q):
-                            out_arr[hh, qi] = parseval_fn(
-                                q_hqd[hh, qi],
-                                k_all[kvh],
-                                v_all[kvh],
-                                head_dim=D,
-                                enc_dim=D,
-                                nxq_bits=bits,
-                                use_rademacher=True,
-                                inv_sqrt_d=float(scale),
-                            )
-                    return out_arr
-                except Exception:
-                    pass
+                    rc = int(
+                        c_paged(
+                            q_c.ctypes.data,
+                            k_pool.ctypes.data,
+                            v_pool.ctypes.data,
+                            0,
+                            p_lens.ctypes.data,
+                            H_q,
+                            self.num_kv_heads,
+                            Q,
+                            n_pg,
+                            n_pg,
+                            self.page_size,
+                            D,
+                            bits,
+                            1,
+                            ctypes.c_float(scale),
+                            1 if causal else 0,
+                            q_pos_arr.ctypes.data if q_pos_arr is not None else 0,
+                            out_arr.ctypes.data,
+                        )
+                    )
+                    if rc == 0:
+                        self.native_attn_hits += 1
+                        return out_arr
 
-        self.streaming_batches_executed += 1
-        return _parseval_nxq_attend_np(
-            q_hqd,
-            k_all,
-            v_all,
-            bits=bits,
-            enc_dim=D,
-            num_kv_heads=self.num_kv_heads,
-            scale=scale,
-            causal=causal,
-            q_positions=q_positions,
-            token_positions=tok_pos,
+            # Also handle contiguous causal/non-causal flat nexus_kv_attend_nxq_parseval_f32
+            if not causal or (
+                sorted_u[0] == 0
+                and all(
+                    raw_by_pi[sorted_u[i]][2] == (0 if i == 0 else raw_by_pi[sorted_u[i - 1]][2] + raw_by_pi[sorted_u[i - 1]][3])
+                    for i in range(len(sorted_u))
+                )
+            ):
+                k_all = np.ascontiguousarray(np.concatenate([raw_by_pi[pi][0] for pi in sorted_u], axis=1), dtype=np.uint8)
+                v_all = np.ascontiguousarray(np.concatenate([raw_by_pi[pi][1] for pi in sorted_u], axis=1), dtype=np.uint8)
+                t_tot = int(k_all.shape[1])
+                c_pf = (
+                    _get_ctypes_fn(
+                        lib,
+                        "nexus_kv_attend_nxq_parseval_f32",
+                        ctypes.c_int32,
+                        [
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_uint32,
+                            ctypes.c_uint32,
+                            ctypes.c_uint32,
+                            ctypes.c_uint32,
+                            ctypes.c_uint32,
+                            ctypes.c_int32,
+                            ctypes.c_int32,
+                            ctypes.c_float,
+                            ctypes.c_int32,
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                        ],
+                    )
+                    if lib is not None and hasattr(lib, "nexus_kv_attend_nxq_parseval_f32")
+                    else None
+                )
+                if c_pf is not None:
+                    q_c = np.ascontiguousarray(q_hqd, dtype=np.float32)
+                    q_pos_arr = np.ascontiguousarray(q_positions, dtype=np.int64) if causal else None
+                    out_arr = np.empty((H_q, Q, D), dtype=np.float32)
+                    rc = int(
+                        c_pf(
+                            q_c.ctypes.data,
+                            k_all.ctypes.data,
+                            v_all.ctypes.data,
+                            H_q,
+                            self.num_kv_heads,
+                            Q,
+                            t_tot,
+                            D,
+                            bits,
+                            1,
+                            ctypes.c_float(scale),
+                            1 if causal else 0,
+                            q_pos_arr.ctypes.data if q_pos_arr is not None else 0,
+                            out_arr.ctypes.data,
+                        )
+                    )
+                    if rc == 0:
+                        self.native_attn_hits += 1
+                        return out_arr
+
+        # Exact Parseval-domain online-softmax fallback (also handles visible FP32 tail in 1 FWHT roundtrip!)
+        k_slices = [raw_by_pi[pi][0] for pi in sorted_u]
+        v_slices = [raw_by_pi[pi][1] for pi in sorted_u]
+        pos_parts = (
+            [np.arange(raw_by_pi[pi][2], raw_by_pi[pi][2] + raw_by_pi[pi][3], dtype=np.int64) for pi in sorted_u]
+            if causal
+            else []
         )
+        k_all = np.ascontiguousarray(np.concatenate(k_slices, axis=1), dtype=np.uint8)
+        v_all = np.ascontiguousarray(np.concatenate(v_slices, axis=1), dtype=np.uint8)
+        tok_pos = np.concatenate(pos_parts, axis=0) if (causal and pos_parts) else None
+        self.streaming_batches_executed += 1
+
+        if not tail_needed_any or tail_kv_f32 is None:
+            if page_q_mask is not None:
+                return None
+            return _parseval_nxq_attend_np(
+                q_hqd,
+                k_all,
+                v_all,
+                bits=bits,
+                enc_dim=D,
+                num_kv_heads=self.num_kv_heads,
+                scale=scale,
+                causal=causal,
+                q_positions=q_positions,
+                token_positions=tok_pos,
+            )
+
+        # Single-step Parseval sealed + FP32 tail online-softmax merge
+        signs = _nxq_rademacher_signs(D)
+        q_hat = _fwht32_f32((np.ascontiguousarray(q_hqd, dtype=np.float32) * signs).reshape(-1, 32)).reshape(H_q, Q, D)
+        k_hat = _dequant_nxq_domain_only(k_all, bits=bits, enc_dim=D)
+        v_hat = _dequant_nxq_domain_only(v_all, bits=bits, enc_dim=D)
+        kt_hat = _fwht32_f32((np.ascontiguousarray(tail_kv_f32[0], dtype=np.float32) * signs).reshape(-1, 32)).reshape(
+            self.num_kv_heads, -1, D
+        )
+        vt_hat = _fwht32_f32((np.ascontiguousarray(tail_kv_f32[1], dtype=np.float32) * signs).reshape(-1, 32)).reshape(
+            self.num_kv_heads, -1, D
+        )
+        tail_pos = np.arange(tail_start_tok, tail_start_tok + int(kt_hat.shape[1]), dtype=np.int64) if causal else None
+        g_sz = max(1, H_q // self.num_kv_heads)
+        out_hat = np.zeros((H_q, Q, D), dtype=np.float32)
+        for hh in range(H_q):
+            kvh = hh // g_sz
+            m_cur = np.full(Q, -np.inf, dtype=np.float64)
+            l_cur = np.zeros(Q, dtype=np.float64)
+            o_cur = np.zeros((Q, D), dtype=np.float64)
+            sc_s = (q_hat[hh].astype(np.float64) @ k_hat[kvh].astype(np.float64).T) * float(scale)
+            if per_kv_keep is not None:
+                ks_h = per_kv_keep.get(kvh, {})
+                col = 0
+                for pi in sorted_u:
+                    nt = raw_by_pi[pi][3]
+                    for qi in range(Q):
+                        if pi not in ks_h.get((hh, qi), ()):
+                            sc_s[qi, col : col + nt] = -np.inf
+                    col += nt
+            if causal and tok_pos is not None:
+                for qi in range(Q):
+                    sc_s[qi] = np.where(tok_pos <= q_positions[qi], sc_s[qi], -np.inf)
+            m_cur, l_cur, o_cur = _online_softmax_merge(m_cur, l_cur, o_cur, sc_s, v_hat[kvh].astype(np.float64))
+            sc_t = (q_hat[hh].astype(np.float64) @ kt_hat[kvh].astype(np.float64).T) * float(scale)
+            if causal and tail_pos is not None:
+                for qi in range(Q):
+                    sc_t[qi] = np.where(tail_pos <= q_positions[qi], sc_t[qi], -np.inf)
+            m_cur, l_cur, o_cur = _online_softmax_merge(m_cur, l_cur, o_cur, sc_t, vt_hat[kvh].astype(np.float64))
+            out_hat[hh] = (o_cur / np.maximum(l_cur, 1e-300)[:, None]).astype(np.float32)
+        o_f32 = _fwht32_f32(out_hat.reshape(-1, 32)).reshape(H_q, Q, D) * signs
+        return np.ascontiguousarray(o_f32, dtype=np.float32)
 
     # ------------------------------------------------------------------
     # Double-buffered O(1)-RAM Flash-Paged Streaming Attention
@@ -3740,10 +4096,31 @@ class DiskContextStore:
             per_kv_tail[kv_h] = tail_needed_any
             global_union.update(sorted_u)
 
-        # Native fused 1-call disk-KV FlashAttention-2 fast path (homogeneous OR masked GQA!)
+        # Helper: build per-page query bitmask for non-homogeneous certified pruning
+        tail_needed_any_global = any(per_kv_tail.values())
+
+        def _build_page_q_mask(sorted_u_list: list[int]) -> np.ndarray:
+            total_q = H_q * Q
+            q_words = (total_q + 63) // 64
+            n_u = len(sorted_u_list)
+            max_p = sorted_u_list[-1] + 1
+            p_lut = np.full(max_p, -1, dtype=np.int32)
+            p_lut[np.asarray(sorted_u_list, dtype=np.int64)] = np.arange(n_u, dtype=np.int32)
+            mask = np.zeros((n_u, q_words), dtype=np.uint64)
+            for keep_sets in per_kv_keep.values():
+                for (hh, qi), kset in keep_sets.items():
+                    if not kset:
+                        continue
+                    q_idx = hh * Q + qi
+                    wi = q_idx >> 6
+                    bit = np.uint64(1 << (q_idx & 63))
+                    pos_arr = p_lut[np.fromiter(kset, dtype=np.int64, count=len(kset))]
+                    np.bitwise_or.at(mask[:, wi], pos_arr, bit)
+            return mask
+
+        # Native fused 1-call disk-KV FlashAttention-2 fast path (homogeneous OR masked GQA, incl. has_tail when tail hidden or ZEXP_COMPACT!)
         if (
-            not has_tail
-            and global_union
+            global_union
             and self.mode == MODE_BF16_EXACT
             and (H_q % self.num_kv_heads == 0)
         ):
@@ -3753,45 +4130,64 @@ class DiskContextStore:
                 for ks in per_kv_keep.values()
                 for kset in ks.values()
             )
-            page_q_mask: Optional[np.ndarray] = None
-            can_native = is_homogeneous
-            if not is_homogeneous:
-                lib = _get_core_lib()
-                if lib is not None and hasattr(lib, "nexus_disk_kv_attend64_masked_f32"):
-                    total_q = H_q * Q
-                    q_words = (total_q + 63) // 64
-                    n_u = len(sorted_u)
-                    max_p = sorted_u[-1] + 1
-                    p_lut = np.full(max_p, -1, dtype=np.int32)
-                    p_lut[np.asarray(sorted_u, dtype=np.int64)] = np.arange(n_u, dtype=np.int32)
-                    page_q_mask = np.zeros((n_u, q_words), dtype=np.uint64)
-                    for keep_sets in per_kv_keep.values():
-                        for (hh, qi), kset in keep_sets.items():
-                            if not kset:
-                                continue
-                            q_idx = hh * Q + qi
-                            wi = q_idx >> 6
-                            bit = np.uint64(1 << (q_idx & 63))
-                            pos_arr = p_lut[np.fromiter(kset, dtype=np.int64, count=len(kset))]
-                            np.bitwise_or.at(page_q_mask[:, wi], pos_arr, bit)
-                    can_native = True
-            if can_native:
-                native_out = self._try_native_disk_kv_attend_f32(
+            if not tail_needed_any_global:
+                page_q_mask: Optional[np.ndarray] = None
+                can_native = is_homogeneous
+                if not is_homogeneous:
+                    lib = _get_core_lib()
+                    if lib is not None and hasattr(lib, "nexus_disk_kv_attend64_masked_f32"):
+                        page_q_mask = _build_page_q_mask(sorted_u)
+                        can_native = True
+                if can_native:
+                    native_out = self._try_native_disk_kv_attend_f32(
+                        q_hqd,
+                        q_positions,
+                        sorted_u,
+                        scale,
+                        causal,
+                        page_q_mask=page_q_mask,
+                    )
+                    if native_out is not None:
+                        self.native_attn_hits += 1
+                        if orig_ndim == 1:
+                            out = native_out[0, 0]
+                        elif orig_ndim == 2:
+                            out = native_out[:, 0, :]
+                        else:
+                            out = native_out
+                        avg_kept = int(round(call_kept_sum / max(1, call_kept_cnt)))
+                        self.parseval_domain_used = False
+                        return out, self._build_attn_stats(
+                            total_pages=total_pages,
+                            kept_pages=avg_kept,
+                            pruned_pages=call_pruned,
+                            call_total_cand=call_total_cand,
+                            do_prune=do_prune,
+                            eps=eps,
+                            parseval_domain_used=False,
+                        )
+            elif has_tail and self._tail_k is not None and self._tail_v is not None:
+                tk_f32 = bf16_u16_to_f32(self._tail_k) if self._tail_is_bf16_u16 else self._tail_k.astype(np.float32)
+                tv_f32 = bf16_u16_to_f32(self._tail_v) if self._tail_is_bf16_u16 else self._tail_v.astype(np.float32)
+                zxc_out = self._try_native_zexp_compact_with_tail_f32(
                     q_hqd,
-                    q_positions,
                     sorted_u,
+                    per_kv_keep,
+                    kv_to_qheads,
+                    q_positions,
                     scale,
                     causal,
-                    page_q_mask=page_q_mask,
+                    (tk_f32, tv_f32),
+                    tail_start_tok,
+                    per_kv_tail,
                 )
-                if native_out is not None:
-                    self.native_attn_hits += 1
+                if zxc_out is not None:
                     if orig_ndim == 1:
-                        out = native_out[0, 0]
+                        out = zxc_out[0, 0]
                     elif orig_ndim == 2:
-                        out = native_out[:, 0, :]
+                        out = zxc_out[:, 0, :]
                     else:
-                        out = native_out
+                        out = zxc_out
                     avg_kept = int(round(call_kept_sum / max(1, call_kept_cnt)))
                     self.parseval_domain_used = False
                     return out, self._build_attn_stats(
@@ -3804,10 +4200,9 @@ class DiskContextStore:
                         parseval_domain_used=False,
                     )
 
-        # Zero-dequant Parseval streaming path for NXQ4_KV / NXQ2_KV / NXQ2_E8_KV sealed pages
+        # Zero-dequant Parseval streaming path for NXQ4_KV / NXQ2_KV / NXQ2_E8_KV (supports causal, non-homogeneous masks, L1/L2 tiered & tail!)
         if (
-            not has_tail
-            and global_union
+            global_union
             and self.mode in _NXQ_PARSEVAL_MODES
             and (H_q % self.num_kv_heads == 0)
         ):
@@ -3817,29 +4212,43 @@ class DiskContextStore:
                 for ks in per_kv_keep.values()
                 for kset in ks.values()
             )
-            if is_homogeneous:
-                parseval_out = self._try_nxq_parseval_streaming(
-                    q_hqd, sorted_u, q_positions, scale, causal
+            page_q_mask = None if is_homogeneous else _build_page_q_mask(sorted_u)
+            tail_pair: Optional[tuple[np.ndarray, np.ndarray]] = None
+            if tail_needed_any_global and has_tail and self._tail_k is not None and self._tail_v is not None:
+                tk_f32 = bf16_u16_to_f32(self._tail_k) if self._tail_is_bf16_u16 else self._tail_k.astype(np.float32)
+                tv_f32 = bf16_u16_to_f32(self._tail_v) if self._tail_is_bf16_u16 else self._tail_v.astype(np.float32)
+                tail_pair = (tk_f32, tv_f32)
+            parseval_out = self._try_nxq_parseval_streaming(
+                q_hqd,
+                sorted_u,
+                q_positions,
+                scale,
+                causal,
+                page_q_mask=page_q_mask,
+                tail_kv_f32=tail_pair,
+                tail_start_tok=tail_start_tok,
+                tail_needed_any=tail_needed_any_global,
+                per_kv_keep=per_kv_keep,
+            )
+            if parseval_out is not None:
+                self.parseval_attn_hits += 1
+                self.parseval_domain_used = True
+                if orig_ndim == 1:
+                    out = parseval_out[0, 0]
+                elif orig_ndim == 2:
+                    out = parseval_out[:, 0, :]
+                else:
+                    out = parseval_out
+                avg_kept = int(round(call_kept_sum / max(1, call_kept_cnt)))
+                return out, self._build_attn_stats(
+                    total_pages=total_pages,
+                    kept_pages=avg_kept,
+                    pruned_pages=call_pruned,
+                    call_total_cand=call_total_cand,
+                    do_prune=do_prune,
+                    eps=eps,
+                    parseval_domain_used=True,
                 )
-                if parseval_out is not None:
-                    self.parseval_attn_hits += 1
-                    self.parseval_domain_used = True
-                    if orig_ndim == 1:
-                        out = parseval_out[0, 0]
-                    elif orig_ndim == 2:
-                        out = parseval_out[:, 0, :]
-                    else:
-                        out = parseval_out
-                    avg_kept = int(round(call_kept_sum / max(1, call_kept_cnt)))
-                    return out, self._build_attn_stats(
-                        total_pages=total_pages,
-                        kept_pages=avg_kept,
-                        pruned_pages=call_pruned,
-                        call_total_cand=call_total_cand,
-                        do_prune=do_prune,
-                        eps=eps,
-                        parseval_domain_used=True,
-                    )
 
         # Python double-buffered O(1)-RAM FlashAttention-2 streaming:
         # Read/CRC/decode each surviving page ONCE across all KV heads (H_kv x faster!).
@@ -4154,7 +4563,16 @@ class DiskContextStore:
                 )
                 tier = TIER_L3_DISK
                 if self.config.ram_pages > 0:
-                    self._l1_put(pid, ks, vs, copy=True)
+                    if self.mode in _NXQ_PARSEVAL_MODES:
+                        try:
+                            k_raw, v_raw, _enc_d = extract_nxq_raw_kv(
+                                codec_id, payload, take, self.num_kv_heads, self.head_dim, expected_crc32=None
+                            )
+                            self._l1_put(pid, k_raw, v_raw, copy=False)
+                        except Exception:
+                            self._l1_put(pid, ks, vs, copy=True)
+                    else:
+                        self._l1_put(pid, ks, vs, copy=True)
                     tier = TIER_L1_RAM
                 elif self._l2_budget_bytes > 0 and len(payload) <= self._l2_budget_bytes:
                     self._l2_put(pid, codec_id, payload, crc32, take)

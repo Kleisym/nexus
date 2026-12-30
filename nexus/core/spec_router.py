@@ -25,6 +25,7 @@ class SpecStrategy(IntEnum):
     NGRAM_K4V = 1
     SAM = 2
     SELF_SPEC_MTP_TREE = 3
+    QUANT_SHADOW = 4
 
 
 class HwTier(IntEnum):
@@ -39,6 +40,10 @@ class ModelArchClass(IntEnum):
     MOE = 1
     HYBRID_SSM_NO_ROLLBACK = 2
     HYBRID_SSM_REVERSIBLE = 3
+    HYBRID_SSM_RING_TREE = 4
+
+
+_NUM_ROUTER_ARMS = 5
 
 
 _REGIME_BYPASS = 0
@@ -133,7 +138,7 @@ def _is_arm_eligible(cfg: SpecRouterConfig, strat: int) -> bool:
         return strat in (int(SpecStrategy.NGRAM_K4V), int(SpecStrategy.SAM))
     if strat in (int(SpecStrategy.NGRAM_K4V), int(SpecStrategy.SAM)):
         return True
-    if strat == int(SpecStrategy.SELF_SPEC_MTP_TREE):
+    if strat in (int(SpecStrategy.SELF_SPEC_MTP_TREE), int(SpecStrategy.QUANT_SHADOW)):
         return bool(cfg.has_mtp_or_self_drafter)
     return False
 
@@ -145,6 +150,8 @@ def _initial_strategy(cfg: SpecRouterConfig, hw_tier: int) -> int:
         return int(SpecStrategy.NGRAM_K4V)
     if cfg.arch_class == int(ModelArchClass.HYBRID_SSM_REVERSIBLE):
         return int(SpecStrategy.SAM)
+    if cfg.arch_class == int(ModelArchClass.HYBRID_SSM_RING_TREE):
+        return int(SpecStrategy.SELF_SPEC_MTP_TREE) if cfg.has_mtp_or_self_drafter else int(SpecStrategy.SAM)
     if cfg.has_mtp_or_self_drafter:
         return int(SpecStrategy.SELF_SPEC_MTP_TREE)
     return int(SpecStrategy.SAM)
@@ -232,7 +239,9 @@ class AdaptiveSpecRouter:
         self._bypass_steps = 0
         self._backoff_level = 0
         self._canary_cooldown_left = 0
-        self._arms: list[_PyArmState] = [_PyArmState() for _ in range(4)]
+        self._arms: list[_PyArmState] = [_PyArmState() for _ in range(_NUM_ROUTER_ARMS)]
+        self._phase2_unlocked: list[bool] = [False] * _NUM_ROUTER_ARMS
+        self._probe_zero_accepts: list[int] = [0] * _NUM_ROUTER_ARMS
 
     @property
     def using_native(self) -> bool:
@@ -281,7 +290,9 @@ class AdaptiveSpecRouter:
             assert fns is not None
             fns["spec_router_reset"](self._native, 1 if keep_calibration else 0)
             return
-        self._arms = [_PyArmState() for _ in range(4)]
+        self._arms = [_PyArmState() for _ in range(_NUM_ROUTER_ARMS)]
+        self._phase2_unlocked = [False] * _NUM_ROUTER_ARMS
+        self._probe_zero_accepts = [0] * _NUM_ROUTER_ARMS
         self._active_strategy = self._initial_strategy
         self._probe_pending = False
         self._pending_probe_strat = int(SpecStrategy.BYPASS)
@@ -368,7 +379,7 @@ class AdaptiveSpecRouter:
             arm = self._arms[cand]
             return RouterDecision(
                 strategy=SpecStrategy(cand),
-                recommended_k=k_lim,
+                recommended_k=1,
                 regime=_regime_for(self.cfg, cand),
                 is_probe=True,
                 expected_speedup=arm.net_speedup if arm.pulls > 0 else 1.0,
@@ -394,11 +405,12 @@ class AdaptiveSpecRouter:
                 )
 
         arm = self._arms[s]
+        need_phase1_probe = (arm.pulls == 0) and (not self._phase2_unlocked[s])
         return RouterDecision(
             strategy=SpecStrategy(s),
-            recommended_k=k_lim,
+            recommended_k=1 if need_phase1_probe else k_lim,
             regime=_regime_for(self.cfg, s),
-            is_probe=False,
+            is_probe=need_phase1_probe,
             expected_speedup=arm.net_speedup if arm.pulls > 0 else 1.0,
             ema_t_ar_m1_ms=self._ema_t_ar_m1_ms,
             ema_accept_len=arm.ema_accept_len,
@@ -424,7 +436,7 @@ class AdaptiveSpecRouter:
             return int(fns["spec_router_observe"](
                 self._native, strat, dk, ak, em, float(t_draft_ms), float(t_verify_ms), float(t_rollback_ms)
             ))
-        if strat < 0 or strat >= 4:
+        if strat < 0 or strat >= _NUM_ROUTER_ARMS:
             return -1
         td = float(t_draft_ms) if (math.isfinite(t_draft_ms) and t_draft_ms >= 0.0) else 0.0
         tv = float(t_verify_ms) if (math.isfinite(t_verify_ms) and t_verify_ms >= 0.0) else 0.0
@@ -461,19 +473,33 @@ class AdaptiveSpecRouter:
 
         arm_cost = a.ema_t_draft_ms + a.ema_t_verify_ms + a.ema_t_rollback_ms
         denom = arm_cost if arm_cost > 1e-6 else 1e-6
+        obs_cost = max(td + tv + tr, 1e-6)
         if self._calibrated and self._ema_t_ar_m1_ms > 0.0:
             a.net_speedup = (self._ema_t_ar_m1_ms * a.ema_accept_len) / denom
             ceiling = (self._ema_t_ar_m1_ms * (1.0 + float(dk))) / denom
-            if ceiling < self.cfg.min_net_speedup:
+            probe_k1_fail = (dk == 1) and (
+                (td >= 0.65 * self._ema_t_ar_m1_ms)
+                or ((2.0 * self._ema_t_ar_m1_ms) / obs_cost < self.cfg.min_net_speedup)
+            )
+            if ceiling < self.cfg.min_net_speedup or probe_k1_fail:
                 a.blacklisted = True
         else:
             a.net_speedup = 1.0
 
+        if ak == 0:
+            if self._probe_zero_accepts[strat] < 1000:
+                self._probe_zero_accepts[strat] += 1
+        else:
+            self._probe_zero_accepts[strat] = 0
+            if not a.blacklisted and a.net_speedup >= self.cfg.min_net_speedup:
+                self._phase2_unlocked[strat] = True
+
         if self._probe_pending and strat == self._pending_probe_strat:
             self._probe_pending = False
             self._pending_probe_strat = int(SpecStrategy.BYPASS)
-            if not a.blacklisted and a.net_speedup >= self.cfg.min_net_speedup:
+            if not a.blacklisted and ak > 0 and a.net_speedup >= self.cfg.min_net_speedup:
                 self._active_strategy = strat
+                self._phase2_unlocked[strat] = True
                 self._backoff_level = 0
                 self._canary_cooldown_left = 0
                 self._promotions += 1
@@ -485,7 +511,8 @@ class AdaptiveSpecRouter:
 
         if strat == self._active_strategy and strat > int(SpecStrategy.BYPASS):
             demote_floor = 1.0 / self.cfg.min_net_speedup
-            if a.blacklisted or (a.pulls >= 2 and a.net_speedup < demote_floor):
+            fast_zero_accept_bypass = (not self._phase2_unlocked[strat]) and (self._probe_zero_accepts[strat] >= 2)
+            if a.blacklisted or fast_zero_accept_bypass or (a.pulls >= 2 and a.net_speedup < demote_floor):
                 nxt = self._next_lower_arm(strat)
                 self._active_strategy = nxt
                 self._demotions += 1
@@ -512,7 +539,7 @@ class AdaptiveSpecRouter:
                     "pulls": int(a.pulls),
                     "blacklisted": int(a.blacklisted),
                 }
-                for a in self._arms
+                for a in self._arms[:4]
             ],
             "active_strategy": int(self._active_strategy),
             "detected_hw_tier": int(self._detected_hw_tier),

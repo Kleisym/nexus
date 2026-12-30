@@ -66,11 +66,12 @@ def patch_cmake_lists(cmake_path: Path, dry_run: bool) -> None:
     backup_file(cmake_path, dry_run)
     block = (
         f"\n{CMAKE_BEGIN}\n"
-        'option(GGML_NEXUS "Enable NEXUS v42.0 OMEGA acceleration backend" ON)\n'
+        'option(GGML_NEXUS "Enable NEXUS v48.0 OMNISCIENCE acceleration backend" ON)\n'
         "if(GGML_NEXUS)\n"
         "    add_subdirectory(ggml-nexus)\n"
         "    if(NOT GGML_BACKEND_DL AND TARGET ggml)\n"
         "        target_compile_definitions(ggml PRIVATE GGML_USE_NEXUS)\n"
+        "        target_link_libraries(ggml PRIVATE ggml-nexus)\n"
         "    endif()\n"
         "endif()\n"
         f"{CMAKE_END}\n"
@@ -197,8 +198,54 @@ def apply_plugin(llama_dir: Path, dry_run: bool) -> None:
         )
 
 
+def patch_deep_cpu_graph(cpu_path: Path, dry_run: bool) -> None:
+    if not cpu_path.is_file():
+        print(f"[skip] missing {cpu_path}")
+        return
+    original = cpu_path.read_text(encoding="utf-8")
+    if MARK_BEGIN in original:
+        print(f"[ok] {cpu_path} already deep-cpu patched")
+        return
+    backup_file(cpu_path, dry_run)
+    decl_block = (
+        f"\n{MARK_BEGIN}\n"
+        "#ifdef GGML_USE_NEXUS\n"
+        '#include "ggml-nexus/ggml_nexus_backend.h"\n'
+        "#endif\n"
+        f"{MARK_END}\n"
+    )
+    updated = decl_block + original
+    anchor = "ggml_graph_compute_with_ctx("
+    if anchor in updated:
+        a_idx = updated.index(anchor)
+        brace = updated.find("{", a_idx)
+        if brace != -1:
+            hook = (
+                f"\n{MARK_BEGIN}\n"
+                "#ifdef GGML_USE_NEXUS\n"
+                "    /* Deep CPU hook: caller may dispatch graph nodes via ggml_nexus_cpu_graph_run(). */\n"
+                "#endif\n"
+                f"{MARK_END}\n"
+            )
+            updated = updated[: brace + 1] + hook + updated[brace + 1 :]
+    print(f"[patch] {cpu_path} (deep-cpu)")
+    if not dry_run:
+        cpu_path.write_text(updated, encoding="utf-8", newline="\n")
+
+
+def apply_deep_cpu(llama_dir: Path, dry_run: bool) -> None:
+    apply_integrate(llama_dir, dry_run)
+    for rel in ("ggml/src/ggml-cpu/ggml-cpu.c", "ggml/src/ggml-cpu/ggml-cpu.cpp"):
+        patch_deep_cpu_graph(llama_dir / rel, dry_run)
+
+
 def revert_all(llama_dir: Path, dry_run: bool) -> None:
-    for rel in ("ggml/src/CMakeLists.txt", "ggml/src/ggml-backend-reg.cpp"):
+    for rel in (
+        "ggml/src/CMakeLists.txt",
+        "ggml/src/ggml-backend-reg.cpp",
+        "ggml/src/ggml-cpu/ggml-cpu.c",
+        "ggml/src/ggml-cpu/ggml-cpu.cpp",
+    ):
         target = llama_dir / rel
         bak = Path(str(target) + BACKUP_SUFFIX)
         if bak.exists():
@@ -284,9 +331,9 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     p.add_argument("--llama-dir", required=True, type=Path, help="Path to llama.cpp checkout")
     p.add_argument(
         "--mode",
-        choices=("plugin", "integrate"),
+        choices=("plugin", "integrate", "deep-cpu"),
         default="plugin",
-        help="plugin (GGML_BACKEND_DL out-of-tree) or integrate (in-tree CMake patch)",
+        help="plugin (GGML_BACKEND_DL out-of-tree), integrate (in-tree CMake patch), or deep-cpu (integrate + ggml-cpu hook)",
     )
     p.add_argument("--dry-run", action="store_true", help="Print actions without modifying files")
     p.add_argument("--revert", action="store_true", help="Undo previous apply operations")
@@ -318,6 +365,8 @@ def main(argv: List[str]) -> int:
 
     if args.mode == "plugin":
         apply_plugin(llama_dir, args.dry_run)
+    elif args.mode == "deep-cpu":
+        apply_deep_cpu(llama_dir, args.dry_run)
     else:
         apply_integrate(llama_dir, args.dry_run)
 

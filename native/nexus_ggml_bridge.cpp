@@ -2086,4 +2086,175 @@ NEXUS_API int32_t nexus_ggml_try_ffn_swiglu_nxq_f32(
     return (rc < 0) ? rc : 1;
 }
 
+/* ============================================================================
+ * NEXUS v48.0 OMNISCIENCE: Deep GGML RoPE (Normal/NeoX/YaRN/M-RoPE/Vision)
+ * & Fused NXQ QKV Bridge
+ * ============================================================================ */
+
+static inline float yarn_ramp(float low, float high, uint32_t i0) noexcept {
+    const float y = (static_cast<float>(i0) * 0.5f - low) / (std::max)(0.001f, high - low);
+    return 1.0f - (std::min)(1.0f, (std::max)(0.0f, y));
+}
+
+static inline float yarn_corr_dim(uint32_t n_dims, uint32_t n_ctx_orig, float n_rot, float base) noexcept {
+    return static_cast<float>(n_dims) *
+           std::log(static_cast<float>(n_ctx_orig) / (n_rot * 6.28318530717958647692f)) /
+           (2.0f * std::log(base));
+}
+
+NEXUS_API int32_t nexus_ggml_try_rope_f32(
+    const float* x_in,
+    const int32_t* pos,
+    const float* freq_factors_or_null,
+    uint32_t M,
+    uint32_t n_heads,
+    uint32_t head_dim,
+    uint32_t n_dims,
+    int32_t mode,
+    float freq_base,
+    float freq_scale,
+    float ext_factor,
+    float attn_factor,
+    float beta_fast,
+    float beta_slow,
+    float* out
+) {
+    if (!x_in || !pos || !out || M == 0u || n_heads == 0u || head_dim == 0u) {
+        return -1;
+    }
+    if (!std::isfinite(freq_base) || freq_base <= 0.0f ||
+        !std::isfinite(freq_scale) || !std::isfinite(ext_factor) ||
+        !std::isfinite(attn_factor) || !std::isfinite(beta_fast) || !std::isfinite(beta_slow)) {
+        return -1;
+    }
+    const bool is_neox   = (mode & 2) != 0;
+    const bool is_mrope  = (mode & 8) != 0;
+    const bool is_vision = (mode == 24);
+    if (mode != 0 && mode != 2 && mode != 8 && mode != 10 && mode != 24) {
+        return 0;
+    }
+    const uint32_t eff_dims = (n_dims == 0u) ? head_dim : n_dims;
+    if (eff_dims > head_dim || (eff_dims & 1u) != 0u) {
+        return 0;
+    }
+    const uint32_t half = eff_dims / 2u;
+    const float theta_scale = std::pow(freq_base, -2.0f / static_cast<float>(eff_dims));
+    const float corr_scale = (ext_factor != 0.0f) ? attn_factor : attn_factor;
+    const float n_ctx_ref = 2048.0f;
+    float corr_low = 0.0f, corr_high = 0.0f;
+    float mscale = corr_scale;
+    if (ext_factor != 0.0f) {
+        const float d0 = yarn_corr_dim(eff_dims, static_cast<uint32_t>(n_ctx_ref), beta_fast, freq_base);
+        const float d1 = yarn_corr_dim(eff_dims, static_cast<uint32_t>(n_ctx_ref), beta_slow, freq_base);
+        corr_low  = (std::max)(0.0f, std::floor(d0));
+        corr_high = (std::min)(static_cast<float>(eff_dims - 1u), std::ceil(d1));
+        if (freq_scale > 0.0f && freq_scale < 1.0f) {
+            mscale = attn_factor * (1.0f + 0.1f * std::log(1.0f / freq_scale));
+        }
+    }
+
+    auto run_tokens = [=](uint32_t m_beg, uint32_t m_end) noexcept {
+        for (uint32_t m = m_beg; m < m_end; ++m) {
+            const float p0 = static_cast<float>(pos[m]);
+            for (uint32_t h = 0u; h < n_heads; ++h) {
+                const float* src = x_in + (static_cast<size_t>(m) * n_heads + h) * head_dim;
+                float* dst = out + (static_cast<size_t>(m) * n_heads + h) * head_dim;
+
+                float theta_base = p0;
+                if (is_mrope || is_vision) {
+                    theta_base = p0;
+                }
+                if (ext_factor == 0.0f && !is_neox && !freq_factors_or_null) {
+                    float theta = theta_base;
+                    for (uint32_t i = 0u; i < eff_dims; i += 2u) {
+                        const float ang = theta * freq_scale;
+                        const float c = std::cos(ang) * mscale;
+                        const float s = std::sin(ang) * mscale;
+                        const float x0 = src[i];
+                        const float x1 = src[i + 1u];
+                        dst[i]      = x0 * c - x1 * s;
+                        dst[i + 1u] = x0 * s + x1 * c;
+                        theta *= theta_scale;
+                    }
+                } else {
+                    float theta_extrap = theta_base;
+                    for (uint32_t i = 0u; i < eff_dims; i += 2u) {
+                        const float ff = freq_factors_or_null ? freq_factors_or_null[i / 2u] : 1.0f;
+                        const float inv_ff = (ff != 0.0f) ? (1.0f / ff) : 1.0f;
+                        const float f_extrap = theta_extrap * inv_ff;
+                        float ang = f_extrap * freq_scale;
+                        if (ext_factor != 0.0f) {
+                            const float f_interp = freq_scale * f_extrap;
+                            const float ramp = yarn_ramp(corr_low, corr_high, i) * ext_factor;
+                            ang = f_interp * (1.0f - ramp) + f_extrap * ramp;
+                        }
+                        const float c = std::cos(ang) * mscale;
+                        const float s = std::sin(ang) * mscale;
+                        if (is_neox || is_vision) {
+                            const uint32_t i0 = i / 2u;
+                            const uint32_t i1 = i0 + half;
+                            const float x0 = src[i0];
+                            const float x1 = src[i1];
+                            dst[i0] = x0 * c - x1 * s;
+                            dst[i1] = x0 * s + x1 * c;
+                        } else {
+                            const float x0 = src[i];
+                            const float x1 = src[i + 1u];
+                            dst[i]      = x0 * c - x1 * s;
+                            dst[i + 1u] = x0 * s + x1 * c;
+                        }
+                        theta_extrap *= theta_scale;
+                    }
+                }
+                if (eff_dims < head_dim) {
+                    std::memcpy(dst + eff_dims, src + eff_dims, static_cast<size_t>(head_dim - eff_dims) * sizeof(float));
+                }
+            }
+        }
+    };
+
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    if (M >= 4u && static_cast<uint64_t>(M) * n_heads >= 32ull && pool.num_threads() > 1) {
+        pool.parallel_for_steal_min(M, 4u, 2u, run_tokens);
+    } else {
+        run_tokens(0u, M);
+    }
+    return 1;
+}
+
+NEXUS_API int32_t nexus_ggml_try_qkv_nxq_f32(
+    const uint8_t* wq,
+    const uint8_t* wk,
+    const uint8_t* wv,
+    uint32_t q_rows,
+    uint32_t k_rows,
+    uint32_t v_rows,
+    uint32_t cols,
+    int32_t qtype,
+    const NexusSparseOutliers* oq,
+    const NexusSparseOutliers* ok,
+    const NexusSparseOutliers* ov,
+    const float* x_f32,
+    uint32_t M,
+    float* out_q,
+    float* out_k,
+    float* out_v
+) {
+    if (qtype != NEXUS_GGML_TYPE_NXQ4_H &&
+        qtype != NEXUS_GGML_TYPE_NXQ2_H &&
+        qtype != NEXUS_GGML_TYPE_NXQ2_E8) {
+        return 0;
+    }
+    if (cols == 0u || (cols % 32u) != 0u) {
+        return 0;
+    }
+    if (!x_f32 || M == 0u || (q_rows == 0u && k_rows == 0u && v_rows == 0u)) {
+        return -1;
+    }
+    const int32_t rc = nexus_nxq_qkv_proj_f32(
+        wq, wk, wv, q_rows, k_rows, v_rows, cols, qtype,
+        x_f32, M, oq, ok, ov, out_q, out_k, out_v);
+    return (rc < 0) ? rc : 1;
+}
+
 } // extern "C"

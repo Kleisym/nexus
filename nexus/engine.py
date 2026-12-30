@@ -63,11 +63,15 @@ from .native_ffi import (
     QuantMatrix,
     TmacQ2Matrix,
     bf16_u16_to_f32,
+    deltanet_forward_f32,
     f32_to_bf16_u16,
     hc_post_mix_f32,
+    hc_post_mix_mean_f32,
     hc_pre_mix_f32,
+    hc_pre_rmsnorm_f32,
     hc_sinkhorn_f32,
     load_core_lib,
+    moe_ffn_f32,
     native_available,
     rmsnorm_f32,
     rope_inplace_f32,
@@ -1698,36 +1702,16 @@ class NexusEngine:
             return np.asarray(w.gemm(x_in), dtype=np.float32)
 
         in_ws = (dn.w_q, dn.w_k, dn.w_v, dn.w_alpha, dn.w_beta, dn.w_gate)
-        if all(isinstance(w, np.ndarray) for w in in_ws):
-            if dn._w_fused_in is None or dn._w_fused_splits is None:
-                dn._w_fused_in = np.ascontiguousarray(np.concatenate(in_ws, axis=0), dtype=np.float32)
-                sizes = [int(w.shape[0]) for w in in_ws]
-                offs: list[int] = []
-                acc = 0
-                for sz in sizes:
-                    acc += sz
-                    offs.append(acc)
-                dn._w_fused_splits = (offs[0], offs[1], offs[2], offs[3], offs[4], offs[5])
-            p_all = h @ dn._w_fused_in.T
-            s0, s1, s2, s3, s4, s5 = dn._w_fused_splits
-            q_all = p_all[:, :s0].reshape(T, nh, dk)
-            k_all = p_all[:, s0:s1].reshape(T, nh, dk)
-            v_all = p_all[:, s1:s2].reshape(T, nh, dv)
-            alpha_raw = p_all[:, s2:s3]
-            beta_raw = p_all[:, s3:s4]
-            gate_all = p_all[:, s4:s5].reshape(T, nh, dv)
-        else:
-            q_all = _proj(dn.w_q, h).reshape(T, nh, dk)
-            k_all = _proj(dn.w_k, h).reshape(T, nh, dk)
-            v_all = _proj(dn.w_v, h).reshape(T, nh, dv)
-            alpha_raw = _proj(dn.w_alpha, h)
-            beta_raw = _proj(dn.w_beta, h)
-            gate_all = _proj(dn.w_gate, h).reshape(T, nh, dv)
-
-        # Hoist sigmoid/SiLU outside token loop.
-        alpha_all = (np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(alpha_raw, -40.0, 40.0)))).astype(np.float32, copy=False)
-        beta_all = (np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(beta_raw, -40.0, 40.0)))).astype(np.float32, copy=False)
-        gate_silu_all = _silu(gate_all).astype(np.float32, copy=False)
+        all_in_np = all(isinstance(w, np.ndarray) for w in in_ws)
+        if all_in_np and (dn._w_fused_in is None or dn._w_fused_splits is None):
+            dn._w_fused_in = np.ascontiguousarray(np.concatenate(in_ws, axis=0), dtype=np.float32)
+            sizes = [int(w.shape[0]) for w in in_ws]
+            offs: list[int] = []
+            acc = 0
+            for sz in sizes:
+                acc += sz
+                offs.append(acc)
+            dn._w_fused_splits = (offs[0], offs[1], offs[2], offs[3], offs[4], offs[5])
 
         # Initialize or reuse O(1) per-layer recurrent state & conv1d buffer
         if ssm_states is not None:
@@ -1755,6 +1739,67 @@ class NexusEngine:
             and int(ssm_manager.cfg.d_k) == dk
             and int(ssm_manager.cfg.d_v) == dv
         )
+
+        # Native C++20 fused Gated DeltaNet forward (v48.0 OMNISCIENCE)
+        if (
+            not use_mgr
+            and all_in_np
+            and isinstance(dn.w_out, np.ndarray)
+            and (dn.norm is None or isinstance(dn.norm, np.ndarray))
+            and dn._w_fused_in is not None
+        ):
+            wo_c = getattr(dn, "_w_out_c", None)
+            if wo_c is None:
+                wo_c = np.ascontiguousarray(dn.w_out, dtype=np.float32)
+                setattr(dn, "_w_out_c", wo_c)
+            cw_c = getattr(dn, "_conv_w_c", None)
+            if cw_c is None and dn.conv_weight is not None:
+                cw_c = np.ascontiguousarray(dn.conv_weight, dtype=np.float32)
+                setattr(dn, "_conv_w_c", cw_c)
+            nw_c = getattr(dn, "_norm_c", None)
+            if nw_c is None and dn.norm is not None:
+                nw_c = np.ascontiguousarray(dn.norm, dtype=np.float32)
+                setattr(dn, "_norm_c", nw_c)
+            nat_dn = deltanet_forward_f32(
+                h,
+                nh,
+                dk,
+                dv,
+                dn._w_fused_in,
+                cw_c if dn.conv_width > 0 else None,
+                cstate if dn.conv_width > 0 else None,
+                S,
+                a_log=None,
+                dt_bias=None,
+                norm_w=nw_c,
+                rms_eps=self.rms_eps,
+                w_out=wo_c,
+            )
+            if nat_dn is not None:
+                return nat_dn
+
+        if all_in_np and dn._w_fused_in is not None and dn._w_fused_splits is not None:
+            p_all = h @ dn._w_fused_in.T
+            s0, s1, s2, s3, s4, s5 = dn._w_fused_splits
+            q_all = p_all[:, :s0].reshape(T, nh, dk)
+            k_all = p_all[:, s0:s1].reshape(T, nh, dk)
+            v_all = p_all[:, s1:s2].reshape(T, nh, dv)
+            alpha_raw = p_all[:, s2:s3]
+            beta_raw = p_all[:, s3:s4]
+            gate_all = p_all[:, s4:s5].reshape(T, nh, dv)
+        else:
+            q_all = _proj(dn.w_q, h).reshape(T, nh, dk)
+            k_all = _proj(dn.w_k, h).reshape(T, nh, dk)
+            v_all = _proj(dn.w_v, h).reshape(T, nh, dv)
+            alpha_raw = _proj(dn.w_alpha, h)
+            beta_raw = _proj(dn.w_beta, h)
+            gate_all = _proj(dn.w_gate, h).reshape(T, nh, dv)
+
+        # Hoist sigmoid/SiLU outside token loop.
+        alpha_all = (np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(alpha_raw, -40.0, 40.0)))).astype(np.float32, copy=False)
+        beta_all = (np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(beta_raw, -40.0, 40.0)))).astype(np.float32, copy=False)
+        gate_silu_all = _silu(gate_all).astype(np.float32, copy=False)
+
         y_raw = np.empty((T, nh, dv), dtype=np.float32)
 
         if not use_mgr and T > 1:
@@ -1841,7 +1886,44 @@ class NexusEngine:
         return _proj(dn.w_out, out.reshape(T, nh * dv)).astype(np.float32, copy=False)
 
     def _run_moe_layer(self, moe: _MoEWeights, hf: np.ndarray) -> np.ndarray:
-        """Run sparse top-k Mixture-of-Experts FFN (QuantMatrix grouped or expert-grouped batched GEMM)."""
+        """Run sparse top-k Mixture-of-Experts FFN (native fused FP32, QuantMatrix grouped, or fallback)."""
+        if (
+            moe.experts_gate
+            and isinstance(moe.router, np.ndarray)
+            and all(isinstance(w, np.ndarray) for w in moe.experts_gate)
+            and all(isinstance(w, np.ndarray) for w in moe.experts_up)
+            and all(isinstance(w, np.ndarray) for w in moe.experts_down)
+            and (moe.shared_gate is None or isinstance(moe.shared_gate, np.ndarray))
+            and (moe.shared_up is None or isinstance(moe.shared_up, np.ndarray))
+            and (moe.shared_down is None or isinstance(moe.shared_down, np.ndarray))
+        ):
+            packed = getattr(moe, "_packed_fp32", None)
+            if packed is None:
+                wr = np.ascontiguousarray(moe.router, dtype=np.float32)
+                wg = np.ascontiguousarray(np.stack(moe.experts_gate, axis=0), dtype=np.float32)
+                wu = np.ascontiguousarray(np.stack(moe.experts_up, axis=0), dtype=np.float32)
+                wd = np.ascontiguousarray(np.stack(moe.experts_down, axis=0), dtype=np.float32)
+                sg = np.ascontiguousarray(moe.shared_gate, dtype=np.float32) if moe.shared_gate is not None else None
+                su = np.ascontiguousarray(moe.shared_up, dtype=np.float32) if moe.shared_up is not None else None
+                sd = np.ascontiguousarray(moe.shared_down, dtype=np.float32) if moe.shared_down is not None else None
+                packed = (wr, wg, wu, wd, sg, su, sd)
+                setattr(moe, "_packed_fp32", packed)
+            wr, wg, wu, wd, sg, su, sd = packed
+            nat_moe = moe_ffn_f32(
+                hf,
+                int(moe.top_k),
+                wr,
+                wg,
+                wu,
+                wd,
+                w_sh_gate=sg,
+                w_sh_up=su,
+                w_sh_down=sd,
+                norm_topk_prob=bool(moe.norm_topk_prob),
+            )
+            if nat_moe is not None:
+                return nat_moe
+
         logits = hf @ moe.router.T  # [T, E]
         logits = logits - np.max(logits, axis=-1, keepdims=True)
         probs = np.exp(np.clip(logits, -60.0, 0.0))
@@ -1934,15 +2016,30 @@ class NexusEngine:
         use_hc = self.hc_streams > 1 and any(ly.hc_attn is not None or ly.hc_ffn is not None for ly in self._layers)
         streams = np.repeat(x[:, None, :], self.hc_streams, axis=1) if use_hc else None
 
-        for li, layer in enumerate(self._layers):
-            # Hyper-Connection pre-mix (if enabled)
-            if use_hc and streams is not None and layer.hc_attn is not None:
-                alpha_t = np.broadcast_to(layer.hc_attn.alpha[None, :], (T, self.hc_streams))
-                x_in = hc_pre_mix_f32(streams, alpha_t)
-            else:
-                x_in = x
+        # Hoist Lazy PLE disk/LRU lookup once before layer loop (v48.0 OMNISCIENCE)
+        ple_all_rows: Optional[np.ndarray] = None
+        if (
+            self.ple_store is not None
+            and inputs_embeds is None
+            and any(ly.ple is not None for ly in self._layers)
+        ):
+            try:
+                ple_all_rows = self.ple_store.lookup(ids_list)
+            except Exception:
+                ple_all_rows = None
 
-            h = _rms_norm(x_in, layer.attn_norm, self.rms_eps)
+        for li, layer in enumerate(self._layers):
+            # Hyper-Connection fused pre-mix + RMSNorm (if enabled)
+            if use_hc and streams is not None and layer.hc_attn is not None:
+                h_nat = hc_pre_rmsnorm_f32(streams, layer.hc_attn.alpha, layer.attn_norm, self.rms_eps)
+                if h_nat is not None:
+                    h = h_nat
+                else:
+                    alpha_t = np.broadcast_to(layer.hc_attn.alpha[None, :], (T, self.hc_streams))
+                    x_in = hc_pre_mix_f32(streams, alpha_t)
+                    h = _rms_norm(x_in, layer.attn_norm, self.rms_eps)
+            else:
+                h = _rms_norm(x, layer.attn_norm, self.rms_eps)
             if layer.layer_kind == "linear_deltanet" and layer.deltanet is not None:
                 attn_sub = self._run_deltanet_layer(
                     li,
@@ -2020,11 +2117,15 @@ class NexusEngine:
                                     if hasattr(kv, "gather_kv"):
                                         k_sel0, v_sel0 = kv.gather_kv(idxs0)
                                     else:
-                                        kf0, vf0 = kv.materialize_kv()
+                                        kv_v = kv.kv_view_if_fp32() if hasattr(kv, "kv_view_if_fp32") else None
+                                        kf0, vf0 = kv_v if kv_v is not None else kv.materialize_kv()
                                         k_sel0, v_sel0 = kf0[:, idxs0, :], vf0[:, idxs0, :]
                                     attn_out_h[:, 0, :] = _sparse_attend_vec(q_h[:, 0, :], k_sel0, v_sel0)
                         else:
-                            if hasattr(kv, "materialize_kv"):
+                            kv_v = kv.kv_view_if_fp32() if hasattr(kv, "kv_view_if_fp32") else None
+                            if kv_v is not None:
+                                k_full, v_full = kv_v
+                            elif hasattr(kv, "materialize_kv"):
                                 k_full, v_full = kv.materialize_kv()
                             else:
                                 k_full, v_full = k_h, v_h
@@ -2056,7 +2157,8 @@ class NexusEngine:
                     kv.append(k_h, v_h)
                     if mask_bool is not None:
                         scale = np.float32(1.0 / np.sqrt(float(self.head_dim)))
-                        k_full, v_full = kv.materialize_kv()
+                        kv_v = kv.kv_view_if_fp32() if hasattr(kv, "kv_view_if_fp32") else None
+                        k_full, v_full = kv_v if kv_v is not None else kv.materialize_kv()
                         if self.num_kv_heads > 0 and (self.num_heads % self.num_kv_heads) == 0:
                             g_rep = self.num_heads // self.num_kv_heads
                             q_g = q_h.reshape(self.num_kv_heads, g_rep, T, self.head_dim)
@@ -2121,10 +2223,15 @@ class NexusEngine:
                 attn_sub = layer.w_o(attn_flat)
 
             if use_hc and streams is not None and layer.hc_attn is not None:
-                h_res_t = np.broadcast_to(layer.hc_attn.h_res()[None, :, :], (T, self.hc_streams, self.hc_streams))
-                beta_t = np.broadcast_to(layer.hc_attn.beta[None, :], (T, self.hc_streams))
-                streams = hc_post_mix_f32(streams, h_res_t, beta_t, attn_sub)
-                x = np.mean(streams, axis=1)
+                hr_a = layer.hc_attn.h_res()
+                nat_post = hc_post_mix_mean_f32(streams, attn_sub, layer.hc_attn.beta, hr_a, want_mean=True)
+                if nat_post is not None and nat_post[1] is not None:
+                    streams, x = nat_post
+                else:
+                    h_res_t = np.broadcast_to(hr_a[None, :, :], (T, self.hc_streams, self.hc_streams))
+                    beta_t = np.broadcast_to(layer.hc_attn.beta[None, :], (T, self.hc_streams))
+                    streams = hc_post_mix_f32(streams, h_res_t, beta_t, attn_sub)
+                    x = np.mean(streams, axis=1)
             else:
                 x = x + attn_sub
 
@@ -2136,9 +2243,20 @@ class NexusEngine:
                     except Exception:
                         pass
 
-            # Optional Per-Layer Embedding (Lazy PLE) gated injection
+            # Optional Per-Layer Embedding (Lazy PLE) gated injection (sliced from hoisted lookup)
             if layer.ple is not None and self.ple_store is not None and inputs_embeds is None:
-                ple_vec = self.ple_store.lookup(ids_list, layer_idx=li)
+                if ple_all_rows is not None and ple_all_rows.shape[0] == T:
+                    p_dim = int(self.ple_store.ple_dim)
+                    n_pl = int(self.ple_store.num_layers)
+                    if int(self.ple_store.row_elems) >= p_dim * n_pl and n_pl > 1:
+                        c0 = (li % n_pl) * p_dim
+                        ple_vec = ple_all_rows[:, c0 : c0 + p_dim]
+                    elif ple_all_rows.shape[1] > p_dim:
+                        ple_vec = ple_all_rows[:, :p_dim]
+                    else:
+                        ple_vec = ple_all_rows
+                else:
+                    ple_vec = self.ple_store.lookup(ids_list, layer_idx=li)
                 if ple_vec.shape[0] == T:
                     gate_p = np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(ple_vec @ layer.ple.gate.T, -40.0, 40.0)))
                     ple_inj = gate_p * (ple_vec @ layer.ple.proj.T)
@@ -2149,12 +2267,15 @@ class NexusEngine:
                         streams = streams + ple_inj[:, None, :]
 
             if use_hc and streams is not None and layer.hc_ffn is not None:
-                alpha_f = np.broadcast_to(layer.hc_ffn.alpha[None, :], (T, self.hc_streams))
-                x_ff_in = hc_pre_mix_f32(streams, alpha_f)
+                hf_nat = hc_pre_rmsnorm_f32(streams, layer.hc_ffn.alpha, layer.ffn_norm, self.rms_eps)
+                if hf_nat is not None:
+                    hf = hf_nat
+                else:
+                    alpha_f = np.broadcast_to(layer.hc_ffn.alpha[None, :], (T, self.hc_streams))
+                    x_ff_in = hc_pre_mix_f32(streams, alpha_f)
+                    hf = _rms_norm(x_ff_in, layer.ffn_norm, self.rms_eps)
             else:
-                x_ff_in = x
-
-            hf = _rms_norm(x_ff_in, layer.ffn_norm, self.rms_eps)
+                hf = _rms_norm(x, layer.ffn_norm, self.rms_eps)
             if layer.moe is not None:
                 ff_out = self._run_moe_layer(layer.moe, hf)
             elif (
@@ -2187,10 +2308,15 @@ class NexusEngine:
                 ff_out = layer.w_down(swiglu_act_f32(layer.w_gate(hf), layer.w_up(hf)))
 
             if use_hc and streams is not None and layer.hc_ffn is not None:
-                h_res_f = np.broadcast_to(layer.hc_ffn.h_res()[None, :, :], (T, self.hc_streams, self.hc_streams))
-                beta_f = np.broadcast_to(layer.hc_ffn.beta[None, :], (T, self.hc_streams))
-                streams = hc_post_mix_f32(streams, h_res_f, beta_f, ff_out)
-                x = np.mean(streams, axis=1)
+                hr_f = layer.hc_ffn.h_res()
+                nat_post_f = hc_post_mix_mean_f32(streams, ff_out, layer.hc_ffn.beta, hr_f, want_mean=True)
+                if nat_post_f is not None and nat_post_f[1] is not None:
+                    streams, x = nat_post_f
+                else:
+                    h_res_f = np.broadcast_to(hr_f[None, :, :], (T, self.hc_streams, self.hc_streams))
+                    beta_f = np.broadcast_to(layer.hc_ffn.beta[None, :], (T, self.hc_streams))
+                    streams = hc_post_mix_f32(streams, h_res_f, beta_f, ff_out)
+                    x = np.mean(streams, axis=1)
             else:
                 x = x + ff_out
 
@@ -3032,6 +3158,11 @@ class NexusSession:
                     ssm_manager=self.ssm_manager if record_wave else None,
                 )
                 self._cached_ids.extend(feed)
+                if record_wave and self.ssm_manager is not None and getattr(self.ssm_manager, "ring_slots_active", False):
+                    try:
+                        self.ssm_manager.commit_slot(max(-1, len(feed) - 1))
+                    except Exception:
+                        pass
                 out = logits[-(len(draft) + 1) :]
             if first_tok_ms == 0.0:
                 first_tok_ms = (time.perf_counter() - t_start) * 1e3

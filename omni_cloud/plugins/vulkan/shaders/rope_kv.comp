@@ -1,0 +1,49 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint pos_start;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint max_seq;
+    float rope_theta;
+} pc;
+
+layout(std430, binding = 0) buffer QBuf          { float q_vals[]; };
+layout(std430, binding = 1) readonly buffer KBuf { float k_vals[]; };
+layout(std430, binding = 2) readonly buffer VBuf { float v_vals[]; };
+layout(std430, binding = 3) buffer KCache        { float kc_vals[]; };
+layout(std430, binding = 4) buffer VCache        { float vc_vals[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    uint half_d = pc.head_dim >> 1u;
+    if (m >= pc.M || i >= half_d) return;
+
+    uint pos = pc.pos_start + m;
+    float theta = (pc.rope_theta > 0.0) ? pc.rope_theta : 10000.0;
+    float ang = float(pos) * pow(theta, -2.0 * float(i) / float(pc.head_dim));
+    float cs = cos(ang);
+    float sn = sin(ang);
+
+    for (uint h = 0u; h < pc.n_heads; ++h) {
+        uint base = (m * pc.n_heads + h) * pc.head_dim;
+        float a = q_vals[base + i];
+        float b = q_vals[base + i + half_d];
+        q_vals[base + i] = a * cs - b * sn;
+        q_vals[base + i + half_d] = b * cs + a * sn;
+    }
+    for (uint kv = 0u; kv < pc.n_kv_heads; ++kv) {
+        uint src_base = (m * pc.n_kv_heads + kv) * pc.head_dim;
+        uint dst_base = (kv * pc.max_seq + pos) * pc.head_dim;
+        float a = k_vals[src_base + i];
+        float b = k_vals[src_base + i + half_d];
+        kc_vals[dst_base + i] = a * cs - b * sn;
+        kc_vals[dst_base + i + half_d] = b * cs + a * sn;
+        vc_vals[dst_base + i] = v_vals[src_base + i];
+        vc_vals[dst_base + i + half_d] = v_vals[src_base + i + half_d];
+    }
+}

@@ -1,4 +1,4 @@
-"""Command-line interface for standalone ``disk_context`` (NEXUS v47.0 APOTHEOSIS).
+"""Command-line interface for standalone ``disk_context`` (NEXUS v48.0 OMNISCIENCE).
 
 Subcommands:
   - ``info``          : Show capabilities, codecs, presets, and optional packages.
@@ -73,7 +73,7 @@ from .lba_vault import (
 )
 from .radix_tree import RADIX_FILENAME, DiskPrefixRadixTree
 
-PACKAGE_VERSION = "47.0.0"
+PACKAGE_VERSION = "48.0.0"
 
 
 # ---------------------------------------------------------------------------
@@ -1065,7 +1065,7 @@ def cmd_demo_zero_ram(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="disk_context",
-        description="Standalone Zero-RAM Disk Context Offloader (NEXUS v47.0 APOTHEOSIS)",
+        description="Standalone Zero-RAM Disk Context Offloader (NEXUS v48.0 OMNISCIENCE)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

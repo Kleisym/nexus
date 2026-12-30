@@ -8,6 +8,7 @@ with ``fsync`` before ``os.replace`` and an embedded CRC32 integrity check
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
@@ -23,7 +24,16 @@ from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
-from .codecs import KVCacheCorruptionError
+from .codecs import KVCacheCorruptionError, _get_core_lib, _get_ctypes_fn
+
+_CHAIN_ARGTYPES = [
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_uint32),
+]
 
 RADIX_FILENAME = "kv_radix.nxrt"
 _RADIX_MAGIC = b"NXRT2900"
@@ -123,11 +133,27 @@ class DiskPrefixRadixTree:
             self._load()
 
     def _chain_hash(self, parent_hash: bytes, block_tokens: Sequence[int]) -> bytes:
-        if isinstance(block_tokens, np.ndarray):
-            arr = np.ascontiguousarray(block_tokens, dtype=np.int64).ravel()
-            return _blake2b_128(parent_hash + struct.pack("<I", int(arr.size)) + arr.tobytes())
-        n = len(block_tokens)
-        return _blake2b_128(parent_hash + struct.pack(f"<I{n}q", n, *block_tokens))
+        arr = (
+            np.ascontiguousarray(block_tokens, dtype=np.int64).ravel()
+            if isinstance(block_tokens, np.ndarray)
+            else np.asarray(block_tokens, dtype=np.int64).ravel()
+        )
+        n = int(arr.size)
+        if n > 0:
+            lib = _get_core_lib()
+            c_fn = (
+                _get_ctypes_fn(lib, "nexus_prefix_chain_blake2b128", ctypes.c_int32, _CHAIN_ARGTYPES)
+                if lib is not None and hasattr(lib, "nexus_prefix_chain_blake2b128")
+                else None
+            )
+            if c_fn is not None and len(parent_hash) == 16:
+                out16 = np.empty(16, dtype=np.uint8)
+                n_blk = ctypes.c_uint32(0)
+                ph_arr = np.frombuffer(parent_hash, dtype=np.uint8)
+                rc = int(c_fn(ph_arr.ctypes.data, arr.ctypes.data, n, n, out16.ctypes.data, ctypes.byref(n_blk)))
+                if rc == 0 and int(n_blk.value) == 1:
+                    return out16.tobytes()
+        return _blake2b_128(parent_hash + struct.pack("<I", n) + arr.tobytes())
 
     def _chunk_tokens(self, token_ids: Sequence[int]) -> list[Sequence[int]]:
         n = len(token_ids)

@@ -1,4 +1,63 @@
-# NEXUS v45.0 HYPERNOVA + Nexter v6.0 OMEGA — Benchmarks
+# NEXUS v48.0 OMNISCIENCE + Nexter v6.0 OMEGA — Benchmarks
+
+> [!NOTE]
+> **Zero fabricated, slept, or interpolated numbers.**
+> - **v48.0 OMNISCIENCE (`48.0.0`)** cells come verbatim from [`bench/results/v48_omniscience.json`](bench/results/v48_omniscience.json) (`x86_64-AVX2+FMA`, `native_available=true`, `elapsed_s=148.684`, **`b15`–`b20`: `"ok"`**, `zero_sleep=true`, `bit_flips=0`, `gpu_max_spill=0`, `vram_after_mb=0`).
+> - **Honest physical limits respected:** uniform incompressible noise hits `RAW_BYPASS` (`0 B` bloat, Shannon limit); single-token `M=1` dense decode remains bounded by memory bandwidth (`tok/s <= BW / bytes_per_token`).
+
+## How to Reproduce (`v48.0 OMNISCIENCE`)
+
+```bash
+python bench/bench_universal_v48.py --output bench/results/v48_omniscience.json
+python -m nexus.cli refutation --format json
+pytest -v bench/test_universal_suite.py
+python -m disk_context verify
+python scripts/resource_limiter.py self-test
+```
+
+### `v48.0 OMNISCIENCE` Verification Matrix
+
+- **Native C++20 (`15` base + `3` ISA TUs = `18` unique):** `nexus_tests.exe` (**`ALL NEXUS NATIVE TESTS PASSED.`**) & `ggml_nexus_integration_test.exe` (**`9/9 PASSED`**, incl. Test 9 `rope_err=0, qkv_err=0, fb=1`).
+- **OpenCL 2.0 `Ellesmere` (`38` parts, `Part2` SHA-256 exact, 4 plugin options `OFF`):** `nexus-worker.exe --self-test` **`Result: PASS`**, `all_spill=0, quant_spill=0, vram_delta=0, vram_after=0`.
+- **Full `140`-test Python suite:** `137/140` full solo run (`875.30 s`, `0 skipped`) + `7/7` targeted re-run (`58.54 s`) verifying fixes for `test_42`, `test_87`, and `test_140` (all `140` green locally; CI runs all `140`).
+- **Standalone checks:** `disk_context verify` **`29/29 PASSED`**; `resource_limiter.py self-test` **`11/11 PASSED`** (`warnings=[]`).
+
+### `bench_20_v48_omniscience_breakthroughs` (`v48_omniscience.json`, `elapsed_s=36.513`, `zero_sleep=true`)
+
+- **Workload Z1 (Algebraic T-MAC $E_8$ & Fused/Sparse `NXQ`, `[256, 512, 8]`):**
+  - `nxq4_h`: `separate=2.962 ms`, **`fused=1.0439 ms` (`2.837×`)**, **`sparse=0.7947 ms` (`3.727×`, `50%` active)**, `qkv_max_err=4.768e-07`, `ffn_max_err=9.537e-07`.
+  - `nxq2_e8`: `separate=1.7695 ms`, **`fused=0.7814 ms` (`2.265×`)**, **`sparse=0.9676 ms` (`1.829×`, `50%` active)**, `qkv_max_err=0.0`, `ffn_max_err=9.537e-07`.
+- **Workload Z2 (Warmed OpenCL `Part35`/`Part38` & Zero-Copy `hybrid_m_split`):**
+  - `nxq4_h`: **`m1=0.4973 ms`**, **`m8=0.3956 ms`**, `m1_cos=1.0`. `nxq2_e8`: **`m1=0.5329 ms`**, **`m8=0.4299 ms`**, `m1_cos=1.0`.
+  - **`hybrid_m_split` (`Q4_0`, `m_gpu=192 / m_cpu=64`):** `gpu_only=1.3841 ms`, `cpu_only=2.55 ms`, **`auto=1.3143 ms` (`ratio_vs_best_single=0.95`)**, `cos=0.999996`, `gpu_max_spill=0`, `vram_after_mb=0`.
+- **Workload Z3 (`NXAR-Q`, `disk_context` Causal+Tail Parseval & `DegenerationGuard`):**
+  - `NXAR-Q` (`NXAQ3101`): `q4_0=1.1366×`, `nxq4_h=1.1023×`, `nxq2_e8=1.0809×`, **`bit_flips=0`**, uniform noise `RAW_BYPASS=true`.
+  - `disk_context` (`157` tok = 2 sealed pages + 29 tail): `parseval_domain_used=true, native_attn_hits=1`.
+  - `DegenerationGuard`: `batch_4096_ms=0.9551 ms`, `logits_32k_ms=0.0086 ms`, `native_active=true`.
+- **Workload Z4 (Sub-ms Hybrid, Ring-Slot SSM, Native Wire, Hypervisor & 8-Proof Lab):**
+  - `hybrid_forward_median_ms=2.0918 ms`; `ssm_ring_slot`: `enable_rc=1, commit_rc=0`; `wire_fwht_e8_cpp`: **`2.3266 vs 48.7628 ms` (`20.959×` speedup, `2,600 B`, `12.603×`)**; `elastic_zero_copy_ok=true`; **`refutation_8_proofs`: `8/8 PASS` (`1,034.231 ms`)**.
+
+### Cross-Suite Gains (`b15`–`b19` in `v48_omniscience.json`)
+
+- **`b15` Prefill & Weak-HW Cloud:** `q4_0_4x4` **`384,615.4 tok/s`** (`0.6656 ms`, `4.304×`); `iq2_xxs` **`212,530.4 tok/s`** (`1.2045 ms`, `5.175×`); `sparse_ffn_prefill_q4_0` **`1.778×`** (`1.2834 → 0.7219 ms`, `err=5.96e-08`); `elastic_hypervisor_oversub_fp32` **`19.431×` wave speedup** (`KL=0.0`, `16.0×` less disk I/O); `q4_0` `hybrid_m_split` `cos=1.0`, `spill=0`, `vram_after_mb=0`.
+- **`b16` Hybrid Engine:** `hc_sinkhorn=0.0579 ms`, `sparse_indexer=0.7224 ms`, `lazy_ple=0.1323 ms` (`64.0×` RAM savings, `err=0.0`), `lora_add=0.0397 ms`, **`hybrid_forward_ms=2.1931 ms`** (was `4.0952 ms` in v45, `22.6017 ms` in v44), `video_reduction_pct=80.0%` (`1.3821 ms`).
+- **`b17` OpenCL & Lossless Quant-Spec:** `nxq4_h` **`M1=0.5043 ms`**, `M8=0.4537 ms`, `M64=0.457 ms` (`cos=1.0`); `nxq2_h` `M1=0.5115 ms`, **`M8=0.3033 ms`**, `M64=0.3554 ms` (`cos=1.0`); `LOSSLESS_BIT_EXACT`, `kl=0.0, exact=1.0, bit_flips=0`.
+- **`b18` & `b19`:** `nxq4_parseval=0.1783 ms` (`3.67×` vs FP32 `0.6539 ms`); `b19` Y1 `nxq4_h` `1.906×`, `nxq2_e8` `2.667×`, `ggml_rc=1, err=0.0`; Y2 `nxq2_e8_parseval` `cos=0.962726 > nxq2_parseval 0.956263` (`12.8×` BW), `disk_context` `0.953464 > 0.945739` (`0.283 ms`); Y3 **`native_shadow_speedup_x=2.174×`** (`8.0442 vs 17.4875 ms`, `KL=0.0, exact=1.0, bit_flips=0`); Y4 `nxq2_e8` `12.893×` slab (`exact=1.0, kl=2.28e-06`), `nxq_mix` `9.212×` slab (`exact=1.0, KL=0.0`), `fwht_e8_delta=431.158×` (`76 B`, `cos=0.99999`, `R=2` failover `cos=1.0`).
+
+### `nexus refutation --format json` (`8/8 PASS`, `1,076.709 ms`, `seed=46`)
+
+- `e8_vs_panter_dite`: `10.6491 dB` vs LM `9.3548` (`+1.2943 dB`) vs `nxq2_h` `9.8434` (`+0.8056 dB`).
+- `parseval_nxq_kv`: `12.8×` E8 (`0.925243 > 0.914127`), `disk_ctx_causal_cosine=0.934101` (`nexus_disk_kv_attend64_masked_f32`).
+- `fused_nxq_speedup`: `nxq4_h` `2.427×` (sparse `2.351×`), `nxq2_e8` `1.882×` (sparse `2.038×`), `max_abs_err=4.768e-07`.
+- `tree_spec_kl0`: `KL=0.0, exact=1.0, bit_flips=0`, `native_shadow_speedup_x=5.771×`.
+- `supercluster_fwht_e8`: `fwht_e8` `12.603×` (`25.65×` C++20 speedup), `fwht_e8_delta` `431.158×` (`4.47×`).
+- `nxar_q_lossless_quant`: `q4_0=1.1274×`, `nxq4_h=1.0911×`, `nxq2_e8=1.0628×`, `0` flips, noise `RAW_BYPASS`.
+- `hybrid_engine_sub1ms`: `HC=0.0134 ms (3.49×)`, `DeltaNet=0.324 ms (4.03×)`, `MoE=0.0596 ms (8.12×)`.
+- `multimodal_simd_accel`: **`9.5×` geomean** (`taylor=8.31×`, `diffusion=43.35×`, `cache3d=2.08×`, `visionzip=13.09×`, `temporal=7.88×`).
+
+---
+
+## Historical Baseline: NEXUS v45.0 HYPERNOVA + Nexter v6.0 OMEGA
 
 > [!NOTE]
 > **Zero fabricated, slept, or interpolated numbers.**

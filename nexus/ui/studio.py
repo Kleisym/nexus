@@ -969,7 +969,7 @@ details.think-box pre {{
   <section id="tab-ceiling" class="tab-panel" role="tabpanel">
     <div class="card">
       <div class="card-head">
-        <span class="card-title">Live 5-Proof Ceiling-Breaker Refutation Lab</span>
+        <span class="card-title">NEXUS v48.0 OMNISCIENCE &mdash; Live 8-Proof Ceiling-Breaker Lab</span>
         <span class="pill" id="cb-verdict-pill">ready</span>
       </div>
       <div class="row-end">
@@ -978,11 +978,13 @@ details.think-box pre {{
         </label>
         <label class="chk" style="margin-bottom:6px;">
           <input type="checkbox" id="cb-quick" checked>
-          <span>Quick mode (&lt;400ms target)</span>
+          <span>Quick mode (&lt;1s target)</span>
         </label>
-        <button type="button" class="btn primary" id="btn-run-refutation">Run 5-Proof Refutation</button>
+        <button type="button" class="btn" id="btn-run-selected">Run Selected</button>
+        <button type="button" class="btn primary" id="btn-run-refutation">Run All 8</button>
       </div>
-      <div class="status-bar mt-14" id="cb-status">Ready. Click Run 5-Proof Refutation to execute live E8 lattice, Parseval KV (NXQ4 + NXQ2-E8), Fused NXQ QKV/SwiGLU, KL=0 tree-spec, and supercluster wire proofs.</div>
+      <div class="row mt-14" id="cb-proof-checks"></div>
+      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 8 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, and Multimodal SIMD proofs.</div>
     </div>
 
     <div class="grid-2 mt-14">
@@ -999,48 +1001,81 @@ details.think-box pre {{
 
       <div class="card chart-box">
         <div class="card-head">
-          <span class="card-title">2. Parseval-Domain NXQ KV Attention</span>
+          <span class="card-title">2. Parseval-Domain NXQ KV &amp; Disk-Context</span>
           <span class="pill" id="cb-pill-kv">pending</span>
         </div>
         <div class="kpi-val" id="cb-kpi-kv">-- <span class="hint">x BW cut</span></div>
-        <div class="kpi-sub" id="cb-sub-kv">NXQ4 &amp; NXQ2-E8 (12.8&times; BW) inner-product isometry check</div>
+        <div class="kpi-sub" id="cb-sub-kv">NXQ4, NXQ2-E8 (12.8&times; BW) &amp; causal disk_context native streaming</div>
         <div class="mt-14" id="cb-chart-kv"></div>
         <div class="kv-list mt-14" id="cb-kv-kv"></div>
       </div>
 
       <div class="card chart-box">
         <div class="card-head">
-          <span class="card-title">3. Fused NXQ QKV/SwiGLU &amp; Native Shadow</span>
+          <span class="card-title">3. Fused NXQ QKV/SwiGLU (4H + E8)</span>
           <div class="row">
             <span class="pill" id="cb-badge-fused-ram">0-int buf: --</span>
             <span class="pill" id="cb-pill-fused">pending</span>
           </div>
         </div>
         <div class="kpi-val" id="cb-kpi-fused">-- <span class="hint">x speedup</span></div>
-        <div class="kpi-sub" id="cb-sub-fused">max_abs_err: -- | sparse active: --</div>
+        <div class="kpi-sub" id="cb-sub-fused">NXQ4_H &amp; NXQ2_E8 dense vs Gate-First sparse</div>
         <div class="mt-14" id="cb-chart-fused"></div>
         <div class="kv-list mt-14" id="cb-kv-fused"></div>
       </div>
 
       <div class="card">
         <div class="card-head">
-          <span class="card-title">4. Lossless Tree-Spec (KL == 0.0)</span>
+          <span class="card-title">4. Lossless Tree-Spec (KL == 0.0) &amp; Ring-SSM</span>
           <span class="pill" id="cb-pill-spec">pending</span>
         </div>
         <div class="kpi-val" id="cb-kpi-spec">-- <span class="hint">KL div</span></div>
-        <div class="kpi-sub" id="cb-sub-spec">Bit-exact runtime bijection &amp; FidelityCertificate</div>
+        <div class="kpi-sub" id="cb-sub-spec">Bit-exact runtime bijection, native shadow &amp; O(1) Ring-Slot SSM</div>
         <div class="kv-list mt-14" id="cb-kv-spec"></div>
       </div>
 
       <div class="card chart-box span-2">
         <div class="card-head">
-          <span class="card-title">5. SuperCluster FWHT-E8 &amp; Delta Wire</span>
+          <span class="card-title">5. SuperCluster FWHT-E8 &amp; Delta Wire C++20</span>
           <span class="pill" id="cb-pill-wire">pending</span>
         </div>
         <div class="kpi-val" id="cb-kpi-wire">-- <span class="hint">x wire ratio</span></div>
-        <div class="kpi-sub" id="cb-sub-wire">FWHT-E8, NXQ4-Delta, FWHT-E8-Delta &amp; BLAKE2b-128 tamper rejection</div>
+        <div class="kpi-sub" id="cb-sub-wire">FWHT-E8, NXQ4-Delta, FWHT-E8-Delta, native C++20 speedup &amp; BLAKE2b-128 MAC</div>
         <div class="mt-14" id="cb-chart-wire"></div>
         <div class="kv-list mt-14" id="cb-kv-wire"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">6. NXAR-Q Lossless Quant &amp; Raw Bypass</span>
+          <span class="pill" id="cb-pill-nxarq">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-nxarq">-- <span class="hint">x ratio</span></div>
+        <div class="kpi-sub" id="cb-sub-nxarq">Q4_0, NXQ4_H, NXQ2_E8 (0 bit flips) &amp; uniform noise RAW_BYPASS</div>
+        <div class="mt-14" id="cb-chart-nxarq"></div>
+        <div class="kv-list mt-14" id="cb-kv-nxarq"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">7. Frontier Hybrid Sub-1ms Kernels</span>
+          <span class="pill" id="cb-pill-hybrid">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-hybrid">-- <span class="hint">ms fwd</span></div>
+        <div class="kpi-sub" id="cb-sub-hybrid">4-stream HC, 3:1 DeltaNet + SparseIndexer, 4E MoE + shared, Lazy PLE</div>
+        <div class="mt-14" id="cb-chart-hybrid"></div>
+        <div class="kv-list mt-14" id="cb-kv-hybrid"></div>
+      </div>
+
+      <div class="card chart-box span-2">
+        <div class="card-head">
+          <span class="card-title">8. Multimodal Diffusion &amp; Vision/Video SIMD Accel</span>
+          <span class="pill" id="cb-pill-mm">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-mm">-- <span class="hint">x geomean</span></div>
+        <div class="kpi-sub" id="cb-sub-mm">TaylorSeer, DriftGate, Cache3D BF16, VisionZip &amp; TemporalDedup native C++20 SIMD vs NumPy</div>
+        <div class="mt-14" id="cb-chart-mm"></div>
+        <div class="kv-list mt-14" id="cb-kv-mm"></div>
       </div>
     </div>
 
@@ -2012,7 +2047,24 @@ details.think-box pre {{
 
   $("btn-refresh-vault").addEventListener("click", loadOverviewOnce);
 
-  // ---------------- Ceiling-Breaker Refutation Lab ----------------
+  // ---------------- Ceiling-Breaker Refutation Lab (8 Proofs) ----------------
+  const REFUTATION_PROOFS = [
+    ["e8_vs_panter_dite", "1. E8 vs Panter-Dite"],
+    ["parseval_nxq_kv", "2. Parseval KV & Disk-Ctx"],
+    ["fused_nxq_speedup", "3. Fused NXQ 4H+E8"],
+    ["tree_spec_kl0", "4. Tree-Spec KL=0 & Ring-SSM"],
+    ["supercluster_fwht_e8", "5. SuperCluster Wire C++20"],
+    ["nxar_q_lossless_quant", "6. NXAR-Q Lossless"],
+    ["hybrid_engine_sub1ms", "7. Hybrid Sub-1ms"],
+    ["multimodal_simd_accel", "8. Multimodal SIMD"],
+  ];
+  $("cb-proof-checks").replaceChildren(...REFUTATION_PROOFS.map(([id, label]) =>
+    el("label", {{ class: "chk" }},
+      el("input", {{ type: "checkbox", value: id, checked: "checked", class: "cb-proof-cb" }}),
+      el("span", null, label)
+    )
+  ));
+
   function setProofPill(id, passed) {{
     const node = $(id);
     node.classList.remove("ok", "danger", "warn");
@@ -2031,8 +2083,8 @@ details.think-box pre {{
     const root = $(containerId);
     const barH = 20;
     const gap = 8;
-    const labelW = 140;
-    const valW = 84;
+    const labelW = 152;
+    const valW = 86;
     const barMaxW = 260;
     const totalW = labelW + barMaxW + valW + 10;
     const totalH = Math.max(36, items.length * (barH + gap) + 8);
@@ -2050,20 +2102,32 @@ details.think-box pre {{
     root.replaceChildren(svg);
   }}
 
-  async function runRefutationLab() {{
+  async function runRefutationLab(runAll = true) {{
+    let selectedProofs = null;
+    if (!runAll) {{
+      selectedProofs = Array.from(document.querySelectorAll(".cb-proof-cb:checked")).map((c) => c.value);
+      if (!selectedProofs.length) {{
+        setStatus("cb-status", "Select at least one proof checkbox before running.", "err");
+        return;
+      }}
+    }}
     $("btn-run-refutation").disabled = true;
+    $("btn-run-selected").disabled = true;
     const vp = $("cb-verdict-pill");
     vp.classList.remove("ok", "danger");
     vp.classList.add("warn");
     vp.textContent = "running...";
-    setStatus("cb-status", "Executing 5 live mathematical & kernel refutation proofs...");
+    const targetCount = selectedProofs ? selectedProofs.length : REFUTATION_PROOFS.length;
+    setStatus("cb-status", `Executing ${{targetCount}} live mathematical & kernel refutation proof(s)...`);
     try {{
       const seed = Number($("cb-seed").value || 46);
       const quick = Boolean($("cb-quick").checked);
+      const reqBody = {{ seed, quick }};
+      if (selectedProofs) reqBody.proofs = selectedProofs;
       const resp = await apiFetch("/v1/nexus/refutation/run", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{ seed, quick }}),
+        body: JSON.stringify(reqBody),
       }});
       const data = await resp.json();
       if (!resp.ok) {{
@@ -2103,12 +2167,12 @@ details.think-box pre {{
       if (kv) {{
         setProofPill("cb-pill-kv", Boolean(kv.passed));
         $("cb-kpi-kv").replaceChildren(
-          document.createTextNode(Number(kv.bandwidth_reduction_x || 0).toFixed(2) + " "),
+          document.createTextNode(Number(kv.nxq2_e8_bw_reduction_x || kv.bandwidth_reduction_x || 0).toFixed(2) + " "),
           el("span", {{ class: "hint" }}, "x BW cut")
         );
         const hasE8Kv = kv.nxq2_e8_bw_reduction_x !== undefined && kv.nxq2_e8_bw_reduction_x !== null;
         $("cb-sub-kv").textContent = hasE8Kv
-          ? `Transform cut: ${{Number(kv.transform_reduction_x || 0).toFixed(0)}}x | nxq4 cos: ${{Number(kv.attn_cosine || 0).toFixed(5)}} | e8 cos: ${{Number(kv.nxq2_e8_attn_cosine || 0).toFixed(5)}} vs h: ${{Number(kv.nxq2_h_attn_cosine || 0).toFixed(5)}}`
+          ? `NXQ4 cos: ${{Number(kv.attn_cosine || 0).toFixed(5)}} | E8 cos: ${{Number(kv.nxq2_e8_attn_cosine || 0).toFixed(5)}} vs H: ${{Number(kv.nxq2_h_attn_cosine || 0).toFixed(5)}}`
           : `Transform cut: ${{Number(kv.transform_reduction_x || 0).toFixed(0)}}x | attn cos: ${{Number(kv.attn_cosine || 0).toFixed(5)}}`;
         const kvBars = [
           {{ label: "FP32 Exact Bytes", value: kv.fp32_bytes, color: "#64748b" }},
@@ -2129,8 +2193,10 @@ details.think-box pre {{
         ];
         if (hasE8Kv) {{
           kvPairs.push(["nxq2_e8_parseval", `${{Number(kv.nxq2_e8_bw_reduction_x || 0).toFixed(2)}}x BW | cos ${{Number(kv.nxq2_e8_attn_cosine || 0).toFixed(5)}}`]);
-          kvPairs.push(["nxq2_parseval", `${{Number(kv.nxq2_h_bw_reduction_x || kv.nxq2_e8_bw_reduction_x || 0).toFixed(2)}}x BW | cos ${{Number(kv.nxq2_h_attn_cosine || 0).toFixed(5)}}`]);
-          kvPairs.push(["E8 > H Cosine", `${{kv.nxq2_e8_vs_h_cos_gain >= 0 ? "+" : ""}}${{Number(kv.nxq2_e8_vs_h_cos_gain || 0).toFixed(5)}} (${{kv.nxq2_e8_native_mode ? "registered" : "fallback"}})`]);
+          kvPairs.push(["nxq2_parseval", `${{Number(kv.nxq2_h_bw_reduction_x || 0).toFixed(2)}}x BW | cos ${{Number(kv.nxq2_h_attn_cosine || 0).toFixed(5)}}`]);
+        }}
+        if (kv.disk_ctx_mode) {{
+          kvPairs.push(["disk_context", `${{kv.disk_ctx_mode}} | cos ${{Number(kv.disk_ctx_causal_cosine || 0).toFixed(4)}} | hits ${{kv.disk_ctx_native_attn_hits ?? 0}}`]);
         }}
         fillKv("cb-kv-kv", kvPairs);
       }}
@@ -2148,40 +2214,46 @@ details.think-box pre {{
           ramBadge.textContent = "0-int buf: false";
         }}
         $("cb-kpi-fused").replaceChildren(
-          document.createTextNode(Number(fu.speedup_x || 0).toFixed(2) + " "),
-          el("span", {{ class: "hint" }}, "x speedup")
+          document.createTextNode(Number(fu.speedup_x || 0).toFixed(2) + "x "),
+          el("span", {{ class: "hint" }}, fu.nxq2_e8_speedup_x ? `4H | ${{Number(fu.nxq2_e8_speedup_x).toFixed(2)}}x E8` : "speedup")
         );
         $("cb-sub-fused").textContent = `max_abs_err: ${{Number(fu.max_abs_err || 0).toExponential(2)}} | sparse active: ${{(Number(fu.sparse_active_ratio || 0) * 100).toFixed(1)}}%`;
-        renderCeilingChart("cb-chart-fused", [
-          {{ label: "Separate (ms)", value: fu.separate_ms, color: "#f59e0b" }},
-          {{ label: "Fused Dense (ms)", value: fu.fused_ms, color: "#22d3ee" }},
-          {{ label: "Fused Sparse (ms)", value: fu.fused_sparse_ms, color: "#34d399" }},
-        ], (v) => v.toFixed(2) + " ms");
+        const fuBars = [
+          {{ label: "4H Separate", value: fu.separate_ms, color: "#f59e0b" }},
+          {{ label: "4H Fused", value: fu.fused_ms, color: "#22d3ee" }},
+          {{ label: "4H Sparse", value: fu.fused_sparse_ms, color: "#34d399" }},
+        ];
+        if (fu.nxq2_e8_separate_ms !== undefined) {{
+          fuBars.push({{ label: "E8 Separate", value: fu.nxq2_e8_separate_ms, color: "#fb7185" }});
+          fuBars.push({{ label: "E8 Fused", value: fu.nxq2_e8_fused_ms, color: "#a78bfa" }});
+          fuBars.push({{ label: "E8 Sparse", value: fu.nxq2_e8_fused_sparse_ms, color: "#c084fc" }});
+        }}
+        renderCeilingChart("cb-chart-fused", fuBars, (v) => v.toFixed(3) + " ms");
         fillKv("cb-kv-fused", [
           ["Shape (H,I,M)", fu.shape ? fu.shape.join("x") : "--"],
-          ["Max Abs Err", Number(fu.max_abs_err || 0).toExponential(2)],
           ["QKV Err (4H/E8)", `${{Number(fu.qkv_err_nxq4_h || 0).toExponential(2)}} / ${{Number(fu.qkv_err_nxq2_e8 || 0).toExponential(2)}}`],
           ["FFN Err (4H/E8)", `${{Number(fu.ffn_err_nxq4_h || 0).toExponential(2)}} / ${{Number(fu.ffn_err_nxq2_e8 || 0).toExponential(2)}}`],
-          ["Sparse Active", (Number(fu.sparse_active_ratio || 0) * 100).toFixed(1) + "%"],
+          ["Sparse Active", `${{(Number(fu.sparse_active_ratio || 0) * 100).toFixed(1)}}% (E8: ${{(Number(fu.nxq2_e8_sparse_active_ratio || fu.sparse_active_ratio || 0) * 100).toFixed(1)}}%)`],
           ["Native Fused", String(Boolean(fu.native_fused_used))],
-          ["Zero Int RAM", String(Boolean(fu.zero_intermediate_ram))],
           ["Time", Number(fu.elapsed_ms || 0).toFixed(2) + " ms"],
         ]);
       }}
 
       const sp = proofs.tree_spec_kl0;
       if (sp) {{
+        const ssm = sp.ring_slot_ssm || {{}};
         setProofPill("cb-pill-spec", Boolean(sp.passed));
         $("cb-kpi-spec").replaceChildren(
           document.createTextNode(Number(sp.kl_divergence || 0).toFixed(1) + " "),
           el("span", {{ class: "hint" }}, "KL div")
         );
-        $("cb-sub-spec").textContent = `${{sp.certificate_mode}} | exact match: ${{(Number(sp.exact_match_rate || 0) * 100).toFixed(1)}}%`;
+        $("cb-sub-spec").textContent = `${{sp.certificate_mode}} | match: ${{(Number(sp.exact_match_rate || 0) * 100).toFixed(1)}}% | shadow: ${{Number(sp.shadow_speedup_x || 0).toFixed(2)}}x`;
         fillKv("cb-kv-spec", [
           ["Drafter", sp.drafter_class],
           ["Bit Flips", sp.bit_flips],
-          ["Shadow Ratio", Number(sp.shadow_compression_ratio || 1).toFixed(2) + "x"],
-          ["Accept Rate", (Number(sp.acceptance_rate || 0) * 100).toFixed(1) + "%"],
+          ["Native Shadow", `${{String(Boolean(sp.native_shadow_used))}} (${{Number(sp.native_shadow_ms || 0).toFixed(3)}} vs ${{Number(sp.python_shadow_ms || 0).toFixed(3)}} ms)`],
+          ["Accept / Ratio", `${{(Number(sp.acceptance_rate || 0) * 100).toFixed(1)}}% | ${{Number(sp.shadow_compression_ratio || 1).toFixed(2)}}x`],
+          ["Ring-Slot SSM", `rc=${{ssm.ring_mode_rc ?? "--"}} | commit ${{Number(ssm.commit_us || 0).toFixed(1)}} us | rej=${{ssm.reject_rc ?? "--"}}`],
           ["Time", Number(sp.elapsed_ms || 0).toFixed(2) + " ms"],
         ]);
       }}
@@ -2199,30 +2271,104 @@ details.think-box pre {{
           document.createTextNode(Number((e8dm && e8dm.wire_ratio) || e8m.wire_ratio || 0).toFixed(2) + " "),
           el("span", {{ class: "hint" }}, e8dm ? "x FWHT-E8-Delta" : "x FWHT-E8")
         );
-        $("cb-sub-wire").textContent = e8dm
-          ? `E8: ${{Number(e8m.wire_ratio || 0).toFixed(2)}}x | Q4-Delta: ${{Number(dlm.wire_ratio || 0).toFixed(2)}}x | E8-Delta: ${{Number(e8dm.wire_ratio || 0).toFixed(2)}}x (cos ${{Number(e8dm.cosine || 0).toFixed(4)}}) | MAC reject: ${{String(wr.tamper_rejected)}}`
-          : `Delta: ${{Number(dlm.wire_ratio || 0).toFixed(2)}}x (cos ${{Number(dlm.cosine || 0).toFixed(4)}}) | MAC tamper rejected: ${{String(wr.tamper_rejected)}}`;
+        $("cb-sub-wire").textContent = `E8 C++20: ${{Number(wr.fwht_e8_speedup_x || 0).toFixed(1)}}x | E8-Delta C++20: ${{Number(wr.fwht_e8_delta_speedup_x || 0).toFixed(1)}}x | MAC reject: ${{String(wr.tamper_rejected)}}`;
         const wireBars = [
           {{ label: "int8_g32", value: i8m.wire_ratio, color: "#f59e0b" }},
           {{ label: "fwht_nxq4", value: q4m.wire_ratio, color: "#22d3ee" }},
           {{ label: "fwht_e8", value: e8m.wire_ratio, color: "#c084fc" }},
           {{ label: "fwht_nxq4_delta", value: dlm.wire_ratio, color: "#2dd4bf" }},
         ];
-        if (e8dm) {{
-          wireBars.push({{ label: "fwht_e8_delta", value: e8dm.wire_ratio, color: "#34d399" }});
-        }}
+        if (e8dm) wireBars.push({{ label: "fwht_e8_delta", value: e8dm.wire_ratio, color: "#34d399" }});
         renderCeilingChart("cb-chart-wire", wireBars, (v) => v.toFixed(2) + "x");
         const wirePairs = [
           ["Raw Bytes", String(wr.raw_bytes)],
           ["FWHT-E8 Ratio/Cos", `${{Number(e8m.wire_ratio || 0).toFixed(2)}}x / ${{Number(e8m.cosine || 0).toFixed(5)}}`],
-          ["Q4-Delta Ratio/Cos", `${{Number(dlm.wire_ratio || 0).toFixed(2)}}x / ${{Number(dlm.cosine || 0).toFixed(5)}}`],
+          ["FWHT-E8 C++ vs Py", `${{Number(wr.fwht_e8_native_ms || 0).toFixed(3)}} vs ${{Number(wr.fwht_e8_python_ms || 0).toFixed(2)}} ms (${{Number(wr.fwht_e8_speedup_x || 0).toFixed(1)}}x)`],
         ];
         if (e8dm) {{
-          wirePairs.push(["E8-Delta Ratio/Cos", `${{Number(e8dm.wire_ratio || 0).toFixed(2)}}x / ${{Number(e8dm.cosine || 0).toFixed(5)}} (${{e8dm.native_mode ? "native" : "fallback"}})`]);
+          wirePairs.push(["E8-Delta Ratio/Cos", `${{Number(e8dm.wire_ratio || 0).toFixed(2)}}x / ${{Number(e8dm.cosine || 0).toFixed(5)}}`]);
+          wirePairs.push(["E8-Delta C++ vs Py", `${{Number(wr.fwht_e8_delta_native_ms || 0).toFixed(3)}} vs ${{Number(wr.fwht_e8_delta_python_ms || 0).toFixed(3)}} ms (${{Number(wr.fwht_e8_delta_speedup_x || 0).toFixed(1)}}x)`]);
         }}
-        wirePairs.push(["Tamper Reject", String(wr.tamper_rejected)]);
-        wirePairs.push(["Time", Number(wr.elapsed_ms || 0).toFixed(2) + " ms"]);
+        wirePairs.push(["Tamper (Py/C++)", `${{String(wr.tamper_rejected)}} / ${{String(wr.native_tamper_rejected)}}`]);
         fillKv("cb-kv-wire", wirePairs);
+      }}
+
+      const nq = proofs.nxar_q_lossless_quant;
+      if (nq) {{
+        const fmts = nq.formats || {{}};
+        const f4 = fmts.q4_0 || {{}};
+        const fh = fmts.nxq4_h || {{}};
+        const fe = fmts.nxq2_e8 || {{}};
+        setProofPill("cb-pill-nxarq", Boolean(nq.passed));
+        $("cb-kpi-nxarq").replaceChildren(
+          document.createTextNode(Number(f4.ratio || fh.ratio || 0).toFixed(3) + " "),
+          el("span", {{ class: "hint" }}, "x Q4_0 lossless")
+        );
+        $("cb-sub-nxarq").textContent = `Noise RAW_BYPASS: ${{String(nq.noise_raw_bypass_zero_bloat)}} (rc=${{nq.noise_encode_rc}}) | 0 bit flips`;
+        renderCeilingChart("cb-chart-nxarq", [
+          {{ label: "Q4_0 (qtype 2)", value: f4.ratio, color: "#f59e0b" }},
+          {{ label: "NXQ4_H (qtype 40)", value: fh.ratio, color: "#22d3ee" }},
+          {{ label: "NXQ2_E8 (qtype 43)", value: fe.ratio, color: "#c084fc" }},
+          {{ label: "Random Noise", value: nq.noise_encode_rc === 0 ? 1.0 : 0.0, color: "#64748b" }},
+        ], (v) => v.toFixed(3) + "x");
+        fillKv("cb-kv-nxarq", [
+          ["Shape", nq.shape ? nq.shape.join("x") : "--"],
+          ["Q4_0 Bytes", `${{f4.compressed_bytes ?? "--"}} / ${{f4.raw_bytes ?? "--"}} (flips=${{f4.bit_flips ?? "--"}})`],
+          ["NXQ4_H Bytes", `${{fh.compressed_bytes ?? "--"}} / ${{fh.raw_bytes ?? "--"}} (flips=${{fh.bit_flips ?? "--"}})`],
+          ["NXQ2_E8 Bytes", `${{fe.compressed_bytes ?? "--"}} / ${{fe.raw_bytes ?? "--"}} (flips=${{fe.bit_flips ?? "--"}})`],
+          ["CRC Tamper Reject", String(Boolean(f4.crc_tamper_rejected && fh.crc_tamper_rejected && fe.crc_tamper_rejected))],
+          ["Time", Number(nq.elapsed_ms || 0).toFixed(2) + " ms"],
+        ]);
+      }}
+
+      const hy = proofs.hybrid_engine_sub1ms;
+      if (hy) {{
+        setProofPill("cb-pill-hybrid", Boolean(hy.passed));
+        $("cb-kpi-hybrid").replaceChildren(
+          document.createTextNode(Number(hy.hybrid_forward_ms || 0).toFixed(2) + " "),
+          el("span", {{ class: "hint" }}, "ms (4-layer T=6)")
+        );
+        $("cb-sub-hybrid").textContent = `HC: ${{Number(hy.hc_speedup_x || 0).toFixed(1)}}x | DeltaNet: ${{Number(hy.deltanet_speedup_x || 0).toFixed(1)}}x | MoE: ${{Number(hy.moe_speedup_x || 0).toFixed(1)}}x`;
+        renderCeilingChart("cb-chart-hybrid", [
+          {{ label: "4-Stream HC (ms)", value: hy.hc_native_ms, color: "#22d3ee" }},
+          {{ label: "DeltaNet 3:1 (ms)", value: hy.deltanet_native_ms, color: "#34d399" }},
+          {{ label: "4E MoE+Shared (ms)", value: hy.moe_native_ms, color: "#a78bfa" }},
+        ], (v) => v.toFixed(4) + " ms");
+        fillKv("cb-kv-hybrid", [
+          ["Topology", `${{hy.num_layers}}L | ${{hy.hc_streams}}HC | ${{hy.deltanet_layers}}DN:${{hy.full_attn_layers}}Full | ${{hy.num_experts}}E`],
+          ["Lazy PLE / Finite", `${{String(Boolean(hy.has_lazy_ple))}} / ${{String(Boolean(hy.all_finite))}}`],
+          ["HC Err / Speedup", `${{Number(hy.hc_max_err || 0).toExponential(2)}} | ${{Number(hy.hc_speedup_x || 0).toFixed(1)}}x`],
+          ["DN Err / Speedup", `${{Number(hy.deltanet_max_err || 0).toExponential(2)}} | ${{Number(hy.deltanet_speedup_x || 0).toFixed(1)}}x`],
+          ["MoE Err / Speedup", `${{Number(hy.moe_max_err || 0).toExponential(2)}} | ${{Number(hy.moe_speedup_x || 0).toFixed(1)}}x`],
+          ["Time", Number(hy.elapsed_ms || 0).toFixed(2) + " ms"],
+        ]);
+      }}
+
+      const mm = proofs.multimodal_simd_accel;
+      if (mm) {{
+        const ks = mm.kernels || {{}};
+        const kNames = [
+          ["taylor_forecast_add_f32", "TaylorSeer", "#22d3ee"],
+          ["diffusion_drift_gate_f32", "DriftGate", "#34d399"],
+          ["cache3d_forecast_bf16_f32", "Cache3D BF16", "#f59e0b"],
+          ["visionzip_compress_f32", "VisionZip", "#c084fc"],
+          ["temporal_dedup_pack_f32", "TemporalDedup", "#2dd4bf"],
+        ];
+        setProofPill("cb-pill-mm", Boolean(mm.passed));
+        $("cb-kpi-mm").replaceChildren(
+          document.createTextNode(Number(mm.geomean_speedup_x || 0).toFixed(2) + " "),
+          el("span", {{ class: "hint" }}, "x geomean SIMD")
+        );
+        $("cb-sub-mm").textContent = "Native C++20 SIMD vs pure NumPy across all 5 diffusion & vision/video kernels";
+        renderCeilingChart(
+          "cb-chart-mm",
+          kNames.map(([key, label, color]) => ({{ label, value: (ks[key] || {{}}).speedup_x || 0, color }})),
+          (v) => v.toFixed(2) + "x"
+        );
+        fillKv("cb-kv-mm", kNames.map(([key, label]) => {{
+          const kvObj = ks[key] || {{}};
+          return [label, `${{Number(kvObj.native_ms || 0).toFixed(4)}} vs ${{Number(kvObj.numpy_ms || 0).toFixed(3)}} ms (err=${{Number(kvObj.max_abs_err || 0).toExponential(1)}})`];
+        }}));
       }}
 
       vp.classList.remove("warn", "ok", "danger");
@@ -2242,9 +2388,11 @@ details.think-box pre {{
       setStatus("cb-status", "Request failed: " + err.message, "err");
     }} finally {{
       $("btn-run-refutation").disabled = false;
+      $("btn-run-selected").disabled = false;
     }}
   }}
-  $("btn-run-refutation").addEventListener("click", runRefutationLab);
+  $("btn-run-refutation").addEventListener("click", () => runRefutationLab(true));
+  $("btn-run-selected").addEventListener("click", () => runRefutationLab(false));
 
   // ---------------- Header actions & Auth Modal ----------------
   $("sse-toggle").addEventListener("click", () => {{

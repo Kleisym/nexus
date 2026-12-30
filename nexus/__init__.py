@@ -1,4 +1,4 @@
-"""NEXUS v47.0 APOTHEOSIS — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v48.0 OMNISCIENCE — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -126,6 +126,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "nxq_ffn_swiglu_f32": (".native_ffi", "nxq_ffn_swiglu_f32"),
     "nxq_shadow_forward_f32": (".native_ffi", "nxq_shadow_forward_f32"),
     "ggml_try_ffn_swiglu_nxq_f32": (".native_ffi", "ggml_try_ffn_swiglu_nxq_f32"),
+    # v48.0 OMNISCIENCE lazy exports
+    "NxqShadowRunner": (".native_ffi", "NxqShadowRunner"),
+    "nxar_quant_encode": (".native_ffi", "nxar_quant_encode"),
+    "nxar_quant_decode": (".native_ffi", "nxar_quant_decode"),
+    "wire_pack_f32": (".native_ffi", "wire_pack_f32"),
+    "wire_unpack_f32": (".native_ffi", "wire_unpack_f32"),
+    "CODEC_NXAR_QUANT": (".nexter", "CODEC_NXAR_QUANT"),
 }
 
 
@@ -272,4 +279,11 @@ __all__ = [
     "nxq_ffn_swiglu_f32",
     "nxq_shadow_forward_f32",
     "ggml_try_ffn_swiglu_nxq_f32",
+    # v48.0 OMNISCIENCE exports
+    "NxqShadowRunner",
+    "nxar_quant_encode",
+    "nxar_quant_decode",
+    "wire_pack_f32",
+    "wire_unpack_f32",
+    "CODEC_NXAR_QUANT",
 ]

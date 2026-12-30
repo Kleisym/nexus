@@ -596,13 +596,15 @@ class ThrashGuardFSM:
             )
         return self.state
 
-    def decide(
+    def decide_from_entropy(
         self,
-        data: bytes | bytearray | memoryview,
+        h_raw: float,
+        h_delta: float,
+        best_stride: int = 1,
         *,
         record_trace: bool = False,
     ) -> tuple[str, dict[str, Any] | None]:
-        """Return `('COMPRESS' | 'BYPASS_RAW', probe_info_or_None)`."""
+        """Advance the hysteresis FSM from pre-probed entropy metrics (zero re-probe)."""
         if self.state == "BYPASS_RAW" and self.cooldown_left > 0:
             self.cooldown_left -= 1
             self.probes_skipped += 1
@@ -610,10 +612,12 @@ class ThrashGuardFSM:
                 self.trace.append({"state": self.state, "action": "BYPASS_SKIP", "h_raw": None, "h_delta_best": None})
             return "BYPASS_RAW", None
 
-        h_raw, h_delta, best_stride = probe_byte_entropy(data)
+        h_raw_f = float(h_raw)
+        h_delta_f = float(h_delta)
+        stride_i = int(best_stride)
         self.probes_executed += 1
-        incomp = (h_raw >= self.h_high_bpb) and (h_delta >= self.h_high_bpb)
-        clearly_comp = (h_raw < self.h_low_bpb) or (h_delta < self.h_delta_low_bpb)
+        incomp = (h_raw_f >= self.h_high_bpb) and (h_delta_f >= self.h_high_bpb)
+        clearly_comp = (h_raw_f < self.h_low_bpb) or (h_delta_f < self.h_delta_low_bpb)
 
         if self.state == "BYPASS_RAW":
             if clearly_comp or not incomp:
@@ -644,15 +648,32 @@ class ThrashGuardFSM:
                 action = "COMPRESS"
 
         probe = {
-            "h_raw_bpb": round(h_raw, 4),
-            "h_delta_best_bpb": round(h_delta, 4),
-            "best_stride": best_stride,
+            "h_raw_bpb": round(h_raw_f, 4),
+            "h_delta_best_bpb": round(h_delta_f, 4),
+            "best_stride": stride_i,
             "state": self.state,
             "action": action,
         }
         if record_trace:
             self.trace.append(probe)
         return ("COMPRESS" if action.startswith("COMPRESS") else "BYPASS_RAW"), probe
+
+    def decide(
+        self,
+        data: bytes | bytearray | memoryview,
+        *,
+        record_trace: bool = False,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Return `('COMPRESS' | 'BYPASS_RAW', probe_info_or_None)`."""
+        if self.state == "BYPASS_RAW" and self.cooldown_left > 0:
+            self.cooldown_left -= 1
+            self.probes_skipped += 1
+            if record_trace:
+                self.trace.append({"state": self.state, "action": "BYPASS_SKIP", "h_raw": None, "h_delta_best": None})
+            return "BYPASS_RAW", None
+
+        h_raw, h_delta, best_stride = probe_byte_entropy(data)
+        return self.decide_from_entropy(h_raw, h_delta, best_stride, record_trace=record_trace)
 
 
 # ---------------------------------------------------------------------------

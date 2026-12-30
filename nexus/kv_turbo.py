@@ -840,6 +840,30 @@ class NexusKvTurbo:
             v_parts.append(vp)
         return np.concatenate(k_parts, axis=1), np.concatenate(v_parts, axis=1)
 
+    def kv_view_if_fp32(self) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        """Return zero-copy `[H_kv, T, D]` view when cached in contiguous FP32 slab, else `None`."""
+        if (
+            self.mode != "fp32_exact"
+            or self.num_tokens <= 0
+            or not self.pages
+            or self._k_slab is None
+            or self._v_slab is None
+            or self._k_slab.dtype != np.float32
+            or self._v_slab.dtype != np.float32
+            or self._slab_len < len(self.pages)
+        ):
+            return None
+        n_pages = len(self.pages)
+        if n_pages == 1:
+            nt = int(self.num_tokens)
+            return self._k_slab[:, 0, :nt, :], self._v_slab[:, 0, :nt, :]
+        if n_pages == self._slab_cap or self.num_kv_heads == 1:
+            nt = int(self.num_tokens)
+            flat_k = self._k_slab[:, :n_pages, :, :].reshape(self.num_kv_heads, n_pages * self.page_size, self.head_dim)
+            flat_v = self._v_slab[:, :n_pages, :, :].reshape(self.num_kv_heads, n_pages * self.page_size, self.head_dim)
+            return flat_k[:, :nt, :], flat_v[:, :nt, :]
+        return None
+
     def gather_kv(self, idxs: Sequence[int] | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Decode ONLY the pages containing `idxs` and return `[H_kv, len(idxs), D]` K/V."""
         idx_arr = np.asarray(idxs, dtype=np.int64).ravel()

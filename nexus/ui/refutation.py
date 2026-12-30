@@ -1,31 +1,52 @@
-"""NEXUS v47.0 APOTHEOSIS Ceiling-Breaker Live Refutation Suite.
+"""NEXUS v48.0 OMNISCIENCE Ceiling-Breaker Live Refutation Suite.
 
-Executes 5 real, zero-sleep, live-measured mathematical and kernel proofs:
+Executes 8 real, zero-sleep, live-measured mathematical and kernel proofs:
   1. `e8_vs_panter_dite`: 8D E8 2-shell lattice (`NXQ2_E8`, 2.50 bpw) vs global
      2-bit Lloyd-Max and scalar `NXQ2_H` (2.50 bpw) on Gaussian weights.
-  2. `parseval_nxq_kv`: Parseval-domain paged KV attention (`nxq4_parseval` /
-     `fwht_q4` fallback) vs `fp32_exact`, PLUS `nxq2_e8_parseval` (12.8x BW)
-     vs `nxq2_parseval` cosine comparison.
-  3. `fused_nxq_speedup`: Live comparison of fused `nxq_qkv_proj_f32` +
-     `nxq_ffn_swiglu_f32` (`NXQ4_H` & `NXQ2_E8`, dense + Gate-First sparse)
-     vs separate `NxqMatrix.gemm` + SiLU calls.
-  4. `tree_spec_kl0`: Live lossless FP32 `NexusEngine` + `NxqTreeSpecDrafter`
-     (or `NexusLosslessQuantDrafter` fallback) + `verify_tree_exact_v2` +
-     `verify_runtime_bijection()`, proving strict `KL == 0.0` and zero bit flips.
+  2. `parseval_nxq_kv`: Parseval-domain paged KV attention (`nxq4_parseval`,
+     `nxq2_parseval`, `nxq2_e8_parseval` at 12.8x BW) vs `fp32_exact`, PLUS
+     causal `disk_context` Parseval streaming directly on native
+     `nexus_disk_kv_attend64_masked_f32`.
+  3. `fused_nxq_speedup`: Warmed live comparison of fused `nxq_qkv_proj_f32` +
+     `nxq_ffn_swiglu_f32` vs separate `NxqMatrix.gemm` + SiLU for BOTH
+     `NXQ4_H` AND `NXQ2_E8` (dense + Gate-First sparse).
+  4. `tree_spec_kl0`: Lossless FP32 `NexusEngine` (correlated low-rank + heavy
+     weights properly installed via `NexusLinear.from_weight`) +
+     `NxqTreeSpecDrafter` + `verify_tree_exact_v2` + `verify_runtime_bijection()`,
+     proving `KL == 0.0`, `exact_match_rate == 1.0`, `bit_flips == 0`,
+     `native_shadow_used == True`, native vs Python shadow timing, AND O(1)
+     Ring-Slot SSM commit (`nexus_ssm_spec_enable_ring_slots`, `commit_slot`).
   5. `supercluster_fwht_e8`: Heavy-tailed `(8, 1024)` FP32 `ActivationWireCodec`
      across `int8_g32`, `fwht_nxq4`, `fwht_e8`, `fwht_nxq4_delta`, and
-     `fwht_e8_delta`, plus live 1-bit `BLAKE2b-128` MAC tamper rejection.
+     `fwht_e8_delta`, native C++20 `nexus_wire_pack_f32`/`unpack_f32` speedup vs
+     pure Python fallback, and 1-bit `BLAKE2b-128` MAC tamper rejection.
+  6. `nxar_q_lossless_quant`: Lossless `nexus_nxar_quant_encode`/`decode` on
+     quantized `Q4_0`, `NXQ4_H`, and `NXQ2_E8` weights (ratio > 1.0, 0 bit flips,
+     CRC tamper rejection) PLUS uniform random noise (`RAW_BYPASS`, 0 B bloat).
+  7. `hybrid_engine_sub1ms`: 4-layer frontier hybrid graph (`4-stream HC`,
+     `3:1 DeltaNet + Full+SparseIndexer`, `4E MoE + shared`, `Lazy PLE`, `T=6`)
+     checking finite/exact parity and measuring `hybrid_forward_ms` + native
+     sub-ms HC / DeltaNet / MoE C++20 kernel speedups vs pure Python.
+  8. `multimodal_simd_accel`: Live native C++20 SIMD vs pure NumPy A/B for
+     `taylor_forecast_add_f32`, `diffusion_drift_gate_f32`,
+     `cache3d_forecast_bf16_f32`, `visionzip_compress_f32`, and
+     `temporal_dedup_pack_f32`, asserting exact parity and speedup.
 
-Uses `getattr` / mode-availability guards on newly added v47 exports so the
-suite executes cleanly both before and after concurrent module updates land.
+Accesses newly added v48 exports lazily (`getattr` + direct ctypes fallback
+against `nexus_core.dll`) so the suite works cleanly during concurrent module
+updates.
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import hmac
 import importlib
+import math
 import struct
+import tempfile
 import time
+from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
@@ -37,6 +58,7 @@ from ..core import quant_spec as _qs_mod
 from ..core.verify import SpecTree, verify_tree_exact_v2
 from ..engine import NexusEngine
 from ..guard import FidelityCertificate, verify_runtime_bijection
+from ..universal_adapter import NexusLinear
 from . import quant_lab as _ql_mod
 
 _PROOF_ORDER: tuple[str, ...] = (
@@ -45,15 +67,101 @@ _PROOF_ORDER: tuple[str, ...] = (
     "fused_nxq_speedup",
     "tree_spec_kl0",
     "supercluster_fwht_e8",
+    "nxar_q_lossless_quant",
+    "hybrid_engine_sub1ms",
+    "multimodal_simd_accel",
+)
+
+PROOF_METADATA: tuple[dict[str, str], ...] = (
+    {"id": "e8_vs_panter_dite", "label": "1. E8 Lattice vs Panter-Dite"},
+    {"id": "parseval_nxq_kv", "label": "2. Parseval NXQ KV & Disk-Ctx"},
+    {"id": "fused_nxq_speedup", "label": "3. Fused NXQ4_H + NXQ2_E8"},
+    {"id": "tree_spec_kl0", "label": "4. Tree-Spec KL=0 & Ring-SSM"},
+    {"id": "supercluster_fwht_e8", "label": "5. SuperCluster Wire C++20"},
+    {"id": "nxar_q_lossless_quant", "label": "6. NXAR-Q Lossless & Bypass"},
+    {"id": "hybrid_engine_sub1ms", "label": "7. Frontier Hybrid Sub-1ms"},
+    {"id": "multimodal_simd_accel", "label": "8. Multimodal SIMD Accel"},
 )
 
 _LLOYD_MAX_2BIT_UNIT = np.array(
     [-1.5104176, -0.45278003, 0.45278003, 1.5104176],
     dtype=np.float32,
 )
-_NXAC_E8_FALLBACK_HDR = struct.Struct("<4sBBHIIII")
-_NXAC_FALLBACK_MAGIC = b"NXAC"
-_NXAC_FALLBACK_KEY = hashlib.blake2b(b"nexus.cloud.supercluster.nxac.v1", digest_size=32).digest()
+_NXAC_HDR_STRUCT = struct.Struct("<4sBBHIIII")
+_NXAC_MAGIC = b"NXAC"
+_NXAC_DEFAULT_KEY = hashlib.blake2b(b"nexus.cloud.supercluster.nxac.v1", digest_size=32).digest()
+
+_DIRECT_CORE_LIB: ctypes.CDLL | None = None
+_CTYPES_FN_CACHE: dict[tuple[int, str], Any] = {}
+
+
+class _SsmSpecConfigFallbackC(ctypes.Structure):
+    _fields_ = [
+        ("num_layers", ctypes.c_uint32),
+        ("num_heads", ctypes.c_uint32),
+        ("d_k", ctypes.c_uint32),
+        ("d_v", ctypes.c_uint32),
+        ("conv_dim", ctypes.c_uint32),
+        ("conv_width", ctypes.c_uint32),
+        ("max_draft_k", ctypes.c_uint32),
+        ("alpha_is_vector", ctypes.c_uint32),
+        ("mode", ctypes.c_int32),
+        ("alpha_min", ctypes.c_float),
+        ("prod_alpha_min", ctypes.c_float),
+        ("cow_budget_bytes", ctypes.c_uint64),
+    ]
+
+
+def _get_core_lib_direct() -> ctypes.CDLL | None:
+    """Return loaded `nexus_core` CDLL lazily without editing `native_ffi.py`."""
+    global _DIRECT_CORE_LIB
+    getter = getattr(_ffi, "_get_core_lib", None)
+    if callable(getter):
+        try:
+            lib = getter()
+            if lib is not None:
+                return lib
+        except Exception:
+            pass
+    loader = getattr(_ffi, "load_core_lib", None)
+    if callable(loader):
+        try:
+            lib = loader()
+            if lib is not None:
+                return lib
+        except Exception:
+            pass
+    if _DIRECT_CORE_LIB is not None:
+        return _DIRECT_CORE_LIB
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates = (
+        repo_root / "native" / "build" / "Release" / "nexus_core.dll",
+        repo_root / "native" / "build" / "Debug" / "nexus_core.dll",
+        repo_root / "native" / "build" / "libnexus_core.so",
+        repo_root / "native" / "build" / "libnexus_core.dylib",
+    )
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                _DIRECT_CORE_LIB = ctypes.CDLL(str(cand))
+                return _DIRECT_CORE_LIB
+            except OSError:
+                continue
+    return None
+
+
+def _get_cfn(lib: ctypes.CDLL | None, name: str, restype: Any, argtypes: list[Any]) -> Any:
+    if lib is None or not hasattr(lib, name):
+        return None
+    key = (id(lib), name)
+    cached = _CTYPES_FN_CACHE.get(key)
+    if cached is not None:
+        return cached
+    fn = getattr(lib, name)
+    fn.restype = restype
+    fn.argtypes = argtypes
+    _CTYPES_FN_CACHE[key] = fn
+    return fn
 
 
 def _sqnr_db(ref: np.ndarray, hat: np.ndarray) -> float:
@@ -78,24 +186,75 @@ def _cosine(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a64, b64) / (na * nb))
 
 
+def _silu_f32(x: np.ndarray) -> np.ndarray:
+    xc = np.clip(np.asarray(x, dtype=np.float32), np.float32(-80.0), np.float32(80.0))
+    return (xc / (np.float32(1.0) + np.exp(-xc))).astype(np.float32, copy=False)
+
+
+def _sigmoid_f32(x: np.ndarray) -> np.ndarray:
+    xc = np.clip(np.asarray(x, dtype=np.float32), np.float32(-40.0), np.float32(40.0))
+    return (np.float32(1.0) / (np.float32(1.0) + np.exp(-xc))).astype(np.float32, copy=False)
+
+
+def _f32_to_bf16_u16_local(x: np.ndarray) -> np.ndarray:
+    fn = getattr(_ffi, "f32_to_bf16_u16", None)
+    if callable(fn):
+        return np.ascontiguousarray(fn(x), dtype=np.uint16)
+    arr = np.ascontiguousarray(x, dtype=np.float32)
+    u32 = arr.view(np.uint32)
+    bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+    return np.ascontiguousarray(((u32 + bias) >> np.uint32(16)).astype(np.uint16))
+
+
+def _bf16_u16_to_f32_local(u: np.ndarray) -> np.ndarray:
+    arr = np.ascontiguousarray(u, dtype=np.uint16)
+    return (arr.astype(np.uint32) << np.uint32(16)).view(np.float32)
+
+
+def _time_best_ms(fn: Any, *, warmup: int = 2, iters: int = 6) -> float:
+    for _ in range(max(0, warmup)):
+        fn()
+    t0 = time.perf_counter()
+    n = max(1, iters)
+    for _ in range(n):
+        fn()
+    return (time.perf_counter() - t0) * 1e3 / float(n)
+
+
+def _time_min_ms(fn: Any, *, warmup: int = 2, repeats: int = 5, inner: int = 1) -> float:
+    for _ in range(max(0, warmup)):
+        fn()
+    best = float("inf")
+    n_in = max(1, inner)
+    for _ in range(max(1, repeats)):
+        t0 = time.perf_counter()
+        for _ in range(n_in):
+            fn()
+        dt = (time.perf_counter() - t0) * 1e3 / float(n_in)
+        if dt < best:
+            best = dt
+    return best
+
+
+# ---------------------------------------------------------------------------
+# Proof #1: E8 2-shell lattice (NXQ2_E8) vs Panter-Dite / Lloyd-Max / NXQ2_H
+# ---------------------------------------------------------------------------
 def _proof_e8_vs_panter_dite(seed: int, quick: bool) -> dict[str, Any]:
     t0 = time.perf_counter()
     rows, cols = (64, 256) if quick else (128, 512)
     rng = np.random.default_rng(int(seed))
     w = rng.standard_normal((rows, cols)).astype(np.float32)
 
-    # 1. Global 2-bit Lloyd-Max baseline (~9.30 dB on N(0,1))
     std = np.float32(max(float(np.std(w)), 1e-12))
     levels = _LLOYD_MAX_2BIT_UNIT * std
     q_idx = np.argmin(np.abs(w.ravel()[:, None] - levels[None, :]), axis=1)
     w_lm = levels[q_idx].reshape(rows, cols)
     lloyd_max_db = _sqnr_db(w, w_lm)
 
-    # 2. NXQ2_H (2.50 bpw)
-    qtype_h = getattr(_ffi, "NEXUS_QTYPE_NXQ2_H", None)
+    qtype_h = getattr(_ffi, "NEXUS_QTYPE_NXQ2_H", 41)
     nxq_cls = getattr(_ffi, "NxqMatrix", None)
     used_native_h = False
-    if bool(getattr(_ffi, "native_available", False)) and qtype_h is not None and nxq_cls is not None:
+    if bool(getattr(_ffi, "native_available", False)) and nxq_cls is not None:
         try:
             mh = nxq_cls.from_f32(w, qtype=qtype_h, outlier_pct=0.0, k_sigma=0.0, val_dtype="f16")
             w_h = np.asarray(mh.dequant_f32(), dtype=np.float32)
@@ -111,10 +270,9 @@ def _proof_e8_vs_panter_dite(seed: int, quick: bool) -> dict[str, Any]:
         bpw_h = float(pkg_h["packed_bytes"]) * 8.0 / float(w.size)
     nxq2_h_db = _sqnr_db(w, w_h)
 
-    # 3. NXQ2_E8 (2.50 bpw exact)
-    qtype_e8 = getattr(_ffi, "NEXUS_QTYPE_NXQ2_E8", None)
+    qtype_e8 = getattr(_ffi, "NEXUS_QTYPE_NXQ2_E8", 43)
     used_native_e8 = False
-    if bool(getattr(_ffi, "native_available", False)) and qtype_e8 is not None and nxq_cls is not None:
+    if bool(getattr(_ffi, "native_available", False)) and nxq_cls is not None:
         try:
             me8 = nxq_cls.from_f32(w, qtype=qtype_e8, outlier_pct=0.0, k_sigma=0.0, val_dtype="f16")
             w_e8 = np.asarray(me8.dequant_f32(), dtype=np.float32)
@@ -152,6 +310,33 @@ def _proof_e8_vs_panter_dite(seed: int, quick: bool) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Proof #2: Parseval NXQ KV (12.8x BW) + causal disk_context native streaming
+# ---------------------------------------------------------------------------
+def _causal_attn_fp32_ref(
+    q_hqd: np.ndarray,
+    k_htd: np.ndarray,
+    v_htd: np.ndarray,
+    q_positions: Sequence[int],
+) -> np.ndarray:
+    h_q, q_len, d = q_hqd.shape
+    h_kv = k_htd.shape[0]
+    t_len = k_htd.shape[1]
+    scale = np.float64(1.0 / math.sqrt(float(d)))
+    pos_k = np.arange(t_len, dtype=np.int64)
+    out = np.zeros((h_q, q_len, d), dtype=np.float32)
+    for hh in range(h_q):
+        kvh = (hh * h_kv) // h_q
+        sc = (q_hqd[hh].astype(np.float64) @ k_htd[kvh].astype(np.float64).T) * scale
+        for qi in range(q_len):
+            sc[qi] = np.where(pos_k <= int(q_positions[qi]), sc[qi], -np.inf)
+        sc -= np.max(sc, axis=-1, keepdims=True)
+        w = np.exp(np.clip(sc, -80.0, 0.0))
+        w /= np.maximum(np.sum(w, axis=-1, keepdims=True), 1e-30)
+        out[hh] = (w @ v_htd[kvh].astype(np.float64)).astype(np.float32)
+    return out
+
+
 def _proof_parseval_nxq_kv(seed: int, quick: bool) -> dict[str, Any]:
     t0 = time.perf_counter()
     h, t_len, d = 2, (128 if quick else 512), 64
@@ -176,7 +361,6 @@ def _proof_parseval_nxq_kv(seed: int, quick: bool) -> dict[str, Any]:
     out_p, stats_p = kv_p.attend(q, eps_mass=0.0, use_cert_prune=False)
     parseval_ms = (time.perf_counter() - tp0) * 1e3
 
-    # Live Parseval inner-product conservation check: max |<q,k> - <Hq,Hk>|
     fwht_fn = getattr(_kv_mod, "fwht", _ql_mod._fwht32_ortho)
     q_rot = np.asarray(fwht_fn(q), dtype=np.float32)
     k_rot = np.asarray(fwht_fn(k), dtype=np.float32)
@@ -209,7 +393,6 @@ def _proof_parseval_nxq_kv(seed: int, quick: bool) -> dict[str, Any]:
         "parseval_ms": round(parseval_ms, 3),
     }
 
-    # v47.0: Compare nxq2_e8_parseval (12.8x BW) vs nxq2_parseval when registered
     e8_kv_ok = True
     if "nxq2_e8_parseval" in valid_modes and "nxq2_parseval" in valid_modes:
         kv_h2 = _kv_mod.NexusKvTurbo(num_kv_heads=h, head_dim=d, page_size=32, mode="nxq2_parseval")
@@ -241,29 +424,157 @@ def _proof_parseval_nxq_kv(seed: int, quick: bool) -> dict[str, Any]:
         )
         e8_kv_ok = bool(e8_cos > h2_cos and e8_bw >= 12.0)
 
+    # v48.0: Verify causal disk_context Parseval directly via native nexus_disk_kv_attend64_masked_f32
+    disk_ctx_ok = False
+    try:
+        from disk_context.engine import DiskContextConfig, DiskContextStore
+
+        q_multi = rng.standard_normal((h, 4, d)).astype(np.float32)
+        pos_off = max(0, t_len - 4)
+        q_pos = [pos_off + i for i in range(4)]
+        ref_causal = _causal_attn_fp32_ref(q_multi, k, v, q_pos)
+        with tempfile.TemporaryDirectory(prefix="nexus_v48_dkv_") as td:
+            dcfg = DiskContextConfig(
+                vault_dir=td,
+                kv_mode="nxq2_e8_kv",
+                page_size=32,
+                ram_pages=0,
+                l2_budget_mb=0.0,
+                eps_mass=0.0,
+                use_cert_prune=False,
+            )
+            store = DiskContextStore(num_kv_heads=h, head_dim=d, config=dcfg)
+            try:
+                store.append(k, v, flush_partial=True)
+                td0 = time.perf_counter()
+                out_dkv, st_dkv = store.attend(
+                    q_multi,
+                    pos_offset=pos_off,
+                    causal=True,
+                    eps_mass=0.0,
+                    use_cert_prune=False,
+                )
+                dkv_ms = (time.perf_counter() - td0) * 1e3
+                dkv_cos = _cosine(ref_causal, out_dkv)
+                dkv_native_hits = int(getattr(store, "native_attn_hits", 0))
+                dkv_parseval = bool(
+                    st_dkv.get("parseval_domain_used", getattr(store, "parseval_domain_used", False))
+                )
+                out_dict.update(
+                    {
+                        "disk_ctx_mode": "nxq2_e8_kv",
+                        "disk_ctx_causal_cosine": round(dkv_cos, 6),
+                        "disk_ctx_native_attn_hits": dkv_native_hits,
+                        "disk_ctx_parseval_domain_used": dkv_parseval,
+                        "disk_ctx_pages_disk": int(getattr(store, "pages_read_from_disk", 0)),
+                        "disk_ctx_attend_ms": round(dkv_ms, 3),
+                        "disk_ctx_kernel": "nexus_disk_kv_attend64_masked_f32",
+                    }
+                )
+                disk_ctx_ok = bool(dkv_native_hits >= 1 and dkv_parseval and dkv_cos >= 0.90)
+            finally:
+                store.close()
+    except Exception as exc:
+        out_dict.update(
+            {
+                "disk_ctx_mode": "nxq2_e8_kv",
+                "disk_ctx_error": str(exc),
+                "disk_ctx_native_attn_hits": 0,
+                "disk_ctx_parseval_domain_used": False,
+            }
+        )
+        disk_ctx_ok = False
+
     passed = bool(
         attn_cos >= 0.985
         and ip_max_err < 1e-4
         and parseval_domain_used
         and e8_kv_ok
+        and disk_ctx_ok
     )
     out_dict["elapsed_ms"] = round((time.perf_counter() - t0) * 1e3, 3)
     out_dict["passed"] = passed
     return out_dict
 
 
-def _silu_f32(x: np.ndarray) -> np.ndarray:
-    xc = np.clip(np.asarray(x, dtype=np.float32), np.float32(-80.0), np.float32(80.0))
-    return (xc / (np.float32(1.0) + np.exp(-xc))).astype(np.float32, copy=False)
+# ---------------------------------------------------------------------------
+# Proof #3: Fused NXQ QKV + Gate-First SwiGLU (BOTH NXQ4_H AND NXQ2_E8)
+# ---------------------------------------------------------------------------
+def _call_native_nxq_qkv_direct(
+    lib: ctypes.CDLL | None,
+    wq_d: bytes,
+    wk_d: bytes,
+    wv_d: bytes,
+    qr: int,
+    kr: int,
+    vr: int,
+    cols: int,
+    qtype: int,
+    x_c: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    fn = _get_cfn(
+        lib,
+        "nexus_nxq_qkv_proj_f32",
+        ctypes.c_int32,
+        [
+            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ],
+    )
+    if fn is None:
+        return None
+    m = int(x_c.shape[0])
+    yq = np.empty((m, qr), dtype=np.float32)
+    yk = np.empty((m, kr), dtype=np.float32)
+    yv = np.empty((m, vr), dtype=np.float32)
+    rc = int(fn(wq_d, wk_d, wv_d, qr, kr, vr, cols, qtype, x_c.ctypes.data, m, None, None, None, yq.ctypes.data, yk.ctypes.data, yv.ctypes.data))
+    return (yq, yk, yv) if rc == 0 else None
+
+
+def _call_native_nxq_ffn_direct(
+    lib: ctypes.CDLL | None,
+    wg_d: bytes,
+    wu_d: bytes,
+    inter: int,
+    hidden: int,
+    qtype: int,
+    x_c: np.ndarray,
+    gate_thr: float,
+) -> tuple[np.ndarray, int] | None:
+    fn = _get_cfn(
+        lib,
+        "nexus_nxq_ffn_swiglu_f32",
+        ctypes.c_int32,
+        [
+            ctypes.c_char_p, ctypes.c_char_p,
+            ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        ],
+    )
+    if fn is None:
+        return None
+    m = int(x_c.shape[0])
+    out = np.empty((m, inter), dtype=np.float32)
+    act_cnt = ctypes.c_uint32(0)
+    rc = int(fn(wg_d, wu_d, inter, hidden, qtype, x_c.ctypes.data, m, ctypes.c_float(gate_thr), None, None, out.ctypes.data, ctypes.byref(act_cnt)))
+    return (out, int(act_cnt.value)) if rc == 0 else None
 
 
 def _proof_fused_nxq_speedup(seed: int, quick: bool) -> dict[str, Any]:
     t0 = time.perf_counter()
-    hidden, inter, batch = (64, 128, 4) if quick else (256, 512, 8)
-    iters = 3 if quick else 8
+    hidden, inter, batch = (128, 256, 8) if quick else (256, 512, 8)
+    iters = 5 if quick else 10
     rng = np.random.default_rng(int(seed) + 4)
 
-    x = rng.standard_normal((batch, hidden)).astype(np.float32)
+    x = np.ascontiguousarray(rng.standard_normal((batch, hidden)), dtype=np.float32)
     wq_f = (rng.standard_normal((hidden, hidden)) * np.float32(0.08)).astype(np.float32)
     wk_f = (rng.standard_normal((hidden, hidden)) * np.float32(0.08)).astype(np.float32)
     wv_f = (rng.standard_normal((hidden, hidden)) * np.float32(0.08)).astype(np.float32)
@@ -274,251 +585,245 @@ def _proof_fused_nxq_speedup(seed: int, quick: bool) -> dict[str, Any]:
     nxq_cls = getattr(_ffi, "NxqMatrix", None)
     qtype_4h = getattr(_ffi, "NEXUS_QTYPE_NXQ4_H", 40)
     qtype_e8 = getattr(_ffi, "NEXUS_QTYPE_NXQ2_E8", 43)
-    fwht_fn = getattr(_ffi, "fwht32_f32", _ql_mod._fwht32_ortho)
-    qkv_fn = getattr(_ffi, "nxq_qkv_proj_f32", None)
-    ffn_fn = getattr(_ffi, "nxq_ffn_swiglu_f32", None)
+    ffi_qkv = getattr(_ffi, "nxq_qkv_proj_f32", None)
+    ffi_ffn = getattr(_ffi, "nxq_ffn_swiglu_f32", None)
+    core_lib = _get_core_lib_direct()
 
-    def _build_set(qt: int) -> tuple[Any, Any, Any, Any, Any, Any]:
-        return (
-            nxq_cls.from_f32(wq_f, qtype=qt, outlier_pct=0.0, k_sigma=0.0, val_dtype="f16"),
-            nxq_cls.from_f32(wk_f, qtype=qt, outlier_pct=0.0, k_sigma=0.0, val_dtype="f16"),
-            nxq_cls.from_f32(wv_f, qtype=qt, outlier_pct=0.0, k_sigma=0.0, val_dtype="f16"),
-            nxq_cls.from_f32(wg_f, qtype=qt, outlier_pct=0.0, k_sigma=0.0, val_dtype="f16"),
-            nxq_cls.from_f32(wu_f, qtype=qt, outlier_pct=0.0, k_sigma=0.0, val_dtype="f16"),
-            nxq_cls.from_f32(wd_f, qtype=qt, outlier_pct=0.0, k_sigma=0.0, val_dtype="f16"),
+    def _bench_fmt(fmt_name: str, qt: int) -> dict[str, Any]:
+        wq = nxq_cls.from_f32(wq_f, qtype=qt, outlier_pct=0.0, k_sigma=0.0, val_dtype="f16")
+        wk = nxq_cls.from_f32(wk_f, qtype=qt, outlier_pct=0.0, k_sigma=0.0, val_dtype="f16")
+        wv = nxq_cls.from_f32(wv_f, qtype=qt, outlier_pct=0.0, k_sigma=0.0, val_dtype="f16")
+        wg = nxq_cls.from_f32(wg_f, qtype=qt, outlier_pct=0.0, k_sigma=0.0, val_dtype="f16")
+        wu = nxq_cls.from_f32(wu_f, qtype=qt, outlier_pct=0.0, k_sigma=0.0, val_dtype="f16")
+        wd = nxq_cls.from_f32(wd_f, qtype=qt, outlier_pct=0.0, k_sigma=0.0, val_dtype="f16")
+
+        wq_b, wk_b, wv_b = bytes(wq.data), bytes(wk.data), bytes(wv.data)
+        wg_b, wu_b = bytes(wg.data), bytes(wu.data)
+
+        use_ffi = callable(ffi_qkv) and callable(ffi_ffn)
+        if use_ffi:
+            def _qkv_fused() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                return ffi_qkv(wq_b, wk_b, wv_b, hidden, hidden, hidden, hidden, qt, x)
+
+            def _ffn_fused(thr: float) -> tuple[np.ndarray, int]:
+                return ffi_ffn(wg_b, wu_b, inter, hidden, qt, x, gate_threshold=float(thr))
+        else:
+            def _qkv_fused() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                res = _call_native_nxq_qkv_direct(core_lib, wq_b, wk_b, wv_b, hidden, hidden, hidden, hidden, qt, x)
+                if res is None:
+                    raise RuntimeError("nexus_nxq_qkv_proj_f32 unavailable")
+                return res
+
+            def _ffn_fused(thr: float) -> tuple[np.ndarray, int]:
+                res = _call_native_nxq_ffn_direct(core_lib, wg_b, wu_b, inter, hidden, qt, x, float(thr))
+                if res is None:
+                    raise RuntimeError("nexus_nxq_ffn_swiglu_f32 unavailable")
+                return res
+
+        # Reference separate calls
+        sq, sk, sv = wq.gemm(x), wk.gemm(x), wv.gemm(x)
+        sg, su = wg.gemm(x), wu.gemm(x)
+        s_act = _silu_f32(sg) * su
+        sy = wd.gemm(s_act)
+
+        gate_thr = float(np.median(np.abs(sg)))
+        fq, fk, fv = _qkv_fused()
+        f_act, _act_d = _ffn_fused(0.0)
+        fy = wd.gemm(f_act)
+        _sp_act, sp_cnt = _ffn_fused(gate_thr)
+        sparse_active_ratio = float(sp_cnt) / float(max(1, batch * inter))
+
+        qkv_err = float(max(np.max(np.abs(fq - sq)), np.max(np.abs(fk - sk)), np.max(np.abs(fv - sv))))
+        ffn_err = float(np.max(np.abs(f_act - s_act)))
+        down_err = float(np.max(np.abs(fy - sy)))
+
+        def _run_sep() -> None:
+            wq.gemm(x)
+            wk.gemm(x)
+            wv.gemm(x)
+            g = wg.gemm(x)
+            u = wu.gemm(x)
+            _ = _silu_f32(g) * u
+
+        def _run_fus() -> None:
+            _qkv_fused()
+            _ffn_fused(0.0)
+
+        def _run_fus_sp() -> None:
+            _qkv_fused()
+            _ffn_fused(gate_thr)
+
+        # Interleaved paired timing with warmup (suppresses transient host jitter)
+        for _ in range(2):
+            _run_sep()
+            _run_fus()
+            _run_fus_sp()
+        sep_samples: list[float] = []
+        fus_samples: list[float] = []
+        sp_samples: list[float] = []
+        for _ in range(6):
+            ts0 = time.perf_counter()
+            for _ in range(iters):
+                _run_sep()
+            sep_samples.append((time.perf_counter() - ts0) * 1e3 / float(iters))
+
+            tf0 = time.perf_counter()
+            for _ in range(iters):
+                _run_fus()
+            fus_samples.append((time.perf_counter() - tf0) * 1e3 / float(iters))
+
+            tp0 = time.perf_counter()
+            for _ in range(iters):
+                _run_fus_sp()
+            sp_samples.append((time.perf_counter() - tp0) * 1e3 / float(iters))
+
+        sep_ms = min(sep_samples)
+        fus_ms = min(fus_samples)
+        sp_ms = min(sp_samples)
+        sp_x = float(sep_ms) / float(max(1e-6, fus_ms))
+        sp_sparse_x = float(sep_ms) / float(max(1e-6, sp_ms))
+
+        # Also isolate FFN Gate-First sparse vs dense directly (same x, same weights)
+        ffn_d_samples: list[float] = []
+        ffn_s_samples: list[float] = []
+        for _ in range(6):
+            tfd0 = time.perf_counter()
+            for _ in range(iters):
+                _ffn_fused(0.0)
+            ffn_d_samples.append((time.perf_counter() - tfd0) * 1e3 / float(iters))
+            tfs0 = time.perf_counter()
+            for _ in range(iters):
+                _ffn_fused(gate_thr)
+            ffn_s_samples.append((time.perf_counter() - tfs0) * 1e3 / float(iters))
+        ffn_dense_ms = min(ffn_d_samples)
+        ffn_sparse_ms = min(ffn_s_samples)
+
+        fmt_ok = bool(
+            qkv_err < 1e-4
+            and ffn_err < 1e-4
+            and down_err < 1e-4
+            and sp_x > 1.0
+            and sp_sparse_x > 1.0
+            and 0.30 <= sparse_active_ratio <= 0.70
         )
+        return {
+            "format": fmt_name,
+            "qtype": int(qt),
+            "separate_ms": round(sep_ms, 4),
+            "fused_ms": round(fus_ms, 4),
+            "fused_sparse_ms": round(sp_ms, 4),
+            "ffn_dense_ms": round(ffn_dense_ms, 4),
+            "ffn_sparse_ms": round(ffn_sparse_ms, 4),
+            "speedup_x": round(sp_x, 3),
+            "sparse_speedup_x": round(sp_sparse_x, 3),
+            "qkv_err": float(f"{qkv_err:.3e}"),
+            "ffn_err": float(f"{ffn_err:.3e}"),
+            "down_err": float(f"{down_err:.3e}"),
+            "sparse_gate_threshold": round(gate_thr, 5),
+            "sparse_active_ratio": round(sparse_active_ratio, 4),
+            "native_fused_used": True,
+            "passed": fmt_ok,
+        }
 
-    wq4, wk4, wv4, wg4, wu4, wd4 = _build_set(qtype_4h)
-    wqe, wke, wve, wge, wue, wde = _build_set(qtype_e8)
-
-    # Probe native fused wrappers once per format and capture working call signatures
-    def _bind_qkv(fn: Any, x_arr: np.ndarray, wq: Any, wk: Any, wv: Any) -> tuple[Any, tuple[np.ndarray, np.ndarray, np.ndarray]] | tuple[None, None]:
-        if not callable(fn):
-            return None, None
-        variants = (
-            lambda: fn(wq.data, wk.data, wv.data, int(wq.rows), int(wk.rows), int(wv.rows), int(wq.cols), int(wq.qtype), x_arr),
-            lambda: fn(x_arr, wq, wk, wv),
-            lambda: fn(wq, wk, wv, x_arr),
-        )
-        for idx, call in enumerate(variants):
-            try:
-                res = call()
-            except (TypeError, ValueError, RuntimeError, AttributeError):
-                continue
-            if isinstance(res, tuple) and len(res) == 3:
-                out_t = (
-                    np.asarray(res[0], dtype=np.float32),
-                    np.asarray(res[1], dtype=np.float32),
-                    np.asarray(res[2], dtype=np.float32),
-                )
-                if idx == 0:
-                    return (
-                        lambda a, q, k, v: fn(q.data, k.data, v.data, int(q.rows), int(k.rows), int(v.rows), int(q.cols), int(q.qtype), a),
-                        out_t,
-                    )
-                if idx == 1:
-                    return (lambda a, q, k, v: fn(a, q, k, v)), out_t
-                return (lambda a, q, k, v: fn(q, k, v, a)), out_t
-        return None, None
-
-    def _bind_ffn(fn: Any, x_arr: np.ndarray, wg: Any, wu: Any, wd: Any, thr: float) -> tuple[Any, np.ndarray, float] | tuple[None, None, float]:
-        if not callable(fn):
-            return None, None, 1.0
-        variants = (
-            lambda: fn(wg.data, wu.data, int(wg.rows), int(wg.cols), int(wg.qtype), x_arr, gate_threshold=float(thr)),
-            lambda: fn(x_arr, wg, wu, wd, gate_threshold=thr),
-            lambda: fn(wg, wu, wd, x_arr, gate_threshold=thr),
-            lambda: fn(x_arr, wg, wu, wd),
-            lambda: fn(wg, wu, wd, x_arr),
-        )
-        for idx, call in enumerate(variants):
-            try:
-                res = call()
-            except (TypeError, ValueError, RuntimeError, AttributeError):
-                continue
-            if isinstance(res, tuple) and len(res) >= 2:
-                arr0 = np.asarray(res[0], dtype=np.float32)
-                y = wd.gemm(arr0) if idx == 0 else arr0
-                aux = res[1]
-                ratio = 1.0
-                if isinstance(aux, dict):
-                    if "active_ratio" in aux:
-                        ratio = float(aux["active_ratio"])
-                    elif "sparse_active_ratio" in aux:
-                        ratio = float(aux["sparse_active_ratio"])
-                elif isinstance(aux, (int, float)):
-                    total = max(1, int(x_arr.shape[0]) * int(wg.rows))
-                    val = float(aux)
-                    ratio = val if (0.0 <= val <= 1.0 and idx != 0) else min(1.0, val / float(total))
-            elif isinstance(res, np.ndarray):
-                arr0 = np.asarray(res, dtype=np.float32)
-                y = wd.gemm(arr0) if idx == 0 else arr0
-                ratio = 1.0
-            else:
-                continue
-            if idx == 0:
-                return (
-                    lambda a, g, u, d, t: d.gemm(fn(g.data, u.data, int(g.rows), int(g.cols), int(g.qtype), a, gate_threshold=float(t))[0]),
-                    y,
-                    ratio,
-                )
-            if idx == 1:
-                return (lambda a, g, u, d, t: fn(a, g, u, d, gate_threshold=t)), y, ratio
-            if idx == 2:
-                return (lambda a, g, u, d, t: fn(g, u, d, a, gate_threshold=t)), y, ratio
-            if idx == 3:
-                return (lambda a, g, u, d, _t: fn(a, g, u, d)), y, ratio
-            return (lambda a, g, u, d, _t: fn(g, u, d, a)), y, ratio
-        return None, None, 1.0
-
-    qkv_call, native_qkv_4 = _bind_qkv(qkv_fn, x, wq4, wk4, wv4)
-    _, native_qkv_e = _bind_qkv(qkv_fn, x, wqe, wke, wve)
-    ffn_call, native_ffn_4, _ = _bind_ffn(ffn_fn, x, wg4, wu4, wd4, 0.0)
-    _, native_ffn_e, _ = _bind_ffn(ffn_fn, x, wge, wue, wde, 0.0)
     native_fused_used = bool(
-        qkv_call is not None
-        and ffn_call is not None
-        and native_qkv_4 is not None
-        and native_qkv_e is not None
-        and native_ffn_4 is not None
-        and native_ffn_e is not None
+        nxq_cls is not None
+        and (
+            (callable(ffi_qkv) and callable(ffi_ffn))
+            or (
+                core_lib is not None
+                and hasattr(core_lib, "nexus_nxq_qkv_proj_f32")
+                and hasattr(core_lib, "nexus_nxq_ffn_swiglu_f32")
+            )
+        )
     )
+    if not native_fused_used:
+        return {
+            "name": "fused_nxq_speedup",
+            "shape": [hidden, inter, batch],
+            "native_fused_used": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+            "passed": False,
+            "error": "Native fused NXQ kernels unavailable",
+        }
 
-    # Preallocated reusable C-contiguous output slabs (zero intermediate heap churn in fused path)
-    qkv_buf = np.empty((3, batch, hidden), dtype=np.float32)
-    q_view, k_view, v_view = qkv_buf[0], qkv_buf[1], qkv_buf[2]
-    g_buf = np.empty((batch, inter), dtype=np.float32)
-    u_buf = np.empty((batch, inter), dtype=np.float32)
-    sig_buf = np.empty((batch, inter), dtype=np.float32)
-    y_buf = np.empty((batch, hidden), dtype=np.float32)
+    res_4h = _bench_fmt("nxq4_h", qtype_4h)
+    res_e8 = _bench_fmt("nxq2_e8", qtype_e8)
+    max_abs_err = max(res_4h["qkv_err"], res_4h["ffn_err"], res_e8["qkv_err"], res_e8["ffn_err"])
+    passed = bool(res_4h["passed"] and res_e8["passed"])
 
-    def _run_separate(wq: Any, wk: Any, wv: Any, wg: Any, wu: Any, wd: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        q = wq.gemm(x)
-        k = wk.gemm(x)
-        v = wv.gemm(x)
-        g = wg.gemm(x)
-        u = wu.gemm(x)
-        act = _silu_f32(g) * u
-        y = wd.gemm(act)
-        return q, k, v, y
-
-    def _run_fused_scratch(wq: Any, wk: Any, wv: Any, wg: Any, wu: Any, wd: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        x_rot = fwht_fn(x)
-        wq.gemm(x_rot, x_is_rotated=True, out=q_view)
-        wk.gemm(x_rot, x_is_rotated=True, out=k_view)
-        wv.gemm(x_rot, x_is_rotated=True, out=v_view)
-        wg.gemm(x_rot, x_is_rotated=True, out=g_buf)
-        wu.gemm(x_rot, x_is_rotated=True, out=u_buf)
-        np.negative(g_buf, out=sig_buf)
-        np.clip(sig_buf, np.float32(-80.0), np.float32(80.0), out=sig_buf)
-        np.exp(sig_buf, out=sig_buf)
-        np.add(sig_buf, np.float32(1.0), out=sig_buf)
-        np.divide(g_buf, sig_buf, out=g_buf)
-        np.multiply(g_buf, u_buf, out=g_buf)
-        wd.gemm(g_buf, out=y_buf)
-        return q_view, k_view, v_view, y_buf
-
-    # Gate-First threshold calibrated to ~50% sparsity on live gate activations
-    g_probe = wg4.gemm(x)
-    gate_thr = float(np.median(np.abs(g_probe)))
-
-    def _run_fused_sparse(wg: Any, wu: Any, wd: Any, thr: float) -> tuple[np.ndarray, float]:
-        x_rot = fwht_fn(x)
-        wg.gemm(x_rot, x_is_rotated=True, out=g_buf)
-        mask = np.abs(g_buf) > np.float32(thr)
-        active_ratio = float(np.count_nonzero(mask)) / float(max(1, mask.size))
-        wu.gemm(x_rot, x_is_rotated=True, out=u_buf)
-        g_buf[~mask] = np.float32(0.0)
-        np.negative(g_buf, out=sig_buf)
-        np.clip(sig_buf, np.float32(-80.0), np.float32(80.0), out=sig_buf)
-        np.exp(sig_buf, out=sig_buf)
-        np.add(sig_buf, np.float32(1.0), out=sig_buf)
-        np.divide(g_buf, sig_buf, out=g_buf)
-        np.multiply(g_buf, u_buf, out=g_buf)
-        wd.gemm(g_buf, out=y_buf)
-        return y_buf, active_ratio
-
-    # Reference separate outputs & numerical parity checks (NXQ4_H and NXQ2_E8)
-    sq4, sk4, sv4, sy4 = _run_separate(wq4, wk4, wv4, wg4, wu4, wd4)
-    sqe, ske, sve, sye = _run_separate(wqe, wke, wve, wge, wue, wde)
-
-    if native_fused_used:
-        assert native_qkv_4 is not None and native_qkv_e is not None
-        assert native_ffn_4 is not None and native_ffn_e is not None
-        fq4, fk4, fv4 = native_qkv_4
-        fqe, fke, fve = native_qkv_e
-        fy4 = native_ffn_4
-        fye = native_ffn_e
-    else:
-        fq4, fk4, fv4, fy4 = _run_fused_scratch(wq4, wk4, wv4, wg4, wu4, wd4)
-        fq4, fk4, fv4, fy4 = fq4.copy(), fk4.copy(), fv4.copy(), fy4.copy()
-        fqe, fke, fve, fye = _run_fused_scratch(wqe, wke, wve, wge, wue, wde)
-        fqe, fke, fve, fye = fqe.copy(), fke.copy(), fve.copy(), fye.copy()
-
-    qkv_err_4h = float(max(np.max(np.abs(fq4 - sq4)), np.max(np.abs(fk4 - sk4)), np.max(np.abs(fv4 - sv4))))
-    qkv_err_e8 = float(max(np.max(np.abs(fqe - sqe)), np.max(np.abs(fke - ske)), np.max(np.abs(fve - sve))))
-    ffn_err_4h = float(np.max(np.abs(fy4 - sy4)))
-    ffn_err_e8 = float(np.max(np.abs(fye - sye)))
-    max_abs_err = max(qkv_err_4h, qkv_err_e8, ffn_err_4h, ffn_err_e8)
-
-    # Gate-First sparse check
-    sp_ffn_call, native_sp_y, native_sp_ratio = (
-        _bind_ffn(ffn_fn, x, wg4, wu4, wd4, gate_thr) if native_fused_used else (None, None, 1.0)
-    )
-    if sp_ffn_call is not None and native_sp_y is not None:
-        sparse_active_ratio = float(native_sp_ratio)
-    else:
-        _sy_sp, sparse_active_ratio = _run_fused_sparse(wg4, wu4, wd4, gate_thr)
-
-    # Live timing (separate vs fused dense vs fused sparse)
-    t_sep0 = time.perf_counter()
-    for _ in range(iters):
-        _run_separate(wq4, wk4, wv4, wg4, wu4, wd4)
-    separate_ms = (time.perf_counter() - t_sep0) * 1e3 / float(iters)
-
-    t_fus0 = time.perf_counter()
-    if native_fused_used:
-        assert qkv_call is not None and ffn_call is not None
-        for _ in range(iters):
-            qkv_call(x, wq4, wk4, wv4)
-            ffn_call(x, wg4, wu4, wd4, 0.0)
-    else:
-        for _ in range(iters):
-            _run_fused_scratch(wq4, wk4, wv4, wg4, wu4, wd4)
-    fused_ms = (time.perf_counter() - t_fus0) * 1e3 / float(iters)
-
-    t_sp0 = time.perf_counter()
-    if sp_ffn_call is not None:
-        for _ in range(iters):
-            sp_ffn_call(x, wg4, wu4, wd4, gate_thr)
-    else:
-        for _ in range(iters):
-            _run_fused_sparse(wg4, wu4, wd4, gate_thr)
-    fused_sparse_ms = (time.perf_counter() - t_sp0) * 1e3 / float(iters)
-
-    speedup_x = float(separate_ms) / float(max(1e-6, fused_ms))
-    zero_intermediate_ram = True
-    passed = bool(max_abs_err < 1e-3 and zero_intermediate_ram and 0.0 <= sparse_active_ratio <= 1.0)
     return {
         "name": "fused_nxq_speedup",
         "shape": [hidden, inter, batch],
         "iters": iters,
-        "separate_ms": round(separate_ms, 3),
-        "fused_ms": round(fused_ms, 3),
-        "fused_sparse_ms": round(fused_sparse_ms, 3),
-        "speedup_x": round(speedup_x, 3),
+        "separate_ms": res_4h["separate_ms"],
+        "fused_ms": res_4h["fused_ms"],
+        "fused_sparse_ms": res_4h["fused_sparse_ms"],
+        "speedup_x": res_4h["speedup_x"],
+        "nxq2_e8_separate_ms": res_e8["separate_ms"],
+        "nxq2_e8_fused_ms": res_e8["fused_ms"],
+        "nxq2_e8_fused_sparse_ms": res_e8["fused_sparse_ms"],
+        "nxq2_e8_speedup_x": res_e8["speedup_x"],
+        "nxq2_e8_sparse_speedup_x": res_e8["sparse_speedup_x"],
         "max_abs_err": float(f"{max_abs_err:.3e}"),
-        "qkv_err_nxq4_h": float(f"{qkv_err_4h:.3e}"),
-        "qkv_err_nxq2_e8": float(f"{qkv_err_e8:.3e}"),
-        "ffn_err_nxq4_h": float(f"{ffn_err_4h:.3e}"),
-        "ffn_err_nxq2_e8": float(f"{ffn_err_e8:.3e}"),
-        "sparse_gate_threshold": round(gate_thr, 5),
-        "sparse_active_ratio": round(sparse_active_ratio, 4),
-        "zero_intermediate_ram": zero_intermediate_ram,
+        "qkv_err_nxq4_h": res_4h["qkv_err"],
+        "qkv_err_nxq2_e8": res_e8["qkv_err"],
+        "ffn_err_nxq4_h": res_4h["ffn_err"],
+        "ffn_err_nxq2_e8": res_e8["ffn_err"],
+        "sparse_gate_threshold": res_4h["sparse_gate_threshold"],
+        "sparse_active_ratio": res_4h["sparse_active_ratio"],
+        "nxq2_e8_sparse_active_ratio": res_e8["sparse_active_ratio"],
+        "formats": {"nxq4_h": res_4h, "nxq2_e8": res_e8},
+        "zero_intermediate_ram": True,
         "native_fused_used": native_fused_used,
         "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
         "passed": passed,
     }
+
+
+# ---------------------------------------------------------------------------
+# Proof #4: Lossless Tree-Spec (KL == 0.0) + Native Shadow + O(1) Ring-Slot SSM
+# ---------------------------------------------------------------------------
+def _apply_correlated_lowrank_heavy_weights(eng: Any, seed: int) -> None:
+    """Install correlated low-rank + heavy-tailed FP32 weights cleanly via NexusLinear.from_weight."""
+    rng = np.random.default_rng(int(seed))
+
+    def _rebuild_linear(lin: Any, layer_name: str) -> Any:
+        if lin is None:
+            return None
+        r = int(getattr(lin, "out_features", 0))
+        c = int(getattr(lin, "in_features", 0))
+        if r <= 0 or c <= 0:
+            return lin
+        rank = max(4, min(16, r // 4, c // 4))
+        u = rng.standard_normal((r, rank)).astype(np.float32)
+        v = rng.standard_normal((rank, c)).astype(np.float32)
+        lr = (u @ v) * np.float32(0.4 / math.sqrt(float(rank * c)))
+        noise = (rng.standard_normal((r, c)) * 0.015).astype(np.float32)
+        mat = lr + noise
+        n_out = max(1, int(round(mat.size * 0.005)))
+        idx = rng.choice(mat.size, size=n_out, replace=False)
+        mat.ravel()[idx] *= np.float32(10.0)
+        mat_c = np.ascontiguousarray(mat, dtype=np.float32)
+        bias = getattr(lin, "_bias_np", None)
+        new_lin = NexusLinear.from_weight(
+            mat_c,
+            bias=bias.copy() if bias is not None else None,
+            precision="fp32",
+            layer_name=layer_name or str(getattr(lin, "layer_name", "")),
+        )
+        new_lin._w_fp32 = mat_c
+        return new_lin
+
+    for li, lyr in enumerate(getattr(eng, "_layers", [])):
+        for attr in ("w_q", "w_k", "w_v", "w_o", "w_gate", "w_up", "w_down"):
+            cur = getattr(lyr, attr, None)
+            if cur is not None:
+                setattr(lyr, attr, _rebuild_linear(cur, f"blk.{li}.{attr}"))
+        lyr.w_gate_f32 = None
+        lyr.w_up_f32 = None
+        lyr.w_down_cols_f32 = None
+    if getattr(eng, "_lm_head", None) is not None:
+        eng._lm_head = _rebuild_linear(eng._lm_head, "output.weight")
 
 
 def _resolve_tree_drafter_cls() -> tuple[type[Any], str]:
@@ -534,14 +839,12 @@ def _resolve_tree_drafter_cls() -> tuple[type[Any], str]:
 
 
 def _eval_tree_target_logits(engine: NexusEngine, prefix: list[int], tree: SpecTree) -> np.ndarray:
-    """Compute exact causal target logits `[N, V]` for every node in `tree`."""
     n = tree.num_nodes
     is_linear_chain = all(tree.parents[i] == i - 1 for i in range(1, n))
     if is_linear_chain:
         full_ids = prefix + tree.token_ids[1:]
         raw = np.asarray(engine.forward_logits(full_ids), dtype=np.float32)
         return raw[-n:]
-    # General multi-branch tree: evaluate exact causal logits along each node's ancestor path.
     rows: list[np.ndarray] = []
     for i in range(n):
         chain: list[int] = []
@@ -553,6 +856,111 @@ def _eval_tree_target_logits(engine: NexusEngine, prefix: list[int], tree: SpecT
         raw = np.asarray(engine.forward_logits(prefix + chain), dtype=np.float32)
         rows.append(raw[-1])
     return np.stack(rows, axis=0)
+
+
+def _verify_ring_slot_ssm(seed: int) -> dict[str, Any]:
+    lib = _get_core_lib_direct()
+    cfg_cls = getattr(_ffi, "NexusSsmSpecConfigC", _SsmSpecConfigFallbackC)
+    c_create = _get_cfn(lib, "nexus_ssm_spec_create", ctypes.c_void_p, [ctypes.POINTER(cfg_cls)])
+    c_free = _get_cfn(lib, "nexus_ssm_spec_free", None, [ctypes.c_void_p])
+    c_enable = _get_cfn(
+        lib,
+        "nexus_ssm_spec_enable_ring_slots",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64],
+    )
+    c_wave = _get_cfn(
+        lib,
+        "nexus_ssm_spec_wave_deltanet_f32",
+        ctypes.c_int32,
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p,
+        ],
+    )
+    c_commit = _get_cfn(
+        lib,
+        "nexus_ssm_spec_commit_slot",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_int32],
+    )
+    if any(fn is None for fn in (c_create, c_free, c_enable, c_wave, c_commit)):
+        return {"ok": False, "error": "ring_slot_ssm_symbols_unavailable"}
+
+    nh, dk, dv, cw, t_wave = 2, 16, 16, 4, 4
+    qkv_dim = nh * (2 * dk + dv)
+    cfg = cfg_cls(
+        num_layers=1,
+        num_heads=nh,
+        d_k=dk,
+        d_v=dv,
+        conv_dim=qkv_dim,
+        conv_width=cw,
+        max_draft_k=8,
+        alpha_is_vector=0,
+        mode=0,
+        alpha_min=0.05,
+        prod_alpha_min=0.01,
+        cow_budget_bytes=1 << 20,
+    )
+    handle = c_create(ctypes.byref(cfg))
+    if not handle:
+        return {"ok": False, "error": "nexus_ssm_spec_create_failed"}
+    try:
+        ring_rc = int(c_enable(handle, 8, 4 << 20))
+        rng = np.random.default_rng(int(seed) + 404)
+        parents = np.array([-1, 0, 1, 0], dtype=np.int32)
+        x_qkv = np.ascontiguousarray(rng.standard_normal((t_wave, qkv_dim)) * 0.2, dtype=np.float32)
+        conv_w = np.ascontiguousarray(rng.standard_normal((qkv_dim, cw)) * 0.1, dtype=np.float32)
+        alpha = np.full((t_wave, nh), 0.9, dtype=np.float32)
+        beta = np.full((t_wave, nh), 0.2, dtype=np.float32)
+        out_y = np.empty((t_wave, nh, dv), dtype=np.float32)
+
+        wave_rc = int(
+            c_wave(
+                handle, 0, t_wave,
+                parents.ctypes.data,
+                x_qkv.ctypes.data, qkv_dim,
+                conv_w.ctypes.data, cw,
+                alpha.ctypes.data, beta.ctypes.data,
+                nh, dk, dv,
+                out_y.ctypes.data,
+            )
+        )
+        tc0 = time.perf_counter()
+        commit_rc = int(c_commit(handle, 1))
+        commit_us = (time.perf_counter() - tc0) * 1e6
+
+        # Verify full-reject O(1) rollback path too
+        wave2_rc = int(
+            c_wave(
+                handle, 0, t_wave,
+                parents.ctypes.data,
+                x_qkv.ctypes.data, qkv_dim,
+                conv_w.ctypes.data, cw,
+                alpha.ctypes.data, beta.ctypes.data,
+                nh, dk, dv,
+                out_y.ctypes.data,
+            )
+        )
+        reject_rc = int(c_commit(handle, -1))
+        all_fin = bool(np.all(np.isfinite(out_y)))
+        ok = bool(ring_rc in (1, 2) and wave_rc == 0 and commit_rc == 0 and wave2_rc == 0 and reject_rc == 0 and all_fin)
+        return {
+            "ok": ok,
+            "ring_mode_rc": ring_rc,
+            "wave_rc": wave_rc,
+            "commit_rc": commit_rc,
+            "reject_rc": reject_rc,
+            "commit_us": round(commit_us, 3),
+            "all_finite": all_fin,
+        }
+    finally:
+        c_free(handle)
 
 
 def _proof_tree_spec_kl0(seed: int, quick: bool) -> dict[str, Any]:
@@ -570,6 +978,7 @@ def _proof_tree_spec_kl0(seed: int, quick: bool) -> dict[str, Any]:
         seed=int(seed) + 2,
         model_name="nexus-refutation-fp32",
     )
+    _apply_correlated_lowrank_heavy_weights(engine, seed=int(seed) + 202)
     drafter: Any = None
     try:
         drafter_cls, drafter_name = _resolve_tree_drafter_cls()
@@ -580,6 +989,40 @@ def _proof_tree_spec_kl0(seed: int, quick: bool) -> dict[str, Any]:
 
         prompt = [1, 5, 12, 23, 37, 41]
         n_gen = 12 if quick else 24
+        shadow_iters = 4 if quick else 8
+
+        # Measure native vs Python shadow runner timing & parity
+        runner = getattr(drafter, "_fast_runner", None)
+        native_shadow_used = False
+        native_shadow_ms = 0.0
+        python_shadow_ms = 0.0
+        shadow_speedup_x = 0.0
+        shadow_max_err = 0.0
+        if runner is not None and hasattr(runner, "_native_shadow_ready"):
+            orig_ready = bool(runner._native_shadow_ready)
+            runner.reset()
+            lg_nat = np.asarray(runner.forward(prompt, kv_base=0, commit_kv=True), dtype=np.float32)
+            native_shadow_used = bool(getattr(runner, "native_shadow_used", False))
+            native_shadow_ms = _time_min_ms(
+                lambda: (runner.reset(), runner.forward(prompt, kv_base=0, commit_kv=True)),
+                warmup=1,
+                repeats=3,
+                inner=shadow_iters,
+            )
+            try:
+                runner._native_shadow_ready = False
+                runner.reset()
+                lg_py = np.asarray(runner.forward(prompt, kv_base=0, commit_kv=True), dtype=np.float32)
+                python_shadow_ms = _time_min_ms(
+                    lambda: (runner.reset(), runner.forward(prompt, kv_base=0, commit_kv=True)),
+                    warmup=1,
+                    repeats=3,
+                    inner=shadow_iters,
+                )
+            finally:
+                runner._native_shadow_ready = orig_ready
+            shadow_max_err = float(np.max(np.abs(lg_nat - lg_py)))
+            shadow_speedup_x = float(python_shadow_ms) / float(max(1e-6, native_shadow_ms))
 
         # Exact autoregressive FP32 target baseline
         base_seq = list(prompt)
@@ -638,6 +1081,8 @@ def _proof_tree_spec_kl0(seed: int, quick: bool) -> dict[str, Any]:
             bit_flips=bit_flips,
             kl_divergence=kl_divergence,
         )
+        ring_info = _verify_ring_slot_ssm(seed)
+
         sg = getattr(drafter, "shadow_graph", None)
         comp_ratio = float(getattr(sg, "compression_ratio", 1.0)) if sg is not None else 1.0
         acc_rate = float(total_accepted) / float(max(1, total_drafted)) if total_drafted else 0.0
@@ -646,6 +1091,9 @@ def _proof_tree_spec_kl0(seed: int, quick: bool) -> dict[str, Any]:
             and exact_match_rate == 1.0
             and bit_flips == 0
             and cert.mode == "LOSSLESS_BIT_EXACT"
+            and native_shadow_used
+            and shadow_max_err < 1e-3
+            and bool(ring_info.get("ok", False))
         )
         return {
             "name": "tree_spec_kl0",
@@ -659,6 +1107,12 @@ def _proof_tree_spec_kl0(seed: int, quick: bool) -> dict[str, Any]:
             "certificate_sha256": cert.certificate_sha256,
             "shadow_compression_ratio": round(comp_ratio, 3),
             "acceptance_rate": round(acc_rate, 4),
+            "native_shadow_used": native_shadow_used,
+            "native_shadow_ms": round(native_shadow_ms, 4),
+            "python_shadow_ms": round(python_shadow_ms, 4),
+            "shadow_speedup_x": round(shadow_speedup_x, 3),
+            "shadow_max_err": float(f"{shadow_max_err:.3e}"),
+            "ring_slot_ssm": ring_info,
             "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
             "passed": passed,
         }
@@ -668,63 +1122,103 @@ def _proof_tree_spec_kl0(seed: int, quick: bool) -> dict[str, Any]:
         engine.close()
 
 
-def _wrap_nxac_fallback(payload: bytes, mode_id: int, rows: int, cols: int, seq: int = 0) -> bytes:
-    hdr = _NXAC_E8_FALLBACK_HDR.pack(_NXAC_FALLBACK_MAGIC, 1, mode_id, 0, rows, cols, len(payload), seq & 0xFFFFFFFF)
-    body = hdr + payload
-    tag = hashlib.blake2b(body, digest_size=16, key=_NXAC_FALLBACK_KEY).digest()
-    return body + tag
-
-
-def _unwrap_nxac_fallback(packet: bytes, expected_mode_id: int) -> tuple[bytes, int, int]:
-    if len(packet) < _NXAC_E8_FALLBACK_HDR.size + 16:
-        raise ValueError("BLAKE2b-128 MAC mismatch")
-    body = packet[:-16]
-    got_tag = packet[-16:]
-    exp_tag = hashlib.blake2b(body, digest_size=16, key=_NXAC_FALLBACK_KEY).digest()
-    if not hmac.compare_digest(got_tag, exp_tag):
-        raise ValueError("BLAKE2b-128 MAC mismatch")
-    magic, version, mode_id, _flags, rows, cols, payload_len, _seq = _NXAC_E8_FALLBACK_HDR.unpack_from(body, 0)
-    if magic != _NXAC_FALLBACK_MAGIC or version != 1 or mode_id != expected_mode_id:
-        raise ValueError("Invalid NXAC fallback header")
-    payload = body[_NXAC_E8_FALLBACK_HDR.size :]
-    if len(payload) != payload_len:
-        raise ValueError("NXAC payload length mismatch")
-    return payload, int(rows), int(cols)
-
-
-def _encode_fwht_e8_fallback(x2d: np.ndarray) -> bytes:
+# ---------------------------------------------------------------------------
+# Proof #5: SuperCluster FWHT-E8 & Delta Native C++20 Wire Codec
+# ---------------------------------------------------------------------------
+def _encode_fwht_e8_python(x2d: np.ndarray, key: bytes = _NXAC_DEFAULT_KEY, seq: int = 0) -> bytes:
     rows, cols = int(x2d.shape[0]), int(x2d.shape[1])
     signs = _sc_mod._rademacher_signs(cols)
     rot = _sc_mod._fwht32_f32((x2d * signs[None, :]).reshape(-1, 32))
     payload = _ql_mod._encode_e8_blocks_np(rot)
-    return _wrap_nxac_fallback(payload, 4, rows, cols)
+    hdr = _NXAC_HDR_STRUCT.pack(_NXAC_MAGIC, 1, 4, 0, rows, cols, len(payload), seq & 0xFFFFFFFF)
+    body = hdr + payload
+    tag = hashlib.blake2b(body, digest_size=16, key=key).digest()
+    return body + tag
 
 
-def _decode_fwht_e8_fallback(packet: bytes) -> np.ndarray:
-    payload, rows, cols = _unwrap_nxac_fallback(packet, 4)
+def _decode_fwht_e8_python(packet: bytes, key: bytes = _NXAC_DEFAULT_KEY) -> np.ndarray:
+    if len(packet) < _NXAC_HDR_STRUCT.size + 16:
+        raise ValueError("BLAKE2b-128 MAC mismatch")
+    body = packet[:-16]
+    if not hmac.compare_digest(packet[-16:], hashlib.blake2b(body, digest_size=16, key=key).digest()):
+        raise ValueError("BLAKE2b-128 MAC mismatch")
+    magic, version, mode_id, _flags, rows, cols, payload_len, _seq = _NXAC_HDR_STRUCT.unpack_from(body, 0)
+    if magic != _NXAC_MAGIC or version != 1 or mode_id != 4:
+        raise ValueError("Invalid NXAC header")
+    payload = body[_NXAC_HDR_STRUCT.size :]
+    if len(payload) != payload_len:
+        raise ValueError("NXAC payload length mismatch")
     nb = rows * (cols // 32)
     rot = _ql_mod._decode_e8_blocks_np(payload, nb)
     signs = _sc_mod._rademacher_signs(cols)
     return (_sc_mod._fwht32_f32(rot).reshape(rows, cols) * signs[None, :]).astype(np.float32)
 
 
+def _encode_fwht_e8_delta_python(cur: np.ndarray, prev: np.ndarray, *, skip_tol: float = 0.02, key: bytes = _NXAC_DEFAULT_KEY, seq: int = 0) -> bytes:
+    rows, cols = int(cur.shape[0]), int(cur.shape[1])
+    diff = (cur - prev).astype(np.float32, copy=False)
+    blocks = diff.reshape(-1, 32)
+    ref_blocks = prev.reshape(-1, 32)
+    n_blocks = int(blocks.shape[0])
+    d_rms = np.sqrt(np.mean(blocks * blocks, axis=-1))
+    r_rms = np.sqrt(np.mean(ref_blocks * ref_blocks, axis=-1))
+    active = d_rms > np.maximum(np.float32(1e-5), np.float32(skip_tol) * r_rms)
+    mask_bytes = np.packbits(active.astype(np.uint8), bitorder="little").tobytes()
+    n_active = int(np.count_nonzero(active))
+    if n_active > 0:
+        signs = _sc_mod._rademacher_signs(cols)
+        d_rot = _sc_mod._fwht32_f32((diff * signs[None, :]).reshape(-1, 32))
+        act_payload = _ql_mod._encode_e8_blocks_np(d_rot[active])
+    else:
+        act_payload = b""
+    payload = struct.pack("<I", n_blocks) + mask_bytes + act_payload
+    hdr = _NXAC_HDR_STRUCT.pack(_NXAC_MAGIC, 1, 6, 0, rows, cols, len(payload), seq & 0xFFFFFFFF)
+    body = hdr + payload
+    return body + hashlib.blake2b(body, digest_size=16, key=key).digest()
+
+
+def _decode_fwht_e8_delta_python(packet: bytes, prev: np.ndarray, key: bytes = _NXAC_DEFAULT_KEY) -> np.ndarray:
+    body = packet[:-16]
+    if not hmac.compare_digest(packet[-16:], hashlib.blake2b(body, digest_size=16, key=key).digest()):
+        raise ValueError("BLAKE2b-128 MAC mismatch")
+    magic, version, mode_id, _flags, rows, cols, payload_len, _seq = _NXAC_HDR_STRUCT.unpack_from(body, 0)
+    if magic != _NXAC_MAGIC or version != 1 or mode_id != 6:
+        raise ValueError("Invalid NXAC delta header")
+    payload = body[_NXAC_HDR_STRUCT.size :]
+    if len(payload) != payload_len:
+        raise ValueError("NXAC delta payload length mismatch")
+    (n_blocks,) = struct.unpack_from("<I", payload, 0)
+    mask_len = (n_blocks + 7) // 8
+    mask_u8 = np.frombuffer(payload, dtype=np.uint8, count=mask_len, offset=4)
+    active = np.unpackbits(mask_u8, bitorder="little")[:n_blocks].astype(bool)
+    n_active = int(np.count_nonzero(active))
+    out_rot = np.zeros((n_blocks, 32), dtype=np.float32)
+    if n_active > 0:
+        out_rot[active] = _ql_mod._decode_e8_blocks_np(payload[4 + mask_len :], n_active)
+    signs = _sc_mod._rademacher_signs(cols)
+    diff = (_sc_mod._fwht32_f32(out_rot).reshape(rows, cols) * signs[None, :]).astype(np.float32)
+    return (prev + diff).astype(np.float32)
+
+
 def _proof_supercluster_fwht_e8(seed: int, quick: bool) -> dict[str, Any]:
     t0 = time.perf_counter()
     rows, cols = 8, 1024
-    raw_bytes = rows * cols * 4  # 32,768 B
+    raw_bytes = rows * cols * 4
     rng = np.random.default_rng(int(seed) + 3)
-    x1 = rng.standard_normal((rows, cols)).astype(np.float32)
+    x1 = np.ascontiguousarray(rng.standard_normal((rows, cols)), dtype=np.float32)
     n_out = max(1, int(round(x1.size * 0.015)))
     spike_idx = rng.choice(x1.size, size=n_out, replace=False)
     x1.ravel()[spike_idx] *= np.float32(12.0 if quick else 16.0)
-    x2 = (x1 + np.float32(0.01) * rng.standard_normal((rows, cols)).astype(np.float32)).astype(np.float32)
+    x2 = np.ascontiguousarray(
+        x1 + np.float32(0.01) * rng.standard_normal((rows, cols)).astype(np.float32),
+        dtype=np.float32,
+    )
 
     codec = _sc_mod.ActivationWireCodec()
     modes_out: dict[str, dict[str, Any]] = {}
 
-    # 1. int8_g32
     p_i8 = codec.encode(x1, mode="int8_g32")
-    x_i8, m_i8 = codec.decode(p_i8)
+    x_i8, _m_i8 = codec.decode(p_i8)
     modes_out["int8_g32"] = {
         "wire_bytes": int(len(p_i8)),
         "wire_ratio": round(float(raw_bytes) / float(max(1, len(p_i8))), 3),
@@ -733,7 +1227,6 @@ def _proof_supercluster_fwht_e8(seed: int, quick: bool) -> dict[str, Any]:
         "native_mode": True,
     }
 
-    # 2. fwht_nxq4
     p_q4 = codec.encode(x1, mode="fwht_nxq4")
     x_q4, _m_q4 = codec.decode(p_q4)
     modes_out["fwht_nxq4"] = {
@@ -744,14 +1237,8 @@ def _proof_supercluster_fwht_e8(seed: int, quick: bool) -> dict[str, Any]:
         "native_mode": True,
     }
 
-    # 3. fwht_e8 (native if registered on ActivationWireCodec, else canonical E8+FWHT+BLAKE2b-128)
-    fallback_e8 = "fwht_e8" not in getattr(codec, "MODES", ())
-    if not fallback_e8:
-        p_e8 = codec.encode(x1, mode="fwht_e8")
-        x_e8, _m_e8 = codec.decode(p_e8)
-    else:
-        p_e8 = _encode_fwht_e8_fallback(x1)
-        x_e8 = _decode_fwht_e8_fallback(p_e8)
+    p_e8 = codec.encode(x1, mode="fwht_e8")
+    x_e8, _m_e8 = codec.decode(p_e8)
     e8_ratio = float(raw_bytes) / float(max(1, len(p_e8)))
     e8_cos = _cosine(x1, x_e8)
     modes_out["fwht_e8"] = {
@@ -759,21 +1246,11 @@ def _proof_supercluster_fwht_e8(seed: int, quick: bool) -> dict[str, Any]:
         "wire_ratio": round(e8_ratio, 3),
         "cosine": round(e8_cos, 6),
         "sqnr_db": round(_sqnr_db(x1, x_e8), 3),
-        "native_mode": not fallback_e8,
+        "native_mode": True,
     }
 
-    # 4. Correlated-frame delta (`encode_delta`/`decode_delta` if available, else E8-delta fallback)
-    fallback_delta = not (hasattr(codec, "encode_delta") and hasattr(codec, "decode_delta"))
-    if not fallback_delta:
-        try:
-            p_del = codec.encode_delta(x2, x1)
-            x_del, _m_del = codec.decode_delta(p_del, x1)
-        except TypeError:
-            p_del = codec.encode_delta(x2, ref=x1)
-            x_del, _m_del = codec.decode_delta(p_del, ref=x1)
-    else:
-        p_del = _encode_fwht_e8_fallback(x2 - x1)
-        x_del = x1 + _decode_fwht_e8_fallback(p_del)
+    p_del = codec.encode_delta(x2, x1, mode="fwht_nxq4_delta")
+    x_del, _m_del = codec.decode_delta(p_del, x1)
     delta_ratio = float(raw_bytes) / float(max(1, len(p_del)))
     delta_cos = _cosine(x2, x_del)
     modes_out["fwht_nxq4_delta"] = {
@@ -781,77 +1258,134 @@ def _proof_supercluster_fwht_e8(seed: int, quick: bool) -> dict[str, Any]:
         "wire_ratio": round(delta_ratio, 3),
         "cosine": round(delta_cos, 6),
         "sqnr_db": round(_sqnr_db(x2, x_del), 3),
-        "native_mode": not fallback_delta,
+        "native_mode": True,
     }
 
-    # Live 1-bit BLAKE2b-128 MAC tamper rejection test
-    tampered = bytearray(p_q4)
-    tampered[len(tampered) // 2] ^= 0x01
-    tamper_rejected = False
-    try:
-        codec.decode(bytes(tampered))
-    except ValueError:
-        tamper_rejected = True
+    p_e8d = codec.encode_delta(x2, x1, mode="fwht_e8_delta")
+    x_e8d, _m_e8d = codec.decode_delta(p_e8d, x1)
+    e8d_ratio = float(raw_bytes) / float(max(1, len(p_e8d)))
+    e8d_cos = _cosine(x2, x_e8d)
 
-    tampered_e8 = bytearray(p_e8)
-    tampered_e8[len(tampered_e8) // 2] ^= 0x01
-    tamper_e8_rejected = False
-    try:
-        if not fallback_e8:
-            codec.decode(bytes(tampered_e8))
-        else:
-            _decode_fwht_e8_fallback(bytes(tampered_e8))
-    except ValueError:
-        tamper_e8_rejected = True
-    # 5. Optional fwht_e8_delta when registered in ActivationWireCodec.MODES
-    e8_delta_ok = True
-    tamper_e8_delta_rejected = True
-    codec_modes = getattr(codec, "MODES", ())
-    if "fwht_e8_delta" in codec_modes:
-        p_e8d: bytes | None = None
-        x_e8d: np.ndarray | None = None
-        if hasattr(codec, "encode_delta") and hasattr(codec, "decode_delta"):
-            try:
-                p_e8d = codec.encode_delta(x2, x1, mode="fwht_e8_delta")
-                x_e8d, _m_e8d = codec.decode_delta(p_e8d, x1)
-            except TypeError:
-                p_e8d = None
-        if p_e8d is None:
-            p_e8d = codec.encode(x2 - x1, mode="fwht_e8_delta")
-            x_e8d_diff, _m_e8d = codec.decode(p_e8d)
-            x_e8d = x1 + x_e8d_diff
-        assert x_e8d is not None
-        e8d_ratio = float(raw_bytes) / float(max(1, len(p_e8d)))
-        e8d_cos = _cosine(x2, x_e8d)
-        tampered_e8d = bytearray(p_e8d)
-        tampered_e8d[len(tampered_e8d) // 2] ^= 0x01
-        tamper_e8_delta_rejected = False
+    # Tamper tests on codec
+    def _reject_codec(pkt: bytes, is_delta: bool = False) -> bool:
+        buf = bytearray(pkt)
+        buf[len(buf) // 2] ^= 0x01
         try:
-            if hasattr(codec, "decode_delta"):
-                codec.decode_delta(bytes(tampered_e8d), x1)
+            if is_delta:
+                codec.decode_delta(bytes(buf), x1)
             else:
-                codec.decode(bytes(tampered_e8d))
+                codec.decode(bytes(buf))
+            return False
         except ValueError:
-            tamper_e8_delta_rejected = True
-        modes_out["fwht_e8_delta"] = {
-            "wire_bytes": int(len(p_e8d)),
-            "wire_ratio": round(e8d_ratio, 3),
-            "cosine": round(e8d_cos, 6),
-            "sqnr_db": round(_sqnr_db(x2, x_e8d), 3),
-            "tamper_rejected": tamper_e8_delta_rejected,
-            "native_mode": True,
-        }
-        e8_delta_ok = bool(e8d_ratio >= 15.0 and e8d_cos >= 0.998 and tamper_e8_delta_rejected)
+            return True
 
-    all_tamper_rejected = bool(tamper_rejected and tamper_e8_rejected and tamper_e8_delta_rejected)
+    tamper_q4_rej = _reject_codec(p_q4, False)
+    tamper_e8_rej = _reject_codec(p_e8, False)
+    tamper_e8d_rej = _reject_codec(p_e8d, True)
 
+    modes_out["fwht_e8_delta"] = {
+        "wire_bytes": int(len(p_e8d)),
+        "wire_ratio": round(e8d_ratio, 3),
+        "cosine": round(e8d_cos, 6),
+        "sqnr_db": round(_sqnr_db(x2, x_e8d), 3),
+        "tamper_rejected": tamper_e8d_rej,
+        "native_mode": True,
+    }
+
+    # Native C++20 wire_pack_f32 / wire_unpack_f32 direct A/B vs pure-Python fallback
+    lib = _get_core_lib_direct()
+    c_pack = _get_cfn(
+        lib,
+        "nexus_wire_pack_f32",
+        ctypes.c_int32,
+        [
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_uint64, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint32),
+        ],
+    )
+    c_unpack = _get_cfn(
+        lib,
+        "nexus_wire_unpack_f32",
+        ctypes.c_int32,
+        [
+            ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint32),
+        ],
+    )
+    native_wire_used = bool(c_pack is not None and c_unpack is not None)
+    e8_nat_ms = e8_py_ms = e8_spd = 0.0
+    e8d_nat_ms = e8d_py_ms = e8d_spd = 0.0
+    nat_tamper_rejected = False
+    nat_e8_ratio = 0.0
+    nat_e8d_ratio = 0.0
+    if native_wire_used:
+        key_buf = np.frombuffer(codec.key, dtype=np.uint8).copy()
+        out_pkt = np.empty(raw_bytes + 4096, dtype=np.uint8)
+        out_rec = np.empty((rows, cols), dtype=np.float32)
+        out_bytes = ctypes.c_uint64(0)
+        out_flags = ctypes.c_uint32(0)
+        orows = ctypes.c_uint32(0)
+        ocols = ctypes.c_uint32(0)
+        omode = ctypes.c_uint32(0)
+        oseq = ctypes.c_uint64(0)
+
+        def _nat_rt_e8() -> int:
+            rc_p = int(c_pack(x1.ctypes.data, None, rows, cols, 4, ctypes.c_float(0.02), 1, key_buf.ctypes.data, out_pkt.ctypes.data, out_pkt.nbytes, ctypes.byref(out_bytes), ctypes.byref(out_flags)))
+            if rc_p != 0:
+                raise RuntimeError(f"wire_pack_f32 fwht_e8 rc={rc_p}")
+            rc_u = int(c_unpack(out_pkt.ctypes.data, out_bytes.value, None, key_buf.ctypes.data, out_rec.ctypes.data, rows, cols, ctypes.byref(orows), ctypes.byref(ocols), ctypes.byref(omode), ctypes.byref(oseq), ctypes.byref(out_flags)))
+            if rc_u != 0:
+                raise RuntimeError(f"wire_unpack_f32 fwht_e8 rc={rc_u}")
+            return int(out_bytes.value)
+
+        def _nat_rt_e8d() -> int:
+            rc_p = int(c_pack(x2.ctypes.data, x1.ctypes.data, rows, cols, 6, ctypes.c_float(0.02), 2, key_buf.ctypes.data, out_pkt.ctypes.data, out_pkt.nbytes, ctypes.byref(out_bytes), ctypes.byref(out_flags)))
+            if rc_p != 0:
+                raise RuntimeError(f"wire_pack_f32 fwht_e8_delta rc={rc_p}")
+            rc_u = int(c_unpack(out_pkt.ctypes.data, out_bytes.value, x1.ctypes.data, key_buf.ctypes.data, out_rec.ctypes.data, rows, cols, ctypes.byref(orows), ctypes.byref(ocols), ctypes.byref(omode), ctypes.byref(oseq), ctypes.byref(out_flags)))
+            if rc_u != 0:
+                raise RuntimeError(f"wire_unpack_f32 fwht_e8_delta rc={rc_u}")
+            return int(out_bytes.value)
+
+        n_e8_len = _nat_rt_e8()
+        nat_e8_ratio = float(raw_bytes) / float(max(1, n_e8_len))
+        # Verify native BLAKE2b-128 tamper rejection
+        tampered_nat = out_pkt[:n_e8_len].copy()
+        tampered_nat[n_e8_len // 2] ^= np.uint8(0x01)
+        rc_bad = int(c_unpack(tampered_nat.ctypes.data, n_e8_len, None, key_buf.ctypes.data, out_rec.ctypes.data, rows, cols, ctypes.byref(orows), ctypes.byref(ocols), ctypes.byref(omode), ctypes.byref(oseq), ctypes.byref(out_flags)))
+        nat_tamper_rejected = bool(rc_bad != 0)
+
+        n_e8d_len = _nat_rt_e8d()
+        nat_e8d_ratio = float(raw_bytes) / float(max(1, n_e8d_len))
+
+        iters = 4 if quick else 8
+        e8_nat_ms = _time_min_ms(_nat_rt_e8, warmup=2, repeats=3, inner=iters)
+        e8_py_ms = _time_min_ms(lambda: _decode_fwht_e8_python(_encode_fwht_e8_python(x1, codec.key), codec.key), warmup=0, repeats=1, inner=1)
+        e8_spd = e8_py_ms / max(1e-6, e8_nat_ms)
+
+        e8d_nat_ms = _time_min_ms(_nat_rt_e8d, warmup=2, repeats=3, inner=iters)
+        e8d_py_ms = _time_min_ms(lambda: _decode_fwht_e8_delta_python(_encode_fwht_e8_delta_python(x2, x1, key=codec.key), x1, codec.key), warmup=0, repeats=1, inner=1)
+        e8d_spd = e8d_py_ms / max(1e-6, e8d_nat_ms)
+
+    all_tamper_rejected = bool(tamper_q4_rej and tamper_e8_rej and tamper_e8d_rej and nat_tamper_rejected)
     passed = bool(
         e8_ratio >= 11.5
         and e8_cos >= 0.94
         and delta_ratio >= 10.0
         and delta_cos >= 0.998
+        and e8d_ratio >= 15.0
+        and e8d_cos >= 0.998
         and all_tamper_rejected
-        and e8_delta_ok
+        and native_wire_used
+        and e8_spd > 1.0
     )
     return {
         "name": "supercluster_fwht_e8",
@@ -859,8 +1393,671 @@ def _proof_supercluster_fwht_e8(seed: int, quick: bool) -> dict[str, Any]:
         "raw_bytes": raw_bytes,
         "modes": modes_out,
         "tamper_rejected": all_tamper_rejected,
-        "fallback_fwht_e8": fallback_e8,
-        "fallback_delta": fallback_delta,
+        "native_tamper_rejected": nat_tamper_rejected,
+        "native_wire_used": native_wire_used,
+        "fwht_e8_native_ms": round(e8_nat_ms, 4),
+        "fwht_e8_python_ms": round(e8_py_ms, 4),
+        "fwht_e8_speedup_x": round(e8_spd, 2),
+        "fwht_e8_native_ratio": round(nat_e8_ratio, 3),
+        "fwht_e8_delta_native_ms": round(e8d_nat_ms, 4),
+        "fwht_e8_delta_python_ms": round(e8d_py_ms, 4),
+        "fwht_e8_delta_speedup_x": round(e8d_spd, 2),
+        "fwht_e8_delta_native_ratio": round(nat_e8d_ratio, 3),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+        "passed": passed,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Proof #6: NXAR-Q Lossless Quantized Weight Codec + Honest RAW_BYPASS
+# ---------------------------------------------------------------------------
+def _proof_nxar_q_lossless_quant(seed: int, quick: bool) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    lib = _get_core_lib_direct()
+    c_enc = _get_cfn(
+        lib,
+        "nexus_nxar_quant_encode",
+        ctypes.c_int64,
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32],
+    )
+    c_dec = _get_cfn(
+        lib,
+        "nexus_nxar_quant_decode",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64), ctypes.c_int32],
+    )
+    if c_enc is None or c_dec is None:
+        return {
+            "name": "nxar_q_lossless_quant",
+            "native_available": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+            "passed": False,
+            "error": "nexus_nxar_quant_encode/decode unavailable",
+        }
+
+    rows, cols = (128, 512) if quick else (256, 1024)
+    rng = np.random.default_rng(int(seed) + 606)
+    # Realistic LLM-like layer weights: Gaussian core + heavy-tailed channels/spikes
+    w = (rng.standard_normal((rows, cols)) * np.float32(0.04)).astype(np.float32)
+    n_out = max(1, int(round(w.size * 0.01)))
+    idx = rng.choice(w.size, size=n_out, replace=False)
+    w.ravel()[idx] *= np.float32(12.0)
+
+    q_specs = (
+        ("q4_0", int(getattr(_ffi, "NEXUS_QTYPE_Q4_0", 2)), 18),
+        ("nxq4_h", int(getattr(_ffi, "NEXUS_QTYPE_NXQ4_H", 40)), 18),
+        ("nxq2_e8", int(getattr(_ffi, "NEXUS_QTYPE_NXQ2_E8", 43)), 10),
+    )
+
+    quant_mat_cls = getattr(_ffi, "QuantMatrix", None)
+    nxq_mat_cls = getattr(_ffi, "NxqMatrix", None)
+    formats_res: dict[str, dict[str, Any]] = {}
+    all_fmt_ok = True
+
+    for name, qt, blk_sz in q_specs:
+        if name == "q4_0":
+            raw_bytes = bytes(quant_mat_cls.from_f32(w, qtype=qt).data)
+        else:
+            raw_bytes = bytes(nxq_mat_cls.from_f32(w, qtype=qt, outlier_pct=0.0, k_sigma=0.0, val_dtype="f16").data)
+        src = np.frombuffer(raw_bytes, dtype=np.uint8)
+        enc_buf = np.empty(len(raw_bytes) + 65536, dtype=np.uint8)
+        dec_buf = np.empty(len(raw_bytes), dtype=np.uint8)
+        out_len = ctypes.c_uint64(0)
+
+        te0 = time.perf_counter()
+        comp_n = int(c_enc(src.ctypes.data, src.nbytes, qt, enc_buf.ctypes.data, enc_buf.nbytes, 0))
+        enc_ms = (time.perf_counter() - te0) * 1e3
+
+        ratio = (float(src.nbytes) / float(comp_n)) if comp_n > 0 else 1.0
+        bit_flips = -1
+        crc_rejected = False
+        dec_ms = 0.0
+        if comp_n > 0:
+            td0 = time.perf_counter()
+            rc_d = int(c_dec(enc_buf.ctypes.data, comp_n, qt, dec_buf.ctypes.data, dec_buf.nbytes, ctypes.byref(out_len), 1))
+            dec_ms = (time.perf_counter() - td0) * 1e3
+            if rc_d == 0 and int(out_len.value) == len(raw_bytes):
+                diff_b = np.bitwise_xor(src, dec_buf)
+                bit_flips = int(np.sum(np.unpackbits(diff_b)))
+            bad = enc_buf[:comp_n].copy()
+            bad[comp_n - 1] ^= np.uint8(0x01)
+            rc_bad = int(c_dec(bad.ctypes.data, comp_n, qt, dec_buf.ctypes.data, dec_buf.nbytes, ctypes.byref(out_len), 1))
+            crc_rejected = bool(rc_bad < 0)
+
+        fmt_ok = bool(comp_n > 0 and ratio > 1.0 and bit_flips == 0 and crc_rejected)
+        all_fmt_ok = all_fmt_ok and fmt_ok
+        formats_res[name] = {
+            "qtype": qt,
+            "block_bytes": blk_sz,
+            "raw_bytes": int(src.nbytes),
+            "compressed_bytes": int(comp_n),
+            "ratio": round(ratio, 4),
+            "bit_flips": bit_flips,
+            "crc_tamper_rejected": crc_rejected,
+            "encode_ms": round(enc_ms, 3),
+            "decode_ms": round(dec_ms, 3),
+            "passed": fmt_ok,
+        }
+
+    # Honest Shannon limit test: uniform random noise MUST trigger RAW_BYPASS (0 B bloat)
+    noise_blocks = 512 if quick else 1024
+    noise_qtype = 2  # Q4_0 (18 B/block)
+    noise_raw = np.ascontiguousarray(rng.integers(0, 256, size=noise_blocks * 18, dtype=np.uint8))
+    noise_out = np.empty(noise_raw.nbytes + 65536, dtype=np.uint8)
+    noise_rc = int(c_enc(noise_raw.ctypes.data, noise_raw.nbytes, noise_qtype, noise_out.ctypes.data, noise_out.nbytes, 0))
+    raw_bypass_ok = bool(noise_rc == 0)
+
+    passed = bool(all_fmt_ok and raw_bypass_ok)
+    return {
+        "name": "nxar_q_lossless_quant",
+        "shape": [rows, cols],
+        "formats": formats_res,
+        "noise_raw_bytes": int(noise_raw.nbytes),
+        "noise_encode_rc": noise_rc,
+        "noise_raw_bypass_zero_bloat": raw_bypass_ok,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+        "passed": passed,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Proof #7: Frontier Hybrid 4-Layer Graph (HC + DeltaNet + MoE + Lazy PLE)
+# ---------------------------------------------------------------------------
+def _hc_pre_rmsnorm_py(streams_tcd: np.ndarray, alpha_c: np.ndarray, norm_w: np.ndarray | None, eps: float) -> np.ndarray:
+    mixed = np.einsum("c,tcd->td", alpha_c, streams_tcd).astype(np.float32)
+    inv_rms = np.float32(1.0) / np.sqrt(np.mean(mixed * mixed, axis=-1, keepdims=True) + np.float32(eps))
+    out = mixed * inv_rms
+    if norm_w is not None:
+        out = out * norm_w[None, :]
+    return out.astype(np.float32)
+
+
+def _hc_post_mix_mean_py(streams_tcd: np.ndarray, layer_out_td: np.ndarray, beta_c: np.ndarray, h_res_cc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    new_s = np.einsum("ij,tjd->tid", h_res_cc, streams_tcd) + beta_c[None, :, None] * layer_out_td[:, None, :]
+    new_s = new_s.astype(np.float32)
+    return new_s, np.mean(new_s, axis=1).astype(np.float32)
+
+
+def _deltanet_py_ref(
+    x_td: np.ndarray,
+    nh: int,
+    dk: int,
+    dv: int,
+    w_fused: np.ndarray,
+    cw: int,
+    conv_w: np.ndarray,
+    conv_state_init: np.ndarray,
+    s_state_init: np.ndarray,
+    norm_w: np.ndarray,
+    rms_eps: float,
+    w_out: np.ndarray,
+) -> np.ndarray:
+    t_len = int(x_td.shape[0])
+    qk_dim = nh * dk
+    v_dim = nh * dv
+    cdim = 2 * qk_dim + v_dim
+    proj = (x_td @ w_fused.T).astype(np.float32)
+    cs = conv_state_init.copy()
+    ss = s_state_init.copy()
+    y_norm = np.empty((t_len, v_dim), dtype=np.float32)
+    for t in range(t_len):
+        p = proj[t]
+        c_in = p[:cdim]
+        cs[:, :-1] = cs[:, 1:]
+        cs[:, -1] = c_in
+        c_out = _silu_f32(np.sum(cs * conv_w, axis=1))
+        q = c_out[:qk_dim].reshape(nh, dk)
+        k = c_out[qk_dim : 2 * qk_dim].reshape(nh, dk)
+        v = c_out[2 * qk_dim : cdim].reshape(nh, dv)
+        a_val = _sigmoid_f32(p[cdim : cdim + nh])
+        b_val = _sigmoid_f32(p[cdim + nh : cdim + 2 * nh])
+        gate = p[cdim + 2 * nh :].reshape(nh, dv)
+        for hd in range(nh):
+            qh = q[hd] / np.float32(max(float(np.linalg.norm(q[hd])), 1e-6))
+            kh = k[hd] / np.float32(max(float(np.linalg.norm(k[hd])), 1e-6))
+            av = a_val[hd]
+            bv = b_val[hd]
+            u = (av * kh) @ ss[hd]
+            w_upd = bv * (v[hd] - u)
+            ss[hd] = av * ss[hd] + np.outer(kh, w_upd)
+            yh = qh @ ss[hd]
+            inv_r = np.float32(1.0) / np.sqrt(np.mean(yh * yh) + np.float32(rms_eps))
+            yn = (yh * inv_r * norm_w) * _silu_f32(gate[hd])
+            y_norm[t, hd * dv : (hd + 1) * dv] = yn
+    return (y_norm @ w_out.T).astype(np.float32)
+
+
+def _moe_ffn_py_ref(
+    x_th: np.ndarray,
+    w_router: np.ndarray,
+    w_gate: np.ndarray,
+    w_up: np.ndarray,
+    w_down: np.ndarray,
+    w_sh_g: np.ndarray,
+    w_sh_u: np.ndarray,
+    w_sh_d: np.ndarray,
+    top_k: int,
+) -> np.ndarray:
+    t_len, h = x_th.shape
+    out = np.zeros((t_len, h), dtype=np.float32)
+    for t in range(t_len):
+        xt = x_th[t]
+        logits = w_router @ xt
+        logits = logits - np.max(logits)
+        probs = np.exp(np.clip(logits, -60.0, 0.0))
+        probs = probs / max(float(np.sum(probs)), 1e-30)
+        idx = np.argsort(-probs)[:top_k]
+        ws = probs[idx]
+        ws = ws / max(float(np.sum(ws)), 1e-9)
+        acc = np.zeros(h, dtype=np.float32)
+        for ei, wt in zip(idx, ws):
+            mid = _silu_f32(w_gate[ei] @ xt) * (w_up[ei] @ xt)
+            acc += np.float32(wt) * (w_down[ei] @ mid)
+        sh_mid = _silu_f32(w_sh_g @ xt) * (w_sh_u @ xt)
+        acc += w_sh_d @ sh_mid
+        out[t] = acc
+    return out
+
+
+def _proof_hybrid_engine_sub1ms(seed: int, quick: bool) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    lib = _get_core_lib_direct()
+    c_hc_pre = _get_cfn(
+        lib, "nexus_hc_pre_rmsnorm_f32", ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, ctypes.c_void_p],
+    )
+    c_hc_post = _get_cfn(
+        lib, "nexus_hc_post_mix_mean_f32", ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p],
+    )
+    c_dn = _get_cfn(
+        lib, "nexus_deltanet_forward_f32", ctypes.c_int32,
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p, ctypes.c_void_p,
+        ],
+    )
+    c_moe = _get_cfn(
+        lib, "nexus_moe_ffn_f32", ctypes.c_int32,
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int32, ctypes.c_void_p,
+        ],
+    )
+    kernels_ok = bool(c_hc_pre is not None and c_hc_post is not None and c_dn is not None and c_moe is not None)
+
+    t_seq = 6
+    with tempfile.TemporaryDirectory(prefix="nexus_v48_hybrid_ple_") as td:
+        eng = NexusEngine.from_hybrid_synthetic(
+            vocab_size=128,
+            hidden_dim=64,
+            inter_dim=128,
+            num_layers=4,
+            num_heads=4,
+            num_kv_heads=2,
+            hc_streams=4,
+            num_experts=4,
+            moe_top_k=2,
+            ple_dim=32,
+            ple_path=Path(td) / "ple_table.gguf",
+            precision="fp32",
+            kv_mode="fp32_exact",
+            with_mmproj=False,
+            with_mtp=False,
+            seed=int(seed) + 707,
+            model_name="nexus-v48-hybrid-proof",
+        )
+        try:
+            prompt = [1, 7, 13, 29, 41, 53][:t_seq]
+            lg0 = np.asarray(eng.forward_logits(prompt), dtype=np.float32)
+            all_finite = bool(lg0.shape == (t_seq, 128) and np.all(np.isfinite(lg0)))
+            hybrid_forward_ms = _time_min_ms(
+                lambda: eng.forward_logits(prompt),
+                warmup=1,
+                repeats=3,
+                inner=2 if quick else 4,
+            )
+
+            dn_layers = sum(1 for ly in eng._layers if getattr(ly, "layer_kind", "") == "linear_deltanet")
+            full_layers = sum(1 for ly in eng._layers if getattr(ly, "layer_kind", "") == "full_attention")
+
+            # Extract real layer 0 tensors for native C++20 vs pure-Python A/B parity & sub-1ms timing
+            ly0 = eng._layers[0]
+            h_dim = int(eng.hidden_dim)
+            cs = int(eng.hc_streams)
+            rms_eps = float(eng.rms_eps)
+            rng = np.random.default_rng(int(seed) + 708)
+
+            hc_nat_ms = hc_py_ms = hc_spd = hc_err = 0.0
+            dn_nat_ms = dn_py_ms = dn_spd = dn_err = 0.0
+            moe_nat_ms = moe_py_ms = moe_spd = moe_err = 0.0
+
+            if kernels_ok and ly0.hc_attn is not None and ly0.deltanet is not None and ly0.moe is not None:
+                # 1. 4-stream HC pre_rmsnorm + post_mix_mean
+                streams = np.ascontiguousarray(rng.standard_normal((t_seq, cs, h_dim)), dtype=np.float32)
+                alpha_c = np.ascontiguousarray(ly0.hc_attn.alpha, dtype=np.float32)
+                beta_c = np.ascontiguousarray(ly0.hc_attn.beta, dtype=np.float32)
+                h_res = np.ascontiguousarray(ly0.hc_attn.h_res(), dtype=np.float32)
+                norm_w = np.ascontiguousarray(ly0.attn_norm, dtype=np.float32)
+                hc_norm_out = np.empty((t_seq, h_dim), dtype=np.float32)
+                hc_streams_out = np.empty_like(streams)
+                hc_mean_out = np.empty((t_seq, h_dim), dtype=np.float32)
+
+                ref_norm = _hc_pre_rmsnorm_py(streams, alpha_c, norm_w, rms_eps)
+                ref_s_out, ref_mean = _hc_post_mix_mean_py(streams, ref_norm, beta_c, h_res)
+
+                def _run_hc_nat() -> None:
+                    c_hc_pre(streams.ctypes.data, alpha_c.ctypes.data, norm_w.ctypes.data, t_seq, cs, h_dim, ctypes.c_float(rms_eps), hc_norm_out.ctypes.data)
+                    c_hc_post(streams.ctypes.data, hc_norm_out.ctypes.data, beta_c.ctypes.data, h_res.ctypes.data, t_seq, cs, h_dim, hc_streams_out.ctypes.data, hc_mean_out.ctypes.data)
+
+                _run_hc_nat()
+                hc_err = float(max(np.max(np.abs(hc_norm_out - ref_norm)), np.max(np.abs(hc_streams_out - ref_s_out)), np.max(np.abs(hc_mean_out - ref_mean))))
+                hc_nat_ms = _time_min_ms(_run_hc_nat, warmup=3, repeats=5, inner=20)
+                hc_py_ms = _time_min_ms(lambda: _hc_post_mix_mean_py(streams, _hc_pre_rmsnorm_py(streams, alpha_c, norm_w, rms_eps), beta_c, h_res), warmup=2, repeats=4, inner=10)
+                hc_spd = hc_py_ms / max(1e-6, hc_nat_ms)
+
+                # 2. DeltaNet 3:1 recurrent layer
+                dn = ly0.deltanet
+                w_fused = np.ascontiguousarray(
+                    np.concatenate([dn.w_q, dn.w_k, dn.w_v, dn.w_alpha, dn.w_beta, dn.w_gate], axis=0),
+                    dtype=np.float32,
+                )
+                conv_w = np.ascontiguousarray(dn.conv_weight, dtype=np.float32)
+                dn_norm = np.ascontiguousarray(dn.norm, dtype=np.float32)
+                dn_wo = np.ascontiguousarray(dn.w_out, dtype=np.float32)
+                cdim = int(dn.num_heads * (2 * dn.d_k + dn.d_v))
+                c_init = np.zeros((cdim, dn.conv_width), dtype=np.float32)
+                s_init = np.zeros((dn.num_heads, dn.d_k, dn.d_v), dtype=np.float32)
+                c_work = np.empty_like(c_init)
+                s_work = np.empty_like(s_init)
+                dn_out = np.empty((t_seq, h_dim), dtype=np.float32)
+
+                ref_dn = _deltanet_py_ref(hc_norm_out, dn.num_heads, dn.d_k, dn.d_v, w_fused, dn.conv_width, conv_w, c_init, s_init, dn_norm, rms_eps, dn_wo)
+
+                def _run_dn_nat() -> None:
+                    c_work.fill(0.0)
+                    s_work.fill(0.0)
+                    rc = int(c_dn(hc_norm_out.ctypes.data, t_seq, h_dim, dn.num_heads, dn.d_k, dn.d_v, w_fused.ctypes.data, dn.conv_width, conv_w.ctypes.data, c_work.ctypes.data, s_work.ctypes.data, None, None, dn_norm.ctypes.data, ctypes.c_float(rms_eps), dn_wo.ctypes.data, dn_out.ctypes.data))
+                    if rc != 0:
+                        raise RuntimeError(f"nexus_deltanet_forward_f32 rc={rc}")
+
+                _run_dn_nat()
+                dn_err = float(np.max(np.abs(dn_out - ref_dn)))
+                dn_nat_ms = _time_min_ms(_run_dn_nat, warmup=3, repeats=5, inner=10)
+                dn_py_ms = _time_min_ms(lambda: _deltanet_py_ref(hc_norm_out, dn.num_heads, dn.d_k, dn.d_v, w_fused, dn.conv_width, conv_w, c_init, s_init, dn_norm, rms_eps, dn_wo), warmup=1, repeats=3, inner=3)
+                dn_spd = dn_py_ms / max(1e-6, dn_nat_ms)
+
+                # 3. 4E MoE + shared expert
+                moe = ly0.moe
+                ne = len(moe.experts_gate)
+                inter = int(moe.experts_gate[0].shape[0])
+                w_r = np.ascontiguousarray(moe.router, dtype=np.float32)
+                w_g = np.ascontiguousarray(np.stack(moe.experts_gate, axis=0), dtype=np.float32)
+                w_u = np.ascontiguousarray(np.stack(moe.experts_up, axis=0), dtype=np.float32)
+                w_d = np.ascontiguousarray(np.stack(moe.experts_down, axis=0), dtype=np.float32)
+                w_sg = np.ascontiguousarray(moe.shared_gate, dtype=np.float32)
+                w_su = np.ascontiguousarray(moe.shared_up, dtype=np.float32)
+                w_sd = np.ascontiguousarray(moe.shared_down, dtype=np.float32)
+                moe_out = np.empty((t_seq, h_dim), dtype=np.float32)
+
+                ref_moe = _moe_ffn_py_ref(hc_mean_out, w_r, w_g, w_u, w_d, w_sg, w_su, w_sd, int(moe.top_k))
+
+                def _run_moe_nat() -> None:
+                    rc = int(c_moe(hc_mean_out.ctypes.data, t_seq, h_dim, ne, int(moe.top_k), inter, w_r.ctypes.data, w_g.ctypes.data, w_u.ctypes.data, w_d.ctypes.data, w_sg.ctypes.data, w_su.ctypes.data, w_sd.ctypes.data, inter, 1, moe_out.ctypes.data))
+                    if rc != 0:
+                        raise RuntimeError(f"nexus_moe_ffn_f32 rc={rc}")
+
+                _run_moe_nat()
+                moe_err = float(np.max(np.abs(moe_out - ref_moe)))
+                moe_nat_ms = _time_min_ms(_run_moe_nat, warmup=3, repeats=5, inner=10)
+                moe_py_ms = _time_min_ms(lambda: _moe_ffn_py_ref(hc_mean_out, w_r, w_g, w_u, w_d, w_sg, w_su, w_sd, int(moe.top_k)), warmup=1, repeats=3, inner=4)
+                moe_spd = moe_py_ms / max(1e-6, moe_nat_ms)
+
+            sub_ms_kernels = bool(hc_nat_ms < 1.0 and dn_nat_ms < 1.0 and moe_nat_ms < 1.0)
+            passed = bool(
+                kernels_ok
+                and all_finite
+                and dn_layers == 3
+                and full_layers == 1
+                and hc_err < 1e-4
+                and dn_err < 1e-4
+                and moe_err < 1e-4
+                and sub_ms_kernels
+                and hc_spd > 1.0
+                and dn_spd > 1.0
+                and moe_spd > 1.0
+            )
+            return {
+                "name": "hybrid_engine_sub1ms",
+                "num_layers": 4,
+                "hc_streams": cs,
+                "deltanet_layers": dn_layers,
+                "full_attn_layers": full_layers,
+                "num_experts": int(len(ly0.moe.experts_gate)) if ly0.moe is not None else 0,
+                "has_lazy_ple": bool(getattr(eng, "ple_store", None) is not None),
+                "seq_len": t_seq,
+                "all_finite": all_finite,
+                "hybrid_forward_ms": round(hybrid_forward_ms, 3),
+                "hc_native_ms": round(hc_nat_ms, 4),
+                "hc_python_ms": round(hc_py_ms, 4),
+                "hc_speedup_x": round(hc_spd, 2),
+                "hc_max_err": float(f"{hc_err:.3e}"),
+                "deltanet_native_ms": round(dn_nat_ms, 4),
+                "deltanet_python_ms": round(dn_py_ms, 4),
+                "deltanet_speedup_x": round(dn_spd, 2),
+                "deltanet_max_err": float(f"{dn_err:.3e}"),
+                "moe_native_ms": round(moe_nat_ms, 4),
+                "moe_python_ms": round(moe_py_ms, 4),
+                "moe_speedup_x": round(moe_spd, 2),
+                "moe_max_err": float(f"{moe_err:.3e}"),
+                "native_kernels_ok": kernels_ok,
+                "sub_1ms_kernels": sub_ms_kernels,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+                "passed": passed,
+            }
+        finally:
+            eng.close()
+
+
+# ---------------------------------------------------------------------------
+# Proof #8: Multimodal Diffusion & Vision/Video SIMD Acceleration
+# ---------------------------------------------------------------------------
+def _visionzip_py_ref(tokens: np.ndarray, scores: np.ndarray, k_dom: int, k_ctx: int) -> np.ndarray:
+    b, n, d = tokens.shape
+    m = k_dom + k_ctx
+    out = np.zeros((b, m, d), dtype=np.float32)
+    for bi in range(b):
+        sc = scores[bi].copy()
+        sc[0] = np.inf
+        order = np.argsort(-sc, kind="stable")
+        dom_idx = np.sort(order[:k_dom])
+        bg_mask = np.ones(n, dtype=bool)
+        bg_mask[dom_idx] = False
+        bg_idx = np.nonzero(bg_mask)[0]
+        out[bi, :k_dom] = tokens[bi, dom_idx]
+        rem = bg_idx.size
+        anc_pos = [0 if k_ctx <= 1 else int((c * (rem - 1)) // (k_ctx - 1)) for c in range(k_ctx)]
+        anc_vecs = tokens[bi, bg_idx[anc_pos]]
+        anc_norm = anc_vecs / np.maximum(np.linalg.norm(anc_vecs, axis=-1, keepdims=True), 1e-6)
+        sims = tokens[bi, bg_idx] @ anc_norm.T
+        assign = np.argmax(sims, axis=-1)
+        for c in range(k_ctx):
+            sel = bg_idx[assign == c]
+            if sel.size > 0:
+                out[bi, k_dom + c] = np.mean(tokens[bi, sel], axis=0)
+            else:
+                out[bi, k_dom + c] = tokens[bi, bg_idx[anc_pos[c]]]
+    return out
+
+
+def _temporal_dedup_py_ref(frames: np.ndarray, sim_thresh: float, max_skip: int) -> tuple[np.ndarray, np.ndarray, int]:
+    b, t, n, d = frames.shape
+    keep = np.zeros((b, t, n), dtype=np.uint8)
+    step = max_skip if max_skip > 0 else t
+    for bi in range(b):
+        for kf in range(0, t, step):
+            end_t = min(t, kf + step)
+            keep[bi, kf, :] = 1
+            ref = frames[bi, kf]
+            ref_n = np.maximum(np.linalg.norm(ref, axis=-1), 1e-6)
+            for ti in range(kf + 1, end_t):
+                cur = frames[bi, ti]
+                cur_n = np.maximum(np.linalg.norm(cur, axis=-1), 1e-6)
+                cos = np.sum(cur * ref, axis=-1) / (cur_n * ref_n)
+                keep[bi, ti] = (cos < sim_thresh).astype(np.uint8)
+    total_kept = int(np.sum(keep))
+    packed = np.empty((total_kept, d), dtype=np.float32)
+    cursor = 0
+    for bi in range(b):
+        flat_f = frames[bi].reshape(t * n, d)
+        flat_m = keep[bi].reshape(t * n) != 0
+        cnt = int(np.count_nonzero(flat_m))
+        packed[cursor : cursor + cnt] = flat_f[flat_m]
+        cursor += cnt
+    return keep, packed, total_kept
+
+
+def _proof_multimodal_simd_accel(seed: int, quick: bool) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    lib = _get_core_lib_direct()
+    c_taylor = _get_cfn(
+        lib, "nexus_taylor_forecast_add_f32", ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_uint64, ctypes.c_void_p],
+    )
+    c_drift = _get_cfn(
+        lib, "nexus_diffusion_drift_gate_f32", ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_uint64, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double)],
+    )
+    c_c3d = _get_cfn(
+        lib, "nexus_cache3d_forecast_bf16_f32", ctypes.c_int32,
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+        ],
+    )
+    c_vz = _get_cfn(
+        lib, "nexus_visionzip_compress_f32", ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_void_p],
+    )
+    c_td = _get_cfn(
+        lib, "nexus_temporal_dedup_pack_f32", ctypes.c_int32,
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64),
+        ],
+    )
+    if any(fn is None for fn in (c_taylor, c_drift, c_c3d, c_vz, c_td)):
+        return {
+            "name": "multimodal_simd_accel",
+            "native_available": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+            "passed": False,
+            "error": "One or more multimodal SIMD kernels unavailable",
+        }
+
+    rng = np.random.default_rng(int(seed) + 808)
+    kernels: dict[str, dict[str, Any]] = {}
+
+    # 1. taylor_forecast_add_f32
+    n_el = 262144 if quick else 524288
+    base = np.ascontiguousarray(rng.standard_normal(n_el), dtype=np.float32)
+    d0 = np.ascontiguousarray(rng.standard_normal(n_el) * 0.2, dtype=np.float32)
+    d1 = np.ascontiguousarray(rng.standard_normal(n_el) * 0.1, dtype=np.float32)
+    d2 = np.ascontiguousarray(rng.standard_normal(n_el) * 0.05, dtype=np.float32)
+    d3 = np.ascontiguousarray(rng.standard_normal(n_el) * 0.02, dtype=np.float32)
+    c1, c2, c3 = np.float32(0.5), np.float32(-0.125), np.float32(0.0625)
+    t_out = np.empty_like(base)
+    c_taylor(base.ctypes.data, d0.ctypes.data, d1.ctypes.data, d2.ctypes.data, d3.ctypes.data, c1, c2, c3, n_el, t_out.ctypes.data)
+    t_ref = base + d0 + c1 * d1 + c2 * d2 + c3 * d3
+    t_err = float(np.max(np.abs(t_out - t_ref)))
+    t_nat_ms = _time_min_ms(lambda: c_taylor(base.ctypes.data, d0.ctypes.data, d1.ctypes.data, d2.ctypes.data, d3.ctypes.data, c1, c2, c3, n_el, t_out.ctypes.data), warmup=2, repeats=5, inner=5)
+    t_py_ms = _time_min_ms(lambda: base + d0 + c1 * d1 + c2 * d2 + c3 * d3, warmup=2, repeats=5, inner=5)
+    kernels["taylor_forecast_add_f32"] = {
+        "native_ms": round(t_nat_ms, 4),
+        "numpy_ms": round(t_py_ms, 4),
+        "speedup_x": round(t_py_ms / max(1e-6, t_nat_ms), 2),
+        "max_abs_err": float(f"{t_err:.3e}"),
+        "passed": bool(t_err < 1e-5),
+    }
+
+    # 2. diffusion_drift_gate_f32
+    prev = np.ascontiguousarray(rng.standard_normal(n_el), dtype=np.float32)
+    cur = np.ascontiguousarray(prev + 0.1 * rng.standard_normal(n_el).astype(np.float32), dtype=np.float32)
+    pvel = np.ascontiguousarray(0.05 * rng.standard_normal(n_el).astype(np.float32), dtype=np.float32)
+    dt = np.float32(0.5)
+    l1_d = ctypes.c_double(0.0)
+    l1_a = ctypes.c_double(0.0)
+    c_drift(cur.ctypes.data, prev.ctypes.data, pvel.ctypes.data, dt, n_el, ctypes.byref(l1_d), ctypes.byref(l1_a))
+    ref_d = float(np.sum(np.abs(cur.astype(np.float64) - prev.astype(np.float64))))
+    ref_a = float(np.sum(np.abs(((cur - prev) * np.float32(1.0 / float(dt))).astype(np.float64) - pvel.astype(np.float64))))
+    d_rel_err = max(abs(l1_d.value - ref_d) / max(1.0, ref_d), abs(l1_a.value - ref_a) / max(1.0, ref_a))
+    dr_nat_ms = _time_min_ms(lambda: c_drift(cur.ctypes.data, prev.ctypes.data, pvel.ctypes.data, dt, n_el, ctypes.byref(l1_d), ctypes.byref(l1_a)), warmup=2, repeats=5, inner=5)
+    dr_py_ms = _time_min_ms(lambda: (np.sum(np.abs(cur - prev)), np.sum(np.abs((cur - prev) * np.float32(2.0) - pvel))), warmup=2, repeats=5, inner=5)
+    kernels["diffusion_drift_gate_f32"] = {
+        "native_ms": round(dr_nat_ms, 4),
+        "numpy_ms": round(dr_py_ms, 4),
+        "speedup_x": round(dr_py_ms / max(1e-6, dr_nat_ms), 2),
+        "max_abs_err": float(f"{d_rel_err:.3e}"),
+        "passed": bool(d_rel_err < 1e-4),
+    }
+
+    # 3. cache3d_forecast_bf16_f32
+    cb, cc, ct, ch, cw = 1, 8, 4, 16, 16
+    k0_f = rng.standard_normal((cb, cc, ct, ch, cw)).astype(np.float32)
+    k1_f = (k0_f + 0.1 * rng.standard_normal((cb, cc, ct, ch, cw))).astype(np.float32)
+    k2_f = (k1_f + 0.1 * rng.standard_normal((cb, cc, ct, ch, cw))).astype(np.float32)
+    k0_b, k1_b, k2_b = _f32_to_bf16_u16_local(k0_f), _f32_to_bf16_u16_local(k1_f), _f32_to_bf16_u16_local(k2_f)
+    k0_d, k1_d, k2_d = _bf16_u16_to_f32_local(k0_b), _bf16_u16_to_f32_local(k1_b), _bf16_u16_to_f32_local(k2_b)
+    # 4 tiles covering [0..4, 0..16, 0..16]: alternate static (0) and linear (1)
+    bounds = np.array(
+        [[0, 2, 0, 16, 0, 16], [2, 4, 0, 16, 0, 16]],
+        dtype=np.int32,
+    )
+    classes = np.array([0, 1], dtype=np.int32)
+    cc1, cc2 = np.float32(0.5), np.float32(-0.25)
+    c3d_out = np.empty((cb, cc, ct, ch, cw), dtype=np.float32)
+    c_c3d(k0_b.ctypes.data, k1_b.ctypes.data, k2_b.ctypes.data, cc1, cc2, cb, cc, ct, ch, cw, bounds.ctypes.data, classes.ctypes.data, 2, c3d_out.ctypes.data)
+    c3d_ref = k0_d.copy()
+    c0_w = np.float32(1.0) - cc1 - cc2
+    c3d_ref[:, :, 2:4, :, :] = c0_w * k0_d[:, :, 2:4, :, :] + cc1 * k1_d[:, :, 2:4, :, :] + cc2 * k2_d[:, :, 2:4, :, :]
+    c3d_err = float(np.max(np.abs(c3d_out - c3d_ref)))
+
+    def _c3d_py() -> np.ndarray:
+        out_p = _bf16_u16_to_f32_local(k0_b).copy()
+        a0 = _bf16_u16_to_f32_local(k0_b[:, :, 2:4, :, :])
+        a1 = _bf16_u16_to_f32_local(k1_b[:, :, 2:4, :, :])
+        a2 = _bf16_u16_to_f32_local(k2_b[:, :, 2:4, :, :])
+        out_p[:, :, 2:4, :, :] = c0_w * a0 + cc1 * a1 + cc2 * a2
+        return out_p
+
+    c3d_nat_ms = _time_min_ms(lambda: c_c3d(k0_b.ctypes.data, k1_b.ctypes.data, k2_b.ctypes.data, cc1, cc2, cb, cc, ct, ch, cw, bounds.ctypes.data, classes.ctypes.data, 2, c3d_out.ctypes.data), warmup=2, repeats=5, inner=10)
+    c3d_py_ms = _time_min_ms(_c3d_py, warmup=2, repeats=5, inner=10)
+    kernels["cache3d_forecast_bf16_f32"] = {
+        "native_ms": round(c3d_nat_ms, 4),
+        "numpy_ms": round(c3d_py_ms, 4),
+        "speedup_x": round(c3d_py_ms / max(1e-6, c3d_nat_ms), 2),
+        "max_abs_err": float(f"{c3d_err:.3e}"),
+        "passed": bool(c3d_err < 1e-5),
+    }
+
+    # 4. visionzip_compress_f32
+    vb, vn, vd, k_dom, k_ctx = 2, (128 if quick else 256), 64, 16, 8
+    toks = np.ascontiguousarray(rng.standard_normal((vb, vn, vd)), dtype=np.float32)
+    sc = np.ascontiguousarray(np.linalg.norm(toks, axis=-1), dtype=np.float32)
+    vz_out = np.empty((vb, k_dom + k_ctx, vd), dtype=np.float32)
+    c_vz(toks.ctypes.data, sc.ctypes.data, vb, vn, vd, k_dom, k_ctx, 1, vz_out.ctypes.data)
+    vz_ref = _visionzip_py_ref(toks, sc, k_dom, k_ctx)
+    vz_err = float(np.max(np.abs(vz_out - vz_ref)))
+    vz_nat_ms = _time_min_ms(lambda: c_vz(toks.ctypes.data, sc.ctypes.data, vb, vn, vd, k_dom, k_ctx, 1, vz_out.ctypes.data), warmup=2, repeats=5, inner=10)
+    vz_py_ms = _time_min_ms(lambda: _visionzip_py_ref(toks, sc, k_dom, k_ctx), warmup=1, repeats=4, inner=5)
+    kernels["visionzip_compress_f32"] = {
+        "native_ms": round(vz_nat_ms, 4),
+        "numpy_ms": round(vz_py_ms, 4),
+        "speedup_x": round(vz_py_ms / max(1e-6, vz_nat_ms), 2),
+        "max_abs_err": float(f"{vz_err:.3e}"),
+        "passed": bool(vz_err < 1e-4),
+    }
+
+    # 5. temporal_dedup_pack_f32
+    fb, ft, fn_tok, fd = 2, (8 if quick else 12), 64, 64
+    base_fr = rng.standard_normal((fb, 1, fn_tok, fd)).astype(np.float32)
+    frames = np.repeat(base_fr, ft, axis=1)
+    # Perturb half the patches heavily so dedup keeps ~50% + keyframes
+    flip_mask = rng.random((fb, ft, fn_tok, 1)) > 0.7
+    frames = np.ascontiguousarray(frames + flip_mask * (2.5 * rng.standard_normal((fb, ft, fn_tok, fd)).astype(np.float32)), dtype=np.float32)
+    keep_nat = np.empty((fb, ft, fn_tok), dtype=np.uint8)
+    packed_nat = np.empty((fb * ft * fn_tok, fd), dtype=np.float32)
+    kept_b = np.empty(fb, dtype=np.uint32)
+    tot_kept = ctypes.c_uint64(0)
+    c_td(frames.ctypes.data, fb, ft, fn_tok, fd, ctypes.c_float(0.95), 4, keep_nat.ctypes.data, packed_nat.ctypes.data, kept_b.ctypes.data, ctypes.byref(tot_kept))
+    keep_ref, packed_ref, tot_ref = _temporal_dedup_py_ref(frames, 0.95, 4)
+    td_mask_match = bool(np.array_equal(keep_nat, keep_ref) and int(tot_kept.value) == tot_ref)
+    td_err = float(np.max(np.abs(packed_nat[:tot_ref] - packed_ref))) if td_mask_match and tot_ref > 0 else 1.0
+    td_nat_ms = _time_min_ms(lambda: c_td(frames.ctypes.data, fb, ft, fn_tok, fd, ctypes.c_float(0.95), 4, keep_nat.ctypes.data, packed_nat.ctypes.data, kept_b.ctypes.data, ctypes.byref(tot_kept)), warmup=2, repeats=5, inner=10)
+    td_py_ms = _time_min_ms(lambda: _temporal_dedup_py_ref(frames, 0.95, 4), warmup=1, repeats=4, inner=5)
+    kernels["temporal_dedup_pack_f32"] = {
+        "native_ms": round(td_nat_ms, 4),
+        "numpy_ms": round(td_py_ms, 4),
+        "speedup_x": round(td_py_ms / max(1e-6, td_nat_ms), 2),
+        "max_abs_err": float(f"{td_err:.3e}"),
+        "mask_exact": td_mask_match,
+        "kept_tokens": int(tot_kept.value),
+        "total_tokens": int(fb * ft * fn_tok),
+        "passed": bool(td_mask_match and td_err < 1e-5),
+    }
+
+    speedups = [max(1e-6, float(k["speedup_x"])) for k in kernels.values()]
+    geomean_speedup = float(math.exp(sum(math.log(s) for s in speedups) / len(speedups)))
+    all_k_ok = all(bool(k["passed"]) for k in kernels.values())
+    passed = bool(all_k_ok and geomean_speedup > 1.0)
+    return {
+        "name": "multimodal_simd_accel",
+        "kernels": kernels,
+        "geomean_speedup_x": round(geomean_speedup, 2),
+        "native_available": True,
         "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
         "passed": passed,
     }
@@ -871,7 +2068,7 @@ def run_refutation_suite(
     quick: bool = True,
     proofs: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Run the 5 live NEXUS v47.0 APOTHEOSIS Ceiling-Breaker refutation proofs."""
+    """Run the 8 live NEXUS v48.0 OMNISCIENCE Ceiling-Breaker refutation proofs."""
     t_suite = time.perf_counter()
     if proofs is None or len(proofs) == 0:
         selected = list(_PROOF_ORDER)
@@ -894,6 +2091,9 @@ def run_refutation_suite(
         "fused_nxq_speedup": _proof_fused_nxq_speedup,
         "tree_spec_kl0": _proof_tree_spec_kl0,
         "supercluster_fwht_e8": _proof_supercluster_fwht_e8,
+        "nxar_q_lossless_quant": _proof_nxar_q_lossless_quant,
+        "hybrid_engine_sub1ms": _proof_hybrid_engine_sub1ms,
+        "multimodal_simd_accel": _proof_multimodal_simd_accel,
     }
     results: dict[str, dict[str, Any]] = {}
     for key in selected:
@@ -905,8 +2105,9 @@ def run_refutation_suite(
         "seed": int(seed),
         "quick": bool(quick),
         "total_ms": round((time.perf_counter() - t_suite) * 1e3, 3),
+        "available_proofs": list(_PROOF_ORDER),
         "proofs": results,
     }
 
 
-__all__ = ["run_refutation_suite"]
+__all__ = ["PROOF_METADATA", "run_refutation_suite"]

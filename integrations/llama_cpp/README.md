@@ -1,4 +1,6 @@
-# NEXUS v45.0 HYPERNOVA — `llama.cpp` / `ggml` Integration Guide
+# NEXUS v48.0 OMNISCIENCE — `llama.cpp` / `ggml` Integration Guide
+
+> **v48.0 OMNISCIENCE (`48.0.0`) Additions:** Adds deep CPU graph hooks **`ggml_nexus_cpu_graph_run`**, **`nexus_ggml_try_rope_f32`** (normal/NeoX/YaRN), and **`nexus_ggml_try_qkv_nxq_f32`** (`NXQ4_H`/`NXQ2_H`/`NXQ2_E8`), algebraic T-MAC $E_8$ LUT (`NXQ2_E8` fused `2.265×`–`2.667×`, `qkv_max_err=0.0`), Gate-First `sparse_ffn_prefill_q4_0` (`1.778×`, `kMChunk=min(M,128)`, `NR=4` sparse `W_down`), persistent `NxqShadowRunner` (`2.174×`–`5.771×`), static-link fix + `--mode deep-cpu` + `--revert` in `apply_to_llama_cpp.py`, and **`ggml_nexus_integration_test.exe` `9/9 PASSED`** (Test 9: `rope_err=0, qkv_err=0, fb=1`).
 
 > **v45.0 HYPERNOVA (`45.0.0`) Additions:** Adds the **13th base native C++20 TU** (`native/nexus_nxq_kernels.cpp`, `13` base + `3` ISA TUs = `16` unique): Hadamard-rotated incoherent quantization **`NXQ4_H` (`qtype=40`, `18 B/32 elems = 4.5 bpw`)** & **`NXQ2_H` (`qtype=41`, `10 B/32 elems = 2.5 bpw`)**, orthonormal Sylvester `nexus_fwht32_f32`, 2-pass robust CSR outlier extraction (`nexus_nxq_extract_outliers_csr_f32`), and direct GGML bridge **`nexus_ggml_try_mul_mat_nxq_f32` / `ggml_nexus_try_mul_mat_nxq`** (`feature "NEXUS_NXQ_H": "1"`, `rc=1, max_abs_err=0.0`, **`NXQ4_H + 0.5%` outliers `cos=0.999737` vs `Q4_0 cos=0.9931`**). Both `nexus_tests.exe` and `ggml_nexus_integration_test.exe` (all 6 tests) passed on MSVC 2022 with zero warnings in `nexus_nxq_kernels.cpp`.
 

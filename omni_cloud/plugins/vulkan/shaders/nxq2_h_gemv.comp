@@ -1,0 +1,63 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint add_to_y;
+} pc;
+
+layout(std430, binding = 0) readonly buffer Weights { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer InputX  { float x_vals[]; };
+layout(std430, binding = 2) buffer OutputY          { float y_vals[]; };
+
+shared float partial[8];
+
+uint read_byte(uint byte_off) {
+    uint w = w_words[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+float nxq2_val(uint c) {
+    uint q = c & 3u;
+    float m = (((q ^ (q >> 1u)) & 1u) != 0u) ? 30.0 : 100.0;
+    return ((q & 2u) != 0u) ? m : -m;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    if (row >= pc.N || m >= pc.M) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    uint nb = pc.K >> 5u;
+    uint row_base = row * nb * 10u;
+    uint x_base = m * pc.K;
+    float acc = 0.0;
+    for (uint b = lane; b < nb; b += 64u) {
+        uint bp = row_base + b * 10u;
+        uint d_bits = read_byte(bp) | (read_byte(bp + 1u) << 8u);
+        float d = unpackHalf2x16(d_bits).x * (1.5104176 / 100.0);
+        uint col0 = b << 5u;
+        float blk = 0.0;
+        for (uint j = 0u; j < 8u; ++j) {
+            uint q = read_byte(bp + 2u + j);
+            blk += nxq2_val(q) * x_vals[x_base + col0 + j];
+            blk += nxq2_val(q >> 2u) * x_vals[x_base + col0 + j + 8u];
+            blk += nxq2_val(q >> 4u) * x_vals[x_base + col0 + j + 16u];
+            blk += nxq2_val(q >> 6u) * x_vals[x_base + col0 + j + 24u];
+        }
+        acc += d * blk;
+    }
+    float total = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) partial[gl_SubgroupID] = total;
+    barrier();
+    if (lane == 0u) {
+        float sum = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[s];
+        uint yi = m * pc.N + row;
+        y_vals[yi] = (pc.add_to_y != 0u) ? (y_vals[yi] + sum) : sum;
+    }
+}

@@ -22,6 +22,8 @@ uint read_byte(uint byte_off) {
     return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
 }
 
+shared float partial[8];
+
 void main() {
     uint row = gl_WorkGroupID.x;
     uint m = gl_WorkGroupID.y;
@@ -45,7 +47,6 @@ void main() {
         acc += d * blk;
     }
     float total = subgroupAdd(acc);
-    shared float partial[8];
     if (gl_SubgroupInvocationID == 0u) partial[gl_SubgroupID] = total;
     barrier();
     if (lane == 0u) {

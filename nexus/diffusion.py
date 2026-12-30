@@ -18,6 +18,7 @@ or UNet denoising backbone without retraining:
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 import io
 import math
@@ -28,9 +29,322 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+# ---------------------------------------------------------------------------
+# Lazy v48.0 native SIMD kernel dispatch (prefers nexus.native_ffi wrappers,
+# falls back to cached direct C-ABI bindings on nexus_core.dll)
+# ---------------------------------------------------------------------------
+_V48_DIFF_LOCK = threading.Lock()
+_V48_DIFF_PROBED = False
+_V48_DIFF_LIB_ID = 0
+_V48_FN_TAYLOR = None
+_V48_FN_DRIFT = None
+_V48_FN_CACHE3D_CLS = None
+_V48_FN_CACHE3D_FC = None
+
+
+def _get_v48_ffi() -> Any:
+    try:
+        from . import native_ffi as ffi
+
+        return ffi
+    except Exception:
+        return None
+
+
+def _get_v48_diff_c_fns() -> tuple[Any, Any, Any, Any]:
+    global _V48_DIFF_PROBED, _V48_DIFF_LIB_ID
+    global _V48_FN_TAYLOR, _V48_FN_DRIFT, _V48_FN_CACHE3D_CLS, _V48_FN_CACHE3D_FC
+    ffi = _get_v48_ffi()
+    if ffi is None:
+        return None, None, None, None
+    loader = (
+        getattr(ffi, "_load_core_lib", None)
+        or getattr(ffi, "_get_core_lib", None)
+        or getattr(ffi, "load_core_lib", None)
+    )
+    lib = loader() if callable(loader) else None
+    if lib is None:
+        return None, None, None, None
+    lid = id(lib)
+    if _V48_DIFF_PROBED and _V48_DIFF_LIB_ID == lid:
+        return _V48_FN_TAYLOR, _V48_FN_DRIFT, _V48_FN_CACHE3D_CLS, _V48_FN_CACHE3D_FC
+    with _V48_DIFF_LOCK:
+        if _V48_DIFF_PROBED and _V48_DIFF_LIB_ID == lid:
+            return _V48_FN_TAYLOR, _V48_FN_DRIFT, _V48_FN_CACHE3D_CLS, _V48_FN_CACHE3D_FC
+        fn_t = getattr(lib, "nexus_taylor_forecast_add_f32", None)
+        if fn_t is not None:
+            fn_t.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+            ]
+            fn_t.restype = ctypes.c_int32
+        fn_d = getattr(lib, "nexus_diffusion_drift_gate_f32", None)
+        if fn_d is not None:
+            fn_d.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_float,
+                ctypes.c_uint64,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+            ]
+            fn_d.restype = ctypes.c_int32
+        fn_cc = getattr(lib, "nexus_cache3d_classify_bf16_f32", None)
+        if fn_cc is not None:
+            fn_cc.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            fn_cc.restype = ctypes.c_int32
+        fn_cf = getattr(lib, "nexus_cache3d_forecast_bf16_f32", None)
+        if fn_cf is not None:
+            fn_cf.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+            ]
+            fn_cf.restype = ctypes.c_int32
+        _V48_FN_TAYLOR = fn_t
+        _V48_FN_DRIFT = fn_d
+        _V48_FN_CACHE3D_CLS = fn_cc
+        _V48_FN_CACHE3D_FC = fn_cf
+        _V48_DIFF_LIB_ID = lid
+        _V48_DIFF_PROBED = True
+        return _V48_FN_TAYLOR, _V48_FN_DRIFT, _V48_FN_CACHE3D_CLS, _V48_FN_CACHE3D_FC
+
+
+def _v48_taylor_forecast_add(
+    base: torch.Tensor,
+    d0: torch.Tensor,
+    d1: torch.Tensor | None,
+    d2: torch.Tensor | None,
+    d3: torch.Tensor | None,
+    c1: float,
+    c2: float,
+    c3: float,
+    out: torch.Tensor,
+) -> int | None:
+    """Compute out = base + d0 + c1*d1 + c2*d2 + c3*d3 via native SIMD.
+
+    Returns 0 on ok, 1 on non-finite output detected, or None to fall back to PyTorch.
+    """
+    ffi = _get_v48_ffi()
+    wrapper = getattr(ffi, "taylor_forecast_add_f32", None) if ffi is not None else None
+    if callable(wrapper) and out.shape == base.shape:
+        try:
+            res = wrapper(
+                base.numpy(),
+                d0.numpy(),
+                d1.numpy() if d1 is not None else None,
+                d2.numpy() if d2 is not None else None,
+                d3.numpy() if d3 is not None else None,
+                c1=float(c1),
+                c2=float(c2),
+                c3=float(c3),
+            )
+            if isinstance(res, tuple) and len(res) >= 2 and isinstance(res[0], np.ndarray):
+                arr_out, nf_flag = res[0], bool(res[1])
+                if not nf_flag:
+                    out.copy_(torch.from_numpy(arr_out))
+                    return 0
+                return 1
+            if isinstance(res, np.ndarray) and res.shape == tuple(out.shape):
+                if not bool(np.isfinite(res).all()):
+                    return 1
+                out.copy_(torch.from_numpy(res))
+                return 0
+        except Exception:
+            pass
+    fn_t, _, _, _ = _get_v48_diff_c_fns()
+    if fn_t is None:
+        return None
+    rc = int(
+        fn_t(
+            ctypes.c_void_p(base.data_ptr()),
+            ctypes.c_void_p(d0.data_ptr()),
+            ctypes.c_void_p(d1.data_ptr()) if d1 is not None else None,
+            ctypes.c_void_p(d2.data_ptr()) if d2 is not None else None,
+            ctypes.c_void_p(d3.data_ptr()) if d3 is not None else None,
+            ctypes.c_float(c1),
+            ctypes.c_float(c2),
+            ctypes.c_float(c3),
+            ctypes.c_uint64(base.numel()),
+            ctypes.c_void_p(out.data_ptr()),
+        )
+    )
+    if rc == 0 or rc == 1:
+        return rc
+    return None
+
+
+def _v48_diffusion_drift_gate(
+    cur: torch.Tensor,
+    prev: torch.Tensor,
+    prev_vel: torch.Tensor | None = None,
+    dt: float = 1.0,
+) -> tuple[float, float] | None:
+    """Single-pass read-only L1 drift (& optional acceleration) gate via native SIMD."""
+    ffi = _get_v48_ffi()
+    wrapper = getattr(ffi, "diffusion_drift_gate_f32", None) if ffi is not None else None
+    if callable(wrapper):
+        try:
+            res = wrapper(
+                cur.numpy(),
+                prev.numpy(),
+                prev_vel=prev_vel.numpy() if prev_vel is not None else None,
+                dt=float(dt),
+            )
+            if isinstance(res, tuple) and len(res) >= 2:
+                return float(res[0]), float(res[1])
+        except Exception:
+            pass
+    _, fn_d, _, _ = _get_v48_diff_c_fns()
+    if fn_d is None:
+        return None
+    l1_diff = ctypes.c_double(0.0)
+    l1_accel = ctypes.c_double(0.0)
+    rc = int(
+        fn_d(
+            ctypes.c_void_p(cur.data_ptr()),
+            ctypes.c_void_p(prev.data_ptr()),
+            ctypes.c_void_p(prev_vel.data_ptr()) if prev_vel is not None else None,
+            ctypes.c_float(dt),
+            ctypes.c_uint64(cur.numel()),
+            ctypes.byref(l1_diff),
+            ctypes.byref(l1_accel) if prev_vel is not None else None,
+        )
+    )
+    if rc != 0:
+        return None
+    return float(l1_diff.value), float(l1_accel.value)
+
+
+def _v48_cache3d_classify_bf16(
+    cur_bf16: torch.Tensor,
+    prev_bf16: torch.Tensor,
+    tile_bounds_i32: np.ndarray,
+    static_thresh: float,
+    linear_thresh: float,
+) -> np.ndarray | None:
+    """In-register BF16 Cache3D tile classification (0=static, 1=smooth, 2=dynamic)."""
+    num_tiles = int(tile_bounds_i32.shape[0])
+    ffi = _get_v48_ffi()
+    wrapper = getattr(ffi, "cache3d_classify_bf16_f32", None) if ffi is not None else None
+    if callable(wrapper):
+        try:
+            cur_u16 = cur_bf16.view(torch.int16).numpy().view(np.uint16)
+            prev_u16 = prev_bf16.view(torch.int16).numpy().view(np.uint16)
+            res = wrapper(cur_u16, prev_u16, tile_bounds_i32, float(static_thresh), float(linear_thresh))
+            if isinstance(res, np.ndarray) and res.shape == (num_tiles,):
+                return res
+        except Exception:
+            pass
+    _, _, fn_cc, _ = _get_v48_diff_c_fns()
+    if fn_cc is None:
+        return None
+    b_sz, c_sz, t_len, h_len, w_len = (int(d) for d in cur_bf16.shape)
+    out_cls = np.empty(num_tiles, dtype=np.int32)
+    rc = int(
+        fn_cc(
+            ctypes.c_void_p(cur_bf16.data_ptr()),
+            ctypes.c_void_p(prev_bf16.data_ptr()),
+            ctypes.c_uint32(b_sz),
+            ctypes.c_uint32(c_sz),
+            ctypes.c_uint32(t_len),
+            ctypes.c_uint32(h_len),
+            ctypes.c_uint32(w_len),
+            ctypes.c_void_p(tile_bounds_i32.ctypes.data),
+            ctypes.c_uint32(num_tiles),
+            ctypes.c_float(static_thresh),
+            ctypes.c_float(linear_thresh),
+            ctypes.c_void_p(out_cls.ctypes.data),
+        )
+    )
+    return out_cls if rc == 0 else None
+
+
+def _v48_cache3d_forecast_bf16(
+    k0_bf16: torch.Tensor,
+    k1_bf16: torch.Tensor | None,
+    k2_bf16: torch.Tensor | None,
+    c1: float,
+    c2: float,
+    tile_bounds_i32: np.ndarray,
+    tile_classes_i32: np.ndarray,
+) -> torch.Tensor | None:
+    """In-register BF16 Cache3D tiled forecast -> CPU float32 tensor."""
+    num_tiles = int(tile_bounds_i32.shape[0])
+    ffi = _get_v48_ffi()
+    wrapper = getattr(ffi, "cache3d_forecast_bf16_f32", None) if ffi is not None else None
+    if callable(wrapper):
+        try:
+            k0_u16 = k0_bf16.view(torch.int16).numpy().view(np.uint16)
+            k1_u16 = k1_bf16.view(torch.int16).numpy().view(np.uint16) if k1_bf16 is not None else None
+            k2_u16 = k2_bf16.view(torch.int16).numpy().view(np.uint16) if k2_bf16 is not None else None
+            res = wrapper(k0_u16, k1_u16, k2_u16, float(c1), float(c2), tile_bounds_i32, tile_classes_i32)
+            if isinstance(res, np.ndarray) and res.shape == tuple(k0_bf16.shape):
+                return torch.from_numpy(res)
+        except Exception:
+            pass
+    _, _, _, fn_cf = _get_v48_diff_c_fns()
+    if fn_cf is None:
+        return None
+    b_sz, c_sz, t_len, h_len, w_len = (int(d) for d in k0_bf16.shape)
+    out_f32 = torch.empty(k0_bf16.shape, dtype=torch.float32, device="cpu")
+    rc = int(
+        fn_cf(
+            ctypes.c_void_p(k0_bf16.data_ptr()),
+            ctypes.c_void_p(k1_bf16.data_ptr()) if k1_bf16 is not None else None,
+            ctypes.c_void_p(k2_bf16.data_ptr()) if k2_bf16 is not None else None,
+            ctypes.c_float(c1),
+            ctypes.c_float(c2),
+            ctypes.c_uint32(b_sz),
+            ctypes.c_uint32(c_sz),
+            ctypes.c_uint32(t_len),
+            ctypes.c_uint32(h_len),
+            ctypes.c_uint32(w_len),
+            ctypes.c_void_p(tile_bounds_i32.ctypes.data),
+            ctypes.c_void_p(tile_classes_i32.ctypes.data),
+            ctypes.c_uint32(num_tiles),
+            ctypes.c_void_p(out_f32.data_ptr()),
+        )
+    )
+    return out_f32 if rc == 0 else None
 
 _BLOCK_ATTR_CANDIDATES: tuple[str, ...] = (
     "blocks",
@@ -248,6 +562,7 @@ class TaylorSeerForecaster:
         self._knot0_finite: dict[str, bool] = {}
         self._diff_norms: dict[str, list[float]] = {}
         self._scratch: dict[str, torch.Tensor] = {}
+        self._zero_buf: dict[tuple[Any, ...], torch.Tensor] = {}
         self.updates: int = 0
         self.forecasts: int = 0
         self.non_finite_fallbacks: int = 0
@@ -262,9 +577,72 @@ class TaylorSeerForecaster:
         self._knot0_finite.clear()
         self._diff_norms.clear()
         self._scratch.clear()
+        self._zero_buf.clear()
         self.updates = 0
         self.forecasts = 0
         self.non_finite_fallbacks = 0
+
+    def _get_zero_buf(self, ref: torch.Tensor) -> torch.Tensor:
+        zkey = (tuple(ref.shape), ref.dtype, ref.device)
+        zbuf = self._zero_buf.get(zkey)
+        if zbuf is None:
+            zbuf = torch.zeros_like(ref)
+            self._zero_buf[zkey] = zbuf
+        return zbuf
+
+    def _try_native_taylor_eval(
+        self,
+        key: str,
+        t_target: float,
+        base: torch.Tensor,
+        diffs: list[torch.Tensor],
+        knots: list[tuple[float, torch.Tensor]],
+        eff_order: int,
+        out: torch.Tensor,
+    ) -> int | None:
+        """Compute out = base + d0 + c1*d1 + c2*d2 + c3*d3 via native SIMD if eligible."""
+        if (
+            base.device.type != "cpu"
+            or base.dtype != torch.float32
+            or not base.is_contiguous()
+            or out.device.type != "cpu"
+            or out.dtype != torch.float32
+            or not out.is_contiguous()
+            or diffs[0].device.type != "cpu"
+            or diffs[0].dtype != torch.float32
+            or diffs[0].shape != base.shape
+            or not diffs[0].is_contiguous()
+        ):
+            return None
+        d_args: list[torch.Tensor | None] = [None, None, None]
+        c_args: list[float] = [0.0, 0.0, 0.0]
+        basis = 1.0
+        for k in range(1, min(3, eff_order) + 1):
+            basis *= t_target - knots[k - 1][0]
+            if not math.isfinite(basis):
+                return 1
+            if basis != 0.0:
+                dk = diffs[k]
+                if (
+                    dk.device.type != "cpu"
+                    or dk.dtype != torch.float32
+                    or dk.shape != base.shape
+                    or not dk.is_contiguous()
+                ):
+                    return None
+                d_args[k - 1] = dk
+                c_args[k - 1] = float(basis)
+        return _v48_taylor_forecast_add(
+            base,
+            diffs[0],
+            d_args[0],
+            d_args[1],
+            d_args[2],
+            c_args[0],
+            c_args[1],
+            c_args[2],
+            out,
+        )
 
     def _get_scratch(self, key: str, ref: torch.Tensor) -> torch.Tensor:
         buf = self._scratch.get(key)
@@ -432,6 +810,24 @@ class TaylorSeerForecaster:
             return None
         eff_order = self.recommended_order(key)
         acc = self._get_scratch(key, diffs[0])
+        if (
+            eff_order <= 3
+            and diffs[0].device.type == "cpu"
+            and diffs[0].dtype == torch.float32
+            and diffs[0].is_contiguous()
+            and diffs[0].numel() > 0
+        ):
+            rc_nat = self._try_native_taylor_eval(
+                key, t_target, self._get_zero_buf(diffs[0]), diffs, knots, eff_order, acc
+            )
+            if rc_nat == 1:
+                self.non_finite_fallbacks += 1
+                return None
+            if rc_nat == 0:
+                if out_dtype == torch.float16 and not bool(torch.isfinite(acc.to(out_dtype)).all().item()):
+                    self.non_finite_fallbacks += 1
+                    return None
+                return acc
         acc.copy_(diffs[0])
         basis = 1.0
         for k in range(1, eff_order + 1):
@@ -466,6 +862,26 @@ class TaylorSeerForecaster:
             return self._eval_fallback(key, knots, out_dtype)
 
         eff_order = self.recommended_order(key)
+        if (
+            eff_order <= 3
+            and diffs[0].device.type == "cpu"
+            and diffs[0].dtype == torch.float32
+            and diffs[0].is_contiguous()
+            and diffs[0].numel() > 0
+        ):
+            dst = torch.empty_like(diffs[0]) if out_dtype == torch.float32 else self._get_scratch(key, diffs[0])
+            rc_nat = self._try_native_taylor_eval(
+                key, t_target, self._get_zero_buf(diffs[0]), diffs, knots, eff_order, dst
+            )
+            if rc_nat == 1:
+                return self._eval_fallback(key, knots, out_dtype)
+            if rc_nat == 0:
+                if out_dtype == torch.float16:
+                    pred = dst.to(out_dtype)
+                    if not bool(torch.isfinite(pred).all().item()):
+                        return self._eval_fallback(key, knots, out_dtype)
+                    return pred
+                return dst if dst.dtype == out_dtype else dst.to(out_dtype)
         acc = self._get_scratch(key, diffs[0])
         acc.copy_(diffs[0])
         basis = 1.0
@@ -524,9 +940,28 @@ class TaylorSeerForecaster:
 
         eff_order = self.recommended_order(key)
         if use_direct and (out is not None or reuse_scratch or out_dtype != torch.float16):
-            dst = out if out is not None else (self._get_scratch(key, diffs[0]) if reuse_scratch else torch.add(base, diffs[0]))
-            if out is not None or reuse_scratch:
-                torch.add(base, diffs[0], out=dst)
+            dst = (
+                out
+                if out is not None
+                else (self._get_scratch(key, diffs[0]) if reuse_scratch else torch.empty_like(diffs[0]))
+            )
+            if (
+                eff_order <= 3
+                and base.device.type == "cpu"
+                and base.dtype == torch.float32
+                and base.numel() > 0
+                and base.is_contiguous()
+                and dst.is_contiguous()
+            ):
+                rc_nat = self._try_native_taylor_eval(key, t_target, base, diffs, knots, eff_order, dst)
+                if rc_nat == 0:
+                    return dst
+                if rc_nat == 1:
+                    fb = self._eval_fallback(key, knots, out_dtype)
+                    if out is not None:
+                        return torch.add(base, fb, out=out)
+                    return base + fb
+            torch.add(base, diffs[0], out=dst)
             basis = 1.0
             for k in range(1, eff_order + 1):
                 basis *= t_target - knots[k - 1][0]
@@ -610,13 +1045,27 @@ class TeaCacheGate:
             with torch.no_grad():
                 denom = max(1e-6, float(prev.abs().sum().item()))
             self._prev_l1_norm[key] = denom
-        buf = self._scratch.get(key)
-        if buf is None or buf.shape != prev.shape or buf.dtype != prev.dtype or buf.device != prev.device:
-            buf = torch.empty_like(prev)
-            self._scratch[key] = buf
-        with torch.no_grad():
-            torch.sub(modulated_input, prev, out=buf)
-            rel = float(buf.abs_().sum().item()) / denom
+        rel: float | None = None
+        if (
+            modulated_input.device.type == "cpu"
+            and prev.device.type == "cpu"
+            and modulated_input.dtype == torch.float32
+            and prev.dtype == torch.float32
+            and modulated_input.numel() > 0
+            and modulated_input.is_contiguous()
+            and prev.is_contiguous()
+        ):
+            drift = _v48_diffusion_drift_gate(modulated_input.detach(), prev, None, 1.0)
+            if drift is not None:
+                rel = drift[0] / denom
+        if rel is None:
+            buf = self._scratch.get(key)
+            if buf is None or buf.shape != prev.shape or buf.dtype != prev.dtype or buf.device != prev.device:
+                buf = torch.empty_like(prev)
+                self._scratch[key] = buf
+            with torch.no_grad():
+                torch.sub(modulated_input, prev, out=buf)
+                rel = float(buf.abs_().sum().item()) / denom
         self.last_rel_l1 = rel
         self._accum_drift[key] = rel
         if rel >= self.rel_l1_thresh:
@@ -756,24 +1205,62 @@ class MagCacheGate:
                     with torch.no_grad():
                         denom = max(self.eps, float(prev_probe.abs().sum().item()))
                     self._prev_probe_l1[key] = denom
-                buf = self._scratch.get(key)
-                if buf is None or buf.shape != prev_probe.shape or buf.dtype != prev_probe.dtype or buf.device != prev_probe.device:
-                    buf = torch.empty_like(prev_probe)
-                    self._scratch[key] = buf
-                with torch.no_grad():
-                    torch.sub(probe_input, prev_probe, out=buf)
-                    input_spike = float(buf.abs().sum().item()) / denom
+                prev_vel = self._prev_probe_vel.get(key)
+                use_vel = prev_vel is not None and prev_vel.shape == probe_input.shape
+                nat_drift: tuple[float, float] | None = None
+                if (
+                    probe_input.device.type == "cpu"
+                    and prev_probe.device.type == "cpu"
+                    and probe_input.dtype == torch.float32
+                    and prev_probe.dtype == torch.float32
+                    and probe_input.is_contiguous()
+                    and prev_probe.is_contiguous()
+                    and (
+                        not use_vel
+                        or (
+                            prev_vel is not None
+                            and prev_vel.device.type == "cpu"
+                            and prev_vel.dtype == torch.float32
+                            and prev_vel.is_contiguous()
+                        )
+                    )
+                ):
+                    nat_drift = _v48_diffusion_drift_gate(
+                        probe_input.detach(),
+                        prev_probe,
+                        prev_vel if use_vel else None,
+                        dt,
+                    )
+                if nat_drift is not None:
+                    l1_diff, l1_accel = nat_drift
+                    input_spike = l1_diff / denom
                     if not math.isfinite(input_spike) or input_spike >= self.mag_thresh * max(1.0, dt):
                         return True
-                    prev_vel = self._prev_probe_vel.get(key)
-                    if prev_vel is not None and prev_vel.shape == probe_input.shape:
-                        buf.sub_(prev_vel, alpha=dt)
-                        accel_spike = float(buf.abs_().sum().item()) / denom
+                    if use_vel:
+                        accel_spike = l1_accel / denom
                         if not math.isfinite(accel_spike):
                             return True
                         step_drift = max(step_drift, accel_spike)
                     else:
                         step_drift = max(step_drift, input_spike / dt)
+                else:
+                    buf = self._scratch.get(key)
+                    if buf is None or buf.shape != prev_probe.shape or buf.dtype != prev_probe.dtype or buf.device != prev_probe.device:
+                        buf = torch.empty_like(prev_probe)
+                        self._scratch[key] = buf
+                    with torch.no_grad():
+                        torch.sub(probe_input, prev_probe, out=buf)
+                        input_spike = float(buf.abs().sum().item()) / denom
+                        if not math.isfinite(input_spike) or input_spike >= self.mag_thresh * max(1.0, dt):
+                            return True
+                        if use_vel and prev_vel is not None:
+                            buf.sub_(prev_vel, alpha=dt)
+                            accel_spike = float(buf.abs_().sum().item()) / denom
+                            if not math.isfinite(accel_spike):
+                                return True
+                            step_drift = max(step_drift, accel_spike)
+                        else:
+                            step_drift = max(step_drift, input_spike / dt)
         next_accum = self._accum_drift.get(key, 0.0) + step_drift
         if not math.isfinite(next_accum) or next_accum >= self.mag_thresh:
             return True
@@ -883,7 +1370,9 @@ class SpatioTemporalCache3D:
         self._orig_dtype: dict[str, torch.dtype] = {}
         self._was_4d: dict[str, bool] = {}
         self._tile_bounds: dict[str, tuple[tuple[int, int, int], list[tuple[int, int, int, int, int, int]]]] = {}
+        self._tile_bounds_np: dict[str, np.ndarray] = {}
         self._tile_classes: dict[str, list[str]] = {}
+        self._tile_classes_np: dict[str, np.ndarray] = {}
         self._tile_last_step: dict[str, list[float]] = {}
         self.updates: int = 0
         self.selective_updates: int = 0
@@ -896,7 +1385,9 @@ class SpatioTemporalCache3D:
         self._orig_dtype.clear()
         self._was_4d.clear()
         self._tile_bounds.clear()
+        self._tile_bounds_np.clear()
         self._tile_classes.clear()
+        self._tile_classes_np.clear()
         self._tile_last_step.clear()
         self.updates = 0
         self.selective_updates = 0
@@ -941,8 +1432,15 @@ class SpatioTemporalCache3D:
                 total += int(tensor.numel() * tensor.element_size())
         return total
 
+    def _get_tile_bounds_np(self, key: str, bounds: list[tuple[int, int, int, int, int, int]]) -> np.ndarray:
+        arr = self._tile_bounds_np.get(key)
+        if arr is None or arr.shape[0] != len(bounds):
+            arr = np.ascontiguousarray(bounds, dtype=np.int32)
+            self._tile_bounds_np[key] = arr
+        return arr
+
     def classify(self, key: str, value: torch.Tensor) -> dict[str, Any]:
-        """Classify 3D tiles as `static`, `smooth`, or `dynamic` via vectorized norm reduction."""
+        """Classify 3D tiles as `static`, `smooth`, or `dynamic` (in-register BF16 SIMD when eligible)."""
         x5, _ = self._as_5d(value)
         grid, bounds = self._tiles_for(tuple(x5.shape))
         knots = self._knots.get(key)
@@ -958,7 +1456,36 @@ class SpatioTemporalCache3D:
                 "rel_drifts": drifts,
             }
 
-        prev_f = knots[0][1].to(dtype=torch.float32)
+        prev_k = knots[0][1]
+        if (
+            prev_k.device.type == "cpu"
+            and x5.device.type == "cpu"
+            and prev_k.dtype == torch.bfloat16
+            and x5.dtype in (torch.bfloat16, torch.float32)
+            and prev_k.is_contiguous()
+            and len(bounds) > 0
+        ):
+            cur_bf16 = x5.detach().contiguous() if x5.dtype == torch.bfloat16 else x5.detach().to(torch.bfloat16).contiguous()
+            tb_np = self._get_tile_bounds_np(key, bounds)
+            cls_ids = _v48_cache3d_classify_bf16(
+                cur_bf16, prev_k, tb_np, self.cfg.static_thresh, self.cfg.dynamic_thresh
+            )
+            if cls_ids is not None:
+                n_stat = int(np.count_nonzero(cls_ids == 0))
+                n_smooth = int(np.count_nonzero(cls_ids == 1))
+                n_dyn = int(len(bounds) - n_stat - n_smooth)
+                names = ("static", "smooth", "dynamic")
+                classes = [names[int(c)] if 0 <= int(c) <= 2 else "dynamic" for c in cls_ids.tolist()]
+                dyn_mask = torch.from_numpy((cls_ids == 2).reshape(grid))
+                return {
+                    "grid": grid,
+                    "classes": classes,
+                    "counts": {"static": n_stat, "smooth": n_smooth, "dynamic": n_dyn},
+                    "dynamic_mask": dyn_mask,
+                    "rel_drifts": [],
+                }
+
+        prev_f = prev_k.to(dtype=torch.float32)
         cur_f = x5.detach().to(dtype=torch.float32)
         b_sz, c_sz, t_len, h_len, w_len = x5.shape
         tt, th, tw = self.cfg.tile_t, self.cfg.tile_h, self.cfg.tile_w
@@ -1017,6 +1544,7 @@ class SpatioTemporalCache3D:
         k_dtype = self._knot_dtype(x5.dtype)
         grid, bounds = self._tiles_for(tuple(x5.shape))
         self._tile_bounds[key] = (grid, bounds)
+        self._tile_bounds_np[key] = np.ascontiguousarray(bounds, dtype=np.int32)
 
         if tile_mask is not None and key in self._knots and self._knots[key][0][1].shape == x5.shape:
             flat_mask = tile_mask.reshape(-1).tolist()
@@ -1039,6 +1567,7 @@ class SpatioTemporalCache3D:
                 counts[classes[i]] += 1
             self._knots[key] = [(t_cur, base_knot), *self._knots[key][: self.cfg.order]]
             self._tile_classes[key] = classes
+            self._tile_classes_np.pop(key, None)
             self._tile_last_step[key] = last_steps
             self.selective_updates += 1
             self.tiles_recomputed += recomputed
@@ -1053,6 +1582,7 @@ class SpatioTemporalCache3D:
         else:
             self._knots[key] = [(t_cur, snap), *knots[: self.cfg.order]]
         self._tile_classes[key] = info["classes"]
+        self._tile_classes_np.pop(key, None)
         self._tile_last_step[key] = [t_cur] * len(bounds)
         self.updates += 1
         self.tiles_recomputed += len(bounds)
@@ -1096,9 +1626,53 @@ class SpatioTemporalCache3D:
             self.tiles_reused += len(bounds)
             return out5.squeeze(2) if self._was_4d.get(key, False) else out5
 
-        # Lazily compute Newton divided differences only when >= 1 tile is smooth.
+        # Native in-register BF16 tiled Lagrange/Newton forecast (zero FP32 knot copies).
         m = min(len(knots), self.cfg.order + 1)
         ts = [knots[j][0] for j in range(m)]
+        if (
+            k0_v.device.type == "cpu"
+            and k0_v.dtype == torch.bfloat16
+            and k0_v.is_contiguous()
+            and m >= 2
+            and abs(ts[0] - ts[1]) > 1e-12
+            and knots[1][1].device.type == "cpu"
+            and knots[1][1].dtype == torch.bfloat16
+            and knots[1][1].shape == k0_v.shape
+            and knots[1][1].is_contiguous()
+        ):
+            k1_bf16 = knots[1][1]
+            k2_bf16: torch.Tensor | None = None
+            if (
+                m >= 3
+                and abs(ts[1] - ts[2]) > 1e-12
+                and abs(ts[0] - ts[2]) > 1e-12
+                and knots[2][1].device.type == "cpu"
+                and knots[2][1].dtype == torch.bfloat16
+                and knots[2][1].shape == k0_v.shape
+                and knots[2][1].is_contiguous()
+            ):
+                k2_bf16 = knots[2][1]
+                c1_lag = ((t_target - ts[0]) * (t_target - ts[2])) / ((ts[1] - ts[0]) * (ts[1] - ts[2]))
+                c2_lag = ((t_target - ts[0]) * (t_target - ts[1])) / ((ts[2] - ts[0]) * (ts[2] - ts[1]))
+            else:
+                c1_lag = (t_target - ts[0]) / (ts[1] - ts[0])
+                c2_lag = 0.0
+            if math.isfinite(c1_lag) and math.isfinite(c2_lag):
+                cls_np = self._tile_classes_np.get(key)
+                if cls_np is None or cls_np.shape[0] != len(bounds):
+                    cmap = {"static": 0, "smooth": 1, "dynamic": 2}
+                    cls_np = np.array([cmap.get(c, 2) for c in classes], dtype=np.int32)
+                    self._tile_classes_np[key] = cls_np
+                tb_np = self._get_tile_bounds_np(key, bounds)
+                nat_out = _v48_cache3d_forecast_bf16(
+                    k0_v, k1_bf16, k2_bf16, c1_lag, c2_lag, tb_np, cls_np
+                )
+                if nat_out is not None:
+                    self.tiles_reused += len(bounds)
+                    out5 = nat_out if out_dtype == torch.float32 else nat_out.to(out_dtype)
+                    return out5.squeeze(2) if self._was_4d.get(key, False) else out5
+
+        # Lazily compute Newton divided differences only when >= 1 tile is smooth.
         k_f32 = [knots[j][1].to(torch.float32) for j in range(m)]
         d1: torch.Tensor | None = None
         d2: torch.Tensor | None = None

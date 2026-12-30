@@ -1,6 +1,6 @@
 #pragma once
 
-// NEXUS v42.0 OMEGA CUDA/HIP kernel launch declarations for ABI v3 plugin.
+// NEXUS v48.0 OMEGA CUDA/HIP kernel launch declarations for ABI v3 plugin.
 
 #include <cstdint>
 
@@ -8,6 +8,9 @@ namespace nexus::gpu_plugin_cu {
 
 int upload_iq_tables(void* stream) noexcept;
 void release_iq_tables() noexcept;
+
+int launch_fwht32(const void* d_x, float* d_out, uint32_t M, uint32_t K,
+                  bool input_bf16, void* stream) noexcept;
 
 int launch_quant_gemm(int32_t qtype,
                       const void* d_w,

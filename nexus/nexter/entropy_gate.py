@@ -364,7 +364,7 @@ class EntropyGate:
         h_raw, h_delta, stride = self.probe_bytes(data)
         action = "COMPRESS"
         if thrash_check:
-            action, _ = self.thrash_guard.decide(data)
+            action, _ = self.thrash_guard.decide_from_entropy(h_raw, h_delta, stride)
 
         if action == "BYPASS_RAW" or (h_raw >= self.h_high_bpb and h_delta >= self.h_high_bpb):
             return CodecDecision(
@@ -463,7 +463,9 @@ class EntropyGate:
 
         thrash_action = "COMPRESS"
         if thrash_check:
-            thrash_action, _ = self.thrash_guard.decide(raw_bf16)
+            # BF16 exponent entropy captures ZEXP/NXAR-v9 compressibility even when mantissas look uniform.
+            h_eff = min(h_raw, h_exp)
+            thrash_action, _ = self.thrash_guard.decide_from_entropy(h_eff, h_delta, stride)
 
         def _make_quant(
             fmt: str,
@@ -753,12 +755,11 @@ class EntropyGate:
                 enc_flags=0,
             )
 
-        td_bytes = td_s.tobytes()
         h_tdelta_bpb = _shannon_entropy_u8(td_s.view(np.uint8))
 
         thrash_action = "COMPRESS"
         if thrash_check:
-            thrash_action, _ = self.thrash_guard.decide(td_bytes)
+            thrash_action, _ = self.thrash_guard.decide_from_entropy(h_tdelta_bpb, h_tdelta_bpb, 1)
 
         if thrash_action == "BYPASS_RAW":
             return CodecDecision(

@@ -1,4 +1,4 @@
-name: NEXUS v47.0 APOTHEOSIS CI
+name: NEXUS v48.0 OMNISCIENCE CI
 
 on:
   push:
@@ -241,7 +241,20 @@ jobs:
                   "bench_19_v47_apotheosis_fused_and_e8_parseval",
               ],
           )
-          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (38 OpenCL parts, Part2 SHA-256, 4 plugin defaults OFF, zero .py BOM, bench_13..19 AST zero-sleep).")
+          _check_zero_sleep(
+              "bench/bench_universal_v48.py",
+              [
+                  "bench_13_universal_5x_e2e_toks",
+                  "bench_14_v42_omega_real_world_gaps",
+                  "bench_15_v43_supernova_prefill_and_weak_hw_cloud",
+                  "bench_16_v44_singularity_hybrid_engine_and_gateway",
+                  "bench_17_v45_hypernova_nxq_lossless_spec_and_fullstack",
+                  "bench_18_v46_transcendence_ceiling_breakers",
+                  "bench_19_v47_apotheosis_fused_and_e8_parseval",
+                  "bench_20_v48_omniscience_breakthroughs",
+              ],
+          )
+          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (38 OpenCL parts, Part2 SHA-256, 4 plugin defaults OFF, zero .py BOM, bench_13..20 AST zero-sleep).")
 
   build-linux:
     name: Build & Test (Linux x86-64, 15 base native TUs + ISA TUs)
@@ -365,7 +378,7 @@ jobs:
           readelf -h "$TEST_PATH" | grep -q "AArch64"
 
   python-tests:
-    name: Python Universal Verification Suite (130 Tests)
+    name: Python Universal Verification Suite (140 Tests)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [build-linux]
@@ -393,7 +406,7 @@ jobs:
         run: python -m disk_context verify
       - name: Verify optional resource_limiter CLI
         run: python scripts/resource_limiter.py self-test
-      - name: Verify collected pytest count (>= 130 tests)
+      - name: Verify collected pytest count (>= 140 tests)
         shell: python3 {0}
         run: |
           import re, subprocess, sys
@@ -404,11 +417,11 @@ jobs:
           lines = [ln.strip() for ln in out.splitlines() if "::test_" in ln]
           count = len(lines)
           print(f"Collected {count} tests from bench/test_universal_suite.py")
-          if count < 130:
+          if count < 140:
               m = re.search(r"(\d+)\s+tests?\s+collected", out)
               alt = int(m.group(1)) if m else count
-              if alt < 130:
-                  print(f"Expected >= 130 collected tests, found {alt}")
+              if alt < 140:
+                  print(f"Expected >= 140 collected tests, found {alt}")
                   sys.exit(1)
       - name: Run universal pytest suite
         run: pytest -v bench/test_universal_suite.py

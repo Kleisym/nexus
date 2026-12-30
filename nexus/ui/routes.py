@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field, field_validator
 from .._version import CODENAME, VERSION_LABEL, __version__
 from ..native_ffi import cloud_available, get_num_threads, isa_name, native_available
 from .quant_lab import run_quant_comparison
-from .refutation import run_refutation_suite
+from .refutation import PROOF_METADATA, run_refutation_suite
 from .resources import apply_resource_preset, detect_host, get_resource_status
 from .studio import render_studio_html
 
@@ -416,6 +416,15 @@ def register_studio_routes(
                 status_code=400,
                 content={"error": {"type": "invalid_request_error", "message": str(exc)}},
             )
+
+    @app.get("/v1/nexus/refutation/proofs")
+    async def studio_refutation_proofs() -> dict[str, Any]:
+        items = list(PROOF_METADATA)
+        return {
+            "count": len(items),
+            "proofs": items,
+            "default": [m["id"] for m in items],
+        }
 
     @app.post("/v1/nexus/refutation/run")
     async def studio_refutation_run(req: RefutationRunRequest) -> Any:

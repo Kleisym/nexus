@@ -690,6 +690,7 @@ NEXUS_SPEC_STRAT_BYPASS = 0
 NEXUS_SPEC_STRAT_NGRAM_K4V = 1
 NEXUS_SPEC_STRAT_SAM = 2
 NEXUS_SPEC_STRAT_SELF_SPEC_MTP_TREE = 3
+NEXUS_SPEC_STRAT_QUANT_SHADOW = 4
 
 NEXUS_HW_TIER_AUTO = 0
 NEXUS_HW_TIER_WEAK_CPU_EDGE = 1
@@ -700,6 +701,7 @@ NEXUS_ARCH_DENSE = 0
 NEXUS_ARCH_MOE = 1
 NEXUS_ARCH_HYBRID_SSM_NO_ROLLBACK = 2
 NEXUS_ARCH_HYBRID_SSM_REVERSIBLE = 3
+NEXUS_ARCH_HYBRID_SSM_RING_TREE = 4
 
 NEXUS_PS_CODEC_RAW = 0
 NEXUS_PS_CODEC_NXST3301 = 1
@@ -3900,6 +3902,291 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
             ctypes.POINTER(NexusSparseOutliersC),
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    # v48.0 OMNISCIENCE C-ABI bindings
+    _bind_opt(
+        lib,
+        "nexus_nxq_shadow_create",
+        [
+            ctypes.POINTER(NexusNxqShadowLayerDescC),
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(NexusSparseOutliersC),
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_float,
+            ctypes.c_uint32,
+        ],
+        ctypes.c_void_p,
+    )
+    _bind_opt(lib, "nexus_nxq_shadow_destroy", [ctypes.c_void_p], None)
+    _bind_opt(
+        lib,
+        "nexus_nxq_shadow_forward_handle_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_nxq_shadow_draft_tree_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_nxar_quant_encode",
+        [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32,
+        ],
+        ctypes.c_int64,
+    )
+    _bind_opt(
+        lib,
+        "nexus_nxar_quant_decode",
+        [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint64), ctypes.c_int32,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_wire_pack_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_uint64, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_wire_unpack_f32",
+        [
+            ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ssm_spec_enable_ring_slots",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ssm_spec_wave_deltanet_f32",
+        [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ssm_spec_commit_slot",
+        [ctypes.c_void_p, ctypes.c_int32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_hc_pre_rmsnorm_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_hc_post_mix_mean_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_deltanet_forward_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_float, ctypes.c_void_p, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_moe_ffn_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_int32, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_taylor_forecast_add_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            ctypes.c_uint64, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_diffusion_drift_gate_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_float, ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_cache3d_classify_bf16_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_float, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_cache3d_forecast_bf16_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_float, ctypes.c_float,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_visionzip_compress_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_fastv_prune_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_tome_hierarchical_merge_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_temporal_dedup_pack_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_video_select_keyframes_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_layer_streamer_open_ex",
+        [ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32],
+        ctypes.c_void_p,
+    )
+    _bind_opt(
+        lib,
+        "nexus_layer_streamer_acquire_ptr",
+        [
+            ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_int32),
         ],
         ctypes.c_int32,
     )
@@ -11978,6 +12265,10 @@ class NexusCloudHandle:
         self._handle = lib.nexus_cloud_create(csv.encode("utf-8"), int(timeout_ms))
         if not self._handle:
             raise RuntimeError(f"nexus_cloud_create failed for endpoints: {csv!r}")
+        self._fn_linear_f32 = getattr(lib, "nexus_cloud_linear_f32", None) or getattr(
+            lib, "nexus_cloud_linear_bf16", None
+        )
+        self._fn_linear_quant_f32 = getattr(lib, "nexus_cloud_linear_quant_f32", None)
         self._next_tid = 1
 
     @property
@@ -12059,9 +12350,7 @@ class NexusCloudHandle:
         x2 = x.reshape(-1, int(cols))
         M = int(x2.shape[0])
         y = np.empty((M, int(rows)), dtype=np.float32)
-        fn = getattr(self._lib, "nexus_cloud_linear_f32", None) or getattr(
-            self._lib, "nexus_cloud_linear_bf16", None
-        )
+        fn = self._fn_linear_f32
         if fn is None:
             raise NotImplementedError("Loaded nexus_cloud library lacks linear_f32/linear_bf16")
         ok = fn(self._handle, int(tensor_id), x2.ctypes.data, y.ctypes.data, M, int(rows), int(cols))
@@ -12077,14 +12366,15 @@ class NexusCloudHandle:
         rows: int,
         cols: int,
     ) -> np.ndarray:
-        if not hasattr(self._lib, "nexus_cloud_linear_quant_f32"):
+        fn = self._fn_linear_quant_f32
+        if fn is None:
             raise NotImplementedError("Loaded nexus_cloud library does not export nexus_cloud_linear_quant_f32")
         x = np.ascontiguousarray(x_f32, dtype=np.float32)
         orig_shape = x.shape
         x2 = x.reshape(-1, int(cols))
         M = int(x2.shape[0])
         y = np.empty((M, int(rows)), dtype=np.float32)
-        ok = self._lib.nexus_cloud_linear_quant_f32(
+        ok = fn(
             self._handle, int(tensor_id), x2.ctypes.data, y.ctypes.data, M, int(rows), int(cols)
         )
         if not ok:
@@ -13725,15 +14015,29 @@ class NativeLayerStreamer:
                 "nexus_layer_streamer_close",
             )
             if lib is not None and all(hasattr(lib, nm) for nm in req):
-                h = lib.nexus_layer_streamer_open(
-                    self.path.encode("utf-8"),
-                    int(self.ram_budget_bytes),
-                    1,
-                )
+                path_b = self.path.encode("utf-8")
+                v_crc = 1 if self.verify_crc else 0
+                h = None
+                open_ex = getattr(lib, "nexus_layer_streamer_open_ex", None)
+                if open_ex is not None:
+                    h = open_ex(
+                        path_b,
+                        int(self.ram_budget_bytes),
+                        int(self.num_slots),
+                        int(self.io_threads),
+                        v_crc,
+                    )
+                if not h:
+                    h = lib.nexus_layer_streamer_open(
+                        path_b,
+                        int(self.ram_budget_bytes),
+                        v_crc,
+                    )
                 if h:
                     self._native_lib = lib
                     self._native_handle = int(h)
                     self._backend = "native"
+                    self._fn_acquire_ptr = getattr(lib, "nexus_layer_streamer_acquire_ptr", None)
                     return
 
         # Pure-Python NXLS4300 streamer fallback (exact W3 64B header + 64B index)
@@ -14056,6 +14360,36 @@ class NativeLayerStreamer:
             self._resident[rid] = [raw, 1]
             self._resident.move_to_end(rid)
             return raw, dict(d)
+
+    def acquire_view(self, record_id: int) -> tuple[memoryview, int]:
+        """Acquire a zero-copy `(memoryview, dtype_tag)` valid until `release(record_id)`."""
+        rid = int(record_id)
+        if self._closed:
+            raise RuntimeError("NativeLayerStreamer is closed")
+        if self._native_handle is not None and self._native_lib is not None:
+            fn_ptr = getattr(self, "_fn_acquire_ptr", None)
+            if fn_ptr is not None:
+                ptr = ctypes.c_void_p(0)
+                out_bytes = ctypes.c_uint64(0)
+                out_dtype = ctypes.c_int32(0)
+                rc = int(
+                    fn_ptr(
+                        self._native_handle,
+                        rid,
+                        ctypes.byref(ptr),
+                        ctypes.byref(out_bytes),
+                        ctypes.byref(out_dtype),
+                    )
+                )
+                if rc != 0:
+                    raise RuntimeError(f"nexus_layer_streamer_acquire_ptr({rid}) failed rc={rc}")
+                nbytes = int(out_bytes.value)
+                if ptr.value and nbytes > 0:
+                    arr_c = (ctypes.c_uint8 * nbytes).from_address(int(ptr.value))
+                    return memoryview(arr_c), int(out_dtype.value)
+                return memoryview(b""), int(out_dtype.value)
+        raw, desc = self.acquire(rid)
+        return memoryview(raw), int(desc.get("dtype_tag", 0))
 
     def release(self, record_id: int) -> None:
         rid = int(record_id)
@@ -16497,3 +16831,1084 @@ def ggml_try_ffn_swiglu_nxq_f32(
         )
     )
     return rc, out.reshape(*orig_shape[:-1], i_d), int(active_c.value)
+
+
+# ============================================================================
+# NEXUS v48.0 OMNISCIENCE — Python FFI Wrappers
+# ============================================================================
+
+_NXAQ_MAGIC_V48 = b"NXAQ3101"
+_NXAQ_HDR_V48_SIZE = 32
+_NXAQ_BLOCK_SIZES: dict[int, int] = {
+    NEXUS_QTYPE_Q4_0: 18,
+    NEXUS_QTYPE_Q8_0: 34,
+    NEXUS_QTYPE_NXQ4_H: 18,
+    NEXUS_QTYPE_NXQ2_H: 10,
+    NEXUS_QTYPE_NXQ2_E8: 10,
+}
+
+
+def nxq_shadow_create(
+    layers_desc: Any,
+    num_layers: int,
+    embed_weight_f32: Optional[np.ndarray],
+    final_norm_f32: Optional[np.ndarray],
+    lm_head_f32: Optional[np.ndarray],
+    lm_head_nxq: Any,
+    lm_head_qtype: int,
+    lm_head_outliers: Any,
+    vocab_size: int,
+    hidden_dim: int,
+    inter_dim: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    rms_eps: float,
+    rope_theta: float,
+    max_seq: int,
+) -> int:
+    """Create a persistent native `NexusNxqShadowRunnerHandle*` (returns int handle or 0)."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_nxq_shadow_create", None) if lib is not None else None
+    if fn is None:
+        return 0
+    if isinstance(layers_desc, Sequence) and not isinstance(layers_desc, ctypes.Array):
+        layers_arg = (NexusNxqShadowLayerDescC * int(num_layers))(*layers_desc)
+    else:
+        layers_arg = layers_desc
+    lm_q_ptr = _ptr_or_null(
+        _as_readonly_u8(lm_head_nxq) if isinstance(lm_head_nxq, (bytes, bytearray, memoryview)) else lm_head_nxq
+    )
+    h = fn(
+        layers_arg,
+        int(num_layers),
+        _ptr_or_null(embed_weight_f32),
+        _ptr_or_null(final_norm_f32),
+        _ptr_or_null(lm_head_f32),
+        lm_q_ptr,
+        int(lm_head_qtype),
+        _nxq_csr_ptr(lm_head_outliers),
+        int(vocab_size),
+        int(hidden_dim),
+        int(inter_dim),
+        int(num_q_heads),
+        int(num_kv_heads),
+        int(head_dim),
+        float(rms_eps),
+        float(rope_theta),
+        int(max_seq),
+    )
+    return int(h or 0)
+
+
+def nxq_shadow_destroy(handle: int) -> None:
+    """Destroy a persistent `NexusNxqShadowRunnerHandle*`."""
+    if not handle:
+        return
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_nxq_shadow_destroy", None) if lib is not None else None
+    if fn is not None:
+        fn(ctypes.c_void_p(int(handle)))
+
+
+def nxq_shadow_forward_handle_f32(
+    handle: int,
+    token_ids: Optional[np.ndarray],
+    x_in_f32: Optional[np.ndarray],
+    M: int,
+    pos_ids: Optional[np.ndarray],
+    attn_mask: Optional[np.ndarray],
+    prefix_len: int,
+    kv_k: np.ndarray,
+    kv_v: np.ndarray,
+    logits_last_only: bool,
+    out_hidden: Optional[np.ndarray],
+    out_logits: Optional[np.ndarray],
+    *,
+    _fn: Any = None,
+) -> int:
+    """Run forward pass on a persistent `NexusNxqShadowRunnerHandle*`."""
+    if not handle:
+        return -4
+    fn = _fn
+    if fn is None:
+        lib = _get_core_lib()
+        fn = getattr(lib, "nexus_nxq_shadow_forward_handle_f32", None) if lib is not None else None
+        if fn is None:
+            return -4
+    return int(
+        fn(
+            ctypes.c_void_p(int(handle)),
+            _ptr_or_null(token_ids),
+            _ptr_or_null(x_in_f32),
+            int(M),
+            _ptr_or_null(pos_ids),
+            _ptr_or_null(attn_mask),
+            int(prefix_len),
+            _ptr_or_null(kv_k),
+            _ptr_or_null(kv_v),
+            1 if logits_last_only else 0,
+            _ptr_or_null(out_hidden),
+            _ptr_or_null(out_logits),
+        )
+    )
+
+
+def nxq_shadow_draft_tree_f32(
+    handle: int,
+    root_token: int,
+    prefix_len: int,
+    d1_len: int,
+    d2_len: int,
+    kv_k: np.ndarray,
+    kv_v: np.ndarray,
+    *,
+    _fn: Any = None,
+) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Draft a depth-2 NXQ speculative tree `(tokens, parents, depths)` in 2 native calls."""
+    if not handle or int(d1_len) <= 0:
+        return None
+    fn = _fn
+    if fn is None:
+        lib = _get_core_lib()
+        fn = getattr(lib, "nexus_nxq_shadow_draft_tree_f32", None) if lib is not None else None
+        if fn is None:
+            return None
+    max_nodes = 1 + int(d1_len) + max(0, int(d2_len))
+    out_toks = np.empty(max_nodes, dtype=np.int32)
+    out_pars = np.empty(max_nodes, dtype=np.int32)
+    out_deps = np.empty(max_nodes, dtype=np.int32)
+    n_nodes_c = ctypes.c_uint32(0)
+    rc = int(
+        fn(
+            ctypes.c_void_p(int(handle)),
+            int(root_token),
+            int(prefix_len),
+            int(d1_len),
+            max(0, int(d2_len)),
+            _ptr_or_null(kv_k),
+            _ptr_or_null(kv_v),
+            out_toks.ctypes.data,
+            out_pars.ctypes.data,
+            out_deps.ctypes.data,
+            ctypes.byref(n_nodes_c),
+        )
+    )
+    if rc != 0:
+        return None
+    n = int(n_nodes_c.value)
+    return out_toks[:n], out_pars[:n], out_deps[:n]
+
+
+class NxqShadowRunner:
+    """RAII wrapper around persistent `NexusNxqShadowRunnerHandle*`."""
+
+    def __init__(
+        self,
+        layers_desc: Any,
+        num_layers: int,
+        embed_weight_f32: Optional[np.ndarray],
+        final_norm_f32: Optional[np.ndarray],
+        lm_head_f32: Optional[np.ndarray],
+        lm_head_nxq: Any,
+        lm_head_qtype: int,
+        lm_head_outliers: Any,
+        vocab_size: int,
+        hidden_dim: int,
+        inter_dim: int,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        rms_eps: float,
+        rope_theta: float,
+        max_seq: int,
+        *,
+        keepalive: Optional[list[Any]] = None,
+    ) -> None:
+        if isinstance(layers_desc, Sequence) and not isinstance(layers_desc, ctypes.Array):
+            layers_arr = (NexusNxqShadowLayerDescC * int(num_layers))(*layers_desc)
+        else:
+            layers_arr = layers_desc
+        self._layers_arr = layers_arr
+        self._embed_f32 = embed_weight_f32
+        self._final_norm_f32 = final_norm_f32
+        self._lm_head_f32 = lm_head_f32
+        self._lm_head_nxq = lm_head_nxq
+        self._lm_head_outliers = lm_head_outliers
+        self._keepalive: list[Any] = list(keepalive) if keepalive is not None else []
+        self.max_seq = int(max_seq)
+        self.vocab_size = int(vocab_size)
+        self.hidden_dim = int(hidden_dim)
+        lib = _get_core_lib()
+        self._lib_gen = _CORE_LIB_GEN
+        self._fn_fwd = getattr(lib, "nexus_nxq_shadow_forward_handle_f32", None) if lib is not None else None
+        self._fn_draft = getattr(lib, "nexus_nxq_shadow_draft_tree_f32", None) if lib is not None else None
+        self._fn_destroy = getattr(lib, "nexus_nxq_shadow_destroy", None) if lib is not None else None
+        self._handle: int = nxq_shadow_create(
+            layers_arr,
+            num_layers,
+            embed_weight_f32,
+            final_norm_f32,
+            lm_head_f32,
+            lm_head_nxq,
+            lm_head_qtype,
+            lm_head_outliers,
+            vocab_size,
+            hidden_dim,
+            inter_dim,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            rms_eps,
+            rope_theta,
+            max_seq,
+        )
+
+    @property
+    def handle(self) -> int:
+        return self._handle
+
+    @property
+    def valid(self) -> bool:
+        return bool(self._handle)
+
+    def forward_handle_f32(
+        self,
+        token_ids: Optional[np.ndarray],
+        x_in_f32: Optional[np.ndarray],
+        M: int,
+        pos_ids: Optional[np.ndarray],
+        attn_mask: Optional[np.ndarray],
+        prefix_len: int,
+        kv_k: np.ndarray,
+        kv_v: np.ndarray,
+        logits_last_only: bool,
+        out_hidden: Optional[np.ndarray],
+        out_logits: Optional[np.ndarray],
+    ) -> int:
+        return nxq_shadow_forward_handle_f32(
+            self._handle,
+            token_ids,
+            x_in_f32,
+            M,
+            pos_ids,
+            attn_mask,
+            prefix_len,
+            kv_k,
+            kv_v,
+            logits_last_only,
+            out_hidden,
+            out_logits,
+            _fn=self._fn_fwd,
+        )
+
+    def draft_tree_f32(
+        self,
+        root_token: int,
+        prefix_len: int,
+        d1_len: int,
+        d2_len: int,
+        kv_k: np.ndarray,
+        kv_v: np.ndarray,
+    ) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        return nxq_shadow_draft_tree_f32(
+            self._handle,
+            root_token,
+            prefix_len,
+            d1_len,
+            d2_len,
+            kv_k,
+            kv_v,
+            _fn=self._fn_draft,
+        )
+
+    def close(self) -> None:
+        h = self._handle
+        if h:
+            self._handle = 0
+            if self._fn_destroy is not None:
+                self._fn_destroy(ctypes.c_void_p(int(h)))
+            else:
+                nxq_shadow_destroy(h)
+
+    def __enter__(self) -> "NxqShadowRunner":
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def nxar_quant_encode(
+    data: bytes | bytearray | memoryview | np.ndarray,
+    qtype: int,
+    enc_flags: int = 0,
+) -> Optional[bytes]:
+    """Encode quantized weight blocks with NXAR-Q (`NXAQ3101`).
+
+    Returns compressed `bytes` if strictly smaller than `data`, or `None` on
+    `RAW_BYPASS` (0 B bloat), unsupported qtype, or unavailable native codec.
+    """
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_nxar_quant_encode", None) if lib is not None else None
+    if fn is None:
+        return None
+    src = _as_readonly_u8(data)
+    nbytes = int(src.size)
+    if nbytes == 0:
+        return None
+    out_cap = nbytes + 64
+    out_buf = np.empty(out_cap, dtype=np.uint8)
+    rc = int(fn(src.ctypes.data, nbytes, int(qtype), out_buf.ctypes.data, out_cap, int(enc_flags)))
+    if rc <= 0:
+        return None
+    return out_buf[:rc].tobytes()
+
+
+def nxar_quant_decode(
+    data: bytes | bytearray | memoryview | np.ndarray,
+    expected_qtype: int,
+    out_nbytes: Optional[int] = None,
+    verify_crc: bool = True,
+) -> bytes:
+    """Decode an `NXAQ3101` blob back to exact original quantized weight bytes."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_nxar_quant_decode", None) if lib is not None else None
+    if fn is None:
+        raise RuntimeError("nexus_nxar_quant_decode is not available")
+    src = _as_readonly_u8(data)
+    src_bytes = int(src.size)
+    if out_nbytes is None:
+        if src_bytes < _NXAQ_HDR_V48_SIZE:
+            raise ValueError(f"NXAQ3101 buffer too short: {src_bytes} bytes")
+        hdr = src[:_NXAQ_HDR_V48_SIZE].tobytes()
+        if hdr[:8] != _NXAQ_MAGIC_V48:
+            raise ValueError(f"Invalid NXAQ3101 magic: {hdr[:8]!r}")
+        qt = int(hdr[8])
+        bsz = _NXAQ_BLOCK_SIZES.get(qt)
+        if bsz is None:
+            raise ValueError(f"Unsupported NXAQ3101 qtype={qt}")
+        num_blocks = int(struct.unpack_from("<I", hdr, 16)[0])
+        cap = num_blocks * bsz
+    else:
+        cap = max(0, int(out_nbytes))
+    out_buf = np.empty(max(1, cap), dtype=np.uint8)
+    out_c = ctypes.c_uint64(0)
+    rc = int(
+        fn(
+            src.ctypes.data,
+            src_bytes,
+            int(expected_qtype),
+            out_buf.ctypes.data,
+            cap,
+            ctypes.byref(out_c),
+            1 if verify_crc else 0,
+        )
+    )
+    if rc != 0:
+        raise ValueError(f"nexus_nxar_quant_decode failed rc={rc}")
+    return out_buf[: int(out_c.value)].tobytes()
+
+
+def wire_pack_f32(
+    x: np.ndarray,
+    mode_id: int,
+    prev: Optional[np.ndarray] = None,
+    delta_rms_thresh: float = 0.05,
+    seq_id: int = 0,
+    key: Optional[bytes | bytearray | memoryview | np.ndarray] = None,
+) -> Optional[tuple[bytes, int]]:
+    """Pack a 1D/2D FP32 activation into an authenticated `NXAC` wire packet."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_wire_pack_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    arr = np.ascontiguousarray(x, dtype=np.float32)
+    if arr.ndim == 1:
+        arr2 = arr.reshape(1, -1)
+    elif arr.ndim == 2:
+        arr2 = arr
+    else:
+        raise ValueError(f"wire_pack_f32 expects 1D or 2D array, got {arr.shape}")
+    rows, cols = int(arr2.shape[0]), int(arr2.shape[1])
+    prev_arr: Optional[np.ndarray] = None
+    if prev is not None:
+        prev_arr = np.ascontiguousarray(prev, dtype=np.float32).reshape(rows, cols)
+    key_u8 = _as_readonly_u8(key) if key is not None else None
+    if key_u8 is not None and int(key_u8.size) != 32:
+        raise ValueError(f"wire_pack_f32 key must be 32 bytes, got {key_u8.size}")
+    n_groups = (cols + 31) // 32
+    n_blocks = rows * n_groups
+    out_cap = max(256, rows * cols * 4 + n_blocks * 20 + 256)
+    out_buf = np.empty(out_cap, dtype=np.uint8)
+    out_bytes = ctypes.c_uint64(0)
+    out_flags = ctypes.c_uint32(0)
+    rc = int(
+        fn(
+            arr2.ctypes.data,
+            prev_arr.ctypes.data if prev_arr is not None else 0,
+            rows,
+            cols,
+            int(mode_id),
+            float(delta_rms_thresh),
+            int(seq_id) & 0xFFFFFFFFFFFFFFFF,
+            key_u8.ctypes.data if key_u8 is not None else 0,
+            out_buf.ctypes.data,
+            out_cap,
+            ctypes.byref(out_bytes),
+            ctypes.byref(out_flags),
+        )
+    )
+    if rc != 0:
+        return None
+    return out_buf[: int(out_bytes.value)].tobytes(), int(out_flags.value)
+
+
+def wire_unpack_f32(
+    pkt: bytes | bytearray | memoryview | np.ndarray,
+    prev: Optional[np.ndarray] = None,
+    key: Optional[bytes | bytearray | memoryview | np.ndarray] = None,
+    max_rows: int = 0,
+    max_cols: int = 0,
+) -> Optional[tuple[np.ndarray, int, int, int]]:
+    """Unpack & MAC-verify an `NXAC` wire packet into `(arr_f32, mode_id, seq_id, flags)`.
+
+    Returns `None` only when native library lacks `nexus_wire_unpack_f32`.
+    Raises `ValueError` on MAC mismatch, corruption, or any non-zero C error code.
+    """
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_wire_unpack_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    src = _as_readonly_u8(pkt)
+    pkt_bytes = int(src.size)
+    if max_rows > 0 and max_cols > 0:
+        mr, mc = int(max_rows), int(max_cols)
+    elif pkt_bytes >= 40:
+        hdr_r, hdr_c = struct.unpack_from("<II", src[:16].tobytes(), 8)
+        if hdr_r > 0 and hdr_c > 0 and (int(hdr_r) * int(hdr_c)) <= (64 * 1024 * 1024):
+            mr, mc = int(hdr_r), int(hdr_c)
+        else:
+            mr, mc = 1, 1
+    else:
+        mr, mc = 1, 1
+    out_arr = np.empty((mr, mc), dtype=np.float32)
+    prev_arr = np.ascontiguousarray(prev, dtype=np.float32) if prev is not None else None
+    key_u8 = _as_readonly_u8(key) if key is not None else None
+    if key_u8 is not None and int(key_u8.size) != 32:
+        raise ValueError(f"wire_unpack_f32 key must be 32 bytes, got {key_u8.size}")
+    o_rows = ctypes.c_uint32(0)
+    o_cols = ctypes.c_uint32(0)
+    o_mode = ctypes.c_uint32(0)
+    o_seq = ctypes.c_uint64(0)
+    o_flags = ctypes.c_uint32(0)
+    rc = int(
+        fn(
+            src.ctypes.data,
+            pkt_bytes,
+            prev_arr.ctypes.data if prev_arr is not None else 0,
+            key_u8.ctypes.data if key_u8 is not None else 0,
+            out_arr.ctypes.data,
+            mr,
+            mc,
+            ctypes.byref(o_rows),
+            ctypes.byref(o_cols),
+            ctypes.byref(o_mode),
+            ctypes.byref(o_seq),
+            ctypes.byref(o_flags),
+        )
+    )
+    if rc != 0:
+        raise ValueError(f"nexus_wire_unpack_f32 failed rc={rc}")
+    r = int(o_rows.value)
+    c = int(o_cols.value)
+    if r == mr and c == mc:
+        res = out_arr
+    else:
+        res = np.ascontiguousarray(out_arr.ravel()[: r * c].reshape(r, c))
+    return res, int(o_mode.value), int(o_seq.value), int(o_flags.value)
+
+
+def ssm_spec_enable_ring_slots(handle: int, num_slots: int, max_ring_bytes: int) -> int:
+    """Enable O(1) ring-slot SSM state buffering on a native `NexusSsmSpecHandle*`."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_ssm_spec_enable_ring_slots", None) if lib is not None else None
+    if not handle or fn is None:
+        return -1
+    return int(fn(ctypes.c_void_p(int(handle)), int(num_slots), int(max_ring_bytes)))
+
+
+def ssm_spec_wave_deltanet_f32(
+    handle: int,
+    layer_idx: int,
+    x_qkv_in: np.ndarray,
+    conv_w: Optional[np.ndarray],
+    alpha: np.ndarray,
+    beta: np.ndarray,
+    num_heads: int,
+    d_k: int,
+    d_v: int,
+    parents: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
+    """Run a ring-slot Gated DeltaNet speculative wave over `T` tokens/tree nodes."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_ssm_spec_wave_deltanet_f32", None) if lib is not None else None
+    if not handle or fn is None:
+        return None
+    xq = np.ascontiguousarray(x_qkv_in, dtype=np.float32)
+    T = int(xq.shape[0])
+    qkv_dim = int(xq.shape[1]) if xq.ndim >= 2 else int(xq.size)
+    cw_arr: Optional[np.ndarray] = None
+    cw_width = 0
+    if conv_w is not None:
+        cw_arr = np.ascontiguousarray(conv_w, dtype=np.float32)
+        cw_width = int(cw_arr.shape[-1]) if cw_arr.ndim >= 2 else int(cw_arr.size)
+    a_arr = np.ascontiguousarray(alpha, dtype=np.float32)
+    b_arr = np.ascontiguousarray(beta, dtype=np.float32)
+    p_arr = np.ascontiguousarray(parents, dtype=np.int32) if parents is not None else None
+    out_y = np.empty((T, int(num_heads), int(d_v)), dtype=np.float32)
+    rc = int(
+        fn(
+            ctypes.c_void_p(int(handle)),
+            int(layer_idx),
+            T,
+            p_arr.ctypes.data if p_arr is not None else 0,
+            xq.ctypes.data,
+            qkv_dim,
+            cw_arr.ctypes.data if cw_arr is not None else 0,
+            cw_width,
+            a_arr.ctypes.data,
+            b_arr.ctypes.data,
+            int(num_heads),
+            int(d_k),
+            int(d_v),
+            out_y.ctypes.data,
+        )
+    )
+    return out_y if rc == 0 else None
+
+
+def ssm_spec_commit_slot(handle: int, accepted_node_idx: int) -> int:
+    """Commit accepted ring slot index (`<0` keeps active slot unchanged in O(1))."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_ssm_spec_commit_slot", None) if lib is not None else None
+    if not handle or fn is None:
+        return -1
+    return int(fn(ctypes.c_void_p(int(handle)), int(accepted_node_idx)))
+
+
+_HYBRID_FN_GEN: int = -1
+_FN_HC_PRE_RMSNORM: Any = None
+_FN_HC_POST_MIX_MEAN: Any = None
+_FN_DELTANET_FWD: Any = None
+_FN_MOE_FFN: Any = None
+
+
+def _refresh_hybrid_fns() -> None:
+    global _HYBRID_FN_GEN, _FN_HC_PRE_RMSNORM, _FN_HC_POST_MIX_MEAN, _FN_DELTANET_FWD, _FN_MOE_FFN
+    lib = _get_core_lib()
+    if _HYBRID_FN_GEN == _CORE_LIB_GEN:
+        return
+    if lib is not None:
+        _FN_HC_PRE_RMSNORM = getattr(lib, "nexus_hc_pre_rmsnorm_f32", None)
+        _FN_HC_POST_MIX_MEAN = getattr(lib, "nexus_hc_post_mix_mean_f32", None)
+        _FN_DELTANET_FWD = getattr(lib, "nexus_deltanet_forward_f32", None)
+        _FN_MOE_FFN = getattr(lib, "nexus_moe_ffn_f32", None)
+    else:
+        _FN_HC_PRE_RMSNORM = None
+        _FN_HC_POST_MIX_MEAN = None
+        _FN_DELTANET_FWD = None
+        _FN_MOE_FFN = None
+    _HYBRID_FN_GEN = _CORE_LIB_GEN
+
+
+def _ensure_f32_c(arr: np.ndarray) -> np.ndarray:
+    if arr.dtype == np.float32 and arr.flags.c_contiguous:
+        return arr
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
+
+def hc_pre_rmsnorm_f32(
+    streams_tcd: np.ndarray,
+    alpha_c: np.ndarray,
+    norm_w_d: Optional[np.ndarray],
+    rms_eps: float = 1e-5,
+) -> Optional[np.ndarray]:
+    """Fused HC pre-mix + RMSNorm: `[T, C, D]` -> `[T, D]`."""
+    if _HYBRID_FN_GEN != _CORE_LIB_GEN:
+        _refresh_hybrid_fns()
+    fn = _FN_HC_PRE_RMSNORM
+    if fn is None:
+        return None
+    s = _ensure_f32_c(streams_tcd)
+    a = _ensure_f32_c(alpha_c)
+    nw = _ensure_f32_c(norm_w_d) if norm_w_d is not None else None
+    T, C, D = s.shape
+    out = np.empty((T, D), dtype=np.float32)
+    rc = fn(s.ctypes.data, a.ctypes.data, nw.ctypes.data if nw is not None else 0, T, C, D, float(rms_eps), out.ctypes.data)
+    return out if rc == 0 else None
+
+
+def hc_post_mix_mean_f32(
+    streams_tcd: np.ndarray,
+    layer_out_td: np.ndarray,
+    beta_c: np.ndarray,
+    h_res_cc: np.ndarray,
+    want_mean: bool = True,
+) -> Optional[tuple[np.ndarray, Optional[np.ndarray]]]:
+    """Fused HC post-mix + optional mean: returns `(out_streams_tcd, out_mean_td | None)`."""
+    if _HYBRID_FN_GEN != _CORE_LIB_GEN:
+        _refresh_hybrid_fns()
+    fn = _FN_HC_POST_MIX_MEAN
+    if fn is None:
+        return None
+    s = _ensure_f32_c(streams_tcd)
+    lo = _ensure_f32_c(layer_out_td)
+    b = _ensure_f32_c(beta_c)
+    hr = _ensure_f32_c(h_res_cc)
+    T, C, D = s.shape
+    out_s = np.empty((T, C, D), dtype=np.float32)
+    out_m = np.empty((T, D), dtype=np.float32) if want_mean else None
+    rc = fn(
+        s.ctypes.data,
+        lo.ctypes.data,
+        b.ctypes.data,
+        hr.ctypes.data,
+        T,
+        C,
+        D,
+        out_s.ctypes.data,
+        out_m.ctypes.data if out_m is not None else 0,
+    )
+    if rc != 0:
+        return None
+    return out_s, out_m
+
+
+def deltanet_forward_f32(
+    x_td: np.ndarray,
+    num_heads: int,
+    d_k: int,
+    d_v: int,
+    w_fused: np.ndarray,
+    conv_w: Optional[np.ndarray],
+    conv_state: Optional[np.ndarray],
+    s_state: np.ndarray,
+    a_log: Optional[np.ndarray] = None,
+    dt_bias: Optional[np.ndarray] = None,
+    norm_w: Optional[np.ndarray] = None,
+    rms_eps: float = 1e-5,
+    w_out: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
+    """Fused native Gated DeltaNet forward `[T, H]` -> `[T, H]` (updates `conv_state` & `s_state` in place)."""
+    if w_out is None:
+        raise ValueError("deltanet_forward_f32 requires w_out")
+    if _HYBRID_FN_GEN != _CORE_LIB_GEN:
+        _refresh_hybrid_fns()
+    fn = _FN_DELTANET_FWD
+    if fn is None:
+        return None
+    x = _ensure_f32_c(x_td)
+    T, H = x.shape
+    wf = _ensure_f32_c(w_fused)
+    wo = _ensure_f32_c(w_out)
+    cw_arr: Optional[np.ndarray] = None
+    cw_w = 0
+    cs_arr: Optional[np.ndarray] = None
+    if conv_w is not None and conv_state is not None:
+        cw_arr = _ensure_f32_c(conv_w)
+        cw_w = cw_arr.shape[-1]
+        cs_arr = _ensure_f32_c(conv_state)
+    st_arr = _ensure_f32_c(s_state)
+    al = _ensure_f32_c(a_log) if a_log is not None else None
+    db = _ensure_f32_c(dt_bias) if dt_bias is not None else None
+    nw = _ensure_f32_c(norm_w) if norm_w is not None else None
+    out = np.empty((T, H), dtype=np.float32)
+    rc = fn(
+        x.ctypes.data,
+        T,
+        H,
+        int(num_heads),
+        int(d_k),
+        int(d_v),
+        wf.ctypes.data,
+        cw_w,
+        cw_arr.ctypes.data if cw_arr is not None else 0,
+        cs_arr.ctypes.data if cs_arr is not None else 0,
+        st_arr.ctypes.data,
+        al.ctypes.data if al is not None else 0,
+        db.ctypes.data if db is not None else 0,
+        nw.ctypes.data if nw is not None else 0,
+        float(rms_eps),
+        wo.ctypes.data,
+        out.ctypes.data,
+    )
+    if rc != 0:
+        return None
+    if st_arr is not s_state:
+        s_state[...] = st_arr
+    if cs_arr is not None and conv_state is not None and cs_arr is not conv_state:
+        conv_state[...] = cs_arr
+    return out
+
+
+def moe_ffn_f32(
+    x_th: np.ndarray,
+    top_k: int,
+    w_router_eh: np.ndarray,
+    w_gate_eih: np.ndarray,
+    w_up_eih: np.ndarray,
+    w_down_ehi: np.ndarray,
+    w_sh_gate: Optional[np.ndarray] = None,
+    w_sh_up: Optional[np.ndarray] = None,
+    w_sh_down: Optional[np.ndarray] = None,
+    norm_topk_prob: bool = True,
+) -> Optional[np.ndarray]:
+    """Fused native sparse top-k MoE FFN `[T, H]` -> `[T, H]`."""
+    if _HYBRID_FN_GEN != _CORE_LIB_GEN:
+        _refresh_hybrid_fns()
+    fn = _FN_MOE_FFN
+    if fn is None:
+        return None
+    x = _ensure_f32_c(x_th)
+    T, H = x.shape
+    wr = _ensure_f32_c(w_router_eh)
+    wg = _ensure_f32_c(w_gate_eih)
+    wu = _ensure_f32_c(w_up_eih)
+    wd = _ensure_f32_c(w_down_ehi)
+    num_experts = wg.shape[0]
+    inter_dim = wg.shape[1]
+    sg = _ensure_f32_c(w_sh_gate) if w_sh_gate is not None else None
+    su = _ensure_f32_c(w_sh_up) if w_sh_up is not None else None
+    sd = _ensure_f32_c(w_sh_down) if w_sh_down is not None else None
+    sh_inter = sg.shape[0] if (sg is not None and su is not None and sd is not None) else 0
+    out = np.empty((T, H), dtype=np.float32)
+    rc = fn(
+        x.ctypes.data,
+        T,
+        H,
+        num_experts,
+        int(top_k),
+        inter_dim,
+        wr.ctypes.data,
+        wg.ctypes.data,
+        wu.ctypes.data,
+        wd.ctypes.data,
+        sg.ctypes.data if sh_inter > 0 and sg is not None else 0,
+        su.ctypes.data if sh_inter > 0 and su is not None else 0,
+        sd.ctypes.data if sh_inter > 0 and sd is not None else 0,
+        sh_inter,
+        1 if norm_topk_prob else 0,
+        out.ctypes.data,
+    )
+    return out if rc == 0 else None
+
+
+def taylor_forecast_add_f32(
+    base: np.ndarray,
+    d0: np.ndarray,
+    d1: Optional[np.ndarray] = None,
+    d2: Optional[np.ndarray] = None,
+    d3: Optional[np.ndarray] = None,
+    c1: float = 0.0,
+    c2: float = 0.0,
+    c3: float = 0.0,
+) -> Optional[np.ndarray]:
+    """SIMD Taylor forecast: `base + d0 + c1*d1 + c2*d2 + c3*d3` (returns `None` on non-finite or error)."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_taylor_forecast_add_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    b = np.ascontiguousarray(base, dtype=np.float32)
+    a0 = np.ascontiguousarray(d0, dtype=np.float32)
+    a1 = np.ascontiguousarray(d1, dtype=np.float32) if d1 is not None else None
+    a2 = np.ascontiguousarray(d2, dtype=np.float32) if d2 is not None else None
+    a3 = np.ascontiguousarray(d3, dtype=np.float32) if d3 is not None else None
+    out = np.empty_like(b)
+    rc = int(
+        fn(
+            b.ctypes.data,
+            a0.ctypes.data,
+            a1.ctypes.data if a1 is not None else 0,
+            a2.ctypes.data if a2 is not None else 0,
+            a3.ctypes.data if a3 is not None else 0,
+            float(c1),
+            float(c2),
+            float(c3),
+            int(b.size),
+            out.ctypes.data,
+        )
+    )
+    return out if rc == 0 else None
+
+
+def diffusion_drift_gate_f32(
+    cur: np.ndarray,
+    prev: np.ndarray,
+    prev_vel: Optional[np.ndarray] = None,
+    dt: float = 1.0,
+) -> Optional[tuple[float, float]]:
+    """Compute `(l1_diff, l1_accel)` for diffusion drift gating via SIMD."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_diffusion_drift_gate_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    c = np.ascontiguousarray(cur, dtype=np.float32)
+    p = np.ascontiguousarray(prev, dtype=np.float32)
+    pv = np.ascontiguousarray(prev_vel, dtype=np.float32) if prev_vel is not None else None
+    l1_d = ctypes.c_double(0.0)
+    l1_a = ctypes.c_double(0.0)
+    rc = int(
+        fn(
+            c.ctypes.data,
+            p.ctypes.data,
+            pv.ctypes.data if pv is not None else 0,
+            float(dt),
+            int(c.size),
+            ctypes.byref(l1_d),
+            ctypes.byref(l1_a),
+        )
+    )
+    if rc != 0:
+        return None
+    return float(l1_d.value), float(l1_a.value)
+
+
+def cache3d_classify_bf16_f32(
+    cur_bf16: np.ndarray,
+    prev_bf16: np.ndarray,
+    tile_bounds: np.ndarray,
+    static_thresh: float,
+    linear_thresh: float,
+) -> Optional[np.ndarray]:
+    """Classify BF16 `[B, C, T, H, W]` tiles into `{0=static, 1=linear, 2=dynamic}`."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_cache3d_classify_bf16_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    c = np.ascontiguousarray(cur_bf16, dtype=np.uint16)
+    p = np.ascontiguousarray(prev_bf16, dtype=np.uint16)
+    tb = np.ascontiguousarray(tile_bounds, dtype=np.int32)
+    B, C, T, H, W = (int(x) for x in c.shape)
+    num_tiles = int(tb.shape[0])
+    out_cls = np.empty(num_tiles, dtype=np.int32)
+    rc = int(
+        fn(
+            c.ctypes.data,
+            p.ctypes.data,
+            B, C, T, H, W,
+            tb.ctypes.data,
+            num_tiles,
+            float(static_thresh),
+            float(linear_thresh),
+            out_cls.ctypes.data,
+        )
+    )
+    return out_cls if rc == 0 else None
+
+
+def cache3d_forecast_bf16_f32(
+    k0_bf16: np.ndarray,
+    k1_bf16: Optional[np.ndarray],
+    k2_bf16: Optional[np.ndarray],
+    c1: float,
+    c2: float,
+    tile_bounds: np.ndarray,
+    tile_classes: np.ndarray,
+) -> Optional[np.ndarray]:
+    """Tiled BF16 Cache3D Taylor forecast -> FP32 `[B, C, T, H, W]`."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_cache3d_forecast_bf16_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    k0 = np.ascontiguousarray(k0_bf16, dtype=np.uint16)
+    k1 = np.ascontiguousarray(k1_bf16, dtype=np.uint16) if k1_bf16 is not None else None
+    k2 = np.ascontiguousarray(k2_bf16, dtype=np.uint16) if k2_bf16 is not None else None
+    tb = np.ascontiguousarray(tile_bounds, dtype=np.int32)
+    tc = np.ascontiguousarray(tile_classes, dtype=np.int32)
+    B, C, T, H, W = (int(x) for x in k0.shape)
+    num_tiles = int(tb.shape[0])
+    out_f32 = np.empty(k0.shape, dtype=np.float32)
+    rc = int(
+        fn(
+            k0.ctypes.data,
+            k1.ctypes.data if k1 is not None else 0,
+            k2.ctypes.data if k2 is not None else 0,
+            float(c1),
+            float(c2),
+            B, C, T, H, W,
+            tb.ctypes.data,
+            tc.ctypes.data,
+            num_tiles,
+            out_f32.ctypes.data,
+        )
+    )
+    return out_f32 if rc == 0 else None
+
+
+def visionzip_compress_f32(
+    tokens_bnd: np.ndarray,
+    k_dom: int,
+    k_ctx: int,
+    scores_bn: Optional[np.ndarray] = None,
+    preserve_cls: bool = True,
+) -> Optional[np.ndarray]:
+    """Compress `[B, N, D]` visual tokens via native VisionZip dominant + contextual merge."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_visionzip_compress_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    tok = np.ascontiguousarray(tokens_bnd, dtype=np.float32)
+    B, N, D = int(tok.shape[0]), int(tok.shape[1]), int(tok.shape[2])
+    eff_dom = min(max(0, int(k_dom)), N)
+    eff_ctx = min(max(0, int(k_ctx)), N - eff_dom)
+    M = eff_dom + eff_ctx
+    sc = np.ascontiguousarray(scores_bn, dtype=np.float32) if scores_bn is not None else None
+    out = np.empty((B, M, D), dtype=np.float32)
+    rc = int(
+        fn(
+            tok.ctypes.data,
+            sc.ctypes.data if sc is not None else 0,
+            B, N, D,
+            int(k_dom),
+            int(k_ctx),
+            1 if preserve_cls else 0,
+            out.ctypes.data,
+        )
+    )
+    return out if rc == 0 else None
+
+
+def fastv_prune_f32(
+    tokens_bnd: np.ndarray,
+    attn_bn: np.ndarray,
+    k_keep: int,
+    preserve_prefix: int = 1,
+    preserve_tail: int = 0,
+) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """Prune `[B, N, D]` visual tokens by attention salience -> `(out_bkd, indices_bk)`."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_fastv_prune_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    tok = np.ascontiguousarray(tokens_bnd, dtype=np.float32)
+    att = np.ascontiguousarray(attn_bn, dtype=np.float32)
+    B, N, D = int(tok.shape[0]), int(tok.shape[1]), int(tok.shape[2])
+    eff_k = min(max(1, int(k_keep)), N)
+    out = np.empty((B, eff_k, D), dtype=np.float32)
+    idx = np.empty((B, eff_k), dtype=np.int32)
+    rc = int(
+        fn(
+            tok.ctypes.data,
+            att.ctypes.data,
+            B, N, D,
+            int(k_keep),
+            int(preserve_prefix),
+            int(preserve_tail),
+            out.ctypes.data,
+            idx.ctypes.data,
+        )
+    )
+    return (out, idx) if rc == 0 else None
+
+
+def tome_hierarchical_merge_f32(
+    tokens_bnd: np.ndarray,
+    stage_targets: Sequence[int] | np.ndarray,
+) -> Optional[np.ndarray]:
+    """Hierarchical multi-stage ToMe token merging `[B, N, D]` -> `[B, M, D]`."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_tome_hierarchical_merge_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    tok = np.ascontiguousarray(tokens_bnd, dtype=np.float32)
+    st = np.ascontiguousarray(stage_targets, dtype=np.uint32).ravel()
+    if st.size == 0:
+        return tok.copy()
+    B, N, D = int(tok.shape[0]), int(tok.shape[1]), int(tok.shape[2])
+    out_buf = np.empty((B, N, D), dtype=np.float32)
+    out_m = ctypes.c_uint32(0)
+    rc = int(
+        fn(
+            tok.ctypes.data,
+            B, N, D,
+            st.ctypes.data,
+            int(st.size),
+            out_buf.ctypes.data,
+            ctypes.byref(out_m),
+        )
+    )
+    if rc != 0:
+        return None
+    m = int(out_m.value)
+    return np.ascontiguousarray(out_buf.ravel()[: B * m * D].reshape(B, m, D))
+
+
+def temporal_dedup_pack_f32(
+    frames_btnd: np.ndarray,
+    sim_thresh: float,
+    max_skip: int,
+    pack_tokens: bool = True,
+) -> Optional[tuple[np.ndarray, Optional[np.ndarray], np.ndarray, int]]:
+    """Fused temporal dedup + token packing -> `(keep_mask_btn, packed | None, kept_per_batch, total_kept)`."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_temporal_dedup_pack_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    fr = np.ascontiguousarray(frames_btnd, dtype=np.float32)
+    B, T, N, D = int(fr.shape[0]), int(fr.shape[1]), int(fr.shape[2]), int(fr.shape[3])
+    mask = np.empty((B, T, N), dtype=np.uint8)
+    packed = np.empty((B * T * N, D), dtype=np.float32) if pack_tokens else None
+    kept_b = np.empty(B, dtype=np.uint32)
+    total_k = ctypes.c_uint64(0)
+    rc = int(
+        fn(
+            fr.ctypes.data,
+            B, T, N, D,
+            float(sim_thresh),
+            int(max_skip),
+            mask.ctypes.data,
+            packed.ctypes.data if packed is not None else 0,
+            kept_b.ctypes.data,
+            ctypes.byref(total_k),
+        )
+    )
+    if rc != 0:
+        return None
+    tk = int(total_k.value)
+    packed_out = np.ascontiguousarray(packed[:tk]) if packed is not None else None
+    return mask.astype(bool), packed_out, kept_b, tk
+
+
+def video_select_keyframes_f32(
+    frames_tnd: np.ndarray,
+    sim_thresh: float,
+    max_gap: int,
+) -> Optional[np.ndarray]:
+    """Select video keyframes `[T, N, D]` in a single native SIMD pass."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_video_select_keyframes_f32", None) if lib is not None else None
+    if fn is None:
+        return None
+    fr = np.ascontiguousarray(frames_tnd, dtype=np.float32)
+    T, N, D = int(fr.shape[0]), int(fr.shape[1]), int(fr.shape[2])
+    out_idx = np.empty(max(1, T), dtype=np.int32)
+    out_n = ctypes.c_uint32(0)
+    rc = int(
+        fn(
+            fr.ctypes.data,
+            T, N, D,
+            float(sim_thresh),
+            int(max_gap),
+            out_idx.ctypes.data,
+            ctypes.byref(out_n),
+        )
+    )
+    if rc != 0:
+        return None
+    return out_idx[: int(out_n.value)].copy()

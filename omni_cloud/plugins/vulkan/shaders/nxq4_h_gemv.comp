@@ -1,0 +1,66 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint add_to_y;
+} pc;
+
+layout(std430, binding = 0) readonly buffer Weights { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer InputX  { float x_vals[]; };
+layout(std430, binding = 2) buffer OutputY          { float y_vals[]; };
+
+shared float partial[8];
+shared float lut4[16];
+
+uint read_byte(uint byte_off) {
+    uint w = w_words[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    if (lane < 16u) {
+        uint pk = (lane < 8u)
+            ? ((lane < 4u) ? 0xD0C2B198u : 0xFBF1E7DCu)
+            : ((lane < 12u) ? 0x24190F05u : 0x684F3E30u);
+        int s = int((pk >> ((lane & 3u) << 3u)) & 0xFFu);
+        if (s >= 128) s -= 256;
+        lut4[lane] = float(s);
+    }
+    barrier();
+
+    uint row = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    if (row >= pc.N || m >= pc.M) return;
+
+    uint nb = pc.K >> 5u;
+    uint row_base = row * nb * 18u;
+    uint x_base = m * pc.K;
+    float acc = 0.0;
+    for (uint b = lane; b < nb; b += 64u) {
+        uint bp = row_base + b * 18u;
+        uint d_bits = read_byte(bp) | (read_byte(bp + 1u) << 8u);
+        float d = unpackHalf2x16(d_bits).x * (1.0 / 38.2);
+        uint col0 = b << 5u;
+        float blk = 0.0;
+        for (uint j = 0u; j < 16u; ++j) {
+            uint q = read_byte(bp + 2u + j);
+            blk += lut4[q & 15u] * x_vals[x_base + col0 + j];
+            blk += lut4[q >> 4u] * x_vals[x_base + col0 + j + 16u];
+        }
+        acc += d * blk;
+    }
+    float total = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) partial[gl_SubgroupID] = total;
+    barrier();
+    if (lane == 0u) {
+        float sum = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[s];
+        uint yi = m * pc.N + row;
+        y_vals[yi] = (pc.add_to_y != 0u) ? (y_vals[yi] + sum) : sum;
+    }
+}

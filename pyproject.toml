@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexus-runtime"
-version = "47.0.0"
-description = "NEXUS v47.0 APOTHEOSIS — Universal zero-degradation heterogeneous inference runtime with fused C++20 NXQ QKV/SwiGLU/shadow-forward kernels (15 base + 3 ISA native TUs, GGML fused bridge), OpenCL Part38 fused Wave64 NXQ4_H/NXQ2_E8 Gate+Up+SwiGLU (zero spill), 8D E8 2-shell lattice NXQ2_E8 (qtype=43) & NXQ_MIX (qtype=44), Parseval-domain zero-dequant nxq2_e8_parseval paged & Disk-KV FlashAttention (mode 10/codec 23, 12.8x BW), elastic NXQ2_E8/NXQ_MIX NVMe streaming, lossless KL=0.0 B=2 tree speculative drafting, Rademacher+FWHT fwht_e8_delta SuperCluster wire compression with R=2 failover, embedded Studio 5-Proof Ceiling-Breaker Refutation Lab (zero-CDN), and zero-sleep E2E verification"
+version = "48.0.0"
+description = "NEXUS v48.0 OMNISCIENCE — Universal zero-degradation heterogeneous inference runtime with algebraic T-MAC E8 & out-of-line K-major NXQ fused QKV/SwiGLU/persistent shadow runner (15 base + 3 ISA native TUs, deep ggml-cpu graph patcher), OpenCL Part35/38 Wave64 zero-spill warmup & strict <=1.0x ParetoRoute/zero-copy M-split, upgraded CUDA/HIP/Vulkan/SYCL/Mock ABI v3 plugins, NXAR-Q lossless quant codec (0 B noise bypass), 4Q SIMD Parseval Disk-KV (causal/tail/pruned/tiered), O(1) Ring-Slot SSM & Two-Phase Break-Even speculation, sub-1ms hybrid kernels, 9 multimodal Diffusion/Vision SIMD kernels, zero-copy multi-slot ElasticModelHypervisor, native C++20 NXAC wire codec with keep-alive NXR2 TCP, and 8-Proof Studio Ceiling-Breaker Refutation Lab (zero-CDN)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

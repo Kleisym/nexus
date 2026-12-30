@@ -111,7 +111,7 @@ def _pack_weight_bytes(w_f32: np.ndarray, fmt: str) -> tuple[bytes, dict[str, An
     }
 
 
-def _linear_from_slab_slice(buf: bytes, meta: Mapping[str, Any], x2: np.ndarray) -> np.ndarray:
+def _linear_from_slab_slice(buf: bytes | memoryview, meta: Mapping[str, Any], x2: np.ndarray) -> np.ndarray:
     off = int(meta["offset"])
     nb = int(meta["nbytes"])
     rows = int(meta["rows"])
@@ -124,21 +124,129 @@ def _linear_from_slab_slice(buf: bytes, meta: Mapping[str, Any], x2: np.ndarray)
         u16 = np.frombuffer(buf, dtype=np.uint16, count=rows * cols, offset=off).reshape(rows, cols)
         w = _ffi.bf16_u16_to_f32(u16)
         return np.asarray(x2 @ w.T, dtype=np.float32)
-    raw = memoryview(buf)[off : off + nb]
+    raw = buf[off : off + nb] if isinstance(buf, memoryview) else memoryview(buf)[off : off + nb]
     if fmt in ("nxq4_h", "nxq2_h", "nxq2_e8"):
         qm_nxq = _ffi.NxqMatrix(
-            bytes(raw), rows, cols, int(meta["qtype"]), orig_cols=int(meta.get("orig_cols", cols))
+            raw, rows, cols, int(meta["qtype"]), orig_cols=int(meta.get("orig_cols", cols))
         )
         return np.asarray(qm_nxq.gemm(x2), dtype=np.float32)
     if fmt == "nxq_mix":
         qm_mix = _ffi.NxqMixMatrix(
-            bytes(raw), rows, cols, orig_cols=int(meta.get("orig_cols", cols))
+            raw, rows, cols, orig_cols=int(meta.get("orig_cols", cols))
         )
         return np.asarray(qm_mix.gemm(x2), dtype=np.float32)
     qm = _ffi.QuantMatrix(
-        bytes(raw), rows, cols, int(meta["qtype"]), orig_cols=int(meta.get("orig_cols", cols))
+        raw, rows, cols, int(meta["qtype"]), orig_cols=int(meta.get("orig_cols", cols))
     )
     return np.asarray(qm.gemm(x2), dtype=np.float32)
+
+
+def _ffn_swiglu_from_slab(
+    buf: bytes | memoryview,
+    g_meta: Mapping[str, Any],
+    u_meta: Mapping[str, Any],
+    x2: np.ndarray,
+) -> np.ndarray:
+    """Fused Gate+Up+SwiGLU directly over zero-copy NXQ slab slices when matching."""
+    fmt = str(g_meta["fmt"])
+    if (
+        fmt in ("nxq4_h", "nxq2_h", "nxq2_e8")
+        and str(u_meta["fmt"]) == fmt
+        and int(g_meta["qtype"]) == int(u_meta["qtype"])
+        and int(g_meta["cols"]) == int(u_meta["cols"])
+        and int(g_meta["rows"]) == int(u_meta["rows"])
+        and (int(g_meta["cols"]) % 32) == 0
+        and int(g_meta.get("orig_cols", g_meta["cols"])) == int(g_meta["cols"])
+        and x2.shape[1] == int(g_meta["cols"])
+    ):
+        mv = buf if isinstance(buf, memoryview) else memoryview(buf)
+        wg = mv[int(g_meta["offset"]) : int(g_meta["offset"]) + int(g_meta["nbytes"])]
+        wu = mv[int(u_meta["offset"]) : int(u_meta["offset"]) + int(u_meta["nbytes"])]
+        try:
+            y_gu, _act = _ffi.nxq_ffn_swiglu_f32(
+                wg, wu, int(g_meta["rows"]), int(g_meta["cols"]), int(g_meta["qtype"]), x2
+            )
+            return np.asarray(y_gu, dtype=np.float32)
+        except Exception:
+            pass
+    g = _linear_from_slab_slice(buf, g_meta, x2)
+    u = _linear_from_slab_slice(buf, u_meta, x2)
+    return _silu_f32(g) * u
+
+
+def _qkv_from_slab(
+    buf: bytes | memoryview,
+    qkv_meta: Mapping[str, Any],
+    q_dim: int,
+    kv_dim: int,
+    x2: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fused QKV projection over a zero-copy NXQ slab slice (1 shared FWHT32)."""
+    fmt = str(qkv_meta["fmt"])
+    cols = int(qkv_meta["cols"])
+    rows = int(qkv_meta["rows"])
+    if (
+        fmt in ("nxq4_h", "nxq2_h", "nxq2_e8")
+        and rows == (q_dim + 2 * kv_dim)
+        and (cols % 32) == 0
+        and int(qkv_meta.get("orig_cols", cols)) == cols
+        and x2.shape[1] == cols
+    ):
+        total_nb = int(qkv_meta["nbytes"])
+        row_bytes = total_nb // rows if (rows > 0 and (total_nb % rows) == 0) else 0
+        if row_bytes > 0:
+            mv = buf if isinstance(buf, memoryview) else memoryview(buf)
+            off = int(qkv_meta["offset"])
+            bq = q_dim * row_bytes
+            bk = kv_dim * row_bytes
+            wq = mv[off : off + bq]
+            wk = mv[off + bq : off + bq + bk]
+            wv = mv[off + bq + bk : off + total_nb]
+            try:
+                return _ffi.nxq_qkv_proj_f32(
+                    wq, wk, wv, q_dim, kv_dim, kv_dim, cols, int(qkv_meta["qtype"]), x2
+                )
+            except Exception:
+                pass
+    qkv = _linear_from_slab_slice(buf, qkv_meta, x2)
+    return qkv[:, :q_dim], qkv[:, q_dim : q_dim + kv_dim], qkv[:, q_dim + kv_dim :]
+
+
+class _FlatKvSlab:
+    """Pre-allocated growing flat `[L, H_kv, cap, D]` KV cache eliminating O(T^2) concatenates."""
+
+    def __init__(self, num_layers: int, num_kv_heads: int, head_dim: int, init_cap: int = 64) -> None:
+        self.num_layers = int(num_layers)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        self.cap = max(16, int(init_cap))
+        self.length = 0
+        self.k = np.empty((self.num_layers, self.num_kv_heads, self.cap, self.head_dim), dtype=np.float32)
+        self.v = np.empty_like(self.k)
+
+    def ensure_cap(self, needed: int) -> None:
+        if needed <= self.cap:
+            return
+        new_cap = self.cap
+        while new_cap < needed:
+            new_cap *= 2
+        nk = np.empty((self.num_layers, self.num_kv_heads, new_cap, self.head_dim), dtype=np.float32)
+        nv = np.empty_like(nk)
+        if self.length > 0:
+            nk[:, :, : self.length, :] = self.k[:, :, : self.length, :]
+            nv[:, :, : self.length, :] = self.v[:, :, : self.length, :]
+        self.k = nk
+        self.v = nv
+        self.cap = new_cap
+
+    def write(self, layer_idx: int, start: int, k_h: np.ndarray, v_h: np.ndarray) -> None:
+        m = int(k_h.shape[1])
+        self.ensure_cap(start + m)
+        self.k[layer_idx, :, start : start + m, :] = k_h
+        self.v[layer_idx, :, start : start + m, :] = v_h
+
+    def advance(self, delta: int) -> None:
+        self.length += int(delta)
 
 
 def _pack_named_tensors(
@@ -276,8 +384,8 @@ class ElasticModelHypervisor:
         manifest: Mapping[str, Any],
         ram_budget_bytes: int,
         *,
-        num_slots: int = 2,
-        io_threads: int = 1,
+        num_slots: int = 4,
+        io_threads: int = 2,
         verify_crc: bool = True,
         use_native: bool = True,
     ) -> None:
@@ -307,12 +415,15 @@ class ElasticModelHypervisor:
         try:
             for item in pinned_entries:
                 rid = int(item["record_id"])
-                raw, _desc = meta_reader.acquire(rid)
-                meta_reader.release(rid)
-                shape = tuple(int(x) for x in item["shape"])
-                dtype = np.dtype(str(item["dtype"]))
-                arr = np.frombuffer(raw, dtype=dtype).reshape(shape).copy()
-                self._pinned[str(item["name"])] = arr
+                raw_v, _dt = meta_reader.acquire_view(rid)
+                try:
+                    shape = tuple(int(x) for x in item["shape"])
+                    dtype = np.dtype(str(item["dtype"]))
+                    arr = np.frombuffer(raw_v, dtype=dtype).reshape(shape).copy()
+                    self._pinned[str(item["name"])] = arr
+                finally:
+                    raw_v.release()
+                    meta_reader.release(rid)
         finally:
             meta_reader.close()
 
@@ -349,8 +460,8 @@ class ElasticModelHypervisor:
         *,
         seed: int = 0,
         ram_budget_bytes: Optional[int] = None,
-        num_slots: int = 2,
-        io_threads: int = 1,
+        num_slots: int = 4,
+        io_threads: int = 2,
         verify_crc: bool = True,
         codec: Optional[int] = None,
         allow_zlib_fallback: bool = False,
@@ -549,8 +660,8 @@ class ElasticModelHypervisor:
         slab_path: str | os.PathLike[str],
         ram_budget_bytes: int,
         *,
-        num_slots: int = 2,
-        io_threads: int = 1,
+        num_slots: int = 4,
+        io_threads: int = 2,
         verify_crc: bool = True,
         use_native: bool = True,
     ) -> "ElasticModelHypervisor":
@@ -575,11 +686,12 @@ class ElasticModelHypervisor:
         self,
         cur: np.ndarray,
         li: int,
-        buf: bytes,
+        buf: bytes | memoryview,
         tensors: Mapping[str, Any],
         k_hist: Optional[np.ndarray],
         v_hist: Optional[np.ndarray],
         pos_offset: int,
+        kv_slab: Optional[_FlatKvSlab] = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         sp = self.spec
         M = int(cur.shape[0])
@@ -587,10 +699,7 @@ class ElasticModelHypervisor:
         KV_dim = sp.num_kv_heads * sp.head_dim
 
         h1 = _ffi.rmsnorm_f32(cur, self._pinned[f"rms1_{li}"], eps=sp.rms_eps)
-        qkv = _linear_from_slab_slice(buf, tensors["w_qkv"], h1)
-        q = qkv[:, :Q_dim]
-        k = qkv[:, Q_dim : Q_dim + KV_dim]
-        v = qkv[:, Q_dim + KV_dim :]
+        q, k, v = _qkv_from_slab(buf, tensors["w_qkv"], Q_dim, KV_dim, h1)
 
         q_h = np.ascontiguousarray(q.reshape(M, sp.num_q_heads, sp.head_dim).transpose(1, 0, 2))
         k_h = np.ascontiguousarray(k.reshape(M, sp.num_kv_heads, sp.head_dim).transpose(1, 0, 2))
@@ -598,7 +707,12 @@ class ElasticModelHypervisor:
         _ffi.rope_inplace_f32(q_h, pos_offset=pos_offset, theta_base=sp.rope_theta)
         _ffi.rope_inplace_f32(k_h, pos_offset=pos_offset, theta_base=sp.rope_theta)
 
-        if k_hist is not None and v_hist is not None and k_hist.shape[1] > 0:
+        if kv_slab is not None:
+            start = kv_slab.length
+            kv_slab.write(li, start, k_h, v_h)
+            k_all = kv_slab.k[li, :, : start + M, :]
+            v_all = kv_slab.v[li, :, : start + M, :]
+        elif k_hist is not None and v_hist is not None and k_hist.shape[1] > 0:
             k_all = np.concatenate([k_hist, k_h], axis=1)
             v_all = np.concatenate([v_hist, v_h], axis=1)
         else:
@@ -615,10 +729,11 @@ class ElasticModelHypervisor:
     def _compute_logits(self, h_final: np.ndarray) -> np.ndarray:
         if self._stream_lm_head:
             rid = int(self._manifest["lm_head_record_id"])
-            buf, _desc = self.streamer.acquire(rid)
+            buf_v, _dt = self.streamer.acquire_view(rid)
             try:
-                return _linear_from_slab_slice(buf, self._manifest["lm_head_layout"], h_final)
+                return _linear_from_slab_slice(buf_v, self._manifest["lm_head_layout"], h_final)
             finally:
+                buf_v.release()
                 self.streamer.release(rid)
         return np.asarray(h_final @ self._pinned["lm_head"].T, dtype=np.float32)
 
@@ -628,13 +743,22 @@ class ElasticModelHypervisor:
         k_cache_prev: Optional[np.ndarray],
         v_cache_prev: Optional[np.ndarray],
         pos_offset: int,
+        kv_slab: Optional[_FlatKvSlab] = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         sp = self.spec
         M = int(wave_x.shape[0])
         cur = wave_x.astype(np.float32, copy=True)
         layer_layouts: list[dict[str, Any]] = self._manifest["layers"]
-        new_k = np.empty((sp.num_layers, sp.num_kv_heads, M, sp.head_dim), dtype=np.float32)
-        new_v = np.empty((sp.num_layers, sp.num_kv_heads, M, sp.head_dim), dtype=np.float32)
+        new_k = (
+            np.empty((sp.num_layers, sp.num_kv_heads, M, sp.head_dim), dtype=np.float32)
+            if kv_slab is None
+            else np.empty((0,), dtype=np.float32)
+        )
+        new_v = (
+            np.empty((sp.num_layers, sp.num_kv_heads, M, sp.head_dim), dtype=np.float32)
+            if kv_slab is None
+            else np.empty((0,), dtype=np.float32)
+        )
 
         if sp.num_experts == 0:
             # Double-buffered layer streaming: prefetch layer L+1 while computing layer L
@@ -643,35 +767,42 @@ class ElasticModelHypervisor:
             for li in range(sp.num_layers):
                 ll = layer_layouts[li]
                 rid = int(ll["record_id"])
-                buf, _desc = self.streamer.acquire(rid)
+                buf_v, _dt = self.streamer.acquire_view(rid)
                 try:
                     if self._effective_slots >= 2 and (li + 1) < sp.num_layers:
                         self.streamer.prefetch(int(layer_layouts[li + 1]["record_id"]))
-                    kh = k_cache_prev[li] if k_cache_prev is not None else None
-                    vh = v_cache_prev[li] if v_cache_prev is not None else None
-                    cur, k_cur, v_cur = self._run_attn_core(cur, li, buf, ll["tensors"], kh, vh, pos_offset)
-                    new_k[li] = k_cur
-                    new_v[li] = v_cur
+                    kh = k_cache_prev[li] if (kv_slab is None and k_cache_prev is not None) else None
+                    vh = v_cache_prev[li] if (kv_slab is None and v_cache_prev is not None) else None
+                    cur, k_cur, v_cur = self._run_attn_core(
+                        cur, li, buf_v, ll["tensors"], kh, vh, pos_offset, kv_slab=kv_slab
+                    )
+                    if kv_slab is None:
+                        new_k[li] = k_cur
+                        new_v[li] = v_cur
 
                     h2 = _ffi.rmsnorm_f32(cur, self._pinned[f"rms2_{li}"], eps=sp.rms_eps)
-                    g = _linear_from_slab_slice(buf, ll["tensors"]["w_gate"], h2)
-                    u = _linear_from_slab_slice(buf, ll["tensors"]["w_up"], h2)
-                    y = _linear_from_slab_slice(buf, ll["tensors"]["w_down"], _silu_f32(g) * u)
+                    gu_act = _ffn_swiglu_from_slab(buf_v, ll["tensors"]["w_gate"], ll["tensors"]["w_up"], h2)
+                    y = _linear_from_slab_slice(buf_v, ll["tensors"]["w_down"], gu_act)
                     cur = cur + y
                 finally:
+                    buf_v.release()
                     self.streamer.release(rid)
         else:
             for li in range(sp.num_layers):
                 ll = layer_layouts[li]
                 arid = int(ll["attn_record_id"])
-                abuf, _adesc = self.streamer.acquire(arid)
+                abuf_v, _adt = self.streamer.acquire_view(arid)
                 try:
-                    kh = k_cache_prev[li] if k_cache_prev is not None else None
-                    vh = v_cache_prev[li] if v_cache_prev is not None else None
-                    cur, k_cur, v_cur = self._run_attn_core(cur, li, abuf, ll["attn_tensors"], kh, vh, pos_offset)
-                    new_k[li] = k_cur
-                    new_v[li] = v_cur
+                    kh = k_cache_prev[li] if (kv_slab is None and k_cache_prev is not None) else None
+                    vh = v_cache_prev[li] if (kv_slab is None and v_cache_prev is not None) else None
+                    cur, k_cur, v_cur = self._run_attn_core(
+                        cur, li, abuf_v, ll["attn_tensors"], kh, vh, pos_offset, kv_slab=kv_slab
+                    )
+                    if kv_slab is None:
+                        new_k[li] = k_cur
+                        new_v[li] = v_cur
                 finally:
+                    abuf_v.release()
                     self.streamer.release(arid)
 
                 h2 = _ffi.rmsnorm_f32(cur, self._pinned[f"rms2_{li}"], eps=sp.rms_eps)
@@ -691,7 +822,7 @@ class ElasticModelHypervisor:
                 for ei, e_id in enumerate(active_e):
                     el = exp_layouts[e_id]
                     erid = int(el["record_id"])
-                    ebuf, _edesc = self.streamer.acquire(erid)
+                    ebuf_v, _edt = self.streamer.acquire_view(erid)
                     try:
                         if self._effective_slots >= 2 and (ei + 1) < len(active_e):
                             self.streamer.prefetch(int(exp_layouts[active_e[ei + 1]]["record_id"]))
@@ -700,9 +831,8 @@ class ElasticModelHypervisor:
                         if tok_rows.size == 0:
                             continue
                         x_sub = h2[tok_rows]
-                        g = _linear_from_slab_slice(ebuf, el["tensors"]["w_gate"], x_sub)
-                        u = _linear_from_slab_slice(ebuf, el["tensors"]["w_up"], x_sub)
-                        y_sub = _linear_from_slab_slice(ebuf, el["tensors"]["w_down"], _silu_f32(g) * u)
+                        gu_sub = _ffn_swiglu_from_slab(ebuf_v, el["tensors"]["w_gate"], el["tensors"]["w_up"], x_sub)
+                        y_sub = _linear_from_slab_slice(ebuf_v, el["tensors"]["w_down"], gu_sub)
                         # Weight each token by its selected routing weight for expert e_id
                         w_tok = np.sum(
                             np.where(top_idx[tok_rows] == e_id, top_probs[tok_rows], 0.0),
@@ -711,6 +841,7 @@ class ElasticModelHypervisor:
                         ).astype(np.float32)
                         moe_acc[tok_rows] += w_tok * y_sub
                     finally:
+                        ebuf_v.release()
                         self.streamer.release(erid)
                 cur = cur + moe_acc
 
@@ -745,6 +876,17 @@ class ElasticModelHypervisor:
 
             k_prev = kv_cache[0] if kv_cache is not None else None
             v_prev = kv_cache[1] if kv_cache is not None else None
+            init_len = int(k_prev.shape[2]) if (k_prev is not None and k_prev.ndim == 4) else 0
+            kv_slab = _FlatKvSlab(
+                self.spec.num_layers,
+                self.spec.num_kv_heads,
+                self.spec.head_dim,
+                init_cap=max(64, init_len + total_t),
+            )
+            if k_prev is not None and v_prev is not None and init_len > 0:
+                kv_slab.k[:, :, :init_len, :] = k_prev
+                kv_slab.v[:, :, :init_len, :] = v_prev
+                kv_slab.length = init_len
             h_parts: list[np.ndarray] = []
             l_parts: list[np.ndarray] = []
             waves = 0
@@ -753,15 +895,10 @@ class ElasticModelHypervisor:
 
             for w0 in range(0, total_t, eff_wave):
                 w1 = min(total_t, w0 + eff_wave)
-                h_w, l_w, nk, nv = self._forward_wave(
-                    x_all[w0:w1], k_prev, v_prev, pos_offset=int(pos_offset) + w0
+                h_w, l_w, _nk, _nv = self._forward_wave(
+                    x_all[w0:w1], None, None, pos_offset=int(pos_offset) + w0, kv_slab=kv_slab
                 )
-                if k_prev is None or v_prev is None:
-                    k_prev = nk
-                    v_prev = nv
-                else:
-                    k_prev = np.concatenate([k_prev, nk], axis=2)
-                    v_prev = np.concatenate([v_prev, nv], axis=2)
+                kv_slab.advance(w1 - w0)
                 h_parts.append(h_w)
                 l_parts.append(l_w)
                 waves += 1
@@ -809,9 +946,16 @@ class ElasticModelHypervisor:
             st_before = self.streamer.stats()
             t0 = time.perf_counter()
 
-            # Prefill prompt in one pass to obtain exact initial KV + first logits
+            # Prefill prompt in one pass into a pre-allocated flat KV slab (zero O(T^2) concatenate)
+            kv_slab = _FlatKvSlab(
+                self.spec.num_layers,
+                self.spec.num_kv_heads,
+                self.spec.head_dim,
+                init_cap=max(64, len(seq) + n_new + 16),
+            )
             x_p = self._pinned["embed"][np.asarray(seq, dtype=np.int64)].astype(np.float32, copy=False)
-            h_p, l_p, k_cache, v_cache = self._forward_wave(x_p, None, None, pos_offset=0)
+            h_p, l_p, _kp, _vp = self._forward_wave(x_p, None, None, pos_offset=0, kv_slab=kv_slab)
+            kv_slab.advance(len(seq))
             all_logits: list[np.ndarray] = []
             all_hidden: list[np.ndarray] = []
             gen: list[int] = []
@@ -829,9 +973,8 @@ class ElasticModelHypervisor:
                 if len(gen) >= n_new:
                     break
                 x_1 = self._pinned["embed"][np.asarray([nxt], dtype=np.int64)].astype(np.float32, copy=False)
-                h_1, l_1, nk, nv = self._forward_wave(x_1, k_cache, v_cache, pos_offset=cur_pos)
-                k_cache = np.concatenate([k_cache, nk], axis=2)
-                v_cache = np.concatenate([v_cache, nv], axis=2)
+                h_1, l_1, _nk, _nv = self._forward_wave(x_1, None, None, pos_offset=cur_pos, kv_slab=kv_slab)
+                kv_slab.advance(1)
                 cur_pos += 1
                 last_logits = l_1
                 last_hidden = h_1
@@ -903,8 +1046,15 @@ class ElasticModelHypervisor:
             st_before = self.streamer.stats()
             t0 = time.perf_counter()
 
+            kv_slab = _FlatKvSlab(
+                self.spec.num_layers,
+                self.spec.num_kv_heads,
+                self.spec.head_dim,
+                init_cap=max(64, len(seq) + n_new + eff_wave + 16),
+            )
             x_p = self._pinned["embed"][np.asarray(seq, dtype=np.int64)].astype(np.float32, copy=False)
-            h_p, l_p, k_cache, v_cache = self._forward_wave(x_p, None, None, pos_offset=0)
+            h_p, l_p, _kp, _vp = self._forward_wave(x_p, None, None, pos_offset=0, kv_slab=kv_slab)
+            kv_slab.advance(len(seq))
             cur_pos = len(seq)
             waves = 1
 
@@ -928,16 +1078,15 @@ class ElasticModelHypervisor:
                 drafts = _propose(seq, max_k)
                 verify_toks = [seq[-1]] + drafts
                 x_w = self._pinned["embed"][np.asarray(verify_toks, dtype=np.int64)].astype(np.float32, copy=False)
-                h_w, l_w, nk, nv = self._forward_wave(x_w, k_cache, v_cache, pos_offset=cur_pos)
+                h_w, l_w, _nk, _nv = self._forward_wave(x_w, None, None, pos_offset=cur_pos, kv_slab=kv_slab)
                 waves += 1
 
                 emitted, _n_acc = verify_linear_exact(drafts, None, l_w, temperature=0.0, rng=rng)
                 keep_n = min(len(emitted), rem)
                 emitted = emitted[:keep_n]
 
-                # Advance KV cache by EXACTLY keep_n finalized slots (t_0, d_1..d_{keep_n-1})
-                k_cache = np.concatenate([k_cache, nk[:, :, :keep_n, :]], axis=2)
-                v_cache = np.concatenate([v_cache, nv[:, :, :keep_n, :]], axis=2)
+                # Advance flat KV slab cursor in O(1) (rejected tail slots are overwritten on next wave!)
+                kv_slab.advance(keep_n)
                 cur_pos += keep_n
 
                 for j in range(keep_n):

@@ -387,12 +387,17 @@ def _apply_correlated_lowrank_heavy_weights(eng: Any, seed: int) -> None:
 
     rng = np.random.default_rng(seed)
 
-    def _reshape_lin(lin: Any) -> None:
-        if lin is None or not hasattr(lin, "weight"):
-            return
-        w = np.asarray(lin.weight, dtype=np.float32)
+    def _reshape_lin(lin: Any) -> Any:
+        if lin is None:
+            return None
+        w = getattr(lin, "_w_fp32", None)
+        if w is None:
+            w = getattr(lin, "weight", None)
+        if w is None:
+            return lin
+        w = np.asarray(w, dtype=np.float32)
         if w.ndim != 2:
-            return
+            return lin
         r, c = int(w.shape[0]), int(w.shape[1])
         rank = max(4, min(16, r // 4, c // 4))
         u = rng.standard_normal((r, rank)).astype(np.float32)
@@ -403,19 +408,19 @@ def _apply_correlated_lowrank_heavy_weights(eng: Any, seed: int) -> None:
         n_out = max(1, int(round(mat.size * 0.005)))
         idx = rng.choice(mat.size, size=n_out, replace=False)
         mat.ravel()[idx] *= np.float32(10.0)
-        lin.weight = np.ascontiguousarray(mat, dtype=np.float32)
+        mat = np.ascontiguousarray(mat, dtype=np.float32)
         if isinstance(lin, NexusLinear):
-            lin._nx_mat = None
-            lin._q_mat = None
-            lin._q2_mat = None
-            lin._nxqh_mat = None
-            lin._nxq_mix_mat = None
-            lin._cloud = None
+            return NexusLinear.from_weight(mat, bias=getattr(lin, "_bias", None), precision=lin.precision, layer_name=getattr(lin, "_layer_name", ""))
+        lin.weight = mat
+        return lin
 
     for lyr in getattr(eng, "_layers", []):
-        for attr in ("wq", "wk", "wv", "wo", "wg", "wu", "wd"):
-            _reshape_lin(getattr(lyr, attr, None))
-    _reshape_lin(getattr(eng, "_lm_head", None))
+        for attr in ("w_q", "w_k", "w_v", "w_o", "w_gate", "w_up", "w_down"):
+            cur = getattr(lyr, attr, None)
+            if cur is not None:
+                setattr(lyr, attr, _reshape_lin(cur))
+    if getattr(eng, "_lm_head", None) is not None:
+        eng._lm_head = _reshape_lin(eng._lm_head)
 
 
 def _bench_workload_w(quick: bool) -> dict[str, Any]:

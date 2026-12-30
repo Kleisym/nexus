@@ -521,7 +521,7 @@ def _encode_zexp_compact_bf16(
             sm_codec = _ZC_PLANE_ZLIB
             sm_blob = c_sm
 
-    body_crc = zlib.crc32(sm_blob, zlib.crc32(exp_blob)) & 0xFFFFFFFF
+    body_crc = crc32_ieee_fast(sm_blob, crc32_ieee_fast(exp_blob))
     hdr = _ZEXP_COMPACT_HDR.pack(
         _ZEXP_COMPACT_MAGIC,
         0,  # flags
@@ -635,7 +635,7 @@ def _decode_zexp_compact_bf16(
     sm_mv = payload_mv[off + int(exp_bytes) : off + int(exp_bytes) + int(sm_bytes)]
 
     if verify_crc:
-        actual_crc = zlib.crc32(sm_mv, zlib.crc32(exp_mv)) & 0xFFFFFFFF
+        actual_crc = crc32_ieee_fast(sm_mv, crc32_ieee_fast(exp_mv))
         if actual_crc != (int(body_crc) & 0xFFFFFFFF):
             raise KVCacheCorruptionError(
                 f"NXZC3001 body CRC32 mismatch: actual=0x{actual_crc:08x}, expected=0x{body_crc:08x}"
@@ -2983,7 +2983,7 @@ def encode_kv_page(
             stats["logical_bytes"] = logical_bytes
         else:
             stats = {"enc_dim": D, "logical_bytes": logical_bytes, "has_stats": False}
-        crc = zlib.crc32(payload) & 0xFFFFFFFF
+        crc = crc32_ieee_fast(payload)
         return codec_id, payload, crc, stats
 
     k_f = np.ascontiguousarray(k_in, dtype=np.float32)
@@ -3007,7 +3007,7 @@ def encode_kv_page(
             stats["logical_bytes"] = int(k_16.nbytes + v_16.nbytes)
         else:
             stats = {"enc_dim": D, "logical_bytes": int(k_16.nbytes + v_16.nbytes), "has_stats": False}
-        crc = zlib.crc32(payload) & 0xFFFFFFFF
+        crc = crc32_ieee_fast(payload)
         return CODEC_RAW, payload, crc, stats
 
     if mode == MODE_FWHT_Q4:
@@ -3061,7 +3061,7 @@ def encode_kv_page(
                 "enc_dim": enc_dim,
                 "logical_bytes": logical_bytes,
             }
-            return CODEC_QUANT_Q4_0, payload, zlib.crc32(payload) & 0xFFFFFFFF, stats
+            return CODEC_QUANT_Q4_0, payload, crc32_ieee_fast(payload), stats
 
         k_rot = fwht_f32(k_f)
         v_rot = fwht_f32(v_f)
@@ -3083,7 +3083,7 @@ def encode_kv_page(
             stats["logical_bytes"] = logical_bytes
         else:
             stats = {"enc_dim": enc_dim, "logical_bytes": logical_bytes, "has_stats": False}
-        return CODEC_QUANT_Q4_0, payload, zlib.crc32(payload) & 0xFFFFFFFF, stats
+        return CODEC_QUANT_Q4_0, payload, crc32_ieee_fast(payload), stats
 
     if mode == MODE_K8V4:
         k_rot = fwht_f32(k_f)
@@ -3106,7 +3106,7 @@ def encode_kv_page(
             stats["logical_bytes"] = logical_bytes
         else:
             stats = {"enc_dim": enc_dim, "logical_bytes": logical_bytes, "has_stats": False}
-        return CODEC_QUANT_Q8, payload, zlib.crc32(payload) & 0xFFFFFFFF, stats
+        return CODEC_QUANT_Q8, payload, crc32_ieee_fast(payload), stats
 
     if mode == MODE_INT8:
         k_q8, k_sc, enc_dim = _quant_group32_q8(k_f)
@@ -3127,7 +3127,7 @@ def encode_kv_page(
             stats["logical_bytes"] = logical_bytes
         else:
             stats = {"enc_dim": enc_dim, "logical_bytes": logical_bytes, "has_stats": False}
-        return CODEC_QUANT_Q8, payload, zlib.crc32(payload) & 0xFFFFFFFF, stats
+        return CODEC_QUANT_Q8, payload, crc32_ieee_fast(payload), stats
 
     if mode in (MODE_NXQ4_KV, MODE_NXQ2_KV):
         bits = 4 if mode == MODE_NXQ4_KV else 2

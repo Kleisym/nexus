@@ -1,0 +1,56 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint total_blocks;
+} pc;
+
+layout(std430, binding = 0) readonly buffer InX  { vec4 x_vals[]; };
+layout(std430, binding = 1) writeonly buffer Out { vec4 o_vals[]; };
+
+shared float sa[4][64];
+shared float sb[4][64];
+
+vec4 fwht4(vec4 v) {
+    float a = v.x + v.y;
+    float b = v.x - v.y;
+    float c = v.z + v.w;
+    float d = v.z - v.w;
+    return vec4(a + c, b + d, a - c, b - d);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = lid & 7u;
+    uint blk = gl_WorkGroupID.x * 8u + (lid >> 3u);
+    bool ok = (blk < pc.total_blocks);
+    vec4 v = ok ? fwht4(x_vals[(blk << 3u) + lane]) : vec4(0.0);
+
+    sa[0][lid] = v.x; sa[1][lid] = v.y; sa[2][lid] = v.z; sa[3][lid] = v.w;
+    barrier();
+    {
+        uint p = lid ^ 1u;
+        float sg = ((lane & 1u) != 0u) ? -1.0 : 1.0;
+        v = vec4(sg * v.x + sa[0][p], sg * v.y + sa[1][p],
+                 sg * v.z + sa[2][p], sg * v.w + sa[3][p]);
+    }
+    sb[0][lid] = v.x; sb[1][lid] = v.y; sb[2][lid] = v.z; sb[3][lid] = v.w;
+    barrier();
+    {
+        uint p = lid ^ 2u;
+        float sg = ((lane & 2u) != 0u) ? -1.0 : 1.0;
+        v = vec4(sg * v.x + sb[0][p], sg * v.y + sb[1][p],
+                 sg * v.z + sb[2][p], sg * v.w + sb[3][p]);
+    }
+    sa[0][lid] = v.x; sa[1][lid] = v.y; sa[2][lid] = v.z; sa[3][lid] = v.w;
+    barrier();
+    {
+        uint p = lid ^ 4u;
+        float sg = ((lane & 4u) != 0u) ? -1.0 : 1.0;
+        v = vec4(sg * v.x + sa[0][p], sg * v.y + sa[1][p],
+                 sg * v.z + sa[2][p], sg * v.w + sa[3][p]);
+    }
+    if (ok) {
+        o_vals[(blk << 3u) + lane] = v * 0.17677669529663688;
+    }
+}

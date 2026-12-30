@@ -2317,7 +2317,8 @@ typedef enum NexusSpecStrategy {
     NEXUS_SPEC_STRAT_BYPASS             = 0,
     NEXUS_SPEC_STRAT_NGRAM_K4V          = 1,
     NEXUS_SPEC_STRAT_SAM                = 2,
-    NEXUS_SPEC_STRAT_SELF_SPEC_MTP_TREE = 3
+    NEXUS_SPEC_STRAT_SELF_SPEC_MTP_TREE = 3,
+    NEXUS_SPEC_STRAT_QUANT_SHADOW       = 4
 } NexusSpecStrategy;
 
 typedef enum NexusHwTier {
@@ -2331,7 +2332,8 @@ typedef enum NexusModelArchClass {
     NEXUS_ARCH_DENSE                  = 0,
     NEXUS_ARCH_MOE                    = 1,
     NEXUS_ARCH_HYBRID_SSM_NO_ROLLBACK = 2,
-    NEXUS_ARCH_HYBRID_SSM_REVERSIBLE  = 3
+    NEXUS_ARCH_HYBRID_SSM_REVERSIBLE  = 3,
+    NEXUS_ARCH_HYBRID_SSM_RING_TREE   = 4
 } NexusModelArchClass;
 
 typedef struct NexusSpecRouterConfig {
@@ -3235,6 +3237,391 @@ NEXUS_API int32_t nexus_ggml_try_ffn_swiglu_nxq_f32(
 );
 
 #endif /* NEXUS_FUSED_NXQ_ABI_DEFINED */
+
+/* ============================================================================
+ * NEXUS v48.0 OMNISCIENCE — Shared C-ABI (append-only, ABI-preserving)
+ * ============================================================================ */
+#ifndef NEXUS_V48_OMNISCIENCE_ABI_DEFINED
+#define NEXUS_V48_OMNISCIENCE_ABI_DEFINED
+
+/* --- 1. Persistent NXQ Shadow Runner & Multi-Depth Tree Draft (nexus_fused_nxq.cpp) --- */
+typedef struct NexusNxqShadowRunnerHandle NexusNxqShadowRunnerHandle;
+
+NEXUS_API NexusNxqShadowRunnerHandle* nexus_nxq_shadow_create(
+    const NexusNxqShadowLayerDesc* layers,
+    uint32_t num_layers,
+    const float* embed_weight_f32_or_null,
+    const float* final_norm_f32,
+    const float* lm_head_f32_or_null,
+    const uint8_t* lm_head_nxq_or_null,
+    int32_t lm_head_qtype,
+    const NexusSparseOutliers* lm_head_outliers_or_null,
+    uint32_t vocab_size,
+    uint32_t hidden_dim,
+    uint32_t inter_dim,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    float rms_eps,
+    float rope_theta,
+    uint32_t max_seq
+);
+
+NEXUS_API void nexus_nxq_shadow_destroy(NexusNxqShadowRunnerHandle* h);
+
+NEXUS_API int32_t nexus_nxq_shadow_forward_handle_f32(
+    NexusNxqShadowRunnerHandle* h,
+    const int32_t* token_ids_or_null,
+    const float* x_in_or_null,
+    uint32_t M,
+    const int32_t* pos_ids,
+    const float* attn_mask_or_null,
+    uint32_t prefix_len,
+    float* kv_k,
+    float* kv_v,
+    int32_t logits_last_only,
+    float* out_hidden_or_null,
+    float* out_logits
+);
+
+NEXUS_API int32_t nexus_nxq_shadow_draft_tree_f32(
+    NexusNxqShadowRunnerHandle* h,
+    int32_t root_token,
+    uint32_t prefix_len,
+    uint32_t d1_len,
+    uint32_t d2_len,
+    float* kv_k,
+    float* kv_v,
+    int32_t* out_tokens,
+    int32_t* out_parents,
+    int32_t* out_depths,
+    uint32_t* out_num_nodes
+);
+
+/* --- 2. Deep GGML Hooks (nexus_ggml_bridge.cpp) --- */
+/* mode bitmask: 0=normal interleaved, 2=NeoX half-split, 8=M-RoPE, 24=Vision.
+ * Returns 1 if handled, 0 fallback, <0 error. */
+NEXUS_API int32_t nexus_ggml_try_rope_f32(
+    const float* x_in,
+    const int32_t* pos,
+    const float* freq_factors_or_null,
+    uint32_t M,
+    uint32_t n_heads,
+    uint32_t head_dim,
+    uint32_t n_dims,
+    int32_t mode,
+    float freq_base,
+    float freq_scale,
+    float ext_factor,
+    float attn_factor,
+    float beta_fast,
+    float beta_slow,
+    float* out
+);
+
+NEXUS_API int32_t nexus_ggml_try_qkv_nxq_f32(
+    const uint8_t* wq,
+    const uint8_t* wk,
+    const uint8_t* wv,
+    uint32_t q_rows,
+    uint32_t k_rows,
+    uint32_t v_rows,
+    uint32_t cols,
+    int32_t qtype,
+    const NexusSparseOutliers* oq,
+    const NexusSparseOutliers* ok,
+    const NexusSparseOutliers* ov,
+    const float* x_f32,
+    uint32_t M,
+    float* out_q,
+    float* out_k,
+    float* out_v
+);
+
+/* --- 3. NXAR-Q Lossless Quantized Weight Codec & Native SuperCluster Wire Codec (nexus_nexter.cpp) --- */
+/* nexus_nxar_quant_encode returns: >0 compressed bytes, 0 = RAW_BYPASS (0 B bloat), <0 = error. */
+NEXUS_API int64_t nexus_nxar_quant_encode(
+    const uint8_t* src,
+    uint64_t src_bytes,
+    int32_t qtype,
+    uint8_t* out_buf,
+    uint64_t out_cap,
+    uint32_t enc_flags
+);
+
+NEXUS_API int32_t nexus_nxar_quant_decode(
+    const uint8_t* src,
+    uint64_t src_bytes,
+    int32_t expected_qtype,
+    uint8_t* out_buf,
+    uint64_t out_cap,
+    uint64_t* out_bytes,
+    int32_t verify_crc
+);
+
+/* Byte-compatible with Python ActivationWireCodec (NXAC 24B header + payload + 16B BLAKE2b-128 MAC).
+ * mode_id: 0=fp32, 1=bf16, 2=int8_g32, 3=fwht_nxq4, 4=fwht_e8, 5=fwht_nxq4_delta, 6=fwht_e8_delta. */
+NEXUS_API int32_t nexus_wire_pack_f32(
+    const float* x_f32,
+    const float* prev_f32_or_null,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t mode_id,
+    float delta_rms_thresh,
+    uint64_t seq_id,
+    const uint8_t* key_32_or_null,
+    uint8_t* out_buf,
+    uint64_t out_cap,
+    uint64_t* out_bytes,
+    uint32_t* out_flags
+);
+
+NEXUS_API int32_t nexus_wire_unpack_f32(
+    const uint8_t* pkt,
+    uint64_t pkt_bytes,
+    const float* prev_f32_or_null,
+    const uint8_t* key_32_or_null,
+    float* out_f32,
+    uint32_t max_rows,
+    uint32_t max_cols,
+    uint32_t* out_rows,
+    uint32_t* out_cols,
+    uint32_t* out_mode_id,
+    uint64_t* out_seq_id,
+    uint32_t* out_flags
+);
+
+/* --- 4. O(1) Ring-Slot SSM Wave & Commit (nexus_ssm_spec.cpp) --- */
+/* Returns: 1 = ring-slot active, 2 = 2-slot ping-pong fallback, <0 = error. */
+NEXUS_API int32_t nexus_ssm_spec_enable_ring_slots(
+    NexusSsmSpecHandle* h,
+    uint32_t num_slots,
+    uint64_t max_ring_bytes
+);
+
+NEXUS_API int32_t nexus_ssm_spec_wave_deltanet_f32(
+    NexusSsmSpecHandle* h,
+    uint32_t layer_idx,
+    uint32_t T,
+    const int32_t* parents_or_null,
+    const float* x_qkv_in,
+    uint32_t qkv_dim,
+    const float* conv_w,
+    uint32_t conv_width,
+    const float* alpha,
+    const float* beta,
+    uint32_t num_heads,
+    uint32_t d_k,
+    uint32_t d_v,
+    float* out_y
+);
+
+NEXUS_API int32_t nexus_ssm_spec_commit_slot(
+    NexusSsmSpecHandle* h,
+    int32_t accepted_node_idx
+);
+
+/* --- 5. Sub-1ms Frontier Hybrid Kernels (nexus_hybrid_kernels.cpp) --- */
+NEXUS_API int32_t nexus_hc_pre_rmsnorm_f32(
+    const float* streams_tcd,
+    const float* alpha_c,
+    const float* norm_w_d_or_null,
+    uint32_t T,
+    uint32_t C,
+    uint32_t D,
+    float rms_eps,
+    float* out_norm_td
+);
+
+NEXUS_API int32_t nexus_hc_post_mix_mean_f32(
+    const float* streams_tcd,
+    const float* layer_out_td,
+    const float* beta_c,
+    const float* h_res_cc,
+    uint32_t T,
+    uint32_t C,
+    uint32_t D,
+    float* out_streams_tcd,
+    float* out_mean_td_or_null
+);
+
+NEXUS_API int32_t nexus_deltanet_forward_f32(
+    const float* x_td,
+    uint32_t T,
+    uint32_t H,
+    uint32_t num_heads,
+    uint32_t d_k,
+    uint32_t d_v,
+    const float* w_fused,
+    uint32_t conv_width,
+    const float* conv_w,
+    float* conv_state,
+    float* s_state,
+    const float* a_log_or_null,
+    const float* dt_bias_or_null,
+    const float* norm_w_or_null,
+    float rms_eps,
+    const float* w_out,
+    float* out_td
+);
+
+NEXUS_API int32_t nexus_moe_ffn_f32(
+    const float* x_th,
+    uint32_t T,
+    uint32_t H,
+    uint32_t num_experts,
+    uint32_t top_k,
+    uint32_t inter_dim,
+    const float* w_router_eh,
+    const float* w_gate_eih,
+    const float* w_up_eih,
+    const float* w_down_ehi,
+    const float* w_sh_gate_ih_or_null,
+    const float* w_sh_up_ih_or_null,
+    const float* w_sh_down_hi_or_null,
+    uint32_t shared_inter_dim,
+    int32_t norm_topk_prob,
+    float* out_th
+);
+
+/* --- 6. Multimodal Diffusion & Vision/Video SIMD Kernels (nexus_vision.cpp) --- */
+/* out[i] = base[i] + d0[i] + c1*d1[i] + c2*d2[i] + c3*d3[i]; returns 0 ok, 1 non-finite detected, <0 err. */
+NEXUS_API int32_t nexus_taylor_forecast_add_f32(
+    const float* base,
+    const float* d0,
+    const float* d1_or_null,
+    const float* d2_or_null,
+    const float* d3_or_null,
+    float c1,
+    float c2,
+    float c3,
+    uint64_t n,
+    float* out
+);
+
+NEXUS_API int32_t nexus_diffusion_drift_gate_f32(
+    const float* cur,
+    const float* prev,
+    const float* prev_vel_or_null,
+    float dt,
+    uint64_t n,
+    double* out_l1_diff,
+    double* out_l1_accel
+);
+
+/* BF16 Cache3D tile classification (0=static, 1=linear, 2=dynamic) & tiled forecast.
+ * tile_bounds: [num_tiles, 6] int32 = (t0, t1, h0, h1, w0, w1). */
+NEXUS_API int32_t nexus_cache3d_classify_bf16_f32(
+    const uint16_t* cur_bf16,
+    const uint16_t* prev_bf16,
+    uint32_t B,
+    uint32_t C,
+    uint32_t T,
+    uint32_t H,
+    uint32_t W,
+    const int32_t* tile_bounds,
+    uint32_t num_tiles,
+    float static_thresh,
+    float linear_thresh,
+    int32_t* out_classes
+);
+
+NEXUS_API int32_t nexus_cache3d_forecast_bf16_f32(
+    const uint16_t* k0_bf16,
+    const uint16_t* k1_bf16_or_null,
+    const uint16_t* k2_bf16_or_null,
+    float c1,
+    float c2,
+    uint32_t B,
+    uint32_t C,
+    uint32_t T,
+    uint32_t H,
+    uint32_t W,
+    const int32_t* tile_bounds,
+    const int32_t* tile_classes,
+    uint32_t num_tiles,
+    float* out_f32
+);
+
+NEXUS_API int32_t nexus_visionzip_compress_f32(
+    const float* tokens_bnd,
+    const float* scores_bn_or_null,
+    uint32_t B,
+    uint32_t N,
+    uint32_t D,
+    uint32_t k_dom,
+    uint32_t k_ctx,
+    int32_t preserve_cls,
+    float* out_bmd
+);
+
+NEXUS_API int32_t nexus_fastv_prune_f32(
+    const float* tokens_bnd,
+    const float* attn_bn,
+    uint32_t B,
+    uint32_t N,
+    uint32_t D,
+    uint32_t k_keep,
+    uint32_t preserve_prefix,
+    uint32_t preserve_tail,
+    float* out_bkd,
+    int32_t* out_indices_bk_or_null
+);
+
+NEXUS_API int32_t nexus_tome_hierarchical_merge_f32(
+    const float* tokens_bnd,
+    uint32_t B,
+    uint32_t N,
+    uint32_t D,
+    const uint32_t* stage_targets,
+    uint32_t num_stages,
+    float* out_bmd,
+    uint32_t* out_M
+);
+
+NEXUS_API int32_t nexus_temporal_dedup_pack_f32(
+    const float* frames_btnd,
+    uint32_t B,
+    uint32_t T,
+    uint32_t N,
+    uint32_t D,
+    float sim_thresh,
+    uint32_t max_skip,
+    uint8_t* out_keep_mask_btn,
+    float* out_packed_or_null,
+    uint32_t* out_kept_per_batch_or_null,
+    uint64_t* out_total_kept
+);
+
+NEXUS_API int32_t nexus_video_select_keyframes_f32(
+    const float* frames_tnd,
+    uint32_t T,
+    uint32_t N,
+    uint32_t D,
+    float sim_thresh,
+    uint32_t max_gap,
+    int32_t* out_kept_indices,
+    uint32_t* out_num_kept
+);
+
+/* --- 7. Zero-Copy Multi-Slot Elastic Layer Streamer (nexus_layer_streamer.cpp) --- */
+NEXUS_API NexusLayerStreamer* nexus_layer_streamer_open_ex(
+    const char* path,
+    uint64_t ram_budget_bytes,
+    uint32_t num_slots,
+    uint32_t io_threads,
+    int32_t verify_crc
+);
+
+NEXUS_API int32_t nexus_layer_streamer_acquire_ptr(
+    NexusLayerStreamer* h,
+    uint64_t record_id,
+    const uint8_t** out_ptr,
+    uint64_t* out_bytes,
+    int32_t* out_dtype
+);
+
+#endif /* NEXUS_V48_OMNISCIENCE_ABI_DEFINED */
 
 #ifdef __cplusplus
 }

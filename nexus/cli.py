@@ -9,7 +9,7 @@ Subcommands:
   serve [--model <p>]   Launch HTTP/OpenAI-compatible server (via nexus.api).
   studio [--model <p>]  Launch server with embedded Studio UI (optional browser/preset).
   quant-compare         Run live 9-format NXQ/GGML/BF16 quantization benchmark.
-  refutation            Run live 5-proof Ceiling-Breaker refutation suite.
+  refutation            Run live 8-proof Ceiling-Breaker refutation suite.
   worker [args...]      Launch cloud fabric worker node (via nexus.cloud).
   cloud-demo            Run local multi-tier coordinator/fabric demo.
   nexter-audit          Audit optional `nexus.nexter` control-plane & vault state.
@@ -416,13 +416,20 @@ def _cmd_quant_compare(args: argparse.Namespace) -> None:
 def _cmd_refutation(args: argparse.Namespace) -> None:
     from .ui.refutation import run_refutation_suite
 
-    result = run_refutation_suite(seed=int(args.seed), quick=not bool(args.full))
+    proofs = None
+    if getattr(args, "proofs", ""):
+        proofs = [tok.strip() for tok in str(args.proofs).split(",") if tok.strip()]
+    try:
+        result = run_refutation_suite(seed=int(args.seed), quick=not bool(args.full), proofs=proofs)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        sys.exit(1)
     if str(args.format) == "table":
         verdict = "ALL PASSED" if result["all_passed"] else "FAILED"
         hdr = f"{'Proof':24s} | {'Status':>6s} | {'Time ms':>8s} | {'Headline'}"
-        sep = "-" * (len(hdr) + 36)
+        sep = "-" * (len(hdr) + 46)
         lines = [
-            f"{VERSION_LABEL} Refutation Suite (seed={result['seed']}, quick={result['quick']}, total={result['total_ms']:.1f}ms) -> {verdict}",
+            f"{VERSION_LABEL} Refutation Suite (seed={result['seed']}, quick={result['quick']}, proofs={len(result['proofs'])}, total={result['total_ms']:.1f}ms) -> {verdict}",
             sep,
             hdr,
             sep,
@@ -434,32 +441,62 @@ def _cmd_refutation(args: argparse.Namespace) -> None:
                 hl = f"E8={p['nxq2_e8_db']:.2f}dB vs LM={p['lloyd_max_db']:.2f}dB ({p['delta_vs_lloyd_max_db']:+.2f}), H={p['nxq2_h_db']:.2f}dB"
             elif key == "parseval_nxq_kv":
                 hl = (
-                    f"bw={p['bandwidth_reduction_x']:.2f}x, xform={p['transform_reduction_x']:.0f}x, "
-                    f"cos={p['attn_cosine']:.5f}, err={p['parseval_inner_product_max_err']:.2e}"
+                    f"bw={p['bandwidth_reduction_x']:.2f}x, cos={p['attn_cosine']:.5f}, "
+                    f"err={p['parseval_inner_product_max_err']:.2e}"
                 )
                 if "nxq2_e8_bw_reduction_x" in p:
                     hl += (
-                        f", e8={p['nxq2_e8_bw_reduction_x']:.2f}x/"
-                        f"{p.get('nxq2_e8_attn_cosine', 0.0):.5f}"
+                        f", e8={p['nxq2_e8_bw_reduction_x']:.2f}x/{p.get('nxq2_e8_attn_cosine', 0.0):.5f}"
                         f" vs h={p.get('nxq2_h_attn_cosine', 0.0):.5f}"
+                    )
+                if "disk_ctx_causal_cosine" in p:
+                    hl += (
+                        f", disk_cos={p['disk_ctx_causal_cosine']:.4f}"
+                        f"(hits={p.get('disk_ctx_native_attn_hits', 0)})"
                     )
             elif key == "fused_nxq_speedup":
                 hl = (
-                    f"speedup={p['speedup_x']:.2f}x, err={p['max_abs_err']:.2e}, "
-                    f"sparse={p['sparse_active_ratio'] * 100.0:.1f}%, "
-                    f"0ram={p['zero_intermediate_ram']}, native={p['native_fused_used']}"
+                    f"4H={p['speedup_x']:.2f}x(sp={p['fused_sparse_ms']:.3f}/{p['fused_ms']:.3f}ms)"
                 )
+                if "nxq2_e8_speedup_x" in p:
+                    hl += (
+                        f", E8={p['nxq2_e8_speedup_x']:.2f}x"
+                        f"(sp={p['nxq2_e8_fused_sparse_ms']:.3f}/{p['nxq2_e8_fused_ms']:.3f}ms)"
+                    )
+                hl += f", err={p['max_abs_err']:.2e}, sparse={p['sparse_active_ratio'] * 100.0:.1f}%"
             elif key == "tree_spec_kl0":
-                hl = f"KL={p['kl_divergence']:.1f}, match={p['exact_match_rate']:.3f}, flips={p['bit_flips']}, mode={p['certificate_mode']}"
+                ssm = p.get("ring_slot_ssm") or {}
+                hl = (
+                    f"KL={p['kl_divergence']:.1f}, match={p['exact_match_rate']:.3f}, "
+                    f"shadow={p.get('shadow_speedup_x', 0.0):.2f}x, "
+                    f"acc={p.get('acceptance_rate', 0.0) * 100.0:.1f}%, "
+                    f"ring_rc={ssm.get('ring_mode_rc', '--')}/{ssm.get('commit_us', 0.0):.1f}us"
+                )
             elif key == "supercluster_fwht_e8":
                 modes = p["modes"]
                 e8m = modes["fwht_e8"]
-                dlm = modes["fwht_nxq4_delta"]
-                hl = f"e8={e8m['wire_ratio']:.2f}x/{e8m['cosine']:.4f}, delta={dlm['wire_ratio']:.2f}x/{dlm['cosine']:.4f}"
+                hl = f"e8={e8m['wire_ratio']:.2f}x/{e8m['cosine']:.4f}({p.get('fwht_e8_speedup_x', 0.0):.1f}x)"
                 if "fwht_e8_delta" in modes:
                     e8dm = modes["fwht_e8_delta"]
-                    hl += f", e8_delta={e8dm['wire_ratio']:.2f}x/{e8dm['cosine']:.4f}"
-                hl += f", mac_reject={p['tamper_rejected']}"
+                    hl += f", e8d={e8dm['wire_ratio']:.2f}x/{e8dm['cosine']:.4f}({p.get('fwht_e8_delta_speedup_x', 0.0):.1f}x)"
+                hl += f", mac_rej={p['tamper_rejected']}"
+            elif key == "nxar_q_lossless_quant":
+                fmts = p.get("formats") or {}
+                parts = [f"{fn}={fv['ratio']:.3f}x/f{fv['bit_flips']}" for fn, fv in fmts.items()]
+                parts.append(f"noise_rc={p.get('noise_encode_rc', -1)}")
+                hl = ", ".join(parts)
+            elif key == "hybrid_engine_sub1ms":
+                hl = (
+                    f"fwd={p['hybrid_forward_ms']:.2f}ms, "
+                    f"HC={p['hc_native_ms']:.3f}ms({p['hc_speedup_x']:.1f}x), "
+                    f"DN={p['deltanet_native_ms']:.3f}ms({p['deltanet_speedup_x']:.1f}x), "
+                    f"MoE={p['moe_native_ms']:.3f}ms({p['moe_speedup_x']:.1f}x)"
+                )
+            elif key == "multimodal_simd_accel":
+                ks = p.get("kernels") or {}
+                hl = f"geomean={p.get('geomean_speedup_x', 0.0):.2f}x (" + ", ".join(
+                    f"{k.split('_')[0]}={v['speedup_x']:.1f}x" for k, v in ks.items()
+                ) + ")"
             else:
                 hl = ""
             lines.append(f"{key:24s} | {st:>6s} | {ms:8.2f} | {hl}")
@@ -760,9 +797,10 @@ def main(argv: list[str] | None = None) -> None:
     p_qc.add_argument("--iters", type=int, default=3)
     p_qc.add_argument("--format", default="json", choices=["json", "table"])
 
-    p_rf = sub.add_parser("refutation", help="Run live 5-proof Ceiling-Breaker refutation suite")
+    p_rf = sub.add_parser("refutation", help="Run live 8-proof Ceiling-Breaker refutation suite")
     p_rf.add_argument("--seed", type=int, default=46)
     p_rf.add_argument("--full", action="store_true", help="Run full-size proofs instead of quick mode")
+    p_rf.add_argument("--proofs", default="", help="Comma-separated proof IDs (default: all 8)")
     p_rf.add_argument("--format", default="json", choices=["json", "table"])
 
     sub.add_parser("worker", help="Launch cloud fabric worker")
