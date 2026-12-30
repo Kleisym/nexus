@@ -2,8 +2,9 @@
 
 Uses `nexus.native_ffi` kernels dynamically when present and falls back to exact
 locked-LUT pure-NumPy implementations for `NXQ4_H` (with/without sparse outlier
-lane), `NXQ2_H`, `Q4_0`, `IQ4_NL`, `IQ2_XXS`, and `BF16`. Never fabricates
-metrics: every SQNR, cosine, error, byte count, and timing is measured live.
+lane), `NXQ_MIX`, `NXQ2_E8`, `NXQ2_H`, `Q4_0`, `IQ4_NL`, `IQ2_XXS`, and `BF16`.
+Never fabricates metrics: every SQNR, cosine, error, byte count, and timing is
+measured live.
 """
 from __future__ import annotations
 
@@ -27,10 +28,12 @@ NXQ2_LUT_I8 = np.array([-100, -30, 30, 100], dtype=np.float32)
 NXQ2_INV_SCALE = np.float32(1.5104176 / 100.0)
 NXQ2_LUT_F32 = NXQ2_LUT_I8 * NXQ2_INV_SCALE
 
-# Canonical ordered format IDs exposed in API and CLI
+# Canonical ordered format IDs exposed in API and CLI (9 formats)
 AVAILABLE_FORMATS: tuple[str, ...] = (
     "nxq4_h",
     "nxq4_h_no_outliers",
+    "nxq_mix",
+    "nxq2_e8",
     "nxq2_h",
     "q4_0",
     "iq4_nl",
@@ -41,6 +44,8 @@ AVAILABLE_FORMATS: tuple[str, ...] = (
 _FORMAT_LABELS: dict[str, str] = {
     "nxq4_h": "NXQ4_H (outlier lane)",
     "nxq4_h_no_outliers": "NXQ4_H (no outlier)",
+    "nxq_mix": "NXQ_MIX (Mixed-Bit+Outliers)",
+    "nxq2_e8": "NXQ2_E8 (8D E8 Lattice)",
     "nxq2_h": "NXQ2_H",
     "q4_0": "Q4_0",
     "iq4_nl": "IQ4_NL",
@@ -56,12 +61,64 @@ _FORMAT_ALIASES: dict[str, str] = {
     "nxq4_h_no_outlier": "nxq4_h_no_outliers",
     "nxq4_h_base": "nxq4_h_no_outliers",
     "nxq4_h_plain": "nxq4_h_no_outliers",
+    "nxq_mix": "nxq_mix",
+    "nxqmix": "nxq_mix",
+    "mixed": "nxq_mix",
+    "nxq2_e8": "nxq2_e8",
+    "nxq_e8": "nxq2_e8",
+    "e8": "nxq2_e8",
     "nxq2_h": "nxq2_h",
     "q4_0": "q4_0",
     "iq4_nl": "iq4_nl",
     "iq2_xxs": "iq2_xxs",
     "bf16": "bf16",
 }
+
+# Canonical NXQ2_E8 (qtype=43) 2-shell 8D E8 lattice codebooks
+_E8_QTYPE = 43
+_E8_ALPHA2 = np.float32(19.0 / 32.0)
+_E8_INV_SCALE = np.float32(1.0 / 64.0)
+
+
+def _build_e8_codebooks() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    c1 = np.zeros((256, 8), dtype=np.int16)
+    t1_map = np.full((8, 8, 2, 2), 255, dtype=np.uint8)
+    idx = 0
+    # 0..111: Type-1 (±64, ±64, 0^6) — canonical order matching native/supercluster
+    for i in range(8):
+        for j in range(i + 1, 8):
+            for s in range(4):
+                bi = (s >> 1) & 1
+                bj = s & 1
+                c1[idx, i] = -64 if bi else 64
+                c1[idx, j] = -64 if bj else 64
+                t1_map[i, j, bi, bj] = idx
+                idx += 1
+    # 112..239: Type-2 (±32)^8 even minus count
+    for m in range(128):
+        m8 = m | ((bin(m).count("1") & 1) << 7)
+        for k in range(8):
+            c1[idx, k] = -32 if ((m8 >> k) & 1) else 32
+        idx += 1
+    # 240..255: Type-3 (±64, 0^7)
+    for i in range(8):
+        for neg in range(2):
+            c1[240 + (i << 1) + neg, i] = -64 if neg else 64
+            idx += 1
+    assert idx == 256
+    c2 = ((c1.astype(np.int32) * 19) // 32).astype(np.int16)
+    return c1, c2, t1_map
+
+
+_E8_C1_I16, _E8_C2_I16, _E8_T1_MAP = _build_e8_codebooks()
+_E8_C1_F32 = (_E8_C1_I16.astype(np.float32) * _E8_INV_SCALE).astype(np.float32)
+_E8_C2_F32 = (_E8_C2_I16.astype(np.float32) * _E8_INV_SCALE).astype(np.float32)
+_E8_C1_F32_T = np.ascontiguousarray(_E8_C1_F32.T)
+_E8_C2_F32_T = np.ascontiguousarray(_E8_C2_F32.T)
+_E8_C1_N2 = np.sum(_E8_C1_F32 * _E8_C1_F32, axis=-1).astype(np.float32)
+_E8_C2_N2 = np.sum(_E8_C2_F32 * _E8_C2_F32, axis=-1).astype(np.float32)
+_E8_C1_DOT_C2 = np.ascontiguousarray(_E8_C1_F32 @ _E8_C2_F32_T, dtype=np.float32)
+_E8_T2_BIT_W = np.array([1, 2, 4, 8, 16, 32, 64], dtype=np.uint8)
 
 # Precomputed IQ2_XXS codebook matrix (256 x 8) and squared norms for fast real encoding
 _IQ2XXS_GRID_U8 = _iqt.IQ2XXS_GRID.view(np.uint8).reshape(256, 8).astype(np.float32)
@@ -252,6 +309,214 @@ def _dequant_nxq2_h_np(pkg: dict[str, Any]) -> np.ndarray:
     return _fwht32_ortho(rot.reshape(rows, cols)).astype(np.float32, copy=False)
 
 
+def _e8_nearest_shell_o8(u: np.ndarray) -> np.ndarray:
+    """Exact O(8) nearest-point search over canonical 256-entry `kE8C1` shell."""
+    n = int(u.shape[0])
+    if n == 0:
+        return np.empty(0, dtype=np.uint8)
+    ar = np.arange(n)
+    au = np.abs(u)
+    order = np.argsort(-au, axis=1)
+    top0 = order[:, 0]
+    top1 = order[:, 1]
+    a0 = au[ar, top0]
+    a1 = au[ar, top1]
+
+    # Type-1: (±1, ±1, 0^6), ||c||^2 = 2, score = 2*(|u_i| + |u_j|) - 2
+    i1 = np.minimum(top0, top1)
+    j1 = np.maximum(top0, top1)
+    b1 = (u[ar, i1] < np.float32(0.0)).astype(np.int64)
+    b2 = (u[ar, j1] < np.float32(0.0)).astype(np.int64)
+    idx1 = _E8_T1_MAP[i1, j1, b1, b2]
+    sc1 = np.float32(2.0) * (a0 + a1) - np.float32(2.0)
+
+    # Type-2: (±0.5)^8 even minus count, ||c||^2 = 2, score = sum(±u) - 2
+    neg = u < np.float32(0.0)
+    odd = (np.sum(neg, axis=1) & 1) == 1
+    if np.any(odd):
+        min_pos = order[:, 7]
+        neg = neg.copy()
+        neg[odd, min_pos[odd]] = ~neg[odd, min_pos[odd]]
+    sum_signed = np.sum(np.where(neg, -u, u), axis=1)
+    idx2 = (np.uint8(112) + np.sum(neg[:, :7].astype(np.uint8) * _E8_T2_BIT_W[None, :], axis=1)).astype(np.uint8)
+    sc2 = sum_signed - np.float32(2.0)
+
+    # Type-3: (±1, 0^7), ||c||^2 = 1, score = 2*|u_i| - 1
+    neg_top0 = (u[ar, top0] < np.float32(0.0)).astype(np.uint8)
+    idx3 = (np.uint8(240) + np.uint8(2) * top0.astype(np.uint8) + neg_top0).astype(np.uint8)
+    sc3 = np.float32(2.0) * a0 - np.float32(1.0)
+
+    best = np.where(sc2 >= sc1, idx2, idx1)
+    best_sc = np.maximum(sc1, sc2)
+    return np.where(sc3 > best_sc, idx3, best).astype(np.uint8)
+
+
+def _e8_assign_2shell_topk(
+    y_dot_c1: np.ndarray,
+    y_dot_c2: np.ndarray,
+    d_sub: np.ndarray,
+    topk: int = 12,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact top-K joint 2-shell E8 assignment over canonical `kE8C1`/`kE8C2`."""
+    n_sub = int(y_dot_c1.shape[0])
+    rows_idx = np.arange(n_sub)
+    d_half = d_sub * np.float32(0.5)
+    sc1 = y_dot_c1 - d_half[:, None] * _E8_C1_N2[None, :]
+    tk = np.argpartition(-sc1, topk, axis=-1)[:, :topk]
+    best_score = np.full(n_sub, -np.inf, dtype=np.float32)
+    best_i1 = np.zeros(n_sub, dtype=np.uint8)
+    best_i2 = np.zeros(n_sub, dtype=np.uint8)
+    for k in range(topk):
+        c1i = tk[:, k]
+        base_s = y_dot_c1[rows_idx, c1i] - d_half * _E8_C1_N2[c1i]
+        sc2 = y_dot_c2 - d_sub[:, None] * _E8_C1_DOT_C2[c1i] - d_half[:, None] * _E8_C2_N2[None, :]
+        c2i = np.argmax(sc2, axis=-1)
+        tot_s = base_s + sc2[rows_idx, c2i]
+        imp = tot_s > best_score
+        best_score = np.where(imp, tot_s, best_score)
+        best_i1 = np.where(imp, c1i.astype(np.uint8), best_i1)
+        best_i2 = np.where(imp, c2i.astype(np.uint8), best_i2)
+    return best_i1, best_i2
+
+
+def _encode_e8_blocks_np(blocks_f32: np.ndarray) -> bytes:
+    """Pack `[n_blocks, 32]` FP32 blocks into canonical 10B/block `NXQ2_E8`."""
+    n_blk = int(blocks_f32.shape[0])
+    if n_blk == 0:
+        return b""
+    y = np.ascontiguousarray(blocks_f32, dtype=np.float32).reshape(n_blk, 32)
+    rms = np.sqrt(np.mean(y * y, axis=-1)).astype(np.float32)
+    y8 = y.reshape(n_blk * 4, 8)
+    y_dot_c1 = y8 @ _E8_C1_F32_T
+    y_dot_c2 = y8 @ _E8_C2_F32_T
+
+    best_err = np.full(n_blk, np.inf, dtype=np.float32)
+    best_d = np.zeros(n_blk, dtype=np.float32)
+
+    for g in (1.25, 1.65, 2.05):
+        d = rms * np.float32(g)
+        si1, si2 = _e8_assign_2shell_topk(y_dot_c1, y_dot_c2, np.repeat(d, 4), topk=4)
+        q = (_E8_C1_F32[si1] + _E8_C2_F32[si2]).reshape(n_blk, 32)
+        denom = np.sum(q * q, axis=-1)
+        numer = np.sum(y * q, axis=-1)
+        d_opt = np.divide(numer, denom, out=np.zeros_like(denom), where=(denom > np.float32(1e-12))).astype(np.float32)
+        d_opt = np.maximum(d_opt, np.float32(0.0))
+        err_b = np.sum((y - q * d_opt[:, None]) ** 2, axis=-1)
+        imp_b = err_b < best_err
+        best_err = np.where(imp_b, err_b, best_err)
+        best_d = np.where(imp_b, d_opt, best_d)
+
+    # Quantize block scale to FP16 LE (canonical: (kE8C1 + kE8C2) * fp16(d) * (1/64)) and lock indices.
+    d_f16 = np.clip(best_d, np.float32(0.0), np.float32(65504.0)).astype("<f2")
+    d_eff = d_f16.astype(np.float32)
+    idx1, idx2 = _e8_assign_2shell_topk(y_dot_c1, y_dot_c2, np.repeat(d_eff, 4), topk=4)
+    zero_b = d_eff <= np.float32(0.0)
+    i1_b = idx1.reshape(n_blk, 4)
+    i2_b = idx2.reshape(n_blk, 4)
+    if np.any(zero_b):
+        i1_b[zero_b] = 0
+        i2_b[zero_b] = 0
+
+    out = np.empty((n_blk, 10), dtype=np.uint8)
+    out[:, :2] = d_f16.view(np.uint8).reshape(n_blk, 2)
+    out[:, 2::2] = i1_b
+    out[:, 3::2] = i2_b
+    return out.tobytes()
+
+
+def _decode_e8_blocks_np(raw_bytes: bytes, n_blocks: int) -> np.ndarray:
+    """Decode canonical 10B/block `NXQ2_E8` bytes into `[n_blocks, 32]` FP32."""
+    if n_blocks == 0:
+        return np.empty((0, 32), dtype=np.float32)
+    raw = np.frombuffer(raw_bytes, dtype=np.uint8, count=n_blocks * 10).reshape(n_blocks, 10)
+    d_f32 = raw[:, :2].copy().view("<f2").reshape(n_blocks).astype(np.float32)
+    idx1 = raw[:, 2::2]
+    idx2 = raw[:, 3::2]
+    recon = (_E8_C1_I16[idx1].astype(np.float32) + _E8_C2_I16[idx2].astype(np.float32)) * _E8_INV_SCALE
+    return (recon * d_f32[:, None, None]).reshape(n_blocks, 32).astype(np.float32, copy=False)
+
+
+def _pack_nxq2_e8_np(w_f32: np.ndarray) -> dict[str, Any]:
+    rows, cols = int(w_f32.shape[0]), int(w_f32.shape[1])
+    if (cols % 32) != 0:
+        raise ValueError(f"NXQ2_E8 requires cols % 32 == 0, got {cols}")
+    nb = rows * (cols // 32)
+    packed = _encode_e8_blocks_np(np.ascontiguousarray(w_f32, dtype=np.float32).reshape(nb, 32))
+    return {"rows": rows, "cols": cols, "blocks": packed, "packed_bytes": len(packed)}
+
+
+def _dequant_nxq2_e8_np(pkg: dict[str, Any]) -> np.ndarray:
+    rows, cols = int(pkg["rows"]), int(pkg["cols"])
+    nb = rows * (cols // 32)
+    return _decode_e8_blocks_np(pkg["blocks"], nb).reshape(rows, cols)
+
+
+def _pack_nxq_mix_np(w_f32: np.ndarray, *, top_p_4bit: float = 0.30, apply_fwht: bool = True) -> dict[str, Any]:
+    """Mixed-bit FWHT-32 codec: top `top_p_4bit` energy blocks NXQ4_H (18B), rest NXQ2_E8 (10B) + 1 bit/blk bitmap."""
+    rows, cols = int(w_f32.shape[0]), int(w_f32.shape[1])
+    if (cols % 32) != 0:
+        raise ValueError(f"NXQ_MIX requires cols % 32 == 0, got {cols}")
+    nb = rows * (cols // 32)
+    work = _fwht32_ortho(w_f32) if apply_fwht else np.ascontiguousarray(w_f32, dtype=np.float32)
+    blocks = work.reshape(nb, 32)
+    energies = np.sum(blocks * blocks, axis=1)
+    k4 = max(0, min(nb, int(round(float(nb) * float(top_p_4bit)))))
+    is_4bit = np.zeros(nb, dtype=bool)
+    if k4 == nb:
+        is_4bit[:] = True
+    elif k4 > 0:
+        top_idx = np.argpartition(energies, -k4)[-k4:]
+        is_4bit[top_idx] = True
+
+    idx4 = np.flatnonzero(is_4bit)
+    idx2 = np.flatnonzero(~is_4bit)
+
+    b4 = b""
+    if idx4.size > 0:
+        blk4 = blocks[idx4]
+        rms4 = np.sqrt(np.mean(blk4 * blk4, axis=1, keepdims=True))
+        inv_s4 = np.where(rms4 > np.float32(1e-12), np.float32(1.0) / rms4, np.float32(0.0))
+        q_idx = np.argmin(np.abs((blk4 * inv_s4)[:, :, None] - NXQ4_LUT_F32[None, None, :]), axis=2).astype(np.uint8)
+        c = NXQ4_LUT_F32[q_idx]
+        denom = np.sum(c * c, axis=1, keepdims=True)
+        d_opt = np.where(denom > np.float32(1e-12), np.sum(blk4 * c, axis=1, keepdims=True) / denom, rms4)
+        d_f16 = np.maximum(d_opt, np.float32(0.0)).astype("<f2")
+        qs = (q_idx[:, :16] | (q_idx[:, 16:] << np.uint8(4))).astype(np.uint8)
+        b4 = np.concatenate([d_f16.view(np.uint8).reshape(idx4.size, 2), qs], axis=1).tobytes()
+
+    b2 = _encode_e8_blocks_np(blocks[idx2]) if idx2.size > 0 else b""
+    bitmap_bytes = (nb + 7) // 8
+    return {
+        "rows": rows,
+        "cols": cols,
+        "apply_fwht": bool(apply_fwht),
+        "is_4bit": is_4bit,
+        "blocks_4": b4,
+        "blocks_2": b2,
+        "packed_bytes": len(b4) + len(b2) + bitmap_bytes,
+        "blocks_4bit": int(idx4.size),
+        "blocks_e8": int(idx2.size),
+    }
+
+
+def _dequant_nxq_mix_np(pkg: dict[str, Any]) -> np.ndarray:
+    rows, cols = int(pkg["rows"]), int(pkg["cols"])
+    nb = rows * (cols // 32)
+    is_4bit = np.asarray(pkg["is_4bit"], dtype=bool)
+    out = np.zeros((nb, 32), dtype=np.float32)
+    idx4 = np.flatnonzero(is_4bit)
+    idx2 = np.flatnonzero(~is_4bit)
+    if idx4.size > 0:
+        raw4 = np.frombuffer(pkg["blocks_4"], dtype=np.uint8, count=idx4.size * 18).reshape(idx4.size, 18)
+        d4 = raw4[:, :2].copy().view("<f2").astype(np.float32)
+        qs = raw4[:, 2:]
+        out[idx4] = np.concatenate([NXQ4_LUT_F32[qs & 0x0F], NXQ4_LUT_F32[qs >> 4]], axis=1) * d4
+    if idx2.size > 0:
+        out[idx2] = _decode_e8_blocks_np(pkg["blocks_2"], int(idx2.size))
+    mat = out.reshape(rows, cols)
+    return _fwht32_ortho(mat) if pkg.get("apply_fwht", True) else mat
+
+
 def _pack_iq2_xxs_np(w_f32: np.ndarray) -> bytes:
     """Clean-room GGML IQ2_XXS (type 16, 256 elems -> 66 B) encoder."""
     w = np.ascontiguousarray(w_f32, dtype=np.float32)
@@ -360,11 +625,46 @@ def _try_native_nxq_eval(
     gemm_iters: int,
     outlier_frac: float = 0.01,
 ) -> dict[str, Any] | None:
-    """Dynamically delegate to native `NxqMatrix` / `NEXUS_QTYPE_NXQ*` if present."""
+    """Dynamically delegate to native `NxqMatrix` / `NxqMixMatrix` if present."""
     if not getattr(ffi, "native_available", False):
         return None
-    qtype_name = "NEXUS_QTYPE_NXQ2_H" if fmt == "nxq2_h" else "NEXUS_QTYPE_NXQ4_H"
-    qtype_id = getattr(ffi, qtype_name, None)
+    if fmt == "nxq_mix":
+        mix_cls = getattr(ffi, "NxqMixMatrix", None)
+        if mix_cls is not None and hasattr(mix_cls, "from_f32"):
+            try:
+                t0 = time.perf_counter()
+                mat = mix_cls.from_f32(w, top_p_4bit=0.30, apply_fwht=True, select_mode=0)
+                quant_ms = (time.perf_counter() - t0) * 1e3
+                t1 = time.perf_counter()
+                w_hat = np.asarray(mat.dequant_f32(), dtype=np.float32)[:, : w.shape[1]]
+                dequant_ms = (time.perf_counter() - t1) * 1e3
+                t2 = time.perf_counter()
+                y_hat = None
+                for _ in range(gemm_iters):
+                    y_hat = mat.gemm(x)
+                gemm_ms = (time.perf_counter() - t2) * 1e3 / gemm_iters
+                packed_bytes = int(getattr(mat, "nbytes", 0))
+                if packed_bytes > 0:
+                    return {
+                        "w_hat": w_hat,
+                        "y_hat": np.asarray(y_hat, dtype=np.float32) if y_hat is not None else None,
+                        "packed_bytes": packed_bytes,
+                        "quant_ms": quant_ms,
+                        "dequant_ms": dequant_ms,
+                        "gemm_ms": gemm_ms,
+                        "native_accel": bool(getattr(mat, "is_native", False)),
+                    }
+            except (TypeError, ValueError, AttributeError, RuntimeError, OSError):
+                return None
+        return None
+
+    qtype_name_map = {
+        "nxq2_h": "NEXUS_QTYPE_NXQ2_H",
+        "nxq2_e8": "NEXUS_QTYPE_NXQ2_E8",
+        "nxq4_h": "NEXUS_QTYPE_NXQ4_H",
+        "nxq4_h_no_outliers": "NEXUS_QTYPE_NXQ4_H",
+    }
+    qtype_id = getattr(ffi, qtype_name_map.get(fmt, "NEXUS_QTYPE_NXQ4_H"), None)
     if qtype_id is None:
         return None
     nxq_cls = getattr(ffi, "NxqMatrix", None)
@@ -398,7 +698,7 @@ def _try_native_nxq_eval(
                     "gemm_ms": gemm_ms,
                     "native_accel": bool(getattr(mat, "is_native", False)),
                 }
-        except (TypeError, ValueError, AttributeError):
+        except (TypeError, ValueError, AttributeError, RuntimeError, OSError):
             return None
     return None
 
@@ -425,7 +725,7 @@ def _eval_format(
     native_accel = False
     y_hat: np.ndarray | None = None
 
-    if fmt in ("nxq4_h", "nxq4_h_no_outliers", "nxq2_h"):
+    if fmt in ("nxq4_h", "nxq4_h_no_outliers", "nxq_mix", "nxq2_e8", "nxq2_h"):
         nat = _try_native_nxq_eval(fmt, w, x, gemm_iters, outlier_frac=outlier_frac)
         if nat is not None:
             w_hat = nat["w_hat"]
@@ -435,6 +735,30 @@ def _eval_format(
             dequant_ms = nat["dequant_ms"]
             gemm_ms = nat["gemm_ms"]
             native_accel = bool(nat["native_accel"])
+        elif fmt == "nxq_mix":
+            t0 = time.perf_counter()
+            pkg = _pack_nxq_mix_np(w, top_p_4bit=0.30, apply_fwht=True)
+            quant_ms = (time.perf_counter() - t0) * 1e3
+            t1 = time.perf_counter()
+            w_hat = _dequant_nxq_mix_np(pkg)
+            dequant_ms = (time.perf_counter() - t1) * 1e3
+            t2 = time.perf_counter()
+            for _ in range(gemm_iters):
+                y_hat = x @ w_hat.T
+            gemm_ms = (time.perf_counter() - t2) * 1e3 / gemm_iters
+            packed_bytes = int(pkg["packed_bytes"])
+        elif fmt == "nxq2_e8":
+            t0 = time.perf_counter()
+            pkg = _pack_nxq2_e8_np(w)
+            quant_ms = (time.perf_counter() - t0) * 1e3
+            t1 = time.perf_counter()
+            w_hat = _dequant_nxq2_e8_np(pkg)
+            dequant_ms = (time.perf_counter() - t1) * 1e3
+            t2 = time.perf_counter()
+            for _ in range(gemm_iters):
+                y_hat = x @ w_hat.T
+            gemm_ms = (time.perf_counter() - t2) * 1e3 / gemm_iters
+            packed_bytes = int(pkg["packed_bytes"])
         elif fmt == "nxq2_h":
             t0 = time.perf_counter()
             pkg = _pack_nxq2_h_np(w)
@@ -491,18 +815,37 @@ def _eval_format(
             and hasattr(lib, "nexus_iq4_nl_dequant_f32")
         )
     elif fmt == "iq2_xxs":
-        t0 = time.perf_counter()
-        blob = _pack_iq2_xxs_np(w)
-        quant_ms = (time.perf_counter() - t0) * 1e3
-        t1 = time.perf_counter()
-        w_hat = _iqt.dequant_iq2_xxs(blob, rows, cols)
-        dequant_ms = (time.perf_counter() - t1) * 1e3
-        t2 = time.perf_counter()
-        for _ in range(gemm_iters):
-            y_hat = x @ w_hat.T
-        gemm_ms = (time.perf_counter() - t2) * 1e3 / gemm_iters
-        packed_bytes = len(blob)
-        native_accel = False
+        used_native = False
+        if has_native_quant and hasattr(ffi, "NEXUS_QTYPE_IQ2_XXS"):
+            try:
+                t0 = time.perf_counter()
+                qm = ffi.QuantMatrix.from_f32(w, qtype=ffi.NEXUS_QTYPE_IQ2_XXS)
+                quant_ms = (time.perf_counter() - t0) * 1e3
+                t1 = time.perf_counter()
+                w_hat = qm.dequant_f32(strip_pad=True)
+                dequant_ms = (time.perf_counter() - t1) * 1e3
+                t2 = time.perf_counter()
+                for _ in range(gemm_iters):
+                    y_hat = qm.gemm(x)
+                gemm_ms = (time.perf_counter() - t2) * 1e3 / gemm_iters
+                packed_bytes = int(qm.nbytes)
+                native_accel = True
+                used_native = True
+            except (ValueError, RuntimeError, OSError):
+                used_native = False
+        if not used_native:
+            t0 = time.perf_counter()
+            blob = _pack_iq2_xxs_np(w)
+            quant_ms = (time.perf_counter() - t0) * 1e3
+            t1 = time.perf_counter()
+            w_hat = _iqt.dequant_iq2_xxs(blob, rows, cols)
+            dequant_ms = (time.perf_counter() - t1) * 1e3
+            t2 = time.perf_counter()
+            for _ in range(gemm_iters):
+                y_hat = x @ w_hat.T
+            gemm_ms = (time.perf_counter() - t2) * 1e3 / gemm_iters
+            packed_bytes = len(blob)
+            native_accel = False
     elif fmt == "bf16":
         t0 = time.perf_counter()
         bf = _f32_to_bf16_u16_exact(w)

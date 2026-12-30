@@ -43,6 +43,7 @@ assert _NXAC_HDR.size == 24, f"Expected 24-byte NXAC header, got {_NXAC_HDR.size
 
 _NXAC_TAG_BYTES = 16
 _FLAG_WAS_1D = 1 << 0
+_FLAG_DELTA_KEYFRAME = 1 << 1
 _GROUP_SIZE = 32
 _FRAME_LEN = struct.Struct("<I")
 
@@ -50,12 +51,16 @@ _MODE_FP32 = 0
 _MODE_BF16 = 1
 _MODE_INT8_G32 = 2
 _MODE_FWHT_NXQ4 = 3
+_MODE_FWHT_E8 = 4
+_MODE_FWHT_NXQ4_DELTA = 5
 
 _MODE_NAME_TO_ID: dict[str, int] = {
     "fp32": _MODE_FP32,
     "bf16": _MODE_BF16,
     "int8_g32": _MODE_INT8_G32,
     "fwht_nxq4": _MODE_FWHT_NXQ4,
+    "fwht_e8": _MODE_FWHT_E8,
+    "fwht_nxq4_delta": _MODE_FWHT_NXQ4_DELTA,
 }
 _MODE_ID_TO_NAME: dict[int, str] = {v: k for k, v in _MODE_NAME_TO_ID.items()}
 
@@ -67,8 +72,53 @@ _NXQ4_LUT_I8 = np.array(
 _NXQ4_CENTROIDS = (_NXQ4_LUT_I8 * np.float32(1.0 / 38.2)).astype(np.float32)
 _NXQ4_MIDPOINTS = (np.float32(0.5) * (_NXQ4_CENTROIDS[:-1] + _NXQ4_CENTROIDS[1:])).astype(np.float32)
 _NXQ4_BLOCK_BYTES = 18
+_NXQ2_E8_BLOCK_BYTES = 10
 _NXQ_SIGN_SEED = np.uint64(0x4E58514841443332)
 _SIGN_CACHE: dict[int, np.ndarray] = {}
+
+
+def _build_e8_codebooks() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build canonical E8 2-shell codebooks kE8C1/kE8C2 (alpha_2 = 19/32, inv_scale = 1/64)."""
+    c1 = np.zeros((256, 8), dtype=np.int8)
+    idx = 0
+    for i in range(8):
+        for j in range(i + 1, 8):
+            for s in range(4):
+                c1[idx, i] = -64 if (s & 2) else 64
+                c1[idx, j] = -64 if (s & 1) else 64
+                idx += 1
+    for m7 in range(128):
+        m8 = m7 | ((bin(m7).count("1") & 1) << 7)
+        for k in range(8):
+            c1[112 + m7, k] = -32 if ((m8 >> k) & 1) else 32
+    for i in range(8):
+        for neg in range(2):
+            c1[240 + (i << 1) + neg, i] = -64 if neg else 64
+    c2 = ((c1.astype(np.int32) * 19) // 32).astype(np.int8)
+    c1_f = (c1.astype(np.float32) * np.float32(1.0 / 64.0)).astype(np.float32)
+    c2_f = (c2.astype(np.float32) * np.float32(1.0 / 64.0)).astype(np.float32)
+    c1_half_n2 = (np.float32(0.5) * np.sum(c1_f * c1_f, axis=-1)).astype(np.float32)
+    c2_half_n2 = (np.float32(0.5) * np.sum(c2_f * c2_f, axis=-1)).astype(np.float32)
+    c1_n2 = np.sum(c1_f * c1_f, axis=-1).astype(np.float32)
+    c2_n2 = np.sum(c2_f * c2_f, axis=-1).astype(np.float32)
+    c1_dot_c2 = np.ascontiguousarray(c1_f @ c2_f.T, dtype=np.float32)
+    for arr in (c1, c2, c1_f, c2_f, c1_half_n2, c2_half_n2, c1_n2, c2_n2, c1_dot_c2):
+        arr.setflags(write=False)
+    return c1, c2, c1_f, c2_f, c1_n2, c2_n2, c1_dot_c2
+
+
+_E8_C1_I8, _E8_C2_I8, _E8_C1_F32, _E8_C2_F32, _E8_C1_N2, _E8_C2_N2, _E8_C1_DOT_C2 = _build_e8_codebooks()
+_E8_C1_F32_T = np.ascontiguousarray(_E8_C1_F32.T)
+_E8_C2_F32_T = np.ascontiguousarray(_E8_C2_F32.T)
+
+
+def _get_native_ffi() -> Any:
+    try:
+        from nexus import native_ffi as ffi
+
+        return ffi
+    except Exception:
+        return None
 
 _DEFAULT_MAC_KEY = hashlib.blake2b(b"nexus.cloud.supercluster.nxac.v1", digest_size=32).digest()
 
@@ -201,23 +251,39 @@ def _fwht_nxq4_payload_bytes(rows: int, cols: int) -> int:
     return rows * n_groups * _NXQ4_BLOCK_BYTES
 
 
-def _encode_fwht_nxq4(arr2d: np.ndarray) -> bytes:
-    """Encode (rows, cols) FP32 using Rademacher + FWHT-32 + locked 16-level NXQ4_H codebook."""
-    rows, cols = arr2d.shape
-    if rows == 0 or cols == 0:
-        return b""
+def _fwht_e8_payload_bytes(rows: int, cols: int) -> int:
+    if rows <= 0 or cols <= 0:
+        return 0
     n_groups = (cols + _GROUP_SIZE - 1) // _GROUP_SIZE
-    pad_cols = n_groups * _GROUP_SIZE
+    return rows * n_groups * _NXQ2_E8_BLOCK_BYTES
+
+
+def _fwht_nxq4_delta_payload_bytes(rows: int, cols: int, active_frac: float = 0.5) -> int:
+    if rows <= 0 or cols <= 0:
+        return 4
+    n_groups = (cols + _GROUP_SIZE - 1) // _GROUP_SIZE
+    n_blocks = rows * n_groups
+    mask_len = (n_blocks + 7) // 8
+    af = min(1.0, max(0.0, float(active_frac)))
+    n_active = int(round(n_blocks * af))
+    return 4 + mask_len + n_active * _NXQ4_BLOCK_BYTES
+
+
+def _pad_clean_f32(arr2d: np.ndarray, pad_cols: int) -> np.ndarray:
+    rows, cols = arr2d.shape
     if pad_cols != cols:
         padded = np.zeros((rows, pad_cols), dtype=np.float32)
         padded[:, :cols] = arr2d
     else:
         padded = arr2d
-    clean = np.where(np.isfinite(padded), padded, np.float32(0.0)).astype(np.float32, copy=False)
-    signs = _rademacher_signs(pad_cols)
-    y = _fwht32_f32((clean * signs[None, :]).reshape(-1, _GROUP_SIZE))
-    n_blocks = int(y.shape[0])
+    return np.where(np.isfinite(padded), padded, np.float32(0.0)).astype(np.float32, copy=False)
 
+
+def _pack_fwht_nxq4_signed_blocks(signed_blocks: np.ndarray) -> bytes:
+    n_blocks = int(signed_blocks.shape[0])
+    if n_blocks == 0:
+        return b""
+    y = _fwht32_f32(signed_blocks.reshape(n_blocks, _GROUP_SIZE))
     rms = np.sqrt(np.mean(y * y, axis=-1)).astype(np.float32)
     inv_d = np.divide(np.float32(1.0), rms, out=np.zeros_like(rms), where=(rms > 0.0))
     q = np.searchsorted(_NXQ4_MIDPOINTS, y * inv_d[:, None])
@@ -253,6 +319,31 @@ def _encode_fwht_nxq4(arr2d: np.ndarray) -> bytes:
     return out.tobytes()
 
 
+def _unpack_fwht_nxq4_signed_blocks(payload: bytes | memoryview, n_blocks: int) -> np.ndarray:
+    if n_blocks == 0:
+        return np.empty((0, _GROUP_SIZE), dtype=np.float32)
+    raw = np.frombuffer(payload, dtype=np.uint8).reshape(n_blocks, _NXQ4_BLOCK_BYTES)
+    d = np.ascontiguousarray(raw[:, :2]).view("<f2").reshape(n_blocks).astype(np.float32)
+    qs = raw[:, 2:]
+    lo = qs & np.uint8(0x0F)
+    hi = qs >> np.uint8(4)
+    q = np.concatenate([lo, hi], axis=1)
+    y = _NXQ4_CENTROIDS[q] * d[:, None]
+    return _fwht32_f32(y).reshape(n_blocks, _GROUP_SIZE)
+
+
+def _encode_fwht_nxq4(arr2d: np.ndarray) -> bytes:
+    """Encode (rows, cols) FP32 using Rademacher + FWHT-32 + locked 16-level NXQ4_H codebook."""
+    rows, cols = arr2d.shape
+    if rows == 0 or cols == 0:
+        return b""
+    n_groups = (cols + _GROUP_SIZE - 1) // _GROUP_SIZE
+    pad_cols = n_groups * _GROUP_SIZE
+    clean = _pad_clean_f32(arr2d, pad_cols)
+    signs = _rademacher_signs(pad_cols)
+    return _pack_fwht_nxq4_signed_blocks((clean * signs[None, :]).reshape(-1, _GROUP_SIZE))
+
+
 def _decode_fwht_nxq4(payload: bytes | memoryview, rows: int, cols: int) -> np.ndarray:
     expected = _fwht_nxq4_payload_bytes(rows, cols)
     if len(payload) != expected:
@@ -262,15 +353,225 @@ def _decode_fwht_nxq4(payload: bytes | memoryview, rows: int, cols: int) -> np.n
     n_groups = (cols + _GROUP_SIZE - 1) // _GROUP_SIZE
     pad_cols = n_groups * _GROUP_SIZE
     n_blocks = rows * n_groups
-    raw = np.frombuffer(payload, dtype=np.uint8).reshape(n_blocks, _NXQ4_BLOCK_BYTES)
-    d = np.ascontiguousarray(raw[:, :2]).view("<f2").reshape(n_blocks).astype(np.float32)
-    qs = raw[:, 2:]
-    lo = qs & np.uint8(0x0F)
-    hi = qs >> np.uint8(4)
-    q = np.concatenate([lo, hi], axis=1)
-    y = _NXQ4_CENTROIDS[q] * d[:, None]
-    x_rec = _fwht32_f32(y).reshape(rows, pad_cols) * _rademacher_signs(pad_cols)[None, :]
+    x_signed = _unpack_fwht_nxq4_signed_blocks(payload, n_blocks)
+    x_rec = x_signed.reshape(rows, pad_cols) * _rademacher_signs(pad_cols)[None, :]
     return np.ascontiguousarray(x_rec[:, :cols], dtype=np.float32)
+
+
+def _e8_assign_2shell_exact_topk(
+    y_dot_c1: np.ndarray,
+    y_dot_c2: np.ndarray,
+    d_sub: np.ndarray,
+    *,
+    topk: int = 12,
+) -> tuple[np.ndarray, np.ndarray]:
+    """2-shell E8 assignment minimizing ||y - d*(c1 + c2)||^2 over top-k c1 candidates."""
+    n_sub = int(d_sub.shape[0])
+    rows_idx = np.arange(n_sub)
+    d_half = d_sub * np.float32(0.5)
+    sc1 = y_dot_c1 - d_half[:, None] * _E8_C1_N2[None, :]
+    tk = np.argpartition(-sc1, topk, axis=-1)[:, :topk]
+    best_score = np.full(n_sub, -np.inf, dtype=np.float32)
+    best_i1 = np.zeros(n_sub, dtype=np.uint8)
+    best_i2 = np.zeros(n_sub, dtype=np.uint8)
+    for k in range(topk):
+        c1i = tk[:, k]
+        base_s = y_dot_c1[rows_idx, c1i] - d_half * _E8_C1_N2[c1i]
+        sc2 = y_dot_c2 - d_sub[:, None] * _E8_C1_DOT_C2[c1i] - d_half[:, None] * _E8_C2_N2[None, :]
+        c2i = np.argmax(sc2, axis=-1)
+        tot_s = base_s + sc2[rows_idx, c2i]
+        imp = tot_s > best_score
+        best_score = np.where(imp, tot_s, best_score)
+        best_i1 = np.where(imp, c1i.astype(np.uint8), best_i1)
+        best_i2 = np.where(imp, c2i.astype(np.uint8), best_i2)
+    return best_i1, best_i2
+
+
+def _encode_fwht_e8(arr2d: np.ndarray) -> bytes:
+    """Encode (rows, cols) FP32 using Rademacher + FWHT-32 + canonical NXQ2_E8 (10B/32)."""
+    rows, cols = arr2d.shape
+    if rows == 0 or cols == 0:
+        return b""
+    n_groups = (cols + _GROUP_SIZE - 1) // _GROUP_SIZE
+    pad_cols = n_groups * _GROUP_SIZE
+    n_blocks = rows * n_groups
+    expected_len = n_blocks * _NXQ2_E8_BLOCK_BYTES
+    clean = _pad_clean_f32(arr2d, pad_cols)
+    signed = np.ascontiguousarray(clean * _rademacher_signs(pad_cols)[None, :], dtype=np.float32)
+
+    ffi = _get_native_ffi()
+    pack_fn = getattr(ffi, "nxq2_e8_pack_f32", None) if ffi is not None else None
+    if callable(pack_fn):
+        try:
+            packed = pack_fn(signed, apply_fwht=True)
+            if isinstance(packed, (bytes, bytearray, memoryview)) and len(packed) == expected_len:
+                return bytes(packed)
+        except Exception:
+            pass
+
+    y = _fwht32_f32(signed.reshape(n_blocks, _GROUP_SIZE))
+    rms = np.sqrt(np.mean(y * y, axis=-1)).astype(np.float32)
+    y8 = y.reshape(n_blocks * 4, 8)
+    y_dot_c1 = y8 @ _E8_C1_F32_T
+    y_dot_c2 = y8 @ _E8_C2_F32_T
+
+    best_err = np.full(n_blocks, np.inf, dtype=np.float32)
+    best_d = np.zeros(n_blocks, dtype=np.float32)
+    best_i1 = np.zeros(n_blocks * 4, dtype=np.uint8)
+    best_i2 = np.zeros(n_blocks * 4, dtype=np.uint8)
+
+    for g in (1.15, 1.40, 1.65, 1.90, 2.20):
+        d = rms * np.float32(g)
+        d_sub = np.repeat(d, 4)
+        si1, si2 = _e8_assign_2shell_exact_topk(y_dot_c1, y_dot_c2, d_sub, topk=12)
+        q = (_E8_C1_F32[si1] + _E8_C2_F32[si2]).reshape(n_blocks, _GROUP_SIZE)
+        denom = np.sum(q * q, axis=-1)
+        numer = np.sum(y * q, axis=-1)
+        d_opt = np.divide(
+            numer,
+            denom,
+            out=np.zeros_like(denom),
+            where=(denom > np.float32(1e-12)),
+        ).astype(np.float32)
+        d_opt = np.maximum(d_opt, np.float32(0.0))
+        err_b = np.sum((y - q * d_opt[:, None]) ** 2, axis=-1)
+        imp_b = err_b < best_err
+        best_err = np.where(imp_b, err_b, best_err)
+        best_d = np.where(imp_b, d_opt, best_d)
+        imp_s = np.repeat(imp_b, 4)
+        best_i1 = np.where(imp_s, si1, best_i1)
+        best_i2 = np.where(imp_s, si2, best_i2)
+
+    d_f16 = np.clip(best_d, 0.0, 65504.0).astype("<f2")
+    d_eff = d_f16.astype(np.float32)
+    idx1, idx2 = _e8_assign_2shell_exact_topk(y_dot_c1, y_dot_c2, np.repeat(d_eff, 4), topk=12)
+    zero_b = d_eff <= 0.0
+    if np.any(zero_b):
+        idx1_m = idx1.reshape(n_blocks, 4)
+        idx2_m = idx2.reshape(n_blocks, 4)
+        idx1_m[zero_b] = 0
+        idx2_m[zero_b] = 0
+
+    out = np.empty((n_blocks, _NXQ2_E8_BLOCK_BYTES), dtype=np.uint8)
+    out[:, :2] = d_f16.view(np.uint8).reshape(n_blocks, 2)
+    out[:, 2::2] = idx1.reshape(n_blocks, 4)
+    out[:, 3::2] = idx2.reshape(n_blocks, 4)
+    return out.tobytes()
+
+
+def _decode_fwht_e8(payload: bytes | memoryview, rows: int, cols: int) -> np.ndarray:
+    expected = _fwht_e8_payload_bytes(rows, cols)
+    if len(payload) != expected:
+        raise ValueError(f"Invalid fwht_e8 payload length: got {len(payload)}, expected {expected}")
+    if rows == 0 or cols == 0:
+        return np.empty((rows, cols), dtype=np.float32)
+    n_groups = (cols + _GROUP_SIZE - 1) // _GROUP_SIZE
+    pad_cols = n_groups * _GROUP_SIZE
+    n_blocks = rows * n_groups
+    signs = _rademacher_signs(pad_cols)
+
+    ffi = _get_native_ffi()
+    dequant_fn = getattr(ffi, "nxq2_e8_dequant_f32", None) if ffi is not None else None
+    if callable(dequant_fn):
+        try:
+            x_signed = dequant_fn(payload, rows, pad_cols, inverse_fwht=True)
+            if isinstance(x_signed, np.ndarray) and x_signed.shape == (rows, pad_cols):
+                x_rec = x_signed.astype(np.float32, copy=False) * signs[None, :]
+                return np.ascontiguousarray(x_rec[:, :cols], dtype=np.float32)
+        except Exception:
+            pass
+
+    raw = np.frombuffer(payload, dtype=np.uint8).reshape(n_blocks, _NXQ2_E8_BLOCK_BYTES)
+    d = np.ascontiguousarray(raw[:, :2]).view("<f2").reshape(n_blocks).astype(np.float32)
+    idx1 = raw[:, 2::2].reshape(n_blocks * 4)
+    idx2 = raw[:, 3::2].reshape(n_blocks * 4)
+    q = (_E8_C1_F32[idx1] + _E8_C2_F32[idx2]).reshape(n_blocks, _GROUP_SIZE)
+    y = q * d[:, None]
+    x_rec = _fwht32_f32(y).reshape(rows, pad_cols) * signs[None, :]
+    return np.ascontiguousarray(x_rec[:, :cols], dtype=np.float32)
+
+
+def _encode_fwht_nxq4_delta(
+    cur2d: np.ndarray,
+    prev2d: np.ndarray | None,
+    *,
+    skip_tol: float = 0.02,
+    abs_tol: float = 1e-5,
+) -> tuple[bytes, int, int, bool]:
+    rows, cols = cur2d.shape
+    if rows == 0 or cols == 0:
+        return struct.pack("<I", 0), 0, 0, (prev2d is None)
+    n_groups = (cols + _GROUP_SIZE - 1) // _GROUP_SIZE
+    pad_cols = n_groups * _GROUP_SIZE
+    n_blocks = rows * n_groups
+    signs = _rademacher_signs(pad_cols)
+    cur_signed = (_pad_clean_f32(cur2d, pad_cols) * signs[None, :]).reshape(n_blocks, _GROUP_SIZE)
+
+    is_keyframe = prev2d is None
+    if is_keyframe:
+        active_mask = np.ones(n_blocks, dtype=bool)
+    else:
+        if prev2d.shape != cur2d.shape:
+            raise ValueError(f"Delta shape mismatch: cur={cur2d.shape}, prev={prev2d.shape}")
+        prev_signed = (_pad_clean_f32(prev2d, pad_cols) * signs[None, :]).reshape(n_blocks, _GROUP_SIZE)
+        diff_b = cur_signed - prev_signed
+        rms_diff = np.sqrt(np.mean(diff_b * diff_b, axis=-1))
+        rms_cur = np.sqrt(np.mean(cur_signed * cur_signed, axis=-1))
+        thresh = np.maximum(np.float32(skip_tol) * rms_cur, np.float32(abs_tol))
+        active_mask = rms_diff > thresh
+
+    active_idx = np.flatnonzero(active_mask)
+    n_active = int(active_idx.size)
+    mask_bytes = np.packbits(active_mask.astype(np.uint8), bitorder="little").tobytes()
+    active_bytes = _pack_fwht_nxq4_signed_blocks(cur_signed[active_idx]) if n_active > 0 else b""
+    payload = struct.pack("<I", n_active) + mask_bytes + active_bytes
+    return payload, n_active, n_blocks, is_keyframe
+
+
+def _decode_fwht_nxq4_delta(
+    payload: bytes | memoryview,
+    rows: int,
+    cols: int,
+    flags: int,
+    prev2d: np.ndarray | None,
+) -> tuple[np.ndarray, int, int, bool]:
+    is_keyframe = bool(flags & _FLAG_DELTA_KEYFRAME)
+    if len(payload) < 4:
+        raise ValueError("Truncated fwht_nxq4_delta payload")
+    (n_active,) = struct.unpack_from("<I", payload, 0)
+    if rows == 0 or cols == 0:
+        if n_active != 0 or len(payload) != 4:
+            raise ValueError("Invalid empty fwht_nxq4_delta payload")
+        return np.empty((rows, cols), dtype=np.float32), 0, 0, is_keyframe
+    n_groups = (cols + _GROUP_SIZE - 1) // _GROUP_SIZE
+    pad_cols = n_groups * _GROUP_SIZE
+    n_blocks = rows * n_groups
+    mask_len = (n_blocks + 7) // 8
+    expected = 4 + mask_len + int(n_active) * _NXQ4_BLOCK_BYTES
+    if len(payload) != expected:
+        raise ValueError(f"Invalid fwht_nxq4_delta payload length: got {len(payload)}, expected {expected}")
+    mask_u8 = np.frombuffer(payload, dtype=np.uint8, count=mask_len, offset=4)
+    active_mask = np.unpackbits(mask_u8, bitorder="little")[:n_blocks].astype(bool)
+    if int(np.count_nonzero(active_mask)) != int(n_active):
+        raise ValueError("Corrupt fwht_nxq4_delta active mask count mismatch")
+
+    if is_keyframe:
+        out_blocks = np.zeros((n_blocks, _GROUP_SIZE), dtype=np.float32)
+    else:
+        if prev2d is None:
+            raise ValueError("Delta packet requires prev_f32 when keyframe flag is unset")
+        if prev2d.shape != (rows, cols):
+            raise ValueError(f"Delta prev_f32 shape mismatch: got {prev2d.shape}, expected {(rows, cols)}")
+        out_blocks = _pad_clean_f32(prev2d, pad_cols).reshape(n_blocks, _GROUP_SIZE).copy()
+
+    if n_active > 0:
+        active_idx = np.flatnonzero(active_mask)
+        act_signed = _unpack_fwht_nxq4_signed_blocks(payload[4 + mask_len :], int(n_active))
+        signs_32 = _rademacher_signs(pad_cols).reshape(n_groups, _GROUP_SIZE)
+        out_blocks[active_idx] = act_signed * signs_32[active_idx % n_groups]
+
+    arr2d = np.ascontiguousarray(out_blocks.reshape(rows, pad_cols)[:, :cols], dtype=np.float32)
+    return arr2d, int(n_active), n_blocks, is_keyframe
 
 
 class _DualCallable:
@@ -300,13 +601,19 @@ class ActivationWireCodec:
 
     HEADER_SIZE: int = _NXAC_HDR.size
     TAG_SIZE: int = _NXAC_TAG_BYTES
-    MODES: tuple[str, ...] = ("fp32", "bf16", "int8_g32", "fwht_nxq4")
+    MODES: tuple[str, ...] = ("fp32", "bf16", "int8_g32", "fwht_nxq4", "fwht_e8", "fwht_nxq4_delta")
 
     def __init__(self, key: bytes | None = None) -> None:
         self.key: bytes = _normalize_mac_key(key)
 
     @staticmethod
-    def compression_ratio(rows: int, cols: int, mode: str = "int8_g32") -> float:
+    def compression_ratio(
+        rows: int,
+        cols: int,
+        mode: str = "int8_g32",
+        *,
+        active_frac: float = 0.5,
+    ) -> float:
         """Return payload compression ratio relative to raw IEEE-754 FP32."""
         r = max(0, int(rows))
         c = max(0, int(cols))
@@ -322,43 +629,59 @@ class ActivationWireCodec:
             payload_bytes = r * c * 2
         elif mode_norm == "fwht_nxq4":
             payload_bytes = _fwht_nxq4_payload_bytes(r, c)
+        elif mode_norm == "fwht_e8":
+            payload_bytes = _fwht_e8_payload_bytes(r, c)
+        elif mode_norm == "fwht_nxq4_delta":
+            payload_bytes = _fwht_nxq4_delta_payload_bytes(r, c, active_frac=active_frac)
         else:
             payload_bytes = _int8_g32_payload_bytes(r, c)
         return float(raw_bytes) / float(max(1, payload_bytes))
 
     @_DualCallable
-    def encode(
+    def encode_delta(
         self_or_none: "ActivationWireCodec | None",
-        x_f32: np.ndarray,
-        mode: str = "int8_g32",
+        cur_f32: np.ndarray,
+        prev_f32: np.ndarray | None = None,
+        *,
         key: bytes | None = None,
         seq: int = 0,
+        skip_tol: float = 0.02,
+        abs_tol: float = 1e-5,
     ) -> bytes:
-        """Encode a 1D or 2D float32 tensor into a MAC-authenticated NXAC packet."""
-        mode_norm = str(mode).strip().lower()
-        mode_id = _MODE_NAME_TO_ID.get(mode_norm)
-        if mode_id is None:
-            raise ValueError(f"Unsupported activation wire mode: {mode!r}")
-
-        arr = np.ascontiguousarray(x_f32, dtype=np.float32)
+        """Encode a 1D or 2D float32 delta packet using Rademacher+FWHT-32 NXQ4 zero-skip gating."""
+        arr = np.ascontiguousarray(cur_f32, dtype=np.float32)
         flags = 0
         if arr.ndim == 1:
             flags |= _FLAG_WAS_1D
-            arr2d = arr.reshape(1, arr.shape[0])
+            cur2d = arr.reshape(1, arr.shape[0])
         elif arr.ndim == 2:
-            arr2d = arr
+            cur2d = arr
         else:
             raise ValueError(f"ActivationWireCodec expects 1D or 2D array, got shape {arr.shape}")
 
-        rows, cols = int(arr2d.shape[0]), int(arr2d.shape[1])
-        if mode_id == _MODE_FP32:
-            payload = arr2d.astype("<f4", copy=False).tobytes()
-        elif mode_id == _MODE_BF16:
-            payload = _f32_to_bf16_u16_rne(arr2d).tobytes()
-        elif mode_id == _MODE_FWHT_NXQ4:
-            payload = _encode_fwht_nxq4(arr2d)
-        else:
-            payload = _encode_int8_g32(arr2d)
+        prev2d: np.ndarray | None = None
+        if prev_f32 is not None:
+            parr = np.ascontiguousarray(prev_f32, dtype=np.float32)
+            if parr.ndim == 1:
+                if not (flags & _FLAG_WAS_1D):
+                    raise ValueError(f"Delta shape mismatch: cur={arr.shape}, prev={parr.shape}")
+                prev2d = parr.reshape(1, parr.shape[0])
+            elif parr.ndim == 2:
+                if flags & _FLAG_WAS_1D:
+                    raise ValueError(f"Delta shape mismatch: cur={arr.shape}, prev={parr.shape}")
+                prev2d = parr
+            else:
+                raise ValueError(f"ActivationWireCodec expects 1D or 2D prev_f32, got shape {parr.shape}")
+
+        rows, cols = int(cur2d.shape[0]), int(cur2d.shape[1])
+        payload, _n_act, _n_blk, is_keyframe = _encode_fwht_nxq4_delta(
+            cur2d,
+            prev2d,
+            skip_tol=float(skip_tol),
+            abs_tol=float(abs_tol),
+        )
+        if is_keyframe:
+            flags |= _FLAG_DELTA_KEYFRAME
 
         mac_key = (
             _normalize_mac_key(key)
@@ -368,7 +691,7 @@ class ActivationWireCodec:
         hdr = _NXAC_HDR.pack(
             _NXAC_MAGIC,
             _NXAC_VERSION,
-            mode_id,
+            _MODE_FWHT_NXQ4_DELTA,
             flags,
             rows,
             cols,
@@ -380,12 +703,14 @@ class ActivationWireCodec:
         return body + tag
 
     @_DualCallable
-    def decode(
+    def decode_delta(
         self_or_none: "ActivationWireCodec | None",
         packet: bytes,
+        prev_f32: np.ndarray | None = None,
+        *,
         key: bytes | None = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Verify BLAKE2b-128 MAC and decode an NXAC packet into ``(array_f32, meta)``."""
+        """Verify BLAKE2b-128 MAC and decode an NXAC delta (or standard) packet."""
         buf = memoryview(packet)
         min_len = _NXAC_HDR.size + _NXAC_TAG_BYTES
         if len(buf) < min_len:
@@ -415,7 +740,28 @@ class ActivationWireCodec:
         if len(payload) != payload_len:
             raise ValueError(f"NXAC payload length mismatch: got {len(payload)}, header {payload_len}")
 
-        if mode_id == _MODE_FP32:
+        extra_meta: dict[str, Any] = {}
+        if mode_id == _MODE_FWHT_NXQ4_DELTA:
+            prev2d: np.ndarray | None = None
+            if prev_f32 is not None and not (flags & _FLAG_DELTA_KEYFRAME):
+                parr = np.ascontiguousarray(prev_f32, dtype=np.float32)
+                if flags & _FLAG_WAS_1D:
+                    if parr.ndim != 1 or parr.shape[0] != cols:
+                        raise ValueError(f"Delta prev_f32 shape mismatch: got {parr.shape}, expected ({cols},)")
+                    prev2d = parr.reshape(1, cols)
+                else:
+                    if parr.ndim != 2 or parr.shape != (rows, cols):
+                        raise ValueError(f"Delta prev_f32 shape mismatch: got {parr.shape}, expected {(rows, cols)}")
+                    prev2d = parr
+            arr2d, n_act, n_blk, is_kf = _decode_fwht_nxq4_delta(payload, rows, cols, flags, prev2d)
+            skip_ratio = (1.0 - float(n_act) / float(n_blk)) if n_blk > 0 else 0.0
+            extra_meta = {
+                "is_keyframe": is_kf,
+                "n_active": n_act,
+                "n_blocks": n_blk,
+                "delta_skip_ratio": round(skip_ratio, 6),
+            }
+        elif mode_id == _MODE_FP32:
             expected_bytes = rows * cols * 4
             if len(payload) != expected_bytes:
                 raise ValueError(f"Invalid fp32 payload length: got {len(payload)}, expected {expected_bytes}")
@@ -434,6 +780,8 @@ class ActivationWireCodec:
                 arr2d = _bf16_u16_to_f32(raw_u16)
         elif mode_id == _MODE_FWHT_NXQ4:
             arr2d = _decode_fwht_nxq4(payload, rows, cols)
+        elif mode_id == _MODE_FWHT_E8:
+            arr2d = _decode_fwht_e8(payload, rows, cols)
         else:
             arr2d = _decode_int8_g32(payload, rows, cols)
 
@@ -458,7 +806,86 @@ class ActivationWireCodec:
             ),
             "mac_algorithm": "BLAKE2b-128",
         }
+        if extra_meta:
+            meta.update(extra_meta)
         return out, meta
+
+    @_DualCallable
+    def encode(
+        self_or_none: "ActivationWireCodec | None",
+        x_f32: np.ndarray,
+        mode: str = "int8_g32",
+        key: bytes | None = None,
+        seq: int = 0,
+    ) -> bytes:
+        """Encode a 1D or 2D float32 tensor into a MAC-authenticated NXAC packet."""
+        mode_norm = str(mode).strip().lower()
+        mode_id = _MODE_NAME_TO_ID.get(mode_norm)
+        if mode_id is None:
+            raise ValueError(f"Unsupported activation wire mode: {mode!r}")
+
+        if mode_id == _MODE_FWHT_NXQ4_DELTA:
+            eff_key = (
+                key
+                if key is not None
+                else (self_or_none.key if self_or_none is not None else None)
+            )
+            return ActivationWireCodec.encode_delta(x_f32, prev_f32=None, key=eff_key, seq=seq)
+
+        arr = np.ascontiguousarray(x_f32, dtype=np.float32)
+        flags = 0
+        if arr.ndim == 1:
+            flags |= _FLAG_WAS_1D
+            arr2d = arr.reshape(1, arr.shape[0])
+        elif arr.ndim == 2:
+            arr2d = arr
+        else:
+            raise ValueError(f"ActivationWireCodec expects 1D or 2D array, got shape {arr.shape}")
+
+        rows, cols = int(arr2d.shape[0]), int(arr2d.shape[1])
+        if mode_id == _MODE_FP32:
+            payload = arr2d.astype("<f4", copy=False).tobytes()
+        elif mode_id == _MODE_BF16:
+            payload = _f32_to_bf16_u16_rne(arr2d).tobytes()
+        elif mode_id == _MODE_FWHT_NXQ4:
+            payload = _encode_fwht_nxq4(arr2d)
+        elif mode_id == _MODE_FWHT_E8:
+            payload = _encode_fwht_e8(arr2d)
+        else:
+            payload = _encode_int8_g32(arr2d)
+
+        mac_key = (
+            _normalize_mac_key(key)
+            if key is not None
+            else (self_or_none.key if self_or_none is not None else _DEFAULT_MAC_KEY)
+        )
+        hdr = _NXAC_HDR.pack(
+            _NXAC_MAGIC,
+            _NXAC_VERSION,
+            mode_id,
+            flags,
+            rows,
+            cols,
+            len(payload),
+            int(seq) & 0xFFFFFFFF,
+        )
+        body = hdr + payload
+        tag = _compute_mac(body, mac_key)
+        return body + tag
+
+    @_DualCallable
+    def decode(
+        self_or_none: "ActivationWireCodec | None",
+        packet: bytes,
+        key: bytes | None = None,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Verify BLAKE2b-128 MAC and decode an NXAC packet into ``(array_f32, meta)``."""
+        eff_key = (
+            key
+            if key is not None
+            else (self_or_none.key if self_or_none is not None else None)
+        )
+        return ActivationWireCodec.decode_delta(packet, prev_f32=None, key=eff_key)
 
 
 @dataclass(frozen=True)
@@ -564,6 +991,8 @@ class HeteroClusterPlanner:
     @staticmethod
     def select_net_mode(net_bw_mbps: float) -> str:
         bw = float(net_bw_mbps)
+        if bw < 20.0:
+            return "fwht_e8"
         if bw < 50.0:
             return "fwht_nxq4"
         if bw < 500.0:
@@ -833,6 +1262,8 @@ class _SuperClusterWorker:
         self._listen_sock: socket.socket | None = None
         self._active_socks: set[socket.socket] = set()
         self._thread: threading.Thread | None = None
+        self._delta_in_prev: dict[int, np.ndarray] = {}
+        self._delta_out_prev: dict[int, np.ndarray] = {}
 
         for layer_id in resident_layers:
             need = slab_store.layer_nbytes(layer_id)
@@ -840,6 +1271,16 @@ class _SuperClusterWorker:
                 w1, w2, _read_n = slab_store.read_layer(layer_id)
                 self._resident[layer_id] = (w1, w2)
                 self.resident_bytes += need
+
+    def reset_delta_state(self, stage_id: int | None = None) -> None:
+        with self._lock:
+            if stage_id is None:
+                self._delta_in_prev.clear()
+                self._delta_out_prev.clear()
+            else:
+                sid = int(stage_id)
+                self._delta_in_prev.pop(sid, None)
+                self._delta_out_prev.pop(sid, None)
 
     def start(self) -> int:
         if self.alive:
@@ -896,12 +1337,21 @@ class _SuperClusterWorker:
         try:
             meta, pkt, _n = _recv_framed_rpc(conn)
             t0 = time.perf_counter()
-            x_in, in_meta = ActivationWireCodec.decode(pkt, key=self.mac_key)
+            stage_id = int(meta.get("stage_id", -1))
+            delta_reset = bool(meta.get("delta_reset", False))
+            with self._lock:
+                prev_in = None if delta_reset else self._delta_in_prev.get(stage_id)
+            x_in, in_meta = ActivationWireCodec.decode_delta(pkt, prev_f32=prev_in, key=self.mac_key)
             layer_start = int(meta["layer_start"])
             layer_end = int(meta["layer_end"])
-            mode = str(meta.get("compression") or in_meta["mode"])
+            mode = str(meta.get("compression") or in_meta["mode"]).strip().lower()
             seq = int(meta.get("seq", in_meta["seq"]))
             force_disk = bool(meta.get("nvme_stream", False))
+
+            if delta_reset:
+                with self._lock:
+                    self._delta_in_prev.pop(stage_id, None)
+                    self._delta_out_prev.pop(stage_id, None)
 
             h = x_in
             disk_bytes = 0
@@ -914,18 +1364,37 @@ class _SuperClusterWorker:
                     disk_bytes += n_read
                 h = _layer_forward_f32(h, w1, w2)
 
-            out_pkt = ActivationWireCodec.encode(h, mode=mode, key=self.mac_key, seq=seq)
+            resp_skip_ratio: float | None = None
+            if mode == "fwht_nxq4_delta":
+                with self._lock:
+                    prev_out = None if delta_reset else self._delta_out_prev.get(stage_id)
+                if prev_out is not None and prev_out.shape != h.shape:
+                    prev_out = None
+                out_pkt = ActivationWireCodec.encode_delta(h, prev_out, key=self.mac_key, seq=seq)
+                with self._lock:
+                    self._delta_in_prev[stage_id] = x_in.copy()
+                    self._delta_out_prev[stage_id] = h.copy()
+                if "delta_skip_ratio" in in_meta:
+                    resp_skip_ratio = float(in_meta["delta_skip_ratio"])
+            else:
+                out_pkt = ActivationWireCodec.encode(h, mode=mode, key=self.mac_key, seq=seq)
+                with self._lock:
+                    self._delta_in_prev.pop(stage_id, None)
+                    self._delta_out_prev.pop(stage_id, None)
+
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             with self._lock:
                 self.bytes_streamed_from_disk += disk_bytes
                 self.ops_completed += 1
-            resp_meta = {
+            resp_meta: dict[str, Any] = {
                 "status": "ok",
                 "node_id": self.profile.node_id,
                 "stage_ms": elapsed_ms,
                 "bytes_from_disk": disk_bytes,
                 "layers_executed": max(0, layer_end - layer_start),
             }
+            if resp_skip_ratio is not None:
+                resp_meta["delta_skip_ratio"] = resp_skip_ratio
             resp_meta_bytes = json.dumps(resp_meta, separators=(",", ":")).encode("utf-8")
             conn.sendall(
                 b"\x00"
@@ -1072,8 +1541,26 @@ class LocalCloudSuperCluster:
         self.local_fallback_events: int = 0
         self.bytes_streamed_from_disk: int = 0
         self.failover_history: list[dict[str, Any]] = []
+        self._delta_in_prev: dict[int, np.ndarray] = {}
+        self._delta_out_prev: dict[int, np.ndarray] = {}
+        self.last_wire_mode: str = ""
+        self.delta_skip_ratio: float = 0.0
+        self._delta_skipped_blocks: int = 0
+        self._delta_total_blocks: int = 0
 
         self.start()
+
+    def reset_delta_state(self) -> None:
+        """Clear per-stage delta buffers on coordinator and all workers."""
+        with self._lock:
+            self._delta_in_prev.clear()
+            self._delta_out_prev.clear()
+            self.delta_skip_ratio = 0.0
+            self._delta_skipped_blocks = 0
+            self._delta_total_blocks = 0
+            workers = list(self.workers.values())
+        for w in workers:
+            w.reset_delta_state()
 
     @property
     def wire_compression_ratio(self) -> float:
@@ -1115,11 +1602,23 @@ class LocalCloudSuperCluster:
         stage: StagePlacementPlan,
         mode: str,
         seq: int,
+        *,
+        prev_in: np.ndarray | None = None,
+        prev_out: np.ndarray | None = None,
+        delta_reset: bool = False,
     ) -> tuple[np.ndarray, int, int, int, float, int]:
         if not worker.alive or worker.port <= 0:
             raise ConnectionError(f"Worker {worker.profile.node_id} is dead")
 
-        pkt = ActivationWireCodec.encode(x_f32, mode=mode, key=self.mac_key, seq=seq)
+        if mode == "fwht_nxq4_delta":
+            pkt = ActivationWireCodec.encode_delta(
+                x_f32,
+                None if delta_reset else prev_in,
+                key=self.mac_key,
+                seq=seq,
+            )
+        else:
+            pkt = ActivationWireCodec.encode(x_f32, mode=mode, key=self.mac_key, seq=seq)
         raw_bytes = int(np.asarray(x_f32, dtype=np.float32).nbytes)
         req_meta = {
             "stage_id": stage.stage_id,
@@ -1128,6 +1627,7 @@ class LocalCloudSuperCluster:
             "compression": mode,
             "seq": seq,
             "nvme_stream": bool(stage.nvme_stream or self.force_nvme_stream),
+            "delta_reset": bool(delta_reset),
         }
         t0 = time.perf_counter()
         with socket.create_connection(("127.0.0.1", worker.port), timeout=self.rpc_timeout_s) as sock:
@@ -1146,7 +1646,21 @@ class LocalCloudSuperCluster:
             resp_pkt_len = _FRAME_LEN.unpack(_recv_exact(sock, 4))[0]
             resp_pkt = _recv_exact(sock, resp_pkt_len)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        y_out, _out_meta = ActivationWireCodec.decode(resp_pkt, key=self.mac_key)
+        y_out, out_meta = ActivationWireCodec.decode_delta(
+            resp_pkt,
+            prev_f32=(None if delta_reset else prev_out),
+            key=self.mac_key,
+        )
+        if mode == "fwht_nxq4_delta":
+            n_blk = int(out_meta.get("n_blocks", 0))
+            n_act = int(out_meta.get("n_active", 0))
+            if n_blk > 0:
+                with self._lock:
+                    self._delta_skipped_blocks += max(0, n_blk - n_act)
+                    self._delta_total_blocks += n_blk
+                    self.delta_skip_ratio = float(self._delta_skipped_blocks) / float(
+                        max(1, self._delta_total_blocks)
+                    )
         rx_frame_bytes = 1 + 8 + resp_meta_len + resp_pkt_len
         disk_bytes = int(resp_meta.get("bytes_from_disk", 0))
         return y_out, len(pkt), raw_bytes, tx_frame_bytes + rx_frame_bytes, elapsed_ms, disk_bytes
@@ -1202,12 +1716,20 @@ class LocalCloudSuperCluster:
         run_disk = 0
         run_failovers = 0
         run_local_fallbacks = 0
+        last_mode = ""
 
         for stage in self.plans:
             mode = stage.expected_net_mode if use_auto else str(compression).strip().lower()
+            last_mode = mode
             with self._lock:
                 seq = self._seq
                 self._seq += 1
+                prev_in = self._delta_in_prev.get(stage.stage_id) if mode == "fwht_nxq4_delta" else None
+                prev_out = self._delta_out_prev.get(stage.stage_id) if mode == "fwht_nxq4_delta" else None
+
+            h_in = h
+            shape_changed = prev_in is None or prev_out is None or prev_in.shape != h_in.shape
+            base_reset = bool(mode == "fwht_nxq4_delta" and shape_changed)
 
             candidates = [stage.primary_node]
             if stage.standby_node and stage.standby_node != stage.primary_node:
@@ -1217,10 +1739,28 @@ class LocalCloudSuperCluster:
             last_err: Exception | None = None
             for idx, node_id in enumerate(candidates):
                 worker = self.workers[node_id]
+                eff_reset = bool(base_reset or idx > 0)
+                eff_prev_in = None if eff_reset else prev_in
+                eff_prev_out = None if eff_reset else prev_out
                 try:
                     h, wire_b, raw_b, frame_b, lat_ms, disk_b = self._call_worker_stage(
-                        worker, h, stage, mode, seq
+                        worker,
+                        h_in,
+                        stage,
+                        mode,
+                        seq,
+                        prev_in=eff_prev_in,
+                        prev_out=eff_prev_out,
+                        delta_reset=eff_reset,
                     )
+                    if mode == "fwht_nxq4_delta":
+                        with self._lock:
+                            self._delta_in_prev[stage.stage_id] = h_in.copy()
+                            self._delta_out_prev[stage.stage_id] = h.copy()
+                    else:
+                        with self._lock:
+                            self._delta_in_prev.pop(stage.stage_id, None)
+                            self._delta_out_prev.pop(stage.stage_id, None)
                     run_wire += wire_b
                     run_raw += raw_b
                     run_frames += frame_b
@@ -1247,7 +1787,10 @@ class LocalCloudSuperCluster:
             if not completed:
                 run_failovers += 1
                 run_local_fallbacks += 1
-                h, lat_ms, disk_b = self._run_stage_local_fallback(h, stage)
+                with self._lock:
+                    self._delta_in_prev.pop(stage.stage_id, None)
+                    self._delta_out_prev.pop(stage.stage_id, None)
+                h, lat_ms, disk_b = self._run_stage_local_fallback(h_in, stage)
                 run_disk += disk_b
                 stage_lats.append(lat_ms)
                 with self._lock:
@@ -1273,6 +1816,8 @@ class LocalCloudSuperCluster:
             self.tokens_forwarded += batch_tokens
             self.failover_events += run_failovers
             self.local_fallback_events += run_local_fallbacks
+            if last_mode:
+                self.last_wire_mode = last_mode
 
         return h.reshape(self.hidden_dim) if was_1d else h
 
@@ -1309,6 +1854,8 @@ class LocalCloudSuperCluster:
             "failover_events": self.failover_events,
             "local_fallback_events": self.local_fallback_events,
             "bytes_streamed_from_disk": self.bytes_streamed_from_disk,
+            "last_wire_mode": self.last_wire_mode,
+            "delta_skip_ratio": round(self.delta_skip_ratio, 6),
             "mac_algorithm": "BLAKE2b-128",
             "replication": self.replication,
         }

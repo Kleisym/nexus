@@ -70,6 +70,8 @@ class GGMLType(IntEnum):
     NXQ4_H = 40
     NXQ2_H = 41
     Q2_0 = 42
+    NXQ2_E8 = 43
+    NXQ_MIX = 44
 
 
 # Exact GGML quantization block table: (elements_per_block, bytes_per_block)
@@ -106,6 +108,7 @@ GGML_BLOCK_TABLE: dict[int, tuple[int, int]] = {
     int(GGMLType.NXQ4_H): (32, 18),
     int(GGMLType.NXQ2_H): (32, 10),
     int(GGMLType.Q2_0): (64, 18),
+    int(GGMLType.NXQ2_E8): (32, 10),
 }
 
 _SCALAR_STRUCTS: dict[int, struct.Struct] = {

@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, field_validator
 from .._version import CODENAME, VERSION_LABEL, __version__
 from ..native_ffi import cloud_available, get_num_threads, isa_name, native_available
 from .quant_lab import run_quant_comparison
+from .refutation import run_refutation_suite
 from .resources import apply_resource_preset, detect_host, get_resource_status
 from .studio import render_studio_html
 
@@ -55,6 +56,12 @@ class QuantCompareRequest(BaseModel):
         if (int(v) % 256) != 0:
             raise ValueError("cols must be a multiple of 256")
         return int(v)
+
+
+class RefutationRunRequest(BaseModel):
+    seed: int = Field(default=46)
+    quick: bool = Field(default=True)
+    proofs: list[str] | None = None
 
 
 class ResourceApplyRequest(BaseModel):
@@ -402,6 +409,22 @@ def register_studio_routes(
                 outlier_scale=req.outlier_scale,
                 gemm_iters=req.gemm_iters,
                 formats=req.formats,
+            )
+            return result
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": str(exc)}},
+            )
+
+    @app.post("/v1/nexus/refutation/run")
+    async def studio_refutation_run(req: RefutationRunRequest) -> Any:
+        try:
+            result = await asyncio.to_thread(
+                run_refutation_suite,
+                seed=req.seed,
+                quick=req.quick,
+                proofs=req.proofs,
             )
             return result
         except ValueError as exc:

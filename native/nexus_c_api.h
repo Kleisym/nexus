@@ -63,6 +63,8 @@ typedef enum NexusQuantType {
     NEXUS_QTYPE_IQ4_XS   = 23,
     NEXUS_QTYPE_NXQ4_H   = 40,
     NEXUS_QTYPE_NXQ2_H   = 41,
+    NEXUS_QTYPE_NXQ2_E8  = 43,
+    NEXUS_QTYPE_NXQ_MIX  = 44,
     NEXUS_QTYPE_Q4_0_4X4 = 100
 } NexusQuantType;
 
@@ -535,7 +537,8 @@ NEXUS_API int32_t nexus_kv_paged_attn_quant_f32(
 );
 
 typedef enum NexusKvDtype {
-    NEXUS_KV_F32 = 0, NEXUS_KV_BF16 = 1, NEXUS_KV_Q4_G32 = 2, NEXUS_KV_K8V4 = 3, NEXUS_KV_Q8_G32 = 4
+    NEXUS_KV_F32 = 0, NEXUS_KV_BF16 = 1, NEXUS_KV_Q4_G32 = 2, NEXUS_KV_K8V4 = 3, NEXUS_KV_Q8_G32 = 4,
+    NEXUS_KV_NXQ4_H = 5, NEXUS_KV_NXQ2_H = 6
 } NexusKvDtype;
 
 /* Compute exact BF16-rounded page statistics (when out_k_bf16_or_null != NULL) and optional IEEE CRC32.
@@ -875,6 +878,8 @@ typedef enum NexusGgmlType {
     NEXUS_GGML_TYPE_BF16     = 30,
     NEXUS_GGML_TYPE_NXQ4_H   = 40,
     NEXUS_GGML_TYPE_NXQ2_H   = 41,
+    NEXUS_GGML_TYPE_NXQ2_E8  = 43,
+    NEXUS_GGML_TYPE_NXQ_MIX  = 44,
     NEXUS_GGML_TYPE_Q4_0_4X4 = 100
 } NexusGgmlType;
 
@@ -2942,6 +2947,149 @@ NEXUS_API int32_t nexus_ggml_try_mul_mat_nxq_f32(
 );
 
 #endif /* NEXUS_NXQ_KERNELS_ABI_DEFINED */
+
+#ifndef NEXUS_LATTICE_KERNELS_ABI_DEFINED
+#define NEXUS_LATTICE_KERNELS_ABI_DEFINED 1
+
+/* ============================================================================
+ * NEXUS v46.0 TRANSCENDENCE: E8 Lattice (NXQ2_E8), Mixed-Precision (NXQ_MIX),
+ * and Parseval-Rotated Packed KV FlashAttention-2
+ * ============================================================================ */
+
+typedef enum NexusLatticeStatus {
+    NEXUS_LATTICE_OK              =  0,
+    NEXUS_LATTICE_ERR_INVALID_ARG = -1,
+    NEXUS_LATTICE_ERR_OOM         = -2,
+    NEXUS_LATTICE_ERR_BAD_CSR     = -3,
+    NEXUS_LATTICE_ERR_BAD_MAGIC   = -4
+} NexusLatticeStatus;
+
+typedef struct NexusNxqMixInfo {
+    uint32_t magic;        /* 0x584D584Eu ("NXMX") */
+    uint32_t version;      /* 1u */
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t flags;        /* bit0=apply_fwht, bit1=exact_delta_d_select */
+    uint32_t n4_blocks;    /* count of NXQ4_H (18B) blocks */
+    uint32_t n2_blocks;    /* count of NXQ2_E8 (10B) blocks */
+    uint64_t total_bytes;
+    double   eff_bpw;
+} NexusNxqMixInfo;
+
+NEXUS_API int32_t nexus_e8_get_codebook_i8(
+    int8_t* out_c1_256x8,
+    int8_t* out_c2_256x8
+);
+
+NEXUS_API int32_t nexus_nxq2_e8_pack_f32(
+    const float* w_f32,
+    uint32_t rows,
+    uint32_t cols,
+    int32_t apply_fwht,
+    uint8_t* out_q
+);
+
+NEXUS_API int32_t nexus_nxq2_e8_dequant_f32(
+    const uint8_t* w_q,
+    uint32_t rows,
+    uint32_t cols,
+    int32_t inverse_fwht,
+    float* out_f32
+);
+
+NEXUS_API int32_t nexus_nxq2_e8_gemm_f32(
+    const uint8_t* w_q,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    uint32_t M,
+    int32_t x_is_rotated,
+    const NexusSparseOutliers* outliers_or_null,
+    const float* x_unrot_or_null,
+    float* y_f32
+);
+
+NEXUS_API uint64_t nexus_nxq_mix_calc_bytes(
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t n4_blocks
+);
+
+NEXUS_API int32_t nexus_nxq_mix_pack_f32(
+    const float* w_f32,
+    uint32_t rows,
+    uint32_t cols,
+    int32_t apply_fwht,
+    float top_p_4bit,
+    int32_t select_mode,
+    uint8_t* out_buf,
+    uint64_t out_cap,
+    uint64_t* out_written_or_null
+);
+
+NEXUS_API int32_t nexus_nxq_mix_dequant_f32(
+    const uint8_t* buf,
+    uint64_t buf_len,
+    int32_t inverse_fwht,
+    float* out_f32
+);
+
+NEXUS_API int32_t nexus_nxq_mix_gemm_f32(
+    const uint8_t* buf,
+    uint64_t buf_len,
+    const float* x_f32,
+    uint32_t M,
+    int32_t x_is_rotated,
+    const NexusSparseOutliers* outliers_or_null,
+    const float* x_unrot_or_null,
+    float* y_f32
+);
+
+NEXUS_API int32_t nexus_nxq_mix_get_info(
+    const uint8_t* buf,
+    uint64_t buf_len,
+    NexusNxqMixInfo* out_info
+);
+
+NEXUS_API int32_t nexus_kv_attend_nxq_parseval_f32(
+    const float* q_f32,
+    const uint8_t* k_nxq,
+    const uint8_t* v_nxq,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t seq_len,
+    uint32_t head_dim,
+    int32_t nxq_bits,
+    int32_t use_rademacher,
+    float inv_sqrt_d,
+    int32_t causal,
+    const int64_t* q_positions_or_null,
+    float* out_f32
+);
+
+NEXUS_API int32_t nexus_kv_paged_attend_nxq_parseval_f32(
+    const float* q_f32,
+    const uint8_t* k_pool_nxq,
+    const uint8_t* v_pool_nxq,
+    const uint32_t* page_table_or_null,
+    const uint32_t* page_lens_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t num_pages,
+    uint32_t num_phys_pages,
+    uint32_t page_size,
+    uint32_t head_dim,
+    int32_t nxq_bits,
+    int32_t use_rademacher,
+    float inv_sqrt_d,
+    int32_t causal,
+    const int64_t* q_positions_or_null,
+    float* out_f32
+);
+
+#endif /* NEXUS_LATTICE_KERNELS_ABI_DEFINED */
 
 #ifdef __cplusplus
 }

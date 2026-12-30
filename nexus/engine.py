@@ -47,8 +47,10 @@ from .native_ffi import (
     NEXUS_QTYPE_IQ3_S,
     NEXUS_QTYPE_IQ4_NL,
     NEXUS_QTYPE_IQ4_XS,
+    NEXUS_QTYPE_NXQ2_E8,
     NEXUS_QTYPE_NXQ2_H,
     NEXUS_QTYPE_NXQ4_H,
+    NEXUS_QTYPE_NXQ_MIX,
     NEXUS_QTYPE_Q2_0,
     NEXUS_QTYPE_Q4_0,
     NEXUS_QTYPE_Q4_0_4X4,
@@ -57,6 +59,7 @@ from .native_ffi import (
     NEXUS_QTYPE_Q8_0,
     NexusMatrix,
     NxqMatrix,
+    NxqMixMatrix,
     QuantMatrix,
     TmacQ2Matrix,
     bf16_u16_to_f32,
@@ -96,6 +99,8 @@ _SUPPORTED_QUANT_GGML = {
     int(GGMLType.IQ1_S): NEXUS_QTYPE_IQ1_S,
     int(GGMLType.NXQ4_H): NEXUS_QTYPE_NXQ4_H,
     int(GGMLType.NXQ2_H): NEXUS_QTYPE_NXQ2_H,
+    int(GGMLType.NXQ2_E8): NEXUS_QTYPE_NXQ2_E8,
+    int(GGMLType.NXQ_MIX): NEXUS_QTYPE_NXQ_MIX,
     NEXUS_QTYPE_Q4_0_4X4: NEXUS_QTYPE_Q4_0_4X4,
 }
 
@@ -113,6 +118,8 @@ _QUANT_GNAME: dict[int, str] = {
     int(GGMLType.IQ1_S): "iq1_s",
     int(GGMLType.NXQ4_H): "nxq4_h",
     int(GGMLType.NXQ2_H): "nxq2_h",
+    int(GGMLType.NXQ2_E8): "nxq2_e8",
+    int(GGMLType.NXQ_MIX): "nxq_mix",
     NEXUS_QTYPE_Q4_0_4X4: "q4_0_4x4",
 }
 
@@ -161,6 +168,7 @@ def _nexus_linear_from_quant_raw(
     obj._cloud_has_bias = False
     obj._nx_mat = None
     obj._nxqh_mat = None
+    obj._nxq_mix_mat = None
     obj._w_fp16 = None
     obj._w_fp32 = None
     obj._loras = []
@@ -169,11 +177,16 @@ def _nexus_linear_from_quant_raw(
         obj._q_mat = None
         obj._q2_mat = TmacQ2Matrix(raw_bytes, rows=rows, cols=cols, orig_cols=cols, native_packed=False)
         obj.backend = "gguf_zero_copy_q2_0"
-    elif gtype in (int(GGMLType.NXQ4_H), int(GGMLType.NXQ2_H)):
+    elif gtype in (int(GGMLType.NXQ4_H), int(GGMLType.NXQ2_H), int(GGMLType.NXQ2_E8)):
         obj._q_mat = None
         obj._q2_mat = None
         obj._nxqh_mat = NxqMatrix(raw_bytes, rows=rows, cols=cols, qtype=_SUPPORTED_QUANT_GGML[gtype])
         obj.backend = f"{'native' if obj._nxqh_mat.is_native else 'numpy'}_{qname}_zero_copy"
+    elif gtype == int(GGMLType.NXQ_MIX):
+        obj._q_mat = None
+        obj._q2_mat = None
+        obj._nxq_mix_mat = NxqMixMatrix(raw_bytes, rows=rows, cols=cols)
+        obj.backend = f"{'native' if obj._nxq_mix_mat.is_native else 'numpy'}_nxq_mix_zero_copy"
     else:
         obj._q2_mat = None
         obj._q_mat = QuantMatrix(raw_bytes, rows=rows, cols=cols, qtype=_SUPPORTED_QUANT_GGML[gtype])
@@ -253,7 +266,7 @@ class SharedWeightRegistry:
         real = os.path.realpath(os.fspath(path))
         st = os.stat(real)
         prec_low = str(precision).strip().lower()
-        if prec_low in ("nxq4_h", "nxq2_h"):
+        if prec_low in ("nxq4_h", "nxq2_h", "nxq2_e8", "nxq_mix"):
             eff_op = 0.0025 if outlier_pct is None else max(0.0, float(outlier_pct))
             prec_key = f"{prec_low}:op={eff_op:.8g}"
         elif outlier_pct is not None and float(outlier_pct) > 0.0:
@@ -833,7 +846,7 @@ class NexusEngine:
         self.source_dtype = str(source_dtype)
         self.precision = str(precision)
         _p_low = self.precision.strip().lower()
-        if _p_low in ("nxq4_h", "nxq2_h"):
+        if _p_low in ("nxq4_h", "nxq2_h", "nxq2_e8", "nxq_mix"):
             self.outlier_pct = 0.0025 if outlier_pct is None else max(0.0, float(outlier_pct))
         else:
             self.outlier_pct = 0.0 if outlier_pct is None else max(0.0, float(outlier_pct))
@@ -910,9 +923,13 @@ class NexusEngine:
         *,
         outlier_pct: float = 0.0025,
         draft_k: int = 4,
-        kv_mode: str = "fwht_q4",
+        kv_mode: str = "flat_f32",
         top_s: int = 0,
-        quantize_lm_head: bool = True,
+        quantize_lm_head: bool = False,
+        draft_layer_stride: int = 1,
+        tree_branching: int = 2,
+        tree_depth_primary: int = 4,
+        tree_depth_secondary: int = 3,
     ) -> Any:
         """Enable or disable lossless NXQ shadow drafting (`KL == 0.0`) on this engine."""
         if precision is None or str(precision).strip().lower() in ("", "none", "off", "false"):
@@ -931,6 +948,10 @@ class NexusEngine:
             draft_k=int(draft_k),
             top_s=int(top_s),
             quantize_lm_head=bool(quantize_lm_head),
+            draft_layer_stride=int(draft_layer_stride),
+            tree_branching=int(tree_branching),
+            tree_depth_primary=int(tree_depth_primary),
+            tree_depth_secondary=int(tree_depth_secondary),
         )
         old = self._quant_shadow_graph
         sg = QuantShadowGraph.from_engine(self, config=cfg)
@@ -1882,6 +1903,8 @@ class NexusEngine:
         conv_states: Optional[dict[int, np.ndarray]] = None,
         indexer_k_caches: Optional[dict[int, np.ndarray]] = None,
         ssm_manager: Any = None,
+        attn_mask: Optional[np.ndarray] = None,
+        position_ids: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         if inputs_embeds is not None:
             x = np.ascontiguousarray(inputs_embeds, dtype=np.float32).copy()
@@ -1900,8 +1923,14 @@ class NexusEngine:
             ids_list = [int(t) for t in ids.tolist()]
 
         T = int(x.shape[0])
-        pos_ids = np.arange(pos_offset, pos_offset + T, dtype=np.int64)
-        rope_tbl = self._get_rope_tables(pos_offset + T)
+        if position_ids is not None:
+            pos_ids = np.asarray(position_ids, dtype=np.int64).ravel()
+            rope_len = int(np.max(pos_ids)) + 1 if pos_ids.size > 0 else (pos_offset + T)
+        else:
+            pos_ids = np.arange(pos_offset, pos_offset + T, dtype=np.int64)
+            rope_len = pos_offset + T
+        rope_tbl = self._get_rope_tables(rope_len)
+        mask_bool = np.asarray(attn_mask, dtype=bool) if attn_mask is not None else None
         use_hc = self.hc_streams > 1 and any(ly.hc_attn is not None or ly.hc_ffn is not None for ly in self._layers)
         streams = np.repeat(x[:, None, :], self.hc_streams, axis=1) if use_hc else None
 
@@ -2025,28 +2054,54 @@ class NexusEngine:
                 elif kv_caches is not None and li < len(kv_caches):
                     kv = kv_caches[li]
                     kv.append(k_h, v_h)
-                    eff_eps = self.kv_eps_mass
-                    attn_out_h, _ = kv.attend(
-                        q_h,
-                        eps_mass=eff_eps,
-                        use_cert_prune=(eff_eps > 0.0 and kv.num_pages > 2 and T == 1),
-                        query_pos=pos_ids if T > 1 else None,
-                    )
+                    if mask_bool is not None:
+                        scale = np.float32(1.0 / np.sqrt(float(self.head_dim)))
+                        k_full, v_full = kv.materialize_kv()
+                        if self.num_kv_heads > 0 and (self.num_heads % self.num_kv_heads) == 0:
+                            g_rep = self.num_heads // self.num_kv_heads
+                            q_g = q_h.reshape(self.num_kv_heads, g_rep, T, self.head_dim)
+                            scores = np.matmul(q_g, np.swapaxes(k_full[:, None, :, :], -1, -2)) * scale
+                            scores = np.where(mask_bool[None, None, :, :], scores, np.float32(-1e9))
+                            scores -= np.max(scores, axis=-1, keepdims=True)
+                            w = np.exp(np.clip(scores, -80.0, 0.0))
+                            w /= np.maximum(np.sum(w, axis=-1, keepdims=True), np.float32(1e-30))
+                            attn_out_h = np.matmul(w, v_full[:, None, :, :]).reshape(self.num_heads, T, self.head_dim)
+                        else:
+                            attn_out_h = np.zeros_like(q_h)
+                            for hh in range(self.num_heads):
+                                kvh = (hh * self.num_kv_heads) // max(1, self.num_heads) if self.num_kv_heads > 0 else 0
+                                scores = (q_h[hh] @ k_full[kvh].T) * scale
+                                scores = np.where(mask_bool, scores, np.float32(-1e9))
+                                scores -= np.max(scores, axis=-1, keepdims=True)
+                                w = np.exp(np.clip(scores, -80.0, 0.0))
+                                w /= np.maximum(np.sum(w, axis=-1, keepdims=True), 1e-30)
+                                attn_out_h[hh] = w @ v_full[kvh]
+                    else:
+                        eff_eps = self.kv_eps_mass
+                        attn_out_h, _ = kv.attend(
+                            q_h,
+                            eps_mass=eff_eps,
+                            use_cert_prune=(eff_eps > 0.0 and kv.num_pages > 2 and T == 1),
+                            query_pos=pos_ids if T > 1 else None,
+                        )
                 else:
                     scale = np.float32(1.0 / np.sqrt(float(self.head_dim)))
-                    mask = self._causal_mask_cache.get(T)
-                    if mask is None:
-                        mask = np.triu(np.ones((T, T), dtype=bool), k=1)
-                        if len(self._causal_mask_cache) >= 64:
-                            self._causal_mask_cache.clear()
-                        self._causal_mask_cache[T] = mask
+                    if mask_bool is not None and mask_bool.shape == (T, T):
+                        m_block = ~mask_bool
+                    else:
+                        m_block = self._causal_mask_cache.get(T)
+                        if m_block is None:
+                            m_block = np.triu(np.ones((T, T), dtype=bool), k=1)
+                            if len(self._causal_mask_cache) >= 64:
+                                self._causal_mask_cache.clear()
+                            self._causal_mask_cache[T] = m_block
                     if self.num_kv_heads > 0 and (self.num_heads % self.num_kv_heads) == 0:
                         g_rep = self.num_heads // self.num_kv_heads
                         q_g = q_h.reshape(self.num_kv_heads, g_rep, T, self.head_dim)
                         k_g = k_h[:, None, :, :]
                         v_g = v_h[:, None, :, :]
                         scores = np.matmul(q_g, np.swapaxes(k_g, -1, -2)) * scale
-                        scores = np.where(mask[None, None, :, :], np.float32(-1e9), scores)
+                        scores = np.where(m_block[None, None, :, :], np.float32(-1e9), scores)
                         scores -= np.max(scores, axis=-1, keepdims=True)
                         w = np.exp(np.clip(scores, -80.0, 0.0))
                         w /= np.maximum(np.sum(w, axis=-1, keepdims=True), np.float32(1e-30))
@@ -2056,7 +2111,7 @@ class NexusEngine:
                         for hh in range(self.num_heads):
                             kvh = (hh * self.num_kv_heads) // max(1, self.num_heads) if self.num_kv_heads > 0 else 0
                             scores = (q_h[hh] @ k_h[kvh].T) * scale
-                            scores = np.where(mask, np.float32(-1e9), scores)
+                            scores = np.where(m_block, np.float32(-1e9), scores)
                             scores -= np.max(scores, axis=-1, keepdims=True)
                             w = np.exp(np.clip(scores, -80.0, 0.0))
                             w /= np.maximum(np.sum(w, axis=-1, keepdims=True), 1e-30)
@@ -2155,6 +2210,8 @@ class NexusEngine:
         conv_states: Optional[dict[int, np.ndarray]] = None,
         indexer_k_caches: Optional[dict[int, np.ndarray]] = None,
         ssm_manager: Any = None,
+        attn_mask: Optional[np.ndarray] = None,
+        position_ids: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         """Compute exact `[T, vocab_size]` logits for `token_ids` with a single `lm_head` projection."""
         if self._module is not None and inputs_embeds is None:
@@ -2168,8 +2225,53 @@ class NexusEngine:
             conv_states=conv_states,
             indexer_k_caches=indexer_k_caches,
             ssm_manager=ssm_manager,
+            attn_mask=attn_mask,
+            position_ids=position_ids,
         )
         return self._project_logits(h)
+
+    def forward_tree_logits(
+        self,
+        tree: Any,
+        kv_caches: Optional[list[NexusKvTurbo]] = None,
+        pos_offset: int = 0,
+        *,
+        ssm_states: Optional[dict[int, np.ndarray]] = None,
+        conv_states: Optional[dict[int, np.ndarray]] = None,
+        indexer_k_caches: Optional[dict[int, np.ndarray]] = None,
+        ssm_manager: Any = None,
+    ) -> np.ndarray:
+        """Evaluate exact `[N, vocab_size]` logits for a speculative `SpecTree` wave."""
+        mask = tree.causal_attention_mask(int(pos_offset))
+        pos_ids = tree.position_ids(int(pos_offset))
+        return self.forward_logits(
+            tree.token_ids,
+            kv_caches=kv_caches,
+            pos_offset=int(pos_offset),
+            ssm_states=ssm_states,
+            conv_states=conv_states,
+            indexer_k_caches=indexer_k_caches,
+            ssm_manager=ssm_manager,
+            attn_mask=mask,
+            position_ids=pos_ids,
+        )
+
+    @staticmethod
+    def compact_kv_slots(
+        kv_caches: Optional[Sequence[Any]],
+        prefix_len: int,
+        accepted_nodes: Sequence[int],
+    ) -> int:
+        """Compact accepted speculative tree slots across all layers in O(a) time."""
+        if not kv_caches or not accepted_nodes:
+            return int(prefix_len)
+        new_len = int(prefix_len) + len(accepted_nodes)
+        for kv in kv_caches:
+            if hasattr(kv, "compact_tree_slots"):
+                new_len = int(kv.compact_tree_slots(int(prefix_len), accepted_nodes))
+            elif hasattr(kv, "truncate_to"):
+                new_len = int(kv.truncate_to(int(prefix_len) + len(accepted_nodes)))
+        return new_len
 
     def _project_logits(self, h: np.ndarray) -> np.ndarray:
         _prec_low = str(self.precision or "auto").strip().lower()
@@ -2541,6 +2643,8 @@ class NexusEngine:
             self._lm_head._nx_mat = None
             if hasattr(self._lm_head, "_nxqh_mat"):
                 self._lm_head._nxqh_mat = None
+            if hasattr(self._lm_head, "_nxq_mix_mat"):
+                self._lm_head._nxq_mix_mat = None
         for layer in self._layers:
             for attr in ("w_q", "w_k", "w_v", "w_o", "w_gate", "w_up", "w_down"):
                 lin = getattr(layer, attr, None)
@@ -2549,6 +2653,8 @@ class NexusEngine:
                     lin._nx_mat = None
                     if hasattr(lin, "_nxqh_mat"):
                         lin._nxqh_mat = None
+                    if hasattr(lin, "_nxq_mix_mat"):
+                        lin._nxq_mix_mat = None
         if self._quant_shadow_graph is not None and hasattr(self._quant_shadow_graph, "close"):
             try:
                 self._quant_shadow_graph.close()

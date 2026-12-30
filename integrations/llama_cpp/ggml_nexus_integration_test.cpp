@@ -1219,6 +1219,99 @@ bool test_6_nxq_h_dense_and_outliers() {
     return true;
 }
 
+/* ============================================================================
+ * Test 7: NEXUS v46.0 TRANSCENDENCE NXQ2_E8 Dense + CSR Outliers + Fallback
+ * ============================================================================ */
+bool test_7_nxq2_e8_dense_and_outliers() {
+    std::mt19937 rng(4601u);
+    std::normal_distribution<float> dist(0.0f, 0.15f);
+
+    const uint32_t N = 64u, K = 256u, M = 5u;
+    std::vector<float> w_f32(static_cast<size_t>(N) * K);
+    std::vector<float> x_f32(static_cast<size_t>(M) * K);
+    for (auto& v : w_f32) v = dist(rng);
+    for (auto& v : x_f32) v = dist(rng);
+
+    const size_t total = w_f32.size();
+    const size_t step = 200u;
+    for (size_t i = 13u; i < total; i += step) {
+        w_f32[i] = ((i / step) & 1u) ? 7.5f : -7.5f;
+    }
+
+    std::vector<float> y_orig(static_cast<size_t>(M) * N, 0.0f);
+    ref_matmul_f32(w_f32.data(), N, K, x_f32.data(), M, y_orig.data());
+
+    std::vector<float> x_rot(x_f32.size(), 0.0f);
+    CHECK_TRUE(nexus_fwht32_f32(x_f32.data(), M * (K / 32u), x_rot.data()) == NEXUS_NXQ_OK, "fwht32 x");
+
+    CHECK_TRUE(ggml_nexus_supports_type(NEXUS_GGML_TYPE_NXQ2_E8) == 1, "supports_type(NXQ2_E8) != 1");
+    CHECK_TRUE(nexus_quant_row_bytes(NEXUS_GGML_TYPE_NXQ2_E8, K) == static_cast<uint64_t>(K / 32u) * 10ull,
+               "row_bytes(NXQ2_E8)");
+
+    std::vector<uint8_t> w_q;
+    std::vector<float> w_dq;
+    CHECK_TRUE(pack_weight(NEXUS_GGML_TYPE_NXQ2_E8, w_f32, N, K, w_q), "pack_weight(NXQ2_E8)");
+    CHECK_TRUE(dequant_weight(NEXUS_GGML_TYPE_NXQ2_E8, w_q, N, K, w_dq), "dequant_weight(NXQ2_E8)");
+
+    std::vector<float> y_dq_ref(y_orig.size(), 0.0f), y_mm(y_orig.size(), 0.0f), y_graph(y_orig.size(), 0.0f);
+    ref_matmul_f32(w_dq.data(), N, K, x_f32.data(), M, y_dq_ref.data());
+    CHECK_TRUE(ggml_nexus_try_mul_mat(NEXUS_GGML_TYPE_NXQ2_E8, w_q.data(), N, K, x_f32.data(), M, y_mm.data()) == 1,
+               "try_mul_mat(NXQ2_E8)");
+    const double dense_cos = cosine_sim(y_mm, y_dq_ref);
+    CHECK_TRUE(dense_cos >= 0.9900, "dense cos(NXQ2_E8)=%.6f < 0.9900", dense_cos);
+
+    NexusGgmlTensorDesc t_w = make_leaf(NEXUS_GGML_TYPE_NXQ2_E8, K, N, 1, 1, w_q.data());
+    NexusGgmlTensorDesc t_x = make_leaf(NEXUS_GGML_TYPE_F32, K, M, 1, 1, x_f32.data());
+    NexusGgmlTensorDesc t_y = make_leaf(NEXUS_GGML_TYPE_F32, N, M, 1, 1, y_graph.data());
+    t_y.op = NEXUS_GGML_OP_MUL_MAT; t_y.src[0] = &t_w; t_y.src[1] = &t_x;
+    const NexusGgmlTensorDesc* nodes[] = { &t_y };
+    NexusGgmlGraphDesc g{ nodes, 1u, 0u };
+    NexusGgmlPlanStats st{};
+    CHECK_TRUE(ggml_nexus_graph_compute_plan(&g, nullptr, &st) == 1 && st.mul_mat_ops == 1u,
+               "plan(NXQ2_E8)");
+    CHECK_TRUE(max_abs_diff(y_graph, y_mm) < 1e-5f, "plan(NXQ2_E8) != direct");
+
+    const uint32_t max_nnz = static_cast<uint32_t>((total + 199u) / 200u);
+    for (uint32_t vt : { NEXUS_NXQ_OUTLIER_VAL_F32, NEXUS_NXQ_OUTLIER_VAL_F16 }) {
+        std::vector<uint32_t> row_ptr(N + 1u, 0u), col_idx(max_nnz, 0u);
+        std::vector<float> val_f32(max_nnz, 0.0f), bulk(w_f32.size(), 0.0f);
+        std::vector<uint16_t> val_f16(max_nnz, 0u);
+        uint32_t nnz = 0u;
+        void* val_ptr = (vt == NEXUS_NXQ_OUTLIER_VAL_F32) ? static_cast<void*>(val_f32.data()) : static_cast<void*>(val_f16.data());
+        CHECK_TRUE(nexus_nxq_extract_outliers_csr_f32(
+            w_f32.data(), N, K, 4.0f, vt, max_nnz,
+            row_ptr.data(), col_idx.data(), val_ptr, &nnz, bulk.data()) == NEXUS_NXQ_OK,
+            "extract csr NXQ2_E8 vt=%u", vt);
+        CHECK_TRUE(nnz > 0u, "extract csr nnz==0");
+
+        std::vector<uint8_t> bulk_q;
+        CHECK_TRUE(pack_weight(NEXUS_GGML_TYPE_NXQ2_E8, bulk, N, K, bulk_q), "pack bulk NXQ2_E8");
+
+        NexusSparseOutliers csr{};
+        csr.rows = N; csr.cols = K; csr.nnz = nnz; csr.val_type = vt;
+        csr.row_ptr = row_ptr.data(); csr.col_idx = col_idx.data();
+        csr.val_f32 = (vt == NEXUS_NXQ_OUTLIER_VAL_F32) ? val_f32.data() : nullptr;
+        csr.val_f16 = (vt == NEXUS_NXQ_OUTLIER_VAL_F16) ? val_f16.data() : nullptr;
+
+        std::vector<float> y_unrot(y_orig.size(), 0.0f), y_rot(y_orig.size(), 0.0f);
+        CHECK_TRUE(ggml_nexus_try_mul_mat_nxq(NEXUS_GGML_TYPE_NXQ2_E8, bulk_q.data(), N, K, x_f32.data(), M, 0, &csr, nullptr, y_unrot.data()) == 1,
+                   "try_mul_mat_nxq NXQ2_E8 unrot vt=%u", vt);
+        CHECK_TRUE(ggml_nexus_try_mul_mat_nxq(NEXUS_GGML_TYPE_NXQ2_E8, bulk_q.data(), N, K, x_rot.data(), M, 1, &csr, x_f32.data(), y_rot.data()) == 1,
+                   "try_mul_mat_nxq NXQ2_E8 rot vt=%u", vt);
+        CHECK_TRUE(cosine_sim(y_unrot, y_orig) >= 0.9900, "NXQ2_E8 vt=%u unrot cos=%.6f", vt, cosine_sim(y_unrot, y_orig));
+        CHECK_TRUE(cosine_sim(y_rot, y_orig) >= 0.9900, "NXQ2_E8 vt=%u rot cos=%.6f", vt, cosine_sim(y_rot, y_orig));
+        CHECK_TRUE(cosine_sim(y_unrot, y_rot) > 0.9999, "NXQ2_E8 vt=%u unrot != rot", vt);
+    }
+
+    CHECK_TRUE(ggml_nexus_try_mul_mat_nxq(NEXUS_GGML_TYPE_NXQ2_E8, w_q.data(), 4u, 48u, x_f32.data(), 1u, 0, nullptr, nullptr, y_mm.data()) == 0,
+               "try_mul_mat_nxq(NXQ2_E8) K=48 != 0");
+    CHECK_TRUE(ggml_nexus_try_mul_mat(NEXUS_GGML_TYPE_NXQ2_E8, w_q.data(), 4u, 48u, x_f32.data(), 1u, y_mm.data()) == 0,
+               "try_mul_mat(NXQ2_E8) K=48 != 0");
+
+    std::printf("[PASS] Test 7: NXQ2_E8 dense (cos=%.6f) + CSR outliers (F32/F16, x_is_rotated=0/1) + unaligned K fallback\n", dense_cos);
+    return true;
+}
+
 } /* namespace */
 
 int main() {
@@ -1228,6 +1321,7 @@ int main() {
     if (!test_4_disk_kv_and_mla_1m_tokens()) return 1;
     if (!test_5_fallback_contract()) return 1;
     if (!test_6_nxq_h_dense_and_outliers()) return 1;
+    if (!test_7_nxq2_e8_dense_and_outliers()) return 1;
     std::printf("ALL GGML NEXUS INTEGRATION TESTS PASSED.\n");
     return 0;
 }

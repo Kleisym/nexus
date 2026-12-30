@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexus-runtime"
-version = "45.0.0"
-description = "NEXUS v45.0 HYPERNOVA — Universal zero-degradation heterogeneous inference runtime with FWHT-32 rotated Lloyd-Max NXQ4_H/NXQ2_H + sparse CSR outlier lanes (OpenCL Part35/36 & GGML bridge), lossless KL=0.0 quantized shadow-drafting (NexusLosslessQuantDrafter), vectorized frontier hybrid execution, kurtosis-aware Nexter routing & fwht_nxq4 SuperCluster wire/disk KV, embedded zero-CDN Studio Control Plane (SSE telemetry, live Quant Lab, resource presets, LoRA hot-swap), and zero-sleep E2E verification"
+version = "46.0.0"
+description = "NEXUS v46.0 TRANSCENDENCE — Universal zero-degradation heterogeneous inference runtime with 8D E8 2-shell lattice NXQ2_E8 (qtype=43, OpenCL Part37), block-adaptive mixed-precision NXQ_MIX (qtype=44) with sparse CSR outlier lanes, Parseval-domain zero-dequant paged & Disk-KV FlashAttention (nxq4_parseval/nxq2_parseval), fast B=2 lossless KL=0.0 tree speculative drafting (NxqTreeSpecDrafter, parent-indexed sparse verify), Rademacher+FWHT E8/delta SuperCluster wire compression with R=2 failover, regression-safe Nexter E8 routing, embedded Studio Ceiling-Breaker Refutation Lab (9-format Quant Lab, zero-CDN), and zero-sleep E2E verification"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

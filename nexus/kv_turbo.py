@@ -29,14 +29,19 @@ from .native_ffi import (
     NEXUS_KV_BF16,
     NEXUS_KV_F32,
     NEXUS_KV_K8V4,
+    NEXUS_KV_NXQ2_H,
+    NEXUS_KV_NXQ4_H,
     NEXUS_KV_Q4_G32,
     NEXUS_KV_Q8_G32,
+    NEXUS_QTYPE_NXQ2_H,
+    NEXUS_QTYPE_NXQ4_H,
     bf16_u16_to_f32,
     cert_prune_kv_pages_hybrid,
     f32_to_bf16_u16,
     fwht_f32,
     kv_compact_inplace,
     kv_page_stats_f32,
+    kv_paged_attend_nxq_parseval_f32,
     kv_paged_attn_bf16_f32,
     kv_paged_attn_f32,
     kv_paged_attn_multihead_f32,
@@ -44,12 +49,25 @@ from .native_ffi import (
     kv_paged_mla_attn_bf16_f32,
     kv_quant_page_q4_f32,
     mla_absorbed_attn_bf16_f32,
+    nxq_dequant_f32,
+    nxq_pack_f32,
 )
 
 _NXKV_MAGIC_V25 = b"NXKV2500"
 _NXKV_MAGIC_V28 = b"NXKV2800"
-_VALID_MODES = ("fwht_q4", "k8v4", "int8", "fp16", "bf16_exact", "fp32_exact", "mla_latent_bf16")
+_VALID_MODES = (
+    "fwht_q4",
+    "k8v4",
+    "int8",
+    "fp16",
+    "bf16_exact",
+    "fp32_exact",
+    "mla_latent_bf16",
+    "nxq4_parseval",
+    "nxq2_parseval",
+)
 _EXACT_MODES = ("bf16_exact", "fp32_exact", "mla_latent_bf16")
+_PARSEVAL_MODES = ("nxq4_parseval", "nxq2_parseval")
 _GROUP_SIZE = 32
 _FAST_PATH_KEEP_FRAC = 0.85
 
@@ -183,6 +201,23 @@ def _encode_kv(x: np.ndarray, mode: str, is_key: bool) -> tuple[np.ndarray, Opti
         else:
             q, sc, d = _quant_group32_sym_q4(rot)
         return q, sc, d
+    if mode in _PARSEVAL_MODES:
+        arr = np.asarray(x, dtype=np.float32)
+        orig_d = int(arr.shape[-1])
+        enc_dim = max(_GROUP_SIZE, ((orig_d + _GROUP_SIZE - 1) // _GROUP_SIZE) * _GROUP_SIZE)
+        if enc_dim != orig_d:
+            pad_spec = [(0, 0)] * (arr.ndim - 1) + [(0, enc_dim - orig_d)]
+            arr = np.pad(arr, pad_spec, mode="constant")
+        lead = arr.shape[:-1]
+        n_rows = int(np.prod(lead)) if lead else 1
+        qt = NEXUS_QTYPE_NXQ4_H if mode == "nxq4_parseval" else NEXUS_QTYPE_NXQ2_H
+        blk_bytes = 18 if qt == NEXUS_QTYPE_NXQ4_H else 10
+        row_bytes = (enc_dim // _GROUP_SIZE) * blk_bytes
+        if n_rows == 0:
+            return np.empty((*lead, row_bytes), dtype=np.uint8), None, enc_dim
+        packed = nxq_pack_f32(arr.reshape(n_rows, enc_dim), qtype=qt, apply_fwht=True)
+        out = np.frombuffer(packed, dtype=np.uint8).copy().reshape(*lead, row_bytes)
+        return out, None, enc_dim
     raise ValueError(f"Unsupported KV compression mode: {mode!r}")
 
 
@@ -215,6 +250,14 @@ def _decode_kv(
             else _dequant_group32_sym_q4(data, scales, enc_dim)
         )
         return fwht(rot)[..., :head_dim]
+    if mode in _PARSEVAL_MODES:
+        lead = data.shape[:-1]
+        n_rows = int(np.prod(lead)) if lead else 1
+        if n_rows == 0:
+            return np.zeros((*lead, head_dim), dtype=np.float32)
+        qt = NEXUS_QTYPE_NXQ4_H if mode == "nxq4_parseval" else NEXUS_QTYPE_NXQ2_H
+        dec = nxq_dequant_f32(data.tobytes(), n_rows, enc_dim, qtype=qt, inverse_fwht=True)
+        return dec.reshape(*lead, enc_dim)[..., :head_dim]
     raise ValueError(f"Unsupported KV compression mode: {mode!r}")
 
 
@@ -874,6 +917,106 @@ class NexusKvTurbo:
         page_lens = self._plen_slab[:n_pages]  # [P]
         pt_ident = self._pt_slab[:n_pages]     # [P]
         all_pages_idx = pt_ident
+
+        # v46.0 Parseval-domain NXQ4/NXQ2 KV attention (rotates only Q and O once!)
+        if self.mode in _PARSEVAL_MODES:
+            nxq_bits = 4 if self.mode == "nxq4_parseval" else 2
+            enc_dim = self.pages[0].enc_dim
+            qp_arr = np.asarray(query_pos, dtype=np.int64).ravel() if query_pos is not None else None
+            causal_flag = qp_arr is not None
+            total_pairs = 0
+            kept_pairs = 0
+            fast_path_used = False
+
+            if not eff_prune or causal_flag:
+                o_p = kv_paged_attend_nxq_parseval_f32(
+                    q_hqd,
+                    self._k_slab,
+                    self._v_slab,
+                    head_dim=D,
+                    enc_dim=enc_dim,
+                    nxq_bits=nxq_bits,
+                    use_rademacher=False,
+                    page_table=pt_ident,
+                    page_lens=page_lens,
+                    causal=causal_flag,
+                    q_positions=qp_arr,
+                    inv_sqrt_d=scale,
+                )
+                out_hqd = np.asarray(o_p, dtype=np.float32).reshape(H, Q, D)
+                total_pairs = H * Q * n_pages
+                kept_pairs = total_pairs
+                fast_path_used = True
+                if eff_prune and not causal_flag:
+                    self.fast_path_hits += H * Q
+            else:
+                for h in range(H):
+                    kv_h = (h * self.num_kv_heads) // max(1, H) if self.num_kv_heads > 0 else 0
+                    km_h = self._km_slab[kv_h, :n_pages, :]
+                    rp_h = self._rp_slab[kv_h, :n_pages]
+                    kmin_h = self._kmin_slab[kv_h, :n_pages, :]
+                    kmax_h = self._kmax_slab[kv_h, :n_pages, :]
+                    for qi in range(Q):
+                        q_vec = q_hqd[h, qi]
+                        total_pairs += n_pages
+                        keep_idx = cert_prune_kv_pages_hybrid(
+                            q_vec,
+                            km_h,
+                            rp_h,
+                            kmin_h,
+                            kmax_h,
+                            page_size=self.page_size,
+                            eps_mass=eff_eps,
+                            inv_sqrt_d=scale,
+                        )
+                        if keep_idx.size == 0:
+                            keep_idx = all_pages_idx
+                        kept_pairs += int(keep_idx.size)
+                        if float(keep_idx.size) > _FAST_PATH_KEEP_FRAC * float(n_pages):
+                            fast_path_used = True
+                            self.fast_path_hits += 1
+                            exec_idx = all_pages_idx
+                        else:
+                            exec_idx = keep_idx
+                        o_vec = kv_paged_attend_nxq_parseval_f32(
+                            q_vec[None, None, :],
+                            self._k_slab[kv_h : kv_h + 1],
+                            self._v_slab[kv_h : kv_h + 1],
+                            head_dim=D,
+                            enc_dim=enc_dim,
+                            nxq_bits=nxq_bits,
+                            use_rademacher=False,
+                            page_table=exec_idx,
+                            page_lens=page_lens,
+                            causal=False,
+                            q_positions=None,
+                            inv_sqrt_d=scale,
+                        )
+                        out_hqd[h, qi] = np.asarray(o_vec, dtype=np.float32).reshape(D)
+
+            self.quant_domain_hits += H * Q
+            pruned_pct = 100.0 * float(total_pairs - kept_pairs) / float(max(1, total_pairs))
+            if orig_ndim == 1:
+                out = out_hqd[0, 0]
+            elif orig_ndim == 2:
+                out = out_hqd[:, 0, :]
+            else:
+                out = out_hqd
+            return out, {
+                "total_pages": n_pages,
+                "kept_pages": int(round(kept_pairs / max(1, H * Q))),
+                "pruned_pct": round(pruned_pct, 2),
+                "memory_bytes": self.memory_bytes,
+                "fp16_equiv_bytes": self.fp16_equiv_bytes,
+                "compression_ratio": round(self.compression_ratio, 3),
+                "num_tokens": self.num_tokens,
+                "mode": self.mode,
+                "cert_prune_used": eff_prune and not causal_flag,
+                "fast_path_used": bool(fast_path_used),
+                "orthogonality_trick_used": True,
+                "parseval_domain_used": True,
+                "causal_masked": causal_flag,
+            }
 
         # Resolve native multi-head KV dtype (zero-copy when enc_dim == D)
         kv_fmt_opt: Optional[int] = None

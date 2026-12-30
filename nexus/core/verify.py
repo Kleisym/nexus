@@ -221,7 +221,7 @@ def verify_tree_exact(
         0 < tree.num_nodes <= 64
         and not tree.parent_draft_probs
         and all(tree.is_sam[1:])
-        and bool(getattr(_ffi, "native_available", False))
+        and _is_native_ready()
     ):
         fn_exact = getattr(_ffi, "spec_verify_tree_exact_f32", None)
         if callable(fn_exact):
@@ -241,7 +241,7 @@ def verify_tree_exact(
                     return nat_ex
     if temperature <= 0.0 and tree.num_nodes > 0:
         fn_verify = getattr(_ffi, "spec_verify_tree_greedy_f32", None)
-        if callable(fn_verify) and bool(getattr(_ffi, "native_available", False)):
+        if callable(fn_verify) and _is_native_ready():
             nat_res = fn_verify(tree.parents, tree.token_ids, logits_f32)
             if nat_res is not None:
                 return nat_res
@@ -339,6 +339,13 @@ def verify_tree_exact(
         return emitted, accepted_nodes
 
 
+def _is_native_ready() -> bool:
+    fn_load = getattr(_ffi, "load_core_lib", None)
+    if callable(fn_load):
+        fn_load()
+    return bool(getattr(_ffi, "native_available", False))
+
+
 def _apply_sampling_filters(
     logits: np.ndarray,
     temperature: float,
@@ -377,16 +384,17 @@ def _apply_sampling_filters(
 
     tp = float(top_p)
     if 0.0 < tp < 1.0:
-        order = np.argsort(-p, kind="stable")
-        csum = np.cumsum(p[order])
-        keep = csum <= tp
-        keep[0] = True
-        if not np.all(keep):
-            first_false = int(np.argmax(~keep))
-            keep[first_false] = True
-        mask = np.zeros(p.size, dtype=bool)
-        mask[order[keep]] = True
-        p = np.where(mask, p, 0.0)
+        tot = float(np.sum(p))
+        if tot > 0.0:
+            cutoff = tp * tot
+            order = np.argsort(-p, kind="stable")
+            csum = np.cumsum(p[order])
+            prev_csum = csum - p[order]
+            keep = prev_csum < cutoff
+            keep[0] = True
+            mask = np.zeros(p.size, dtype=bool)
+            mask[order[keep]] = True
+            p = np.where(mask, p, 0.0)
 
     rem = float(np.sum(p))
     if rem <= 1e-30:
@@ -481,7 +489,7 @@ def verify_tree_exact_v2(
     if (
         0 < tree.num_nodes <= 64
         and not tree.parent_draft_probs
-        and bool(getattr(_ffi, "native_available", False))
+        and _is_native_ready()
     ):
         fn_v2 = getattr(_ffi, "spec_verify_tree_exact_v2_f32", None)
         if callable(fn_v2):

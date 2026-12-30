@@ -1424,19 +1424,38 @@ class NexusSpecEngine:
 
             cbuf: Any | None = None
             tree: SpecTree | None = None
+            sd_tree_prop: Any = None
+            td_tree_ms = 0.0
+            has_nxq_tree = (
+                self.self_drafter is not None
+                and callable(getattr(self.self_drafter, "draft_tree", None))
+            )
             if allow_tree and seq:
-                can_cyclic_jump = use_adaptive and accept_streak >= 1 and bypass_reason is None
-                cbuf, tree = self._build_spec_tree_buf(
-                    seq,
-                    max_nodes=min(cur_max_nodes, rem + 1),
-                    max_depth=min(cur_max_depth, rem),
-                    hot_experts=hot_experts,
-                    expert_predictor_fn=expert_predictor_fn,
-                    cyclic_jump_nodes=min(high_node_cap, rem + 1) if can_cyclic_jump else None,
-                    cyclic_jump_depth=min(high_depth_cap, rem) if can_cyclic_jump else None,
-                )
-                if cbuf is not None and not accepts_cbuf:
-                    tree = spec_tree_from_c_buf(cbuf)
+                if has_nxq_tree:
+                    td0 = time.perf_counter()
+                    try:
+                        sd_tree_prop = self.self_drafter.draft_tree(
+                            seq, temperature=float(temperature), rng=rng
+                        )
+                        if sd_tree_prop is not None and getattr(sd_tree_prop, "tree", None) is not None:
+                            tree = sd_tree_prop.tree
+                    except Exception:
+                        sd_tree_prop = None
+                        tree = None
+                    td_tree_ms = (time.perf_counter() - td0) * 1e3
+                if tree is None:
+                    can_cyclic_jump = use_adaptive and accept_streak >= 1 and bypass_reason is None
+                    cbuf, tree = self._build_spec_tree_buf(
+                        seq,
+                        max_nodes=min(cur_max_nodes, rem + 1),
+                        max_depth=min(cur_max_depth, rem),
+                        hot_experts=hot_experts,
+                        expert_predictor_fn=expert_predictor_fn,
+                        cyclic_jump_nodes=min(high_node_cap, rem + 1) if can_cyclic_jump else None,
+                        cyclic_jump_depth=min(high_depth_cap, rem) if can_cyclic_jump else None,
+                    )
+                    if cbuf is not None and not accepts_cbuf:
+                        tree = spec_tree_from_c_buf(cbuf)
             else:
                 tree = SpecTree.create(int(seq[-1]) if seq else 0)
 
@@ -1467,7 +1486,17 @@ class NexusSpecEngine:
                     nat_ver = fn_verify_cbuf(
                         cbuf, logits, temperature=float(temperature), rng_seed=seed_u64
                     )
-            if nat_ver is not None:
+            if sd_tree_prop is not None and tree is not None:
+                emitted, accepted_nodes = verify_tree_exact_v2(
+                    tree,
+                    logits,
+                    temperature=float(temperature),
+                    is_sparse_dist=getattr(sd_tree_prop, "is_sparse_dist", None),
+                    draft_top_ids=getattr(sd_tree_prop, "draft_top_ids", None),
+                    draft_top_probs=getattr(sd_tree_prop, "draft_top_probs", None),
+                    rng=rng,
+                )
+            elif nat_ver is not None:
                 emitted, accepted_nodes = nat_ver
             else:
                 if tree is None:
@@ -1485,6 +1514,7 @@ class NexusSpecEngine:
                 emitted_len=len(emitted),
                 accepted_len=accepted_draft,
                 verify_ms=tv_ms,
+                draft_ms=td_tree_ms if sd_tree_prop is not None else 0.0,
                 verify_calls=verify_calls,
             )
             if use_adaptive:

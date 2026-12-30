@@ -20,6 +20,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 
 import numpy as np
 
+from . import native_ffi as _nffi
 from .gguf_loader import GGUFReader
 from .native_ffi import (
     NEXUS_MODE_X12,
@@ -29,8 +30,10 @@ from .native_ffi import (
     NEXUS_QTYPE_IQ3_S,
     NEXUS_QTYPE_IQ4_NL,
     NEXUS_QTYPE_IQ4_XS,
+    NEXUS_QTYPE_NXQ2_E8,
     NEXUS_QTYPE_NXQ2_H,
     NEXUS_QTYPE_NXQ4_H,
+    NEXUS_QTYPE_NXQ_MIX,
     NEXUS_QTYPE_Q2_0,
     NEXUS_QTYPE_Q4_0,
     NEXUS_QTYPE_Q4_0_4X4,
@@ -40,11 +43,13 @@ from .native_ffi import (
     NexusCloudHandle,
     NexusMatrix,
     NxqMatrix,
+    NxqMixMatrix,
     QuantMatrix,
     TmacQ2Matrix,
     bf16_u16_to_f32,
     cloud_available,
     f32_to_bf16_u16,
+    gemm_f32,
     lora_add_f32,
     native_available,
 )
@@ -72,6 +77,8 @@ VALID_PRECISIONS = (
     "iq1_s",
     "nxq4_h",
     "nxq2_h",
+    "nxq2_e8",
+    "nxq_mix",
     "q2_0",
     "fp16",
     "fp32",
@@ -80,6 +87,8 @@ VALID_PRECISIONS = (
 _QUANT_MAP: dict[str, int] = {
     "nxq4_h": NEXUS_QTYPE_NXQ4_H,
     "nxq2_h": NEXUS_QTYPE_NXQ2_H,
+    "nxq2_e8": NEXUS_QTYPE_NXQ2_E8,
+    "nxq_mix": NEXUS_QTYPE_NXQ_MIX,
     "q2_0": NEXUS_QTYPE_Q2_0,
     "q4_0": NEXUS_QTYPE_Q4_0,
     "q4_0_4x4": NEXUS_QTYPE_Q4_0_4X4,
@@ -98,6 +107,8 @@ _ALIGN_MAP: dict[str, int] = {
     "lossless_bf16": 32,
     "nxq4_h": 32,
     "nxq2_h": 32,
+    "nxq2_e8": 32,
+    "nxq_mix": 32,
     "q2_0": 64,
     "q4_0": 32,
     "q4_0_4x4": 32,
@@ -417,6 +428,8 @@ _HOT_FORMAT_MAP: dict[str, str] = {
     "q2_0": "q2_0",
     "nxq4_h": "nxq4_h",
     "nxq2_h": "nxq2_h",
+    "nxq2_e8": "nxq2_e8",
+    "nxq_mix": "nxq_mix",
     "fp16": "fp16",
     "fp32": "fp32",
 }
@@ -563,7 +576,7 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
                 w_probe, quality_budget=quality_budget, layer_name=self.layer_name
             )
         self.precision = gated_prec or resolve_precision(precision, dt_str)
-        if self.precision in ("nxq4_h", "nxq2_h"):
+        if self.precision in ("nxq4_h", "nxq2_h", "nxq2_e8", "nxq_mix"):
             self.outlier_pct = 0.0025 if outlier_pct is None else max(0.0, float(outlier_pct))
         else:
             self.outlier_pct = 0.0
@@ -584,6 +597,7 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
         self._q_mat: Optional[QuantMatrix] = None
         self._q2_mat: Optional[TmacQ2Matrix] = None
         self._nxqh_mat: Optional[NxqMatrix] = None
+        self._nxq_mix_mat: Optional[NxqMixMatrix] = None
         self._w_fp16: Optional[np.ndarray] = None
         self._w_fp32: Optional[np.ndarray] = None
         self._loras: list[tuple[str, np.ndarray, np.ndarray, float]] = []
@@ -618,12 +632,21 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
                 self._nx_mat = NexusMatrix.from_bf16_u16(w_u16, mode=mode)
                 self.compressed_bytes = int(self._nx_mat.stats().total_exact_bytes)
                 self.backend = "native_bf16_x12" if self._nx_mat.is_native else "numpy_bf16"
-        elif self.precision in ("nxq4_h", "nxq2_h"):
+        elif self.precision in ("nxq4_h", "nxq2_h", "nxq2_e8"):
             qtype = _QUANT_MAP[self.precision]
             w_f32 = bf16_u16_to_f32(w_pad) if is_bf16_u16 else np.ascontiguousarray(w_pad, dtype=np.float32)
             self._nxqh_mat = NxqMatrix.from_f32(w_f32, qtype=qtype, outlier_pct=self.outlier_pct)
             self.compressed_bytes = int(self._nxqh_mat.nbytes)
             self.backend = f"{'native' if self._nxqh_mat.is_native else 'numpy'}_{self.precision}"
+        elif self.precision == "nxq_mix":
+            w_f32 = bf16_u16_to_f32(w_pad) if is_bf16_u16 else np.ascontiguousarray(w_pad, dtype=np.float32)
+            self._nxq_mix_mat = NxqMixMatrix.from_f32(
+                w_f32,
+                extract_outliers=(self.outlier_pct > 0.0),
+                max_outlier_frac=self.outlier_pct,
+            )
+            self.compressed_bytes = int(self._nxq_mix_mat.nbytes)
+            self.backend = f"{'native' if self._nxq_mix_mat.is_native else 'numpy'}_nxq_mix"
         elif self.precision == "q2_0":
             w_f32 = bf16_u16_to_f32(w_pad) if is_bf16_u16 else np.ascontiguousarray(w_pad, dtype=np.float32)
             self._q2_mat = TmacQ2Matrix.from_f32(w_f32)
@@ -669,6 +692,7 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
             self._q_mat is not None
             or self._q2_mat is not None
             or self._nxqh_mat is not None
+            or getattr(self, "_nxq_mix_mat", None) is not None
             or self._cloud_qtype is not None
         )
 
@@ -680,6 +704,8 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
             return self._w_fp16[: self.out_features, : self.in_features].astype(np.float32)
         if self._nxqh_mat is not None:
             return self._nxqh_mat.dequant_f32(strip_pad=True)[:, : self.in_features]
+        if getattr(self, "_nxq_mix_mat", None) is not None:
+            return self._nxq_mix_mat.dequant_f32(strip_pad=True)[:, : self.in_features]
         if self._q_mat is not None:
             return self._q_mat.dequant_f32(strip_pad=True)[:, : self.in_features]
         if self._q2_mat is not None:
@@ -735,6 +761,30 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
             outlier_pct=outlier_pct,
         )
 
+    @classmethod
+    def from_f32(
+        cls,
+        weight: Any,
+        bias: Any = None,
+        *,
+        precision: str = "auto",
+        cloud_handle: Optional[NexusCloudHandle] = None,
+        mode: int = NEXUS_MODE_X12,
+        quality_budget: Any = None,
+        layer_name: str = "",
+        outlier_pct: Optional[float] = None,
+    ) -> NexusLinear:
+        return cls(
+            weight,
+            bias=bias,
+            precision=precision,
+            cloud_handle=cloud_handle,
+            mode=mode,
+            quality_budget=quality_budget,
+            layer_name=layer_name,
+            outlier_pct=outlier_pct,
+        )
+
     def _forward_np(self, x_np: np.ndarray) -> np.ndarray:
         x = np.ascontiguousarray(x_np, dtype=np.float32)
         orig_shape = x.shape
@@ -746,6 +796,7 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
             or self._q_mat is not None
             or self._q2_mat is not None
             or self._nxqh_mat is not None
+            or getattr(self, "_nxq_mix_mat", None) is not None
             or self._cloud is not None
         ):
             x2 = np.ascontiguousarray(
@@ -765,6 +816,8 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
             y = self._nx_mat.gemm_exact(x2)
         elif self._nxqh_mat is not None:
             y = self._nxqh_mat.gemm(x2)
+        elif getattr(self, "_nxq_mix_mat", None) is not None:
+            y = self._nxq_mix_mat.gemm(x2)
         elif self._q2_mat is not None:
             y = self._q2_mat.gemm(x2)
         elif self._q_mat is not None:
@@ -773,7 +826,10 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
             y = x2 @ self._w_fp16.astype(np.float32).T
         else:
             assert self._w_fp32 is not None
-            y = x2 @ self._w_fp32.T
+            if x2.shape[0] >= 2 and bool(getattr(_nffi, "native_available", False)):
+                y = gemm_f32(self._w_fp32, x2)
+            else:
+                y = x2 @ self._w_fp32.T
 
         if self._bias_np is not None and not cloud_applied_bias:
             y = y + self._bias_np

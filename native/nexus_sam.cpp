@@ -2160,17 +2160,6 @@ static inline void apply_sampling_trunc_exact_v2(
     const bool do_m = (std::isfinite(min_p) && min_p > 0.0f);
     if (!do_k && !do_p && !do_m) return;
 
-    if (do_m) {
-        double pmax = 0.0;
-        for (uint32_t v = 0u; v < vocab; ++v) {
-            if (probs[v] > pmax) pmax = probs[v];
-        }
-        const double thresh = static_cast<double>(min_p) * pmax;
-        for (uint32_t v = 0u; v < vocab; ++v) {
-            if (probs[v] < thresh) probs[v] = 0.0;
-        }
-    }
-
     if (do_k || do_p) {
         thread_local std::vector<uint32_t> tl_ord;
         tl_ord.clear();
@@ -2188,12 +2177,27 @@ static inline void apply_sampling_trunc_exact_v2(
                                   });
                 for (size_t i = keep_k; i < n_nz; ++i) probs[tl_ord[i]] = 0.0;
                 tl_ord.resize(keep_k);
-            } else if (do_p) {
+            }
+            if (do_m) {
+                double pmax = 0.0;
+                for (uint32_t idx : tl_ord) {
+                    if (probs[idx] > pmax) pmax = probs[idx];
+                }
+                const double thresh = static_cast<double>(min_p) * pmax;
+                size_t w = 0u;
+                for (uint32_t idx : tl_ord) {
+                    if (probs[idx] < thresh) {
+                        probs[idx] = 0.0;
+                    } else {
+                        tl_ord[w++] = idx;
+                    }
+                }
+                tl_ord.resize(w);
+            }
+            if (do_p && !tl_ord.empty()) {
                 std::sort(tl_ord.begin(), tl_ord.end(), [&](uint32_t a, uint32_t b) noexcept {
                     return (probs[a] != probs[b]) ? (probs[a] > probs[b]) : (a < b);
                 });
-            }
-            if (do_p) {
                 double tot = 0.0;
                 for (uint32_t idx : tl_ord) tot += probs[idx];
                 const double cutoff = static_cast<double>(top_p) * tot;
@@ -2205,6 +2209,15 @@ static inline void apply_sampling_trunc_exact_v2(
                 }
                 for (size_t i = cut; i < tl_ord.size(); ++i) probs[tl_ord[i]] = 0.0;
             }
+        }
+    } else if (do_m) {
+        double pmax = 0.0;
+        for (uint32_t v = 0u; v < vocab; ++v) {
+            if (probs[v] > pmax) pmax = probs[v];
+        }
+        const double thresh = static_cast<double>(min_p) * pmax;
+        for (uint32_t v = 0u; v < vocab; ++v) {
+            if (probs[v] < thresh) probs[v] = 0.0;
         }
     }
 
@@ -2302,27 +2315,35 @@ NEXUS_API int32_t nexus_spec_verify_tree_exact_v2_f32(
         }
 
         // Exact O(S) running residual scale trick for mixed Type-1 (point-mass) & Type-2 (sparse top-S) children:
-        // Wait: when processing a node with children, if a child is Type-2 (is_sparse_dist[ch] != 0)
-        // we compute exact Leviathan accept probability min(1, p_eff(x) / q(x)) and update residual
-        // scale factor in O(S) touching ONLY <= 64 entries of probs[]!
+        // Draft distribution metadata is indexed by parent `cur`; Type-2 applies only to non-SAM children.
+        // Without-replacement rejections per parent are tracked in rej_toks[0..n_rej-1] to preserve KL == 0.
+        const bool parent_sparse = (tree->is_sparse_dist[cur] != 0u && tree->top_s[cur] > 0u);
+        const uint32_t S_parent = parent_sparse ? (std::min)(static_cast<uint32_t>(tree->top_s[cur]), 64u) : 0u;
+        const int32_t* d_ids_parent = tree->draft_top_ids + static_cast<size_t>(cur) * 64u;
+        const float* d_pr_parent = tree->draft_top_probs + static_cast<size_t>(cur) * 64u;
+        int32_t rej_toks[64];
+        uint32_t n_rej = 0u;
+        auto is_rejected = [&](int32_t tok) noexcept -> bool {
+            for (uint32_t ri = 0u; ri < n_rej; ++ri) {
+                if (rej_toks[ri] == tok) return true;
+            }
+            return false;
+        };
+
         double rem_mass = total_mass;
         int32_t accepted_child = -1;
         bool need_fallback_residual_norm = false;
 
         for (int32_t ch = head[cur]; ch >= 0; ch = next_sib[ch]) {
             const int32_t x = base.token_ids[ch];
-            if (x < 0 || static_cast<uint32_t>(x) >= vocab) continue;
-            if (tree->is_sparse_dist[ch] != 0u && tree->top_s[ch] > 0u) {
-                const uint32_t S = (std::min)(static_cast<uint32_t>(tree->top_s[ch]), 64u);
-                const int32_t* d_ids = tree->draft_top_ids + static_cast<size_t>(ch) * 64u;
-                const float* d_pr = tree->draft_top_probs + static_cast<size_t>(ch) * 64u;
-
+            if (x < 0 || static_cast<uint32_t>(x) >= vocab || is_rejected(x)) continue;
+            if (parent_sparse && tree->base.is_sam[ch] == 0u) {
                 double q_sum = 0.0;
                 double q_x = 0.0;
-                for (uint32_t si = 0u; si < S; ++si) {
-                    const int32_t tid = d_ids[si];
-                    const double qv = (std::isfinite(d_pr[si]) && d_pr[si] > 0.0f) ? static_cast<double>(d_pr[si]) : 0.0;
-                    if (tid < 0 || static_cast<uint32_t>(tid) >= vocab || qv <= 0.0) continue;
+                for (uint32_t si = 0u; si < S_parent; ++si) {
+                    const int32_t tid = d_ids_parent[si];
+                    const double qv = (std::isfinite(d_pr_parent[si]) && d_pr_parent[si] > 0.0f) ? static_cast<double>(d_pr_parent[si]) : 0.0;
+                    if (tid < 0 || static_cast<uint32_t>(tid) >= vocab || qv <= 0.0 || is_rejected(tid)) continue;
                     q_sum += qv;
                     if (tid == x) q_x += qv;
                 }
@@ -2338,6 +2359,7 @@ NEXUS_API int32_t nexus_spec_verify_tree_exact_v2_f32(
                     }
                     rem_mass = (std::max)(0.0, rem_mass - px);
                     probs[static_cast<uint32_t>(x)] = 0.0;
+                    if (n_rej < 64u) rej_toks[n_rej++] = x;
                     if (rem_mass <= 1e-15) break;
                     continue;
                 }
@@ -2355,17 +2377,18 @@ NEXUS_API int32_t nexus_spec_verify_tree_exact_v2_f32(
                     out_emitted[em_len++] = x;
                     break;
                 }
-                // Update ONLY the <= 64 sparse entries in probs[] for exact residual max(0, p_rem - q_norm).
+                // Update ONLY the <= 64 unrejected sparse entries in probs[] for exact residual max(0, p_rem - q_norm).
                 double sub_total = 0.0;
-                for (uint32_t si = 0u; si < S; ++si) {
-                    const int32_t tid = d_ids[si];
-                    const double qv = (std::isfinite(d_pr[si]) && d_pr[si] > 0.0f) ? (static_cast<double>(d_pr[si]) * inv_q) : 0.0;
-                    if (tid < 0 || static_cast<uint32_t>(tid) >= vocab || qv <= 0.0) continue;
+                for (uint32_t si = 0u; si < S_parent; ++si) {
+                    const int32_t tid = d_ids_parent[si];
+                    const double qv = (std::isfinite(d_pr_parent[si]) && d_pr_parent[si] > 0.0f) ? (static_cast<double>(d_pr_parent[si]) * inv_q) : 0.0;
+                    if (tid < 0 || static_cast<uint32_t>(tid) >= vocab || qv <= 0.0 || is_rejected(tid)) continue;
                     const double old_p = probs[static_cast<uint32_t>(tid)];
                     const double delta = (std::min)(old_p, qv * rem_mass);
                     probs[static_cast<uint32_t>(tid)] = old_p - delta;
                     sub_total += delta;
                 }
+                if (n_rej < 64u) rej_toks[n_rej++] = x;
                 rem_mass = (std::max)(0.0, rem_mass - sub_total);
                 need_fallback_residual_norm = true;
                 if (rem_mass <= 1e-15) break;
@@ -2381,6 +2404,7 @@ NEXUS_API int32_t nexus_spec_verify_tree_exact_v2_f32(
                 }
                 rem_mass = (std::max)(0.0, rem_mass - px);
                 probs[static_cast<uint32_t>(x)] = 0.0;
+                if (n_rej < 64u) rej_toks[n_rej++] = x;
                 if (rem_mass <= 1e-15) break;
             }
         }

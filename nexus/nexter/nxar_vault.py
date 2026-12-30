@@ -40,8 +40,10 @@ from .spec import (
     CODEC_DELTA_BP_P5,
     CODEC_NAMES,
     CODEC_NXAR_V9,
+    CODEC_NXQ2_E8,
     CODEC_NXQ2_H,
     CODEC_NXQ4_H,
+    CODEC_NXQ_MIX,
     CODEC_QUANT_IQ1_S,
     CODEC_QUANT_IQ2_XS,
     CODEC_QUANT_IQ2_XXS,
@@ -96,6 +98,8 @@ _QTYPE_TO_CODEC: dict[int, int] = {
     42: CODEC_QUANT_TMAC_Q2,
     40: CODEC_NXQ4_H,
     41: CODEC_NXQ2_H,
+    43: CODEC_NXQ2_E8,
+    44: CODEC_NXQ_MIX,
     100: CODEC_QUANT_Q4_0_4X4,
 }
 _CODEC_TO_QTYPE: dict[int, int] = {cid: qt for qt, cid in _QTYPE_TO_CODEC.items()}
@@ -117,6 +121,9 @@ _QUANT_QTYPE_BY_NAME: dict[str, int] = {
     "nxq4": 40,
     "nxq2_h": 41,
     "nxq2": 41,
+    "nxq2_e8": 43,
+    "nxq_e8": 43,
+    "nxq_mix": 44,
 }
 
 
@@ -1523,9 +1530,31 @@ class NxarVault:
         qt = entry.quant_qtype if entry.quant_qtype is not None else _CODEC_TO_QTYPE.get(entry.desc.codec_id)
         if qt is None:
             raise ValueError(f"Entry {key!r} is not a quantized tensor (codec_id={entry.desc.codec_id})")
-        from nexus.native_ffi import QuantMatrix
+        from nexus import native_ffi as _ffi
 
-        qm = QuantMatrix(stored, entry.quant_rows, entry.quant_cols, qt, orig_cols=entry.quant_orig_cols)
+        if qt in (40, 41, 43):
+            nxq_cls = getattr(_ffi, "NxqMatrix", None)
+            if nxq_cls is not None:
+                qm = nxq_cls(
+                    stored,
+                    entry.quant_rows,
+                    entry.quant_cols,
+                    qt,
+                    orig_cols=entry.quant_orig_cols,
+                )
+                return qm.dequant_f32(strip_pad=strip_pad) if dequant else qm
+        elif qt == 44:
+            mix_cls = getattr(_ffi, "NxqMixMatrix", None)
+            if mix_cls is not None:
+                qm = mix_cls(
+                    stored,
+                    entry.quant_rows,
+                    entry.quant_cols,
+                    orig_cols=entry.quant_orig_cols,
+                )
+                return qm.dequant_f32(strip_pad=strip_pad) if dequant else qm
+
+        qm = _ffi.QuantMatrix(stored, entry.quant_rows, entry.quant_cols, qt, orig_cols=entry.quant_orig_cols)
         return qm.dequant_f32(strip_pad=strip_pad) if dequant else qm
 
     def get_view(self, key: str) -> tuple[memoryview, NexterBlockDescriptor]:

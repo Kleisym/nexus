@@ -49,6 +49,8 @@ _FALLBACK_CODEC_BPW: dict[int, float] = {
     17: 4.5,   # Q4_0_4X4
     21: 4.5,   # NXQ4_H
     22: 2.5,   # NXQ2_H
+    23: 2.5,   # NXQ2_E8
+    24: 3.0,   # NXQ_MIX
 }
 
 

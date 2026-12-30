@@ -267,6 +267,12 @@ def probe_native_capabilities() -> dict[str, bool]:
         "kv_paged_attn_quant_f32": bool(
             lib is not None and hasattr(lib, "nexus_kv_paged_attn_quant_f32")
         ),
+        "kv_attend_nxq_parseval_f32": bool(
+            lib is not None and hasattr(lib, "nexus_kv_attend_nxq_parseval_f32")
+        ),
+        "kv_paged_attend_nxq_parseval_f32": bool(
+            lib is not None and hasattr(lib, "nexus_kv_paged_attend_nxq_parseval_f32")
+        ),
         "kv_quant_page_q4_f32": bool(lib is not None and hasattr(lib, "nexus_kv_quant_page_q4_f32")),
         "fwht_f32": bool(lib is not None and hasattr(lib, "nexus_fwht_f32")),
         "f32_to_bf16_u16": bool(lib is not None and hasattr(lib, "nexus_f32_to_bf16_u16")),
@@ -2397,7 +2403,27 @@ def _quant_nxq_h(x: np.ndarray, *, bits: int) -> tuple[bytes, int]:
         arr = np.pad(arr, pad_spec, mode="constant")
     clean = np.where(np.isfinite(arr), arr, np.float32(0.0)).astype(np.float32, copy=False)
     signs = _nxq_rademacher_signs(enc_dim)
-    y = _fwht32_f32((clean * signs).reshape(-1, _GROUP_SIZE))
+    signed = np.ascontiguousarray(clean * signs, dtype=np.float32)
+
+    if bits in (2, 4):
+        lib = _get_core_lib()
+        if lib is not None:
+            sym = "nexus_nxq4_h_pack_f32" if bits == 4 else "nexus_nxq2_h_pack_f32"
+            c_fn = _get_ctypes_fn(
+                lib,
+                sym,
+                ctypes.c_int32,
+                [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_void_p],
+            )
+            if c_fn is not None:
+                n_rows = int(signed.size // enc_dim)
+                blk_b = _NXQ4_BLOCK_BYTES if bits == 4 else _NXQ2_BLOCK_BYTES
+                out_buf = np.empty(n_rows * (enc_dim // _GROUP_SIZE) * blk_b, dtype=np.uint8)
+                rc = int(c_fn(signed.ctypes.data, n_rows, enc_dim, 1, out_buf.ctypes.data))
+                if rc == 0:
+                    return out_buf.tobytes(), enc_dim
+
+    y = _fwht32_f32(signed.reshape(-1, _GROUP_SIZE))
     n_blocks = int(y.shape[0])
 
     if bits == 4:
@@ -3096,6 +3122,47 @@ def decode_kv_page(
     raise KVCacheCorruptionError(f"Unhandled mode={mode!r}")
 
 
+def extract_nxq_raw_kv(
+    codec_id: int,
+    payload_bytes: bytes | bytearray | memoryview,
+    num_tokens: int,
+    num_kv_heads: int,
+    head_dim: int,
+    expected_crc32: Optional[int] = None,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Return zero-copy raw packed ``(k_nxq, v_nxq, enc_dim)`` uint8 views without dequant or FWHT."""
+    mv, _verify_inner = _verify_crc_mv(payload_bytes, expected_crc32)
+    cid = int(codec_id)
+    if cid == CODEC_NXQ4_H:
+        blk_bytes = _NXQ4_BLOCK_BYTES
+    elif cid == CODEC_NXQ2_H:
+        blk_bytes = _NXQ2_BLOCK_BYTES
+    else:
+        raise KVCacheCorruptionError(
+            f"extract_nxq_raw_kv expects CODEC_NXQ4_H (21) or CODEC_NXQ2_H (22), got {cid}"
+        )
+    if len(mv) < _QUANT_HDR.size:
+        raise KVCacheCorruptionError("Truncated NXQ KV page header")
+    (enc_dim,) = _QUANT_HDR.unpack_from(mv, 0)
+    H, T, D = int(num_kv_heads), int(num_tokens), int(head_dim)
+    if enc_dim <= 0 or (enc_dim % _GROUP_SIZE) != 0 or enc_dim < D:
+        raise KVCacheCorruptionError(f"Invalid NXQ enc_dim={enc_dim} for head_dim={D}")
+    row_bytes = (enc_dim // _GROUP_SIZE) * blk_bytes
+    half_bytes = H * T * row_bytes
+    expected_len = _QUANT_HDR.size + 2 * half_bytes
+    if len(mv) != expected_len:
+        raise KVCacheCorruptionError(
+            f"NXQ raw payload length mismatch: got {len(mv)}, expected {expected_len}"
+        )
+    k_nxq = np.frombuffer(mv, dtype=np.uint8, count=half_bytes, offset=_QUANT_HDR.size).reshape(
+        H, T, row_bytes
+    )
+    v_nxq = np.frombuffer(
+        mv, dtype=np.uint8, count=half_bytes, offset=_QUANT_HDR.size + half_bytes
+    ).reshape(H, T, row_bytes)
+    return k_nxq, v_nxq, int(enc_dim)
+
+
 def encode_mla_latent_page(
     lat_bf16_or_f32: np.ndarray,
     compression_profile: str = PROFILE_BALANCED,
@@ -3700,6 +3767,7 @@ __all__ = [
     "decode_mla_latent_page_bf16_u16",
     "encode_kv_page",
     "encode_mla_latent_page",
+    "extract_nxq_raw_kv",
     "f32_to_bf16_u16",
     "fwht_f32",
     "normalize_kv_mode",

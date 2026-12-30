@@ -20,17 +20,29 @@ import numpy as np
 
 from ..kv_turbo import NexusKvTurbo
 from ..native_ffi import (
+    NEXUS_QTYPE_NXQ2_E8,
     NEXUS_QTYPE_NXQ2_H,
     NEXUS_QTYPE_NXQ4_H,
+    NEXUS_QTYPE_NXQ_MIX,
     NxqMatrix,
+    NxqMixMatrix,
     QuantMatrix,
     TmacQ2Matrix,
+    fwht32_f32,
+    rmsnorm_f32,
+    swiglu_act_f32,
 )
 from ..universal_adapter import NexusLinear
 from .self_spec import SelfDraftProposal, _BaseSelfDrafter
 from .verify import SpecTree, verify_linear_exact, verify_tree_exact_v2
 
-_VALID_DRAFT_PRECISIONS = ("nxq2_h", "nxq4_h")
+_VALID_DRAFT_PRECISIONS = ("nxq2_h", "nxq4_h", "nxq2_e8", "nxq_mix")
+_PREC_TO_QTYPE = {
+    "nxq4_h": NEXUS_QTYPE_NXQ4_H,
+    "nxq2_h": NEXUS_QTYPE_NXQ2_H,
+    "nxq2_e8": NEXUS_QTYPE_NXQ2_E8,
+    "nxq_mix": NEXUS_QTYPE_NXQ_MIX,
+}
 
 
 def _softmax_f64(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
@@ -41,10 +53,10 @@ def _softmax_f64(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
 
 
 def _extract_f32_2d(obj: Any) -> np.ndarray:
-    """Extract FP32 2D weight matrix from `NexusLinear`, `QuantMatrix`, `NxqMatrix`, `TmacQ2Matrix`, or ndarray."""
+    """Extract FP32 2D weight matrix from `NexusLinear`, `QuantMatrix`, `NxqMatrix`, `NxqMixMatrix`, `TmacQ2Matrix`, or ndarray."""
     if isinstance(obj, NexusLinear):
         return obj.to_f32_weight()
-    if isinstance(obj, (NxqMatrix, QuantMatrix, TmacQ2Matrix)):
+    if isinstance(obj, (NxqMatrix, NxqMixMatrix, QuantMatrix, TmacQ2Matrix)):
         return obj.dequant_f32(strip_pad=True)
     return np.ascontiguousarray(obj, dtype=np.float32)
 
@@ -58,25 +70,44 @@ def _quantize_proj_to_nexus_linear(
     val_dtype: str,
     layer_name: str = "",
 ) -> NexusLinear:
-    """Quantize a 2D projection into an NXQ2-H / NXQ4-H `NexusLinear` (or reuse if identical)."""
+    """Quantize a 2D projection into an NXQ2-H / NXQ4-H / NXQ2-E8 / NXQ_MIX `NexusLinear`."""
     if (
         isinstance(obj, NexusLinear)
         and obj.precision == precision
-        and getattr(obj, "_nxqh_mat", None) is not None
+        and (
+            getattr(obj, "_nxqh_mat", None) is not None
+            or getattr(obj, "_nxq_mix_mat", None) is not None
+        )
         and abs(float(getattr(obj, "outlier_pct", 0.0)) - float(outlier_pct)) <= 1e-12
     ):
         return obj
     w_f32 = _extract_f32_2d(obj)
     bias = getattr(obj, "_bias_np", None) if isinstance(obj, NexusLinear) else None
-    qtype = NEXUS_QTYPE_NXQ4_H if precision == "nxq4_h" else NEXUS_QTYPE_NXQ2_H
-    mat = NxqMatrix.from_f32(
-        w_f32,
-        qtype=qtype,
-        outlier_pct=outlier_pct,
-        k_sigma=k_sigma,
-        val_dtype=val_dtype,
-    )
-    # Build NexusLinear directly around pre-configured NxqMatrix (preserves k_sigma / val_dtype).
+    nxqh_mat: Optional[NxqMatrix] = None
+    nxq_mix_mat: Optional[NxqMixMatrix] = None
+    if precision == "nxq_mix":
+        nxq_mix_mat = NxqMixMatrix.from_f32(
+            w_f32,
+            extract_outliers=(float(outlier_pct) > 0.0),
+            outlier_sigma=max(0.0, float(k_sigma)),
+            max_outlier_frac=max(0.0, float(outlier_pct)),
+            val_dtype=val_dtype,
+        )
+        mat_cols = int(nxq_mix_mat.cols)
+        mat_bytes = int(nxq_mix_mat.nbytes)
+        mat_native = bool(nxq_mix_mat.is_native)
+    else:
+        qtype = _PREC_TO_QTYPE[precision]
+        nxqh_mat = NxqMatrix.from_f32(
+            w_f32,
+            qtype=qtype,
+            outlier_pct=outlier_pct,
+            k_sigma=k_sigma,
+            val_dtype=val_dtype,
+        )
+        mat_cols = int(nxqh_mat.cols)
+        mat_bytes = int(nxqh_mat.nbytes)
+        mat_native = bool(nxqh_mat.is_native)
     lin = NexusLinear.__new__(NexusLinear)
     try:
         import torch.nn as _nn
@@ -87,13 +118,13 @@ def _quantize_proj_to_nexus_linear(
         pass
     lin.out_features = int(w_f32.shape[0])
     lin.in_features = int(w_f32.shape[1])
-    lin.padded_in_features = int(mat.cols)
+    lin.padded_in_features = mat_cols
     lin.layer_name = str(layer_name or getattr(obj, "layer_name", ""))
     lin.source_dtype = str(getattr(obj, "source_dtype", "float32"))
     lin.precision = precision
     lin.outlier_pct = float(max(0.0, outlier_pct))
     lin.original_bytes = int(w_f32.nbytes)
-    lin.compressed_bytes = int(mat.nbytes)
+    lin.compressed_bytes = mat_bytes
     lin._cloud = None
     lin._cloud_tid = None
     lin._cloud_qtype = None
@@ -101,12 +132,13 @@ def _quantize_proj_to_nexus_linear(
     lin._nx_mat = None
     lin._q_mat = None
     lin._q2_mat = None
-    lin._nxqh_mat = mat
+    lin._nxqh_mat = nxqh_mat
+    lin._nxq_mix_mat = nxq_mix_mat
     lin._w_fp16 = None
     lin._w_fp32 = None
     lin._loras = []
     lin._bias_np = bias.copy() if bias is not None else None
-    lin.backend = f"{'native' if mat.is_native else 'numpy'}_{precision}"
+    lin.backend = f"{'native' if mat_native else 'numpy'}_{precision}"
     return lin
 
 
@@ -117,14 +149,22 @@ def _quantize_proj_to_nxq(
     outlier_pct: float,
     k_sigma: float,
     val_dtype: str,
-) -> NxqMatrix:
-    if (
-        isinstance(obj, NxqMatrix)
-        and obj.qtype == (NEXUS_QTYPE_NXQ4_H if precision == "nxq4_h" else NEXUS_QTYPE_NXQ2_H)
-    ):
+) -> Any:
+    if precision == "nxq_mix":
+        if isinstance(obj, NxqMixMatrix):
+            return obj
+        w_f32 = _extract_f32_2d(obj)
+        return NxqMixMatrix.from_f32(
+            w_f32,
+            extract_outliers=(float(outlier_pct) > 0.0),
+            outlier_sigma=max(0.0, float(k_sigma)),
+            max_outlier_frac=max(0.0, float(outlier_pct)),
+            val_dtype=val_dtype,
+        )
+    qtype = _PREC_TO_QTYPE[precision]
+    if isinstance(obj, NxqMatrix) and obj.qtype == qtype:
         return obj
     w_f32 = _extract_f32_2d(obj)
-    qtype = NEXUS_QTYPE_NXQ4_H if precision == "nxq4_h" else NEXUS_QTYPE_NXQ2_H
     return NxqMatrix.from_f32(
         w_f32,
         qtype=qtype,
@@ -153,10 +193,14 @@ class QuantDraftConfig:
     outlier_pct: float = 0.0025
     k_sigma: float = 4.0
     val_dtype: str = "f16"
-    kv_mode: str = "fwht_q4"
+    kv_mode: str = "flat_f32"
     draft_k: int = 4
     top_s: int = 0
-    quantize_lm_head: bool = True
+    quantize_lm_head: bool = False
+    draft_layer_stride: int = 1
+    tree_branching: int = 2
+    tree_depth_primary: int = 4
+    tree_depth_secondary: int = 3
 
     def __post_init__(self) -> None:
         p = str(self.precision or "nxq2_h").strip().lower()
@@ -171,8 +215,343 @@ class QuantDraftConfig:
         if vd not in ("f16", "f32"):
             raise ValueError(f"Unsupported val_dtype {self.val_dtype!r}; choose 'f16' or 'f32'")
         self.val_dtype = vd
+        self.kv_mode = str(self.kv_mode or "flat_f32").strip().lower()
         self.draft_k = max(1, int(self.draft_k))
         self.top_s = max(0, int(self.top_s))
+        self.draft_layer_stride = max(1, int(self.draft_layer_stride))
+        self.tree_branching = max(1, int(self.tree_branching))
+        self.tree_depth_primary = max(1, int(self.tree_depth_primary))
+        self.tree_depth_secondary = max(0, int(self.tree_depth_secondary))
+
+
+def _select_strided_layer_indices(num_layers: int, stride: int) -> list[int]:
+    """Select `{0, L-1}` plus strided interior layers when `stride >= 2`."""
+    n = int(num_layers)
+    st = max(1, int(stride))
+    if st <= 1 or n <= 2:
+        return list(range(n))
+    sel = {0, n - 1}
+    for i in range(st, n - 1, st):
+        sel.add(i)
+    return sorted(sel)
+
+
+class _FastShadowRunner:
+    """Zero-thrashing shadow runner with flat FP32 KV, O(1) rollback & shared FWHT32.
+
+    Shares one `fwht32_f32` rotation across `(wq, wk, wv)` (`3x -> 1x`) and one
+    across `(wg, wu)` (`2x -> 1x`), forwarding `(x_is_rotated=True, x_unrot=h)`
+    to `NxqMatrix.gemm()` / `NxqMixMatrix.gemm()` and supporting batched masked
+    `forward(tokens, attn_mask=..., pos_ids=...)` for `M=2` tree branch waves.
+    """
+
+    def __init__(self, shadow_engine: Any, *, stride: int = 1, init_max_seq: int = 256) -> None:
+        self._eng = shadow_engine
+        layers = list(shadow_engine._layers)
+        self.active_indices: list[int] = _select_strided_layer_indices(len(layers), stride)
+        self.active_layers: list[Any] = [layers[i] for i in self.active_indices]
+        self.num_active_layers = len(self.active_layers)
+        self.num_heads = int(shadow_engine.num_heads)
+        self.num_kv_heads = int(shadow_engine.num_kv_heads)
+        self.head_dim = int(shadow_engine.head_dim)
+        self.hidden_dim = int(shadow_engine.hidden_dim)
+        self.rms_eps = float(shadow_engine.rms_eps)
+        self.rope_theta = float(shadow_engine.rope_theta)
+        self.can_fast_run: bool = self._check_fast_eligible()
+
+        self._max_seq = max(64, int(init_max_seq))
+        self.seq_len: int = 0
+        self.k_buf = np.zeros(
+            (self.num_active_layers, self.num_kv_heads, self._max_seq, self.head_dim),
+            dtype=np.float32,
+        )
+        self.v_buf = np.zeros_like(self.k_buf)
+        # Pre-allocated activation scratch buffers (auto-grown on demand).
+        self._scratch_m = 0
+        self._h_pad: Optional[np.ndarray] = None
+        self._h_rot: Optional[np.ndarray] = None
+        self._hf_pad: Optional[np.ndarray] = None
+        self._hf_rot: Optional[np.ndarray] = None
+        self._y_q: Optional[np.ndarray] = None
+        self._y_k: Optional[np.ndarray] = None
+        self._y_v: Optional[np.ndarray] = None
+        self._y_o: Optional[np.ndarray] = None
+        self._y_g: Optional[np.ndarray] = None
+        self._y_u: Optional[np.ndarray] = None
+        self._y_d: Optional[np.ndarray] = None
+        self._ensure_scratch(8)
+
+    def _check_fast_eligible(self) -> bool:
+        if self._eng._embed_weight is None or not self.active_layers:
+            return False
+        if self._eng.hc_streams > 1:
+            return False
+        for ly in self.active_layers:
+            if (
+                ly.layer_kind != "full_attention"
+                or ly.deltanet is not None
+                or ly.moe is not None
+                or ly.indexer is not None
+                or ly.ple is not None
+            ):
+                return False
+        return True
+
+    def _ensure_kv_cap(self, needed: int) -> None:
+        if needed <= self._max_seq:
+            return
+        new_cap = self._max_seq * 2
+        while new_cap < needed:
+            new_cap *= 2
+        kb = np.zeros((self.num_active_layers, self.num_kv_heads, new_cap, self.head_dim), dtype=np.float32)
+        vb = np.zeros_like(kb)
+        if self.seq_len > 0:
+            kb[:, :, : self.seq_len, :] = self.k_buf[:, :, : self.seq_len, :]
+            vb[:, :, : self.seq_len, :] = self.v_buf[:, :, : self.seq_len, :]
+        self.k_buf = kb
+        self.v_buf = vb
+        self._max_seq = new_cap
+
+    def _ensure_scratch(self, m: int) -> None:
+        if m <= self._scratch_m or not self.active_layers:
+            return
+        cap = max(8, int(m), self._scratch_m * 2 if self._scratch_m > 0 else 8)
+        ly0 = self.active_layers[0]
+        h_cols = max(int(ly0.w_q.padded_in_features), int(ly0.w_q.in_features))
+        f_cols = max(int(ly0.w_gate.padded_in_features), int(ly0.w_gate.in_features))
+        q_out = int(ly0.w_q.out_features)
+        k_out = int(ly0.w_k.out_features)
+        v_out = int(ly0.w_v.out_features)
+        o_out = int(ly0.w_o.out_features)
+        g_out = int(ly0.w_gate.out_features)
+        u_out = int(ly0.w_up.out_features)
+        d_out = int(ly0.w_down.out_features)
+        self._h_pad = np.zeros((cap, h_cols), dtype=np.float32)
+        self._h_rot = np.zeros((cap, h_cols), dtype=np.float32)
+        self._hf_pad = np.zeros((cap, f_cols), dtype=np.float32)
+        self._hf_rot = np.zeros((cap, f_cols), dtype=np.float32)
+        self._y_q = np.empty((cap, q_out), dtype=np.float32)
+        self._y_k = np.empty((cap, k_out), dtype=np.float32)
+        self._y_v = np.empty((cap, v_out), dtype=np.float32)
+        self._y_o = np.empty((cap, o_out), dtype=np.float32)
+        self._y_g = np.empty((cap, g_out), dtype=np.float32)
+        self._y_u = np.empty((cap, u_out), dtype=np.float32)
+        self._y_d = np.empty((cap, d_out), dtype=np.float32)
+        self._scratch_m = cap
+
+    def reset(self) -> None:
+        self.seq_len = 0
+
+    def rollback(self, new_len: int) -> int:
+        self.seq_len = max(0, min(int(new_len), self.seq_len))
+        return self.seq_len
+
+    @staticmethod
+    def _nxq_backing(lin: NexusLinear) -> Any:
+        mat = getattr(lin, "_nxqh_mat", None)
+        if mat is not None:
+            return mat
+        return getattr(lin, "_nxq_mix_mat", None)
+
+    @staticmethod
+    def _apply_shared_proj(
+        lin: NexusLinear,
+        mat: Any,
+        x_rot: np.ndarray,
+        x_unrot: np.ndarray,
+        out_buf: np.ndarray,
+    ) -> np.ndarray:
+        M = int(x_rot.shape[0])
+        if mat is not None and out_buf.shape[0] >= M and out_buf.shape[1] == lin.out_features:
+            y = mat.gemm(x_rot, x_is_rotated=True, x_unrot=x_unrot, out=out_buf[:M])
+            if lin._bias_np is not None:
+                y = y + lin._bias_np
+            return y
+        return np.asarray(lin(x_unrot[:, : lin.in_features]), dtype=np.float32)
+
+    def _apply_rope_pos(self, x_h: np.ndarray, pos_ids: np.ndarray) -> np.ndarray:
+        cos_tbl, sin_tbl = self._eng._get_rope_tables(int(np.max(pos_ids)) + 1)
+        half = self.head_dim // 2
+        if half == 0:
+            return x_h
+        cos = cos_tbl[pos_ids][None, :, :]
+        sin = sin_tbl[pos_ids][None, :, :]
+        x1 = x_h[:, :, :half]
+        x2 = x_h[:, :, half : half * 2]
+        out = x_h.copy()
+        out[:, :, :half] = x1 * cos - x2 * sin
+        out[:, :, half : half * 2] = x1 * sin + x2 * cos
+        return out
+
+    def forward(
+        self,
+        token_ids: Sequence[int],
+        *,
+        attn_mask: Optional[np.ndarray] = None,
+        pos_ids: Optional[np.ndarray] = None,
+        commit_kv: bool = True,
+        kv_base: Optional[int] = None,
+    ) -> np.ndarray:
+        """Run fast batched forward pass with O(1) flat KV, shared FWHT32, and optional mask."""
+        ids = np.clip(
+            np.asarray([int(t) for t in token_ids], dtype=np.int64),
+            0,
+            self._eng._embed_weight.shape[0] - 1,
+        )
+        M = int(ids.size)
+        if M == 0:
+            return np.zeros((0, self._eng.vocab_size), dtype=np.float32)
+        base = self.seq_len if kv_base is None else max(0, int(kv_base))
+        total_len = base + M
+        self._ensure_kv_cap(total_len)
+        self._ensure_scratch(M)
+        assert (
+            self._h_pad is not None
+            and self._h_rot is not None
+            and self._hf_pad is not None
+            and self._hf_rot is not None
+            and self._y_q is not None
+            and self._y_k is not None
+            and self._y_v is not None
+            and self._y_o is not None
+            and self._y_g is not None
+            and self._y_u is not None
+            and self._y_d is not None
+        )
+
+        x = self._eng._embed_weight[ids].astype(np.float32, copy=True)
+        p_ids = (
+            np.arange(base, base + M, dtype=np.int64)
+            if pos_ids is None
+            else np.asarray(pos_ids, dtype=np.int64).ravel()
+        )
+        scale = np.float32(1.0 / np.sqrt(float(max(1, self.head_dim))))
+        can_gqa = self.num_kv_heads > 0 and (self.num_heads % self.num_kv_heads) == 0
+        g_rep = (self.num_heads // self.num_kv_heads) if can_gqa else 1
+
+        if attn_mask is not None:
+            mask_bool = np.asarray(attn_mask, dtype=bool)
+            total_kv = int(mask_bool.shape[1])
+            self._ensure_kv_cap(total_kv)
+        else:
+            mask_bool = None
+            total_kv = total_len
+
+        for ai, ly in enumerate(self.active_layers):
+            h = rmsnorm_f32(x, ly.attn_norm, eps=self.rms_eps)
+            mq = self._nxq_backing(ly.w_q)
+            mk = self._nxq_backing(ly.w_k)
+            mv = self._nxq_backing(ly.w_v)
+            if (
+                mq is not None
+                and mk is not None
+                and mv is not None
+                and ly.w_q.padded_in_features == ly.w_k.padded_in_features == ly.w_v.padded_in_features
+                and ly.w_q.padded_in_features == self._h_pad.shape[1]
+            ):
+                pcols = int(ly.w_q.padded_in_features)
+                hp = self._h_pad[:M, :pcols]
+                hp[:, : self.hidden_dim] = h
+                if pcols > self.hidden_dim:
+                    hp[:, self.hidden_dim :] = np.float32(0.0)
+                # 1 shared FWHT32 for wq, wk, wv (3x -> 1x!)
+                hr = fwht32_f32(hp)
+                self._h_rot[:M, :pcols] = hr
+                q_raw = self._apply_shared_proj(ly.w_q, mq, hr, hp, self._y_q)
+                k_raw = self._apply_shared_proj(ly.w_k, mk, hr, hp, self._y_k)
+                v_raw = self._apply_shared_proj(ly.w_v, mv, hr, hp, self._y_v)
+            else:
+                q_raw = np.asarray(ly.w_q(h), dtype=np.float32)
+                k_raw = np.asarray(ly.w_k(h), dtype=np.float32)
+                v_raw = np.asarray(ly.w_v(h), dtype=np.float32)
+
+            q_h = np.transpose(q_raw.reshape(M, self.num_heads, self.head_dim), (1, 0, 2))
+            k_h = np.transpose(k_raw.reshape(M, self.num_kv_heads, self.head_dim), (1, 0, 2))
+            v_h = np.transpose(v_raw.reshape(M, self.num_kv_heads, self.head_dim), (1, 0, 2))
+            q_h = self._apply_rope_pos(q_h, p_ids)
+            k_h = self._apply_rope_pos(k_h, p_ids)
+
+            self.k_buf[ai, :, base:total_len, :] = k_h
+            self.v_buf[ai, :, base:total_len, :] = v_h
+
+            k_all = self.k_buf[ai, :, :total_kv, :]
+            v_all = self.v_buf[ai, :, :total_kv, :]
+            if can_gqa:
+                q_g = q_h.reshape(self.num_kv_heads, g_rep, M, self.head_dim)
+                scores = np.matmul(q_g, np.swapaxes(k_all[:, None, :, :], -1, -2)) * scale
+                if mask_bool is not None:
+                    scores = np.where(mask_bool[None, None, :, :], scores, np.float32(-1e9))
+                elif M > 1:
+                    c_mask = np.arange(total_kv)[None, :] > (base + np.arange(M))[:, None]
+                    scores = np.where(c_mask[None, None, :, :], np.float32(-1e9), scores)
+                scores -= np.max(scores, axis=-1, keepdims=True)
+                w_att = np.exp(np.clip(scores, -80.0, 0.0))
+                w_att /= np.maximum(np.sum(w_att, axis=-1, keepdims=True), np.float32(1e-30))
+                attn_out = np.matmul(w_att, v_all[:, None, :, :]).reshape(self.num_heads, M, self.head_dim)
+            else:
+                attn_out = np.zeros_like(q_h)
+                for hh in range(self.num_heads):
+                    kvh = (hh * self.num_kv_heads) // max(1, self.num_heads)
+                    sc = (q_h[hh] @ k_all[kvh].T) * scale
+                    if mask_bool is not None:
+                        sc = np.where(mask_bool, sc, np.float32(-1e9))
+                    elif M > 1:
+                        c_mask = np.arange(total_kv)[None, :] > (base + np.arange(M))[:, None]
+                        sc = np.where(c_mask, np.float32(-1e9), sc)
+                    sc -= np.max(sc, axis=-1, keepdims=True)
+                    w_att = np.exp(np.clip(sc, -80.0, 0.0))
+                    w_att /= np.maximum(np.sum(w_att, axis=-1, keepdims=True), np.float32(1e-30))
+                    attn_out[hh] = w_att @ v_all[kvh]
+
+            attn_flat = np.ascontiguousarray(np.transpose(attn_out, (1, 0, 2)).reshape(M, -1), dtype=np.float32)
+            mo = self._nxq_backing(ly.w_o)
+            if mo is not None and ly.w_o.in_features == attn_flat.shape[1] and ly.w_o.out_features == self._y_o.shape[1]:
+                attn_sub = mo.gemm(attn_flat, x_is_rotated=False, out=self._y_o[:M])
+                if ly.w_o._bias_np is not None:
+                    attn_sub = attn_sub + ly.w_o._bias_np
+            else:
+                attn_sub = np.asarray(ly.w_o(attn_flat), dtype=np.float32)
+            x = x + attn_sub
+
+            hf = rmsnorm_f32(x, ly.ffn_norm, eps=self.rms_eps)
+            mg = self._nxq_backing(ly.w_gate)
+            mu = self._nxq_backing(ly.w_up)
+            if (
+                mg is not None
+                and mu is not None
+                and ly.w_gate.padded_in_features == ly.w_up.padded_in_features
+                and ly.w_gate.padded_in_features == self._hf_pad.shape[1]
+            ):
+                fcols = int(ly.w_gate.padded_in_features)
+                hfp = self._hf_pad[:M, :fcols]
+                hfp[:, : self.hidden_dim] = hf
+                if fcols > self.hidden_dim:
+                    hfp[:, self.hidden_dim :] = np.float32(0.0)
+                # 1 shared FWHT32 for wg, wu (2x -> 1x!)
+                hfr = fwht32_f32(hfp)
+                self._hf_rot[:M, :fcols] = hfr
+                g_out = self._apply_shared_proj(ly.w_gate, mg, hfr, hfp, self._y_g)
+                u_out = self._apply_shared_proj(ly.w_up, mu, hfr, hfp, self._y_u)
+            else:
+                g_out = np.asarray(ly.w_gate(hf), dtype=np.float32)
+                u_out = np.asarray(ly.w_up(hf), dtype=np.float32)
+
+            ff_act = swiglu_act_f32(g_out, u_out)
+            md = self._nxq_backing(ly.w_down)
+            if md is not None and ly.w_down.in_features == ff_act.shape[1] and ly.w_down.out_features == self._y_d.shape[1]:
+                ff_out = md.gemm(ff_act, x_is_rotated=False, out=self._y_d[:M])
+                if ly.w_down._bias_np is not None:
+                    ff_out = ff_out + ly.w_down._bias_np
+            else:
+                ff_out = np.asarray(ly.w_down(ff_act), dtype=np.float32)
+            x = x + ff_out
+
+        if commit_kv:
+            self.seq_len = max(self.seq_len, total_len)
+
+        if self._eng._final_norm is not None:
+            x = rmsnorm_f32(x, self._eng._final_norm, eps=self.rms_eps)
+        return self._eng._project_logits(x)
 
 
 class QuantShadowGraph:
@@ -205,6 +584,18 @@ class QuantShadowGraph:
         self.compressed_bytes = int(compressed_bytes)
         self.num_quantized_layers = int(num_quantized_layers)
         self._closed = False
+        self._fast_runner: Optional[_FastShadowRunner] = None
+        if config.kv_mode == "flat_f32" or config.draft_layer_stride > 1:
+            runner = _FastShadowRunner(shadow_engine, stride=config.draft_layer_stride)
+            if runner.can_fast_run:
+                self._fast_runner = runner
+
+    def create_fast_runner(self) -> Optional[_FastShadowRunner]:
+        """Create a fresh session-isolated `_FastShadowRunner` sharing immutable weights."""
+        if self._shadow_engine is None:
+            return None
+        runner = _FastShadowRunner(self._shadow_engine, stride=self.config.draft_layer_stride)
+        return runner if runner.can_fast_run else None
 
     @property
     def memory_bytes(self) -> int:
@@ -375,7 +766,7 @@ class QuantShadowGraph:
             rms_eps=engine.rms_eps,
             precision=cfg.precision,
             sparse_tau=0.0,
-            kv_mode=cfg.kv_mode,
+            kv_mode="fp32_exact" if cfg.kv_mode == "flat_f32" else cfg.kv_mode,
             kv_eps_mass=0.0,
             quality="auto",
             source_dtype=engine.source_dtype,
@@ -476,6 +867,8 @@ class QuantShadowGraph:
         ssm_states: Optional[dict[int, np.ndarray]] = None,
         conv_states: Optional[dict[int, np.ndarray]] = None,
         indexer_k_caches: Optional[dict[int, np.ndarray]] = None,
+        attn_mask: Optional[np.ndarray] = None,
+        position_ids: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         return self._shadow_engine.forward_logits(
             token_ids,
@@ -484,6 +877,8 @@ class QuantShadowGraph:
             ssm_states=ssm_states if self.has_deltanet else None,
             conv_states=conv_states if self.has_deltanet else None,
             indexer_k_caches=indexer_k_caches,
+            attn_mask=attn_mask,
+            position_ids=position_ids,
         )
 
     def stats(self) -> dict[str, Any]:
@@ -533,17 +928,24 @@ class NexusLosslessQuantDrafter(_BaseSelfDrafter):
         self._closed = False
 
         # Strictly isolated private draft caches (NEVER alias target session caches!).
+        self._fast_runner: Optional[_FastShadowRunner] = None
         if shadow_graph is not None:
-            n_layers = max(1, shadow_graph.num_layers)
-            self.draft_kv_caches: list[NexusKvTurbo] = [
-                NexusKvTurbo(
-                    num_kv_heads=shadow_graph.num_kv_heads,
-                    head_dim=shadow_graph.head_dim,
-                    page_size=shadow_graph.page_size,
-                    mode=self.config.kv_mode,
-                )
-                for _ in range(n_layers)
-            ]
+            if self.config.kv_mode == "flat_f32" or self.config.draft_layer_stride > 1:
+                self._fast_runner = shadow_graph.create_fast_runner()
+            if self._fast_runner is None:
+                n_layers = max(1, shadow_graph.num_layers)
+                eff_kv_mode = "fp32_exact" if self.config.kv_mode == "flat_f32" else self.config.kv_mode
+                self.draft_kv_caches: list[NexusKvTurbo] = [
+                    NexusKvTurbo(
+                        num_kv_heads=shadow_graph.num_kv_heads,
+                        head_dim=shadow_graph.head_dim,
+                        page_size=shadow_graph.page_size,
+                        mode=eff_kv_mode,
+                    )
+                    for _ in range(n_layers)
+                ]
+            else:
+                self.draft_kv_caches = []
         else:
             self.draft_kv_caches = []
         self.draft_ssm_states: dict[int, np.ndarray] = {}
@@ -612,6 +1014,8 @@ class NexusLosslessQuantDrafter(_BaseSelfDrafter):
 
     def reset(self) -> None:
         self._last_hidden = None
+        if self._fast_runner is not None:
+            self._fast_runner.reset()
         for kv in self.draft_kv_caches:
             kv.clear()
         self.draft_ssm_states.clear()
@@ -620,7 +1024,7 @@ class NexusLosslessQuantDrafter(_BaseSelfDrafter):
         self._draft_cached_ids.clear()
 
     def sync_prefix(self, prefix_ids: Sequence[int]) -> int:
-        """Lazy LCP KV sync: truncate only stale tail slots (`truncate_to(lcp)`)."""
+        """Lazy LCP KV sync: O(1) rollback on `_FastShadowRunner` or `truncate_to(lcp)`."""
         pref = [int(t) for t in prefix_ids]
         lcp = 0
         lim = min(len(self._draft_cached_ids), len(pref))
@@ -628,6 +1032,10 @@ class NexusLosslessQuantDrafter(_BaseSelfDrafter):
             lcp += 1
         if lcp < len(self._draft_cached_ids):
             self.lcp_truncations += 1
+            if self._fast_runner is not None:
+                self._fast_runner.rollback(lcp)
+                del self._draft_cached_ids[lcp:]
+                return lcp
             has_dn = bool(self.shadow_graph is not None and self.shadow_graph.has_deltanet)
             if has_dn or self.draft_ssm_states:
                 # Reset private draft SSM/KV only (never touches target session!).
@@ -650,6 +1058,10 @@ class NexusLosslessQuantDrafter(_BaseSelfDrafter):
     def _run_draft_step(self, full_ids: list[int], start_idx: int) -> np.ndarray:
         if self.shadow_graph is not None:
             feed = full_ids[start_idx:]
+            if self._fast_runner is not None:
+                logits = self._fast_runner.forward(feed, kv_base=start_idx, commit_kv=True)
+                self._draft_cached_ids.extend(feed)
+                return np.asarray(logits[-1], dtype=np.float32)
             logits = self.shadow_graph.forward_logits(
                 feed,
                 kv_caches=self.draft_kv_caches,
@@ -701,23 +1113,27 @@ class NexusLosslessQuantDrafter(_BaseSelfDrafter):
         if lcp >= len(cur_seq):
             lcp = len(cur_seq) - 1
             if lcp < len(self._draft_cached_ids):
-                has_dn = bool(self.shadow_graph is not None and self.shadow_graph.has_deltanet)
-                if has_dn or self.draft_ssm_states:
-                    self.draft_ssm_states.clear()
-                    self.draft_conv_states.clear()
-                    self.draft_indexer_k_caches.clear()
-                    for kv in self.draft_kv_caches:
-                        kv.clear()
-                    self._draft_cached_ids.clear()
-                    lcp = 0
-                else:
-                    for kv in self.draft_kv_caches:
-                        kv.truncate_to(lcp)
-                    for li in list(self.draft_indexer_k_caches.keys()):
-                        kc = self.draft_indexer_k_caches[li]
-                        if kc.shape[0] > lcp:
-                            self.draft_indexer_k_caches[li] = kc[:lcp]
+                if self._fast_runner is not None:
+                    self._fast_runner.rollback(lcp)
                     del self._draft_cached_ids[lcp:]
+                else:
+                    has_dn = bool(self.shadow_graph is not None and self.shadow_graph.has_deltanet)
+                    if has_dn or self.draft_ssm_states:
+                        self.draft_ssm_states.clear()
+                        self.draft_conv_states.clear()
+                        self.draft_indexer_k_caches.clear()
+                        for kv in self.draft_kv_caches:
+                            kv.clear()
+                        self._draft_cached_ids.clear()
+                        lcp = 0
+                    else:
+                        for kv in self.draft_kv_caches:
+                            kv.truncate_to(lcp)
+                        for li in list(self.draft_indexer_k_caches.keys()):
+                            kc = self.draft_indexer_k_caches[li]
+                            if kc.shape[0] > lcp:
+                                self.draft_indexer_k_caches[li] = kc[:lcp]
+                        del self._draft_cached_ids[lcp:]
         out_tokens: list[int] = []
         dense_probs_list: list[np.ndarray] = []
         tree: Optional[SpecTree] = SpecTree.create(cur_seq[-1]) if use_sparse else None
@@ -948,8 +1364,371 @@ class NexusLosslessQuantDrafter(_BaseSelfDrafter):
             self.shadow_graph.close()
 
 
+class NxqTreeSpecDrafter(NexusLosslessQuantDrafter):
+    """Exact `KL == 0.0` `B=2` tree speculative drafter (`0+3+3` or `0+4+3` shapes).
+
+    Uses `_FastShadowRunner` (flat FP32 KV with O(1) rollback + shared FWHT32 +
+    batched `M=2` masked forward per depth). At `T == 0`, every child is tagged
+    `is_sam=True` (exact greedy). At `T > 0`, root branches are sampled without
+    replacement from a parent-indexed normalized top-S distribution
+    (`is_sparse_dist[cur] = True`) and verified via `verify_tree_exact_v2`.
+    """
+
+    strategy_name = "nxq_tree_spec"
+
+    def __init__(
+        self,
+        *,
+        shadow_graph: Optional[QuantShadowGraph] = None,
+        draft_logits_fn: Optional[Callable[..., Any]] = None,
+        config: Optional[QuantDraftConfig] = None,
+        owns_shadow_graph: bool = True,
+    ) -> None:
+        super().__init__(
+            shadow_graph=shadow_graph,
+            draft_logits_fn=draft_logits_fn,
+            config=config,
+            owns_shadow_graph=owns_shadow_graph,
+        )
+        self.tree_calls: int = 0
+        self.tree_nodes_drafted: int = 0
+
+    def _sample_branch_tokens(
+        self,
+        logits: np.ndarray,
+        *,
+        n_branches: int,
+        temperature: float,
+        top_s: int,
+        rng: Optional[np.random.Generator],
+    ) -> tuple[list[int], Optional[np.ndarray], Optional[np.ndarray]]:
+        z = np.asarray(logits, dtype=np.float32).ravel()
+        vocab = int(z.size)
+        b = max(1, min(int(n_branches), vocab))
+        if temperature <= 0.0:
+            if b == 1:
+                return [int(np.argmax(z))], None, None
+            part = np.argpartition(z, -b)[-b:]
+            top_ids = part[np.argsort(-z[part])]
+            return [int(t) for t in top_ids.tolist()], None, None
+
+        assert rng is not None
+        probs = _softmax_f64(z, temperature=temperature)
+        s_eff = min(max(b, int(top_s) if int(top_s) > 0 else 16), vocab, 64)
+        idx = np.argpartition(probs, -s_eff)[-s_eff:]
+        idx = idx[np.argsort(-probs[idx])]
+        sp_p = probs[idx].astype(np.float64)
+        sp_sum = float(np.sum(sp_p))
+        if sp_sum <= 1e-30:
+            sp_p = np.full(s_eff, 1.0 / float(s_eff), dtype=np.float64)
+        else:
+            sp_p /= sp_sum
+
+        chosen: list[int] = []
+        avail_p = sp_p.copy()
+        for _ in range(b):
+            rem = float(np.sum(avail_p))
+            if rem <= 1e-30:
+                break
+            p_draw = avail_p / rem
+            pick = int(rng.choice(s_eff, p=p_draw))
+            chosen.append(int(idx[pick]))
+            avail_p[pick] = 0.0
+        return chosen, idx.astype(np.int32), sp_p.astype(np.float32)
+
+    def draft_tree(
+        self,
+        prefix_tokens: Sequence[int],
+        *,
+        depth_primary: Optional[int] = None,
+        depth_secondary: Optional[int] = None,
+        temperature: float = 0.0,
+        top_s: Optional[int] = None,
+        rng: Optional[np.random.Generator] = None,
+    ) -> SelfDraftProposal:
+        """Draft a `B=2` speculative tree (`0 + depth_primary + depth_secondary`)."""
+        t0 = time.perf_counter()
+        cur_seq = [int(t) for t in prefix_tokens]
+        if not cur_seq:
+            return SelfDraftProposal(tokens=[], tree=SpecTree.create(0), strategy=self.strategy_name)
+
+        d1 = max(1, int(self.config.tree_depth_primary if depth_primary is None else depth_primary))
+        d2 = max(0, int(self.config.tree_depth_secondary if depth_secondary is None else depth_secondary))
+        use_two_branch = (self.config.tree_branching >= 2) and (d2 > 0)
+        n_root_branches = 2 if use_two_branch else 1
+        eff_temp = float(temperature)
+        eff_top_s = int(self.config.top_s if top_s is None else top_s)
+        gen_rng = rng if (rng is not None or eff_temp <= 0.0) else np.random.default_rng()
+
+        tree = SpecTree.create(cur_seq[-1])
+        is_sparse: list[bool] = [False]
+        top_ids_list: list[Optional[np.ndarray]] = [None]
+        top_probs_list: list[Optional[np.ndarray]] = [None]
+
+        # Sync prefix [0 .. len(cur_seq)-1) so root token cur_seq[-1] sits at index base_len-1.
+        base_len = len(cur_seq)
+        use_fast = self._fast_runner is not None
+        if use_fast:
+            assert self._fast_runner is not None
+            lcp = self.sync_prefix(cur_seq)
+            if lcp >= base_len:
+                lcp = base_len - 1
+                self._fast_runner.rollback(lcp)
+                del self._draft_cached_ids[lcp:]
+            root_logits = self._fast_runner.forward(cur_seq[lcp:], kv_base=lcp, commit_kv=True)[-1]
+            self._draft_cached_ids.extend(cur_seq[lcp:])
+        else:
+            lcp = self.sync_prefix(cur_seq)
+            if lcp >= base_len:
+                lcp = base_len - 1
+                self.sync_prefix(cur_seq[:lcp])
+            root_logits = self._run_draft_step(cur_seq, lcp)
+
+        root_toks, r_ids, r_probs = self._sample_branch_tokens(
+            root_logits,
+            n_branches=n_root_branches,
+            temperature=eff_temp,
+            top_s=eff_top_s,
+            rng=gen_rng,
+        )
+        if eff_temp > 0.0 and r_ids is not None and r_probs is not None:
+            is_sparse[0] = True
+            top_ids_list[0] = r_ids
+            top_probs_list[0] = r_probs
+
+        # Create depth-1 branch children (is_sam=True at T==0, False at T>0).
+        is_det = eff_temp <= 0.0
+        p_node = tree.add_child(0, root_toks[0], is_sam=is_det)
+        is_sparse.append(False)
+        top_ids_list.append(None)
+        top_probs_list.append(None)
+        p_hist: list[int] = [root_toks[0]]
+
+        s_node: int = -1
+        s_hist: list[int] = []
+        if use_two_branch and len(root_toks) >= 2:
+            s_node = tree.add_child(0, root_toks[1], is_sam=is_det)
+            is_sparse.append(False)
+            top_ids_list.append(None)
+            top_probs_list.append(None)
+            s_hist.append(root_toks[1])
+
+        max_d = max(d1, d2 if s_node >= 0 else 0)
+        if use_fast and max_d > 1:
+            assert self._fast_runner is not None
+            kv_cursor = base_len
+            p_slots: list[int] = []
+            s_slots: list[int] = []
+            for depth in range(1, max_d):
+                want_p = depth < d1
+                want_s = (s_node >= 0) and (depth < d2)
+                if want_p and want_s:
+                    toks_step = [p_hist[-1], s_hist[-1]]
+                    p_slot = kv_cursor
+                    s_slot = kv_cursor + 1
+                    kv_end = kv_cursor + 2
+                    mask = np.zeros((2, kv_end), dtype=bool)
+                    mask[:, :base_len] = True
+                    for sl in p_slots:
+                        mask[0, sl] = True
+                    mask[0, p_slot] = True
+                    for sl in s_slots:
+                        mask[1, sl] = True
+                    mask[1, s_slot] = True
+                    pos_ids = np.array([base_len + depth - 1, base_len + depth - 1], dtype=np.int64)
+                    step_logits = self._fast_runner.forward(
+                        toks_step,
+                        attn_mask=mask,
+                        pos_ids=pos_ids,
+                        commit_kv=False,
+                        kv_base=kv_cursor,
+                    )
+                    p_slots.append(p_slot)
+                    s_slots.append(s_slot)
+                    kv_cursor = kv_end
+
+                    pt_l, p_ids, p_pr = self._sample_branch_tokens(
+                        step_logits[0], n_branches=1, temperature=eff_temp, top_s=eff_top_s, rng=gen_rng
+                    )
+                    if eff_temp > 0.0 and p_ids is not None and p_pr is not None:
+                        is_sparse[p_node] = True
+                        top_ids_list[p_node] = p_ids
+                        top_probs_list[p_node] = p_pr
+                    p_node = tree.add_child(p_node, pt_l[0], is_sam=is_det)
+                    is_sparse.append(False)
+                    top_ids_list.append(None)
+                    top_probs_list.append(None)
+                    p_hist.append(pt_l[0])
+
+                    st_l, s_ids, s_pr = self._sample_branch_tokens(
+                        step_logits[1], n_branches=1, temperature=eff_temp, top_s=eff_top_s, rng=gen_rng
+                    )
+                    if eff_temp > 0.0 and s_ids is not None and s_pr is not None:
+                        is_sparse[s_node] = True
+                        top_ids_list[s_node] = s_ids
+                        top_probs_list[s_node] = s_pr
+                    s_node = tree.add_child(s_node, st_l[0], is_sam=is_det)
+                    is_sparse.append(False)
+                    top_ids_list.append(None)
+                    top_probs_list.append(None)
+                    s_hist.append(st_l[0])
+                elif want_p:
+                    p_slot = kv_cursor
+                    kv_end = kv_cursor + 1
+                    mask = np.zeros((1, kv_end), dtype=bool)
+                    mask[0, :base_len] = True
+                    for sl in p_slots:
+                        mask[0, sl] = True
+                    mask[0, p_slot] = True
+                    pos_ids = np.array([base_len + depth - 1], dtype=np.int64)
+                    step_logits = self._fast_runner.forward(
+                        [p_hist[-1]],
+                        attn_mask=mask,
+                        pos_ids=pos_ids,
+                        commit_kv=False,
+                        kv_base=kv_cursor,
+                    )
+                    p_slots.append(p_slot)
+                    kv_cursor = kv_end
+                    pt_l, p_ids, p_pr = self._sample_branch_tokens(
+                        step_logits[0], n_branches=1, temperature=eff_temp, top_s=eff_top_s, rng=gen_rng
+                    )
+                    if eff_temp > 0.0 and p_ids is not None and p_pr is not None:
+                        is_sparse[p_node] = True
+                        top_ids_list[p_node] = p_ids
+                        top_probs_list[p_node] = p_pr
+                    p_node = tree.add_child(p_node, pt_l[0], is_sam=is_det)
+                    is_sparse.append(False)
+                    top_ids_list.append(None)
+                    top_probs_list.append(None)
+                    p_hist.append(pt_l[0])
+            # Restore runner KV cleanly to exact verified prefix length (O(1)).
+            self._fast_runner.rollback(base_len)
+        elif max_d > 1:
+            # Generic fallback for callable draft_logits_fn / non-fast shadow graphs.
+            for depth in range(1, max_d):
+                if depth < d1:
+                    if self.shadow_graph is not None:
+                        lg_p = self.shadow_graph.forward_logits(cur_seq + p_hist)[-1]
+                    else:
+                        assert self._draft_logits_fn is not None
+                        raw_p = np.asarray(self._draft_logits_fn(cur_seq + p_hist), dtype=np.float32)
+                        lg_p = raw_p[-1] if raw_p.ndim >= 2 else raw_p
+                    pt_l, p_ids, p_pr = self._sample_branch_tokens(
+                        lg_p, n_branches=1, temperature=eff_temp, top_s=eff_top_s, rng=gen_rng
+                    )
+                    if eff_temp > 0.0 and p_ids is not None and p_pr is not None:
+                        is_sparse[p_node] = True
+                        top_ids_list[p_node] = p_ids
+                        top_probs_list[p_node] = p_pr
+                    p_node = tree.add_child(p_node, pt_l[0], is_sam=is_det)
+                    is_sparse.append(False)
+                    top_ids_list.append(None)
+                    top_probs_list.append(None)
+                    p_hist.append(pt_l[0])
+                if s_node >= 0 and depth < d2:
+                    if self.shadow_graph is not None:
+                        lg_s = self.shadow_graph.forward_logits(cur_seq + s_hist)[-1]
+                    else:
+                        assert self._draft_logits_fn is not None
+                        raw_s = np.asarray(self._draft_logits_fn(cur_seq + s_hist), dtype=np.float32)
+                        lg_s = raw_s[-1] if raw_s.ndim >= 2 else raw_s
+                    st_l, s_ids, s_pr = self._sample_branch_tokens(
+                        lg_s, n_branches=1, temperature=eff_temp, top_s=eff_top_s, rng=gen_rng
+                    )
+                    if eff_temp > 0.0 and s_ids is not None and s_pr is not None:
+                        is_sparse[s_node] = True
+                        top_ids_list[s_node] = s_ids
+                        top_probs_list[s_node] = s_pr
+                    s_node = tree.add_child(s_node, st_l[0], is_sam=is_det)
+                    is_sparse.append(False)
+                    top_ids_list.append(None)
+                    top_probs_list.append(None)
+                    s_hist.append(st_l[0])
+
+        dt_ms = (time.perf_counter() - t0) * 1e3
+        self.tree_calls += 1
+        self.tree_nodes_drafted += max(0, tree.num_nodes - 1)
+        self.draft_calls += 1
+        self.drafted_tokens += max(0, tree.num_nodes - 1)
+        self.total_draft_ms += dt_ms
+
+        return SelfDraftProposal(
+            tokens=list(p_hist),
+            tree=tree,
+            is_sparse_dist=is_sparse if eff_temp > 0.0 else None,
+            draft_top_ids=top_ids_list if eff_temp > 0.0 else None,
+            draft_top_probs=top_probs_list if eff_temp > 0.0 else None,
+            strategy=self.strategy_name,
+            metadata={
+                "precision": self.config.precision,
+                "draft_ms": dt_ms,
+                "tree_nodes": tree.num_nodes,
+                "primary_depth": d1,
+                "secondary_depth": d2 if s_node >= 0 else 0,
+            },
+        )
+
+    def draft(
+        self,
+        prefix_tokens: Sequence[int],
+        k_steps: Optional[int] = None,
+        *,
+        temperature: float = 0.0,
+        top_s: Optional[int] = None,
+        rng: Optional[np.random.Generator] = None,
+    ) -> SelfDraftProposal:
+        d1 = self.config.tree_depth_primary if k_steps is None else max(1, min(int(k_steps), self.config.tree_depth_primary))
+        d2 = self.config.tree_depth_secondary if k_steps is None else max(0, min(int(k_steps), self.config.tree_depth_secondary))
+        return self.draft_tree(
+            prefix_tokens,
+            depth_primary=d1,
+            depth_secondary=d2,
+            temperature=temperature,
+            top_s=top_s,
+            rng=rng,
+        )
+
+    def verify_tree(
+        self,
+        proposal: SelfDraftProposal,
+        target_logits: np.ndarray,
+        *,
+        temperature: float = 0.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        min_p: float = 0.0,
+        rng: Optional[np.random.Generator] = None,
+    ) -> tuple[list[int], list[int]]:
+        """Verify tree proposal via `verify_tree_exact_v2` (strict `KL == 0.0`)."""
+        assert proposal.tree is not None
+        emitted, acc_nodes = verify_tree_exact_v2(
+            proposal.tree,
+            target_logits,
+            temperature=float(temperature),
+            top_k=top_k,
+            top_p=top_p,
+            min_p=min_p,
+            is_sparse_dist=proposal.is_sparse_dist,
+            draft_top_ids=proposal.draft_top_ids,
+            draft_top_probs=proposal.draft_top_probs,
+            rng=rng,
+        )
+        self.accepted_tokens += max(0, len(acc_nodes) - 1)
+        return emitted, acc_nodes
+
+    def stats(self) -> dict[str, Any]:
+        st = super().stats()
+        st["tree_calls"] = self.tree_calls
+        st["tree_nodes_drafted"] = self.tree_nodes_drafted
+        st["fast_runner_active"] = self._fast_runner is not None
+        st["draft_layer_stride"] = self.config.draft_layer_stride
+        return st
+
+
 __all__ = [
     "NexusLosslessQuantDrafter",
+    "NxqTreeSpecDrafter",
     "QuantDraftConfig",
     "QuantShadowGraph",
 ]

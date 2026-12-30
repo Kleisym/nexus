@@ -23,6 +23,7 @@ from .planner import (
 )
 from .quant_spec import (
     NexusLosslessQuantDrafter,
+    NxqTreeSpecDrafter,
     QuantDraftConfig,
     QuantShadowGraph,
 )
@@ -82,6 +83,7 @@ __all__ = [
     "NexusInfinityRegistry",
     "NexusLosslessQuantDrafter",
     "NgramMapK4VDrafter",
+    "NxqTreeSpecDrafter",
     "OmniPlanner",
     "OnlineEagleMicroDrafter",
     "QuantDraftConfig",

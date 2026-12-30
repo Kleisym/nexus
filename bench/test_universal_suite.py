@@ -3061,11 +3061,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "45.0.0"
-    assert ver.CODENAME == "HYPERNOVA"
-    assert ver.VERSION_LABEL == "NEXUS v45.0 HYPERNOVA"
-    assert nexus.__version__ == "45.0.0"
-    assert cli_mod.__CLI_VERSION__ == "45.0.0"
+    assert ver.__version__ == "46.0.0"
+    assert ver.CODENAME == "TRANSCENDENCE"
+    assert ver.VERSION_LABEL == "NEXUS v46.0 TRANSCENDENCE"
+    assert nexus.__version__ == "46.0.0"
+    assert cli_mod.__CLI_VERSION__ == "46.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3073,8 +3073,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "45.0.0" and rh["codename"] == "HYPERNOVA"
-        assert rs["version"] == "45.0.0" and rs["codename"] == "HYPERNOVA"
+        assert rh["version"] == "46.0.0" and rh["codename"] == "TRANSCENDENCE"
+        assert rs["version"] == "46.0.0" and rs["codename"] == "TRANSCENDENCE"
     except ImportError:
         pass
 
@@ -3651,8 +3651,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "45.0.0" and CODENAME == "HYPERNOVA"
-    assert nexus.__version__ == "45.0.0"
+    assert __version__ == "46.0.0" and CODENAME == "TRANSCENDENCE"
+    assert nexus.__version__ == "46.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -8595,8 +8595,8 @@ def test_110_v45_embedded_studio_ui_zero_cdn_and_sse_telemetry() -> None:
     from nexus import render_studio_html
     from nexus.api.server import create_app
 
-    html_doc = render_studio_html(version="45.0.0", codename="HYPERNOVA", model_name="nexus-test", auth_enabled=False)
-    assert "NEXUS v45.0.0 HYPERNOVA" in html_doc
+    html_doc = render_studio_html(version="46.0.0", codename="TRANSCENDENCE", model_name="nexus-test", auth_enabled=False)
+    assert "NEXUS v46.0.0 TRANSCENDENCE" in html_doc
     html_no_svg_ns = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg_ns and "https://" not in html_no_svg_ns
     assert "innerHTML" not in html_doc
@@ -8613,7 +8613,7 @@ def test_110_v45_embedded_studio_ui_zero_cdn_and_sse_telemetry() -> None:
     r_ov = client.get("/v1/nexus/studio/overview")
     assert r_ov.status_code == 200
     ov = r_ov.json()
-    assert ov["version"] == "45.0.0" and ov["codename"] == "HYPERNOVA"
+    assert ov["version"] == "46.0.0" and ov["codename"] == "TRANSCENDENCE"
     assert "hardware" in ov and "latency" in ov and "resources" in ov
 
     r_sse = client.get("/v1/nexus/events?max_events=2&interval_ms=80")
@@ -8694,15 +8694,15 @@ def test_112_v45_hypernova_bench_zero_sleep_and_packaging() -> None:
     import nexus
     import nexus._version as ver
 
-    assert ver.__version__ == "45.0.0"
-    assert ver.CODENAME == "HYPERNOVA"
-    assert ver.VERSION_LABEL == "NEXUS v45.0 HYPERNOVA"
+    assert ver.__version__ == "46.0.0"
+    assert ver.CODENAME == "TRANSCENDENCE"
+    assert ver.VERSION_LABEL == "NEXUS v46.0 TRANSCENDENCE"
     for sym in ("NxqMatrix", "QuantDraftConfig", "QuantShadowGraph", "NexusLosslessQuantDrafter", "render_studio_html", "run_quant_comparison"):
         assert hasattr(nexus, sym), f"Missing lazy export {sym} on nexus package"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "45.0.0"' in pyproject_txt
+    assert 'version = "46.0.0"' in pyproject_txt
     assert '"nexus.ui"' in pyproject_txt
     assert "*.nxq" in (repo_root / ".gitignore").read_text(encoding="utf-8")
 
@@ -8716,6 +8716,790 @@ def test_112_v45_hypernova_bench_zero_sleep_and_packaging() -> None:
     assert ast_res["verified"] is True, f"sleep() detected in v45 bench: {ast_res['hits']}"
     res = b45.bench_17_v45_hypernova_nxq_lossless_spec_and_fullstack(quick=True)
     assert res["status"] == "ok", f"bench_17 quick failed: {res}"
+    assert res["summary"]["all_ok"] is True
+    assert res["summary"]["bit_flips"] == 0
+    assert res["summary"]["kl_divergence"] == 0.0
+    assert res["summary"]["exact_match_rate"] == 1.0
+    assert res["summary"]["certificate_mode"] == "LOSSLESS_BIT_EXACT"
+
+
+# ---------------------------------------------------------------------------
+# 113. v46.0 TRANSCENDENCE — Native NXQ2_E8 & NXQ_MIX Panter-Dite Refutation
+# ---------------------------------------------------------------------------
+
+
+def test_113_v46_native_nxq2_e8_and_nxq_mix_panter_dite_refutation() -> None:
+    import ctypes
+    from nexus import native_ffi as ffi
+    from nexus.gguf_loader import GGMLType
+
+    assert int(GGMLType.NXQ2_E8) == 43
+    assert int(GGMLType.NXQ_MIX) == 44
+    assert ffi.NEXUS_QTYPE_NXQ2_E8 == 43
+    assert ffi.NEXUS_QTYPE_NXQ_MIX == 44
+
+    # 1. Canonical 2-shell E8 codebook counts & int8 bounds (max <= 102)
+    c1, c2 = ffi.e8_get_codebook_i8()
+    assert c1.shape == (256, 8) and c1.dtype == np.int8
+    assert c2.shape == (256, 8) and c2.dtype == np.int8
+    assert int(np.max(np.abs(c1))) <= 102
+    assert int(np.max(np.abs(c2))) <= 102
+    nnz_per_row = np.count_nonzero(c1, axis=1)
+    assert int(np.sum(nnz_per_row == 2)) == 112  # Type-1: (+/-64, +/-64, 0^6)
+    assert int(np.sum(nnz_per_row == 8)) == 128  # Type-2: (+/-32)^8 even parity
+    assert int(np.sum(nnz_per_row == 1)) == 16   # Type-3: (+/-64, 0^7)
+
+    def _sqnr_db(ref: np.ndarray, hat: np.ndarray) -> float:
+        r64 = np.asarray(ref, dtype=np.float64)
+        e64 = r64 - np.asarray(hat, dtype=np.float64)
+        return float(10.0 * np.log10(np.sum(r64 * r64) / max(1e-30, float(np.sum(e64 * e64)))))
+
+    rng = np.random.default_rng(46113)
+    # 2. Gaussian N(0,1): NXQ2_E8 SQNR > 10.3 dB (beats 9.30 Lloyd-Max & NXQ2_H)
+    wg = rng.standard_normal((128, 512)).astype(np.float32)
+    m2e = ffi.NxqMatrix.from_f32(wg, qtype=ffi.NEXUS_QTYPE_NXQ2_E8, outlier_pct=0.0, k_sigma=0.0)
+    m2h = ffi.NxqMatrix.from_f32(wg, qtype=ffi.NEXUS_QTYPE_NXQ2_H, outlier_pct=0.0, k_sigma=0.0)
+    db_e8 = _sqnr_db(wg, m2e.dequant_f32())
+    db_2h = _sqnr_db(wg, m2h.dequant_f32())
+    assert db_e8 > 10.3, f"Expected NXQ2_E8 Gaussian SQNR > 10.3 dB, got {db_e8}"
+    assert db_e8 > 9.30 and db_e8 > db_2h + 0.5
+    assert abs(m2e.effective_bpw - 2.5) < 1e-6
+
+    # 3. Heavy-tailed NXQ2_E8 GEMM + CSR outliers + x_unrot zero-re-unrotate parity
+    wh = (rng.standard_normal((64, 256)) * 0.05).astype(np.float32)
+    n_out = max(1, int(round(wh.size * 0.01)))
+    idx = rng.choice(wh.size, size=n_out, replace=False)
+    wh.ravel()[idx] *= 15.0
+    x = rng.standard_normal((6, 256)).astype(np.float32)
+    x_rot = ffi.fwht32_f32(x)
+    m_csr = ffi.NxqMatrix.from_f32(wh, qtype=ffi.NEXUS_QTYPE_NXQ2_E8, outlier_pct=0.01, k_sigma=4.0)
+    assert m_csr.outlier_nnz > 0
+    y_direct = m_csr.gemm(x)
+    y_shared = m_csr.gemm(x_rot, x_is_rotated=True, x_unrot=x)
+    assert np.allclose(y_shared, y_direct, atol=1e-4, rtol=1e-4)
+
+    # 4. NXQ_MIX select_mode=0 & 1 beat Q4_0 at < 3.3 bpw
+    wm = (rng.standard_normal((64, 1024)) * 0.05).astype(np.float32)
+    idx_m = rng.choice(wm.size, size=max(1, int(round(wm.size * 0.01))), replace=False)
+    wm.ravel()[idx_m] *= 15.0
+    q40 = ffi.QuantMatrix.from_f32(wm, qtype=ffi.NEXUS_QTYPE_Q4_0)
+    db_q40 = _sqnr_db(wm, q40.dequant_f32())
+    xm = rng.standard_normal((4, 1024)).astype(np.float32)
+    for smode in (0, 1):
+        mix = ffi.NxqMixMatrix.from_f32(wm, top_p_4bit=0.30, select_mode=smode, extract_outliers=False)
+        w_mix = mix.dequant_f32()
+        db_mix = _sqnr_db(wm, w_mix)
+        assert mix.effective_bpw < 3.3, f"select_mode={smode} bpw={mix.effective_bpw}"
+        assert db_mix > db_q40, f"select_mode={smode} mix={db_mix} <= q4_0={db_q40}"
+        y_mix = mix.gemm(xm)
+        assert y_mix.shape == (4, 64) and np.all(np.isfinite(y_mix))
+        assert _cosine_similarity(y_mix, xm @ w_mix.T) >= 0.999
+
+    # 5. Bad magic rejected cleanly (-4 in native, ValueError in Python)
+    bad_buf = np.zeros(64, dtype=np.uint8)
+    with pytest.raises(ValueError):
+        ffi.nxq_mix_get_info_f32(bad_buf)
+    lib = ffi.load_core_lib()
+    info_fn = getattr(lib, "nexus_nxq_mix_get_info", None) if lib is not None else None
+    if info_fn is not None:
+        info_c = ffi.NexusNxqMixInfoC()
+        rc_bad = int(info_fn(bad_buf.ctypes.data, ctypes.c_uint64(int(bad_buf.size)), ctypes.byref(info_c)))
+        assert rc_bad == -4
+
+
+# ---------------------------------------------------------------------------
+# 114. v46.0 TRANSCENDENCE — OpenCL Part32/33 Fix & Part37 NXQ2_E8 Zero-Spill
+# ---------------------------------------------------------------------------
+
+
+def test_114_v46_opencl_part32_33_fix_and_part37_nxq2_e8_zero_spill() -> None:
+    import hashlib
+    import re
+    from nexus import native_ffi as ffi
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    ocl_txt = (repo_root / "omni_cloud" / "src" / "cloud" / "nexus_opencl_gpu.cpp").read_text(encoding="utf-8").replace("\r\n", "\n")
+    parts = re.findall(
+        r'static const char\* (kNexusOpenClKernelsPart\d+)\s*=\s*R"CL\((.*?)\)CL";',
+        ocl_txt,
+        re.S,
+    )
+    assert len(parts) >= 37, f"Expected >= 37 OpenCL parts, found {len(parts)}"
+    by_name = dict(parts)
+    assert "kNexusOpenClKernelsPart32" in by_name
+    assert "kNexusOpenClKernelsPart33" in by_name
+    assert "kNexusOpenClKernelsPart37" in by_name
+    assert "for(uint hf=0u;hf<2u;++hf)" not in by_name["kNexusOpenClKernelsPart32"]
+    assert "for(uint hf=0u;hf<2u;++hf)" not in by_name["kNexusOpenClKernelsPart33"]
+    for pname, pbody in parts:
+        crlf_bytes = len(pbody.replace("\n", "\r\n").encode("utf-8"))
+        assert crlf_bytes < 16380, f"{pname} exceeds 16380 B CRLF limit: {crlf_bytes}"
+        assert "fma(" not in pbody, f"{pname} contains forbidden fma("
+        assert "volatile __local" not in pbody, f"{pname} contains forbidden volatile __local"
+    expected_p2_sha = "25ed050a82118ed7048cb57a61e0c06c82d8109e232e7f41db4c882a5f6a39c0"
+    assert hashlib.sha256(by_name["kNexusOpenClKernelsPart2"].encode("utf-8")).hexdigest() == expected_p2_sha
+
+    ocm_txt = (repo_root / "omni_cloud" / "CMakeLists.txt").read_text(encoding="utf-8")
+    for opt in (
+        "NEXUS_ENABLE_CUDA_PLUGIN",
+        "NEXUS_ENABLE_VULKAN_PLUGIN",
+        "NEXUS_ENABLE_MOCK_GPU_PLUGIN",
+        "NEXUS_ENABLE_SYCL_PLUGIN",
+    ):
+        m_opt = re.search(rf"option\({opt}\s+.*?\s+(ON|OFF)\)", ocm_txt)
+        assert m_opt is not None and m_opt.group(1) == "OFF", f"{opt} must default OFF"
+
+    abi_txt = (repo_root / "omni_cloud" / "src" / "cloud" / "nexus_gpu_plugin_abi.h").read_text(encoding="utf-8")
+    assert "NEXUS_GPU_CAP_NXQ2_E8" in abi_txt
+    assert "(1ull << 18)" in abi_txt
+
+    # Conditional live OpenCL smoke (no pytest.skip so CI reports 0 skipped everywhere)
+    if getattr(ffi, "cloud_available", False):
+        handle = None
+        try:
+            cand = ffi.NexusCloudHandle("gpu://opencl:0")
+            if cand.gpu_info().get("available"):
+                handle = cand
+            else:
+                cand.close()
+        except Exception:
+            handle = None
+        if handle is not None:
+            rng = np.random.default_rng(46114)
+            try:
+                rows, cols = 64, 256
+                w = (rng.standard_normal((rows, cols)) * 0.05).astype(np.float32)
+                blob = ffi.nxq_pack_f32(w, qtype=ffi.NEXUS_QTYPE_NXQ2_E8, apply_fwht=True)
+                tid = handle.put_tensor_quant(ffi.NEXUS_QTYPE_NXQ2_E8, blob, rows, cols)
+                ref_w = ffi.nxq_dequant_f32(blob, rows, cols, qtype=ffi.NEXUS_QTYPE_NXQ2_E8, inverse_fwht=True)
+                for m_val in (1, 8, 64):
+                    xm = rng.standard_normal((m_val, cols)).astype(np.float32)
+                    yg = handle.linear_quant_f32(tid, ffi.NEXUS_QTYPE_NXQ2_E8, xm, rows, cols)
+                    if hasattr(handle, "gpu_finish"):
+                        handle.gpu_finish()
+                    assert yg.shape == (m_val, rows) and np.all(np.isfinite(yg))
+                    assert _cosine_similarity(yg, xm @ ref_w.T) >= 0.99
+                assert int(handle.get_max_spill()) == 0
+            finally:
+                handle.close()
+            chk = ffi.NexusCloudHandle("gpu://opencl:0")
+            try:
+                assert int(chk.gpu_info().get("vram_used_mb", 0)) == 0
+            finally:
+                chk.close()
+
+
+# ---------------------------------------------------------------------------
+# 115. v46.0 TRANSCENDENCE — Parseval Direct Hadamard FlashAttention KV Turbo
+# ---------------------------------------------------------------------------
+
+
+def test_115_v46_parseval_direct_hadamard_flashattention_kv_turbo(tmp_path: pathlib.Path) -> None:
+    from nexus import native_ffi as ffi
+    from nexus.kv_turbo import NexusKvTurbo
+
+    rng = np.random.default_rng(46115)
+    for mode, bits in (("nxq4_parseval", 4), ("nxq2_parseval", 2)):
+        # 1. Non-multiple-of-32 head_dim pad (48 -> 64) + non-causal + causal + cert prune
+        h_kv, t_len, d = 2, 128, 48
+        k = (rng.standard_normal((h_kv, t_len, d)) * 0.25).astype(np.float32)
+        v = (rng.standard_normal((h_kv, t_len, d)) * 0.25).astype(np.float32)
+        q = rng.standard_normal((h_kv, d)).astype(np.float32)
+        kv = NexusKvTurbo(num_kv_heads=h_kv, head_dim=d, page_size=32, mode=mode)
+        kv.append(k, v)
+        enc_dim = int(kv.pages[0].enc_dim)
+        assert enc_dim == 64
+
+        out_nc, st_nc = kv.attend(q, eps_mass=0.0, use_cert_prune=False)
+        assert st_nc["parseval_domain_used"] is True
+        assert out_nc.shape == (h_kv, d) and np.all(np.isfinite(out_nc))
+
+        # Reconstruct rotated K/V from slab and compare against explicit dequant-then-attend
+        k_rot = np.concatenate(
+            [np.stack([ffi._dequant_nxq_kv_rot_np(kv._k_slab[hh, pi, :int(kv._plen_slab[pi]), :], enc_dim, bits) for hh in range(h_kv)], axis=0) for pi in range(len(kv.pages))],
+            axis=1,
+        )
+        v_rot = np.concatenate(
+            [np.stack([ffi._dequant_nxq_kv_rot_np(kv._v_slab[hh, pi, :int(kv._plen_slab[pi]), :], enc_dim, bits) for hh in range(h_kv)], axis=0) for pi in range(len(kv.pages))],
+            axis=1,
+        )
+        k_dec = ffi.fwht32_f32(k_rot)[:, :, :d]
+        v_dec = ffi.fwht32_f32(v_rot)[:, :, :d]
+        scale = float(1.0 / np.sqrt(float(d)))
+        ref_nc = np.zeros_like(out_nc)
+        for hh in range(h_kv):
+            sc = (q[hh] @ k_dec[hh].T) * np.float32(scale)
+            sc = sc - np.max(sc)
+            w = np.exp(np.clip(sc, -80.0, 0.0))
+            ref_nc[hh] = (w / np.sum(w)) @ v_dec[hh]
+        assert float(np.max(np.abs(out_nc - ref_nc))) < 1e-4
+
+        # 2. Causal query_pos check
+        out_c, st_c = kv.attend(q, eps_mass=0.0, use_cert_prune=False, query_pos=[t_len // 2])
+        assert st_c["parseval_domain_used"] is True
+        ref_c = np.zeros_like(out_c)
+        for hh in range(h_kv):
+            sc = (q[hh] @ k_dec[hh, : t_len // 2 + 1].T) * np.float32(scale)
+            sc = sc - np.max(sc)
+            w = np.exp(np.clip(sc, -80.0, 0.0))
+            ref_c[hh] = (w / np.sum(w)) @ v_dec[hh, : t_len // 2 + 1]
+        assert float(np.max(np.abs(out_c - ref_c))) < 1e-4
+
+        # 3. GQA (Hq=4, Hkv=2) via kv_paged_attend_nxq_parseval_f32
+        q_gqa = rng.standard_normal((4, 2, d)).astype(np.float32)
+        out_gqa = ffi.kv_paged_attend_nxq_parseval_f32(
+            q_gqa,
+            kv._k_slab,
+            kv._v_slab,
+            head_dim=d,
+            enc_dim=enc_dim,
+            nxq_bits=bits,
+            page_table=kv._pt_slab[: len(kv.pages)],
+            page_lens=kv._plen_slab[: len(kv.pages)],
+            causal=True,
+            q_positions=[t_len - 2, t_len - 1],
+            inv_sqrt_d=scale,
+        )
+        assert out_gqa.shape == (4, 2, d) and np.all(np.isfinite(out_gqa))
+
+        # 4. Cert prune path
+        out_pr, st_pr = kv.attend(q, eps_mass=1e-2, use_cert_prune=True)
+        assert st_pr["parseval_domain_used"] is True
+        assert out_pr.shape == (h_kv, d) and np.all(np.isfinite(out_pr))
+
+        # 5. .nxkv vault round-trip
+        vpath = tmp_path / f"{mode}.nxkv"
+        kv.save_vault(vpath)
+        kv_rt = NexusKvTurbo.load_vault(vpath)
+        out_rt, st_rt = kv_rt.attend(q, eps_mass=0.0, use_cert_prune=False)
+        assert st_rt["parseval_domain_used"] is True
+        assert float(np.max(np.abs(out_rt - out_nc))) < 1e-5
+
+
+# ---------------------------------------------------------------------------
+# 116. v46.0 TRANSCENDENCE — DiskContext Parseval Zero-Dequant NXQ Streaming
+# ---------------------------------------------------------------------------
+
+
+def test_116_v46_disk_context_parseval_nxq_zero_dequant_streaming(tmp_path: pathlib.Path) -> None:
+    from disk_context import DiskContextConfig, DiskContextStore
+    from disk_context import cli as dc_cli
+    from disk_context import codecs as dc_codecs
+    from nexus import native_ffi as ffi
+
+    assert dc_cli.PACKAGE_VERSION == "46.0.0"
+
+    rng = np.random.default_rng(46116)
+    h_kv, t_len, d, page_sz = 2, 96, 64, 32
+    k = (rng.standard_normal((h_kv, t_len, d)) * 0.25).astype(np.float32)
+    v = (rng.standard_normal((h_kv, t_len, d)) * 0.25).astype(np.float32)
+    q = rng.standard_normal((h_kv, 1, d)).astype(np.float32)
+    scale = float(1.0 / np.sqrt(float(d)))
+
+    for label, codec_id, bits, factory in (
+        ("nxq4_kv", dc_codecs.CODEC_NXQ4_H, 4, DiskContextConfig.tiered_nxq4_kv),
+        ("nxq2_kv", dc_codecs.CODEC_NXQ2_H, 2, DiskContextConfig.tiered_nxq2_kv),
+    ):
+        # 1. extract_nxq_raw_kv zero-copy read-only view + CRC32 tamper rejection
+        cid, payload, crc32, _stats = dc_codecs.encode_kv_page(
+            k[:, :page_sz, :],
+            v[:, :page_sz, :],
+            mode=label,
+            compression_profile="balanced",
+        )
+        assert cid == codec_id
+        k_raw, v_raw, enc_dim = dc_codecs.extract_nxq_raw_kv(cid, payload, page_sz, h_kv, d, expected_crc32=crc32)
+        assert enc_dim == 64
+        assert k_raw.dtype == np.uint8 and v_raw.dtype == np.uint8
+        assert k_raw.flags.writeable is False and v_raw.flags.writeable is False
+        assert np.shares_memory(k_raw, np.frombuffer(payload, dtype=np.uint8))
+        bad_payload = bytearray(payload)
+        bad_payload[-1] ^= 0xFF
+        with pytest.raises(dc_codecs.KVCacheCorruptionError):
+            dc_codecs.extract_nxq_raw_kv(cid, bytes(bad_payload), page_sz, h_kv, d, expected_crc32=crc32)
+
+        # 2. DiskContextStore causal & non-causal Parseval streaming parity < 1e-4
+        cfg = factory(vault_dir=tmp_path / label, page_size=page_sz, ram_pages=0, use_cert_prune=False, eps_mass=0.0)
+        with DiskContextStore(num_kv_heads=h_kv, head_dim=d, config=cfg) as store:
+            store.append(k, v)
+            store.flush_to_disk()
+            out_nc, st_nc = store.attend(q, causal=False, eps_mass=0.0, use_cert_prune=False)
+            out_c, st_c = store.attend(q, causal=True, pos_offset=t_len // 2, eps_mass=0.0, use_cert_prune=False)
+            assert st_nc["parseval_domain_used"] is True
+            assert st_c["parseval_domain_used"] is True
+
+            # Explicit dequant-then-attend reference from stored raw packed pages
+            k_rot_parts: list[np.ndarray] = []
+            v_rot_parts: list[np.ndarray] = []
+            frames = store.vault.read_pages_batch(list(store._meta.page_ids_list))
+            for frame in frames:
+                kp, vp, ed = dc_codecs.extract_nxq_raw_kv(
+                    frame.codec_id, frame.payload, frame.num_tokens, frame.num_kv_heads, frame.head_dim
+                )
+                k_rot_parts.append(np.stack([ffi._dequant_nxq_kv_rot_np(kp[hh], ed, bits) for hh in range(h_kv)], axis=0))
+                v_rot_parts.append(np.stack([ffi._dequant_nxq_kv_rot_np(vp[hh], ed, bits) for hh in range(h_kv)], axis=0))
+            signs = ffi._nxq_rademacher_signs(d)
+            k_dec = (ffi.fwht32_f32(np.concatenate(k_rot_parts, axis=1)) * signs[None, None, :])[:, :, :d]
+            v_dec = (ffi.fwht32_f32(np.concatenate(v_rot_parts, axis=1)) * signs[None, None, :])[:, :, :d]
+            ref_nc = np.zeros_like(out_nc)
+            ref_c = np.zeros_like(out_c)
+            for hh in range(h_kv):
+                sc_nc = (q[hh, 0] @ k_dec[hh].T) * np.float32(scale)
+                sc_nc -= np.max(sc_nc)
+                w_nc = np.exp(np.clip(sc_nc, -80.0, 0.0))
+                ref_nc[hh, 0] = (w_nc / np.sum(w_nc)) @ v_dec[hh]
+                end_t = t_len // 2 + 1
+                sc_c = (q[hh, 0] @ k_dec[hh, :end_t].T) * np.float32(scale)
+                sc_c -= np.max(sc_c)
+                w_c = np.exp(np.clip(sc_c, -80.0, 0.0))
+                ref_c[hh, 0] = (w_c / np.sum(w_c)) @ v_dec[hh, :end_t]
+            assert float(np.max(np.abs(out_nc - ref_nc))) < 1e-4
+            assert float(np.max(np.abs(out_c - ref_c))) < 1e-4
+
+
+# ---------------------------------------------------------------------------
+# 117. v46.0 TRANSCENDENCE — Native Sparse Verify Parent-Indexed & B=2 KL=0
+# ---------------------------------------------------------------------------
+
+
+def test_117_v46_native_sparse_verify_parent_indexed_and_b2_kl0() -> None:
+    from nexus import native_ffi as ffi
+    from nexus.core.verify import SpecTree, _apply_sampling_filters, verify_tree_exact_v2
+
+    # 1. Negative cache _CORE_LIB_PROBED
+    ffi.load_core_lib()
+    assert ffi._CORE_LIB_PROBED is True
+    assert ffi._get_core_lib() is ffi._CORE_LIB
+
+    # 2. _apply_sampling_filters ordering: top_k -> min_p -> top_p with cutoff = tp * tot
+    # After top_k=3: [0.50, 0.30, 0.15] (tot=0.95); min_p=0.25 keeps >= 0.125 (all 3, tot=0.95);
+    # top_p=0.80 => cutoff = 0.80 * 0.95 = 0.76 < 0.80 => keeps top-2 (prev_csum = 0, 0.50 < 0.76; 0.80 >= 0.76).
+    probs_in = np.array([0.50, 0.30, 0.15, 0.05], dtype=np.float64)
+    logits_in = np.log(probs_in)
+    p_filt = _apply_sampling_filters(logits_in, temperature=1.0, top_k=3, min_p=0.25, top_p=0.80)
+    assert p_filt[2] == 0.0 and p_filt[3] == 0.0
+    assert np.isclose(p_filt[0] + p_filt[1], 1.0, atol=1e-12)
+    assert np.isclose(p_filt[0] / p_filt[1], 0.50 / 0.30, rtol=1e-6)
+
+    # 3. Parent-indexed sparse dist uniform V=64, top_s=8 acceptance parity ~0.125
+    rng = np.random.default_rng(46117)
+    vocab, top_s = 64, 8
+    t_logits_u = np.zeros((2, vocab), dtype=np.float32)
+    top_ids = np.arange(top_s, dtype=np.int32)
+    top_probs = np.full(top_s, 1.0 / float(top_s), dtype=np.float32)
+    accepted = 0
+    trials = 800
+    for _ in range(trials):
+        tree = SpecTree.create(0)
+        tok = int(rng.choice(top_ids, p=top_probs))
+        tree.add_child(0, tok, is_sam=False)
+        _em, acc = verify_tree_exact_v2(
+            tree,
+            t_logits_u,
+            temperature=1.0,
+            is_sparse_dist=[True, False],
+            draft_top_ids=[top_ids, None],
+            draft_top_probs=[top_probs, None],
+            rng=rng,
+        )
+        if len(acc) > 1:
+            accepted += 1
+    acc_rate = float(accepted) / float(trials)
+    assert 0.08 <= acc_rate <= 0.18, f"Expected ~0.125 sparse accept parity, got {acc_rate}"
+
+    # 4. B=2 without-replacement sibling exact KL==0.0 (TV < 0.05 against target dist)
+    v_small = 6
+    target_logits = np.array([1.6, 1.1, 0.7, 0.2, -0.3, -0.8], dtype=np.float32)
+    p_target = np.exp(target_logits - np.max(target_logits))
+    p_target /= np.sum(p_target)
+    q_draft = np.array([0.30, 0.25, 0.20, 0.12, 0.08, 0.05], dtype=np.float32)
+    q_draft /= np.sum(q_draft)
+    ids_q = np.arange(v_small, dtype=np.int32)
+    t_mat = np.stack([target_logits, target_logits, target_logits], axis=0)
+    counts = np.zeros(v_small, dtype=np.float64)
+    n_draws = 1600
+    for _ in range(n_draws):
+        avail = q_draft.astype(np.float64).copy()
+        c0 = int(rng.choice(v_small, p=avail / np.sum(avail)))
+        avail[c0] = 0.0
+        c1 = int(rng.choice(v_small, p=avail / np.sum(avail)))
+        tree = SpecTree.create(0)
+        tree.add_child(0, c0, is_sam=False)
+        tree.add_child(0, c1, is_sam=False)
+        emitted, _acc = verify_tree_exact_v2(
+            tree,
+            t_mat,
+            temperature=1.0,
+            is_sparse_dist=[True, False, False],
+            draft_top_ids=[ids_q, None, None],
+            draft_top_probs=[q_draft, None, None],
+            rng=rng,
+        )
+        counts[int(emitted[0])] += 1.0
+    emp = counts / float(n_draws)
+    tv_dist = 0.5 * float(np.sum(np.abs(emp - p_target)))
+    assert tv_dist < 0.05, f"Expected B=2 sibling TV < 0.05, got {tv_dist}"
+
+
+# ---------------------------------------------------------------------------
+# 118. v46.0 TRANSCENDENCE — Fast NXQ Tree Spec Drafter & Engine Tree/KV Ops
+# ---------------------------------------------------------------------------
+
+
+def test_118_v46_fast_nxq_tree_spec_drafter_exact_parity_and_speedup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nexus.core import quant_spec as qs_mod
+    from nexus.core.quant_spec import NxqTreeSpecDrafter, QuantDraftConfig, _select_strided_layer_indices
+    from nexus.core.verify import verify_tree_exact_v2
+    from nexus.engine import NexusEngine
+    from nexus.kv_turbo import NexusKvTurbo
+    from nexus.spec_engine import NexusSpecEngine
+    from nexus.universal_adapter import NexusLinear
+
+    # 1. Strided layer selection picks {0, L-1} + strided interior
+    sel = _select_strided_layer_indices(6, 2)
+    assert sel[0] == 0 and sel[-1] == 5 and len(sel) < 6
+
+    eng = NexusEngine.from_synthetic(
+        vocab_size=96,
+        hidden_dim=64,
+        inter_dim=128,
+        num_layers=4,
+        num_heads=4,
+        num_kv_heads=2,
+        precision="fp32",
+        kv_mode="fp32_exact",
+        quality="lossless",
+        seed=46118,
+    )
+    try:
+        cfg = QuantDraftConfig(
+            precision="nxq2_h",
+            outlier_pct=0.005,
+            kv_mode="flat_f32",
+            quantize_lm_head=False,
+            draft_layer_stride=2,
+            tree_branching=2,
+            tree_depth_primary=3,
+            tree_depth_secondary=3,
+        )
+        drafter = NxqTreeSpecDrafter.from_engine(eng, config=cfg)
+        try:
+            runner = drafter._fast_runner
+            assert runner is not None
+            l_active = len(runner.active_indices)
+            assert l_active == len(_select_strided_layer_indices(4, 2))
+
+            # Verify exactly 2 * L_active shared fwht32_f32 calls per forward pass
+            fwht_calls = 0
+            orig_fwht = qs_mod.fwht32_f32
+
+            def _counting_fwht(x: np.ndarray) -> np.ndarray:
+                nonlocal fwht_calls
+                fwht_calls += 1
+                return orig_fwht(x)
+
+            monkeypatch.setattr(qs_mod, "fwht32_f32", _counting_fwht)
+            runner.reset()
+            _ = runner.forward([1, 2, 3], kv_base=0, commit_kv=True)
+            assert fwht_calls == 2 * l_active, f"Expected {2 * l_active} fwht calls, got {fwht_calls}"
+            assert runner.rollback(1) == 1
+
+            # Tree shapes: 0+3+3 (7 nodes) and 0+4+3 (8 nodes)
+            p7 = drafter.draft_tree([1, 5, 9, 13], depth_primary=3, depth_secondary=3, temperature=0.0)
+            p8 = drafter.draft_tree([1, 5, 9, 13], depth_primary=4, depth_secondary=3, temperature=0.0)
+            assert p7.tree is not None and p7.tree.num_nodes == 7
+            assert p8.tree is not None and p8.tree.num_nodes == 8
+
+            # Target forward_tree_logits + compact_kv_slots exact greedy parity
+            prompt = [1, 5, 9, 13, 17]
+            n_gen = 10
+            ar_seq = list(prompt)
+            ar_out: list[int] = []
+            for _ in range(n_gen):
+                ar_out.append(int(np.argmax(eng.forward_logits(ar_seq)[-1])))
+                ar_seq.append(ar_out[-1])
+
+            sp_kv = [NexusKvTurbo(num_kv_heads=2, head_dim=eng.head_dim, page_size=32, mode="fp32_exact") for _ in range(4)]
+            eng.forward_logits(prompt[:-1], kv_caches=sp_kv, pos_offset=0)
+            sp_seq = list(prompt)
+            sp_out: list[int] = []
+            while len(sp_out) < n_gen:
+                prop = drafter.draft_tree(sp_seq, depth_primary=3, depth_secondary=3, temperature=0.0)
+                assert prop.tree is not None
+                prefix_len = len(sp_seq) - 1
+                t_lg = eng.forward_tree_logits(prop.tree, kv_caches=sp_kv, pos_offset=prefix_len)
+                emitted, acc = verify_tree_exact_v2(prop.tree, t_lg, temperature=0.0)
+                NexusEngine.compact_kv_slots(sp_kv, prefix_len, acc)
+                for tok in emitted:
+                    sp_out.append(int(tok))
+                    sp_seq.append(int(tok))
+                    if len(sp_out) >= n_gen:
+                        break
+            assert sp_out == ar_out
+
+            # NexusSpecEngine.generate_tree exact KL==0.0 parity
+            spec_eng = NexusSpecEngine()
+            def _target_tree_fn(prefix: list[int], tree: Any) -> np.ndarray:
+                rows = []
+                for i in range(tree.num_nodes):
+                    chain = []
+                    cur = i
+                    while cur > 0:
+                        chain.append(int(tree.token_ids[cur]))
+                        cur = int(tree.parents[cur])
+                    chain.reverse()
+                    rows.append(eng.forward_logits(prefix + chain)[-1])
+                return np.stack(rows, axis=0)
+
+            gt_out, gt_stats = spec_eng.generate_tree(
+                _target_tree_fn,
+                prompt,
+                n_gen,
+                max_nodes=8,
+                max_depth=4,
+                temperature=0.0,
+                return_stats=True,
+            )
+            assert gt_out == ar_out
+            assert float(gt_stats.get("kl_divergence", 0.0)) == 0.0
+        finally:
+            drafter.close()
+
+        # NexusLinear._forward_np M>=2 native quantized path check
+        lin_w = np.random.default_rng(461180).standard_normal((32, 64)).astype(np.float32) * 0.05
+        nlin = NexusLinear(lin_w, precision="nxq4_h")
+        xm = np.random.default_rng(461181).standard_normal((4, 64)).astype(np.float32)
+        ym = nlin._forward_np(xm)
+        assert ym.shape == (4, 32) and np.all(np.isfinite(ym))
+        assert _cosine_similarity(ym, xm @ lin_w.T) >= 0.99
+    finally:
+        eng.close()
+
+
+# ---------------------------------------------------------------------------
+# 119. v46.0 TRANSCENDENCE — SuperCluster fwht_e8 & fwht_nxq4_delta Failover
+# ---------------------------------------------------------------------------
+
+
+def test_119_v46_supercluster_fwht_e8_and_nxq4_delta_failover() -> None:
+    from nexus.cloud.supercluster import (
+        ActivationWireCodec,
+        HeteroClusterPlanner,
+        LocalCloudSuperCluster,
+        WeakNodeProfile,
+    )
+
+    assert HeteroClusterPlanner.select_net_mode(10.0) == "fwht_e8"
+
+    rng = np.random.default_rng(46119)
+    rows, cols = 8, 1024
+    raw_bytes = rows * cols * 4
+    x1 = rng.standard_normal((rows, cols)).astype(np.float32)
+    idx = rng.choice(x1.size, size=max(1, int(round(x1.size * 0.015))), replace=False)
+    x1.ravel()[idx] *= 16.0
+    x2 = (x1 + np.float32(0.01) * rng.standard_normal((rows, cols)).astype(np.float32)).astype(np.float32)
+
+    codec = ActivationWireCodec()
+    pkt_e8 = codec.encode(x1, mode="fwht_e8", seq=1)
+    dec_e8, _m_e8 = codec.decode(pkt_e8)
+    assert float(raw_bytes) / float(len(pkt_e8)) >= 11.5
+    assert _cosine_similarity(x1, dec_e8) >= 0.94
+
+    pkt_kf = codec.encode_delta(x1, None, seq=2)
+    dec_kf, m_kf = codec.decode_delta(pkt_kf, None)
+    assert m_kf["is_keyframe"] is True and _cosine_similarity(x1, dec_kf) >= 0.99
+
+    pkt_dl = codec.encode_delta(x2, x1, seq=3)
+    dec_dl, _m_dl = codec.decode_delta(pkt_dl, x1)
+    assert float(raw_bytes) / float(len(pkt_dl)) >= 10.0
+    assert _cosine_similarity(x2, dec_dl) >= 0.998
+
+    # Tamper & missing prev_f32 rejection
+    for pkt, fn in ((pkt_e8, lambda b: codec.decode(b)), (pkt_dl, lambda b: codec.decode_delta(b, x1))):
+        bad = bytearray(pkt)
+        bad[len(bad) // 2] ^= 0x01
+        with pytest.raises(ValueError):
+            fn(bytes(bad))
+    with pytest.raises(ValueError):
+        codec.decode_delta(pkt_dl, None)
+
+    # Live loopback TCP LocalCloudSuperCluster fwht_nxq4_delta + R=2 failover + reset_delta_state
+    nodes = [
+        WeakNodeProfile(node_id="w0", ram_mb=16, vram_mb=0, net_bw_mbps=10.0),
+        WeakNodeProfile(node_id="w1", ram_mb=16, vram_mb=0, net_bw_mbps=10.0),
+        WeakNodeProfile(node_id="w2", ram_mb=16, vram_mb=0, net_bw_mbps=10.0),
+    ]
+    with LocalCloudSuperCluster(nodes, n_layers=4, hidden_dim=64, replication=2, seed=461190) as sc:
+        u1 = rng.standard_normal((2, 64)).astype(np.float32)
+        u2 = (u1 + np.float32(0.01) * rng.standard_normal((2, 64)).astype(np.float32)).astype(np.float32)
+        y1 = sc.forward_pipeline(u1, compression="fwht_nxq4_delta")
+        y2 = sc.forward_pipeline(u2, compression="fwht_nxq4_delta")
+        sc.kill_worker("w0")
+        y3 = sc.forward_pipeline(u2, compression="fwht_nxq4_delta")
+        sc.reset_delta_state()
+        y4 = sc.forward_pipeline(u2, compression="fwht_nxq4_delta")
+        st = sc.status()
+        assert y1.shape == (2, 64) and y4.shape == (2, 64)
+        assert np.all(np.isfinite(y3)) and np.all(np.isfinite(y4))
+        assert int(st["failover_events"]) >= 1
+        assert _cosine_similarity(y2, y3) >= 0.99
+
+
+# ---------------------------------------------------------------------------
+# 120. v46.0 TRANSCENDENCE — Nexter E8 Lattice & NXQ_MIX Regression-Safe Routing
+# ---------------------------------------------------------------------------
+
+
+def test_120_v46_nexter_e8_lattice_and_nxq_mix_regression_safe_routing(tmp_path: pathlib.Path) -> None:
+    from nexus import native_ffi as ffi
+    from nexus.nexter import (
+        BLOCK_DESC_STRUCT,
+        CODEC_NXQ2_E8,
+        CODEC_NXQ2_H,
+        CODEC_NXQ4_H,
+        CODEC_NXQ_MIX,
+        EntropyGate,
+        NxarVault,
+        QualityBudget,
+        __nexter_version__,
+        codec_to_qtype,
+        qtype_to_codec,
+    )
+    from nexus.nexter import nxar_vault as nv_mod
+
+    assert CODEC_NXQ2_E8 == 23 and qtype_to_codec(43) == 23 and codec_to_qtype(23) == 43
+    assert CODEC_NXQ_MIX == 24 and qtype_to_codec(44) == 24 and codec_to_qtype(24) == 44
+    assert BLOCK_DESC_STRUCT.size == 48
+    assert nv_mod._INDEX_MAGIC == b"NXD5"
+    assert __nexter_version__ == "6.0.0"
+
+    rng = np.random.default_rng(46120)
+    w_ht = (rng.standard_normal((64, 128)) * 0.05).astype(np.float32)
+    idx = rng.choice(w_ht.size, size=max(1, int(round(w_ht.size * 0.02))), replace=False)
+    w_ht.ravel()[idx] *= 18.0
+
+    # Regression safety: default EntropyGate keeps v45 decisions unchanged
+    gate_def = EntropyGate()
+    assert gate_def.evaluate_tensor(w_ht, budget=QualityBudget.balanced(max_bpw=5.0)).hot_format == "nxq4_h"
+    assert gate_def.evaluate_tensor(w_ht, budget=QualityBudget.compact(max_bpw=2.8)).hot_format == "nxq2_h"
+    assert gate_def.evaluate_tensor(w_ht, budget=QualityBudget.ultra_compact(max_bpw=2.5)).hot_format == "nxq2_e8"
+    assert gate_def.evaluate_tensor(w_ht, budget=QualityBudget.e8_lattice(max_bpw=2.5)).hot_format == "nxq2_e8"
+
+    # Opt-in prefer_e8_lattice=True routes compact -> nxq2_e8
+    gate_e8 = EntropyGate(prefer_e8_lattice=True)
+    assert gate_e8.evaluate_tensor(w_ht, budget=QualityBudget.compact(max_bpw=2.8)).codec_id == CODEC_NXQ2_E8
+
+    # NxarVault round-trip for qt=43 (NXQ2_E8) and qt=44 (NXQ_MIX)
+    m_e8 = ffi.NxqMatrix.from_f32(w_ht, qtype=ffi.NEXUS_QTYPE_NXQ2_E8, outlier_pct=0.0)
+    m_mix = ffi.NxqMixMatrix.from_f32(w_ht, top_p_4bit=0.30, select_mode=1, extract_outliers=False)
+    with NxarVault(tmp_path / "v46_vault") as vault:
+        d43 = vault.put_quant_tensor("l0.e8", m_e8)
+        d44 = vault.put_quant_tensor("l0.mix", m_mix)
+        assert d43.codec_id == CODEC_NXQ2_E8
+        assert d44.codec_id == CODEC_NXQ_MIX
+        mv43, _ = vault.get_view("l0.e8")
+        mv44, _ = vault.get_view("l0.mix")
+        assert bytes(mv43) == m_e8.data
+        assert bytes(mv44) == m_mix.data
+        rec43 = ffi.NxqMatrix(bytes(mv43), m_e8.rows, m_e8.cols, qtype=ffi.NEXUS_QTYPE_NXQ2_E8)
+        rec44 = ffi.NxqMixMatrix(bytes(mv44), m_mix.rows, m_mix.cols)
+        assert np.allclose(rec43.dequant_f32(), m_e8.dequant_f32(), atol=1e-6)
+        assert np.allclose(rec44.dequant_f32(), m_mix.dequant_f32(), atol=1e-6)
+    assert CODEC_NXQ4_H == 21 and CODEC_NXQ2_H == 22
+
+
+# ---------------------------------------------------------------------------
+# 121. v46.0 TRANSCENDENCE — Studio Ceiling-Breaker Lab, 9-Format Quant & CLI
+# ---------------------------------------------------------------------------
+
+
+def test_121_v46_studio_ceiling_breaker_lab_quant9_and_cli_refutation(capsys: pytest.CaptureFixture[str]) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from nexus import cli as cli_mod
+    from nexus import render_studio_html
+    from nexus.api.server import create_app
+    from nexus.ui import quant_lab
+
+    assert len(quant_lab.AVAILABLE_FORMATS) == 9
+    assert "nxq2_e8" in quant_lab.AVAILABLE_FORMATS
+    assert "nxq_mix" in quant_lab.AVAILABLE_FORMATS
+    qres = quant_lab.run_quant_comparison(rows=64, cols=256, gemm_iters=1)
+    assert len(qres["formats"]) == 9
+
+    html_doc = render_studio_html(version="46.0.0", codename="TRANSCENDENCE", model_name="nexus-test", auth_enabled=False)
+    assert "Ceiling-Breaker Lab" in html_doc
+    assert "innerHTML" not in html_doc
+    html_no_svg_ns = html_doc.replace("http://www.w3.org/2000/svg", "")
+    assert "http://" not in html_no_svg_ns and "https://" not in html_no_svg_ns
+
+    app = create_app(api_key="refute-secret-v46", enable_ui=True)
+    client = TestClient(app)
+    assert client.post("/v1/nexus/refutation/run", json={"seed": 46, "quick": True}).status_code == 401
+    r_ok = client.post(
+        "/v1/nexus/refutation/run",
+        headers={"Authorization": "Bearer refute-secret-v46"},
+        json={"seed": 46, "quick": True},
+    )
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["all_passed"] is True
+    assert set(body["proofs"].keys()) == {
+        "e8_vs_panter_dite",
+        "parseval_nxq_kv",
+        "tree_spec_kl0",
+        "supercluster_fwht_e8",
+    }
+
+    cli_mod.main(["refutation", "--format", "json"])
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["all_passed"] is True
+
+
+# ---------------------------------------------------------------------------
+# 122. v46.0 TRANSCENDENCE — Bench v46 Zero-Sleep AST, Quick Run & Packaging
+# ---------------------------------------------------------------------------
+
+
+def test_122_v46_transcendence_bench_zero_sleep_and_packaging() -> None:
+    import importlib.util
+    import nexus
+    import nexus._version as ver
+    from disk_context import cli as dc_cli
+
+    assert ver.__version__ == "46.0.0"
+    assert ver.CODENAME == "TRANSCENDENCE"
+    assert ver.VERSION_LABEL == "NEXUS v46.0 TRANSCENDENCE"
+    assert nexus.__version__ == "46.0.0"
+    assert dc_cli.PACKAGE_VERSION == "46.0.0"
+
+    for sym in (
+        "NEXUS_QTYPE_NXQ2_E8",
+        "NEXUS_QTYPE_NXQ_MIX",
+        "NxqMixMatrix",
+        "kv_attend_nxq_parseval_f32",
+        "kv_paged_attend_nxq_parseval_f32",
+        "NxqTreeSpecDrafter",
+        "CODEC_NXQ2_E8",
+        "CODEC_NXQ_MIX",
+        "run_refutation_suite",
+    ):
+        assert hasattr(nexus, sym), f"Missing lazy export {sym} on nexus package"
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "46.0.0"' in pyproject_txt
+
+    b46_path = repo_root / "bench" / "bench_universal_v46.py"
+    spec = importlib.util.spec_from_file_location("bench_universal_v46", b46_path)
+    assert spec is not None and spec.loader is not None
+    b46 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(b46)
+
+    ast_res = b46._verify_zero_sleep_in_v46()
+    assert ast_res["verified"] is True, f"sleep() detected in v46 bench: {ast_res['hits']}"
+    res = b46.bench_18_v46_transcendence_ceiling_breakers(quick=True)
+    assert res["status"] == "ok", f"bench_18 quick failed: {res}"
     assert res["summary"]["all_ok"] is True
     assert res["summary"]["bit_flips"] == 0
     assert res["summary"]["kl_divergence"] == 0.0

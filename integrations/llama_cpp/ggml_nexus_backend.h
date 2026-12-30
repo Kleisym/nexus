@@ -22,7 +22,9 @@
 extern "C" {
 #endif
 
-/* Upstream ggml_type ID for int32 routing index tensors (MUL_MAT_ID ids). */
+/* Upstream ggml_type ID for int32 routing index tensors (MUL_MAT_ID ids).
+ * Note: NEXUS_GGML_TYPE_NXQ2_E8 = 43 is declared in NexusGgmlType (nexus_c_api.h).
+ */
 #define NEXUS_GGML_TYPE_I32_ID 26
 
 /* ============================================================================

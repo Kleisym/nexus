@@ -22,8 +22,10 @@ from .spec import (
     CODEC_DELTA_BP,
     CODEC_DELTA_BP_P5,
     CODEC_NXAR_V9,
+    CODEC_NXQ2_E8,
     CODEC_NXQ2_H,
     CODEC_NXQ4_H,
+    CODEC_NXQ_MIX,
     CODEC_QUANT_IQ1_S,
     CODEC_QUANT_IQ2_XS,
     CODEC_QUANT_IQ2_XXS,
@@ -190,6 +192,7 @@ class QualityBudget:
     min_cosine: float = 1.0
     max_bpw: float = 16.0
     prefer_compute_ready: bool = True
+    prefer_lattice: bool = False
 
     @classmethod
     def lossless(cls, *, prefer_compute_ready: bool = True) -> QualityBudget:
@@ -214,6 +217,10 @@ class QualityBudget:
     @classmethod
     def ultra_compact(cls, *, max_bpw: float = 2.1) -> QualityBudget:
         return cls("ultra_compact", 0.92, max_bpw, True)
+
+    @classmethod
+    def e8_lattice(cls, max_bpw: float = 2.5) -> QualityBudget:
+        return cls("ultra_compact", 0.95, max_bpw, True, prefer_lattice=True)
 
 
 @dataclass(frozen=True)
@@ -255,6 +262,7 @@ class EntropyGate:
         prefer_zero_ram_repack: bool | None = None,
         kv_delta_gain_bpb: float = 0.25,
         use_nxar_v9: bool = True,
+        prefer_e8_lattice: bool = False,
     ) -> None:
         self.thrash_guard = thrash_guard if thrash_guard is not None else ThrashGuardFSM(h_high_bpb=h_high_bpb)
         self.h_high_bpb = float(h_high_bpb)
@@ -273,6 +281,7 @@ class EntropyGate:
         )
         self.kv_delta_gain_bpb = float(kv_delta_gain_bpb)
         self.use_nxar_v9 = bool(use_nxar_v9)
+        self.prefer_e8_lattice = bool(prefer_e8_lattice)
 
     def probe_bytes(self, data: bytes | bytearray | memoryview) -> tuple[float, float, int]:
         """Return ``(h_raw_bpb, h_delta_bpb, best_stride)`` via native FFI or NumPy."""
@@ -401,6 +410,7 @@ class EntropyGate:
         thrash_check: bool = True,
         is_weak_cpu_edge: bool | None = None,
         prefer_zero_ram_repack: bool | None = None,
+        prefer_e8_lattice: bool | None = None,
     ) -> CodecDecision:
         """Select exact ``(hot_format, cold_format, codec_id, qtype, enc_flags)`` for a tensor."""
         b = budget if budget is not None else QualityBudget.lossless()
@@ -409,6 +419,9 @@ class EntropyGate:
         is_small = t_arr.size < self.min_quant_elems or t_arr.ndim < 2
 
         eff_weak = self.is_weak_cpu_edge if is_weak_cpu_edge is None else bool(is_weak_cpu_edge)
+        eff_lattice = bool(
+            b.prefer_lattice or (self.prefer_e8_lattice if prefer_e8_lattice is None else prefer_e8_lattice)
+        )
         if prefer_zero_ram_repack is not None:
             use_4x4 = bool(prefer_zero_ram_repack)
         elif self.prefer_zero_ram_repack is not None:
@@ -561,7 +574,11 @@ class EntropyGate:
         max_sigma, excess_kurt = self._distribution_stats(f32)
         if excess_kurt > self.nxq_kurtosis_threshold and bpw_max < 6.5625 and align_32:
             if bpw_max <= 3.0:
+                if b.mode == "ultra_compact" or eff_lattice:
+                    return _make_quant("nxq2_e8", CODEC_NXQ2_E8, "HIGH_KURTOSIS_FWHT_NXQ2_E8")
                 return _make_quant("nxq2_h", CODEC_NXQ2_H, "HIGH_KURTOSIS_FWHT_NXQ2_H")
+            if bpw_max <= 3.5 and eff_lattice:
+                return _make_quant("nxq_mix", CODEC_NXQ_MIX, "HIGH_KURTOSIS_FWHT_NXQ_MIX")
             return _make_quant("nxq4_h", CODEC_NXQ4_H, "HIGH_KURTOSIS_FWHT_NXQ4_H")
         if max_sigma > self.outlier_sigma or excess_kurt > self.outlier_kurtosis:
             if align_32:
@@ -606,6 +623,12 @@ class EntropyGate:
                     return _make_quant("q8_0", CODEC_QUANT_Q8, "HIGH_FIDELITY_GUARD_Q8_0")
                 return _raw_fallback("UNALIGNED_BYPASS")
             return _q4_0_or_4x4("ZERO_RAM_REPACK_Q4_0_4X4", "DEFAULT_LOSSY_Q4_0")
+
+        if eff_lattice and align_32:
+            if (1.75 < bpw_max <= 2.8) or (b.mode == "ultra_compact" and bpw_max >= 2.0):
+                return _make_quant("nxq2_e8", CODEC_NXQ2_E8, "E8_LATTICE_NXQ2_E8")
+            if 2.8 < bpw_max <= 3.6:
+                return _make_quant("nxq_mix", CODEC_NXQ_MIX, "E8_LATTICE_NXQ_MIX")
 
         if bpw_max <= 1.75:
             if align_256:

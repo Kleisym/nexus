@@ -8,7 +8,8 @@ Subcommands:
   pack                  Pack safetensors/random weights into a GGUF v3 file.
   serve [--model <p>]   Launch HTTP/OpenAI-compatible server (via nexus.api).
   studio [--model <p>]  Launch server with embedded Studio UI (optional browser/preset).
-  quant-compare         Run live NXQ4_H/NXQ2_H/Q4_0/IQ4_NL/IQ2_XXS/BF16 benchmark.
+  quant-compare         Run live 9-format NXQ/GGML/BF16 quantization benchmark.
+  refutation            Run live 4-proof v46.0 Ceiling-Breaker refutation suite.
   worker [args...]      Launch cloud fabric worker node (via nexus.cloud).
   cloud-demo            Run local multi-tier coordinator/fabric demo.
   nexter-audit          Audit optional `nexus.nexter` control-plane & vault state.
@@ -389,7 +390,7 @@ def _cmd_quant_compare(args: argparse.Namespace) -> None:
 
     if str(args.format) == "table":
         hdr = (
-            f"{'Format':22s} | {'SQNR(dB)':>8s} | {'dQ4_0':>7s} | {'Cosine':>8s} | "
+            f"{'Format':28s} | {'SQNR(dB)':>8s} | {'dQ4_0':>7s} | {'Cosine':>8s} | "
             f"{'MaxErr':>8s} | {'BPW':>6s} | {'Total ms':>8s} | {'Kernel':>6s}"
         )
         sep = "-" * len(hdr)
@@ -403,13 +404,50 @@ def _cmd_quant_compare(args: argparse.Namespace) -> None:
         for row in result["formats"]:
             kern = "native" if row["native_accel"] else "numpy"
             lines.append(
-                f"{row['label']:22s} | {row['sqnr_db']:8.2f} | {row['delta_sqnr_vs_q4_0_db']:+7.2f} | "
+                f"{row['label']:28s} | {row['sqnr_db']:8.2f} | {row['delta_sqnr_vs_q4_0_db']:+7.2f} | "
                 f"{row['cosine']:8.5f} | {row['max_abs_error']:8.5f} | {row['bpw']:6.3f} | "
                 f"{row['total_ms']:8.2f} | {kern:>6s}"
             )
         print("\n".join(lines))
     else:
         print(json.dumps(result, indent=2))
+
+
+def _cmd_refutation(args: argparse.Namespace) -> None:
+    from .ui.refutation import run_refutation_suite
+
+    result = run_refutation_suite(seed=int(args.seed), quick=not bool(args.full))
+    if str(args.format) == "table":
+        verdict = "ALL PASSED" if result["all_passed"] else "FAILED"
+        hdr = f"{'Proof':24s} | {'Status':>6s} | {'Time ms':>8s} | {'Headline'}"
+        sep = "-" * (len(hdr) + 36)
+        lines = [
+            f"{VERSION_LABEL} Refutation Suite (seed={result['seed']}, quick={result['quick']}, total={result['total_ms']:.1f}ms) -> {verdict}",
+            sep,
+            hdr,
+            sep,
+        ]
+        for key, p in result["proofs"].items():
+            st = "PASS" if p.get("passed") else "FAIL"
+            ms = float(p.get("elapsed_ms", 0.0))
+            if key == "e8_vs_panter_dite":
+                hl = f"E8={p['nxq2_e8_db']:.2f}dB vs LM={p['lloyd_max_db']:.2f}dB ({p['delta_vs_lloyd_max_db']:+.2f}), H={p['nxq2_h_db']:.2f}dB"
+            elif key == "parseval_nxq_kv":
+                hl = f"bw={p['bandwidth_reduction_x']:.2f}x, xform={p['transform_reduction_x']:.0f}x, cos={p['attn_cosine']:.5f}, err={p['parseval_inner_product_max_err']:.2e}"
+            elif key == "tree_spec_kl0":
+                hl = f"KL={p['kl_divergence']:.1f}, match={p['exact_match_rate']:.3f}, flips={p['bit_flips']}, mode={p['certificate_mode']}"
+            elif key == "supercluster_fwht_e8":
+                e8m = p["modes"]["fwht_e8"]
+                dlm = p["modes"]["fwht_nxq4_delta"]
+                hl = f"e8={e8m['wire_ratio']:.2f}x/{e8m['cosine']:.4f}, delta={dlm['wire_ratio']:.2f}x/{dlm['cosine']:.4f}, mac_reject={p['tamper_rejected']}"
+            else:
+                hl = ""
+            lines.append(f"{key:24s} | {st:>6s} | {ms:8.2f} | {hl}")
+        print("\n".join(lines))
+    else:
+        print(json.dumps(result, indent=2))
+    if not result["all_passed"]:
+        sys.exit(1)
 
 
 def _add_server_args(p: argparse.ArgumentParser) -> None:
@@ -698,9 +736,14 @@ def main(argv: list[str] | None = None) -> None:
     p_qc.add_argument("--seed", type=int, default=42)
     p_qc.add_argument("--outlier-frac", type=float, default=0.01)
     p_qc.add_argument("--outlier-scale", type=float, default=15.0)
-    p_qc.add_argument("--formats", default="", help="Comma-separated format IDs (default: all 7)")
+    p_qc.add_argument("--formats", default="", help="Comma-separated format IDs (default: all 9)")
     p_qc.add_argument("--iters", type=int, default=3)
     p_qc.add_argument("--format", default="json", choices=["json", "table"])
+
+    p_rf = sub.add_parser("refutation", help="Run live 4-proof Ceiling-Breaker refutation suite")
+    p_rf.add_argument("--seed", type=int, default=46)
+    p_rf.add_argument("--full", action="store_true", help="Run full-size proofs instead of quick mode")
+    p_rf.add_argument("--format", default="json", choices=["json", "table"])
 
     sub.add_parser("worker", help="Launch cloud fabric worker")
     sub.add_parser("cloud-demo", help="Run local multi-tier cloud demo")
@@ -736,6 +779,8 @@ def main(argv: list[str] | None = None) -> None:
         _cmd_studio(args)
     elif args.cmd == "quant-compare":
         _cmd_quant_compare(args)
+    elif args.cmd == "refutation":
+        _cmd_refutation(args)
     elif args.cmd == "worker":
         _cmd_worker([])
     elif args.cmd == "cloud-demo":

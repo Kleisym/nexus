@@ -38,6 +38,8 @@ import numpy as np
 
 from .codecs import (
     CODEC_DELTA_BP,
+    CODEC_NXQ2_H,
+    CODEC_NXQ4_H,
     CODEC_RANS_LOHI,
     CODEC_RAW,
     CODEC_ZEXP_COMPACT,
@@ -57,9 +59,15 @@ from .codecs import (
     PROFILE_ULTRA,
     VALID_COMPRESSION_PROFILES,
     VALID_MODES,
+    _NXQ2_BLOCK_BYTES,
+    _NXQ2_CENTROIDS,
+    _NXQ4_BLOCK_BYTES,
+    _NXQ4_CENTROIDS,
+    _fwht32_f32,
     _get_core_lib,
     _get_ctypes_fn,
     _get_ffi,
+    _nxq_rademacher_signs,
     bf16_u16_to_f32,
     bf16_u16_to_f32_into,
     cert_prune_hierarchical,
@@ -70,6 +78,7 @@ from .codecs import (
     decode_mla_latent_page_bf16_u16,
     encode_kv_page,
     encode_mla_latent_page,
+    extract_nxq_raw_kv,
     f32_to_bf16_u16,
     normalize_kv_mode,
 )
@@ -82,7 +91,74 @@ TIER_L2_COMPRESSED = 2
 TIER_L3_DISK = 3
 
 # Exact C-ABI layout matching nexus_c_api.h NexusDiskPageDesc (32 bytes)
-_NATIVE_DISK_CODECS = frozenset((CODEC_RAW, CODEC_DELTA_BP, CODEC_RANS_LOHI, CODEC_ZEXP_COMPACT))
+_NATIVE_DISK_CODECS = frozenset(
+    (CODEC_RAW, CODEC_DELTA_BP, CODEC_RANS_LOHI, CODEC_ZEXP_COMPACT, CODEC_NXQ4_H, CODEC_NXQ2_H)
+)
+
+
+def _dequant_nxq_domain_only(raw_htr: np.ndarray, *, bits: int, enc_dim: int) -> np.ndarray:
+    """Dequantize NXQ4_H/NXQ2_H blocks in the Walsh-Hadamard domain (ZERO inverse FWHT)."""
+    H, T, _row_bytes = int(raw_htr.shape[0]), int(raw_htr.shape[1]), int(raw_htr.shape[2])
+    n_groups = enc_dim // 32
+    blk_bytes = _NXQ4_BLOCK_BYTES if bits == 4 else _NXQ2_BLOCK_BYTES
+    centroids = _NXQ4_CENTROIDS if bits == 4 else _NXQ2_CENTROIDS
+    n_blocks = H * T * n_groups
+    raw = np.ascontiguousarray(raw_htr, dtype=np.uint8).reshape(n_blocks, blk_bytes)
+    d = np.ascontiguousarray(raw[:, :2]).view("<f2").reshape(n_blocks).astype(np.float32)
+    qs = raw[:, 2:]
+    if bits == 4:
+        q = np.concatenate([qs & np.uint8(0x0F), qs >> np.uint8(4)], axis=1)
+    else:
+        q = np.concatenate(
+            [
+                qs & np.uint8(0x03),
+                (qs >> np.uint8(2)) & np.uint8(0x03),
+                (qs >> np.uint8(4)) & np.uint8(0x03),
+                (qs >> np.uint8(6)) & np.uint8(0x03),
+            ],
+            axis=1,
+        )
+    return (centroids[q] * d[:, None]).reshape(H, T, enc_dim)
+
+
+def _parseval_nxq_attend_np(
+    q_hqd: np.ndarray,
+    k_raw_htr: np.ndarray,
+    v_raw_htr: np.ndarray,
+    *,
+    bits: int,
+    enc_dim: int,
+    num_kv_heads: int,
+    scale: float,
+    causal: bool,
+    q_positions: list[int],
+    token_positions: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Exact Parseval-domain attention: transform Q once, attend in FWHT-32 domain, transform O once."""
+    H_q, Q, D = int(q_hqd.shape[0]), int(q_hqd.shape[1]), int(q_hqd.shape[2])
+    signs = _nxq_rademacher_signs(enc_dim)
+    q_hat = _fwht32_f32((np.ascontiguousarray(q_hqd, dtype=np.float32) * signs).reshape(-1, 32)).reshape(
+        H_q, Q, enc_dim
+    )
+    k_hat = _dequant_nxq_domain_only(k_raw_htr, bits=bits, enc_dim=enc_dim)
+    v_hat = _dequant_nxq_domain_only(v_raw_htr, bits=bits, enc_dim=enc_dim)
+    g_sz = max(1, H_q // num_kv_heads)
+    out_hat = np.zeros((H_q, Q, enc_dim), dtype=np.float32)
+    for hh in range(H_q):
+        kvh = min(hh // g_sz, num_kv_heads - 1) if (H_q % num_kv_heads == 0) else min(hh, num_kv_heads - 1)
+        scores = (q_hat[hh].astype(np.float64) @ k_hat[kvh].astype(np.float64).T) * float(scale)
+        if causal and token_positions is not None:
+            for qi in range(Q):
+                scores[qi] = np.where(token_positions <= q_positions[qi], scores[qi], -np.inf)
+        m = np.max(scores, axis=-1, keepdims=True)
+        valid = np.isfinite(m[:, 0])
+        safe_m = np.where(valid[:, None], m, 0.0)
+        w = np.exp(scores - safe_m)
+        w = np.where(valid[:, None], w, 0.0)
+        denom = np.maximum(np.sum(w, axis=-1, keepdims=True), 1e-300)
+        out_hat[hh] = ((w / denom) @ v_hat[kvh].astype(np.float64)).astype(np.float32)
+    o_f32 = _fwht32_f32(out_hat.reshape(-1, 32)).reshape(H_q, Q, enc_dim) * signs
+    return np.ascontiguousarray(o_f32[..., :D], dtype=np.float32)
 
 
 class _NexusDiskPageDescC(ctypes.Structure):
@@ -1346,6 +1422,8 @@ class DiskContextStore:
         self.total_attention_calls: int = 0
         self.streaming_batches_executed: int = 0
         self.native_attn_hits: int = 0
+        self.parseval_attn_hits: int = 0
+        self.parseval_domain_used: bool = False
         self.hierarchical_prune_calls: int = 0
         self.last_sb_kept: int = 0
         self._pinned_prefix_hashes: list[bytes] = []
@@ -1480,7 +1558,7 @@ class DiskContextStore:
                 arr[idx]["codec_id"] = rec.codec_id
                 arr[idx]["flags"] = 1  # bit0: verify 40B KV29 header CRC32
                 arr[idx]["_pad"] = 0
-            if rec.mode_id not in (1, 7) or rec.codec_id not in _NATIVE_DISK_CODECS:
+            if rec.mode_id not in (1, 7, 8, 9) or rec.codec_id not in _NATIVE_DISK_CODECS:
                 all_nat = False
 
         self._desc_cache_epoch = epoch
@@ -3106,6 +3184,268 @@ class DiskContextStore:
                 return None
             return None
 
+    def _try_native_disk_nxq_parseval_attend_f32(
+        self,
+        q_hqd: np.ndarray,
+        q_positions: list[int],
+        sorted_union: list[int],
+        scale: float,
+        causal: bool,
+    ) -> Optional[np.ndarray]:
+        """Try direct native disk slab streaming for NXQ4_KV (mode 8) / NXQ2_KV (mode 9)."""
+        if self.mode not in (MODE_NXQ4_KV, MODE_NXQ2_KV) or (self.head_dim % 32) != 0:
+            return None
+        if not sorted_union:
+            return None
+        lib = _get_core_lib()
+        if lib is None or not hasattr(lib, "nexus_disk_kv_attend_nxq_parseval_f32"):
+            return None
+        if self.config.ram_pages > 0 or self._l2_budget_bytes > 0:
+            for pi in sorted_union:
+                pid = int(self._meta.page_ids[pi])
+                if pid in self._l1 or pid in self._l2:
+                    return None
+        desc_all = self._sync_desc_cache(use_64=True)
+        if desc_all is None:
+            return None
+        idx_arr = np.asarray(sorted_union, dtype=np.int64)
+        desc_view = np.ascontiguousarray(desc_all[idx_arr])
+        exp_mid = 8 if self.mode == MODE_NXQ4_KV else 9
+        exp_cid = CODEC_NXQ4_H if self.mode == MODE_NXQ4_KV else CODEC_NXQ2_H
+        if not bool(np.all((desc_view["mode_id"] == exp_mid) & (desc_view["codec_id"] == exp_cid))):
+            return None
+        c_fn = _get_ctypes_fn(
+            lib,
+            "nexus_disk_kv_attend_nxq_parseval_f32",
+            ctypes.c_int32,
+            _DISK_ATTEND_ARGTYPES,
+        )
+        if c_fn is None:
+            return None
+        n_p = int(desc_view.shape[0])
+        H_q, Q, D = int(q_hqd.shape[0]), int(q_hqd.shape[1]), int(q_hqd.shape[2])
+        q_c = np.ascontiguousarray(q_hqd, dtype=np.float32)
+        q_pos_arr = np.ascontiguousarray(q_positions, dtype=np.int64) if causal else None
+        out_arr = np.empty((H_q, Q, D), dtype=np.float32)
+        bytes_read = ctypes.c_uint64(0)
+        crc_checks = ctypes.c_uint64(0)
+        crc_fail_page = ctypes.c_uint64(0)
+        with self.vault.reader_guard():
+            slab_h = self.vault.get_native_slab_handle()
+            if not slab_h:
+                return None
+            rc = int(
+                c_fn(
+                    slab_h,
+                    desc_view.ctypes.data,
+                    n_p,
+                    q_c.ctypes.data,
+                    q_pos_arr.ctypes.data if q_pos_arr is not None else 0,
+                    H_q,
+                    self.num_kv_heads,
+                    Q,
+                    D,
+                    ctypes.c_float(scale),
+                    1 if causal else 0,
+                    out_arr.ctypes.data,
+                    ctypes.byref(bytes_read),
+                    ctypes.byref(crc_checks),
+                    ctypes.byref(crc_fail_page),
+                )
+            )
+        if rc == 0:
+            b_read = int(bytes_read.value)
+            c_chk = int(crc_checks.value)
+            self.pages_read_from_disk += n_p
+            self.bytes_read_from_disk += b_read
+            self.vault.reads_total += n_p
+            self.vault.bytes_read += b_read
+            self.vault.crc32_checks += c_chk
+            self.native_attn_hits += 1
+            return out_arr
+        return None
+
+    def _try_nxq_parseval_streaming(
+        self,
+        q_hqd: np.ndarray,
+        sorted_u: list[int],
+        q_positions: list[int],
+        scale: float,
+        causal: bool,
+    ) -> Optional[np.ndarray]:
+        """Zero-dequant Parseval streaming path for NXQ4_KV / NXQ2_KV sealed pages."""
+        if self.mode not in (MODE_NXQ4_KV, MODE_NXQ2_KV) or not sorted_u:
+            return None
+        H_q, Q, D = int(q_hqd.shape[0]), int(q_hqd.shape[1]), int(q_hqd.shape[2])
+        if (D % 32) != 0:
+            return None
+        bits = 4 if self.mode == MODE_NXQ4_KV else 2
+        exp_cid = CODEC_NXQ4_H if bits == 4 else CODEC_NXQ2_H
+
+        disk_out = self._try_native_disk_nxq_parseval_attend_f32(
+            q_hqd, q_positions, sorted_u, scale, causal
+        )
+        if disk_out is not None:
+            return disk_out
+
+        if self.config.ram_pages > 0:
+            for pi in sorted_u:
+                if self._meta.page_ids_list[pi] in self._l1:
+                    return None
+
+        k_slices: list[np.ndarray] = []
+        v_slices: list[np.ndarray] = []
+        pos_parts: list[np.ndarray] = []
+        disk_needed: list[tuple[int, int]] = []
+        raw_by_pi: dict[int, tuple[np.ndarray, np.ndarray, int, int]] = {}
+
+        for pi in sorted_u:
+            pid = self._meta.page_ids_list[pi]
+            if self._l2_budget_bytes > 0 and pid in self._l2:
+                codec_id, payload, crc32, n_tok, _mid = self._l2[pid]
+                if codec_id != exp_cid:
+                    return None
+                self._l2.move_to_end(pid)
+                self.pages_read_from_l2 += 1
+                k_raw, v_raw, enc_dim = extract_nxq_raw_kv(
+                    codec_id, payload, n_tok, self.num_kv_heads, D, expected_crc32=crc32
+                )
+                if enc_dim != D:
+                    return None
+                raw_by_pi[pi] = (k_raw, v_raw, int(self._meta.page_start_tok[pi]), int(n_tok))
+            else:
+                disk_needed.append((pi, pid))
+
+        if disk_needed:
+            frames = self.vault.read_pages_batch([pid for _pi, pid in disk_needed])
+            for (pi, _pid), frame in zip(disk_needed, frames):
+                if frame.codec_id != exp_cid:
+                    return None
+                self.pages_read_from_disk += 1
+                self.bytes_read_from_disk += frame.physical_bytes
+                k_raw, v_raw, enc_dim = extract_nxq_raw_kv(
+                    frame.codec_id,
+                    frame.payload,
+                    frame.num_tokens,
+                    frame.num_kv_heads,
+                    frame.head_dim,
+                    expected_crc32=None,
+                )
+                if enc_dim != D:
+                    return None
+                raw_by_pi[pi] = (
+                    k_raw,
+                    v_raw,
+                    int(self._meta.page_start_tok[pi]),
+                    int(frame.num_tokens),
+                )
+
+        for pi in sorted_u:
+            kr, vr, st_tok, n_tok = raw_by_pi[pi]
+            k_slices.append(kr)
+            v_slices.append(vr)
+            if causal:
+                pos_parts.append(np.arange(st_tok, st_tok + n_tok, dtype=np.int64))
+
+        k_all = np.ascontiguousarray(np.concatenate(k_slices, axis=1), dtype=np.uint8)
+        v_all = np.ascontiguousarray(np.concatenate(v_slices, axis=1), dtype=np.uint8)
+        tok_pos = np.concatenate(pos_parts, axis=0) if (causal and pos_parts) else None
+        t_tot = int(k_all.shape[1])
+
+        if not causal:
+            lib = _get_core_lib()
+            c_pf = (
+                _get_ctypes_fn(
+                    lib,
+                    "nexus_kv_attend_nxq_parseval_f32",
+                    ctypes.c_int32,
+                    [
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                        ctypes.c_uint32,
+                        ctypes.c_uint32,
+                        ctypes.c_uint32,
+                        ctypes.c_int32,
+                        ctypes.c_int32,
+                        ctypes.c_float,
+                        ctypes.c_void_p,
+                    ],
+                )
+                if lib is not None and hasattr(lib, "nexus_kv_attend_nxq_parseval_f32")
+                else None
+            )
+            if c_pf is not None:
+                g_sz = max(1, H_q // self.num_kv_heads)
+                out_arr = np.empty((H_q, Q, D), dtype=np.float32)
+                ok_all = True
+                for hh in range(H_q):
+                    kvh = hh // g_sz
+                    k_h = np.ascontiguousarray(k_all[kvh], dtype=np.uint8)
+                    v_h = np.ascontiguousarray(v_all[kvh], dtype=np.uint8)
+                    for qi in range(Q):
+                        q_v = np.ascontiguousarray(q_hqd[hh, qi], dtype=np.float32)
+                        out_v = out_arr[hh, qi]
+                        rc = int(
+                            c_pf(
+                                q_v.ctypes.data,
+                                k_h.ctypes.data,
+                                v_h.ctypes.data,
+                                t_tot,
+                                D,
+                                D,
+                                bits,
+                                1,
+                                ctypes.c_float(scale),
+                                out_v.ctypes.data,
+                            )
+                        )
+                        if rc != 0:
+                            ok_all = False
+                            break
+                    if not ok_all:
+                        break
+                if ok_all:
+                    self.native_attn_hits += 1
+                    return out_arr
+
+            ffi = _get_ffi()
+            parseval_fn = getattr(ffi, "kv_attend_nxq_parseval_f32", None) if ffi is not None else None
+            if callable(parseval_fn) and lib is None:
+                try:
+                    g_sz = max(1, H_q // self.num_kv_heads)
+                    out_arr = np.empty((H_q, Q, D), dtype=np.float32)
+                    for hh in range(H_q):
+                        kvh = hh // g_sz
+                        for qi in range(Q):
+                            out_arr[hh, qi] = parseval_fn(
+                                q_hqd[hh, qi],
+                                k_all[kvh],
+                                v_all[kvh],
+                                head_dim=D,
+                                enc_dim=D,
+                                nxq_bits=bits,
+                                use_rademacher=True,
+                                inv_sqrt_d=float(scale),
+                            )
+                    return out_arr
+                except Exception:
+                    pass
+
+        self.streaming_batches_executed += 1
+        return _parseval_nxq_attend_np(
+            q_hqd,
+            k_all,
+            v_all,
+            bits=bits,
+            enc_dim=D,
+            num_kv_heads=self.num_kv_heads,
+            scale=scale,
+            causal=causal,
+            q_positions=q_positions,
+            token_positions=tok_pos,
+        )
+
     # ------------------------------------------------------------------
     # Double-buffered O(1)-RAM Flash-Paged Streaming Attention
     # ------------------------------------------------------------------
@@ -3155,6 +3495,7 @@ class DiskContextStore:
         has_tail = self._tail_tokens > 0
         total_pages = n_sealed + (1 if has_tail else 0)
         if self._num_tokens == 0 or total_pages == 0:
+            self.parseval_domain_used = False
             return np.zeros_like(q_in, dtype=np.float32), self._build_attn_stats(
                 total_pages=0,
                 kept_pages=0,
@@ -3162,6 +3503,7 @@ class DiskContextStore:
                 call_total_cand=0,
                 do_prune=do_prune,
                 eps=eps,
+                parseval_domain_used=False,
             )
 
         # Fast-path for zero-RAM non-causal unpruned attention: skips list(range)/set/L1/L2 churn
@@ -3408,6 +3750,7 @@ class DiskContextStore:
                     else:
                         out = native_out
                     avg_kept = int(round(call_kept_sum / max(1, call_kept_cnt)))
+                    self.parseval_domain_used = False
                     return out, self._build_attn_stats(
                         total_pages=total_pages,
                         kept_pages=avg_kept,
@@ -3415,6 +3758,44 @@ class DiskContextStore:
                         call_total_cand=call_total_cand,
                         do_prune=do_prune,
                         eps=eps,
+                        parseval_domain_used=False,
+                    )
+
+        # Zero-dequant Parseval streaming path for NXQ4_KV / NXQ2_KV sealed pages
+        if (
+            not has_tail
+            and global_union
+            and self.mode in (MODE_NXQ4_KV, MODE_NXQ2_KV)
+            and (H_q % self.num_kv_heads == 0)
+        ):
+            sorted_u = sorted(global_union)
+            is_homogeneous = all(
+                len(kset) == len(global_union)
+                for ks in per_kv_keep.values()
+                for kset in ks.values()
+            )
+            if is_homogeneous:
+                parseval_out = self._try_nxq_parseval_streaming(
+                    q_hqd, sorted_u, q_positions, scale, causal
+                )
+                if parseval_out is not None:
+                    self.parseval_attn_hits += 1
+                    self.parseval_domain_used = True
+                    if orig_ndim == 1:
+                        out = parseval_out[0, 0]
+                    elif orig_ndim == 2:
+                        out = parseval_out[:, 0, :]
+                    else:
+                        out = parseval_out
+                    avg_kept = int(round(call_kept_sum / max(1, call_kept_cnt)))
+                    return out, self._build_attn_stats(
+                        total_pages=total_pages,
+                        kept_pages=avg_kept,
+                        pruned_pages=call_pruned,
+                        call_total_cand=call_total_cand,
+                        do_prune=do_prune,
+                        eps=eps,
+                        parseval_domain_used=True,
                     )
 
         # Python double-buffered O(1)-RAM FlashAttention-2 streaming:
@@ -3498,6 +3879,7 @@ class DiskContextStore:
             out = out_hqd
 
         avg_kept = int(round(call_kept_sum / max(1, call_kept_cnt)))
+        self.parseval_domain_used = False
         return out, self._build_attn_stats(
             total_pages=total_pages,
             kept_pages=avg_kept,
@@ -3505,6 +3887,7 @@ class DiskContextStore:
             call_total_cand=call_total_cand,
             do_prune=do_prune,
             eps=eps,
+            parseval_domain_used=False,
         )
 
     def _accum_batch_all_heads(
@@ -3566,6 +3949,7 @@ class DiskContextStore:
         call_total_cand: int,
         do_prune: bool,
         eps: float,
+        parseval_domain_used: bool = False,
     ) -> dict[str, Any]:
         call_bypass = (
             100.0 * float(pruned_pages) / float(max(1, call_total_cand))
@@ -3582,6 +3966,8 @@ class DiskContextStore:
             "ram_pages": self.config.ram_pages,
             "ram_resident_pages": len(self._l1),
             "cert_prune_used": bool(do_prune and eps > 0.0),
+            "parseval_domain_used": bool(parseval_domain_used),
+            "parseval_attn_hits": self.parseval_attn_hits,
             "pages_pruned_before_disk": self.pages_pruned_before_disk,
             "pages_read_from_disk": self.pages_read_from_disk,
             "bytes_read_from_disk": self.bytes_read_from_disk,
@@ -3889,6 +4275,8 @@ class DiskContextStore:
             "total_attention_calls": self.total_attention_calls,
             "streaming_batches_executed": self.streaming_batches_executed,
             "native_attn_hits": self.native_attn_hits,
+            "parseval_attn_hits": self.parseval_attn_hits,
+            "parseval_domain_used": self.parseval_domain_used,
             "hierarchical_prune_calls": self.hierarchical_prune_calls,
             "crc32_checks": vstats["crc32_checks"],
             "crc32_failures": vstats["crc32_failures"],

@@ -1,4 +1,4 @@
-"""NEXUS v45.0 HYPERNOVA — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v46.0 TRANSCENDENCE — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -110,6 +110,16 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "NexusLosslessQuantDrafter": (".core.quant_spec", "NexusLosslessQuantDrafter"),
     "render_studio_html": (".ui", "render_studio_html"),
     "run_quant_comparison": (".ui", "run_quant_comparison"),
+    # v46.0 TRANSCENDENCE lazy exports
+    "NEXUS_QTYPE_NXQ2_E8": (".native_ffi", "NEXUS_QTYPE_NXQ2_E8"),
+    "NEXUS_QTYPE_NXQ_MIX": (".native_ffi", "NEXUS_QTYPE_NXQ_MIX"),
+    "NxqMixMatrix": (".native_ffi", "NxqMixMatrix"),
+    "kv_attend_nxq_parseval_f32": (".native_ffi", "kv_attend_nxq_parseval_f32"),
+    "kv_paged_attend_nxq_parseval_f32": (".native_ffi", "kv_paged_attend_nxq_parseval_f32"),
+    "NxqTreeSpecDrafter": (".core.quant_spec", "NxqTreeSpecDrafter"),
+    "CODEC_NXQ2_E8": (".nexter", "CODEC_NXQ2_E8"),
+    "CODEC_NXQ_MIX": (".nexter", "CODEC_NXQ_MIX"),
+    "run_refutation_suite": (".ui", "run_refutation_suite"),
 }
 
 
@@ -240,4 +250,14 @@ __all__ = [
     "NexusLosslessQuantDrafter",
     "render_studio_html",
     "run_quant_comparison",
+    # v46.0 TRANSCENDENCE exports
+    "NEXUS_QTYPE_NXQ2_E8",
+    "NEXUS_QTYPE_NXQ_MIX",
+    "NxqMixMatrix",
+    "kv_attend_nxq_parseval_f32",
+    "kv_paged_attend_nxq_parseval_f32",
+    "NxqTreeSpecDrafter",
+    "CODEC_NXQ2_E8",
+    "CODEC_NXQ_MIX",
+    "run_refutation_suite",
 ]

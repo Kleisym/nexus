@@ -1,4 +1,4 @@
-"""Command-line interface for standalone ``disk_context`` (NEXUS v45.0 HYPERNOVA).
+"""Command-line interface for standalone ``disk_context`` (NEXUS v46.0 TRANSCENDENCE).
 
 Subcommands:
   - ``info``          : Show capabilities, codecs, presets, and optional packages.
@@ -73,7 +73,7 @@ from .lba_vault import (
 )
 from .radix_tree import RADIX_FILENAME, DiskPrefixRadixTree
 
-PACKAGE_VERSION = "45.0.0"
+PACKAGE_VERSION = "46.0.0"
 
 
 # ---------------------------------------------------------------------------
@@ -1064,7 +1064,7 @@ def cmd_demo_zero_ram(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="disk_context",
-        description="Standalone Zero-RAM Disk Context Offloader (NEXUS v45.0 HYPERNOVA)",
+        description="Standalone Zero-RAM Disk Context Offloader (NEXUS v46.0 TRANSCENDENCE)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

@@ -593,9 +593,10 @@ def accelerate(
         eff_quant_draft_prec = "nxq2_h"
     elif isinstance(quant_draft, str) and quant_draft.strip().lower() not in ("", "none", "false", "off"):
         eff_quant_draft_prec = quant_draft.strip().lower()
-        if eff_quant_draft_prec not in ("nxq2_h", "nxq4_h"):
+        if eff_quant_draft_prec not in ("nxq2_h", "nxq4_h", "nxq2_e8", "nxq_mix"):
             raise ValueError(
-                f"Unsupported quant_draft precision {quant_draft!r}; choose 'nxq2_h', 'nxq4_h', True, False, or None"
+                f"Unsupported quant_draft precision {quant_draft!r}; "
+                "choose 'nxq2_h', 'nxq4_h', 'nxq2_e8', 'nxq_mix', True, False, or None"
             )
     eff_quant_draft_k = max(1, int(quant_draft_k))
 

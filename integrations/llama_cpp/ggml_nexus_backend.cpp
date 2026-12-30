@@ -113,6 +113,7 @@ inline bool type_block_info(int32_t t, uint32_t& block_elems, uint32_t& block_by
         case NEXUS_GGML_TYPE_IQ4_XS:   block_elems = 256u; block_bytes = 136u; return true;
         case NEXUS_GGML_TYPE_NXQ4_H:   block_elems = 32u;  block_bytes = 18u;  return true;
         case NEXUS_GGML_TYPE_NXQ2_H:   block_elems = 32u;  block_bytes = 10u;  return true;
+        case NEXUS_GGML_TYPE_NXQ2_E8:  block_elems = 32u;  block_bytes = 10u;  return true;
         default:                       block_elems = 0u;   block_bytes = 0u;   return false;
     }
 }
@@ -2451,6 +2452,7 @@ static const struct ggml_backend_feature* nexus_proc_get_features(ggml_backend_r
         { "NEXUS_DISK_MLA",   "1" },
         { "NEXUS_PAGED_KV",   "1" },
         { "NEXUS_NXQ_H",      "1" },
+        { "NEXUS_E8_LATTICE", "1" },
         { nullptr,            nullptr },
     };
     s_features[0].value = nexus_isa_name();

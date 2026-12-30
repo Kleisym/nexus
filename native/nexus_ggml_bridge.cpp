@@ -538,6 +538,7 @@ inline uint32_t ggml_type_k_align(int32_t ggml_w_type) noexcept {
         case NEXUS_GGML_TYPE_Q8_0:
         case NEXUS_GGML_TYPE_NXQ4_H:
         case NEXUS_GGML_TYPE_NXQ2_H:
+        case NEXUS_GGML_TYPE_NXQ2_E8:
             return 32u;
         case NEXUS_GGML_TYPE_Q4_K:
         case NEXUS_GGML_TYPE_Q6_K:
@@ -978,6 +979,7 @@ NEXUS_API int32_t nexus_ggml_try_mul_mat_f32(
         case NEXUS_GGML_TYPE_IQ4_XS:
         case NEXUS_GGML_TYPE_NXQ4_H:
         case NEXUS_GGML_TYPE_NXQ2_H:
+        case NEXUS_GGML_TYPE_NXQ2_E8:
             rc = nexus_quant_gemm_f32(
                 ggml_w_type, static_cast<const uint8_t*>(w_data), N, K, x_f32, y_f32, M);
             break;
@@ -1505,7 +1507,8 @@ NEXUS_API int32_t nexus_ggml_try_moe_grouped_f32(
     const uint32_t align_k = ggml_type_k_align(ggml_w_type);
     if (align_k == 0u ||
         ggml_w_type == NEXUS_GGML_TYPE_NXQ4_H ||
-        ggml_w_type == NEXUS_GGML_TYPE_NXQ2_H) {
+        ggml_w_type == NEXUS_GGML_TYPE_NXQ2_H ||
+        ggml_w_type == NEXUS_GGML_TYPE_NXQ2_E8) {
         return 0;
     }
     if (hidden == 0u || inter == 0u || (hidden % align_k) != 0u || (inter % align_k) != 0u) {
@@ -2017,7 +2020,9 @@ NEXUS_API int32_t nexus_ggml_try_mul_mat_nxq_f32(
     const float* x_unrot_or_null,
     float* y_f32
 ) {
-    if (ggml_w_type != NEXUS_GGML_TYPE_NXQ4_H && ggml_w_type != NEXUS_GGML_TYPE_NXQ2_H) {
+    if (ggml_w_type != NEXUS_GGML_TYPE_NXQ4_H &&
+        ggml_w_type != NEXUS_GGML_TYPE_NXQ2_H &&
+        ggml_w_type != NEXUS_GGML_TYPE_NXQ2_E8) {
         return 0;
     }
     if (!w_data || !x_f32 || !y_f32 || N == 0u || K == 0u || M == 0u) {
@@ -2026,13 +2031,20 @@ NEXUS_API int32_t nexus_ggml_try_mul_mat_nxq_f32(
     if ((K % 32u) != 0u) {
         return 0;
     }
-    const int32_t rc = (ggml_w_type == NEXUS_GGML_TYPE_NXQ4_H)
-        ? nexus_nxq4_h_gemm_f32(
-            static_cast<const uint8_t*>(w_data), N, K, x_f32, M,
-            x_is_rotated, outliers_or_null, x_unrot_or_null, y_f32)
-        : nexus_nxq2_h_gemm_f32(
+    int32_t rc = 0;
+    if (ggml_w_type == NEXUS_GGML_TYPE_NXQ4_H) {
+        rc = nexus_nxq4_h_gemm_f32(
             static_cast<const uint8_t*>(w_data), N, K, x_f32, M,
             x_is_rotated, outliers_or_null, x_unrot_or_null, y_f32);
+    } else if (ggml_w_type == NEXUS_GGML_TYPE_NXQ2_H) {
+        rc = nexus_nxq2_h_gemm_f32(
+            static_cast<const uint8_t*>(w_data), N, K, x_f32, M,
+            x_is_rotated, outliers_or_null, x_unrot_or_null, y_f32);
+    } else {
+        rc = nexus_nxq2_e8_gemm_f32(
+            static_cast<const uint8_t*>(w_data), N, K, x_f32, M,
+            x_is_rotated, outliers_or_null, x_unrot_or_null, y_f32);
+    }
     return (rc < 0) ? rc : 1;
 }
 
