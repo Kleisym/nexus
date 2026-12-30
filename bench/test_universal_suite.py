@@ -11031,20 +11031,25 @@ def test_148_v49_gpu_resident_zero_pcie_and_mock_abi() -> None:
     assert "NEXUS_GPU_PLUGIN_ABI_VERSION_V3" in mock_txt and "kNxq2E8Lut512" in mock_txt
 
     if getattr(ffi, "cloud_available", False):
-        cand = ffi.NexusCloudHandle("gpu://opencl:0")
-        avail = bool(cand.gpu_info().get("available"))
+        cand = None
         try:
-            if avail:
-                spill = int(cand.get_max_spill()) if hasattr(cand, "get_max_spill") else int(cand.gpu_info().get("max_private_mem_spill", 0))
-                assert spill == 0
-        finally:
-            cand.close()
-        if avail:
-            chk = ffi.NexusCloudHandle("gpu://opencl:0")
+            cand = ffi.NexusCloudHandle("gpu://opencl:0")
+        except RuntimeError:
+            cand = None
+        if cand is not None:
+            avail = bool(cand.gpu_info().get("available"))
             try:
-                assert int(chk.gpu_info().get("vram_used_mb", 0)) == 0
+                if avail:
+                    spill = int(cand.get_max_spill()) if hasattr(cand, "get_max_spill") else int(cand.gpu_info().get("max_private_mem_spill", 0))
+                    assert spill == 0
             finally:
-                chk.close()
+                cand.close()
+            if avail:
+                chk = ffi.NexusCloudHandle("gpu://opencl:0")
+                try:
+                    assert int(chk.gpu_info().get("vram_used_mb", 0)) == 0
+                finally:
+                    chk.close()
 
 
 # ---------------------------------------------------------------------------

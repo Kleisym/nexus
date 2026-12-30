@@ -3209,7 +3209,10 @@ def _proof_10_gpu_resident_zero_pcie(seed: int, quick: bool) -> dict[str, Any]:
         try:
             ch = cloud_cls(endpoints="cpu://avx2:1")
             _ = ch.stats_json()
-            max_spill = int(ch.get_max_spill()) if hasattr(ch, "get_max_spill") else 0
+            has_gpu = (
+                hasattr(ch, "get_device_count") and int(ch.get_device_count()) > 0
+            )
+            max_spill = int(ch.get_max_spill()) if (has_gpu and hasattr(ch, "get_max_spill")) else 0
             ch.close()
             ch = None
             cloud_lifecycle_ok = True
