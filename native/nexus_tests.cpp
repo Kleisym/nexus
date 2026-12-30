@@ -8639,6 +8639,715 @@ static int test_v49_sovereign() {
     return 0;
 }
 
+static int test_v50_apex() {
+    auto sm_next = [](uint64_t& st) -> uint64_t {
+        st += 0x9E3779B97F4A7C15ull;
+        uint64_t z = st;
+        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31u);
+    };
+    auto sm_gauss = [&](uint64_t& st, float std_dev) -> float {
+        const double u1 = (std::max)((static_cast<double>(sm_next(st) >> 11u) + 0.5) * (1.0 / 9007199254740992.0), 1e-12);
+        const double u2 = (static_cast<double>(sm_next(st) >> 11u) + 0.5) * (1.0 / 9007199254740992.0);
+        return static_cast<float>(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.28318530717958647692 * u2) * std_dev);
+    };
+    auto f16_to_f32_ref = [](uint16_t h) -> float {
+        const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
+        const uint32_t exp  = (h >> 10u) & 0x1Fu;
+        const uint32_t mant = h & 0x03FFu;
+        uint32_t bits = 0u;
+        if (exp == 0u) {
+            if (mant == 0u) {
+                bits = sign;
+            } else {
+                uint32_t m = mant;
+                int32_t e = -14;
+                while ((m & 0x0400u) == 0u) { m <<= 1u; --e; }
+                bits = sign | (static_cast<uint32_t>(e + 127) << 23u) | ((m & 0x03FFu) << 13u);
+            }
+        } else if (exp == 31u) {
+            bits = sign | 0x7F800000u | (mant << 13u);
+        } else {
+            bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+        }
+        float f = 0.0f;
+        std::memcpy(&f, &bits, 4u);
+        return f;
+    };
+    auto silu_ref = [](float x) -> float {
+        const float xc = (std::max)(-60.0f, (std::min)(60.0f, x));
+        return x / (1.0f + std::exp(-xc));
+    };
+    auto gelu_ref = [](float x) -> float {
+        return 0.5f * x * (1.0f + std::erf(x * 0.7071067811865475244f));
+    };
+    auto sigmoid_ref = [](float x) -> float {
+        const float xc = (std::max)(-40.0f, (std::min)(40.0f, x));
+        return 1.0f / (1.0f + std::exp(-xc));
+    };
+    auto make_wv = [](int32_t qt, const void* ptr, uint64_t nb, uint32_t r, uint32_t c) -> NexusWeightView {
+        NexusWeightView v{};
+        v.qtype = qt; v.rows = r; v.cols = c; v.data = ptr; v.nbytes = nb; v.outliers_or_null = nullptr;
+        return v;
+    };
+    auto make_wv3d = [](int32_t qt, const void* ptr, uint64_t nb, uint32_t E, uint32_t r, uint32_t c, uint64_t stride) -> NexusWeight3DView {
+        NexusWeight3DView v{};
+        v.qtype = qt; v.num_experts = E; v.rows = r; v.cols = c;
+        v.expert_stride_bytes = stride; v.data = ptr; v.nbytes = nb;
+        return v;
+    };
+    auto all_finite = [](const std::vector<float>& v) -> bool {
+        for (float x : v) if (!std::isfinite(x)) return false;
+        return true;
+    };
+    auto ref_q5k_dequant = [&](const uint8_t* src, uint32_t rows, uint32_t cols, std::vector<float>& out) {
+        out.resize(static_cast<size_t>(rows) * cols);
+        const uint32_t nb = cols / 256u;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const uint8_t* blk = src + (static_cast<size_t>(r) * nb + b) * 176u;
+                uint16_t dh = 0u, dmh = 0u;
+                std::memcpy(&dh, blk, 2u);
+                std::memcpy(&dmh, blk + 2u, 2u);
+                const float d = f16_to_f32_ref(dh);
+                const float dmin = f16_to_f32_ref(dmh);
+                const uint8_t* sc = blk + 4u;
+                const uint8_t* qh = blk + 16u;
+                const uint8_t* ql = blk + 48u;
+                float* dst = out.data() + static_cast<size_t>(r) * cols + static_cast<size_t>(b) * 256u;
+                auto get_sm = [&](int j, uint8_t& s_out, uint8_t& m_out) {
+                    if (j < 4) {
+                        s_out = sc[j] & 63u;
+                        m_out = sc[j + 4] & 63u;
+                    } else {
+                        s_out = static_cast<uint8_t>((sc[j + 4] & 0x0Fu) | ((sc[j - 4] >> 6u) << 4u));
+                        m_out = static_cast<uint8_t>((sc[j + 4] >> 4u) | ((sc[j] >> 6u) << 4u));
+                    }
+                };
+                int is = 0;
+                uint8_t u1 = 1u, u2 = 2u;
+                for (int j = 0; j < 256; j += 64) {
+                    uint8_t s0 = 0u, m0 = 0u, s1 = 0u, m1 = 0u;
+                    get_sm(is + 0, s0, m0);
+                    get_sm(is + 1, s1, m1);
+                    const float d1 = d * static_cast<float>(s0), mn1 = dmin * static_cast<float>(m0);
+                    const float d2 = d * static_cast<float>(s1), mn2 = dmin * static_cast<float>(m1);
+                    for (int l = 0; l < 32; ++l) {
+                        const uint8_t qlo = ql[l] & 0x0Fu;
+                        const uint8_t qhi = (qh[l] & u1) ? 16u : 0u;
+                        dst[j + l] = d1 * static_cast<float>(qlo + qhi) - mn1;
+                    }
+                    for (int l = 0; l < 32; ++l) {
+                        const uint8_t qlo = ql[l] >> 4u;
+                        const uint8_t qhi = (qh[l] & u2) ? 16u : 0u;
+                        dst[j + 32 + l] = d2 * static_cast<float>(qlo + qhi) - mn2;
+                    }
+                    ql += 32;
+                    is += 2;
+                    u1 = static_cast<uint8_t>(u1 << 2u);
+                    u2 = static_cast<uint8_t>(u2 << 2u);
+                }
+            }
+        }
+    };
+    auto ref_iq4nl_dequant = [&](const uint8_t* src, uint32_t rows, uint32_t cols, std::vector<float>& out) {
+        static constexpr int8_t kIq4Nl[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        out.resize(static_cast<size_t>(rows) * cols);
+        const uint32_t nb = cols / 32u;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const uint8_t* blk = src + (static_cast<size_t>(r) * nb + b) * 18u;
+                uint16_t dh = 0u;
+                std::memcpy(&dh, blk, 2u);
+                const float d = f16_to_f32_ref(dh);
+                const uint8_t* qs = blk + 2u;
+                float* dst = out.data() + static_cast<size_t>(r) * cols + static_cast<size_t>(b) * 32u;
+                for (int j = 0; j < 16; ++j) {
+                    dst[j]      = d * static_cast<float>(kIq4Nl[qs[j] & 0x0Fu]);
+                    dst[j + 16] = d * static_cast<float>(kIq4Nl[qs[j] >> 4u]);
+                }
+            }
+        }
+    };
+    auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        const size_t n = (std::min)(a.size(), b.size());
+        float md = 0.0f;
+        for (size_t i = 0u; i < n; ++i) {
+            const float d = std::fabs(a[i] - b[i]);
+            if (d > md) md = d;
+        }
+        return md;
+    };
+    auto ref_gemm_nt = [](const float* w, uint32_t R, uint32_t C, const float* x, uint32_t M, float* y) {
+        for (uint32_t m = 0u; m < M; ++m) {
+            for (uint32_t r = 0u; r < R; ++r) {
+                double s = 0.0;
+                for (uint32_t c = 0u; c < C; ++c) {
+                    s += static_cast<double>(w[static_cast<size_t>(r) * C + c]) *
+                         static_cast<double>(x[static_cast<size_t>(m) * C + c]);
+                }
+                y[static_cast<size_t>(m) * R + r] = static_cast<float>(s);
+            }
+        }
+    };
+
+    uint64_t rng = 0x5635304150455800ull;
+
+    // 1. Q5_K (13), IQ4_NL (20), IQ2_S (22) pack/dequant/GEMV/GEMM (M=1,4,16) + GGML mul_mat & mul_mat_id
+    float max_q_gemm_err = 0.0f;
+    {
+        const uint32_t R = 64u, C = 256u, E = 4u, TK = 2u;
+        const int32_t qtypes[3] = { NEXUS_QTYPE_Q5_K, NEXUS_QTYPE_IQ4_NL, NEXUS_QTYPE_IQ2_S };
+        const char* qnames[3] = { "Q5_K", "IQ4_NL", "IQ2_S" };
+        std::vector<float> wf(static_cast<size_t>(R) * C);
+        for (auto& v : wf) v = sm_gauss(rng, 0.25f);
+        std::vector<float> x16(static_cast<size_t>(16u) * C);
+        for (auto& v : x16) v = sm_gauss(rng, 0.5f);
+
+        for (int qi = 0; qi < 3; ++qi) {
+            const int32_t qt = qtypes[qi];
+            const size_t mb = nexus_quant_mat_bytes(qt, R, C);
+            if (mb == 0u || !nexus_ggml_supports_type(qt)) {
+                std::printf("FAIL v50 quant meta/support %s mb=%zu\n", qnames[qi], mb);
+                return 1;
+            }
+            std::vector<uint8_t> pq(mb, 0u);
+            std::vector<float> dq(static_cast<size_t>(R) * C, 0.0f);
+            if (nexus_quant_pack_f32(qt, wf.data(), R, C, pq.data()) != 0 ||
+                nexus_quant_dequant_f32(qt, pq.data(), R, C, dq.data()) != 0 ||
+                !all_finite(dq)) {
+                std::printf("FAIL v50 quant pack/dequant %s\n", qnames[qi]);
+                return 1;
+            }
+            if (qt == NEXUS_QTYPE_Q5_K || qt == NEXUS_QTYPE_IQ4_NL) {
+                std::vector<float> dq_ref;
+                if (qt == NEXUS_QTYPE_Q5_K) ref_q5k_dequant(pq.data(), R, C, dq_ref);
+                else ref_iq4nl_dequant(pq.data(), R, C, dq_ref);
+                const float de = max_diff(dq, dq_ref);
+                if (de > 1e-4f) {
+                    std::printf("FAIL v50 %s ref dequant max_diff=%g\n", qnames[qi], de);
+                    return 1;
+                }
+            }
+            const double dq_cos = cosine_sim(wf, dq);
+            if (dq_cos < ((qt == NEXUS_QTYPE_IQ2_S) ? 0.65 : 0.95)) {
+                std::printf("FAIL v50 %s dequant cos=%.4f\n", qnames[qi], dq_cos);
+                return 1;
+            }
+            for (uint32_t M : { 1u, 4u, 16u }) {
+                std::vector<float> yref(static_cast<size_t>(M) * R), yg(static_cast<size_t>(M) * R), ym(static_cast<size_t>(M) * R);
+                ref_gemm_nt(dq.data(), R, C, x16.data(), M, yref.data());
+                if (nexus_quant_gemm_f32(qt, pq.data(), R, C, x16.data(), yg.data(), M) != 0 ||
+                    nexus_ggml_try_mul_mat_f32(qt, pq.data(), R, C, x16.data(), M, ym.data()) != 1) {
+                    std::printf("FAIL v50 %s gemm/try_mul_mat M=%u\n", qnames[qi], M);
+                    return 1;
+                }
+                const float e1 = max_diff(yref, yg);
+                const float e2 = max_diff(yref, ym);
+                max_q_gemm_err = (std::max)(max_q_gemm_err, (std::max)(e1, e2));
+                if (cosine_sim(yref, yg) < 0.999 || cosine_sim(yref, ym) < 0.999) {
+                    std::printf("FAIL v50 %s M=%u err=(%g,%g) cos=(%.5f,%.5f)\n",
+                                qnames[qi], M, e1, e2, cosine_sim(yref, yg), cosine_sim(yref, ym));
+                    return 1;
+                }
+            }
+
+            // mul_mat_id test across E=4 experts, top_k=2, M=4
+            std::vector<float> w3f(static_cast<size_t>(E) * R * C);
+            for (auto& v : w3f) v = sm_gauss(rng, 0.2f);
+            std::vector<uint8_t> w3q(static_cast<size_t>(E) * mb, 0u);
+            for (uint32_t e = 0u; e < E; ++e) {
+                if (nexus_quant_pack_f32(qt, w3f.data() + static_cast<size_t>(e) * R * C, R, C,
+                                         w3q.data() + static_cast<size_t>(e) * mb) != 0) {
+                    std::printf("FAIL v50 %s pack 3d e=%u\n", qnames[qi], e);
+                    return 1;
+                }
+            }
+            const int32_t ids[8] = { 0, 2, 1, 3, 2, 1, 3, 0 };
+            std::vector<float> oid(static_cast<size_t>(4u) * TK * R, 0.0f);
+            const int32_t irc = nexus_ggml_try_mul_mat_id_f32(
+                qt, w3q.data(), mb, E, R, C, x16.data(), 1u, 4u, ids, TK, TK, oid.data());
+            if (irc != 1) {
+                std::printf("FAIL v50 %s try_mul_mat_id rc=%d\n", qnames[qi], irc);
+                return 1;
+            }
+            std::vector<float> tmp_r(R);
+            for (uint32_t m = 0u; m < 4u; ++m) {
+                for (uint32_t k = 0u; k < TK; ++k) {
+                    const uint32_t e = static_cast<uint32_t>(ids[m * TK + k]);
+                    nexus_quant_gemm_f32(qt, w3q.data() + static_cast<size_t>(e) * mb, R, C,
+                                         x16.data() + static_cast<size_t>(m) * C, tmp_r.data(), 1u);
+                    const float* got_r = oid.data() + (static_cast<size_t>(m) * TK + k) * R;
+                    float me = 0.0f;
+                    for (uint32_t r = 0u; r < R; ++r) me = (std::max)(me, std::fabs(got_r[r] - tmp_r[r]));
+                    if (me > 5e-3f) {
+                        std::printf("FAIL v50 %s mul_mat_id mismatch m=%u k=%u err=%g\n", qnames[qi], m, k, me);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Sparse NXQ2_E8 SwiGLU FFN parity (< 1e-4) + timing sanity (M=8)
+    double sp_ms = 0.0, dn_ms = 0.0;
+    {
+        const uint32_t M = 8u, H = 256u, F = 1024u;
+        const size_t mb = nexus_quant_mat_bytes(NEXUS_QTYPE_NXQ2_E8, F, H);
+        std::vector<float> wg(static_cast<size_t>(F) * H), wu(static_cast<size_t>(F) * H), x(static_cast<size_t>(M) * H);
+        for (auto& v : wg) v = sm_gauss(rng, 0.05f);
+        for (auto& v : wu) v = sm_gauss(rng, 0.05f);
+        for (auto& v : x) v = sm_gauss(rng, 0.5f);
+        std::vector<uint8_t> pg(mb), pu(mb);
+        if (nexus_nxq2_e8_pack_f32(wg.data(), F, H, 1, pg.data()) != 0 ||
+            nexus_nxq2_e8_pack_f32(wu.data(), F, H, 1, pu.data()) != 0) {
+            std::printf("FAIL v50 sparse nxq2_e8 pack\n"); return 1;
+        }
+        std::vector<float> gref(static_cast<size_t>(M) * F), uref(static_cast<size_t>(M) * F);
+        nexus_nxq2_e8_gemm_f32(pg.data(), F, H, x.data(), M, 0, nullptr, nullptr, gref.data());
+        nexus_nxq2_e8_gemm_f32(pu.data(), F, H, x.data(), M, 0, nullptr, nullptr, uref.data());
+        const float thr = 0.40f;
+        std::vector<float> yref(static_cast<size_t>(M) * F, 0.0f), ydn(yref.size(), 0.0f), ysp(yref.size(), 0.0f);
+        uint32_t act_ref = 0u, act_sp = 0u, act_dn = 0u;
+        for (size_t i = 0u; i < yref.size(); ++i) {
+            if (std::fabs(gref[i]) >= thr) {
+                yref[i] = silu_ref(gref[i]) * uref[i];
+                ++act_ref;
+            }
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        nexus_nxq_ffn_swiglu_f32(pg.data(), pu.data(), F, H, NEXUS_QTYPE_NXQ2_E8, x.data(), M, 0.0f, nullptr, nullptr, ydn.data(), &act_dn);
+        const auto t1 = std::chrono::steady_clock::now();
+        nexus_nxq_ffn_swiglu_f32(pg.data(), pu.data(), F, H, NEXUS_QTYPE_NXQ2_E8, x.data(), M, thr, nullptr, nullptr, ysp.data(), &act_sp);
+        const auto t2 = std::chrono::steady_clock::now();
+        dn_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        sp_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        const float err_sp = max_diff(yref, ysp);
+        if (act_sp != act_ref || act_dn != M * F || err_sp >= 1e-4f || !all_finite(ysp)) {
+            std::printf("FAIL v50 sparse nxq2_e8 swiglu err=%g act=%u/%u\n", err_sp, act_sp, act_ref);
+            return 1;
+        }
+    }
+
+    // 3. Low-Rank Dynamic HC with Q5_K projections + Sinkhorn doubly-stochastic check (1.0 +- 1e-4)
+    {
+        const uint32_t T = 3u, C = 4u, H = 256u, RK = 256u; // Q5_K aligned
+        std::vector<float> streams(static_cast<size_t>(T) * C * H), sub_out(static_cast<size_t>(T) * H), norm_w(H, 1.0f);
+        for (auto& v : streams) v = sm_gauss(rng, 0.25f);
+        for (auto& v : sub_out) v = sm_gauss(rng, 0.25f);
+        std::vector<float> wd_f(static_cast<size_t>(RK) * H), ua_f(static_cast<size_t>(C) * RK),
+                           ub_f(static_cast<size_t>(C) * RK), uh_f(static_cast<size_t>(C * C) * RK);
+        for (auto* vp : { &wd_f, &ua_f, &ub_f, &uh_f }) for (auto& v : *vp) v = sm_gauss(rng, 0.05f);
+        std::vector<uint8_t> wd_q(nexus_quant_mat_bytes(NEXUS_QTYPE_Q5_K, RK, H));
+        std::vector<uint8_t> ua_q(nexus_quant_mat_bytes(NEXUS_QTYPE_Q5_K, C, RK));
+        std::vector<uint8_t> ub_q(nexus_quant_mat_bytes(NEXUS_QTYPE_Q5_K, C, RK));
+        std::vector<uint8_t> uh_q(nexus_quant_mat_bytes(NEXUS_QTYPE_Q5_K, C * C, RK));
+        nexus_quant_pack_f32(NEXUS_QTYPE_Q5_K, wd_f.data(), RK, H, wd_q.data());
+        nexus_quant_pack_f32(NEXUS_QTYPE_Q5_K, ua_f.data(), C, RK, ua_q.data());
+        nexus_quant_pack_f32(NEXUS_QTYPE_Q5_K, ub_f.data(), C, RK, ub_q.data());
+        nexus_quant_pack_f32(NEXUS_QTYPE_Q5_K, uh_f.data(), C * C, RK, uh_q.data());
+
+        NexusHcLowRankDesc hd{};
+        hd.streams = C; hd.hidden_dim = H; hd.rank = RK;
+        hd.apply_sinkhorn = 1; hd.sinkhorn_iters = 30u;
+        hd.alpha_scale = 1.0f; hd.beta_scale = 1.0f; hd.res_scale = 1.0f;
+        hd.w_down = make_wv(NEXUS_QTYPE_Q5_K, wd_q.data(), wd_q.size(), RK, H);
+        hd.w_up_alpha = make_wv(NEXUS_QTYPE_Q5_K, ua_q.data(), ua_q.size(), C, RK);
+        hd.w_up_beta = make_wv(NEXUS_QTYPE_Q5_K, ub_q.data(), ub_q.size(), C, RK);
+        hd.w_up_hres = make_wv(NEXUS_QTYPE_Q5_K, uh_q.data(), uh_q.size(), C * C, RK);
+
+        std::vector<float> oa(static_cast<size_t>(T) * C), ob(static_cast<size_t>(T) * C), oh(static_cast<size_t>(T) * C * C);
+        if (nexus_hc_lowrank_project_f32(streams.data(), &hd, T, oa.data(), ob.data(), oh.data()) != 0) {
+            std::printf("FAIL v50 hc_lowrank_project_f32\n"); return 1;
+        }
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t r = 0u; r < C; ++r) {
+                float rsum = 0.0f, csum = 0.0f;
+                for (uint32_t c = 0u; c < C; ++c) {
+                    rsum += oh[(static_cast<size_t>(t) * C + r) * C + c];
+                    csum += oh[(static_cast<size_t>(t) * C + c) * C + r];
+                }
+                if (std::fabs(rsum - 1.0f) > 1e-4f || std::fabs(csum - 1.0f) > 1e-4f) {
+                    std::printf("FAIL v50 hc Sinkhorn t=%u r=%u rsum=%.6f csum=%.6f\n", t, r, rsum, csum);
+                    return 1;
+                }
+            }
+        }
+        std::vector<float> pre_out(static_cast<size_t>(T) * H), post_st(streams.size()), post_mn(static_cast<size_t>(T) * H);
+        if (nexus_hc_lowrank_step_f32(streams.data(), nullptr, &hd, norm_w.data(), 1e-5f, T, 0, pre_out.data(), nullptr) != 0 ||
+            nexus_hc_lowrank_step_f32(streams.data(), sub_out.data(), &hd, nullptr, 0.0f, T, 1, post_st.data(), post_mn.data()) != 0 ||
+            !all_finite(pre_out) || !all_finite(post_st) || !all_finite(post_mn)) {
+            std::printf("FAIL v50 hc_lowrank_step_f32\n"); return 1;
+        }
+    }
+
+    // 4. Quantized 3D MoE (IQ2_S & Q5_K, split & fused gate_up_exps, softmax & sigmoid, shared expert)
+    {
+        const uint32_t T = 2u, H = 256u, E = 4u, TK = 2u, MI = 256u, SI = 256u;
+        std::vector<float> x(static_cast<size_t>(T) * H), wr(static_cast<size_t>(E) * H);
+        std::vector<float> wg3(static_cast<size_t>(E) * MI * H), wu3(static_cast<size_t>(E) * MI * H), wd3(static_cast<size_t>(E) * H * MI);
+        std::vector<float> sg(static_cast<size_t>(SI) * H), su(static_cast<size_t>(SI) * H), sd(static_cast<size_t>(H) * SI);
+        for (auto* vp : { &x, &wr, &wg3, &wu3, &wd3, &sg, &su, &sd }) for (auto& v : *vp) v = sm_gauss(rng, 0.08f);
+
+        for (int32_t qt : { NEXUS_QTYPE_IQ2_S, NEXUS_QTYPE_Q5_K }) {
+            const size_t sb_ih = nexus_quant_mat_bytes(qt, MI, H);
+            const size_t sb_hi = nexus_quant_mat_bytes(qt, H, MI);
+            const size_t sb_2ih = nexus_quant_mat_bytes(qt, 2u * MI, H);
+            std::vector<uint8_t> pg(static_cast<size_t>(E) * sb_ih), pu(static_cast<size_t>(E) * sb_ih);
+            std::vector<uint8_t> pgu(static_cast<size_t>(E) * sb_2ih), pd(static_cast<size_t>(E) * sb_hi);
+            std::vector<float> dg_f(wg3.size()), du_f(wu3.size()), dd_f(wd3.size());
+            std::vector<uint8_t> psg(sb_ih), psu(sb_ih), psd(sb_hi);
+            std::vector<float> dsg(sg.size()), dsu(su.size()), dsd(sd.size());
+            for (uint32_t e = 0u; e < E; ++e) {
+                const float* eg = wg3.data() + static_cast<size_t>(e) * MI * H;
+                const float* eu = wu3.data() + static_cast<size_t>(e) * MI * H;
+                const float* ed = wd3.data() + static_cast<size_t>(e) * H * MI;
+                nexus_quant_pack_f32(qt, eg, MI, H, pg.data() + static_cast<size_t>(e) * sb_ih);
+                nexus_quant_pack_f32(qt, eu, MI, H, pu.data() + static_cast<size_t>(e) * sb_ih);
+                nexus_quant_pack_f32(qt, ed, H, MI, pd.data() + static_cast<size_t>(e) * sb_hi);
+                std::memcpy(pgu.data() + static_cast<size_t>(e) * sb_2ih, pg.data() + static_cast<size_t>(e) * sb_ih, sb_ih);
+                std::memcpy(pgu.data() + static_cast<size_t>(e) * sb_2ih + sb_ih, pu.data() + static_cast<size_t>(e) * sb_ih, sb_ih);
+                nexus_quant_dequant_f32(qt, pg.data() + static_cast<size_t>(e) * sb_ih, MI, H, dg_f.data() + static_cast<size_t>(e) * MI * H);
+                nexus_quant_dequant_f32(qt, pu.data() + static_cast<size_t>(e) * sb_ih, MI, H, du_f.data() + static_cast<size_t>(e) * MI * H);
+                nexus_quant_dequant_f32(qt, pd.data() + static_cast<size_t>(e) * sb_hi, H, MI, dd_f.data() + static_cast<size_t>(e) * H * MI);
+            }
+            nexus_quant_pack_f32(qt, sg.data(), SI, H, psg.data());
+            nexus_quant_pack_f32(qt, su.data(), SI, H, psu.data());
+            nexus_quant_pack_f32(qt, sd.data(), H, SI, psd.data());
+            nexus_quant_dequant_f32(qt, psg.data(), SI, H, dsg.data());
+            nexus_quant_dequant_f32(qt, psu.data(), SI, H, dsu.data());
+            nexus_quant_dequant_f32(qt, psd.data(), H, SI, dsd.data());
+
+            for (int fused : { 0, 1 }) {
+                for (int use_sig : { 0, 1 }) {
+                    NexusMoeQuantDesc md{};
+                    md.num_experts = E; md.top_k = TK; md.inter_dim = MI; md.shared_inter_dim = SI;
+                    md.norm_topk_prob = 1; md.use_sigmoid_router = use_sig; md.fused_gate_up = fused;
+                    md.routed_scaling_factor = 1.25f;
+                    md.w_router = make_wv(0, wr.data(), wr.size() * 4u, E, H);
+                    if (fused) {
+                        md.w_gate_exps = make_wv3d(qt, pgu.data(), pgu.size(), E, 2u * MI, H, sb_2ih);
+                    } else {
+                        md.w_gate_exps = make_wv3d(qt, pg.data(), pg.size(), E, MI, H, sb_ih);
+                        md.w_up_exps   = make_wv3d(qt, pu.data(), pu.size(), E, MI, H, sb_ih);
+                    }
+                    md.w_down_exps = make_wv3d(qt, pd.data(), pd.size(), E, H, MI, sb_hi);
+                    md.w_sh_gate = make_wv(qt, psg.data(), psg.size(), SI, H);
+                    md.w_sh_up   = make_wv(qt, psu.data(), psu.size(), SI, H);
+                    md.w_sh_down = make_wv(qt, psd.data(), psd.size(), H, SI);
+
+                    std::vector<float> out_q(static_cast<size_t>(T) * H, 0.0f);
+                    if (nexus_moe_ffn_quant_f32(x.data(), T, H, &md, out_q.data()) != 0 || !all_finite(out_q)) {
+                        std::printf("FAIL v50 moe_ffn_quant qt=%d fused=%d sig=%d\n", qt, fused, use_sig);
+                        return 1;
+                    }
+                    // Reference FP32 MoE on dequantized weights
+                    std::vector<float> out_ref(static_cast<size_t>(T) * H, 0.0f);
+                    std::vector<float> rlogits(E), rprobs(E), g_tmp(MI), u_tmp(MI), m_tmp(MI), y_tmp(H);
+                    for (uint32_t t = 0u; t < T; ++t) {
+                        const float* xt = x.data() + static_cast<size_t>(t) * H;
+                        ref_gemm_nt(wr.data(), E, H, xt, 1u, rlogits.data());
+                        if (use_sig) {
+                            for (uint32_t e = 0u; e < E; ++e) rprobs[e] = sigmoid_ref(rlogits[e]);
+                        } else {
+                            float mx = rlogits[0];
+                            for (uint32_t e = 1u; e < E; ++e) mx = (std::max)(mx, rlogits[e]);
+                            double sum = 0.0;
+                            for (uint32_t e = 0u; e < E; ++e) { rprobs[e] = std::exp(rlogits[e] - mx); sum += rprobs[e]; }
+                            for (uint32_t e = 0u; e < E; ++e) rprobs[e] = static_cast<float>(rprobs[e] / sum);
+                        }
+                        std::vector<uint32_t> ord(E);
+                        for (uint32_t e = 0u; e < E; ++e) ord[e] = e;
+                        std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
+                            return (rprobs[a] != rprobs[b]) ? (rprobs[a] > rprobs[b]) : (a < b);
+                        });
+                        float wsum = 0.0f;
+                        for (uint32_t k = 0u; k < TK; ++k) wsum += rprobs[ord[k]];
+                        for (uint32_t k = 0u; k < TK; ++k) {
+                            const uint32_t e = ord[k];
+                            const float ew = (wsum > 0.0f ? (rprobs[e] / wsum) : 0.0f) * md.routed_scaling_factor;
+                            ref_gemm_nt(dg_f.data() + static_cast<size_t>(e) * MI * H, MI, H, xt, 1u, g_tmp.data());
+                            ref_gemm_nt(du_f.data() + static_cast<size_t>(e) * MI * H, MI, H, xt, 1u, u_tmp.data());
+                            for (uint32_t i = 0u; i < MI; ++i) m_tmp[i] = silu_ref(g_tmp[i]) * u_tmp[i];
+                            ref_gemm_nt(dd_f.data() + static_cast<size_t>(e) * H * MI, H, MI, m_tmp.data(), 1u, y_tmp.data());
+                            for (uint32_t d = 0u; d < H; ++d) out_ref[static_cast<size_t>(t) * H + d] += ew * y_tmp[d];
+                        }
+                        ref_gemm_nt(dsg.data(), SI, H, xt, 1u, g_tmp.data());
+                        ref_gemm_nt(dsu.data(), SI, H, xt, 1u, u_tmp.data());
+                        for (uint32_t i = 0u; i < SI; ++i) m_tmp[i] = silu_ref(g_tmp[i]) * u_tmp[i];
+                        ref_gemm_nt(dsd.data(), H, SI, m_tmp.data(), 1u, y_tmp.data());
+                        for (uint32_t d = 0u; d < H; ++d) out_ref[static_cast<size_t>(t) * H + d] += y_tmp[d];
+                    }
+                    const float me = max_diff(out_ref, out_q);
+                    if (me > 5e-3f) {
+                        std::printf("FAIL v50 moe_ffn_quant parity qt=%d fused=%d sig=%d err=%g\n", qt, fused, use_sig, me);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. 64-bit Lazy N-gram PLE Reader on temp Q5_K and IQ2_S shard files + RAM cap check
+    {
+        const uint64_t N_ROWS = 32ull;
+        const uint32_t ROW_ELEMS = 256u;
+        const uint64_t SEED = 0x13579BDF2468ACE0ull, PRIME = 0xBF58476D1CE4E5B9ull;
+        const int32_t tids[6] = { 3, 7, 11, 3, 7, 11 };
+        for (int32_t qt : { NEXUS_QTYPE_Q5_K, NEXUS_QTYPE_IQ2_S }) {
+            const size_t rb = nexus_quant_mat_bytes(qt, 1u, ROW_ELEMS);
+            std::vector<float> tbl_f(static_cast<size_t>(N_ROWS) * ROW_ELEMS);
+            for (auto& v : tbl_f) v = sm_gauss(rng, 0.25f);
+            std::vector<uint8_t> tbl_q(static_cast<size_t>(N_ROWS) * rb);
+            nexus_quant_pack_f32(qt, tbl_f.data(), static_cast<uint32_t>(N_ROWS), ROW_ELEMS, tbl_q.data());
+
+            const auto p = std::filesystem::temp_directory_path() /
+                (qt == NEXUS_QTYPE_Q5_K ? "nexus_v50_ple_q5k.bin" : "nexus_v50_ple_iq2s.bin");
+            const std::string p_str = p.string();
+            {
+                std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(tbl_q.data()), static_cast<std::streamsize>(tbl_q.size()));
+            }
+            const uint64_t budget = 4ull * ROW_ELEMS * sizeof(float);
+            NexusPleReader* pr = nexus_ple_reader_open_u64(p_str.c_str(), 0ull, N_ROWS, ROW_ELEMS, static_cast<uint32_t>(qt), budget);
+            if (!pr) {
+                std::error_code ec; std::filesystem::remove(p, ec);
+                std::printf("FAIL v50 ple_reader_open_u64 qt=%d\n", qt);
+                return 1;
+            }
+            std::vector<float> out_hi(6u * ROW_ELEMS), out_mn(6u * ROW_ELEMS), row_tmp(ROW_ELEMS);
+            const int32_t rc0 = nexus_ple_ngram_lookup_f32(pr, tids, 6u, 3u, SEED, PRIME, 0, out_hi.data());
+            const int32_t rc1 = nexus_ple_ngram_lookup_f32(pr, tids, 6u, 3u, SEED, PRIME, 1, out_mn.data());
+            bool ple_ok = (rc0 == 0 && rc1 == 0);
+            for (uint32_t t = 0u; ple_ok && t < 6u; ++t) {
+                const uint32_t max_ord = (std::min)(3u, t + 1u);
+                const uint64_t r_hi = nexus_ple_ngram_hash_u64(tids + (t + 1u - max_ord), max_ord, N_ROWS, SEED, PRIME);
+                if (nexus_ple_reader_read_rows_u64_f32(pr, &r_hi, 1u, row_tmp.data()) != 0) { ple_ok = false; break; }
+                for (uint32_t d = 0u; d < ROW_ELEMS; ++d) {
+                    if (std::fabs(out_hi[static_cast<size_t>(t) * ROW_ELEMS + d] - row_tmp[d]) > 1e-5f) ple_ok = false;
+                }
+                std::vector<float> acc(ROW_ELEMS, 0.0f);
+                for (uint32_t ord = 1u; ord <= max_ord; ++ord) {
+                    const uint64_t r_id = nexus_ple_ngram_hash_u64(tids + (t + 1u - ord), ord, N_ROWS, SEED, PRIME);
+                    if (nexus_ple_reader_read_rows_u64_f32(pr, &r_id, 1u, row_tmp.data()) != 0) { ple_ok = false; break; }
+                    for (uint32_t d = 0u; d < ROW_ELEMS; ++d) acc[d] += row_tmp[d];
+                }
+                for (uint32_t d = 0u; d < ROW_ELEMS; ++d) {
+                    if (std::fabs(out_mn[static_cast<size_t>(t) * ROW_ELEMS + d] - acc[d] / static_cast<float>(max_ord)) > 1e-5f) {
+                        ple_ok = false;
+                    }
+                }
+            }
+            NexusPleReaderStats pst{};
+            nexus_ple_reader_stats(pr, &pst);
+            nexus_ple_reader_close(pr);
+            std::error_code ec; std::filesystem::remove(p, ec);
+            if (!ple_ok || pst.ram_bytes_current > budget) {
+                std::printf("FAIL v50 ple ngram qt=%d ok=%d ram=%llu budget=%llu\n",
+                            qt, ple_ok ? 1 : 0, (unsigned long long)pst.ram_bytes_current, (unsigned long long)budget);
+                return 1;
+            }
+        }
+    }
+
+    // 6. VL Spatial Merger (2x2 merge, T=2,H=4,W=4,D=32 FP32 + D=64 Q5_K, GELU & SwiGLU) + ViT Block
+    {
+        const auto apply_norm_vec = [](const float* src, uint32_t dim, int32_t nkind, float eps,
+                                       const float* nw, const float* nb, float* dst) {
+            if (nkind == 0) { std::memcpy(dst, src, dim * sizeof(float)); return; }
+            if (nkind == 1) {
+                double mean = 0.0;
+                for (uint32_t i = 0u; i < dim; ++i) mean += src[i];
+                mean /= static_cast<double>(dim);
+                double var = 0.0;
+                for (uint32_t i = 0u; i < dim; ++i) { const double d = src[i] - mean; var += d * d; }
+                const float inv = static_cast<float>(1.0 / std::sqrt(var / static_cast<double>(dim) + eps));
+                for (uint32_t i = 0u; i < dim; ++i) {
+                    dst[i] = static_cast<float>((src[i] - mean) * inv) * (nw ? nw[i] : 1.0f) + (nb ? nb[i] : 0.0f);
+                }
+            } else {
+                double ss = 0.0;
+                for (uint32_t i = 0u; i < dim; ++i) ss += static_cast<double>(src[i]) * src[i];
+                const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(dim) + eps));
+                for (uint32_t i = 0u; i < dim; ++i) dst[i] = src[i] * inv * (nw ? nw[i] : 1.0f);
+            }
+        };
+
+        auto run_merger_case = [&](uint32_t D, int32_t qt, int32_t act_kind, int32_t norm_kind) -> bool {
+            const uint32_t T = 2u, HH = 4u, WW = 4u, MH = 2u, MW = 2u;
+            const uint32_t N_OUT = T * (HH / MH) * (WW / MW); // 8
+            const uint32_t M_IN = MH * MW * D;
+            const uint32_t HID = 256u, OUT_D = 64u;
+            std::vector<float> patches(static_cast<size_t>(T) * HH * WW * D);
+            std::vector<float> nw(M_IN, 1.0f), nb(M_IN, 0.0f);
+            std::vector<float> fc1_f(static_cast<size_t>(HID) * M_IN), fc1u_f(static_cast<size_t>(HID) * M_IN);
+            std::vector<float> fc2_f(static_cast<size_t>(OUT_D) * HID);
+            std::vector<float> b1(HID, 0.05f), b1u(HID, -0.02f), b2(OUT_D, 0.01f);
+            for (auto* vp : { &patches, &fc1_f, &fc1u_f, &fc2_f }) for (auto& v : *vp) v = sm_gauss(rng, 0.1f);
+
+            std::vector<uint8_t> fc1_q, fc1u_q, fc2_q;
+            std::vector<float> fc1_dq = fc1_f, fc1u_dq = fc1u_f, fc2_dq = fc2_f;
+            if (qt == 0) {
+                fc1_q.resize(fc1_f.size() * 4u); std::memcpy(fc1_q.data(), fc1_f.data(), fc1_q.size());
+                fc1u_q.resize(fc1u_f.size() * 4u); std::memcpy(fc1u_q.data(), fc1u_f.data(), fc1u_q.size());
+                fc2_q.resize(fc2_f.size() * 4u); std::memcpy(fc2_q.data(), fc2_f.data(), fc2_q.size());
+            } else {
+                fc1_q.resize(nexus_quant_mat_bytes(qt, HID, M_IN));
+                fc1u_q.resize(nexus_quant_mat_bytes(qt, HID, M_IN));
+                fc2_q.resize(nexus_quant_mat_bytes(qt, OUT_D, HID));
+                nexus_quant_pack_f32(qt, fc1_f.data(), HID, M_IN, fc1_q.data());
+                nexus_quant_pack_f32(qt, fc1u_f.data(), HID, M_IN, fc1u_q.data());
+                nexus_quant_pack_f32(qt, fc2_f.data(), OUT_D, HID, fc2_q.data());
+                nexus_quant_dequant_f32(qt, fc1_q.data(), HID, M_IN, fc1_dq.data());
+                nexus_quant_dequant_f32(qt, fc1u_q.data(), HID, M_IN, fc1u_dq.data());
+                nexus_quant_dequant_f32(qt, fc2_q.data(), OUT_D, HID, fc2_dq.data());
+            }
+
+            NexusVlSpatialMergerDesc md{};
+            md.grid_t = T; md.grid_h = HH; md.grid_w = WW; md.in_dim = D;
+            md.merge_h = MH; md.merge_w = MW; md.hidden_dim = HID; md.out_dim = OUT_D;
+            md.norm_kind = norm_kind; md.act_kind = act_kind; md.norm_eps = 1e-5f;
+            md.norm_w_or_null = nw.data();
+            md.norm_b_or_null = (norm_kind == 1) ? nb.data() : nullptr;
+            md.w_fc1 = make_wv(qt, fc1_q.data(), fc1_q.size(), HID, M_IN);
+            md.b_fc1_or_null = b1.data();
+            if (act_kind == 2) {
+                md.w_fc1_up = make_wv(qt, fc1u_q.data(), fc1u_q.size(), HID, M_IN);
+                md.b_fc1_up_or_null = b1u.data();
+            }
+            md.w_fc2 = make_wv(qt, fc2_q.data(), fc2_q.size(), OUT_D, HID);
+            md.b_fc2_or_null = b2.data();
+
+            std::vector<float> got(static_cast<size_t>(N_OUT) * OUT_D, 0.0f);
+            if (nexus_vl_spatial_merge_f32(patches.data(), &md, got.data()) != 0 || !all_finite(got)) {
+                std::printf("FAIL v50 vl_spatial_merge rc D=%u qt=%d act=%d\n", D, qt, act_kind);
+                return false;
+            }
+            // Reference (pre-merge per-patch norm on [D], then spatial concat)
+            std::vector<float> normed_p(patches.size());
+            const uint32_t N_IN = T * HH * WW;
+            for (uint32_t p = 0u; p < N_IN; ++p) {
+                apply_norm_vec(patches.data() + static_cast<size_t>(p) * D, D, norm_kind, 1e-5f,
+                               nw.data(), (norm_kind == 1) ? nb.data() : nullptr,
+                               normed_p.data() + static_cast<size_t>(p) * D);
+            }
+            std::vector<float> merged(static_cast<size_t>(N_OUT) * M_IN), ref(got.size());
+            uint32_t row = 0u;
+            for (uint32_t t = 0u; t < T; ++t) {
+                for (uint32_t oh = 0u; oh < HH / MH; ++oh) {
+                    for (uint32_t ow = 0u; ow < WW / MW; ++ow) {
+                        for (uint32_t kh = 0u; kh < MH; ++kh) {
+                            for (uint32_t kw = 0u; kw < MW; ++kw) {
+                                const size_t src_idx = ((static_cast<size_t>(t) * HH + (oh * MH + kh)) * WW + (ow * MW + kw)) * D;
+                                std::memcpy(merged.data() + static_cast<size_t>(row) * M_IN + (kh * MW + kw) * D,
+                                            normed_p.data() + src_idx, D * sizeof(float));
+                            }
+                        }
+                        ++row;
+                    }
+                }
+            }
+            std::vector<float> h1(static_cast<size_t>(N_OUT) * HID), h1u(static_cast<size_t>(N_OUT) * HID);
+            ref_gemm_nt(fc1_dq.data(), HID, M_IN, merged.data(), N_OUT, h1.data());
+            if (act_kind == 2) ref_gemm_nt(fc1u_dq.data(), HID, M_IN, merged.data(), N_OUT, h1u.data());
+            for (uint32_t m = 0u; m < N_OUT; ++m) {
+                for (uint32_t i = 0u; i < HID; ++i) {
+                    const float g = h1[static_cast<size_t>(m) * HID + i] + b1[i];
+                    if (act_kind == 0) h1[static_cast<size_t>(m) * HID + i] = gelu_ref(g);
+                    else if (act_kind == 1) h1[static_cast<size_t>(m) * HID + i] = silu_ref(g);
+                    else h1[static_cast<size_t>(m) * HID + i] = silu_ref(g) * (h1u[static_cast<size_t>(m) * HID + i] + b1u[i]);
+                }
+            }
+            ref_gemm_nt(fc2_dq.data(), OUT_D, HID, h1.data(), N_OUT, ref.data());
+            for (uint32_t m = 0u; m < N_OUT; ++m)
+                for (uint32_t i = 0u; i < OUT_D; ++i) ref[static_cast<size_t>(m) * OUT_D + i] += b2[i];
+            const float me = max_diff(ref, got);
+            const double cs = cosine_sim(ref, got);
+            const float tol = (qt == 0) ? 5e-3f : 0.15f;
+            if (me > tol || cs < 0.998) {
+                std::printf("FAIL v50 vl_spatial_merge parity D=%u qt=%d act=%d err=%g cos=%.6f\n", D, qt, act_kind, me, cs);
+                return false;
+            }
+            return true;
+        };
+        if (!run_merger_case(32u, 0, 0, 1) || !run_merger_case(32u, 0, 2, 2) ||
+            !run_merger_case(64u, NEXUS_QTYPE_Q5_K, 0, 1) || !run_merger_case(64u, NEXUS_QTYPE_Q5_K, 2, 1)) {
+            return 1;
+        }
+
+        // ViT block exact parity vs scalar reference
+        const uint32_t N = 8u, D = 32u, NH = 4u, HD = 8u, F = 64u;
+        std::vector<float> x(static_cast<size_t>(N) * D), ln1w(D, 1.0f), ln1b(D, 0.0f), ln2w(D, 1.0f), ln2b(D, 0.0f);
+        std::vector<float> wqkv(static_cast<size_t>(3u * D) * D), bqkv(3u * D, 0.01f);
+        std::vector<float> wo(static_cast<size_t>(D) * D), bo(D, -0.01f);
+        std::vector<float> wu(static_cast<size_t>(F) * D), bu(F, 0.02f);
+        std::vector<float> wd(static_cast<size_t>(D) * F), bd(D, 0.0f);
+        for (auto* vp : { &x, &wqkv, &wo, &wu, &wd }) for (auto& v : *vp) v = sm_gauss(rng, 0.1f);
+        const NexusWeightView v_qkv = make_wv(0, wqkv.data(), wqkv.size() * 4u, 3u * D, D);
+        const NexusWeightView v_o   = make_wv(0, wo.data(), wo.size() * 4u, D, D);
+        const NexusWeightView v_u   = make_wv(0, wu.data(), wu.size() * 4u, F, D);
+        const NexusWeightView v_d   = make_wv(0, wd.data(), wd.size() * 4u, D, F);
+        std::vector<float> out_vit(x.size(), 0.0f);
+        if (nexus_vl_vit_block_f32(
+                x.data(), N, D, NH, 1e-5f, ln1w.data(), ln1b.data(),
+                &v_qkv, bqkv.data(), &v_o, bo.data(),
+                ln2w.data(), ln2b.data(), &v_u, bu.data(), &v_d, bd.data(),
+                out_vit.data()) != 0 || !all_finite(out_vit)) {
+            std::printf("FAIL v50 vl_vit_block_f32 rc\n"); return 1;
+        }
+        std::vector<float> xn(x.size()), qkv(static_cast<size_t>(N) * 3u * D), ao(x.size()), oo(x.size());
+        std::vector<float> x1(x.size()), f1(static_cast<size_t>(N) * F), f2(x.size()), ref_vit(x.size());
+        for (uint32_t n = 0u; n < N; ++n) apply_norm_vec(x.data() + n * D, D, 1, 1e-5f, ln1w.data(), ln1b.data(), xn.data() + n * D);
+        ref_gemm_nt(wqkv.data(), 3u * D, D, xn.data(), N, qkv.data());
+        for (uint32_t n = 0u; n < N; ++n) for (uint32_t c = 0u; c < 3u * D; ++c) qkv[n * 3u * D + c] += bqkv[c];
+        const float sc = 1.0f / std::sqrt(static_cast<float>(HD));
+        for (uint32_t n = 0u; n < N; ++n) {
+            for (uint32_t h = 0u; h < NH; ++h) {
+                const float* qv = qkv.data() + n * 3u * D + h * HD;
+                std::vector<double> scores(N);
+                double mx = -1e300;
+                for (uint32_t k = 0u; k < N; ++k) {
+                    const float* kv = qkv.data() + k * 3u * D + D + h * HD;
+                    double s = 0.0;
+                    for (uint32_t d = 0u; d < HD; ++d) s += static_cast<double>(qv[d]) * kv[d];
+                    scores[k] = s * sc;
+                    mx = (std::max)(mx, scores[k]);
+                }
+                double z = 0.0;
+                std::vector<double> acc(HD, 0.0);
+                for (uint32_t k = 0u; k < N; ++k) {
+                    const double wt = std::exp(scores[k] - mx);
+                    z += wt;
+                    const float* vv = qkv.data() + k * 3u * D + 2u * D + h * HD;
+                    for (uint32_t d = 0u; d < HD; ++d) acc[d] += wt * vv[d];
+                }
+                for (uint32_t d = 0u; d < HD; ++d) ao[n * D + h * HD + d] = static_cast<float>(acc[d] / z);
+            }
+        }
+        ref_gemm_nt(wo.data(), D, D, ao.data(), N, oo.data());
+        for (uint32_t n = 0u; n < N; ++n) {
+            for (uint32_t d = 0u; d < D; ++d) x1[n * D + d] = x[n * D + d] + oo[n * D + d] + bo[d];
+            apply_norm_vec(x1.data() + n * D, D, 1, 1e-5f, ln2w.data(), ln2b.data(), xn.data() + n * D);
+        }
+        ref_gemm_nt(wu.data(), F, D, xn.data(), N, f1.data());
+        for (uint32_t n = 0u; n < N; ++n) for (uint32_t i = 0u; i < F; ++i) f1[n * F + i] = gelu_ref(f1[n * F + i] + bu[i]);
+        ref_gemm_nt(wd.data(), D, F, f1.data(), N, f2.data());
+        for (uint32_t n = 0u; n < N; ++n) for (uint32_t d = 0u; d < D; ++d) ref_vit[n * D + d] = x1[n * D + d] + f2[n * D + d] + bd[d];
+        const float vit_err = max_diff(ref_vit, out_vit);
+        if (vit_err > 5e-3f) {
+            std::printf("FAIL v50 vl_vit_block parity err=%g\n", vit_err);
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] v50 APEX (Q5_K/IQ4_NL/IQ2_S max_err=%g, sparse_e8=%.2fms vs dense=%.2fms, LR-HC Sinkhorn, QuantMoE, LazyPLE64, VL-Merger+ViT)\n",
+                max_q_gemm_err, sp_ms, dn_ms);
+    return 0;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("NEXUS v49.0 SOVEREIGN Native Test Suite\n");
@@ -8684,6 +9393,7 @@ int main() {
     if (test_v47_apotheosis_fused_nxq_and_e8_parseval_kv() != 0) return 1;
     if (test_v48_omniscience_all_breakthroughs() != 0) return 1;
     if (test_v49_sovereign() != 0) return 1;
+    if (test_v50_apex() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");

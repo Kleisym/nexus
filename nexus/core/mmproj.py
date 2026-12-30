@@ -18,12 +18,56 @@ import numpy as np
 
 from ..gguf_loader import GGMLType, GGUFReader
 from ..native_ffi import (
+    NEXUS_QTYPE_IQ1_S,
+    NEXUS_QTYPE_IQ2_S,
+    NEXUS_QTYPE_IQ2_XS,
+    NEXUS_QTYPE_IQ2_XXS,
+    NEXUS_QTYPE_IQ3_S,
+    NEXUS_QTYPE_IQ4_NL,
+    NEXUS_QTYPE_IQ4_XS,
+    NEXUS_QTYPE_Q4_0,
+    NEXUS_QTYPE_Q4_K,
+    NEXUS_QTYPE_Q5_K,
+    NEXUS_QTYPE_Q6_K,
+    NEXUS_QTYPE_Q8_0,
+    _dequant_np,
     bf16_u16_to_f32,
     rmsnorm_f32,
     temporal_dedup_mask_f32,
     video_select_keyframes_f32,
     visionzip_pool_f32,
+    vl_spatial_merge_f32,
+    vl_vit_block_f32,
 )
+
+_MMPROJ_QUANT_MAP: dict[int, int] = {
+    int(GGMLType.Q4_0): NEXUS_QTYPE_Q4_0,
+    int(GGMLType.Q8_0): NEXUS_QTYPE_Q8_0,
+    int(GGMLType.Q4_K): NEXUS_QTYPE_Q4_K,
+    int(GGMLType.Q5_K): NEXUS_QTYPE_Q5_K,
+    int(GGMLType.Q6_K): NEXUS_QTYPE_Q6_K,
+    int(GGMLType.IQ4_NL): NEXUS_QTYPE_IQ4_NL,
+    int(GGMLType.IQ4_XS): NEXUS_QTYPE_IQ4_XS,
+    int(GGMLType.IQ2_S): NEXUS_QTYPE_IQ2_S,
+    int(GGMLType.IQ2_XXS): NEXUS_QTYPE_IQ2_XXS,
+    int(GGMLType.IQ2_XS): NEXUS_QTYPE_IQ2_XS,
+    int(GGMLType.IQ3_S): NEXUS_QTYPE_IQ3_S,
+    int(GGMLType.IQ1_S): NEXUS_QTYPE_IQ1_S,
+}
+
+
+def _silu(x: np.ndarray) -> np.ndarray:
+    xf = x.astype(np.float32, copy=False)
+    return (xf / (np.float32(1.0) + np.exp(-np.clip(xf, -60.0, 60.0)))).astype(np.float32, copy=False)
+
+
+def _rms_norm(x: np.ndarray, w: Optional[np.ndarray], eps: float = 1e-6) -> np.ndarray:
+    xf = x.astype(np.float32, copy=False)
+    denom = np.sqrt(np.mean(xf * xf, axis=-1, keepdims=True) + np.float32(eps))
+    y = xf / denom
+    if w is not None:
+        y = y * w
+    return y.astype(np.float32, copy=False)
 
 
 def _gelu(x: np.ndarray) -> np.ndarray:
@@ -56,7 +100,113 @@ def _decode_gguf_array(reader: GGUFReader, name: str) -> np.ndarray:
         return np.frombuffer(raw, dtype="<f2").astype(np.float32).reshape(shape_rm)
     if gt == int(GGMLType.BF16):
         return bf16_u16_to_f32(np.frombuffer(raw, dtype="<u2").copy()).reshape(shape_rm)
+    if gt in _MMPROJ_QUANT_MAP:
+        cols = int(info.dims[0])
+        rows = 1
+        for d in info.dims[1:]:
+            rows *= int(d)
+        return _dequant_np(_MMPROJ_QUANT_MAP[gt], raw, rows, cols).reshape(shape_rm)
     raise ValueError(f"Unsupported mmproj tensor dtype {info.type_name} for {name!r}")
+
+
+class UniversalVlSpatialMerger:
+    """Spatial patch merger wrapping native `vl_spatial_merge_f32` with exact NumPy fallback."""
+
+    def __init__(
+        self,
+        *,
+        w_fc1: np.ndarray,
+        w_fc2: np.ndarray,
+        b_fc1: Optional[np.ndarray] = None,
+        b_fc2: Optional[np.ndarray] = None,
+        w_fc1_up: Optional[np.ndarray] = None,
+        b_fc1_up: Optional[np.ndarray] = None,
+        norm_w: Optional[np.ndarray] = None,
+        norm_b: Optional[np.ndarray] = None,
+        merge_h: int = 2,
+        merge_w: int = 2,
+        norm_kind: int = 1,
+        act_kind: int = 0,
+        norm_eps: float = 1e-6,
+    ) -> None:
+        self.w_fc1 = np.ascontiguousarray(w_fc1, dtype=np.float32)
+        self.w_fc2 = np.ascontiguousarray(w_fc2, dtype=np.float32)
+        self.b_fc1 = np.ascontiguousarray(b_fc1, dtype=np.float32) if b_fc1 is not None else None
+        self.b_fc2 = np.ascontiguousarray(b_fc2, dtype=np.float32) if b_fc2 is not None else None
+        self.w_fc1_up = np.ascontiguousarray(w_fc1_up, dtype=np.float32) if w_fc1_up is not None else None
+        self.b_fc1_up = np.ascontiguousarray(b_fc1_up, dtype=np.float32) if b_fc1_up is not None else None
+        self.norm_w = np.ascontiguousarray(norm_w, dtype=np.float32) if norm_w is not None else None
+        self.norm_b = np.ascontiguousarray(norm_b, dtype=np.float32) if norm_b is not None else None
+        self.merge_h = max(1, int(merge_h))
+        self.merge_w = max(1, int(merge_w))
+        self.norm_kind = int(norm_kind)
+        self.act_kind = int(act_kind)
+        self.norm_eps = float(norm_eps)
+
+    def __call__(
+        self,
+        patches_nd: np.ndarray,
+        *,
+        grid_t: int = 1,
+        grid_h: int,
+        grid_w: int,
+    ) -> np.ndarray:
+        x = np.ascontiguousarray(patches_nd, dtype=np.float32)
+        if x.ndim != 2:
+            raise ValueError(f"Expected patches_nd shape [N, D], got {x.shape}")
+        gt, gh, gw = int(grid_t), int(grid_h), int(grid_w)
+        mh, mw = self.merge_h, self.merge_w
+        if (gh % mh) != 0 or (gw % mw) != 0:
+            raise ValueError(f"grid ({gh}, {gw}) not divisible by merge ({mh}, {mw})")
+        native_out = vl_spatial_merge_f32(
+            x,
+            grid_t=gt,
+            grid_h=gh,
+            grid_w=gw,
+            merge_h=mh,
+            merge_w=mw,
+            w_fc1=self.w_fc1,
+            w_fc2=self.w_fc2,
+            b_fc1=self.b_fc1,
+            b_fc2=self.b_fc2,
+            w_fc1_up=self.w_fc1_up,
+            b_fc1_up=self.b_fc1_up,
+            norm_kind=self.norm_kind,
+            act_kind=self.act_kind,
+            norm_eps=self.norm_eps,
+            norm_w=self.norm_w,
+            norm_b=self.norm_b,
+        )
+        if native_out is not None:
+            return native_out
+        if self.norm_kind == 1:
+            x = _layer_norm(x, self.norm_w, self.norm_b, self.norm_eps)
+        elif self.norm_kind == 2:
+            x = _rms_norm(x, self.norm_w, self.norm_eps)
+        in_dim = int(x.shape[1])
+        oh, ow = gh // mh, gw // mw
+        merged = (
+            x.reshape(gt, oh, mh, ow, mw, in_dim)
+            .transpose(0, 1, 3, 2, 4, 5)
+            .reshape(gt * oh * ow, mh * mw * in_dim)
+        )
+        h1 = merged @ self.w_fc1.T
+        if self.b_fc1 is not None:
+            h1 = h1 + self.b_fc1
+        if self.act_kind == 0:
+            h1 = _gelu(h1)
+        elif self.act_kind == 1:
+            h1 = _silu(h1)
+        else:
+            assert self.w_fc1_up is not None
+            h_up = merged @ self.w_fc1_up.T
+            if self.b_fc1_up is not None:
+                h_up = h_up + self.b_fc1_up
+            h1 = _silu(h1) * h_up
+        out = h1 @ self.w_fc2.T
+        if self.b_fc2 is not None:
+            out = out + self.b_fc2
+        return np.ascontiguousarray(out, dtype=np.float32)
 
 
 @dataclass
@@ -103,6 +253,8 @@ class MmprojVisionEncoder:
         image_high_detail_max_edge: int = 896,
         image_max_tokens: int = 1024,
         norm_eps: float = 1e-5,
+        spatial_merger: Optional[UniversalVlSpatialMerger] = None,
+        spatial_merge_size: int = 1,
     ) -> None:
         self.patch_weight = np.ascontiguousarray(patch_weight, dtype=np.float32)  # [D_v, C, P, P]
         self.patch_bias = np.ascontiguousarray(patch_bias, dtype=np.float32) if patch_bias is not None else None
@@ -117,7 +269,13 @@ class MmprojVisionEncoder:
         self.patch_size = max(1, int(patch_size))
         self.vision_dim = int(self.patch_weight.shape[0])
         self.in_channels = int(self.patch_weight.shape[1]) if self.patch_weight.ndim >= 2 else 3
-        self.llm_dim = int(self.proj_w2.shape[0] if self.proj_w2 is not None else self.proj_w0.shape[0])
+        self.spatial_merger = spatial_merger
+        self.spatial_merge_size = max(1, int(spatial_merge_size))
+        self.llm_dim = int(
+            spatial_merger.w_fc2.shape[0]
+            if spatial_merger is not None
+            else (self.proj_w2.shape[0] if self.proj_w2 is not None else self.proj_w0.shape[0])
+        )
         self.num_heads = max(1, int(num_heads))
         self.image_max_edge = max(self.patch_size, int(image_max_edge))
         self.image_high_detail_max_edge = max(self.image_max_edge, int(image_high_detail_max_edge))
@@ -263,6 +421,49 @@ class MmprojVisionEncoder:
             proj_b0 = _opt("mm.0.bias")
             proj_w2 = _opt("mm.2.weight")
             proj_b2 = _opt("mm.2.bias")
+            spatial_merge_size = int(meta.get("clip.vision.spatial_merge_size", 1))
+            spatial_merger: Optional[UniversalVlSpatialMerger] = None
+            m_fc1 = _opt("v.merger.fc1.weight")
+            if m_fc1 is None:
+                m_fc1 = _opt("mm.merger.fc1.weight")
+            m_fc2 = _opt("v.merger.fc2.weight")
+            if m_fc2 is None:
+                m_fc2 = _opt("mm.merger.fc2.weight")
+            if m_fc1 is not None and m_fc2 is not None:
+                ms = max(2, spatial_merge_size)
+                m_norm_w = _opt("v.merger.ln.weight")
+                if m_norm_w is None:
+                    m_norm_w = _opt("mm.merger.ln.weight")
+                m_norm_b = _opt("v.merger.ln.bias")
+                if m_norm_b is None:
+                    m_norm_b = _opt("mm.merger.ln.bias")
+                m_b1 = _opt("v.merger.fc1.bias")
+                if m_b1 is None:
+                    m_b1 = _opt("mm.merger.fc1.bias")
+                m_b2 = _opt("v.merger.fc2.bias")
+                if m_b2 is None:
+                    m_b2 = _opt("mm.merger.fc2.bias")
+                m_fc1_up = _opt("v.merger.fc1_up.weight")
+                if m_fc1_up is None:
+                    m_fc1_up = _opt("mm.merger.fc1_up.weight")
+                m_b1_up = _opt("v.merger.fc1_up.bias")
+                if m_b1_up is None:
+                    m_b1_up = _opt("mm.merger.fc1_up.bias")
+                spatial_merger = UniversalVlSpatialMerger(
+                    w_fc1=m_fc1,
+                    w_fc2=m_fc2,
+                    b_fc1=m_b1,
+                    b_fc2=m_b2,
+                    w_fc1_up=m_fc1_up,
+                    b_fc1_up=m_b1_up,
+                    norm_w=m_norm_w,
+                    norm_b=m_norm_b,
+                    merge_h=ms,
+                    merge_w=ms,
+                    norm_kind=1 if m_norm_w is not None else 0,
+                    act_kind=2 if m_fc1_up is not None else 0,
+                    norm_eps=norm_eps,
+                )
 
         return cls(
             patch_weight=pw,
@@ -281,6 +482,8 @@ class MmprojVisionEncoder:
             image_high_detail_max_edge=image_high_detail_max_edge,
             image_max_tokens=image_max_tokens,
             norm_eps=norm_eps,
+            spatial_merger=spatial_merger,
+            spatial_merge_size=spatial_merge_size,
         )
 
     def _coerce_hwc(self, image: Any) -> np.ndarray:
@@ -392,6 +595,53 @@ class MmprojVisionEncoder:
         scale = np.float32(1.0 / math.sqrt(float(hd)))
 
         for blk in self.blocks:
+            native_y = None
+            if (dv % nh) == 0:
+                if blk.w_qkv is not None:
+                    wqkv_blk = blk.w_qkv
+                    bqkv_blk = blk.b_qkv
+                else:
+                    assert blk.w_q is not None and blk.w_k is not None and blk.w_v is not None
+                    wqkv_blk = np.ascontiguousarray(np.concatenate([blk.w_q, blk.w_k, blk.w_v], axis=0), dtype=np.float32)
+                    if blk.b_q is not None or blk.b_k is not None or blk.b_v is not None:
+                        z = np.zeros(dv, dtype=np.float32)
+                        bqkv_blk = np.ascontiguousarray(
+                            np.concatenate(
+                                [
+                                    blk.b_q if blk.b_q is not None else z,
+                                    blk.b_k if blk.b_k is not None else z,
+                                    blk.b_v if blk.b_v is not None else z,
+                                ],
+                                axis=0,
+                            ),
+                            dtype=np.float32,
+                        )
+                    else:
+                        bqkv_blk = None
+                try:
+                    native_y = vl_vit_block_f32(
+                        x,
+                        nh,
+                        self.norm_eps,
+                        blk.ln1_w,
+                        blk.ln1_b,
+                        wqkv_blk,
+                        bqkv_blk,
+                        blk.w_out,
+                        blk.b_out,
+                        blk.ln2_w,
+                        blk.ln2_b,
+                        blk.w_up,
+                        blk.b_up,
+                        blk.w_down,
+                        blk.b_down,
+                    )
+                except Exception:
+                    native_y = None
+            if native_y is not None:
+                x = native_y
+                continue
+
             xn = _layer_norm(x, blk.ln1_w, blk.ln1_b, self.norm_eps)
             if blk.w_qkv is not None:
                 qkv = xn @ blk.w_qkv.T
@@ -429,10 +679,17 @@ class MmprojVisionEncoder:
         if self.post_ln_w is not None:
             x = _layer_norm(x, self.post_ln_w, self.post_ln_b, self.norm_eps)
 
-        # Multimodal projector to LLM hidden dimension
-        h_proj = x @ self.proj_w0.T + (self.proj_b0 if self.proj_b0 is not None else 0.0)
-        if self.proj_w2 is not None:
-            h_proj = _gelu(h_proj) @ self.proj_w2.T + (self.proj_b2 if self.proj_b2 is not None else 0.0)
+        # Multimodal projector (spatial merger when configured, else 2-layer MLP)
+        if (
+            self.spatial_merger is not None
+            and (gh % self.spatial_merger.merge_h) == 0
+            and (gw % self.spatial_merger.merge_w) == 0
+        ):
+            h_proj = self.spatial_merger(x, grid_t=1, grid_h=gh, grid_w=gw)
+        else:
+            h_proj = x @ self.proj_w0.T + (self.proj_b0 if self.proj_b0 is not None else 0.0)
+            if self.proj_w2 is not None:
+                h_proj = _gelu(h_proj) @ self.proj_w2.T + (self.proj_b2 if self.proj_b2 is not None else 0.0)
 
         cap = self.image_max_tokens if max_tokens is None else max(1, int(max_tokens))
         return self._compress_tokens(np.ascontiguousarray(h_proj, dtype=np.float32), cap)
@@ -547,4 +804,4 @@ class MmprojVisionEncoder:
         }
 
 
-__all__ = ["MmprojVisionEncoder"]
+__all__ = ["MmprojVisionEncoder", "UniversalVlSpatialMerger"]

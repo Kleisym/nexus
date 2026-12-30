@@ -433,6 +433,19 @@ public:
                                      uint32_t /*n_active_experts*/, uint32_t /*top_k*/,
                                      uint32_t /*max_toks_per_expert*/, bool /*add_to_y*/,
                                      std::string* /*err_out*/ = nullptr) { return false; }
+
+    // v50.0 APEX: Zero-OOM bounded-VRAM chunked streaming quantized linear
+    virtual bool stream_linear_quant_host(int32_t /*qtype*/,
+                                          const uint8_t* /*w_data*/,
+                                          uint64_t /*w_bytes*/,
+                                          const float* /*x_f32*/,
+                                          float* /*y_f32*/,
+                                          uint32_t /*M*/,
+                                          uint32_t /*N*/,
+                                          uint32_t /*K*/,
+                                          uint64_t /*max_vram_staging_bytes*/,
+                                          uint64_t* /*out_peak_vram_bytes_or_null*/ = nullptr,
+                                          std::string* /*err_out*/ = nullptr) { return false; }
 };
 
 // Capability bitmask aliases

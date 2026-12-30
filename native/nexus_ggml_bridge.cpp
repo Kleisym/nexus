@@ -536,16 +536,19 @@ inline uint32_t ggml_type_k_align(int32_t ggml_w_type) noexcept {
         case NEXUS_GGML_TYPE_Q4_0:
         case NEXUS_GGML_TYPE_Q4_0_4X4:
         case NEXUS_GGML_TYPE_Q8_0:
+        case NEXUS_GGML_TYPE_IQ4_NL:
         case NEXUS_GGML_TYPE_NXQ4_H:
         case NEXUS_GGML_TYPE_NXQ2_H:
         case NEXUS_GGML_TYPE_NXQ2_E8:
             return 32u;
         case NEXUS_GGML_TYPE_Q4_K:
+        case NEXUS_GGML_TYPE_Q5_K:
         case NEXUS_GGML_TYPE_Q6_K:
         case NEXUS_GGML_TYPE_IQ2_XXS:
         case NEXUS_GGML_TYPE_IQ2_XS:
         case NEXUS_GGML_TYPE_IQ1_S:
         case NEXUS_GGML_TYPE_IQ3_S:
+        case NEXUS_GGML_TYPE_IQ2_S:
         case NEXUS_GGML_TYPE_IQ4_XS:
             return 256u;
         default:
@@ -971,11 +974,14 @@ NEXUS_API int32_t nexus_ggml_try_mul_mat_f32(
         case NEXUS_GGML_TYPE_Q4_0_4X4:
         case NEXUS_GGML_TYPE_Q8_0:
         case NEXUS_GGML_TYPE_Q4_K:
+        case NEXUS_GGML_TYPE_Q5_K:
         case NEXUS_GGML_TYPE_Q6_K:
         case NEXUS_GGML_TYPE_IQ2_XXS:
         case NEXUS_GGML_TYPE_IQ2_XS:
         case NEXUS_GGML_TYPE_IQ1_S:
+        case NEXUS_GGML_TYPE_IQ4_NL:
         case NEXUS_GGML_TYPE_IQ3_S:
+        case NEXUS_GGML_TYPE_IQ2_S:
         case NEXUS_GGML_TYPE_IQ4_XS:
         case NEXUS_GGML_TYPE_NXQ4_H:
         case NEXUS_GGML_TYPE_NXQ2_H:

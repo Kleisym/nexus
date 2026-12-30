@@ -1,4 +1,4 @@
-"""NEXUS v49.0 SOVEREIGN Command-Line Interface.
+"""NEXUS v50.0 APEX Command-Line Interface.
 
 Subcommands:
   info                  Print runtime, ISA, and native library status.
@@ -10,7 +10,7 @@ Subcommands:
   serve [--model <p>]   Launch HTTP/OpenAI-compatible server (via nexus.api).
   studio [--model <p>]  Launch server with embedded Studio UI (optional browser/preset).
   quant-compare         Run live 9-format NXQ/GGML/BF16 quantization benchmark.
-  refutation            Run live 10-proof Ceiling-Breaker refutation suite.
+  refutation            Run live 12-proof Ceiling-Breaker refutation suite.
   worker [args...]      Launch cloud fabric worker node (via nexus.cloud).
   cloud-demo            Run local multi-tier coordinator/fabric demo.
   nexter-audit          Audit optional `nexus.nexter` control-plane & vault state.
@@ -512,6 +512,20 @@ def _cmd_refutation(args: argparse.Namespace) -> None:
                 )
                 if p.get("speedup_x") is not None:
                     hl += f", {p.get('speedup_x', 0.0):.2f}x"
+            elif key == "universal_hybrid_q5k_iq2s_3dmoe_ple":
+                hl = (
+                    f"HC_sk={p.get('hc_sinkhorn_err', 0.0):.1e}, "
+                    f"MoE_det={p.get('moe_det_err', 0.0):.1e}, "
+                    f"PLE={p.get('ple_ram_bytes', -1)}/{p.get('ple_ram_budget_bytes', -1)}B, "
+                    f"VL={p.get('vl_tokens_before', 0)}->{p.get('vl_tokens_after', 0)} "
+                    f"({p.get('vl_vit_speedup_x', 0.0):.2f}x)"
+                )
+            elif key == "disk_kv_1m_and_zero_oom_gpu_stream":
+                hl = (
+                    f"mode={p.get('mode', '--')}, dkv_err={p.get('disk_kv_max_abs_diff', 0.0):.1e}, "
+                    f"router={p.get('router_before', '--')}->{p.get('router_after', '--')}, "
+                    f"spill={p.get('max_spill', -1)}, vram_after={p.get('vram_after_mb', -1)}MB"
+                )
             else:
                 hl = ""
             lines.append(f"{key:24s} | {st:>6s} | {ms:8.2f} | {hl}")
@@ -532,9 +546,10 @@ def _cmd_run(args: argparse.Namespace) -> None:
         print(json.dumps({"ok": False, "error": f"Model file not found: {model_path}"}, indent=2))
         sys.exit(1)
 
-    kv_mode_map = {"fp32": 0, "nxq4": 1, "nxq2_e8": 2}
+    kv_mode_map = {"fp32": 0, "nxq4_parseval": 1, "nxq2_e8_parseval": 2, "disk_paged": 3}
     kv_mode_str = str(args.kv_mode).lower()
     kv_mode_id = kv_mode_map[kv_mode_str]
+    kv_disk_dir = str(getattr(args, "kv_disk_dir", "") or "").strip()
     max_seq_len = max(16, int(args.max_seq_len))
     max_new = max(1, int(args.max_tokens))
     prompt = str(args.prompt)
@@ -602,7 +617,10 @@ def _cmd_run(args: argparse.Namespace) -> None:
         rt_obj: Any = None
         try:
             tok_obj = tok_cls.from_gguf(str(model_path))
-            rt_obj = rt_cls.from_gguf(str(model_path), max_seq_len=max_seq_len, kv_mode=kv_mode_id)
+            rt_load_kv = 0 if kv_mode_id == 3 else kv_mode_id
+            rt_obj = rt_cls.from_gguf(str(model_path), max_seq_len=max_seq_len, kv_mode=rt_load_kv)
+            if kv_mode_id == 3 and hasattr(rt_obj, "attach_disk_kv"):
+                rt_obj.attach_disk_kv(kv_disk_dir or str(model_path.parent / "nexus_kv_slab"))
             if hasattr(tok_obj, "encode") and hasattr(tok_obj, "decode") and hasattr(rt_obj, "generate"):
                 p_ids = list(tok_obj.encode(prompt, add_bos=True, add_eos=False))
                 eos_id = int(getattr(tok_obj, "eos_id", -1))
@@ -763,10 +781,23 @@ def _cmd_run(args: argparse.Namespace) -> None:
             ctypes.c_int32(-1),
         )
         c_tok_sp(tok_h, ctypes.byref(bos_id), ctypes.byref(eos_id), ctypes.byref(unk_id), ctypes.byref(pad_id))
-        rt_h = c_rt_load(path_b, max_seq_len, kv_mode_id)
+        rt_load_kv = 0 if kv_mode_id == 3 else kv_mode_id
+        rt_h = c_rt_load(path_b, max_seq_len, rt_load_kv)
         if not rt_h:
             print(json.dumps({"ok": False, "error": f"nexus_runtime_load_gguf failed for {model_path}"}, indent=2))
             sys.exit(1)
+        if kv_mode_id == 3:
+            if not hasattr(lib, "nexus_runtime_attach_disk_kv"):
+                print(json.dumps({"ok": False, "error": "Loaded nexus_core lacks nexus_runtime_attach_disk_kv"}, indent=2))
+                sys.exit(1)
+            c_attach = ctypes.CFUNCTYPE(
+                ctypes.c_int32, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint64
+            )(("nexus_runtime_attach_disk_kv", lib))
+            slab_dir = kv_disk_dir or str(model_path.parent / "nexus_kv_slab")
+            rc_att = int(c_attach(rt_h, slab_dir.encode("utf-8"), 64, 0, 0))
+            if rc_att != 0:
+                print(json.dumps({"ok": False, "error": f"nexus_runtime_attach_disk_kv failed rc={rc_att}"}, indent=2))
+                sys.exit(1)
 
         prompt_b = prompt.encode("utf-8")
         need_p = ctypes.c_uint32(0)
@@ -1089,7 +1120,17 @@ def main(argv: list[str] | None = None) -> None:
     p_run.add_argument("--spec-ngram", action="store_true", help="Enable exact KL=0 inline N-gram speculative decode")
     p_run.add_argument("--max-draft-len", type=int, default=4)
     p_run.add_argument("--no-guard", action="store_true", help="Disable DegenerationGuard")
-    p_run.add_argument("--kv-mode", default="fp32", choices=["fp32", "nxq4", "nxq2_e8"])
+    p_run.add_argument(
+        "--kv-mode",
+        default="fp32",
+        choices=["fp32", "nxq4_parseval", "nxq2_e8_parseval", "disk_paged"],
+        help="KV cache mode for standalone native runtime",
+    )
+    p_run.add_argument(
+        "--kv-disk-dir",
+        default="",
+        help="Optional directory for cross-platform disk-paged KV slab files",
+    )
     p_run.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output with stats")
 
     p_b = sub.add_parser("bench", help="Run micro-benchmarks")
@@ -1135,10 +1176,10 @@ def main(argv: list[str] | None = None) -> None:
     p_qc.add_argument("--iters", type=int, default=3)
     p_qc.add_argument("--format", default="json", choices=["json", "table"])
 
-    p_rf = sub.add_parser("refutation", help="Run live 10-proof Ceiling-Breaker refutation suite")
+    p_rf = sub.add_parser("refutation", help="Run live 12-proof Ceiling-Breaker refutation suite")
     p_rf.add_argument("--seed", type=int, default=46)
     p_rf.add_argument("--full", action="store_true", help="Run full-size proofs instead of quick mode")
-    p_rf.add_argument("--proofs", default="", help="Comma-separated proof IDs (default: all 10)")
+    p_rf.add_argument("--proofs", default="", help="Comma-separated proof IDs (default: all 12)")
     p_rf.add_argument("--format", default="json", choices=["json", "table"])
 
     sub.add_parser("worker", help="Launch cloud fabric worker")

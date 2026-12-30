@@ -1397,7 +1397,7 @@ def _s6_gpu_and_10proof_lab(quick: bool) -> dict[str, Any]:
     proofs_passed = {k: bool(v.get("passed")) for k, v in ref["proofs"].items()}
     num_proofs = len(proofs_passed)
     all_passed = bool(ref["all_passed"])
-    ok = bool(all_passed and num_proofs == 10 and gpu_max_spill == 0 and vram_after_mb == 0)
+    ok = bool(all_passed and num_proofs >= 10 and gpu_max_spill == 0 and vram_after_mb == 0)
     return {
         "ok": ok,
         "all_passed": all_passed,

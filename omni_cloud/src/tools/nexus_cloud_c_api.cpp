@@ -876,15 +876,17 @@ static inline uint64_t nexus_quant_row_bytes(int32_t qtype, uint32_t cols) noexc
     if (qtype == 2 || qtype == 40) return static_cast<uint64_t>(cols / 32u) * 18ull;
     if (qtype == 8) return static_cast<uint64_t>(cols / 32u) * 34ull;
     if (qtype == 41 || qtype == 43) return static_cast<uint64_t>(cols / 32u) * 10ull;
+    if (qtype == 13) return static_cast<uint64_t>(cols / 256u) * 176ull;
     if (qtype == 16) return static_cast<uint64_t>(cols / 256u) * 66ull;
     if (qtype == 21) return static_cast<uint64_t>(cols / 256u) * 110ull;
+    if (qtype == 22) return static_cast<uint64_t>(cols / 256u) * 82ull;
     return 0ull;
 }
 
 static inline bool nexus_quant_valid_shape(int32_t qtype, uint32_t cols) noexcept {
     if (cols == 0u) return false;
     if (qtype == 2 || qtype == 8 || qtype == 40 || qtype == 41 || qtype == 43) return (cols % 32u) == 0u;
-    if (qtype == 16 || qtype == 21) return (cols % 256u) == 0u;
+    if (qtype == 13 || qtype == 16 || qtype == 21 || qtype == 22) return (cols % 256u) == 0u;
     return false;
 }
 
@@ -1884,6 +1886,48 @@ void run_cpu_quant_gemm_strided(OmniCpuPoolView& pool,
                             }
                         }
                         for (uint32_t k = 0u; k < mc; ++k) acc[k] += d * blk[k];
+                    }
+                } else if (qtype == 13) {
+                    const auto* blks = reinterpret_cast<const nexus::kernels::BlockQ5_K*>(rp);
+                    float w_tmp[256];
+                    for (uint32_t sb = 0u; sb < nsb; ++sb) {
+                        nexus::kernels::dequant_block_q5_k(blks[sb], w_tmp);
+                        const uint32_t col0 = sb * 256u;
+                        for (uint32_t j = 0u; j < 256u; ++j) {
+                            const float w = w_tmp[j];
+                            for (uint32_t k = 0u; k < mc; ++k) {
+                                acc[k] += w * x_f32[static_cast<size_t>(m0 + k) * K + col0 + j];
+                            }
+                        }
+                    }
+                } else if (qtype == 22) {
+                    for (uint32_t sb = 0u; sb < nsb; ++sb) {
+                        const uint8_t* bp = rp + static_cast<size_t>(sb) * 82u;
+                        const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
+                        const float d = nexus::kernels::fp16_bits_to_f32(dh);
+                        const uint8_t* qs = bp + 2u;
+                        const uint8_t* qh = bp + 66u;
+                        const uint8_t* sc = bp + 74u;
+                        for (uint32_t ib = 0u; ib < 8u; ++ib) {
+                            const float db0 = d * (0.5f + static_cast<float>(sc[ib] & 0x0Fu)) * 0.25f;
+                            const float db1 = d * (0.5f + static_cast<float>(sc[ib] >> 4u)) * 0.25f;
+                            const uint32_t col0 = sb * 256u + ib * 32u;
+                            for (uint32_t l = 0u; l < 4u; ++l) {
+                                const uint32_t gi = ib * 4u + l;
+                                const uint32_t grid_i = static_cast<uint32_t>(qs[gi]) |
+                                                        ((static_cast<uint32_t>(qh[ib]) << (8u - 2u * l)) & 0x300u);
+                                const uint64_t g64 = nexus::iq::kIq2SGrid[grid_i];
+                                const uint8_t s8 = qs[32u + gi];
+                                const float dl = (l < 2u) ? db0 : db1;
+                                for (uint32_t j = 0u; j < 8u; ++j) {
+                                    const float w = dl * static_cast<float>((g64 >> (j * 8u)) & 0xFFu) *
+                                                    ((s8 & (1u << j)) ? -1.0f : 1.0f);
+                                    for (uint32_t k = 0u; k < mc; ++k) {
+                                        acc[k] += w * x_f32[static_cast<size_t>(m0 + k) * K + col0 + l * 8u + j];
+                                    }
+                                }
+                            }
+                        }
                     }
                 } else if (qtype == 16) {
                     for (uint32_t sb = 0u; sb < nsb; ++sb) {
@@ -4555,7 +4599,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
             return run_pareto_route(
                 h, tensor_id, rt, M, N, K, tensor_bytes, flags_key, true,
                 [&]() -> int32_t {
-                    if ((st.qtype == 2 || st.qtype == 8 || st.qtype == 40 || st.qtype == 41 || st.qtype == 43) &&
+                    if ((st.qtype == 2 || st.qtype == 8 || st.qtype == 13 || st.qtype == 22 ||
+                         st.qtype == 40 || st.qtype == 41 || st.qtype == 43) &&
                         SharedCpuPool::instance().core_quant_gemm_f32(
                             st.qtype, st.cpu_part.data.data(), N, K, x_f32, y_f32, M)) {
                         h->last_cpu_nt.store(h->cached_nt, std::memory_order_relaxed);
@@ -4580,7 +4625,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                         const size_t row_stride = static_cast<size_t>(row_bytes_q);
                         const uint8_t* w_cpu = st.cpu_part.data.data() + static_cast<size_t>(rg) * row_stride;
                         bool done_core = false;
-                        if (st.qtype == 2 || st.qtype == 8 || st.qtype == 40 || st.qtype == 41 || st.qtype == 43) {
+                        if (st.qtype == 2 || st.qtype == 8 || st.qtype == 13 || st.qtype == 22 ||
+                            st.qtype == 40 || st.qtype == 41 || st.qtype == 43) {
                             if (M == 1u) {
                                 done_core = SharedCpuPool::instance().core_quant_gemm_f32(
                                     st.qtype, w_cpu, cpu_cnt, K, x_f32, y_f32 + rg, 1u);
@@ -4724,7 +4770,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
     if (qit != h->cpu_quant_tensors.end()) {
         if (N > qit->second.rows || K != qit->second.cols || !nexus_quant_valid_shape(qit->second.qtype, K)) return 0;
         h->note_cpu_or_split_active();
-        if ((qit->second.qtype == 2 || qit->second.qtype == 8 || qit->second.qtype == 40 || qit->second.qtype == 41 || qit->second.qtype == 43) &&
+        if ((qit->second.qtype == 2 || qit->second.qtype == 8 || qit->second.qtype == 13 || qit->second.qtype == 22 ||
+             qit->second.qtype == 40 || qit->second.qtype == 41 || qit->second.qtype == 43) &&
             SharedCpuPool::instance().core_quant_gemm_f32(
                 qit->second.qtype, qit->second.data.data(), N, K, x_f32, y_f32, M)) {
             h->last_cpu_nt.store(h->cpu_pool.num_threads(), std::memory_order_relaxed);
@@ -4968,6 +5015,46 @@ NEXUS_CLOUD_API int32_t nexus_gpu_linear_quant_dev(
     auto* pg = h ? h->primary_gpu() : nullptr;
     if (!pg) return 0;
     return pg->linear_quant_dev(tensor_id, d_x_buf, d_y_buf, M, N, K, d_bias_or_zero, add_to_y != 0, &h->last_error) ? 1 : 0;
+}
+
+NEXUS_CLOUD_API int32_t nexus_gpu_stream_linear_quant_f32(
+    void* handle,
+    int32_t qtype,
+    const void* w_data,
+    uint64_t w_bytes,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint64_t max_vram_staging_bytes,
+    uint64_t* out_peak_vram_bytes_or_null) {
+    if (out_peak_vram_bytes_or_null) *out_peak_vram_bytes_or_null = 0ull;
+    if (!handle || !w_data || !x_f32 || !y_f32 || M == 0u || N == 0u || K == 0u) return -1;
+    if (!nexus_quant_valid_shape(qtype, K)) return 0;
+    const uint64_t expected = static_cast<uint64_t>(N) * nexus_quant_row_bytes(qtype, K);
+    if (expected == 0ull || w_bytes < expected) return -1;
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    auto* pg = h ? h->primary_gpu() : nullptr;
+    if (!pg || !pg->is_ready()) return 0;
+    if (qtype != 2 && qtype != 8 && qtype != 13 && qtype != 16 && qtype != 21 &&
+        qtype != 22 && qtype != 40 && qtype != 41 && qtype != 43) {
+        return 0;
+    }
+    if (!pg->stream_linear_quant_host(qtype,
+                                      static_cast<const uint8_t*>(w_data),
+                                      w_bytes,
+                                      x_f32,
+                                      y_f32,
+                                      M, N, K,
+                                      max_vram_staging_bytes,
+                                      out_peak_vram_bytes_or_null,
+                                      &h->last_error)) {
+        return -2;
+    }
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls++;
+    return 1;
 }
 
 NEXUS_CLOUD_API int32_t nexus_gpu_ffn_block_quant_f32(
@@ -5820,17 +5907,29 @@ struct PrefillEmaEntry {
     double gpu_ms_per_tok = 0.0;
     double cpu_ms_per_tok = 0.0;
     double wall_split_ms_per_tok = 0.0;
+    double t_gpu_only_ms = 0.0;
+    double t_cpu_only_ms = 0.0;
     double l_gpu_ms = 0.06;
     double l_cpu_ms = 0.02;
     double c_split_ms = 0.05;
     bool gpu_valid = false;
     bool cpu_valid = false;
     bool split_valid = false;
+    bool gpu_only_valid = false;
+    bool cpu_only_valid = false;
+    bool split_disabled = false;
+    uint32_t split_cooldown = 0u;
 };
 
 struct PrefillEmaTracker {
     std::mutex mu;
-    std::unordered_map<int32_t, PrefillEmaEntry> entries; // key: qtype (2,8,16,21,40,41,43) or 1000 for BF16-X12
+    std::unordered_map<uint64_t, PrefillEmaEntry> entries; // key: (qtype, M/64, N/256)
+
+    static uint64_t make_key(int32_t qtype, uint32_t M, uint32_t N) noexcept {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(qtype)) << 32u) |
+               (static_cast<uint64_t>(std::min<uint32_t>(M, 4096u) / 64u) << 16u) |
+               static_cast<uint64_t>(std::min<uint32_t>(N, 65535u) / 256u);
+    }
 
     static void update_ema(double& dst, bool& valid, double sample) noexcept {
         if (!(sample > 0.0) || !std::isfinite(sample)) return;
@@ -5842,7 +5941,7 @@ struct PrefillEmaTracker {
         }
     }
 
-    uint32_t choose_m_gpu(int32_t key, uint32_t M, float forced_gpu_frac) {
+    uint32_t choose_m_gpu(int32_t qtype, uint32_t M, uint32_t N, float forced_gpu_frac) {
         if (M == 0u) return 0u;
         if (forced_gpu_frac >= 0.0f && forced_gpu_frac <= 1.0f) {
             if (forced_gpu_frac <= 0.0f) return 0u;
@@ -5852,24 +5951,41 @@ struct PrefillEmaTracker {
             return std::min<uint32_t>(M, mg);
         }
         if (M < 64u) return M;
+        const uint64_t key = make_key(qtype, M, N);
         std::lock_guard<std::mutex> lk(mu);
-        auto it = entries.find(key);
-        if (it == entries.end() || !it->second.gpu_valid || !it->second.cpu_valid) {
-            // Bootstrap split rounded to 64x64 tile height; require m_gpu >= 64 when splitting.
+        auto& e = entries[key];
+        // Call 1: run pure GPU with zero CPU contention to capture a clean t_gpu_only baseline.
+        if (!e.gpu_valid) return M;
+        const double tg = e.gpu_ms_per_tok;
+        const double t_gpu_only = e.gpu_only_valid
+            ? e.t_gpu_only_ms
+            : (e.l_gpu_ms + static_cast<double>(M) * tg);
+        const double t_cpu_only = e.cpu_only_valid
+            ? e.t_cpu_only_ms
+            : (e.cpu_valid ? (e.l_cpu_ms + static_cast<double>(M) * e.cpu_ms_per_tok) : 1e30);
+        const uint32_t single_choice = (t_gpu_only <= t_cpu_only) ? M : 0u;
+        if (std::min(t_gpu_only, t_cpu_only) <= 0.85) {
+            e.split_disabled = true;
+            e.split_cooldown = 128u;
+            return single_choice;
+        }
+        if (e.split_disabled && e.split_cooldown > 0u) {
+            --e.split_cooldown;
+            return single_choice;
+        }
+        if (!e.cpu_valid) {
+            // Probe split once after clean pure-GPU baseline is known.
             uint32_t mg = (static_cast<uint32_t>(M * 3u / 4u)) & ~63u;
             if (mg < 64u || mg >= M) return M;
             return mg;
         }
-        const auto& e = it->second;
-        const double tg = e.gpu_ms_per_tok;
         const double tc = e.cpu_ms_per_tok;
-        const double t_gpu_only = e.l_gpu_ms + static_cast<double>(M) * tg;
-        const double t_cpu_only = e.l_cpu_ms + static_cast<double>(M) * tc;
         const double best_single = std::min(t_gpu_only, t_cpu_only);
-        const uint32_t single_choice = (t_gpu_only <= t_cpu_only) ? M : 0u;
         if (tc > 6.0 * tg) return M;
         if (tg > 6.0 * tc) return 0u;
-        if (e.split_valid && (e.wall_split_ms_per_tok * static_cast<double>(M)) > 0.98 * best_single) {
+        if (e.split_valid && (e.wall_split_ms_per_tok * static_cast<double>(M)) > 0.96 * best_single) {
+            e.split_disabled = true;
+            e.split_cooldown = 64u;
             return single_choice;
         }
         const double raw_mg = (e.l_cpu_ms - e.l_gpu_ms + static_cast<double>(M) * tc) / std::max(1e-9, tg + tc);
@@ -5883,18 +5999,43 @@ struct PrefillEmaTracker {
         return mg;
     }
 
-    void record(int32_t key, uint32_t m_gpu, double gpu_ms, uint32_t m_cpu, double cpu_ms, double wall_ms) {
+    void record(int32_t qtype, uint32_t M, uint32_t N, uint32_t m_gpu, double gpu_ms, uint32_t m_cpu, double cpu_ms, double wall_ms) {
+        if (M == 0u) return;
+        const uint64_t key = make_key(qtype, M, N);
         std::lock_guard<std::mutex> lk(mu);
         auto& e = entries[key];
         // Avoid EMA poisoning: update gpu_ms_per_tok only from pure-GPU calls or strictly GPU-dominated splits.
         if (m_gpu > 0u && gpu_ms > 0.0 && (m_cpu == 0u || wall_ms > cpu_ms + 0.05)) {
             update_ema(e.gpu_ms_per_tok, e.gpu_valid, gpu_ms / static_cast<double>(m_gpu));
         }
+        if (m_cpu == 0u && m_gpu > 0u && gpu_ms > 0.0) {
+            update_ema(e.t_gpu_only_ms, e.gpu_only_valid, gpu_ms);
+            if (e.t_gpu_only_ms <= 0.85) {
+                e.split_disabled = true;
+                e.split_cooldown = 128u;
+            }
+        }
         if (m_cpu > 0u && cpu_ms > 0.0) {
             update_ema(e.cpu_ms_per_tok, e.cpu_valid, cpu_ms / static_cast<double>(m_cpu));
         }
+        if (m_gpu == 0u && m_cpu > 0u && cpu_ms > 0.0) {
+            update_ema(e.t_cpu_only_ms, e.cpu_only_valid, cpu_ms);
+        }
         if (m_gpu > 0u && m_cpu > 0u && wall_ms > 0.0) {
             update_ema(e.wall_split_ms_per_tok, e.split_valid, wall_ms / static_cast<double>(m_gpu + m_cpu));
+            const double t_gpu_est = e.gpu_only_valid
+                ? e.t_gpu_only_ms
+                : (e.gpu_valid ? (e.l_gpu_ms + static_cast<double>(M) * e.gpu_ms_per_tok) : 1e30);
+            const double t_cpu_est = e.cpu_only_valid
+                ? e.t_cpu_only_ms
+                : (e.cpu_valid ? (e.l_cpu_ms + static_cast<double>(M) * e.cpu_ms_per_tok) : 1e30);
+            const double best_single = std::min(t_gpu_est, t_cpu_est);
+            const bool gpu_faster = (t_gpu_est <= t_cpu_est);
+            if ((best_single < 1e29 && wall_ms > 0.96 * best_single) ||
+                (gpu_faster && t_gpu_est < 1e29 && wall_ms > 0.97 * t_gpu_est)) {
+                e.split_disabled = true;
+                e.split_cooldown = 64u;
+            }
         }
     }
 };
@@ -6048,7 +6189,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_prefill_m_split_quant_f32(
     } else if (!gpu_has && cpu_avail) {
         m_gpu = 0u;
     } else {
-        m_gpu = prefill_ema_tracker().choose_m_gpu(qtype, M, forced_gpu_frac);
+        m_gpu = prefill_ema_tracker().choose_m_gpu(qtype, M, N, forced_gpu_frac);
     }
     const uint32_t m_cpu = M - m_gpu;
 
@@ -6078,7 +6219,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_prefill_m_split_quant_f32(
             cpu_th = std::thread([&]() {
                 const double tc0 = run_ms_now();
                 const float* xc = x_f32 + static_cast<size_t>(m_gpu) * K;
-                if ((qtype == 2 || qtype == 8 || qtype == 40 || qtype == 41 || qtype == 43) &&
+                if ((qtype == 2 || qtype == 8 || qtype == 13 || qtype == 22 ||
+                     qtype == 40 || qtype == 41 || qtype == 43) &&
                     SharedCpuPool::instance().core_quant_gemm_f32(qtype, w_cpu, N, K, xc, cpu_dst, m_cpu)) {
                     // computed via nexus_core
                 } else {
@@ -6127,7 +6269,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_prefill_m_split_quant_f32(
         }
         const double tc0 = run_ms_now();
         const float* xc = x_f32 + static_cast<size_t>(m_gpu) * K;
-        if ((qtype == 2 || qtype == 8 || qtype == 40 || qtype == 41 || qtype == 43) &&
+        if ((qtype == 2 || qtype == 8 || qtype == 13 || qtype == 22 ||
+             qtype == 40 || qtype == 41 || qtype == 43) &&
             SharedCpuPool::instance().core_quant_gemm_f32(qtype, w_cpu, N, K, xc, cpu_dst, m_cpu)) {
             // computed via nexus_core
         } else {
@@ -6154,7 +6297,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_prefill_m_split_quant_f32(
             cpu_dst = h->prefill_cpu_y_tmp.data();
         }
         const double tc0 = run_ms_now();
-        if ((qtype == 2 || qtype == 8 || qtype == 40 || qtype == 41 || qtype == 43) &&
+        if ((qtype == 2 || qtype == 8 || qtype == 13 || qtype == 22 ||
+             qtype == 40 || qtype == 41 || qtype == 43) &&
             SharedCpuPool::instance().core_quant_gemm_f32(qtype, w_cpu, N, K, x_f32, cpu_dst, m_cpu)) {
             // computed via nexus_core
         } else {
@@ -6171,7 +6315,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_prefill_m_split_quant_f32(
     if (m_gpu > 0u) h->stat_gpu_calls++;
     if (m_cpu > 0u) h->stat_cpu_calls++;
     if (m_gpu > 0u && m_cpu > 0u) h->stat_omni_split_calls++;
-    prefill_ema_tracker().record(qtype, m_gpu, gpu_ms, m_cpu, cpu_ms, wall_ms);
+    prefill_ema_tracker().record(qtype, M, N, m_gpu, gpu_ms, m_cpu, cpu_ms, wall_ms);
 
     if (out_m_gpu_or_null) *out_m_gpu_or_null = m_gpu;
     if (out_m_cpu_or_null) *out_m_cpu_or_null = m_cpu;
@@ -6254,7 +6398,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_prefill_m_split_bf16_x12_f32(
     uint32_t m_gpu = 0u;
     if (gpu_has && !cpu_avail) m_gpu = M;
     else if (!gpu_has && cpu_avail) m_gpu = 0u;
-    else m_gpu = prefill_ema_tracker().choose_m_gpu(kEmaKeyBf16X12, M, forced_gpu_frac);
+    else m_gpu = prefill_ema_tracker().choose_m_gpu(kEmaKeyBf16X12, M, N, forced_gpu_frac);
     const uint32_t m_cpu = M - m_gpu;
 
     const bool direct_y = (bias_or_null == nullptr && add_to_y == 0);
@@ -6320,7 +6464,7 @@ NEXUS_CLOUD_API int32_t nexus_cloud_prefill_m_split_bf16_x12_f32(
     if (m_gpu > 0u) h->stat_gpu_calls++;
     if (m_cpu > 0u) h->stat_cpu_calls++;
     if (m_gpu > 0u && m_cpu > 0u) h->stat_omni_split_calls++;
-    prefill_ema_tracker().record(kEmaKeyBf16X12, m_gpu, gpu_ms, m_cpu, cpu_ms, wall_ms);
+    prefill_ema_tracker().record(kEmaKeyBf16X12, M, N, m_gpu, gpu_ms, m_cpu, cpu_ms, wall_ms);
 
     if (out_m_gpu_or_null) *out_m_gpu_or_null = m_gpu;
     if (out_m_cpu_or_null) *out_m_cpu_or_null = m_cpu;

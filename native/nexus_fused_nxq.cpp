@@ -1562,216 +1562,13 @@ NEXUS_FNXQ_NOINLINE void eval_e8_strip_tmac_nr4(
 #endif
 }
 
-/* Shared-LUT sparse NXQ2_E8 T-MAC evaluator across bucketed active rows in ONE b-loop.
- * Buckets remove all per-row branching inside the K loop:
- *   k1/k2 -> scalar LUT gather on active m lanes only
- *   lo4/hi4 -> 128-bit 4-lane half loads
- *   f8 -> full 8-lane AVX2/NEON. */
-NEXUS_FNXQ_NOINLINE void eval_e8_sparse_rows_tmac(
-    const uint8_t* w_base, size_t row_bytes, const ActQ8KMaj& act,
-    uint32_t b_beg, uint32_t b_end,
-    const uint8_t* rows_k1, uint32_t n_k1,
-    const uint8_t* rows_k2, uint32_t n_k2,
-    const uint8_t* rows_lo4, uint32_t n_lo4,
-    const uint8_t* rows_hi4, uint32_t n_hi4,
-    const uint8_t* rows_f8, uint32_t n_f8,
-    const uint8_t (*m_act_of)[8],
-    const uint8_t* k_act_of,
+/* Shared-LUT sparse NXQ2_E8 T-MAC evaluator moved to branchless eval_e8_indexed_tmac_nr4. */
+NEXUS_FNXQ_NOINLINE void eval_e8_indexed_tmac_nr4(
+    const uint8_t* w_base, size_t row_bytes,
+    const uint8_t* act_rows, uint32_t n_act_rows,
+    const ActQ8KMaj& act, uint32_t b_beg, uint32_t b_end,
     float* acc_ptr
-) noexcept {
-    static constexpr uint32_t kBlkB = FusedNxqTraits<NEXUS_QTYPE_NXQ2_E8>::kBlockBytes;
-    const int16_t* const t_lut = act.e8lut;
-    const uint32_t m_pad = act.m_pad;
-
-#if NEXUS_FNXQ_HAS_AVX2
-    const __m256i k32_19 = _mm256_set1_epi32((19 << 16) | 32);
-    const __m128i k32_19_128 = _mm256_castsi256_si128(k32_19);
-#endif
-    for (uint32_t b = b_beg; b < b_end; ++b) {
-        const int16_t* const t0_s = t_lut + static_cast<size_t>(b) * (4u * 256u * 8u);
-        const int16_t* const t1_s = t0_s + 256u * 8u;
-        const int16_t* const t2_s = t0_s + 512u * 8u;
-        const int16_t* const t3_s = t0_s + 768u * 8u;
-        const float* const xdb = act.d + static_cast<size_t>(b) * m_pad;
-        const size_t boff = static_cast<size_t>(b) * kBlkB;
-
-        for (uint32_t i = 0u; i < n_k1; ++i) {
-            const uint32_t r = rows_k1[i];
-            const uint32_t m0 = m_act_of[r][0];
-            const uint8_t* bp = w_base + static_cast<size_t>(r) * row_bytes + boff;
-            const float wd = f16_to_f32(load_u16_le(bp));
-            const int32_t s1 = static_cast<int32_t>(
-                t0_s[bp[2] * 8u + m0] + t1_s[bp[4] * 8u + m0] + t2_s[bp[6] * 8u + m0] + t3_s[bp[8] * 8u + m0]);
-            const int32_t s2 = static_cast<int32_t>(
-                t0_s[bp[3] * 8u + m0] + t1_s[bp[5] * 8u + m0] + t2_s[bp[7] * 8u + m0] + t3_s[bp[9] * 8u + m0]);
-            acc_ptr[static_cast<size_t>(r) * 8u + m0] += (wd * xdb[m0]) * static_cast<float>(32 * s1 + 19 * s2);
-        }
-        for (uint32_t i = 0u; i < n_k2; ++i) {
-            const uint32_t r = rows_k2[i];
-            const uint32_t m0 = m_act_of[r][0];
-            const uint32_t m1 = m_act_of[r][1];
-            const uint8_t* bp = w_base + static_cast<size_t>(r) * row_bytes + boff;
-            const float wd = f16_to_f32(load_u16_le(bp));
-            const size_t o2 = static_cast<size_t>(bp[2]) * 8u, o4 = static_cast<size_t>(bp[4]) * 8u;
-            const size_t o6 = static_cast<size_t>(bp[6]) * 8u, o8 = static_cast<size_t>(bp[8]) * 8u;
-            const size_t o3 = static_cast<size_t>(bp[3]) * 8u, o5 = static_cast<size_t>(bp[5]) * 8u;
-            const size_t o7 = static_cast<size_t>(bp[7]) * 8u, o9 = static_cast<size_t>(bp[9]) * 8u;
-            float* dst = acc_ptr + static_cast<size_t>(r) * 8u;
-            const int32_t s1_0 = static_cast<int32_t>(t0_s[o2 + m0] + t1_s[o4 + m0] + t2_s[o6 + m0] + t3_s[o8 + m0]);
-            const int32_t s2_0 = static_cast<int32_t>(t0_s[o3 + m0] + t1_s[o5 + m0] + t2_s[o7 + m0] + t3_s[o9 + m0]);
-            const int32_t s1_1 = static_cast<int32_t>(t0_s[o2 + m1] + t1_s[o4 + m1] + t2_s[o6 + m1] + t3_s[o8 + m1]);
-            const int32_t s2_1 = static_cast<int32_t>(t0_s[o3 + m1] + t1_s[o5 + m1] + t2_s[o7 + m1] + t3_s[o9 + m1]);
-            dst[m0] += (wd * xdb[m0]) * static_cast<float>(32 * s1_0 + 19 * s2_0);
-            dst[m1] += (wd * xdb[m1]) * static_cast<float>(32 * s1_1 + 19 * s2_1);
-        }
-
-#if NEXUS_FNXQ_HAS_AVX2
-        if (n_lo4 > 0u) {
-            const __m128 xd_lo = _mm_loadu_ps(xdb);
-            for (uint32_t i = 0u; i < n_lo4; ++i) {
-                const uint32_t r = rows_lo4[i];
-                const uint8_t* bp = w_base + static_cast<size_t>(r) * row_bytes + boff;
-                const __m128i s1 = _mm_add_epi16(
-                    _mm_add_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(t0_s + bp[2] * 8u)),
-                                  _mm_loadl_epi64(reinterpret_cast<const __m128i*>(t1_s + bp[4] * 8u))),
-                    _mm_add_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(t2_s + bp[6] * 8u)),
-                                  _mm_loadl_epi64(reinterpret_cast<const __m128i*>(t3_s + bp[8] * 8u))));
-                const __m128i s2 = _mm_add_epi16(
-                    _mm_add_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(t0_s + bp[3] * 8u)),
-                                  _mm_loadl_epi64(reinterpret_cast<const __m128i*>(t1_s + bp[5] * 8u))),
-                    _mm_add_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(t2_s + bp[7] * 8u)),
-                                  _mm_loadl_epi64(reinterpret_cast<const __m128i*>(t3_s + bp[9] * 8u))));
-                const __m128i dot4 = _mm_madd_epi16(_mm_unpacklo_epi16(s1, s2), k32_19_128);
-                const __m128 wd4 = _mm_set1_ps(f16_to_f32(load_u16_le(bp)));
-                float* dst = acc_ptr + static_cast<size_t>(r) * 8u;
-                _mm_store_ps(dst, _mm_fmadd_ps(_mm_cvtepi32_ps(dot4), _mm_mul_ps(wd4, xd_lo), _mm_load_ps(dst)));
-            }
-        }
-        if (n_hi4 > 0u) {
-            const __m128 xd_hi = _mm_loadu_ps(xdb + 4);
-            for (uint32_t i = 0u; i < n_hi4; ++i) {
-                const uint32_t r = rows_hi4[i];
-                const uint8_t* bp = w_base + static_cast<size_t>(r) * row_bytes + boff;
-                const __m128i s1 = _mm_add_epi16(
-                    _mm_add_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(t0_s + bp[2] * 8u + 4u)),
-                                  _mm_loadl_epi64(reinterpret_cast<const __m128i*>(t1_s + bp[4] * 8u + 4u))),
-                    _mm_add_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(t2_s + bp[6] * 8u + 4u)),
-                                  _mm_loadl_epi64(reinterpret_cast<const __m128i*>(t3_s + bp[8] * 8u + 4u))));
-                const __m128i s2 = _mm_add_epi16(
-                    _mm_add_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(t0_s + bp[3] * 8u + 4u)),
-                                  _mm_loadl_epi64(reinterpret_cast<const __m128i*>(t1_s + bp[5] * 8u + 4u))),
-                    _mm_add_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(t2_s + bp[7] * 8u + 4u)),
-                                  _mm_loadl_epi64(reinterpret_cast<const __m128i*>(t3_s + bp[9] * 8u + 4u))));
-                const __m128i dot4 = _mm_madd_epi16(_mm_unpacklo_epi16(s1, s2), k32_19_128);
-                const __m128 wd4 = _mm_set1_ps(f16_to_f32(load_u16_le(bp)));
-                float* dst = acc_ptr + static_cast<size_t>(r) * 8u + 4u;
-                _mm_store_ps(dst, _mm_fmadd_ps(_mm_cvtepi32_ps(dot4), _mm_mul_ps(wd4, xd_hi), _mm_load_ps(dst)));
-            }
-        }
-        if (n_f8 > 0u) {
-            const __m128i* t0 = reinterpret_cast<const __m128i*>(t0_s);
-            const __m128i* t1 = reinterpret_cast<const __m128i*>(t1_s);
-            const __m128i* t2 = reinterpret_cast<const __m128i*>(t2_s);
-            const __m128i* t3 = reinterpret_cast<const __m128i*>(t3_s);
-            const __m256 xd_v = _mm256_loadu_ps(xdb);
-            for (uint32_t i = 0u; i < n_f8; ++i) {
-                const uint32_t r = rows_f8[i];
-                const uint8_t* bp = w_base + static_cast<size_t>(r) * row_bytes + boff;
-                const __m128i s1 = _mm_add_epi16(
-                    _mm_add_epi16(_mm_load_si128(t0 + bp[2]), _mm_load_si128(t1 + bp[4])),
-                    _mm_add_epi16(_mm_load_si128(t2 + bp[6]), _mm_load_si128(t3 + bp[8])));
-                const __m128i s2 = _mm_add_epi16(
-                    _mm_add_epi16(_mm_load_si128(t0 + bp[3]), _mm_load_si128(t1 + bp[5])),
-                    _mm_add_epi16(_mm_load_si128(t2 + bp[7]), _mm_load_si128(t3 + bp[9])));
-                const __m256i s12 = _mm256_inserti128_si256(
-                    _mm256_castsi128_si256(_mm_unpacklo_epi16(s1, s2)),
-                    _mm_unpackhi_epi16(s1, s2), 1);
-                const __m256i dot8 = _mm256_madd_epi16(s12, k32_19);
-                const __m256 wd = _mm256_set1_ps(f16_to_f32(load_u16_le(bp)));
-                float* dst = acc_ptr + static_cast<size_t>(r) * 8u;
-                _mm256_store_ps(dst, _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot8), _mm256_mul_ps(wd, xd_v), _mm256_load_ps(dst)));
-            }
-        }
-#elif NEXUS_FNXQ_HAS_NEON
-        if (n_lo4 > 0u) {
-            const float32x4_t xd_lo = vld1q_f32(xdb);
-            for (uint32_t i = 0u; i < n_lo4; ++i) {
-                const uint32_t r = rows_lo4[i];
-                const uint8_t* bp = w_base + static_cast<size_t>(r) * row_bytes + boff;
-                const int16x4_t s1 = vadd_s16(
-                    vadd_s16(vld1_s16(t0_s + bp[2] * 8u), vld1_s16(t1_s + bp[4] * 8u)),
-                    vadd_s16(vld1_s16(t2_s + bp[6] * 8u), vld1_s16(t3_s + bp[8] * 8u)));
-                const int16x4_t s2 = vadd_s16(
-                    vadd_s16(vld1_s16(t0_s + bp[3] * 8u), vld1_s16(t1_s + bp[5] * 8u)),
-                    vadd_s16(vld1_s16(t2_s + bp[7] * 8u), vld1_s16(t3_s + bp[9] * 8u)));
-                const int32x4_t d_lo = vmlal_n_s16(vmull_n_s16(s1, 32), s2, 19);
-                const float wd = f16_to_f32(load_u16_le(bp));
-                float* dst = acc_ptr + static_cast<size_t>(r) * 8u;
-                vst1q_f32(dst, vfmaq_f32(vld1q_f32(dst), vcvtq_f32_s32(d_lo), vmulq_n_f32(xd_lo, wd)));
-            }
-        }
-        if (n_hi4 > 0u) {
-            const float32x4_t xd_hi = vld1q_f32(xdb + 4);
-            for (uint32_t i = 0u; i < n_hi4; ++i) {
-                const uint32_t r = rows_hi4[i];
-                const uint8_t* bp = w_base + static_cast<size_t>(r) * row_bytes + boff;
-                const int16x4_t s1 = vadd_s16(
-                    vadd_s16(vld1_s16(t0_s + bp[2] * 8u + 4u), vld1_s16(t1_s + bp[4] * 8u + 4u)),
-                    vadd_s16(vld1_s16(t2_s + bp[6] * 8u + 4u), vld1_s16(t3_s + bp[8] * 8u + 4u)));
-                const int16x4_t s2 = vadd_s16(
-                    vadd_s16(vld1_s16(t0_s + bp[3] * 8u + 4u), vld1_s16(t1_s + bp[5] * 8u + 4u)),
-                    vadd_s16(vld1_s16(t2_s + bp[7] * 8u + 4u), vld1_s16(t3_s + bp[9] * 8u + 4u)));
-                const int32x4_t d_hi = vmlal_n_s16(vmull_n_s16(s1, 32), s2, 19);
-                const float wd = f16_to_f32(load_u16_le(bp));
-                float* dst = acc_ptr + static_cast<size_t>(r) * 8u + 4u;
-                vst1q_f32(dst, vfmaq_f32(vld1q_f32(dst), vcvtq_f32_s32(d_hi), vmulq_n_f32(xd_hi, wd)));
-            }
-        }
-        if (n_f8 > 0u) {
-            const float32x4_t xd_lo = vld1q_f32(xdb);
-            const float32x4_t xd_hi = vld1q_f32(xdb + 4);
-            for (uint32_t i = 0u; i < n_f8; ++i) {
-                const uint32_t r = rows_f8[i];
-                const uint8_t* bp = w_base + static_cast<size_t>(r) * row_bytes + boff;
-                const int16x8_t s1 = vaddq_s16(
-                    vaddq_s16(vld1q_s16(t0_s + bp[2] * 8u), vld1q_s16(t1_s + bp[4] * 8u)),
-                    vaddq_s16(vld1q_s16(t2_s + bp[6] * 8u), vld1q_s16(t3_s + bp[8] * 8u)));
-                const int16x8_t s2 = vaddq_s16(
-                    vaddq_s16(vld1q_s16(t0_s + bp[3] * 8u), vld1q_s16(t1_s + bp[5] * 8u)),
-                    vaddq_s16(vld1q_s16(t2_s + bp[7] * 8u), vld1q_s16(t3_s + bp[9] * 8u)));
-                const int32x4_t d_lo = vmlal_n_s16(vmull_n_s16(vget_low_s16(s1), 32), vget_low_s16(s2), 19);
-                const int32x4_t d_hi = vmlal_n_s16(vmull_n_s16(vget_high_s16(s1), 32), vget_high_s16(s2), 19);
-                const float wd = f16_to_f32(load_u16_le(bp));
-                float* dst = acc_ptr + static_cast<size_t>(r) * 8u;
-                vst1q_f32(dst, vfmaq_f32(vld1q_f32(dst), vcvtq_f32_s32(d_lo), vmulq_n_f32(xd_lo, wd)));
-                vst1q_f32(dst + 4, vfmaq_f32(vld1q_f32(dst + 4), vcvtq_f32_s32(d_hi), vmulq_n_f32(xd_hi, wd)));
-            }
-        }
-#else
-        auto run_bucket = [&](const uint8_t* list, uint32_t cnt) noexcept {
-            for (uint32_t i = 0u; i < cnt; ++i) {
-                const uint32_t r = list[i];
-                const uint8_t* bp = w_base + static_cast<size_t>(r) * row_bytes + boff;
-                const float wd = f16_to_f32(load_u16_le(bp));
-                const uint32_t ka = k_act_of[r];
-                float* dst = acc_ptr + static_cast<size_t>(r) * 8u;
-                for (uint32_t k = 0u; k < ka; ++k) {
-                    const uint32_t m = m_act_of[r][k];
-                    const int32_t s1 = static_cast<int32_t>(
-                        t0_s[bp[2] * 8u + m] + t1_s[bp[4] * 8u + m] + t2_s[bp[6] * 8u + m] + t3_s[bp[8] * 8u + m]);
-                    const int32_t s2 = static_cast<int32_t>(
-                        t0_s[bp[3] * 8u + m] + t1_s[bp[5] * 8u + m] + t2_s[bp[7] * 8u + m] + t3_s[bp[9] * 8u + m]);
-                    dst[m] += (wd * xdb[m]) * static_cast<float>(32 * s1 + 19 * s2);
-                }
-            }
-        };
-        run_bucket(rows_lo4, n_lo4);
-        run_bucket(rows_hi4, n_hi4);
-        run_bucket(rows_f8, n_f8);
-#endif
-    }
-    (void)k_act_of;
-}
+) noexcept;
 
 template <int32_t QType>
 NEXUS_FNXQ_NOINLINE void eval_range_gemm_csr(
@@ -1880,24 +1677,20 @@ NEXUS_FNXQ_NOINLINE uint64_t eval_swiglu_tile_sparse(
     }
 
     uint8_t act_rows[NR];
-    uint8_t row_m_mask[NR];
     uint8_t k_act_of[NR] = {};
     uint8_t m_act_of[NR][8];
     float   g_act[NR][8];
     uint32_t n_act_rows = 0u;
-    uint32_t union_m_mask = 0u;
     uint64_t loc_active = 0ull;
 
     for (uint32_t n = 0u; n < NR; ++n) {
         uint32_t k_act = 0u;
-        uint8_t mask = 0u;
         for (uint32_t m = 0u; m < act.mc; ++m) {
             float gv = g[m][n];
             if (ogate) gv += eval_csr_row(ogate, r0 + n, xu_m + static_cast<size_t>(m) * hidden_dim);
             if (std::fabs(gv) >= gate_threshold) {
                 m_act_of[n][k_act] = static_cast<uint8_t>(m);
                 g_act[n][m] = gv;
-                mask |= static_cast<uint8_t>(1u << m);
                 ++k_act;
             } else {
                 y_m[static_cast<size_t>(m) * inter_dim + r0 + n] = 0.0f;
@@ -1905,9 +1698,7 @@ NEXUS_FNXQ_NOINLINE uint64_t eval_swiglu_tile_sparse(
         }
         if (k_act > 0u) {
             act_rows[n_act_rows] = static_cast<uint8_t>(n);
-            row_m_mask[n_act_rows] = mask;
             k_act_of[n] = static_cast<uint8_t>(k_act);
-            union_m_mask |= mask;
             ++n_act_rows;
             loc_active += k_act;
         }
@@ -1921,24 +1712,11 @@ NEXUS_FNXQ_NOINLINE uint64_t eval_swiglu_tile_sparse(
     if constexpr (QType == NEXUS_QTYPE_NXQ2_E8) {
         if (m_pad > 1u) {
             alignas(32) float u_acc[NR * 8u] = {};
-            uint8_t rows_k1[NR], rows_k2[NR], rows_lo4[NR], rows_hi4[NR], rows_f8[NR];
-            uint32_t n_k1 = 0u, n_k2 = 0u, n_lo4 = 0u, n_hi4 = 0u, n_f8 = 0u;
-            for (uint32_t i = 0u; i < n_act_rows; ++i) {
-                const uint8_t rn = act_rows[i];
-                const uint8_t mask = row_m_mask[i];
-                const uint8_t ka = k_act_of[rn];
-                if (ka == 1u) rows_k1[n_k1++] = rn;
-                else if (ka == 2u) rows_k2[n_k2++] = rn;
-                else if ((mask & 0xF0u) == 0u) rows_lo4[n_lo4++] = rn;
-                else if ((mask & 0x0Fu) == 0u) rows_hi4[n_hi4++] = rn;
-                else rows_f8[n_f8++] = rn;
-            }
+            const uint8_t* const wu_base = wup_q + static_cast<size_t>(r0) * row_bytes;
             for (uint32_t b0 = 0u; b0 < nb; b0 += kE8BTile) {
                 const uint32_t b_end = (std::min)(nb, b0 + kE8BTile);
-                eval_e8_sparse_rows_tmac(
-                    wup_q + static_cast<size_t>(r0) * row_bytes, row_bytes, act, b0, b_end,
-                    rows_k1, n_k1, rows_k2, n_k2, rows_lo4, n_lo4, rows_hi4, n_hi4, rows_f8, n_f8,
-                    m_act_of, k_act_of, u_acc);
+                eval_e8_indexed_tmac_nr4(
+                    wu_base, row_bytes, act_rows, n_act_rows, act, b0, b_end, u_acc);
             }
             for (uint32_t i = 0u; i < n_act_rows; ++i) {
                 const uint32_t n = act_rows[i];
@@ -1952,9 +1730,10 @@ NEXUS_FNXQ_NOINLINE uint64_t eval_swiglu_tile_sparse(
             }
             return loc_active;
         }
-        /* M==1: share t0..t3 and act.d[b] across all active rows in ONE b-loop. */
+        /* M==1: share t0..t3 and act.d[b] across all active rows in ONE b-loop (4-row unrolled + prefetch). */
         float u_m1[NR] = {};
         const int16_t* const t_lut = act.e8lut;
+        const uint8_t* const wu_base = wup_q + static_cast<size_t>(r0) * row_bytes;
         for (uint32_t b = 0u; b < nb; ++b) {
             const float xd = act.d[b];
             const int16_t* const t0 = t_lut + static_cast<size_t>(b) * 1024u;
@@ -1962,12 +1741,31 @@ NEXUS_FNXQ_NOINLINE uint64_t eval_swiglu_tile_sparse(
             const int16_t* const t2 = t0 + 512u;
             const int16_t* const t3 = t0 + 768u;
             const size_t boff = static_cast<size_t>(b) * kBlkB;
-            for (uint32_t i = 0u; i < n_act_rows; ++i) {
-                const uint32_t n = act_rows[i];
-                const uint8_t* bp = wup_q + static_cast<size_t>(r0 + n) * row_bytes + boff;
+#if NEXUS_FNXQ_HAS_AVX2
+            if (b + 2u < nb) {
+                const size_t p_off = static_cast<size_t>(b + 2u) * kBlkB;
+                for (uint32_t i = 0u; i < n_act_rows; ++i) {
+                    _mm_prefetch(reinterpret_cast<const char*>(
+                        wu_base + static_cast<size_t>(act_rows[i]) * row_bytes + p_off), _MM_HINT_T0);
+                }
+            }
+#endif
+            auto step_m1 = [&](uint32_t idx) noexcept {
+                const uint32_t n = act_rows[idx];
+                const uint8_t* bp = wu_base + static_cast<size_t>(n) * row_bytes + boff;
                 const int32_t s1 = static_cast<int32_t>(t0[bp[2]] + t1[bp[4]] + t2[bp[6]] + t3[bp[8]]);
                 const int32_t s2 = static_cast<int32_t>(t0[bp[3]] + t1[bp[5]] + t2[bp[7]] + t3[bp[9]]);
-                u_m1[i] += (f16_to_f32(load_u16_le(bp)) * xd) * static_cast<float>(32 * s1 + 19 * s2);
+                u_m1[idx] += (f16_to_f32(load_u16_le(bp)) * xd) * static_cast<float>(32 * s1 + 19 * s2);
+            };
+            uint32_t i = 0u;
+            for (; i + 4u <= n_act_rows; i += 4u) {
+                step_m1(i + 0u);
+                step_m1(i + 1u);
+                step_m1(i + 2u);
+                step_m1(i + 3u);
+            }
+            for (; i < n_act_rows; ++i) {
+                step_m1(i);
             }
         }
         for (uint32_t i = 0u; i < n_act_rows; ++i) {

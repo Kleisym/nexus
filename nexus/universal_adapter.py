@@ -38,8 +38,10 @@ from .native_ffi import (
     NEXUS_QTYPE_Q4_0,
     NEXUS_QTYPE_Q4_0_4X4,
     NEXUS_QTYPE_Q4_K,
+    NEXUS_QTYPE_Q5_K,
     NEXUS_QTYPE_Q6_K,
     NEXUS_QTYPE_Q8_0,
+    NEXUS_QTYPE_IQ2_S,
     NexusCloudHandle,
     NexusMatrix,
     NxqMatrix,
@@ -69,9 +71,11 @@ VALID_PRECISIONS = (
     "q4_0",
     "q4_0_4x4",
     "q4_k",
+    "q5_k",
     "iq4_xs",
     "iq4_nl",
     "iq3_s",
+    "iq2_s",
     "iq2_xxs",
     "iq2_xs",
     "iq1_s",
@@ -94,10 +98,12 @@ _QUANT_MAP: dict[str, int] = {
     "q4_0_4x4": NEXUS_QTYPE_Q4_0_4X4,
     "q8_0": NEXUS_QTYPE_Q8_0,
     "q4_k": NEXUS_QTYPE_Q4_K,
+    "q5_k": NEXUS_QTYPE_Q5_K,
     "q6_k": NEXUS_QTYPE_Q6_K,
     "iq4_xs": NEXUS_QTYPE_IQ4_XS,
     "iq4_nl": NEXUS_QTYPE_IQ4_NL,
     "iq3_s": NEXUS_QTYPE_IQ3_S,
+    "iq2_s": NEXUS_QTYPE_IQ2_S,
     "iq2_xxs": NEXUS_QTYPE_IQ2_XXS,
     "iq2_xs": NEXUS_QTYPE_IQ2_XS,
     "iq1_s": NEXUS_QTYPE_IQ1_S,
@@ -114,10 +120,12 @@ _ALIGN_MAP: dict[str, int] = {
     "q4_0_4x4": 32,
     "q8_0": 32,
     "q4_k": 256,
+    "q5_k": 256,
     "q6_k": 256,
     "iq4_xs": 256,
     "iq4_nl": 32,
     "iq3_s": 256,
+    "iq2_s": 256,
     "iq2_xxs": 256,
     "iq2_xs": 256,
     "iq1_s": 256,
@@ -155,6 +163,10 @@ class ModelArchitectureProfile:
     has_mmproj: bool = False
     has_lora: bool = False
     shard_count: int = 1
+    has_lowrank_hc: bool = False
+    has_quant_3d_moe: bool = False
+    has_ngram_ple: bool = False
+    has_vl_spatial_merger: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -179,6 +191,10 @@ class ModelArchitectureProfile:
             "has_mmproj": bool(self.has_mmproj),
             "has_lora": bool(self.has_lora),
             "shard_count": int(self.shard_count),
+            "has_lowrank_hc": bool(self.has_lowrank_hc),
+            "has_quant_3d_moe": bool(self.has_quant_3d_moe),
+            "has_ngram_ple": bool(self.has_ngram_ple),
+            "has_vl_spatial_merger": bool(self.has_vl_spatial_merger),
         }
 
 
@@ -245,6 +261,10 @@ def detect_checkpoint_architecture(
     has_ple = False
     has_mmproj = False
     has_lora = False
+    has_lowrank_hc = False
+    has_quant_3d_moe = False
+    has_ngram_ple = False
+    has_vl_spatial_merger = False
     shard_count = 1
     mtp_mode = "sequential"
     kv_lora_rank = 0
@@ -325,15 +345,30 @@ def detect_checkpoint_architecture(
         if any(tag in ln for tag in ("hc_attn", "hc_ffn", "hyper_conn")):
             has_hc = True
             signals.append("tensor:hyper_connections")
+        if ("hc_" in ln and "_down.weight" in ln) or ("hc_" in ln and "_up_alpha.weight" in ln):
+            has_hc = True
+            has_lowrank_hc = True
+            signals.append("tensor:lowrank_hc")
+        if "ffn_gate_exps.weight" in ln or "ffn_gate_up_exps.weight" in ln:
+            has_moe = True
+            has_quant_3d_moe = True
+            signals.append("tensor:quant_3d_moe")
         if any(tag in ln for tag in ("indexer", "attn_idx")):
             has_indexer = True
             signals.append("tensor:sparse_indexer")
-        if any(tag in ln for tag in ("per_layer_embd", "per_layer_token_embd", ".ple.", "ple_table")):
+        if any(tag in ln for tag in ("per_layer_embd", "per_layer_token_embd", ".ple.", "ple_table", "ple_embd.weight", "ngram_ple.weight")):
             has_ple = True
             signals.append("tensor:lazy_ple")
+        if any(tag in ln for tag in ("per_layer_token_embd.weight", "ple_embd.weight", "ngram_ple.weight")):
+            has_ple = True
+            has_ngram_ple = True
+            signals.append("tensor:ngram_ple")
         if any(tag in ln for tag in ("v.patch_embd", "mm.0.", "mmproj")):
             has_mmproj = True
             signals.append("tensor:mmproj")
+        if any(tag in ln for tag in ("v.merger.", "mm.merger.", "mm.0.weight")):
+            has_vl_spatial_merger = True
+            signals.append("tensor:vl_spatial_merger")
         if ".lora_a" in ln or ".lora_b" in ln:
             has_lora = True
             signals.append("tensor:lora")
@@ -385,6 +420,10 @@ def detect_checkpoint_architecture(
         has_mmproj=has_mmproj,
         has_lora=has_lora,
         shard_count=shard_count,
+        has_lowrank_hc=has_lowrank_hc,
+        has_quant_3d_moe=has_quant_3d_moe,
+        has_ngram_ple=has_ngram_ple,
+        has_vl_spatial_merger=has_vl_spatial_merger,
     )
 
 

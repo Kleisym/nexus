@@ -36,12 +36,14 @@ NEXUS_MODE_X12 = 12
 NEXUS_QTYPE_Q4_0 = 2
 NEXUS_QTYPE_Q8_0 = 8
 NEXUS_QTYPE_Q4_K = 12
+NEXUS_QTYPE_Q5_K = 13
 NEXUS_QTYPE_Q6_K = 14
 NEXUS_QTYPE_IQ2_XXS = 16
 NEXUS_QTYPE_IQ2_XS = 17
 NEXUS_QTYPE_IQ1_S = 19
 NEXUS_QTYPE_IQ4_NL = 20
 NEXUS_QTYPE_IQ3_S = 21
+NEXUS_QTYPE_IQ2_S = 22
 NEXUS_QTYPE_IQ4_XS = 23
 NEXUS_QTYPE_NXQ4_H = 40
 NEXUS_QTYPE_NXQ2_H = 41
@@ -98,18 +100,21 @@ NEXUS_TOK_MODE_UNIGRAM = 2
 NEXUS_RT_KV_FP32 = 0
 NEXUS_RT_KV_NXQ4_PARSEVAL = 1
 NEXUS_RT_KV_NXQ2_E8_PARS = 2
+NEXUS_RT_KV_DISK_PAGED = 3
 
 # Quantization block geometry: (block_elems, block_bytes)
 _QUANT_GEOM: dict[int, tuple[int, int]] = {
     NEXUS_QTYPE_Q4_0: (32, 18),
     NEXUS_QTYPE_Q8_0: (32, 34),
     NEXUS_QTYPE_Q4_K: (256, 144),
+    NEXUS_QTYPE_Q5_K: (256, 176),
     NEXUS_QTYPE_Q6_K: (256, 210),
     NEXUS_QTYPE_IQ2_XXS: (256, 66),
     NEXUS_QTYPE_IQ2_XS: (256, 74),
     NEXUS_QTYPE_IQ1_S: (256, 50),
     NEXUS_QTYPE_IQ4_NL: (32, 18),
     NEXUS_QTYPE_IQ3_S: (256, 110),
+    NEXUS_QTYPE_IQ2_S: (256, 82),
     NEXUS_QTYPE_IQ4_XS: (256, 136),
     NEXUS_QTYPE_NXQ4_H: (32, 18),
     NEXUS_QTYPE_NXQ2_H: (32, 10),
@@ -5710,11 +5715,116 @@ def _pack_np(qtype: int, w_f32: np.ndarray) -> bytes:
         return _pack_q8_0_np(w_f32)
     if qtype == NEXUS_QTYPE_Q4_K:
         return _pack_q4_k_np(w_f32)
+    if qtype == NEXUS_QTYPE_Q5_K:
+        return _pack_q5_k_np(w_f32)
     if qtype == NEXUS_QTYPE_IQ4_NL:
         return _pack_iq4_nl_np(w_f32)
+    if qtype == NEXUS_QTYPE_IQ2_S:
+        return _pack_iq2_s_np(w_f32)
     if qtype == NEXUS_QTYPE_IQ4_XS:
         return _pack_iq4_xs_np(w_f32)
     raise ValueError(f"Unsupported qtype={qtype}")
+
+
+def _pack_q5_k_np(w_f32: np.ndarray) -> bytes:
+    """Clean-room NumPy Q5_K encoder (256 elems -> 176 B/block)."""
+    w = np.ascontiguousarray(w_f32, dtype=np.float32)
+    rows, cols = int(w.shape[0]), int(w.shape[1])
+    if (cols % 256) != 0:
+        raise ValueError(f"Q5_K cols={cols} must be divisible by 256")
+    nb = (rows * cols) // 256
+    blks = w.reshape(nb, 8, 32)
+    vmin = np.minimum(np.min(blks, axis=2), np.float32(0.0))
+    vmax = np.max(blks, axis=2)
+    g_mn = -vmin
+    g_sc = (vmax - vmin) / np.float32(31.0)
+    max_sc = np.max(g_sc, axis=1, keepdims=True)
+    max_mn = np.max(g_mn, axis=1, keepdims=True)
+    d_f16 = (max_sc / np.float32(63.0)).astype(np.float16)
+    dmin_f16 = (max_mn / np.float32(63.0)).astype(np.float16)
+    d_real = d_f16.astype(np.float32)
+    dmin_real = dmin_f16.astype(np.float32)
+    inv_d = np.where(d_real > 0.0, np.float32(1.0) / d_real, np.float32(0.0))
+    inv_dmin = np.where(dmin_real > 0.0, np.float32(1.0) / dmin_real, np.float32(0.0))
+    sc_u = np.clip(np.rint(g_sc * inv_d), 0, 63).astype(np.uint8)
+    mn_u = np.clip(np.rint(g_mn * inv_dmin), 0, 63).astype(np.uint8)
+    scales = np.zeros((nb, 12), dtype=np.uint8)
+    for i in range(4):
+        scales[:, i] = (sc_u[:, i] & 63) | ((sc_u[:, i + 4] >> 4) << 6)
+        scales[:, i + 4] = (mn_u[:, i] & 63) | ((mn_u[:, i + 4] >> 4) << 6)
+        scales[:, i + 8] = (sc_u[:, i + 4] & 0x0F) | ((mn_u[:, i + 4] & 0x0F) << 4)
+    d_eff = d_real * sc_u.astype(np.float32)
+    m_eff = dmin_real * mn_u.astype(np.float32)
+    inv_eff = np.where(d_eff > 0.0, np.float32(1.0) / d_eff, np.float32(0.0))
+    q = np.clip(np.rint((blks + m_eff[:, :, None]) * inv_eff[:, :, None]), 0, 31).astype(np.uint8)
+    qh = np.zeros((nb, 32), dtype=np.uint8)
+    qs = np.zeros((nb, 128), dtype=np.uint8)
+    for c in range(4):
+        u1 = np.uint8(1 << (2 * c))
+        u2 = np.uint8(2 << (2 * c))
+        q0 = q[:, 2 * c, :]
+        q1 = q[:, 2 * c + 1, :]
+        qs[:, c * 32 : (c + 1) * 32] = (q0 & 0x0F) | ((q1 & 0x0F) << 4)
+        qh |= np.where((q0 & 16) != 0, u1, np.uint8(0))
+        qh |= np.where((q1 & 16) != 0, u2, np.uint8(0))
+    d_b = d_f16.view(np.uint8).reshape(nb, 2)
+    dm_b = dmin_f16.view(np.uint8).reshape(nb, 2)
+    return np.concatenate([d_b, dm_b, scales, qh, qs], axis=1).reshape(-1).tobytes()
+
+
+def _pack_iq2_s_np(w_f32: np.ndarray) -> bytes:
+    """Clean-room NumPy IQ2_S encoder matching native quant_blk_iq2_s (256 elems -> 82 B/block)."""
+    from .core import iq_tables as _iqt
+
+    w = np.ascontiguousarray(w_f32, dtype=np.float32)
+    rows, cols = int(w.shape[0]), int(w.shape[1])
+    if (cols % 256) != 0:
+        raise ValueError(f"IQ2_S cols={cols} must be divisible by 256")
+    nb = (rows * cols) // 256
+    blks = w.reshape(nb, 256)
+    grid_f = _iqt.IQ2S_GRID.view(np.uint8).reshape(1024, 8).astype(np.float32)
+    out = np.zeros((nb, 82), dtype=np.uint8)
+    ls_arr = np.arange(16, dtype=np.float32)
+    for b in range(nb):
+        src = blks[b]
+        max_amax = float(np.max(np.abs(src)))
+        if max_amax == 0.0:
+            continue
+        d_f16 = np.float16(max_amax / (43.0 * 0.125 * 31.0))
+        out[b, 0:2] = np.frombuffer(d_f16.tobytes(), dtype=np.uint8)
+        unit = float(np.float32(d_f16)) * 0.125
+        if unit <= 0.0:
+            continue
+        dbs = unit * (2.0 * ls_arr + 1.0)
+        for ib32 in range(8):
+            seg = np.abs(src[ib32 * 32 : (ib32 + 1) * 32])
+            s0 = seg[:16][:, None]
+            s1 = seg[16:][:, None]
+            e0 = np.sum(
+                np.minimum(np.minimum((s0 - dbs * 8.0) ** 2, (s0 - dbs * 25.0) ** 2), (s0 - dbs * 43.0) ** 2),
+                axis=0,
+            )
+            e1 = np.sum(
+                np.minimum(np.minimum((s1 - dbs * 8.0) ** 2, (s1 - dbs * 25.0) ** 2), (s1 - dbs * 43.0) ** 2),
+                axis=0,
+            )
+            ls0 = int(np.argmin(e0))
+            ls1 = int(np.argmin(e1))
+            out[b, 74 + ib32] = np.uint8(ls0 | (ls1 << 4))
+            qh_b = 0
+            for l in range(4):
+                db = float(dbs[ls0 if l < 2 else ls1])
+                v = src[ib32 * 32 + l * 8 : ib32 * 32 + (l + 1) * 8]
+                s8 = int(np.sum((v < 0.0).astype(np.uint8) << np.arange(8, dtype=np.uint8)))
+                av = np.abs(v) / db
+                diff = grid_f - av[None, :]
+                best_idx = int(np.argmin(np.sum(diff * diff, axis=1)))
+                g_idx = ib32 * 4 + l
+                out[b, 2 + g_idx] = np.uint8(best_idx & 0xFF)
+                out[b, 34 + g_idx] = np.uint8(s8)
+                qh_b |= ((best_idx >> 8) & 0x03) << (2 * l)
+            out[b, 66 + ib32] = np.uint8(qh_b)
+    return out.reshape(-1).tobytes()
 
 
 def _dequant_np(qtype: int, buf: bytes | memoryview, rows: int, cols: int) -> np.ndarray:
@@ -5740,20 +5850,24 @@ def _dequant_np(qtype: int, buf: bytes | memoryview, rows: int, cols: int) -> np
     if qtype == NEXUS_QTYPE_IQ4_XS:
         return _dequant_iq4_xs_np(buf, rows, cols)
     if qtype in (
+        NEXUS_QTYPE_Q5_K,
         NEXUS_QTYPE_Q6_K,
         NEXUS_QTYPE_IQ2_XXS,
         NEXUS_QTYPE_IQ2_XS,
         NEXUS_QTYPE_IQ1_S,
         NEXUS_QTYPE_IQ3_S,
+        NEXUS_QTYPE_IQ2_S,
     ):
         from .core import iq_tables as _iqt
 
         _fn_map = {
+            NEXUS_QTYPE_Q5_K: _iqt.dequant_q5_k_np,
             NEXUS_QTYPE_Q6_K: _iqt.dequant_q6_k,
             NEXUS_QTYPE_IQ2_XXS: _iqt.dequant_iq2_xxs,
             NEXUS_QTYPE_IQ2_XS: _iqt.dequant_iq2_xs,
             NEXUS_QTYPE_IQ1_S: _iqt.dequant_iq1_s,
             NEXUS_QTYPE_IQ3_S: _iqt.dequant_iq3_s,
+            NEXUS_QTYPE_IQ2_S: _iqt.dequant_iq2_s_np,
         }
         return _fn_map[qtype](buf, rows, cols)
     raise ValueError(f"Unsupported qtype={qtype}")
@@ -18748,6 +18862,24 @@ class NativeDenseRuntime:
             "pos": int(pos.value),
         }
 
+    def attach_disk_kv(
+        self,
+        slab_dir: str | os.PathLike[str],
+        *,
+        page_size: int = 64,
+        kv_codec_mode: int = 0,
+        ram_cache_bytes: int = 0,
+    ) -> int:
+        if not self._handle:
+            raise RuntimeError("NativeDenseRuntime is closed")
+        return runtime_attach_disk_kv(
+            self._handle,
+            slab_dir,
+            page_size=page_size,
+            kv_codec_mode=kv_codec_mode,
+            ram_cache_bytes=ram_cache_bytes,
+        )
+
     def reset_cache(self) -> None:
         if self._handle and self._fn_reset is not None:
             self._fn_reset(ctypes.c_void_p(self._handle))
@@ -19250,3 +19382,937 @@ def cloud_gpu_transformer_generate_greedy(
     if ok != 1:
         raise RuntimeError("nexus_gpu_transformer_generate_greedy failed")
     return [int(x) for x in out[: int(out_n.value)].tolist()]
+
+
+# ---------------------------------------------------------------------------
+# NEXUS v50.0 APEX C-ABI Struct Mirrors & CFUNCTYPE-Isolated Wrappers
+# ---------------------------------------------------------------------------
+def _cfunc(lib: ctypes.CDLL | None, name: str, restype: Any, *argtypes: Any) -> Any:
+    """Bind a C symbol via isolated CFUNCTYPE without mutating shared lib attrs."""
+    if lib is None:
+        return None
+    try:
+        return ctypes.CFUNCTYPE(restype, *argtypes)((name, lib))
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
+def _extract_raw_ptr(handle_or_obj: Any) -> int:
+    if handle_or_obj is None:
+        return 0
+    if isinstance(handle_or_obj, ctypes.c_void_p):
+        return int(handle_or_obj.value or 0)
+    if isinstance(handle_or_obj, int):
+        return int(handle_or_obj)
+    h_attr = getattr(handle_or_obj, "_handle", None)
+    if isinstance(h_attr, ctypes.c_void_p):
+        return int(h_attr.value or 0)
+    if isinstance(h_attr, int):
+        return int(h_attr)
+    return 0
+
+
+class NexusWeight3DViewC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusWeight3DView` (v50.0 APEX)."""
+
+    _fields_ = [
+        ("qtype", ctypes.c_int32),
+        ("num_experts", ctypes.c_uint32),
+        ("rows", ctypes.c_uint32),
+        ("cols", ctypes.c_uint32),
+        ("expert_stride_bytes", ctypes.c_uint64),
+        ("data", ctypes.c_void_p),
+        ("nbytes", ctypes.c_uint64),
+    ]
+
+
+class NexusHcLowRankDescC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusHcLowRankDesc` (v50.0 APEX).
+
+    Shape contract:
+      - `w_down`: `[rank, hidden_dim]` (cols == hidden_dim, NOT C * hidden_dim)
+      - `w_up_alpha`: `[streams, rank]`
+      - `w_up_beta`: `[streams, rank]`
+      - `w_up_hres`: `[streams * streams, rank]`
+    """
+
+    _fields_ = [
+        ("streams", ctypes.c_uint32),
+        ("hidden_dim", ctypes.c_uint32),
+        ("rank", ctypes.c_uint32),
+        ("apply_sinkhorn", ctypes.c_int32),
+        ("sinkhorn_iters", ctypes.c_uint32),
+        ("alpha_scale", ctypes.c_float),
+        ("beta_scale", ctypes.c_float),
+        ("res_scale", ctypes.c_float),
+        ("w_down", _NexusWeightViewC),
+        ("w_up_alpha", _NexusWeightViewC),
+        ("w_up_beta", _NexusWeightViewC),
+        ("w_up_hres", _NexusWeightViewC),
+        ("bias_alpha_or_null", ctypes.c_void_p),
+        ("bias_beta_or_null", ctypes.c_void_p),
+        ("bias_hres_or_null", ctypes.c_void_p),
+        ("static_alpha_or_null", ctypes.c_void_p),
+        ("static_beta_or_null", ctypes.c_void_p),
+        ("static_hres_or_null", ctypes.c_void_p),
+    ]
+
+
+class NexusMoeQuantDescC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusMoeQuantDesc` (v50.0 APEX)."""
+
+    _fields_ = [
+        ("num_experts", ctypes.c_uint32),
+        ("top_k", ctypes.c_uint32),
+        ("inter_dim", ctypes.c_uint32),
+        ("shared_inter_dim", ctypes.c_uint32),
+        ("norm_topk_prob", ctypes.c_int32),
+        ("use_sigmoid_router", ctypes.c_int32),
+        ("fused_gate_up", ctypes.c_int32),
+        ("routed_scaling_factor", ctypes.c_float),
+        ("w_router", _NexusWeightViewC),
+        ("w_gate_exps", NexusWeight3DViewC),
+        ("w_up_exps", NexusWeight3DViewC),
+        ("w_down_exps", NexusWeight3DViewC),
+        ("w_sh_gate", _NexusWeightViewC),
+        ("w_sh_up", _NexusWeightViewC),
+        ("w_sh_down", _NexusWeightViewC),
+        ("router_bias_or_null", ctypes.c_void_p),
+    ]
+
+
+class NexusPleNgramConfigC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusPleNgramConfig` (v50.0 APEX)."""
+
+    _fields_ = [
+        ("max_ngram", ctypes.c_uint32),
+        ("n_rows", ctypes.c_uint64),
+        ("row_elems", ctypes.c_uint32),
+        ("ple_dim", ctypes.c_uint32),
+        ("num_layers", ctypes.c_uint32),
+        ("ggml_type", ctypes.c_uint32),
+        ("hash_seed", ctypes.c_uint64),
+        ("hash_prime", ctypes.c_uint64),
+        ("ram_budget_bytes", ctypes.c_uint64),
+    ]
+
+
+class NexusVlSpatialMergerDescC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusVlSpatialMergerDesc` (v50.0 APEX)."""
+
+    _fields_ = [
+        ("grid_t", ctypes.c_uint32),
+        ("grid_h", ctypes.c_uint32),
+        ("grid_w", ctypes.c_uint32),
+        ("in_dim", ctypes.c_uint32),
+        ("merge_h", ctypes.c_uint32),
+        ("merge_w", ctypes.c_uint32),
+        ("hidden_dim", ctypes.c_uint32),
+        ("out_dim", ctypes.c_uint32),
+        ("norm_kind", ctypes.c_int32),
+        ("act_kind", ctypes.c_int32),
+        ("norm_eps", ctypes.c_float),
+        ("norm_w_or_null", ctypes.c_void_p),
+        ("norm_b_or_null", ctypes.c_void_p),
+        ("w_fc1", _NexusWeightViewC),
+        ("b_fc1_or_null", ctypes.c_void_p),
+        ("w_fc1_up", _NexusWeightViewC),
+        ("b_fc1_up_or_null", ctypes.c_void_p),
+        ("w_fc2", _NexusWeightViewC),
+        ("b_fc2_or_null", ctypes.c_void_p),
+    ]
+
+
+class NexusHybridLayerDescV50C(ctypes.Structure):
+    """Exact ABI mirror of C `NexusHybridLayerDescV50` (v50.0 APEX)."""
+
+    _fields_ = [
+        ("base", _NexusHybridLayerDescC),
+        ("use_lowrank_hc_attn", ctypes.c_int32),
+        ("lr_hc_attn", NexusHcLowRankDescC),
+        ("use_lowrank_hc_ffn", ctypes.c_int32),
+        ("lr_hc_ffn", NexusHcLowRankDescC),
+        ("use_quant_moe", ctypes.c_int32),
+        ("quant_moe", NexusMoeQuantDescC),
+    ]
+
+
+def _build_weight3d_view_c(spec: Any, keepalive: list[Any]) -> NexusWeight3DViewC:
+    if spec is None:
+        return NexusWeight3DViewC()
+    if isinstance(spec, np.ndarray):
+        arr = _ensure_f32_c(spec)
+        if arr.ndim != 3:
+            raise ValueError(f"Expected 3D float32 expert weight array, got shape {arr.shape}")
+        keepalive.append(arr)
+        stride = int(arr.shape[1]) * int(arr.shape[2]) * 4
+        return NexusWeight3DViewC(
+            qtype=0,
+            num_experts=int(arr.shape[0]),
+            rows=int(arr.shape[1]),
+            cols=int(arr.shape[2]),
+            expert_stride_bytes=stride,
+            data=arr.ctypes.data,
+            nbytes=int(arr.nbytes),
+        )
+    if isinstance(spec, Mapping):
+        raw = spec["data"]
+        u8 = _as_readonly_u8(raw)
+        keepalive.append(raw)
+        keepalive.append(u8)
+        n_exp = int(spec["num_experts"])
+        rows = int(spec["rows"])
+        cols = int(spec["cols"])
+        stride = int(spec.get("expert_stride_bytes", (int(u8.size) // max(1, n_exp))))
+        return NexusWeight3DViewC(
+            qtype=int(spec["qtype"]),
+            num_experts=n_exp,
+            rows=rows,
+            cols=cols,
+            expert_stride_bytes=stride,
+            data=u8.ctypes.data if int(u8.size) > 0 else 0,
+            nbytes=int(u8.size),
+        )
+    raise TypeError(f"Unsupported 3D weight spec type: {type(spec).__name__}")
+
+
+def _build_hc_lowrank_desc_c(spec: Mapping[str, Any] | NexusHcLowRankDescC, keepalive: list[Any]) -> NexusHcLowRankDescC:
+    if isinstance(spec, NexusHcLowRankDescC):
+        return spec
+    return NexusHcLowRankDescC(
+        streams=int(spec["streams"]),
+        hidden_dim=int(spec["hidden_dim"]),
+        rank=int(spec["rank"]),
+        apply_sinkhorn=1 if spec.get("apply_sinkhorn", True) else 0,
+        sinkhorn_iters=int(spec.get("sinkhorn_iters", 4)),
+        alpha_scale=float(spec.get("alpha_scale", 1.0)),
+        beta_scale=float(spec.get("beta_scale", 1.0)),
+        res_scale=float(spec.get("res_scale", 1.0)),
+        w_down=_build_weight_view_c(spec["w_down"], keepalive),
+        w_up_alpha=_build_weight_view_c(spec.get("w_up_alpha"), keepalive),
+        w_up_beta=_build_weight_view_c(spec.get("w_up_beta"), keepalive),
+        w_up_hres=_build_weight_view_c(spec.get("w_up_hres"), keepalive),
+        bias_alpha_or_null=_keep_f32_ptr(spec.get("bias_alpha"), keepalive),
+        bias_beta_or_null=_keep_f32_ptr(spec.get("bias_beta"), keepalive),
+        bias_hres_or_null=_keep_f32_ptr(spec.get("bias_hres"), keepalive),
+        static_alpha_or_null=_keep_f32_ptr(spec.get("static_alpha"), keepalive),
+        static_beta_or_null=_keep_f32_ptr(spec.get("static_beta"), keepalive),
+        static_hres_or_null=_keep_f32_ptr(spec.get("static_hres"), keepalive),
+    )
+
+
+def _build_moe_quant_desc_c(spec: Mapping[str, Any] | NexusMoeQuantDescC, keepalive: list[Any]) -> NexusMoeQuantDescC:
+    if isinstance(spec, NexusMoeQuantDescC):
+        return spec
+    return NexusMoeQuantDescC(
+        num_experts=int(spec["num_experts"]),
+        top_k=int(spec["top_k"]),
+        inter_dim=int(spec["inter_dim"]),
+        shared_inter_dim=int(spec.get("shared_inter_dim", 0)),
+        norm_topk_prob=1 if spec.get("norm_topk_prob", True) else 0,
+        use_sigmoid_router=1 if spec.get("use_sigmoid_router", False) else 0,
+        fused_gate_up=1 if spec.get("fused_gate_up", False) else 0,
+        routed_scaling_factor=float(spec.get("routed_scaling_factor", 1.0)),
+        w_router=_build_weight_view_c(spec["w_router"], keepalive),
+        w_gate_exps=_build_weight3d_view_c(spec["w_gate_exps"], keepalive),
+        w_up_exps=_build_weight3d_view_c(spec.get("w_up_exps"), keepalive),
+        w_down_exps=_build_weight3d_view_c(spec["w_down_exps"], keepalive),
+        w_sh_gate=_build_weight_view_c(spec.get("w_sh_gate"), keepalive),
+        w_sh_up=_build_weight_view_c(spec.get("w_sh_up"), keepalive),
+        w_sh_down=_build_weight_view_c(spec.get("w_sh_down"), keepalive),
+        router_bias_or_null=_keep_f32_ptr(spec.get("router_bias"), keepalive),
+    )
+
+
+def hc_lowrank_project_f32(
+    streams_tcd: np.ndarray,
+    desc: Mapping[str, Any] | NexusHcLowRankDescC,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Project `[T, C, D]` streams via low-rank dynamic HC (`w_down` shaped `[R, D]`)."""
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_hc_lowrank_project_f32",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(NexusHcLowRankDescC),
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    )
+    if fn is None:
+        raise RuntimeError("nexus_hc_lowrank_project_f32 is unavailable")
+    s_arr = _ensure_f32_c(streams_tcd)
+    if s_arr.ndim != 3:
+        raise ValueError(f"Expected streams_tcd shape [T, C, D], got {s_arr.shape}")
+    T, C, _D = int(s_arr.shape[0]), int(s_arr.shape[1]), int(s_arr.shape[2])
+    keep: list[Any] = [s_arr]
+    c_desc = _build_hc_lowrank_desc_c(desc, keep)
+    out_a = np.empty((T, C), dtype=np.float32)
+    out_b = np.empty((T, C), dtype=np.float32)
+    out_h = np.empty((T, C, C), dtype=np.float32)
+    rc = int(fn(s_arr.ctypes.data, ctypes.byref(c_desc), T, out_a.ctypes.data, out_b.ctypes.data, out_h.ctypes.data))
+    if rc != 0:
+        raise RuntimeError(f"nexus_hc_lowrank_project_f32 failed rc={rc}")
+    return out_a, out_b, out_h
+
+
+def hc_lowrank_step_f32(
+    streams_tcd: np.ndarray,
+    desc: Mapping[str, Any] | NexusHcLowRankDescC,
+    *,
+    sub_out_td: Optional[np.ndarray] = None,
+    norm_w: Optional[np.ndarray] = None,
+    rms_eps: float = 1e-6,
+    phase: int = 0,
+    return_mean: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Run low-rank dynamic HC pre-RMSNorm (`phase=0`) or post-mix (`phase=1`)."""
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_hc_lowrank_step_f32",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(NexusHcLowRankDescC),
+        ctypes.c_void_p,
+        ctypes.c_float,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    )
+    if fn is None:
+        raise RuntimeError("nexus_hc_lowrank_step_f32 is unavailable")
+    s_arr = _ensure_f32_c(streams_tcd)
+    if s_arr.ndim != 3:
+        raise ValueError(f"Expected streams_tcd shape [T, C, D], got {s_arr.shape}")
+    T, C, D = int(s_arr.shape[0]), int(s_arr.shape[1]), int(s_arr.shape[2])
+    keep: list[Any] = [s_arr]
+    c_desc = _build_hc_lowrank_desc_c(desc, keep)
+    sub_ptr = _keep_f32_ptr(sub_out_td, keep)
+    nw_ptr = _keep_f32_ptr(norm_w, keep)
+    out_buf = np.empty((T, D) if phase == 0 else (T, C, D), dtype=np.float32)
+    out_mean = np.empty((T, D), dtype=np.float32) if return_mean else None
+    rc = int(
+        fn(
+            s_arr.ctypes.data,
+            sub_ptr,
+            ctypes.byref(c_desc),
+            nw_ptr,
+            float(rms_eps),
+            T,
+            int(phase),
+            out_buf.ctypes.data,
+            out_mean.ctypes.data if out_mean is not None else 0,
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"nexus_hc_lowrank_step_f32 failed rc={rc}")
+    return (out_buf, out_mean) if out_mean is not None else out_buf
+
+
+def moe_ffn_quant_f32(
+    x_th: np.ndarray,
+    desc: Mapping[str, Any] | NexusMoeQuantDescC,
+) -> np.ndarray:
+    """Run quantized 3D expert MoE FFN via `nexus_moe_ffn_quant_f32`."""
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_moe_ffn_quant_f32",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(NexusMoeQuantDescC),
+        ctypes.c_void_p,
+    )
+    if fn is None:
+        raise RuntimeError("nexus_moe_ffn_quant_f32 is unavailable")
+    x = _ensure_f32_c(x_th)
+    if x.ndim != 2:
+        raise ValueError(f"Expected x_th shape [T, H], got {x.shape}")
+    T, H = int(x.shape[0]), int(x.shape[1])
+    keep: list[Any] = [x]
+    c_desc = _build_moe_quant_desc_c(desc, keep)
+    out = np.empty((T, H), dtype=np.float32)
+    rc = int(fn(x.ctypes.data, T, H, ctypes.byref(c_desc), out.ctypes.data))
+    if rc != 0:
+        raise RuntimeError(f"nexus_moe_ffn_quant_f32 failed rc={rc}")
+    return out
+
+
+def ple_reader_open_u64(
+    shard_path: str | os.PathLike[str],
+    *,
+    data_offset: int,
+    n_rows: int,
+    row_elems: int,
+    ggml_type: int,
+    max_cache_bytes: int = 16 * 1024 * 1024,
+) -> Optional[int]:
+    """Open a 64-bit indexed `NexusPleReader` handle (`CFUNCTYPE`-isolated)."""
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_ple_reader_open_u64",
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+    )
+    if fn is None:
+        return None
+    h = fn(
+        os.fspath(shard_path).encode("utf-8"),
+        int(data_offset),
+        int(n_rows),
+        int(row_elems),
+        int(ggml_type),
+        int(max_cache_bytes),
+    )
+    return int(h) if h else None
+
+
+def ple_reader_read_rows_u64_f32(handle: int | ctypes.c_void_p, row_ids: Sequence[int] | np.ndarray, row_elems: int) -> np.ndarray:
+    """Read 64-bit row IDs from a `NexusPleReader` handle into `[count, row_elems]` float32."""
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_ple_reader_read_rows_u64_f32",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    )
+    if fn is None:
+        raise RuntimeError("nexus_ple_reader_read_rows_u64_f32 is unavailable")
+    raw_h = _extract_raw_ptr(handle)
+    if not raw_h:
+        raise ValueError("Invalid PLE reader handle")
+    ids = np.ascontiguousarray(row_ids, dtype=np.uint64).ravel()
+    out = np.empty((int(ids.size), int(row_elems)), dtype=np.float32)
+    if ids.size == 0:
+        return out
+    rc = int(fn(ctypes.c_void_p(raw_h), ids.ctypes.data, int(ids.size), out.ctypes.data))
+    if rc != 0:
+        raise RuntimeError(f"nexus_ple_reader_read_rows_u64_f32 failed rc={rc}")
+    return out
+
+
+def ple_ngram_hash_u64(
+    tokens: Sequence[int] | np.ndarray,
+    n_rows: int,
+    *,
+    seed: int = 0x9E3779B97F4A7C15,
+    prime: int = 1000003,
+) -> int:
+    """Compute exact 64-bit SplitMix64 polynomial rolling n-gram hash."""
+    arr = np.ascontiguousarray(tokens, dtype=np.int32).ravel()
+    if arr.size == 0 or int(n_rows) <= 0:
+        return 0
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_ple_ngram_hash_u64",
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+    )
+    if fn is not None:
+        return int(fn(arr.ctypes.data, int(arr.size), int(n_rows), int(seed) & 0xFFFFFFFFFFFFFFFF, int(prime) & 0xFFFFFFFFFFFFFFFF))
+    mask = 0xFFFFFFFFFFFFFFFF
+    h = (int(seed) & mask) or 0x9E3779B97F4A7C15
+    p = (int(prime) & mask) or 1000003
+    for tok_i in arr.tolist():
+        tok = (int(tok_i) & 0xFFFFFFFF) + 1
+        h = (h * p + tok) & mask
+    h = (h + 0x9E3779B97F4A7C15) & mask
+    h = ((h ^ (h >> 30)) * 0xBF58476D1CE4E5B9) & mask
+    h = ((h ^ (h >> 27)) * 0x94D049BB133111EB) & mask
+    h = (h ^ (h >> 31)) & mask
+    return int(h % int(n_rows))
+
+
+def ple_ngram_lookup_f32(
+    handle: int | ctypes.c_void_p,
+    token_ids: Sequence[int] | np.ndarray,
+    row_elems: int,
+    *,
+    max_ngram: int = 3,
+    hash_seed: int = 0x9E3779B97F4A7C15,
+    hash_prime: int = 1000003,
+    combine_mode: int = 0,
+) -> np.ndarray:
+    """Lookup n-gram hashed PLE rows straight from disk shard via `NexusPleReader`."""
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_ple_ngram_lookup_f32",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+    )
+    if fn is None:
+        raise RuntimeError("nexus_ple_ngram_lookup_f32 is unavailable")
+    raw_h = _extract_raw_ptr(handle)
+    if not raw_h:
+        raise ValueError("Invalid PLE reader handle")
+    ids = np.ascontiguousarray(token_ids, dtype=np.int32).ravel()
+    T = int(ids.size)
+    out = np.empty((T, int(row_elems)), dtype=np.float32)
+    if T == 0:
+        return out
+    rc = int(
+        fn(
+            ctypes.c_void_p(raw_h),
+            ids.ctypes.data,
+            T,
+            max(1, int(max_ngram)),
+            int(hash_seed) & 0xFFFFFFFFFFFFFFFF,
+            int(hash_prime) & 0xFFFFFFFFFFFFFFFF,
+            int(combine_mode),
+            out.ctypes.data,
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"nexus_ple_ngram_lookup_f32 failed rc={rc}")
+    return out
+
+
+def vl_spatial_merge_f32(
+    patches_nd: np.ndarray,
+    *,
+    grid_t: int,
+    grid_h: int,
+    grid_w: int,
+    merge_h: int,
+    merge_w: int,
+    w_fc1: Any,
+    w_fc2: Any,
+    b_fc1: Optional[np.ndarray] = None,
+    b_fc2: Optional[np.ndarray] = None,
+    w_fc1_up: Any = None,
+    b_fc1_up: Optional[np.ndarray] = None,
+    norm_kind: int = 1,
+    act_kind: int = 0,
+    norm_eps: float = 1e-6,
+    norm_w: Optional[np.ndarray] = None,
+    norm_b: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
+    """Run native VL spatial patch merger (`nexus_vl_spatial_merge_f32`), or None if unavailable."""
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_vl_spatial_merge_f32",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(NexusVlSpatialMergerDescC),
+        ctypes.c_void_p,
+    )
+    if fn is None:
+        return None
+    x = _ensure_f32_c(patches_nd)
+    if x.ndim != 2:
+        raise ValueError(f"Expected patches_nd shape [N, D], got {x.shape}")
+    in_dim = int(x.shape[1])
+    keep: list[Any] = [x]
+    c_fc1 = _build_weight_view_c(w_fc1, keep)
+    c_fc2 = _build_weight_view_c(w_fc2, keep)
+    c_fc1_up = _build_weight_view_c(w_fc1_up, keep) if w_fc1_up is not None else _NexusWeightViewC()
+    hidden_dim = int(c_fc1.rows)
+    out_dim = int(c_fc2.rows)
+    out_m = int(grid_t) * (int(grid_h) // int(merge_h)) * (int(grid_w) // int(merge_w))
+    desc = NexusVlSpatialMergerDescC(
+        grid_t=int(grid_t),
+        grid_h=int(grid_h),
+        grid_w=int(grid_w),
+        in_dim=in_dim,
+        merge_h=int(merge_h),
+        merge_w=int(merge_w),
+        hidden_dim=hidden_dim,
+        out_dim=out_dim,
+        norm_kind=int(norm_kind),
+        act_kind=int(act_kind),
+        norm_eps=float(norm_eps),
+        norm_w_or_null=_keep_f32_ptr(norm_w, keep),
+        norm_b_or_null=_keep_f32_ptr(norm_b, keep),
+        w_fc1=c_fc1,
+        b_fc1_or_null=_keep_f32_ptr(b_fc1, keep),
+        w_fc1_up=c_fc1_up,
+        b_fc1_up_or_null=_keep_f32_ptr(b_fc1_up, keep),
+        w_fc2=c_fc2,
+        b_fc2_or_null=_keep_f32_ptr(b_fc2, keep),
+    )
+    out = np.empty((out_m, out_dim), dtype=np.float32)
+    rc = int(fn(x.ctypes.data, ctypes.byref(desc), out.ctypes.data))
+    if rc != 0:
+        raise RuntimeError(f"nexus_vl_spatial_merge_f32 failed rc={rc}")
+    return out
+
+
+def vl_vit_block_f32(
+    x_nd: np.ndarray,
+    num_heads: int,
+    eps: float,
+    ln1_w: np.ndarray,
+    ln1_b: Optional[np.ndarray],
+    w_qkv: Any,
+    b_qkv: Optional[np.ndarray],
+    w_out: Any,
+    b_out: Optional[np.ndarray],
+    ln2_w: np.ndarray,
+    ln2_b: Optional[np.ndarray],
+    w_up: Any,
+    b_up: Optional[np.ndarray],
+    w_down: Any,
+    b_down: Optional[np.ndarray],
+) -> Optional[np.ndarray]:
+    """Run native bidirectional ViT block (`nexus_vl_vit_block_f32`), or None if unavailable."""
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_vl_vit_block_f32",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(_NexusWeightViewC),
+        ctypes.c_void_p,
+        ctypes.POINTER(_NexusWeightViewC),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(_NexusWeightViewC),
+        ctypes.c_void_p,
+        ctypes.POINTER(_NexusWeightViewC),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    )
+    if fn is None:
+        return None
+    x = _ensure_f32_c(x_nd)
+    if x.ndim != 2:
+        raise ValueError(f"Expected x_nd shape [N, D], got {x.shape}")
+    N, D = int(x.shape[0]), int(x.shape[1])
+    keep: list[Any] = [x]
+    c_qkv = _build_weight_view_c(w_qkv, keep)
+    c_out = _build_weight_view_c(w_out, keep)
+    c_up = _build_weight_view_c(w_up, keep)
+    c_down = _build_weight_view_c(w_down, keep)
+    out = np.empty((N, D), dtype=np.float32)
+    rc = int(
+        fn(
+            x.ctypes.data,
+            N,
+            D,
+            int(num_heads),
+            float(eps),
+            _keep_f32_ptr(ln1_w, keep),
+            _keep_f32_ptr(ln1_b, keep),
+            ctypes.byref(c_qkv),
+            _keep_f32_ptr(b_qkv, keep),
+            ctypes.byref(c_out),
+            _keep_f32_ptr(b_out, keep),
+            _keep_f32_ptr(ln2_w, keep),
+            _keep_f32_ptr(ln2_b, keep),
+            ctypes.byref(c_up),
+            _keep_f32_ptr(b_up, keep),
+            ctypes.byref(c_down),
+            _keep_f32_ptr(b_down, keep),
+            out.ctypes.data,
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"nexus_vl_vit_block_f32 failed rc={rc}")
+    return out
+
+
+def runtime_attach_disk_kv(
+    rt_handle: int | ctypes.c_void_p | Any,
+    slab_dir: str | os.PathLike[str],
+    page_size: int = 64,
+    kv_codec_mode: int = 0,
+    ram_cache_bytes: int = 0,
+) -> int:
+    """Attach disk-paged KV slab directory to a live `NexusRuntime`."""
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_runtime_attach_disk_kv",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_uint64,
+    )
+    if fn is None:
+        raise RuntimeError("nexus_runtime_attach_disk_kv is unavailable")
+    raw_h = _extract_raw_ptr(rt_handle)
+    if not raw_h:
+        raise ValueError("Invalid runtime handle")
+    rc = int(
+        fn(
+            ctypes.c_void_p(raw_h),
+            os.fspath(slab_dir).encode("utf-8"),
+            int(page_size),
+            int(kv_codec_mode),
+            int(ram_cache_bytes),
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"nexus_runtime_attach_disk_kv failed rc={rc}")
+    return rc
+
+
+def hybrid_runtime_create_v50(
+    cfg: Mapping[str, Any],
+    embed: np.ndarray,
+    final_norm: np.ndarray,
+    lm_head: Any | None,
+    layers: Sequence[Mapping[str, Any]],
+) -> NativeHybridRuntime:
+    """Create a v50 `NativeHybridRuntime` supporting low-rank HC and quantized 3D MoE."""
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_hybrid_runtime_create_v50",
+        ctypes.c_void_p,
+        ctypes.POINTER(_NexusHybridConfigC),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(_NexusWeightViewC),
+        ctypes.POINTER(NexusHybridLayerDescV50C),
+        ctypes.c_uint32,
+    )
+    if lib is None or fn is None:
+        raise RuntimeError("nexus_hybrid_runtime_create_v50 is unavailable")
+    if not layers:
+        raise ValueError("layers must be non-empty")
+    keep: list[Any] = []
+    c_cfg = _NexusHybridConfigC(
+        vocab_size=int(cfg["vocab_size"]),
+        hidden_dim=int(cfg["hidden_dim"]),
+        num_layers=int(cfg.get("num_layers", len(layers))),
+        num_heads=int(cfg["num_heads"]),
+        num_kv_heads=int(cfg["num_kv_heads"]),
+        head_dim=int(cfg["head_dim"]),
+        hc_streams=max(1, int(cfg.get("hc_streams", 1))),
+        max_seq_len=int(cfg.get("max_seq_len", 512)),
+        rms_eps=float(cfg.get("rms_eps", 1e-5)),
+        rope_theta=float(cfg.get("rope_theta", 10000.0)),
+    )
+    emb_c = _ensure_f32_c(embed)
+    fn_c = _ensure_f32_c(final_norm)
+    keep.extend((emb_c, fn_c))
+    lm_ptr = None
+    if lm_head is not None:
+        lm_view = _build_weight_view_c(lm_head, keep)
+        keep.append(lm_view)
+        lm_ptr = ctypes.byref(lm_view)
+    arr = (NexusHybridLayerDescV50C * len(layers))()
+    for i, ld in enumerate(layers):
+        v50 = arr[i]
+        desc = v50.base
+        desc.layer_kind = int(ld.get("layer_kind", 0))
+        desc.attn_norm = _keep_f32_ptr(ld.get("attn_norm"), keep)
+        desc.ffn_norm = _keep_f32_ptr(ld.get("ffn_norm"), keep)
+        desc.hc_attn_alpha = _keep_f32_ptr(ld.get("hc_attn_alpha"), keep)
+        desc.hc_attn_beta = _keep_f32_ptr(ld.get("hc_attn_beta"), keep)
+        desc.hc_attn_hres = _keep_f32_ptr(ld.get("hc_attn_hres"), keep)
+        desc.hc_ffn_alpha = _keep_f32_ptr(ld.get("hc_ffn_alpha"), keep)
+        desc.hc_ffn_beta = _keep_f32_ptr(ld.get("hc_ffn_beta"), keep)
+        desc.hc_ffn_hres = _keep_f32_ptr(ld.get("hc_ffn_hres"), keep)
+        if desc.layer_kind == 1:
+            desc.dn_heads = int(ld["dn_heads"])
+            desc.dn_dk = int(ld["dn_dk"])
+            desc.dn_dv = int(ld["dn_dv"])
+            conv_w_arr = ld.get("dn_conv_w_ptr")
+            if conv_w_arr is None:
+                conv_w_arr = ld.get("dn_conv_w_arr")
+            cw_val = int(ld.get("dn_conv_w", 0))
+            if cw_val == 0 and conv_w_arr is not None:
+                cw_val = int(np.asarray(conv_w_arr).shape[-1])
+            desc.dn_conv_w = cw_val
+            desc.dn_w_fused = _keep_f32_ptr(ld["dn_w_fused"], keep)
+            desc.dn_conv_w_ptr = _keep_f32_ptr(conv_w_arr, keep)
+            desc.dn_a_log = _keep_f32_ptr(ld.get("dn_a_log"), keep)
+            desc.dn_dt_bias = _keep_f32_ptr(ld.get("dn_dt_bias"), keep)
+            desc.dn_norm_w = _keep_f32_ptr(ld.get("dn_norm_w"), keep)
+            desc.dn_w_out = _keep_f32_ptr(ld["dn_w_out"], keep)
+        else:
+            desc.w_q = _build_weight_view_c(ld["w_q"], keep)
+            desc.w_k = _build_weight_view_c(ld["w_k"], keep)
+            desc.w_v = _build_weight_view_c(ld["w_v"], keep)
+            desc.w_o = _build_weight_view_c(ld["w_o"], keep)
+            desc.n_idx_heads = int(ld.get("n_idx_heads", 0))
+            desc.idx_dim = int(ld.get("idx_dim", 0))
+            desc.budget_k = int(ld.get("budget_k", 0))
+            desc.sink_tokens = int(ld.get("sink_tokens", 0))
+            desc.local_window = int(ld.get("local_window", 0))
+            desc.w_q_idx = _keep_f32_ptr(ld.get("w_q_idx"), keep)
+            desc.w_k_idx = _keep_f32_ptr(ld.get("w_k_idx"), keep)
+            desc.w_idx = _keep_f32_ptr(ld.get("w_idx"), keep)
+        if ld.get("lr_hc_attn") is not None:
+            v50.use_lowrank_hc_attn = 1
+            v50.lr_hc_attn = _build_hc_lowrank_desc_c(ld["lr_hc_attn"], keep)
+        if ld.get("lr_hc_ffn") is not None:
+            v50.use_lowrank_hc_ffn = 1
+            v50.lr_hc_ffn = _build_hc_lowrank_desc_c(ld["lr_hc_ffn"], keep)
+        if ld.get("quant_moe") is not None:
+            v50.use_quant_moe = 1
+            v50.quant_moe = _build_moe_quant_desc_c(ld["quant_moe"], keep)
+        elif int(ld.get("moe_num_experts", 0)) > 0:
+            desc.moe_num_experts = int(ld["moe_num_experts"])
+            desc.moe_top_k = int(ld.get("moe_top_k", 1))
+            moe_wg = _ensure_f32_c(np.asarray(ld["moe_w_gate"]))
+            moe_wu = _ensure_f32_c(np.asarray(ld["moe_w_up"]))
+            moe_wd = _ensure_f32_c(np.asarray(ld["moe_w_down"]))
+            moe_wr = _ensure_f32_c(np.asarray(ld["moe_w_router"]))
+            keep.extend((moe_wr, moe_wg, moe_wu, moe_wd))
+            desc.moe_inter_dim = int(ld.get("moe_inter_dim", moe_wg.shape[1] if moe_wg.ndim >= 2 else 0))
+            desc.moe_norm_topk = 1 if ld.get("moe_norm_topk", True) else 0
+            desc.moe_w_router = int(moe_wr.ctypes.data)
+            desc.moe_w_gate = int(moe_wg.ctypes.data)
+            desc.moe_w_up = int(moe_wu.ctypes.data)
+            desc.moe_w_down = int(moe_wd.ctypes.data)
+        else:
+            desc.w_gate = _build_weight_view_c(ld["w_gate"], keep)
+            desc.w_up = _build_weight_view_c(ld["w_up"], keep)
+            desc.w_down = _build_weight_view_c(ld["w_down"], keep)
+        p_dim = int(ld.get("ple_dim", 0))
+        if p_dim > 0 and ld.get("ple_gate") is not None and ld.get("ple_proj") is not None:
+            desc.ple_dim = p_dim
+            desc.ple_gate = _keep_f32_ptr(ld["ple_gate"], keep)
+            desc.ple_proj = _keep_f32_ptr(ld["ple_proj"], keep)
+            desc.ple_norm = _keep_f32_ptr(ld.get("ple_norm"), keep)
+    h = fn(ctypes.byref(c_cfg), emb_c.ctypes.data, fn_c.ctypes.data, lm_ptr, arr, len(layers))
+    if not h:
+        raise RuntimeError("nexus_hybrid_runtime_create_v50 failed")
+    return NativeHybridRuntime(int(h), lib, int(c_cfg.hidden_dim), int(c_cfg.vocab_size), lm_ptr is not None)
+
+
+def universal_runtime_load_gguf(
+    path: str | os.PathLike[str],
+    max_seq_len: int = 512,
+    ple_ram_budget_bytes: int = 16 * 1024 * 1024,
+) -> NativeHybridRuntime:
+    """Load any single or multi-shard GGUF structurally into a `NativeHybridRuntime`."""
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_universal_runtime_load_gguf",
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+    )
+    if lib is None or fn is None:
+        raise RuntimeError("nexus_universal_runtime_load_gguf is unavailable")
+    p = Path(path)
+    h = fn(os.fspath(p).encode("utf-8"), int(max_seq_len), int(ple_ram_budget_bytes))
+    if not h:
+        raise RuntimeError(f"nexus_universal_runtime_load_gguf failed for {p}")
+    hidden_dim = 0
+    vocab_size = 0
+    has_lm_head = False
+    try:
+        from .gguf_loader import GGUFReader
+
+        with GGUFReader.open_auto(p, use_mmap=False) as reader:
+            meta = reader.metadata
+            arch = str(meta.get("general.architecture", ""))
+            hidden_dim = int(meta.get(f"{arch}.embedding_length", meta.get(f"{arch}.hidden_dim", 0))) if arch else 0
+            toks = meta.get("tokenizer.ggml.tokens")
+            if isinstance(toks, list) and toks:
+                vocab_size = len(toks)
+            elif "token_embd.weight" in reader.tensors:
+                te = reader.read_tensor_info("token_embd.weight")
+                if len(te.dims) >= 2:
+                    hidden_dim = hidden_dim or int(te.dims[0])
+                    vocab_size = int(te.dims[1])
+            has_lm_head = ("output.weight" in reader.tensors) or ("token_embd.weight" in reader.tensors)
+    except Exception:
+        pass
+    return NativeHybridRuntime(int(h), lib, hidden_dim, vocab_size, has_lm_head)
+
+
+def cloud_gpu_stream_linear_quant_f32(
+    handle: int | ctypes.c_void_p | Any,
+    qtype: int,
+    w_data: bytes | bytearray | memoryview | np.ndarray,
+    x_f32: np.ndarray,
+    M: int,
+    N: int,
+    K: int,
+    max_vram_staging_bytes: int = 16 * 1024 * 1024,
+) -> tuple[Optional[np.ndarray], int, int]:
+    """Stream quantized matrix-matrix multiply on GPU within bounded VRAM staging budget.
+
+    Returns `(y_f32, peak_vram_bytes, rc)` where `rc == 1` indicates GPU success.
+    """
+    lib = _get_cloud_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_gpu_stream_linear_quant_f32",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_uint64),
+    )
+    if fn is None:
+        return None, 0, -100
+    raw_h = _extract_raw_ptr(handle)
+    if not raw_h:
+        return None, 0, -1
+    w_u8 = _as_readonly_u8(w_data)
+    x_arr = _ensure_f32_c(x_f32)
+    y_arr = np.empty((int(M), int(N)), dtype=np.float32)
+    peak = ctypes.c_uint64(0)
+    rc = int(
+        fn(
+            ctypes.c_void_p(raw_h),
+            int(qtype),
+            w_u8.ctypes.data,
+            int(w_u8.size),
+            x_arr.ctypes.data,
+            y_arr.ctypes.data,
+            int(M),
+            int(N),
+            int(K),
+            int(max_vram_staging_bytes),
+            ctypes.byref(peak),
+        )
+    )
+    if rc != 1:
+        return None, int(peak.value), rc
+    return y_arr, int(peak.value), rc

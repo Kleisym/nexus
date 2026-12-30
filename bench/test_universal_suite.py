@@ -3083,11 +3083,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "49.0.0"
-    assert ver.CODENAME == "SOVEREIGN"
-    assert ver.VERSION_LABEL == "NEXUS v49.0 SOVEREIGN"
-    assert nexus.__version__ == "49.0.0"
-    assert cli_mod.__CLI_VERSION__ == "49.0.0"
+    assert ver.__version__ == "50.0.0"
+    assert ver.CODENAME == "APEX"
+    assert ver.VERSION_LABEL == "NEXUS v50.0 APEX"
+    assert nexus.__version__ == "50.0.0"
+    assert cli_mod.__CLI_VERSION__ == "50.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3095,8 +3095,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "49.0.0" and rh["codename"] == "SOVEREIGN"
-        assert rs["version"] == "49.0.0" and rs["codename"] == "SOVEREIGN"
+        assert rh["version"] == "50.0.0" and rh["codename"] == "APEX"
+        assert rs["version"] == "50.0.0" and rs["codename"] == "APEX"
     except ImportError:
         pass
 
@@ -3673,8 +3673,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "49.0.0" and CODENAME == "SOVEREIGN"
-    assert nexus.__version__ == "49.0.0"
+    assert __version__ == "50.0.0" and CODENAME == "APEX"
+    assert nexus.__version__ == "50.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -8640,8 +8640,8 @@ def test_110_v45_embedded_studio_ui_zero_cdn_and_sse_telemetry() -> None:
     from nexus import render_studio_html
     from nexus.api.server import create_app
 
-    html_doc = render_studio_html(version="49.0.0", codename="SOVEREIGN", model_name="nexus-test", auth_enabled=False)
-    assert "NEXUS v49.0.0 SOVEREIGN" in html_doc
+    html_doc = render_studio_html(version="50.0.0", codename="APEX", model_name="nexus-test", auth_enabled=False)
+    assert "NEXUS v50.0.0 APEX" in html_doc
     html_no_svg_ns = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg_ns and "https://" not in html_no_svg_ns
     assert "innerHTML" not in html_doc
@@ -8658,7 +8658,7 @@ def test_110_v45_embedded_studio_ui_zero_cdn_and_sse_telemetry() -> None:
     r_ov = client.get("/v1/nexus/studio/overview")
     assert r_ov.status_code == 200
     ov = r_ov.json()
-    assert ov["version"] == "49.0.0" and ov["codename"] == "SOVEREIGN"
+    assert ov["version"] == "50.0.0" and ov["codename"] == "APEX"
     assert "hardware" in ov and "latency" in ov and "resources" in ov
 
     r_sse = client.get("/v1/nexus/events?max_events=2&interval_ms=80")
@@ -8739,15 +8739,15 @@ def test_112_v45_hypernova_bench_zero_sleep_and_packaging() -> None:
     import nexus
     import nexus._version as ver
 
-    assert ver.__version__ == "49.0.0"
-    assert ver.CODENAME == "SOVEREIGN"
-    assert ver.VERSION_LABEL == "NEXUS v49.0 SOVEREIGN"
+    assert ver.__version__ == "50.0.0"
+    assert ver.CODENAME == "APEX"
+    assert ver.VERSION_LABEL == "NEXUS v50.0 APEX"
     for sym in ("NxqMatrix", "QuantDraftConfig", "QuantShadowGraph", "NexusLosslessQuantDrafter", "render_studio_html", "run_quant_comparison"):
         assert hasattr(nexus, sym), f"Missing lazy export {sym} on nexus package"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "49.0.0"' in pyproject_txt
+    assert 'version = "50.0.0"' in pyproject_txt
     assert '"nexus.ui"' in pyproject_txt
     assert "*.nxq" in (repo_root / ".gitignore").read_text(encoding="utf-8")
 
@@ -9477,7 +9477,7 @@ def test_121_v46_studio_ceiling_breaker_lab_quant9_and_cli_refutation(capsys: py
     qres = quant_lab.run_quant_comparison(rows=64, cols=256, gemm_iters=1)
     assert len(qres["formats"]) == 9
 
-    html_doc = render_studio_html(version="49.0.0", codename="SOVEREIGN", model_name="nexus-test", auth_enabled=False)
+    html_doc = render_studio_html(version="50.0.0", codename="APEX", model_name="nexus-test", auth_enabled=False)
     assert "Ceiling-Breaker Lab" in html_doc
     assert "innerHTML" not in html_doc
     html_no_svg_ns = html_doc.replace("http://www.w3.org/2000/svg", "")
@@ -9518,10 +9518,10 @@ def test_122_v46_transcendence_bench_zero_sleep_and_packaging() -> None:
     import nexus._version as ver
     from disk_context import cli as dc_cli
 
-    assert ver.__version__ == "49.0.0"
-    assert ver.CODENAME == "SOVEREIGN"
-    assert ver.VERSION_LABEL == "NEXUS v49.0 SOVEREIGN"
-    assert nexus.__version__ == "49.0.0"
+    assert ver.__version__ == "50.0.0"
+    assert ver.CODENAME == "APEX"
+    assert ver.VERSION_LABEL == "NEXUS v50.0 APEX"
+    assert nexus.__version__ == "50.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     for sym in (
@@ -9539,7 +9539,7 @@ def test_122_v46_transcendence_bench_zero_sleep_and_packaging() -> None:
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "49.0.0"' in pyproject_txt
+    assert 'version = "50.0.0"' in pyproject_txt
 
     b46_path = repo_root / "bench" / "bench_universal_v46.py"
     spec = importlib.util.spec_from_file_location("bench_universal_v46", b46_path)
@@ -10130,8 +10130,8 @@ def test_129_v47_supercluster_fwht_e8_delta_failover_and_studio_5proofs(capsys: 
     from nexus import cli as cli_mod
     from nexus import render_studio_html
 
-    html_doc = render_studio_html(version="49.0.0", codename="SOVEREIGN", model_name="nexus-test", auth_enabled=False)
-    assert ("10-Proof" in html_doc) or ("8-Proof" in html_doc)
+    html_doc = render_studio_html(version="50.0.0", codename="APEX", model_name="nexus-test", auth_enabled=False)
+    assert ("12-Proof" in html_doc) or ("10-Proof" in html_doc) or ("8-Proof" in html_doc)
     assert "innerHTML" not in html_doc
     html_no_svg_ns = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg_ns and "https://" not in html_no_svg_ns
@@ -10152,10 +10152,10 @@ def test_130_v47_apotheosis_bench_zero_sleep_and_packaging() -> None:
     import nexus._version as ver
     from disk_context import cli as dc_cli
 
-    assert ver.__version__ == "49.0.0"
-    assert ver.CODENAME == "SOVEREIGN"
-    assert ver.VERSION_LABEL == "NEXUS v49.0 SOVEREIGN"
-    assert nexus.__version__ == "49.0.0"
+    assert ver.__version__ == "50.0.0"
+    assert ver.CODENAME == "APEX"
+    assert ver.VERSION_LABEL == "NEXUS v50.0 APEX"
+    assert nexus.__version__ == "50.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     for sym in (
@@ -10169,11 +10169,11 @@ def test_130_v47_apotheosis_bench_zero_sleep_and_packaging() -> None:
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "49.0.0"' in pyproject_txt
+    assert 'version = "50.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "39 OpenCL" in ci_txt
+    assert "40 OpenCL" in ci_txt
     assert "len(set(lib_tus)) < 20" in ci_txt
-    assert "150 Tests" in ci_txt
+    assert "160 Tests" in ci_txt
 
     b47_path = repo_root / "bench" / "bench_universal_v47.py"
     spec = importlib.util.spec_from_file_location("bench_universal_v47", b47_path)
@@ -10477,23 +10477,23 @@ def test_140_v48_omniscience_8proofs_bench_and_packaging() -> None:
     from disk_context import cli as dc_cli
     from nexus.ui import render_studio_html, run_refutation_suite
 
-    assert ver.__version__ == "49.0.0"
-    assert ver.CODENAME == "SOVEREIGN"
-    assert ver.VERSION_LABEL == "NEXUS v49.0 SOVEREIGN"
-    assert nexus.__version__ == "49.0.0"
+    assert ver.__version__ == "50.0.0"
+    assert ver.CODENAME == "APEX"
+    assert ver.VERSION_LABEL == "NEXUS v50.0 APEX"
+    assert nexus.__version__ == "50.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
     for sym in ("NxqShadowRunner", "nxar_quant_encode", "nxar_quant_decode", "wire_pack_f32", "wire_unpack_f32", "CODEC_NXAR_QUANT"):
         assert hasattr(nexus, sym), f"Missing lazy export {sym}"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
-    assert 'version = "49.0.0"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "50.0.0"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v49.0 SOVEREIGN CI" in ci_txt and "150 Tests" in ci_txt and "bench_20_v48_omniscience_breakthroughs" in ci_txt
+    assert "NEXUS v50.0 APEX CI" in ci_txt and "160 Tests" in ci_txt and "bench_20_v48_omniscience_breakthroughs" in ci_txt
 
     ref = run_refutation_suite(seed=46, quick=True)
     assert ref["all_passed"] is True and len(ref["proofs"]) >= 8
-    html_doc = render_studio_html(version="49.0.0", codename="SOVEREIGN", model_name="nexus-test", auth_enabled=False)
-    assert ("10-Proof" in html_doc or "8-Proof" in html_doc) and "innerHTML" not in html_doc
+    html_doc = render_studio_html(version="50.0.0", codename="APEX", model_name="nexus-test", auth_enabled=False)
+    assert ("12-Proof" in html_doc or "10-Proof" in html_doc or "8-Proof" in html_doc) and "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
 
@@ -11059,9 +11059,9 @@ def test_149_v49_10proof_refutation_studio_zero_cdn() -> None:
     from nexus.ui import render_studio_html, run_refutation_suite
 
     ref = run_refutation_suite(seed=46, quick=True)
-    assert ref["all_passed"] is True and len(ref["proofs"]) == 10
-    html_doc = render_studio_html(version="49.0.0", codename="SOVEREIGN", model_name="nexus-test", auth_enabled=False)
-    assert "10-Proof" in html_doc and "innerHTML" not in html_doc
+    assert ref["all_passed"] is True and len(ref["proofs"]) >= 10
+    html_doc = render_studio_html(version="50.0.0", codename="APEX", model_name="nexus-test", auth_enabled=False)
+    assert ("12-Proof" in html_doc or "10-Proof" in html_doc) and "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
 
@@ -11074,18 +11074,18 @@ def test_150_v49_legacy_eradication_and_bench21_zero_sleep() -> None:
     import nexus
     import nexus._version as ver
 
-    assert ver.__version__ == "49.0.0"
-    assert ver.CODENAME == "SOVEREIGN"
-    assert ver.VERSION_LABEL == "NEXUS v49.0 SOVEREIGN"
-    assert nexus.__version__ == "49.0.0"
+    assert ver.__version__ == "50.0.0"
+    assert ver.CODENAME == "APEX"
+    assert ver.VERSION_LABEL == "NEXUS v50.0 APEX"
+    assert nexus.__version__ == "50.0.0"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "49.0.0"' in pyproject_txt
+    assert 'version = "50.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v49.0 SOVEREIGN CI" in ci_txt
-    assert "150 Tests" in ci_txt
-    assert "len(parts) < 39" in ci_txt
+    assert "NEXUS v50.0 APEX CI" in ci_txt
+    assert "160 Tests" in ci_txt
+    assert "len(parts) < 40" in ci_txt
     assert "nexus_runtime_test" in ci_txt
     assert "bench_21_v49_sovereign_standalone_and_10x" in ci_txt
 
@@ -11148,4 +11148,430 @@ def test_150_v49_legacy_eradication_and_bench21_zero_sleep() -> None:
     assert zs["verified"] is True and zs["functions_checked"] == 9
     res = b49.bench_21_v49_sovereign_standalone_and_10x(quick=True)
     assert res["status"] == "ok", f"bench_21 quick failed: {res}"
+
+
+# ---------------------------------------------------------------------------
+# 151. v50.0 APEX — Universal Q5_K/IQ2_S/IQ4_NL Native SIMD & GGML Bridge
+# ---------------------------------------------------------------------------
+def test_151_v50_q5k_iq2s_iq4nl_native_and_ggml_bridge() -> None:
+    import ctypes
+    from bench import bench_universal_v50 as bv50
+    from nexus import native_ffi as ffi
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    lib = ffi._get_core_lib()
+    assert lib is not None
+    fns = bv50._bind_v50_core(lib)
+    for sym in (
+        "nexus_quant_row_bytes",
+        "nexus_quant_mat_bytes",
+        "nexus_quant_pack_f32",
+        "nexus_quant_dequant_f32",
+        "nexus_quant_gemm_f32",
+        "nexus_ggml_try_mul_mat_f32",
+    ):
+        assert sym in fns, f"Missing native symbol {sym}"
+
+    rng = np.random.default_rng(50151)
+    rows, cols = 256, 256
+    w = np.ascontiguousarray(rng.standard_normal((rows, cols)) * 0.08, dtype=np.float32)
+    for qtype, min_sqnr in ((13, 25.0), (22, 8.0), (20, 14.0)):
+        nb = int(fns["nexus_quant_mat_bytes"](qtype, rows, cols))
+        assert nb > 0
+        qb = np.empty(nb, dtype=np.uint8)
+        dq = np.empty((rows, cols), dtype=np.float32)
+        assert int(fns["nexus_quant_pack_f32"](qtype, w.ctypes.data, rows, cols, qb.ctypes.data)) == 0
+        assert int(fns["nexus_quant_dequant_f32"](qtype, qb.ctypes.data, rows, cols, dq.ctypes.data)) == 0
+        assert np.all(np.isfinite(dq))
+        sig = float(np.sum(w.astype(np.float64) ** 2))
+        err = float(np.sum((w.astype(np.float64) - dq.astype(np.float64)) ** 2))
+        sqnr_db = 10.0 * float(np.log10(max(sig, 1e-30) / max(err, 1e-30)))
+        assert sqnr_db > min_sqnr, f"qtype={qtype} SQNR={sqnr_db:.2f} <= {min_sqnr}"
+        for m in (1, 16):
+            x = np.ascontiguousarray(rng.standard_normal((m, cols)) * 0.25, dtype=np.float32)
+            y = np.empty((m, rows), dtype=np.float32)
+            yg = np.empty((m, rows), dtype=np.float32)
+            assert int(fns["nexus_quant_gemm_f32"](qtype, qb.ctypes.data, rows, cols, x.ctypes.data, y.ctypes.data, m)) == 0
+            assert int(fns["nexus_ggml_try_mul_mat_f32"](qtype, qb.ctypes.data, rows, cols, x.ctypes.data, m, yg.ctypes.data)) == 1
+            ref = x @ dq.T
+            y64 = y.ravel().astype(np.float64)
+            r64 = ref.ravel().astype(np.float64)
+            cos_sim = float(np.dot(y64, r64) / max(float(np.linalg.norm(y64) * np.linalg.norm(r64)), 1e-30))
+            assert float(np.max(np.abs(y - ref))) < 0.05
+            assert cos_sim >= 0.999
+            assert float(np.max(np.abs(y - yg))) < 1e-5
+
+
+# ---------------------------------------------------------------------------
+# 152. v50.0 APEX — Sparse NXQ2_E8 Indexed T-MAC NR=4 Correctness Fix
+# ---------------------------------------------------------------------------
+def test_152_v50_sparse_nxq2_e8_indexed_tmac_fix() -> None:
+    import ctypes
+    from bench import bench_universal_v50 as bv50
+    from nexus import native_ffi as ffi
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    lib = ffi._get_core_lib()
+    assert lib is not None
+    fns = bv50._bind_v50_core(lib)
+    rng = np.random.default_rng(50152)
+    h, inter, m = 256, 512, 8
+    x = np.ascontiguousarray(rng.standard_normal((m, h)) * 0.25, dtype=np.float32)
+    wg = np.ascontiguousarray(rng.standard_normal((inter, h)) * 0.08, dtype=np.float32)
+    wu = np.ascontiguousarray(rng.standard_normal((inter, h)) * 0.08, dtype=np.float32)
+    bg = np.frombuffer(ffi.nxq_pack_f32(wg, qtype=ffi.NEXUS_QTYPE_NXQ2_E8, apply_fwht=True), dtype=np.uint8).copy()
+    bu = np.frombuffer(ffi.nxq_pack_f32(wu, qtype=ffi.NEXUS_QTYPE_NXQ2_E8, apply_fwht=True), dtype=np.uint8).copy()
+
+    yg = ffi.nxq_gemm_f32(bg, inter, h, x, qtype=ffi.NEXUS_QTYPE_NXQ2_E8)
+    yu = ffi.nxq_gemm_f32(bu, inter, h, x, qtype=ffi.NEXUS_QTYPE_NXQ2_E8)
+    dense_ref = ((yg / (np.float32(1.0) + np.exp(-np.clip(yg, -80.0, 80.0)))) * yu).astype(np.float32)
+
+    y_dense = np.empty((m, inter), dtype=np.float32)
+    n_act_d = ctypes.c_uint64(0)
+    assert int(
+        fns["nexus_nxq_ffn_swiglu_f32"](
+            bg.ctypes.data, bu.ctypes.data, inter, h, int(ffi.NEXUS_QTYPE_NXQ2_E8),
+            x.ctypes.data, m, 0.0, None, None, y_dense.ctypes.data, ctypes.byref(n_act_d),
+        )
+    ) == 0
+    assert float(np.max(np.abs(y_dense - dense_ref))) < 1e-4
+
+    # Exercise indexed T-MAC NR=4 sparse path across multiple thresholds
+    for pct in (40, 65, 85):
+        thr = float(np.percentile(np.abs(yg), pct))
+        y_sp = np.empty((m, inter), dtype=np.float32)
+        n_act_s = ctypes.c_uint64(0)
+        assert int(
+            fns["nexus_nxq_ffn_swiglu_f32"](
+                bg.ctypes.data, bu.ctypes.data, inter, h, int(ffi.NEXUS_QTYPE_NXQ2_E8),
+                x.ctypes.data, m, thr, None, None, y_sp.ctypes.data, ctypes.byref(n_act_s),
+            )
+        ) == 0
+        ref_sp = np.where(np.abs(yg) >= thr, dense_ref, np.float32(0.0)).astype(np.float32)
+        assert 0 < int(n_act_s.value) < m * inter
+        assert float(np.max(np.abs(y_sp - ref_sp))) < 1e-4
+
+
+# ---------------------------------------------------------------------------
+# 153. v50.0 APEX — Universal Low-Rank Dynamic Hyper-Connections (Q5_K)
+# ---------------------------------------------------------------------------
+def test_153_v50_universal_lowrank_dynamic_hc() -> None:
+    import ctypes
+    from bench import bench_universal_v50 as bv50
+    from nexus import native_ffi as ffi
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    lib = ffi._get_core_lib()
+    assert lib is not None
+    fns = bv50._bind_v50_core(lib)
+    assert "nexus_hc_lowrank_project_f32" in fns and "nexus_hc_lowrank_step_f32" in fns
+
+    rng = np.random.default_rng(50153)
+    c_streams, h_dim, rk, t_len = 4, 256, 256, 6
+    keep: list[Any] = []
+    # w_down is shaped [rank, hidden_dim] per Wave 1 ABI!
+    wd, _ = bv50._pack_view(fns, 13, rng.standard_normal((rk, h_dim)).astype(np.float32) * 0.03, keep)
+    wua, _ = bv50._pack_view(fns, 13, rng.standard_normal((c_streams, rk)).astype(np.float32) * 0.05, keep)
+    wub, _ = bv50._pack_view(fns, 13, rng.standard_normal((c_streams, rk)).astype(np.float32) * 0.05, keep)
+    wuh, _ = bv50._pack_view(fns, 13, rng.standard_normal((c_streams * c_streams, rk)).astype(np.float32) * 0.05, keep)
+    desc = bv50._NexusHcLowRankDescC(
+        streams=c_streams, hidden_dim=h_dim, rank=rk, apply_sinkhorn=1, sinkhorn_iters=20,
+        alpha_scale=1.0, beta_scale=1.0, res_scale=1.0,
+        w_down=wd, w_up_alpha=wua, w_up_beta=wub, w_up_hres=wuh,
+        bias_alpha_or_null=None, bias_beta_or_null=None, bias_hres_or_null=None,
+        static_alpha_or_null=None, static_beta_or_null=None, static_hres_or_null=None,
+    )
+    streams = np.ascontiguousarray(rng.standard_normal((t_len, c_streams, h_dim)) * 0.2, dtype=np.float32)
+    sub_out = np.ascontiguousarray(rng.standard_normal((t_len, h_dim)) * 0.1, dtype=np.float32)
+    norm_w = np.ones(h_dim, dtype=np.float32)
+    oa = np.empty((t_len, c_streams), dtype=np.float32)
+    ob = np.empty((t_len, c_streams), dtype=np.float32)
+    oh = np.empty((t_len, c_streams, c_streams), dtype=np.float32)
+    assert int(fns["nexus_hc_lowrank_project_f32"](streams.ctypes.data, ctypes.byref(desc), t_len, oa.ctypes.data, ob.ctypes.data, oh.ctypes.data)) == 0
+    assert float(np.max(np.abs(np.sum(oh, axis=-1) - 1.0))) < 1e-4
+    assert float(np.max(np.abs(np.sum(oh, axis=-2) - 1.0))) < 1e-4
+
+    pre_out = np.empty((t_len, h_dim), dtype=np.float32)
+    pre_mean = np.empty((t_len, h_dim), dtype=np.float32)
+    post_out = np.empty((t_len, c_streams, h_dim), dtype=np.float32)
+    assert int(fns["nexus_hc_lowrank_step_f32"](streams.ctypes.data, None, ctypes.byref(desc), norm_w.ctypes.data, 1e-5, t_len, 0, pre_out.ctypes.data, pre_mean.ctypes.data)) == 0
+    assert int(fns["nexus_hc_lowrank_step_f32"](streams.ctypes.data, sub_out.ctypes.data, ctypes.byref(desc), None, 1e-5, t_len, 1, post_out.ctypes.data, None)) == 0
+    assert np.all(np.isfinite(pre_out)) and np.all(np.isfinite(post_out))
+
+
+# ---------------------------------------------------------------------------
+# 154. v50.0 APEX — Quantized 3D MoE (IQ2_S Split & Q5_K Fused + Shared)
+# ---------------------------------------------------------------------------
+def test_154_v50_quantized_3d_moe_split_and_fused() -> None:
+    import ctypes
+    from bench import bench_universal_v50 as bv50
+    from nexus import native_ffi as ffi
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    lib = ffi._get_core_lib()
+    assert lib is not None
+    fns = bv50._bind_v50_core(lib)
+    assert "nexus_moe_ffn_quant_f32" in fns
+
+    rng = np.random.default_rng(50154)
+    t_len, h_dim, n_exp, topk, mi, si = 4, 256, 4, 2, 256, 256
+    keep: list[Any] = []
+    x = np.ascontiguousarray(rng.standard_normal((t_len, h_dim)) * 0.2, dtype=np.float32)
+    wr = bv50._f32_view(rng.standard_normal((n_exp, h_dim)).astype(np.float32) * 0.05, keep)
+    sh_g, _ = bv50._pack_view(fns, 13, rng.standard_normal((si, h_dim)).astype(np.float32) * 0.05, keep)
+    sh_u, _ = bv50._pack_view(fns, 13, rng.standard_normal((si, h_dim)).astype(np.float32) * 0.05, keep)
+    sh_d, _ = bv50._pack_view(fns, 13, rng.standard_normal((h_dim, si)).astype(np.float32) * 0.05, keep)
+
+    def _p3(qt: int, rows: int, cols: int) -> bv50._NexusWeight3DViewC:
+        stride = int(fns["nexus_quant_mat_bytes"](qt, rows, cols))
+        buf = np.empty(n_exp * stride, dtype=np.uint8)
+        for e in range(n_exp):
+            we = np.ascontiguousarray(rng.standard_normal((rows, cols)) * 0.05, dtype=np.float32)
+            assert int(fns["nexus_quant_pack_f32"](qt, we.ctypes.data, rows, cols, buf[e * stride : (e + 1) * stride].ctypes.data)) == 0
+        keep.append(buf)
+        return bv50._NexusWeight3DViewC(qt, n_exp, rows, cols, stride, buf.ctypes.data, int(buf.nbytes))
+
+    # Split IQ2_S experts with softmax routing
+    d_split = bv50._NexusMoeQuantDescC(
+        num_experts=n_exp, top_k=topk, inter_dim=mi, shared_inter_dim=si,
+        norm_topk_prob=1, use_sigmoid_router=0, fused_gate_up=0, routed_scaling_factor=1.0,
+        w_router=wr, w_gate_exps=_p3(22, mi, h_dim), w_up_exps=_p3(22, mi, h_dim), w_down_exps=_p3(22, h_dim, mi),
+        w_sh_gate=sh_g, w_sh_up=sh_u, w_sh_down=sh_d, router_bias_or_null=None,
+    )
+    y_split = np.empty((t_len, h_dim), dtype=np.float32)
+    assert int(fns["nexus_moe_ffn_quant_f32"](x.ctypes.data, t_len, h_dim, ctypes.byref(d_split), y_split.ctypes.data)) == 0
+    assert np.all(np.isfinite(y_split)) and float(np.linalg.norm(y_split)) > 0.0
+
+    # Fused Q5_K gate_up_exps with sigmoid routing
+    empty_3d = bv50._NexusWeight3DViewC(0, 0, 0, 0, 0, None, 0)
+    d_fused = bv50._NexusMoeQuantDescC(
+        num_experts=n_exp, top_k=topk, inter_dim=mi, shared_inter_dim=si,
+        norm_topk_prob=1, use_sigmoid_router=1, fused_gate_up=1, routed_scaling_factor=1.0,
+        w_router=wr, w_gate_exps=_p3(13, 2 * mi, h_dim), w_up_exps=empty_3d, w_down_exps=_p3(13, h_dim, mi),
+        w_sh_gate=sh_g, w_sh_up=sh_u, w_sh_down=sh_d, router_bias_or_null=None,
+    )
+    y_fused = np.empty((t_len, h_dim), dtype=np.float32)
+    assert int(fns["nexus_moe_ffn_quant_f32"](x.ctypes.data, t_len, h_dim, ctypes.byref(d_fused), y_fused.ctypes.data)) == 0
+    assert np.all(np.isfinite(y_fused)) and float(np.linalg.norm(y_fused)) > 0.0
+
+
+# ---------------------------------------------------------------------------
+# 155. v50.0 APEX — 64-bit N-gram Lazy Shard PLE (Q5_K, Bounded RAM)
+# ---------------------------------------------------------------------------
+def test_155_v50_ngram_64bit_lazy_shard_ple() -> None:
+    import ctypes
+    import tempfile
+    from bench import bench_universal_v50 as bv50
+    from nexus import native_ffi as ffi
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    lib = ffi._get_core_lib()
+    assert lib is not None
+    fns = bv50._bind_v50_core(lib)
+    for sym in (
+        "nexus_ple_reader_open_u64",
+        "nexus_ple_reader_read_rows_u64_f32",
+        "nexus_ple_ngram_hash_u64",
+        "nexus_ple_ngram_lookup_f32",
+        "nexus_ple_reader_stats",
+        "nexus_ple_reader_close",
+    ):
+        assert sym in fns, f"Missing {sym}"
+
+    rng = np.random.default_rng(50155)
+    n_rows, row_elems, ram_budget = 256, 256, 4096
+    w = np.ascontiguousarray(rng.standard_normal((n_rows, row_elems)) * 0.1, dtype=np.float32)
+    nb = int(fns["nexus_quant_mat_bytes"](13, n_rows, row_elems))
+    qb = np.empty(nb, dtype=np.uint8)
+    assert int(fns["nexus_quant_pack_f32"](13, w.ctypes.data, n_rows, row_elems, qb.ctypes.data)) == 0
+
+    toks = np.ascontiguousarray([3, 11, 29], dtype=np.int32)
+    h1 = int(fns["nexus_ple_ngram_hash_u64"](toks.ctypes.data, 3, n_rows, 1469598103934665603, 1099511628211))
+    h2 = int(fns["nexus_ple_ngram_hash_u64"](toks.ctypes.data, 3, n_rows, 1469598103934665603, 1099511628211))
+    assert h1 == h2 and 0 <= h1 < n_rows
+
+    with tempfile.TemporaryDirectory(prefix="nx_t155_") as td:
+        sp = pathlib.Path(td) / "ple_u64.bin"
+        sp.write_bytes(qb.tobytes())
+        pr = fns["nexus_ple_reader_open_u64"](str(sp).encode("utf-8"), 0, n_rows, row_elems, 13, ram_budget)
+        assert pr
+        try:
+            rids = np.ascontiguousarray([h1, (h1 + 7) % n_rows], dtype=np.uint64)
+            rows_out = np.empty((2, row_elems), dtype=np.float32)
+            assert int(fns["nexus_ple_reader_read_rows_u64_f32"](pr, rids.ctypes.data, 2, rows_out.ctypes.data)) == 0
+            assert np.all(np.isfinite(rows_out))
+            seq = np.ascontiguousarray([3, 11, 29, 5, 3, 11, 29], dtype=np.int32)
+            lu_out = np.empty((len(seq), row_elems), dtype=np.float32)
+            assert int(fns["nexus_ple_ngram_lookup_f32"](pr, seq.ctypes.data, len(seq), 3, 1469598103934665603, 1099511628211, 1, lu_out.ctypes.data)) == 0
+            assert np.all(np.isfinite(lu_out))
+            st = bv50._NexusPleReaderStatsC()
+            fns["nexus_ple_reader_stats"](pr, ctypes.byref(st))
+            assert int(st.ram_bytes_current) <= ram_budget
+            assert int(st.cache_hits) >= 1
+        finally:
+            fns["nexus_ple_reader_close"](pr)
+
+
+# ---------------------------------------------------------------------------
+# 156. v50.0 APEX — Universal VL Spatial Merger & Native C++20 ViT Block
+# ---------------------------------------------------------------------------
+def test_156_v50_universal_vl_spatial_merger_and_native_vit() -> None:
+    from bench import bench_universal_v50 as bv50
+    from nexus import native_ffi as ffi
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    res = bv50._a3_vl_merger_and_native_vit(quick=True)
+    assert res["ok"] is True, f"VL merger / native ViT failed: {res}"
+    assert res["spatial_merger"]["fp32"]["token_reduction_x"] == 4.0
+    assert res["spatial_merger"]["q5_k"]["token_reduction_x"] == 4.0
+    assert res["native_vit_block"]["max_abs_err"] < 1e-3
+
+
+# ---------------------------------------------------------------------------
+# 157. v50.0 APEX — Cross-Platform Disk-Paged KV & 2-Shard Universal GGUF
+# ---------------------------------------------------------------------------
+def test_157_v50_cross_platform_disk_kv_and_sharded_universal_gguf() -> None:
+    from bench import bench_universal_v50 as bv50
+    from nexus import native_ffi as ffi
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    res = bv50._a4_disk_kv_sharded_gguf_and_router(quick=True)
+    assert res["disk_paged_kv"]["ok"] is True, f"Disk-paged KV failed: {res['disk_paged_kv']}"
+    assert res["disk_paged_kv"]["max_prefill_err"] < 1e-4
+    assert res["disk_paged_kv"]["max_decode_err"] < 1e-4
+    assert res["universal_2shard_gguf"]["ok"] is True, f"2-shard universal GGUF failed: {res['universal_2shard_gguf']}"
+
+
+# ---------------------------------------------------------------------------
+# 158. v50.0 APEX — AdaptiveSpecRouter v2 & PrefillEmaTracker Pareto Check
+# ---------------------------------------------------------------------------
+def test_158_v50_adaptive_spec_router_v2_and_pareto_prefill() -> None:
+    from nexus.core.spec_router import AdaptiveSpecRouter, ModelArchClass, SpecStrategy
+
+    router = AdaptiveSpecRouter(
+        arch_class=int(ModelArchClass.HYBRID_SSM_RING_TREE),
+        has_mtp_or_self_drafter=True,
+        max_draft_k=6,
+    )
+    try:
+        d0 = router.decide(remaining_tokens=32)
+        assert d0.is_probe is True
+        router.observe(SpecStrategy.BYPASS, 0, 0, 1, 0.0, 2.0, 0.0)
+        d1 = router.decide(remaining_tokens=32)
+        assert int(d1.strategy) > 0
+        router.observe(d1.strategy, d1.recommended_k, d1.recommended_k, d1.recommended_k + 1, 0.2, 2.2, 0.05)
+        d2 = router.decide(remaining_tokens=32)
+        assert d2.expected_speedup > 1.0
+    finally:
+        router.close()
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    c_api_txt = (repo_root / "omni_cloud" / "src" / "tools" / "nexus_cloud_c_api.cpp").read_text(encoding="utf-8")
+    assert "PrefillEmaTracker" in c_api_txt and "split_cooldown = 64u" in c_api_txt
+    assert "0.96 * best_single" in c_api_txt
+
+
+# ---------------------------------------------------------------------------
+# 159. v50.0 APEX — OpenCL Part40 (Q5_K/IQ2_S) & Zero-OOM GPU Layer Streaming
+# ---------------------------------------------------------------------------
+def test_159_v50_opencl_part40_and_zero_oom_gpu_stream() -> None:
+    import hashlib
+    import re
+    from bench import bench_universal_v50 as bv50
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    ocl_txt = (repo_root / "omni_cloud" / "src" / "cloud" / "nexus_opencl_gpu.cpp").read_text(encoding="utf-8").replace("\r\n", "\n")
+    parts = re.findall(
+        r'static const char\* (kNexusOpenClKernelsPart\d+)\s*=\s*R"CL\((.*?)\)CL";',
+        ocl_txt,
+        re.S,
+    )
+    assert len(parts) >= 40, f"Expected >= 40 OpenCL parts, found {len(parts)}"
+    by_name = dict(parts)
+    assert "kNexusOpenClKernelsPart40" in by_name
+    p40 = by_name["kNexusOpenClKernelsPart40"]
+    for kn in (
+        "nx_q5_k_gemv_m1_wave64",
+        "nx_q5_k_gemv_smallm_wave64",
+        "nx_q5_k_gemm_db32x64_splitk",
+        "nx_iq2_s_gemv_m1_wave64",
+        "nx_iq2_s_gemv_smallm_wave64",
+        "nx_iq2_s_gemm_db32x64_splitk",
+    ):
+        assert kn in p40, f"Missing Part40 kernel {kn}"
+    expected_p2_sha = "25ed050a82118ed7048cb57a61e0c06c82d8109e232e7f41db4c882a5f6a39c0"
+    assert hashlib.sha256(by_name["kNexusOpenClKernelsPart2"].encode("utf-8")).hexdigest() == expected_p2_sha
+
+    c_api_txt = (repo_root / "omni_cloud" / "src" / "tools" / "nexus_cloud_c_api.cpp").read_text(encoding="utf-8")
+    assert "nexus_gpu_stream_linear_quant_f32" in c_api_txt
+
+    # Live GPU execution when OpenCL is present; clean headless CPU fallback on CI.
+    res = bv50._a5_opencl_part40_stream_and_pareto(quick=True)
+    assert res["ok"] is True, f"Part40 / zero-OOM stream / Pareto failed: {res}"
+    assert res["gpu_max_spill"] == 0 and res["vram_after_mb"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 160. v50.0 APEX — 12-Proof Refutation Lab, Bench v50 Zero-Sleep & Packaging
+# ---------------------------------------------------------------------------
+def test_160_v50_apex_12proof_bench22_zero_sleep_and_packaging() -> None:
+    import importlib.util
+    import nexus
+    import nexus._version as ver
+    from disk_context import cli as dc_cli
+    from nexus.ui import render_studio_html, run_refutation_suite
+
+    assert ver.__version__ == "50.0.0"
+    assert ver.CODENAME == "APEX"
+    assert ver.VERSION_LABEL == "NEXUS v50.0 APEX"
+    assert nexus.__version__ == "50.0.0"
+    assert dc_cli.PACKAGE_VERSION == "48.0.0"
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "50.0.0"' in pyproject_txt
+    ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "NEXUS v50.0 APEX CI" in ci_txt
+    assert "160 Tests" in ci_txt
+    assert "len(parts) < 40" in ci_txt
+    assert "40 OpenCL parts" in ci_txt
+    assert "bench_22_v50_apex_universal_and_ceiling_breakers" in ci_txt
+
+    ref = run_refutation_suite(seed=46, quick=True)
+    assert ref["all_passed"] is True and len(ref["proofs"]) == 12
+    html_doc = render_studio_html(version="50.0.0", codename="APEX", model_name="nexus-test", auth_enabled=False)
+    assert "12-Proof" in html_doc and "innerHTML" not in html_doc
+    html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
+    assert "http://" not in html_no_svg and "https://" not in html_no_svg
+
+    b50_path = repo_root / "bench" / "bench_universal_v50.py"
+    spec = importlib.util.spec_from_file_location("bench_universal_v50", b50_path)
+    assert spec is not None and spec.loader is not None
+    b50 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(b50)
+    zs = b50._verify_zero_sleep_ast(
+        b50_path,
+        [
+            "bench_13_universal_5x_e2e_toks",
+            "bench_14_v42_omega_real_world_gaps",
+            "bench_15_v43_supernova_prefill_and_weak_hw_cloud",
+            "bench_16_v44_singularity_hybrid_engine_and_gateway",
+            "bench_17_v45_hypernova_nxq_lossless_spec_and_fullstack",
+            "bench_18_v46_transcendence_ceiling_breakers",
+            "bench_19_v47_apotheosis_fused_and_e8_parseval",
+            "bench_20_v48_omniscience_breakthroughs",
+            "bench_21_v49_sovereign_standalone_and_10x",
+            "bench_22_v50_apex_universal_and_ceiling_breakers",
+        ],
+    )
+    assert zs["verified"] is True and zs["functions_checked"] == 10
+    res = b50.bench_22_v50_apex_universal_and_ceiling_breakers(quick=True)
+    assert res["status"] == "ok", f"bench_22 quick failed: {res}"
 

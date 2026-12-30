@@ -3956,6 +3956,44 @@ def _b13_workload_b_dense_quant(quick: bool, ffi: Any) -> dict[str, Any]:
                         td = gpu_h.put_tensor_quant(ffi.NEXUS_QTYPE_Q4_0, lqs["d"], H, F_dim)
                         gpu_ffn_tids.append((to, tg, tu, td))
                     gpu_ffn_ok = len(gpu_ffn_tids) == n_layers
+                    if gpu_ffn_ok and use_ffull:
+                        lw0_p = layers_4x4[0]
+                        to0, tg0, tu0, td0 = gpu_ffn_tids[0]
+                        x_probe = np.ascontiguousarray(x_chk, dtype=np.float32)
+                        for _ in range(2):
+                            _ = gpu_h.linear_quant_f32(to0, ffi.NEXUS_QTYPE_Q4_0, x_probe, H, H)
+                            _ = gpu_h.ffn_block_quant_f32(tg0, tu0, td0, None, x_probe, H, F_dim, d_norm_w_buf=gpu_b_nw)
+                            _ = lw0_p["qm_o"].gemm(x_probe)
+                            hn_p = _b13_rmsnorm(x_probe, ln_w, ffi)
+                            _ = ffi.q4_0_4x4_ffn_full_f32(lw0_p["g"], lw0_p["u"], lw0_p["d"], F_dim, H, hn_p, act_flags=ffi.NEXUS_FFN_ACT_EXACT_SILU)
+                        g_t: list[float] = []
+                        c_t: list[float] = []
+                        for _ in range(3):
+                            tg_s = time.perf_counter()
+                            _ = gpu_h.linear_quant_f32(to0, ffi.NEXUS_QTYPE_Q4_0, x_probe, H, H)
+                            _ = gpu_h.ffn_block_quant_f32(tg0, tu0, td0, None, x_probe, H, F_dim, d_norm_w_buf=gpu_b_nw)
+                            g_t.append((time.perf_counter() - tg_s) * 1000.0)
+                            tc_s = time.perf_counter()
+                            _ = lw0_p["qm_o"].gemm(x_probe)
+                            hn_p = _b13_rmsnorm(x_probe, ln_w, ffi)
+                            _ = ffi.q4_0_4x4_ffn_full_f32(lw0_p["g"], lw0_p["u"], lw0_p["d"], F_dim, H, hn_p, act_flags=ffi.NEXUS_FFN_ACT_EXACT_SILU)
+                            c_t.append((time.perf_counter() - tc_s) * 1000.0)
+                        g_t.sort()
+                        c_t.sort()
+                        if c_t[1] <= g_t[1]:
+                            if gpu_b_nw:
+                                try:
+                                    gpu_h.free_f32_buf(gpu_b_nw)
+                                except Exception:
+                                    pass
+                                gpu_b_nw = 0
+                            try:
+                                gpu_h.close()
+                            except Exception:
+                                pass
+                            gpu_h = None
+                            gpu_ffn_tids.clear()
+                            gpu_ffn_ok = False
                 else:
                     _cand.close()
             except Exception:

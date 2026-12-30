@@ -1,4 +1,4 @@
-"""NEXUS v48.0 OMNISCIENCE — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v50.0 APEX — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -139,6 +139,21 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "wire_pack_f32": (".native_ffi", "wire_pack_f32"),
     "wire_unpack_f32": (".native_ffi", "wire_unpack_f32"),
     "CODEC_NXAR_QUANT": (".nexter", "CODEC_NXAR_QUANT"),
+    # v50.0 APEX lazy exports
+    "NgramLazyPleStore": (".core.lazy_ple", "NgramLazyPleStore"),
+    "UniversalVlSpatialMerger": (".core.mmproj", "UniversalVlSpatialMerger"),
+    "NEXUS_QTYPE_Q5_K": (".native_ffi", "NEXUS_QTYPE_Q5_K"),
+    "NEXUS_QTYPE_IQ4_NL": (".native_ffi", "NEXUS_QTYPE_IQ4_NL"),
+    "NEXUS_QTYPE_IQ2_S": (".native_ffi", "NEXUS_QTYPE_IQ2_S"),
+    "NEXUS_RT_KV_DISK_PAGED": (".native_ffi", "NEXUS_RT_KV_DISK_PAGED"),
+    "hc_lowrank_project_f32": (".native_ffi", "hc_lowrank_project_f32"),
+    "hc_lowrank_step_f32": (".native_ffi", "hc_lowrank_step_f32"),
+    "moe_ffn_quant_f32": (".native_ffi", "moe_ffn_quant_f32"),
+    "vl_spatial_merge_f32": (".native_ffi", "vl_spatial_merge_f32"),
+    "vl_vit_block_f32": (".native_ffi", "vl_vit_block_f32"),
+    "runtime_attach_disk_kv": (".native_ffi", "runtime_attach_disk_kv"),
+    "universal_runtime_load_gguf": (".native_ffi", "universal_runtime_load_gguf"),
+    "cloud_gpu_stream_linear_quant_f32": (".native_ffi", "cloud_gpu_stream_linear_quant_f32"),
 }
 
 
@@ -296,4 +311,19 @@ __all__ = [
     "wire_pack_f32",
     "wire_unpack_f32",
     "CODEC_NXAR_QUANT",
+    # v50.0 APEX exports
+    "NgramLazyPleStore",
+    "UniversalVlSpatialMerger",
+    "NEXUS_QTYPE_Q5_K",
+    "NEXUS_QTYPE_IQ4_NL",
+    "NEXUS_QTYPE_IQ2_S",
+    "NEXUS_RT_KV_DISK_PAGED",
+    "hc_lowrank_project_f32",
+    "hc_lowrank_step_f32",
+    "moe_ffn_quant_f32",
+    "vl_spatial_merge_f32",
+    "vl_vit_block_f32",
+    "runtime_attach_disk_kv",
+    "universal_runtime_load_gguf",
+    "cloud_gpu_stream_linear_quant_f32",
 ]

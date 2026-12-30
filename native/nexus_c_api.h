@@ -55,11 +55,14 @@ typedef enum NexusQuantType {
     NEXUS_QTYPE_Q4_0     = 2,
     NEXUS_QTYPE_Q8_0     = 8,
     NEXUS_QTYPE_Q4_K     = 12,
+    NEXUS_QTYPE_Q5_K     = 13,
     NEXUS_QTYPE_Q6_K     = 14,
     NEXUS_QTYPE_IQ2_XXS  = 16,
     NEXUS_QTYPE_IQ2_XS   = 17,
     NEXUS_QTYPE_IQ1_S    = 19,
+    NEXUS_QTYPE_IQ4_NL   = 20,
     NEXUS_QTYPE_IQ3_S    = 21,
+    NEXUS_QTYPE_IQ2_S    = 22,
     NEXUS_QTYPE_IQ4_XS   = 23,
     NEXUS_QTYPE_NXQ4_H   = 40,
     NEXUS_QTYPE_NXQ2_H   = 41,
@@ -869,11 +872,14 @@ typedef enum NexusGgmlType {
     NEXUS_GGML_TYPE_Q4_0     = 2,
     NEXUS_GGML_TYPE_Q8_0     = 8,
     NEXUS_GGML_TYPE_Q4_K     = 12,
+    NEXUS_GGML_TYPE_Q5_K     = 13,
     NEXUS_GGML_TYPE_Q6_K     = 14,
     NEXUS_GGML_TYPE_IQ2_XXS  = 16,
     NEXUS_GGML_TYPE_IQ2_XS   = 17,
     NEXUS_GGML_TYPE_IQ1_S    = 19,
+    NEXUS_GGML_TYPE_IQ4_NL   = 20,
     NEXUS_GGML_TYPE_IQ3_S    = 21,
+    NEXUS_GGML_TYPE_IQ2_S    = 22,
     NEXUS_GGML_TYPE_IQ4_XS   = 23,
     NEXUS_GGML_TYPE_BF16     = 30,
     NEXUS_GGML_TYPE_NXQ4_H   = 40,
@@ -3922,6 +3928,227 @@ NEXUS_API int32_t nexus_runtime_elastic_wave_f32(
 );
 
 #endif /* NEXUS_V49_SOVEREIGN_ABI_DEFINED */
+
+/* =========================================================================
+ * NEXUS v50.0 APEX Append-Only C-ABI Extensions
+ * Universal Q5_K/IQ4_NL/IQ2_S, Low-Rank Dynamic HC, Quantized 3D MoE,
+ * 64-bit N-gram Lazy Shard PLE, VL Spatial Merger + Native ViT Block,
+ * Cross-Platform Disk-Paged KV, and Multi-Shard Structural GGUF Loader.
+ * ========================================================================= */
+#ifndef NEXUS_V50_APEX_ABI_DEFINED
+#define NEXUS_V50_APEX_ABI_DEFINED
+
+#define NEXUS_RT_KV_DISK_PAGED 3
+
+typedef struct NexusWeight3DView {
+    int32_t  qtype;
+    uint32_t num_experts;
+    uint32_t rows;
+    uint32_t cols;
+    uint64_t expert_stride_bytes;
+    const void* data;
+    uint64_t nbytes;
+} NexusWeight3DView;
+
+typedef struct NexusHcLowRankDesc {
+    uint32_t streams;
+    uint32_t hidden_dim;
+    uint32_t rank;
+    int32_t  apply_sinkhorn;
+    uint32_t sinkhorn_iters;
+    float    alpha_scale;
+    float    beta_scale;
+    float    res_scale;
+    NexusWeightView w_down;
+    NexusWeightView w_up_alpha;
+    NexusWeightView w_up_beta;
+    NexusWeightView w_up_hres;
+    const float* bias_alpha_or_null;
+    const float* bias_beta_or_null;
+    const float* bias_hres_or_null;
+    const float* static_alpha_or_null;
+    const float* static_beta_or_null;
+    const float* static_hres_or_null;
+} NexusHcLowRankDesc;
+
+typedef struct NexusMoeQuantDesc {
+    uint32_t num_experts;
+    uint32_t top_k;
+    uint32_t inter_dim;
+    uint32_t shared_inter_dim;
+    int32_t  norm_topk_prob;
+    int32_t  use_sigmoid_router;
+    int32_t  fused_gate_up;
+    float    routed_scaling_factor;
+    NexusWeightView   w_router;
+    NexusWeight3DView w_gate_exps;
+    NexusWeight3DView w_up_exps;
+    NexusWeight3DView w_down_exps;
+    NexusWeightView   w_sh_gate;
+    NexusWeightView   w_sh_up;
+    NexusWeightView   w_sh_down;
+    const float* router_bias_or_null;
+} NexusMoeQuantDesc;
+
+typedef struct NexusPleNgramConfig {
+    uint32_t max_ngram;
+    uint64_t n_rows;
+    uint32_t row_elems;
+    uint32_t ple_dim;
+    uint32_t num_layers;
+    uint32_t ggml_type;
+    uint64_t hash_seed;
+    uint64_t hash_prime;
+    uint64_t ram_budget_bytes;
+} NexusPleNgramConfig;
+
+typedef struct NexusVlSpatialMergerDesc {
+    uint32_t grid_t;
+    uint32_t grid_h;
+    uint32_t grid_w;
+    uint32_t in_dim;
+    uint32_t merge_h;
+    uint32_t merge_w;
+    uint32_t hidden_dim;
+    uint32_t out_dim;
+    int32_t  norm_kind; /* 0=none, 1=layernorm, 2=rmsnorm */
+    int32_t  act_kind;  /* 0=gelu, 1=silu, 2=swiglu */
+    float    norm_eps;
+    const float* norm_w_or_null;
+    const float* norm_b_or_null;
+    NexusWeightView w_fc1;
+    const float* b_fc1_or_null;
+    NexusWeightView w_fc1_up; /* optional for swiglu */
+    const float* b_fc1_up_or_null;
+    NexusWeightView w_fc2;
+    const float* b_fc2_or_null;
+} NexusVlSpatialMergerDesc;
+
+typedef struct NexusHybridLayerDescV50 {
+    NexusHybridLayerDesc base;
+    int32_t use_lowrank_hc_attn;
+    NexusHcLowRankDesc lr_hc_attn;
+    int32_t use_lowrank_hc_ffn;
+    NexusHcLowRankDesc lr_hc_ffn;
+    int32_t use_quant_moe;
+    NexusMoeQuantDesc quant_moe;
+} NexusHybridLayerDescV50;
+
+NEXUS_API int32_t nexus_hc_lowrank_project_f32(
+    const float* streams_tcd,
+    const NexusHcLowRankDesc* desc,
+    uint32_t T,
+    float* out_alpha_tc,
+    float* out_beta_tc,
+    float* out_hres_tcc
+);
+
+NEXUS_API int32_t nexus_hc_lowrank_step_f32(
+    const float* streams_tcd,
+    const float* sub_out_td,
+    const NexusHcLowRankDesc* desc,
+    const float* norm_w_or_null,
+    float rms_eps,
+    uint32_t T,
+    int32_t phase, /* 0=pre_rmsnorm, 1=post_mix */
+    float* out_buf,
+    float* out_mean_or_null
+);
+
+NEXUS_API int32_t nexus_moe_ffn_quant_f32(
+    const float* x_th,
+    uint32_t T,
+    uint32_t H,
+    const NexusMoeQuantDesc* desc,
+    float* out_th
+);
+
+NEXUS_API NexusPleReader* nexus_ple_reader_open_u64(
+    const char* shard_path_utf8,
+    uint64_t data_offset,
+    uint64_t n_rows,
+    uint32_t row_elems,
+    uint32_t ggml_type,
+    uint64_t max_cache_bytes
+);
+
+NEXUS_API int32_t nexus_ple_reader_read_rows_u64_f32(
+    NexusPleReader* h,
+    const uint64_t* row_ids,
+    uint32_t count,
+    float* out_f32
+);
+
+NEXUS_API uint64_t nexus_ple_ngram_hash_u64(
+    const int32_t* tokens,
+    uint32_t n_order,
+    uint64_t n_rows,
+    uint64_t seed,
+    uint64_t prime
+);
+
+NEXUS_API int32_t nexus_ple_ngram_lookup_f32(
+    NexusPleReader* h,
+    const int32_t* token_ids,
+    uint32_t T,
+    uint32_t max_ngram,
+    uint64_t hash_seed,
+    uint64_t hash_prime,
+    int32_t combine_mode, /* 0=highest_order, 1=mean_1_to_n */
+    float* out_f32
+);
+
+NEXUS_API int32_t nexus_vl_spatial_merge_f32(
+    const float* patches_nd,
+    const NexusVlSpatialMergerDesc* desc,
+    float* out_md
+);
+
+NEXUS_API int32_t nexus_vl_vit_block_f32(
+    const float* x_nd,
+    uint32_t N,
+    uint32_t D,
+    uint32_t num_heads,
+    float eps,
+    const float* ln1_w,
+    const float* ln1_b_or_null,
+    const NexusWeightView* w_qkv,
+    const float* b_qkv_or_null,
+    const NexusWeightView* w_out,
+    const float* b_out_or_null,
+    const float* ln2_w,
+    const float* ln2_b_or_null,
+    const NexusWeightView* w_up,
+    const float* b_up_or_null,
+    const NexusWeightView* w_down,
+    const float* b_down_or_null,
+    float* out_nd
+);
+
+NEXUS_API int32_t nexus_runtime_attach_disk_kv(
+    NexusRuntime* rt,
+    const char* slab_dir_utf8,
+    uint32_t page_size,
+    int32_t kv_codec_mode, /* 0=fp32, 1=nxq4_parseval, 2=nxq2_e8_parseval */
+    uint64_t ram_cache_bytes
+);
+
+NEXUS_API NexusHybridRuntime* nexus_hybrid_runtime_create_v50(
+    const NexusHybridConfig* cfg,
+    const float* embed_f32,
+    const float* final_norm_f32,
+    const NexusWeightView* lm_head,
+    const NexusHybridLayerDescV50* layers,
+    uint32_t num_layers
+);
+
+NEXUS_API NexusHybridRuntime* nexus_universal_runtime_load_gguf(
+    const char* first_shard_or_single_gguf_utf8,
+    uint32_t max_seq_len,
+    uint64_t ple_ram_budget_bytes
+);
+
+#endif /* NEXUS_V50_APEX_ABI_DEFINED */
 
 #ifdef __cplusplus
 }

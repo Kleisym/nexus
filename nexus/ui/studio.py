@@ -969,7 +969,7 @@ details.think-box pre {{
   <section id="tab-ceiling" class="tab-panel" role="tabpanel">
     <div class="card">
       <div class="card-head">
-        <span class="card-title">NEXUS v49.0 SOVEREIGN &mdash; Live 10-Proof Ceiling-Breaker Lab</span>
+        <span class="card-title">NEXUS v50.0 APEX &mdash; Live 12-Proof Ceiling-Breaker Lab</span>
         <span class="pill" id="cb-verdict-pill">ready</span>
       </div>
       <div class="row-end">
@@ -981,10 +981,10 @@ details.think-box pre {{
           <span>Quick mode (&lt;1s target)</span>
         </label>
         <button type="button" class="btn" id="btn-run-selected">Run Selected</button>
-        <button type="button" class="btn primary" id="btn-run-refutation">Run All 10</button>
+        <button type="button" class="btn primary" id="btn-run-refutation">Run All 12</button>
       </div>
       <div class="row mt-14" id="cb-proof-checks"></div>
-      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 10 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, and GPU-Resident Zero-PCIe proofs.</div>
+      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 12 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, and Disk-KV 1M &amp; Zero-OOM GPU Stream proofs.</div>
     </div>
 
     <div class="grid-2 mt-14">
@@ -1098,6 +1098,28 @@ details.think-box pre {{
         <div class="kpi-sub" id="cb-sub-gpuzero">Single-call resident greedy decode vs host-roundtrip (or headless CPU parity + plugin ABI)</div>
         <div class="mt-14" id="cb-chart-gpuzero"></div>
         <div class="kv-list mt-14" id="cb-kv-gpuzero"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">11. Universal Q5_K/IQ2_S/3D-MoE/PLE</span>
+          <span class="pill" id="cb-pill-u50">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-u50">-- <span class="hint">x VL vit</span></div>
+        <div class="kpi-sub" id="cb-sub-u50">Q5_K &amp; IQ2_S GEMM, Low-Rank Sinkhorn HC, 3D MoE, 64-bit PLE &amp; VL 2x2 Merger</div>
+        <div class="mt-14" id="cb-chart-u50"></div>
+        <div class="kv-list mt-14" id="cb-kv-u50"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">12. Disk-KV 1M &amp; Zero-OOM GPU Stream</span>
+          <span class="pill" id="cb-pill-dkv50">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-dkv50">-- <span class="hint">diff</span></div>
+        <div class="kpi-sub" id="cb-sub-dkv50">DISK_PAGED KV parity, spec auto-demote &amp; 4 MiB streaming GPU linear</div>
+        <div class="mt-14" id="cb-chart-dkv50"></div>
+        <div class="kv-list mt-14" id="cb-kv-dkv50"></div>
       </div>
     </div>
 
@@ -2069,7 +2091,7 @@ details.think-box pre {{
 
   $("btn-refresh-vault").addEventListener("click", loadOverviewOnce);
 
-  // ---------------- Ceiling-Breaker Refutation Lab (10 Proofs) ----------------
+  // ---------------- Ceiling-Breaker Refutation Lab (12 Proofs) ----------------
   const REFUTATION_PROOFS = [
     ["e8_vs_panter_dite", "1. E8 vs Panter-Dite"],
     ["parseval_nxq_kv", "2. Parseval KV & Disk-Ctx"],
@@ -2081,6 +2103,8 @@ details.think-box pre {{
     ["multimodal_simd_accel", "8. Multimodal SIMD"],
     ["sovereign_native_runtime", "9. Sovereign Native Runtime"],
     ["gpu_resident_zero_pcie", "10. GPU-Resident Zero-PCIe"],
+    ["universal_hybrid_q5k_iq2s_3dmoe_ple", "11. Universal Q5_K/IQ2_S/3D-MoE/PLE"],
+    ["disk_kv_1m_and_zero_oom_gpu_stream", "12. Disk-KV 1M & Zero-OOM GPU Stream"],
   ];
   $("cb-proof-checks").replaceChildren(...REFUTATION_PROOFS.map(([id, label]) =>
     el("label", {{ class: "chk" }},
@@ -2442,6 +2466,61 @@ details.think-box pre {{
           ["Max Spill / VRAM", `${{gz.max_spill ?? "--"}} B / ${{gz.vram_after_mb ?? "--"}} MiB`],
           ["Plugin ABI OK", String(Boolean(gz.plugin_abi_ok))],
           ["Speedup / Time", `${{gz.speedup_x !== undefined && gz.speedup_x !== null ? Number(gz.speedup_x).toFixed(2) + "x" : "--"}} | ${{Number(gz.elapsed_ms || 0).toFixed(1)}} ms`],
+        ]);
+      }}
+
+      const u50 = proofs.universal_hybrid_q5k_iq2s_3dmoe_ple;
+      if (u50) {{
+        setProofPill("cb-pill-u50", Boolean(u50.passed));
+        $("cb-kpi-u50").replaceChildren(
+          document.createTextNode(Number(u50.vl_vit_speedup_x || 0).toFixed(2) + "x "),
+          el("span", {{ class: "hint" }}, "VL ViT speedup")
+        );
+        $("cb-sub-u50").textContent = `Sinkhorn=${{Number(u50.hc_sinkhorn_err || 0).toExponential(1)}} | MoE det=${{Number(u50.moe_det_err || 0).toExponential(1)}} | VL ${{u50.vl_tokens_before ?? "--"}}->${{u50.vl_tokens_after ?? "--"}} tok`;
+        renderCeilingChart("cb-chart-u50", [
+          {{ label: "ViT NumPy (ms)", value: u50.vl_vit_numpy_ms, color: "#f59e0b" }},
+          {{ label: "ViT Native (ms)", value: u50.vl_vit_native_ms, color: "#22d3ee" }},
+        ], (v) => v.toFixed(3) + " ms");
+        const qp = u50.quant_parity || {{}};
+        fillKv("cb-kv-u50", [
+          ["Q5_K / IQ2_S BPW", `${{Number((qp.q5_k || {{}}).bpw || 0).toFixed(2)}} / ${{Number((qp.iq2_s || {{}}).bpw || 0).toFixed(2)}}`],
+          ["HC Low-Rank OK", `${{String(Boolean(u50.hc_lowrank_ok))}} (err=${{Number(u50.hc_sinkhorn_err || 0).toExponential(1)}})`],
+          ["3D MoE IQ2_S OK", `${{String(Boolean(u50.moe_3d_ok))}} (det=${{Number(u50.moe_det_err || 0).toExponential(1)}})`],
+          ["PLE RAM / Budget", `${{u50.ple_ram_bytes ?? "--"}} / ${{u50.ple_ram_budget_bytes ?? "--"}} B`],
+          ["VL Merge Err", `${{Number(u50.vl_merge_max_err || 0).toExponential(2)}} (${{u50.vl_token_reduction_x ?? "--"}}x)`],
+          ["Time", Number(u50.elapsed_ms || 0).toFixed(1) + " ms"],
+        ]);
+      }}
+
+      const dkv50 = proofs.disk_kv_1m_and_zero_oom_gpu_stream;
+      if (dkv50) {{
+        setProofPill("cb-pill-dkv50", Boolean(dkv50.passed));
+        $("cb-kpi-dkv50").replaceChildren(
+          document.createTextNode(Number(dkv50.disk_kv_max_abs_diff || 0).toExponential(1) + " "),
+          el("span", {{ class: "hint" }}, "max diff")
+        );
+        $("cb-sub-dkv50").textContent = `mode=${{dkv50.mode || "--"}} | router=${{dkv50.router_before || "--"}}->${{dkv50.router_after || "--"}}`;
+        const gsr = dkv50.gpu_stream_results || {{}};
+        const q5p = Number((gsr.q5_k || {{}}).peak_vram_bytes || 0);
+        const iq2p = Number((gsr.iq2_s || {{}}).peak_vram_bytes || 0);
+        const dkvBars = dkv50.mode === "live_opencl_gpu"
+          ? [
+              {{ label: "VRAM Cap (MiB)", value: Number(dkv50.gpu_stream_vram_budget_bytes || 0) / 1048576, color: "#64748b" }},
+              {{ label: "Q5_K Peak (MiB)", value: q5p / 1048576, color: "#22d3ee" }},
+              {{ label: "IQ2_S Peak (MiB)", value: iq2p / 1048576, color: "#c084fc" }},
+            ]
+          : [
+              {{ label: "Disk-KV Prefill", value: dkv50.disk_kv_prefill_len || 70, color: "#22d3ee" }},
+              {{ label: "Disk-KV End Pos", value: dkv50.disk_kv_end_pos || 132, color: "#34d399" }},
+            ];
+        renderCeilingChart("cb-chart-dkv50", dkvBars, (v) => dkv50.mode === "live_opencl_gpu" ? v.toFixed(2) + " MiB" : String(Math.round(v)) + " tok");
+        fillKv("cb-kv-dkv50", [
+          ["Mode", dkv50.mode || "--"],
+          ["Disk-KV Mode/Err", `${{dkv50.disk_kv_mode_reported ?? "--"}} | ${{Number(dkv50.disk_kv_max_abs_diff || 0).toExponential(2)}}`],
+          ["Spec Demotion", `${{String(Boolean(dkv50.router_ok))}} (dem=${{dkv50.router_demotions ?? 0}})`],
+          ["GPU Stream OK", String(Boolean(dkv50.gpu_stream_ok))],
+          ["Spill / VRAM After", `${{dkv50.max_spill ?? "--"}} B / ${{dkv50.vram_after_mb ?? "--"}} MiB`],
+          ["Time", Number(dkv50.elapsed_ms || 0).toFixed(1) + " ms"],
         ]);
       }}
 

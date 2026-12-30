@@ -42,6 +42,7 @@ from .mobile_sparse import DeviceProfile, MobileSparseEngine
 from .native_ffi import (
     NEXUS_MODE_X12,
     NEXUS_QTYPE_IQ1_S,
+    NEXUS_QTYPE_IQ2_S,
     NEXUS_QTYPE_IQ2_XS,
     NEXUS_QTYPE_IQ2_XXS,
     NEXUS_QTYPE_IQ3_S,
@@ -55,8 +56,10 @@ from .native_ffi import (
     NEXUS_QTYPE_Q4_0,
     NEXUS_QTYPE_Q4_0_4X4,
     NEXUS_QTYPE_Q4_K,
+    NEXUS_QTYPE_Q5_K,
     NEXUS_QTYPE_Q6_K,
     NEXUS_QTYPE_Q8_0,
+    NEXUS_RT_KV_DISK_PAGED,
     NEXUS_RT_KV_FP32,
     NEXUS_TOK_MODE_BPE,
     NEXUS_TOK_MODE_BYTE_BPE,
@@ -83,9 +86,11 @@ from .native_ffi import (
     native_available,
     rmsnorm_f32,
     rope_inplace_f32,
+    runtime_attach_disk_kv,
     sparse_indexer_topk_f32,
     swiglu_act_f32,
     swiglu_exact,
+    universal_runtime_load_gguf,
 )
 from .spec_engine import NexusSpecEngine
 from .universal_adapter import NexusLinear
@@ -102,10 +107,12 @@ _SUPPORTED_QUANT_GGML = {
     int(GGMLType.Q4_0): NEXUS_QTYPE_Q4_0,
     int(GGMLType.Q8_0): NEXUS_QTYPE_Q8_0,
     int(GGMLType.Q4_K): NEXUS_QTYPE_Q4_K,
+    int(GGMLType.Q5_K): NEXUS_QTYPE_Q5_K,
     int(GGMLType.Q6_K): NEXUS_QTYPE_Q6_K,
     int(GGMLType.IQ4_XS): NEXUS_QTYPE_IQ4_XS,
     int(GGMLType.IQ4_NL): NEXUS_QTYPE_IQ4_NL,
     int(GGMLType.IQ3_S): NEXUS_QTYPE_IQ3_S,
+    int(GGMLType.IQ2_S): NEXUS_QTYPE_IQ2_S,
     int(GGMLType.IQ2_XXS): NEXUS_QTYPE_IQ2_XXS,
     int(GGMLType.IQ2_XS): NEXUS_QTYPE_IQ2_XS,
     int(GGMLType.IQ1_S): NEXUS_QTYPE_IQ1_S,
@@ -121,10 +128,12 @@ _QUANT_GNAME: dict[int, str] = {
     int(GGMLType.Q4_0): "q4_0",
     int(GGMLType.Q8_0): "q8_0",
     int(GGMLType.Q4_K): "q4_k",
+    int(GGMLType.Q5_K): "q5_k",
     int(GGMLType.Q6_K): "q6_k",
     int(GGMLType.IQ4_XS): "iq4_xs",
     int(GGMLType.IQ4_NL): "iq4_nl",
     int(GGMLType.IQ3_S): "iq3_s",
+    int(GGMLType.IQ2_S): "iq2_s",
     int(GGMLType.IQ2_XXS): "iq2_xxs",
     int(GGMLType.IQ2_XS): "iq2_xs",
     int(GGMLType.IQ1_S): "iq1_s",
@@ -1067,6 +1076,7 @@ class NexusEngine:
         sparse_tau: float = 0.0,
         kv_mode: str = "fwht_q4",
         kv_eps_mass: float = 1e-3,
+        kv_disk_dir: Optional[str | os.PathLike[str]] = None,
         quality: str = "auto",
         source_dtype: str = "",
         bit_flips: Optional[int] = None,
@@ -1115,6 +1125,7 @@ class NexusEngine:
             self.outlier_pct = 0.0 if outlier_pct is None else max(0.0, float(outlier_pct))
         self.sparse_tau = float(sparse_tau)
         self.kv_mode = str(kv_mode)
+        self.kv_disk_dir: Optional[str] = os.fspath(kv_disk_dir) if kv_disk_dir is not None else None
         self.kv_eps_mass = max(0.0, float(kv_eps_mass))
         if self.quality == "lossless":
             self.kv_eps_mass = 0.0
@@ -1582,15 +1593,40 @@ class NexusEngine:
             "kv_mode": int(kv_mode),
         }
         try:
+            eff_kv_arg = NEXUS_RT_KV_FP32 if int(kv_mode) == NEXUS_RT_KV_DISK_PAGED else int(kv_mode)
+            cfg_d["kv_mode"] = eff_kv_arg
             rt = NativeDenseRuntime.create(cfg_d, emb, fn_w, lm_spec, dense_layers)
+            if (int(kv_mode) == NEXUS_RT_KV_DISK_PAGED or self.kv_mode == "disk_paged") and self.kv_disk_dir:
+                runtime_attach_disk_kv(
+                    rt,
+                    self.kv_disk_dir,
+                    page_size=int(self.page_size),
+                    kv_codec_mode=0,
+                    ram_cache_bytes=0,
+                )
         except Exception:
             self._native_runtime_failed = True
             return False
         self.invalidate_native_runtime()
         self._native_runtime = rt
         self._native_runtime_max_seq = eff_max_seq
-        self._native_runtime_kv_mode = int(kv_mode)
+        self._native_runtime_kv_mode = NEXUS_RT_KV_DISK_PAGED if self.kv_mode == "disk_paged" else int(kv_mode)
         return True
+
+    @classmethod
+    def load_universal_hybrid(
+        cls,
+        path: str | os.PathLike[str],
+        *,
+        max_seq_len: int = 512,
+        ple_ram_budget_bytes: int = 16 * 1024 * 1024,
+    ) -> NativeHybridRuntime:
+        """Structurally load any single or multi-shard hybrid GGUF into `NativeHybridRuntime`."""
+        return universal_runtime_load_gguf(
+            path,
+            max_seq_len=max_seq_len,
+            ple_ram_budget_bytes=ple_ram_budget_bytes,
+        )
 
     def generate_gpu_resident(
         self,
@@ -1983,6 +2019,7 @@ class NexusEngine:
         sparse_tau: float = 0.0,
         kv_mode: str = "fwht_q4",
         kv_eps_mass: float = 1e-3,
+        kv_disk_dir: Optional[str | os.PathLike[str]] = None,
         quality: str = "auto",
         disk_context: Any = None,
         ram_pages: Optional[int] = None,
@@ -2018,6 +2055,8 @@ class NexusEngine:
                         eff_kv = "bf16_exact" if "bfloat16" in src_dt else "fp32_exact"
                         eff_eps = 0.0
                         eff_tau = 0.0
+                    if disk_context is None and eff_kv == "disk_paged" and kv_disk_dir is not None:
+                        disk_context = kv_disk_dir
                     eng = cls(
                         model_name=str(cached["model_name"]),
                         vocab_size=int(cached["vocab_size"]),
@@ -2242,6 +2281,8 @@ class NexusEngine:
         from .core.lora import LoraAdapter, LoraAdapterRegistry
 
         lora_reg = LoraAdapterRegistry()
+        if disk_context is None and kv_mode == "disk_paged" and kv_disk_dir is not None:
+            disk_context = kv_disk_dir
         eng = cls(
             model_name=str(meta.get("general.name", p.stem)),
             vocab_size=max(1, vocab_size),
@@ -2254,6 +2295,7 @@ class NexusEngine:
             sparse_tau=sparse_tau,
             kv_mode=kv_mode,
             kv_eps_mass=kv_eps_mass,
+            kv_disk_dir=kv_disk_dir,
             quality=quality,
             source_dtype=source_dtype,
             disk_context=disk_context,

@@ -1,4 +1,30 @@
-# NEXUS v49.0 SOVEREIGN + Nexter v6.0 OMEGA — Architecture
+# NEXUS v50.0 APEX + Nexter v6.0 OMEGA — Architecture
+
+**NEXUS v50.0 APEX (`nexus/_version.py`: `50.0.0`, `APEX`) extends the standalone C++20 engine (`17` base + `3` ISA = `20` unique native library TUs, `40` OpenCL parts, `Part2` SHA-256 immutable, 4 optional plugin CMake options `OFF`, `BLOCK_DESC_STRUCT=48 B`, `NXD5`, Nexter `6.0.0`) with universal structural hybrid capabilities — zero model-brand hardcoding, zero external runtime dependencies, `12-Proof` zero-CDN Refutation Lab, and `160` collected tests (verified in [`bench/results/v50_apex.json`](bench/results/v50_apex.json): `b15..b22` all `ok`, `zero_sleep=true`, `bit_flips=0`, `12/12` refutation proofs).**
+
+### v50.0 APEX Additions
+1. **Universal `Q5_K` (`13`), `IQ2_S` (`22`), `IQ4_NL` (`20`) SIMD & Sparse `NXQ2_E8` Indexed T-MAC Fix:**
+   - Native `pack`/`dequant`/`gemm` and `nexus_ggml_try_mul_mat_f32` dispatch for `Q5_K` (`28.36 dB`, `m1=0.0094 ms` / `m16=0.0473 ms`), `IQ2_S` (`11.957 dB`, `m1=0.0151 ms` / `m16=0.0376 ms`), and `IQ4_NL` (`21.591 dB`, `m1=0.0085 ms` / `m16=0.0445 ms`), all `bridge_rc=1`, `bridge_err=0.0`, `cos>=0.999974` (`Q8_K` activation quant `max_abs_err<=0.0127`).
+   - Fixed `eval_e8_indexed_tmac_nr4` indexed sparse `NXQ2_E8` SwiGLU FFN accumulation (`b20` Z1: `0.7034 → 0.0611 ms` = `11.51×` faster; `b21` S4 `m1_sparse50`: `0.7753 → 0.0602 ms` = `12.88×` faster; `a1` `M=8`: `dense=0.0571 ms`, `sparse=0.0606 ms`, `err=1.192e-07`).
+2. **Low-Rank Dynamic Hyper-Connections (`nexus_hc_lowrank_{project,step}_f32`):**
+   - `NexusHcLowRankDesc` (`w_down` shaped `[rank, hidden_dim]`, `Q5_K`/quantized/FP32 views) with Sinkhorn doubly-stochastic manifold projection (marginal error `< 1e-4`), optional static/bias vectors, and pre-RMSNorm / post-mix phases.
+3. **Quantized 3D MoE (`nexus_moe_ffn_quant_f32`):**
+   - Supports both split `w_gate_exps`/`w_up_exps` (e.g., `IQ2_S`) with softmax routing and fused `gate_up_exps` (e.g., `Q5_K`) with sigmoid routing, plus quantized shared experts via `NexusWeight3DView`.
+4. **64-bit N-gram Lazy Shard PLE (`nexus_ple_reader_open_u64`, `nexus_ple_ngram_lookup_f32`):**
+   - Bounded-RAM LRU reader over 64-bit row indices on separate GGUF shards (`ram_bytes_current <= ram_budget_bytes`), supporting deterministic `nexus_ple_ngram_hash_u64` and `highest_order`/`mean_1_to_n` lookup modes.
+5. **Universal VL Spatial Merger & Native C++20 SIMD ViT Block (`nexus_vl_spatial_merge_f32`, `nexus_vl_vit_block_f32`):**
+   - `2×2` spatial patch merging (`32 → 8` = `4.0×` token reduction, LayerNorm/RMSNorm, GELU/SiLU/SwiGLU, FP32 `0.0293 ms` + `Q5_K` `0.0391 ms`) and native SIMD ViT block (LN1 + fused QKV + softmax attention + residual + LN2 + GELU MLP, `0.2887 ms` vs NumPy `0.6418 ms` = `2.223×` speedup, `max_abs_err=2.242e-04`).
+6. **Cross-Platform Disk-Paged KV, Multi-Shard Universal GGUF Loader & `AdaptiveSpecRouter` v2:**
+   - `NEXUS_RT_KV_DISK_PAGED = 3` (`nexus_runtime_attach_disk_kv`) with page-boundary-safe exact parity vs in-RAM FP32 KV (`< 1e-4`, non-mutating `update_kv=0` probes).
+   - `nexus_universal_runtime_load_gguf` loads multi-shard structural hybrid GGUF v2/v3 graphs with automatic lazy shard PLE (`ple_rows_or_null = nullptr`).
+7. **OpenCL 2.0 `Part40`, Zero-OOM GPU Layer Streaming & Strict Pareto Prefill (`omni_cloud/`):**
+   - `kNexusOpenClKernelsPart40` (`40` OpenCL parts, `Part2` SHA-256 immutable, `0 B` spill, `vram_after_mb == 0`): `nx_{q5_k,iq2_s}_gemv_{m1,smallm}_wave64` and `nx_{q5_k,iq2_s}_gemm_db32x64_splitk`.
+   - `nexus_gpu_stream_linear_quant_f32`: bounded-VRAM chunked streaming (`peak_vram <= max_vram_staging_bytes`) for weights larger than device VRAM cap.
+   - `PrefillEmaTracker`: enforces strict Pareto optimality (`split_cooldown = 64u` when `wall_ms > 0.96 * best_single`, warmed `auto_ms <= 1.08 * min(gpu_only_ms, cpu_only_ms)`).
+8. **12-Proof Studio Refutation Lab (`nexus/ui/refutation.py`, `nexus/ui/studio.py`):**
+   - Zero-CDN `12-Proof` verification suite (`seed=46`) and `bench_universal_v50.py` (`bench_13..22` AST zero-sleep verified).
+
+### Prior v49.0 SOVEREIGN Additions
 
 **NEXUS v49.0 SOVEREIGN (`nexus/_version.py`: `49.0.0`, `SOVEREIGN`) makes NEXUS a 100% standalone C++20 inference engine (`17` base + `3` ISA = `20` unique native library TUs, `39` OpenCL parts, `Part2` SHA-256 immutable, 4 optional plugin CMake options `OFF`, `BLOCK_DESC_STRUCT=48 B`, `NXD5`, Nexter `6.0.0`) with zero external inference runtime wrapper dependencies. Verified on `x86_64-AVX2+FMA` + OpenCL 2.0 `Ellesmere` (`nexus_tests.exe` PASS, `nexus_runtime_test.exe` `136/136 PASS`, [`v49_sovereign.json`](bench/results/v49_sovereign.json): `b15..b21` all `ok`, `elapsed_s=249.226`, `zero_sleep=true`, `bit_flips=0`, `gpu_max_spill=0`, `vram_after_mb=0`, `10/10` refutation proofs, `150` collected tests).**
 

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexus-runtime"
-version = "49.0.0"
-description = "NEXUS v49.0 SOVEREIGN — 100% standalone zero-degradation C++20 inference runtime (`NexusRuntime` dense & hybrid + `NexusTokenizer` BPE/Byte-BPE/Unigram, direct GGUF v2/v3 loading, GPU-resident zero-PCIe decode, `nexus run <model.gguf>`, 17 base + 3 ISA native TUs, 39 OpenCL parts), L1d-tiled algebraic T-MAC E8 & fused/sparse NXQ4_H/NXQ2_E8, upgraded CUDA/HIP/Vulkan/SYCL/Mock ABI v3 plugins, zero-alloc NXAR-Q lossless quant codec (0 B noise bypass), 4Q SIMD Parseval Disk-KV (causal/tail/pruned/tiered), O(1) Ring-Slot SSM & Two-Phase Break-Even speculation, sub-1ms hybrid kernels, 9 multimodal Diffusion/Vision SIMD kernels, native C++20 elastic NXLS wave runner, parallel AVX2 E8 NXAC wire codec with keep-alive NXR2 TCP, and 10-Proof Studio Refutation Lab (zero-CDN)"
+version = "50.0.0"
+description = "NEXUS v50.0 APEX — 100% standalone zero-degradation C++20 universal structural hybrid inference runtime (`NexusRuntime` + `NexusHybridRuntime` + `NexusTokenizer`, universal Q5_K/IQ2_S/IQ4_NL + sparse NXQ2_E8 indexed T-MAC, Low-Rank Dynamic HC, Quantized 3D MoE, 64-bit N-gram Lazy Shard PLE, VL Spatial Merger + native ViT block, Cross-Platform Disk-Paged KV, direct sharded GGUF v2/v3 loading, OpenCL Part40 + Zero-OOM GPU streaming + Pareto prefill, `nexus run <model.gguf>`, 17 base + 3 ISA native TUs, 40 OpenCL parts), upgraded CUDA/HIP/Vulkan/SYCL/Mock ABI v3 plugins, zero-alloc NXAR-Q lossless quant codec (0 B noise bypass), 4Q SIMD Parseval Disk-KV, O(1) Ring-Slot SSM & AdaptiveSpecRouter v2, parallel AVX2 E8 NXAC wire codec with keep-alive NXR2 TCP, and 12-Proof Studio Refutation Lab (zero-CDN)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

@@ -847,10 +847,465 @@ void test_elastic_wave() {
     std::printf("[INFO] Test 5 (Elastic NXLS wave) complete\n");
 }
 
+// ============================================================================
+// Test 6: v50.0 Disk-Paged KV Parity (prefill M=70, decode 127->128, update_kv=0)
+// ============================================================================
+void test_disk_paged_kv() {
+    std::mt19937 rng(50001u);
+    const uint32_t V = 64u, H = 64u, I = 128u, L = 2u, NH = 2u, NKV = 1u, HD = 32u, MAX_SEQ = 256u;
+    const uint32_t QDIM = NH * HD, KVDIM = NKV * HD;
+
+    auto emb = make_rand(rng, static_cast<size_t>(V) * H, 0.2f);
+    std::vector<float> fn(H, 1.0f);
+    auto head = make_rand(rng, static_cast<size_t>(V) * H, 0.2f);
+    NexusWeightView hv{0, V, H, head.data(), head.size() * 4u, nullptr};
+
+    struct LBuf { std::vector<float> an, ffn_n, wq, wk, wv, wo, wg, wu, wd; };
+    std::vector<LBuf> bufs(L);
+    std::vector<NexusRuntimeDenseLayerDesc> descs(L);
+    for (uint32_t l = 0u; l < L; ++l) {
+        auto& b = bufs[l];
+        b.an.assign(H, 1.0f);
+        b.ffn_n.assign(H, 1.0f);
+        b.wq = make_rand(rng, static_cast<size_t>(QDIM) * H, 0.08f);
+        b.wk = make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.08f);
+        b.wv = make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.08f);
+        b.wo = make_rand(rng, static_cast<size_t>(H) * QDIM, 0.08f);
+        b.wg = make_rand(rng, static_cast<size_t>(I) * H, 0.08f);
+        b.wu = make_rand(rng, static_cast<size_t>(I) * H, 0.08f);
+        b.wd = make_rand(rng, static_cast<size_t>(H) * I, 0.08f);
+        descs[l] = {};
+        descs[l].attn_norm = b.an.data();
+        descs[l].ffn_norm = b.ffn_n.data();
+        descs[l].w_q = {0, QDIM, H, b.wq.data(), b.wq.size() * 4u, nullptr};
+        descs[l].w_k = {0, KVDIM, H, b.wk.data(), b.wk.size() * 4u, nullptr};
+        descs[l].w_v = {0, KVDIM, H, b.wv.data(), b.wv.size() * 4u, nullptr};
+        descs[l].w_o = {0, H, QDIM, b.wo.data(), b.wo.size() * 4u, nullptr};
+        descs[l].w_gate = {0, I, H, b.wg.data(), b.wg.size() * 4u, nullptr};
+        descs[l].w_up = {0, I, H, b.wu.data(), b.wu.size() * 4u, nullptr};
+        descs[l].w_down = {0, H, I, b.wd.data(), b.wd.size() * 4u, nullptr};
+    }
+
+    NexusRuntimeDenseConfig cfg{V, H, I, L, NH, NKV, HD, MAX_SEQ, 1e-5f, 10000.0f, NEXUS_RT_KV_FP32};
+    NexusRuntime* rt_ram = nexus_runtime_create_dense(&cfg, emb.data(), fn.data(), &hv, descs.data(), L);
+    NexusRuntime* rt_disk = nexus_runtime_create_dense(&cfg, emb.data(), fn.data(), &hv, descs.data(), L);
+    check_ok(rt_ram != nullptr && rt_disk != nullptr, "disk_kv create runtimes");
+    if (!rt_ram || !rt_disk) {
+        if (rt_ram) nexus_runtime_destroy(rt_ram);
+        if (rt_disk) nexus_runtime_destroy(rt_disk);
+        return;
+    }
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "nexus_v50_disk_kv_tmp";
+    const std::string dir_str = tmp_dir.string();
+    check_ok(nexus_runtime_attach_disk_kv(rt_disk, dir_str.c_str(), 64u, 0, 0ull) == 0, "attach disk_kv fp32");
+
+    NexusRuntimeDenseConfig info{};
+    uint32_t cur_pos = 999u;
+    check_ok(nexus_runtime_get_info(rt_disk, &info, &cur_pos) == 0 &&
+             info.kv_mode == NEXUS_RT_KV_DISK_PAGED && cur_pos == 0u,
+             "disk_kv get_info mode==NEXUS_RT_KV_DISK_PAGED");
+
+    std::vector<int32_t> toks(140u);
+    for (uint32_t i = 0u; i < 140u; ++i) toks[i] = static_cast<int32_t>((i * 7u + 3u) % V);
+
+    // Prefill M=70 (seals page 0 [0..63], tail [64..69])
+    std::vector<float> pre_ram(70u * V), pre_disk(70u * V);
+    check_ok(nexus_runtime_forward_f32(rt_ram, toks.data(), 70u, 0u, 1, 0, pre_ram.data()) == 0, "ram prefill 70");
+    check_ok(nexus_runtime_forward_f32(rt_disk, toks.data(), 70u, 0u, 1, 0, pre_disk.data()) == 0, "disk prefill 70");
+    check_ok(max_abs_diff(pre_ram, pre_disk) < 1e-4f, "disk_kv prefill 70 exact parity");
+
+    // Incremental decode pos=70..125
+    std::vector<float> step_ram(V), step_disk(V);
+    float max_dec_diff = 0.0f;
+    for (uint32_t pos = 70u; pos <= 125u; ++pos) {
+        check_ok(nexus_runtime_forward_f32(rt_ram, &toks[pos], 1u, pos, 1, 1, step_ram.data()) == 0, "ram decode");
+        check_ok(nexus_runtime_forward_f32(rt_disk, &toks[pos], 1u, pos, 1, 1, step_disk.data()) == 0, "disk decode");
+        max_dec_diff = (std::max)(max_dec_diff, max_abs_diff(step_ram, step_disk));
+    }
+
+    // Speculative verify probe crossing page boundary 127 -> 128 with update_kv == 0
+    std::vector<float> probe_disk(5u * V), probe_ram(5u * V);
+    check_ok(nexus_runtime_forward_f32(rt_ram, &toks[126], 5u, 126u, 0, 0, probe_ram.data()) == 0, "ram probe 126..130");
+    check_ok(nexus_runtime_forward_f32(rt_disk, &toks[126], 5u, 126u, 0, 0, probe_disk.data()) == 0, "disk probe 126..130");
+    check_ok(max_abs_diff(probe_ram, probe_disk) < 1e-4f, "disk_kv update_kv=0 boundary probe parity");
+    check_ok(nexus_runtime_get_info(rt_disk, nullptr, &cur_pos) == 0 && cur_pos == 126u,
+             "disk_kv update_kv=0 does not advance cur_pos");
+
+    // Now actually decode pos=126..135 crossing page boundary 127 -> 128
+    for (uint32_t pos = 126u; pos <= 135u; ++pos) {
+        check_ok(nexus_runtime_forward_f32(rt_ram, &toks[pos], 1u, pos, 1, 1, step_ram.data()) == 0, "ram decode cross");
+        check_ok(nexus_runtime_forward_f32(rt_disk, &toks[pos], 1u, pos, 1, 1, step_disk.data()) == 0, "disk decode cross");
+        max_dec_diff = (std::max)(max_dec_diff, max_abs_diff(step_ram, step_disk));
+        if (pos == 126u) {
+            std::vector<float> p0(probe_disk.begin(), probe_disk.begin() + static_cast<ptrdiff_t>(V));
+            check_ok(max_abs_diff(p0, step_disk) < 1e-5f, "disk_kv update_kv=0 left tail/slab intact");
+        }
+    }
+    check_ok(max_dec_diff < 1e-4f, "disk_kv decode 70..135 exact parity (< 1e-4)");
+
+    // Smoke-test compressed Parseval modes (1=nxq4_parseval, 2=nxq2_e8_parseval) with bounded RAM cache
+    for (int32_t cmode : { 1, 2 }) {
+        check_ok(nexus_runtime_attach_disk_kv(rt_disk, dir_str.c_str(), 64u, cmode, 64u * 1024u) == 0,
+                 "attach disk_kv parseval codec");
+        check_ok(nexus_runtime_forward_f32(rt_disk, toks.data(), 70u, 0u, 1, 1, step_disk.data()) == 0 && all_finite(step_disk),
+                 "disk_kv parseval prefill 70 finite");
+        for (uint32_t pos = 70u; pos <= 130u; ++pos) {
+            check_ok(nexus_runtime_forward_f32(rt_disk, &toks[pos], 1u, pos, 1, 1, step_disk.data()) == 0 && all_finite(step_disk),
+                     "disk_kv parseval decode finite");
+        }
+    }
+
+    nexus_runtime_destroy(rt_disk);
+    nexus_runtime_destroy(rt_ram);
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::printf("[INFO] Test 6 (Disk-Paged KV, max_dec_diff=%.3e) complete\n", max_dec_diff);
+}
+
+// ============================================================================
+// Test 7: v50.0 Hybrid Runtime (Q5_K Low-Rank HC + IQ2_S 3D MoE)
+// ============================================================================
+void test_hybrid_v50() {
+    std::mt19937 rng(50002u);
+    const uint32_t V = 64u, H = 256u, L = 2u, NH = 4u, NKV = 2u, HD = 64u, C = 4u, RK = 256u, MAX_SEQ = 32u;
+    const uint32_t E = 4u, TOPK = 2u, MI = 256u, SI = 256u, PLE_DIM = 32u;
+    const uint32_t QDIM = NH * HD, KVDIM = NKV * HD;
+
+    auto emb = make_rand(rng, static_cast<size_t>(V) * H, 0.1f);
+    std::vector<float> fn(H, 1.0f);
+    auto head = make_rand(rng, static_cast<size_t>(V) * H, 0.1f);
+    NexusWeightView hv{0, V, H, head.data(), head.size() * 4u, nullptr};
+
+    struct V50LayerBuf {
+        std::vector<float> an, ffn_n;
+        std::vector<uint8_t> hca_d, hca_ua, hca_ub, hca_uh;
+        std::vector<uint8_t> hcf_d, hcf_ua, hcf_ub, hcf_uh;
+        std::vector<float> dn_wf, dn_cw, dn_nw, dn_wo;
+        std::vector<uint8_t> wq, wk, wv, wo;
+        std::vector<float> mr;
+        std::vector<uint8_t> mg, mu, md, msg, msu, msd;
+        std::vector<float> pg, pp, pn;
+    };
+    std::vector<V50LayerBuf> st(L);
+    std::vector<NexusHybridLayerDescV50> ld(L);
+
+    const size_t iq2s_ih = nexus_quant_mat_bytes(NEXUS_QTYPE_IQ2_S, MI, H);
+    const size_t iq2s_hi = nexus_quant_mat_bytes(NEXUS_QTYPE_IQ2_S, H, MI);
+    const size_t q5k_2ih = nexus_quant_mat_bytes(NEXUS_QTYPE_Q5_K, 2u * MI, H);
+    const size_t q5k_hi  = nexus_quant_mat_bytes(NEXUS_QTYPE_Q5_K, H, MI);
+
+    for (uint32_t l = 0u; l < L; ++l) {
+        auto& s = st[l];
+        auto& d = ld[l];
+        d = {};
+        s.an.assign(H, 1.0f);
+        s.ffn_n.assign(H, 1.0f);
+        d.base.attn_norm = s.an.data();
+        d.base.ffn_norm = s.ffn_n.data();
+
+        s.hca_d  = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(RK) * H, 0.03f), RK, H);
+        s.hca_ua = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(C) * RK, 0.05f), C, RK);
+        s.hca_ub = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(C) * RK, 0.05f), C, RK);
+        s.hca_uh = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(C * C) * RK, 0.05f), C * C, RK);
+        s.hcf_d  = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(RK) * H, 0.03f), RK, H);
+        s.hcf_ua = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(C) * RK, 0.05f), C, RK);
+        s.hcf_ub = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(C) * RK, 0.05f), C, RK);
+        s.hcf_uh = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(C * C) * RK, 0.05f), C * C, RK);
+
+        d.use_lowrank_hc_attn = 1;
+        d.lr_hc_attn.streams = C; d.lr_hc_attn.hidden_dim = H; d.lr_hc_attn.rank = RK;
+        d.lr_hc_attn.apply_sinkhorn = 1; d.lr_hc_attn.sinkhorn_iters = 20u;
+        d.lr_hc_attn.alpha_scale = 1.0f; d.lr_hc_attn.beta_scale = 1.0f; d.lr_hc_attn.res_scale = 1.0f;
+        d.lr_hc_attn.w_down = {NEXUS_QTYPE_Q5_K, RK, H, s.hca_d.data(), s.hca_d.size(), nullptr};
+        d.lr_hc_attn.w_up_alpha = {NEXUS_QTYPE_Q5_K, C, RK, s.hca_ua.data(), s.hca_ua.size(), nullptr};
+        d.lr_hc_attn.w_up_beta = {NEXUS_QTYPE_Q5_K, C, RK, s.hca_ub.data(), s.hca_ub.size(), nullptr};
+        d.lr_hc_attn.w_up_hres = {NEXUS_QTYPE_Q5_K, C * C, RK, s.hca_uh.data(), s.hca_uh.size(), nullptr};
+
+        d.use_lowrank_hc_ffn = 1;
+        d.lr_hc_ffn = d.lr_hc_attn;
+        d.lr_hc_ffn.w_down = {NEXUS_QTYPE_Q5_K, RK, H, s.hcf_d.data(), s.hcf_d.size(), nullptr};
+        d.lr_hc_ffn.w_up_alpha = {NEXUS_QTYPE_Q5_K, C, RK, s.hcf_ua.data(), s.hcf_ua.size(), nullptr};
+        d.lr_hc_ffn.w_up_beta = {NEXUS_QTYPE_Q5_K, C, RK, s.hcf_ub.data(), s.hcf_ub.size(), nullptr};
+        d.lr_hc_ffn.w_up_hres = {NEXUS_QTYPE_Q5_K, C * C, RK, s.hcf_uh.data(), s.hcf_uh.size(), nullptr};
+
+        if (l == 0u) {
+            d.base.layer_kind = 1u;
+            const uint32_t dn_h = 4u, dn_dk = 16u, dn_dv = 16u, dn_cw = 3u;
+            const uint32_t qkv_dim = dn_h * (2u * dn_dk + dn_dv);
+            const uint32_t fused_rows = qkv_dim + 2u * dn_h + dn_h * dn_dv;
+            s.dn_wf = make_rand(rng, static_cast<size_t>(fused_rows) * H, 0.04f);
+            s.dn_cw = make_rand(rng, static_cast<size_t>(qkv_dim) * dn_cw, 0.08f);
+            s.dn_nw.assign(dn_dv, 1.0f);
+            s.dn_wo = make_rand(rng, static_cast<size_t>(H) * dn_h * dn_dv, 0.04f);
+            d.base.dn_heads = dn_h; d.base.dn_dk = dn_dk; d.base.dn_dv = dn_dv; d.base.dn_conv_w = dn_cw;
+            d.base.dn_w_fused = s.dn_wf.data(); d.base.dn_conv_w_ptr = s.dn_cw.data();
+            d.base.dn_norm_w = s.dn_nw.data(); d.base.dn_w_out = s.dn_wo.data();
+        } else {
+            d.base.layer_kind = 0u;
+            s.wq = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(QDIM) * H, 0.04f), QDIM, H);
+            s.wk = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.04f), KVDIM, H);
+            s.wv = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.04f), KVDIM, H);
+            s.wo = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(H) * QDIM, 0.04f), H, QDIM);
+            d.base.w_q = {NEXUS_QTYPE_Q5_K, QDIM, H, s.wq.data(), s.wq.size(), nullptr};
+            d.base.w_k = {NEXUS_QTYPE_Q5_K, KVDIM, H, s.wk.data(), s.wk.size(), nullptr};
+            d.base.w_v = {NEXUS_QTYPE_Q5_K, KVDIM, H, s.wv.data(), s.wv.size(), nullptr};
+            d.base.w_o = {NEXUS_QTYPE_Q5_K, H, QDIM, s.wo.data(), s.wo.size(), nullptr};
+        }
+
+        s.mr = make_rand(rng, static_cast<size_t>(E) * H, 0.05f);
+        d.use_quant_moe = 1;
+        d.quant_moe.num_experts = E; d.quant_moe.top_k = TOPK;
+        d.quant_moe.inter_dim = MI; d.quant_moe.shared_inter_dim = SI;
+        d.quant_moe.norm_topk_prob = 1; d.quant_moe.routed_scaling_factor = 1.0f;
+        d.quant_moe.w_router = {0, E, H, s.mr.data(), s.mr.size() * 4u, nullptr};
+
+        if (l == 0u) {
+            d.quant_moe.fused_gate_up = 0;
+            d.quant_moe.use_sigmoid_router = 0;
+            s.mg.resize(static_cast<size_t>(E) * iq2s_ih);
+            s.mu.resize(static_cast<size_t>(E) * iq2s_ih);
+            s.md.resize(static_cast<size_t>(E) * iq2s_hi);
+            for (uint32_t e = 0u; e < E; ++e) {
+                auto g1 = pack_weight(NEXUS_QTYPE_IQ2_S, make_rand(rng, static_cast<size_t>(MI) * H, 0.05f), MI, H);
+                auto u1 = pack_weight(NEXUS_QTYPE_IQ2_S, make_rand(rng, static_cast<size_t>(MI) * H, 0.05f), MI, H);
+                auto d1 = pack_weight(NEXUS_QTYPE_IQ2_S, make_rand(rng, static_cast<size_t>(H) * MI, 0.05f), H, MI);
+                std::memcpy(s.mg.data() + e * iq2s_ih, g1.data(), iq2s_ih);
+                std::memcpy(s.mu.data() + e * iq2s_ih, u1.data(), iq2s_ih);
+                std::memcpy(s.md.data() + e * iq2s_hi, d1.data(), iq2s_hi);
+            }
+            d.quant_moe.w_gate_exps = {NEXUS_QTYPE_IQ2_S, E, MI, H, iq2s_ih, s.mg.data(), s.mg.size()};
+            d.quant_moe.w_up_exps   = {NEXUS_QTYPE_IQ2_S, E, MI, H, iq2s_ih, s.mu.data(), s.mu.size()};
+            d.quant_moe.w_down_exps = {NEXUS_QTYPE_IQ2_S, E, H, MI, iq2s_hi, s.md.data(), s.md.size()};
+        } else {
+            d.quant_moe.fused_gate_up = 1;
+            d.quant_moe.use_sigmoid_router = 1;
+            s.mg.resize(static_cast<size_t>(E) * q5k_2ih);
+            s.md.resize(static_cast<size_t>(E) * q5k_hi);
+            for (uint32_t e = 0u; e < E; ++e) {
+                auto gu1 = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(2u * MI) * H, 0.05f), 2u * MI, H);
+                auto d1  = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(H) * MI, 0.05f), H, MI);
+                std::memcpy(s.mg.data() + e * q5k_2ih, gu1.data(), q5k_2ih);
+                std::memcpy(s.md.data() + e * q5k_hi, d1.data(), q5k_hi);
+            }
+            d.quant_moe.w_gate_exps = {NEXUS_QTYPE_Q5_K, E, 2u * MI, H, q5k_2ih, s.mg.data(), s.mg.size()};
+            d.quant_moe.w_down_exps = {NEXUS_QTYPE_Q5_K, E, H, MI, q5k_hi, s.md.data(), s.md.size()};
+        }
+        s.msg = pack_weight(NEXUS_QTYPE_IQ2_S, make_rand(rng, static_cast<size_t>(SI) * H, 0.05f), SI, H);
+        s.msu = pack_weight(NEXUS_QTYPE_IQ2_S, make_rand(rng, static_cast<size_t>(SI) * H, 0.05f), SI, H);
+        s.msd = pack_weight(NEXUS_QTYPE_IQ2_S, make_rand(rng, static_cast<size_t>(H) * SI, 0.05f), H, SI);
+        d.quant_moe.w_sh_gate = {NEXUS_QTYPE_IQ2_S, SI, H, s.msg.data(), s.msg.size(), nullptr};
+        d.quant_moe.w_sh_up   = {NEXUS_QTYPE_IQ2_S, SI, H, s.msu.data(), s.msu.size(), nullptr};
+        d.quant_moe.w_sh_down = {NEXUS_QTYPE_IQ2_S, H, SI, s.msd.data(), s.msd.size(), nullptr};
+
+        s.pg = make_rand(rng, static_cast<size_t>(H) * PLE_DIM, 0.05f);
+        s.pp = make_rand(rng, static_cast<size_t>(H) * PLE_DIM, 0.05f);
+        s.pn.assign(H, 1.0f);
+        d.base.ple_dim = PLE_DIM; d.base.ple_gate = s.pg.data();
+        d.base.ple_proj = s.pp.data(); d.base.ple_norm = s.pn.data();
+    }
+
+    NexusHybridConfig cfg{V, H, L, NH, NKV, HD, C, MAX_SEQ, 1e-5f, 10000.0f};
+    NexusHybridRuntime* hrt = nexus_hybrid_runtime_create_v50(&cfg, emb.data(), fn.data(), &hv, ld.data(), L);
+    check_ok(hrt != nullptr, "hybrid_v50 create");
+    if (!hrt) return;
+
+    const uint32_t T = 4u;
+    const int32_t tids[4] = {2, 9, 17, 4};
+    auto ple_rows = make_rand(rng, static_cast<size_t>(T) * PLE_DIM * L, 0.1f);
+    std::vector<float> h1(T * H), l1(T * V), h2(T * H), l2(T * V);
+    check_ok(nexus_hybrid_runtime_forward_f32(
+                 hrt, tids, T, 0u, 1, ple_rows.data(), PLE_DIM * L, PLE_DIM, L, h1.data(), l1.data()) == 0,
+             "hybrid_v50 forward 1");
+    check_ok(all_finite(h1) && all_finite(l1), "hybrid_v50 output finite");
+
+    nexus_hybrid_runtime_reset(hrt);
+    check_ok(nexus_hybrid_runtime_forward_f32(
+                 hrt, tids, T, 0u, 1, ple_rows.data(), PLE_DIM * L, PLE_DIM, L, h2.data(), l2.data()) == 0 &&
+             max_abs_diff(l1, l2) < 1e-5f,
+             "hybrid_v50 deterministic repeatability");
+
+    nexus_hybrid_runtime_destroy(hrt);
+    std::printf("[INFO] Test 7 (Hybrid v50 LR-HC + QuantMoE) complete\n");
+}
+
+// ============================================================================
+// Test 8: v50.0 Universal Multi-Shard GGUF Loader + Lazy 3-gram Shard PLE
+// ============================================================================
+void test_universal_sharded_gguf() {
+    std::mt19937 rng(50003u);
+    const uint32_t V = 32u, H = 256u, NH = 4u, NKV = 2u, HD = 64u, C = 4u, RK = 256u;
+    const uint32_t QDIM = NH * HD, KVDIM = NKV * HD;
+    const uint32_t E = 4u, TOPK = 2u, MI = 256u, SI = 256u;
+    const uint32_t DN_H = 4u, DN_DK = 16u, DN_DV = 16u, DN_CW = 3u;
+    const uint32_t DN_CDIM = DN_H * (2u * DN_DK + DN_DV);
+    const uint32_t DN_FUSED = DN_CDIM + 2u * DN_H + DN_H * DN_DV;
+    const uint32_t PLE_DIM = 128u, PLE_NL = 2u, PLE_ROW_ELEMS = PLE_DIM * PLE_NL; // 256 (Q5_K aligned)
+    const uint32_t PLE_ROWS = 32u;
+
+    struct RawTensor {
+        std::string name;
+        std::vector<uint64_t> dims;
+        uint32_t ggml_type;
+        std::vector<uint8_t> bytes;
+    };
+    auto add_f32 = [&](std::vector<RawTensor>& vec, const std::string& name, std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * 4u);
+        std::memcpy(b.data(), vals.data(), b.size());
+        vec.push_back({name, std::move(dims), 0u, std::move(b)});
+    };
+    auto add_q = [&](std::vector<RawTensor>& vec, const std::string& name, std::vector<uint64_t> dims, int32_t qt, std::vector<uint8_t> b) {
+        vec.push_back({name, std::move(dims), static_cast<uint32_t>(qt), std::move(b)});
+    };
+
+    std::vector<RawTensor> t1;
+    add_f32(t1, "token_embd.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.1f));
+    add_f32(t1, "output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_q(t1, "output.weight", {H, V}, NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(V) * H, 0.1f), V, H));
+
+    const size_t iq2s_ih = nexus_quant_mat_bytes(NEXUS_QTYPE_IQ2_S, MI, H);
+    const size_t iq2s_hi = nexus_quant_mat_bytes(NEXUS_QTYPE_IQ2_S, H, MI);
+    const size_t q5k_2ih = nexus_quant_mat_bytes(NEXUS_QTYPE_Q5_K, 2u * MI, H);
+    const size_t q5k_hi  = nexus_quant_mat_bytes(NEXUS_QTYPE_Q5_K, H, MI);
+
+    for (uint32_t l = 0u; l < 2u; ++l) {
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        add_f32(t1, pfx + "attn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(t1, pfx + "ffn_norm.weight",  {H}, std::vector<float>(H, 1.0f));
+        add_q(t1, pfx + "hc_attn_down.weight",     {H, RK},     NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(RK) * H, 0.03f), RK, H));
+        add_q(t1, pfx + "hc_attn_up_alpha.weight", {RK, C},     NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(C) * RK, 0.05f), C, RK));
+        add_q(t1, pfx + "hc_attn_up_beta.weight",  {RK, C},     NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(C) * RK, 0.05f), C, RK));
+        add_q(t1, pfx + "hc_attn_up_hres.weight",  {RK, C * C}, NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(C * C) * RK, 0.05f), C * C, RK));
+        add_q(t1, pfx + "hc_ffn_down.weight",      {H, RK},     NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(RK) * H, 0.03f), RK, H));
+        add_q(t1, pfx + "hc_ffn_up_alpha.weight",  {RK, C},     NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(C) * RK, 0.05f), C, RK));
+        add_q(t1, pfx + "hc_ffn_up_beta.weight",   {RK, C},     NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(C) * RK, 0.05f), C, RK));
+        add_q(t1, pfx + "hc_ffn_up_hres.weight",   {RK, C * C}, NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(C * C) * RK, 0.05f), C * C, RK));
+
+        if (l == 0u) {
+            add_f32(t1, pfx + "ssm_in.weight",      {H, DN_FUSED},    make_rand(rng, static_cast<size_t>(DN_FUSED) * H, 0.04f));
+            add_f32(t1, pfx + "ssm_conv1d.weight",  {DN_CW, DN_CDIM}, make_rand(rng, static_cast<size_t>(DN_CDIM) * DN_CW, 0.08f));
+            add_f32(t1, pfx + "ssm_a",              {DN_H},           std::vector<float>(DN_H, 0.0f));
+            add_f32(t1, pfx + "ssm_dt.bias",        {DN_H},           std::vector<float>(DN_H, 0.0f));
+            add_f32(t1, pfx + "ssm_norm.weight",    {DN_DV},          std::vector<float>(DN_DV, 1.0f));
+            add_f32(t1, pfx + "ssm_out.weight",     {DN_H * DN_DV, H}, make_rand(rng, static_cast<size_t>(H) * DN_H * DN_DV, 0.04f));
+
+            add_f32(t1, pfx + "ffn_gate_inp.weight", {H, E}, make_rand(rng, static_cast<size_t>(E) * H, 0.05f));
+            std::vector<uint8_t> eg(E * iq2s_ih), eu(E * iq2s_ih), ed(E * iq2s_hi);
+            for (uint32_t e = 0u; e < E; ++e) {
+                auto g1 = pack_weight(NEXUS_QTYPE_IQ2_S, make_rand(rng, static_cast<size_t>(MI) * H, 0.05f), MI, H);
+                auto u1 = pack_weight(NEXUS_QTYPE_IQ2_S, make_rand(rng, static_cast<size_t>(MI) * H, 0.05f), MI, H);
+                auto d1 = pack_weight(NEXUS_QTYPE_IQ2_S, make_rand(rng, static_cast<size_t>(H) * MI, 0.05f), H, MI);
+                std::memcpy(eg.data() + e * iq2s_ih, g1.data(), iq2s_ih);
+                std::memcpy(eu.data() + e * iq2s_ih, u1.data(), iq2s_ih);
+                std::memcpy(ed.data() + e * iq2s_hi, d1.data(), iq2s_hi);
+            }
+            add_q(t1, pfx + "ffn_gate_exps.weight", {H, MI, E}, NEXUS_QTYPE_IQ2_S, std::move(eg));
+            add_q(t1, pfx + "ffn_up_exps.weight",   {H, MI, E}, NEXUS_QTYPE_IQ2_S, std::move(eu));
+            add_q(t1, pfx + "ffn_down_exps.weight", {MI, H, E}, NEXUS_QTYPE_IQ2_S, std::move(ed));
+            add_q(t1, pfx + "ffn_gate_shexp.weight", {H, SI}, NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(SI) * H, 0.05f), SI, H));
+            add_q(t1, pfx + "ffn_up_shexp.weight",   {H, SI}, NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(SI) * H, 0.05f), SI, H));
+            add_q(t1, pfx + "ffn_down_shexp.weight", {SI, H}, NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(H) * SI, 0.05f), H, SI));
+        } else {
+            add_q(t1, pfx + "attn_q.weight",      {H, QDIM},  NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(QDIM) * H, 0.04f), QDIM, H));
+            add_q(t1, pfx + "attn_k.weight",      {H, KVDIM}, NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.04f), KVDIM, H));
+            add_q(t1, pfx + "attn_v.weight",      {H, KVDIM}, NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.04f), KVDIM, H));
+            add_q(t1, pfx + "attn_output.weight", {QDIM, H},  NEXUS_QTYPE_Q5_K, pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(H) * QDIM, 0.04f), H, QDIM));
+
+            add_f32(t1, pfx + "ffn_gate_inp.weight", {H, E}, make_rand(rng, static_cast<size_t>(E) * H, 0.05f));
+            std::vector<uint8_t> egu(E * q5k_2ih), ed(E * q5k_hi);
+            for (uint32_t e = 0u; e < E; ++e) {
+                auto gu1 = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(2u * MI) * H, 0.05f), 2u * MI, H);
+                auto d1  = pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(H) * MI, 0.05f), H, MI);
+                std::memcpy(egu.data() + e * q5k_2ih, gu1.data(), q5k_2ih);
+                std::memcpy(ed.data() + e * q5k_hi, d1.data(), q5k_hi);
+            }
+            add_q(t1, pfx + "ffn_gate_up_exps.weight", {H, 2u * MI, E}, NEXUS_QTYPE_Q5_K, std::move(egu));
+            add_q(t1, pfx + "ffn_down_exps.weight",    {MI, H, E},      NEXUS_QTYPE_Q5_K, std::move(ed));
+        }
+        add_f32(t1, pfx + "ple_gate.weight", {PLE_DIM, H}, make_rand(rng, static_cast<size_t>(H) * PLE_DIM, 0.05f));
+        add_f32(t1, pfx + "ple_proj.weight", {PLE_DIM, H}, make_rand(rng, static_cast<size_t>(H) * PLE_DIM, 0.05f));
+        add_f32(t1, pfx + "ple_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    }
+
+    // Shard 2 holds ONLY the lazy Q5_K 3-gram PLE table
+    std::vector<RawTensor> t2;
+    add_q(t2, "per_layer_token_embd.weight", {PLE_ROW_ELEMS, PLE_ROWS}, NEXUS_QTYPE_Q5_K,
+          pack_weight(NEXUS_QTYPE_Q5_K, make_rand(rng, static_cast<size_t>(PLE_ROWS) * PLE_ROW_ELEMS, 0.1f), PLE_ROWS, PLE_ROW_ELEMS));
+
+    auto write_shard = [](const std::filesystem::path& path, const std::vector<RawTensor>& tensors, bool with_meta) {
+        GgufBuf g;
+        g.data.insert(g.data.end(), {'G', 'G', 'U', 'F'});
+        g.u32(3u);
+        g.u64(tensors.size());
+        g.u64(with_meta ? 13u : 1u);
+        g.kv_str("general.architecture", "apex_hybrid");
+        if (with_meta) {
+            g.kv_u32("apex_hybrid.block_count", 2u);
+            g.kv_u32("apex_hybrid.attention.head_count", 4u);
+            g.kv_u32("apex_hybrid.attention.head_count_kv", 2u);
+            g.kv_u32("apex_hybrid.attention.key_length", 64u);
+            g.kv_u32("apex_hybrid.hyper_connection.streams", 4u);
+            g.kv_u32("apex_hybrid.expert_used_count", 2u);
+            g.kv_u32("apex_hybrid.expert_gating_func", 2u);
+            g.kv_f32("apex_hybrid.attention.layer_norm_rms_epsilon", 1e-5f);
+            g.kv_f32("apex_hybrid.rope.freq_base", 10000.0f);
+            g.kv_u32("apex_hybrid.ple.ngram", 3u);
+            g.kv_u32("apex_hybrid.ple.dim", 128u);
+            g.kv_u32("apex_hybrid.ple.num_layers", 2u);
+        }
+        uint64_t rel_off = 0ull;
+        for (const auto& t : tensors) {
+            g.str(t.name);
+            g.u32(static_cast<uint32_t>(t.dims.size()));
+            for (uint64_t dim : t.dims) g.u64(dim);
+            g.u32(t.ggml_type);
+            g.u64(rel_off);
+            rel_off += ((t.bytes.size() + 31u) / 32u) * 32u;
+        }
+        g.pad_align(32u);
+        for (const auto& t : tensors) {
+            g.data.insert(g.data.end(), t.bytes.begin(), t.bytes.end());
+            g.pad_align(32u);
+        }
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(g.data.data()), static_cast<std::streamsize>(g.data.size()));
+    };
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "nexus_v50_sharded_gguf_tmp";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    const auto shard1 = tmp_dir / "model-00001-of-00002.gguf";
+    const auto shard2 = tmp_dir / "model-00002-of-00002.gguf";
+    write_shard(shard1, t1, true);
+    write_shard(shard2, t2, false);
+
+    const std::string s1_str = shard1.string();
+    NexusHybridRuntime* hrt = nexus_universal_runtime_load_gguf(s1_str.c_str(), 32u, 4096ull);
+    check_ok(hrt != nullptr, "universal sharded gguf load");
+    if (hrt) {
+        const int32_t tids[6] = {1, 5, 9, 13, 17, 21};
+        std::vector<float> h1(6u * H), l1(6u * V), h2(6u * H), l2(6u * V);
+        check_ok(nexus_hybrid_runtime_forward_f32(
+                     hrt, tids, 6u, 0u, 1, nullptr, 0u, 0u, 0u, h1.data(), l1.data()) == 0,
+                 "universal sharded forward (lazy 3-gram PLE from shard 2)");
+        check_ok(all_finite(h1) && all_finite(l1), "universal sharded logits finite");
+        nexus_hybrid_runtime_reset(hrt);
+        check_ok(nexus_hybrid_runtime_forward_f32(
+                     hrt, tids, 6u, 0u, 1, nullptr, 0u, 0u, 0u, h2.data(), l2.data()) == 0 &&
+                 max_abs_diff(l1, l2) < 1e-5f,
+                 "universal sharded repeatability");
+        nexus_hybrid_runtime_destroy(hrt);
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::printf("[INFO] Test 8 (Universal 2-shard GGUF + Lazy 3-gram PLE) complete\n");
+}
+
 } // namespace
 
 int main() {
-    std::printf("=== NEXUS v49.0 SOVEREIGN Native Runtime Tests ===\n");
+    std::printf("=== NEXUS v50.0 APEX Native Runtime Tests ===\n");
     test_tokenizers();
     test_dense_runtime_qtype(0,                   "Dense F32 / FP32 KV",       1e-4f, NEXUS_RT_KV_FP32);
     test_dense_runtime_qtype(NEXUS_QTYPE_Q4_0,    "Dense Q4_0 / FP32 KV",      1e-3f, NEXUS_RT_KV_FP32);
@@ -863,6 +1318,9 @@ int main() {
     test_gguf_roundtrip();
     test_hybrid_runtime();
     test_elastic_wave();
+    test_disk_paged_kv();
+    test_hybrid_v50();
+    test_universal_sharded_gguf();
     std::printf("=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

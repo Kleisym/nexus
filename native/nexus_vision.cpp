@@ -300,11 +300,291 @@ inline void vis_dot_norm2_both_f32(const float* a, const float* b, uint32_t d, d
     out_b2 = b2;
 }
 
+inline float vis_fp16_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
+    const uint32_t exp  = (h >> 10u) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0u) {
+                m <<= 1u;
+                --e;
+            }
+            m &= 0x03FFu;
+            bits = sign | (static_cast<uint32_t>(e + 127) << 23u) | (m << 13u);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13u);
+    } else {
+        bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
 inline float vis_bf16_to_f32(uint16_t b) noexcept {
     const uint32_t u = static_cast<uint32_t>(b) << 16u;
     float f = 0.0f;
     std::memcpy(&f, &u, sizeof(f));
     return f;
+}
+
+inline bool vis_mul_u64_checked(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a != 0ull && b > ((std::numeric_limits<uint64_t>::max)() / a)) return false;
+    out = a * b;
+    return true;
+}
+
+inline float vis_gelu_f32(float x) noexcept {
+    constexpr float kInvSqrt2 = 0.70710678118654752440f;
+    return 0.5f * x * (1.0f + std::erff(x * kInvSqrt2));
+}
+
+inline float vis_silu_f32(float x) noexcept {
+    const float xc = (std::max)(-60.0f, (std::min)(60.0f, x));
+    return x / (1.0f + std::exp(-xc));
+}
+
+inline void vis_layernorm_rows_f32(
+    const float* x, uint32_t rows, uint32_t dim, float eps,
+    const float* w_or_null, const float* b_or_null, float* out
+) noexcept {
+    const float inv_d = 1.0f / static_cast<float>(dim);
+    auto run_r = [x, dim, eps, inv_d, w_or_null, b_or_null, out](uint32_t r_beg, uint32_t r_end) noexcept {
+        for (uint32_t r = r_beg; r < r_end; ++r) {
+            const float* xr = x + static_cast<size_t>(r) * dim;
+            float* orow = out + static_cast<size_t>(r) * dim;
+            double sum = 0.0;
+            for (uint32_t d = 0u; d < dim; ++d) sum += static_cast<double>(xr[d]);
+            const float mean = static_cast<float>(sum * static_cast<double>(inv_d));
+            double var_sum = 0.0;
+            for (uint32_t d = 0u; d < dim; ++d) {
+                const float diff = xr[d] - mean;
+                var_sum += static_cast<double>(diff) * static_cast<double>(diff);
+            }
+            const float inv_std = 1.0f / std::sqrt(static_cast<float>(var_sum * static_cast<double>(inv_d)) + eps);
+            for (uint32_t d = 0u; d < dim; ++d) {
+                const float nw = w_or_null ? w_or_null[d] : 1.0f;
+                const float nb = b_or_null ? b_or_null[d] : 0.0f;
+                orow[d] = (xr[d] - mean) * inv_std * nw + nb;
+            }
+        }
+    };
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    if (rows > 1u && static_cast<size_t>(rows) * dim >= 65536u && pool.num_threads() > 1) {
+        pool.parallel_for_min(rows, 1u, run_r);
+    } else {
+        run_r(0u, rows);
+    }
+}
+
+inline void vis_rmsnorm_rows_f32(
+    const float* x, uint32_t rows, uint32_t dim, float eps,
+    const float* w_or_null, float* out
+) noexcept {
+    const float inv_d = 1.0f / static_cast<float>(dim);
+    auto run_r = [x, dim, eps, inv_d, w_or_null, out](uint32_t r_beg, uint32_t r_end) noexcept {
+        for (uint32_t r = r_beg; r < r_end; ++r) {
+            const float* xr = x + static_cast<size_t>(r) * dim;
+            float* orow = out + static_cast<size_t>(r) * dim;
+            const float sq = vis_dot_f32(xr, xr, dim);
+            const float inv_rms = 1.0f / std::sqrt((std::max)(0.0f, sq) * inv_d + eps);
+            for (uint32_t d = 0u; d < dim; ++d) {
+                const float nw = w_or_null ? w_or_null[d] : 1.0f;
+                orow[d] = xr[d] * inv_rms * nw;
+            }
+        }
+    };
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    if (rows > 1u && static_cast<size_t>(rows) * dim >= 65536u && pool.num_threads() > 1) {
+        pool.parallel_for_min(rows, 1u, run_r);
+    } else {
+        run_r(0u, rows);
+    }
+}
+
+inline uint64_t vis_weight_row_bytes(int32_t qtype, uint32_t cols) noexcept {
+    if (cols == 0u) return 0ull;
+    switch (qtype) {
+        case 0:  return static_cast<uint64_t>(cols) * 4ull;
+        case 1:
+        case 30: return static_cast<uint64_t>(cols) * 2ull;
+        case NEXUS_QTYPE_IQ4_NL:
+            return ((cols % 32u) == 0u) ? (static_cast<uint64_t>(cols / 32u) * 18ull) : 0ull;
+        case NEXUS_QTYPE_Q4_0:
+        case NEXUS_QTYPE_Q8_0:
+        case NEXUS_QTYPE_Q4_K:
+        case NEXUS_QTYPE_Q5_K:
+        case NEXUS_QTYPE_Q6_K:
+        case NEXUS_QTYPE_IQ2_XXS:
+        case NEXUS_QTYPE_IQ2_XS:
+        case NEXUS_QTYPE_IQ1_S:
+        case NEXUS_QTYPE_IQ3_S:
+        case NEXUS_QTYPE_IQ2_S:
+        case NEXUS_QTYPE_IQ4_XS:
+        case NEXUS_QTYPE_NXQ4_H:
+        case NEXUS_QTYPE_NXQ2_H:
+        case NEXUS_QTYPE_NXQ2_E8:
+        case NEXUS_QTYPE_Q4_0_4X4:
+            return nexus_quant_row_bytes(qtype, cols);
+        default:
+            return 0ull;
+    }
+}
+
+// 0 = F32, 1 = F16, 2 = BF16
+template <int Fmt>
+inline int32_t vis_gemm_nt_dense(
+    const float* x, uint32_t M, uint32_t K,
+    const void* w_raw, uint32_t N,
+    float* y
+) {
+    std::atomic<int32_t> oom_err{0};
+    auto run_rows = [x, M, K, w_raw, N, y, &oom_err](uint32_t n_beg, uint32_t n_end) {
+        if constexpr (Fmt == 0) {
+            const float* w = static_cast<const float*>(w_raw);
+            for (uint32_t m = 0u; m < M; ++m) {
+                const float* xm = x + static_cast<size_t>(m) * K;
+                float* ym = y + static_cast<size_t>(m) * N;
+                uint32_t n = n_beg;
+                for (; n + 4u <= n_end; n += 4u) {
+                    float d4[4];
+                    vis_dot_4x1_f32(
+                        w + static_cast<size_t>(n + 0u) * K,
+                        w + static_cast<size_t>(n + 1u) * K,
+                        w + static_cast<size_t>(n + 2u) * K,
+                        w + static_cast<size_t>(n + 3u) * K,
+                        xm, K, d4);
+                    ym[n + 0u] = d4[0];
+                    ym[n + 1u] = d4[1];
+                    ym[n + 2u] = d4[2];
+                    ym[n + 3u] = d4[3];
+                }
+                for (; n < n_end; ++n) {
+                    ym[n] = vis_dot_f32(w + static_cast<size_t>(n) * K, xm, K);
+                }
+            }
+        } else {
+            const uint16_t* w = static_cast<const uint16_t*>(w_raw);
+            thread_local std::vector<float> tl_w4;
+            const size_t need = static_cast<size_t>(4u) * K;
+            if (tl_w4.size() < need) {
+                try {
+                    tl_w4.resize(need);
+                } catch (...) {
+                    oom_err.store(-3, std::memory_order_relaxed);
+                    return;
+                }
+            }
+            float* w0 = tl_w4.data();
+            float* w1 = w0 + K;
+            float* w2 = w1 + K;
+            float* w3 = w2 + K;
+            auto decode = [](const uint16_t* src, float* dst, uint32_t len) noexcept {
+                for (uint32_t k = 0u; k < len; ++k) {
+                    dst[k] = (Fmt == 2) ? vis_bf16_to_f32(src[k]) : vis_fp16_to_f32(src[k]);
+                }
+            };
+            uint32_t n = n_beg;
+            for (; n + 4u <= n_end; n += 4u) {
+                decode(w + static_cast<size_t>(n + 0u) * K, w0, K);
+                decode(w + static_cast<size_t>(n + 1u) * K, w1, K);
+                decode(w + static_cast<size_t>(n + 2u) * K, w2, K);
+                decode(w + static_cast<size_t>(n + 3u) * K, w3, K);
+                for (uint32_t m = 0u; m < M; ++m) {
+                    float d4[4];
+                    vis_dot_4x1_f32(w0, w1, w2, w3, x + static_cast<size_t>(m) * K, K, d4);
+                    float* ym = y + static_cast<size_t>(m) * N;
+                    ym[n + 0u] = d4[0];
+                    ym[n + 1u] = d4[1];
+                    ym[n + 2u] = d4[2];
+                    ym[n + 3u] = d4[3];
+                }
+            }
+            for (; n < n_end; ++n) {
+                decode(w + static_cast<size_t>(n) * K, w0, K);
+                for (uint32_t m = 0u; m < M; ++m) {
+                    y[static_cast<size_t>(m) * N + n] = vis_dot_f32(w0, x + static_cast<size_t>(m) * K, K);
+                }
+            }
+        }
+    };
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    if (static_cast<size_t>(M) * N * K >= 131072u && N >= 16u && pool.num_threads() > 1) {
+        pool.parallel_for_min(N, 8u, run_rows);
+    } else {
+        run_rows(0u, N);
+    }
+    return oom_err.load(std::memory_order_relaxed);
+}
+
+inline int32_t apply_weight_view_vision_f32(
+    const NexusWeightView& w,
+    const float* x_f32,
+    uint32_t M,
+    float* out_f32
+) {
+    if (!w.data || !x_f32 || !out_f32 || w.rows == 0u || w.cols == 0u || M == 0u) {
+        return -1;
+    }
+    if (w.qtype == NEXUS_QTYPE_NXQ_MIX) {
+        if (w.nbytes == 0ull) return -1;
+        return nexus_nxq_mix_gemm_f32(
+            static_cast<const uint8_t*>(w.data), w.nbytes, x_f32, M, 0, w.outliers_or_null, nullptr, out_f32);
+    }
+    if (w.nbytes > 0ull) {
+        const uint64_t rb = vis_weight_row_bytes(w.qtype, w.cols);
+        uint64_t expected = 0ull;
+        if (rb > 0ull && (!vis_mul_u64_checked(static_cast<uint64_t>(w.rows), rb, expected) || w.nbytes < expected)) {
+            return -1;
+        }
+    }
+    switch (w.qtype) {
+        case 0:  return vis_gemm_nt_dense<0>(x_f32, M, w.cols, w.data, w.rows, out_f32);
+        case 1:  return vis_gemm_nt_dense<1>(x_f32, M, w.cols, w.data, w.rows, out_f32);
+        case 30: return vis_gemm_nt_dense<2>(x_f32, M, w.cols, w.data, w.rows, out_f32);
+        case NEXUS_QTYPE_NXQ4_H:
+            return nexus_nxq4_h_gemm_f32(
+                static_cast<const uint8_t*>(w.data), w.rows, w.cols, x_f32, M, 0, w.outliers_or_null, nullptr, out_f32);
+        case NEXUS_QTYPE_NXQ2_H:
+            return nexus_nxq2_h_gemm_f32(
+                static_cast<const uint8_t*>(w.data), w.rows, w.cols, x_f32, M, 0, w.outliers_or_null, nullptr, out_f32);
+        case NEXUS_QTYPE_NXQ2_E8:
+            return nexus_nxq2_e8_gemm_f32(
+                static_cast<const uint8_t*>(w.data), w.rows, w.cols, x_f32, M, 0, w.outliers_or_null, nullptr, out_f32);
+        case NEXUS_QTYPE_Q4_0:
+        case NEXUS_QTYPE_Q8_0:
+        case NEXUS_QTYPE_Q4_K:
+        case NEXUS_QTYPE_Q5_K:
+        case NEXUS_QTYPE_Q6_K:
+        case NEXUS_QTYPE_IQ2_XXS:
+        case NEXUS_QTYPE_IQ2_XS:
+        case NEXUS_QTYPE_IQ1_S:
+        case NEXUS_QTYPE_IQ4_NL:
+        case NEXUS_QTYPE_IQ3_S:
+        case NEXUS_QTYPE_IQ2_S:
+        case NEXUS_QTYPE_IQ4_XS:
+        case NEXUS_QTYPE_Q4_0_4X4:
+            return nexus_quant_gemm_f32(
+                w.qtype, static_cast<const uint8_t*>(w.data), w.rows, w.cols, x_f32, out_f32, M);
+        default:
+            return -4;
+    }
+}
+
+inline void vis_add_inplace_f32(const float* src, float* dst, uint32_t d) noexcept;
+
+inline void vis_add_bias_inplace_f32(float* y, uint32_t M, uint32_t N, const float* bias_or_null) noexcept {
+    if (!bias_or_null) return;
+    for (uint32_t m = 0u; m < M; ++m) {
+        vis_add_inplace_f32(bias_or_null, y + static_cast<size_t>(m) * N, N);
+    }
 }
 
 inline float vis_inv_l2_f32(const float* x, uint32_t d) noexcept {
@@ -1672,6 +1952,256 @@ NEXUS_API int32_t nexus_video_select_keyframes_f32(
         }
     }
     *out_num_kept = kept;
+    return 0;
+}
+
+/* ============================================================================
+ * NEXUS v50.0 APEX: VL Spatial Patch Merger & Native ViT Transformer Block
+ * ============================================================================ */
+
+NEXUS_API int32_t nexus_vl_spatial_merge_f32(
+    const float* patches_nd,
+    const NexusVlSpatialMergerDesc* desc,
+    float* out_md
+) {
+    if (!patches_nd || !desc || !out_md) return -1;
+    if (desc->grid_t == 0u || desc->grid_h == 0u || desc->grid_w == 0u ||
+        desc->in_dim == 0u || desc->merge_h == 0u || desc->merge_w == 0u ||
+        desc->hidden_dim == 0u || desc->out_dim == 0u) {
+        return -1;
+    }
+    if ((desc->grid_h % desc->merge_h) != 0u || (desc->grid_w % desc->merge_w) != 0u) {
+        return -1;
+    }
+    if (desc->norm_kind < 0 || desc->norm_kind > 2) return -1;
+    if (desc->act_kind < 0 || desc->act_kind > 2) return -1;
+
+    uint64_t n64 = 0ull, tmp64 = 0ull, merged_dim64 = 0ull, m64 = 0ull;
+    const uint32_t out_h = desc->grid_h / desc->merge_h;
+    const uint32_t out_w = desc->grid_w / desc->merge_w;
+    if (!vis_mul_u64_checked(desc->grid_t, desc->grid_h, tmp64) ||
+        !vis_mul_u64_checked(tmp64, desc->grid_w, n64) ||
+        n64 > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)()) ||
+        !vis_mul_u64_checked(desc->merge_h, desc->merge_w, tmp64) ||
+        !vis_mul_u64_checked(tmp64, desc->in_dim, merged_dim64) ||
+        merged_dim64 > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)()) ||
+        !vis_mul_u64_checked(desc->grid_t, out_h, tmp64) ||
+        !vis_mul_u64_checked(tmp64, out_w, m64) ||
+        m64 > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+        return -1;
+    }
+    const uint32_t N = static_cast<uint32_t>(n64);
+    const uint32_t M = static_cast<uint32_t>(m64);
+    const uint32_t merged_dim = static_cast<uint32_t>(merged_dim64);
+    const uint32_t in_dim = desc->in_dim;
+    const uint32_t hidden_dim = desc->hidden_dim;
+    const uint32_t out_dim = desc->out_dim;
+
+    if (!desc->w_fc1.data || desc->w_fc1.rows != hidden_dim || desc->w_fc1.cols != merged_dim) {
+        return -1;
+    }
+    if (!desc->w_fc2.data || desc->w_fc2.rows != out_dim || desc->w_fc2.cols != hidden_dim) {
+        return -1;
+    }
+    if (desc->act_kind == 2 &&
+        (!desc->w_fc1_up.data || desc->w_fc1_up.rows != hidden_dim || desc->w_fc1_up.cols != merged_dim)) {
+        return -1;
+    }
+
+    const float eps = (desc->norm_eps > 0.0f) ? desc->norm_eps : 1e-6f;
+    std::vector<float> normed, merged, h1, h1_up;
+    const float* patch_src = patches_nd;
+    if (desc->norm_kind != 0) {
+        try {
+            normed.resize(static_cast<size_t>(N) * in_dim);
+        } catch (...) {
+            return -3;
+        }
+        if (desc->norm_kind == 1) {
+            vis_layernorm_rows_f32(patches_nd, N, in_dim, eps, desc->norm_w_or_null, desc->norm_b_or_null, normed.data());
+        } else {
+            vis_rmsnorm_rows_f32(patches_nd, N, in_dim, eps, desc->norm_w_or_null, normed.data());
+        }
+        patch_src = normed.data();
+    }
+
+    try {
+        merged.resize(static_cast<size_t>(M) * merged_dim);
+        h1.resize(static_cast<size_t>(M) * hidden_dim);
+        if (desc->act_kind == 2) {
+            h1_up.resize(static_cast<size_t>(M) * hidden_dim);
+        }
+    } catch (...) {
+        return -3;
+    }
+
+    const size_t patch_bytes = static_cast<size_t>(in_dim) * sizeof(float);
+    for (uint32_t t = 0u; t < desc->grid_t; ++t) {
+        for (uint32_t oh = 0u; oh < out_h; ++oh) {
+            for (uint32_t ow = 0u; ow < out_w; ++ow) {
+                const size_t m_idx = (static_cast<size_t>(t) * out_h + oh) * out_w + ow;
+                float* dst_row = merged.data() + m_idx * merged_dim;
+                for (uint32_t mh = 0u; mh < desc->merge_h; ++mh) {
+                    const size_t ih = static_cast<size_t>(oh) * desc->merge_h + mh;
+                    for (uint32_t mw = 0u; mw < desc->merge_w; ++mw) {
+                        const size_t iw = static_cast<size_t>(ow) * desc->merge_w + mw;
+                        const size_t p_idx = (static_cast<size_t>(t) * desc->grid_h + ih) * desc->grid_w + iw;
+                        const size_t sub_off = (static_cast<size_t>(mh) * desc->merge_w + mw) * in_dim;
+                        std::memcpy(dst_row + sub_off, patch_src + p_idx * in_dim, patch_bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    int32_t rc = apply_weight_view_vision_f32(desc->w_fc1, merged.data(), M, h1.data());
+    if (rc != 0) return rc;
+    vis_add_bias_inplace_f32(h1.data(), M, hidden_dim, desc->b_fc1_or_null);
+
+    const size_t total_h = static_cast<size_t>(M) * hidden_dim;
+    if (desc->act_kind == 0) {
+        for (size_t i = 0u; i < total_h; ++i) h1[i] = vis_gelu_f32(h1[i]);
+    } else if (desc->act_kind == 1) {
+        for (size_t i = 0u; i < total_h; ++i) h1[i] = vis_silu_f32(h1[i]);
+    } else {
+        rc = apply_weight_view_vision_f32(desc->w_fc1_up, merged.data(), M, h1_up.data());
+        if (rc != 0) return rc;
+        vis_add_bias_inplace_f32(h1_up.data(), M, hidden_dim, desc->b_fc1_up_or_null);
+        for (size_t i = 0u; i < total_h; ++i) h1[i] = vis_silu_f32(h1[i]) * h1_up[i];
+    }
+
+    rc = apply_weight_view_vision_f32(desc->w_fc2, h1.data(), M, out_md);
+    if (rc != 0) return rc;
+    vis_add_bias_inplace_f32(out_md, M, out_dim, desc->b_fc2_or_null);
+    return 0;
+}
+
+NEXUS_API int32_t nexus_vl_vit_block_f32(
+    const float* x_nd,
+    uint32_t N,
+    uint32_t D,
+    uint32_t num_heads,
+    float eps,
+    const float* ln1_w,
+    const float* ln1_b_or_null,
+    const NexusWeightView* w_qkv,
+    const float* b_qkv_or_null,
+    const NexusWeightView* w_out,
+    const float* b_out_or_null,
+    const float* ln2_w,
+    const float* ln2_b_or_null,
+    const NexusWeightView* w_up,
+    const float* b_up_or_null,
+    const NexusWeightView* w_down,
+    const float* b_down_or_null,
+    float* out_nd
+) {
+    if (!x_nd || !ln1_w || !w_qkv || !w_qkv->data || !w_out || !w_out->data ||
+        !ln2_w || !w_up || !w_up->data || !w_down || !w_down->data || !out_nd) {
+        return -1;
+    }
+    if (N == 0u || D == 0u || num_heads == 0u || (D % num_heads) != 0u) return -1;
+    if (D > ((std::numeric_limits<uint32_t>::max)() / 3u)) return -1;
+    const uint32_t D3 = 3u * D;
+    const uint32_t F = w_up->rows;
+    if (w_qkv->rows != D3 || w_qkv->cols != D ||
+        w_out->rows != D || w_out->cols != D ||
+        F == 0u || w_up->cols != D ||
+        w_down->rows != D || w_down->cols != F) {
+        return -1;
+    }
+    const uint32_t hd = D / num_heads;
+    const float eff_eps = (eps > 0.0f) ? eps : 1e-6f;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    const size_t nd = static_cast<size_t>(N) * D;
+
+    std::vector<float> norm_buf, qkv_buf, attn_buf, h_buf, mlp_buf;
+    try {
+        norm_buf.resize(nd);
+        qkv_buf.resize(static_cast<size_t>(N) * D3);
+        attn_buf.resize(nd);
+        h_buf.resize(nd);
+        mlp_buf.resize(static_cast<size_t>(N) * F);
+    } catch (...) {
+        return -3;
+    }
+
+    // 1. LN1 -> QKV projection
+    vis_layernorm_rows_f32(x_nd, N, D, eff_eps, ln1_w, ln1_b_or_null, norm_buf.data());
+    int32_t rc = apply_weight_view_vision_f32(*w_qkv, norm_buf.data(), N, qkv_buf.data());
+    if (rc != 0) return rc;
+    vis_add_bias_inplace_f32(qkv_buf.data(), N, D3, b_qkv_or_null);
+
+    // 2. Multi-head bidirectional self-attention (online numerically stable softmax)
+    const float* const qkv_ptr = qkv_buf.data();
+    float* const attn_ptr = attn_buf.data();
+    uint64_t total_tasks64 = 0ull;
+    if (!vis_mul_u64_checked(num_heads, N, total_tasks64) ||
+        total_tasks64 > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+        return -1;
+    }
+    const uint32_t total_tasks = static_cast<uint32_t>(total_tasks64);
+    auto run_attn = [qkv_ptr, attn_ptr, N, D, D3, hd, scale](uint32_t t_beg, uint32_t t_end) noexcept {
+        for (uint32_t task = t_beg; task < t_end; ++task) {
+            const uint32_t h = task / N;
+            const uint32_t qi = task % N;
+            const size_t h_off = static_cast<size_t>(h) * hd;
+            const float* q_ptr = qkv_ptr + static_cast<size_t>(qi) * D3 + h_off;
+            float* o_ptr = attn_ptr + static_cast<size_t>(qi) * D + h_off;
+            std::memset(o_ptr, 0, static_cast<size_t>(hd) * sizeof(float));
+
+            float m_max = -std::numeric_limits<float>::infinity();
+            float l_sum = 0.0f;
+            for (uint32_t kj = 0u; kj < N; ++kj) {
+                const float* k_ptr = qkv_ptr + static_cast<size_t>(kj) * D3 + D + h_off;
+                const float* v_ptr = qkv_ptr + static_cast<size_t>(kj) * D3 + (2u * D) + h_off;
+                const float s = vis_dot_f32(q_ptr, k_ptr, hd) * scale;
+                if (s > m_max) {
+                    const float rescale = std::isfinite(m_max) ? std::exp(m_max - s) : 0.0f;
+                    vis_scale_inplace_f32(o_ptr, rescale, hd);
+                    l_sum = l_sum * rescale + 1.0f;
+                    m_max = s;
+                    vis_add_inplace_f32(v_ptr, o_ptr, hd);
+                } else {
+                    const float w = std::exp(s - m_max);
+                    l_sum += w;
+                    vis_axpy_f32(v_ptr, w, o_ptr, hd);
+                }
+            }
+            if (l_sum > 0.0f) {
+                vis_scale_inplace_f32(o_ptr, 1.0f / l_sum, hd);
+            }
+        }
+    };
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    if (total_tasks > 1u && static_cast<size_t>(total_tasks) * N * hd >= 65536u && pool.num_threads() > 1) {
+        pool.parallel_for_min(total_tasks, 1u, run_attn);
+    } else {
+        run_attn(0u, total_tasks);
+    }
+
+    // 3. Output projection + residual add into h_buf (preserves in-place safety for out_nd == x_nd)
+    rc = apply_weight_view_vision_f32(*w_out, attn_buf.data(), N, h_buf.data());
+    if (rc != 0) return rc;
+    vis_add_bias_inplace_f32(h_buf.data(), N, D, b_out_or_null);
+    for (uint32_t i = 0u; i < N; ++i) {
+        vis_add_inplace_f32(x_nd + static_cast<size_t>(i) * D, h_buf.data() + static_cast<size_t>(i) * D, D);
+    }
+
+    // 4. LN2 -> w_up -> GELU -> w_down -> residual add into out_nd
+    vis_layernorm_rows_f32(h_buf.data(), N, D, eff_eps, ln2_w, ln2_b_or_null, norm_buf.data());
+    rc = apply_weight_view_vision_f32(*w_up, norm_buf.data(), N, mlp_buf.data());
+    if (rc != 0) return rc;
+    vis_add_bias_inplace_f32(mlp_buf.data(), N, F, b_up_or_null);
+    const size_t nf = static_cast<size_t>(N) * F;
+    for (size_t i = 0u; i < nf; ++i) mlp_buf[i] = vis_gelu_f32(mlp_buf[i]);
+
+    rc = apply_weight_view_vision_f32(*w_down, mlp_buf.data(), N, out_nd);
+    if (rc != 0) return rc;
+    vis_add_bias_inplace_f32(out_nd, N, D, b_down_or_null);
+    for (uint32_t i = 0u; i < N; ++i) {
+        vis_add_inplace_f32(h_buf.data() + static_cast<size_t>(i) * D, out_nd + static_cast<size_t>(i) * D, D);
+    }
     return 0;
 }
 

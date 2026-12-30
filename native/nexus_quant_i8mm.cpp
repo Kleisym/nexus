@@ -45,6 +45,17 @@ struct BlockQ4_K {
     uint8_t  scales[12];
     uint8_t  qs[128];
 };
+struct BlockQ5_K {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t  scales[12];
+    uint8_t  qh[32];
+    uint8_t  qs[128];
+};
+struct BlockIq4Nl {
+    uint16_t d;
+    uint8_t  qs[16];
+};
 struct BlockIq4Xs {
     uint16_t d;
     uint16_t scales_h;
@@ -78,17 +89,26 @@ struct BlockIq3S {
     uint8_t  signs[32];
     uint8_t  scales[4];
 };
+struct BlockIq2S {
+    uint16_t d;
+    uint8_t  qs[64];
+    uint8_t  qh[8];
+    uint8_t  scales[8];
+};
 #pragma pack(pop)
 
 static_assert(sizeof(BlockQ4_0) == 18, "BlockQ4_0 size mismatch");
 static_assert(sizeof(BlockQ8_0) == 34, "BlockQ8_0 size mismatch");
 static_assert(sizeof(BlockQ4_K) == 144, "BlockQ4_K size mismatch");
+static_assert(sizeof(BlockQ5_K) == 176, "BlockQ5_K size mismatch");
+static_assert(sizeof(BlockIq4Nl) == 18, "BlockIq4Nl size mismatch");
 static_assert(sizeof(BlockIq4Xs) == 136, "BlockIq4Xs size mismatch");
 static_assert(sizeof(BlockQ6_K) == 210 && offsetof(BlockQ6_K, d) == 208, "BlockQ6_K layout mismatch");
 static_assert(sizeof(BlockIq2Xxs) == 66, "BlockIq2Xxs size mismatch");
 static_assert(sizeof(BlockIq2Xs) == 74, "BlockIq2Xs size mismatch");
 static_assert(sizeof(BlockIq1S) == 50, "BlockIq1S size mismatch");
 static_assert(sizeof(BlockIq3S) == 110, "BlockIq3S size mismatch");
+static_assert(sizeof(BlockIq2S) == 82, "BlockIq2S size mismatch");
 
 alignas(16) static constexpr int8_t kIq4NlLutI8mm[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
@@ -1649,7 +1669,7 @@ void gemm_iq3_s_packed_range_i8mm(
         const auto* r0 = reinterpret_cast<const BlockIq3S*>(w_q + static_cast<size_t>(r) * row_bytes);
         const auto* r1 = has_r1 ? reinterpret_cast<const BlockIq3S*>(w_q + static_cast<size_t>(r + 1u) * row_bytes) : r0;
         for (uint32_t p0 = 0u; p0 < n_pairs_tot; p0 += 4u) {
-            const uint32_t np = std::min<uint32_t>(4u, n_pairs_tot - p0);
+            const uint32_t np = (std::min)(4u, n_pairs_tot - p0);
             float32x4_t acc[4] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
             for (uint32_t b = 0u; b < nb; ++b) {
                 int32x4_t isum[4] = {vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0)};
@@ -1673,6 +1693,285 @@ void gemm_iq3_s_packed_range_i8mm(
                     }
                 }
                 const float wd0 = fp16_to_f32_i8mm(r0[b].d), wd1 = fp16_to_f32_i8mm(r1[b].d);
+                for (uint32_t pi = 0u; pi < np; ++pi) {
+                    const size_t idx_p = blk_p + pi;
+                    acc[pi] = vfmaq_f32(acc[pi], vcvtq_f32_s32(isum[pi]), make_sc_2x2_i8mm(wd0, wd1, d_pairs[idx_p * 2u], d_pairs[idx_p * 2u + 1u]));
+                }
+            }
+            for (uint32_t pi = 0u; pi < np; ++pi) {
+                const uint32_t m = (p0 + pi) * 2u;
+                float tmp[4]; vst1q_f32(tmp, acc[pi]);
+                y_f32[static_cast<size_t>(m) * rows + r] = tmp[0];
+                if (m + 1u < M) y_f32[static_cast<size_t>(m + 1u) * rows + r] = tmp[1];
+                if (has_r1) {
+                    y_f32[static_cast<size_t>(m) * rows + r + 1u] = tmp[2];
+                    if (m + 1u < M) y_f32[static_cast<size_t>(m + 1u) * rows + r + 1u] = tmp[3];
+                }
+            }
+        }
+    }
+}
+
+static inline void unpack_iq4_nl_32_i8mm(const uint8_t qs[16], int8x16_t vlut, int8x16_t& w0, int8x16_t& w1) noexcept {
+    const uint8x16_t raw = vld1q_u8(qs);
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    w0 = vqtbl1q_s8(vlut, vandq_u8(raw, m0f));
+    w1 = vqtbl1q_s8(vlut, vshrq_n_u8(raw, 4));
+}
+
+void gemm_iq4_nl_packed_range_i8mm(
+    const uint8_t* w_q, uint64_t row_bytes, uint32_t nb,
+    const int8_t* b_packed, const float* d_pairs,
+    uint32_t M, uint32_t rows, float* y_f32, uint32_t r_beg, uint32_t r_end
+) noexcept {
+    const int8x16_t vlut = vld1q_s8(kIq4NlLutI8mm);
+    const uint32_t n_pairs_tot = (M + 1u) / 2u;
+    uint32_t r = r_beg;
+    for (; r + 4u <= r_end; r += 4u) {
+        const auto* r0 = reinterpret_cast<const BlockIq4Nl*>(w_q + static_cast<size_t>(r + 0u) * row_bytes);
+        const auto* r1 = reinterpret_cast<const BlockIq4Nl*>(w_q + static_cast<size_t>(r + 1u) * row_bytes);
+        const auto* r2 = reinterpret_cast<const BlockIq4Nl*>(w_q + static_cast<size_t>(r + 2u) * row_bytes);
+        const auto* r3 = reinterpret_cast<const BlockIq4Nl*>(w_q + static_cast<size_t>(r + 3u) * row_bytes);
+        for (uint32_t p0 = 0u; p0 < n_pairs_tot; p0 += 4u) {
+            const uint32_t np = (std::min)(4u, n_pairs_tot - p0);
+            float32x4_t acc01[4] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+            float32x4_t acc23[4] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+            for (uint32_t b = 0u; b < nb; ++b) {
+                if (b + 4u < nb) {
+                    prefetch_ro_i8mm(&r0[b + 4u]); prefetch_ro_i8mm(&r1[b + 4u]);
+                    prefetch_ro_i8mm(&r2[b + 4u]); prefetch_ro_i8mm(&r3[b + 4u]);
+                }
+                int8x16_t w0l, w0h, w1l, w1h, w2l, w2h, w3l, w3h;
+                unpack_iq4_nl_32_i8mm(r0[b].qs, vlut, w0l, w0h);
+                unpack_iq4_nl_32_i8mm(r1[b].qs, vlut, w1l, w1h);
+                unpack_iq4_nl_32_i8mm(r2[b].qs, vlut, w2l, w2h);
+                unpack_iq4_nl_32_i8mm(r3[b].qs, vlut, w3l, w3h);
+                int8x16_t a01[4], a23[4];
+                pair_2x8_s8(w0l, w1l, a01[0], a01[1]);
+                pair_2x8_s8(w0h, w1h, a01[2], a01[3]);
+                pair_2x8_s8(w2l, w3l, a23[0], a23[1]);
+                pair_2x8_s8(w2h, w3h, a23[2], a23[3]);
+                const float wd0 = fp16_to_f32_i8mm(r0[b].d), wd1 = fp16_to_f32_i8mm(r1[b].d);
+                const float wd2 = fp16_to_f32_i8mm(r2[b].d), wd3 = fp16_to_f32_i8mm(r3[b].d);
+                const size_t blk_p = static_cast<size_t>(b) * n_pairs_tot + p0;
+                for (uint32_t pi = 0u; pi < np; ++pi) {
+                    const size_t idx_p = blk_p + pi;
+                    const int8_t* bp = b_packed + idx_p * 64u;
+                    const int8x16_t b0 = vld1q_s8(bp +  0), b1 = vld1q_s8(bp + 16);
+                    const int8x16_t b2 = vld1q_s8(bp + 32), b3 = vld1q_s8(bp + 48);
+                    const float xd0 = d_pairs[idx_p * 2u + 0u], xd1 = d_pairs[idx_p * 2u + 1u];
+                    int32x4_t p01 = vmmlaq_s32(vdupq_n_s32(0), a01[0], b0);
+                    p01 = vmmlaq_s32(p01, a01[1], b1); p01 = vmmlaq_s32(p01, a01[2], b2); p01 = vmmlaq_s32(p01, a01[3], b3);
+                    acc01[pi] = vfmaq_f32(acc01[pi], vcvtq_f32_s32(p01), make_sc_2x2_i8mm(wd0, wd1, xd0, xd1));
+                    int32x4_t p23 = vmmlaq_s32(vdupq_n_s32(0), a23[0], b0);
+                    p23 = vmmlaq_s32(p23, a23[1], b1); p23 = vmmlaq_s32(p23, a23[2], b2); p23 = vmmlaq_s32(p23, a23[3], b3);
+                    acc23[pi] = vfmaq_f32(acc23[pi], vcvtq_f32_s32(p23), make_sc_2x2_i8mm(wd2, wd3, xd0, xd1));
+                }
+            }
+            for (uint32_t pi = 0u; pi < np; ++pi) {
+                const uint32_t m = (p0 + pi) * 2u;
+                float t01[4], t23[4];
+                vst1q_f32(t01, acc01[pi]); vst1q_f32(t23, acc23[pi]);
+                float* ym0 = y_f32 + static_cast<size_t>(m) * rows + r;
+                ym0[0] = t01[0]; ym0[1] = t01[2]; ym0[2] = t23[0]; ym0[3] = t23[2];
+                if (m + 1u < M) {
+                    float* ym1 = y_f32 + static_cast<size_t>(m + 1u) * rows + r;
+                    ym1[0] = t01[1]; ym1[1] = t01[3]; ym1[2] = t23[1]; ym1[3] = t23[3];
+                }
+            }
+        }
+    }
+    for (; r < r_end; r += 2u) {
+        const bool has_r1 = (r + 1u < r_end);
+        const auto* r0 = reinterpret_cast<const BlockIq4Nl*>(w_q + static_cast<size_t>(r) * row_bytes);
+        const auto* r1 = has_r1 ? reinterpret_cast<const BlockIq4Nl*>(w_q + static_cast<size_t>(r + 1u) * row_bytes) : r0;
+        for (uint32_t p0 = 0u; p0 < n_pairs_tot; p0 += 4u) {
+            const uint32_t np = (std::min)(4u, n_pairs_tot - p0);
+            float32x4_t acc01[4] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+            for (uint32_t b = 0u; b < nb; ++b) {
+                int8x16_t w0l, w0h, w1l, w1h;
+                unpack_iq4_nl_32_i8mm(r0[b].qs, vlut, w0l, w0h);
+                unpack_iq4_nl_32_i8mm(r1[b].qs, vlut, w1l, w1h);
+                int8x16_t a0, a1, a2, a3;
+                pair_2x8_s8(w0l, w1l, a0, a1);
+                pair_2x8_s8(w0h, w1h, a2, a3);
+                const float wd0 = fp16_to_f32_i8mm(r0[b].d), wd1 = fp16_to_f32_i8mm(r1[b].d);
+                const size_t blk_p = static_cast<size_t>(b) * n_pairs_tot + p0;
+                for (uint32_t pi = 0u; pi < np; ++pi) {
+                    const size_t idx_p = blk_p + pi;
+                    const int8_t* bp = b_packed + idx_p * 64u;
+                    int32x4_t p = vmmlaq_s32(vdupq_n_s32(0), a0, vld1q_s8(bp + 0));
+                    p = vmmlaq_s32(p, a1, vld1q_s8(bp + 16));
+                    p = vmmlaq_s32(p, a2, vld1q_s8(bp + 32));
+                    p = vmmlaq_s32(p, a3, vld1q_s8(bp + 48));
+                    acc01[pi] = vfmaq_f32(acc01[pi], vcvtq_f32_s32(p),
+                                          make_sc_2x2_i8mm(wd0, wd1, d_pairs[idx_p * 2u + 0u], d_pairs[idx_p * 2u + 1u]));
+                }
+            }
+            for (uint32_t pi = 0u; pi < np; ++pi) {
+                const uint32_t m = (p0 + pi) * 2u;
+                float tmp[4]; vst1q_f32(tmp, acc01[pi]);
+                y_f32[static_cast<size_t>(m) * rows + r] = tmp[0];
+                if (m + 1u < M) y_f32[static_cast<size_t>(m + 1u) * rows + r] = tmp[1];
+                if (has_r1) {
+                    y_f32[static_cast<size_t>(m) * rows + r + 1u] = tmp[2];
+                    if (m + 1u < M) y_f32[static_cast<size_t>(m + 1u) * rows + r + 1u] = tmp[3];
+                }
+            }
+        }
+    }
+}
+
+static inline void unpack_q5_k_pair_i8mm(
+    const BlockQ5_K& blk, uint32_t pair, int8x16_t& lo0, int8x16_t& lo1, int8x16_t& hi0, int8x16_t& hi1
+) noexcept {
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    const uint8x16_t m01 = vdupq_n_u8(0x01);
+    const uint8x16_t m02 = vdupq_n_u8(0x02);
+    const int sh = static_cast<int>(2u * pair);
+    const uint8x16_t qha = vshlq_u8(vld1q_u8(blk.qh + 0),  vdupq_n_s8(-sh));
+    const uint8x16_t qhb = vshlq_u8(vld1q_u8(blk.qh + 16), vdupq_n_s8(-sh));
+    const uint8x16_t qa = vld1q_u8(blk.qs + pair * 32u + 0);
+    const uint8x16_t qb = vld1q_u8(blk.qs + pair * 32u + 16);
+    lo0 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(qa, m0f), vshlq_n_u8(vandq_u8(qha, m01), 4)));
+    lo1 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(qb, m0f), vshlq_n_u8(vandq_u8(qhb, m01), 4)));
+    hi0 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(qa, 4), vshlq_n_u8(vandq_u8(qha, m02), 3)));
+    hi1 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(qb, 4), vshlq_n_u8(vandq_u8(qhb, m02), 3)));
+}
+
+void gemm_q5_k_packed_range_i8mm(
+    const uint8_t* w_q, uint64_t row_bytes, uint32_t nb,
+    const int8_t* b_packed, const float* d_pairs, const int16_t* bs_pairs,
+    uint32_t M, uint32_t rows, float* y_f32, uint32_t r_beg, uint32_t r_end
+) noexcept {
+    const uint32_t n_pairs_tot = (M + 1u) / 2u;
+    for (uint32_t r = r_beg; r < r_end; r += 2u) {
+        const bool has_r1 = (r + 1u < r_end);
+        const auto* r0 = reinterpret_cast<const BlockQ5_K*>(w_q + static_cast<size_t>(r) * row_bytes);
+        const auto* r1 = has_r1 ? reinterpret_cast<const BlockQ5_K*>(w_q + static_cast<size_t>(r + 1u) * row_bytes) : r0;
+        for (uint32_t p0 = 0u; p0 < n_pairs_tot; p0 += 4u) {
+            const uint32_t np = (std::min)(4u, n_pairs_tot - p0);
+            float32x4_t acc[4] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+            for (uint32_t b = 0u; b < nb; ++b) {
+                if (b + 2u < nb) {
+                    prefetch_ro_i8mm(&r0[b + 2u]);
+                    if (has_r1) prefetch_ro_i8mm(&r1[b + 2u]);
+                }
+                uint8_t sc0[8], mn0[8], sc1[8], mn1[8];
+                unpack_k4_scales_mins_i8mm(r0[b].scales, sc0, mn0);
+                unpack_k4_scales_mins_i8mm(r1[b].scales, sc1, mn1);
+                int32x4_t isum[4] = {vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0)};
+                const size_t blk_p = static_cast<size_t>(b) * n_pairs_tot + p0;
+                for (uint32_t pair = 0u; pair < 4u; ++pair) {
+                    const uint32_t g0 = pair * 2u, g1 = g0 + 1u;
+                    int8x16_t l0a, l0b, h0a, h0b, l1a, l1b, h1a, h1b;
+                    unpack_q5_k_pair_i8mm(r0[b], pair, l0a, l0b, h0a, h0b);
+                    unpack_q5_k_pair_i8mm(r1[b], pair, l1a, l1b, h1a, h1b);
+                    int8x16_t a_lo[4], a_hi[4];
+                    pair_2x8_s8(l0a, l1a, a_lo[0], a_lo[1]);
+                    pair_2x8_s8(l0b, l1b, a_lo[2], a_lo[3]);
+                    pair_2x8_s8(h0a, h1a, a_hi[0], a_hi[1]);
+                    pair_2x8_s8(h0b, h1b, a_hi[2], a_hi[3]);
+                    const int32x4_t vsc0 = vcombine_s32(vdup_n_s32(sc0[g0]), vdup_n_s32(sc1[g0]));
+                    const int32x4_t vsc1 = vcombine_s32(vdup_n_s32(sc0[g1]), vdup_n_s32(sc1[g1]));
+                    for (uint32_t pi = 0u; pi < np; ++pi) {
+                        const int8_t* bp0 = b_packed + (blk_p + pi) * 512u + g0 * 64u;
+                        const int8_t* bp1 = bp0 + 64u;
+                        int32x4_t p0_v = vmmlaq_s32(vdupq_n_s32(0), a_lo[0], vld1q_s8(bp0 +  0));
+                        p0_v = vmmlaq_s32(p0_v, a_lo[1], vld1q_s8(bp0 + 16));
+                        p0_v = vmmlaq_s32(p0_v, a_lo[2], vld1q_s8(bp0 + 32));
+                        p0_v = vmmlaq_s32(p0_v, a_lo[3], vld1q_s8(bp0 + 48));
+                        isum[pi] = vmlaq_s32(isum[pi], p0_v, vsc0);
+                        int32x4_t p1_v = vmmlaq_s32(vdupq_n_s32(0), a_hi[0], vld1q_s8(bp1 +  0));
+                        p1_v = vmmlaq_s32(p1_v, a_hi[1], vld1q_s8(bp1 + 16));
+                        p1_v = vmmlaq_s32(p1_v, a_hi[2], vld1q_s8(bp1 + 32));
+                        p1_v = vmmlaq_s32(p1_v, a_hi[3], vld1q_s8(bp1 + 48));
+                        isum[pi] = vmlaq_s32(isum[pi], p1_v, vsc1);
+                    }
+                }
+                const float wd0 = fp16_to_f32_i8mm(r0[b].d), wd1 = fp16_to_f32_i8mm(r1[b].d);
+                const float wdm0 = fp16_to_f32_i8mm(r0[b].dmin), wdm1 = fp16_to_f32_i8mm(r1[b].dmin);
+                for (uint32_t pi = 0u; pi < np; ++pi) {
+                    const size_t idx_p = blk_p + pi;
+                    const int16_t* bs0 = bs_pairs + idx_p * 32u + 0u;
+                    const int16_t* bs1 = bs_pairs + idx_p * 32u + 16u;
+                    const int32_t md_arr[4] = {
+                        q4k_bs_dot_neon_i8mm(mn0, bs0), q4k_bs_dot_neon_i8mm(mn0, bs1),
+                        q4k_bs_dot_neon_i8mm(mn1, bs0), q4k_bs_dot_neon_i8mm(mn1, bs1)};
+                    const float32x2_t xd2 = vset_lane_f32(d_pairs[idx_p * 2u + 1u], vdup_n_f32(d_pairs[idx_p * 2u + 0u]), 1);
+                    const float32x4_t xd_v = vcombine_f32(xd2, xd2);
+                    const float32x4_t wd_v = vcombine_f32(vdup_n_f32(wd0), vdup_n_f32(wd1));
+                    const float32x4_t wdm_v = vcombine_f32(vdup_n_f32(wdm0), vdup_n_f32(wdm1));
+                    const float32x4_t term = vfmsq_f32(
+                        vmulq_f32(wd_v, vcvtq_f32_s32(isum[pi])),
+                        wdm_v, vcvtq_f32_s32(vld1q_s32(md_arr)));
+                    acc[pi] = vfmaq_f32(acc[pi], xd_v, term);
+                }
+            }
+            for (uint32_t pi = 0u; pi < np; ++pi) {
+                const uint32_t m = (p0 + pi) * 2u;
+                float tmp[4]; vst1q_f32(tmp, acc[pi]);
+                y_f32[static_cast<size_t>(m) * rows + r] = tmp[0];
+                if (m + 1u < M) y_f32[static_cast<size_t>(m + 1u) * rows + r] = tmp[1];
+                if (has_r1) {
+                    y_f32[static_cast<size_t>(m) * rows + r + 1u] = tmp[2];
+                    if (m + 1u < M) y_f32[static_cast<size_t>(m + 1u) * rows + r + 1u] = tmp[3];
+                }
+            }
+        }
+    }
+}
+
+static inline void unpack_iq2_s_32_i8mm(const BlockIq2S& blk, int ib32, int8_t out_s8[32], int32_t& out_ls0, int32_t& out_ls1) noexcept {
+    out_ls0 = static_cast<int32_t>(2u * (blk.scales[ib32] & 0x0Fu) + 1u);
+    out_ls1 = static_cast<int32_t>(2u * (blk.scales[ib32] >> 4) + 1u);
+    const uint32_t qh_b = blk.qh[ib32];
+    for (int l = 0; l < 4; ++l) {
+        const int g_idx = ib32 * 4 + l;
+        const uint32_t grid_i = static_cast<uint32_t>(blk.qs[g_idx]) | ((qh_b << (8 - 2 * l)) & 0x300u);
+        const uint64_t g64 = nexus::iq::kIq2SGrid[grid_i];
+        const uint8_t s8 = blk.qs[32 + g_idx];
+        for (int j = 0; j < 8; ++j) {
+            const int8_t v = static_cast<int8_t>((g64 >> (8 * j)) & 0xFFu);
+            out_s8[l * 8 + j] = ((s8 & (1u << j)) != 0u) ? static_cast<int8_t>(-v) : v;
+        }
+    }
+}
+
+void gemm_iq2_s_packed_range_i8mm(
+    const uint8_t* w_q, uint64_t row_bytes, uint32_t nb,
+    const int8_t* b_packed, const float* d_pairs,
+    uint32_t M, uint32_t rows, float* y_f32, uint32_t r_beg, uint32_t r_end
+) noexcept {
+    const uint32_t n_pairs_tot = (M + 1u) / 2u;
+    for (uint32_t r = r_beg; r < r_end; r += 2u) {
+        const bool has_r1 = (r + 1u < r_end);
+        const auto* r0 = reinterpret_cast<const BlockIq2S*>(w_q + static_cast<size_t>(r) * row_bytes);
+        const auto* r1 = has_r1 ? reinterpret_cast<const BlockIq2S*>(w_q + static_cast<size_t>(r + 1u) * row_bytes) : r0;
+        for (uint32_t p0 = 0u; p0 < n_pairs_tot; p0 += 4u) {
+            const uint32_t np = (std::min)(4u, n_pairs_tot - p0);
+            float32x4_t acc[4] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+            for (uint32_t b = 0u; b < nb; ++b) {
+                int32x4_t isum[4] = {vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0)};
+                const size_t blk_p = static_cast<size_t>(b) * n_pairs_tot + p0;
+                for (int ib = 0; ib < 8; ++ib) {
+                    alignas(16) int8_t w0[32], w1[32];
+                    int32_t l0a = 0, l0b = 0, l1a = 0, l1b = 0;
+                    unpack_iq2_s_32_i8mm(r0[b], ib, w0, l0a, l0b);
+                    unpack_iq2_s_32_i8mm(r1[b], ib, w1, l1a, l1b);
+                    int8x16_t a0, a1, a2, a3;
+                    pair_2x8_s8(vld1q_s8(w0),      vld1q_s8(w1),      a0, a1);
+                    pair_2x8_s8(vld1q_s8(w0 + 16), vld1q_s8(w1 + 16), a2, a3);
+                    const int32x4_t vlsa = vcombine_s32(vdup_n_s32(l0a), vdup_n_s32(l1a));
+                    const int32x4_t vlsb = vcombine_s32(vdup_n_s32(l0b), vdup_n_s32(l1b));
+                    for (uint32_t pi = 0u; pi < np; ++pi) {
+                        const int8_t* bp = b_packed + (blk_p + pi) * 512u + static_cast<size_t>(ib) * 64u;
+                        const int32x4_t p_lo = vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), a0, vld1q_s8(bp + 0)), a1, vld1q_s8(bp + 16));
+                        const int32x4_t p_hi = vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), a2, vld1q_s8(bp + 32)), a3, vld1q_s8(bp + 48));
+                        isum[pi] = vmlaq_s32(vmlaq_s32(isum[pi], p_lo, vlsa), p_hi, vlsb);
+                    }
+                }
+                const float wd0 = fp16_to_f32_i8mm(r0[b].d) * 0.125f, wd1 = fp16_to_f32_i8mm(r1[b].d) * 0.125f;
                 for (uint32_t pi = 0u; pi < np; ++pi) {
                     const size_t idx_p = blk_p + pi;
                     acc[pi] = vfmaq_f32(acc[pi], vcvtq_f32_s32(isum[pi]), make_sc_2x2_i8mm(wd0, wd1, d_pairs[idx_p * 2u], d_pairs[idx_p * 2u + 1u]));

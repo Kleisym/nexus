@@ -44,7 +44,8 @@ public:
                NEXUS_GPU_CAP_MLA | NEXUS_GPU_CAP_GROUPED_MOE |
                NEXUS_GPU_CAP_IQ2_XXS | NEXUS_GPU_CAP_IQ3_S |
                NEXUS_GPU_CAP_NXQ4_H | NEXUS_GPU_CAP_NXQ2_H | NEXUS_GPU_CAP_NXQ2_E8 |
-               NEXUS_GPU_CAP_NXQ_FUSED_SWIGLU;
+               NEXUS_GPU_CAP_NXQ_FUSED_SWIGLU |
+               NEXUS_GPU_CAP_Q5_K | NEXUS_GPU_CAP_IQ2_S | NEXUS_GPU_CAP_STREAM_QUANT;
     }
 
     // Pre-decompose CSR escapes from a compact NX12 blob off the hot path (returns true if valid).
@@ -541,6 +542,18 @@ public:
                              uint32_t n_active_experts, uint32_t top_k,
                              uint32_t max_toks_per_expert, bool add_to_y,
                              std::string* err_out = nullptr) override;
+
+    bool stream_linear_quant_host(int32_t qtype,
+                                  const uint8_t* w_data,
+                                  uint64_t w_bytes,
+                                  const float* x_f32,
+                                  float* y_f32,
+                                  uint32_t M,
+                                  uint32_t N,
+                                  uint32_t K,
+                                  uint64_t max_vram_staging_bytes,
+                                  uint64_t* out_peak_vram_bytes_or_null = nullptr,
+                                  std::string* err_out = nullptr) override;
 
     bool fwht32_f32_host(const float* x_f32, float* out_f32, uint32_t M, uint32_t K, std::string* err_out = nullptr);
 

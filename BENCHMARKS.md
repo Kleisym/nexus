@@ -1,4 +1,55 @@
-# NEXUS v48.0 OMNISCIENCE + Nexter v6.0 OMEGA — Benchmarks
+# NEXUS v50.0 APEX + Nexter v6.0 OMEGA — Benchmarks
+
+> [!NOTE]
+> **Zero fabricated, slept, or interpolated numbers.**
+> - **v50.0 APEX (`50.0.0`)** live metrics come verbatim from [`bench/results/v50_apex.json`](bench/results/v50_apex.json) (`x86_64-AVX2+FMA` + OpenCL 2.0 `Ellesmere`, `b15`–`b22` all **`ok`**, `zero_sleep=true`, `bit_flips=0`, `12/12` refutation proofs, `40` OpenCL parts, `160` collected tests; full solo run `elapsed_s=411.123`, `b22` re-run `elapsed_s=74.363`).
+> - **Honest physical limits respected:** uniform incompressible noise hits `RAW_BYPASS` (`0 B` bloat, Shannon limit); single-token `M=1` dense decode remains bounded by memory bandwidth (`tok/s <= BW / bytes_per_token`).
+
+## How to Reproduce (`v50.0 APEX`)
+
+```bash
+python bench/bench_universal_v50.py --output bench/results/v50_apex.json
+python -m nexus.cli refutation --format json
+pytest -v bench/test_universal_suite.py
+python -m disk_context verify
+python scripts/resource_limiter.py self-test
+```
+
+### `bench_22_v50_apex_universal_and_ceiling_breakers` (`v50_apex.json`, `status="ok"`, `elapsed_s=74.363`)
+
+- **A1 (Universal `Q5_K`/`IQ2_S`/`IQ4_NL` SIMD & Sparse `NXQ2_E8` Indexed T-MAC Fix, `512×512`):**
+  - `q5_k` (`13`, `180,224 B`, `5.5 bpw`, `28.36 dB`): `m1=0.0094 ms` (`max_abs_err=0.009706`, `cos=0.999979`), `m16=0.0473 ms` (`max_abs_err=0.01252`, `cos=0.999977`), `bridge_rc=1`, `bridge_err=0.0`.
+  - `iq2_s` (`22`, `83,968 B`, `2.562 bpw`, `11.957 dB`): `m1=0.0151 ms` (`max_abs_err=0.008671`, `cos=0.999978`), `m16=0.0376 ms` (`max_abs_err=0.0127`, `cos=0.999974`), `bridge_rc=1`, `bridge_err=0.0`.
+  - `iq4_nl` (`20`, `147,456 B`, `4.5 bpw`, `21.591 dB`): `m1=0.0085 ms` (`max_abs_err=0.008096`, `cos=0.999983`), `m16=0.0445 ms` (`max_abs_err=0.008704`, `cos=0.999986`), `bridge_rc=1`, `bridge_err=0.0`.
+  - `sparse_nxq2_e8_swiglu` (`M=8, H=512, F=1024`, `active_ratio=0.4`): `dense_ms=0.0571 ms`, `sparse_ms=0.0606 ms` (`speedup_x=0.942`, `dense_max_err=1.192e-07`, `sparse_max_err=1.192e-07`). *(Honest note: at `M=8` / `40%` active, indexed sparse T-MAC matches dense within 6%; across `b20` Z1 and `b21` S4 it eliminates the v49 cliff by `11.51×`–`12.88×`.)*
+- **A2 (Low-Rank Dynamic HC, Quantized 3D MoE & 3-gram 64-bit Lazy Shard PLE):**
+  - `lowrank_hc_q5k` (`C=4, H=256, RK=256, T=8`): `0.0266 ms`, `sinkhorn_err=1.192e-07`.
+  - `quant_3d_moe`: `iq2_s_split_ms=0.1201 ms`, `q5_k_fused_ms=0.1125 ms`.
+  - `lazy_shard_ple_3gram`: `lookup_ms=0.0116 ms`, `ram_bytes_current=3,168` / `ram_budget_bytes=8,192`, **`ram_savings_x=165.49×`**.
+- **A3 (Universal VL Spatial Merger & Native C++20 SIMD ViT Block):**
+  - `spatial_merger` (`32 → 8` = `4.0×` token reduction): `fp32=0.0293 ms`, `q5_k=0.0391 ms`.
+  - `native_vit_block` (`N=64, D=128, H=4`): **`native_ms=0.2887 ms`** vs `numpy_ms=0.6418 ms` (**`speedup_x=2.223×`**, `max_abs_err=0.0002242`).
+- **A4 (Cross-Platform Disk-Paged KV, 2-Shard Universal GGUF & `AdaptiveSpecRouter` v2):**
+  - `disk_paged_kv` (`NEXUS_RT_KV_DISK_PAGED=3`, `prefill_tokens=70`, `decode_end_pos=134`): **`max_prefill_err=0.0`**, **`max_decode_err=0.0`**, `elapsed_ms=5.791 ms`.
+  - `universal_2shard_gguf`: `ok=true`, `elapsed_ms=3.454 ms`.
+  - `adaptive_spec_router`: `ok=true`, `using_native=true`, `active_strategy=3`, `expected_speedup=1.633`.
+- **A5 (OpenCL `Part40`, Zero-OOM GPU Layer Streaming & Strict Pareto Prefill on `Ellesmere`):**
+  - `part40`: `q5_k` `m1=0.3288 ms` (`max_abs_err=2.831e-07`, `cpu_q8k_cos=0.999978`), `m16=0.4932 ms` (`max_abs_err=7.749e-07`, `cpu_q8k_cos=0.999975`); `iq2_s` `m1=0.3121 ms` (`max_abs_err=2.384e-07`, `cpu_q8k_cos=0.999962`), `m16=0.4668 ms` (`max_abs_err=9.239e-07`, `cpu_q8k_cos=0.999975`).
+  - `zero_oom_stream` (`1024×1024`, `M=8`, `Q5_K`, `cap_bytes=4,194,304`): `rc=1`, **`peak_vram_bytes=786,432`**, **`max_abs_err=5.96e-07`**, `cpu_q8k_cos=0.999975`.
+  - `prefill_pareto` (`M=256, N=1024, K=1024`): `gpu_only_ms=1.053 ms`, `cpu_only_ms=1.4815 ms`, `auto_ms=1.0797 ms` (`ratio_vs_best_single=1.0254`), `gpu_max_spill=0`, `vram_after_mb=0`.
+- **A6 (12-Proof Refutation Lab & AST Zero-Sleep):** **`12/12` proofs passed** (`total_ms=35,302.338 ms`, `seed=46`), `zero_sleep_ast`: `verified=true` (`10` functions checked, `hits=[]`).
+
+### v49.0 → v50.0 Key Deltas (`bench/results/v49_sovereign.json` vs `bench/results/v50_apex.json`)
+
+- **`b20` Z1 `nxq2_e8` `fused_sparse_ms` (`256×512×8`):** `0.7034 ms` (`0.175×`) → **`0.0611 ms` (`2.031×`, `11.51×` faster)**, `qkv_max_err=0.0`, `ffn_max_err=9.537e-07`.
+- **`b20` Z2 `hybrid_m_split` (`Q4_0`, `Ellesmere`):** `1.9585 ms` (`ratio=1.552`, `m_gpu=128/m_cpu=128`) → **`1.4037 ms` (`ratio=0.976` vs `gpu_only=1.4389 ms` / `cpu_only=1.9044 ms`, `m_gpu=256/m_cpu=0`, `cos=1.0`, `gpu_max_spill=0`, `vram_after_mb=0`)**.
+- **`b21` S1 Standalone Dense (`H=512, F=1536, L=6, V=512, M=16`):** `native_ar_ms=87.2583 ms`, `native_spec_ms=85.2153 ms`, `183.36 tok/s`, **`2.336×` vs Python `203.8392 ms`** (`v49`: `1.928×`, `188.01 tok/s`), `max_abs_err=4.053e-06`, `KL=0.0`, `exact_match_rate=1.0`, `bit_flips=0`.
+- **`b21` S4 `nxq2_e8` `m1_sparse50_ms`:** `0.7753 ms` (`sparse_m1_beats_dense=false`) → **`0.0602 ms` (`sparse_m1_beats_dense=true`, `12.88×` faster)** (`nxq4_h` `m1_sparse50_ms`: `0.0285 → 0.0269 ms`, `sparse_m1_beats_dense=true`).
+- **`b21` S4 `wire_fwht_e8_cpp`:** `1.9304 ms` (`26.586×`) → **`0.6182 ms` vs Python `48.0012 ms` (`77.647×` speedup, `12.603×` ratio)**.
+
+---
+
+## Historical Baseline: NEXUS v48.0 OMNISCIENCE + Nexter v6.0 OMEGA
 
 > [!NOTE]
 > **Zero fabricated, slept, or interpolated numbers.**

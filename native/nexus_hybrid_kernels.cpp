@@ -19,6 +19,7 @@
 #include "nexus_io_portable.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -28,6 +29,7 @@
 #include <new>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
@@ -282,6 +284,71 @@ inline void scale_copy_f32(float* dst, float alpha, const float* src, uint32_t n
     }
 }
 
+inline bool mul_u64_checked(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a != 0ull && b > ((std::numeric_limits<uint64_t>::max)() / a)) return false;
+    out = a * b;
+    return true;
+}
+
+template <bool IsBf16>
+inline int32_t gemm_nt_f16_or_bf16_hybrid(
+    const float* x, uint32_t M, uint32_t K,
+    const uint16_t* w, uint32_t N,
+    float* y, bool parallel_ok
+) {
+    std::atomic<int32_t> err{NEXUS_HYBRID_OK};
+    auto decode_row = [](const uint16_t* src, float* dst, uint32_t k_len) noexcept {
+        for (uint32_t k = 0u; k < k_len; ++k) {
+            dst[k] = IsBf16 ? bf16_bits_to_f32(src[k]) : fp16_bits_to_f32(src[k]);
+        }
+    };
+    auto run_rows = [x, M, K, w, N, y, &err, decode_row](uint32_t n_beg, uint32_t n_end) {
+        thread_local std::vector<float> tl_w4;
+        const size_t need = static_cast<size_t>(4u) * K;
+        if (tl_w4.size() < need) {
+            try {
+                tl_w4.resize(need);
+            } catch (...) {
+                err.store(NEXUS_HYBRID_ERR_OOM, std::memory_order_relaxed);
+                return;
+            }
+        }
+        float* w0 = tl_w4.data();
+        float* w1 = w0 + K;
+        float* w2 = w1 + K;
+        float* w3 = w2 + K;
+        uint32_t n = n_beg;
+        for (; n + 4u <= n_end; n += 4u) {
+            decode_row(w + static_cast<size_t>(n + 0u) * K, w0, K);
+            decode_row(w + static_cast<size_t>(n + 1u) * K, w1, K);
+            decode_row(w + static_cast<size_t>(n + 2u) * K, w2, K);
+            decode_row(w + static_cast<size_t>(n + 3u) * K, w3, K);
+            for (uint32_t m = 0u; m < M; ++m) {
+                float d4[4];
+                dot_4x1_hybrid_f32(w0, w1, w2, w3, x + static_cast<size_t>(m) * K, K, d4);
+                float* ym = y + static_cast<size_t>(m) * N;
+                ym[n + 0u] = d4[0];
+                ym[n + 1u] = d4[1];
+                ym[n + 2u] = d4[2];
+                ym[n + 3u] = d4[3];
+            }
+        }
+        for (; n < n_end; ++n) {
+            decode_row(w + static_cast<size_t>(n) * K, w0, K);
+            for (uint32_t m = 0u; m < M; ++m) {
+                y[static_cast<size_t>(m) * N + n] = dot_f32(w0, x + static_cast<size_t>(m) * K, K);
+            }
+        }
+    };
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    if (parallel_ok && static_cast<size_t>(M) * N * K >= 131072u && N >= 16u && pool.num_threads() > 1) {
+        pool.parallel_for_min(N, 8u, run_rows);
+    } else {
+        run_rows(0u, N);
+    }
+    return err.load(std::memory_order_relaxed);
+}
+
 inline bool ple_type_geom(uint32_t gtype, uint32_t& blk_elems, uint32_t& blk_bytes) noexcept {
     switch (gtype) {
         case 0u:  blk_elems = 1u;   blk_bytes = 4u;   return true; // F32
@@ -289,16 +356,145 @@ inline bool ple_type_geom(uint32_t gtype, uint32_t& blk_elems, uint32_t& blk_byt
         case 2u:  blk_elems = 32u;  blk_bytes = 18u;  return true; // Q4_0
         case 8u:  blk_elems = 32u;  blk_bytes = 34u;  return true; // Q8_0
         case 12u: blk_elems = 256u; blk_bytes = 144u; return true; // Q4_K
+        case 13u: blk_elems = 256u; blk_bytes = 176u; return true; // Q5_K
         case 14u: blk_elems = 256u; blk_bytes = 210u; return true; // Q6_K
         case 16u: blk_elems = 256u; blk_bytes = 66u;  return true; // IQ2_XXS
         case 17u: blk_elems = 256u; blk_bytes = 74u;  return true; // IQ2_XS
         case 19u: blk_elems = 256u; blk_bytes = 50u;  return true; // IQ1_S
         case 20u: blk_elems = 32u;  blk_bytes = 18u;  return true; // IQ4_NL
         case 21u: blk_elems = 256u; blk_bytes = 110u; return true; // IQ3_S
+        case 22u: blk_elems = 256u; blk_bytes = 82u;  return true; // IQ2_S
         case 23u: blk_elems = 256u; blk_bytes = 136u; return true; // IQ4_XS
         case 30u: blk_elems = 1u;   blk_bytes = 2u;   return true; // BF16
+        case 40u: blk_elems = 32u;  blk_bytes = 18u;  return true; // NXQ4_H
+        case 41u: blk_elems = 32u;  blk_bytes = 10u;  return true; // NXQ2_H
+        case 43u: blk_elems = 32u;  blk_bytes = 10u;  return true; // NXQ2_E8
         default:  blk_elems = 0u;   blk_bytes = 0u;   return false;
     }
+}
+
+inline uint64_t weight_view_row_bytes_hybrid(int32_t qtype, uint32_t cols) noexcept {
+    if (cols == 0u) return 0ull;
+    switch (qtype) {
+        case 0:  return static_cast<uint64_t>(cols) * 4ull;
+        case 1:
+        case 30: return static_cast<uint64_t>(cols) * 2ull;
+        case NEXUS_QTYPE_IQ4_NL:
+            return ((cols % 32u) == 0u) ? (static_cast<uint64_t>(cols / 32u) * 18ull) : 0ull;
+        case NEXUS_QTYPE_Q4_0:
+        case NEXUS_QTYPE_Q8_0:
+        case NEXUS_QTYPE_Q4_K:
+        case NEXUS_QTYPE_Q5_K:
+        case NEXUS_QTYPE_Q6_K:
+        case NEXUS_QTYPE_IQ2_XXS:
+        case NEXUS_QTYPE_IQ2_XS:
+        case NEXUS_QTYPE_IQ1_S:
+        case NEXUS_QTYPE_IQ3_S:
+        case NEXUS_QTYPE_IQ2_S:
+        case NEXUS_QTYPE_IQ4_XS:
+        case NEXUS_QTYPE_NXQ4_H:
+        case NEXUS_QTYPE_NXQ2_H:
+        case NEXUS_QTYPE_NXQ2_E8:
+        case NEXUS_QTYPE_Q4_0_4X4: {
+            const uint64_t rb = nexus_quant_row_bytes(qtype, cols);
+            if (rb != 0ull) return rb;
+            uint32_t be = 0u, bb = 0u;
+            if (!ple_type_geom(static_cast<uint32_t>(qtype), be, bb) || (cols % be) != 0u) return 0ull;
+            return static_cast<uint64_t>(cols / be) * static_cast<uint64_t>(bb);
+        }
+        default:
+            return 0ull;
+    }
+}
+
+inline int32_t apply_weight_view_hybrid_f32(
+    const NexusWeightView& w,
+    const float* x_f32,
+    uint32_t M,
+    float* out_f32
+) {
+    if (!w.data || !x_f32 || !out_f32 || w.rows == 0u || w.cols == 0u || M == 0u) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    if (w.qtype == NEXUS_QTYPE_NXQ_MIX) {
+        if (w.nbytes == 0ull) return NEXUS_HYBRID_ERR_INVALID_ARG;
+        return nexus_nxq_mix_gemm_f32(
+            static_cast<const uint8_t*>(w.data), w.nbytes, x_f32, M, 0, w.outliers_or_null, nullptr, out_f32);
+    }
+    const uint64_t rb = weight_view_row_bytes_hybrid(w.qtype, w.cols);
+    if (w.nbytes > 0ull) {
+        uint64_t expected = 0ull;
+        if (rb == 0ull || !mul_u64_checked(static_cast<uint64_t>(w.rows), rb, expected) || w.nbytes < expected) {
+            return NEXUS_HYBRID_ERR_INVALID_ARG;
+        }
+    }
+    switch (w.qtype) {
+        case 0:
+            gemm_nt_f32(x_f32, M, w.cols, static_cast<const float*>(w.data), w.rows, out_f32, true);
+            return NEXUS_HYBRID_OK;
+        case 1:
+            return gemm_nt_f16_or_bf16_hybrid<false>(
+                x_f32, M, w.cols, static_cast<const uint16_t*>(w.data), w.rows, out_f32, true);
+        case 30:
+            return gemm_nt_f16_or_bf16_hybrid<true>(
+                x_f32, M, w.cols, static_cast<const uint16_t*>(w.data), w.rows, out_f32, true);
+        case NEXUS_QTYPE_NXQ4_H:
+            return nexus_nxq4_h_gemm_f32(
+                static_cast<const uint8_t*>(w.data), w.rows, w.cols, x_f32, M, 0, w.outliers_or_null, nullptr, out_f32);
+        case NEXUS_QTYPE_NXQ2_H:
+            return nexus_nxq2_h_gemm_f32(
+                static_cast<const uint8_t*>(w.data), w.rows, w.cols, x_f32, M, 0, w.outliers_or_null, nullptr, out_f32);
+        case NEXUS_QTYPE_NXQ2_E8:
+            return nexus_nxq2_e8_gemm_f32(
+                static_cast<const uint8_t*>(w.data), w.rows, w.cols, x_f32, M, 0, w.outliers_or_null, nullptr, out_f32);
+        case NEXUS_QTYPE_Q4_0:
+        case NEXUS_QTYPE_Q8_0:
+        case NEXUS_QTYPE_Q4_K:
+        case NEXUS_QTYPE_Q5_K:
+        case NEXUS_QTYPE_Q6_K:
+        case NEXUS_QTYPE_IQ2_XXS:
+        case NEXUS_QTYPE_IQ2_XS:
+        case NEXUS_QTYPE_IQ1_S:
+        case NEXUS_QTYPE_IQ4_NL:
+        case NEXUS_QTYPE_IQ3_S:
+        case NEXUS_QTYPE_IQ2_S:
+        case NEXUS_QTYPE_IQ4_XS:
+        case NEXUS_QTYPE_Q4_0_4X4:
+            return nexus_quant_gemm_f32(
+                w.qtype, static_cast<const uint8_t*>(w.data), w.rows, w.cols, x_f32, out_f32, M);
+        default:
+            return NEXUS_HYBRID_ERR_UNSUPPORTED;
+    }
+}
+
+inline int32_t decode_ple_row_f32(
+    uint32_t gt, const uint8_t* raw_ptr, uint32_t rb, uint32_t re, float* dst
+) noexcept {
+    if (gt == 0u) {
+        std::memcpy(dst, raw_ptr, rb);
+        return NEXUS_HYBRID_OK;
+    }
+    if (gt == 1u) {
+        for (uint32_t j = 0u; j < re; ++j) {
+            uint16_t bits = 0u;
+            std::memcpy(&bits, raw_ptr + static_cast<size_t>(j) * 2u, 2u);
+            dst[j] = fp16_bits_to_f32(bits);
+        }
+        return NEXUS_HYBRID_OK;
+    }
+    if (gt == 30u) {
+        for (uint32_t j = 0u; j < re; ++j) {
+            uint16_t bits = 0u;
+            std::memcpy(&bits, raw_ptr + static_cast<size_t>(j) * 2u, 2u);
+            dst[j] = bf16_bits_to_f32(bits);
+        }
+        return NEXUS_HYBRID_OK;
+    }
+    if (gt == NEXUS_QTYPE_IQ4_NL) {
+        return nexus_iq4_nl_dequant_f32(raw_ptr, 1u, re, dst);
+    }
+    const int32_t rc = nexus_quant_dequant_f32(static_cast<int32_t>(gt), raw_ptr, 1u, re, dst);
+    return (rc == 0) ? NEXUS_HYBRID_OK : NEXUS_HYBRID_ERR_UNSUPPORTED;
 }
 
 static constexpr int8_t kIq4NlLut[16] = {
@@ -316,6 +512,7 @@ struct ScoredIdx {
 struct NexusPleReader {
     nexus::io::NexusDirectFile file;
     uint64_t data_offset = 0ull;
+    uint64_t n_rows_u64 = 0ull;
     uint32_t n_rows = 0u;
     uint32_t row_elems = 0u;
     uint32_t ggml_type = 0u;
@@ -324,8 +521,8 @@ struct NexusPleReader {
     size_t max_slots = 0u;
 
     mutable std::mutex mu;
-    mutable std::list<std::pair<uint32_t, std::vector<uint8_t>>> lru_list;
-    mutable std::unordered_map<uint32_t, std::list<std::pair<uint32_t, std::vector<uint8_t>>>::iterator> lru_map;
+    mutable std::list<std::pair<uint64_t, std::vector<uint8_t>>> lru_list;
+    mutable std::unordered_map<uint64_t, std::list<std::pair<uint64_t, std::vector<uint8_t>>>::iterator> lru_map;
     mutable std::vector<uint8_t> scratch_row;
     mutable uint64_t cache_hits = 0ull;
     mutable uint64_t cache_misses = 0ull;
@@ -638,28 +835,27 @@ NEXUS_API int32_t nexus_iq4_nl_dequant_f32(
     return NEXUS_HYBRID_OK;
 }
 
-NEXUS_API NexusPleReader* nexus_ple_reader_open(
-    const char* path_utf8,
+NEXUS_API NexusPleReader* nexus_ple_reader_open_u64(
+    const char* shard_path_utf8,
     uint64_t data_offset,
-    uint32_t n_rows,
+    uint64_t n_rows,
     uint32_t row_elems,
     uint32_t ggml_type,
     uint64_t max_cache_bytes
 ) {
-    if (!path_utf8 || path_utf8[0] == '\0' || n_rows == 0u || row_elems == 0u) {
+    if (!shard_path_utf8 || shard_path_utf8[0] == '\0' || n_rows == 0ull || row_elems == 0u) {
         return nullptr;
     }
-    uint32_t be = 0u, bb = 0u;
-    if (!ple_type_geom(ggml_type, be, bb)) return nullptr;
-    if ((row_elems % be) != 0u) return nullptr;
-    const uint64_t rb64 = static_cast<uint64_t>(row_elems / be) * bb;
+    if (ggml_type == NEXUS_QTYPE_NXQ_MIX) return nullptr;
+    const uint64_t rb64 = weight_view_row_bytes_hybrid(static_cast<int32_t>(ggml_type), row_elems);
     if (rb64 == 0ull || rb64 > 0x7FFFFFFFull) return nullptr;
-    const uint64_t table_bytes = rb64 * static_cast<uint64_t>(n_rows);
+    uint64_t table_bytes = 0ull;
+    if (!mul_u64_checked(rb64, n_rows, table_bytes)) return nullptr;
 
     auto* reader = new (std::nothrow) NexusPleReader();
     if (!reader) return nullptr;
     std::string err;
-    if (!reader->file.open(std::string(path_utf8), false, &err)) {
+    if (!reader->file.open(std::string(shard_path_utf8), false, &err)) {
         delete reader;
         return nullptr;
     }
@@ -669,7 +865,10 @@ NEXUS_API NexusPleReader* nexus_ple_reader_open(
     }
 
     reader->data_offset = data_offset;
-    reader->n_rows = n_rows;
+    reader->n_rows_u64 = n_rows;
+    reader->n_rows = (n_rows <= static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)()))
+        ? static_cast<uint32_t>(n_rows)
+        : (std::numeric_limits<uint32_t>::max)();
     reader->row_elems = row_elems;
     reader->ggml_type = ggml_type;
     reader->row_bytes = static_cast<uint32_t>(rb64);
@@ -686,9 +885,21 @@ NEXUS_API NexusPleReader* nexus_ple_reader_open(
     return reader;
 }
 
-NEXUS_API int32_t nexus_ple_reader_read_rows_f32(
+NEXUS_API NexusPleReader* nexus_ple_reader_open(
+    const char* path_utf8,
+    uint64_t data_offset,
+    uint32_t n_rows,
+    uint32_t row_elems,
+    uint32_t ggml_type,
+    uint64_t max_cache_bytes
+) {
+    return nexus_ple_reader_open_u64(
+        path_utf8, data_offset, static_cast<uint64_t>(n_rows), row_elems, ggml_type, max_cache_bytes);
+}
+
+NEXUS_API int32_t nexus_ple_reader_read_rows_u64_f32(
     NexusPleReader* h,
-    const uint32_t* row_ids,
+    const uint64_t* row_ids,
     uint32_t count,
     float* out_f32
 ) {
@@ -701,71 +912,162 @@ NEXUS_API int32_t nexus_ple_reader_read_rows_f32(
     const uint32_t rb = h->row_bytes;
     const uint32_t re = h->row_elems;
     const uint32_t gt = h->ggml_type;
+    const uint64_t n_rows_u64 = h->n_rows_u64;
 
+    std::vector<std::pair<uint64_t, uint32_t>> misses;
+    try {
+        misses.reserve(count);
+    } catch (...) {
+        return NEXUS_HYBRID_ERR_OOM;
+    }
+
+    // Pass 1: validate bounds, serve LRU hits immediately, and collect misses.
     for (uint32_t i = 0u; i < count; ++i) {
-        const uint32_t rid = row_ids[i];
-        if (rid >= h->n_rows) return NEXUS_HYBRID_ERR_INVALID_ARG;
-
-        const uint8_t* raw_ptr = nullptr;
+        const uint64_t rid = row_ids[i];
+        if (rid >= n_rows_u64) return NEXUS_HYBRID_ERR_INVALID_ARG;
         auto it = h->lru_map.find(rid);
         if (it != h->lru_map.end()) {
             h->lru_list.splice(h->lru_list.begin(), h->lru_list, it->second);
-            raw_ptr = it->second->second.data();
+            const uint8_t* raw_ptr = it->second->second.data();
             ++h->cache_hits;
+            const int32_t rc = decode_ple_row_f32(gt, raw_ptr, rb, re, out_f32 + static_cast<size_t>(i) * re);
+            if (rc != NEXUS_HYBRID_OK) return rc;
         } else {
-            ++h->cache_misses;
-            const uint64_t off = h->data_offset + static_cast<uint64_t>(rid) * rb;
-            std::string err;
-            if (!h->file.read_at(off, h->scratch_row.data(), rb, &err)) {
-                return NEXUS_HYBRID_ERR_IO;
+            misses.emplace_back(rid, i);
+        }
+    }
+
+    if (misses.empty()) return NEXUS_HYBRID_OK;
+
+    // Sort misses by ascending row_id (file offset) to coalesce sequential disk reads.
+    std::sort(misses.begin(), misses.end(), [](const std::pair<uint64_t, uint32_t>& a, const std::pair<uint64_t, uint32_t>& b) noexcept {
+        if (a.first != b.first) return a.first < b.first;
+        return a.second < b.second;
+    });
+
+    constexpr uint64_t kMaxRunBytes = 4ull * 1024ull * 1024ull;
+    const uint32_t max_run_rows = (std::max)(1u, static_cast<uint32_t>(kMaxRunBytes / static_cast<uint64_t>(rb)));
+    size_t pos = 0u;
+    while (pos < misses.size()) {
+        const uint64_t run_start_rid = misses[pos].first;
+        uint64_t last_unique_rid = run_start_rid;
+        size_t run_end = pos + 1u;
+        uint32_t run_rows = 1u;
+        while (run_end < misses.size()) {
+            const uint64_t next_rid = misses[run_end].first;
+            if (next_rid == last_unique_rid) {
+                ++run_end;
+            } else if (next_rid == last_unique_rid + 1ull && run_rows < max_run_rows) {
+                last_unique_rid = next_rid;
+                ++run_rows;
+                ++run_end;
+            } else {
+                break;
             }
-            h->disk_bytes_read += rb;
-            raw_ptr = h->scratch_row.data();
-            if (h->max_slots > 0u) {
-                try {
-                    if (h->lru_list.size() >= h->max_slots) {
-                        auto& back = h->lru_list.back();
-                        h->lru_map.erase(back.first);
-                        h->ram_bytes_current = (h->ram_bytes_current >= rb)
-                            ? (h->ram_bytes_current - rb)
-                            : 0ull;
-                        h->lru_list.pop_back();
-                    }
-                    h->lru_list.emplace_front(rid, h->scratch_row);
-                    h->lru_map[rid] = h->lru_list.begin();
-                    h->ram_bytes_current += rb;
-                    raw_ptr = h->lru_list.front().second.data();
-                } catch (...) {
-                    // Best-effort cache fill; still decode directly from scratch_row.
-                    raw_ptr = h->scratch_row.data();
+        }
+
+        const size_t desired_bytes = static_cast<size_t>(run_rows) * static_cast<size_t>(rb);
+        if (h->scratch_row.size() < desired_bytes) {
+            try {
+                h->scratch_row.resize(desired_bytes);
+            } catch (...) {
+                run_rows = 1u;
+                run_end = pos + 1u;
+                while (run_end < misses.size() && misses[run_end].first == run_start_rid) {
+                    ++run_end;
                 }
             }
         }
 
-        float* dst = out_f32 + static_cast<size_t>(i) * re;
-        if (gt == 0u) {
-            std::memcpy(dst, raw_ptr, rb);
-        } else if (gt == 1u) {
-            for (uint32_t j = 0u; j < re; ++j) {
-                uint16_t bits = 0u;
-                std::memcpy(&bits, raw_ptr + static_cast<size_t>(j) * 2u, 2u);
-                dst[j] = fp16_bits_to_f32(bits);
-            }
-        } else if (gt == 30u) {
-            for (uint32_t j = 0u; j < re; ++j) {
-                uint16_t bits = 0u;
-                std::memcpy(&bits, raw_ptr + static_cast<size_t>(j) * 2u, 2u);
-                dst[j] = bf16_bits_to_f32(bits);
-            }
-        } else if (gt == 20u) {
-            const int32_t rc = nexus_iq4_nl_dequant_f32(raw_ptr, 1u, re, dst);
-            if (rc != 0) return rc;
-        } else {
-            const int32_t rc = nexus_quant_dequant_f32(static_cast<int32_t>(gt), raw_ptr, 1u, re, dst);
-            if (rc != 0) return NEXUS_HYBRID_ERR_UNSUPPORTED;
+        const size_t actual_bytes = static_cast<size_t>(run_rows) * static_cast<size_t>(rb);
+        const uint64_t off = h->data_offset + run_start_rid * static_cast<uint64_t>(rb);
+        std::string err;
+        if (!h->file.read_at(off, h->scratch_row.data(), actual_bytes, &err)) {
+            return NEXUS_HYBRID_ERR_IO;
         }
+        h->disk_bytes_read += static_cast<uint64_t>(actual_bytes);
+
+        bool has_prev = false;
+        uint64_t prev_rid = 0ull;
+        for (size_t k = pos; k < run_end; ++k) {
+            const uint64_t rid = misses[k].first;
+            const uint32_t out_slot = misses[k].second;
+            const uint8_t* raw_ptr = h->scratch_row.data() + static_cast<size_t>(rid - run_start_rid) * static_cast<size_t>(rb);
+            const int32_t rc = decode_ple_row_f32(gt, raw_ptr, rb, re, out_f32 + static_cast<size_t>(out_slot) * re);
+            if (rc != NEXUS_HYBRID_OK) return rc;
+
+            if (!has_prev || rid != prev_rid) {
+                ++h->cache_misses;
+                has_prev = true;
+                prev_rid = rid;
+                if (h->max_slots > 0u) {
+                    try {
+                        auto existing = h->lru_map.find(rid);
+                        if (existing != h->lru_map.end()) {
+                            h->lru_list.splice(h->lru_list.begin(), h->lru_list, existing->second);
+                        } else {
+                            if (h->lru_list.size() >= h->max_slots) {
+                                const uint64_t evict_rid = h->lru_list.back().first;
+                                h->lru_map.erase(evict_rid);
+                                h->ram_bytes_current = (h->ram_bytes_current >= rb)
+                                    ? (h->ram_bytes_current - rb)
+                                    : 0ull;
+                                h->lru_list.pop_back();
+                            }
+                            std::vector<uint8_t> row_copy(raw_ptr, raw_ptr + rb);
+                            h->lru_list.emplace_front(rid, std::move(row_copy));
+                            try {
+                                h->lru_map[rid] = h->lru_list.begin();
+                                h->ram_bytes_current += rb;
+                            } catch (...) {
+                                h->lru_list.pop_front();
+                                throw;
+                            }
+                        }
+                    } catch (...) {
+                        // Best-effort cache fill; output row is already decoded.
+                    }
+                }
+            } else {
+                ++h->cache_hits;
+                if (h->max_slots > 0u) {
+                    auto existing = h->lru_map.find(rid);
+                    if (existing != h->lru_map.end()) {
+                        h->lru_list.splice(h->lru_list.begin(), h->lru_list, existing->second);
+                    }
+                }
+            }
+        }
+        pos = run_end;
     }
     return NEXUS_HYBRID_OK;
+}
+
+NEXUS_API int32_t nexus_ple_reader_read_rows_f32(
+    NexusPleReader* h,
+    const uint32_t* row_ids,
+    uint32_t count,
+    float* out_f32
+) {
+    if (!h || (!row_ids && count > 0u) || (!out_f32 && count > 0u)) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    if (count == 0u) return NEXUS_HYBRID_OK;
+    uint64_t stack_ids[64];
+    std::vector<uint64_t> heap_ids;
+    uint64_t* ids = stack_ids;
+    if (count > 64u) {
+        try {
+            heap_ids.resize(count);
+            ids = heap_ids.data();
+        } catch (...) {
+            return NEXUS_HYBRID_ERR_OOM;
+        }
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        ids[i] = static_cast<uint64_t>(row_ids[i]);
+    }
+    return nexus_ple_reader_read_rows_u64_f32(h, ids, count, out_f32);
 }
 
 NEXUS_API void nexus_ple_reader_stats(
@@ -1481,6 +1783,786 @@ NEXUS_API int32_t nexus_moe_ffn_f32(
         }
     }
 
+    return NEXUS_HYBRID_OK;
+}
+
+/* ============================================================================
+ * 6. NEXUS v50.0 APEX: Low-Rank Dynamic HC, Quantized 3D MoE & N-gram PLE
+ * ============================================================================ */
+
+NEXUS_API int32_t nexus_hc_lowrank_project_f32(
+    const float* streams_tcd,
+    const NexusHcLowRankDesc* desc,
+    uint32_t T,
+    float* out_alpha_tc,
+    float* out_beta_tc,
+    float* out_hres_tcc
+) {
+    if (!streams_tcd || !desc || !out_alpha_tc || !out_beta_tc || !out_hres_tcc || T == 0u) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    const uint32_t C = desc->streams;
+    const uint32_t D = desc->hidden_dim;
+    const uint32_t R = desc->rank;
+    if (C == 0u || D == 0u || R == 0u) return NEXUS_HYBRID_ERR_INVALID_ARG;
+    uint64_t cc64 = 0ull;
+    if (!mul_u64_checked(static_cast<uint64_t>(C), static_cast<uint64_t>(C), cc64) ||
+        cc64 > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    const uint32_t CC = static_cast<uint32_t>(cc64);
+    if (!desc->w_down.data || desc->w_down.rows != R || desc->w_down.cols != D) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    if (desc->w_up_alpha.data && (desc->w_up_alpha.rows != C || desc->w_up_alpha.cols != R)) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    if (desc->w_up_beta.data && (desc->w_up_beta.rows != C || desc->w_up_beta.cols != R)) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    if (desc->w_up_hres.data && (desc->w_up_hres.rows != CC || desc->w_up_hres.cols != R)) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+
+    const size_t cd = static_cast<size_t>(C) * D;
+    const float inv_c = 1.0f / static_cast<float>(C);
+    const float inv_d = 1.0f / static_cast<float>(D);
+    constexpr float kDescRmsEps = 1e-6f;
+
+    std::vector<float> s_bar;
+    std::vector<float> z_tr;
+    try {
+        s_bar.resize(static_cast<size_t>(T) * D);
+        z_tr.resize(static_cast<size_t>(T) * R);
+    } catch (...) {
+        return NEXUS_HYBRID_ERR_OOM;
+    }
+
+    auto pool_norm_t = [streams_tcd, &s_bar, C, D, cd, inv_c, inv_d](uint32_t t_beg, uint32_t t_end) noexcept {
+        for (uint32_t t = t_beg; t < t_end; ++t) {
+            const float* s_t = streams_tcd + static_cast<size_t>(t) * cd;
+            float* b_t = s_bar.data() + static_cast<size_t>(t) * D;
+            double sum_sq = 0.0;
+            uint32_t d = 0u;
+#if NEXUS_HYBRID_HAS_AVX2
+            const __m256 vic = _mm256_set1_ps(inv_c);
+            __m256 sq_acc = _mm256_setzero_ps();
+            for (; d + 8u <= D; d += 8u) {
+                __m256 v = _mm256_loadu_ps(s_t + d);
+                for (uint32_t c = 1u; c < C; ++c) {
+                    v = _mm256_add_ps(v, _mm256_loadu_ps(s_t + static_cast<size_t>(c) * D + d));
+                }
+                v = _mm256_mul_ps(v, vic);
+                _mm256_storeu_ps(b_t + d, v);
+                sq_acc = _mm256_fmadd_ps(v, v, sq_acc);
+            }
+            __m128 lo = _mm_add_ps(_mm256_castps256_ps128(sq_acc), _mm256_extractf128_ps(sq_acc, 1));
+            lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+            lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+            sum_sq = static_cast<double>(_mm_cvtss_f32(lo));
+#elif NEXUS_HYBRID_HAS_NEON
+            const float32x4_t vic = vdupq_n_f32(inv_c);
+            float32x4_t sq_acc = vdupq_n_f32(0.0f);
+            for (; d + 4u <= D; d += 4u) {
+                float32x4_t v = vld1q_f32(s_t + d);
+                for (uint32_t c = 1u; c < C; ++c) {
+                    v = vaddq_f32(v, vld1q_f32(s_t + static_cast<size_t>(c) * D + d));
+                }
+                v = vmulq_f32(v, vic);
+                vst1q_f32(b_t + d, v);
+                sq_acc = vfmaq_f32(sq_acc, v, v);
+            }
+            sum_sq = static_cast<double>(vaddvq_f32(sq_acc));
+#endif
+            for (; d < D; ++d) {
+                float v = s_t[d];
+                for (uint32_t c = 1u; c < C; ++c) {
+                    v += s_t[static_cast<size_t>(c) * D + d];
+                }
+                v *= inv_c;
+                b_t[d] = v;
+                sum_sq += static_cast<double>(v) * static_cast<double>(v);
+            }
+            const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sum_sq) * inv_d + kDescRmsEps);
+            uint32_t k = 0u;
+#if NEXUS_HYBRID_HAS_AVX2
+            const __m256 vinv = _mm256_set1_ps(inv_rms);
+            for (; k + 8u <= D; k += 8u) {
+                _mm256_storeu_ps(b_t + k, _mm256_mul_ps(_mm256_loadu_ps(b_t + k), vinv));
+            }
+#elif NEXUS_HYBRID_HAS_NEON
+            const float32x4_t vinv = vdupq_n_f32(inv_rms);
+            for (; k + 4u <= D; k += 4u) {
+                vst1q_f32(b_t + k, vmulq_f32(vld1q_f32(b_t + k), vinv));
+            }
+#endif
+            for (; k < D; ++k) b_t[k] *= inv_rms;
+        }
+    };
+
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    if (T > 1u && static_cast<size_t>(T) * cd >= 65536u && pool.num_threads() > 1) {
+        pool.parallel_for_min(T, 1u, pool_norm_t);
+    } else {
+        pool_norm_t(0u, T);
+    }
+
+    int32_t rc = apply_weight_view_hybrid_f32(desc->w_down, s_bar.data(), T, z_tr.data());
+    if (rc != NEXUS_HYBRID_OK) return rc;
+
+    for (uint32_t t = 0u; t < T; ++t) {
+        float* a_t = out_alpha_tc + static_cast<size_t>(t) * C;
+        float* b_t = out_beta_tc + static_cast<size_t>(t) * C;
+        float* h_t = out_hres_tcc + static_cast<size_t>(t) * CC;
+        for (uint32_t c = 0u; c < C; ++c) {
+            a_t[c] = desc->static_alpha_or_null ? desc->static_alpha_or_null[c] : inv_c;
+            b_t[c] = desc->static_beta_or_null  ? desc->static_beta_or_null[c]  : 1.0f;
+        }
+        if (desc->static_hres_or_null) {
+            std::memcpy(h_t, desc->static_hres_or_null, static_cast<size_t>(CC) * sizeof(float));
+        } else {
+            std::memset(h_t, 0, static_cast<size_t>(CC) * sizeof(float));
+            for (uint32_t c = 0u; c < C; ++c) h_t[static_cast<size_t>(c) * C + c] = 1.0f;
+        }
+    }
+
+    std::vector<float> delta;
+    if (desc->w_up_alpha.data) {
+        try { delta.resize(static_cast<size_t>(T) * C); } catch (...) { return NEXUS_HYBRID_ERR_OOM; }
+        rc = apply_weight_view_hybrid_f32(desc->w_up_alpha, z_tr.data(), T, delta.data());
+        if (rc != NEXUS_HYBRID_OK) return rc;
+        for (uint32_t t = 0u; t < T; ++t) {
+            float* a_t = out_alpha_tc + static_cast<size_t>(t) * C;
+            const float* d_t = delta.data() + static_cast<size_t>(t) * C;
+            for (uint32_t c = 0u; c < C; ++c) {
+                const float bias = desc->bias_alpha_or_null ? desc->bias_alpha_or_null[c] : 0.0f;
+                a_t[c] += desc->alpha_scale * d_t[c] + bias;
+            }
+        }
+    }
+    if (desc->w_up_beta.data) {
+        try { delta.resize(static_cast<size_t>(T) * C); } catch (...) { return NEXUS_HYBRID_ERR_OOM; }
+        rc = apply_weight_view_hybrid_f32(desc->w_up_beta, z_tr.data(), T, delta.data());
+        if (rc != NEXUS_HYBRID_OK) return rc;
+        for (uint32_t t = 0u; t < T; ++t) {
+            float* b_t = out_beta_tc + static_cast<size_t>(t) * C;
+            const float* d_t = delta.data() + static_cast<size_t>(t) * C;
+            for (uint32_t c = 0u; c < C; ++c) {
+                const float bias = desc->bias_beta_or_null ? desc->bias_beta_or_null[c] : 0.0f;
+                b_t[c] += desc->beta_scale * d_t[c] + bias;
+            }
+        }
+    }
+    if (desc->w_up_hres.data) {
+        try { delta.resize(static_cast<size_t>(T) * CC); } catch (...) { return NEXUS_HYBRID_ERR_OOM; }
+        rc = apply_weight_view_hybrid_f32(desc->w_up_hres, z_tr.data(), T, delta.data());
+        if (rc != NEXUS_HYBRID_OK) return rc;
+        for (uint32_t t = 0u; t < T; ++t) {
+            float* h_t = out_hres_tcc + static_cast<size_t>(t) * CC;
+            const float* d_t = delta.data() + static_cast<size_t>(t) * CC;
+            for (uint32_t j = 0u; j < CC; ++j) {
+                const float bias = desc->bias_hres_or_null ? desc->bias_hres_or_null[j] : 0.0f;
+                h_t[j] += desc->res_scale * d_t[j] + bias;
+            }
+        }
+    }
+
+    if (desc->apply_sinkhorn != 0) {
+        const uint32_t sk_iters = (desc->sinkhorn_iters != 0u) ? desc->sinkhorn_iters : 10u;
+        rc = nexus_hc_sinkhorn_f32(out_hres_tcc, out_hres_tcc, T, C, sk_iters);
+        if (rc != NEXUS_HYBRID_OK) return rc;
+    }
+    return NEXUS_HYBRID_OK;
+}
+
+NEXUS_API int32_t nexus_hc_lowrank_step_f32(
+    const float* streams_tcd,
+    const float* sub_out_td,
+    const NexusHcLowRankDesc* desc,
+    const float* norm_w_or_null,
+    float rms_eps,
+    uint32_t T,
+    int32_t phase,
+    float* out_buf,
+    float* out_mean_or_null
+) {
+    if (!streams_tcd || !desc || !out_buf || T == 0u || (phase != 0 && phase != 1)) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    if (phase == 1 && !sub_out_td) return NEXUS_HYBRID_ERR_INVALID_ARG;
+    const uint32_t C = desc->streams;
+    const uint32_t D = desc->hidden_dim;
+    if (C == 0u || D == 0u) return NEXUS_HYBRID_ERR_INVALID_ARG;
+    uint64_t cc64 = 0ull;
+    if (!mul_u64_checked(static_cast<uint64_t>(C), static_cast<uint64_t>(C), cc64) ||
+        cc64 > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    const size_t cc = static_cast<size_t>(cc64);
+    const size_t cd = static_cast<size_t>(C) * D;
+
+    std::vector<float> alpha_tc, beta_tc, hres_tcc;
+    try {
+        alpha_tc.resize(static_cast<size_t>(T) * C);
+        beta_tc.resize(static_cast<size_t>(T) * C);
+        hres_tcc.resize(static_cast<size_t>(T) * cc);
+    } catch (...) {
+        return NEXUS_HYBRID_ERR_OOM;
+    }
+
+    const int32_t prc = nexus_hc_lowrank_project_f32(
+        streams_tcd, desc, T, alpha_tc.data(), beta_tc.data(), hres_tcc.data());
+    if (prc != NEXUS_HYBRID_OK) return prc;
+
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    if (phase == 0) {
+        const float inv_d = 1.0f / static_cast<float>(D);
+        auto run_pre = [&](uint32_t t_beg, uint32_t t_end) noexcept {
+            for (uint32_t t = t_beg; t < t_end; ++t) {
+                const float* s_t = streams_tcd + static_cast<size_t>(t) * cd;
+                const float* a_t = alpha_tc.data() + static_cast<size_t>(t) * C;
+                float* o_t = out_buf + static_cast<size_t>(t) * D;
+                double sum_sq = 0.0;
+                uint32_t d = 0u;
+#if NEXUS_HYBRID_HAS_AVX2
+                __m256 sq_acc = _mm256_setzero_ps();
+                for (; d + 8u <= D; d += 8u) {
+                    __m256 v = _mm256_mul_ps(_mm256_set1_ps(a_t[0]), _mm256_loadu_ps(s_t + d));
+                    for (uint32_t c = 1u; c < C; ++c) {
+                        v = _mm256_fmadd_ps(_mm256_set1_ps(a_t[c]), _mm256_loadu_ps(s_t + static_cast<size_t>(c) * D + d), v);
+                    }
+                    _mm256_storeu_ps(o_t + d, v);
+                    sq_acc = _mm256_fmadd_ps(v, v, sq_acc);
+                }
+                __m128 lo = _mm_add_ps(_mm256_castps256_ps128(sq_acc), _mm256_extractf128_ps(sq_acc, 1));
+                lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+                lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+                sum_sq = static_cast<double>(_mm_cvtss_f32(lo));
+#elif NEXUS_HYBRID_HAS_NEON
+                float32x4_t sq_acc = vdupq_n_f32(0.0f);
+                for (; d + 4u <= D; d += 4u) {
+                    float32x4_t v = vmulq_n_f32(vld1q_f32(s_t + d), a_t[0]);
+                    for (uint32_t c = 1u; c < C; ++c) {
+                        v = vfmaq_f32(v, vdupq_n_f32(a_t[c]), vld1q_f32(s_t + static_cast<size_t>(c) * D + d));
+                    }
+                    vst1q_f32(o_t + d, v);
+                    sq_acc = vfmaq_f32(sq_acc, v, v);
+                }
+                sum_sq = static_cast<double>(vaddvq_f32(sq_acc));
+#endif
+                for (; d < D; ++d) {
+                    float v = a_t[0] * s_t[d];
+                    for (uint32_t c = 1u; c < C; ++c) {
+                        v += a_t[c] * s_t[static_cast<size_t>(c) * D + d];
+                    }
+                    o_t[d] = v;
+                    sum_sq += static_cast<double>(v) * static_cast<double>(v);
+                }
+                const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sum_sq) * inv_d + rms_eps);
+                uint32_t k = 0u;
+                if (norm_w_or_null) {
+#if NEXUS_HYBRID_HAS_AVX2
+                    const __m256 vinv = _mm256_set1_ps(inv_rms);
+                    for (; k + 8u <= D; k += 8u) {
+                        const __m256 vo = _mm256_loadu_ps(o_t + k);
+                        const __m256 vw = _mm256_loadu_ps(norm_w_or_null + k);
+                        _mm256_storeu_ps(o_t + k, _mm256_mul_ps(_mm256_mul_ps(vo, vinv), vw));
+                    }
+#elif NEXUS_HYBRID_HAS_NEON
+                    const float32x4_t vinv = vdupq_n_f32(inv_rms);
+                    for (; k + 4u <= D; k += 4u) {
+                        vst1q_f32(o_t + k, vmulq_f32(vmulq_f32(vld1q_f32(o_t + k), vinv), vld1q_f32(norm_w_or_null + k)));
+                    }
+#endif
+                    for (; k < D; ++k) o_t[k] = (o_t[k] * inv_rms) * norm_w_or_null[k];
+                } else {
+#if NEXUS_HYBRID_HAS_AVX2
+                    const __m256 vinv = _mm256_set1_ps(inv_rms);
+                    for (; k + 8u <= D; k += 8u) {
+                        _mm256_storeu_ps(o_t + k, _mm256_mul_ps(_mm256_loadu_ps(o_t + k), vinv));
+                    }
+#elif NEXUS_HYBRID_HAS_NEON
+                    const float32x4_t vinv = vdupq_n_f32(inv_rms);
+                    for (; k + 4u <= D; k += 4u) {
+                        vst1q_f32(o_t + k, vmulq_f32(vld1q_f32(o_t + k), vinv));
+                    }
+#endif
+                    for (; k < D; ++k) o_t[k] *= inv_rms;
+                }
+            }
+        };
+        if (T > 1u && static_cast<size_t>(T) * cd >= 65536u && pool.num_threads() > 1) {
+            pool.parallel_for_min(T, 1u, run_pre);
+        } else {
+            run_pre(0u, T);
+        }
+        return NEXUS_HYBRID_OK;
+    }
+
+    // phase == 1: post_mix (in-place safe when out_buf == streams_tcd)
+    const bool in_place = (out_buf == streams_tcd);
+    const float inv_c = 1.0f / static_cast<float>(C);
+    std::atomic<int32_t> oom_err{NEXUS_HYBRID_OK};
+    auto run_post = [&](uint32_t t_beg, uint32_t t_end) {
+        thread_local std::vector<float> tl_tmp;
+        if (in_place && tl_tmp.size() < cd) {
+            try {
+                tl_tmp.resize(cd);
+            } catch (...) {
+                oom_err.store(NEXUS_HYBRID_ERR_OOM, std::memory_order_relaxed);
+                return;
+            }
+        }
+        for (uint32_t t = t_beg; t < t_end; ++t) {
+            const float* s_t = streams_tcd + static_cast<size_t>(t) * cd;
+            const float* sub_t = sub_out_td + static_cast<size_t>(t) * D;
+            const float* b_t = beta_tc.data() + static_cast<size_t>(t) * C;
+            const float* hr_t = hres_tcc.data() + static_cast<size_t>(t) * cc;
+            float* dst_t = in_place ? tl_tmp.data() : (out_buf + static_cast<size_t>(t) * cd);
+            float* mean_t = out_mean_or_null ? (out_mean_or_null + static_cast<size_t>(t) * D) : nullptr;
+            if (mean_t) {
+                std::memset(mean_t, 0, static_cast<size_t>(D) * sizeof(float));
+            }
+            for (uint32_t cp = 0u; cp < C; ++cp) {
+                float* out_row = dst_t + static_cast<size_t>(cp) * D;
+                const float bcp = b_t[cp];
+                const float* hr_row = hr_t + static_cast<size_t>(cp) * C;
+                uint32_t d = 0u;
+#if NEXUS_HYBRID_HAS_AVX2
+                const __m256 vb = _mm256_set1_ps(bcp);
+                for (; d + 8u <= D; d += 8u) {
+                    __m256 v = _mm256_mul_ps(vb, _mm256_loadu_ps(sub_t + d));
+                    for (uint32_t c = 0u; c < C; ++c) {
+                        v = _mm256_fmadd_ps(_mm256_set1_ps(hr_row[c]), _mm256_loadu_ps(s_t + static_cast<size_t>(c) * D + d), v);
+                    }
+                    _mm256_storeu_ps(out_row + d, v);
+                    if (mean_t) {
+                        _mm256_storeu_ps(mean_t + d, _mm256_add_ps(_mm256_loadu_ps(mean_t + d), v));
+                    }
+                }
+#elif NEXUS_HYBRID_HAS_NEON
+                const float32x4_t vb = vdupq_n_f32(bcp);
+                for (; d + 4u <= D; d += 4u) {
+                    float32x4_t v = vmulq_f32(vb, vld1q_f32(sub_t + d));
+                    for (uint32_t c = 0u; c < C; ++c) {
+                        v = vfmaq_f32(v, vdupq_n_f32(hr_row[c]), vld1q_f32(s_t + static_cast<size_t>(c) * D + d));
+                    }
+                    vst1q_f32(out_row + d, v);
+                    if (mean_t) {
+                        vst1q_f32(mean_t + d, vaddq_f32(vld1q_f32(mean_t + d), v));
+                    }
+                }
+#endif
+                for (; d < D; ++d) {
+                    float v = bcp * sub_t[d];
+                    for (uint32_t c = 0u; c < C; ++c) {
+                        v += hr_row[c] * s_t[static_cast<size_t>(c) * D + d];
+                    }
+                    out_row[d] = v;
+                    if (mean_t) mean_t[d] += v;
+                }
+            }
+            if (mean_t) {
+                uint32_t d = 0u;
+#if NEXUS_HYBRID_HAS_AVX2
+                const __m256 vic = _mm256_set1_ps(inv_c);
+                for (; d + 8u <= D; d += 8u) {
+                    _mm256_storeu_ps(mean_t + d, _mm256_mul_ps(_mm256_loadu_ps(mean_t + d), vic));
+                }
+#elif NEXUS_HYBRID_HAS_NEON
+                const float32x4_t vic = vdupq_n_f32(inv_c);
+                for (; d + 4u <= D; d += 4u) {
+                    vst1q_f32(mean_t + d, vmulq_f32(vld1q_f32(mean_t + d), vic));
+                }
+#endif
+                for (; d < D; ++d) mean_t[d] *= inv_c;
+            }
+            if (in_place) {
+                std::memcpy(out_buf + static_cast<size_t>(t) * cd, tl_tmp.data(), cd * sizeof(float));
+            }
+        }
+    };
+    if (T > 1u && static_cast<size_t>(T) * cd >= 65536u && pool.num_threads() > 1) {
+        pool.parallel_for_min(T, 1u, run_post);
+    } else {
+        run_post(0u, T);
+    }
+    return oom_err.load(std::memory_order_relaxed);
+}
+
+NEXUS_API int32_t nexus_moe_ffn_quant_f32(
+    const float* x_th,
+    uint32_t T,
+    uint32_t H,
+    const NexusMoeQuantDesc* desc,
+    float* out_th
+) {
+    if (!x_th || !desc || !out_th || T == 0u || H == 0u) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    const uint32_t E = desc->num_experts;
+    const uint32_t I = desc->inter_dim;
+    if (E == 0u || I == 0u) return NEXUS_HYBRID_ERR_INVALID_ARG;
+    if (!desc->w_router.data || !desc->w_gate_exps.data || !desc->w_down_exps.data) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    if (desc->fused_gate_up == 0 && !desc->w_up_exps.data) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    if (desc->w_router.rows != E || desc->w_router.cols != H) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    const uint32_t expected_gate_rows = (desc->fused_gate_up != 0) ? (2u * I) : I;
+    if (desc->fused_gate_up != 0 && I > ((std::numeric_limits<uint32_t>::max)() / 2u)) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    if (desc->w_gate_exps.rows != expected_gate_rows || desc->w_gate_exps.cols != H) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    if (desc->w_gate_exps.num_experts != 0u && desc->w_gate_exps.num_experts < E) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    if (desc->fused_gate_up == 0) {
+        if (desc->w_up_exps.rows != I || desc->w_up_exps.cols != H) {
+            return NEXUS_HYBRID_ERR_INVALID_ARG;
+        }
+        if (desc->w_up_exps.num_experts != 0u && desc->w_up_exps.num_experts < E) {
+            return NEXUS_HYBRID_ERR_INVALID_ARG;
+        }
+    }
+    if (desc->w_down_exps.rows != H || desc->w_down_exps.cols != I) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    if (desc->w_down_exps.num_experts != 0u && desc->w_down_exps.num_experts < E) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+
+    auto resolve_stride = [](const NexusWeight3DView& w3d, uint64_t& out_stride) noexcept -> bool {
+        if (w3d.expert_stride_bytes != 0ull) {
+            out_stride = w3d.expert_stride_bytes;
+            return true;
+        }
+        if (w3d.qtype == NEXUS_QTYPE_NXQ_MIX) return false;
+        const uint64_t rb = weight_view_row_bytes_hybrid(w3d.qtype, w3d.cols);
+        if (rb == 0ull) return false;
+        return mul_u64_checked(static_cast<uint64_t>(w3d.rows), rb, out_stride) && out_stride > 0ull;
+    };
+    auto make_expert_view = [](const NexusWeight3DView& w3d, uint32_t e, uint64_t stride, NexusWeightView& out_wv) noexcept -> bool {
+        uint64_t off = 0ull, end_off = 0ull;
+        if (!mul_u64_checked(static_cast<uint64_t>(e), stride, off) ||
+            !mul_u64_checked(static_cast<uint64_t>(e) + 1ull, stride, end_off)) {
+            return false;
+        }
+        if (w3d.nbytes > 0ull && end_off > w3d.nbytes) return false;
+        out_wv.qtype = w3d.qtype;
+        out_wv.rows = w3d.rows;
+        out_wv.cols = w3d.cols;
+        out_wv.data = static_cast<const uint8_t*>(w3d.data) + off;
+        out_wv.nbytes = stride;
+        out_wv.outliers_or_null = nullptr;
+        return true;
+    };
+
+    uint64_t gate_stride = 0ull, up_stride = 0ull, down_stride = 0ull;
+    if (!resolve_stride(desc->w_gate_exps, gate_stride) ||
+        !resolve_stride(desc->w_down_exps, down_stride) ||
+        (desc->fused_gate_up == 0 && !resolve_stride(desc->w_up_exps, up_stride))) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+
+    const uint32_t k = (std::max)(1u, (std::min)(desc->top_k, E));
+    const float routed_scale = (desc->routed_scaling_factor > 0.0f) ? desc->routed_scaling_factor : 1.0f;
+    const size_t tk = static_cast<size_t>(T) * k;
+
+    std::vector<float> logits, probs, tok_wts, top_w;
+    std::vector<ScoredIdx> cands;
+    std::vector<uint32_t> tok_counts, tok_offsets, exp_cursor, tok_ids;
+    std::vector<int32_t> top_idx;
+    try {
+        logits.resize(static_cast<size_t>(T) * E);
+        probs.resize(E);
+        cands.resize(E);
+        tok_counts.assign(E, 0u);
+        tok_offsets.resize(static_cast<size_t>(E) + 1u);
+        exp_cursor.resize(E);
+        top_idx.resize(tk);
+        top_w.resize(tk);
+        tok_ids.resize(tk);
+        tok_wts.resize(tk);
+    } catch (...) {
+        return NEXUS_HYBRID_ERR_OOM;
+    }
+
+    int32_t rc = apply_weight_view_hybrid_f32(desc->w_router, x_th, T, logits.data());
+    if (rc != NEXUS_HYBRID_OK) return rc;
+
+    auto cmp = [](const ScoredIdx& a, const ScoredIdx& b) noexcept {
+        if (a.score != b.score) return a.score > b.score;
+        return a.idx < b.idx;
+    };
+    for (uint32_t t = 0u; t < T; ++t) {
+        float* lt = logits.data() + static_cast<size_t>(t) * E;
+        if (desc->router_bias_or_null) {
+            for (uint32_t e = 0u; e < E; ++e) lt[e] += desc->router_bias_or_null[e];
+        }
+        if (desc->use_sigmoid_router != 0) {
+            for (uint32_t e = 0u; e < E; ++e) {
+                const float p = sigmoid_hybrid_f32(lt[e]);
+                cands[e] = ScoredIdx{p, static_cast<int32_t>(e)};
+            }
+        } else {
+            float max_l = -std::numeric_limits<float>::infinity();
+            for (uint32_t e = 0u; e < E; ++e) {
+                if (lt[e] > max_l) max_l = lt[e];
+            }
+            if (!std::isfinite(max_l)) max_l = 0.0f;
+            float sum_p = 0.0f;
+            for (uint32_t e = 0u; e < E; ++e) {
+                const float p = std::exp((std::max)(-60.0f, (std::min)(0.0f, lt[e] - max_l)));
+                probs[e] = p;
+                sum_p += p;
+            }
+            const float inv_p = (sum_p > 0.0f) ? (1.0f / sum_p) : (1.0f / static_cast<float>(E));
+            for (uint32_t e = 0u; e < E; ++e) {
+                cands[e] = ScoredIdx{probs[e] * inv_p, static_cast<int32_t>(e)};
+            }
+        }
+        if (k < E) {
+            std::nth_element(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(), cmp);
+        }
+        std::sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cmp);
+        float wsum = 0.0f;
+        for (uint32_t s = 0u; s < k; ++s) {
+            top_idx[static_cast<size_t>(t) * k + s] = cands[s].idx;
+            top_w[static_cast<size_t>(t) * k + s] = cands[s].score;
+            tok_counts[static_cast<size_t>(cands[s].idx)] += 1u;
+            wsum += cands[s].score;
+        }
+        const float norm_factor = (desc->norm_topk_prob != 0 && wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
+        const float wt_scale = norm_factor * routed_scale;
+        for (uint32_t s = 0u; s < k; ++s) {
+            tok_wts[static_cast<size_t>(t) * k + s] = top_w[static_cast<size_t>(t) * k + s] * wt_scale;
+        }
+    }
+
+    tok_offsets[0] = 0u;
+    for (uint32_t e = 0u; e < E; ++e) {
+        tok_offsets[static_cast<size_t>(e) + 1u] = tok_offsets[e] + tok_counts[e];
+        exp_cursor[e] = tok_offsets[e];
+    }
+    std::vector<float> grouped_wts;
+    try {
+        grouped_wts.resize(tk);
+    } catch (...) {
+        return NEXUS_HYBRID_ERR_OOM;
+    }
+    for (uint32_t t = 0u; t < T; ++t) {
+        for (uint32_t s = 0u; s < k; ++s) {
+            const uint32_t eid = static_cast<uint32_t>(top_idx[static_cast<size_t>(t) * k + s]);
+            const uint32_t pos = exp_cursor[eid]++;
+            tok_ids[pos] = t;
+            grouped_wts[pos] = tok_wts[static_cast<size_t>(t) * k + s];
+        }
+    }
+
+    std::memset(out_th, 0, static_cast<size_t>(T) * H * sizeof(float));
+
+    std::vector<float> x_e, gate_e, up_e, gu_e, h_e, down_e;
+    for (uint32_t e = 0u; e < E; ++e) {
+        const uint32_t beg = tok_offsets[e];
+        const uint32_t end = tok_offsets[static_cast<size_t>(e) + 1u];
+        const uint32_t m_e = end - beg;
+        if (m_e == 0u) continue;
+
+        NexusWeightView wv_gate{}, wv_up{}, wv_down{};
+        if (!make_expert_view(desc->w_gate_exps, e, gate_stride, wv_gate) ||
+            !make_expert_view(desc->w_down_exps, e, down_stride, wv_down) ||
+            (desc->fused_gate_up == 0 && !make_expert_view(desc->w_up_exps, e, up_stride, wv_up))) {
+            return NEXUS_HYBRID_ERR_INVALID_ARG;
+        }
+
+        try {
+            x_e.resize(static_cast<size_t>(m_e) * H);
+            h_e.resize(static_cast<size_t>(m_e) * I);
+            down_e.resize(static_cast<size_t>(m_e) * H);
+            if (desc->fused_gate_up != 0) {
+                gu_e.resize(static_cast<size_t>(m_e) * (2u * I));
+            } else {
+                gate_e.resize(static_cast<size_t>(m_e) * I);
+                up_e.resize(static_cast<size_t>(m_e) * I);
+            }
+        } catch (...) {
+            return NEXUS_HYBRID_ERR_OOM;
+        }
+
+        for (uint32_t j = 0u; j < m_e; ++j) {
+            const uint32_t t = tok_ids[beg + j];
+            std::memcpy(x_e.data() + static_cast<size_t>(j) * H,
+                        x_th + static_cast<size_t>(t) * H,
+                        static_cast<size_t>(H) * sizeof(float));
+        }
+
+        if (desc->fused_gate_up != 0) {
+            rc = apply_weight_view_hybrid_f32(wv_gate, x_e.data(), m_e, gu_e.data());
+            if (rc != NEXUS_HYBRID_OK) return rc;
+            for (uint32_t j = 0u; j < m_e; ++j) {
+                const float* g_ptr = gu_e.data() + static_cast<size_t>(j) * (2u * I);
+                const float* u_ptr = g_ptr + I;
+                rc = nexus_swiglu_act_f32(g_ptr, u_ptr, I, h_e.data() + static_cast<size_t>(j) * I);
+                if (rc != 0) return rc;
+            }
+        } else {
+            rc = apply_weight_view_hybrid_f32(wv_gate, x_e.data(), m_e, gate_e.data());
+            if (rc != NEXUS_HYBRID_OK) return rc;
+            rc = apply_weight_view_hybrid_f32(wv_up, x_e.data(), m_e, up_e.data());
+            if (rc != NEXUS_HYBRID_OK) return rc;
+            rc = nexus_swiglu_act_f32(gate_e.data(), up_e.data(), static_cast<size_t>(m_e) * I, h_e.data());
+            if (rc != 0) return rc;
+        }
+
+        rc = apply_weight_view_hybrid_f32(wv_down, h_e.data(), m_e, down_e.data());
+        if (rc != NEXUS_HYBRID_OK) return rc;
+
+        for (uint32_t j = 0u; j < m_e; ++j) {
+            const uint32_t t = tok_ids[beg + j];
+            axpy_f32(out_th + static_cast<size_t>(t) * H,
+                     grouped_wts[beg + j],
+                     down_e.data() + static_cast<size_t>(j) * H,
+                     H);
+        }
+    }
+
+    if (desc->shared_inter_dim > 0u && desc->w_sh_gate.data && desc->w_sh_up.data && desc->w_sh_down.data) {
+        const uint32_t SI = desc->shared_inter_dim;
+        if (desc->w_sh_gate.rows != SI || desc->w_sh_gate.cols != H ||
+            desc->w_sh_up.rows != SI || desc->w_sh_up.cols != H ||
+            desc->w_sh_down.rows != H || desc->w_sh_down.cols != SI) {
+            return NEXUS_HYBRID_ERR_INVALID_ARG;
+        }
+        try {
+            gate_e.resize(static_cast<size_t>(T) * SI);
+            up_e.resize(static_cast<size_t>(T) * SI);
+            h_e.resize(static_cast<size_t>(T) * SI);
+            down_e.resize(static_cast<size_t>(T) * H);
+        } catch (...) {
+            return NEXUS_HYBRID_ERR_OOM;
+        }
+        rc = apply_weight_view_hybrid_f32(desc->w_sh_gate, x_th, T, gate_e.data());
+        if (rc != NEXUS_HYBRID_OK) return rc;
+        rc = apply_weight_view_hybrid_f32(desc->w_sh_up, x_th, T, up_e.data());
+        if (rc != NEXUS_HYBRID_OK) return rc;
+        rc = nexus_swiglu_act_f32(gate_e.data(), up_e.data(), static_cast<size_t>(T) * SI, h_e.data());
+        if (rc != 0) return rc;
+        rc = apply_weight_view_hybrid_f32(desc->w_sh_down, h_e.data(), T, down_e.data());
+        if (rc != NEXUS_HYBRID_OK) return rc;
+        for (uint32_t t = 0u; t < T; ++t) {
+            axpy_f32(out_th + static_cast<size_t>(t) * H, 1.0f, down_e.data() + static_cast<size_t>(t) * H, H);
+        }
+    }
+
+    return NEXUS_HYBRID_OK;
+}
+
+NEXUS_API uint64_t nexus_ple_ngram_hash_u64(
+    const int32_t* tokens,
+    uint32_t n_order,
+    uint64_t n_rows,
+    uint64_t seed,
+    uint64_t prime
+) {
+    if (!tokens || n_order == 0u || n_rows == 0ull) return 0ull;
+    uint64_t h = (seed != 0ull) ? seed : 0x9E3779B97F4A7C15ULL;
+    const uint64_t p = (prime != 0ull) ? prime : 1000003ULL;
+    for (uint32_t i = 0u; i < n_order; ++i) {
+        const uint64_t tok = static_cast<uint64_t>(static_cast<uint32_t>(tokens[i])) + 1ull;
+        h = h * p + tok;
+    }
+    h += 0x9E3779B97F4A7C15ULL;
+    h = (h ^ (h >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 27u)) * 0x94D049BB133111EBULL;
+    h = h ^ (h >> 31u);
+    return h % n_rows;
+}
+
+NEXUS_API int32_t nexus_ple_ngram_lookup_f32(
+    NexusPleReader* h,
+    const int32_t* token_ids,
+    uint32_t T,
+    uint32_t max_ngram,
+    uint64_t hash_seed,
+    uint64_t hash_prime,
+    int32_t combine_mode,
+    float* out_f32
+) {
+    if (!h || (!token_ids && T > 0u) || (!out_f32 && T > 0u)) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    if (combine_mode != 0 && combine_mode != 1) return NEXUS_HYBRID_ERR_INVALID_ARG;
+    if (T == 0u) return NEXUS_HYBRID_OK;
+
+    uint64_t n_rows = 0ull;
+    uint32_t re = 0u;
+    {
+        std::lock_guard<std::mutex> lk(h->mu);
+        n_rows = h->n_rows_u64;
+        re = h->row_elems;
+    }
+    if (n_rows == 0ull || re == 0u) return NEXUS_HYBRID_ERR_INVALID_ARG;
+
+    const uint32_t n_max = (max_ngram >= 1u) ? max_ngram : 1u;
+    if (combine_mode == 0) {
+        std::vector<uint64_t> row_ids;
+        try {
+            row_ids.resize(T);
+        } catch (...) {
+            return NEXUS_HYBRID_ERR_OOM;
+        }
+        for (uint32_t t = 0u; t < T; ++t) {
+            const uint32_t ord = (std::min)(t + 1u, n_max);
+            row_ids[t] = nexus_ple_ngram_hash_u64(token_ids + (t + 1u - ord), ord, n_rows, hash_seed, hash_prime);
+        }
+        return nexus_ple_reader_read_rows_u64_f32(h, row_ids.data(), T, out_f32);
+    }
+
+    // combine_mode == 1: mean across orders 1..min(t+1, max_ngram)
+    uint64_t total_q64 = 0ull;
+    for (uint32_t t = 0u; t < T; ++t) {
+        total_q64 += static_cast<uint64_t>((std::min)(t + 1u, n_max));
+    }
+    if (total_q64 > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    const uint32_t total_q = static_cast<uint32_t>(total_q64);
+
+    std::vector<uint64_t> row_ids;
+    std::vector<float> tmp_rows;
+    try {
+        row_ids.reserve(total_q);
+        tmp_rows.resize(static_cast<size_t>(total_q) * re);
+    } catch (...) {
+        return NEXUS_HYBRID_ERR_OOM;
+    }
+    for (uint32_t t = 0u; t < T; ++t) {
+        const uint32_t ord_lim = (std::min)(t + 1u, n_max);
+        for (uint32_t ord = 1u; ord <= ord_lim; ++ord) {
+            row_ids.push_back(nexus_ple_ngram_hash_u64(token_ids + (t + 1u - ord), ord, n_rows, hash_seed, hash_prime));
+        }
+    }
+
+    const int32_t rc = nexus_ple_reader_read_rows_u64_f32(h, row_ids.data(), total_q, tmp_rows.data());
+    if (rc != NEXUS_HYBRID_OK) return rc;
+
+    size_t cursor = 0u;
+    for (uint32_t t = 0u; t < T; ++t) {
+        const uint32_t ord_lim = (std::min)(t + 1u, n_max);
+        float* dst = out_f32 + static_cast<size_t>(t) * re;
+        const float inv_cnt = 1.0f / static_cast<float>(ord_lim);
+        scale_copy_f32(dst, inv_cnt, tmp_rows.data() + cursor * re, re);
+        for (uint32_t j = 1u; j < ord_lim; ++j) {
+            axpy_f32(dst, inv_cnt, tmp_rows.data() + (cursor + j) * re, re);
+        }
+        cursor += ord_lim;
+    }
     return NEXUS_HYBRID_OK;
 }
 

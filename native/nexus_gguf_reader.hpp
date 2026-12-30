@@ -716,4 +716,190 @@ private:
     std::unordered_map<std::string, size_t> tensor_index_;
 };
 
+struct ShardedGgufTensorLoc {
+    uint32_t shard_idx = 0u;
+    const GgufTensorInfo* info = nullptr;
+    std::string shard_path;
+};
+
+class ShardedGgufSet {
+public:
+    void reset() noexcept {
+        shards_.clear();
+        shard_paths_.clear();
+        tensor_map_.clear();
+    }
+
+    bool open(const std::string& path_utf8, std::string* err = nullptr) {
+        reset();
+        if (path_utf8.empty()) {
+            if (err) *err = "Empty GGUF path";
+            return false;
+        }
+        std::vector<std::string> discovered = discover_shards(path_utf8);
+        if (discovered.empty()) {
+            discovered.push_back(path_utf8);
+        }
+        shards_.reserve(discovered.size());
+        shard_paths_.reserve(discovered.size());
+        for (size_t i = 0u; i < discovered.size(); ++i) {
+            NexusGgufReader reader;
+            std::string shard_err;
+            if (!reader.open_file(discovered[i], &shard_err)) {
+                if (err) *err = "Failed to open GGUF shard '" + discovered[i] + "': " + shard_err;
+                reset();
+                return false;
+            }
+            shards_.push_back(std::move(reader));
+            shard_paths_.push_back(discovered[i]);
+        }
+        for (uint32_t si = 0u; si < static_cast<uint32_t>(shards_.size()); ++si) {
+            const auto& tlist = shards_[si].tensors();
+            for (size_t ti = 0u; ti < tlist.size(); ++ti) {
+                tensor_map_.emplace(tlist[ti].name, std::pair<uint32_t, size_t>{si, ti});
+            }
+        }
+        return !shards_.empty();
+    }
+
+    size_t shard_count() const noexcept { return shards_.size(); }
+    const std::string& shard_path(size_t i) const { return shard_paths_[i]; }
+    const NexusGgufReader& shard(size_t i) const { return shards_[i]; }
+    const std::unordered_map<std::string, std::pair<uint32_t, size_t>>& tensor_index() const noexcept {
+        return tensor_map_;
+    }
+
+    const GgufValue* find_kv(const std::string& key) const noexcept {
+        for (const auto& s : shards_) {
+            const GgufValue* v = s.find_kv(key);
+            if (v) return v;
+        }
+        return nullptr;
+    }
+
+    uint32_t get_u32(const std::string& key, uint32_t default_val = 0u) const noexcept {
+        const GgufValue* v = find_kv(key);
+        if (!v) return default_val;
+        uint64_t u = 0;
+        if (v->as_u64(u) && u <= std::numeric_limits<uint32_t>::max()) {
+            return static_cast<uint32_t>(u);
+        }
+        return default_val;
+    }
+
+    int32_t get_i32(const std::string& key, int32_t default_val = 0) const noexcept {
+        const GgufValue* v = find_kv(key);
+        if (!v) return default_val;
+        int64_t i = 0;
+        if (v->as_i64(i) && i >= std::numeric_limits<int32_t>::min() && i <= std::numeric_limits<int32_t>::max()) {
+            return static_cast<int32_t>(i);
+        }
+        return default_val;
+    }
+
+    float get_f32(const std::string& key, float default_val = 0.0f) const noexcept {
+        const GgufValue* v = find_kv(key);
+        if (!v) return default_val;
+        double d = 0.0;
+        if (v->as_f64(d)) return static_cast<float>(d);
+        return default_val;
+    }
+
+    std::string get_str(const std::string& key, const std::string& default_val = "") const {
+        const GgufValue* v = find_kv(key);
+        if (!v || v->type != GgufValueType::STRING) return default_val;
+        return v->str;
+    }
+
+    const GgufTensorInfo* find_tensor(const std::string& name) const noexcept {
+        auto it = tensor_map_.find(name);
+        if (it == tensor_map_.end()) return nullptr;
+        return &shards_[it->second.first].tensors()[it->second.second];
+    }
+
+    bool tensor_location(const std::string& name, ShardedGgufTensorLoc& out_loc) const {
+        auto it = tensor_map_.find(name);
+        if (it == tensor_map_.end()) return false;
+        const uint32_t si = it->second.first;
+        const size_t ti = it->second.second;
+        out_loc.shard_idx = si;
+        out_loc.info = &shards_[si].tensors()[ti];
+        out_loc.shard_path = shard_paths_[si];
+        return true;
+    }
+
+    bool read_tensor_slice(
+        const std::string& name,
+        uint64_t offset_bytes,
+        uint64_t len_bytes,
+        void* dst,
+        std::string* err = nullptr
+    ) const {
+        auto it = tensor_map_.find(name);
+        if (it == tensor_map_.end()) {
+            if (err) *err = "Tensor not found in ShardedGgufSet: " + name;
+            return false;
+        }
+        const auto& reader = shards_[it->second.first];
+        const auto& info = reader.tensors()[it->second.second];
+        return reader.read_tensor_slice(info, offset_bytes, len_bytes, dst, err);
+    }
+
+private:
+    static bool is_digits(const std::string& s, size_t pos, size_t len) noexcept {
+        if (pos + len > s.size()) return false;
+        for (size_t i = 0u; i < len; ++i) {
+            const char c = s[pos + i];
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    }
+
+    static std::vector<std::string> discover_shards(const std::string& path_utf8) {
+        std::vector<std::string> out;
+        // Match suffix "*-NNNNN-of-MMMMM.gguf" (pure string scan, zero <regex> bloat).
+        static constexpr const char kExt[] = ".gguf";
+        static constexpr size_t kExtLen = 5u;
+        static constexpr const char kOf[] = "-of-";
+        static constexpr size_t kOfLen = 4u;
+        if (path_utf8.size() < 20u) return out;
+        if (path_utf8.compare(path_utf8.size() - kExtLen, kExtLen, kExt) != 0) return out;
+        const size_t stem_end = path_utf8.size() - kExtLen;
+        const size_t of_pos = path_utf8.rfind(kOf, stem_end);
+        if (of_pos == std::string::npos || of_pos == 0u) return out;
+        const size_t total_pos = of_pos + kOfLen;
+        const size_t total_len = stem_end - total_pos;
+        if (total_len < 1u || total_len > 6u || !is_digits(path_utf8, total_pos, total_len)) return out;
+        const size_t dash_pos = path_utf8.rfind('-', of_pos - 1u);
+        if (dash_pos == std::string::npos || dash_pos + 1u >= of_pos) return out;
+        const size_t idx_pos = dash_pos + 1u;
+        const size_t idx_len = of_pos - idx_pos;
+        if (idx_len < 1u || idx_len > 6u || !is_digits(path_utf8, idx_pos, idx_len)) return out;
+
+        const uint32_t total = static_cast<uint32_t>(std::stoul(path_utf8.substr(total_pos, total_len)));
+        if (total == 0u || total > 4096u) return out;
+        const std::string prefix = path_utf8.substr(0u, dash_pos + 1u);
+        const std::string total_str = path_utf8.substr(total_pos, total_len);
+        const size_t pad_w = total_len;
+        out.reserve(total);
+        for (uint32_t k = 1u; k <= total; ++k) {
+            std::string ks = std::to_string(k);
+            if (ks.size() < pad_w) ks.insert(0u, pad_w - ks.size(), '0');
+            std::string cand = prefix + ks + "-of-" + total_str + ".gguf";
+            nexus::io::NexusDirectFile probe;
+            if (!probe.open(cand, false, nullptr)) {
+                out.clear();
+                return out;
+            }
+            probe.close();
+            out.push_back(std::move(cand));
+        }
+        return out;
+    }
+
+    std::vector<NexusGgufReader> shards_;
+    std::vector<std::string> shard_paths_;
+    std::unordered_map<std::string, std::pair<uint32_t, size_t>> tensor_map_;
+};
+
 }  // namespace nexus::gguf

@@ -1,16 +1,19 @@
-# NEXUS v49.0 SOVEREIGN — Android ARM64 Build
+# NEXUS v50.0 APEX — Android ARM64 Build
 
 Cross-compiles standalone `nexus_core` (`17` base native TUs + optional `I8MM` ISA TU = `nexus_xplane.cpp`,
 `nexus_quant_kernels.cpp`, `nexus_kv_kernels.cpp`, `nexus_nexter.cpp`, `nexus_guard.cpp`,
 `nexus_ggml_bridge.cpp`, `nexus_sam.cpp`, `nexus_vision.cpp`, `nexus_moe_hypervisor.cpp`,
 `nexus_ssm_spec.cpp`, `nexus_layer_streamer.cpp`, `nexus_hybrid_kernels.cpp`, `nexus_nxq_kernels.cpp`,
 `nexus_lattice_kernels.cpp`, `nexus_fused_nxq.cpp`, `nexus_tokenizer.cpp`, `nexus_runtime.cpp`) —
-including the 100% standalone C++20 `NexusRuntime` (dense & hybrid) and `NexusTokenizer`
-(BPE / Byte-BPE / Unigram), direct `.gguf` v2/v3 loading, bit-exact BF16-X4/X6/X8/X12,
-GGML-format quantized `Q4_0`/`Q8_0`/`Q4_K`/`IQ4_XS`/`NXQ4_H`/`NXQ2_H`/`NXQ2_E8`/`NXQ_MIX` + `T-MAC Q2_0`,
-dynamic activation-sparse SwiGLU FFN, NEXUS-HEAD exact Top-K, Parseval KV-page attention,
-ISA-adaptive `NXAR v6`–`v9` + `NXAR-Q`, `DegenerationGuard`, and big.LITTLE core affinity
-(`NEXUS_CORE_POLICY_AUTO`) — for `arm64-v8a` with `armv8.2-a+dotprod+fp16`.
+including the 100% standalone C++20 universal structural hybrid `NexusRuntime` / `NexusHybridRuntime` and
+`NexusTokenizer` (BPE / Byte-BPE / Unigram), direct single- and multi-shard `.gguf` v2/v3 loading,
+bit-exact BF16-X4/X6/X8/X12, GGML-format quantized `Q4_0`/`Q8_0`/`Q4_K`/`Q5_K`/`IQ4_NL`/`IQ4_XS`/`IQ2_S`/
+`NXQ4_H`/`NXQ2_H`/`NXQ2_E8`/`NXQ_MIX` + `T-MAC Q2_0`, Low-Rank Dynamic HC, Quantized 3D MoE,
+64-bit N-gram Lazy Shard PLE, VL Spatial Merger + native ViT block, cross-platform Disk-Paged KV
+(`NEXUS_RT_KV_DISK_PAGED`), dynamic activation-sparse SwiGLU FFN (incl. post-fix `eval_e8_indexed_tmac_nr4`),
+NEXUS-HEAD exact Top-K, Parseval KV-page attention, ISA-adaptive `NXAR v6`–`v9` + `NXAR-Q`,
+`DegenerationGuard`, and big.LITTLE core affinity (`NEXUS_CORE_POLICY_AUTO`) — for `arm64-v8a` with
+`armv8.2-a+dotprod+fp16`.
 
 ## Prerequisites
 

@@ -235,6 +235,8 @@ class AdaptiveSpecRouter:
         self._pending_probe_strat = int(SpecStrategy.BYPASS)
         self._ema_t_ar_m1_ms = 0.0
         self._demotions = 0
+        self.heavy_to_ngram_demotions: int = 0
+        self._last_ms_per_emitted_tok: float = 0.0
         self._promotions = 0
         self._bypass_steps = 0
         self._backoff_level = 0
@@ -297,6 +299,8 @@ class AdaptiveSpecRouter:
         self._probe_pending = False
         self._pending_probe_strat = int(SpecStrategy.BYPASS)
         self._demotions = 0
+        self.heavy_to_ngram_demotions = 0
+        self._last_ms_per_emitted_tok = 0.0
         self._promotions = 0
         self._bypass_steps = 0
         self._backoff_level = 0
@@ -510,9 +514,46 @@ class AdaptiveSpecRouter:
             return 0
 
         if strat == self._active_strategy and strat > int(SpecStrategy.BYPASS):
+            is_heavy = strat in (
+                int(SpecStrategy.SELF_SPEC_MTP_TREE),
+                int(SpecStrategy.SAM),
+                int(SpecStrategy.QUANT_SHADOW),
+            )
+            ms_per_tok = obs_cost / max(1.0, eff_emit)
+            self._last_ms_per_emitted_tok = ms_per_tok
+            wall_speedup = (self._ema_t_ar_m1_ms / max(1e-6, ms_per_tok)) if (self._calibrated and self._ema_t_ar_m1_ms > 0.0) else 1.0
+            edge_or_ssm = self._detected_hw_tier == int(HwTier.WEAK_CPU_EDGE) or self.cfg.arch_class in (
+                int(ModelArchClass.HYBRID_SSM_NO_ROLLBACK),
+                int(ModelArchClass.HYBRID_SSM_REVERSIBLE),
+                int(ModelArchClass.HYBRID_SSM_RING_TREE),
+            )
+            heavy_wall_fail = (
+                is_heavy
+                and self._calibrated
+                and self._ema_t_ar_m1_ms > 0.0
+                and wall_speedup < self.cfg.min_net_speedup
+                and (edge_or_ssm or a.pulls >= 1)
+            )
+            ngram_wall_fail = (
+                strat == int(SpecStrategy.NGRAM_K4V)
+                and self._calibrated
+                and self._ema_t_ar_m1_ms > 0.0
+                and wall_speedup < self.cfg.min_net_speedup
+                and a.pulls >= 2
+            )
             demote_floor = 1.0 / self.cfg.min_net_speedup
             fast_zero_accept_bypass = (not self._phase2_unlocked[strat]) and (self._probe_zero_accepts[strat] >= 2)
-            if a.blacklisted or fast_zero_accept_bypass or (a.pulls >= 2 and a.net_speedup < demote_floor):
+            if heavy_wall_fail:
+                if _is_arm_eligible(self.cfg, int(SpecStrategy.NGRAM_K4V)) and not self._arms[int(SpecStrategy.NGRAM_K4V)].blacklisted:
+                    self._active_strategy = int(SpecStrategy.NGRAM_K4V)
+                    self._demotions += 1
+                    self.heavy_to_ngram_demotions += 1
+                else:
+                    self._active_strategy = int(SpecStrategy.BYPASS)
+                    self._demotions += 1
+                    self._backoff_level = 0
+                    self._canary_cooldown_left = self._compute_cooldown(0)
+            elif ngram_wall_fail or a.blacklisted or fast_zero_accept_bypass or (a.pulls >= 2 and a.net_speedup < demote_floor):
                 nxt = self._next_lower_arm(strat)
                 self._active_strategy = nxt
                 self._demotions += 1
@@ -521,13 +562,56 @@ class AdaptiveSpecRouter:
                     self._canary_cooldown_left = self._compute_cooldown(0)
         return 0
 
+    def observe_wall_clock(
+        self,
+        strategy: int | SpecStrategy,
+        t_step_ms: float,
+        emitted_tokens: int,
+    ) -> dict[str, Any]:
+        """Record wall-clock step latency and demote heavy drafters directly to NGRAM_K4V if slower than AR."""
+        strat = int(strategy)
+        em = max(1, int(emitted_tokens))
+        t_ms = float(t_step_ms) if (math.isfinite(t_step_ms) and t_step_ms >= 0.0) else 0.0
+        ms_per_tok = t_ms / float(em)
+        self._last_ms_per_emitted_tok = ms_per_tok
+        wall_speedup = (
+            self._ema_t_ar_m1_ms / max(1e-6, ms_per_tok)
+            if (self._calibrated and self._ema_t_ar_m1_ms > 0.0)
+            else 1.0
+        )
+        if strat == int(SpecStrategy.BYPASS):
+            self.observe(strat, 0, 0, em, 0.0, t_ms, 0.0)
+        else:
+            if self.using_native and self._calibrated and self._ema_t_ar_m1_ms > 0.0 and wall_speedup < self.cfg.min_net_speedup:
+                if strat in (
+                    int(SpecStrategy.SELF_SPEC_MTP_TREE),
+                    int(SpecStrategy.SAM),
+                    int(SpecStrategy.QUANT_SHADOW),
+                ):
+                    self._active_strategy = int(SpecStrategy.NGRAM_K4V)
+                    self._demotions += 1
+                    self.heavy_to_ngram_demotions += 1
+                elif strat == int(SpecStrategy.NGRAM_K4V):
+                    self._active_strategy = int(SpecStrategy.BYPASS)
+                    self._demotions += 1
+            self.observe(strat, max(1, em - 1), max(0, em - 1), em, 0.0, t_ms, 0.0)
+        return {
+            "ms_per_emitted_tok": float(ms_per_tok),
+            "wall_speedup": float(wall_speedup),
+            "active_strategy": int(self._active_strategy),
+            "heavy_to_ngram_demotions": int(self.heavy_to_ngram_demotions),
+        }
+
     def telemetry(self) -> dict[str, Any]:
         if self.using_native:
             fns = self._native_fns
             assert fns is not None
             tel = fns["spec_router_telemetry"](self._native)
             if isinstance(tel, dict):
-                return dict(tel)
+                out = dict(tel)
+                out.setdefault("heavy_to_ngram_demotions", int(self.heavy_to_ngram_demotions))
+                out.setdefault("last_ms_per_emitted_tok", float(self._last_ms_per_emitted_tok))
+                return out
         return {
             "arms": [
                 {
@@ -545,6 +629,8 @@ class AdaptiveSpecRouter:
             "detected_hw_tier": int(self._detected_hw_tier),
             "ema_t_ar_m1_ms": float(self._ema_t_ar_m1_ms),
             "demotions": int(self._demotions),
+            "heavy_to_ngram_demotions": int(self.heavy_to_ngram_demotions),
+            "last_ms_per_emitted_tok": float(self._last_ms_per_emitted_tok),
             "promotions": int(self._promotions),
             "bypass_steps": int(self._bypass_steps),
         }
