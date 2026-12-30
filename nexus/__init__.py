@@ -1,4 +1,4 @@
-"""NEXUS v43.0 SUPERNOVA — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v44.0 SINGULARITY — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -91,6 +91,18 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "WeakNodeProfile": (".cloud.supercluster", "WeakNodeProfile"),
     "ActivationWireCodec": (".cloud.supercluster", "ActivationWireCodec"),
     "StagePlacementPlan": (".cloud.supercluster", "StagePlacementPlan"),
+    # v44.0 SINGULARITY lazy exports
+    "ShardedGGUFReader": (".gguf_loader", "ShardedGGUFReader"),
+    "discover_gguf_shards": (".gguf_loader", "discover_gguf_shards"),
+    "LazyPleStore": (".core.lazy_ple", "LazyPleStore"),
+    "LoraAdapter": (".core.lora", "LoraAdapter"),
+    "LoraAdapterRegistry": (".core.lora", "LoraAdapterRegistry"),
+    "MmprojVisionEncoder": (".core.mmproj", "MmprojVisionEncoder"),
+    "PegToolCallParser": (".core.tool_parser", "PegToolCallParser"),
+    "StreamingTokenSanitizer": (".core.tool_parser", "StreamingTokenSanitizer"),
+    "ChatTemplateRenderer": (".core.tool_parser", "ChatTemplateRenderer"),
+    "PrefixStableCompactor": (".core.context_compactor", "PrefixStableCompactor"),
+    "normalize_reasoning_params": (".core.tool_parser", "normalize_reasoning_params"),
 }
 
 
@@ -202,4 +214,16 @@ __all__ = [
     "WeakNodeProfile",
     "ActivationWireCodec",
     "StagePlacementPlan",
+    # v44.0 SINGULARITY exports
+    "ShardedGGUFReader",
+    "discover_gguf_shards",
+    "LazyPleStore",
+    "LoraAdapter",
+    "LoraAdapterRegistry",
+    "MmprojVisionEncoder",
+    "PegToolCallParser",
+    "StreamingTokenSanitizer",
+    "ChatTemplateRenderer",
+    "PrefixStableCompactor",
+    "normalize_reasoning_params",
 ]

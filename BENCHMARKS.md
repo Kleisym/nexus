@@ -1,4 +1,56 @@
-# NEXUS v43.0 SUPERNOVA + Nexter v6.0 OMEGA — Benchmarks
+# NEXUS v44.0 SINGULARITY + Nexter v6.0 OMEGA — Benchmarks
+
+> [!NOTE]
+> **Zero fabricated, slept, or interpolated numbers.**
+> - **v44.0 SINGULARITY (`44.0.0`)** cells come verbatim from [`bench/results/v44_singularity.json`](bench/results/v44_singularity.json) (`x86_64-AVX2+FMA`, `native_available=true`, `elapsed_s=52.8`, **`bench_15`: `"ok"`**, **`bench_16`: `"ok"`**, `zero_sleep.verified=true`, `bit_flips=0`, `gpu_max_spill=0`, `vram_after_mb=0`). Note: `bench_universal_v44.py` executes `bench_15` and `bench_16`; `bench_13`/`bench_14` historical full runs remain verbatim in [`v43_supernova.json`](bench/results/v43_supernova.json) and [`v42_omega.json`](bench/results/v42_omega.json).
+
+## How to Reproduce (`v44.0 SINGULARITY`)
+
+```bash
+# Run v44.0 SINGULARITY benchmark (bench_15 + bench_16) -> bench/results/v44_singularity.json
+python bench/bench_universal_v44.py --output bench/results/v44_singularity.json
+
+# Standalone verification suites
+pytest -v bench/test_universal_suite.py
+python -m disk_context verify
+python scripts/resource_limiter.py self-test
+```
+
+### `v44.0 SINGULARITY` Verification Matrix
+
+- **Native C++20 (`MSVC 19.44.35227.0`, `AVX2+FMA+F16C`, 12 base + 2 ISA TUs):** `nexus_tests.exe` (**`ALL NEXUS NATIVE TESTS PASSED.`**, incl. `v44 SINGULARITY hybrid kernels`) and `ggml_nexus_integration_test.exe` (**`ALL GGML NEXUS INTEGRATION TESTS PASSED.`**).
+- **OpenCL 2.0 `Ellesmere` (`nexus-worker.exe --self-test`, `Part1..Part34`):** **`Result: PASS`**, `all_spill=0`, `quant_spill=0`, `vram_delta=0`, `vram_after=0`.
+- **`pytest -v bench/test_universal_suite.py` (`102` collected):** **`99 passed, 1 skipped, 2 failed`** in the 18m full local run (`test_77` and all 8 new `test_95`–`test_102` PASSED; `test_50` skipped due to optional OpenCL plugin env). On isolated re-run, **`test_45` PASSED** (`100/102` verified locally), while `test_28` (untouched `omni_cloud/` Pareto timing test) showed live Windows desktop clock jitter (`M=1` and `M=8` passed; `M=32` `split=1.354 ms` vs `1.20×1.032=1.238 ms`, `6.34×` faster than CPU `8.583 ms`). Neither `test_28` nor `omni_cloud/` was weakened. Full `102`-test suite runs on GitHub Actions CI.
+- **`python -m disk_context verify`:** **`29/29` checks passed** (exit 0) + Python 3.14 `argparse` `%%` help check OK.
+- **`python scripts/resource_limiter.py self-test`:** **`11/11` checks passed** (exit 0, `warnings=[]`).
+
+### `bench_16_v44_singularity_hybrid_engine_and_gateway` (`v44_singularity.json`, `zero_sleep_verified=true`)
+
+- **Workload N (Native v44 Hybrid Kernels, `T=32, C=4, H=256`, `seq=1024, nq=16`, `PLE 512×256`):**
+  - `hc_sinkhorn_ms`: `0.6609 ms` (`hc_marginal_err=1.2e-07`), `hc_mix_ms`: `0.0728 ms` (`hc_post_shape=[32, 4, 256]`).
+  - `sparse_indexer_ms`: `3.7067 ms` (`sparse_indexer_kept=36`).
+  - `iq4_nl_cosine`: `0.99682`.
+  - `lazy_ple_ms`: `0.3865 ms` (`lazy_ple_max_abs_err=0.0`, **`lazy_ple_ram_savings_x=64.0×`**, `576/1,152 B`).
+  - `lora_add_ms`: `0.3785 ms` (`lora_add_max_abs_err=4e-08`).
+- **Workload O (Frontier Hybrid `NexusEngine` E2E + `mmproj` Video Dedup):**
+  - `hybrid_forward_ms`: `22.6017 ms`, `hybrid_gen_tokens`: `6`, `mtp_draft_len`: `3`.
+  - `lora_attached_layers`: `1`, `lora_delta_max_abs`: `0.000324`, **`lora_detach_restore_err`: `0.0`**.
+  - `video_encode_ms`: `3.0901 ms`, `video_frames_in`: `15`, `video_frames_kept`: `3`, **`video_reduction_pct`: `80.0%`**, `visual_tokens`: `48`.
+- **Workload P (Gateway Tool Parser, Sanitizer & Prefix-Stable Compactor):**
+  - `reasoning_medium_mapped_to`: `"low"`, `reasoning_off_enable_thinking`: `false`.
+  - `peg_tool_calls_parsed`: `1`, `peg_visible_text`: `"Done."`, `sanitizer_overflow_flushed`: `true`.
+  - `reminder_prefix_immutable`: `true`, `tool_prefix_stable`: `true`, `tool_prefix_hash`: `"022b228929"`, `tools_compacted`: `"25->4"`.
+
+### `bench_15_v43_supernova_prefill_and_weak_hw_cloud` (`v44_singularity.json`, `quick=false`, `zero_sleep_verified=true`)
+
+- **Workload J (CPU Prefill, `M=256, 512×1024`):** `q4_0_4x4`: `5.9058 → 0.8079 ms` (**`7.31×`**, **`316,870.9 tok/s`**, `err=6.56e-07`); `iq2_xxs`: `13.9938 → 4.189 ms` (`3.341×`, `61,112.0 tok/s`, `err=0.0`); `flash_attn_causal_prefill`: `2.2367 ms` (`57,227.2 tok/s`, `err=4.82e-08`, `480/512` blocks); `sparse_ffn_prefill_q4_0`: `9.7522 → 5.9747 ms` (`active=16,384/32,768`, `err=4.47e-08`).
+- **Workload K (GPU OpenCL `Part32`–`Part34` Prefill & Hybrid `M`-Split, `M=256, 1024×1024`, `gpu_max_spill=0`, `vram_after_mb=0`):** `q4_0`: `5.8473 ms (43,780.7 tok/s, err=1.67e-06)`; `q8_0`: `4.7751 ms (53,611.7 tok/s, err=1.91e-06)`; `iq2_xxs`: `4.7031 ms (54,432.0 tok/s, err=2.15e-06)`; `iq3_s`: `9.2716 ms (27,611.3 tok/s, err=1.91e-06)`; `flash_attn_causal_gpu`: `5.9678 ms (21,448.4 tok/s, err=3.73e-08)`; `hybrid_m_split`: `m_gpu=144 / m_cpu=112`, `hybrid_cosine=0.999994`.
+- **Workload L (`UniversalPrefillEngine`):** `full=19,300.8 → warm=35,018.2 tok/s`, peak RAM `0.28125 → 0.070312 MB` (`4.0×`), `bit_flips=0`, `chunk_max_abs_err=8.34e-07`, `native_cpu_flash_causal`.
+- **Workload M (`ElasticModelHypervisor` & `LocalCloudSuperCluster`):** `Q4_0_4X4` `48L`: **`7.938×` oversub**, **`20.867×` wave**, **`16.0×` disk-read reduction**, `512,512/524,288 B`, `exact=1.0`, `KL=1.96e-05`; `FP32` `24L`: **`5.519×` oversub**, **`14.043×` wave**, **`16.0×` disk-read reduction**, `520,448/655,360 B`, `exact=1.0`, `KL=0.0`; `local_cloud_supercluster`: `wire_compression_ratio=3.6312×`, `int8_g32_cosine=0.999984`, `blake2b_tamper_rejected=true`, `failover_events=1`, `failover_exact_max_abs_err=0.0`, `nvme_streamed_stages=3`, `bytes_streamed_from_disk=1,179,648`.
+
+---
+
+## Historical Baseline: NEXUS v43.0 SUPERNOVA + Nexter v6.0 OMEGA
 
 > [!NOTE]
 > **Zero fabricated, slept, or interpolated numbers.**

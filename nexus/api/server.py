@@ -1,16 +1,10 @@
-"""NEXUS v32.0 AETHER — Production Universal FastAPI Server.
+"""NEXUS v44.0 SINGULARITY — Production Universal FastAPI Server.
 
 OpenAI- and Anthropic-compatible inference server with true token-by-token async
-streaming, tool calling, Prometheus `/metrics`, Bearer auth, `X-Request-Id`,
-and live Nexter/Mesh telemetry:
-  - GET  /health
-  - GET  /metrics                 (Prometheus text/plain; version=0.0.4)
-  - GET  /v1/models
-  - GET  /v1/nexus/stats
-  - POST /v1/chat/completions     (tools, tool_choice, response_format, stop, top_p, seed, stream_options)
-  - POST /v1/messages             (Anthropic tools/tool_use + SSE `event: ping` keepalive)
-  - POST /v1/images/generations   (dispatches to attached diffusion backend, else 501)
-  - POST /v1/audio/transcriptions (dispatches to attached audio backend, else 501)
+streaming, JSON idle heartbeats, client-disconnect cancellation, tool calling,
+PEG `<tool_call>` sanitization, Responses API, Prefix-Stable Compactor,
+Video Keyframe Analysis, Prometheus `/metrics`, Smart Auth (`Bearer`/`x-api-key`),
+and live Nexter/Mesh/Slot telemetry.
 """
 
 from __future__ import annotations
@@ -375,6 +369,7 @@ class PagedContinuousBatchScheduler:
         self._running: list[SeqState] = []
         self._stopping = False
         self._preemptions_total: int = 0
+        self._zombies_reaped_total: int = 0
         self._sentinel = object()
         self._thread = threading.Thread(
             target=self._run_loop,
@@ -533,6 +528,7 @@ class PagedContinuousBatchScheduler:
                 while self._waiting:
                     cand = self._waiting.popleft()
                     if cand.cancel_event.is_set():
+                        self._zombies_reaped_total += 1
                         self._finish_seq(cand)
                     else:
                         kept_wait.append(cand)
@@ -576,6 +572,7 @@ class PagedContinuousBatchScheduler:
                 still_running: list[SeqState] = []
                 for seq in self._running:
                     if seq.cancel_event.is_set():
+                        self._zombies_reaped_total += 1
                         self._finish_seq(seq)
                         continue
                     if budget <= 0:
@@ -748,12 +745,15 @@ class PagedContinuousBatchScheduler:
             running = len(self._running)
             waiting = len(self._waiting)
             preempt = self._preemptions_total
+            zombies = self._zombies_reaped_total
         return {
             "running_seqs": running,
             "waiting_seqs": waiting,
+            "is_processing": (running > 0 or waiting > 0),
             "kv_util": round(self.kv_pool.pressure(), 6),
             "prefix_hit_ratio": round(self.kv_pool.prefix_hit_ratio(), 6),
             "preemptions_total": preempt,
+            "zombies_reaped_total": zombies,
             "kv_used_blocks": self.kv_pool.num_used(),
             "kv_total_blocks": self.kv_pool.total_blocks,
         }
@@ -1607,6 +1607,7 @@ class ChatCompletionRequest(BaseModel):
     model: str | None = None
     messages: list[ChatMessage]
     max_tokens: int = Field(default=256, ge=1)
+    max_completion_tokens: int | None = Field(default=None, ge=1)
     temperature: float = Field(default=0.0, ge=0.0)
     top_p: float | None = Field(default=None, ge=0.0, le=1.0)
     seed: int | None = None
@@ -1615,6 +1616,9 @@ class ChatCompletionRequest(BaseModel):
     tool_choice: Any = None
     parallel_tool_calls: bool | None = None
     response_format: dict[str, Any] | None = None
+    reasoning_effort: str | None = None
+    enable_thinking: bool | None = None
+    reasoning_budget: int | None = Field(default=None, ge=1)
     stream: bool = False
     stream_options: dict[str, Any] | None = None
 
@@ -1819,7 +1823,17 @@ async def _call_text_backend(
     elif hasattr(backend, "generate"):
         fn = backend.generate
         prompt = "\n".join(f"{m.get('role', 'user')}: {_flatten_content(m.get('content', ''))}" for m in messages)
-        kw = _filter_kwargs(fn, options)
+        gen_opts = dict(options)
+        try:
+            sig_params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            sig_params = {}
+        if "max_new_tokens" in sig_params and "max_tokens" not in sig_params and "max_tokens" in gen_opts:
+            gen_opts["max_new_tokens"] = gen_opts.pop("max_tokens")
+        if isinstance(gen_opts.get("stop"), str):
+            gen_opts["stop"] = [gen_opts["stop"]]
+        gen_opts = {k: v for k, v in gen_opts.items() if v is not None}
+        kw = _filter_kwargs(fn, gen_opts)
         if inspect.iscoroutinefunction(fn):
             res = await fn(prompt, **kw)
         else:
@@ -1954,23 +1968,48 @@ def create_app(
     lifespan: Any = None,
     prefill_engine: Any = None,
     supercluster: Any = None,
+    max_output_tokens: int | None = None,
+    responses_dir: str | os.PathLike[str] | None = None,
 ) -> FastAPI:
     """Create a production model-agnostic FastAPI application for NEXUS (single or multi-model pool)."""
+    from collections import OrderedDict
+    from ..core.context_compactor import PrefixStableCompactor
+    from ..core.tool_parser import PegToolCallParser, StreamingTokenSanitizer, normalize_reasoning_params
+
     app_kwargs: dict[str, Any] = {"title": f"{VERSION_LABEL} API", "version": __version__}
     if lifespan is not None:
         app_kwargs["lifespan"] = lifespan
     app = FastAPI(**app_kwargs)
     started_at = time.time()
     effective_api_key = os.environ.get("NEXUS_API_KEY", "") if api_key is None else str(api_key)
+    env_max_out = os.environ.get("NEXUS_MAX_OUTPUT_TOKENS", "").strip()
+    effective_max_out = (
+        int(max_output_tokens)
+        if max_output_tokens is not None
+        else (int(env_max_out) if env_max_out.isdigit() and int(env_max_out) > 0 else None)
+    )
+    compactor = PrefixStableCompactor(vault=vault)
+    responses_store: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+    responses_store_dir = Path(responses_dir) if responses_dir is not None else None
+    if responses_store_dir is not None:
+        responses_store_dir.mkdir(parents=True, exist_ok=True)
+
+    def _clamp_max_tokens(val: int) -> int:
+        v = max(1, int(val))
+        return min(v, effective_max_out) if effective_max_out is not None else v
 
     counters: dict[str, int] = {
         "chat_requests": 0,
         "messages_requests": 0,
+        "responses_requests": 0,
+        "compact_requests": 0,
+        "video_requests": 0,
         "image_requests": 0,
         "audio_requests": 0,
         "onnx_requests": 0,
         "tokens_generated_total": 0,
         "degeneration_events_total": 0,
+        "sse_heartbeats_total": 0,
     }
     ttft_samples_s: deque[float] = deque(maxlen=512)
     itl_samples_s: deque[float] = deque(maxlen=2048)
@@ -1997,11 +2036,14 @@ def create_app(
         cfg_key = str(getattr(app.state, "api_key", "") or "")
         if cfg_key and path.startswith("/v1/"):
             auth_hdr = request.headers.get("Authorization", "")
-            expected = f"Bearer {cfg_key}"
-            if not auth_hdr or not hmac.compare_digest(auth_hdr, expected):
+            x_api_key = request.headers.get("x-api-key", "")
+            expected_bearer = f"Bearer {cfg_key}"
+            ok_bearer = bool(auth_hdr) and hmac.compare_digest(auth_hdr, expected_bearer)
+            ok_xkey = bool(x_api_key) and hmac.compare_digest(x_api_key, cfg_key)
+            if not (ok_bearer or ok_xkey):
                 return JSONResponse(
                     status_code=401,
-                    content={"error": {"type": "authentication_error", "message": "Invalid or missing Bearer token"}},
+                    content={"error": {"type": "authentication_error", "message": "Invalid or missing API key"}},
                     headers={"X-Request-Id": req_id},
                 )
         response = await call_next(request)
@@ -2321,6 +2363,7 @@ def create_app(
         sched_kv_util = 0.0
         sched_prefix_hit = 0.0
         sched_preemptions = 0
+        sched_zombies = 0
         if active_pool is not None:
             sched_stats_list: list[tuple[str, dict[str, Any]]] = []
             for sl in active_pool.slots():
@@ -2332,6 +2375,7 @@ def create_app(
                     sched_kv_util = max(sched_kv_util, float(ss["kv_util"]))
                     sched_prefix_hit = max(sched_prefix_hit, float(ss["prefix_hit_ratio"]))
                     sched_preemptions += int(ss["preemptions_total"])
+                    sched_zombies += int(ss.get("zombies_reaped_total", 0))
             lines.extend([
                 "# HELP nexus_sched_running_seqs Running sequences in paged continuous-batching schedulers.",
                 "# TYPE nexus_sched_running_seqs gauge",
@@ -2348,6 +2392,9 @@ def create_app(
                 "# HELP nexus_sched_preemptions_total Total scheduler preemptions triggered at watermark.",
                 "# TYPE nexus_sched_preemptions_total counter",
                 f"nexus_sched_preemptions_total {sched_preemptions}",
+                "# HELP nexus_sched_zombies_reaped_total Total cancelled zombie sequences reaped by scheduler.",
+                "# TYPE nexus_sched_zombies_reaped_total counter",
+                f"nexus_sched_zombies_reaped_total {sched_zombies}",
             ])
             for ml_s, ss in sched_stats_list:
                 lines.extend([
@@ -2457,6 +2504,15 @@ def create_app(
             "# HELP nexus_supercluster_wire_compression_ratio Supercluster activation wire compression ratio vs FP32.",
             "# TYPE nexus_supercluster_wire_compression_ratio gauge",
             f"nexus_supercluster_wire_compression_ratio {float(sc_stats.get('wire_compression_ratio', 1.0)):.6f}",
+            "# HELP nexus_sse_heartbeats_total Total JSON SSE idle heartbeat chunks emitted.",
+            "# TYPE nexus_sse_heartbeats_total counter",
+            f"nexus_sse_heartbeats_total {counters['sse_heartbeats_total']}",
+            "# HELP nexus_responses_requests_total Total OpenAI /v1/responses requests handled.",
+            "# TYPE nexus_responses_requests_total counter",
+            f"nexus_responses_requests_total {counters['responses_requests']}",
+            "# HELP nexus_compact_requests_total Total /v1/compact requests handled.",
+            "# TYPE nexus_compact_requests_total counter",
+            f"nexus_compact_requests_total {counters['compact_requests']}",
         ])
         nr = getattr(app.state, "nexter_runtime", None)
         if nr is not None and callable(getattr(nr, "prometheus_metrics", None)):
@@ -2883,8 +2939,268 @@ def create_app(
             )
         return {"deleted": True, "slot_id": slot_id}
 
+    @app.get("/v1/slots")
+    async def list_slots() -> dict[str, Any]:
+        active_pool: NexusModelPool | None = app.state.pool
+        if active_pool is not None:
+            slots_out: list[dict[str, Any]] = []
+            for sl in active_pool.slots():
+                s_info: dict[str, Any] = {
+                    "id": sl.spec.id,
+                    "state": sl.state,
+                    "active_requests": sl.active_refs,
+                    "is_processing": sl.active_refs > 0,
+                }
+                if sl.scheduler is not None:
+                    ss = sl.scheduler.stats()
+                    s_info.update(ss)
+                    s_info["is_processing"] = bool(s_info["is_processing"] or ss.get("is_processing"))
+                slots_out.append(s_info)
+            return {"slots": slots_out, "count": len(slots_out)}
+        return {
+            "slots": [
+                {
+                    "id": app.state.model_name,
+                    "state": "loaded" if app.state.backend is not None else "mock",
+                    "active_requests": 0,
+                    "running_seqs": 0,
+                    "waiting_seqs": 0,
+                    "zombies_reaped_total": 0,
+                    "is_processing": False,
+                }
+            ],
+            "count": 1,
+        }
+
+    @app.post("/v1/compact")
+    async def compact_context(request: Request) -> Any:
+        counters["compact_requests"] += 1
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body."}})
+        messages = list(body.get("messages") or [])
+        tools = body.get("tools")
+        target = int(body.get("target_tokens") or compactor.max_context_tokens)
+        stable = bool(body.get("stable_prefix", True))
+        req_tools = list(body.get("required_tools") or ())
+        q_text = body.get("query_text")
+        msgs_c, tools_c, st = compactor.compact_messages(
+            messages,
+            target_tokens=target,
+            tools=tools,
+            stable_prefix=stable,
+            required_tools=req_tools,
+            query_text=q_text,
+        )
+        return {
+            "messages": msgs_c,
+            "tools": tools_c,
+            "prefix_hash": st.get("prefix_hash", ""),
+            "stats": st,
+        }
+
+    @app.post("/v1/video/analyze")
+    async def video_analyze(request: Request) -> Any:
+        counters["video_requests"] += 1
+        from ..core.mmproj import MmprojVisionEncoder
+        import numpy as _np
+
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body."}})
+        raw_frames = body.get("frames") or []
+        if not isinstance(raw_frames, list) or not raw_frames:
+            return JSONResponse(status_code=400, content={"error": {"type": "invalid_request_error", "message": "Non-empty 'frames' list required."}})
+        decoded_frames: list[Any] = []
+        for f in raw_frames:
+            if isinstance(f, str):
+                decoded_frames.append(base64.b64decode(f))
+            else:
+                decoded_frames.append(_np.asarray(f, dtype=_np.float32))
+        max_frames = max(1, int(body.get("max_frames", 6)))
+        thr = float(body.get("dedup_threshold", 0.92))
+        kept_idx, _mask = MmprojVisionEncoder.select_keyframes_dedup(
+            decoded_frames, max_frames=max_frames, dedup_threshold=thr
+        )
+        red_pct = round((1.0 - float(len(kept_idx)) / float(len(decoded_frames))) * 100.0, 2)
+        out: dict[str, Any] = {
+            "frames_in": len(decoded_frames),
+            "frames_kept": len(kept_idx),
+            "kept_indices": kept_idx,
+            "reduction_pct": red_pct,
+        }
+        prompt = body.get("prompt")
+        if prompt and app.state.backend is not None:
+            res = await _call_text_backend(
+                app.state.backend,
+                [{"role": "user", "content": f"{prompt}\n[keyframes={kept_idx}]"}],
+                options={"max_tokens": _clamp_max_tokens(int(body.get("max_tokens", 256)))},
+            )
+            out["analysis"] = res["text"]
+        return out
+
+    @app.post("/v1/messages/count_tokens")
+    async def anthropic_count_tokens(request: Request) -> Any:
+        from ..core.context_compactor import estimate_tokens_conservative
+
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body."}})
+        msgs = list(body.get("messages") or [])
+        if body.get("system"):
+            msgs = [{"role": "system", "content": _flatten_content(body.get("system"))}] + msgs
+        tools = body.get("tools") or []
+        n_tok = estimate_tokens_conservative(msgs) + (
+            estimate_tokens_conservative(tools, num_tools=len(tools)) if tools else 0
+        )
+        return {"input_tokens": int(n_tok)}
+
+    @app.post("/v1/responses")
+    async def openai_responses(request: Request) -> Any:
+        counters["responses_requests"] += 1
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body."}})
+        model_id = str(body.get("model") or app.state.model_name)
+        resp_id = f"resp_{uuid.uuid4().hex[:16]}"
+        prev_id = body.get("previous_response_id")
+        history_msgs: list[dict[str, Any]] = []
+        if prev_id:
+            if prev_id in responses_store:
+                history_msgs = list(responses_store[prev_id])
+                responses_store.move_to_end(prev_id)
+            elif responses_store_dir is not None:
+                p_prev = responses_store_dir / f"{prev_id}.json"
+                if p_prev.is_file():
+                    try:
+                        history_msgs = json.loads(p_prev.read_text(encoding="utf-8"))
+                    except Exception:
+                        history_msgs = []
+        msgs: list[dict[str, Any]] = []
+        if body.get("instructions"):
+            msgs.append({"role": "system", "content": str(body["instructions"])})
+        msgs.extend(history_msgs)
+        raw_input = body.get("input", "")
+        if isinstance(raw_input, str):
+            msgs.append({"role": "user", "content": raw_input})
+        elif isinstance(raw_input, list):
+            for item in raw_input:
+                if isinstance(item, dict) and "role" in item:
+                    msgs.append({"role": str(item["role"]), "content": item.get("content", "")})
+                else:
+                    msgs.append({"role": "user", "content": str(item)})
+        req_max = int(body.get("max_output_tokens") or body.get("max_tokens") or 256)
+        r_cfg = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
+        norm_r = normalize_reasoning_params(r_cfg.get("effort"), None)
+        options: dict[str, Any] = {
+            "max_tokens": _clamp_max_tokens(req_max),
+            "temperature": float(body.get("temperature", 0.0)),
+            "tools": body.get("tools"),
+            **norm_r,
+        }
+
+        def _persist(all_msgs: list[dict[str, Any]]) -> None:
+            responses_store[resp_id] = list(all_msgs)
+            while len(responses_store) > 128:
+                responses_store.popitem(last=False)
+            if responses_store_dir is not None:
+                try:
+                    (responses_store_dir / f"{resp_id}.json").write_text(json.dumps(all_msgs), encoding="utf-8")
+                except Exception:
+                    pass
+
+        if body.get("stream"):
+            sse_headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+            async def _sse_resp() -> AsyncIterator[str]:
+                created_ev = {
+                    "type": "response.created",
+                    "response": {"id": resp_id, "object": "response", "status": "in_progress", "model": model_id},
+                }
+                yield f"event: response.created\ndata: {json.dumps(created_ev)}\n\n"
+                stream_it = _stream_backend_tokens(app.state.backend, msgs, options=options).__aiter__()
+                acc_text = ""
+                _END = object()
+
+                async def _nx() -> Any:
+                    try:
+                        return await stream_it.__anext__()
+                    except StopAsyncIteration:
+                        return _END
+
+                ntask: asyncio.Task[Any] | None = None
+                ping_wait = max(0.05, float(ping_interval_s))
+                try:
+                    while True:
+                        if await request.is_disconnected():
+                            break
+                        if ntask is None:
+                            ntask = asyncio.create_task(_nx())
+                        done_s, _ = await asyncio.wait({ntask}, timeout=ping_wait)
+                        if not done_s:
+                            if await request.is_disconnected():
+                                break
+                            counters["sse_heartbeats_total"] += 1
+                            hb = {"type": "response.heartbeat", "response_id": resp_id}
+                            yield f"event: response.heartbeat\ndata: {json.dumps(hb)}\n\n"
+                            continue
+                        ev = ntask.result()
+                        ntask = None
+                        if ev is _END:
+                            break
+                        tok = ev.get("token")
+                        if tok:
+                            piece = str(tok)
+                            acc_text += piece
+                            dev = {"type": "response.output_text.delta", "delta": piece}
+                            yield f"event: response.output_text.delta\ndata: {json.dumps(dev)}\n\n"
+                finally:
+                    if ntask is not None and not ntask.done():
+                        ntask.cancel()
+                        try:
+                            await ntask
+                        except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                            pass
+                _persist(msgs + [{"role": "assistant", "content": acc_text}])
+                done_ev = {
+                    "type": "response.completed",
+                    "response": {
+                        "id": resp_id,
+                        "object": "response",
+                        "status": "completed",
+                        "model": model_id,
+                        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": acc_text}]}],
+                    },
+                }
+                yield f"event: response.completed\ndata: {json.dumps(done_ev)}\n\n"
+
+            return StreamingResponse(_sse_resp(), media_type="text/event-stream", headers=sse_headers)
+
+        res = await _call_text_backend(app.state.backend, msgs, options=options)
+        txt = res["text"]
+        _persist(msgs + [{"role": "assistant", "content": txt}])
+        return {
+            "id": resp_id,
+            "object": "response",
+            "status": "completed",
+            "model": model_id,
+            "output_text": txt,
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": txt}],
+                }
+            ],
+            "previous_response_id": prev_id,
+        }
+
     @app.post("/v1/chat/completions")
-    async def chat_completions(req: ChatCompletionRequest) -> Any:
+    async def chat_completions(req: ChatCompletionRequest, request: Request) -> Any:
         active_pool: NexusModelPool | None = app.state.pool
         target_slot: ModelSlot | None = None
         if active_pool is not None:
@@ -2901,8 +3217,10 @@ def create_app(
         created = int(time.time())
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         prompt_tok = _estimate_tokens(" ".join(_flatten_content(m.get("content", "")) for m in msgs))
+        eff_max_tok = _clamp_max_tokens(req.max_completion_tokens or req.max_tokens)
+        norm_r = normalize_reasoning_params(req.reasoning_effort, req.enable_thinking)
         options: dict[str, Any] = {
-            "max_tokens": req.max_tokens,
+            "max_tokens": eff_max_tok,
             "temperature": req.temperature,
             "top_p": req.top_p,
             "seed": req.seed,
@@ -2911,6 +3229,8 @@ def create_app(
             "tool_choice": req.tool_choice,
             "parallel_tool_calls": req.parallel_tool_calls,
             "response_format": req.response_format,
+            "reasoning_budget": req.reasoning_budget,
+            **norm_r,
         }
         include_usage = bool((req.stream_options or {}).get("include_usage", False))
 
@@ -2945,6 +3265,11 @@ def create_app(
                 backend_finish_reason: str | None = None
                 stop_hit = False
                 pending = ""
+                sanitizer = StreamingTokenSanitizer(parse_tools=bool(req.tools))
+                _END = object()
+                next_task: asyncio.Task[Any] | None = None
+                ping_wait_s = max(0.05, float(ping_interval_s))
+                token_iter = None
 
                 try:
                     eff_be = lease.handle if lease is not None else app.state.backend
@@ -2965,8 +3290,41 @@ def create_app(
                         eff_sched.stream(msgs, options=options)
                         if eff_sched is not None
                         else _stream_backend_tokens(eff_be, msgs, options=options)
-                    )
-                    async for ev in token_iter:
+                    ).__aiter__()
+
+                    async def _next_ev() -> Any:
+                        try:
+                            return await token_iter.__anext__()
+                        except StopAsyncIteration:
+                            return _END
+
+                    while True:
+                        if await request.is_disconnected():
+                            finish_reason = "cancelled"
+                            break
+                        if next_task is None:
+                            next_task = asyncio.create_task(_next_ev())
+                        done_set, _ = await asyncio.wait({next_task}, timeout=ping_wait_s)
+                        if not done_set:
+                            if await request.is_disconnected():
+                                finish_reason = "cancelled"
+                                break
+                            # Emit valid OpenAI JSON heartbeat chunk (resets IDE stream_idle_timeout).
+                            counters["sse_heartbeats_total"] += 1
+                            hb_chunk = {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+                            }
+                            yield f"data: {json.dumps(hb_chunk)}\n\n"
+                            continue
+                        ev = next_task.result()
+                        next_task = None
+                        if ev is _END:
+                            break
+
                         now = time.perf_counter()
                         if t_prev is None:
                             dt = max(0.0, now - t_start)
@@ -2986,8 +3344,20 @@ def create_app(
 
                         tok = ev.get("token")
                         if tok:
-                            piece = str(tok)
-                            if use_server_guard:
+                            sd = sanitizer.feed(str(tok))
+                            if sd.tool_calls:
+                                calls_p = _normalize_tool_calls(sd.tool_calls)
+                                emitted_calls.extend(calls_p)
+                                payload_tc = {
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_id,
+                                    "choices": [{"index": 0, "delta": {"tool_calls": calls_p}, "finish_reason": None}],
+                                }
+                                yield f"data: {json.dumps(payload_tc)}\n\n"
+                            piece = sd.text
+                            if piece and use_server_guard:
                                 triggered, reason, _trim = _guard_observe_chunk(
                                     guard, piece, token_id=ev.get("token_id")
                                 )
@@ -2997,39 +3367,40 @@ def create_app(
                                         lease.slot.counters["degeneration_events_total"] += 1
                                     finish_reason = f"degeneration_guard:{reason}"
                                     break
-                            if stops_list:
-                                pending += piece
-                                cut_pos: int | None = None
-                                for s in stops_list:
-                                    idx = pending.find(s)
-                                    if idx >= 0 and (cut_pos is None or idx < cut_pos):
-                                        cut_pos = idx
-                                if cut_pos is not None:
-                                    flush_piece = pending[:cut_pos]
-                                    pending = ""
-                                    stop_hit = True
-                                elif len(pending) >= max_stop_len:
-                                    keep = max(0, max_stop_len - 1)
-                                    flush_piece = pending[: len(pending) - keep]
-                                    pending = pending[len(pending) - keep :]
+                            if piece:
+                                if stops_list:
+                                    pending += piece
+                                    cut_pos: int | None = None
+                                    for s in stops_list:
+                                        idx = pending.find(s)
+                                        if idx >= 0 and (cut_pos is None or idx < cut_pos):
+                                            cut_pos = idx
+                                    if cut_pos is not None:
+                                        flush_piece = pending[:cut_pos]
+                                        pending = ""
+                                        stop_hit = True
+                                    elif len(pending) >= max_stop_len:
+                                        keep = max(0, max_stop_len - 1)
+                                        flush_piece = pending[: len(pending) - keep]
+                                        pending = pending[len(pending) - keep :]
+                                    else:
+                                        flush_piece = ""
                                 else:
-                                    flush_piece = ""
-                            else:
-                                flush_piece = piece
-                            if flush_piece:
-                                emitted_text += flush_piece
-                                comp_tok += 1
-                                payload = {
-                                    "id": req_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": model_id,
-                                    "choices": [{"index": 0, "delta": {"content": flush_piece}, "finish_reason": None}],
-                                }
-                                yield f"data: {json.dumps(payload)}\n\n"
-                            if stop_hit:
-                                finish_reason = "stop"
-                                break
+                                    flush_piece = piece
+                                if flush_piece:
+                                    emitted_text += flush_piece
+                                    comp_tok += 1
+                                    payload = {
+                                        "id": req_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model_id,
+                                        "choices": [{"index": 0, "delta": {"content": flush_piece}, "finish_reason": None}],
+                                    }
+                                    yield f"data: {json.dumps(payload)}\n\n"
+                                if stop_hit:
+                                    finish_reason = "stop"
+                                    break
 
                         if ev.get("tool_calls"):
                             calls = _normalize_tool_calls(ev["tool_calls"])
@@ -3043,7 +3414,15 @@ def create_app(
                             }
                             yield f"data: {json.dumps(payload)}\n\n"
 
-                    if pending and not stop_hit and not finish_reason.startswith("degeneration_guard:"):
+                    san_tail = sanitizer.flush()
+                    if san_tail.tool_calls and not stop_hit and finish_reason != "cancelled":
+                        calls_t = _normalize_tool_calls(san_tail.tool_calls)
+                        emitted_calls.extend(calls_t)
+                        yield f"data: {json.dumps({'id': req_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_id, 'choices': [{'index': 0, 'delta': {'tool_calls': calls_t}, 'finish_reason': None}]})}\n\n"
+                    if san_tail.text and not stop_hit and finish_reason != "cancelled" and not finish_reason.startswith("degeneration_guard:"):
+                        pending += san_tail.text
+
+                    if pending and not stop_hit and finish_reason != "cancelled" and not finish_reason.startswith("degeneration_guard:"):
                         emitted_text += pending
                         comp_tok += 1
                         payload = {
@@ -3058,38 +3437,52 @@ def create_app(
                     counters["tokens_generated_total"] += comp_tok
                     if lease is not None:
                         lease.slot.counters["tokens_generated_total"] += comp_tok
-                    if not finish_reason.startswith("degeneration_guard:") and not stop_hit:
-                        if backend_finish_reason:
-                            finish_reason = backend_finish_reason
-                        elif emitted_calls:
-                            finish_reason = "tool_calls"
-                        else:
-                            finish_reason = "stop"
-                    end_chunk = {
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                    }
-                    yield f"data: {json.dumps(end_chunk)}\n\n"
-
-                    if include_usage:
-                        usage_chunk = {
+                    if finish_reason != "cancelled":
+                        if not finish_reason.startswith("degeneration_guard:") and not stop_hit:
+                            if backend_finish_reason:
+                                finish_reason = backend_finish_reason
+                            elif emitted_calls:
+                                finish_reason = "tool_calls"
+                            else:
+                                finish_reason = "stop"
+                        end_chunk = {
                             "id": req_id,
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": model_id,
-                            "choices": [],
-                            "usage": {
-                                "prompt_tokens": prompt_tok,
-                                "completion_tokens": max(comp_tok, _estimate_tokens(emitted_text)),
-                                "total_tokens": prompt_tok + max(comp_tok, _estimate_tokens(emitted_text)),
-                            },
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                         }
-                        yield f"data: {json.dumps(usage_chunk)}\n\n"
-                    yield "data: [DONE]\n\n"
+                        yield f"data: {json.dumps(end_chunk)}\n\n"
+
+                        if include_usage:
+                            usage_chunk = {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": prompt_tok,
+                                    "completion_tokens": max(comp_tok, _estimate_tokens(emitted_text)),
+                                    "total_tokens": prompt_tok + max(comp_tok, _estimate_tokens(emitted_text)),
+                                },
+                            }
+                            yield f"data: {json.dumps(usage_chunk)}\n\n"
+                        yield "data: [DONE]\n\n"
                 finally:
+                    if next_task is not None and not next_task.done():
+                        next_task.cancel()
+                        try:
+                            await next_task
+                        except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                            pass
+                    if token_iter is not None:
+                        aclose = getattr(token_iter, "aclose", None)
+                        if callable(aclose):
+                            try:
+                                await aclose()
+                            except Exception:
+                                pass
                     if lease_cm is not None:
                         await lease_cm.__aexit__(None, None, None)
 
@@ -3133,7 +3526,10 @@ def create_app(
                     counters["degeneration_events_total"] += 1
                     text = safe_text
                     finish_reason = f"degeneration_guard:{reason}"
-            tool_calls = result["tool_calls"]
+            tool_calls = list(result["tool_calls"])
+            if not tool_calls and req.tools and ("<tool_call>" in text or "<atem:function_calls>" in text or "<invoke " in text):
+                text, parsed_tcs = PegToolCallParser().parse(text)
+                tool_calls = _normalize_tool_calls(parsed_tcs)
             comp_tok = _estimate_tokens(text) + len(tool_calls)
 
         message: dict[str, Any] = {"role": "assistant", "content": text if (text or not tool_calls) else None}
@@ -3170,7 +3566,7 @@ def create_app(
         }
 
     @app.post("/v1/messages")
-    async def anthropic_messages(req: AnthropicMessagesRequest) -> Any:
+    async def anthropic_messages(req: AnthropicMessagesRequest, request: Request) -> Any:
         active_pool: NexusModelPool | None = app.state.pool
         if active_pool is not None:
             try:
@@ -3189,7 +3585,7 @@ def create_app(
         msg_id = f"msg_{uuid.uuid4().hex[:16]}"
         prompt_tok = _estimate_tokens(" ".join(_flatten_content(m.get("content", "")) for m in msgs))
         options: dict[str, Any] = {
-            "max_tokens": req.max_tokens,
+            "max_tokens": _clamp_max_tokens(req.max_tokens),
             "temperature": req.temperature,
             "top_p": req.top_p,
             "stop": req.stop_sequences,
@@ -3264,10 +3660,15 @@ def create_app(
                 ping_wait_s = max(0.1, float(ping_interval_s))
                 try:
                     while True:
+                        if await request.is_disconnected():
+                            break
                         if next_task is None:
                             next_task = asyncio.create_task(_next_ev())
                         done_set, _ = await asyncio.wait({next_task}, timeout=ping_wait_s)
                         if not done_set:
+                            if await request.is_disconnected():
+                                break
+                            counters["sse_heartbeats_total"] += 1
                             yield f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
                             continue
                         ev = next_task.result()

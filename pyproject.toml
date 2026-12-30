@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexus-runtime"
-version = "43.0.0"
-description = "NEXUS v43.0 SUPERNOVA — Universal zero-degradation (KL=0, >=5x real E2E tok/s) heterogeneous inference runtime with UniversalPrefillEngine (prefix skip + bounded-RAM chunked causal FlashAttention-2 + hybrid M-split CPU+GPU GEMM), NXLS4300 elastic weak-hardware model streaming (ElasticModelHypervisor / NativeLayerStreamer), LocalCloudSuperCluster heterogeneous mesh, ultra-compact native IQ2_XXS/IQ2_XS/IQ1_S/IQ3_S/Q6_K SIMD kernels, drop-in GGML_BACKEND_DL llama.cpp plugin with 1M+ paged SSD FlashAttn (Disk-KV/Disk-MLA), multi-GPU Plugin ABI v3 & OpenCL Part33, L1/L2 NgramMapK4V + Rank-1/CoW exact Gated-DeltaNet rollback + AdaptiveSpecRouter, PrefixSlotVault (NXPS4200), 2-level hierarchical 1M-token SSD KV streaming, and zero-sleep E2E verification"
+version = "44.0.0"
+description = "NEXUS v44.0 SINGULARITY — Universal zero-degradation heterogeneous inference runtime with native frontier hybrid execution (Hyper-Connections Sinkhorn/pre/post, Sparse Token Indexer, Gated DeltaNet O(1)+CoW rollback, MoE, bounded-RAM Lazy PLE, IQ4_NL/all-12 quants, sharded GGUF, non-destructive LoRA, mmproj ViT+video dedup, nextn MTP), PEG tool parser & chunk-safe StreamingTokenSanitizer, PrefixStableCompactor, hardened FastAPI gateway (JSON SSE heartbeats, disconnect cancel, /v1/responses, /v1/compact, /v1/video/analyze, /v1/slots, /v1/messages/count_tokens), and zero-sleep E2E verification"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

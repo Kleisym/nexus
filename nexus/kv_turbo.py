@@ -764,6 +764,21 @@ class NexusKvTurbo:
         self.append(k_new, v_new)
         return self.num_tokens
 
+    def materialize_kv(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return contiguous `[H_kv, T, D]` K and V arrays across all cached pages."""
+        if not self.pages or self.num_tokens <= 0:
+            return (
+                np.empty((self.num_kv_heads, 0, self.head_dim), dtype=np.float32),
+                np.empty((self.num_kv_heads, 0, self.head_dim), dtype=np.float32),
+            )
+        k_parts: list[np.ndarray] = []
+        v_parts: list[np.ndarray] = []
+        for pi in range(len(self.pages)):
+            kp, vp = self.get_page_kv(pi)
+            k_parts.append(kp)
+            v_parts.append(vp)
+        return np.concatenate(k_parts, axis=1), np.concatenate(v_parts, axis=1)
+
     def attend(
         self,
         q_f32: np.ndarray,

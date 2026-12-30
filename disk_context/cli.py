@@ -1,4 +1,4 @@
-"""Command-line interface for standalone ``disk_context`` (NEXUS v42.0 OMEGA).
+"""Command-line interface for standalone ``disk_context`` (NEXUS v44.0 SINGULARITY).
 
 Subcommands:
   - ``info``          : Show capabilities, codecs, presets, and optional packages.
@@ -73,7 +73,7 @@ from .lba_vault import (
 )
 from .radix_tree import RADIX_FILENAME, DiskPrefixRadixTree
 
-PACKAGE_VERSION = "42.0.0"
+PACKAGE_VERSION = "44.0.0"
 
 
 # ---------------------------------------------------------------------------
@@ -1062,14 +1062,14 @@ def cmd_demo_zero_ram(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="disk_context",
-        description="Standalone Zero-RAM Disk Context Offloader (NEXUS v42.0 OMEGA)",
+        description="Standalone Zero-RAM Disk Context Offloader (NEXUS v44.0 SINGULARITY)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_info = sub.add_parser("info", help="Show codecs, presets, and optional accelerators.")
     p_info.set_defaults(func=cmd_info)
 
-    p_bench = sub.add_parser("bench", help="Benchmark zero-RAM streaming latency & SSD bypass %.")
+    p_bench = sub.add_parser("bench", help="Benchmark zero-RAM streaming latency & SSD bypass %%.")
     p_bench.add_argument("--tokens", type=int, default=4096)
     p_bench.add_argument("--heads", type=int, default=4)
     p_bench.add_argument("--head-dim", type=int, default=64)

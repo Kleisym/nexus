@@ -1,4 +1,4 @@
-"""Zero-copy ctypes FFI bindings for NEXUS v43.0 SUPERNOVA native libraries.
+"""Zero-copy ctypes FFI bindings for NEXUS v44.0 SINGULARITY native libraries.
 
 Locates `nexus_core` and `nexus_cloud` shared libraries dynamically across:
   - `NEXUS_LIB_PATH` / `NEXUS_CLOUD_LIB_PATH` environment variables
@@ -40,6 +40,7 @@ NEXUS_QTYPE_Q6_K = 14
 NEXUS_QTYPE_IQ2_XXS = 16
 NEXUS_QTYPE_IQ2_XS = 17
 NEXUS_QTYPE_IQ1_S = 19
+NEXUS_QTYPE_IQ4_NL = 20
 NEXUS_QTYPE_IQ3_S = 21
 NEXUS_QTYPE_IQ4_XS = 23
 NEXUS_QTYPE_Q2_0 = 42
@@ -61,6 +62,7 @@ _QUANT_GEOM: dict[int, tuple[int, int]] = {
     NEXUS_QTYPE_IQ2_XXS: (256, 66),
     NEXUS_QTYPE_IQ2_XS: (256, 74),
     NEXUS_QTYPE_IQ1_S: (256, 50),
+    NEXUS_QTYPE_IQ4_NL: (32, 18),
     NEXUS_QTYPE_IQ3_S: (256, 110),
     NEXUS_QTYPE_IQ4_XS: (256, 136),
     NEXUS_QTYPE_Q2_0: (64, 18),
@@ -273,6 +275,22 @@ def _get_nxar_enc_buf(cap: int) -> np.ndarray:
         buf = np.empty(new_cap, dtype=np.uint8)
         _tl_nxar_enc_buf.buf = buf
     return buf
+
+
+class NexusPleReaderStatsC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusPleReaderStats`."""
+
+    _fields_ = [
+        ("cache_hits", ctypes.c_uint64),
+        ("cache_misses", ctypes.c_uint64),
+        ("disk_bytes_read", ctypes.c_uint64),
+        ("ram_bytes_current", ctypes.c_uint64),
+        ("ram_budget_bytes", ctypes.c_uint64),
+        ("n_rows", ctypes.c_uint32),
+        ("row_elems", ctypes.c_uint32),
+        ("ggml_type", ctypes.c_uint32),
+        ("cache_slots", ctypes.c_uint32),
+    ]
 
 
 class NexusCpuTopologyC(ctypes.Structure):
@@ -3451,6 +3469,74 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
         None,
     )
     _bind_opt(lib, "nexus_layer_streamer_close", [ctypes.c_void_p], None)
+    # v44.0 SINGULARITY hybrid frontier kernels
+    _bind_opt(
+        lib,
+        "nexus_hc_sinkhorn_f32",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_hc_pre_mix_f32",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_hc_post_mix_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_sparse_indexer_topk_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_iq4_nl_dequant_f32",
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ple_reader_open",
+        [ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64],
+        ctypes.c_void_p,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ple_reader_read_rows_f32",
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ple_reader_stats",
+        [ctypes.c_void_p, ctypes.POINTER(NexusPleReaderStatsC)],
+        None,
+    )
+    _bind_opt(lib, "nexus_ple_reader_close", [ctypes.c_void_p], None)
+    _bind_opt(
+        lib,
+        "nexus_lora_add_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_float,
+        ],
+        ctypes.c_int32,
+    )
 
 
 def _env_pos_int(name: str) -> Optional[int]:
@@ -4383,6 +4469,44 @@ def _unpack_4x4_to_q4_0_np(src_4x4: bytes | memoryview, rows: int, cols: int) ->
     return np.concatenate(parts).tobytes() if len(parts) > 1 else parts[0].tobytes()
 
 
+def _pack_iq4_nl_np(w_f32: np.ndarray) -> bytes:
+    """Clean-room NumPy IQ4_NL encoder (32 elems -> 18B block: fp16 d + 16B nibbles)."""
+    w = np.ascontiguousarray(w_f32, dtype=np.float32)
+    rows, cols = int(w.shape[0]), int(w.shape[1])
+    if (cols % 32) != 0:
+        raise ValueError(f"IQ4_NL cols={cols} must be divisible by 32")
+    nb = cols // 32
+    wb = w.reshape(rows * nb, 32)
+    amax = np.max(np.abs(wb), axis=1, keepdims=True)
+    # Match largest magnitude codebook entry (-127)
+    idx_max = np.argmax(np.abs(wb), axis=1)
+    v_max = wb[np.arange(wb.shape[0]), idx_max][:, None]
+    d_f32 = np.where(amax > 0.0, v_max / np.float32(-127.0), np.float32(0.0)).astype(np.float32)
+    d_f16 = d_f32.astype(np.float16)
+    d_eff = d_f16.astype(np.float32)
+    inv_d = np.where(d_eff != 0.0, np.float32(1.0) / d_eff, np.float32(0.0))
+    scaled = wb * inv_d  # [N, 32]
+    diff = np.abs(scaled[:, :, None] - _IQ4_NL_LUT[None, None, :])
+    q = np.argmin(diff, axis=2).astype(np.uint8)
+    packed_qs = (q[:, :16] | (q[:, 16:] << np.uint8(4))).astype(np.uint8)
+    d_bytes = d_f16.view(np.uint8).reshape(wb.shape[0], 2)
+    return np.concatenate([d_bytes, packed_qs], axis=1).reshape(-1).tobytes()
+
+
+def _dequant_iq4_nl_np(buf: bytes | memoryview, rows: int, cols: int) -> np.ndarray:
+    """Clean-room NumPy IQ4_NL decoder (32 elems / 18B block)."""
+    r_i, c_i = int(rows), int(cols)
+    if (c_i % 32) != 0:
+        raise ValueError(f"IQ4_NL cols={c_i} must be divisible by 32")
+    nb = c_i // 32
+    raw = np.frombuffer(buf, dtype=np.uint8, count=r_i * nb * 18).reshape(r_i * nb, 18)
+    d = raw[:, :2].copy().view(np.float16).astype(np.float32)  # [N, 1]
+    qs = raw[:, 2:]
+    lo = _IQ4_NL_LUT[qs & 0x0F]
+    hi = _IQ4_NL_LUT[qs >> 4]
+    return (np.concatenate([lo, hi], axis=1) * d).reshape(r_i, c_i).astype(np.float32, copy=False)
+
+
 def _pack_np(qtype: int, w_f32: np.ndarray) -> bytes:
     if qtype == NEXUS_QTYPE_Q2_0:
         return _pack_q2_0_np(w_f32)
@@ -4395,6 +4519,8 @@ def _pack_np(qtype: int, w_f32: np.ndarray) -> bytes:
         return _pack_q8_0_np(w_f32)
     if qtype == NEXUS_QTYPE_Q4_K:
         return _pack_q4_k_np(w_f32)
+    if qtype == NEXUS_QTYPE_IQ4_NL:
+        return _pack_iq4_nl_np(w_f32)
     if qtype == NEXUS_QTYPE_IQ4_XS:
         return _pack_iq4_xs_np(w_f32)
     raise ValueError(f"Unsupported qtype={qtype}")
@@ -4412,6 +4538,8 @@ def _dequant_np(qtype: int, buf: bytes | memoryview, rows: int, cols: int) -> np
         return _dequant_q8_0_np(buf, rows, cols)
     if qtype == NEXUS_QTYPE_Q4_K:
         return _dequant_q4_k_np(buf, rows, cols)
+    if qtype == NEXUS_QTYPE_IQ4_NL:
+        return iq4_nl_dequant_f32(buf, rows, cols)
     if qtype == NEXUS_QTYPE_IQ4_XS:
         return _dequant_iq4_xs_np(buf, rows, cols)
     if qtype in (
@@ -13576,6 +13704,303 @@ def cloud_prefill_m_split_quant_f32(
     return out
 
 
+# ---------------------------------------------------------------------------
+# NEXUS v44.0 SINGULARITY: Hybrid Frontier Kernel Bindings + NumPy Fallbacks
+# ---------------------------------------------------------------------------
+def hc_sinkhorn_f32(log_h: np.ndarray, *, iters: int = 20) -> np.ndarray:
+    """Project `[T, C, C]` log mixing matrices onto the doubly-stochastic manifold."""
+    arr = np.ascontiguousarray(log_h, dtype=np.float32)
+    if arr.ndim == 2:
+        arr2 = arr[None, :, :]
+        squeeze = True
+    elif arr.ndim == 3:
+        arr2 = arr
+        squeeze = False
+    else:
+        raise ValueError(f"hc_sinkhorn_f32 expects 2D or 3D array, got {arr.shape}")
+    T, C, C2 = int(arr2.shape[0]), int(arr2.shape[1]), int(arr2.shape[2])
+    if C != C2 or C == 0 or T == 0:
+        raise ValueError(f"Invalid Sinkhorn matrix shape {arr2.shape}")
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_hc_sinkhorn_f32", None) if lib is not None else None
+    if fn is not None:
+        out = np.empty_like(arr2)
+        if int(fn(arr2.ctypes.data, out.ctypes.data, T, C, int(iters))) == 0:
+            return out[0] if squeeze else out
+    # Exact NumPy fallback
+    n_it = max(1, int(iters))
+    m = np.max(arr2, axis=(1, 2), keepdims=True)
+    m = np.where(np.isfinite(m), m, np.float32(0.0))
+    h = np.exp(np.maximum(arr2 - m, np.float32(-80.0))) + np.float32(1e-12)
+    for _ in range(n_it):
+        rs = np.sum(h, axis=2, keepdims=True)
+        h = h / np.where(rs > 0.0, rs, np.float32(C))
+        cs = np.sum(h, axis=1, keepdims=True)
+        h = h / np.where(cs > 0.0, cs, np.float32(C))
+    out = np.ascontiguousarray(h, dtype=np.float32)
+    return out[0] if squeeze else out
+
+
+def hc_pre_mix_f32(streams: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+    """Mix `[T, C, H]` hyper-connection streams by `[T, C]` alpha weights -> `[T, H]`."""
+    s = np.ascontiguousarray(streams, dtype=np.float32)
+    a = np.ascontiguousarray(alpha, dtype=np.float32)
+    if s.ndim != 3 or a.ndim != 2 or s.shape[:2] != a.shape:
+        raise ValueError(f"hc_pre_mix_f32 shape mismatch: streams={s.shape}, alpha={a.shape}")
+    T, C, H = int(s.shape[0]), int(s.shape[1]), int(s.shape[2])
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_hc_pre_mix_f32", None) if lib is not None else None
+    if fn is not None:
+        out = np.empty((T, H), dtype=np.float32)
+        if int(fn(s.ctypes.data, a.ctypes.data, out.ctypes.data, T, C, H)) == 0:
+            return out
+    return np.ascontiguousarray(np.einsum("tc,tch->th", a, s), dtype=np.float32)
+
+
+def hc_post_mix_f32(
+    streams: np.ndarray,
+    h_res: np.ndarray,
+    beta: np.ndarray,
+    sub_out: np.ndarray,
+) -> np.ndarray:
+    """Apply `[T, C, C]` residual mixing + `[T, C]` sublayer scatter -> `[T, C, H]`."""
+    s = np.ascontiguousarray(streams, dtype=np.float32)
+    hr = np.ascontiguousarray(h_res, dtype=np.float32)
+    b = np.ascontiguousarray(beta, dtype=np.float32)
+    sub = np.ascontiguousarray(sub_out, dtype=np.float32)
+    T, C, H = int(s.shape[0]), int(s.shape[1]), int(s.shape[2])
+    if hr.shape != (T, C, C) or b.shape != (T, C) or sub.shape != (T, H):
+        raise ValueError(
+            f"hc_post_mix_f32 shape mismatch: s={s.shape} hr={hr.shape} b={b.shape} sub={sub.shape}"
+        )
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_hc_post_mix_f32", None) if lib is not None else None
+    if fn is not None:
+        out = np.empty((T, C, H), dtype=np.float32)
+        if int(fn(s.ctypes.data, hr.ctypes.data, b.ctypes.data, sub.ctypes.data, out.ctypes.data, T, C, H)) == 0:
+            return out
+    mixed = np.einsum("tpc,tch->tph", hr, s) + b[:, :, None] * sub[:, None, :]
+    return np.ascontiguousarray(mixed, dtype=np.float32)
+
+
+def sparse_indexer_topk_f32(
+    q_idx: np.ndarray,
+    k_idx: np.ndarray,
+    w_idx: np.ndarray,
+    *,
+    budget_k: int = 2048,
+    sink_tokens: int = 4,
+    local_window: int = 64,
+    pos_offset: int = 0,
+    q_positions: Optional[np.ndarray] = None,
+    causal: bool = True,
+    max_out_k: Optional[int] = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Select sorted causal token indices per query using ReLU multi-head indexer scoring."""
+    qi = np.ascontiguousarray(q_idx, dtype=np.float32)
+    ki = np.ascontiguousarray(k_idx, dtype=np.float32)
+    wi = np.ascontiguousarray(w_idx, dtype=np.float32)
+    n_q, n_h, d_i = int(qi.shape[0]), int(qi.shape[1]), int(qi.shape[2])
+    seq_len = int(ki.shape[0])
+    cap = int(max_out_k) if max_out_k is not None else min(seq_len, max(1, int(sink_tokens) + int(local_window) + int(budget_k)))
+    cap = max(1, min(cap, seq_len))
+    out_idx = np.full((n_q, cap), -1, dtype=np.int32)
+    out_cnt = np.zeros((n_q,), dtype=np.uint32)
+    qp = np.ascontiguousarray(q_positions, dtype=np.int64) if q_positions is not None else None
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_sparse_indexer_topk_f32", None) if lib is not None else None
+    if fn is not None:
+        rc = int(
+            fn(
+                qi.ctypes.data, ki.ctypes.data, wi.ctypes.data,
+                qp.ctypes.data if qp is not None else None,
+                n_q, seq_len, n_h, d_i,
+                int(budget_k), int(sink_tokens), int(local_window), int(pos_offset),
+                1 if causal else 0,
+                out_idx.ctypes.data, out_cnt.ctypes.data, cap,
+            )
+        )
+        if rc == 0:
+            return out_idx, out_cnt
+    # Exact pure-NumPy fallback
+    for q in range(n_q):
+        q_pos = int(qp[q]) if qp is not None else (int(pos_offset) + q)
+        limit = min(seq_len, q_pos + 1) if causal else seq_len
+        if limit <= 0:
+            continue
+        sink_hi = min(int(sink_tokens), limit)
+        loc_lo = max(0, limit - int(local_window)) if int(local_window) > 0 else limit
+        if limit <= cap and limit <= int(sink_tokens) + int(local_window) + int(budget_k):
+            out_idx[q, :limit] = np.arange(limit, dtype=np.int32)
+            out_cnt[q] = limit
+            continue
+        mand = [t for t in range(limit) if t < sink_hi or t >= loc_lo]
+        if len(mand) >= cap:
+            keep_s = min(sink_hi, cap)
+            sel = list(range(keep_s))
+            rem_m = cap - keep_s
+            if rem_m > 0 and loc_lo < limit:
+                s_loc = max(loc_lo, limit - rem_m, keep_s)
+                sel.extend(range(s_loc, limit))
+            sel.sort()
+            out_idx[q, : len(sel)] = np.asarray(sel, dtype=np.int32)
+            out_cnt[q] = len(sel)
+            continue
+        sel = list(mand)
+        room = cap - len(sel)
+        take = min(max(0, int(budget_k)), room, max(0, loc_lo - sink_hi))
+        if take > 0:
+            k_mid = ki[sink_hi:loc_lo]  # [M, H, D]
+            dots = np.maximum(0.0, np.einsum("hd,mhd->mh", qi[q], k_mid))
+            scores = dots @ wi[q]
+            order = np.argsort(-scores, kind="stable")[:take]
+            sel.extend(int(sink_hi + o) for o in order.tolist())
+        sel.sort()
+        out_idx[q, : len(sel)] = np.asarray(sel, dtype=np.int32)
+        out_cnt[q] = len(sel)
+    return out_idx, out_cnt
+
+
+def iq4_nl_dequant_f32(buf: bytes | bytearray | memoryview, rows: int, cols: int) -> np.ndarray:
+    """Dequantize GGML IQ4_NL packed bytes using native kernel or exact NumPy fallback."""
+    r_i, c_i = int(rows), int(cols)
+    raw = _as_readonly_u8(buf)
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_iq4_nl_dequant_f32", None) if lib is not None else None
+    if fn is not None and (c_i % 32) == 0:
+        out = np.empty((r_i, c_i), dtype=np.float32)
+        if int(fn(raw.ctypes.data, r_i, c_i, out.ctypes.data)) == 0:
+            return out
+    return _dequant_iq4_nl_np(buf, r_i, c_i)
+
+
+class NativePleReader:
+    """RAII ctypes wrapper around native positional bounded-RAM `NexusPleReader`."""
+
+    def __init__(self, handle: int, lib: ctypes.CDLL, row_elems: int) -> None:
+        self._handle: Optional[int] = int(handle)
+        self._lib: Optional[ctypes.CDLL] = lib
+        self.row_elems = int(row_elems)
+
+    @property
+    def is_native(self) -> bool:
+        return bool(self._handle and self._lib is not None)
+
+    @classmethod
+    def open(
+        cls,
+        path: str,
+        *,
+        data_offset: int,
+        n_rows: int,
+        row_elems: int,
+        ggml_type: int,
+        max_cache_bytes: int,
+    ) -> Optional[NativePleReader]:
+        lib = load_core_lib()
+        fn = getattr(lib, "nexus_ple_reader_open", None) if lib is not None else None
+        if fn is None:
+            return None
+        h = fn(
+            str(path).encode("utf-8"),
+            int(data_offset),
+            int(n_rows),
+            int(row_elems),
+            int(ggml_type),
+            int(max_cache_bytes),
+        )
+        if not h:
+            return None
+        return cls(int(h), lib, row_elems)
+
+    def read_rows_f32(self, row_ids: np.ndarray) -> np.ndarray:
+        if not self.is_native:
+            raise RuntimeError("NativePleReader is closed")
+        assert self._lib is not None and self._handle is not None
+        ids = np.ascontiguousarray(row_ids, dtype=np.uint32).ravel()
+        out = np.empty((int(ids.size), self.row_elems), dtype=np.float32)
+        if ids.size == 0:
+            return out
+        rc = int(self._lib.nexus_ple_reader_read_rows_f32(self._handle, ids.ctypes.data, int(ids.size), out.ctypes.data))
+        if rc != 0:
+            raise RuntimeError(f"nexus_ple_reader_read_rows_f32 failed rc={rc}")
+        return out
+
+    def stats(self) -> dict[str, int]:
+        if not self.is_native:
+            return {}
+        assert self._lib is not None and self._handle is not None
+        st = NexusPleReaderStatsC()
+        self._lib.nexus_ple_reader_stats(self._handle, ctypes.byref(st))
+        return {
+            "cache_hits": int(st.cache_hits),
+            "cache_misses": int(st.cache_misses),
+            "disk_bytes_read": int(st.disk_bytes_read),
+            "ram_bytes_current": int(st.ram_bytes_current),
+            "ram_budget_bytes": int(st.ram_budget_bytes),
+            "n_rows": int(st.n_rows),
+            "row_elems": int(st.row_elems),
+            "ggml_type": int(st.ggml_type),
+            "cache_slots": int(st.cache_slots),
+        }
+
+    def close(self) -> None:
+        if self._handle and self._lib is not None:
+            try:
+                self._lib.nexus_ple_reader_close(self._handle)
+            finally:
+                self._handle = None
+                self._lib = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def lora_add_f32(
+    x_f32: np.ndarray,
+    lora_a_f32: np.ndarray,
+    lora_b_f32: np.ndarray,
+    y_f32: np.ndarray,
+    *,
+    scale: float = 1.0,
+) -> np.ndarray:
+    """In-place non-destructive LoRA update: `y += scale * (x @ A^T) @ B^T`."""
+    if float(scale) == 0.0:
+        return y_f32
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    a = np.ascontiguousarray(lora_a_f32, dtype=np.float32)
+    b = np.ascontiguousarray(lora_b_f32, dtype=np.float32)
+    y = np.ascontiguousarray(y_f32, dtype=np.float32)
+    orig_shape = y.shape
+    x2 = x.reshape(-1, int(a.shape[1]))
+    y2 = y.reshape(-1, int(b.shape[0]))
+    M, in_d = int(x2.shape[0]), int(a.shape[1])
+    rank, out_d = int(a.shape[0]), int(b.shape[0])
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_lora_add_f32", None) if lib is not None else None
+    if fn is not None:
+        rc = int(
+            fn(
+                x2.ctypes.data, a.ctypes.data, b.ctypes.data, y2.ctypes.data,
+                M, in_d, rank, out_d, ctypes.c_float(float(scale)),
+            )
+        )
+        if rc == 0:
+            if y is not y_f32:
+                y_f32[...] = y.reshape(orig_shape)
+                return y_f32
+            return y
+    delta = (x2 @ a.T) * np.float32(scale)
+    y2 += delta @ b.T
+    if y is not y_f32:
+        y_f32[...] = y.reshape(orig_shape)
+        return y_f32
+    return y
+
+
 def cloud_prefill_m_split_bf16_x12_f32(
     cloud_handle,
     tensor_id: int,
@@ -13624,3 +14049,300 @@ def cloud_prefill_m_split_bf16_x12_f32(
     if return_stats:
         return out, {"m_gpu": int(mg.value), "m_cpu": int(mc.value), "gpu_ms": float(gm.value), "cpu_ms": float(cm.value)}
     return out
+
+
+# ---------------------------------------------------------------------------
+# NEXUS v44.0 SINGULARITY: Hybrid Frontier Kernel Bindings + NumPy Fallbacks
+# ---------------------------------------------------------------------------
+def hc_sinkhorn_f32(log_h: np.ndarray, *, iters: int = 20) -> np.ndarray:
+    """Project `[T, C, C]` log mixing matrices onto the doubly-stochastic manifold."""
+    arr = np.ascontiguousarray(log_h, dtype=np.float32)
+    if arr.ndim == 2:
+        arr2 = arr[None, :, :]
+        squeeze = True
+    elif arr.ndim == 3:
+        arr2 = arr
+        squeeze = False
+    else:
+        raise ValueError(f"hc_sinkhorn_f32 expects 2D or 3D array, got {arr.shape}")
+    T, C, C2 = int(arr2.shape[0]), int(arr2.shape[1]), int(arr2.shape[2])
+    if C != C2 or C == 0 or T == 0:
+        raise ValueError(f"Invalid Sinkhorn matrix shape {arr2.shape}")
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_hc_sinkhorn_f32", None) if lib is not None else None
+    if fn is not None:
+        out = np.empty_like(arr2)
+        if int(fn(arr2.ctypes.data, out.ctypes.data, T, C, int(iters))) == 0:
+            return out[0] if squeeze else out
+    # Exact NumPy fallback
+    n_it = max(1, int(iters))
+    m = np.max(arr2, axis=(1, 2), keepdims=True)
+    m = np.where(np.isfinite(m), m, np.float32(0.0))
+    h = np.exp(np.maximum(arr2 - m, np.float32(-80.0))) + np.float32(1e-12)
+    for _ in range(n_it):
+        rs = np.sum(h, axis=2, keepdims=True)
+        h = h / np.where(rs > 0.0, rs, np.float32(C))
+        cs = np.sum(h, axis=1, keepdims=True)
+        h = h / np.where(cs > 0.0, cs, np.float32(C))
+    out = np.ascontiguousarray(h, dtype=np.float32)
+    return out[0] if squeeze else out
+
+
+def hc_pre_mix_f32(streams: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+    """Mix `[T, C, H]` hyper-connection streams by `[T, C]` alpha weights -> `[T, H]`."""
+    s = np.ascontiguousarray(streams, dtype=np.float32)
+    a = np.ascontiguousarray(alpha, dtype=np.float32)
+    if s.ndim != 3 or a.ndim != 2 or s.shape[:2] != a.shape:
+        raise ValueError(f"hc_pre_mix_f32 shape mismatch: streams={s.shape}, alpha={a.shape}")
+    T, C, H = int(s.shape[0]), int(s.shape[1]), int(s.shape[2])
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_hc_pre_mix_f32", None) if lib is not None else None
+    if fn is not None:
+        out = np.empty((T, H), dtype=np.float32)
+        if int(fn(s.ctypes.data, a.ctypes.data, out.ctypes.data, T, C, H)) == 0:
+            return out
+    return np.ascontiguousarray(np.einsum("tc,tch->th", a, s), dtype=np.float32)
+
+
+def hc_post_mix_f32(
+    streams: np.ndarray,
+    h_res: np.ndarray,
+    beta: np.ndarray,
+    sub_out: np.ndarray,
+) -> np.ndarray:
+    """Apply `[T, C, C]` residual mixing + `[T, C]` sublayer scatter -> `[T, C, H]`."""
+    s = np.ascontiguousarray(streams, dtype=np.float32)
+    hr = np.ascontiguousarray(h_res, dtype=np.float32)
+    b = np.ascontiguousarray(beta, dtype=np.float32)
+    sub = np.ascontiguousarray(sub_out, dtype=np.float32)
+    T, C, H = int(s.shape[0]), int(s.shape[1]), int(s.shape[2])
+    if hr.shape != (T, C, C) or b.shape != (T, C) or sub.shape != (T, H):
+        raise ValueError(
+            f"hc_post_mix_f32 shape mismatch: s={s.shape} hr={hr.shape} b={b.shape} sub={sub.shape}"
+        )
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_hc_post_mix_f32", None) if lib is not None else None
+    if fn is not None:
+        out = np.empty((T, C, H), dtype=np.float32)
+        if int(fn(s.ctypes.data, hr.ctypes.data, b.ctypes.data, sub.ctypes.data, out.ctypes.data, T, C, H)) == 0:
+            return out
+    mixed = np.einsum("tpc,tch->tph", hr, s) + b[:, :, None] * sub[:, None, :]
+    return np.ascontiguousarray(mixed, dtype=np.float32)
+
+
+def sparse_indexer_topk_f32(
+    q_idx: np.ndarray,
+    k_idx: np.ndarray,
+    w_idx: np.ndarray,
+    *,
+    budget_k: int = 2048,
+    sink_tokens: int = 4,
+    local_window: int = 64,
+    pos_offset: int = 0,
+    q_positions: Optional[np.ndarray] = None,
+    causal: bool = True,
+    max_out_k: Optional[int] = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Select sorted causal token indices per query using ReLU multi-head indexer scoring."""
+    qi = np.ascontiguousarray(q_idx, dtype=np.float32)
+    ki = np.ascontiguousarray(k_idx, dtype=np.float32)
+    wi = np.ascontiguousarray(w_idx, dtype=np.float32)
+    n_q, n_h, d_i = int(qi.shape[0]), int(qi.shape[1]), int(qi.shape[2])
+    seq_len = int(ki.shape[0])
+    cap = int(max_out_k) if max_out_k is not None else min(seq_len, max(1, int(sink_tokens) + int(local_window) + int(budget_k)))
+    cap = max(1, min(cap, seq_len))
+    out_idx = np.full((n_q, cap), -1, dtype=np.int32)
+    out_cnt = np.zeros((n_q,), dtype=np.uint32)
+    qp = np.ascontiguousarray(q_positions, dtype=np.int64) if q_positions is not None else None
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_sparse_indexer_topk_f32", None) if lib is not None else None
+    if fn is not None:
+        rc = int(
+            fn(
+                qi.ctypes.data, ki.ctypes.data, wi.ctypes.data,
+                qp.ctypes.data if qp is not None else None,
+                n_q, seq_len, n_h, d_i,
+                int(budget_k), int(sink_tokens), int(local_window), int(pos_offset),
+                1 if causal else 0,
+                out_idx.ctypes.data, out_cnt.ctypes.data, cap,
+            )
+        )
+        if rc == 0:
+            return out_idx, out_cnt
+    # Exact pure-NumPy fallback
+    for q in range(n_q):
+        q_pos = int(qp[q]) if qp is not None else (int(pos_offset) + q)
+        limit = min(seq_len, q_pos + 1) if causal else seq_len
+        if limit <= 0:
+            continue
+        sink_hi = min(int(sink_tokens), limit)
+        loc_lo = max(0, limit - int(local_window)) if int(local_window) > 0 else limit
+        if limit <= cap and limit <= int(sink_tokens) + int(local_window) + int(budget_k):
+            out_idx[q, :limit] = np.arange(limit, dtype=np.int32)
+            out_cnt[q] = limit
+            continue
+        mand = [t for t in range(limit) if t < sink_hi or t >= loc_lo]
+        if len(mand) >= cap:
+            keep_s = min(sink_hi, cap)
+            sel = list(range(keep_s))
+            rem_m = cap - keep_s
+            if rem_m > 0 and loc_lo < limit:
+                s_loc = max(loc_lo, limit - rem_m, keep_s)
+                sel.extend(range(s_loc, limit))
+            sel.sort()
+            out_idx[q, : len(sel)] = np.asarray(sel, dtype=np.int32)
+            out_cnt[q] = len(sel)
+            continue
+        sel = list(mand)
+        room = cap - len(sel)
+        take = min(max(0, int(budget_k)), room, max(0, loc_lo - sink_hi))
+        if take > 0:
+            k_mid = ki[sink_hi:loc_lo]  # [M, H, D]
+            dots = np.maximum(0.0, np.einsum("hd,mhd->mh", qi[q], k_mid))
+            scores = dots @ wi[q]
+            order = np.argsort(-scores, kind="stable")[:take]
+            sel.extend(int(sink_hi + o) for o in order.tolist())
+        sel.sort()
+        out_idx[q, : len(sel)] = np.asarray(sel, dtype=np.int32)
+        out_cnt[q] = len(sel)
+    return out_idx, out_cnt
+
+
+def iq4_nl_dequant_f32(buf: bytes | bytearray | memoryview, rows: int, cols: int) -> np.ndarray:
+    """Dequantize GGML IQ4_NL packed bytes using native kernel or exact NumPy fallback."""
+    r_i, c_i = int(rows), int(cols)
+    raw = _as_readonly_u8(buf)
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_iq4_nl_dequant_f32", None) if lib is not None else None
+    if fn is not None and (c_i % 32) == 0:
+        out = np.empty((r_i, c_i), dtype=np.float32)
+        if int(fn(raw.ctypes.data, r_i, c_i, out.ctypes.data)) == 0:
+            return out
+    return _dequant_iq4_nl_np(buf, r_i, c_i)
+
+
+class NativePleReader:
+    """RAII ctypes wrapper around native positional bounded-RAM `NexusPleReader`."""
+
+    def __init__(self, handle: int, lib: ctypes.CDLL, row_elems: int) -> None:
+        self._handle: Optional[int] = int(handle)
+        self._lib: Optional[ctypes.CDLL] = lib
+        self.row_elems = int(row_elems)
+
+    @property
+    def is_native(self) -> bool:
+        return bool(self._handle and self._lib is not None)
+
+    @classmethod
+    def open(
+        cls,
+        path: str,
+        *,
+        data_offset: int,
+        n_rows: int,
+        row_elems: int,
+        ggml_type: int,
+        max_cache_bytes: int,
+    ) -> Optional[NativePleReader]:
+        lib = load_core_lib()
+        fn = getattr(lib, "nexus_ple_reader_open", None) if lib is not None else None
+        if fn is None:
+            return None
+        h = fn(
+            str(path).encode("utf-8"),
+            int(data_offset),
+            int(n_rows),
+            int(row_elems),
+            int(ggml_type),
+            int(max_cache_bytes),
+        )
+        if not h:
+            return None
+        return cls(int(h), lib, row_elems)
+
+    def read_rows_f32(self, row_ids: np.ndarray) -> np.ndarray:
+        if not self.is_native:
+            raise RuntimeError("NativePleReader is closed")
+        assert self._lib is not None and self._handle is not None
+        ids = np.ascontiguousarray(row_ids, dtype=np.uint32).ravel()
+        out = np.empty((int(ids.size), self.row_elems), dtype=np.float32)
+        if ids.size == 0:
+            return out
+        rc = int(self._lib.nexus_ple_reader_read_rows_f32(self._handle, ids.ctypes.data, int(ids.size), out.ctypes.data))
+        if rc != 0:
+            raise RuntimeError(f"nexus_ple_reader_read_rows_f32 failed rc={rc}")
+        return out
+
+    def stats(self) -> dict[str, int]:
+        if not self.is_native:
+            return {}
+        assert self._lib is not None and self._handle is not None
+        st = NexusPleReaderStatsC()
+        self._lib.nexus_ple_reader_stats(self._handle, ctypes.byref(st))
+        return {
+            "cache_hits": int(st.cache_hits),
+            "cache_misses": int(st.cache_misses),
+            "disk_bytes_read": int(st.disk_bytes_read),
+            "ram_bytes_current": int(st.ram_bytes_current),
+            "ram_budget_bytes": int(st.ram_budget_bytes),
+            "n_rows": int(st.n_rows),
+            "row_elems": int(st.row_elems),
+            "ggml_type": int(st.ggml_type),
+            "cache_slots": int(st.cache_slots),
+        }
+
+    def close(self) -> None:
+        if self._handle and self._lib is not None:
+            try:
+                self._lib.nexus_ple_reader_close(self._handle)
+            finally:
+                self._handle = None
+                self._lib = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def lora_add_f32(
+    x_f32: np.ndarray,
+    lora_a_f32: np.ndarray,
+    lora_b_f32: np.ndarray,
+    y_f32: np.ndarray,
+    *,
+    scale: float = 1.0,
+) -> np.ndarray:
+    """In-place non-destructive LoRA update: `y += scale * (x @ A^T) @ B^T`."""
+    if float(scale) == 0.0:
+        return y_f32
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    a = np.ascontiguousarray(lora_a_f32, dtype=np.float32)
+    b = np.ascontiguousarray(lora_b_f32, dtype=np.float32)
+    y = np.ascontiguousarray(y_f32, dtype=np.float32)
+    orig_shape = y.shape
+    x2 = x.reshape(-1, int(a.shape[1]))
+    y2 = y.reshape(-1, int(b.shape[0]))
+    M, in_d = int(x2.shape[0]), int(a.shape[1])
+    rank, out_d = int(a.shape[0]), int(b.shape[0])
+    lib = load_core_lib()
+    fn = getattr(lib, "nexus_lora_add_f32", None) if lib is not None else None
+    if fn is not None:
+        rc = int(
+            fn(
+                x2.ctypes.data, a.ctypes.data, b.ctypes.data, y2.ctypes.data,
+                M, in_d, rank, out_d, ctypes.c_float(float(scale)),
+            )
+        )
+        if rc == 0:
+            if y is not y_f32:
+                y_f32[...] = y.reshape(orig_shape)
+                return y_f32
+            return y
+    delta = (x2 @ a.T) * np.float32(scale)
+    y2 += delta @ b.T
+    if y is not y_f32:
+        y_f32[...] = y.reshape(orig_shape)
+        return y_f32
+    return y

@@ -6073,9 +6073,224 @@ static int test_v43_layer_streamer() {
     return 0;
 }
 
+static int test_v44_singularity_hybrid_kernels() {
+    // 1. Hyper-Connection Sinkhorn doubly-stochastic manifold projection
+    {
+        const uint32_t T = 3u, C = 4u;
+        std::vector<float> log_h(T * C * C), h_out(T * C * C);
+        for (size_t i = 0; i < log_h.size(); ++i) {
+            log_h[i] = 0.35f * static_cast<float>(static_cast<int>(i % 7) - 3);
+        }
+        if (nexus_hc_sinkhorn_f32(log_h.data(), h_out.data(), T, C, 32u) != 0) {
+            std::printf("FAIL v44 hc_sinkhorn rc\n"); return 1;
+        }
+        float max_marg_err = 0.0f;
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t r = 0; r < C; ++r) {
+                float rs = 0.0f;
+                for (uint32_t c = 0; c < C; ++c) rs += h_out[t * C * C + r * C + c];
+                max_marg_err = std::max(max_marg_err, std::fabs(rs - 1.0f));
+            }
+            for (uint32_t c = 0; c < C; ++c) {
+                float cs = 0.0f;
+                for (uint32_t r = 0; r < C; ++r) cs += h_out[t * C * C + r * C + c];
+                max_marg_err = std::max(max_marg_err, std::fabs(cs - 1.0f));
+            }
+        }
+        if (max_marg_err > 1e-4f) {
+            std::printf("FAIL v44 hc_sinkhorn marg_err=%.6g\n", max_marg_err); return 1;
+        }
+        // Pre-mix & in-place post-mix parity check
+        const uint32_t H = 37u;
+        std::vector<float> streams(T * C * H), alpha(T * C), beta(T * C), sub(T * H), pre(T * H);
+        for (size_t i = 0; i < streams.size(); ++i) streams[i] = std::sin(static_cast<float>(i) * 0.13f);
+        for (size_t i = 0; i < alpha.size(); ++i) alpha[i] = 0.25f + 0.05f * static_cast<float>(i % 3);
+        for (size_t i = 0; i < beta.size(); ++i) beta[i] = 0.4f - 0.03f * static_cast<float>(i % 4);
+        for (size_t i = 0; i < sub.size(); ++i) sub[i] = std::cos(static_cast<float>(i) * 0.17f);
+        if (nexus_hc_pre_mix_f32(streams.data(), alpha.data(), pre.data(), T, C, H) != 0) {
+            std::printf("FAIL v44 hc_pre_mix rc\n"); return 1;
+        }
+        float pre_err = 0.0f;
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t h = 0; h < H; ++h) {
+                float ref = 0.0f;
+                for (uint32_t c = 0; c < C; ++c) ref += alpha[t * C + c] * streams[(t * C + c) * H + h];
+                pre_err = std::max(pre_err, std::fabs(pre[t * H + h] - ref));
+            }
+        }
+        std::vector<float> post_oop(T * C * H), post_ip = streams;
+        if (nexus_hc_post_mix_f32(streams.data(), h_out.data(), beta.data(), sub.data(), post_oop.data(), T, C, H) != 0 ||
+            nexus_hc_post_mix_f32(post_ip.data(), h_out.data(), beta.data(), sub.data(), post_ip.data(), T, C, H) != 0) {
+            std::printf("FAIL v44 hc_post_mix rc\n"); return 1;
+        }
+        float post_err = 0.0f, ip_err = 0.0f;
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t cp = 0; cp < C; ++cp) {
+                for (uint32_t h = 0; h < H; ++h) {
+                    float ref = beta[t * C + cp] * sub[t * H + h];
+                    for (uint32_t c = 0; c < C; ++c) {
+                        ref += h_out[t * C * C + cp * C + c] * streams[(t * C + c) * H + h];
+                    }
+                    const size_t idx = (t * C + cp) * H + h;
+                    post_err = std::max(post_err, std::fabs(post_oop[idx] - ref));
+                    ip_err = std::max(ip_err, std::fabs(post_ip[idx] - post_oop[idx]));
+                }
+            }
+        }
+        if (pre_err > 1e-5f || post_err > 1e-5f || ip_err > 1e-6f) {
+            std::printf("FAIL v44 hc err pre=%.3g post=%.3g ip=%.3g\n", pre_err, post_err, ip_err); return 1;
+        }
+    }
+
+    // 2. Sparse token attention indexer (sink + local + budget_k + causal exactness)
+    {
+        const uint32_t n_q = 2u, seq = 64u, nh = 2u, hd = 16u;
+        std::vector<float> qi(n_q * nh * hd, 0.0f), ki(seq * nh * hd, 0.0f), wi(n_q * nh, 1.0f);
+        for (uint32_t h = 0; h < nh; ++h) {
+            for (uint32_t d = 0; d < hd; ++d) {
+                qi[0 * nh * hd + h * hd + d] = 1.0f;
+                qi[1 * nh * hd + h * hd + d] = 1.0f;
+            }
+        }
+        // Make tokens 10 and 20 strongest non-sink, non-local matches.
+        for (uint32_t d = 0; d < hd; ++d) {
+            ki[10 * nh * hd + d] = 5.0f;
+            ki[20 * nh * hd + d] = 4.0f;
+            ki[15 * nh * hd + d] = 1.0f;
+        }
+        const uint32_t max_k = 12u;
+        std::vector<int32_t> out_idx(n_q * max_k, -1);
+        std::vector<uint32_t> out_cnt(n_q, 0u);
+        if (nexus_sparse_indexer_topk_f32(
+                qi.data(), ki.data(), wi.data(), nullptr,
+                n_q, seq, nh, hd, /*budget_k=*/2u, /*sink=*/2u, /*local=*/4u,
+                /*pos_offset=*/seq - n_q, /*causal=*/1,
+                out_idx.data(), out_cnt.data(), max_k) != 0) {
+            std::printf("FAIL v44 sparse_indexer rc\n"); return 1;
+        }
+        if (out_cnt[0] != 8u || out_cnt[1] != 8u) {
+            std::printf("FAIL v44 sparse_indexer cnt %u %u\n", out_cnt[0], out_cnt[1]); return 1;
+        }
+        bool has10 = false, has20 = false, has0 = false, has63 = false;
+        for (uint32_t i = 0; i < out_cnt[1]; ++i) {
+            const int32_t v = out_idx[max_k + i];
+            if (v == 0) has0 = true;
+            if (v == 10) has10 = true;
+            if (v == 20) has20 = true;
+            if (v == 63) has63 = true;
+            if (i > 0 && v <= out_idx[max_k + i - 1]) {
+                std::printf("FAIL v44 sparse_indexer unsorted\n"); return 1;
+            }
+        }
+        if (!has0 || !has10 || !has20 || !has63) {
+            std::printf("FAIL v44 sparse_indexer missing expected indices\n"); return 1;
+        }
+    }
+
+    // 3. IQ4_NL dequantizer & bounded-RAM Lazy PLE reader
+    {
+        const uint32_t n_rows = 32u, cols = 64u;
+        const size_t row_b = (cols / 32u) * 18u;
+        std::vector<uint8_t> table(n_rows * row_b, 0u);
+        for (uint32_t r = 0; r < n_rows; ++r) {
+            for (uint32_t b = 0; b < cols / 32u; ++b) {
+                uint8_t* bp = table.data() + r * row_b + b * 18u;
+                // fp16 0.25 = 0x3400
+                bp[0] = 0x00u; bp[1] = 0x34u;
+                for (uint32_t j = 0; j < 16u; ++j) {
+                    const uint8_t lo = static_cast<uint8_t>((r + j) & 0x0Fu);
+                    const uint8_t hi = static_cast<uint8_t>((r + j + 5u) & 0x0Fu);
+                    bp[2u + j] = static_cast<uint8_t>(lo | (hi << 4u));
+                }
+            }
+        }
+        static constexpr int8_t kLut[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+        std::vector<float> ref_all(n_rows * cols);
+        if (nexus_iq4_nl_dequant_f32(table.data(), n_rows, cols, ref_all.data()) != 0) {
+            std::printf("FAIL v44 iq4_nl_dequant rc\n"); return 1;
+        }
+        for (uint32_t r = 0; r < n_rows; ++r) {
+            const float expect0 = 0.25f * static_cast<float>(kLut[r & 0x0Fu]);
+            const float expect16 = 0.25f * static_cast<float>(kLut[(r + 5u) & 0x0Fu]);
+            if (std::fabs(ref_all[r * cols] - expect0) > 1e-6f ||
+                std::fabs(ref_all[r * cols + 16u] - expect16) > 1e-6f) {
+                std::printf("FAIL v44 iq4_nl_dequant mismatch row=%u\n", r); return 1;
+            }
+        }
+        const char* ple_path = "nexus_v44_ple_test.bin";
+        {
+            FILE* fp = std::fopen(ple_path, "wb");
+            if (!fp) { std::printf("FAIL v44 ple fopen\n"); return 1; }
+            std::vector<uint8_t> pad(64u, 0xCCu);
+            std::fwrite(pad.data(), 1, pad.size(), fp);
+            std::fwrite(table.data(), 1, table.size(), fp);
+            std::fclose(fp);
+        }
+        const uint64_t budget = static_cast<uint64_t>(row_b) * 4u;
+        NexusPleReader* pr = nexus_ple_reader_open(ple_path, 64ull, n_rows, cols, 20u, budget);
+        if (!pr) { std::remove(ple_path); std::printf("FAIL v44 ple open\n"); return 1; }
+        const uint32_t qids[6] = {3u, 7u, 3u, 15u, 27u, 7u};
+        std::vector<float> got(6u * cols);
+        const int32_t rrc = nexus_ple_reader_read_rows_f32(pr, qids, 6u, got.data());
+        NexusPleReaderStats pst{};
+        nexus_ple_reader_stats(pr, &pst);
+        nexus_ple_reader_close(pr);
+        std::remove(ple_path);
+        if (rrc != 0 || pst.ram_bytes_current > pst.ram_budget_bytes || pst.cache_hits < 2u) {
+            std::printf("FAIL v44 ple stats rc=%d ram=%llu/%llu hits=%llu\n",
+                        rrc, (unsigned long long)pst.ram_bytes_current,
+                        (unsigned long long)pst.ram_budget_bytes,
+                        (unsigned long long)pst.cache_hits);
+            return 1;
+        }
+        float ple_err = 0.0f;
+        for (uint32_t i = 0; i < 6u; ++i) {
+            for (uint32_t c = 0; c < cols; ++c) {
+                ple_err = std::max(ple_err, std::fabs(got[i * cols + c] - ref_all[qids[i] * cols + c]));
+            }
+        }
+        if (ple_err > 1e-6f) {
+            std::printf("FAIL v44 ple_err=%.6g\n", ple_err); return 1;
+        }
+    }
+
+    // 4. Non-destructive fused LoRA addition
+    {
+        const uint32_t M = 3u, in_d = 35u, rank = 8u, out_d = 19u;
+        const float scale = 0.5f;
+        std::vector<float> x(M * in_d), A(rank * in_d), B(out_d * rank), y(M * out_d), y_ref(M * out_d);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(static_cast<float>(i) * 0.21f);
+        for (size_t i = 0; i < A.size(); ++i) A[i] = std::cos(static_cast<float>(i) * 0.11f) * 0.2f;
+        for (size_t i = 0; i < B.size(); ++i) B[i] = std::sin(static_cast<float>(i) * 0.07f) * 0.3f;
+        for (size_t i = 0; i < y.size(); ++i) y[i] = y_ref[i] = static_cast<float>(i) * 0.01f;
+        if (nexus_lora_add_f32(x.data(), A.data(), B.data(), y.data(), M, in_d, rank, out_d, scale) != 0) {
+            std::printf("FAIL v44 lora_add rc\n"); return 1;
+        }
+        float lora_err = 0.0f;
+        for (uint32_t m = 0; m < M; ++m) {
+            std::vector<float> mid(rank, 0.0f);
+            for (uint32_t r = 0; r < rank; ++r) {
+                for (uint32_t k = 0; k < in_d; ++k) mid[r] += x[m * in_d + k] * A[r * in_d + k];
+                mid[r] *= scale;
+            }
+            for (uint32_t o = 0; o < out_d; ++o) {
+                float s = y_ref[m * out_d + o];
+                for (uint32_t r = 0; r < rank; ++r) s += mid[r] * B[o * rank + r];
+                lora_err = std::max(lora_err, std::fabs(y[m * out_d + o] - s));
+            }
+        }
+        if (lora_err > 1e-5f) {
+            std::printf("FAIL v44 lora_err=%.6g\n", lora_err); return 1;
+        }
+    }
+
+    std::printf("[PASS] v44 SINGULARITY hybrid kernels (HC Sinkhorn/pre/post, sparse indexer, IQ4_NL/PLE LRU, LoRA)\n");
+    return 0;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    std::printf("NEXUS v43.0 SUPERNOVA Native Test Suite\n");
+    std::printf("NEXUS v44.0 SINGULARITY Native Test Suite\n");
     std::printf("  ISA=%s | AVX2=%d | NEON=%d | DotProd=%d | threads=%d\n",
                 nexus_isa_name(), nexus_has_avx2(), nexus_has_neon(),
                 nexus_has_dotprod(), nexus_get_num_threads());
@@ -6112,6 +6327,7 @@ int main() {
     if (test_v42_omega_prefix_and_1m_hier() != 0) return 1;
     if (test_v43_supernova_w1_prefill() != 0) return 1;
     if (test_v43_layer_streamer() != 0) return 1;
+    if (test_v44_singularity_hybrid_kernels() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");

@@ -2697,6 +2697,127 @@ NEXUS_API void nexus_layer_streamer_close(NexusLayerStreamer* h);
 
 #endif /* NEXUS_LAYER_STREAMER_ABI_DEFINED */
 
+/* ============================================================================
+ * NEXUS v44.0 SINGULARITY: Frontier Hybrid Kernels (HC, Sparse Indexer, Lazy PLE, LoRA)
+ * ============================================================================ */
+#ifndef NEXUS_HYBRID_KERNELS_ABI_DEFINED
+#define NEXUS_HYBRID_KERNELS_ABI_DEFINED
+
+#define NEXUS_HYBRID_OK              0
+#define NEXUS_HYBRID_ERR_INVALID_ARG (-1)
+#define NEXUS_HYBRID_ERR_IO          (-2)
+#define NEXUS_HYBRID_ERR_OOM         (-3)
+#define NEXUS_HYBRID_ERR_UNSUPPORTED (-4)
+
+/* 1. Hyper-Connection mixing (hc_attn / hc_ffn) & Sinkhorn doubly-stochastic projection */
+NEXUS_API int32_t nexus_hc_sinkhorn_f32(
+    const float* log_h_in,
+    float* h_out,
+    uint32_t T,
+    uint32_t C,
+    uint32_t iters
+);
+
+NEXUS_API int32_t nexus_hc_pre_mix_f32(
+    const float* streams_f32,
+    const float* alpha_f32,
+    float* out_f32,
+    uint32_t T,
+    uint32_t C,
+    uint32_t H
+);
+
+NEXUS_API int32_t nexus_hc_post_mix_f32(
+    const float* streams_f32,
+    const float* h_res_f32,
+    const float* beta_f32,
+    const float* sub_out_f32,
+    float* out_streams_f32,
+    uint32_t T,
+    uint32_t C,
+    uint32_t H
+);
+
+/* 2. Sparse token attention indexer (ReLU multi-head dot + sink + local + top-k budget) */
+NEXUS_API int32_t nexus_sparse_indexer_topk_f32(
+    const float* q_idx_f32,
+    const float* k_idx_f32,
+    const float* w_idx_f32,
+    const int64_t* q_pos_or_null,
+    uint32_t n_q,
+    uint32_t seq_len,
+    uint32_t n_idx_heads,
+    uint32_t idx_dim,
+    uint32_t budget_k,
+    uint32_t sink_tokens,
+    uint32_t local_window,
+    uint32_t pos_offset,
+    int32_t causal,
+    int32_t* out_indices,
+    uint32_t* out_counts,
+    uint32_t max_out_k
+);
+
+/* 3. Clean-room IQ4_NL row dequantizer & bounded-RAM positional Lazy PLE reader */
+NEXUS_API int32_t nexus_iq4_nl_dequant_f32(
+    const uint8_t* src,
+    uint32_t rows,
+    uint32_t cols,
+    float* dst_f32
+);
+
+typedef struct NexusPleReaderStats {
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+    uint64_t disk_bytes_read;
+    uint64_t ram_bytes_current;
+    uint64_t ram_budget_bytes;
+    uint32_t n_rows;
+    uint32_t row_elems;
+    uint32_t ggml_type;
+    uint32_t cache_slots;
+} NexusPleReaderStats;
+
+typedef struct NexusPleReader NexusPleReader;
+
+NEXUS_API NexusPleReader* nexus_ple_reader_open(
+    const char* path_utf8,
+    uint64_t data_offset,
+    uint32_t n_rows,
+    uint32_t row_elems,
+    uint32_t ggml_type,
+    uint64_t max_cache_bytes
+);
+
+NEXUS_API int32_t nexus_ple_reader_read_rows_f32(
+    NexusPleReader* h,
+    const uint32_t* row_ids,
+    uint32_t count,
+    float* out_f32
+);
+
+NEXUS_API void nexus_ple_reader_stats(
+    const NexusPleReader* h,
+    NexusPleReaderStats* out_stats
+);
+
+NEXUS_API void nexus_ple_reader_close(NexusPleReader* h);
+
+/* 4. Non-destructive fused LoRA addition: y += scale * (x @ A^T) @ B^T */
+NEXUS_API int32_t nexus_lora_add_f32(
+    const float* x_f32,
+    const float* lora_a_f32,
+    const float* lora_b_f32,
+    float* y_f32,
+    uint32_t M,
+    uint32_t in_dim,
+    uint32_t rank,
+    uint32_t out_dim,
+    float scale
+);
+
+#endif /* NEXUS_HYBRID_KERNELS_ABI_DEFINED */
+
 #ifdef __cplusplus
 }
 #endif

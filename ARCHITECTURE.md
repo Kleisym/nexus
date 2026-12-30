@@ -1,4 +1,26 @@
-# NEXUS v43.0 SUPERNOVA + Nexter v6.0 OMEGA — Architecture
+# NEXUS v44.0 SINGULARITY + Nexter v6.0 OMEGA — Architecture
+
+**NEXUS v44.0 SINGULARITY (`nexus/_version.py`: `44.0.0`, `SINGULARITY`) closes the gap between the gateway layer and `NexusEngine` so frontier hybrid models run directly inside the built-in engine without requiring an external inference server — adding `native/nexus_hybrid_kernels.cpp` (12th base native TU), `nexus/core/{lazy_ple,lora,mmproj,tool_parser,context_compactor}.py`, sharded GGUF loading, wave-exact `SsmSpecStateManager` Conv1D+DeltaNet rollback, and a hardened OpenAI/Anthropic/Responses gateway (`v44_singularity.json`: `bench_15` + `bench_16` `ok`, `bit_flips=0`, `zero_sleep_verified=true`).**
+
+### v44.0 SINGULARITY Subsystems
+1. **12th Base Native TU (`native/nexus_hybrid_kernels.cpp`, AVX2+FMA / ARM64 NEON / Scalar):**
+   - `nexus_hc_sinkhorn_f32`, `nexus_hc_pre_mix_f32`, `nexus_hc_post_mix_f32`: Hyper-Connection doubly-stochastic Sinkhorn manifold projection (`0.6609 ms`, `hc_marginal_err=1.2e-07`) and pre/post stream mixing (`0.0728 ms`).
+   - `nexus_sparse_indexer_topk_f32`: Multi-head weighted ReLU sparse attention indexer preserving sink + local window + top-k causal tokens (`3.7067 ms`, `kept=36`).
+   - `nexus_iq4_nl_dequant_f32` & `nexus_ple_reader_{open,read_rows_f32,stats,close}`: Clean-room `IQ4_NL` row dequantizer (`cos=0.99682`) and bounded-RAM LRU positional Lazy PLE reader built on `nexus::io::NexusDirectFile` (`0.3865 ms`, `err=0.0`, **`64.0×` RAM savings**, `576/1,152 B`).
+   - `nexus_lora_add_f32`: Non-destructive fused LoRA addition `y += scale * (x @ A^T) @ B^T` (`0.3785 ms`, `err=4e-08`).
+2. **Sharded GGUF, Lazy PLE, Non-Destructive LoRA & `mmproj` (`nexus/gguf_loader.py`, `nexus/core/{lazy_ple,lora,mmproj}.py`, `nexus/universal_adapter.py`):**
+   - `discover_gguf_shards`, `ShardedGGUFReader`, `GGUFReader.open_auto`, `read_tensor_slice`, `tensor_file_location`, plus all 12 quant types (`NEXUS_QTYPE_IQ4_NL=20`) in `universal_adapter.py`.
+   - `LazyPleStore` maps sharded per-layer embedding tables strictly within `ple_ram_budget_mb`; `LoraAdapterRegistry` + `NexusLinear.{attach_lora,detach_lora,clear_loras}` guarantee exact base-weight restoration (`lora_detach_restore_err=0.0`, `lora_delta_max_abs=0.000324`).
+   - `MmprojVisionEncoder`: Pure-NumPy + native-SIMD ViT encoder loading `v.patch_embd` / `v.blk.*` / `mm.*` GGUF tensors, `visionzip_pool_f32` token compression, and zero-norm-safe sequential `temporal_dedup_mask_f32` keyframe deduplication (`15 → 3` frames, `80.0%` reduction).
+3. **Frontier Hybrid `NexusEngine` / `NexusSession` (`nexus/engine.py`, `nexus/kv_turbo.py`):**
+   - Supports `_HyperConnWeights`, `_SparseIndexerWeights`, `_DeltaNetWeights`, `_MoEWeights`, `_PleLayerWeights`, `_MtpHeadGraph` (`nextn` MTP), `forward_multimodal`, `NexusKvTurbo.materialize_kv()`, and `NexusEngine.from_hybrid_synthetic`.
+   - Wave-exact `SsmSpecStateManager` integration (`conv_dim`/`conv_width` wired in `SsmSpecConfig`, exact `step_deltanet(li, S, alpha_t, beta_t, k_t, v_t, ...)` and `rollback_layer(li, tgt, S, conv)` argument order, no double Conv1D shift, safe clear-and-recompute fallback on `lcp < wave_start` or `rc != 0`).
+4. **Tool Parsing, Prefix-Stable Compaction & Hardened Gateway (`nexus/core/{tool_parser,context_compactor}.py`, `nexus/api/server.py`, `disk_context/cli.py`):**
+   - `normalize_reasoning_params`, `repair_json_arguments`, `PegToolCallParser`, bounded `StreamingTokenSanitizer(max_buffer_chars=16384)`, and `ChatTemplateRenderer`.
+   - `PrefixStableCompactor`: Independent per-block `<system-reminder>` hashing/capping + deterministic query-independent tool ranking (`25 → 4`, `pfx=022b228929`) to prevent KV-prefix thrashing.
+   - Gateway hardening: `_call_text_backend` `max_new_tokens`/`stop` mapping, `Bearer` + `x-api-key` auth, `max_output_tokens` clamp + `reasoning_budget`, valid OpenAI JSON SSE heartbeat chunks (`delta: {}`) + `request.is_disconnected()` cancellation, zombie sequence reaping, `/v1/responses` (`previous_response_id`), `/v1/compact`, `/v1/video/analyze`, `/v1/slots`, `/v1/messages/count_tokens`, new Prometheus metrics, and Python 3.14 `argparse` `%%` escape fix in `disk_context/cli.py`.
+
+### Prior v43.0 SUPERNOVA Subsystems
 
 **NEXUS v43.0 SUPERNOVA (`nexus/_version.py`: `43.0.0`, `SUPERNOVA`) breaks CPU Prefill, GPU Prefill, and Hybrid `M`-Split Prefill ceilings while enabling frontier giant-model execution on weak hardware inside a heterogeneous local cloud — adding `native/nexus_layer_streamer.cpp` (11th base native TU), OpenCL `Part32`–`Part34` (`34` parts, `0 B` spill, `vram_after_mb == 0`), `UniversalPrefillEngine`, `ElasticModelHypervisor`, and `LocalCloudSuperCluster`, verified across `15/15` zero-sleep benchmark suites (`v43_supernova.json`), `10/10` sequential `bench_15 --quick` soaks, `29/29` `disk_context verify`, `11/11` `resource_limiter self-test`, and `94` pytest tests (`93/94` local with honest `test_77` note).**
 

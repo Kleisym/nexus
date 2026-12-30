@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import mmap
 import os
+import re
 import struct
 from collections import Counter
 from dataclasses import dataclass
@@ -295,6 +296,48 @@ class GGUFReader:
         self._file.seek(start)
         return self._read_exact(info.nbytes)
 
+    def read_tensor_slice(self, name: str, byte_offset: int, byte_len: int) -> bytes:
+        """Read an arbitrary sub-range of a tensor without loading the whole tensor."""
+        info = self.read_tensor_info(name)
+        off = int(byte_offset)
+        ln = int(byte_len)
+        if off < 0 or ln < 0 or off + ln > info.nbytes:
+            raise ValueError(f"Slice [{off}, {off + ln}) out of bounds for {name!r} ({info.nbytes} B)")
+        start = self.data_offset + info.offset + off
+        end = start + ln
+        if end > self.file_size:
+            raise ValueError(f"Tensor slice {name!r} range [{start}, {end}) exceeds file size {self.file_size}")
+        if self._mmap is not None:
+            return bytes(self._mmap[start:end])
+        self._file.seek(start)
+        return self._read_exact(ln)
+
+    def tensor_file_location(self, name: str) -> tuple[Path, int, GGUFTensorInfo]:
+        """Return `(shard_path, absolute_byte_offset, tensor_info)` for positional Lazy PLE reads."""
+        info = self.read_tensor_info(name)
+        return self.path, int(self.data_offset) + int(info.offset), info
+
+    @classmethod
+    def open_auto(
+        cls,
+        path: str | os.PathLike[str],
+        *,
+        use_mmap: bool = True,
+        lazy_mmap_threshold_bytes: int = 512 * 1024 * 1024,
+    ) -> GGUFReader | ShardedGGUFReader:
+        """Open a single `.gguf` or auto-discover multi-shard `*-00001-of-NNNNN.gguf` splits."""
+        shards = discover_gguf_shards(path)
+        if len(shards) > 1:
+            return ShardedGGUFReader(
+                shards,
+                use_mmap=use_mmap,
+                lazy_mmap_threshold_bytes=lazy_mmap_threshold_bytes,
+            )
+        p = shards[0]
+        fsize = p.stat().st_size if p.is_file() else 0
+        eff_mmap = bool(use_mmap) and (lazy_mmap_threshold_bytes <= 0 or fsize <= lazy_mmap_threshold_bytes)
+        return cls(p, use_mmap=eff_mmap)
+
     def to_quant_matrix(self, name: str) -> Any:
         """Wrap a quantized GGUF tensor directly as a `native_ffi.QuantMatrix`."""
         from .native_ffi import QuantMatrix
@@ -353,6 +396,181 @@ class GGUFReader:
             "metadata_keys": sorted(self.metadata.keys()),
             "architecture_profile": arch_profile_dict,
         }
+
+    def close(self) -> None:
+        if getattr(self, "_mmap", None) is not None:
+            self._mmap.close()
+            self._mmap = None
+        if getattr(self, "_file", None) is not None and not self._file.closed:
+            self._file.close()
+
+    def __enter__(self) -> GGUFReader:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+
+
+def discover_gguf_shards(path: str | os.PathLike[str]) -> list[Path]:
+    """Return sorted sibling shard paths for `*-NNNNN-of-MMMMM.gguf`, else `[Path(path)]`."""
+    p = Path(path)
+    m = _SHARD_RE.match(p.name)
+    if not m:
+        return [p]
+    stem, _idx_s, total_s = m.group(1), m.group(2), m.group(3)
+    total = int(total_s)
+    if total <= 1:
+        return [p]
+    parent = p.parent
+    shards: list[Path] = []
+    for i in range(1, total + 1):
+        cand = parent / f"{stem}-{i:05d}-of-{total:05d}.gguf"
+        if cand.is_file():
+            shards.append(cand)
+    return shards if shards else [p]
+
+
+class ShardedGGUFReader:
+    """Unified zero-bloat reader across multi-shard GGUF v2/v3 checkpoints."""
+
+    def __init__(
+        self,
+        paths: Sequence[str | os.PathLike[str]],
+        *,
+        use_mmap: bool = True,
+        lazy_mmap_threshold_bytes: int = 512 * 1024 * 1024,
+    ) -> None:
+        if not paths:
+            raise ValueError("ShardedGGUFReader requires at least one shard path")
+        self.paths: list[Path] = [Path(x) for x in paths]
+        self.path: Path = self.paths[0]
+        self.readers: list[GGUFReader] = []
+        self.tensors: dict[str, GGUFTensorInfo] = {}
+        self.tensor_shards: dict[str, int] = {}
+        self.metadata: dict[str, Any] = {}
+        try:
+            for si, sp in enumerate(self.paths):
+                sz = sp.stat().st_size if sp.is_file() else 0
+                eff_mmap = bool(use_mmap) and (lazy_mmap_threshold_bytes <= 0 or sz <= lazy_mmap_threshold_bytes)
+                r = GGUFReader(sp, use_mmap=eff_mmap)
+                self.readers.append(r)
+                if si == 0:
+                    self.metadata.update(r.metadata)
+                else:
+                    for k, v in r.metadata.items():
+                        self.metadata.setdefault(k, v)
+                for name, info in r.tensors.items():
+                    if name not in self.tensors:
+                        self.tensors[name] = info
+                        self.tensor_shards[name] = si
+            self.metadata["split.count"] = len(self.readers)
+        except Exception:
+            self.close()
+            raise
+
+    @property
+    def shard_count(self) -> int:
+        return len(self.readers)
+
+    def _reader_for(self, name: str) -> GGUFReader:
+        if name not in self.tensor_shards:
+            raise KeyError(f"Tensor {name!r} not found across {len(self.readers)} GGUF shard(s)")
+        return self.readers[self.tensor_shards[name]]
+
+    def read_tensor_info(self, name: str) -> GGUFTensorInfo:
+        return self._reader_for(name).read_tensor_info(name)
+
+    def read_tensor_view(self, name: str) -> memoryview:
+        return self._reader_for(name).read_tensor_view(name)
+
+    def read_tensor_bytes(self, name: str) -> bytes:
+        return self._reader_for(name).read_tensor_bytes(name)
+
+    def read_tensor_slice(self, name: str, byte_offset: int, byte_len: int) -> bytes:
+        return self._reader_for(name).read_tensor_slice(name, byte_offset, byte_len)
+
+    def tensor_file_location(self, name: str) -> tuple[Path, int, GGUFTensorInfo]:
+        return self._reader_for(name).tensor_file_location(name)
+
+    def to_quant_matrix(self, name: str) -> Any:
+        return self._reader_for(name).to_quant_matrix(name)
+
+    def list_tensors(self) -> list[GGUFTensorInfo]:
+        return list(self.tensors.values())
+
+    def summary(self) -> dict[str, Any]:
+        quant_counts: Counter[str] = Counter()
+        quant_bytes: Counter[str] = Counter()
+        total_bytes = 0
+        total_elements = 0
+        for info in self.tensors.values():
+            tn = info.type_name
+            quant_counts[tn] += 1
+            quant_bytes[tn] += info.nbytes
+            total_bytes += info.nbytes
+            total_elements += info.numel
+        arch = self.metadata.get("general.architecture", "unknown")
+        model_name = self.metadata.get("general.name", self.path.stem)
+        arch_profile_dict: dict[str, Any] | None = None
+        try:
+            from .universal_adapter import detect_checkpoint_architecture
+
+            arch_profile_dict = detect_checkpoint_architecture(
+                list(self.tensors.keys()),
+                self.metadata,
+                quant_breakdown={k: {"tensors": quant_counts[k], "bytes": quant_bytes[k]} for k in quant_counts},
+            ).to_dict()
+        except Exception:
+            arch_profile_dict = None
+        return {
+            "path": str(self.path),
+            "format": "gguf_sharded",
+            "shard_count": len(self.readers),
+            "shards": [str(p) for p in self.paths],
+            "version": self.readers[0].version,
+            "alignment": self.readers[0].alignment,
+            "architecture": arch,
+            "name": model_name,
+            "tensor_count": len(self.tensors),
+            "kv_count": len(self.metadata),
+            "total_param_bytes": total_bytes,
+            "total_elements": total_elements,
+            "quant_breakdown": {
+                k: {"tensors": quant_counts[k], "bytes": quant_bytes[k]}
+                for k in sorted(quant_counts)
+            },
+            "metadata_keys": sorted(self.metadata.keys()),
+            "architecture_profile": arch_profile_dict,
+        }
+
+    def close(self) -> None:
+        for r in getattr(self, "readers", ()):
+            try:
+                r.close()
+            except Exception:
+                pass
+        self.readers = []
+
+    def __enter__(self) -> ShardedGGUFReader:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def close(self) -> None:
         if getattr(self, "_mmap", None) is not None:

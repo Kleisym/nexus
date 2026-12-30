@@ -30,7 +30,7 @@ from typing import Any, AsyncIterator, BinaryIO, Optional, Sequence
 
 import numpy as np
 
-from .gguf_loader import GGMLType, GGUFReader
+from .gguf_loader import GGMLType, GGUFReader, ShardedGGUFReader
 from .guard import (
     DegenerationGuard,
     FidelityCertificate,
@@ -41,20 +41,31 @@ from .kv_turbo import NexusKvTurbo
 from .mobile_sparse import DeviceProfile, MobileSparseEngine
 from .native_ffi import (
     NEXUS_MODE_X12,
+    NEXUS_QTYPE_IQ1_S,
+    NEXUS_QTYPE_IQ2_XS,
+    NEXUS_QTYPE_IQ2_XXS,
+    NEXUS_QTYPE_IQ3_S,
+    NEXUS_QTYPE_IQ4_NL,
     NEXUS_QTYPE_IQ4_XS,
     NEXUS_QTYPE_Q2_0,
     NEXUS_QTYPE_Q4_0,
+    NEXUS_QTYPE_Q4_0_4X4,
     NEXUS_QTYPE_Q4_K,
+    NEXUS_QTYPE_Q6_K,
     NEXUS_QTYPE_Q8_0,
     NexusMatrix,
     QuantMatrix,
     TmacQ2Matrix,
     bf16_u16_to_f32,
     f32_to_bf16_u16,
+    hc_post_mix_f32,
+    hc_pre_mix_f32,
+    hc_sinkhorn_f32,
     load_core_lib,
     native_available,
     rmsnorm_f32,
     rope_inplace_f32,
+    sparse_indexer_topk_f32,
     swiglu_act_f32,
     swiglu_exact,
 )
@@ -73,7 +84,14 @@ _SUPPORTED_QUANT_GGML = {
     int(GGMLType.Q4_0): NEXUS_QTYPE_Q4_0,
     int(GGMLType.Q8_0): NEXUS_QTYPE_Q8_0,
     int(GGMLType.Q4_K): NEXUS_QTYPE_Q4_K,
+    int(GGMLType.Q6_K): NEXUS_QTYPE_Q6_K,
     int(GGMLType.IQ4_XS): NEXUS_QTYPE_IQ4_XS,
+    int(GGMLType.IQ4_NL): NEXUS_QTYPE_IQ4_NL,
+    int(GGMLType.IQ3_S): NEXUS_QTYPE_IQ3_S,
+    int(GGMLType.IQ2_XXS): NEXUS_QTYPE_IQ2_XXS,
+    int(GGMLType.IQ2_XS): NEXUS_QTYPE_IQ2_XS,
+    int(GGMLType.IQ1_S): NEXUS_QTYPE_IQ1_S,
+    NEXUS_QTYPE_Q4_0_4X4: NEXUS_QTYPE_Q4_0_4X4,
 }
 
 _QUANT_GNAME: dict[int, str] = {
@@ -81,7 +99,14 @@ _QUANT_GNAME: dict[int, str] = {
     int(GGMLType.Q4_0): "q4_0",
     int(GGMLType.Q8_0): "q8_0",
     int(GGMLType.Q4_K): "q4_k",
+    int(GGMLType.Q6_K): "q6_k",
     int(GGMLType.IQ4_XS): "iq4_xs",
+    int(GGMLType.IQ4_NL): "iq4_nl",
+    int(GGMLType.IQ3_S): "iq3_s",
+    int(GGMLType.IQ2_XXS): "iq2_xxs",
+    int(GGMLType.IQ2_XS): "iq2_xs",
+    int(GGMLType.IQ1_S): "iq1_s",
+    NEXUS_QTYPE_Q4_0_4X4: "q4_0_4x4",
 }
 
 
@@ -129,6 +154,7 @@ def _nexus_linear_from_quant_raw(
     obj._nx_mat = None
     obj._w_fp16 = None
     obj._w_fp32 = None
+    obj._loras = []
     obj._bias_np = None
     if gtype == int(GGMLType.Q2_0):
         obj._q_mat = None
@@ -258,22 +284,33 @@ class ModelWeightLoader:
         self.source = source
         self.format: str = "unknown"
         self.metadata: dict[str, Any] = {}
-        self._gguf: Optional[GGUFReader] = None
+        self._gguf: Optional[GGUFReader | ShardedGGUFReader] = None
         self._st_file: Optional[BinaryIO] = None
+        self._st_files: dict[str, BinaryIO] = {}
+        self._st_tensor_file: dict[str, str] = {}
         self._st_lock = threading.Lock()
         self._st_header: dict[str, Any] = {}
         self._st_data_offset: int = 0
+        self._st_data_offsets: dict[str, int] = {}
         self._module: Any = None
         self._state_map: dict[str, Any] = {}
 
-        if isinstance(source, (str, os.PathLike)):
+        if isinstance(source, (list, tuple)) and source and all(isinstance(x, (str, os.PathLike)) for x in source):
+            paths = [Path(x) for x in source]
+            if all(p.suffix.lower() == ".gguf" for p in paths):
+                self.format = "gguf_sharded"
+                self._gguf = ShardedGGUFReader(paths, use_mmap=True)
+                self.metadata = dict(self._gguf.metadata)
+            else:
+                raise ValueError("Multi-file sequence source currently supports .gguf shards")
+        elif isinstance(source, (str, os.PathLike)):
             p = Path(source)
             if not p.is_file():
                 raise FileNotFoundError(f"Model file not found: {p}")
             ext = p.suffix.lower()
             if ext == ".gguf":
-                self.format = "gguf"
-                self._gguf = GGUFReader(p, use_mmap=True)
+                self._gguf = GGUFReader.open_auto(p, use_mmap=True)
+                self.format = "gguf_sharded" if isinstance(self._gguf, ShardedGGUFReader) else "gguf"
                 self.metadata = dict(self._gguf.metadata)
             elif ext == ".safetensors":
                 self.format = "safetensors"
@@ -293,6 +330,29 @@ class ModelWeightLoader:
                 except Exception:
                     f.close()
                     raise
+            elif p.name.lower().endswith(".safetensors.index.json"):
+                self.format = "safetensors_sharded"
+                idx = json.loads(p.read_text(encoding="utf-8"))
+                wmap = idx.get("weight_map", {})
+                self.metadata = dict(idx.get("metadata", {}))
+                try:
+                    for tname, rel in wmap.items():
+                        shard_p = str((p.parent / rel).resolve())
+                        if shard_p not in self._st_files:
+                            sf = open(shard_p, "rb")
+                            hdr_len_b = sf.read(8)
+                            (hdr_len,) = struct.unpack("<Q", hdr_len_b)
+                            raw_hdr = json.loads(sf.read(hdr_len).decode("utf-8"))
+                            self._st_files[shard_p] = sf
+                            self._st_data_offsets[shard_p] = 8 + hdr_len
+                            for hk, hv in raw_hdr.items():
+                                if hk != "__metadata__":
+                                    self._st_header[hk] = hv
+                                    self._st_tensor_file[hk] = shard_p
+                        self._st_tensor_file.setdefault(tname, shard_p)
+                except Exception:
+                    self.close()
+                    raise
             else:
                 raise ValueError(f"Unsupported checkpoint extension {ext!r} (expected .gguf or .safetensors)")
         elif nn is not None and isinstance(source, nn.Module):
@@ -303,22 +363,36 @@ class ModelWeightLoader:
         else:
             raise TypeError(f"Unsupported weight source type: {type(source).__name__}")
 
+    def tensor_file_location(self, name: str) -> tuple[Path, int, Any]:
+        """Locate `(path, abs_byte_offset, info)` for positional Lazy PLE reads."""
+        if self._gguf is not None:
+            return self._gguf.tensor_file_location(name)
+        raise NotImplementedError("tensor_file_location is supported for GGUF checkpoints")
+
     def tensor_names(self) -> list[str]:
         if self._gguf is not None:
             return list(self._gguf.tensors.keys())
-        if self._st_file is not None:
+        if self._st_file is not None or self._st_files:
             return list(self._st_header.keys())
         return list(self._state_map.keys())
+
+    def _st_read_raw(self, name: str) -> bytes:
+        meta = self._st_header[name]
+        off0, off1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+        with self._st_lock:
+            if self._st_file is not None:
+                self._st_file.seek(self._st_data_offset + off0)
+                return self._st_file.read(off1 - off0)
+            sf_key = self._st_tensor_file[name]
+            sf = self._st_files[sf_key]
+            sf.seek(self._st_data_offsets[sf_key] + off0)
+            return sf.read(off1 - off0)
 
     def get_tensor_raw(self, name: str) -> memoryview:
         if self._gguf is not None:
             return self._gguf.read_tensor_view(name)
-        if self._st_file is not None:
-            meta = self._st_header[name]
-            off0, off1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
-            with self._st_lock:
-                self._st_file.seek(self._st_data_offset + off0)
-                return memoryview(self._st_file.read(off1 - off0))
+        if self._st_file is not None or self._st_files:
+            return memoryview(self._st_read_raw(name))
         t = self._state_map[name].detach().cpu().contiguous()
         return memoryview(t.numpy().tobytes())
 
@@ -344,17 +418,14 @@ class ModelWeightLoader:
             finally:
                 view.release()
 
-        if self._st_file is not None:
+        if self._st_file is not None or self._st_files:
             meta = self._st_header[name]
             dt_name = str(meta["dtype"])
             if dt_name not in _ST_DTYPE_INFO:
                 raise ValueError(f"Unsupported safetensors dtype {dt_name!r} for {name!r}")
             np_dt, _ = _ST_DTYPE_INFO[dt_name]
             shape = tuple(int(d) for d in meta["shape"])
-            off0, off1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
-            with self._st_lock:
-                self._st_file.seek(self._st_data_offset + off0)
-                raw = self._st_file.read(off1 - off0)
+            raw = self._st_read_raw(name)
             arr = np.frombuffer(raw, dtype=np_dt).copy().reshape(shape)
             if dt_name == "BF16":
                 return bf16_u16_to_f32(arr)
@@ -375,14 +446,11 @@ class ModelWeightLoader:
                     return np.frombuffer(view, dtype=np.uint16).copy().reshape(shape_rm)
                 finally:
                     view.release()
-        if self._st_file is not None:
+        if self._st_file is not None or self._st_files:
             meta = self._st_header[name]
             if str(meta["dtype"]) == "BF16":
                 shape = tuple(int(d) for d in meta["shape"])
-                off0, off1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
-                with self._st_lock:
-                    self._st_file.seek(self._st_data_offset + off0)
-                    raw = self._st_file.read(off1 - off0)
+                raw = self._st_read_raw(name)
                 return np.frombuffer(raw, dtype="<u2").copy().reshape(shape)
         return f32_to_bf16_u16(self.get_tensor_f32(name))
 
@@ -422,6 +490,13 @@ class ModelWeightLoader:
         if self._st_file is not None and not self._st_file.closed:
             self._st_file.close()
             self._st_file = None
+        for sf in self._st_files.values():
+            try:
+                if not sf.closed:
+                    sf.close()
+            except Exception:
+                pass
+        self._st_files.clear()
 
     def __enter__(self) -> ModelWeightLoader:
         return self
@@ -555,6 +630,89 @@ def _sample_token(
 
 
 @dataclass
+class _HyperConnWeights:
+    """Hyper-Connection multi-stream pre/post/residual mixing parameters."""
+
+    alpha: np.ndarray        # [C]
+    log_h_res: np.ndarray    # [C, C]
+    beta: np.ndarray         # [C]
+    sinkhorn_iters: int = 20
+    _h_res_proj: Optional[np.ndarray] = None
+
+    def h_res(self) -> np.ndarray:
+        if self._h_res_proj is None:
+            self._h_res_proj = hc_sinkhorn_f32(self.log_h_res, iters=self.sinkhorn_iters)
+        return self._h_res_proj
+
+
+@dataclass
+class _SparseIndexerWeights:
+    """Lightweight causal sparse token attention indexer weights."""
+
+    w_q_idx: np.ndarray      # [n_idx_heads * idx_dim, H]
+    w_k_idx: np.ndarray      # [n_idx_heads * idx_dim, H]
+    w_idx: np.ndarray        # [n_idx_heads, H]
+    n_idx_heads: int
+    idx_dim: int
+    budget_k: int = 2048
+    sink_tokens: int = 4
+    local_window: int = 64
+
+
+@dataclass
+class _DeltaNetWeights:
+    """Linear Gated DeltaNet recurrent sublayer weights (O(1) memory per token)."""
+
+    w_q: np.ndarray          # [n_heads * d_k, H]
+    w_k: np.ndarray          # [n_heads * d_k, H]
+    w_v: np.ndarray          # [n_heads * d_v, H]
+    conv_weight: np.ndarray  # [conv_dim, conv_width]
+    w_alpha: np.ndarray      # [n_heads, H]
+    w_beta: np.ndarray       # [n_heads, H]
+    w_gate: np.ndarray       # [n_heads * d_v, H]
+    norm: np.ndarray         # [d_v]
+    w_out: np.ndarray        # [H, n_heads * d_v]
+    num_heads: int
+    d_k: int
+    d_v: int
+    conv_width: int = 4
+
+
+@dataclass
+class _MoEWeights:
+    """Sparse Mixture-of-Experts FFN weights (optional native QuantMatrix dispatch)."""
+
+    router: np.ndarray                       # [n_experts, H]
+    experts_gate: list[Any]                  # QuantMatrix or np.ndarray [inter, H]
+    experts_up: list[Any]                    # QuantMatrix or np.ndarray [inter, H]
+    experts_down: list[Any]                  # QuantMatrix or np.ndarray [H, inter]
+    top_k: int = 2
+    norm_topk_prob: bool = True
+    shared_gate: Optional[np.ndarray] = None
+    shared_up: Optional[np.ndarray] = None
+    shared_down: Optional[np.ndarray] = None
+
+
+@dataclass
+class _PleLayerWeights:
+    """Per-Layer Embedding gated injection weights paired with engine `LazyPleStore`."""
+
+    gate: np.ndarray         # [H, ple_dim]
+    proj: np.ndarray         # [H, ple_dim]
+    norm: Optional[np.ndarray] = None
+
+
+@dataclass
+class _MtpHeadGraph:
+    """Multi-Token Prediction (`nextn`) lightweight draft head."""
+
+    enorm: np.ndarray        # [H]
+    hnorm: np.ndarray        # [H]
+    eh_proj: np.ndarray      # [H, 2 * H]
+    lm_head: Optional[NexusLinear] = None
+
+
+@dataclass
 class _LayerGraph:
     attn_norm: np.ndarray
     ffn_norm: np.ndarray
@@ -568,6 +726,13 @@ class _LayerGraph:
     w_gate_f32: Optional[np.ndarray] = None
     w_up_f32: Optional[np.ndarray] = None
     w_down_cols_f32: Optional[np.ndarray] = None
+    layer_kind: str = "full_attention"
+    hc_attn: Optional[_HyperConnWeights] = None
+    hc_ffn: Optional[_HyperConnWeights] = None
+    indexer: Optional[_SparseIndexerWeights] = None
+    deltanet: Optional[_DeltaNetWeights] = None
+    moe: Optional[_MoEWeights] = None
+    ple: Optional[_PleLayerWeights] = None
 
 
 # ---------------------------------------------------------------------------
@@ -608,6 +773,12 @@ class NexusEngine:
         tokenizer: Optional[_SimpleTokenizer] = None,
         moe_hypervisor: Any = None,
         arch_profile: Any = None,
+        hc_streams: int = 1,
+        ple_store: Any = None,
+        mtp_head: Optional[_MtpHeadGraph] = None,
+        mmproj: Any = None,
+        lora_registry: Any = None,
+        chat_template: Optional[str] = None,
     ) -> None:
         self.model_name = str(model_name)
         self.vocab_size = int(vocab_size)
@@ -658,6 +829,12 @@ class NexusEngine:
         self._moe_hypervisor = moe_hypervisor
         self._step_id: int = 0
         self.arch_profile = arch_profile
+        self.hc_streams = max(1, int(hc_streams))
+        self.ple_store = ple_store
+        self.mtp_head = mtp_head
+        self.mmproj = mmproj
+        self.lora_registry = lora_registry
+        self.chat_template = chat_template
         self.tokenizer = tokenizer or _SimpleTokenizer(vocab_size=self.vocab_size)
         self.sparse_engine = (
             MobileSparseEngine(profile=self.device_profile) if self.sparse_tau > 0.0 else None
@@ -823,6 +1000,202 @@ class NexusEngine:
         )
 
     @classmethod
+    def from_hybrid_synthetic(
+        cls,
+        *,
+        vocab_size: int = 256,
+        hidden_dim: int = 64,
+        inter_dim: int = 128,
+        num_layers: int = 4,
+        num_heads: int = 4,
+        num_kv_heads: int = 2,
+        hc_streams: int = 4,
+        num_experts: int = 4,
+        moe_top_k: int = 2,
+        ple_dim: int = 32,
+        ple_path: Optional[str | os.PathLike[str]] = None,
+        ple_ram_budget_mb: float = 0.016,
+        indexer_budget_k: int = 8,
+        precision: str = "fp32",
+        kv_mode: str = "fp32_exact",
+        with_mmproj: bool = True,
+        with_mtp: bool = True,
+        seed: int = 44,
+        model_name: str = "nexus-hybrid-synthetic",
+    ) -> NexusEngine:
+        """Build a runnable frontier hybrid engine (HC + 3:1 DeltaNet/Full+Indexer + MoE + Lazy PLE + MTP + mmproj)."""
+        import tempfile
+        from .core.lazy_ple import LazyPleStore
+        from .core.lora import LoraAdapterRegistry
+        from .core.mmproj import MmprojVisionEncoder
+        from .gguf_loader import write_gguf_v3
+
+        rng = np.random.default_rng(seed)
+        h = int(hidden_dim)
+        inter = int(inter_dim)
+        hd = max(1, h // num_heads)
+        kv_dim = num_kv_heads * hd
+        cs = max(1, int(hc_streams))
+        sc = np.float32(0.05)
+
+        embed = (rng.standard_normal((vocab_size, h)) * 0.1).astype(np.float32)
+        final_norm = np.ones(h, dtype=np.float32)
+
+        # Build bounded-RAM on-disk Lazy PLE table (IQ4_NL requires ple_dim * num_layers % 32 == 0).
+        eff_ple_dim = max(32, ((int(ple_dim) + 31) // 32) * 32)
+        ple_row_elems = eff_ple_dim * max(1, int(num_layers))
+        if ple_path is None:
+            tmp_dir = Path(tempfile.mkdtemp(prefix="nexus_v44_ple_"))
+            ple_file = tmp_dir / "ple_table.gguf"
+        else:
+            ple_file = Path(ple_path)
+        ple_f32 = (rng.standard_normal((vocab_size, ple_row_elems)) * 0.05).astype(np.float32)
+        write_gguf_v3(
+            ple_file,
+            {"general.architecture": "hybrid_ple"},
+            [("per_layer_embd.weight", (ple_row_elems, vocab_size), GGMLType.F32, ple_f32.tobytes())],
+        )
+        with GGUFReader(ple_file, use_mmap=False) as pr:
+            ple_store = LazyPleStore.from_gguf_tensor(
+                pr,
+                "per_layer_embd.weight",
+                num_layers=max(1, int(num_layers)),
+                ple_dim=eff_ple_dim,
+                ram_budget_mb=ple_ram_budget_mb,
+            )
+
+        layers: list[_LayerGraph] = []
+        for li in range(max(1, int(num_layers))):
+            is_full = ((li + 1) % 4 == 0) or (li == num_layers - 1)
+            wg_d = (rng.standard_normal((inter, h)) * sc).astype(np.float32)
+            wu_d = (rng.standard_normal((inter, h)) * sc).astype(np.float32)
+            wd_d = (rng.standard_normal((h, inter)) * sc).astype(np.float32)
+
+            log_hc_a = np.eye(cs, dtype=np.float32) * 2.0 + (rng.standard_normal((cs, cs)) * 0.05).astype(np.float32)
+            log_hc_f = np.eye(cs, dtype=np.float32) * 2.0 + (rng.standard_normal((cs, cs)) * 0.05).astype(np.float32)
+            hc_attn = _HyperConnWeights(
+                alpha=np.full(cs, 1.0 / cs, dtype=np.float32),
+                log_h_res=log_hc_a,
+                beta=np.full(cs, 1.0 / cs, dtype=np.float32),
+            )
+            hc_ffn = _HyperConnWeights(
+                alpha=np.full(cs, 1.0 / cs, dtype=np.float32),
+                log_h_res=log_hc_f,
+                beta=np.full(cs, 1.0 / cs, dtype=np.float32),
+            )
+
+            deltanet = None
+            indexer = None
+            if is_full:
+                idx_h, idx_d = 2, max(8, min(16, hd))
+                indexer = _SparseIndexerWeights(
+                    w_q_idx=(rng.standard_normal((idx_h * idx_d, h)) * sc).astype(np.float32),
+                    w_k_idx=(rng.standard_normal((idx_h * idx_d, h)) * sc).astype(np.float32),
+                    w_idx=(rng.standard_normal((idx_h, h)) * sc).astype(np.float32),
+                    n_idx_heads=idx_h,
+                    idx_dim=idx_d,
+                    budget_k=int(indexer_budget_k),
+                    sink_tokens=2,
+                    local_window=4,
+                )
+            else:
+                dn_h = max(1, min(4, num_heads))
+                dn_dk = max(4, h // dn_h)
+                dn_dv = dn_dk
+                conv_w = 4
+                conv_dim = dn_h * (2 * dn_dk + dn_dv)
+                deltanet = _DeltaNetWeights(
+                    w_q=(rng.standard_normal((dn_h * dn_dk, h)) * sc).astype(np.float32),
+                    w_k=(rng.standard_normal((dn_h * dn_dk, h)) * sc).astype(np.float32),
+                    w_v=(rng.standard_normal((dn_h * dn_dv, h)) * sc).astype(np.float32),
+                    conv_weight=(rng.standard_normal((conv_dim, conv_w)) * 0.1).astype(np.float32),
+                    w_alpha=(rng.standard_normal((dn_h, h)) * 0.05).astype(np.float32),
+                    w_beta=(rng.standard_normal((dn_h, h)) * 0.05).astype(np.float32),
+                    w_gate=(rng.standard_normal((dn_h * dn_dv, h)) * sc).astype(np.float32),
+                    norm=np.ones(dn_dv, dtype=np.float32),
+                    w_out=(rng.standard_normal((h, dn_h * dn_dv)) * sc).astype(np.float32),
+                    num_heads=dn_h,
+                    d_k=dn_dk,
+                    d_v=dn_dv,
+                    conv_width=conv_w,
+                )
+
+            moe = None
+            if num_experts > 1:
+                moe = _MoEWeights(
+                    router=(rng.standard_normal((num_experts, h)) * sc).astype(np.float32),
+                    experts_gate=[(rng.standard_normal((inter, h)) * sc).astype(np.float32) for _ in range(num_experts)],
+                    experts_up=[(rng.standard_normal((inter, h)) * sc).astype(np.float32) for _ in range(num_experts)],
+                    experts_down=[(rng.standard_normal((h, inter)) * sc).astype(np.float32) for _ in range(num_experts)],
+                    top_k=max(1, min(int(moe_top_k), num_experts)),
+                    shared_gate=(rng.standard_normal((inter, h)) * sc).astype(np.float32),
+                    shared_up=(rng.standard_normal((inter, h)) * sc).astype(np.float32),
+                    shared_down=(rng.standard_normal((h, inter)) * sc).astype(np.float32),
+                )
+
+            ple_lw = _PleLayerWeights(
+                gate=(rng.standard_normal((h, eff_ple_dim)) * sc).astype(np.float32),
+                proj=(rng.standard_normal((h, eff_ple_dim)) * sc).astype(np.float32),
+                norm=np.ones(h, dtype=np.float32),
+            )
+
+            layers.append(
+                _LayerGraph(
+                    attn_norm=np.ones(h, dtype=np.float32),
+                    ffn_norm=np.ones(h, dtype=np.float32),
+                    w_q=NexusLinear.from_weight(rng.standard_normal((h, h)).astype(np.float32) * sc, precision=precision, layer_name=f"blk.{li}.attn_q.weight"),
+                    w_k=NexusLinear.from_weight(rng.standard_normal((kv_dim, h)).astype(np.float32) * sc, precision=precision, layer_name=f"blk.{li}.attn_k.weight"),
+                    w_v=NexusLinear.from_weight(rng.standard_normal((kv_dim, h)).astype(np.float32) * sc, precision=precision, layer_name=f"blk.{li}.attn_v.weight"),
+                    w_o=NexusLinear.from_weight(rng.standard_normal((h, h)).astype(np.float32) * sc, precision=precision, layer_name=f"blk.{li}.attn_output.weight"),
+                    w_gate=NexusLinear.from_weight(wg_d, precision=precision, layer_name=f"blk.{li}.ffn_gate.weight"),
+                    w_up=NexusLinear.from_weight(wu_d, precision=precision, layer_name=f"blk.{li}.ffn_up.weight"),
+                    w_down=NexusLinear.from_weight(wd_d, precision=precision, layer_name=f"blk.{li}.ffn_down.weight"),
+                    layer_kind="full_attention" if is_full else "linear_deltanet",
+                    hc_attn=hc_attn if cs > 1 else None,
+                    hc_ffn=hc_ffn if cs > 1 else None,
+                    indexer=indexer,
+                    deltanet=deltanet,
+                    moe=moe,
+                    ple=ple_lw,
+                )
+            )
+
+        head_w = (rng.standard_normal((vocab_size, h)) * sc).astype(np.float32)
+        lm_head = NexusLinear.from_weight(head_w, precision=precision, layer_name="output.weight")
+        mtp_head = (
+            _MtpHeadGraph(
+                enorm=np.ones(h, dtype=np.float32),
+                hnorm=np.ones(h, dtype=np.float32),
+                eh_proj=(rng.standard_normal((h, h * 2)) * sc).astype(np.float32),
+                lm_head=lm_head,
+            )
+            if with_mtp
+            else None
+        )
+        mmproj = MmprojVisionEncoder.from_synthetic(llm_dim=h, vision_dim=min(32, h), seed=seed + 1) if with_mmproj else None
+        return cls(
+            model_name=model_name,
+            vocab_size=vocab_size,
+            hidden_dim=h,
+            num_layers=len(layers),
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            precision=precision,
+            kv_mode=kv_mode,
+            kv_eps_mass=0.0 if kv_mode in ("fp32_exact", "bf16_exact") else 1e-3,
+            source_dtype="float32",
+            embed_weight=embed,
+            final_norm=final_norm,
+            layers=layers,
+            lm_head=lm_head,
+            hc_streams=cs,
+            ple_store=ple_store,
+            mtp_head=mtp_head,
+            mmproj=mmproj,
+            lora_registry=LoraAdapterRegistry(),
+        )
+
+    @classmethod
     def from_path(
         cls,
         path: str | os.PathLike[str],
@@ -839,6 +1212,11 @@ class NexusEngine:
         build_graph: bool = True,
         use_shared_registry: bool = True,
         file_info: Optional[dict[str, Any]] = None,
+        mmproj_path: Optional[str | os.PathLike[str]] = None,
+        lora_paths: Optional[Sequence[str | os.PathLike[str]]] = None,
+        lazy_ple: bool = True,
+        ple_ram_budget_mb: float = 16.0,
+        chat_template: Optional[str] = None,
     ) -> NexusEngine:
         """Load a `.gguf` or `.safetensors` file cleanly with optional refcounted weight sharing."""
         p = Path(path)
@@ -938,6 +1316,11 @@ class NexusEngine:
         final_norm: Optional[np.ndarray] = None
         lm_head: Optional[NexusLinear] = None
         lm_head_x12: Optional[NexusMatrix] = None
+        ple_store: Any = None
+        mtp_head: Optional[_MtpHeadGraph] = None
+        mmproj: Any = None
+        hc_streams_cfg = max(1, int(meta.get(f"{arch}.hc_streams", 1)))
+        chat_tmpl = chat_template if chat_template is not None else meta.get("tokenizer.chat_template")
         layers: list[_LayerGraph] = []
 
         if build_graph:
@@ -951,6 +1334,21 @@ class NexusEngine:
             if emb_name is not None:
                 embed_w = loader.get_tensor_f32(emb_name)
                 vocab_size, hidden_dim = int(embed_w.shape[0]), int(embed_w.shape[1])
+
+            if lazy_ple and loader._gguf is not None:
+                ple_name = _pick("per_layer_embd.weight", "per_layer_token_embd.weight", "model.per_layer_embd.weight")
+                if ple_name is not None:
+                    try:
+                        from .core.lazy_ple import LazyPleStore
+
+                        ple_store = LazyPleStore.from_gguf_tensor(
+                            loader._gguf,
+                            ple_name,
+                            num_layers=max(1, num_layers or 1),
+                            ram_budget_mb=ple_ram_budget_mb,
+                        )
+                    except Exception:
+                        ple_store = None
 
             norm_name = _pick("output_norm.weight", "model.norm.weight", "norm.weight")
             if norm_name is not None:
@@ -1033,6 +1431,14 @@ class NexusEngine:
                     num_layers = len(layers)
                     num_kv_heads = max(1, layers[0].w_k.out_features // max(1, hidden_dim // max(1, num_heads)))
 
+        if mmproj_path is not None:
+            from .core.mmproj import MmprojVisionEncoder
+
+            mmproj = MmprojVisionEncoder.from_gguf(mmproj_path)
+
+        from .core.lora import LoraAdapter, LoraAdapterRegistry
+
+        lora_reg = LoraAdapterRegistry()
         eng = cls(
             model_name=str(meta.get("general.name", p.stem)),
             vocab_size=max(1, vocab_size),
@@ -1059,7 +1465,18 @@ class NexusEngine:
             lm_head_x12=lm_head_x12,
             tokenizer=tokenizer,
             arch_profile=arch_profile_obj,
+            hc_streams=hc_streams_cfg,
+            ple_store=ple_store,
+            mtp_head=mtp_head,
+            mmproj=mmproj,
+            lora_registry=lora_reg,
+            chat_template=str(chat_tmpl) if chat_tmpl else None,
         )
+        if lora_paths:
+            for lp in lora_paths:
+                lpath = Path(lp)
+                ad = LoraAdapter.from_gguf(lpath) if lpath.suffix.lower() == ".gguf" else LoraAdapter.from_safetensors(lpath)
+                lora_reg.attach(eng, ad)
         if reg_key is not None:
             GLOBAL_WEIGHT_REGISTRY.register(
                 reg_key,
@@ -1120,14 +1537,160 @@ class NexusEngine:
             self._rope_cap = new_cap
         return self._rope_cos, self._rope_sin
 
+    def _run_deltanet_layer(
+        self,
+        li: int,
+        dn: _DeltaNetWeights,
+        h: np.ndarray,
+        *,
+        ssm_states: Optional[dict[int, np.ndarray]] = None,
+        conv_states: Optional[dict[int, np.ndarray]] = None,
+        ssm_manager: Any = None,
+    ) -> np.ndarray:
+        """Exact Gated DeltaNet recurrent sublayer with O(1) state and Conv1D shift register."""
+        T = int(h.shape[0])
+        nh, dk, dv = dn.num_heads, dn.d_k, dn.d_v
+        q_all = (h @ dn.w_q.T).reshape(T, nh, dk)
+        k_all = (h @ dn.w_k.T).reshape(T, nh, dk)
+        v_all = (h @ dn.w_v.T).reshape(T, nh, dv)
+        alpha_raw = h @ dn.w_alpha.T  # [T, nh]
+        beta_raw = h @ dn.w_beta.T    # [T, nh]
+        gate_all = (h @ dn.w_gate.T).reshape(T, nh, dv)
+
+        # Initialize or reuse O(1) per-layer recurrent state & conv1d buffer
+        if ssm_states is not None:
+            S = ssm_states.get(li)
+            if S is None or S.shape != (nh, dk, dv):
+                S = np.zeros((nh, dk, dv), dtype=np.float32)
+                ssm_states[li] = S
+        else:
+            S = np.zeros((nh, dk, dv), dtype=np.float32)
+
+        cdim = nh * (2 * dk + dv)
+        if conv_states is not None:
+            cstate = conv_states.get(li)
+            if cstate is None or cstate.shape != (cdim, dn.conv_width):
+                cstate = np.zeros((cdim, dn.conv_width), dtype=np.float32)
+                conv_states[li] = cstate
+        else:
+            cstate = np.zeros((cdim, dn.conv_width), dtype=np.float32)
+
+        use_mgr = (
+            ssm_manager is not None
+            and hasattr(ssm_manager, "step_deltanet")
+            and T <= int(ssm_manager.cfg.max_draft_k)
+            and int(ssm_manager.cfg.num_heads) == nh
+            and int(ssm_manager.cfg.d_k) == dk
+            and int(ssm_manager.cfg.d_v) == dv
+        )
+        out = np.empty((T, nh, dv), dtype=np.float32)
+        for t in range(T):
+            # Depthwise causal Conv1D + SiLU over concatenated [q, k, v]
+            cin = np.concatenate([q_all[t].ravel(), k_all[t].ravel(), v_all[t].ravel()]).astype(np.float32)
+            cstate_next = np.empty_like(cstate)
+            if dn.conv_width > 1:
+                cstate_next[:, :-1] = cstate[:, 1:]
+            cstate_next[:, -1] = cin
+            conv_out = _silu(np.sum(cstate_next * dn.conv_weight, axis=1))
+            q_t = conv_out[: nh * dk].reshape(nh, dk)
+            k_t = conv_out[nh * dk : 2 * nh * dk].reshape(nh, dk)
+            v_t = conv_out[2 * nh * dk :].reshape(nh, dv)
+            # L2-normalize q, k for DeltaNet stability
+            q_t = q_t / np.maximum(np.linalg.norm(q_t, axis=-1, keepdims=True), np.float32(1e-6))
+            k_t = k_t / np.maximum(np.linalg.norm(k_t, axis=-1, keepdims=True), np.float32(1e-6))
+
+            alpha_t = (np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(alpha_raw[t], -40.0, 40.0)))).astype(np.float32)
+            beta_t = (np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(beta_raw[t], -40.0, 40.0)))).astype(np.float32)
+            stepped = False
+            if use_mgr:
+                use_conv = (
+                    int(ssm_manager.cfg.conv_dim) == cdim
+                    and int(ssm_manager.cfg.conv_width) == dn.conv_width
+                )
+                try:
+                    rc = int(
+                        ssm_manager.step_deltanet(
+                            li,
+                            S,
+                            alpha_t,
+                            beta_t,
+                            k_t,
+                            v_t,
+                            conv_state=cstate if use_conv else None,
+                            conv_in=cin if use_conv else None,
+                        )
+                    )
+                    stepped = (rc == 0)
+                    if stepped and not use_conv:
+                        cstate[:] = cstate_next
+                except Exception:
+                    stepped = False
+            if not stepped:
+                cstate[:] = cstate_next
+                for hh in range(nh):
+                    u_h = (alpha_t[hh] * k_t[hh]) @ S[hh]
+                    w_h = beta_t[hh] * (v_t[hh] - u_h)
+                    S[hh] = alpha_t[hh] * S[hh] + np.outer(k_t[hh], w_h)
+            for hh in range(nh):
+                y_h = q_t[hh] @ S[hh]
+                out[t, hh] = _rms_norm(y_h, dn.norm, self.rms_eps) * _silu(gate_all[t, hh])
+
+        return (out.reshape(T, nh * dv) @ dn.w_out.T).astype(np.float32, copy=False)
+
+    def _run_moe_layer(self, moe: _MoEWeights, hf: np.ndarray) -> np.ndarray:
+        """Run sparse top-k Mixture-of-Experts FFN with optional native `QuantMatrix.moe_grouped_gemm`."""
+        T = int(hf.shape[0])
+        logits = hf @ moe.router.T  # [T, E]
+        logits = logits - np.max(logits, axis=-1, keepdims=True)
+        probs = np.exp(np.clip(logits, -60.0, 0.0))
+        probs /= np.maximum(np.sum(probs, axis=-1, keepdims=True), 1e-30)
+        k = max(1, min(int(moe.top_k), len(moe.experts_gate)))
+        top_idx = np.argsort(-probs, axis=-1)[:, :k].astype(np.int32)
+        top_w = np.take_along_axis(probs, top_idx, axis=-1).astype(np.float32)
+        if moe.norm_topk_prob:
+            top_w /= np.maximum(np.sum(top_w, axis=-1, keepdims=True), np.float32(1e-9))
+
+        if moe.experts_gate and isinstance(moe.experts_gate[0], QuantMatrix):
+            out = np.asarray(
+                QuantMatrix.moe_grouped_gemm(
+                    moe.experts_gate, moe.experts_up, moe.experts_down, hf, top_idx, top_w
+                ),
+                dtype=np.float32,
+            )
+        else:
+            out = np.zeros_like(hf, dtype=np.float32)
+            for t in range(T):
+                xt = hf[t : t + 1]
+                for slot in range(k):
+                    eid = int(top_idx[t, slot])
+                    wt = top_w[t, slot]
+                    g = xt @ moe.experts_gate[eid].T
+                    u = xt @ moe.experts_up[eid].T
+                    h_mid = swiglu_act_f32(g, u)
+                    out[t] += wt * (h_mid @ moe.experts_down[eid].T)[0]
+
+        if moe.shared_gate is not None and moe.shared_up is not None and moe.shared_down is not None:
+            sg = hf @ moe.shared_gate.T
+            su = hf @ moe.shared_up.T
+            out = out + (swiglu_act_f32(sg, su) @ moe.shared_down.T)
+        return out.astype(np.float32, copy=False)
+
     def _run_graph_hidden(
         self,
         token_ids: Sequence[int],
         *,
         kv_caches: Optional[list[NexusKvTurbo]] = None,
         pos_offset: int = 0,
+        inputs_embeds: Optional[np.ndarray] = None,
+        ssm_states: Optional[dict[int, np.ndarray]] = None,
+        conv_states: Optional[dict[int, np.ndarray]] = None,
+        indexer_k_caches: Optional[dict[int, np.ndarray]] = None,
+        ssm_manager: Any = None,
     ) -> np.ndarray:
-        if self._embed_weight is None:
+        if inputs_embeds is not None:
+            x = np.ascontiguousarray(inputs_embeds, dtype=np.float32).copy()
+            ids_list = [0] * int(x.shape[0])
+        elif self._embed_weight is None:
             # Header-only checkpoint without full transformer tensors: return deterministic embedding hash
             ids = np.asarray([int(t) for t in token_ids], dtype=np.int64)
             h = np.zeros((ids.size, self.hidden_dim), dtype=np.float32)
@@ -1135,57 +1698,134 @@ class NexusEngine:
                 rng = np.random.default_rng((ti * 2654435761 + 17) & 0xFFFFFFFF)
                 h[i] = rng.standard_normal(self.hidden_dim).astype(np.float32) * 0.1
             return h
+        else:
+            ids = np.clip(np.asarray([int(t) for t in token_ids], dtype=np.int64), 0, self._embed_weight.shape[0] - 1)
+            x = self._embed_weight[ids].astype(np.float32, copy=True)  # [T, H]
+            ids_list = [int(t) for t in ids.tolist()]
 
-        ids = np.clip(np.asarray([int(t) for t in token_ids], dtype=np.int64), 0, self._embed_weight.shape[0] - 1)
-        x = self._embed_weight[ids].astype(np.float32, copy=True)  # [T, H]
         T = int(x.shape[0])
         pos_ids = np.arange(pos_offset, pos_offset + T, dtype=np.int64)
         rope_tbl = self._get_rope_tables(pos_offset + T)
+        use_hc = self.hc_streams > 1 and any(ly.hc_attn is not None or ly.hc_ffn is not None for ly in self._layers)
+        streams = np.repeat(x[:, None, :], self.hc_streams, axis=1) if use_hc else None
 
         for li, layer in enumerate(self._layers):
-            h = _rms_norm(x, layer.attn_norm, self.rms_eps)
-            q = layer.w_q(h).reshape(T, self.num_heads, self.head_dim)
-            k = layer.w_k(h).reshape(T, self.num_kv_heads, self.head_dim)
-            v = layer.w_v(h).reshape(T, self.num_kv_heads, self.head_dim)
+            # Hyper-Connection pre-mix (if enabled)
+            if use_hc and streams is not None and layer.hc_attn is not None:
+                alpha_t = np.broadcast_to(layer.hc_attn.alpha[None, :], (T, self.hc_streams))
+                x_in = hc_pre_mix_f32(streams, alpha_t)
+            else:
+                x_in = x
 
-            q_h = np.transpose(q, (1, 0, 2))  # [Hq, T, D]
-            k_h = np.transpose(k, (1, 0, 2))  # [Hkv, T, D]
-            v_h = np.transpose(v, (1, 0, 2))  # [Hkv, T, D]
-            q_h = _apply_rope(q_h, pos_ids, self.rope_theta, cos_sin=rope_tbl)
-            k_h = _apply_rope(k_h, pos_ids, self.rope_theta, cos_sin=rope_tbl)
-
-            if kv_caches is not None and li < len(kv_caches):
-                kv = kv_caches[li]
-                kv.append(k_h, v_h)
-                eff_eps = self.kv_eps_mass
-                # Causal mask required whenever Q > 1 (prefill or multi-token spec verify)!
-                attn_out_h, _ = kv.attend(
-                    q_h,
-                    eps_mass=eff_eps,
-                    use_cert_prune=(eff_eps > 0.0 and kv.num_pages > 2 and T == 1),
-                    query_pos=pos_ids if T > 1 else None,
+            h = _rms_norm(x_in, layer.attn_norm, self.rms_eps)
+            if layer.layer_kind == "linear_deltanet" and layer.deltanet is not None:
+                attn_sub = self._run_deltanet_layer(
+                    li,
+                    layer.deltanet,
+                    h,
+                    ssm_states=ssm_states,
+                    conv_states=conv_states,
+                    ssm_manager=ssm_manager,
                 )
             else:
-                # Causal self-attention over current span (cached mask by T)
-                scale = np.float32(1.0 / np.sqrt(float(self.head_dim)))
-                attn_out_h = np.zeros_like(q_h)
-                mask = self._causal_mask_cache.get(T)
-                if mask is None:
-                    mask = np.triu(np.ones((T, T), dtype=bool), k=1)
-                    if len(self._causal_mask_cache) >= 64:
-                        self._causal_mask_cache.clear()
-                    self._causal_mask_cache[T] = mask
-                for hh in range(self.num_heads):
-                    kvh = (hh * self.num_kv_heads) // max(1, self.num_heads) if self.num_kv_heads > 0 else 0
-                    scores = (q_h[hh] @ k_h[kvh].T) * scale
-                    scores = np.where(mask, np.float32(-1e9), scores)
-                    scores -= np.max(scores, axis=-1, keepdims=True)
-                    w = np.exp(np.clip(scores, -80.0, 0.0))
-                    w /= np.maximum(np.sum(w, axis=-1, keepdims=True), 1e-30)
-                    attn_out_h[hh] = w @ v_h[kvh]
+                q = layer.w_q(h).reshape(T, self.num_heads, self.head_dim)
+                k = layer.w_k(h).reshape(T, self.num_kv_heads, self.head_dim)
+                v = layer.w_v(h).reshape(T, self.num_kv_heads, self.head_dim)
 
-            attn_flat = np.transpose(attn_out_h, (1, 0, 2)).reshape(T, -1)
-            x = x + layer.w_o(attn_flat)
+                q_h = np.transpose(q, (1, 0, 2))  # [Hq, T, D]
+                k_h = np.transpose(k, (1, 0, 2))  # [Hkv, T, D]
+                v_h = np.transpose(v, (1, 0, 2))  # [Hkv, T, D]
+                q_h = _apply_rope(q_h, pos_ids, self.rope_theta, cos_sin=rope_tbl)
+                k_h = _apply_rope(k_h, pos_ids, self.rope_theta, cos_sin=rope_tbl)
+
+                if layer.indexer is not None:
+                    idx_w = layer.indexer
+                    qi = (h @ idx_w.w_q_idx.T).reshape(T, idx_w.n_idx_heads, idx_w.idx_dim)
+                    ki = (h @ idx_w.w_k_idx.T).reshape(T, idx_w.n_idx_heads, idx_w.idx_dim)
+                    wi = h @ idx_w.w_idx.T
+                    if indexer_k_caches is not None and pos_offset > 0 and li in indexer_k_caches:
+                        prev_ki = indexer_k_caches[li][:pos_offset]
+                        k_idx_full = np.concatenate([prev_ki, ki], axis=0)
+                    else:
+                        k_idx_full = ki
+                    if indexer_k_caches is not None:
+                        indexer_k_caches[li] = k_idx_full
+                    sel_idx, sel_cnt = sparse_indexer_topk_f32(
+                        qi,
+                        k_idx_full,
+                        wi,
+                        budget_k=idx_w.budget_k,
+                        sink_tokens=idx_w.sink_tokens,
+                        local_window=idx_w.local_window,
+                        pos_offset=pos_offset,
+                        causal=True,
+                    )
+                    if kv_caches is not None and li < len(kv_caches):
+                        kv = kv_caches[li]
+                        kv.append(k_h, v_h)
+                        if hasattr(kv, "materialize_kv"):
+                            k_full, v_full = kv.materialize_kv()
+                        else:
+                            k_full, v_full = k_h, v_h
+                    else:
+                        k_full, v_full = k_h, v_h
+                    scale = np.float32(1.0 / np.sqrt(float(self.head_dim)))
+                    attn_out_h = np.zeros_like(q_h)
+                    for qi_pos in range(T):
+                        cnt = int(sel_cnt[qi_pos])
+                        if cnt <= 0:
+                            continue
+                        idxs = sel_idx[qi_pos, :cnt]
+                        idxs = idxs[(idxs >= 0) & (idxs < k_full.shape[1])]
+                        if idxs.size == 0:
+                            continue
+                        for hh in range(self.num_heads):
+                            kvh = (hh * self.num_kv_heads) // max(1, self.num_heads)
+                            ks = k_full[kvh, idxs]
+                            vs = v_full[kvh, idxs]
+                            sc_vec = (ks @ q_h[hh, qi_pos]) * scale
+                            sc_vec -= np.max(sc_vec)
+                            w_vec = np.exp(np.clip(sc_vec, -80.0, 0.0))
+                            w_vec /= np.maximum(np.sum(w_vec), 1e-30)
+                            attn_out_h[hh, qi_pos] = w_vec @ vs
+                elif kv_caches is not None and li < len(kv_caches):
+                    kv = kv_caches[li]
+                    kv.append(k_h, v_h)
+                    eff_eps = self.kv_eps_mass
+                    attn_out_h, _ = kv.attend(
+                        q_h,
+                        eps_mass=eff_eps,
+                        use_cert_prune=(eff_eps > 0.0 and kv.num_pages > 2 and T == 1),
+                        query_pos=pos_ids if T > 1 else None,
+                    )
+                else:
+                    scale = np.float32(1.0 / np.sqrt(float(self.head_dim)))
+                    attn_out_h = np.zeros_like(q_h)
+                    mask = self._causal_mask_cache.get(T)
+                    if mask is None:
+                        mask = np.triu(np.ones((T, T), dtype=bool), k=1)
+                        if len(self._causal_mask_cache) >= 64:
+                            self._causal_mask_cache.clear()
+                        self._causal_mask_cache[T] = mask
+                    for hh in range(self.num_heads):
+                        kvh = (hh * self.num_kv_heads) // max(1, self.num_heads) if self.num_kv_heads > 0 else 0
+                        scores = (q_h[hh] @ k_h[kvh].T) * scale
+                        scores = np.where(mask, np.float32(-1e9), scores)
+                        scores -= np.max(scores, axis=-1, keepdims=True)
+                        w = np.exp(np.clip(scores, -80.0, 0.0))
+                        w /= np.maximum(np.sum(w, axis=-1, keepdims=True), 1e-30)
+                        attn_out_h[hh] = w @ v_h[kvh]
+
+                attn_flat = np.transpose(attn_out_h, (1, 0, 2)).reshape(T, -1)
+                attn_sub = layer.w_o(attn_flat)
+
+            if use_hc and streams is not None and layer.hc_attn is not None:
+                h_res_t = np.broadcast_to(layer.hc_attn.h_res()[None, :, :], (T, self.hc_streams, self.hc_streams))
+                beta_t = np.broadcast_to(layer.hc_attn.beta[None, :], (T, self.hc_streams))
+                streams = hc_post_mix_f32(streams, h_res_t, beta_t, attn_sub)
+                x = np.mean(streams, axis=1)
+            else:
+                x = x + attn_sub
 
             if self._moe_hypervisor is not None and li + 1 < len(self._layers):
                 prefetch_fn = getattr(self._moe_hypervisor, "prefetch_lookahead", None)
@@ -1195,8 +1835,28 @@ class NexusEngine:
                     except Exception:
                         pass
 
-            hf = _rms_norm(x, layer.ffn_norm, self.rms_eps)
-            if (
+            # Optional Per-Layer Embedding (Lazy PLE) gated injection
+            if layer.ple is not None and self.ple_store is not None and inputs_embeds is None:
+                ple_vec = self.ple_store.lookup(ids_list, layer_idx=li)
+                if ple_vec.shape[0] == T:
+                    gate_p = np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(ple_vec @ layer.ple.gate.T, -40.0, 40.0)))
+                    ple_inj = gate_p * (ple_vec @ layer.ple.proj.T)
+                    if layer.ple.norm is not None:
+                        ple_inj = _rms_norm(ple_inj, layer.ple.norm, self.rms_eps)
+                    x = x + ple_inj
+                    if use_hc and streams is not None:
+                        streams = streams + ple_inj[:, None, :]
+
+            if use_hc and streams is not None and layer.hc_ffn is not None:
+                alpha_f = np.broadcast_to(layer.hc_ffn.alpha[None, :], (T, self.hc_streams))
+                x_ff_in = hc_pre_mix_f32(streams, alpha_f)
+            else:
+                x_ff_in = x
+
+            hf = _rms_norm(x_ff_in, layer.ffn_norm, self.rms_eps)
+            if layer.moe is not None:
+                ff_out = self._run_moe_layer(layer.moe, hf)
+            elif (
                 self.sparse_engine is not None
                 and self.sparse_tau > 0.0
                 and layer.w_gate_f32 is not None
@@ -1224,7 +1884,14 @@ class NexusEngine:
                 ff_out = swiglu_exact(layer.w_gate._nx_mat, layer.w_up._nx_mat, layer.w_down._nx_mat, hf)
             else:
                 ff_out = layer.w_down(swiglu_act_f32(layer.w_gate(hf), layer.w_up(hf)))
-            x = x + ff_out
+
+            if use_hc and streams is not None and layer.hc_ffn is not None:
+                h_res_f = np.broadcast_to(layer.hc_ffn.h_res()[None, :, :], (T, self.hc_streams, self.hc_streams))
+                beta_f = np.broadcast_to(layer.hc_ffn.beta[None, :], (T, self.hc_streams))
+                streams = hc_post_mix_f32(streams, h_res_f, beta_f, ff_out)
+                x = np.mean(streams, axis=1)
+            else:
+                x = x + ff_out
 
         if self._final_norm is not None:
             x = _rms_norm(x, self._final_norm, self.rms_eps)
@@ -1237,24 +1904,236 @@ class NexusEngine:
         *,
         kv_caches: Optional[list[NexusKvTurbo]] = None,
         pos_offset: int = 0,
+        inputs_embeds: Optional[np.ndarray] = None,
+        ssm_states: Optional[dict[int, np.ndarray]] = None,
+        conv_states: Optional[dict[int, np.ndarray]] = None,
+        indexer_k_caches: Optional[dict[int, np.ndarray]] = None,
+        ssm_manager: Any = None,
     ) -> np.ndarray:
         """Compute exact `[T, vocab_size]` logits for `token_ids` with a single `lm_head` projection."""
-        if self._module is not None:
+        if self._module is not None and inputs_embeds is None:
             return self._run_module_logits(token_ids)
-        h = self._run_graph_hidden(token_ids, kv_caches=kv_caches, pos_offset=pos_offset)
+        h = self._run_graph_hidden(
+            token_ids,
+            kv_caches=kv_caches,
+            pos_offset=pos_offset,
+            inputs_embeds=inputs_embeds,
+            ssm_states=ssm_states,
+            conv_states=conv_states,
+            indexer_k_caches=indexer_k_caches,
+            ssm_manager=ssm_manager,
+        )
+        return self._project_logits(h)
+
+    def _project_logits(self, h: np.ndarray) -> np.ndarray:
         _prec_low = str(self.precision or "auto").strip().lower()
         if self._lm_head is not None and (
             _prec_low == "fp32"
             or self._lm_head._q_mat is not None
             or self._lm_head._q2_mat is not None
+            or bool(getattr(self._lm_head, "_loras", None))
         ):
             return np.asarray(self._lm_head(h), dtype=np.float32)
         if self._lm_head_x12 is not None and self._lm_head_x12.cols == h.shape[-1]:
             return self._lm_head_x12.gemm_exact(h)
         if self._lm_head is not None:
             return np.asarray(self._lm_head(h), dtype=np.float32)
-        # Fallback projection when checkpoint is metadata/partial only
         return np.zeros((h.shape[0], self.vocab_size), dtype=np.float32)
+
+    def forward_multimodal(
+        self,
+        token_ids: Sequence[int],
+        *,
+        images: Optional[Sequence[Any]] = None,
+        video_frames: Optional[Sequence[Any]] = None,
+        image_token_id: int = -1,
+        kv_caches: Optional[list[NexusKvTurbo]] = None,
+        pos_offset: int = 0,
+    ) -> np.ndarray:
+        """Encode images/videos via attached `mmproj` and splice into `inputs_embeds`."""
+        vis_parts: list[np.ndarray] = []
+        if (images or video_frames) and self.mmproj is None:
+            raise RuntimeError("No mmproj vision encoder attached to NexusEngine")
+        if images and self.mmproj is not None:
+            for img in images:
+                vis_parts.append(self.mmproj.encode_image(img))
+        if video_frames and self.mmproj is not None:
+            v_emb, _vmeta = self.mmproj.encode_video(video_frames)
+            if v_emb.shape[0] > 0:
+                vis_parts.append(v_emb)
+        if not vis_parts:
+            return self.forward_logits(token_ids, kv_caches=kv_caches, pos_offset=pos_offset)
+        vis_all = np.concatenate(vis_parts, axis=0)
+        if self._embed_weight is not None:
+            ids = np.clip(np.asarray([int(t) for t in token_ids], dtype=np.int64), 0, self._embed_weight.shape[0] - 1)
+            txt_emb = self._embed_weight[ids].astype(np.float32, copy=True)
+        else:
+            txt_emb = np.zeros((len(token_ids), self.hidden_dim), dtype=np.float32)
+        if image_token_id >= 0 and any(int(t) == int(image_token_id) for t in token_ids):
+            pos = next(i for i, t in enumerate(token_ids) if int(t) == int(image_token_id))
+            combined = np.concatenate([txt_emb[:pos], vis_all, txt_emb[pos + 1 :]], axis=0)
+        else:
+            combined = np.concatenate([vis_all, txt_emb], axis=0)
+        return self.forward_logits(token_ids, kv_caches=kv_caches, pos_offset=pos_offset, inputs_embeds=combined)
+
+    def mtp_propose_draft(self, last_hidden: np.ndarray, last_token_id: int, *, k: int = 2) -> list[int]:
+        """Run attached `nextn` MTP head to propose greedy draft tokens (verified KL==0)."""
+        if self.mtp_head is None or self._embed_weight is None or k <= 0:
+            return []
+        h_cur = np.asarray(last_hidden, dtype=np.float32).reshape(-1)
+        tok = max(0, min(int(last_token_id), int(self._embed_weight.shape[0]) - 1))
+        drafts: list[int] = []
+        for _ in range(int(k)):
+            en = _rms_norm(self._embed_weight[tok][None, :], self.mtp_head.enorm, self.rms_eps)[0]
+            hn = _rms_norm(h_cur[None, :], self.mtp_head.hnorm, self.rms_eps)[0]
+            cat = np.concatenate([en, hn], axis=0)
+            h_cur = (cat @ self.mtp_head.eh_proj.T).astype(np.float32, copy=False)
+            if self.mtp_head.lm_head is not None:
+                logits = np.asarray(self.mtp_head.lm_head(h_cur[None, :]), dtype=np.float32)[0]
+            else:
+                logits = self._project_logits(h_cur[None, :])[0]
+            tok = int(np.argmax(logits))
+            drafts.append(tok)
+        return drafts
+
+    def load_lora(
+        self,
+        adapter_or_path: Any,
+        *,
+        scale: float = 1.0,
+        adapter_id: Optional[str] = None,
+    ) -> int:
+        from .core.lora import LoraAdapter, LoraAdapterRegistry
+
+        if self.lora_registry is None:
+            self.lora_registry = LoraAdapterRegistry()
+        if isinstance(adapter_or_path, LoraAdapter):
+            adapter = adapter_or_path
+        else:
+            p = Path(adapter_or_path)
+            adapter = (
+                LoraAdapter.from_gguf(p, scale=scale, adapter_id=adapter_id)
+                if p.suffix.lower() == ".gguf"
+                else LoraAdapter.from_safetensors(p, scale=scale, adapter_id=adapter_id)
+            )
+        return int(self.lora_registry.attach(self, adapter))
+
+    def unload_lora(self, adapter_id: str) -> bool:
+        if self.lora_registry is None:
+            return False
+        return bool(self.lora_registry.detach(adapter_id))
+
+    def list_loras(self) -> list[dict[str, Any]]:
+        if self.lora_registry is None:
+            return []
+        return list(self.lora_registry.list_adapters())
+
+    def generate_chat(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        max_tokens: int = 64,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        stop: Optional[Sequence[str | int]] = None,
+        tools: Optional[Sequence[dict[str, Any]]] = None,
+        tool_choice: Any = None,
+        reasoning_effort: Optional[str] = None,
+        enable_thinking: Optional[bool] = None,
+        reasoning_budget: Optional[int] = None,
+        seed: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Render chat template, generate with `reasoning_budget`, sanitize specials & parse tool calls."""
+        del tool_choice
+        from .core.tool_parser import ChatTemplateRenderer, PegToolCallParser, StreamingTokenSanitizer
+
+        renderer = ChatTemplateRenderer(self.chat_template)
+        prompt = renderer.render(
+            messages,
+            tools=tools,
+            add_generation_prompt=True,
+            reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
+        )
+        eff_top_p = 1.0 if top_p is None else float(top_p)
+        res = self.create_session().generate(
+            prompt,
+            max_new_tokens=max_tokens,
+            temperature=temperature,
+            top_p=eff_top_p,
+            stop=stop,
+            seed=seed,
+            reasoning_budget=reasoning_budget,
+        )
+        san = StreamingTokenSanitizer(parse_tools=bool(tools))
+        d1 = san.feed(res.text)
+        d2 = san.flush()
+        vis_text = d1.text + d2.text
+        reasoning_text = d1.reasoning + d2.reasoning
+        tcalls = list(d1.tool_calls) + list(d2.tool_calls)
+        if not tcalls and tools:
+            vis_text, tcalls = PegToolCallParser().parse(vis_text)
+        return {
+            "text": vis_text,
+            "reasoning": reasoning_text,
+            "tool_calls": tcalls,
+            "finish_reason": "tool_calls" if tcalls else res.stop_reason,
+            "usage": {"completion_tokens": res.tokens_generated},
+            "tok_per_s": res.tok_per_s,
+        }
+
+    async def generate_stream_chat(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        max_tokens: int = 64,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        stop: Optional[Sequence[str | int]] = None,
+        tools: Optional[Sequence[dict[str, Any]]] = None,
+        reasoning_effort: Optional[str] = None,
+        enable_thinking: Optional[bool] = None,
+        seed: Optional[int] = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream sanitized chat deltas (text, reasoning, parsed tool_calls)."""
+        from .core.tool_parser import ChatTemplateRenderer, StreamingTokenSanitizer
+
+        renderer = ChatTemplateRenderer(self.chat_template)
+        prompt = renderer.render(
+            messages,
+            tools=tools,
+            add_generation_prompt=True,
+            reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
+        )
+        san = StreamingTokenSanitizer(parse_tools=bool(tools))
+        eff_top_p = 1.0 if top_p is None else float(top_p)
+        async for delta in self.create_session().generate_stream(
+            prompt,
+            max_new_tokens=max_tokens,
+            temperature=temperature,
+            top_p=eff_top_p,
+            stop=stop,
+            seed=seed,
+        ):
+            sd = san.feed(delta.text)
+            if sd.text or sd.reasoning or sd.tool_calls or delta.finish_reason:
+                ev: dict[str, Any] = {"token": sd.text, "token_id": delta.token_id}
+                if sd.reasoning:
+                    ev["reasoning"] = sd.reasoning
+                if sd.tool_calls:
+                    ev["tool_calls"] = sd.tool_calls
+                if delta.finish_reason:
+                    ev["finish_reason"] = delta.finish_reason
+                yield ev
+        tail = san.flush()
+        if tail.text or tail.reasoning or tail.tool_calls:
+            ev_t: dict[str, Any] = {"token": tail.text}
+            if tail.reasoning:
+                ev_t["reasoning"] = tail.reasoning
+            if tail.tool_calls:
+                ev_t["tool_calls"] = tail.tool_calls
+            yield ev_t
 
     def certified_greedy_next(self, hidden_1d: np.ndarray, *, topk: int = 1) -> tuple[int, float]:
         """Run certified `NEXUS-HEAD` exact Top-K on BF16-X12 `lm_head`."""
@@ -1364,6 +2243,11 @@ class NexusEngine:
             "quality": self.quality,
             "is_module_backed": self.is_module_backed,
             "has_certified_head": self._lm_head_x12 is not None,
+            "has_lazy_ple": self.ple_store is not None,
+            "has_mmproj": self.mmproj is not None,
+            "has_mtp": self.mtp_head is not None,
+            "hc_streams": self.hc_streams,
+            "active_loras": len(self.list_loras()),
             "disk_context_attached": self.disk_context is not None,
             "guard": self.guard.stats(),
             "fidelity_certificate": self.certificate.to_dict(),
@@ -1411,6 +2295,12 @@ class NexusEngine:
                 if lin is not None:
                     _free_nx_mat(getattr(lin, "_nx_mat", None))
                     lin._nx_mat = None
+        if self.ple_store is not None and hasattr(self.ple_store, "close"):
+            try:
+                self.ple_store.close()
+            except Exception:
+                pass
+            self.ple_store = None
         if self._loader is not None:
             self._loader.close()
             self._loader = None
@@ -1459,7 +2349,35 @@ class NexusSession:
 
             embed_fn = _embed_lookup
 
-        has_ssm = bool(getattr(engine.arch_profile, "has_ssm", False))
+        has_ssm = bool(getattr(engine.arch_profile, "has_ssm", False)) or any(
+            getattr(ly, "layer_kind", "full_attention") == "linear_deltanet" for ly in engine._layers
+        )
+        if has_ssm and ssm_manager is None:
+            dn_layers = [ly.deltanet for ly in engine._layers if ly.deltanet is not None]
+            if dn_layers:
+                try:
+                    from .core.ssm_spec import SsmSpecConfig, SsmSpecStateManager
+
+                    d0 = dn_layers[0]
+                    ssm_manager = SsmSpecStateManager(
+                        SsmSpecConfig(
+                            num_layers=max(1, len(engine._layers)),
+                            num_heads=d0.num_heads,
+                            d_k=d0.d_k,
+                            d_v=d0.d_v,
+                            max_draft_k=max(8, int(max_draft)),
+                            conv_dim=d0.num_heads * (2 * d0.d_k + d0.d_v),
+                            conv_width=d0.conv_width,
+                        )
+                    )
+                except Exception:
+                    ssm_manager = None
+        self.ssm_manager = ssm_manager
+        self.ssm_states: dict[int, np.ndarray] = {}
+        self.conv_states: dict[int, np.ndarray] = {}
+        self.indexer_k_caches: dict[int, np.ndarray] = {}
+        self._ssm_wave_start: int = 0
+        self._ssm_wave_recorded: bool = False
         self.spec_engine = NexusSpecEngine(
             max_draft=max_draft,
             eagle_dim=eagle_dim,
@@ -1594,6 +2512,7 @@ class NexusSession:
         top_p: float = 1.0,
         stop: Optional[Sequence[str | int]] = None,
         seed: Optional[int] = None,
+        reasoning_budget: Optional[int] = None,
     ) -> GenerationResult:
         """Run exact prefill + speculative/certified decode over this session."""
         t_start = time.perf_counter()
@@ -1607,8 +2526,36 @@ class NexusSession:
         eos_id = stop_ids[0] if stop_ids else None
         first_tok_ms = 0.0
         use_kv = (not self.engine.is_module_backed) and (self.engine.num_layers > 0)
+        has_deltanet = any(getattr(ly, "layer_kind", "full_attention") == "linear_deltanet" for ly in self.engine._layers)
         stop_reason = "length"
         guard_triggered = False
+
+        def _rollback_or_reset_ssm(lcp: int) -> int:
+            if has_deltanet and lcp < len(self._cached_ids):
+                if self.ssm_manager is not None and self._ssm_wave_recorded and self._ssm_wave_start <= lcp:
+                    tgt = lcp - self._ssm_wave_start
+                    ok = True
+                    for li in list(self.ssm_states.keys()):
+                        try:
+                            rc = int(self.ssm_manager.rollback_layer(li, tgt, self.ssm_states[li], self.conv_states.get(li)))
+                            if rc != 0:
+                                ok = False
+                                break
+                        except Exception:
+                            ok = False
+                            break
+                    if ok:
+                        return lcp
+                self.ssm_states.clear()
+                self.conv_states.clear()
+                self.indexer_k_caches.clear()
+                for kv in self.kv_caches:
+                    if hasattr(kv, "clear"):
+                        kv.clear()
+                self._ssm_wave_start = 0
+                self._ssm_wave_recorded = False
+                return 0
+            return lcp
 
         def _sync_kv_lcp(target_prefix: list[int]) -> None:
             lcp = 0
@@ -1616,9 +2563,15 @@ class NexusSession:
             while lcp < max_lcp and self._cached_ids[lcp] == target_prefix[lcp]:
                 lcp += 1
             if lcp < len(self._cached_ids):
+                if has_deltanet:
+                    lcp = _rollback_or_reset_ssm(lcp)
                 for kv in self.kv_caches:
                     if hasattr(kv, "truncate_to"):
                         kv.truncate_to(lcp)
+                for k_li in list(self.indexer_k_caches.keys()):
+                    kc = self.indexer_k_caches[k_li]
+                    if kc.shape[0] > lcp:
+                        self.indexer_k_caches[k_li] = kc[:lcp]
                 del self._cached_ids[lcp:]
 
         def _batch_logits(prefix: list[int], draft: list[int]) -> np.ndarray:
@@ -1635,18 +2588,43 @@ class NexusSession:
                 while lcp < max_lcp and self._cached_ids[lcp] == full[lcp]:
                     lcp += 1
                 if lcp < len(self._cached_ids):
+                    if has_deltanet:
+                        lcp = _rollback_or_reset_ssm(lcp)
                     for kv in self.kv_caches:
                         if hasattr(kv, "truncate_to"):
                             kv.truncate_to(lcp)
                         else:
                             kv.clear()
+                    for k_li in list(self.indexer_k_caches.keys()):
+                        kc = self.indexer_k_caches[k_li]
+                        if kc.shape[0] > lcp:
+                            self.indexer_k_caches[k_li] = kc[:lcp]
                     if lcp > 0 and not all(hasattr(kv, "truncate_to") for kv in self.kv_caches):
                         self._cached_ids.clear()
                         lcp = 0
                     else:
                         del self._cached_ids[lcp:]
                 feed = full[lcp:]
-                logits = self.engine.forward_logits(feed, kv_caches=self.kv_caches, pos_offset=lcp)
+                record_wave = bool(
+                    has_deltanet
+                    and self.ssm_manager is not None
+                    and len(feed) <= int(self.ssm_manager.cfg.max_draft_k)
+                )
+                if record_wave:
+                    self.ssm_manager.begin_wave()
+                    self._ssm_wave_start = lcp
+                    self._ssm_wave_recorded = True
+                else:
+                    self._ssm_wave_recorded = False
+                logits = self.engine.forward_logits(
+                    feed,
+                    kv_caches=self.kv_caches,
+                    pos_offset=lcp,
+                    ssm_states=self.ssm_states if has_deltanet else None,
+                    conv_states=self.conv_states if has_deltanet else None,
+                    indexer_k_caches=self.indexer_k_caches,
+                    ssm_manager=self.ssm_manager if record_wave else None,
+                )
                 self._cached_ids.extend(feed)
                 out = logits[-(len(draft) + 1) :]
             if first_tok_ms == 0.0:
@@ -1659,7 +2637,63 @@ class NexusSession:
         gen_ids: list[int] = []
         spec_stats: dict[str, Any] = {"acceptance_rate": 0.0, "tokens_per_verify": 1.0}
 
-        if top_p < 1.0 and temperature > 0.0:
+        if reasoning_budget is not None and int(reasoning_budget) > 0:
+            rb_lim = int(reasoning_budget)
+            rng = np.random.default_rng(seed)
+            if use_kv:
+                _sync_kv_lcp(seq[:-1])
+                feed0 = seq[len(self._cached_ids) :]
+                prefill = self.engine.forward_logits(
+                    feed0,
+                    kv_caches=self.kv_caches,
+                    pos_offset=len(self._cached_ids),
+                    ssm_states=self.ssm_states if has_deltanet else None,
+                    conv_states=self.conv_states if has_deltanet else None,
+                    indexer_k_caches=self.indexer_k_caches,
+                )
+                self._cached_ids.extend(feed0)
+                last_logits = prefill[-1]
+                pos = len(self._cached_ids)
+            else:
+                cur_seq = list(seq)
+                last_logits = self.engine.forward_logits(cur_seq)[-1]
+                pos = len(cur_seq)
+            first_tok_ms = (time.perf_counter() - t_start) * 1e3
+            in_think = False
+            think_toks = 0
+            for _ in range(max_new_tokens):
+                nxt = _sample_token(last_logits, temperature=temperature, top_p=top_p, rng=rng)
+                piece = self.engine.tokenizer.decode_token(nxt)
+                gen_ids.append(nxt)
+                if "<think>" in piece:
+                    in_think = True
+                elif "</think>" in piece:
+                    in_think = False
+                elif in_think:
+                    think_toks += 1
+                    if think_toks >= rb_lim:
+                        close_ids = self.engine.tokenizer.encode("</think>")
+                        gen_ids.extend(close_ids)
+                        stop_reason = "reasoning_budget"
+                        break
+                if len(gen_ids) >= max_new_tokens:
+                    stop_reason = "length"
+                    break
+                if use_kv:
+                    last_logits = self.engine.forward_logits(
+                        [nxt],
+                        kv_caches=self.kv_caches,
+                        pos_offset=pos,
+                        ssm_states=self.ssm_states if has_deltanet else None,
+                        conv_states=self.conv_states if has_deltanet else None,
+                        indexer_k_caches=self.indexer_k_caches,
+                    )[-1]
+                    self._cached_ids.append(nxt)
+                    pos += 1
+                else:
+                    cur_seq.append(nxt)
+                    last_logits = self.engine.forward_logits(cur_seq)[-1]
+        elif top_p < 1.0 and temperature > 0.0:
             rng = np.random.default_rng(seed)
             if use_kv:
                 _sync_kv_lcp(seq[:-1])

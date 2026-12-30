@@ -3061,11 +3061,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "43.0.0"
-    assert ver.CODENAME == "SUPERNOVA"
-    assert ver.VERSION_LABEL == "NEXUS v43.0 SUPERNOVA"
-    assert nexus.__version__ == "43.0.0"
-    assert cli_mod.__CLI_VERSION__ == "43.0.0"
+    assert ver.__version__ == "44.0.0"
+    assert ver.CODENAME == "SINGULARITY"
+    assert ver.VERSION_LABEL == "NEXUS v44.0 SINGULARITY"
+    assert nexus.__version__ == "44.0.0"
+    assert cli_mod.__CLI_VERSION__ == "44.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3073,8 +3073,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "43.0.0" and rh["codename"] == "SUPERNOVA"
-        assert rs["version"] == "43.0.0" and rs["codename"] == "SUPERNOVA"
+        assert rh["version"] == "44.0.0" and rh["codename"] == "SINGULARITY"
+        assert rs["version"] == "44.0.0" and rs["codename"] == "SINGULARITY"
     except ImportError:
         pass
 
@@ -3651,8 +3651,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "43.0.0" and CODENAME == "SUPERNOVA"
-    assert nexus.__version__ == "43.0.0"
+    assert __version__ == "44.0.0" and CODENAME == "SINGULARITY"
+    assert nexus.__version__ == "44.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -6966,6 +6966,375 @@ def test_86_v42_bench_14_zero_sleep_ast_and_quick_run() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 95. v44.0 SINGULARITY — Sharded GGUF, All 12 Quant Types & IQ4_NL Roundtrip
+# ---------------------------------------------------------------------------
+
+
+def test_95_sharded_gguf_all_12_quants_and_iq4_nl(tmp_path: pathlib.Path) -> None:
+    from nexus import native_ffi as ffi
+    from nexus.gguf_loader import GGMLType, GGUFReader, ShardedGGUFReader, discover_gguf_shards, write_gguf_v3
+    from nexus.universal_adapter import VALID_PRECISIONS, detect_checkpoint_architecture
+
+    rng = np.random.default_rng(4495)
+    w = rng.standard_normal((16, 64)).astype(np.float32) * 0.2
+    q_nl = ffi._pack_iq4_nl_np(w)
+    dec_nl = ffi.iq4_nl_dequant_f32(q_nl, 16, 64)
+    cos = float(np.dot(dec_nl.ravel(), w.ravel()) / (np.linalg.norm(dec_nl) * np.linalg.norm(w)))
+    assert cos > 0.99
+
+    s1 = tmp_path / "model-00001-of-00002.gguf"
+    s2 = tmp_path / "model-00002-of-00002.gguf"
+    write_gguf_v3(
+        s1,
+        {"general.architecture": "hybrid_test", "hybrid_test.hc_streams": 4},
+        [("blk.0.hc_attn.weight", (64, 16), GGMLType.F32, w.tobytes())],
+    )
+    write_gguf_v3(
+        s2,
+        {"general.architecture": "hybrid_test"},
+        [("per_layer_embd.weight", (64, 16), GGMLType.IQ4_NL, q_nl)],
+    )
+    shards = discover_gguf_shards(s1)
+    assert shards == [s1, s2]
+    with GGUFReader.open_auto(s1, use_mmap=False) as reader:
+        assert isinstance(reader, ShardedGGUFReader)
+        assert reader.shard_count == 2
+        sl = reader.read_tensor_slice("per_layer_embd.weight", 0, 36)
+        assert len(sl) == 36
+        summary = reader.summary()
+        assert summary["shard_count"] == 2
+        prof = detect_checkpoint_architecture(reader.tensors.keys(), reader.metadata)
+        assert prof.has_hyper_connections is True
+        assert prof.hc_streams == 4
+        assert prof.has_lazy_ple is True
+    for qname in ("q6_k", "iq3_s", "iq2_xxs", "iq2_xs", "iq1_s", "q4_0_4x4", "iq4_nl"):
+        assert qname in VALID_PRECISIONS
+
+
+# ---------------------------------------------------------------------------
+# 96. v44.0 SINGULARITY — Native HC Mix, Sparse Indexer & Non-Destructive LoRA
+# ---------------------------------------------------------------------------
+
+
+def test_96_native_hc_mix_sparse_indexer_and_lora() -> None:
+    from nexus import native_ffi as ffi
+    from nexus.universal_adapter import NexusLinear
+
+    rng = np.random.default_rng(4496)
+    log_h = rng.standard_normal((3, 4, 4)).astype(np.float32) * 0.4
+    h_ds = ffi.hc_sinkhorn_f32(log_h, iters=24)
+    assert float(np.max(np.abs(h_ds.sum(axis=2) - 1.0))) < 1e-4
+    assert float(np.max(np.abs(h_ds.sum(axis=1) - 1.0))) < 1e-4
+
+    streams = rng.standard_normal((3, 4, 32)).astype(np.float32)
+    alpha = np.array([[0.1, 0.2, 0.3, 0.4]] * 3, dtype=np.float32)
+    beta = np.array([[0.4, 0.3, 0.2, 0.1]] * 3, dtype=np.float32)
+    pre = ffi.hc_pre_mix_f32(streams, alpha)
+    post = ffi.hc_post_mix_f32(streams, h_ds, beta, pre)
+    assert np.allclose(pre, np.einsum("tc,tch->th", alpha, streams), atol=1e-5)
+    assert np.allclose(post, np.einsum("tpc,tch->tph", h_ds, streams) + beta[:, :, None] * pre[:, None, :], atol=1e-5)
+
+    qi = np.ones((2, 2, 8), dtype=np.float32)
+    ki = np.zeros((32, 2, 8), dtype=np.float32)
+    ki[7] = 5.0
+    ki[11] = 4.0
+    wi = np.ones((2, 2), dtype=np.float32)
+    idx, cnt = ffi.sparse_indexer_topk_f32(qi, ki, wi, budget_k=2, sink_tokens=2, local_window=4, pos_offset=30, causal=True)
+    assert int(cnt[1]) == 8
+    chosen = set(int(v) for v in idx[1, : int(cnt[1])])
+    assert {0, 1, 7, 11, 28, 29, 30, 31}.issubset(chosen)
+
+    # Non-destructive LoRA on quantized Q4_0 NexusLinear
+    w_q = rng.standard_normal((32, 64)).astype(np.float32) * 0.1
+    lin = NexusLinear.from_weight(w_q, precision="q4_0")
+    x = rng.standard_normal((2, 64)).astype(np.float32)
+    y_base = lin(x).copy()
+    la = rng.standard_normal((4, 64)).astype(np.float32) * 0.1
+    lb = rng.standard_normal((32, 4)).astype(np.float32) * 0.1
+    lin.attach_lora("a1", la, lb, scale=0.5)
+    y_lora = lin(x)
+    assert np.allclose(y_lora, y_base + (x @ la.T) * 0.5 @ lb.T, atol=1e-5)
+    lin.detach_lora("a1")
+    assert np.array_equal(lin(x), y_base)
+
+
+# ---------------------------------------------------------------------------
+# 97. v44.0 SINGULARITY — LazyPleStore Bounded-RAM Sharded Disk Reads
+# ---------------------------------------------------------------------------
+
+
+def test_97_lazy_ple_store_bounded_ram_on_sharded_disk(tmp_path: pathlib.Path) -> None:
+    from nexus import native_ffi as ffi
+    from nexus.core.lazy_ple import LazyPleStore
+    from nexus.gguf_loader import GGMLType, GGUFReader, write_gguf_v3
+
+    rng = np.random.default_rng(4497)
+    n_rows, cols = 64, 64
+    w = rng.standard_normal((n_rows, cols)).astype(np.float32) * 0.1
+    raw = ffi._pack_iq4_nl_np(w)
+    ref = ffi.iq4_nl_dequant_f32(raw, n_rows, cols)
+    shard = tmp_path / "ple.gguf"
+    write_gguf_v3(shard, {"general.architecture": "ple"}, [("per_layer_embd.weight", (cols, n_rows), GGMLType.IQ4_NL, raw)])
+    budget_bytes = 4 * (cols // 32) * 18
+    with GGUFReader(shard, use_mmap=False) as r:
+        with LazyPleStore.from_gguf_tensor(
+            r, "per_layer_embd.weight", num_layers=1, ple_dim=cols, ram_budget_mb=budget_bytes / (1024.0 * 1024.0)
+        ) as store:
+            got = store.lookup([2, 10, 2, 25, 40, 10])
+            st = store.stats()
+            assert np.allclose(got, ref[[2, 10, 2, 25, 40, 10]], atol=1e-6)
+            assert st["ram_bytes_current"] <= st["ram_budget_bytes"]
+            assert st["cache_hits"] >= 2
+            assert st["ram_savings_x"] >= 10.0
+
+
+# ---------------------------------------------------------------------------
+# 98. v44.0 SINGULARITY — Frontier Hybrid NexusEngine E2E (HC+DeltaNet+MoE+PLE+MTP+LoRA)
+# ---------------------------------------------------------------------------
+
+
+def test_98_frontier_hybrid_nexus_engine_e2e(tmp_path: pathlib.Path) -> None:
+    import shutil
+    from nexus.core.lora import LoraAdapter
+    from nexus.engine import NexusEngine
+
+    eng = NexusEngine.from_hybrid_synthetic(
+        vocab_size=96,
+        hidden_dim=64,
+        inter_dim=64,
+        num_layers=4,
+        num_heads=4,
+        num_kv_heads=2,
+        hc_streams=4,
+        num_experts=4,
+        moe_top_k=2,
+        ple_dim=32,
+        ple_path=tmp_path / "ple_e2e.gguf",
+        ple_ram_budget_mb=0.008,
+        indexer_budget_k=4,
+        with_mmproj=True,
+        with_mtp=True,
+        seed=4498,
+    )
+    try:
+        st = eng.stats()
+        assert st["hc_streams"] == 4
+        assert st["has_lazy_ple"] is True
+        assert st["has_mtp"] is True
+        assert st["has_mmproj"] is True
+        l1 = eng.forward_logits([1, 4, 7, 10])
+        assert l1.shape == (4, 96) and np.all(np.isfinite(l1))
+        draft = eng.mtp_propose_draft(np.ones(64, dtype=np.float32) * 0.1, 10, k=3)
+        assert len(draft) == 3
+        sess = eng.create_session()
+        res = sess.generate([1, 4, 7], max_new_tokens=5)
+        assert len(res.token_ids) == 5
+        # Attach & detach LoRA cleanly
+        rng = np.random.default_rng(123)
+        ad = LoraAdapter.from_dict(
+            {"blk.3.attn_q": (rng.standard_normal((4, 64)).astype(np.float32) * 0.1, rng.standard_normal((64, 4)).astype(np.float32) * 0.1)},
+            adapter_id="e2e_lora",
+        )
+        base = eng.forward_logits([1, 4])
+        assert eng.load_lora(ad) == 1
+        assert not np.allclose(eng.forward_logits([1, 4]), base)
+        assert eng.unload_lora("e2e_lora") is True
+        assert np.array_equal(eng.forward_logits([1, 4]), base)
+    finally:
+        eng.close()
+        shutil.rmtree(tmp_path, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 99. v44.0 SINGULARITY — Mmproj ViT Encoder GGUF Roundtrip & Video Keyframe Dedup
+# ---------------------------------------------------------------------------
+
+
+def test_99_mmproj_vit_encoder_and_video_dedup(tmp_path: pathlib.Path) -> None:
+    from nexus.core.mmproj import MmprojVisionEncoder
+    from nexus.gguf_loader import GGMLType, write_gguf_v3
+
+    enc = MmprojVisionEncoder.from_synthetic(patch_size=8, vision_dim=32, llm_dim=64, num_layers=1, num_heads=4, image_max_tokens=12)
+    rng = np.random.default_rng(4499)
+    img = rng.random((40, 40, 3)).astype(np.float32)
+    emb = enc.encode_image(img)
+    assert emb.shape[1] == 64 and emb.shape[0] <= 12 and np.all(np.isfinite(emb))
+
+    f1 = rng.random((32, 32, 3)).astype(np.float32)
+    f2 = np.flip(f1, axis=0)
+    f3 = np.roll(1.0 - f1, shift=10, axis=1)
+    frames = [f1] * 6 + [f2] * 6 + [f3] * 6
+    v_emb, meta = enc.encode_video(frames, max_frames=6, dedup_threshold=0.92)
+    assert meta["frames_in"] == 18 and meta["frames_kept"] == 3 and meta["reduction_pct"] >= 80.0
+    assert v_emb.shape[1] == 64 and np.all(np.isfinite(v_emb))
+
+    # GGUF roundtrip load check
+    mm_path = tmp_path / "mmproj.gguf"
+    pw = rng.standard_normal((16, 3, 8, 8)).astype(np.float32) * 0.05
+    p0 = rng.standard_normal((64, 16)).astype(np.float32) * 0.05
+    write_gguf_v3(
+        mm_path,
+        {"clip.vision.patch_size": 8, "clip.vision.attention.head_count": 4},
+        [
+            ("v.patch_embd.weight", (8, 8, 3, 16), GGMLType.F32, pw.tobytes()),
+            ("mm.0.weight", (16, 64), GGMLType.F32, p0.tobytes()),
+        ],
+    )
+    loaded = MmprojVisionEncoder.from_gguf(mm_path, image_max_tokens=8)
+    out2 = loaded.encode_image(img)
+    assert out2.shape[1] == 64 and out2.shape[0] <= 8
+
+
+# ---------------------------------------------------------------------------
+# 100. v44.0 SINGULARITY — PEG Tool Parser, Token Sanitizer & ChatTemplateRenderer
+# ---------------------------------------------------------------------------
+
+
+def test_100_peg_tool_parser_sanitizer_and_chat_template() -> None:
+    from nexus.core.tool_parser import (
+        ChatTemplateRenderer,
+        PegToolCallParser,
+        StreamingTokenSanitizer,
+        normalize_reasoning_params,
+        repair_json_arguments,
+    )
+
+    assert normalize_reasoning_params("medium") == {"reasoning_effort": "low", "enable_thinking": True}
+    assert normalize_reasoning_params("off", True) == {"reasoning_effort": "off", "enable_thinking": False}
+    assert repair_json_arguments("{path: 'a.py', line: 3,}") == {"path": "a.py", "line": 3}
+
+    parser = PegToolCallParser()
+    txt, calls = parser.parse(
+        'Checking.\n<tool_call><function=read_file><parameter=path>x.py</parameter><parameter=limit>50</parameter></function></tool_call>'
+    )
+    assert txt == "Checking." and len(calls) == 1
+    assert calls[0]["function"]["name"] == "read_file"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"path": "x.py", "limit": 50}
+
+    # Chunk-split special tokens + think routing + tool parse
+    san = StreamingTokenSanitizer(max_buffer_chars=128)
+    pieces = ["<|im_", "start|>Hi <th", "ink>step1</th", "ink><tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call>", " ok<|im_end|>"]
+    out_t, out_r, out_c = [], [], []
+    for p in pieces:
+        sd = san.feed(p)
+        out_t.append(sd.text)
+        out_r.append(sd.reasoning)
+        out_c.extend(sd.tool_calls)
+    sf = san.flush()
+    out_t.append(sf.text)
+    out_r.append(sf.reasoning)
+    out_c.extend(sf.tool_calls)
+    assert "<|im_start|>" not in "".join(out_t) and "<|im_end|>" not in "".join(out_t)
+    assert "step1" in "".join(out_r)
+    assert len(out_c) == 1 and out_c[0]["function"]["name"] == "ls"
+
+    # Unclosed tag must flush safely on buffer overflow (never swallow response)
+    san2 = StreamingTokenSanitizer(max_buffer_chars=64)
+    ov = san2.feed("<tool_call>" + ("z" * 120))
+    assert ov.overflow_flushed is True and "z" in ov.text
+
+    rend = ChatTemplateRenderer()
+    rendered = rend.render([{"role": "user", "content": "hi"}], tools=[{"type": "function", "function": {"name": "ping"}}], reasoning_effort="off")
+    assert "ping" in rendered and "<think>\n\n</think>" in rendered
+
+
+# ---------------------------------------------------------------------------
+# 101. v44.0 SINGULARITY — PrefixStableCompactor & Hardened FastAPI Gateway
+# ---------------------------------------------------------------------------
+
+
+def test_101_prefix_stable_compactor_and_gateway_hardening(tmp_path: pathlib.Path) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from nexus.api.server import create_app
+    from nexus.core.context_compactor import PrefixStableCompactor
+    from nexus.engine import NexusEngine
+
+    comp = PrefixStableCompactor(max_tools_tokens=1024, max_context_tokens=4096, per_block_reminder_cap_chars=180)
+    r1 = "<system-reminder>" + ("X" * 500) + "</system-reminder>"
+    r2 = "<system-reminder>" + ("Y" * 500) + "</system-reminder>"
+    m1, _ = comp.compact_system_reminders([{"role": "system", "content": r1}])
+    m2, _ = comp.compact_system_reminders([{"role": "system", "content": r1}, {"role": "user", "content": r2}])
+    assert m1[0]["content"] == m2[0]["content"]
+
+    tools = [
+        {"type": "function", "function": {"name": f"custom_{i}", "description": "long " * 30, "parameters": {"type": "object", "additionalProperties": False}}}
+        for i in range(20)
+    ]
+    _, s_a = comp.compact_tools_for_budget(tools, budget_tokens=400, stable_prefix=True, query_text="read foo")
+    _, s_b = comp.compact_tools_for_budget(tools, budget_tokens=400, stable_prefix=True, query_text="write bar")
+    assert s_a["prefix_hash"] == s_b["prefix_hash"]
+
+    # Smart Auth (Bearer + x-api-key), /v1/responses, /v1/compact, /v1/video/analyze, /v1/slots,
+    # /v1/messages/count_tokens, and NexusEngine.generate backend adapter fix.
+    eng = NexusEngine.from_synthetic(vocab_size=64, hidden_dim=32, inter_dim=64, num_layers=1, num_heads=2, num_kv_heads=1, precision="fp32")
+    app = create_app(backend=eng, api_key="secret-v44", max_output_tokens=16, responses_dir=tmp_path / "resps")
+    client = TestClient(app)
+
+    assert client.get("/v1/models").status_code == 401
+    assert client.get("/v1/models", headers={"x-api-key": "secret-v44"}).status_code == 200
+    hdr = {"Authorization": "Bearer secret-v44"}
+
+    chat_r = client.post("/v1/chat/completions", headers=hdr, json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 128000, "reasoning_effort": "medium"})
+    assert chat_r.status_code == 200
+
+    rsp1 = client.post("/v1/responses", headers=hdr, json={"input": "hello"})
+    assert rsp1.status_code == 200 and rsp1.json()["status"] == "completed"
+    rid = rsp1.json()["id"]
+    rsp2 = client.post("/v1/responses", headers=hdr, json={"input": "again", "previous_response_id": rid})
+    assert rsp2.status_code == 200 and rsp2.json()["previous_response_id"] == rid
+
+    cmp_r = client.post("/v1/compact", headers=hdr, json={"messages": [{"role": "user", "content": r1}], "tools": tools, "target_tokens": 1000})
+    assert cmp_r.status_code == 200 and cmp_r.json()["prefix_hash"]
+
+    cnt_r = client.post("/v1/messages/count_tokens", headers=hdr, json={"messages": [{"role": "user", "content": "hello world"}], "tools": tools[:2]})
+    assert cnt_r.status_code == 200 and cnt_r.json()["input_tokens"] > 0
+
+    frames = [np.zeros((16, 16, 3), dtype=np.float32).tolist() for _ in range(4)] + [np.ones((16, 16, 3), dtype=np.float32).tolist() for _ in range(4)]
+    vid_r = client.post("/v1/video/analyze", headers=hdr, json={"frames": frames, "max_frames": 4})
+    assert vid_r.status_code == 200 and vid_r.json()["frames_kept"] == 2
+
+    sl_r = client.get("/v1/slots", headers=hdr)
+    assert sl_r.status_code == 200 and sl_r.json()["count"] >= 1
+
+    met = client.get("/metrics")
+    assert met.status_code == 200
+    assert "nexus_sse_heartbeats_total" in met.text
+    assert "nexus_responses_requests_total" in met.text
+    assert "nexus_compact_requests_total" in met.text
+
+
+# ---------------------------------------------------------------------------
+# 102. v44.0 SINGULARITY — disk_context Argparse Escape & v44 Zero-Sleep Bench
+# ---------------------------------------------------------------------------
+
+
+def test_102_disk_context_cli_argparse_escape_and_v44_bench() -> None:
+    import importlib.util
+    from disk_context.cli import build_parser
+
+    # Verifies Python 3.14 argparse._check_help does not fail on unescaped '%'.
+    help_txt = build_parser().format_help()
+    assert "bench" in help_txt
+    sub_help = build_parser()._subparsers._group_actions[0].choices["bench"].format_help()  # type: ignore[union-attr]
+    assert "bench" in sub_help
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    b44_path = repo_root / "bench" / "bench_universal_v44.py"
+    spec = importlib.util.spec_from_file_location("bench_universal_v44", b44_path)
+    assert spec is not None and spec.loader is not None
+    b44 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(b44)
+
+    ast_res = b44._verify_zero_sleep_in_v44()
+    assert ast_res["verified"] is True, f"sleep() detected in v44 bench: {ast_res['hits']}"
+    res = b44.bench_16_v44_singularity_hybrid_engine_and_gateway(quick=True)
+    assert res["status"] == "ok", f"bench_16 quick failed: {res}"
+    assert res["summary"]["all_ok"] is True
+    assert res["summary"]["bit_flips"] == 0
+
+
+# ---------------------------------------------------------------------------
 # 87. v42.0 OMEGA — Nexter v6.0 Spec, EntropyGate, NxarVault, ControlPlane & Runtime
 # ---------------------------------------------------------------------------
 
@@ -7811,3 +8180,372 @@ def test_94_v43_bench_supernova_ast_zero_sleep_and_smoke() -> None:
     assert res["summary"]["bit_flips"] == 0
     assert res["summary"]["gpu_max_spill"] == 0
     assert res["summary"]["vram_after_mb"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 95. v44.0 SINGULARITY — Sharded GGUF, All 12 Quant Types & IQ4_NL Roundtrip
+# ---------------------------------------------------------------------------
+
+
+def test_95_sharded_gguf_all_12_quants_and_iq4_nl(tmp_path: pathlib.Path) -> None:
+    from nexus import native_ffi as ffi
+    from nexus.gguf_loader import GGMLType, GGUFReader, ShardedGGUFReader, discover_gguf_shards, write_gguf_v3
+    from nexus.universal_adapter import VALID_PRECISIONS, detect_checkpoint_architecture
+
+    rng = np.random.default_rng(4495)
+    w = rng.standard_normal((16, 64)).astype(np.float32) * 0.2
+    q_nl = ffi._pack_iq4_nl_np(w)
+    dec_nl = ffi.iq4_nl_dequant_f32(q_nl, 16, 64)
+    cos = float(np.dot(dec_nl.ravel(), w.ravel()) / (np.linalg.norm(dec_nl) * np.linalg.norm(w)))
+    assert cos > 0.99
+
+    s1 = tmp_path / "model-00001-of-00002.gguf"
+    s2 = tmp_path / "model-00002-of-00002.gguf"
+    write_gguf_v3(
+        s1,
+        {"general.architecture": "hybrid_test", "hybrid_test.hc_streams": 4},
+        [("blk.0.hc_attn.weight", (64, 16), GGMLType.F32, w.tobytes())],
+    )
+    write_gguf_v3(
+        s2,
+        {"general.architecture": "hybrid_test"},
+        [("per_layer_embd.weight", (64, 16), GGMLType.IQ4_NL, q_nl)],
+    )
+    shards = discover_gguf_shards(s1)
+    assert shards == [s1, s2]
+    with GGUFReader.open_auto(s1, use_mmap=False) as reader:
+        assert isinstance(reader, ShardedGGUFReader)
+        assert reader.shard_count == 2
+        sl = reader.read_tensor_slice("per_layer_embd.weight", 0, 36)
+        assert len(sl) == 36
+        summary = reader.summary()
+        assert summary["shard_count"] == 2
+        prof = detect_checkpoint_architecture(reader.tensors.keys(), reader.metadata)
+        assert prof.has_hyper_connections is True
+        assert prof.hc_streams == 4
+        assert prof.has_lazy_ple is True
+    for qname in ("q6_k", "iq3_s", "iq2_xxs", "iq2_xs", "iq1_s", "q4_0_4x4", "iq4_nl"):
+        assert qname in VALID_PRECISIONS
+
+
+# ---------------------------------------------------------------------------
+# 96. v44.0 SINGULARITY — Native HC Mix, Sparse Indexer & Non-Destructive LoRA
+# ---------------------------------------------------------------------------
+
+
+def test_96_native_hc_mix_sparse_indexer_and_lora() -> None:
+    from nexus import native_ffi as ffi
+    from nexus.universal_adapter import NexusLinear
+
+    rng = np.random.default_rng(4496)
+    log_h = rng.standard_normal((3, 4, 4)).astype(np.float32) * 0.4
+    h_ds = ffi.hc_sinkhorn_f32(log_h, iters=24)
+    assert float(np.max(np.abs(h_ds.sum(axis=2) - 1.0))) < 1e-4
+    assert float(np.max(np.abs(h_ds.sum(axis=1) - 1.0))) < 1e-4
+
+    streams = rng.standard_normal((3, 4, 32)).astype(np.float32)
+    alpha = np.array([[0.1, 0.2, 0.3, 0.4]] * 3, dtype=np.float32)
+    beta = np.array([[0.4, 0.3, 0.2, 0.1]] * 3, dtype=np.float32)
+    pre = ffi.hc_pre_mix_f32(streams, alpha)
+    post = ffi.hc_post_mix_f32(streams, h_ds, beta, pre)
+    assert np.allclose(pre, np.einsum("tc,tch->th", alpha, streams), atol=1e-5)
+    assert np.allclose(post, np.einsum("tpc,tch->tph", h_ds, streams) + beta[:, :, None] * pre[:, None, :], atol=1e-5)
+
+    qi = np.ones((2, 2, 8), dtype=np.float32)
+    ki = np.zeros((32, 2, 8), dtype=np.float32)
+    ki[7] = 5.0
+    ki[11] = 4.0
+    wi = np.ones((2, 2), dtype=np.float32)
+    idx, cnt = ffi.sparse_indexer_topk_f32(qi, ki, wi, budget_k=2, sink_tokens=2, local_window=4, pos_offset=30, causal=True)
+    assert int(cnt[1]) == 8
+    chosen = set(int(v) for v in idx[1, : int(cnt[1])])
+    assert {0, 1, 7, 11, 28, 29, 30, 31}.issubset(chosen)
+
+    # Non-destructive LoRA on quantized Q4_0 NexusLinear
+    w_q = rng.standard_normal((32, 64)).astype(np.float32) * 0.1
+    lin = NexusLinear.from_weight(w_q, precision="q4_0")
+    x = rng.standard_normal((2, 64)).astype(np.float32)
+    y_base = lin(x).copy()
+    la = rng.standard_normal((4, 64)).astype(np.float32) * 0.1
+    lb = rng.standard_normal((32, 4)).astype(np.float32) * 0.1
+    lin.attach_lora("a1", la, lb, scale=0.5)
+    y_lora = lin(x)
+    assert np.allclose(y_lora, y_base + (x @ la.T) * 0.5 @ lb.T, atol=1e-5)
+    lin.detach_lora("a1")
+    assert np.array_equal(lin(x), y_base)
+
+
+# ---------------------------------------------------------------------------
+# 97. v44.0 SINGULARITY — LazyPleStore Bounded-RAM Sharded Disk Reads
+# ---------------------------------------------------------------------------
+
+
+def test_97_lazy_ple_store_bounded_ram_on_sharded_disk(tmp_path: pathlib.Path) -> None:
+    from nexus import native_ffi as ffi
+    from nexus.core.lazy_ple import LazyPleStore
+    from nexus.gguf_loader import GGMLType, GGUFReader, write_gguf_v3
+
+    rng = np.random.default_rng(4497)
+    n_rows, cols = 64, 64
+    w = rng.standard_normal((n_rows, cols)).astype(np.float32) * 0.1
+    raw = ffi._pack_iq4_nl_np(w)
+    ref = ffi.iq4_nl_dequant_f32(raw, n_rows, cols)
+    shard = tmp_path / "ple.gguf"
+    write_gguf_v3(shard, {"general.architecture": "ple"}, [("per_layer_embd.weight", (cols, n_rows), GGMLType.IQ4_NL, raw)])
+    budget_bytes = 4 * (cols // 32) * 18
+    with GGUFReader(shard, use_mmap=False) as r:
+        with LazyPleStore.from_gguf_tensor(
+            r, "per_layer_embd.weight", num_layers=1, ple_dim=cols, ram_budget_mb=budget_bytes / (1024.0 * 1024.0)
+        ) as store:
+            got = store.lookup([2, 10, 2, 25, 40, 10])
+            st = store.stats()
+            assert np.allclose(got, ref[[2, 10, 2, 25, 40, 10]], atol=1e-6)
+            assert st["ram_bytes_current"] <= st["ram_budget_bytes"]
+            assert st["cache_hits"] >= 2
+            assert st["ram_savings_x"] >= 10.0
+
+
+# ---------------------------------------------------------------------------
+# 98. v44.0 SINGULARITY — Frontier Hybrid NexusEngine E2E (HC+DeltaNet+MoE+PLE+MTP+LoRA)
+# ---------------------------------------------------------------------------
+
+
+def test_98_frontier_hybrid_nexus_engine_e2e(tmp_path: pathlib.Path) -> None:
+    import shutil
+    from nexus.core.lora import LoraAdapter
+    from nexus.engine import NexusEngine
+
+    eng = NexusEngine.from_hybrid_synthetic(
+        vocab_size=96,
+        hidden_dim=64,
+        inter_dim=64,
+        num_layers=4,
+        num_heads=4,
+        num_kv_heads=2,
+        hc_streams=4,
+        num_experts=4,
+        moe_top_k=2,
+        ple_dim=32,
+        ple_path=tmp_path / "ple_e2e.gguf",
+        ple_ram_budget_mb=0.008,
+        indexer_budget_k=4,
+        with_mmproj=True,
+        with_mtp=True,
+        seed=4498,
+    )
+    try:
+        st = eng.stats()
+        assert st["hc_streams"] == 4
+        assert st["has_lazy_ple"] is True
+        assert st["has_mtp"] is True
+        assert st["has_mmproj"] is True
+        l1 = eng.forward_logits([1, 4, 7, 10])
+        assert l1.shape == (4, 96) and np.all(np.isfinite(l1))
+        draft = eng.mtp_propose_draft(np.ones(64, dtype=np.float32) * 0.1, 10, k=3)
+        assert len(draft) == 3
+        sess = eng.create_session()
+        res = sess.generate([1, 4, 7], max_new_tokens=5)
+        assert len(res.token_ids) == 5
+        # Attach & detach LoRA cleanly
+        rng = np.random.default_rng(123)
+        ad = LoraAdapter.from_dict(
+            {"blk.3.attn_q": (rng.standard_normal((4, 64)).astype(np.float32) * 0.1, rng.standard_normal((64, 4)).astype(np.float32) * 0.1)},
+            adapter_id="e2e_lora",
+        )
+        base = eng.forward_logits([1, 4])
+        assert eng.load_lora(ad) == 1
+        assert not np.allclose(eng.forward_logits([1, 4]), base)
+        assert eng.unload_lora("e2e_lora") is True
+        assert np.array_equal(eng.forward_logits([1, 4]), base)
+    finally:
+        eng.close()
+        shutil.rmtree(tmp_path, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 99. v44.0 SINGULARITY — Mmproj ViT Encoder GGUF Roundtrip & Video Keyframe Dedup
+# ---------------------------------------------------------------------------
+
+
+def test_99_mmproj_vit_encoder_and_video_dedup(tmp_path: pathlib.Path) -> None:
+    from nexus.core.mmproj import MmprojVisionEncoder
+    from nexus.gguf_loader import GGMLType, write_gguf_v3
+
+    enc = MmprojVisionEncoder.from_synthetic(patch_size=8, vision_dim=32, llm_dim=64, num_layers=1, num_heads=4, image_max_tokens=12)
+    rng = np.random.default_rng(4499)
+    img = rng.random((40, 40, 3)).astype(np.float32)
+    emb = enc.encode_image(img)
+    assert emb.shape[1] == 64 and emb.shape[0] <= 12 and np.all(np.isfinite(emb))
+
+    f1 = rng.random((32, 32, 3)).astype(np.float32)
+    f2 = np.flip(f1, axis=0)
+    f3 = np.roll(1.0 - f1, shift=10, axis=1)
+    frames = [f1] * 6 + [f2] * 6 + [f3] * 6
+    v_emb, meta = enc.encode_video(frames, max_frames=6, dedup_threshold=0.92)
+    assert meta["frames_in"] == 18 and meta["frames_kept"] == 3 and meta["reduction_pct"] >= 80.0
+    assert v_emb.shape[1] == 64 and np.all(np.isfinite(v_emb))
+
+    # GGUF roundtrip load check
+    mm_path = tmp_path / "mmproj.gguf"
+    pw = rng.standard_normal((16, 3, 8, 8)).astype(np.float32) * 0.05
+    p0 = rng.standard_normal((64, 16)).astype(np.float32) * 0.05
+    write_gguf_v3(
+        mm_path,
+        {"clip.vision.patch_size": 8, "clip.vision.attention.head_count": 4},
+        [
+            ("v.patch_embd.weight", (8, 8, 3, 16), GGMLType.F32, pw.tobytes()),
+            ("mm.0.weight", (16, 64), GGMLType.F32, p0.tobytes()),
+        ],
+    )
+    loaded = MmprojVisionEncoder.from_gguf(mm_path, image_max_tokens=8)
+    out2 = loaded.encode_image(img)
+    assert out2.shape[1] == 64 and out2.shape[0] <= 8
+
+
+# ---------------------------------------------------------------------------
+# 100. v44.0 SINGULARITY — PEG Tool Parser, Token Sanitizer & ChatTemplateRenderer
+# ---------------------------------------------------------------------------
+
+
+def test_100_peg_tool_parser_sanitizer_and_chat_template() -> None:
+    from nexus.core.tool_parser import (
+        ChatTemplateRenderer,
+        PegToolCallParser,
+        StreamingTokenSanitizer,
+        normalize_reasoning_params,
+        repair_json_arguments,
+    )
+
+    assert normalize_reasoning_params("medium") == {"reasoning_effort": "low", "enable_thinking": True}
+    assert normalize_reasoning_params("off", True) == {"reasoning_effort": "off", "enable_thinking": False}
+    assert repair_json_arguments("{path: 'a.py', line: 3,}") == {"path": "a.py", "line": 3}
+
+    parser = PegToolCallParser()
+    txt, calls = parser.parse(
+        'Checking.\n<tool_call><function=read_file><parameter=path>x.py</parameter><parameter=limit>50</parameter></function></tool_call>'
+    )
+    assert txt == "Checking." and len(calls) == 1
+    assert calls[0]["function"]["name"] == "read_file"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"path": "x.py", "limit": 50}
+
+    # Chunk-split special tokens + think routing + tool parse
+    san = StreamingTokenSanitizer(max_buffer_chars=128)
+    pieces = ["<|im_", "start|>Hi <th", "ink>step1</th", "ink><tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call>", " ok<|im_end|>"]
+    out_t, out_r, out_c = [], [], []
+    for p in pieces:
+        sd = san.feed(p)
+        out_t.append(sd.text)
+        out_r.append(sd.reasoning)
+        out_c.extend(sd.tool_calls)
+    sf = san.flush()
+    out_t.append(sf.text)
+    out_r.append(sf.reasoning)
+    out_c.extend(sf.tool_calls)
+    assert "<|im_start|>" not in "".join(out_t) and "<|im_end|>" not in "".join(out_t)
+    assert "step1" in "".join(out_r)
+    assert len(out_c) == 1 and out_c[0]["function"]["name"] == "ls"
+
+    # Unclosed tag must flush safely on buffer overflow (never swallow response)
+    san2 = StreamingTokenSanitizer(max_buffer_chars=64)
+    ov = san2.feed("<tool_call>" + ("z" * 120))
+    assert ov.overflow_flushed is True and "z" in ov.text
+
+    rend = ChatTemplateRenderer()
+    rendered = rend.render([{"role": "user", "content": "hi"}], tools=[{"type": "function", "function": {"name": "ping"}}], reasoning_effort="off")
+    assert "ping" in rendered and "<think>\n\n</think>" in rendered
+
+
+# ---------------------------------------------------------------------------
+# 101. v44.0 SINGULARITY — PrefixStableCompactor & Hardened FastAPI Gateway
+# ---------------------------------------------------------------------------
+
+
+def test_101_prefix_stable_compactor_and_gateway_hardening(tmp_path: pathlib.Path) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from nexus.api.server import create_app
+    from nexus.core.context_compactor import PrefixStableCompactor
+    from nexus.engine import NexusEngine
+
+    comp = PrefixStableCompactor(max_tools_tokens=1024, max_context_tokens=4096, per_block_reminder_cap_chars=180)
+    r1 = "<system-reminder>" + ("X" * 500) + "</system-reminder>"
+    r2 = "<system-reminder>" + ("Y" * 500) + "</system-reminder>"
+    m1, _ = comp.compact_system_reminders([{"role": "system", "content": r1}])
+    m2, _ = comp.compact_system_reminders([{"role": "system", "content": r1}, {"role": "user", "content": r2}])
+    assert m1[0]["content"] == m2[0]["content"]
+
+    tools = [
+        {"type": "function", "function": {"name": f"custom_{i}", "description": "long " * 30, "parameters": {"type": "object", "additionalProperties": False}}}
+        for i in range(20)
+    ]
+    _, s_a = comp.compact_tools_for_budget(tools, budget_tokens=400, stable_prefix=True, query_text="read foo")
+    _, s_b = comp.compact_tools_for_budget(tools, budget_tokens=400, stable_prefix=True, query_text="write bar")
+    assert s_a["prefix_hash"] == s_b["prefix_hash"]
+
+    # Smart Auth (Bearer + x-api-key), /v1/responses, /v1/compact, /v1/video/analyze, /v1/slots,
+    # /v1/messages/count_tokens, and NexusEngine.generate backend adapter fix.
+    eng = NexusEngine.from_synthetic(vocab_size=64, hidden_dim=32, inter_dim=64, num_layers=1, num_heads=2, num_kv_heads=1, precision="fp32")
+    app = create_app(backend=eng, api_key="secret-v44", max_output_tokens=16, responses_dir=tmp_path / "resps")
+    client = TestClient(app)
+
+    assert client.get("/v1/models").status_code == 401
+    assert client.get("/v1/models", headers={"x-api-key": "secret-v44"}).status_code == 200
+    hdr = {"Authorization": "Bearer secret-v44"}
+
+    chat_r = client.post("/v1/chat/completions", headers=hdr, json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 128000, "reasoning_effort": "medium"})
+    assert chat_r.status_code == 200
+
+    rsp1 = client.post("/v1/responses", headers=hdr, json={"input": "hello"})
+    assert rsp1.status_code == 200 and rsp1.json()["status"] == "completed"
+    rid = rsp1.json()["id"]
+    rsp2 = client.post("/v1/responses", headers=hdr, json={"input": "again", "previous_response_id": rid})
+    assert rsp2.status_code == 200 and rsp2.json()["previous_response_id"] == rid
+
+    cmp_r = client.post("/v1/compact", headers=hdr, json={"messages": [{"role": "user", "content": r1}], "tools": tools, "target_tokens": 1000})
+    assert cmp_r.status_code == 200 and cmp_r.json()["prefix_hash"]
+
+    cnt_r = client.post("/v1/messages/count_tokens", headers=hdr, json={"messages": [{"role": "user", "content": "hello world"}], "tools": tools[:2]})
+    assert cnt_r.status_code == 200 and cnt_r.json()["input_tokens"] > 0
+
+    frames = [np.zeros((16, 16, 3), dtype=np.float32).tolist() for _ in range(4)] + [np.ones((16, 16, 3), dtype=np.float32).tolist() for _ in range(4)]
+    vid_r = client.post("/v1/video/analyze", headers=hdr, json={"frames": frames, "max_frames": 4})
+    assert vid_r.status_code == 200 and vid_r.json()["frames_kept"] == 2
+
+    sl_r = client.get("/v1/slots", headers=hdr)
+    assert sl_r.status_code == 200 and sl_r.json()["count"] >= 1
+
+    met = client.get("/metrics")
+    assert met.status_code == 200
+    assert "nexus_sse_heartbeats_total" in met.text
+    assert "nexus_responses_requests_total" in met.text
+    assert "nexus_compact_requests_total" in met.text
+
+
+# ---------------------------------------------------------------------------
+# 102. v44.0 SINGULARITY — disk_context Argparse Escape & v44 Zero-Sleep Bench
+# ---------------------------------------------------------------------------
+
+
+def test_102_disk_context_cli_argparse_escape_and_v44_bench() -> None:
+    import importlib.util
+    from disk_context.cli import build_parser
+
+    # Verifies Python 3.14 argparse._check_help does not fail on unescaped '%'.
+    help_txt = build_parser().format_help()
+    assert "bench" in help_txt
+    sub_help = build_parser()._subparsers._group_actions[0].choices["bench"].format_help()  # type: ignore[union-attr]
+    assert "bench" in sub_help
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    b44_path = repo_root / "bench" / "bench_universal_v44.py"
+    spec = importlib.util.spec_from_file_location("bench_universal_v44", b44_path)
+    assert spec is not None and spec.loader is not None
+    b44 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(b44)
+
+    ast_res = b44._verify_zero_sleep_in_v44()
+    assert ast_res["verified"] is True, f"sleep() detected in v44 bench: {ast_res['hits']}"
+    res = b44.bench_16_v44_singularity_hybrid_engine_and_gateway(quick=True)
+    assert res["status"] == "ok", f"bench_16 quick failed: {res}"
+    assert res["summary"]["all_ok"] is True
+    assert res["summary"]["bit_flips"] == 0

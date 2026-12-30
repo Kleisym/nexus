@@ -23,10 +23,17 @@ import numpy as np
 from .gguf_loader import GGUFReader
 from .native_ffi import (
     NEXUS_MODE_X12,
+    NEXUS_QTYPE_IQ1_S,
+    NEXUS_QTYPE_IQ2_XS,
+    NEXUS_QTYPE_IQ2_XXS,
+    NEXUS_QTYPE_IQ3_S,
+    NEXUS_QTYPE_IQ4_NL,
     NEXUS_QTYPE_IQ4_XS,
     NEXUS_QTYPE_Q2_0,
     NEXUS_QTYPE_Q4_0,
+    NEXUS_QTYPE_Q4_0_4X4,
     NEXUS_QTYPE_Q4_K,
+    NEXUS_QTYPE_Q6_K,
     NEXUS_QTYPE_Q8_0,
     NexusCloudHandle,
     NexusMatrix,
@@ -35,6 +42,7 @@ from .native_ffi import (
     bf16_u16_to_f32,
     cloud_available,
     f32_to_bf16_u16,
+    lora_add_f32,
     native_available,
 )
 
@@ -49,9 +57,16 @@ VALID_PRECISIONS = (
     "auto",
     "lossless_bf16",
     "q8_0",
+    "q6_k",
     "q4_0",
+    "q4_0_4x4",
     "q4_k",
     "iq4_xs",
+    "iq4_nl",
+    "iq3_s",
+    "iq2_xxs",
+    "iq2_xs",
+    "iq1_s",
     "q2_0",
     "fp16",
     "fp32",
@@ -60,18 +75,32 @@ VALID_PRECISIONS = (
 _QUANT_MAP: dict[str, int] = {
     "q2_0": NEXUS_QTYPE_Q2_0,
     "q4_0": NEXUS_QTYPE_Q4_0,
+    "q4_0_4x4": NEXUS_QTYPE_Q4_0_4X4,
     "q8_0": NEXUS_QTYPE_Q8_0,
     "q4_k": NEXUS_QTYPE_Q4_K,
+    "q6_k": NEXUS_QTYPE_Q6_K,
     "iq4_xs": NEXUS_QTYPE_IQ4_XS,
+    "iq4_nl": NEXUS_QTYPE_IQ4_NL,
+    "iq3_s": NEXUS_QTYPE_IQ3_S,
+    "iq2_xxs": NEXUS_QTYPE_IQ2_XXS,
+    "iq2_xs": NEXUS_QTYPE_IQ2_XS,
+    "iq1_s": NEXUS_QTYPE_IQ1_S,
 }
 
 _ALIGN_MAP: dict[str, int] = {
     "lossless_bf16": 32,
     "q2_0": 64,
     "q4_0": 32,
+    "q4_0_4x4": 32,
     "q8_0": 32,
     "q4_k": 256,
+    "q6_k": 256,
     "iq4_xs": 256,
+    "iq4_nl": 32,
+    "iq3_s": 256,
+    "iq2_xxs": 256,
+    "iq2_xs": 256,
+    "iq1_s": 256,
     "fp16": 1,
     "fp32": 1,
 }
@@ -99,6 +128,13 @@ class ModelArchitectureProfile:
     dominant_dtype: str = "bf16"
     protected_router_keys: list[str] = field(default_factory=list)
     detected_signals: list[str] = field(default_factory=list)
+    has_hyper_connections: bool = False
+    hc_streams: int = 1
+    has_sparse_indexer: bool = False
+    has_lazy_ple: bool = False
+    has_mmproj: bool = False
+    has_lora: bool = False
+    shard_count: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -116,6 +152,13 @@ class ModelArchitectureProfile:
             "dominant_dtype": self.dominant_dtype,
             "protected_router_keys": list(self.protected_router_keys),
             "detected_signals": list(self.detected_signals),
+            "has_hyper_connections": bool(self.has_hyper_connections),
+            "hc_streams": int(self.hc_streams),
+            "has_sparse_indexer": bool(self.has_sparse_indexer),
+            "has_lazy_ple": bool(self.has_lazy_ple),
+            "has_mmproj": bool(self.has_mmproj),
+            "has_lora": bool(self.has_lora),
+            "shard_count": int(self.shard_count),
         }
 
 
@@ -176,6 +219,13 @@ def detect_checkpoint_architecture(
     has_shared = False
     has_mtp = False
     has_ssm = False
+    has_hc = False
+    hc_streams = 1
+    has_indexer = False
+    has_ple = False
+    has_mmproj = False
+    has_lora = False
+    shard_count = 1
     mtp_mode = "sequential"
     kv_lora_rank = 0
     q_lora_rank = 0
@@ -183,6 +233,22 @@ def detect_checkpoint_architecture(
     num_experts = 0
 
     for k, v in low_meta_keys.items():
+        if "split.count" in k:
+            try:
+                shard_count = max(shard_count, int(v))
+            except (TypeError, ValueError):
+                pass
+        if "hc_streams" in k or "hyper_connection" in k:
+            try:
+                hc_streams = max(hc_streams, int(v))
+                if hc_streams > 1:
+                    has_hc = True
+                    signals.append("meta:hc_streams")
+            except (TypeError, ValueError):
+                pass
+        if "indexer_budget" in k or "indexer.top_k" in k:
+            has_indexer = True
+            signals.append("meta:sparse_indexer")
         if "kv_lora_rank" in k or "attention.kv_lora_rank" in k:
             try:
                 kv_lora_rank = max(kv_lora_rank, int(v))
@@ -236,6 +302,21 @@ def detect_checkpoint_architecture(
         if any(tag in ln for tag in ("ssm_a", "a_log", "delta_net", "rwkv")):
             has_ssm = True
             signals.append("tensor:ssm")
+        if any(tag in ln for tag in ("hc_attn", "hc_ffn", "hyper_conn")):
+            has_hc = True
+            signals.append("tensor:hyper_connections")
+        if any(tag in ln for tag in ("indexer", "attn_idx")):
+            has_indexer = True
+            signals.append("tensor:sparse_indexer")
+        if any(tag in ln for tag in ("per_layer_embd", "per_layer_token_embd", ".ple.", "ple_table")):
+            has_ple = True
+            signals.append("tensor:lazy_ple")
+        if any(tag in ln for tag in ("v.patch_embd", "mm.0.", "mmproj")):
+            has_mmproj = True
+            signals.append("tensor:mmproj")
+        if ".lora_a" in ln or ".lora_b" in ln:
+            has_lora = True
+            signals.append("tensor:lora")
 
         parts = ln.split(".")
         for i, tok in enumerate(parts[:-1]):
@@ -277,6 +358,13 @@ def detect_checkpoint_architecture(
         dominant_dtype=dom,
         protected_router_keys=sorted(set(router_keys)),
         detected_signals=sorted(set(signals)),
+        has_hyper_connections=has_hc,
+        hc_streams=hc_streams,
+        has_sparse_indexer=has_indexer,
+        has_lazy_ple=has_ple,
+        has_mmproj=has_mmproj,
+        has_lora=has_lora,
+        shard_count=shard_count,
     )
 
 
@@ -481,6 +569,7 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
         self._q2_mat: Optional[TmacQ2Matrix] = None
         self._w_fp16: Optional[np.ndarray] = None
         self._w_fp32: Optional[np.ndarray] = None
+        self._loras: list[tuple[str, np.ndarray, np.ndarray, float]] = []
         self.backend: str = "numpy"
 
         # Bias storage
@@ -633,7 +722,33 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
 
         if self._bias_np is not None and not cloud_applied_bias:
             y = y + self._bias_np
+        loras = getattr(self, "_loras", None)
+        if loras:
+            x_lora = x2[:, : self.in_features] if x2.shape[1] != self.in_features else x2
+            y = np.ascontiguousarray(y, dtype=np.float32)
+            for _aid, la, lb, sc in loras:
+                y = lora_add_f32(x_lora, la, lb, y, scale=sc)
         return y.reshape(*orig_shape[:-1], self.out_features)
+
+    def attach_lora(self, adapter_id: str, lora_a: np.ndarray, lora_b: np.ndarray, scale: float = 1.0) -> None:
+        """Attach a non-destructive hot-swappable LoRA delta without mutating base weights."""
+        if not hasattr(self, "_loras") or self._loras is None:
+            self._loras = []
+        a = np.ascontiguousarray(lora_a, dtype=np.float32)
+        b = np.ascontiguousarray(lora_b, dtype=np.float32)
+        self.detach_lora(adapter_id)
+        self._loras.append((str(adapter_id), a, b, float(scale)))
+
+    def detach_lora(self, adapter_id: str) -> bool:
+        if not hasattr(self, "_loras") or not self._loras:
+            return False
+        before = len(self._loras)
+        self._loras = [item for item in self._loras if item[0] != str(adapter_id)]
+        return len(self._loras) < before
+
+    def clear_loras(self) -> None:
+        if hasattr(self, "_loras") and self._loras is not None:
+            self._loras.clear()
 
     def forward(self, x: Any) -> Any:
         if torch is not None and isinstance(x, torch.Tensor):
@@ -967,7 +1082,7 @@ def inspect_model_file(path: str | os.PathLike[str]) -> dict[str, Any]:
         raise FileNotFoundError(f"Model file not found: {p}")
     ext = p.suffix.lower()
     if ext == ".gguf":
-        with GGUFReader(p) as r:
+        with GGUFReader.open_auto(p) as r:
             rep = r.summary()
             rep["file_size_bytes"] = p.stat().st_size
             return rep
