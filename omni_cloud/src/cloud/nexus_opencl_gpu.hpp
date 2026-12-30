@@ -42,7 +42,8 @@ public:
         return kCapQuant | kCapBf16Io | kCapFusedFfn | kCapFfnChain | kCapAsyncSplit |
                NEXUS_GPU_CAP_U32_BUF | NEXUS_GPU_CAP_BATCH_DECODE | NEXUS_GPU_CAP_TREE_MASK |
                NEXUS_GPU_CAP_MLA | NEXUS_GPU_CAP_GROUPED_MOE |
-               NEXUS_GPU_CAP_IQ2_XXS | NEXUS_GPU_CAP_IQ3_S;
+               NEXUS_GPU_CAP_IQ2_XXS | NEXUS_GPU_CAP_IQ3_S |
+               NEXUS_GPU_CAP_NXQ4_H | NEXUS_GPU_CAP_NXQ2_H;
     }
 
     // Pre-decompose CSR escapes from a compact NX12 blob off the hot path (returns true if valid).
@@ -84,6 +85,8 @@ public:
     //   qtype == 8  (`Q8_0`:    34 B / 32 weights)
     //   qtype == 16 (`IQ2_XXS`: 66 B / 256 weights)
     //   qtype == 21 (`IQ3_S`:  110 B / 256 weights)
+    //   qtype == 40 (`NXQ4_H`:  18 B / 32 weights, Hadamard-rotated split-nibble Lloyd-Max)
+    //   qtype == 41 (`NXQ2_H`:  10 B / 32 weights, Hadamard-rotated 4-plane split-crumb Lloyd-Max)
     bool put_tensor_quant(uint64_t tensor_id,
                           int32_t qtype,
                           const uint8_t* data_ptr,
@@ -524,6 +527,8 @@ public:
                              uint32_t n_active_experts, uint32_t top_k,
                              uint32_t max_toks_per_expert, bool add_to_y,
                              std::string* err_out = nullptr) override;
+
+    bool fwht32_f32_host(const float* x_f32, float* out_f32, uint32_t M, uint32_t K, std::string* err_out = nullptr);
 
     void flush() noexcept override;
     void finish() noexcept override;

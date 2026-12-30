@@ -77,6 +77,8 @@ CODEC_QUANT_Q4_0_4X4: int = 17
 CODEC_NXAR_V9: int = 18
 CODEC_DELTA_BP_P5: int = 19
 CODEC_NXPS4200: int = 20
+CODEC_NXQ4_H: int = 21
+CODEC_NXQ2_H: int = 22
 
 CODEC_NAMES: Dict[int, str] = {
     CODEC_RAW: "RAW_BYPASS",
@@ -100,6 +102,8 @@ CODEC_NAMES: Dict[int, str] = {
     CODEC_NXAR_V9: "NXAR_V9",
     CODEC_DELTA_BP_P5: "DELTA_BP_P5",
     CODEC_NXPS4200: "NXPS4200",
+    CODEC_NXQ4_H: "NXQ4_H",
+    CODEC_NXQ2_H: "NXQ2_H",
 }
 
 # Exact block_bytes * 8 / block_elems for quantized codecs + nominal lossless rates (bpw)
@@ -125,6 +129,8 @@ CODEC_BPW: Dict[int, float] = {
     CODEC_NXAR_V9: 10.7,
     CODEC_DELTA_BP_P5: 8.5,
     CODEC_NXPS4200: 8.5,
+    CODEC_NXQ4_H: 4.5,
+    CODEC_NXQ2_H: 2.5,
 }
 
 # Required inner-dimension element alignment for each codec
@@ -150,6 +156,8 @@ CODEC_BLOCK_ALIGN: Dict[int, int] = {
     CODEC_NXAR_V9: 1,
     CODEC_DELTA_BP_P5: 1,
     CODEC_NXPS4200: 1,
+    CODEC_NXQ4_H: 32,
+    CODEC_NXQ2_H: 32,
 }
 
 # Hardcoded 1-to-1 bijection between Nexter quantized codec IDs and GGML/NEXUS qtypes
@@ -165,6 +173,8 @@ _CODEC_TO_QTYPE: Dict[int, int] = {
     CODEC_QUANT_IQ4_XS: 23,
     CODEC_QUANT_TMAC_Q2: 42,
     CODEC_QUANT_Q4_0_4X4: 100,
+    CODEC_NXQ4_H: 40,
+    CODEC_NXQ2_H: 41,
 }
 _QTYPE_TO_CODEC: Dict[int, int] = {qt: cid for cid, qt in _CODEC_TO_QTYPE.items()}
 
@@ -1412,6 +1422,8 @@ __all__ = [
     "CODEC_NXAR_RANS",
     "CODEC_NXAR_V9",
     "CODEC_NXPS4200",
+    "CODEC_NXQ2_H",
+    "CODEC_NXQ4_H",
     "CODEC_QUANT_IQ1_S",
     "CODEC_QUANT_IQ2_XS",
     "CODEC_QUANT_IQ2_XXS",

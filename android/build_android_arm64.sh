@@ -83,6 +83,7 @@ echo "=== Building libnexus_core.so (ARM64 NEON+DotProd+FP16) ==="
     "${NATIVE_DIR}/nexus_ssm_spec.cpp" \
     "${NATIVE_DIR}/nexus_layer_streamer.cpp" \
     "${NATIVE_DIR}/nexus_hybrid_kernels.cpp" \
+    "${NATIVE_DIR}/nexus_nxq_kernels.cpp" \
     "${EXTRA_OBJS[@]}" \
     -pthread -llog \
     -o "${OUT_DIR}/libnexus_core.so"

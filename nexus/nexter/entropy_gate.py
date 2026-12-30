@@ -22,6 +22,8 @@ from .spec import (
     CODEC_DELTA_BP,
     CODEC_DELTA_BP_P5,
     CODEC_NXAR_V9,
+    CODEC_NXQ2_H,
+    CODEC_NXQ4_H,
     CODEC_QUANT_IQ1_S,
     CODEC_QUANT_IQ2_XS,
     CODEC_QUANT_IQ2_XXS,
@@ -247,6 +249,7 @@ class EntropyGate:
         min_quant_elems: int = 4096,
         outlier_sigma: float = 6.0,
         outlier_kurtosis: float = 12.0,
+        nxq_kurtosis_threshold: float = 6.0,
         strides: Sequence[int] = (1, 2, 4, 8, 16),
         is_weak_cpu_edge: bool | None = None,
         prefer_zero_ram_repack: bool | None = None,
@@ -259,6 +262,7 @@ class EntropyGate:
         self.min_quant_elems = max(1, int(min_quant_elems))
         self.outlier_sigma = float(outlier_sigma)
         self.outlier_kurtosis = float(outlier_kurtosis)
+        self.nxq_kurtosis_threshold = float(nxq_kurtosis_threshold)
         self.strides = tuple(int(s) for s in strides if int(s) >= 1) or (1, 2, 4, 8, 16)
         if is_weak_cpu_edge is None:
             self.is_weak_cpu_edge = bool(_probe_cpu_topology().get("is_weak_cpu_edge", False))
@@ -552,8 +556,13 @@ class EntropyGate:
                 return _make_quant("q8_0", CODEC_QUANT_Q8, "HEAD_ROLE_GUARD_Q8_0")
             return _raw_fallback("HEAD_ROLE_UNALIGNED_BYPASS")
 
-        # Guard B: heavy-tailed / outlier tensors remain at Q8_0
+        # Guard B: heavy-tailed / outlier tensors route to FWHT-32 NXQ under sub-6.5625 budgets, else Q8_0
+        bpw_max = float(b.max_bpw)
         max_sigma, excess_kurt = self._distribution_stats(f32)
+        if excess_kurt > self.nxq_kurtosis_threshold and bpw_max < 6.5625 and align_32:
+            if bpw_max <= 3.0:
+                return _make_quant("nxq2_h", CODEC_NXQ2_H, "HIGH_KURTOSIS_FWHT_NXQ2_H")
+            return _make_quant("nxq4_h", CODEC_NXQ4_H, "HIGH_KURTOSIS_FWHT_NXQ4_H")
         if max_sigma > self.outlier_sigma or excess_kurt > self.outlier_kurtosis:
             if align_32:
                 if h_raw < self.h_high_bpb and thrash_action != "BYPASS_RAW":
@@ -584,7 +593,6 @@ class EntropyGate:
             return _raw_fallback("UNALIGNED_BYPASS")
 
         # Full v42 quantization ladder
-        bpw_max = float(b.max_bpw)
         if bpw_max >= 8.5:
             if align_32:
                 return _make_quant("q8_0", CODEC_QUANT_Q8, "HIGH_FIDELITY_Q8_0")

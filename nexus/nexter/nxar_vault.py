@@ -40,6 +40,8 @@ from .spec import (
     CODEC_DELTA_BP_P5,
     CODEC_NAMES,
     CODEC_NXAR_V9,
+    CODEC_NXQ2_H,
+    CODEC_NXQ4_H,
     CODEC_QUANT_IQ1_S,
     CODEC_QUANT_IQ2_XS,
     CODEC_QUANT_IQ2_XXS,
@@ -92,6 +94,8 @@ _QTYPE_TO_CODEC: dict[int, int] = {
     21: CODEC_QUANT_IQ3_S,
     23: CODEC_QUANT_IQ4_XS,
     42: CODEC_QUANT_TMAC_Q2,
+    40: CODEC_NXQ4_H,
+    41: CODEC_NXQ2_H,
     100: CODEC_QUANT_Q4_0_4X4,
 }
 _CODEC_TO_QTYPE: dict[int, int] = {cid: qt for qt, cid in _QTYPE_TO_CODEC.items()}
@@ -109,6 +113,10 @@ _QUANT_QTYPE_BY_NAME: dict[str, int] = {
     "tmac_q2": 42,
     "q4_0_4x4": 100,
     "q4_0x4": 100,
+    "nxq4_h": 40,
+    "nxq4": 40,
+    "nxq2_h": 41,
+    "nxq2": 41,
 }
 
 

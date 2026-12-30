@@ -564,6 +564,9 @@ def accelerate(
     prefill_mode: str = "auto",
     weak_hw_streaming: bool = False,
     ram_budget_mb: Optional[float] = None,
+    outlier_pct: Optional[float] = None,
+    quant_draft: Any = None,
+    quant_draft_k: int = 4,
     **kwargs: Any,
 ) -> AcceleratedModel:
     """Wrap any PyTorch model, ONNX session, or checkpoint path in one line."""
@@ -585,6 +588,16 @@ def accelerate(
         eff_ram_budget_mb = float(ram_budget_mb)
         if eff_ram_budget_mb <= 0.0:
             raise ValueError(f"ram_budget_mb must be positive when provided, got {ram_budget_mb!r}")
+    eff_quant_draft_prec: Optional[str] = None
+    if quant_draft is True:
+        eff_quant_draft_prec = "nxq2_h"
+    elif isinstance(quant_draft, str) and quant_draft.strip().lower() not in ("", "none", "false", "off"):
+        eff_quant_draft_prec = quant_draft.strip().lower()
+        if eff_quant_draft_prec not in ("nxq2_h", "nxq4_h"):
+            raise ValueError(
+                f"Unsupported quant_draft precision {quant_draft!r}; choose 'nxq2_h', 'nxq4_h', True, False, or None"
+            )
+    eff_quant_draft_k = max(1, int(quant_draft_k))
 
     # Auto-honor resource_limiter env vars when args are omitted/"auto".
     env_tiers = os.environ.get("NEXUS_CLOUD_ENDPOINTS", "").strip()
@@ -736,11 +749,16 @@ def accelerate(
                 disk_context=resolved_disk_ctx,
                 ram_pages=eff_ram_pages,
                 file_info=file_info,
+                outlier_pct=outlier_pct,
+                quant_draft_precision=eff_quant_draft_prec,
+                quant_draft_k=eff_quant_draft_k,
             )
             model = engine
             eff_precision = engine.precision
             eff_kv_mode = engine.kv_mode
             features.extend(["nexus_engine_e2e", "lazy_file_load"])
+            if eff_quant_draft_prec is not None:
+                features.extend(["quant_draft", f"quant_draft_{eff_quant_draft_prec}"])
         else:
             features.append("lazy_file_inspect")
         spec_engine = NexusSpecEngine()
@@ -757,6 +775,7 @@ def accelerate(
                 min_params=min_params,
                 cloud_handle=cloud_handle,
                 quality_budget=eff_quality_budget,
+                outlier_pct=outlier_pct,
             )
             if adapter_stats.get("replaced_layers", 0) > 0:
                 features.append(f"linear_adapter_{eff_precision}")
@@ -770,12 +789,15 @@ def accelerate(
                 min_params=min_params,
                 cloud_handle=cloud_handle,
                 quality_budget=eff_quality_budget,
+                outlier_pct=outlier_pct,
             )
             if adapter_stats.get("replaced_layers", 0) > 0:
                 features.append(f"linear_adapter_{eff_precision}")
         spec_engine = NexusSpecEngine()
         kv_cache = NexusKvTurbo(num_kv_heads=kv_heads, head_dim=head_dim, page_size=page_size, mode=eff_kv_mode)
         features.extend(["spec_engine_kl0", f"kv_{eff_kv_mode}"])
+        if eff_quant_draft_prec is not None:
+            features.extend(["quant_draft", f"quant_draft_{eff_quant_draft_prec}"])
         if profile.name.startswith("smartphone") or "smartphone" in str(device_profile).lower() or eff_sparse_tau > 0.0:
             sparse_engine = MobileSparseEngine(profile=profile)
             features.append("mobile_sparse_v2")

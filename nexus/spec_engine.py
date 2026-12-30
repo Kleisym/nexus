@@ -39,6 +39,7 @@ from .core.verify import (
     spec_tree_from_c_buf,
     verify_linear_exact as _core_verify_linear_exact,
     verify_tree_exact,
+    verify_tree_exact_v2,
 )
 
 # Backward-compatible alias for canonical D-UCB bandit.
@@ -354,6 +355,7 @@ class NexusSpecEngine:
         # Live break-even 4%-hysteresis gate state
         self.ema_t_m1: float = 0.0
         self.ema_t_ver: float = 0.0
+        self.ema_t_draft: float = 0.0
         self.ema_emit: float = 1.0
         self.ema_alpha: float = 0.5
         self.spec_paused: bool = False
@@ -392,6 +394,7 @@ class NexusSpecEngine:
             self.spec_router.reset(keep_calibration=False)
             self.ema_t_m1 = 0.0
             self.ema_t_ver = 0.0
+            self.ema_t_draft = 0.0
             self.ema_emit = 1.0
             self.ema_alpha = 0.5
             self.spec_paused = False
@@ -551,6 +554,7 @@ class NexusSpecEngine:
         emitted_len: int,
         accepted_len: int,
         verify_ms: float,
+        draft_ms: float = 0.0,
         verify_calls: Optional[int] = None,
     ) -> None:
         decay = 0.75
@@ -567,9 +571,13 @@ class NexusSpecEngine:
         self.ema_alpha = decay * self.ema_alpha + (1.0 - decay) * step_alpha
         self.ema_emit = decay * self.ema_emit + (1.0 - decay) * float(emitted_len)
         self.ema_t_ver = verify_ms if self.ema_t_ver <= 0.0 else (decay * self.ema_t_ver + (1.0 - decay) * verify_ms)
+        if draft_ms > 0.0:
+            self.ema_t_draft = (
+                draft_ms if self.ema_t_draft <= 0.0 else (decay * self.ema_t_draft + (1.0 - decay) * draft_ms)
+            )
 
         if self.ema_t_m1 > 0.0:
-            cost_per_tok = self.ema_t_ver / max(1.0, self.ema_emit)
+            cost_per_tok = (self.ema_t_ver + self.ema_t_draft) / max(1.0, self.ema_emit)
             vc = self._spec_verify_calls if verify_calls is None else int(verify_calls)
             if (
                 not self.spec_paused
@@ -1006,6 +1014,12 @@ class NexusSpecEngine:
             rem = max_new_tokens - len(generated)
             arm_name = ""
             used_strat = ""
+            sd_prop: Any = None
+            has_quant_drafter = (
+                self.self_drafter is not None
+                and getattr(self.self_drafter, "strategy_name", "") == "quant_draft"
+                and hasattr(self.self_drafter, "draft")
+            )
             router_dec = self.spec_router.decide(rem) if (eff_auto_cal or bypass_reason is not None) else None
 
             if bypass_reason is not None:
@@ -1068,7 +1082,28 @@ class NexusSpecEngine:
                         sam_cand = sam_cand[:k]
                     elif sam_cand:
                         sam_cand = self._validate_sam_continuation(seq_tail, sam_cand[:k], k)
-                    if sam_mlen >= 3 and len(sam_cand) >= min(k, max(4, k // 2)):
+                    if sam_mlen >= 4 and len(sam_cand) >= min(k, max(4, k // 2)):
+                        draft = sam_cand[:k]
+                        used_strat = "sam"
+                        arm_name = "sam"
+                    elif has_quant_drafter:
+                        try:
+                            sd_prop = self.self_drafter.draft(
+                                seq, k, temperature=float(temperature), rng=rng
+                            )
+                            sd_toks = list(getattr(sd_prop, "tokens", ()) or ())
+                            if sd_toks:
+                                draft = [int(t) for t in sd_toks[:k]]
+                                used_strat = "quant_draft"
+                                arm_name = ""
+                            else:
+                                draft = []
+                                used_strat = "none"
+                        except Exception:
+                            sd_prop = None
+                            draft = []
+                            used_strat = "none"
+                    elif sam_mlen >= 3 and len(sam_cand) >= min(k, max(4, k // 2)):
                         draft = sam_cand[:k]
                         used_strat = "sam"
                         arm_name = "sam"
@@ -1128,19 +1163,50 @@ class NexusSpecEngine:
             verify_calls += 1
             total_drafted += len(draft)
 
-            emitted, accepted = verify_linear_exact(
-                draft,
-                None,
-                logits,
-                temperature=float(temperature),
-                rng=rng,
-            )
+            if (
+                used_strat == "quant_draft"
+                and float(temperature) > 0.0
+                and sd_prop is not None
+                and draft
+            ):
+                sp_flags = getattr(sd_prop, "is_sparse_dist", None)
+                sp_tree = getattr(sd_prop, "tree", None)
+                if sp_flags is not None and sp_tree is not None and any(sp_flags):
+                    emitted, acc_nodes = verify_tree_exact_v2(
+                        sp_tree,
+                        logits,
+                        temperature=float(temperature),
+                        is_sparse_dist=sp_flags,
+                        draft_top_ids=getattr(sd_prop, "draft_top_ids", None),
+                        draft_top_probs=getattr(sd_prop, "draft_top_probs", None),
+                        rng=rng,
+                    )
+                    accepted = max(0, len(acc_nodes) - 1)
+                else:
+                    meta_sd = getattr(sd_prop, "metadata", None) or {}
+                    dp_list = meta_sd.get("draft_probs_list")
+                    emitted, accepted = verify_linear_exact(
+                        draft,
+                        dp_list,
+                        logits,
+                        temperature=float(temperature),
+                        rng=rng,
+                    )
+            else:
+                emitted, accepted = verify_linear_exact(
+                    draft,
+                    None,
+                    logits,
+                    temperature=float(temperature),
+                    rng=rng,
+                )
             total_accepted += accepted
             self._update_breakeven_gate(
                 draft_len=len(draft),
                 emitted_len=len(emitted),
                 accepted_len=accepted,
                 verify_ms=tv_ms,
+                draft_ms=td_ms if used_strat == "quant_draft" else 0.0,
                 verify_calls=verify_calls,
             )
             if len(draft) == 0:
@@ -1149,7 +1215,7 @@ class NexusSpecEngine:
                 obs_strat = SpecStrategy.NGRAM_K4V
             elif used_strat in ("sam", "hyper_sam", "jacobi"):
                 obs_strat = SpecStrategy.SAM
-            elif used_strat in ("eagle", "self_draft"):
+            elif used_strat in ("eagle", "self_draft", "quant_draft"):
                 obs_strat = SpecStrategy.SELF_SPEC_MTP_TREE
             else:
                 obs_strat = SpecStrategy.SAM
@@ -1228,9 +1294,19 @@ class NexusSpecEngine:
             "spec_bypass_reason": bypass_reason,
             "ema_t_m1_ms": round(self.ema_t_m1, 4),
             "ema_t_ver_ms": round(self.ema_t_ver, 4),
+            "ema_t_draft_ms": round(self.ema_t_draft, 4),
             "elapsed_ms": round(elapsed_ms, 2),
             "kl_mode": "exact_kl_zero",
             "ngram_k4v_stats": self.ngram_k4v.stats() if self.ngram_k4v is not None else None,
+            "quant_draft_stats": (
+                self.self_drafter.stats()
+                if (
+                    self.self_drafter is not None
+                    and getattr(self.self_drafter, "strategy_name", "") == "quant_draft"
+                    and hasattr(self.self_drafter, "stats")
+                )
+                else None
+            ),
             "spec_router_telemetry": self.spec_router.telemetry(),
         }
         if return_stats:

@@ -27,6 +27,7 @@ set(NEXUS_CORE_SOURCES
     native/nexus_ssm_spec.cpp
     native/nexus_layer_streamer.cpp
     native/nexus_hybrid_kernels.cpp
+    native/nexus_nxq_kernels.cpp
 )
 
 if(NEXUS_BUILD_STATIC)

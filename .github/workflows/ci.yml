@@ -1,4 +1,4 @@
-name: NEXUS v44.0 SINGULARITY CI
+name: NEXUS v45.0 HYPERNOVA CI
 
 on:
   push:
@@ -57,7 +57,7 @@ jobs:
           binary_exts = {
               ".dll", ".so", ".dylib", ".exe", ".lib", ".exp", ".obj", ".o", ".a",
               ".pdb", ".ilk", ".idb", ".spv", ".gguf", ".safetensors", ".nxv",
-              ".nxkv", ".nxar", ".nxw", ".klt", ".pt", ".pth", ".ckpt", ".onnx",
+              ".nxkv", ".nxar", ".nxq", ".nxw", ".klt", ".pt", ".pth", ".ckpt", ".onnx",
               ".bin", ".npz",
           }
           so_ver_re = re.compile(r"\.so\.\d+")
@@ -105,8 +105,8 @@ jobs:
               ocl_txt,
               re.S,
           )
-          if len(parts) < 34:
-              print(f"Hygiene audit failed: expected >= 34 OpenCL kernel parts, found {len(parts)}")
+          if len(parts) < 36:
+              print(f"Hygiene audit failed: expected >= 36 OpenCL kernel parts, found {len(parts)}")
               sys.exit(1)
           part2_sha = None
           for pname, pbody in parts:
@@ -208,10 +208,20 @@ jobs:
                   "bench_16_v44_singularity_hybrid_engine_and_gateway",
               ],
           )
-          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (34 OpenCL parts, Part2 SHA-256, 4 plugin defaults OFF, zero .py BOM, bench_13..16 AST zero-sleep).")
+          _check_zero_sleep(
+              "bench/bench_universal_v45.py",
+              [
+                  "bench_13_universal_5x_e2e_toks",
+                  "bench_14_v42_omega_real_world_gaps",
+                  "bench_15_v43_supernova_prefill_and_weak_hw_cloud",
+                  "bench_16_v44_singularity_hybrid_engine_and_gateway",
+                  "bench_17_v45_hypernova_nxq_lossless_spec_and_fullstack",
+              ],
+          )
+          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (36 OpenCL parts, Part2 SHA-256, 4 plugin defaults OFF, zero .py BOM, bench_13..17 AST zero-sleep).")
 
   build-linux:
-    name: Build & Test (Linux x86-64, 12 base native TUs + ISA TUs)
+    name: Build & Test (Linux x86-64, 13 base native TUs + ISA TUs)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -222,7 +232,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake ninja-build g++
       - name: Configure CMake
         run: cmake -S . -B native/build -G Ninja -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }} -DNEXUS_BUILD_LLAMA_INTEGRATION=ON
-      - name: Build native library (12 base native TUs + ISA TUs), nexus_tests, and ggml integration
+      - name: Build native library (13 base native TUs + ISA TUs), nexus_tests, and ggml integration
         run: cmake --build native/build --parallel
       - name: Verify native TU count in CMakeLists.txt
         shell: python3 {0}
@@ -231,9 +241,10 @@ jobs:
           cmake_txt = pathlib.Path("CMakeLists.txt").read_text(encoding="utf-8")
           tus = re.findall(r"native/[A-Za-z0-9_]+\.cpp", cmake_txt)
           lib_tus = [t for t in tus if "tests" not in t]
-          print("Detected native library TUs:", lib_tus)
-          if len(lib_tus) < 15:
-              print(f"Expected >= 15 native library TUs in CMakeLists.txt, found {len(lib_tus)}")
+          unique_tus = sorted(set(lib_tus))
+          print(f"Detected native library TUs: {len(unique_tus)} unique ({len(lib_tus)} raw):", unique_tus)
+          if len(set(lib_tus)) < 16:
+              print(f"Expected >= 16 unique native library TUs in CMakeLists.txt, found {len(unique_tus)}")
               sys.exit(1)
       - name: Run native nexus_tests and ggml_nexus_integration_test
         run: |
@@ -262,7 +273,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Build & Test (Windows MSVC x64, 12 base native TUs + ISA TUs)
+    name: Build & Test (Windows MSVC x64, 13 base native TUs + ISA TUs)
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -331,7 +342,7 @@ jobs:
           readelf -h "$TEST_PATH" | grep -q "AArch64"
 
   python-tests:
-    name: Python Universal Verification Suite (102 Tests)
+    name: Python Universal Verification Suite (112 Tests)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [build-linux]
@@ -359,7 +370,7 @@ jobs:
         run: python -m disk_context verify
       - name: Verify optional resource_limiter CLI
         run: python scripts/resource_limiter.py self-test
-      - name: Verify collected pytest count (>= 102 tests)
+      - name: Verify collected pytest count (>= 112 tests)
         shell: python3 {0}
         run: |
           import re, subprocess, sys
@@ -370,11 +381,11 @@ jobs:
           lines = [ln.strip() for ln in out.splitlines() if "::test_" in ln]
           count = len(lines)
           print(f"Collected {count} tests from bench/test_universal_suite.py")
-          if count < 102:
+          if count < 112:
               m = re.search(r"(\d+)\s+tests?\s+collected", out)
               alt = int(m.group(1)) if m else count
-              if alt < 102:
-                  print(f"Expected >= 102 collected tests, found {alt}")
+              if alt < 112:
+                  print(f"Expected >= 112 collected tests, found {alt}")
                   sys.exit(1)
       - name: Run universal pytest suite
         run: pytest -v bench/test_universal_suite.py

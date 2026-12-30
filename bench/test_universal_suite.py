@@ -3061,11 +3061,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "44.0.0"
-    assert ver.CODENAME == "SINGULARITY"
-    assert ver.VERSION_LABEL == "NEXUS v44.0 SINGULARITY"
-    assert nexus.__version__ == "44.0.0"
-    assert cli_mod.__CLI_VERSION__ == "44.0.0"
+    assert ver.__version__ == "45.0.0"
+    assert ver.CODENAME == "HYPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v45.0 HYPERNOVA"
+    assert nexus.__version__ == "45.0.0"
+    assert cli_mod.__CLI_VERSION__ == "45.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3073,8 +3073,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "44.0.0" and rh["codename"] == "SINGULARITY"
-        assert rs["version"] == "44.0.0" and rs["codename"] == "SINGULARITY"
+        assert rh["version"] == "45.0.0" and rh["codename"] == "HYPERNOVA"
+        assert rs["version"] == "45.0.0" and rs["codename"] == "HYPERNOVA"
     except ImportError:
         pass
 
@@ -3651,8 +3651,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "44.0.0" and CODENAME == "SINGULARITY"
-    assert nexus.__version__ == "44.0.0"
+    assert __version__ == "45.0.0" and CODENAME == "HYPERNOVA"
+    assert nexus.__version__ == "45.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -6966,375 +6966,6 @@ def test_86_v42_bench_14_zero_sleep_ast_and_quick_run() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 95. v44.0 SINGULARITY — Sharded GGUF, All 12 Quant Types & IQ4_NL Roundtrip
-# ---------------------------------------------------------------------------
-
-
-def test_95_sharded_gguf_all_12_quants_and_iq4_nl(tmp_path: pathlib.Path) -> None:
-    from nexus import native_ffi as ffi
-    from nexus.gguf_loader import GGMLType, GGUFReader, ShardedGGUFReader, discover_gguf_shards, write_gguf_v3
-    from nexus.universal_adapter import VALID_PRECISIONS, detect_checkpoint_architecture
-
-    rng = np.random.default_rng(4495)
-    w = rng.standard_normal((16, 64)).astype(np.float32) * 0.2
-    q_nl = ffi._pack_iq4_nl_np(w)
-    dec_nl = ffi.iq4_nl_dequant_f32(q_nl, 16, 64)
-    cos = float(np.dot(dec_nl.ravel(), w.ravel()) / (np.linalg.norm(dec_nl) * np.linalg.norm(w)))
-    assert cos > 0.99
-
-    s1 = tmp_path / "model-00001-of-00002.gguf"
-    s2 = tmp_path / "model-00002-of-00002.gguf"
-    write_gguf_v3(
-        s1,
-        {"general.architecture": "hybrid_test", "hybrid_test.hc_streams": 4},
-        [("blk.0.hc_attn.weight", (64, 16), GGMLType.F32, w.tobytes())],
-    )
-    write_gguf_v3(
-        s2,
-        {"general.architecture": "hybrid_test"},
-        [("per_layer_embd.weight", (64, 16), GGMLType.IQ4_NL, q_nl)],
-    )
-    shards = discover_gguf_shards(s1)
-    assert shards == [s1, s2]
-    with GGUFReader.open_auto(s1, use_mmap=False) as reader:
-        assert isinstance(reader, ShardedGGUFReader)
-        assert reader.shard_count == 2
-        sl = reader.read_tensor_slice("per_layer_embd.weight", 0, 36)
-        assert len(sl) == 36
-        summary = reader.summary()
-        assert summary["shard_count"] == 2
-        prof = detect_checkpoint_architecture(reader.tensors.keys(), reader.metadata)
-        assert prof.has_hyper_connections is True
-        assert prof.hc_streams == 4
-        assert prof.has_lazy_ple is True
-    for qname in ("q6_k", "iq3_s", "iq2_xxs", "iq2_xs", "iq1_s", "q4_0_4x4", "iq4_nl"):
-        assert qname in VALID_PRECISIONS
-
-
-# ---------------------------------------------------------------------------
-# 96. v44.0 SINGULARITY — Native HC Mix, Sparse Indexer & Non-Destructive LoRA
-# ---------------------------------------------------------------------------
-
-
-def test_96_native_hc_mix_sparse_indexer_and_lora() -> None:
-    from nexus import native_ffi as ffi
-    from nexus.universal_adapter import NexusLinear
-
-    rng = np.random.default_rng(4496)
-    log_h = rng.standard_normal((3, 4, 4)).astype(np.float32) * 0.4
-    h_ds = ffi.hc_sinkhorn_f32(log_h, iters=24)
-    assert float(np.max(np.abs(h_ds.sum(axis=2) - 1.0))) < 1e-4
-    assert float(np.max(np.abs(h_ds.sum(axis=1) - 1.0))) < 1e-4
-
-    streams = rng.standard_normal((3, 4, 32)).astype(np.float32)
-    alpha = np.array([[0.1, 0.2, 0.3, 0.4]] * 3, dtype=np.float32)
-    beta = np.array([[0.4, 0.3, 0.2, 0.1]] * 3, dtype=np.float32)
-    pre = ffi.hc_pre_mix_f32(streams, alpha)
-    post = ffi.hc_post_mix_f32(streams, h_ds, beta, pre)
-    assert np.allclose(pre, np.einsum("tc,tch->th", alpha, streams), atol=1e-5)
-    assert np.allclose(post, np.einsum("tpc,tch->tph", h_ds, streams) + beta[:, :, None] * pre[:, None, :], atol=1e-5)
-
-    qi = np.ones((2, 2, 8), dtype=np.float32)
-    ki = np.zeros((32, 2, 8), dtype=np.float32)
-    ki[7] = 5.0
-    ki[11] = 4.0
-    wi = np.ones((2, 2), dtype=np.float32)
-    idx, cnt = ffi.sparse_indexer_topk_f32(qi, ki, wi, budget_k=2, sink_tokens=2, local_window=4, pos_offset=30, causal=True)
-    assert int(cnt[1]) == 8
-    chosen = set(int(v) for v in idx[1, : int(cnt[1])])
-    assert {0, 1, 7, 11, 28, 29, 30, 31}.issubset(chosen)
-
-    # Non-destructive LoRA on quantized Q4_0 NexusLinear
-    w_q = rng.standard_normal((32, 64)).astype(np.float32) * 0.1
-    lin = NexusLinear.from_weight(w_q, precision="q4_0")
-    x = rng.standard_normal((2, 64)).astype(np.float32)
-    y_base = lin(x).copy()
-    la = rng.standard_normal((4, 64)).astype(np.float32) * 0.1
-    lb = rng.standard_normal((32, 4)).astype(np.float32) * 0.1
-    lin.attach_lora("a1", la, lb, scale=0.5)
-    y_lora = lin(x)
-    assert np.allclose(y_lora, y_base + (x @ la.T) * 0.5 @ lb.T, atol=1e-5)
-    lin.detach_lora("a1")
-    assert np.array_equal(lin(x), y_base)
-
-
-# ---------------------------------------------------------------------------
-# 97. v44.0 SINGULARITY — LazyPleStore Bounded-RAM Sharded Disk Reads
-# ---------------------------------------------------------------------------
-
-
-def test_97_lazy_ple_store_bounded_ram_on_sharded_disk(tmp_path: pathlib.Path) -> None:
-    from nexus import native_ffi as ffi
-    from nexus.core.lazy_ple import LazyPleStore
-    from nexus.gguf_loader import GGMLType, GGUFReader, write_gguf_v3
-
-    rng = np.random.default_rng(4497)
-    n_rows, cols = 64, 64
-    w = rng.standard_normal((n_rows, cols)).astype(np.float32) * 0.1
-    raw = ffi._pack_iq4_nl_np(w)
-    ref = ffi.iq4_nl_dequant_f32(raw, n_rows, cols)
-    shard = tmp_path / "ple.gguf"
-    write_gguf_v3(shard, {"general.architecture": "ple"}, [("per_layer_embd.weight", (cols, n_rows), GGMLType.IQ4_NL, raw)])
-    budget_bytes = 4 * (cols // 32) * 18
-    with GGUFReader(shard, use_mmap=False) as r:
-        with LazyPleStore.from_gguf_tensor(
-            r, "per_layer_embd.weight", num_layers=1, ple_dim=cols, ram_budget_mb=budget_bytes / (1024.0 * 1024.0)
-        ) as store:
-            got = store.lookup([2, 10, 2, 25, 40, 10])
-            st = store.stats()
-            assert np.allclose(got, ref[[2, 10, 2, 25, 40, 10]], atol=1e-6)
-            assert st["ram_bytes_current"] <= st["ram_budget_bytes"]
-            assert st["cache_hits"] >= 2
-            assert st["ram_savings_x"] >= 10.0
-
-
-# ---------------------------------------------------------------------------
-# 98. v44.0 SINGULARITY — Frontier Hybrid NexusEngine E2E (HC+DeltaNet+MoE+PLE+MTP+LoRA)
-# ---------------------------------------------------------------------------
-
-
-def test_98_frontier_hybrid_nexus_engine_e2e(tmp_path: pathlib.Path) -> None:
-    import shutil
-    from nexus.core.lora import LoraAdapter
-    from nexus.engine import NexusEngine
-
-    eng = NexusEngine.from_hybrid_synthetic(
-        vocab_size=96,
-        hidden_dim=64,
-        inter_dim=64,
-        num_layers=4,
-        num_heads=4,
-        num_kv_heads=2,
-        hc_streams=4,
-        num_experts=4,
-        moe_top_k=2,
-        ple_dim=32,
-        ple_path=tmp_path / "ple_e2e.gguf",
-        ple_ram_budget_mb=0.008,
-        indexer_budget_k=4,
-        with_mmproj=True,
-        with_mtp=True,
-        seed=4498,
-    )
-    try:
-        st = eng.stats()
-        assert st["hc_streams"] == 4
-        assert st["has_lazy_ple"] is True
-        assert st["has_mtp"] is True
-        assert st["has_mmproj"] is True
-        l1 = eng.forward_logits([1, 4, 7, 10])
-        assert l1.shape == (4, 96) and np.all(np.isfinite(l1))
-        draft = eng.mtp_propose_draft(np.ones(64, dtype=np.float32) * 0.1, 10, k=3)
-        assert len(draft) == 3
-        sess = eng.create_session()
-        res = sess.generate([1, 4, 7], max_new_tokens=5)
-        assert len(res.token_ids) == 5
-        # Attach & detach LoRA cleanly
-        rng = np.random.default_rng(123)
-        ad = LoraAdapter.from_dict(
-            {"blk.3.attn_q": (rng.standard_normal((4, 64)).astype(np.float32) * 0.1, rng.standard_normal((64, 4)).astype(np.float32) * 0.1)},
-            adapter_id="e2e_lora",
-        )
-        base = eng.forward_logits([1, 4])
-        assert eng.load_lora(ad) == 1
-        assert not np.allclose(eng.forward_logits([1, 4]), base)
-        assert eng.unload_lora("e2e_lora") is True
-        assert np.array_equal(eng.forward_logits([1, 4]), base)
-    finally:
-        eng.close()
-        shutil.rmtree(tmp_path, ignore_errors=True)
-
-
-# ---------------------------------------------------------------------------
-# 99. v44.0 SINGULARITY — Mmproj ViT Encoder GGUF Roundtrip & Video Keyframe Dedup
-# ---------------------------------------------------------------------------
-
-
-def test_99_mmproj_vit_encoder_and_video_dedup(tmp_path: pathlib.Path) -> None:
-    from nexus.core.mmproj import MmprojVisionEncoder
-    from nexus.gguf_loader import GGMLType, write_gguf_v3
-
-    enc = MmprojVisionEncoder.from_synthetic(patch_size=8, vision_dim=32, llm_dim=64, num_layers=1, num_heads=4, image_max_tokens=12)
-    rng = np.random.default_rng(4499)
-    img = rng.random((40, 40, 3)).astype(np.float32)
-    emb = enc.encode_image(img)
-    assert emb.shape[1] == 64 and emb.shape[0] <= 12 and np.all(np.isfinite(emb))
-
-    f1 = rng.random((32, 32, 3)).astype(np.float32)
-    f2 = np.flip(f1, axis=0)
-    f3 = np.roll(1.0 - f1, shift=10, axis=1)
-    frames = [f1] * 6 + [f2] * 6 + [f3] * 6
-    v_emb, meta = enc.encode_video(frames, max_frames=6, dedup_threshold=0.92)
-    assert meta["frames_in"] == 18 and meta["frames_kept"] == 3 and meta["reduction_pct"] >= 80.0
-    assert v_emb.shape[1] == 64 and np.all(np.isfinite(v_emb))
-
-    # GGUF roundtrip load check
-    mm_path = tmp_path / "mmproj.gguf"
-    pw = rng.standard_normal((16, 3, 8, 8)).astype(np.float32) * 0.05
-    p0 = rng.standard_normal((64, 16)).astype(np.float32) * 0.05
-    write_gguf_v3(
-        mm_path,
-        {"clip.vision.patch_size": 8, "clip.vision.attention.head_count": 4},
-        [
-            ("v.patch_embd.weight", (8, 8, 3, 16), GGMLType.F32, pw.tobytes()),
-            ("mm.0.weight", (16, 64), GGMLType.F32, p0.tobytes()),
-        ],
-    )
-    loaded = MmprojVisionEncoder.from_gguf(mm_path, image_max_tokens=8)
-    out2 = loaded.encode_image(img)
-    assert out2.shape[1] == 64 and out2.shape[0] <= 8
-
-
-# ---------------------------------------------------------------------------
-# 100. v44.0 SINGULARITY — PEG Tool Parser, Token Sanitizer & ChatTemplateRenderer
-# ---------------------------------------------------------------------------
-
-
-def test_100_peg_tool_parser_sanitizer_and_chat_template() -> None:
-    from nexus.core.tool_parser import (
-        ChatTemplateRenderer,
-        PegToolCallParser,
-        StreamingTokenSanitizer,
-        normalize_reasoning_params,
-        repair_json_arguments,
-    )
-
-    assert normalize_reasoning_params("medium") == {"reasoning_effort": "low", "enable_thinking": True}
-    assert normalize_reasoning_params("off", True) == {"reasoning_effort": "off", "enable_thinking": False}
-    assert repair_json_arguments("{path: 'a.py', line: 3,}") == {"path": "a.py", "line": 3}
-
-    parser = PegToolCallParser()
-    txt, calls = parser.parse(
-        'Checking.\n<tool_call><function=read_file><parameter=path>x.py</parameter><parameter=limit>50</parameter></function></tool_call>'
-    )
-    assert txt == "Checking." and len(calls) == 1
-    assert calls[0]["function"]["name"] == "read_file"
-    assert json.loads(calls[0]["function"]["arguments"]) == {"path": "x.py", "limit": 50}
-
-    # Chunk-split special tokens + think routing + tool parse
-    san = StreamingTokenSanitizer(max_buffer_chars=128)
-    pieces = ["<|im_", "start|>Hi <th", "ink>step1</th", "ink><tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call>", " ok<|im_end|>"]
-    out_t, out_r, out_c = [], [], []
-    for p in pieces:
-        sd = san.feed(p)
-        out_t.append(sd.text)
-        out_r.append(sd.reasoning)
-        out_c.extend(sd.tool_calls)
-    sf = san.flush()
-    out_t.append(sf.text)
-    out_r.append(sf.reasoning)
-    out_c.extend(sf.tool_calls)
-    assert "<|im_start|>" not in "".join(out_t) and "<|im_end|>" not in "".join(out_t)
-    assert "step1" in "".join(out_r)
-    assert len(out_c) == 1 and out_c[0]["function"]["name"] == "ls"
-
-    # Unclosed tag must flush safely on buffer overflow (never swallow response)
-    san2 = StreamingTokenSanitizer(max_buffer_chars=64)
-    ov = san2.feed("<tool_call>" + ("z" * 120))
-    assert ov.overflow_flushed is True and "z" in ov.text
-
-    rend = ChatTemplateRenderer()
-    rendered = rend.render([{"role": "user", "content": "hi"}], tools=[{"type": "function", "function": {"name": "ping"}}], reasoning_effort="off")
-    assert "ping" in rendered and "<think>\n\n</think>" in rendered
-
-
-# ---------------------------------------------------------------------------
-# 101. v44.0 SINGULARITY — PrefixStableCompactor & Hardened FastAPI Gateway
-# ---------------------------------------------------------------------------
-
-
-def test_101_prefix_stable_compactor_and_gateway_hardening(tmp_path: pathlib.Path) -> None:
-    pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
-    from nexus.api.server import create_app
-    from nexus.core.context_compactor import PrefixStableCompactor
-    from nexus.engine import NexusEngine
-
-    comp = PrefixStableCompactor(max_tools_tokens=1024, max_context_tokens=4096, per_block_reminder_cap_chars=180)
-    r1 = "<system-reminder>" + ("X" * 500) + "</system-reminder>"
-    r2 = "<system-reminder>" + ("Y" * 500) + "</system-reminder>"
-    m1, _ = comp.compact_system_reminders([{"role": "system", "content": r1}])
-    m2, _ = comp.compact_system_reminders([{"role": "system", "content": r1}, {"role": "user", "content": r2}])
-    assert m1[0]["content"] == m2[0]["content"]
-
-    tools = [
-        {"type": "function", "function": {"name": f"custom_{i}", "description": "long " * 30, "parameters": {"type": "object", "additionalProperties": False}}}
-        for i in range(20)
-    ]
-    _, s_a = comp.compact_tools_for_budget(tools, budget_tokens=400, stable_prefix=True, query_text="read foo")
-    _, s_b = comp.compact_tools_for_budget(tools, budget_tokens=400, stable_prefix=True, query_text="write bar")
-    assert s_a["prefix_hash"] == s_b["prefix_hash"]
-
-    # Smart Auth (Bearer + x-api-key), /v1/responses, /v1/compact, /v1/video/analyze, /v1/slots,
-    # /v1/messages/count_tokens, and NexusEngine.generate backend adapter fix.
-    eng = NexusEngine.from_synthetic(vocab_size=64, hidden_dim=32, inter_dim=64, num_layers=1, num_heads=2, num_kv_heads=1, precision="fp32")
-    app = create_app(backend=eng, api_key="secret-v44", max_output_tokens=16, responses_dir=tmp_path / "resps")
-    client = TestClient(app)
-
-    assert client.get("/v1/models").status_code == 401
-    assert client.get("/v1/models", headers={"x-api-key": "secret-v44"}).status_code == 200
-    hdr = {"Authorization": "Bearer secret-v44"}
-
-    chat_r = client.post("/v1/chat/completions", headers=hdr, json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 128000, "reasoning_effort": "medium"})
-    assert chat_r.status_code == 200
-
-    rsp1 = client.post("/v1/responses", headers=hdr, json={"input": "hello"})
-    assert rsp1.status_code == 200 and rsp1.json()["status"] == "completed"
-    rid = rsp1.json()["id"]
-    rsp2 = client.post("/v1/responses", headers=hdr, json={"input": "again", "previous_response_id": rid})
-    assert rsp2.status_code == 200 and rsp2.json()["previous_response_id"] == rid
-
-    cmp_r = client.post("/v1/compact", headers=hdr, json={"messages": [{"role": "user", "content": r1}], "tools": tools, "target_tokens": 1000})
-    assert cmp_r.status_code == 200 and cmp_r.json()["prefix_hash"]
-
-    cnt_r = client.post("/v1/messages/count_tokens", headers=hdr, json={"messages": [{"role": "user", "content": "hello world"}], "tools": tools[:2]})
-    assert cnt_r.status_code == 200 and cnt_r.json()["input_tokens"] > 0
-
-    frames = [np.zeros((16, 16, 3), dtype=np.float32).tolist() for _ in range(4)] + [np.ones((16, 16, 3), dtype=np.float32).tolist() for _ in range(4)]
-    vid_r = client.post("/v1/video/analyze", headers=hdr, json={"frames": frames, "max_frames": 4})
-    assert vid_r.status_code == 200 and vid_r.json()["frames_kept"] == 2
-
-    sl_r = client.get("/v1/slots", headers=hdr)
-    assert sl_r.status_code == 200 and sl_r.json()["count"] >= 1
-
-    met = client.get("/metrics")
-    assert met.status_code == 200
-    assert "nexus_sse_heartbeats_total" in met.text
-    assert "nexus_responses_requests_total" in met.text
-    assert "nexus_compact_requests_total" in met.text
-
-
-# ---------------------------------------------------------------------------
-# 102. v44.0 SINGULARITY — disk_context Argparse Escape & v44 Zero-Sleep Bench
-# ---------------------------------------------------------------------------
-
-
-def test_102_disk_context_cli_argparse_escape_and_v44_bench() -> None:
-    import importlib.util
-    from disk_context.cli import build_parser
-
-    # Verifies Python 3.14 argparse._check_help does not fail on unescaped '%'.
-    help_txt = build_parser().format_help()
-    assert "bench" in help_txt
-    sub_help = build_parser()._subparsers._group_actions[0].choices["bench"].format_help()  # type: ignore[union-attr]
-    assert "bench" in sub_help
-
-    repo_root = pathlib.Path(__file__).resolve().parent.parent
-    b44_path = repo_root / "bench" / "bench_universal_v44.py"
-    spec = importlib.util.spec_from_file_location("bench_universal_v44", b44_path)
-    assert spec is not None and spec.loader is not None
-    b44 = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(b44)
-
-    ast_res = b44._verify_zero_sleep_in_v44()
-    assert ast_res["verified"] is True, f"sleep() detected in v44 bench: {ast_res['hits']}"
-    res = b44.bench_16_v44_singularity_hybrid_engine_and_gateway(quick=True)
-    assert res["status"] == "ok", f"bench_16 quick failed: {res}"
-    assert res["summary"]["all_ok"] is True
-    assert res["summary"]["bit_flips"] == 0
-
-
-# ---------------------------------------------------------------------------
 # 87. v42.0 OMEGA — Nexter v6.0 Spec, EntropyGate, NxarVault, ControlPlane & Runtime
 # ---------------------------------------------------------------------------
 
@@ -8549,3 +8180,544 @@ def test_102_disk_context_cli_argparse_escape_and_v44_bench() -> None:
     assert res["status"] == "ok", f"bench_16 quick failed: {res}"
     assert res["summary"]["all_ok"] is True
     assert res["summary"]["bit_flips"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 103. v45.0 HYPERNOVA — Native FWHT32, NXQ4_H/NXQ2_H + CSR Outliers & GGML Bridge
+# ---------------------------------------------------------------------------
+
+
+def test_103_v45_nxq_native_fwht32_outliers_and_ggml_bridge() -> None:
+    import ctypes
+    from nexus import native_ffi as ffi
+
+    rng = np.random.default_rng(45103)
+    # 1. FWHT32 orthonormal involution: H(H(x)) == x.
+    x_fw = rng.standard_normal((16, 128)).astype(np.float32)
+    h1 = ffi.fwht32_f32(x_fw)
+    h2 = ffi.fwht32_f32(h1)
+    assert np.allclose(h2, x_fw, atol=1e-4)
+    assert np.allclose(np.linalg.norm(h1, axis=1), np.linalg.norm(x_fw, axis=1), rtol=1e-4, atol=1e-4)
+
+    # 2. Heavy-tailed matrix: NXQ4_H + CSR outliers beats Q4_0 and hits cosine >= 0.999.
+    rows, cols = 64, 256
+    w = (rng.standard_normal((rows, cols)) * 0.05).astype(np.float32)
+    n_out = max(1, int(round(w.size * 0.01)))
+    idx = rng.choice(w.size, size=n_out, replace=False)
+    signs = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=n_out)
+    w.ravel()[idx] = w.ravel()[idx] * np.float32(15.0) + signs * np.float32(0.75)
+    x = rng.standard_normal((6, cols)).astype(np.float32)
+    y_ref = x @ w.T
+
+    nxq4 = ffi.NxqMatrix.from_f32(w, qtype=ffi.NEXUS_QTYPE_NXQ4_H, outlier_pct=0.01, k_sigma=4.0, val_dtype="f16")
+    nxq2 = ffi.NxqMatrix.from_f32(w, qtype=ffi.NEXUS_QTYPE_NXQ2_H, outlier_pct=0.01, k_sigma=4.0, val_dtype="f16")
+    q40 = ffi.QuantMatrix.from_f32(w, qtype=ffi.NEXUS_QTYPE_Q4_0)
+
+    w4 = nxq4.dequant_f32()
+    w2 = nxq2.dequant_f32()
+    wq = q40.dequant_f32()
+    cos4 = _cosine_similarity(w, w4)
+    cosq = _cosine_similarity(w, wq)
+    assert nxq4.outlier_nnz > 0
+    assert cos4 >= 0.999, f"Expected NXQ4_H+CSR cosine >= 0.999, got {cos4}"
+    assert cos4 > cosq
+    assert _cosine_similarity(w, w2) >= 0.97
+
+    y4 = nxq4.gemm(x)
+    y2 = nxq2.gemm(x)
+    assert _cosine_similarity(y4, x @ w4.T) >= 0.9999
+    assert _cosine_similarity(y2, x @ w2.T) >= 0.999
+    assert _cosine_similarity(y_ref, y4) >= 0.999
+
+    # 3. Native GGML bridge parity check (skip only if symbol absent).
+    lib = ffi.load_core_lib()
+    bridge = getattr(lib, "nexus_ggml_try_mul_mat_nxq_f32", None) if lib is not None else None
+    if bridge is not None:
+        for mat in (nxq4, nxq2):
+            out_c = mat._build_outliers_c()
+            y_b = np.empty((x.shape[0], rows), dtype=np.float32)
+            rc = int(
+                bridge(
+                    mat.qtype,
+                    mat._buf.ctypes.data,
+                    rows,
+                    cols,
+                    x.ctypes.data,
+                    x.shape[0],
+                    0,
+                    ctypes.byref(out_c) if out_c is not None else None,
+                    x.ctypes.data if out_c is not None else None,
+                    y_b.ctypes.data,
+                )
+            )
+            assert rc == 1
+            assert np.allclose(y_b, mat.gemm(x), atol=1e-4, rtol=1e-4)
+        # Unrelated type must cleanly return 0 (not handled).
+        assert int(bridge(999, nxq4._buf.ctypes.data, rows, cols, x.ctypes.data, 1, 0, None, None, np.empty((1, rows), dtype=np.float32).ctypes.data)) == 0
+
+
+# ---------------------------------------------------------------------------
+# 104. v45.0 HYPERNOVA — OpenCL Part35/36 NXQ4_H / NXQ2_H Zero-Spill Check
+# ---------------------------------------------------------------------------
+
+
+def test_104_v45_opencl_part35_36_nxq4h_nxq2h_zero_spill() -> None:
+    from nexus import native_ffi as ffi
+
+    handle = _open_opencl_or_skip(ffi)
+    rng = np.random.default_rng(45104)
+    try:
+        rows, cols = 64, 256
+        w = (rng.standard_normal((rows, cols)) * 0.05).astype(np.float32)
+        for qtype in (ffi.NEXUS_QTYPE_NXQ4_H, ffi.NEXUS_QTYPE_NXQ2_H):
+            blob = ffi.nxq_pack_f32(w, qtype=qtype, apply_fwht=True)
+            tid = handle.put_tensor_quant(qtype, blob, rows, cols)
+            ref_w = ffi.nxq_dequant_f32(blob, rows, cols, qtype=qtype, inverse_fwht=True)
+            for m_val in (1, 8, 64):
+                xm = rng.standard_normal((m_val, cols)).astype(np.float32)
+                yg = handle.linear_quant_f32(tid, qtype, xm, rows, cols)
+                if hasattr(handle, "gpu_finish"):
+                    handle.gpu_finish()
+                y_ref = xm @ ref_w.T
+                assert yg.shape == (m_val, rows) and np.all(np.isfinite(yg))
+                assert _cosine_similarity(yg, y_ref) >= 0.995
+        assert int(handle.get_max_spill()) == 0
+    finally:
+        handle.close()
+
+    chk = ffi.NexusCloudHandle("gpu://opencl:0")
+    try:
+        assert int(chk.gpu_info().get("vram_used_mb", 0)) == 0
+    finally:
+        chk.close()
+
+
+# ---------------------------------------------------------------------------
+# 105. v45.0 HYPERNOVA — Universal Adapter NXQ4_H/NXQ2_H & Router Protection
+# ---------------------------------------------------------------------------
+
+
+def test_105_v45_universal_adapter_nxq_and_router_protection() -> None:
+    torch = pytest.importorskip("torch")
+    from nexus.universal_adapter import VALID_PRECISIONS, NexusLinear, NexusModelAdapter
+
+    assert "nxq4_h" in VALID_PRECISIONS and "nxq2_h" in VALID_PRECISIONS
+
+    class _MiniMoE(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate_proj = torch.nn.Linear(128, 64, bias=True)
+            self.moe_router = torch.nn.Linear(128, 32, bias=False)
+
+        def forward(self, x):
+            return self.gate_proj(x), self.moe_router(x)
+
+    torch.manual_seed(45105)
+    mod = _MiniMoE().eval()
+    x = torch.randn(3, 128)
+    with torch.no_grad():
+        y_ref, r_ref = mod(x)
+    mod, _rep = NexusModelAdapter.wrap_with_report(mod, precision="nxq4_h", min_params=1024, outlier_pct=0.01)
+    assert isinstance(mod.gate_proj, NexusLinear)
+    assert mod.gate_proj.precision == "nxq4_h"
+    assert isinstance(mod.moe_router, NexusLinear)
+    assert mod.moe_router.precision in ("fp32", "lossless_bf16")
+    with torch.no_grad():
+        y_nxq, r_nxq = mod(x)
+    assert _cosine_similarity(y_ref.numpy(), y_nxq.numpy()) >= 0.99
+    assert torch.allclose(r_ref, r_nxq, atol=1e-5)
+
+    lin2 = NexusLinear.from_weight(torch.randn(64, 128).numpy().astype(np.float32) * 0.05, precision="nxq2_h")
+    x2 = np.random.default_rng(7).standard_normal((2, 128)).astype(np.float32)
+    assert lin2(x2).shape == (2, 64) and np.all(np.isfinite(lin2(x2)))
+    assert lin2.compressed_bytes < lin2.original_bytes
+
+
+# ---------------------------------------------------------------------------
+# 106. v45.0 HYPERNOVA — Lossless Quant Drafter (KL==0.0) & Streaming Session
+# ---------------------------------------------------------------------------
+
+
+def test_106_v45_lossless_quant_drafter_exact_kl0_and_streaming() -> None:
+    import asyncio
+    from nexus import NexusLosslessQuantDrafter, QuantDraftConfig, QuantShadowGraph
+    from nexus.engine import NexusEngine
+    from nexus.guard import verify_runtime_bijection
+
+    eng = NexusEngine.from_synthetic(
+        vocab_size=64,
+        hidden_dim=64,
+        inter_dim=96,
+        num_layers=2,
+        num_heads=4,
+        num_kv_heads=2,
+        precision="fp32",
+        kv_mode="fp32_exact",
+        quality="lossless",
+        seed=45106,
+    )
+    try:
+        prompt = [1, 3, 5, 7, 9]
+        base_seq = list(prompt)
+        base_gen: list[int] = []
+        for _ in range(10):
+            nxt = int(np.argmax(eng.forward_logits(base_seq)[-1]))
+            base_gen.append(nxt)
+            base_seq.append(nxt)
+
+        def _target_step(pref: list[int], dt: list[int]) -> np.ndarray:
+            return eng.forward_logits(pref + list(dt))[-(len(dt) + 1) :]
+
+        for prec in ("nxq2_h", "nxq4_h"):
+            sg = QuantShadowGraph.from_engine(eng, QuantDraftConfig(precision=prec, outlier_pct=0.005, draft_k=3))
+            assert sg.compression_ratio > 2.0
+            drafter = NexusLosslessQuantDrafter(shadow_graph=sg, config=sg.config, owns_shadow_graph=True)
+            try:
+                gen, st = drafter.generate_exact(_target_step, prompt, 10, temperature=0.0, return_stats=True)
+                assert gen == base_gen
+                assert st["kl_mode"] == "exact_kl_zero"
+                # Dense and sparse stochastic sampling remain valid and finite.
+                gen_stoch = drafter.generate_exact(_target_step, prompt, 6, temperature=0.8, seed=99)
+                assert len(gen_stoch) == 6 and all(0 <= int(t) < 64 for t in gen_stoch)
+                prop_sp = drafter.draft(prompt, k_steps=2, temperature=0.8, top_s=8, rng=np.random.default_rng(11))
+                assert prop_sp.is_sparse_dist is not None and any(prop_sp.is_sparse_dist)
+                lg_sp = _target_step(prompt, prop_sp.tokens)
+                emitted_sp, _ = drafter.verify_and_emit(prop_sp, lg_sp, temperature=0.8, rng=np.random.default_rng(12))
+                assert len(emitted_sp) >= 1 and all(0 <= int(t) < 64 for t in emitted_sp)
+            finally:
+                drafter.close()
+
+        # Verify NexusSession sync + async streaming with quant_draft enabled.
+        sess = eng.create_session(quant_draft="nxq2_h")
+        try:
+            res = sess.generate(prompt, max_new_tokens=6, temperature=0.0)
+            assert res.token_ids == base_gen[:6]
+            assert res.fidelity_certificate is not None
+            assert res.fidelity_certificate["mode"] == "LOSSLESS_BIT_EXACT"
+        finally:
+            sess.close()
+
+        sess_s = eng.create_session(quant_draft="nxq4_h")
+        try:
+            async def _collect() -> list[int]:
+                out_ids: list[int] = []
+                async for d in sess_s.generate_stream(prompt, max_new_tokens=6, temperature=0.0):
+                    if d.token_id is not None:
+                        out_ids.append(int(d.token_id))
+                return out_ids
+
+            stream_ids = asyncio.run(_collect())
+            assert stream_ids == base_gen[:6]
+        finally:
+            sess_s.close()
+
+        assert int(verify_runtime_bijection()) == 0
+    finally:
+        eng.close()
+
+
+# ---------------------------------------------------------------------------
+# 107. v45.0 HYPERNOVA — Vectorized Hybrid Engine DeltaNet/MoE/Indexer Parity
+# ---------------------------------------------------------------------------
+
+
+def test_107_v45_vectorized_hybrid_engine_deltanet_moe_indexer_parity(tmp_path: pathlib.Path) -> None:
+    import shutil
+    from nexus.engine import NexusEngine
+
+    eng = NexusEngine.from_hybrid_synthetic(
+        vocab_size=96,
+        hidden_dim=64,
+        inter_dim=96,
+        num_layers=4,
+        num_heads=4,
+        num_kv_heads=2,
+        hc_streams=4,
+        num_experts=4,
+        moe_top_k=2,
+        ple_dim=32,
+        ple_path=tmp_path / "ple_v45.gguf",
+        ple_ram_budget_mb=0.008,
+        indexer_budget_k=4,
+        with_mmproj=False,
+        with_mtp=True,
+        seed=45107,
+    )
+    try:
+        tokens = [2, 6, 10, 14, 18, 22, 26, 30]
+        # Full prompt forward vs prefix invariance (causal parity)
+        l_full = eng.forward_logits(tokens)
+        l_pref = eng.forward_logits(tokens[:4])
+        assert l_full.shape == (8, 96) and np.all(np.isfinite(l_full))
+        assert np.allclose(l_full[:4], l_pref, atol=1e-4, rtol=1e-4)
+
+        # Streaming incremental step with KV + SSM + conv + indexer caches must match full forward
+        from nexus.kv_turbo import NexusKvTurbo
+
+        kvs = [
+            NexusKvTurbo(num_kv_heads=eng.num_kv_heads, head_dim=eng.head_dim, page_size=eng.page_size, mode="fp32_exact")
+            for _ in range(eng.num_layers)
+        ]
+        ssm_st: dict[int, np.ndarray] = {}
+        conv_st: dict[int, np.ndarray] = {}
+        idx_kc: dict[int, np.ndarray] = {}
+        l_p1 = eng.forward_logits(tokens[:5], kv_caches=kvs, pos_offset=0, ssm_states=ssm_st, conv_states=conv_st, indexer_k_caches=idx_kc)
+        l_p2 = eng.forward_logits(tokens[5:], kv_caches=kvs, pos_offset=5, ssm_states=ssm_st, conv_states=conv_st, indexer_k_caches=idx_kc)
+        assert len(ssm_st) >= 1 and len(conv_st) >= 1
+        assert np.allclose(np.concatenate([l_p1, l_p2], axis=0), l_full, atol=1e-3, rtol=1e-3)
+
+        # Ensure MoE and DeltaNet actually ran across layers
+        kinds = [ly.layer_kind for ly in eng._layers]
+        assert "linear_deltanet" in kinds and "full_attention" in kinds
+        assert any(ly.moe is not None for ly in eng._layers)
+        assert any(ly.indexer is not None for ly in eng._layers)
+    finally:
+        eng.close()
+        shutil.rmtree(tmp_path, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 108. v45.0 HYPERNOVA — Nexter Kurtosis Routing & NxarVault NXQ Storage
+# ---------------------------------------------------------------------------
+
+
+def test_108_v45_nexter_kurtosis_routing_and_nxar_vault_nxq(tmp_path: pathlib.Path) -> None:
+    from nexus import native_ffi as ffi
+    from nexus.nexter import (
+        CODEC_NXQ2_H,
+        CODEC_NXQ4_H,
+        EntropyGate,
+        NxarVault,
+        QualityBudget,
+        codec_to_qtype,
+        qtype_to_codec,
+    )
+
+    assert qtype_to_codec(40) == CODEC_NXQ4_H and codec_to_qtype(CODEC_NXQ4_H) == 40
+    assert qtype_to_codec(41) == CODEC_NXQ2_H and codec_to_qtype(CODEC_NXQ2_H) == 41
+
+    rng = np.random.default_rng(45108)
+    w_ht = (rng.standard_normal((64, 128)) * 0.05).astype(np.float32)
+    n_out = max(1, int(round(w_ht.size * 0.02)))
+    idx = rng.choice(w_ht.size, size=n_out, replace=False)
+    w_ht.ravel()[idx] *= 18.0
+
+    gate = EntropyGate()
+    d4 = gate.evaluate_tensor(w_ht, budget=QualityBudget.balanced(max_bpw=5.0))
+    d2 = gate.evaluate_tensor(w_ht, budget=QualityBudget.compact(max_bpw=2.8))
+    d8 = gate.evaluate_tensor(w_ht, budget=QualityBudget.high_fidelity(max_bpw=8.5))
+    assert d4.hot_format == "nxq4_h" and d4.codec_id == CODEC_NXQ4_H
+    assert d2.hot_format == "nxq2_h" and d2.codec_id == CODEC_NXQ2_H
+    assert d8.hot_format == "q8_0"
+
+    # Store and retrieve headerless packed NXQ4_H / NXQ2_H via NxarVault
+    m4 = ffi.NxqMatrix.from_f32(w_ht, qtype=ffi.NEXUS_QTYPE_NXQ4_H, outlier_pct=0.0)
+    m2 = ffi.NxqMatrix.from_f32(w_ht, qtype=ffi.NEXUS_QTYPE_NXQ2_H, outlier_pct=0.0)
+    with NxarVault(tmp_path / "nxq_vault") as vault:
+        desc4 = vault.put_quant_tensor("layer0.nxq4", m4)
+        desc2 = vault.put_quant_tensor("layer0.nxq2", m2)
+        assert desc4.codec_id == CODEC_NXQ4_H
+        assert desc2.codec_id == CODEC_NXQ2_H
+        mv4, _ = vault.get_view("layer0.nxq4")
+        mv2, _ = vault.get_view("layer0.nxq2")
+        assert bytes(mv4) == m4.data
+        assert bytes(mv2) == m2.data
+        rec4 = ffi.NxqMatrix(bytes(mv4), m4.rows, m4.cols, qtype=ffi.NEXUS_QTYPE_NXQ4_H)
+        assert np.allclose(rec4.dequant_f32(), m4.dequant_f32(), atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 109. v45.0 HYPERNOVA — SuperCluster fwht_nxq4 Wire & DiskContext NXQ KV
+# ---------------------------------------------------------------------------
+
+
+def test_109_v45_supercluster_fwht_nxq4_wire_and_disk_context_nxq_kv(tmp_path: pathlib.Path) -> None:
+    from disk_context import DiskContextConfig, DiskContextStore
+    from nexus.cloud.supercluster import ActivationWireCodec
+
+    rng = np.random.default_rng(45109)
+    act = (rng.standard_normal((8, 1024)) * 0.1).astype(np.float32)
+    idx = rng.choice(act.size, size=40, replace=False)
+    act.ravel()[idx] *= 10.0
+
+    codec = ActivationWireCodec()
+    assert "fwht_nxq4" in codec.MODES
+    pkt = codec.encode(act, mode="fwht_nxq4", seq=42)
+    dec, meta = codec.decode(pkt)
+    assert meta["mode"] == "fwht_nxq4"
+    assert meta["seq"] == 42
+    assert meta["wire_compression_ratio"] >= 6.6
+    assert _cosine_similarity(act, dec) >= 0.98
+
+    bad = bytearray(pkt)
+    bad[len(bad) // 2] ^= 0xFF
+    with pytest.raises(ValueError, match="BLAKE2b-128"):
+        codec.decode(bytes(bad))
+
+    # DiskContext tiered_nxq4_kv and tiered_nxq2_kv roundtrip + attention parity
+    kv_heads, head_dim, n_toks, page_sz = 2, 64, 64, 32
+    k = (rng.standard_normal((kv_heads, n_toks, head_dim)) * 0.2).astype(np.float32)
+    v = (rng.standard_normal((kv_heads, n_toks, head_dim)) * 0.2).astype(np.float32)
+    q = rng.standard_normal((kv_heads, 1, head_dim)).astype(np.float32)
+    raw_bytes = int(k.nbytes + v.nbytes)
+
+    with DiskContextStore(
+        num_kv_heads=kv_heads,
+        head_dim=head_dim,
+        config=DiskContextConfig(vault_dir=tmp_path / "ref", kv_mode="fp32_exact", page_size=page_sz, ram_pages=0),
+    ) as ref_st:
+        ref_st.append(k, v)
+        ref_st.flush_to_disk()
+        ref_out, _ = ref_st.attend(q, causal=False, eps_mass=0.0, use_cert_prune=False)
+
+    for name, cfg_fn, min_ratio, min_cos in (
+        ("nxq4_kv", DiskContextConfig.tiered_nxq4_kv, 3.0, 0.97),
+        ("nxq2_kv", DiskContextConfig.tiered_nxq2_kv, 4.0, 0.85),
+    ):
+        cfg = cfg_fn(vault_dir=tmp_path / name, page_size=page_sz, ram_pages=0, eps_mass=0.0, use_cert_prune=False)
+        with DiskContextStore(num_kv_heads=kv_heads, head_dim=head_dim, config=cfg) as st:
+            st.append(k, v)
+            st.flush_to_disk()
+            out, _ = st.attend(q, causal=False, eps_mass=0.0, use_cert_prune=False)
+            stats = st.stats()
+        assert float(raw_bytes) / float(max(1, stats["vault_live_bytes"])) >= min_ratio
+        assert _cosine_similarity(out, ref_out) >= min_cos
+
+
+# ---------------------------------------------------------------------------
+# 110. v45.0 HYPERNOVA — Embedded Studio UI (Zero-CDN) & SSE Telemetry
+# ---------------------------------------------------------------------------
+
+
+def test_110_v45_embedded_studio_ui_zero_cdn_and_sse_telemetry() -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from nexus import render_studio_html
+    from nexus.api.server import create_app
+
+    html_doc = render_studio_html(version="45.0.0", codename="HYPERNOVA", model_name="nexus-test", auth_enabled=False)
+    assert "NEXUS v45.0.0 HYPERNOVA" in html_doc
+    html_no_svg_ns = html_doc.replace("http://www.w3.org/2000/svg", "")
+    assert "http://" not in html_no_svg_ns and "https://" not in html_no_svg_ns
+    assert "innerHTML" not in html_doc
+
+    app = create_app(enable_ui=True)
+    client = TestClient(app)
+    r_root = client.get("/")
+    r_ui = client.get("/ui")
+    assert r_root.status_code == 200 and r_ui.status_code == 200
+    assert "Content-Security-Policy" in r_root.headers
+    assert "default-src 'self'" in r_root.headers["Content-Security-Policy"]
+    assert "X-Frame-Options" in r_root.headers
+
+    r_ov = client.get("/v1/nexus/studio/overview")
+    assert r_ov.status_code == 200
+    ov = r_ov.json()
+    assert ov["version"] == "45.0.0" and ov["codename"] == "HYPERNOVA"
+    assert "hardware" in ov and "latency" in ov and "resources" in ov
+
+    r_sse = client.get("/v1/nexus/events?max_events=2&interval_ms=80")
+    assert r_sse.status_code == 200
+    assert r_sse.headers["content-type"].startswith("text/event-stream")
+    assert r_sse.text.count("event: telemetry") == 2
+
+
+# ---------------------------------------------------------------------------
+# 111. v45.0 HYPERNOVA — Quant Compare API/CLI, Resources, LoRA API & Auth
+# ---------------------------------------------------------------------------
+
+
+def test_111_v45_quant_compare_api_cli_resources_lora_and_auth(capsys: pytest.CaptureFixture[str]) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from nexus import cli as cli_mod
+    from nexus import native_ffi as ffi
+    from nexus.api.server import create_app
+
+    saved_env = dict(os.environ)
+    orig_threads = int(ffi.get_num_threads()) if ffi.native_available else None
+    try:
+        app = create_app(api_key="studio-secret-v45", enable_ui=True)
+        client = TestClient(app)
+
+        # Auth enforced on /v1/nexus/* control plane (UI HTML stays accessible)
+        assert client.get("/ui").status_code == 200
+        assert client.get("/v1/nexus/resources").status_code == 401
+        assert client.post("/v1/nexus/quant/compare", json={}).status_code == 401
+        hdr = {"Authorization": "Bearer studio-secret-v45"}
+
+        r_qc = client.post(
+            "/v1/nexus/quant/compare",
+            headers=hdr,
+            json={"rows": 64, "cols": 256, "outlier_frac": 0.01, "outlier_scale": 15.0, "gemm_iters": 1, "formats": ["nxq4_h", "nxq2_h", "q4_0"]},
+        )
+        assert r_qc.status_code == 200
+        qc = r_qc.json()
+        fmts = {f["format"]: f for f in qc["formats"]}
+        assert fmts["nxq4_h"]["sqnr_db"] > fmts["q4_0"]["sqnr_db"]
+
+        r_res_get = client.get("/v1/nexus/resources", headers=hdr)
+        assert r_res_get.status_code == 200 and "balanced" in r_res_get.json()["presets"]
+
+        r_res_post = client.post(
+            "/v1/nexus/resources",
+            headers=hdr,
+            json={"preset": "gaming_safe", "dry_run": True, "apply_os_limits": False},
+        )
+        assert r_res_post.status_code == 200 and r_res_post.json()["preset"] == "gaming_safe"
+        assert r_res_post.json()["os_applied"] is False
+
+        r_res_bad = client.post("/v1/nexus/resources", headers=hdr, json={"preset": "does_not_exist"})
+        assert r_res_bad.status_code == 400
+
+        r_lora = client.get("/v1/nexus/loras", headers=hdr)
+        assert r_lora.status_code == 200 and "loras" in r_lora.json()
+
+        # CLI `quant-compare --format json`
+        cli_mod.main(["quant-compare", "--rows", "64", "--cols", "256", "--iters", "1", "--format", "json", "--formats", "nxq4_h,q4_0"])
+        cli_out = json.loads(capsys.readouterr().out)
+        assert len(cli_out["formats"]) == 2
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if orig_threads is not None and ffi.native_available:
+            ffi.set_num_threads(orig_threads)
+
+
+# ---------------------------------------------------------------------------
+# 112. v45.0 HYPERNOVA — Bench v45 Zero-Sleep AST, Quick Run & Packaging
+# ---------------------------------------------------------------------------
+
+
+def test_112_v45_hypernova_bench_zero_sleep_and_packaging() -> None:
+    import importlib.util
+    import nexus
+    import nexus._version as ver
+
+    assert ver.__version__ == "45.0.0"
+    assert ver.CODENAME == "HYPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v45.0 HYPERNOVA"
+    for sym in ("NxqMatrix", "QuantDraftConfig", "QuantShadowGraph", "NexusLosslessQuantDrafter", "render_studio_html", "run_quant_comparison"):
+        assert hasattr(nexus, sym), f"Missing lazy export {sym} on nexus package"
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "45.0.0"' in pyproject_txt
+    assert '"nexus.ui"' in pyproject_txt
+    assert "*.nxq" in (repo_root / ".gitignore").read_text(encoding="utf-8")
+
+    b45_path = repo_root / "bench" / "bench_universal_v45.py"
+    spec = importlib.util.spec_from_file_location("bench_universal_v45", b45_path)
+    assert spec is not None and spec.loader is not None
+    b45 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(b45)
+
+    ast_res = b45._verify_zero_sleep_in_v45()
+    assert ast_res["verified"] is True, f"sleep() detected in v45 bench: {ast_res['hits']}"
+    res = b45.bench_17_v45_hypernova_nxq_lossless_spec_and_fullstack(quick=True)
+    assert res["status"] == "ok", f"bench_17 quick failed: {res}"
+    assert res["summary"]["all_ok"] is True
+    assert res["summary"]["bit_flips"] == 0
+    assert res["summary"]["kl_divergence"] == 0.0
+    assert res["summary"]["exact_match_rate"] == 1.0
+    assert res["summary"]["certificate_mode"] == "LOSSLESS_BIT_EXACT"

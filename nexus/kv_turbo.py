@@ -779,6 +779,31 @@ class NexusKvTurbo:
             v_parts.append(vp)
         return np.concatenate(k_parts, axis=1), np.concatenate(v_parts, axis=1)
 
+    def gather_kv(self, idxs: Sequence[int] | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Decode ONLY the pages containing `idxs` and return `[H_kv, len(idxs), D]` K/V."""
+        idx_arr = np.asarray(idxs, dtype=np.int64).ravel()
+        if idx_arr.size == 0 or not self.pages or self.num_tokens <= 0:
+            return (
+                np.empty((self.num_kv_heads, 0, self.head_dim), dtype=np.float32),
+                np.empty((self.num_kv_heads, 0, self.head_dim), dtype=np.float32),
+            )
+        if np.any((idx_arr < 0) | (idx_arr >= self.num_tokens)):
+            raise IndexError(
+                f"gather_kv index out of bounds for num_tokens={self.num_tokens}"
+            )
+        page_ids = idx_arr // self.page_size
+        uniq_pages = np.unique(page_ids)
+        k_out = np.empty((self.num_kv_heads, int(idx_arr.size), self.head_dim), dtype=np.float32)
+        v_out = np.empty_like(k_out)
+        for pi_val in uniq_pages.tolist():
+            pi = int(pi_val)
+            kp, vp = self.get_page_kv(pi)
+            mask = page_ids == pi
+            offs = idx_arr[mask] - pi * self.page_size
+            k_out[:, mask, :] = kp[:, offs, :]
+            v_out[:, mask, :] = vp[:, offs, :]
+        return k_out, v_out
+
     def attend(
         self,
         q_f32: np.ndarray,

@@ -6288,9 +6288,273 @@ static int test_v44_singularity_hybrid_kernels() {
     return 0;
 }
 
+static int test_v45_hypernova_nxq_kernels() {
+    std::mt19937 rng(45045u);
+    std::normal_distribution<float> dist_w(0.0f, 0.08f);
+    std::normal_distribution<float> dist_x(0.0f, 0.50f);
+
+    // 1. FWHT-32 involution (H32(H32(x)) == x), in-place safety, and parallel path (>= 512 blocks).
+    {
+        const uint32_t nb = 600u;
+        std::vector<float> x(static_cast<size_t>(nb) * 32u);
+        for (auto& v : x) v = dist_x(rng);
+        std::vector<float> buf = x;
+        if (nexus_fwht32_f32(buf.data(), nb, buf.data()) != NEXUS_NXQ_OK) {
+            std::printf("FAIL v45 fwht32 pass1\n"); return 1;
+        }
+        std::vector<float> y(buf.size(), 0.0f);
+        if (nexus_fwht32_f32(buf.data(), nb, y.data()) != NEXUS_NXQ_OK) {
+            std::printf("FAIL v45 fwht32 pass2\n"); return 1;
+        }
+        float max_err = 0.0f;
+        for (size_t i = 0; i < x.size(); ++i) {
+            max_err = std::max(max_err, std::fabs(x[i] - y[i]));
+        }
+        if (max_err > 1e-5f) {
+            std::printf("FAIL v45 fwht32 involution max_err=%g\n", max_err); return 1;
+        }
+    }
+
+    // 2. Canonical geometry & zero-block packing check.
+    if (nexus_quant_row_bytes(NEXUS_QTYPE_NXQ4_H, 32u) != 18ull ||
+        nexus_quant_row_bytes(NEXUS_QTYPE_NXQ2_H, 32u) != 10ull ||
+        nexus_quant_mat_bytes(NEXUS_QTYPE_NXQ4_H, 4u, 64u) != 144u ||
+        nexus_quant_mat_bytes(NEXUS_QTYPE_NXQ2_H, 4u, 64u) != 80u) {
+        std::printf("FAIL v45 canonical block sizes\n"); return 1;
+    }
+    {
+        std::vector<float> z(32u, 0.0f), zdq(32u, 1.0f);
+        std::vector<uint8_t> z4(18u, 0xFFu), z2(10u, 0xFFu);
+        if (nexus_nxq4_h_pack_f32(z.data(), 1u, 32u, 1, z4.data()) != NEXUS_NXQ_OK ||
+            nexus_nxq2_h_pack_f32(z.data(), 1u, 32u, 1, z2.data()) != NEXUS_NXQ_OK) {
+            std::printf("FAIL v45 zero block pack\n"); return 1;
+        }
+        for (uint8_t b : z4) if (b != 0u) { std::printf("FAIL v45 nxq4 zero block nonzero\n"); return 1; }
+        for (uint8_t b : z2) if (b != 0u) { std::printf("FAIL v45 nxq2 zero block nonzero\n"); return 1; }
+        if (nexus_nxq4_h_dequant_f32(z4.data(), 1u, 32u, 1, zdq.data()) != NEXUS_NXQ_OK) {
+            std::printf("FAIL v45 zero block dq\n"); return 1;
+        }
+        for (float v : zdq) if (v != 0.0f) { std::printf("FAIL v45 nxq4 zero dq nonzero\n"); return 1; }
+    }
+
+    // 3. NXQ4_H & NXQ2_H pack/dequant/GEMM parity across M={1,4,17,64}, x_is_rotated={0,1},
+    //    plus nexus_quant_* dispatch parity (no IQ4_XS fallthrough!).
+    {
+        const uint32_t R = 96u, C = 256u;
+        std::vector<float> w(static_cast<size_t>(R) * C);
+        for (auto& v : w) v = dist_w(rng);
+        std::vector<float> x64(static_cast<size_t>(64u) * C);
+        for (auto& v : x64) v = dist_x(rng);
+        std::vector<float> x64_rot(x64.size());
+        if (nexus_fwht32_f32(x64.data(), 64u * (C / 32u), x64_rot.data()) != NEXUS_NXQ_OK) {
+            std::printf("FAIL v45 rotate x64\n"); return 1;
+        }
+
+        const int32_t qtypes[2] = { NEXUS_QTYPE_NXQ4_H, NEXUS_QTYPE_NXQ2_H };
+        const double min_cos[2] = { 0.9990, 0.9950 };
+        for (int qi = 0; qi < 2; ++qi) {
+            const int32_t qt = qtypes[qi];
+            const size_t nbytes = nexus_quant_mat_bytes(qt, R, C);
+            std::vector<uint8_t> q_dir(nbytes, 0u), q_gen(nbytes, 0u);
+            std::vector<float> dq_dir(w.size(), 0.0f), dq_gen(w.size(), 0.0f);
+
+            int32_t rc = (qi == 0)
+                ? nexus_nxq4_h_pack_f32(w.data(), R, C, 1, q_dir.data())
+                : nexus_nxq2_h_pack_f32(w.data(), R, C, 1, q_dir.data());
+            if (rc != NEXUS_NXQ_OK || nexus_quant_pack_f32(qt, w.data(), R, C, q_gen.data()) != 0 || q_dir != q_gen) {
+                std::printf("FAIL v45 qt=%d pack dispatch mismatch\n", qt); return 1;
+            }
+            rc = (qi == 0)
+                ? nexus_nxq4_h_dequant_f32(q_dir.data(), R, C, 1, dq_dir.data())
+                : nexus_nxq2_h_dequant_f32(q_dir.data(), R, C, 1, dq_dir.data());
+            if (rc != NEXUS_NXQ_OK || nexus_quant_dequant_f32(qt, q_gen.data(), R, C, dq_gen.data()) != 0 || dq_dir != dq_gen) {
+                std::printf("FAIL v45 qt=%d dequant dispatch mismatch\n", qt); return 1;
+            }
+
+            // Check apply_fwht=0 & inverse_fwht=0 roundtrip matches rotated weights.
+            std::vector<float> w_rot(w.size());
+            nexus_fwht32_f32(w.data(), R * (C / 32u), w_rot.data());
+            std::vector<uint8_t> q_norot(nbytes, 0u);
+            std::vector<float> dq_norot(w.size(), 0.0f), dq_inv(w.size(), 0.0f);
+            rc = (qi == 0)
+                ? nexus_nxq4_h_pack_f32(w_rot.data(), R, C, 0, q_norot.data())
+                : nexus_nxq2_h_pack_f32(w_rot.data(), R, C, 0, q_norot.data());
+            if (rc != NEXUS_NXQ_OK || q_norot != q_dir) {
+                std::printf("FAIL v45 qt=%d apply_fwht=0 mismatch\n", qt); return 1;
+            }
+            rc = (qi == 0)
+                ? nexus_nxq4_h_dequant_f32(q_dir.data(), R, C, 0, dq_norot.data())
+                : nexus_nxq2_h_dequant_f32(q_dir.data(), R, C, 0, dq_norot.data());
+            nexus_fwht32_f32(dq_norot.data(), R * (C / 32u), dq_inv.data());
+            float rot_err = 0.0f;
+            for (size_t i = 0; i < w.size(); ++i) rot_err = std::max(rot_err, std::fabs(dq_inv[i] - dq_dir[i]));
+            if (rc != NEXUS_NXQ_OK || rot_err > 1e-5f) {
+                std::printf("FAIL v45 qt=%d inverse_fwht=0 err=%g\n", qt, rot_err); return 1;
+            }
+
+            for (uint32_t M : { 1u, 4u, 17u, 64u }) {
+                std::vector<float> y_ref(static_cast<size_t>(M) * R, 0.0f);
+                ref_gemm_f32(dq_dir.data(), R, C, x64.data(), y_ref.data(), M);
+
+                for (int32_t xrot = 0; xrot <= 1; ++xrot) {
+                    const float* xp = (xrot == 0) ? x64.data() : x64_rot.data();
+                    std::vector<float> y_got(y_ref.size(), 0.0f);
+                    rc = (qi == 0)
+                        ? nexus_nxq4_h_gemm_f32(q_dir.data(), R, C, xp, M, xrot, nullptr, nullptr, y_got.data())
+                        : nexus_nxq2_h_gemm_f32(q_dir.data(), R, C, xp, M, xrot, nullptr, nullptr, y_got.data());
+                    const double cs = cosine_sim(y_got, y_ref);
+                    if (rc != NEXUS_NXQ_OK || cs < min_cos[qi]) {
+                        std::printf("FAIL v45 qt=%d M=%u xrot=%d cos=%.6f < %.4f\n", qt, M, xrot, cs, min_cos[qi]);
+                        return 1;
+                    }
+                    if (xrot == 0) {
+                        std::vector<float> y_gen(y_ref.size(), 0.0f), y_br(y_ref.size(), 0.0f);
+                        if (nexus_quant_gemm_f32(qt, q_dir.data(), R, C, xp, y_gen.data(), M) != 0 ||
+                            nexus_ggml_try_mul_mat_f32(qt, q_dir.data(), R, C, xp, M, y_br.data()) != 1 ||
+                            y_gen != y_got || y_br != y_got) {
+                            std::printf("FAIL v45 qt=%d M=%u bridge/quant_gemm mismatch\n", qt, M); return 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Heavy-tailed 50x outlier matrix: Q4_0 degrades while NXQ4_H + 0.5% CSR outliers reaches cos >= 0.999.
+    //    Also tests size-query (max_nnz=0), in-place bulk aliasing, ascending col_idx, F32/F16,
+    //    x_is_rotated={0,1} with x_unrot={provided,null}, and bad-CSR -3 rejection.
+    {
+        const uint32_t R = 128u, C = 256u, M = 17u;
+        const size_t total = static_cast<size_t>(R) * C;
+        std::vector<float> w(total);
+        for (auto& v : w) v = dist_w(rng);
+        // Inject 0.5% (164 entries) at 50x bulk sigma (~4.0).
+        const uint32_t target_nnz = static_cast<uint32_t>(total / 200u);
+        std::uniform_int_distribution<size_t> idx_dist(0u, total - 1u);
+        std::vector<uint8_t> used(total, 0u);
+        uint32_t injected = 0u;
+        while (injected < target_nnz) {
+            const size_t pos = idx_dist(rng);
+            if (used[pos]) continue;
+            used[pos] = 1u;
+            w[pos] = (injected & 1u) ? 4.0f : -4.0f;
+            ++injected;
+        }
+        std::vector<float> x(static_cast<size_t>(M) * C);
+        for (auto& v : x) v = dist_x(rng);
+        std::vector<float> x_rot(x.size());
+        nexus_fwht32_f32(x.data(), M * (C / 32u), x_rot.data());
+
+        std::vector<float> y_orig(static_cast<size_t>(M) * R, 0.0f);
+        ref_gemm_f32(w.data(), R, C, x.data(), y_orig.data(), M);
+
+        // Baseline Q4_0 degradation check.
+        std::vector<uint8_t> w_q4(nexus_quant_mat_bytes(NEXUS_QTYPE_Q4_0, R, C), 0u);
+        std::vector<float> y_q4(y_orig.size(), 0.0f);
+        nexus_quant_pack_f32(NEXUS_QTYPE_Q4_0, w.data(), R, C, w_q4.data());
+        nexus_quant_gemm_f32(NEXUS_QTYPE_Q4_0, w_q4.data(), R, C, x.data(), y_q4.data(), M);
+        const double cos_q4 = cosine_sim(y_q4, y_orig);
+
+        // Size-query mode (max_nnz == 0).
+        uint32_t q_nnz = 0u;
+        if (nexus_nxq_extract_outliers_csr_f32(
+                w.data(), R, C, 4.0f, NEXUS_NXQ_OUTLIER_VAL_F32, 0u,
+                nullptr, nullptr, nullptr, &q_nnz, nullptr) != NEXUS_NXQ_OK ||
+            q_nnz < target_nnz) {
+            std::printf("FAIL v45 outlier size-query q_nnz=%u < %u\n", q_nnz, target_nnz); return 1;
+        }
+
+        double cos_nxq4_f32 = 0.0, cos_nxq4_f16 = 0.0;
+        for (uint32_t vt : { NEXUS_NXQ_OUTLIER_VAL_F32, NEXUS_NXQ_OUTLIER_VAL_F16 }) {
+            std::vector<uint32_t> rp(R + 1u, 0u), ci(target_nnz, 0u);
+            std::vector<float> vf32(target_nnz, 0.0f), bulk = w;
+            std::vector<uint16_t> vf16(target_nnz, 0u);
+            uint32_t nnz = 0u;
+            void* vp = (vt == NEXUS_NXQ_OUTLIER_VAL_F32) ? static_cast<void*>(vf32.data()) : static_cast<void*>(vf16.data());
+            // Test in-place aliasing: out_bulk_f32_or_null == bulk.data() == w_in!
+            if (nexus_nxq_extract_outliers_csr_f32(
+                    bulk.data(), R, C, 4.0f, vt, target_nnz,
+                    rp.data(), ci.data(), vp, &nnz, bulk.data()) != NEXUS_NXQ_OK ||
+                nnz != target_nnz) {
+                std::printf("FAIL v45 extract in-place vt=%u nnz=%u\n", vt, nnz); return 1;
+            }
+            // Verify col_idx strictly ascending per row.
+            for (uint32_t r = 0u; r < R; ++r) {
+                for (uint32_t p = rp[r]; p + 1u < rp[r + 1u]; ++p) {
+                    if (ci[p] >= ci[p + 1u]) {
+                        std::printf("FAIL v45 col_idx not strictly ascending r=%u\n", r); return 1;
+                    }
+                }
+            }
+            std::vector<uint8_t> bulk_q(nexus_quant_mat_bytes(NEXUS_QTYPE_NXQ4_H, R, C), 0u);
+            if (nexus_nxq4_h_pack_f32(bulk.data(), R, C, 1, bulk_q.data()) != NEXUS_NXQ_OK) {
+                std::printf("FAIL v45 pack bulk\n"); return 1;
+            }
+            NexusSparseOutliers csr{};
+            csr.rows = R; csr.cols = C; csr.nnz = nnz; csr.val_type = vt;
+            csr.row_ptr = rp.data(); csr.col_idx = ci.data();
+            csr.val_f32 = (vt == NEXUS_NXQ_OUTLIER_VAL_F32) ? vf32.data() : nullptr;
+            csr.val_f16 = (vt == NEXUS_NXQ_OUTLIER_VAL_F16) ? vf16.data() : nullptr;
+
+            std::vector<float> y_u(y_orig.size(), 0.0f), y_rp(y_orig.size(), 0.0f), y_ra(y_orig.size(), 0.0f);
+            if (nexus_nxq4_h_gemm_f32(bulk_q.data(), R, C, x.data(), M, 0, &csr, nullptr, y_u.data()) != NEXUS_NXQ_OK ||
+                nexus_nxq4_h_gemm_f32(bulk_q.data(), R, C, x_rot.data(), M, 1, &csr, x.data(), y_rp.data()) != NEXUS_NXQ_OK ||
+                nexus_nxq4_h_gemm_f32(bulk_q.data(), R, C, x_rot.data(), M, 1, &csr, nullptr, y_ra.data()) != NEXUS_NXQ_OK) {
+                std::printf("FAIL v45 gemm csr vt=%u\n", vt); return 1;
+            }
+            const double cs = cosine_sim(y_u, y_orig);
+            if (vt == NEXUS_NXQ_OUTLIER_VAL_F32) cos_nxq4_f32 = cs; else cos_nxq4_f16 = cs;
+            if (cs < 0.9990 || cosine_sim(y_rp, y_orig) < 0.9990 || cosine_sim(y_ra, y_orig) < 0.9990) {
+                std::printf("FAIL v45 heavy-tail vt=%u cos_u=%.6f cos_rp=%.6f cos_ra=%.6f\n",
+                            vt, cs, cosine_sim(y_rp, y_orig), cosine_sim(y_ra, y_orig));
+                return 1;
+            }
+
+            // Bad-CSR rejection must return NEXUS_NXQ_ERR_BAD_CSR (-3).
+            if (vt == NEXUS_NXQ_OUTLIER_VAL_F32) {
+                NexusSparseOutliers bad = csr;
+                bad.rows = R + 1u;
+                if (nexus_nxq4_h_gemm_f32(bulk_q.data(), R, C, x.data(), 1u, 0, &bad, nullptr, y_u.data()) != NEXUS_NXQ_ERR_BAD_CSR) {
+                    std::printf("FAIL v45 bad csr rows\n"); return 1;
+                }
+                std::vector<uint32_t> bad_rp = rp;
+                bad_rp[0] = 1u;
+                bad = csr; bad.row_ptr = bad_rp.data();
+                if (nexus_nxq4_h_gemm_f32(bulk_q.data(), R, C, x.data(), 1u, 0, &bad, nullptr, y_u.data()) != NEXUS_NXQ_ERR_BAD_CSR) {
+                    std::printf("FAIL v45 bad csr row_ptr[0]\n"); return 1;
+                }
+                bad_rp = rp; bad_rp[1] = bad_rp[0] + 100000u;
+                bad = csr; bad.row_ptr = bad_rp.data();
+                if (nexus_nxq4_h_gemm_f32(bulk_q.data(), R, C, x.data(), 1u, 0, &bad, nullptr, y_u.data()) != NEXUS_NXQ_ERR_BAD_CSR) {
+                    std::printf("FAIL v45 bad csr non-monotonic\n"); return 1;
+                }
+                std::vector<uint32_t> bad_ci = ci;
+                bad_ci[0] = C;
+                bad = csr; bad.col_idx = bad_ci.data();
+                if (nexus_nxq4_h_gemm_f32(bulk_q.data(), R, C, x.data(), 1u, 0, &bad, nullptr, y_u.data()) != NEXUS_NXQ_ERR_BAD_CSR) {
+                    std::printf("FAIL v45 bad csr col_idx OOB\n"); return 1;
+                }
+                bad = csr; bad.val_f32 = nullptr;
+                if (nexus_nxq2_h_gemm_f32(bulk_q.data(), R, C, x.data(), 1u, 0, &bad, nullptr, y_u.data()) != NEXUS_NXQ_ERR_BAD_CSR) {
+                    std::printf("FAIL v45 bad csr null val_f32\n"); return 1;
+                }
+            }
+        }
+        // Unaligned K=48 fallback on bridge returns 0.
+        std::vector<uint8_t> dummy_w(128u, 0u);
+        std::vector<float> dummy_y(4u, 0.0f);
+        if (nexus_ggml_try_mul_mat_nxq_f32(NEXUS_GGML_TYPE_NXQ4_H, dummy_w.data(), 4u, 48u, x.data(), 1u, 0, nullptr, nullptr, dummy_y.data()) != 0) {
+            std::printf("FAIL v45 unaligned K=48 bridge != 0\n"); return 1;
+        }
+        std::printf("[PASS] v45 HYPERNOVA NXQ kernels (FWHT-32, NXQ4_H/NXQ2_H, Q4_0 cos=%.4f vs NXQ4_H+0.5%% F32=%.6f / F16=%.6f)\n",
+                    cos_q4, cos_nxq4_f32, cos_nxq4_f16);
+    }
+    return 0;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    std::printf("NEXUS v44.0 SINGULARITY Native Test Suite\n");
+    std::printf("NEXUS v45.0 HYPERNOVA Native Test Suite\n");
     std::printf("  ISA=%s | AVX2=%d | NEON=%d | DotProd=%d | threads=%d\n",
                 nexus_isa_name(), nexus_has_avx2(), nexus_has_neon(),
                 nexus_has_dotprod(), nexus_get_num_threads());
@@ -6328,6 +6592,7 @@ int main() {
     if (test_v43_supernova_w1_prefill() != 0) return 1;
     if (test_v43_layer_streamer() != 0) return 1;
     if (test_v44_singularity_hybrid_kernels() != 0) return 1;
+    if (test_v45_hypernova_nxq_kernels() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");

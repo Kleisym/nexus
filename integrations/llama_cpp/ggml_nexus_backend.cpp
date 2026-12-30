@@ -111,6 +111,8 @@ inline bool type_block_info(int32_t t, uint32_t& block_elems, uint32_t& block_by
         case NEXUS_GGML_TYPE_IQ1_S:    block_elems = 256u; block_bytes = 50u;  return true;
         case NEXUS_GGML_TYPE_IQ3_S:    block_elems = 256u; block_bytes = 110u; return true;
         case NEXUS_GGML_TYPE_IQ4_XS:   block_elems = 256u; block_bytes = 136u; return true;
+        case NEXUS_GGML_TYPE_NXQ4_H:   block_elems = 32u;  block_bytes = 18u;  return true;
+        case NEXUS_GGML_TYPE_NXQ2_H:   block_elems = 32u;  block_bytes = 10u;  return true;
         default:                       block_elems = 0u;   block_bytes = 0u;   return false;
     }
 }
@@ -1389,6 +1391,23 @@ int32_t ggml_nexus_try_mul_mat(
     return nexus_ggml_try_mul_mat_f32(ggml_w_type, w_data, N, K, x_f32, M, y_f32);
 }
 
+int32_t ggml_nexus_try_mul_mat_nxq(
+    int32_t ggml_w_type,
+    const void* w_data,
+    uint32_t N,
+    uint32_t K,
+    const float* x_f32,
+    uint32_t M,
+    int32_t x_is_rotated,
+    const NexusSparseOutliers* outliers_or_null,
+    const float* x_unrot_or_null,
+    float* y_f32
+) {
+    return nexus_ggml_try_mul_mat_nxq_f32(
+        ggml_w_type, w_data, N, K, x_f32, M,
+        x_is_rotated, outliers_or_null, x_unrot_or_null, y_f32);
+}
+
 int32_t ggml_nexus_try_mul_mat_id(
     int32_t ggml_w_type,
     const void* w_3d,
@@ -2431,6 +2450,7 @@ static const struct ggml_backend_feature* nexus_proc_get_features(ggml_backend_r
         { "NEXUS_DISK_KV",    "1" },
         { "NEXUS_DISK_MLA",   "1" },
         { "NEXUS_PAGED_KV",   "1" },
+        { "NEXUS_NXQ_H",      "1" },
         { nullptr,            nullptr },
     };
     s_features[0].value = nexus_isa_name();

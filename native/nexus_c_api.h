@@ -61,6 +61,8 @@ typedef enum NexusQuantType {
     NEXUS_QTYPE_IQ1_S    = 19,
     NEXUS_QTYPE_IQ3_S    = 21,
     NEXUS_QTYPE_IQ4_XS   = 23,
+    NEXUS_QTYPE_NXQ4_H   = 40,
+    NEXUS_QTYPE_NXQ2_H   = 41,
     NEXUS_QTYPE_Q4_0_4X4 = 100
 } NexusQuantType;
 
@@ -871,6 +873,8 @@ typedef enum NexusGgmlType {
     NEXUS_GGML_TYPE_IQ3_S    = 21,
     NEXUS_GGML_TYPE_IQ4_XS   = 23,
     NEXUS_GGML_TYPE_BF16     = 30,
+    NEXUS_GGML_TYPE_NXQ4_H   = 40,
+    NEXUS_GGML_TYPE_NXQ2_H   = 41,
     NEXUS_GGML_TYPE_Q4_0_4X4 = 100
 } NexusGgmlType;
 
@@ -2817,6 +2821,127 @@ NEXUS_API int32_t nexus_lora_add_f32(
 );
 
 #endif /* NEXUS_HYBRID_KERNELS_ABI_DEFINED */
+
+#ifndef NEXUS_NXQ_KERNELS_ABI_DEFINED
+#define NEXUS_NXQ_KERNELS_ABI_DEFINED 1
+
+/* ============================================================================
+ * NEXUS v45.0 HYPERNOVA: Rotated NormalFloat / Split-Crumb NXQ Kernels & CSR
+ * ============================================================================ */
+
+typedef enum NexusNxqStatus {
+    NEXUS_NXQ_OK              =  0,
+    NEXUS_NXQ_ERR_INVALID_ARG = -1,
+    NEXUS_NXQ_ERR_OOM         = -2,
+    NEXUS_NXQ_ERR_BAD_CSR     = -3
+} NexusNxqStatus;
+
+typedef enum NexusNxqOutlierValType {
+    NEXUS_NXQ_OUTLIER_VAL_F32 = 0,
+    NEXUS_NXQ_OUTLIER_VAL_F16 = 1
+} NexusNxqOutlierValType;
+
+typedef struct NexusSparseOutliers {
+    uint32_t        rows;
+    uint32_t        cols;
+    uint32_t        nnz;
+    uint32_t        val_type;      /* NEXUS_NXQ_OUTLIER_VAL_F32 or NEXUS_NXQ_OUTLIER_VAL_F16 */
+    const uint32_t* row_ptr;       /* [rows + 1], monotonic, row_ptr[0]==0, row_ptr[rows]==nnz */
+    const uint32_t* col_idx;       /* [nnz], each < cols */
+    const float*    val_f32;       /* [nnz] when val_type == NEXUS_NXQ_OUTLIER_VAL_F32 */
+    const uint16_t* val_f16;       /* [nnz] when val_type == NEXUS_NXQ_OUTLIER_VAL_F16 */
+} NexusSparseOutliers;
+
+NEXUS_API int32_t nexus_fwht32_f32(
+    const float* src_f32,
+    uint32_t num_blocks,
+    float* dst_f32
+);
+
+NEXUS_API int32_t nexus_nxq_extract_outliers_csr_f32(
+    const float* w_f32,
+    uint32_t rows,
+    uint32_t cols,
+    float k_sigma,
+    uint32_t val_type,
+    uint32_t max_nnz,
+    uint32_t* out_row_ptr_or_null,
+    uint32_t* out_col_idx_or_null,
+    void* out_vals_or_null,
+    uint32_t* out_nnz,
+    float* out_bulk_f32_or_null
+);
+
+NEXUS_API int32_t nexus_nxq4_h_pack_f32(
+    const float* w_f32,
+    uint32_t rows,
+    uint32_t cols,
+    int32_t apply_fwht,
+    uint8_t* out_q
+);
+
+NEXUS_API int32_t nexus_nxq4_h_dequant_f32(
+    const uint8_t* w_q,
+    uint32_t rows,
+    uint32_t cols,
+    int32_t inverse_fwht,
+    float* out_f32
+);
+
+NEXUS_API int32_t nexus_nxq4_h_gemm_f32(
+    const uint8_t* w_q,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    uint32_t M,
+    int32_t x_is_rotated,
+    const NexusSparseOutliers* outliers_or_null,
+    const float* x_unrot_or_null,
+    float* y_f32
+);
+
+NEXUS_API int32_t nexus_nxq2_h_pack_f32(
+    const float* w_f32,
+    uint32_t rows,
+    uint32_t cols,
+    int32_t apply_fwht,
+    uint8_t* out_q
+);
+
+NEXUS_API int32_t nexus_nxq2_h_dequant_f32(
+    const uint8_t* w_q,
+    uint32_t rows,
+    uint32_t cols,
+    int32_t inverse_fwht,
+    float* out_f32
+);
+
+NEXUS_API int32_t nexus_nxq2_h_gemm_f32(
+    const uint8_t* w_q,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    uint32_t M,
+    int32_t x_is_rotated,
+    const NexusSparseOutliers* outliers_or_null,
+    const float* x_unrot_or_null,
+    float* y_f32
+);
+
+NEXUS_API int32_t nexus_ggml_try_mul_mat_nxq_f32(
+    int32_t ggml_w_type,
+    const void* w_data,
+    uint32_t N,
+    uint32_t K,
+    const float* x_f32,
+    uint32_t M,
+    int32_t x_is_rotated,
+    const NexusSparseOutliers* outliers_or_null,
+    const float* x_unrot_or_null,
+    float* y_f32
+);
+
+#endif /* NEXUS_NXQ_KERNELS_ABI_DEFINED */
 
 #ifdef __cplusplus
 }

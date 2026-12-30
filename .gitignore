@@ -33,6 +33,7 @@ dist/
 *.safetensors
 *.nxv
 *.nxkv
+*.nxq
 *.nxw
 *.klt
 *.pt

@@ -569,6 +569,8 @@ inline bool qtype_info(int32_t qtype, uint32_t& block_elems, uint32_t& block_byt
         case NEXUS_QTYPE_IQ1_S:    block_elems = 256; block_bytes = 50;  return true;
         case NEXUS_QTYPE_IQ3_S:    block_elems = 256; block_bytes = 110; return true;
         case NEXUS_QTYPE_IQ4_XS:   block_elems = 256; block_bytes = 136; return true;
+        case NEXUS_QTYPE_NXQ4_H:   block_elems = 32;  block_bytes = 18;  return true;
+        case NEXUS_QTYPE_NXQ2_H:   block_elems = 32;  block_bytes = 10;  return true;
         default:                   block_elems = 0;   block_bytes = 0;   return false;
     }
 }
@@ -6958,6 +6960,12 @@ NEXUS_API int32_t nexus_quant_pack_f32(
         }
         return 0;
     }
+    if (qtype == NEXUS_QTYPE_NXQ4_H) {
+        return nexus_nxq4_h_pack_f32(w_f32, rows, cols, 1, out_q);
+    }
+    if (qtype == NEXUS_QTYPE_NXQ2_H) {
+        return nexus_nxq2_h_pack_f32(w_f32, rows, cols, 1, out_q);
+    }
     nexus::io::nexus_global_spin_pool().parallel_for(rows, [&](uint32_t r_beg, uint32_t r_end) {
         for (uint32_t r = r_beg; r < r_end; ++r) {
             const float* src = w_f32 + static_cast<size_t>(r) * cols;
@@ -7036,6 +7044,12 @@ NEXUS_API int32_t nexus_quant_dequant_f32(
             for (uint32_t b = 0u; b < nb; ++b) dequant_blk_q4_0(blks[b], dst + b * 32u);
         }
         return 0;
+    }
+    if (qtype == NEXUS_QTYPE_NXQ4_H) {
+        return nexus_nxq4_h_dequant_f32(w_q, rows, cols, 1, out_f32);
+    }
+    if (qtype == NEXUS_QTYPE_NXQ2_H) {
+        return nexus_nxq2_h_dequant_f32(w_q, rows, cols, 1, out_f32);
     }
     nexus::io::nexus_global_spin_pool().parallel_for(rows, [&](uint32_t r_beg, uint32_t r_end) {
         for (uint32_t r = r_beg; r < r_end; ++r) {
@@ -7539,6 +7553,12 @@ NEXUS_API int32_t nexus_quant_gemm_f32(
     const uint64_t row_bytes = static_cast<uint64_t>(nb) * bb;
     if (qtype == NEXUS_QTYPE_Q4_0_4X4) {
         return nexus_quant_gemm_q4_0_4x4_impl(w_q, rows, cols, x_f32, y_f32, M, rows, 0u);
+    }
+    if (qtype == NEXUS_QTYPE_NXQ4_H) {
+        return nexus_nxq4_h_gemm_f32(w_q, rows, cols, x_f32, M, 0, nullptr, nullptr, y_f32);
+    }
+    if (qtype == NEXUS_QTYPE_NXQ2_H) {
+        return nexus_nxq2_h_gemm_f32(w_q, rows, cols, x_f32, M, 0, nullptr, nullptr, y_f32);
     }
     // Bounded <= 8 MiB per-panel scratch repack for unmodified raw Q4_0 ONLY when M >= 32
     // (at M <= 8, single-read tile_q4_0_4r_kmaj avoids 3x repack bandwidth penalty).
@@ -16545,6 +16565,9 @@ NEXUS_API int32_t nexus_moe_grouped_gemm_quant_f32(
         return nexus_moe_grouped_gemm_q4_0_4x4_f32(
             w_gate_q, w_up_q, w_down_q, num_experts, inter, hidden,
             x_f32, expert_ids, expert_weights, M, top_k, flags, out_y_f32, out_stats_or_null);
+    }
+    if (qtype == NEXUS_QTYPE_NXQ4_H || qtype == NEXUS_QTYPE_NXQ2_H) {
+        return -1;
     }
     if (out_stats_or_null) std::memset(out_stats_or_null, 0, sizeof(*out_stats_or_null));
     uint32_t be = 0u, bb = 0u;

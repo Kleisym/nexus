@@ -47,6 +47,8 @@ from .native_ffi import (
     NEXUS_QTYPE_IQ3_S,
     NEXUS_QTYPE_IQ4_NL,
     NEXUS_QTYPE_IQ4_XS,
+    NEXUS_QTYPE_NXQ2_H,
+    NEXUS_QTYPE_NXQ4_H,
     NEXUS_QTYPE_Q2_0,
     NEXUS_QTYPE_Q4_0,
     NEXUS_QTYPE_Q4_0_4X4,
@@ -54,6 +56,7 @@ from .native_ffi import (
     NEXUS_QTYPE_Q6_K,
     NEXUS_QTYPE_Q8_0,
     NexusMatrix,
+    NxqMatrix,
     QuantMatrix,
     TmacQ2Matrix,
     bf16_u16_to_f32,
@@ -91,6 +94,8 @@ _SUPPORTED_QUANT_GGML = {
     int(GGMLType.IQ2_XXS): NEXUS_QTYPE_IQ2_XXS,
     int(GGMLType.IQ2_XS): NEXUS_QTYPE_IQ2_XS,
     int(GGMLType.IQ1_S): NEXUS_QTYPE_IQ1_S,
+    int(GGMLType.NXQ4_H): NEXUS_QTYPE_NXQ4_H,
+    int(GGMLType.NXQ2_H): NEXUS_QTYPE_NXQ2_H,
     NEXUS_QTYPE_Q4_0_4X4: NEXUS_QTYPE_Q4_0_4X4,
 }
 
@@ -106,6 +111,8 @@ _QUANT_GNAME: dict[int, str] = {
     int(GGMLType.IQ2_XXS): "iq2_xxs",
     int(GGMLType.IQ2_XS): "iq2_xs",
     int(GGMLType.IQ1_S): "iq1_s",
+    int(GGMLType.NXQ4_H): "nxq4_h",
+    int(GGMLType.NXQ2_H): "nxq2_h",
     NEXUS_QTYPE_Q4_0_4X4: "q4_0_4x4",
 }
 
@@ -145,6 +152,7 @@ def _nexus_linear_from_quant_raw(
     obj.layer_name = str(layer_name)
     obj.source_dtype = qname
     obj.precision = qname
+    obj.outlier_pct = 0.0
     obj.original_bytes = len(raw_bytes)
     obj.compressed_bytes = len(raw_bytes)
     obj._cloud = None
@@ -152,6 +160,7 @@ def _nexus_linear_from_quant_raw(
     obj._cloud_qtype = None
     obj._cloud_has_bias = False
     obj._nx_mat = None
+    obj._nxqh_mat = None
     obj._w_fp16 = None
     obj._w_fp32 = None
     obj._loras = []
@@ -160,6 +169,11 @@ def _nexus_linear_from_quant_raw(
         obj._q_mat = None
         obj._q2_mat = TmacQ2Matrix(raw_bytes, rows=rows, cols=cols, orig_cols=cols, native_packed=False)
         obj.backend = "gguf_zero_copy_q2_0"
+    elif gtype in (int(GGMLType.NXQ4_H), int(GGMLType.NXQ2_H)):
+        obj._q_mat = None
+        obj._q2_mat = None
+        obj._nxqh_mat = NxqMatrix(raw_bytes, rows=rows, cols=cols, qtype=_SUPPORTED_QUANT_GGML[gtype])
+        obj.backend = f"{'native' if obj._nxqh_mat.is_native else 'numpy'}_{qname}_zero_copy"
     else:
         obj._q2_mat = None
         obj._q_mat = QuantMatrix(raw_bytes, rows=rows, cols=cols, qtype=_SUPPORTED_QUANT_GGML[gtype])
@@ -230,10 +244,23 @@ class SharedWeightRegistry:
         self._entries: dict[tuple[str, int, int, str, float], tuple[int, dict[str, Any]]] = {}
 
     @staticmethod
-    def make_key(path: str | os.PathLike[str], precision: str, sparse_tau: float) -> tuple[str, int, int, str, float]:
+    def make_key(
+        path: str | os.PathLike[str],
+        precision: str,
+        sparse_tau: float,
+        outlier_pct: Optional[float] = None,
+    ) -> tuple[str, int, int, str, float]:
         real = os.path.realpath(os.fspath(path))
         st = os.stat(real)
-        return (real, int(st.st_mtime_ns), int(st.st_size), str(precision).strip().lower(), float(sparse_tau))
+        prec_low = str(precision).strip().lower()
+        if prec_low in ("nxq4_h", "nxq2_h"):
+            eff_op = 0.0025 if outlier_pct is None else max(0.0, float(outlier_pct))
+            prec_key = f"{prec_low}:op={eff_op:.8g}"
+        elif outlier_pct is not None and float(outlier_pct) > 0.0:
+            prec_key = f"{prec_low}:op={float(outlier_pct):.8g}"
+        else:
+            prec_key = prec_low
+        return (real, int(st.st_mtime_ns), int(st.st_size), prec_key, float(sparse_tau))
 
     def acquire(self, key: tuple[str, int, int, str, float]) -> Optional[dict[str, Any]]:
         with self._lock:
@@ -460,6 +487,7 @@ class ModelWeightLoader:
         *,
         precision: str = "auto",
         layer_name: str = "",
+        outlier_pct: Optional[float] = None,
     ) -> NexusLinear:
         """Load a 2D weight tensor into `NexusLinear`, keeping GGUF quant bytes zero-copy."""
         prec_low = str(precision or "auto").strip().lower()
@@ -480,8 +508,14 @@ class ModelWeightLoader:
                     self.get_tensor_bf16_u16(name),
                     precision="lossless_bf16",
                     layer_name=layer_name or name,
+                    outlier_pct=outlier_pct,
                 )
-        return NexusLinear.from_weight(self.get_tensor_f32(name), precision=precision, layer_name=layer_name or name)
+        return NexusLinear.from_weight(
+            self.get_tensor_f32(name),
+            precision=precision,
+            layer_name=layer_name or name,
+            outlier_pct=outlier_pct,
+        )
 
     def close(self) -> None:
         if self._gguf is not None:
@@ -676,6 +710,8 @@ class _DeltaNetWeights:
     d_k: int
     d_v: int
     conv_width: int = 4
+    _w_fused_in: Optional[np.ndarray] = None
+    _w_fused_splits: Optional[tuple[int, int, int, int, int, int]] = None
 
 
 @dataclass
@@ -779,6 +815,10 @@ class NexusEngine:
         mmproj: Any = None,
         lora_registry: Any = None,
         chat_template: Optional[str] = None,
+        outlier_pct: Optional[float] = None,
+        quant_draft_precision: Optional[str] = None,
+        quant_draft_k: int = 4,
+        quant_draft_outlier_pct: float = 0.0025,
     ) -> None:
         self.model_name = str(model_name)
         self.vocab_size = int(vocab_size)
@@ -792,6 +832,11 @@ class NexusEngine:
         self.quality = str(quality or "auto").strip().lower()
         self.source_dtype = str(source_dtype)
         self.precision = str(precision)
+        _p_low = self.precision.strip().lower()
+        if _p_low in ("nxq4_h", "nxq2_h"):
+            self.outlier_pct = 0.0025 if outlier_pct is None else max(0.0, float(outlier_pct))
+        else:
+            self.outlier_pct = 0.0 if outlier_pct is None else max(0.0, float(outlier_pct))
         self.sparse_tau = float(sparse_tau)
         self.kv_mode = str(kv_mode)
         self.kv_eps_mass = max(0.0, float(kv_eps_mass))
@@ -848,6 +893,54 @@ class NexusEngine:
             else (verify_runtime_bijection() if self.quality in ("lossless", "certified") else 0)
         )
         self.certificate: FidelityCertificate = self._build_certificate()
+        self.quant_draft_precision: Optional[str] = None
+        self.quant_draft_k: int = max(1, int(quant_draft_k))
+        self.quant_draft_outlier_pct: float = max(0.0, float(quant_draft_outlier_pct))
+        self._quant_shadow_graph: Any = None
+        if quant_draft_precision and self._layers:
+            self.enable_quant_draft(
+                str(quant_draft_precision),
+                outlier_pct=self.quant_draft_outlier_pct,
+                draft_k=self.quant_draft_k,
+            )
+
+    def enable_quant_draft(
+        self,
+        precision: Optional[str] = "nxq2_h",
+        *,
+        outlier_pct: float = 0.0025,
+        draft_k: int = 4,
+        kv_mode: str = "fwht_q4",
+        top_s: int = 0,
+        quantize_lm_head: bool = True,
+    ) -> Any:
+        """Enable or disable lossless NXQ shadow drafting (`KL == 0.0`) on this engine."""
+        if precision is None or str(precision).strip().lower() in ("", "none", "off", "false"):
+            old = self._quant_shadow_graph
+            self._quant_shadow_graph = None
+            self.quant_draft_precision = None
+            if old is not None and hasattr(old, "close"):
+                old.close()
+            return None
+        from .core.quant_spec import QuantDraftConfig, QuantShadowGraph
+
+        cfg = QuantDraftConfig(
+            precision=str(precision),
+            outlier_pct=float(outlier_pct),
+            kv_mode=str(kv_mode),
+            draft_k=int(draft_k),
+            top_s=int(top_s),
+            quantize_lm_head=bool(quantize_lm_head),
+        )
+        old = self._quant_shadow_graph
+        sg = QuantShadowGraph.from_engine(self, config=cfg)
+        self._quant_shadow_graph = sg
+        self.quant_draft_precision = cfg.precision
+        self.quant_draft_k = cfg.draft_k
+        self.quant_draft_outlier_pct = cfg.outlier_pct
+        if old is not None and hasattr(old, "close"):
+            old.close()
+        return sg
 
     def _build_certificate(
         self,
@@ -904,6 +997,9 @@ class NexusEngine:
         quality: str = "auto",
         seed: int = 42,
         model_name: str = "nexus-synthetic",
+        outlier_pct: Optional[float] = None,
+        quant_draft_precision: Optional[str] = None,
+        quant_draft_k: int = 4,
     ) -> NexusEngine:
         """Build a runnable synthetic transformer graph backed by `NexusLinear` & `NexusKvTurbo`."""
         rng = np.random.default_rng(seed)
@@ -924,20 +1020,20 @@ class NexusEngine:
                 _LayerGraph(
                     attn_norm=np.ones(h, dtype=np.float32),
                     ffn_norm=np.ones(h, dtype=np.float32),
-                    w_q=NexusLinear.from_weight(rng.standard_normal((h, h)).astype(np.float32) * scale, precision=precision),
-                    w_k=NexusLinear.from_weight(rng.standard_normal((kv_dim, h)).astype(np.float32) * scale, precision=precision),
-                    w_v=NexusLinear.from_weight(rng.standard_normal((kv_dim, h)).astype(np.float32) * scale, precision=precision),
-                    w_o=NexusLinear.from_weight(rng.standard_normal((h, h)).astype(np.float32) * scale, precision=precision),
-                    w_gate=NexusLinear.from_weight(wg, precision=precision),
-                    w_up=NexusLinear.from_weight(wu, precision=precision),
-                    w_down=NexusLinear.from_weight(wd, precision=precision),
+                    w_q=NexusLinear.from_weight(rng.standard_normal((h, h)).astype(np.float32) * scale, precision=precision, outlier_pct=outlier_pct),
+                    w_k=NexusLinear.from_weight(rng.standard_normal((kv_dim, h)).astype(np.float32) * scale, precision=precision, outlier_pct=outlier_pct),
+                    w_v=NexusLinear.from_weight(rng.standard_normal((kv_dim, h)).astype(np.float32) * scale, precision=precision, outlier_pct=outlier_pct),
+                    w_o=NexusLinear.from_weight(rng.standard_normal((h, h)).astype(np.float32) * scale, precision=precision, outlier_pct=outlier_pct),
+                    w_gate=NexusLinear.from_weight(wg, precision=precision, outlier_pct=outlier_pct),
+                    w_up=NexusLinear.from_weight(wu, precision=precision, outlier_pct=outlier_pct),
+                    w_down=NexusLinear.from_weight(wd, precision=precision, outlier_pct=outlier_pct),
                     w_gate_f32=wg if sparse_tau > 0.0 else None,
                     w_up_f32=wu if sparse_tau > 0.0 else None,
                     w_down_cols_f32=np.ascontiguousarray(wd.T) if sparse_tau > 0.0 else None,
                 )
             )
         head_w = (rng.standard_normal((vocab_size, h)) * scale).astype(np.float32)
-        lm_head = NexusLinear.from_weight(head_w, precision=precision)
+        lm_head = NexusLinear.from_weight(head_w, precision=precision, outlier_pct=outlier_pct)
         _prec_norm = str(precision or "auto").strip().lower()
         lm_head_x12: Optional[NexusMatrix] = None
         if _prec_norm in ("auto", "lossless_bf16", "bf16", "bf16_x12"):
@@ -963,6 +1059,9 @@ class NexusEngine:
             layers=layers,
             lm_head=lm_head,
             lm_head_x12=lm_head_x12,
+            outlier_pct=outlier_pct,
+            quant_draft_precision=quant_draft_precision,
+            quant_draft_k=quant_draft_k,
         )
 
     @classmethod
@@ -1022,6 +1121,9 @@ class NexusEngine:
         with_mtp: bool = True,
         seed: int = 44,
         model_name: str = "nexus-hybrid-synthetic",
+        outlier_pct: Optional[float] = None,
+        quant_draft_precision: Optional[str] = None,
+        quant_draft_k: int = 4,
     ) -> NexusEngine:
         """Build a runnable frontier hybrid engine (HC + 3:1 DeltaNet/Full+Indexer + MoE + Lazy PLE + MTP + mmproj)."""
         import tempfile
@@ -1143,13 +1245,13 @@ class NexusEngine:
                 _LayerGraph(
                     attn_norm=np.ones(h, dtype=np.float32),
                     ffn_norm=np.ones(h, dtype=np.float32),
-                    w_q=NexusLinear.from_weight(rng.standard_normal((h, h)).astype(np.float32) * sc, precision=precision, layer_name=f"blk.{li}.attn_q.weight"),
-                    w_k=NexusLinear.from_weight(rng.standard_normal((kv_dim, h)).astype(np.float32) * sc, precision=precision, layer_name=f"blk.{li}.attn_k.weight"),
-                    w_v=NexusLinear.from_weight(rng.standard_normal((kv_dim, h)).astype(np.float32) * sc, precision=precision, layer_name=f"blk.{li}.attn_v.weight"),
-                    w_o=NexusLinear.from_weight(rng.standard_normal((h, h)).astype(np.float32) * sc, precision=precision, layer_name=f"blk.{li}.attn_output.weight"),
-                    w_gate=NexusLinear.from_weight(wg_d, precision=precision, layer_name=f"blk.{li}.ffn_gate.weight"),
-                    w_up=NexusLinear.from_weight(wu_d, precision=precision, layer_name=f"blk.{li}.ffn_up.weight"),
-                    w_down=NexusLinear.from_weight(wd_d, precision=precision, layer_name=f"blk.{li}.ffn_down.weight"),
+                    w_q=NexusLinear.from_weight(rng.standard_normal((h, h)).astype(np.float32) * sc, precision=precision, layer_name=f"blk.{li}.attn_q.weight", outlier_pct=outlier_pct),
+                    w_k=NexusLinear.from_weight(rng.standard_normal((kv_dim, h)).astype(np.float32) * sc, precision=precision, layer_name=f"blk.{li}.attn_k.weight", outlier_pct=outlier_pct),
+                    w_v=NexusLinear.from_weight(rng.standard_normal((kv_dim, h)).astype(np.float32) * sc, precision=precision, layer_name=f"blk.{li}.attn_v.weight", outlier_pct=outlier_pct),
+                    w_o=NexusLinear.from_weight(rng.standard_normal((h, h)).astype(np.float32) * sc, precision=precision, layer_name=f"blk.{li}.attn_output.weight", outlier_pct=outlier_pct),
+                    w_gate=NexusLinear.from_weight(wg_d, precision=precision, layer_name=f"blk.{li}.ffn_gate.weight", outlier_pct=outlier_pct),
+                    w_up=NexusLinear.from_weight(wu_d, precision=precision, layer_name=f"blk.{li}.ffn_up.weight", outlier_pct=outlier_pct),
+                    w_down=NexusLinear.from_weight(wd_d, precision=precision, layer_name=f"blk.{li}.ffn_down.weight", outlier_pct=outlier_pct),
                     layer_kind="full_attention" if is_full else "linear_deltanet",
                     hc_attn=hc_attn if cs > 1 else None,
                     hc_ffn=hc_ffn if cs > 1 else None,
@@ -1161,7 +1263,7 @@ class NexusEngine:
             )
 
         head_w = (rng.standard_normal((vocab_size, h)) * sc).astype(np.float32)
-        lm_head = NexusLinear.from_weight(head_w, precision=precision, layer_name="output.weight")
+        lm_head = NexusLinear.from_weight(head_w, precision=precision, layer_name="output.weight", outlier_pct=outlier_pct)
         mtp_head = (
             _MtpHeadGraph(
                 enorm=np.ones(h, dtype=np.float32),
@@ -1193,6 +1295,9 @@ class NexusEngine:
             mtp_head=mtp_head,
             mmproj=mmproj,
             lora_registry=LoraAdapterRegistry(),
+            outlier_pct=outlier_pct,
+            quant_draft_precision=quant_draft_precision,
+            quant_draft_k=quant_draft_k,
         )
 
     @classmethod
@@ -1217,6 +1322,9 @@ class NexusEngine:
         lazy_ple: bool = True,
         ple_ram_budget_mb: float = 16.0,
         chat_template: Optional[str] = None,
+        outlier_pct: Optional[float] = None,
+        quant_draft_precision: Optional[str] = None,
+        quant_draft_k: int = 4,
     ) -> NexusEngine:
         """Load a `.gguf` or `.safetensors` file cleanly with optional refcounted weight sharing."""
         p = Path(path)
@@ -1224,7 +1332,7 @@ class NexusEngine:
         reg_key: Optional[tuple[str, int, int, str, float]] = None
         if use_shared_registry and build_graph and p.is_file():
             try:
-                reg_key = SharedWeightRegistry.make_key(p, precision, sparse_tau)
+                reg_key = SharedWeightRegistry.make_key(p, precision, sparse_tau, outlier_pct=outlier_pct)
                 cached = GLOBAL_WEIGHT_REGISTRY.acquire(reg_key)
                 if cached is not None:
                     eff_prec = str(cached["precision"])
@@ -1261,6 +1369,9 @@ class NexusEngine:
                         lm_head=cached["lm_head"],
                         lm_head_x12=cached["lm_head_x12"],
                         tokenizer=cached["tokenizer"],
+                        outlier_pct=outlier_pct,
+                        quant_draft_precision=quant_draft_precision,
+                        quant_draft_k=quant_draft_k,
                     )
                     eng._shared_reg_key = reg_key
                     return eng
@@ -1358,10 +1469,12 @@ class NexusEngine:
             _head_prec = str(precision or "auto").strip().lower()
             _want_x12_head = _head_prec in ("auto", "lossless_bf16", "bf16", "bf16_x12")
             if head_name is not None:
-                lm_head = loader.get_tensor_nexus_linear(head_name, precision=precision, layer_name=head_name)
+                lm_head = loader.get_tensor_nexus_linear(
+                    head_name, precision=precision, layer_name=head_name, outlier_pct=outlier_pct
+                )
                 vocab_size = int(lm_head.out_features)
                 hidden_dim = hidden_dim or int(lm_head.in_features)
-                if _want_x12_head and lm_head._q_mat is None and lm_head._q2_mat is None:
+                if _want_x12_head and not lm_head.is_quantized:
                     if lm_head._nx_mat is not None and lm_head.padded_in_features == lm_head.in_features:
                         lm_head_x12 = lm_head._nx_mat
                     else:
@@ -1371,8 +1484,10 @@ class NexusEngine:
                             compute_row_res_l2=True,
                         )
             elif embed_w is not None:
-                lm_head = NexusLinear.from_weight(embed_w, precision=precision, layer_name="tied_lm_head")
-                if _want_x12_head:
+                lm_head = NexusLinear.from_weight(
+                    embed_w, precision=precision, layer_name="tied_lm_head", outlier_pct=outlier_pct
+                )
+                if _want_x12_head and not lm_head.is_quantized:
                     if lm_head._nx_mat is not None and lm_head.padded_in_features == lm_head.in_features:
                         lm_head_x12 = lm_head._nx_mat
                     else:
@@ -1400,24 +1515,24 @@ class NexusEngine:
                         _LayerGraph(
                             attn_norm=loader.get_tensor_f32(an).ravel() if an else np.ones(hidden_dim, dtype=np.float32),
                             ffn_norm=loader.get_tensor_f32(fn).ravel() if fn else np.ones(hidden_dim, dtype=np.float32),
-                            w_q=loader.get_tensor_nexus_linear(qn, precision=precision, layer_name=qn),  # type: ignore[arg-type]
-                            w_k=loader.get_tensor_nexus_linear(kn, precision=precision, layer_name=kn),  # type: ignore[arg-type]
-                            w_v=loader.get_tensor_nexus_linear(vn, precision=precision, layer_name=vn),  # type: ignore[arg-type]
-                            w_o=loader.get_tensor_nexus_linear(on, precision=precision, layer_name=on),  # type: ignore[arg-type]
+                            w_q=loader.get_tensor_nexus_linear(qn, precision=precision, layer_name=qn, outlier_pct=outlier_pct),  # type: ignore[arg-type]
+                            w_k=loader.get_tensor_nexus_linear(kn, precision=precision, layer_name=kn, outlier_pct=outlier_pct),  # type: ignore[arg-type]
+                            w_v=loader.get_tensor_nexus_linear(vn, precision=precision, layer_name=vn, outlier_pct=outlier_pct),  # type: ignore[arg-type]
+                            w_o=loader.get_tensor_nexus_linear(on, precision=precision, layer_name=on, outlier_pct=outlier_pct),  # type: ignore[arg-type]
                             w_gate=(
-                                NexusLinear.from_weight(wg_f, precision=precision, layer_name=gn)  # type: ignore[arg-type]
+                                NexusLinear.from_weight(wg_f, precision=precision, layer_name=gn, outlier_pct=outlier_pct)  # type: ignore[arg-type]
                                 if wg_f is not None
-                                else loader.get_tensor_nexus_linear(gn, precision=precision, layer_name=gn)  # type: ignore[arg-type]
+                                else loader.get_tensor_nexus_linear(gn, precision=precision, layer_name=gn, outlier_pct=outlier_pct)  # type: ignore[arg-type]
                             ),
                             w_up=(
-                                NexusLinear.from_weight(wu_f, precision=precision, layer_name=un)  # type: ignore[arg-type]
+                                NexusLinear.from_weight(wu_f, precision=precision, layer_name=un, outlier_pct=outlier_pct)  # type: ignore[arg-type]
                                 if wu_f is not None
-                                else loader.get_tensor_nexus_linear(un, precision=precision, layer_name=un)  # type: ignore[arg-type]
+                                else loader.get_tensor_nexus_linear(un, precision=precision, layer_name=un, outlier_pct=outlier_pct)  # type: ignore[arg-type]
                             ),
                             w_down=(
-                                NexusLinear.from_weight(wd_f, precision=precision, layer_name=dn)  # type: ignore[arg-type]
+                                NexusLinear.from_weight(wd_f, precision=precision, layer_name=dn, outlier_pct=outlier_pct)  # type: ignore[arg-type]
                                 if wd_f is not None
-                                else loader.get_tensor_nexus_linear(dn, precision=precision, layer_name=dn)  # type: ignore[arg-type]
+                                else loader.get_tensor_nexus_linear(dn, precision=precision, layer_name=dn, outlier_pct=outlier_pct)  # type: ignore[arg-type]
                             ),
                             w_gate_f32=wg_f,
                             w_up_f32=wu_f,
@@ -1471,6 +1586,9 @@ class NexusEngine:
             mmproj=mmproj,
             lora_registry=lora_reg,
             chat_template=str(chat_tmpl) if chat_tmpl else None,
+            outlier_pct=outlier_pct,
+            quant_draft_precision=quant_draft_precision,
+            quant_draft_k=quant_draft_k,
         )
         if lora_paths:
             for lp in lora_paths:
@@ -1547,15 +1665,48 @@ class NexusEngine:
         conv_states: Optional[dict[int, np.ndarray]] = None,
         ssm_manager: Any = None,
     ) -> np.ndarray:
-        """Exact Gated DeltaNet recurrent sublayer with O(1) state and Conv1D shift register."""
+        """Vectorized Gated DeltaNet recurrent sublayer with O(1) state & reversible rollback."""
         T = int(h.shape[0])
         nh, dk, dv = dn.num_heads, dn.d_k, dn.d_v
-        q_all = (h @ dn.w_q.T).reshape(T, nh, dk)
-        k_all = (h @ dn.w_k.T).reshape(T, nh, dk)
-        v_all = (h @ dn.w_v.T).reshape(T, nh, dv)
-        alpha_raw = h @ dn.w_alpha.T  # [T, nh]
-        beta_raw = h @ dn.w_beta.T    # [T, nh]
-        gate_all = (h @ dn.w_gate.T).reshape(T, nh, dv)
+
+        def _proj(w: Any, x_in: np.ndarray) -> np.ndarray:
+            if isinstance(w, np.ndarray):
+                return x_in @ w.T
+            if callable(w):
+                return np.asarray(w(x_in), dtype=np.float32)
+            return np.asarray(w.gemm(x_in), dtype=np.float32)
+
+        in_ws = (dn.w_q, dn.w_k, dn.w_v, dn.w_alpha, dn.w_beta, dn.w_gate)
+        if all(isinstance(w, np.ndarray) for w in in_ws):
+            if dn._w_fused_in is None or dn._w_fused_splits is None:
+                dn._w_fused_in = np.ascontiguousarray(np.concatenate(in_ws, axis=0), dtype=np.float32)
+                sizes = [int(w.shape[0]) for w in in_ws]
+                offs: list[int] = []
+                acc = 0
+                for sz in sizes:
+                    acc += sz
+                    offs.append(acc)
+                dn._w_fused_splits = (offs[0], offs[1], offs[2], offs[3], offs[4], offs[5])
+            p_all = h @ dn._w_fused_in.T
+            s0, s1, s2, s3, s4, s5 = dn._w_fused_splits
+            q_all = p_all[:, :s0].reshape(T, nh, dk)
+            k_all = p_all[:, s0:s1].reshape(T, nh, dk)
+            v_all = p_all[:, s1:s2].reshape(T, nh, dv)
+            alpha_raw = p_all[:, s2:s3]
+            beta_raw = p_all[:, s3:s4]
+            gate_all = p_all[:, s4:s5].reshape(T, nh, dv)
+        else:
+            q_all = _proj(dn.w_q, h).reshape(T, nh, dk)
+            k_all = _proj(dn.w_k, h).reshape(T, nh, dk)
+            v_all = _proj(dn.w_v, h).reshape(T, nh, dv)
+            alpha_raw = _proj(dn.w_alpha, h)
+            beta_raw = _proj(dn.w_beta, h)
+            gate_all = _proj(dn.w_gate, h).reshape(T, nh, dv)
+
+        # Hoist sigmoid/SiLU outside token loop.
+        alpha_all = (np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(alpha_raw, -40.0, 40.0)))).astype(np.float32, copy=False)
+        beta_all = (np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(beta_raw, -40.0, 40.0)))).astype(np.float32, copy=False)
+        gate_silu_all = _silu(gate_all).astype(np.float32, copy=False)
 
         # Initialize or reuse O(1) per-layer recurrent state & conv1d buffer
         if ssm_states is not None:
@@ -1583,72 +1734,117 @@ class NexusEngine:
             and int(ssm_manager.cfg.d_k) == dk
             and int(ssm_manager.cfg.d_v) == dv
         )
-        out = np.empty((T, nh, dv), dtype=np.float32)
-        for t in range(T):
-            # Depthwise causal Conv1D + SiLU over concatenated [q, k, v]
-            cin = np.concatenate([q_all[t].ravel(), k_all[t].ravel(), v_all[t].ravel()]).astype(np.float32)
-            cstate_next = np.empty_like(cstate)
-            if dn.conv_width > 1:
-                cstate_next[:, :-1] = cstate[:, 1:]
-            cstate_next[:, -1] = cin
-            conv_out = _silu(np.sum(cstate_next * dn.conv_weight, axis=1))
-            q_t = conv_out[: nh * dk].reshape(nh, dk)
-            k_t = conv_out[nh * dk : 2 * nh * dk].reshape(nh, dk)
-            v_t = conv_out[2 * nh * dk :].reshape(nh, dv)
-            # L2-normalize q, k for DeltaNet stability
-            q_t = q_t / np.maximum(np.linalg.norm(q_t, axis=-1, keepdims=True), np.float32(1e-6))
-            k_t = k_t / np.maximum(np.linalg.norm(k_t, axis=-1, keepdims=True), np.float32(1e-6))
+        y_raw = np.empty((T, nh, dv), dtype=np.float32)
 
-            alpha_t = (np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(alpha_raw[t], -40.0, 40.0)))).astype(np.float32)
-            beta_t = (np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(beta_raw[t], -40.0, 40.0)))).astype(np.float32)
-            stepped = False
-            if use_mgr:
-                use_conv = (
-                    int(ssm_manager.cfg.conv_dim) == cdim
-                    and int(ssm_manager.cfg.conv_width) == dn.conv_width
-                )
-                try:
-                    rc = int(
-                        ssm_manager.step_deltanet(
-                            li,
-                            S,
-                            alpha_t,
-                            beta_t,
-                            k_t,
-                            v_t,
-                            conv_state=cstate if use_conv else None,
-                            conv_in=cin if use_conv else None,
-                        )
+        if not use_mgr and T > 1:
+            # Vectorized depthwise causal Conv1D + SiLU + L2-norm across all T tokens.
+            cin_all = np.concatenate(
+                [q_all.reshape(T, nh * dk), k_all.reshape(T, nh * dk), v_all.reshape(T, nh * dv)],
+                axis=1,
+            ).astype(np.float32, copy=False)
+            full_c = (
+                np.concatenate([cstate[:, 1:], cin_all.T], axis=1)
+                if dn.conv_width > 1
+                else cin_all.T
+            )
+            win = np.lib.stride_tricks.sliding_window_view(full_c, dn.conv_width, axis=1)  # [cdim, T, cw]
+            conv_all = _silu(np.sum(win * dn.conv_weight[:, None, :], axis=2).T).astype(np.float32, copy=False)
+            cstate[:] = full_c[:, -dn.conv_width:]
+            q_seq = conv_all[:, : nh * dk].reshape(T, nh, dk)
+            k_seq = conv_all[:, nh * dk : 2 * nh * dk].reshape(T, nh, dk)
+            v_seq = conv_all[:, 2 * nh * dk :].reshape(T, nh, dv)
+            q_seq = q_seq / np.maximum(np.linalg.norm(q_seq, axis=-1, keepdims=True), np.float32(1e-6))
+            k_seq = k_seq / np.maximum(np.linalg.norm(k_seq, axis=-1, keepdims=True), np.float32(1e-6))
+            for t in range(T):
+                a_t = alpha_all[t][:, None, None]
+                b_t = beta_all[t][:, None, None]
+                k_t = k_seq[t]
+                u_h = np.matmul(a_t * k_t[:, None, :], S)
+                w_h = b_t * (v_seq[t][:, None, :] - u_h)
+                S *= a_t
+                S += np.matmul(k_t[:, :, None], w_h)
+                y_raw[t] = np.matmul(q_seq[t][:, None, :], S)[:, 0, :]
+        else:
+            for t in range(T):
+                # Depthwise causal Conv1D + SiLU over concatenated [q, k, v]
+                cin = np.concatenate([q_all[t].ravel(), k_all[t].ravel(), v_all[t].ravel()]).astype(np.float32)
+                cstate_next = np.empty_like(cstate)
+                if dn.conv_width > 1:
+                    cstate_next[:, :-1] = cstate[:, 1:]
+                cstate_next[:, -1] = cin
+                conv_out = _silu(np.sum(cstate_next * dn.conv_weight, axis=1))
+                q_t = conv_out[: nh * dk].reshape(nh, dk)
+                k_t = conv_out[nh * dk : 2 * nh * dk].reshape(nh, dk)
+                v_t = conv_out[2 * nh * dk :].reshape(nh, dv)
+                q_t = q_t / np.maximum(np.linalg.norm(q_t, axis=-1, keepdims=True), np.float32(1e-6))
+                k_t = k_t / np.maximum(np.linalg.norm(k_t, axis=-1, keepdims=True), np.float32(1e-6))
+
+                alpha_t = alpha_all[t]
+                beta_t = beta_all[t]
+                stepped = False
+                if use_mgr:
+                    use_conv = (
+                        int(ssm_manager.cfg.conv_dim) == cdim
+                        and int(ssm_manager.cfg.conv_width) == dn.conv_width
                     )
-                    stepped = (rc == 0)
-                    if stepped and not use_conv:
-                        cstate[:] = cstate_next
-                except Exception:
-                    stepped = False
-            if not stepped:
-                cstate[:] = cstate_next
-                for hh in range(nh):
-                    u_h = (alpha_t[hh] * k_t[hh]) @ S[hh]
-                    w_h = beta_t[hh] * (v_t[hh] - u_h)
-                    S[hh] = alpha_t[hh] * S[hh] + np.outer(k_t[hh], w_h)
-            for hh in range(nh):
-                y_h = q_t[hh] @ S[hh]
-                out[t, hh] = _rms_norm(y_h, dn.norm, self.rms_eps) * _silu(gate_all[t, hh])
+                    try:
+                        rc = int(
+                            ssm_manager.step_deltanet(
+                                li,
+                                S,
+                                alpha_t,
+                                beta_t,
+                                k_t,
+                                v_t,
+                                conv_state=cstate if use_conv else None,
+                                conv_in=cin if use_conv else None,
+                            )
+                        )
+                        stepped = (rc == 0)
+                        if stepped and not use_conv:
+                            cstate[:] = cstate_next
+                    except Exception:
+                        stepped = False
+                if not stepped:
+                    cstate[:] = cstate_next
+                    a_t = alpha_t[:, None, None]
+                    b_t = beta_t[:, None, None]
+                    u_h = np.matmul(a_t * k_t[:, None, :], S)
+                    w_h = b_t * (v_t[:, None, :] - u_h)
+                    S *= a_t
+                    S += np.matmul(k_t[:, :, None], w_h)
+                y_raw[t] = np.matmul(q_t[:, None, :], S)[:, 0, :]
 
-        return (out.reshape(T, nh * dv) @ dn.w_out.T).astype(np.float32, copy=False)
+        # Single batched RMSNorm call after token loop.
+        out = _rms_norm(y_raw.reshape(T * nh, dv), dn.norm, self.rms_eps).reshape(T, nh, dv) * gate_silu_all
+        return _proj(dn.w_out, out.reshape(T, nh * dv)).astype(np.float32, copy=False)
 
     def _run_moe_layer(self, moe: _MoEWeights, hf: np.ndarray) -> np.ndarray:
-        """Run sparse top-k Mixture-of-Experts FFN with optional native `QuantMatrix.moe_grouped_gemm`."""
-        T = int(hf.shape[0])
+        """Run sparse top-k Mixture-of-Experts FFN (QuantMatrix grouped or expert-grouped batched GEMM)."""
         logits = hf @ moe.router.T  # [T, E]
         logits = logits - np.max(logits, axis=-1, keepdims=True)
         probs = np.exp(np.clip(logits, -60.0, 0.0))
         probs /= np.maximum(np.sum(probs, axis=-1, keepdims=True), 1e-30)
-        k = max(1, min(int(moe.top_k), len(moe.experts_gate)))
-        top_idx = np.argsort(-probs, axis=-1)[:, :k].astype(np.int32)
-        top_w = np.take_along_axis(probs, top_idx, axis=-1).astype(np.float32)
+        n_exp = len(moe.experts_gate)
+        k = max(1, min(int(moe.top_k), n_exp))
+        if n_exp > 2 * k:
+            part = np.argpartition(-probs, kth=k - 1, axis=-1)[:, :k]
+            part_w = np.take_along_axis(probs, part, axis=-1)
+            ord_k = np.argsort(-part_w, axis=-1)
+            top_idx = np.take_along_axis(part, ord_k, axis=-1).astype(np.int32)
+            top_w = np.take_along_axis(part_w, ord_k, axis=-1).astype(np.float32)
+        else:
+            top_idx = np.argsort(-probs, axis=-1)[:, :k].astype(np.int32)
+            top_w = np.take_along_axis(probs, top_idx, axis=-1).astype(np.float32)
         if moe.norm_topk_prob:
             top_w /= np.maximum(np.sum(top_w, axis=-1, keepdims=True), np.float32(1e-9))
+
+        def _apply_exp(w: Any, x_in: np.ndarray) -> np.ndarray:
+            if isinstance(w, np.ndarray):
+                return x_in @ w.T
+            if callable(w):
+                return np.asarray(w(x_in), dtype=np.float32)
+            return np.asarray(w.gemm(x_in), dtype=np.float32)
 
         if moe.experts_gate and isinstance(moe.experts_gate[0], QuantMatrix):
             out = np.asarray(
@@ -1659,20 +1855,20 @@ class NexusEngine:
             )
         else:
             out = np.zeros_like(hf, dtype=np.float32)
-            for t in range(T):
-                xt = hf[t : t + 1]
-                for slot in range(k):
-                    eid = int(top_idx[t, slot])
-                    wt = top_w[t, slot]
-                    g = xt @ moe.experts_gate[eid].T
-                    u = xt @ moe.experts_up[eid].T
-                    h_mid = swiglu_act_f32(g, u)
-                    out[t] += wt * (h_mid @ moe.experts_down[eid].T)[0]
+            for eid_val in np.unique(top_idx).tolist():
+                eid = int(eid_val)
+                tok_pos, slot_pos = np.nonzero(top_idx == eid)
+                xe = hf[tok_pos]
+                g = _apply_exp(moe.experts_gate[eid], xe)
+                u = _apply_exp(moe.experts_up[eid], xe)
+                h_mid = swiglu_act_f32(g, u)
+                ye = _apply_exp(moe.experts_down[eid], h_mid)
+                out[tok_pos] += top_w[tok_pos, slot_pos, None] * ye
 
         if moe.shared_gate is not None and moe.shared_up is not None and moe.shared_down is not None:
-            sg = hf @ moe.shared_gate.T
-            su = hf @ moe.shared_up.T
-            out = out + (swiglu_act_f32(sg, su) @ moe.shared_down.T)
+            sg = _apply_exp(moe.shared_gate, hf)
+            su = _apply_exp(moe.shared_up, hf)
+            out = out + _apply_exp(moe.shared_down, swiglu_act_f32(sg, su))
         return out.astype(np.float32, copy=False)
 
     def _run_graph_hidden(
@@ -1760,34 +1956,72 @@ class NexusEngine:
                         pos_offset=pos_offset,
                         causal=True,
                     )
+                    scale = np.float32(1.0 / np.sqrt(float(self.head_dim)))
+                    attn_out_h = np.zeros_like(q_h)
+                    can_group = self.num_kv_heads > 0 and (self.num_heads % self.num_kv_heads) == 0
+                    g_rep = (self.num_heads // self.num_kv_heads) if can_group else 1
+
+                    def _sparse_attend_vec(q_pos_h: np.ndarray, k_sel: np.ndarray, v_sel: np.ndarray) -> np.ndarray:
+                        if can_group:
+                            q_g = q_pos_h.reshape(self.num_kv_heads, g_rep, self.head_dim)
+                            sc_g = np.matmul(q_g, np.swapaxes(k_sel, -1, -2)) * scale
+                            sc_g -= np.max(sc_g, axis=-1, keepdims=True)
+                            w_g = np.exp(np.clip(sc_g, -80.0, 0.0))
+                            w_g /= np.maximum(np.sum(w_g, axis=-1, keepdims=True), np.float32(1e-30))
+                            return np.matmul(w_g, v_sel).reshape(self.num_heads, self.head_dim)
+                        out_p = np.zeros_like(q_pos_h)
+                        for hh in range(self.num_heads):
+                            kvh = (hh * self.num_kv_heads) // max(1, self.num_heads)
+                            sc_vec = (k_sel[kvh] @ q_pos_h[hh]) * scale
+                            sc_vec -= np.max(sc_vec)
+                            w_vec = np.exp(np.clip(sc_vec, -80.0, 0.0))
+                            w_vec /= np.maximum(np.sum(w_vec), np.float32(1e-30))
+                            out_p[hh] = w_vec @ v_sel[kvh]
+                        return out_p
+
                     if kv_caches is not None and li < len(kv_caches):
                         kv = kv_caches[li]
                         kv.append(k_h, v_h)
-                        if hasattr(kv, "materialize_kv"):
-                            k_full, v_full = kv.materialize_kv()
+                        if T == 1:
+                            cnt0 = int(sel_cnt[0])
+                            if cnt0 > 0:
+                                idxs0 = sel_idx[0, :cnt0]
+                                idxs0 = idxs0[(idxs0 >= 0) & (idxs0 < kv.num_tokens)]
+                                if idxs0.size > 0:
+                                    if hasattr(kv, "gather_kv"):
+                                        k_sel0, v_sel0 = kv.gather_kv(idxs0)
+                                    else:
+                                        kf0, vf0 = kv.materialize_kv()
+                                        k_sel0, v_sel0 = kf0[:, idxs0, :], vf0[:, idxs0, :]
+                                    attn_out_h[:, 0, :] = _sparse_attend_vec(q_h[:, 0, :], k_sel0, v_sel0)
                         else:
-                            k_full, v_full = k_h, v_h
+                            if hasattr(kv, "materialize_kv"):
+                                k_full, v_full = kv.materialize_kv()
+                            else:
+                                k_full, v_full = k_h, v_h
+                            for qi_pos in range(T):
+                                cnt = int(sel_cnt[qi_pos])
+                                if cnt <= 0:
+                                    continue
+                                idxs = sel_idx[qi_pos, :cnt]
+                                idxs = idxs[(idxs >= 0) & (idxs < k_full.shape[1])]
+                                if idxs.size == 0:
+                                    continue
+                                attn_out_h[:, qi_pos, :] = _sparse_attend_vec(
+                                    q_h[:, qi_pos, :], k_full[:, idxs, :], v_full[:, idxs, :]
+                                )
                     else:
-                        k_full, v_full = k_h, v_h
-                    scale = np.float32(1.0 / np.sqrt(float(self.head_dim)))
-                    attn_out_h = np.zeros_like(q_h)
-                    for qi_pos in range(T):
-                        cnt = int(sel_cnt[qi_pos])
-                        if cnt <= 0:
-                            continue
-                        idxs = sel_idx[qi_pos, :cnt]
-                        idxs = idxs[(idxs >= 0) & (idxs < k_full.shape[1])]
-                        if idxs.size == 0:
-                            continue
-                        for hh in range(self.num_heads):
-                            kvh = (hh * self.num_kv_heads) // max(1, self.num_heads)
-                            ks = k_full[kvh, idxs]
-                            vs = v_full[kvh, idxs]
-                            sc_vec = (ks @ q_h[hh, qi_pos]) * scale
-                            sc_vec -= np.max(sc_vec)
-                            w_vec = np.exp(np.clip(sc_vec, -80.0, 0.0))
-                            w_vec /= np.maximum(np.sum(w_vec), 1e-30)
-                            attn_out_h[hh, qi_pos] = w_vec @ vs
+                        for qi_pos in range(T):
+                            cnt = int(sel_cnt[qi_pos])
+                            if cnt <= 0:
+                                continue
+                            idxs = sel_idx[qi_pos, :cnt]
+                            idxs = idxs[(idxs >= 0) & (idxs < k_h.shape[1])]
+                            if idxs.size == 0:
+                                continue
+                            attn_out_h[:, qi_pos, :] = _sparse_attend_vec(
+                                q_h[:, qi_pos, :], k_h[:, idxs, :], v_h[:, idxs, :]
+                            )
                 elif kv_caches is not None and li < len(kv_caches):
                     kv = kv_caches[li]
                     kv.append(k_h, v_h)
@@ -1800,21 +2034,33 @@ class NexusEngine:
                     )
                 else:
                     scale = np.float32(1.0 / np.sqrt(float(self.head_dim)))
-                    attn_out_h = np.zeros_like(q_h)
                     mask = self._causal_mask_cache.get(T)
                     if mask is None:
                         mask = np.triu(np.ones((T, T), dtype=bool), k=1)
                         if len(self._causal_mask_cache) >= 64:
                             self._causal_mask_cache.clear()
                         self._causal_mask_cache[T] = mask
-                    for hh in range(self.num_heads):
-                        kvh = (hh * self.num_kv_heads) // max(1, self.num_heads) if self.num_kv_heads > 0 else 0
-                        scores = (q_h[hh] @ k_h[kvh].T) * scale
-                        scores = np.where(mask, np.float32(-1e9), scores)
+                    if self.num_kv_heads > 0 and (self.num_heads % self.num_kv_heads) == 0:
+                        g_rep = self.num_heads // self.num_kv_heads
+                        q_g = q_h.reshape(self.num_kv_heads, g_rep, T, self.head_dim)
+                        k_g = k_h[:, None, :, :]
+                        v_g = v_h[:, None, :, :]
+                        scores = np.matmul(q_g, np.swapaxes(k_g, -1, -2)) * scale
+                        scores = np.where(mask[None, None, :, :], np.float32(-1e9), scores)
                         scores -= np.max(scores, axis=-1, keepdims=True)
                         w = np.exp(np.clip(scores, -80.0, 0.0))
-                        w /= np.maximum(np.sum(w, axis=-1, keepdims=True), 1e-30)
-                        attn_out_h[hh] = w @ v_h[kvh]
+                        w /= np.maximum(np.sum(w, axis=-1, keepdims=True), np.float32(1e-30))
+                        attn_out_h = np.matmul(w, v_g).reshape(self.num_heads, T, self.head_dim)
+                    else:
+                        attn_out_h = np.zeros_like(q_h)
+                        for hh in range(self.num_heads):
+                            kvh = (hh * self.num_kv_heads) // max(1, self.num_heads) if self.num_kv_heads > 0 else 0
+                            scores = (q_h[hh] @ k_h[kvh].T) * scale
+                            scores = np.where(mask, np.float32(-1e9), scores)
+                            scores -= np.max(scores, axis=-1, keepdims=True)
+                            w = np.exp(np.clip(scores, -80.0, 0.0))
+                            w /= np.maximum(np.sum(w, axis=-1, keepdims=True), 1e-30)
+                            attn_out_h[hh] = w @ v_h[kvh]
 
                 attn_flat = np.transpose(attn_out_h, (1, 0, 2)).reshape(T, -1)
                 attn_sub = layer.w_o(attn_flat)
@@ -1929,8 +2175,7 @@ class NexusEngine:
         _prec_low = str(self.precision or "auto").strip().lower()
         if self._lm_head is not None and (
             _prec_low == "fp32"
-            or self._lm_head._q_mat is not None
-            or self._lm_head._q2_mat is not None
+            or self._lm_head.is_quantized
             or bool(getattr(self._lm_head, "_loras", None))
         ):
             return np.asarray(self._lm_head(h), dtype=np.float32)
@@ -2155,6 +2400,7 @@ class NexusEngine:
         quality: str = "auto",
         guard_recovery: str = "stop",
         ssm_manager: Optional[Any] = None,
+        quant_draft: Any = None,
     ) -> NexusSession:
         q_mode = str(quality or self.quality or "auto").strip().lower()
         eff_kv_mode = kv_mode or self.kv_mode
@@ -2175,6 +2421,7 @@ class NexusEngine:
             ram_pages=int(ram_pages or self.ram_pages),
             guard_recovery=guard_recovery,
             ssm_manager=ssm_manager,
+            quant_draft=quant_draft,
         )
 
     def generate(
@@ -2237,10 +2484,13 @@ class NexusEngine:
             "num_heads": self.num_heads,
             "num_kv_heads": self.num_kv_heads,
             "precision": self.precision,
+            "outlier_pct": self.outlier_pct,
             "kv_mode": self.kv_mode,
             "kv_eps_mass": self.kv_eps_mass,
             "sparse_tau": self.sparse_tau,
             "quality": self.quality,
+            "quant_draft_enabled": bool(self._quant_shadow_graph is not None or self.quant_draft_precision is not None),
+            "quant_draft_precision": self.quant_draft_precision,
             "is_module_backed": self.is_module_backed,
             "has_certified_head": self._lm_head_x12 is not None,
             "has_lazy_ple": self.ple_store is not None,
@@ -2289,12 +2539,22 @@ class NexusEngine:
         if self._lm_head is not None:
             _free_nx_mat(getattr(self._lm_head, "_nx_mat", None))
             self._lm_head._nx_mat = None
+            if hasattr(self._lm_head, "_nxqh_mat"):
+                self._lm_head._nxqh_mat = None
         for layer in self._layers:
             for attr in ("w_q", "w_k", "w_v", "w_o", "w_gate", "w_up", "w_down"):
                 lin = getattr(layer, attr, None)
                 if lin is not None:
                     _free_nx_mat(getattr(lin, "_nx_mat", None))
                     lin._nx_mat = None
+                    if hasattr(lin, "_nxqh_mat"):
+                        lin._nxqh_mat = None
+        if self._quant_shadow_graph is not None and hasattr(self._quant_shadow_graph, "close"):
+            try:
+                self._quant_shadow_graph.close()
+            except Exception:
+                pass
+            self._quant_shadow_graph = None
         if self.ple_store is not None and hasattr(self.ple_store, "close"):
             try:
                 self.ple_store.close()
@@ -2323,6 +2583,7 @@ class NexusSession:
         ram_pages: int = 0,
         guard_recovery: str = "stop",
         ssm_manager: Optional[Any] = None,
+        quant_draft: Any = None,
     ) -> None:
         self.engine = engine
         self.kv_mode = str(kv_mode)
@@ -2335,6 +2596,38 @@ class NexusSession:
         self._owns_disk_ctx: bool = False
         self.ram_pages = int(ram_pages)
         self.ssm_manager = ssm_manager
+        self.quant_drafter: Any = None
+        self._owns_quant_drafter: bool = False
+
+        # Build strictly session-isolated quant drafter (sharing only immutable shadow weights).
+        if quant_draft is not False and engine._layers:
+            from .core.quant_spec import NexusLosslessQuantDrafter, QuantDraftConfig
+
+            if isinstance(quant_draft, NexusLosslessQuantDrafter):
+                self.quant_drafter = quant_draft
+                self._owns_quant_drafter = False
+            else:
+                qd_prec: Optional[str] = None
+                if quant_draft is True:
+                    qd_prec = engine.quant_draft_precision or "nxq2_h"
+                elif isinstance(quant_draft, str) and quant_draft.strip().lower() not in ("", "none", "false", "off"):
+                    qd_prec = quant_draft.strip().lower()
+                elif quant_draft is None and (engine._quant_shadow_graph is not None or engine.quant_draft_precision is not None):
+                    qd_prec = engine.quant_draft_precision or "nxq2_h"
+                if qd_prec is not None:
+                    shared_sg = engine._quant_shadow_graph
+                    if shared_sg is not None and shared_sg.config.precision == qd_prec:
+                        self.quant_drafter = NexusLosslessQuantDrafter.from_engine(
+                            engine, config=shared_sg.config, shadow_graph=shared_sg
+                        )
+                    else:
+                        cfg = QuantDraftConfig(
+                            precision=qd_prec,
+                            outlier_pct=engine.quant_draft_outlier_pct,
+                            draft_k=engine.quant_draft_k,
+                        )
+                        self.quant_drafter = NexusLosslessQuantDrafter.from_engine(engine, config=cfg)
+                    self._owns_quant_drafter = True
 
         # Inject engine's real embedding table into NexusSpecEngine's EAGLE drafter!
         embed_fn = None
@@ -2384,6 +2677,7 @@ class NexusSession:
             embed_lookup_fn=embed_fn,
             has_recurrent_state=has_ssm,
             ssm_manager=ssm_manager,
+            self_drafter=self.quant_drafter,
         )
         self.ngram_k4v = self.spec_engine.ngram_k4v
         self.spec_router = self.spec_engine.spec_router
@@ -2470,7 +2764,13 @@ class NexusSession:
         return adapters
 
     def close(self) -> None:
-        """Release any disk-backed KV handles owned by this session."""
+        """Release any disk-backed KV and owned quant-drafter handles owned by this session."""
+        if self._owns_quant_drafter and self.quant_drafter is not None:
+            try:
+                self.quant_drafter.close()
+            finally:
+                self.quant_drafter = None
+                self._owns_quant_drafter = False
         if self._owns_disk_ctx and self._disk_ctx is not None:
             try:
                 self._disk_ctx.close()
@@ -2871,10 +3171,7 @@ class NexusSession:
 
         use_kv = (not self.engine.is_module_backed) and (self.engine.num_layers > 0)
         _prec_low = str(self.engine.precision or "auto").strip().lower()
-        _lm_is_quant = (
-            self.engine._lm_head is not None
-            and (self.engine._lm_head._q_mat is not None or self.engine._lm_head._q2_mat is not None)
-        )
+        _lm_is_quant = self.engine._lm_head is not None and self.engine._lm_head.is_quantized
         use_cert_head = (
             use_kv
             and temperature <= 0.0
@@ -3034,6 +3331,19 @@ class NexusSession:
                         draft = sam_cand[:k_lim]
                         _strat = "sam"
                         arm_name = "sam"
+                    elif sam_mlen >= 4 and sam_cand:
+                        draft = self.spec_engine._validate_sam_continuation(seq_tail, sam_cand[:k_lim], k_lim)
+                        _strat = "sam"
+                        arm_name = "sam"
+                    elif self.quant_drafter is not None:
+                        try:
+                            sd_prop = self.quant_drafter.draft(full_ctx, k_lim, temperature=0.0)
+                            draft = [int(t) for t in sd_prop.tokens[:k_lim]]
+                            _strat = "quant_draft"
+                            arm_name = ""
+                        except Exception:
+                            draft = []
+                            _strat = "none"
                     elif sam_cand:
                         draft = self.spec_engine._validate_sam_continuation(seq_tail, sam_cand[:k_lim], k_lim)
                         _strat = "sam"
@@ -3109,6 +3419,7 @@ class NexusSession:
                         emitted_len=max(1, emitted_cnt),
                         accepted_len=accepted,
                         verify_ms=tv_ms,
+                        draft_ms=td_ms if _strat == "quant_draft" else 0.0,
                         verify_calls=verify_calls_s,
                     )
                     if arm_name:

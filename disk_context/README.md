@@ -1,6 +1,8 @@
-# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v44.0 SINGULARITY)
+# `disk_context` — Standalone Zero-RAM Disk Context Offloader (NEXUS v45.0 HYPERNOVA)
 
-> **v44.0 SINGULARITY (`44.0.0`) Note:** Escaped `%` → `%%` in `disk_context/cli.py` argparse `help=` strings (fixes Python 3.14 `argparse._check_help` crash), bumped CLI version to `44.0.0` / `SINGULARITY`, and paired with `PrefixStableCompactor` (independent per-block `<system-reminder>` caps + deterministic query-independent tool ranking) and native frontier hybrid `NexusEngine`. `python -m disk_context verify` passed **`29/29`** checks on v44.0.
+> **v45.0 HYPERNOVA (`45.0.0`) Note:** Added block-32 FWHT + Lloyd-Max KV modes **`nxq4_kv`** (`mode_id=8`, `CODEC_NXQ4_H=21`, **`7.044×` vs FP32 / `3.522×` vs BF16, `attn_cos=0.995044`**) and **`nxq2_kv`** (`mode_id=9`, `CODEC_NXQ2_H=22`, **`12.584×` vs FP32 / `6.292×` vs BF16, `attn_cos=0.937203`**) with aliases `fwht_nxq4`/`fwht_nxq2`, exact per-head `r_quant` certified pruning, and `tiered_nxq{4,2}_kv` presets. Bumped `disk_context/cli.py` to `45.0.0` (all `%` escaped as `%%`). `python -m disk_context verify` passed **`29/29`** checks on v45.0.
+
+> **v44.0 SINGULARITY (`44.0.0`) Note:** Escaped `%` → `%%` in `disk_context/cli.py` argparse `help=` strings (fixes Python 3.14 `argparse._check_help` crash), and paired with `PrefixStableCompactor` and native frontier hybrid `NexusEngine`.
 
 > **v43.0 SUPERNOVA (`43.0.0`) Note:** `disk_context` pairs with the 11th base native TU `AsyncLayerStreamer` (`NXLS4300`, double-buffered NVMe layer streaming with real `NXAR v9` lossless + CRC32 tamper detection), `UniversalPrefillEngine` (exact prefix skip + bounded-RAM chunked prefill), and `ElasticModelHypervisor` (`7.938×` oversub / `11.094×` wave `Q4_0_4X4`; `5.519×` oversub / `12.681×` wave `FP32` `KL=0.0`).
 

@@ -268,6 +268,19 @@ int32_t ggml_nexus_try_mul_mat(
     float* y_f32
 );
 
+int32_t ggml_nexus_try_mul_mat_nxq(
+    int32_t ggml_w_type,
+    const void* w_data,
+    uint32_t N,
+    uint32_t K,
+    const float* x_f32,
+    uint32_t M,
+    int32_t x_is_rotated,
+    const NexusSparseOutliers* outliers_or_null,
+    const float* x_unrot_or_null,
+    float* y_f32
+);
+
 int32_t ggml_nexus_try_mul_mat_id(
     int32_t ggml_w_type,
     const void* w_3d,

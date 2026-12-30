@@ -49,6 +49,8 @@ from .codecs import (
     MODE_INT8,
     MODE_K8V4,
     MODE_MLA_LATENT_BF16,
+    MODE_NXQ2_KV,
+    MODE_NXQ4_KV,
     MODE_TO_ID,
     PROFILE_BALANCED,
     PROFILE_FAST,
@@ -69,6 +71,7 @@ from .codecs import (
     encode_kv_page,
     encode_mla_latent_page,
     f32_to_bf16_u16,
+    normalize_kv_mode,
 )
 from .lba_vault import LbaKvVault, PageRecord
 from .radix_tree import DiskPrefixRadixTree, PrefixMatch
@@ -502,6 +505,7 @@ class DiskContextConfig:
     mla_rope_dim: int = 0
 
     def __post_init__(self) -> None:
+        self.kv_mode = normalize_kv_mode(self.kv_mode)
         if self.kv_mode not in VALID_MODES:
             raise ValueError(f"Invalid kv_mode {self.kv_mode!r}; choose from {VALID_MODES}")
         if self.metadata_tier not in ("ram", "disk_mmap"):
@@ -627,6 +631,34 @@ class DiskContextConfig:
         base = cls(
             vault_dir=vault_dir,
             kv_mode=MODE_FWHT_Q4,
+            ram_pages=16,
+            l2_budget_mb=32.0,
+            eps_mass=1e-3,
+            use_cert_prune=True,
+            compression_profile=PROFILE_BALANCED,
+        )
+        return replace(base, **kwargs) if kwargs else base
+
+    @classmethod
+    def tiered_nxq4_kv(cls, vault_dir: Optional[str | Path] = None, **kwargs: Any) -> DiskContextConfig:
+        """High-density Rademacher+FWHT-32 NXQ4_H (4.5 bpw) tiered cache with certified pruning."""
+        base = cls(
+            vault_dir=vault_dir,
+            kv_mode=MODE_NXQ4_KV,
+            ram_pages=16,
+            l2_budget_mb=32.0,
+            eps_mass=1e-3,
+            use_cert_prune=True,
+            compression_profile=PROFILE_BALANCED,
+        )
+        return replace(base, **kwargs) if kwargs else base
+
+    @classmethod
+    def tiered_nxq2_kv(cls, vault_dir: Optional[str | Path] = None, **kwargs: Any) -> DiskContextConfig:
+        """Ultra-dense Rademacher+FWHT-32 NXQ2_H (2.5 bpw) tiered cache with certified pruning."""
+        base = cls(
+            vault_dir=vault_dir,
+            kv_mode=MODE_NXQ2_KV,
             ram_pages=16,
             l2_budget_mb=32.0,
             eps_mass=1e-3,
@@ -2551,7 +2583,7 @@ class DiskContextStore:
                 expected_crc32=None,
             )
             stats = compute_kv_page_stats(k_f32, r_quant=np.zeros(self.num_kv_heads, dtype=np.float32))
-            if frame.mode in (MODE_FWHT_Q4, MODE_K8V4, MODE_INT8, MODE_FP16):
+            if frame.mode in (MODE_FWHT_Q4, MODE_K8V4, MODE_INT8, MODE_FP16, MODE_NXQ4_KV, MODE_NXQ2_KV):
                 stats["r_eff"] = stats["r_sphere"]
             start_tok = self._num_tokens
             self._meta.push(

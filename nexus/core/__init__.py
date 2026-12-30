@@ -21,6 +21,11 @@ from .planner import (
     sigma_nx_phase,
     solve_tier_lp,
 )
+from .quant_spec import (
+    NexusLosslessQuantDrafter,
+    QuantDraftConfig,
+    QuantShadowGraph,
+)
 from .ngram_k4v import NEXUS_TREE_SRC_NGRAM_K4V, NgramMapK4VDrafter
 from .sam_drafter import SuffixAutomatonDrafter
 from .spec_router import (
@@ -75,9 +80,12 @@ __all__ = [
     "NEXUS_SSM_RC_SINGULAR_ALPHA",
     "NEXUS_TREE_SRC_NGRAM_K4V",
     "NexusInfinityRegistry",
+    "NexusLosslessQuantDrafter",
     "NgramMapK4VDrafter",
     "OmniPlanner",
     "OnlineEagleMicroDrafter",
+    "QuantDraftConfig",
+    "QuantShadowGraph",
     "RouterDecision",
     "SigmaNxAdvice",
     "SpecRouterConfig",

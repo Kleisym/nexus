@@ -1103,6 +1103,122 @@ bool test_5_fallback_contract() {
     return true;
 }
 
+/* ============================================================================
+ * Test 6: NEXUS v45.0 HYPERNOVA NXQ4_H / NXQ2_H Dense + CSR Outliers + Fallback
+ * ============================================================================ */
+bool test_6_nxq_h_dense_and_outliers() {
+    std::mt19937 rng(4501u);
+    std::normal_distribution<float> dist(0.0f, 0.15f);
+
+    const uint32_t N = 64u, K = 256u, M = 5u;
+    std::vector<float> w_f32(static_cast<size_t>(N) * K);
+    std::vector<float> x_f32(static_cast<size_t>(M) * K);
+    for (auto& v : w_f32) v = dist(rng);
+    for (auto& v : x_f32) v = dist(rng);
+
+    // Inject heavy-tailed 50x outliers (~0.5% of entries).
+    const size_t total = w_f32.size();
+    const size_t step = 200u;
+    for (size_t i = 17u; i < total; i += step) {
+        w_f32[i] = ((i / step) & 1u) ? 7.5f : -7.5f;
+    }
+
+    std::vector<float> y_orig(static_cast<size_t>(M) * N, 0.0f);
+    ref_matmul_f32(w_f32.data(), N, K, x_f32.data(), M, y_orig.data());
+
+    std::vector<float> x_rot(x_f32.size(), 0.0f);
+    CHECK_TRUE(nexus_fwht32_f32(x_f32.data(), M * (K / 32u), x_rot.data()) == NEXUS_NXQ_OK, "fwht32 x");
+
+    struct NxqCase { int32_t dt; const char* name; uint32_t block_bytes; double min_dense_cos; double min_csr_cos; };
+    const NxqCase cases[] = {
+        { NEXUS_GGML_TYPE_NXQ4_H, "NXQ4_H", 18u, 0.9900, 0.9990 },
+        { NEXUS_GGML_TYPE_NXQ2_H, "NXQ2_H", 10u, 0.9200, 0.9900 },
+    };
+
+    for (const auto& c : cases) {
+        CHECK_TRUE(ggml_nexus_supports_type(c.dt) == 1, "supports_type(%s) != 1", c.name);
+        CHECK_TRUE(nexus_quant_row_bytes(c.dt, K) == static_cast<uint64_t>(K / 32u) * c.block_bytes,
+                   "row_bytes(%s)", c.name);
+
+        // Dense pack/dequant/mul_mat/graph check.
+        std::vector<uint8_t> w_q;
+        std::vector<float> w_dq;
+        CHECK_TRUE(pack_weight(c.dt, w_f32, N, K, w_q), "pack_weight(%s)", c.name);
+        CHECK_TRUE(dequant_weight(c.dt, w_q, N, K, w_dq), "dequant_weight(%s)", c.name);
+
+        std::vector<float> y_dq_ref(y_orig.size(), 0.0f), y_mm(y_orig.size(), 0.0f), y_graph(y_orig.size(), 0.0f);
+        ref_matmul_f32(w_dq.data(), N, K, x_f32.data(), M, y_dq_ref.data());
+        CHECK_TRUE(ggml_nexus_try_mul_mat(c.dt, w_q.data(), N, K, x_f32.data(), M, y_mm.data()) == 1,
+                   "try_mul_mat(%s)", c.name);
+        CHECK_TRUE(cosine_sim(y_mm, y_dq_ref) >= c.min_dense_cos,
+                   "dense cos(%s)=%.6f < %.4f", c.name, cosine_sim(y_mm, y_dq_ref), c.min_dense_cos);
+
+        NexusGgmlTensorDesc t_w = make_leaf(c.dt, K, N, 1, 1, w_q.data());
+        NexusGgmlTensorDesc t_x = make_leaf(NEXUS_GGML_TYPE_F32, K, M, 1, 1, x_f32.data());
+        NexusGgmlTensorDesc t_y = make_leaf(NEXUS_GGML_TYPE_F32, N, M, 1, 1, y_graph.data());
+        t_y.op = NEXUS_GGML_OP_MUL_MAT; t_y.src[0] = &t_w; t_y.src[1] = &t_x;
+        const NexusGgmlTensorDesc* nodes[] = { &t_y };
+        NexusGgmlGraphDesc g{ nodes, 1u, 0u };
+        NexusGgmlPlanStats st{};
+        CHECK_TRUE(ggml_nexus_graph_compute_plan(&g, nullptr, &st) == 1 && st.mul_mat_ops == 1u,
+                   "plan(%s)", c.name);
+        CHECK_TRUE(max_abs_diff(y_graph, y_mm) < 1e-5f, "plan(%s) != direct", c.name);
+
+        // CSR outlier extraction (F32 & F16) + rotated/unrotated epilogue check.
+        const uint32_t max_nnz = static_cast<uint32_t>((total + 199u) / 200u);
+        for (uint32_t vt : { NEXUS_NXQ_OUTLIER_VAL_F32, NEXUS_NXQ_OUTLIER_VAL_F16 }) {
+            std::vector<uint32_t> row_ptr(N + 1u, 0u), col_idx(max_nnz, 0u);
+            std::vector<float> val_f32(max_nnz, 0.0f), bulk(w_f32.size(), 0.0f);
+            std::vector<uint16_t> val_f16(max_nnz, 0u);
+            uint32_t nnz = 0u;
+            void* val_ptr = (vt == NEXUS_NXQ_OUTLIER_VAL_F32) ? static_cast<void*>(val_f32.data()) : static_cast<void*>(val_f16.data());
+            CHECK_TRUE(nexus_nxq_extract_outliers_csr_f32(
+                w_f32.data(), N, K, 4.0f, vt, max_nnz,
+                row_ptr.data(), col_idx.data(), val_ptr, &nnz, bulk.data()) == NEXUS_NXQ_OK,
+                "extract csr %s vt=%u", c.name, vt);
+            CHECK_TRUE(nnz > 0u, "extract csr nnz==0");
+
+            std::vector<uint8_t> bulk_q;
+            CHECK_TRUE(pack_weight(c.dt, bulk, N, K, bulk_q), "pack bulk %s", c.name);
+
+            NexusSparseOutliers csr{};
+            csr.rows = N; csr.cols = K; csr.nnz = nnz; csr.val_type = vt;
+            csr.row_ptr = row_ptr.data(); csr.col_idx = col_idx.data();
+            csr.val_f32 = (vt == NEXUS_NXQ_OUTLIER_VAL_F32) ? val_f32.data() : nullptr;
+            csr.val_f16 = (vt == NEXUS_NXQ_OUTLIER_VAL_F16) ? val_f16.data() : nullptr;
+
+            std::vector<float> y_unrot(y_orig.size(), 0.0f), y_rot_auto(y_orig.size(), 0.0f);
+            CHECK_TRUE(ggml_nexus_try_mul_mat_nxq(c.dt, bulk_q.data(), N, K, x_f32.data(), M, 0, &csr, nullptr, y_unrot.data()) == 1,
+                       "try_mul_mat_nxq unrot %s vt=%u", c.name, vt);
+            CHECK_TRUE(ggml_nexus_try_mul_mat_nxq(c.dt, bulk_q.data(), N, K, x_rot.data(), M, 1, &csr, nullptr, y_rot_auto.data()) == 1,
+                       "try_mul_mat_nxq rot_auto %s vt=%u", c.name, vt);
+            const double cos_u = cosine_sim(y_unrot, y_orig);
+            const double cos_r = cosine_sim(y_rot_auto, y_orig);
+            CHECK_TRUE(cos_u >= c.min_csr_cos, "%s vt=%u unrot cos=%.6f < %.4f", c.name, vt, cos_u, c.min_csr_cos);
+            CHECK_TRUE(cos_r >= c.min_csr_cos, "%s vt=%u rot_auto cos=%.6f < %.4f", c.name, vt, cos_r, c.min_csr_cos);
+            CHECK_TRUE(cosine_sim(y_unrot, y_rot_auto) > 0.9999, "%s vt=%u unrot != rot_auto", c.name, vt);
+        }
+
+        // Unaligned K=48 fallback must return 0.
+        CHECK_TRUE(ggml_nexus_try_mul_mat_nxq(c.dt, w_q.data(), 4u, 48u, x_f32.data(), 1u, 0, nullptr, nullptr, y_mm.data()) == 0,
+                   "try_mul_mat_nxq(%s) K=48 != 0", c.name);
+        CHECK_TRUE(ggml_nexus_try_mul_mat(c.dt, w_q.data(), 4u, 48u, x_f32.data(), 1u, y_mm.data()) == 0,
+                   "try_mul_mat(%s) K=48 != 0", c.name);
+        NexusGgmlTensorDesc t_wu = make_leaf(c.dt, 48, 4, 1, 1, w_q.data());
+        NexusGgmlTensorDesc t_xu = make_leaf(NEXUS_GGML_TYPE_F32, 48, 1, 1, 1, x_f32.data());
+        NexusGgmlTensorDesc t_yu = make_leaf(NEXUS_GGML_TYPE_F32, 4, 1, 1, 1, y_mm.data());
+        t_yu.op = NEXUS_GGML_OP_MUL_MAT; t_yu.src[0] = &t_wu; t_yu.src[1] = &t_xu;
+        CHECK_TRUE(ggml_nexus_supports_op_desc(&t_yu, nullptr) == 0, "supports_op_desc(%s) K=48 != 0", c.name);
+    }
+
+    // Wrong type passed to try_mul_mat_nxq must return 0 cleanly.
+    CHECK_TRUE(ggml_nexus_try_mul_mat_nxq(NEXUS_GGML_TYPE_Q4_0, x_f32.data(), 4u, 32u, x_f32.data(), 1u, 0, nullptr, nullptr, y_orig.data()) == 0,
+               "try_mul_mat_nxq(Q4_0) != 0");
+
+    std::printf("[PASS] Test 6: NXQ4_H / NXQ2_H dense + CSR outliers (F32/F16, x_is_rotated=0/1) + unaligned K fallback\n");
+    return true;
+}
+
 } /* namespace */
 
 int main() {
@@ -1111,6 +1227,7 @@ int main() {
     if (!test_3_certified_head_and_sparse_ffn()) return 1;
     if (!test_4_disk_kv_and_mla_1m_tokens()) return 1;
     if (!test_5_fallback_contract()) return 1;
+    if (!test_6_nxq_h_dense_and_outliers()) return 1;
     std::printf("ALL GGML NEXUS INTEGRATION TESTS PASSED.\n");
     return 0;
 }

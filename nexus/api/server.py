@@ -1970,6 +1970,7 @@ def create_app(
     supercluster: Any = None,
     max_output_tokens: int | None = None,
     responses_dir: str | os.PathLike[str] | None = None,
+    enable_ui: bool = True,
 ) -> FastAPI:
     """Create a production model-agnostic FastAPI application for NEXUS (single or multi-model pool)."""
     from collections import OrderedDict
@@ -2028,6 +2029,10 @@ def create_app(
     app.state.pool = pool
     app.state.prefill_engine = prefill_engine
     app.state.supercluster = supercluster
+    app.state.active_resource_preset = None
+    app.state.active_resource_budget = None
+    app.state.active_resource_report = None
+    app.state.telemetry_history = deque(maxlen=120)
 
     @app.middleware("http")
     async def request_id_and_auth_middleware(request: Request, call_next):
@@ -4160,6 +4165,22 @@ def create_app(
                 headers={"Retry-After": "1"},
             )
 
+    from ..ui.routes import register_studio_routes
+
+    register_studio_routes(
+        app,
+        {
+            "started_at": started_at,
+            "counters": counters,
+            "ttft_samples_s": ttft_samples_s,
+            "itl_samples_s": itl_samples_s,
+            "percentile": _percentile,
+            "collect_runtime_telemetry": _collect_runtime_telemetry,
+            "collect_prefill_stats": _collect_prefill_stats,
+            "collect_supercluster_status": _collect_supercluster_status,
+        },
+        enable_ui=enable_ui,
+    )
     return app
 
 

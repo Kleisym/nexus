@@ -1,4 +1,54 @@
-# NEXUS v44.0 SINGULARITY + Nexter v6.0 OMEGA — Benchmarks
+# NEXUS v45.0 HYPERNOVA + Nexter v6.0 OMEGA — Benchmarks
+
+> [!NOTE]
+> **Zero fabricated, slept, or interpolated numbers.**
+> - **v45.0 HYPERNOVA (`45.0.0`)** cells come verbatim from [`bench/results/v45_hypernova.json`](bench/results/v45_hypernova.json) (`x86_64-AVX2+FMA`, `native_available=true`, `elapsed_s=68.75`, **`bench_15`: `"ok"`**, **`bench_16`: `"ok"`**, **`bench_17`: `"ok"`**, `zero_sleep.verified=true` across 16 AST-checked functions, `bit_flips=0`, `gpu_max_spill=0`, `vram_after_mb=0`).
+
+## How to Reproduce (`v45.0 HYPERNOVA`)
+
+```bash
+# Run v45.0 HYPERNOVA benchmark (bench_15 + bench_16 + bench_17) -> bench/results/v45_hypernova.json
+python bench/bench_universal_v45.py --output bench/results/v45_hypernova.json
+
+# CLI Live Quantization Lab
+python -m nexus.cli quant-compare --rows 64 --cols 256 --format table
+
+# Standalone verification suites
+pytest -v bench/test_universal_suite.py
+python -m disk_context verify
+python scripts/resource_limiter.py self-test
+```
+
+### `v45.0 HYPERNOVA` Verification Matrix
+
+- **Native C++20 (`MSVC 19.44.35227.0`, `AVX2+FMA+F16C`, 13 base + 3 ISA TUs = 16 unique):** `nexus_tests.exe` (**`ALL NEXUS NATIVE TESTS PASSED.`**, `Q4_0 cos=0.9931 vs NXQ4_H+0.5% F32=0.999737 / F16=0.999737`) and `ggml_nexus_integration_test.exe` (**`ALL GGML NEXUS INTEGRATION TESTS PASSED.`**, all 6 integration tests incl. `NXQ4_H`/`NXQ2_H` dense + CSR outliers + unaligned fallback).
+- **OpenCL 2.0 `Ellesmere` (`nexus-worker.exe --self-test`, `Part1..Part36`):** **`Result: PASS`**, all 14 new `Part35`–`Part36` kernels `private_mem_spill=0 B`, `vram_delta=0`, `vram_after=0` (`fwht_err=0.000001, inv_err=0.000000, f32_err=0.000002, bf16_err=0.003905, bf16_ulp=1`).
+- **`pytest -v bench/test_universal_suite.py` (`112` collected):** **`112 passed, 0 failed, 0 skipped` (`658.40 s`)** — including `test_28` (after W2's `ParetoRoute` fixes), `test_45`, `test_77`, and all new `test_103`–`test_112`.
+- **`python -m nexus.cli quant-compare --rows 64 --cols 256 --format table` (`164` outliers, `scale=15.0`):** `NXQ4_H (outlier lane)` **`28.44 dB` (`+12.79` vs `Q4_0`, `cos=0.99928`, `5.028 bpw`, `2.05 ms`)**; `NXQ4_H (no outlier)` **`21.50 dB` (`+5.84` vs `Q4_0`, `cos=0.99645`, `4.500 bpw`, `0.31 ms`)**; `NXQ2_H` **`12.81 dB` (`+11.08` vs `IQ2_XXS`, `cos=0.97426`, `2.500 bpw`, `0.21 ms`)**; `Q4_0` `15.65 dB` (`1.21 ms`); `IQ4_NL` `18.36 dB` (`3.10 ms`); `IQ2_XXS` `1.73 dB` (`4.18 ms`, numpy); `BF16` `55.36 dB` (`0.13 ms`).
+- **`python -m disk_context verify`:** **`29/29` checks passed** (exit 0); Python 3.13 `argparse` `%%` help check OK.
+- **`python scripts/resource_limiter.py self-test`:** **`11/11` checks passed** (exit 0, `warnings=[]`).
+
+### `bench_17_v45_hypernova_nxq_lossless_spec_and_fullstack` (`v45_hypernova.json`, `zero_sleep_verified=true`)
+
+- **Workload Q (`NXQ4_H` / `NXQ2_H` vs `Q4_0` / `IQ4_NL` / `IQ2_XXS`, `128×512`, 1% 15× outliers + OpenCL `Part35`/`36` + GGML):**
+  - `nxq4_sqnr_db`: **`28.6013 dB`** (**`+12.943 dB` vs `Q4_0`** `15.6584 dB`, `+10.326 dB` vs `IQ4_NL` `18.2754 dB`); `nxq4_no_outlier_sqnr_db`: **`21.4658 dB`**; `nxq2_sqnr_db`: **`13.1924 dB`** (`+11.447 dB` vs `IQ2_XXS` `1.7451 dB`).
+  - `ggml_bridge`: `rc=1`, **`max_abs_err=0.0`**, `nxq4_outlier_nnz=565`.
+  - `opencl_gpu` (`max_spill=0`, `vram_after_mb=0`): `nxq4_h` `M1=4.4969 ms`, `M8=0.9911 ms`, `M64=0.7061 ms` (all **`cos=1.0`**); `nxq2_h` `M1=0.7041 ms`, `M8=0.5665 ms`, `M64=0.4841 ms` (all **`cos=1.0`**).
+- **Workload R (`NexusLosslessQuantDrafter`, `FP32` target):** `certificate_mode="LOSSLESS_BIT_EXACT"`, `bit_flips=0`, **`kl_divergence=0.0`**, **`exact_match_rate=1.0`** (`nxq2_h`: `acc=0.0, tpv=1.0, draft=160.165 ms, verify=9.808 ms`; `nxq4_h`: `acc=0.0714, tpv=1.231, draft=118.384 ms, verify=8.699 ms` on random uncorrelated synthetic weights).
+- **Workload S (Nexter Kurtosis Routing, `fwht_nxq4` Wire & NXQ Disk-KV):**
+  - `wire_fwht_nxq4` `(8, 1024)`: **`7.05×` wire compression**, `cosine=0.996435`, `tamper_rejected=true`.
+  - `disk_kv`: `nxq4_kv` `18,608 B` (**`7.044×` vs FP32**, **`3.522×` vs BF16**, `attn_cosine=0.995044`); `nxq2_kv` `10,416 B` (**`12.584×` vs FP32**, **`6.292×` vs BF16**, `attn_cosine=0.937203`).
+  - `entropy_gate_routing`: `5.0 bpw → nxq4_h (4.5 bpw, HIGH_KURTOSIS_FWHT_NXQ4_H)`; `2.8 bpw → nxq2_h (2.5 bpw, HIGH_KURTOSIS_FWHT_NXQ2_H)`.
+- **Workload T (Embedded Studio UI & Vectorized Hybrid Engine):** `hybrid_forward_ms=12.7795 ms`, `root=200`, `ui=200`, `overview_version="45.0.0"`, `sse_events_received=2`, `quant_compare_formats=3`, `5` resource presets, `loras_supported=true`.
+
+### `bench_16` & `bench_15` (`v45_hypernova.json`, `quick=false`, `zero_sleep_verified=true`)
+
+- **`bench_16` (vectorized speedup vs v44):** `hc_sinkhorn=0.0526 ms` (was `0.6609`), `hc_mix=0.055 ms`, `sparse_indexer=0.9668 ms` (was `3.7067`), `lazy_ple=0.0791 ms` (was `0.3865`, `64.0×` RAM savings, `err=0.0`), `lora_add=0.0326 ms` (was `0.3785`), **`hybrid_forward_ms=4.0952 ms` (was `22.6017 ms`, `5.52×` faster)**, `lora_detach_restore_err=0.0`, `video_reduction_pct=80.0%` (`1.752 ms`).
+- **`bench_15`:** `q4_0_4x4` CPU prefill `1.0254 ms` (**`6.194×` / `249,650.6 tok/s`**), `iq2_xxs` `1.9465 ms` (**`5.869×` / `131,518.1 tok/s`**), `flash_attn_causal_prefill` `1.9341 ms` (`66,180.6 tok/s`, `err=4.82e-08`), GPU `Part32`/`33` `q4_0: 176,138.7`, `q8_0: 190,131.0`, `iq2_xxs: 170,926.5`, `iq3_s: 202,939.5 tok/s`, `flash_attn_causal_gpu: 68,695.3 tok/s`, `hybrid_m_split: m_gpu=160/m_cpu=96 (cos=0.999995, spill=0, vram_after=0)`, `ElasticModelHypervisor`: `Q4_0_4X4 7.938× oversub / 13.42× wave`, `FP32 5.519× oversub / 10.133× wave (KL=0.0)`, `LocalCloudSuperCluster`: `3.6312× int8_g32 wire (fo=1, err=0.0)`.
+
+---
+
+## Historical Baseline: NEXUS v44.0 SINGULARITY + Nexter v6.0 OMEGA
 
 > [!NOTE]
 > **Zero fabricated, slept, or interpolated numbers.**

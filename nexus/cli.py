@@ -7,6 +7,8 @@ Subcommands:
   plan                  Estimate multi-tier placement via OmniPlanner.
   pack                  Pack safetensors/random weights into a GGUF v3 file.
   serve [--model <p>]   Launch HTTP/OpenAI-compatible server (via nexus.api).
+  studio [--model <p>]  Launch server with embedded Studio UI (optional browser/preset).
+  quant-compare         Run live NXQ4_H/NXQ2_H/Q4_0/IQ4_NL/IQ2_XXS/BF16 benchmark.
   worker [args...]      Launch cloud fabric worker node (via nexus.cloud).
   cloud-demo            Run local multi-tier coordinator/fabric demo.
   nexter-audit          Audit optional `nexus.nexter` control-plane & vault state.
@@ -230,104 +232,204 @@ def _parse_model_spec_flag(raw: str, *, default_precision: str, default_kv: str,
     }
 
 
+def _build_server_app(args: argparse.Namespace) -> Any:
+    """Build the FastAPI application shared by `_cmd_serve` and `_cmd_studio`."""
+    from .api.server import ModelSpec, NexusModelPool, create_app  # type: ignore[import-not-found]
+
+    api_key = args.api_key if args.api_key is not None else os.environ.get("NEXUS_API_KEY", "")
+    disk_ctx: Any = None
+    if args.disk_context:
+        disk_ctx = True if args.disk_context == "auto" else args.disk_context
+    raw_specs: list[ModelSpec] = []
+    if args.pool_config:
+        cfg = json.loads(Path(args.pool_config).read_text(encoding="utf-8"))
+        items = cfg.get("models", cfg) if isinstance(cfg, dict) else cfg
+        for entry in items:
+            if isinstance(entry, dict):
+                entry.setdefault("precision", str(args.precision))
+                entry.setdefault("kv_mode", str(args.kv_mode))
+                entry.setdefault("quality", str(args.quality))
+                if disk_ctx is not None:
+                    entry.setdefault("disk_context", disk_ctx)
+                if args.ram_pages:
+                    entry.setdefault("ram_pages", int(args.ram_pages))
+                raw_specs.append(ModelSpec(**entry))
+    for m_raw in (args.models or []):
+        d = _parse_model_spec_flag(
+            m_raw,
+            default_precision=str(args.precision),
+            default_kv=str(args.kv_mode),
+            default_quality=str(args.quality),
+            default_dc=disk_ctx,
+            default_ram_pages=int(args.ram_pages or 0),
+        )
+        raw_specs.append(ModelSpec(**d))
+
+    pool: NexusModelPool | None = None
+    backend: Any = None
+    model_name = "nexus-universal"
+    if raw_specs:
+        max_ram_mb = float(args.max_ram_mb) if args.max_ram_mb > 0 else float(os.environ.get("NEXUS_RAM_MB", "0") or 0)
+        max_vram_mb = float(args.max_vram_mb) if args.max_vram_mb > 0 else float(os.environ.get("NEXUS_VRAM_MB", "0") or 0)
+        preload_set = set()
+        if args.preload:
+            preload_set = {s.strip() for s in str(args.preload).split(",") if s.strip()}
+            if "all" in preload_set:
+                for sp in raw_specs:
+                    sp.lazy_load = False
+            else:
+                for sp in raw_specs:
+                    if sp.id in preload_set:
+                        sp.lazy_load = False
+        pool = NexusModelPool(
+            raw_specs,
+            max_ram_bytes=int(max(0.0, max_ram_mb) * 1024 * 1024),
+            max_vram_bytes=int(max(0.0, max_vram_mb) * 1024 * 1024),
+            max_loaded=int(args.max_loaded or 0),
+            default_model=raw_specs[0].id,
+            eviction_policy=str(args.eviction_policy),
+        )
+        model_name = raw_specs[0].id
+    elif args.model:
+        backend = NexusEngine.from_path(
+            args.model,
+            precision=str(args.precision),
+            kv_mode=str(args.kv_mode),
+            quality=str(args.quality),
+            disk_context=disk_ctx,
+            ram_pages=int(args.ram_pages or 0),
+        )
+        model_name = backend.model_name
+
+    @asynccontextmanager
+    async def _lifespan(_app: Any):
+        if pool is not None:
+            for sp in pool.specs():
+                if not sp.lazy_load:
+                    try:
+                        await pool.load_model(sp.id)
+                    except Exception:
+                        pass
+        try:
+            yield
+        finally:
+            if pool is not None:
+                await pool.close()
+            elif backend is not None and hasattr(backend, "close"):
+                backend.close()
+
+    return create_app(
+        backend=backend,
+        model_name=model_name,
+        api_key=api_key,
+        pool=pool,
+        lifespan=_lifespan,
+    )
+
+
 def _cmd_serve(args: argparse.Namespace) -> None:
     try:
         import uvicorn  # type: ignore[import-not-found]
-        from .api.server import ModelSpec, NexusModelPool, create_app  # type: ignore[import-not-found]
 
-        api_key = args.api_key if args.api_key is not None else os.environ.get("NEXUS_API_KEY", "")
-        disk_ctx: Any = None
-        if args.disk_context:
-            disk_ctx = True if args.disk_context == "auto" else args.disk_context
-        raw_specs: list[ModelSpec] = []
-        if args.pool_config:
-            cfg = json.loads(Path(args.pool_config).read_text(encoding="utf-8"))
-            items = cfg.get("models", cfg) if isinstance(cfg, dict) else cfg
-            for entry in items:
-                if isinstance(entry, dict):
-                    entry.setdefault("precision", str(args.precision))
-                    entry.setdefault("kv_mode", str(args.kv_mode))
-                    entry.setdefault("quality", str(args.quality))
-                    if disk_ctx is not None:
-                        entry.setdefault("disk_context", disk_ctx)
-                    if args.ram_pages:
-                        entry.setdefault("ram_pages", int(args.ram_pages))
-                    raw_specs.append(ModelSpec(**entry))
-        for m_raw in (args.models or []):
-            d = _parse_model_spec_flag(
-                m_raw,
-                default_precision=str(args.precision),
-                default_kv=str(args.kv_mode),
-                default_quality=str(args.quality),
-                default_dc=disk_ctx,
-                default_ram_pages=int(args.ram_pages or 0),
-            )
-            raw_specs.append(ModelSpec(**d))
-
-        pool: NexusModelPool | None = None
-        backend: Any = None
-        model_name = "nexus-universal"
-        if raw_specs:
-            max_ram_mb = float(args.max_ram_mb) if args.max_ram_mb > 0 else float(os.environ.get("NEXUS_RAM_MB", "0") or 0)
-            max_vram_mb = float(args.max_vram_mb) if args.max_vram_mb > 0 else float(os.environ.get("NEXUS_VRAM_MB", "0") or 0)
-            preload_set = set()
-            if args.preload:
-                preload_set = {s.strip() for s in str(args.preload).split(",") if s.strip()}
-                if "all" in preload_set:
-                    for sp in raw_specs:
-                        sp.lazy_load = False
-                else:
-                    for sp in raw_specs:
-                        if sp.id in preload_set:
-                            sp.lazy_load = False
-            pool = NexusModelPool(
-                raw_specs,
-                max_ram_bytes=int(max(0.0, max_ram_mb) * 1024 * 1024),
-                max_vram_bytes=int(max(0.0, max_vram_mb) * 1024 * 1024),
-                max_loaded=int(args.max_loaded or 0),
-                default_model=raw_specs[0].id,
-                eviction_policy=str(args.eviction_policy),
-            )
-            model_name = raw_specs[0].id
-        elif args.model:
-            backend = NexusEngine.from_path(
-                args.model,
-                precision=str(args.precision),
-                kv_mode=str(args.kv_mode),
-                quality=str(args.quality),
-                disk_context=disk_ctx,
-                ram_pages=int(args.ram_pages or 0),
-            )
-            model_name = backend.model_name
-
-        @asynccontextmanager
-        async def _lifespan(_app: Any):
-            if pool is not None:
-                for sp in pool.specs():
-                    if not sp.lazy_load:
-                        try:
-                            await pool.load_model(sp.id)
-                        except Exception:
-                            pass
-            try:
-                yield
-            finally:
-                if pool is not None:
-                    await pool.close()
-                elif backend is not None and hasattr(backend, "close"):
-                    backend.close()
-
-        app = create_app(
-            backend=backend,
-            model_name=model_name,
-            api_key=api_key,
-            pool=pool,
-            lifespan=_lifespan,
-        )
+        app = _build_server_app(args)
         uvicorn.run(app, host=args.host, port=int(args.port))
     except Exception as exc:
         print(json.dumps({"ok": False, "error": f"API server unavailable: {exc}"}, indent=2))
         sys.exit(1)
+
+
+def _cmd_studio(args: argparse.Namespace) -> None:
+    try:
+        import threading
+        import webbrowser
+
+        import uvicorn  # type: ignore[import-not-found]
+
+        app = _build_server_app(args)
+        if getattr(args, "preset", None):
+            from .ui.resources import apply_resource_preset
+
+            apply_resource_preset(
+                preset=str(args.preset),
+                dry_run=False,
+                apply_os_limits=False,
+                app_state=app.state,
+            )
+        if getattr(args, "open_browser", False):
+            target_host = "localhost" if args.host in ("0.0.0.0", "::", "") else args.host
+            url = f"http://{target_host}:{int(args.port)}/ui"
+            timer = threading.Timer(0.8, lambda: webbrowser.open(url))
+            timer.daemon = True
+            timer.start()
+        uvicorn.run(app, host=args.host, port=int(args.port))
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"Studio server unavailable: {exc}"}, indent=2))
+        sys.exit(1)
+
+
+def _cmd_quant_compare(args: argparse.Namespace) -> None:
+    from .ui.quant_lab import run_quant_comparison
+
+    formats = None
+    if args.formats:
+        formats = [tok.strip() for tok in str(args.formats).split(",") if tok.strip()]
+    try:
+        result = run_quant_comparison(
+            rows=int(args.rows),
+            cols=int(args.cols),
+            seed=int(args.seed),
+            outlier_frac=float(args.outlier_frac),
+            outlier_scale=float(args.outlier_scale),
+            gemm_iters=int(args.iters),
+            formats=formats,
+        )
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        sys.exit(1)
+
+    if str(args.format) == "table":
+        hdr = (
+            f"{'Format':22s} | {'SQNR(dB)':>8s} | {'dQ4_0':>7s} | {'Cosine':>8s} | "
+            f"{'MaxErr':>8s} | {'BPW':>6s} | {'Total ms':>8s} | {'Kernel':>6s}"
+        )
+        sep = "-" * len(hdr)
+        lines = [
+            f"{VERSION_LABEL} Quant Compare ({result['rows']}x{result['cols']}, "
+            f"outliers={result['injected_outliers']}, scale={result['outlier_scale']}, isa={result['isa']})",
+            sep,
+            hdr,
+            sep,
+        ]
+        for row in result["formats"]:
+            kern = "native" if row["native_accel"] else "numpy"
+            lines.append(
+                f"{row['label']:22s} | {row['sqnr_db']:8.2f} | {row['delta_sqnr_vs_q4_0_db']:+7.2f} | "
+                f"{row['cosine']:8.5f} | {row['max_abs_error']:8.5f} | {row['bpw']:6.3f} | "
+                f"{row['total_ms']:8.2f} | {kern:>6s}"
+            )
+        print("\n".join(lines))
+    else:
+        print(json.dumps(result, indent=2))
+
+
+def _add_server_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8080)
+    p.add_argument("--model", default="", help="Optional .gguf or .safetensors model path")
+    p.add_argument("--models", action="append", default=[], help="Repeatable id=path[:modality][:precision]")
+    p.add_argument("--pool-config", default="", help="Optional JSON pool configuration path")
+    p.add_argument("--max-ram-mb", type=float, default=0.0)
+    p.add_argument("--max-vram-mb", type=float, default=0.0)
+    p.add_argument("--max-loaded", type=int, default=0)
+    p.add_argument("--eviction-policy", default="lru", choices=["lru"])
+    p.add_argument("--preload", default="", help="Comma-separated model IDs or 'all' to preload")
+    p.add_argument("--api-key", default=None, help="Bearer token (defaults to NEXUS_API_KEY env)")
+    p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps", "rocm", "opencl"])
+    p.add_argument("--quality", default="auto", choices=["auto", "lossless", "certified", "balanced", "fast"])
+    p.add_argument("--disk-context", default="", help="Optional disk_context vault dir or 'auto'")
+    p.add_argument("--ram-pages", type=int, default=0)
+    p.add_argument("--precision", default="auto")
+    p.add_argument("--kv-mode", default="fwht_q4")
 
 
 def _cmd_worker(extra_argv: list[str]) -> None:
@@ -578,23 +680,27 @@ def main(argv: list[str] | None = None) -> None:
     p_pk.add_argument("--qtype", default="q4_0", choices=["q4_0", "f32"])
 
     p_sv = sub.add_parser("serve", help="Launch OpenAI-compatible HTTP server")
-    p_sv.add_argument("--host", default="127.0.0.1")
-    p_sv.add_argument("--port", type=int, default=8080)
-    p_sv.add_argument("--model", default="", help="Optional .gguf or .safetensors model path")
-    p_sv.add_argument("--models", action="append", default=[], help="Repeatable id=path[:modality][:precision]")
-    p_sv.add_argument("--pool-config", default="", help="Optional JSON pool configuration path")
-    p_sv.add_argument("--max-ram-mb", type=float, default=0.0)
-    p_sv.add_argument("--max-vram-mb", type=float, default=0.0)
-    p_sv.add_argument("--max-loaded", type=int, default=0)
-    p_sv.add_argument("--eviction-policy", default="lru", choices=["lru"])
-    p_sv.add_argument("--preload", default="", help="Comma-separated model IDs or 'all' to preload")
-    p_sv.add_argument("--api-key", default=None, help="Bearer token (defaults to NEXUS_API_KEY env)")
-    p_sv.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps", "rocm", "opencl"])
-    p_sv.add_argument("--quality", default="auto", choices=["auto", "lossless", "certified", "balanced", "fast"])
-    p_sv.add_argument("--disk-context", default="", help="Optional disk_context vault dir or 'auto'")
-    p_sv.add_argument("--ram-pages", type=int, default=0)
-    p_sv.add_argument("--precision", default="auto")
-    p_sv.add_argument("--kv-mode", default="fwht_q4")
+    _add_server_args(p_sv)
+
+    p_st = sub.add_parser("studio", help="Launch NEXUS server with embedded Studio UI")
+    _add_server_args(p_st)
+    p_st.add_argument("--open-browser", action="store_true", help="Open /ui in default browser after launch")
+    p_st.add_argument(
+        "--preset",
+        default=None,
+        choices=["ultra_low", "background", "gaming_safe", "balanced", "max"],
+        help="Optional initial resource limiter preset (non-OS-throttling state)",
+    )
+
+    p_qc = sub.add_parser("quant-compare", help="Run live quantization comparison benchmark")
+    p_qc.add_argument("--rows", type=int, default=128)
+    p_qc.add_argument("--cols", type=int, default=512)
+    p_qc.add_argument("--seed", type=int, default=42)
+    p_qc.add_argument("--outlier-frac", type=float, default=0.01)
+    p_qc.add_argument("--outlier-scale", type=float, default=15.0)
+    p_qc.add_argument("--formats", default="", help="Comma-separated format IDs (default: all 7)")
+    p_qc.add_argument("--iters", type=int, default=3)
+    p_qc.add_argument("--format", default="json", choices=["json", "table"])
 
     sub.add_parser("worker", help="Launch cloud fabric worker")
     sub.add_parser("cloud-demo", help="Run local multi-tier cloud demo")
@@ -626,6 +732,10 @@ def main(argv: list[str] | None = None) -> None:
         _cmd_pack(args)
     elif args.cmd == "serve":
         _cmd_serve(args)
+    elif args.cmd == "studio":
+        _cmd_studio(args)
+    elif args.cmd == "quant-compare":
+        _cmd_quant_compare(args)
     elif args.cmd == "worker":
         _cmd_worker([])
     elif args.cmd == "cloud-demo":

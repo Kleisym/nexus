@@ -1,4 +1,28 @@
-# NEXUS v44.0 SINGULARITY + Nexter v6.0 OMEGA — Architecture
+# NEXUS v45.0 HYPERNOVA + Nexter v6.0 OMEGA — Architecture
+
+**NEXUS v45.0 HYPERNOVA (`nexus/_version.py`: `45.0.0`, `HYPERNOVA`) adds Hadamard-rotated incoherent quantization with exact sparse CSR outliers (`NXQ4_H` / `NXQ2_H`) end-to-end across C++20 SIMD (`native/nexus_nxq_kernels.cpp`, 13th base TU), OpenCL 2.0 (`Part35`–`Part36`, `36` parts, `0 B` spill), GGML bridge, `Nexter`, `LocalCloudSuperCluster` (`7.05×` LAN wire), and `disk_context` (`7.04×` / `12.58×` Disk-KV), alongside lossless quant-drafted exact speculation (`nexus/core/quant_spec.py`, `KL == 0.0`), 5.52× vectorized hybrid `NexusEngine`, and a zero-CDN full-stack embedded Control Plane & Studio UI (`nexus/ui/`).**
+
+### v45.0 HYPERNOVA Subsystems
+1. **13th Base Native TU (`native/nexus_nxq_kernels.cpp`, `NXQ4_H=40`, `NXQ2_H=41`):**
+   - Orthonormal self-inverse Sylvester FWHT-32 (`kInvSqrt32 = 0.17677669529663688f`) in-register across AVX2, AArch64 NEON, and scalar.
+   - INT8-aligned Gaussian Lloyd-Max codebooks (`kNxq4LutI8` 16-level `18 B/32 elems = 4.5 bpw`; `kNxq2LutI8` 4-level `10 B/32 elems = 2.5 bpw`, `d` stored as unscaled FP16 sigma to prevent subnormals), RMS + 2-iter LS scale refit + FP16 round + final assign.
+   - 2-pass robust per-row CSR outlier extraction (`nexus_nxq_extract_outliers_csr_f32`, F32/F16 values, pre-thread CSR bounds validation `-3`), fused in-register FWHT-32 + Q8_0 activation quant (`[-127,+127]`), `vpshufb`/`vpmaddubsw` AVX2 & `vqtbl1q_s8`/`vdotq_s32` ARM64 NEON kernels with fused CSR epilogue, plus `nexus_ggml_try_mul_mat_nxq_f32` / `ggml_nexus_try_mul_mat_nxq` (`rc=1`, `max_abs_err=0.0`).
+2. **OpenCL 2.0 `Part35`–`Part36` (`36` Parts, `0 B` Spill) & `ParetoRoute` Hardening (`omni_cloud/`):**
+   - `Part35` (`9,437 B` CRLF): `nx_fwht32_f32`, `nx_fwht32_bf16_to_f32` (`local={64}`, 8 WIs/block, bank-conflict-free SoA-LDS), and 6 `NXQ4_H` kernels (`m1`, `smallm`, `prefill_64x64` × f32/bf16io).
+   - `Part36` (`8,100 B` CRLF): 6 `NXQ2_H` kernels (`m1`, `smallm`, `prefill_64x64` × f32/bf16io). Single-pass `tid=0..255` tile loader eliminates OOB `Bs[64][33]` writes; `scratch_x_rot` excluded from `vram_used` (`vram_after=0`); `use_joint2` guarded to `qtype==2||8`; `kNexusOpenClKernelsPart2` byte-exact unchanged.
+   - `ParetoRoute` fixes in `nexus_cloud_c_api.cpp`: cross-handle `SharedCpuPool` spin-park sync (`current_idle_spin_us()`), `gpu_warm=3` for `M >= 16`, single `mode=2` pure-GPU re-probe at `fc==16`, and immediate `park_cpu_spin_now()` / `warm_cpu_pool()` on demotion.
+3. **FFI, `universal_adapter`, Lossless Quant-Drafted Spec & Vectorized Hybrid Engine (`nexus/`):**
+   - Deduplicated v44 hybrid bindings in `nexus/native_ffi.py`, added `NexusSparseOutliersC` (48B), `NxqMatrix`, `GGMLType.NXQ4_H`/`NXQ2_H`, `NexusLinear._nxqh_mat`/`is_quantized`/`to_f32_weight()`, router protection across all `_QUANT_MAP` keys, and `NexusKvTurbo.gather_kv(idxs)`.
+   - `nexus/core/quant_spec.py`: `QuantDraftConfig`, `QuantShadowGraph` (zero-copy embed/norm/HC/PLE reuse), and `NexusLosslessQuantDrafter` (isolated shadow KV/SSM, LCP sync, exact Leviathan/Chen rejection sampling with dense `draft_probs_list` & sparse top-S `verify_tree_exact_v2`, `KL == 0.0`, `LOSSLESS_BIT_EXACT`).
+   - Vectorized `_run_graph_hidden` (`[H_kv, G, ...]` batched GQA + `gather_kv`), `_run_moe_layer` & `NexusSparseMoELayer` (expert-grouped batched GEMM + `argpartition`), and `_run_deltanet_layer` (fused input GEMM, hoisted activations, vectorized Conv1D, batched state update & RMSNorm) — cutting `bench_16` `hybrid_forward_ms` **`22.60 → 4.10 ms` (`5.52×`)**.
+4. **Nexter, SuperCluster `fwht_nxq4` & `disk_context` NXQ KV:**
+   - `nexus/nexter/`: `CODEC_NXQ4_H=21` / `CODEC_NXQ2_H=22` (`BLOCK_DESC_STRUCT=48 B`, `NXD5`, Nexter `6.0.0` preserved), kurtosis-aware `EntropyGate` (`nxq_kurtosis_threshold=6.0`).
+   - `nexus/cloud/supercluster.py`: `ActivationWireCodec` `_MODE_FWHT_NXQ4=3` (`fwht_nxq4`, Rademacher + FWHT-32 + locked `c4` + 2-iter LS, **`7.05×` wire compression**, `BLAKE2b-128` MAC).
+   - `disk_context/`: `MODE_NXQ4_KV` (`mode_id=8`, `7.044×` vs FP32) & `MODE_NXQ2_KV` (`mode_id=9`, `12.584×` vs FP32) with exact `r_quant` certified pruning, `tiered_nxq{4,2}_kv` presets, and CLI `45.0.0`.
+5. **Zero-CDN Embedded Full-Stack Studio UI & CLI (`nexus/ui/`, `nexus/api/server.py`, `nexus/cli.py`):**
+   - `nexus/ui/{__init__,studio,quant_lab,resources,routes}.py`: dark-mode glassmorphic UI at `GET /` & `GET /ui` (strict CSP, zero `innerHTML`, zero external CDNs, `sessionStorage` Bearer auth for `fetch()`/`ReadableStream` SSE), Overview/Sparklines, Chat/Agent Playground, Live Quant Lab (`POST /v1/nexus/quant/compare`), Resource/LoRA/Vault Console (`GET/POST /v1/nexus/resources`, `GET/POST/DELETE /v1/nexus/loras`), plus `nexus studio` and `nexus quant-compare` CLI commands.
+
+### Prior v44.0 SINGULARITY Subsystems
 
 **NEXUS v44.0 SINGULARITY (`nexus/_version.py`: `44.0.0`, `SINGULARITY`) closes the gap between the gateway layer and `NexusEngine` so frontier hybrid models run directly inside the built-in engine without requiring an external inference server — adding `native/nexus_hybrid_kernels.cpp` (12th base native TU), `nexus/core/{lazy_ple,lora,mmproj,tool_parser,context_compactor}.py`, sharded GGUF loading, wave-exact `SsmSpecStateManager` Conv1D+DeltaNet rollback, and a hardened OpenAI/Anthropic/Responses gateway (`v44_singularity.json`: `bench_15` + `bench_16` `ok`, `bit_flips=0`, `zero_sleep_verified=true`).**
 

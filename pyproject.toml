@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexus-runtime"
-version = "44.0.0"
-description = "NEXUS v44.0 SINGULARITY — Universal zero-degradation heterogeneous inference runtime with native frontier hybrid execution (Hyper-Connections Sinkhorn/pre/post, Sparse Token Indexer, Gated DeltaNet O(1)+CoW rollback, MoE, bounded-RAM Lazy PLE, IQ4_NL/all-12 quants, sharded GGUF, non-destructive LoRA, mmproj ViT+video dedup, nextn MTP), PEG tool parser & chunk-safe StreamingTokenSanitizer, PrefixStableCompactor, hardened FastAPI gateway (JSON SSE heartbeats, disconnect cancel, /v1/responses, /v1/compact, /v1/video/analyze, /v1/slots, /v1/messages/count_tokens), and zero-sleep E2E verification"
+version = "45.0.0"
+description = "NEXUS v45.0 HYPERNOVA — Universal zero-degradation heterogeneous inference runtime with FWHT-32 rotated Lloyd-Max NXQ4_H/NXQ2_H + sparse CSR outlier lanes (OpenCL Part35/36 & GGML bridge), lossless KL=0.0 quantized shadow-drafting (NexusLosslessQuantDrafter), vectorized frontier hybrid execution, kurtosis-aware Nexter routing & fwht_nxq4 SuperCluster wire/disk KV, embedded zero-CDN Studio Control Plane (SSE telemetry, live Quant Lab, resource presets, LoRA hot-swap), and zero-sleep E2E verification"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -81,7 +81,7 @@ nexus = "nexus.cli:main"
 nexus-disk-context = "disk_context.cli:main"
 
 [tool.setuptools]
-packages = ["nexus", "nexus.core", "nexus.nexter", "nexus.cloud", "nexus.api", "disk_context", "disk_context.bridges"]
+packages = ["nexus", "nexus.core", "nexus.nexter", "nexus.cloud", "nexus.api", "nexus.ui", "disk_context", "disk_context.bridges"]
 include-package-data = true
 
 [tool.setuptools.package-data]

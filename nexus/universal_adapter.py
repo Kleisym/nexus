@@ -29,6 +29,8 @@ from .native_ffi import (
     NEXUS_QTYPE_IQ3_S,
     NEXUS_QTYPE_IQ4_NL,
     NEXUS_QTYPE_IQ4_XS,
+    NEXUS_QTYPE_NXQ2_H,
+    NEXUS_QTYPE_NXQ4_H,
     NEXUS_QTYPE_Q2_0,
     NEXUS_QTYPE_Q4_0,
     NEXUS_QTYPE_Q4_0_4X4,
@@ -37,6 +39,7 @@ from .native_ffi import (
     NEXUS_QTYPE_Q8_0,
     NexusCloudHandle,
     NexusMatrix,
+    NxqMatrix,
     QuantMatrix,
     TmacQ2Matrix,
     bf16_u16_to_f32,
@@ -67,12 +70,16 @@ VALID_PRECISIONS = (
     "iq2_xxs",
     "iq2_xs",
     "iq1_s",
+    "nxq4_h",
+    "nxq2_h",
     "q2_0",
     "fp16",
     "fp32",
 )
 
 _QUANT_MAP: dict[str, int] = {
+    "nxq4_h": NEXUS_QTYPE_NXQ4_H,
+    "nxq2_h": NEXUS_QTYPE_NXQ2_H,
     "q2_0": NEXUS_QTYPE_Q2_0,
     "q4_0": NEXUS_QTYPE_Q4_0,
     "q4_0_4x4": NEXUS_QTYPE_Q4_0_4X4,
@@ -89,6 +96,8 @@ _QUANT_MAP: dict[str, int] = {
 
 _ALIGN_MAP: dict[str, int] = {
     "lossless_bf16": 32,
+    "nxq4_h": 32,
+    "nxq2_h": 32,
     "q2_0": 64,
     "q4_0": 32,
     "q4_0_4x4": 32,
@@ -406,6 +415,8 @@ _HOT_FORMAT_MAP: dict[str, str] = {
     "iq4_xs": "iq4_xs",
     "tmac_q2": "q2_0",
     "q2_0": "q2_0",
+    "nxq4_h": "nxq4_h",
+    "nxq2_h": "nxq2_h",
     "fp16": "fp16",
     "fp32": "fp32",
 }
@@ -533,6 +544,7 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
         mode: int = NEXUS_MODE_X12,
         quality_budget: Any = None,
         layer_name: str = "",
+        outlier_pct: Optional[float] = None,
     ) -> None:
         if nn is not None:
             super().__init__()
@@ -551,6 +563,10 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
                 w_probe, quality_budget=quality_budget, layer_name=self.layer_name
             )
         self.precision = gated_prec or resolve_precision(precision, dt_str)
+        if self.precision in ("nxq4_h", "nxq2_h"):
+            self.outlier_pct = 0.0025 if outlier_pct is None else max(0.0, float(outlier_pct))
+        else:
+            self.outlier_pct = 0.0
         align = align_for_precision(self.precision)
         w_pad, _, padded_in = pad_cols_2d(w_raw, align)
         self.padded_in_features = int(padded_in)
@@ -567,6 +583,7 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
         self._nx_mat: Optional[NexusMatrix] = None
         self._q_mat: Optional[QuantMatrix] = None
         self._q2_mat: Optional[TmacQ2Matrix] = None
+        self._nxqh_mat: Optional[NxqMatrix] = None
         self._w_fp16: Optional[np.ndarray] = None
         self._w_fp32: Optional[np.ndarray] = None
         self._loras: list[tuple[str, np.ndarray, np.ndarray, float]] = []
@@ -601,6 +618,12 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
                 self._nx_mat = NexusMatrix.from_bf16_u16(w_u16, mode=mode)
                 self.compressed_bytes = int(self._nx_mat.stats().total_exact_bytes)
                 self.backend = "native_bf16_x12" if self._nx_mat.is_native else "numpy_bf16"
+        elif self.precision in ("nxq4_h", "nxq2_h"):
+            qtype = _QUANT_MAP[self.precision]
+            w_f32 = bf16_u16_to_f32(w_pad) if is_bf16_u16 else np.ascontiguousarray(w_pad, dtype=np.float32)
+            self._nxqh_mat = NxqMatrix.from_f32(w_f32, qtype=qtype, outlier_pct=self.outlier_pct)
+            self.compressed_bytes = int(self._nxqh_mat.nbytes)
+            self.backend = f"{'native' if self._nxqh_mat.is_native else 'numpy'}_{self.precision}"
         elif self.precision == "q2_0":
             w_f32 = bf16_u16_to_f32(w_pad) if is_bf16_u16 else np.ascontiguousarray(w_pad, dtype=np.float32)
             self._q2_mat = TmacQ2Matrix.from_f32(w_f32)
@@ -640,6 +663,31 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
             self.compressed_bytes = int(self._w_fp32.nbytes)
             self.backend = "numpy_fp32"
 
+    @property
+    def is_quantized(self) -> bool:
+        return bool(
+            self._q_mat is not None
+            or self._q2_mat is not None
+            or self._nxqh_mat is not None
+            or self._cloud_qtype is not None
+        )
+
+    def to_f32_weight(self) -> np.ndarray:
+        """Return dequantized FP32 `[out_features, in_features]` weight array."""
+        if self._w_fp32 is not None:
+            return np.ascontiguousarray(self._w_fp32[: self.out_features, : self.in_features], dtype=np.float32)
+        if self._w_fp16 is not None:
+            return self._w_fp16[: self.out_features, : self.in_features].astype(np.float32)
+        if self._nxqh_mat is not None:
+            return self._nxqh_mat.dequant_f32(strip_pad=True)[:, : self.in_features]
+        if self._q_mat is not None:
+            return self._q_mat.dequant_f32(strip_pad=True)[:, : self.in_features]
+        if self._q2_mat is not None:
+            return self._q2_mat.dequant_f32(strip_pad=True)[:, : self.in_features]
+        if self._nx_mat is not None:
+            return bf16_u16_to_f32(self._nx_mat.decode_exact_bf16())[:, : self.in_features]
+        raise RuntimeError(f"NexusLinear {self.layer_name!r} has no host-accessible weight buffer")
+
     @classmethod
     def from_linear(
         cls,
@@ -650,6 +698,7 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
         mode: int = NEXUS_MODE_X12,
         quality_budget: Any = None,
         layer_name: str = "",
+        outlier_pct: Optional[float] = None,
     ) -> NexusLinear:
         return cls(
             module.weight,
@@ -659,6 +708,7 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
             mode=mode,
             quality_budget=quality_budget,
             layer_name=layer_name,
+            outlier_pct=outlier_pct,
         )
 
     @classmethod
@@ -672,6 +722,7 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
         mode: int = NEXUS_MODE_X12,
         quality_budget: Any = None,
         layer_name: str = "",
+        outlier_pct: Optional[float] = None,
     ) -> NexusLinear:
         return cls(
             weight,
@@ -681,6 +732,7 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
             mode=mode,
             quality_budget=quality_budget,
             layer_name=layer_name,
+            outlier_pct=outlier_pct,
         )
 
     def _forward_np(self, x_np: np.ndarray) -> np.ndarray:
@@ -693,6 +745,7 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
             self._nx_mat is not None
             or self._q_mat is not None
             or self._q2_mat is not None
+            or self._nxqh_mat is not None
             or self._cloud is not None
         ):
             x2 = np.ascontiguousarray(
@@ -710,6 +763,8 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
             cloud_applied_bias = bool(self._cloud_has_bias)
         elif self._nx_mat is not None:
             y = self._nx_mat.gemm_exact(x2)
+        elif self._nxqh_mat is not None:
+            y = self._nxqh_mat.gemm(x2)
         elif self._q2_mat is not None:
             y = self._q2_mat.gemm(x2)
         elif self._q_mat is not None:
@@ -763,10 +818,13 @@ class NexusLinear(_BaseModule):  # type: ignore[misc,valid-type]
         return self.forward(x)
 
     def extra_repr(self) -> str:
-        return (
+        base = (
             f"in_features={self.in_features}, out_features={self.out_features}, "
             f"padded_in={self.padded_in_features}, precision={self.precision!r}, backend={self.backend!r}"
         )
+        if getattr(self, "outlier_pct", 0.0) > 0.0:
+            return f"{base}, outlier_pct={self.outlier_pct}"
+        return base
 
 
 class NexusSparseMoELayer(_BaseModule):  # type: ignore[misc,valid-type]
@@ -836,16 +894,25 @@ class NexusSparseMoELayer(_BaseModule):  # type: ignore[misc,valid-type]
         logits = logits - np.max(logits, axis=-1, keepdims=True)
         e = np.exp(np.clip(logits, -60.0, 0.0))
         probs = e / np.maximum(np.sum(e, axis=-1, keepdims=True), 1e-30)
-        top_idx = np.argsort(-probs, axis=-1)[:, : self.top_k]
-        top_w = np.take_along_axis(probs, top_idx, axis=-1)
+        n_exp = len(self.experts)
+        if n_exp > 2 * self.top_k:
+            part = np.argpartition(-probs, kth=self.top_k - 1, axis=-1)[:, : self.top_k]
+            part_w = np.take_along_axis(probs, part, axis=-1)
+            ord_k = np.argsort(-part_w, axis=-1)
+            top_idx = np.take_along_axis(part, ord_k, axis=-1)
+            top_w = np.take_along_axis(part_w, ord_k, axis=-1)
+        else:
+            top_idx = np.argsort(-probs, axis=-1)[:, : self.top_k]
+            top_w = np.take_along_axis(probs, top_idx, axis=-1)
         top_w = top_w / np.maximum(np.sum(top_w, axis=-1, keepdims=True), 1e-9)
         out = np.zeros_like(flat)
-        counts = [0] * len(self.experts)
-        for t in range(flat.shape[0]):
-            for slot in range(self.top_k):
-                e_id = int(top_idx[t, slot])
-                counts[e_id] += 1
-                out[t] += top_w[t, slot] * np.asarray(self.experts[e_id](flat[t : t + 1]), dtype=np.float32).reshape(-1)
+        counts = [0] * n_exp
+        for eid_val in np.unique(top_idx).tolist():
+            e_id = int(eid_val)
+            tok_pos, slot_pos = np.nonzero(top_idx == e_id)
+            counts[e_id] = int(tok_pos.size)
+            e_out = np.asarray(self.experts[e_id](flat[tok_pos]), dtype=np.float32)
+            out[tok_pos] += e_out * top_w[tok_pos, slot_pos, None]
         shared = self._call_shared(flat)
         if shared is not None:
             out = out + np.asarray(shared, dtype=np.float32)
@@ -867,12 +934,14 @@ class NexusModelAdapter:
         cloud_handle: Optional[NexusCloudHandle] = None,
         skip_names: Optional[Sequence[str]] = None,
         quality_budget: Any = None,
+        outlier_pct: Optional[float] = None,
     ) -> None:
         self.precision = str(precision)
         self.min_params = int(min_params)
         self.cloud_handle = cloud_handle
         self.skip_names = set(skip_names or ())
         self.quality_budget = quality_budget
+        self.outlier_pct = outlier_pct
         self.replaced_layers = 0
         self.skipped_layers = 0
         self.padded_layers = 0
@@ -917,7 +986,7 @@ class NexusModelAdapter:
                     self.skipped_layers += 1
                     continue
                 layer_prec = self.precision
-                if _is_router_key(full) and str(layer_prec).lower() in ("auto", "q4_0", "q8_0", "q4_k", "iq4_xs", "q2_0"):
+                if _is_router_key(full) and str(layer_prec).lower() in ("auto", *_QUANT_MAP.keys()):
                     w_dt = str(getattr(child.weight, "dtype", "")).lower()
                     layer_prec = "lossless_bf16" if ("bfloat16" in w_dt or "bf16" in w_dt) else "fp32"
                 wrapped = NexusLinear.from_linear(
@@ -926,6 +995,7 @@ class NexusModelAdapter:
                     cloud_handle=self.cloud_handle,
                     quality_budget=self.quality_budget,
                     layer_name=full,
+                    outlier_pct=self.outlier_pct,
                 )
                 setattr(module, name, wrapped)
                 self.replaced_layers += 1
@@ -955,6 +1025,7 @@ class NexusModelAdapter:
         cloud_handle: Optional[NexusCloudHandle] = None,
         skip_names: Optional[Sequence[str]] = None,
         quality_budget: Any = None,
+        outlier_pct: Optional[float] = None,
     ) -> tuple[Any, dict[str, Any]]:
         adapter = cls(
             precision=precision,
@@ -962,6 +1033,7 @@ class NexusModelAdapter:
             cloud_handle=cloud_handle,
             skip_names=skip_names,
             quality_budget=quality_budget,
+            outlier_pct=outlier_pct,
         )
         adapter._wrap_recursive(model, prefix="")
         rep = adapter.report()
@@ -980,6 +1052,7 @@ class NexusModelAdapter:
         cloud_handle: Optional[NexusCloudHandle] = None,
         skip_names: Optional[Sequence[str]] = None,
         quality_budget: Any = None,
+        outlier_pct: Optional[float] = None,
     ) -> Any:
         """Recursively replace eligible `nn.Linear` layers with `NexusLinear`."""
         wrapped, _ = cls.wrap_with_report(
@@ -989,6 +1062,7 @@ class NexusModelAdapter:
             cloud_handle=cloud_handle,
             skip_names=skip_names,
             quality_budget=quality_budget,
+            outlier_pct=outlier_pct,
         )
         return wrapped
 

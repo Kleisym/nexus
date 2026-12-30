@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from .codecs import (
     CODEC_NAMES,
+    CODEC_NXQ2_H,
+    CODEC_NXQ4_H,
     CODEC_QUANT_Q4_0,
     CODEC_QUANT_Q8,
     CODEC_RANS_LOHI,
@@ -24,6 +26,8 @@ from .codecs import (
     MODE_INT8,
     MODE_K8V4,
     MODE_MLA_LATENT_BF16,
+    MODE_NXQ2_KV,
+    MODE_NXQ4_KV,
     VALID_MODES,
     bf16_u16_to_f32,
     bf16_u16_to_f32_into,
@@ -71,6 +75,8 @@ __version__ = "36.0.0"
 
 __all__ = [
     "CODEC_NAMES",
+    "CODEC_NXQ2_H",
+    "CODEC_NXQ4_H",
     "CODEC_QUANT_Q4_0",
     "CODEC_QUANT_Q8",
     "CODEC_RANS_LOHI",
@@ -91,6 +97,8 @@ __all__ = [
     "MODE_INT8",
     "MODE_K8V4",
     "MODE_MLA_LATENT_BF16",
+    "MODE_NXQ2_KV",
+    "MODE_NXQ4_KV",
     "MultiLayerDiskContext",
     "PageRecord",
     "PREFIX_SLOTS_SUBDIR",

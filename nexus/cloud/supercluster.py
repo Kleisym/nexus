@@ -49,13 +49,26 @@ _FRAME_LEN = struct.Struct("<I")
 _MODE_FP32 = 0
 _MODE_BF16 = 1
 _MODE_INT8_G32 = 2
+_MODE_FWHT_NXQ4 = 3
 
 _MODE_NAME_TO_ID: dict[str, int] = {
     "fp32": _MODE_FP32,
     "bf16": _MODE_BF16,
     "int8_g32": _MODE_INT8_G32,
+    "fwht_nxq4": _MODE_FWHT_NXQ4,
 }
 _MODE_ID_TO_NAME: dict[int, str] = {v: k for k, v in _MODE_NAME_TO_ID.items()}
+
+_INV_SQRT32 = np.float32(0.17677669529663688)
+_NXQ4_LUT_I8 = np.array(
+    [-104, -79, -62, -48, -36, -25, -15, -5, 5, 15, 25, 36, 48, 62, 79, 104],
+    dtype=np.float32,
+)
+_NXQ4_CENTROIDS = (_NXQ4_LUT_I8 * np.float32(1.0 / 38.2)).astype(np.float32)
+_NXQ4_MIDPOINTS = (np.float32(0.5) * (_NXQ4_CENTROIDS[:-1] + _NXQ4_CENTROIDS[1:])).astype(np.float32)
+_NXQ4_BLOCK_BYTES = 18
+_NXQ_SIGN_SEED = np.uint64(0x4E58514841443332)
+_SIGN_CACHE: dict[int, np.ndarray] = {}
 
 _DEFAULT_MAC_KEY = hashlib.blake2b(b"nexus.cloud.supercluster.nxac.v1", digest_size=32).digest()
 
@@ -148,6 +161,118 @@ def _decode_int8_g32(payload: bytes | memoryview, rows: int, cols: int) -> np.nd
     return (quants * scale_per_col).astype(np.float32, copy=True)
 
 
+def _rademacher_signs(n: int) -> np.ndarray:
+    cached = _SIGN_CACHE.get(n)
+    if cached is not None:
+        return cached
+    with np.errstate(over="ignore"):
+        x = np.arange(n, dtype=np.uint64) + np.uint64(0x9E3779B97F4A7C15)
+        x ^= _NXQ_SIGN_SEED
+        x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        x = x ^ (x >> np.uint64(31))
+    signs = np.where((x & np.uint64(1)) == 0, np.float32(1.0), np.float32(-1.0)).astype(np.float32)
+    signs.setflags(write=False)
+    if len(_SIGN_CACHE) < 64:
+        _SIGN_CACHE[n] = signs
+    return signs
+
+
+def _fwht32_f32(x: np.ndarray) -> np.ndarray:
+    """Orthonormal self-inverse Sylvester FWHT-32 along the last axis (size 32)."""
+    orig_shape = x.shape
+    flat = np.ascontiguousarray(x, dtype=np.float32).reshape(-1, _GROUP_SIZE).copy()
+    h = 1
+    while h < _GROUP_SIZE:
+        view = flat.reshape(-1, _GROUP_SIZE // (2 * h), 2, h)
+        a = view[:, :, 0, :].copy()
+        b = view[:, :, 1, :].copy()
+        view[:, :, 0, :] = a + b
+        view[:, :, 1, :] = a - b
+        h <<= 1
+    flat *= _INV_SQRT32
+    return flat.reshape(orig_shape)
+
+
+def _fwht_nxq4_payload_bytes(rows: int, cols: int) -> int:
+    if rows <= 0 or cols <= 0:
+        return 0
+    n_groups = (cols + _GROUP_SIZE - 1) // _GROUP_SIZE
+    return rows * n_groups * _NXQ4_BLOCK_BYTES
+
+
+def _encode_fwht_nxq4(arr2d: np.ndarray) -> bytes:
+    """Encode (rows, cols) FP32 using Rademacher + FWHT-32 + locked 16-level NXQ4_H codebook."""
+    rows, cols = arr2d.shape
+    if rows == 0 or cols == 0:
+        return b""
+    n_groups = (cols + _GROUP_SIZE - 1) // _GROUP_SIZE
+    pad_cols = n_groups * _GROUP_SIZE
+    if pad_cols != cols:
+        padded = np.zeros((rows, pad_cols), dtype=np.float32)
+        padded[:, :cols] = arr2d
+    else:
+        padded = arr2d
+    clean = np.where(np.isfinite(padded), padded, np.float32(0.0)).astype(np.float32, copy=False)
+    signs = _rademacher_signs(pad_cols)
+    y = _fwht32_f32((clean * signs[None, :]).reshape(-1, _GROUP_SIZE))
+    n_blocks = int(y.shape[0])
+
+    rms = np.sqrt(np.mean(y * y, axis=-1)).astype(np.float32)
+    inv_d = np.divide(np.float32(1.0), rms, out=np.zeros_like(rms), where=(rms > 0.0))
+    q = np.searchsorted(_NXQ4_MIDPOINTS, y * inv_d[:, None])
+    q = np.where(rms[:, None] > 0.0, q, 0)
+
+    d = rms
+    for it in range(2):
+        cq = _NXQ4_CENTROIDS[q]
+        denom = np.sum(cq * cq, axis=-1)
+        numer = np.sum(y * cq, axis=-1)
+        d = np.divide(
+            numer,
+            denom,
+            out=np.zeros_like(denom),
+            where=(denom > np.float32(1e-12)),
+        ).astype(np.float32)
+        d = np.maximum(d, np.float32(0.0))
+        if it == 0:
+            inv_d = np.divide(np.float32(1.0), d, out=np.zeros_like(d), where=(d > 0.0))
+            q = np.searchsorted(_NXQ4_MIDPOINTS, y * inv_d[:, None])
+            q = np.where(d[:, None] > 0.0, q, 0)
+
+    d_f16 = np.clip(d, 0.0, 65504.0).astype("<f2")
+    d_eff = d_f16.astype(np.float32)
+    inv_d = np.divide(np.float32(1.0), d_eff, out=np.zeros_like(d_eff), where=(d_eff > 0.0))
+    q_u8 = np.searchsorted(_NXQ4_MIDPOINTS, y * inv_d[:, None]).astype(np.uint8)
+    q_u8 = np.where(d_eff[:, None] > 0.0, q_u8, np.uint8(0))
+
+    qs = (q_u8[:, :16] | (q_u8[:, 16:] << np.uint8(4))).astype(np.uint8)
+    out = np.empty((n_blocks, _NXQ4_BLOCK_BYTES), dtype=np.uint8)
+    out[:, :2] = d_f16.view(np.uint8).reshape(n_blocks, 2)
+    out[:, 2:] = qs
+    return out.tobytes()
+
+
+def _decode_fwht_nxq4(payload: bytes | memoryview, rows: int, cols: int) -> np.ndarray:
+    expected = _fwht_nxq4_payload_bytes(rows, cols)
+    if len(payload) != expected:
+        raise ValueError(f"Invalid fwht_nxq4 payload length: got {len(payload)}, expected {expected}")
+    if rows == 0 or cols == 0:
+        return np.empty((rows, cols), dtype=np.float32)
+    n_groups = (cols + _GROUP_SIZE - 1) // _GROUP_SIZE
+    pad_cols = n_groups * _GROUP_SIZE
+    n_blocks = rows * n_groups
+    raw = np.frombuffer(payload, dtype=np.uint8).reshape(n_blocks, _NXQ4_BLOCK_BYTES)
+    d = np.ascontiguousarray(raw[:, :2]).view("<f2").reshape(n_blocks).astype(np.float32)
+    qs = raw[:, 2:]
+    lo = qs & np.uint8(0x0F)
+    hi = qs >> np.uint8(4)
+    q = np.concatenate([lo, hi], axis=1)
+    y = _NXQ4_CENTROIDS[q] * d[:, None]
+    x_rec = _fwht32_f32(y).reshape(rows, pad_cols) * _rademacher_signs(pad_cols)[None, :]
+    return np.ascontiguousarray(x_rec[:, :cols], dtype=np.float32)
+
+
 class _DualCallable:
     """Allows a codec method to be called on the class or an instance with default key."""
 
@@ -175,7 +300,7 @@ class ActivationWireCodec:
 
     HEADER_SIZE: int = _NXAC_HDR.size
     TAG_SIZE: int = _NXAC_TAG_BYTES
-    MODES: tuple[str, ...] = ("fp32", "bf16", "int8_g32")
+    MODES: tuple[str, ...] = ("fp32", "bf16", "int8_g32", "fwht_nxq4")
 
     def __init__(self, key: bytes | None = None) -> None:
         self.key: bytes = _normalize_mac_key(key)
@@ -195,6 +320,8 @@ class ActivationWireCodec:
             payload_bytes = raw_bytes
         elif mode_norm == "bf16":
             payload_bytes = r * c * 2
+        elif mode_norm == "fwht_nxq4":
+            payload_bytes = _fwht_nxq4_payload_bytes(r, c)
         else:
             payload_bytes = _int8_g32_payload_bytes(r, c)
         return float(raw_bytes) / float(max(1, payload_bytes))
@@ -228,6 +355,8 @@ class ActivationWireCodec:
             payload = arr2d.astype("<f4", copy=False).tobytes()
         elif mode_id == _MODE_BF16:
             payload = _f32_to_bf16_u16_rne(arr2d).tobytes()
+        elif mode_id == _MODE_FWHT_NXQ4:
+            payload = _encode_fwht_nxq4(arr2d)
         else:
             payload = _encode_int8_g32(arr2d)
 
@@ -303,6 +432,8 @@ class ActivationWireCodec:
             else:
                 raw_u16 = np.frombuffer(payload, dtype="<u2", count=rows * cols).reshape(rows, cols)
                 arr2d = _bf16_u16_to_f32(raw_u16)
+        elif mode_id == _MODE_FWHT_NXQ4:
+            arr2d = _decode_fwht_nxq4(payload, rows, cols)
         else:
             arr2d = _decode_int8_g32(payload, rows, cols)
 
@@ -433,6 +564,8 @@ class HeteroClusterPlanner:
     @staticmethod
     def select_net_mode(net_bw_mbps: float) -> str:
         bw = float(net_bw_mbps)
+        if bw < 50.0:
+            return "fwht_nxq4"
         if bw < 500.0:
             return "int8_g32"
         if bw < 5000.0:

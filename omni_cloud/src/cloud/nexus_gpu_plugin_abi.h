@@ -37,6 +37,8 @@ extern "C" {
 #define NEXUS_GPU_CAP_CUDA_GRAPH    (1ull << 13)
 #define NEXUS_GPU_CAP_HIP_ROCM      (1ull << 14)
 #define NEXUS_GPU_CAP_SYCL_ONEAPI   (1ull << 15)
+#define NEXUS_GPU_CAP_NXQ4_H        (1ull << 16)
+#define NEXUS_GPU_CAP_NXQ2_H        (1ull << 17)
 
 typedef struct NexusGpuDeviceSummaryC {
     uint32_t available;

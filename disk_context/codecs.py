@@ -39,6 +39,8 @@ MODE_K8V4 = "k8v4"
 MODE_INT8 = "int8"
 MODE_FP16 = "fp16"
 MODE_MLA_LATENT_BF16 = "mla_latent_bf16"
+MODE_NXQ4_KV = "nxq4_kv"
+MODE_NXQ2_KV = "nxq2_kv"
 
 VALID_MODES: tuple[str, ...] = (
     MODE_BF16_EXACT,
@@ -48,6 +50,8 @@ VALID_MODES: tuple[str, ...] = (
     MODE_INT8,
     MODE_FP16,
     MODE_MLA_LATENT_BF16,
+    MODE_NXQ4_KV,
+    MODE_NXQ2_KV,
 )
 
 MODE_TO_ID: dict[str, int] = {
@@ -58,8 +62,22 @@ MODE_TO_ID: dict[str, int] = {
     MODE_INT8: 5,
     MODE_FP16: 6,
     MODE_MLA_LATENT_BF16: 7,
+    MODE_NXQ4_KV: 8,
+    MODE_NXQ2_KV: 9,
 }
 ID_TO_MODE: dict[int, str] = {v: k for k, v in MODE_TO_ID.items()}
+
+MODE_ALIASES: dict[str, str] = {
+    "fwht_nxq4": MODE_NXQ4_KV,
+    "fwht_nxq2": MODE_NXQ2_KV,
+}
+
+
+def normalize_kv_mode(mode: str) -> str:
+    """Normalize KV mode aliases (e.g. 'fwht_nxq4' -> 'nxq4_kv')."""
+    key = str(mode).strip().lower()
+    return MODE_ALIASES.get(key, key)
+
 
 CODEC_RAW = 0
 CODEC_ZLIB = 1
@@ -69,6 +87,8 @@ CODEC_RANS_LOHI = 5
 CODEC_QUANT_Q8 = 6
 CODEC_QUANT_Q4_0 = 7
 CODEC_ZEXP_COMPACT = 11
+CODEC_NXQ4_H = 21
+CODEC_NXQ2_H = 22
 
 CODEC_NAMES: dict[int, str] = {
     CODEC_RAW: "RAW_BYPASS",
@@ -79,6 +99,8 @@ CODEC_NAMES: dict[int, str] = {
     CODEC_QUANT_Q8: "Q8_0",
     CODEC_QUANT_Q4_0: "Q4_0",
     CODEC_ZEXP_COMPACT: "ZEXP_COMPACT",
+    CODEC_NXQ4_H: "NXQ4_H",
+    CODEC_NXQ2_H: "NXQ2_H",
 }
 
 PROFILE_FAST = "fast"
@@ -2312,6 +2334,172 @@ def _dequant_group32_q8(q: np.ndarray, scales: np.ndarray, enc_dim: int) -> np.n
 
 
 # ---------------------------------------------------------------------------
+# NEXUS v45.0 HYPERNOVA: Rademacher + FWHT-32 NXQ4_H (4.5 bpw) / NXQ2_H (2.5 bpw)
+# ---------------------------------------------------------------------------
+_INV_SQRT32 = np.float32(0.17677669529663688)
+_NXQ4_LUT_I8 = np.array(
+    [-104, -79, -62, -48, -36, -25, -15, -5, 5, 15, 25, 36, 48, 62, 79, 104],
+    dtype=np.float32,
+)
+_NXQ4_CENTROIDS = (_NXQ4_LUT_I8 * np.float32(1.0 / 38.2)).astype(np.float32)
+_NXQ4_MIDPOINTS = (np.float32(0.5) * (_NXQ4_CENTROIDS[:-1] + _NXQ4_CENTROIDS[1:])).astype(np.float32)
+_NXQ2_LUT_I8 = np.array([-100, -30, 30, 100], dtype=np.float32)
+_NXQ2_CENTROIDS = (_NXQ2_LUT_I8 * np.float32(1.5104176 / 100.0)).astype(np.float32)
+_NXQ2_MIDPOINTS = (np.float32(0.5) * (_NXQ2_CENTROIDS[:-1] + _NXQ2_CENTROIDS[1:])).astype(np.float32)
+_NXQ_SIGN_SEED = np.uint64(0x4E58514841443332)
+_NXQ_SIGN_CACHE: dict[int, np.ndarray] = {}
+_NXQ4_BLOCK_BYTES = 18
+_NXQ2_BLOCK_BYTES = 10
+
+
+def _nxq_rademacher_signs(n: int) -> np.ndarray:
+    cached = _NXQ_SIGN_CACHE.get(n)
+    if cached is not None:
+        return cached
+    with np.errstate(over="ignore"):
+        x = np.arange(n, dtype=np.uint64) + np.uint64(0x9E3779B97F4A7C15)
+        x ^= _NXQ_SIGN_SEED
+        x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        x = x ^ (x >> np.uint64(31))
+    signs = np.where((x & np.uint64(1)) == 0, np.float32(1.0), np.float32(-1.0)).astype(np.float32)
+    signs.setflags(write=False)
+    if len(_NXQ_SIGN_CACHE) < 64:
+        _NXQ_SIGN_CACHE[n] = signs
+    return signs
+
+
+def _fwht32_f32(x: np.ndarray) -> np.ndarray:
+    """Orthonormal self-inverse Sylvester FWHT-32 along the last axis (size 32)."""
+    orig_shape = x.shape
+    flat = np.ascontiguousarray(x, dtype=np.float32).reshape(-1, _GROUP_SIZE).copy()
+    h = 1
+    while h < _GROUP_SIZE:
+        view = flat.reshape(-1, _GROUP_SIZE // (2 * h), 2, h)
+        a = view[:, :, 0, :].copy()
+        b = view[:, :, 1, :].copy()
+        view[:, :, 0, :] = a + b
+        view[:, :, 1, :] = a - b
+        h <<= 1
+    flat *= _INV_SQRT32
+    return flat.reshape(orig_shape)
+
+
+def _quant_nxq_h(x: np.ndarray, *, bits: int) -> tuple[bytes, int]:
+    """Pack FP32 tensor [H, T, D] into Rademacher+FWHT-32 NXQ4_H (18B/32) or NXQ2_H (10B/32)."""
+    arr = np.asarray(x, dtype=np.float32)
+    orig_d = int(arr.shape[-1])
+    enc_dim = max(_GROUP_SIZE, ((orig_d + _GROUP_SIZE - 1) // _GROUP_SIZE) * _GROUP_SIZE)
+    if arr.size == 0:
+        return b"", enc_dim
+    if enc_dim != orig_d:
+        pad_spec = [(0, 0)] * (arr.ndim - 1) + [(0, enc_dim - orig_d)]
+        arr = np.pad(arr, pad_spec, mode="constant")
+    clean = np.where(np.isfinite(arr), arr, np.float32(0.0)).astype(np.float32, copy=False)
+    signs = _nxq_rademacher_signs(enc_dim)
+    y = _fwht32_f32((clean * signs).reshape(-1, _GROUP_SIZE))
+    n_blocks = int(y.shape[0])
+
+    if bits == 4:
+        centroids = _NXQ4_CENTROIDS
+        midpoints = _NXQ4_MIDPOINTS
+        blk_bytes = _NXQ4_BLOCK_BYTES
+    elif bits == 2:
+        centroids = _NXQ2_CENTROIDS
+        midpoints = _NXQ2_MIDPOINTS
+        blk_bytes = _NXQ2_BLOCK_BYTES
+    else:
+        raise ValueError(f"Unsupported NXQ bit-width: {bits}")
+
+    rms = np.sqrt(np.mean(y * y, axis=-1)).astype(np.float32)
+    inv_d = np.divide(np.float32(1.0), rms, out=np.zeros_like(rms), where=(rms > 0.0))
+    q = np.searchsorted(midpoints, y * inv_d[:, None])
+    q = np.where(rms[:, None] > 0.0, q, 0)
+
+    d = rms
+    for it in range(2):
+        cq = centroids[q]
+        denom = np.sum(cq * cq, axis=-1)
+        numer = np.sum(y * cq, axis=-1)
+        d = np.divide(
+            numer,
+            denom,
+            out=np.zeros_like(denom),
+            where=(denom > np.float32(1e-12)),
+        ).astype(np.float32)
+        d = np.maximum(d, np.float32(0.0))
+        if it == 0:
+            inv_d = np.divide(np.float32(1.0), d, out=np.zeros_like(d), where=(d > 0.0))
+            q = np.searchsorted(midpoints, y * inv_d[:, None])
+            q = np.where(d[:, None] > 0.0, q, 0)
+
+    d_f16 = np.clip(d, 0.0, 65504.0).astype("<f2")
+    d_eff = d_f16.astype(np.float32)
+    inv_d = np.divide(np.float32(1.0), d_eff, out=np.zeros_like(d_eff), where=(d_eff > 0.0))
+    q_u8 = np.searchsorted(midpoints, y * inv_d[:, None]).astype(np.uint8)
+    q_u8 = np.where(d_eff[:, None] > 0.0, q_u8, np.uint8(0))
+
+    if bits == 4:
+        qs = (q_u8[:, :16] | (q_u8[:, 16:] << np.uint8(4))).astype(np.uint8)
+    else:
+        qs = (
+            q_u8[:, 0:8]
+            | (q_u8[:, 8:16] << np.uint8(2))
+            | (q_u8[:, 16:24] << np.uint8(4))
+            | (q_u8[:, 24:32] << np.uint8(6))
+        ).astype(np.uint8)
+
+    out = np.empty((n_blocks, blk_bytes), dtype=np.uint8)
+    out[:, :2] = d_f16.view(np.uint8).reshape(n_blocks, 2)
+    out[:, 2:] = qs
+    return out.tobytes(), enc_dim
+
+
+def _dequant_nxq_h(
+    payload: bytes | bytearray | memoryview,
+    shape_htd: tuple[int, int, int],
+    *,
+    bits: int,
+) -> np.ndarray:
+    H, T, enc_dim = shape_htd
+    if H == 0 or T == 0:
+        return np.empty((H, T, enc_dim), dtype=np.float32)
+    if bits == 4:
+        centroids = _NXQ4_CENTROIDS
+        blk_bytes = _NXQ4_BLOCK_BYTES
+    elif bits == 2:
+        centroids = _NXQ2_CENTROIDS
+        blk_bytes = _NXQ2_BLOCK_BYTES
+    else:
+        raise ValueError(f"Unsupported NXQ bit-width: {bits}")
+    n_groups = enc_dim // _GROUP_SIZE
+    n_blocks = H * T * n_groups
+    expected = n_blocks * blk_bytes
+    if len(payload) != expected:
+        raise KVCacheCorruptionError(
+            f"NXQ{bits}_H payload length mismatch: got {len(payload)}, expected {expected}"
+        )
+    raw = np.frombuffer(payload, dtype=np.uint8).reshape(n_blocks, blk_bytes)
+    d = np.ascontiguousarray(raw[:, :2]).view("<f2").reshape(n_blocks).astype(np.float32)
+    qs = raw[:, 2:]
+    if bits == 4:
+        q = np.concatenate([qs & np.uint8(0x0F), qs >> np.uint8(4)], axis=1)
+    else:
+        q = np.concatenate(
+            [
+                qs & np.uint8(0x03),
+                (qs >> np.uint8(2)) & np.uint8(0x03),
+                (qs >> np.uint8(4)) & np.uint8(0x03),
+                (qs >> np.uint8(6)) & np.uint8(0x03),
+            ],
+            axis=1,
+        )
+    y = centroids[q] * d[:, None]
+    x_rec = _fwht32_f32(y).reshape(H, T, enc_dim) * _nxq_rademacher_signs(enc_dim)
+    return np.ascontiguousarray(x_rec, dtype=np.float32)
+
+
+# ---------------------------------------------------------------------------
 # Exact per-page geometry statistics (native kv_page_stats_f32 or NumPy)
 # ---------------------------------------------------------------------------
 def compute_kv_page_stats(
@@ -2439,6 +2627,7 @@ def encode_kv_page(
 
     Returns ``(codec_id, payload_bytes, crc32_u32, stats_dict)``.
     """
+    mode = normalize_kv_mode(mode)
     if mode not in MODE_TO_ID:
         raise ValueError(f"Unsupported kv_mode {mode!r}; choose from {VALID_MODES}")
     profile = str(compression_profile)
@@ -2680,6 +2869,27 @@ def encode_kv_page(
             stats = {"enc_dim": enc_dim, "logical_bytes": logical_bytes, "has_stats": False}
         return CODEC_QUANT_Q8, payload, zlib.crc32(payload) & 0xFFFFFFFF, stats
 
+    if mode in (MODE_NXQ4_KV, MODE_NXQ2_KV):
+        bits = 4 if mode == MODE_NXQ4_KV else 2
+        cid = CODEC_NXQ4_H if bits == 4 else CODEC_NXQ2_H
+        k_packed, enc_dim = _quant_nxq_h(k_f, bits=bits)
+        v_packed, _ = _quant_nxq_h(v_f, bits=bits)
+        payload = _QUANT_HDR.pack(enc_dim) + k_packed + v_packed
+        if compute_stats:
+            k_rec = _dequant_nxq_h(k_packed, (H, T, enc_dim), bits=bits)[..., :D]
+            err = k_rec - k_f
+            r_quant = (
+                np.sqrt(np.max(np.sum(err * err, axis=-1), axis=1)).astype(np.float32)
+                if T > 0
+                else np.zeros(H, dtype=np.float32)
+            )
+            stats = compute_kv_page_stats(k_f, r_quant=r_quant)
+            stats["enc_dim"] = enc_dim
+            stats["logical_bytes"] = logical_bytes
+        else:
+            stats = {"enc_dim": enc_dim, "logical_bytes": logical_bytes, "has_stats": False}
+        return cid, payload, crc32_ieee_fast(payload), stats
+
     raise ValueError(f"Unhandled kv_mode: {mode!r}")
 
 
@@ -2737,6 +2947,7 @@ def decode_kv_page(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Verify CRC32 (unless ``expected_crc32=None``) and reconstruct ``(k_f32, v_f32)`` ``[H, T, D]``."""
     mv, verify_inner = _verify_crc_mv(payload_bytes, expected_crc32)
+    mode = normalize_kv_mode(mode)
     if mode not in MODE_TO_ID:
         raise KVCacheCorruptionError(f"Unknown KV page mode: {mode!r}")
 
@@ -2864,6 +3075,22 @@ def decode_kv_page(
         vs = np.frombuffer(mv[off : off + sc_bytes], dtype=np.float16).reshape(H, T, n_groups)
         k_f = _dequant_group32_q8(kq, ks, enc_dim)[..., :D]
         v_f = _dequant_group32_q8(vq, vs, enc_dim)[..., :D]
+        return np.ascontiguousarray(k_f, dtype=np.float32), np.ascontiguousarray(v_f, dtype=np.float32)
+
+    if mode in (MODE_NXQ4_KV, MODE_NXQ2_KV):
+        bits = 4 if mode == MODE_NXQ4_KV else 2
+        expected_cid = CODEC_NXQ4_H if bits == 4 else CODEC_NXQ2_H
+        if cid != expected_cid:
+            raise KVCacheCorruptionError(
+                f"{mode} codec mismatch: got {cid}, expected {expected_cid}"
+            )
+        blk_bytes = _NXQ4_BLOCK_BYTES if bits == 4 else _NXQ2_BLOCK_BYTES
+        half_bytes = H * T * n_groups * blk_bytes
+        if off + 2 * half_bytes != len(mv):
+            raise KVCacheCorruptionError(f"{mode} payload length mismatch")
+        k_f = _dequant_nxq_h(mv[off : off + half_bytes], (H, T, enc_dim), bits=bits)[..., :D]
+        off += half_bytes
+        v_f = _dequant_nxq_h(mv[off : off + half_bytes], (H, T, enc_dim), bits=bits)[..., :D]
         return np.ascontiguousarray(k_f, dtype=np.float32), np.ascontiguousarray(v_f, dtype=np.float32)
 
     raise KVCacheCorruptionError(f"Unhandled mode={mode!r}")
@@ -3434,6 +3661,8 @@ def paged_attn_native_bf16_f32(
 __all__ = [
     "CODEC_DELTA_BP",
     "CODEC_NAMES",
+    "CODEC_NXQ2_H",
+    "CODEC_NXQ4_H",
     "CODEC_QUANT_Q4_0",
     "CODEC_QUANT_Q8",
     "CODEC_RANS_LOHI",
@@ -3444,6 +3673,7 @@ __all__ = [
     "DiskContextError",
     "ID_TO_MODE",
     "KVCacheCorruptionError",
+    "MODE_ALIASES",
     "MODE_BF16_EXACT",
     "MODE_FP16",
     "MODE_FP32_EXACT",
@@ -3451,6 +3681,8 @@ __all__ = [
     "MODE_INT8",
     "MODE_K8V4",
     "MODE_MLA_LATENT_BF16",
+    "MODE_NXQ2_KV",
+    "MODE_NXQ4_KV",
     "MODE_TO_ID",
     "PROFILE_BALANCED",
     "PROFILE_FAST",
@@ -3470,6 +3702,7 @@ __all__ = [
     "encode_mla_latent_page",
     "f32_to_bf16_u16",
     "fwht_f32",
+    "normalize_kv_mode",
     "paged_attn_native_bf16_f32",
     "paged_attn_native_f32",
     "probe_native_capabilities",

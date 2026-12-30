@@ -1,4 +1,4 @@
-"""NEXUS v44.0 SINGULARITY — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v45.0 HYPERNOVA — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -103,6 +103,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ChatTemplateRenderer": (".core.tool_parser", "ChatTemplateRenderer"),
     "PrefixStableCompactor": (".core.context_compactor", "PrefixStableCompactor"),
     "normalize_reasoning_params": (".core.tool_parser", "normalize_reasoning_params"),
+    # v45.0 HYPERNOVA lazy exports
+    "NxqMatrix": (".native_ffi", "NxqMatrix"),
+    "QuantDraftConfig": (".core.quant_spec", "QuantDraftConfig"),
+    "QuantShadowGraph": (".core.quant_spec", "QuantShadowGraph"),
+    "NexusLosslessQuantDrafter": (".core.quant_spec", "NexusLosslessQuantDrafter"),
+    "render_studio_html": (".ui", "render_studio_html"),
+    "run_quant_comparison": (".ui", "run_quant_comparison"),
 }
 
 
@@ -226,4 +233,11 @@ __all__ = [
     "ChatTemplateRenderer",
     "PrefixStableCompactor",
     "normalize_reasoning_params",
+    # v45.0 HYPERNOVA exports
+    "NxqMatrix",
+    "QuantDraftConfig",
+    "QuantShadowGraph",
+    "NexusLosslessQuantDrafter",
+    "render_studio_html",
+    "run_quant_comparison",
 ]

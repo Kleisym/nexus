@@ -67,6 +67,8 @@ class GGMLType(IntEnum):
     F64 = 28
     IQ1_M = 29
     BF16 = 30
+    NXQ4_H = 40
+    NXQ2_H = 41
     Q2_0 = 42
 
 
@@ -101,6 +103,8 @@ GGML_BLOCK_TABLE: dict[int, tuple[int, int]] = {
     int(GGMLType.F64): (1, 8),
     int(GGMLType.IQ1_M): (256, 56),
     int(GGMLType.BF16): (1, 2),
+    int(GGMLType.NXQ4_H): (32, 18),
+    int(GGMLType.NXQ2_H): (32, 10),
     int(GGMLType.Q2_0): (64, 18),
 }
 
