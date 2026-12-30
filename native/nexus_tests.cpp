@@ -7960,7 +7960,7 @@ static int test_v48_omniscience_all_breakthroughs() {
     // 3. Persistent NexusNxqShadowRunnerHandle + draft_tree + logits_last_only
     float sh_err = 0.0f;
     {
-        const uint32_t NL = 2u, H = 64u, I = 128u, QH = 4u, KVH = 2u, HD = 32u, V = 64u, MAX_SEQ = 32u, M = 6u;
+        const uint32_t NL = 2u, H = 64u, I = 128u, QH = 4u, KVH = 2u, HD = 16u, V = 64u, MAX_SEQ = 32u, M = 6u;
         const size_t nbh = H / 32u, nbi = I / 32u;
         const size_t b_hh = static_cast<size_t>(H) * nbh * 10u;
         const size_t b_ih = static_cast<size_t>(I) * nbh * 10u;
@@ -8053,7 +8053,7 @@ static int test_v48_omniscience_all_breakthroughs() {
             std::printf("FAIL v48 hc fused kernels\n"); return 1;
         }
         const uint32_t H = 32u, NH = 2u, DK = 8u, DV = 8u, QKV = NH * (2u * DK + DV), FD = QKV + NH * DV + 2u * NH;
-        std::vector<float> xd(T * H), wf(FD * H), cw(QKV * 3u, 0.1f), cs(QKV * 2u, 0.0f), ss(NH * DK * DV, 0.0f), wo(H * NH * DV), od(T * H);
+        std::vector<float> xd(T * H), wf(FD * H), cw(QKV * 3u, 0.1f), cs(QKV * 3u, 0.0f), ss(NH * DK * DV, 0.0f), wo(H * NH * DV), od(T * H);
         for (auto& v : xd) v = sm_gauss(rng, 0.3f);
         for (auto& v : wf) v = sm_gauss(rng, 0.1f);
         for (auto& v : wo) v = sm_gauss(rng, 0.1f);
