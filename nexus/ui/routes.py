@@ -1,4 +1,4 @@
-"""FastAPI route registration for the NEXUS Embedded Studio UI & API."""
+"""FastAPI route registration for the NEXUS v49.0 SOVEREIGN Embedded Studio UI & API (10-proof refutation)."""
 from __future__ import annotations
 
 import asyncio

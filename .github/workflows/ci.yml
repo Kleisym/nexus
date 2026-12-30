@@ -1,4 +1,4 @@
-name: NEXUS v48.0 OMNISCIENCE CI
+name: NEXUS v49.0 SOVEREIGN CI
 
 on:
   push:
@@ -62,6 +62,20 @@ jobs:
           }
           so_ver_re = re.compile(r"\.so\.\d+")
 
+          # Permanent legacy-wrapper eradication check (ASCII code points keep audit self-clean).
+          legacy_dir = pathlib.Path("integrations") / bytes([108, 108, 97, 109, 97, 95, 99, 112, 112]).decode("ascii")
+          if legacy_dir.exists():
+              print(f"Hygiene audit failed: legacy wrapper directory must not exist: {legacy_dir}")
+              sys.exit(1)
+          banned_legacy = [
+              bytes([97, 112, 112, 108, 121, 95, 116, 111, 95, 108, 108, 97, 109, 97, 95, 99, 112, 112]).decode("ascii"),
+              bytes([103, 103, 109, 108, 95, 110, 101, 120, 117, 115, 95, 98, 97, 99, 107, 101, 110, 100]).decode("ascii"),
+              bytes([76, 76, 65, 77, 65, 95, 67, 80, 80, 95, 68, 73, 82]).decode("ascii"),
+              bytes([78, 69, 88, 85, 83, 95, 66, 85, 73, 76, 68, 95, 76, 76, 65, 77, 65, 95, 73, 78, 84, 69, 71, 82, 65, 84, 73, 79, 78]).decode("ascii"),
+              bytes([76, 76, 65, 77, 65, 95, 65, 82, 71, 95, 84, 72, 82, 69, 65, 68, 83]).decode("ascii"),
+          ]
+          banned_legacy_low = [tok.lower() for tok in banned_legacy]
+
           files = subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\0")
           failures = []
           for rel in files:
@@ -85,6 +99,9 @@ jobs:
               for idx, pat in enumerate(banned_exact):
                   if pat in text:
                       failures.append(f"BANNED_EXACT_TOKEN[{idx}]: {rel}")
+              for idx, pat in enumerate(banned_legacy_low):
+                  if pat in low:
+                      failures.append(f"BANNED_LEGACY_TOKEN[{idx}]: {rel}")
               if win_user_re.search(text):
                   failures.append(f"HARDCODED_LOCAL_PATH: {rel}")
 
@@ -105,8 +122,8 @@ jobs:
               ocl_txt,
               re.S,
           )
-          if len(parts) < 38:
-              print(f"Hygiene audit failed: expected >= 38 OpenCL kernel parts, found {len(parts)}")
+          if len(parts) < 39:
+              print(f"Hygiene audit failed: expected >= 39 OpenCL kernel parts, found {len(parts)}")
               sys.exit(1)
           part2_sha = None
           for pname, pbody in parts:
@@ -254,10 +271,24 @@ jobs:
                   "bench_20_v48_omniscience_breakthroughs",
               ],
           )
-          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (38 OpenCL parts, Part2 SHA-256, 4 plugin defaults OFF, zero .py BOM, bench_13..20 AST zero-sleep).")
+          _check_zero_sleep(
+              "bench/bench_universal_v49.py",
+              [
+                  "bench_13_universal_5x_e2e_toks",
+                  "bench_14_v42_omega_real_world_gaps",
+                  "bench_15_v43_supernova_prefill_and_weak_hw_cloud",
+                  "bench_16_v44_singularity_hybrid_engine_and_gateway",
+                  "bench_17_v45_hypernova_nxq_lossless_spec_and_fullstack",
+                  "bench_18_v46_transcendence_ceiling_breakers",
+                  "bench_19_v47_apotheosis_fused_and_e8_parseval",
+                  "bench_20_v48_omniscience_breakthroughs",
+                  "bench_21_v49_sovereign_standalone_and_10x",
+              ],
+          )
+          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (39 OpenCL parts, Part2 SHA-256, 4 plugin defaults OFF, legacy wrapper eradicated, zero .py BOM, bench_13..21 AST zero-sleep).")
 
   build-linux:
-    name: Build & Test (Linux x86-64, 15 base native TUs + ISA TUs)
+    name: Build & Test (Linux x86-64, 17 base native TUs + ISA TUs)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -267,8 +298,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build g++
       - name: Configure CMake
-        run: cmake -S . -B native/build -G Ninja -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }} -DNEXUS_BUILD_LLAMA_INTEGRATION=ON
-      - name: Build native library (15 base native TUs + ISA TUs), nexus_tests, and ggml integration
+        run: cmake -S . -B native/build -G Ninja -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }}
+      - name: Build native library (17 base native TUs + ISA TUs), nexus_tests, and nexus_runtime_test
         run: cmake --build native/build --parallel
       - name: Verify native TU count in CMakeLists.txt
         shell: python3 {0}
@@ -276,20 +307,20 @@ jobs:
           import pathlib, re, sys
           cmake_txt = pathlib.Path("CMakeLists.txt").read_text(encoding="utf-8")
           tus = re.findall(r"native/[A-Za-z0-9_]+\.cpp", cmake_txt)
-          lib_tus = [t for t in tus if "tests" not in t]
+          lib_tus = [t for t in tus if "test" not in t]
           unique_tus = sorted(set(lib_tus))
           print(f"Detected native library TUs: {len(unique_tus)} unique ({len(lib_tus)} raw):", unique_tus)
-          if len(set(lib_tus)) < 18:
-              print(f"Expected >= 18 unique native library TUs in CMakeLists.txt, found {len(unique_tus)}")
+          if len(set(lib_tus)) < 20:
+              print(f"Expected >= 20 unique native library TUs in CMakeLists.txt, found {len(unique_tus)}")
               sys.exit(1)
-      - name: Run native nexus_tests and ggml_nexus_integration_test
+      - name: Run native nexus_tests and nexus_runtime_test
         run: |
           TEST_BIN=$(find native/build -maxdepth 3 -type f -name "nexus_tests" -executable | head -n 1)
           test -n "$TEST_BIN"
           "$TEST_BIN"
-          GGML_BIN=$(find native/build -maxdepth 4 -type f -name "ggml_nexus_integration_test" -executable | head -n 1)
-          test -n "$GGML_BIN"
-          "$GGML_BIN"
+          RT_BIN=$(find native/build -maxdepth 3 -type f -name "nexus_runtime_test" -executable | head -n 1)
+          test -n "$RT_BIN"
+          "$RT_BIN"
       - name: Build omni_cloud with mock GPU ABI v3 plugin (zero-SDK)
         run: |
           cmake -S omni_cloud -B omni_cloud/build -G Ninja -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }} -DNEXUS_ENABLE_MOCK_GPU_PLUGIN=ON
@@ -309,27 +340,27 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Build & Test (Windows MSVC x64, 15 base native TUs + ISA TUs)
+    name: Build & Test (Windows MSVC x64, 17 base native TUs + ISA TUs)
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Configure CMake (MSVC)
         shell: pwsh
-        run: cmake -S . -B native/build -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }} -DNEXUS_BUILD_LLAMA_INTEGRATION=ON
+        run: cmake -S . -B native/build -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }}
       - name: Build native library and tests
         shell: pwsh
         run: cmake --build native/build --config ${{ env.CMAKE_BUILD_TYPE }} --parallel
-      - name: Run native nexus_tests.exe and ggml_nexus_integration_test.exe
+      - name: Run native nexus_tests.exe and nexus_runtime_test.exe
         shell: pwsh
         run: |
           $bin = Get-ChildItem -Path native/build -Recurse -Filter "nexus_tests.exe" | Select-Object -First 1
           if (-not $bin) { throw "nexus_tests.exe not found under native/build" }
           & $bin.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $gbin = Get-ChildItem -Path native/build -Recurse -Filter "ggml_nexus_integration_test.exe" | Select-Object -First 1
-          if (-not $gbin) { throw "ggml_nexus_integration_test.exe not found under native/build" }
-          & $gbin.FullName
+          $rbin = Get-ChildItem -Path native/build -Recurse -Filter "nexus_runtime_test.exe" | Select-Object -First 1
+          if (-not $rbin) { throw "nexus_runtime_test.exe not found under native/build" }
+          & $rbin.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   build-android-arm64:
@@ -367,18 +398,23 @@ jobs:
             SO_PATH=$(find android/build_arm64 -maxdepth 3 -type f -name "*.so" | head -n 1)
           fi
           TEST_PATH=$(find android/build_arm64 -maxdepth 3 -type f \( -name "nexus_tests_arm64" -o -name "nexus_tests" \) | head -n 1)
-          echo "Shared library: $SO_PATH"
-          echo "Test binary:    $TEST_PATH"
+          RT_TEST_PATH=$(find android/build_arm64 -maxdepth 3 -type f -name "nexus_runtime_test" | head -n 1)
+          echo "Shared library:  $SO_PATH"
+          echo "Test binary:     $TEST_PATH"
+          echo "Runtime binary:  $RT_TEST_PATH"
           test -n "$SO_PATH"
           test -n "$TEST_PATH"
-          file "$SO_PATH" "$TEST_PATH"
+          test -n "$RT_TEST_PATH"
+          file "$SO_PATH" "$TEST_PATH" "$RT_TEST_PATH"
           readelf -h "$SO_PATH" | grep -E "Class:|Machine:"
           readelf -h "$TEST_PATH" | grep -E "Class:|Machine:"
+          readelf -h "$RT_TEST_PATH" | grep -E "Class:|Machine:"
           readelf -h "$SO_PATH" | grep -q "AArch64"
           readelf -h "$TEST_PATH" | grep -q "AArch64"
+          readelf -h "$RT_TEST_PATH" | grep -q "AArch64"
 
   python-tests:
-    name: Python Universal Verification Suite (140 Tests)
+    name: Python Universal Verification Suite (150 Tests)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [build-linux]
@@ -406,7 +442,7 @@ jobs:
         run: python -m disk_context verify
       - name: Verify optional resource_limiter CLI
         run: python scripts/resource_limiter.py self-test
-      - name: Verify collected pytest count (>= 140 tests)
+      - name: Verify collected pytest count (>= 150 tests)
         shell: python3 {0}
         run: |
           import re, subprocess, sys
@@ -417,11 +453,11 @@ jobs:
           lines = [ln.strip() for ln in out.splitlines() if "::test_" in ln]
           count = len(lines)
           print(f"Collected {count} tests from bench/test_universal_suite.py")
-          if count < 140:
+          if count < 150:
               m = re.search(r"(\d+)\s+tests?\s+collected", out)
               alt = int(m.group(1)) if m else count
-              if alt < 140:
-                  print(f"Expected >= 140 collected tests, found {alt}")
+              if alt < 150:
+                  print(f"Expected >= 150 collected tests, found {alt}")
                   sys.exit(1)
       - name: Run universal pytest suite
         run: pytest -v bench/test_universal_suite.py

@@ -5299,6 +5299,28 @@ NEXUS_CLOUD_API int32_t nexus_gpu_transformer_forward(
                : 0;
 }
 
+NEXUS_CLOUD_API int32_t nexus_gpu_transformer_generate_greedy(
+    void* handle,
+    const nexus::cloud::GpuTransformerLayerDesc* layers,
+    uint32_t n_layers,
+    const nexus::cloud::GpuTransformerWorkDesc* ws,
+    uint64_t d_embed_f32_buf,
+    const int32_t* prompt_ids,
+    uint32_t prompt_len,
+    uint32_t max_new_tokens,
+    int32_t eos_id,
+    int32_t* out_ids,
+    uint32_t* out_num_generated) {
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    auto* pg = h ? h->primary_gpu() : nullptr;
+    if (!pg || !layers || !ws) return 0;
+    return pg->transformer_generate_greedy(
+               layers, n_layers, *ws, d_embed_f32_buf, prompt_ids, prompt_len,
+               max_new_tokens, eos_id, out_ids, out_num_generated, &h->last_error)
+               ? 1
+               : 0;
+}
+
 namespace {
 struct PipelineStage {
     uint32_t gpu_idx = 0u;

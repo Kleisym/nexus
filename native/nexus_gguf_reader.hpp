@@ -64,7 +64,11 @@ enum class GgufGgmlType : uint32_t {
     F64     = 28,
     IQ1_M   = 29,
     BF16    = 30,
-    Q2_0    = 42
+    NXQ4_H  = 40,
+    NXQ2_H  = 41,
+    Q2_0    = 42,
+    NXQ2_E8 = 43,
+    NXQ_MIX = 44
 };
 
 inline bool ggml_type_layout(uint32_t t, uint32_t& block_elems, uint32_t& block_bytes) noexcept {
@@ -84,6 +88,10 @@ inline bool ggml_type_layout(uint32_t t, uint32_t& block_elems, uint32_t& block_
         case GgufGgmlType::Q8_0:    block_elems = 32;  block_bytes = 34;  return true;
         case GgufGgmlType::Q8_1:    block_elems = 32;  block_bytes = 36;  return true;
         case GgufGgmlType::Q2_0:    block_elems = 64;  block_bytes = 18;  return true;
+        case GgufGgmlType::NXQ4_H:  block_elems = 32;  block_bytes = 18;  return true;
+        case GgufGgmlType::NXQ2_H:  block_elems = 32;  block_bytes = 10;  return true;
+        case GgufGgmlType::NXQ2_E8: block_elems = 32;  block_bytes = 10;  return true;
+        case GgufGgmlType::NXQ_MIX: block_elems = 32;  block_bytes = 10;  return true;
         case GgufGgmlType::Q2_K:    block_elems = 256; block_bytes = 84;  return true;
         case GgufGgmlType::Q3_K:    block_elems = 256; block_bytes = 110; return true;
         case GgufGgmlType::Q4_K:    block_elems = 256; block_bytes = 144; return true;
@@ -221,7 +229,7 @@ public:
 
     bool open_file(const std::string& path, std::string* err = nullptr) {
         reset();
-        if (!file_.open(path, true, err)) {
+        if (!file_.open(path, false, err)) {
             return false;
         }
         FileCursor cur{file_, file_.file_size(), 0u};
@@ -244,6 +252,65 @@ public:
     const GgufValue* find_kv(const std::string& key) const noexcept {
         auto it = metadata_.find(key);
         return (it != metadata_.end()) ? &it->second : nullptr;
+    }
+
+    uint32_t get_u32(const std::string& key, uint32_t default_val = 0u) const noexcept {
+        const GgufValue* v = find_kv(key);
+        if (!v) return default_val;
+        uint64_t u = 0;
+        if (v->as_u64(u) && u <= std::numeric_limits<uint32_t>::max()) {
+            return static_cast<uint32_t>(u);
+        }
+        return default_val;
+    }
+
+    int32_t get_i32(const std::string& key, int32_t default_val = 0) const noexcept {
+        const GgufValue* v = find_kv(key);
+        if (!v) return default_val;
+        int64_t i = 0;
+        if (v->as_i64(i) && i >= std::numeric_limits<int32_t>::min() && i <= std::numeric_limits<int32_t>::max()) {
+            return static_cast<int32_t>(i);
+        }
+        return default_val;
+    }
+
+    float get_f32(const std::string& key, float default_val = 0.0f) const noexcept {
+        const GgufValue* v = find_kv(key);
+        if (!v) return default_val;
+        double d = 0.0;
+        if (v->as_f64(d)) return static_cast<float>(d);
+        return default_val;
+    }
+
+    std::string get_str(const std::string& key, const std::string& default_val = "") const {
+        const GgufValue* v = find_kv(key);
+        if (!v || v->type != GgufValueType::STRING) return default_val;
+        return v->str;
+    }
+
+    bool get_string_array(const std::string& key, std::vector<std::string>& out_vec) const {
+        out_vec.clear();
+        const GgufValue* v = find_kv(key);
+        if (!v || v->type != GgufValueType::ARRAY) return false;
+        out_vec.reserve(v->arr.size());
+        for (const auto& el : v->arr) {
+            if (el.type != GgufValueType::STRING) return false;
+            out_vec.push_back(el.str);
+        }
+        return true;
+    }
+
+    bool get_f32_array(const std::string& key, std::vector<float>& out_vec) const {
+        out_vec.clear();
+        const GgufValue* v = find_kv(key);
+        if (!v || v->type != GgufValueType::ARRAY) return false;
+        out_vec.reserve(v->arr.size());
+        for (const auto& el : v->arr) {
+            double d = 0.0;
+            if (!el.as_f64(d)) return false;
+            out_vec.push_back(static_cast<float>(d));
+        }
+        return true;
     }
 
     const GgufTensorInfo* find_tensor(const std::string& name) const noexcept {

@@ -389,7 +389,7 @@ def _bench_workload_z4(quick: bool) -> dict[str, Any]:
     proofs_passed = {k: bool(v.get("passed")) for k, v in ref["proofs"].items()}
     ok = (
         bool(ref["all_passed"])
-        and len(proofs_passed) == 8
+        and len(proofs_passed) >= 8
         and ring_rc == 1
         and c_rc == 0
         and hyp_ok

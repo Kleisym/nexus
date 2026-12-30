@@ -496,6 +496,18 @@ public:
                                     int32_t* out_ids,
                                     std::string* err_out = nullptr) override;
 
+    bool transformer_generate_greedy(const GpuTransformerLayerDesc* layers,
+                                     uint32_t n_layers,
+                                     const GpuTransformerWorkDesc& ws,
+                                     uint64_t d_embed_f32_buf,
+                                     const int32_t* prompt_ids,
+                                     uint32_t prompt_len,
+                                     uint32_t max_new_tokens,
+                                     int32_t eos_id,
+                                     int32_t* out_ids,
+                                     uint32_t* out_num_generated,
+                                     std::string* err_out = nullptr) override;
+
     // v41.0 TITAN: Batched speculative tree decode, absorbed MLA, grouped MoE
     bool decode_layers_batch_dev(const GpuTransformerLayerDesc* layers,
                                  uint32_t n_layers,

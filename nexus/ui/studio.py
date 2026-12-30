@@ -969,7 +969,7 @@ details.think-box pre {{
   <section id="tab-ceiling" class="tab-panel" role="tabpanel">
     <div class="card">
       <div class="card-head">
-        <span class="card-title">NEXUS v48.0 OMNISCIENCE &mdash; Live 8-Proof Ceiling-Breaker Lab</span>
+        <span class="card-title">NEXUS v49.0 SOVEREIGN &mdash; Live 10-Proof Ceiling-Breaker Lab</span>
         <span class="pill" id="cb-verdict-pill">ready</span>
       </div>
       <div class="row-end">
@@ -981,10 +981,10 @@ details.think-box pre {{
           <span>Quick mode (&lt;1s target)</span>
         </label>
         <button type="button" class="btn" id="btn-run-selected">Run Selected</button>
-        <button type="button" class="btn primary" id="btn-run-refutation">Run All 8</button>
+        <button type="button" class="btn primary" id="btn-run-refutation">Run All 10</button>
       </div>
       <div class="row mt-14" id="cb-proof-checks"></div>
-      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 8 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, and Multimodal SIMD proofs.</div>
+      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 10 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, and GPU-Resident Zero-PCIe proofs.</div>
     </div>
 
     <div class="grid-2 mt-14">
@@ -1076,6 +1076,28 @@ details.think-box pre {{
         <div class="kpi-sub" id="cb-sub-mm">TaylorSeer, DriftGate, Cache3D BF16, VisionZip &amp; TemporalDedup native C++20 SIMD vs NumPy</div>
         <div class="mt-14" id="cb-chart-mm"></div>
         <div class="kv-list mt-14" id="cb-kv-mm"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">9. Sovereign Native Runtime (Zero External Engine)</span>
+          <span class="pill" id="cb-pill-natrt">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-natrt">-- <span class="hint">x speedup</span></div>
+        <div class="kpi-sub" id="cb-sub-natrt">Dense &amp; Hybrid C++20 runtime, inline N-gram spec (KL=0), BPE tokenizer &amp; legacy removal</div>
+        <div class="mt-14" id="cb-chart-natrt"></div>
+        <div class="kv-list mt-14" id="cb-kv-natrt"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">10. GPU-Resident Zero-PCIe Decode</span>
+          <span class="pill" id="cb-pill-gpuzero">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-gpuzero">-- <span class="hint">match</span></div>
+        <div class="kpi-sub" id="cb-sub-gpuzero">Single-call resident greedy decode vs host-roundtrip (or headless CPU parity + plugin ABI)</div>
+        <div class="mt-14" id="cb-chart-gpuzero"></div>
+        <div class="kv-list mt-14" id="cb-kv-gpuzero"></div>
       </div>
     </div>
 
@@ -2047,7 +2069,7 @@ details.think-box pre {{
 
   $("btn-refresh-vault").addEventListener("click", loadOverviewOnce);
 
-  // ---------------- Ceiling-Breaker Refutation Lab (8 Proofs) ----------------
+  // ---------------- Ceiling-Breaker Refutation Lab (10 Proofs) ----------------
   const REFUTATION_PROOFS = [
     ["e8_vs_panter_dite", "1. E8 vs Panter-Dite"],
     ["parseval_nxq_kv", "2. Parseval KV & Disk-Ctx"],
@@ -2057,6 +2079,8 @@ details.think-box pre {{
     ["nxar_q_lossless_quant", "6. NXAR-Q Lossless"],
     ["hybrid_engine_sub1ms", "7. Hybrid Sub-1ms"],
     ["multimodal_simd_accel", "8. Multimodal SIMD"],
+    ["sovereign_native_runtime", "9. Sovereign Native Runtime"],
+    ["gpu_resident_zero_pcie", "10. GPU-Resident Zero-PCIe"],
   ];
   $("cb-proof-checks").replaceChildren(...REFUTATION_PROOFS.map(([id, label]) =>
     el("label", {{ class: "chk" }},
@@ -2369,6 +2393,56 @@ details.think-box pre {{
           const kvObj = ks[key] || {{}};
           return [label, `${{Number(kvObj.native_ms || 0).toFixed(4)}} vs ${{Number(kvObj.numpy_ms || 0).toFixed(3)}} ms (err=${{Number(kvObj.max_abs_err || 0).toExponential(1)}})`];
         }}));
+      }}
+
+      const nr = proofs.sovereign_native_runtime;
+      if (nr) {{
+        setProofPill("cb-pill-natrt", Boolean(nr.passed));
+        $("cb-kpi-natrt").replaceChildren(
+          document.createTextNode(Number(nr.speedup_x || 0).toFixed(2) + "x "),
+          el("span", {{ class: "hint" }}, "dense speedup")
+        );
+        $("cb-sub-natrt").textContent = `err=${{Number(nr.max_abs_err || 0).toExponential(2)}} | hyb=${{Number(nr.hybrid_max_abs_err || 0).toExponential(2)}} | KL=${{Number(nr.kl_divergence || 0).toFixed(1)}} | legacy_abs=${{String(nr.legacy_wrapper_absent)}}`;
+        renderCeilingChart("cb-chart-natrt", [
+          {{ label: "Python Engine (ms)", value: nr.python_ms, color: "#f59e0b" }},
+          {{ label: "Native C++20 (ms)", value: nr.native_ms, color: "#22d3ee" }},
+        ], (v) => v.toFixed(3) + " ms");
+        fillKv("cb-kv-natrt", [
+          ["Shape (H,F,L,V)", nr.shape ? nr.shape.join("x") : "--"],
+          ["Dense Err / Match", `${{Number(nr.max_abs_err || 0).toExponential(2)}} / ${{(Number(nr.exact_match_rate || 0) * 100).toFixed(1)}}%`],
+          ["Bit Flips / Spec", `${{nr.bit_flips ?? "--"}} | v=${{nr.spec_verify_calls ?? 0}} acc=${{nr.spec_accepted_draft_tokens ?? 0}}`],
+          ["Hybrid 4L Err", `${{Number(nr.hybrid_max_abs_err || 0).toExponential(2)}} (finite=${{String(Boolean(nr.hybrid_all_finite))}})`],
+          ["Tokenizer BPE RT", String(Boolean(nr.tokenizer_roundtrip_ok))],
+          ["Legacy Absent", `${{String(Boolean(nr.legacy_wrapper_absent))}} | ${{Number(nr.elapsed_ms || 0).toFixed(1)}} ms`],
+        ]);
+      }}
+
+      const gz = proofs.gpu_resident_zero_pcie;
+      if (gz) {{
+        setProofPill("cb-pill-gpuzero", Boolean(gz.passed));
+        $("cb-kpi-gpuzero").replaceChildren(
+          document.createTextNode((Number(gz.exact_match_rate || 0) * 100).toFixed(1) + "% "),
+          el("span", {{ class: "hint" }}, gz.mode === "opencl_gpu_resident" ? "GPU match" : "CPU match")
+        );
+        $("cb-sub-gpuzero").textContent = `mode=${{gz.mode || "--"}} | spill=${{gz.max_spill ?? "--"}} | vram_after=${{gz.vram_after_mb ?? "--"}} MiB`;
+        const gzBars = gz.mode === "opencl_gpu_resident"
+          ? [
+              {{ label: "Host Roundtrip (ms)", value: gz.roundtrip_ms, color: "#f59e0b" }},
+              {{ label: "Resident Greedy (ms)", value: gz.resident_ms, color: "#34d399" }},
+            ]
+          : [
+              {{ label: "Forward Loop (ms)", value: gz.roundtrip_ms, color: "#f59e0b" }},
+              {{ label: "Generate API (ms)", value: gz.resident_ms, color: "#22d3ee" }},
+            ];
+        renderCeilingChart("cb-chart-gpuzero", gzBars, (v) => v.toFixed(3) + " ms");
+        fillKv("cb-kv-gpuzero", [
+          ["Mode", gz.mode || "--"],
+          ["Prompt / New Tok", `${{gz.prompt_len ?? "--"}} / ${{gz.max_new_tokens ?? "--"}}`],
+          ["Exact Match", `${{(Number(gz.exact_match_rate || 0) * 100).toFixed(1)}}%`],
+          ["Max Spill / VRAM", `${{gz.max_spill ?? "--"}} B / ${{gz.vram_after_mb ?? "--"}} MiB`],
+          ["Plugin ABI OK", String(Boolean(gz.plugin_abi_ok))],
+          ["Speedup / Time", `${{gz.speedup_x !== undefined && gz.speedup_x !== null ? Number(gz.speedup_x).toFixed(2) + "x" : "--"}} | ${{Number(gz.elapsed_ms || 0).toFixed(1)}} ms`],
+        ]);
       }}
 
       vp.classList.remove("warn", "ok", "danger");

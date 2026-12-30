@@ -57,12 +57,20 @@ from .native_ffi import (
     NEXUS_QTYPE_Q4_K,
     NEXUS_QTYPE_Q6_K,
     NEXUS_QTYPE_Q8_0,
+    NEXUS_RT_KV_FP32,
+    NEXUS_TOK_MODE_BPE,
+    NEXUS_TOK_MODE_BYTE_BPE,
+    NEXUS_TOK_MODE_UNIGRAM,
+    NativeDenseRuntime,
+    NativeHybridRuntime,
+    NativeTokenizer,
     NexusMatrix,
     NxqMatrix,
     NxqMixMatrix,
     QuantMatrix,
     TmacQ2Matrix,
     bf16_u16_to_f32,
+    cloud_gpu_transformer_generate_greedy,
     deltanet_forward_f32,
     f32_to_bf16_u16,
     hc_post_mix_f32,
@@ -602,6 +610,256 @@ class _SimpleTokenizer:
         return raw.decode("utf-8", errors="replace")
 
 
+class NexusTokenizer:
+    """Native C++20 tokenizer wrapper (BPE / Byte-BPE / Unigram) with exact fallback."""
+
+    def __init__(
+        self,
+        vocab: Optional[Sequence[str | bytes]] = None,
+        *,
+        merges: Optional[Sequence[str | bytes]] = None,
+        scores: Optional[Sequence[float]] = None,
+        mode: int = NEXUS_TOK_MODE_BPE,
+        bos_id: int = -1,
+        eos_id: int = -1,
+        unk_id: int = -1,
+        pad_id: int = -1,
+        vocab_size: int = 256,
+        native_tok: Optional[NativeTokenizer] = None,
+    ) -> None:
+        self._native: Optional[NativeTokenizer] = native_tok
+        self._fallback: Optional[_SimpleTokenizer] = None
+        self.bos_id = int(bos_id)
+        self.eos_id = int(eos_id)
+        self.unk_id = int(unk_id)
+        self.pad_id = int(pad_id)
+        self._vocab_size = max(1, int(vocab_size))
+
+        if self._native is not None:
+            self._vocab_size = max(1, int(self._native.vocab_size))
+            try:
+                sp = self._native.special_ids()
+                self.bos_id = int(sp["bos_id"])
+                self.eos_id = int(sp["eos_id"])
+                self.unk_id = int(sp["unk_id"])
+                self.pad_id = int(sp["pad_id"])
+            except Exception:
+                pass
+            return
+
+        if vocab:
+            vocab_list = list(vocab)
+            self._vocab_size = max(1, len(vocab_list))
+            try:
+                self._native = NativeTokenizer.create(
+                    int(mode),
+                    vocab_list,
+                    merges=merges,
+                    scores=scores,
+                    bos_id=self.bos_id,
+                    eos_id=self.eos_id,
+                    unk_id=self.unk_id,
+                    pad_id=self.pad_id,
+                )
+                sp = self._native.special_ids()
+                self.bos_id = int(sp["bos_id"])
+                self.eos_id = int(sp["eos_id"])
+                self.unk_id = int(sp["unk_id"])
+                self.pad_id = int(sp["pad_id"])
+                return
+            except Exception:
+                self._native = None
+            str_vocab = [
+                x.decode("utf-8", errors="replace") if isinstance(x, (bytes, bytearray)) else str(x)
+                for x in vocab_list
+            ]
+            self._fallback = _SimpleTokenizer(str_vocab, vocab_size=self._vocab_size)
+        else:
+            self._fallback = _SimpleTokenizer(None, vocab_size=self._vocab_size)
+
+    @classmethod
+    def from_gguf(cls, path: str | os.PathLike[str]) -> "NexusTokenizer":
+        try:
+            nt = NativeTokenizer.from_gguf(path)
+            return cls(native_tok=nt)
+        except Exception:
+            with GGUFReader(path, use_mmap=False) as reader:
+                meta = dict(reader.metadata)
+            tok_list = meta.get("tokenizer.ggml.tokens")
+            vsz = len(tok_list) if isinstance(tok_list, list) and tok_list else 256
+            return cls(
+                vocab=None,
+                bos_id=int(meta.get("tokenizer.ggml.bos_token_id", -1)),
+                eos_id=int(meta.get("tokenizer.ggml.eos_token_id", -1)),
+                unk_id=int(meta.get("tokenizer.ggml.unknown_token_id", -1)),
+                pad_id=int(meta.get("tokenizer.ggml.padding_token_id", -1)),
+                vocab_size=vsz,
+            ) if not (isinstance(tok_list, list) and tok_list) else cls._from_fallback_vocab(
+                tok_list,
+                bos_id=int(meta.get("tokenizer.ggml.bos_token_id", -1)),
+                eos_id=int(meta.get("tokenizer.ggml.eos_token_id", -1)),
+                unk_id=int(meta.get("tokenizer.ggml.unknown_token_id", -1)),
+                pad_id=int(meta.get("tokenizer.ggml.padding_token_id", -1)),
+            )
+
+    @classmethod
+    def _from_fallback_vocab(
+        cls,
+        tok_list: Sequence[str],
+        *,
+        bos_id: int = -1,
+        eos_id: int = -1,
+        unk_id: int = -1,
+        pad_id: int = -1,
+    ) -> "NexusTokenizer":
+        obj = cls.__new__(cls)
+        obj._native = None
+        obj._vocab_size = max(1, len(tok_list))
+        obj._fallback = _SimpleTokenizer(tok_list, vocab_size=obj._vocab_size)
+        obj.bos_id = int(bos_id)
+        obj.eos_id = int(eos_id)
+        obj.unk_id = int(unk_id)
+        obj.pad_id = int(pad_id)
+        return obj
+
+    @classmethod
+    def from_tokenizer_json(cls, path: str | os.PathLike[str]) -> "NexusTokenizer":
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        model = data.get("model") or {}
+        mtype = str(model.get("type") or "").strip().lower()
+        pre_tok = data.get("pre_tokenizer") or {}
+        decoder = data.get("decoder") or {}
+        pre_type = str(pre_tok.get("type") or "").strip().lower() if isinstance(pre_tok, dict) else ""
+        dec_type = str(decoder.get("type") or "").strip().lower() if isinstance(decoder, dict) else ""
+        if mtype == "unigram":
+            mode = NEXUS_TOK_MODE_UNIGRAM
+        elif pre_type == "bytelevel" or dec_type == "bytelevel":
+            mode = NEXUS_TOK_MODE_BYTE_BPE
+        else:
+            mode = NEXUS_TOK_MODE_BPE
+
+        raw_vocab = model.get("vocab")
+        vocab_list: list[str] = []
+        scores_list: Optional[list[float]] = None
+        if isinstance(raw_vocab, dict) and raw_vocab:
+            max_id = max(int(v) for v in raw_vocab.values())
+            vocab_list = [""] * (max_id + 1)
+            for tok, tid in raw_vocab.items():
+                vocab_list[int(tid)] = str(tok)
+        elif isinstance(raw_vocab, list) and raw_vocab:
+            vocab_list = []
+            scores_list = []
+            for entry in raw_vocab:
+                if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                    vocab_list.append(str(entry[0]))
+                    scores_list.append(float(entry[1]))
+                else:
+                    vocab_list.append(str(entry))
+                    scores_list.append(0.0)
+
+        bos_id = -1
+        eos_id = -1
+        unk_id = -1
+        pad_id = -1
+        added_tokens = data.get("added_tokens") or []
+        for at in added_tokens:
+            if not isinstance(at, dict) or "id" not in at or "content" not in at:
+                continue
+            aid = int(at["id"])
+            content = str(at["content"])
+            while aid >= len(vocab_list):
+                vocab_list.append("")
+                if scores_list is not None:
+                    scores_list.append(0.0)
+            if not vocab_list[aid]:
+                vocab_list[aid] = content
+            low_c = content.lower()
+            if at.get("special"):
+                if bos_id < 0 and low_c in ("<s>", "<|begin_of_text|>", "<bos>", "<|bos|>"):
+                    bos_id = aid
+                elif eos_id < 0 and low_c in ("</s>", "<|endoftext|>", "<|end_of_text|>", "<eos>", "<|eos|>"):
+                    eos_id = aid
+                elif unk_id < 0 and low_c in ("<unk>", "<|unk|>"):
+                    unk_id = aid
+                elif pad_id < 0 and low_c in ("<pad>", "<|pad|>"):
+                    pad_id = aid
+
+        unk_tok = model.get("unk_token")
+        if unk_id < 0 and isinstance(unk_tok, str) and isinstance(raw_vocab, dict) and unk_tok in raw_vocab:
+            unk_id = int(raw_vocab[unk_tok])
+
+        raw_merges = model.get("merges") or []
+        merges_list: list[str] = []
+        for m in raw_merges:
+            if isinstance(m, str):
+                merges_list.append(m)
+            elif isinstance(m, (list, tuple)) and len(m) >= 2:
+                merges_list.append(f"{m[0]} {m[1]}")
+
+        return cls(
+            vocab=vocab_list,
+            merges=merges_list or None,
+            scores=scores_list,
+            mode=mode,
+            bos_id=bos_id,
+            eos_id=eos_id,
+            unk_id=unk_id,
+            pad_id=pad_id,
+            vocab_size=max(1, len(vocab_list)),
+        )
+
+    @property
+    def vocab_size(self) -> int:
+        return self._vocab_size
+
+    @property
+    def is_native(self) -> bool:
+        return self._native is not None
+
+    def encode(self, text: str, add_bos: bool = False, add_eos: bool = False) -> list[int]:
+        if self._native is not None:
+            return self._native.encode(text, add_bos=add_bos, add_eos=add_eos)
+        assert self._fallback is not None
+        ids = self._fallback.encode(text)
+        if add_bos and self.bos_id >= 0:
+            ids = [self.bos_id] + ids
+        if add_eos and self.eos_id >= 0:
+            ids = ids + [self.eos_id]
+        return ids
+
+    def decode_token(self, tok_id: int) -> str:
+        tid = int(tok_id)
+        if self._native is not None:
+            if 0 <= tid < self._vocab_size:
+                return self._native.decode([tid], skip_special=False)
+            return ""
+        assert self._fallback is not None
+        return self._fallback.decode_token(tid)
+
+    def decode(self, ids: Sequence[int], skip_special: bool = True) -> str:
+        if self._native is not None:
+            return self._native.decode(ids, skip_special=skip_special)
+        assert self._fallback is not None
+        return self._fallback.decode(ids)
+
+    def close(self) -> None:
+        if self._native is not None:
+            self._native.close()
+            self._native = None
+
+    def __enter__(self) -> "NexusTokenizer":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 # ---------------------------------------------------------------------------
 # Pure-NumPy Transformer Layer Math (RMSNorm, RoPE, GQA, SwiGLU)
 # ---------------------------------------------------------------------------
@@ -836,6 +1094,7 @@ class NexusEngine:
         quant_draft_precision: Optional[str] = None,
         quant_draft_k: int = 4,
         quant_draft_outlier_pct: float = 0.0025,
+        use_native_runtime: bool = True,
     ) -> None:
         self.model_name = str(model_name)
         self.vocab_size = int(vocab_size)
@@ -914,6 +1173,12 @@ class NexusEngine:
         self.quant_draft_k: int = max(1, int(quant_draft_k))
         self.quant_draft_outlier_pct: float = max(0.0, float(quant_draft_outlier_pct))
         self._quant_shadow_graph: Any = None
+        self._use_native_runtime: bool = bool(use_native_runtime)
+        self._native_runtime: Optional[NativeDenseRuntime] = None
+        self._native_hybrid: Optional[NativeHybridRuntime] = None
+        self._native_runtime_kv_mode: int = 0
+        self._native_runtime_max_seq: int = 0
+        self._native_runtime_failed: bool = False
         if quant_draft_precision and self._layers:
             self.enable_quant_draft(
                 str(quant_draft_precision),
@@ -966,6 +1231,390 @@ class NexusEngine:
         if old is not None and hasattr(old, "close"):
             old.close()
         return sg
+
+    @property
+    def native_runtime_active(self) -> bool:
+        return (self._native_runtime is not None) or (self._native_hybrid is not None)
+
+    def invalidate_native_runtime(self) -> None:
+        rt = self._native_runtime
+        self._native_runtime = None
+        if rt is not None:
+            try:
+                rt.close()
+            except Exception:
+                pass
+        hrt = self._native_hybrid
+        self._native_hybrid = None
+        if hrt is not None:
+            try:
+                hrt.close()
+            except Exception:
+                pass
+        self._native_runtime_kv_mode = 0
+        self._native_runtime_max_seq = 0
+        self._native_runtime_failed = False
+
+    def _has_active_lora(self) -> bool:
+        if self.lora_registry is not None and bool(self.lora_registry.list_adapters()):
+            return True
+        if self._lm_head is not None and bool(getattr(self._lm_head, "_loras", None)):
+            return True
+        for ly in self._layers:
+            for attr in ("w_q", "w_k", "w_v", "w_o", "w_gate", "w_up", "w_down"):
+                lin = getattr(ly, attr, None)
+                if lin is not None and bool(getattr(lin, "_loras", None)):
+                    return True
+        return False
+
+    def _is_hybrid_graph(self) -> bool:
+        if self.hc_streams > 1 and any(ly.hc_attn is not None or ly.hc_ffn is not None for ly in self._layers):
+            return True
+        return any(
+            ly.layer_kind == "linear_deltanet"
+            or ly.indexer is not None
+            or ly.moe is not None
+            or ly.ple is not None
+            for ly in self._layers
+        )
+
+    @staticmethod
+    def _extract_native_weight_spec(lin: NexusLinear) -> Optional[Any]:
+        if getattr(lin, "_bias_np", None) is not None and np.any(lin._bias_np != 0.0):
+            return None
+        if getattr(lin, "_loras", None):
+            return None
+        if int(lin.padded_in_features) != int(lin.in_features):
+            return None
+        if lin._w_fp32 is not None:
+            return np.ascontiguousarray(lin._w_fp32[: lin.out_features, : lin.in_features], dtype=np.float32)
+        if lin._w_fp16 is not None:
+            return {
+                "qtype": 1,
+                "rows": int(lin.out_features),
+                "cols": int(lin.in_features),
+                "data": np.ascontiguousarray(lin._w_fp16[: lin.out_features, : lin.in_features], dtype=np.float16),
+            }
+        if lin._nxqh_mat is not None:
+            nm = lin._nxqh_mat
+            nm._refresh_native_cache()
+            return {
+                "qtype": int(nm.qtype),
+                "rows": int(nm.rows),
+                "cols": int(nm.cols),
+                "data": nm.data,
+                "outliers": nm._outliers_c,
+            }
+        mix_m = getattr(lin, "_nxq_mix_mat", None)
+        if mix_m is not None:
+            return {
+                "qtype": NEXUS_QTYPE_NXQ_MIX,
+                "rows": int(mix_m.rows),
+                "cols": int(mix_m.cols),
+                "data": mix_m.buf,
+                "outliers": mix_m.outliers,
+            }
+        if lin._q_mat is not None:
+            qm = lin._q_mat
+            return {
+                "qtype": int(qm.qtype),
+                "rows": int(qm.rows),
+                "cols": int(qm.cols),
+                "data": qm.data,
+            }
+        if lin._q2_mat is not None and not getattr(lin._q2_mat, "_native_packed", False):
+            q2 = lin._q2_mat
+            return {
+                "qtype": NEXUS_QTYPE_Q2_0,
+                "rows": int(q2.rows),
+                "cols": int(q2.cols),
+                "data": q2.data,
+            }
+        if lin._nx_mat is not None:
+            u16 = np.ascontiguousarray(lin._nx_mat.decode_exact_bf16()[:, : lin.in_features], dtype=np.uint16)
+            return {
+                "qtype": 30,
+                "rows": int(lin.out_features),
+                "cols": int(lin.in_features),
+                "data": u16,
+            }
+        return None
+
+    def _can_use_native_runtime(self) -> bool:
+        return (
+            self._use_native_runtime
+            and not self._closed
+            and self._module is None
+            and bool(self._layers)
+            and self._embed_weight is not None
+            and self._final_norm is not None
+            and self._lm_head is not None
+            and self.sparse_tau == 0.0
+            and self.kv_eps_mass == 0.0
+            and self._moe_hypervisor is None
+            and not self._has_active_lora()
+            and self.num_kv_heads > 0
+            and (self.num_heads % self.num_kv_heads) == 0
+        )
+
+    def _lm_head_native_spec(self) -> Optional[Any]:
+        if self._lm_head is None:
+            return None
+        _prec_low = str(self.precision or "auto").strip().lower()
+        if (
+            _prec_low != "fp32"
+            and not self._lm_head.is_quantized
+            and not bool(getattr(self._lm_head, "_loras", None))
+            and self._lm_head_x12 is not None
+            and self._lm_head_x12.cols == self.hidden_dim
+        ):
+            u16 = np.ascontiguousarray(self._lm_head_x12.decode_exact_bf16()[:, : self.hidden_dim], dtype=np.uint16)
+            return {
+                "qtype": 30,
+                "rows": int(u16.shape[0]),
+                "cols": int(u16.shape[1]),
+                "data": u16,
+            }
+        return self._extract_native_weight_spec(self._lm_head)
+
+    def compile_native_runtime(self, *, max_seq_len: int | None = None, kv_mode: int = 0) -> bool:
+        """Compile this engine into a standalone C++20 dense or hybrid runtime for 100% exact parity."""
+        if not self._can_use_native_runtime():
+            return False
+        lib = load_core_lib()
+        if lib is None:
+            return False
+        eff_max_seq = max(64, int(max_seq_len)) if max_seq_len is not None else 512
+        emb = np.ascontiguousarray(self._embed_weight, dtype=np.float32)
+        fn_w = np.ascontiguousarray(self._final_norm, dtype=np.float32).ravel()
+        lm_spec = self._lm_head_native_spec()
+        if lm_spec is None:
+            return False
+
+        if self._is_hybrid_graph():
+            if not hasattr(lib, "nexus_hybrid_runtime_create"):
+                return False
+            use_hc = self.hc_streams > 1 and any(ly.hc_attn is not None or ly.hc_ffn is not None for ly in self._layers)
+            layers_desc: list[dict[str, Any]] = []
+            for ly in self._layers:
+                ld: dict[str, Any] = {
+                    "layer_kind": 1 if (ly.layer_kind == "linear_deltanet" and ly.deltanet is not None) else 0,
+                    "attn_norm": np.ascontiguousarray(ly.attn_norm, dtype=np.float32).ravel(),
+                    "ffn_norm": np.ascontiguousarray(ly.ffn_norm, dtype=np.float32).ravel(),
+                }
+                if use_hc and ly.hc_attn is not None:
+                    ld["hc_attn_alpha"] = np.ascontiguousarray(ly.hc_attn.alpha, dtype=np.float32)
+                    ld["hc_attn_beta"] = np.ascontiguousarray(ly.hc_attn.beta, dtype=np.float32)
+                    ld["hc_attn_hres"] = np.ascontiguousarray(ly.hc_attn.h_res(), dtype=np.float32)
+                if use_hc and ly.hc_ffn is not None:
+                    ld["hc_ffn_alpha"] = np.ascontiguousarray(ly.hc_ffn.alpha, dtype=np.float32)
+                    ld["hc_ffn_beta"] = np.ascontiguousarray(ly.hc_ffn.beta, dtype=np.float32)
+                    ld["hc_ffn_hres"] = np.ascontiguousarray(ly.hc_ffn.h_res(), dtype=np.float32)
+                if ld["layer_kind"] == 1:
+                    dn = ly.deltanet
+                    assert dn is not None
+                    in_ws = (dn.w_q, dn.w_k, dn.w_v, dn.w_alpha, dn.w_beta, dn.w_gate)
+                    if not all(isinstance(w, np.ndarray) for w in in_ws) or not isinstance(dn.w_out, np.ndarray):
+                        return False
+                    w_fused = np.ascontiguousarray(np.concatenate(in_ws, axis=0), dtype=np.float32)
+                    ld.update(
+                        {
+                            "dn_heads": int(dn.num_heads),
+                            "dn_dk": int(dn.d_k),
+                            "dn_dv": int(dn.d_v),
+                            "dn_conv_w": int(dn.conv_width),
+                            "dn_w_fused": w_fused,
+                            "dn_conv_w_ptr": np.ascontiguousarray(dn.conv_weight, dtype=np.float32) if dn.conv_width > 0 else None,
+                            "dn_norm_w": np.ascontiguousarray(dn.norm, dtype=np.float32) if dn.norm is not None else None,
+                            "dn_w_out": np.ascontiguousarray(dn.w_out, dtype=np.float32),
+                        }
+                    )
+                else:
+                    wq = self._extract_native_weight_spec(ly.w_q)
+                    wk = self._extract_native_weight_spec(ly.w_k)
+                    wv = self._extract_native_weight_spec(ly.w_v)
+                    wo = self._extract_native_weight_spec(ly.w_o)
+                    if any(x is None for x in (wq, wk, wv, wo)):
+                        return False
+                    ld.update({"w_q": wq, "w_k": wk, "w_v": wv, "w_o": wo})
+                    if ly.indexer is not None:
+                        ix = ly.indexer
+                        ld.update(
+                            {
+                                "n_idx_heads": int(ix.n_idx_heads),
+                                "idx_dim": int(ix.idx_dim),
+                                "budget_k": int(ix.budget_k),
+                                "sink_tokens": int(ix.sink_tokens),
+                                "local_window": int(ix.local_window),
+                                "w_q_idx": np.ascontiguousarray(ix.w_q_idx, dtype=np.float32),
+                                "w_k_idx": np.ascontiguousarray(ix.w_k_idx, dtype=np.float32),
+                                "w_idx": np.ascontiguousarray(ix.w_idx, dtype=np.float32),
+                            }
+                        )
+                if ly.moe is not None:
+                    moe = ly.moe
+                    if (
+                        not moe.experts_gate
+                        or not isinstance(moe.router, np.ndarray)
+                        or not all(isinstance(w, np.ndarray) for w in moe.experts_gate)
+                        or not all(isinstance(w, np.ndarray) for w in moe.experts_up)
+                        or not all(isinstance(w, np.ndarray) for w in moe.experts_down)
+                        or (moe.shared_gate is not None and not isinstance(moe.shared_gate, np.ndarray))
+                        or (moe.shared_up is not None and not isinstance(moe.shared_up, np.ndarray))
+                        or (moe.shared_down is not None and not isinstance(moe.shared_down, np.ndarray))
+                    ):
+                        return False
+                    wg_s = np.ascontiguousarray(np.stack(moe.experts_gate, axis=0), dtype=np.float32)
+                    wu_s = np.ascontiguousarray(np.stack(moe.experts_up, axis=0), dtype=np.float32)
+                    wd_s = np.ascontiguousarray(np.stack(moe.experts_down, axis=0), dtype=np.float32)
+                    ld.update(
+                        {
+                            "moe_num_experts": int(wg_s.shape[0]),
+                            "moe_top_k": int(moe.top_k),
+                            "moe_inter_dim": int(wg_s.shape[1]),
+                            "moe_norm_topk": bool(moe.norm_topk_prob),
+                            "moe_w_router": np.ascontiguousarray(moe.router, dtype=np.float32),
+                            "moe_w_gate": wg_s,
+                            "moe_w_up": wu_s,
+                            "moe_w_down": wd_s,
+                        }
+                    )
+                    if moe.shared_gate is not None and moe.shared_up is not None and moe.shared_down is not None:
+                        sg_c = np.ascontiguousarray(moe.shared_gate, dtype=np.float32)
+                        ld.update(
+                            {
+                                "moe_shared_inter": int(sg_c.shape[0]),
+                                "moe_sh_gate": sg_c,
+                                "moe_sh_up": np.ascontiguousarray(moe.shared_up, dtype=np.float32),
+                                "moe_sh_down": np.ascontiguousarray(moe.shared_down, dtype=np.float32),
+                            }
+                        )
+                else:
+                    wg = self._extract_native_weight_spec(ly.w_gate)
+                    wu = self._extract_native_weight_spec(ly.w_up)
+                    wd = self._extract_native_weight_spec(ly.w_down)
+                    if any(x is None for x in (wg, wu, wd)):
+                        return False
+                    ld.update({"w_gate": wg, "w_up": wu, "w_down": wd})
+                if ly.ple is not None:
+                    ld.update(
+                        {
+                            "ple_dim": int(ly.ple.gate.shape[1]),
+                            "ple_gate": np.ascontiguousarray(ly.ple.gate, dtype=np.float32),
+                            "ple_proj": np.ascontiguousarray(ly.ple.proj, dtype=np.float32),
+                            "ple_norm": np.ascontiguousarray(ly.ple.norm, dtype=np.float32) if ly.ple.norm is not None else None,
+                        }
+                    )
+                layers_desc.append(ld)
+            cfg_h = {
+                "vocab_size": int(self.vocab_size),
+                "hidden_dim": int(self.hidden_dim),
+                "num_layers": len(layers_desc),
+                "num_heads": int(self.num_heads),
+                "num_kv_heads": int(self.num_kv_heads),
+                "head_dim": int(self.head_dim),
+                "hc_streams": int(self.hc_streams) if use_hc else 1,
+                "max_seq_len": eff_max_seq,
+                "rms_eps": float(self.rms_eps),
+                "rope_theta": float(self.rope_theta),
+            }
+            try:
+                hrt = NativeHybridRuntime.create(cfg_h, emb, fn_w, lm_spec, layers_desc)
+            except Exception:
+                self._native_runtime_failed = True
+                return False
+            self.invalidate_native_runtime()
+            self._native_hybrid = hrt
+            self._native_runtime_max_seq = eff_max_seq
+            self._native_runtime_kv_mode = 0
+            return True
+
+        # Dense transformer runtime compilation
+        if not hasattr(lib, "nexus_runtime_create_dense"):
+            return False
+        inter_dim = int(self._layers[0].w_gate.out_features)
+        q_dim = int(self.num_heads * self.head_dim)
+        kv_dim = int(self.num_kv_heads * self.head_dim)
+        dense_layers: list[dict[str, Any]] = []
+        for ly in self._layers:
+            if (
+                int(ly.w_gate.out_features) != inter_dim
+                or int(ly.w_q.out_features) != q_dim
+                or int(ly.w_k.out_features) != kv_dim
+                or int(ly.w_v.out_features) != kv_dim
+                or int(ly.w_o.out_features) != int(self.hidden_dim)
+                or int(ly.w_o.in_features) != q_dim
+            ):
+                return False
+            wq = self._extract_native_weight_spec(ly.w_q)
+            wk = self._extract_native_weight_spec(ly.w_k)
+            wv = self._extract_native_weight_spec(ly.w_v)
+            wo = self._extract_native_weight_spec(ly.w_o)
+            wg = self._extract_native_weight_spec(ly.w_gate)
+            wu = self._extract_native_weight_spec(ly.w_up)
+            wd = self._extract_native_weight_spec(ly.w_down)
+            if any(x is None for x in (wq, wk, wv, wo, wg, wu, wd)):
+                return False
+            dense_layers.append(
+                {
+                    "attn_norm": np.ascontiguousarray(ly.attn_norm, dtype=np.float32).ravel(),
+                    "ffn_norm": np.ascontiguousarray(ly.ffn_norm, dtype=np.float32).ravel(),
+                    "w_q": wq,
+                    "w_k": wk,
+                    "w_v": wv,
+                    "w_o": wo,
+                    "w_gate": wg,
+                    "w_up": wu,
+                    "w_down": wd,
+                }
+            )
+        cfg_d = {
+            "vocab_size": int(self.vocab_size),
+            "hidden_dim": int(self.hidden_dim),
+            "inter_dim": inter_dim,
+            "num_layers": len(dense_layers),
+            "num_heads": int(self.num_heads),
+            "num_kv_heads": int(self.num_kv_heads),
+            "head_dim": int(self.head_dim),
+            "max_seq_len": eff_max_seq,
+            "rms_eps": float(self.rms_eps),
+            "rope_theta": float(self.rope_theta),
+            "kv_mode": int(kv_mode),
+        }
+        try:
+            rt = NativeDenseRuntime.create(cfg_d, emb, fn_w, lm_spec, dense_layers)
+        except Exception:
+            self._native_runtime_failed = True
+            return False
+        self.invalidate_native_runtime()
+        self._native_runtime = rt
+        self._native_runtime_max_seq = eff_max_seq
+        self._native_runtime_kv_mode = int(kv_mode)
+        return True
+
+    def generate_gpu_resident(
+        self,
+        prompt_ids: Sequence[int],
+        *,
+        max_new_tokens: int = 16,
+        eos_id: int = -1,
+        cloud_handle: Any = None,
+        gpu_layers: Any = None,
+        gpu_ws: Any = None,
+        d_embed_buf: Optional[int] = None,
+    ) -> list[int]:
+        """Run greedy autoregressive decode completely resident on GPU via `nexus_cloud`."""
+        if cloud_handle is None or gpu_layers is None or gpu_ws is None or d_embed_buf is None:
+            raise ValueError("cloud_handle, gpu_layers, gpu_ws, and d_embed_buf are required")
+        return cloud_gpu_transformer_generate_greedy(
+            cloud_handle,
+            gpu_layers,
+            gpu_ws,
+            int(d_embed_buf),
+            prompt_ids,
+            int(max_new_tokens),
+            eos_id=int(eos_id),
+        )
 
     def _build_certificate(
         self,
@@ -1446,7 +2095,21 @@ class NexusEngine:
         num_kv_heads = int(meta.get(f"{arch}.attention.head_count_kv", num_heads))
         rope_theta = float(meta.get(f"{arch}.rope.freq_base", 10000.0))
 
-        tokenizer = _SimpleTokenizer(tok_list if isinstance(tok_list, list) else None, vocab_size=vocab_size)
+        if loader._gguf is not None and isinstance(tok_list, list) and tok_list:
+            tokenizer = NexusTokenizer.from_gguf(p)
+        elif (p.parent / "tokenizer.json").is_file() and loader._gguf is None:
+            try:
+                tokenizer = NexusTokenizer.from_tokenizer_json(p.parent / "tokenizer.json")
+            except Exception:
+                tokenizer = NexusTokenizer(
+                    vocab=tok_list if isinstance(tok_list, list) else None,
+                    vocab_size=vocab_size,
+                )
+        else:
+            tokenizer = NexusTokenizer(
+                vocab=tok_list if isinstance(tok_list, list) else None,
+                vocab_size=vocab_size,
+            )
 
         embed_w: Optional[np.ndarray] = None
         final_norm: Optional[np.ndarray] = None
@@ -1988,6 +2651,52 @@ class NexusEngine:
         attn_mask: Optional[np.ndarray] = None,
         position_ids: Optional[np.ndarray] = None,
     ) -> np.ndarray:
+        if (
+            self._use_native_runtime
+            and kv_caches is None
+            and pos_offset == 0
+            and inputs_embeds is None
+            and attn_mask is None
+            and position_ids is None
+            and ssm_states is None
+            and conv_states is None
+            and indexer_k_caches is None
+            and ssm_manager is None
+            and self._is_hybrid_graph()
+            and self._can_use_native_runtime()
+            and len(token_ids) > 0
+        ):
+            ids_chk = [int(t) for t in token_ids]
+            if min(ids_chk) >= 0 and max(ids_chk) < self.vocab_size:
+                need_seq = len(ids_chk)
+                if self._native_hybrid is None or need_seq > self._native_runtime_max_seq:
+                    if not self._native_runtime_failed or need_seq > self._native_runtime_max_seq:
+                        self.compile_native_runtime(max_seq_len=max(512, need_seq))
+                if self._native_hybrid is not None and need_seq <= self._native_runtime_max_seq:
+                    ple_arr: Optional[np.ndarray] = None
+                    ple_d = 0
+                    ple_nl = 0
+                    if self.ple_store is not None and any(ly.ple is not None for ly in self._layers):
+                        try:
+                            ple_arr = self.ple_store.lookup(ids_chk)
+                            ple_d = int(self.ple_store.ple_dim)
+                            ple_nl = int(self.ple_store.num_layers)
+                        except Exception:
+                            ple_arr = None
+                    try:
+                        h_nat, _ = self._native_hybrid.forward(
+                            ids_chk,
+                            pos_offset=0,
+                            update_state=False,
+                            ple_rows=ple_arr,
+                            ple_dim=ple_d,
+                            ple_num_layers=ple_nl,
+                            return_logits=False,
+                        )
+                        self._step_id += 1
+                        return h_nat
+                    except Exception:
+                        pass
         if inputs_embeds is not None:
             x = np.ascontiguousarray(inputs_embeds, dtype=np.float32).copy()
             ids_list = [0] * int(x.shape[0])
@@ -2342,6 +3051,64 @@ class NexusEngine:
         """Compute exact `[T, vocab_size]` logits for `token_ids` with a single `lm_head` projection."""
         if self._module is not None and inputs_embeds is None:
             return self._run_module_logits(token_ids)
+        if (
+            self._use_native_runtime
+            and kv_caches is None
+            and pos_offset == 0
+            and inputs_embeds is None
+            and attn_mask is None
+            and position_ids is None
+            and ssm_states is None
+            and conv_states is None
+            and indexer_k_caches is None
+            and ssm_manager is None
+            and self._can_use_native_runtime()
+            and len(token_ids) > 0
+        ):
+            ids_chk = [int(t) for t in token_ids]
+            if min(ids_chk) >= 0 and max(ids_chk) < self.vocab_size:
+                need_seq = len(ids_chk)
+                is_hyb = self._is_hybrid_graph()
+                cur_rt = self._native_hybrid if is_hyb else self._native_runtime
+                if cur_rt is None or need_seq > self._native_runtime_max_seq:
+                    if not self._native_runtime_failed or need_seq > self._native_runtime_max_seq:
+                        self.compile_native_runtime(max_seq_len=max(512, need_seq))
+                    cur_rt = self._native_hybrid if is_hyb else self._native_runtime
+                if cur_rt is not None and need_seq <= self._native_runtime_max_seq:
+                    try:
+                        if is_hyb:
+                            ple_arr: Optional[np.ndarray] = None
+                            ple_d = 0
+                            ple_nl = 0
+                            if self.ple_store is not None and any(ly.ple is not None for ly in self._layers):
+                                try:
+                                    ple_arr = self.ple_store.lookup(ids_chk)
+                                    ple_d = int(self.ple_store.ple_dim)
+                                    ple_nl = int(self.ple_store.num_layers)
+                                except Exception:
+                                    ple_arr = None
+                            _h_nat, logits_nat = self._native_hybrid.forward(  # type: ignore[union-attr]
+                                ids_chk,
+                                pos_offset=0,
+                                update_state=False,
+                                ple_rows=ple_arr,
+                                ple_dim=ple_d,
+                                ple_num_layers=ple_nl,
+                                return_logits=True,
+                            )
+                            self._step_id += 1
+                            assert logits_nat is not None
+                            return logits_nat
+                        logits_d = self._native_runtime.forward(  # type: ignore[union-attr]
+                            ids_chk,
+                            pos_offset=0,
+                            update_kv=False,
+                            only_last_logits=False,
+                        )
+                        self._step_id += 1
+                        return logits_d
+                    except Exception:
+                        pass
         h = self._run_graph_hidden(
             token_ids,
             kv_caches=kv_caches,
@@ -2489,12 +3256,16 @@ class NexusEngine:
                 if p.suffix.lower() == ".gguf"
                 else LoraAdapter.from_safetensors(p, scale=scale, adapter_id=adapter_id)
             )
+        self.invalidate_native_runtime()
         return int(self.lora_registry.attach(self, adapter))
 
     def unload_lora(self, adapter_id: str) -> bool:
         if self.lora_registry is None:
             return False
-        return bool(self.lora_registry.detach(adapter_id))
+        detached = bool(self.lora_registry.detach(adapter_id))
+        if detached:
+            self.invalidate_native_runtime()
+        return detached
 
     def list_loras(self) -> list[dict[str, Any]]:
         if self.lora_registry is None:
@@ -2662,6 +3433,71 @@ class NexusEngine:
         stop: Optional[Sequence[str | int]] = None,
         seed: Optional[int] = None,
     ) -> GenerationResult:
+        stop_strs = [s for s in (stop or ()) if isinstance(s, str) and s]
+        stop_ids = [int(s) for s in (stop or ()) if isinstance(s, int)]
+        if (
+            self._use_native_runtime
+            and not stop_strs
+            and len(stop_ids) <= 1
+            and int(max_new_tokens) > 0
+            and self._quant_shadow_graph is None
+            and not self._is_hybrid_graph()
+            and self._can_use_native_runtime()
+        ):
+            p_ids = (
+                self.tokenizer.encode(prompt_or_ids)
+                if isinstance(prompt_or_ids, str)
+                else [int(t) for t in prompt_or_ids]
+            )
+            if p_ids and min(p_ids) >= 0 and max(p_ids) < self.vocab_size:
+                need_seq = len(p_ids) + int(max_new_tokens) + 16
+                if self._native_runtime is None or need_seq > self._native_runtime_max_seq:
+                    if not self._native_runtime_failed or need_seq > self._native_runtime_max_seq:
+                        self.compile_native_runtime(max_seq_len=max(512, need_seq))
+                if self._native_runtime is not None and need_seq <= self._native_runtime_max_seq:
+                    eos_id = stop_ids[0] if stop_ids else -1
+                    try:
+                        t0 = time.perf_counter()
+                        gen_ids, st = self._native_runtime.generate(
+                            p_ids,
+                            max_new_tokens=int(max_new_tokens),
+                            temperature=float(temperature),
+                            top_p=float(top_p),
+                            eos_token_id=eos_id,
+                            seed=0 if seed is None else int(seed),
+                            enable_guard=True,
+                            enable_spec_ngram=(float(temperature) <= 0.0),
+                            max_draft_len=4,
+                        )
+                        total_ms = (time.perf_counter() - t0) * 1e3
+                        n_gen = len(gen_ids)
+                        guard_trig = bool(st.get("guard_stopped", 0))
+                        if guard_trig:
+                            stop_reason = "guard:degeneration"
+                        elif eos_id >= 0 and gen_ids and gen_ids[-1] == eos_id:
+                            stop_reason = "stop"
+                        else:
+                            stop_reason = "length"
+                        v_calls = max(1, int(st.get("verify_calls", 0)))
+                        acc_draft = int(st.get("accepted_draft_tokens", 0))
+                        tpv = (float(n_gen) / float(v_calls)) if st.get("verify_calls", 0) else 1.0
+                        acc_rate = (float(acc_draft) / float(max(1, v_calls * 4))) if st.get("verify_calls", 0) else 0.0
+                        cert = self.refresh_certificate()
+                        return GenerationResult(
+                            text=self.tokenizer.decode(gen_ids),
+                            token_ids=gen_ids,
+                            tokens_generated=n_gen,
+                            ttft_ms=round(float(st.get("prefill_ms", 0.0)), 3),
+                            total_ms=round(total_ms, 3),
+                            tok_per_s=round((float(n_gen) / (total_ms / 1000.0)) if total_ms > 0.0 else 0.0, 2),
+                            spec_acceptance_rate=round(acc_rate, 4),
+                            tokens_per_verify=round(tpv, 3),
+                            stop_reason=stop_reason,
+                            guard_triggered=guard_trig,
+                            fidelity_certificate=cert.to_dict(),
+                        )
+                    except Exception:
+                        pass
         return self.create_session().generate(
             prompt_or_ids,
             max_new_tokens=max_new_tokens,
@@ -2740,6 +3576,7 @@ class NexusEngine:
         if self._closed:
             return
         self._closed = True
+        self.invalidate_native_runtime()
         if self._shared_reg_key is not None:
             reg_key = self._shared_reg_key
             self._shared_reg_key = None
@@ -3834,6 +4671,7 @@ __all__ = [
     "ModelWeightLoader",
     "NexusEngine",
     "NexusSession",
+    "NexusTokenizer",
     "SharedWeightRegistry",
     "StreamDelta",
 ]

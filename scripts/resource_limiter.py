@@ -840,7 +840,6 @@ def build_env(resolved: ResolvedBudget, base_env: Optional[Mapping[str, str]] = 
     env["VECLIB_MAXIMUM_THREADS"] = t_str
     env["NUMEXPR_NUM_THREADS"] = t_str
     env["TORCH_NUM_THREADS"] = t_str
-    env["LLAMA_ARG_THREADS"] = t_str
     env["NEXUS_CPU_THREADS"] = t_str
     env["NEXUS_CPU_PCT"] = f"{resolved.cpu_pct:g}"
     env["NEXUS_CORE_POLICY"] = resolved.core_policy

@@ -1,10 +1,10 @@
-# Optional NEXUS Scripts
+# Optional NEXUS v49.0 SOVEREIGN Scripts
 
 ## `resource_limiter.py` — OS & Runtime Resource Governor
 
 Standalone, stdlib-only helper script that lets you cap how much **CPU**, **RAM**,
-**GPU/VRAM**, and **KV cache memory** a model run (NEXUS, `disk_context`, PyTorch,
-or any external CLI engine) is allowed to consume.
+**GPU/VRAM**, and **KV cache memory** a standalone NEXUS run (`nexus run`, `nexus serve`,
+`disk_context`, PyTorch, or any external CLI engine) is allowed to consume.
 
 - **Windows:** Attaches a real Win32 **Job Object** (`CpuRateControl` hard cap,
   process affinity mask, priority class, `KILL_ON_JOB_CLOSE`, and opt-in commit
@@ -19,11 +19,10 @@ or any external CLI engine) is allowed to consume.
   `NEXUS_GPU_MODE`, `NEXUS_GPU_SPLIT`, `NEXUS_DISK_CONTEXT`,
   `NEXUS_DISK_CONTEXT_RAM_PAGES`, `NEXUS_DISK_CONTEXT_DIR`,
   `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`,
-  `TORCH_NUM_THREADS`, `LLAMA_ARG_THREADS`, and clears GPU visibility env vars
-  in `--gpu-mode cpu`. As of **NEXUS v35.0 QUASAR**, `nexus.native_ffi`,
-  `nexus.mobile_sparse`, `nexus.accelerate`, and `nexus.engine` automatically
-  honor these env vars (including heterogeneous big.LITTLE core affinity via
-  `nexus_set_core_policy`) when explicit arguments are omitted.
+  `TORCH_NUM_THREADS`, and clears GPU visibility env vars
+  in `--gpu-mode cpu`. `nexus.native_ffi`, `nexus.mobile_sparse`, `nexus.accelerate`,
+  and `nexus.engine` automatically honor these env vars (including heterogeneous
+  big.LITTLE core affinity via `nexus_set_core_policy`) when explicit arguments are omitted.
 
 > RAM hard caps (`--hard-ram-cap`) are opt-in so OpenCL/GPU drivers that reserve
 > large virtual address ranges are not terminated unexpectedly.

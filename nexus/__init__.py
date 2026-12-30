@@ -9,6 +9,7 @@ from .engine import (
     ModelWeightLoader,
     NexusEngine,
     NexusSession,
+    NexusTokenizer,
     StreamDelta,
 )
 from .gguf_loader import GGMLType, GGUFReader, GGUFTensorInfo, write_gguf_v3
@@ -24,7 +25,12 @@ from .guard import (
 )
 from .kv_turbo import NexusKvTurbo, fwht
 from .mobile_sparse import DeviceProfile, MobileSparseEngine
-from .native_ffi import TmacQ2Matrix
+from .native_ffi import (
+    NativeDenseRuntime,
+    NativeHybridRuntime,
+    NativeTokenizer,
+    TmacQ2Matrix,
+)
 from .spec_engine import NexusSpecEngine
 from .core.self_spec import (
     LayerSkipSelfDrafter,
@@ -178,6 +184,10 @@ __all__ = [
     "TmacQ2Matrix",
     "NexusEngine",
     "NexusSession",
+    "NexusTokenizer",
+    "NativeTokenizer",
+    "NativeDenseRuntime",
+    "NativeHybridRuntime",
     "GenerationResult",
     "StreamDelta",
     "ModelWeightLoader",

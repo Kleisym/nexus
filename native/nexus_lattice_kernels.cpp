@@ -675,17 +675,18 @@ inline uint8_t encode_type1_idx(const float u[8], uint32_t a, uint32_t b, const 
     return static_cast<uint8_t>((static_cast<uint32_t>(tbl.pair_lut[i][j]) << 2u) | s);
 }
 
-inline uint8_t encode_type2_idx(const float u[8], uint32_t flip_a, bool do_flip_a, uint32_t flip_b, bool do_flip_b) noexcept {
-    uint32_t m = 0u;
-    for (uint32_t k = 0u; k < 8u; ++k) {
-        if (u[k] < 0.0f) m |= (1u << k);
-    }
+inline uint32_t popcount_u8_portable(uint32_t v) noexcept {
+    v &= 0xFFu;
+    v = v - ((v >> 1u) & 0x55u);
+    v = (v & 0x33u) + ((v >> 2u) & 0x33u);
+    return (v + (v >> 4u)) & 0x0Fu;
+}
+
+inline uint8_t encode_type2_from_mask(uint32_t neg_mask, uint32_t flip_a, bool do_flip_a, uint32_t flip_b, bool do_flip_b) noexcept {
+    uint32_t m = neg_mask;
     if (do_flip_a) m ^= (1u << flip_a);
     if (do_flip_b) m ^= (1u << flip_b);
-    /* Guarantee even parity across bits 0..7. */
-    uint32_t cnt = 0u;
-    for (uint32_t k = 0u; k < 8u; ++k) cnt += (m >> k) & 1u;
-    if ((cnt & 1u) != 0u) {
+    if ((popcount_u8_portable(m) & 1u) != 0u) {
         m ^= (1u << flip_a);
     }
     /* Map even-parity 8-bit mask m8 to index 112 + (m8 & 127). */
@@ -700,16 +701,49 @@ inline void find_e8_extrema(
     const float u[8],
     uint32_t& out_i1, uint32_t& out_i2, uint32_t& out_i3,
     uint32_t& out_min0, uint32_t& out_min1,
-    uint32_t& out_n_neg, float& out_abs_sum
+    uint32_t& out_neg_mask, uint32_t& out_n_neg, float& out_abs_sum,
+    float& out_a1, float& out_a2
 ) noexcept {
-    float a[8];
+    alignas(32) float a[8];
+    uint32_t neg_mask = 0u;
     uint32_t n_neg = 0u;
     float abs_sum = 0.0f;
+#if NEXUS_LAT_HAS_AVX2
+    const __m256 vu = _mm256_loadu_ps(u);
+    const __m256 va = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), vu);
+    /* _CMP_LT_OQ matches (u[k] < 0.0f) exactly for -0.0f and NaN. */
+    neg_mask = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(vu, _mm256_setzero_ps(), _CMP_LT_OQ)));
+    n_neg = popcount_u8_portable(neg_mask);
+    _mm256_store_ps(a, va);
+    __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(va), _mm256_extractf128_ps(va, 1));
+    s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+    abs_sum = _mm_cvtss_f32(s4);
+#elif NEXUS_LAT_HAS_NEON
+    const float32x4_t vu0 = vld1q_f32(u);
+    const float32x4_t vu1 = vld1q_f32(u + 4);
+    const float32x4_t va0 = vabsq_f32(vu0);
+    const float32x4_t va1 = vabsq_f32(vu1);
+    const float32x4_t vz = vdupq_n_f32(0.0f);
+    static constexpr uint32_t kBits[4] = { 1u, 2u, 4u, 8u };
+    const uint32x4_t kb = vld1q_u32(kBits);
+    const uint32_t m_lo = vaddvq_u32(vandq_u32(vcltq_f32(vu0, vz), kb));
+    const uint32_t m_hi = vaddvq_u32(vandq_u32(vcltq_f32(vu1, vz), kb));
+    neg_mask = m_lo | (m_hi << 4u);
+    n_neg = popcount_u8_portable(neg_mask);
+    abs_sum = vaddvq_f32(vaddq_f32(va0, va1));
+    vst1q_f32(a, va0);
+    vst1q_f32(a + 4, va1);
+#else
     for (uint32_t k = 0u; k < 8u; ++k) {
         a[k] = std::fabs(u[k]);
         abs_sum += a[k];
-        if (u[k] < 0.0f) ++n_neg;
+        if (u[k] < 0.0f) {
+            neg_mask |= (1u << k);
+            ++n_neg;
+        }
     }
+#endif
     uint32_t i1 = 0u, i2 = 1u, i3 = 2u;
     if (a[i2] > a[i1]) std::swap(i1, i2);
     if (a[i3] > a[i2]) std::swap(i2, i3);
@@ -734,30 +768,47 @@ inline void find_e8_extrema(
     }
     out_i1 = i1; out_i2 = i2; out_i3 = i3;
     out_min0 = m0; out_min1 = m1;
+    out_neg_mask = neg_mask;
     out_n_neg = n_neg;
     out_abs_sum = abs_sum;
+    out_a1 = a[i1];
+    out_a2 = a[i2];
 }
 
 inline uint8_t encode_e8_single_shell(const float u[8], const E8Tables& tbl) noexcept {
-    uint32_t i1 = 0u, i2 = 1u, i3 = 2u, min0 = 0u, min1 = 1u, n_neg = 0u;
-    float abs_sum = 0.0f;
-    find_e8_extrema(u, i1, i2, i3, min0, min1, n_neg, abs_sum);
+    uint32_t i1 = 0u, i2 = 1u, i3 = 2u, min0 = 0u, min1 = 1u, neg_mask = 0u, n_neg = 0u;
+    float abs_sum = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    find_e8_extrema(u, i1, i2, i3, min0, min1, neg_mask, n_neg, abs_sum, a1, a2);
 
-    const float score1 = 2.0f * (std::fabs(u[i1]) + std::fabs(u[i2])) - 2.0f;
+    const float score1 = 2.0f * (a1 + a2) - 2.0f;
     const float t2_dot = ((n_neg & 1u) != 0u) ? (0.5f * (abs_sum - 2.0f * std::fabs(u[min0]))) : (0.5f * abs_sum);
     const float score2 = 2.0f * t2_dot - 2.0f;
-    const float score3 = 2.0f * std::fabs(u[i1]) - 1.0f;
+    const float score3 = 2.0f * a1 - 1.0f;
 
     if (score1 >= score2 && score1 >= score3) {
         return encode_type1_idx(u, i1, i2, tbl);
     }
     if (score2 >= score3) {
-        return encode_type2_idx(u, min0, (n_neg & 1u) != 0u, min1, false);
+        return encode_type2_from_mask(neg_mask, min0, (n_neg & 1u) != 0u, min1, false);
     }
     return encode_type3_idx(u, i1);
 }
 
 inline float e8_pair_err_sq(const float u[8], uint8_t idx1, uint8_t idx2, const E8Tables& tbl) noexcept {
+#if NEXUS_LAT_HAS_AVX2
+    const __m256 vu = _mm256_loadu_ps(u);
+    const __m256 vsum = _mm256_add_ps(_mm256_load_ps(tbl.c1_f[idx1]), _mm256_load_ps(tbl.c2_f[idx2]));
+    const __m256 vd = _mm256_sub_ps(vu, vsum);
+    const __m256 v2 = _mm256_mul_ps(vd, vd);
+    __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(v2), _mm256_extractf128_ps(v2, 1));
+    s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+    return _mm_cvtss_f32(s4);
+#elif NEXUS_LAT_HAS_NEON
+    const float32x4_t d0 = vsubq_f32(vld1q_f32(u), vaddq_f32(vld1q_f32(tbl.c1_f[idx1]), vld1q_f32(tbl.c2_f[idx2])));
+    const float32x4_t d1 = vsubq_f32(vld1q_f32(u + 4), vaddq_f32(vld1q_f32(tbl.c1_f[idx1] + 4), vld1q_f32(tbl.c2_f[idx2] + 4)));
+    return vaddvq_f32(vfmaq_f32(vmulq_f32(d0, d0), d1, d1));
+#else
     const float* c1 = tbl.c1_f[idx1];
     const float* c2 = tbl.c2_f[idx2];
     float err = 0.0f;
@@ -766,28 +817,72 @@ inline float e8_pair_err_sq(const float u[8], uint8_t idx1, uint8_t idx2, const 
         err += d * d;
     }
     return err;
+#endif
 }
 
 inline void encode_e8_2shell(const float u[8], const E8Tables& tbl, uint8_t& out_idx1, uint8_t& out_idx2) noexcept {
-    uint32_t i1 = 0u, i2 = 1u, i3 = 2u, min0 = 0u, min1 = 1u, n_neg = 0u;
-    float abs_sum = 0.0f;
-    find_e8_extrema(u, i1, i2, i3, min0, min1, n_neg, abs_sum);
+    uint32_t i1 = 0u, i2 = 1u, i3 = 2u, min0 = 0u, min1 = 1u, neg_mask = 0u, n_neg = 0u;
+    float abs_sum = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    find_e8_extrema(u, i1, i2, i3, min0, min1, neg_mask, n_neg, abs_sum, a1, a2);
 
     const bool odd = (n_neg & 1u) != 0u;
     const uint8_t cands[5] = {
         encode_type1_idx(u, i1, i2, tbl),
-        encode_type2_idx(u, min0, odd, min1, false),
+        encode_type2_from_mask(neg_mask, min0, odd, min1, false),
         encode_type3_idx(u, i1),
         encode_type1_idx(u, i1, i3, tbl),
-        odd ? encode_type2_idx(u, min1, true, min0, false)
-            : encode_type2_idx(u, min0, true, min1, true)
+        odd ? encode_type2_from_mask(neg_mask, min1, true, min0, false)
+            : encode_type2_from_mask(neg_mask, min0, true, min1, true)
     };
 
     uint8_t best_j1 = cands[0];
     uint8_t best_j2 = 0u;
     float best_err = (std::numeric_limits<float>::max)();
 
-    float r[8];
+    alignas(32) float r[8];
+#if NEXUS_LAT_HAS_AVX2
+    const __m256 vu = _mm256_loadu_ps(u);
+    const __m256 vinv = _mm256_set1_ps(kE8InvAlpha2);
+    for (uint32_t c = 0u; c < 5u; ++c) {
+        const uint8_t j1 = cands[c];
+        _mm256_store_ps(r, _mm256_mul_ps(_mm256_sub_ps(vu, _mm256_load_ps(tbl.c1_f[j1])), vinv));
+        const uint8_t j2 = encode_e8_single_shell(r, tbl);
+        const float err = e8_pair_err_sq(u, j1, j2, tbl);
+        if (err < best_err) {
+            best_err = err;
+            best_j1 = j1;
+            best_j2 = j2;
+        }
+    }
+    _mm256_store_ps(r, _mm256_sub_ps(vu, _mm256_load_ps(tbl.c2_f[best_j2])));
+    const uint8_t ref_j1 = encode_e8_single_shell(r, tbl);
+    _mm256_store_ps(r, _mm256_mul_ps(_mm256_sub_ps(vu, _mm256_load_ps(tbl.c1_f[ref_j1])), vinv));
+    const uint8_t ref_j2 = encode_e8_single_shell(r, tbl);
+#elif NEXUS_LAT_HAS_NEON
+    const float32x4_t vu0 = vld1q_f32(u);
+    const float32x4_t vu1 = vld1q_f32(u + 4);
+    for (uint32_t c = 0u; c < 5u; ++c) {
+        const uint8_t j1 = cands[c];
+        const float* c1 = tbl.c1_f[j1];
+        vst1q_f32(r,     vmulq_n_f32(vsubq_f32(vu0, vld1q_f32(c1)),     kE8InvAlpha2));
+        vst1q_f32(r + 4, vmulq_n_f32(vsubq_f32(vu1, vld1q_f32(c1 + 4)), kE8InvAlpha2));
+        const uint8_t j2 = encode_e8_single_shell(r, tbl);
+        const float err = e8_pair_err_sq(u, j1, j2, tbl);
+        if (err < best_err) {
+            best_err = err;
+            best_j1 = j1;
+            best_j2 = j2;
+        }
+    }
+    const float* c2_cur = tbl.c2_f[best_j2];
+    vst1q_f32(r,     vsubq_f32(vu0, vld1q_f32(c2_cur)));
+    vst1q_f32(r + 4, vsubq_f32(vu1, vld1q_f32(c2_cur + 4)));
+    const uint8_t ref_j1 = encode_e8_single_shell(r, tbl);
+    const float* c1_ref = tbl.c1_f[ref_j1];
+    vst1q_f32(r,     vmulq_n_f32(vsubq_f32(vu0, vld1q_f32(c1_ref)),     kE8InvAlpha2));
+    vst1q_f32(r + 4, vmulq_n_f32(vsubq_f32(vu1, vld1q_f32(c1_ref + 4)), kE8InvAlpha2));
+    const uint8_t ref_j2 = encode_e8_single_shell(r, tbl);
+#else
     for (uint32_t c = 0u; c < 5u; ++c) {
         const uint8_t j1 = cands[c];
         const float* c1 = tbl.c1_f[j1];
@@ -802,9 +897,6 @@ inline void encode_e8_2shell(const float u[8], const E8Tables& tbl, uint8_t& out
             best_j2 = j2;
         }
     }
-
-    /* 1 coordinate-descent refinement step:
-     *   j1 = enc(u - alpha_2 * c[i2]), j2 = enc((u - c[j1]) / alpha_2). */
     const float* c2_cur = tbl.c2_f[best_j2];
     for (uint32_t k = 0u; k < 8u; ++k) {
         r[k] = u[k] - c2_cur[k];
@@ -815,6 +907,7 @@ inline void encode_e8_2shell(const float u[8], const E8Tables& tbl, uint8_t& out
         r[k] = (u[k] - c1_ref[k]) * kE8InvAlpha2;
     }
     const uint8_t ref_j2 = encode_e8_single_shell(r, tbl);
+#endif
     const float ref_err = e8_pair_err_sq(u, ref_j1, ref_j2, tbl);
     if (ref_err < best_err) {
         best_j1 = ref_j1;
@@ -827,10 +920,34 @@ inline void encode_e8_2shell(const float u[8], const E8Tables& tbl, uint8_t& out
 /* Pack 32 rotated weights into NXQ2_E8 (10B) and return true FP16-reconstructed MSE. */
 inline double pack_block_nxq2_e8_rot(const float w_rot[32], const E8Tables& tbl, uint8_t dst[10]) noexcept {
     double sum_sq = 0.0;
+#if NEXUS_LAT_HAS_AVX2
+    __m256d vsq = _mm256_setzero_pd();
+    for (uint32_t g = 0u; g < 4u; ++g) {
+        const __m256 vw = _mm256_loadu_ps(w_rot + g * 8u);
+        const __m256d lo = _mm256_cvtps_pd(_mm256_castps256_ps128(vw));
+        const __m256d hi = _mm256_cvtps_pd(_mm256_extractf128_ps(vw, 1));
+        vsq = _mm256_fmadd_pd(lo, lo, _mm256_fmadd_pd(hi, hi, vsq));
+    }
+    alignas(32) double sq4[4];
+    _mm256_store_pd(sq4, vsq);
+    sum_sq = (sq4[0] + sq4[1]) + (sq4[2] + sq4[3]);
+#elif NEXUS_LAT_HAS_NEON
+    float64x2_t vsq0 = vdupq_n_f64(0.0);
+    float64x2_t vsq1 = vdupq_n_f64(0.0);
+    for (uint32_t i = 0u; i < 32u; i += 4u) {
+        const float32x4_t vf = vld1q_f32(w_rot + i);
+        const float64x2_t d0 = vcvt_f64_f32(vget_low_f32(vf));
+        const float64x2_t d1 = vcvt_high_f64_f32(vf);
+        vsq0 = vfmaq_f64(vsq0, d0, d0);
+        vsq1 = vfmaq_f64(vsq1, d1, d1);
+    }
+    sum_sq = vaddvq_f64(vaddq_f64(vsq0, vsq1));
+#else
     for (uint32_t i = 0u; i < 32u; ++i) {
         const double v = static_cast<double>(w_rot[i]);
         sum_sq += v * v;
     }
+#endif
     const double rms = std::sqrt(sum_sq * (1.0 / 32.0));
     if (!(rms > 0.0) || !std::isfinite(rms)) {
         std::memset(dst, 0, kNxq2E8BlockBytes);
@@ -851,6 +968,53 @@ inline double pack_block_nxq2_e8_rot(const float w_rot[32], const E8Tables& tbl,
         uint8_t idx2[4]{};
         double num = 0.0;
         double den = 0.0;
+#if NEXUS_LAT_HAS_AVX2
+        const __m256 vinv_d = _mm256_set1_ps(inv_d);
+        __m256d vnum = _mm256_setzero_pd();
+        __m256d vden = _mm256_setzero_pd();
+        alignas(32) float u[8];
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            const __m256 vw = _mm256_loadu_ps(w_rot + g * 8u);
+            _mm256_store_ps(u, _mm256_mul_ps(vw, vinv_d));
+            encode_e8_2shell(u, tbl, idx1[g], idx2[g]);
+            /* c1_f + c2_f is exact in float since c1, c2 are integers * 2^-6. */
+            const __m256 vc = _mm256_add_ps(_mm256_load_ps(tbl.c1_f[idx1[g]]), _mm256_load_ps(tbl.c2_f[idx2[g]]));
+            const __m256d vw_lo = _mm256_cvtps_pd(_mm256_castps256_ps128(vw));
+            const __m256d vw_hi = _mm256_cvtps_pd(_mm256_extractf128_ps(vw, 1));
+            const __m256d vc_lo = _mm256_cvtps_pd(_mm256_castps256_ps128(vc));
+            const __m256d vc_hi = _mm256_cvtps_pd(_mm256_extractf128_ps(vc, 1));
+            vnum = _mm256_fmadd_pd(vw_lo, vc_lo, _mm256_fmadd_pd(vw_hi, vc_hi, vnum));
+            vden = _mm256_fmadd_pd(vc_lo, vc_lo, _mm256_fmadd_pd(vc_hi, vc_hi, vden));
+        }
+        alignas(32) double n4[4], d4[4];
+        _mm256_store_pd(n4, vnum);
+        _mm256_store_pd(d4, vden);
+        num = (n4[0] + n4[1]) + (n4[2] + n4[3]);
+        den = (d4[0] + d4[1]) + (d4[2] + d4[3]);
+#elif NEXUS_LAT_HAS_NEON
+        float64x2_t vnum0 = vdupq_n_f64(0.0), vnum1 = vdupq_n_f64(0.0);
+        float64x2_t vden0 = vdupq_n_f64(0.0), vden1 = vdupq_n_f64(0.0);
+        alignas(16) float u[8];
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            const float32x4_t vw0 = vld1q_f32(w_rot + g * 8u);
+            const float32x4_t vw1 = vld1q_f32(w_rot + g * 8u + 4u);
+            vst1q_f32(u,     vmulq_n_f32(vw0, inv_d));
+            vst1q_f32(u + 4, vmulq_n_f32(vw1, inv_d));
+            encode_e8_2shell(u, tbl, idx1[g], idx2[g]);
+            const float32x4_t vc0 = vaddq_f32(vld1q_f32(tbl.c1_f[idx1[g]]),     vld1q_f32(tbl.c2_f[idx2[g]]));
+            const float32x4_t vc1 = vaddq_f32(vld1q_f32(tbl.c1_f[idx1[g]] + 4), vld1q_f32(tbl.c2_f[idx2[g]] + 4));
+            const float64x2_t w0l = vcvt_f64_f32(vget_low_f32(vw0)), w0h = vcvt_high_f64_f32(vw0);
+            const float64x2_t w1l = vcvt_f64_f32(vget_low_f32(vw1)), w1h = vcvt_high_f64_f32(vw1);
+            const float64x2_t c0l = vcvt_f64_f32(vget_low_f32(vc0)), c0h = vcvt_high_f64_f32(vc0);
+            const float64x2_t c1l = vcvt_f64_f32(vget_low_f32(vc1)), c1h = vcvt_high_f64_f32(vc1);
+            vnum0 = vfmaq_f64(vnum0, w0l, c0l); vnum1 = vfmaq_f64(vnum1, w0h, c0h);
+            vnum0 = vfmaq_f64(vnum0, w1l, c1l); vnum1 = vfmaq_f64(vnum1, w1h, c1h);
+            vden0 = vfmaq_f64(vden0, c0l, c0l); vden1 = vfmaq_f64(vden1, c0h, c0h);
+            vden0 = vfmaq_f64(vden0, c1l, c1l); vden1 = vfmaq_f64(vden1, c1h, c1h);
+        }
+        num = vaddvq_f64(vaddq_f64(vnum0, vnum1));
+        den = vaddvq_f64(vaddq_f64(vden0, vden1));
+#else
         for (uint32_t g = 0u; g < 4u; ++g) {
             float u[8];
             for (uint32_t k = 0u; k < 8u; ++k) {
@@ -858,12 +1022,13 @@ inline double pack_block_nxq2_e8_rot(const float w_rot[32], const E8Tables& tbl,
             }
             encode_e8_2shell(u, tbl, idx1[g], idx2[g]);
             for (uint32_t k = 0u; k < 8u; ++k) {
-                const double c = static_cast<double>(static_cast<int32_t>(tbl.c1[idx1[g]][k]) + static_cast<int32_t>(tbl.c2[idx2[g]][k])) * static_cast<double>(kNxq2E8InvScale);
+                const double c = static_cast<double>(tbl.c1_f[idx1[g]][k] + tbl.c2_f[idx2[g]][k]);
                 const double wv = static_cast<double>(w_rot[g * 8u + k]);
                 num += wv * c;
                 den += c * c;
             }
         }
+#endif
         if (!(den > 0.0) || !std::isfinite(num) || !std::isfinite(den)) continue;
         const double d_ls = num / den;
         if (!(d_ls > 0.0) || !std::isfinite(d_ls)) continue;
@@ -872,15 +1037,11 @@ inline double pack_block_nxq2_e8_rot(const float w_rot[32], const E8Tables& tbl,
         const float d_dec = f16_to_f32(dh);
         if (!(d_dec > 0.0f) || !std::isfinite(d_dec)) continue;
 
-        const double sc = static_cast<double>(d_dec) * static_cast<double>(kNxq2E8InvScale);
-        double mse = 0.0;
-        for (uint32_t g = 0u; g < 4u; ++g) {
-            for (uint32_t k = 0u; k < 8u; ++k) {
-                const double wq = sc * static_cast<double>(static_cast<int32_t>(tbl.c1[idx1[g]][k]) + static_cast<int32_t>(tbl.c2[idx2[g]][k]));
-                const double diff = static_cast<double>(w_rot[g * 8u + k]) - wq;
-                mse += diff * diff;
-            }
-        }
+        /* Exact algebraic identity: sum((w - d_dec * c)^2) = sum(w^2) - 2*d_dec*sum(w*c) + d_dec^2*sum(c^2)
+         * (num and den already include kNxq2E8InvScale via c1_f/c2_f). */
+        const double sc = static_cast<double>(d_dec);
+        double mse = sum_sq - 2.0 * sc * num + sc * sc * den;
+        if (mse < 0.0) mse = 0.0;
         if (mse < best_mse) {
             best_mse = mse;
             best_dh = dh;
@@ -908,6 +1069,41 @@ inline void dequant_block_nxq2_e8(const uint8_t* src, const E8Tables& tbl, bool 
         return;
     }
     const float sc = d * kNxq2E8InvScale;
+#if NEXUS_LAT_HAS_AVX2
+    const __m256i w = load_e8_w_avx2(src, tbl);
+    const __m128i w_lo = _mm256_castsi256_si128(w);
+    const __m128i w_hi = _mm256_extracti128_si256(w, 1);
+    const __m256 vsc = _mm256_set1_ps(sc);
+    __m256 v0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w_lo)), vsc);
+    __m256 v1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w_lo, 8))), vsc);
+    __m256 v2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w_hi)), vsc);
+    __m256 v3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w_hi, 8))), vsc);
+    if (inverse_fwht) fwht32_avx2_regs(v0, v1, v2, v3);
+    _mm256_storeu_ps(dst,      v0);
+    _mm256_storeu_ps(dst + 8,  v1);
+    _mm256_storeu_ps(dst + 16, v2);
+    _mm256_storeu_ps(dst + 24, v3);
+#elif NEXUS_LAT_HAS_NEON
+    int8x16_t w_lo, w_hi;
+    load_e8_w_neon(src, tbl, w_lo, w_hi);
+    const int16x8_t w0 = vmovl_s8(vget_low_s8(w_lo));
+    const int16x8_t w1 = vmovl_s8(vget_high_s8(w_lo));
+    const int16x8_t w2 = vmovl_s8(vget_low_s8(w_hi));
+    const int16x8_t w3 = vmovl_s8(vget_high_s8(w_hi));
+    float32x4_t v0 = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(w0))),  sc);
+    float32x4_t v1 = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(w0))), sc);
+    float32x4_t v2 = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(w1))),  sc);
+    float32x4_t v3 = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(w1))), sc);
+    float32x4_t v4 = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(w2))),  sc);
+    float32x4_t v5 = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(w2))), sc);
+    float32x4_t v6 = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(w3))),  sc);
+    float32x4_t v7 = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(w3))), sc);
+    if (inverse_fwht) fwht32_neon_regs(v0, v1, v2, v3, v4, v5, v6, v7);
+    vst1q_f32(dst,      v0); vst1q_f32(dst + 4,  v1);
+    vst1q_f32(dst + 8,  v2); vst1q_f32(dst + 12, v3);
+    vst1q_f32(dst + 16, v4); vst1q_f32(dst + 20, v5);
+    vst1q_f32(dst + 24, v6); vst1q_f32(dst + 28, v7);
+#else
     float tmp[32];
     for (uint32_t g = 0u; g < 4u; ++g) {
         const uint8_t i1 = src[2u + 2u * g];
@@ -922,6 +1118,7 @@ inline void dequant_block_nxq2_e8(const uint8_t* src, const E8Tables& tbl, bool 
     } else {
         std::memcpy(dst, tmp, sizeof(tmp));
     }
+#endif
 }
 
 /* ============================================================================
@@ -1426,32 +1623,32 @@ NEXUS_API int32_t nexus_nxq2_e8_pack_f32(
     }
     const E8Tables& tbl = e8_tables();
     const uint32_t nb = cols / kBlockElems;
-    const size_t row_bytes = static_cast<size_t>(nb) * kNxq2E8BlockBytes;
     const bool do_fwht = (apply_fwht != 0);
-    const uint64_t work = static_cast<uint64_t>(rows) * static_cast<uint64_t>(nb);
+    const uint64_t work64 = static_cast<uint64_t>(rows) * static_cast<uint64_t>(nb);
     auto& pool = nexus::io::nexus_global_spin_pool();
 
-    auto run_rows = [w_f32, out_q, cols, nb, row_bytes, do_fwht, &tbl](uint32_t r_beg, uint32_t r_end) noexcept {
+    auto run_blocks_u64 = [w_f32, out_q, do_fwht, &tbl](uint64_t blk_beg, uint64_t blk_end) noexcept {
         float w_rot[32];
-        for (uint32_t r = r_beg; r < r_end; ++r) {
-            const float* src = w_f32 + static_cast<size_t>(r) * cols;
-            uint8_t* dst = out_q + static_cast<size_t>(r) * row_bytes;
-            for (uint32_t b = 0u; b < nb; ++b) {
-                const float* sb = src + static_cast<size_t>(b) * 32u;
-                if (do_fwht) {
-                    fwht32_block(sb, w_rot);
-                } else {
-                    std::memcpy(w_rot, sb, sizeof(w_rot));
-                }
-                (void)pack_block_nxq2_e8_rot(w_rot, tbl, dst + static_cast<size_t>(b) * kNxq2E8BlockBytes);
+        for (uint64_t blk = blk_beg; blk < blk_end; ++blk) {
+            const float* sb = w_f32 + static_cast<size_t>(blk) * 32u;
+            uint8_t* db = out_q + static_cast<size_t>(blk) * kNxq2E8BlockBytes;
+            if (do_fwht) {
+                fwht32_block(sb, w_rot);
+            } else {
+                std::memcpy(w_rot, sb, sizeof(w_rot));
             }
+            (void)pack_block_nxq2_e8_rot(w_rot, tbl, db);
         }
     };
 
-    if (work >= kPackParMinWork && rows >= 8u && pool.num_threads() > 1) {
-        pool.parallel_for_steal_min(rows, 8u, kGemmRowGrain, run_rows);
+    if (work64 >= 32ull && work64 <= static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)()) && pool.num_threads() > 1) {
+        const uint32_t grain = (work64 >= 2048ull) ? 64u : 8u;
+        pool.parallel_for_steal_min(static_cast<uint32_t>(work64), 32u, grain,
+            [&run_blocks_u64](uint32_t b_beg, uint32_t b_end) noexcept {
+                run_blocks_u64(b_beg, b_end);
+            });
     } else {
-        run_rows(0u, rows);
+        run_blocks_u64(0ull, work64);
     }
     return NEXUS_LATTICE_OK;
 }
@@ -1468,25 +1665,26 @@ NEXUS_API int32_t nexus_nxq2_e8_dequant_f32(
     }
     const E8Tables& tbl = e8_tables();
     const uint32_t nb = cols / kBlockElems;
-    const size_t row_bytes = static_cast<size_t>(nb) * kNxq2E8BlockBytes;
     const bool do_inv = (inverse_fwht != 0);
-    const uint64_t work = static_cast<uint64_t>(rows) * static_cast<uint64_t>(nb);
+    const uint64_t work64 = static_cast<uint64_t>(rows) * static_cast<uint64_t>(nb);
     auto& pool = nexus::io::nexus_global_spin_pool();
 
-    auto run_rows = [w_q, out_f32, cols, nb, row_bytes, do_inv, &tbl](uint32_t r_beg, uint32_t r_end) noexcept {
-        for (uint32_t r = r_beg; r < r_end; ++r) {
-            const uint8_t* src = w_q + static_cast<size_t>(r) * row_bytes;
-            float* dst = out_f32 + static_cast<size_t>(r) * cols;
-            for (uint32_t b = 0u; b < nb; ++b) {
-                dequant_block_nxq2_e8(src + static_cast<size_t>(b) * kNxq2E8BlockBytes, tbl, do_inv, dst + static_cast<size_t>(b) * 32u);
-            }
+    auto run_blocks_u64 = [w_q, out_f32, do_inv, &tbl](uint64_t blk_beg, uint64_t blk_end) noexcept {
+        for (uint64_t blk = blk_beg; blk < blk_end; ++blk) {
+            dequant_block_nxq2_e8(
+                w_q + static_cast<size_t>(blk) * kNxq2E8BlockBytes,
+                tbl, do_inv, out_f32 + static_cast<size_t>(blk) * 32u);
         }
     };
 
-    if (work >= kPackParMinWork && rows >= 8u && pool.num_threads() > 1) {
-        pool.parallel_for_steal_min(rows, 8u, kGemmRowGrain, run_rows);
+    if (work64 >= 32ull && work64 <= static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)()) && pool.num_threads() > 1) {
+        const uint32_t grain = (work64 >= 2048ull) ? 64u : 8u;
+        pool.parallel_for_steal_min(static_cast<uint32_t>(work64), 32u, grain,
+            [&run_blocks_u64](uint32_t b_beg, uint32_t b_end) noexcept {
+                run_blocks_u64(b_beg, b_end);
+            });
     } else {
-        run_rows(0u, rows);
+        run_blocks_u64(0ull, work64);
     }
     return NEXUS_LATTICE_OK;
 }

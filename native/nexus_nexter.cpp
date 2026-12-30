@@ -165,6 +165,44 @@ struct NexterTlsScratch {
     AlignedScratch<uint64_t> rad_sub_tmp;
     AlignedScratch<uint64_t> r9;
 
+    struct NxaqTileScratch {
+        std::vector<uint8_t>  d_hi, d_lo, d_delta, sign_bytes;
+        std::vector<uint8_t>  q_raw, q_sym, q2_raw;
+        std::vector<uint8_t>  tmp_t, tmp_r, lane_b;
+        std::vector<uint8_t>  d_dir_enc, d_del_enc, q_enc, q2_enc;
+        std::vector<uint16_t> r16_s;
+        std::vector<uint8_t>  dec_d_hi, dec_q, dec_q2;
+
+        void release_all() noexcept {
+            std::vector<uint8_t>().swap(d_hi);      std::vector<uint8_t>().swap(d_lo);
+            std::vector<uint8_t>().swap(d_delta);   std::vector<uint8_t>().swap(sign_bytes);
+            std::vector<uint8_t>().swap(q_raw);     std::vector<uint8_t>().swap(q_sym);
+            std::vector<uint8_t>().swap(q2_raw);    std::vector<uint8_t>().swap(tmp_t);
+            std::vector<uint8_t>().swap(tmp_r);     std::vector<uint8_t>().swap(lane_b);
+            std::vector<uint8_t>().swap(d_dir_enc); std::vector<uint8_t>().swap(d_del_enc);
+            std::vector<uint8_t>().swap(q_enc);     std::vector<uint8_t>().swap(q2_enc);
+            std::vector<uint16_t>().swap(r16_s);
+            std::vector<uint8_t>().swap(dec_d_hi);  std::vector<uint8_t>().swap(dec_q);
+            std::vector<uint8_t>().swap(dec_q2);
+        }
+    } nxaq;
+
+    struct NxacWireScratch {
+        std::vector<uint8_t> payload;
+        std::vector<float>   signed_all;
+        std::vector<uint8_t> mask;
+        std::vector<float>   active_signed;
+        std::vector<float>   unpack_tmp;
+
+        void release_all() noexcept {
+            std::vector<uint8_t>().swap(payload);
+            std::vector<float>().swap(signed_all);
+            std::vector<uint8_t>().swap(mask);
+            std::vector<float>().swap(active_signed);
+            std::vector<float>().swap(unpack_tmp);
+        }
+    } nxac;
+
     void release_all() noexcept {
         exp.release(); sm.release(); ec.release(); sc.release();
         v5_blk_u16.release(); exp_enc.release(); sm_enc.release();
@@ -180,6 +218,8 @@ struct NexterTlsScratch {
         v8_lane_tmp.release();
         v9_sm_tmp.release(); v9_exp_tmp.release(); st_tile.release();
         rad_off.release(); rad_tmp.release(); rad_sub_tmp.release(); r9.release();
+        nxaq.release_all();
+        nxac.release_all();
     }
 };
 
@@ -13020,7 +13060,27 @@ inline const uint32_t* nxac_rademacher_sign_bits(uint32_t n) noexcept {
 }
 
 inline void nxac_xor_rademacher(const float* src, float* dst, uint32_t len, const uint32_t* sign_bits) noexcept {
-    for (uint32_t i = 0u; i < len; ++i) {
+    uint32_t i = 0u;
+#if defined(NEXUS_NX_AVX2)
+    const __m256i exp_mask = _mm256_set1_epi32(0x7F800000);
+    for (; i + 8u <= len; i += 8u) {
+        const __m256 v = _mm256_loadu_ps(src + i);
+        const __m256i bad = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exp_mask), exp_mask);
+        const __m256 vf = _mm256_andnot_ps(_mm256_castsi256_ps(bad), v);
+        const __m256 sb = _mm256_castsi256_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sign_bits + i)));
+        _mm256_storeu_ps(dst + i, _mm256_xor_ps(vf, sb));
+    }
+#elif defined(NEXUS_NX_NEON)
+    const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+    for (; i + 4u <= len; i += 4u) {
+        const uint32x4_t vu = vreinterpretq_u32_f32(vld1q_f32(src + i));
+        const uint32x4_t bad = vceqq_u32(vandq_u32(vu, exp_mask), exp_mask);
+        const uint32x4_t vf = vbicq_u32(vu, bad);
+        const uint32x4_t sb = vld1q_u32(sign_bits + i);
+        vst1q_f32(dst + i, vreinterpretq_f32_u32(veorq_u32(vf, sb)));
+    }
+#endif
+    for (; i < len; ++i) {
         uint32_t u = 0u;
         const float v = std::isfinite(src[i]) ? src[i] : 0.0f;
         std::memcpy(&u, &v, 4u);
@@ -13129,90 +13189,125 @@ NEXUS_API int64_t nexus_nxar_quant_encode(
     struct TileOut {
         std::vector<uint8_t> blob;
         uint8_t d_hi_c = 0u, q_c = 0u, q2_c = 0u, flags = 0u;
+        bool raw_bypass = false;
     };
     std::vector<TileOut> tiles(num_tiles);
+    std::atomic<bool> any_compressed{false};
 
     auto& pool = nexus::io::nexus_global_spin_pool();
     auto encode_tile = [&](uint32_t ti) {
         const uint32_t b0 = ti * kNxaqTileBlocks;
         const uint32_t B = std::min<uint32_t>(kNxaqTileBlocks, num_blocks - b0);
         const uint8_t* const tsrc = src + static_cast<uint64_t>(b0) * bsz;
+        auto& sc = g_tls_scratch.nxaq;
 
-        // SoA deinterleaving into (d_hi[B], d_lo[B], delta(|d|)_hi, sign_bits, q_plane[, q2_plane])
-        std::vector<uint8_t> d_hi(B), d_lo(B), d_delta(B), sign_bytes((qtype == 2) ? ((B + 7u) / 8u) : 0u, 0u);
-        std::vector<uint8_t> q_raw, q_sym, q2_raw;
+        // SoA deinterleaving into thread-local reusable scratch (skip q_sym expansion until entropy check passes).
+        const uint32_t sign_len = (qtype == 2) ? ((B + 7u) / 8u) : 0u;
         const uint32_t q_raw_bytes = (qtype == 8) ? (B * 32u) : ((qtype == 2 || qtype == 40) ? (B * 16u) : ((qtype == 41) ? (B * 8u) : (B * 4u)));
-        q_raw.resize(q_raw_bytes);
-        if (qtype == 2 || qtype == 40) q_sym.resize(B * 32u);
-        else if (qtype == 41) q_sym.resize(B * 32u);
-        else if (qtype == 43) q2_raw.resize(B * 4u);
+        sc.d_hi.resize(B);
+        sc.d_lo.resize(B);
+        sc.d_delta.resize(B);
+        if (sign_len > 0u) {
+            sc.sign_bytes.resize(sign_len);
+            std::memset(sc.sign_bytes.data(), 0, sign_len);
+        } else {
+            sc.sign_bytes.clear();
+        }
+        sc.q_raw.resize(q_raw_bytes);
+        if (qtype == 43) sc.q2_raw.resize(static_cast<size_t>(B) * 4u);
 
         uint16_t prev_abs_d = 0u;
         for (uint32_t i = 0u; i < B; ++i) {
             const uint8_t* bp = tsrc + static_cast<uint64_t>(i) * bsz;
             const uint16_t d16 = static_cast<uint16_t>(bp[0] | (static_cast<uint16_t>(bp[1]) << 8));
-            d_lo[i] = bp[0];
-            d_hi[i] = bp[1];
+            sc.d_lo[i] = bp[0];
+            sc.d_hi[i] = bp[1];
             const uint16_t abs_d = static_cast<uint16_t>(d16 & 0x7FFFu);
-            if (qtype == 2 && (d16 & 0x8000u) != 0u) sign_bytes[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
+            if (qtype == 2 && (d16 & 0x8000u) != 0u) sc.sign_bytes[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
             const int32_t diff = static_cast<int32_t>(abs_d) - static_cast<int32_t>(prev_abs_d);
             prev_abs_d = abs_d;
             const uint8_t diff_hi = static_cast<uint8_t>((static_cast<uint32_t>(diff) >> 8) & 0xFFu);
-            d_delta[i] = nxaq_zigzag_u8(static_cast<int8_t>(diff_hi));
+            sc.d_delta[i] = nxaq_zigzag_u8(static_cast<int8_t>(diff_hi));
 
             if (qtype == 2 || qtype == 40) {
-                std::memcpy(q_raw.data() + static_cast<size_t>(i) * 16u, bp + 2u, 16u);
-                for (uint32_t j = 0u; j < 16u; ++j) {
-                    const uint8_t qv = bp[2u + j];
-                    q_sym[static_cast<size_t>(i) * 32u + j] = static_cast<uint8_t>(qv & 0x0Fu);
-                    q_sym[static_cast<size_t>(i) * 32u + 16u + j] = static_cast<uint8_t>(qv >> 4);
-                }
+                std::memcpy(sc.q_raw.data() + static_cast<size_t>(i) * 16u, bp + 2u, 16u);
             } else if (qtype == 41) {
-                std::memcpy(q_raw.data() + static_cast<size_t>(i) * 8u, bp + 2u, 8u);
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    const uint8_t qv = bp[2u + j];
-                    q_sym[static_cast<size_t>(i) * 32u + j] = static_cast<uint8_t>(qv & 0x03u);
-                    q_sym[static_cast<size_t>(i) * 32u + 8u + j] = static_cast<uint8_t>((qv >> 2) & 0x03u);
-                    q_sym[static_cast<size_t>(i) * 32u + 16u + j] = static_cast<uint8_t>((qv >> 4) & 0x03u);
-                    q_sym[static_cast<size_t>(i) * 32u + 24u + j] = static_cast<uint8_t>((qv >> 6) & 0x03u);
-                }
+                std::memcpy(sc.q_raw.data() + static_cast<size_t>(i) * 8u, bp + 2u, 8u);
             } else if (qtype == 8) {
-                std::memcpy(q_raw.data() + static_cast<size_t>(i) * 32u, bp + 2u, 32u);
+                std::memcpy(sc.q_raw.data() + static_cast<size_t>(i) * 32u, bp + 2u, 32u);
             } else { // 43 = NXQ2_E8
                 for (uint32_t e = 0u; e < 4u; ++e) {
-                    q_raw[static_cast<size_t>(i) * 4u + e] = bp[2u + 2u * e];
-                    q2_raw[static_cast<size_t>(i) * 4u + e] = bp[3u + 2u * e];
+                    sc.q_raw[static_cast<size_t>(i) * 4u + e] = bp[2u + 2u * e];
+                    sc.q2_raw[static_cast<size_t>(i) * 4u + e] = bp[3u + 2u * e];
                 }
             }
         }
 
-        std::vector<uint8_t> tmp_t, tmp_r, lane_b, d_dir_enc, d_del_enc, sign_enc, q_enc, q2_enc;
-        std::vector<uint16_t> r16_s;
+        // Fast uniform-noise early exit BEFORE q_sym expansion and dual tANS/rANS16 racing.
+        // d_hi + d_delta check avoids false exits on structured weights with skewed scales.
+        const float d_ent_thr = (B >= 1024u) ? 7.80f : 7.15f;
+        const bool is_uniform_noise = (B >= 64u) &&
+            (fast_entropy_bytes(sc.q_raw.data(), sc.q_raw.size()) >= 7.80f) &&
+            ((qtype != 43) || (fast_entropy_bytes(sc.q2_raw.data(), sc.q2_raw.size()) >= 7.80f)) &&
+            (fast_entropy_bytes(sc.d_hi.data(), B) >= d_ent_thr) &&
+            (fast_entropy_bytes(sc.d_delta.data(), B) >= d_ent_thr);
+        if (is_uniform_noise) {
+            TileOut& to = tiles[ti];
+            to.d_hi_c = kNxaqCodecRaw; to.q_c = kNxaqCodecRaw; to.q2_c = kNxaqCodecRaw; to.flags = 0u;
+            to.raw_bypass = true;
+            return;
+        }
+
+        if (qtype == 2 || qtype == 40) {
+            sc.q_sym.resize(static_cast<size_t>(B) * 32u);
+            for (uint32_t i = 0u; i < B; ++i) {
+                const uint8_t* qp = sc.q_raw.data() + static_cast<size_t>(i) * 16u;
+                uint8_t* qs = sc.q_sym.data() + static_cast<size_t>(i) * 32u;
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    const uint8_t qv = qp[j];
+                    qs[j] = static_cast<uint8_t>(qv & 0x0Fu);
+                    qs[16u + j] = static_cast<uint8_t>(qv >> 4);
+                }
+            }
+        } else if (qtype == 41) {
+            sc.q_sym.resize(static_cast<size_t>(B) * 32u);
+            for (uint32_t i = 0u; i < B; ++i) {
+                const uint8_t* qp = sc.q_raw.data() + static_cast<size_t>(i) * 8u;
+                uint8_t* qs = sc.q_sym.data() + static_cast<size_t>(i) * 32u;
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint8_t qv = qp[j];
+                    qs[j] = static_cast<uint8_t>(qv & 0x03u);
+                    qs[8u + j] = static_cast<uint8_t>((qv >> 2) & 0x03u);
+                    qs[16u + j] = static_cast<uint8_t>((qv >> 4) & 0x03u);
+                    qs[24u + j] = static_cast<uint8_t>((qv >> 6) & 0x03u);
+                }
+            }
+        }
 
         // Race direct d_hi vs zigzag order-preserving delta(|d|)_hi (+ sign bits only for signed Q4_0!)
-        const uint8_t c_dir = nxaq_encode_stream_best(d_hi.data(), B, B, true, true, d_dir_enc, tmp_t, tmp_r, lane_b, r16_s);
-        const uint64_t dir_cost = (c_dir == kNxaqCodecRaw) ? B : d_dir_enc.size();
+        const uint8_t c_dir = nxaq_encode_stream_best(sc.d_hi.data(), B, B, true, true, sc.d_dir_enc, sc.tmp_t, sc.tmp_r, sc.lane_b, sc.r16_s);
+        const uint64_t dir_cost = (c_dir == kNxaqCodecRaw) ? B : sc.d_dir_enc.size();
 
-        const uint8_t c_del = nxaq_encode_stream_best(d_delta.data(), B, B, true, true, d_del_enc, tmp_t, tmp_r, lane_b, r16_s);
-        uint64_t sign_cost = (qtype == 2) ? sign_bytes.size() : 0u;
+        const uint8_t c_del = nxaq_encode_stream_best(sc.d_delta.data(), B, B, true, true, sc.d_del_enc, sc.tmp_t, sc.tmp_r, sc.lane_b, sc.r16_s);
+        uint64_t sign_cost = (qtype == 2) ? sc.sign_bytes.size() : 0u;
         const bool delta_sign = (qtype == 2);
-        const uint64_t del_cost = ((c_del == kNxaqCodecRaw) ? B : d_del_enc.size()) + sign_cost;
+        const uint64_t del_cost = ((c_del == kNxaqCodecRaw) ? B : sc.d_del_enc.size()) + sign_cost;
 
         uint8_t t_flags = 0u;
         uint8_t t_d_hi_c = c_dir;
-        const uint8_t* d_ptr = (c_dir == kNxaqCodecRaw) ? d_hi.data() : d_dir_enc.data();
-        uint32_t l_d = static_cast<uint32_t>((c_dir == kNxaqCodecRaw) ? B : d_dir_enc.size());
+        const uint8_t* d_ptr = (c_dir == kNxaqCodecRaw) ? sc.d_hi.data() : sc.d_dir_enc.data();
+        uint32_t l_d = static_cast<uint32_t>((c_dir == kNxaqCodecRaw) ? B : sc.d_dir_enc.size());
         const uint8_t* s_ptr = nullptr;
         uint32_t l_s = 0u;
         if (del_cost < dir_cost) {
             t_flags |= kNxaqFlagDelta;
             t_d_hi_c = c_del;
-            d_ptr = (c_del == kNxaqCodecRaw) ? d_delta.data() : d_del_enc.data();
-            l_d = static_cast<uint32_t>((c_del == kNxaqCodecRaw) ? B : d_del_enc.size());
+            d_ptr = (c_del == kNxaqCodecRaw) ? sc.d_delta.data() : sc.d_del_enc.data();
+            l_d = static_cast<uint32_t>((c_del == kNxaqCodecRaw) ? B : sc.d_del_enc.size());
             if (delta_sign) {
                 t_flags |= kNxaqFlagSign;
-                s_ptr = sign_bytes.data();
-                l_s = static_cast<uint32_t>(sign_bytes.size());
+                s_ptr = sc.sign_bytes.data();
+                l_s = static_cast<uint32_t>(sc.sign_bytes.size());
             }
         }
 
@@ -13221,32 +13316,36 @@ NEXUS_API int64_t nexus_nxar_quant_encode(
         uint8_t t_q2_c = kNxaqCodecRaw;
         if (qtype == 2 || qtype == 40) {
             // CRITICAL BLOAT GATE: gate < num_blocks * 16 (NOT * 32!)
-            t_q_c = nxaq_encode_stream_best(q_sym.data(), static_cast<uint64_t>(B) * 32u, static_cast<uint64_t>(B) * 16u,
-                                            true, false, q_enc, tmp_t, tmp_r, lane_b, r16_s);
+            t_q_c = nxaq_encode_stream_best(sc.q_sym.data(), static_cast<uint64_t>(B) * 32u, static_cast<uint64_t>(B) * 16u,
+                                            true, false, sc.q_enc, sc.tmp_t, sc.tmp_r, sc.lane_b, sc.r16_s);
         } else if (qtype == 41) {
             // CRITICAL BLOAT GATE: gate < num_blocks * 8 (NOT * 32!)
-            t_q_c = nxaq_encode_stream_best(q_sym.data(), static_cast<uint64_t>(B) * 32u, static_cast<uint64_t>(B) * 8u,
-                                            true, false, q_enc, tmp_t, tmp_r, lane_b, r16_s);
+            t_q_c = nxaq_encode_stream_best(sc.q_sym.data(), static_cast<uint64_t>(B) * 32u, static_cast<uint64_t>(B) * 8u,
+                                            true, false, sc.q_enc, sc.tmp_t, sc.tmp_r, sc.lane_b, sc.r16_s);
         } else if (qtype == 8) {
-            if (fast_entropy_bytes(q_raw.data(), q_raw.size()) < 7.75f) {
-                t_q_c = nxaq_encode_stream_best(q_raw.data(), q_raw.size(), static_cast<uint64_t>(B) * 32u,
-                                                false, true, q_enc, tmp_t, tmp_r, lane_b, r16_s);
+            if (fast_entropy_bytes(sc.q_raw.data(), sc.q_raw.size()) < 7.75f) {
+                t_q_c = nxaq_encode_stream_best(sc.q_raw.data(), sc.q_raw.size(), static_cast<uint64_t>(B) * 32u,
+                                                false, true, sc.q_enc, sc.tmp_t, sc.tmp_r, sc.lane_b, sc.r16_s);
             }
         } else { // 43 = NXQ2_E8
-            if (fast_entropy_bytes(q_raw.data(), q_raw.size()) < 7.75f) {
-                t_q_c = nxaq_encode_stream_best(q_raw.data(), q_raw.size(), static_cast<uint64_t>(B) * 4u,
-                                                false, true, q_enc, tmp_t, tmp_r, lane_b, r16_s);
+            if (fast_entropy_bytes(sc.q_raw.data(), sc.q_raw.size()) < 7.75f) {
+                t_q_c = nxaq_encode_stream_best(sc.q_raw.data(), sc.q_raw.size(), static_cast<uint64_t>(B) * 4u,
+                                                false, true, sc.q_enc, sc.tmp_t, sc.tmp_r, sc.lane_b, sc.r16_s);
             }
-            if (fast_entropy_bytes(q2_raw.data(), q2_raw.size()) < 7.75f) {
-                t_q2_c = nxaq_encode_stream_best(q2_raw.data(), q2_raw.size(), static_cast<uint64_t>(B) * 4u,
-                                                 false, true, q2_enc, tmp_t, tmp_r, lane_b, r16_s);
+            if (fast_entropy_bytes(sc.q2_raw.data(), sc.q2_raw.size()) < 7.75f) {
+                t_q2_c = nxaq_encode_stream_best(sc.q2_raw.data(), sc.q2_raw.size(), static_cast<uint64_t>(B) * 4u,
+                                                 false, true, sc.q2_enc, sc.tmp_t, sc.tmp_r, sc.lane_b, sc.r16_s);
             }
         }
 
-        const uint8_t* q_ptr = (t_q_c == kNxaqCodecRaw) ? q_raw.data() : q_enc.data();
-        const uint32_t l_q = static_cast<uint32_t>((t_q_c == kNxaqCodecRaw) ? q_raw.size() : q_enc.size());
-        const uint8_t* q2_ptr = (qtype == 43) ? ((t_q2_c == kNxaqCodecRaw) ? q2_raw.data() : q2_enc.data()) : nullptr;
-        const uint32_t l_q2 = (qtype == 43) ? static_cast<uint32_t>((t_q2_c == kNxaqCodecRaw) ? q2_raw.size() : q2_enc.size()) : 0u;
+        if (t_d_hi_c != kNxaqCodecRaw || t_q_c != kNxaqCodecRaw || t_q2_c != kNxaqCodecRaw) {
+            any_compressed.store(true, std::memory_order_relaxed);
+        }
+
+        const uint8_t* q_ptr = (t_q_c == kNxaqCodecRaw) ? sc.q_raw.data() : sc.q_enc.data();
+        const uint32_t l_q = static_cast<uint32_t>((t_q_c == kNxaqCodecRaw) ? sc.q_raw.size() : sc.q_enc.size());
+        const uint8_t* q2_ptr = (qtype == 43) ? ((t_q2_c == kNxaqCodecRaw) ? sc.q2_raw.data() : sc.q2_enc.data()) : nullptr;
+        const uint32_t l_q2 = (qtype == 43) ? static_cast<uint32_t>((t_q2_c == kNxaqCodecRaw) ? sc.q2_raw.size() : sc.q2_enc.size()) : 0u;
 
         // Tile header (20B): d_hi_c(1), q_c(1), q2_c(1), flags(1), l_d(4), l_s(4), l_q(4), l_q2(4)
         const size_t tsz = 20u + l_d + l_s + B + l_q + l_q2;
@@ -13262,7 +13361,7 @@ NEXUS_API int64_t nexus_nxar_quant_encode(
         wp += 20u;
         std::memcpy(wp, d_ptr, l_d); wp += l_d;
         if (l_s > 0u) { std::memcpy(wp, s_ptr, l_s); wp += l_s; }
-        std::memcpy(wp, d_lo.data(), B); wp += B;
+        std::memcpy(wp, sc.d_lo.data(), B); wp += B;
         if (l_q > 0u) { std::memcpy(wp, q_ptr, l_q); wp += l_q; }
         if (l_q2 > 0u) { std::memcpy(wp, q2_ptr, l_q2); }
     };
@@ -13273,6 +13372,44 @@ NEXUS_API int64_t nexus_nxar_quant_encode(
         });
     } else {
         for (uint32_t ti = 0u; ti < num_tiles; ++ti) encode_tile(ti);
+    }
+
+    if (!any_compressed.load(std::memory_order_relaxed)) return 0;
+
+    // Materialize any early-exited raw tiles if another tile in the same buffer compressed.
+    for (uint32_t ti = 0u; ti < num_tiles; ++ti) {
+        TileOut& to = tiles[ti];
+        if (!to.raw_bypass) continue;
+        const uint32_t b0 = ti * kNxaqTileBlocks;
+        const uint32_t B = std::min<uint32_t>(kNxaqTileBlocks, num_blocks - b0);
+        const uint8_t* const tsrc = src + static_cast<uint64_t>(b0) * bsz;
+        const uint32_t q_raw_bytes = (qtype == 8) ? (B * 32u) : ((qtype == 2 || qtype == 40) ? (B * 16u) : ((qtype == 41) ? (B * 8u) : (B * 4u)));
+        const uint32_t q2_raw_bytes = (qtype == 43) ? (B * 4u) : 0u;
+        to.blob.resize(20u + static_cast<size_t>(B) * 2u + q_raw_bytes + q2_raw_bytes);
+        uint8_t* wp = to.blob.data();
+        wp[0] = kNxaqCodecRaw; wp[1] = kNxaqCodecRaw; wp[2] = kNxaqCodecRaw; wp[3] = 0u;
+        write_u32_le_ptr(wp + 4u, B);
+        write_u32_le_ptr(wp + 8u, 0u);
+        write_u32_le_ptr(wp + 12u, q_raw_bytes);
+        write_u32_le_ptr(wp + 16u, q2_raw_bytes);
+        uint8_t* dh = wp + 20u;
+        uint8_t* dl = dh + B;
+        uint8_t* qr = dl + B;
+        uint8_t* q2 = qr + q_raw_bytes;
+        for (uint32_t i = 0u; i < B; ++i) {
+            const uint8_t* bp = tsrc + static_cast<uint64_t>(i) * bsz;
+            dl[i] = bp[0];
+            dh[i] = bp[1];
+            if (qtype == 2 || qtype == 40) std::memcpy(qr + static_cast<size_t>(i) * 16u, bp + 2u, 16u);
+            else if (qtype == 41) std::memcpy(qr + static_cast<size_t>(i) * 8u, bp + 2u, 8u);
+            else if (qtype == 8) std::memcpy(qr + static_cast<size_t>(i) * 32u, bp + 2u, 32u);
+            else {
+                for (uint32_t e = 0u; e < 4u; ++e) {
+                    qr[static_cast<size_t>(i) * 4u + e] = bp[2u + 2u * e];
+                    q2[static_cast<size_t>(i) * 4u + e] = bp[3u + 2u * e];
+                }
+            }
+        }
     }
 
     uint64_t body_len = 0ull;
@@ -13362,28 +13499,29 @@ NEXUS_API int32_t nexus_nxar_quant_decode(
         const uint8_t* qp = lp + B;
         const uint8_t* q2p = qp + l_q;
 
-        std::vector<uint8_t> d_hi(B), q_dec, q2_dec;
-        if (!nxaq_decode_stream(t_d_hi_c, dp, l_d, d_hi.data(), B)) { err_rc.store(-2, std::memory_order_relaxed); return; }
+        auto& sc = g_tls_scratch.nxaq;
+        sc.dec_d_hi.resize(B);
+        if (!nxaq_decode_stream(t_d_hi_c, dp, l_d, sc.dec_d_hi.data(), B)) { err_rc.store(-2, std::memory_order_relaxed); return; }
         const bool is_delta = (t_flags & kNxaqFlagDelta) != 0u;
         const bool has_sign = (t_flags & kNxaqFlagSign) != 0u;
         if (has_sign && l_s != (B + 7u) / 8u) { err_rc.store(-2, std::memory_order_relaxed); return; }
 
         if (qtype == 2 || qtype == 40) {
             const uint64_t need_q = (t_q_c == kNxaqCodecRaw) ? (static_cast<uint64_t>(B) * 16u) : (static_cast<uint64_t>(B) * 32u);
-            q_dec.resize(static_cast<size_t>(need_q));
-            if (!nxaq_decode_stream(t_q_c, qp, l_q, q_dec.data(), need_q)) { err_rc.store(-2, std::memory_order_relaxed); return; }
+            sc.dec_q.resize(static_cast<size_t>(need_q));
+            if (!nxaq_decode_stream(t_q_c, qp, l_q, sc.dec_q.data(), need_q)) { err_rc.store(-2, std::memory_order_relaxed); return; }
         } else if (qtype == 41) {
             const uint64_t need_q = (t_q_c == kNxaqCodecRaw) ? (static_cast<uint64_t>(B) * 8u) : (static_cast<uint64_t>(B) * 32u);
-            q_dec.resize(static_cast<size_t>(need_q));
-            if (!nxaq_decode_stream(t_q_c, qp, l_q, q_dec.data(), need_q)) { err_rc.store(-2, std::memory_order_relaxed); return; }
+            sc.dec_q.resize(static_cast<size_t>(need_q));
+            if (!nxaq_decode_stream(t_q_c, qp, l_q, sc.dec_q.data(), need_q)) { err_rc.store(-2, std::memory_order_relaxed); return; }
         } else if (qtype == 8) {
-            q_dec.resize(static_cast<size_t>(B) * 32u);
-            if (!nxaq_decode_stream(t_q_c, qp, l_q, q_dec.data(), static_cast<uint64_t>(B) * 32u)) { err_rc.store(-2, std::memory_order_relaxed); return; }
+            sc.dec_q.resize(static_cast<size_t>(B) * 32u);
+            if (!nxaq_decode_stream(t_q_c, qp, l_q, sc.dec_q.data(), static_cast<uint64_t>(B) * 32u)) { err_rc.store(-2, std::memory_order_relaxed); return; }
         } else {
-            q_dec.resize(static_cast<size_t>(B) * 4u);
-            q2_dec.resize(static_cast<size_t>(B) * 4u);
-            if (!nxaq_decode_stream(t_q_c, qp, l_q, q_dec.data(), static_cast<uint64_t>(B) * 4u) ||
-                !nxaq_decode_stream(t_q2_c, q2p, l_q2, q2_dec.data(), static_cast<uint64_t>(B) * 4u)) {
+            sc.dec_q.resize(static_cast<size_t>(B) * 4u);
+            sc.dec_q2.resize(static_cast<size_t>(B) * 4u);
+            if (!nxaq_decode_stream(t_q_c, qp, l_q, sc.dec_q.data(), static_cast<uint64_t>(B) * 4u) ||
+                !nxaq_decode_stream(t_q2_c, q2p, l_q2, sc.dec_q2.data(), static_cast<uint64_t>(B) * 4u)) {
                 err_rc.store(-2, std::memory_order_relaxed); return;
             }
         }
@@ -13393,7 +13531,7 @@ NEXUS_API int32_t nexus_nxar_quant_decode(
         for (uint32_t i = 0u; i < B; ++i) {
             uint8_t* dst = dst_base + static_cast<uint64_t>(i) * bsz;
             uint8_t lo = lp[i];
-            uint8_t hi = d_hi[i];
+            uint8_t hi = sc.dec_d_hi[i];
             if (is_delta) {
                 const int8_t diff_hi = nxaq_unzigzag_u8(hi);
                 const uint16_t diff_mag = static_cast<uint16_t>((static_cast<uint16_t>(static_cast<uint8_t>(diff_hi)) << 8));
@@ -13409,18 +13547,18 @@ NEXUS_API int32_t nexus_nxar_quant_decode(
             dst[1] = hi;
             if (qtype == 2 || qtype == 40) {
                 if (t_q_c == kNxaqCodecRaw) {
-                    std::memcpy(dst + 2u, q_dec.data() + static_cast<size_t>(i) * 16u, 16u);
+                    std::memcpy(dst + 2u, sc.dec_q.data() + static_cast<size_t>(i) * 16u, 16u);
                 } else {
-                    const uint8_t* qs = q_dec.data() + static_cast<size_t>(i) * 32u;
+                    const uint8_t* qs = sc.dec_q.data() + static_cast<size_t>(i) * 32u;
                     for (uint32_t j = 0u; j < 16u; ++j) {
                         dst[2u + j] = static_cast<uint8_t>((qs[j] & 0x0Fu) | ((qs[16u + j] & 0x0Fu) << 4));
                     }
                 }
             } else if (qtype == 41) {
                 if (t_q_c == kNxaqCodecRaw) {
-                    std::memcpy(dst + 2u, q_dec.data() + static_cast<size_t>(i) * 8u, 8u);
+                    std::memcpy(dst + 2u, sc.dec_q.data() + static_cast<size_t>(i) * 8u, 8u);
                 } else {
-                    const uint8_t* qs = q_dec.data() + static_cast<size_t>(i) * 32u;
+                    const uint8_t* qs = sc.dec_q.data() + static_cast<size_t>(i) * 32u;
                     for (uint32_t j = 0u; j < 8u; ++j) {
                         dst[2u + j] = static_cast<uint8_t>(
                             (qs[j] & 3u) | ((qs[8u + j] & 3u) << 2) |
@@ -13428,11 +13566,11 @@ NEXUS_API int32_t nexus_nxar_quant_decode(
                     }
                 }
             } else if (qtype == 8) {
-                std::memcpy(dst + 2u, q_dec.data() + static_cast<size_t>(i) * 32u, 32u);
+                std::memcpy(dst + 2u, sc.dec_q.data() + static_cast<size_t>(i) * 32u, 32u);
             } else {
                 for (uint32_t e = 0u; e < 4u; ++e) {
-                    dst[2u + 2u * e] = q_dec[static_cast<size_t>(i) * 4u + e];
-                    dst[3u + 2u * e] = q2_dec[static_cast<size_t>(i) * 4u + e];
+                    dst[2u + 2u * e] = sc.dec_q[static_cast<size_t>(i) * 4u + e];
+                    dst[3u + 2u * e] = sc.dec_q2[static_cast<size_t>(i) * 4u + e];
                 }
             }
         }
@@ -13475,7 +13613,9 @@ NEXUS_API int32_t nexus_wire_pack_f32(
     const uint32_t n_groups = (cols + 31u) / 32u;
     const uint32_t pad_cols = n_groups * 32u;
     const uint32_t n_blocks = rows * n_groups;
-    std::vector<uint8_t> payload;
+    auto& wsc = g_tls_scratch.nxac;
+    auto& payload = wsc.payload;
+    payload.clear();
 
     if (mode_id == 0u) { // fp32
         payload.resize(static_cast<size_t>(total_elems) * 4u);
@@ -13523,15 +13663,27 @@ NEXUS_API int32_t nexus_wire_pack_f32(
         payload.resize(static_cast<size_t>(n_blocks) * blk_b);
         if (n_blocks > 0u) {
             const uint32_t* sbits = nxac_rademacher_sign_bits(pad_cols);
-            std::vector<float> signed_all(static_cast<size_t>(n_blocks) * 32u, 0.0f);
-            for (uint32_t r = 0u; r < rows; ++r) {
-                float* dst_r = signed_all.data() + static_cast<size_t>(r) * pad_cols;
-                nxac_xor_rademacher(x_f32 + static_cast<size_t>(r) * cols, dst_r, cols, sbits);
+            wsc.signed_all.resize(static_cast<size_t>(n_blocks) * 32u);
+            float* const s_all = wsc.signed_all.data();
+            auto xor_rows = [x_f32, s_all, cols, pad_cols, sbits](uint32_t rb, uint32_t re) noexcept {
+                for (uint32_t r = rb; r < re; ++r) {
+                    float* dst_r = s_all + static_cast<size_t>(r) * pad_cols;
+                    nxac_xor_rademacher(x_f32 + static_cast<size_t>(r) * cols, dst_r, cols, sbits);
+                    if (pad_cols > cols) {
+                        std::memset(dst_r + cols, 0, static_cast<size_t>(pad_cols - cols) * sizeof(float));
+                    }
+                }
+            };
+            auto& pool = nexus::io::nexus_global_spin_pool();
+            if (n_blocks >= 64u && rows > 1u && pool.num_threads() > 1) {
+                pool.parallel_for_min(rows, 2u, xor_rows);
+            } else {
+                xor_rows(0u, rows);
             }
             if (mode_id == 3u) {
-                if (nxac_pack_nxq4_signed(signed_all.data(), n_blocks, payload.data()) == 0u) return -2;
+                if (nxac_pack_nxq4_signed(s_all, n_blocks, payload.data()) == 0u) return -2;
             } else {
-                if (nxac_pack_e8_signed(signed_all.data(), n_blocks, payload.data()) == 0u) return -2;
+                if (nxac_pack_e8_signed(s_all, n_blocks, payload.data()) == 0u) return -2;
             }
         }
     } else { // 5 = fwht_nxq4_delta, 6 = fwht_e8_delta
@@ -13539,13 +13691,14 @@ NEXUS_API int32_t nexus_wire_pack_f32(
         const bool is_kf = (prev_f32_or_null == nullptr);
         if (is_kf) flags |= kNxacFlagDeltaKf;
         if (n_blocks == 0u) {
-            payload.resize(4u, 0u);
+            payload.resize(4u);
+            std::memset(payload.data(), 0, 4u);
         } else {
             const uint32_t* sbits = nxac_rademacher_sign_bits(pad_cols);
             const uint32_t mask_len = (n_blocks + 7u) / 8u;
-            std::vector<uint8_t> mask(mask_len, 0u);
-            std::vector<float> active_signed;
-            active_signed.reserve(static_cast<size_t>(n_blocks) * 32u);
+            wsc.mask.resize(mask_len);
+            std::memset(wsc.mask.data(), 0, mask_len);
+            wsc.active_signed.resize(static_cast<size_t>(n_blocks) * 32u);
             uint32_t n_active = 0u;
             const float skip_tol = (delta_rms_thresh > 0.0f) ? delta_rms_thresh : 0.02f;
             float cur_blk[32], prev_blk[32];
@@ -13572,20 +13725,20 @@ NEXUS_API int32_t nexus_wire_pack_f32(
                         act = (rms_d > thr);
                     }
                     if (act) {
-                        mask[bi >> 3] |= static_cast<uint8_t>(1u << (bi & 7u));
-                        active_signed.insert(active_signed.end(), cur_blk, cur_blk + 32u);
+                        wsc.mask[bi >> 3] |= static_cast<uint8_t>(1u << (bi & 7u));
+                        std::memcpy(wsc.active_signed.data() + static_cast<size_t>(n_active) * 32u, cur_blk, sizeof(cur_blk));
                         ++n_active;
                     }
                 }
             }
             payload.resize(4u + mask_len + static_cast<size_t>(n_active) * blk_b);
             write_u32_le_ptr(payload.data(), n_active);
-            std::memcpy(payload.data() + 4u, mask.data(), mask_len);
+            std::memcpy(payload.data() + 4u, wsc.mask.data(), mask_len);
             if (n_active > 0u) {
                 uint8_t* qp = payload.data() + 4u + mask_len;
                 const uint32_t ok = (mode_id == 5u)
-                    ? nxac_pack_nxq4_signed(active_signed.data(), n_active, qp)
-                    : nxac_pack_e8_signed(active_signed.data(), n_active, qp);
+                    ? nxac_pack_nxq4_signed(wsc.active_signed.data(), n_active, qp)
+                    : nxac_pack_e8_signed(wsc.active_signed.data(), n_active, qp);
                 if (ok == 0u) return -2;
             }
         }
@@ -13672,15 +13825,25 @@ NEXUS_API int32_t nexus_wire_unpack_f32(
         const uint32_t blk_b = (mode_id == 3u) ? 18u : 10u;
         if (payload_len != static_cast<uint64_t>(n_blocks) * blk_b) return -3;
         if (n_blocks > 0u) {
-            std::vector<float> tmp(static_cast<size_t>(n_blocks) * 32u);
+            auto& tmp = g_tls_scratch.nxac.unpack_tmp;
+            tmp.resize(static_cast<size_t>(n_blocks) * 32u);
             const int32_t rc = (mode_id == 3u)
                 ? nexus_nxq4_h_dequant_f32(payload, n_blocks, 32u, 1, tmp.data())
                 : nexus_nxq2_e8_dequant_f32(payload, n_blocks, 32u, 1, tmp.data());
             if (rc != 0) return -3;
             const uint32_t* sbits = nxac_rademacher_sign_bits(pad_cols);
-            for (uint32_t r = 0u; r < rows; ++r) {
-                nxac_xor_rademacher(tmp.data() + static_cast<size_t>(r) * pad_cols,
-                                    out_f32 + static_cast<size_t>(r) * cols, cols, sbits);
+            const float* const tmp_ptr = tmp.data();
+            auto xor_rows = [tmp_ptr, out_f32, cols, pad_cols, sbits](uint32_t rb, uint32_t re) noexcept {
+                for (uint32_t r = rb; r < re; ++r) {
+                    nxac_xor_rademacher(tmp_ptr + static_cast<size_t>(r) * pad_cols,
+                                        out_f32 + static_cast<size_t>(r) * cols, cols, sbits);
+                }
+            };
+            auto& pool = nexus::io::nexus_global_spin_pool();
+            if (n_blocks >= 64u && rows > 1u && pool.num_threads() > 1) {
+                pool.parallel_for_min(rows, 2u, xor_rows);
+            } else {
+                xor_rows(0u, rows);
             }
         }
     } else { // 5 = fwht_nxq4_delta, 6 = fwht_e8_delta
@@ -13706,7 +13869,8 @@ NEXUS_API int32_t nexus_wire_unpack_f32(
                 std::memcpy(out_f32, prev_f32_or_null, static_cast<size_t>(total_elems) * sizeof(float));
             }
             if (n_active > 0u) {
-                std::vector<float> act(static_cast<size_t>(n_active) * 32u);
+                auto& act = g_tls_scratch.nxac.unpack_tmp;
+                act.resize(static_cast<size_t>(n_active) * 32u);
                 const int32_t rc = (mode_id == 5u)
                     ? nexus_nxq4_h_dequant_f32(payload + 4u + mask_len, n_active, 32u, 1, act.data())
                     : nexus_nxq2_e8_dequant_f32(payload + 4u + mask_len, n_active, 32u, 1, act.data());

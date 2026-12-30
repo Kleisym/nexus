@@ -21,7 +21,7 @@
  *   - Nexter v5.0 ZEXP-SM, NXAR v2 4-way Barrett rANS(lo|hi), entropy probe, radix, bitmap & Elias-Fano
  *   - In-place O(a) zero-allocation tree KV compaction
  *   - v33.0 NOVA: big.LITTLE topology & core policy, fused ZEXP-COMPACT attention,
- *     bounded-RAM NXST3301 state codec, llama.cpp/ggml bridge, async L1-RAM state vault,
+ *     bounded-RAM NXST3301 state codec, native GGUF tensor-format dispatchers, async L1-RAM state vault,
  *     and hybrid SSM/recurrent speculative auto-gate
  */
 
@@ -863,7 +863,7 @@ NEXUS_API int32_t nexus_state_decompress_fast(
 /* Releases grow-only thread/global scratch arenas in nexus_nexter (mobile memory trim). */
 NEXUS_API void nexus_nexter_trim_scratch(void);
 
-/* Drop-in llama.cpp / ggml graph compute bridge (exact upstream ggml_type IDs). */
+/* NEXUS Native GGUF Tensor-Format Dispatchers (standard ggml_type IDs). */
 typedef enum NexusGgmlType {
     NEXUS_GGML_TYPE_F32      = 0,
     NEXUS_GGML_TYPE_Q4_0     = 2,
@@ -910,7 +910,7 @@ NEXUS_API int32_t nexus_ggml_try_swiglu_f32(
     float* out_f32
 );
 
-/* Gate-first activation-sparse Q4_0 SwiGLU FFN drop-in bridge for llama.cpp/ggml.
+/* Gate-first activation-sparse Q4_0 SwiGLU FFN native tensor-format dispatcher.
  * Returns 1 if executed by NEXUS, 0 if hidden%32 != 0 (fallback), <0 on error.
  */
 NEXUS_API int32_t nexus_ggml_try_sparse_ffn_q4_0_f32(
@@ -2038,7 +2038,7 @@ NEXUS_API void nexus_moe_get_stats(
     NexusMoeHypervisorStats* out_stats
 );
 
-/* (6) llama.cpp / ggml Bridge v41.0 Extensions (1=executed, 0=fallback, <0=err) */
+/* (6) NEXUS Native GGUF Tensor-Format Dispatcher v41.0 Extensions (1=executed, 0=fallback, <0=err) */
 NEXUS_API int32_t nexus_ggml_try_q4_0_4x4_ffn_full_f32(
     const void* w_gate_4x4,
     const void* w_up_4x4,
@@ -3622,6 +3622,306 @@ NEXUS_API int32_t nexus_layer_streamer_acquire_ptr(
 );
 
 #endif /* NEXUS_V48_OMNISCIENCE_ABI_DEFINED */
+
+/* =========================================================================
+ * NEXUS v49.0 SOVEREIGN Append-Only C-ABI Extensions
+ * 100% Standalone Native Tokenizer, Dense/Hybrid Inference Runtime,
+ * Multi-Token Speculative N-gram Generation & Elastic NXLS Wave Runner.
+ * ========================================================================= */
+#ifndef NEXUS_V49_SOVEREIGN_ABI_DEFINED
+#define NEXUS_V49_SOVEREIGN_ABI_DEFINED
+
+/* --- A. Standalone Native Tokenizer (native/nexus_tokenizer.cpp) --- */
+#define NEXUS_TOK_MODE_BPE      0u
+#define NEXUS_TOK_MODE_BYTE_BPE 1u
+#define NEXUS_TOK_MODE_UNIGRAM  2u
+
+typedef struct NexusTokenizer NexusTokenizer;
+
+NEXUS_API NexusTokenizer* nexus_tokenizer_create(
+    uint32_t mode,
+    const char* const* vocab_utf8,
+    const uint32_t* vocab_lens,
+    uint32_t vocab_size,
+    const char* const* merges_utf8,
+    const uint32_t* merge_lens,
+    uint32_t num_merges,
+    const float* scores_or_null,
+    int32_t bos_id,
+    int32_t eos_id,
+    int32_t unk_id,
+    int32_t pad_id
+);
+
+NEXUS_API NexusTokenizer* nexus_tokenizer_load_gguf(const char* gguf_path_utf8);
+NEXUS_API void nexus_tokenizer_destroy(NexusTokenizer* tok);
+NEXUS_API uint32_t nexus_tokenizer_vocab_size(const NexusTokenizer* tok);
+
+NEXUS_API int32_t nexus_tokenizer_special_ids(
+    const NexusTokenizer* tok,
+    int32_t* out_bos,
+    int32_t* out_eos,
+    int32_t* out_unk,
+    int32_t* out_pad
+);
+
+NEXUS_API int32_t nexus_tokenizer_encode(
+    const NexusTokenizer* tok,
+    const char* text_utf8,
+    uint32_t text_len,
+    int32_t add_bos,
+    int32_t add_eos,
+    int32_t* out_ids,
+    uint32_t out_cap,
+    uint32_t* out_len
+);
+
+NEXUS_API int32_t nexus_tokenizer_decode(
+    const NexusTokenizer* tok,
+    const int32_t* ids,
+    uint32_t num_ids,
+    int32_t skip_special,
+    char* out_utf8,
+    uint32_t out_cap,
+    uint32_t* out_len
+);
+
+/* --- B. Standalone Native Dense Inference Runtime (native/nexus_runtime.cpp) --- */
+#define NEXUS_RT_KV_FP32           0
+#define NEXUS_RT_KV_NXQ4_PARSEVAL  1
+#define NEXUS_RT_KV_NXQ2_E8_PARS   2
+
+typedef struct NexusRuntime NexusRuntime;
+typedef struct NexusHybridRuntime NexusHybridRuntime;
+
+typedef struct NexusWeightView {
+    int32_t qtype;
+    uint32_t rows;
+    uint32_t cols;
+    const void* data;
+    uint64_t nbytes;
+    const NexusSparseOutliers* outliers_or_null;
+} NexusWeightView;
+
+typedef struct NexusRuntimeDenseLayerDesc {
+    const float* attn_norm;
+    const float* ffn_norm;
+    NexusWeightView w_qkv;
+    NexusWeightView w_q;
+    NexusWeightView w_k;
+    NexusWeightView w_v;
+    NexusWeightView w_o;
+    NexusWeightView w_gate;
+    NexusWeightView w_up;
+    NexusWeightView w_down;
+} NexusRuntimeDenseLayerDesc;
+
+typedef struct NexusRuntimeDenseConfig {
+    uint32_t vocab_size;
+    uint32_t hidden_dim;
+    uint32_t inter_dim;
+    uint32_t num_layers;
+    uint32_t num_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t max_seq_len;
+    float rms_eps;
+    float rope_theta;
+    int32_t kv_mode;
+} NexusRuntimeDenseConfig;
+
+typedef struct NexusGenerateParams {
+    uint32_t max_new_tokens;
+    float temperature;
+    uint32_t top_k;
+    float top_p;
+    float min_p;
+    float repetition_penalty;
+    int32_t eos_token_id;
+    uint64_t seed;
+    int32_t enable_guard;
+    int32_t enable_spec_ngram;
+    uint32_t max_draft_len;
+} NexusGenerateParams;
+
+typedef struct NexusGenerateStats {
+    uint32_t prompt_tokens;
+    uint32_t generated_tokens;
+    uint32_t verify_calls;
+    uint32_t accepted_draft_tokens;
+    uint32_t guard_stopped;
+    double prefill_ms;
+    double decode_ms;
+} NexusGenerateStats;
+
+NEXUS_API NexusRuntime* nexus_runtime_create_dense(
+    const NexusRuntimeDenseConfig* cfg,
+    const float* embed_f32,
+    const float* final_norm_f32,
+    const NexusWeightView* lm_head,
+    const NexusRuntimeDenseLayerDesc* layers,
+    uint32_t num_layers
+);
+
+NEXUS_API NexusRuntime* nexus_runtime_load_gguf(
+    const char* gguf_path_utf8,
+    uint32_t max_seq_len,
+    int32_t kv_mode
+);
+
+NEXUS_API void nexus_runtime_destroy(NexusRuntime* rt);
+NEXUS_API void nexus_runtime_reset_cache(NexusRuntime* rt);
+
+NEXUS_API int32_t nexus_runtime_get_info(
+    const NexusRuntime* rt,
+    NexusRuntimeDenseConfig* out_cfg,
+    uint32_t* out_pos
+);
+
+NEXUS_API int32_t nexus_runtime_forward_f32(
+    NexusRuntime* rt,
+    const int32_t* token_ids,
+    uint32_t num_tokens,
+    uint32_t pos_offset,
+    int32_t update_kv,
+    int32_t only_last_logits,
+    float* out_logits_f32
+);
+
+NEXUS_API int32_t nexus_runtime_generate_tokens(
+    NexusRuntime* rt,
+    const int32_t* prompt_ids,
+    uint32_t prompt_len,
+    const NexusGenerateParams* params,
+    int32_t* out_tokens,
+    uint32_t out_cap,
+    NexusGenerateStats* out_stats_or_null
+);
+
+/* --- C. Standalone Native Frontier Hybrid Runtime (HC + DeltaNet + SparseIdx + MoE + PLE) --- */
+typedef struct NexusHybridLayerDesc {
+    uint32_t layer_kind;
+    const float* attn_norm;
+    const float* ffn_norm;
+    const float* hc_attn_alpha;
+    const float* hc_attn_beta;
+    const float* hc_attn_hres;
+    const float* hc_ffn_alpha;
+    const float* hc_ffn_beta;
+    const float* hc_ffn_hres;
+    NexusWeightView w_q;
+    NexusWeightView w_k;
+    NexusWeightView w_v;
+    NexusWeightView w_o;
+    uint32_t n_idx_heads;
+    uint32_t idx_dim;
+    uint32_t budget_k;
+    uint32_t sink_tokens;
+    uint32_t local_window;
+    const float* w_q_idx;
+    const float* w_k_idx;
+    const float* w_idx;
+    uint32_t dn_heads;
+    uint32_t dn_dk;
+    uint32_t dn_dv;
+    uint32_t dn_conv_w;
+    const float* dn_w_fused;
+    const float* dn_conv_w_ptr;
+    const float* dn_a_log;
+    const float* dn_dt_bias;
+    const float* dn_norm_w;
+    const float* dn_w_out;
+    NexusWeightView w_gate;
+    NexusWeightView w_up;
+    NexusWeightView w_down;
+    uint32_t moe_num_experts;
+    uint32_t moe_top_k;
+    uint32_t moe_inter_dim;
+    uint32_t moe_shared_inter;
+    int32_t moe_norm_topk;
+    const float* moe_w_router;
+    const float* moe_w_gate;
+    const float* moe_w_up;
+    const float* moe_w_down;
+    const float* moe_sh_gate;
+    const float* moe_sh_up;
+    const float* moe_sh_down;
+    uint32_t ple_dim;
+    const float* ple_gate;
+    const float* ple_proj;
+    const float* ple_norm;
+} NexusHybridLayerDesc;
+
+typedef struct NexusHybridConfig {
+    uint32_t vocab_size;
+    uint32_t hidden_dim;
+    uint32_t num_layers;
+    uint32_t num_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t hc_streams;
+    uint32_t max_seq_len;
+    float rms_eps;
+    float rope_theta;
+} NexusHybridConfig;
+
+NEXUS_API NexusHybridRuntime* nexus_hybrid_runtime_create(
+    const NexusHybridConfig* cfg,
+    const float* embed_f32,
+    const float* final_norm_f32,
+    const NexusWeightView* lm_head,
+    const NexusHybridLayerDesc* layers,
+    uint32_t num_layers
+);
+
+NEXUS_API void nexus_hybrid_runtime_destroy(NexusHybridRuntime* hrt);
+NEXUS_API void nexus_hybrid_runtime_reset(NexusHybridRuntime* hrt);
+
+NEXUS_API int32_t nexus_hybrid_runtime_forward_f32(
+    NexusHybridRuntime* hrt,
+    const int32_t* token_ids,
+    uint32_t T,
+    uint32_t pos_offset,
+    int32_t update_state,
+    const float* ple_rows_or_null,
+    uint32_t ple_row_stride,
+    uint32_t ple_dim,
+    uint32_t ple_num_layers,
+    float* out_hidden_or_null,
+    float* out_logits_or_null
+);
+
+/* --- D. Native C++20 Elastic NXLS Slab Wave Runner --- */
+typedef struct NexusElasticLayerMeta {
+    uint64_t record_id;
+    int32_t qtype;
+    uint32_t qkv_off, qkv_bytes, qkv_rows, qkv_cols;
+    uint32_t o_off, o_bytes, o_rows, o_cols;
+    uint32_t gate_off, gate_bytes, gate_rows, gate_cols;
+    uint32_t up_off, up_bytes, up_rows, up_cols;
+    uint32_t down_off, down_bytes, down_rows, down_cols;
+    const float* attn_norm;
+    const float* ffn_norm;
+} NexusElasticLayerMeta;
+
+NEXUS_API int32_t nexus_runtime_elastic_wave_f32(
+    NexusLayerStreamer* streamer,
+    const NexusElasticLayerMeta* layers,
+    uint32_t num_layers,
+    uint32_t M,
+    uint32_t hidden_dim,
+    uint32_t inter_dim,
+    uint32_t num_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    float rms_eps,
+    float rope_theta,
+    const float* x_in_f32,
+    const float* final_norm_f32,
+    float* x_out_f32
+);
+
+#endif /* NEXUS_V49_SOVEREIGN_ABI_DEFINED */
 
 #ifdef __cplusplus
 }

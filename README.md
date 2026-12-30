@@ -1,4 +1,16 @@
-# NEXUS v48.0 OMNISCIENCE + Nexter v6.0 OMEGA
+# NEXUS v49.0 SOVEREIGN + Nexter v6.0 OMEGA
+
+**100% standalone zero-degradation (`KL == 0`, exact token parity `1.0`) native C++20 inference engine — zero external C++ inference runtime wrapper required (`NexusRuntime` dense & hybrid + `NexusTokenizer` BPE/Byte-BPE/Unigram + direct `.gguf` v2/v3 loading + GPU-resident zero-PCIe decode + `nexus run <model.gguf>`), 17 base + 3 ISA native TUs (`20` unique), `39` OpenCL parts (`Part2` SHA-256 immutable, 4 optional plugin CMake options `OFF`), 10-Proof Studio Refutation Lab, and `150` verification tests.**
+
+NEXUS v49.0 SOVEREIGN (`49.0.0`) completes full standalone independence by shipping `native/nexus_tokenizer.cpp`, `native/nexus_runtime.cpp`, and `native/nexus_runtime_test.cpp` (removing all legacy external runtime wrapper files), adding **OpenCL `Part39`** GPU-resident zero-PCIe greedy decode, L1d-tiled `NXQ2_E8`/`NXQ4_H` fused & batched sparse SwiGLU, parallel AVX2 E8 wire packing & zero-alloc `NXAR-Q`, native C++20 elastic `NXLS` wave execution (`nexus_runtime_elastic_wave_f32`), and the **10-Proof Studio Refutation Lab** (`nexus refutation`). Measured on `x86_64-AVX2+FMA` + OpenCL 2.0 `Ellesmere` ([`v49_sovereign.json`](bench/results/v49_sovereign.json), `elapsed_s=249.226`, `zero_sleep=true`, `bit_flips=0`, `b15..b21` all **`ok`**; `nexus_tests.exe` PASS, `nexus_runtime_test.exe` **`136/136 PASS`**, `150`-test suite):
+- **Standalone Native C++20 Runtime & Tokenizer (`17` base + `3` ISA = `20` unique TUs):** Direct `.gguf` v2/v3 container loading (`NativeTokenizer.from_gguf`, `NativeDenseRuntime.from_gguf`), BPE / Byte-BPE / Unigram (`831 B` BPE **`38.9356 → 0.1101 ms` = `353.638×`**, `7.55 MB/s`, `383 == 383`, roundtrip exact, `gguf_generated_tokens=6`), dense (`H=512, F=1536, L=6, V=512, M=16`: **`164.1085 → 85.1011 ms` = `1.928×`**, `188.01 tok/s`, `max_abs_err=5.066e-06`, `KL=0.0`, `exact=1.0`, `bit_flips=0`) & 4-layer hybrid (`1.1557 → 0.259 ms` = **`4.462×`**, `max_abs_err=2.98e-07`, `b20` Z4 median **`0.3021 ms`**), inline 4-gram speculative decoding, `DegenerationGuard` early stop, and CLI **`nexus run <model.gguf>`**.
+- **L1d-Tiled `NXQ2_E8`/`NXQ4_H`, Parallel E8 Wire & Zero-Alloc `NXAR-Q` (`b21` S4, `512×1536×8`):** `nxq4_h` fused **`1.573×`** (`0.1326 → 0.0843 ms`, QKV `0.0581 → 0.0396 ms`, M=1 dense `0.0271 ms` vs sparse50 `0.0285 ms`); `nxq2_e8` fused **`9.446×`** (`0.8095 → 0.0857 ms`, QKV `0.0916 → 0.048 ms`; `b20` Z1 `256×512×8` fused **`1.982×`** `0.1233 → 0.0622 ms`); `wire_fwht_e8_cpp` **`51.321 → 1.9304 ms` (`26.586×`, `12.603×` ratio; `b20` Z4 `65.811×` at `0.7338 ms`)**; `nxar_q` **`q4_0=1.1364×`**, **`nxq4_h=1.1013×`**, **`nxq2_e8=1.0802×`**, `0` bit flips, uniform-noise `RAW_BYPASS` (`0 B` bloat).
+- **Native C++20 Elastic `NXLS` Wave Hypervisor (`nexus_runtime_elastic_wave_f32`, `b21` S5, `M=16`):** Streams oversubscribed dense `NXLS` layers via shared native kernels inside one C++20 call (**`23.7918 → 0.8444 ms` = `28.176×`**, `ram_peak=484,864 ≤ 524,288 B`, **`exact_match_rate=1.0`**, **`cosine=1.0`**, **`max_abs_err=0.0`**).
+- **OpenCL `Part39` GPU-Resident Zero-PCIe Decode & 10-Proof Studio Refutation Lab (`Ellesmere`, `seed=46`, zero-CDN):** Keeps greedy decode token loop on-device without per-token PCIe bounce (`gpu_max_spill=0`, `vram_after_mb=0`), verified by `run_refutation_suite(seed=46)` (**`10/10` proofs**, `total_ms=17,428.781`) and `nexus_runtime_test.exe` (**`136/136 PASS`**).
+
+---
+
+## Prior Baseline: NEXUS v48.0 OMNISCIENCE + Nexter v6.0 OMEGA
 
 **Zero-degradation (`KL == 0`, exact token parity `1.0`) heterogeneous inference with algebraic T-MAC $E_8$ (`NXQ2_E8` fused `2.265×`–`2.667×`), lossless `NXAR-Q` quantized-weight compression (`0` flips + `0 B` noise `RAW_BYPASS`), 4Q-tiled Parseval FlashAttention-2 + causal/tail `disk_context`, O(1) Ring-Slot SSM wave/commit, deep GGML CPU hooks (Test 9), sub-ms hybrid kernels (`2.0918 ms` forward), multimodal SIMD (`9.5×` geomean), native C++20 `NXAC` wire codec (`20.959×` speedup, `12.603×`–`431.158×` ratio), zero-copy `ElasticModelHypervisor`, warmed OpenCL `Part35`/`Part38` (`0.4973 ms` `M1`, `0 B` spill, `hybrid_m_split` `0.95×` vs best single), and the 8-Proof Ceiling-Breaker Studio UI.**
 
@@ -85,7 +97,7 @@ acc = nexus.accelerate(model, quality="lossless", prefill_mode="auto", weak_hw_s
 print(nexus.__version__, acc.modality, acc.certificate.mode, acc.report())
 ```
 
-> Source code, 94-test verification suite, 15-suite benchmark harness, `integrations/llama_cpp/` bridge, optional `scripts/resource_limiter.py`, CI workflows, and documentation only. No model weights, vaults, or prebuilt binaries are committed.
+> Source code, 150-test verification suite, 21-suite benchmark harness (`bench_15`–`bench_21`), standalone C++20 `NexusRuntime` + `NexusTokenizer`, optional `scripts/resource_limiter.py`, CI workflows, and documentation only. No model weights, vaults, or prebuilt binaries are committed.
 
 ---
 
@@ -184,25 +196,28 @@ pip install -e .
 # Full stack (PyTorch, FastAPI/SSE/Prometheus, vision/ONNX, Ed25519 crypto, SciPy planner, pytest)
 pip install -e ".[all]"
 
-# Build native C++20 core (11 base TUs + optional ISA TUs) — shared or static (-DNEXUS_BUILD_STATIC=ON)
+# Run standalone native C++20 inference directly from a GGUF v2/v3 file
+nexus run ./model.gguf --prompt "Hello world" --max-tokens 64
+
+# Build native C++20 core (17 base TUs + optional ISA TUs) — shared or static (-DNEXUS_BUILD_STATIC=ON)
 cmake -S . -B native/build -DCMAKE_BUILD_TYPE=Release
 cmake --build native/build --config Release --parallel
 powershell -ExecutionPolicy Bypass -File android\build_android_arm64.ps1
 
-# Verify tests, disk_context, resource_limiter & run v43 benchmarks
+# Verify tests, disk_context, resource_limiter & run v49 benchmarks
 pytest -v bench/test_universal_suite.py
 python -m disk_context verify
 python scripts/resource_limiter.py self-test
-python bench/bench_universal_v43.py --output bench/results/v43_supernova.json
+python bench/bench_universal_v49.py --out bench/results/v49_sovereign.json
 ```
 
 ---
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — Unified **NEXUS v42.0 OMEGA + Nexter v6.0 OMEGA** architecture: 8 real-world v42 gap closures (IQ1_S–IQ3_S/Q6_K SoA, zero-RAM Q4_0_4X4, GGML bridges, `PrefixSlotVault`, 1M SSD-KV, reversible `DeltaNet`, ABI v3 zero-SDK plugins, AST zero-sleep) and full 9-module **Nexter v6.0 OMEGA** design.
-- [BENCHMARKS.md](BENCHMARKS.md) — Full 14-suite `v42.0 OMEGA` verbatim tables (incl. `bench_13` `>= 5.0×` and `bench_14` Workloads E–I), historical `v38 → v39 → v40 → v41` summary, and `10×` soak matrix.
-- [integrations/llama_cpp/README.md](integrations/llama_cpp/README.md) — Drop-in static/`GGML_BACKEND_DL` `llama.cpp`/`ggml` bridge (`MUL_MAT_ID`, Paged FA, Sparse FFN), big.LITTLE defaults, async L1 state vault, and SSM speculative auto-gate.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Unified **NEXUS v49.0 SOVEREIGN + Nexter v6.0 OMEGA** architecture: 100% standalone C++20 `NexusRuntime` + `NexusTokenizer`, 17 base + 3 ISA native TUs, 39 OpenCL parts, GPU-resident zero-PCIe decode, and full 9-module **Nexter v6.0 OMEGA** design.
+- [BENCHMARKS.md](BENCHMARKS.md) — Full historical `v38 → v48.0 OMNISCIENCE` benchmark tables and `10×` soak matrix; `v49.0 SOVEREIGN` live results in [`bench/results/v49_sovereign.json`](bench/results/v49_sovereign.json).
+- [android/README.md](android/README.md) — Standalone Android ARM64 NDK build (17 base native TUs + optional `I8MM` TU, `libnexus_core.so`, `nexus_tests_arm64`, `nexus_runtime_test`).
 - [disk_context/README.md](disk_context/README.md) — Standalone Zero-RAM & 1M-token hierarchical SSD-KV offloader (`PrefixSlotVault` `NXPS4200`, `DELTA_BP_P5`, `NxarVault` v6).
 - [scripts/README.md](scripts/README.md) — Optional OS & runtime resource limiter (`resource_limiter.py`, `--core-policy`).
 

@@ -171,7 +171,7 @@ def _ffn_swiglu_from_slab(
             pass
     g = _linear_from_slab_slice(buf, g_meta, x2)
     u = _linear_from_slab_slice(buf, u_meta, x2)
-    return _silu_f32(g) * u
+    return _ffi.swiglu_act_f32(g, u)
 
 
 def _qkv_from_slab(
@@ -388,6 +388,7 @@ class ElasticModelHypervisor:
         io_threads: int = 2,
         verify_crc: bool = True,
         use_native: bool = True,
+        use_native_wave: bool = True,
     ) -> None:
         self.slab_path = str(slab_path)
         self.spec = spec
@@ -397,6 +398,9 @@ class ElasticModelHypervisor:
         self.io_threads = max(1, int(io_threads))
         self.verify_crc = bool(verify_crc)
         self._use_native = bool(use_native)
+        self._use_native_wave = bool(use_native_wave)
+        self._native_wave_meta: Optional[list[dict[str, Any]]] = None
+        self._native_wave_meta_ready = False
         self._lock = threading.RLock()
         self._closed = False
 
@@ -466,6 +470,7 @@ class ElasticModelHypervisor:
         codec: Optional[int] = None,
         allow_zlib_fallback: bool = False,
         use_native: bool = True,
+        use_native_wave: bool = True,
     ) -> "ElasticModelHypervisor":
         """Create a self-contained `NXLS4300` slab (dense or MoE) and attach a hypervisor."""
         path = Path(slab_path)
@@ -652,6 +657,7 @@ class ElasticModelHypervisor:
             io_threads=io_threads,
             verify_crc=verify_crc,
             use_native=use_native,
+            use_native_wave=use_native_wave,
         )
 
     @classmethod
@@ -664,6 +670,7 @@ class ElasticModelHypervisor:
         io_threads: int = 2,
         verify_crc: bool = True,
         use_native: bool = True,
+        use_native_wave: bool = True,
     ) -> "ElasticModelHypervisor":
         path = Path(slab_path)
         meta_path = Path(f"{path}.meta.json")
@@ -680,6 +687,7 @@ class ElasticModelHypervisor:
             io_threads=io_threads,
             verify_crc=verify_crc,
             use_native=use_native,
+            use_native_wave=use_native_wave,
         )
 
     def _run_attn_core(
@@ -736,6 +744,117 @@ class ElasticModelHypervisor:
                 buf_v.release()
                 self.streamer.release(rid)
         return np.asarray(h_final @ self._pinned["lm_head"].T, dtype=np.float32)
+
+    def _build_native_wave_meta(self) -> Optional[list[dict[str, Any]]]:
+        if self._native_wave_meta_ready:
+            return self._native_wave_meta
+        self._native_wave_meta_ready = True
+        if self.spec.num_experts != 0:
+            return None
+        layer_layouts: list[dict[str, Any]] = self._manifest.get("layers", [])
+        if not layer_layouts:
+            return None
+        meta_list: list[dict[str, Any]] = []
+        key_map = (
+            ("w_qkv", "qkv"),
+            ("w_o", "o"),
+            ("w_gate", "gate"),
+            ("w_up", "up"),
+            ("w_down", "down"),
+        )
+        for li, ll in enumerate(layer_layouts):
+            if ll.get("kind", "dense") != "dense":
+                return None
+            tensors = ll.get("tensors") or {}
+            layer_qtype: Optional[int] = None
+            entry: dict[str, Any] = {
+                "record_id": int(ll["record_id"]),
+                "attn_norm": self._pinned[f"rms1_{li}"],
+                "ffn_norm": self._pinned[f"rms2_{li}"],
+            }
+            for t_name, pfx in key_map:
+                ti = tensors.get(t_name)
+                if ti is None:
+                    return None
+                fmt = str(ti.get("fmt", "")).strip().lower()
+                if fmt == "fp32":
+                    qt = 0
+                elif fmt == "bf16":
+                    qt = 30
+                elif "qtype" in ti:
+                    qt = int(ti["qtype"])
+                else:
+                    return None
+                if layer_qtype is None:
+                    layer_qtype = qt
+                elif layer_qtype != qt:
+                    return None
+                cols = int(ti["cols"])
+                if int(ti.get("orig_cols", cols)) != cols:
+                    return None
+                entry[f"{pfx}_off"] = int(ti["offset"])
+                entry[f"{pfx}_bytes"] = int(ti["nbytes"])
+                entry[f"{pfx}_rows"] = int(ti["rows"])
+                entry[f"{pfx}_cols"] = cols
+            assert layer_qtype is not None
+            entry["qtype"] = layer_qtype
+            meta_list.append(entry)
+        self._native_wave_meta = meta_list
+        return meta_list
+
+    def _try_native_wave_hidden(self, wave_x: np.ndarray) -> Optional[np.ndarray]:
+        if (
+            not self._use_native_wave
+            or self.spec.num_experts != 0
+            or getattr(self.streamer, "backend", "python") != "native"
+            or wave_x.ndim != 2
+            or int(wave_x.shape[0]) == 0
+            or int(wave_x.shape[1]) != self.spec.hidden_dim
+        ):
+            return None
+        layers_meta = self._build_native_wave_meta()
+        if not layers_meta:
+            return None
+        sp = self.spec
+        try:
+            return _ffi.runtime_elastic_wave_f32(
+                self.streamer,
+                layers_meta,
+                wave_x,
+                self._pinned["final_norm"],
+                hidden_dim=sp.hidden_dim,
+                inter_dim=sp.inter_dim,
+                num_heads=sp.num_q_heads,
+                num_kv_heads=sp.num_kv_heads,
+                head_dim=sp.head_dim,
+                rms_eps=sp.rms_eps,
+                rope_theta=sp.rope_theta,
+            )
+        except Exception:
+            return None
+
+    def forward_wave(
+        self,
+        wave_x: np.ndarray,
+        k_cache_prev: Optional[np.ndarray] = None,
+        v_cache_prev: Optional[np.ndarray] = None,
+        pos_offset: int = 0,
+        kv_slab: Optional[_FlatKvSlab] = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Run a single wave and return `(h_final, logits)` using C++20 wave fast-path when eligible."""
+        if (
+            kv_slab is None
+            and k_cache_prev is None
+            and v_cache_prev is None
+            and int(pos_offset) == 0
+        ):
+            h_nat = self._try_native_wave_hidden(wave_x)
+            if h_nat is not None:
+                return h_nat, self._compute_logits(h_nat)
+        h_final, logits, _nk, _nv = self._forward_wave(
+            wave_x, k_cache_prev, v_cache_prev, pos_offset=pos_offset, kv_slab=kv_slab
+        )
+        return h_final, logits
 
     def _forward_wave(
         self,
@@ -893,15 +1012,31 @@ class ElasticModelHypervisor:
             st_before = self.streamer.stats()
             t0 = time.perf_counter()
 
-            for w0 in range(0, total_t, eff_wave):
-                w1 = min(total_t, w0 + eff_wave)
-                h_w, l_w, _nk, _nv = self._forward_wave(
-                    x_all[w0:w1], None, None, pos_offset=int(pos_offset) + w0, kv_slab=kv_slab
-                )
-                kv_slab.advance(w1 - w0)
-                h_parts.append(h_w)
-                l_parts.append(l_w)
-                waves += 1
+            # Single-wave stateless fast path: execute entire dense layer stack in C++20.
+            if kv_cache is None and int(pos_offset) == 0 and total_t > 0 and total_t <= eff_wave:
+                h_nat = self._try_native_wave_hidden(x_all)
+                if h_nat is not None:
+                    h_parts.append(h_nat)
+                    l_parts.append(self._compute_logits(h_nat))
+                    waves = 1
+                else:
+                    h_w, l_w, _nk, _nv = self._forward_wave(
+                        x_all, None, None, pos_offset=0, kv_slab=kv_slab
+                    )
+                    kv_slab.advance(total_t)
+                    h_parts.append(h_w)
+                    l_parts.append(l_w)
+                    waves = 1
+            else:
+                for w0 in range(0, total_t, eff_wave):
+                    w1 = min(total_t, w0 + eff_wave)
+                    h_w, l_w, _nk, _nv = self._forward_wave(
+                        x_all[w0:w1], None, None, pos_offset=int(pos_offset) + w0, kv_slab=kv_slab
+                    )
+                    kv_slab.advance(w1 - w0)
+                    h_parts.append(h_w)
+                    l_parts.append(l_w)
+                    waves += 1
 
             elapsed_ms = max(1e-6, (time.perf_counter() - t0) * 1e3)
             st_after = self.streamer.stats()

@@ -382,6 +382,18 @@ public:
                                             uint32_t, uint32_t, bool, int32_t*,
                                             std::string* = nullptr) { return false; }
 
+    virtual bool transformer_generate_greedy(const GpuTransformerLayerDesc* /*layers*/,
+                                             uint32_t /*n_layers*/,
+                                             const GpuTransformerWorkDesc& /*ws*/,
+                                             uint64_t /*d_embed_f32_buf*/,
+                                             const int32_t* /*prompt_ids*/,
+                                             uint32_t /*prompt_len*/,
+                                             uint32_t /*max_new_tokens*/,
+                                             int32_t /*eos_id*/,
+                                             int32_t* /*out_ids*/,
+                                             uint32_t* /*out_num_generated*/,
+                                             std::string* /*err_out*/ = nullptr) { return false; }
+
     // v41.0 TITAN: U32 device buffers, batched speculative tree decode, absorbed MLA, grouped MoE
     virtual uint64_t create_u32_buffer(size_t /*count*/, const uint32_t* /*init_or_null*/ = nullptr,
                                        std::string* /*err_out*/ = nullptr) { return 0ull; }

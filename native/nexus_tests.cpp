@@ -8134,9 +8134,514 @@ static int test_v48_omniscience_all_breakthroughs() {
     return 0;
 }
 
+static int test_v49_sovereign() {
+    auto sm_next = [](uint64_t& st) -> uint64_t {
+        st += 0x9E3779B97F4A7C15ull;
+        uint64_t z = st;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31);
+    };
+    auto sm_gauss = [&](uint64_t& st, float std_dev) -> float {
+        const double u1 = std::max((static_cast<double>(sm_next(st) >> 11) + 0.5) * (1.0 / 9007199254740992.0), 1e-12);
+        const double u2 = (static_cast<double>(sm_next(st) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+        return static_cast<float>(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.28318530717958647692 * u2) * std_dev);
+    };
+    auto silu_ref = [](float g) -> float {
+        if (g < -87.3f) return 0.0f;
+        if (g > 87.3f) return g;
+        return g / (1.0f + std::exp(-g));
+    };
+    auto make_f32_wv = [](const std::vector<float>& buf, uint32_t rows, uint32_t cols) -> NexusWeightView {
+        NexusWeightView wv{};
+        wv.qtype = 0; // NEXUS_GGML_TYPE_F32
+        wv.rows = rows;
+        wv.cols = cols;
+        wv.data = buf.data();
+        wv.nbytes = static_cast<uint64_t>(buf.size()) * sizeof(float);
+        wv.outliers_or_null = nullptr;
+        return wv;
+    };
+    auto all_finite = [](const std::vector<float>& v) -> bool {
+        for (float x : v) {
+            if (!std::isfinite(x)) return false;
+        }
+        return true;
+    };
+    uint64_t rng = 0x563439534F564552ull;
+
+    // 1. Parallel AVX2 nexus_nxq2_e8_pack_f32 / dequant_f32 (rows=8, cols=1024, work=256)
+    double e8_pack_cos = 0.0;
+    {
+        const uint32_t R = 8u, C = 1024u;
+        const size_t n_blocks = static_cast<size_t>(R) * (C / 32u); // 256
+        std::vector<float> w(static_cast<size_t>(R) * C);
+        for (auto& v : w) v = sm_gauss(rng, 0.04f);
+        std::vector<uint8_t> p1(n_blocks * 10u, 0u), p2(n_blocks * 10u, 0u);
+        std::vector<float> dq1(w.size(), 0.0f), dq2(w.size(), 0.0f);
+        if (nexus_nxq2_e8_pack_f32(w.data(), R, C, 1, p1.data()) != 0 ||
+            nexus_nxq2_e8_dequant_f32(p1.data(), R, C, 1, dq1.data()) != 0 ||
+            nexus_nxq2_e8_pack_f32(w.data(), R, C, 1, p2.data()) != 0 ||
+            nexus_nxq2_e8_dequant_f32(p2.data(), R, C, 1, dq2.data()) != 0) {
+            std::printf("FAIL v49 nxq2_e8 pack/dequant rc\n"); return 1;
+        }
+        if (!all_finite(dq1) || !all_finite(dq2)) {
+            std::printf("FAIL v49 nxq2_e8 non-finite output\n"); return 1;
+        }
+        if (p1 != p2 || dq1 != dq2) {
+            std::printf("FAIL v49 nxq2_e8 non-deterministic across repeated runs\n"); return 1;
+        }
+        e8_pack_cos = cosine_sim(w, dq1);
+        if (!(e8_pack_cos > 0.94)) {
+            std::printf("FAIL v49 nxq2_e8 cos=%.6f <= 0.94\n", e8_pack_cos); return 1;
+        }
+    }
+
+    // 2. Zero-alloc nexus_wire_pack_f32 / unpack_f32 (fwht_e8 & fwht_e8_delta, repeated twice)
+    double wire_ratio_e8 = 0.0, wire_cos_e8 = 0.0, wire_skip_ratio = 0.0;
+    uint64_t wire_delta_bytes = 0ull;
+    {
+        const uint32_t R = 8u, C = 1024u;
+        const size_t n_blocks = static_cast<size_t>(R) * (C / 32u);
+        const size_t total = static_cast<size_t>(R) * C;
+        const uint64_t raw_bytes = static_cast<uint64_t>(total) * sizeof(float);
+        std::vector<float> x(total), prev(total);
+        for (size_t i = 0; i < total; ++i) {
+            prev[i] = sm_gauss(rng, 1.0f);
+            x[i] = prev[i];
+        }
+        uint8_t key[32];
+        for (int i = 0; i < 32; ++i) key[i] = static_cast<uint8_t>(i * 11 + 5);
+        std::vector<uint8_t> pkt(static_cast<size_t>(raw_bytes) + 128u, 0u);
+        std::vector<float> out_e8(total, 0.0f), out_e8_prev(total, 0.0f);
+        std::vector<float> out_d(total, 0.0f), out_d_prev(total, 0.0f);
+        uint64_t pb_e8_prev = 0ull, pb_d_prev = 0ull;
+        for (int pass = 0; pass < 2; ++pass) {
+            uint64_t pb_e8 = 0ull, pb_d = 0ull, oseq = 0ull;
+            uint32_t fl = 0u, orow = 0u, ocol = 0u, omode = 0u, ofl = 0u;
+            if (nexus_wire_pack_f32(x.data(), nullptr, R, C, 4u, 0.05f, 100ull + pass, key, pkt.data(), pkt.size(), &pb_e8, &fl) != 0) {
+                std::printf("FAIL v49 wire pack fwht_e8 pass=%d\n", pass); return 1;
+            }
+            const uint64_t max_e8_bytes = 24ull + static_cast<uint64_t>(n_blocks) * 10ull + 16ull;
+            const double ratio_e8 = (pb_e8 > 0ull) ? (static_cast<double>(raw_bytes) / static_cast<double>(pb_e8)) : 0.0;
+            if (pb_e8 == 0ull || pb_e8 > max_e8_bytes || !(ratio_e8 > 10.0)) {
+                std::printf("FAIL v49 wire fwht_e8 bytes=%llu max=%llu ratio=%.3f\n",
+                            (unsigned long long)pb_e8, (unsigned long long)max_e8_bytes, ratio_e8);
+                return 1;
+            }
+            if (nexus_wire_unpack_f32(pkt.data(), pb_e8, nullptr, key, out_e8.data(), R, C, &orow, &ocol, &omode, &oseq, &ofl) != 0 ||
+                orow != R || ocol != C || omode != 4u || oseq != 100ull + static_cast<uint64_t>(pass) || !all_finite(out_e8)) {
+                std::printf("FAIL v49 wire unpack fwht_e8 pass=%d\n", pass); return 1;
+            }
+            const double cos_e8 = cosine_sim(x, out_e8);
+            if (!(cos_e8 > 0.95)) {
+                std::printf("FAIL v49 wire fwht_e8 cos=%.6f <= 0.95\n", cos_e8); return 1;
+            }
+
+            if (nexus_wire_pack_f32(x.data(), prev.data(), R, C, 6u, 0.05f, 200ull + pass, key, pkt.data(), pkt.size(), &pb_d, &fl) != 0) {
+                std::printf("FAIL v49 wire pack fwht_e8_delta pass=%d\n", pass); return 1;
+            }
+            const uint64_t max_delta_bytes = 24ull + 4ull + ((static_cast<uint64_t>(n_blocks) + 7ull) / 8ull) + 16ull;
+            if (pb_d == 0ull || pb_d > max_delta_bytes || pb_d >= 128ull) {
+                std::printf("FAIL v49 wire fwht_e8_delta bytes=%llu max=%llu\n",
+                            (unsigned long long)pb_d, (unsigned long long)max_delta_bytes);
+                return 1;
+            }
+            uint32_t n_active = 0u;
+            std::memcpy(&n_active, pkt.data() + 24u, sizeof(n_active));
+            const double skip_ratio = 1.0 - static_cast<double>(n_active) / static_cast<double>(n_blocks);
+            if (n_active != 0u || !(skip_ratio > 0.999)) {
+                std::printf("FAIL v49 wire fwht_e8_delta n_active=%u skip=%.4f\n", n_active, skip_ratio); return 1;
+            }
+            if (nexus_wire_unpack_f32(pkt.data(), pb_d, prev.data(), key, out_d.data(), R, C, &orow, &ocol, &omode, &oseq, &ofl) != 0 ||
+                orow != R || ocol != C || omode != 6u || oseq != 200ull + static_cast<uint64_t>(pass) || !all_finite(out_d)) {
+                std::printf("FAIL v49 wire unpack fwht_e8_delta pass=%d\n", pass); return 1;
+            }
+            if (!(cosine_sim(x, out_d) > 0.9999)) {
+                std::printf("FAIL v49 wire fwht_e8_delta cos mismatch\n"); return 1;
+            }
+            if (pass == 0) {
+                pb_e8_prev = pb_e8;
+                pb_d_prev = pb_d;
+                out_e8_prev = out_e8;
+                out_d_prev = out_d;
+                wire_ratio_e8 = ratio_e8;
+                wire_cos_e8 = cos_e8;
+                wire_skip_ratio = skip_ratio;
+                wire_delta_bytes = pb_d;
+            } else {
+                if (pb_e8 != pb_e8_prev || pb_d != pb_d_prev || out_e8 != out_e8_prev || out_d != out_d_prev) {
+                    std::printf("FAIL v49 wire scratch reuse mismatch\n"); return 1;
+                }
+            }
+        }
+    }
+
+    // 3. Zero-alloc nexus_nxar_quant_encode / decode (Q4_0, NXQ4_H, NXQ2_E8, repeated twice + LCG RAW_BYPASS)
+    double nxar_r_q4 = 0.0, nxar_r_h4 = 0.0, nxar_r_e8 = 0.0;
+    {
+        const uint32_t R = 256u, C = 256u;
+        const size_t nblk = static_cast<size_t>(R) * (C / 32u);
+        std::vector<float> w(static_cast<size_t>(R) * C);
+        for (auto& v : w) v = sm_gauss(rng, 0.04f);
+        std::vector<uint8_t> b_q4(nblk * 18u, 0u), b_h4(nblk * 18u, 0u), b_e8(nblk * 10u, 0u);
+        if (nexus_quant_pack_f32(NEXUS_QTYPE_Q4_0, w.data(), R, C, b_q4.data()) != 0 ||
+            nexus_nxq4_h_pack_f32(w.data(), R, C, 1, b_h4.data()) != 0 ||
+            nexus_nxq2_e8_pack_f32(w.data(), R, C, 1, b_e8.data()) != 0) {
+            std::printf("FAIL v49 nxar fixture pack\n"); return 1;
+        }
+        uint64_t lcg = 0x123456789ABCDEF0ull;
+        auto lcg_byte = [&lcg]() -> uint8_t {
+            lcg = lcg * 6364136223846793005ull + 1442695040888963407ull;
+            return static_cast<uint8_t>((lcg >> 56) & 0xFFu);
+        };
+        auto check_codec = [&](int32_t qt, uint32_t bsz, const std::vector<uint8_t>& raw, double& out_ratio) -> bool {
+            std::vector<uint8_t> enc(raw.size() + 4096u, 0u), enc_prev;
+            std::vector<uint8_t> dec(raw.size(), 0xA5u);
+            std::vector<uint8_t> noise(static_cast<size_t>(1024u) * bsz);
+            for (auto& b : noise) b = lcg_byte();
+            int64_t n_prev = 0;
+            for (int pass = 0; pass < 2; ++pass) {
+                const int64_t n_enc = nexus_nxar_quant_encode(raw.data(), raw.size(), qt, enc.data(), enc.size(), 0u);
+                if (n_enc <= 0) {
+                    std::printf("FAIL v49 nxar encode qt=%d pass=%d n=%lld\n", qt, pass, (long long)n_enc);
+                    return false;
+                }
+                const double ratio = static_cast<double>(raw.size()) / static_cast<double>(n_enc);
+                if (!(ratio > 1.0)) {
+                    std::printf("FAIL v49 nxar ratio qt=%d ratio=%.4f\n", qt, ratio);
+                    return false;
+                }
+                std::fill(dec.begin(), dec.end(), 0xA5u);
+                uint64_t dec_b = 0ull;
+                if (nexus_nxar_quant_decode(enc.data(), static_cast<uint64_t>(n_enc), qt, dec.data(), dec.size(), &dec_b, 1) != 0 ||
+                    dec_b != raw.size() || std::memcmp(dec.data(), raw.data(), raw.size()) != 0) {
+                    std::printf("FAIL v49 nxar decode mismatch qt=%d pass=%d\n", qt, pass);
+                    return false;
+                }
+                if (pass == 0) {
+                    n_prev = n_enc;
+                    enc_prev.assign(enc.begin(), enc.begin() + static_cast<ptrdiff_t>(n_enc));
+                    out_ratio = ratio;
+                } else if (n_enc != n_prev || std::memcmp(enc.data(), enc_prev.data(), static_cast<size_t>(n_enc)) != 0) {
+                    std::printf("FAIL v49 nxar non-deterministic qt=%d\n", qt);
+                    return false;
+                }
+                const int64_t n_noise = nexus_nxar_quant_encode(noise.data(), noise.size(), qt, enc.data(), enc.size(), 0u);
+                if (n_noise != 0) {
+                    std::printf("FAIL v49 nxar LCG noise RAW_BYPASS qt=%d pass=%d n=%lld\n", qt, pass, (long long)n_noise);
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!check_codec(NEXUS_QTYPE_Q4_0, 18u, b_q4, nxar_r_q4) ||
+            !check_codec(NEXUS_QTYPE_NXQ4_H, 18u, b_h4, nxar_r_h4) ||
+            !check_codec(NEXUS_QTYPE_NXQ2_E8, 10u, b_e8, nxar_r_e8)) {
+            return 1;
+        }
+    }
+
+    // 4. L1d-tiled NXQ2_E8 & NXQ4_H fused QKV + dense/sparse SwiGLU (M=8, H=256, F=512)
+    float max_l1d_err = 0.0f;
+    {
+        const uint32_t M = 8u, H = 256u, F = 512u, QR = H, KR = H / 2u, VR = H / 2u;
+        std::vector<float> wq(static_cast<size_t>(QR) * H), wk(static_cast<size_t>(KR) * H), wv(static_cast<size_t>(VR) * H);
+        std::vector<float> wg(static_cast<size_t>(F) * H), wu(static_cast<size_t>(F) * H);
+        std::vector<float> x(static_cast<size_t>(M) * H);
+        for (auto* vp : { &wq, &wk, &wv, &wg, &wu }) {
+            for (auto& v : *vp) v = sm_gauss(rng, 0.05f);
+        }
+        for (auto& v : x) v = sm_gauss(rng, 0.5f);
+
+        auto pack_nxq = [](int32_t qt, const float* wf, uint32_t rr, uint32_t cc, std::vector<uint8_t>& out) -> bool {
+            const size_t bsz = (qt == NEXUS_QTYPE_NXQ4_H) ? 18u : 10u;
+            out.resize(static_cast<size_t>(rr) * (cc / 32u) * bsz);
+            if (qt == NEXUS_QTYPE_NXQ4_H) return nexus_nxq4_h_pack_f32(wf, rr, cc, 1, out.data()) == 0;
+            return nexus_nxq2_e8_pack_f32(wf, rr, cc, 1, out.data()) == 0;
+        };
+        auto gemm_nxq = [](int32_t qt, const uint8_t* pq, uint32_t rr, uint32_t cc, const float* xf, uint32_t mm, float* yf) -> bool {
+            if (qt == NEXUS_QTYPE_NXQ4_H) return nexus_nxq4_h_gemm_f32(pq, rr, cc, xf, mm, 0, nullptr, nullptr, yf) == 0;
+            return nexus_nxq2_e8_gemm_f32(pq, rr, cc, xf, mm, 0, nullptr, nullptr, yf) == 0;
+        };
+        for (int32_t qt : { NEXUS_QTYPE_NXQ2_E8, NEXUS_QTYPE_NXQ4_H }) {
+            std::vector<uint8_t> pq, pk, pv, pg, pu;
+            if (!pack_nxq(qt, wq.data(), QR, H, pq) ||
+                !pack_nxq(qt, wk.data(), KR, H, pk) ||
+                !pack_nxq(qt, wv.data(), VR, H, pv) ||
+                !pack_nxq(qt, wg.data(), F, H, pg) ||
+                !pack_nxq(qt, wu.data(), F, H, pu)) {
+                std::printf("FAIL v49 l1d pack qt=%d\n", qt); return 1;
+            }
+            std::vector<float> rq(M * QR), rk(M * KR), rv(M * VR);
+            std::vector<float> fq(M * QR), fk(M * KR), fv(M * VR);
+            if (!gemm_nxq(qt, pq.data(), QR, H, x.data(), M, rq.data()) ||
+                !gemm_nxq(qt, pk.data(), KR, H, x.data(), M, rk.data()) ||
+                !gemm_nxq(qt, pv.data(), VR, H, x.data(), M, rv.data()) ||
+                nexus_nxq_qkv_proj_f32(pq.data(), pk.data(), pv.data(), QR, KR, VR, H, qt, x.data(), M,
+                                       nullptr, nullptr, nullptr, fq.data(), fk.data(), fv.data()) != 0) {
+                std::printf("FAIL v49 l1d qkv qt=%d\n", qt); return 1;
+            }
+            for (size_t i = 0; i < rq.size(); ++i) max_l1d_err = std::max(max_l1d_err, std::fabs(fq[i] - rq[i]));
+            for (size_t i = 0; i < rk.size(); ++i) max_l1d_err = std::max(max_l1d_err, std::fabs(fk[i] - rk[i]));
+            for (size_t i = 0; i < rv.size(); ++i) max_l1d_err = std::max(max_l1d_err, std::fabs(fv[i] - rv[i]));
+
+            std::vector<float> gref(M * F), uref(M * F);
+            if (!gemm_nxq(qt, pg.data(), F, H, x.data(), M, gref.data()) ||
+                !gemm_nxq(qt, pu.data(), F, H, x.data(), M, uref.data())) {
+                std::printf("FAIL v49 l1d swiglu ref qt=%d\n", qt); return 1;
+            }
+            for (float thr : { 0.0f, 0.35f }) {
+                std::vector<float> yref(M * F, 0.0f), ygot(M * F, -77.0f);
+                uint32_t act_ref = 0u, act_got = 0u;
+                for (size_t i = 0; i < yref.size(); ++i) {
+                    if (thr > 0.0f && std::fabs(gref[i]) < thr) {
+                        yref[i] = 0.0f;
+                    } else {
+                        yref[i] = silu_ref(gref[i]) * uref[i];
+                        ++act_ref;
+                    }
+                }
+                if (nexus_nxq_ffn_swiglu_f32(pg.data(), pu.data(), F, H, qt, x.data(), M, thr,
+                                             nullptr, nullptr, ygot.data(), &act_got) != 0) {
+                    std::printf("FAIL v49 l1d swiglu fused qt=%d thr=%g\n", qt, thr); return 1;
+                }
+                if (act_got != act_ref || (thr == 0.0f && act_ref != M * F) || (thr > 0.0f && (act_ref == 0u || act_ref == M * F))) {
+                    std::printf("FAIL v49 l1d swiglu active qt=%d thr=%g got=%u ref=%u\n", qt, thr, act_got, act_ref);
+                    return 1;
+                }
+                for (size_t i = 0; i < yref.size(); ++i) {
+                    if (thr > 0.0f && std::fabs(gref[i]) < thr && ygot[i] != 0.0f) {
+                        std::printf("FAIL v49 l1d swiglu pruned nonzero qt=%d i=%zu\n", qt, i); return 1;
+                    }
+                    max_l1d_err = std::max(max_l1d_err, std::fabs(ygot[i] - yref[i]));
+                }
+            }
+        }
+        if (!(max_l1d_err < 1e-4f)) {
+            std::printf("FAIL v49 l1d max_abs_err=%g >= 1e-4\n", max_l1d_err); return 1;
+        }
+    }
+
+    // 5a. NexusTokenizer (BPE mode) encode/decode round-trip
+    {
+        const char* vocab[] = {
+            "<bos>", "<eos>", "<unk>", "<pad>",
+            "h", "e", "l", "o", " ", "w", "r", "d",
+            "he", "ll", "hell", "hello"
+        };
+        const uint32_t vocab_sz = static_cast<uint32_t>(sizeof(vocab) / sizeof(vocab[0]));
+        std::vector<uint32_t> vocab_lens(vocab_sz);
+        for (uint32_t i = 0u; i < vocab_sz; ++i) vocab_lens[i] = static_cast<uint32_t>(std::strlen(vocab[i]));
+        const char* merges[] = { "h e", "l l", "he ll", "hell o" };
+        const uint32_t num_merges = static_cast<uint32_t>(sizeof(merges) / sizeof(merges[0]));
+        std::vector<uint32_t> merge_lens(num_merges);
+        for (uint32_t i = 0u; i < num_merges; ++i) merge_lens[i] = static_cast<uint32_t>(std::strlen(merges[i]));
+
+        NexusTokenizer* tok = nexus_tokenizer_create(
+            NEXUS_TOK_MODE_BPE, vocab, vocab_lens.data(), vocab_sz,
+            merges, merge_lens.data(), num_merges, nullptr, 0, 1, 2, 3);
+        if (!tok) { std::printf("FAIL v49 tokenizer_create\n"); return 1; }
+        int32_t bos = -1, eos = -1, unk = -1, pad = -1;
+        const bool meta_ok = (nexus_tokenizer_vocab_size(tok) == vocab_sz &&
+                              nexus_tokenizer_special_ids(tok, &bos, &eos, &unk, &pad) == 0 &&
+                              bos == 0 && eos == 1 && unk == 2 && pad == 3);
+        const char* text = "hello world";
+        const uint32_t text_len = static_cast<uint32_t>(std::strlen(text));
+        std::vector<int32_t> ids(32u, -1);
+        uint32_t id_len = 0u;
+        const int32_t enc_rc = nexus_tokenizer_encode(tok, text, text_len, 1, 1, ids.data(), static_cast<uint32_t>(ids.size()), &id_len);
+        std::vector<char> dec(64u, '\0');
+        uint32_t dec_len = 0u;
+        const int32_t dec_rc = (enc_rc == 0)
+            ? nexus_tokenizer_decode(tok, ids.data(), id_len, 1, dec.data(), static_cast<uint32_t>(dec.size()), &dec_len)
+            : -1;
+        nexus_tokenizer_destroy(tok);
+        if (!meta_ok || enc_rc != 0 || id_len < 3u || ids[0] != 0 || ids[id_len - 1u] != 1 ||
+            dec_rc != 0 || dec_len != text_len || std::memcmp(dec.data(), text, text_len) != 0) {
+            std::printf("FAIL v49 tokenizer roundtrip enc=%d dec=%d id_len=%u dec_len=%u\n", enc_rc, dec_rc, id_len, dec_len);
+            return 1;
+        }
+    }
+
+    // 5b. NexusRuntime dense (2-layer F32, H=64, F=128, V=64, QH=4, HKV=2, HD=16) forward + generate
+    uint32_t rt_gen_n = 0u;
+    {
+        const uint32_t NL = 2u, H = 64u, F = 128u, V = 64u, QH = 4u, HKV = 2u, HD = 16u, MAX_SEQ = 32u;
+        const uint32_t QR = QH * HD, KVR = HKV * HD;
+        std::vector<float> embed(static_cast<size_t>(V) * H), final_norm(H, 1.0f), lm_head(static_cast<size_t>(V) * H);
+        for (auto& v : embed) v = sm_gauss(rng, 0.2f);
+        for (auto& v : lm_head) v = sm_gauss(rng, 0.2f);
+        struct DenseLayerBuf {
+            std::vector<float> an, fn, wq, wk, wv, wo, wg, wu, wd;
+        };
+        std::vector<DenseLayerBuf> bufs(NL);
+        std::vector<NexusRuntimeDenseLayerDesc> descs(NL);
+        for (uint32_t l = 0u; l < NL; ++l) {
+            auto& b = bufs[l];
+            b.an.assign(H, 1.0f); b.fn.assign(H, 1.0f);
+            b.wq.resize(static_cast<size_t>(QR) * H);
+            b.wk.resize(static_cast<size_t>(KVR) * H);
+            b.wv.resize(static_cast<size_t>(KVR) * H);
+            b.wo.resize(static_cast<size_t>(H) * QR);
+            b.wg.resize(static_cast<size_t>(F) * H);
+            b.wu.resize(static_cast<size_t>(F) * H);
+            b.wd.resize(static_cast<size_t>(H) * F);
+            for (auto* vp : { &b.wq, &b.wk, &b.wv, &b.wo, &b.wg, &b.wu, &b.wd }) {
+                for (auto& v : *vp) v = sm_gauss(rng, 0.1f);
+            }
+            NexusRuntimeDenseLayerDesc d{};
+            d.attn_norm = b.an.data();
+            d.ffn_norm = b.fn.data();
+            d.w_q = make_f32_wv(b.wq, QR, H);
+            d.w_k = make_f32_wv(b.wk, KVR, H);
+            d.w_v = make_f32_wv(b.wv, KVR, H);
+            d.w_o = make_f32_wv(b.wo, H, QR);
+            d.w_gate = make_f32_wv(b.wg, F, H);
+            d.w_up = make_f32_wv(b.wu, F, H);
+            d.w_down = make_f32_wv(b.wd, H, F);
+            descs[l] = d;
+        }
+        NexusRuntimeDenseConfig cfg{};
+        cfg.vocab_size = V; cfg.hidden_dim = H; cfg.inter_dim = F; cfg.num_layers = NL;
+        cfg.num_heads = QH; cfg.num_kv_heads = HKV; cfg.head_dim = HD; cfg.max_seq_len = MAX_SEQ;
+        cfg.rms_eps = 1e-5f; cfg.rope_theta = 10000.0f; cfg.kv_mode = NEXUS_RT_KV_FP32;
+        NexusWeightView lm_wv = make_f32_wv(lm_head, V, H);
+        NexusRuntime* rt = nexus_runtime_create_dense(&cfg, embed.data(), final_norm.data(), &lm_wv, descs.data(), NL);
+        if (!rt) { std::printf("FAIL v49 runtime_create_dense\n"); return 1; }
+        NexusRuntimeDenseConfig info{};
+        uint32_t cur_pos = 999u;
+        const int32_t prompt[4] = { 1, 2, 3, 2 };
+        std::vector<float> logits(V, 0.0f);
+        const bool fwd_ok = (nexus_runtime_get_info(rt, &info, &cur_pos) == 0 && info.hidden_dim == H && cur_pos == 0u &&
+                             nexus_runtime_forward_f32(rt, prompt, 4u, 0u, 1, 1, logits.data()) == 0 &&
+                             all_finite(logits));
+        nexus_runtime_reset_cache(rt);
+        NexusGenerateParams gp{};
+        gp.max_new_tokens = 6u; gp.temperature = 0.0f; gp.top_k = 0u; gp.top_p = 1.0f; gp.min_p = 0.0f;
+        gp.repetition_penalty = 1.0f; gp.eos_token_id = -1; gp.seed = 42ull;
+        gp.enable_guard = 1; gp.enable_spec_ngram = 1; gp.max_draft_len = 3u;
+        std::vector<int32_t> out_toks(16u, -1);
+        NexusGenerateStats gs{};
+        const int32_t gen_rc = fwd_ok ? nexus_runtime_generate_tokens(rt, prompt, 4u, &gp, out_toks.data(), static_cast<uint32_t>(out_toks.size()), &gs) : -1;
+        nexus_runtime_destroy(rt);
+        bool toks_ok = (gen_rc >= 0 && gs.prompt_tokens == 4u && gs.generated_tokens <= gp.max_new_tokens);
+        for (uint32_t i = 0u; toks_ok && i < gs.generated_tokens; ++i) {
+            if (out_toks[i] < 0 || out_toks[i] >= static_cast<int32_t>(V)) toks_ok = false;
+        }
+        if (!fwd_ok || !toks_ok) {
+            std::printf("FAIL v49 runtime dense fwd=%d gen_rc=%d gen=%u\n", fwd_ok ? 1 : 0, gen_rc, gs.generated_tokens);
+            return 1;
+        }
+        rt_gen_n = gs.generated_tokens;
+    }
+
+    // 5c. NexusHybridRuntime (2-layer, C=4, H=64, QH=4, HKV=2, HD=16; L0=DeltaNet, L1=Full+SparseIdx+MoE+PLE)
+    {
+        const uint32_t NL = 2u, C = 4u, H = 64u, F = 128u, V = 64u, QH = 4u, HKV = 2u, HD = 16u, MAX_SEQ = 32u;
+        const uint32_t QR = QH * HD, KVR = HKV * HD;
+        const uint32_t NH = 4u, DK = 16u, DV = 16u, CONV_W = 3u;
+        const uint32_t CDIM = 2u * NH * DK + NH * DV; // 192
+        const uint32_t FUSED_ROWS = CDIM + 2u * NH + NH * DV; // 264
+        const uint32_t IDX_H = 2u, IDX_D = 8u;
+        const uint32_t NE = 4u, TK = 2u, MI = 32u, SI = 16u;
+        const uint32_t PLE_D = 16u, PLE_NL = 2u, PLE_STRIDE = PLE_D * PLE_NL;
+
+        std::vector<float> embed(static_cast<size_t>(V) * H), final_norm(H, 1.0f), lm_head(static_cast<size_t>(V) * H);
+        for (auto& v : embed) v = sm_gauss(rng, 0.2f);
+        for (auto& v : lm_head) v = sm_gauss(rng, 0.2f);
+
+        std::vector<float> an0(H, 1.0f), fn0(H, 1.0f), an1(H, 1.0f), fn1(H, 1.0f);
+        std::vector<float> hc_a(C, 0.25f), hc_b(C, 0.5f), hc_hr(static_cast<size_t>(C) * C, 0.25f);
+        // Layer 0: DeltaNet + dense FFN
+        std::vector<float> dn_wf(static_cast<size_t>(FUSED_ROWS) * H);
+        std::vector<float> dn_cw(static_cast<size_t>(CDIM) * CONV_W, 0.1f);
+        std::vector<float> dn_alog(NH, 0.0f), dn_dt(NH, 0.0f), dn_nw(DV, 1.0f);
+        std::vector<float> dn_wo(static_cast<size_t>(H) * (NH * DV));
+        std::vector<float> wg0(static_cast<size_t>(F) * H), wu0(static_cast<size_t>(F) * H), wd0(static_cast<size_t>(H) * F);
+        // Layer 1: Full + SparseIndexer + MoE + PLE
+        std::vector<float> wq1(static_cast<size_t>(QR) * H), wk1(static_cast<size_t>(KVR) * H);
+        std::vector<float> wv1(static_cast<size_t>(KVR) * H), wo1(static_cast<size_t>(H) * QR);
+        std::vector<float> wqi(static_cast<size_t>(IDX_H) * IDX_D * H), wki(static_cast<size_t>(IDX_H) * IDX_D * H), wi(static_cast<size_t>(IDX_H) * H);
+        std::vector<float> mr(static_cast<size_t>(NE) * H), mg(static_cast<size_t>(NE) * MI * H);
+        std::vector<float> mu(static_cast<size_t>(NE) * MI * H), md(static_cast<size_t>(NE) * H * MI);
+        std::vector<float> msg(static_cast<size_t>(SI) * H), msu(static_cast<size_t>(SI) * H), msd(static_cast<size_t>(H) * SI);
+        std::vector<float> ple_g(static_cast<size_t>(H) * PLE_D), ple_p(static_cast<size_t>(H) * PLE_D), ple_n(H, 1.0f);
+        for (auto* vp : { &dn_wf, &dn_wo, &wg0, &wu0, &wd0, &wq1, &wk1, &wv1, &wo1,
+                          &wqi, &wki, &wi, &mr, &mg, &mu, &md, &msg, &msu, &msd, &ple_g, &ple_p }) {
+            for (auto& v : *vp) v = sm_gauss(rng, 0.08f);
+        }
+
+        NexusHybridLayerDesc layers[2]{};
+        layers[0].layer_kind = 1u; // linear_deltanet
+        layers[0].attn_norm = an0.data(); layers[0].ffn_norm = fn0.data();
+        layers[0].hc_attn_alpha = hc_a.data(); layers[0].hc_attn_beta = hc_b.data(); layers[0].hc_attn_hres = hc_hr.data();
+        layers[0].hc_ffn_alpha = hc_a.data(); layers[0].hc_ffn_beta = hc_b.data(); layers[0].hc_ffn_hres = hc_hr.data();
+        layers[0].dn_heads = NH; layers[0].dn_dk = DK; layers[0].dn_dv = DV; layers[0].dn_conv_w = CONV_W;
+        layers[0].dn_w_fused = dn_wf.data(); layers[0].dn_conv_w_ptr = dn_cw.data();
+        layers[0].dn_a_log = dn_alog.data(); layers[0].dn_dt_bias = dn_dt.data();
+        layers[0].dn_norm_w = dn_nw.data(); layers[0].dn_w_out = dn_wo.data();
+        layers[0].w_gate = make_f32_wv(wg0, F, H);
+        layers[0].w_up = make_f32_wv(wu0, F, H);
+        layers[0].w_down = make_f32_wv(wd0, H, F);
+
+        layers[1].layer_kind = 0u; // full_attn + SparseIndexer + MoE + PLE
+        layers[1].attn_norm = an1.data(); layers[1].ffn_norm = fn1.data();
+        layers[1].hc_attn_alpha = hc_a.data(); layers[1].hc_attn_beta = hc_b.data(); layers[1].hc_attn_hres = hc_hr.data();
+        layers[1].hc_ffn_alpha = hc_a.data(); layers[1].hc_ffn_beta = hc_b.data(); layers[1].hc_ffn_hres = hc_hr.data();
+        layers[1].w_q = make_f32_wv(wq1, QR, H);
+        layers[1].w_k = make_f32_wv(wk1, KVR, H);
+        layers[1].w_v = make_f32_wv(wv1, KVR, H);
+        layers[1].w_o = make_f32_wv(wo1, H, QR);
+        layers[1].n_idx_heads = IDX_H; layers[1].idx_dim = IDX_D;
+        layers[1].budget_k = 4u; layers[1].sink_tokens = 1u; layers[1].local_window = 2u;
+        layers[1].w_q_idx = wqi.data(); layers[1].w_k_idx = wki.data(); layers[1].w_idx = wi.data();
+        layers[1].moe_num_experts = NE; layers[1].moe_top_k = TK;
+        layers[1].moe_inter_dim = MI; layers[1].moe_shared_inter = SI; layers[1].moe_norm_topk = 1;
+        layers[1].moe_w_router = mr.data(); layers[1].moe_w_gate = mg.data();
+        layers[1].moe_w_up = mu.data(); layers[1].moe_w_down = md.data();
+        layers[1].moe_sh_gate = msg.data(); layers[1].moe_sh_up = msu.data(); layers[1].moe_sh_down = msd.data();
+        layers[1].ple_dim = PLE_D; layers[1].ple_gate = ple_g.data();
+        layers[1].ple_proj = ple_p.data(); layers[1].ple_norm = ple_n.data();
+
+        NexusHybridConfig hcfg{};
+        hcfg.vocab_size = V; hcfg.hidden_dim = H; hcfg.num_layers = NL;
+        hcfg.num_heads = QH; hcfg.num_kv_heads = HKV; hcfg.head_dim = HD;
+        hcfg.hc_streams = C; hcfg.max_seq_len = MAX_SEQ;
+        hcfg.rms_eps = 1e-5f; hcfg.rope_theta = 10000.0f;
+        NexusWeightView lm_wv = make_f32_wv(lm_head, V, H);
+        NexusHybridRuntime* hrt = nexus_hybrid_runtime_create(&hcfg, embed.data(), final_norm.data(), &lm_wv, layers, NL);
+        if (!hrt) { std::printf("FAIL v49 hybrid_runtime_create\n"); return 1; }
+
+        const uint32_t T0 = 4u, T1 = 1u;
+        const int32_t tids0[4] = { 1, 2, 3, 4 };
+        const int32_t tids1[1] = { 5 };
+        std::vector<float> ple0(static_cast<size_t>(T0) * PLE_STRIDE), ple1(static_cast<size_t>(T1) * PLE_STRIDE);
+        for (auto& v : ple0) v = sm_gauss(rng, 0.2f);
+        for (auto& v : ple1) v = sm_gauss(rng, 0.2f);
+        std::vector<float> h_out0(static_cast<size_t>(T0) * H, 0.0f), lg_out0(static_cast<size_t>(T0) * V, 0.0f);
+        std::vector<float> h_out1(static_cast<size_t>(T1) * H, 0.0f), lg_out1(static_cast<size_t>(T1) * V, 0.0f);
+        const int32_t rc0 = nexus_hybrid_runtime_forward_f32(
+            hrt, tids0, T0, 0u, 1, ple0.data(), PLE_STRIDE, PLE_D, PLE_NL, h_out0.data(), lg_out0.data());
+        const int32_t rc1 = (rc0 == 0) ? nexus_hybrid_runtime_forward_f32(
+            hrt, tids1, T1, T0, 1, ple1.data(), PLE_STRIDE, PLE_D, PLE_NL, h_out1.data(), lg_out1.data()) : -1;
+        nexus_hybrid_runtime_reset(hrt);
+        nexus_hybrid_runtime_destroy(hrt);
+        if (rc0 != 0 || rc1 != 0 || !all_finite(h_out0) || !all_finite(lg_out0) || !all_finite(h_out1) || !all_finite(lg_out1)) {
+            std::printf("FAIL v49 hybrid_runtime_forward rc0=%d rc1=%d\n", rc0, rc1);
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] v49 SOVEREIGN (e8_pack cos=%.4f, wire ratio=%.2fx cos=%.4f delta=%lluB skip=%.2f, nxar q4=%.2fx h4=%.2fx e8=%.2fx, l1d err=%g, tok+dense gen=%u+hybrid)\n",
+                e8_pack_cos, wire_ratio_e8, wire_cos_e8, (unsigned long long)wire_delta_bytes,
+                wire_skip_ratio, nxar_r_q4, nxar_r_h4, nxar_r_e8, max_l1d_err, rt_gen_n);
+    return 0;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    std::printf("NEXUS v48.0 OMNISCIENCE Native Test Suite\n");
+    std::printf("NEXUS v49.0 SOVEREIGN Native Test Suite\n");
     std::printf("  ISA=%s | AVX2=%d | NEON=%d | DotProd=%d | threads=%d\n",
                 nexus_isa_name(), nexus_has_avx2(), nexus_has_neon(),
                 nexus_has_dotprod(), nexus_get_num_threads());
@@ -8178,6 +8683,7 @@ int main() {
     if (test_v46_transcendence_lattice_e8_and_parseval_kv() != 0) return 1;
     if (test_v47_apotheosis_fused_nxq_and_e8_parseval_kv() != 0) return 1;
     if (test_v48_omniscience_all_breakthroughs() != 0) return 1;
+    if (test_v49_sovereign() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");

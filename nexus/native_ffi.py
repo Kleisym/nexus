@@ -22,7 +22,7 @@ from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -89,6 +89,15 @@ NEXUS_KV_Q8_G32 = 4
 NEXUS_KV_NXQ4_H = 5
 NEXUS_KV_NXQ2_H = 6
 NEXUS_KV_NXQ2_E8 = 7
+
+# v49.0 SOVEREIGN C-ABI constants
+NEXUS_TOK_MODE_BPE = 0
+NEXUS_TOK_MODE_BYTE_BPE = 1
+NEXUS_TOK_MODE_UNIGRAM = 2
+
+NEXUS_RT_KV_FP32 = 0
+NEXUS_RT_KV_NXQ4_PARSEVAL = 1
+NEXUS_RT_KV_NXQ2_E8_PARS = 2
 
 # Quantization block geometry: (block_elems, block_bytes)
 _QUANT_GEOM: dict[int, tuple[int, int]] = {
@@ -1062,6 +1071,191 @@ def _bind_opt(lib: ctypes.CDLL, name: str, argtypes: list, restype) -> bool:
     fn.argtypes = argtypes
     fn.restype = restype
     return True
+
+
+class _NexusWeightViewC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusWeightView` (v49.0 SOVEREIGN)."""
+
+    _fields_ = [
+        ("qtype", ctypes.c_int32),
+        ("rows", ctypes.c_uint32),
+        ("cols", ctypes.c_uint32),
+        ("data", ctypes.c_void_p),
+        ("nbytes", ctypes.c_uint64),
+        ("outliers_or_null", ctypes.POINTER(NexusSparseOutliersC)),
+    ]
+
+
+class _NexusRuntimeDenseLayerDescC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusRuntimeDenseLayerDesc` (v49.0 SOVEREIGN)."""
+
+    _fields_ = [
+        ("attn_norm", ctypes.c_void_p),
+        ("ffn_norm", ctypes.c_void_p),
+        ("w_qkv", _NexusWeightViewC),
+        ("w_q", _NexusWeightViewC),
+        ("w_k", _NexusWeightViewC),
+        ("w_v", _NexusWeightViewC),
+        ("w_o", _NexusWeightViewC),
+        ("w_gate", _NexusWeightViewC),
+        ("w_up", _NexusWeightViewC),
+        ("w_down", _NexusWeightViewC),
+    ]
+
+
+class _NexusRuntimeDenseConfigC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusRuntimeDenseConfig` (v49.0 SOVEREIGN)."""
+
+    _fields_ = [
+        ("vocab_size", ctypes.c_uint32),
+        ("hidden_dim", ctypes.c_uint32),
+        ("inter_dim", ctypes.c_uint32),
+        ("num_layers", ctypes.c_uint32),
+        ("num_heads", ctypes.c_uint32),
+        ("num_kv_heads", ctypes.c_uint32),
+        ("head_dim", ctypes.c_uint32),
+        ("max_seq_len", ctypes.c_uint32),
+        ("rms_eps", ctypes.c_float),
+        ("rope_theta", ctypes.c_float),
+        ("kv_mode", ctypes.c_int32),
+    ]
+
+
+class _NexusGenerateParamsC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusGenerateParams` (v49.0 SOVEREIGN)."""
+
+    _fields_ = [
+        ("max_new_tokens", ctypes.c_uint32),
+        ("temperature", ctypes.c_float),
+        ("top_k", ctypes.c_uint32),
+        ("top_p", ctypes.c_float),
+        ("min_p", ctypes.c_float),
+        ("repetition_penalty", ctypes.c_float),
+        ("eos_token_id", ctypes.c_int32),
+        ("seed", ctypes.c_uint64),
+        ("enable_guard", ctypes.c_int32),
+        ("enable_spec_ngram", ctypes.c_int32),
+        ("max_draft_len", ctypes.c_uint32),
+    ]
+
+
+class _NexusGenerateStatsC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusGenerateStats` (v49.0 SOVEREIGN)."""
+
+    _fields_ = [
+        ("prompt_tokens", ctypes.c_uint32),
+        ("generated_tokens", ctypes.c_uint32),
+        ("verify_calls", ctypes.c_uint32),
+        ("accepted_draft_tokens", ctypes.c_uint32),
+        ("guard_stopped", ctypes.c_uint32),
+        ("prefill_ms", ctypes.c_double),
+        ("decode_ms", ctypes.c_double),
+    ]
+
+
+class _NexusHybridLayerDescC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusHybridLayerDesc` (v49.0 SOVEREIGN)."""
+
+    _fields_ = [
+        ("layer_kind", ctypes.c_uint32),
+        ("attn_norm", ctypes.c_void_p),
+        ("ffn_norm", ctypes.c_void_p),
+        ("hc_attn_alpha", ctypes.c_void_p),
+        ("hc_attn_beta", ctypes.c_void_p),
+        ("hc_attn_hres", ctypes.c_void_p),
+        ("hc_ffn_alpha", ctypes.c_void_p),
+        ("hc_ffn_beta", ctypes.c_void_p),
+        ("hc_ffn_hres", ctypes.c_void_p),
+        ("w_q", _NexusWeightViewC),
+        ("w_k", _NexusWeightViewC),
+        ("w_v", _NexusWeightViewC),
+        ("w_o", _NexusWeightViewC),
+        ("n_idx_heads", ctypes.c_uint32),
+        ("idx_dim", ctypes.c_uint32),
+        ("budget_k", ctypes.c_uint32),
+        ("sink_tokens", ctypes.c_uint32),
+        ("local_window", ctypes.c_uint32),
+        ("w_q_idx", ctypes.c_void_p),
+        ("w_k_idx", ctypes.c_void_p),
+        ("w_idx", ctypes.c_void_p),
+        ("dn_heads", ctypes.c_uint32),
+        ("dn_dk", ctypes.c_uint32),
+        ("dn_dv", ctypes.c_uint32),
+        ("dn_conv_w", ctypes.c_uint32),
+        ("dn_w_fused", ctypes.c_void_p),
+        ("dn_conv_w_ptr", ctypes.c_void_p),
+        ("dn_a_log", ctypes.c_void_p),
+        ("dn_dt_bias", ctypes.c_void_p),
+        ("dn_norm_w", ctypes.c_void_p),
+        ("dn_w_out", ctypes.c_void_p),
+        ("w_gate", _NexusWeightViewC),
+        ("w_up", _NexusWeightViewC),
+        ("w_down", _NexusWeightViewC),
+        ("moe_num_experts", ctypes.c_uint32),
+        ("moe_top_k", ctypes.c_uint32),
+        ("moe_inter_dim", ctypes.c_uint32),
+        ("moe_shared_inter", ctypes.c_uint32),
+        ("moe_norm_topk", ctypes.c_int32),
+        ("moe_w_router", ctypes.c_void_p),
+        ("moe_w_gate", ctypes.c_void_p),
+        ("moe_w_up", ctypes.c_void_p),
+        ("moe_w_down", ctypes.c_void_p),
+        ("moe_sh_gate", ctypes.c_void_p),
+        ("moe_sh_up", ctypes.c_void_p),
+        ("moe_sh_down", ctypes.c_void_p),
+        ("ple_dim", ctypes.c_uint32),
+        ("ple_gate", ctypes.c_void_p),
+        ("ple_proj", ctypes.c_void_p),
+        ("ple_norm", ctypes.c_void_p),
+    ]
+
+
+class _NexusHybridConfigC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusHybridConfig` (v49.0 SOVEREIGN)."""
+
+    _fields_ = [
+        ("vocab_size", ctypes.c_uint32),
+        ("hidden_dim", ctypes.c_uint32),
+        ("num_layers", ctypes.c_uint32),
+        ("num_heads", ctypes.c_uint32),
+        ("num_kv_heads", ctypes.c_uint32),
+        ("head_dim", ctypes.c_uint32),
+        ("hc_streams", ctypes.c_uint32),
+        ("max_seq_len", ctypes.c_uint32),
+        ("rms_eps", ctypes.c_float),
+        ("rope_theta", ctypes.c_float),
+    ]
+
+
+class _NexusElasticLayerMetaC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusElasticLayerMeta` (v49.0 SOVEREIGN)."""
+
+    _fields_ = [
+        ("record_id", ctypes.c_uint64),
+        ("qtype", ctypes.c_int32),
+        ("qkv_off", ctypes.c_uint32),
+        ("qkv_bytes", ctypes.c_uint32),
+        ("qkv_rows", ctypes.c_uint32),
+        ("qkv_cols", ctypes.c_uint32),
+        ("o_off", ctypes.c_uint32),
+        ("o_bytes", ctypes.c_uint32),
+        ("o_rows", ctypes.c_uint32),
+        ("o_cols", ctypes.c_uint32),
+        ("gate_off", ctypes.c_uint32),
+        ("gate_bytes", ctypes.c_uint32),
+        ("gate_rows", ctypes.c_uint32),
+        ("gate_cols", ctypes.c_uint32),
+        ("up_off", ctypes.c_uint32),
+        ("up_bytes", ctypes.c_uint32),
+        ("up_rows", ctypes.c_uint32),
+        ("up_cols", ctypes.c_uint32),
+        ("down_off", ctypes.c_uint32),
+        ("down_bytes", ctypes.c_uint32),
+        ("down_rows", ctypes.c_uint32),
+        ("down_cols", ctypes.c_uint32),
+        ("attn_norm", ctypes.c_void_p),
+        ("ffn_norm", ctypes.c_void_p),
+    ]
 
 
 def _bind_core_symbols(lib: ctypes.CDLL) -> None:
@@ -4190,6 +4384,183 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
         ],
         ctypes.c_int32,
     )
+    # v49.0 SOVEREIGN standalone tokenizer, dense/hybrid runtimes & elastic wave runner
+    _bind_opt(
+        lib,
+        "nexus_tokenizer_create",
+        [
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+        ],
+        ctypes.c_void_p,
+    )
+    _bind_opt(lib, "nexus_tokenizer_load_gguf", [ctypes.c_char_p], ctypes.c_void_p)
+    _bind_opt(lib, "nexus_tokenizer_destroy", [ctypes.c_void_p], None)
+    _bind_opt(lib, "nexus_tokenizer_vocab_size", [ctypes.c_void_p], ctypes.c_uint32)
+    _bind_opt(
+        lib,
+        "nexus_tokenizer_special_ids",
+        [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_tokenizer_encode",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_tokenizer_decode",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_runtime_create_dense",
+        [
+            ctypes.POINTER(_NexusRuntimeDenseConfigC),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(_NexusWeightViewC),
+            ctypes.POINTER(_NexusRuntimeDenseLayerDescC),
+            ctypes.c_uint32,
+        ],
+        ctypes.c_void_p,
+    )
+    _bind_opt(
+        lib,
+        "nexus_runtime_load_gguf",
+        [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_int32],
+        ctypes.c_void_p,
+    )
+    _bind_opt(lib, "nexus_runtime_destroy", [ctypes.c_void_p], None)
+    _bind_opt(lib, "nexus_runtime_reset_cache", [ctypes.c_void_p], None)
+    _bind_opt(
+        lib,
+        "nexus_runtime_get_info",
+        [
+            ctypes.c_void_p,
+            ctypes.POINTER(_NexusRuntimeDenseConfigC),
+            ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_runtime_forward_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_runtime_generate_tokens",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(_NexusGenerateParamsC),
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(_NexusGenerateStatsC),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_hybrid_runtime_create",
+        [
+            ctypes.POINTER(_NexusHybridConfigC),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(_NexusWeightViewC),
+            ctypes.POINTER(_NexusHybridLayerDescC),
+            ctypes.c_uint32,
+        ],
+        ctypes.c_void_p,
+    )
+    _bind_opt(lib, "nexus_hybrid_runtime_destroy", [ctypes.c_void_p], None)
+    _bind_opt(lib, "nexus_hybrid_runtime_reset", [ctypes.c_void_p], None)
+    _bind_opt(
+        lib,
+        "nexus_hybrid_runtime_forward_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_runtime_elastic_wave_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.POINTER(_NexusElasticLayerMetaC),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
 
 
 def _env_pos_int(name: str) -> Optional[int]:
@@ -4723,6 +5094,25 @@ def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
             ctypes.c_void_p, ctypes.c_int32, ctypes.c_float,
             ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
             ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ],
+        ctypes.c_int32,
+    )
+    # v49.0 SOVEREIGN GPU-resident greedy decode binding
+    _bind_opt(
+        lib,
+        "nexus_gpu_transformer_generate_greedy",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
         ],
         ctypes.c_int32,
     )
@@ -17912,3 +18302,951 @@ def video_select_keyframes_f32(
     if rc != 0:
         return None
     return out_idx[: int(out_n.value)].copy()
+
+
+# ---------------------------------------------------------------------------
+# NEXUS v49.0 SOVEREIGN Standalone Native Tokenizer, Runtimes & Wave Runner
+# ---------------------------------------------------------------------------
+def _get_cloud_lib() -> Optional[ctypes.CDLL]:
+    lib = _CLOUD_LIB
+    if lib is not None:
+        return lib
+    return load_cloud_lib()
+
+
+def _keep_f32_ptr(arr: Optional[np.ndarray], keepalive: list[Any]) -> int:
+    if arr is None:
+        return 0
+    c = _ensure_f32_c(np.asarray(arr))
+    keepalive.append(c)
+    return int(c.ctypes.data)
+
+
+def _outliers_ptr_from_spec(outliers: Any, keepalive: list[Any]):
+    if outliers is None:
+        return None
+    if isinstance(outliers, NexusSparseOutliersC):
+        keepalive.append(outliers)
+        return ctypes.pointer(outliers)
+    if isinstance(outliers, ctypes._Pointer):
+        keepalive.append(outliers)
+        return outliers
+    if hasattr(outliers, "_obj") and isinstance(outliers._obj, NexusSparseOutliersC):
+        obj = outliers._obj
+        keepalive.append(obj)
+        return ctypes.pointer(obj)
+    if isinstance(outliers, Mapping):
+        rp = np.ascontiguousarray(outliers["row_ptr"], dtype=np.uint32)
+        ci = np.ascontiguousarray(outliers["col_idx"], dtype=np.uint32)
+        if ci.size == 0:
+            return None
+        keepalive.extend((rp, ci))
+        if "val_f32" in outliers and outliers["val_f32"] is not None:
+            vv = np.ascontiguousarray(outliers["val_f32"], dtype=np.float32)
+            keepalive.append(vv)
+            oc = NexusSparseOutliersC(
+                rows=int(outliers.get("rows", max(0, int(rp.size) - 1))),
+                cols=int(outliers.get("cols", 0)),
+                nnz=int(ci.size),
+                val_type=NEXUS_NXQ_OUTLIER_VAL_F32,
+                row_ptr=rp.ctypes.data,
+                col_idx=ci.ctypes.data,
+                val_f32=vv.ctypes.data,
+                val_f16=None,
+            )
+        elif "val_f16" in outliers and outliers["val_f16"] is not None:
+            vv = np.ascontiguousarray(outliers["val_f16"], dtype=np.float16)
+            keepalive.append(vv)
+            oc = NexusSparseOutliersC(
+                rows=int(outliers.get("rows", max(0, int(rp.size) - 1))),
+                cols=int(outliers.get("cols", 0)),
+                nnz=int(ci.size),
+                val_type=NEXUS_NXQ_OUTLIER_VAL_F16,
+                row_ptr=rp.ctypes.data,
+                col_idx=ci.ctypes.data,
+                val_f32=None,
+                val_f16=vv.ctypes.data,
+            )
+        else:
+            raw_v = outliers.get("vals")
+            if raw_v is None:
+                return None
+            vd = str(outliers.get("val_dtype", "f16")).strip().lower()
+            is_f16 = vd != "f32"
+            vv = np.ascontiguousarray(raw_v, dtype=np.float16 if is_f16 else np.float32)
+            keepalive.append(vv)
+            oc = NexusSparseOutliersC(
+                rows=int(outliers.get("rows", max(0, int(rp.size) - 1))),
+                cols=int(outliers.get("cols", 0)),
+                nnz=int(ci.size),
+                val_type=NEXUS_NXQ_OUTLIER_VAL_F16 if is_f16 else NEXUS_NXQ_OUTLIER_VAL_F32,
+                row_ptr=rp.ctypes.data,
+                col_idx=ci.ctypes.data,
+                val_f32=None if is_f16 else vv.ctypes.data,
+                val_f16=vv.ctypes.data if is_f16 else None,
+            )
+        keepalive.append(oc)
+        return ctypes.pointer(oc)
+    return None
+
+
+def _build_weight_view_c(spec: Any, keepalive: list[Any]) -> _NexusWeightViewC:
+    if spec is None:
+        return _NexusWeightViewC()
+    if isinstance(spec, np.ndarray):
+        arr = _ensure_f32_c(spec)
+        if arr.ndim != 2:
+            raise ValueError(f"Expected 2D float32 weight array, got shape {arr.shape}")
+        keepalive.append(arr)
+        return _NexusWeightViewC(
+            qtype=0,
+            rows=int(arr.shape[0]),
+            cols=int(arr.shape[1]),
+            data=arr.ctypes.data,
+            nbytes=int(arr.nbytes),
+            outliers_or_null=None,
+        )
+    if isinstance(spec, Mapping):
+        raw = spec["data"]
+        u8 = _as_readonly_u8(raw)
+        keepalive.append(raw)
+        keepalive.append(u8)
+        out_ptr = _outliers_ptr_from_spec(spec.get("outliers"), keepalive)
+        return _NexusWeightViewC(
+            qtype=int(spec["qtype"]),
+            rows=int(spec["rows"]),
+            cols=int(spec["cols"]),
+            data=u8.ctypes.data if int(u8.size) > 0 else 0,
+            nbytes=int(u8.size),
+            outliers_or_null=out_ptr,
+        )
+    raise TypeError(f"Unsupported weight spec type: {type(spec).__name__}")
+
+
+def _pack_bytes_array_c(items: Sequence[str | bytes], keepalive: list[Any]) -> tuple[ctypes.Array, ctypes.Array]:
+    n = len(items)
+    ptrs = (ctypes.c_void_p * n)()
+    lens = (ctypes.c_uint32 * n)()
+    bufs: list[Any] = []
+    for i, item in enumerate(items):
+        b = item.encode("utf-8") if isinstance(item, str) else bytes(item)
+        ln = len(b)
+        lens[i] = ln
+        if ln > 0:
+            sb = ctypes.create_string_buffer(b, ln)
+            bufs.append(sb)
+            ptrs[i] = ctypes.cast(sb, ctypes.c_void_p).value
+        else:
+            ptrs[i] = 0
+    keepalive.extend((bufs, ptrs, lens))
+    return ptrs, lens
+
+
+class NativeTokenizer:
+    """Zero-dependency C++20 tokenizer wrapper (BPE, Byte-BPE, Unigram)."""
+
+    def __init__(self, handle: int, lib: ctypes.CDLL) -> None:
+        self._handle: int = int(handle)
+        self._lib: ctypes.CDLL = lib
+        self._fn_destroy = getattr(lib, "nexus_tokenizer_destroy", None)
+        self._fn_vocab_size = getattr(lib, "nexus_tokenizer_vocab_size", None)
+        self._fn_special_ids = getattr(lib, "nexus_tokenizer_special_ids", None)
+        self._fn_encode = getattr(lib, "nexus_tokenizer_encode", None)
+        self._fn_decode = getattr(lib, "nexus_tokenizer_decode", None)
+
+    @classmethod
+    def create(
+        cls,
+        mode: int,
+        vocab: Sequence[str | bytes],
+        merges: Sequence[str | bytes] | None = None,
+        scores: Sequence[float] | None = None,
+        bos_id: int = -1,
+        eos_id: int = -1,
+        unk_id: int = -1,
+        pad_id: int = -1,
+    ) -> "NativeTokenizer":
+        lib = _get_core_lib()
+        fn = getattr(lib, "nexus_tokenizer_create", None) if lib is not None else None
+        if lib is None or fn is None:
+            raise RuntimeError("nexus_tokenizer_create is unavailable")
+        if not vocab:
+            raise ValueError("vocab must be non-empty")
+        keep: list[Any] = []
+        v_ptrs, v_lens = _pack_bytes_array_c(vocab, keep)
+        m_list = list(merges) if merges else []
+        if m_list:
+            m_ptrs, m_lens = _pack_bytes_array_c(m_list, keep)
+            m_ptr_arg = ctypes.cast(m_ptrs, ctypes.c_void_p)
+            m_len_arg = ctypes.cast(m_lens, ctypes.c_void_p)
+        else:
+            m_ptr_arg = None
+            m_len_arg = None
+        scores_ptr = 0
+        if scores is not None:
+            sc_arr = np.ascontiguousarray(scores, dtype=np.float32)
+            if int(sc_arr.size) != len(vocab):
+                raise ValueError(f"scores length {sc_arr.size} != vocab_size {len(vocab)}")
+            keep.append(sc_arr)
+            scores_ptr = int(sc_arr.ctypes.data)
+        h = fn(
+            int(mode),
+            ctypes.cast(v_ptrs, ctypes.c_void_p),
+            ctypes.cast(v_lens, ctypes.c_void_p),
+            len(vocab),
+            m_ptr_arg,
+            m_len_arg,
+            len(m_list),
+            scores_ptr,
+            int(bos_id),
+            int(eos_id),
+            int(unk_id),
+            int(pad_id),
+        )
+        if not h:
+            raise RuntimeError("nexus_tokenizer_create failed")
+        return cls(int(h), lib)
+
+    @classmethod
+    def from_gguf(cls, path: str | os.PathLike[str]) -> "NativeTokenizer":
+        lib = _get_core_lib()
+        fn = getattr(lib, "nexus_tokenizer_load_gguf", None) if lib is not None else None
+        if lib is None or fn is None:
+            raise RuntimeError("nexus_tokenizer_load_gguf is unavailable")
+        p_b = os.fspath(path).encode("utf-8")
+        h = fn(p_b)
+        if not h:
+            raise RuntimeError(f"nexus_tokenizer_load_gguf failed for {path!r}")
+        return cls(int(h), lib)
+
+    @property
+    def vocab_size(self) -> int:
+        if not self._handle or self._fn_vocab_size is None:
+            return 0
+        return int(self._fn_vocab_size(ctypes.c_void_p(self._handle)))
+
+    def special_ids(self) -> dict[str, int]:
+        if not self._handle or self._fn_special_ids is None:
+            raise RuntimeError("NativeTokenizer is closed")
+        bos = ctypes.c_int32(-1)
+        eos = ctypes.c_int32(-1)
+        unk = ctypes.c_int32(-1)
+        pad = ctypes.c_int32(-1)
+        rc = int(
+            self._fn_special_ids(
+                ctypes.c_void_p(self._handle),
+                ctypes.byref(bos),
+                ctypes.byref(eos),
+                ctypes.byref(unk),
+                ctypes.byref(pad),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nexus_tokenizer_special_ids failed rc={rc}")
+        return {
+            "bos_id": int(bos.value),
+            "eos_id": int(eos.value),
+            "unk_id": int(unk.value),
+            "pad_id": int(pad.value),
+        }
+
+    def encode(self, text: str, add_bos: bool = False, add_eos: bool = False) -> list[int]:
+        if not self._handle or self._fn_encode is None:
+            raise RuntimeError("NativeTokenizer is closed")
+        tb = text.encode("utf-8")
+        t_ptr = ctypes.c_char_p(tb) if tb else None
+        cap = max(16, len(tb) + 4)
+        out_len = ctypes.c_uint32(0)
+        for _ in range(3):
+            out = np.empty(cap, dtype=np.int32)
+            rc = int(
+                self._fn_encode(
+                    ctypes.c_void_p(self._handle),
+                    t_ptr,
+                    len(tb),
+                    1 if add_bos else 0,
+                    1 if add_eos else 0,
+                    out.ctypes.data,
+                    cap,
+                    ctypes.byref(out_len),
+                )
+            )
+            if rc == 0:
+                return [int(x) for x in out[: int(out_len.value)].tolist()]
+            if rc == -2 and int(out_len.value) > cap:
+                cap = int(out_len.value)
+                continue
+            raise RuntimeError(f"nexus_tokenizer_encode failed rc={rc}")
+        raise RuntimeError("nexus_tokenizer_encode exceeded buffer retry limit")
+
+    def decode(self, ids: Sequence[int], skip_special: bool = True) -> str:
+        if not self._handle or self._fn_decode is None:
+            raise RuntimeError("NativeTokenizer is closed")
+        arr = np.ascontiguousarray(ids, dtype=np.int32).ravel()
+        if arr.size == 0:
+            return ""
+        cap = max(32, int(arr.size) * 8 + 16)
+        out_len = ctypes.c_uint32(0)
+        for _ in range(3):
+            buf = ctypes.create_string_buffer(cap)
+            rc = int(
+                self._fn_decode(
+                    ctypes.c_void_p(self._handle),
+                    arr.ctypes.data,
+                    int(arr.size),
+                    1 if skip_special else 0,
+                    ctypes.cast(buf, ctypes.c_void_p),
+                    cap,
+                    ctypes.byref(out_len),
+                )
+            )
+            if rc == 0:
+                return buf.raw[: int(out_len.value)].decode("utf-8", errors="replace")
+            if rc == -2 and int(out_len.value) > cap:
+                cap = int(out_len.value)
+                continue
+            raise RuntimeError(f"nexus_tokenizer_decode failed rc={rc}")
+        raise RuntimeError("nexus_tokenizer_decode exceeded buffer retry limit")
+
+    def close(self) -> None:
+        h = self._handle
+        if h:
+            self._handle = 0
+            if self._fn_destroy is not None:
+                self._fn_destroy(ctypes.c_void_p(h))
+
+    def __enter__(self) -> "NativeTokenizer":
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class NativeDenseRuntime:
+    """Standalone C++20 dense Transformer inference runtime (`NexusRuntime`)."""
+
+    def __init__(self, handle: int, lib: ctypes.CDLL, vocab_size: int) -> None:
+        self._handle: int = int(handle)
+        self._lib: ctypes.CDLL = lib
+        self._vocab_size: int = int(vocab_size)
+        self._fn_destroy = getattr(lib, "nexus_runtime_destroy", None)
+        self._fn_reset = getattr(lib, "nexus_runtime_reset_cache", None)
+        self._fn_info = getattr(lib, "nexus_runtime_get_info", None)
+        self._fn_forward = getattr(lib, "nexus_runtime_forward_f32", None)
+        self._fn_generate = getattr(lib, "nexus_runtime_generate_tokens", None)
+
+    @classmethod
+    def create(
+        cls,
+        cfg: Mapping[str, Any],
+        embed: np.ndarray,
+        final_norm: np.ndarray,
+        lm_head: Any,
+        layers: Sequence[Mapping[str, Any]],
+    ) -> "NativeDenseRuntime":
+        lib = _get_core_lib()
+        fn = getattr(lib, "nexus_runtime_create_dense", None) if lib is not None else None
+        if lib is None or fn is None:
+            raise RuntimeError("nexus_runtime_create_dense is unavailable")
+        if not layers:
+            raise ValueError("layers must be non-empty")
+        keep: list[Any] = []
+        n_layers = int(cfg.get("num_layers", len(layers)))
+        c_cfg = _NexusRuntimeDenseConfigC(
+            vocab_size=int(cfg["vocab_size"]),
+            hidden_dim=int(cfg["hidden_dim"]),
+            inter_dim=int(cfg["inter_dim"]),
+            num_layers=n_layers,
+            num_heads=int(cfg["num_heads"]),
+            num_kv_heads=int(cfg["num_kv_heads"]),
+            head_dim=int(cfg["head_dim"]),
+            max_seq_len=int(cfg.get("max_seq_len", 512)),
+            rms_eps=float(cfg.get("rms_eps", 1e-5)),
+            rope_theta=float(cfg.get("rope_theta", 10000.0)),
+            kv_mode=int(cfg.get("kv_mode", NEXUS_RT_KV_FP32)),
+        )
+        emb_c = _ensure_f32_c(embed)
+        fn_c = _ensure_f32_c(final_norm)
+        keep.extend((emb_c, fn_c))
+        lm_view = _build_weight_view_c(lm_head, keep)
+        layer_arr = (_NexusRuntimeDenseLayerDescC * len(layers))()
+        for i, ld in enumerate(layers):
+            desc = layer_arr[i]
+            desc.attn_norm = _keep_f32_ptr(ld.get("attn_norm"), keep)
+            desc.ffn_norm = _keep_f32_ptr(ld.get("ffn_norm"), keep)
+            if ld.get("w_qkv") is not None:
+                desc.w_qkv = _build_weight_view_c(ld["w_qkv"], keep)
+            else:
+                desc.w_q = _build_weight_view_c(ld["w_q"], keep)
+                desc.w_k = _build_weight_view_c(ld["w_k"], keep)
+                desc.w_v = _build_weight_view_c(ld["w_v"], keep)
+            desc.w_o = _build_weight_view_c(ld["w_o"], keep)
+            desc.w_gate = _build_weight_view_c(ld["w_gate"], keep)
+            desc.w_up = _build_weight_view_c(ld["w_up"], keep)
+            desc.w_down = _build_weight_view_c(ld["w_down"], keep)
+        h = fn(
+            ctypes.byref(c_cfg),
+            emb_c.ctypes.data,
+            fn_c.ctypes.data,
+            ctypes.byref(lm_view),
+            layer_arr,
+            len(layers),
+        )
+        if not h:
+            raise RuntimeError("nexus_runtime_create_dense failed")
+        return cls(int(h), lib, int(c_cfg.vocab_size))
+
+    @classmethod
+    def from_gguf(
+        cls,
+        path: str | os.PathLike[str],
+        max_seq_len: int = 512,
+        kv_mode: int = 0,
+    ) -> "NativeDenseRuntime":
+        lib = _get_core_lib()
+        fn = getattr(lib, "nexus_runtime_load_gguf", None) if lib is not None else None
+        if lib is None or fn is None:
+            raise RuntimeError("nexus_runtime_load_gguf is unavailable")
+        h = fn(os.fspath(path).encode("utf-8"), int(max_seq_len), int(kv_mode))
+        if not h:
+            raise RuntimeError(f"nexus_runtime_load_gguf failed for {path!r}")
+        c_cfg = _NexusRuntimeDenseConfigC()
+        pos = ctypes.c_uint32(0)
+        fn_info = getattr(lib, "nexus_runtime_get_info", None)
+        if fn_info is not None and int(fn_info(ctypes.c_void_p(int(h)), ctypes.byref(c_cfg), ctypes.byref(pos))) == 0:
+            vsz = int(c_cfg.vocab_size)
+        else:
+            vsz = 0
+        return cls(int(h), lib, vsz)
+
+    def get_info(self) -> dict[str, Any]:
+        if not self._handle or self._fn_info is None:
+            raise RuntimeError("NativeDenseRuntime is closed")
+        c_cfg = _NexusRuntimeDenseConfigC()
+        pos = ctypes.c_uint32(0)
+        rc = int(self._fn_info(ctypes.c_void_p(self._handle), ctypes.byref(c_cfg), ctypes.byref(pos)))
+        if rc != 0:
+            raise RuntimeError(f"nexus_runtime_get_info failed rc={rc}")
+        return {
+            "vocab_size": int(c_cfg.vocab_size),
+            "hidden_dim": int(c_cfg.hidden_dim),
+            "inter_dim": int(c_cfg.inter_dim),
+            "num_layers": int(c_cfg.num_layers),
+            "num_heads": int(c_cfg.num_heads),
+            "num_kv_heads": int(c_cfg.num_kv_heads),
+            "head_dim": int(c_cfg.head_dim),
+            "max_seq_len": int(c_cfg.max_seq_len),
+            "rms_eps": float(c_cfg.rms_eps),
+            "rope_theta": float(c_cfg.rope_theta),
+            "kv_mode": int(c_cfg.kv_mode),
+            "pos": int(pos.value),
+        }
+
+    def reset_cache(self) -> None:
+        if self._handle and self._fn_reset is not None:
+            self._fn_reset(ctypes.c_void_p(self._handle))
+
+    def forward(
+        self,
+        token_ids: Sequence[int],
+        *,
+        pos_offset: int = 0,
+        update_kv: bool = True,
+        only_last_logits: bool = True,
+    ) -> np.ndarray:
+        if not self._handle or self._fn_forward is None:
+            raise RuntimeError("NativeDenseRuntime is closed")
+        ids = np.ascontiguousarray(token_ids, dtype=np.int32).ravel()
+        if ids.size == 0:
+            raise ValueError("token_ids must be non-empty")
+        vsz = self._vocab_size or int(self.get_info()["vocab_size"])
+        out_rows = 1 if only_last_logits else int(ids.size)
+        out = np.empty((out_rows, vsz), dtype=np.float32)
+        rc = int(
+            self._fn_forward(
+                ctypes.c_void_p(self._handle),
+                ids.ctypes.data,
+                int(ids.size),
+                int(pos_offset),
+                1 if update_kv else 0,
+                1 if only_last_logits else 0,
+                out.ctypes.data,
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nexus_runtime_forward_f32 failed rc={rc}")
+        return out
+
+    def generate(
+        self,
+        prompt_ids: Sequence[int],
+        *,
+        max_new_tokens: int = 16,
+        temperature: float = 0.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        min_p: float = 0.0,
+        repetition_penalty: float = 1.0,
+        eos_token_id: int = -1,
+        seed: int = 0,
+        enable_guard: bool = True,
+        enable_spec_ngram: bool = False,
+        max_draft_len: int = 4,
+    ) -> tuple[list[int], dict[str, Any]]:
+        if not self._handle or self._fn_generate is None:
+            raise RuntimeError("NativeDenseRuntime is closed")
+        ids = np.ascontiguousarray(prompt_ids, dtype=np.int32).ravel()
+        if ids.size == 0:
+            raise ValueError("prompt_ids must be non-empty")
+        n_new = max(0, int(max_new_tokens))
+        if n_new == 0:
+            return [], {
+                "prompt_tokens": int(ids.size),
+                "generated_tokens": 0,
+                "verify_calls": 0,
+                "accepted_draft_tokens": 0,
+                "guard_stopped": 0,
+                "prefill_ms": 0.0,
+                "decode_ms": 0.0,
+            }
+        params = _NexusGenerateParamsC(
+            max_new_tokens=n_new,
+            temperature=float(temperature),
+            top_k=max(0, int(top_k)),
+            top_p=float(top_p),
+            min_p=float(min_p),
+            repetition_penalty=float(repetition_penalty),
+            eos_token_id=int(eos_token_id),
+            seed=int(seed) & 0xFFFFFFFFFFFFFFFF,
+            enable_guard=1 if enable_guard else 0,
+            enable_spec_ngram=1 if enable_spec_ngram else 0,
+            max_draft_len=max(0, int(max_draft_len)),
+        )
+        out = np.empty(n_new, dtype=np.int32)
+        stats_c = _NexusGenerateStatsC()
+        rc = int(
+            self._fn_generate(
+                ctypes.c_void_p(self._handle),
+                ids.ctypes.data,
+                int(ids.size),
+                ctypes.byref(params),
+                out.ctypes.data,
+                n_new,
+                ctypes.byref(stats_c),
+            )
+        )
+        if rc < 0:
+            raise RuntimeError(f"nexus_runtime_generate_tokens failed rc={rc}")
+        stats = {
+            "prompt_tokens": int(stats_c.prompt_tokens),
+            "generated_tokens": int(stats_c.generated_tokens),
+            "verify_calls": int(stats_c.verify_calls),
+            "accepted_draft_tokens": int(stats_c.accepted_draft_tokens),
+            "guard_stopped": int(stats_c.guard_stopped),
+            "prefill_ms": float(stats_c.prefill_ms),
+            "decode_ms": float(stats_c.decode_ms),
+        }
+        return [int(x) for x in out[:rc].tolist()], stats
+
+    def close(self) -> None:
+        h = self._handle
+        if h:
+            self._handle = 0
+            if self._fn_destroy is not None:
+                self._fn_destroy(ctypes.c_void_p(h))
+
+    def __enter__(self) -> "NativeDenseRuntime":
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class NativeHybridRuntime:
+    """Standalone C++20 hybrid runtime (HC + DeltaNet + SparseIdx + MoE + PLE)."""
+
+    def __init__(
+        self,
+        handle: int,
+        lib: ctypes.CDLL,
+        hidden_dim: int,
+        vocab_size: int,
+        has_lm_head: bool,
+    ) -> None:
+        self._handle: int = int(handle)
+        self._lib: ctypes.CDLL = lib
+        self._hidden_dim: int = int(hidden_dim)
+        self._vocab_size: int = int(vocab_size)
+        self._has_lm_head: bool = bool(has_lm_head)
+        self._fn_destroy = getattr(lib, "nexus_hybrid_runtime_destroy", None)
+        self._fn_reset = getattr(lib, "nexus_hybrid_runtime_reset", None)
+        self._fn_forward = getattr(lib, "nexus_hybrid_runtime_forward_f32", None)
+
+    @classmethod
+    def create(
+        cls,
+        cfg: Mapping[str, Any],
+        embed: np.ndarray,
+        final_norm: np.ndarray,
+        lm_head: Any | None,
+        layers: Sequence[Mapping[str, Any]],
+    ) -> "NativeHybridRuntime":
+        lib = _get_core_lib()
+        fn = getattr(lib, "nexus_hybrid_runtime_create", None) if lib is not None else None
+        if lib is None or fn is None:
+            raise RuntimeError("nexus_hybrid_runtime_create is unavailable")
+        if not layers:
+            raise ValueError("layers must be non-empty")
+        keep: list[Any] = []
+        c_cfg = _NexusHybridConfigC(
+            vocab_size=int(cfg["vocab_size"]),
+            hidden_dim=int(cfg["hidden_dim"]),
+            num_layers=int(cfg.get("num_layers", len(layers))),
+            num_heads=int(cfg["num_heads"]),
+            num_kv_heads=int(cfg["num_kv_heads"]),
+            head_dim=int(cfg["head_dim"]),
+            hc_streams=max(1, int(cfg.get("hc_streams", 1))),
+            max_seq_len=int(cfg.get("max_seq_len", 512)),
+            rms_eps=float(cfg.get("rms_eps", 1e-5)),
+            rope_theta=float(cfg.get("rope_theta", 10000.0)),
+        )
+        emb_c = _ensure_f32_c(embed)
+        fn_c = _ensure_f32_c(final_norm)
+        keep.extend((emb_c, fn_c))
+        lm_ptr = None
+        if lm_head is not None:
+            lm_view = _build_weight_view_c(lm_head, keep)
+            keep.append(lm_view)
+            lm_ptr = ctypes.byref(lm_view)
+        layer_arr = (_NexusHybridLayerDescC * len(layers))()
+        for i, ld in enumerate(layers):
+            desc = layer_arr[i]
+            desc.layer_kind = int(ld.get("layer_kind", 0))
+            desc.attn_norm = _keep_f32_ptr(ld.get("attn_norm"), keep)
+            desc.ffn_norm = _keep_f32_ptr(ld.get("ffn_norm"), keep)
+            desc.hc_attn_alpha = _keep_f32_ptr(ld.get("hc_attn_alpha"), keep)
+            desc.hc_attn_beta = _keep_f32_ptr(ld.get("hc_attn_beta"), keep)
+            desc.hc_attn_hres = _keep_f32_ptr(ld.get("hc_attn_hres"), keep)
+            desc.hc_ffn_alpha = _keep_f32_ptr(ld.get("hc_ffn_alpha"), keep)
+            desc.hc_ffn_beta = _keep_f32_ptr(ld.get("hc_ffn_beta"), keep)
+            desc.hc_ffn_hres = _keep_f32_ptr(ld.get("hc_ffn_hres"), keep)
+            if desc.layer_kind == 1:
+                desc.dn_heads = int(ld["dn_heads"])
+                desc.dn_dk = int(ld["dn_dk"])
+                desc.dn_dv = int(ld["dn_dv"])
+                conv_w_arr = ld.get("dn_conv_w_ptr")
+                if conv_w_arr is None:
+                    conv_w_arr = ld.get("dn_conv_w_arr")
+                cw_val = int(ld.get("dn_conv_w", 0))
+                if cw_val == 0 and conv_w_arr is not None:
+                    cw_val = int(np.asarray(conv_w_arr).shape[-1])
+                desc.dn_conv_w = cw_val
+                desc.dn_w_fused = _keep_f32_ptr(ld["dn_w_fused"], keep)
+                desc.dn_conv_w_ptr = _keep_f32_ptr(conv_w_arr, keep)
+                desc.dn_a_log = _keep_f32_ptr(ld.get("dn_a_log"), keep)
+                desc.dn_dt_bias = _keep_f32_ptr(ld.get("dn_dt_bias"), keep)
+                desc.dn_norm_w = _keep_f32_ptr(ld.get("dn_norm_w"), keep)
+                desc.dn_w_out = _keep_f32_ptr(ld["dn_w_out"], keep)
+            else:
+                desc.w_q = _build_weight_view_c(ld["w_q"], keep)
+                desc.w_k = _build_weight_view_c(ld["w_k"], keep)
+                desc.w_v = _build_weight_view_c(ld["w_v"], keep)
+                desc.w_o = _build_weight_view_c(ld["w_o"], keep)
+                desc.n_idx_heads = int(ld.get("n_idx_heads", 0))
+                desc.idx_dim = int(ld.get("idx_dim", 0))
+                desc.budget_k = int(ld.get("budget_k", 0))
+                desc.sink_tokens = int(ld.get("sink_tokens", 0))
+                desc.local_window = int(ld.get("local_window", 0))
+                desc.w_q_idx = _keep_f32_ptr(ld.get("w_q_idx"), keep)
+                desc.w_k_idx = _keep_f32_ptr(ld.get("w_k_idx"), keep)
+                desc.w_idx = _keep_f32_ptr(ld.get("w_idx"), keep)
+            n_exp = int(ld.get("moe_num_experts", 0))
+            if n_exp > 0:
+                moe_wg = _ensure_f32_c(np.asarray(ld["moe_w_gate"]))
+                moe_wu = _ensure_f32_c(np.asarray(ld["moe_w_up"]))
+                moe_wd = _ensure_f32_c(np.asarray(ld["moe_w_down"]))
+                moe_wr = _ensure_f32_c(np.asarray(ld["moe_w_router"]))
+                keep.extend((moe_wr, moe_wg, moe_wu, moe_wd))
+                desc.moe_num_experts = n_exp
+                desc.moe_top_k = int(ld.get("moe_top_k", 1))
+                desc.moe_inter_dim = int(ld.get("moe_inter_dim", moe_wg.shape[1] if moe_wg.ndim >= 2 else 0))
+                desc.moe_norm_topk = 1 if ld.get("moe_norm_topk", True) else 0
+                desc.moe_w_router = int(moe_wr.ctypes.data)
+                desc.moe_w_gate = int(moe_wg.ctypes.data)
+                desc.moe_w_up = int(moe_wu.ctypes.data)
+                desc.moe_w_down = int(moe_wd.ctypes.data)
+                sh_g = ld.get("moe_sh_gate")
+                sh_u = ld.get("moe_sh_up")
+                sh_d = ld.get("moe_sh_down")
+                if sh_g is not None and sh_u is not None and sh_d is not None:
+                    sg_c = _ensure_f32_c(np.asarray(sh_g))
+                    su_c = _ensure_f32_c(np.asarray(sh_u))
+                    sd_c = _ensure_f32_c(np.asarray(sh_d))
+                    keep.extend((sg_c, su_c, sd_c))
+                    desc.moe_shared_inter = int(ld.get("moe_shared_inter", sg_c.shape[0]))
+                    desc.moe_sh_gate = int(sg_c.ctypes.data)
+                    desc.moe_sh_up = int(su_c.ctypes.data)
+                    desc.moe_sh_down = int(sd_c.ctypes.data)
+            else:
+                desc.w_gate = _build_weight_view_c(ld["w_gate"], keep)
+                desc.w_up = _build_weight_view_c(ld["w_up"], keep)
+                desc.w_down = _build_weight_view_c(ld["w_down"], keep)
+            p_dim = int(ld.get("ple_dim", 0))
+            if p_dim > 0 and ld.get("ple_gate") is not None and ld.get("ple_proj") is not None:
+                desc.ple_dim = p_dim
+                desc.ple_gate = _keep_f32_ptr(ld["ple_gate"], keep)
+                desc.ple_proj = _keep_f32_ptr(ld["ple_proj"], keep)
+                desc.ple_norm = _keep_f32_ptr(ld.get("ple_norm"), keep)
+        h = fn(
+            ctypes.byref(c_cfg),
+            emb_c.ctypes.data,
+            fn_c.ctypes.data,
+            lm_ptr,
+            layer_arr,
+            len(layers),
+        )
+        if not h:
+            raise RuntimeError("nexus_hybrid_runtime_create failed")
+        return cls(
+            int(h),
+            lib,
+            int(c_cfg.hidden_dim),
+            int(c_cfg.vocab_size),
+            lm_ptr is not None,
+        )
+
+    def reset(self) -> None:
+        if self._handle and self._fn_reset is not None:
+            self._fn_reset(ctypes.c_void_p(self._handle))
+
+    def forward(
+        self,
+        token_ids: Sequence[int],
+        *,
+        pos_offset: int = 0,
+        update_state: bool = True,
+        ple_rows: np.ndarray | None = None,
+        ple_dim: int = 0,
+        ple_num_layers: int = 0,
+        return_logits: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        if not self._handle or self._fn_forward is None:
+            raise RuntimeError("NativeHybridRuntime is closed")
+        if return_logits and not self._has_lm_head:
+            raise ValueError("return_logits=True requires lm_head at runtime creation")
+        ids = np.ascontiguousarray(token_ids, dtype=np.int32).ravel()
+        T = int(ids.size)
+        if T == 0:
+            raise ValueError("token_ids must be non-empty")
+        ple_arr: Optional[np.ndarray] = None
+        ple_stride = 0
+        eff_ple_dim = int(ple_dim)
+        if ple_rows is not None:
+            ple_arr = _ensure_f32_c(ple_rows)
+            if ple_arr.ndim == 1:
+                ple_arr = ple_arr.reshape(T, -1)
+            ple_stride = int(ple_arr.shape[1])
+            if eff_ple_dim <= 0:
+                eff_ple_dim = ple_stride
+        hidden = np.empty((T, self._hidden_dim), dtype=np.float32)
+        logits = np.empty((T, self._vocab_size), dtype=np.float32) if return_logits else None
+        rc = int(
+            self._fn_forward(
+                ctypes.c_void_p(self._handle),
+                ids.ctypes.data,
+                T,
+                int(pos_offset),
+                1 if update_state else 0,
+                ple_arr.ctypes.data if ple_arr is not None else 0,
+                ple_stride,
+                eff_ple_dim,
+                int(ple_num_layers),
+                hidden.ctypes.data,
+                logits.ctypes.data if logits is not None else 0,
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nexus_hybrid_runtime_forward_f32 failed rc={rc}")
+        return hidden, logits
+
+    def close(self) -> None:
+        h = self._handle
+        if h:
+            self._handle = 0
+            if self._fn_destroy is not None:
+                self._fn_destroy(ctypes.c_void_p(h))
+
+    def __enter__(self) -> "NativeHybridRuntime":
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def runtime_elastic_wave_f32(
+    streamer: Any,
+    layers_meta: Sequence[Mapping[str, Any]],
+    x_in_f32: np.ndarray,
+    final_norm_f32: np.ndarray,
+    *,
+    hidden_dim: int,
+    inter_dim: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    rms_eps: float = 1e-5,
+    rope_theta: float = 10000.0,
+) -> np.ndarray:
+    """Run an elastic NXLS wave directly in C++20 over a live `NativeLayerStreamer`."""
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_runtime_elastic_wave_f32", None) if lib is not None else None
+    if lib is None or fn is None:
+        raise RuntimeError("nexus_runtime_elastic_wave_f32 is unavailable")
+    raw_h = 0
+    if isinstance(streamer, ctypes.c_void_p):
+        raw_h = int(streamer.value or 0)
+    elif isinstance(streamer, int):
+        raw_h = streamer
+    elif hasattr(streamer, "_native_handle") and streamer._native_handle:
+        raw_h = int(streamer._native_handle)
+    elif hasattr(streamer, "_h") and streamer._h:
+        raw_h = int(streamer._h)
+    elif hasattr(streamer, "handle") and streamer.handle:
+        raw_h = int(streamer.handle)
+    if not raw_h:
+        raise ValueError("streamer does not expose a live native handle")
+    if not layers_meta:
+        raise ValueError("layers_meta must be non-empty")
+    x_in = _ensure_f32_c(x_in_f32)
+    if x_in.ndim != 2 or int(x_in.shape[1]) != int(hidden_dim):
+        raise ValueError(f"Expected x_in_f32 shape [M, {hidden_dim}], got {x_in.shape}")
+    fn_arr = _ensure_f32_c(final_norm_f32)
+    M = int(x_in.shape[0])
+    keep: list[Any] = [x_in, fn_arr]
+    meta_arr = (_NexusElasticLayerMetaC * len(layers_meta))()
+    for i, lm in enumerate(layers_meta):
+        d = meta_arr[i]
+        d.record_id = int(lm["record_id"])
+        d.qtype = int(lm["qtype"])
+        d.qkv_off = int(lm["qkv_off"])
+        d.qkv_bytes = int(lm["qkv_bytes"])
+        d.qkv_rows = int(lm["qkv_rows"])
+        d.qkv_cols = int(lm["qkv_cols"])
+        d.o_off = int(lm["o_off"])
+        d.o_bytes = int(lm["o_bytes"])
+        d.o_rows = int(lm["o_rows"])
+        d.o_cols = int(lm["o_cols"])
+        d.gate_off = int(lm["gate_off"])
+        d.gate_bytes = int(lm["gate_bytes"])
+        d.gate_rows = int(lm["gate_rows"])
+        d.gate_cols = int(lm["gate_cols"])
+        d.up_off = int(lm["up_off"])
+        d.up_bytes = int(lm["up_bytes"])
+        d.up_rows = int(lm["up_rows"])
+        d.up_cols = int(lm["up_cols"])
+        d.down_off = int(lm["down_off"])
+        d.down_bytes = int(lm["down_bytes"])
+        d.down_rows = int(lm["down_rows"])
+        d.down_cols = int(lm["down_cols"])
+        d.attn_norm = _keep_f32_ptr(lm["attn_norm"], keep)
+        d.ffn_norm = _keep_f32_ptr(lm["ffn_norm"], keep)
+    out = np.empty((M, int(hidden_dim)), dtype=np.float32)
+    rc = int(
+        fn(
+            ctypes.c_void_p(raw_h),
+            meta_arr,
+            len(layers_meta),
+            M,
+            int(hidden_dim),
+            int(inter_dim),
+            int(num_heads),
+            int(num_kv_heads),
+            int(head_dim),
+            float(rms_eps),
+            float(rope_theta),
+            x_in.ctypes.data,
+            fn_arr.ctypes.data,
+            out.ctypes.data,
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"nexus_runtime_elastic_wave_f32 failed rc={rc}")
+    return out
+
+
+def cloud_gpu_transformer_generate_greedy(
+    cloud_handle: int | ctypes.c_void_p | Any,
+    layers_desc: Any,
+    ws_desc: Any,
+    d_embed_f32_buf: int,
+    prompt_ids: Sequence[int],
+    max_new_tokens: int,
+    eos_id: int = -1,
+) -> list[int]:
+    """Run GPU-resident greedy decode via `nexus_gpu_transformer_generate_greedy`."""
+    lib = _get_cloud_lib()
+    fn = getattr(lib, "nexus_gpu_transformer_generate_greedy", None) if lib is not None else None
+    if lib is None or fn is None:
+        raise RuntimeError("nexus_gpu_transformer_generate_greedy is unavailable")
+    if isinstance(cloud_handle, ctypes.c_void_p):
+        raw_h = int(cloud_handle.value or 0)
+    elif isinstance(cloud_handle, int):
+        raw_h = cloud_handle
+    elif hasattr(cloud_handle, "_handle"):
+        h_attr = cloud_handle._handle
+        raw_h = int(h_attr.value or 0) if isinstance(h_attr, ctypes.c_void_p) else int(h_attr or 0)
+    else:
+        raw_h = 0
+    if not raw_h:
+        raise ValueError("Invalid cloud_handle")
+    n_new = max(0, int(max_new_tokens))
+    if n_new == 0:
+        return []
+    ids = np.ascontiguousarray(prompt_ids, dtype=np.int32).ravel()
+    if ids.size == 0:
+        raise ValueError("prompt_ids must be non-empty")
+    if isinstance(layers_desc, ctypes.Array):
+        l_arr = layers_desc
+        n_layers = len(l_arr)
+    else:
+        l_seq = list(layers_desc)
+        n_layers = len(l_seq)
+        l_arr = (NexusGpuTransformerLayerDescC * n_layers)(*l_seq)
+    out = np.empty(n_new, dtype=np.int32)
+    out_n = ctypes.c_uint32(0)
+    ok = int(
+        fn(
+            ctypes.c_void_p(raw_h),
+            ctypes.byref(l_arr),
+            n_layers,
+            ctypes.byref(ws_desc),
+            int(d_embed_f32_buf),
+            ids.ctypes.data,
+            int(ids.size),
+            n_new,
+            int(eos_id),
+            out.ctypes.data,
+            ctypes.byref(out_n),
+        )
+    )
+    if ok != 1:
+        raise RuntimeError("nexus_gpu_transformer_generate_greedy failed")
+    return [int(x) for x in out[: int(out_n.value)].tolist()]

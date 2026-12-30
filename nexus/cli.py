@@ -1,15 +1,16 @@
-"""NEXUS v32.0 AETHER Command-Line Interface.
+"""NEXUS v49.0 SOVEREIGN Command-Line Interface.
 
 Subcommands:
   info                  Print runtime, ISA, and native library status.
   inspect <path>        Safely inspect a GGUF, Safetensors, ONNX, or PT checkpoint.
+  run <model_path>      Run standalone native C++20 inference (zero external engine).
   bench                 Run synthetic native/KV/speculative micro-benchmarks.
   plan                  Estimate multi-tier placement via OmniPlanner.
   pack                  Pack safetensors/random weights into a GGUF v3 file.
   serve [--model <p>]   Launch HTTP/OpenAI-compatible server (via nexus.api).
   studio [--model <p>]  Launch server with embedded Studio UI (optional browser/preset).
   quant-compare         Run live 9-format NXQ/GGML/BF16 quantization benchmark.
-  refutation            Run live 8-proof Ceiling-Breaker refutation suite.
+  refutation            Run live 10-proof Ceiling-Breaker refutation suite.
   worker [args...]      Launch cloud fabric worker node (via nexus.cloud).
   cloud-demo            Run local multi-tier coordinator/fabric demo.
   nexter-audit          Audit optional `nexus.nexter` control-plane & vault state.
@@ -497,6 +498,20 @@ def _cmd_refutation(args: argparse.Namespace) -> None:
                 hl = f"geomean={p.get('geomean_speedup_x', 0.0):.2f}x (" + ", ".join(
                     f"{k.split('_')[0]}={v['speedup_x']:.1f}x" for k, v in ks.items()
                 ) + ")"
+            elif key == "sovereign_native_runtime":
+                hl = (
+                    f"{p.get('speedup_x', 0.0):.2f}x ({p.get('native_ms', 0.0):.2f} vs "
+                    f"{p.get('python_ms', 0.0):.2f}ms), err={p.get('max_abs_err', 0.0):.2e}, "
+                    f"hyb={p.get('hybrid_max_abs_err', 0.0):.2e}, tok={p.get('tokenizer_roundtrip_ok')}, "
+                    f"KL={p.get('kl_divergence', 0.0):.1f}, legacy_abs={p.get('legacy_wrapper_absent')}"
+                )
+            elif key == "gpu_resident_zero_pcie":
+                hl = (
+                    f"mode={p.get('mode', '--')}, match={p.get('exact_match_rate', 0.0):.3f}, "
+                    f"spill={p.get('max_spill', -1)}, vram_after={p.get('vram_after_mb', -1)}MB"
+                )
+                if p.get("speedup_x") is not None:
+                    hl += f", {p.get('speedup_x', 0.0):.2f}x"
             else:
                 hl = ""
             lines.append(f"{key:24s} | {st:>6s} | {ms:8.2f} | {hl}")
@@ -505,6 +520,312 @@ def _cmd_refutation(args: argparse.Namespace) -> None:
         print(json.dumps(result, indent=2))
     if not result["all_passed"]:
         sys.exit(1)
+
+
+def _cmd_run(args: argparse.Namespace) -> None:
+    """Standalone native C++20 inference (`nexus run`), zero external engine."""
+    import ctypes
+    from . import native_ffi as _ffi
+
+    model_path = Path(args.model_path).expanduser().resolve(strict=False)
+    if not model_path.is_file():
+        print(json.dumps({"ok": False, "error": f"Model file not found: {model_path}"}, indent=2))
+        sys.exit(1)
+
+    kv_mode_map = {"fp32": 0, "nxq4": 1, "nxq2_e8": 2}
+    kv_mode_str = str(args.kv_mode).lower()
+    kv_mode_id = kv_mode_map[kv_mode_str]
+    max_seq_len = max(16, int(args.max_seq_len))
+    max_new = max(1, int(args.max_tokens))
+    prompt = str(args.prompt)
+    temperature = float(args.temperature)
+    spec_ngram = bool(args.spec_ngram)
+    max_draft_len = max(1, min(8, int(args.max_draft_len)))
+    enable_guard = not bool(args.no_guard)
+
+    rt_cls = getattr(_ffi, "NativeDenseRuntime", None)
+    tok_cls = getattr(_ffi, "NativeTokenizer", None)
+
+    def _finish(
+        text_out: str,
+        gen_ids: list[int],
+        prompt_count: int,
+        prefill_ms: float,
+        decode_ms: float,
+        verify_calls: int,
+        accepted_draft: int,
+        guard_stopped: int,
+        backend_label: str,
+    ) -> None:
+        tok_s = (float(len(gen_ids)) * 1000.0 / decode_ms) if decode_ms > 0.0 else 0.0
+        payload = {
+            "ok": True,
+            "version": __version__,
+            "codename": CODENAME,
+            "backend": backend_label,
+            "model": str(model_path),
+            "kv_mode": kv_mode_str,
+            "prompt_tokens": int(prompt_count),
+            "generated_tokens": int(len(gen_ids)),
+            "text": text_out,
+            "token_ids": gen_ids,
+            "prefill_ms": round(prefill_ms, 3),
+            "decode_ms": round(decode_ms, 3),
+            "tok_per_s": round(tok_s, 2),
+            "verify_calls": int(verify_calls),
+            "accepted_draft_tokens": int(accepted_draft),
+            "guard_stopped": int(guard_stopped),
+            "spec_ngram": spec_ngram,
+        }
+        if args.as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            sys.stdout.write(text_out)
+            if not text_out.endswith("\n"):
+                sys.stdout.write("\n")
+            sys.stderr.write(
+                f"[{VERSION_LABEL}] backend={backend_label} kv={kv_mode_str} "
+                f"prompt={prompt_count} gen={len(gen_ids)} prefill={prefill_ms:.2f}ms "
+                f"decode={decode_ms:.2f}ms ({tok_s:.2f} tok/s) verify={verify_calls} "
+                f"accepted={accepted_draft} guard_stopped={guard_stopped}\n"
+            )
+
+    # Prefer high-level native_ffi wrappers when available
+    if (
+        bool(getattr(_ffi, "native_available", False))
+        and rt_cls is not None
+        and tok_cls is not None
+        and hasattr(rt_cls, "from_gguf")
+        and hasattr(tok_cls, "from_gguf")
+    ):
+        tok_obj: Any = None
+        rt_obj: Any = None
+        try:
+            tok_obj = tok_cls.from_gguf(str(model_path))
+            rt_obj = rt_cls.from_gguf(str(model_path), max_seq_len=max_seq_len, kv_mode=kv_mode_id)
+            if hasattr(tok_obj, "encode") and hasattr(tok_obj, "decode") and hasattr(rt_obj, "generate"):
+                p_ids = list(tok_obj.encode(prompt, add_bos=True, add_eos=False))
+                eos_id = int(getattr(tok_obj, "eos_id", -1))
+                out_res = rt_obj.generate(
+                    p_ids,
+                    max_new_tokens=max_new,
+                    temperature=temperature,
+                    top_k=int(args.top_k),
+                    top_p=float(args.top_p),
+                    min_p=float(args.min_p),
+                    repetition_penalty=float(args.repetition_penalty),
+                    eos_token_id=eos_id,
+                    seed=int(args.seed),
+                    enable_guard=enable_guard,
+                    enable_spec_ngram=spec_ngram,
+                    max_draft_len=max_draft_len,
+                )
+                if isinstance(out_res, tuple) and len(out_res) == 2:
+                    gen_ids_raw, st_obj = out_res
+                    st = st_obj if isinstance(st_obj, dict) else getattr(st_obj, "__dict__", {})
+                elif isinstance(out_res, dict):
+                    gen_ids_raw = out_res.get("tokens", out_res.get("token_ids", []))
+                    st = out_res.get("stats", out_res)
+                else:
+                    gen_ids_raw = list(out_res)
+                    st = {}
+                gen_ids = [int(t) for t in gen_ids_raw]
+                text_out = str(tok_obj.decode(gen_ids, skip_special=True))
+                _finish(
+                    text_out,
+                    gen_ids,
+                    len(p_ids),
+                    float(st.get("prefill_ms", 0.0)),
+                    float(st.get("decode_ms", 0.0)),
+                    int(st.get("verify_calls", 0)),
+                    int(st.get("accepted_draft_tokens", 0)),
+                    int(st.get("guard_stopped", 0)),
+                    "NativeDenseRuntime",
+                )
+                return
+        except (TypeError, AttributeError):
+            pass
+        finally:
+            if rt_obj is not None and hasattr(rt_obj, "close"):
+                rt_obj.close()
+            if tok_obj is not None and hasattr(tok_obj, "close"):
+                tok_obj.close()
+
+    # Direct C-ABI fallback via nexus_core shared library
+    core_path = core_lib_path()
+    if not core_path:
+        print(json.dumps({"ok": False, "error": "Native nexus_core library unavailable"}, indent=2))
+        sys.exit(1)
+
+    class _GenParamsC(ctypes.Structure):
+        _fields_ = [
+            ("max_new_tokens", ctypes.c_uint32),
+            ("temperature", ctypes.c_float),
+            ("top_k", ctypes.c_uint32),
+            ("top_p", ctypes.c_float),
+            ("min_p", ctypes.c_float),
+            ("repetition_penalty", ctypes.c_float),
+            ("eos_token_id", ctypes.c_int32),
+            ("seed", ctypes.c_uint64),
+            ("enable_guard", ctypes.c_int32),
+            ("enable_spec_ngram", ctypes.c_int32),
+            ("max_draft_len", ctypes.c_uint32),
+        ]
+
+    class _GenStatsC(ctypes.Structure):
+        _fields_ = [
+            ("prompt_tokens", ctypes.c_uint32),
+            ("generated_tokens", ctypes.c_uint32),
+            ("verify_calls", ctypes.c_uint32),
+            ("accepted_draft_tokens", ctypes.c_uint32),
+            ("guard_stopped", ctypes.c_uint32),
+            ("prefill_ms", ctypes.c_double),
+            ("decode_ms", ctypes.c_double),
+        ]
+
+    try:
+        lib = ctypes.CDLL(str(core_path))
+    except OSError as exc:
+        print(json.dumps({"ok": False, "error": f"Failed to load nexus_core: {exc}"}, indent=2))
+        sys.exit(1)
+
+    req_syms = (
+        "nexus_tokenizer_load_gguf",
+        "nexus_tokenizer_destroy",
+        "nexus_tokenizer_special_ids",
+        "nexus_tokenizer_encode",
+        "nexus_tokenizer_decode",
+        "nexus_runtime_load_gguf",
+        "nexus_runtime_destroy",
+        "nexus_runtime_generate_tokens",
+    )
+    if any(not hasattr(lib, s) for s in req_syms):
+        print(json.dumps({"ok": False, "error": "Loaded nexus_core lacks v49 runtime/tokenizer symbols"}, indent=2))
+        sys.exit(1)
+
+    c_tok_load = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_char_p)(("nexus_tokenizer_load_gguf", lib))
+    c_tok_free = ctypes.CFUNCTYPE(None, ctypes.c_void_p)(("nexus_tokenizer_destroy", lib))
+    c_tok_sp = ctypes.CFUNCTYPE(
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+    )(("nexus_tokenizer_special_ids", lib))
+    c_tok_enc = ctypes.CFUNCTYPE(
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    )(("nexus_tokenizer_encode", lib))
+    c_tok_dec = ctypes.CFUNCTYPE(
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    )(("nexus_tokenizer_decode", lib))
+    c_rt_load = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_int32)(
+        ("nexus_runtime_load_gguf", lib)
+    )
+    c_rt_free = ctypes.CFUNCTYPE(None, ctypes.c_void_p)(("nexus_runtime_destroy", lib))
+    c_rt_gen = ctypes.CFUNCTYPE(
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.POINTER(_GenParamsC),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.POINTER(_GenStatsC),
+    )(("nexus_runtime_generate_tokens", lib))
+
+    path_b = str(model_path).encode("utf-8")
+    tok_h = c_tok_load(path_b)
+    if not tok_h:
+        print(json.dumps({"ok": False, "error": f"nexus_tokenizer_load_gguf failed for {model_path}"}, indent=2))
+        sys.exit(1)
+    rt_h = None
+    try:
+        bos_id, eos_id, unk_id, pad_id = (
+            ctypes.c_int32(-1),
+            ctypes.c_int32(-1),
+            ctypes.c_int32(-1),
+            ctypes.c_int32(-1),
+        )
+        c_tok_sp(tok_h, ctypes.byref(bos_id), ctypes.byref(eos_id), ctypes.byref(unk_id), ctypes.byref(pad_id))
+        rt_h = c_rt_load(path_b, max_seq_len, kv_mode_id)
+        if not rt_h:
+            print(json.dumps({"ok": False, "error": f"nexus_runtime_load_gguf failed for {model_path}"}, indent=2))
+            sys.exit(1)
+
+        prompt_b = prompt.encode("utf-8")
+        need_p = ctypes.c_uint32(0)
+        rc_enc_sz = int(c_tok_enc(tok_h, prompt_b, len(prompt_b), 1 if bos_id.value >= 0 else 0, 0, None, 0, ctypes.byref(need_p)))
+        if rc_enc_sz != 0 or need_p.value == 0:
+            print(json.dumps({"ok": False, "error": f"Prompt encoding failed (rc={rc_enc_sz}, len={need_p.value})"}, indent=2))
+            sys.exit(1)
+        p_buf = (ctypes.c_int32 * int(need_p.value))()
+        got_p = ctypes.c_uint32(0)
+        if int(c_tok_enc(tok_h, prompt_b, len(prompt_b), 1 if bos_id.value >= 0 else 0, 0, p_buf, need_p.value, ctypes.byref(got_p))) != 0:
+            print(json.dumps({"ok": False, "error": "Prompt encoding failed"}, indent=2))
+            sys.exit(1)
+
+        params = _GenParamsC(
+            max_new_tokens=max_new,
+            temperature=temperature,
+            top_k=max(0, int(args.top_k)),
+            top_p=float(args.top_p),
+            min_p=float(args.min_p),
+            repetition_penalty=float(args.repetition_penalty),
+            eos_token_id=int(eos_id.value),
+            seed=int(args.seed) & 0xFFFFFFFFFFFFFFFF,
+            enable_guard=1 if enable_guard else 0,
+            enable_spec_ngram=1 if spec_ngram else 0,
+            max_draft_len=max_draft_len,
+        )
+        out_buf = (ctypes.c_int32 * max_new)()
+        stats = _GenStatsC()
+        n_gen = int(c_rt_gen(rt_h, p_buf, got_p.value, ctypes.byref(params), out_buf, max_new, ctypes.byref(stats)))
+        if n_gen < 0:
+            print(json.dumps({"ok": False, "error": f"nexus_runtime_generate_tokens failed rc={n_gen}"}, indent=2))
+            sys.exit(1)
+
+        gen_ids = [int(out_buf[i]) for i in range(n_gen)]
+        text_out = ""
+        if n_gen > 0:
+            need_txt = ctypes.c_uint32(0)
+            c_tok_dec(tok_h, out_buf, n_gen, 1, None, 0, ctypes.byref(need_txt))
+            if need_txt.value > 0:
+                txt_buf = ctypes.create_string_buffer(int(need_txt.value) + 1)
+                got_txt = ctypes.c_uint32(0)
+                if int(c_tok_dec(tok_h, out_buf, n_gen, 1, txt_buf, need_txt.value, ctypes.byref(got_txt))) == 0:
+                    text_out = txt_buf.raw[: int(got_txt.value)].decode("utf-8", errors="replace")
+
+        _finish(
+            text_out,
+            gen_ids,
+            int(stats.prompt_tokens or got_p.value),
+            float(stats.prefill_ms),
+            float(stats.decode_ms),
+            int(stats.verify_calls),
+            int(stats.accepted_draft_tokens),
+            int(stats.guard_stopped),
+            "nexus_core_c_abi",
+        )
+    finally:
+        if rt_h:
+            c_rt_free(rt_h)
+        c_tok_free(tok_h)
 
 
 def _add_server_args(p: argparse.ArgumentParser) -> None:
@@ -754,6 +1075,23 @@ def main(argv: list[str] | None = None) -> None:
     p_ins = sub.add_parser("inspect", help="Inspect model checkpoint without full RAM load")
     p_ins.add_argument("path")
 
+    p_run = sub.add_parser("run", help="Run standalone native C++20 inference on a GGUF model")
+    p_run.add_argument("model_path", help="Path to local .gguf model file")
+    p_run.add_argument("--prompt", default="", help="Prompt text")
+    p_run.add_argument("--max-tokens", type=int, default=64)
+    p_run.add_argument("--temperature", type=float, default=0.0)
+    p_run.add_argument("--top-k", type=int, default=0)
+    p_run.add_argument("--top-p", type=float, default=1.0)
+    p_run.add_argument("--min-p", type=float, default=0.0)
+    p_run.add_argument("--repetition-penalty", type=float, default=1.0)
+    p_run.add_argument("--max-seq-len", type=int, default=2048)
+    p_run.add_argument("--seed", type=int, default=0)
+    p_run.add_argument("--spec-ngram", action="store_true", help="Enable exact KL=0 inline N-gram speculative decode")
+    p_run.add_argument("--max-draft-len", type=int, default=4)
+    p_run.add_argument("--no-guard", action="store_true", help="Disable DegenerationGuard")
+    p_run.add_argument("--kv-mode", default="fp32", choices=["fp32", "nxq4", "nxq2_e8"])
+    p_run.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output with stats")
+
     p_b = sub.add_parser("bench", help="Run micro-benchmarks")
     p_b.add_argument("--rows", type=int, default=256)
     p_b.add_argument("--cols", type=int, default=256)
@@ -797,10 +1135,10 @@ def main(argv: list[str] | None = None) -> None:
     p_qc.add_argument("--iters", type=int, default=3)
     p_qc.add_argument("--format", default="json", choices=["json", "table"])
 
-    p_rf = sub.add_parser("refutation", help="Run live 8-proof Ceiling-Breaker refutation suite")
+    p_rf = sub.add_parser("refutation", help="Run live 10-proof Ceiling-Breaker refutation suite")
     p_rf.add_argument("--seed", type=int, default=46)
     p_rf.add_argument("--full", action="store_true", help="Run full-size proofs instead of quick mode")
-    p_rf.add_argument("--proofs", default="", help="Comma-separated proof IDs (default: all 8)")
+    p_rf.add_argument("--proofs", default="", help="Comma-separated proof IDs (default: all 10)")
     p_rf.add_argument("--format", default="json", choices=["json", "table"])
 
     sub.add_parser("worker", help="Launch cloud fabric worker")
@@ -825,6 +1163,8 @@ def main(argv: list[str] | None = None) -> None:
         _cmd_info()
     elif args.cmd == "inspect":
         _cmd_inspect(args.path)
+    elif args.cmd == "run":
+        _cmd_run(args)
     elif args.cmd == "bench":
         _cmd_bench(args)
     elif args.cmd == "plan":

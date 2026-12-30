@@ -1,14 +1,16 @@
-# NEXUS v35.0 QUASAR — Android ARM64 Build
+# NEXUS v49.0 SOVEREIGN — Android ARM64 Build
 
-Cross-compiles `nexus_core` (6 native TUs: `nexus_xplane.cpp`,
-`nexus_quant_kernels.cpp`, `nexus_kv_kernels.cpp`, `nexus_nexter.cpp`,
-`nexus_guard.cpp`, `nexus_ggml_bridge.cpp`) — including bit-exact BF16-X4/X6/X8/X12,
-quantized GGML `Q4_0`/`Q8_0`/`Q4_K`/`IQ4_XS` + `T-MAC Q2_0`, dynamic activation-sparse
-SwiGLU FFN, NEXUS-HEAD exact Top-K, NEXUS-ATTN-CERT KV-page pruning, ISA-adaptive `NXAR v6`/`v7`
-(`0xF9` gather-free 4 KiB L1D `tANS-10b` default on ARM64),
-`DegenerationGuard`, big.LITTLE core affinity (`NEXUS_CORE_POLICY_AUTO`),
-`ggml`/`llama.cpp` bridge hooks (incl. `ggml_nexus_try_sparse_ffn_q4_0`), and header-only GGUF v2/v3 reader — for `arm64-v8a`
-with `armv8.2-a+dotprod+fp16`.
+Cross-compiles standalone `nexus_core` (`17` base native TUs + optional `I8MM` ISA TU = `nexus_xplane.cpp`,
+`nexus_quant_kernels.cpp`, `nexus_kv_kernels.cpp`, `nexus_nexter.cpp`, `nexus_guard.cpp`,
+`nexus_ggml_bridge.cpp`, `nexus_sam.cpp`, `nexus_vision.cpp`, `nexus_moe_hypervisor.cpp`,
+`nexus_ssm_spec.cpp`, `nexus_layer_streamer.cpp`, `nexus_hybrid_kernels.cpp`, `nexus_nxq_kernels.cpp`,
+`nexus_lattice_kernels.cpp`, `nexus_fused_nxq.cpp`, `nexus_tokenizer.cpp`, `nexus_runtime.cpp`) —
+including the 100% standalone C++20 `NexusRuntime` (dense & hybrid) and `NexusTokenizer`
+(BPE / Byte-BPE / Unigram), direct `.gguf` v2/v3 loading, bit-exact BF16-X4/X6/X8/X12,
+GGML-format quantized `Q4_0`/`Q8_0`/`Q4_K`/`IQ4_XS`/`NXQ4_H`/`NXQ2_H`/`NXQ2_E8`/`NXQ_MIX` + `T-MAC Q2_0`,
+dynamic activation-sparse SwiGLU FFN, NEXUS-HEAD exact Top-K, Parseval KV-page attention,
+ISA-adaptive `NXAR v6`–`v9` + `NXAR-Q`, `DegenerationGuard`, and big.LITTLE core affinity
+(`NEXUS_CORE_POLICY_AUTO`) — for `arm64-v8a` with `armv8.2-a+dotprod+fp16`.
 
 ## Prerequisites
 
@@ -39,7 +41,8 @@ chmod +x android/build_android_arm64.sh
 ## Outputs
 
 - `android/build_arm64/libnexus_core.so` — Shared C-ABI library
-- `android/build_arm64/nexus_tests_arm64` — Standalone verification & benchmark binary
+- `android/build_arm64/nexus_tests_arm64` — Standalone kernel verification & benchmark binary
+- `android/build_arm64/nexus_runtime_test` — Standalone C++20 `NexusRuntime` & `NexusTokenizer` self-test binary (verified `AArch64` ELF in CI)
 
 ## Run on Device via ADB
 
@@ -61,5 +64,5 @@ adb shell "chmod +x /data/local/tmp/nexus_tests_arm64 && LD_LIBRARY_PATH=/data/l
 - Uses ARMv8.2-A `vdotq_s32` dot-product instructions for `Q4_0 x Q8_0`, `Q8_0 x Q8_0`, `Q4_K`, `IQ4_XS`, and KV attention GEMV/GEMM.
 - Falls back cleanly to `vfmaq_f32` NEON when DotProd is unavailable.
 - Detects heterogeneous big.LITTLE core clusters automatically (`NEXUS_CORE_POLICY_AUTO`) so decode stays on fast big cores instead of stalling on LITTLE cores.
-- Supports static linking (`-DNEXUS_BUILD_STATIC=ON`, `NEXUS_STATIC`) via `integrations/llama_cpp/`.
+- Supports static linking (`-DNEXUS_BUILD_STATIC=ON`, `NEXUS_STATIC`) for embedding standalone `NexusRuntime` + `NexusTokenizer` directly in Android apps.
 - Avoids leaving build outputs in version control (`android/build_arm64/`).

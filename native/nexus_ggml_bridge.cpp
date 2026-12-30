@@ -1,5 +1,5 @@
 /*
- * NEXUS v33.0 NOVA llama.cpp / ggml Bridge, Async State Vault & Speculative Auto-Gate
+ * NEXUS v33.0 NOVA ggml Tensor Compute Bridge, Async State Vault & Speculative Auto-Gate
  *
  * Portable C++20 implementation for:
  *   - Windows MSVC x64
@@ -928,7 +928,7 @@ struct NexusAsyncVaultHandle {
 };
 
 /* ============================================================================
- * C-ABI: llama.cpp / ggml Compute Bridge
+ * C-ABI: ggml Tensor Compute Bridge
  * ============================================================================ */
 
 extern "C" {

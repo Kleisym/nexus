@@ -7055,6 +7055,72 @@ NX38_SM_EPILOGUE}
 #undef NX38_LOAD_LUT4
 )CL";
 
+// Kernel Part 39 (v49.0 SOVEREIGN): Device-side greedy decode token embedding lookup & single-slot argmax.
+//   Zero fma, zero volatile __local, zero spill.
+static const char* kNexusOpenClKernelsPart39 = R"CL(
+__kernel void nx_embed_lookup_from_ids_f32(
+    __global const float* restrict embed,
+    __global const int* restrict ids,
+    __global float* restrict dst_x,
+    const uint ids_offset,
+    const uint M,
+    const uint H,
+    const uint vocab_size)
+{
+    if (vocab_size == 0u || H == 0u) return;
+    const uint g0 = (uint)get_global_id(0);
+    const uint s0 = (uint)get_global_size(0);
+    const uint s1 = (uint)get_global_size(1);
+    for (uint m = (uint)get_global_id(1); m < M; m += s1) {
+        int tok = ids[ids_offset + m];
+        if (tok < 0) tok = 0;
+        if ((uint)tok >= vocab_size) tok = (int)(vocab_size - 1u);
+        __global const float* src = embed + (ulong)(uint)tok * (ulong)H;
+        __global float* dst = dst_x + (ulong)m * (ulong)H;
+        for (uint h = g0; h < H; h += s0) {
+            dst[h] = src[h];
+        }
+    }
+}
+
+__kernel void nx_argmax_write_slot_f32(
+    __global const float* restrict logits,
+    __global int* restrict out_ids,
+    const uint out_slot,
+    const uint V)
+{
+    const uint tid = (uint)get_local_id(0);
+    float best_v = as_float(0xFF800000u);
+    int best_i = 0;
+    if (V > 0u) {
+        for (uint i = tid; i < V; i += 256u) {
+            const float v = logits[i];
+            if (v > best_v || (v == best_v && (int)i < best_i)) {
+                best_v = v;
+                best_i = (int)i;
+            }
+        }
+    }
+    __local float lv[256];
+    __local int li[256];
+    lv[tid] = best_v;
+    li[tid] = best_i;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) {
+            const float rv = lv[tid + off];
+            const int ri = li[tid + off];
+            if (rv > lv[tid] || (rv == lv[tid] && ri < li[tid])) {
+                lv[tid] = rv;
+                li[tid] = ri;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid == 0u) out_ids[out_slot] = li[0];
+}
+)CL";
+
 using nexus::nxq::kNxq2E8Lut512;
 using nexus::nxq::kNxq2E8InvScale;
 
@@ -7478,6 +7544,9 @@ struct NexusOpenClGpu::Impl {
     cl_kernel k_nxq4_h_gateup_swiglu_smallm = nullptr;
     cl_kernel k_nxq2_e8_gateup_swiglu_m1 = nullptr;
     cl_kernel k_nxq2_e8_gateup_swiglu_smallm = nullptr;
+    // v49.0 SOVEREIGN Part39 kernels (device-side greedy decode embed + argmax-write-slot)
+    cl_kernel k_embed_lookup_from_ids_f32 = nullptr;
+    cl_kernel k_argmax_write_slot_f32 = nullptr;
     cl_mem d_e8_lut = nullptr;
     cl_mem d_nxq4_lut = nullptr;
     cl_mem d_iq2_xxs_grid = nullptr;
@@ -7558,6 +7627,8 @@ struct NexusOpenClGpu::Impl {
     cl_mem dummy_f32 = nullptr;
     cl_mem argmax_ids = nullptr;
     size_t argmax_cap = 0;
+    cl_mem gen_ids = nullptr;
+    size_t gen_ids_cap = 0;
 
     // Single-submit async split event + fallback host buffer
     cl_event split_done_ev = nullptr;
@@ -10640,6 +10711,7 @@ struct NexusOpenClGpu::Impl {
         }
 
         bool did_joint2_ffn = false;
+        bool did_ln2 = false;
         if (M <= 8u && (ws.H % 32u) == 0u && (ws.F % 32u) == 0u) {
             if (ld.gate_up_tid != 0ull) {
                 if (const auto* tgu = get_ten(ld.gate_up_tid)) {
@@ -10657,6 +10729,13 @@ struct NexusOpenClGpu::Impl {
                         if (!enqueue_quant_gateup_swiglu(*qgu, *qgu, 0ull, static_cast<uint64_t>(ws.F >> 3u),
                                                          mx, mln2, mgate, M, ws.F, ws.H, ws.eps, 1)) return false;
                         did_joint2_ffn = true;
+                    } else if ((qgu->qtype == 40 || qgu->qtype == 43) && (qgu->qtype != 43 || d_e8_lut != nullptr)) {
+                        if (!enqueue_rmsnorm(mx, mln2, mnorm, M, ws.H, ws.eps)) return false;
+                        did_ln2 = true;
+                        if (enqueue_nxq_gateup_swiglu(*qgu, *qgu, 0ull, static_cast<uint64_t>(ws.F >> 3u),
+                                                      mnorm, mgate, M, ws.F, ws.H)) {
+                            did_joint2_ffn = true;
+                        }
                     }
                 }
             } else {
@@ -10672,16 +10751,25 @@ struct NexusOpenClGpu::Impl {
                     }
                 } else {
                     const auto* qg = get_qten(ld.gate_tid), *qu = get_qten(ld.up_tid);
-                    if (qg && qu && qg->qtype == qu->qtype && (qg->qtype == 2 || qg->qtype == 8)) {
-                        if (!enqueue_quant_gateup_swiglu(*qg, *qu, 0ull, 0ull,
-                                                         mx, mln2, mgate, M, ws.F, ws.H, ws.eps, 1)) return false;
-                        did_joint2_ffn = true;
+                    if (qg && qu && qg->qtype == qu->qtype) {
+                        if (qg->qtype == 2 || qg->qtype == 8) {
+                            if (!enqueue_quant_gateup_swiglu(*qg, *qu, 0ull, 0ull,
+                                                             mx, mln2, mgate, M, ws.F, ws.H, ws.eps, 1)) return false;
+                            did_joint2_ffn = true;
+                        } else if ((qg->qtype == 40 || qg->qtype == 43) && (qg->qtype != 43 || d_e8_lut != nullptr)) {
+                            if (!enqueue_rmsnorm(mx, mln2, mnorm, M, ws.H, ws.eps)) return false;
+                            did_ln2 = true;
+                            if (enqueue_nxq_gateup_swiglu(*qg, *qu, 0ull, 0ull,
+                                                          mnorm, mgate, M, ws.F, ws.H)) {
+                                did_joint2_ffn = true;
+                            }
+                        }
                     }
                 }
             }
         }
         if (!did_joint2_ffn) {
-            if (!enqueue_rmsnorm(mx, mln2, mnorm, M, ws.H, ws.eps)) return false;
+            if (!did_ln2 && !enqueue_rmsnorm(mx, mln2, mnorm, M, ws.H, ws.eps)) return false;
             if (ld.gate_up_tid != 0ull) {
                 if (!enq_any_linear(ld.gate_up_tid, mnorm, mup, M, ws.F * 2u, ws.H, dummy_f32, 0, 0, false)) return false;
                 if (!enqueue_fused_gateup_silu(mup, mgate, M, ws.F)) return false;
@@ -11072,6 +11160,7 @@ struct NexusOpenClGpu::Impl {
         rel_m(d_iq2_signs);
         rel_m(d_iq3_s_grid);
         rel_m(argmax_ids); argmax_cap = 0;
+        rel_m(gen_ids); gen_ids_cap = 0;
         for (int i = 0; i < 2; ++i) {
             auto& sl = stream_slots[i];
             rel_m(sl.pa); sl.pa_cap = 0;
@@ -11175,6 +11264,7 @@ struct NexusOpenClGpu::Impl {
         rel_k(k_nxq2_e8_gemm_prefill_64x64); rel_k(k_nxq2_e8_gemm_prefill_64x64_bf16io);
         rel_k(k_nxq4_h_gateup_swiglu_m1); rel_k(k_nxq4_h_gateup_swiglu_smallm);
         rel_k(k_nxq2_e8_gateup_swiglu_m1); rel_k(k_nxq2_e8_gateup_swiglu_smallm);
+        rel_k(k_embed_lookup_from_ids_f32); rel_k(k_argmax_write_slot_f32);
 
         if (prog) { api.clReleaseProgram(prog); prog = nullptr; }
         if (owns_q_dma && q_dma) { api.clReleaseCommandQueue(q_dma); }
@@ -11368,7 +11458,7 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         impl_->owns_q_dma = false;
     }
 
-    const char* srcs[38] = {
+    const char* srcs[39] = {
         kNexusOpenClKernelsPart1,
         kNexusOpenClKernelsPart2,
         kNexusOpenClKernelsPart3,
@@ -11406,8 +11496,9 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         kNexusOpenClKernelsPart35,
         kNexusOpenClKernelsPart36,
         kNexusOpenClKernelsPart37,
-        kNexusOpenClKernelsPart38};
-    const size_t src_lens[38] = {
+        kNexusOpenClKernelsPart38,
+        kNexusOpenClKernelsPart39};
+    const size_t src_lens[39] = {
         std::strlen(srcs[0]), std::strlen(srcs[1]), std::strlen(srcs[2]),
         std::strlen(srcs[3]), std::strlen(srcs[4]), std::strlen(srcs[5]),
         std::strlen(srcs[6]), std::strlen(srcs[7]), std::strlen(srcs[8]),
@@ -11420,14 +11511,14 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         std::strlen(srcs[27]), std::strlen(srcs[28]), std::strlen(srcs[29]),
         std::strlen(srcs[30]), std::strlen(srcs[31]), std::strlen(srcs[32]),
         std::strlen(srcs[33]), std::strlen(srcs[34]), std::strlen(srcs[35]),
-        std::strlen(srcs[36]), std::strlen(srcs[37])};
-    for (int pi = 0; pi < 38; ++pi) {
+        std::strlen(srcs[36]), std::strlen(srcs[37]), std::strlen(srcs[38])};
+    for (int pi = 0; pi < 39; ++pi) {
         if (src_lens[pi] >= 16380u) {
             if (err_out) *err_out = "OpenCL kernel literal Part" + std::to_string(pi + 1) + " exceeds MSVC C2026 limit";
             return false;
         }
     }
-    impl_->prog = impl_->api.clCreateProgramWithSource(impl_->ctx, 38u, srcs, src_lens, &st);
+    impl_->prog = impl_->api.clCreateProgramWithSource(impl_->ctx, 39u, srcs, src_lens, &st);
     if (st != CL_SUCCESS || !impl_->prog) {
         if (err_out) *err_out = "clCreateProgramWithSource failed rc=" + std::to_string(st);
         return false;
@@ -11619,7 +11710,9 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         !mk("nx_nxq4_h_gateup_swiglu_m1_wave64", impl_->k_nxq4_h_gateup_swiglu_m1) ||
         !mk("nx_nxq4_h_gateup_swiglu_smallm_wave64", impl_->k_nxq4_h_gateup_swiglu_smallm) ||
         !mk("nx_nxq2_e8_gateup_swiglu_m1_wave64", impl_->k_nxq2_e8_gateup_swiglu_m1) ||
-        !mk("nx_nxq2_e8_gateup_swiglu_smallm_wave64", impl_->k_nxq2_e8_gateup_swiglu_smallm)) {
+        !mk("nx_nxq2_e8_gateup_swiglu_smallm_wave64", impl_->k_nxq2_e8_gateup_swiglu_smallm) ||
+        !mk("nx_embed_lookup_from_ids_f32", impl_->k_embed_lookup_from_ids_f32) ||
+        !mk("nx_argmax_write_slot_f32", impl_->k_argmax_write_slot_f32)) {
         return false;
     }
 
@@ -11807,6 +11900,8 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         log_kwg("nx_nxq4_h_gateup_swiglu_smallm_wave64", impl_->k_nxq4_h_gateup_swiglu_smallm, true, true);
         log_kwg("nx_nxq2_e8_gateup_swiglu_m1_wave64", impl_->k_nxq2_e8_gateup_swiglu_m1, true, true);
         log_kwg("nx_nxq2_e8_gateup_swiglu_smallm_wave64", impl_->k_nxq2_e8_gateup_swiglu_smallm, true, true);
+        log_kwg("nx_embed_lookup_from_ids_f32", impl_->k_embed_lookup_from_ids_f32, false, true);
+        log_kwg("nx_argmax_write_slot_f32", impl_->k_argmax_write_slot_f32, false, true);
     }
 
     float zero_f[4]{0.0f, 0.0f, 0.0f, 0.0f};
@@ -14687,6 +14782,190 @@ bool NexusOpenClGpu::transformer_forward_argmax(const GpuTransformerLayerDesc* l
     st |= impl_->api.clEnqueueNDRangeKernel(impl_->queue, k, 1u, nullptr, &global, &local, 0, nullptr, nullptr);
     if (st != CL_SUCCESS) return false;
     return impl_->api.clEnqueueReadBuffer(impl_->queue, impl_->argmax_ids, CL_TRUE, 0, need_b, out_ids, 0, nullptr, nullptr) == CL_SUCCESS;
+}
+
+bool NexusOpenClGpu::transformer_generate_greedy(const GpuTransformerLayerDesc* layers,
+                                                 uint32_t n_layers,
+                                                 const GpuTransformerWorkDesc& ws,
+                                                 uint64_t d_embed_f32_buf,
+                                                 const int32_t* prompt_ids,
+                                                 uint32_t prompt_len,
+                                                 uint32_t max_new_tokens,
+                                                 int32_t eos_id,
+                                                 int32_t* out_ids,
+                                                 uint32_t* out_num_generated,
+                                                 std::string* err_out) {
+    if (!layers || n_layers == 0u || !prompt_ids || prompt_len == 0u || max_new_tokens == 0u || !out_ids) {
+        if (err_out) *err_out = "transformer_generate_greedy: invalid arguments";
+        return false;
+    }
+    const uint64_t total_seq = static_cast<uint64_t>(prompt_len) + static_cast<uint64_t>(max_new_tokens);
+    if (total_seq > static_cast<uint64_t>(ws.max_seq) || ws.H == 0u || ws.V == 0u) {
+        if (err_out) *err_out = "transformer_generate_greedy: sequence exceeds ws.max_seq or invalid dims";
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->ready || !impl_->k_embed_lookup_from_ids_f32 || !impl_->k_argmax_write_slot_f32) {
+        if (err_out) *err_out = "transformer_generate_greedy: GPU or Part39 kernels not ready";
+        return false;
+    }
+
+    auto get_buf = [&](uint64_t id) -> cl_mem {
+        auto it = impl_->f32_bufs.find(id);
+        return (it != impl_->f32_bufs.end()) ? it->second.mem : nullptr;
+    };
+    auto get_ten = [&](uint64_t id) -> const GpuNx12Tensor* {
+        auto it = impl_->tensors.find(id);
+        return (it != impl_->tensors.end()) ? &it->second : nullptr;
+    };
+    auto get_qten = [&](uint64_t id) -> const GpuQuantTensor* {
+        auto it = impl_->quant_tensors.find(id);
+        return (it != impl_->quant_tensors.end()) ? &it->second : nullptr;
+    };
+    auto enq_any_linear = [&](uint64_t tid, cl_mem dx, cl_mem dy, uint32_t LM, uint32_t LN, uint32_t LK,
+                              cl_mem dbias, int hbias, int addy) -> bool {
+        if (const auto* tn = get_ten(tid)) {
+            return impl_->enqueue_linear_internal(*tn, dx, dy, LM, LN, LK, dbias, hbias, addy, err_out);
+        }
+        if (const auto* qt = get_qten(tid)) {
+            return impl_->enqueue_quant_kernel_member(*qt, dx, dy, LM, LN, LK, dbias, hbias, addy);
+        }
+        return false;
+    };
+
+    auto it_emb = impl_->f32_bufs.find(d_embed_f32_buf);
+    const uint64_t need_emb = static_cast<uint64_t>(ws.V) * static_cast<uint64_t>(ws.H);
+    cl_mem membed = (it_emb != impl_->f32_bufs.end() && static_cast<uint64_t>(it_emb->second.num_floats) >= need_emb)
+                        ? it_emb->second.mem
+                        : nullptr;
+    cl_mem mx = get_buf(ws.d_x), mnorm = get_buf(ws.d_norm), mq = get_buf(ws.d_q);
+    cl_mem mk = get_buf(ws.d_k), mv = get_buf(ws.d_v), mattn = get_buf(ws.d_attn);
+    cl_mem mgate = get_buf(ws.d_gate), mup = get_buf(ws.d_up), mlogits = get_buf(ws.d_logits);
+    cl_mem mfnorm = get_buf(ws.final_norm_buf);
+    const bool has_lm = (get_ten(ws.lm_head_tid) != nullptr) || (get_qten(ws.lm_head_tid) != nullptr);
+    if (!membed || !mx || !mnorm || !mq || !mk || !mv || !mattn || !mgate || !mup || !mlogits || !mfnorm || !has_lm) {
+        if (err_out) *err_out = "transformer_generate_greedy: invalid embed or workspace handle";
+        return false;
+    }
+
+    const size_t total_ids_b = static_cast<size_t>(total_seq) * sizeof(int32_t);
+    if (!impl_->ensure_scratch(impl_->gen_ids, impl_->gen_ids_cap, total_ids_b)) {
+        if (err_out) *err_out = "transformer_generate_greedy: gen_ids scratch alloc failed";
+        return false;
+    }
+
+    if (impl_->api.clEnqueueWriteBuffer(
+            impl_->queue, impl_->gen_ids, CL_FALSE, 0u,
+            static_cast<size_t>(prompt_len) * sizeof(int32_t),
+            prompt_ids, 0u, nullptr, nullptr) != CL_SUCCESS) {
+        if (err_out) *err_out = "transformer_generate_greedy: prompt_ids upload failed";
+        return false;
+    }
+
+    auto fail_sync = [&](const char* msg) -> bool {
+        (void)impl_->api.clFinish(impl_->queue);
+        if (err_out && err_out->empty()) *err_out = msg;
+        return false;
+    };
+    auto enq_embed = [&](uint32_t ids_offset, uint32_t M) -> bool {
+        cl_kernel ke = impl_->k_embed_lookup_from_ids_f32;
+        cl_int st = CL_SUCCESS;
+        int ai = 0;
+        st |= impl_->api.clSetKernelArg(ke, ai++, sizeof(cl_mem), &membed);
+        st |= impl_->api.clSetKernelArg(ke, ai++, sizeof(cl_mem), &impl_->gen_ids);
+        st |= impl_->api.clSetKernelArg(ke, ai++, sizeof(cl_mem), &mx);
+        st |= impl_->api.clSetKernelArg(ke, ai++, sizeof(uint32_t), &ids_offset);
+        st |= impl_->api.clSetKernelArg(ke, ai++, sizeof(uint32_t), &M);
+        st |= impl_->api.clSetKernelArg(ke, ai++, sizeof(uint32_t), &ws.H);
+        st |= impl_->api.clSetKernelArg(ke, ai++, sizeof(uint32_t), &ws.V);
+        const size_t local[2] = {256u, 1u};
+        const size_t global[2] = {((static_cast<size_t>(ws.H) + 255u) / 256u) * 256u, static_cast<size_t>(M)};
+        st |= impl_->api.clEnqueueNDRangeKernel(impl_->queue, ke, 2u, nullptr, global, local, 0u, nullptr, nullptr);
+        return st == CL_SUCCESS;
+    };
+    auto enq_argmax_slot = [&](uint32_t out_slot) -> bool {
+        cl_kernel ka = impl_->k_argmax_write_slot_f32;
+        cl_int st = CL_SUCCESS;
+        int ai = 0;
+        st |= impl_->api.clSetKernelArg(ka, ai++, sizeof(cl_mem), &mlogits);
+        st |= impl_->api.clSetKernelArg(ka, ai++, sizeof(cl_mem), &impl_->gen_ids);
+        st |= impl_->api.clSetKernelArg(ka, ai++, sizeof(uint32_t), &out_slot);
+        st |= impl_->api.clSetKernelArg(ka, ai++, sizeof(uint32_t), &ws.V);
+        const size_t local = 256u;
+        const size_t global = 256u;
+        st |= impl_->api.clEnqueueNDRangeKernel(impl_->queue, ka, 1u, nullptr, &global, &local, 0u, nullptr, nullptr);
+        return st == CL_SUCCESS;
+    };
+
+    // Prefill (single queued pass, zero host sync)
+    if (!enq_embed(0u, prompt_len)) return fail_sync("transformer_generate_greedy: prefill embed failed");
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        if (!impl_->enqueue_decode_layer_locked(layers[l], ws, prompt_len, 0u, false, err_out)) {
+            return fail_sync("transformer_generate_greedy: prefill layer failed");
+        }
+    }
+    if (!impl_->enqueue_rmsnorm(mx, mfnorm, mnorm, prompt_len, ws.H, ws.eps)) {
+        return fail_sync("transformer_generate_greedy: prefill final rmsnorm failed");
+    }
+    cl_mem src_last = mnorm;
+    if (prompt_len > 1u) {
+        if (impl_->api.clEnqueueCopyBuffer(
+                impl_->queue, mnorm, mx,
+                static_cast<size_t>(prompt_len - 1u) * ws.H * sizeof(float), 0u,
+                static_cast<size_t>(ws.H) * sizeof(float), 0u, nullptr, nullptr) != CL_SUCCESS) {
+            return fail_sync("transformer_generate_greedy: prefill last-row copy failed");
+        }
+        src_last = mx;
+    }
+    if (!enq_any_linear(ws.lm_head_tid, src_last, mlogits, 1u, ws.V, ws.H, impl_->dummy_f32, 0, 0)) {
+        return fail_sync("transformer_generate_greedy: prefill lm_head failed");
+    }
+    if (!enq_argmax_slot(prompt_len)) {
+        return fail_sync("transformer_generate_greedy: prefill argmax failed");
+    }
+
+    // Autoregressive decode steps 1..max_new_tokens-1 (100% resident in GPU command queue)
+    for (uint32_t step = 1u; step < max_new_tokens; ++step) {
+        const uint32_t pos = prompt_len + step - 1u;
+        if (!enq_embed(pos, 1u)) return fail_sync("transformer_generate_greedy: decode embed failed");
+        for (uint32_t l = 0u; l < n_layers; ++l) {
+            if (!impl_->enqueue_decode_layer_locked(layers[l], ws, 1u, pos, false, err_out)) {
+                return fail_sync("transformer_generate_greedy: decode layer failed");
+            }
+        }
+        if (!impl_->enqueue_rmsnorm(mx, mfnorm, mnorm, 1u, ws.H, ws.eps)) {
+            return fail_sync("transformer_generate_greedy: decode final rmsnorm failed");
+        }
+        if (!enq_any_linear(ws.lm_head_tid, mnorm, mlogits, 1u, ws.V, ws.H, impl_->dummy_f32, 0, 0)) {
+            return fail_sync("transformer_generate_greedy: decode lm_head failed");
+        }
+        if (!enq_argmax_slot(prompt_len + step)) {
+            return fail_sync("transformer_generate_greedy: decode argmax failed");
+        }
+    }
+
+    // Single blocking readback for all generated token IDs
+    if (impl_->api.clEnqueueReadBuffer(
+            impl_->queue, impl_->gen_ids, CL_TRUE,
+            static_cast<size_t>(prompt_len) * sizeof(int32_t),
+            static_cast<size_t>(max_new_tokens) * sizeof(int32_t),
+            out_ids, 0u, nullptr, nullptr) != CL_SUCCESS) {
+        if (err_out) *err_out = "transformer_generate_greedy: gen_ids readback failed";
+        return false;
+    }
+
+    uint32_t n_gen = max_new_tokens;
+    if (eos_id >= 0) {
+        for (uint32_t i = 0u; i < max_new_tokens; ++i) {
+            if (out_ids[i] == eos_id) {
+                n_gen = i + 1u;
+                break;
+            }
+        }
+    }
+    if (out_num_generated) *out_num_generated = n_gen;
+    return true;
 }
 
 bool NexusOpenClGpu::fwht32_f32_host(const float* x_f32, float* out_f32, uint32_t M, uint32_t K, std::string* err_out) {

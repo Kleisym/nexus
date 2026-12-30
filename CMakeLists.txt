@@ -30,6 +30,8 @@ set(NEXUS_CORE_SOURCES
     native/nexus_nxq_kernels.cpp
     native/nexus_lattice_kernels.cpp
     native/nexus_fused_nxq.cpp
+    native/nexus_tokenizer.cpp
+    native/nexus_runtime.cpp
 )
 
 if(NEXUS_BUILD_STATIC)
@@ -46,14 +48,21 @@ add_executable(nexus_tests
 )
 target_link_libraries(nexus_tests PRIVATE nexus_core)
 
+add_executable(nexus_runtime_test
+    native/nexus_runtime_test.cpp
+)
+target_link_libraries(nexus_runtime_test PRIVATE nexus_core)
+
 if(WIN32)
     target_link_libraries(nexus_core PRIVATE Synchronization)
     target_link_libraries(nexus_tests PRIVATE Synchronization)
+    target_link_libraries(nexus_runtime_test PRIVATE Synchronization)
 endif()
 
 if(MSVC)
     target_compile_options(nexus_core PRIVATE /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /W3 /arch:AVX2)
     target_compile_options(nexus_tests PRIVATE /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /W3 /arch:AVX2)
+    target_compile_options(nexus_runtime_test PRIVATE /O2 /Ob3 /Oi /Ot /fp:precise /EHsc /W3 /arch:AVX2)
 
     set(_nexus_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
     set(CMAKE_REQUIRED_FLAGS "/arch:AVX2")
@@ -97,15 +106,19 @@ else()
     find_package(Threads REQUIRED)
     target_link_libraries(nexus_core PRIVATE Threads::Threads)
     target_link_libraries(nexus_tests PRIVATE Threads::Threads)
+    target_link_libraries(nexus_runtime_test PRIVATE Threads::Threads)
     if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
         set_target_properties(nexus_core PROPERTIES MACOSX_RPATH ON)
         set_target_properties(nexus_tests PROPERTIES MACOSX_RPATH ON)
+        set_target_properties(nexus_runtime_test PROPERTIES MACOSX_RPATH ON)
     endif()
     target_compile_definitions(nexus_core PRIVATE _FILE_OFFSET_BITS=64 $<$<CONFIG:Release>:NDEBUG>)
     target_compile_definitions(nexus_tests PRIVATE _FILE_OFFSET_BITS=64 $<$<CONFIG:Release>:NDEBUG>)
+    target_compile_definitions(nexus_runtime_test PRIVATE _FILE_OFFSET_BITS=64 $<$<CONFIG:Release>:NDEBUG>)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
         target_compile_options(nexus_core PRIVATE -O3 -mavx2 -mfma -mf16c -fPIC)
         target_compile_options(nexus_tests PRIVATE -O3 -mavx2 -mfma -mf16c)
+        target_compile_options(nexus_runtime_test PRIVATE -O3 -mavx2 -mfma -mf16c)
 
         set(_nexus_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
         set(CMAKE_REQUIRED_FLAGS "-mavx2 -mfma -mf16c -mavxvnni")
@@ -150,6 +163,7 @@ else()
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
         target_compile_options(nexus_core PRIVATE -O3 -march=armv8.2-a+dotprod+fp16 -fPIC)
         target_compile_options(nexus_tests PRIVATE -O3 -march=armv8.2-a+dotprod+fp16)
+        target_compile_options(nexus_runtime_test PRIVATE -O3 -march=armv8.2-a+dotprod+fp16)
 
         set(_nexus_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
         set(CMAKE_REQUIRED_FLAGS "-march=armv8.2-a+dotprod+fp16+i8mm")
@@ -174,10 +188,6 @@ else()
     else()
         target_compile_options(nexus_core PRIVATE -O3 -fPIC)
         target_compile_options(nexus_tests PRIVATE -O3)
+        target_compile_options(nexus_runtime_test PRIVATE -O3)
     endif()
-endif()
-
-option(NEXUS_BUILD_LLAMA_INTEGRATION "Build integrations/llama_cpp bridge and standalone integration test" ON)
-if(NEXUS_BUILD_LLAMA_INTEGRATION AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/integrations/llama_cpp/CMakeLists.txt")
-    add_subdirectory(integrations/llama_cpp)
 endif()
