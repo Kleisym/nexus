@@ -1,4 +1,22 @@
-# NEXUS v46.0 TRANSCENDENCE + Nexter v6.0 OMEGA — Architecture
+# NEXUS v47.0 APOTHEOSIS + Nexter v6.0 OMEGA — Architecture
+
+**NEXUS v47.0 APOTHEOSIS (`nexus/_version.py`: `47.0.0`, `APOTHEOSIS`) adds the 15th base native C++20 TU (`native/nexus_fused_nxq.cpp`, `15` base + `3` ISA = `18` unique library TUs) for single-pass fused `NXQ` QKV/Gate-First-SwiGLU/Shadow forward, OpenCL 2.0 `Part38` fused `NXQ4_H`/`NXQ2_E8` GPU FFN (`38` parts, `0 B` spill, `vram_delta=0`), `NXQ2_E8` Parseval-domain FlashAttention-2 (`NEXUS_KV_NXQ2_E8=7`, `disk_context` mode `10`/codec `23`), native `NXLS` slabs for `NXQ` (`40/41/43/44`), SuperCluster `fwht_e8_delta` (`mode_id=6`), and the 5-proof Studio Ceiling-Breaker Lab.**
+
+### v47.0 APOTHEOSIS Subsystems
+1. **15th Base Native TU (`native/nexus_fused_nxq.cpp`) & GGML Bridge Test 8:**
+   - `nexus_nxq_qkv_proj_f32`: shares 1 FWHT-32 + 1 Q8_0 activation quant across Q/K/V (`qtype in {40,41,43}`, optional CSR).
+   - `nexus_nxq_ffn_swiglu_f32`: fused Gate+Up+SwiGLU with Gate-First sparsity (`gate_threshold`, CSR applied before threshold, 0 intermediate activation buffers). Wired into `nexus_ggml_try_ffn_swiglu_nxq_f32` (`"NEXUS_FUSED_NXQ"="1"`, Test 8 `8/8 PASS`).
+   - `nexus_nxq_shadow_forward_f32` (`NexusNxqShadowLayerDesc`, `136 B` C POD): executes all `L` shadow layers + flat KV append + half-split RoPE + masked GQA + fused QKV/SwiGLU/Down + RMSNorm + `lm_head` in 1 C++20 call (`max_err=1.788e-06`, up to `1.787×` vs Python shadow runner).
+2. **OpenCL 2.0 `Part38` (`omni_cloud/`):**
+   - `kNexusOpenClKernelsPart38` (`7,049 B` CRLF, `NEXUS_GPU_CAP_NXQ_FUSED_SWIGLU = 1ull<<19`): 4 fused `NXQ4_H`/`NXQ2_E8` Gate+Up+SwiGLU kernels (`m1`/`smallm`, supporting both separate `up_tid != 0` and fused `[2*F, H]` `up_tid == 0`, reusing `scratch_x_rot` excluded from `vram_used`). All 38 parts `< 16,380 B` CRLF, `0` `fma(`, `0` `volatile __local`, `0 B` spill, `vram_delta=0`, `Part2` SHA-256 exact, 4 plugin CMake options `OFF`.
+3. **`NXQ2_E8` Parseval KV, `ElasticModelHypervisor` `NXQ` & `fwht_e8_delta`:**
+   - `native/nexus_kv_kernels.cpp`: `Bits == 28` (`nxq_bits=28`) in `dot_nxq_parseval_f32`, `accum_nxq_parseval_f32`, `parseval_attend_tile`, dense/paged Parseval APIs, and `nexus_disk_kv_attend64_masked_f32` (`mode_id=10, codec_id=23`, `use_rademacher=1`). Wired into `NexusKvTurbo` (`"nxq2_e8_parseval"`) and `disk_context` (`MODE_NXQ2_E8_KV`, `tiered_nxq2_e8_kv`, CLI `47.0.0`).
+   - `native/nexus_layer_streamer.cpp`: `is_valid_dtype_tag` accepts `40/41/43/44` for native `NXLS` slabs in `ElasticModelHypervisor` (`nxq2_e8`: `12.893×` smaller slab; `nxq_mix`: `9.212×`).
+   - `nexus/cloud/supercluster.py`: `_MODE_FWHT_E8_DELTA=6` (`4 B n_active` + bitmask + `n_active * 10 B` canonical `NXQ2_E8` blocks, `BLAKE2b-128` MAC, `delta_reset` on shape change / `R=2` failover).
+4. **5-Proof Studio Ceiling-Breaker Lab & CLI (`nexus/ui/{refutation,studio}.py`, `nexus/cli.py`):**
+   - Added 5th live proof `fused_nxq_speedup` + `nxq2_e8_parseval` vs `nxq2_parseval` + `fwht_e8_delta` readouts (`0` `innerHTML`, `0` external CDNs, `node --check` clean).
+
+### Prior v46.0 TRANSCENDENCE Subsystems
 
 **NEXUS v46.0 TRANSCENDENCE (`nexus/_version.py`: `46.0.0`, `TRANSCENDENCE`) adds the canonical 8D $E_8$ lattice (`NXQ2_E8`, `qtype=43`) and adaptive mixed-bit (`NXQ_MIX`, `qtype=44`) quantizers (`native/nexus_lattice_kernels.cpp`, 14th base native TU / `17` unique library TUs), fixes the OpenCL `Part32`/`Part33` OOB LDS bug and adds `Part37` (`37` parts, `0 B` spill, `vram_delta=0`), implements Parseval-domain direct Hadamard FlashAttention-2 across CPU, `NexusKvTurbo`, and `disk_context`, fixes parent-indexed `KL == 0.0` sparse tree verification alongside `_FastShadowRunner` / `NxqTreeSpecDrafter`, expands SuperCluster wire compression to `12.603×` (`fwht_e8`) and temporal `fwht_nxq4_delta`, adds Nexter lattice routing (`CODEC_NXQ2_E8=23`, `CODEC_NXQ_MIX=24`), and ships the 5th Studio tab "Ceiling-Breaker Lab" (`POST /v1/nexus/refutation/run`, `nexus refutation`).**
 

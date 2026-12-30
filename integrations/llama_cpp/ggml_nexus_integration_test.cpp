@@ -1312,6 +1312,130 @@ bool test_7_nxq2_e8_dense_and_outliers() {
     return true;
 }
 
+/* ============================================================================
+ * Test 8: NEXUS v47.0 APOTHEOSIS Fused NXQ4_H / NXQ2_E8 GateUp+SwiGLU + Sparsity
+ * ============================================================================ */
+bool test_8_fused_nxq_ffn_swiglu() {
+    std::mt19937 rng(4708u);
+    std::normal_distribution<float> dist(0.0f, 0.2f);
+
+    const uint32_t I = 96u, H = 256u;
+    std::vector<float> wg_f(static_cast<size_t>(I) * H);
+    std::vector<float> wu_f(static_cast<size_t>(I) * H);
+    for (auto& v : wg_f) v = dist(rng);
+    for (auto& v : wu_f) v = dist(rng);
+
+    // Inject heavy outliers into gate & up; force row 5 near-zero bulk + big CSR outlier
+    // so the test proves CSR outlier contribution is added BEFORE checking gate_threshold.
+    for (uint32_t c = 0u; c < H; ++c) {
+        wg_f[static_cast<size_t>(5u) * H + c] *= 0.01f;
+    }
+    wg_f[static_cast<size_t>(5u) * H + 7u] = 4.0f;
+    for (size_t i = 23u; i < wg_f.size(); i += 257u) {
+        wg_f[i] = ((i / 257u) & 1u) ? 5.0f : -5.0f;
+        wu_f[i] = ((i / 257u) & 1u) ? -4.5f : 4.5f;
+    }
+
+    struct Case { int32_t dt; const char* name; uint32_t vt; };
+    const Case cases[] = {
+        { NEXUS_GGML_TYPE_NXQ4_H,  "NXQ4_H",  NEXUS_NXQ_OUTLIER_VAL_F32 },
+        { NEXUS_GGML_TYPE_NXQ2_E8, "NXQ2_E8", NEXUS_NXQ_OUTLIER_VAL_F16 },
+    };
+
+    float worst_err = 0.0f;
+    uint32_t sample_active = 0u;
+    for (const auto& c : cases) {
+        const uint32_t max_nnz = 256u;
+        std::vector<uint32_t> g_rp(I + 1u, 0u), g_ci(max_nnz, 0u), u_rp(I + 1u, 0u), u_ci(max_nnz, 0u);
+        std::vector<float> g_vf32(max_nnz, 0.0f), u_vf32(max_nnz, 0.0f), g_bulk(wg_f.size()), u_bulk(wu_f.size());
+        std::vector<uint16_t> g_vf16(max_nnz, 0u), u_vf16(max_nnz, 0u);
+        uint32_t g_nnz = 0u, u_nnz = 0u;
+        void* gv = (c.vt == NEXUS_NXQ_OUTLIER_VAL_F32) ? static_cast<void*>(g_vf32.data()) : static_cast<void*>(g_vf16.data());
+        void* uv = (c.vt == NEXUS_NXQ_OUTLIER_VAL_F32) ? static_cast<void*>(u_vf32.data()) : static_cast<void*>(u_vf16.data());
+        CHECK_TRUE(nexus_nxq_extract_outliers_csr_f32(
+            wg_f.data(), I, H, 3.5f, c.vt, max_nnz, g_rp.data(), g_ci.data(), gv, &g_nnz, g_bulk.data()) == NEXUS_NXQ_OK,
+            "extract gate csr %s", c.name);
+        CHECK_TRUE(nexus_nxq_extract_outliers_csr_f32(
+            wu_f.data(), I, H, 3.5f, c.vt, max_nnz, u_rp.data(), u_ci.data(), uv, &u_nnz, u_bulk.data()) == NEXUS_NXQ_OK,
+            "extract up csr %s", c.name);
+        CHECK_TRUE(g_nnz > 0u && u_nnz > 0u, "empty csr %s", c.name);
+
+        NexusSparseOutliers g_csr{ I, H, g_nnz, c.vt, g_rp.data(), g_ci.data(),
+            (c.vt == NEXUS_NXQ_OUTLIER_VAL_F32) ? g_vf32.data() : nullptr,
+            (c.vt == NEXUS_NXQ_OUTLIER_VAL_F16) ? g_vf16.data() : nullptr };
+        NexusSparseOutliers u_csr{ I, H, u_nnz, c.vt, u_rp.data(), u_ci.data(),
+            (c.vt == NEXUS_NXQ_OUTLIER_VAL_F32) ? u_vf32.data() : nullptr,
+            (c.vt == NEXUS_NXQ_OUTLIER_VAL_F16) ? u_vf16.data() : nullptr };
+
+        std::vector<uint8_t> wg_q, wu_q;
+        CHECK_TRUE(pack_weight(c.dt, g_bulk, I, H, wg_q), "pack wg %s", c.name);
+        CHECK_TRUE(pack_weight(c.dt, u_bulk, I, H, wu_q), "pack wu %s", c.name);
+
+        for (uint32_t M : { 1u, 4u }) {
+            std::vector<float> x(static_cast<size_t>(M) * H);
+            for (auto& v : x) v = dist(rng) * 1.5f;
+            for (uint32_t m = 0u; m < M; ++m) x[static_cast<size_t>(m) * H + 7u] = 0.8f;
+
+            std::vector<float> g_ref(static_cast<size_t>(M) * I, 0.0f);
+            std::vector<float> u_ref(static_cast<size_t>(M) * I, 0.0f);
+            CHECK_TRUE(ggml_nexus_try_mul_mat_nxq(c.dt, wg_q.data(), I, H, x.data(), M, 0, &g_csr, x.data(), g_ref.data()) == 1, "ref gate");
+            CHECK_TRUE(ggml_nexus_try_mul_mat_nxq(c.dt, wu_q.data(), I, H, x.data(), M, 0, &u_csr, x.data(), u_ref.data()) == 1, "ref up");
+
+            for (float thr : { 0.0f, 0.35f }) {
+                std::vector<float> out_ref(static_cast<size_t>(M) * I, 0.0f);
+                std::vector<float> out_got(static_cast<size_t>(M) * I, -999.0f);
+                uint32_t ref_active = 0u, got_active = 0u;
+                for (size_t i = 0; i < out_ref.size(); ++i) {
+                    if (thr > 0.0f && std::fabs(g_ref[i]) < thr) {
+                        out_ref[i] = 0.0f;
+                    } else {
+                        out_ref[i] = silu_f32(g_ref[i]) * u_ref[i];
+                        ++ref_active;
+                    }
+                }
+                const int32_t rc = ggml_nexus_try_ffn_swiglu_nxq_f32(
+                    wg_q.data(), wu_q.data(), I, H, c.dt,
+                    x.data(), M, thr, &g_csr, &u_csr, out_got.data(), &got_active);
+                CHECK_TRUE(rc == 1, "try_ffn_swiglu_nxq(%s, M=%u, thr=%g) rc=%d", c.name, M, thr, rc);
+                CHECK_TRUE(got_active == ref_active, "active mismatch %s M=%u thr=%g got=%u exp=%u",
+                           c.name, M, thr, got_active, ref_active);
+                if (thr > 0.0f) {
+                    CHECK_TRUE(got_active > 0u && got_active < M * I, "expected partial sparsity");
+                    sample_active = got_active;
+                    for (size_t i = 0; i < out_ref.size(); ++i) {
+                        if (std::fabs(g_ref[i]) < thr) {
+                            CHECK_TRUE(out_got[i] == 0.0f, "skipped entry not zero at %zu", i);
+                        }
+                    }
+                }
+                const float err = max_abs_diff(out_got, out_ref);
+                worst_err = (std::max)(worst_err, err);
+                CHECK_TRUE(err < 1e-4f, "parity fail %s M=%u thr=%g err=%g", c.name, M, thr, err);
+            }
+        }
+    }
+
+    // Fallback & error checks.
+    std::vector<uint8_t> dummy_w(1024u, 0u);
+    std::vector<float> dummy_x(256u, 0.0f), dummy_y(256u, 0.0f);
+    CHECK_TRUE(ggml_nexus_try_ffn_swiglu_nxq_f32(
+        dummy_w.data(), dummy_w.data(), 16u, 48u, NEXUS_GGML_TYPE_NXQ4_H,
+        dummy_x.data(), 1u, 0.0f, nullptr, nullptr, dummy_y.data(), nullptr) == 0,
+        "unaligned hidden_dim=48 must return 0");
+    CHECK_TRUE(ggml_nexus_try_ffn_swiglu_nxq_f32(
+        dummy_w.data(), dummy_w.data(), 16u, 32u, NEXUS_GGML_TYPE_Q4_0,
+        dummy_x.data(), 1u, 0.0f, nullptr, nullptr, dummy_y.data(), nullptr) == 0,
+        "unsupported type Q4_0 must return 0");
+    CHECK_TRUE(ggml_nexus_try_ffn_swiglu_nxq_f32(
+        dummy_w.data(), dummy_w.data(), 16u, 32u, NEXUS_GGML_TYPE_NXQ2_E8,
+        dummy_x.data(), 1u, 0.0f, nullptr, nullptr, nullptr, nullptr) < 0,
+        "null out_f32 must return < 0");
+
+    std::printf("[PASS] Test 8: Fused NXQ4_H & NXQ2_E8 GateUp+SwiGLU + Gate-First CSR sparsity (max_err=%g, sparse_active=%u, fallback=0)\n",
+                worst_err, sample_active);
+    return true;
+}
+
 } /* namespace */
 
 int main() {
@@ -1322,6 +1446,7 @@ int main() {
     if (!test_5_fallback_contract()) return 1;
     if (!test_6_nxq_h_dense_and_outliers()) return 1;
     if (!test_7_nxq2_e8_dense_and_outliers()) return 1;
+    if (!test_8_fused_nxq_ffn_swiglu()) return 1;
     std::printf("ALL GGML NEXUS INTEGRATION TESTS PASSED.\n");
     return 0;
 }

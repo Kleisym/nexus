@@ -228,6 +228,7 @@ body::before {{
 .grid-4 {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }}
 .grid-3 {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }}
 .grid-2 {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }}
+.span-2 {{ grid-column: span 2; }}
 .mt-14 {{ margin-top: 14px; }}
 .card {{
   background: var(--surface);
@@ -581,6 +582,7 @@ details.think-box pre {{
 }}
 @media (max-width: 680px) {{
   .grid-4, .grid-3, .grid-2, .preset-grid {{ grid-template-columns: 1fr; }}
+  .span-2 {{ grid-column: span 1; }}
   .shell {{ padding: 10px 12px 30px; }}
 }}
 </style>
@@ -967,7 +969,7 @@ details.think-box pre {{
   <section id="tab-ceiling" class="tab-panel" role="tabpanel">
     <div class="card">
       <div class="card-head">
-        <span class="card-title">Live 4-Proof Ceiling-Breaker Refutation Lab</span>
+        <span class="card-title">Live 5-Proof Ceiling-Breaker Refutation Lab</span>
         <span class="pill" id="cb-verdict-pill">ready</span>
       </div>
       <div class="row-end">
@@ -976,11 +978,11 @@ details.think-box pre {{
         </label>
         <label class="chk" style="margin-bottom:6px;">
           <input type="checkbox" id="cb-quick" checked>
-          <span>Quick mode (&lt;350ms target)</span>
+          <span>Quick mode (&lt;400ms target)</span>
         </label>
-        <button type="button" class="btn primary" id="btn-run-refutation">Run 4-Proof Refutation</button>
+        <button type="button" class="btn primary" id="btn-run-refutation">Run 5-Proof Refutation</button>
       </div>
-      <div class="status-bar mt-14" id="cb-status">Ready. Click Run 4-Proof Refutation to execute live E8 lattice, Parseval KV, KL=0 tree-spec, and supercluster wire proofs.</div>
+      <div class="status-bar mt-14" id="cb-status">Ready. Click Run 5-Proof Refutation to execute live E8 lattice, Parseval KV (NXQ4 + NXQ2-E8), Fused NXQ QKV/SwiGLU, KL=0 tree-spec, and supercluster wire proofs.</div>
     </div>
 
     <div class="grid-2 mt-14">
@@ -1001,14 +1003,28 @@ details.think-box pre {{
           <span class="pill" id="cb-pill-kv">pending</span>
         </div>
         <div class="kpi-val" id="cb-kpi-kv">-- <span class="hint">x BW cut</span></div>
-        <div class="kpi-sub" id="cb-sub-kv">Inner-product isometry check: &lt; 1e-4</div>
+        <div class="kpi-sub" id="cb-sub-kv">NXQ4 &amp; NXQ2-E8 (12.8&times; BW) inner-product isometry check</div>
         <div class="mt-14" id="cb-chart-kv"></div>
         <div class="kv-list mt-14" id="cb-kv-kv"></div>
       </div>
 
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">3. Fused NXQ QKV/SwiGLU &amp; Native Shadow</span>
+          <div class="row">
+            <span class="pill" id="cb-badge-fused-ram">0-int buf: --</span>
+            <span class="pill" id="cb-pill-fused">pending</span>
+          </div>
+        </div>
+        <div class="kpi-val" id="cb-kpi-fused">-- <span class="hint">x speedup</span></div>
+        <div class="kpi-sub" id="cb-sub-fused">max_abs_err: -- | sparse active: --</div>
+        <div class="mt-14" id="cb-chart-fused"></div>
+        <div class="kv-list mt-14" id="cb-kv-fused"></div>
+      </div>
+
       <div class="card">
         <div class="card-head">
-          <span class="card-title">3. Lossless Tree-Spec (KL == 0.0)</span>
+          <span class="card-title">4. Lossless Tree-Spec (KL == 0.0)</span>
           <span class="pill" id="cb-pill-spec">pending</span>
         </div>
         <div class="kpi-val" id="cb-kpi-spec">-- <span class="hint">KL div</span></div>
@@ -1016,13 +1032,13 @@ details.think-box pre {{
         <div class="kv-list mt-14" id="cb-kv-spec"></div>
       </div>
 
-      <div class="card chart-box">
+      <div class="card chart-box span-2">
         <div class="card-head">
-          <span class="card-title">4. SuperCluster FWHT-E8 &amp; Delta Wire</span>
+          <span class="card-title">5. SuperCluster FWHT-E8 &amp; Delta Wire</span>
           <span class="pill" id="cb-pill-wire">pending</span>
         </div>
         <div class="kpi-val" id="cb-kpi-wire">-- <span class="hint">x wire ratio</span></div>
-        <div class="kpi-sub" id="cb-sub-wire">BLAKE2b-128 1-bit tamper rejection check</div>
+        <div class="kpi-sub" id="cb-sub-wire">FWHT-E8, NXQ4-Delta, FWHT-E8-Delta &amp; BLAKE2b-128 tamper rejection</div>
         <div class="mt-14" id="cb-chart-wire"></div>
         <div class="kv-list mt-14" id="cb-kv-wire"></div>
       </div>
@@ -2040,7 +2056,7 @@ details.think-box pre {{
     vp.classList.remove("ok", "danger");
     vp.classList.add("warn");
     vp.textContent = "running...";
-    setStatus("cb-status", "Executing 4 live mathematical & kernel refutation proofs...");
+    setStatus("cb-status", "Executing 5 live mathematical & kernel refutation proofs...");
     try {{
       const seed = Number($("cb-seed").value || 46);
       const quick = Boolean($("cb-quick").checked);
@@ -2090,16 +2106,66 @@ details.think-box pre {{
           document.createTextNode(Number(kv.bandwidth_reduction_x || 0).toFixed(2) + " "),
           el("span", {{ class: "hint" }}, "x BW cut")
         );
-        $("cb-sub-kv").textContent = `Transform cut: ${{Number(kv.transform_reduction_x || 0).toFixed(0)}}x | attn cos: ${{Number(kv.attn_cosine || 0).toFixed(5)}}`;
-        renderCeilingChart("cb-chart-kv", [
+        const hasE8Kv = kv.nxq2_e8_bw_reduction_x !== undefined && kv.nxq2_e8_bw_reduction_x !== null;
+        $("cb-sub-kv").textContent = hasE8Kv
+          ? `Transform cut: ${{Number(kv.transform_reduction_x || 0).toFixed(0)}}x | nxq4 cos: ${{Number(kv.attn_cosine || 0).toFixed(5)}} | e8 cos: ${{Number(kv.nxq2_e8_attn_cosine || 0).toFixed(5)}} vs h: ${{Number(kv.nxq2_h_attn_cosine || 0).toFixed(5)}}`
+          : `Transform cut: ${{Number(kv.transform_reduction_x || 0).toFixed(0)}}x | attn cos: ${{Number(kv.attn_cosine || 0).toFixed(5)}}`;
+        const kvBars = [
           {{ label: "FP32 Exact Bytes", value: kv.fp32_bytes, color: "#64748b" }},
           {{ label: kv.mode_used, value: kv.parseval_bytes, color: "#22d3ee" }},
-        ], (v) => fmtBytes(v));
-        fillKv("cb-kv-kv", [
+        ];
+        if (kv.nxq2_parseval_bytes !== undefined && kv.nxq2_parseval_bytes !== null) {{
+          kvBars.push({{ label: "nxq2_parseval", value: kv.nxq2_parseval_bytes, color: "#a78bfa" }});
+        }}
+        if (kv.nxq2_e8_parseval_bytes !== undefined && kv.nxq2_e8_parseval_bytes !== null) {{
+          kvBars.push({{ label: "nxq2_e8_parseval", value: kv.nxq2_e8_parseval_bytes, color: "#c084fc" }});
+        }}
+        renderCeilingChart("cb-chart-kv", kvBars, (v) => fmtBytes(v));
+        const kvPairs = [
           ["KV Mode", kv.mode_used],
           ["Parseval Used", String(kv.parseval_domain_used)],
           ["IP Max Err", String(kv.parseval_inner_product_max_err)],
           ["FP32 / Parseval", `${{Number(kv.fp32_ms || 0).toFixed(2)}} / ${{Number(kv.parseval_ms || 0).toFixed(2)}} ms`],
+        ];
+        if (hasE8Kv) {{
+          kvPairs.push(["nxq2_e8_parseval", `${{Number(kv.nxq2_e8_bw_reduction_x || 0).toFixed(2)}}x BW | cos ${{Number(kv.nxq2_e8_attn_cosine || 0).toFixed(5)}}`]);
+          kvPairs.push(["nxq2_parseval", `${{Number(kv.nxq2_h_bw_reduction_x || kv.nxq2_e8_bw_reduction_x || 0).toFixed(2)}}x BW | cos ${{Number(kv.nxq2_h_attn_cosine || 0).toFixed(5)}}`]);
+          kvPairs.push(["E8 > H Cosine", `${{kv.nxq2_e8_vs_h_cos_gain >= 0 ? "+" : ""}}${{Number(kv.nxq2_e8_vs_h_cos_gain || 0).toFixed(5)}} (${{kv.nxq2_e8_native_mode ? "registered" : "fallback"}})`]);
+        }}
+        fillKv("cb-kv-kv", kvPairs);
+      }}
+
+      const fu = proofs.fused_nxq_speedup;
+      if (fu) {{
+        setProofPill("cb-pill-fused", Boolean(fu.passed));
+        const ramBadge = $("cb-badge-fused-ram");
+        ramBadge.classList.remove("ok", "danger", "warn");
+        if (fu.zero_intermediate_ram) {{
+          ramBadge.classList.add("ok");
+          ramBadge.textContent = "0-int buf: verified";
+        }} else {{
+          ramBadge.classList.add("warn");
+          ramBadge.textContent = "0-int buf: false";
+        }}
+        $("cb-kpi-fused").replaceChildren(
+          document.createTextNode(Number(fu.speedup_x || 0).toFixed(2) + " "),
+          el("span", {{ class: "hint" }}, "x speedup")
+        );
+        $("cb-sub-fused").textContent = `max_abs_err: ${{Number(fu.max_abs_err || 0).toExponential(2)}} | sparse active: ${{(Number(fu.sparse_active_ratio || 0) * 100).toFixed(1)}}%`;
+        renderCeilingChart("cb-chart-fused", [
+          {{ label: "Separate (ms)", value: fu.separate_ms, color: "#f59e0b" }},
+          {{ label: "Fused Dense (ms)", value: fu.fused_ms, color: "#22d3ee" }},
+          {{ label: "Fused Sparse (ms)", value: fu.fused_sparse_ms, color: "#34d399" }},
+        ], (v) => v.toFixed(2) + " ms");
+        fillKv("cb-kv-fused", [
+          ["Shape (H,I,M)", fu.shape ? fu.shape.join("x") : "--"],
+          ["Max Abs Err", Number(fu.max_abs_err || 0).toExponential(2)],
+          ["QKV Err (4H/E8)", `${{Number(fu.qkv_err_nxq4_h || 0).toExponential(2)}} / ${{Number(fu.qkv_err_nxq2_e8 || 0).toExponential(2)}}`],
+          ["FFN Err (4H/E8)", `${{Number(fu.ffn_err_nxq4_h || 0).toExponential(2)}} / ${{Number(fu.ffn_err_nxq2_e8 || 0).toExponential(2)}}`],
+          ["Sparse Active", (Number(fu.sparse_active_ratio || 0) * 100).toFixed(1) + "%"],
+          ["Native Fused", String(Boolean(fu.native_fused_used))],
+          ["Zero Int RAM", String(Boolean(fu.zero_intermediate_ram))],
+          ["Time", Number(fu.elapsed_ms || 0).toFixed(2) + " ms"],
         ]);
       }}
 
@@ -2125,27 +2191,38 @@ details.think-box pre {{
         const ms = wr.modes || {{}};
         const e8m = ms.fwht_e8 || {{}};
         const dlm = ms.fwht_nxq4_delta || {{}};
+        const e8dm = ms.fwht_e8_delta;
         const i8m = ms.int8_g32 || {{}};
         const q4m = ms.fwht_nxq4 || {{}};
         setProofPill("cb-pill-wire", Boolean(wr.passed));
         $("cb-kpi-wire").replaceChildren(
-          document.createTextNode(Number(e8m.wire_ratio || 0).toFixed(2) + " "),
-          el("span", {{ class: "hint" }}, "x FWHT-E8")
+          document.createTextNode(Number((e8dm && e8dm.wire_ratio) || e8m.wire_ratio || 0).toFixed(2) + " "),
+          el("span", {{ class: "hint" }}, e8dm ? "x FWHT-E8-Delta" : "x FWHT-E8")
         );
-        $("cb-sub-wire").textContent = `Delta: ${{Number(dlm.wire_ratio || 0).toFixed(2)}}x (cos ${{Number(dlm.cosine || 0).toFixed(4)}}) | MAC tamper rejected: ${{String(wr.tamper_rejected)}}`;
-        renderCeilingChart("cb-chart-wire", [
+        $("cb-sub-wire").textContent = e8dm
+          ? `E8: ${{Number(e8m.wire_ratio || 0).toFixed(2)}}x | Q4-Delta: ${{Number(dlm.wire_ratio || 0).toFixed(2)}}x | E8-Delta: ${{Number(e8dm.wire_ratio || 0).toFixed(2)}}x (cos ${{Number(e8dm.cosine || 0).toFixed(4)}}) | MAC reject: ${{String(wr.tamper_rejected)}}`
+          : `Delta: ${{Number(dlm.wire_ratio || 0).toFixed(2)}}x (cos ${{Number(dlm.cosine || 0).toFixed(4)}}) | MAC tamper rejected: ${{String(wr.tamper_rejected)}}`;
+        const wireBars = [
           {{ label: "int8_g32", value: i8m.wire_ratio, color: "#f59e0b" }},
           {{ label: "fwht_nxq4", value: q4m.wire_ratio, color: "#22d3ee" }},
           {{ label: "fwht_e8", value: e8m.wire_ratio, color: "#c084fc" }},
           {{ label: "fwht_nxq4_delta", value: dlm.wire_ratio, color: "#2dd4bf" }},
-        ], (v) => v.toFixed(2) + "x");
-        fillKv("cb-kv-wire", [
+        ];
+        if (e8dm) {{
+          wireBars.push({{ label: "fwht_e8_delta", value: e8dm.wire_ratio, color: "#34d399" }});
+        }}
+        renderCeilingChart("cb-chart-wire", wireBars, (v) => v.toFixed(2) + "x");
+        const wirePairs = [
           ["Raw Bytes", String(wr.raw_bytes)],
-          ["FWHT-E8 Cos", Number(e8m.cosine || 0).toFixed(5)],
-          ["Delta Cos", Number(dlm.cosine || 0).toFixed(5)],
-          ["Tamper Reject", String(wr.tamper_rejected)],
-          ["Time", Number(wr.elapsed_ms || 0).toFixed(2) + " ms"],
-        ]);
+          ["FWHT-E8 Ratio/Cos", `${{Number(e8m.wire_ratio || 0).toFixed(2)}}x / ${{Number(e8m.cosine || 0).toFixed(5)}}`],
+          ["Q4-Delta Ratio/Cos", `${{Number(dlm.wire_ratio || 0).toFixed(2)}}x / ${{Number(dlm.cosine || 0).toFixed(5)}}`],
+        ];
+        if (e8dm) {{
+          wirePairs.push(["E8-Delta Ratio/Cos", `${{Number(e8dm.wire_ratio || 0).toFixed(2)}}x / ${{Number(e8dm.cosine || 0).toFixed(5)}} (${{e8dm.native_mode ? "native" : "fallback"}})`]);
+        }}
+        wirePairs.push(["Tamper Reject", String(wr.tamper_rejected)]);
+        wirePairs.push(["Time", Number(wr.elapsed_ms || 0).toFixed(2) + " ms"]);
+        fillKv("cb-kv-wire", wirePairs);
       }}
 
       vp.classList.remove("warn", "ok", "danger");

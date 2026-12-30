@@ -1,4 +1,4 @@
-"""NEXUS v46.0 TRANSCENDENCE — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v47.0 APOTHEOSIS — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -120,6 +120,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "CODEC_NXQ2_E8": (".nexter", "CODEC_NXQ2_E8"),
     "CODEC_NXQ_MIX": (".nexter", "CODEC_NXQ_MIX"),
     "run_refutation_suite": (".ui", "run_refutation_suite"),
+    # v47.0 APOTHEOSIS lazy exports
+    "NEXUS_KV_NXQ2_E8": (".native_ffi", "NEXUS_KV_NXQ2_E8"),
+    "nxq_qkv_proj_f32": (".native_ffi", "nxq_qkv_proj_f32"),
+    "nxq_ffn_swiglu_f32": (".native_ffi", "nxq_ffn_swiglu_f32"),
+    "nxq_shadow_forward_f32": (".native_ffi", "nxq_shadow_forward_f32"),
+    "ggml_try_ffn_swiglu_nxq_f32": (".native_ffi", "ggml_try_ffn_swiglu_nxq_f32"),
 }
 
 
@@ -260,4 +266,10 @@ __all__ = [
     "CODEC_NXQ2_E8",
     "CODEC_NXQ_MIX",
     "run_refutation_suite",
+    # v47.0 APOTHEOSIS exports
+    "NEXUS_KV_NXQ2_E8",
+    "nxq_qkv_proj_f32",
+    "nxq_ffn_swiglu_f32",
+    "nxq_shadow_forward_f32",
+    "ggml_try_ffn_swiglu_nxq_f32",
 ]

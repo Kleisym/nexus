@@ -43,7 +43,8 @@ public:
                NEXUS_GPU_CAP_U32_BUF | NEXUS_GPU_CAP_BATCH_DECODE | NEXUS_GPU_CAP_TREE_MASK |
                NEXUS_GPU_CAP_MLA | NEXUS_GPU_CAP_GROUPED_MOE |
                NEXUS_GPU_CAP_IQ2_XXS | NEXUS_GPU_CAP_IQ3_S |
-               NEXUS_GPU_CAP_NXQ4_H | NEXUS_GPU_CAP_NXQ2_H | NEXUS_GPU_CAP_NXQ2_E8;
+               NEXUS_GPU_CAP_NXQ4_H | NEXUS_GPU_CAP_NXQ2_H | NEXUS_GPU_CAP_NXQ2_E8 |
+               NEXUS_GPU_CAP_NXQ_FUSED_SWIGLU;
     }
 
     // Pre-decompose CSR escapes from a compact NX12 blob off the hot path (returns true if valid).

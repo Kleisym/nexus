@@ -5454,6 +5454,28 @@ static constexpr int8_t kParsevalNxq2LutI8[16] = {
 static constexpr float kParsevalNxq2InvScale = 1.5104176f / 100.0f;
 static constexpr uint32_t kParsevalNxq2BlockBytes = 10u;
 
+static constexpr float kParsevalNxq2E8InvScale = 1.0f / 64.0f;
+static constexpr uint32_t kParsevalNxq2E8BlockBytes = 10u;
+
+struct ParsevalE8Tables {
+    int8_t c1[256][8]{};
+    int8_t c2[256][8]{};
+    ParsevalE8Tables() noexcept {
+        (void)nexus_e8_get_codebook_i8(&c1[0][0], &c2[0][0]);
+    }
+};
+
+inline const ParsevalE8Tables& parseval_e8_tables() noexcept {
+    static const ParsevalE8Tables tbl;
+    return tbl;
+}
+
+inline int64_t parseval_load_i64_unaligned(const int8_t* p) noexcept {
+    int64_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
 static constexpr float kParsevalInvSqrt32 = 0.17677669529663688f;
 static constexpr uint64_t kParsevalSignSeed = 0x4E58514841443332ull;
 
@@ -5559,8 +5581,11 @@ inline float dot_nxq_parseval_f32(
     uint32_t n_groups,
     float d_mul
 ) noexcept {
-    static constexpr uint32_t kBlkB = (Bits == 4) ? kParsevalNxq4BlockBytes : kParsevalNxq2BlockBytes;
+    static constexpr uint32_t kBlkB = (Bits == 4)
+        ? kParsevalNxq4BlockBytes
+        : ((Bits == 28) ? kParsevalNxq2E8BlockBytes : kParsevalNxq2BlockBytes);
     static constexpr const int8_t* kLut = (Bits == 4) ? kParsevalNxq4LutI8 : kParsevalNxq2LutI8;
+    const ParsevalE8Tables* e8_tbl = (Bits == 28) ? &parseval_e8_tables() : nullptr;
 #if defined(NEXUS_KV_AVX2)
     const __m128i lut128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kLut));
     const __m128i mask = _mm_set1_epi8((Bits == 4) ? 0x0F : 0x03);
@@ -5574,6 +5599,22 @@ inline float dot_nxq_parseval_f32(
             const __m128i q16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 2u));
             w_lo = _mm_shuffle_epi8(lut128, _mm_and_si128(q16, mask));
             w_hi = _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q16, 4), mask));
+        } else if constexpr (Bits == 28) {
+            (void)lut128; (void)mask;
+            const __m128i c1_lo = _mm_set_epi64x(
+                parseval_load_i64_unaligned(e8_tbl->c1[bp[4u]]),
+                parseval_load_i64_unaligned(e8_tbl->c1[bp[2u]]));
+            const __m128i c2_lo = _mm_set_epi64x(
+                parseval_load_i64_unaligned(e8_tbl->c2[bp[5u]]),
+                parseval_load_i64_unaligned(e8_tbl->c2[bp[3u]]));
+            const __m128i c1_hi = _mm_set_epi64x(
+                parseval_load_i64_unaligned(e8_tbl->c1[bp[8u]]),
+                parseval_load_i64_unaligned(e8_tbl->c1[bp[6u]]));
+            const __m128i c2_hi = _mm_set_epi64x(
+                parseval_load_i64_unaligned(e8_tbl->c2[bp[9u]]),
+                parseval_load_i64_unaligned(e8_tbl->c2[bp[7u]]));
+            w_lo = _mm_add_epi8(c1_lo, c2_lo);
+            w_hi = _mm_add_epi8(c1_hi, c2_hi);
         } else {
             const __m128i q8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(bp + 2u));
             const __m128i p0 = _mm_and_si128(q8, mask);
@@ -5603,6 +5644,14 @@ inline float dot_nxq_parseval_f32(
             const uint8x16_t q16 = vld1q_u8(bp + 2u);
             w_lo = vqtbl1q_s8(lut, vandq_u8(q16, vdupq_n_u8(0x0Fu)));
             w_hi = vqtbl1q_s8(lut, vshrq_n_u8(q16, 4));
+        } else if constexpr (Bits == 28) {
+            (void)lut;
+            const int8x16_t c1_lo = vcombine_s8(vld1_s8(e8_tbl->c1[bp[2u]]), vld1_s8(e8_tbl->c1[bp[4u]]));
+            const int8x16_t c2_lo = vcombine_s8(vld1_s8(e8_tbl->c2[bp[3u]]), vld1_s8(e8_tbl->c2[bp[5u]]));
+            const int8x16_t c1_hi = vcombine_s8(vld1_s8(e8_tbl->c1[bp[6u]]), vld1_s8(e8_tbl->c1[bp[8u]]));
+            const int8x16_t c2_hi = vcombine_s8(vld1_s8(e8_tbl->c2[bp[7u]]), vld1_s8(e8_tbl->c2[bp[9u]]));
+            w_lo = vaddq_s8(c1_lo, c2_lo);
+            w_hi = vaddq_s8(c1_hi, c2_hi);
         } else {
             const uint8x8_t q8 = vld1_u8(bp + 2u);
             const uint8x8_t m03 = vdup_n_u8(0x03u);
@@ -5639,6 +5688,15 @@ inline float dot_nxq_parseval_f32(
                 gs += qr[j] * static_cast<float>(kLut[b & 0x0Fu]);
                 gs += qr[j + 16u] * static_cast<float>(kLut[b >> 4u]);
             }
+        } else if constexpr (Bits == 28) {
+            for (uint32_t e8 = 0u; e8 < 4u; ++e8) {
+                const int8_t* c1 = e8_tbl->c1[bp[2u + 2u * e8]];
+                const int8_t* c2 = e8_tbl->c2[bp[3u + 2u * e8]];
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    const int32_t wi = static_cast<int32_t>(c1[k]) + static_cast<int32_t>(c2[k]);
+                    gs += qr[e8 * 8u + k] * static_cast<float>(wi);
+                }
+            }
         } else {
             for (uint32_t j = 0u; j < 8u; ++j) {
                 const uint8_t b = bp[2u + j];
@@ -5662,8 +5720,11 @@ inline void accum_nxq_parseval_f32(
     uint32_t n_groups
 ) noexcept {
     if (wt == 0.0f) return;
-    static constexpr uint32_t kBlkB = (Bits == 4) ? kParsevalNxq4BlockBytes : kParsevalNxq2BlockBytes;
+    static constexpr uint32_t kBlkB = (Bits == 4)
+        ? kParsevalNxq4BlockBytes
+        : ((Bits == 28) ? kParsevalNxq2E8BlockBytes : kParsevalNxq2BlockBytes);
     static constexpr const int8_t* kLut = (Bits == 4) ? kParsevalNxq4LutI8 : kParsevalNxq2LutI8;
+    const ParsevalE8Tables* e8_tbl = (Bits == 28) ? &parseval_e8_tables() : nullptr;
 #if defined(NEXUS_KV_AVX2)
     const __m128i lut128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kLut));
     const __m128i mask = _mm_set1_epi8((Bits == 4) ? 0x0F : 0x03);
@@ -5677,6 +5738,22 @@ inline void accum_nxq_parseval_f32(
             const __m128i q16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 2u));
             w_lo = _mm_shuffle_epi8(lut128, _mm_and_si128(q16, mask));
             w_hi = _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q16, 4), mask));
+        } else if constexpr (Bits == 28) {
+            (void)lut128; (void)mask;
+            const __m128i c1_lo = _mm_set_epi64x(
+                parseval_load_i64_unaligned(e8_tbl->c1[bp[4u]]),
+                parseval_load_i64_unaligned(e8_tbl->c1[bp[2u]]));
+            const __m128i c2_lo = _mm_set_epi64x(
+                parseval_load_i64_unaligned(e8_tbl->c2[bp[5u]]),
+                parseval_load_i64_unaligned(e8_tbl->c2[bp[3u]]));
+            const __m128i c1_hi = _mm_set_epi64x(
+                parseval_load_i64_unaligned(e8_tbl->c1[bp[8u]]),
+                parseval_load_i64_unaligned(e8_tbl->c1[bp[6u]]));
+            const __m128i c2_hi = _mm_set_epi64x(
+                parseval_load_i64_unaligned(e8_tbl->c2[bp[9u]]),
+                parseval_load_i64_unaligned(e8_tbl->c2[bp[7u]]));
+            w_lo = _mm_add_epi8(c1_lo, c2_lo);
+            w_hi = _mm_add_epi8(c1_hi, c2_hi);
         } else {
             const __m128i q8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(bp + 2u));
             const __m128i p0 = _mm_and_si128(q8, mask);
@@ -5704,6 +5781,14 @@ inline void accum_nxq_parseval_f32(
             const uint8x16_t q16 = vld1q_u8(bp + 2u);
             w_lo = vqtbl1q_s8(lut, vandq_u8(q16, vdupq_n_u8(0x0Fu)));
             w_hi = vqtbl1q_s8(lut, vshrq_n_u8(q16, 4));
+        } else if constexpr (Bits == 28) {
+            (void)lut;
+            const int8x16_t c1_lo = vcombine_s8(vld1_s8(e8_tbl->c1[bp[2u]]), vld1_s8(e8_tbl->c1[bp[4u]]));
+            const int8x16_t c2_lo = vcombine_s8(vld1_s8(e8_tbl->c2[bp[3u]]), vld1_s8(e8_tbl->c2[bp[5u]]));
+            const int8x16_t c1_hi = vcombine_s8(vld1_s8(e8_tbl->c1[bp[6u]]), vld1_s8(e8_tbl->c1[bp[8u]]));
+            const int8x16_t c2_hi = vcombine_s8(vld1_s8(e8_tbl->c2[bp[7u]]), vld1_s8(e8_tbl->c2[bp[9u]]));
+            w_lo = vaddq_s8(c1_lo, c2_lo);
+            w_hi = vaddq_s8(c1_hi, c2_hi);
         } else {
             const uint8x8_t q8 = vld1_u8(bp + 2u);
             const uint8x8_t m03 = vdup_n_u8(0x03u);
@@ -5737,6 +5822,15 @@ inline void accum_nxq_parseval_f32(
                 op[j]       += sw * static_cast<float>(kLut[b & 0x0Fu]);
                 op[j + 16u] += sw * static_cast<float>(kLut[b >> 4u]);
             }
+        } else if constexpr (Bits == 28) {
+            for (uint32_t e8 = 0u; e8 < 4u; ++e8) {
+                const int8_t* c1 = e8_tbl->c1[bp[2u + 2u * e8]];
+                const int8_t* c2 = e8_tbl->c2[bp[3u + 2u * e8]];
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    const int32_t wi = static_cast<int32_t>(c1[k]) + static_cast<int32_t>(c2[k]);
+                    op[e8 * 8u + k] += sw * static_cast<float>(wi);
+                }
+            }
         } else {
             for (uint32_t j = 0u; j < 8u; ++j) {
                 const uint8_t b = bp[2u + j];
@@ -5767,7 +5861,9 @@ inline void parseval_attend_tile(
     float weights[kFlashTileTok]
 ) noexcept {
     if (tlen == 0u) return;
-    static constexpr size_t kBlkB = (Bits == 4) ? kParsevalNxq4BlockBytes : kParsevalNxq2BlockBytes;
+    static constexpr size_t kBlkB = (Bits == 4)
+        ? kParsevalNxq4BlockBytes
+        : ((Bits == 28) ? kParsevalNxq2E8BlockBytes : kParsevalNxq2BlockBytes);
     const size_t tok_bytes = static_cast<size_t>(n_groups) * kBlkB;
     double m_tile = -1e300;
     for (uint32_t t = 0u; t < tlen; ++t) {
@@ -5897,10 +5993,11 @@ NEXUS_API int32_t nexus_disk_kv_attend64_masked_f32(
         const bool is_bf16_pg = (d.mode_id == 1u && (d.codec_id == 0u || d.codec_id == 4u || d.codec_id == 5u || d.codec_id == 11u));
         const bool is_nxq4_pg = (d.mode_id == 8u && d.codec_id == 21u);
         const bool is_nxq2_pg = (d.mode_id == 9u && d.codec_id == 22u);
-        if (!is_bf16_pg && !is_nxq4_pg && !is_nxq2_pg) {
+        const bool is_nxq2_e8_pg = (d.mode_id == 10u && d.codec_id == 23u);
+        if (!is_bf16_pg && !is_nxq4_pg && !is_nxq2_pg && !is_nxq2_e8_pg) {
             return -4;
         }
-        if (is_nxq4_pg || is_nxq2_pg) {
+        if (is_nxq4_pg || is_nxq2_pg || is_nxq2_e8_pg) {
             if ((head_dim % 32u) != 0u) return -4;
             has_nxq_pages = true;
         }
@@ -6289,10 +6386,15 @@ NEXUS_API int32_t nexus_disk_kv_attend64_masked_f32(
                     }
 
                     if (desc.num_tokens == 0u) continue;
-                    if (desc.mode_id == 8u || desc.mode_id == 9u) {
+                    if (desc.mode_id == 8u || desc.mode_id == 9u || desc.mode_id == 10u) {
                         const bool is4 = (desc.mode_id == 8u);
-                        const uint32_t blk_b = is4 ? kParsevalNxq4BlockBytes : kParsevalNxq2BlockBytes;
-                        const float inv_sc = is4 ? kParsevalNxq4InvScale : kParsevalNxq2InvScale;
+                        const bool is_e8 = (desc.mode_id == 10u);
+                        const uint32_t blk_b = is4
+                            ? kParsevalNxq4BlockBytes
+                            : (is_e8 ? kParsevalNxq2E8BlockBytes : kParsevalNxq2BlockBytes);
+                        const float inv_sc = is4
+                            ? kParsevalNxq4InvScale
+                            : (is_e8 ? kParsevalNxq2E8InvScale : kParsevalNxq2InvScale);
                         const uint32_t n_groups = head_dim / 32u;
                         const uint64_t tok_bytes = static_cast<uint64_t>(n_groups) * blk_b;
                         const uint64_t half_bytes = static_cast<uint64_t>(num_kv_heads) * desc.num_tokens * tok_bytes;
@@ -6332,6 +6434,13 @@ NEXUS_API int32_t nexus_disk_kv_attend64_masked_f32(
                                     const uint32_t q_global = q_base_idx + g;
                                     if (is4) {
                                         parseval_attend_tile<4>(
+                                            q_nxq_ptr + static_cast<size_t>(q_global) * head_dim,
+                                            k_tile, v_tile, eff_len, n_groups, head_dim, inv_sc, inv_sc,
+                                            tl_m_nxq_ptr[q_global], tl_l_nxq_ptr[q_global],
+                                            tl_o_nxq_ptr + static_cast<size_t>(q_global) * head_dim,
+                                            scores, weights);
+                                    } else if (is_e8) {
+                                        parseval_attend_tile<28>(
                                             q_nxq_ptr + static_cast<size_t>(q_global) * head_dim,
                                             k_tile, v_tile, eff_len, n_groups, head_dim, inv_sc, inv_sc,
                                             tl_m_nxq_ptr[q_global], tl_l_nxq_ptr[q_global],
@@ -9105,7 +9214,7 @@ NEXUS_API int32_t nexus_kv_attend_nxq_parseval_f32(
         num_q_heads == 0u || num_kv_heads == 0u || num_q_tokens == 0u ||
         head_dim == 0u || (head_dim % 32u) != 0u ||
         num_q_heads < num_kv_heads || (num_q_heads % num_kv_heads) != 0u ||
-        (nxq_bits != 2 && nxq_bits != 4) || !std::isfinite(inv_sqrt_d)) {
+        (nxq_bits != 2 && nxq_bits != 4 && nxq_bits != 28) || !std::isfinite(inv_sqrt_d)) {
         return -1;
     }
     const size_t total_out = static_cast<size_t>(num_q_heads) * num_q_tokens * head_dim;
@@ -9116,10 +9225,11 @@ NEXUS_API int32_t nexus_kv_attend_nxq_parseval_f32(
     if (!k_nxq || !v_nxq) return -1;
 
     const bool is4 = (nxq_bits == 4);
+    const bool is_e8 = (nxq_bits == 28);
     const uint32_t n_groups = head_dim / 32u;
-    const size_t blk_b = is4 ? kParsevalNxq4BlockBytes : kParsevalNxq2BlockBytes;
+    const size_t blk_b = is4 ? kParsevalNxq4BlockBytes : (is_e8 ? kParsevalNxq2E8BlockBytes : kParsevalNxq2BlockBytes);
     const size_t tok_b = static_cast<size_t>(n_groups) * blk_b;
-    const float inv_sc = is4 ? kParsevalNxq4InvScale : kParsevalNxq2InvScale;
+    const float inv_sc = is4 ? kParsevalNxq4InvScale : (is_e8 ? kParsevalNxq2E8InvScale : kParsevalNxq2InvScale);
     const float q_scale = inv_sqrt_d * kLog2e * inv_sc;
     const uint32_t q_group = num_q_heads / num_kv_heads;
     const bool use_rad = (use_rademacher != 0);
@@ -9194,6 +9304,9 @@ NEXUS_API int32_t nexus_kv_attend_nxq_parseval_f32(
                             if (is4) {
                                 parseval_attend_tile<4>(qr, k_h + static_cast<size_t>(t0) * tok_b, v_h + static_cast<size_t>(t0) * tok_b,
                                                         tlen, n_groups, head_dim, 1.0f, 1.0f, m_t, l_t, o_t, scores, weights);
+                            } else if (is_e8) {
+                                parseval_attend_tile<28>(qr, k_h + static_cast<size_t>(t0) * tok_b, v_h + static_cast<size_t>(t0) * tok_b,
+                                                         tlen, n_groups, head_dim, 1.0f, 1.0f, m_t, l_t, o_t, scores, weights);
                             } else {
                                 parseval_attend_tile<2>(qr, k_h + static_cast<size_t>(t0) * tok_b, v_h + static_cast<size_t>(t0) * tok_b,
                                                         tlen, n_groups, head_dim, 1.0f, 1.0f, m_t, l_t, o_t, scores, weights);
@@ -9280,6 +9393,9 @@ NEXUS_API int32_t nexus_kv_attend_nxq_parseval_f32(
                 if (is4) {
                     parseval_attend_tile<4>(q_rot, k_h + static_cast<size_t>(t0) * tok_b, v_h + static_cast<size_t>(t0) * tok_b,
                                             tlen, n_groups, head_dim, 1.0f, 1.0f, m_t, l_t, dst, scores, weights);
+                } else if (is_e8) {
+                    parseval_attend_tile<28>(q_rot, k_h + static_cast<size_t>(t0) * tok_b, v_h + static_cast<size_t>(t0) * tok_b,
+                                             tlen, n_groups, head_dim, 1.0f, 1.0f, m_t, l_t, dst, scores, weights);
                 } else {
                     parseval_attend_tile<2>(q_rot, k_h + static_cast<size_t>(t0) * tok_b, v_h + static_cast<size_t>(t0) * tok_b,
                                             tlen, n_groups, head_dim, 1.0f, 1.0f, m_t, l_t, dst, scores, weights);
@@ -9329,7 +9445,7 @@ NEXUS_API int32_t nexus_kv_paged_attend_nxq_parseval_f32(
         num_q_heads == 0u || num_kv_heads == 0u || num_q_tokens == 0u ||
         page_size == 0u || head_dim == 0u || (head_dim % 32u) != 0u ||
         num_q_heads < num_kv_heads || (num_q_heads % num_kv_heads) != 0u ||
-        (nxq_bits != 2 && nxq_bits != 4) || !std::isfinite(inv_sqrt_d)) {
+        (nxq_bits != 2 && nxq_bits != 4 && nxq_bits != 28) || !std::isfinite(inv_sqrt_d)) {
         return -1;
     }
     const size_t total_out = static_cast<size_t>(num_q_heads) * num_q_tokens * head_dim;
@@ -9347,12 +9463,13 @@ NEXUS_API int32_t nexus_kv_paged_attend_nxq_parseval_f32(
     }
 
     const bool is4 = (nxq_bits == 4);
+    const bool is_e8 = (nxq_bits == 28);
     const uint32_t n_groups = head_dim / 32u;
-    const size_t blk_b = is4 ? kParsevalNxq4BlockBytes : kParsevalNxq2BlockBytes;
+    const size_t blk_b = is4 ? kParsevalNxq4BlockBytes : (is_e8 ? kParsevalNxq2E8BlockBytes : kParsevalNxq2BlockBytes);
     const size_t tok_b = static_cast<size_t>(n_groups) * blk_b;
     const size_t pg_b = static_cast<size_t>(page_size) * tok_b;
     const size_t head_b = static_cast<size_t>(num_phys_pages) * pg_b;
-    const float inv_sc = is4 ? kParsevalNxq4InvScale : kParsevalNxq2InvScale;
+    const float inv_sc = is4 ? kParsevalNxq4InvScale : (is_e8 ? kParsevalNxq2E8InvScale : kParsevalNxq2InvScale);
     const float q_scale = inv_sqrt_d * kLog2e * inv_sc;
     const uint32_t q_group = num_q_heads / num_kv_heads;
     const bool use_rad = (use_rademacher != 0);
@@ -9448,6 +9565,9 @@ NEXUS_API int32_t nexus_kv_paged_attend_nxq_parseval_f32(
                                 if (is4) {
                                     parseval_attend_tile<4>(qr, k_pg + static_cast<size_t>(t0) * tok_b, v_pg + static_cast<size_t>(t0) * tok_b,
                                                             tlen, n_groups, head_dim, 1.0f, 1.0f, m_t, l_t, o_t, scores, weights);
+                                } else if (is_e8) {
+                                    parseval_attend_tile<28>(qr, k_pg + static_cast<size_t>(t0) * tok_b, v_pg + static_cast<size_t>(t0) * tok_b,
+                                                             tlen, n_groups, head_dim, 1.0f, 1.0f, m_t, l_t, o_t, scores, weights);
                                 } else {
                                     parseval_attend_tile<2>(qr, k_pg + static_cast<size_t>(t0) * tok_b, v_pg + static_cast<size_t>(t0) * tok_b,
                                                             tlen, n_groups, head_dim, 1.0f, 1.0f, m_t, l_t, o_t, scores, weights);
@@ -9536,6 +9656,9 @@ NEXUS_API int32_t nexus_kv_paged_attend_nxq_parseval_f32(
                     if (is4) {
                         parseval_attend_tile<4>(q_rot, k_pg + static_cast<size_t>(t0) * tok_b, v_pg + static_cast<size_t>(t0) * tok_b,
                                                 tlen, n_groups, head_dim, 1.0f, 1.0f, m_t, l_t, dst, scores, weights);
+                    } else if (is_e8) {
+                        parseval_attend_tile<28>(q_rot, k_pg + static_cast<size_t>(t0) * tok_b, v_pg + static_cast<size_t>(t0) * tok_b,
+                                                 tlen, n_groups, head_dim, 1.0f, 1.0f, m_t, l_t, dst, scores, weights);
                     } else {
                         parseval_attend_tile<2>(q_rot, k_pg + static_cast<size_t>(t0) * tok_b, v_pg + static_cast<size_t>(t0) * tok_b,
                                                 tlen, n_groups, head_dim, 1.0f, 1.0f, m_t, l_t, dst, scores, weights);

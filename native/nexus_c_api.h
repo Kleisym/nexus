@@ -538,7 +538,7 @@ NEXUS_API int32_t nexus_kv_paged_attn_quant_f32(
 
 typedef enum NexusKvDtype {
     NEXUS_KV_F32 = 0, NEXUS_KV_BF16 = 1, NEXUS_KV_Q4_G32 = 2, NEXUS_KV_K8V4 = 3, NEXUS_KV_Q8_G32 = 4,
-    NEXUS_KV_NXQ4_H = 5, NEXUS_KV_NXQ2_H = 6
+    NEXUS_KV_NXQ4_H = 5, NEXUS_KV_NXQ2_H = 6, NEXUS_KV_NXQ2_E8 = 7
 } NexusKvDtype;
 
 /* Compute exact BF16-rounded page statistics (when out_k_bf16_or_null != NULL) and optional IEEE CRC32.
@@ -2604,6 +2604,10 @@ NEXUS_API int32_t nexus_ggml_try_flash_attn_prefill_f32(
 #define NEXUS_LAYER_DTYPE_IQ2_XS     9u
 #define NEXUS_LAYER_DTYPE_IQ1_S      10u
 #define NEXUS_LAYER_DTYPE_RAW_BYTES  11u
+#define NEXUS_LAYER_DTYPE_NXQ4_H     40u
+#define NEXUS_LAYER_DTYPE_NXQ2_H     41u
+#define NEXUS_LAYER_DTYPE_NXQ2_E8    43u
+#define NEXUS_LAYER_DTYPE_NXQ_MIX    44u
 
 #define NEXUS_LAYER_REC_FLAG_PINNED_HINT  (1u << 0)
 #define NEXUS_LAYER_REC_FLAG_RAW_FALLBACK (1u << 1)
@@ -3090,6 +3094,147 @@ NEXUS_API int32_t nexus_kv_paged_attend_nxq_parseval_f32(
 );
 
 #endif /* NEXUS_LATTICE_KERNELS_ABI_DEFINED */
+
+#ifndef NEXUS_FUSED_NXQ_ABI_DEFINED
+#define NEXUS_FUSED_NXQ_ABI_DEFINED 1
+
+/* ============================================================================
+ * NEXUS v47.0 APOTHEOSIS: Fused NXQ QKV, Gate-First SwiGLU, Shadow Forward,
+ * and GGML Fused SwiGLU Bridge (qtype in {40=NXQ4_H, 41=NXQ2_H, 43=NXQ2_E8})
+ * ============================================================================ */
+
+/* Per-layer descriptor for nexus_nxq_shadow_forward_f32 (C POD).
+ * Projection layouts:
+ *   wq_q: [num_q_heads * head_dim, hidden_dim]
+ *   wk_q: [num_kv_heads * head_dim, hidden_dim]
+ *   wv_q: [num_kv_heads * head_dim, hidden_dim]
+ *   wo_q: [hidden_dim, num_q_heads * head_dim]
+ *   wgate_q, wup_q: [inter_dim, hidden_dim]
+ *   wdown_q: [hidden_dim, inter_dim]
+ * Optional norms (attn_norm_f32, ffn_norm_f32) default to unit scale if NULL.
+ * Optional CSR outlier pointers (o*) are evaluated against unrotated inputs.
+ */
+typedef struct NexusNxqShadowLayerDesc {
+    const float*               attn_norm_f32;
+    const float*               ffn_norm_f32;
+    const uint8_t*             wq_q;
+    const uint8_t*             wk_q;
+    const uint8_t*             wv_q;
+    const uint8_t*             wo_q;
+    const uint8_t*             wgate_q;
+    const uint8_t*             wup_q;
+    const uint8_t*             wdown_q;
+    const NexusSparseOutliers* oq;
+    const NexusSparseOutliers* ok;
+    const NexusSparseOutliers* ov;
+    const NexusSparseOutliers* oo;
+    const NexusSparseOutliers* ogate;
+    const NexusSparseOutliers* oup;
+    const NexusSparseOutliers* odown;
+    int32_t                    qtype;
+    int32_t                    reserved;
+} NexusNxqShadowLayerDesc;
+
+/* Fused Q/K/V projection sharing a single FWHT-32 + Q8_0 activation quantization
+ * inside one thread-pool dispatch. Applies optional CSR outliers on unrotated x. */
+NEXUS_API int32_t nexus_nxq_qkv_proj_f32(
+    const uint8_t* wq_q,
+    const uint8_t* wk_q,
+    const uint8_t* wv_q,
+    uint32_t q_rows,
+    uint32_t k_rows,
+    uint32_t v_rows,
+    uint32_t cols,
+    int32_t qtype,
+    const float* x_f32,
+    uint32_t M,
+    const NexusSparseOutliers* oq_or_null,
+    const NexusSparseOutliers* ok_or_null,
+    const NexusSparseOutliers* ov_or_null,
+    float* yq_f32,
+    float* yk_f32,
+    float* yv_f32
+);
+
+/* Fused Gate+Up+SwiGLU sharing a single FWHT-32 + Q8_0 activation quantization
+ * with zero intermediate heap buffer for FFN hidden activations.
+ * Applies ogate_or_null CSR outlier BEFORE checking gate_threshold; when
+ * gate_threshold > 0.0f && fabsf(gate) < gate_threshold, skips wup_q, writes
+ * 0.0f, and does NOT increment *out_active_count_or_null. */
+NEXUS_API int32_t nexus_nxq_ffn_swiglu_f32(
+    const uint8_t* wgate_q,
+    const uint8_t* wup_q,
+    uint32_t inter_dim,
+    uint32_t hidden_dim,
+    int32_t qtype,
+    const float* x_f32,
+    uint32_t M,
+    float gate_threshold,
+    const NexusSparseOutliers* ogate_or_null,
+    const NexusSparseOutliers* oup_or_null,
+    float* out_f32,
+    uint32_t* out_active_count_or_null
+);
+
+/* Full multi-layer NXQ shadow forward matching _FastShadowRunner bit-for-bit:
+ *   - RoPE pairing: half-split (x[0..half-1], x[half..2*half-1]),
+ *     freq[k] = 1.0 / (rope_theta ** (2*k / head_dim)).
+ *   - RMSNorm: inv_rms = 1 / sqrt(mean(x^2) + rms_eps).
+ *   - KV buffers: kv_k_f32, kv_v_f32 laid out [num_layers, num_kv_heads, kv_max_seq, head_dim]
+ *     FP32; appends tokens m in [0..M) at slot kv_prefix_len + m.
+ *   - attn_mask_or_null: [M, kv_prefix_len + M] row-major FP32 boolean-style mask
+ *     matching _FastShadowRunner: values > 0.0f allow attention, values <= 0.0f mask out.
+ *     When NULL, uses causal mask (key slot t <= kv_prefix_len + m) for M > 1 or full
+ *     prefix+self ([0, kv_prefix_len + 1)) for M == 1.
+ *   - pos_ids: [M] token positions for RoPE (defaults to kv_prefix_len + m if NULL).
+ *   - out_hidden_or_null: optional [M, hidden_dim] after optional final_norm_f32.
+ *   - out_logits_or_null: optional [M, vocab_size] via lm_head_q_or_null (NXQ {40,41,43})
+ *     or lm_head_f32_or_null (FP32 row-major [vocab_size, hidden_dim]). */
+NEXUS_API int32_t nexus_nxq_shadow_forward_f32(
+    const NexusNxqShadowLayerDesc* layers,
+    uint32_t num_layers,
+    const float* final_norm_f32,
+    const float* lm_head_f32_or_null,
+    const uint8_t* lm_head_q_or_null,
+    int32_t lm_head_qtype,
+    const NexusSparseOutliers* lm_head_outliers_or_null,
+    uint32_t vocab_size,
+    uint32_t hidden_dim,
+    uint32_t inter_dim,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    float rms_eps,
+    float rope_theta,
+    const float* x_in_f32,
+    uint32_t M,
+    const int32_t* pos_ids,
+    const float* attn_mask_or_null,
+    uint32_t kv_prefix_len,
+    uint32_t kv_max_seq,
+    float* kv_k_f32,
+    float* kv_v_f32,
+    float* out_hidden_or_null,
+    float* out_logits_or_null
+);
+
+/* GGML fused NXQ Gate+Up+SwiGLU bridge (returns 1 if handled, 0 fallback, <0 error). */
+NEXUS_API int32_t nexus_ggml_try_ffn_swiglu_nxq_f32(
+    const uint8_t* wgate_q,
+    const uint8_t* wup_q,
+    uint32_t inter_dim,
+    uint32_t hidden_dim,
+    int32_t ggml_type,
+    const float* x_f32,
+    uint32_t M,
+    float gate_threshold,
+    const NexusSparseOutliers* ogate_or_null,
+    const NexusSparseOutliers* oup_or_null,
+    float* out_f32,
+    uint32_t* out_active_count_or_null
+);
+
+#endif /* NEXUS_FUSED_NXQ_ABI_DEFINED */
 
 #ifdef __cplusplus
 }

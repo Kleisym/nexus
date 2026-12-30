@@ -1409,6 +1409,26 @@ int32_t ggml_nexus_try_mul_mat_nxq(
         x_is_rotated, outliers_or_null, x_unrot_or_null, y_f32);
 }
 
+int32_t ggml_nexus_try_ffn_swiglu_nxq_f32(
+    const uint8_t* wgate_q,
+    const uint8_t* wup_q,
+    uint32_t inter_dim,
+    uint32_t hidden_dim,
+    int32_t ggml_type,
+    const float* x_f32,
+    uint32_t M,
+    float gate_threshold,
+    const NexusSparseOutliers* ogate_or_null,
+    const NexusSparseOutliers* oup_or_null,
+    float* out_f32,
+    uint32_t* out_active_count_or_null
+) {
+    return nexus_ggml_try_ffn_swiglu_nxq_f32(
+        wgate_q, wup_q, inter_dim, hidden_dim, ggml_type,
+        x_f32, M, gate_threshold, ogate_or_null, oup_or_null,
+        out_f32, out_active_count_or_null);
+}
+
 int32_t ggml_nexus_try_mul_mat_id(
     int32_t ggml_w_type,
     const void* w_3d,
@@ -2453,6 +2473,7 @@ static const struct ggml_backend_feature* nexus_proc_get_features(ggml_backend_r
         { "NEXUS_PAGED_KV",   "1" },
         { "NEXUS_NXQ_H",      "1" },
         { "NEXUS_E8_LATTICE", "1" },
+        { "NEXUS_FUSED_NXQ",  "1" },
         { nullptr,            nullptr },
     };
     s_features[0].value = nexus_isa_name();

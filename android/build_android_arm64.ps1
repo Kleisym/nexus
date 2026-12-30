@@ -110,6 +110,7 @@ Write-Host "=== Building libnexus_core.so (ARM64 NEON+DotProd+FP16) ==="
     (Join-Path $NativeDir "nexus_hybrid_kernels.cpp") `
     (Join-Path $NativeDir "nexus_nxq_kernels.cpp") `
     (Join-Path $NativeDir "nexus_lattice_kernels.cpp") `
+    (Join-Path $NativeDir "nexus_fused_nxq.cpp") `
     @ExtraObjs `
     -pthread -llog `
     -o (Join-Path $OutDir "libnexus_core.so")

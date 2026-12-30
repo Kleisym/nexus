@@ -283,6 +283,21 @@ int32_t ggml_nexus_try_mul_mat_nxq(
     float* y_f32
 );
 
+int32_t ggml_nexus_try_ffn_swiglu_nxq_f32(
+    const uint8_t* wgate_q,
+    const uint8_t* wup_q,
+    uint32_t inter_dim,
+    uint32_t hidden_dim,
+    int32_t ggml_type,
+    const float* x_f32,
+    uint32_t M,
+    float gate_threshold,
+    const NexusSparseOutliers* ogate_or_null,
+    const NexusSparseOutliers* oup_or_null,
+    float* out_f32,
+    uint32_t* out_active_count_or_null
+);
+
 int32_t ggml_nexus_try_mul_mat_id(
     int32_t ggml_w_type,
     const void* w_3d,

@@ -41,6 +41,7 @@ MODE_FP16 = "fp16"
 MODE_MLA_LATENT_BF16 = "mla_latent_bf16"
 MODE_NXQ4_KV = "nxq4_kv"
 MODE_NXQ2_KV = "nxq2_kv"
+MODE_NXQ2_E8_KV = "nxq2_e8_kv"
 
 VALID_MODES: tuple[str, ...] = (
     MODE_BF16_EXACT,
@@ -52,6 +53,7 @@ VALID_MODES: tuple[str, ...] = (
     MODE_MLA_LATENT_BF16,
     MODE_NXQ4_KV,
     MODE_NXQ2_KV,
+    MODE_NXQ2_E8_KV,
 )
 
 MODE_TO_ID: dict[str, int] = {
@@ -64,12 +66,15 @@ MODE_TO_ID: dict[str, int] = {
     MODE_MLA_LATENT_BF16: 7,
     MODE_NXQ4_KV: 8,
     MODE_NXQ2_KV: 9,
+    MODE_NXQ2_E8_KV: 10,
 }
 ID_TO_MODE: dict[int, str] = {v: k for k, v in MODE_TO_ID.items()}
 
 MODE_ALIASES: dict[str, str] = {
     "fwht_nxq4": MODE_NXQ4_KV,
     "fwht_nxq2": MODE_NXQ2_KV,
+    "fwht_e8": MODE_NXQ2_E8_KV,
+    "fwht_nxq2_e8": MODE_NXQ2_E8_KV,
 }
 
 
@@ -89,6 +94,7 @@ CODEC_QUANT_Q4_0 = 7
 CODEC_ZEXP_COMPACT = 11
 CODEC_NXQ4_H = 21
 CODEC_NXQ2_H = 22
+CODEC_NXQ2_E8 = 23
 
 CODEC_NAMES: dict[int, str] = {
     CODEC_RAW: "RAW_BYPASS",
@@ -101,6 +107,7 @@ CODEC_NAMES: dict[int, str] = {
     CODEC_ZEXP_COMPACT: "ZEXP_COMPACT",
     CODEC_NXQ4_H: "NXQ4_H",
     CODEC_NXQ2_H: "NXQ2_H",
+    CODEC_NXQ2_E8: "NXQ2_E8",
 }
 
 PROFILE_FAST = "fast"
@@ -2356,6 +2363,233 @@ _NXQ_SIGN_SEED = np.uint64(0x4E58514841443332)
 _NXQ_SIGN_CACHE: dict[int, np.ndarray] = {}
 _NXQ4_BLOCK_BYTES = 18
 _NXQ2_BLOCK_BYTES = 10
+_NXQ2_E8_BLOCK_BYTES = 10
+_NXQ2_E8_INV_SCALE = np.float32(1.0 / 64.0)
+_NXQ2_E8_ALPHA2 = np.float32(19.0 / 32.0)
+
+
+def _build_e8_codebooks() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build canonical kE8C1[256][8], kE8C2[256][8] float32 codebooks and Type-1 LUT."""
+    c1 = np.zeros((256, 8), dtype=np.int8)
+    t1_lut = np.zeros((8, 8, 4), dtype=np.uint8)
+    idx = 0
+    for i in range(8):
+        for j in range(i + 1, 8):
+            for s in range(4):
+                c1[idx, i] = np.int8(-64 if (s & 2) else 64)
+                c1[idx, j] = np.int8(-64 if (s & 1) else 64)
+                t1_lut[i, j, s] = np.uint8(idx)
+                t1_lut[j, i, ((s & 1) << 1) | ((s >> 1) & 1)] = np.uint8(idx)
+                idx += 1
+    for m7 in range(128):
+        pop = m7.bit_count() if hasattr(int, "bit_count") else bin(m7).count("1")
+        m8 = m7 | ((pop & 1) << 7)
+        for k in range(8):
+            c1[idx, k] = np.int8(-32 if ((m8 >> k) & 1) else 32)
+        idx += 1
+    for i in range(8):
+        for neg in (0, 1):
+            c1[240 + (i << 1) + neg, i] = np.int8(-64 if neg else 64)
+    c2 = ((c1.astype(np.int32) * 19) // 32).astype(np.int8)
+    c1_f = (c1.astype(np.float32) * _NXQ2_E8_INV_SCALE).astype(np.float32)
+    c2_f = (c2.astype(np.float32) * _NXQ2_E8_INV_SCALE).astype(np.float32)
+    c1_f.setflags(write=False)
+    c2_f.setflags(write=False)
+    t1_lut.setflags(write=False)
+    return c1_f, c2_f, t1_lut
+
+
+_E8_C1_F32, _E8_C2_F32, _E8_T1_IDX_LUT = _build_e8_codebooks()
+
+
+def _e8_3cands_indices_np(
+    v: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized exact O(8) Type-1/2/3 candidate indices and dots for ``v [N, 8]``."""
+    N = int(v.shape[0])
+    rows_ar = np.arange(N, dtype=np.int64)
+    av = np.abs(v)
+
+    top2 = np.argpartition(av, -2, axis=1)[:, -2:]
+    i1 = np.minimum(top2[:, 0], top2[:, 1])
+    j1 = np.maximum(top2[:, 0], top2[:, 1])
+    vi = v[rows_ar, i1]
+    vj = v[rows_ar, j1]
+    s1 = ((vi < np.float32(0.0)).astype(np.int32) << 1) | (vj < np.float32(0.0)).astype(np.int32)
+    idx_t1 = _E8_T1_IDX_LUT[i1, j1, s1]
+    dot_t1 = np.abs(vi) + np.abs(vj)
+
+    neg = (v < np.float32(0.0)).astype(np.int32)
+    bits_w = (1 << np.arange(8, dtype=np.int32))[None, :]
+    m8 = np.sum(neg * bits_w, axis=1)
+    odd = (np.sum(neg, axis=1) & 1) != 0
+    kmin = np.argmin(av, axis=1)
+    m8_even = m8 ^ np.where(odd, 1 << kmin, 0)
+    idx_t2 = (112 + (m8_even & 0x7F)).astype(np.uint8)
+    dot_t2 = np.float32(0.5) * (
+        np.sum(av, axis=1) - np.where(odd, np.float32(2.0) * av[rows_ar, kmin], np.float32(0.0))
+    )
+
+    imax = np.argmax(av, axis=1)
+    vimax = v[rows_ar, imax]
+    idx_t3 = (240 + (imax << 1) + (vimax < np.float32(0.0)).astype(np.int32)).astype(np.uint8)
+    dot_t3 = np.abs(vimax)
+    return idx_t1, dot_t1, idx_t2, dot_t2, idx_t3, dot_t3
+
+
+def _e8_nearest_3cand_np(v: np.ndarray, alpha: np.float32) -> np.ndarray:
+    """Return best single-shell index in kE8C1 minimizing ||v - alpha * c / 64||^2."""
+    idx_t1, dot_t1, idx_t2, dot_t2, idx_t3, dot_t3 = _e8_3cands_indices_np(v)
+    a2 = np.float32(2.0) * alpha
+    aa = alpha * alpha
+    sc1 = a2 * dot_t1 - np.float32(2.0) * aa
+    sc2 = a2 * dot_t2 - np.float32(2.0) * aa
+    sc3 = a2 * dot_t3 - aa
+    best = np.where(sc1 >= sc2, idx_t1, idx_t2)
+    best_sc = np.maximum(sc1, sc2)
+    return np.where(sc3 > best_sc, idx_t3, best).astype(np.uint8)
+
+
+def _e8_encode_blocks_np(w_blk: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact O(8) 2-shell canonical NXQ2_E8 encoder for [N_blk, 32] float32 blocks."""
+    n_blk = int(w_blk.shape[0])
+    if n_blk == 0:
+        return (
+            np.empty(0, dtype=np.float16),
+            np.empty((0, 4), dtype=np.uint8),
+            np.empty((0, 4), dtype=np.uint8),
+        )
+    alpha2 = _NXQ2_E8_ALPHA2
+    inv_1pa2 = np.float32(1.0) / (np.float32(1.0) + alpha2)
+    rms = np.sqrt(np.mean(w_blk * w_blk, axis=1)).astype(np.float32)
+    rms = np.where(np.isfinite(rms), rms, np.float32(0.0))
+
+    best_mse = np.full(n_blk, np.float32(np.inf), dtype=np.float32)
+    best_d = np.zeros(n_blk, dtype=np.float16)
+    best_i1 = np.zeros((n_blk, 4), dtype=np.uint8)
+    best_i2 = np.zeros((n_blk, 4), dtype=np.uint8)
+    u_g = w_blk.reshape(n_blk * 4, 8)
+    zero_mask = rms <= np.float32(0.0)
+
+    for s_mul in (np.float32(1.40), np.float32(1.65), np.float32(1.90)):
+        d_init = rms * s_mul
+        inv_d = np.divide(np.float32(1.0), d_init, out=np.zeros_like(d_init), where=(d_init > np.float32(0.0)))
+        v = u_g * np.repeat(inv_d, 4)[:, None]
+
+        c_t1, _, c_t2, _, c_t3, _ = _e8_3cands_indices_np(v)
+        cs_t1, _, cs_t2, _, _, _ = _e8_3cands_indices_np(v * inv_1pa2)
+        cur_err = np.full(n_blk * 4, np.float32(np.inf), dtype=np.float32)
+        cur_i1 = np.zeros(n_blk * 4, dtype=np.uint8)
+        cur_i2 = np.zeros(n_blk * 4, dtype=np.uint8)
+        for ci1 in (c_t1, c_t2, c_t3, cs_t1, cs_t2):
+            r = v - _E8_C1_F32[ci1]
+            ci2 = _e8_nearest_3cand_np(r, alpha2)
+            diff = r - _E8_C2_F32[ci2]
+            err = np.sum(diff * diff, axis=1)
+            better = err < cur_err
+            cur_err = np.where(better, err, cur_err)
+            cur_i1 = np.where(better, ci1, cur_i1)
+            cur_i2 = np.where(better, ci2, cur_i2)
+
+        cur_i1 = _e8_nearest_3cand_np(v - _E8_C2_F32[cur_i2], np.float32(1.0))
+        cur_i2 = _e8_nearest_3cand_np(v - _E8_C1_F32[cur_i1], alpha2)
+
+        q_unit = (_E8_C1_F32[cur_i1] + _E8_C2_F32[cur_i2]).reshape(n_blk, 32)
+        denom = np.sum(q_unit * q_unit, axis=1)
+        num = np.sum(w_blk * q_unit, axis=1)
+        d_ls = np.divide(num, denom, out=np.zeros_like(num), where=(denom > np.float32(0.0)))
+        d_ls = np.maximum(np.where(np.isfinite(d_ls), d_ls, np.float32(0.0)), np.float32(0.0))
+        d_f16 = d_ls.astype(np.float16)
+        d_dec = d_f16.astype(np.float32)
+        d_dec = np.where(np.isfinite(d_dec), d_dec, np.float32(0.0))
+        rec = q_unit * d_dec[:, None]
+        mse = np.sum((w_blk - rec) ** 2, axis=1).astype(np.float32)
+
+        win = mse < best_mse
+        best_mse = np.where(win, mse, best_mse)
+        best_d = np.where(win, d_f16, best_d)
+        best_i1 = np.where(win[:, None], cur_i1.reshape(n_blk, 4), best_i1)
+        best_i2 = np.where(win[:, None], cur_i2.reshape(n_blk, 4), best_i2)
+
+    if np.any(zero_mask):
+        best_d = np.where(zero_mask, np.float16(0.0), best_d)
+        best_i1 = np.where(zero_mask[:, None], np.uint8(0), best_i1)
+        best_i2 = np.where(zero_mask[:, None], np.uint8(0), best_i2)
+    return best_d, best_i1, best_i2
+
+
+def _quant_nxq2_e8(x: np.ndarray) -> tuple[bytes, int]:
+    """Pack FP32 tensor [H, T, D] into Rademacher+FWHT-32 canonical NXQ2_E8 (10B/32)."""
+    arr = np.asarray(x, dtype=np.float32)
+    orig_d = int(arr.shape[-1])
+    enc_dim = max(_GROUP_SIZE, ((orig_d + _GROUP_SIZE - 1) // _GROUP_SIZE) * _GROUP_SIZE)
+    if arr.size == 0:
+        return b"", enc_dim
+    if enc_dim != orig_d:
+        pad_spec = [(0, 0)] * (arr.ndim - 1) + [(0, enc_dim - orig_d)]
+        arr = np.pad(arr, pad_spec, mode="constant")
+    clean = np.where(np.isfinite(arr), arr, np.float32(0.0)).astype(np.float32, copy=False)
+    signed = np.ascontiguousarray(clean * _nxq_rademacher_signs(enc_dim), dtype=np.float32)
+    n_rows = int(signed.size // enc_dim)
+    signed_2d = signed.reshape(n_rows, enc_dim)
+    n_blk = n_rows * (enc_dim // _GROUP_SIZE)
+    expected_len = n_blk * _NXQ2_E8_BLOCK_BYTES
+
+    ffi = _get_ffi()
+    pack_fn = getattr(ffi, "nxq2_e8_pack_f32", None) if ffi is not None else None
+    if callable(pack_fn):
+        try:
+            packed = pack_fn(signed_2d, apply_fwht=True)
+            if isinstance(packed, (bytes, bytearray, memoryview)) and len(packed) == expected_len:
+                return bytes(packed), enc_dim
+        except Exception:
+            pass
+
+    y = _fwht32_f32(signed_2d).reshape(n_blk, _GROUP_SIZE)
+    d_f16, idx1, idx2 = _e8_encode_blocks_np(y)
+    out = np.empty((n_blk, _NXQ2_E8_BLOCK_BYTES), dtype=np.uint8)
+    out[:, :2] = d_f16.view(np.uint8).reshape(n_blk, 2)
+    out[:, 2::2] = idx1
+    out[:, 3::2] = idx2
+    return out.tobytes(), enc_dim
+
+
+def _dequant_nxq2_e8(
+    payload: bytes | bytearray | memoryview,
+    shape_htd: tuple[int, int, int],
+) -> np.ndarray:
+    """Dequantize canonical NXQ2_E8 (10B/32) via inverse FWHT-32 + Rademacher sign-flip."""
+    H, T, enc_dim = shape_htd
+    if H == 0 or T == 0:
+        return np.empty((H, T, enc_dim), dtype=np.float32)
+    n_rows = H * T
+    n_groups = enc_dim // _GROUP_SIZE
+    n_blocks = n_rows * n_groups
+    expected = n_blocks * _NXQ2_E8_BLOCK_BYTES
+    if len(payload) != expected:
+        raise KVCacheCorruptionError(
+            f"NXQ2_E8 payload length mismatch: got {len(payload)}, expected {expected}"
+        )
+    signs = _nxq_rademacher_signs(enc_dim)
+
+    ffi = _get_ffi()
+    dequant_fn = getattr(ffi, "nxq2_e8_dequant_f32", None) if ffi is not None else None
+    if callable(dequant_fn):
+        try:
+            x_signed = dequant_fn(payload, n_rows, enc_dim, inverse_fwht=True)
+            if isinstance(x_signed, np.ndarray) and x_signed.shape == (n_rows, enc_dim):
+                x_rec = x_signed.astype(np.float32, copy=False).reshape(H, T, enc_dim) * signs
+                return np.ascontiguousarray(x_rec, dtype=np.float32)
+        except Exception:
+            pass
+
+    raw = np.frombuffer(payload, dtype=np.uint8).reshape(n_blocks, _NXQ2_E8_BLOCK_BYTES)
+    d = np.ascontiguousarray(raw[:, :2]).view("<f2").reshape(n_blocks).astype(np.float32)
+    idx1 = raw[:, 2::2].reshape(n_blocks * 4)
+    idx2 = raw[:, 3::2].reshape(n_blocks * 4)
+    y = (_E8_C1_F32[idx1] + _E8_C2_F32[idx2]).reshape(n_blocks, _GROUP_SIZE) * d[:, None]
+    x_rec = _fwht32_f32(y).reshape(H, T, enc_dim) * signs
+    return np.ascontiguousarray(x_rec, dtype=np.float32)
 
 
 def _nxq_rademacher_signs(n: int) -> np.ndarray:
@@ -2916,6 +3150,25 @@ def encode_kv_page(
             stats = {"enc_dim": enc_dim, "logical_bytes": logical_bytes, "has_stats": False}
         return cid, payload, crc32_ieee_fast(payload), stats
 
+    if mode == MODE_NXQ2_E8_KV:
+        k_packed, enc_dim = _quant_nxq2_e8(k_f)
+        v_packed, _ = _quant_nxq2_e8(v_f)
+        payload = _QUANT_HDR.pack(enc_dim) + k_packed + v_packed
+        if compute_stats:
+            k_rec = _dequant_nxq2_e8(k_packed, (H, T, enc_dim))[..., :D]
+            err = k_rec - k_f
+            r_quant = (
+                np.sqrt(np.max(np.sum(err * err, axis=-1), axis=1)).astype(np.float32)
+                if T > 0
+                else np.zeros(H, dtype=np.float32)
+            )
+            stats = compute_kv_page_stats(k_f, r_quant=r_quant)
+            stats["enc_dim"] = enc_dim
+            stats["logical_bytes"] = logical_bytes
+        else:
+            stats = {"enc_dim": enc_dim, "logical_bytes": logical_bytes, "has_stats": False}
+        return CODEC_NXQ2_E8, payload, crc32_ieee_fast(payload), stats
+
     raise ValueError(f"Unhandled kv_mode: {mode!r}")
 
 
@@ -3119,6 +3372,19 @@ def decode_kv_page(
         v_f = _dequant_nxq_h(mv[off : off + half_bytes], (H, T, enc_dim), bits=bits)[..., :D]
         return np.ascontiguousarray(k_f, dtype=np.float32), np.ascontiguousarray(v_f, dtype=np.float32)
 
+    if mode == MODE_NXQ2_E8_KV:
+        if cid != CODEC_NXQ2_E8:
+            raise KVCacheCorruptionError(
+                f"{mode} codec mismatch: got {cid}, expected {CODEC_NXQ2_E8}"
+            )
+        half_bytes = H * T * n_groups * _NXQ2_E8_BLOCK_BYTES
+        if off + 2 * half_bytes != len(mv):
+            raise KVCacheCorruptionError(f"{mode} payload length mismatch")
+        k_f = _dequant_nxq2_e8(mv[off : off + half_bytes], (H, T, enc_dim))[..., :D]
+        off += half_bytes
+        v_f = _dequant_nxq2_e8(mv[off : off + half_bytes], (H, T, enc_dim))[..., :D]
+        return np.ascontiguousarray(k_f, dtype=np.float32), np.ascontiguousarray(v_f, dtype=np.float32)
+
     raise KVCacheCorruptionError(f"Unhandled mode={mode!r}")
 
 
@@ -3137,9 +3403,11 @@ def extract_nxq_raw_kv(
         blk_bytes = _NXQ4_BLOCK_BYTES
     elif cid == CODEC_NXQ2_H:
         blk_bytes = _NXQ2_BLOCK_BYTES
+    elif cid == CODEC_NXQ2_E8:
+        blk_bytes = _NXQ2_E8_BLOCK_BYTES
     else:
         raise KVCacheCorruptionError(
-            f"extract_nxq_raw_kv expects CODEC_NXQ4_H (21) or CODEC_NXQ2_H (22), got {cid}"
+            f"extract_nxq_raw_kv expects CODEC_NXQ4_H (21), CODEC_NXQ2_H (22), or CODEC_NXQ2_E8 (23), got {cid}"
         )
     if len(mv) < _QUANT_HDR.size:
         raise KVCacheCorruptionError("Truncated NXQ KV page header")
@@ -3728,6 +3996,7 @@ def paged_attn_native_bf16_f32(
 __all__ = [
     "CODEC_DELTA_BP",
     "CODEC_NAMES",
+    "CODEC_NXQ2_E8",
     "CODEC_NXQ2_H",
     "CODEC_NXQ4_H",
     "CODEC_QUANT_Q4_0",
@@ -3748,6 +4017,7 @@ __all__ = [
     "MODE_INT8",
     "MODE_K8V4",
     "MODE_MLA_LATENT_BF16",
+    "MODE_NXQ2_E8_KV",
     "MODE_NXQ2_KV",
     "MODE_NXQ4_KV",
     "MODE_TO_ID",

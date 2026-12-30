@@ -88,6 +88,7 @@ NEXUS_KV_K8V4 = 3
 NEXUS_KV_Q8_G32 = 4
 NEXUS_KV_NXQ4_H = 5
 NEXUS_KV_NXQ2_H = 6
+NEXUS_KV_NXQ2_E8 = 7
 
 # Quantization block geometry: (block_elems, block_bytes)
 _QUANT_GEOM: dict[int, tuple[int, int]] = {
@@ -364,6 +365,31 @@ class NexusNxqMixInfoC(ctypes.Structure):
         ("n2_blocks", ctypes.c_uint32),
         ("total_bytes", ctypes.c_uint64),
         ("eff_bpw", ctypes.c_double),
+    ]
+
+
+class NexusNxqShadowLayerDescC(ctypes.Structure):
+    """Exact C-ABI mirror of `NexusNxqShadowLayerDesc` (16 ptrs + 2x int32 = 136B)."""
+
+    _fields_ = [
+        ("attn_norm_f32", ctypes.c_void_p),
+        ("ffn_norm_f32", ctypes.c_void_p),
+        ("wq_q", ctypes.c_void_p),
+        ("wk_q", ctypes.c_void_p),
+        ("wv_q", ctypes.c_void_p),
+        ("wo_q", ctypes.c_void_p),
+        ("wgate_q", ctypes.c_void_p),
+        ("wup_q", ctypes.c_void_p),
+        ("wdown_q", ctypes.c_void_p),
+        ("oq", ctypes.POINTER(NexusSparseOutliersC)),
+        ("ok", ctypes.POINTER(NexusSparseOutliersC)),
+        ("ov", ctypes.POINTER(NexusSparseOutliersC)),
+        ("oo", ctypes.POINTER(NexusSparseOutliersC)),
+        ("ogate", ctypes.POINTER(NexusSparseOutliersC)),
+        ("oup", ctypes.POINTER(NexusSparseOutliersC)),
+        ("odown", ctypes.POINTER(NexusSparseOutliersC)),
+        ("qtype", ctypes.c_int32),
+        ("reserved", ctypes.c_int32),
     ]
 
 
@@ -850,6 +876,10 @@ NXLS_DTYPE_RAW = 11
 NXLS_DTYPE_F16 = 12
 NXLS_DTYPE_Q4_K = 13
 NXLS_DTYPE_IQ4_XS = 14
+NXLS_DTYPE_NXQ4_H = 40
+NXLS_DTYPE_NXQ2_H = 41
+NXLS_DTYPE_NXQ2_E8 = 43
+NXLS_DTYPE_NXQ_MIX = 44
 
 _NXLS_HDR_V43 = struct.Struct("<8sIIQQQQIIII")   # 64 B exact
 _NXLS_DESC_V43 = struct.Struct("<QIIIIQQQIIQ")   # 64 B exact
@@ -3799,6 +3829,77 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
             ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
             ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_int32,
             ctypes.c_void_p, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    # v47.0 APOTHEOSIS: Fused NXQ QKV, Gate-First SwiGLU, Shadow Forward & GGML Bridge
+    _bind_opt(
+        lib,
+        "nexus_nxq_qkv_proj_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.POINTER(NexusSparseOutliersC),
+            ctypes.POINTER(NexusSparseOutliersC),
+            ctypes.POINTER(NexusSparseOutliersC),
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_nxq_ffn_swiglu_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.POINTER(NexusSparseOutliersC),
+            ctypes.POINTER(NexusSparseOutliersC),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_nxq_shadow_forward_f32",
+        [
+            ctypes.POINTER(NexusNxqShadowLayerDescC),
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(NexusSparseOutliersC),
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_float,
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_ggml_try_ffn_swiglu_nxq_f32",
+        [
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.POINTER(NexusSparseOutliersC),
+            ctypes.POINTER(NexusSparseOutliersC),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
         ],
         ctypes.c_int32,
     )
@@ -6754,6 +6855,7 @@ _KV_MODE_STR_TO_ID = {
     "int8": NEXUS_KV_Q8_G32,
     "nxq4_parseval": NEXUS_KV_NXQ4_H,
     "nxq2_parseval": NEXUS_KV_NXQ2_H,
+    "nxq2_e8_parseval": NEXUS_KV_NXQ2_E8,
 }
 
 
@@ -15084,16 +15186,19 @@ def nxq_mix_gemm_f32(
 
 
 def _dequant_nxq_kv_rot_np(buf_u8: np.ndarray, enc_dim: int, nxq_bits: int) -> np.ndarray:
-    """Dequantize packed NXQ4_H/NXQ2_H KV rows `[T, nb*blk_bytes]` in rotated domain."""
+    """Dequantize packed NXQ4_H/NXQ2_H/NXQ2_E8 KV rows `[T, nb*blk_bytes]` in rotated domain."""
     T = int(buf_u8.shape[0])
     if T == 0:
         return np.zeros((0, enc_dim), dtype=np.float32)
     raw_b = buf_u8.tobytes()
-    if int(nxq_bits) == 4:
+    bits = int(nxq_bits)
+    if bits == 4:
         return _dequant_nxq4_h_np(raw_b, T, enc_dim, inverse_fwht=False)
-    if int(nxq_bits) == 2:
+    if bits == 2:
         return _dequant_nxq2_h_np(raw_b, T, enc_dim, inverse_fwht=False)
-    raise ValueError(f"Unsupported Parseval nxq_bits={nxq_bits}; expected 4 or 2")
+    if bits == 28:
+        return _dequant_nxq2_e8_np(raw_b, T, enc_dim, inverse_fwht=False)
+    raise ValueError(f"Unsupported Parseval nxq_bits={nxq_bits}; expected 4, 2, or 28")
 
 
 def kv_attend_nxq_parseval_f32(
@@ -16059,3 +16164,336 @@ class NxqMixMatrix:
         if xu is not None:
             _csr_spmm_add_np(self.row_ptr, self.col_idx, self.vals, xu, y)
         return y if use_out else y.reshape(*orig_shape[:-1], self.rows)
+
+
+# ---------------------------------------------------------------------------
+# NEXUS v47.0 APOTHEOSIS: Fused NXQ QKV, Gate-First SwiGLU & Shadow Runner
+# ---------------------------------------------------------------------------
+def _dequant_nxq_rot_np(buf: bytes | bytearray | memoryview | np.ndarray, rows: int, cols: int, qtype: int) -> np.ndarray:
+    qt = int(qtype)
+    if qt == NEXUS_QTYPE_NXQ4_H:
+        return _dequant_nxq4_h_np(buf, rows, cols, inverse_fwht=False)
+    if qt == NEXUS_QTYPE_NXQ2_H:
+        return _dequant_nxq2_h_np(buf, rows, cols, inverse_fwht=False)
+    if qt == NEXUS_QTYPE_NXQ2_E8:
+        return _dequant_nxq2_e8_np(buf, rows, cols, inverse_fwht=False)
+    raise ValueError(f"Expected NXQ qtype in (40, 41, 43), got {qtype}")
+
+
+def _ptr_or_null(obj: Any) -> int:
+    if obj is None:
+        return 0
+    if isinstance(obj, np.ndarray):
+        return int(obj.ctypes.data) if obj.size else 0
+    return int(obj)
+
+
+def _nxq_csr_ptr(mat_or_csr: Any) -> Any:
+    if mat_or_csr is None:
+        return None
+    if isinstance(mat_or_csr, NexusSparseOutliersC):
+        return ctypes.byref(mat_or_csr) if int(mat_or_csr.nnz) > 0 else None
+    return mat_or_csr
+
+
+def _apply_csr_opt_np(
+    csr: Optional[NexusSparseOutliersC],
+    x_unrot_2d: np.ndarray,
+    y_2d: np.ndarray,
+    row_ptr: Optional[np.ndarray] = None,
+    col_idx: Optional[np.ndarray] = None,
+    vals: Optional[np.ndarray] = None,
+) -> None:
+    if row_ptr is not None and col_idx is not None and vals is not None:
+        _csr_spmm_add_np(row_ptr, col_idx, vals, x_unrot_2d, y_2d)
+        return
+    if csr is None or int(csr.nnz) <= 0:
+        return
+    rows = int(csr.rows)
+    nnz = int(csr.nnz)
+    rp_arr = np.ctypeslib.as_array((ctypes.c_uint32 * (rows + 1)).from_address(int(csr.row_ptr)))
+    ci_arr = np.ctypeslib.as_array((ctypes.c_uint32 * nnz).from_address(int(csr.col_idx)))
+    if int(csr.val_type) == NEXUS_NXQ_OUTLIER_VAL_F16:
+        va_arr = np.ctypeslib.as_array((ctypes.c_uint16 * nnz).from_address(int(csr.val_f16))).view(np.float16)
+    else:
+        va_arr = np.ctypeslib.as_array((ctypes.c_float * nnz).from_address(int(csr.val_f32)))
+    _csr_spmm_add_np(rp_arr, ci_arr, va_arr, x_unrot_2d, y_2d)
+
+
+def nxq_qkv_proj_f32(
+    wq_q: bytes | bytearray | memoryview | np.ndarray,
+    wk_q: bytes | bytearray | memoryview | np.ndarray,
+    wv_q: bytes | bytearray | memoryview | np.ndarray,
+    q_rows: int,
+    k_rows: int,
+    v_rows: int,
+    cols: int,
+    qtype: int,
+    x_f32: np.ndarray,
+    *,
+    oq: Optional[NexusSparseOutliersC] = None,
+    ok: Optional[NexusSparseOutliersC] = None,
+    ov: Optional[NexusSparseOutliersC] = None,
+    row_ptr_q: Optional[np.ndarray] = None,
+    col_idx_q: Optional[np.ndarray] = None,
+    vals_q: Optional[np.ndarray] = None,
+    row_ptr_k: Optional[np.ndarray] = None,
+    col_idx_k: Optional[np.ndarray] = None,
+    vals_k: Optional[np.ndarray] = None,
+    row_ptr_v: Optional[np.ndarray] = None,
+    col_idx_v: Optional[np.ndarray] = None,
+    vals_v: Optional[np.ndarray] = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fused Q/K/V NXQ projection sharing one FWHT-32 + Q8_0 activation quant."""
+    qr, kr, vr, c_i, qt = int(q_rows), int(k_rows), int(v_rows), int(cols), int(qtype)
+    if (c_i % 32) != 0 or qt not in (NEXUS_QTYPE_NXQ4_H, NEXUS_QTYPE_NXQ2_H, NEXUS_QTYPE_NXQ2_E8):
+        raise ValueError(f"nxq_qkv_proj_f32 requires cols%32==0 and qtype in (40,41,43), got cols={c_i}, qtype={qt}")
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    orig_shape = x.shape
+    x2 = x.reshape(-1, c_i)
+    M = int(x2.shape[0])
+    yq = np.empty((M, qr), dtype=np.float32)
+    yk = np.empty((M, kr), dtype=np.float32)
+    yv = np.empty((M, vr), dtype=np.float32)
+    if M == 0:
+        return (
+            yq.reshape(*orig_shape[:-1], qr),
+            yk.reshape(*orig_shape[:-1], kr),
+            yv.reshape(*orig_shape[:-1], vr),
+        )
+    bq = _as_readonly_u8(wq_q)
+    bk = _as_readonly_u8(wk_q)
+    bv = _as_readonly_u8(wv_q)
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_nxq_qkv_proj_f32", None) if lib is not None else None
+    if fn is not None:
+        rc = int(
+            fn(
+                bq.ctypes.data,
+                bk.ctypes.data,
+                bv.ctypes.data,
+                qr,
+                kr,
+                vr,
+                c_i,
+                qt,
+                x2.ctypes.data,
+                M,
+                _nxq_csr_ptr(oq),
+                _nxq_csr_ptr(ok),
+                _nxq_csr_ptr(ov),
+                yq.ctypes.data,
+                yk.ctypes.data,
+                yv.ctypes.data,
+            )
+        )
+        if rc == 0:
+            return (
+                yq.reshape(*orig_shape[:-1], qr),
+                yk.reshape(*orig_shape[:-1], kr),
+                yv.reshape(*orig_shape[:-1], vr),
+            )
+    x_rot = _fwht32_np(x2)
+    np.matmul(x_rot, _dequant_nxq_rot_np(bq, qr, c_i, qt).T, out=yq)
+    np.matmul(x_rot, _dequant_nxq_rot_np(bk, kr, c_i, qt).T, out=yk)
+    np.matmul(x_rot, _dequant_nxq_rot_np(bv, vr, c_i, qt).T, out=yv)
+    _apply_csr_opt_np(oq, x2, yq, row_ptr_q, col_idx_q, vals_q)
+    _apply_csr_opt_np(ok, x2, yk, row_ptr_k, col_idx_k, vals_k)
+    _apply_csr_opt_np(ov, x2, yv, row_ptr_v, col_idx_v, vals_v)
+    return (
+        yq.reshape(*orig_shape[:-1], qr),
+        yk.reshape(*orig_shape[:-1], kr),
+        yv.reshape(*orig_shape[:-1], vr),
+    )
+
+
+def nxq_ffn_swiglu_f32(
+    wgate_q: bytes | bytearray | memoryview | np.ndarray,
+    wup_q: bytes | bytearray | memoryview | np.ndarray,
+    inter_dim: int,
+    hidden_dim: int,
+    qtype: int,
+    x_f32: np.ndarray,
+    *,
+    gate_threshold: float = 0.0,
+    ogate: Optional[NexusSparseOutliersC] = None,
+    oup: Optional[NexusSparseOutliersC] = None,
+    row_ptr_g: Optional[np.ndarray] = None,
+    col_idx_g: Optional[np.ndarray] = None,
+    vals_g: Optional[np.ndarray] = None,
+    row_ptr_u: Optional[np.ndarray] = None,
+    col_idx_u: Optional[np.ndarray] = None,
+    vals_u: Optional[np.ndarray] = None,
+) -> tuple[np.ndarray, int]:
+    """Fused Gate+Up+SwiGLU NXQ projection with optional gate-first pruning."""
+    i_d, h_d, qt = int(inter_dim), int(hidden_dim), int(qtype)
+    if (h_d % 32) != 0 or qt not in (NEXUS_QTYPE_NXQ4_H, NEXUS_QTYPE_NXQ2_H, NEXUS_QTYPE_NXQ2_E8):
+        raise ValueError(f"nxq_ffn_swiglu_f32 requires hidden%32==0 and qtype in (40,41,43), got hidden={h_d}, qtype={qt}")
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    orig_shape = x.shape
+    x2 = x.reshape(-1, h_d)
+    M = int(x2.shape[0])
+    out = np.empty((M, i_d), dtype=np.float32)
+    if M == 0:
+        return out.reshape(*orig_shape[:-1], i_d), 0
+    bg = _as_readonly_u8(wgate_q)
+    bu = _as_readonly_u8(wup_q)
+    thr = float(gate_threshold)
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_nxq_ffn_swiglu_f32", None) if lib is not None else None
+    if fn is not None:
+        active_c = ctypes.c_uint32(0)
+        rc = int(
+            fn(
+                bg.ctypes.data,
+                bu.ctypes.data,
+                i_d,
+                h_d,
+                qt,
+                x2.ctypes.data,
+                M,
+                ctypes.c_float(thr),
+                _nxq_csr_ptr(ogate),
+                _nxq_csr_ptr(oup),
+                out.ctypes.data,
+                ctypes.byref(active_c),
+            )
+        )
+        if rc == 0:
+            return out.reshape(*orig_shape[:-1], i_d), int(active_c.value)
+    x_rot = _fwht32_np(x2)
+    g = x_rot @ _dequant_nxq_rot_np(bg, i_d, h_d, qt).T
+    _apply_csr_opt_np(ogate, x2, g, row_ptr_g, col_idx_g, vals_g)
+    if thr > 0.0:
+        active_mask = np.abs(g) >= np.float32(thr)
+        active_count = int(np.count_nonzero(active_mask))
+        out.fill(np.float32(0.0))
+        if active_count > 0:
+            u = x_rot @ _dequant_nxq_rot_np(bu, i_d, h_d, qt).T
+            _apply_csr_opt_np(oup, x2, u, row_ptr_u, col_idx_u, vals_u)
+            silu_g = g / (np.float32(1.0) + np.exp(-np.clip(g, -60.0, 60.0)))
+            out[active_mask] = (silu_g * u)[active_mask]
+    else:
+        active_count = M * i_d
+        u = x_rot @ _dequant_nxq_rot_np(bu, i_d, h_d, qt).T
+        _apply_csr_opt_np(oup, x2, u, row_ptr_u, col_idx_u, vals_u)
+        silu_g = g / (np.float32(1.0) + np.exp(-np.clip(g, -60.0, 60.0)))
+        np.multiply(silu_g, u, out=out)
+    return out.reshape(*orig_shape[:-1], i_d), active_count
+
+
+def nxq_shadow_forward_f32(
+    layers_desc: Any,
+    num_layers: int,
+    final_norm_f32: Optional[np.ndarray],
+    lm_head_f32: Optional[np.ndarray],
+    lm_head_q: Any,
+    lm_head_qtype: int,
+    lm_head_outliers: Any,
+    vocab_size: int,
+    hidden_dim: int,
+    inter_dim: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    rms_eps: float,
+    rope_theta: float,
+    x_in_f32: np.ndarray,
+    M: int,
+    pos_ids: Optional[np.ndarray],
+    attn_mask: Optional[np.ndarray],
+    kv_prefix_len: int,
+    kv_max_seq: int,
+    kv_k_f32: np.ndarray,
+    kv_v_f32: np.ndarray,
+    out_hidden: Optional[np.ndarray],
+    out_logits: Optional[np.ndarray],
+    *,
+    _fn: Any = None,
+) -> int:
+    """Zero-overhead ctypes dispatch to native `nexus_nxq_shadow_forward_f32`."""
+    fn = _fn
+    if fn is None:
+        lib = _get_core_lib()
+        fn = getattr(lib, "nexus_nxq_shadow_forward_f32", None) if lib is not None else None
+        if fn is None:
+            return -4
+    if isinstance(layers_desc, Sequence) and not isinstance(layers_desc, ctypes.Array):
+        layers_arg = (NexusNxqShadowLayerDescC * int(num_layers))(*layers_desc)
+    else:
+        layers_arg = layers_desc
+    lm_q_ptr = _ptr_or_null(_as_readonly_u8(lm_head_q) if isinstance(lm_head_q, (bytes, bytearray, memoryview)) else lm_head_q)
+    return int(
+        fn(
+            layers_arg,
+            int(num_layers),
+            _ptr_or_null(final_norm_f32),
+            _ptr_or_null(lm_head_f32),
+            lm_q_ptr,
+            int(lm_head_qtype),
+            _nxq_csr_ptr(lm_head_outliers),
+            int(vocab_size),
+            int(hidden_dim),
+            int(inter_dim),
+            int(num_q_heads),
+            int(num_kv_heads),
+            int(head_dim),
+            float(rms_eps),
+            float(rope_theta),
+            _ptr_or_null(x_in_f32),
+            int(M),
+            _ptr_or_null(pos_ids),
+            _ptr_or_null(attn_mask),
+            int(kv_prefix_len),
+            int(kv_max_seq),
+            _ptr_or_null(kv_k_f32),
+            _ptr_or_null(kv_v_f32),
+            _ptr_or_null(out_hidden),
+            _ptr_or_null(out_logits),
+        )
+    )
+
+
+def ggml_try_ffn_swiglu_nxq_f32(
+    wgate_q: bytes | bytearray | memoryview | np.ndarray,
+    wup_q: bytes | bytearray | memoryview | np.ndarray,
+    inter_dim: int,
+    hidden_dim: int,
+    ggml_type: int,
+    x_f32: np.ndarray,
+    *,
+    gate_threshold: float = 0.0,
+    ogate: Optional[NexusSparseOutliersC] = None,
+    oup: Optional[NexusSparseOutliersC] = None,
+) -> tuple[int, np.ndarray, int]:
+    """GGML fused NXQ Gate+Up+SwiGLU bridge: `(rc, out, active_count)` (`1`=handled, `0`=fallback, `<0`=err)."""
+    i_d, h_d, qt = int(inter_dim), int(hidden_dim), int(ggml_type)
+    x = np.ascontiguousarray(x_f32, dtype=np.float32)
+    orig_shape = x.shape
+    x2 = x.reshape(-1, h_d)
+    M = int(x2.shape[0])
+    out = np.empty((M, i_d), dtype=np.float32)
+    lib = _get_core_lib()
+    fn = getattr(lib, "nexus_ggml_try_ffn_swiglu_nxq_f32", None) if lib is not None else None
+    if fn is None or M == 0:
+        return 0, out.reshape(*orig_shape[:-1], i_d), 0
+    bg = _as_readonly_u8(wgate_q)
+    bu = _as_readonly_u8(wup_q)
+    active_c = ctypes.c_uint32(0)
+    rc = int(
+        fn(
+            bg.ctypes.data,
+            bu.ctypes.data,
+            i_d,
+            h_d,
+            qt,
+            x2.ctypes.data,
+            M,
+            ctypes.c_float(float(gate_threshold)),
+            _nxq_csr_ptr(ogate),
+            _nxq_csr_ptr(oup),
+            out.ctypes.data,
+            ctypes.byref(active_c),
+        )
+    )
+    return rc, out.reshape(*orig_shape[:-1], i_d), int(active_c.value)

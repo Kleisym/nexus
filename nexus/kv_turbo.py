@@ -29,10 +29,12 @@ from .native_ffi import (
     NEXUS_KV_BF16,
     NEXUS_KV_F32,
     NEXUS_KV_K8V4,
+    NEXUS_KV_NXQ2_E8,
     NEXUS_KV_NXQ2_H,
     NEXUS_KV_NXQ4_H,
     NEXUS_KV_Q4_G32,
     NEXUS_KV_Q8_G32,
+    NEXUS_QTYPE_NXQ2_E8,
     NEXUS_QTYPE_NXQ2_H,
     NEXUS_QTYPE_NXQ4_H,
     bf16_u16_to_f32,
@@ -49,6 +51,8 @@ from .native_ffi import (
     kv_paged_mla_attn_bf16_f32,
     kv_quant_page_q4_f32,
     mla_absorbed_attn_bf16_f32,
+    nxq2_e8_dequant_f32,
+    nxq2_e8_pack_f32,
     nxq_dequant_f32,
     nxq_pack_f32,
 )
@@ -65,9 +69,10 @@ _VALID_MODES = (
     "mla_latent_bf16",
     "nxq4_parseval",
     "nxq2_parseval",
+    "nxq2_e8_parseval",
 )
 _EXACT_MODES = ("bf16_exact", "fp32_exact", "mla_latent_bf16")
-_PARSEVAL_MODES = ("nxq4_parseval", "nxq2_parseval")
+_PARSEVAL_MODES = ("nxq4_parseval", "nxq2_parseval", "nxq2_e8_parseval")
 _GROUP_SIZE = 32
 _FAST_PATH_KEEP_FRAC = 0.85
 
@@ -210,12 +215,22 @@ def _encode_kv(x: np.ndarray, mode: str, is_key: bool) -> tuple[np.ndarray, Opti
             arr = np.pad(arr, pad_spec, mode="constant")
         lead = arr.shape[:-1]
         n_rows = int(np.prod(lead)) if lead else 1
-        qt = NEXUS_QTYPE_NXQ4_H if mode == "nxq4_parseval" else NEXUS_QTYPE_NXQ2_H
-        blk_bytes = 18 if qt == NEXUS_QTYPE_NXQ4_H else 10
+        if mode == "nxq4_parseval":
+            qt = NEXUS_QTYPE_NXQ4_H
+            blk_bytes = 18
+        elif mode == "nxq2_parseval":
+            qt = NEXUS_QTYPE_NXQ2_H
+            blk_bytes = 10
+        else:
+            qt = NEXUS_QTYPE_NXQ2_E8
+            blk_bytes = 10
         row_bytes = (enc_dim // _GROUP_SIZE) * blk_bytes
         if n_rows == 0:
             return np.empty((*lead, row_bytes), dtype=np.uint8), None, enc_dim
-        packed = nxq_pack_f32(arr.reshape(n_rows, enc_dim), qtype=qt, apply_fwht=True)
+        if mode == "nxq2_e8_parseval":
+            packed = nxq2_e8_pack_f32(arr.reshape(n_rows, enc_dim), apply_fwht=True)
+        else:
+            packed = nxq_pack_f32(arr.reshape(n_rows, enc_dim), qtype=qt, apply_fwht=True)
         out = np.frombuffer(packed, dtype=np.uint8).copy().reshape(*lead, row_bytes)
         return out, None, enc_dim
     raise ValueError(f"Unsupported KV compression mode: {mode!r}")
@@ -255,8 +270,11 @@ def _decode_kv(
         n_rows = int(np.prod(lead)) if lead else 1
         if n_rows == 0:
             return np.zeros((*lead, head_dim), dtype=np.float32)
-        qt = NEXUS_QTYPE_NXQ4_H if mode == "nxq4_parseval" else NEXUS_QTYPE_NXQ2_H
-        dec = nxq_dequant_f32(data.tobytes(), n_rows, enc_dim, qtype=qt, inverse_fwht=True)
+        if mode == "nxq2_e8_parseval":
+            dec = nxq2_e8_dequant_f32(data.tobytes(), n_rows, enc_dim, inverse_fwht=True)
+        else:
+            qt = NEXUS_QTYPE_NXQ4_H if mode == "nxq4_parseval" else NEXUS_QTYPE_NXQ2_H
+            dec = nxq_dequant_f32(data.tobytes(), n_rows, enc_dim, qtype=qt, inverse_fwht=True)
         return dec.reshape(*lead, enc_dim)[..., :head_dim]
     raise ValueError(f"Unsupported KV compression mode: {mode!r}")
 
@@ -918,9 +936,14 @@ class NexusKvTurbo:
         pt_ident = self._pt_slab[:n_pages]     # [P]
         all_pages_idx = pt_ident
 
-        # v46.0 Parseval-domain NXQ4/NXQ2 KV attention (rotates only Q and O once!)
+        # v46.0/v47.0 Parseval-domain NXQ4/NXQ2/NXQ2-E8 KV attention (rotates only Q and O once!)
         if self.mode in _PARSEVAL_MODES:
-            nxq_bits = 4 if self.mode == "nxq4_parseval" else 2
+            if self.mode == "nxq4_parseval":
+                nxq_bits = 4
+            elif self.mode == "nxq2_parseval":
+                nxq_bits = 2
+            else:
+                nxq_bits = 28
             enc_dim = self.pages[0].enc_dim
             qp_arr = np.asarray(query_pos, dtype=np.int64).ravel() if query_pos is not None else None
             causal_flag = qp_arr is not None
@@ -978,6 +1001,7 @@ class NexusKvTurbo:
                             exec_idx = all_pages_idx
                         else:
                             exec_idx = keep_idx
+                        exec_page_lens = np.ascontiguousarray(page_lens[exec_idx], dtype=np.uint32)
                         o_vec = kv_paged_attend_nxq_parseval_f32(
                             q_vec[None, None, :],
                             self._k_slab[kv_h : kv_h + 1],
@@ -987,7 +1011,7 @@ class NexusKvTurbo:
                             nxq_bits=nxq_bits,
                             use_rademacher=False,
                             page_table=exec_idx,
-                            page_lens=page_lens,
+                            page_lens=exec_page_lens,
                             causal=False,
                             q_positions=None,
                             inv_sqrt_d=scale,

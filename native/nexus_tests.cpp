@@ -7134,9 +7134,650 @@ static int test_v46_transcendence_lattice_e8_and_parseval_kv() {
     return 0;
 }
 
+static int test_v47_apotheosis_fused_nxq_and_e8_parseval_kv() {
+    std::mt19937 rng(47001u);
+    std::normal_distribution<float> dist_w(0.0f, 0.2f);
+    std::normal_distribution<float> dist_x(0.0f, 0.5f);
+
+    auto pack_nxq = [](int32_t qtype, const float* src, uint32_t rows, uint32_t cols, std::vector<uint8_t>& out) -> bool {
+        const uint32_t blk_b = (qtype == NEXUS_QTYPE_NXQ4_H) ? 18u : 10u;
+        out.assign(static_cast<size_t>(rows) * (cols / 32u) * blk_b, 0u);
+        if (qtype == NEXUS_QTYPE_NXQ4_H) return nexus_nxq4_h_pack_f32(src, rows, cols, 1, out.data()) == 0;
+        if (qtype == NEXUS_QTYPE_NXQ2_H) return nexus_nxq2_h_pack_f32(src, rows, cols, 1, out.data()) == 0;
+        return nexus_nxq2_e8_pack_f32(src, rows, cols, 1, out.data()) == 0;
+    };
+    auto gemm_nxq = [](int32_t qtype, const uint8_t* wq, uint32_t rows, uint32_t cols,
+                       const float* x, uint32_t M, const NexusSparseOutliers* csr, float* y) -> bool {
+        if (qtype == NEXUS_QTYPE_NXQ4_H) return nexus_nxq4_h_gemm_f32(wq, rows, cols, x, M, 0, csr, x, y) == 0;
+        if (qtype == NEXUS_QTYPE_NXQ2_H) return nexus_nxq2_h_gemm_f32(wq, rows, cols, x, M, 0, csr, x, y) == 0;
+        return nexus_nxq2_e8_gemm_f32(wq, rows, cols, x, M, 0, csr, x, y) == 0;
+    };
+    auto silu = [](float v) -> float {
+        if (v < -87.3f) return 0.0f;
+        if (v > 87.3f) return v;
+        return v / (1.0f + std::exp(-v));
+    };
+    auto cosine = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+            na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+            nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+        }
+        return (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 0.0;
+    };
+    struct CsrBuf {
+        std::vector<uint32_t> rp, ci;
+        std::vector<float> vf32;
+        std::vector<uint16_t> vf16;
+        NexusSparseOutliers view{};
+        bool build(const std::vector<float>& w, uint32_t rows, uint32_t cols, uint32_t vt, float k_sig,
+                   std::vector<float>& out_bulk) {
+            const uint32_t max_nnz = std::max<uint32_t>(16u, (rows * cols) / 64u);
+            rp.assign(rows + 1u, 0u);
+            ci.assign(max_nnz, 0u);
+            vf32.assign(max_nnz, 0.0f);
+            vf16.assign(max_nnz, 0u);
+            out_bulk.assign(w.size(), 0.0f);
+            uint32_t nnz = 0u;
+            void* vp = (vt == NEXUS_NXQ_OUTLIER_VAL_F32) ? static_cast<void*>(vf32.data()) : static_cast<void*>(vf16.data());
+            if (nexus_nxq_extract_outliers_csr_f32(w.data(), rows, cols, k_sig, vt, max_nnz,
+                                                     rp.data(), ci.data(), vp, &nnz, out_bulk.data()) != 0) {
+                return false;
+            }
+            view = NexusSparseOutliers{
+                rows, cols, nnz, vt, rp.data(), ci.data(),
+                (vt == NEXUS_NXQ_OUTLIER_VAL_F32) ? vf32.data() : nullptr,
+                (vt == NEXUS_NXQ_OUTLIER_VAL_F16) ? vf16.data() : nullptr
+            };
+            return true;
+        }
+    };
+
+    const int32_t qtypes[3] = { NEXUS_QTYPE_NXQ4_H, NEXUS_QTYPE_NXQ2_H, NEXUS_QTYPE_NXQ2_E8 };
+    float max_qkv_err = 0.0f;
+    float max_ffn_err = 0.0f;
+
+    // 1. Fused QKV parity across qtype={40,41,43}, CSR (F32 & F16), M={1,4}.
+    {
+        const uint32_t QR = 128u, KR = 64u, VR = 64u, C = 256u;
+        std::vector<float> wqf(QR * C), wkf(KR * C), wvf(VR * C);
+        for (auto& v : wqf) v = dist_w(rng);
+        for (auto& v : wkf) v = dist_w(rng);
+        for (auto& v : wvf) v = dist_w(rng);
+        for (size_t i = 11u; i < wqf.size(); i += 211u) wqf[i] = ((i & 1u) ? 5.5f : -5.5f);
+        for (size_t i = 7u;  i < wkf.size(); i += 193u) wkf[i] = ((i & 1u) ? -4.5f : 4.5f);
+        for (size_t i = 19u; i < wvf.size(); i += 197u) wvf[i] = ((i & 1u) ? 6.0f : -6.0f);
+
+        for (int32_t qt : qtypes) {
+            const uint32_t vt = (qt == NEXUS_QTYPE_NXQ2_E8) ? NEXUS_NXQ_OUTLIER_VAL_F16 : NEXUS_NXQ_OUTLIER_VAL_F32;
+            std::vector<float> bq, bk, bv;
+            CsrBuf oq, ok, ov;
+            if (!oq.build(wqf, QR, C, vt, 3.5f, bq) ||
+                !ok.build(wkf, KR, C, vt, 3.5f, bk) ||
+                !ov.build(wvf, VR, C, vt, 3.5f, bv)) {
+                std::printf("FAIL v47 QKV csr extract qt=%d\n", qt); return 1;
+            }
+            std::vector<uint8_t> pq, pk, pv;
+            if (!pack_nxq(qt, bq.data(), QR, C, pq) ||
+                !pack_nxq(qt, bk.data(), KR, C, pk) ||
+                !pack_nxq(qt, bv.data(), VR, C, pv)) {
+                std::printf("FAIL v47 QKV pack qt=%d\n", qt); return 1;
+            }
+            for (uint32_t M : { 1u, 4u }) {
+                std::vector<float> x(M * C);
+                for (auto& v : x) v = dist_x(rng);
+                std::vector<float> rq(M * QR), rk(M * KR), rv(M * VR);
+                std::vector<float> fq(M * QR), fk(M * KR), fv(M * VR);
+                if (!gemm_nxq(qt, pq.data(), QR, C, x.data(), M, &oq.view, rq.data()) ||
+                    !gemm_nxq(qt, pk.data(), KR, C, x.data(), M, &ok.view, rk.data()) ||
+                    !gemm_nxq(qt, pv.data(), VR, C, x.data(), M, &ov.view, rv.data())) {
+                    std::printf("FAIL v47 QKV ref qt=%d M=%u\n", qt, M); return 1;
+                }
+                if (nexus_nxq_qkv_proj_f32(
+                        pq.data(), pk.data(), pv.data(), QR, KR, VR, C, qt, x.data(), M,
+                        &oq.view, &ok.view, &ov.view, fq.data(), fk.data(), fv.data()) != 0) {
+                    std::printf("FAIL v47 QKV fused qt=%d M=%u\n", qt, M); return 1;
+                }
+                for (size_t i = 0; i < rq.size(); ++i) max_qkv_err = std::max(max_qkv_err, std::fabs(fq[i] - rq[i]));
+                for (size_t i = 0; i < rk.size(); ++i) max_qkv_err = std::max(max_qkv_err, std::fabs(fk[i] - rk[i]));
+                for (size_t i = 0; i < rv.size(); ++i) max_qkv_err = std::max(max_qkv_err, std::fabs(fv[i] - rv[i]));
+            }
+        }
+        if (max_qkv_err >= 1e-4f) {
+            std::printf("FAIL v47 QKV max_err=%g >= 1e-4\n", max_qkv_err); return 1;
+        }
+    }
+
+    // 2. Fused Gate+Up+SwiGLU (dense + Gate-First sparse with CSR applied BEFORE threshold).
+    {
+        const uint32_t I = 96u, H = 256u;
+        std::vector<float> wgf(I * H), wuf(I * H);
+        for (auto& v : wgf) v = dist_w(rng);
+        for (auto& v : wuf) v = dist_w(rng);
+        for (uint32_t c = 0u; c < H; ++c) wgf[static_cast<size_t>(3u) * H + c] *= 0.01f;
+        wgf[static_cast<size_t>(3u) * H + 5u] = 4.5f;
+        for (size_t i = 13u; i < wgf.size(); i += 233u) {
+            wgf[i] = ((i & 1u) ? 5.0f : -5.0f);
+            wuf[i] = ((i & 1u) ? -4.0f : 4.0f);
+        }
+        for (int32_t qt : qtypes) {
+            const uint32_t vt = (qt == NEXUS_QTYPE_NXQ2_H) ? NEXUS_NXQ_OUTLIER_VAL_F16 : NEXUS_NXQ_OUTLIER_VAL_F32;
+            std::vector<float> bg, bu;
+            CsrBuf og, ou;
+            if (!og.build(wgf, I, H, vt, 3.5f, bg) || !ou.build(wuf, I, H, vt, 3.5f, bu)) {
+                std::printf("FAIL v47 FFN csr extract qt=%d\n", qt); return 1;
+            }
+            std::vector<uint8_t> pg, pu;
+            if (!pack_nxq(qt, bg.data(), I, H, pg) || !pack_nxq(qt, bu.data(), I, H, pu)) {
+                std::printf("FAIL v47 FFN pack qt=%d\n", qt); return 1;
+            }
+            for (uint32_t M : { 1u, 4u }) {
+                std::vector<float> x(M * H);
+                for (auto& v : x) v = dist_x(rng);
+                for (uint32_t m = 0u; m < M; ++m) x[static_cast<size_t>(m) * H + 5u] = 0.7f;
+                std::vector<float> gref(M * I), uref(M * I);
+                if (!gemm_nxq(qt, pg.data(), I, H, x.data(), M, &og.view, gref.data()) ||
+                    !gemm_nxq(qt, pu.data(), I, H, x.data(), M, &ou.view, uref.data())) {
+                    std::printf("FAIL v47 FFN ref qt=%d\n", qt); return 1;
+                }
+                for (float thr : { 0.0f, 0.35f }) {
+                    std::vector<float> yref(M * I), ygot(M * I, -77.0f);
+                    uint32_t act_ref = 0u, act_got = 0u;
+                    for (size_t i = 0; i < yref.size(); ++i) {
+                        if (thr > 0.0f && std::fabs(gref[i]) < thr) {
+                            yref[i] = 0.0f;
+                        } else {
+                            yref[i] = silu(gref[i]) * uref[i];
+                            ++act_ref;
+                        }
+                    }
+                    if (nexus_nxq_ffn_swiglu_f32(
+                            pg.data(), pu.data(), I, H, qt, x.data(), M, thr,
+                            &og.view, &ou.view, ygot.data(), &act_got) != 0) {
+                        std::printf("FAIL v47 FFN fused qt=%d M=%u thr=%g\n", qt, M, thr); return 1;
+                    }
+                    if (act_got != act_ref) {
+                        std::printf("FAIL v47 FFN active qt=%d M=%u thr=%g got=%u exp=%u\n",
+                                    qt, M, thr, act_got, act_ref);
+                        return 1;
+                    }
+                    for (size_t i = 0; i < yref.size(); ++i) {
+                        if (thr > 0.0f && std::fabs(gref[i]) < thr && ygot[i] != 0.0f) {
+                            std::printf("FAIL v47 FFN skipped nonzero qt=%d i=%zu\n", qt, i); return 1;
+                        }
+                        max_ffn_err = std::max(max_ffn_err, std::fabs(ygot[i] - yref[i]));
+                    }
+                }
+            }
+        }
+        if (max_ffn_err >= 1e-4f) {
+            std::printf("FAIL v47 FFN max_err=%g >= 1e-4\n", max_ffn_err); return 1;
+        }
+    }
+
+    // 3. Multi-layer shadow forward (M=1,2,4, prefix KV, tree attn_mask, FP32 & NXQ lm_head).
+    float max_shadow_err = 0.0f;
+    {
+        const uint32_t NL = 2u, H = 64u, I = 96u, QH = 4u, KVH = 2u, HD = 16u;
+        const uint32_t QR = QH * HD, KVR = KVH * HD, V = 37u;
+        const uint32_t PREFIX = 5u, MAX_SEQ = 16u;
+        const float rms_eps = 1e-5f, rope_theta = 10000.0f;
+        const float attn_sc = 1.0f / std::sqrt(static_cast<float>(HD));
+
+        struct LayerStorage {
+            std::vector<float> an, fn;
+            std::vector<float> bq, bk, bv, bo, bg, bu, bd;
+            std::vector<uint8_t> pq, pk, pv, po, pg, pu, pd;
+            CsrBuf oq, ok, ov, oo, og, ou, od;
+        };
+
+        std::vector<float> final_norm(H), lm_f32(V * H);
+        for (auto& v : final_norm) v = 0.8f + 0.2f * dist_w(rng);
+        for (auto& v : lm_f32) v = dist_w(rng);
+        std::vector<uint8_t> lm_q;
+        if (!pack_nxq(NEXUS_QTYPE_NXQ4_H, lm_f32.data(), V, H, lm_q)) {
+            std::printf("FAIL v47 shadow pack lm_head\n"); return 1;
+        }
+
+        auto ref_rmsnorm = [&](const std::vector<float>& x, const std::vector<float>& w, uint32_t M) {
+            std::vector<float> y(x.size());
+            for (uint32_t m = 0u; m < M; ++m) {
+                double ss = 0.0;
+                for (uint32_t d = 0u; d < H; ++d) ss += static_cast<double>(x[m * H + d]) * x[m * H + d];
+                const double inv = 1.0 / std::sqrt(ss / H + rms_eps);
+                for (uint32_t d = 0u; d < H; ++d) y[m * H + d] = static_cast<float>(x[m * H + d] * inv * w[d]);
+            }
+            return y;
+        };
+        auto ref_rope = [&](std::vector<float>& vec, uint32_t off, int32_t pos) {
+            const uint32_t half = HD / 2u;
+            for (uint32_t k = 0u; k < half; ++k) {
+                const double freq = 1.0 / std::pow(static_cast<double>(rope_theta), static_cast<double>(2u * k) / HD);
+                const double ang = static_cast<double>(pos) * freq;
+                const double c = std::cos(ang), s = std::sin(ang);
+                const double a = vec[off + k], b = vec[off + half + k];
+                vec[off + k]        = static_cast<float>(a * c - b * s);
+                vec[off + half + k] = static_cast<float>(a * s + b * c);
+            }
+        };
+
+        for (int32_t qt : { NEXUS_QTYPE_NXQ4_H, NEXUS_QTYPE_NXQ2_E8 }) {
+            std::vector<LayerStorage> stor(NL);
+            std::vector<NexusNxqShadowLayerDesc> descs(NL);
+            for (uint32_t li = 0u; li < NL; ++li) {
+                auto& s = stor[li];
+                s.an.resize(H); s.fn.resize(H);
+                for (auto& v : s.an) v = 0.85f + 0.15f * dist_w(rng);
+                for (auto& v : s.fn) v = 0.85f + 0.15f * dist_w(rng);
+                std::vector<float> wq(QR * H), wk(KVR * H), wv(KVR * H), wo(H * QR);
+                std::vector<float> wg(I * H), wu(I * H), wd(H * I);
+                for (auto* vp : { &wq, &wk, &wv, &wo, &wg, &wu, &wd }) {
+                    for (auto& v : *vp) v = dist_w(rng);
+                    if (vp->size() > 37u) (*vp)[17u] = 4.2f;
+                }
+                s.oq.build(wq, QR, H, NEXUS_NXQ_OUTLIER_VAL_F32, 3.5f, s.bq);
+                s.ok.build(wk, KVR, H, NEXUS_NXQ_OUTLIER_VAL_F32, 3.5f, s.bk);
+                s.ov.build(wv, KVR, H, NEXUS_NXQ_OUTLIER_VAL_F32, 3.5f, s.bv);
+                s.oo.build(wo, H, QR, NEXUS_NXQ_OUTLIER_VAL_F32, 3.5f, s.bo);
+                s.og.build(wg, I, H, NEXUS_NXQ_OUTLIER_VAL_F32, 3.5f, s.bg);
+                s.ou.build(wu, I, H, NEXUS_NXQ_OUTLIER_VAL_F32, 3.5f, s.bu);
+                s.od.build(wd, H, I, NEXUS_NXQ_OUTLIER_VAL_F32, 3.5f, s.bd);
+                pack_nxq(qt, s.bq.data(), QR, H, s.pq);
+                pack_nxq(qt, s.bk.data(), KVR, H, s.pk);
+                pack_nxq(qt, s.bv.data(), KVR, H, s.pv);
+                pack_nxq(qt, s.bo.data(), H, QR, s.po);
+                pack_nxq(qt, s.bg.data(), I, H, s.pg);
+                pack_nxq(qt, s.bu.data(), I, H, s.pu);
+                pack_nxq(qt, s.bd.data(), H, I, s.pd);
+                descs[li] = NexusNxqShadowLayerDesc{
+                    s.an.data(), s.fn.data(),
+                    s.pq.data(), s.pk.data(), s.pv.data(), s.po.data(),
+                    s.pg.data(), s.pu.data(), s.pd.data(),
+                    &s.oq.view, &s.ok.view, &s.ov.view, &s.oo.view,
+                    &s.og.view, &s.ou.view, &s.od.view,
+                    qt, 0
+                };
+            }
+
+            const size_t kv_total = static_cast<size_t>(NL) * KVH * MAX_SEQ * HD;
+            std::vector<float> kv_k_init(kv_total), kv_v_init(kv_total);
+            for (auto& v : kv_k_init) v = dist_x(rng);
+            for (auto& v : kv_v_init) v = dist_x(rng);
+
+            for (uint32_t M : { 1u, 2u, 4u }) {
+                const uint32_t total_kv = PREFIX + M;
+                std::vector<float> x_in(static_cast<size_t>(M) * H);
+                for (auto& v : x_in) v = dist_x(rng);
+                std::vector<int32_t> pos_ids(M);
+                std::vector<float> mask(static_cast<size_t>(M) * total_kv, 0.0f);
+                for (uint32_t m = 0u; m < M; ++m) {
+                    pos_ids[m] = static_cast<int32_t>(PREFIX + (m / 2u));
+                    for (uint32_t t = 0u; t < PREFIX; ++t) mask[static_cast<size_t>(m) * total_kv + t] = 1.0f;
+                    // Tree mask: node m sees self and parent (if m >= 2, parent is m - 2).
+                    mask[static_cast<size_t>(m) * total_kv + PREFIX + m] = 1.0f;
+                    if (m >= 2u) mask[static_cast<size_t>(m) * total_kv + PREFIX + (m - 2u)] = 1.0f;
+                }
+
+                // Reference forward using separate gemm_nxq + FP64-accumulated attention.
+                std::vector<float> kv_k_ref = kv_k_init, kv_v_ref = kv_v_init;
+                std::vector<float> x_ref = x_in;
+                for (uint32_t li = 0u; li < NL; ++li) {
+                    auto& s = stor[li];
+                    std::vector<float> h = ref_rmsnorm(x_ref, s.an, M);
+                    std::vector<float> q(M * QR), k(M * KVR), v(M * KVR);
+                    gemm_nxq(qt, s.pq.data(), QR, H, h.data(), M, &s.oq.view, q.data());
+                    gemm_nxq(qt, s.pk.data(), KVR, H, h.data(), M, &s.ok.view, k.data());
+                    gemm_nxq(qt, s.pv.data(), KVR, H, h.data(), M, &s.ov.view, v.data());
+                    const size_t hs = static_cast<size_t>(MAX_SEQ) * HD;
+                    const size_t ls = static_cast<size_t>(KVH) * hs;
+                    for (uint32_t m = 0u; m < M; ++m) {
+                        for (uint32_t qh = 0u; qh < QH; ++qh) ref_rope(q, m * QR + qh * HD, pos_ids[m]);
+                        for (uint32_t kvh = 0u; kvh < KVH; ++kvh) {
+                            ref_rope(k, m * KVR + kvh * HD, pos_ids[m]);
+                            std::memcpy(kv_k_ref.data() + li * ls + kvh * hs + (PREFIX + m) * HD,
+                                        k.data() + m * KVR + kvh * HD, HD * sizeof(float));
+                            std::memcpy(kv_v_ref.data() + li * ls + kvh * hs + (PREFIX + m) * HD,
+                                        v.data() + m * KVR + kvh * HD, HD * sizeof(float));
+                        }
+                    }
+                    std::vector<float> attn_out(M * QR, 0.0f);
+                    for (uint32_t qh = 0u; qh < QH; ++qh) {
+                        const uint32_t kvh = qh / (QH / KVH);
+                        for (uint32_t m = 0u; m < M; ++m) {
+                            std::vector<double> sc(total_kv, -1e300);
+                            double mx = -1e300;
+                            for (uint32_t t = 0u; t < total_kv; ++t) {
+                                if (!(mask[m * total_kv + t] > 0.0f)) continue;
+                                double dot = 0.0;
+                                const float* kp = kv_k_ref.data() + li * ls + kvh * hs + t * HD;
+                                for (uint32_t d = 0u; d < HD; ++d) dot += static_cast<double>(q[m * QR + qh * HD + d]) * kp[d];
+                                sc[t] = dot * attn_sc;
+                                if (sc[t] > mx) mx = sc[t];
+                            }
+                            double sw = 0.0;
+                            std::vector<double> acc(HD, 0.0);
+                            for (uint32_t t = 0u; t < total_kv; ++t) {
+                                if (!(mask[m * total_kv + t] > 0.0f)) continue;
+                                const double w = std::exp(std::max(-80.0, sc[t] - mx));
+                                sw += w;
+                                const float* vp = kv_v_ref.data() + li * ls + kvh * hs + t * HD;
+                                for (uint32_t d = 0u; d < HD; ++d) acc[d] += w * vp[d];
+                            }
+                            for (uint32_t d = 0u; d < HD; ++d) attn_out[m * QR + qh * HD + d] = static_cast<float>(acc[d] / sw);
+                        }
+                    }
+                    std::vector<float> sub(M * H);
+                    gemm_nxq(qt, s.po.data(), H, QR, attn_out.data(), M, &s.oo.view, sub.data());
+                    for (size_t i = 0; i < x_ref.size(); ++i) x_ref[i] += sub[i];
+                    std::vector<float> hf = ref_rmsnorm(x_ref, s.fn, M);
+                    std::vector<float> gv(M * I), uv(M * I), ff(M * I);
+                    gemm_nxq(qt, s.pg.data(), I, H, hf.data(), M, &s.og.view, gv.data());
+                    gemm_nxq(qt, s.pu.data(), I, H, hf.data(), M, &s.ou.view, uv.data());
+                    for (size_t i = 0; i < ff.size(); ++i) ff[i] = silu(gv[i]) * uv[i];
+                    gemm_nxq(qt, s.pd.data(), H, I, ff.data(), M, &s.od.view, sub.data());
+                    for (size_t i = 0; i < x_ref.size(); ++i) x_ref[i] += sub[i];
+                }
+                std::vector<float> h_ref = ref_rmsnorm(x_ref, final_norm, M);
+                std::vector<float> logits_ref_f32(M * V, 0.0f), logits_ref_q(M * V, 0.0f);
+                for (uint32_t m = 0u; m < M; ++m) {
+                    for (uint32_t v = 0u; v < V; ++v) {
+                        double acc = 0.0;
+                        for (uint32_t d = 0u; d < H; ++d) acc += static_cast<double>(h_ref[m * H + d]) * lm_f32[v * H + d];
+                        logits_ref_f32[m * V + v] = static_cast<float>(acc);
+                    }
+                }
+                gemm_nxq(NEXUS_QTYPE_NXQ4_H, lm_q.data(), V, H, h_ref.data(), M, nullptr, logits_ref_q.data());
+
+                // Test FP32 lm_head path
+                std::vector<float> kv_k_got = kv_k_init, kv_v_got = kv_v_init;
+                std::vector<float> h_got(M * H, 0.0f), logits_got(M * V, 0.0f);
+                if (nexus_nxq_shadow_forward_f32(
+                        descs.data(), NL, final_norm.data(),
+                        lm_f32.data(), nullptr, 0, nullptr,
+                        V, H, I, QH, KVH, HD, rms_eps, rope_theta,
+                        x_in.data(), M, pos_ids.data(), mask.data(),
+                        PREFIX, MAX_SEQ, kv_k_got.data(), kv_v_got.data(),
+                        h_got.data(), logits_got.data()) != 0) {
+                    std::printf("FAIL v47 shadow forward f32 qt=%d M=%u\n", qt, M); return 1;
+                }
+                for (size_t i = 0; i < h_ref.size(); ++i) max_shadow_err = std::max(max_shadow_err, std::fabs(h_got[i] - h_ref[i]));
+                for (size_t i = 0; i < logits_ref_f32.size(); ++i) max_shadow_err = std::max(max_shadow_err, std::fabs(logits_got[i] - logits_ref_f32[i]));
+                for (size_t i = 0; i < kv_k_ref.size(); ++i) max_shadow_err = std::max(max_shadow_err, std::fabs(kv_k_got[i] - kv_k_ref[i]));
+                for (size_t i = 0; i < kv_v_ref.size(); ++i) max_shadow_err = std::max(max_shadow_err, std::fabs(kv_v_got[i] - kv_v_ref[i]));
+
+                // Test NXQ lm_head path
+                kv_k_got = kv_k_init; kv_v_got = kv_v_init;
+                if (nexus_nxq_shadow_forward_f32(
+                        descs.data(), NL, final_norm.data(),
+                        nullptr, lm_q.data(), NEXUS_QTYPE_NXQ4_H, nullptr,
+                        V, H, I, QH, KVH, HD, rms_eps, rope_theta,
+                        x_in.data(), M, pos_ids.data(), mask.data(),
+                        PREFIX, MAX_SEQ, kv_k_got.data(), kv_v_got.data(),
+                        nullptr, logits_got.data()) != 0) {
+                    std::printf("FAIL v47 shadow forward nxq qt=%d M=%u\n", qt, M); return 1;
+                }
+                for (size_t i = 0; i < logits_ref_q.size(); ++i) max_shadow_err = std::max(max_shadow_err, std::fabs(logits_got[i] - logits_ref_q[i]));
+            }
+        }
+        if (max_shadow_err >= 1e-3f) {
+            std::printf("FAIL v47 shadow max_err=%g >= 1e-3\n", max_shadow_err); return 1;
+        }
+    }
+
+    // 4. NXQ2_E8 (nxq_bits == 28) Parseval KV (dense, paged, disk mode 10/codec 23)
+    //    + strictly higher attention cosine vs nxq_bits == 2 (NXQ2_H).
+    auto make_rad = [](uint32_t dim, std::vector<float>& out) {
+        out.resize(dim);
+        for (uint32_t i = 0u; i < dim; ++i) {
+            uint64_t x = static_cast<uint64_t>(i) + 0x9E3779B97F4A7C15ull;
+            x ^= 0x4E58514841443332ull;
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+            x = x ^ (x >> 31);
+            out[i] = ((x & 1ull) == 0ull) ? 1.0f : -1.0f;
+        }
+    };
+    float max_e8_kv_err = 0.0f;
+    double cos_e8_kv = 0.0, cos_h2_kv = 0.0;
+    {
+        const uint32_t QH = 4u, KVH = 2u, HD = 64u;
+        const uint32_t n_groups = HD / 32u;
+        const size_t tok_b = static_cast<size_t>(n_groups) * 10u;
+        const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(HD));
+        std::vector<float> rad;
+        make_rad(HD, rad);
+
+        for (int32_t use_rad : { 0, 1 }) {
+            for (uint32_t S : { 17u, 640u }) {
+                const uint32_t NQ = (S == 17u) ? 5u : 1u;
+                const size_t kv_elems = static_cast<size_t>(KVH) * S * HD;
+                std::vector<float> k_raw(kv_elems), v_raw(kv_elems);
+                for (auto& v : k_raw) v = dist_x(rng);
+                for (auto& v : v_raw) v = dist_x(rng);
+
+                std::vector<float> k_pre = k_raw, v_pre = v_raw;
+                if (use_rad) {
+                    for (size_t tok = 0; tok < static_cast<size_t>(KVH) * S; ++tok) {
+                        for (uint32_t d = 0u; d < HD; ++d) {
+                            k_pre[tok * HD + d] *= rad[d];
+                            v_pre[tok * HD + d] *= rad[d];
+                        }
+                    }
+                }
+                std::vector<uint8_t> k_q(static_cast<size_t>(KVH) * S * tok_b);
+                std::vector<uint8_t> v_q(static_cast<size_t>(KVH) * S * tok_b);
+                std::vector<float> k_dq(kv_elems), v_dq(kv_elems);
+                nexus_nxq2_e8_pack_f32(k_pre.data(), KVH * S, HD, 1, k_q.data());
+                nexus_nxq2_e8_pack_f32(v_pre.data(), KVH * S, HD, 1, v_q.data());
+                nexus_nxq2_e8_dequant_f32(k_q.data(), KVH * S, HD, 1, k_dq.data());
+                nexus_nxq2_e8_dequant_f32(v_q.data(), KVH * S, HD, 1, v_dq.data());
+                if (use_rad) {
+                    for (size_t tok = 0; tok < static_cast<size_t>(KVH) * S; ++tok) {
+                        for (uint32_t d = 0u; d < HD; ++d) {
+                            k_dq[tok * HD + d] *= rad[d];
+                            v_dq[tok * HD + d] *= rad[d];
+                        }
+                    }
+                }
+
+                std::vector<float> q(static_cast<size_t>(QH) * NQ * HD);
+                for (auto& v : q) v = dist_x(rng);
+                std::vector<int64_t> qpos(NQ);
+                for (uint32_t qt = 0u; qt < NQ; ++qt) {
+                    qpos[qt] = (S == 17u && qt == 0u) ? -1 : static_cast<int64_t>(S - NQ + qt);
+                }
+
+                for (int32_t causal : { 0, 1 }) {
+                    std::vector<float> o_ref(q.size(), 0.0f), o_got(q.size(), 0.0f);
+                    for (uint32_t hh = 0u; hh < QH; ++hh) {
+                        const uint32_t kvh = hh / (QH / KVH);
+                        for (uint32_t qt = 0u; qt < NQ; ++qt) {
+                            const float* qv = q.data() + (static_cast<size_t>(hh) * NQ + qt) * HD;
+                            const int64_t qp = causal ? qpos[qt] : static_cast<int64_t>(S);
+                            double mx = -1e300;
+                            std::vector<double> sc(S, 0.0);
+                            uint32_t vis = 0u;
+                            for (uint32_t t = 0u; t < S; ++t) {
+                                if (causal && static_cast<int64_t>(t) > qp) continue;
+                                const float* kr = k_dq.data() + (static_cast<size_t>(kvh) * S + t) * HD;
+                                double dot = 0.0;
+                                for (uint32_t d = 0u; d < HD; ++d) dot += static_cast<double>(qv[d]) * kr[d];
+                                sc[t] = dot * static_cast<double>(inv_sqrt_d);
+                                if (vis == 0u || sc[t] > mx) mx = sc[t];
+                                ++vis;
+                            }
+                            if (vis == 0u) continue;
+                            double l = 0.0;
+                            std::vector<double> acc(HD, 0.0);
+                            for (uint32_t t = 0u; t < S; ++t) {
+                                if (causal && static_cast<int64_t>(t) > qp) continue;
+                                const double wt = std::exp(sc[t] - mx);
+                                l += wt;
+                                const float* vr = v_dq.data() + (static_cast<size_t>(kvh) * S + t) * HD;
+                                for (uint32_t d = 0u; d < HD; ++d) acc[d] += wt * vr[d];
+                            }
+                            float* dst = o_ref.data() + (static_cast<size_t>(hh) * NQ + qt) * HD;
+                            for (uint32_t d = 0u; d < HD; ++d) dst[d] = static_cast<float>(acc[d] / l);
+                        }
+                    }
+                    if (nexus_kv_attend_nxq_parseval_f32(
+                            q.data(), k_q.data(), v_q.data(), QH, KVH, NQ, S, HD, 28, use_rad,
+                            inv_sqrt_d, causal, causal ? qpos.data() : nullptr, o_got.data()) != 0) {
+                        std::printf("FAIL v47 E8 parseval dense rad=%d S=%u causal=%d\n", use_rad, S, causal);
+                        return 1;
+                    }
+                    for (size_t i = 0; i < o_ref.size(); ++i) {
+                        const float err = std::fabs(o_got[i] - o_ref[i]);
+                        max_e8_kv_err = std::max(max_e8_kv_err, err);
+                        if (err >= 1e-5f) {
+                            std::printf("FAIL v47 E8 parseval err=%g rad=%d S=%u causal=%d\n", err, use_rad, S, causal);
+                            return 1;
+                        }
+                    }
+                }
+
+                if (S == 640u && use_rad == 1) {
+                    // Paged check
+                    const uint32_t PS = 64u, NP = 10u;
+                    std::vector<uint32_t> pt(NP);
+                    for (uint32_t p = 0u; p < NP; ++p) pt[p] = NP - 1u - p;
+                    std::vector<uint8_t> kp(k_q.size()), vp(v_q.size());
+                    for (uint32_t kvh = 0u; kvh < KVH; ++kvh) {
+                        for (uint32_t p = 0u; p < NP; ++p) {
+                            const uint32_t pp = pt[p];
+                            std::memcpy(kp.data() + (static_cast<size_t>(kvh) * NP + pp) * PS * tok_b,
+                                        k_q.data() + (static_cast<size_t>(kvh) * S + p * PS) * tok_b, PS * tok_b);
+                            std::memcpy(vp.data() + (static_cast<size_t>(kvh) * NP + pp) * PS * tok_b,
+                                        v_q.data() + (static_cast<size_t>(kvh) * S + p * PS) * tok_b, PS * tok_b);
+                        }
+                    }
+                    std::vector<float> o_dense(q.size(), 0.0f), o_paged(q.size(), 0.0f);
+                    if (nexus_kv_attend_nxq_parseval_f32(
+                            q.data(), k_q.data(), v_q.data(), QH, KVH, NQ, S, HD, 28, 1, inv_sqrt_d, 1, qpos.data(), o_dense.data()) != 0 ||
+                        nexus_kv_paged_attend_nxq_parseval_f32(
+                            q.data(), kp.data(), vp.data(), pt.data(), nullptr, QH, KVH, NQ, NP, NP, PS, HD, 28, 1, inv_sqrt_d, 1, qpos.data(), o_paged.data()) != 0) {
+                        std::printf("FAIL v47 E8 paged call\n"); return 1;
+                    }
+                    for (size_t i = 0; i < o_dense.size(); ++i) {
+                        const float err = std::fabs(o_paged[i] - o_dense[i]);
+                        max_e8_kv_err = std::max(max_e8_kv_err, err);
+                        if (err >= 1e-5f) {
+                            std::printf("FAIL v47 E8 paged err=%g\n", err); return 1;
+                        }
+                    }
+
+                    // Disk-KV mode_id=10, codec_id=23 check
+                    std::vector<uint8_t> slab;
+                    std::vector<NexusDiskPageDesc64> dpages(NP);
+                    for (uint32_t p = 0u; p < NP; ++p) {
+                        std::vector<uint8_t> payload(4u + static_cast<size_t>(KVH) * PS * tok_b * 2u);
+                        std::memcpy(payload.data(), &HD, 4u);
+                        uint8_t* kp_dst = payload.data() + 4u;
+                        uint8_t* vp_dst = kp_dst + static_cast<size_t>(KVH) * PS * tok_b;
+                        for (uint32_t kvh = 0u; kvh < KVH; ++kvh) {
+                            std::memcpy(kp_dst + static_cast<size_t>(kvh) * PS * tok_b,
+                                        k_q.data() + (static_cast<size_t>(kvh) * S + p * PS) * tok_b, PS * tok_b);
+                            std::memcpy(vp_dst + static_cast<size_t>(kvh) * PS * tok_b,
+                                        v_q.data() + (static_cast<size_t>(kvh) * S + p * PS) * tok_b, PS * tok_b);
+                        }
+                        const uint32_t phys_b = static_cast<uint32_t>(payload.size());
+                        const uint32_t pay_crc = nexus_crc32_ieee_update_fast(0u, payload.data(), payload.size());
+                        uint8_t hdr[40]{};
+                        hdr[0] = 'K'; hdr[1] = 'V'; hdr[2] = '2'; hdr[3] = '9';
+                        hdr[4] = 10u; hdr[5] = 23u;
+                        const uint16_t nt16 = static_cast<uint16_t>(PS);
+                        const uint64_t pid = static_cast<uint64_t>(p + 1u);
+                        std::memcpy(hdr + 6, &nt16, 2);
+                        std::memcpy(hdr + 8, &KVH, 4);
+                        std::memcpy(hdr + 12, &HD, 4);
+                        std::memcpy(hdr + 16, &phys_b, 4);
+                        std::memcpy(hdr + 20, &phys_b, 4);
+                        std::memcpy(hdr + 24, &pid, 8);
+                        std::memcpy(hdr + 36, &pay_crc, 4);
+                        uint8_t hchk[36];
+                        std::memcpy(hchk, hdr, 32);
+                        std::memcpy(hchk + 32, hdr + 36, 4);
+                        const uint32_t hcrc = nexus_crc32_ieee_update_fast(0u, hchk, 36);
+                        std::memcpy(hdr + 32, &hcrc, 4);
+                        dpages[p] = NexusDiskPageDesc64{ static_cast<uint64_t>(slab.size()), static_cast<uint64_t>(p) * PS, phys_b, PS, pay_crc, 10u, 23u, 1u };
+                        slab.insert(slab.end(), hdr, hdr + 40);
+                        slab.insert(slab.end(), payload.begin(), payload.end());
+                    }
+                    const auto tmp_path = std::filesystem::temp_directory_path() / "nexus_v47_disk_nxq2_e8.nxkv";
+                    {
+                        std::ofstream os(tmp_path, std::ios::binary | std::ios::trunc);
+                        os.write(reinterpret_cast<const char*>(slab.data()), static_cast<std::streamsize>(slab.size()));
+                    }
+                    NexusDiskSlabHandle* sh = nexus_disk_slab_open(tmp_path.string().c_str(), 0);
+                    std::vector<float> o_disk(q.size(), 0.0f);
+                    const int32_t drc = sh ? nexus_disk_kv_attend64_masked_f32(
+                        sh, dpages.data(), NP, nullptr, q.data(), qpos.data(),
+                        QH, KVH, NQ, HD, inv_sqrt_d, 1, o_disk.data(), nullptr, nullptr, nullptr) : -1;
+                    if (sh) nexus_disk_slab_close(sh);
+                    std::error_code ec;
+                    std::filesystem::remove(tmp_path, ec);
+                    if (drc != 0) {
+                        std::printf("FAIL v47 E8 disk rc=%d\n", drc); return 1;
+                    }
+                    for (size_t i = 0; i < o_dense.size(); ++i) {
+                        const float err = std::fabs(o_disk[i] - o_dense[i]);
+                        max_e8_kv_err = std::max(max_e8_kv_err, err);
+                        if (err >= 1e-5f) {
+                            std::printf("FAIL v47 E8 disk err=%g\n", err); return 1;
+                        }
+                    }
+
+                    // Quality check: E8 Parseval attention cosine strictly beats NXQ2_H vs FP32 exact K/V.
+                    std::vector<uint8_t> k_h2(k_q.size()), v_h2(v_q.size());
+                    nexus_nxq2_h_pack_f32(k_pre.data(), KVH * S, HD, 1, k_h2.data());
+                    nexus_nxq2_h_pack_f32(v_pre.data(), KVH * S, HD, 1, v_h2.data());
+                    std::vector<float> o_h2(q.size(), 0.0f), o_exact(q.size(), 0.0f);
+                    nexus_kv_attend_nxq_parseval_f32(q.data(), k_h2.data(), v_h2.data(), QH, KVH, NQ, S, HD, 2, 1, inv_sqrt_d, 1, qpos.data(), o_h2.data());
+                    for (uint32_t hh = 0u; hh < QH; ++hh) {
+                        const uint32_t kvh = hh / (QH / KVH);
+                        for (uint32_t qt = 0u; qt < NQ; ++qt) {
+                            const float* qv = q.data() + (static_cast<size_t>(hh) * NQ + qt) * HD;
+                            double mx = -1e300;
+                            std::vector<double> sc(S, 0.0);
+                            for (uint32_t t = 0u; t < S; ++t) {
+                                const float* kr = k_raw.data() + (static_cast<size_t>(kvh) * S + t) * HD;
+                                double dot = 0.0;
+                                for (uint32_t d = 0u; d < HD; ++d) dot += static_cast<double>(qv[d]) * kr[d];
+                                sc[t] = dot * static_cast<double>(inv_sqrt_d);
+                                if (sc[t] > mx) mx = sc[t];
+                            }
+                            double l = 0.0;
+                            std::vector<double> acc(HD, 0.0);
+                            for (uint32_t t = 0u; t < S; ++t) {
+                                const double wt = std::exp(sc[t] - mx);
+                                l += wt;
+                                const float* vr = v_raw.data() + (static_cast<size_t>(kvh) * S + t) * HD;
+                                for (uint32_t d = 0u; d < HD; ++d) acc[d] += wt * vr[d];
+                            }
+                            float* dst = o_exact.data() + (static_cast<size_t>(hh) * NQ + qt) * HD;
+                            for (uint32_t d = 0u; d < HD; ++d) dst[d] = static_cast<float>(acc[d] / l);
+                        }
+                    }
+                    cos_e8_kv = cosine(o_dense, o_exact);
+                    cos_h2_kv = cosine(o_h2, o_exact);
+                    if (!(cos_e8_kv > cos_h2_kv)) {
+                        std::printf("FAIL v47 E8 KV cos=%.6f <= H2 cos=%.6f\n", cos_e8_kv, cos_h2_kv);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
+    std::printf("[PASS] v47 APOTHEOSIS Fused-NXQ/Shadow/E8-Parseval-KV (QKV err=%g, FFN err=%g, shadow err=%g, E8 KV err=%g, cos=%.5f > H2 %.5f)\n",
+                max_qkv_err, max_ffn_err, max_shadow_err, max_e8_kv_err, cos_e8_kv, cos_h2_kv);
+    return 0;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    std::printf("NEXUS v46.0 TRANSCENDENCE Native Test Suite\n");
+    std::printf("NEXUS v47.0 APOTHEOSIS Native Test Suite\n");
     std::printf("  ISA=%s | AVX2=%d | NEON=%d | DotProd=%d | threads=%d\n",
                 nexus_isa_name(), nexus_has_avx2(), nexus_has_neon(),
                 nexus_has_dotprod(), nexus_get_num_threads());
@@ -7176,6 +7817,7 @@ int main() {
     if (test_v44_singularity_hybrid_kernels() != 0) return 1;
     if (test_v45_hypernova_nxq_kernels() != 0) return 1;
     if (test_v46_transcendence_lattice_e8_and_parseval_kv() != 0) return 1;
+    if (test_v47_apotheosis_fused_nxq_and_e8_parseval_kv() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");

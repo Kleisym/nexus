@@ -512,7 +512,11 @@ inline bool write_zero_pad(PositionalWriter& wf, uint64_t& pos, uint64_t pad_byt
 }
 
 inline bool is_valid_dtype_tag(uint32_t tag) noexcept {
-    return tag <= NEXUS_LAYER_DTYPE_RAW_BYTES;
+    return tag <= NEXUS_LAYER_DTYPE_RAW_BYTES ||
+           tag == NEXUS_LAYER_DTYPE_NXQ4_H ||
+           tag == NEXUS_LAYER_DTYPE_NXQ2_H ||
+           tag == NEXUS_LAYER_DTYPE_NXQ2_E8 ||
+           tag == NEXUS_LAYER_DTYPE_NXQ_MIX;
 }
 
 inline bool is_valid_codec(uint32_t codec) noexcept {

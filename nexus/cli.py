@@ -9,7 +9,7 @@ Subcommands:
   serve [--model <p>]   Launch HTTP/OpenAI-compatible server (via nexus.api).
   studio [--model <p>]  Launch server with embedded Studio UI (optional browser/preset).
   quant-compare         Run live 9-format NXQ/GGML/BF16 quantization benchmark.
-  refutation            Run live 4-proof v46.0 Ceiling-Breaker refutation suite.
+  refutation            Run live 5-proof Ceiling-Breaker refutation suite.
   worker [args...]      Launch cloud fabric worker node (via nexus.cloud).
   cloud-demo            Run local multi-tier coordinator/fabric demo.
   nexter-audit          Audit optional `nexus.nexter` control-plane & vault state.
@@ -433,13 +433,33 @@ def _cmd_refutation(args: argparse.Namespace) -> None:
             if key == "e8_vs_panter_dite":
                 hl = f"E8={p['nxq2_e8_db']:.2f}dB vs LM={p['lloyd_max_db']:.2f}dB ({p['delta_vs_lloyd_max_db']:+.2f}), H={p['nxq2_h_db']:.2f}dB"
             elif key == "parseval_nxq_kv":
-                hl = f"bw={p['bandwidth_reduction_x']:.2f}x, xform={p['transform_reduction_x']:.0f}x, cos={p['attn_cosine']:.5f}, err={p['parseval_inner_product_max_err']:.2e}"
+                hl = (
+                    f"bw={p['bandwidth_reduction_x']:.2f}x, xform={p['transform_reduction_x']:.0f}x, "
+                    f"cos={p['attn_cosine']:.5f}, err={p['parseval_inner_product_max_err']:.2e}"
+                )
+                if "nxq2_e8_bw_reduction_x" in p:
+                    hl += (
+                        f", e8={p['nxq2_e8_bw_reduction_x']:.2f}x/"
+                        f"{p.get('nxq2_e8_attn_cosine', 0.0):.5f}"
+                        f" vs h={p.get('nxq2_h_attn_cosine', 0.0):.5f}"
+                    )
+            elif key == "fused_nxq_speedup":
+                hl = (
+                    f"speedup={p['speedup_x']:.2f}x, err={p['max_abs_err']:.2e}, "
+                    f"sparse={p['sparse_active_ratio'] * 100.0:.1f}%, "
+                    f"0ram={p['zero_intermediate_ram']}, native={p['native_fused_used']}"
+                )
             elif key == "tree_spec_kl0":
                 hl = f"KL={p['kl_divergence']:.1f}, match={p['exact_match_rate']:.3f}, flips={p['bit_flips']}, mode={p['certificate_mode']}"
             elif key == "supercluster_fwht_e8":
-                e8m = p["modes"]["fwht_e8"]
-                dlm = p["modes"]["fwht_nxq4_delta"]
-                hl = f"e8={e8m['wire_ratio']:.2f}x/{e8m['cosine']:.4f}, delta={dlm['wire_ratio']:.2f}x/{dlm['cosine']:.4f}, mac_reject={p['tamper_rejected']}"
+                modes = p["modes"]
+                e8m = modes["fwht_e8"]
+                dlm = modes["fwht_nxq4_delta"]
+                hl = f"e8={e8m['wire_ratio']:.2f}x/{e8m['cosine']:.4f}, delta={dlm['wire_ratio']:.2f}x/{dlm['cosine']:.4f}"
+                if "fwht_e8_delta" in modes:
+                    e8dm = modes["fwht_e8_delta"]
+                    hl += f", e8_delta={e8dm['wire_ratio']:.2f}x/{e8dm['cosine']:.4f}"
+                hl += f", mac_reject={p['tamper_rejected']}"
             else:
                 hl = ""
             lines.append(f"{key:24s} | {st:>6s} | {ms:8.2f} | {hl}")
@@ -740,7 +760,7 @@ def main(argv: list[str] | None = None) -> None:
     p_qc.add_argument("--iters", type=int, default=3)
     p_qc.add_argument("--format", default="json", choices=["json", "table"])
 
-    p_rf = sub.add_parser("refutation", help="Run live 4-proof Ceiling-Breaker refutation suite")
+    p_rf = sub.add_parser("refutation", help="Run live 5-proof Ceiling-Breaker refutation suite")
     p_rf.add_argument("--seed", type=int, default=46)
     p_rf.add_argument("--full", action="store_true", help="Run full-size proofs instead of quick mode")
     p_rf.add_argument("--format", default="json", choices=["json", "table"])

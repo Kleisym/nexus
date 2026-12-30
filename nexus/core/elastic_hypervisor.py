@@ -35,6 +35,10 @@ _FMT_TO_TAG: dict[str, tuple[int, Optional[int]]] = {
     "q8_0": (_ffi.NXLS_DTYPE_Q8_0, _ffi.NEXUS_QTYPE_Q8_0),
     "q4_0_4x4": (_ffi.NXLS_DTYPE_Q4_0_4X4, _ffi.NEXUS_QTYPE_Q4_0_4X4),
     "iq2_xxs": (_ffi.NXLS_DTYPE_IQ2_XXS, _ffi.NEXUS_QTYPE_IQ2_XXS),
+    "nxq4_h": (_ffi.NXLS_DTYPE_NXQ4_H, _ffi.NEXUS_QTYPE_NXQ4_H),
+    "nxq2_h": (_ffi.NXLS_DTYPE_NXQ2_H, _ffi.NEXUS_QTYPE_NXQ2_H),
+    "nxq2_e8": (_ffi.NXLS_DTYPE_NXQ2_E8, _ffi.NEXUS_QTYPE_NXQ2_E8),
+    "nxq_mix": (_ffi.NXLS_DTYPE_NXQ_MIX, _ffi.NEXUS_QTYPE_NXQ_MIX),
 }
 
 
@@ -74,6 +78,26 @@ def _pack_weight_bytes(w_f32: np.ndarray, fmt: str) -> tuple[bytes, dict[str, An
         raise ValueError(f"Unsupported weight_fmt {fmt!r}; choose from {sorted(_FMT_TO_TAG.keys())}")
     qtype = _FMT_TO_TAG[low][1]
     assert qtype is not None
+    if low in ("nxq4_h", "nxq2_h", "nxq2_e8"):
+        qm_nxq = _ffi.NxqMatrix.from_f32(w, qtype=qtype, outlier_pct=0.0)
+        return qm_nxq.data, {
+            "fmt": low,
+            "qtype": int(qtype),
+            "rows": int(qm_nxq.rows),
+            "cols": int(qm_nxq.cols),
+            "orig_cols": int(qm_nxq.orig_cols),
+            "nbytes": int(qm_nxq.nbytes),
+        }
+    if low == "nxq_mix":
+        qm_mix = _ffi.NxqMixMatrix.from_f32(w, extract_outliers=False)
+        return qm_mix.data, {
+            "fmt": low,
+            "qtype": int(qtype),
+            "rows": int(qm_mix.rows),
+            "cols": int(qm_mix.cols),
+            "orig_cols": int(qm_mix.orig_cols),
+            "nbytes": int(len(qm_mix.data)),
+        }
     # Note: pack Q4_0_4X4 via standard Q4_0 first so fallback pure-NumPy GEMM works identically
     pack_qtype = _ffi.NEXUS_QTYPE_Q4_0 if qtype == _ffi.NEXUS_QTYPE_Q4_0_4X4 else qtype
     qm = _ffi.QuantMatrix.from_f32(w, qtype=pack_qtype)
@@ -101,6 +125,16 @@ def _linear_from_slab_slice(buf: bytes, meta: Mapping[str, Any], x2: np.ndarray)
         w = _ffi.bf16_u16_to_f32(u16)
         return np.asarray(x2 @ w.T, dtype=np.float32)
     raw = memoryview(buf)[off : off + nb]
+    if fmt in ("nxq4_h", "nxq2_h", "nxq2_e8"):
+        qm_nxq = _ffi.NxqMatrix(
+            bytes(raw), rows, cols, int(meta["qtype"]), orig_cols=int(meta.get("orig_cols", cols))
+        )
+        return np.asarray(qm_nxq.gemm(x2), dtype=np.float32)
+    if fmt == "nxq_mix":
+        qm_mix = _ffi.NxqMixMatrix(
+            bytes(raw), rows, cols, orig_cols=int(meta.get("orig_cols", cols))
+        )
+        return np.asarray(qm_mix.gemm(x2), dtype=np.float32)
     qm = _ffi.QuantMatrix(
         bytes(raw), rows, cols, int(meta["qtype"]), orig_cols=int(meta.get("orig_cols", cols))
     )

@@ -38,6 +38,7 @@ import numpy as np
 
 from .codecs import (
     CODEC_DELTA_BP,
+    CODEC_NXQ2_E8,
     CODEC_NXQ2_H,
     CODEC_NXQ4_H,
     CODEC_RANS_LOHI,
@@ -51,6 +52,7 @@ from .codecs import (
     MODE_INT8,
     MODE_K8V4,
     MODE_MLA_LATENT_BF16,
+    MODE_NXQ2_E8_KV,
     MODE_NXQ2_KV,
     MODE_NXQ4_KV,
     MODE_TO_ID,
@@ -59,8 +61,11 @@ from .codecs import (
     PROFILE_ULTRA,
     VALID_COMPRESSION_PROFILES,
     VALID_MODES,
+    _E8_C1_F32,
+    _E8_C2_F32,
     _NXQ2_BLOCK_BYTES,
     _NXQ2_CENTROIDS,
+    _NXQ2_E8_BLOCK_BYTES,
     _NXQ4_BLOCK_BYTES,
     _NXQ4_CENTROIDS,
     _fwht32_f32,
@@ -92,17 +97,38 @@ TIER_L3_DISK = 3
 
 # Exact C-ABI layout matching nexus_c_api.h NexusDiskPageDesc (32 bytes)
 _NATIVE_DISK_CODECS = frozenset(
-    (CODEC_RAW, CODEC_DELTA_BP, CODEC_RANS_LOHI, CODEC_ZEXP_COMPACT, CODEC_NXQ4_H, CODEC_NXQ2_H)
+    (
+        CODEC_RAW,
+        CODEC_DELTA_BP,
+        CODEC_RANS_LOHI,
+        CODEC_ZEXP_COMPACT,
+        CODEC_NXQ4_H,
+        CODEC_NXQ2_H,
+        CODEC_NXQ2_E8,
+    )
 )
+_NXQ_PARSEVAL_MODES = (MODE_NXQ4_KV, MODE_NXQ2_KV, MODE_NXQ2_E8_KV)
+_NXQ_MODE_SPEC: dict[str, tuple[int, int, int]] = {
+    MODE_NXQ4_KV: (8, CODEC_NXQ4_H, 4),
+    MODE_NXQ2_KV: (9, CODEC_NXQ2_H, 2),
+    MODE_NXQ2_E8_KV: (10, CODEC_NXQ2_E8, 28),
+}
 
 
 def _dequant_nxq_domain_only(raw_htr: np.ndarray, *, bits: int, enc_dim: int) -> np.ndarray:
-    """Dequantize NXQ4_H/NXQ2_H blocks in the Walsh-Hadamard domain (ZERO inverse FWHT)."""
+    """Dequantize NXQ4_H/NXQ2_H/NXQ2_E8 blocks in the Walsh-Hadamard domain (ZERO inverse FWHT)."""
     H, T, _row_bytes = int(raw_htr.shape[0]), int(raw_htr.shape[1]), int(raw_htr.shape[2])
     n_groups = enc_dim // 32
+    n_blocks = H * T * n_groups
+    if bits == 28:
+        raw = np.ascontiguousarray(raw_htr, dtype=np.uint8).reshape(n_blocks, _NXQ2_E8_BLOCK_BYTES)
+        d = np.ascontiguousarray(raw[:, :2]).view("<f2").reshape(n_blocks).astype(np.float32)
+        idx1 = raw[:, 2::2].reshape(n_blocks * 4)
+        idx2 = raw[:, 3::2].reshape(n_blocks * 4)
+        vals = (_E8_C1_F32[idx1] + _E8_C2_F32[idx2]).reshape(n_blocks, 32) * d[:, None]
+        return vals.reshape(H, T, enc_dim)
     blk_bytes = _NXQ4_BLOCK_BYTES if bits == 4 else _NXQ2_BLOCK_BYTES
     centroids = _NXQ4_CENTROIDS if bits == 4 else _NXQ2_CENTROIDS
-    n_blocks = H * T * n_groups
     raw = np.ascontiguousarray(raw_htr, dtype=np.uint8).reshape(n_blocks, blk_bytes)
     d = np.ascontiguousarray(raw[:, :2]).view("<f2").reshape(n_blocks).astype(np.float32)
     qs = raw[:, 2:]
@@ -735,6 +761,20 @@ class DiskContextConfig:
         base = cls(
             vault_dir=vault_dir,
             kv_mode=MODE_NXQ2_KV,
+            ram_pages=16,
+            l2_budget_mb=32.0,
+            eps_mass=1e-3,
+            use_cert_prune=True,
+            compression_profile=PROFILE_BALANCED,
+        )
+        return replace(base, **kwargs) if kwargs else base
+
+    @classmethod
+    def tiered_nxq2_e8_kv(cls, vault_dir: Optional[str | Path] = None, **kwargs: Any) -> DiskContextConfig:
+        """Canonical E8 2-shell (NXQ2_E8, 2.5 bpw) tiered cache with certified pruning."""
+        base = cls(
+            vault_dir=vault_dir,
+            kv_mode=MODE_NXQ2_E8_KV,
             ram_pages=16,
             l2_budget_mb=32.0,
             eps_mass=1e-3,
@@ -1558,7 +1598,7 @@ class DiskContextStore:
                 arr[idx]["codec_id"] = rec.codec_id
                 arr[idx]["flags"] = 1  # bit0: verify 40B KV29 header CRC32
                 arr[idx]["_pad"] = 0
-            if rec.mode_id not in (1, 7, 8, 9) or rec.codec_id not in _NATIVE_DISK_CODECS:
+            if rec.mode_id not in (1, 7, 8, 9, 10) or rec.codec_id not in _NATIVE_DISK_CODECS:
                 all_nat = False
 
         self._desc_cache_epoch = epoch
@@ -2661,7 +2701,15 @@ class DiskContextStore:
                 expected_crc32=None,
             )
             stats = compute_kv_page_stats(k_f32, r_quant=np.zeros(self.num_kv_heads, dtype=np.float32))
-            if frame.mode in (MODE_FWHT_Q4, MODE_K8V4, MODE_INT8, MODE_FP16, MODE_NXQ4_KV, MODE_NXQ2_KV):
+            if frame.mode in (
+                MODE_FWHT_Q4,
+                MODE_K8V4,
+                MODE_INT8,
+                MODE_FP16,
+                MODE_NXQ4_KV,
+                MODE_NXQ2_KV,
+                MODE_NXQ2_E8_KV,
+            ):
                 stats["r_eff"] = stats["r_sphere"]
             start_tok = self._num_tokens
             self._meta.push(
@@ -3192,8 +3240,9 @@ class DiskContextStore:
         scale: float,
         causal: bool,
     ) -> Optional[np.ndarray]:
-        """Try direct native disk slab streaming for NXQ4_KV (mode 8) / NXQ2_KV (mode 9)."""
-        if self.mode not in (MODE_NXQ4_KV, MODE_NXQ2_KV) or (self.head_dim % 32) != 0:
+        """Try direct native disk slab streaming for NXQ4_KV (8), NXQ2_KV (9), or NXQ2_E8_KV (10)."""
+        spec = _NXQ_MODE_SPEC.get(self.mode)
+        if spec is None or (self.head_dim % 32) != 0:
             return None
         if not sorted_union:
             return None
@@ -3210,8 +3259,7 @@ class DiskContextStore:
             return None
         idx_arr = np.asarray(sorted_union, dtype=np.int64)
         desc_view = np.ascontiguousarray(desc_all[idx_arr])
-        exp_mid = 8 if self.mode == MODE_NXQ4_KV else 9
-        exp_cid = CODEC_NXQ4_H if self.mode == MODE_NXQ4_KV else CODEC_NXQ2_H
+        exp_mid, exp_cid, _bits = spec
         if not bool(np.all((desc_view["mode_id"] == exp_mid) & (desc_view["codec_id"] == exp_cid))):
             return None
         c_fn = _get_ctypes_fn(
@@ -3273,14 +3321,14 @@ class DiskContextStore:
         scale: float,
         causal: bool,
     ) -> Optional[np.ndarray]:
-        """Zero-dequant Parseval streaming path for NXQ4_KV / NXQ2_KV sealed pages."""
-        if self.mode not in (MODE_NXQ4_KV, MODE_NXQ2_KV) or not sorted_u:
+        """Zero-dequant Parseval streaming path for NXQ4_KV / NXQ2_KV / NXQ2_E8_KV sealed pages."""
+        spec = _NXQ_MODE_SPEC.get(self.mode)
+        if spec is None or not sorted_u:
             return None
         H_q, Q, D = int(q_hqd.shape[0]), int(q_hqd.shape[1]), int(q_hqd.shape[2])
         if (D % 32) != 0:
             return None
-        bits = 4 if self.mode == MODE_NXQ4_KV else 2
-        exp_cid = CODEC_NXQ4_H if bits == 4 else CODEC_NXQ2_H
+        _mid, exp_cid, bits = spec
 
         disk_out = self._try_native_disk_nxq_parseval_attend_f32(
             q_hqd, q_positions, sorted_u, scale, causal
@@ -3360,58 +3408,53 @@ class DiskContextStore:
                     "nexus_kv_attend_nxq_parseval_f32",
                     ctypes.c_int32,
                     [
-                        ctypes.c_void_p,
-                        ctypes.c_void_p,
-                        ctypes.c_void_p,
-                        ctypes.c_uint32,
-                        ctypes.c_uint32,
-                        ctypes.c_uint32,
-                        ctypes.c_int32,
-                        ctypes.c_int32,
-                        ctypes.c_float,
-                        ctypes.c_void_p,
+                        ctypes.c_void_p,   # q_f32
+                        ctypes.c_void_p,   # k_nxq
+                        ctypes.c_void_p,   # v_nxq
+                        ctypes.c_uint32,   # num_q_heads
+                        ctypes.c_uint32,   # num_kv_heads
+                        ctypes.c_uint32,   # num_q_tokens
+                        ctypes.c_uint32,   # seq_len
+                        ctypes.c_uint32,   # head_dim
+                        ctypes.c_int32,    # nxq_bits
+                        ctypes.c_int32,    # use_rademacher
+                        ctypes.c_float,    # inv_sqrt_d
+                        ctypes.c_int32,    # causal
+                        ctypes.c_void_p,   # q_positions_or_null
+                        ctypes.c_void_p,   # out_f32
                     ],
                 )
                 if lib is not None and hasattr(lib, "nexus_kv_attend_nxq_parseval_f32")
                 else None
             )
             if c_pf is not None:
-                g_sz = max(1, H_q // self.num_kv_heads)
+                q_c = np.ascontiguousarray(q_hqd, dtype=np.float32)
                 out_arr = np.empty((H_q, Q, D), dtype=np.float32)
-                ok_all = True
-                for hh in range(H_q):
-                    kvh = hh // g_sz
-                    k_h = np.ascontiguousarray(k_all[kvh], dtype=np.uint8)
-                    v_h = np.ascontiguousarray(v_all[kvh], dtype=np.uint8)
-                    for qi in range(Q):
-                        q_v = np.ascontiguousarray(q_hqd[hh, qi], dtype=np.float32)
-                        out_v = out_arr[hh, qi]
-                        rc = int(
-                            c_pf(
-                                q_v.ctypes.data,
-                                k_h.ctypes.data,
-                                v_h.ctypes.data,
-                                t_tot,
-                                D,
-                                D,
-                                bits,
-                                1,
-                                ctypes.c_float(scale),
-                                out_v.ctypes.data,
-                            )
-                        )
-                        if rc != 0:
-                            ok_all = False
-                            break
-                    if not ok_all:
-                        break
-                if ok_all:
+                rc = int(
+                    c_pf(
+                        q_c.ctypes.data,
+                        k_all.ctypes.data,
+                        v_all.ctypes.data,
+                        H_q,
+                        self.num_kv_heads,
+                        Q,
+                        t_tot,
+                        D,
+                        bits,
+                        1,
+                        ctypes.c_float(scale),
+                        0,
+                        0,
+                        out_arr.ctypes.data,
+                    )
+                )
+                if rc == 0:
                     self.native_attn_hits += 1
                     return out_arr
 
             ffi = _get_ffi()
             parseval_fn = getattr(ffi, "kv_attend_nxq_parseval_f32", None) if ffi is not None else None
-            if callable(parseval_fn) and lib is None:
+            if callable(parseval_fn) and lib is None and bits in (2, 4):
                 try:
                     g_sz = max(1, H_q // self.num_kv_heads)
                     out_arr = np.empty((H_q, Q, D), dtype=np.float32)
@@ -3761,11 +3804,11 @@ class DiskContextStore:
                         parseval_domain_used=False,
                     )
 
-        # Zero-dequant Parseval streaming path for NXQ4_KV / NXQ2_KV sealed pages
+        # Zero-dequant Parseval streaming path for NXQ4_KV / NXQ2_KV / NXQ2_E8_KV sealed pages
         if (
             not has_tail
             and global_union
-            and self.mode in (MODE_NXQ4_KV, MODE_NXQ2_KV)
+            and self.mode in _NXQ_PARSEVAL_MODES
             and (H_q % self.num_kv_heads == 0)
         ):
             sorted_u = sorted(global_union)

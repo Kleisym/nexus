@@ -2048,4 +2048,42 @@ NEXUS_API int32_t nexus_ggml_try_mul_mat_nxq_f32(
     return (rc < 0) ? rc : 1;
 }
 
+/* ============================================================================
+ * NEXUS v47.0 APOTHEOSIS: Direct GGML Fused NXQ Gate+Up+SwiGLU Bridge
+ * ============================================================================ */
+
+NEXUS_API int32_t nexus_ggml_try_ffn_swiglu_nxq_f32(
+    const uint8_t* wgate_q,
+    const uint8_t* wup_q,
+    uint32_t inter_dim,
+    uint32_t hidden_dim,
+    int32_t ggml_type,
+    const float* x_f32,
+    uint32_t M,
+    float gate_threshold,
+    const NexusSparseOutliers* ogate_or_null,
+    const NexusSparseOutliers* oup_or_null,
+    float* out_f32,
+    uint32_t* out_active_count_or_null
+) {
+    if (out_active_count_or_null) *out_active_count_or_null = 0u;
+    if (ggml_type != NEXUS_GGML_TYPE_NXQ4_H &&
+        ggml_type != NEXUS_GGML_TYPE_NXQ2_H &&
+        ggml_type != NEXUS_GGML_TYPE_NXQ2_E8) {
+        return 0;
+    }
+    if (hidden_dim == 0u || (hidden_dim % 32u) != 0u) {
+        return 0;
+    }
+    if (!wgate_q || !wup_q || !x_f32 || !out_f32 || inter_dim == 0u || M == 0u ||
+        !std::isfinite(gate_threshold) || gate_threshold < 0.0f) {
+        return NEXUS_NXQ_ERR_INVALID_ARG;
+    }
+    const int32_t rc = nexus_nxq_ffn_swiglu_f32(
+        wgate_q, wup_q, inter_dim, hidden_dim, ggml_type,
+        x_f32, M, gate_threshold, ogate_or_null, oup_or_null,
+        out_f32, out_active_count_or_null);
+    return (rc < 0) ? rc : 1;
+}
+
 } // extern "C"

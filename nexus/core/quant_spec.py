@@ -19,16 +19,19 @@ from typing import Any, Callable, Optional, Sequence
 import numpy as np
 
 from ..kv_turbo import NexusKvTurbo
+from .. import native_ffi as _ffi
 from ..native_ffi import (
     NEXUS_QTYPE_NXQ2_E8,
     NEXUS_QTYPE_NXQ2_H,
     NEXUS_QTYPE_NXQ4_H,
     NEXUS_QTYPE_NXQ_MIX,
+    NexusNxqShadowLayerDescC,
     NxqMatrix,
     NxqMixMatrix,
     QuantMatrix,
     TmacQ2Matrix,
     fwht32_f32,
+    nxq_shadow_forward_f32,
     rmsnorm_f32,
     swiglu_act_f32,
 )
@@ -281,6 +284,169 @@ class _FastShadowRunner:
         self._y_d: Optional[np.ndarray] = None
         self._ensure_scratch(8)
 
+        # v47.0 APOTHEOSIS: pre-cached native C++20 single-call shadow runner descriptors
+        self.native_shadow_used: bool = False
+        self._native_shadow_ready: bool = False
+        self._native_layers_arr: Any = None
+        self._native_keepalive: list[Any] = []
+        self._native_final_norm: Optional[np.ndarray] = None
+        self._native_lm_head_f32: Optional[np.ndarray] = None
+        self._native_lm_head_q: Any = None
+        self._native_lm_head_qtype: int = 0
+        self._native_lm_head_outliers: Any = None
+        self._native_lm_head_mode: str = "py"
+        self._native_inter_dim: int = 0
+        self._native_shadow_fn: Any = None
+        self._native_shadow_gen: int = -1
+        self._init_native_shadow_cache()
+
+    def _init_native_shadow_cache(self) -> None:
+        if not self.can_fast_run or not self.active_layers:
+            return
+        if _ffi._get_core_lib() is None:
+            return
+        q_dim = self.num_heads * self.head_dim
+        kv_dim = self.num_kv_heads * self.head_dim
+        h_dim = self.hidden_dim
+        if (h_dim % 32) != 0 or (q_dim % 32) != 0 or self.head_dim <= 0:
+            return
+        inter_dim = int(self.active_layers[0].w_gate.out_features)
+        if inter_dim <= 0 or (inter_dim % 32) != 0:
+            return
+        valid_precs = ("nxq4_h", "nxq2_h", "nxq2_e8")
+        valid_qtypes = (NEXUS_QTYPE_NXQ4_H, NEXUS_QTYPE_NXQ2_H, NEXUS_QTYPE_NXQ2_E8)
+        keepalive: list[Any] = []
+        descs: list[NexusNxqShadowLayerDescC] = []
+
+        for ly in self.active_layers:
+            projs = (
+                (ly.w_q, q_dim, h_dim),
+                (ly.w_k, kv_dim, h_dim),
+                (ly.w_v, kv_dim, h_dim),
+                (ly.w_o, h_dim, q_dim),
+                (ly.w_gate, inter_dim, h_dim),
+                (ly.w_up, inter_dim, h_dim),
+                (ly.w_down, h_dim, inter_dim),
+            )
+            layer_qt: Optional[int] = None
+            mats: list[NxqMatrix] = []
+            for lin, exp_out, exp_in in projs:
+                if (
+                    getattr(lin, "precision", "") not in valid_precs
+                    or getattr(lin, "_bias_np", None) is not None
+                    or bool(getattr(lin, "_loras", None))
+                ):
+                    return
+                mat = getattr(lin, "_nxqh_mat", None)
+                if not isinstance(mat, NxqMatrix):
+                    return
+                if (
+                    mat.qtype not in valid_qtypes
+                    or mat.rows != exp_out
+                    or mat.cols != exp_in
+                    or mat.orig_cols != exp_in
+                ):
+                    return
+                if layer_qt is None:
+                    layer_qt = int(mat.qtype)
+                elif int(mat.qtype) != layer_qt:
+                    return
+                mat._refresh_native_cache()
+                mats.append(mat)
+                keepalive.extend((mat, mat._buf, mat.row_ptr, mat.col_idx, mat.vals, mat._outliers_c))
+
+            attn_norm = np.ascontiguousarray(ly.attn_norm, dtype=np.float32)
+            ffn_norm = np.ascontiguousarray(ly.ffn_norm, dtype=np.float32)
+            keepalive.extend((attn_norm, ffn_norm))
+
+            mq, mk, mv, mo, mg, mu, md = mats
+            import ctypes as _ct
+
+            def _csr_p(m: NxqMatrix) -> Any:
+                return _ct.pointer(m._outliers_c) if m._outliers_c is not None else None
+
+            descs.append(
+                NexusNxqShadowLayerDescC(
+                    attn_norm_f32=attn_norm.ctypes.data,
+                    ffn_norm_f32=ffn_norm.ctypes.data,
+                    wq_q=mq._buf.ctypes.data,
+                    wk_q=mk._buf.ctypes.data,
+                    wv_q=mv._buf.ctypes.data,
+                    wo_q=mo._buf.ctypes.data,
+                    wgate_q=mg._buf.ctypes.data,
+                    wup_q=mu._buf.ctypes.data,
+                    wdown_q=md._buf.ctypes.data,
+                    oq=_csr_p(mq),
+                    ok=_csr_p(mk),
+                    ov=_csr_p(mv),
+                    oo=_csr_p(mo),
+                    ogate=_csr_p(mg),
+                    oup=_csr_p(mu),
+                    odown=_csr_p(md),
+                    qtype=int(layer_qt if layer_qt is not None else NEXUS_QTYPE_NXQ2_H),
+                    reserved=0,
+                )
+            )
+
+        final_norm = (
+            np.ascontiguousarray(self._eng._final_norm, dtype=np.float32)
+            if self._eng._final_norm is not None
+            else None
+        )
+        if final_norm is not None:
+            keepalive.append(final_norm)
+
+        lm_mode = "py"
+        lm_f32: Optional[np.ndarray] = None
+        lm_q: Any = None
+        lm_qtype = 0
+        lm_outliers: Any = None
+        lm_head = self._eng._lm_head
+        if (
+            lm_head is not None
+            and getattr(lm_head, "_bias_np", None) is None
+            and not bool(getattr(lm_head, "_loras", None))
+            and int(lm_head.out_features) == int(self._eng.vocab_size)
+            and int(lm_head.in_features) == h_dim
+        ):
+            lm_mat = getattr(lm_head, "_nxqh_mat", None)
+            if (
+                isinstance(lm_mat, NxqMatrix)
+                and lm_mat.qtype in valid_qtypes
+                and lm_mat.cols == h_dim
+                and lm_mat.orig_cols == h_dim
+            ):
+                lm_mat._refresh_native_cache()
+                lm_q = lm_mat._buf
+                lm_qtype = int(lm_mat.qtype)
+                lm_outliers = lm_mat._outliers_c
+                lm_mode = "q"
+                keepalive.extend((lm_mat, lm_mat._buf, lm_mat.row_ptr, lm_mat.col_idx, lm_mat.vals, lm_mat._outliers_c))
+            elif getattr(lm_head, "precision", "") in ("fp32", "fp16", "bf16"):
+                lm_f32 = np.ascontiguousarray(lm_head.to_f32_weight(), dtype=np.float32)
+                lm_mode = "f32"
+                keepalive.append(lm_f32)
+
+        self._native_layers_arr = (NexusNxqShadowLayerDescC * len(descs))(*descs)
+        self._native_keepalive = keepalive
+        self._native_final_norm = final_norm
+        self._native_lm_head_f32 = lm_f32
+        self._native_lm_head_q = lm_q
+        self._native_lm_head_qtype = lm_qtype
+        self._native_lm_head_outliers = lm_outliers
+        self._native_lm_head_mode = lm_mode
+        self._native_inter_dim = inter_dim
+        self._native_shadow_ready = True
+        self._refresh_native_shadow_fn()
+
+    def _refresh_native_shadow_fn(self) -> Any:
+        cur_gen = _ffi._CORE_LIB_GEN
+        if self._native_shadow_gen != cur_gen:
+            lib = _ffi._get_core_lib()
+            self._native_shadow_fn = getattr(lib, "nexus_nxq_shadow_forward_f32", None) if lib is not None else None
+            self._native_shadow_gen = _ffi._CORE_LIB_GEN
+        return self._native_shadow_fn
+
     def _check_fast_eligible(self) -> bool:
         if self._eng._embed_weight is None or not self.active_layers:
             return False
@@ -436,6 +602,55 @@ class _FastShadowRunner:
         else:
             mask_bool = None
             total_kv = total_len
+
+        # Single-call native C++20 shadow forward fast path (v47.0 APOTHEOSIS).
+        if self._native_shadow_ready and (mask_bool is None or (mask_bool.shape == (M, total_len))):
+            nfn = self._refresh_native_shadow_fn()
+            if nfn is not None:
+                pos_i32 = None if pos_ids is None else np.ascontiguousarray(p_ids, dtype=np.int32)
+                mask_f32 = None if mask_bool is None else np.ascontiguousarray(mask_bool, dtype=np.float32)
+                out_h: Optional[np.ndarray] = None
+                out_l: Optional[np.ndarray] = None
+                if self._native_lm_head_mode in ("f32", "q"):
+                    out_l = np.empty((M, self._eng.vocab_size), dtype=np.float32)
+                else:
+                    out_h = np.empty((M, self.hidden_dim), dtype=np.float32)
+                rc = nxq_shadow_forward_f32(
+                    self._native_layers_arr,
+                    self.num_active_layers,
+                    self._native_final_norm,
+                    self._native_lm_head_f32,
+                    self._native_lm_head_q,
+                    self._native_lm_head_qtype,
+                    self._native_lm_head_outliers,
+                    self._eng.vocab_size,
+                    self.hidden_dim,
+                    self._native_inter_dim,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    self.rms_eps,
+                    self.rope_theta,
+                    x,
+                    M,
+                    pos_i32,
+                    mask_f32,
+                    base,
+                    self._max_seq,
+                    self.k_buf,
+                    self.v_buf,
+                    out_h,
+                    out_l,
+                    _fn=nfn,
+                )
+                if rc == 0:
+                    self.native_shadow_used = True
+                    if commit_kv:
+                        self.seq_len = max(self.seq_len, total_len)
+                    if out_l is not None:
+                        return out_l
+                    assert out_h is not None
+                    return self._eng._project_logits(out_h)
 
         for ai, ly in enumerate(self.active_layers):
             h = rmsnorm_f32(x, ly.attn_norm, eps=self.rms_eps)
