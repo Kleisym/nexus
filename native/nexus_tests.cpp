@@ -7729,46 +7729,70 @@ static int test_v47_apotheosis_fused_nxq_and_e8_parseval_kv() {
                     }
 
                     // Quality check: E8 Parseval attention cosine strictly beats NXQ2_H vs FP32 exact K/V.
-                    // Use 256 portable deterministic queries (QH=4 x NQ_qual=64) via SplitMix64 + Box-Muller
-                    // so GCC/MSVC/Clang evaluate identical queries with low sample variance.
-                    const uint32_t NQ_qual = 64u;
-                    std::vector<float> q_qual(static_cast<size_t>(QH) * NQ_qual * HD);
+                    // Use portable SplitMix64 + Box-Muller for K, V, and Q across 8 heads x 256 seq x 32 queries
+                    // so GCC/MSVC/Clang evaluate identical distributions with low sample variance.
+                    const uint32_t QH_q = 8u, KVH_q = 8u, S_q = 256u, NQ_q = 32u;
+                    const size_t kv_q_elems = static_cast<size_t>(KVH_q) * S_q * HD;
+                    const size_t kv_q_bytes = static_cast<size_t>(KVH_q) * S_q * tok_b;
+                    std::vector<float> k_qual(kv_q_elems), v_qual(kv_q_elems);
+                    std::vector<float> q_qual(static_cast<size_t>(QH_q) * NQ_q * HD);
                     {
                         uint64_t sm_state = 0x56474B565155414Cull;
-                        auto sm_u01 = [&sm_state]() -> double {
-                            sm_state += 0x9E3779B97F4A7C15ull;
-                            uint64_t z = sm_state;
-                            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-                            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-                            z = z ^ (z >> 31);
-                            return (static_cast<double>(z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+                        auto fill_gauss = [&sm_state](std::vector<float>& dst, float std_dev) {
+                            constexpr double kTwoPi = 6.28318530717958647692;
+                            auto next_u01 = [&sm_state]() -> double {
+                                sm_state += 0x9E3779B97F4A7C15ull;
+                                uint64_t z = sm_state;
+                                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+                                z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+                                z = z ^ (z >> 31);
+                                return (static_cast<double>(z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+                            };
+                            for (size_t i = 0; i + 1 < dst.size(); i += 2) {
+                                const double u1 = std::max(next_u01(), 1e-12);
+                                const double u2 = next_u01();
+                                const double r = std::sqrt(-2.0 * std::log(u1)) * static_cast<double>(std_dev);
+                                dst[i] = static_cast<float>(r * std::cos(kTwoPi * u2));
+                                dst[i + 1] = static_cast<float>(r * std::sin(kTwoPi * u2));
+                            }
+                            if ((dst.size() & 1u) != 0u) {
+                                const double u1 = std::max(next_u01(), 1e-12);
+                                const double u2 = next_u01();
+                                const double r = std::sqrt(-2.0 * std::log(u1)) * static_cast<double>(std_dev);
+                                dst.back() = static_cast<float>(r * std::cos(kTwoPi * u2));
+                            }
                         };
-                        constexpr double kTwoPi = 6.28318530717958647692;
-                        for (size_t i = 0; i + 1 < q_qual.size(); i += 2) {
-                            const double u1 = std::max(sm_u01(), 1e-12);
-                            const double u2 = sm_u01();
-                            const double r = std::sqrt(-2.0 * std::log(u1));
-                            q_qual[i] = static_cast<float>(r * std::cos(kTwoPi * u2));
-                            q_qual[i + 1] = static_cast<float>(r * std::sin(kTwoPi * u2));
+                        fill_gauss(k_qual, 1.0f);
+                        fill_gauss(v_qual, 1.0f);
+                        fill_gauss(q_qual, 1.5f);
+                    }
+                    std::vector<float> k_qpre = k_qual, v_qpre = v_qual;
+                    for (size_t tok = 0; tok < static_cast<size_t>(KVH_q) * S_q; ++tok) {
+                        for (uint32_t d = 0u; d < HD; ++d) {
+                            k_qpre[tok * HD + d] *= rad[d];
+                            v_qpre[tok * HD + d] *= rad[d];
                         }
                     }
-                    std::vector<uint8_t> k_h2(k_q.size()), v_h2(v_q.size());
-                    nexus_nxq2_h_pack_f32(k_pre.data(), KVH * S, HD, 1, k_h2.data());
-                    nexus_nxq2_h_pack_f32(v_pre.data(), KVH * S, HD, 1, v_h2.data());
+                    std::vector<uint8_t> k_e8_q(kv_q_bytes), v_e8_q(kv_q_bytes);
+                    std::vector<uint8_t> k_h2_q(kv_q_bytes), v_h2_q(kv_q_bytes);
+                    nexus_nxq2_e8_pack_f32(k_qpre.data(), KVH_q * S_q, HD, 1, k_e8_q.data());
+                    nexus_nxq2_e8_pack_f32(v_qpre.data(), KVH_q * S_q, HD, 1, v_e8_q.data());
+                    nexus_nxq2_h_pack_f32(k_qpre.data(), KVH_q * S_q, HD, 1, k_h2_q.data());
+                    nexus_nxq2_h_pack_f32(v_qpre.data(), KVH_q * S_q, HD, 1, v_h2_q.data());
                     std::vector<float> o_e8_q(q_qual.size(), 0.0f), o_h2_q(q_qual.size(), 0.0f), o_exact_q(q_qual.size(), 0.0f);
-                    if (nexus_kv_attend_nxq_parseval_f32(q_qual.data(), k_q.data(), v_q.data(), QH, KVH, NQ_qual, S, HD, 28, 1, inv_sqrt_d, 0, nullptr, o_e8_q.data()) != 0 ||
-                        nexus_kv_attend_nxq_parseval_f32(q_qual.data(), k_h2.data(), v_h2.data(), QH, KVH, NQ_qual, S, HD, 2, 1, inv_sqrt_d, 0, nullptr, o_h2_q.data()) != 0) {
+                    if (nexus_kv_attend_nxq_parseval_f32(q_qual.data(), k_e8_q.data(), v_e8_q.data(), QH_q, KVH_q, NQ_q, S_q, HD, 28, 1, inv_sqrt_d, 0, nullptr, o_e8_q.data()) != 0 ||
+                        nexus_kv_attend_nxq_parseval_f32(q_qual.data(), k_h2_q.data(), v_h2_q.data(), QH_q, KVH_q, NQ_q, S_q, HD, 2, 1, inv_sqrt_d, 0, nullptr, o_h2_q.data()) != 0) {
                         std::printf("FAIL v47 E8/H2 qual parseval call\n");
                         return 1;
                     }
-                    for (uint32_t hh = 0u; hh < QH; ++hh) {
-                        const uint32_t kvh = hh / (QH / KVH);
-                        for (uint32_t qt = 0u; qt < NQ_qual; ++qt) {
-                            const float* qv = q_qual.data() + (static_cast<size_t>(hh) * NQ_qual + qt) * HD;
+                    for (uint32_t hh = 0u; hh < QH_q; ++hh) {
+                        const uint32_t kvh = hh / (QH_q / KVH_q);
+                        for (uint32_t qt = 0u; qt < NQ_q; ++qt) {
+                            const float* qv = q_qual.data() + (static_cast<size_t>(hh) * NQ_q + qt) * HD;
                             double mx = -1e300;
-                            std::vector<double> sc(S, 0.0);
-                            for (uint32_t t = 0u; t < S; ++t) {
-                                const float* kr = k_raw.data() + (static_cast<size_t>(kvh) * S + t) * HD;
+                            std::vector<double> sc(S_q, 0.0);
+                            for (uint32_t t = 0u; t < S_q; ++t) {
+                                const float* kr = k_qual.data() + (static_cast<size_t>(kvh) * S_q + t) * HD;
                                 double dot = 0.0;
                                 for (uint32_t d = 0u; d < HD; ++d) dot += static_cast<double>(qv[d]) * kr[d];
                                 sc[t] = dot * static_cast<double>(inv_sqrt_d);
@@ -7776,13 +7800,13 @@ static int test_v47_apotheosis_fused_nxq_and_e8_parseval_kv() {
                             }
                             double l = 0.0;
                             std::vector<double> acc(HD, 0.0);
-                            for (uint32_t t = 0u; t < S; ++t) {
+                            for (uint32_t t = 0u; t < S_q; ++t) {
                                 const double wt = std::exp(sc[t] - mx);
                                 l += wt;
-                                const float* vr = v_raw.data() + (static_cast<size_t>(kvh) * S + t) * HD;
+                                const float* vr = v_qual.data() + (static_cast<size_t>(kvh) * S_q + t) * HD;
                                 for (uint32_t d = 0u; d < HD; ++d) acc[d] += wt * vr[d];
                             }
-                            float* dst = o_exact_q.data() + (static_cast<size_t>(hh) * NQ_qual + qt) * HD;
+                            float* dst = o_exact_q.data() + (static_cast<size_t>(hh) * NQ_q + qt) * HD;
                             for (uint32_t d = 0u; d < HD; ++d) dst[d] = static_cast<float>(acc[d] / l);
                         }
                     }
