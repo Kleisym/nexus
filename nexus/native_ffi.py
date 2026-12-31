@@ -578,14 +578,25 @@ NEXUS_SPEC_REGIME_FULL_TREE = 2
 NEXUS_MOE_FMT_Q4_0 = 2
 NEXUS_MOE_FMT_Q8_0 = 8
 NEXUS_MOE_FMT_Q4_K = 12
+NEXUS_MOE_FMT_Q5_K = 13
 NEXUS_MOE_FMT_Q6_K = 14
 NEXUS_MOE_FMT_IQ2_XXS = 16
 NEXUS_MOE_FMT_IQ2_XS = 17
 NEXUS_MOE_FMT_IQ1_S = 19
+NEXUS_MOE_FMT_IQ4_NL = 20
 NEXUS_MOE_FMT_IQ3_S = 21
+NEXUS_MOE_FMT_IQ2_S = 22
 NEXUS_MOE_FMT_IQ4_XS = 23
+NEXUS_MOE_FMT_NXQ4_H = 40
+NEXUS_MOE_FMT_NXQ2_H = 41
+NEXUS_MOE_FMT_NXQ2_E8 = 43
 NEXUS_MOE_FMT_Q4_0_4X4 = 100
 NEXUS_MOE_FMT_BF16_X12 = 112
+
+# v51.0 INFINITY GPU plugin capability flags (omni_cloud nexus_gpu_plugin_abi.h)
+NEXUS_GPU_CAP_IQ4_NL = 1 << 23
+NEXUS_GPU_CAP_FUSED_Q5K_IQ2S_FFN = 1 << 24
+NEXUS_GPU_CAP_STREAM_FFN = 1 << 25
 
 NEXUS_MOE_TIER_VRAM = 0
 NEXUS_MOE_TIER_RAM = 1
@@ -889,9 +900,11 @@ NXLS_DTYPE_IQ2_XXS = 8
 NXLS_DTYPE_IQ2_XS = 9
 NXLS_DTYPE_IQ1_S = 10
 NXLS_DTYPE_RAW = 11
-NXLS_DTYPE_F16 = 12
-NXLS_DTYPE_Q4_K = 13
-NXLS_DTYPE_IQ4_XS = 14
+NXLS_DTYPE_Q4_K = 12
+NXLS_DTYPE_Q5_K = 13
+NXLS_DTYPE_IQ4_NL = 20
+NXLS_DTYPE_IQ2_S = 22
+NXLS_DTYPE_IQ4_XS = 23
 NXLS_DTYPE_NXQ4_H = 40
 NXLS_DTYPE_NXQ2_H = 41
 NXLS_DTYPE_NXQ2_E8 = 43
@@ -20316,3 +20329,705 @@ def cloud_gpu_stream_linear_quant_f32(
     if rc != 1:
         return None, int(peak.value), rc
     return y_arr, int(peak.value), rc
+
+
+# ---------------------------------------------------------------------------
+# NEXUS v51.0 INFINITY C-ABI Struct Mirrors & CFUNCTYPE-Isolated Wrappers
+# ---------------------------------------------------------------------------
+NexusGenerateParamsC = _NexusGenerateParamsC
+
+
+class NexusStreamingConfigC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusStreamingConfig` (v51.0 INFINITY)."""
+
+    _fields_ = [
+        ("max_seq_len", ctypes.c_uint32),
+        ("ring_slots", ctypes.c_uint32),
+        ("kv_mode", ctypes.c_int32),
+        ("kv_codec_mode", ctypes.c_int32),
+        ("ram_budget_bytes", ctypes.c_uint64),
+        ("kv_ram_cache_bytes", ctypes.c_uint64),
+        ("kv_disk_dir_utf8", ctypes.c_char_p),
+        ("pinned_hot_layers", ctypes.c_uint32),
+        ("head_tile_rows", ctypes.c_uint32),
+        ("enable_ngram_draft", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+class NexusStreamingStatsC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusStreamingStats` (v51.0 INFINITY)."""
+
+    _fields_ = [
+        ("num_layers", ctypes.c_uint32),
+        ("pinned_layers", ctypes.c_uint32),
+        ("streamed_layers", ctypes.c_uint32),
+        ("cur_pos", ctypes.c_uint32),
+        ("vocab_size", ctypes.c_uint32),
+        ("hidden_dim", ctypes.c_uint32),
+        ("total_model_bytes", ctypes.c_uint64),
+        ("ram_budget_bytes", ctypes.c_uint64),
+        ("ram_bytes_current", ctypes.c_uint64),
+        ("ram_bytes_peak", ctypes.c_uint64),
+        ("disk_bytes_read", ctypes.c_uint64),
+        ("disk_reads", ctypes.c_uint64),
+        ("verify_waves", ctypes.c_uint64),
+        ("draft_proposed", ctypes.c_uint64),
+        ("draft_accepted", ctypes.c_uint64),
+        ("tokens_emitted", ctypes.c_uint64),
+        ("prefetch_hits", ctypes.c_uint64),
+        ("cache_hits", ctypes.c_uint64),
+    ]
+
+
+class NexusMoeDiskLayerDescC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusMoeDiskLayerDesc` (v51.0 INFINITY)."""
+
+    _fields_ = [
+        ("num_experts", ctypes.c_uint32),
+        ("top_k", ctypes.c_uint32),
+        ("hidden_dim", ctypes.c_uint32),
+        ("inter_dim", ctypes.c_uint32),
+        ("shared_inter_dim", ctypes.c_uint32),
+        ("norm_topk_prob", ctypes.c_int32),
+        ("use_sigmoid_router", ctypes.c_int32),
+        ("fused_gate_up", ctypes.c_int32),
+        ("routed_scaling_factor", ctypes.c_float),
+        ("w_router", _NexusWeightViewC),
+        ("router_bias_or_null", ctypes.c_void_p),
+        ("gate_shard_idx", ctypes.c_uint32),
+        ("gate_qtype", ctypes.c_int32),
+        ("gate_base_offset", ctypes.c_uint64),
+        ("gate_expert_stride_bytes", ctypes.c_uint64),
+        ("up_shard_idx", ctypes.c_uint32),
+        ("up_qtype", ctypes.c_int32),
+        ("up_base_offset", ctypes.c_uint64),
+        ("up_expert_stride_bytes", ctypes.c_uint64),
+        ("down_shard_idx", ctypes.c_uint32),
+        ("down_qtype", ctypes.c_int32),
+        ("down_base_offset", ctypes.c_uint64),
+        ("down_expert_stride_bytes", ctypes.c_uint64),
+        ("w_sh_gate", _NexusWeightViewC),
+        ("w_sh_up", _NexusWeightViewC),
+        ("w_sh_down", _NexusWeightViewC),
+    ]
+
+
+class NexusMoeDiskStatsC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusMoeDiskStats` (v51.0 INFINITY)."""
+
+    _fields_ = [
+        ("ram_budget_bytes", ctypes.c_uint64),
+        ("ram_bytes_current", ctypes.c_uint64),
+        ("ram_bytes_peak", ctypes.c_uint64),
+        ("disk_bytes_read", ctypes.c_uint64),
+        ("full_layer_equiv_bytes", ctypes.c_uint64),
+        ("expert_hits", ctypes.c_uint64),
+        ("expert_misses", ctypes.c_uint64),
+        ("expert_evictions", ctypes.c_uint64),
+        ("coalesced_reads", ctypes.c_uint64),
+    ]
+
+
+def _streaming_stats_to_dict(st: NexusStreamingStatsC) -> dict[str, Any]:
+    return {
+        "num_layers": int(st.num_layers),
+        "pinned_layers": int(st.pinned_layers),
+        "streamed_layers": int(st.streamed_layers),
+        "cur_pos": int(st.cur_pos),
+        "vocab_size": int(st.vocab_size),
+        "hidden_dim": int(st.hidden_dim),
+        "total_model_bytes": int(st.total_model_bytes),
+        "ram_budget_bytes": int(st.ram_budget_bytes),
+        "ram_bytes_current": int(st.ram_bytes_current),
+        "ram_bytes_peak": int(st.ram_bytes_peak),
+        "disk_bytes_read": int(st.disk_bytes_read),
+        "disk_reads": int(st.disk_reads),
+        "verify_waves": int(st.verify_waves),
+        "draft_proposed": int(st.draft_proposed),
+        "draft_accepted": int(st.draft_accepted),
+        "tokens_emitted": int(st.tokens_emitted),
+        "prefetch_hits": int(st.prefetch_hits),
+        "cache_hits": int(st.cache_hits),
+    }
+
+
+def _moe_disk_stats_to_dict(st: NexusMoeDiskStatsC) -> dict[str, Any]:
+    return {
+        "ram_budget_bytes": int(st.ram_budget_bytes),
+        "ram_bytes_current": int(st.ram_bytes_current),
+        "ram_bytes_peak": int(st.ram_bytes_peak),
+        "disk_bytes_read": int(st.disk_bytes_read),
+        "full_layer_equiv_bytes": int(st.full_layer_equiv_bytes),
+        "expert_hits": int(st.expert_hits),
+        "expert_misses": int(st.expert_misses),
+        "expert_evictions": int(st.expert_evictions),
+        "coalesced_reads": int(st.coalesced_reads),
+    }
+
+
+def _build_moe_disk_layer_desc_c(
+    spec: Mapping[str, Any] | NexusMoeDiskLayerDescC,
+    keepalive: list[Any],
+) -> NexusMoeDiskLayerDescC:
+    if isinstance(spec, NexusMoeDiskLayerDescC):
+        return spec
+    return NexusMoeDiskLayerDescC(
+        num_experts=int(spec["num_experts"]),
+        top_k=int(spec["top_k"]),
+        hidden_dim=int(spec["hidden_dim"]),
+        inter_dim=int(spec["inter_dim"]),
+        shared_inter_dim=int(spec.get("shared_inter_dim", 0)),
+        norm_topk_prob=1 if spec.get("norm_topk_prob", True) else 0,
+        use_sigmoid_router=1 if spec.get("use_sigmoid_router", False) else 0,
+        fused_gate_up=1 if spec.get("fused_gate_up", False) else 0,
+        routed_scaling_factor=float(spec.get("routed_scaling_factor", 1.0)),
+        w_router=_build_weight_view_c(spec["w_router"], keepalive),
+        router_bias_or_null=_keep_f32_ptr(spec.get("router_bias"), keepalive),
+        gate_shard_idx=int(spec.get("gate_shard_idx", 0)),
+        gate_qtype=int(spec.get("gate_qtype", 0)),
+        gate_base_offset=int(spec.get("gate_base_offset", 0)),
+        gate_expert_stride_bytes=int(spec.get("gate_expert_stride_bytes", 0)),
+        up_shard_idx=int(spec.get("up_shard_idx", 0)),
+        up_qtype=int(spec.get("up_qtype", 0)),
+        up_base_offset=int(spec.get("up_base_offset", 0)),
+        up_expert_stride_bytes=int(spec.get("up_expert_stride_bytes", 0)),
+        down_shard_idx=int(spec.get("down_shard_idx", 0)),
+        down_qtype=int(spec.get("down_qtype", 0)),
+        down_base_offset=int(spec.get("down_base_offset", 0)),
+        down_expert_stride_bytes=int(spec.get("down_expert_stride_bytes", 0)),
+        w_sh_gate=_build_weight_view_c(spec.get("w_sh_gate"), keepalive),
+        w_sh_up=_build_weight_view_c(spec.get("w_sh_up"), keepalive),
+        w_sh_down=_build_weight_view_c(spec.get("w_sh_down"), keepalive),
+    )
+
+
+class NativeStreamingRuntime:
+    """Bounded-RAM C++20 sharded GGUF streaming runtime (`NexusStreamingRuntime`)."""
+
+    def __init__(
+        self,
+        handle: int,
+        lib: ctypes.CDLL,
+        vocab_size: int = 0,
+        hidden_dim: int = 0,
+    ) -> None:
+        self._handle: int = int(handle)
+        self._lib: ctypes.CDLL = lib
+        self._vocab_size: int = int(vocab_size)
+        self._hidden_dim: int = int(hidden_dim)
+        self._fn_destroy = _cfunc(lib, "nexus_streaming_runtime_destroy", None, ctypes.c_void_p)
+        self._fn_reset = _cfunc(lib, "nexus_streaming_runtime_reset", None, ctypes.c_void_p)
+        self._fn_stats = _cfunc(
+            lib,
+            "nexus_streaming_runtime_get_stats",
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusStreamingStatsC),
+        )
+        self._fn_forward = _cfunc(
+            lib,
+            "nexus_streaming_runtime_forward_f32",
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        )
+        self._fn_generate_wave = _cfunc(
+            lib,
+            "nexus_streaming_runtime_generate_wave",
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(_NexusGenerateParamsC),
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        )
+
+    @classmethod
+    def open_gguf(
+        cls,
+        path: str | os.PathLike[str],
+        *,
+        max_seq_len: int = 4096,
+        ring_slots: int = 2,
+        kv_mode: int = NEXUS_RT_KV_DISK_PAGED,
+        kv_codec_mode: int = 0,
+        ram_budget_bytes: int = 0,
+        kv_ram_cache_bytes: int = 0,
+        kv_disk_dir: Optional[str | os.PathLike[str]] = None,
+        pinned_hot_layers: int = 0,
+        head_tile_rows: int = 0,
+        enable_ngram_draft: bool = True,
+    ) -> "NativeStreamingRuntime":
+        lib = _get_core_lib()
+        fn_open = _cfunc(
+            lib,
+            "nexus_streaming_runtime_open_gguf",
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(NexusStreamingConfigC),
+        )
+        if lib is None or fn_open is None:
+            raise RuntimeError("nexus_streaming_runtime_open_gguf is unavailable")
+        kv_dir_bytes = os.fspath(kv_disk_dir).encode("utf-8") if kv_disk_dir is not None else None
+        cfg = NexusStreamingConfigC(
+            max_seq_len=max(1, int(max_seq_len)),
+            ring_slots=max(1, int(ring_slots)),
+            kv_mode=int(kv_mode),
+            kv_codec_mode=int(kv_codec_mode),
+            ram_budget_bytes=max(0, int(ram_budget_bytes)),
+            kv_ram_cache_bytes=max(0, int(kv_ram_cache_bytes)),
+            kv_disk_dir_utf8=kv_dir_bytes,
+            pinned_hot_layers=max(0, int(pinned_hot_layers)),
+            head_tile_rows=max(0, int(head_tile_rows)),
+            enable_ngram_draft=1 if enable_ngram_draft else 0,
+            reserved=0,
+        )
+        h = fn_open(os.fspath(path).encode("utf-8"), ctypes.byref(cfg))
+        if not h:
+            raise RuntimeError(f"nexus_streaming_runtime_open_gguf failed for {path!r}")
+        rt = cls(int(h), lib)
+        try:
+            st = rt.get_stats()
+            rt._vocab_size = int(st["vocab_size"])
+            rt._hidden_dim = int(st["hidden_dim"])
+        except Exception:
+            pass
+        return rt
+
+    def get_stats(self) -> dict[str, Any]:
+        if not self._handle or self._fn_stats is None:
+            raise RuntimeError("NativeStreamingRuntime is closed")
+        st = NexusStreamingStatsC()
+        rc = int(self._fn_stats(ctypes.c_void_p(self._handle), ctypes.byref(st)))
+        if rc != 0:
+            raise RuntimeError(f"nexus_streaming_runtime_get_stats failed rc={rc}")
+        return _streaming_stats_to_dict(st)
+
+    def reset(self) -> None:
+        if self._handle and self._fn_reset is not None:
+            self._fn_reset(ctypes.c_void_p(self._handle))
+
+    def forward_f32(
+        self,
+        token_ids: Sequence[int] | np.ndarray,
+        *,
+        update_kv: bool = True,
+    ) -> np.ndarray:
+        if not self._handle or self._fn_forward is None:
+            raise RuntimeError("NativeStreamingRuntime is closed")
+        ids = np.ascontiguousarray(token_ids, dtype=np.int32).ravel()
+        M = int(ids.size)
+        if M == 0:
+            raise ValueError("token_ids must be non-empty")
+        vsz = self._vocab_size or int(self.get_stats()["vocab_size"])
+        if vsz <= 0:
+            raise RuntimeError("Invalid vocab_size from NativeStreamingRuntime")
+        out = np.empty((M, vsz), dtype=np.float32)
+        rc = int(
+            self._fn_forward(
+                ctypes.c_void_p(self._handle),
+                ids.ctypes.data,
+                M,
+                1 if update_kv else 0,
+                out.ctypes.data,
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nexus_streaming_runtime_forward_f32 failed rc={rc}")
+        return out
+
+    def generate_wave(
+        self,
+        prompt_ids: Sequence[int] | np.ndarray,
+        max_new_tokens: int = 16,
+        *,
+        params: Optional[_NexusGenerateParamsC | Mapping[str, Any]] = None,
+        max_draft_len: int = 4,
+        temperature: float = 0.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        min_p: float = 0.0,
+        repetition_penalty: float = 1.0,
+        eos_token_id: int = -1,
+        seed: int = 0,
+        enable_guard: bool = True,
+        enable_spec_ngram: bool = True,
+    ) -> tuple[list[int], dict[str, Any]]:
+        if not self._handle or self._fn_generate_wave is None:
+            raise RuntimeError("NativeStreamingRuntime is closed")
+        ids = np.ascontiguousarray(prompt_ids, dtype=np.int32).ravel()
+        if ids.size == 0:
+            raise ValueError("prompt_ids must be non-empty")
+        n_new = max(0, int(max_new_tokens))
+        if n_new == 0:
+            return [], self.get_stats()
+        if isinstance(params, _NexusGenerateParamsC):
+            c_params = params
+            params_ptr = ctypes.byref(c_params)
+        elif isinstance(params, Mapping):
+            c_params = _NexusGenerateParamsC(
+                max_new_tokens=int(params.get("max_new_tokens", n_new)),
+                temperature=float(params.get("temperature", temperature)),
+                top_k=max(0, int(params.get("top_k", top_k))),
+                top_p=float(params.get("top_p", top_p)),
+                min_p=float(params.get("min_p", min_p)),
+                repetition_penalty=float(params.get("repetition_penalty", repetition_penalty)),
+                eos_token_id=int(params.get("eos_token_id", eos_token_id)),
+                seed=int(params.get("seed", seed)) & 0xFFFFFFFFFFFFFFFF,
+                enable_guard=1 if params.get("enable_guard", enable_guard) else 0,
+                enable_spec_ngram=1 if params.get("enable_spec_ngram", enable_spec_ngram) else 0,
+                max_draft_len=max(0, int(params.get("max_draft_len", max_draft_len))),
+            )
+            params_ptr = ctypes.byref(c_params)
+        else:
+            c_params = _NexusGenerateParamsC(
+                max_new_tokens=n_new,
+                temperature=float(temperature),
+                top_k=max(0, int(top_k)),
+                top_p=float(top_p),
+                min_p=float(min_p),
+                repetition_penalty=float(repetition_penalty),
+                eos_token_id=int(eos_token_id),
+                seed=int(seed) & 0xFFFFFFFFFFFFFFFF,
+                enable_guard=1 if enable_guard else 0,
+                enable_spec_ngram=1 if enable_spec_ngram else 0,
+                max_draft_len=max(0, int(max_draft_len)),
+            )
+            params_ptr = ctypes.byref(c_params)
+        out = np.empty(n_new, dtype=np.int32)
+        out_n = ctypes.c_uint32(0)
+        rc = int(
+            self._fn_generate_wave(
+                ctypes.c_void_p(self._handle),
+                ids.ctypes.data,
+                int(ids.size),
+                n_new,
+                params_ptr,
+                max(0, int(max_draft_len)),
+                out.ctypes.data,
+                ctypes.byref(out_n),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nexus_streaming_runtime_generate_wave failed rc={rc}")
+        n_gen = min(n_new, int(out_n.value))
+        return [int(x) for x in out[:n_gen].tolist()], self.get_stats()
+
+    def close(self) -> None:
+        h = self._handle
+        if h:
+            self._handle = 0
+            if self._fn_destroy is not None:
+                self._fn_destroy(ctypes.c_void_p(h))
+
+    def __enter__(self) -> "NativeStreamingRuntime":
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class NativeMoeDiskStreamer:
+    """Demand-paged 3D MoE expert disk streamer (`NexusMoeDiskStreamer`)."""
+
+    def __init__(self, handle: int, lib: ctypes.CDLL) -> None:
+        self._handle: int = int(handle)
+        self._lib: ctypes.CDLL = lib
+        self._fn_destroy = _cfunc(lib, "nexus_moe_disk_streamer_destroy", None, ctypes.c_void_p)
+        self._fn_prefetch = _cfunc(
+            lib,
+            "nexus_moe_disk_streamer_prefetch",
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(NexusMoeDiskLayerDescC),
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        )
+        self._fn_forward = _cfunc(
+            lib,
+            "nexus_moe_disk_streamer_forward_f32",
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(NexusMoeDiskLayerDescC),
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        )
+        self._fn_stats = _cfunc(
+            lib,
+            "nexus_moe_disk_streamer_stats",
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusMoeDiskStatsC),
+        )
+
+    @classmethod
+    def open(
+        cls,
+        shard_paths: Sequence[str | os.PathLike[str]],
+        expert_ram_budget_bytes: int = 64 * 1024 * 1024,
+    ) -> "NativeMoeDiskStreamer":
+        lib = _get_core_lib()
+        fn_open = _cfunc(
+            lib,
+            "nexus_moe_disk_streamer_open",
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_char_p),
+            ctypes.c_uint32,
+            ctypes.c_uint64,
+        )
+        if lib is None or fn_open is None:
+            raise RuntimeError("nexus_moe_disk_streamer_open is unavailable")
+        paths = [os.fspath(p).encode("utf-8") for p in shard_paths]
+        if not paths:
+            raise ValueError("shard_paths must be non-empty")
+        arr = (ctypes.c_char_p * len(paths))(*paths)
+        h = fn_open(arr, len(paths), max(0, int(expert_ram_budget_bytes)))
+        if not h:
+            raise RuntimeError("nexus_moe_disk_streamer_open failed")
+        return cls(int(h), lib)
+
+    def prefetch(
+        self,
+        layer_id: int,
+        desc: Mapping[str, Any] | NexusMoeDiskLayerDescC,
+        expert_ids: Sequence[int] | np.ndarray,
+    ) -> int:
+        if not self._handle or self._fn_prefetch is None:
+            raise RuntimeError("NativeMoeDiskStreamer is closed")
+        eids = np.ascontiguousarray(expert_ids, dtype=np.uint32).ravel()
+        if eids.size == 0:
+            return 0
+        keep: list[Any] = [eids]
+        c_desc = _build_moe_disk_layer_desc_c(desc, keep)
+        rc = int(
+            self._fn_prefetch(
+                ctypes.c_void_p(self._handle),
+                int(layer_id),
+                ctypes.byref(c_desc),
+                eids.ctypes.data,
+                int(eids.size),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nexus_moe_disk_streamer_prefetch failed rc={rc}")
+        return rc
+
+    def forward_f32(
+        self,
+        layer_id: int,
+        desc: Mapping[str, Any] | NexusMoeDiskLayerDescC,
+        x_th: np.ndarray,
+    ) -> np.ndarray:
+        if not self._handle or self._fn_forward is None:
+            raise RuntimeError("NativeMoeDiskStreamer is closed")
+        x = _ensure_f32_c(x_th)
+        if x.ndim != 2:
+            raise ValueError(f"Expected x_th shape [T, H], got {x.shape}")
+        T, H = int(x.shape[0]), int(x.shape[1])
+        out = np.empty((T, H), dtype=np.float32)
+        if T == 0:
+            return out
+        keep: list[Any] = [x]
+        c_desc = _build_moe_disk_layer_desc_c(desc, keep)
+        rc = int(
+            self._fn_forward(
+                ctypes.c_void_p(self._handle),
+                int(layer_id),
+                ctypes.byref(c_desc),
+                x.ctypes.data,
+                T,
+                out.ctypes.data,
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nexus_moe_disk_streamer_forward_f32 failed rc={rc}")
+        return out
+
+    def stats(self) -> dict[str, Any]:
+        if not self._handle or self._fn_stats is None:
+            raise RuntimeError("NativeMoeDiskStreamer is closed")
+        st = NexusMoeDiskStatsC()
+        rc = int(self._fn_stats(ctypes.c_void_p(self._handle), ctypes.byref(st)))
+        if rc != 0:
+            raise RuntimeError(f"nexus_moe_disk_streamer_stats failed rc={rc}")
+        return _moe_disk_stats_to_dict(st)
+
+    def close(self) -> None:
+        h = self._handle
+        if h:
+            self._handle = 0
+            if self._fn_destroy is not None:
+                self._fn_destroy(ctypes.c_void_p(h))
+
+    def __enter__(self) -> "NativeMoeDiskStreamer":
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def cloud_gpu_stream_ffn_swiglu_quant_f32(
+    handle: int | ctypes.c_void_p | Any,
+    qtype: int,
+    w_gate: bytes | bytearray | memoryview | np.ndarray,
+    w_up: bytes | bytearray | memoryview | np.ndarray,
+    w_down: bytes | bytearray | memoryview | np.ndarray,
+    x_f32: np.ndarray,
+    M: int,
+    H: int,
+    F: int,
+    max_vram_staging_bytes: int = 16 * 1024 * 1024,
+    y_out: Optional[np.ndarray] = None,
+) -> tuple[int, int]:
+    """Stream quantized SwiGLU FFN on GPU (or CPU fallback when handle is null).
+
+    Returns `(rc, peak_vram_bytes)` where `rc == 1` indicates success and `0` failure.
+    When `y_out` is supplied (contiguous float32 `[M, H]`), output is written in-place.
+    """
+    lib = _get_cloud_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_gpu_stream_ffn_swiglu_quant_f32",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_uint64),
+    )
+    if fn is None:
+        return 0, 0
+    raw_h = _extract_raw_ptr(handle)
+    wg_u8 = _as_readonly_u8(w_gate)
+    wu_u8 = _as_readonly_u8(w_up)
+    wd_u8 = _as_readonly_u8(w_down)
+    x_arr = _ensure_f32_c(x_f32)
+    m_i, h_i, f_i = int(M), int(H), int(F)
+    if y_out is not None and isinstance(y_out, np.ndarray) and y_out.dtype == np.float32 and y_out.flags.c_contiguous and y_out.size >= m_i * h_i:
+        y_arr = y_out
+    else:
+        y_arr = np.empty((m_i, h_i), dtype=np.float32)
+    peak = ctypes.c_uint64(0)
+    rc = int(
+        fn(
+            ctypes.c_void_p(raw_h) if raw_h else None,
+            int(qtype),
+            wg_u8.ctypes.data,
+            int(wg_u8.size),
+            wu_u8.ctypes.data,
+            int(wu_u8.size),
+            wd_u8.ctypes.data,
+            int(wd_u8.size),
+            x_arr.ctypes.data,
+            y_arr.ctypes.data,
+            m_i,
+            h_i,
+            f_i,
+            max(0, int(max_vram_staging_bytes)),
+            ctypes.byref(peak),
+        )
+    )
+    return rc, int(peak.value)
+
+
+def cloud_gpu_compute_tier_plan(
+    total_model_bytes: int,
+    num_layers: int,
+    *,
+    handle: int | ctypes.c_void_p | Any = None,
+    layer_bytes: int = 0,
+    ram_budget_bytes: int = 0,
+    vram_budget_bytes: int = 0,
+) -> dict[str, Any]:
+    """Query native `nexus_gpu_compute_tier_plan` (`rc == 1` means success).
+
+    Returns dict with keys: `vram_layers`, `ram_layers`, `disk_layers`,
+    `staging_bytes`, `use_disk_kv`, `ok`.
+    """
+    lib = _get_cloud_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_gpu_compute_tier_plan",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_int32),
+    )
+    if fn is None:
+        return {
+            "vram_layers": 0,
+            "ram_layers": 0,
+            "disk_layers": 0,
+            "staging_bytes": 0,
+            "use_disk_kv": False,
+            "ok": False,
+        }
+    raw_h = _extract_raw_ptr(handle)
+    vram_l = ctypes.c_uint64(0)
+    ram_l = ctypes.c_uint64(0)
+    disk_l = ctypes.c_uint64(0)
+    stage_b = ctypes.c_uint64(0)
+    disk_kv = ctypes.c_int32(0)
+    rc = int(
+        fn(
+            ctypes.c_void_p(raw_h) if raw_h else None,
+            max(0, int(total_model_bytes)),
+            max(0, int(layer_bytes)),
+            max(0, int(num_layers)),
+            max(0, int(ram_budget_bytes)),
+            max(0, int(vram_budget_bytes)),
+            ctypes.byref(vram_l),
+            ctypes.byref(ram_l),
+            ctypes.byref(disk_l),
+            ctypes.byref(stage_b),
+            ctypes.byref(disk_kv),
+        )
+    )
+    return {
+        "vram_layers": int(vram_l.value),
+        "ram_layers": int(ram_l.value),
+        "disk_layers": int(disk_l.value),
+        "staging_bytes": int(stage_b.value),
+        "use_disk_kv": bool(disk_kv.value != 0),
+        "ok": bool(rc == 1),
+    }

@@ -446,6 +446,23 @@ public:
                                           uint64_t /*max_vram_staging_bytes*/,
                                           uint64_t* /*out_peak_vram_bytes_or_null*/ = nullptr,
                                           std::string* /*err_out*/ = nullptr) { return false; }
+
+    // v51.0 INFINITY: Zero-OOM bounded-VRAM chunked streaming fused Gate+Up+SwiGLU+Down FFN
+    virtual bool stream_ffn_swiglu_quant_host(int32_t /*qtype*/,
+                                              const uint8_t* /*w_gate_data*/,
+                                              uint64_t /*w_gate_bytes*/,
+                                              const uint8_t* /*w_up_data*/,
+                                              uint64_t /*w_up_bytes*/,
+                                              const uint8_t* /*w_down_data*/,
+                                              uint64_t /*w_down_bytes*/,
+                                              const float* /*x_f32*/,
+                                              float* /*y_f32*/,
+                                              uint32_t /*M*/,
+                                              uint32_t /*H*/,
+                                              uint32_t /*F*/,
+                                              uint64_t /*max_vram_staging_bytes*/,
+                                              uint64_t* /*out_peak_vram_bytes_or_null*/ = nullptr,
+                                              std::string* /*err_out*/ = nullptr) { return false; }
 };
 
 // Capability bitmask aliases

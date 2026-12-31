@@ -428,6 +428,7 @@ public:
     T* ensure(size_t count) {
         if (count > cap_) {
             release();
+            if (count > (std::numeric_limits<size_t>::max() - 63u) / sizeof(T)) return nullptr;
             const size_t bytes = ((count * sizeof(T)) + 63u) & ~static_cast<size_t>(63u);
             ptr_ = static_cast<T*>(nexus::io::aligned_alloc_page(bytes, 64u));
             cap_ = ptr_ ? count : 0u;
@@ -7394,6 +7395,55 @@ inline void eval_tmac_tile32(
     }
 }
 
+struct QuantRepackInplaceTls {
+    AlignedScratch<uint8_t> grp;
+};
+static QuantRepackInplaceTls& tls_repack_q4_0_4x4() {
+    thread_local QuantRepackInplaceTls s;
+    return s;
+}
+
+struct QuantUnpackInplaceTls {
+    AlignedScratch<uint8_t> grp;
+};
+static QuantUnpackInplaceTls& tls_unpack_4x4_q4_0() {
+    thread_local QuantUnpackInplaceTls s;
+    return s;
+}
+
+struct QuantStream4x4Tls {
+    AlignedScratch<uint8_t> stage[2];
+};
+static QuantStream4x4Tls& tls_stream_q4_0_4x4() {
+    thread_local QuantStream4x4Tls s;
+    return s;
+}
+
+struct QuantGemmTls {
+    AlignedScratch<uint8_t> q4_repack;
+    AlignedScratch<int8_t> q8_qs;
+    AlignedScratch<float> q8_d;
+    AlignedScratch<int32_t> q8_sum;
+    AlignedScratch<int32_t> q8_sum2;
+    AlignedScratch<int32_t> q8_sum4;
+    AlignedScratch<int8_t> i8mm_soa_b;
+    AlignedScratch<float> i8mm_soa_d;
+    AlignedScratch<int32_t> i8mm_soa_c;
+    AlignedScratch<int8_t> q8k_kmaj_qs;
+    AlignedScratch<float> q8k_kmaj_d;
+    AlignedScratch<int16_t> q8k_kmaj_bs;
+    AlignedScratch<int8_t> q8k_qs;
+    AlignedScratch<float> q8k_d;
+    AlignedScratch<int16_t> q8k_bs;
+    AlignedScratch<int8_t> i8mm_k_b;
+    AlignedScratch<float> i8mm_k_d;
+    AlignedScratch<int16_t> i8mm_k_bs;
+};
+static QuantGemmTls& tls_quant_gemm() {
+    thread_local QuantGemmTls s;
+    return s;
+}
+
 }  // anonymous namespace
 
 extern "C" {
@@ -7420,7 +7470,7 @@ NEXUS_API int32_t nexus_quant_repack_q4_0_to_4x4_inplace(void* buf, uint32_t row
     uint8_t* base = static_cast<uint8_t*>(buf);
 
     auto repack_inplace = [base, nb, row_bytes, grp_bytes](uint32_t g_beg, uint32_t g_end) {
-        thread_local AlignedScratch<uint8_t> tl_grp;
+        auto& tl_grp = tls_repack_q4_0_4x4().grp;
         uint8_t* tmp = tl_grp.ensure(grp_bytes);
         if (!tmp) return;
         uint16_t* d_ptr = reinterpret_cast<uint16_t*>(tmp);
@@ -7462,7 +7512,7 @@ NEXUS_API int32_t nexus_quant_unpack_4x4_to_q4_0_inplace(void* buf, uint32_t row
     uint8_t* base = static_cast<uint8_t*>(buf);
 
     auto unpack_inplace = [base, nb, row_bytes, grp_bytes](uint32_t g_beg, uint32_t g_end) {
-        thread_local AlignedScratch<uint8_t> tl_grp;
+        auto& tl_grp = tls_unpack_4x4_q4_0().grp;
         uint8_t* tmp = tl_grp.ensure(grp_bytes);
         if (!tmp) return;
         for (uint32_t g = g_beg; g < g_end; ++g) {
@@ -7613,7 +7663,7 @@ NEXUS_API int32_t nexus_quant_stream_q4_0_to_4x4(
         const uint32_t max_grps = std::max<uint32_t>(1u, static_cast<uint32_t>(kMaxStageBytes / grp_bytes));
         const uint32_t chunk_grps = std::min<uint32_t>(n_full, max_grps);
         const size_t stage_bytes = static_cast<size_t>(chunk_grps) * grp_bytes;
-        thread_local AlignedScratch<uint8_t> tl_stage[2];
+        auto& tl_stage = tls_stream_q4_0_4x4().stage;
         uint8_t* stage0 = tl_stage[0].ensure(stage_bytes);
         uint8_t* stage1 = tl_stage[1].ensure(stage_bytes);
         if (!stage0 || !stage1) return -2;
@@ -8320,7 +8370,7 @@ NEXUS_API int32_t nexus_quant_gemm_f32(
             const uint32_t n_full = rows / 4u;
             const uint32_t strip_groups = std::min<uint32_t>(n_full, std::max<uint32_t>(1u, max_groups));
             const uint32_t strip_rows = strip_groups * 4u;
-            thread_local AlignedScratch<uint8_t> tl_q4_repack;
+            auto& tl_q4_repack = tls_quant_gemm().q4_repack;
             uint8_t* repack_buf = tl_q4_repack.ensure(static_cast<size_t>(strip_groups) * grp_bytes);
             if (repack_buf) {
                 for (uint32_t r0 = 0u; r0 < rows; r0 += strip_rows) {
@@ -8372,11 +8422,12 @@ NEXUS_API int32_t nexus_quant_gemm_f32(
 #if defined(NEXUS_Q_AVX2)
         // K-major packed activations [nb, m_pad, 32] per M_blk <= 8 chunk:
         // eliminates 4 KiB L1D set aliasing at cols=2048/4096 and x_rows[m] indirection.
-        thread_local AlignedScratch<int8_t> tl_q8_qs;
-        thread_local AlignedScratch<float> tl_q8_d;
-        thread_local AlignedScratch<int32_t> tl_q8_sum;
-        thread_local AlignedScratch<int32_t> tl_q8_sum2;
-        thread_local AlignedScratch<int32_t> tl_q8_sum4;
+        auto& tls_g = tls_quant_gemm();
+        auto& tl_q8_qs = tls_g.q8_qs;
+        auto& tl_q8_d = tls_g.q8_d;
+        auto& tl_q8_sum = tls_g.q8_sum;
+        auto& tl_q8_sum2 = tls_g.q8_sum2;
+        auto& tl_q8_sum4 = tls_g.q8_sum4;
         const bool need_sum = (qtype == NEXUS_QTYPE_Q4_0);
         // v43.0 SUPERNOVA: L2-blocked single-weight-pass prefill (M_tile=256 when M>=32, N_blk=64).
         if (M >= 16u) {
@@ -8789,9 +8840,10 @@ NEXUS_API int32_t nexus_quant_gemm_f32(
         return 0;
 #else
         const size_t total_blks = static_cast<size_t>(M) * nb;
-        thread_local AlignedScratch<int8_t> tl_q8_qs;
-        thread_local AlignedScratch<float> tl_q8_d;
-        thread_local AlignedScratch<int32_t> tl_q8_sum;
+        auto& tls_g = tls_quant_gemm();
+        auto& tl_q8_qs = tls_g.q8_qs;
+        auto& tl_q8_d = tls_g.q8_d;
+        auto& tl_q8_sum = tls_g.q8_sum;
         ActQ8SoA x_q8;
         x_q8.qs = tl_q8_qs.ensure(total_blks * 32u);
         x_q8.d = tl_q8_d.ensure(total_blks);
@@ -8800,9 +8852,9 @@ NEXUS_API int32_t nexus_quant_gemm_f32(
         quantize_act_rows_q8_soa(x_f32, M, cols, x_q8);
 
 #if defined(NEXUS_ENABLE_I8MM_KERNELS) && defined(NEXUS_Q_NEON)
-        thread_local AlignedScratch<int8_t> tl_i8mm_soa_b;
-        thread_local AlignedScratch<float> tl_i8mm_soa_d;
-        thread_local AlignedScratch<int32_t> tl_i8mm_soa_c;
+        auto& tl_i8mm_soa_b = tls_g.i8mm_soa_b;
+        auto& tl_i8mm_soa_d = tls_g.i8mm_soa_d;
+        auto& tl_i8mm_soa_c = tls_g.i8mm_soa_c;
         const int8_t* i8mm_b = nullptr;
         const float* i8mm_d = nullptr;
         const int32_t* i8mm_c = nullptr;
@@ -8900,9 +8952,10 @@ NEXUS_API int32_t nexus_quant_gemm_f32(
     const bool need_bsum = (qtype == NEXUS_QTYPE_Q4_K || qtype == NEXUS_QTYPE_Q5_K || qtype == NEXUS_QTYPE_Q6_K || qtype == NEXUS_QTYPE_IQ1_S);
 #if defined(NEXUS_Q_AVX2)
     // K-major Q8_K packed activations: qs[nb][8][m_pad][32], bsum16[nb][m_pad][16], d[nb][m_pad]
-    thread_local AlignedScratch<int8_t> tl_q8k_kmaj_qs;
-    thread_local AlignedScratch<float> tl_q8k_kmaj_d;
-    thread_local AlignedScratch<int16_t> tl_q8k_kmaj_bs;
+    auto& tls_gk = tls_quant_gemm();
+    auto& tl_q8k_kmaj_qs = tls_gk.q8k_kmaj_qs;
+    auto& tl_q8k_kmaj_d = tls_gk.q8k_kmaj_d;
+    auto& tl_q8k_kmaj_bs = tls_gk.q8k_kmaj_bs;
     auto eval_qk_panel_dispatch = [w_q, row_bytes, nb, rows, qtype, use_avx512vnni, use_avxvnni, y_f32](
         const ActQ8KKMaj& x_p, uint32_t m0, uint32_t mb, uint32_t m_pad, uint32_t r_beg, uint32_t r_end
     ) noexcept {
@@ -9136,9 +9189,10 @@ NEXUS_API int32_t nexus_quant_gemm_f32(
     return 0;
 #else
     const size_t total_blks = static_cast<size_t>(M) * nb;
-    thread_local AlignedScratch<int8_t> tl_q8k_qs;
-    thread_local AlignedScratch<float> tl_q8k_d;
-    thread_local AlignedScratch<int16_t> tl_q8k_bs;
+    auto& tls_gk = tls_quant_gemm();
+    auto& tl_q8k_qs = tls_gk.q8k_qs;
+    auto& tl_q8k_d = tls_gk.q8k_d;
+    auto& tl_q8k_bs = tls_gk.q8k_bs;
     ActQ8KSoA x_q8k;
     x_q8k.qs = tl_q8k_qs.ensure(total_blks * 256u);
     x_q8k.d = tl_q8k_d.ensure(total_blks);
@@ -9147,9 +9201,9 @@ NEXUS_API int32_t nexus_quant_gemm_f32(
     quantize_act_rows_q8_k_soa(x_f32, M, cols, x_q8k, need_bsum);
 
 #if defined(NEXUS_ENABLE_I8MM_KERNELS) && defined(NEXUS_Q_NEON)
-    thread_local AlignedScratch<int8_t> tl_i8mm_k_b;
-    thread_local AlignedScratch<float> tl_i8mm_k_d;
-    thread_local AlignedScratch<int16_t> tl_i8mm_k_bs;
+    auto& tl_i8mm_k_b = tls_gk.i8mm_k_b;
+    auto& tl_i8mm_k_d = tls_gk.i8mm_k_d;
+    auto& tl_i8mm_k_bs = tls_gk.i8mm_k_bs;
     const int8_t* i8mm_k_b = nullptr;
     const float* i8mm_k_d = nullptr;
     const int16_t* i8mm_k_bs = nullptr;
@@ -9517,6 +9571,131 @@ static inline float q4_0_row_dot_kmaj_tok(
 #endif
 }
 
+struct GateUpSwigluTls {
+    AlignedScratch<int8_t> q8_qs;
+    AlignedScratch<float> q8_d;
+    AlignedScratch<int32_t> q8_sum;
+    AlignedScratch<int32_t> q8_sum2;
+    AlignedScratch<int32_t> q8_sum4;
+    AlignedScratch<int8_t> i8mm_gu_b;
+    AlignedScratch<float> i8mm_gu_d;
+    AlignedScratch<int32_t> i8mm_gu_c;
+    AlignedScratch<float> g;
+    AlignedScratch<float> u;
+};
+static GateUpSwigluTls& tls_q4_0_4x4_gate_up() {
+    thread_local GateUpSwigluTls s;
+    return s;
+}
+
+struct FfnFull4x4Tls {
+    AlignedScratch<int8_t> xq_qs;
+    AlignedScratch<float> xq_d;
+    AlignedScratch<int32_t> xq_sq;
+    AlignedScratch<int32_t> xq_sq2;
+    AlignedScratch<int32_t> xq_sq4;
+    AlignedScratch<int8_t> hq_qs;
+    AlignedScratch<float> hq_d;
+    AlignedScratch<int32_t> hq_sq;
+    AlignedScratch<int32_t> hq_sq2;
+    AlignedScratch<int32_t> hq_sq4;
+    AlignedScratch<int8_t> xi_b;
+    AlignedScratch<int8_t> hi_b;
+    AlignedScratch<float> xi_d;
+    AlignedScratch<float> hi_d;
+    AlignedScratch<int32_t> xi_c;
+    AlignedScratch<int32_t> hi_c;
+    AlignedScratch<float> h;
+};
+static FfnFull4x4Tls& tls_q4_0_4x4_ffn_full() {
+    thread_local FfnFull4x4Tls s;
+    return s;
+}
+
+struct Qkv4x4Tls {
+    AlignedScratch<int8_t> q8_qs;
+    AlignedScratch<float> q8_d;
+    AlignedScratch<int32_t> q8_sum;
+    AlignedScratch<int32_t> q8_sum2;
+    AlignedScratch<int32_t> q8_sum4;
+    AlignedScratch<int8_t> i8mm_qkv_b;
+    AlignedScratch<float> i8mm_qkv_d;
+    AlignedScratch<int32_t> i8mm_qkv_c;
+};
+static Qkv4x4Tls& tls_q4_0_4x4_qkv() {
+    thread_local Qkv4x4Tls s;
+    return s;
+}
+
+struct SparseFfnQ4V2Tls {
+    AlignedScratch<float> xnorms;
+    AlignedScratch<float> partials;
+    AlignedScratch<int8_t> q8_qs;
+    AlignedScratch<float> q8_d;
+    AlignedScratch<int32_t> q8_sum;
+    AlignedScratch<int32_t> q8_sum2;
+    AlignedScratch<int32_t> q8_sum4;
+};
+static SparseFfnQ4V2Tls& tls_sparse_ffn_q4_0_v2() {
+    thread_local SparseFfnQ4V2Tls s;
+    return s;
+}
+
+struct SparseFfnF32V2Tls {
+    AlignedScratch<float> xnorms;
+    AlignedScratch<float> partials;
+};
+static SparseFfnF32V2Tls& tls_sparse_ffn_f32_v2() {
+    thread_local SparseFfnF32V2Tls s;
+    return s;
+}
+
+struct SparseFfnF32V3Tls {
+    AlignedScratch<float> x_cl;
+    AlignedScratch<float> y_cl;
+    AlignedScratch<uint32_t> tok_order;
+    AlignedScratch<uint64_t> sigs;
+    AlignedScratch<float> xnorms;
+    AlignedScratch<float> partials;
+    AlignedScratch<uint64_t> gp_tid;
+    AlignedScratch<uint64_t> act_tid;
+    AlignedScratch<uint8_t> tid_init;
+    AlignedScratch<int8_t> sq_qs;
+    AlignedScratch<float> sq_d;
+    AlignedScratch<int32_t> sq_sum;
+    AlignedScratch<int32_t> sq_sum4;
+};
+static SparseFfnF32V3Tls& tls_sparse_ffn_f32_v3() {
+    thread_local SparseFfnF32V3Tls s;
+    return s;
+}
+
+struct SparseFfn4x4V2Tls {
+    AlignedScratch<float> xnorms;
+    AlignedScratch<float> partials;
+    AlignedScratch<int8_t> q8_qs;
+    AlignedScratch<float> q8_d;
+    AlignedScratch<int32_t> q8_sum;
+    AlignedScratch<int32_t> q8_sum2;
+    AlignedScratch<int32_t> q8_sum4;
+    AlignedScratch<int8_t> i8mm_sp_b;
+    AlignedScratch<float> i8mm_sp_d;
+    AlignedScratch<int32_t> i8mm_sp_c;
+};
+static SparseFfn4x4V2Tls& tls_sparse_ffn_q4_0_4x4_v2() {
+    thread_local SparseFfn4x4V2Tls s;
+    return s;
+}
+
+struct TmacGemmQ2Tls {
+    AlignedScratch<TmacActMeta> meta;
+    AlignedScratch<uint8_t> luts_u8;
+};
+static TmacGemmQ2Tls& tls_tmac_gemm_q2() {
+    thread_local TmacGemmQ2Tls s;
+    return s;
+}
+
 }  // namespace
 
 extern "C" {
@@ -9551,11 +9730,12 @@ NEXUS_API int32_t nexus_q4_0_4x4_gate_up_swiglu_f32(
     const uint32_t decode_cap = nexus::io::get_decode_max_m();
 
 #if defined(NEXUS_Q_AVX2) || defined(NEXUS_Q_NEON)
-    thread_local AlignedScratch<int8_t> tl_q8_qs;
-    thread_local AlignedScratch<float> tl_q8_d;
-    thread_local AlignedScratch<int32_t> tl_q8_sum;
-    thread_local AlignedScratch<int32_t> tl_q8_sum2;
-    thread_local AlignedScratch<int32_t> tl_q8_sum4;
+    auto& tls_gu = tls_q4_0_4x4_gate_up();
+    auto& tl_q8_qs = tls_gu.q8_qs;
+    auto& tl_q8_d = tls_gu.q8_d;
+    auto& tl_q8_sum = tls_gu.q8_sum;
+    auto& tl_q8_sum2 = tls_gu.q8_sum2;
+    auto& tl_q8_sum4 = tls_gu.q8_sum4;
 #if defined(NEXUS_ENABLE_AVX512VNNI_KERNELS) && defined(NEXUS_Q_AVX2)
     const bool use_avx512vnni = (nexus_isa_has_avx512_vnni() != 0);
 #else
@@ -9626,9 +9806,9 @@ NEXUS_API int32_t nexus_q4_0_4x4_gate_up_swiglu_f32(
         }
 
 #if defined(NEXUS_ENABLE_I8MM_KERNELS) && defined(NEXUS_Q_NEON)
-        thread_local AlignedScratch<int8_t> tl_i8mm_gu_b;
-        thread_local AlignedScratch<float> tl_i8mm_gu_d;
-        thread_local AlignedScratch<int32_t> tl_i8mm_gu_c;
+        auto& tl_i8mm_gu_b = tls_gu.i8mm_gu_b;
+        auto& tl_i8mm_gu_d = tls_gu.i8mm_gu_d;
+        auto& tl_i8mm_gu_c = tls_gu.i8mm_gu_c;
         const int8_t* i8mm_bp[2] = {};
         const float* i8mm_dp[2] = {};
         const int32_t* i8mm_cp[2] = {};
@@ -9730,7 +9910,9 @@ NEXUS_API int32_t nexus_q4_0_4x4_gate_up_swiglu_f32(
     }
     return 0;
 #else
-    thread_local AlignedScratch<float> tl_g, tl_u;
+    auto& tls_gu = tls_q4_0_4x4_gate_up();
+    auto& tl_g = tls_gu.g;
+    auto& tl_u = tls_gu.u;
     const size_t tot = static_cast<size_t>(M) * inter;
     float* g_buf = tl_g.ensure(tot);
     float* u_buf = tl_u.ensure(tot);
@@ -9795,16 +9977,24 @@ NEXUS_API int32_t nexus_q4_0_4x4_ffn_full_f32(
     [[maybe_unused]] const bool use_i8mm_isa = false;
 #endif
 
-    thread_local AlignedScratch<int8_t> tl_xq_qs;
-    thread_local AlignedScratch<float> tl_xq_d;
-    thread_local AlignedScratch<int32_t> tl_xq_sq, tl_xq_sq2, tl_xq_sq4;
-    thread_local AlignedScratch<int8_t> tl_hq_qs;
-    thread_local AlignedScratch<float> tl_hq_d;
-    thread_local AlignedScratch<int32_t> tl_hq_sq, tl_hq_sq2, tl_hq_sq4;
+    auto& tls_ffn = tls_q4_0_4x4_ffn_full();
+    auto& tl_xq_qs = tls_ffn.xq_qs;
+    auto& tl_xq_d = tls_ffn.xq_d;
+    auto& tl_xq_sq = tls_ffn.xq_sq;
+    auto& tl_xq_sq2 = tls_ffn.xq_sq2;
+    auto& tl_xq_sq4 = tls_ffn.xq_sq4;
+    auto& tl_hq_qs = tls_ffn.hq_qs;
+    auto& tl_hq_d = tls_ffn.hq_d;
+    auto& tl_hq_sq = tls_ffn.hq_sq;
+    auto& tl_hq_sq2 = tls_ffn.hq_sq2;
+    auto& tl_hq_sq4 = tls_ffn.hq_sq4;
 #if defined(NEXUS_ENABLE_I8MM_KERNELS) && defined(NEXUS_Q_NEON)
-    thread_local AlignedScratch<int8_t> tl_xi_b, tl_hi_b;
-    thread_local AlignedScratch<float> tl_xi_d, tl_hi_d;
-    thread_local AlignedScratch<int32_t> tl_xi_c, tl_hi_c;
+    auto& tl_xi_b = tls_ffn.xi_b;
+    auto& tl_hi_b = tls_ffn.hi_b;
+    auto& tl_xi_d = tls_ffn.xi_d;
+    auto& tl_hi_d = tls_ffn.hi_d;
+    auto& tl_xi_c = tls_ffn.xi_c;
+    auto& tl_hi_c = tls_ffn.hi_c;
 #endif
 
     // Spill-free slice helper evaluating [b_start, b_start + b_cnt) of one Q4_0_4X4 W_down group.
@@ -10380,7 +10570,7 @@ NEXUS_API int32_t nexus_q4_0_4x4_ffn_full_f32(
     }
     return 0;
 #else
-    thread_local AlignedScratch<float> tl_h;
+    auto& tl_h = tls_q4_0_4x4_ffn_full().h;
     float* h_buf = tl_h.ensure(static_cast<size_t>(M) * inter);
     if (!h_buf) return -2;
     const int32_t rc1 = nexus_q4_0_4x4_gate_up_swiglu_f32(wg_b, wu_b, inter, hidden, x_f32, M, act_flags, h_buf);
@@ -10421,11 +10611,12 @@ NEXUS_API int32_t nexus_q4_0_4x4_qkv_f32(
     const uint32_t decode_cap = nexus::io::get_decode_max_m();
 
 #if defined(NEXUS_Q_AVX2) || defined(NEXUS_Q_NEON)
-    thread_local AlignedScratch<int8_t> tl_q8_qs;
-    thread_local AlignedScratch<float> tl_q8_d;
-    thread_local AlignedScratch<int32_t> tl_q8_sum;
-    thread_local AlignedScratch<int32_t> tl_q8_sum2;
-    thread_local AlignedScratch<int32_t> tl_q8_sum4;
+    auto& tls_qkv = tls_q4_0_4x4_qkv();
+    auto& tl_q8_qs = tls_qkv.q8_qs;
+    auto& tl_q8_d = tls_qkv.q8_d;
+    auto& tl_q8_sum = tls_qkv.q8_sum;
+    auto& tl_q8_sum2 = tls_qkv.q8_sum2;
+    auto& tl_q8_sum4 = tls_qkv.q8_sum4;
 #if defined(NEXUS_ENABLE_AVX512VNNI_KERNELS) && defined(NEXUS_Q_AVX2)
     const bool use_avx512vnni = (nexus_isa_has_avx512_vnni() != 0);
 #else
@@ -10495,9 +10686,9 @@ NEXUS_API int32_t nexus_q4_0_4x4_qkv_f32(
         }
 
 #if defined(NEXUS_ENABLE_I8MM_KERNELS) && defined(NEXUS_Q_NEON)
-        thread_local AlignedScratch<int8_t> tl_i8mm_qkv_b;
-        thread_local AlignedScratch<float> tl_i8mm_qkv_d;
-        thread_local AlignedScratch<int32_t> tl_i8mm_qkv_c;
+        auto& tl_i8mm_qkv_b = tls_qkv.i8mm_qkv_b;
+        auto& tl_i8mm_qkv_d = tls_qkv.i8mm_qkv_d;
+        auto& tl_i8mm_qkv_c = tls_qkv.i8mm_qkv_c;
         const int8_t* i8mm_bp[8] = {};
         const float* i8mm_dp[8] = {};
         const int32_t* i8mm_cp[8] = {};
@@ -10657,7 +10848,8 @@ NEXUS_API int32_t nexus_sparse_ffn_q4_0_v2(
         ? tau_gate
         : (use_tau_out ? (use_cs ? 0.0f : (0.25f * tau_out)) : -1.0f);
 
-    thread_local AlignedScratch<float> tl_xnorms;
+    auto& tls_sq4 = tls_sparse_ffn_q4_0_v2();
+    auto& tl_xnorms = tls_sq4.xnorms;
     float* x_norms = nullptr;
     if (use_cs) {
         x_norms = tl_xnorms.ensure(M);
@@ -10677,7 +10869,7 @@ NEXUS_API int32_t nexus_sparse_ffn_q4_0_v2(
     const uint32_t y_pad_stride = hidden + 16u;
     const size_t y_slab_max = static_cast<size_t>(std::min<uint32_t>(8u, M)) * y_pad_stride;
 
-    thread_local AlignedScratch<float> tl_partials;
+    auto& tl_partials = tls_sq4.partials;
     float* y_partials = nullptr;
     if (parallel) {
         const size_t need = static_cast<size_t>(max_nt) * y_slab_max;
@@ -10706,11 +10898,11 @@ NEXUS_API int32_t nexus_sparse_ffn_q4_0_v2(
     //   - Worker-local zeroing of padded y_local[mb][H + 16] (0 main-thread RFO storm)
     //   - Phase 1 Gate + sparse Up + 4-col fused Down (both M=1 and M=4!)
     //   - Single atomic spin-barrier -> parallel deterministic t=0..nt-1 AVX2 reduction
-    thread_local AlignedScratch<int8_t> tl_q8_qs;
-    thread_local AlignedScratch<float> tl_q8_d;
-    thread_local AlignedScratch<int32_t> tl_q8_sum;
-    thread_local AlignedScratch<int32_t> tl_q8_sum2;
-    thread_local AlignedScratch<int32_t> tl_q8_sum4;
+    auto& tl_q8_qs = tls_sq4.q8_qs;
+    auto& tl_q8_d = tls_sq4.q8_d;
+    auto& tl_q8_sum = tls_sq4.q8_sum;
+    auto& tl_q8_sum2 = tls_sq4.q8_sum2;
+    auto& tl_q8_sum4 = tls_sq4.q8_sum4;
 
     for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
         const uint32_t mb = std::min<uint32_t>(8u, M - m0);
@@ -11209,9 +11401,9 @@ NEXUS_API int32_t nexus_sparse_ffn_q4_0_v2(
     //   - K-major ActQ8KMaj [nb, m_pad, 32] with zero-bias sum_q * 8
     //   - NR=8 M=1 W_gate scan + PRFM PLDL1STRM prefetch on act_buf[ei+4..7].ni
     //   - Batched 4-neuron Phase-2 W_up + fused 4-col W_down (M=1 & M<=4)
-    thread_local AlignedScratch<int8_t> tl_q8_qs;
-    thread_local AlignedScratch<float> tl_q8_d;
-    thread_local AlignedScratch<int32_t> tl_q8_sum;
+    auto& tl_q8_qs = tls_sq4.q8_qs;
+    auto& tl_q8_d = tls_sq4.q8_d;
+    auto& tl_q8_sum = tls_sq4.q8_sum;
 
     for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
         const uint32_t mb = std::min<uint32_t>(8u, M - m0);
@@ -11685,9 +11877,9 @@ NEXUS_API int32_t nexus_sparse_ffn_q4_0_v2(
     }
 #else
     const size_t total_blks = static_cast<size_t>(M) * nb;
-    thread_local AlignedScratch<int8_t> tl_q8_qs;
-    thread_local AlignedScratch<float> tl_q8_d;
-    thread_local AlignedScratch<int32_t> tl_q8_sum;
+    auto& tl_q8_qs = tls_sq4.q8_qs;
+    auto& tl_q8_d = tls_sq4.q8_d;
+    auto& tl_q8_sum = tls_sq4.q8_sum;
     ActQ8SoA x_q8;
     x_q8.qs = tl_q8_qs.ensure(total_blks * 32u);
     x_q8.d = tl_q8_d.ensure(total_blks);
@@ -11900,7 +12092,8 @@ NEXUS_API int32_t nexus_sparse_ffn_f32_v2(
         ? tau_gate
         : (use_tau_out ? (use_cs ? 0.0f : (0.25f * tau_out)) : -1.0f);
 
-    thread_local AlignedScratch<float> tl_xnorms;
+    auto& tls_sf2 = tls_sparse_ffn_f32_v2();
+    auto& tl_xnorms = tls_sf2.xnorms;
     float* x_norms = nullptr;
     if (use_cs) {
         x_norms = tl_xnorms.ensure(M);
@@ -11919,7 +12112,7 @@ NEXUS_API int32_t nexus_sparse_ffn_f32_v2(
     const uint32_t y_pad_stride = hidden + 16u;
     const size_t y_slab_max = static_cast<size_t>(std::min<uint32_t>(4u, M)) * y_pad_stride;
 
-    thread_local AlignedScratch<float> tl_partials;
+    auto& tl_partials = tls_sf2.partials;
     float* y_partials = nullptr;
     if (parallel) {
         const size_t need = static_cast<size_t>(max_nt) * y_slab_max;
@@ -12480,10 +12673,11 @@ NEXUS_API int32_t nexus_sparse_ffn_f32_v3(
     };
 
     const bool do_cluster = ((flags & NEXUS_FFN_SPARSE_CLUSTER_TOKENS) != 0u && M >= 4u);
-    thread_local AlignedScratch<float> tl_x_cl;
-    thread_local AlignedScratch<float> tl_y_cl;
-    thread_local AlignedScratch<uint32_t> tl_tok_order;
-    thread_local AlignedScratch<uint64_t> tl_sigs;
+    auto& tls_sf3 = tls_sparse_ffn_f32_v3();
+    auto& tl_x_cl = tls_sf3.x_cl;
+    auto& tl_y_cl = tls_sf3.y_cl;
+    auto& tl_tok_order = tls_sf3.tok_order;
+    auto& tl_sigs = tls_sf3.sigs;
     const float* x_work = x_f32;
     float* y_work = y_f32;
     uint32_t* tok_order = nullptr;
@@ -12523,7 +12717,7 @@ NEXUS_API int32_t nexus_sparse_ffn_f32_v3(
         y_work = y_cl;
     }
 
-    thread_local AlignedScratch<float> tl_xnorms;
+    auto& tl_xnorms = tls_sf3.xnorms;
     float* x_norms = nullptr;
     if (use_cs_up) {
         x_norms = tl_xnorms.ensure(M);
@@ -12578,14 +12772,14 @@ NEXUS_API int32_t nexus_sparse_ffn_f32_v3(
     const uint32_t y_pad_stride = hidden + 16u;
     const size_t y_slab_max = static_cast<size_t>(std::min<uint32_t>(4u, M)) * y_pad_stride;
 
-    thread_local AlignedScratch<float> tl_partials;
-    thread_local AlignedScratch<uint64_t> tl_gp_tid;
-    thread_local AlignedScratch<uint64_t> tl_act_tid;
-    thread_local AlignedScratch<uint8_t> tl_tid_init;
-    thread_local AlignedScratch<int8_t> tl_sq_qs;
-    thread_local AlignedScratch<float> tl_sq_d;
-    thread_local AlignedScratch<int32_t> tl_sq_sum;
-    thread_local AlignedScratch<int32_t> tl_sq_sum4;
+    auto& tl_partials = tls_sf3.partials;
+    auto& tl_gp_tid = tls_sf3.gp_tid;
+    auto& tl_act_tid = tls_sf3.act_tid;
+    auto& tl_tid_init = tls_sf3.tid_init;
+    auto& tl_sq_qs = tls_sf3.sq_qs;
+    auto& tl_sq_d = tls_sf3.sq_d;
+    auto& tl_sq_sum = tls_sf3.sq_sum;
+    auto& tl_sq_sum4 = tls_sf3.sq_sum4;
 
     float* y_partials = parallel ? tl_partials.ensure(static_cast<size_t>(max_nt) * y_slab_max) : nullptr;
     uint64_t* const gp_tid_ptr = tl_gp_tid.ensure(static_cast<size_t>(max_nt));
@@ -13094,7 +13288,8 @@ NEXUS_API int32_t nexus_sparse_ffn_q4_0_4x4_v2(
         ? tau_gate
         : (use_tau_out ? (use_cs ? 0.0f : (0.25f * tau_out)) : -1.0f);
 
-    thread_local AlignedScratch<float> tl_xnorms;
+    auto& tls_s44 = tls_sparse_ffn_q4_0_4x4_v2();
+    auto& tl_xnorms = tls_s44.xnorms;
     float* x_norms = nullptr;
     if (use_cs) {
         x_norms = tl_xnorms.ensure(M);
@@ -13113,7 +13308,7 @@ NEXUS_API int32_t nexus_sparse_ffn_q4_0_4x4_v2(
     const uint32_t y_pad_stride = hidden + 16u;
     const size_t y_slab_max = static_cast<size_t>(std::min<uint32_t>(8u, M)) * y_pad_stride;
 
-    thread_local AlignedScratch<float> tl_partials;
+    auto& tl_partials = tls_s44.partials;
     float* y_partials = nullptr;
     if (parallel) {
         y_partials = tl_partials.ensure(static_cast<size_t>(max_nt) * y_slab_max);
@@ -13127,11 +13322,11 @@ NEXUS_API int32_t nexus_sparse_ffn_q4_0_4x4_v2(
     uint64_t tail_active = 0ull;
 
 #if defined(NEXUS_Q_AVX2) || defined(NEXUS_Q_NEON)
-    thread_local AlignedScratch<int8_t> tl_q8_qs;
-    thread_local AlignedScratch<float> tl_q8_d;
-    thread_local AlignedScratch<int32_t> tl_q8_sum;
-    thread_local AlignedScratch<int32_t> tl_q8_sum2;
-    thread_local AlignedScratch<int32_t> tl_q8_sum4;
+    auto& tl_q8_qs = tls_s44.q8_qs;
+    auto& tl_q8_d = tls_s44.q8_d;
+    auto& tl_q8_sum = tls_s44.q8_sum;
+    auto& tl_q8_sum2 = tls_s44.q8_sum2;
+    auto& tl_q8_sum4 = tls_s44.q8_sum4;
 #if defined(NEXUS_ENABLE_AVX512VNNI_KERNELS) && defined(NEXUS_Q_AVX2)
     const bool use_avx512vnni = (nexus_isa_has_avx512_vnni() != 0);
 #else
@@ -13144,9 +13339,9 @@ NEXUS_API int32_t nexus_sparse_ffn_q4_0_4x4_v2(
 #endif
 #if defined(NEXUS_ENABLE_I8MM_KERNELS) && defined(NEXUS_Q_NEON)
     const bool use_i8mm = (M >= 2u && nexus_isa_has_i8mm() != 0);
-    thread_local AlignedScratch<int8_t> tl_i8mm_sp_b;
-    thread_local AlignedScratch<float> tl_i8mm_sp_d;
-    thread_local AlignedScratch<int32_t> tl_i8mm_sp_c;
+    auto& tl_i8mm_sp_b = tls_s44.i8mm_sp_b;
+    auto& tl_i8mm_sp_d = tls_s44.i8mm_sp_d;
+    auto& tl_i8mm_sp_c = tls_s44.i8mm_sp_c;
 #else
     [[maybe_unused]] const bool use_i8mm = false;
 #endif
@@ -13681,8 +13876,9 @@ NEXUS_API int32_t nexus_tmac_gemm_q2_f32(
     const uint32_t nb = cols / 64u;
     const auto* tiles = reinterpret_cast<const BlockTmacQ2Tile32*>(w_tmac);
 
-    thread_local AlignedScratch<TmacActMeta> tl_meta;
-    thread_local AlignedScratch<uint8_t> tl_luts_u8;
+    auto& tls_tmac = tls_tmac_gemm_q2();
+    auto& tl_meta = tls_tmac.meta;
+    auto& tl_luts_u8 = tls_tmac.luts_u8;
     const size_t mb_cap = std::min<uint32_t>(8u, M);
     const size_t meta_need = mb_cap * nb;
     const size_t luts_need = meta_need * 16u * 16u;
@@ -15323,8 +15519,8 @@ static int32_t q4_head_certified_topk_impl(
     const uint32_t r = has_lr ? idx_or_null->low_rank_r : 0u;
     const uint32_t seed_k = std::min<uint32_t>(V, std::max<uint32_t>(k_out * 3u, 32u));
     const bool use_decode = (M <= nexus::io::get_decode_max_m());
-    const uint32_t auto_fallback_limit = (V * 35u) / 100u;
-    const uint32_t n_bits_bytes = (V + 7u) / 8u;
+    const uint32_t auto_fallback_limit = static_cast<uint32_t>((static_cast<uint64_t>(V) * 35ull) / 100ull);
+    const uint32_t n_bits_bytes = static_cast<uint32_t>((static_cast<uint64_t>(V) + 7ull) / 8ull);
 #if defined(NEXUS_ENABLE_AVX512VNNI_KERNELS) && defined(NEXUS_Q_AVX2)
     const bool use_avx512vnni = (nexus_isa_has_avx512_vnni() != 0);
 #else
@@ -17296,6 +17492,62 @@ static void moe_eval_quant_row_range(
     }
 }
 
+struct MoeQ4x4Tls {
+    std::vector<uint32_t> counts, offsets, cursor, tok;
+    std::vector<float> wt;
+    std::vector<MoeBucket> active;
+    AlignedScratch<int8_t> soa_qs;
+    AlignedScratch<float> soa_d;
+    AlignedScratch<int32_t> soa_sq;
+    AlignedScratch<float> y_priv;
+    AlignedScratch<int8_t> xq, hq;
+    AlignedScratch<float> xd, hd;
+    AlignedScratch<int32_t> xs, xs2, xs4, hs, hs2, hs4;
+};
+static MoeQ4x4Tls& tls_moe_q4_0_4x4() {
+    thread_local MoeQ4x4Tls s;
+    return s;
+}
+
+struct MoeQuantTls {
+    std::vector<uint32_t> counts, offsets, cursor, tok;
+    std::vector<float> wt;
+    std::vector<MoeBucket> active;
+    AlignedScratch<int8_t> soa_qs;
+    AlignedScratch<float> soa_d;
+    AlignedScratch<int32_t> soa_sq;
+    AlignedScratch<int16_t> soa_bs;
+    AlignedScratch<float> y_priv;
+};
+static MoeQuantTls& tls_moe_quant() {
+    thread_local MoeQuantTls s;
+    return s;
+}
+
+struct MoeQuantWorkerTls {
+    AlignedScratch<int8_t> xq, hq;
+    AlignedScratch<float> xd, hd, g, u, y;
+    AlignedScratch<int32_t> xs, xs2, xs4, hs, hs2, hs4;
+    AlignedScratch<int16_t> xbs, hbs;
+};
+static MoeQuantWorkerTls& tls_moe_quant_worker() {
+    thread_local MoeQuantWorkerTls s;
+    return s;
+}
+
+struct SparsePrefillQ4Tls {
+    AlignedScratch<float> gate, up, act, max_abs;
+    AlignedScratch<uint8_t> is_active;
+    AlignedScratch<uint32_t> active_blks;
+    AlignedScratch<int8_t> q8_qs;
+    AlignedScratch<float> q8_d;
+    AlignedScratch<int32_t> q8_sum;
+};
+static SparsePrefillQ4Tls& tls_sparse_ffn_prefill_q4_0() {
+    thread_local SparsePrefillQ4Tls s;
+    return s;
+}
+
 }  // anonymous namespace
 
 extern "C" {
@@ -17325,9 +17577,13 @@ NEXUS_API int32_t nexus_moe_grouped_gemm_q4_0_4x4_f32(
     const bool accumulate = (flags & NEXUS_MOE_FLAG_ACCUMULATE) != 0u;
     const bool fast_silu = (flags & NEXUS_MOE_FLAG_FAST_SILU) != 0u;
 
-    thread_local std::vector<uint32_t> tl_counts, tl_offsets, tl_cursor, tl_tok;
-    thread_local std::vector<float> tl_wt;
-    thread_local std::vector<MoeBucket> tl_active;
+    auto& tls_m4 = tls_moe_q4_0_4x4();
+    auto& tl_counts = tls_m4.counts;
+    auto& tl_offsets = tls_m4.offsets;
+    auto& tl_cursor = tls_m4.cursor;
+    auto& tl_tok = tls_m4.tok;
+    auto& tl_wt = tls_m4.wt;
+    auto& tl_active = tls_m4.active;
     uint32_t valid_slots = 0u, max_toks = 0u;
     if (!moe_build_buckets(w_gate_4x4, w_up_4x4, w_down_4x4, num_experts, expert_ids, expert_weights, M, top_k,
                            tl_counts, tl_offsets, tl_cursor, tl_tok, tl_wt, tl_active, valid_slots, max_toks)) {
@@ -17356,9 +17612,9 @@ NEXUS_API int32_t nexus_moe_grouped_gemm_q4_0_4x4_f32(
     // Single-pass activation pre-quantization across M unique rows (top_k-fold reduction).
     const uint32_t nb_h = hidden / 32u;
     const uint32_t nb_i = inter / 32u;
-    thread_local AlignedScratch<int8_t> tl_soa_qs;
-    thread_local AlignedScratch<float> tl_soa_d;
-    thread_local AlignedScratch<int32_t> tl_soa_sq;
+    auto& tl_soa_qs = tls_m4.soa_qs;
+    auto& tl_soa_d = tls_m4.soa_d;
+    auto& tl_soa_sq = tls_m4.soa_sq;
     const size_t n_soa = static_cast<size_t>(M) * nb_h;
     ActQ8SoA x_soa{tl_soa_qs.ensure(n_soa * 32u), tl_soa_d.ensure(n_soa), tl_soa_sq.ensure(n_soa), nb_h};
     if (!x_soa.qs || !x_soa.d || !x_soa.sum_q) return -2;
@@ -17406,7 +17662,7 @@ NEXUS_API int32_t nexus_moe_grouped_gemm_q4_0_4x4_f32(
     return 0;
 #else
     if (outer_parallel) {
-        thread_local AlignedScratch<float> tl_y_priv;
+        auto& tl_y_priv = tls_m4.y_priv;
         const size_t per_t = static_cast<size_t>(M) * hidden;
         float* y_priv = tl_y_priv.ensure(static_cast<size_t>(nt) * per_t);
         if (!y_priv) return -2;
@@ -17436,9 +17692,16 @@ NEXUS_API int32_t nexus_moe_grouped_gemm_q4_0_4x4_f32(
         const uint32_t d_groups = hidden / 4u;
         const uint32_t act_f = fast_silu ? NEXUS_FFN_ACT_FAST_SILU : NEXUS_FFN_ACT_EXACT_SILU;
         const bool use_decode = (max_toks <= nexus::io::get_decode_max_m());
-        thread_local AlignedScratch<int8_t> tl_xq, tl_hq;
-        thread_local AlignedScratch<float> tl_xd, tl_hd;
-        thread_local AlignedScratch<int32_t> tl_xs, tl_xs2, tl_xs4, tl_hs, tl_hs2, tl_hs4;
+        auto& tl_xq = tls_m4.xq;
+        auto& tl_hq = tls_m4.hq;
+        auto& tl_xd = tls_m4.xd;
+        auto& tl_hd = tls_m4.hd;
+        auto& tl_xs = tls_m4.xs;
+        auto& tl_xs2 = tls_m4.xs2;
+        auto& tl_xs4 = tls_m4.xs4;
+        auto& tl_hs = tls_m4.hs;
+        auto& tl_hs2 = tls_m4.hs2;
+        auto& tl_hs4 = tls_m4.hs4;
         for (uint32_t ai = 0u; ai < n_active; ++ai) {
             const auto& bk = tl_active[ai];
             const uint8_t* wg_b = static_cast<const uint8_t*>(w_gate_4x4[bk.e]);
@@ -17649,9 +17912,13 @@ NEXUS_API int32_t nexus_moe_grouped_gemm_quant_f32(
         static_cast<uint64_t>(inter) * rb_h * 2ull +
         static_cast<uint64_t>(hidden) * rb_i;
 
-    thread_local std::vector<uint32_t> tl_counts, tl_offsets, tl_cursor, tl_tok;
-    thread_local std::vector<float> tl_wt;
-    thread_local std::vector<MoeBucket> tl_active;
+    auto& tls_mq = tls_moe_quant();
+    auto& tl_counts = tls_mq.counts;
+    auto& tl_offsets = tls_mq.offsets;
+    auto& tl_cursor = tls_mq.cursor;
+    auto& tl_tok = tls_mq.tok;
+    auto& tl_wt = tls_mq.wt;
+    auto& tl_active = tls_mq.active;
     uint32_t valid_slots = 0u, max_toks = 0u;
     if (!moe_build_buckets(w_gate_q, w_up_q, w_down_q, num_experts, expert_ids, expert_weights, M, top_k,
                            tl_counts, tl_offsets, tl_cursor, tl_tok, tl_wt, tl_active, valid_slots, max_toks)) {
@@ -17675,10 +17942,10 @@ NEXUS_API int32_t nexus_moe_grouped_gemm_quant_f32(
 #endif
 
     // Single-pass activation pre-quantization across M unique rows.
-    thread_local AlignedScratch<int8_t> tl_soa_qs;
-    thread_local AlignedScratch<float> tl_soa_d;
-    thread_local AlignedScratch<int32_t> tl_soa_sq;
-    thread_local AlignedScratch<int16_t> tl_soa_bs;
+    auto& tl_soa_qs = tls_mq.soa_qs;
+    auto& tl_soa_d = tls_mq.soa_d;
+    auto& tl_soa_sq = tls_mq.soa_sq;
+    auto& tl_soa_bs = tls_mq.soa_bs;
     ActQ8SoA x_q8_soa{};
     ActQ8KSoA x_q8k_soa{};
     if (!is_k) {
@@ -17701,10 +17968,22 @@ NEXUS_API int32_t nexus_moe_grouped_gemm_quant_f32(
     const uint32_t* tok_ptr = tl_tok.data();
     const float* wt_ptr = tl_wt.data();
     auto run_expert_on_buf = [&](const MoeBucket& bk, bool do_par, float* target_y) noexcept -> int32_t {
-        thread_local AlignedScratch<int8_t> tl_xq, tl_hq;
-        thread_local AlignedScratch<float> tl_xd, tl_hd, tl_g, tl_u, tl_y;
-        thread_local AlignedScratch<int32_t> tl_xs, tl_xs2, tl_xs4, tl_hs, tl_hs2, tl_hs4;
-        thread_local AlignedScratch<int16_t> tl_xbs, tl_hbs;
+        auto& tl_w = tls_moe_quant_worker();
+        auto& tl_xq = tl_w.xq;
+        auto& tl_hq = tl_w.hq;
+        auto& tl_xd = tl_w.xd;
+        auto& tl_hd = tl_w.hd;
+        auto& tl_g = tl_w.g;
+        auto& tl_u = tl_w.u;
+        auto& tl_y = tl_w.y;
+        auto& tl_xs = tl_w.xs;
+        auto& tl_xs2 = tl_w.xs2;
+        auto& tl_xs4 = tl_w.xs4;
+        auto& tl_hs = tl_w.hs;
+        auto& tl_hs2 = tl_w.hs2;
+        auto& tl_hs4 = tl_w.hs4;
+        auto& tl_xbs = tl_w.xbs;
+        auto& tl_hbs = tl_w.hbs;
         auto& pool = nexus::io::nexus_global_spin_pool();
         for (uint32_t c0 = 0u; c0 < bk.cnt; c0 += 8u) {
             const uint32_t mb = (std::min)(8u, bk.cnt - c0);
@@ -17788,7 +18067,7 @@ NEXUS_API int32_t nexus_moe_grouped_gemm_quant_f32(
         (static_cast<size_t>(nt) * M * hidden * sizeof(float)) <= (4ull << 20));
 
     if (outer_parallel) {
-        thread_local AlignedScratch<float> tl_y_priv;
+        auto& tl_y_priv = tls_mq.y_priv;
         const size_t per_t = static_cast<size_t>(M) * hidden;
         float* y_priv = tl_y_priv.ensure(static_cast<size_t>(nt) * per_t);
         if (!y_priv) return -2;
@@ -17861,12 +18140,16 @@ NEXUS_API int32_t nexus_sparse_ffn_prefill_q4_0_f32(
     const uint8_t* wd_b = static_cast<const uint8_t*>(w_down_q4_0);
     auto& pool = nexus::io::nexus_global_spin_pool();
 
-    thread_local AlignedScratch<float> tl_gate, tl_up, tl_act, tl_max_abs;
-    thread_local AlignedScratch<uint8_t> tl_is_active;
-    thread_local AlignedScratch<uint32_t> tl_active_blks;
-    thread_local AlignedScratch<int8_t> tl_q8_qs;
-    thread_local AlignedScratch<float> tl_q8_d;
-    thread_local AlignedScratch<int32_t> tl_q8_sum;
+    auto& tls_sp = tls_sparse_ffn_prefill_q4_0();
+    auto& tl_gate = tls_sp.gate;
+    auto& tl_up = tls_sp.up;
+    auto& tl_act = tls_sp.act;
+    auto& tl_max_abs = tls_sp.max_abs;
+    auto& tl_is_active = tls_sp.is_active;
+    auto& tl_active_blks = tls_sp.active_blks;
+    auto& tl_q8_qs = tls_sp.q8_qs;
+    auto& tl_q8_d = tls_sp.q8_d;
+    auto& tl_q8_sum = tls_sp.q8_sum;
 
     const size_t max_chunk_elems = static_cast<size_t>(eff_mchunk) * inter;
     float* gate_buf = tl_gate.ensure(max_chunk_elems);

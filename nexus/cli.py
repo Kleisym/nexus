@@ -1,16 +1,16 @@
-"""NEXUS v50.0 APEX Command-Line Interface.
+"""NEXUS v51.0 INFINITY Command-Line Interface.
 
 Subcommands:
   info                  Print runtime, ISA, and native library status.
   inspect <path>        Safely inspect a GGUF, Safetensors, ONNX, or PT checkpoint.
   run <model_path>      Run standalone native C++20 inference (zero external engine).
   bench                 Run synthetic native/KV/speculative micro-benchmarks.
-  plan                  Estimate multi-tier placement via OmniPlanner.
+  plan [model_path]     Auto-plan multi-format VRAM/RAM/disk tiering or OmniPlanner estimate.
   pack                  Pack safetensors/random weights into a GGUF v3 file.
   serve [--model <p>]   Launch HTTP/OpenAI-compatible server (via nexus.api).
   studio [--model <p>]  Launch server with embedded Studio UI (optional browser/preset).
   quant-compare         Run live 9-format NXQ/GGML/BF16 quantization benchmark.
-  refutation            Run live 12-proof Ceiling-Breaker refutation suite.
+  refutation            Run live 14-proof Ceiling-Breaker refutation suite.
   worker [args...]      Launch cloud fabric worker node (via nexus.cloud).
   cloud-demo            Run local multi-tier coordinator/fabric demo.
   nexter-audit          Audit optional `nexus.nexter` control-plane & vault state.
@@ -138,7 +138,99 @@ def _cmd_bench(args: argparse.Namespace) -> None:
     )
 
 
+def _invoke_auto_tuner_plan(
+    model_path: str | Path,
+    *,
+    ram_mb: int = 0,
+    vram_mb: int = 0,
+    disk_dir: str = "",
+) -> dict[str, Any]:
+    """Lazily run `UniversalHardwareAutoTuner.plan(...)` with exact HardwareBudget."""
+    import dataclasses
+
+    from .core.auto_tuner import HardwareBudget, UniversalHardwareAutoTuner  # type: ignore[import-not-found]
+
+    ram_opt = float(ram_mb) if int(ram_mb) > 0 else None
+    vram_opt = float(vram_mb) if int(vram_mb) > 0 else None
+    disk_opt = str(disk_dir).strip() or None
+    budget = HardwareBudget.detect(ram_mb=ram_opt, vram_mb=vram_opt, disk_dir=disk_opt)
+    res = UniversalHardwareAutoTuner.plan(str(model_path), budget=budget)
+    if hasattr(res, "to_dict") and callable(res.to_dict):
+        out = dict(res.to_dict())
+    elif dataclasses.is_dataclass(res):
+        out = dict(dataclasses.asdict(res))
+    elif isinstance(res, dict):
+        out = dict(res)
+    else:
+        out = {"plan": res}
+    out["budget"] = budget.to_dict() if hasattr(budget, "to_dict") else {"ram_mb": budget.ram_mb, "vram_mb": budget.vram_mb, "disk_dir": budget.disk_dir}
+    return out
+
+
 def _cmd_plan(args: argparse.Namespace) -> None:
+    model_arg = str(getattr(args, "model_path", "") or "").strip()
+    out_fmt = str(getattr(args, "format", "json")).lower()
+    if model_arg:
+        target = Path(model_arg).expanduser().resolve(strict=False)
+        if not target.exists():
+            print(json.dumps({"ok": False, "error": f"Model path not found: {target}"}, indent=2))
+            sys.exit(1)
+        try:
+            plan = _invoke_auto_tuner_plan(
+                target,
+                ram_mb=int(getattr(args, "ram_mb", 0) or 0),
+                vram_mb=int(getattr(args, "vram_mb", 0) or 0),
+                disk_dir=str(getattr(args, "disk_dir", "") or ""),
+            )
+        except Exception as exc:
+            # Graceful fallback via universal inspection when auto_tuner isn't available yet
+            try:
+                from .core.universal_loader import inspect_model_any_format  # type: ignore[import-not-found]
+
+                info = inspect_model_any_format(str(target))
+            except Exception:
+                info = inspect_model_file(str(target)) if target.is_file() else {"path": str(target), "is_dir": True}
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"UniversalHardwareAutoTuner unavailable: {exc}",
+                        "model_info": info,
+                    },
+                    indent=2,
+                )
+            )
+            sys.exit(1)
+
+        payload = {"ok": True, "model_path": str(target), **plan}
+        if out_fmt == "table":
+            rows = [
+                ("Model Path", str(target)),
+                ("Format", str(payload.get("format", "--"))),
+                ("Total Bytes", str(payload.get("total_model_bytes", "--"))),
+                ("Use Streaming", str(payload.get("use_streaming", "--"))),
+                ("KV Mode", str(payload.get("kv_mode", "--"))),
+                ("VRAM Layers", str(payload.get("vram_layers", "--"))),
+                ("RAM Layers", str(payload.get("ram_layers", "--"))),
+                ("Disk Layers", str(payload.get("disk_layers", "--"))),
+                ("Staging Bytes", str(payload.get("staging_bytes", "--"))),
+                ("MoE Demand-Paged", f"{payload.get('moe_demand_paged', False)} ({payload.get('moe_expert_cache_mb', 0.0)} MiB)"),
+                ("Ring Slots", str(payload.get("recommended_ring_slots", "--"))),
+                ("Head Tile Rows", str(payload.get("recommended_head_tile_rows", "--"))),
+                ("Est Peak RAM MiB", str(payload.get("estimated_peak_ram_mb", "--"))),
+                ("Est Peak VRAM MiB", str(payload.get("estimated_peak_vram_mb", "--"))),
+                ("Strategy", str(payload.get("strategy_summary", "--"))),
+            ]
+            w_k = max(len(k) for k, _ in rows)
+            sep = "-" * (w_k + 46)
+            lines = [f"{VERSION_LABEL} Universal Auto-Tuner Plan", sep]
+            for k, v in rows:
+                lines.append(f"{k:<{w_k}} | {v}")
+            print("\n".join(lines))
+        else:
+            print(json.dumps(payload, indent=2))
+        return
+
     prof = DeviceProfile.resolve(args.profile)
     hw = HardwareProfile(
         tier_id=prof.name,
@@ -526,6 +618,22 @@ def _cmd_refutation(args: argparse.Namespace) -> None:
                     f"router={p.get('router_before', '--')}->{p.get('router_after', '--')}, "
                     f"spill={p.get('max_spill', -1)}, vram_after={p.get('vram_after_mb', -1)}MB"
                 )
+            elif key == "oversize_direct_gguf_streaming_wave_kl0":
+                hl = (
+                    f"io={p.get('io_reduction_x', 0.0):.2f}x, "
+                    f"ram={p.get('ram_budget_ratio', 0.0) * 100.0:.1f}%, "
+                    f"match={p.get('exact_match_rate', 0.0):.3f}, "
+                    f"flips={p.get('bit_flips', -1)}, "
+                    f"acc={p.get('draft_accepted', 0)}/{p.get('draft_proposed', 0)}"
+                )
+            elif key == "demand_paged_3d_moe_and_opencl_part41_zero_oom":
+                hl = (
+                    f"mode={p.get('mode', '--')}, "
+                    f"moe_bw={p.get('moe_bw_reduction_x', 0.0):.2f}x/err={p.get('moe_max_abs_err', 0.0):.1e}, "
+                    f"iq4_err={p.get('iq4_nl_lin_max_err', 0.0):.1e}, "
+                    f"ffn_err={p.get('ffn_swiglu_max_err', 0.0):.1e}, "
+                    f"spill={p.get('gpu_max_spill', -1)}"
+                )
             else:
                 hl = ""
             lines.append(f"{key:24s} | {st:>6s} | {ms:8.2f} | {hl}")
@@ -547,9 +655,39 @@ def _cmd_run(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     kv_mode_map = {"fp32": 0, "nxq4_parseval": 1, "nxq2_e8_parseval": 2, "disk_paged": 3}
-    kv_mode_str = str(args.kv_mode).lower()
-    kv_mode_id = kv_mode_map[kv_mode_str]
+    kv_mode_req = str(args.kv_mode).lower()
+    stream_mode = str(getattr(args, "stream", "auto")).lower()
+    ram_mb_cap = max(0, int(getattr(args, "ram_mb", 0) or 0))
+    vram_mb_cap = max(0, int(getattr(args, "vram_mb", 0) or 0))
     kv_disk_dir = str(getattr(args, "kv_disk_dir", "") or "").strip()
+
+    auto_plan: dict[str, Any] = {}
+    if model_path.suffix.lower() == ".gguf" and (stream_mode == "auto" or kv_mode_req == "auto" or ram_mb_cap > 0 or vram_mb_cap > 0):
+        try:
+            auto_plan = _invoke_auto_tuner_plan(
+                model_path,
+                ram_mb=ram_mb_cap,
+                vram_mb=vram_mb_cap,
+                disk_dir=kv_disk_dir,
+            )
+        except Exception:
+            auto_plan = {}
+
+    use_streaming = bool(
+        model_path.suffix.lower() == ".gguf"
+        and (
+            stream_mode == "on"
+            or (stream_mode == "auto" and bool(auto_plan.get("use_streaming", auto_plan.get("streaming", False))))
+        )
+    )
+    if kv_mode_req == "auto":
+        plan_kv = str(auto_plan.get("kv_mode", "") or "").lower()
+        if plan_kv == "fp32_exact":
+            plan_kv = "fp32"
+        kv_mode_str = plan_kv if plan_kv in kv_mode_map else ("disk_paged" if use_streaming else "fp32")
+    else:
+        kv_mode_str = kv_mode_req
+    kv_mode_id = kv_mode_map[kv_mode_str]
     max_seq_len = max(16, int(args.max_seq_len))
     max_new = max(1, int(args.max_tokens))
     prompt = str(args.prompt)
@@ -559,6 +697,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
     enable_guard = not bool(args.no_guard)
 
     rt_cls = getattr(_ffi, "NativeDenseRuntime", None)
+    sr_cls = getattr(_ffi, "NativeStreamingRuntime", None)
     tok_cls = getattr(_ffi, "NativeTokenizer", None)
 
     def _finish(
@@ -571,6 +710,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
         accepted_draft: int,
         guard_stopped: int,
         backend_label: str,
+        extra_stats: dict[str, Any] | None = None,
     ) -> None:
         tok_s = (float(len(gen_ids)) * 1000.0 / decode_ms) if decode_ms > 0.0 else 0.0
         payload = {
@@ -580,6 +720,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
             "backend": backend_label,
             "model": str(model_path),
             "kv_mode": kv_mode_str,
+            "streaming": use_streaming,
             "prompt_tokens": int(prompt_count),
             "generated_tokens": int(len(gen_ids)),
             "text": text_out,
@@ -592,6 +733,8 @@ def _cmd_run(args: argparse.Namespace) -> None:
             "guard_stopped": int(guard_stopped),
             "spec_ngram": spec_ngram,
         }
+        if extra_stats:
+            payload.update(extra_stats)
         if args.as_json:
             print(json.dumps(payload, indent=2))
         else:
@@ -599,15 +742,16 @@ def _cmd_run(args: argparse.Namespace) -> None:
             if not text_out.endswith("\n"):
                 sys.stdout.write("\n")
             sys.stderr.write(
-                f"[{VERSION_LABEL}] backend={backend_label} kv={kv_mode_str} "
+                f"[{VERSION_LABEL}] backend={backend_label} kv={kv_mode_str} stream={use_streaming} "
                 f"prompt={prompt_count} gen={len(gen_ids)} prefill={prefill_ms:.2f}ms "
                 f"decode={decode_ms:.2f}ms ({tok_s:.2f} tok/s) verify={verify_calls} "
                 f"accepted={accepted_draft} guard_stopped={guard_stopped}\n"
             )
 
-    # Prefer high-level native_ffi wrappers when available
+    # Prefer high-level native_ffi wrappers when available (resident or streaming)
     if (
-        bool(getattr(_ffi, "native_available", False))
+        not use_streaming
+        and bool(getattr(_ffi, "native_available", False))
         and rt_cls is not None
         and tok_cls is not None
         and hasattr(rt_cls, "from_gguf")
@@ -668,6 +812,296 @@ def _cmd_run(args: argparse.Namespace) -> None:
                 rt_obj.close()
             if tok_obj is not None and hasattr(tok_obj, "close"):
                 tok_obj.close()
+
+    # Direct C-ABI streaming path when `.gguf` + streaming requested or auto-planned
+    if use_streaming:
+        if (
+            bool(getattr(_ffi, "native_available", False))
+            and sr_cls is not None
+            and tok_cls is not None
+            and hasattr(sr_cls, "from_gguf")
+            and hasattr(tok_cls, "from_gguf")
+        ):
+            tok_obj = None
+            sr_obj = None
+            try:
+                tok_obj = tok_cls.from_gguf(str(model_path))
+                ram_b = (
+                    ram_mb_cap * 1024 * 1024
+                    if ram_mb_cap > 0
+                    else int(float(auto_plan.get("estimated_peak_ram_mb", 0.0) or 0.0) * 1024 * 1024)
+                )
+                sr_obj = sr_cls.from_gguf(
+                    str(model_path),
+                    max_seq_len=max_seq_len,
+                    ram_budget_bytes=ram_b,
+                    kv_mode=kv_mode_id,
+                    kv_disk_dir=kv_disk_dir or None,
+                    enable_ngram_draft=spec_ngram,
+                )
+                p_ids = list(tok_obj.encode(prompt, add_bos=True, add_eos=False))
+                eos_id = int(getattr(tok_obj, "eos_id", -1))
+                tw0 = time.perf_counter()
+                out_res = sr_obj.generate_wave(
+                    p_ids,
+                    max_new_tokens=max_new,
+                    max_draft_len=(max_draft_len if spec_ngram else 0),
+                    temperature=temperature,
+                    eos_token_id=eos_id,
+                    seed=int(args.seed),
+                    enable_guard=enable_guard,
+                )
+                dec_ms = (time.perf_counter() - tw0) * 1e3
+                if isinstance(out_res, tuple) and len(out_res) == 2:
+                    gen_ids_raw, st_obj = out_res
+                    st = st_obj if isinstance(st_obj, dict) else getattr(st_obj, "__dict__", {})
+                elif isinstance(out_res, dict):
+                    gen_ids_raw = out_res.get("tokens", out_res.get("token_ids", []))
+                    st = out_res.get("stats", out_res)
+                else:
+                    gen_ids_raw = list(out_res)
+                    st = sr_obj.stats() if hasattr(sr_obj, "stats") else {}
+                gen_ids = [int(t) for t in gen_ids_raw]
+                text_out = str(tok_obj.decode(gen_ids, skip_special=True))
+                _finish(
+                    text_out,
+                    gen_ids,
+                    len(p_ids),
+                    0.0,
+                    dec_ms,
+                    int(st.get("verify_waves", 0)),
+                    int(st.get("draft_accepted", 0)),
+                    0,
+                    "NativeStreamingRuntime",
+                    extra_stats={
+                        "ram_bytes_peak": int(st.get("ram_bytes_peak", 0)),
+                        "disk_bytes_read": int(st.get("disk_bytes_read", 0)),
+                        "streamed_layers": int(st.get("streamed_layers", 0)),
+                    },
+                )
+                return
+            except (TypeError, AttributeError):
+                pass
+            finally:
+                if sr_obj is not None and hasattr(sr_obj, "close"):
+                    sr_obj.close()
+                if tok_obj is not None and hasattr(tok_obj, "close"):
+                    tok_obj.close()
+
+        core_path_s = core_lib_path()
+        if not core_path_s:
+            print(json.dumps({"ok": False, "error": "Native nexus_core library unavailable for streaming"}, indent=2))
+            sys.exit(1)
+
+        class _StreamCfgC(ctypes.Structure):
+            _fields_ = [
+                ("max_seq_len", ctypes.c_uint32),
+                ("ring_slots", ctypes.c_uint32),
+                ("kv_mode", ctypes.c_int32),
+                ("kv_codec_mode", ctypes.c_int32),
+                ("ram_budget_bytes", ctypes.c_uint64),
+                ("kv_ram_cache_bytes", ctypes.c_uint64),
+                ("kv_disk_dir_utf8", ctypes.c_char_p),
+                ("pinned_hot_layers", ctypes.c_uint32),
+                ("head_tile_rows", ctypes.c_uint32),
+                ("enable_ngram_draft", ctypes.c_uint32),
+                ("reserved", ctypes.c_uint32),
+            ]
+
+        class _StreamStatsC(ctypes.Structure):
+            _fields_ = [
+                ("num_layers", ctypes.c_uint32),
+                ("pinned_layers", ctypes.c_uint32),
+                ("streamed_layers", ctypes.c_uint32),
+                ("cur_pos", ctypes.c_uint32),
+                ("vocab_size", ctypes.c_uint32),
+                ("hidden_dim", ctypes.c_uint32),
+                ("total_model_bytes", ctypes.c_uint64),
+                ("ram_budget_bytes", ctypes.c_uint64),
+                ("ram_bytes_current", ctypes.c_uint64),
+                ("ram_bytes_peak", ctypes.c_uint64),
+                ("disk_bytes_read", ctypes.c_uint64),
+                ("disk_reads", ctypes.c_uint64),
+                ("verify_waves", ctypes.c_uint64),
+                ("draft_proposed", ctypes.c_uint64),
+                ("draft_accepted", ctypes.c_uint64),
+                ("tokens_emitted", ctypes.c_uint64),
+                ("prefetch_hits", ctypes.c_uint64),
+                ("cache_hits", ctypes.c_uint64),
+            ]
+
+        class _StreamGenParamsC(ctypes.Structure):
+            _fields_ = [
+                ("max_new_tokens", ctypes.c_uint32),
+                ("temperature", ctypes.c_float),
+                ("top_k", ctypes.c_uint32),
+                ("top_p", ctypes.c_float),
+                ("min_p", ctypes.c_float),
+                ("repetition_penalty", ctypes.c_float),
+                ("eos_token_id", ctypes.c_int32),
+                ("seed", ctypes.c_uint64),
+                ("enable_guard", ctypes.c_int32),
+                ("enable_spec_ngram", ctypes.c_int32),
+                ("max_draft_len", ctypes.c_uint32),
+            ]
+
+        try:
+            s_lib = ctypes.CDLL(str(core_path_s))
+        except OSError as exc:
+            print(json.dumps({"ok": False, "error": f"Failed to load nexus_core: {exc}"}, indent=2))
+            sys.exit(1)
+
+        s_req = (
+            "nexus_tokenizer_load_gguf",
+            "nexus_tokenizer_destroy",
+            "nexus_tokenizer_special_ids",
+            "nexus_tokenizer_encode",
+            "nexus_tokenizer_decode",
+            "nexus_streaming_runtime_open_gguf",
+            "nexus_streaming_runtime_destroy",
+            "nexus_streaming_runtime_generate_wave",
+            "nexus_streaming_runtime_get_stats",
+        )
+        if any(not hasattr(s_lib, sym) for sym in s_req):
+            print(json.dumps({"ok": False, "error": "Loaded nexus_core lacks v51 streaming runtime symbols"}, indent=2))
+            sys.exit(1)
+
+        cs_tok_load = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_char_p)(("nexus_tokenizer_load_gguf", s_lib))
+        cs_tok_free = ctypes.CFUNCTYPE(None, ctypes.c_void_p)(("nexus_tokenizer_destroy", s_lib))
+        cs_tok_sp = ctypes.CFUNCTYPE(
+            ctypes.c_int32, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
+        )(("nexus_tokenizer_special_ids", s_lib))
+        cs_tok_enc = ctypes.CFUNCTYPE(
+            ctypes.c_int32, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32,
+            ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+        )(("nexus_tokenizer_encode", s_lib))
+        cs_tok_dec = ctypes.CFUNCTYPE(
+            ctypes.c_int32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_uint32, ctypes.c_int32, ctypes.c_char_p,
+            ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+        )(("nexus_tokenizer_decode", s_lib))
+        cs_sr_open = ctypes.CFUNCTYPE(
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(_StreamCfgC)
+        )(("nexus_streaming_runtime_open_gguf", s_lib))
+        cs_sr_free = ctypes.CFUNCTYPE(None, ctypes.c_void_p)(("nexus_streaming_runtime_destroy", s_lib))
+        cs_sr_wave = ctypes.CFUNCTYPE(
+            ctypes.c_int32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(_StreamGenParamsC),
+            ctypes.c_uint32, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_uint32),
+        )(("nexus_streaming_runtime_generate_wave", s_lib))
+        cs_sr_stats = ctypes.CFUNCTYPE(
+            ctypes.c_int32, ctypes.c_void_p, ctypes.POINTER(_StreamStatsC)
+        )(("nexus_streaming_runtime_get_stats", s_lib))
+
+        s_path_b = str(model_path).encode("utf-8")
+        s_tok_h = cs_tok_load(s_path_b)
+        if not s_tok_h:
+            print(json.dumps({"ok": False, "error": f"nexus_tokenizer_load_gguf failed for {model_path}"}, indent=2))
+            sys.exit(1)
+        s_rt_h = None
+        try:
+            bos_id, eos_id, unk_id, pad_id = (
+                ctypes.c_int32(-1), ctypes.c_int32(-1), ctypes.c_int32(-1), ctypes.c_int32(-1)
+            )
+            cs_tok_sp(s_tok_h, ctypes.byref(bos_id), ctypes.byref(eos_id), ctypes.byref(unk_id), ctypes.byref(pad_id))
+            ram_budget_b = (
+                ram_mb_cap * 1024 * 1024
+                if ram_mb_cap > 0
+                else int(float(auto_plan.get("estimated_peak_ram_mb", 0.0) or 0.0) * 1024 * 1024)
+            )
+            kv_codec = 1 if kv_mode_id == 1 else (2 if kv_mode_id == 2 else 0)
+            s_cfg = _StreamCfgC(
+                max_seq_len=max_seq_len,
+                ring_slots=max(2, min(4, int(auto_plan.get("recommended_ring_slots", 2) or 2))),
+                kv_mode=(3 if kv_mode_id == 3 else kv_mode_id),
+                kv_codec_mode=kv_codec,
+                ram_budget_bytes=ram_budget_b,
+                kv_ram_cache_bytes=0,
+                kv_disk_dir_utf8=(kv_disk_dir.encode("utf-8") if kv_disk_dir else None),
+                pinned_hot_layers=0,
+                head_tile_rows=max(0, int(auto_plan.get("recommended_head_tile_rows", 0) or 0)),
+                enable_ngram_draft=(1 if spec_ngram else 0),
+                reserved=0,
+            )
+            s_rt_h = cs_sr_open(s_path_b, ctypes.byref(s_cfg))
+            if not s_rt_h:
+                print(json.dumps({"ok": False, "error": f"nexus_streaming_runtime_open_gguf failed for {model_path}"}, indent=2))
+                sys.exit(1)
+            s_prompt_b = prompt.encode("utf-8")
+            s_need_p = ctypes.c_uint32(0)
+            if int(cs_tok_enc(s_tok_h, s_prompt_b, len(s_prompt_b), 1 if bos_id.value >= 0 else 0, 0, None, 0, ctypes.byref(s_need_p))) != 0 or s_need_p.value == 0:
+                print(json.dumps({"ok": False, "error": "Prompt encoding failed"}, indent=2))
+                sys.exit(1)
+            s_p_buf = (ctypes.c_int32 * int(s_need_p.value))()
+            s_got_p = ctypes.c_uint32(0)
+            if int(cs_tok_enc(s_tok_h, s_prompt_b, len(s_prompt_b), 1 if bos_id.value >= 0 else 0, 0, s_p_buf, s_need_p.value, ctypes.byref(s_got_p))) != 0:
+                print(json.dumps({"ok": False, "error": "Prompt encoding failed"}, indent=2))
+                sys.exit(1)
+
+            s_params = _StreamGenParamsC(
+                max_new_tokens=max_new,
+                temperature=temperature,
+                top_k=max(0, int(args.top_k)),
+                top_p=float(args.top_p),
+                min_p=float(args.min_p),
+                repetition_penalty=float(args.repetition_penalty),
+                eos_token_id=int(eos_id.value),
+                seed=int(args.seed) & 0xFFFFFFFFFFFFFFFF,
+                enable_guard=1 if enable_guard else 0,
+                enable_spec_ngram=1 if spec_ngram else 0,
+                max_draft_len=max_draft_len,
+            )
+            s_out_buf = (ctypes.c_int32 * max_new)()
+            s_n_gen = ctypes.c_uint32(0)
+            ts0 = time.perf_counter()
+            rc_w = int(cs_sr_wave(
+                s_rt_h, s_p_buf, s_got_p.value, max_new, ctypes.byref(s_params),
+                (max_draft_len if spec_ngram else 0), s_out_buf, ctypes.byref(s_n_gen),
+            ))
+            s_dec_ms = (time.perf_counter() - ts0) * 1e3
+            if rc_w != 0:
+                print(json.dumps({"ok": False, "error": f"nexus_streaming_runtime_generate_wave failed rc={rc_w}"}, indent=2))
+                sys.exit(1)
+            s_stats = _StreamStatsC()
+            cs_sr_stats(s_rt_h, ctypes.byref(s_stats))
+            n_emit = int(s_n_gen.value)
+            gen_ids = [int(s_out_buf[i]) for i in range(n_emit)]
+            text_out = ""
+            if n_emit > 0:
+                need_txt = ctypes.c_uint32(0)
+                cs_tok_dec(s_tok_h, s_out_buf, n_emit, 1, None, 0, ctypes.byref(need_txt))
+                if need_txt.value > 0:
+                    txt_buf = ctypes.create_string_buffer(int(need_txt.value) + 1)
+                    got_txt = ctypes.c_uint32(0)
+                    if int(cs_tok_dec(s_tok_h, s_out_buf, n_emit, 1, txt_buf, need_txt.value, ctypes.byref(got_txt))) == 0:
+                        text_out = txt_buf.raw[: int(got_txt.value)].decode("utf-8", errors="replace")
+            _finish(
+                text_out,
+                gen_ids,
+                int(s_got_p.value),
+                0.0,
+                s_dec_ms,
+                int(s_stats.verify_waves),
+                int(s_stats.draft_accepted),
+                0,
+                "nexus_streaming_c_abi",
+                extra_stats={
+                    "ram_budget_bytes": int(s_stats.ram_budget_bytes),
+                    "ram_bytes_peak": int(s_stats.ram_bytes_peak),
+                    "disk_bytes_read": int(s_stats.disk_bytes_read),
+                    "streamed_layers": int(s_stats.streamed_layers),
+                    "pinned_layers": int(s_stats.pinned_layers),
+                    "prefetch_hits": int(s_stats.prefetch_hits),
+                },
+            )
+            return
+        finally:
+            if s_rt_h:
+                cs_sr_free(s_rt_h)
+            cs_tok_free(s_tok_h)
 
     # Direct C-ABI fallback via nexus_core shared library
     core_path = core_lib_path()
@@ -1122,10 +1556,18 @@ def main(argv: list[str] | None = None) -> None:
     p_run.add_argument("--no-guard", action="store_true", help="Disable DegenerationGuard")
     p_run.add_argument(
         "--kv-mode",
-        default="fp32",
-        choices=["fp32", "nxq4_parseval", "nxq2_e8_parseval", "disk_paged"],
+        default="auto",
+        choices=["auto", "fp32", "disk_paged", "nxq4_parseval", "nxq2_e8_parseval"],
         help="KV cache mode for standalone native runtime",
     )
+    p_run.add_argument(
+        "--stream",
+        default="auto",
+        choices=["auto", "on", "off"],
+        help="Enable oversize direct GGUF layer streaming (auto uses UniversalHardwareAutoTuner)",
+    )
+    p_run.add_argument("--ram-mb", type=int, default=0, help="Strict host RAM budget cap in MiB (0 means auto)")
+    p_run.add_argument("--vram-mb", type=int, default=0, help="Strict device VRAM budget cap in MiB (0 means auto)")
     p_run.add_argument(
         "--kv-disk-dir",
         default="",
@@ -1138,7 +1580,12 @@ def main(argv: list[str] | None = None) -> None:
     p_b.add_argument("--cols", type=int, default=256)
     p_b.add_argument("--iters", type=int, default=10)
 
-    p_pl = sub.add_parser("plan", help="Plan multi-tier placement via OmniPlanner")
+    p_pl = sub.add_parser("plan", help="Auto-plan multi-format VRAM/RAM/disk tiering via UniversalHardwareAutoTuner")
+    p_pl.add_argument("model_path", nargs="?", default="", help="Path to model file or directory (gguf, safetensors, HF dir, onnx, pt, nxls, nxar)")
+    p_pl.add_argument("--ram-mb", type=int, default=0, help="Override host RAM budget in MiB (0 means auto)")
+    p_pl.add_argument("--vram-mb", type=int, default=0, help="Override device VRAM budget in MiB (0 means auto)")
+    p_pl.add_argument("--disk-dir", default="", help="Optional directory for disk-paged KV and streaming slabs")
+    p_pl.add_argument("--format", default="json", choices=["table", "json"], help="Output format")
     p_pl.add_argument("--params-b", type=float, default=7.0)
     p_pl.add_argument("--active-b", type=float, default=0.0)
     p_pl.add_argument("--bpw", type=float, default=12.0)
@@ -1176,10 +1623,10 @@ def main(argv: list[str] | None = None) -> None:
     p_qc.add_argument("--iters", type=int, default=3)
     p_qc.add_argument("--format", default="json", choices=["json", "table"])
 
-    p_rf = sub.add_parser("refutation", help="Run live 12-proof Ceiling-Breaker refutation suite")
+    p_rf = sub.add_parser("refutation", help="Run live 14-proof Ceiling-Breaker refutation suite")
     p_rf.add_argument("--seed", type=int, default=46)
     p_rf.add_argument("--full", action="store_true", help="Run full-size proofs instead of quick mode")
-    p_rf.add_argument("--proofs", default="", help="Comma-separated proof IDs (default: all 12)")
+    p_rf.add_argument("--proofs", default="", help="Comma-separated proof IDs (default: all 14)")
     p_rf.add_argument("--format", default="json", choices=["json", "table"])
 
     sub.add_parser("worker", help="Launch cloud fabric worker")

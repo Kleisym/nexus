@@ -671,6 +671,88 @@ inline void vis_scale_inplace_f32(float* dst, float s, uint32_t d) noexcept {
 #endif
 }
 
+struct VisTomeBipartiteTls {
+    std::vector<float> src_inv;
+    std::vector<float> dst_inv;
+    std::vector<float> node_max;
+    std::vector<uint32_t> node_idx;
+    std::vector<uint32_t> order;
+    std::vector<uint32_t> keep_i;
+    std::vector<uint8_t> is_merged;
+    std::vector<int32_t> dst_head;
+    std::vector<int32_t> next_src;
+};
+
+static VisTomeBipartiteTls& tls_tome_bipartite() {
+    thread_local VisTomeBipartiteTls s;
+    return s;
+}
+
+struct VisZipPoolTls {
+    std::vector<uint32_t> assign;
+    std::vector<uint32_t> cnt;
+};
+
+static VisZipPoolTls& tls_visionzip_pool() {
+    thread_local VisZipPoolTls s;
+    return s;
+}
+
+struct VisDedupMaskTls {
+    std::vector<float> ref_inv;
+};
+
+static VisDedupMaskTls& tls_dedup_mask() {
+    thread_local VisDedupMaskTls s;
+    return s;
+}
+
+struct VisZipCompressTls {
+    std::vector<float> scores;
+    std::vector<uint32_t> order;
+    std::vector<uint8_t> is_dom;
+    std::vector<uint32_t> bg_idx;
+    std::vector<uint32_t> anc_pos;
+    std::vector<float> ctx_norm;
+    std::vector<uint32_t> assign;
+    std::vector<uint32_t> cnt;
+};
+
+static VisZipCompressTls& tls_visionzip_compress() {
+    thread_local VisZipCompressTls s;
+    return s;
+}
+
+struct VisFastVPruneTls {
+    std::vector<uint32_t> mid;
+    std::vector<uint32_t> kept;
+};
+
+static VisFastVPruneTls& tls_fastv_prune() {
+    thread_local VisFastVPruneTls s;
+    return s;
+}
+
+struct VisTomeHierTls {
+    std::vector<float> buf_x[2];
+    std::vector<float> buf_m[2];
+    std::vector<float> buf_s[2];
+};
+
+static VisTomeHierTls& tls_tome_hier() {
+    thread_local VisTomeHierTls s;
+    return s;
+}
+
+struct VisDedupPackTls {
+    std::vector<float> ref_inv;
+};
+
+static VisDedupPackTls& tls_dedup_pack() {
+    thread_local VisDedupPackTls s;
+    return s;
+}
+
 } // anonymous namespace
 
 extern "C" {
@@ -725,13 +807,14 @@ NEXUS_API int32_t nexus_tome_bipartite_merge_f32(
     }
 
     // 1. Reciprocal L2 norms for src (even) and dst (odd) metric rows.
-    thread_local std::vector<float> tl_src_inv;
-    thread_local std::vector<float> tl_dst_inv;
-    thread_local std::vector<float> tl_node_max;
-    thread_local std::vector<uint32_t> tl_node_idx;
-    thread_local std::vector<uint32_t> tl_order;
-    thread_local std::vector<uint32_t> tl_keep_i;
-    thread_local std::vector<uint8_t> tl_is_merged;
+    auto& tls = tls_tome_bipartite();
+    auto& tl_src_inv = tls.src_inv;
+    auto& tl_dst_inv = tls.dst_inv;
+    auto& tl_node_max = tls.node_max;
+    auto& tl_node_idx = tls.node_idx;
+    auto& tl_order = tls.order;
+    auto& tl_keep_i = tls.keep_i;
+    auto& tl_is_merged = tls.is_merged;
 
     tl_src_inv.resize(src_len);
     tl_dst_inv.resize(dst_len);
@@ -892,8 +975,8 @@ NEXUS_API int32_t nexus_tome_bipartite_merge_f32(
     float* const dst_m_out = (emit_merged_metric != 0) ? (out_metric_or_null + static_cast<size_t>(keep_len) * D_m) : nullptr;
 
     // Build tiny O(N) intrusive bucket linked list per dst slot for parallel race-free merge.
-    thread_local std::vector<int32_t> tl_dst_head;
-    thread_local std::vector<int32_t> tl_next_src;
+    auto& tl_dst_head = tls.dst_head;
+    auto& tl_next_src = tls.next_src;
     tl_dst_head.assign(dst_len, -1);
     tl_next_src.resize(r_actual);
     for (uint32_t i = 0u; i < r_actual; ++i) {
@@ -971,8 +1054,9 @@ NEXUS_API int32_t nexus_visionzip_pool_f32(
         return -1;
     }
 
-    thread_local std::vector<uint32_t> tl_assign;
-    thread_local std::vector<uint32_t> tl_cnt;
+    auto& tls = tls_visionzip_pool();
+    auto& tl_assign = tls.assign;
+    auto& tl_cnt = tls.cnt;
     tl_assign.resize(n_rem);
     tl_cnt.assign(k_ctx, 0u);
     uint32_t* const assign_ptr = tl_assign.data();
@@ -1058,7 +1142,7 @@ NEXUS_API int32_t nexus_temporal_dedup_mask_f32(
         return -1;
     }
 
-    thread_local std::vector<float> tl_ref_inv;
+    auto& tl_ref_inv = tls_dedup_mask().ref_inv;
     tl_ref_inv.resize(N);
     float* const ref_inv_ptr = tl_ref_inv.data();
 
@@ -1492,14 +1576,15 @@ NEXUS_API int32_t nexus_visionzip_compress_f32(
     if (M == 0u) return -1;
 
     auto run_batch = [&](uint32_t b_beg, uint32_t b_end) noexcept {
-        thread_local std::vector<float> tl_scores;
-        thread_local std::vector<uint32_t> tl_order;
-        thread_local std::vector<uint8_t> tl_is_dom;
-        thread_local std::vector<uint32_t> tl_bg_idx;
-        thread_local std::vector<uint32_t> tl_anc_pos;
-        thread_local std::vector<float> tl_ctx_norm;
-        thread_local std::vector<uint32_t> tl_assign;
-        thread_local std::vector<uint32_t> tl_cnt;
+        auto& tls = tls_visionzip_compress();
+        auto& tl_scores = tls.scores;
+        auto& tl_order = tls.order;
+        auto& tl_is_dom = tls.is_dom;
+        auto& tl_bg_idx = tls.bg_idx;
+        auto& tl_anc_pos = tls.anc_pos;
+        auto& tl_ctx_norm = tls.ctx_norm;
+        auto& tl_assign = tls.assign;
+        auto& tl_cnt = tls.cnt;
 
         tl_scores.resize(N);
         tl_order.resize(N);
@@ -1684,8 +1769,9 @@ NEXUS_API int32_t nexus_fastv_prune_f32(
     const uint32_t mid_n = N - p - q;
 
     auto run_batch = [&](uint32_t b_beg, uint32_t b_end) noexcept {
-        thread_local std::vector<uint32_t> tl_mid;
-        thread_local std::vector<uint32_t> tl_kept;
+        auto& tls = tls_fastv_prune();
+        auto& tl_mid = tls.mid;
+        auto& tl_kept = tls.kept;
         tl_mid.resize(mid_n);
         tl_kept.resize(eff_k);
 
@@ -1767,7 +1853,10 @@ NEXUS_API int32_t nexus_tome_hierarchical_merge_f32(
 
     std::atomic<int32_t> rc_err{0};
     auto run_batch = [&](uint32_t b_beg, uint32_t b_end) noexcept {
-        thread_local std::vector<float> buf_x[2], buf_m[2], buf_s[2];
+        auto& tls = tls_tome_hier();
+        auto& buf_x = tls.buf_x;
+        auto& buf_m = tls.buf_m;
+        auto& buf_s = tls.buf_s;
         const size_t nd = static_cast<size_t>(N) * D;
         buf_x[0].resize(nd); buf_x[1].resize(nd);
         buf_m[0].resize(nd); buf_m[1].resize(nd);
@@ -1842,7 +1931,7 @@ NEXUS_API int32_t nexus_temporal_dedup_pack_f32(
 
     // 1. Compute keep mask in parallel using single-pass fused (dot, norm2) halving reads.
     auto mask_batch = [&](uint32_t b_beg, uint32_t b_end) noexcept {
-        thread_local std::vector<float> tl_ref_inv;
+        auto& tl_ref_inv = tls_dedup_pack().ref_inv;
         tl_ref_inv.resize(N);
         for (uint32_t b = b_beg; b < b_end; ++b) {
             const float* fb = frames_btnd + static_cast<size_t>(b) * stride_b;

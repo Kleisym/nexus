@@ -28,6 +28,8 @@ from .mobile_sparse import DeviceProfile, MobileSparseEngine
 from .native_ffi import (
     NativeDenseRuntime,
     NativeHybridRuntime,
+    NativeMoeDiskStreamer,
+    NativeStreamingRuntime,
     NativeTokenizer,
     TmacQ2Matrix,
 )
@@ -154,6 +156,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "runtime_attach_disk_kv": (".native_ffi", "runtime_attach_disk_kv"),
     "universal_runtime_load_gguf": (".native_ffi", "universal_runtime_load_gguf"),
     "cloud_gpu_stream_linear_quant_f32": (".native_ffi", "cloud_gpu_stream_linear_quant_f32"),
+    # v51.0 INFINITY lazy exports
+    "UniversalHardwareAutoTuner": (".core.auto_tuner", "UniversalHardwareAutoTuner"),
+    "HardwareBudget": (".core.auto_tuner", "HardwareBudget"),
+    "GiantModelTierPlan": (".core.auto_tuner", "GiantModelTierPlan"),
+    "inspect_model_any_format": (".core.universal_loader", "inspect_model_any_format"),
+    "detect_model_format": (".core.universal_loader", "detect_model_format"),
+    "UniversalLazyReader": (".core.universal_loader", "UniversalLazyReader"),
+    "SafetensorsStreamingRunner": (".core.universal_loader", "SafetensorsStreamingRunner"),
 }
 
 
@@ -203,6 +213,8 @@ __all__ = [
     "NativeTokenizer",
     "NativeDenseRuntime",
     "NativeHybridRuntime",
+    "NativeStreamingRuntime",
+    "NativeMoeDiskStreamer",
     "GenerationResult",
     "StreamDelta",
     "ModelWeightLoader",
@@ -326,4 +338,12 @@ __all__ = [
     "runtime_attach_disk_kv",
     "universal_runtime_load_gguf",
     "cloud_gpu_stream_linear_quant_f32",
+    # v51.0 INFINITY exports
+    "UniversalHardwareAutoTuner",
+    "HardwareBudget",
+    "GiantModelTierPlan",
+    "inspect_model_any_format",
+    "detect_model_format",
+    "UniversalLazyReader",
+    "SafetensorsStreamingRunner",
 ]

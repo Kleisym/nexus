@@ -249,6 +249,16 @@ bool utf8_to_wide(const char* utf8, std::wstring& out) {
     const int got = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, out.data(), n);
     return got == n;
 }
+
+struct LsWinEventTl {
+    HANDLE ev = nullptr;
+    LsWinEventTl() noexcept : ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    ~LsWinEventTl() noexcept { if (ev) ::CloseHandle(ev); }
+};
+static HANDLE ls_win_tls_event() noexcept {
+    static thread_local LsWinEventTl tl_ev;
+    return tl_ev.ev;
+}
 #endif
 
 // ============================================================================
@@ -325,15 +335,8 @@ public:
         if (len == 0ull) return true;
         if (!dst || offset > file_size_ || len > file_size_ - offset) return false;
 #if defined(_WIN32)
-        struct TlEvent {
-            HANDLE ev = nullptr;
-            TlEvent() noexcept : ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
-            ~TlEvent() noexcept {
-                if (ev) ::CloseHandle(ev);
-            }
-        };
-        thread_local TlEvent tl_ev;
-        if (!tl_ev.ev) return false;
+        HANDLE ev = ls_win_tls_event();
+        if (!ev) return false;
 
         auto* out = static_cast<uint8_t*>(dst);
         uint64_t done = 0ull;
@@ -343,8 +346,8 @@ public:
             OVERLAPPED ov{};
             ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFull);
             ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
-            ov.hEvent = tl_ev.ev;
-            ::ResetEvent(tl_ev.ev);
+            ov.hEvent = ev;
+            ::ResetEvent(ev);
 
             DWORD got = 0u;
             const BOOL ok = ::ReadFile(handle_, out + done, chunk, &got, &ov);
@@ -515,6 +518,11 @@ inline bool write_zero_pad(PositionalWriter& wf, uint64_t& pos, uint64_t pad_byt
 
 inline bool is_valid_dtype_tag(uint32_t tag) noexcept {
     return tag <= NEXUS_LAYER_DTYPE_RAW_BYTES ||
+           tag == NEXUS_LAYER_DTYPE_Q4_K ||
+           tag == NEXUS_LAYER_DTYPE_Q5_K ||
+           tag == NEXUS_LAYER_DTYPE_IQ4_NL ||
+           tag == NEXUS_LAYER_DTYPE_IQ2_S ||
+           tag == NEXUS_LAYER_DTYPE_IQ4_XS ||
            tag == NEXUS_LAYER_DTYPE_NXQ4_H ||
            tag == NEXUS_LAYER_DTYPE_NXQ2_H ||
            tag == NEXUS_LAYER_DTYPE_NXQ2_E8 ||
@@ -996,36 +1004,48 @@ NEXUS_API int32_t nexus_layer_slab_writer_append(
         bool compressed = false;
         if (raw_bytes > kMinNxarEncodeBytes && (raw_bytes & 1ull) == 0ull &&
             raw_bytes <= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-            const uint64_t elem_count = raw_bytes >> 1;
-            const uint16_t* src_u16 = nullptr;
-            if ((reinterpret_cast<uintptr_t>(raw_data) & (alignof(uint16_t) - 1u)) == 0u) {
-                src_u16 = static_cast<const uint16_t*>(raw_data);
-            } else {
-                aligned_u16.resize(static_cast<size_t>(elem_count));
-                std::memcpy(aligned_u16.data(), raw_data, static_cast<size_t>(raw_bytes));
-                src_u16 = aligned_u16.data();
-            }
+            try {
+                const uint64_t elem_count = raw_bytes >> 1;
+                const uint16_t* src_u16 = nullptr;
+                if ((reinterpret_cast<uintptr_t>(raw_data) & (alignof(uint16_t) - 1u)) == 0u) {
+                    src_u16 = static_cast<const uint16_t*>(raw_data);
+                } else {
+                    aligned_u16.resize(static_cast<size_t>(elem_count));
+                    std::memcpy(aligned_u16.data(), raw_data, static_cast<size_t>(raw_bytes));
+                    src_u16 = aligned_u16.data();
+                }
 
-            const uint64_t cap = raw_bytes - 1ull;
-            comp_buf.resize(static_cast<size_t>(cap));
-            const int64_t enc_len = nexus_rans_lohi_encode_bf16_ex(
-                src_u16,
-                elem_count,
-                comp_buf.data(),
-                cap,
-                NEXUS_NXAR_ENC_FORCE_V9 | NEXUS_NXAR_ENC_FAST_HIST);
-            if (enc_len > 0 && static_cast<uint64_t>(enc_len) >= 29ull &&
-                static_cast<uint64_t>(enc_len) < raw_bytes) {
-                actual_codec = NEXUS_LAYER_CODEC_NXAR_V9;
-                payload_ptr = comp_buf.data();
-                payload_bytes = static_cast<uint64_t>(enc_len);
-                compressed = true;
+                const uint64_t cap = raw_bytes - 1ull;
+                comp_buf.resize(static_cast<size_t>(cap));
+                const int64_t enc_len = nexus_rans_lohi_encode_bf16_ex(
+                    src_u16,
+                    elem_count,
+                    comp_buf.data(),
+                    cap,
+                    NEXUS_NXAR_ENC_FORCE_V9 | NEXUS_NXAR_ENC_FAST_HIST);
+                if (enc_len > 0 && static_cast<uint64_t>(enc_len) >= 29ull &&
+                    static_cast<uint64_t>(enc_len) < raw_bytes) {
+                    actual_codec = NEXUS_LAYER_CODEC_NXAR_V9;
+                    payload_ptr = comp_buf.data();
+                    payload_bytes = static_cast<uint64_t>(enc_len);
+                    compressed = true;
+                }
+            } catch (...) {
+                return NEXUS_LAYER_ERR_OOM_BUDGET;
             }
         }
         if (!compressed) {
             actual_codec = NEXUS_LAYER_CODEC_RAW;
             rec_flags |= NEXUS_LAYER_REC_FLAG_RAW_FALLBACK;
         }
+    }
+
+    uint64_t next_disk = 0ull;
+    uint64_t next_raw = 0ull;
+    if (w->records.size() >= static_cast<size_t>(std::numeric_limits<uint32_t>::max()) ||
+        add_overflow_u64(w->total_disk_bytes, payload_bytes, next_disk) ||
+        add_overflow_u64(w->total_raw_bytes, raw_bytes, next_raw)) {
+        return NEXUS_LAYER_ERR_OOM_BUDGET;
     }
 
     const uint64_t file_offset = w->write_pos;
@@ -1052,11 +1072,21 @@ NEXUS_API int32_t nexus_layer_slab_writer_append(
     desc.flags = rec_flags;
     desc.reserved = 0ull;
 
-    const uint32_t idx = static_cast<uint32_t>(w->records.size());
-    w->records.push_back(desc);
-    w->seen_ids.emplace(record_id, idx);
-    w->total_disk_bytes += payload_bytes;
-    w->total_raw_bytes += raw_bytes;
+    try {
+        const uint32_t idx = static_cast<uint32_t>(w->records.size());
+        w->records.push_back(desc);
+        try {
+            w->seen_ids.emplace(record_id, idx);
+        } catch (...) {
+            w->records.pop_back();
+            throw;
+        }
+    } catch (...) {
+        w->failed = true;
+        return NEXUS_LAYER_ERR_OOM_BUDGET;
+    }
+    w->total_disk_bytes = next_disk;
+    w->total_raw_bytes = next_raw;
     return NEXUS_LAYER_OK;
 }
 
@@ -1075,6 +1105,10 @@ NEXUS_API int32_t nexus_layer_slab_writer_finalize(
 
     const uint64_t index_offset = w->write_pos;
     const uint64_t num_records = static_cast<uint64_t>(w->records.size());
+    if (num_records > std::numeric_limits<uint64_t>::max() / sizeof(NexusLayerRecordDesc)) {
+        w->failed = true;
+        return NEXUS_LAYER_ERR_OOM_BUDGET;
+    }
     const uint64_t index_bytes = num_records * sizeof(NexusLayerRecordDesc);
     uint32_t index_crc = 0u;
     if (index_bytes > 0ull) {
@@ -1273,6 +1307,12 @@ NexusLayerStreamer* open_streamer_impl(
         }
     }
 
+    if (max_raw > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+        max_comp_disk > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        delete h;
+        return nullptr;
+    }
+
     h->max_ram_bytes = max_ram_bytes;
     h->ring_slot_bytes = max_raw;
     h->comp_scratch_bytes = max_comp_disk;
@@ -1355,18 +1395,27 @@ NEXUS_API int32_t nexus_layer_streamer_prefetch(NexusLayerStreamer* h, uint64_t 
     if (it == h->id_to_index.end()) return NEXUS_LAYER_ERR_NOT_FOUND;
     const uint32_t rec_idx = it->second;
 
-    std::lock_guard<std::mutex> lk(h->state_mtx);
-    if (h->closing) return NEXUS_LAYER_ERR_INVALID_ARG;
-    if (h->hot_cache.find(record_id) != h->hot_cache.end()) return NEXUS_LAYER_OK;
-    if (h->find_slot_by_id_locked(record_id) >= 0) return NEXUS_LAYER_OK;
-    if (h->queued_ids.find(record_id) != h->queued_ids.end()) return NEXUS_LAYER_OK;
-    if (h->prefetch_queue.size() >= kMaxPrefetchQueue) return NEXUS_LAYER_ERR_OOM_BUDGET;
+    try {
+        std::lock_guard<std::mutex> lk(h->state_mtx);
+        if (h->closing) return NEXUS_LAYER_ERR_INVALID_ARG;
+        if (h->hot_cache.find(record_id) != h->hot_cache.end()) return NEXUS_LAYER_OK;
+        if (h->find_slot_by_id_locked(record_id) >= 0) return NEXUS_LAYER_OK;
+        if (h->queued_ids.find(record_id) != h->queued_ids.end()) return NEXUS_LAYER_OK;
+        if (h->prefetch_queue.size() >= kMaxPrefetchQueue) return NEXUS_LAYER_ERR_OOM_BUDGET;
 
-    h->prefetch_queue.push_back(rec_idx);
-    h->queued_ids.emplace(record_id, 1u);
-    h->stats.prefetch_submitted += 1ull;
-    h->cv.notify_all();
-    return NEXUS_LAYER_OK;
+        h->prefetch_queue.push_back(rec_idx);
+        try {
+            h->queued_ids.emplace(record_id, 1u);
+        } catch (...) {
+            h->prefetch_queue.pop_back();
+            throw;
+        }
+        h->stats.prefetch_submitted += 1ull;
+        h->cv.notify_all();
+        return NEXUS_LAYER_OK;
+    } catch (...) {
+        return NEXUS_LAYER_ERR_OOM_BUDGET;
+    }
 }
 
 NEXUS_API int32_t nexus_layer_streamer_prefetch_batch(
@@ -1378,31 +1427,40 @@ NEXUS_API int32_t nexus_layer_streamer_prefetch_batch(
     if (count == 0u) return NEXUS_LAYER_OK;
     if (!record_ids) return NEXUS_LAYER_ERR_INVALID_ARG;
 
-    std::vector<uint32_t> indices;
-    indices.reserve(count);
-    for (uint32_t i = 0u; i < count; ++i) {
-        auto it = h->id_to_index.find(record_ids[i]);
-        if (it == h->id_to_index.end()) return NEXUS_LAYER_ERR_NOT_FOUND;
-        indices.push_back(it->second);
-    }
-
-    std::lock_guard<std::mutex> lk(h->state_mtx);
-    if (h->closing) return NEXUS_LAYER_ERR_INVALID_ARG;
-    for (uint32_t i = 0u; i < count; ++i) {
-        const uint64_t rid = record_ids[i];
-        if (h->hot_cache.find(rid) != h->hot_cache.end()) continue;
-        if (h->find_slot_by_id_locked(rid) >= 0) continue;
-        if (h->queued_ids.find(rid) != h->queued_ids.end()) continue;
-        if (h->prefetch_queue.size() >= kMaxPrefetchQueue) {
-            h->cv.notify_all();
-            return NEXUS_LAYER_ERR_OOM_BUDGET;
+    try {
+        std::vector<uint32_t> indices;
+        indices.reserve(count);
+        for (uint32_t i = 0u; i < count; ++i) {
+            auto it = h->id_to_index.find(record_ids[i]);
+            if (it == h->id_to_index.end()) return NEXUS_LAYER_ERR_NOT_FOUND;
+            indices.push_back(it->second);
         }
-        h->prefetch_queue.push_back(indices[i]);
-        h->queued_ids.emplace(rid, 1u);
-        h->stats.prefetch_submitted += 1ull;
+
+        std::lock_guard<std::mutex> lk(h->state_mtx);
+        if (h->closing) return NEXUS_LAYER_ERR_INVALID_ARG;
+        for (uint32_t i = 0u; i < count; ++i) {
+            const uint64_t rid = record_ids[i];
+            if (h->hot_cache.find(rid) != h->hot_cache.end()) continue;
+            if (h->find_slot_by_id_locked(rid) >= 0) continue;
+            if (h->queued_ids.find(rid) != h->queued_ids.end()) continue;
+            if (h->prefetch_queue.size() >= kMaxPrefetchQueue) {
+                h->cv.notify_all();
+                return NEXUS_LAYER_ERR_OOM_BUDGET;
+            }
+            h->prefetch_queue.push_back(indices[i]);
+            try {
+                h->queued_ids.emplace(rid, 1u);
+            } catch (...) {
+                h->prefetch_queue.pop_back();
+                throw;
+            }
+            h->stats.prefetch_submitted += 1ull;
+        }
+        h->cv.notify_all();
+        return NEXUS_LAYER_OK;
+    } catch (...) {
+        return NEXUS_LAYER_ERR_OOM_BUDGET;
     }
-    h->cv.notify_all();
-    return NEXUS_LAYER_OK;
 }
 
 NEXUS_API int32_t nexus_layer_streamer_acquire(
@@ -1450,15 +1508,6 @@ NEXUS_API int32_t nexus_layer_streamer_acquire(
                     : static_cast<uint8_t*>(nexus::io::aligned_alloc_page(static_cast<size_t>(h->ring_slot_bytes), 64u));
                 if (replacement) {
                     uint8_t* hbuf = sl.buf;
-                    sl.buf = replacement;
-                    // Clear ring slot ownership since HotEntry now owns hbuf.
-                    sl.state = NexusLayerStreamer::SlotState::Empty;
-                    sl.last_error = NEXUS_LAYER_OK;
-                    sl.record_id = 0ull;
-                    sl.record_index = std::numeric_limits<uint32_t>::max();
-                    sl.is_prefetch = false;
-                    sl.last_access_seq = h->access_seq++;
-
                     NexusLayerStreamer::HotEntry entry{};
                     entry.buf = hbuf;
                     entry.record_id = record_id;
@@ -1471,7 +1520,20 @@ NEXUS_API int32_t nexus_layer_streamer_acquire(
                     entry.refcount = 1u;
                     entry.last_access_seq = h->access_seq++;
                     entry.pinned_hint = is_pinned;
-                    h->hot_cache.emplace(record_id, entry);
+                    try {
+                        h->hot_cache.emplace(record_id, entry);
+                    } catch (...) {
+                        nexus::io::aligned_free_page(replacement);
+                        return nullptr;
+                    }
+                    sl.buf = replacement;
+                    // Clear ring slot ownership since HotEntry now owns hbuf.
+                    sl.state = NexusLayerStreamer::SlotState::Empty;
+                    sl.last_error = NEXUS_LAYER_OK;
+                    sl.record_id = 0ull;
+                    sl.record_index = std::numeric_limits<uint32_t>::max();
+                    sl.is_prefetch = false;
+                    sl.last_access_seq = h->access_seq++;
                     h->update_ram_locked(h->hot_bytes_used + h->ring_slot_bytes);
                     return hbuf;
                 }
@@ -1498,7 +1560,12 @@ NEXUS_API int32_t nexus_layer_streamer_acquire(
         entry.refcount = 1u;
         entry.last_access_seq = h->access_seq++;
         entry.pinned_hint = is_pinned;
-        h->hot_cache.emplace(record_id, entry);
+        try {
+            h->hot_cache.emplace(record_id, entry);
+        } catch (...) {
+            nexus::io::aligned_free_page(hbuf);
+            return nullptr;
+        }
         h->update_ram_locked(h->hot_bytes_used + desc.raw_bytes);
         sl.is_prefetch = false;
         sl.last_access_seq = h->access_seq++;
@@ -1583,6 +1650,28 @@ NEXUS_API int32_t nexus_layer_streamer_acquire(
             h->remove_from_prefetch_queue_locked(record_id, rec_idx);
             slot_idx = h->pick_victim_slot_locked();
             if (slot_idx < 0) {
+                bool any_loading = false;
+                for (const auto& s_item : h->slots) {
+                    if (s_item.state == NexusLayerStreamer::SlotState::Loading && s_item.refcount == 0u) {
+                        any_loading = true;
+                        break;
+                    }
+                }
+                if (any_loading) {
+                    h->cv.wait(lk, [&]() {
+                        if (h->closing) return true;
+                        if (h->hot_cache.find(record_id) != h->hot_cache.end()) return true;
+                        if (h->find_slot_by_id_locked(record_id) >= 0) return true;
+                        if (h->pick_victim_slot_locked() >= 0) return true;
+                        for (const auto& s_item : h->slots) {
+                            if (s_item.state == NexusLayerStreamer::SlotState::Loading && s_item.refcount == 0u) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    });
+                    continue;
+                }
                 return NEXUS_LAYER_ERR_OOM_BUDGET;
             }
             NexusLayerStreamer::RingSlot& sl = h->slots[slot_idx];

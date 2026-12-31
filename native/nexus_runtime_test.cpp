@@ -1302,10 +1302,447 @@ void test_universal_sharded_gguf() {
     std::printf("[INFO] Test 8 (Universal 2-shard GGUF + Lazy 3-gram PLE) complete\n");
 }
 
+// ============================================================================
+// Shared helper for Tests 9, 10, 11 (2-shard Q5_K + IQ2_S GGUF v3 fixtures)
+// ============================================================================
+struct StreamTestTensor {
+    std::string name;
+    std::vector<uint64_t> dims;
+    uint32_t ggml_type;
+    std::vector<uint8_t> bytes;
+};
+
+void write_stream_gguf_file(
+    const std::filesystem::path& path,
+    const std::vector<StreamTestTensor>& tensors,
+    bool with_meta,
+    uint32_t num_layers,
+    uint32_t nh,
+    uint32_t nkv,
+    uint32_t hd,
+    uint32_t inter_dim
+) {
+    GgufBuf g;
+    g.data.insert(g.data.end(), {'G', 'G', 'U', 'F'});
+    g.u32(3u);
+    g.u64(tensors.size());
+    g.u64(with_meta ? 8u : 1u);
+    g.kv_str("general.architecture", "stream_test");
+    if (with_meta) {
+        g.kv_u32("stream_test.block_count", num_layers);
+        g.kv_u32("stream_test.attention.head_count", nh);
+        g.kv_u32("stream_test.attention.head_count_kv", nkv);
+        g.kv_u32("stream_test.attention.key_length", hd);
+        g.kv_u32("stream_test.feed_forward_length", inter_dim);
+        g.kv_f32("stream_test.attention.layer_norm_rms_epsilon", 1e-5f);
+        g.kv_f32("stream_test.rope.freq_base", 10000.0f);
+    }
+    uint64_t rel_off = 0ull;
+    for (const auto& t : tensors) {
+        g.str(t.name);
+        g.u32(static_cast<uint32_t>(t.dims.size()));
+        for (uint64_t d : t.dims) g.u64(d);
+        g.u32(t.ggml_type);
+        g.u64(rel_off);
+        rel_off += ((t.bytes.size() + 31u) / 32u) * 32u;
+    }
+    g.pad_align(32u);
+    for (const auto& t : tensors) {
+        g.data.insert(g.data.end(), t.bytes.begin(), t.bytes.end());
+        g.pad_align(32u);
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(g.data.data()), static_cast<std::streamsize>(g.data.size()));
+}
+
+void build_2shard_q5k_iq2s_fixture(
+    uint32_t seed,
+    uint32_t V, uint32_t H, uint32_t I, uint32_t L,
+    uint32_t NH, uint32_t NKV, uint32_t HD,
+    bool cyclic_residual,
+    const std::filesystem::path& dir,
+    std::string& out_shard1,
+    std::string& out_single,
+    uint64_t& out_total_layer_bytes
+) {
+    std::mt19937 rng(seed);
+    const uint32_t QDIM = NH * HD;
+    const uint32_t KVDIM = NKV * HD;
+    std::vector<StreamTestTensor> s1, s2, all;
+    out_total_layer_bytes = 0ull;
+
+    auto add_f32 = [&](std::vector<StreamTestTensor>& dst, const std::string& name,
+                       std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * 4u);
+        std::memcpy(b.data(), vals.data(), b.size());
+        dst.push_back({name, dims, 0u, b});
+        all.push_back({name, dims, 0u, std::move(b)});
+    };
+    auto add_q = [&](std::vector<StreamTestTensor>& dst, const std::string& name,
+                     std::vector<uint64_t> dims, int32_t qt, const std::vector<uint8_t>& b) {
+        dst.push_back({name, dims, static_cast<uint32_t>(qt), b});
+        all.push_back({name, dims, static_cast<uint32_t>(qt), b});
+    };
+
+    if (cyclic_residual) {
+        std::vector<float> emb(static_cast<size_t>(V) * H, 0.0f);
+        std::vector<float> head(static_cast<size_t>(V) * H, 0.0f);
+        for (uint32_t t = 0u; t < 6u; ++t) {
+            emb[static_cast<size_t>(t) * H + t] = 1.0f;
+            head[static_cast<size_t>((t + 1u) % 6u) * H + t] = 20.0f;
+        }
+        add_f32(s1, "token_embd.weight", {H, V}, emb);
+        add_f32(s1, "output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(s1, "output.weight", {H, V}, head);
+    } else {
+        add_f32(s1, "token_embd.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.15f));
+        add_f32(s1, "output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(s1, "output.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.15f));
+    }
+
+    const uint32_t split_l = L / 2u;
+    for (uint32_t l = 0u; l < L; ++l) {
+        auto& dst = (l < split_l) ? s1 : s2;
+        const int32_t qt = ((l % 2u) == 0u) ? NEXUS_QTYPE_Q5_K : NEXUS_QTYPE_IQ2_S;
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        const float w_scale = cyclic_residual ? 0.0f : 0.04f;
+
+        std::vector<float> an(H, 1.0f), fn(H, 1.0f);
+        add_f32(dst, pfx + "attn_norm.weight", {H}, an);
+        add_f32(dst, pfx + "ffn_norm.weight", {H}, fn);
+        out_total_layer_bytes += static_cast<uint64_t>(H) * 4ull * 2ull;
+
+        auto pack_mat = [&](uint32_t rows, uint32_t cols) {
+            std::vector<float> wf = cyclic_residual
+                ? std::vector<float>(static_cast<size_t>(rows) * cols, 0.0f)
+                : make_rand(rng, static_cast<size_t>(rows) * cols, w_scale);
+            return pack_weight(qt, wf, rows, cols);
+        };
+        auto wq = pack_mat(QDIM, H);
+        auto wk = pack_mat(KVDIM, H);
+        auto wv = pack_mat(KVDIM, H);
+        auto wo = pack_mat(H, QDIM);
+        auto wg = pack_mat(I, H);
+        auto wu = pack_mat(I, H);
+        auto wd = pack_mat(H, I);
+
+        out_total_layer_bytes += wq.size() + wk.size() + wv.size() + wo.size() + wg.size() + wu.size() + wd.size();
+        add_q(dst, pfx + "attn_q.weight",      {H, QDIM},  qt, wq);
+        add_q(dst, pfx + "attn_k.weight",      {H, KVDIM}, qt, wk);
+        add_q(dst, pfx + "attn_v.weight",      {H, KVDIM}, qt, wv);
+        add_q(dst, pfx + "attn_output.weight", {QDIM, H},  qt, wo);
+        add_q(dst, pfx + "ffn_gate.weight",    {H, I},     qt, wg);
+        add_q(dst, pfx + "ffn_up.weight",      {H, I},     qt, wu);
+        add_q(dst, pfx + "ffn_down.weight",    {I, H},     qt, wd);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    const auto shard1 = dir / "model-00001-of-00002.gguf";
+    const auto shard2 = dir / "model-00002-of-00002.gguf";
+    const auto single = dir / "model_single.gguf";
+    write_stream_gguf_file(shard1, s1, true, L, NH, NKV, HD, I);
+    write_stream_gguf_file(shard2, s2, false, L, NH, NKV, HD, I);
+    write_stream_gguf_file(single, all, true, L, NH, NKV, HD, I);
+    out_shard1 = shard1.string();
+    out_single = single.string();
+}
+
+// ============================================================================
+// Test 9: v51.0 Direct 2-Shard GGUF Streaming (Q5_K + IQ2_S, <45% RAM budget)
+// ============================================================================
+void test_streaming_sharded_q5k_iq2s() {
+    const uint32_t V = 64u, H = 256u, I = 256u, L = 8u, NH = 4u, NKV = 4u, HD = 64u, MAX_SEQ = 64u;
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "nexus_v51_stream_t9";
+    std::string shard1, single;
+    uint64_t total_layer_bytes = 0ull;
+    build_2shard_q5k_iq2s_fixture(51001u, V, H, I, L, NH, NKV, HD, false, tmp_dir, shard1, single, total_layer_bytes);
+
+    NexusRuntime* rt_ref = nexus_runtime_load_gguf(single.c_str(), MAX_SEQ, NEXUS_RT_KV_FP32);
+    check_ok(rt_ref != nullptr, "t9 ref full-RAM runtime load");
+
+    const uint64_t budget = (total_layer_bytes * 42ull) / 100ull;
+    check_ok(budget < (total_layer_bytes * 45ull) / 100ull, "t9 budget < 45% of total layer bytes");
+
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = MAX_SEQ;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = budget;
+    cfg.pinned_hot_layers = 0u;
+    cfg.head_tile_rows = 0u;
+    cfg.enable_ngram_draft = 1u;
+
+    NexusStreamingRuntime* srt = nexus_streaming_runtime_open_gguf(shard1.c_str(), &cfg);
+    check_ok(srt != nullptr, "t9 streaming open 2-shard Q5_K+IQ2_S");
+
+    float err_fp32 = 1e30f;
+    float err_disk = 1e30f;
+    if (rt_ref && srt) {
+        const int32_t prompt[5] = {3, 11, 29, 7, 42};
+        std::vector<float> l_ref(5u * V, 0.0f);
+        std::vector<float> l_str(5u * V, 0.0f);
+        check_ok(nexus_runtime_forward_f32(rt_ref, prompt, 5u, 0u, 1, 0, l_ref.data()) == 0, "t9 ref forward");
+        check_ok(nexus_streaming_runtime_forward_f32(srt, prompt, 5u, 1, l_str.data()) == 0, "t9 stream forward");
+        check_ok(all_finite(l_str), "t9 stream logits finite");
+        err_fp32 = max_abs_diff(l_ref, l_str);
+        check_ok(err_fp32 < 1e-5f, "t9 streaming vs full-RAM max_abs_err < 1e-5");
+
+        NexusStreamingStats st{};
+        check_ok(nexus_streaming_runtime_get_stats(srt, &st) == 0, "t9 get_stats");
+        check_ok(st.num_layers == L && st.streamed_layers > 0u, "t9 streamed_layers > 0");
+        check_ok(st.ram_bytes_peak <= st.ram_budget_bytes, "t9 ram_bytes_peak <= ram_budget_bytes");
+        check_ok(st.disk_bytes_read > 0ull && st.disk_reads > 0ull, "t9 performed disk streaming reads");
+        check_ok(st.cur_pos == 5u && st.vocab_size == V && st.hidden_dim == H, "t9 stats geometry");
+
+        // Also check Disk-Paged KV default path with auto temp dir (kv_disk_dir_utf8 == nullptr).
+        NexusStreamingConfig dcfg = cfg;
+        dcfg.kv_mode = NEXUS_RT_KV_DISK_PAGED;
+        dcfg.kv_codec_mode = 0;
+        dcfg.kv_disk_dir_utf8 = nullptr;
+        NexusStreamingRuntime* srt_disk = nexus_streaming_runtime_open_gguf(shard1.c_str(), &dcfg);
+        check_ok(srt_disk != nullptr, "t9 disk-kv streaming open");
+        if (srt_disk) {
+            std::vector<float> l_disk(5u * V, 0.0f);
+            check_ok(nexus_streaming_runtime_forward_f32(srt_disk, prompt, 5u, 1, l_disk.data()) == 0, "t9 disk-kv forward");
+            err_disk = max_abs_diff(l_ref, l_disk);
+            check_ok(err_disk < 1e-5f, "t9 disk-kv streaming vs full-RAM max_abs_err < 1e-5");
+            NexusStreamingStats dst{};
+            check_ok(nexus_streaming_runtime_get_stats(srt_disk, &dst) == 0 &&
+                     dst.ram_bytes_peak <= dst.ram_budget_bytes &&
+                     dst.streamed_layers > 0u,
+                     "t9 disk-kv stats within budget");
+            nexus_streaming_runtime_destroy(srt_disk);
+        }
+    }
+
+    if (srt) nexus_streaming_runtime_destroy(srt);
+    if (rt_ref) nexus_runtime_destroy(rt_ref);
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::printf("[INFO] Test 9 (2-shard Q5_K+IQ2_S streaming, err_fp32=%.3e err_disk=%.3e) complete\n",
+                err_fp32, err_disk);
+}
+
+// ============================================================================
+// Test 10: v51.0 Wave Speculative Decode + Disk-Paged KV + Rollback Parity
+// ============================================================================
+void test_streaming_wave_disk_kv() {
+    const uint32_t V = 64u, H = 256u, I = 256u, L = 6u, NH = 4u, NKV = 4u, HD = 64u, MAX_SEQ = 128u;
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "nexus_v51_stream_t10";
+    const auto kv_dir = tmp_dir / "kv_slab";
+    std::string shard1, single;
+    uint64_t total_layer_bytes = 0ull;
+    build_2shard_q5k_iq2s_fixture(51002u, V, H, I, L, NH, NKV, HD, true, tmp_dir, shard1, single, total_layer_bytes);
+
+    const std::string kv_dir_s = kv_dir.string();
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = MAX_SEQ;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_DISK_PAGED;
+    cfg.kv_codec_mode = 0;
+    cfg.kv_disk_dir_utf8 = kv_dir_s.c_str();
+    cfg.kv_ram_cache_bytes = 64u * 1024u;
+    cfg.ram_budget_bytes = 720000ull; // < total_layer_bytes (~1.4 MB), fits 2 async ring slots + head tile
+    cfg.pinned_hot_layers = 0u;
+    cfg.head_tile_rows = 32u;
+    cfg.enable_ngram_draft = 1u;
+
+    NexusStreamingRuntime* srt = nexus_streaming_runtime_open_gguf(shard1.c_str(), &cfg);
+    check_ok(srt != nullptr, "t10 cyclic streaming open with disk KV");
+
+    if (srt) {
+        const int32_t rep_prompt[12] = {0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5};
+        const uint32_t max_new = 64u; // crosses 64-token disk KV page boundary (12 + 64 = 76)
+        std::vector<int32_t> out_cold(max_new, -1), out_wave(max_new, -1);
+        uint32_t n_cold = 0u, n_wave = 0u;
+        NexusStreamingStats st_cold{}, st_wave{};
+
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_generate_wave(
+                     srt, rep_prompt, 12u, max_new, nullptr, 0u, out_cold.data(), &n_cold) == 0,
+                 "t10 cold M=1 generate_wave");
+        check_ok(nexus_streaming_runtime_get_stats(srt, &st_cold) == 0, "t10 cold stats");
+
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_generate_wave(
+                     srt, rep_prompt, 12u, max_new, nullptr, 8u, out_wave.data(), &n_wave) == 0,
+                 "t10 speculative wave(max_draft_len=8)");
+        check_ok(nexus_streaming_runtime_get_stats(srt, &st_wave) == 0, "t10 wave stats");
+
+        check_ok(n_cold == max_new && n_wave == max_new, "t10 generated expected count");
+        check_ok(out_wave == out_cold, "t10 wave exact token-for-token match vs M=1 cold");
+        check_ok(st_wave.draft_accepted > 0ull, "t10 draft_accepted > 0");
+        check_ok(st_wave.verify_waves < st_cold.verify_waves, "t10 fewer verify waves");
+        check_ok(st_wave.ram_bytes_peak <= st_wave.ram_budget_bytes, "t10 ram peak within budget");
+        const double bpt_cold = static_cast<double>(st_cold.disk_bytes_read) /
+                                static_cast<double>((std::max<uint64_t>)(1ull, st_cold.tokens_emitted));
+        const double bpt_wave = static_cast<double>(st_wave.disk_bytes_read) /
+                                static_cast<double>((std::max<uint64_t>)(1ull, st_wave.tokens_emitted));
+        check_ok(bpt_wave < bpt_cold, "t10 strictly lower disk_bytes_read per emitted token");
+        std::printf("[INFO] Test 10 (Disk-KV wave, accepted=%llu/%llu waves=%llu vs %llu bytes/tok=%.0f vs %.0f)\n",
+                    static_cast<unsigned long long>(st_wave.draft_accepted),
+                    static_cast<unsigned long long>(st_wave.draft_proposed),
+                    static_cast<unsigned long long>(st_wave.verify_waves),
+                    static_cast<unsigned long long>(st_cold.verify_waves),
+                    bpt_wave, bpt_cold);
+        nexus_streaming_runtime_destroy(srt);
+    }
+
+    // Partial-accept / rejection rollback parity on non-cyclic random weights (greedy + seeded sampling).
+    {
+        const auto tmp_dir_r = tmp_dir / "rand_rollback";
+        std::string r_shard1, r_single;
+        uint64_t r_bytes = 0ull;
+        build_2shard_q5k_iq2s_fixture(51003u, V, H, I, 4u, NH, NKV, HD, false, tmp_dir_r, r_shard1, r_single, r_bytes);
+        NexusStreamingConfig rcfg{};
+        rcfg.max_seq_len = 64u;
+        rcfg.ring_slots = 2u;
+        rcfg.kv_mode = NEXUS_RT_KV_DISK_PAGED;
+        rcfg.kv_codec_mode = 0;
+        rcfg.ram_budget_bytes = 700000ull;
+        rcfg.enable_ngram_draft = 1u;
+        NexusStreamingRuntime* srt_r = nexus_streaming_runtime_open_gguf(r_shard1.c_str(), &rcfg);
+        check_ok(srt_r != nullptr, "t10 rollback streaming open");
+        if (srt_r) {
+            const int32_t rp[12] = {1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4};
+            std::vector<int32_t> g_cold(20), g_wave(20);
+            uint32_t ng0 = 0u, ng1 = 0u;
+            nexus_streaming_runtime_reset(srt_r);
+            check_ok(nexus_streaming_runtime_generate_wave(srt_r, rp, 12u, 20u, nullptr, 0u, g_cold.data(), &ng0) == 0,
+                     "t10 rollback greedy cold");
+            nexus_streaming_runtime_reset(srt_r);
+            check_ok(nexus_streaming_runtime_generate_wave(srt_r, rp, 12u, 20u, nullptr, 4u, g_wave.data(), &ng1) == 0,
+                     "t10 rollback greedy wave");
+            check_ok(ng0 == 20u && ng1 == 20u && g_cold == g_wave, "t10 rollback greedy exact match");
+
+            NexusGenerateParams sp{};
+            sp.max_new_tokens = 20u;
+            sp.temperature = 0.7f;
+            sp.top_k = 8u;
+            sp.top_p = 0.9f;
+            sp.repetition_penalty = 1.1f;
+            sp.eos_token_id = -1;
+            sp.seed = 987654321ull;
+            std::vector<int32_t> s_cold(20), s_wave(20);
+            uint32_t ns0 = 0u, ns1 = 0u;
+            nexus_streaming_runtime_reset(srt_r);
+            check_ok(nexus_streaming_runtime_generate_wave(srt_r, rp, 12u, 20u, &sp, 0u, s_cold.data(), &ns0) == 0,
+                     "t10 rollback sampled cold");
+            nexus_streaming_runtime_reset(srt_r);
+            check_ok(nexus_streaming_runtime_generate_wave(srt_r, rp, 12u, 20u, &sp, 4u, s_wave.data(), &ns1) == 0,
+                     "t10 rollback sampled wave");
+            check_ok(ns0 == 20u && ns1 == 20u && s_cold == s_wave, "t10 rollback seeded sampled exact match");
+            nexus_streaming_runtime_destroy(srt_r);
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+// ============================================================================
+// Test 11: v51.0 Reset Repeatability, Tiled lm_head, update_kv=0 & Null Safety
+// ============================================================================
+void test_streaming_reset_tiled_probe_safety() {
+    const uint32_t V = 64u, H = 256u, I = 256u, L = 4u, NH = 4u, NKV = 4u, HD = 64u, MAX_SEQ = 64u;
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "nexus_v51_stream_t11";
+    std::string shard1, single;
+    uint64_t total_layer_bytes = 0ull;
+    build_2shard_q5k_iq2s_fixture(51004u, V, H, I, L, NH, NKV, HD, false, tmp_dir, shard1, single, total_layer_bytes);
+
+    NexusRuntime* rt_ref = nexus_runtime_load_gguf(single.c_str(), MAX_SEQ, NEXUS_RT_KV_FP32);
+    check_ok(rt_ref != nullptr, "t11 ref load");
+
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = MAX_SEQ;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_DISK_PAGED;
+    cfg.kv_codec_mode = 0;
+    cfg.kv_disk_dir_utf8 = nullptr; // auto temp dir + cleanup
+    cfg.ram_budget_bytes = 720000ull;
+    cfg.head_tile_rows = 32u; // explicitly tiled (< V=64)
+    cfg.enable_ngram_draft = 1u;
+
+    NexusStreamingRuntime* srt = nexus_streaming_runtime_open_gguf(shard1.c_str(), &cfg);
+    check_ok(srt != nullptr, "t11 tiled streaming open");
+
+    if (rt_ref && srt) {
+        const int32_t p0[4] = {2, 15, 31, 48};
+        const int32_t p1[3] = {5, 19, 60};
+        std::vector<float> ref0(4u * V), a0(4u * V), b0(4u * V), pr1(3u * V), pr2(3u * V);
+
+        check_ok(nexus_runtime_forward_f32(rt_ref, p0, 4u, 0u, 1, 0, ref0.data()) == 0, "t11 ref fwd");
+        check_ok(nexus_streaming_runtime_forward_f32(srt, p0, 4u, 1, a0.data()) == 0, "t11 tiled fwd a0");
+        check_ok(max_abs_diff(ref0, a0) < 1e-5f, "t11 tiled lm_head(32) exact parity");
+
+        // update_kv=0 non-mutating probe check
+        NexusStreamingStats st{};
+        check_ok(nexus_streaming_runtime_forward_f32(srt, p1, 3u, 0, pr1.data()) == 0, "t11 probe update_kv=0");
+        check_ok(nexus_streaming_runtime_get_stats(srt, &st) == 0 && st.cur_pos == 4u,
+                 "t11 update_kv=0 does not advance cur_pos");
+        check_ok(nexus_streaming_runtime_forward_f32(srt, p1, 3u, 1, pr2.data()) == 0, "t11 follow-up commit");
+        check_ok(nexus_streaming_runtime_get_stats(srt, &st) == 0 && st.cur_pos == 7u, "t11 commit advances cur_pos");
+        check_ok(max_abs_diff(pr1, pr2) < 1e-5f, "t11 update_kv=0 left KV cache intact");
+
+        // Reset repeatability check
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_get_stats(srt, &st) == 0 && st.cur_pos == 0u, "t11 reset zeroes cur_pos");
+        check_ok(nexus_streaming_runtime_forward_f32(srt, p0, 4u, 1, b0.data()) == 0, "t11 replay after reset");
+        check_ok(max_abs_diff(a0, b0) < 1e-5f, "t11 reset repeatability");
+
+        // Bad-arg safety checks on live handle
+        int32_t bad_tok = static_cast<int32_t>(V + 5u);
+        std::vector<float> tmp_out(V);
+        std::vector<int32_t> tmp_gen(4, 0);
+        uint32_t ng = 99u;
+        check_ok(nexus_streaming_runtime_get_stats(srt, nullptr) != 0, "t11 get_stats null out");
+        check_ok(nexus_streaming_runtime_forward_f32(srt, nullptr, 1u, 1, tmp_out.data()) != 0, "t11 fwd null ids");
+        check_ok(nexus_streaming_runtime_forward_f32(srt, p0, 0u, 1, tmp_out.data()) != 0, "t11 fwd M=0");
+        check_ok(nexus_streaming_runtime_forward_f32(srt, p0, 1u, 1, nullptr) != 0, "t11 fwd null out");
+        check_ok(nexus_streaming_runtime_forward_f32(srt, &bad_tok, 1u, 1, tmp_out.data()) != 0, "t11 fwd OOB token");
+        check_ok(nexus_streaming_runtime_forward_f32(srt, p0, MAX_SEQ + 1u, 1, tmp_out.data()) != 0, "t11 fwd seq overflow");
+        check_ok(nexus_streaming_runtime_generate_wave(srt, nullptr, 1u, 4u, nullptr, 2u, tmp_gen.data(), &ng) != 0,
+                 "t11 wave null prompt");
+        check_ok(nexus_streaming_runtime_generate_wave(srt, p0, 0u, 4u, nullptr, 2u, tmp_gen.data(), &ng) != 0,
+                 "t11 wave empty prompt");
+        check_ok(nexus_streaming_runtime_generate_wave(srt, p0, 4u, 4u, nullptr, 2u, nullptr, &ng) != 0,
+                 "t11 wave null out_tokens");
+        check_ok(nexus_streaming_runtime_generate_wave(srt, p0, 4u, 4u, nullptr, 2u, tmp_gen.data(), nullptr) != 0,
+                 "t11 wave null out_n");
+        check_ok(nexus_streaming_runtime_generate_wave(srt, p0, MAX_SEQ + 1u, 4u, nullptr, 2u, tmp_gen.data(), &ng) != 0,
+                 "t11 wave prompt > max_seq_len");
+        check_ok(nexus_streaming_runtime_generate_wave(srt, p0, 4u, 0u, nullptr, 2u, nullptr, &ng) == 0 && ng == 0u,
+                 "t11 wave max_new_tokens=0 returns 0");
+    }
+
+    // Null/bad-arg open & destroy safety checks
+    NexusStreamingStats st_dummy{};
+    NexusStreamingConfig tiny_cfg = cfg;
+    tiny_cfg.ram_budget_bytes = 64ull;
+    check_ok(nexus_streaming_runtime_open_gguf(nullptr, nullptr) == nullptr, "t11 open null path");
+    check_ok(nexus_streaming_runtime_open_gguf("", nullptr) == nullptr, "t11 open empty path");
+    check_ok(nexus_streaming_runtime_open_gguf("missing_nexus_v51_shard.gguf", nullptr) == nullptr, "t11 open missing file");
+    check_ok(nexus_streaming_runtime_open_gguf(shard1.c_str(), &tiny_cfg) == nullptr, "t11 open impossible budget");
+    check_ok(nexus_streaming_runtime_get_stats(nullptr, &st_dummy) != 0, "t11 get_stats null rt");
+    check_ok(nexus_streaming_runtime_forward_f32(nullptr, nullptr, 1u, 1, nullptr) != 0, "t11 fwd null rt");
+    check_ok(nexus_streaming_runtime_generate_wave(nullptr, nullptr, 1u, 1u, nullptr, 0u, nullptr, nullptr) != 0,
+             "t11 wave null rt");
+    nexus_streaming_runtime_reset(nullptr);
+    nexus_streaming_runtime_destroy(nullptr);
+
+    if (srt) nexus_streaming_runtime_destroy(srt);
+    if (rt_ref) nexus_runtime_destroy(rt_ref);
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::printf("[INFO] Test 11 (Reset, Tiled lm_head, update_kv=0 & Null safety) complete\n");
+}
+
 } // namespace
 
 int main() {
-    std::printf("=== NEXUS v50.0 APEX Native Runtime Tests ===\n");
+    std::printf("=== NEXUS v51.0 INFINITY Native Runtime Tests ===\n");
     test_tokenizers();
     test_dense_runtime_qtype(0,                   "Dense F32 / FP32 KV",       1e-4f, NEXUS_RT_KV_FP32);
     test_dense_runtime_qtype(NEXUS_QTYPE_Q4_0,    "Dense Q4_0 / FP32 KV",      1e-3f, NEXUS_RT_KV_FP32);
@@ -1321,6 +1758,9 @@ int main() {
     test_disk_paged_kv();
     test_hybrid_v50();
     test_universal_sharded_gguf();
+    test_streaming_sharded_q5k_iq2s();
+    test_streaming_wave_disk_kv();
+    test_streaming_reset_tiled_probe_safety();
     std::printf("=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

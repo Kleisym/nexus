@@ -1,4 +1,4 @@
-name: NEXUS v50.0 APEX CI
+name: NEXUS v51.0 INFINITY CI
 
 on:
   push:
@@ -111,7 +111,7 @@ jobs:
                   print("  -", item)
               sys.exit(1)
 
-          # Verify immutable OpenCL Part2 kernel checksum (LF-normalized) and all Part1..Part31 invariants.
+          # Verify immutable OpenCL Part2 kernel checksum (LF-normalized) and all Part1..Part41 invariants.
           import ast
           import hashlib
 
@@ -122,8 +122,8 @@ jobs:
               ocl_txt,
               re.S,
           )
-          if len(parts) < 40:
-              print(f"Hygiene audit failed: expected >= 40 OpenCL kernel parts, found {len(parts)}")
+          if len(parts) < 41:
+              print(f"Hygiene audit failed: expected >= 41 OpenCL kernel parts, found {len(parts)}")
               sys.exit(1)
           part2_sha = None
           for pname, pbody in parts:
@@ -300,7 +300,23 @@ jobs:
                   "bench_22_v50_apex_universal_and_ceiling_breakers",
               ],
           )
-          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (40 OpenCL parts, Part2 SHA-256, 4 plugin defaults OFF, legacy wrapper eradicated, zero .py BOM, bench_13..22 AST zero-sleep).")
+          _check_zero_sleep(
+              "bench/bench_universal_v51.py",
+              [
+                  "bench_13_universal_5x_e2e_toks",
+                  "bench_14_v42_omega_real_world_gaps",
+                  "bench_15_v43_supernova_prefill_and_weak_hw_cloud",
+                  "bench_16_v44_singularity_hybrid_engine_and_gateway",
+                  "bench_17_v45_hypernova_nxq_lossless_spec_and_fullstack",
+                  "bench_18_v46_transcendence_ceiling_breakers",
+                  "bench_19_v47_apotheosis_fused_and_e8_parseval",
+                  "bench_20_v48_omniscience_breakthroughs",
+                  "bench_21_v49_sovereign_standalone_and_10x",
+                  "bench_22_v50_apex_universal_and_ceiling_breakers",
+                  "bench_23_v51_infinity_giant_on_small_hw",
+              ],
+          )
+          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (41 OpenCL parts, Part2 SHA-256, 4 plugin defaults OFF, legacy wrapper eradicated, zero .py BOM, bench_13..23 AST zero-sleep).")
 
   build-linux:
     name: Build & Test (Linux x86-64, 17 base native TUs + ISA TUs)
@@ -429,7 +445,7 @@ jobs:
           readelf -h "$RT_TEST_PATH" | grep -q "AArch64"
 
   python-tests:
-    name: Python Universal Verification Suite (160 Tests)
+    name: Python Universal Verification Suite (170 Tests)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [build-linux]
@@ -457,7 +473,7 @@ jobs:
         run: python -m disk_context verify
       - name: Verify optional resource_limiter CLI
         run: python scripts/resource_limiter.py self-test
-      - name: Verify collected pytest count (>= 160 tests)
+      - name: Verify collected pytest count (>= 170 tests)
         shell: python3 {0}
         run: |
           import re, subprocess, sys
@@ -468,11 +484,11 @@ jobs:
           lines = [ln.strip() for ln in out.splitlines() if "::test_" in ln]
           count = len(lines)
           print(f"Collected {count} tests from bench/test_universal_suite.py")
-          if count < 160:
+          if count < 170:
               m = re.search(r"(\d+)\s+tests?\s+collected", out)
               alt = int(m.group(1)) if m else count
-              if alt < 160:
-                  print(f"Expected >= 160 collected tests, found {alt}")
+              if alt < 170:
+                  print(f"Expected >= 170 collected tests, found {alt}")
                   sys.exit(1)
       - name: Run universal pytest suite
         run: pytest -v bench/test_universal_suite.py

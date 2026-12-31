@@ -9,11 +9,13 @@
 
 #include "nexus_io_portable.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace nexus::gguf {
@@ -181,6 +183,83 @@ struct GgufValue {
     const std::vector<GgufValue>& as_array() const noexcept { return arr; }
 };
 
+inline bool extract_string_array(const GgufValue* v, std::vector<std::string>& out_vec) {
+    out_vec.clear();
+    if (!v || v->type != GgufValueType::ARRAY) return false;
+    out_vec.reserve(v->arr.size());
+    for (const auto& el : v->arr) {
+        if (el.type != GgufValueType::STRING) {
+            out_vec.clear();
+            return false;
+        }
+        out_vec.push_back(el.str);
+    }
+    return true;
+}
+
+inline bool extract_f32_array(const GgufValue* v, std::vector<float>& out_vec) {
+    out_vec.clear();
+    if (!v || v->type != GgufValueType::ARRAY) return false;
+    out_vec.reserve(v->arr.size());
+    for (const auto& el : v->arr) {
+        double d = 0.0;
+        if (!el.as_f64(d)) {
+            out_vec.clear();
+            return false;
+        }
+        out_vec.push_back(static_cast<float>(d));
+    }
+    return true;
+}
+
+inline bool extract_i32_array(const GgufValue* v, std::vector<int32_t>& out_vec) {
+    out_vec.clear();
+    if (!v || v->type != GgufValueType::ARRAY) return false;
+    out_vec.reserve(v->arr.size());
+    for (const auto& el : v->arr) {
+        int64_t val = 0;
+        if (!el.as_i64(val) ||
+            val < static_cast<int64_t>(std::numeric_limits<int32_t>::min()) ||
+            val > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+            out_vec.clear();
+            return false;
+        }
+        out_vec.push_back(static_cast<int32_t>(val));
+    }
+    return true;
+}
+
+inline bool gguf_min_value_bytes(GgufValueType t, uint64_t& out_bytes) noexcept {
+    switch (t) {
+        case GgufValueType::UINT8:
+        case GgufValueType::INT8:
+        case GgufValueType::BOOL:
+            out_bytes = 1u;
+            return true;
+        case GgufValueType::UINT16:
+        case GgufValueType::INT16:
+            out_bytes = 2u;
+            return true;
+        case GgufValueType::UINT32:
+        case GgufValueType::INT32:
+        case GgufValueType::FLOAT32:
+            out_bytes = 4u;
+            return true;
+        case GgufValueType::UINT64:
+        case GgufValueType::INT64:
+        case GgufValueType::FLOAT64:
+        case GgufValueType::STRING:
+            out_bytes = 8u;
+            return true;
+        case GgufValueType::ARRAY:
+            out_bytes = 12u;
+            return true;
+        default:
+            out_bytes = 0u;
+            return false;
+    }
+}
+
 struct GgufTensorInfo {
     std::string name;
     std::vector<uint64_t> dims;
@@ -197,6 +276,8 @@ public:
     static constexpr uint32_t kMaxArrayDepth = 16u;
     static constexpr uint64_t kMaxStringBytes = 64u << 20;
     static constexpr uint64_t kMaxArrayLen = 16u << 20;
+    static constexpr uint64_t kMaxTotalArrayElems = 32u << 20;
+    static constexpr uint64_t kMaxAlignmentBytes = 16u << 20;
     static constexpr uint32_t kMaxDims = 8u;
 
     void reset() noexcept {
@@ -289,28 +370,15 @@ public:
     }
 
     bool get_string_array(const std::string& key, std::vector<std::string>& out_vec) const {
-        out_vec.clear();
-        const GgufValue* v = find_kv(key);
-        if (!v || v->type != GgufValueType::ARRAY) return false;
-        out_vec.reserve(v->arr.size());
-        for (const auto& el : v->arr) {
-            if (el.type != GgufValueType::STRING) return false;
-            out_vec.push_back(el.str);
-        }
-        return true;
+        return extract_string_array(find_kv(key), out_vec);
     }
 
     bool get_f32_array(const std::string& key, std::vector<float>& out_vec) const {
-        out_vec.clear();
-        const GgufValue* v = find_kv(key);
-        if (!v || v->type != GgufValueType::ARRAY) return false;
-        out_vec.reserve(v->arr.size());
-        for (const auto& el : v->arr) {
-            double d = 0.0;
-            if (!el.as_f64(d)) return false;
-            out_vec.push_back(static_cast<float>(d));
-        }
-        return true;
+        return extract_f32_array(find_kv(key), out_vec);
+    }
+
+    bool get_i32_array(const std::string& key, std::vector<int32_t>& out_vec) const {
+        return extract_i32_array(find_kv(key), out_vec);
     }
 
     const GgufTensorInfo* find_tensor(const std::string& name) const noexcept {
@@ -334,13 +402,22 @@ public:
             if (err) *err = "Tensor slice exceeds tensor byte_size";
             return false;
         }
+        if (len_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            if (err) *err = "Tensor slice exceeds addressable size_t";
+            return false;
+        }
+        if (info.file_offset > std::numeric_limits<uint64_t>::max() - offset_bytes) {
+            if (err) *err = "Tensor slice file offset overflow";
+            return false;
+        }
         const uint64_t abs_off = info.file_offset + offset_bytes;
         if (mem_ptr_ != nullptr) {
-            if (abs_off > mem_size_ || len_bytes > mem_size_ - abs_off) {
+            const uint64_t mem_sz_u64 = static_cast<uint64_t>(mem_size_);
+            if (abs_off > mem_sz_u64 || len_bytes > mem_sz_u64 - abs_off) {
                 if (err) *err = "Tensor slice exceeds memory buffer";
                 return false;
             }
-            std::memcpy(dst, mem_ptr_ + abs_off, static_cast<size_t>(len_bytes));
+            std::memcpy(dst, mem_ptr_ + static_cast<size_t>(abs_off), static_cast<size_t>(len_bytes));
             return true;
         }
         if (file_.is_open()) {
@@ -371,10 +448,15 @@ private:
         size_t size = 0;
         uint64_t pos = 0;
 
+        uint64_t remaining() const noexcept {
+            const uint64_t sz = static_cast<uint64_t>(size);
+            return (pos <= sz) ? (sz - pos) : 0u;
+        }
+
         bool read(void* dst, size_t n) noexcept {
-            if (n > size || pos > size - n) return false;
-            if (n > 0) std::memcpy(dst, data + pos, n);
-            pos += n;
+            if (static_cast<uint64_t>(n) > remaining()) return false;
+            if (n > 0) std::memcpy(dst, data + static_cast<size_t>(pos), n);
+            pos += static_cast<uint64_t>(n);
             return true;
         }
     };
@@ -387,28 +469,33 @@ private:
         size_t buf_len = 0;
         std::vector<uint8_t> buf = std::vector<uint8_t>(256u << 10);
 
+        uint64_t remaining() const noexcept {
+            return (pos <= total_size) ? (total_size - pos) : 0u;
+        }
+
         bool read(void* dst, size_t n) {
-            if (n > total_size || pos > total_size - n) return false;
+            if (static_cast<uint64_t>(n) > remaining()) return false;
             uint8_t* out = static_cast<uint8_t*>(dst);
             size_t done = 0;
             while (done < n) {
-                if (pos >= buf_base && pos < buf_base + buf_len) {
+                if (pos >= buf_base && pos - buf_base < static_cast<uint64_t>(buf_len)) {
                     const size_t off = static_cast<size_t>(pos - buf_base);
                     const size_t take = std::min<size_t>(buf_len - off, n - done);
                     std::memcpy(out + done, buf.data() + off, take);
-                    pos += take;
+                    pos += static_cast<uint64_t>(take);
                     done += take;
                     continue;
                 }
-                const size_t rem_file = static_cast<size_t>(total_size - pos);
+                const uint64_t rem_file = remaining();
                 if (n - done >= buf.size()) {
                     const size_t direct_n = n - done;
                     if (!file.read_at(pos, out + done, direct_n)) return false;
-                    pos += direct_n;
+                    pos += static_cast<uint64_t>(direct_n);
                     done += direct_n;
                     continue;
                 }
-                const size_t fill = std::min<size_t>(buf.size(), rem_file);
+                const size_t fill = static_cast<size_t>(
+                    std::min<uint64_t>(static_cast<uint64_t>(buf.size()), rem_file));
                 if (!file.read_at(pos, buf.data(), fill)) return false;
                 buf_base = pos;
                 buf_len = fill;
@@ -458,8 +545,12 @@ private:
             if (err) *err = "Truncated GGUF string length";
             return false;
         }
-        if (len > kMaxStringBytes) {
+        if (len > kMaxStringBytes || len > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
             if (err) *err = "GGUF string exceeds safety limit";
+            return false;
+        }
+        if (len > c.remaining()) {
+            if (err) *err = "Truncated GGUF string payload";
             return false;
         }
         out.resize(static_cast<size_t>(len));
@@ -475,6 +566,7 @@ private:
         Cursor& c,
         GgufValueType vtype,
         uint32_t depth,
+        uint64_t& total_arr_elems,
         GgufValue& out,
         std::string* err
     ) {
@@ -564,14 +656,29 @@ private:
                     if (err) *err = "Truncated GGUF array header";
                     return false;
                 }
-                if (count > kMaxArrayLen) {
+                const auto elem_type = static_cast<GgufValueType>(elem_type_raw);
+                uint64_t min_elem_bytes = 0u;
+                if (!gguf_min_value_bytes(elem_type, min_elem_bytes)) {
+                    if (err) *err = "Unknown GGUF array element type: " + std::to_string(elem_type_raw);
+                    return false;
+                }
+                if (count > kMaxArrayLen || count > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
                     if (err) *err = "GGUF array length exceeds safety limit";
                     return false;
                 }
-                out.array_elem_type = static_cast<GgufValueType>(elem_type_raw);
+                if (count > c.remaining() / min_elem_bytes) {
+                    if (err) *err = "GGUF array length exceeds remaining file bytes";
+                    return false;
+                }
+                if (count > kMaxTotalArrayElems - std::min<uint64_t>(total_arr_elems, kMaxTotalArrayElems)) {
+                    if (err) *err = "GGUF cumulative array elements exceed safety limit";
+                    return false;
+                }
+                total_arr_elems += count;
+                out.array_elem_type = elem_type;
                 out.arr.resize(static_cast<size_t>(count));
                 for (uint64_t i = 0; i < count; ++i) {
-                    if (!read_gguf_value(c, out.array_elem_type, depth + 1u, out.arr[static_cast<size_t>(i)], err)) {
+                    if (!read_gguf_value(c, out.array_elem_type, depth + 1u, total_arr_elems, out.arr[static_cast<size_t>(i)], err)) {
                         if (err && err->empty()) *err = "Invalid or truncated GGUF array element";
                         return false;
                     }
@@ -605,7 +712,13 @@ private:
             if (err) *err = "GGUF header counts exceed safety limit";
             return false;
         }
+        // Minimum encoded entry sizes: KV >= 8(key_len)+4(type)+1(val)=13B, tensor >= 8+4+4+8=24B.
+        if (n_kv > cur.remaining() / 13u || n_tensors > cur.remaining() / 24u) {
+            if (err) *err = "GGUF header counts exceed remaining file bytes";
+            return false;
+        }
 
+        uint64_t total_arr_elems = 0u;
         metadata_.reserve(static_cast<size_t>(std::min<uint64_t>(n_kv, 65536u)));
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key;
@@ -616,7 +729,7 @@ private:
                 return false;
             }
             GgufValue val;
-            if (!read_gguf_value(cur, static_cast<GgufValueType>(vtype_raw), 0u, val, err)) {
+            if (!read_gguf_value(cur, static_cast<GgufValueType>(vtype_raw), 0u, total_arr_elems, val, err)) {
                 if (err && err->empty()) *err = "Failed to parse GGUF KV value for key: " + key;
                 return false;
             }
@@ -626,7 +739,7 @@ private:
         alignment_ = kDefaultAlignment;
         if (const GgufValue* al = find_kv("general.alignment")) {
             uint64_t a = 0;
-            if (!al->as_u64(a) || a == 0u) {
+            if (!al->as_u64(a) || a == 0u || a > kMaxAlignmentBytes || (a & (a - 1u)) != 0u) {
                 if (err) *err = "Invalid general.alignment metadata value";
                 return false;
             }
@@ -638,6 +751,10 @@ private:
         for (uint64_t i = 0; i < n_tensors; ++i) {
             GgufTensorInfo ti;
             if (!read_gguf_string(cur, ti.name, err)) return false;
+            if (tensor_index_.find(ti.name) != tensor_index_.end()) {
+                if (err) *err = "Duplicate GGUF tensor name: " + ti.name;
+                return false;
+            }
             uint32_t n_dims = 0;
             if (!read_le_u32(cur, n_dims) || n_dims > kMaxDims) {
                 if (err) *err = "Invalid GGUF tensor ndims for: " + ti.name;
@@ -676,7 +793,7 @@ private:
                 return false;
             }
             ti.byte_size = n_blocks * bb;
-            tensor_index_[ti.name] = tensors_.size();
+            tensor_index_.emplace(ti.name, tensors_.size());
             tensors_.push_back(std::move(ti));
         }
 
@@ -687,7 +804,10 @@ private:
             return false;
         }
         data_offset_ = cur.pos + pad;
-        if (data_offset_ > total_size) {
+        if (tensors_.empty()) {
+            // Metadata-only GGUF files may omit trailing alignment padding after KVs.
+            if (data_offset_ > total_size) data_offset_ = total_size;
+        } else if (data_offset_ > total_size) {
             if (err) *err = "GGUF data section offset exceeds total size";
             return false;
         }
@@ -730,33 +850,103 @@ public:
         tensor_map_.clear();
     }
 
+    static std::string resolve_shard1_path(const std::string& path_utf8) {
+        ShardPatternInfo pat;
+        if (!parse_shard_pattern(path_utf8, pat) || pat.total <= 1u || pat.idx == 1u) {
+            return {};
+        }
+        return format_shard_path(pat, 1u);
+    }
+
     bool open(const std::string& path_utf8, std::string* err = nullptr) {
         reset();
         if (path_utf8.empty()) {
             if (err) *err = "Empty GGUF path";
             return false;
         }
-        std::vector<std::string> discovered = discover_shards(path_utf8);
-        if (discovered.empty()) {
-            discovered.push_back(path_utf8);
-        }
-        shards_.reserve(discovered.size());
-        shard_paths_.reserve(discovered.size());
-        for (size_t i = 0u; i < discovered.size(); ++i) {
-            NexusGgufReader reader;
-            std::string shard_err;
-            if (!reader.open_file(discovered[i], &shard_err)) {
-                if (err) *err = "Failed to open GGUF shard '" + discovered[i] + "': " + shard_err;
-                reset();
+
+        ShardPatternInfo pat;
+        const bool is_pat = parse_shard_pattern(path_utf8, pat);
+        std::vector<std::string> discovered;
+        bool require_all_shards = false;
+
+        if (is_pat && pat.total >= 2u) {
+            if (pat.idx == 0u || pat.idx > pat.total) {
+                if (err) *err = "Invalid GGUF shard index in filename: " + path_utf8;
                 return false;
             }
-            shards_.push_back(std::move(reader));
-            shard_paths_.push_back(discovered[i]);
+            if (pat.total_len >= 4u && pat.idx_len == pat.total_len) {
+                require_all_shards = true;
+            } else if (pat.idx_len == pat.total_len) {
+                // Short patterns (e.g. -1-of-2.gguf): require full set if any sibling exists
+                // or if split.count > 1 is declared inside the file header.
+                bool any_sibling = false;
+                for (uint32_t k = 1u; k <= pat.total; ++k) {
+                    if (k == pat.idx) continue;
+                    nexus::io::NexusDirectFile probe;
+                    if (probe.open(format_shard_path(pat, k), false, nullptr)) {
+                        any_sibling = true;
+                        break;
+                    }
+                }
+                if (any_sibling) {
+                    require_all_shards = true;
+                } else {
+                    NexusGgufReader probe_reader;
+                    if (probe_reader.open_file(path_utf8, err)) {
+                        const uint32_t sc = probe_reader.get_u32("split.count", 1u);
+                        if (sc > 1u) {
+                            require_all_shards = true;
+                        } else {
+                            shards_.push_back(std::move(probe_reader));
+                            shard_paths_.push_back(path_utf8);
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            if (require_all_shards) {
+                discovered.reserve(pat.total);
+                for (uint32_t k = 1u; k <= pat.total; ++k) {
+                    discovered.push_back(format_shard_path(pat, k));
+                }
+            }
         }
+
+        if (shards_.empty()) {
+            if (discovered.empty()) {
+                discovered.push_back(path_utf8);
+            }
+            shards_.reserve(discovered.size());
+            shard_paths_.reserve(discovered.size());
+            for (size_t i = 0u; i < discovered.size(); ++i) {
+                NexusGgufReader reader;
+                std::string shard_err;
+                if (!reader.open_file(discovered[i], &shard_err)) {
+                    if (err) {
+                        *err = (require_all_shards ? "Missing or unreadable GGUF shard '" : "Failed to open GGUF shard '") +
+                               discovered[i] + "': " + shard_err;
+                    }
+                    reset();
+                    return false;
+                }
+                shards_.push_back(std::move(reader));
+                shard_paths_.push_back(discovered[i]);
+            }
+        }
+
         for (uint32_t si = 0u; si < static_cast<uint32_t>(shards_.size()); ++si) {
             const auto& tlist = shards_[si].tensors();
             for (size_t ti = 0u; ti < tlist.size(); ++ti) {
-                tensor_map_.emplace(tlist[ti].name, std::pair<uint32_t, size_t>{si, ti});
+                if (!tensor_map_.emplace(tlist[ti].name, std::pair<uint32_t, size_t>{si, ti}).second) {
+                    if (err) {
+                        *err = "Duplicate tensor '" + tlist[ti].name + "' across GGUF shards (conflict in '" +
+                               shard_paths_[si] + "')";
+                    }
+                    reset();
+                    return false;
+                }
             }
         }
         return !shards_.empty();
@@ -811,6 +1001,18 @@ public:
         return v->str;
     }
 
+    bool get_string_array(const std::string& key, std::vector<std::string>& out_vec) const {
+        return extract_string_array(find_kv(key), out_vec);
+    }
+
+    bool get_f32_array(const std::string& key, std::vector<float>& out_vec) const {
+        return extract_f32_array(find_kv(key), out_vec);
+    }
+
+    bool get_i32_array(const std::string& key, std::vector<int32_t>& out_vec) const {
+        return extract_i32_array(find_kv(key), out_vec);
+    }
+
     const GgufTensorInfo* find_tensor(const std::string& name) const noexcept {
         auto it = tensor_map_.find(name);
         if (it == tensor_map_.end()) return nullptr;
@@ -846,55 +1048,103 @@ public:
     }
 
 private:
+    struct ShardPatternInfo {
+        std::string prefix;
+        std::string total_str;
+        std::string ext;
+        uint32_t idx = 0u;
+        uint32_t total = 0u;
+        size_t idx_len = 0u;
+        size_t total_len = 0u;
+    };
+
     static bool is_digits(const std::string& s, size_t pos, size_t len) noexcept {
-        if (pos + len > s.size()) return false;
+        if (pos > s.size() || len > s.size() - pos) return false;
         for (size_t i = 0u; i < len; ++i) {
             const char c = s[pos + i];
             if (c < '0' || c > '9') return false;
         }
+        return len > 0u;
+    }
+
+    static bool parse_u32_decimal(const std::string& s, size_t pos, size_t len, uint32_t& out) noexcept {
+        if (!is_digits(s, pos, len)) return false;
+        uint64_t acc = 0u;
+        for (size_t i = 0u; i < len; ++i) {
+            acc = acc * 10u + static_cast<uint64_t>(s[pos + i] - '0');
+            if (acc > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) return false;
+        }
+        out = static_cast<uint32_t>(acc);
         return true;
     }
 
-    static std::vector<std::string> discover_shards(const std::string& path_utf8) {
-        std::vector<std::string> out;
-        // Match suffix "*-NNNNN-of-MMMMM.gguf" (pure string scan, zero <regex> bloat).
+    static bool eq_ascii_ci(const std::string& s, size_t pos, const char* lit, size_t len) noexcept {
+        if (pos > s.size() || len > s.size() - pos) return false;
+        for (size_t i = 0u; i < len; ++i) {
+            char a = s[pos + i];
+            char b = lit[i];
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+            if (a != b) return false;
+        }
+        return true;
+    }
+
+    static std::string format_shard_path(const ShardPatternInfo& pat, uint32_t shard_1based) {
+        std::string ks = std::to_string(shard_1based);
+        if (ks.size() < pat.total_len) ks.insert(0u, pat.total_len - ks.size(), '0');
+        std::string out;
+        out.reserve(pat.prefix.size() + ks.size() + 4u + pat.total_str.size() + pat.ext.size());
+        out.append(pat.prefix);
+        out.append(ks);
+        out.append("-of-", 4u);
+        out.append(pat.total_str);
+        out.append(pat.ext);
+        return out;
+    }
+
+    static bool parse_shard_pattern(const std::string& path_utf8, ShardPatternInfo& out) {
+        // Match basename suffix "[*-]NNNNN-of-MMMMM.gguf" (pure string scan, zero <regex> bloat).
         static constexpr const char kExt[] = ".gguf";
         static constexpr size_t kExtLen = 5u;
         static constexpr const char kOf[] = "-of-";
         static constexpr size_t kOfLen = 4u;
-        if (path_utf8.size() < 20u) return out;
-        if (path_utf8.compare(path_utf8.size() - kExtLen, kExtLen, kExt) != 0) return out;
+        const size_t dir_end = path_utf8.find_last_of("/\\");
+        const size_t base_start = (dir_end == std::string::npos) ? 0u : (dir_end + 1u);
+        if (path_utf8.size() < base_start + 11u) return false;
+        if (!eq_ascii_ci(path_utf8, path_utf8.size() - kExtLen, kExt, kExtLen)) return false;
+
         const size_t stem_end = path_utf8.size() - kExtLen;
-        const size_t of_pos = path_utf8.rfind(kOf, stem_end);
-        if (of_pos == std::string::npos || of_pos == 0u) return out;
+        if (stem_end <= base_start + kOfLen) return false;
+        const size_t of_pos = path_utf8.rfind(kOf, stem_end - 1u);
+        if (of_pos == std::string::npos || of_pos <= base_start) return false;
+
         const size_t total_pos = of_pos + kOfLen;
         const size_t total_len = stem_end - total_pos;
-        if (total_len < 1u || total_len > 6u || !is_digits(path_utf8, total_pos, total_len)) return out;
-        const size_t dash_pos = path_utf8.rfind('-', of_pos - 1u);
-        if (dash_pos == std::string::npos || dash_pos + 1u >= of_pos) return out;
-        const size_t idx_pos = dash_pos + 1u;
-        const size_t idx_len = of_pos - idx_pos;
-        if (idx_len < 1u || idx_len > 6u || !is_digits(path_utf8, idx_pos, idx_len)) return out;
+        if (total_len < 1u || total_len > 6u || !is_digits(path_utf8, total_pos, total_len)) return false;
 
-        const uint32_t total = static_cast<uint32_t>(std::stoul(path_utf8.substr(total_pos, total_len)));
-        if (total == 0u || total > 4096u) return out;
-        const std::string prefix = path_utf8.substr(0u, dash_pos + 1u);
-        const std::string total_str = path_utf8.substr(total_pos, total_len);
-        const size_t pad_w = total_len;
-        out.reserve(total);
-        for (uint32_t k = 1u; k <= total; ++k) {
-            std::string ks = std::to_string(k);
-            if (ks.size() < pad_w) ks.insert(0u, pad_w - ks.size(), '0');
-            std::string cand = prefix + ks + "-of-" + total_str + ".gguf";
-            nexus::io::NexusDirectFile probe;
-            if (!probe.open(cand, false, nullptr)) {
-                out.clear();
-                return out;
-            }
-            probe.close();
-            out.push_back(std::move(cand));
+        const size_t dash_pos = path_utf8.rfind('-', of_pos - 1u);
+        const size_t idx_pos = (dash_pos == std::string::npos || dash_pos < base_start) ? base_start : (dash_pos + 1u);
+        if (idx_pos >= of_pos) return false;
+        const size_t idx_len = of_pos - idx_pos;
+        if (idx_len < 1u || idx_len > 6u || !is_digits(path_utf8, idx_pos, idx_len)) return false;
+
+        uint32_t idx_val = 0u;
+        uint32_t total_val = 0u;
+        if (!parse_u32_decimal(path_utf8, idx_pos, idx_len, idx_val) ||
+            !parse_u32_decimal(path_utf8, total_pos, total_len, total_val)) {
+            return false;
         }
-        return out;
+        if (total_val == 0u || total_val > 4096u) return false;
+
+        out.prefix = path_utf8.substr(0u, idx_pos);
+        out.total_str = path_utf8.substr(total_pos, total_len);
+        out.ext = path_utf8.substr(stem_end, kExtLen);
+        out.idx = idx_val;
+        out.total = total_val;
+        out.idx_len = idx_len;
+        out.total_len = total_len;
+        return true;
     }
 
     std::vector<NexusGgufReader> shards_;

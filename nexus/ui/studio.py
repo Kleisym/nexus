@@ -969,7 +969,7 @@ details.think-box pre {{
   <section id="tab-ceiling" class="tab-panel" role="tabpanel">
     <div class="card">
       <div class="card-head">
-        <span class="card-title">NEXUS v50.0 APEX &mdash; Live 12-Proof Ceiling-Breaker Lab</span>
+        <span class="card-title">NEXUS v51.0 INFINITY &mdash; Live 14-Proof Ceiling-Breaker Lab</span>
         <span class="pill" id="cb-verdict-pill">ready</span>
       </div>
       <div class="row-end">
@@ -981,10 +981,35 @@ details.think-box pre {{
           <span>Quick mode (&lt;1s target)</span>
         </label>
         <button type="button" class="btn" id="btn-run-selected">Run Selected</button>
-        <button type="button" class="btn primary" id="btn-run-refutation">Run All 12</button>
+        <button type="button" class="btn primary" id="btn-run-refutation">Run All 14</button>
       </div>
       <div class="row mt-14" id="cb-proof-checks"></div>
-      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 12 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, and Disk-KV 1M &amp; Zero-OOM GPU Stream proofs.</div>
+      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 14 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, and Demand-Paged 3D MoE &amp; OpenCL Part41 proofs.</div>
+    </div>
+
+    <div class="card mt-14">
+      <div class="card-head">
+        <span class="card-title">Multi-Format Oversize Auto-Tuner &amp; Streaming Tiering</span>
+        <span class="pill" id="at-format-pill">idle</span>
+      </div>
+      <div class="row-end">
+        <label class="fld" style="flex:1; min-width:220px;">Model Path (.gguf, .safetensors, HF dir, .onnx, .pt, .nxls/.nxar)
+          <input type="text" id="at-model-path" placeholder="path/to/model.gguf or hf_model_dir">
+        </label>
+        <label class="fld">RAM MiB (opt)
+          <input type="number" id="at-ram-mb" min="0" step="256" placeholder="auto" style="width:110px;">
+        </label>
+        <label class="fld">VRAM MiB (opt)
+          <input type="number" id="at-vram-mb" min="0" step="256" placeholder="auto" style="width:110px;">
+        </label>
+        <label class="fld">Disk Dir (opt)
+          <input type="text" id="at-disk-dir" placeholder="auto" style="width:150px;">
+        </label>
+        <button type="button" class="btn primary" id="btn-run-auto-plan">Plan Tiering</button>
+      </div>
+      <div class="status-bar mt-14" id="at-status">Enter a local model path or directory to compute hardware-matched VRAM/RAM/disk streaming placement via POST /v1/nexus/auto-plan.</div>
+      <div class="kv-list mt-14" id="at-kv"></div>
+      <pre class="code-box mt-14" id="at-json" style="display:none;">--</pre>
     </div>
 
     <div class="grid-2 mt-14">
@@ -1120,6 +1145,28 @@ details.think-box pre {{
         <div class="kpi-sub" id="cb-sub-dkv50">DISK_PAGED KV parity, spec auto-demote &amp; 4 MiB streaming GPU linear</div>
         <div class="mt-14" id="cb-chart-dkv50"></div>
         <div class="kv-list mt-14" id="cb-kv-dkv50"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">13. Direct GGUF Stream &amp; Wave KL=0</span>
+          <span class="pill" id="cb-pill-str13">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-str13">-- <span class="hint">x I/O cut</span></div>
+        <div class="kpi-sub" id="cb-sub-str13">2-shard Q5_K+IQ2_S under &lt;50% layer RAM budget, exact wave parity (KL=0)</div>
+        <div class="mt-14" id="cb-chart-str13"></div>
+        <div class="kv-list mt-14" id="cb-kv-str13"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">14. Demand-Paged 3D MoE &amp; OpenCL Part41</span>
+          <span class="pill" id="cb-pill-moe14">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-moe14">-- <span class="hint">x MoE BW cut</span></div>
+        <div class="kpi-sub" id="cb-sub-moe14">32-expert Q5_K disk MoE + Part41 IQ4_NL &amp; streaming SwiGLU zero-OOM</div>
+        <div class="mt-14" id="cb-chart-moe14"></div>
+        <div class="kv-list mt-14" id="cb-kv-moe14"></div>
       </div>
     </div>
 
@@ -2091,7 +2138,7 @@ details.think-box pre {{
 
   $("btn-refresh-vault").addEventListener("click", loadOverviewOnce);
 
-  // ---------------- Ceiling-Breaker Refutation Lab (12 Proofs) ----------------
+  // ---------------- Ceiling-Breaker Refutation Lab (14 Proofs) ----------------
   const REFUTATION_PROOFS = [
     ["e8_vs_panter_dite", "1. E8 vs Panter-Dite"],
     ["parseval_nxq_kv", "2. Parseval KV & Disk-Ctx"],
@@ -2105,6 +2152,8 @@ details.think-box pre {{
     ["gpu_resident_zero_pcie", "10. GPU-Resident Zero-PCIe"],
     ["universal_hybrid_q5k_iq2s_3dmoe_ple", "11. Universal Q5_K/IQ2_S/3D-MoE/PLE"],
     ["disk_kv_1m_and_zero_oom_gpu_stream", "12. Disk-KV 1M & Zero-OOM GPU Stream"],
+    ["oversize_direct_gguf_streaming_wave_kl0", "13. Direct GGUF Stream Wave KL=0"],
+    ["demand_paged_3d_moe_and_opencl_part41_zero_oom", "14. Demand-Paged 3D MoE & OpenCL Part41"],
   ];
   $("cb-proof-checks").replaceChildren(...REFUTATION_PROOFS.map(([id, label]) =>
     el("label", {{ class: "chk" }},
@@ -2524,6 +2573,50 @@ details.think-box pre {{
         ]);
       }}
 
+      const str13 = proofs.oversize_direct_gguf_streaming_wave_kl0;
+      if (str13) {{
+        setProofPill("cb-pill-str13", Boolean(str13.passed));
+        $("cb-kpi-str13").replaceChildren(
+          document.createTextNode(Number(str13.io_reduction_x || 0).toFixed(2) + "x "),
+          el("span", {{ class: "hint" }}, "I/O cut")
+        );
+        $("cb-sub-str13").textContent = `RAM cap=${{(Number(str13.ram_budget_ratio || 0) * 100).toFixed(1)}}% of layers | match=${{(Number(str13.exact_match_rate || 0) * 100).toFixed(1)}}% | flips=${{str13.bit_flips ?? "--"}}`;
+        renderCeilingChart("cb-chart-str13", [
+          {{ label: "AR B/tok (k=0)", value: str13.ar_bytes_per_tok, color: "#f59e0b" }},
+          {{ label: "Wave B/tok (k=8)", value: str13.wave_bytes_per_tok, color: "#34d399" }},
+        ], (v) => fmtBytes(v) + "/tok");
+        fillKv("cb-kv-str13", [
+          ["Shards / Quant", `${{str13.num_shards ?? "--"}} / ${{str13.quant_mix || "--"}}`],
+          ["Streamed / Pinned", `${{str13.streamed_layers ?? "--"}} / ${{str13.pinned_layers ?? "--"}}`],
+          ["Peak / Budget", `${{fmtBytes(str13.ram_bytes_peak_wave)}} / ${{fmtBytes(str13.ram_budget_bytes)}}`],
+          ["Wave Drafts Acc", `${{str13.draft_accepted ?? 0}} / ${{str13.draft_proposed ?? 0}}`],
+          ["Verify Waves", String(str13.verify_waves ?? "--")],
+          ["Time", Number(str13.elapsed_ms || 0).toFixed(1) + " ms"],
+        ]);
+      }}
+
+      const moe14 = proofs.demand_paged_3d_moe_and_opencl_part41_zero_oom;
+      if (moe14) {{
+        setProofPill("cb-pill-moe14", Boolean(moe14.passed));
+        $("cb-kpi-moe14").replaceChildren(
+          document.createTextNode(Number(moe14.moe_bw_reduction_x || 0).toFixed(2) + "x "),
+          el("span", {{ class: "hint" }}, "MoE BW cut")
+        );
+        $("cb-sub-moe14").textContent = `mode=${{moe14.mode || "--"}} | MoE err=${{Number(moe14.moe_max_abs_err || 0).toExponential(1)}} | SwiGLU err=${{Number(moe14.ffn_swiglu_max_err || 0).toExponential(1)}}`;
+        renderCeilingChart("cb-chart-moe14", [
+          {{ label: "Full Layer Equiv", value: moe14.moe_full_layer_equiv_bytes, color: "#64748b" }},
+          {{ label: "Demand-Paged Read", value: moe14.moe_disk_bytes_read, color: "#22d3ee" }},
+        ], (v) => fmtBytes(v));
+        fillKv("cb-kv-moe14", [
+          ["Mode", moe14.mode || "--"],
+          ["32E Q5_K MoE", `${{String(Boolean(moe14.moe_32e_q5k_ok))}} (hit=${{String(Boolean(moe14.moe_cache_hit_ok))}})`],
+          ["MoE Peak / Budget", `${{fmtBytes(moe14.moe_ram_bytes_peak)}} / ${{fmtBytes(moe14.moe_ram_budget_bytes)}}`],
+          ["IQ4_NL Lin rc/err", `${{moe14.iq4_nl_lin_rc ?? "--"}} / ${{Number(moe14.iq4_nl_lin_max_err || 0).toExponential(2)}}`],
+          ["SwiGLU rc/err", `${{moe14.ffn_swiglu_rc ?? "--"}} / ${{Number(moe14.ffn_swiglu_max_err || 0).toExponential(2)}}`],
+          ["Spill / VRAM After", `${{moe14.gpu_max_spill ?? "--"}} B / ${{moe14.vram_after_mb ?? "--"}} MiB`],
+        ]);
+      }}
+
       vp.classList.remove("warn", "ok", "danger");
       if (data.all_passed) {{
         vp.classList.add("ok");
@@ -2546,6 +2639,72 @@ details.think-box pre {{
   }}
   $("btn-run-refutation").addEventListener("click", () => runRefutationLab(true));
   $("btn-run-selected").addEventListener("click", () => runRefutationLab(false));
+
+  async function runAutoPlan() {{
+    const modelPath = $("at-model-path").value.trim();
+    if (!modelPath) {{
+      setStatus("at-status", "Enter a local model path or HF directory first.", "err");
+      return;
+    }}
+    const payload = {{ model_path: modelPath }};
+    const ramRaw = $("at-ram-mb").value.trim();
+    const vramRaw = $("at-vram-mb").value.trim();
+    const diskRaw = $("at-disk-dir").value.trim();
+    if (ramRaw) payload.ram_mb = Number(ramRaw);
+    if (vramRaw) payload.vram_mb = Number(vramRaw);
+    if (diskRaw) payload.disk_dir = diskRaw;
+
+    $("btn-run-auto-plan").disabled = true;
+    const fp = $("at-format-pill");
+    fp.classList.remove("ok", "danger", "warn");
+    fp.classList.add("warn");
+    fp.textContent = "planning...";
+    setStatus("at-status", "Computing multi-format hardware tier plan via /v1/nexus/auto-plan...");
+    try {{
+      const resp = await apiFetch("/v1/nexus/auto-plan", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload),
+      }});
+      const data = await resp.json();
+      if (!resp.ok) {{
+        fp.classList.remove("warn");
+        fp.classList.add("danger");
+        fp.textContent = "error";
+        $("at-kv").replaceChildren();
+        $("at-json").style.display = "none";
+        setStatus("at-status", "Auto-plan failed (" + resp.status + "): " + ((data.error && data.error.message) || JSON.stringify(data)), "err");
+        return;
+      }}
+      fp.classList.remove("warn");
+      fp.classList.add("ok");
+      fp.textContent = String(data.format || data.model_format || "planned");
+      const kvRows = [
+        ["Model Format", data.format || "--"],
+        ["Total Bytes", data.total_model_bytes !== undefined ? fmtBytes(data.total_model_bytes) : "--"],
+        ["Use Streaming", String(data.use_streaming ?? "--")],
+        ["KV Mode", data.kv_mode || "--"],
+        ["VRAM / RAM / Disk", `${{data.vram_layers ?? "--"}} / ${{data.ram_layers ?? "--"}} / ${{data.disk_layers ?? "--"}} layers`],
+        ["Est Peak RAM", data.estimated_peak_ram_mb !== undefined ? Number(data.estimated_peak_ram_mb).toFixed(1) + " MiB" : "--"],
+        ["Est Peak VRAM", data.estimated_peak_vram_mb !== undefined ? Number(data.estimated_peak_vram_mb).toFixed(1) + " MiB" : "--"],
+        ["Ring / Head Tile", `${{data.recommended_ring_slots ?? "--"}} slots / ${{data.recommended_head_tile_rows ?? 0}} rows`],
+        ["MoE Demand-Paged", `${{String(Boolean(data.moe_demand_paged))}} (${{Number(data.moe_expert_cache_mb || 0).toFixed(1)}} MiB)`],
+        ["Strategy", data.strategy_summary || "--"],
+      ];
+      fillKv("at-kv", kvRows);
+      $("at-json").textContent = JSON.stringify(data, null, 2);
+      $("at-json").style.display = "block";
+      setStatus("at-status", `Tier plan ready for ${{data.model_path || modelPath}}.`, "ok");
+    }} catch (err) {{
+      fp.classList.remove("warn");
+      fp.classList.add("danger");
+      fp.textContent = "error";
+      setStatus("at-status", "Auto-plan request error: " + err.message, "err");
+    }} finally {{
+      $("btn-run-auto-plan").disabled = false;
+    }}
+  }}
+  $("btn-run-auto-plan").addEventListener("click", runAutoPlan);
 
   // ---------------- Header actions & Auth Modal ----------------
   $("sse-toggle").addEventListener("click", () => {{

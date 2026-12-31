@@ -66,6 +66,7 @@ from .native_ffi import (
     NEXUS_TOK_MODE_UNIGRAM,
     NativeDenseRuntime,
     NativeHybridRuntime,
+    NativeStreamingRuntime,
     NativeTokenizer,
     NexusMatrix,
     NxqMatrix,
@@ -1627,6 +1628,106 @@ class NexusEngine:
             max_seq_len=max_seq_len,
             ple_ram_budget_bytes=ple_ram_budget_bytes,
         )
+
+    @classmethod
+    def load_streaming_gguf(
+        cls,
+        path: str | os.PathLike[str],
+        *,
+        max_seq_len: int = 4096,
+        ram_budget_bytes: int = 0,
+        kv_mode: str | int = "disk_paged",
+        kv_disk_dir: Optional[str | os.PathLike[str]] = None,
+        ring_slots: int = 2,
+        head_tile_rows: int = 0,
+        enable_ngram_draft: bool = True,
+    ) -> NativeStreamingRuntime:
+        """Open a single or multi-shard GGUF directly in bounded-RAM `NativeStreamingRuntime`."""
+        if isinstance(kv_mode, str):
+            kv_map = {
+                "fp32": NEXUS_RT_KV_FP32,
+                "fp32_exact": NEXUS_RT_KV_FP32,
+                "nxq4_parseval": 1,
+                "nxq2_e8_parseval": 2,
+                "disk_paged": NEXUS_RT_KV_DISK_PAGED,
+            }
+            eff_kv = kv_map.get(kv_mode.strip().lower(), NEXUS_RT_KV_DISK_PAGED)
+        else:
+            eff_kv = int(kv_mode)
+        return NativeStreamingRuntime.open_gguf(
+            path,
+            max_seq_len=max_seq_len,
+            ring_slots=ring_slots,
+            kv_mode=eff_kv,
+            ram_budget_bytes=ram_budget_bytes,
+            kv_disk_dir=kv_disk_dir,
+            head_tile_rows=head_tile_rows,
+            enable_ngram_draft=enable_ngram_draft,
+        )
+
+    @classmethod
+    def auto_plan(
+        cls,
+        model_path: str | os.PathLike[str],
+        *,
+        ram_mb: Optional[float] = None,
+        vram_mb: Optional[float] = None,
+        disk_dir: Optional[str | os.PathLike[str]] = None,
+    ) -> Any:
+        """Inspect any supported model checkpoint and compute a hardware tier plan."""
+        from .core.auto_tuner import HardwareBudget, UniversalHardwareAutoTuner
+
+        budget = HardwareBudget.detect(ram_mb=ram_mb, vram_mb=vram_mb, disk_dir=disk_dir)
+        return UniversalHardwareAutoTuner.plan(model_path, budget=budget)
+
+    @classmethod
+    def load_any_format(
+        cls,
+        model_path: str | os.PathLike[str],
+        *,
+        ram_mb: Optional[float] = None,
+        vram_mb: Optional[float] = None,
+        kv_mode: str = "auto",
+        max_seq_len: int = 2048,
+    ) -> Any:
+        """Route any model format (`.gguf`, `.safetensors`, HF dir, `.onnx`, `.pt`, `.nxls`) automatically."""
+        from .core.auto_tuner import HardwareBudget, UniversalHardwareAutoTuner
+        from .core.universal_loader import (
+            SafetensorsStreamingRunner,
+            UniversalLazyReader,
+            inspect_model_any_format,
+        )
+
+        manifest = inspect_model_any_format(model_path)
+        budget = HardwareBudget.detect(ram_mb=ram_mb, vram_mb=vram_mb)
+        plan = UniversalHardwareAutoTuner.plan(manifest, budget=budget, max_seq_len=max_seq_len)
+        eff_kv = plan.kv_mode if kv_mode == "auto" else str(kv_mode)
+        ram_budget_bytes = max(0, int(budget.ram_mb * 1024 * 1024))
+        fmt = manifest.format
+
+        if fmt in ("gguf", "gguf_sharded"):
+            shard0 = manifest.shards[0] if manifest.shards else manifest.path
+            if plan.use_streaming:
+                return cls.load_streaming_gguf(
+                    shard0,
+                    max_seq_len=max_seq_len,
+                    ram_budget_bytes=ram_budget_bytes,
+                    kv_mode=eff_kv,
+                    ring_slots=plan.recommended_ring_slots,
+                    head_tile_rows=plan.recommended_head_tile_rows,
+                )
+            return cls.from_path(shard0, kv_mode=eff_kv)
+
+        if fmt in ("safetensors", "safetensors_sharded", "hf_dir"):
+            if plan.use_streaming or fmt == "hf_dir":
+                return SafetensorsStreamingRunner(
+                    model_path,
+                    ram_budget_bytes=ram_budget_bytes or (256 * 1024 * 1024),
+                    head_tile_rows=plan.recommended_head_tile_rows,
+                )
+            return cls.from_path(model_path, kv_mode=eff_kv)
+
+        return UniversalLazyReader(model_path)
 
     def generate_gpu_resident(
         self,

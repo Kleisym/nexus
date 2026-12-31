@@ -1,6 +1,60 @@
-# NEXUS v50.0 APEX + Nexter v6.0 OMEGA — Architecture
+# NEXUS v51.0 INFINITY + Nexter v6.0 OMEGA — Architecture
 
-**NEXUS v50.0 APEX (`nexus/_version.py`: `50.0.0`, `APEX`) extends the standalone C++20 engine (`17` base + `3` ISA = `20` unique native library TUs, `40` OpenCL parts, `Part2` SHA-256 immutable, 4 optional plugin CMake options `OFF`, `BLOCK_DESC_STRUCT=48 B`, `NXD5`, Nexter `6.0.0`) with universal structural hybrid capabilities — zero model-brand hardcoding, zero external runtime dependencies, `12-Proof` zero-CDN Refutation Lab, and `160` collected tests (verified in [`bench/results/v50_apex.json`](bench/results/v50_apex.json): `b15..b22` all `ok`, `zero_sleep=true`, `bit_flips=0`, `12/12` refutation proofs).**
+**NEXUS v51.0 INFINITY (`51.0.0`, `INFINITY`) focuses on oversized multi-format model execution on constrained hardware, strict portability/concurrency hardening, and clear modular layer boundaries across `17` base + `3` ISA = `20` unique native library TUs, `41` OpenCL parts (`Part2` SHA-256 immutable, 4 optional plugin CMake options `OFF`), `BLOCK_DESC_STRUCT=48 B`, `NXD5`, Nexter `6.0.0`, a zero-CDN `14-Proof` Refutation Lab, and `170` collected tests.**
+
+> **Honest note on scale & complexity:** Across `v32`–`v51`, NEXUS accumulated specialized kernels, storage codecs, GPU parts, and distributed mesh primitives. Users do **not** need to interact with all subsystems to run models: the codebase is strictly separated into **5 decoupled layers** behind a minimal C ABI (`native/nexus_c_api.h`) and CLI (`nexus plan`, `nexus run`, `nexus studio`, `nexus refutation`).
+
+```mermaid
+flowchart TB
+    L5["Layer 5 — UI & CLI<br/>nexus/cli.py · nexus/ui/ (zero-CDN Studio, 14-Proof Lab) · nexus/api/server.py · scripts/resource_limiter.py"]
+    L4["Layer 4 — Multi-Format Front-End<br/>universal_loader.py · auto_tuner.py · gguf_loader.py · nexus_safetensors_reader.hpp · universal_adapter.py · engine.py"]
+    L2["Layer 2 — Streaming & Memory<br/>NexusStreamingRuntime · NexusMoeDiskStreamer · AsyncLayerStreamer (NXLS4300) · disk_context/ · nexus/nexter/"]
+    L3["Layer 3 — Compute Backends<br/>omni_cloud/ OpenCL Part1..Part41 · optional CUDA/Vulkan/SYCL/mock plugins (OFF) · zero-trust LAN mesh"]
+    L1["Layer 1 — Core ABI & Kernels<br/>native/nexus_c_api.h · 17 base + 3 ISA C++20 TUs · SIMD/NEON/AVX2/VNNI/I8MM · NexusTokenizer · DegenerationGuard"]
+
+    L5 --> L4
+    L4 --> L2
+    L4 --> L3
+    L2 --> L1
+    L3 --> L1
+```
+
+### Modular Layer Boundaries
+
+| Layer | Responsibility | Key Paths & Boundaries |
+|---|---|---|
+| **1. Core ABI & Kernels** | Stable pure-C ABI, portable SIMD math, quantization (`Q4_0`–`IQ1_S`, `Q5_K`, `IQ2_S`, `IQ4_NL`, `NXQ*`, `BF16-X12`), tokenizer, FlashAttention-2, Parseval KV, ViT/HC/MoE/PLE ops, `DegenerationGuard`. Zero Python dependencies. | `native/nexus_c_api.h`, `native/nexus_*.cpp`, `native/nexus_{io_portable,gguf_reader,iq_tables}.hpp` |
+| **2. Streaming & Memory** | Bounded-RAM layer rings (`ring_slots=2..4`), demand-paged 3D MoE experts, `NXLS4300` async slabs, zero-RAM/1M-token SSD-KV (`disk_context/`), lossless `NXAR v2..v9` / `NXAR-Q` / `DELTA_BP_P5` storage (`nexus/nexter/`). | `NexusStreamingRuntime` (`nexus_runtime.cpp`), `NexusMoeDiskStreamer` (`nexus_hybrid_kernels.cpp`), `nexus_layer_streamer.cpp`, `disk_context/`, `nexus/nexter/` |
+| **3. Compute Backends** | Optional heterogeneous GPU execution (`OpenCL Part1..Part41`, zero-OOM streaming, strict Pareto `M`-split), optional zero-SDK-default plugins (`CUDA`/`Vulkan`/`SYCL`/`mock` all `OFF`), and zero-trust `Ed25519`/`BLAKE2b-128`/`NXAC` LAN cluster fabric. | `omni_cloud/`, `nexus/cloud/supercluster.py`, `nexus/cloud/{cube,worker}.py` |
+| **4. Multi-Format Front-End** | Format inspection & auto-planning (`.gguf` single/sharded, `.safetensors` single/sharded + HF dir, `.onnx` + `.onnx.data`, `.pt`/`.pth`/`.bin` `weights_only`, `.nxls`/`.nxar`), structural architecture binding (no brand names), RAM/VRAM/KV auto-tuning, and Python runtime wrappers. | `universal_loader.py`, `auto_tuner.py`, `native/nexus_safetensors_reader.hpp`, `nexus/gguf_loader.py`, `nexus/universal_adapter.py`, `nexus/engine.py`, `nexus/accelerate.py` |
+| **5. UI & CLI** | Single-command developer UX (`nexus plan`, `nexus run`, `nexus studio`, `nexus refutation`, `nexus quant-compare`), HTTP `/v1/chat/completions`, `/v1/messages`, `/v1/responses` gateway, Prometheus `/metrics`, and OS resource caps. | `nexus/cli.py`, `nexus/ui/`, `nexus/api/server.py`, `scripts/resource_limiter.py` |
+
+### v51.0 INFINITY Additions
+1. **`NexusStreamingRuntime` (`native/nexus_c_api.h`, `native/nexus_runtime.cpp`):**
+   - Streams single or multi-shard `.gguf` v2/v3 models strictly within `ram_budget_bytes` via `nexus_streaming_runtime_{open_gguf,destroy,reset,get_stats,forward_f32,generate_wave}`.
+   - `NexusStreamingConfig`: `ring_slots` (`2..4` async layer prefetch slots), `kv_mode` (defaults to `NEXUS_RT_KV_DISK_PAGED = 3`), `kv_codec_mode` (`0=fp32, 1=nxq4_parseval, 2=nxq2_e8_parseval`), `ram_budget_bytes`, `kv_ram_cache_bytes`, `kv_disk_dir_utf8`, `pinned_hot_layers`, `head_tile_rows` (tiled `lm_head` streaming), and `enable_ngram_draft` (inline RAM N-gram/SAM K4V + pinned skip drafter).
+   - `NexusStreamingStats` reports exact resident/peak RAM, pinned vs streamed layer counts, disk reads/bytes, prefetch/cache hits, and speculative verify wave counts.
+2. **`NexusMoeDiskStreamer` (`native/nexus_c_api.h`, `native/nexus_hybrid_kernels.cpp`):**
+   - Demand-paged 3D MoE expert streaming across sharded files via `nexus_moe_disk_streamer_{open,destroy,prefetch,forward_f32,stats}`.
+   - `NexusMoeDiskLayerDesc` covers split or fused `gate_up_exps` quantized experts across `NEXUS_MOE_FMT_*` (`16` formats), softmax/sigmoid routing, `routed_scaling_factor`, and optional resident shared expert; `NexusMoeDiskStats` tracks `expert_hits`/`misses`/`evictions`, `coalesced_reads`, `disk_bytes_read`, and `full_layer_equiv_bytes`.
+3. **Header-Only Zero-Dependency `native/nexus_safetensors_reader.hpp`:**
+   - Portable C++20 reader (MSVC 2022 / GCC / Clang / Android ARM64 NDK) supporting single `.safetensors` files (8-byte LE header length + JSON header + raw payload) and sharded `.safetensors.index.json` checkpoints (`weight_map` + multi-shard RAII handles), with zero exported symbols and zero `thread_local` state.
+4. **OpenCL `Part41` (`41` parts total, `Part2` SHA-256 immutable):**
+   - Adds `kNexusOpenClKernelsPart41` with raw-packed `IQ4_NL` (`qtype=20`) kernels and fused `Q5_K`/`IQ2_S` Gate+Up+SwiGLU execution (`opencl_v51_part41_iq4nl_and_fused_q5k_iq2s_zero_spill`).
+   - Adds `NexusGpuBackend::stream_ffn_swiglu_quant_host(...)` for bounded-VRAM streamed quantized FFN execution (with validated alignment, buffer sizes, and overflow guards) and `nexus_gpu_compute_tier_plan(...)` in `nexus_cloud_c_api.cpp` for automatic device/tier placement.
+5. **Multi-Format `universal_loader.py` & `auto_tuner.py`:**
+   - Unifies checkpoint discovery/inspection across `.gguf` (single/sharded), `.safetensors` (single/sharded + HF dir), `.onnx` (+ `.onnx.data`), `.pt`/`.pth`/`.bin` (`weights_only`), and `.nxls`/`.nxar`, feeding `auto_tuner.py` to compute RAM/VRAM/ring/KV placement plans for `nexus plan <model_path>` and `nexus run --ram-mb --vram-mb --stream auto --kv-mode disk_paged`.
+6. **Wave 1.5 Portability, Concurrency & Overflow Audit Fixes:**
+   - Portable `nx_bzhi_u32` bit-extract helper in `native/nexus_nexter.cpp` (eliminating non-portable BMI2 intrinsics assumptions).
+   - Hoisted `thread_local` state out of `NEXUS_API` boundary functions for safe cross-DLL / Android NDK / multi-threaded invocation.
+   - Prefetch worker drain on `reset()` to eliminate stale-slot races across back-to-back sessions.
+   - Checked byte-size overflow guards across streaming/OpenCL host staging paths, plus structural multi-architecture GGUF handling (QKV bias, QK-Norm, explicit `key_length`, tied `lm_head`, non-F32 `token_embd`).
+7. **14-Proof Studio Refutation Lab & `170`-Test Suite:**
+   - Extends `nexus refutation` to `14` live proofs and CI coverage to `170` tests; adds anonymized real-model comparison harness `bench/bench_real_models.py` ([`bench/results/v51_real_models.json`](bench/results/v51_real_models.json): `4` real checkpoints, `1.5B` BF16 Safetensors streamed at `483.1 MiB <= 512 MiB` cap, `27.3B` `16.56 GB` GGUF inspected in `5.08 s` at `441.2 MiB` RSS with `7/13/45` tier plan) and `bench/bench_universal_v51.py` ([`bench/results/v51_infinity.json`](bench/results/v51_infinity.json): `b15..b23` `9/9` `ok`, `zero_sleep=true`, `bit_flips=0`, `14/14` proofs, `b22` Pareto `auto=0.9446 ms` vs `gpu_only=0.9269 ms`, `ratio=1.0191`).
+
+### Prior v50.0 APEX Additions
+
+**NEXUS v50.0 APEX (`50.0.0`, `APEX`) extends the standalone C++20 engine (`17` base + `3` ISA = `20` unique native library TUs, `40` OpenCL parts, `Part2` SHA-256 immutable, 4 optional plugin CMake options `OFF`, `BLOCK_DESC_STRUCT=48 B`, `NXD5`, Nexter `6.0.0`) with universal structural hybrid capabilities — zero model-brand hardcoding, zero external runtime dependencies, `12-Proof` zero-CDN Refutation Lab, and `160` collected tests (verified in [`bench/results/v50_apex.json`](bench/results/v50_apex.json): `b15..b22` all `ok`, `zero_sleep=true`, `bit_flips=0`, `12/12` refutation proofs).**
 
 ### v50.0 APEX Additions
 1. **Universal `Q5_K` (`13`), `IQ2_S` (`22`), `IQ4_NL` (`20`) SIMD & Sparse `NXQ2_E8` Indexed T-MAC Fix:**

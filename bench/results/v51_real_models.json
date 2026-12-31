@@ -1,0 +1,202 @@
+{
+  "version": "51.0.0",
+  "codename": "INFINITY",
+  "anonymized": true,
+  "hardware": {
+    "cpu_isa": "x86_64-AVX2+FMA",
+    "cpu_threads": 6,
+    "gpu": "OpenCL 2.0 discrete GPU (8 GiB VRAM)"
+  },
+  "checkpoints": [
+    {
+      "anonymized": true,
+      "manifest": {
+        "structural_label": "1.5B dense BF16 SAFETENSORS",
+        "format": "safetensors",
+        "shard_count": 1,
+        "file_size_bytes": 3087467144,
+        "tensor_count": 338,
+        "inspect_ms": 2164.516,
+        "architecture": "dense",
+        "layers": 28,
+        "hidden_dim": 1536,
+        "vocab_size": 151936,
+        "quant_summary": "BF16",
+        "estimated_params_b": 1.5437
+      },
+      "tier_plan": {
+        "ok": true,
+        "planner_backend": "nexus_gpu_compute_tier_plan",
+        "vram_layers": 28,
+        "ram_layers": 0,
+        "disk_layers": 0,
+        "staging_bytes": 0,
+        "use_disk_kv": false,
+        "ram_budget_bytes": 536870912,
+        "vram_budget_bytes": 8589934592
+      },
+      "peak_rss_mb": 1321.19,
+      "nexus": {
+        "status": "ok",
+        "mode": "safetensors_streaming",
+        "load_ms": 3.777,
+        "prompt_tokens": 4,
+        "tokens_generated": 3,
+        "ttft_ms": 30149.764,
+        "prefill_tok_s": 0.133,
+        "decode_ms": 10468.991,
+        "decode_tok_s": 0.191,
+        "finite_logits": true,
+        "guard_ok": true,
+        "ram_budget_bytes": 536870912,
+        "ram_bytes_peak": 506523648,
+        "disk_bytes_read": 9262304256,
+        "disk_reads": 1029,
+        "lm_head_tiled": 3,
+        "positional_probe": {
+          "mode": "bounded_positional_stream_probe",
+          "bytes_read": 67108864,
+          "tensors_probed": 1,
+          "ram_cap_bytes": 4194304,
+          "read_elapsed_ms": 377.965,
+          "read_mb_s": 169.33,
+          "peak_rss_mb": 414.27
+        }
+      }
+    },
+    {
+      "anonymized": true,
+      "manifest": {
+        "structural_label": "4.6B dense Q6_K GGUF",
+        "format": "gguf",
+        "shard_count": 1,
+        "file_size_bytes": 3349516256,
+        "tensor_count": 541,
+        "inspect_ms": 3006.682,
+        "architecture": "dense",
+        "layers": 35,
+        "hidden_dim": 1536,
+        "vocab_size": 262144,
+        "quant_summary": "Q6_K",
+        "estimated_params_b": 4.6286
+      },
+      "tier_plan": {
+        "ok": true,
+        "planner_backend": "nexus_gpu_compute_tier_plan",
+        "vram_layers": 35,
+        "ram_layers": 0,
+        "disk_layers": 0,
+        "staging_bytes": 0,
+        "use_disk_kv": false,
+        "ram_budget_bytes": 1073741824,
+        "vram_budget_bytes": 8589934592
+      },
+      "peak_rss_mb": 515.86,
+      "nexus": {
+        "status": "unsupported_arch_op",
+        "load_ms": 91.829,
+        "detail": "runtime loader returned NULL (has_moe=False, has_ssm=False, has_hc=False, quants=['F16', 'F32', 'Q4_0', 'Q6_K'])"
+      },
+      "baseline_bench": {
+        "status": "ok",
+        "exit_code": 0,
+        "elapsed_ms": 32115.02,
+        "pp_tok_s": 723.598,
+        "tg_tok_s": 23.871
+      },
+      "baseline_cli": {
+        "status": "ok",
+        "exit_code": 0,
+        "elapsed_ms": 4209.71,
+        "prompt_eval_ms": null,
+        "eval_tok_s": null,
+        "text_non_empty": true,
+        "decoded_chars": 874
+      }
+    },
+    {
+      "anonymized": true,
+      "manifest": {
+        "structural_label": "9.2B hybrid Q4_K GGUF",
+        "format": "gguf",
+        "shard_count": 1,
+        "file_size_bytes": 5780090816,
+        "tensor_count": 442,
+        "inspect_ms": 2543.461,
+        "architecture": "hybrid",
+        "layers": 33,
+        "hidden_dim": 4096,
+        "vocab_size": 248320,
+        "quant_summary": "Q4_K",
+        "estimated_params_b": 9.1971
+      },
+      "tier_plan": {
+        "ok": true,
+        "planner_backend": "nexus_gpu_compute_tier_plan",
+        "vram_layers": 33,
+        "ram_layers": 0,
+        "disk_layers": 0,
+        "staging_bytes": 0,
+        "use_disk_kv": false,
+        "ram_budget_bytes": 2147483648,
+        "vram_budget_bytes": 8589934592
+      },
+      "peak_rss_mb": 440.5,
+      "nexus": {
+        "status": "unsupported_arch_op",
+        "load_ms": 73.041,
+        "detail": "runtime loader returned NULL (has_moe=False, has_ssm=True, has_hc=False, quants=['F32', 'Q4_K', 'Q6_K'])"
+      },
+      "baseline_bench": {
+        "status": "ok",
+        "exit_code": 0,
+        "elapsed_ms": 102920.74,
+        "pp_tok_s": 86.313,
+        "tg_tok_s": 17.19
+      },
+      "baseline_cli": {
+        "status": "ok",
+        "exit_code": 0,
+        "elapsed_ms": 15460.39,
+        "prompt_eval_ms": null,
+        "eval_tok_s": null,
+        "text_non_empty": true,
+        "decoded_chars": 899
+      }
+    },
+    {
+      "anonymized": true,
+      "manifest": {
+        "structural_label": "27.3B hybrid IQ4_XS GGUF",
+        "format": "gguf",
+        "shard_count": 1,
+        "file_size_bytes": 16564259744,
+        "tensor_count": 866,
+        "inspect_ms": 5083.57,
+        "architecture": "hybrid",
+        "layers": 65,
+        "hidden_dim": 5120,
+        "vocab_size": 248320,
+        "quant_summary": "IQ4_XS",
+        "estimated_params_b": 27.3207
+      },
+      "tier_plan": {
+        "ok": true,
+        "planner_backend": "nexus_gpu_compute_tier_plan",
+        "vram_layers": 7,
+        "ram_layers": 13,
+        "disk_layers": 45,
+        "staging_bytes": 254834766,
+        "use_disk_kv": true,
+        "ram_budget_bytes": 4294967296,
+        "vram_budget_bytes": 2147483648
+      },
+      "peak_rss_mb": 441.16,
+      "nexus": {
+        "status": "unsupported_arch_op",
+        "load_ms": 72.261,
+        "detail": "runtime loader returned NULL (has_moe=False, has_ssm=True, has_hc=False, quants=['F32', 'IQ3_S', 'IQ4_NL', 'IQ4_XS', 'Q3_K', 'Q4_K', 'Q5_K', 'Q6_K', 'Q8_0'])"
+      }
+    }
+  ]
+}

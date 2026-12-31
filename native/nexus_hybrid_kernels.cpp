@@ -25,6 +25,7 @@
 #include <cstring>
 #include <limits>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -290,6 +291,60 @@ inline bool mul_u64_checked(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     return true;
 }
 
+struct ScoredIdx {
+    float score;
+    int32_t idx;
+};
+
+// File-local TLS scratch accessors (kept outside NEXUS_API bodies for Clang/LLVM-MinGW)
+static std::vector<float>& tl_hybrid_w4() noexcept {
+    static thread_local std::vector<float> buf;
+    return buf;
+}
+
+struct SparseIdxTlScratch {
+    std::vector<int32_t> mandatory;
+    std::vector<ScoredIdx> cands;
+    std::vector<int32_t> selected;
+};
+static SparseIdxTlScratch& tl_sparse_idx_scratch() noexcept {
+    static thread_local SparseIdxTlScratch s;
+    return s;
+}
+
+static std::vector<float>& tl_hc_post_tmp() noexcept {
+    static thread_local std::vector<float> buf;
+    return buf;
+}
+
+struct DeltaNetTlScratch {
+    std::vector<float> proj;
+    std::vector<float> ynorm;
+    std::vector<float> q, k, v, u, w, y;
+};
+static DeltaNetTlScratch& tl_deltanet_scratch() noexcept {
+    static thread_local DeltaNetTlScratch s;
+    return s;
+}
+
+struct MoeFfnTlScratch {
+    std::vector<float> probs;
+    std::vector<ScoredIdx> cands;
+    std::vector<uint32_t> tok_offsets;
+    std::vector<uint32_t> tok_counts;
+    std::vector<uint32_t> tok_ids;
+    std::vector<float> tok_wts;
+    std::vector<uint32_t> exp_cursor;
+    std::vector<int32_t> top_idx;
+    std::vector<float> top_w;
+    std::vector<float> hmid;
+    std::vector<float> ye;
+};
+static MoeFfnTlScratch& tl_moe_ffn_scratch() noexcept {
+    static thread_local MoeFfnTlScratch s;
+    return s;
+}
+
 template <bool IsBf16>
 inline int32_t gemm_nt_f16_or_bf16_hybrid(
     const float* x, uint32_t M, uint32_t K,
@@ -303,17 +358,17 @@ inline int32_t gemm_nt_f16_or_bf16_hybrid(
         }
     };
     auto run_rows = [x, M, K, w, N, y, &err, decode_row](uint32_t n_beg, uint32_t n_end) {
-        thread_local std::vector<float> tl_w4;
+        std::vector<float>& w4 = tl_hybrid_w4();
         const size_t need = static_cast<size_t>(4u) * K;
-        if (tl_w4.size() < need) {
+        if (w4.size() < need) {
             try {
-                tl_w4.resize(need);
+                w4.resize(need);
             } catch (...) {
                 err.store(NEXUS_HYBRID_ERR_OOM, std::memory_order_relaxed);
                 return;
             }
         }
-        float* w0 = tl_w4.data();
+        float* w0 = w4.data();
         float* w1 = w0 + K;
         float* w2 = w1 + K;
         float* w3 = w2 + K;
@@ -502,11 +557,6 @@ static constexpr int8_t kIq4NlLut[16] = {
        1,   13,  25,  38,  53,  69,  89, 113
 };
 
-struct ScoredIdx {
-    float score;
-    int32_t idx;
-};
-
 } // anonymous namespace
 
 struct NexusPleReader {
@@ -681,12 +731,13 @@ NEXUS_API int32_t nexus_sparse_indexer_topk_f32(
     }
     const size_t hd = static_cast<size_t>(n_idx_heads) * idx_dim;
 
+    std::atomic<int32_t> oom_err{NEXUS_HYBRID_OK};
     auto run_q = [&](uint32_t q_beg, uint32_t q_end) noexcept {
-        // thread_local reusable scratch (zero per-call malloc!)
-        thread_local std::vector<int32_t> tl_mandatory;
-        thread_local std::vector<ScoredIdx> tl_cands;
-        thread_local std::vector<int32_t> tl_selected;
-
+        SparseIdxTlScratch& tls = tl_sparse_idx_scratch();
+        std::vector<int32_t>& tl_mandatory = tls.mandatory;
+        std::vector<ScoredIdx>& tl_cands = tls.cands;
+        std::vector<int32_t>& tl_selected = tls.selected;
+        try {
         for (uint32_t q = q_beg; q < q_end; ++q) {
             const int64_t q_pos = q_pos_or_null
                 ? q_pos_or_null[q]
@@ -788,6 +839,9 @@ NEXUS_API int32_t nexus_sparse_indexer_topk_f32(
             std::memcpy(dst, tl_selected.data(), static_cast<size_t>(cnt) * sizeof(int32_t));
             out_counts[q] = cnt;
         }
+        } catch (...) {
+            oom_err.store(NEXUS_HYBRID_ERR_OOM, std::memory_order_relaxed);
+        }
     };
 
     auto& pool = nexus::io::nexus_global_spin_pool();
@@ -797,7 +851,7 @@ NEXUS_API int32_t nexus_sparse_indexer_topk_f32(
     } else {
         run_q(0u, n_q);
     }
-    return NEXUS_HYBRID_OK;
+    return oom_err.load(std::memory_order_relaxed);
 }
 
 /* ============================================================================
@@ -1301,10 +1355,16 @@ NEXUS_API int32_t nexus_hc_post_mix_mean_f32(
     const size_t cd = static_cast<size_t>(C) * D;
     const float inv_c = 1.0f / static_cast<float>(C);
 
+    std::atomic<int32_t> oom_err{NEXUS_HYBRID_OK};
     auto run_t = [&](uint32_t t_beg, uint32_t t_end) noexcept {
-        thread_local std::vector<float> tl_tmp;
+        std::vector<float>& tl_tmp = tl_hc_post_tmp();
         if (in_place && tl_tmp.size() < cd) {
-            tl_tmp.resize(cd);
+            try {
+                tl_tmp.resize(cd);
+            } catch (...) {
+                oom_err.store(NEXUS_HYBRID_ERR_OOM, std::memory_order_relaxed);
+                return;
+            }
         }
         for (uint32_t t = t_beg; t < t_end; ++t) {
             const float* s_t = streams_tcd + static_cast<size_t>(t) * cd;
@@ -1380,7 +1440,7 @@ NEXUS_API int32_t nexus_hc_post_mix_mean_f32(
     } else {
         run_t(0u, T);
     }
-    return NEXUS_HYBRID_OK;
+    return oom_err.load(std::memory_order_relaxed);
 }
 
 NEXUS_API int32_t nexus_deltanet_forward_f32(
@@ -1422,8 +1482,9 @@ NEXUS_API int32_t nexus_deltanet_forward_f32(
     const size_t s4 = s3 + num_heads;
     const size_t head_s_elems = static_cast<size_t>(d_k) * static_cast<size_t>(d_v);
 
-    thread_local std::vector<float> tl_proj;
-    thread_local std::vector<float> tl_ynorm;
+    DeltaNetTlScratch& dn_tl = tl_deltanet_scratch();
+    std::vector<float>& tl_proj = dn_tl.proj;
+    std::vector<float>& tl_ynorm = dn_tl.ynorm;
     try {
         tl_proj.resize(static_cast<size_t>(T) * fused_rows);
         tl_ynorm.resize(static_cast<size_t>(T) * v_dim);
@@ -1439,14 +1500,26 @@ NEXUS_API int32_t nexus_deltanet_forward_f32(
     float* const proj_ptr = tl_proj.data();
     float* const ynorm_ptr = tl_ynorm.data();
 
+    std::atomic<int32_t> oom_err{NEXUS_HYBRID_OK};
     auto run_head = [&](uint32_t h_beg, uint32_t h_end) noexcept {
-        thread_local std::vector<float> tl_q, tl_k, tl_v, tl_u, tl_w, tl_y;
-        if (tl_q.size() < d_k) tl_q.resize(d_k);
-        if (tl_k.size() < d_k) tl_k.resize(d_k);
-        if (tl_v.size() < d_v) tl_v.resize(d_v);
-        if (tl_u.size() < d_v) tl_u.resize(d_v);
-        if (tl_w.size() < d_v) tl_w.resize(d_v);
-        if (tl_y.size() < d_v) tl_y.resize(d_v);
+        DeltaNetTlScratch& h_tl = tl_deltanet_scratch();
+        std::vector<float>& tl_q = h_tl.q;
+        std::vector<float>& tl_k = h_tl.k;
+        std::vector<float>& tl_v = h_tl.v;
+        std::vector<float>& tl_u = h_tl.u;
+        std::vector<float>& tl_w = h_tl.w;
+        std::vector<float>& tl_y = h_tl.y;
+        try {
+            if (tl_q.size() < d_k) tl_q.resize(d_k);
+            if (tl_k.size() < d_k) tl_k.resize(d_k);
+            if (tl_v.size() < d_v) tl_v.resize(d_v);
+            if (tl_u.size() < d_v) tl_u.resize(d_v);
+            if (tl_w.size() < d_v) tl_w.resize(d_v);
+            if (tl_y.size() < d_v) tl_y.resize(d_v);
+        } catch (...) {
+            oom_err.store(NEXUS_HYBRID_ERR_OOM, std::memory_order_relaxed);
+            return;
+        }
 
         for (uint32_t hd = h_beg; hd < h_end; ++hd) {
             float* S_h = s_state + static_cast<size_t>(hd) * head_s_elems;
@@ -1559,6 +1632,8 @@ NEXUS_API int32_t nexus_deltanet_forward_f32(
     } else {
         run_head(0u, num_heads);
     }
+    const int32_t hrc = oom_err.load(std::memory_order_relaxed);
+    if (hrc != NEXUS_HYBRID_OK) return hrc;
 
     // 3. Output projection: [T, v_dim] @ [H, v_dim]^T -> [T, H]
     gemm_nt_f32(ynorm_ptr, T, v_dim, w_out, H, out_td, true);
@@ -1588,20 +1663,28 @@ NEXUS_API int32_t nexus_moe_ffn_f32(
         return NEXUS_HYBRID_ERR_INVALID_ARG;
     }
     const uint32_t k = std::max<uint32_t>(1u, std::min<uint32_t>(top_k, num_experts));
+    uint64_t tk64 = 0ull, th64 = 0ull;
+    if (!mul_u64_checked(static_cast<uint64_t>(T), static_cast<uint64_t>(k), tk64) ||
+        tk64 > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()) ||
+        !mul_u64_checked(static_cast<uint64_t>(T), static_cast<uint64_t>(H), th64) ||
+        th64 > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
     const size_t e_gu_stride = static_cast<size_t>(inter_dim) * H;
     const size_t e_dn_stride = static_cast<size_t>(H) * inter_dim;
 
-    thread_local std::vector<float> tl_probs;
-    thread_local std::vector<ScoredIdx> tl_cands;
-    thread_local std::vector<uint32_t> tl_tok_offsets;
-    thread_local std::vector<uint32_t> tl_tok_counts;
-    thread_local std::vector<uint32_t> tl_tok_ids;
-    thread_local std::vector<float> tl_tok_wts;
-    thread_local std::vector<uint32_t> tl_exp_cursor;
-    thread_local std::vector<int32_t> tl_top_idx;
-    thread_local std::vector<float> tl_top_w;
-    thread_local std::vector<float> tl_hmid;
-    thread_local std::vector<float> tl_ye;
+    MoeFfnTlScratch& mtl = tl_moe_ffn_scratch();
+    std::vector<float>& tl_probs = mtl.probs;
+    std::vector<ScoredIdx>& tl_cands = mtl.cands;
+    std::vector<uint32_t>& tl_tok_offsets = mtl.tok_offsets;
+    std::vector<uint32_t>& tl_tok_counts = mtl.tok_counts;
+    std::vector<uint32_t>& tl_tok_ids = mtl.tok_ids;
+    std::vector<float>& tl_tok_wts = mtl.tok_wts;
+    std::vector<uint32_t>& tl_exp_cursor = mtl.exp_cursor;
+    std::vector<int32_t>& tl_top_idx = mtl.top_idx;
+    std::vector<float>& tl_top_w = mtl.top_w;
+    std::vector<float>& tl_hmid = mtl.hmid;
+    std::vector<float>& tl_ye = mtl.ye;
 
     try {
         tl_probs.resize(num_experts);
@@ -2104,7 +2187,7 @@ NEXUS_API int32_t nexus_hc_lowrank_step_f32(
     const float inv_c = 1.0f / static_cast<float>(C);
     std::atomic<int32_t> oom_err{NEXUS_HYBRID_OK};
     auto run_post = [&](uint32_t t_beg, uint32_t t_end) {
-        thread_local std::vector<float> tl_tmp;
+        std::vector<float>& tl_tmp = tl_hc_post_tmp();
         if (in_place && tl_tmp.size() < cd) {
             try {
                 tl_tmp.resize(cd);
@@ -2272,7 +2355,16 @@ NEXUS_API int32_t nexus_moe_ffn_quant_f32(
 
     const uint32_t k = (std::max)(1u, (std::min)(desc->top_k, E));
     const float routed_scale = (desc->routed_scaling_factor > 0.0f) ? desc->routed_scaling_factor : 1.0f;
-    const size_t tk = static_cast<size_t>(T) * k;
+    uint64_t tk64 = 0ull, th64 = 0ull, te64 = 0ull;
+    if (!mul_u64_checked(static_cast<uint64_t>(T), static_cast<uint64_t>(k), tk64) ||
+        tk64 > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()) ||
+        !mul_u64_checked(static_cast<uint64_t>(T), static_cast<uint64_t>(H), th64) ||
+        th64 > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()) ||
+        !mul_u64_checked(static_cast<uint64_t>(T), static_cast<uint64_t>(E), te64) ||
+        te64 > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    const size_t tk = static_cast<size_t>(tk64);
 
     std::vector<float> logits, probs, tok_wts, top_w;
     std::vector<ScoredIdx> cands;
@@ -2563,6 +2655,832 @@ NEXUS_API int32_t nexus_ple_ngram_lookup_f32(
         }
         cursor += ord_lim;
     }
+    return NEXUS_HYBRID_OK;
+}
+
+} // extern "C"
+
+/* ============================================================================
+ * 7. NEXUS v51.0 INFINITY: Demand-Paged 3D MoE Disk Streamer
+ * ============================================================================ */
+
+namespace {
+
+struct MoeDiskCacheKey {
+    uint32_t layer_id = 0u;
+    uint32_t expert_id = 0u;
+    uint32_t role = 0u; // 0 = gate (or fused gate_up), 1 = up, 2 = down
+
+    bool operator==(const MoeDiskCacheKey& o) const noexcept {
+        return layer_id == o.layer_id && expert_id == o.expert_id && role == o.role;
+    }
+};
+
+struct MoeDiskCacheKeyHash {
+    size_t operator()(const MoeDiskCacheKey& k) const noexcept {
+        uint64_t x = (static_cast<uint64_t>(k.layer_id) << 32u) | static_cast<uint64_t>(k.expert_id);
+        x ^= static_cast<uint64_t>(k.role) * 0x9E3779B97F4A7C15ULL;
+        x += 0x9E3779B97F4A7C15ULL;
+        x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+        return static_cast<size_t>(x ^ (x >> 31u));
+    }
+};
+
+using MoeDiskBufPtr = std::shared_ptr<std::vector<uint8_t>>;
+using MoeDiskLruEntry = std::pair<MoeDiskCacheKey, MoeDiskBufPtr>;
+using MoeDiskLruList = std::list<MoeDiskLruEntry>;
+
+struct MoeDiskSliceSpec {
+    MoeDiskCacheKey key{};
+    uint32_t shard_idx = 0u;
+    uint64_t file_offset = 0ull;
+    uint64_t read_bytes = 0ull;
+    uint32_t out_slot = 0u;
+};
+
+struct MoeDiskLayerGeom {
+    uint32_t E = 0u;
+    uint32_t H = 0u;
+    uint32_t I = 0u;
+    uint32_t gate_rows = 0u;
+    bool fused = false;
+    uint64_t gate_stride = 0ull;
+    uint64_t up_stride = 0ull;
+    uint64_t down_stride = 0ull;
+    uint64_t gate_read_bytes = 0ull;
+    uint64_t up_read_bytes = 0ull;
+    uint64_t down_read_bytes = 0ull;
+    uint64_t full_layer_equiv_bytes = 0ull;
+};
+
+inline bool resolve_disk_tensor_geom(
+    int32_t qtype,
+    uint32_t rows,
+    uint32_t cols,
+    uint64_t declared_stride,
+    uint64_t& out_stride,
+    uint64_t& out_read_bytes
+) noexcept {
+    if (rows == 0u || cols == 0u) return false;
+    if (qtype == NEXUS_QTYPE_NXQ_MIX) {
+        if (declared_stride == 0ull) return false;
+        out_stride = declared_stride;
+        out_read_bytes = declared_stride;
+        return true;
+    }
+    const uint64_t rb = weight_view_row_bytes_hybrid(qtype, cols);
+    if (rb == 0ull) return false;
+    uint64_t exact_bytes = 0ull;
+    if (!mul_u64_checked(static_cast<uint64_t>(rows), rb, exact_bytes) || exact_bytes == 0ull) {
+        return false;
+    }
+    if (declared_stride != 0ull) {
+        if (declared_stride < exact_bytes) return false;
+        out_stride = declared_stride;
+    } else {
+        out_stride = exact_bytes;
+    }
+    out_read_bytes = exact_bytes;
+    return true;
+}
+
+inline bool validate_disk_layer_geom(
+    const NexusMoeDiskLayerDesc* desc,
+    size_t num_shards,
+    MoeDiskLayerGeom& g
+) noexcept {
+    if (!desc || desc->num_experts == 0u || desc->hidden_dim == 0u || desc->inter_dim == 0u) {
+        return false;
+    }
+    g.E = desc->num_experts;
+    g.H = desc->hidden_dim;
+    g.I = desc->inter_dim;
+    g.fused = (desc->fused_gate_up != 0);
+    if (g.fused && g.I > ((std::numeric_limits<uint32_t>::max)() / 2u)) {
+        return false;
+    }
+    g.gate_rows = g.fused ? (2u * g.I) : g.I;
+    if (desc->gate_shard_idx >= num_shards || desc->down_shard_idx >= num_shards) {
+        return false;
+    }
+    if (!g.fused && desc->up_shard_idx >= num_shards) {
+        return false;
+    }
+    if (!resolve_disk_tensor_geom(
+            desc->gate_qtype, g.gate_rows, g.H, desc->gate_expert_stride_bytes,
+            g.gate_stride, g.gate_read_bytes)) {
+        return false;
+    }
+    if (!resolve_disk_tensor_geom(
+            desc->down_qtype, g.H, g.I, desc->down_expert_stride_bytes,
+            g.down_stride, g.down_read_bytes)) {
+        return false;
+    }
+    uint64_t per_exp = g.gate_stride;
+    if (!g.fused) {
+        if (!resolve_disk_tensor_geom(
+                desc->up_qtype, g.I, g.H, desc->up_expert_stride_bytes,
+                g.up_stride, g.up_read_bytes)) {
+            return false;
+        }
+        if (per_exp > (std::numeric_limits<uint64_t>::max)() - g.up_stride) return false;
+        per_exp += g.up_stride;
+    } else {
+        g.up_stride = 0ull;
+        g.up_read_bytes = 0ull;
+    }
+    if (per_exp > (std::numeric_limits<uint64_t>::max)() - g.down_stride) return false;
+    per_exp += g.down_stride;
+    if (!mul_u64_checked(static_cast<uint64_t>(g.E), per_exp, g.full_layer_equiv_bytes)) {
+        return false;
+    }
+    return true;
+}
+
+inline bool append_expert_slice_specs(
+    uint32_t layer_id,
+    uint32_t expert_id,
+    const NexusMoeDiskLayerDesc* desc,
+    const MoeDiskLayerGeom& g,
+    const std::vector<nexus::io::NexusDirectFile>& shards,
+    std::vector<MoeDiskSliceSpec>& out_specs,
+    uint64_t& io_total_bytes
+) {
+    auto add_one = [&](uint32_t role, uint32_t shard_idx, uint64_t base_off,
+                       uint64_t stride, uint64_t read_bytes) -> bool {
+        if (shard_idx >= shards.size()) return false;
+        uint64_t rel = 0ull;
+        if (!mul_u64_checked(static_cast<uint64_t>(expert_id), stride, rel)) return false;
+        if (base_off > (std::numeric_limits<uint64_t>::max)() - rel) return false;
+        const uint64_t off = base_off + rel;
+        const uint64_t fsz = shards[shard_idx].file_size();
+        if (off > fsz || read_bytes > fsz - off) return false;
+        if (read_bytes > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) return false;
+        if (io_total_bytes > (std::numeric_limits<uint64_t>::max)() - read_bytes) return false;
+        io_total_bytes += read_bytes;
+        MoeDiskSliceSpec spec{};
+        spec.key = MoeDiskCacheKey{ layer_id, expert_id, role };
+        spec.shard_idx = shard_idx;
+        spec.file_offset = off;
+        spec.read_bytes = read_bytes;
+        spec.out_slot = static_cast<uint32_t>(out_specs.size());
+        out_specs.push_back(spec);
+        return true;
+    };
+    if (!add_one(0u, desc->gate_shard_idx, desc->gate_base_offset, g.gate_stride, g.gate_read_bytes)) {
+        return false;
+    }
+    if (!g.fused) {
+        if (!add_one(1u, desc->up_shard_idx, desc->up_base_offset, g.up_stride, g.up_read_bytes)) {
+            return false;
+        }
+    }
+    if (!add_one(2u, desc->down_shard_idx, desc->down_base_offset, g.down_stride, g.down_read_bytes)) {
+        return false;
+    }
+    return true;
+}
+
+} // anonymous namespace
+
+struct NexusMoeDiskStreamer {
+    std::vector<nexus::io::NexusDirectFile> shards;
+    uint64_t ram_budget_bytes = 0ull;
+
+    mutable std::mutex mu;
+    mutable MoeDiskLruList lru_list;
+    mutable std::unordered_map<MoeDiskCacheKey, MoeDiskLruList::iterator, MoeDiskCacheKeyHash> lru_map;
+    mutable uint64_t ram_bytes_current = 0ull;
+    mutable uint64_t ram_bytes_peak = 0ull;
+    mutable uint64_t disk_bytes_read = 0ull;
+    mutable uint64_t full_layer_equiv_bytes = 0ull;
+    mutable uint64_t expert_hits = 0ull;
+    mutable uint64_t expert_misses = 0ull;
+    mutable uint64_t expert_evictions = 0ull;
+    mutable uint64_t coalesced_reads = 0ull;
+
+    void evict_for_locked(
+        uint64_t need_bytes,
+        const std::unordered_map<MoeDiskCacheKey, uint8_t, MoeDiskCacheKeyHash>* protect_keys
+    ) noexcept {
+        if (need_bytes > ram_budget_bytes) return;
+        // Pass 1: evict least-recently-used entries not protected by the active wave.
+        if (protect_keys && !protect_keys->empty()) {
+            auto it = lru_list.end();
+            while (!lru_list.empty() && ram_bytes_current > ram_budget_bytes - need_bytes && it != lru_list.begin()) {
+                --it;
+                if (protect_keys->find(it->first) != protect_keys->end()) {
+                    continue;
+                }
+                const uint64_t sz = it->second ? static_cast<uint64_t>(it->second->size()) : 0ull;
+                lru_map.erase(it->first);
+                it = lru_list.erase(it);
+                ram_bytes_current = (ram_bytes_current >= sz) ? (ram_bytes_current - sz) : 0ull;
+                ++expert_evictions;
+            }
+        }
+        // Pass 2: evict strictly from LRU tail if still above budget.
+        while (ram_bytes_current > ram_budget_bytes - need_bytes && !lru_list.empty()) {
+            const auto& back = lru_list.back();
+            const uint64_t sz = back.second ? static_cast<uint64_t>(back.second->size()) : 0ull;
+            lru_map.erase(back.first);
+            lru_list.pop_back();
+            ram_bytes_current = (ram_bytes_current >= sz) ? (ram_bytes_current - sz) : 0ull;
+            ++expert_evictions;
+        }
+    }
+
+    int32_t fetch_slices(
+        const std::vector<MoeDiskSliceSpec>& specs,
+        std::vector<MoeDiskBufPtr>& out_bufs,
+        bool count_hits
+    ) {
+        out_bufs.assign(specs.size(), MoeDiskBufPtr{});
+        if (specs.empty()) return NEXUS_HYBRID_OK;
+
+        std::vector<MoeDiskSliceSpec> misses;
+        std::unordered_map<MoeDiskCacheKey, uint8_t, MoeDiskCacheKeyHash> protect_keys;
+        try {
+            misses.reserve(specs.size());
+            protect_keys.reserve(specs.size());
+        } catch (...) {
+            return NEXUS_HYBRID_ERR_OOM;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (const auto& sp : specs) {
+                protect_keys.emplace(sp.key, 1u);
+                auto it = lru_map.find(sp.key);
+                if (it != lru_map.end() && it->second->second &&
+                    it->second->second->size() == static_cast<size_t>(sp.read_bytes)) {
+                    lru_list.splice(lru_list.begin(), lru_list, it->second);
+                    out_bufs[sp.out_slot] = it->second->second;
+                    if (count_hits) ++expert_hits;
+                } else {
+                    if (it != lru_map.end()) {
+                        const uint64_t old_sz = it->second->second ? static_cast<uint64_t>(it->second->second->size()) : 0ull;
+                        lru_list.erase(it->second);
+                        lru_map.erase(it);
+                        ram_bytes_current = (ram_bytes_current >= old_sz) ? (ram_bytes_current - old_sz) : 0ull;
+                    }
+                    misses.push_back(sp);
+                }
+            }
+        }
+
+        if (misses.empty()) return NEXUS_HYBRID_OK;
+
+        // Sort missing reads by (shard_idx, file_offset) for sequential / coalesced I/O.
+        std::sort(misses.begin(), misses.end(), [](const MoeDiskSliceSpec& a, const MoeDiskSliceSpec& b) noexcept {
+            if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
+            if (a.file_offset != b.file_offset) return a.file_offset < b.file_offset;
+            return a.out_slot < b.out_slot;
+        });
+
+        constexpr uint64_t kMaxCoalesceBytes = 16ull * 1024ull * 1024ull;
+        uint64_t bytes_read_batch = 0ull;
+        uint64_t reads_batch = 0ull;
+        std::vector<std::pair<MoeDiskSliceSpec, MoeDiskBufPtr>> loaded;
+        try {
+            loaded.reserve(misses.size());
+        } catch (...) {
+            return NEXUS_HYBRID_ERR_OOM;
+        }
+
+        std::vector<uint8_t> coalesce_tmp;
+        size_t pos = 0u;
+        while (pos < misses.size()) {
+            const uint32_t s_idx = misses[pos].shard_idx;
+            const uint64_t run_off = misses[pos].file_offset;
+            uint64_t run_end_off = run_off + misses[pos].read_bytes;
+            size_t run_end = pos + 1u;
+
+            while (run_end < misses.size()) {
+                const MoeDiskSliceSpec& nxt = misses[run_end];
+                if (nxt.shard_idx != s_idx || nxt.file_offset != run_end_off) break;
+                const uint64_t cur_len = run_end_off - run_off;
+                if (nxt.read_bytes > (std::numeric_limits<uint64_t>::max)() - cur_len) break;
+                if (cur_len + nxt.read_bytes > kMaxCoalesceBytes) break;
+                run_end_off += nxt.read_bytes;
+                ++run_end;
+            }
+
+            const uint64_t run_len = run_end_off - run_off;
+            const size_t run_count = run_end - pos;
+            if (run_count == 1u) {
+                const MoeDiskSliceSpec& sp = misses[pos];
+                MoeDiskBufPtr buf;
+                try {
+                    buf = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(sp.read_bytes));
+                } catch (...) {
+                    return NEXUS_HYBRID_ERR_OOM;
+                }
+                std::string err;
+                if (!shards[sp.shard_idx].read_at(sp.file_offset, buf->data(), buf->size(), &err)) {
+                    return NEXUS_HYBRID_ERR_IO;
+                }
+                bytes_read_batch += sp.read_bytes;
+                reads_batch += 1ull;
+                loaded.emplace_back(sp, std::move(buf));
+            } else {
+                bool did_coalesce = false;
+                if (run_len <= static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+                    try {
+                        coalesce_tmp.resize(static_cast<size_t>(run_len));
+                        did_coalesce = true;
+                    } catch (...) {
+                        did_coalesce = false;
+                    }
+                }
+                if (did_coalesce) {
+                    std::string err;
+                    if (!shards[s_idx].read_at(run_off, coalesce_tmp.data(), static_cast<size_t>(run_len), &err)) {
+                        return NEXUS_HYBRID_ERR_IO;
+                    }
+                    bytes_read_batch += run_len;
+                    reads_batch += 1ull;
+                    uint64_t rel = 0ull;
+                    for (size_t i = pos; i < run_end; ++i) {
+                        const MoeDiskSliceSpec& sp = misses[i];
+                        MoeDiskBufPtr buf;
+                        try {
+                            buf = std::make_shared<std::vector<uint8_t>>(
+                                coalesce_tmp.data() + static_cast<size_t>(rel),
+                                coalesce_tmp.data() + static_cast<size_t>(rel + sp.read_bytes));
+                        } catch (...) {
+                            return NEXUS_HYBRID_ERR_OOM;
+                        }
+                        rel += sp.read_bytes;
+                        loaded.emplace_back(sp, std::move(buf));
+                    }
+                } else {
+                    for (size_t i = pos; i < run_end; ++i) {
+                        const MoeDiskSliceSpec& sp = misses[i];
+                        MoeDiskBufPtr buf;
+                        try {
+                            buf = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(sp.read_bytes));
+                        } catch (...) {
+                            return NEXUS_HYBRID_ERR_OOM;
+                        }
+                        std::string err;
+                        if (!shards[sp.shard_idx].read_at(sp.file_offset, buf->data(), buf->size(), &err)) {
+                            return NEXUS_HYBRID_ERR_IO;
+                        }
+                        bytes_read_batch += sp.read_bytes;
+                        reads_batch += 1ull;
+                        loaded.emplace_back(sp, std::move(buf));
+                    }
+                }
+            }
+            pos = run_end;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            disk_bytes_read += bytes_read_batch;
+            coalesced_reads += reads_batch;
+            expert_misses += static_cast<uint64_t>(loaded.size());
+            for (auto& item : loaded) {
+                const MoeDiskSliceSpec& sp = item.first;
+                MoeDiskBufPtr& buf = item.second;
+                auto existing = lru_map.find(sp.key);
+                if (existing != lru_map.end()) {
+                    if (existing->second->second &&
+                        existing->second->second->size() == static_cast<size_t>(sp.read_bytes)) {
+                        lru_list.splice(lru_list.begin(), lru_list, existing->second);
+                        out_bufs[sp.out_slot] = existing->second->second;
+                        continue;
+                    }
+                    const uint64_t old_sz = existing->second->second ? static_cast<uint64_t>(existing->second->second->size()) : 0ull;
+                    lru_list.erase(existing->second);
+                    lru_map.erase(existing);
+                    ram_bytes_current = (ram_bytes_current >= old_sz) ? (ram_bytes_current - old_sz) : 0ull;
+                }
+                if (sp.read_bytes <= ram_budget_bytes) {
+                    evict_for_locked(sp.read_bytes, &protect_keys);
+                    try {
+                        lru_list.emplace_front(sp.key, buf);
+                        try {
+                            lru_map.emplace(sp.key, lru_list.begin());
+                            ram_bytes_current += sp.read_bytes;
+                            if (ram_bytes_current > ram_bytes_peak) {
+                                ram_bytes_peak = ram_bytes_current;
+                            }
+                        } catch (...) {
+                            lru_list.pop_front();
+                            throw;
+                        }
+                    } catch (...) {
+                        // Best-effort LRU insertion; caller still holds buf for execution.
+                    }
+                }
+                out_bufs[sp.out_slot] = std::move(buf);
+            }
+        }
+        return NEXUS_HYBRID_OK;
+    }
+};
+
+extern "C" {
+
+NEXUS_API NexusMoeDiskStreamer* nexus_moe_disk_streamer_open(
+    const char* const* shard_paths_utf8,
+    uint32_t num_shards,
+    uint64_t expert_ram_budget_bytes
+) {
+    if (!shard_paths_utf8 || num_shards == 0u) return nullptr;
+    auto h = std::unique_ptr<NexusMoeDiskStreamer>(new (std::nothrow) NexusMoeDiskStreamer());
+    if (!h) return nullptr;
+    h->ram_budget_bytes = expert_ram_budget_bytes;
+    try {
+        h->shards.resize(num_shards);
+    } catch (...) {
+        return nullptr;
+    }
+    for (uint32_t i = 0u; i < num_shards; ++i) {
+        if (!shard_paths_utf8[i] || shard_paths_utf8[i][0] == '\0') return nullptr;
+        std::string err;
+        if (!h->shards[i].open(std::string(shard_paths_utf8[i]), false, &err)) {
+            return nullptr;
+        }
+    }
+    return h.release();
+}
+
+NEXUS_API void nexus_moe_disk_streamer_destroy(NexusMoeDiskStreamer* h) {
+    delete h;
+}
+
+NEXUS_API int32_t nexus_moe_disk_streamer_prefetch(
+    NexusMoeDiskStreamer* h,
+    uint32_t layer_id,
+    const NexusMoeDiskLayerDesc* desc,
+    const uint32_t* expert_ids,
+    uint32_t count
+) {
+    if (!h || !desc || (count > 0u && !expert_ids)) return NEXUS_HYBRID_ERR_INVALID_ARG;
+    if (count == 0u) return NEXUS_HYBRID_OK;
+    MoeDiskLayerGeom g{};
+    if (!validate_disk_layer_geom(desc, h->shards.size(), g)) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+
+    std::vector<uint32_t> uniq_ids;
+    try {
+        uniq_ids.assign(expert_ids, expert_ids + count);
+    } catch (...) {
+        return NEXUS_HYBRID_ERR_OOM;
+    }
+    for (uint32_t eid : uniq_ids) {
+        if (eid >= g.E) return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    std::sort(uniq_ids.begin(), uniq_ids.end());
+    uniq_ids.erase(std::unique(uniq_ids.begin(), uniq_ids.end()), uniq_ids.end());
+
+    std::vector<MoeDiskSliceSpec> specs;
+    uint64_t total_bytes = 0ull;
+    try {
+        specs.reserve(uniq_ids.size() * (g.fused ? 2u : 3u));
+    } catch (...) {
+        return NEXUS_HYBRID_ERR_OOM;
+    }
+    for (uint32_t eid : uniq_ids) {
+        if (!append_expert_slice_specs(layer_id, eid, desc, g, h->shards, specs, total_bytes)) {
+            return NEXUS_HYBRID_ERR_INVALID_ARG;
+        }
+    }
+    std::vector<MoeDiskBufPtr> bufs;
+    return h->fetch_slices(specs, bufs, /*count_hits=*/false);
+}
+
+NEXUS_API int32_t nexus_moe_disk_streamer_forward_f32(
+    NexusMoeDiskStreamer* h,
+    uint32_t layer_id,
+    const NexusMoeDiskLayerDesc* desc,
+    const float* x_th,
+    uint32_t T,
+    float* out_th
+) {
+    if (!h || !desc || !x_th || !out_th || T == 0u) return NEXUS_HYBRID_ERR_INVALID_ARG;
+    MoeDiskLayerGeom g{};
+    if (!validate_disk_layer_geom(desc, h->shards.size(), g)) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    const uint32_t E = g.E;
+    const uint32_t H = g.H;
+    const uint32_t I = g.I;
+    if (!desc->w_router.data || desc->w_router.rows != E || desc->w_router.cols != H) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    const bool has_shared = (desc->shared_inter_dim > 0u &&
+                             desc->w_sh_gate.data && desc->w_sh_up.data && desc->w_sh_down.data);
+    if (has_shared) {
+        const uint32_t SI = desc->shared_inter_dim;
+        if (desc->w_sh_gate.rows != SI || desc->w_sh_gate.cols != H ||
+            desc->w_sh_up.rows != SI || desc->w_sh_up.cols != H ||
+            desc->w_sh_down.rows != H || desc->w_sh_down.cols != SI) {
+            return NEXUS_HYBRID_ERR_INVALID_ARG;
+        }
+    }
+
+    const uint32_t k = (std::max)(1u, (std::min)(desc->top_k, E));
+    const float routed_scale = (desc->routed_scaling_factor > 0.0f) ? desc->routed_scaling_factor : 1.0f;
+    uint64_t tk64 = 0ull, th64 = 0ull, te64 = 0ull;
+    if (!mul_u64_checked(static_cast<uint64_t>(T), static_cast<uint64_t>(k), tk64) ||
+        tk64 > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()) ||
+        !mul_u64_checked(static_cast<uint64_t>(T), static_cast<uint64_t>(H), th64) ||
+        th64 > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()) ||
+        !mul_u64_checked(static_cast<uint64_t>(T), static_cast<uint64_t>(E), te64) ||
+        te64 > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    const size_t tk = static_cast<size_t>(tk64);
+
+    std::vector<float> logits, probs, tok_wts, top_w, grouped_wts;
+    std::vector<ScoredIdx> cands;
+    std::vector<uint32_t> tok_counts, tok_offsets, exp_cursor, tok_ids;
+    std::vector<int32_t> top_idx;
+    try {
+        logits.resize(static_cast<size_t>(T) * E);
+        probs.resize(E);
+        cands.resize(E);
+        tok_counts.assign(E, 0u);
+        tok_offsets.resize(static_cast<size_t>(E) + 1u);
+        exp_cursor.resize(E);
+        top_idx.resize(tk);
+        top_w.resize(tk);
+        tok_ids.resize(tk);
+        tok_wts.resize(tk);
+        grouped_wts.resize(tk);
+    } catch (...) {
+        return NEXUS_HYBRID_ERR_OOM;
+    }
+
+    int32_t rc = apply_weight_view_hybrid_f32(desc->w_router, x_th, T, logits.data());
+    if (rc != NEXUS_HYBRID_OK) return rc;
+
+    auto cmp = [](const ScoredIdx& a, const ScoredIdx& b) noexcept {
+        if (a.score != b.score) return a.score > b.score;
+        return a.idx < b.idx;
+    };
+    for (uint32_t t = 0u; t < T; ++t) {
+        float* lt = logits.data() + static_cast<size_t>(t) * E;
+        if (desc->router_bias_or_null) {
+            for (uint32_t e = 0u; e < E; ++e) lt[e] += desc->router_bias_or_null[e];
+        }
+        if (desc->use_sigmoid_router != 0) {
+            for (uint32_t e = 0u; e < E; ++e) {
+                cands[e] = ScoredIdx{ sigmoid_hybrid_f32(lt[e]), static_cast<int32_t>(e) };
+            }
+        } else {
+            float max_l = -std::numeric_limits<float>::infinity();
+            for (uint32_t e = 0u; e < E; ++e) {
+                if (lt[e] > max_l) max_l = lt[e];
+            }
+            if (!std::isfinite(max_l)) max_l = 0.0f;
+            float sum_p = 0.0f;
+            for (uint32_t e = 0u; e < E; ++e) {
+                const float p = std::exp((std::max)(-60.0f, (std::min)(0.0f, lt[e] - max_l)));
+                probs[e] = p;
+                sum_p += p;
+            }
+            const float inv_p = (sum_p > 0.0f) ? (1.0f / sum_p) : (1.0f / static_cast<float>(E));
+            for (uint32_t e = 0u; e < E; ++e) {
+                cands[e] = ScoredIdx{ probs[e] * inv_p, static_cast<int32_t>(e) };
+            }
+        }
+        if (k < E) {
+            std::nth_element(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(), cmp);
+        }
+        std::sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cmp);
+        float wsum = 0.0f;
+        for (uint32_t s = 0u; s < k; ++s) {
+            top_idx[static_cast<size_t>(t) * k + s] = cands[s].idx;
+            top_w[static_cast<size_t>(t) * k + s] = cands[s].score;
+            tok_counts[static_cast<size_t>(cands[s].idx)] += 1u;
+            wsum += cands[s].score;
+        }
+        const float norm_factor = (desc->norm_topk_prob != 0 && wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
+        const float wt_scale = norm_factor * routed_scale;
+        for (uint32_t s = 0u; s < k; ++s) {
+            tok_wts[static_cast<size_t>(t) * k + s] = top_w[static_cast<size_t>(t) * k + s] * wt_scale;
+        }
+    }
+
+    tok_offsets[0] = 0u;
+    std::vector<uint32_t> active_experts;
+    try {
+        active_experts.reserve(E);
+        for (uint32_t e = 0u; e < E; ++e) {
+            tok_offsets[static_cast<size_t>(e) + 1u] = tok_offsets[e] + tok_counts[e];
+            exp_cursor[e] = tok_offsets[e];
+            if (tok_counts[e] > 0u) active_experts.push_back(e);
+        }
+    } catch (...) {
+        return NEXUS_HYBRID_ERR_OOM;
+    }
+    for (uint32_t t = 0u; t < T; ++t) {
+        for (uint32_t s = 0u; s < k; ++s) {
+            const uint32_t eid = static_cast<uint32_t>(top_idx[static_cast<size_t>(t) * k + s]);
+            const uint32_t pos = exp_cursor[eid]++;
+            tok_ids[pos] = t;
+            grouped_wts[pos] = tok_wts[static_cast<size_t>(t) * k + s];
+        }
+    }
+
+    // Build deduplicated slice list for ALL unique active experts across the wave.
+    const uint32_t slices_per_exp = g.fused ? 2u : 3u;
+    std::vector<MoeDiskSliceSpec> wave_specs;
+    uint64_t wave_total_bytes = 0ull;
+    try {
+        wave_specs.reserve(active_experts.size() * slices_per_exp);
+    } catch (...) {
+        return NEXUS_HYBRID_ERR_OOM;
+    }
+    for (uint32_t e : active_experts) {
+        if (!append_expert_slice_specs(layer_id, e, desc, g, h->shards, wave_specs, wave_total_bytes)) {
+            return NEXUS_HYBRID_ERR_INVALID_ARG;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(h->mu);
+        if (h->full_layer_equiv_bytes <= (std::numeric_limits<uint64_t>::max)() - g.full_layer_equiv_bytes) {
+            h->full_layer_equiv_bytes += g.full_layer_equiv_bytes;
+        } else {
+            h->full_layer_equiv_bytes = (std::numeric_limits<uint64_t>::max)();
+        }
+    }
+
+    std::memset(out_th, 0, static_cast<size_t>(T) * H * sizeof(float));
+
+    const bool fetch_all_at_once = (wave_total_bytes <= h->ram_budget_bytes);
+    std::vector<MoeDiskBufPtr> wave_bufs;
+    if (fetch_all_at_once) {
+        rc = h->fetch_slices(wave_specs, wave_bufs, /*count_hits=*/true);
+        if (rc != NEXUS_HYBRID_OK) return rc;
+    }
+
+    std::vector<float> x_e, gate_e, up_e, gu_e, h_e, down_e;
+    std::vector<MoeDiskSliceSpec> single_specs;
+    std::vector<MoeDiskBufPtr> single_bufs;
+
+    for (size_t ai = 0u; ai < active_experts.size(); ++ai) {
+        const uint32_t e = active_experts[ai];
+        const uint32_t beg = tok_offsets[e];
+        const uint32_t end = tok_offsets[static_cast<size_t>(e) + 1u];
+        const uint32_t m_e = end - beg;
+
+        const MoeDiskBufPtr* e_bufs = nullptr;
+        if (fetch_all_at_once) {
+            e_bufs = wave_bufs.data() + ai * slices_per_exp;
+        } else {
+            single_specs.clear();
+            uint64_t dummy_bytes = 0ull;
+            if (!append_expert_slice_specs(layer_id, e, desc, g, h->shards, single_specs, dummy_bytes)) {
+                return NEXUS_HYBRID_ERR_INVALID_ARG;
+            }
+            rc = h->fetch_slices(single_specs, single_bufs, /*count_hits=*/true);
+            if (rc != NEXUS_HYBRID_OK) return rc;
+            e_bufs = single_bufs.data();
+        }
+
+        if (!e_bufs[0] || (!g.fused && !e_bufs[1]) || !e_bufs[g.fused ? 1u : 2u]) {
+            return NEXUS_HYBRID_ERR_IO;
+        }
+        NexusWeightView wv_gate{}, wv_up{}, wv_down{};
+        wv_gate.qtype = desc->gate_qtype;
+        wv_gate.rows = g.gate_rows;
+        wv_gate.cols = H;
+        wv_gate.data = e_bufs[0]->data();
+        wv_gate.nbytes = g.gate_read_bytes;
+        wv_gate.outliers_or_null = nullptr;
+
+        if (!g.fused) {
+            wv_up.qtype = desc->up_qtype;
+            wv_up.rows = I;
+            wv_up.cols = H;
+            wv_up.data = e_bufs[1]->data();
+            wv_up.nbytes = g.up_read_bytes;
+            wv_up.outliers_or_null = nullptr;
+        }
+
+        const size_t down_slot = g.fused ? 1u : 2u;
+        wv_down.qtype = desc->down_qtype;
+        wv_down.rows = H;
+        wv_down.cols = I;
+        wv_down.data = e_bufs[down_slot]->data();
+        wv_down.nbytes = g.down_read_bytes;
+        wv_down.outliers_or_null = nullptr;
+
+        uint64_t me_h64 = 0ull, me_i64 = 0ull, me_2i64 = 0ull;
+        if (!mul_u64_checked(static_cast<uint64_t>(m_e), static_cast<uint64_t>(H), me_h64) ||
+            me_h64 > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()) ||
+            !mul_u64_checked(static_cast<uint64_t>(m_e), static_cast<uint64_t>(I), me_i64) ||
+            me_i64 > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()) ||
+            (g.fused && (!mul_u64_checked(me_i64, 2ull, me_2i64) ||
+                         me_2i64 > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())))) {
+            return NEXUS_HYBRID_ERR_INVALID_ARG;
+        }
+        try {
+            x_e.resize(static_cast<size_t>(me_h64));
+            h_e.resize(static_cast<size_t>(me_i64));
+            down_e.resize(static_cast<size_t>(me_h64));
+            if (g.fused) {
+                gu_e.resize(static_cast<size_t>(me_2i64));
+            } else {
+                gate_e.resize(static_cast<size_t>(me_i64));
+                up_e.resize(static_cast<size_t>(me_i64));
+            }
+        } catch (...) {
+            return NEXUS_HYBRID_ERR_OOM;
+        }
+
+        for (uint32_t j = 0u; j < m_e; ++j) {
+            const uint32_t t = tok_ids[beg + j];
+            std::memcpy(x_e.data() + static_cast<size_t>(j) * H,
+                        x_th + static_cast<size_t>(t) * H,
+                        static_cast<size_t>(H) * sizeof(float));
+        }
+
+        if (g.fused) {
+            rc = apply_weight_view_hybrid_f32(wv_gate, x_e.data(), m_e, gu_e.data());
+            if (rc != NEXUS_HYBRID_OK) return rc;
+            for (uint32_t j = 0u; j < m_e; ++j) {
+                const float* g_ptr = gu_e.data() + static_cast<size_t>(j) * (2u * I);
+                const float* u_ptr = g_ptr + I;
+                rc = nexus_swiglu_act_f32(g_ptr, u_ptr, I, h_e.data() + static_cast<size_t>(j) * I);
+                if (rc != 0) return rc;
+            }
+        } else {
+            rc = apply_weight_view_hybrid_f32(wv_gate, x_e.data(), m_e, gate_e.data());
+            if (rc != NEXUS_HYBRID_OK) return rc;
+            rc = apply_weight_view_hybrid_f32(wv_up, x_e.data(), m_e, up_e.data());
+            if (rc != NEXUS_HYBRID_OK) return rc;
+            rc = nexus_swiglu_act_f32(gate_e.data(), up_e.data(), static_cast<size_t>(m_e) * I, h_e.data());
+            if (rc != 0) return rc;
+        }
+
+        rc = apply_weight_view_hybrid_f32(wv_down, h_e.data(), m_e, down_e.data());
+        if (rc != NEXUS_HYBRID_OK) return rc;
+
+        for (uint32_t j = 0u; j < m_e; ++j) {
+            const uint32_t t = tok_ids[beg + j];
+            axpy_f32(out_th + static_cast<size_t>(t) * H,
+                     grouped_wts[beg + j],
+                     down_e.data() + static_cast<size_t>(j) * H,
+                     H);
+        }
+        if (!fetch_all_at_once) {
+            single_bufs.clear();
+        }
+    }
+
+    if (has_shared) {
+        const uint32_t SI = desc->shared_inter_dim;
+        try {
+            gate_e.resize(static_cast<size_t>(T) * SI);
+            up_e.resize(static_cast<size_t>(T) * SI);
+            h_e.resize(static_cast<size_t>(T) * SI);
+            down_e.resize(static_cast<size_t>(T) * H);
+        } catch (...) {
+            return NEXUS_HYBRID_ERR_OOM;
+        }
+        rc = apply_weight_view_hybrid_f32(desc->w_sh_gate, x_th, T, gate_e.data());
+        if (rc != NEXUS_HYBRID_OK) return rc;
+        rc = apply_weight_view_hybrid_f32(desc->w_sh_up, x_th, T, up_e.data());
+        if (rc != NEXUS_HYBRID_OK) return rc;
+        rc = nexus_swiglu_act_f32(gate_e.data(), up_e.data(), static_cast<size_t>(T) * SI, h_e.data());
+        if (rc != 0) return rc;
+        rc = apply_weight_view_hybrid_f32(desc->w_sh_down, h_e.data(), T, down_e.data());
+        if (rc != NEXUS_HYBRID_OK) return rc;
+        for (uint32_t t = 0u; t < T; ++t) {
+            axpy_f32(out_th + static_cast<size_t>(t) * H, 1.0f, down_e.data() + static_cast<size_t>(t) * H, H);
+        }
+    }
+
+    return NEXUS_HYBRID_OK;
+}
+
+NEXUS_API int32_t nexus_moe_disk_streamer_stats(
+    const NexusMoeDiskStreamer* h,
+    NexusMoeDiskStats* out_stats
+) {
+    if (!out_stats) return NEXUS_HYBRID_ERR_INVALID_ARG;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    if (!h) return NEXUS_HYBRID_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(h->mu);
+    out_stats->ram_budget_bytes = h->ram_budget_bytes;
+    out_stats->ram_bytes_current = h->ram_bytes_current;
+    out_stats->ram_bytes_peak = h->ram_bytes_peak;
+    out_stats->disk_bytes_read = h->disk_bytes_read;
+    out_stats->full_layer_equiv_bytes = h->full_layer_equiv_bytes;
+    out_stats->expert_hits = h->expert_hits;
+    out_stats->expert_misses = h->expert_misses;
+    out_stats->expert_evictions = h->expert_evictions;
+    out_stats->coalesced_reads = h->coalesced_reads;
     return NEXUS_HYBRID_OK;
 }
 

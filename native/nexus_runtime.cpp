@@ -25,10 +25,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <limits>
 #include <list>
@@ -36,6 +39,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -260,18 +264,85 @@ inline void rmsnorm_rows_f32(
     }
 }
 
+inline bool mul_u64_rt(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a != 0ull && b > (std::numeric_limits<uint64_t>::max)() / a) return false;
+    out = a * b;
+    return true;
+}
+
+inline bool add_u64_rt(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a > (std::numeric_limits<uint64_t>::max)() - b) return false;
+    out = a + b;
+    return true;
+}
+
+// Per-head RMSNorm in-place for layout [M, n_heads, head_dim].
+inline void rmsnorm_mhd_inplace_f32(
+    float* x, const float* w_hd_or_null, uint32_t M, uint32_t n_heads, uint32_t head_dim, float eps
+) noexcept {
+    if (!x || M == 0u || n_heads == 0u || head_dim == 0u) return;
+    const double inv_d = 1.0 / static_cast<double>(head_dim);
+    for (uint32_t m = 0u; m < M; ++m) {
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            float* r = x + (static_cast<size_t>(m) * n_heads + h) * head_dim;
+            double sum_sq = 0.0;
+            for (uint32_t d = 0u; d < head_dim; ++d) {
+                const double v = static_cast<double>(r[d]);
+                sum_sq += v * v;
+            }
+            const float inv_rms = static_cast<float>(1.0 / std::sqrt(sum_sq * inv_d + static_cast<double>(eps)));
+            if (w_hd_or_null) {
+                for (uint32_t d = 0u; d < head_dim; ++d) {
+                    r[d] = (r[d] * inv_rms) * w_hd_or_null[d];
+                }
+            } else {
+                for (uint32_t d = 0u; d < head_dim; ++d) {
+                    r[d] *= inv_rms;
+                }
+            }
+        }
+    }
+}
+
+inline void add_row_bias_f32(float* y_md, const float* bias_d, uint32_t M, uint32_t dim) noexcept {
+    if (!y_md || !bias_d || M == 0u || dim == 0u) return;
+    for (uint32_t m = 0u; m < M; ++m) {
+        axpy_f32(y_md + static_cast<size_t>(m) * dim, 1.0f, bias_d, dim);
+    }
+}
+
+// File-local TLS scratch helpers (kept outside NEXUS_API bodies for Clang/LLVM-MinGW)
+#if defined(_WIN32)
+struct RtWinEventTl {
+    HANDLE ev = nullptr;
+    RtWinEventTl() noexcept : ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    ~RtWinEventTl() noexcept { if (ev) ::CloseHandle(ev); }
+};
+static HANDLE rt_win_tls_event() noexcept {
+    static thread_local RtWinEventTl tl_ev;
+    return tl_ev.ev;
+}
+#endif
+
+static std::vector<float>& rt_gqa_tls_acc() noexcept {
+    static thread_local std::vector<float> tl_acc;
+    return tl_acc;
+}
+
 inline void build_rope_tables(
     uint32_t max_seq, uint32_t head_dim, float rope_theta,
-    std::vector<float>& cos_tbl, std::vector<float>& sin_tbl
+    std::vector<float>& cos_tbl, std::vector<float>& sin_tbl,
+    uint32_t rope_dim_in = 0u
 ) {
-    const uint32_t half = head_dim / 2u;
+    const uint32_t eff_dim = (rope_dim_in > 0u && rope_dim_in <= head_dim) ? rope_dim_in : head_dim;
+    const uint32_t half = eff_dim / 2u;
     cos_tbl.resize(static_cast<size_t>(max_seq) * half);
     sin_tbl.resize(static_cast<size_t>(max_seq) * half);
     if (half == 0u || max_seq == 0u) return;
 
     std::vector<float> inv_freq(half);
     const double d_theta = static_cast<double>(rope_theta);
-    const double inv_hd = 2.0 / static_cast<double>(head_dim);
+    const double inv_hd = 2.0 / static_cast<double>(eff_dim);
     for (uint32_t k = 0u; k < half; ++k) {
         inv_freq[k] = static_cast<float>(1.0 / std::pow(d_theta, static_cast<double>(k) * inv_hd));
     }
@@ -287,18 +358,36 @@ inline void build_rope_tables(
     }
 }
 
-// Half-split RoPE matching nexus/engine.py _apply_rope and nexus_rope_inplace_f32.
+// Supports half-split RoPE (default, matching nexus/engine.py _apply_rope and
+// nexus_rope_inplace_f32) and optional interleaved (norm) RoPE when explicitly flagged.
+// Supports optional partial RoPE via rope_dim_in <= head_dim.
 // Layout of x: [M, n_heads, head_dim].
 inline void apply_rope_mhd_inplace(
     float* x, uint32_t M, uint32_t n_heads, uint32_t head_dim,
-    uint32_t pos_offset, const float* cos_tbl, const float* sin_tbl
+    uint32_t pos_offset, const float* cos_tbl, const float* sin_tbl,
+    uint32_t rope_dim_in = 0u, bool interleaved = false
 ) noexcept {
-    const uint32_t half = head_dim / 2u;
+    const uint32_t eff_dim = (rope_dim_in > 0u && rope_dim_in <= head_dim) ? rope_dim_in : head_dim;
+    const uint32_t half = eff_dim / 2u;
     if (half == 0u) return;
     for (uint32_t m = 0u; m < M; ++m) {
         const size_t pos = static_cast<size_t>(pos_offset + m);
         const float* cv = cos_tbl + pos * half;
         const float* sv = sin_tbl + pos * half;
+        if (interleaved) {
+            for (uint32_t h = 0u; h < n_heads; ++h) {
+                float* r = x + (static_cast<size_t>(m) * n_heads + h) * head_dim;
+                for (uint32_t k = 0u; k < half; ++k) {
+                    const float x0 = r[2u * k];
+                    const float x1 = r[2u * k + 1u];
+                    const float c  = cv[k];
+                    const float s  = sv[k];
+                    r[2u * k]      = x0 * c - x1 * s;
+                    r[2u * k + 1u] = x0 * s + x1 * c;
+                }
+            }
+            continue;
+        }
         for (uint32_t h = 0u; h < n_heads; ++h) {
             float* r0 = x + (static_cast<size_t>(m) * n_heads + h) * head_dim;
             float* r1 = r0 + half;
@@ -892,6 +981,11 @@ struct DenseLayerOwned {
     OwnedWeight w_gate;
     OwnedWeight w_up;
     OwnedWeight w_down;
+    std::vector<float> q_bias;
+    std::vector<float> k_bias;
+    std::vector<float> v_bias;
+    std::vector<float> q_norm;
+    std::vector<float> k_norm;
 };
 
 struct OwnedWeight3D {
@@ -1705,21 +1799,16 @@ public:
         uint8_t* ptr = static_cast<uint8_t*>(dst);
         size_t done = 0u;
 #if defined(_WIN32)
-        struct TlEv {
-            HANDLE ev = nullptr;
-            TlEv() noexcept : ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
-            ~TlEv() noexcept { if (ev) ::CloseHandle(ev); }
-        };
-        thread_local TlEv tl_ev;
-        if (!tl_ev.ev) return false;
+        HANDLE ev = rt_win_tls_event();
+        if (!ev) return false;
         while (done < len) {
             const DWORD chunk = static_cast<DWORD>((std::min<size_t>)(len - done, 16u << 20u));
             const uint64_t pos = offset + done;
             OVERLAPPED ov{};
             ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFull);
             ov.OffsetHigh = static_cast<DWORD>(pos >> 32u);
-            ov.hEvent = tl_ev.ev;
-            ::ResetEvent(tl_ev.ev);
+            ov.hEvent = ev;
+            ::ResetEvent(ev);
             DWORD got = 0u;
             BOOL res = ::ReadFile(handle_, ptr + done, chunk, &got, &ov);
             if (!res) {
@@ -1802,7 +1891,7 @@ inline void causal_gqa_fp32(
 ) noexcept {
     const uint32_t total_jobs = M * num_heads;
     auto run_jobs = [=](uint32_t jb, uint32_t je) noexcept {
-        thread_local std::vector<float> tl_acc;
+        std::vector<float>& tl_acc = rt_gqa_tls_acc();
         if (tl_acc.size() < head_dim) tl_acc.resize(head_dim);
         for (uint32_t job = jb; job < je; ++job) {
             const uint32_t m = job / num_heads;
@@ -1893,6 +1982,13 @@ struct NexusRuntime {
 
     std::vector<float> cos_tbl;
     std::vector<float> sin_tbl;
+    uint32_t rope_dim = 0u;
+    bool rope_interleaved = false;
+
+    // Optional tied non-F32 embedding table storage (zero full-table duplication)
+    OwnedWeight emb_raw;
+    bool lm_head_tied = false;
+    std::vector<uint8_t> ws_emb_row;
 
     // Persistent KV caches (FP32 or Parseval NXQ4_H/NXQ2_E8)
     std::vector<std::vector<float>> k_cache_f32;
@@ -2656,23 +2752,64 @@ NEXUS_API NexusRuntime* nexus_runtime_load_gguf(
         if (!reader.open_file(std::string(gguf_path_utf8), nullptr)) return nullptr;
 
         const std::string arch = reader.get_str("general.architecture");
-        const auto get_u32_arch = [&](const char* suffix, uint32_t def) -> uint32_t {
+        const auto resolve_kv_key = [&](const char* suffix) -> std::string {
             if (!arch.empty()) {
                 const std::string k = arch + "." + suffix;
-                if (reader.find_kv(k)) return reader.get_u32(k, def);
+                if (reader.find_kv(k)) return k;
             }
-            return def;
+            const std::string bare(suffix);
+            if (reader.find_kv(bare)) return bare;
+            const std::string tail = std::string(".") + suffix;
+            for (const auto& kv : reader.metadata()) {
+                if (kv.first.size() > tail.size() &&
+                    kv.first.compare(kv.first.size() - tail.size(), tail.size(), tail) == 0) {
+                    return kv.first;
+                }
+            }
+            return {};
+        };
+        const auto get_u32_arch = [&](const char* suffix, uint32_t def) -> uint32_t {
+            const std::string k = resolve_kv_key(suffix);
+            return k.empty() ? def : reader.get_u32(k, def);
         };
         const auto get_f32_arch = [&](const char* suffix, float def) -> float {
-            if (!arch.empty()) {
-                const std::string k = arch + "." + suffix;
-                if (reader.find_kv(k)) return reader.get_f32(k, def);
+            const std::string k = resolve_kv_key(suffix);
+            return k.empty() ? def : reader.get_f32(k, def);
+        };
+        const auto get_rope_interleaved = [&]() -> bool {
+            const std::string k_style = resolve_kv_key("rope.style");
+            if (!k_style.empty()) {
+                const std::string sv = reader.get_str(k_style, "");
+                if (sv == "norm" || sv == "interleaved") return true;
+                if (sv == "neox" || sv == "half_split") return false;
             }
-            return def;
+            const std::string k_neox = resolve_kv_key("rope.neox");
+            if (!k_neox.empty()) {
+                const auto* v = reader.find_kv(k_neox);
+                if (v) {
+                    bool bv = true;
+                    if (v->as_bool(bv)) return !bv;
+                    uint64_t uv = 1ull;
+                    if (v->as_u64(uv)) return uv == 0ull;
+                }
+            }
+            const std::string k_norm = resolve_kv_key("rope.interleaved");
+            if (!k_norm.empty()) {
+                const auto* v = reader.find_kv(k_norm);
+                if (v) {
+                    bool bv = false;
+                    if (v->as_bool(bv)) return bv;
+                    uint64_t uv = 0ull;
+                    if (v->as_u64(uv)) return uv != 0ull;
+                }
+            }
+            return false; // default half-split (preserves Tests 1-11 bit-identically)
         };
 
         const auto* emb_info = reader.find_tensor("token_embd.weight");
-        if (!emb_info || emb_info->dims.size() != 2u || emb_info->dims[0] == 0ull || emb_info->dims[1] == 0ull) {
+        if (!emb_info || emb_info->dims.size() != 2u || emb_info->dims[0] == 0ull || emb_info->dims[1] == 0ull ||
+            emb_info->dims[0] > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)()) ||
+            emb_info->dims[1] > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
             return nullptr;
         }
         const uint32_t hidden_dim = static_cast<uint32_t>(emb_info->dims[0]);
@@ -2687,7 +2824,24 @@ NEXUS_API NexusRuntime* nexus_runtime_load_gguf(
         if (num_layers == 0u) return nullptr;
 
         auto rt = std::make_unique<NexusRuntime>();
-        if (!load_gguf_tensor_f32(reader, *emb_info, rt->embed_f32)) return nullptr;
+        const int32_t emb_qt = static_cast<int32_t>(emb_info->ggml_type);
+        const uint64_t emb_rb = weight_expected_bytes(emb_qt, 1u, hidden_dim);
+        uint64_t emb_exp = 0ull;
+        if (emb_rb == 0ull || !mul_u64_rt(static_cast<uint64_t>(vocab_size), emb_rb, emb_exp) ||
+            emb_info->byte_size < emb_exp) {
+            return nullptr;
+        }
+        if (emb_qt == 0) {
+            if (!load_gguf_tensor_f32(reader, *emb_info, rt->embed_f32)) return nullptr;
+        } else {
+            // Keep non-F32 embedding table in native compact format; decode requested token rows on demand.
+            uint32_t er = 0u, ec = 0u;
+            if (!load_gguf_weight_view(reader, *emb_info, er, ec, rt->emb_raw) ||
+                er != vocab_size || ec != hidden_dim) {
+                return nullptr;
+            }
+            rt->ws_emb_row.resize(static_cast<size_t>(emb_rb));
+        }
 
         const auto* norm_info = reader.find_tensor("output_norm.weight");
         if (!norm_info || norm_info->n_elements != hidden_dim) return nullptr;
@@ -2697,13 +2851,10 @@ NEXUS_API NexusRuntime* nexus_runtime_load_gguf(
             uint32_t hr = 0u, hc = 0u;
             if (!load_gguf_weight_view(reader, *head_info, hr, hc, rt->lm_head)) return nullptr;
             if (hr != vocab_size || hc != hidden_dim) return nullptr;
+            rt->lm_head_tied = false;
         } else {
-            // Tied embeddings
-            rt->lm_head.qtype = 0;
-            rt->lm_head.rows = vocab_size;
-            rt->lm_head.cols = hidden_dim;
-            rt->lm_head.bytes.resize(rt->embed_f32.size() * sizeof(float));
-            std::memcpy(rt->lm_head.bytes.data(), rt->embed_f32.data(), rt->lm_head.bytes.size());
+            // Tied embeddings: reuse token_embd.weight directly without duplicating bytes!
+            rt->lm_head_tied = true;
         }
 
         uint32_t q_rows_0 = 0u, k_rows_0 = 0u, gate_rows_0 = 0u;
@@ -2742,14 +2893,41 @@ NEXUS_API NexusRuntime* nexus_runtime_load_gguf(
             if (l == 0u) gate_rows_0 = r;
             if (!load_gguf_weight_view(reader, *t_u, r, c, ly.w_up) || c != hidden_dim || r != gate_rows_0) return nullptr;
             if (!load_gguf_weight_view(reader, *t_d, r, c, ly.w_down) || r != hidden_dim || c != gate_rows_0) return nullptr;
+
+            // Optional QKV biases
+            if (const auto* t_qb = reader.find_tensor(pfx + "attn_q.bias")) {
+                if (t_qb->n_elements != ly.w_q.rows || !load_gguf_tensor_f32(reader, *t_qb, ly.q_bias)) return nullptr;
+            }
+            if (const auto* t_kb = reader.find_tensor(pfx + "attn_k.bias")) {
+                if (t_kb->n_elements != ly.w_k.rows || !load_gguf_tensor_f32(reader, *t_kb, ly.k_bias)) return nullptr;
+            }
+            if (const auto* t_vb = reader.find_tensor(pfx + "attn_v.bias")) {
+                if (t_vb->n_elements != ly.w_v.rows || !load_gguf_tensor_f32(reader, *t_vb, ly.v_bias)) return nullptr;
+            }
+            // Optional QK-Norm weights (shape [head_dim] validated after head_dim resolution)
+            if (const auto* t_qn = reader.find_tensor(pfx + "attn_q_norm.weight")) {
+                if (!load_gguf_tensor_f32(reader, *t_qn, ly.q_norm)) return nullptr;
+            }
+            if (const auto* t_kn = reader.find_tensor(pfx + "attn_k_norm.weight")) {
+                if (!load_gguf_tensor_f32(reader, *t_kn, ly.k_norm)) return nullptr;
+            }
         }
 
         const uint32_t num_heads = get_u32_arch("attention.head_count", 1u);
         if (num_heads == 0u || (q_rows_0 % num_heads) != 0u) return nullptr;
         const uint32_t head_dim = get_u32_arch("attention.key_length", q_rows_0 / num_heads);
-        if (head_dim == 0u || (k_rows_0 % head_dim) != 0u) return nullptr;
+        if (head_dim == 0u || q_rows_0 != num_heads * head_dim || (k_rows_0 % head_dim) != 0u) return nullptr;
         const uint32_t num_kv_heads = get_u32_arch("attention.head_count_kv", k_rows_0 / head_dim);
-        if (num_kv_heads == 0u || num_heads < num_kv_heads || (num_heads % num_kv_heads) != 0u) return nullptr;
+        if (num_kv_heads == 0u || num_heads < num_kv_heads || (num_heads % num_kv_heads) != 0u ||
+            k_rows_0 != num_kv_heads * head_dim) {
+            return nullptr;
+        }
+        for (uint32_t l = 0u; l < num_layers; ++l) {
+            const auto& ly = rt->layers[l];
+            if (!ly.q_norm.empty() && ly.q_norm.size() != head_dim) return nullptr;
+            if (!ly.k_norm.empty() && ly.k_norm.size() != head_dim) return nullptr;
+            if (ly.w_o.cols != num_heads * head_dim || ly.w_v.rows != k_rows_0) return nullptr;
+        }
         const uint32_t inter_dim = get_u32_arch("feed_forward_length", gate_rows_0);
         if (inter_dim != gate_rows_0 || inter_dim == 0u) return nullptr;
 
@@ -2759,6 +2937,12 @@ NEXUS_API NexusRuntime* nexus_runtime_load_gguf(
             if (eff_max_seq == 0u) eff_max_seq = 512u;
             if (eff_max_seq > 4096u) eff_max_seq = 4096u;
         }
+
+        const uint32_t rope_dim_meta = get_u32_arch("rope.dimension_count", 0u);
+        rt->rope_dim = (rope_dim_meta > 0u && rope_dim_meta <= head_dim && (rope_dim_meta % 2u) == 0u)
+            ? rope_dim_meta
+            : head_dim;
+        rt->rope_interleaved = get_rope_interleaved();
 
         rt->cfg.vocab_size = vocab_size;
         rt->cfg.hidden_dim = hidden_dim;
@@ -2772,7 +2956,7 @@ NEXUS_API NexusRuntime* nexus_runtime_load_gguf(
         rt->cfg.rope_theta = get_f32_arch("rope.freq_base", 10000.0f);
         rt->cfg.kv_mode = kv_mode;
 
-        build_rope_tables(rt->cfg.max_seq_len, rt->cfg.head_dim, rt->cfg.rope_theta, rt->cos_tbl, rt->sin_tbl);
+        build_rope_tables(rt->cfg.max_seq_len, rt->cfg.head_dim, rt->cfg.rope_theta, rt->cos_tbl, rt->sin_tbl, rt->rope_dim);
         if (!rt->init_caches()) return nullptr;
         return rt.release();
     } catch (...) {
@@ -2825,14 +3009,50 @@ NEXUS_API int32_t nexus_runtime_forward_f32(
     const uint32_t V = rt->cfg.vocab_size;
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(HD));
 
-    // 1. Embedding gather
+    // 1. Embedding gather (supports FP32 and on-demand decoded non-F32 token rows)
     for (uint32_t m = 0u; m < num_tokens; ++m) {
         const int32_t tid = token_ids[m];
         if (tid < 0 || static_cast<uint32_t>(tid) >= V) return -1;
-        std::memcpy(
-            rt->ws_x.data() + static_cast<size_t>(m) * H,
-            rt->embed_f32.data() + static_cast<size_t>(tid) * H,
-            static_cast<size_t>(H) * sizeof(float));
+        float* dst_row = rt->ws_x.data() + static_cast<size_t>(m) * H;
+        if (!rt->embed_f32.empty()) {
+            std::memcpy(
+                dst_row,
+                rt->embed_f32.data() + static_cast<size_t>(tid) * H,
+                static_cast<size_t>(H) * sizeof(float));
+        } else if (rt->emb_raw.present()) {
+            const uint64_t rb = weight_expected_bytes(rt->emb_raw.qtype, 1u, H);
+            uint64_t off = 0ull;
+            if (rb == 0ull || !mul_u64_rt(static_cast<uint64_t>(tid), rb, off) ||
+                off > rt->emb_raw.bytes.size() || rb > rt->emb_raw.bytes.size() - off) {
+                return -1;
+            }
+            const uint8_t* row_ptr = rt->emb_raw.bytes.data() + static_cast<size_t>(off);
+            const uint64_t elems = static_cast<uint64_t>(H);
+            const int32_t qt = rt->emb_raw.qtype;
+            if (qt == 1) {
+                for (uint64_t i = 0ull; i < elems; ++i) {
+                    uint16_t hv = 0u;
+                    std::memcpy(&hv, row_ptr + static_cast<size_t>(i) * 2u, 2u);
+                    dst_row[i] = fp16_to_f32(hv);
+                }
+            } else if (qt == 30) {
+                for (uint64_t i = 0ull; i < elems; ++i) {
+                    uint16_t bv = 0u;
+                    std::memcpy(&bv, row_ptr + static_cast<size_t>(i) * 2u, 2u);
+                    dst_row[i] = bf16_to_f32(bv);
+                }
+            } else if (qt == NEXUS_QTYPE_NXQ4_H) {
+                if (nexus_nxq4_h_dequant_f32(row_ptr, 1u, H, 1, dst_row) != 0) return -1;
+            } else if (qt == NEXUS_QTYPE_NXQ2_H) {
+                if (nexus_nxq2_h_dequant_f32(row_ptr, 1u, H, 1, dst_row) != 0) return -1;
+            } else if (qt == NEXUS_QTYPE_NXQ2_E8) {
+                if (nexus_nxq2_e8_dequant_f32(row_ptr, 1u, H, 1, dst_row) != 0) return -1;
+            } else {
+                if (nexus_quant_dequant_f32(qt, row_ptr, 1u, H, dst_row) != 0) return -1;
+            }
+        } else {
+            return -1;
+        }
     }
 
     // 2. Transformer layers
@@ -2872,9 +3092,18 @@ NEXUS_API int32_t nexus_runtime_forward_f32(
             }
         }
 
-        // Half-split RoPE matching nexus/engine.py
-        apply_rope_mhd_inplace(rt->ws_q.data(), num_tokens, NH, HD, pos_offset, rt->cos_tbl.data(), rt->sin_tbl.data());
-        apply_rope_mhd_inplace(rt->ws_k.data(), num_tokens, NKV, HD, pos_offset, rt->cos_tbl.data(), rt->sin_tbl.data());
+        // Optional Q/K/V biases
+        if (!ly.q_bias.empty()) add_row_bias_f32(rt->ws_q.data(), ly.q_bias.data(), num_tokens, QDIM);
+        if (!ly.k_bias.empty()) add_row_bias_f32(rt->ws_k.data(), ly.k_bias.data(), num_tokens, KVDIM);
+        if (!ly.v_bias.empty()) add_row_bias_f32(rt->ws_v.data(), ly.v_bias.data(), num_tokens, KVDIM);
+
+        // Optional per-head QK-Norm before RoPE
+        if (!ly.q_norm.empty()) rmsnorm_mhd_inplace_f32(rt->ws_q.data(), ly.q_norm.data(), num_tokens, NH, HD, rt->cfg.rms_eps);
+        if (!ly.k_norm.empty()) rmsnorm_mhd_inplace_f32(rt->ws_k.data(), ly.k_norm.data(), num_tokens, NKV, HD, rt->cfg.rms_eps);
+
+        // RoPE (half-split by default; interleaved only when GGUF metadata explicitly requests it)
+        apply_rope_mhd_inplace(rt->ws_q.data(), num_tokens, NH, HD, pos_offset, rt->cos_tbl.data(), rt->sin_tbl.data(), rt->rope_dim, rt->rope_interleaved);
+        apply_rope_mhd_inplace(rt->ws_k.data(), num_tokens, NKV, HD, pos_offset, rt->cos_tbl.data(), rt->sin_tbl.data(), rt->rope_dim, rt->rope_interleaved);
 
         // Causal GQA Attention (Disk-Paged KV, FP32, or Parseval NXQ)
         if (rt->disk_kv_active) {
@@ -3034,15 +3263,23 @@ NEXUS_API int32_t nexus_runtime_forward_f32(
         rt->cur_pos = pos_offset + num_tokens;
     }
 
-    // 3. Final RMSNorm + LM Head
+    // 3. Final RMSNorm + LM Head (supports tied embeddings without byte duplication)
     if (nexus_rmsnorm_f32(rt->ws_x.data(), rt->final_norm_f32.data(), num_tokens, H, rt->cfg.rms_eps, rt->ws_h.data()) != 0) {
         return -1;
     }
-    if (only_last_logits != 0) {
-        const float* last_h = rt->ws_h.data() + static_cast<size_t>(num_tokens - 1u) * H;
-        return rt->lm_head.apply(last_h, 1u, out_logits_f32);
+    const float* head_x = (only_last_logits != 0)
+        ? (rt->ws_h.data() + static_cast<size_t>(num_tokens - 1u) * H)
+        : rt->ws_h.data();
+    const uint32_t head_m = (only_last_logits != 0) ? 1u : num_tokens;
+    if (rt->lm_head_tied) {
+        if (!rt->embed_f32.empty()) {
+            return apply_raw_weight_f32(
+                0, rt->embed_f32.data(), static_cast<uint64_t>(rt->embed_f32.size()) * sizeof(float),
+                V, H, nullptr, head_x, head_m, out_logits_f32);
+        }
+        return rt->emb_raw.apply(head_x, head_m, out_logits_f32);
     }
-    return rt->lm_head.apply(rt->ws_h.data(), num_tokens, out_logits_f32);
+    return rt->lm_head.apply(head_x, head_m, out_logits_f32);
 }
 
 NEXUS_API int32_t nexus_runtime_generate_tokens(
@@ -4609,6 +4846,2553 @@ NEXUS_API int32_t nexus_runtime_elastic_wave_f32(
         if (nexus_rmsnorm_f32(x.data(), final_norm_f32, M, hidden_dim, rms_eps, x_out_f32) != 0) {
             return -1;
         }
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+} // extern "C"
+
+// ============================================================================
+// NEXUS v51.0 INFINITY — Direct Sharded GGUF Streaming Runtime
+// Bounded RAM (pinned hot layers + async prefetch ring + tiled lm_head),
+// Disk-Paged KV (with temp dir auto-cleanup) or in-RAM KV fallback, and
+// exact KL == 0.0 wave speculative decoding via inline RAM suffix/N-gram draft.
+// ============================================================================
+
+namespace {
+
+enum StreamTensorSlot : uint32_t {
+    ST_ATTN_NORM = 0u,
+    ST_FFN_NORM  = 1u,
+    ST_Q         = 2u,
+    ST_K         = 3u,
+    ST_V         = 4u,
+    ST_O         = 5u,
+    ST_GATE      = 6u,
+    ST_UP        = 7u,
+    ST_DOWN      = 8u,
+    ST_Q_BIAS    = 9u,
+    ST_K_BIAS    = 10u,
+    ST_V_BIAS    = 11u,
+    ST_Q_NORM    = 12u,
+    ST_K_NORM    = 13u,
+    ST_COUNT     = 14u
+};
+
+struct StreamTensorLoc {
+    bool     present = false;
+    uint32_t shard_idx = 0u;
+    uint64_t file_offset = 0ull;
+    uint64_t byte_size = 0ull;
+    uint64_t n_elements = 0ull;
+    int32_t  qtype = 0;
+    uint32_t rows = 0u;
+    uint32_t cols = 0u;
+    uint64_t row_bytes = 0ull;
+};
+
+struct StreamLayerLayout {
+    bool has_fused_qkv = false;
+    StreamTensorLoc tensors[ST_COUNT];
+    uint64_t buf_off[ST_COUNT] = {};
+    uint64_t total_bytes = 0ull;
+};
+
+inline bool fill_stream_tensor_loc(
+    const nexus::gguf::ShardedGgufSet& set,
+    const std::string& name,
+    StreamTensorLoc& out
+) {
+    out = StreamTensorLoc{};
+    nexus::gguf::ShardedGgufTensorLoc loc;
+    if (!set.tensor_location(name, loc) || !loc.info) return false;
+    const auto& info = *loc.info;
+    if (info.n_elements == 0ull || info.byte_size == 0ull) return false;
+    out.present = true;
+    out.shard_idx = loc.shard_idx;
+    out.file_offset = info.file_offset;
+    out.byte_size = info.byte_size;
+    out.n_elements = info.n_elements;
+    out.qtype = static_cast<int32_t>(info.ggml_type);
+    if (info.dims.size() >= 2u) {
+        if (info.dims[0] == 0ull || info.dims[0] > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+            return false;
+        }
+        uint64_t rows64 = 1ull;
+        for (size_t d = 1u; d < info.dims.size(); ++d) {
+            if (info.dims[d] == 0ull ||
+                rows64 > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)()) / info.dims[d]) {
+                return false;
+            }
+            rows64 *= info.dims[d];
+        }
+        out.cols = static_cast<uint32_t>(info.dims[0]);
+        out.rows = static_cast<uint32_t>(rows64);
+        out.row_bytes = weight_expected_bytes(out.qtype, 1u, out.cols);
+        const uint64_t expected = weight_expected_bytes(out.qtype, out.rows, out.cols);
+        if (expected > 0ull && out.byte_size < expected) return false;
+    } else {
+        if (info.n_elements > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) return false;
+        out.rows = 1u;
+        out.cols = static_cast<uint32_t>(info.n_elements);
+        out.row_bytes = info.byte_size;
+    }
+    return true;
+}
+
+inline bool decode_raw_buffer_f32(
+    int32_t qtype,
+    const uint8_t* raw,
+    uint64_t raw_bytes,
+    uint32_t rows,
+    uint32_t cols,
+    float* out_f32
+) {
+    if (!raw || !out_f32 || rows == 0u || cols == 0u) return false;
+    const uint64_t elems = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols);
+    if (qtype == 0) {
+        if (raw_bytes < elems * 4ull) return false;
+        std::memcpy(out_f32, raw, static_cast<size_t>(elems) * sizeof(float));
+        return true;
+    }
+    if (qtype == 1) {
+        if (raw_bytes < elems * 2ull) return false;
+        for (uint64_t i = 0ull; i < elems; ++i) {
+            uint16_t h = 0u;
+            std::memcpy(&h, raw + static_cast<size_t>(i) * 2u, 2u);
+            out_f32[i] = fp16_to_f32(h);
+        }
+        return true;
+    }
+    if (qtype == 30) {
+        if (raw_bytes < elems * 2ull) return false;
+        for (uint64_t i = 0ull; i < elems; ++i) {
+            uint16_t b = 0u;
+            std::memcpy(&b, raw + static_cast<size_t>(i) * 2u, 2u);
+            out_f32[i] = bf16_to_f32(b);
+        }
+        return true;
+    }
+    if (qtype == NEXUS_QTYPE_NXQ4_H) {
+        const uint64_t expected = weight_expected_bytes(qtype, rows, cols);
+        if (expected == 0ull || raw_bytes < expected) return false;
+        return nexus_nxq4_h_dequant_f32(raw, rows, cols, 1, out_f32) == 0;
+    }
+    if (qtype == NEXUS_QTYPE_NXQ2_H) {
+        const uint64_t expected = weight_expected_bytes(qtype, rows, cols);
+        if (expected == 0ull || raw_bytes < expected) return false;
+        return nexus_nxq2_h_dequant_f32(raw, rows, cols, 1, out_f32) == 0;
+    }
+    if (qtype == NEXUS_QTYPE_NXQ2_E8) {
+        const uint64_t expected = weight_expected_bytes(qtype, rows, cols);
+        if (expected == 0ull || raw_bytes < expected) return false;
+        return nexus_nxq2_e8_dequant_f32(raw, rows, cols, 1, out_f32) == 0;
+    }
+    const uint64_t expected = weight_expected_bytes(qtype, rows, cols);
+    if (expected == 0ull || raw_bytes < expected) return false;
+    return nexus_quant_dequant_f32(qtype, raw, rows, cols, out_f32) == 0;
+}
+
+inline uint64_t next_stream_temp_id() noexcept {
+    static std::atomic<uint64_t> g_stream_temp_seq{1ull};
+    return g_stream_temp_seq.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+struct StreamSuffixDraft {
+    InlineNgramTable k4_tbl;
+
+    void reset() noexcept {
+        std::fill(k4_tbl.tbl4.begin(), k4_tbl.tbl4.end(), InlineNgramTable::Entry4{});
+        std::fill(k4_tbl.tbl2.begin(), k4_tbl.tbl2.end(), InlineNgramTable::Entry2{});
+    }
+
+    void seed_from(const std::vector<int32_t>& seq) noexcept {
+        reset();
+        k4_tbl.seed_from(seq);
+    }
+
+    void observe_tail(const std::vector<int32_t>& seq) noexcept {
+        k4_tbl.observe_tail(seq);
+    }
+
+    uint32_t propose(const std::vector<int32_t>& history, uint32_t max_k, int32_t* out_draft) const noexcept {
+        if (max_k == 0u || !out_draft || history.empty()) return 0u;
+        const size_t n = history.size();
+        if (n >= 3u) {
+            const int32_t last = history[n - 1u];
+            const size_t scan_limit = (std::min<size_t>)(n - 1u, 4096u);
+            const size_t start_p = n - 2u;
+            const size_t min_p = (n - 1u > scan_limit) ? (n - 1u - scan_limit) : 0u;
+            uint32_t best_mlen = 0u;
+            size_t best_p = 0u;
+            for (size_t p = start_p;; --p) {
+                if (history[p] == last) {
+                    uint32_t mlen = 1u;
+                    const uint32_t mcap = static_cast<uint32_t>(
+                        (std::min<size_t>)(16u, (std::min<size_t>)(p + 1u, n)));
+                    while (mlen < mcap && history[p - mlen] == history[n - 1u - mlen]) {
+                        ++mlen;
+                    }
+                    if (mlen > best_mlen) {
+                        best_mlen = mlen;
+                        best_p = p;
+                        if (best_mlen == 16u) break;
+                    }
+                }
+                if (p == min_p) break;
+            }
+            if (best_mlen >= 2u && best_p + 1u < n) {
+                const size_t copy_pos = best_p + 1u;
+                const size_t avail = n - copy_pos;
+                const bool allow_wrap = (best_mlen >= avail);
+                const uint32_t emit_k = allow_wrap ? max_k : static_cast<uint32_t>((std::min<size_t>)(max_k, avail));
+                for (uint32_t j = 0u; j < emit_k; ++j) {
+                    out_draft[j] = (j < avail) ? history[copy_pos + j] : out_draft[j - avail];
+                }
+                return emit_k;
+            }
+        }
+        return k4_tbl.propose(history, max_k, out_draft);
+    }
+};
+
+} // namespace
+
+struct NexusStreamingRuntime {
+    // Public/effective configuration & geometry
+    NexusStreamingConfig cfg{};
+    uint32_t vocab_size = 0u;
+    uint32_t hidden_dim = 0u;
+    uint32_t inter_dim = 0u;
+    uint32_t num_layers = 0u;
+    uint32_t num_heads = 0u;
+    uint32_t num_kv_heads = 0u;
+    uint32_t head_dim = 0u;
+    uint32_t max_seq_len = 0u;
+    float rms_eps = 1e-5f;
+    float rope_theta = 10000.0f;
+
+    int32_t  eff_kv_mode = NEXUS_RT_KV_DISK_PAGED;
+    int32_t  parseval_bits = 0;
+    size_t   parseval_tok_bytes = 0u;
+    uint32_t cur_pos = 0u;
+
+    // Shard file handles (separate sets for foreground & async prefetch thread)
+    std::vector<std::string> shard_paths;
+    std::vector<nexus::io::NexusDirectFile> fg_files;
+    std::vector<nexus::io::NexusDirectFile> bg_files;
+
+    // Tensor directory
+    StreamTensorLoc emb_loc;
+    StreamTensorLoc final_norm_loc;
+    StreamTensorLoc lm_head_loc;
+    bool lm_head_tied = false;
+    bool lm_head_row_tileable = false;
+    std::vector<StreamLayerLayout> layer_layouts;
+    uint64_t max_layer_bytes = 0ull;
+    uint64_t max_tensor_bytes = 0ull;
+    uint64_t total_model_bytes = 0ull;
+    uint64_t total_layer_bytes = 0ull;
+
+    // Budget accounting (pinned hot layers + async ring + head tile / tensor stream buffer)
+    uint64_t ram_budget_bytes = 0ull;
+    uint64_t ram_bytes_current = 0ull;
+    uint64_t ram_bytes_peak = 0ull;
+    uint32_t pinned_layers_count = 0u;
+    uint32_t streamed_layers_count = 0u;
+    bool tensor_stream_mode = false;
+
+    std::vector<uint8_t> is_pinned;
+    std::vector<std::vector<uint8_t>> pinned_bufs;
+
+    // Streamed lm_head tile buffer (or reused slot buffer when budget is tight)
+    uint32_t head_tile_rows = 0u;
+    std::vector<uint8_t> head_tile_buf;
+    bool head_uses_shared_buf = false;
+    bool head_full_cached = false;
+
+    // Sub-layer tensor streaming fallback buffer (used only when ram_budget < max_layer_bytes)
+    std::vector<uint8_t> tensor_stream_buf;
+
+    // Async layer prefetch ring
+    enum class SlotState : uint8_t { EMPTY = 0u, LOADING = 1u, READY = 2u, FAILED = 3u };
+    struct RingSlot {
+        std::vector<uint8_t> buf;
+        int32_t   layer_id = -1;
+        SlotState state = SlotState::EMPTY;
+        uint32_t  ref_count = 0u;
+        uint64_t  last_use_seq = 0ull;
+        bool      from_prefetch = false;
+    };
+    uint32_t eff_ring_slots = 0u;
+    std::vector<RingSlot> ring_slots;
+    std::mutex ring_mtx;
+    std::condition_variable ring_cv;
+    std::deque<uint32_t> prefetch_queue;
+    uint64_t use_clock = 0ull;
+    bool stop_worker = false;
+    std::thread prefetch_thread;
+
+    // Atomic I/O & cache stats + wave stats
+    std::atomic<uint64_t> stat_disk_bytes_read{0ull};
+    std::atomic<uint64_t> stat_disk_reads{0ull};
+    std::atomic<uint64_t> stat_prefetch_hits{0ull};
+    std::atomic<uint64_t> stat_cache_hits{0ull};
+    uint64_t stat_verify_waves = 0ull;
+    uint64_t stat_draft_proposed = 0ull;
+    uint64_t stat_draft_accepted = 0ull;
+    uint64_t stat_tokens_emitted = 0ull;
+
+    // RoPE tables & optional RoPE mode flags
+    std::vector<float> cos_tbl;
+    std::vector<float> sin_tbl;
+    uint32_t rope_dim = 0u;
+    bool rope_interleaved = false;
+
+    // Small resident final norm + decoded per-layer norm/bias scratch
+    std::vector<float> final_norm_f32;
+    std::vector<float> ws_attn_norm;
+    std::vector<float> ws_ffn_norm;
+    std::vector<float> ws_qkv_bias;
+    std::vector<float> ws_qk_norm;
+    std::vector<uint8_t> ws_emb_row;
+
+    // In-RAM KV fallback caches
+    std::vector<std::vector<float>> k_cache_f32;
+    std::vector<std::vector<float>> v_cache_f32;
+    std::vector<std::vector<uint8_t>> k_cache_nxq;
+    std::vector<std::vector<uint8_t>> v_cache_nxq;
+
+    // Disk-Paged KV state
+    struct DiskLayerState {
+        std::vector<NexusDiskPageDesc64> sealed_pages;
+        uint32_t tail_start_tok = 0u;
+        uint32_t tail_len = 0u;
+        std::vector<float> k_tail_f32;
+        std::vector<float> v_tail_f32;
+    };
+    struct DiskLruEntry {
+        uint64_t key = 0ull;
+        std::vector<float> kv_f32;
+    };
+    bool disk_kv_active = false;
+    bool owns_kv_temp_dir = false;
+    std::string kv_dir_path;
+    std::string kv_slab_path;
+    uint32_t disk_page_size = 64u;
+    int32_t  disk_kv_codec = 0;
+    uint64_t disk_ram_cache_bytes = 0ull;
+    uint64_t disk_ram_cache_used = 0ull;
+    uint64_t disk_slab_write_off = 0ull;
+    DiskKvSlabFile disk_slab;
+    std::vector<float> disk_rademacher;
+    std::vector<DiskLayerState> disk_layers;
+    std::list<DiskLruEntry> disk_lru_list;
+    std::unordered_map<uint64_t, std::list<DiskLruEntry>::iterator> disk_lru_map;
+    std::vector<uint8_t> disk_io_buf;
+    std::vector<float> disk_rot_buf;
+    std::vector<uint8_t> disk_pack_k;
+    std::vector<uint8_t> disk_pack_v;
+
+    // Forward activation workspace
+    uint32_t ws_cap_m = 0u;
+    std::vector<float> ws_x;
+    std::vector<float> ws_h;
+    std::vector<float> ws_q;
+    std::vector<float> ws_k;
+    std::vector<float> ws_v;
+    std::vector<float> ws_qkv;
+    std::vector<float> ws_attn_out;
+    std::vector<float> ws_q_qh;
+    std::vector<float> ws_attn_qh;
+    std::vector<float> ws_gate;
+    std::vector<float> ws_up;
+    std::vector<float> ws_ffn_mid;
+    std::vector<float> ws_ffn_out;
+    std::vector<float> ws_tile_logits;
+    std::vector<int64_t> ws_qpos;
+    std::vector<uint8_t> ws_kv_pack_k;
+    std::vector<uint8_t> ws_kv_pack_v;
+
+    // Inline RAM history & drafter state
+    std::vector<int32_t> history;
+    StreamSuffixDraft drafter;
+
+    ~NexusStreamingRuntime() {
+        stop_prefetch_worker();
+        close_disk_kv();
+        fg_files.clear();
+        bg_files.clear();
+        ram_bytes_current = 0ull;
+    }
+
+    void stop_prefetch_worker() noexcept {
+        {
+            std::lock_guard<std::mutex> lk(ring_mtx);
+            stop_worker = true;
+            prefetch_queue.clear();
+        }
+        ring_cv.notify_all();
+        if (prefetch_thread.joinable()) {
+            prefetch_thread.join();
+        }
+    }
+
+    void drain_prefetch_worker_for_reset() noexcept {
+        std::unique_lock<std::mutex> lk(ring_mtx);
+        prefetch_queue.clear();
+        ring_cv.wait(lk, [this]() noexcept {
+            for (uint32_t s = 0u; s < eff_ring_slots; ++s) {
+                if (ring_slots[s].state == SlotState::LOADING || ring_slots[s].ref_count > 0u) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        for (uint32_t s = 0u; s < eff_ring_slots; ++s) {
+            ring_slots[s].layer_id = -1;
+            ring_slots[s].state = SlotState::EMPTY;
+            ring_slots[s].ref_count = 0u;
+            ring_slots[s].last_use_seq = 0ull;
+            ring_slots[s].from_prefetch = false;
+        }
+        use_clock = 0ull;
+    }
+
+    void add_ram_bytes(uint64_t n) noexcept {
+        ram_bytes_current += n;
+        if (ram_bytes_current > ram_bytes_peak) {
+            ram_bytes_peak = ram_bytes_current;
+        }
+    }
+
+    bool read_slice_counted(
+        const std::vector<nexus::io::NexusDirectFile>& files,
+        uint32_t shard_idx,
+        uint64_t abs_offset,
+        uint64_t len,
+        void* dst
+    ) noexcept {
+        if (len == 0ull) return true;
+        if (!dst || shard_idx >= files.size()) return false;
+        if (!files[shard_idx].read_at(abs_offset, dst, static_cast<size_t>(len), nullptr)) {
+            return false;
+        }
+        stat_disk_bytes_read.fetch_add(len, std::memory_order_relaxed);
+        stat_disk_reads.fetch_add(1ull, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool load_layer_into_buf(
+        uint32_t layer_idx,
+        uint8_t* dst_buf,
+        const std::vector<nexus::io::NexusDirectFile>& files
+    ) noexcept {
+        if (layer_idx >= num_layers || !dst_buf) return false;
+        const auto& lay = layer_layouts[layer_idx];
+        uint32_t i = 0u;
+        while (i < ST_COUNT) {
+            const auto& t = lay.tensors[i];
+            if (!t.present || t.byte_size == 0ull) {
+                ++i;
+                continue;
+            }
+            const uint32_t si = t.shard_idx;
+            const uint64_t file_start = t.file_offset;
+            const uint64_t buf_start = lay.buf_off[i];
+            uint64_t run_len = t.byte_size;
+            uint32_t j = i + 1u;
+            // Coalesce strictly contiguous slices in the same shard and buffer.
+            while (j < ST_COUNT) {
+                const auto& tn = lay.tensors[j];
+                if (!tn.present || tn.byte_size == 0ull) {
+                    ++j;
+                    continue;
+                }
+                if (tn.shard_idx == si &&
+                    tn.file_offset == file_start + run_len &&
+                    lay.buf_off[j] == buf_start + run_len) {
+                    run_len += tn.byte_size;
+                    ++j;
+                } else {
+                    break;
+                }
+            }
+            if (!read_slice_counted(files, si, file_start, run_len, dst_buf + static_cast<size_t>(buf_start))) {
+                return false;
+            }
+            i = j;
+        }
+        return true;
+    }
+
+    void prefetch_worker_main() noexcept {
+        for (;;) {
+            uint32_t target_layer = 0u;
+            uint32_t slot_idx = 0u;
+            bool got_job = false;
+            {
+                std::unique_lock<std::mutex> lk(ring_mtx);
+                ring_cv.wait(lk, [this]() noexcept {
+                    return stop_worker || !prefetch_queue.empty();
+                });
+                if (stop_worker) break;
+                target_layer = prefetch_queue.front();
+                prefetch_queue.pop_front();
+                if (target_layer >= num_layers || is_pinned[target_layer]) continue;
+
+                bool already = false;
+                for (uint32_t s = 0u; s < eff_ring_slots; ++s) {
+                    if (ring_slots[s].layer_id == static_cast<int32_t>(target_layer) &&
+                        (ring_slots[s].state == SlotState::READY || ring_slots[s].state == SlotState::LOADING)) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (already) continue;
+
+                // Pick idle EMPTY or LRU slot.
+                uint32_t best = eff_ring_slots;
+                uint64_t best_seq = (std::numeric_limits<uint64_t>::max)();
+                for (uint32_t s = 0u; s < eff_ring_slots; ++s) {
+                    const auto& sl = ring_slots[s];
+                    if (sl.ref_count > 0u || sl.state == SlotState::LOADING) continue;
+                    if (sl.state == SlotState::EMPTY) {
+                        best = s;
+                        break;
+                    }
+                    if (sl.last_use_seq < best_seq) {
+                        best_seq = sl.last_use_seq;
+                        best = s;
+                    }
+                }
+                if (best >= eff_ring_slots) continue;
+                slot_idx = best;
+                ring_slots[slot_idx].layer_id = static_cast<int32_t>(target_layer);
+                ring_slots[slot_idx].state = SlotState::LOADING;
+                ring_slots[slot_idx].from_prefetch = true;
+                got_job = true;
+            }
+            if (!got_job) continue;
+
+            const bool ok = load_layer_into_buf(target_layer, ring_slots[slot_idx].buf.data(), bg_files);
+            {
+                std::lock_guard<std::mutex> lk(ring_mtx);
+                if (ok) {
+                    ring_slots[slot_idx].state = SlotState::READY;
+                    ring_slots[slot_idx].last_use_seq = ++use_clock;
+                } else {
+                    ring_slots[slot_idx].state = SlotState::FAILED;
+                    ring_slots[slot_idx].layer_id = -1;
+                    ring_slots[slot_idx].from_prefetch = false;
+                }
+            }
+            ring_cv.notify_all();
+        }
+    }
+
+    void enqueue_next_streamed_prefetch(uint32_t after_layer) noexcept {
+        if (eff_ring_slots < 2u || tensor_stream_mode || !prefetch_thread.joinable()) return;
+        uint32_t target = num_layers;
+        for (uint32_t nl = after_layer + 1u; nl < num_layers; ++nl) {
+            if (!is_pinned[nl]) {
+                target = nl;
+                break;
+            }
+        }
+        if (target >= num_layers) return;
+        {
+            std::lock_guard<std::mutex> lk(ring_mtx);
+            if (stop_worker) return;
+            for (uint32_t s = 0u; s < eff_ring_slots; ++s) {
+                if (ring_slots[s].layer_id == static_cast<int32_t>(target) &&
+                    (ring_slots[s].state == SlotState::READY || ring_slots[s].state == SlotState::LOADING)) {
+                    return;
+                }
+            }
+            for (uint32_t qid : prefetch_queue) {
+                if (qid == target) return;
+            }
+            if (prefetch_queue.size() < eff_ring_slots) {
+                prefetch_queue.push_back(target);
+            }
+        }
+        ring_cv.notify_one();
+    }
+
+    bool acquire_streamed_layer(uint32_t layer_idx, uint32_t& out_slot_idx) noexcept {
+        for (;;) {
+            bool need_sync_load = false;
+            {
+                std::unique_lock<std::mutex> lk(ring_mtx);
+                int32_t found = -1;
+                for (uint32_t s = 0u; s < eff_ring_slots; ++s) {
+                    if (ring_slots[s].layer_id == static_cast<int32_t>(layer_idx)) {
+                        found = static_cast<int32_t>(s);
+                        break;
+                    }
+                }
+                if (found >= 0) {
+                    auto& sl = ring_slots[static_cast<size_t>(found)];
+                    if (sl.state == SlotState::READY) {
+                        sl.ref_count += 1u;
+                        sl.last_use_seq = ++use_clock;
+                        if (sl.from_prefetch) {
+                            sl.from_prefetch = false;
+                            stat_prefetch_hits.fetch_add(1ull, std::memory_order_relaxed);
+                        } else {
+                            stat_cache_hits.fetch_add(1ull, std::memory_order_relaxed);
+                        }
+                        out_slot_idx = static_cast<uint32_t>(found);
+                        return true;
+                    }
+                    if (sl.state == SlotState::LOADING) {
+                        ring_cv.wait(lk);
+                        continue;
+                    }
+                    sl.state = SlotState::EMPTY;
+                    sl.layer_id = -1;
+                    sl.from_prefetch = false;
+                }
+
+                // Select a victim slot with ref_count == 0 && state != LOADING.
+                uint32_t best = eff_ring_slots;
+                uint64_t best_seq = (std::numeric_limits<uint64_t>::max)();
+                for (uint32_t s = 0u; s < eff_ring_slots; ++s) {
+                    const auto& sl = ring_slots[s];
+                    if (sl.ref_count > 0u || sl.state == SlotState::LOADING) continue;
+                    if (sl.state == SlotState::EMPTY) {
+                        best = s;
+                        break;
+                    }
+                    if (sl.last_use_seq < best_seq) {
+                        best_seq = sl.last_use_seq;
+                        best = s;
+                    }
+                }
+                if (best >= eff_ring_slots) {
+                    ring_cv.wait(lk);
+                    continue;
+                }
+                out_slot_idx = best;
+                ring_slots[best].layer_id = static_cast<int32_t>(layer_idx);
+                ring_slots[best].state = SlotState::LOADING;
+                ring_slots[best].ref_count = 1u;
+                ring_slots[best].from_prefetch = false;
+                need_sync_load = true;
+            }
+            if (need_sync_load) {
+                const bool ok = load_layer_into_buf(layer_idx, ring_slots[out_slot_idx].buf.data(), fg_files);
+                {
+                    std::lock_guard<std::mutex> lk(ring_mtx);
+                    if (ok) {
+                        ring_slots[out_slot_idx].state = SlotState::READY;
+                        ring_slots[out_slot_idx].last_use_seq = ++use_clock;
+                    } else {
+                        ring_slots[out_slot_idx].state = SlotState::EMPTY;
+                        ring_slots[out_slot_idx].layer_id = -1;
+                        ring_slots[out_slot_idx].ref_count = 0u;
+                    }
+                }
+                ring_cv.notify_all();
+                return ok;
+            }
+        }
+    }
+
+    void release_streamed_layer(uint32_t slot_idx) noexcept {
+        {
+            std::lock_guard<std::mutex> lk(ring_mtx);
+            if (slot_idx < eff_ring_slots && ring_slots[slot_idx].ref_count > 0u) {
+                ring_slots[slot_idx].ref_count -= 1u;
+            }
+        }
+        ring_cv.notify_all();
+    }
+
+    struct RingReleaser {
+        NexusStreamingRuntime* rt = nullptr;
+        uint32_t slot = 0u;
+        bool active = false;
+        ~RingReleaser() {
+            if (active && rt) rt->release_streamed_layer(slot);
+        }
+    };
+
+    void close_disk_kv() noexcept {
+        disk_slab.close();
+        std::error_code ec;
+        if (owns_kv_temp_dir && !kv_dir_path.empty()) {
+            std::filesystem::remove_all(utf8_to_path(kv_dir_path), ec);
+        } else if (!kv_slab_path.empty()) {
+            std::filesystem::remove(utf8_to_path(kv_slab_path), ec);
+        }
+        disk_kv_active = false;
+        owns_kv_temp_dir = false;
+        kv_dir_path.clear();
+        kv_slab_path.clear();
+        disk_ram_cache_used = 0ull;
+        disk_slab_write_off = 0ull;
+        disk_lru_list.clear();
+        disk_lru_map.clear();
+        disk_layers.clear();
+        disk_rademacher.clear();
+        disk_io_buf.clear();
+        disk_rot_buf.clear();
+        disk_pack_k.clear();
+        disk_pack_v.clear();
+    }
+
+    void clear_disk_lru() noexcept {
+        disk_lru_list.clear();
+        disk_lru_map.clear();
+        disk_ram_cache_used = 0ull;
+    }
+
+    void invalidate_disk_lru_from(uint32_t layer_idx, uint32_t first_page_idx) noexcept {
+        for (auto it = disk_lru_list.begin(); it != disk_lru_list.end(); ) {
+            const uint32_t lk = static_cast<uint32_t>(it->key >> 32u);
+            const uint32_t pk = static_cast<uint32_t>(it->key & 0xFFFFFFFFull);
+            if (lk == layer_idx && pk >= first_page_idx) {
+                const uint64_t b = static_cast<uint64_t>(it->kv_f32.size()) * sizeof(float);
+                disk_ram_cache_used = (disk_ram_cache_used >= b) ? (disk_ram_cache_used - b) : 0ull;
+                disk_lru_map.erase(it->key);
+                it = disk_lru_list.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    bool put_disk_lru(uint64_t key, const float* data, size_t elems) {
+        if (disk_ram_cache_bytes == 0ull || elems == 0u) return true;
+        const uint64_t bytes = static_cast<uint64_t>(elems) * sizeof(float);
+        if (bytes > disk_ram_cache_bytes) return true;
+        auto it = disk_lru_map.find(key);
+        if (it != disk_lru_map.end()) {
+            disk_lru_list.splice(disk_lru_list.begin(), disk_lru_list, it->second);
+            return true;
+        }
+        while (disk_ram_cache_used + bytes > disk_ram_cache_bytes && !disk_lru_list.empty()) {
+            auto back_it = std::prev(disk_lru_list.end());
+            const uint64_t bb = static_cast<uint64_t>(back_it->kv_f32.size()) * sizeof(float);
+            disk_ram_cache_used = (disk_ram_cache_used >= bb) ? (disk_ram_cache_used - bb) : 0ull;
+            disk_lru_map.erase(back_it->key);
+            disk_lru_list.pop_back();
+        }
+        DiskLruEntry entry;
+        entry.key = key;
+        entry.kv_f32.assign(data, data + elems);
+        disk_lru_list.push_front(std::move(entry));
+        disk_lru_map[key] = disk_lru_list.begin();
+        disk_ram_cache_used += bytes;
+        return true;
+    }
+
+    bool seal_disk_page(uint32_t layer_idx) {
+        auto& ls = disk_layers[layer_idx];
+        const uint32_t n_tok = ls.tail_len;
+        if (n_tok == 0u) return true;
+        const uint32_t NKV = num_kv_heads;
+        const uint32_t HD = head_dim;
+        const uint32_t PS = disk_page_size;
+        const size_t half_elems = static_cast<size_t>(NKV) * n_tok * HD;
+        const uint32_t logical_bytes = static_cast<uint32_t>(half_elems * 2u * sizeof(float));
+
+        uint8_t mode_id = 2u;
+        uint8_t codec_id = 0u;
+        const uint8_t* payload_ptr = nullptr;
+        uint32_t physical_bytes = 0u;
+
+        const float* k_src = ls.k_tail_f32.data();
+        const float* v_src = ls.v_tail_f32.data();
+        std::vector<float> compact_kv;
+        if (n_tok != PS) {
+            compact_kv.resize(half_elems * 2u);
+            for (uint32_t kvh = 0u; kvh < NKV; ++kvh) {
+                std::memcpy(
+                    compact_kv.data() + static_cast<size_t>(kvh) * n_tok * HD,
+                    k_src + static_cast<size_t>(kvh) * PS * HD,
+                    static_cast<size_t>(n_tok) * HD * sizeof(float));
+                std::memcpy(
+                    compact_kv.data() + half_elems + static_cast<size_t>(kvh) * n_tok * HD,
+                    v_src + static_cast<size_t>(kvh) * PS * HD,
+                    static_cast<size_t>(n_tok) * HD * sizeof(float));
+            }
+            k_src = compact_kv.data();
+            v_src = compact_kv.data() + half_elems;
+        }
+
+        if (disk_kv_codec == 0) {
+            mode_id = 2u;
+            codec_id = 0u;
+            physical_bytes = logical_bytes;
+            disk_io_buf.resize(40u + static_cast<size_t>(physical_bytes));
+            uint8_t* dst = disk_io_buf.data() + 40u;
+            std::memcpy(dst, k_src, half_elems * sizeof(float));
+            std::memcpy(dst + half_elems * sizeof(float), v_src, half_elems * sizeof(float));
+            payload_ptr = dst;
+        } else {
+            const bool is4 = (disk_kv_codec == 1);
+            mode_id = is4 ? 8u : 10u;
+            codec_id = is4 ? 21u : 23u;
+            const uint32_t blk_b = is4 ? 18u : 10u;
+            const size_t tok_b = static_cast<size_t>(HD / 32u) * blk_b;
+            const size_t half_b = static_cast<size_t>(NKV) * n_tok * tok_b;
+            physical_bytes = static_cast<uint32_t>(4u + 2u * half_b);
+            disk_rot_buf.resize(half_elems);
+            disk_pack_k.resize(half_b);
+            disk_pack_v.resize(half_b);
+
+            const uint32_t rows = NKV * n_tok;
+            for (uint32_t r = 0u; r < rows; ++r) {
+                const float* src_r = k_src + static_cast<size_t>(r) * HD;
+                float* rot_r = disk_rot_buf.data() + static_cast<size_t>(r) * HD;
+                for (uint32_t d = 0u; d < HD; ++d) rot_r[d] = src_r[d] * disk_rademacher[d];
+            }
+            const int32_t rck = is4
+                ? nexus_nxq4_h_pack_f32(disk_rot_buf.data(), rows, HD, 1, disk_pack_k.data())
+                : nexus_nxq2_e8_pack_f32(disk_rot_buf.data(), rows, HD, 1, disk_pack_k.data());
+            if (rck != 0) return false;
+
+            for (uint32_t r = 0u; r < rows; ++r) {
+                const float* src_r = v_src + static_cast<size_t>(r) * HD;
+                float* rot_r = disk_rot_buf.data() + static_cast<size_t>(r) * HD;
+                for (uint32_t d = 0u; d < HD; ++d) rot_r[d] = src_r[d] * disk_rademacher[d];
+            }
+            const int32_t rcv = is4
+                ? nexus_nxq4_h_pack_f32(disk_rot_buf.data(), rows, HD, 1, disk_pack_v.data())
+                : nexus_nxq2_e8_pack_f32(disk_rot_buf.data(), rows, HD, 1, disk_pack_v.data());
+            if (rcv != 0) return false;
+
+            disk_io_buf.resize(40u + static_cast<size_t>(physical_bytes));
+            uint8_t* dst = disk_io_buf.data() + 40u;
+            kv29_put_u32_le(dst, HD);
+            std::memcpy(dst + 4u, disk_pack_k.data(), half_b);
+            std::memcpy(dst + 4u + half_b, disk_pack_v.data(), half_b);
+            payload_ptr = dst;
+        }
+
+        const uint32_t page_idx = static_cast<uint32_t>(ls.sealed_pages.size());
+        const uint64_t page_id = (static_cast<uint64_t>(layer_idx) << 32u) | static_cast<uint64_t>(page_idx + 1u);
+        const uint32_t pay_crc = nexus_crc32_ieee_update_fast(0u, payload_ptr, static_cast<size_t>(physical_bytes));
+        uint8_t* hdr = disk_io_buf.data();
+        std::memcpy(hdr, "KV29", 4u);
+        hdr[4] = mode_id;
+        hdr[5] = codec_id;
+        kv29_put_u16_le(hdr + 6u, static_cast<uint16_t>(n_tok));
+        kv29_put_u32_le(hdr + 8u, NKV);
+        kv29_put_u32_le(hdr + 12u, HD);
+        kv29_put_u32_le(hdr + 16u, logical_bytes);
+        kv29_put_u32_le(hdr + 20u, physical_bytes);
+        kv29_put_u64_le(hdr + 24u, page_id);
+        kv29_put_u32_le(hdr + 36u, pay_crc);
+        uint8_t hchk[36];
+        std::memcpy(hchk, hdr, 32u);
+        std::memcpy(hchk + 32u, hdr + 36u, 4u);
+        kv29_put_u32_le(hdr + 32u, nexus_crc32_ieee_update_fast(0u, hchk, sizeof(hchk)));
+
+        const uint64_t file_off = (disk_slab_write_off + 63ull) & ~63ull;
+        const size_t total_frame = 40u + static_cast<size_t>(physical_bytes);
+        if (!disk_slab.write_at(file_off, disk_io_buf.data(), total_frame)) return false;
+        disk_slab_write_off = file_off + static_cast<uint64_t>(total_frame);
+
+        NexusDiskPageDesc64 desc{};
+        desc.file_offset = file_off;
+        desc.start_tok = static_cast<uint64_t>(ls.tail_start_tok);
+        desc.physical_bytes = physical_bytes;
+        desc.num_tokens = n_tok;
+        desc.payload_crc32 = pay_crc;
+        desc.mode_id = mode_id;
+        desc.codec_id = codec_id;
+        desc.flags = 1u;
+        ls.sealed_pages.push_back(desc);
+
+        if (disk_kv_codec == 0 && disk_ram_cache_bytes > 0ull) {
+            const uint64_t lru_key = (static_cast<uint64_t>(layer_idx) << 32u) | static_cast<uint64_t>(page_idx);
+            const float* fptr = reinterpret_cast<const float*>(payload_ptr);
+            put_disk_lru(lru_key, fptr, half_elems * 2u);
+        }
+
+        ls.tail_start_tok += n_tok;
+        ls.tail_len = 0u;
+        return true;
+    }
+
+    bool load_disk_page_f32(uint32_t layer_idx, uint32_t page_idx, std::vector<float>& out_kv, const float*& out_ptr) {
+        const auto& desc = disk_layers[layer_idx].sealed_pages[page_idx];
+        const uint32_t NKV = num_kv_heads;
+        const uint32_t HD = head_dim;
+        const size_t half_elems = static_cast<size_t>(NKV) * desc.num_tokens * HD;
+        const size_t total_elems = half_elems * 2u;
+        const uint64_t lru_key = (static_cast<uint64_t>(layer_idx) << 32u) | static_cast<uint64_t>(page_idx);
+
+        auto it = disk_lru_map.find(lru_key);
+        if (it != disk_lru_map.end()) {
+            disk_lru_list.splice(disk_lru_list.begin(), disk_lru_list, it->second);
+            out_ptr = it->second->kv_f32.data();
+            return true;
+        }
+
+        const size_t frame_bytes = 40u + static_cast<size_t>(desc.physical_bytes);
+        if (disk_io_buf.size() < frame_bytes) disk_io_buf.resize(frame_bytes);
+        if (!disk_slab.read_at(desc.file_offset, disk_io_buf.data(), frame_bytes)) return false;
+
+        const uint8_t* hdr = disk_io_buf.data();
+        const uint8_t* payload = hdr + 40u;
+        if (std::memcmp(hdr, "KV29", 4u) != 0 ||
+            hdr[4] != desc.mode_id ||
+            hdr[5] != desc.codec_id ||
+            kv29_get_u16_le(hdr + 6u) != static_cast<uint16_t>(desc.num_tokens) ||
+            kv29_get_u32_le(hdr + 8u) != NKV ||
+            kv29_get_u32_le(hdr + 12u) != HD ||
+            kv29_get_u32_le(hdr + 20u) != desc.physical_bytes ||
+            kv29_get_u32_le(hdr + 36u) != desc.payload_crc32) {
+            return false;
+        }
+        uint8_t hchk[36];
+        std::memcpy(hchk, hdr, 32u);
+        std::memcpy(hchk + 32u, hdr + 36u, 4u);
+        if (nexus_crc32_ieee_update_fast(0u, hchk, sizeof(hchk)) != kv29_get_u32_le(hdr + 32u)) return false;
+        if (nexus_crc32_ieee_update_fast(0u, payload, static_cast<size_t>(desc.physical_bytes)) != desc.payload_crc32) {
+            return false;
+        }
+
+        out_kv.resize(total_elems);
+        if (desc.mode_id == 2u && desc.codec_id == 0u) {
+            if (static_cast<size_t>(desc.physical_bytes) != total_elems * sizeof(float)) return false;
+            std::memcpy(out_kv.data(), payload, total_elems * sizeof(float));
+        } else if ((desc.mode_id == 8u && desc.codec_id == 21u) || (desc.mode_id == 10u && desc.codec_id == 23u)) {
+            const bool is4 = (desc.mode_id == 8u);
+            const uint32_t blk_b = is4 ? 18u : 10u;
+            const size_t tok_b = static_cast<size_t>(HD / 32u) * blk_b;
+            const size_t half_b = static_cast<size_t>(NKV) * desc.num_tokens * tok_b;
+            if (desc.physical_bytes < 4u || kv29_get_u32_le(payload) != HD ||
+                static_cast<size_t>(desc.physical_bytes) != 4u + 2u * half_b) {
+                return false;
+            }
+            const uint32_t rows = NKV * desc.num_tokens;
+            const uint8_t* kp = payload + 4u;
+            const uint8_t* vp = kp + half_b;
+            const int32_t rck = is4
+                ? nexus_nxq4_h_dequant_f32(kp, rows, HD, 1, out_kv.data())
+                : nexus_nxq2_e8_dequant_f32(kp, rows, HD, 1, out_kv.data());
+            const int32_t rcv = is4
+                ? nexus_nxq4_h_dequant_f32(vp, rows, HD, 1, out_kv.data() + half_elems)
+                : nexus_nxq2_e8_dequant_f32(vp, rows, HD, 1, out_kv.data() + half_elems);
+            if (rck != 0 || rcv != 0) return false;
+            for (uint32_t r = 0u; r < rows; ++r) {
+                float* kr = out_kv.data() + static_cast<size_t>(r) * HD;
+                float* vr = out_kv.data() + half_elems + static_cast<size_t>(r) * HD;
+                for (uint32_t d = 0u; d < HD; ++d) {
+                    const float sgn = disk_rademacher[d];
+                    kr[d] *= sgn;
+                    vr[d] *= sgn;
+                }
+            }
+        } else {
+            return false;
+        }
+
+        if (disk_ram_cache_bytes > 0ull) {
+            put_disk_lru(lru_key, out_kv.data(), total_elems);
+            auto it2 = disk_lru_map.find(lru_key);
+            if (it2 != disk_lru_map.end()) {
+                out_ptr = it2->second->kv_f32.data();
+                return true;
+            }
+        }
+        out_ptr = out_kv.data();
+        return true;
+    }
+
+    bool rewind_disk_layer(uint32_t layer_idx, uint32_t target_pos) {
+        auto& ls = disk_layers[layer_idx];
+        const uint32_t cur_end = ls.tail_start_tok + ls.tail_len;
+        if (target_pos >= cur_end) return true;
+        if (target_pos >= ls.tail_start_tok) {
+            ls.tail_len = target_pos - ls.tail_start_tok;
+            return true;
+        }
+        uint32_t keep_pages = 0u;
+        while (keep_pages < static_cast<uint32_t>(ls.sealed_pages.size())) {
+            const auto& d = ls.sealed_pages[keep_pages];
+            if (static_cast<uint64_t>(target_pos) < d.start_tok + d.num_tokens) break;
+            ++keep_pages;
+        }
+        if (keep_pages < static_cast<uint32_t>(ls.sealed_pages.size())) {
+            const auto& d = ls.sealed_pages[keep_pages];
+            const uint32_t NKV = num_kv_heads;
+            const uint32_t HD = head_dim;
+            const uint32_t PS = disk_page_size;
+            std::vector<float> tmp_kv;
+            const float* kv_ptr = nullptr;
+            if (!load_disk_page_f32(layer_idx, keep_pages, tmp_kv, kv_ptr)) return false;
+            const size_t half_elems = static_cast<size_t>(NKV) * d.num_tokens * HD;
+            for (uint32_t kvh = 0u; kvh < NKV; ++kvh) {
+                std::memcpy(
+                    ls.k_tail_f32.data() + static_cast<size_t>(kvh) * PS * HD,
+                    kv_ptr + static_cast<size_t>(kvh) * d.num_tokens * HD,
+                    static_cast<size_t>(d.num_tokens) * HD * sizeof(float));
+                std::memcpy(
+                    ls.v_tail_f32.data() + static_cast<size_t>(kvh) * PS * HD,
+                    kv_ptr + half_elems + static_cast<size_t>(kvh) * d.num_tokens * HD,
+                    static_cast<size_t>(d.num_tokens) * HD * sizeof(float));
+            }
+            ls.tail_start_tok = static_cast<uint32_t>(d.start_tok);
+            ls.tail_len = target_pos - ls.tail_start_tok;
+            ls.sealed_pages.resize(keep_pages);
+            invalidate_disk_lru_from(layer_idx, keep_pages);
+        }
+        return true;
+    }
+
+    bool causal_gqa_disk_paged(
+        uint32_t layer_idx,
+        const float* q_mhd,
+        const float* k_new_mhd,
+        const float* v_new_mhd,
+        uint32_t M,
+        uint32_t pos_offset,
+        float inv_sqrt_d,
+        float* out_mhd
+    ) {
+        const uint32_t NH = num_heads;
+        const uint32_t NKV = num_kv_heads;
+        const uint32_t HD = head_dim;
+        const uint32_t PS = disk_page_size;
+        const uint32_t total_jobs = M * NH;
+        const auto& ls = disk_layers[layer_idx];
+
+        std::vector<double> m_st(total_jobs, -1e300);
+        std::vector<double> l_st(total_jobs, 0.0);
+        std::vector<float> o_acc(static_cast<size_t>(total_jobs) * HD, 0.0f);
+
+        auto update_job = [&](uint32_t job, const float* qv, const float* kv, const float* vv) noexcept {
+            const double s = static_cast<double>(dot_f32(qv, kv, HD)) * static_cast<double>(inv_sqrt_d);
+            float* acc = o_acc.data() + static_cast<size_t>(job) * HD;
+            if (s > m_st[job]) {
+                const double sc = (l_st[job] > 0.0) ? std::exp((std::max)(-80.0, m_st[job] - s)) : 0.0;
+                if (sc != 0.0) scale_vec_f32(acc, static_cast<float>(sc), HD);
+                l_st[job] = l_st[job] * sc + 1.0;
+                m_st[job] = s;
+                axpy_f32(acc, 1.0f, vv, HD);
+            } else {
+                const double wt = std::exp((std::max)(-80.0, s - m_st[job]));
+                l_st[job] += wt;
+                axpy_f32(acc, static_cast<float>(wt), vv, HD);
+            }
+        };
+
+        const uint32_t max_q_pos = pos_offset + M - 1u;
+        std::vector<float> page_kv_tmp;
+        for (uint32_t p = 0u; p < static_cast<uint32_t>(ls.sealed_pages.size()); ++p) {
+            const auto& desc = ls.sealed_pages[p];
+            if (desc.num_tokens == 0u || desc.start_tok > static_cast<uint64_t>(max_q_pos)) continue;
+            if (desc.start_tok >= static_cast<uint64_t>(pos_offset)) continue;
+            const float* kv_ptr = nullptr;
+            if (!load_disk_page_f32(layer_idx, p, page_kv_tmp, kv_ptr)) return false;
+            const size_t half_elems = static_cast<size_t>(NKV) * desc.num_tokens * HD;
+            const uint32_t pg_start = static_cast<uint32_t>(desc.start_tok);
+            const uint32_t pg_toks = desc.num_tokens;
+            for (uint32_t job = 0u; job < total_jobs; ++job) {
+                const uint32_t m = job / NH;
+                const uint32_t qh = job % NH;
+                const uint32_t kvh = (qh * NKV) / NH;
+                const uint32_t q_pos = pos_offset + m;
+                if (pg_start > q_pos) continue;
+                const uint32_t t_end = (std::min)(pg_toks, (std::min)(pos_offset, q_pos + 1u) - pg_start);
+                const float* qv = q_mhd + (static_cast<size_t>(m) * NH + qh) * HD;
+                const float* kh = kv_ptr + static_cast<size_t>(kvh) * pg_toks * HD;
+                const float* vh = kv_ptr + half_elems + static_cast<size_t>(kvh) * pg_toks * HD;
+                for (uint32_t t = 0u; t < t_end; ++t) {
+                    update_job(job, qv, kh + static_cast<size_t>(t) * HD, vh + static_cast<size_t>(t) * HD);
+                }
+            }
+        }
+
+        if (ls.tail_len > 0u && ls.tail_start_tok < pos_offset) {
+            const uint32_t avail_tail = (std::min)(ls.tail_len, pos_offset - ls.tail_start_tok);
+            for (uint32_t job = 0u; job < total_jobs; ++job) {
+                const uint32_t m = job / NH;
+                const uint32_t qh = job % NH;
+                const uint32_t kvh = (qh * NKV) / NH;
+                const float* qv = q_mhd + (static_cast<size_t>(m) * NH + qh) * HD;
+                const float* kh = ls.k_tail_f32.data() + static_cast<size_t>(kvh) * PS * HD;
+                const float* vh = ls.v_tail_f32.data() + static_cast<size_t>(kvh) * PS * HD;
+                for (uint32_t t = 0u; t < avail_tail; ++t) {
+                    update_job(job, qv, kh + static_cast<size_t>(t) * HD, vh + static_cast<size_t>(t) * HD);
+                }
+            }
+        }
+
+        for (uint32_t job = 0u; job < total_jobs; ++job) {
+            const uint32_t m = job / NH;
+            const uint32_t qh = job % NH;
+            const uint32_t kvh = (qh * NKV) / NH;
+            const float* qv = q_mhd + (static_cast<size_t>(m) * NH + qh) * HD;
+            for (uint32_t nm = 0u; nm <= m; ++nm) {
+                const float* kv = k_new_mhd + (static_cast<size_t>(nm) * NKV + kvh) * HD;
+                const float* vv = v_new_mhd + (static_cast<size_t>(nm) * NKV + kvh) * HD;
+                update_job(job, qv, kv, vv);
+            }
+            float* dst = out_mhd + (static_cast<size_t>(m) * NH + qh) * HD;
+            const float inv_l = (l_st[job] > 0.0) ? static_cast<float>(1.0 / l_st[job]) : 0.0f;
+            const float* acc = o_acc.data() + static_cast<size_t>(job) * HD;
+            for (uint32_t d = 0u; d < HD; ++d) dst[d] = acc[d] * inv_l;
+        }
+        return true;
+    }
+
+    bool commit_disk_kv_tokens(
+        uint32_t layer_idx,
+        const float* k_new_mhd,
+        const float* v_new_mhd,
+        uint32_t M,
+        uint32_t pos_offset
+    ) {
+        const uint32_t NKV = num_kv_heads;
+        const uint32_t HD = head_dim;
+        const uint32_t PS = disk_page_size;
+        auto& ls = disk_layers[layer_idx];
+        for (uint32_t m = 0u; m < M; ++m) {
+            const uint32_t slot = pos_offset + m;
+            if (slot < ls.tail_start_tok) return false;
+            const uint32_t in_page = slot - ls.tail_start_tok;
+            if (in_page >= PS) return false;
+            for (uint32_t kvh = 0u; kvh < NKV; ++kvh) {
+                const size_t dst_off = (static_cast<size_t>(kvh) * PS + in_page) * HD;
+                const size_t src_off = (static_cast<size_t>(m) * NKV + kvh) * HD;
+                std::memcpy(ls.k_tail_f32.data() + dst_off, k_new_mhd + src_off, static_cast<size_t>(HD) * sizeof(float));
+                std::memcpy(ls.v_tail_f32.data() + dst_off, v_new_mhd + src_off, static_cast<size_t>(HD) * sizeof(float));
+            }
+            if (in_page + 1u > ls.tail_len) ls.tail_len = in_page + 1u;
+            if (ls.tail_len == PS) {
+                if (!seal_disk_page(layer_idx)) return false;
+            }
+        }
+        return true;
+    }
+
+    bool ensure_workspace(uint32_t M) {
+        if (M <= ws_cap_m) return true;
+        try {
+            const uint32_t new_m = (std::min<uint32_t>)(max_seq_len, (std::max<uint32_t>)(M, ws_cap_m > (std::numeric_limits<uint32_t>::max)() / 2u ? max_seq_len : ws_cap_m * 2u));
+            const uint64_t H = hidden_dim;
+            const uint64_t I = inter_dim;
+            uint64_t Q = 0ull, KV = 0ull, QKV = 0ull, mh = 0ull, mi = 0ull, mq = 0ull, mkv = 0ull, mqkv = 0ull;
+            if (!mul_u64_rt(num_heads, head_dim, Q) ||
+                !mul_u64_rt(num_kv_heads, head_dim, KV) ||
+                !add_u64_rt(Q, KV, QKV) || !add_u64_rt(QKV, KV, QKV) ||
+                !mul_u64_rt(new_m, H, mh) || !mul_u64_rt(new_m, I, mi) ||
+                !mul_u64_rt(new_m, Q, mq) || !mul_u64_rt(new_m, KV, mkv) ||
+                !mul_u64_rt(new_m, QKV, mqkv)) {
+                return false;
+            }
+            const uint64_t max_sz = static_cast<uint64_t>((std::numeric_limits<size_t>::max)());
+            if (mh > max_sz || mi > max_sz || mq > max_sz || mkv > max_sz || mqkv > max_sz) {
+                return false;
+            }
+            ws_x.resize(static_cast<size_t>(mh));
+            ws_h.resize(static_cast<size_t>(mh));
+            ws_q.resize(static_cast<size_t>(mq));
+            ws_k.resize(static_cast<size_t>(mkv));
+            ws_v.resize(static_cast<size_t>(mkv));
+            ws_qkv.resize(static_cast<size_t>(mqkv));
+            ws_attn_out.resize(static_cast<size_t>(mq));
+            ws_q_qh.resize(static_cast<size_t>(mq));
+            ws_attn_qh.resize(static_cast<size_t>(mq));
+            ws_gate.resize(static_cast<size_t>(mi));
+            ws_up.resize(static_cast<size_t>(mi));
+            ws_ffn_mid.resize(static_cast<size_t>(mi));
+            ws_ffn_out.resize(static_cast<size_t>(mh));
+            ws_qpos.resize(new_m);
+            ws_cap_m = new_m;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool init_kv_storage() {
+        try {
+            disk_page_size = 64u;
+            const int32_t req_kv = cfg.kv_mode;
+            if (req_kv == NEXUS_RT_KV_DISK_PAGED) {
+                if (cfg.kv_codec_mode < 0 || cfg.kv_codec_mode > 2) return false;
+                if ((cfg.kv_codec_mode == 1 || cfg.kv_codec_mode == 2) && (head_dim % 32u) != 0u) return false;
+
+                std::string dir_s;
+                bool temp_owned = false;
+                std::error_code ec;
+                if (cfg.kv_disk_dir_utf8 && cfg.kv_disk_dir_utf8[0] != '\0') {
+                    dir_s = cfg.kv_disk_dir_utf8;
+                } else {
+                    std::filesystem::path base = std::filesystem::temp_directory_path(ec);
+                    if (ec || base.empty()) {
+                        ec.clear();
+                        base = std::filesystem::path("/tmp");
+                    }
+                    const std::string sub = "nexus_v51_kv_" +
+                        std::to_string(reinterpret_cast<uintptr_t>(this)) + "_" +
+                        std::to_string(next_stream_temp_id());
+                    const std::filesystem::path tp = base / sub;
+                    const std::u8string u8 = tp.u8string();
+                    dir_s.assign(u8.begin(), u8.end());
+                    temp_owned = true;
+                }
+                const std::filesystem::path dir_p = utf8_to_path(dir_s);
+                std::filesystem::create_directories(dir_p, ec);
+                if (ec) return false;
+                const std::string slab_name = "kv_stream_" + std::to_string(next_stream_temp_id()) + ".bin";
+                const std::filesystem::path slab_p = dir_p / slab_name;
+                const std::u8string slab_u8 = slab_p.u8string();
+                std::string slab_s(slab_u8.begin(), slab_u8.end());
+                if (!disk_slab.open_create(slab_s)) {
+                    if (temp_owned) std::filesystem::remove_all(dir_p, ec);
+                    return false;
+                }
+
+                disk_kv_active = true;
+                owns_kv_temp_dir = temp_owned;
+                kv_dir_path = std::move(dir_s);
+                kv_slab_path = std::move(slab_s);
+                disk_kv_codec = cfg.kv_codec_mode;
+                disk_ram_cache_bytes = cfg.kv_ram_cache_bytes;
+                disk_ram_cache_used = 0ull;
+                disk_slab_write_off = 0ull;
+                if (disk_kv_codec == 1 || disk_kv_codec == 2) {
+                    fill_disk_kv_rademacher(head_dim, disk_rademacher);
+                }
+                const size_t tail_elems = static_cast<size_t>(num_kv_heads) * disk_page_size * head_dim;
+                disk_layers.resize(num_layers);
+                for (uint32_t l = 0u; l < num_layers; ++l) {
+                    auto& ls = disk_layers[l];
+                    ls.sealed_pages.clear();
+                    ls.tail_start_tok = 0u;
+                    ls.tail_len = 0u;
+                    ls.k_tail_f32.assign(tail_elems, 0.0f);
+                    ls.v_tail_f32.assign(tail_elems, 0.0f);
+                }
+                eff_kv_mode = NEXUS_RT_KV_DISK_PAGED;
+                parseval_bits = 0;
+                parseval_tok_bytes = 0u;
+                return true;
+            }
+
+            if (req_kv == NEXUS_RT_KV_NXQ4_PARSEVAL && (head_dim % 32u) == 0u) {
+                eff_kv_mode = NEXUS_RT_KV_NXQ4_PARSEVAL;
+                parseval_bits = 4;
+                parseval_tok_bytes = static_cast<size_t>(head_dim / 32u) * 18u;
+            } else if (req_kv == NEXUS_RT_KV_NXQ2_E8_PARS && (head_dim % 32u) == 0u) {
+                eff_kv_mode = NEXUS_RT_KV_NXQ2_E8_PARS;
+                parseval_bits = 28;
+                parseval_tok_bytes = static_cast<size_t>(head_dim / 32u) * 10u;
+            } else {
+                eff_kv_mode = NEXUS_RT_KV_FP32;
+                parseval_bits = 0;
+                parseval_tok_bytes = 0u;
+            }
+
+            if (eff_kv_mode == NEXUS_RT_KV_FP32) {
+                const size_t sz = static_cast<size_t>(num_kv_heads) * max_seq_len * head_dim;
+                k_cache_f32.assign(num_layers, std::vector<float>(sz, 0.0f));
+                v_cache_f32.assign(num_layers, std::vector<float>(sz, 0.0f));
+            } else {
+                const size_t sz = static_cast<size_t>(num_kv_heads) * max_seq_len * parseval_tok_bytes;
+                k_cache_nxq.assign(num_layers, std::vector<uint8_t>(sz, 0u));
+                v_cache_nxq.assign(num_layers, std::vector<uint8_t>(sz, 0u));
+                ws_kv_pack_k.resize(sz);
+                ws_kv_pack_v.resize(sz);
+            }
+            return true;
+        } catch (...) {
+            close_disk_kv();
+            return false;
+        }
+    }
+
+    void reset_state() noexcept {
+        drain_prefetch_worker_for_reset();
+        cur_pos = 0u;
+        history.clear();
+        drafter.reset();
+        head_full_cached = false;
+        stat_disk_bytes_read.store(0ull, std::memory_order_relaxed);
+        stat_disk_reads.store(0ull, std::memory_order_relaxed);
+        stat_prefetch_hits.store(0ull, std::memory_order_relaxed);
+        stat_cache_hits.store(0ull, std::memory_order_relaxed);
+        stat_verify_waves = 0ull;
+        stat_draft_proposed = 0ull;
+        stat_draft_accepted = 0ull;
+        stat_tokens_emitted = 0ull;
+        for (auto& kc : k_cache_f32) std::fill(kc.begin(), kc.end(), 0.0f);
+        for (auto& vc : v_cache_f32) std::fill(vc.begin(), vc.end(), 0.0f);
+        for (auto& kc : k_cache_nxq) std::fill(kc.begin(), kc.end(), 0u);
+        for (auto& vc : v_cache_nxq) std::fill(vc.begin(), vc.end(), 0u);
+        if (disk_kv_active) {
+            clear_disk_lru();
+            disk_slab_write_off = 0ull;
+            (void)disk_slab.truncate(0ull);
+            for (auto& ls : disk_layers) {
+                ls.sealed_pages.clear();
+                ls.tail_start_tok = 0u;
+                ls.tail_len = 0u;
+                std::fill(ls.k_tail_f32.begin(), ls.k_tail_f32.end(), 0.0f);
+                std::fill(ls.v_tail_f32.begin(), ls.v_tail_f32.end(), 0.0f);
+            }
+        }
+    }
+
+    bool rewind_kv_to(uint32_t target_pos) noexcept {
+        if (disk_kv_active) {
+            for (uint32_t l = 0u; l < num_layers; ++l) {
+                if (!rewind_disk_layer(l, target_pos)) return false;
+            }
+        }
+        cur_pos = target_pos;
+        return true;
+    }
+
+    int32_t compute_layer_attention_and_ffn(
+        uint32_t l,
+        const StreamLayerLayout& lay,
+        const uint8_t* layer_buf_or_null,
+        uint32_t M,
+        uint32_t pos_offset,
+        int32_t update_kv
+    ) {
+        const uint32_t H = hidden_dim;
+        const uint32_t I = inter_dim;
+        const uint32_t NH = num_heads;
+        const uint32_t NKV = num_kv_heads;
+        const uint32_t HD = head_dim;
+        const uint32_t QDIM = NH * HD;
+        const uint32_t KVDIM = NKV * HD;
+        const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(HD));
+
+        auto get_tensor_ptr = [&](uint32_t slot, uint64_t& out_bytes) -> const uint8_t* {
+            const auto& t = lay.tensors[slot];
+            if (!t.present) {
+                out_bytes = 0ull;
+                return nullptr;
+            }
+            if (layer_buf_or_null) {
+                out_bytes = t.byte_size;
+                return layer_buf_or_null + static_cast<size_t>(lay.buf_off[slot]);
+            }
+            if (t.byte_size > tensor_stream_buf.size()) return nullptr;
+            if (!read_slice_counted(fg_files, t.shard_idx, t.file_offset, t.byte_size, tensor_stream_buf.data())) {
+                return nullptr;
+            }
+            out_bytes = t.byte_size;
+            return tensor_stream_buf.data();
+        };
+
+        // Pre-attention RMSNorm
+        if (lay.tensors[ST_ATTN_NORM].present) {
+            uint64_t nb = 0ull;
+            const uint8_t* np = get_tensor_ptr(ST_ATTN_NORM, nb);
+            if (!np || !decode_raw_buffer_f32(lay.tensors[ST_ATTN_NORM].qtype, np, nb, 1u, H, ws_attn_norm.data())) {
+                return -1;
+            }
+        } else {
+            std::fill(ws_attn_norm.begin(), ws_attn_norm.end(), 1.0f);
+        }
+        if (nexus_rmsnorm_f32(ws_x.data(), ws_attn_norm.data(), M, H, rms_eps, ws_h.data()) != 0) return -1;
+
+        // Q/K/V projection
+        if (lay.has_fused_qkv) {
+            uint64_t qb = 0ull;
+            const uint8_t* qp = get_tensor_ptr(ST_Q, qb);
+            if (!qp || apply_raw_weight_f32(
+                    lay.tensors[ST_Q].qtype, qp, qb,
+                    lay.tensors[ST_Q].rows, lay.tensors[ST_Q].cols,
+                    nullptr, ws_h.data(), M, ws_qkv.data()) != 0) {
+                return -1;
+            }
+            const uint32_t qkv_dim = QDIM + 2u * KVDIM;
+            for (uint32_t m = 0u; m < M; ++m) {
+                const float* row = ws_qkv.data() + static_cast<size_t>(m) * qkv_dim;
+                std::memcpy(ws_q.data() + static_cast<size_t>(m) * QDIM, row, static_cast<size_t>(QDIM) * sizeof(float));
+                std::memcpy(ws_k.data() + static_cast<size_t>(m) * KVDIM, row + QDIM, static_cast<size_t>(KVDIM) * sizeof(float));
+                std::memcpy(ws_v.data() + static_cast<size_t>(m) * KVDIM, row + QDIM + KVDIM, static_cast<size_t>(KVDIM) * sizeof(float));
+            }
+        } else if (layer_buf_or_null &&
+                   is_fused_nxq_qtype(lay.tensors[ST_Q].qtype) &&
+                   lay.tensors[ST_K].qtype == lay.tensors[ST_Q].qtype &&
+                   lay.tensors[ST_V].qtype == lay.tensors[ST_Q].qtype &&
+                   (H % 32u) == 0u) {
+            uint64_t qb = 0ull, kb = 0ull, vb = 0ull;
+            const uint8_t* qp = get_tensor_ptr(ST_Q, qb);
+            const uint8_t* kp = get_tensor_ptr(ST_K, kb);
+            const uint8_t* vp = get_tensor_ptr(ST_V, vb);
+            if (!qp || !kp || !vp) return -1;
+            if (nexus_nxq_qkv_proj_f32(
+                    qp, kp, vp, QDIM, KVDIM, KVDIM, H, lay.tensors[ST_Q].qtype,
+                    ws_h.data(), M, nullptr, nullptr, nullptr,
+                    ws_q.data(), ws_k.data(), ws_v.data()) != 0) {
+                return -1;
+            }
+        } else {
+            uint64_t qb = 0ull, kb = 0ull, vb = 0ull;
+            const uint8_t* qp = get_tensor_ptr(ST_Q, qb);
+            if (!qp || apply_raw_weight_f32(lay.tensors[ST_Q].qtype, qp, qb, QDIM, H, nullptr, ws_h.data(), M, ws_q.data()) != 0) {
+                return -1;
+            }
+            const uint8_t* kp = get_tensor_ptr(ST_K, kb);
+            if (!kp || apply_raw_weight_f32(lay.tensors[ST_K].qtype, kp, kb, KVDIM, H, nullptr, ws_h.data(), M, ws_k.data()) != 0) {
+                return -1;
+            }
+            const uint8_t* vp = get_tensor_ptr(ST_V, vb);
+            if (!vp || apply_raw_weight_f32(lay.tensors[ST_V].qtype, vp, vb, KVDIM, H, nullptr, ws_h.data(), M, ws_v.data()) != 0) {
+                return -1;
+            }
+        }
+
+        // Optional Q/K/V biases
+        if (lay.tensors[ST_Q_BIAS].present) {
+            uint64_t bb = 0ull;
+            const uint8_t* bp = get_tensor_ptr(ST_Q_BIAS, bb);
+            if (!bp || ws_qkv_bias.size() < QDIM ||
+                !decode_raw_buffer_f32(lay.tensors[ST_Q_BIAS].qtype, bp, bb, 1u, QDIM, ws_qkv_bias.data())) {
+                return -1;
+            }
+            add_row_bias_f32(ws_q.data(), ws_qkv_bias.data(), M, QDIM);
+        }
+        if (lay.tensors[ST_K_BIAS].present) {
+            uint64_t bb = 0ull;
+            const uint8_t* bp = get_tensor_ptr(ST_K_BIAS, bb);
+            if (!bp || ws_qkv_bias.size() < KVDIM ||
+                !decode_raw_buffer_f32(lay.tensors[ST_K_BIAS].qtype, bp, bb, 1u, KVDIM, ws_qkv_bias.data())) {
+                return -1;
+            }
+            add_row_bias_f32(ws_k.data(), ws_qkv_bias.data(), M, KVDIM);
+        }
+        if (lay.tensors[ST_V_BIAS].present) {
+            uint64_t bb = 0ull;
+            const uint8_t* bp = get_tensor_ptr(ST_V_BIAS, bb);
+            if (!bp || ws_qkv_bias.size() < KVDIM ||
+                !decode_raw_buffer_f32(lay.tensors[ST_V_BIAS].qtype, bp, bb, 1u, KVDIM, ws_qkv_bias.data())) {
+                return -1;
+            }
+            add_row_bias_f32(ws_v.data(), ws_qkv_bias.data(), M, KVDIM);
+        }
+
+        // Optional per-head QK-Norm before RoPE
+        if (lay.tensors[ST_Q_NORM].present) {
+            uint64_t nb = 0ull;
+            const uint8_t* np = get_tensor_ptr(ST_Q_NORM, nb);
+            if (!np || ws_qk_norm.size() < HD ||
+                !decode_raw_buffer_f32(lay.tensors[ST_Q_NORM].qtype, np, nb, 1u, HD, ws_qk_norm.data())) {
+                return -1;
+            }
+            rmsnorm_mhd_inplace_f32(ws_q.data(), ws_qk_norm.data(), M, NH, HD, rms_eps);
+        }
+        if (lay.tensors[ST_K_NORM].present) {
+            uint64_t nb = 0ull;
+            const uint8_t* np = get_tensor_ptr(ST_K_NORM, nb);
+            if (!np || ws_qk_norm.size() < HD ||
+                !decode_raw_buffer_f32(lay.tensors[ST_K_NORM].qtype, np, nb, 1u, HD, ws_qk_norm.data())) {
+                return -1;
+            }
+            rmsnorm_mhd_inplace_f32(ws_k.data(), ws_qk_norm.data(), M, NKV, HD, rms_eps);
+        }
+
+        // RoPE (half-split by default; interleaved only when GGUF metadata explicitly requests it)
+        apply_rope_mhd_inplace(ws_q.data(), M, NH, HD, pos_offset, cos_tbl.data(), sin_tbl.data(), rope_dim, rope_interleaved);
+        apply_rope_mhd_inplace(ws_k.data(), M, NKV, HD, pos_offset, cos_tbl.data(), sin_tbl.data(), rope_dim, rope_interleaved);
+
+        // Causal GQA Attention
+        if (disk_kv_active) {
+            if (update_kv != 0 && !rewind_disk_layer(l, pos_offset)) return -1;
+            if (!causal_gqa_disk_paged(l, ws_q.data(), ws_k.data(), ws_v.data(), M, pos_offset, inv_sqrt_d, ws_attn_out.data())) {
+                return -1;
+            }
+            if (update_kv != 0 && !commit_disk_kv_tokens(l, ws_k.data(), ws_v.data(), M, pos_offset)) {
+                return -1;
+            }
+        } else if (eff_kv_mode == NEXUS_RT_KV_FP32) {
+            float* kc = k_cache_f32[l].data();
+            float* vc = v_cache_f32[l].data();
+            if (update_kv != 0) {
+                for (uint32_t m = 0u; m < M; ++m) {
+                    const uint32_t slot = pos_offset + m;
+                    for (uint32_t kvh = 0u; kvh < NKV; ++kvh) {
+                        const size_t dst_off = (static_cast<size_t>(kvh) * max_seq_len + slot) * HD;
+                        const size_t src_off = (static_cast<size_t>(m) * NKV + kvh) * HD;
+                        std::memcpy(kc + dst_off, ws_k.data() + src_off, static_cast<size_t>(HD) * sizeof(float));
+                        std::memcpy(vc + dst_off, ws_v.data() + src_off, static_cast<size_t>(HD) * sizeof(float));
+                    }
+                }
+            }
+            causal_gqa_fp32(
+                ws_q.data(), ws_k.data(), ws_v.data(),
+                kc, vc, max_seq_len, M, pos_offset, NH, NKV, HD, inv_sqrt_d, ws_attn_out.data());
+        } else {
+            const uint32_t seq_len = pos_offset + M;
+            const size_t tok_b = parseval_tok_bytes;
+            const bool is4 = (eff_kv_mode == NEXUS_RT_KV_NXQ4_PARSEVAL);
+            auto pack_one = [&](const float* src, uint8_t* dst) noexcept -> int32_t {
+                return is4
+                    ? nexus_nxq4_h_pack_f32(src, 1u, HD, 1, dst)
+                    : nexus_nxq2_e8_pack_f32(src, 1u, HD, 1, dst);
+            };
+            uint8_t* k_store = k_cache_nxq[l].data();
+            uint8_t* v_store = v_cache_nxq[l].data();
+            if (update_kv != 0) {
+                for (uint32_t m = 0u; m < M; ++m) {
+                    const uint32_t slot = pos_offset + m;
+                    for (uint32_t kvh = 0u; kvh < NKV; ++kvh) {
+                        const size_t dst_off = (static_cast<size_t>(kvh) * max_seq_len + slot) * tok_b;
+                        const size_t src_off = (static_cast<size_t>(m) * NKV + kvh) * HD;
+                        if (pack_one(ws_k.data() + src_off, k_store + dst_off) != 0 ||
+                            pack_one(ws_v.data() + src_off, v_store + dst_off) != 0) {
+                            return -1;
+                        }
+                    }
+                }
+            }
+            const uint8_t* k_arg = k_store;
+            const uint8_t* v_arg = v_store;
+            if (update_kv == 0 || seq_len != max_seq_len) {
+                for (uint32_t kvh = 0u; kvh < NKV; ++kvh) {
+                    const size_t src_h = static_cast<size_t>(kvh) * max_seq_len * tok_b;
+                    const size_t dst_h = static_cast<size_t>(kvh) * seq_len * tok_b;
+                    if (pos_offset > 0u) {
+                        std::memcpy(ws_kv_pack_k.data() + dst_h, k_store + src_h, static_cast<size_t>(pos_offset) * tok_b);
+                        std::memcpy(ws_kv_pack_v.data() + dst_h, v_store + src_h, static_cast<size_t>(pos_offset) * tok_b);
+                    }
+                    if (update_kv != 0) {
+                        std::memcpy(
+                            ws_kv_pack_k.data() + dst_h + static_cast<size_t>(pos_offset) * tok_b,
+                            k_store + src_h + static_cast<size_t>(pos_offset) * tok_b,
+                            static_cast<size_t>(M) * tok_b);
+                        std::memcpy(
+                            ws_kv_pack_v.data() + dst_h + static_cast<size_t>(pos_offset) * tok_b,
+                            v_store + src_h + static_cast<size_t>(pos_offset) * tok_b,
+                            static_cast<size_t>(M) * tok_b);
+                    } else {
+                        for (uint32_t m = 0u; m < M; ++m) {
+                            const size_t dst_off = dst_h + static_cast<size_t>(pos_offset + m) * tok_b;
+                            const size_t src_off = (static_cast<size_t>(m) * NKV + kvh) * HD;
+                            if (pack_one(ws_k.data() + src_off, ws_kv_pack_k.data() + dst_off) != 0 ||
+                                pack_one(ws_v.data() + src_off, ws_kv_pack_v.data() + dst_off) != 0) {
+                                return -1;
+                            }
+                        }
+                    }
+                }
+                k_arg = ws_kv_pack_k.data();
+                v_arg = ws_kv_pack_v.data();
+            }
+            for (uint32_t m = 0u; m < M; ++m) {
+                ws_qpos[m] = static_cast<int64_t>(pos_offset + m);
+                for (uint32_t qh = 0u; qh < NH; ++qh) {
+                    std::memcpy(
+                        ws_q_qh.data() + (static_cast<size_t>(qh) * M + m) * HD,
+                        ws_q.data() + (static_cast<size_t>(m) * NH + qh) * HD,
+                        static_cast<size_t>(HD) * sizeof(float));
+                }
+            }
+            if (nexus_kv_attend_nxq_parseval_f32(
+                    ws_q_qh.data(), k_arg, v_arg, NH, NKV, M, seq_len, HD,
+                    parseval_bits, 0, inv_sqrt_d, 1, ws_qpos.data(), ws_attn_qh.data()) != 0) {
+                return -1;
+            }
+            for (uint32_t m = 0u; m < M; ++m) {
+                for (uint32_t qh = 0u; qh < NH; ++qh) {
+                    std::memcpy(
+                        ws_attn_out.data() + (static_cast<size_t>(m) * NH + qh) * HD,
+                        ws_attn_qh.data() + (static_cast<size_t>(qh) * M + m) * HD,
+                        static_cast<size_t>(HD) * sizeof(float));
+                }
+            }
+        }
+
+        // O-proj + residual
+        {
+            uint64_t ob = 0ull;
+            const uint8_t* op = get_tensor_ptr(ST_O, ob);
+            if (!op || apply_raw_weight_f32(lay.tensors[ST_O].qtype, op, ob, H, QDIM, nullptr, ws_attn_out.data(), M, ws_ffn_out.data()) != 0) {
+                return -1;
+            }
+        }
+        axpy_f32(ws_x.data(), 1.0f, ws_ffn_out.data(), M * H);
+
+        // Pre-FFN RMSNorm
+        if (lay.tensors[ST_FFN_NORM].present) {
+            uint64_t nb = 0ull;
+            const uint8_t* np = get_tensor_ptr(ST_FFN_NORM, nb);
+            if (!np || !decode_raw_buffer_f32(lay.tensors[ST_FFN_NORM].qtype, np, nb, 1u, H, ws_ffn_norm.data())) {
+                return -1;
+            }
+        } else {
+            std::fill(ws_ffn_norm.begin(), ws_ffn_norm.end(), 1.0f);
+        }
+        if (nexus_rmsnorm_f32(ws_x.data(), ws_ffn_norm.data(), M, H, rms_eps, ws_h.data()) != 0) return -1;
+
+        // SwiGLU FFN
+        if (layer_buf_or_null &&
+            is_fused_nxq_qtype(lay.tensors[ST_GATE].qtype) &&
+            lay.tensors[ST_UP].qtype == lay.tensors[ST_GATE].qtype &&
+            (H % 32u) == 0u) {
+            uint64_t gb = 0ull, ub = 0ull;
+            const uint8_t* gp = get_tensor_ptr(ST_GATE, gb);
+            const uint8_t* up = get_tensor_ptr(ST_UP, ub);
+            if (!gp || !up) return -1;
+            if (nexus_nxq_ffn_swiglu_f32(
+                    gp, up, I, H, lay.tensors[ST_GATE].qtype,
+                    ws_h.data(), M, 0.0f, nullptr, nullptr, ws_ffn_mid.data(), nullptr) != 0) {
+                return -1;
+            }
+        } else {
+            uint64_t gb = 0ull, ub = 0ull;
+            const uint8_t* gp = get_tensor_ptr(ST_GATE, gb);
+            if (!gp || apply_raw_weight_f32(lay.tensors[ST_GATE].qtype, gp, gb, I, H, nullptr, ws_h.data(), M, ws_gate.data()) != 0) {
+                return -1;
+            }
+            const uint8_t* up = get_tensor_ptr(ST_UP, ub);
+            if (!up || apply_raw_weight_f32(lay.tensors[ST_UP].qtype, up, ub, I, H, nullptr, ws_h.data(), M, ws_up.data()) != 0) {
+                return -1;
+            }
+            if (nexus_swiglu_act_f32(ws_gate.data(), ws_up.data(), static_cast<size_t>(M) * I, ws_ffn_mid.data()) != 0) {
+                return -1;
+            }
+        }
+
+        // Down-proj + residual
+        {
+            uint64_t db = 0ull;
+            const uint8_t* dp = get_tensor_ptr(ST_DOWN, db);
+            if (!dp || apply_raw_weight_f32(lay.tensors[ST_DOWN].qtype, dp, db, H, I, nullptr, ws_ffn_mid.data(), M, ws_ffn_out.data()) != 0) {
+                return -1;
+            }
+        }
+        axpy_f32(ws_x.data(), 1.0f, ws_ffn_out.data(), M * H);
+        return 0;
+    }
+
+    int32_t apply_lm_head_tiled(const float* h_ptr, uint32_t M_eff, float* out_logits_f32) {
+        const uint32_t V = vocab_size;
+        const uint32_t H = hidden_dim;
+
+        // If sharing a ring slot buffer for ultra-tight RAM budgets, acquire slot 0 cleanly.
+        RingReleaser shared_guard{};
+        uint8_t* tile_ptr = nullptr;
+        uint64_t tile_cap = 0ull;
+        if (head_uses_shared_buf) {
+            if (!tensor_stream_mode && eff_ring_slots > 0u) {
+                uint32_t slot_idx = 0u;
+                {
+                    std::unique_lock<std::mutex> lk(ring_mtx);
+                    uint32_t best = eff_ring_slots;
+                    uint64_t best_seq = (std::numeric_limits<uint64_t>::max)();
+                    while (best >= eff_ring_slots) {
+                        bool any_loading = false;
+                        for (uint32_t s = 0u; s < eff_ring_slots; ++s) {
+                            const auto& sl = ring_slots[s];
+                            if (sl.state == SlotState::LOADING) any_loading = true;
+                            if (sl.ref_count > 0u || sl.state == SlotState::LOADING) continue;
+                            if (sl.state == SlotState::EMPTY) { best = s; break; }
+                            if (sl.last_use_seq < best_seq) { best_seq = sl.last_use_seq; best = s; }
+                        }
+                        if (best >= eff_ring_slots) {
+                            if (stop_worker && !any_loading) return -1;
+                            ring_cv.wait(lk);
+                        }
+                    }
+                    slot_idx = best;
+                    ring_slots[slot_idx].layer_id = -1;
+                    ring_slots[slot_idx].state = SlotState::EMPTY;
+                    ring_slots[slot_idx].ref_count = 1u;
+                    ring_slots[slot_idx].from_prefetch = false;
+                }
+                shared_guard.rt = this;
+                shared_guard.slot = slot_idx;
+                shared_guard.active = true;
+                tile_ptr = ring_slots[slot_idx].buf.data();
+                tile_cap = static_cast<uint64_t>(ring_slots[slot_idx].buf.size());
+            } else {
+                tile_ptr = tensor_stream_buf.data();
+                tile_cap = static_cast<uint64_t>(tensor_stream_buf.size());
+            }
+        } else {
+            tile_ptr = head_tile_buf.data();
+            tile_cap = static_cast<uint64_t>(head_tile_buf.size());
+        }
+
+        if (!tile_ptr || tile_cap == 0ull) return -1;
+
+        if (!lm_head_row_tileable) {
+            if (lm_head_loc.byte_size > tile_cap) return -1;
+            if (!head_full_cached) {
+                if (!read_slice_counted(fg_files, lm_head_loc.shard_idx, lm_head_loc.file_offset, lm_head_loc.byte_size, tile_ptr)) {
+                    return -1;
+                }
+                if (!head_uses_shared_buf) head_full_cached = true;
+            } else {
+                stat_cache_hits.fetch_add(1ull, std::memory_order_relaxed);
+            }
+            return apply_raw_weight_f32(
+                lm_head_loc.qtype, tile_ptr, lm_head_loc.byte_size, V, H, nullptr, h_ptr, M_eff, out_logits_f32);
+        }
+
+        // Check optional head_tile_rows * hidden_dim and M * vocab_size overflow guards
+        const uint64_t rb = lm_head_loc.row_bytes;
+        if (rb == 0ull || tile_cap < rb) return -1;
+        uint32_t eff_tile_rows = head_tile_rows;
+        const uint32_t max_rows_in_buf = static_cast<uint32_t>((std::min<uint64_t>)(V, tile_cap / rb));
+        if (eff_tile_rows == 0u || eff_tile_rows > max_rows_in_buf) {
+            eff_tile_rows = max_rows_in_buf;
+        }
+        if (eff_tile_rows == 0u) return -1;
+
+        uint64_t tile_h_elems = 0ull, mv_elems = 0ull;
+        if (!mul_u64_rt(static_cast<uint64_t>(eff_tile_rows), static_cast<uint64_t>(H), tile_h_elems) ||
+            !mul_u64_rt(static_cast<uint64_t>(M_eff), static_cast<uint64_t>(V), mv_elems) ||
+            mv_elems > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+            return -1;
+        }
+
+        // If full head fits inside the dedicated tile buffer, keep it cached across calls.
+        if (!head_uses_shared_buf && eff_tile_rows >= V && head_full_cached) {
+            stat_cache_hits.fetch_add(1ull, std::memory_order_relaxed);
+            return apply_raw_weight_f32(
+                lm_head_loc.qtype, tile_ptr, static_cast<uint64_t>(V) * rb, V, H, nullptr, h_ptr, M_eff, out_logits_f32);
+        }
+
+        if (M_eff > 1u) {
+            uint64_t mt_elems = 0ull;
+            if (!mul_u64_rt(static_cast<uint64_t>(M_eff), static_cast<uint64_t>(eff_tile_rows), mt_elems) ||
+                mt_elems > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+                return -1;
+            }
+            ws_tile_logits.resize(static_cast<size_t>(mt_elems));
+        }
+        for (uint32_t row0 = 0u; row0 < V; row0 += eff_tile_rows) {
+            const uint32_t nrows = (std::min<uint32_t>)(eff_tile_rows, V - row0);
+            const uint64_t nbytes = static_cast<uint64_t>(nrows) * rb;
+            const uint64_t abs_off = lm_head_loc.file_offset + static_cast<uint64_t>(row0) * rb;
+            if (!read_slice_counted(fg_files, lm_head_loc.shard_idx, abs_off, nbytes, tile_ptr)) {
+                return -1;
+            }
+            if (M_eff == 1u) {
+                if (apply_raw_weight_f32(
+                        lm_head_loc.qtype, tile_ptr, nbytes, nrows, H, nullptr, h_ptr, 1u, out_logits_f32 + row0) != 0) {
+                    return -1;
+                }
+            } else {
+                if (apply_raw_weight_f32(
+                        lm_head_loc.qtype, tile_ptr, nbytes, nrows, H, nullptr, h_ptr, M_eff, ws_tile_logits.data()) != 0) {
+                    return -1;
+                }
+                for (uint32_t m = 0u; m < M_eff; ++m) {
+                    std::memcpy(
+                        out_logits_f32 + static_cast<size_t>(m) * V + row0,
+                        ws_tile_logits.data() + static_cast<size_t>(m) * nrows,
+                        static_cast<size_t>(nrows) * sizeof(float));
+                }
+            }
+        }
+        if (!head_uses_shared_buf && eff_tile_rows >= V) {
+            head_full_cached = true;
+        }
+        return 0;
+    }
+
+    int32_t forward_internal(
+        const int32_t* token_ids,
+        uint32_t M,
+        uint32_t pos_offset,
+        int32_t update_kv,
+        int32_t only_last_logits,
+        float* out_logits_f32
+    ) {
+        if (!token_ids || !out_logits_f32 || M == 0u) return -1;
+        if (pos_offset > max_seq_len || M > max_seq_len - pos_offset) return -1;
+        if (!ensure_workspace(M)) return -1;
+
+        const uint32_t H = hidden_dim;
+        const uint32_t V = vocab_size;
+        const uint64_t emb_rb = emb_loc.row_bytes;
+        if (emb_rb == 0ull) return -1;
+        if (ws_emb_row.size() < emb_rb) ws_emb_row.resize(static_cast<size_t>(emb_rb));
+
+        // 1. Streamed embedding gather (zero full-table RAM footprint)
+        for (uint32_t m = 0u; m < M; ++m) {
+            const int32_t tid = token_ids[m];
+            if (tid < 0 || static_cast<uint32_t>(tid) >= V) return -1;
+            const uint64_t abs_off = emb_loc.file_offset + static_cast<uint64_t>(tid) * emb_rb;
+            if (!read_slice_counted(fg_files, emb_loc.shard_idx, abs_off, emb_rb, ws_emb_row.data())) {
+                return -1;
+            }
+            if (!decode_raw_buffer_f32(
+                    emb_loc.qtype, ws_emb_row.data(), emb_rb, 1u, H, ws_x.data() + static_cast<size_t>(m) * H)) {
+                return -1;
+            }
+        }
+
+        // 2. Layers 0..L-1 (pinned hit OR async prefetched ring slot OR sub-layer tensor stream)
+        for (uint32_t l = 0u; l < num_layers; ++l) {
+            if (is_pinned[l]) {
+                stat_cache_hits.fetch_add(1ull, std::memory_order_relaxed);
+                enqueue_next_streamed_prefetch(l);
+                if (compute_layer_attention_and_ffn(l, layer_layouts[l], pinned_bufs[l].data(), M, pos_offset, update_kv) != 0) {
+                    return -1;
+                }
+            } else if (tensor_stream_mode) {
+                if (compute_layer_attention_and_ffn(l, layer_layouts[l], nullptr, M, pos_offset, update_kv) != 0) {
+                    return -1;
+                }
+            } else {
+                uint32_t slot_idx = 0u;
+                if (!acquire_streamed_layer(l, slot_idx)) return -1;
+                RingReleaser guard{this, slot_idx, true};
+                enqueue_next_streamed_prefetch(l);
+                if (compute_layer_attention_and_ffn(l, layer_layouts[l], ring_slots[slot_idx].buf.data(), M, pos_offset, update_kv) != 0) {
+                    return -1;
+                }
+            }
+        }
+
+        if (update_kv != 0) {
+            cur_pos = pos_offset + M;
+        }
+
+        // 3. Final RMSNorm + streamed tiled lm_head
+        if (nexus_rmsnorm_f32(ws_x.data(), final_norm_f32.data(), M, H, rms_eps, ws_h.data()) != 0) {
+            return -1;
+        }
+        if (only_last_logits != 0) {
+            const float* last_h = ws_h.data() + static_cast<size_t>(M - 1u) * H;
+            return apply_lm_head_tiled(last_h, 1u, out_logits_f32);
+        }
+        return apply_lm_head_tiled(ws_h.data(), M, out_logits_f32);
+    }
+};
+
+extern "C" {
+
+NEXUS_API NexusStreamingRuntime* nexus_streaming_runtime_open_gguf(
+    const char* first_shard_or_single_gguf_utf8,
+    const NexusStreamingConfig* cfg_or_null
+) {
+    if (!first_shard_or_single_gguf_utf8 || first_shard_or_single_gguf_utf8[0] == '\0') {
+        return nullptr;
+    }
+    try {
+        nexus::gguf::ShardedGgufSet set;
+        if (!set.open(std::string(first_shard_or_single_gguf_utf8), nullptr)) return nullptr;
+
+        const std::string arch = set.get_str("general.architecture", "");
+        const auto resolve_kv_key = [&](const char* suffix) -> std::string {
+            if (!arch.empty()) {
+                const std::string k = arch + "." + suffix;
+                if (set.find_kv(k)) return k;
+            }
+            const std::string bare(suffix);
+            if (set.find_kv(bare)) return bare;
+            const std::string tail = std::string(".") + suffix;
+            for (size_t si = 0u; si < set.shard_count(); ++si) {
+                for (const auto& kv : set.shard(si).metadata()) {
+                    if (kv.first.size() > tail.size() &&
+                        kv.first.compare(kv.first.size() - tail.size(), tail.size(), tail) == 0) {
+                        return kv.first;
+                    }
+                }
+            }
+            return {};
+        };
+        const auto get_u32_arch = [&](const char* suffix, uint32_t def) -> uint32_t {
+            const std::string k = resolve_kv_key(suffix);
+            return k.empty() ? def : set.get_u32(k, def);
+        };
+        const auto get_f32_arch = [&](const char* suffix, float def) -> float {
+            const std::string k = resolve_kv_key(suffix);
+            return k.empty() ? def : set.get_f32(k, def);
+        };
+        const auto get_rope_interleaved = [&]() -> bool {
+            const std::string k_style = resolve_kv_key("rope.style");
+            if (!k_style.empty()) {
+                const std::string sv = set.get_str(k_style, "");
+                if (sv == "norm" || sv == "interleaved") return true;
+                if (sv == "neox" || sv == "half_split") return false;
+            }
+            const std::string k_neox = resolve_kv_key("rope.neox");
+            if (!k_neox.empty()) {
+                const auto* v = set.find_kv(k_neox);
+                if (v) {
+                    bool bv = true;
+                    if (v->as_bool(bv)) return !bv;
+                    uint64_t uv = 1ull;
+                    if (v->as_u64(uv)) return uv == 0ull;
+                }
+            }
+            const std::string k_norm = resolve_kv_key("rope.interleaved");
+            if (!k_norm.empty()) {
+                const auto* v = set.find_kv(k_norm);
+                if (v) {
+                    bool bv = false;
+                    if (v->as_bool(bv)) return bv;
+                    uint64_t uv = 0ull;
+                    if (v->as_u64(uv)) return uv != 0ull;
+                }
+            }
+            return false; // default half-split (preserves Tests 1-11 bit-identically)
+        };
+
+        auto rt = std::make_unique<NexusStreamingRuntime>();
+        if (cfg_or_null) {
+            rt->cfg = *cfg_or_null;
+        } else {
+            rt->cfg = {};
+            rt->cfg.ring_slots = 2u;
+            rt->cfg.kv_mode = NEXUS_RT_KV_DISK_PAGED;
+            rt->cfg.enable_ngram_draft = 1u;
+        }
+
+        // Open independent read-only positional handles for foreground & background threads.
+        const size_t n_shards = set.shard_count();
+        rt->shard_paths.reserve(n_shards);
+        rt->fg_files.resize(n_shards);
+        rt->bg_files.resize(n_shards);
+        for (size_t i = 0u; i < n_shards; ++i) {
+            const std::string sp = set.shard_path(i);
+            rt->shard_paths.push_back(sp);
+            if (!rt->fg_files[i].open(sp, false, nullptr) || !rt->bg_files[i].open(sp, false, nullptr)) {
+                return nullptr;
+            }
+        }
+
+        // Embedding & output head metadata
+        if (!fill_stream_tensor_loc(set, "token_embd.weight", rt->emb_loc) ||
+            rt->emb_loc.cols == 0u || rt->emb_loc.rows == 0u) {
+            return nullptr;
+        }
+        rt->hidden_dim = rt->emb_loc.cols;
+        rt->vocab_size = rt->emb_loc.rows;
+
+        if (!fill_stream_tensor_loc(set, "output_norm.weight", rt->final_norm_loc) ||
+            rt->final_norm_loc.n_elements != rt->hidden_dim) {
+            return nullptr;
+        }
+        {
+            std::vector<uint8_t> raw_fn(static_cast<size_t>(rt->final_norm_loc.byte_size));
+            if (!rt->fg_files[rt->final_norm_loc.shard_idx].read_at(
+                    rt->final_norm_loc.file_offset, raw_fn.data(), raw_fn.size(), nullptr)) {
+                return nullptr;
+            }
+            rt->final_norm_f32.resize(rt->hidden_dim);
+            if (!decode_raw_buffer_f32(
+                    rt->final_norm_loc.qtype, raw_fn.data(), raw_fn.size(), 1u, rt->hidden_dim, rt->final_norm_f32.data())) {
+                return nullptr;
+            }
+        }
+
+        if (set.find_tensor("output.weight") != nullptr) {
+            if (!fill_stream_tensor_loc(set, "output.weight", rt->lm_head_loc)) return nullptr;
+            if (rt->lm_head_loc.rows != rt->vocab_size || rt->lm_head_loc.cols != rt->hidden_dim) return nullptr;
+            rt->lm_head_tied = false;
+        } else {
+            rt->lm_head_loc = rt->emb_loc;
+            rt->lm_head_tied = true;
+        }
+        rt->lm_head_row_tileable =
+            (rt->lm_head_loc.qtype != NEXUS_QTYPE_NXQ_MIX) &&
+            (rt->lm_head_loc.row_bytes > 0ull) &&
+            (rt->lm_head_loc.row_bytes <= (std::numeric_limits<uint64_t>::max)() / rt->vocab_size) &&
+            (rt->lm_head_loc.row_bytes * rt->vocab_size == rt->lm_head_loc.byte_size);
+
+        // Layer discovery
+        uint32_t num_layers = get_u32_arch("block_count", 0u);
+        if (num_layers == 0u) {
+            while (set.find_tensor("blk." + std::to_string(num_layers) + ".attn_q.weight") != nullptr ||
+                   set.find_tensor("blk." + std::to_string(num_layers) + ".attn_qkv.weight") != nullptr) {
+                ++num_layers;
+            }
+        }
+        if (num_layers == 0u) return nullptr;
+        rt->num_layers = num_layers;
+
+        // Inspect all layer tensor locations & compute exact layer byte sizes.
+        uint32_t q_rows_0 = 0u, k_rows_0 = 0u, gate_rows_0 = 0u;
+        rt->layer_layouts.resize(num_layers);
+        rt->total_model_bytes = rt->emb_loc.byte_size + rt->final_norm_loc.byte_size +
+                                (rt->lm_head_tied ? 0ull : rt->lm_head_loc.byte_size);
+        for (uint32_t l = 0u; l < num_layers; ++l) {
+            const std::string pfx = "blk." + std::to_string(l) + ".";
+            auto& lay = rt->layer_layouts[l];
+            lay = StreamLayerLayout{};
+
+            if (set.find_tensor(pfx + "attn_norm.weight") != nullptr) {
+                if (!fill_stream_tensor_loc(set, pfx + "attn_norm.weight", lay.tensors[ST_ATTN_NORM]) ||
+                    lay.tensors[ST_ATTN_NORM].n_elements != rt->hidden_dim) {
+                    return nullptr;
+                }
+            }
+            if (set.find_tensor(pfx + "ffn_norm.weight") != nullptr) {
+                if (!fill_stream_tensor_loc(set, pfx + "ffn_norm.weight", lay.tensors[ST_FFN_NORM]) ||
+                    lay.tensors[ST_FFN_NORM].n_elements != rt->hidden_dim) {
+                    return nullptr;
+                }
+            }
+
+            if (set.find_tensor(pfx + "attn_qkv.weight") != nullptr) {
+                lay.has_fused_qkv = true;
+                if (!fill_stream_tensor_loc(set, pfx + "attn_qkv.weight", lay.tensors[ST_Q]) ||
+                    lay.tensors[ST_Q].cols != rt->hidden_dim) {
+                    return nullptr;
+                }
+            } else {
+                lay.has_fused_qkv = false;
+                if (!fill_stream_tensor_loc(set, pfx + "attn_q.weight", lay.tensors[ST_Q]) ||
+                    !fill_stream_tensor_loc(set, pfx + "attn_k.weight", lay.tensors[ST_K]) ||
+                    !fill_stream_tensor_loc(set, pfx + "attn_v.weight", lay.tensors[ST_V])) {
+                    return nullptr;
+                }
+                if (lay.tensors[ST_Q].cols != rt->hidden_dim ||
+                    lay.tensors[ST_K].cols != rt->hidden_dim ||
+                    lay.tensors[ST_V].cols != rt->hidden_dim ||
+                    lay.tensors[ST_V].rows != lay.tensors[ST_K].rows) {
+                    return nullptr;
+                }
+                if (l == 0u) {
+                    q_rows_0 = lay.tensors[ST_Q].rows;
+                    k_rows_0 = lay.tensors[ST_K].rows;
+                } else if (lay.tensors[ST_Q].rows != q_rows_0 || lay.tensors[ST_K].rows != k_rows_0) {
+                    return nullptr;
+                }
+            }
+
+            if (!fill_stream_tensor_loc(set, pfx + "attn_output.weight", lay.tensors[ST_O]) ||
+                !fill_stream_tensor_loc(set, pfx + "ffn_gate.weight", lay.tensors[ST_GATE]) ||
+                !fill_stream_tensor_loc(set, pfx + "ffn_up.weight", lay.tensors[ST_UP]) ||
+                !fill_stream_tensor_loc(set, pfx + "ffn_down.weight", lay.tensors[ST_DOWN])) {
+                return nullptr;
+            }
+            if (lay.tensors[ST_O].rows != rt->hidden_dim ||
+                lay.tensors[ST_GATE].cols != rt->hidden_dim ||
+                lay.tensors[ST_UP].cols != rt->hidden_dim ||
+                lay.tensors[ST_UP].rows != lay.tensors[ST_GATE].rows ||
+                lay.tensors[ST_DOWN].rows != rt->hidden_dim ||
+                lay.tensors[ST_DOWN].cols != lay.tensors[ST_GATE].rows) {
+                return nullptr;
+            }
+            if (l == 0u) {
+                gate_rows_0 = lay.tensors[ST_GATE].rows;
+            } else if (lay.tensors[ST_GATE].rows != gate_rows_0) {
+                return nullptr;
+            }
+
+            // Optional QKV biases & QK-Norm weights
+            if (set.find_tensor(pfx + "attn_q.bias") != nullptr) {
+                if (!fill_stream_tensor_loc(set, pfx + "attn_q.bias", lay.tensors[ST_Q_BIAS])) return nullptr;
+            }
+            if (set.find_tensor(pfx + "attn_k.bias") != nullptr) {
+                if (!fill_stream_tensor_loc(set, pfx + "attn_k.bias", lay.tensors[ST_K_BIAS])) return nullptr;
+            }
+            if (set.find_tensor(pfx + "attn_v.bias") != nullptr) {
+                if (!fill_stream_tensor_loc(set, pfx + "attn_v.bias", lay.tensors[ST_V_BIAS])) return nullptr;
+            }
+            if (set.find_tensor(pfx + "attn_q_norm.weight") != nullptr) {
+                if (!fill_stream_tensor_loc(set, pfx + "attn_q_norm.weight", lay.tensors[ST_Q_NORM])) return nullptr;
+            }
+            if (set.find_tensor(pfx + "attn_k_norm.weight") != nullptr) {
+                if (!fill_stream_tensor_loc(set, pfx + "attn_k_norm.weight", lay.tensors[ST_K_NORM])) return nullptr;
+            }
+
+            uint64_t off = 0ull;
+            for (uint32_t s = 0u; s < ST_COUNT; ++s) {
+                const auto& t = lay.tensors[s];
+                if (!t.present) continue;
+                lay.buf_off[s] = off;
+                if (!add_u64_rt(off, t.byte_size, off)) return nullptr;
+                if (t.byte_size > rt->max_tensor_bytes) rt->max_tensor_bytes = t.byte_size;
+            }
+            lay.total_bytes = off;
+            if (off > rt->max_layer_bytes) rt->max_layer_bytes = off;
+            if (!add_u64_rt(rt->total_layer_bytes, off, rt->total_layer_bytes) ||
+                !add_u64_rt(rt->total_model_bytes, off, rt->total_model_bytes)) {
+                return nullptr;
+            }
+        }
+
+        // Resolve attention & FFN geometry
+        const uint32_t num_heads = get_u32_arch("attention.head_count", 1u);
+        if (num_heads == 0u) return nullptr;
+        uint32_t head_dim = get_u32_arch("attention.key_length", 0u);
+        uint32_t num_kv_heads = get_u32_arch("attention.head_count_kv", 0u);
+        if (!rt->layer_layouts[0].has_fused_qkv) {
+            if ((q_rows_0 % num_heads) != 0u) return nullptr;
+            if (head_dim == 0u) head_dim = q_rows_0 / num_heads;
+            if (head_dim == 0u || (k_rows_0 % head_dim) != 0u) return nullptr;
+            if (num_kv_heads == 0u) num_kv_heads = k_rows_0 / head_dim;
+            if (q_rows_0 != num_heads * head_dim || k_rows_0 != num_kv_heads * head_dim) return nullptr;
+        } else {
+            if (head_dim == 0u) {
+                if ((rt->hidden_dim % num_heads) != 0u) return nullptr;
+                head_dim = rt->hidden_dim / num_heads;
+            }
+            if (num_kv_heads == 0u) num_kv_heads = num_heads;
+            const uint32_t qkv_exp = num_heads * head_dim + 2u * num_kv_heads * head_dim;
+            if (rt->layer_layouts[0].tensors[ST_Q].rows != qkv_exp) return nullptr;
+        }
+        if (num_kv_heads == 0u || num_heads < num_kv_heads || (num_heads % num_kv_heads) != 0u) return nullptr;
+        const uint32_t q_dim_chk = num_heads * head_dim;
+        const uint32_t kv_dim_chk = num_kv_heads * head_dim;
+        for (uint32_t l = 0u; l < num_layers; ++l) {
+            const auto& lay = rt->layer_layouts[l];
+            if (lay.tensors[ST_O].cols != q_dim_chk) return nullptr;
+            if (lay.tensors[ST_Q_BIAS].present && lay.tensors[ST_Q_BIAS].n_elements != q_dim_chk) return nullptr;
+            if (lay.tensors[ST_K_BIAS].present && lay.tensors[ST_K_BIAS].n_elements != kv_dim_chk) return nullptr;
+            if (lay.tensors[ST_V_BIAS].present && lay.tensors[ST_V_BIAS].n_elements != kv_dim_chk) return nullptr;
+            if (lay.tensors[ST_Q_NORM].present && lay.tensors[ST_Q_NORM].n_elements != head_dim) return nullptr;
+            if (lay.tensors[ST_K_NORM].present && lay.tensors[ST_K_NORM].n_elements != head_dim) return nullptr;
+        }
+        const uint32_t inter_dim = get_u32_arch("feed_forward_length", gate_rows_0);
+        if (inter_dim != gate_rows_0 || inter_dim == 0u) return nullptr;
+
+        uint32_t eff_max_seq = rt->cfg.max_seq_len;
+        if (eff_max_seq == 0u) {
+            eff_max_seq = get_u32_arch("context_length", 512u);
+            if (eff_max_seq == 0u) eff_max_seq = 512u;
+            if (eff_max_seq > 4096u) eff_max_seq = 4096u;
+        }
+
+        const uint32_t rope_dim_meta = get_u32_arch("rope.dimension_count", 0u);
+        rt->rope_dim = (rope_dim_meta > 0u && rope_dim_meta <= head_dim && (rope_dim_meta % 2u) == 0u)
+            ? rope_dim_meta
+            : head_dim;
+        rt->rope_interleaved = get_rope_interleaved();
+
+        rt->num_heads = num_heads;
+        rt->num_kv_heads = num_kv_heads;
+        rt->head_dim = head_dim;
+        rt->inter_dim = inter_dim;
+        rt->max_seq_len = eff_max_seq;
+        rt->rms_eps = get_f32_arch("attention.layer_norm_rms_epsilon", 1e-5f);
+        rt->rope_theta = get_f32_arch("rope.freq_base", 10000.0f);
+        if (!(rt->rope_theta > 0.0f)) return nullptr;
+
+        // Strictly plan RAM budget across pinned hot layers + async ring + lm_head tile buffer.
+        const uint64_t head_rb = rt->lm_head_loc.row_bytes;
+        if (head_rb == 0ull) return nullptr;
+        const uint64_t auto_head_cap = (std::min<uint64_t>)(
+            rt->lm_head_loc.byte_size,
+            (std::max<uint64_t>)(head_rb, (std::min<uint64_t>)(16ull << 20u, static_cast<uint64_t>(256u) * head_rb)));
+
+        uint64_t budget = rt->cfg.ram_budget_bytes;
+        if (budget == 0ull) {
+            const uint64_t two_layers = (rt->max_layer_bytes <= (std::numeric_limits<uint64_t>::max)() / 2ull)
+                ? (2ull * rt->max_layer_bytes)
+                : rt->max_layer_bytes;
+            budget = (two_layers <= (std::numeric_limits<uint64_t>::max)() - auto_head_cap)
+                ? (two_layers + auto_head_cap)
+                : two_layers;
+        }
+        rt->ram_budget_bytes = budget;
+
+        const uint32_t req_ring = (rt->cfg.ring_slots == 0u)
+            ? 2u
+            : (std::max<uint32_t>)(2u, (std::min<uint32_t>)(4u, rt->cfg.ring_slots));
+
+        // Decide head tile allocation vs sharing the ring/tensor buffer.
+        uint64_t head_buf_bytes = 0ull;
+        if (!rt->lm_head_row_tileable) {
+            if (rt->lm_head_loc.byte_size <= budget &&
+                rt->lm_head_loc.byte_size + rt->max_layer_bytes <= budget) {
+                head_buf_bytes = rt->lm_head_loc.byte_size;
+                rt->head_tile_rows = rt->vocab_size;
+                rt->head_uses_shared_buf = false;
+            } else if (rt->lm_head_loc.byte_size <= rt->max_layer_bytes && rt->max_layer_bytes <= budget) {
+                rt->head_uses_shared_buf = true;
+                rt->head_tile_rows = rt->vocab_size;
+            } else {
+                return nullptr;
+            }
+        } else {
+            uint32_t desired_rows = 0u;
+            if (rt->cfg.head_tile_rows > 0u) {
+                desired_rows = (std::min<uint32_t>)(rt->cfg.head_tile_rows, rt->vocab_size);
+            } else {
+                const uint64_t target_b = (std::min<uint64_t>)(
+                    auto_head_cap, (std::max<uint64_t>)(head_rb, budget / 8ull));
+                desired_rows = static_cast<uint32_t>(
+                    (std::min<uint64_t>)(rt->vocab_size, (std::max<uint64_t>)(1ull, target_b / head_rb)));
+            }
+            const uint64_t desired_b = static_cast<uint64_t>(desired_rows) * head_rb;
+            if (desired_b <= budget && rt->max_layer_bytes <= budget - desired_b) {
+                head_buf_bytes = desired_b;
+                rt->head_tile_rows = desired_rows;
+                rt->head_uses_shared_buf = false;
+            } else if (rt->max_layer_bytes >= head_rb && rt->max_layer_bytes <= budget) {
+                rt->head_uses_shared_buf = true;
+                const uint32_t fit_rows = static_cast<uint32_t>((std::min<uint64_t>)(rt->vocab_size, rt->max_layer_bytes / head_rb));
+                rt->head_tile_rows = (std::min<uint32_t>)(desired_rows, fit_rows);
+            } else if (rt->max_tensor_bytes >= head_rb && rt->max_tensor_bytes <= budget) {
+                rt->head_uses_shared_buf = true;
+                const uint32_t fit_rows = static_cast<uint32_t>((std::min<uint64_t>)(rt->vocab_size, rt->max_tensor_bytes / head_rb));
+                rt->head_tile_rows = (std::min<uint32_t>)(desired_rows, fit_rows);
+            } else {
+                return nullptr;
+            }
+        }
+
+        const uint64_t avail_for_layers = budget - head_buf_bytes;
+        rt->is_pinned.assign(num_layers, 0u);
+        rt->pinned_bufs.resize(num_layers);
+
+        if (rt->max_layer_bytes == 0ull) return nullptr;
+
+        if (avail_for_layers < rt->max_layer_bytes) {
+            // Sub-layer tensor streaming fallback: strictly fits max_tensor_bytes inside budget.
+            if (rt->max_tensor_bytes == 0ull || avail_for_layers < rt->max_tensor_bytes) {
+                return nullptr;
+            }
+            rt->tensor_stream_mode = true;
+            rt->eff_ring_slots = 0u;
+            rt->pinned_layers_count = 0u;
+            rt->streamed_layers_count = num_layers;
+            rt->tensor_stream_buf.resize(static_cast<size_t>(rt->max_tensor_bytes));
+            rt->add_ram_bytes(rt->max_tensor_bytes);
+        } else {
+            // Plan pinned hot layers vs async prefetch ring slots.
+            uint64_t used_layers = 0ull;
+            uint32_t pin_cnt = 0u;
+            if (rt->cfg.pinned_hot_layers > 0u) {
+                const uint32_t req_pin = (std::min<uint32_t>)(rt->cfg.pinned_hot_layers, num_layers);
+                for (uint32_t l = 0u; l < req_pin; ++l) {
+                    const uint64_t lb = rt->layer_layouts[l].total_bytes;
+                    const bool will_have_streamed = (l + 1u < num_layers) || rt->head_uses_shared_buf;
+                    const uint64_t need_ring = will_have_streamed ? rt->max_layer_bytes : 0ull;
+                    if (used_layers + lb + need_ring <= avail_for_layers) {
+                        rt->is_pinned[l] = 1u;
+                        used_layers += lb;
+                        ++pin_cnt;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                // Auto-pin: first check if the entire model fits cleanly; otherwise reserve ring first.
+                if (!rt->head_uses_shared_buf && rt->total_layer_bytes <= avail_for_layers) {
+                    for (uint32_t l = 0u; l < num_layers; ++l) {
+                        rt->is_pinned[l] = 1u;
+                        used_layers += rt->layer_layouts[l].total_bytes;
+                        ++pin_cnt;
+                    }
+                } else {
+                    const uint64_t reserve_ring = (avail_for_layers >= 2ull * rt->max_layer_bytes)
+                        ? (2ull * rt->max_layer_bytes)
+                        : rt->max_layer_bytes;
+                    for (uint32_t l = 0u; l < num_layers; ++l) {
+                        const uint64_t lb = rt->layer_layouts[l].total_bytes;
+                        const bool keep_slot = (l + 1u < num_layers) || rt->head_uses_shared_buf;
+                        if (keep_slot && used_layers + lb + reserve_ring <= avail_for_layers) {
+                            rt->is_pinned[l] = 1u;
+                            used_layers += lb;
+                            ++pin_cnt;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            rt->pinned_layers_count = pin_cnt;
+            rt->streamed_layers_count = num_layers - pin_cnt;
+
+            if (rt->streamed_layers_count > 0u) {
+                const uint64_t rem_for_ring = avail_for_layers - used_layers;
+                uint32_t slots = static_cast<uint32_t>((std::min<uint64_t>)(
+                    req_ring, (std::min<uint64_t>)(rt->streamed_layers_count, rem_for_ring / rt->max_layer_bytes)));
+                if (slots == 0u) {
+                    if (rem_for_ring >= rt->max_layer_bytes) slots = 1u;
+                    else return nullptr;
+                }
+                rt->eff_ring_slots = slots;
+                rt->ring_slots.resize(slots);
+                for (uint32_t s = 0u; s < slots; ++s) {
+                    rt->ring_slots[s].buf.resize(static_cast<size_t>(rt->max_layer_bytes));
+                    rt->add_ram_bytes(rt->max_layer_bytes);
+                }
+            }
+
+            // Allocate and preload pinned hot layers strictly within budget.
+            for (uint32_t l = 0u; l < num_layers; ++l) {
+                if (!rt->is_pinned[l]) continue;
+                const uint64_t lb = rt->layer_layouts[l].total_bytes;
+                rt->pinned_bufs[l].resize(static_cast<size_t>(lb));
+                rt->add_ram_bytes(lb);
+                if (!rt->load_layer_into_buf(l, rt->pinned_bufs[l].data(), rt->fg_files)) {
+                    return nullptr;
+                }
+            }
+        }
+
+        if (!rt->head_uses_shared_buf && head_buf_bytes > 0ull) {
+            rt->head_tile_buf.resize(static_cast<size_t>(head_buf_bytes));
+            rt->add_ram_bytes(head_buf_bytes);
+        }
+
+        // Initialize RoPE tables, norm/bias scratch, KV storage, and workspace.
+        build_rope_tables(rt->max_seq_len, rt->head_dim, rt->rope_theta, rt->cos_tbl, rt->sin_tbl, rt->rope_dim);
+        rt->ws_attn_norm.resize(rt->hidden_dim);
+        rt->ws_ffn_norm.resize(rt->hidden_dim);
+        rt->ws_qkv_bias.resize((std::max<uint32_t>)(num_heads * head_dim, num_kv_heads * head_dim));
+        rt->ws_qk_norm.resize(head_dim);
+        rt->ws_emb_row.resize(static_cast<size_t>(rt->emb_loc.row_bytes));
+        if (!rt->init_kv_storage()) return nullptr;
+        if (!rt->ensure_workspace((std::max<uint32_t>)(1u, (std::min<uint32_t>)(rt->max_seq_len, 16u)))) {
+            return nullptr;
+        }
+
+        // Start async prefetch worker when >= 2 ring slots are available.
+        if (rt->eff_ring_slots >= 2u && rt->streamed_layers_count > 0u) {
+            rt->prefetch_thread = std::thread(&NexusStreamingRuntime::prefetch_worker_main, rt.get());
+        }
+
+        return rt.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+NEXUS_API void nexus_streaming_runtime_destroy(NexusStreamingRuntime* rt) {
+    delete rt;
+}
+
+NEXUS_API void nexus_streaming_runtime_reset(NexusStreamingRuntime* rt) {
+    if (rt) rt->reset_state();
+}
+
+NEXUS_API int32_t nexus_streaming_runtime_get_stats(
+    const NexusStreamingRuntime* rt,
+    NexusStreamingStats* out_stats
+) {
+    if (!rt || !out_stats) return -1;
+    NexusStreamingStats st{};
+    st.num_layers = rt->num_layers;
+    st.pinned_layers = rt->pinned_layers_count;
+    st.streamed_layers = rt->streamed_layers_count;
+    st.cur_pos = rt->cur_pos;
+    st.vocab_size = rt->vocab_size;
+    st.hidden_dim = rt->hidden_dim;
+    st.total_model_bytes = rt->total_model_bytes;
+    st.ram_budget_bytes = rt->ram_budget_bytes;
+    st.ram_bytes_current = rt->ram_bytes_current;
+    st.ram_bytes_peak = rt->ram_bytes_peak;
+    st.disk_bytes_read = rt->stat_disk_bytes_read.load(std::memory_order_relaxed);
+    st.disk_reads = rt->stat_disk_reads.load(std::memory_order_relaxed);
+    st.verify_waves = rt->stat_verify_waves;
+    st.draft_proposed = rt->stat_draft_proposed;
+    st.draft_accepted = rt->stat_draft_accepted;
+    st.tokens_emitted = rt->stat_tokens_emitted;
+    st.prefetch_hits = rt->stat_prefetch_hits.load(std::memory_order_relaxed);
+    st.cache_hits = rt->stat_cache_hits.load(std::memory_order_relaxed);
+    *out_stats = st;
+    return 0;
+}
+
+NEXUS_API int32_t nexus_streaming_runtime_forward_f32(
+    NexusStreamingRuntime* rt,
+    const int32_t* token_ids,
+    uint32_t M,
+    int32_t update_kv,
+    float* out_logits_f32
+) {
+    if (!rt || !token_ids || !out_logits_f32 || M == 0u) return -1;
+    try {
+        return rt->forward_internal(token_ids, M, rt->cur_pos, update_kv, 0, out_logits_f32);
+    } catch (...) {
+        return -1;
+    }
+}
+
+NEXUS_API int32_t nexus_streaming_runtime_generate_wave(
+    NexusStreamingRuntime* rt,
+    const int32_t* prompt_ids,
+    uint32_t prompt_len,
+    uint32_t max_new_tokens,
+    const NexusGenerateParams* params_or_null,
+    uint32_t max_draft_len,
+    int32_t* out_tokens,
+    uint32_t* out_n_generated
+) {
+    if (!rt || !prompt_ids || prompt_len == 0u || !out_n_generated) return -1;
+    *out_n_generated = 0u;
+    if (prompt_len > rt->max_seq_len) return -1;
+    if (max_new_tokens == 0u) return 0;
+    if (!out_tokens) return -1;
+
+    NexusGenerateParams params{};
+    if (params_or_null) {
+        params = *params_or_null;
+    } else {
+        params.temperature = 0.0f;
+        params.repetition_penalty = 1.0f;
+        params.eos_token_id = -1;
+        params.enable_guard = 0;
+    }
+
+    const uint32_t V = rt->vocab_size;
+    std::unique_ptr<NexusGuardHandle, GuardDeleter> guard;
+    if (params.enable_guard != 0) {
+        guard.reset(nexus_guard_create(6, 4, 3, 24, 6));
+    }
+
+    try {
+        // Clear KV cache & positional state while preserving caller-visible stats counters.
+        rt->drain_prefetch_worker_for_reset();
+        rt->cur_pos = 0u;
+        rt->history.assign(prompt_ids, prompt_ids + prompt_len);
+        rt->drafter.reset();
+        rt->head_full_cached = false;
+        for (auto& kc : rt->k_cache_f32) std::fill(kc.begin(), kc.end(), 0.0f);
+        for (auto& vc : rt->v_cache_f32) std::fill(vc.begin(), vc.end(), 0.0f);
+        for (auto& kc : rt->k_cache_nxq) std::fill(kc.begin(), kc.end(), 0u);
+        for (auto& vc : rt->v_cache_nxq) std::fill(vc.begin(), vc.end(), 0u);
+        if (rt->disk_kv_active) {
+            rt->clear_disk_lru();
+            rt->disk_slab_write_off = 0ull;
+            (void)rt->disk_slab.truncate(0ull);
+            for (auto& ls : rt->disk_layers) {
+                ls.sealed_pages.clear();
+                ls.tail_start_tok = 0u;
+                ls.tail_len = 0u;
+                std::fill(ls.k_tail_f32.begin(), ls.k_tail_f32.end(), 0.0f);
+                std::fill(ls.v_tail_f32.begin(), ls.v_tail_f32.end(), 0.0f);
+            }
+        }
+
+        const bool can_draft = (rt->cfg.enable_ngram_draft != 0u && max_draft_len > 0u);
+        if (can_draft) {
+            rt->drafter.seed_from(rt->history);
+        }
+
+        uint64_t rng_state = (params.seed != 0ull) ? params.seed : 0x517CC1B727220A95ull;
+        std::vector<float> logits(V);
+        std::vector<float> batch_logits;
+        std::vector<float> scratch_logits;
+        std::vector<std::pair<float, int32_t>> scratch_pairs;
+        std::vector<int32_t> draft_buf;
+        std::vector<int32_t> batch_buf;
+
+        if (rt->forward_internal(prompt_ids, prompt_len, 0u, 1, 1, logits.data()) != 0) {
+            return -1;
+        }
+
+        uint32_t emitted = 0u;
+        uint32_t pos = prompt_len;
+        bool stopped = false;
+
+        auto check_and_emit = [&](const float* lptr, int32_t tok) -> bool {
+            if (guard) {
+                NexusGuardResult gr{};
+                if (nexus_guard_check_logits_f32(lptr, 1u, V, &gr) == 0 && gr.ok == 0) {
+                    return false;
+                }
+            }
+            out_tokens[emitted++] = tok;
+            rt->stat_tokens_emitted += 1ull;
+            rt->history.push_back(tok);
+            if (can_draft) rt->drafter.observe_tail(rt->history);
+            if (guard) {
+                NexusGuardResult gr{};
+                if (nexus_guard_observe_one(guard.get(), static_cast<int64_t>(tok), 1, nullptr, 0u, &gr) == 0 &&
+                    gr.ok == 0) {
+                    return false;
+                }
+            }
+            if (params.eos_token_id >= 0 && tok == params.eos_token_id) {
+                return false;
+            }
+            return true;
+        };
+
+        int32_t pending = sample_logits_f32(
+            logits.data(), V, params, rt->history, rng_state, scratch_logits, scratch_pairs);
+        if (!check_and_emit(logits.data(), pending)) {
+            stopped = true;
+        }
+
+        while (!stopped && emitted < max_new_tokens && pos < rt->max_seq_len) {
+            const uint32_t rem_gen = max_new_tokens - emitted;
+            const uint32_t rem_seq = rt->max_seq_len - pos;
+
+            uint32_t k = 0u;
+            if (can_draft && rem_gen >= 2u && rem_seq >= 2u) {
+                const uint32_t max_k = (std::min<uint32_t>)(
+                    (std::min<uint32_t>)(max_draft_len, 64u),
+                    (std::min<uint32_t>)(rem_gen - 1u, rem_seq - 1u));
+                draft_buf.resize(max_k);
+                k = rt->drafter.propose(rt->history, max_k, draft_buf.data());
+            }
+
+            if (k > 0u) {
+                rt->stat_draft_proposed += static_cast<uint64_t>(k);
+                batch_buf.resize(static_cast<size_t>(k) + 1u);
+                batch_buf[0] = pending;
+                for (uint32_t j = 0u; j < k; ++j) batch_buf[j + 1u] = draft_buf[j];
+                const uint32_t batch_m = 1u + k;
+                batch_logits.resize(static_cast<size_t>(batch_m) * V);
+                if (rt->forward_internal(batch_buf.data(), batch_m, pos, 1, 0, batch_logits.data()) != 0) {
+                    return -1;
+                }
+                rt->stat_verify_waves += 1ull;
+
+                uint32_t accepted = 0u;
+                bool rejected = false;
+                for (uint32_t j = 0u; j < k; ++j) {
+                    const float* l_j = batch_logits.data() + static_cast<size_t>(j) * V;
+                    const int32_t target_tok = sample_logits_f32(
+                        l_j, V, params, rt->history, rng_state, scratch_logits, scratch_pairs);
+                    if (target_tok == draft_buf[j]) {
+                        ++accepted;
+                        rt->stat_draft_accepted += 1ull;
+                        if (!check_and_emit(l_j, target_tok)) {
+                            stopped = true;
+                            break;
+                        }
+                    } else {
+                        rejected = true;
+                        if (!check_and_emit(l_j, target_tok)) {
+                            stopped = true;
+                        }
+                        pending = target_tok;
+                        break;
+                    }
+                }
+                if (!stopped && !rejected) {
+                    const float* l_bonus = batch_logits.data() + static_cast<size_t>(k) * V;
+                    const int32_t bonus_tok = sample_logits_f32(
+                        l_bonus, V, params, rt->history, rng_state, scratch_logits, scratch_pairs);
+                    if (!check_and_emit(l_bonus, bonus_tok)) {
+                        stopped = true;
+                    }
+                    pending = bonus_tok;
+                }
+                const uint32_t new_pos = pos + accepted + 1u;
+                if (!rt->rewind_kv_to(new_pos)) return -1;
+                pos = new_pos;
+            } else {
+                if (rt->forward_internal(&pending, 1u, pos, 1, 1, logits.data()) != 0) {
+                    return -1;
+                }
+                rt->stat_verify_waves += 1ull;
+                pos += 1u;
+                pending = sample_logits_f32(
+                    logits.data(), V, params, rt->history, rng_state, scratch_logits, scratch_pairs);
+                if (!check_and_emit(logits.data(), pending)) {
+                    stopped = true;
+                }
+            }
+        }
+
+        *out_n_generated = emitted;
         return 0;
     } catch (...) {
         return -1;

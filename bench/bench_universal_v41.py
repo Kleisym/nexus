@@ -4214,7 +4214,7 @@ def _b13_workload_b_dense_quant(quick: bool, ffi: Any) -> dict[str, Any]:
         def _run_stream(stream_name: str, prompt_ids: list[int]) -> dict[str, Any]:
             deq_n = min(gen_tokens, 6 if quick else 10)
             deq_toks, deq_ms = _run_dequant_m1(prompt_ids, deq_n)
-            n_reps = 3
+            n_reps = 5
             max_pages = (max_seq + 15) // 16
             pt_full = np.arange(max_pages, dtype=np.uint32)
             plens_buf = np.full(max_pages, 16, dtype=np.uint32)
@@ -4327,6 +4327,18 @@ def _b13_workload_b_dense_quant(quick: bool, ffi: Any) -> dict[str, Any]:
             _to0, tg0, tu0, td0 = gpu_ffn_tids[0]
             for _ in range(2):
                 gpu_h.ffn_block_quant_f32(tg0, tu0, td0, None, x_warm, H, F_dim, d_norm_w_buf=gpu_b_nw)
+        # Untimed warmup pass so Q4_0_4X4 QKV/FFN, certified head index, and SpinPool are warm before timing.
+        _w_max_pages = (max_seq + 15) // 16
+        _w_pt = np.arange(_w_max_pages, dtype=np.uint32)
+        _w_plens = np.full(_w_max_pages, 16, dtype=np.uint32)
+        _w_kp = [np.zeros((n_kv_heads, _w_max_pages, 16, head_dim), dtype=np.uint16) for _ in range(n_layers)]
+        _w_vp = [np.zeros((n_kv_heads, _w_max_pages, 16, head_dim), dtype=np.uint16) for _ in range(n_layers)]
+        _w_kf = [kp.reshape(n_kv_heads, _w_max_pages * 16, head_dim) for kp in _w_kp]
+        _w_vf = [vp.reshape(n_kv_heads, _w_max_pages * 16, head_dim) for vp in _w_vp]
+        _w_k32 = [np.zeros((n_kv_heads, max_seq, head_dim), dtype=np.float32) for _ in range(n_layers)]
+        _w_v32 = [np.zeros((n_kv_heads, max_seq, head_dim), dtype=np.float32) for _ in range(n_layers)]
+        _turbo_q4_forward(prompt_struct[:4], _w_kp, _w_vp, _w_kf, _w_vf, _w_k32, _w_v32, 0, _w_pt, _w_plens)
+        del _w_kp, _w_vp, _w_kf, _w_vf, _w_k32, _w_v32, _w_pt, _w_plens
         res_struct = _run_stream("structured", prompt_struct)
         res_novel = _run_stream("novel", prompt_novel)
 

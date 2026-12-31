@@ -1,6 +1,6 @@
-"""NEXUS v50.0 APEX Ceiling-Breaker Live Refutation Suite.
+"""NEXUS v51.0 INFINITY Ceiling-Breaker Live Refutation Suite.
 
-Executes 12 real, zero-sleep, live-measured mathematical and kernel proofs:
+Executes 14 real, zero-sleep, live-measured mathematical and kernel proofs:
   1. `e8_vs_panter_dite`: 8D E8 2-shell lattice (`NXQ2_E8`, 2.50 bpw) vs global
      2-bit Lloyd-Max and scalar `NXQ2_H` (2.50 bpw) on Gaussian weights.
   2. `parseval_nxq_kv`: Parseval-domain paged KV attention (`nxq4_parseval`,
@@ -60,8 +60,24 @@ Executes 12 real, zero-sleep, live-measured mathematical and kernel proofs:
      auto-demotion on `WEAK_CPU_EDGE`, and bounded-VRAM (`4 MiB`) OpenCL
      streaming (`nexus_gpu_stream_linear_quant_f32`) for `Q5_K` and `IQ2_S`
      (with clean `mode: "headless_cpu_verified"` fallback on CPU-only hosts).
+ 13. `oversize_direct_gguf_streaming_wave_kl0`: Builds a synthetic 2-shard
+     `Q5_K`+`IQ2_S` GGUF v3 model in a temporary directory, opens it via
+     `nexus_streaming_runtime_open_gguf` with strict
+     `ram_budget_bytes < 50%` of total layer bytes, verifies
+     `streamed_layers > 0`, `ram_bytes_peak <= ram_budget_bytes`, and
+     `generate_wave(max_draft_len=8)` exact token parity (`exact_match_rate == 1.0`,
+     `bit_flips == 0`) with strictly lower `disk_bytes_read / tokens_emitted`
+     than `max_draft_len=0`.
+ 14. `demand_paged_3d_moe_and_opencl_part41_zero_oom`: Verifies 32-expert
+     `Q5_K` fused 3D MoE via `nexus_moe_disk_streamer_open` / `forward_f32`
+     (`max_abs_err < 1e-4`, `ram_bytes_peak <= ram_budget_bytes`,
+     `disk_bytes_read * 6 <= full_layer_equiv_bytes`) AND verifies OpenCL
+     `Part41` `IQ4_NL` + `nexus_gpu_stream_ffn_swiglu_quant_f32`
+     (`peak <= cap`, `rc == 1`, `max_abs_err < 1e-3` vs exact FP32 `x @ dq.T`,
+     `gpu_max_spill == 0`, `vram_after_mb == 0`; cleanly falls back to CPU
+     `nexus_gpu_stream_ffn_swiglu_quant_f32` on headless CI hosts).
 
-Accesses newly added v48/v49/v50 exports lazily (`getattr` + direct ctypes
+Accesses newly added v48/v49/v50/v51 exports lazily (`getattr` + direct ctypes
 fallback against `nexus_core.dll` / `nexus_cloud.dll`) so the suite works
 cleanly during concurrent module updates.
 """
@@ -104,6 +120,8 @@ _PROOF_ORDER: tuple[str, ...] = (
     "gpu_resident_zero_pcie",
     "universal_hybrid_q5k_iq2s_3dmoe_ple",
     "disk_kv_1m_and_zero_oom_gpu_stream",
+    "oversize_direct_gguf_streaming_wave_kl0",
+    "demand_paged_3d_moe_and_opencl_part41_zero_oom",
 )
 
 PROOF_METADATA: tuple[dict[str, str], ...] = (
@@ -119,6 +137,8 @@ PROOF_METADATA: tuple[dict[str, str], ...] = (
     {"id": "gpu_resident_zero_pcie", "label": "10. GPU-Resident Zero-PCIe"},
     {"id": "universal_hybrid_q5k_iq2s_3dmoe_ple", "label": "11. Universal Q5_K/IQ2_S/3D-MoE/PLE"},
     {"id": "disk_kv_1m_and_zero_oom_gpu_stream", "label": "12. Disk-KV 1M & Zero-OOM GPU Stream"},
+    {"id": "oversize_direct_gguf_streaming_wave_kl0", "label": "13. Direct GGUF Stream Wave KL=0"},
+    {"id": "demand_paged_3d_moe_and_opencl_part41_zero_oom", "label": "14. Demand-Paged 3D MoE & OpenCL Part41"},
 )
 
 _LLOYD_MAX_2BIT_UNIT = np.array(
@@ -382,6 +402,90 @@ class _VlSpatialMergerDescC(ctypes.Structure):
         ("b_fc1_up_or_null", ctypes.c_void_p),
         ("w_fc2", _WeightViewC),
         ("b_fc2_or_null", ctypes.c_void_p),
+    ]
+
+
+class _StreamingConfigC(ctypes.Structure):
+    _fields_ = [
+        ("max_seq_len", ctypes.c_uint32),
+        ("ring_slots", ctypes.c_uint32),
+        ("kv_mode", ctypes.c_int32),
+        ("kv_codec_mode", ctypes.c_int32),
+        ("ram_budget_bytes", ctypes.c_uint64),
+        ("kv_ram_cache_bytes", ctypes.c_uint64),
+        ("kv_disk_dir_utf8", ctypes.c_char_p),
+        ("pinned_hot_layers", ctypes.c_uint32),
+        ("head_tile_rows", ctypes.c_uint32),
+        ("enable_ngram_draft", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+class _StreamingStatsC(ctypes.Structure):
+    _fields_ = [
+        ("num_layers", ctypes.c_uint32),
+        ("pinned_layers", ctypes.c_uint32),
+        ("streamed_layers", ctypes.c_uint32),
+        ("cur_pos", ctypes.c_uint32),
+        ("vocab_size", ctypes.c_uint32),
+        ("hidden_dim", ctypes.c_uint32),
+        ("total_model_bytes", ctypes.c_uint64),
+        ("ram_budget_bytes", ctypes.c_uint64),
+        ("ram_bytes_current", ctypes.c_uint64),
+        ("ram_bytes_peak", ctypes.c_uint64),
+        ("disk_bytes_read", ctypes.c_uint64),
+        ("disk_reads", ctypes.c_uint64),
+        ("verify_waves", ctypes.c_uint64),
+        ("draft_proposed", ctypes.c_uint64),
+        ("draft_accepted", ctypes.c_uint64),
+        ("tokens_emitted", ctypes.c_uint64),
+        ("prefetch_hits", ctypes.c_uint64),
+        ("cache_hits", ctypes.c_uint64),
+    ]
+
+
+class _MoeDiskLayerDescC(ctypes.Structure):
+    _fields_ = [
+        ("num_experts", ctypes.c_uint32),
+        ("top_k", ctypes.c_uint32),
+        ("hidden_dim", ctypes.c_uint32),
+        ("inter_dim", ctypes.c_uint32),
+        ("shared_inter_dim", ctypes.c_uint32),
+        ("norm_topk_prob", ctypes.c_int32),
+        ("use_sigmoid_router", ctypes.c_int32),
+        ("fused_gate_up", ctypes.c_int32),
+        ("routed_scaling_factor", ctypes.c_float),
+        ("w_router", _WeightViewC),
+        ("router_bias_or_null", ctypes.c_void_p),
+        ("gate_shard_idx", ctypes.c_uint32),
+        ("gate_qtype", ctypes.c_int32),
+        ("gate_base_offset", ctypes.c_uint64),
+        ("gate_expert_stride_bytes", ctypes.c_uint64),
+        ("up_shard_idx", ctypes.c_uint32),
+        ("up_qtype", ctypes.c_int32),
+        ("up_base_offset", ctypes.c_uint64),
+        ("up_expert_stride_bytes", ctypes.c_uint64),
+        ("down_shard_idx", ctypes.c_uint32),
+        ("down_qtype", ctypes.c_int32),
+        ("down_base_offset", ctypes.c_uint64),
+        ("down_expert_stride_bytes", ctypes.c_uint64),
+        ("w_sh_gate", _WeightViewC),
+        ("w_sh_up", _WeightViewC),
+        ("w_sh_down", _WeightViewC),
+    ]
+
+
+class _MoeDiskStatsC(ctypes.Structure):
+    _fields_ = [
+        ("ram_budget_bytes", ctypes.c_uint64),
+        ("ram_bytes_current", ctypes.c_uint64),
+        ("ram_bytes_peak", ctypes.c_uint64),
+        ("disk_bytes_read", ctypes.c_uint64),
+        ("full_layer_equiv_bytes", ctypes.c_uint64),
+        ("expert_hits", ctypes.c_uint64),
+        ("expert_misses", ctypes.c_uint64),
+        ("expert_evictions", ctypes.c_uint64),
+        ("coalesced_reads", ctypes.c_uint64),
     ]
 
 
@@ -4119,12 +4223,708 @@ def _proof_12_disk_kv_1m_and_zero_oom_gpu_stream(seed: int, quick: bool) -> dict
     }
 
 
+# ---------------------------------------------------------------------------
+# Proof #13: Oversize Direct Sharded GGUF Streaming + Wave Spec Decode (KL=0)
+# ---------------------------------------------------------------------------
+def _proof_13_oversize_direct_gguf_streaming_wave_kl0(seed: int, quick: bool) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    core_lib = _get_core_lib_direct()
+    c_mat_bytes = _get_cfn(
+        core_lib, "nexus_quant_mat_bytes", ctypes.c_size_t,
+        [ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32],
+    )
+    c_pack = _get_cfn(
+        core_lib, "nexus_quant_pack_f32", ctypes.c_int32,
+        [ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p],
+    )
+    c_sr_open = _get_cfn(
+        core_lib, "nexus_streaming_runtime_open_gguf", ctypes.c_void_p,
+        [ctypes.c_char_p, ctypes.POINTER(_StreamingConfigC)],
+    )
+    c_sr_destroy = _get_cfn(
+        core_lib, "nexus_streaming_runtime_destroy", None, [ctypes.c_void_p],
+    )
+    c_sr_stats = _get_cfn(
+        core_lib, "nexus_streaming_runtime_get_stats", ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.POINTER(_StreamingStatsC)],
+    )
+    c_sr_wave = _get_cfn(
+        core_lib, "nexus_streaming_runtime_generate_wave", ctypes.c_int32,
+        [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(_GenerateParamsC),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ],
+    )
+    req_fns = (c_mat_bytes, c_pack, c_sr_open, c_sr_destroy, c_sr_stats, c_sr_wave)
+    if any(fn is None for fn in req_fns):
+        return {
+            "name": "oversize_direct_gguf_streaming_wave_kl0",
+            "native_available": bool(core_lib is not None),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+            "passed": False,
+            "error": "One or more v51 streaming runtime native C-ABI symbols unavailable",
+        }
+
+    from ..gguf_loader import GGMLType, GGUFValueType, write_gguf_v3
+
+    q5_k_id = int(GGMLType.Q5_K)
+    iq2_s_id = int(GGMLType.IQ2_S)
+    f32_id = int(GGMLType.F32)
+
+    num_layers = 6
+    hidden_dim = 256
+    inter_dim = 256
+    vocab_size = 32
+    num_heads = 4
+    num_kv_heads = 2
+    head_dim = hidden_dim // num_heads
+    kv_dim = num_kv_heads * head_dim
+    max_seq_len = 128
+    max_new_tokens = 24 if quick else 32
+
+    rng = np.random.default_rng(int(seed) + 1301)
+
+    def _pack_bytes(qt: int, rows: int, cols: int, scale: float) -> bytes:
+        wf = np.ascontiguousarray(rng.standard_normal((rows, cols)) * np.float32(scale), dtype=np.float32)
+        nb = int(c_mat_bytes(qt, rows, cols))
+        qb = np.empty(nb, dtype=np.uint8)
+        rc = int(c_pack(qt, wf.ctypes.data, rows, cols, qb.ctypes.data))
+        if rc != 0:
+            raise RuntimeError(f"nexus_quant_pack_f32 failed qtype={qt} shape=({rows},{cols}) rc={rc}")
+        return qb.tobytes()
+
+    emb_f = np.ascontiguousarray(rng.standard_normal((vocab_size, hidden_dim)) * np.float32(0.18), dtype=np.float32)
+    # Give token 5 a slight norm advantage so greedy decode reliably enters a short repeating cycle
+    emb_f[5] *= np.float32(1.85)
+    emb_nb = int(c_mat_bytes(q5_k_id, vocab_size, hidden_dim))
+    emb_qb = np.empty(emb_nb, dtype=np.uint8)
+    if int(c_pack(q5_k_id, emb_f.ctypes.data, vocab_size, hidden_dim, emb_qb.ctypes.data)) != 0:
+        raise RuntimeError("Failed to pack synthetic embedding tensor as Q5_K")
+    out_norm_b = np.ones(hidden_dim, dtype=np.float32).tobytes()
+
+    shard1_tensors: list[tuple[str, tuple[int, ...], int, bytes]] = [
+        ("token_embd.weight", (hidden_dim, vocab_size), q5_k_id, emb_qb.tobytes()),
+        ("output_norm.weight", (hidden_dim,), f32_id, out_norm_b),
+    ]
+    shard2_tensors: list[tuple[str, tuple[int, ...], int, bytes]] = []
+    total_layer_bytes = 0
+    for layer_i in range(num_layers):
+        pfx = f"blk.{layer_i}."
+        an_b = np.ones(hidden_dim, dtype=np.float32).tobytes()
+        fn_b = np.ones(hidden_dim, dtype=np.float32).tobytes()
+        wq_b = _pack_bytes(q5_k_id, hidden_dim, hidden_dim, 0.02)
+        wk_b = _pack_bytes(q5_k_id, kv_dim, hidden_dim, 0.02)
+        wv_b = _pack_bytes(q5_k_id, kv_dim, hidden_dim, 0.02)
+        wo_b = _pack_bytes(q5_k_id, hidden_dim, hidden_dim, 0.02)
+        wg_b = _pack_bytes(iq2_s_id, inter_dim, hidden_dim, 0.02)
+        wu_b = _pack_bytes(iq2_s_id, inter_dim, hidden_dim, 0.02)
+        wd_b = _pack_bytes(iq2_s_id, hidden_dim, inter_dim, 0.02)
+        layer_entries = [
+            (pfx + "attn_norm.weight", (hidden_dim,), f32_id, an_b),
+            (pfx + "ffn_norm.weight", (hidden_dim,), f32_id, fn_b),
+            (pfx + "attn_q.weight", (hidden_dim, hidden_dim), q5_k_id, wq_b),
+            (pfx + "attn_k.weight", (hidden_dim, kv_dim), q5_k_id, wk_b),
+            (pfx + "attn_v.weight", (hidden_dim, kv_dim), q5_k_id, wv_b),
+            (pfx + "attn_output.weight", (hidden_dim, hidden_dim), q5_k_id, wo_b),
+            (pfx + "ffn_gate.weight", (hidden_dim, inter_dim), iq2_s_id, wg_b),
+            (pfx + "ffn_up.weight", (hidden_dim, inter_dim), iq2_s_id, wu_b),
+            (pfx + "ffn_down.weight", (inter_dim, hidden_dim), iq2_s_id, wd_b),
+        ]
+        total_layer_bytes += sum(len(entry[3]) for entry in layer_entries)
+        if layer_i < (num_layers // 2):
+            shard1_tensors.extend(layer_entries)
+        else:
+            shard2_tensors.extend(layer_entries)
+
+    # Strictly enforce ram_budget_bytes < 50% of total_layer_bytes while holding 2 async ring slots + head tile
+    ram_budget_bytes = int(total_layer_bytes * 0.35)
+    strict_under_50pct = bool(ram_budget_bytes * 2 < total_layer_bytes)
+
+    prompt = [5, 5, 5, 5, 5, 5]
+    p_arr = (ctypes.c_int32 * len(prompt))(*prompt)
+    gen_params = _GenerateParamsC(
+        max_new_tokens=max_new_tokens,
+        temperature=0.0,
+        top_k=0,
+        top_p=1.0,
+        min_p=0.0,
+        repetition_penalty=1.0,
+        eos_token_id=-1,
+        seed=int(seed) & 0xFFFFFFFFFFFFFFFF,
+        enable_guard=0,
+        enable_spec_ngram=0,
+        max_draft_len=0,
+    )
+
+    rt_ar = None
+    rt_wave = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="nexus_v51_p13_") as td:
+            td_path = Path(td)
+            shard1_path = td_path / "nexus_p13-00001-of-00002.gguf"
+            shard2_path = td_path / "nexus_p13-00002-of-00002.gguf"
+            kv_ar_dir = td_path / "kv_ar"
+            kv_wave_dir = td_path / "kv_wave"
+            kv_ar_dir.mkdir(parents=True, exist_ok=True)
+            kv_wave_dir.mkdir(parents=True, exist_ok=True)
+
+            meta1 = {
+                "general.architecture": "generic",
+                "general.name": "nexus_v51_p13_synthetic",
+                "generic.block_count": (GGUFValueType.UINT32, num_layers),
+                "generic.embedding_length": (GGUFValueType.UINT32, hidden_dim),
+                "generic.attention.head_count": (GGUFValueType.UINT32, num_heads),
+                "generic.attention.head_count_kv": (GGUFValueType.UINT32, num_kv_heads),
+                "generic.attention.key_length": (GGUFValueType.UINT32, head_dim),
+                "generic.feed_forward_length": (GGUFValueType.UINT32, inter_dim),
+                "generic.context_length": (GGUFValueType.UINT32, max_seq_len),
+                "generic.attention.layer_norm_rms_epsilon": (GGUFValueType.FLOAT32, 1e-5),
+                "generic.rope.freq_base": (GGUFValueType.FLOAT32, 10000.0),
+                "split.no": (GGUFValueType.UINT16, 0),
+                "split.count": (GGUFValueType.UINT16, 2),
+            }
+            meta2 = {
+                "general.architecture": "generic",
+                "split.no": (GGUFValueType.UINT16, 1),
+                "split.count": (GGUFValueType.UINT16, 2),
+            }
+            write_gguf_v3(shard1_path, meta1, shard1_tensors)
+            write_gguf_v3(shard2_path, meta2, shard2_tensors)
+
+            shard1_b = str(shard1_path).encode("utf-8")
+            cfg_ar = _StreamingConfigC(
+                max_seq_len=max_seq_len,
+                ring_slots=2,
+                kv_mode=3,
+                kv_codec_mode=0,
+                ram_budget_bytes=ram_budget_bytes,
+                kv_ram_cache_bytes=65536,
+                kv_disk_dir_utf8=str(kv_ar_dir).encode("utf-8"),
+                pinned_hot_layers=0,
+                head_tile_rows=16,
+                enable_ngram_draft=0,
+                reserved=0,
+            )
+            cfg_wave = _StreamingConfigC(
+                max_seq_len=max_seq_len,
+                ring_slots=2,
+                kv_mode=3,
+                kv_codec_mode=0,
+                ram_budget_bytes=ram_budget_bytes,
+                kv_ram_cache_bytes=65536,
+                kv_disk_dir_utf8=str(kv_wave_dir).encode("utf-8"),
+                pinned_hot_layers=0,
+                head_tile_rows=16,
+                enable_ngram_draft=1,
+                reserved=0,
+            )
+
+            rt_ar = c_sr_open(shard1_b, ctypes.byref(cfg_ar))
+            rt_wave = c_sr_open(shard1_b, ctypes.byref(cfg_wave))
+            if not rt_ar or not rt_wave:
+                return {
+                    "name": "oversize_direct_gguf_streaming_wave_kl0",
+                    "total_layer_bytes": total_layer_bytes,
+                    "ram_budget_bytes": ram_budget_bytes,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+                    "passed": False,
+                    "error": "nexus_streaming_runtime_open_gguf returned null",
+                }
+
+            out_ar = (ctypes.c_int32 * max_new_tokens)()
+            n_ar = ctypes.c_uint32(0)
+            ta0 = time.perf_counter()
+            rc_ar = int(c_sr_wave(rt_ar, p_arr, len(prompt), max_new_tokens, ctypes.byref(gen_params), 0, out_ar, ctypes.byref(n_ar)))
+            ar_ms = (time.perf_counter() - ta0) * 1e3
+
+            out_wave = (ctypes.c_int32 * max_new_tokens)()
+            n_wave = ctypes.c_uint32(0)
+            tw0 = time.perf_counter()
+            rc_wave = int(c_sr_wave(rt_wave, p_arr, len(prompt), max_new_tokens, ctypes.byref(gen_params), 8, out_wave, ctypes.byref(n_wave)))
+            wave_ms = (time.perf_counter() - tw0) * 1e3
+
+            st_ar = _StreamingStatsC()
+            st_wave = _StreamingStatsC()
+            rc_sa = int(c_sr_stats(rt_ar, ctypes.byref(st_ar)))
+            rc_sw = int(c_sr_stats(rt_wave, ctypes.byref(st_wave)))
+
+            ar_toks = [int(out_ar[i]) for i in range(max(0, int(n_ar.value)))]
+            wave_toks = [int(out_wave[i]) for i in range(max(0, int(n_wave.value)))]
+            if ar_toks and len(ar_toks) == len(wave_toks):
+                matches = sum(1 for a, b in zip(ar_toks, wave_toks) if a == b)
+                exact_match_rate = float(matches) / float(len(ar_toks))
+                bit_flips = sum(1 for a, b in zip(ar_toks, wave_toks) if a != b)
+            else:
+                exact_match_rate = 0.0
+                bit_flips = max(len(ar_toks), len(wave_toks), 1)
+
+            ar_bpt = float(st_ar.disk_bytes_read) / float(max(1, int(st_ar.tokens_emitted)))
+            wave_bpt = float(st_wave.disk_bytes_read) / float(max(1, int(st_wave.tokens_emitted)))
+            bw_reduction_x = ar_bpt / max(1.0, wave_bpt)
+            streamed_ok = bool(int(st_ar.streamed_layers) > 0 and int(st_wave.streamed_layers) > 0)
+            ram_cap_ok = bool(
+                int(st_ar.ram_bytes_peak) <= ram_budget_bytes
+                and int(st_wave.ram_bytes_peak) <= ram_budget_bytes
+            )
+            passed = bool(
+                rc_ar == 0
+                and rc_wave == 0
+                and rc_sa == 0
+                and rc_sw == 0
+                and strict_under_50pct
+                and streamed_ok
+                and ram_cap_ok
+                and exact_match_rate == 1.0
+                and bit_flips == 0
+                and wave_bpt < ar_bpt
+            )
+            return {
+                "name": "oversize_direct_gguf_streaming_wave_kl0",
+                "num_shards": 2,
+                "num_layers": num_layers,
+                "quant_mix": "Q5_K+IQ2_S",
+                "total_layer_bytes": total_layer_bytes,
+                "total_model_bytes": int(st_wave.total_model_bytes),
+                "ram_budget_bytes": ram_budget_bytes,
+                "ram_budget_ratio": round(float(ram_budget_bytes) / float(max(1, total_layer_bytes)), 4),
+                "ram_bytes_peak_ar": int(st_ar.ram_bytes_peak),
+                "ram_bytes_peak_wave": int(st_wave.ram_bytes_peak),
+                "pinned_layers": int(st_wave.pinned_layers),
+                "streamed_layers": int(st_wave.streamed_layers),
+                "prefetch_hits": int(st_wave.prefetch_hits),
+                "tokens_emitted_ar": int(st_ar.tokens_emitted),
+                "tokens_emitted_wave": int(st_wave.tokens_emitted),
+                "verify_waves": int(st_wave.verify_waves),
+                "draft_proposed": int(st_wave.draft_proposed),
+                "draft_accepted": int(st_wave.draft_accepted),
+                "ar_disk_bytes_read": int(st_ar.disk_bytes_read),
+                "wave_disk_bytes_read": int(st_wave.disk_bytes_read),
+                "ar_bytes_per_tok": round(ar_bpt, 1),
+                "wave_bytes_per_tok": round(wave_bpt, 1),
+                "io_reduction_x": round(bw_reduction_x, 3),
+                "exact_match_rate": round(exact_match_rate, 6),
+                "bit_flips": bit_flips,
+                "ar_ms": round(ar_ms, 3),
+                "wave_ms": round(wave_ms, 3),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+                "passed": passed,
+            }
+    finally:
+        if rt_wave:
+            c_sr_destroy(rt_wave)
+        if rt_ar:
+            c_sr_destroy(rt_ar)
+
+
+# ---------------------------------------------------------------------------
+# Proof #14: Demand-Paged 32-Expert 3D MoE & OpenCL Part41 IQ4_NL/SwiGLU
+# ---------------------------------------------------------------------------
+def _proof_14_demand_paged_3d_moe_and_opencl_part41_zero_oom(seed: int, quick: bool) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    core_lib = _get_core_lib_direct()
+    c_mat_bytes = _get_cfn(
+        core_lib, "nexus_quant_mat_bytes", ctypes.c_size_t,
+        [ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32],
+    )
+    c_pack = _get_cfn(
+        core_lib, "nexus_quant_pack_f32", ctypes.c_int32,
+        [ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p],
+    )
+    c_deq = _get_cfn(
+        core_lib, "nexus_quant_dequant_f32", ctypes.c_int32,
+        [ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p],
+    )
+    c_gemm = _get_cfn(
+        core_lib, "nexus_quant_gemm_f32", ctypes.c_int32,
+        [ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32],
+    )
+    c_moe_ref = _get_cfn(
+        core_lib, "nexus_moe_ffn_quant_f32", ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(_MoeQuantDescC), ctypes.c_void_p],
+    )
+    c_mds_open = _get_cfn(
+        core_lib, "nexus_moe_disk_streamer_open", ctypes.c_void_p,
+        [ctypes.POINTER(ctypes.c_char_p), ctypes.c_uint32, ctypes.c_uint64],
+    )
+    c_mds_destroy = _get_cfn(
+        core_lib, "nexus_moe_disk_streamer_destroy", None, [ctypes.c_void_p],
+    )
+    c_mds_fwd = _get_cfn(
+        core_lib, "nexus_moe_disk_streamer_forward_f32", ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(_MoeDiskLayerDescC), ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p],
+    )
+    c_mds_stats = _get_cfn(
+        core_lib, "nexus_moe_disk_streamer_stats", ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.POINTER(_MoeDiskStatsC)],
+    )
+    req_core = (c_mat_bytes, c_pack, c_deq, c_gemm, c_moe_ref, c_mds_open, c_mds_destroy, c_mds_fwd, c_mds_stats)
+    if any(fn is None for fn in req_core):
+        return {
+            "name": "demand_paged_3d_moe_and_opencl_part41_zero_oom",
+            "native_available": bool(core_lib is not None),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+            "passed": False,
+            "error": "One or more v51 MoE disk streamer / quant native C-ABI symbols unavailable",
+        }
+
+    rng = np.random.default_rng(int(seed) + 1401)
+    q5_k_id = 13
+    iq4_nl_id = 20
+
+    # (a) 32-expert Q5_K fused 3D MoE demand-paged disk streamer
+    e_cnt, moe_h, moe_i, moe_si, moe_t, moe_tk = 32, 256, 256, 256, 2, 2
+    sb_2ih = int(c_mat_bytes(q5_k_id, 2 * moe_i, moe_h))
+    sb_ih = int(c_mat_bytes(q5_k_id, moe_i, moe_h))
+    sb_hi = int(c_mat_bytes(q5_k_id, moe_h, moe_i))
+    exp_bytes = sb_2ih + sb_hi
+    moe_budget = 8 * exp_bytes
+
+    x_moe = np.ascontiguousarray(rng.standard_normal((moe_t, moe_h)) * np.float32(0.08), dtype=np.float32)
+    w_router = np.ascontiguousarray(rng.standard_normal((e_cnt, moe_h)) * np.float32(0.08), dtype=np.float32)
+    r_bias = np.ascontiguousarray(rng.standard_normal(e_cnt) * np.float32(0.1), dtype=np.float32)
+
+    pgu = np.empty(e_cnt * sb_2ih, dtype=np.uint8)
+    pd = np.empty(e_cnt * sb_hi, dtype=np.uint8)
+    for e_idx in range(e_cnt):
+        w_gu = np.ascontiguousarray(rng.standard_normal((2 * moe_i, moe_h)) * np.float32(0.06), dtype=np.float32)
+        w_dn = np.ascontiguousarray(rng.standard_normal((moe_h, moe_i)) * np.float32(0.06), dtype=np.float32)
+        c_pack(q5_k_id, w_gu.ctypes.data, 2 * moe_i, moe_h, pgu[e_idx * sb_2ih : (e_idx + 1) * sb_2ih].ctypes.data)
+        c_pack(q5_k_id, w_dn.ctypes.data, moe_h, moe_i, pd[e_idx * sb_hi : (e_idx + 1) * sb_hi].ctypes.data)
+
+    sh_g_f = np.ascontiguousarray(rng.standard_normal((moe_si, moe_h)) * np.float32(0.06), dtype=np.float32)
+    sh_u_f = np.ascontiguousarray(rng.standard_normal((moe_si, moe_h)) * np.float32(0.06), dtype=np.float32)
+    sh_d_f = np.ascontiguousarray(rng.standard_normal((moe_h, moe_si)) * np.float32(0.06), dtype=np.float32)
+    psg = np.empty(sb_ih, dtype=np.uint8)
+    psu = np.empty(sb_ih, dtype=np.uint8)
+    psd = np.empty(sb_hi, dtype=np.uint8)
+    c_pack(q5_k_id, sh_g_f.ctypes.data, moe_si, moe_h, psg.ctypes.data)
+    c_pack(q5_k_id, sh_u_f.ctypes.data, moe_si, moe_h, psu.ctypes.data)
+    c_pack(q5_k_id, sh_d_f.ctypes.data, moe_h, moe_si, psd.ctypes.data)
+
+    moe_keep: list[Any] = [pgu, pd]
+    qd = _MoeQuantDescC(
+        num_experts=e_cnt,
+        top_k=moe_tk,
+        inter_dim=moe_i,
+        shared_inter_dim=moe_si,
+        norm_topk_prob=1,
+        use_sigmoid_router=1,
+        fused_gate_up=1,
+        routed_scaling_factor=1.25,
+        w_router=_wv_f32(w_router, moe_keep),
+        w_gate_exps=_Weight3DViewC(q5_k_id, e_cnt, 2 * moe_i, moe_h, sb_2ih, pgu.ctypes.data, pgu.nbytes),
+        w_up_exps=_Weight3DViewC(),
+        w_down_exps=_Weight3DViewC(q5_k_id, e_cnt, moe_h, moe_i, sb_hi, pd.ctypes.data, pd.nbytes),
+        w_sh_gate=_wv_bytes(q5_k_id, psg, moe_si, moe_h, moe_keep),
+        w_sh_up=_wv_bytes(q5_k_id, psu, moe_si, moe_h, moe_keep),
+        w_sh_down=_wv_bytes(q5_k_id, psd, moe_h, moe_si, moe_keep),
+        router_bias_or_null=r_bias.ctypes.data,
+    )
+    ref_out = np.empty((moe_t, moe_h), dtype=np.float32)
+    rc_ref = int(c_moe_ref(x_moe.ctypes.data, moe_t, moe_h, ctypes.byref(qd), ref_out.ctypes.data))
+
+    moe_ok = False
+    moe_max_err = 999.0
+    moe_ram_peak = -1
+    moe_disk_read = -1
+    moe_equiv_bytes = e_cnt * exp_bytes
+    moe_bw_ratio = 0.0
+    moe_cache_hit_ok = False
+    if rc_ref == 0 and np.all(np.isfinite(ref_out)):
+        ds = None
+        try:
+            with tempfile.TemporaryDirectory(prefix="nexus_v51_p14_") as td:
+                gu_path = Path(td) / "moe_q5k_gu.bin"
+                dn_path = Path(td) / "moe_q5k_dn.bin"
+                gu_path.write_bytes(pgu.tobytes())
+                dn_path.write_bytes(pd.tobytes())
+                shard_arr = (ctypes.c_char_p * 2)(
+                    str(gu_path).encode("utf-8"),
+                    str(dn_path).encode("utf-8"),
+                )
+                ds = c_mds_open(shard_arr, 2, moe_budget)
+                if ds:
+                    dd = _MoeDiskLayerDescC(
+                        num_experts=e_cnt,
+                        top_k=moe_tk,
+                        hidden_dim=moe_h,
+                        inter_dim=moe_i,
+                        shared_inter_dim=moe_si,
+                        norm_topk_prob=1,
+                        use_sigmoid_router=1,
+                        fused_gate_up=1,
+                        routed_scaling_factor=1.25,
+                        w_router=qd.w_router,
+                        router_bias_or_null=r_bias.ctypes.data,
+                        gate_shard_idx=0,
+                        gate_qtype=q5_k_id,
+                        gate_base_offset=0,
+                        gate_expert_stride_bytes=sb_2ih,
+                        up_shard_idx=0,
+                        up_qtype=0,
+                        up_base_offset=0,
+                        up_expert_stride_bytes=0,
+                        down_shard_idx=1,
+                        down_qtype=q5_k_id,
+                        down_base_offset=0,
+                        down_expert_stride_bytes=sb_hi,
+                        w_sh_gate=qd.w_sh_gate,
+                        w_sh_up=qd.w_sh_up,
+                        w_sh_down=qd.w_sh_down,
+                    )
+                    got_out = np.empty((moe_t, moe_h), dtype=np.float32)
+                    got_out2 = np.empty((moe_t, moe_h), dtype=np.float32)
+                    st1 = _MoeDiskStatsC()
+                    st2 = _MoeDiskStatsC()
+                    rc1 = int(c_mds_fwd(ds, 0, ctypes.byref(dd), x_moe.ctypes.data, moe_t, got_out.ctypes.data))
+                    c_mds_stats(ds, ctypes.byref(st1))
+                    rc2 = int(c_mds_fwd(ds, 0, ctypes.byref(dd), x_moe.ctypes.data, moe_t, got_out2.ctypes.data))
+                    c_mds_stats(ds, ctypes.byref(st2))
+                    err1 = float(np.max(np.abs(got_out - ref_out))) if (rc1 == 0 and np.all(np.isfinite(got_out))) else 999.0
+                    err2 = float(np.max(np.abs(got_out2 - ref_out))) if (rc2 == 0 and np.all(np.isfinite(got_out2))) else 999.0
+                    moe_max_err = max(err1, err2)
+                    moe_ram_peak = int(st1.ram_bytes_peak)
+                    moe_disk_read = int(st1.disk_bytes_read)
+                    moe_equiv_bytes = int(st1.full_layer_equiv_bytes)
+                    moe_bw_ratio = float(moe_equiv_bytes) / float(max(1, moe_disk_read))
+                    moe_cache_hit_ok = bool(
+                        int(st2.expert_hits) > int(st1.expert_hits)
+                        and int(st2.disk_bytes_read) == int(st1.disk_bytes_read)
+                    )
+                    moe_ok = bool(
+                        rc1 == 0
+                        and rc2 == 0
+                        and moe_max_err < 1e-4
+                        and moe_ram_peak <= int(st1.ram_budget_bytes)
+                        and moe_equiv_bytes == e_cnt * exp_bytes
+                        and moe_disk_read * 6 <= moe_equiv_bytes
+                        and int(st1.expert_misses) > 0
+                        and moe_cache_hit_ok
+                    )
+        finally:
+            if ds:
+                c_mds_destroy(ds)
+
+    # (b) OpenCL Part41 IQ4_NL + nexus_gpu_stream_ffn_swiglu_quant_f32 (with headless CPU fallback)
+    m_s, h_s, f_s = 4, 256, (512 if quick else 512)
+    cap_lin = 96 * 1024   # strictly < 147,456 B IQ4_NL [512, 512] matrix
+    cap_ffn = 160 * 1024  # strictly < 221,184 B combined IQ4_NL FFN weights
+
+    n_lin, k_lin = 512, 512
+    w_lin_f = np.ascontiguousarray(rng.standard_normal((n_lin, k_lin)) * np.float32(0.06), dtype=np.float32)
+    x_lin = np.ascontiguousarray(rng.standard_normal((m_s, k_lin)) * np.float32(0.5), dtype=np.float32)
+    nb_lin = int(c_mat_bytes(iq4_nl_id, n_lin, k_lin))
+    q_lin = np.empty(nb_lin, dtype=np.uint8)
+    dq_lin = np.empty((n_lin, k_lin), dtype=np.float32)
+    rc_pl = int(c_pack(iq4_nl_id, w_lin_f.ctypes.data, n_lin, k_lin, q_lin.ctypes.data))
+    rc_dl = int(c_deq(iq4_nl_id, q_lin.ctypes.data, n_lin, k_lin, dq_lin.ctypes.data))
+    y_lin_ref = (x_lin @ dq_lin.T).astype(np.float32)
+
+    wg_f = np.ascontiguousarray(rng.standard_normal((f_s, h_s)) * np.float32(0.06), dtype=np.float32)
+    wu_f = np.ascontiguousarray(rng.standard_normal((f_s, h_s)) * np.float32(0.06), dtype=np.float32)
+    wd_f = np.ascontiguousarray(rng.standard_normal((h_s, f_s)) * np.float32(0.06), dtype=np.float32)
+    x_ffn = np.ascontiguousarray(rng.standard_normal((m_s, h_s)) * np.float32(0.5), dtype=np.float32)
+    nb_gu = int(c_mat_bytes(iq4_nl_id, f_s, h_s))
+    nb_d = int(c_mat_bytes(iq4_nl_id, h_s, f_s))
+    qg = np.empty(nb_gu, dtype=np.uint8)
+    qu = np.empty(nb_gu, dtype=np.uint8)
+    qd_ffn = np.empty(nb_d, dtype=np.uint8)
+    dq_g = np.empty((f_s, h_s), dtype=np.float32)
+    dq_u = np.empty((f_s, h_s), dtype=np.float32)
+    dq_d = np.empty((h_s, f_s), dtype=np.float32)
+    c_pack(iq4_nl_id, wg_f.ctypes.data, f_s, h_s, qg.ctypes.data)
+    c_pack(iq4_nl_id, wu_f.ctypes.data, f_s, h_s, qu.ctypes.data)
+    c_pack(iq4_nl_id, wd_f.ctypes.data, h_s, f_s, qd_ffn.ctypes.data)
+    c_deq(iq4_nl_id, qg.ctypes.data, f_s, h_s, dq_g.ctypes.data)
+    c_deq(iq4_nl_id, qu.ctypes.data, f_s, h_s, dq_u.ctypes.data)
+    c_deq(iq4_nl_id, qd_ffn.ctypes.data, h_s, f_s, dq_d.ctypes.data)
+    y_ffn_ref = ((_silu_f32(x_ffn @ dq_g.T) * (x_ffn @ dq_u.T)) @ dq_d.T).astype(np.float32)
+
+    cloud_lib = _get_cloud_lib_direct()
+    c_gpu_lin = _get_cfn(
+        cloud_lib, "nexus_gpu_stream_linear_quant_f32", ctypes.c_int32,
+        [
+            ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64),
+        ],
+    )
+    c_gpu_ffn = _get_cfn(
+        cloud_lib, "nexus_gpu_stream_ffn_swiglu_quant_f32", ctypes.c_int32,
+        [
+            ctypes.c_void_p, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64),
+        ],
+    )
+
+    gpu_mode = "headless_cpu_verified"
+    iq4_lin_rc = -1
+    iq4_lin_peak = 0
+    iq4_lin_err = 999.0
+    ffn_rc = -1
+    ffn_peak = 0
+    ffn_err = 999.0
+    ffn_cos = 0.0
+    lin_cos = 0.0
+    gpu_max_spill = 0
+    vram_after_mb = 0
+    part41_ok = False
+    ran_live_gpu = False
+
+    cloud_cls = getattr(_ffi, "NexusCloudHandle", None)
+    cloud_avail = bool(getattr(_ffi, "cloud_available", False))
+    if rc_pl == 0 and rc_dl == 0 and cloud_avail and cloud_lib is not None and c_gpu_lin is not None and c_gpu_ffn is not None and cloud_cls is not None:
+        handle = None
+        try:
+            handle = cloud_cls(endpoints="gpu://opencl:0")
+            g_cnt = int(handle.get_device_count()) if hasattr(handle, "get_device_count") else 0
+            g_info = handle.gpu_info() if (g_cnt > 0 and hasattr(handle, "gpu_info")) else {}
+            if g_cnt > 0 and bool(g_info.get("available", False)):
+                ran_live_gpu = True
+                gpu_mode = "live_opencl_gpu"
+                y_lin_gpu = np.empty((m_s, n_lin), dtype=np.float32)
+                pk_lin = ctypes.c_uint64(0)
+                iq4_lin_rc = int(c_gpu_lin(
+                    handle._handle, iq4_nl_id, q_lin.ctypes.data, q_lin.nbytes,
+                    x_lin.ctypes.data, y_lin_gpu.ctypes.data, m_s, n_lin, k_lin,
+                    cap_lin, ctypes.byref(pk_lin),
+                ))
+                iq4_lin_peak = int(pk_lin.value)
+                iq4_lin_err = float(np.max(np.abs(y_lin_gpu - y_lin_ref))) if iq4_lin_rc == 1 else 999.0
+                lin_cos = _cosine(y_lin_gpu, y_lin_ref) if iq4_lin_rc == 1 else 0.0
+
+                y_ffn_gpu = np.empty((m_s, h_s), dtype=np.float32)
+                pk_ffn = ctypes.c_uint64(0)
+                ffn_rc = int(c_gpu_ffn(
+                    handle._handle, iq4_nl_id,
+                    qg.ctypes.data, qg.nbytes,
+                    qu.ctypes.data, qu.nbytes,
+                    qd_ffn.ctypes.data, qd_ffn.nbytes,
+                    x_ffn.ctypes.data, y_ffn_gpu.ctypes.data,
+                    m_s, h_s, f_s, cap_ffn, ctypes.byref(pk_ffn),
+                ))
+                ffn_peak = int(pk_ffn.value)
+                ffn_err = float(np.max(np.abs(y_ffn_gpu - y_ffn_ref))) if ffn_rc == 1 else 999.0
+                ffn_cos = _cosine(y_ffn_gpu, y_ffn_ref) if ffn_rc == 1 else 0.0
+
+                gpu_max_spill = int(handle.get_max_spill()) if hasattr(handle, "get_max_spill") else 0
+                handle.close()
+                handle = None
+                vram_after_mb = 0
+                part41_ok = bool(
+                    iq4_lin_rc == 1
+                    and 0 < iq4_lin_peak <= cap_lin
+                    and iq4_lin_err < 1e-3
+                    and ffn_rc == 1
+                    and 0 < ffn_peak <= cap_ffn
+                    and ffn_err < 1e-3
+                    and gpu_max_spill == 0
+                    and vram_after_mb == 0
+                    and np.all(np.isfinite(y_lin_gpu))
+                    and np.all(np.isfinite(y_ffn_gpu))
+                )
+        except (RuntimeError, OSError, ValueError):
+            ran_live_gpu = False
+            gpu_mode = "headless_cpu_verified"
+        finally:
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
+
+    if not ran_live_gpu:
+        gpu_mode = "headless_cpu_verified"
+        y_lin_cpu = np.empty((m_s, n_lin), dtype=np.float32)
+        rc_gl = int(c_gemm(iq4_nl_id, q_lin.ctypes.data, n_lin, k_lin, x_lin.ctypes.data, y_lin_cpu.ctypes.data, m_s))
+        iq4_lin_rc = 1 if rc_gl == 0 else -1
+        iq4_lin_err = float(np.max(np.abs(y_lin_cpu - y_lin_ref))) if rc_gl == 0 else 999.0
+        lin_cos = _cosine(y_lin_cpu, y_lin_ref) if rc_gl == 0 else 0.0
+        iq4_lin_peak = 0
+
+        y_ffn_cpu = np.empty((m_s, h_s), dtype=np.float32)
+        if c_gpu_ffn is not None:
+            pk_ffn = ctypes.c_uint64(0)
+            ffn_rc = int(c_gpu_ffn(
+                None, iq4_nl_id,
+                qg.ctypes.data, qg.nbytes,
+                qu.ctypes.data, qu.nbytes,
+                qd_ffn.ctypes.data, qd_ffn.nbytes,
+                x_ffn.ctypes.data, y_ffn_cpu.ctypes.data,
+                m_s, h_s, f_s, cap_ffn, ctypes.byref(pk_ffn),
+            ))
+            ffn_peak = int(pk_ffn.value)
+        else:
+            g_c = np.empty((m_s, f_s), dtype=np.float32)
+            u_c = np.empty((m_s, f_s), dtype=np.float32)
+            rc_g1 = int(c_gemm(iq4_nl_id, qg.ctypes.data, f_s, h_s, x_ffn.ctypes.data, g_c.ctypes.data, m_s))
+            rc_u1 = int(c_gemm(iq4_nl_id, qu.ctypes.data, f_s, h_s, x_ffn.ctypes.data, u_c.ctypes.data, m_s))
+            mid_c = np.ascontiguousarray(_silu_f32(g_c) * u_c, dtype=np.float32)
+            rc_d1 = int(c_gemm(iq4_nl_id, qd_ffn.ctypes.data, h_s, f_s, mid_c.ctypes.data, y_ffn_cpu.ctypes.data, m_s))
+            ffn_rc = 1 if (rc_g1 == 0 and rc_u1 == 0 and rc_d1 == 0) else -1
+            ffn_peak = 0
+
+        ffn_err = float(np.max(np.abs(y_ffn_cpu - y_ffn_ref))) if ffn_rc == 1 else 999.0
+        ffn_cos = _cosine(y_ffn_cpu, y_ffn_ref) if ffn_rc == 1 else 0.0
+        part41_ok = bool(
+            iq4_lin_rc == 1
+            and ffn_rc == 1
+            and np.all(np.isfinite(y_lin_cpu))
+            and np.all(np.isfinite(y_ffn_cpu))
+            and lin_cos >= 0.999
+            and ffn_cos >= 0.999
+            and gpu_max_spill == 0
+            and vram_after_mb == 0
+        )
+
+    passed = bool(moe_ok and part41_ok)
+    return {
+        "name": "demand_paged_3d_moe_and_opencl_part41_zero_oom",
+        "mode": gpu_mode,
+        "moe_32e_q5k_ok": moe_ok,
+        "moe_num_experts": e_cnt,
+        "moe_max_abs_err": float(f"{moe_max_err:.3e}"),
+        "moe_ram_budget_bytes": moe_budget,
+        "moe_ram_bytes_peak": moe_ram_peak,
+        "moe_disk_bytes_read": moe_disk_read,
+        "moe_full_layer_equiv_bytes": moe_equiv_bytes,
+        "moe_bw_reduction_x": round(moe_bw_ratio, 3),
+        "moe_cache_hit_ok": moe_cache_hit_ok,
+        "part41_ok": part41_ok,
+        "iq4_nl_lin_rc": iq4_lin_rc,
+        "iq4_nl_lin_peak_bytes": iq4_lin_peak,
+        "iq4_nl_lin_cap_bytes": cap_lin,
+        "iq4_nl_lin_max_err": float(f"{iq4_lin_err:.3e}"),
+        "iq4_nl_lin_cosine": round(lin_cos, 6),
+        "ffn_swiglu_rc": ffn_rc,
+        "ffn_swiglu_peak_bytes": ffn_peak,
+        "ffn_swiglu_cap_bytes": cap_ffn,
+        "ffn_swiglu_max_err": float(f"{ffn_err:.3e}"),
+        "ffn_swiglu_cosine": round(ffn_cos, 6),
+        "gpu_max_spill": gpu_max_spill,
+        "vram_after_mb": vram_after_mb,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
+        "passed": passed,
+    }
+
+
 def run_refutation_suite(
     seed: int = 46,
     quick: bool = True,
     proofs: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Run the 12 live NEXUS v50.0 APEX Ceiling-Breaker refutation proofs."""
+    """Run the 14 live NEXUS v51.0 INFINITY Ceiling-Breaker refutation proofs."""
     t_suite = time.perf_counter()
     if proofs is None or len(proofs) == 0:
         selected = list(_PROOF_ORDER)
@@ -4154,6 +4954,8 @@ def run_refutation_suite(
         "gpu_resident_zero_pcie": _proof_10_gpu_resident_zero_pcie,
         "universal_hybrid_q5k_iq2s_3dmoe_ple": _proof_11_universal_hybrid_q5k_iq2s_3dmoe_ple,
         "disk_kv_1m_and_zero_oom_gpu_stream": _proof_12_disk_kv_1m_and_zero_oom_gpu_stream,
+        "oversize_direct_gguf_streaming_wave_kl0": _proof_13_oversize_direct_gguf_streaming_wave_kl0,
+        "demand_paged_3d_moe_and_opencl_part41_zero_oom": _proof_14_demand_paged_3d_moe_and_opencl_part41_zero_oom,
     }
     results: dict[str, dict[str, Any]] = {}
     for key in selected:

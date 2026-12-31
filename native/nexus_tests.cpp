@@ -9348,6 +9348,483 @@ static int test_v50_apex() {
     return 0;
 }
 
+static int test_v51_infinity() {
+    struct TempFileGuard {
+        std::vector<std::filesystem::path> paths;
+        ~TempFileGuard() {
+            std::error_code ec;
+            for (const auto& p : paths) {
+                std::filesystem::remove(p, ec);
+            }
+        }
+    } cleanup;
+
+    auto sm_next = [](uint64_t& st) -> uint64_t {
+        st += 0x9E3779B97F4A7C15ull;
+        uint64_t z = st;
+        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31u);
+    };
+    auto sm_gauss = [&](uint64_t& st, float std_dev) -> float {
+        const double u1 = (std::max)((static_cast<double>(sm_next(st) >> 11u) + 0.5) * (1.0 / 9007199254740992.0), 1e-12);
+        const double u2 = (static_cast<double>(sm_next(st) >> 11u) + 0.5) * (1.0 / 9007199254740992.0);
+        return static_cast<float>(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.28318530717958647692 * u2) * std_dev);
+    };
+    auto make_wv = [](int32_t qt, const void* ptr, uint64_t nb, uint32_t r, uint32_t c) -> NexusWeightView {
+        NexusWeightView v{};
+        v.qtype = qt; v.rows = r; v.cols = c; v.data = ptr; v.nbytes = nb; v.outliers_or_null = nullptr;
+        return v;
+    };
+    auto make_wv3d = [](int32_t qt, const void* ptr, uint64_t nb, uint32_t E, uint32_t r, uint32_t c, uint64_t stride) -> NexusWeight3DView {
+        NexusWeight3DView v{};
+        v.qtype = qt; v.num_experts = E; v.rows = r; v.cols = c;
+        v.expert_stride_bytes = stride; v.data = ptr; v.nbytes = nb;
+        return v;
+    };
+    auto all_finite = [](const std::vector<float>& v) -> bool {
+        for (float x : v) if (!std::isfinite(x)) return false;
+        return true;
+    };
+    auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        const size_t n = (std::min)(a.size(), b.size());
+        float md = 0.0f;
+        for (size_t i = 0u; i < n; ++i) {
+            const float d = std::fabs(a[i] - b[i]);
+            if (d > md) md = d;
+        }
+        return md;
+    };
+    auto write_bin = [&](const std::filesystem::path& p, const std::vector<uint8_t>& bytes) -> bool {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        return ofs.good();
+    };
+    auto write_bin_multi = [&](const std::filesystem::path& p, const std::vector<const std::vector<uint8_t>*>& parts) -> bool {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        for (const auto* part : parts) {
+            ofs.write(reinterpret_cast<const char*>(part->data()), static_cast<std::streamsize>(part->size()));
+        }
+        return ofs.good();
+    };
+
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    uint64_t rng = 0x563531494E46494Eull;
+
+    double q5k_ratio = 0.0;
+    double iq2s_ratio = 0.0;
+
+    // 1. 32-expert Q5_K fused gate_up_exps (T=2, top_k=2, sigmoid router + bias + shared expert)
+    //    Also tests multi-shard streaming, cache hit path, and prefetch hit path.
+    {
+        const uint32_t E = 32u, H = 256u, I = 256u, SI = 256u, T = 2u, TK = 2u;
+        const int32_t qt = NEXUS_QTYPE_Q5_K;
+        const size_t sb_ih = nexus_quant_mat_bytes(qt, I, H);
+        const size_t sb_2ih = nexus_quant_mat_bytes(qt, 2u * I, H);
+        const size_t sb_hi = nexus_quant_mat_bytes(qt, H, I);
+
+        std::vector<float> x(static_cast<size_t>(T) * H), wr(static_cast<size_t>(E) * H), rbias(E);
+        std::vector<float> sg(static_cast<size_t>(SI) * H), su(static_cast<size_t>(SI) * H), sd(static_cast<size_t>(H) * SI);
+        for (auto* vp : { &x, &wr, &sg, &su, &sd }) for (auto& v : *vp) v = sm_gauss(rng, 0.08f);
+        for (uint32_t e = 0u; e < E; ++e) rbias[e] = sm_gauss(rng, 0.1f);
+
+        std::vector<uint8_t> pgu(static_cast<size_t>(E) * sb_2ih), pd(static_cast<size_t>(E) * sb_hi);
+        std::vector<uint8_t> psg(sb_ih), psu(sb_ih), psd(sb_hi);
+        std::vector<float> ef_gu(static_cast<size_t>(2u * I) * H), ef_d(static_cast<size_t>(H) * I);
+        for (uint32_t e = 0u; e < E; ++e) {
+            for (auto& v : ef_gu) v = sm_gauss(rng, 0.06f);
+            for (auto& v : ef_d) v = sm_gauss(rng, 0.06f);
+            nexus_quant_pack_f32(qt, ef_gu.data(), 2u * I, H, pgu.data() + static_cast<size_t>(e) * sb_2ih);
+            nexus_quant_pack_f32(qt, ef_d.data(), H, I, pd.data() + static_cast<size_t>(e) * sb_hi);
+        }
+        nexus_quant_pack_f32(qt, sg.data(), SI, H, psg.data());
+        nexus_quant_pack_f32(qt, su.data(), SI, H, psu.data());
+        nexus_quant_pack_f32(qt, sd.data(), H, SI, psd.data());
+
+        const auto p_gu = tmp_dir / "nexus_v51_q5k_gu.bin";
+        const auto p_dn = tmp_dir / "nexus_v51_q5k_dn.bin";
+        cleanup.paths.push_back(p_gu);
+        cleanup.paths.push_back(p_dn);
+        if (!write_bin(p_gu, pgu) || !write_bin(p_dn, pd)) {
+            std::printf("FAIL v51 write Q5_K shards\n");
+            return 1;
+        }
+        const std::string s_gu = p_gu.string();
+        const std::string s_dn = p_dn.string();
+        const char* shard_ptrs[2] = { s_gu.c_str(), s_dn.c_str() };
+
+        NexusMoeQuantDesc qd{};
+        qd.num_experts = E; qd.top_k = TK; qd.inter_dim = I; qd.shared_inter_dim = SI;
+        qd.norm_topk_prob = 1; qd.use_sigmoid_router = 1; qd.fused_gate_up = 1;
+        qd.routed_scaling_factor = 1.25f;
+        qd.w_router = make_wv(0, wr.data(), wr.size() * 4u, E, H);
+        qd.router_bias_or_null = rbias.data();
+        qd.w_gate_exps = make_wv3d(qt, pgu.data(), pgu.size(), E, 2u * I, H, sb_2ih);
+        qd.w_down_exps = make_wv3d(qt, pd.data(), pd.size(), E, H, I, sb_hi);
+        qd.w_sh_gate = make_wv(qt, psg.data(), psg.size(), SI, H);
+        qd.w_sh_up   = make_wv(qt, psu.data(), psu.size(), SI, H);
+        qd.w_sh_down = make_wv(qt, psd.data(), psd.size(), H, SI);
+
+        std::vector<float> ref_out(static_cast<size_t>(T) * H, 0.0f);
+        if (nexus_moe_ffn_quant_f32(x.data(), T, H, &qd, ref_out.data()) != 0 || !all_finite(ref_out)) {
+            std::printf("FAIL v51 Q5_K ref moe_ffn_quant\n");
+            return 1;
+        }
+
+        const uint64_t exp_bytes = static_cast<uint64_t>(sb_2ih) + static_cast<uint64_t>(sb_hi);
+        const uint64_t budget = 8ull * exp_bytes;
+        NexusMoeDiskStreamer* ds = nexus_moe_disk_streamer_open(shard_ptrs, 2u, budget);
+        if (!ds) {
+            std::printf("FAIL v51 Q5_K disk_streamer_open\n");
+            return 1;
+        }
+
+        NexusMoeDiskLayerDesc dd{};
+        dd.num_experts = E; dd.top_k = TK; dd.hidden_dim = H; dd.inter_dim = I; dd.shared_inter_dim = SI;
+        dd.norm_topk_prob = 1; dd.use_sigmoid_router = 1; dd.fused_gate_up = 1;
+        dd.routed_scaling_factor = 1.25f;
+        dd.w_router = qd.w_router;
+        dd.router_bias_or_null = rbias.data();
+        dd.gate_shard_idx = 0u; dd.gate_qtype = qt; dd.gate_base_offset = 0ull; dd.gate_expert_stride_bytes = sb_2ih;
+        dd.down_shard_idx = 1u; dd.down_qtype = qt; dd.down_base_offset = 0ull; dd.down_expert_stride_bytes = sb_hi;
+        dd.w_sh_gate = qd.w_sh_gate;
+        dd.w_sh_up   = qd.w_sh_up;
+        dd.w_sh_down = qd.w_sh_down;
+
+        std::vector<float> got_out(static_cast<size_t>(T) * H, 0.0f);
+        NexusMoeDiskStats st1{}, st2{};
+        const int32_t frc1 = nexus_moe_disk_streamer_forward_f32(ds, 0u, &dd, x.data(), T, got_out.data());
+        nexus_moe_disk_streamer_stats(ds, &st1);
+        const float err1 = max_diff(ref_out, got_out);
+        if (frc1 != 0 || !all_finite(got_out) || err1 >= 1e-5f ||
+            st1.ram_bytes_peak > st1.ram_budget_bytes ||
+            st1.full_layer_equiv_bytes != static_cast<uint64_t>(E) * exp_bytes ||
+            st1.disk_bytes_read * 6ull > st1.full_layer_equiv_bytes ||
+            st1.expert_misses == 0ull || st1.coalesced_reads == 0ull) {
+            nexus_moe_disk_streamer_destroy(ds);
+            std::printf("FAIL v51 Q5_K fused parity/budget/bw rc=%d err=%g peak=%llu/%llu read=%llu equiv=%llu misses=%llu coal=%llu\n",
+                        frc1, err1, (unsigned long long)st1.ram_bytes_peak, (unsigned long long)st1.ram_budget_bytes,
+                        (unsigned long long)st1.disk_bytes_read, (unsigned long long)st1.full_layer_equiv_bytes,
+                        (unsigned long long)st1.expert_misses, (unsigned long long)st1.coalesced_reads);
+            return 1;
+        }
+        q5k_ratio = static_cast<double>(st1.full_layer_equiv_bytes) / static_cast<double>((std::max)(1ull, st1.disk_bytes_read));
+
+        // Second pass on same layer -> 100% cache hits, zero extra disk bytes.
+        std::vector<float> got_out2(static_cast<size_t>(T) * H, 0.0f);
+        const int32_t frc2 = nexus_moe_disk_streamer_forward_f32(ds, 0u, &dd, x.data(), T, got_out2.data());
+        nexus_moe_disk_streamer_stats(ds, &st2);
+        if (frc2 != 0 || max_diff(ref_out, got_out2) >= 1e-5f ||
+            st2.expert_hits <= st1.expert_hits ||
+            st2.disk_bytes_read != st1.disk_bytes_read) {
+            nexus_moe_disk_streamer_destroy(ds);
+            std::printf("FAIL v51 Q5_K cache hit path rc=%d hits=%llu->%llu read=%llu->%llu\n",
+                        frc2, (unsigned long long)st1.expert_hits, (unsigned long long)st2.expert_hits,
+                        (unsigned long long)st1.disk_bytes_read, (unsigned long long)st2.disk_bytes_read);
+            return 1;
+        }
+
+        // Prefetch path on layer 1: compute the exact active experts, prefetch them, then run forward_f32.
+        std::vector<uint32_t> active_l1;
+        for (uint32_t t = 0u; t < T; ++t) {
+            std::vector<std::pair<float, uint32_t>> sc(E);
+            for (uint32_t e = 0u; e < E; ++e) {
+                float dot = rbias[e];
+                for (uint32_t d = 0u; d < H; ++d) dot += wr[static_cast<size_t>(e) * H + d] * x[static_cast<size_t>(t) * H + d];
+                sc[e] = { 1.0f / (1.0f + std::exp(-(std::max)(-40.0f, (std::min)(40.0f, dot)))), e };
+            }
+            std::sort(sc.begin(), sc.end(), [](const auto& a, const auto& b) {
+                return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+            });
+            for (uint32_t s = 0u; s < TK; ++s) active_l1.push_back(sc[s].second);
+        }
+        const int32_t pfrc = nexus_moe_disk_streamer_prefetch(ds, 1u, &dd, active_l1.data(), static_cast<uint32_t>(active_l1.size()));
+        NexusMoeDiskStats st_pf{}, st_after{};
+        nexus_moe_disk_streamer_stats(ds, &st_pf);
+        const int32_t frc3 = nexus_moe_disk_streamer_forward_f32(ds, 1u, &dd, x.data(), T, got_out2.data());
+        nexus_moe_disk_streamer_stats(ds, &st_after);
+        nexus_moe_disk_streamer_destroy(ds);
+        if (pfrc != 0 || frc3 != 0 || max_diff(ref_out, got_out2) >= 1e-5f ||
+            st_after.expert_hits <= st_pf.expert_hits ||
+            st_after.disk_bytes_read != st_pf.disk_bytes_read ||
+            st_after.ram_bytes_peak > st_after.ram_budget_bytes) {
+            std::printf("FAIL v51 Q5_K prefetch hit path pfrc=%d frc3=%d hits=%llu->%llu read=%llu->%llu\n",
+                        pfrc, frc3, (unsigned long long)st_pf.expert_hits, (unsigned long long)st_after.expert_hits,
+                        (unsigned long long)st_pf.disk_bytes_read, (unsigned long long)st_after.disk_bytes_read);
+            return 1;
+        }
+    }
+
+    // 2. 32-expert IQ2_S split gate/up/down (T=2, top_k=2, softmax router) + LRU eviction check
+    {
+        const uint32_t E = 32u, H = 256u, I = 256u, T = 2u, TK = 2u;
+        const int32_t qt = NEXUS_QTYPE_IQ2_S;
+        const size_t sb_ih = nexus_quant_mat_bytes(qt, I, H);
+        const size_t sb_hi = nexus_quant_mat_bytes(qt, H, I);
+
+        std::vector<float> x(static_cast<size_t>(T) * H), wr(static_cast<size_t>(E) * H);
+        for (auto* vp : { &x, &wr }) for (auto& v : *vp) v = sm_gauss(rng, 0.08f);
+
+        std::vector<uint8_t> pg(static_cast<size_t>(E) * sb_ih), pu(static_cast<size_t>(E) * sb_ih), pd(static_cast<size_t>(E) * sb_hi);
+        std::vector<float> ef_ih(static_cast<size_t>(I) * H), ef_hi(static_cast<size_t>(H) * I);
+        for (uint32_t e = 0u; e < E; ++e) {
+            for (auto& v : ef_ih) v = sm_gauss(rng, 0.06f);
+            nexus_quant_pack_f32(qt, ef_ih.data(), I, H, pg.data() + static_cast<size_t>(e) * sb_ih);
+            for (auto& v : ef_ih) v = sm_gauss(rng, 0.06f);
+            nexus_quant_pack_f32(qt, ef_ih.data(), I, H, pu.data() + static_cast<size_t>(e) * sb_ih);
+            for (auto& v : ef_hi) v = sm_gauss(rng, 0.06f);
+            nexus_quant_pack_f32(qt, ef_hi.data(), H, I, pd.data() + static_cast<size_t>(e) * sb_hi);
+        }
+
+        const auto p_split = tmp_dir / "nexus_v51_iq2s_split.bin";
+        cleanup.paths.push_back(p_split);
+        if (!write_bin_multi(p_split, { &pg, &pu, &pd })) {
+            std::printf("FAIL v51 write IQ2_S shard\n");
+            return 1;
+        }
+        const std::string s_split = p_split.string();
+        const char* shard_ptrs[1] = { s_split.c_str() };
+
+        NexusMoeQuantDesc qd{};
+        qd.num_experts = E; qd.top_k = TK; qd.inter_dim = I; qd.shared_inter_dim = 0u;
+        qd.norm_topk_prob = 1; qd.use_sigmoid_router = 0; qd.fused_gate_up = 0;
+        qd.routed_scaling_factor = 1.0f;
+        qd.w_router = make_wv(0, wr.data(), wr.size() * 4u, E, H);
+        qd.w_gate_exps = make_wv3d(qt, pg.data(), pg.size(), E, I, H, sb_ih);
+        qd.w_up_exps   = make_wv3d(qt, pu.data(), pu.size(), E, I, H, sb_ih);
+        qd.w_down_exps = make_wv3d(qt, pd.data(), pd.size(), E, H, I, sb_hi);
+
+        std::vector<float> ref_out(static_cast<size_t>(T) * H, 0.0f);
+        if (nexus_moe_ffn_quant_f32(x.data(), T, H, &qd, ref_out.data()) != 0 || !all_finite(ref_out)) {
+            std::printf("FAIL v51 IQ2_S ref moe_ffn_quant\n");
+            return 1;
+        }
+
+        const uint64_t exp_bytes = static_cast<uint64_t>(sb_ih) * 2ull + static_cast<uint64_t>(sb_hi);
+        const uint64_t budget = 5ull * exp_bytes;
+        NexusMoeDiskStreamer* ds = nexus_moe_disk_streamer_open(shard_ptrs, 1u, budget);
+        if (!ds) {
+            std::printf("FAIL v51 IQ2_S disk_streamer_open\n");
+            return 1;
+        }
+
+        NexusMoeDiskLayerDesc dd{};
+        dd.num_experts = E; dd.top_k = TK; dd.hidden_dim = H; dd.inter_dim = I; dd.shared_inter_dim = 0u;
+        dd.norm_topk_prob = 1; dd.use_sigmoid_router = 0; dd.fused_gate_up = 0;
+        dd.routed_scaling_factor = 1.0f;
+        dd.w_router = qd.w_router;
+        dd.gate_shard_idx = 0u; dd.gate_qtype = qt; dd.gate_base_offset = 0ull; dd.gate_expert_stride_bytes = sb_ih;
+        dd.up_shard_idx   = 0u; dd.up_qtype   = qt; dd.up_base_offset   = pg.size(); dd.up_expert_stride_bytes = sb_ih;
+        dd.down_shard_idx = 0u; dd.down_qtype = qt; dd.down_base_offset = pg.size() + pu.size(); dd.down_expert_stride_bytes = sb_hi;
+
+        std::vector<float> got_out(static_cast<size_t>(T) * H, 0.0f);
+        NexusMoeDiskStats st{};
+        const int32_t frc = nexus_moe_disk_streamer_forward_f32(ds, 0u, &dd, x.data(), T, got_out.data());
+        nexus_moe_disk_streamer_stats(ds, &st);
+        const float err = max_diff(ref_out, got_out);
+        if (frc != 0 || !all_finite(got_out) || err >= 1e-5f ||
+            st.ram_bytes_peak > st.ram_budget_bytes ||
+            st.full_layer_equiv_bytes != static_cast<uint64_t>(E) * exp_bytes ||
+            st.disk_bytes_read * 6ull > st.full_layer_equiv_bytes) {
+            nexus_moe_disk_streamer_destroy(ds);
+            std::printf("FAIL v51 IQ2_S split parity/budget/bw rc=%d err=%g peak=%llu/%llu read=%llu equiv=%llu\n",
+                        frc, err, (unsigned long long)st.ram_bytes_peak, (unsigned long long)st.ram_budget_bytes,
+                        (unsigned long long)st.disk_bytes_read, (unsigned long long)st.full_layer_equiv_bytes);
+            return 1;
+        }
+        iq2s_ratio = static_cast<double>(st.full_layer_equiv_bytes) / static_cast<double>((std::max)(1ull, st.disk_bytes_read));
+
+        // Force LRU eviction by prefetching 8 experts into a 5-expert budget.
+        const uint32_t ev_ids[8] = { 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u };
+        const int32_t prc = nexus_moe_disk_streamer_prefetch(ds, 2u, &dd, ev_ids, 8u);
+        NexusMoeDiskStats st_ev{};
+        nexus_moe_disk_streamer_stats(ds, &st_ev);
+        nexus_moe_disk_streamer_destroy(ds);
+        if (prc != 0 || st_ev.expert_evictions == 0ull || st_ev.ram_bytes_peak > st_ev.ram_budget_bytes) {
+            std::printf("FAIL v51 IQ2_S eviction prc=%d ev=%llu peak=%llu/%llu\n",
+                        prc, (unsigned long long)st_ev.expert_evictions,
+                        (unsigned long long)st_ev.ram_bytes_peak, (unsigned long long)st_ev.ram_budget_bytes);
+            return 1;
+        }
+    }
+
+    // 3. nexus_layer_slab_writer_append accepts Q4_K, Q5_K, IQ4_NL, IQ2_S, IQ4_XS
+    {
+        const auto p_slab = tmp_dir / "nexus_v51_dtypes.nxls";
+        cleanup.paths.push_back(p_slab);
+        const std::string s_slab = p_slab.string();
+        NexusLayerSlabWriter* w = nexus_layer_slab_writer_create(s_slab.c_str());
+        if (!w) {
+            std::printf("FAIL v51 slab_writer_create\n");
+            return 1;
+        }
+        const uint32_t dtypes[5] = {
+            NEXUS_LAYER_DTYPE_Q4_K,
+            NEXUS_LAYER_DTYPE_Q5_K,
+            NEXUS_LAYER_DTYPE_IQ4_NL,
+            NEXUS_LAYER_DTYPE_IQ2_S,
+            NEXUS_LAYER_DTYPE_IQ4_XS,
+        };
+        std::vector<uint8_t> payload(256u, 0x5Au);
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            const int32_t rc = nexus_layer_slab_writer_append(
+                w, 100ull + i, NEXUS_LAYER_CODEC_RAW, dtypes[i], 1u, 256u,
+                payload.data(), payload.size(), 0u);
+            if (rc != NEXUS_LAYER_OK) {
+                nexus_layer_slab_writer_free(w);
+                std::printf("FAIL v51 slab_writer_append dtype=%u rc=%d\n", dtypes[i], rc);
+                return 1;
+            }
+        }
+        const int32_t fin_rc = nexus_layer_slab_writer_finalize(w, nullptr, nullptr);
+        nexus_layer_slab_writer_free(w);
+        if (fin_rc != NEXUS_LAYER_OK) {
+            std::printf("FAIL v51 slab_writer_finalize rc=%d\n", fin_rc);
+            return 1;
+        }
+        NexusLayerStreamer* ls = nexus_layer_streamer_open(s_slab.c_str(), 1024ull * 1024ull, 1);
+        if (!ls || nexus_layer_streamer_record_count(ls) != 5) {
+            if (ls) nexus_layer_streamer_close(ls);
+            std::printf("FAIL v51 layer_streamer_open extended dtypes\n");
+            return 1;
+        }
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            const void* ptr = nullptr;
+            uint64_t rb = 0ull;
+            uint32_t dt = 0u, rr = 0u, cc = 0u;
+            const int32_t arc = nexus_layer_streamer_acquire(ls, 100ull + i, &ptr, &rb, &dt, &rr, &cc);
+            if (arc != NEXUS_LAYER_OK || dt != dtypes[i] || rb != payload.size() || !ptr) {
+                nexus_layer_streamer_close(ls);
+                std::printf("FAIL v51 layer_streamer_acquire i=%u arc=%d dt=%u\n", i, arc, dt);
+                return 1;
+            }
+            nexus_layer_streamer_release(ls, 100ull + i);
+        }
+        nexus_layer_streamer_close(ls);
+    }
+
+    // 4. nexus_moe_hypervisor accepts Q5_K, IQ4_NL, IQ2_S, NXQ4_H, NXQ2_H, NXQ2_E8
+    {
+        const int32_t fmts[6] = {
+            NEXUS_MOE_FMT_Q5_K,
+            NEXUS_MOE_FMT_IQ4_NL,
+            NEXUS_MOE_FMT_IQ2_S,
+            NEXUS_MOE_FMT_NXQ4_H,
+            NEXUS_MOE_FMT_NXQ2_H,
+            NEXUS_MOE_FMT_NXQ2_E8,
+        };
+        const uint32_t H = 256u, I = 256u, M = 2u;
+        std::vector<float> x(static_cast<size_t>(M) * H);
+        std::vector<float> wg(static_cast<size_t>(I) * H), wu(static_cast<size_t>(I) * H), wd(static_cast<size_t>(H) * I);
+        std::vector<float> wr(static_cast<size_t>(1u) * H, 0.1f);
+        for (auto* vp : { &x, &wg, &wu, &wd }) for (auto& v : *vp) v = sm_gauss(rng, 0.06f);
+
+        for (int fi = 0; fi < 6; ++fi) {
+            const int32_t fmt = fmts[fi];
+            const size_t sz_ih = nexus_quant_mat_bytes(fmt, I, H);
+            const size_t sz_hi = nexus_quant_mat_bytes(fmt, H, I);
+            std::vector<uint8_t> pg(sz_ih), pu(sz_ih), pd(sz_hi);
+            int32_t prc = 0;
+            if (fmt == NEXUS_MOE_FMT_NXQ4_H) {
+                prc |= nexus_nxq4_h_pack_f32(wg.data(), I, H, 1, pg.data());
+                prc |= nexus_nxq4_h_pack_f32(wu.data(), I, H, 1, pu.data());
+                prc |= nexus_nxq4_h_pack_f32(wd.data(), H, I, 1, pd.data());
+            } else if (fmt == NEXUS_MOE_FMT_NXQ2_H) {
+                prc |= nexus_nxq2_h_pack_f32(wg.data(), I, H, 1, pg.data());
+                prc |= nexus_nxq2_h_pack_f32(wu.data(), I, H, 1, pu.data());
+                prc |= nexus_nxq2_h_pack_f32(wd.data(), H, I, 1, pd.data());
+            } else if (fmt == NEXUS_MOE_FMT_NXQ2_E8) {
+                prc |= nexus_nxq2_e8_pack_f32(wg.data(), I, H, 1, pg.data());
+                prc |= nexus_nxq2_e8_pack_f32(wu.data(), I, H, 1, pu.data());
+                prc |= nexus_nxq2_e8_pack_f32(wd.data(), H, I, 1, pd.data());
+            } else {
+                prc |= nexus_quant_pack_f32(fmt, wg.data(), I, H, pg.data());
+                prc |= nexus_quant_pack_f32(fmt, wu.data(), I, H, pu.data());
+                prc |= nexus_quant_pack_f32(fmt, wd.data(), H, I, pd.data());
+            }
+            if (prc != 0) {
+                std::printf("FAIL v51 hv pack fmt=%d\n", fmt);
+                return 1;
+            }
+            const auto p_hv = tmp_dir / ("nexus_v51_hv_" + std::to_string(fmt) + ".bin");
+            cleanup.paths.push_back(p_hv);
+            if (!write_bin_multi(p_hv, { &pg, &pu, &pd })) {
+                std::printf("FAIL v51 hv write fmt=%d\n", fmt);
+                return 1;
+            }
+            const uint32_t total_b = static_cast<uint32_t>(sz_ih * 2u + sz_hi);
+            NexusMoeExpertDesc ed{};
+            ed.layer_id = 0u; ed.expert_id = 0u;
+            ed.hidden_dim = H; ed.inter_dim = I;
+            ed.fmt = static_cast<uint32_t>(fmt);
+            ed.flags = 0u;
+            ed.file_offset = 0ull;
+            ed.gate_rel_off = 0ull;
+            ed.up_rel_off = sz_ih;
+            ed.down_rel_off = sz_ih * 2u;
+            ed.total_bytes = total_b;
+            ed.crc32 = 0u;
+
+            NexusMoeConfig cfg{};
+            cfg.vram_budget_bytes = 0ull;
+            cfg.ram_budget_bytes = 1024ull * 1024ull;
+            cfg.num_layers = 1u;
+            cfg.num_experts = 1u;
+            cfg.top_k = 1u;
+            cfg.io_workers = 1u;
+            cfg.use_direct_io = 0u;
+
+            const std::string s_hv = p_hv.string();
+            NexusMoeHypervisor* hv = nexus_moe_hypervisor_create(s_hv.c_str(), &cfg, &ed, 1u, nullptr);
+            if (!hv) {
+                std::printf("FAIL v51 hv create fmt=%d\n", fmt);
+                return 1;
+            }
+            const uint32_t eids[2] = { 0u, 0u };
+            const float ewts[2] = { 0.75f, 0.50f };
+            std::vector<float> y_hv(static_cast<size_t>(M) * H, 0.0f);
+            const int32_t frc = nexus_moe_forward_layer_f32(hv, 0u, 1ull, x.data(), M, eids, ewts, 1u, y_hv.data());
+            nexus_moe_hypervisor_destroy(hv);
+            if (frc != 0 || !all_finite(y_hv)) {
+                std::printf("FAIL v51 hv forward fmt=%d rc=%d\n", fmt, frc);
+                return 1;
+            }
+
+            // Parity check for NXQ formats directly against nexus_moe_ffn_quant_f32
+            if (fmt == NEXUS_MOE_FMT_NXQ4_H || fmt == NEXUS_MOE_FMT_NXQ2_H || fmt == NEXUS_MOE_FMT_NXQ2_E8) {
+                NexusMoeQuantDesc qd{};
+                qd.num_experts = 1u; qd.top_k = 1u; qd.inter_dim = I; qd.norm_topk_prob = 0;
+                qd.use_sigmoid_router = 0; qd.fused_gate_up = 0; qd.routed_scaling_factor = 1.0f;
+                qd.w_router = make_wv(0, wr.data(), wr.size() * 4u, 1u, H);
+                qd.w_gate_exps = make_wv3d(fmt, pg.data(), pg.size(), 1u, I, H, sz_ih);
+                qd.w_up_exps   = make_wv3d(fmt, pu.data(), pu.size(), 1u, I, H, sz_ih);
+                qd.w_down_exps = make_wv3d(fmt, pd.data(), pd.size(), 1u, H, I, sz_hi);
+                std::vector<float> y_ref(static_cast<size_t>(M) * H, 0.0f);
+                if (nexus_moe_ffn_quant_f32(x.data(), M, H, &qd, y_ref.data()) != 0) {
+                    std::printf("FAIL v51 hv nxq ref fmt=%d\n", fmt);
+                    return 1;
+                }
+                for (uint32_t m = 0u; m < M; ++m) {
+                    for (uint32_t d = 0u; d < H; ++d) {
+                        const float diff = std::fabs(y_hv[static_cast<size_t>(m) * H + d] -
+                                                     ewts[m] * y_ref[static_cast<size_t>(m) * H + d]);
+                        if (diff > 1e-4f) {
+                            std::printf("FAIL v51 hv nxq parity fmt=%d m=%u d=%u diff=%g\n", fmt, m, d, diff);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std::printf("[PASS] v51 INFINITY (Q5_K fused %.1fx BW save, IQ2_S split %.1fx BW save, prefetch/hit/evict, NXLS ext dtypes, Hypervisor Q5_K/IQ4_NL/IQ2_S/NXQ*)\n",
+                q5k_ratio, iq2s_ratio);
+    return 0;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("NEXUS v49.0 SOVEREIGN Native Test Suite\n");
@@ -9394,6 +9871,7 @@ int main() {
     if (test_v48_omniscience_all_breakthroughs() != 0) return 1;
     if (test_v49_sovereign() != 0) return 1;
     if (test_v50_apex() != 0) return 1;
+    if (test_v51_infinity() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");

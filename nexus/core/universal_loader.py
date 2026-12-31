@@ -1,0 +1,1798 @@
+"""Zero-OOM multi-format model inspector & bounded-RAM lazy streaming reader.
+
+Supports:
+  - `.gguf` (single or multi-shard `*-00001-of-0000N.gguf`)
+  - `.safetensors`, `.safetensors.index.json`, and HuggingFace-layout model dirs
+  - `.onnx` (pure-Python streaming protobuf scanner + external `.onnx.data`)
+  - `.pt` / `.pth` / `.bin` (safe ZIP member inspection; no pickle execution)
+  - `.nxls` / `.nxar` (native slab/archive header inspection)
+
+All metadata inspection runs strictly on headers without loading payloads into RAM.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import struct
+import threading
+import zipfile
+from collections import Counter, OrderedDict
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, BinaryIO, Iterator, Mapping, Optional, Sequence
+
+import numpy as np
+
+from .. import native_ffi as _ffi
+from ..gguf_loader import GGMLType, GGUFReader, ShardedGGUFReader, discover_gguf_shards
+
+_NXLS_MAGIC = b"NXLS4300"
+_NXLS_HDR_STRUCT = struct.Struct("<8sIIQQQQIIII")  # 64 B exact
+_NXLS_DESC_STRUCT = struct.Struct("<QIIIIQQQIIQ")  # 64 B exact
+
+_NXLS_DTYPE_NAMES: dict[int, str] = {
+    0: "FP32",
+    1: "BF16",
+    2: "BF16_X12",
+    3: "Q4_0",
+    4: "Q4_0_4X4",
+    5: "Q8_0",
+    6: "Q6_K",
+    7: "IQ3_S",
+    8: "IQ2_XXS",
+    9: "IQ2_XS",
+    10: "IQ1_S",
+    11: "RAW_BYTES",
+    12: "Q4_K",
+    13: "Q5_K",
+    20: "IQ4_NL",
+    22: "IQ2_S",
+    23: "IQ4_XS",
+    40: "NXQ4_H",
+    41: "NXQ2_H",
+    43: "NXQ2_E8",
+    44: "NXQ_MIX",
+}
+
+_ST_DTYPE_MAP: dict[str, tuple[np.dtype[Any], int]] = {
+    "F32": (np.dtype("<f4"), 4),
+    "F16": (np.dtype("<f2"), 2),
+    "BF16": (np.dtype("<u2"), 2),
+    "F64": (np.dtype("<f8"), 8),
+    "I8": (np.dtype("<i1"), 1),
+    "U8": (np.dtype("<u1"), 1),
+    "I16": (np.dtype("<i2"), 2),
+    "U16": (np.dtype("<u2"), 2),
+    "I32": (np.dtype("<i4"), 4),
+    "U32": (np.dtype("<u4"), 4),
+    "I64": (np.dtype("<i8"), 8),
+    "U64": (np.dtype("<u8"), 8),
+    "BOOL": (np.dtype("<u1"), 1),
+    "F8_E4M3": (np.dtype("<u1"), 1),
+    "F8_E5M2": (np.dtype("<u1"), 1),
+}
+
+# ONNX TensorProto.DataType enum -> (name, bytes_per_elem, optional_numpy_dtype)
+_ONNX_DTYPE_MAP: dict[int, tuple[str, int, Optional[np.dtype[Any]]]] = {
+    1: ("F32", 4, np.dtype("<f4")),
+    2: ("U8", 1, np.dtype("<u1")),
+    3: ("I8", 1, np.dtype("<i1")),
+    4: ("U16", 2, np.dtype("<u2")),
+    5: ("I16", 2, np.dtype("<i2")),
+    6: ("I32", 4, np.dtype("<i4")),
+    7: ("I64", 8, np.dtype("<i8")),
+    8: ("STRING", 0, None),
+    9: ("BOOL", 1, np.dtype("<u1")),
+    10: ("F16", 2, np.dtype("<f2")),
+    11: ("F64", 8, np.dtype("<f8")),
+    12: ("U32", 4, np.dtype("<u4")),
+    13: ("U64", 8, np.dtype("<u8")),
+    14: ("C64", 8, np.dtype("<c8")),
+    15: ("C128", 16, np.dtype("<c16")),
+    16: ("BF16", 2, np.dtype("<u2")),
+    17: ("F8_E4M3FN", 1, np.dtype("<u1")),
+    18: ("F8_E4M3FNUZ", 1, np.dtype("<u1")),
+    19: ("F8_E5M2", 1, np.dtype("<u1")),
+    20: ("F8_E5M2FNUZ", 1, np.dtype("<u1")),
+    21: ("UINT4", 1, None),
+    22: ("INT4", 1, None),
+}
+
+_GGML_QUANT_ID_TO_QTYPE: dict[int, int] = {
+    int(GGMLType.Q2_0): _ffi.NEXUS_QTYPE_Q2_0,
+    int(GGMLType.Q4_0): _ffi.NEXUS_QTYPE_Q4_0,
+    int(GGMLType.Q8_0): _ffi.NEXUS_QTYPE_Q8_0,
+    int(GGMLType.Q4_K): _ffi.NEXUS_QTYPE_Q4_K,
+    int(GGMLType.Q5_K): _ffi.NEXUS_QTYPE_Q5_K,
+    int(GGMLType.Q6_K): _ffi.NEXUS_QTYPE_Q6_K,
+    int(GGMLType.IQ4_XS): _ffi.NEXUS_QTYPE_IQ4_XS,
+    int(GGMLType.IQ4_NL): _ffi.NEXUS_QTYPE_IQ4_NL,
+    int(GGMLType.IQ3_S): _ffi.NEXUS_QTYPE_IQ3_S,
+    int(GGMLType.IQ2_S): _ffi.NEXUS_QTYPE_IQ2_S,
+    int(GGMLType.IQ2_XXS): _ffi.NEXUS_QTYPE_IQ2_XXS,
+    int(GGMLType.IQ2_XS): _ffi.NEXUS_QTYPE_IQ2_XS,
+    int(GGMLType.IQ1_S): _ffi.NEXUS_QTYPE_IQ1_S,
+    int(GGMLType.NXQ4_H): _ffi.NEXUS_QTYPE_NXQ4_H,
+    int(GGMLType.NXQ2_H): _ffi.NEXUS_QTYPE_NXQ2_H,
+    int(GGMLType.NXQ2_E8): _ffi.NEXUS_QTYPE_NXQ2_E8,
+}
+
+_LAYER_IDX_RE = re.compile(r"(?:^|\.)(?:layers|h|block|blocks|blk)\.(\d+)(?:\.|$)")
+_EXPERT_IDX_RE = re.compile(r"(?:experts|exps)\.(\d+)(?:\.|$)")
+
+
+@dataclass(frozen=True)
+class TensorMeta:
+    """Lightweight metadata descriptor for a single tensor inside any model format."""
+
+    name: str
+    dtype: str
+    shape: tuple[int, ...]
+    nbytes: int
+    shard_path: Optional[str] = None
+    offset: int = 0
+    external_location: Optional[str] = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def numel(self) -> int:
+        return int(math.prod(self.shape)) if self.shape else 0
+
+
+@dataclass
+class ModelManifest:
+    """Normalized header-only manifest returned by `inspect_model_any_format`."""
+
+    format: str
+    path: str
+    shards: list[str]
+    total_bytes: int
+    num_layers: int
+    hidden_dim: int
+    inter_dim: int
+    vocab_size: int
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    num_experts: int
+    top_k_experts: int
+    quant_summary: dict[str, Any]
+    has_tokenizer: bool
+    architecture: str
+    tensors_count: int
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _find_safetensors_in_dir(d: Path) -> tuple[Optional[Path], list[Path]]:
+    idx_files = sorted(d.glob("*.safetensors.index.json"))
+    st_files = sorted(d.glob("*.safetensors"))
+    return (idx_files[0] if idx_files else None), st_files
+
+
+def detect_model_format(path: str | os.PathLike[str]) -> str:
+    """Detect checkpoint format from directory layout, extension, or magic bytes."""
+    p = Path(path)
+    if p.is_dir():
+        idx_file, st_files = _find_safetensors_in_dir(p)
+        if idx_file is not None or st_files:
+            return "hf_dir"
+        ggufs = sorted(p.glob("*.gguf"))
+        if ggufs:
+            return "gguf_sharded" if len(ggufs) > 1 else "gguf"
+        if any(p.glob("*.onnx")):
+            return "onnx"
+        if any(p.glob("*.nxls")):
+            return "nxls"
+        if any(p.glob("*.nxar")):
+            return "nxar"
+        if any(p.glob("*.pt")) or any(p.glob("*.pth")) or any(p.glob("*.bin")):
+            return "pytorch"
+        return "unknown"
+
+    low_name = p.name.lower()
+    if low_name.endswith(".safetensors.index.json"):
+        return "safetensors_sharded"
+    ext = p.suffix.lower()
+    if ext == ".gguf":
+        shards = discover_gguf_shards(p)
+        return "gguf_sharded" if len(shards) > 1 else "gguf"
+    if ext == ".safetensors":
+        return "safetensors"
+    if ext == ".onnx":
+        return "onnx"
+    if ext in (".pt", ".pth", ".bin"):
+        return "pytorch"
+    if ext == ".nxls":
+        return "nxls"
+    if ext == ".nxar":
+        return "nxar"
+
+    if p.is_file():
+        try:
+            with open(p, "rb") as f:
+                magic = f.read(8)
+            if magic[:4] == b"GGUF":
+                return "gguf"
+            if magic == _NXLS_MAGIC:
+                return "nxls"
+            if magic[:4] == b"NXAR":
+                return "nxar"
+            if magic[:4] == b"PK\x03\x04":
+                return "pytorch"
+        except OSError:
+            pass
+    return "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Streaming Protobuf Wire-Format Scanner (for .onnx)
+# ---------------------------------------------------------------------------
+def _read_varint_stream(f: BinaryIO, end_pos: int) -> Optional[int]:
+    if f.tell() >= end_pos:
+        return None
+    val = 0
+    shift = 0
+    while f.tell() < end_pos:
+        b = f.read(1)
+        if not b:
+            return None
+        byte = b[0]
+        val |= (byte & 0x7F) << shift
+        if (byte & 0x80) == 0:
+            return val
+        shift += 7
+        if shift > 70:
+            raise ValueError("Corrupt protobuf varint (>70 bits)")
+    return None
+
+
+def _decode_varint_bytes(buf: bytes, pos: int, end: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while pos < end:
+        byte = buf[pos]
+        pos += 1
+        val |= (byte & 0x7F) << shift
+        if (byte & 0x80) == 0:
+            return val, pos
+        shift += 7
+        if shift > 70:
+            raise ValueError("Corrupt packed protobuf varint")
+    raise EOFError("Truncated protobuf varint")
+
+
+def _skip_proto_field(f: BinaryIO, wire_type: int, end_pos: int) -> None:
+    if wire_type == 0:
+        _read_varint_stream(f, end_pos)
+    elif wire_type == 1:
+        f.seek(min(end_pos, f.tell() + 8))
+    elif wire_type == 2:
+        ln = _read_varint_stream(f, end_pos)
+        if ln is None:
+            f.seek(end_pos)
+        else:
+            f.seek(min(end_pos, f.tell() + ln))
+    elif wire_type == 5:
+        f.seek(min(end_pos, f.tell() + 4))
+    else:
+        raise ValueError(f"Unsupported protobuf wire type {wire_type}")
+
+
+def _read_len_delim_small(f: BinaryIO, end_pos: int, limit: int = 8 * 1024 * 1024) -> bytes:
+    ln = _read_varint_stream(f, end_pos)
+    if ln is None:
+        return b""
+    avail = max(0, end_pos - f.tell())
+    to_read = min(ln, avail)
+    if to_read > limit:
+        f.seek(f.tell() + to_read)
+        return b""
+    return f.read(to_read)
+
+
+def _parse_onnx_string_pair(blob: bytes) -> tuple[str, str]:
+    key = ""
+    val = ""
+    pos, end = 0, len(blob)
+    while pos < end:
+        tag, pos = _decode_varint_bytes(blob, pos, end)
+        fnum, wtype = tag >> 3, tag & 7
+        if wtype == 2:
+            ln, pos = _decode_varint_bytes(blob, pos, end)
+            chunk = blob[pos : pos + ln]
+            pos += ln
+            if fnum == 1:
+                key = chunk.decode("utf-8", errors="replace")
+            elif fnum == 2:
+                val = chunk.decode("utf-8", errors="replace")
+        elif wtype == 0:
+            _, pos = _decode_varint_bytes(blob, pos, end)
+        elif wtype == 1:
+            pos += 8
+        elif wtype == 5:
+            pos += 4
+        else:
+            break
+    return key, val
+
+
+def _parse_onnx_value_info_name(f: BinaryIO, end_pos: int) -> str:
+    name = ""
+    while f.tell() < end_pos:
+        tag = _read_varint_stream(f, end_pos)
+        if tag is None:
+            break
+        fnum, wtype = tag >> 3, tag & 7
+        if fnum == 1 and wtype == 2:
+            name = _read_len_delim_small(f, end_pos, limit=4096).decode("utf-8", errors="replace")
+        else:
+            _skip_proto_field(f, wtype, end_pos)
+    f.seek(end_pos)
+    return name
+
+
+def _parse_onnx_tensor_proto(f: BinaryIO, end_pos: int, onnx_path: str) -> TensorMeta:
+    dims: list[int] = []
+    dtype_id = 0
+    name = ""
+    raw_offset = 0
+    raw_len = 0
+    data_location = 0
+    ext_kv: dict[str, str] = {}
+
+    while f.tell() < end_pos:
+        tag = _read_varint_stream(f, end_pos)
+        if tag is None:
+            break
+        fnum, wtype = tag >> 3, tag & 7
+        if fnum == 1:
+            if wtype == 0:
+                d = _read_varint_stream(f, end_pos)
+                if d is not None:
+                    dims.append(int(d))
+            elif wtype == 2:
+                packed = _read_len_delim_small(f, end_pos, limit=65536)
+                p_i, p_e = 0, len(packed)
+                while p_i < p_e:
+                    d, p_i = _decode_varint_bytes(packed, p_i, p_e)
+                    dims.append(int(d))
+            else:
+                _skip_proto_field(f, wtype, end_pos)
+        elif fnum == 2 and wtype == 0:
+            dv = _read_varint_stream(f, end_pos)
+            dtype_id = int(dv or 0)
+        elif fnum == 8 and wtype == 2:
+            name = _read_len_delim_small(f, end_pos, limit=8192).decode("utf-8", errors="replace")
+        elif fnum == 9 and wtype == 2:
+            ln = _read_varint_stream(f, end_pos)
+            if ln is not None:
+                raw_offset = f.tell()
+                raw_len = int(ln)
+                f.seek(min(end_pos, raw_offset + raw_len))
+        elif fnum == 13 and wtype == 2:
+            blob = _read_len_delim_small(f, end_pos, limit=16384)
+            ek, ev = _parse_onnx_string_pair(blob)
+            if ek:
+                ext_kv[ek] = ev
+        elif fnum == 14 and wtype == 0:
+            lv = _read_varint_stream(f, end_pos)
+            data_location = int(lv or 0)
+        elif fnum in (4, 5, 7, 10, 11) and wtype == 2:
+            # Inline float_data / int32_data / int64_data / double_data / uint64_data
+            ln = _read_varint_stream(f, end_pos)
+            if ln is not None:
+                if raw_len == 0:
+                    raw_offset = f.tell()
+                    raw_len = int(ln)
+                f.seek(min(end_pos, f.tell() + ln))
+        else:
+            _skip_proto_field(f, wtype, end_pos)
+
+    f.seek(end_pos)
+    dt_name, bpe, _np_dt = _ONNX_DTYPE_MAP.get(dtype_id, (f"ONNX_{dtype_id}", 0, None))
+    numel = int(math.prod(dims)) if dims else 0
+    ext_loc: Optional[str] = None
+    eff_offset = raw_offset
+    eff_shard = onnx_path
+    eff_nbytes = raw_len
+
+    if data_location == 1 or "location" in ext_kv:
+        ext_loc = ext_kv.get("location")
+        if ext_loc:
+            eff_shard = str((Path(onnx_path).parent / ext_loc).resolve())
+        if "offset" in ext_kv:
+            try:
+                eff_offset = int(ext_kv["offset"])
+            except ValueError:
+                eff_offset = 0
+        if "length" in ext_kv:
+            try:
+                eff_nbytes = int(ext_kv["length"])
+            except ValueError:
+                eff_nbytes = 0
+    if eff_nbytes == 0 and bpe > 0 and numel > 0:
+        if dtype_id in (21, 22):
+            eff_nbytes = (numel + 1) // 2
+        else:
+            eff_nbytes = numel * bpe
+
+    return TensorMeta(
+        name=name,
+        dtype=dt_name,
+        shape=tuple(dims),
+        nbytes=int(eff_nbytes),
+        shard_path=eff_shard,
+        offset=int(eff_offset),
+        external_location=ext_loc,
+        extra={"onnx_dtype_id": dtype_id, "data_location": data_location, "external_kv": ext_kv},
+    )
+
+
+def _parse_onnx_opset(f: BinaryIO, end_pos: int) -> tuple[str, int]:
+    domain = ""
+    version = 0
+    while f.tell() < end_pos:
+        tag = _read_varint_stream(f, end_pos)
+        if tag is None:
+            break
+        fnum, wtype = tag >> 3, tag & 7
+        if fnum == 1 and wtype == 2:
+            domain = _read_len_delim_small(f, end_pos, limit=1024).decode("utf-8", errors="replace")
+        elif fnum == 2 and wtype == 0:
+            v = _read_varint_stream(f, end_pos)
+            version = int(v or 0)
+        else:
+            _skip_proto_field(f, wtype, end_pos)
+    f.seek(end_pos)
+    return domain, version
+
+
+def _parse_onnx_graph(
+    f: BinaryIO,
+    end_pos: int,
+    onnx_path: str,
+) -> tuple[str, int, list[str], list[str], dict[str, TensorMeta]]:
+    graph_name = ""
+    node_count = 0
+    inputs: list[str] = []
+    outputs: list[str] = []
+    initializers: dict[str, TensorMeta] = {}
+
+    while f.tell() < end_pos:
+        tag = _read_varint_stream(f, end_pos)
+        if tag is None:
+            break
+        fnum, wtype = tag >> 3, tag & 7
+        if fnum == 1 and wtype == 2:
+            node_count += 1
+            _skip_proto_field(f, wtype, end_pos)
+        elif fnum == 2 and wtype == 2:
+            graph_name = _read_len_delim_small(f, end_pos, limit=4096).decode("utf-8", errors="replace")
+        elif fnum == 5 and wtype == 2:
+            ln = _read_varint_stream(f, end_pos)
+            if ln is None:
+                break
+            sub_end = min(end_pos, f.tell() + ln)
+            tm = _parse_onnx_tensor_proto(f, sub_end, onnx_path)
+            if tm.name:
+                initializers[tm.name] = tm
+        elif fnum == 11 and wtype == 2:
+            ln = _read_varint_stream(f, end_pos)
+            if ln is None:
+                break
+            sub_end = min(end_pos, f.tell() + ln)
+            nm = _parse_onnx_value_info_name(f, sub_end)
+            if nm:
+                inputs.append(nm)
+        elif fnum == 12 and wtype == 2:
+            ln = _read_varint_stream(f, end_pos)
+            if ln is None:
+                break
+            sub_end = min(end_pos, f.tell() + ln)
+            nm = _parse_onnx_value_info_name(f, sub_end)
+            if nm:
+                outputs.append(nm)
+        else:
+            _skip_proto_field(f, wtype, end_pos)
+    f.seek(end_pos)
+    return graph_name, node_count, inputs, outputs, initializers
+
+
+def _scan_onnx_file(path: Path) -> tuple[ModelManifest, dict[str, TensorMeta]]:
+    fsize = path.stat().st_size
+    ir_version = 0
+    producer_name = ""
+    producer_version = ""
+    opsets: dict[str, int] = {}
+    graph_name = ""
+    node_count = 0
+    inputs: list[str] = []
+    outputs: list[str] = []
+    tensors: dict[str, TensorMeta] = {}
+
+    with open(path, "rb") as f:
+        while f.tell() < fsize:
+            tag = _read_varint_stream(f, fsize)
+            if tag is None:
+                break
+            fnum, wtype = tag >> 3, tag & 7
+            if fnum == 1 and wtype == 0:
+                ir_version = int(_read_varint_stream(f, fsize) or 0)
+            elif fnum == 2 and wtype == 2:
+                producer_name = _read_len_delim_small(f, fsize, limit=4096).decode("utf-8", errors="replace")
+            elif fnum == 3 and wtype == 2:
+                producer_version = _read_len_delim_small(f, fsize, limit=4096).decode("utf-8", errors="replace")
+            elif fnum == 7 and wtype == 2:
+                ln = _read_varint_stream(f, fsize)
+                if ln is None:
+                    break
+                sub_end = min(fsize, f.tell() + ln)
+                graph_name, node_count, inputs, outputs, tensors = _parse_onnx_graph(f, sub_end, str(path))
+            elif fnum == 8 and wtype == 2:
+                ln = _read_varint_stream(f, fsize)
+                if ln is None:
+                    break
+                sub_end = min(fsize, f.tell() + ln)
+                dom, ver = _parse_onnx_opset(f, sub_end)
+                opsets[dom or "ai.onnx"] = ver
+            else:
+                _skip_proto_field(f, wtype, fsize)
+
+    shards = [str(path)]
+    total_bytes = fsize
+    ext_seen: set[str] = set()
+    quant_counts: Counter[str] = Counter()
+    quant_bytes: Counter[str] = Counter()
+    for tm in tensors.values():
+        quant_counts[tm.dtype] += 1
+        quant_bytes[tm.dtype] += tm.nbytes
+        if tm.external_location:
+            ext_p = (path.parent / tm.external_location).resolve()
+            ext_s = str(ext_p)
+            if ext_s not in ext_seen:
+                ext_seen.add(ext_s)
+                if ext_p.is_file():
+                    shards.append(ext_s)
+                    total_bytes += ext_p.stat().st_size
+
+    # Detect standard companion `<model>.onnx.data` even if initializer omitted it.
+    companion = Path(f"{path}.data")
+    if companion.is_file() and str(companion.resolve()) not in ext_seen:
+        shards.append(str(companion.resolve()))
+        total_bytes += companion.stat().st_size
+
+    geom = _infer_geom_from_tensors(tensors)
+    manifest = ModelManifest(
+        format="onnx",
+        path=str(path),
+        shards=shards,
+        total_bytes=int(total_bytes),
+        num_layers=geom["num_layers"],
+        hidden_dim=geom["hidden_dim"],
+        inter_dim=geom["inter_dim"],
+        vocab_size=geom["vocab_size"],
+        num_heads=geom["num_heads"],
+        num_kv_heads=geom["num_kv_heads"],
+        head_dim=geom["head_dim"],
+        num_experts=geom["num_experts"],
+        top_k_experts=geom["top_k_experts"],
+        quant_summary={
+            k: {"tensors": int(quant_counts[k]), "bytes": int(quant_bytes[k])}
+            for k in sorted(quant_counts)
+        },
+        has_tokenizer=(path.parent / "tokenizer.json").is_file(),
+        architecture=graph_name or "onnx_graph",
+        tensors_count=len(tensors),
+        metadata={
+            "ir_version": ir_version,
+            "producer_name": producer_name,
+            "producer_version": producer_version,
+            "opsets": opsets,
+            "node_count": node_count,
+            "inputs": inputs,
+            "outputs": outputs,
+            "external_data_files": sorted(ext_seen),
+        },
+    )
+    return manifest, tensors
+
+
+# ---------------------------------------------------------------------------
+# Geometry Inference Helper (for safetensors / onnx without config.json)
+# ---------------------------------------------------------------------------
+def _infer_geom_from_tensors(tensors: Mapping[str, TensorMeta]) -> dict[str, int]:
+    layer_ids: set[int] = set()
+    expert_ids: set[int] = set()
+    hidden_dim = 0
+    inter_dim = 0
+    vocab_size = 0
+    q_rows = 0
+    kv_rows = 0
+
+    for name, tm in tensors.items():
+        low = name.lower()
+        m_l = _LAYER_IDX_RE.search(low)
+        if m_l:
+            layer_ids.add(int(m_l.group(1)))
+        m_e = _EXPERT_IDX_RE.search(low)
+        if m_e:
+            expert_ids.add(int(m_e.group(1)))
+
+        if len(tm.shape) == 2:
+            r, c = int(tm.shape[0]), int(tm.shape[1])
+            if vocab_size == 0 and any(k in low for k in ("embed_tokens", "tok_embeddings", "token_embd", "wte")):
+                vocab_size, hidden_dim = r, (hidden_dim or c)
+            elif vocab_size == 0 and "lm_head" in low:
+                vocab_size, hidden_dim = r, (hidden_dim or c)
+            elif inter_dim == 0 and any(k in low for k in ("gate_proj", "ffn_gate", "mlp.w1")):
+                inter_dim = r
+                hidden_dim = hidden_dim or c
+            elif inter_dim == 0 and any(k in low for k in ("down_proj", "ffn_down", "mlp.w2")):
+                hidden_dim = hidden_dim or r
+                inter_dim = c
+            elif q_rows == 0 and any(k in low for k in ("q_proj", "attn_q", "self_attn.q")):
+                q_rows = r
+                hidden_dim = hidden_dim or c
+            elif kv_rows == 0 and any(k in low for k in ("k_proj", "attn_k", "self_attn.k")):
+                kv_rows = r
+        elif len(tm.shape) == 1 and hidden_dim == 0:
+            if any(k in low for k in ("input_layernorm", "attn_norm", "output_norm", "model.norm")):
+                hidden_dim = int(tm.shape[0])
+
+    num_layers = (max(layer_ids) + 1) if layer_ids else 0
+    num_experts = (max(expert_ids) + 1) if expert_ids else 0
+    head_dim = 0
+    num_heads = 0
+    num_kv_heads = 0
+    if q_rows > 0 and kv_rows > 0 and q_rows >= kv_rows:
+        g = math.gcd(q_rows, kv_rows)
+        for cand_hd in (128, 96, 80, 64, 48, 32, 16):
+            if q_rows % cand_hd == 0 and kv_rows % cand_hd == 0:
+                head_dim = cand_hd
+                num_heads = q_rows // cand_hd
+                num_kv_heads = kv_rows // cand_hd
+                break
+        if head_dim == 0 and g > 0:
+            head_dim = g
+            num_heads = q_rows // g
+            num_kv_heads = kv_rows // g
+
+    return {
+        "num_layers": num_layers,
+        "hidden_dim": hidden_dim,
+        "inter_dim": inter_dim,
+        "vocab_size": vocab_size,
+        "num_heads": num_heads,
+        "num_kv_heads": num_kv_heads,
+        "head_dim": head_dim,
+        "num_experts": num_experts,
+        "top_k_experts": 0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Safetensors & HF Directory Inspector (pure stdlib JSON header scan)
+# ---------------------------------------------------------------------------
+def _read_st_header_only(shard_path: Path) -> tuple[dict[str, Any], dict[str, Any], int]:
+    with open(shard_path, "rb") as f:
+        hdr_len_b = f.read(8)
+        if len(hdr_len_b) != 8:
+            raise ValueError(f"Invalid safetensors header in {shard_path}")
+        (hdr_len,) = struct.unpack("<Q", hdr_len_b)
+        if hdr_len > 256 * 1024 * 1024:
+            raise ValueError(f"Safetensors header too large ({hdr_len} bytes): {shard_path}")
+        raw = json.loads(f.read(hdr_len).decode("utf-8"))
+    meta = dict(raw.get("__metadata__", {}))
+    tensors = {k: v for k, v in raw.items() if k != "__metadata__"}
+    return meta, tensors, 8 + int(hdr_len)
+
+
+def _scan_safetensors_source(path: Path) -> tuple[ModelManifest, dict[str, TensorMeta]]:
+    fmt = "safetensors"
+    hf_dir: Optional[Path] = None
+    shard_paths: list[Path] = []
+    idx_meta: dict[str, Any] = {}
+
+    if path.is_dir():
+        fmt = "hf_dir"
+        hf_dir = path
+        idx_file, st_files = _find_safetensors_in_dir(path)
+        if idx_file is not None:
+            idx_obj = json.loads(idx_file.read_text(encoding="utf-8"))
+            idx_meta = dict(idx_obj.get("metadata", {}))
+            seen: set[str] = set()
+            for rel in idx_obj.get("weight_map", {}).values():
+                sp = (idx_file.parent / rel).resolve()
+                s = str(sp)
+                if s not in seen and sp.is_file():
+                    seen.add(s)
+                    shard_paths.append(sp)
+        else:
+            shard_paths = st_files
+    elif path.name.lower().endswith(".safetensors.index.json"):
+        fmt = "safetensors_sharded"
+        hf_dir = path.parent
+        idx_obj = json.loads(path.read_text(encoding="utf-8"))
+        idx_meta = dict(idx_obj.get("metadata", {}))
+        seen = set()
+        for rel in idx_obj.get("weight_map", {}).values():
+            sp = (path.parent / rel).resolve()
+            s = str(sp)
+            if s not in seen and sp.is_file():
+                seen.add(s)
+                shard_paths.append(sp)
+    else:
+        hf_dir = path.parent
+        shard_paths = [path]
+
+    if not shard_paths:
+        raise FileNotFoundError(f"No .safetensors shards found at {path}")
+
+    tensors: dict[str, TensorMeta] = {}
+    st_meta: dict[str, Any] = {}
+    quant_counts: Counter[str] = Counter()
+    quant_bytes: Counter[str] = Counter()
+    total_bytes = 0
+    for sp in shard_paths:
+        total_bytes += sp.stat().st_size
+        s_meta, s_hdr, data_off = _read_st_header_only(sp)
+        if not st_meta:
+            st_meta.update(s_meta)
+        for name, entry in s_hdr.items():
+            dt_name = str(entry.get("dtype", "UNKNOWN")).upper()
+            shape = tuple(int(x) for x in entry.get("shape", ()))
+            off0, off1 = int(entry["data_offsets"][0]), int(entry["data_offsets"][1])
+            nbytes = max(0, off1 - off0)
+            tensors[name] = TensorMeta(
+                name=name,
+                dtype=dt_name,
+                shape=shape,
+                nbytes=nbytes,
+                shard_path=str(sp),
+                offset=data_off + off0,
+                extra={"rel_offset": off0},
+            )
+            quant_counts[dt_name] += 1
+            quant_bytes[dt_name] += nbytes
+
+    cfg: dict[str, Any] = {}
+    if hf_dir is not None:
+        cfg_p = hf_dir / "config.json"
+        if cfg_p.is_file():
+            try:
+                cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                cfg = {}
+
+    has_tokenizer = bool(
+        hf_dir is not None
+        and any(
+            (hf_dir / fn).is_file()
+            for fn in ("tokenizer.json", "tokenizer.model", "tokenizer_config.json")
+        )
+    )
+
+    inferred = _infer_geom_from_tensors(tensors)
+    num_layers = int(cfg.get("num_hidden_layers") or cfg.get("n_layer") or cfg.get("num_layers") or inferred["num_layers"])
+    hidden_dim = int(cfg.get("hidden_size") or cfg.get("n_embd") or cfg.get("d_model") or inferred["hidden_dim"])
+    inter_dim = int(cfg.get("intermediate_size") or cfg.get("n_inner") or cfg.get("ffn_dim") or inferred["inter_dim"])
+    vocab_size = int(cfg.get("vocab_size") or inferred["vocab_size"])
+    num_heads = int(cfg.get("num_attention_heads") or cfg.get("n_head") or inferred["num_heads"])
+    num_kv_heads = int(cfg.get("num_key_value_heads") or num_heads or inferred["num_kv_heads"])
+    head_dim = int(cfg.get("head_dim") or ((hidden_dim // num_heads) if (hidden_dim > 0 and num_heads > 0) else inferred["head_dim"]))
+    num_experts = int(
+        cfg.get("num_local_experts")
+        or cfg.get("num_experts")
+        or cfg.get("n_routed_experts")
+        or inferred["num_experts"]
+    )
+    top_k = int(cfg.get("num_experts_per_tok") or cfg.get("top_k") or cfg.get("num_selected_experts") or inferred["top_k_experts"])
+    arch = str(
+        cfg.get("model_type")
+        or (cfg.get("architectures")[0] if isinstance(cfg.get("architectures"), list) and cfg["architectures"] else "")
+        or st_meta.get("format")
+        or "transformer"
+    )
+
+    combined_meta = {**idx_meta, **st_meta}
+    if cfg:
+        combined_meta["config"] = cfg
+    if hf_dir is not None and (hf_dir / "tokenizer.json").is_file():
+        combined_meta["tokenizer_json"] = str(hf_dir / "tokenizer.json")
+
+    manifest = ModelManifest(
+        format=fmt,
+        path=str(path),
+        shards=[str(p) for p in shard_paths],
+        total_bytes=int(total_bytes),
+        num_layers=num_layers,
+        hidden_dim=hidden_dim,
+        inter_dim=inter_dim,
+        vocab_size=vocab_size,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        num_experts=num_experts,
+        top_k_experts=top_k,
+        quant_summary={
+            k: {"tensors": int(quant_counts[k]), "bytes": int(quant_bytes[k])}
+            for k in sorted(quant_counts)
+        },
+        has_tokenizer=has_tokenizer,
+        architecture=arch,
+        tensors_count=len(tensors),
+        metadata=combined_meta,
+    )
+    return manifest, tensors
+
+
+# ---------------------------------------------------------------------------
+# GGUF Inspector (reuses GGUFReader.open_auto, use_mmap=False)
+# ---------------------------------------------------------------------------
+def _scan_gguf_file(path: Path) -> ModelManifest:
+    if path.is_dir():
+        ggufs = sorted(path.glob("*.gguf"))
+        if not ggufs:
+            raise FileNotFoundError(f"No .gguf files found in {path}")
+        path = ggufs[0]
+    shards = discover_gguf_shards(path)
+    total_bytes = sum(sp.stat().st_size for sp in shards if sp.is_file())
+    fmt = "gguf_sharded" if len(shards) > 1 else "gguf"
+    with GGUFReader.open_auto(path, use_mmap=False) as reader:
+        meta = dict(reader.metadata)
+        arch = str(meta.get("general.architecture", "generic"))
+        num_layers = int(meta.get(f"{arch}.block_count", 0))
+        hidden_dim = int(meta.get(f"{arch}.embedding_length", meta.get(f"{arch}.hidden_dim", 0)))
+        inter_dim = int(meta.get(f"{arch}.feed_forward_length", 0))
+        num_heads = int(meta.get(f"{arch}.attention.head_count", 0))
+        num_kv_heads = int(meta.get(f"{arch}.attention.head_count_kv", num_heads))
+        head_dim = int(meta.get(f"{arch}.attention.key_length", 0)) or (
+            hidden_dim // num_heads if (hidden_dim > 0 and num_heads > 0) else 0
+        )
+        num_experts = int(meta.get(f"{arch}.expert_count", 0))
+        top_k = int(meta.get(f"{arch}.expert_used_count", 0))
+        tok_list = meta.get("tokenizer.ggml.tokens")
+        vocab_size = len(tok_list) if isinstance(tok_list, list) and tok_list else int(
+            meta.get(f"{arch}.vocab_size", 0)
+        )
+        if vocab_size == 0 and "token_embd.weight" in reader.tensors:
+            te = reader.tensors["token_embd.weight"]
+            if len(te.dims) >= 2:
+                hidden_dim = hidden_dim or int(te.dims[0])
+                vocab_size = int(te.dims[1])
+        quant_counts: Counter[str] = Counter()
+        quant_bytes: Counter[str] = Counter()
+        for info in reader.tensors.values():
+            tn = info.type_name
+            quant_counts[tn] += 1
+            quant_bytes[tn] += int(info.nbytes)
+        tensors_count = len(reader.tensors)
+        has_tok = isinstance(tok_list, list) and len(tok_list) > 0
+        # Keep summary metadata compact (omit multi-MB tokenizer token lists).
+        compact_meta = {
+            k: v
+            for k, v in meta.items()
+            if not (isinstance(v, list) and len(v) > 256)
+        }
+        compact_meta["split.count"] = len(shards)
+
+    return ModelManifest(
+        format=fmt,
+        path=str(path),
+        shards=[str(p) for p in shards],
+        total_bytes=int(total_bytes),
+        num_layers=num_layers,
+        hidden_dim=hidden_dim,
+        inter_dim=inter_dim,
+        vocab_size=vocab_size,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        num_experts=num_experts,
+        top_k_experts=top_k,
+        quant_summary={
+            k: {"tensors": int(quant_counts[k]), "bytes": int(quant_bytes[k])}
+            for k in sorted(quant_counts)
+        },
+        has_tokenizer=has_tok,
+        architecture=arch,
+        tensors_count=tensors_count,
+        metadata=compact_meta,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Safe PyTorch .pt / .pth / .bin Inspector (zero arbitrary pickle execution)
+# ---------------------------------------------------------------------------
+def _scan_pytorch_file(path: Path) -> tuple[ModelManifest, dict[str, TensorMeta]]:
+    fsize = path.stat().st_size
+    tensors: dict[str, TensorMeta] = {}
+    is_zip = False
+    has_data_pkl = False
+    storage_bytes = 0
+    zip_members = 0
+
+    try:
+        if zipfile.is_zipfile(path):
+            is_zip = True
+            with zipfile.ZipFile(path, "r") as zf:
+                for zi in zf.infolist():
+                    zip_members += 1
+                    nm = zi.filename
+                    if nm.endswith("data.pkl"):
+                        has_data_pkl = True
+                    elif "/data/" in nm or nm.startswith("data/"):
+                        storage_bytes += int(zi.file_size)
+                        tensors[nm] = TensorMeta(
+                            name=nm,
+                            dtype="STORAGE",
+                            shape=(int(zi.file_size),),
+                            nbytes=int(zi.file_size),
+                            shard_path=str(path),
+                            offset=int(zi.header_offset),
+                        )
+    except (OSError, zipfile.BadZipFile):
+        is_zip = False
+
+    has_tok = (path.parent / "tokenizer.json").is_file()
+    quant_summary = (
+        {"ZIP_STORAGE": {"tensors": len(tensors), "bytes": storage_bytes}}
+        if is_zip
+        else {"PICKLE_LEGACY": {"tensors": 0, "bytes": int(fsize)}}
+    )
+    return (
+        ModelManifest(
+            format="pytorch",
+            path=str(path),
+            shards=[str(path)],
+            total_bytes=int(fsize),
+            num_layers=0,
+            hidden_dim=0,
+            inter_dim=0,
+            vocab_size=0,
+            num_heads=0,
+            num_kv_heads=0,
+            head_dim=0,
+            num_experts=0,
+            top_k_experts=0,
+            quant_summary=quant_summary,
+            has_tokenizer=has_tok,
+            architecture="pytorch_zip" if is_zip else "pytorch_legacy",
+            tensors_count=len(tensors),
+            metadata={
+                "is_zip": is_zip,
+                "has_data_pkl": has_data_pkl,
+                "zip_members": zip_members,
+                "storage_bytes": storage_bytes,
+            },
+        ),
+        tensors,
+    )
+
+
+# ---------------------------------------------------------------------------
+# NEXUS Native Slab/Archive (.nxls / .nxar) Inspector
+# ---------------------------------------------------------------------------
+def _scan_nxls_file(path: Path) -> tuple[ModelManifest, dict[str, TensorMeta]]:
+    fsize = path.stat().st_size
+    tensors: dict[str, TensorMeta] = {}
+    quant_counts: Counter[str] = Counter()
+    quant_bytes: Counter[str] = Counter()
+    meta: dict[str, Any] = {}
+    version = 0
+    num_records = 0
+
+    with open(path, "rb") as f:
+        hdr_b = f.read(_NXLS_HDR_STRUCT.size)
+        if len(hdr_b) == _NXLS_HDR_STRUCT.size:
+            magic, ver, flags, n_rec, idx_off, data_off, raw_tot, _r0, _r1, _r2, _r3 = _NXLS_HDR_STRUCT.unpack(hdr_b)
+            if magic != _NXLS_MAGIC:
+                raise ValueError(f"Invalid NXLS magic {magic!r} in {path}")
+            version = int(ver)
+            num_records = int(n_rec)
+            meta.update(
+                {
+                    "version": version,
+                    "flags": int(flags),
+                    "index_offset": int(idx_off),
+                    "data_offset": int(data_off),
+                    "total_raw_bytes": int(raw_tot),
+                }
+            )
+            f.seek(int(idx_off))
+            for _ in range(num_records):
+                rec_b = f.read(_NXLS_DESC_STRUCT.size)
+                if len(rec_b) != _NXLS_DESC_STRUCT.size:
+                    break
+                rid, codec, dtag, rows, cols, foff, disk_b, raw_b, crc, rflags, _res = _NXLS_DESC_STRUCT.unpack(rec_b)
+                dt_name = _NXLS_DTYPE_NAMES.get(int(dtag), f"DTYPE_{dtag}")
+                shape = (int(rows), int(cols)) if (rows > 0 and cols > 0) else ((int(raw_b),) if raw_b > 0 else ())
+                tname = f"record_{rid}"
+                tensors[tname] = TensorMeta(
+                    name=tname,
+                    dtype=dt_name,
+                    shape=shape,
+                    nbytes=int(raw_b),
+                    shard_path=str(path),
+                    offset=int(foff),
+                    extra={
+                        "record_id": int(rid),
+                        "codec": int(codec),
+                        "dtype_tag": int(dtag),
+                        "disk_bytes": int(disk_b),
+                        "crc32": int(crc),
+                        "flags": int(rflags),
+                    },
+                )
+                quant_counts[dt_name] += 1
+                quant_bytes[dt_name] += int(disk_b)
+
+    sidecar_spec: dict[str, Any] = {}
+    sidecar_p = Path(f"{path}.meta.json")
+    if sidecar_p.is_file():
+        try:
+            sc = json.loads(sidecar_p.read_text(encoding="utf-8"))
+            sidecar_spec = dict(sc.get("spec") or {})
+        except (OSError, json.JSONDecodeError):
+            sidecar_spec = {}
+
+    return (
+        ModelManifest(
+            format="nxls",
+            path=str(path),
+            shards=[str(path)],
+            total_bytes=int(fsize),
+            num_layers=int(sidecar_spec.get("num_layers", 0)),
+            hidden_dim=int(sidecar_spec.get("hidden_dim", 0)),
+            inter_dim=int(sidecar_spec.get("inter_dim", 0)),
+            vocab_size=int(sidecar_spec.get("vocab_size", 0)),
+            num_heads=int(sidecar_spec.get("num_q_heads", 0)),
+            num_kv_heads=int(sidecar_spec.get("num_kv_heads", 0)),
+            head_dim=int(sidecar_spec.get("head_dim", 0)),
+            num_experts=int(sidecar_spec.get("num_experts", 0)),
+            top_k_experts=int(sidecar_spec.get("top_k_experts", 0)),
+            quant_summary={
+                k: {"tensors": int(quant_counts[k]), "bytes": int(quant_bytes[k])}
+                for k in sorted(quant_counts)
+            },
+            has_tokenizer=False,
+            architecture="nxls_slab",
+            tensors_count=len(tensors),
+            metadata=meta,
+        ),
+        tensors,
+    )
+
+
+def _scan_nxar_file(path: Path) -> ModelManifest:
+    fsize = path.stat().st_size
+    magic = b""
+    with open(path, "rb") as f:
+        magic = f.read(16)
+    return ModelManifest(
+        format="nxar",
+        path=str(path),
+        shards=[str(path)],
+        total_bytes=int(fsize),
+        num_layers=0,
+        hidden_dim=0,
+        inter_dim=0,
+        vocab_size=0,
+        num_heads=0,
+        num_kv_heads=0,
+        head_dim=0,
+        num_experts=0,
+        top_k_experts=0,
+        quant_summary={"NXAR": {"tensors": 0, "bytes": int(fsize)}},
+        has_tokenizer=False,
+        architecture="nxar_archive",
+        tensors_count=0,
+        metadata={"magic_hex": magic.hex()},
+    )
+
+
+def inspect_model_any_format(path: str | os.PathLike[str]) -> ModelManifest:
+    """Fast header-only inspection of any supported model checkpoint or HF directory."""
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Model path not found: {p}")
+    fmt = detect_model_format(p)
+    if fmt in ("gguf", "gguf_sharded"):
+        return _scan_gguf_file(p)
+    if fmt in ("safetensors", "safetensors_sharded", "hf_dir"):
+        manifest, _tensors = _scan_safetensors_source(p)
+        return manifest
+    if fmt == "onnx":
+        target = sorted(p.glob("*.onnx"))[0] if p.is_dir() else p
+        manifest, _tensors = _scan_onnx_file(target)
+        return manifest
+    if fmt == "pytorch":
+        target = (sorted(p.glob("*.pt")) + sorted(p.glob("*.pth")) + sorted(p.glob("*.bin")))[0] if p.is_dir() else p
+        manifest, _tensors = _scan_pytorch_file(target)
+        return manifest
+    if fmt == "nxls":
+        target = sorted(p.glob("*.nxls"))[0] if p.is_dir() else p
+        manifest, _tensors = _scan_nxls_file(target)
+        return manifest
+    if fmt == "nxar":
+        target = sorted(p.glob("*.nxar"))[0] if p.is_dir() else p
+        return _scan_nxar_file(target)
+    raise ValueError(f"Unsupported or unrecognized model format at {p}")
+
+
+# ---------------------------------------------------------------------------
+# Universal Lazy Bounded-RAM Reader
+# ---------------------------------------------------------------------------
+class UniversalLazyReader:
+    """Zero-OOM lazy reader exposing positional byte slices & FP32 decode across formats."""
+
+    def __init__(self, path: str | os.PathLike[str]) -> None:
+        self.path = Path(path)
+        if not self.path.exists():
+            raise FileNotFoundError(f"Model path not found: {self.path}")
+        self.format = detect_model_format(self.path)
+        self._lock = threading.Lock()
+        self._files: dict[str, BinaryIO] = {}
+        self._gguf: Optional[GGUFReader | ShardedGGUFReader] = None
+        self._tensors: dict[str, TensorMeta] = {}
+        self._torch_state: Optional[dict[str, Any]] = None
+        self._closed = False
+
+        if self.format in ("gguf", "gguf_sharded"):
+            target = sorted(self.path.glob("*.gguf"))[0] if self.path.is_dir() else self.path
+            self.manifest = _scan_gguf_file(target)
+            self._gguf = GGUFReader.open_auto(target, use_mmap=False)
+            for name, info in self._gguf.tensors.items():
+                shard_p, abs_off, _ = self._gguf.tensor_file_location(name)
+                shape_rm = tuple(reversed(info.dims)) if len(info.dims) > 1 else info.dims
+                self._tensors[name] = TensorMeta(
+                    name=name,
+                    dtype=info.type_name,
+                    shape=shape_rm,
+                    nbytes=int(info.nbytes),
+                    shard_path=str(shard_p),
+                    offset=int(abs_off),
+                    extra={"ggml_type": int(info.ggml_type), "dims_gguf": info.dims},
+                )
+        elif self.format in ("safetensors", "safetensors_sharded", "hf_dir"):
+            self.manifest, self._tensors = _scan_safetensors_source(self.path)
+        elif self.format == "onnx":
+            target = sorted(self.path.glob("*.onnx"))[0] if self.path.is_dir() else self.path
+            self.manifest, self._tensors = _scan_onnx_file(target)
+        elif self.format == "pytorch":
+            target = (
+                sorted(self.path.glob("*.pt"))
+                + sorted(self.path.glob("*.pth"))
+                + sorted(self.path.glob("*.bin"))
+            )[0] if self.path.is_dir() else self.path
+            self.manifest, self._tensors = _scan_pytorch_file(target)
+        elif self.format == "nxls":
+            target = sorted(self.path.glob("*.nxls"))[0] if self.path.is_dir() else self.path
+            self.manifest, self._tensors = _scan_nxls_file(target)
+        elif self.format == "nxar":
+            target = sorted(self.path.glob("*.nxar"))[0] if self.path.is_dir() else self.path
+            self.manifest = _scan_nxar_file(target)
+        else:
+            raise ValueError(f"Unsupported model format {self.format!r} for {self.path}")
+
+    def _get_file(self, shard_path: str) -> BinaryIO:
+        fh = self._files.get(shard_path)
+        if fh is None or fh.closed:
+            fh = open(shard_path, "rb")
+            self._files[shard_path] = fh
+        return fh
+
+    def tensor_names(self) -> list[str]:
+        return list(self._tensors.keys())
+
+    def get_meta(self, name: str) -> TensorMeta:
+        if name not in self._tensors:
+            raise KeyError(f"Tensor {name!r} not found in {self.path}")
+        return self._tensors[name]
+
+    def read_tensor_slice_bytes(self, name: str, off: int = 0, nbytes: Optional[int] = None) -> bytes:
+        """Read a bounded positional byte slice without mapping or loading the full file."""
+        if self._closed:
+            raise RuntimeError("UniversalLazyReader is closed")
+        tm = self.get_meta(name)
+        rel_off = max(0, int(off))
+        req_len = (tm.nbytes - rel_off) if nbytes is None else int(nbytes)
+        if req_len < 0 or rel_off + req_len > tm.nbytes:
+            raise ValueError(f"Slice [{rel_off}, {rel_off + req_len}) out of bounds for {name!r} ({tm.nbytes} B)")
+        if req_len == 0:
+            return b""
+        if self._gguf is not None:
+            return self._gguf.read_tensor_slice(name, rel_off, req_len)
+        if tm.shard_path is None:
+            raise ValueError(f"Tensor {name!r} has no backing file path")
+        with self._lock:
+            fh = self._get_file(tm.shard_path)
+            fh.seek(tm.offset + rel_off)
+            data = fh.read(req_len)
+        if len(data) != req_len:
+            raise EOFError(f"Short read on {name!r}: expected {req_len}, got {len(data)}")
+        return data
+
+    def _ensure_torch_state(self) -> dict[str, Any]:
+        if self._torch_state is not None:
+            return self._torch_state
+        try:
+            import torch
+        except ImportError as exc:
+            raise RuntimeError("Reading PyTorch tensor values requires `torch` to be installed") from exc
+        target = Path(self.manifest.path)
+        obj = torch.load(target, map_location="cpu", weights_only=True)
+        if not isinstance(obj, Mapping):
+            raise ValueError(f"Expected state_dict mapping in {target}, got {type(obj).__name__}")
+        self._torch_state = dict(obj)
+        return self._torch_state
+
+    def read_tensor_f32(self, name: str) -> np.ndarray:
+        """Decode a single tensor lazily to contiguous float32."""
+        if self._closed:
+            raise RuntimeError("UniversalLazyReader is closed")
+        if self.format == "pytorch":
+            import torch
+
+            st = self._ensure_torch_state()
+            if name not in st:
+                raise KeyError(f"Tensor {name!r} not found in PyTorch state_dict")
+            t = st[name].detach().cpu().contiguous()
+            if t.dtype == torch.bfloat16:
+                return _ffi.bf16_u16_to_f32(t.view(torch.uint16).numpy().copy())
+            return t.to(torch.float32).numpy().copy()
+
+        tm = self.get_meta(name)
+        raw = self.read_tensor_slice_bytes(name, 0, tm.nbytes)
+
+        if self._gguf is not None:
+            gtype = int(tm.extra["ggml_type"])
+            if gtype == int(GGMLType.F32):
+                return np.frombuffer(raw, dtype="<f4").copy().reshape(tm.shape)
+            if gtype == int(GGMLType.F16):
+                return np.frombuffer(raw, dtype="<f2").astype(np.float32).reshape(tm.shape)
+            if gtype == int(GGMLType.BF16):
+                return _ffi.bf16_u16_to_f32(np.frombuffer(raw, dtype="<u2").copy()).reshape(tm.shape)
+            if gtype in _GGML_QUANT_ID_TO_QTYPE:
+                dims = tm.extra["dims_gguf"]
+                cols = int(dims[0])
+                rows = int(math.prod(int(d) for d in dims[1:])) if len(dims) > 1 else 1
+                qm = _ffi.QuantMatrix(raw, rows=rows, cols=cols, qtype=_GGML_QUANT_ID_TO_QTYPE[gtype])
+                return qm.dequant_f32().reshape(tm.shape)
+            raise ValueError(f"Unsupported GGML dtype {tm.dtype} for {name!r}")
+
+        if self.format in ("safetensors", "safetensors_sharded", "hf_dir"):
+            if tm.dtype not in _ST_DTYPE_MAP:
+                raise ValueError(f"Unsupported safetensors dtype {tm.dtype!r} for {name!r}")
+            np_dt, _ = _ST_DTYPE_MAP[tm.dtype]
+            arr = np.frombuffer(raw, dtype=np_dt).copy().reshape(tm.shape)
+            if tm.dtype == "BF16":
+                return _ffi.bf16_u16_to_f32(arr)
+            return arr.astype(np.float32, copy=False)
+
+        if self.format == "onnx":
+            dt_id = int(tm.extra.get("onnx_dtype_id", 0))
+            _nm, _bpe, np_dt = _ONNX_DTYPE_MAP.get(dt_id, ("", 0, None))
+            if np_dt is None:
+                raise ValueError(f"Cannot decode ONNX dtype {tm.dtype!r} to float32")
+            arr = np.frombuffer(raw, dtype=np_dt).copy().reshape(tm.shape)
+            if dt_id == 16:  # BF16
+                return _ffi.bf16_u16_to_f32(arr)
+            return arr.astype(np.float32, copy=False)
+
+        if self.format == "nxls":
+            dtag = int(tm.extra.get("dtype_tag", 11))
+            if int(tm.extra.get("codec", 0)) != 0:
+                raise ValueError("Compressed NXLS records require NativeLayerStreamer")
+            if dtag == 0:
+                return np.frombuffer(raw, dtype="<f4").copy().reshape(tm.shape)
+            if dtag == 1:
+                return _ffi.bf16_u16_to_f32(np.frombuffer(raw, dtype="<u2").copy()).reshape(tm.shape)
+            return np.frombuffer(raw, dtype=np.uint8).copy().astype(np.float32)
+
+        raise ValueError(f"Tensor decode not supported for format {self.format!r}")
+
+    def stream_layers(self, layer_regex: Optional[str] = None) -> Iterator[tuple[int, dict[str, TensorMeta]]]:
+        """Yield `(layer_idx, {tensor_name: TensorMeta})` ordered by layer without loading payloads."""
+        pat = re.compile(layer_regex) if layer_regex else _LAYER_IDX_RE
+        grouped: dict[int, dict[str, TensorMeta]] = {}
+        for name, tm in self._tensors.items():
+            m = pat.search(name.lower())
+            if m:
+                li = int(m.group(1))
+                grouped.setdefault(li, {})[name] = tm
+        for li in sorted(grouped):
+            yield li, grouped[li]
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._gguf is not None:
+            try:
+                self._gguf.close()
+            except Exception:
+                pass
+            self._gguf = None
+        for fh in list(self._files.values()):
+            try:
+                if not fh.closed:
+                    fh.close()
+            except Exception:
+                pass
+        self._files.clear()
+        self._torch_state = None
+
+    def __enter__(self) -> "UniversalLazyReader":
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Bounded-RAM Direct Safetensors / HF Directory Streaming Runner
+# ---------------------------------------------------------------------------
+class SafetensorsStreamingRunner:
+    """Streams decoder layers directly from `.safetensors` or HF dirs within strict RAM cap.
+
+    Avoids converting checkpoints to GGUF: reads tensors via positional `seek`/`read`
+    with LRU eviction and automatic row-tiling whenever a single matrix (e.g. `lm_head`
+    or wide FFN projection) would exceed the remaining RAM budget.
+    """
+
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        ram_budget_bytes: int = 256 * 1024 * 1024,
+        head_tile_rows: int = 0,
+        rms_eps: Optional[float] = None,
+        rope_theta: Optional[float] = None,
+    ) -> None:
+        self.reader = UniversalLazyReader(path)
+        if self.reader.format not in ("safetensors", "safetensors_sharded", "hf_dir"):
+            self.reader.close()
+            raise ValueError(
+                f"SafetensorsStreamingRunner expects .safetensors or HF dir, got {self.reader.format!r}"
+            )
+        self.manifest = self.reader.manifest
+        self.ram_budget_bytes = max(4096, int(ram_budget_bytes))
+        self.head_tile_rows = max(0, int(head_tile_rows))
+        cfg = self.manifest.metadata.get("config") or {}
+        self.rms_eps = float(rms_eps if rms_eps is not None else cfg.get("rms_norm_eps", 1e-6))
+        self.rope_theta = float(rope_theta if rope_theta is not None else cfg.get("rope_theta", 10000.0))
+
+        self._names = set(self.reader.tensor_names())
+        self._lru: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._lru_bytes = 0
+        self._ram_current = 0
+        self._ram_peak = 0
+        self._disk_bytes_read = 0
+        self._disk_reads = 0
+        self._lru_hits = 0
+        self._lru_misses = 0
+        self._lm_head_tiled = 0
+        self._closed = False
+
+        self._layer_prefixes: list[str] = self._detect_layer_prefixes()
+        self.num_layers = self.manifest.num_layers or len(self._layer_prefixes)
+        self.hidden_dim = self.manifest.hidden_dim
+        self.vocab_size = self.manifest.vocab_size
+        self.num_heads = max(1, self.manifest.num_heads or 1)
+        self.num_kv_heads = max(1, self.manifest.num_kv_heads or self.num_heads)
+        self.head_dim = self.manifest.head_dim or (
+            self.hidden_dim // self.num_heads if self.hidden_dim > 0 else 1
+        )
+        self._embed_name = self._find_first(
+            "model.embed_tokens.weight",
+            "tok_embeddings.weight",
+            "transformer.wte.weight",
+            "embeddings.word_embeddings.weight",
+        )
+        self._final_norm_name = self._find_first(
+            "model.norm.weight",
+            "norm.weight",
+            "transformer.ln_f.weight",
+        )
+        self._lm_head_name = self._find_first("lm_head.weight", "output.weight")
+        if self._lm_head_name is None:
+            self._lm_head_name = self._embed_name
+
+    def _find_first(self, *candidates: str) -> Optional[str]:
+        for c in candidates:
+            if c in self._names:
+                return c
+        return None
+
+    def _detect_layer_prefixes(self) -> list[str]:
+        found: dict[int, str] = {}
+        for name in self._names:
+            for base in ("model.layers.", "layers.", "transformer.h."):
+                if name.startswith(base):
+                    rest = name[len(base) :]
+                    idx_str = rest.split(".", 1)[0]
+                    if idx_str.isdigit():
+                        found[int(idx_str)] = f"{base}{idx_str}."
+        return [found[i] for i in sorted(found)]
+
+    def _track_bytes(self, delta: int) -> None:
+        self._ram_current = max(0, self._ram_current + int(delta))
+        if self._ram_current > self._ram_peak:
+            self._ram_peak = self._ram_current
+
+    def _evict_for(self, needed_bytes: int) -> None:
+        target = max(0, self.ram_budget_bytes - max(0, needed_bytes))
+        while self._lru and self._ram_current > target:
+            _k, old_arr = self._lru.popitem(last=False)
+            nb = int(old_arr.nbytes)
+            self._lru_bytes -= nb
+            self._track_bytes(-nb)
+
+    def _read_rows_f32(self, name: str, row_start: int, row_count: int) -> np.ndarray:
+        tm = self.reader.get_meta(name)
+        if tm.dtype not in _ST_DTYPE_MAP:
+            raise ValueError(f"Unsupported safetensors dtype {tm.dtype!r} for {name!r}")
+        np_dt, bpe = _ST_DTYPE_MAP[tm.dtype]
+        cols = int(tm.shape[1]) if len(tm.shape) >= 2 else 1
+        row_raw_bytes = cols * bpe
+        byte_off = int(row_start) * row_raw_bytes
+        byte_len = int(row_count) * row_raw_bytes
+        raw = self.reader.read_tensor_slice_bytes(name, byte_off, byte_len)
+        self._disk_bytes_read += len(raw)
+        self._disk_reads += 1
+        arr = np.frombuffer(raw, dtype=np_dt).copy().reshape((row_count, cols) if len(tm.shape) >= 2 else (row_count,))
+        if tm.dtype == "BF16":
+            return _ffi.bf16_u16_to_f32(arr)
+        return arr.astype(np.float32, copy=False)
+
+    def _fetch_tensor_f32(self, name: str, *, pin_in_lru: bool = True) -> tuple[np.ndarray, bool]:
+        if name in self._lru:
+            self._lru_hits += 1
+            arr = self._lru[name]
+            self._lru.move_to_end(name)
+            return arr, True
+        self._lru_misses += 1
+        tm = self.reader.get_meta(name)
+        est_f32 = tm.numel * 4
+        self._evict_for(est_f32)
+        raw = self.reader.read_tensor_slice_bytes(name, 0, tm.nbytes)
+        self._disk_bytes_read += len(raw)
+        self._disk_reads += 1
+        np_dt, _ = _ST_DTYPE_MAP[tm.dtype]
+        arr = np.frombuffer(raw, dtype=np_dt).copy().reshape(tm.shape)
+        if tm.dtype == "BF16":
+            arr = _ffi.bf16_u16_to_f32(arr)
+        elif arr.dtype != np.float32:
+            arr = arr.astype(np.float32)
+        nb = int(arr.nbytes)
+        if pin_in_lru and nb <= self.ram_budget_bytes:
+            self._evict_for(nb)
+            self._lru[name] = arr
+            self._lru_bytes += nb
+            self._track_bytes(nb)
+            return arr, True
+        self._track_bytes(nb)
+        return arr, False
+
+    def _release_transient(self, arr: np.ndarray, cached: bool) -> None:
+        if not cached:
+            self._track_bytes(-int(arr.nbytes))
+
+    def _linear_streamed(self, name: str, x2: np.ndarray, *, max_tile_rows: int = 0) -> np.ndarray:
+        tm = self.reader.get_meta(name)
+        rows, cols = int(tm.shape[0]), int(tm.shape[1])
+        est_f32 = rows * cols * 4
+        if name in self._lru:
+            w, cached = self._fetch_tensor_f32(name)
+            return np.asarray(x2 @ w.T, dtype=np.float32)
+        # Allow direct cached read when it fits comfortably inside budget.
+        avail = max(0, self.ram_budget_bytes - self._ram_current)
+        if est_f32 <= max(avail, self.ram_budget_bytes // 2) and est_f32 <= self.ram_budget_bytes and max_tile_rows <= 0:
+            w, cached = self._fetch_tensor_f32(name, pin_in_lru=(est_f32 <= self.ram_budget_bytes // 2))
+            try:
+                return np.asarray(x2 @ w.T, dtype=np.float32)
+            finally:
+                self._release_transient(w, cached)
+
+        # Row-tiled positional streaming (never exceeds ram_budget_bytes for weight tile).
+        self._evict_for(self.ram_budget_bytes)
+        row_f32_b = max(4, cols * 4)
+        budget_tile = max(1, (self.ram_budget_bytes // 2) // row_f32_b)
+        tile_r = min(rows, max_tile_rows) if max_tile_rows > 0 else min(rows, budget_tile)
+        tile_r = max(1, min(tile_r, budget_tile))
+        out = np.empty((int(x2.shape[0]), rows), dtype=np.float32)
+        for r0 in range(0, rows, tile_r):
+            rc = min(tile_r, rows - r0)
+            w_tile = self._read_rows_f32(name, r0, rc)
+            self._track_bytes(int(w_tile.nbytes))
+            try:
+                out[:, r0 : r0 + rc] = x2 @ w_tile.T
+            finally:
+                self._track_bytes(-int(w_tile.nbytes))
+        return out
+
+    def _embed_lookup(self, token_ids: Sequence[int]) -> np.ndarray:
+        if self._embed_name is None:
+            raise ValueError("Missing embedding tensor in safetensors checkpoint")
+        tm = self.reader.get_meta(self._embed_name)
+        est_f32 = tm.numel * 4
+        ids = np.asarray([int(t) for t in token_ids], dtype=np.int64)
+        if self._embed_name in self._lru or est_f32 <= (self.ram_budget_bytes // 4):
+            w_emb, cached = self._fetch_tensor_f32(self._embed_name, pin_in_lru=True)
+            try:
+                return w_emb[ids].astype(np.float32, copy=True)
+            finally:
+                self._release_transient(w_emb, cached)
+        # Positional per-token embedding lookup (zero full table load!).
+        rows_out = np.empty((int(ids.size), int(tm.shape[1])), dtype=np.float32)
+        row_cache: dict[int, np.ndarray] = {}
+        for i, tid in enumerate(ids.tolist()):
+            if tid not in row_cache:
+                row_cache[tid] = self._read_rows_f32(self._embed_name, tid, 1)[0]
+            rows_out[i] = row_cache[tid]
+        return rows_out
+
+    def _causal_attn(
+        self,
+        q_h: np.ndarray,
+        k_all: np.ndarray,
+        v_all: np.ndarray,
+        pos_offset: int,
+    ) -> np.ndarray:
+        try:
+            attn_h, _bt, _bk = _ffi.kv_prefill_flash_causal_f32(
+                q_h, k_all, v_all, pos_offset=pos_offset, causal=True
+            )
+            return attn_h
+        except Exception:
+            pass
+        qh = int(q_h.shape[0])
+        m_len = int(q_h.shape[1])
+        hd = int(q_h.shape[2])
+        kvh = int(k_all.shape[0])
+        k_len = int(k_all.shape[1])
+        rep = max(1, qh // kvh)
+        scale = np.float32(1.0 / math.sqrt(float(hd)))
+        out = np.empty_like(q_h)
+        q_pos = np.arange(pos_offset, pos_offset + m_len, dtype=np.int64)[:, None]
+        k_pos = np.arange(k_len, dtype=np.int64)[None, :]
+        mask = k_pos > q_pos
+        for h in range(qh):
+            kvh_i = h // rep
+            scores = (q_h[h] @ k_all[kvh_i].T) * scale
+            scores = np.where(mask, np.float32(-1e30), scores)
+            scores = scores - np.max(scores, axis=-1, keepdims=True)
+            probs = np.exp(np.clip(scores, -80.0, 0.0))
+            probs /= np.maximum(np.sum(probs, axis=-1, keepdims=True), 1e-30)
+            out[h] = (probs @ v_all[kvh_i]).astype(np.float32, copy=False)
+        return out
+
+    def _layer_tensor(self, prefix: str, *suffixes: str) -> Optional[str]:
+        for sfx in suffixes:
+            cand = f"{prefix}{sfx}"
+            if cand in self._names:
+                return cand
+        return None
+
+    def forward_f32(
+        self,
+        token_ids: Sequence[int],
+        *,
+        pos_offset: int = 0,
+        kv_cache: Optional[list[tuple[np.ndarray, np.ndarray]]] = None,
+        return_all_logits: bool = True,
+    ) -> np.ndarray:
+        """Run exact RMSNorm/RoPE/GQA/SwiGLU forward directly over safetensors files."""
+        if self._closed:
+            raise RuntimeError("SafetensorsStreamingRunner is closed")
+        tids = [int(t) for t in token_ids]
+        if not tids:
+            raise ValueError("token_ids must be non-empty")
+        cur = self._embed_lookup(tids)
+        M = int(cur.shape[0])
+        q_dim = self.num_heads * self.head_dim
+        kv_dim = self.num_kv_heads * self.head_dim
+
+        for li, pfx in enumerate(self._layer_prefixes):
+            ln1_name = self._layer_tensor(pfx, "input_layernorm.weight", "attention_norm.weight", "attn_norm.weight")
+            if ln1_name is not None:
+                ln1, c1 = self._fetch_tensor_f32(ln1_name, pin_in_lru=True)
+                try:
+                    h1 = _ffi.rmsnorm_f32(cur, ln1, eps=self.rms_eps)
+                finally:
+                    self._release_transient(ln1, c1)
+            else:
+                h1 = cur
+
+            qkv_name = self._layer_tensor(pfx, "self_attn.qkv_proj.weight", "attention.wqkv.weight")
+            if qkv_name is not None:
+                qkv = self._linear_streamed(qkv_name, h1)
+                q, k, v = qkv[:, :q_dim], qkv[:, q_dim : q_dim + kv_dim], qkv[:, q_dim + kv_dim :]
+            else:
+                qn = self._layer_tensor(pfx, "self_attn.q_proj.weight", "attention.wq.weight")
+                kn = self._layer_tensor(pfx, "self_attn.k_proj.weight", "attention.wk.weight")
+                vn = self._layer_tensor(pfx, "self_attn.v_proj.weight", "attention.wv.weight")
+                if not (qn and kn and vn):
+                    raise KeyError(f"Missing Q/K/V projection tensors under {pfx!r}")
+                q = self._linear_streamed(qn, h1)
+                k = self._linear_streamed(kn, h1)
+                v = self._linear_streamed(vn, h1)
+                bqn = self._layer_tensor(pfx, "self_attn.q_proj.bias", "attention.wq.bias")
+                if bqn is not None:
+                    bq, cbq = self._fetch_tensor_f32(bqn, pin_in_lru=True)
+                    try:
+                        q = q + bq
+                    finally:
+                        self._release_transient(bq, cbq)
+                bkn = self._layer_tensor(pfx, "self_attn.k_proj.bias", "attention.wk.bias")
+                if bkn is not None:
+                    bk, cbk = self._fetch_tensor_f32(bkn, pin_in_lru=True)
+                    try:
+                        k = k + bk
+                    finally:
+                        self._release_transient(bk, cbk)
+                bvn = self._layer_tensor(pfx, "self_attn.v_proj.bias", "attention.wv.bias")
+                if bvn is not None:
+                    bv, cbv = self._fetch_tensor_f32(bvn, pin_in_lru=True)
+                    try:
+                        v = v + bv
+                    finally:
+                        self._release_transient(bv, cbv)
+
+            q_h = np.ascontiguousarray(q.reshape(M, self.num_heads, self.head_dim).transpose(1, 0, 2))
+            k_h = np.ascontiguousarray(k.reshape(M, self.num_kv_heads, self.head_dim).transpose(1, 0, 2))
+            v_h = np.ascontiguousarray(v.reshape(M, self.num_kv_heads, self.head_dim).transpose(1, 0, 2))
+            _ffi.rope_inplace_f32(q_h, pos_offset=pos_offset, theta_base=self.rope_theta)
+            _ffi.rope_inplace_f32(k_h, pos_offset=pos_offset, theta_base=self.rope_theta)
+
+            if kv_cache is not None and li < len(kv_cache):
+                kp, vp = kv_cache[li]
+                k_all = np.concatenate([kp, k_h], axis=1) if kp.shape[1] > 0 else k_h
+                v_all = np.concatenate([vp, v_h], axis=1) if vp.shape[1] > 0 else v_h
+                kv_cache[li] = (k_all, v_all)
+            else:
+                k_all, v_all = k_h, v_h
+
+            attn_h = self._causal_attn(q_h, k_all, v_all, pos_offset=pos_offset)
+            attn_2d = np.ascontiguousarray(attn_h.transpose(1, 0, 2).reshape(M, q_dim))
+            on = self._layer_tensor(pfx, "self_attn.o_proj.weight", "attention.wo.weight")
+            if on is None:
+                raise KeyError(f"Missing output projection tensor under {pfx!r}")
+            o_proj = self._linear_streamed(on, attn_2d)
+            bon = self._layer_tensor(pfx, "self_attn.o_proj.bias", "attention.wo.bias")
+            if bon is not None:
+                bo, cbo = self._fetch_tensor_f32(bon, pin_in_lru=True)
+                try:
+                    o_proj = o_proj + bo
+                finally:
+                    self._release_transient(bo, cbo)
+            cur = cur + o_proj
+
+            ln2_name = self._layer_tensor(pfx, "post_attention_layernorm.weight", "ffn_norm.weight")
+            if ln2_name is not None:
+                ln2, c2 = self._fetch_tensor_f32(ln2_name, pin_in_lru=True)
+                try:
+                    h2 = _ffi.rmsnorm_f32(cur, ln2, eps=self.rms_eps)
+                finally:
+                    self._release_transient(ln2, c2)
+            else:
+                h2 = cur
+
+            gu_name = self._layer_tensor(pfx, "mlp.gate_up_proj.weight", "feed_forward.w13.weight")
+            if gu_name is not None:
+                gu = self._linear_streamed(gu_name, h2)
+                half = gu.shape[1] // 2
+                act = _ffi.swiglu_act_f32(gu[:, :half], gu[:, half:])
+            else:
+                gn = self._layer_tensor(pfx, "mlp.gate_proj.weight", "feed_forward.w1.weight")
+                un = self._layer_tensor(pfx, "mlp.up_proj.weight", "feed_forward.w3.weight")
+                if not (gn and un):
+                    raise KeyError(f"Missing gate/up projection tensors under {pfx!r}")
+                g = self._linear_streamed(gn, h2)
+                u = self._linear_streamed(un, h2)
+                act = _ffi.swiglu_act_f32(g, u)
+
+            dn = self._layer_tensor(pfx, "mlp.down_proj.weight", "feed_forward.w2.weight")
+            if dn is None:
+                raise KeyError(f"Missing down projection tensor under {pfx!r}")
+            cur = cur + self._linear_streamed(dn, act)
+
+        if self._final_norm_name is not None:
+            fn, cf = self._fetch_tensor_f32(self._final_norm_name, pin_in_lru=True)
+            try:
+                cur = _ffi.rmsnorm_f32(cur, fn, eps=self.rms_eps)
+            finally:
+                self._release_transient(fn, cf)
+
+        x_head = cur if return_all_logits else cur[-1:]
+        if self._lm_head_name is None:
+            raise ValueError("Missing lm_head/embed_tokens tensor for logits projection")
+        tm_head = self.reader.get_meta(self._lm_head_name)
+        head_f32_bytes = tm_head.numel * 4
+        if self.head_tile_rows > 0 or head_f32_bytes > (self.ram_budget_bytes // 2):
+            self._lm_head_tiled += 1
+        return self._linear_streamed(self._lm_head_name, x_head, max_tile_rows=self.head_tile_rows)
+
+    forward = forward_f32
+
+    def generate_greedy(
+        self,
+        prompt_ids: Sequence[int],
+        max_new_tokens: int = 16,
+        *,
+        eos_token_id: int = -1,
+    ) -> list[int]:
+        if not prompt_ids:
+            raise ValueError("prompt_ids must be non-empty")
+        empty_k = np.empty((self.num_kv_heads, 0, self.head_dim), dtype=np.float32)
+        kv = [(empty_k, empty_k) for _ in self._layer_prefixes]
+        logits = self.forward_f32(prompt_ids, pos_offset=0, kv_cache=kv, return_all_logits=False)
+        pos = len(prompt_ids)
+        out: list[int] = []
+        for _ in range(max(0, int(max_new_tokens))):
+            nxt = int(np.argmax(logits[-1]))
+            out.append(nxt)
+            if eos_token_id >= 0 and nxt == int(eos_token_id):
+                break
+            logits = self.forward_f32([nxt], pos_offset=pos, kv_cache=kv, return_all_logits=False)
+            pos += 1
+        return out
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "format": self.manifest.format,
+            "path": self.manifest.path,
+            "ram_budget_bytes": int(self.ram_budget_bytes),
+            "ram_bytes_current": int(self._ram_current),
+            "ram_bytes_peak": int(self._ram_peak),
+            "lru_bytes": int(self._lru_bytes),
+            "lru_entries": len(self._lru),
+            "disk_bytes_read": int(self._disk_bytes_read),
+            "disk_reads": int(self._disk_reads),
+            "lru_hits": int(self._lru_hits),
+            "lru_misses": int(self._lru_misses),
+            "lm_head_tiled": int(self._lm_head_tiled),
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._lru.clear()
+        self._lru_bytes = 0
+        self._ram_current = 0
+        self.reader.close()
+
+    def __enter__(self) -> "SafetensorsStreamingRunner":
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+__all__ = [
+    "ModelManifest",
+    "SafetensorsStreamingRunner",
+    "TensorMeta",
+    "UniversalLazyReader",
+    "detect_model_format",
+    "inspect_model_any_format",
+]

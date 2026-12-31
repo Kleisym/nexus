@@ -1,7 +1,8 @@
-"""FastAPI route registration for the NEXUS v50.0 APEX Embedded Studio UI & API (12-proof refutation)."""
+"""FastAPI route registration for the NEXUS v51.0 INFINITY Embedded Studio UI & API (14-proof refutation)."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import time
@@ -11,7 +12,7 @@ from typing import Any, AsyncIterator, Mapping
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .._version import CODENAME, VERSION_LABEL, __version__
 from ..native_ffi import cloud_available, get_num_threads, isa_name, native_available
@@ -83,6 +84,14 @@ class LoraLoadRequest(BaseModel):
     path: str = Field(..., min_length=1)
     scale: float = Field(default=1.0, gt=0.0, le=16.0)
     adapter_id: str | None = None
+
+
+class AutoPlanRequest(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
+    model_path: str = Field(..., min_length=1)
+    ram_mb: int | None = Field(default=None, ge=0)
+    vram_mb: int | None = Field(default=None, ge=0)
+    disk_dir: str | None = Field(default=None)
 
 
 def _safe_call(obj: Any, attr: str) -> Any | None:
@@ -425,6 +434,76 @@ def register_studio_routes(
             "proofs": items,
             "default": [m["id"] for m in items],
         }
+
+    @app.post("/v1/nexus/auto-plan")
+    async def studio_auto_plan(req: AutoPlanRequest) -> Any:
+        raw_path = str(req.model_path).strip()
+        if not raw_path or "\x00" in raw_path:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": "model_path must be a non-empty valid path."}},
+            )
+        disk_dir_clean: str | None = None
+        if req.disk_dir is not None:
+            cand_dir = str(req.disk_dir).strip()
+            if "\x00" in cand_dir:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": {"type": "invalid_request_error", "message": "disk_dir contains invalid characters."}},
+                )
+            disk_dir_clean = cand_dir or None
+
+        target = Path(raw_path).expanduser().resolve(strict=False)
+        if not target.exists():
+            return JSONResponse(
+                status_code=404,
+                content={"error": {"type": "not_found", "message": f"Model path not found: {target.name}"}},
+            )
+
+        try:
+            from ..core.auto_tuner import HardwareBudget, UniversalHardwareAutoTuner  # type: ignore[import-not-found]
+        except Exception as exc:
+            return JSONResponse(
+                status_code=501,
+                content={"error": {"type": "not_implemented", "message": f"UniversalHardwareAutoTuner unavailable: {exc}"}},
+            )
+
+        def _compute_plan() -> dict[str, Any]:
+            budget = HardwareBudget.detect(
+                ram_mb=(float(req.ram_mb) if req.ram_mb is not None else None),
+                vram_mb=(float(req.vram_mb) if req.vram_mb is not None else None),
+                disk_dir=disk_dir_clean,
+            )
+            res = UniversalHardwareAutoTuner.plan(str(target), budget=budget)
+            if hasattr(res, "to_dict") and callable(res.to_dict):
+                out = dict(res.to_dict())
+            elif dataclasses.is_dataclass(res):
+                out = dict(dataclasses.asdict(res))
+            elif isinstance(res, Mapping):
+                out = dict(res)
+            else:
+                out = {"plan": res}
+            out["budget"] = budget.to_dict() if hasattr(budget, "to_dict") else {"ram_mb": budget.ram_mb, "vram_mb": budget.vram_mb, "disk_dir": budget.disk_dir}
+            return out
+
+        try:
+            plan_payload = await asyncio.to_thread(_compute_plan)
+            return {"ok": True, "model_path": str(target), **plan_payload}
+        except FileNotFoundError as exc:
+            return JSONResponse(
+                status_code=404,
+                content={"error": {"type": "not_found", "message": str(exc)}},
+            )
+        except (ValueError, TypeError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": str(exc)}},
+            )
+        except Exception as exc:
+            return JSONResponse(
+                status_code=500,
+                content={"error": {"type": "auto_plan_error", "message": str(exc)}},
+            )
 
     @app.post("/v1/nexus/refutation/run")
     async def studio_refutation_run(req: RefutationRunRequest) -> Any:

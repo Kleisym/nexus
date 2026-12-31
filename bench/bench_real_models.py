@@ -1,0 +1,1415 @@
+"""NEXUS v51.0 INFINITY — Universal real-model benchmark & inspection harness.
+
+Evaluates any local model checkpoint honestly without hardcoded model names,
+brand strings, synthetic mocks, or sleep calls:
+  - `.gguf` (single or `*-NNNNN-of-MMMMM.gguf` sharded)
+  - `.safetensors` (single or `*.safetensors.index.json` sharded)
+  - HF-style model directories (auto-discovers GGUF/safetensors/ONNX/PT/NXLS)
+  - `.onnx`, `.pt`/`.pth`/`.bin`, `.nxls` (`NXLS4300`), `.nxar`
+
+When `--anonymize` is passed, strips filesystem paths, raw metadata names, and
+model brand strings from the emitted JSON, replacing them with purely structural
+labels such as `"2.6B dense Q4_0 GGUF"`.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import pathlib
+import re
+import struct
+import subprocess
+import sys
+import time
+from typing import Any
+
+import numpy as np
+
+_ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+
+# ---------------------------------------------------------------------------
+# C-ABI Struct Mirrors (native/nexus_c_api.h v49..v51)
+# ---------------------------------------------------------------------------
+NEXUS_RT_KV_FP32 = 0
+NEXUS_RT_KV_DISK_PAGED = 3
+_NXLS_MAGIC = b"NXLS4300"
+_SAFE_READ_CHUNK = 4 * 1024 * 1024
+_DEFAULT_PROMPT = "Explain in two concise sentences how paged virtual memory works."
+
+_GGML_TYPE_BPW: dict[str, float] = {
+    "F32": 32.0,
+    "F16": 16.0,
+    "BF16": 16.0,
+    "Q4_0": 4.5,
+    "Q4_1": 5.0,
+    "Q5_0": 5.5,
+    "Q5_1": 6.0,
+    "Q8_0": 8.5,
+    "Q8_1": 9.0,
+    "Q2_K": 2.625,
+    "Q3_K": 3.4375,
+    "Q4_K": 4.5,
+    "Q5_K": 5.5,
+    "Q6_K": 6.5625,
+    "Q8_K": 9.125,
+    "IQ2_XXS": 2.0625,
+    "IQ2_XS": 2.3125,
+    "IQ3_XXS": 3.0625,
+    "IQ1_S": 1.5625,
+    "IQ4_NL": 4.5,
+    "IQ3_S": 3.4375,
+    "IQ2_S": 2.5625,
+    "IQ4_XS": 4.25,
+    "IQ1_M": 1.75,
+    "F64": 64.0,
+    "I8": 8.0,
+    "I16": 16.0,
+    "I32": 32.0,
+    "I64": 64.0,
+}
+
+_ST_DTYPE_BYTES: dict[str, int] = {
+    "F64": 8,
+    "I64": 8,
+    "U64": 8,
+    "F32": 4,
+    "I32": 4,
+    "U32": 4,
+    "F16": 2,
+    "BF16": 2,
+    "I16": 2,
+    "U16": 2,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "I8": 1,
+    "U8": 1,
+    "BOOL": 1,
+}
+
+_PATH_SCRUB_RE = re.compile(
+    r"(?:[A-Za-z]:\\[^\s\"',;)]+|/(?:home|Users|root|tmp|var|opt|mnt|media|data)/[^\s\"',;)]+)"
+)
+
+
+class _NexusGenerateParamsC(ctypes.Structure):
+    _fields_ = [
+        ("max_new_tokens", ctypes.c_uint32),
+        ("temperature", ctypes.c_float),
+        ("top_k", ctypes.c_uint32),
+        ("top_p", ctypes.c_float),
+        ("min_p", ctypes.c_float),
+        ("repetition_penalty", ctypes.c_float),
+        ("eos_token_id", ctypes.c_int32),
+        ("seed", ctypes.c_uint64),
+        ("enable_guard", ctypes.c_int32),
+        ("enable_spec_ngram", ctypes.c_int32),
+        ("max_draft_len", ctypes.c_uint32),
+    ]
+
+
+class _NexusGenerateStatsC(ctypes.Structure):
+    _fields_ = [
+        ("prompt_tokens", ctypes.c_uint32),
+        ("generated_tokens", ctypes.c_uint32),
+        ("verify_calls", ctypes.c_uint32),
+        ("accepted_draft_tokens", ctypes.c_uint32),
+        ("guard_stopped", ctypes.c_uint32),
+        ("prefill_ms", ctypes.c_double),
+        ("decode_ms", ctypes.c_double),
+    ]
+
+
+class _NexusRuntimeDenseConfigC(ctypes.Structure):
+    _fields_ = [
+        ("vocab_size", ctypes.c_uint32),
+        ("hidden_dim", ctypes.c_uint32),
+        ("inter_dim", ctypes.c_uint32),
+        ("num_layers", ctypes.c_uint32),
+        ("num_heads", ctypes.c_uint32),
+        ("num_kv_heads", ctypes.c_uint32),
+        ("head_dim", ctypes.c_uint32),
+        ("max_seq_len", ctypes.c_uint32),
+        ("rms_eps", ctypes.c_float),
+        ("rope_theta", ctypes.c_float),
+        ("kv_mode", ctypes.c_int32),
+    ]
+
+
+class _NexusStreamingConfigC(ctypes.Structure):
+    _fields_ = [
+        ("max_seq_len", ctypes.c_uint32),
+        ("ring_slots", ctypes.c_uint32),
+        ("kv_mode", ctypes.c_int32),
+        ("kv_codec_mode", ctypes.c_int32),
+        ("ram_budget_bytes", ctypes.c_uint64),
+        ("kv_ram_cache_bytes", ctypes.c_uint64),
+        ("kv_disk_dir_utf8", ctypes.c_char_p),
+        ("pinned_hot_layers", ctypes.c_uint32),
+        ("head_tile_rows", ctypes.c_uint32),
+        ("enable_ngram_draft", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+class _NexusStreamingStatsC(ctypes.Structure):
+    _fields_ = [
+        ("num_layers", ctypes.c_uint32),
+        ("pinned_layers", ctypes.c_uint32),
+        ("streamed_layers", ctypes.c_uint32),
+        ("cur_pos", ctypes.c_uint32),
+        ("vocab_size", ctypes.c_uint32),
+        ("hidden_dim", ctypes.c_uint32),
+        ("total_model_bytes", ctypes.c_uint64),
+        ("ram_budget_bytes", ctypes.c_uint64),
+        ("ram_bytes_current", ctypes.c_uint64),
+        ("ram_bytes_peak", ctypes.c_uint64),
+        ("disk_bytes_read", ctypes.c_uint64),
+        ("disk_reads", ctypes.c_uint64),
+        ("verify_waves", ctypes.c_uint64),
+        ("draft_proposed", ctypes.c_uint64),
+        ("draft_accepted", ctypes.c_uint64),
+        ("tokens_emitted", ctypes.c_uint64),
+        ("prefetch_hits", ctypes.c_uint64),
+        ("cache_hits", ctypes.c_uint64),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Process Memory (no psutil hard dependency)
+# ---------------------------------------------------------------------------
+def get_peak_rss_mb() -> float:
+    """Return process peak RSS in MiB using OS-native APIs."""
+    if sys.platform == "win32":
+        try:
+            class _ProcessMemoryCounters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_uint32),
+                    ("PageFaultCount", ctypes.c_uint32),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            get_proc = k32.GetCurrentProcess
+            get_proc.restype = ctypes.c_void_p
+            pmc = _ProcessMemoryCounters()
+            pmc.cb = ctypes.sizeof(pmc)
+            fn = getattr(k32, "K32GetProcessMemoryInfo", None)
+            if fn is None:
+                psapi = ctypes.windll.psapi  # type: ignore[attr-defined]
+                fn = psapi.GetProcessMemoryInfo
+            fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessMemoryCounters), ctypes.c_uint32]
+            fn.restype = ctypes.c_int32
+            if fn(get_proc(), ctypes.byref(pmc), pmc.cb):
+                return float(pmc.PeakWorkingSetSize) / (1024.0 * 1024.0)
+        except Exception:
+            return 0.0
+        return 0.0
+    try:
+        import resource  # type: ignore[import-not-found]
+
+        rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        if sys.platform == "darwin":
+            return rss / (1024.0 * 1024.0)
+        return rss / 1024.0
+    except Exception:
+        return 0.0
+
+
+def _detect_system_ram_bytes() -> int:
+    if sys.platform == "win32":
+        try:
+            class _MemStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            st = _MemStatusEx()
+            st.dwLength = ctypes.sizeof(st)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):  # type: ignore[attr-defined]
+                return int(st.ullTotalPhys)
+        except Exception:
+            return 0
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_sz = os.sysconf("SC_PAGE_SIZE")
+        return int(pages) * int(page_sz)
+    except Exception:
+        return 0
+
+
+def _scrub_paths(text: str) -> str:
+    return _PATH_SCRUB_RE.sub("<path>", text)
+
+
+# ---------------------------------------------------------------------------
+# Native Library Loaders
+# ---------------------------------------------------------------------------
+def _get_core_lib() -> ctypes.CDLL | None:
+    try:
+        from nexus import native_ffi as ffi
+
+        getter = getattr(ffi, "_get_core_lib", None)
+        if callable(getter):
+            lib = getter()
+            if lib is not None:
+                return lib
+        loader = getattr(ffi, "load_core_lib", None)
+        if callable(loader):
+            return loader()
+    except Exception:
+        return None
+    return None
+
+
+def _get_cloud_lib() -> ctypes.CDLL | None:
+    try:
+        from nexus import native_ffi as ffi
+
+        getter = getattr(ffi, "_get_cloud_lib", None)
+        if callable(getter):
+            lib = getter()
+            if lib is not None:
+                return lib
+        loader = getattr(ffi, "load_cloud_lib", None)
+        if callable(loader):
+            return loader()
+    except Exception:
+        return None
+    return None
+
+
+def _bind_core_runtime(lib: ctypes.CDLL) -> dict[str, Any]:
+    fns: dict[str, Any] = {}
+
+    def _b(name: str, res: Any, args: list[Any]) -> None:
+        if hasattr(lib, name):
+            fns[name] = ctypes.CFUNCTYPE(res, *args)((name, lib))
+
+    _b("nexus_tokenizer_load_gguf", ctypes.c_void_p, [ctypes.c_char_p])
+    _b("nexus_tokenizer_destroy", None, [ctypes.c_void_p])
+    _b("nexus_tokenizer_vocab_size", ctypes.c_uint32, [ctypes.c_void_p])
+    _b(
+        "nexus_tokenizer_special_ids",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32)],
+    )
+    _b(
+        "nexus_tokenizer_encode",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)],
+    )
+    _b(
+        "nexus_tokenizer_decode",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int32, ctypes.c_char_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)],
+    )
+    _b("nexus_runtime_load_gguf", ctypes.c_void_p, [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_int32])
+    _b("nexus_runtime_destroy", None, [ctypes.c_void_p])
+    _b("nexus_runtime_reset_cache", None, [ctypes.c_void_p])
+    _b(
+        "nexus_runtime_get_info",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.POINTER(_NexusRuntimeDenseConfigC), ctypes.POINTER(ctypes.c_uint32)],
+    )
+    _b(
+        "nexus_runtime_forward_f32",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p],
+    )
+    _b(
+        "nexus_runtime_generate_tokens",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(_NexusGenerateParamsC), ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(_NexusGenerateStatsC)],
+    )
+    _b("nexus_streaming_runtime_open_gguf", ctypes.c_void_p, [ctypes.c_char_p, ctypes.POINTER(_NexusStreamingConfigC)])
+    _b("nexus_streaming_runtime_destroy", None, [ctypes.c_void_p])
+    _b("nexus_streaming_runtime_reset", None, [ctypes.c_void_p])
+    _b("nexus_streaming_runtime_get_stats", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamingStatsC)])
+    _b(
+        "nexus_streaming_runtime_forward_f32",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int32, ctypes.c_void_p],
+    )
+    _b(
+        "nexus_streaming_runtime_generate_wave",
+        ctypes.c_int32,
+        [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(_NexusGenerateParamsC), ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        ],
+    )
+    return fns
+
+
+# ---------------------------------------------------------------------------
+# Lazy Header Inspection (all supported formats)
+# ---------------------------------------------------------------------------
+def _dominant_quant_label(quant_breakdown: dict[str, Any]) -> str:
+    if not quant_breakdown:
+        return "UNKNOWN"
+    best_name = "UNKNOWN"
+    best_score = -1
+    for k, v in quant_breakdown.items():
+        if isinstance(v, dict):
+            score = int(v.get("bytes", v.get("tensors", 0)))
+        else:
+            score = int(v)
+        if score > best_score:
+            best_score = score
+            best_name = str(k)
+    return best_name
+
+
+def _structural_arch_kind(profile: dict[str, Any] | None, layers: int) -> str:
+    if not profile:
+        return "dense" if layers > 0 else "generic"
+    has_vl = bool(profile.get("has_mmproj") or profile.get("has_vl_spatial_merger"))
+    has_moe = bool(profile.get("has_moe") or profile.get("has_quant_3d_moe"))
+    has_ssm = bool(profile.get("has_ssm"))
+    has_hc = bool(profile.get("has_hyper_connections") or profile.get("has_lowrank_hc"))
+    has_mla = bool(profile.get("has_mla"))
+    parts: list[str] = []
+    if has_vl:
+        parts.append("vl")
+    if has_ssm or has_hc:
+        parts.append("hybrid")
+    if has_mla:
+        parts.append("mla")
+    if has_moe:
+        parts.append("moe")
+    if not parts:
+        return "dense"
+    return "_".join(parts)
+
+
+def _format_params_label(params_b: float) -> str:
+    if params_b <= 0.0:
+        return "0B"
+    if params_b >= 100.0:
+        return f"{params_b:.0f}B"
+    if params_b >= 1.0:
+        return f"{params_b:.1f}B"
+    return f"{params_b * 1000.0:.0f}M"
+
+
+def _inspect_nxls(path: pathlib.Path) -> dict[str, Any]:
+    size_bytes = path.stat().st_size
+    info: dict[str, Any] = {
+        "format": "nxls",
+        "file_size_bytes": size_bytes,
+        "shard_count": 1,
+        "total_param_bytes": size_bytes,
+        "tensor_count": 0,
+    }
+    with open(path, "rb") as f:
+        hdr = f.read(64)
+    if len(hdr) >= 32 and hdr[:8] == _NXLS_MAGIC:
+        version, flags, num_records = struct.unpack_from("<IIQ", hdr, 8)
+        info["version"] = int(version)
+        info["flags"] = int(flags)
+        info["tensor_count"] = int(num_records)
+        if len(hdr) >= 48:
+            index_offset, total_disk_bytes, total_raw_bytes = struct.unpack_from("<QQQ", hdr, 24)
+            info["index_offset"] = int(index_offset)
+            info["total_disk_bytes"] = int(total_disk_bytes)
+            info["total_param_bytes"] = int(total_raw_bytes) or size_bytes
+    else:
+        info["metadata_note"] = "Header magic mismatch or compact slab"
+    return info
+
+
+def _inspect_nxar(path: pathlib.Path) -> dict[str, Any]:
+    size_bytes = path.stat().st_size
+    with open(path, "rb") as f:
+        hdr = f.read(16)
+    magic_tag = hdr[:4].decode("ascii", errors="replace") if len(hdr) >= 4 else ""
+    return {
+        "format": "nxar",
+        "file_size_bytes": size_bytes,
+        "shard_count": 1,
+        "total_param_bytes": size_bytes,
+        "magic_valid": bool(magic_tag.startswith("NX")),
+        "tensor_count": 0,
+    }
+
+
+def _read_safetensors_header(path: pathlib.Path) -> tuple[dict[str, Any], int]:
+    with open(path, "rb") as f:
+        hdr_len_bytes = f.read(8)
+        if len(hdr_len_bytes) != 8:
+            raise ValueError(f"Invalid safetensors file header (len={len(hdr_len_bytes)})")
+        (hdr_len,) = struct.unpack("<Q", hdr_len_bytes)
+        if hdr_len > 256 * 1024 * 1024:
+            raise ValueError(f"Safetensors header exceeds 256 MiB limit ({hdr_len})")
+        header = json.loads(f.read(hdr_len).decode("utf-8"))
+    return header, 8 + int(hdr_len)
+
+
+def _infer_layers_from_names(names: list[str]) -> int:
+    layer_idxs: set[int] = set()
+    rx = re.compile(r"(?:^|\.)(?:blk|layers|h|blocks|layer)\.(\d+)\.")
+    for n in names:
+        m = rx.search(n)
+        if m:
+            layer_idxs.add(int(m.group(1)))
+    return (max(layer_idxs) + 1) if layer_idxs else 0
+
+
+def _inspect_safetensors_shards(shards: list[pathlib.Path], config_data: dict[str, Any] | None = None) -> dict[str, Any]:
+    from nexus.universal_adapter import detect_checkpoint_architecture
+
+    dtypes: dict[str, int] = {}
+    dtype_bytes: dict[str, int] = {}
+    tensor_names: list[str] = []
+    total_param_bytes = 0
+    total_elements = 0
+    total_file_bytes = 0
+    hidden_dim = 0
+    vocab_size = 0
+    probe_spans: list[tuple[pathlib.Path, int, int, str]] = []
+
+    for sp in shards:
+        total_file_bytes += sp.stat().st_size
+        header, data_base = _read_safetensors_header(sp)
+        for name, meta in header.items():
+            if name == "__metadata__" or not isinstance(meta, dict):
+                continue
+            tensor_names.append(name)
+            dt = str(meta.get("dtype", "UNKNOWN")).upper()
+            shape = meta.get("shape", [])
+            offs = meta.get("data_offsets", [0, 0])
+            nbytes = max(0, int(offs[1]) - int(offs[0])) if len(offs) == 2 else 0
+            numel = 1
+            for d in shape:
+                numel *= max(1, int(d))
+            if not shape:
+                numel = nbytes // max(1, _ST_DTYPE_BYTES.get(dt, 2))
+            dtypes[dt] = dtypes.get(dt, 0) + 1
+            dtype_bytes[dt] = dtype_bytes.get(dt, 0) + nbytes
+            total_param_bytes += nbytes
+            total_elements += numel
+            low = name.lower()
+            if vocab_size == 0 and ("embed_tokens" in low or "tok_embeddings" in low or "token_embd" in low) and len(shape) == 2:
+                vocab_size = int(shape[0])
+                hidden_dim = int(shape[1])
+            elif hidden_dim == 0 and ("norm.weight" in low or "ln_f.weight" in low) and len(shape) == 1:
+                hidden_dim = int(shape[0])
+            if nbytes > 0 and len(probe_spans) < 64:
+                probe_spans.append((sp, data_base + int(offs[0]), nbytes, name))
+
+    cfg = config_data or {}
+    layers = int(cfg.get("num_hidden_layers") or cfg.get("n_layer") or _infer_layers_from_names(tensor_names))
+    if hidden_dim == 0:
+        hidden_dim = int(cfg.get("hidden_size") or cfg.get("n_embd") or cfg.get("d_model") or 0)
+    if vocab_size == 0:
+        vocab_size = int(cfg.get("vocab_size") or 0)
+
+    profile = detect_checkpoint_architecture(tensor_names, cfg, dtype_breakdown=dtypes).to_dict()
+    if layers > 0 and int(profile.get("num_layers", 0)) == 0:
+        profile["num_layers"] = layers
+    quant_breakdown = {k: {"tensors": dtypes[k], "bytes": dtype_bytes.get(k, 0)} for k in sorted(dtypes)}
+    return {
+        "format": "safetensors_sharded" if len(shards) > 1 else "safetensors",
+        "file_size_bytes": total_file_bytes,
+        "shard_count": len(shards),
+        "tensor_count": len(tensor_names),
+        "total_param_bytes": total_param_bytes,
+        "total_elements": total_elements,
+        "layers": layers,
+        "hidden_dim": hidden_dim,
+        "vocab_size": vocab_size,
+        "quant_breakdown": quant_breakdown,
+        "architecture_raw": str(cfg.get("model_type") or profile.get("family") or "transformer"),
+        "architecture_profile": profile,
+        "_probe_spans": probe_spans,
+    }
+
+
+def _extract_gguf_dims(metadata: dict[str, Any], arch: str) -> tuple[int, int, int]:
+    def _lookup_int(suffix: str) -> int:
+        keys = [f"{arch}.{suffix}", suffix] if arch and arch != "unknown" else [suffix]
+        for k in keys:
+            if k in metadata:
+                try:
+                    return int(metadata[k])
+                except Exception:
+                    pass
+        tail = f".{suffix}"
+        for k, v in metadata.items():
+            if k.endswith(tail):
+                try:
+                    return int(v)
+                except Exception:
+                    pass
+        return 0
+
+    layers = _lookup_int("block_count")
+    hidden = _lookup_int("embedding_length")
+    vocab = _lookup_int("vocab_size")
+    if vocab == 0:
+        toks = metadata.get("tokenizer.ggml.tokens")
+        if isinstance(toks, (list, tuple)):
+            vocab = len(toks)
+    return layers, hidden, vocab
+
+
+def inspect_any_model(path: pathlib.Path) -> tuple[dict[str, Any], pathlib.Path, list[pathlib.Path]]:
+    """Inspect any supported model file or HF directory without loading weights into RAM."""
+    from nexus.gguf_loader import GGUFReader, discover_gguf_shards
+    from nexus.universal_adapter import inspect_model_file
+
+    target = path
+    config_data: dict[str, Any] = {}
+    if path.is_dir():
+        cfg_p = path / "config.json"
+        if cfg_p.is_file():
+            try:
+                config_data = json.loads(cfg_p.read_text(encoding="utf-8"))
+            except Exception:
+                config_data = {}
+        ggufs = sorted(path.glob("*.gguf"))
+        st_idx = sorted(path.glob("*.safetensors.index.json"))
+        sts = sorted(path.glob("*.safetensors"))
+        if ggufs:
+            target = ggufs[0]
+        elif st_idx:
+            target = st_idx[0]
+        elif sts:
+            info = _inspect_safetensors_shards(sts, config_data=config_data)
+            info["hf_dir"] = True
+            return info, sts[0], sts
+        else:
+            for pattern in ("*.onnx", "*.nxls", "*.nxar", "*.pt", "*.pth", "*.bin"):
+                hits = sorted(path.glob(pattern))
+                if hits:
+                    target = hits[0]
+                    break
+            else:
+                raise FileNotFoundError(f"No supported model artifacts found in directory: {path}")
+
+    low_name = target.name.lower()
+    if low_name.endswith(".safetensors.index.json"):
+        idx_obj = json.loads(target.read_text(encoding="utf-8"))
+        weight_map = idx_obj.get("weight_map", {})
+        shard_names = sorted(set(str(v) for v in weight_map.values()))
+        shards = [target.parent / sn for sn in shard_names if (target.parent / sn).is_file()]
+        if not shards:
+            raise FileNotFoundError(f"Index file references no readable shards: {target}")
+        if not config_data:
+            cfg_p = target.parent / "config.json"
+            if cfg_p.is_file():
+                try:
+                    config_data = json.loads(cfg_p.read_text(encoding="utf-8"))
+                except Exception:
+                    config_data = {}
+        info = _inspect_safetensors_shards(shards, config_data=config_data)
+        return info, shards[0], shards
+
+    ext = target.suffix.lower()
+    if ext == ".gguf":
+        shards = discover_gguf_shards(target)
+        total_file_bytes = sum(s.stat().st_size for s in shards if s.is_file())
+        with GGUFReader.open_auto(target) as reader:
+            rep = reader.summary()
+            meta = dict(getattr(reader, "metadata", {}) or {})
+        arch_raw = str(rep.get("architecture", "unknown"))
+        layers, hidden, vocab = _extract_gguf_dims(meta, arch_raw)
+        profile = rep.get("architecture_profile") or {}
+        if layers == 0:
+            layers = int(profile.get("num_layers", 0))
+        info = {
+            "format": "gguf_sharded" if len(shards) > 1 else "gguf",
+            "version": int(rep.get("version", 0)),
+            "file_size_bytes": total_file_bytes,
+            "shard_count": len(shards),
+            "tensor_count": int(rep.get("tensor_count", 0)),
+            "total_param_bytes": int(rep.get("total_param_bytes", total_file_bytes)),
+            "total_elements": int(rep.get("total_elements", 0)),
+            "layers": layers,
+            "hidden_dim": hidden,
+            "vocab_size": vocab,
+            "quant_breakdown": rep.get("quant_breakdown", {}),
+            "architecture_raw": arch_raw,
+            "architecture_profile": profile,
+        }
+        return info, shards[0], shards
+
+    if ext == ".safetensors":
+        if not config_data:
+            cfg_p = target.parent / "config.json"
+            if cfg_p.is_file():
+                try:
+                    config_data = json.loads(cfg_p.read_text(encoding="utf-8"))
+                except Exception:
+                    config_data = {}
+        info = _inspect_safetensors_shards([target], config_data=config_data)
+        return info, target, [target]
+
+    if ext == ".nxls":
+        return _inspect_nxls(target), target, [target]
+    if ext == ".nxar":
+        return _inspect_nxar(target), target, [target]
+
+    rep = inspect_model_file(target)
+    fbytes = int(rep.get("file_size_bytes", target.stat().st_size))
+    pbytes = int(rep.get("total_param_bytes", fbytes))
+    info = {
+        "format": str(rep.get("format", ext.lstrip(".") or "unknown")),
+        "file_size_bytes": fbytes,
+        "shard_count": 1,
+        "tensor_count": int(rep.get("initializer_count", rep.get("storage_entries", 0))),
+        "total_param_bytes": pbytes,
+        "total_elements": 0,
+        "layers": int(config_data.get("num_hidden_layers", 0)),
+        "hidden_dim": int(config_data.get("hidden_size", 0)),
+        "vocab_size": int(config_data.get("vocab_size", 0)),
+        "quant_breakdown": {},
+        "architecture_raw": str(config_data.get("model_type", rep.get("format", "generic"))),
+        "architecture_profile": None,
+        "extra_meta": {
+            k: rep[k]
+            for k in ("ir_version", "node_count", "initializer_count", "storage_entries", "archive_entries")
+            if k in rep
+        },
+    }
+    return info, target, [target]
+
+
+# ---------------------------------------------------------------------------
+# Tier Planning (UniversalHardwareAutoTuner -> native nexus_gpu_compute_tier_plan)
+# ---------------------------------------------------------------------------
+def compute_tier_plan(
+    *,
+    total_model_bytes: int,
+    num_layers: int,
+    ram_mb: int,
+    vram_mb: int,
+) -> dict[str, Any]:
+    eff_layers = max(1, int(num_layers))
+    eff_total = max(1, int(total_model_bytes))
+    layer_bytes = (eff_total + eff_layers - 1) // eff_layers
+    ram_bytes = int(ram_mb) * 1024 * 1024 if ram_mb > 0 else max(0, int(_detect_system_ram_bytes() * 0.6))
+    vram_bytes = int(vram_mb) * 1024 * 1024 if vram_mb > 0 else 0
+
+    # 1. Try UniversalHardwareAutoTuner if available in this build.
+    for mod_name in ("nexus.core.planner", "nexus.universal_adapter", "nexus.core.elastic_hypervisor"):
+        try:
+            mod = __import__(mod_name, fromlist=["UniversalHardwareAutoTuner"])
+            tuner_cls = getattr(mod, "UniversalHardwareAutoTuner", None)
+            if tuner_cls is not None:
+                tuner = tuner_cls()
+                for meth in ("plan_tiers", "compute_plan", "plan"):
+                    fn = getattr(tuner, meth, None)
+                    if callable(fn):
+                        res = fn(
+                            total_model_bytes=eff_total,
+                            layer_bytes=layer_bytes,
+                            num_layers=eff_layers,
+                            ram_budget_bytes=ram_bytes,
+                            vram_budget_bytes=vram_bytes,
+                        )
+                        if isinstance(res, dict):
+                            return {"ok": True, "planner_backend": "UniversalHardwareAutoTuner", **res}
+                        if hasattr(res, "to_dict"):
+                            return {"ok": True, "planner_backend": "UniversalHardwareAutoTuner", **res.to_dict()}
+        except Exception:
+            pass
+
+    # 2. Native nexus_gpu_compute_tier_plan (returns 1 on success, 0 on failure).
+    cloud_lib = _get_cloud_lib()
+    if cloud_lib is not None and hasattr(cloud_lib, "nexus_gpu_compute_tier_plan"):
+        handle_obj = None
+        raw_h = None
+        try:
+            from nexus import native_ffi as ffi
+
+            if getattr(ffi, "cloud_available", False):
+                cand = ffi.NexusCloudHandle("gpu://opencl:0")
+                if cand.gpu_info().get("available"):
+                    handle_obj = cand
+                    raw_h = getattr(cand, "_handle", None)
+                else:
+                    cand.close()
+        except Exception:
+            handle_obj = None
+            raw_h = None
+        try:
+            fn = ctypes.CFUNCTYPE(
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_uint32,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_int32),
+            )(("nexus_gpu_compute_tier_plan", cloud_lib))
+            vl = ctypes.c_uint64(0)
+            rl = ctypes.c_uint64(0)
+            dl = ctypes.c_uint64(0)
+            sb = ctypes.c_uint64(0)
+            dkv = ctypes.c_int32(0)
+            rc = int(
+                fn(
+                    raw_h,
+                    eff_total,
+                    layer_bytes,
+                    eff_layers,
+                    ram_bytes,
+                    vram_bytes,
+                    ctypes.byref(vl),
+                    ctypes.byref(rl),
+                    ctypes.byref(dl),
+                    ctypes.byref(sb),
+                    ctypes.byref(dkv),
+                )
+            )
+            if rc == 1:
+                reported_vram_bytes = vram_bytes
+                if reported_vram_bytes == 0 and handle_obj is not None:
+                    try:
+                        reported_vram_bytes = int(handle_obj.gpu_info().get("vram_total_mb", 0)) * 1024 * 1024
+                    except Exception:
+                        reported_vram_bytes = 0
+                return {
+                    "ok": True,
+                    "planner_backend": "nexus_gpu_compute_tier_plan",
+                    "vram_layers": int(vl.value),
+                    "ram_layers": int(rl.value),
+                    "disk_layers": int(dl.value),
+                    "staging_bytes": int(sb.value),
+                    "use_disk_kv": bool(dkv.value),
+                    "ram_budget_bytes": ram_bytes,
+                    "vram_budget_bytes": reported_vram_bytes,
+                }
+        finally:
+            if handle_obj is not None:
+                handle_obj.close()
+
+    return {
+        "ok": False,
+        "planner_backend": "unavailable",
+        "ram_budget_bytes": ram_bytes,
+        "vram_budget_bytes": vram_bytes,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Bounded-RAM Lazy Positional Read Throughput Probe
+# ---------------------------------------------------------------------------
+def _probe_positional_reads(
+    spans: list[tuple[pathlib.Path, int, int, str]],
+    *,
+    max_total_bytes: int = 64 * 1024 * 1024,
+    ram_cap_bytes: int = _SAFE_READ_CHUNK,
+) -> dict[str, Any]:
+    buf = bytearray(min(_SAFE_READ_CHUNK, max(1, ram_cap_bytes)))
+    mv = memoryview(buf)
+    bytes_read = 0
+    tensors_probed = 0
+    t0 = time.perf_counter()
+    for sp, offset, nbytes, _name in spans:
+        if bytes_read >= max_total_bytes or nbytes <= 0:
+            break
+        remaining = min(nbytes, max_total_bytes - bytes_read)
+        with open(sp, "rb") as f:
+            f.seek(offset)
+            while remaining > 0:
+                want = min(remaining, len(buf))
+                got = f.readinto(mv[:want])
+                if not got:
+                    break
+                bytes_read += got
+                remaining -= got
+        tensors_probed += 1
+    elapsed_ms = (time.perf_counter() - t0) * 1e3
+    read_mb_s = (bytes_read / (1024.0 * 1024.0)) / max(elapsed_ms * 1e-3, 1e-9)
+    return {
+        "mode": "bounded_positional_stream_probe",
+        "bytes_read": bytes_read,
+        "tensors_probed": tensors_probed,
+        "ram_cap_bytes": len(buf),
+        "read_elapsed_ms": round(elapsed_ms, 3),
+        "read_mb_s": round(read_mb_s, 2),
+        "peak_rss_mb": round(get_peak_rss_mb(), 2),
+    }
+
+
+# ---------------------------------------------------------------------------
+# GGUF Native Runtime Probe
+# ---------------------------------------------------------------------------
+def _tok_encode(fns: dict[str, Any], tok_h: Any, text: str) -> list[int]:
+    data = text.encode("utf-8")
+    need = ctypes.c_uint32(0)
+    fns["nexus_tokenizer_encode"](tok_h, data, len(data), 1, 0, None, 0, ctypes.byref(need))
+    cap = max(1, int(need.value) + 8)
+    buf = np.empty(cap, dtype=np.int32)
+    out_len = ctypes.c_uint32(0)
+    rc = int(fns["nexus_tokenizer_encode"](tok_h, data, len(data), 1, 0, buf.ctypes.data, cap, ctypes.byref(out_len)))
+    if rc != 0:
+        raise RuntimeError(f"nexus_tokenizer_encode failed rc={rc}")
+    return buf[: int(out_len.value)].tolist()
+
+
+def _tok_decode(fns: dict[str, Any], tok_h: Any, ids: list[int]) -> str:
+    if not ids:
+        return ""
+    arr = np.ascontiguousarray(ids, dtype=np.int32)
+    need = ctypes.c_uint32(0)
+    fns["nexus_tokenizer_decode"](tok_h, arr.ctypes.data, int(arr.size), 1, None, 0, ctypes.byref(need))
+    cap = max(1, int(need.value) + 8)
+    cb = ctypes.create_string_buffer(cap)
+    out_len = ctypes.c_uint32(0)
+    rc = int(fns["nexus_tokenizer_decode"](tok_h, arr.ctypes.data, int(arr.size), 1, cb, cap, ctypes.byref(out_len)))
+    if rc != 0:
+        return ""
+    return cb.raw[: int(out_len.value)].decode("utf-8", errors="replace")
+
+
+def _run_gguf_native(
+    first_shard: pathlib.Path,
+    info: dict[str, Any],
+    *,
+    ram_mb: int,
+    max_tokens: int,
+    prompt: str,
+    anonymize: bool,
+) -> dict[str, Any]:
+    from nexus.guard import DegenerationGuard
+
+    lib = _get_core_lib()
+    if lib is None:
+        return {"status": "native_core_unavailable", "detail": "native core library could not be loaded"}
+    fns = _bind_core_runtime(lib)
+    if "nexus_tokenizer_load_gguf" not in fns or "nexus_streaming_runtime_open_gguf" not in fns:
+        return {"status": "missing_v51_abi", "detail": "native core missing tokenizer or streaming runtime exports"}
+
+    shard_b = str(first_shard).encode("utf-8")
+    tok_h = fns["nexus_tokenizer_load_gguf"](shard_b)
+    if not tok_h:
+        return {
+            "status": "unsupported_tokenizer",
+            "detail": "nexus_tokenizer_load_gguf returned NULL for this checkpoint",
+        }
+
+    rt_stream = None
+    rt_dense = None
+    try:
+        try:
+            prompt_ids = _tok_encode(fns, tok_h, prompt)
+        except Exception as exc:
+            return {"status": "unsupported_tokenizer", "detail": str(exc)}
+        if not prompt_ids:
+            return {"status": "unsupported_tokenizer", "detail": "encoded prompt produced 0 tokens"}
+
+        bos = ctypes.c_int32(-1)
+        eos = ctypes.c_int32(-1)
+        unk = ctypes.c_int32(-1)
+        pad = ctypes.c_int32(-1)
+        if "nexus_tokenizer_special_ids" in fns:
+            fns["nexus_tokenizer_special_ids"](tok_h, ctypes.byref(bos), ctypes.byref(eos), ctypes.byref(unk), ctypes.byref(pad))
+        eos_id = int(eos.value)
+
+        total_bytes = int(info.get("file_size_bytes", 0))
+        sys_ram = _detect_system_ram_bytes()
+        is_sharded = int(info.get("shard_count", 1)) > 1
+        max_seq = max(128, len(prompt_ids) + max_tokens + 16)
+        ram_budget_bytes = int(ram_mb) * 1024 * 1024 if ram_mb > 0 else 0
+        prefer_dense = (ram_mb == 0) and (not is_sharded) and (sys_ram == 0 or total_bytes <= int(sys_ram * 0.55))
+
+        t_load0 = time.perf_counter()
+        mode = "streaming"
+        if prefer_dense and "nexus_runtime_load_gguf" in fns:
+            rt_dense = fns["nexus_runtime_load_gguf"](shard_b, max_seq, NEXUS_RT_KV_FP32)
+            if rt_dense:
+                mode = "dense_ram"
+
+        if rt_dense is None:
+            use_disk_kv = (ram_budget_bytes > 0) or (sys_ram > 0 and total_bytes > int(sys_ram * 0.55))
+            scfg = _NexusStreamingConfigC(
+                max_seq_len=max_seq,
+                ring_slots=2,
+                kv_mode=NEXUS_RT_KV_DISK_PAGED if use_disk_kv else NEXUS_RT_KV_FP32,
+                kv_codec_mode=0,
+                ram_budget_bytes=ram_budget_bytes,
+                kv_ram_cache_bytes=min(ram_budget_bytes // 4, 64 * 1024 * 1024) if ram_budget_bytes > 0 else (64 * 1024 * 1024 if use_disk_kv else 0),
+                kv_disk_dir_utf8=None,
+                pinned_hot_layers=0,
+                head_tile_rows=0,
+                enable_ngram_draft=1,
+                reserved=0,
+            )
+            rt_stream = fns["nexus_streaming_runtime_open_gguf"](shard_b, ctypes.byref(scfg))
+            mode = "streaming"
+        load_ms = (time.perf_counter() - t_load0) * 1e3
+
+        if rt_dense is None and rt_stream is None:
+            profile = info.get("architecture_profile") or {}
+            detail = (
+                f"runtime loader returned NULL "
+                f"(has_moe={bool(profile.get('has_moe'))}, has_ssm={bool(profile.get('has_ssm'))}, "
+                f"has_hc={bool(profile.get('has_hyper_connections'))}, "
+                f"quants={sorted((info.get('quant_breakdown') or {}).keys())})"
+            )
+            return {
+                "status": "unsupported_arch_op",
+                "load_ms": round(load_ms, 3),
+                "detail": detail,
+            }
+
+        p_arr = np.ascontiguousarray(prompt_ids, dtype=np.int32)
+        guard = DegenerationGuard()
+        vocab = int(info.get("vocab_size", 0))
+        disk_bytes_read = 0
+        ram_bytes_peak = 0
+        draft_accepted = 0
+        draft_proposed = 0
+        verify_waves = 0
+        gen_ids: list[int] = []
+
+        if rt_stream is not None:
+            st0 = _NexusStreamingStatsC()
+            fns["nexus_streaming_runtime_get_stats"](rt_stream, ctypes.byref(st0))
+            vocab = int(st0.vocab_size) or vocab
+            logits = np.empty((len(prompt_ids), max(1, vocab)), dtype=np.float32)
+            t_pf0 = time.perf_counter()
+            rc_pf = int(fns["nexus_streaming_runtime_forward_f32"](rt_stream, p_arr.ctypes.data, len(prompt_ids), 1, logits.ctypes.data))
+            ttft_ms = (time.perf_counter() - t_pf0) * 1e3
+            if rc_pf != 0:
+                return {"status": "unsupported_arch_op", "mode": mode, "load_ms": round(load_ms, 3), "detail": f"streaming forward failed rc={rc_pf}"}
+            l_verdict = guard.check_logits(logits[-1])
+            finite_logits = bool(np.all(np.isfinite(logits)))
+
+            out_buf = np.empty(max(1, max_tokens), dtype=np.int32)
+            n_gen = ctypes.c_uint32(0)
+            gp = _NexusGenerateParamsC(
+                max_new_tokens=max_tokens,
+                temperature=0.0,
+                top_k=0,
+                top_p=1.0,
+                min_p=0.0,
+                repetition_penalty=1.0,
+                eos_token_id=eos_id,
+                seed=42,
+                enable_guard=1,
+                enable_spec_ngram=1,
+                max_draft_len=8,
+            )
+            fns["nexus_streaming_runtime_reset"](rt_stream)
+            t_g0 = time.perf_counter()
+            rc_g = int(
+                fns["nexus_streaming_runtime_generate_wave"](
+                    rt_stream, p_arr.ctypes.data, len(prompt_ids), max_tokens,
+                    ctypes.byref(gp), 8, out_buf.ctypes.data, ctypes.byref(n_gen),
+                )
+            )
+            gen_ms = (time.perf_counter() - t_g0) * 1e3
+            st_after = _NexusStreamingStatsC()
+            fns["nexus_streaming_runtime_get_stats"](rt_stream, ctypes.byref(st_after))
+            if rc_g != 0:
+                return {"status": "unsupported_arch_op", "mode": mode, "load_ms": round(load_ms, 3), "detail": f"generate_wave failed rc={rc_g}"}
+            gen_ids = out_buf[: int(n_gen.value)].tolist()
+            disk_bytes_read = int(st_after.disk_bytes_read)
+            ram_bytes_peak = int(st_after.ram_bytes_peak)
+            draft_accepted = int(st_after.draft_accepted)
+            draft_proposed = int(st_after.draft_proposed)
+            verify_waves = int(st_after.verify_waves)
+        else:
+            dcfg = _NexusRuntimeDenseConfigC()
+            cur_pos = ctypes.c_uint32(0)
+            if "nexus_runtime_get_info" in fns:
+                fns["nexus_runtime_get_info"](rt_dense, ctypes.byref(dcfg), ctypes.byref(cur_pos))
+                vocab = int(dcfg.vocab_size) or vocab
+            logits = np.empty((1, max(1, vocab)), dtype=np.float32)
+            t_pf0 = time.perf_counter()
+            rc_pf = int(fns["nexus_runtime_forward_f32"](rt_dense, p_arr.ctypes.data, len(prompt_ids), 0, 1, 1, logits.ctypes.data))
+            ttft_ms = (time.perf_counter() - t_pf0) * 1e3
+            if rc_pf != 0:
+                return {"status": "unsupported_arch_op", "mode": mode, "load_ms": round(load_ms, 3), "detail": f"dense forward failed rc={rc_pf}"}
+            l_verdict = guard.check_logits(logits[-1])
+            finite_logits = bool(np.all(np.isfinite(logits)))
+
+            out_buf = np.empty(max(1, max_tokens), dtype=np.int32)
+            gp = _NexusGenerateParamsC(
+                max_new_tokens=max_tokens,
+                temperature=0.0,
+                top_k=0,
+                top_p=1.0,
+                min_p=0.0,
+                repetition_penalty=1.0,
+                eos_token_id=eos_id,
+                seed=42,
+                enable_guard=1,
+                enable_spec_ngram=1,
+                max_draft_len=8,
+            )
+            gst = _NexusGenerateStatsC()
+            fns["nexus_runtime_reset_cache"](rt_dense)
+            t_g0 = time.perf_counter()
+            rc_g = int(
+                fns["nexus_runtime_generate_tokens"](
+                    rt_dense, p_arr.ctypes.data, len(prompt_ids), ctypes.byref(gp),
+                    out_buf.ctypes.data, max_tokens, ctypes.byref(gst),
+                )
+            )
+            gen_ms = (time.perf_counter() - t_g0) * 1e3
+            if rc_g != 0:
+                return {"status": "unsupported_arch_op", "mode": mode, "load_ms": round(load_ms, 3), "detail": f"dense generate failed rc={rc_g}"}
+            gen_ids = out_buf[: int(gst.generated_tokens)].tolist()
+            draft_accepted = int(gst.accepted_draft_tokens)
+            verify_waves = int(gst.verify_calls)
+
+        text = _tok_decode(fns, tok_h, gen_ids)
+        guard.reset()
+        t_verdict = guard.observe_batch(gen_ids, text) if gen_ids else l_verdict
+        guard_ok = bool(l_verdict.ok and t_verdict.ok)
+        decode_ms = max(gen_ms - ttft_ms, 1e-3) if gen_ms > ttft_ms else max(gen_ms, 1e-3)
+        prefill_tok_s = float(len(prompt_ids)) / max(ttft_ms * 1e-3, 1e-6)
+        decode_tok_s = float(len(gen_ids)) / max(decode_ms * 1e-3, 1e-6) if gen_ids else 0.0
+
+        res: dict[str, Any] = {
+            "status": "ok",
+            "mode": mode,
+            "load_ms": round(load_ms, 3),
+            "prompt_tokens": len(prompt_ids),
+            "tokens_generated": len(gen_ids),
+            "ttft_ms": round(ttft_ms, 3),
+            "total_gen_ms": round(gen_ms, 3),
+            "prefill_tok_s": round(prefill_tok_s, 3),
+            "decode_tok_s": round(decode_tok_s, 3),
+            "disk_bytes_read": disk_bytes_read,
+            "ram_bytes_peak": ram_bytes_peak,
+            "draft_proposed": draft_proposed,
+            "draft_accepted": draft_accepted,
+            "verify_waves": verify_waves,
+            "peak_rss_mb": round(get_peak_rss_mb(), 2),
+            "text_sanity": {
+                "non_empty": bool(len(text.strip()) > 0),
+                "finite_logits": finite_logits,
+                "no_nan_inf": bool(finite_logits and l_verdict.reason != "nan_inf_logits"),
+                "guard_ok": guard_ok,
+                "guard_reason": str(t_verdict.reason if not t_verdict.ok else l_verdict.reason),
+                "decoded_chars": len(text),
+            },
+        }
+        if not anonymize:
+            res["sample_text"] = text[:240]
+        return res
+    finally:
+        if rt_stream is not None and "nexus_streaming_runtime_destroy" in fns:
+            fns["nexus_streaming_runtime_destroy"](rt_stream)
+        if rt_dense is not None and "nexus_runtime_destroy" in fns:
+            fns["nexus_runtime_destroy"](rt_dense)
+        if "nexus_tokenizer_destroy" in fns:
+            fns["nexus_tokenizer_destroy"](tok_h)
+
+
+# ---------------------------------------------------------------------------
+# External Baseline CLI Runners (list args, zero shell injection)
+# ---------------------------------------------------------------------------
+def _run_baseline_bench(exe: str, model_path: pathlib.Path, max_tokens: int, n_threads: int) -> dict[str, Any]:
+    cmd = [exe, "-m", str(model_path), "-p", "64", "-n", str(max_tokens), "-t", str(n_threads), "-o", "json"]
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(cmd, shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
+    except Exception as exc:
+        return {"status": "error", "detail": str(exc)}
+    elapsed_ms = (time.perf_counter() - t0) * 1e3
+    pp_tok_s = None
+    tg_tok_s = None
+    if proc.returncode == 0 and proc.stdout.strip():
+        try:
+            parsed = json.loads(proc.stdout)
+            rows = parsed if isinstance(parsed, list) else [parsed]
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if int(row.get("n_prompt", 0)) > 0 and "avg_ts" in row:
+                    pp_tok_s = round(float(row["avg_ts"]), 3)
+                if int(row.get("n_gen", 0)) > 0 and "avg_ts" in row:
+                    tg_tok_s = round(float(row["avg_ts"]), 3)
+        except Exception:
+            pass
+    return {
+        "status": "ok" if proc.returncode == 0 else "nonzero_exit",
+        "exit_code": int(proc.returncode),
+        "elapsed_ms": round(elapsed_ms, 2),
+        "pp_tok_s": pp_tok_s,
+        "tg_tok_s": tg_tok_s,
+    }
+
+
+def _run_baseline_cli(
+    exe: str,
+    model_path: pathlib.Path,
+    prompt: str,
+    max_tokens: int,
+    n_threads: int,
+    anonymize: bool,
+) -> dict[str, Any]:
+    cmd = [
+        exe, "-m", str(model_path), "-p", prompt, "-n", str(max_tokens),
+        "-t", str(n_threads), "-st", "--no-display-prompt", "--simple-io",
+    ]
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(cmd, shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
+    except Exception as exc:
+        return {"status": "error", "detail": str(exc)}
+    elapsed_ms = (time.perf_counter() - t0) * 1e3
+    out_txt = proc.stdout.strip()
+    err_txt = proc.stderr
+    pp_ms = None
+    tg_tok_s = None
+    m_pp = re.search(r"prompt eval time\s*=\s*([0-9.]+)\s*ms", err_txt, re.IGNORECASE)
+    if m_pp:
+        pp_ms = round(float(m_pp.group(1)), 3)
+    m_tg = re.search(r"(?<!prompt )eval time\s*=\s*[0-9.]+\s*ms\s*/\s*\d+\s*runs\s*\([^)]*?([0-9.]+)\s*tokens per second", err_txt, re.IGNORECASE)
+    if m_tg:
+        tg_tok_s = round(float(m_tg.group(1)), 3)
+    res: dict[str, Any] = {
+        "status": "ok" if proc.returncode == 0 else "nonzero_exit",
+        "exit_code": int(proc.returncode),
+        "elapsed_ms": round(elapsed_ms, 2),
+        "prompt_eval_ms": pp_ms,
+        "eval_tok_s": tg_tok_s,
+        "text_non_empty": bool(len(out_txt) > 0),
+        "decoded_chars": len(out_txt),
+    }
+    if not anonymize:
+        res["sample_text"] = out_txt[:240]
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+def benchmark_model(
+    model_path: str | pathlib.Path,
+    *,
+    baseline_bench: str = "",
+    baseline_cli: str = "",
+    ram_mb: int = 0,
+    vram_mb: int = 0,
+    max_tokens: int = 32,
+    prompt: str = _DEFAULT_PROMPT,
+    n_threads: int = 6,
+    anonymize: bool = False,
+) -> dict[str, Any]:
+    raw_path = pathlib.Path(model_path)
+    if not raw_path.exists():
+        raise FileNotFoundError(f"Model path does not exist: {raw_path}")
+
+    t_ins0 = time.perf_counter()
+    info, primary_file, shards = inspect_any_model(raw_path)
+    inspect_ms = (time.perf_counter() - t_ins0) * 1e3
+    probe_spans = info.pop("_probe_spans", None) or []
+
+    fmt = str(info.get("format", "unknown"))
+    total_elems = int(info.get("total_elements", 0))
+    total_param_bytes = int(info.get("total_param_bytes", info.get("file_size_bytes", 0)))
+    quant_summary = _dominant_quant_label(info.get("quant_breakdown") or {})
+    if total_elems > 0:
+        est_params_b = float(total_elems) / 1e9
+    else:
+        bpw = _GGML_TYPE_BPW.get(quant_summary, 16.0 if "safetensors" in fmt else 8.0)
+        est_params_b = (float(total_param_bytes) * 8.0 / max(bpw, 1.0)) / 1e9
+
+    profile = info.get("architecture_profile") or {}
+    layers = int(info.get("layers", 0))
+    struct_arch = _structural_arch_kind(profile, layers)
+    fmt_tag = "GGUF" if fmt.startswith("gguf") else fmt.upper().replace("_SHARDED", "")
+    structural_label = f"{_format_params_label(est_params_b)} {struct_arch} {quant_summary} {fmt_tag}"
+
+    manifest: dict[str, Any] = {
+        "structural_label": structural_label,
+        "format": fmt,
+        "shard_count": int(info.get("shard_count", len(shards))),
+        "file_size_bytes": int(info.get("file_size_bytes", 0)),
+        "tensor_count": int(info.get("tensor_count", 0)),
+        "inspect_ms": round(inspect_ms, 3),
+        "architecture": struct_arch if anonymize else str(info.get("architecture_raw", struct_arch)),
+        "layers": layers,
+        "hidden_dim": int(info.get("hidden_dim", 0)),
+        "vocab_size": int(info.get("vocab_size", 0)),
+        "quant_summary": quant_summary,
+        "estimated_params_b": round(est_params_b, 4),
+    }
+    if not anonymize:
+        manifest["quant_breakdown"] = info.get("quant_breakdown", {})
+
+    tier_plan = compute_tier_plan(
+        total_model_bytes=int(info.get("file_size_bytes", total_param_bytes)),
+        num_layers=layers or 1,
+        ram_mb=ram_mb,
+        vram_mb=vram_mb,
+    )
+
+    report: dict[str, Any] = {
+        "anonymized": bool(anonymize),
+        "manifest": manifest,
+        "tier_plan": tier_plan,
+        "peak_rss_mb": round(get_peak_rss_mb(), 2),
+    }
+    if not anonymize:
+        report["model_path"] = str(raw_path)
+
+    if fmt.startswith("gguf"):
+        nexus_res = _run_gguf_native(
+            primary_file, info, ram_mb=ram_mb, max_tokens=max_tokens, prompt=prompt, anonymize=anonymize
+        )
+        if anonymize and "detail" in nexus_res:
+            nexus_res["detail"] = _scrub_paths(str(nexus_res["detail"]))
+        report["nexus"] = nexus_res
+        if baseline_bench:
+            b_res = _run_baseline_bench(baseline_bench, primary_file, max_tokens=max_tokens, n_threads=n_threads)
+            if anonymize and "detail" in b_res:
+                b_res["detail"] = _scrub_paths(str(b_res["detail"]))
+            report["baseline_bench"] = b_res
+        if baseline_cli:
+            c_res = _run_baseline_cli(baseline_cli, primary_file, prompt=prompt, max_tokens=max_tokens, n_threads=n_threads, anonymize=anonymize)
+            if anonymize and "detail" in c_res:
+                c_res["detail"] = _scrub_paths(str(c_res["detail"]))
+            report["baseline_cli"] = c_res
+    elif fmt.startswith("safetensors") or fmt == "hf_dir":
+        if not probe_spans:
+            probe_spans = [(sp, 0, min(sp.stat().st_size, 16 * 1024 * 1024), "raw") for sp in shards[:4]]
+        probe_res = _probe_positional_reads(probe_spans, max_total_bytes=64 * 1024 * 1024, ram_cap_bytes=_SAFE_READ_CHUNK)
+        st_dir = raw_path if raw_path.is_dir() else raw_path.parent
+        cfg_file = st_dir / "config.json"
+        if cfg_file.is_file():
+            from nexus.core.universal_loader import SafetensorsStreamingRunner
+            from nexus.guard import DegenerationGuard
+
+            eff_ram_b = (int(ram_mb) if int(ram_mb) > 0 else 512) * 1024 * 1024
+            runner = None
+            try:
+                t_ld0 = time.perf_counter()
+                runner = SafetensorsStreamingRunner(raw_path if raw_path.is_dir() else st_dir, ram_budget_bytes=eff_ram_b)
+                load_ms = (time.perf_counter() - t_ld0) * 1e3
+                empty_k = np.empty((runner.num_kv_heads, 0, runner.head_dim), dtype=np.float32)
+                kv = [(empty_k, empty_k) for _ in range(runner.num_layers)]
+                prompt_toks = [1, 2, 3, 4]
+                t_pf0 = time.perf_counter()
+                logits = runner.forward_f32(prompt_toks, pos_offset=0, kv_cache=kv, return_all_logits=False)
+                ttft_ms = (time.perf_counter() - t_pf0) * 1e3
+                finite_logits = bool(np.all(np.isfinite(logits)))
+                g_verdict = DegenerationGuard().check_logits(logits[-1])
+                nxt = int(np.argmax(logits[-1]))
+                t_dc0 = time.perf_counter()
+                gen_out = [nxt]
+                for step in range(2):
+                    l2 = runner.forward_f32([nxt], pos_offset=len(prompt_toks) + step, kv_cache=kv, return_all_logits=False)
+                    if not bool(np.all(np.isfinite(l2))):
+                        finite_logits = False
+                    nxt = int(np.argmax(l2[-1]))
+                    gen_out.append(nxt)
+                decode_ms = (time.perf_counter() - t_dc0) * 1e3
+                rstats = runner.stats()
+                report["nexus"] = {
+                    "status": "ok",
+                    "mode": "safetensors_streaming",
+                    "load_ms": round(load_ms, 3),
+                    "prompt_tokens": len(prompt_toks),
+                    "tokens_generated": len(gen_out),
+                    "ttft_ms": round(ttft_ms, 3),
+                    "prefill_tok_s": round(float(len(prompt_toks)) / max(ttft_ms * 1e-3, 1e-6), 3),
+                    "decode_ms": round(decode_ms, 3),
+                    "decode_tok_s": round(2.0 / max(decode_ms * 1e-3, 1e-6), 3),
+                    "finite_logits": finite_logits,
+                    "guard_ok": bool(finite_logits and g_verdict.ok),
+                    "ram_budget_bytes": int(rstats["ram_budget_bytes"]),
+                    "ram_bytes_peak": int(rstats["ram_bytes_peak"]),
+                    "disk_bytes_read": int(rstats["disk_bytes_read"]),
+                    "disk_reads": int(rstats["disk_reads"]),
+                    "lm_head_tiled": int(rstats["lm_head_tiled"]),
+                    "positional_probe": probe_res,
+                }
+            except Exception as exc:
+                msg = _scrub_paths(str(exc)) if anonymize else str(exc)
+                report["nexus"] = {
+                    "status": "error",
+                    "mode": "safetensors_streaming",
+                    "detail": msg,
+                    "positional_probe": probe_res,
+                }
+            finally:
+                if runner is not None:
+                    runner.close()
+        else:
+            report["nexus"] = {
+                "status": "ok",
+                **probe_res,
+            }
+    else:
+        max_probe = 16 * 1024 * 1024
+        spans = [(primary_file, 0, min(primary_file.stat().st_size, max_probe), "header_probe")]
+        report["nexus"] = {
+            "status": "ok",
+            **_probe_positional_reads(spans, max_total_bytes=max_probe, ram_cap_bytes=_SAFE_READ_CHUNK),
+        }
+
+    report["peak_rss_mb"] = round(get_peak_rss_mb(), 2)
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="NEXUS v51.0 INFINITY Real-Model Benchmark Harness")
+    parser.add_argument("--model", required=True, type=str, help="Path to model file or HF directory")
+    parser.add_argument("--baseline-bench", default="", type=str, help="Optional external benchmark CLI executable")
+    parser.add_argument("--baseline-cli", default="", type=str, help="Optional external generation CLI executable")
+    parser.add_argument("--ram-mb", default=0, type=int, help="RAM cap in MiB (0 = auto)")
+    parser.add_argument("--vram-mb", default=0, type=int, help="VRAM cap in MiB (0 = auto)")
+    parser.add_argument("--max-tokens", default=32, type=int, help="Max new tokens to generate")
+    parser.add_argument("--prompt", default=_DEFAULT_PROMPT, type=str, help="Prompt text for TTFT/sanity check")
+    parser.add_argument("--n-threads", default=6, type=int, help="Thread count for optional baseline CLI")
+    parser.add_argument("--anonymize", action="store_true", help="Strip paths and model brand strings from JSON output")
+    parser.add_argument("--out", default="", type=str, help="Optional JSON output path")
+    args = parser.parse_args(argv)
+
+    report = benchmark_model(
+        args.model,
+        baseline_bench=args.baseline_bench,
+        baseline_cli=args.baseline_cli,
+        ram_mb=args.ram_mb,
+        vram_mb=args.vram_mb,
+        max_tokens=args.max_tokens,
+        prompt=args.prompt,
+        n_threads=args.n_threads,
+        anonymize=args.anonymize,
+    )
+    payload = json.dumps(report, indent=2)
+    if args.out:
+        out_p = pathlib.Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(payload, encoding="utf-8")
+    print(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

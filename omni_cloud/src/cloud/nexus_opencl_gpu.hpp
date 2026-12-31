@@ -45,7 +45,8 @@ public:
                NEXUS_GPU_CAP_IQ2_XXS | NEXUS_GPU_CAP_IQ3_S |
                NEXUS_GPU_CAP_NXQ4_H | NEXUS_GPU_CAP_NXQ2_H | NEXUS_GPU_CAP_NXQ2_E8 |
                NEXUS_GPU_CAP_NXQ_FUSED_SWIGLU |
-               NEXUS_GPU_CAP_Q5_K | NEXUS_GPU_CAP_IQ2_S | NEXUS_GPU_CAP_STREAM_QUANT;
+               NEXUS_GPU_CAP_Q5_K | NEXUS_GPU_CAP_IQ2_S | NEXUS_GPU_CAP_STREAM_QUANT |
+               NEXUS_GPU_CAP_IQ4_NL | NEXUS_GPU_CAP_FUSED_Q5K_IQ2S_FFN | NEXUS_GPU_CAP_STREAM_FFN;
     }
 
     // Pre-decompose CSR escapes from a compact NX12 blob off the hot path (returns true if valid).
@@ -554,6 +555,22 @@ public:
                                   uint64_t max_vram_staging_bytes,
                                   uint64_t* out_peak_vram_bytes_or_null = nullptr,
                                   std::string* err_out = nullptr) override;
+
+    bool stream_ffn_swiglu_quant_host(int32_t qtype,
+                                      const uint8_t* w_gate_data,
+                                      uint64_t w_gate_bytes,
+                                      const uint8_t* w_up_data,
+                                      uint64_t w_up_bytes,
+                                      const uint8_t* w_down_data,
+                                      uint64_t w_down_bytes,
+                                      const float* x_f32,
+                                      float* y_f32,
+                                      uint32_t M,
+                                      uint32_t H,
+                                      uint32_t F,
+                                      uint64_t max_vram_staging_bytes,
+                                      uint64_t* out_peak_vram_bytes_or_null = nullptr,
+                                      std::string* err_out = nullptr) override;
 
     bool fwht32_f32_host(const float* x_f32, float* out_f32, uint32_t M, uint32_t K, std::string* err_out = nullptr);
 

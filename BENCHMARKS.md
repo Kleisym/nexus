@@ -1,9 +1,72 @@
-# NEXUS v50.0 APEX + Nexter v6.0 OMEGA — Benchmarks
+# NEXUS v51.0 INFINITY + Nexter v6.0 OMEGA — Benchmarks
 
 > [!NOTE]
 > **Zero fabricated, slept, or interpolated numbers.**
-> - **v50.0 APEX (`50.0.0`)** live metrics come verbatim from [`bench/results/v50_apex.json`](bench/results/v50_apex.json) (`x86_64-AVX2+FMA` + OpenCL 2.0 `Ellesmere`, `b15`–`b22` all **`ok`**, `zero_sleep=true`, `bit_flips=0`, `12/12` refutation proofs, `40` OpenCL parts, `160` collected tests; full solo run `elapsed_s=411.123`, `b22` re-run `elapsed_s=74.363`).
+> - **v51.0 INFINITY (`51.0.0`)** metrics come verbatim from [`bench/results/v51_infinity.json`](bench/results/v51_infinity.json) (`x86_64-AVX2+FMA` + OpenCL 2.0 `Ellesmere`, `b15`–`b23` **`9/9` `ok`**, `elapsed_s=530.177`, `zero_sleep=true`, `bit_flips=0`, `14/14` proofs, `b22` A5 Pareto `auto=0.9446 ms` vs `gpu_only=0.9269 ms`, `ratio=1.0191`) and anonymized real-checkpoint runs in [`bench/results/v51_real_models.json`](bench/results/v51_real_models.json) (`4` checkpoints, `anonymized=true`).
+> - **Historical v50.0 APEX (`50.0.0`)** metrics come verbatim from [`bench/results/v50_apex.json`](bench/results/v50_apex.json) (`x86_64-AVX2+FMA` + OpenCL 2.0 `Ellesmere`, `b15`–`b22` all **`ok`**, `zero_sleep=true`, `bit_flips=0`, `12/12` refutation proofs, `40` OpenCL parts, `160` collected tests).
 > - **Honest physical limits respected:** uniform incompressible noise hits `RAW_BYPASS` (`0 B` bloat, Shannon limit); single-token `M=1` dense decode remains bounded by memory bandwidth (`tok/s <= BW / bytes_per_token`).
+
+## 4-Level Evidence Hierarchy
+
+| Level | Category | What It Validates | Suites / Artifacts |
+|---|---|---|---|
+| **L1** | **Kernel Micro-Bench** | Single SIMD/OpenCL operator speed, `0 B` spill, numerical error vs reference (not full-model `tok/s`). | `bench_01`–`bench_11`, `bench_22` A1–A3/A5, `nexus_tests.exe`, `nexus-worker --self-test` |
+| **L2** | **Synthetic Multi-Layer Operator Bench** | Deterministic fusion, paging, routing, speculative verify logic, and RAM caps on synthetic weights (not real acceptance rates). | `bench_13`–`bench_22`, `bench_23` `I1`–`I6` (`v51_infinity.json`) |
+| **L3** | **Standalone End-to-End Runtime** | Full tokenizer → streaming loader → forward → KV → sampler loop in C++20 `NexusRuntime` / `NexusStreamingRuntime`. | `nexus_runtime_test.exe`, `bench_21` S1–S5, `bench_23` (`v51_infinity.json`) |
+| **L4** | **Real-Model Side-by-Side Comparison** | Real multi-billion-parameter checkpoints vs external reference binary on identical hardware (`--anonymize`, structural labels only). | `bench/bench_real_models.py` → `bench/results/v51_real_models.json` |
+
+## Honest Fidelity & KL Note
+
+NEXUS explicitly distinguishes **bit-exact** modes from **lossy quantized / approximate KV** modes instead of claiming blanket `KL == 0` everywhere:
+- **Bit-exact (`KL == 0.0`, `bit_flips == 0`):** `BF16-X12` lossless codec, `NXAR` (`v2`–`v9`) and `NXAR-Q` (`RAW_BYPASS` on incompressible noise), exact Leviathan/Chen speculative verification against the same target precision, `Disk-Paged KV` FP32 (`max_prefill_err=0.0, max_decode_err=0.0` in `v50_apex.json` `bench_22` A4), and `NexusStreamingRuntime` vs full-RAM `NexusRuntime` (`0.0`).
+- **Lossy quantized / approximate KV (`exact_match_rate == 1.0`, small non-zero KL where observed):**
+  - `elastic_hypervisor_q4x4` (`Q4_0_4X4` wave vs FP32 ref, `v50_apex.json` `bench_15` M): **`kl_divergence = 2.949e-05`** (`2.9491193648115107e-05`, `exact_match_rate = 1.0`).
+  - `nxq2_e8` (`ElasticModelHypervisor` slab vs FP32 ref, `v50_apex.json` `bench_19` Y4): **`kl_divergence = 2.280e-06`** (`2.279898180491807e-06`, `exact_match_rate = 1.0`; `nxq_mix` slab measured `0.0`).
+  - Parseval quantized KV (`v50_apex.json` `bench_18` V / `bench_19` Y2): `nxq4_parseval` `attn_cos=0.995958` (`7.111×` BW), `nxq2_parseval` `attn_cos=0.956263` (`12.8×` BW), `nxq2_e8_parseval` `attn_cos=0.962726` (`12.8×` BW), `disk_context` `nxq2_e8_kv` `attn_cos=0.953464` vs `nxq2_kv` `0.945739` (`nxq4_kv` `0.99638`).
+
+---
+
+## v51.0 INFINITY (`51.0.0`)
+
+### How to Reproduce (`v51.0 INFINITY`)
+
+```bash
+python bench/bench_universal_v51.py --output bench/results/v51_infinity.json
+python bench/bench_real_models.py --model <path> --baseline-bench <exe> --anonymize --output bench/results/v51_real_models.json
+python -m nexus.cli refutation --format json
+pytest -v bench/test_universal_suite.py
+python -m disk_context verify
+python scripts/resource_limiter.py self-test
+```
+
+### `bench_23_v51_infinity_giant_on_small_hw` ([`bench/results/v51_infinity.json`](bench/results/v51_infinity.json), `status="ok"`, `elapsed_s=83.097`, L2/L3)
+
+| Case | Scenario | Key Metric(s) | Fidelity / Integrity |
+|---|---|---|---|
+| **I1** | `NexusStreamingRuntime` direct sharded `.gguf` (`8/8` streamed, `42.0%` RAM cap) | `ram_bytes_peak=700,416 / 783,605 B` (`2.664×` mem ratio), `disk_bytes_read=1,936,384 B` (`14` reads), `stream_ms=0.827` vs `ref_ms=0.542` | `max_abs_err=0.0` (`ok=true`) |
+| **I2** | Wave-spec + `Disk-Paged KV` (`max_new_tokens=64`, `ram_bytes_peak=667,648 / 720,000 B`) | `draft_accepted=56/56`, `verify_waves=7 vs 63`, `191,592 vs 1,466,032 B/tok` (**`7.652×`** less disk I/O), `wave_ms=8.665` vs `cold_ms=22.134` | `exact_match_rate=1.0`, `bit_flips=0` |
+| **I3** | `NexusMoeDiskStreamer` demand-paged 3D quantized experts (`32` experts) | `q5_k_fused_32e`: `540,672 / 1,081,344 B` (**`8.0×`** BW save, `warm_cache_zero_extra_io=true`); `iq2_s_split_32e`: `251,904 / 314,880 B` (**`8.0×`** BW save) | `max_abs_err=0.0` on both |
+| **I4** | Multi-format `universal_loader.py` + `auto_tuner.py` (`nexus_gpu_compute_tier_plan`) | `5/5` formats inspected (`gguf_sharded`, `safetensors`, `safetensors_sharded`, `onnx`, `nxls`); `fits_vram=64/0/0`, `giant_on_small_hw=1/12/51` (`use_disk_kv=true`) | `ok=true` across all formats & plans |
+| **I5** | OpenCL `Part41` (`IQ4_NL` `qtype=20`, fused `Q5_K`/`IQ2_S` SwiGLU, `48 KiB` stream FFN) | `IQ4_NL`: `m1=0.492 ms`, `m16=0.671 ms`; `stream_ffn_swiglu_48k`: `q5_k=49,084 / 49,152 B`, `iq2_s=49,128 / 49,152 B` | `max_abs_err=2.98e-07..1.073e-06`, `cos>=0.999985`, `max_rel=2.384e-07..8.365e-07`, `0 B` spill, `vram_after_mb=0` |
+| **I6** | 14-Proof Refutation Lab (`seed=46`, zero-CDN) & AST zero-sleep (`11` functions) | `total_ms=49,075.801`, `functions_checked=11`, `hits=[]` (`b21` S6 also `14/14` in `49,263.179 ms`) | `all_passed=true` (`14/14`) |
+
+### Real-Model Side-by-Side Comparison ([`bench/results/v51_real_models.json`](bench/results/v51_real_models.json), L4, `--anonymize`)
+
+> Strictly structural anonymized labels — no third-party model family brand names or local paths. Measured on `x86_64-AVX2+FMA` (`6` threads) + OpenCL 2.0 discrete GPU (`8 GiB` VRAM). Note: `1.5B` Safetensors runs pure-Python+NumPy positional streaming directly over unconverted `BF16` weights (`0` GGUF conversion); non-uniform SWA+PLE and DeltaNet-SSM `.gguf` graphs honestly return `unsupported_arch_op` instead of crashing or emitting fabricated numbers.
+
+| Anonymized Structural Model Class | Quant / Format | Params / Layout | Hardware Cap / Tier Plan | Baseline Prefill / Decode (`tok/s`) | NEXUS Status / Prefill / Decode | Peak RAM / Disk / RSS | Integrity / Note |
+|---|---|---|---|---:|---:|---|---|
+| `1.5B dense BF16 SAFETENSORS` | `BF16` / `.safetensors` (`1` shard, `3.09 GB`) | `1.5437B`, `28L`, `H=1536`, `V=151,936`, `338` tensors | `512 MiB` RAM cap (plan: `28/0/0` w/ `8 GiB` VRAM) | n/a (Safetensors dir) | **`ok`** (`load=3.777 ms`, `ttft=30.15 s`, `0.133 / 0.191 tok/s`; probe `169.33 MB/s`) | `peak=483.1 / 512.0 MiB` (`disk=9.26 GB`, `1,029` reads, `lm_head_tiled=3`, RSS `1,321.2 MiB`) | `finite_logits=true`, `guard_ok=true` |
+| `4.6B dense Q6_K GGUF` | `Q6_K`+`Q4_0` / `.gguf` (`1` shard, `3.35 GB`) | `4.6286B`, `35L`, `H=1536`, `V=262,144`, `541` tensors | `1,024 MiB` RAM cap (`inspect=3.01 s`; plan: `35/0/0` w/ `8 GiB` VRAM) | `723.598 / 23.871` (CLI `-st`: `ok`, `4.21 s`, `874` chars) | `unsupported_arch_op` (`91.829 ms`, non-uniform SWA+PLE graph) | RSS `515.86 MiB` | Clean rejection; tokenizer loaded (`262k` vocab) |
+| `9.2B hybrid Q4_K GGUF` | `Q4_K`+`Q6_K` / `.gguf` (`1` shard, `5.78 GB`) | `9.1971B`, `33L`, `H=4096`, `V=248,320`, `442` tensors | `2,048 MiB` RAM cap (`inspect=2.54 s`; plan: `33/0/0` w/ `8 GiB` VRAM) | `86.313 / 17.19` (CLI `-st`: `ok`, `15.46 s`, `899` chars) | `unsupported_arch_op` (`73.041 ms`, `has_ssm=true`) | RSS `440.5 MiB` | Clean rejection; zero OOM |
+| `27.3B hybrid IQ4_XS GGUF` | `IQ4_XS` mix / `.gguf` (`1` shard, `16.56 GB`) | `27.3207B`, `65L`, `H=5120`, `V=248,320`, `866` tensors | `4,096 MiB` RAM / `2,048 MiB` VRAM (`inspect=5.08 s`; plan: **`7 / 13 / 45`**, `staging=243.0 MiB`, `use_disk_kv=true`) | n/a (exceeds single-GPU tier test) | `unsupported_arch_op` (`72.261 ms`, `has_ssm=true`) | RSS `441.16 MiB` (`36×` smaller than file) | Clean rejection; exact tier conservation `7+13+45=65` |
+
+---
+
+## Historical Baseline: NEXUS v50.0 APEX + Nexter v6.0 OMEGA
+
+> [!NOTE]
+> **v50.0 APEX (`50.0.0`)** live metrics come verbatim from [`bench/results/v50_apex.json`](bench/results/v50_apex.json) (`x86_64-AVX2+FMA` + OpenCL 2.0 `Ellesmere`, `b15`–`b22` all **`ok`**, `zero_sleep=true`, `bit_flips=0`, `12/12` refutation proofs, `40` OpenCL parts, `160` collected tests; full solo run `elapsed_s=411.123`, `b22` re-run `elapsed_s=74.363`).
 
 ## How to Reproduce (`v50.0 APEX`)
 

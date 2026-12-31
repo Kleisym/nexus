@@ -49,8 +49,26 @@ constexpr uint32_t kDoorkeeperBits = 8192u;
 constexpr uint32_t kDoorkeeperBytes = kDoorkeeperBits / 8u;
 constexpr uint64_t kCmsResetPeriod = 40960ull; // 10x table width
 
+inline bool align_up_u64_checked(uint64_t val, uint64_t align, uint64_t& out) noexcept {
+    if (align <= 1ull) {
+        out = val;
+        return true;
+    }
+    const uint64_t add = align - 1ull;
+    if (val > std::numeric_limits<uint64_t>::max() - add) return false;
+    out = (val + add) & ~add;
+    return true;
+}
+
 inline uint64_t align_up_u64(uint64_t val, uint64_t align) noexcept {
-    return (align <= 1ull) ? val : ((val + align - 1ull) & ~(align - 1ull));
+    uint64_t out = 0ull;
+    return align_up_u64_checked(val, align, out) ? out : std::numeric_limits<uint64_t>::max();
+}
+
+inline bool mul_u64_checked_moe(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a != 0ull && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
 }
 
 inline uint64_t make_slot_tid(uint32_t layer_id, uint32_t expert_id) noexcept {
@@ -69,12 +87,18 @@ inline bool is_supported_moe_fmt(uint32_t fmt) noexcept {
         case NEXUS_MOE_FMT_Q4_0:
         case NEXUS_MOE_FMT_Q8_0:
         case NEXUS_MOE_FMT_Q4_K:
+        case NEXUS_MOE_FMT_Q5_K:
         case NEXUS_MOE_FMT_Q6_K:
         case NEXUS_MOE_FMT_IQ2_XXS:
         case NEXUS_MOE_FMT_IQ2_XS:
         case NEXUS_MOE_FMT_IQ1_S:
+        case NEXUS_MOE_FMT_IQ4_NL:
         case NEXUS_MOE_FMT_IQ3_S:
+        case NEXUS_MOE_FMT_IQ2_S:
         case NEXUS_MOE_FMT_IQ4_XS:
+        case NEXUS_MOE_FMT_NXQ4_H:
+        case NEXUS_MOE_FMT_NXQ2_H:
+        case NEXUS_MOE_FMT_NXQ2_E8:
         case NEXUS_MOE_FMT_Q4_0_4X4:
         case NEXUS_MOE_FMT_BF16_X12:
             return true;
@@ -535,7 +559,8 @@ struct NexusMoeHypervisor {
             return false;
         }
         const uint32_t cand_est = sketch.estimate(cand.tid);
-        while (window_bytes_used + main_bytes_used + need_bytes > ram_budget_routed) {
+        const uint64_t max_used = ram_budget_routed - need_bytes;
+        while (window_bytes_used > max_used || main_bytes_used > max_used - window_bytes_used) {
             const int32_t w_peek = peek_clock_victim_locked(window_ring);
             const int32_t m_peek = peek_clock_victim_locked(main_ring);
             int32_t victim_idx = -1;
@@ -587,7 +612,8 @@ struct NexusMoeHypervisor {
             if (e.ram_accesses < thresh) return;
         }
         // Evict cold unpinned VRAM entries until budget fits
-        while (vram_bytes_used + need > cfg.vram_budget_bytes) {
+        const uint64_t max_vram_used = cfg.vram_budget_bytes - need;
+        while (vram_bytes_used > max_vram_used) {
             int32_t vic = -1;
             const size_t n = vram_ring.size();
             for (size_t pass = 0u; pass < 2u && vic < 0; ++pass) {
@@ -637,8 +663,7 @@ struct NexusMoeHypervisor {
     }
 
     bool read_and_verify_expert(const nexus::io::NexusDirectFile& file, const NexusMoeExpertDesc& desc, uint8_t* dst) noexcept {
-        std::string err;
-        if (!file.read_at(desc.file_offset, dst, desc.total_bytes, &err)) {
+        if (!file.read_at(desc.file_offset, dst, desc.total_bytes, nullptr)) {
             return false;
         }
         disk_bytes_read.fetch_add(desc.total_bytes, std::memory_order_relaxed);
@@ -702,16 +727,23 @@ struct NexusMoeHypervisor {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (!is_prefetch) add_stall_ms(ms);
 
+        bool pushed_ok = ok_view;
         {
             std::lock_guard<std::mutex> lk(cache_mtx);
-            if (ok_view) {
+            if (pushed_ok) {
+                try {
+                    if (e.list == CacheList::Window) window_ring.push_back(entry_idx);
+                    else if (e.list == CacheList::Main) main_ring.push_back(entry_idx);
+                } catch (...) {
+                    pushed_ok = false;
+                }
+            }
+            if (pushed_ok) {
                 e.state = LoadState::Resident;
                 e.ref_bit = true;
                 e.prefetched_unused = is_prefetch;
                 e.ram_accesses = is_prefetch ? 0u : 1u;
                 if (pin_on_ready) e.pin_refs += 1u;
-                if (e.list == CacheList::Window) window_ring.push_back(entry_idx);
-                else if (e.list == CacheList::Main) main_ring.push_back(entry_idx);
                 if (e.permanently_pinned) maybe_try_vram_upload_locked(entry_idx, true);
             } else {
                 release_ram_locked(e);
@@ -720,7 +752,7 @@ struct NexusMoeHypervisor {
         }
         e.done_word.fetch_add(1u, std::memory_order_release);
         e.done_word.wake_all();
-        return ok_view;
+        return pushed_ok;
     }
 
     void io_worker_loop() {
@@ -768,11 +800,13 @@ struct NexusMoeHypervisor {
                 return;
             }
         }
-        {
+        try {
             std::lock_guard<std::mutex> lk(io_mtx);
             if (io_stop) return;
             io_queue.push_back(PrefetchReq{entry_idx, step_id});
             prefetch_submitted.fetch_add(1ull, std::memory_order_relaxed);
+        } catch (...) {
+            return;
         }
         io_cv.notify_one();
     }
@@ -815,6 +849,56 @@ struct NexusMoeHypervisor {
             if (tmp_u) nexus_matrix_free(tmp_u);
             if (tmp_d) nexus_matrix_free(tmp_d);
             return rc;
+        }
+        if (e.desc.fmt == NEXUS_MOE_FMT_NXQ4_H ||
+            e.desc.fmt == NEXUS_MOE_FMT_NXQ2_H ||
+            e.desc.fmt == NEXUS_MOE_FMT_NXQ2_E8) {
+            if (!base_ptr || !x_sub || !w_sub || !y_sub || k_tokens == 0u ||
+                e.desc.inter_dim == 0u || e.desc.hidden_dim == 0u) {
+                return -1;
+            }
+            const uint8_t* gp = base_ptr + e.desc.gate_rel_off;
+            const uint8_t* up = base_ptr + e.desc.up_rel_off;
+            const uint8_t* dp = base_ptr + e.desc.down_rel_off;
+            const uint32_t I = e.desc.inter_dim;
+            const uint32_t H = e.desc.hidden_dim;
+            const uint64_t rb_h = nexus_quant_row_bytes(static_cast<int32_t>(e.desc.fmt), H);
+            const uint64_t rb_i = nexus_quant_row_bytes(static_cast<int32_t>(e.desc.fmt), I);
+            if (rb_h == 0ull || rb_i == 0ull ||
+                e.gate_len < static_cast<uint64_t>(I) * rb_h ||
+                e.up_len < static_cast<uint64_t>(I) * rb_h ||
+                e.down_len < static_cast<uint64_t>(H) * rb_i) {
+                return -1;
+            }
+            auto run_nxq_gemm = [&](const uint8_t* wq, uint32_t rows, uint32_t cols,
+                                    const float* x, float* y) noexcept -> int32_t {
+                if (e.desc.fmt == NEXUS_MOE_FMT_NXQ4_H) {
+                    return nexus_nxq4_h_gemm_f32(wq, rows, cols, x, k_tokens, 0, nullptr, nullptr, y);
+                }
+                if (e.desc.fmt == NEXUS_MOE_FMT_NXQ2_H) {
+                    return nexus_nxq2_h_gemm_f32(wq, rows, cols, x, k_tokens, 0, nullptr, nullptr, y);
+                }
+                return nexus_nxq2_e8_gemm_f32(wq, rows, cols, x, k_tokens, 0, nullptr, nullptr, y);
+            };
+            try {
+                const size_t n_h = static_cast<size_t>(k_tokens) * I;
+                std::vector<float> g_buf(n_h);
+                std::vector<float> u_buf(n_h);
+                std::vector<float> h_buf(n_h);
+                int32_t rc = run_nxq_gemm(gp, I, H, x_sub, g_buf.data());
+                if (rc == 0) rc = run_nxq_gemm(up, I, H, x_sub, u_buf.data());
+                if (rc == 0) rc = nexus_swiglu_act_f32(g_buf.data(), u_buf.data(), n_h, h_buf.data());
+                if (rc == 0) rc = run_nxq_gemm(dp, H, I, h_buf.data(), y_sub);
+                if (rc != 0) return rc;
+                for (uint32_t m = 0u; m < k_tokens; ++m) {
+                    const float wm = w_sub[m];
+                    float* ym = y_sub + static_cast<size_t>(m) * H;
+                    for (uint32_t d = 0u; d < H; ++d) ym[d] *= wm;
+                }
+                return 0;
+            } catch (...) {
+                return -3;
+            }
         }
         const void* gp = base_ptr + e.desc.gate_rel_off;
         const void* up = base_ptr + e.desc.up_rel_off;
@@ -890,8 +974,13 @@ NEXUS_API NexusMoeHypervisor* nexus_moe_hypervisor_create(
         }
         e->permanently_pinned =
             ((d.flags & NEXUS_MOE_DESC_PIN_SHARED) != 0u) || (d.expert_id == NEXUS_MOE_SHARED_EXPERT_ID);
-        const uint64_t aligned_b = align_up_u64(d.total_bytes, kSlabAlign);
+        uint64_t aligned_b = 0ull;
+        if (!align_up_u64_checked(d.total_bytes, kSlabAlign, aligned_b) ||
+            aligned_b > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            return nullptr;
+        }
         if (e->permanently_pinned) {
+            if (pinned_total_bytes > std::numeric_limits<uint64_t>::max() - aligned_b) return nullptr;
             pinned_total_bytes += aligned_b;
             if (d.expert_id == NEXUS_MOE_SHARED_EXPERT_ID) {
                 hv->shared_entry_idx[d.layer_id] = static_cast<int32_t>(i);
@@ -913,11 +1002,14 @@ NEXUS_API NexusMoeHypervisor* nexus_moe_hypervisor_create(
 
     // Carve contiguous fixed-slot 4 KiB-aligned slab when routed experts are nearly uniform
     if (routed_count > 0u && max_routed_bytes > 0ull && min_routed_bytes != std::numeric_limits<uint64_t>::max() &&
+        min_routed_bytes <= std::numeric_limits<uint64_t>::max() / 2ull &&
         max_routed_bytes <= min_routed_bytes * 2ull) {
         const uint64_t max_slots_budget = hv->ram_budget_routed / max_routed_bytes;
         const uint64_t target_slots = std::min<uint64_t>(max_slots_budget, static_cast<uint64_t>(routed_count));
-        if (target_slots > 0ull) {
-            const uint64_t slab_bytes = target_slots * max_routed_bytes;
+        uint64_t slab_bytes = 0ull;
+        if (target_slots > 0ull &&
+            mul_u64_checked_moe(target_slots, max_routed_bytes, slab_bytes) &&
+            slab_bytes <= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
             void* mem = nexus::io::aligned_alloc_page(static_cast<size_t>(slab_bytes), static_cast<size_t>(kSlabAlign));
             if (mem) {
                 hv->slab_base = static_cast<uint8_t*>(mem);
@@ -982,19 +1074,28 @@ NEXUS_API int32_t nexus_moe_register_router_f32(
     }
     if (hidden == 0u) return -2;
 
-    std::lock_guard<std::mutex> lk(h->router_mtx);
-    RouterState& rs = h->routers[layer_id];
-    rs.hidden_dim = hidden;
-    rs.rms_eps = (rms_eps > 0.0f) ? rms_eps : 1e-6f;
-    const size_t w_cnt = static_cast<size_t>(h->cfg.num_experts) * static_cast<size_t>(hidden);
-    rs.w_router.assign(w_router_f32, w_router_f32 + w_cnt);
-    if (ffn_norm_or_null) {
-        rs.ffn_norm.assign(ffn_norm_or_null, ffn_norm_or_null + hidden);
-    } else {
-        rs.ffn_norm.clear();
+    uint64_t w_cnt64 = 0ull;
+    if (!mul_u64_checked_moe(static_cast<uint64_t>(h->cfg.num_experts), static_cast<uint64_t>(hidden), w_cnt64) ||
+        w_cnt64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return -1;
     }
-    rs.registered = true;
-    return 0;
+    try {
+        std::lock_guard<std::mutex> lk(h->router_mtx);
+        RouterState& rs = h->routers[layer_id];
+        rs.hidden_dim = hidden;
+        rs.rms_eps = (rms_eps > 0.0f) ? rms_eps : 1e-6f;
+        const size_t w_cnt = static_cast<size_t>(w_cnt64);
+        rs.w_router.assign(w_router_f32, w_router_f32 + w_cnt);
+        if (ffn_norm_or_null) {
+            rs.ffn_norm.assign(ffn_norm_or_null, ffn_norm_or_null + hidden);
+        } else {
+            rs.ffn_norm.clear();
+        }
+        rs.registered = true;
+        return 0;
+    } catch (...) {
+        return -3;
+    }
 }
 
 NEXUS_API int32_t nexus_moe_prefetch_experts(
@@ -1036,99 +1137,109 @@ NEXUS_API int32_t nexus_moe_prefetch_lookahead_f32(
     if (out_num_scheduled_or_null) *out_num_scheduled_or_null = 0u;
     if (!h || !h_mid_f32 || M == 0u || target_layer >= h->cfg.num_layers) return -1;
 
-    std::vector<float> w_copy;
-    std::vector<float> norm_copy;
-    uint32_t hidden = 0u;
-    float eps = 1e-6f;
-    {
-        std::lock_guard<std::mutex> lk(h->router_mtx);
-        const RouterState& rs = h->routers[target_layer];
-        if (!rs.registered || rs.hidden_dim == 0u) return -2;
-        hidden = rs.hidden_dim;
-        eps = rs.rms_eps;
-        w_copy = rs.w_router;
-        norm_copy = rs.ffn_norm;
-    }
-
-    const uint32_t E = h->cfg.num_experts;
-    const float* x_in = h_mid_f32;
-    std::vector<float> norm_buf;
-    if (!norm_copy.empty()) {
-        norm_buf.resize(static_cast<size_t>(M) * hidden);
-        const int32_t rrc = nexus_rmsnorm_f32(h_mid_f32, norm_copy.data(), M, hidden, eps, norm_buf.data());
-        if (rrc == 0) {
-            x_in = norm_buf.data();
-        } else {
-            for (uint32_t m = 0u; m < M; ++m) {
-                const float* row = h_mid_f32 + static_cast<size_t>(m) * hidden;
-                float* dst = norm_buf.data() + static_cast<size_t>(m) * hidden;
-                double ss = 0.0;
-                for (uint32_t d = 0u; d < hidden; ++d) ss += static_cast<double>(row[d]) * row[d];
-                const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(hidden)) + eps);
-                for (uint32_t d = 0u; d < hidden; ++d) dst[d] = row[d] * inv * norm_copy[d];
-            }
-            x_in = norm_buf.data();
-        }
-    }
-
-    std::vector<float> max_prob(E, 0.0f);
-    std::vector<float> logits(E, 0.0f);
-    for (uint32_t m = 0u; m < M; ++m) {
-        const float* x_row = x_in + static_cast<size_t>(m) * hidden;
-        float max_l = -std::numeric_limits<float>::infinity();
-        for (uint32_t e = 0u; e < E; ++e) {
-            const float* w_row = w_copy.data() + static_cast<size_t>(e) * hidden;
-            float acc = 0.0f;
-            for (uint32_t d = 0u; d < hidden; ++d) acc += x_row[d] * w_row[d];
-            logits[e] = acc;
-            if (acc > max_l) max_l = acc;
-        }
-        double sum_exp = 0.0;
-        for (uint32_t e = 0u; e < E; ++e) {
-            const float ex = std::exp(logits[e] - max_l);
-            logits[e] = ex;
-            sum_exp += static_cast<double>(ex);
-        }
-        const float inv_s = (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 0.0f;
-        for (uint32_t e = 0u; e < E; ++e) {
-            const float p = logits[e] * inv_s;
-            if (p > max_prob[e]) max_prob[e] = p;
-        }
-    }
-
-    std::vector<uint32_t> order(E);
-    for (uint32_t e = 0u; e < E; ++e) order[e] = e;
-    const uint32_t want = std::min<uint32_t>(E, h->cfg.top_k + h->cfg.lookahead_extra);
-    std::partial_sort(order.begin(), order.begin() + want, order.end(),
-                      [&](uint32_t a, uint32_t b) { return max_prob[a] > max_prob[b]; });
-
-    uint64_t cur_ep = h->active_step_epoch.load(std::memory_order_acquire);
-    while (step_id > cur_ep &&
-           !h->active_step_epoch.compare_exchange_weak(cur_ep, step_id, std::memory_order_acq_rel)) {
-    }
-
-    uint32_t sched = 0u;
-    const float min_p = h->cfg.lookahead_min_prob;
-    for (uint32_t i = 0u; i < want; ++i) {
-        const uint32_t eid = order[i];
-        if (out_predicted_ids_or_null) out_predicted_ids_or_null[i] = eid;
-        if (max_prob[eid] < min_p && i > 0u) continue;
-        const uint64_t tid = make_slot_tid(target_layer, eid);
-        auto it = h->tid_to_idx.find(tid);
-        if (it == h->tid_to_idx.end()) continue;
-        bool is_res = false;
+    try {
+        std::vector<float> w_copy;
+        std::vector<float> norm_copy;
+        uint32_t hidden = 0u;
+        float eps = 1e-6f;
         {
-            std::lock_guard<std::mutex> lk(h->cache_mtx);
-            const ExpertEntry& e = *h->entries[it->second];
-            is_res = (e.state == LoadState::Resident || e.state == LoadState::Loading || e.permanently_pinned);
+            std::lock_guard<std::mutex> lk(h->router_mtx);
+            const RouterState& rs = h->routers[target_layer];
+            if (!rs.registered || rs.hidden_dim == 0u) return -2;
+            hidden = rs.hidden_dim;
+            eps = rs.rms_eps;
+            w_copy = rs.w_router;
+            norm_copy = rs.ffn_norm;
         }
-        if (!is_res) {
-            h->enqueue_prefetch(it->second, step_id);
-            sched += 1u;
+
+        const uint32_t E = h->cfg.num_experts;
+        uint64_t mh64 = 0ull;
+        if (!mul_u64_checked_moe(static_cast<uint64_t>(M), static_cast<uint64_t>(hidden), mh64) ||
+            mh64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            return -1;
         }
+        const float* x_in = h_mid_f32;
+        std::vector<float> norm_buf;
+        if (!norm_copy.empty()) {
+            norm_buf.resize(static_cast<size_t>(mh64));
+            const int32_t rrc = nexus_rmsnorm_f32(h_mid_f32, norm_copy.data(), M, hidden, eps, norm_buf.data());
+            if (rrc == 0) {
+                x_in = norm_buf.data();
+            } else {
+                for (uint32_t m = 0u; m < M; ++m) {
+                    const float* row = h_mid_f32 + static_cast<size_t>(m) * hidden;
+                    float* dst = norm_buf.data() + static_cast<size_t>(m) * hidden;
+                    double ss = 0.0;
+                    for (uint32_t d = 0u; d < hidden; ++d) ss += static_cast<double>(row[d]) * row[d];
+                    const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(hidden)) + eps);
+                    for (uint32_t d = 0u; d < hidden; ++d) dst[d] = row[d] * inv * norm_copy[d];
+                }
+                x_in = norm_buf.data();
+            }
+        }
+
+        std::vector<float> max_prob(E, 0.0f);
+        std::vector<float> logits(E, 0.0f);
+        for (uint32_t m = 0u; m < M; ++m) {
+            const float* x_row = x_in + static_cast<size_t>(m) * hidden;
+            float max_l = -std::numeric_limits<float>::infinity();
+            for (uint32_t e = 0u; e < E; ++e) {
+                const float* w_row = w_copy.data() + static_cast<size_t>(e) * hidden;
+                float acc = 0.0f;
+                for (uint32_t d = 0u; d < hidden; ++d) acc += x_row[d] * w_row[d];
+                logits[e] = acc;
+                if (acc > max_l) max_l = acc;
+            }
+            double sum_exp = 0.0;
+            for (uint32_t e = 0u; e < E; ++e) {
+                const float ex = std::exp(logits[e] - max_l);
+                logits[e] = ex;
+                sum_exp += static_cast<double>(ex);
+            }
+            const float inv_s = (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 0.0f;
+            for (uint32_t e = 0u; e < E; ++e) {
+                const float p = logits[e] * inv_s;
+                if (p > max_prob[e]) max_prob[e] = p;
+            }
+        }
+
+        std::vector<uint32_t> order(E);
+        for (uint32_t e = 0u; e < E; ++e) order[e] = e;
+        const uint64_t want64 = static_cast<uint64_t>(h->cfg.top_k) + static_cast<uint64_t>(h->cfg.lookahead_extra);
+        const uint32_t want = static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(E), want64));
+        std::partial_sort(order.begin(), order.begin() + want, order.end(),
+                          [&](uint32_t a, uint32_t b) { return max_prob[a] > max_prob[b]; });
+
+        uint64_t cur_ep = h->active_step_epoch.load(std::memory_order_acquire);
+        while (step_id > cur_ep &&
+               !h->active_step_epoch.compare_exchange_weak(cur_ep, step_id, std::memory_order_acq_rel)) {
+        }
+
+        uint32_t sched = 0u;
+        const float min_p = h->cfg.lookahead_min_prob;
+        for (uint32_t i = 0u; i < want; ++i) {
+            const uint32_t eid = order[i];
+            if (out_predicted_ids_or_null) out_predicted_ids_or_null[i] = eid;
+            if (max_prob[eid] < min_p && i > 0u) continue;
+            const uint64_t tid = make_slot_tid(target_layer, eid);
+            auto it = h->tid_to_idx.find(tid);
+            if (it == h->tid_to_idx.end()) continue;
+            bool is_res = false;
+            {
+                std::lock_guard<std::mutex> lk(h->cache_mtx);
+                const ExpertEntry& e = *h->entries[it->second];
+                is_res = (e.state == LoadState::Resident || e.state == LoadState::Loading || e.permanently_pinned);
+            }
+            if (!is_res) {
+                h->enqueue_prefetch(it->second, step_id);
+                sched += 1u;
+            }
+        }
+        if (out_num_scheduled_or_null) *out_num_scheduled_or_null = sched;
+        return 0;
+    } catch (...) {
+        return -3;
     }
-    if (out_num_scheduled_or_null) *out_num_scheduled_or_null = sched;
-    return 0;
 }
 
 NEXUS_API int32_t nexus_moe_forward_layer_f32(
@@ -1158,7 +1269,16 @@ NEXUS_API int32_t nexus_moe_forward_layer_f32(
     }
     if (hidden == 0u) return -2;
 
-    std::memset(out_y_f32, 0, static_cast<size_t>(M) * hidden * sizeof(float));
+    uint64_t mh64 = 0ull, mtk64 = 0ull;
+    if (!mul_u64_checked_moe(static_cast<uint64_t>(M), static_cast<uint64_t>(hidden), mh64) ||
+        mh64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+        !mul_u64_checked_moe(static_cast<uint64_t>(M), static_cast<uint64_t>(top_k), mtk64) ||
+        mtk64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return -1;
+    }
+
+    try {
+    std::memset(out_y_f32, 0, static_cast<size_t>(mh64) * sizeof(float));
 
     struct Group {
         uint32_t entry_idx = 0u;
@@ -1170,7 +1290,7 @@ NEXUS_API int32_t nexus_moe_forward_layer_f32(
 
     for (uint32_t m = 0u; m < M; ++m) {
         for (uint32_t k = 0u; k < top_k; ++k) {
-            const uint32_t slot = m * top_k + k;
+            const size_t slot = static_cast<size_t>(m) * top_k + k;
             const uint32_t eid = topk_ids[slot];
             const float w = topk_weights[slot];
             if (eid == NEXUS_MOE_SHARED_EXPERT_ID || w == 0.0f) continue;
@@ -1199,8 +1319,13 @@ NEXUS_API int32_t nexus_moe_forward_layer_f32(
     for (const Group& g : groups) {
         ExpertEntry& e = *h->entries[g.entry_idx];
         const uint32_t k_tok = static_cast<uint32_t>(g.tok_ids.size());
-        x_sub.resize(static_cast<size_t>(k_tok) * hidden);
-        y_sub.assign(static_cast<size_t>(k_tok) * hidden, 0.0f);
+        uint64_t kh64 = 0ull;
+        if (!mul_u64_checked_moe(static_cast<uint64_t>(k_tok), static_cast<uint64_t>(hidden), kh64) ||
+            kh64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            return -1;
+        }
+        x_sub.resize(static_cast<size_t>(kh64));
+        y_sub.assign(static_cast<size_t>(kh64), 0.0f);
         for (uint32_t i = 0u; i < k_tok; ++i) {
             std::memcpy(x_sub.data() + static_cast<size_t>(i) * hidden,
                         x_f32 + static_cast<size_t>(g.tok_ids[i]) * hidden,
@@ -1287,7 +1412,11 @@ NEXUS_API int32_t nexus_moe_forward_layer_f32(
                     rc = h->exec_single_cpu_expert(e, exec_ptr, x_sub.data(), k_tok, g.weights.data(), y_sub.data());
                 } else {
                     // Emergency uncached temp-buffer read so forward still completes if all slab slots are pinned
-                    const uint64_t tmp_b = align_up_u64(e.desc.total_bytes, kSlabAlign);
+                    uint64_t tmp_b = 0ull;
+                    if (!align_up_u64_checked(e.desc.total_bytes, kSlabAlign, tmp_b) ||
+                        tmp_b > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+                        return -3;
+                    }
                     uint8_t* tmp_buf = static_cast<uint8_t*>(nexus::io::aligned_alloc_page(static_cast<size_t>(tmp_b), static_cast<size_t>(kSlabAlign)));
                     if (!tmp_buf) return -3;
                     const auto t0 = std::chrono::steady_clock::now();
@@ -1322,9 +1451,16 @@ NEXUS_API int32_t nexus_moe_forward_layer_f32(
     if (s_idx >= 0) {
         ExpertEntry& se = *h->entries[static_cast<size_t>(s_idx)];
         std::vector<float> ones(M, 1.0f);
-        y_sub.assign(static_cast<size_t>(M) * hidden, 0.0f);
+        y_sub.assign(static_cast<size_t>(mh64), 0.0f);
+        bool se_vram = false;
+        uint8_t* se_ptr = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(h->cache_mtx);
+            se_vram = se.vram_resident && h->has_gpu && h->gpu.exec_swiglu_f32;
+            se_ptr = se.ram_ptr;
+        }
         int32_t rc = -1;
-        if (se.vram_resident && h->has_gpu && h->gpu.exec_swiglu_f32) {
+        if (se_vram) {
             rc = h->gpu.exec_swiglu_f32(
                 h->gpu.gpu_ctx, se.tid, se.desc.fmt,
                 se.desc.hidden_dim, se.desc.inter_dim,
@@ -1332,14 +1468,18 @@ NEXUS_API int32_t nexus_moe_forward_layer_f32(
             if (rc == 0) h->tier0_vram_hits.fetch_add(1ull, std::memory_order_relaxed);
         }
         if (rc != 0) {
+            if (!se_ptr) return -3;
             h->tier1_ram_hits.fetch_add(1ull, std::memory_order_relaxed);
-            rc = h->exec_single_cpu_expert(se, se.ram_ptr, x_f32, M, ones.data(), y_sub.data());
+            rc = h->exec_single_cpu_expert(se, se_ptr, x_f32, M, ones.data(), y_sub.data());
         }
         if (rc != 0) return rc;
-        for (size_t i = 0u; i < static_cast<size_t>(M) * hidden; ++i) out_y_f32[i] += y_sub[i];
+        for (size_t i = 0u; i < static_cast<size_t>(mh64); ++i) out_y_f32[i] += y_sub[i];
     }
 
     return 0;
+    } catch (...) {
+        return -3;
+    }
 }
 
 NEXUS_API void nexus_moe_get_stats(

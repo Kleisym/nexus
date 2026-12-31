@@ -1894,12 +1894,18 @@ typedef enum NexusMoeExpertFmt {
     NEXUS_MOE_FMT_Q4_0     = 2,
     NEXUS_MOE_FMT_Q8_0     = 8,
     NEXUS_MOE_FMT_Q4_K     = 12,
+    NEXUS_MOE_FMT_Q5_K     = 13,
     NEXUS_MOE_FMT_Q6_K     = 14,
     NEXUS_MOE_FMT_IQ2_XXS  = 16,
     NEXUS_MOE_FMT_IQ2_XS   = 17,
     NEXUS_MOE_FMT_IQ1_S    = 19,
+    NEXUS_MOE_FMT_IQ4_NL   = 20,
     NEXUS_MOE_FMT_IQ3_S    = 21,
+    NEXUS_MOE_FMT_IQ2_S    = 22,
     NEXUS_MOE_FMT_IQ4_XS   = 23,
+    NEXUS_MOE_FMT_NXQ4_H   = 40,
+    NEXUS_MOE_FMT_NXQ2_H   = 41,
+    NEXUS_MOE_FMT_NXQ2_E8  = 43,
     NEXUS_MOE_FMT_Q4_0_4X4 = 100,
     NEXUS_MOE_FMT_BF16_X12 = 112
 } NexusMoeExpertFmt;
@@ -2612,6 +2618,11 @@ NEXUS_API int32_t nexus_ggml_try_flash_attn_prefill_f32(
 #define NEXUS_LAYER_DTYPE_IQ2_XS     9u
 #define NEXUS_LAYER_DTYPE_IQ1_S      10u
 #define NEXUS_LAYER_DTYPE_RAW_BYTES  11u
+#define NEXUS_LAYER_DTYPE_Q4_K       12u
+#define NEXUS_LAYER_DTYPE_Q5_K       13u
+#define NEXUS_LAYER_DTYPE_IQ4_NL     20u
+#define NEXUS_LAYER_DTYPE_IQ2_S      22u
+#define NEXUS_LAYER_DTYPE_IQ4_XS     23u
 #define NEXUS_LAYER_DTYPE_NXQ4_H     40u
 #define NEXUS_LAYER_DTYPE_NXQ2_H     41u
 #define NEXUS_LAYER_DTYPE_NXQ2_E8    43u
@@ -4149,6 +4160,163 @@ NEXUS_API NexusHybridRuntime* nexus_universal_runtime_load_gguf(
 );
 
 #endif /* NEXUS_V50_APEX_ABI_DEFINED */
+
+/* =========================================================================
+ * NEXUS v51.0 INFINITY Append-Only C-ABI Extensions
+ * Direct Sharded GGUF Streaming Runtime (bounded RAM + async ring + wave
+ * speculative decode), Demand-Paged 3D MoE Disk Streamer, and Extended
+ * Quant Format Support Across Streamer & MoE Hypervisor.
+ * ========================================================================= */
+#ifndef NEXUS_V51_INFINITY_ABI_DEFINED
+#define NEXUS_V51_INFINITY_ABI_DEFINED
+
+typedef struct NexusStreamingRuntime NexusStreamingRuntime;
+
+typedef struct NexusStreamingConfig {
+    uint32_t max_seq_len;
+    uint32_t ring_slots;             /* 2..4 async layer prefetch slots (default 2) */
+    int32_t  kv_mode;                /* NEXUS_RT_KV_* (default NEXUS_RT_KV_DISK_PAGED=3) */
+    int32_t  kv_codec_mode;          /* 0=fp32, 1=nxq4_parseval, 2=nxq2_e8_parseval */
+    uint64_t ram_budget_bytes;       /* strict cap on resident layer ring + pinned hot cache */
+    uint64_t kv_ram_cache_bytes;     /* RAM page cache for disk-paged KV */
+    const char* kv_disk_dir_utf8;    /* optional dir for disk-paged KV slabs (NULL -> temp/auto) */
+    uint32_t pinned_hot_layers;      /* 0=auto based on ram_budget_bytes */
+    uint32_t head_tile_rows;         /* rows per streamed lm_head tile (0=auto) */
+    uint32_t enable_ngram_draft;     /* 1=inline RAM N-gram/SAM K4V + pinned skip drafter */
+    uint32_t reserved;
+} NexusStreamingConfig;
+
+typedef struct NexusStreamingStats {
+    uint32_t num_layers;
+    uint32_t pinned_layers;
+    uint32_t streamed_layers;
+    uint32_t cur_pos;
+    uint32_t vocab_size;
+    uint32_t hidden_dim;
+    uint64_t total_model_bytes;
+    uint64_t ram_budget_bytes;
+    uint64_t ram_bytes_current;
+    uint64_t ram_bytes_peak;
+    uint64_t disk_bytes_read;
+    uint64_t disk_reads;
+    uint64_t verify_waves;
+    uint64_t draft_proposed;
+    uint64_t draft_accepted;
+    uint64_t tokens_emitted;
+    uint64_t prefetch_hits;
+    uint64_t cache_hits;
+} NexusStreamingStats;
+
+NEXUS_API NexusStreamingRuntime* nexus_streaming_runtime_open_gguf(
+    const char* first_shard_or_single_gguf_utf8,
+    const NexusStreamingConfig* cfg_or_null
+);
+
+NEXUS_API void nexus_streaming_runtime_destroy(NexusStreamingRuntime* rt);
+
+NEXUS_API void nexus_streaming_runtime_reset(NexusStreamingRuntime* rt);
+
+NEXUS_API int32_t nexus_streaming_runtime_get_stats(
+    const NexusStreamingRuntime* rt,
+    NexusStreamingStats* out_stats
+);
+
+NEXUS_API int32_t nexus_streaming_runtime_forward_f32(
+    NexusStreamingRuntime* rt,
+    const int32_t* token_ids,
+    uint32_t M,
+    int32_t update_kv,
+    float* out_logits_f32
+);
+
+NEXUS_API int32_t nexus_streaming_runtime_generate_wave(
+    NexusStreamingRuntime* rt,
+    const int32_t* prompt_ids,
+    uint32_t prompt_len,
+    uint32_t max_new_tokens,
+    const NexusGenerateParams* params_or_null,
+    uint32_t max_draft_len,
+    int32_t* out_tokens,
+    uint32_t* out_n_generated
+);
+
+/* --- Demand-Paged 3D MoE Disk Streamer --- */
+typedef struct NexusMoeDiskStreamer NexusMoeDiskStreamer;
+
+typedef struct NexusMoeDiskLayerDesc {
+    uint32_t num_experts;
+    uint32_t top_k;
+    uint32_t hidden_dim;
+    uint32_t inter_dim;
+    uint32_t shared_inter_dim;
+    int32_t  norm_topk_prob;
+    int32_t  use_sigmoid_router;
+    int32_t  fused_gate_up;
+    float    routed_scaling_factor;
+    NexusWeightView w_router;
+    const float* router_bias_or_null;
+    /* Shard indices + base byte offsets + strides for 3D expert tensors */
+    uint32_t gate_shard_idx;
+    int32_t  gate_qtype;
+    uint64_t gate_base_offset;
+    uint64_t gate_expert_stride_bytes;
+    uint32_t up_shard_idx;
+    int32_t  up_qtype;
+    uint64_t up_base_offset;
+    uint64_t up_expert_stride_bytes;
+    uint32_t down_shard_idx;
+    int32_t  down_qtype;
+    uint64_t down_base_offset;
+    uint64_t down_expert_stride_bytes;
+    /* Optional resident shared expert */
+    NexusWeightView w_sh_gate;
+    NexusWeightView w_sh_up;
+    NexusWeightView w_sh_down;
+} NexusMoeDiskLayerDesc;
+
+typedef struct NexusMoeDiskStats {
+    uint64_t ram_budget_bytes;
+    uint64_t ram_bytes_current;
+    uint64_t ram_bytes_peak;
+    uint64_t disk_bytes_read;
+    uint64_t full_layer_equiv_bytes;
+    uint64_t expert_hits;
+    uint64_t expert_misses;
+    uint64_t expert_evictions;
+    uint64_t coalesced_reads;
+} NexusMoeDiskStats;
+
+NEXUS_API NexusMoeDiskStreamer* nexus_moe_disk_streamer_open(
+    const char* const* shard_paths_utf8,
+    uint32_t num_shards,
+    uint64_t expert_ram_budget_bytes
+);
+
+NEXUS_API void nexus_moe_disk_streamer_destroy(NexusMoeDiskStreamer* h);
+
+NEXUS_API int32_t nexus_moe_disk_streamer_prefetch(
+    NexusMoeDiskStreamer* h,
+    uint32_t layer_id,
+    const NexusMoeDiskLayerDesc* desc,
+    const uint32_t* expert_ids,
+    uint32_t count
+);
+
+NEXUS_API int32_t nexus_moe_disk_streamer_forward_f32(
+    NexusMoeDiskStreamer* h,
+    uint32_t layer_id,
+    const NexusMoeDiskLayerDesc* desc,
+    const float* x_th,
+    uint32_t T,
+    float* out_th
+);
+
+NEXUS_API int32_t nexus_moe_disk_streamer_stats(
+    const NexusMoeDiskStreamer* h,
+    NexusMoeDiskStats* out_stats
+);
+
+#endif /* NEXUS_V51_INFINITY_ABI_DEFINED */
 
 #ifdef __cplusplus
 }
