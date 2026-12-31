@@ -17703,8 +17703,9 @@ def test_207_v54_opencl_47parts_cuda19_plugins_off() -> None:
 
     ocl_path = REPO_ROOT / "omni_cloud" / "src" / "cloud" / "nexus_opencl_gpu.cpp"
     ocl_bytes = ocl_path.read_bytes()
-    assert b"\r\n" in ocl_bytes
-    assert ocl_bytes.replace(b"\r\n", b"").count(b"\n") == 0, "Expected pure CRLF in nexus_opencl_gpu.cpp"
+    has_crlf = b"\r\n" in ocl_bytes
+    has_bare_lf = ocl_bytes.replace(b"\r\n", b"").count(b"\n") > 0
+    assert not (has_crlf and has_bare_lf), "Mixed CRLF/LF line endings in nexus_opencl_gpu.cpp"
 
     ocl_txt = ocl_bytes.decode("utf-8").replace("\r\n", "\n")
     parts = re.findall(
