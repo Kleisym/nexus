@@ -1,0 +1,1719 @@
+"""NEXUS v53.0 HYPERION — Direct C++20 Native Streaming Chat Backend.
+
+Wraps `NativeStreamingRuntime` + `NativeTokenizer` + optional GPU V2 fused
+hooks (`NexusStreamGpuHooksV2C`) behind an async, thread-safe interface matching
+`nexus.api.server` (`generate_chat`, `generate_stream`, `stats`, `close`).
+
+Key features:
+  - Opens `.gguf`, `.safetensors`, `.safetensors.index.json`, or HF directories.
+  - Attaches fused GPU V2 offload hooks via `nexus_cloud` when available.
+  - Live multi-turn KV/SSM prefix reuse with two-tier `PrefixRadixStateVault`
+    (L1 RAM `NXSS0001` via `save_state_mem`/`load_state_mem`, Tier-0 O(1) KV
+    rewind via `rewind_to_pos`, and L2 disk `.nxss` persistence) plus
+    `HierarchicalDocumentMemory` compact BM25 document recall.
+  - Chunked prefill (`prefill_chunk_size=512` by default, override via
+    `NEXUS_PREFILL_CHUNK_SIZE`) passing NULL logits on non-final chunks to skip
+    intermediate RMSNorm / LM head work, with lock-free atomic cancellation.
+  - Finite-checked NumPy sampling (greedy, temperature, top_k, top_p, min_p,
+    repetition penalty) paired with `DegenerationGuard` and
+    `StreamingTokenSanitizer(16384)`.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, AsyncIterator, Mapping, Optional, Sequence
+
+import numpy as np
+
+from ..guard import (
+    DegenerationGuard,
+    NaNLogitsError,
+    StreamingTokenSanitizer,
+)
+from ..native_ffi import (
+    NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR,
+    NativeStreamingRuntime,
+    NativeTokenizer,
+    NexusCancelledError,
+    NexusCloudHandle,
+    _stream_gpu_stats_v2_to_dict,
+    cloud_available,
+    load_cloud_lib,
+    load_core_lib,
+)
+from .format_bridge import ResolvedModelSource, resolve_native_model_source
+from .prefix_vault import (
+    FirstReadDocumentIngestor,
+    HierarchicalDocumentMemory,
+    PrefixRadixStateVault,
+    common_prefix_len,
+)
+
+
+def _rt_has_callable(rt: Any, method_name: str, fn_attr: str | None = None) -> bool:
+    if fn_attr is not None and hasattr(rt, fn_attr):
+        return getattr(rt, fn_attr) is not None and callable(getattr(rt, method_name, None))
+    return callable(getattr(rt, method_name, None))
+
+
+def _rt_supports_prefill_chunk(rt: Any) -> bool:
+    return _rt_has_callable(rt, "prefill_chunk_f32", "_fn_prefill_chunk")
+
+
+def _rt_supports_forward_last(rt: Any) -> bool:
+    return _rt_has_callable(rt, "forward_last_f32", "_fn_forward_last")
+
+
+def _rt_supports_save_mem(rt: Any) -> bool:
+    return _rt_has_callable(rt, "save_state_mem", "_fn_save_state_mem")
+
+
+def _rt_supports_load_mem(rt: Any) -> bool:
+    return _rt_has_callable(rt, "load_state_mem", "_fn_load_state_mem")
+
+
+def _rt_supports_rewind(rt: Any) -> bool:
+    return _rt_has_callable(rt, "rewind_to_pos", "_fn_rewind_to_pos")
+
+
+def _rt_supports_save_file(rt: Any) -> bool:
+    return _rt_has_callable(rt, "save_state_file", "_fn_save_state_file")
+
+
+def _rt_supports_load_file(rt: Any) -> bool:
+    return _rt_has_callable(rt, "load_state_file", "_fn_load_state_file")
+
+
+_INSTRUCTION_ROLES = frozenset({"system", "developer", "tool"})
+_MIN_CHECKPOINT_TOKENS = 16
+
+
+def _flatten_content(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, Mapping):
+                txt = item.get("text")
+                if txt is not None:
+                    parts.append(str(txt))
+            elif item is not None:
+                parts.append(str(item))
+        return "\n".join(parts)
+    return str(content)
+
+
+def _normalize_stop_list(stop: str | Sequence[str] | None) -> tuple[str, ...]:
+    if stop is None:
+        return ()
+    if isinstance(stop, str):
+        return (stop,) if stop else ()
+    out = [str(s) for s in stop if s]
+    return tuple(out)
+
+
+def _resolve_model_kind(model_path: Path) -> tuple[str, Path]:
+    """Return `("gguf" | "safetensors", resolved_path)` for a model path."""
+    if model_path.is_dir():
+        idx_files = sorted(model_path.glob("*.safetensors.index.json"))
+        if idx_files:
+            return "safetensors", model_path
+        st_files = sorted(model_path.glob("*.safetensors"))
+        if st_files:
+            return "safetensors", model_path
+        gguf_files = sorted(model_path.glob("*.gguf"))
+        if gguf_files:
+            return "gguf", gguf_files[0]
+        return "safetensors", model_path
+    if model_path.suffix.lower() == ".gguf":
+        return "gguf", model_path
+    return "safetensors", model_path
+
+
+def _resolve_tokenizer_source(
+    model_path: Path,
+    model_kind: str,
+    resolved_model: Path,
+    tokenizer_path: str | os.PathLike[str] | None,
+) -> tuple[str, Path]:
+    if tokenizer_path is not None:
+        tp = Path(tokenizer_path)
+        if tp.suffix.lower() == ".gguf":
+            return "gguf", tp
+        return "hf_json", tp
+    if model_kind == "gguf":
+        return "gguf", resolved_model
+    base_dir = model_path if model_path.is_dir() else model_path.parent
+    tok_json = base_dir / "tokenizer.json"
+    if tok_json.is_file():
+        return "hf_json", tok_json
+    return "hf_json", base_dir
+
+
+def _load_jinja_template(model_dir: Path) -> Optional[str]:
+    jinja_file = model_dir / "chat_template.jinja"
+    if jinja_file.is_file():
+        try:
+            text = jinja_file.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        except OSError:
+            pass
+    cfg_file = model_dir / "tokenizer_config.json"
+    if cfg_file.is_file():
+        try:
+            raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        tmpl = raw.get("chat_template") if isinstance(raw, Mapping) else None
+        if isinstance(tmpl, str) and tmpl.strip():
+            return tmpl
+        if isinstance(tmpl, list):
+            for entry in tmpl:
+                if isinstance(entry, Mapping) and entry.get("name") == "default":
+                    cand = entry.get("template")
+                    if isinstance(cand, str) and cand.strip():
+                        return cand
+            for entry in tmpl:
+                if isinstance(entry, Mapping):
+                    cand = entry.get("template")
+                    if isinstance(cand, str) and cand.strip():
+                        return cand
+    return None
+
+
+def _compile_chat_template(template: Optional[str]) -> Any:
+    if not template:
+        return None
+    try:
+        from jinja2.sandbox import ImmutableSandboxedEnvironment  # type: ignore[import-not-found]
+
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+        return env.from_string(template)
+    except Exception:
+        return None
+
+
+def _sample_next_token(
+    logits: np.ndarray,
+    *,
+    temperature: float = 0.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    min_p: float = 0.0,
+    repetition_penalty: float = 1.0,
+    seen_tokens: Sequence[int] = (),
+    rng: Optional[np.random.Generator] = None,
+) -> int:
+    arr = np.asarray(logits, dtype=np.float32).ravel()
+    if arr.size == 0:
+        raise NaNLogitsError("Logits vector is empty")
+    if not bool(np.all(np.isfinite(arr))):
+        bad = int(arr.size - int(np.count_nonzero(np.isfinite(arr))))
+        raise NaNLogitsError(f"Detected {bad} non-finite logit value(s)")
+
+    work = arr.astype(np.float64, copy=True)
+    pen = float(repetition_penalty)
+    if pen > 0.0 and pen != 1.0 and seen_tokens:
+        uniq = np.unique(np.asarray(seen_tokens, dtype=np.int64))
+        valid = uniq[(uniq >= 0) & (uniq < work.size)]
+        if valid.size > 0:
+            vals = work[valid]
+            work[valid] = np.where(vals > 0.0, vals / pen, vals * pen)
+
+    temp = float(temperature)
+    if temp <= 0.0:
+        return int(np.argmax(work))
+
+    scaled = work / temp
+    n = scaled.size
+    k = int(top_k)
+    if 0 < k < n:
+        cand_idx = np.argpartition(scaled, n - k)[n - k :]
+        cand_logits = scaled[cand_idx]
+    else:
+        cand_idx = np.arange(n, dtype=np.int64)
+        cand_logits = scaled
+
+    max_l = float(np.max(cand_logits))
+    exp_l = np.exp(cand_logits - max_l)
+    denom = float(np.sum(exp_l))
+    if not np.isfinite(denom) or denom <= 0.0:
+        return int(np.argmax(work))
+    probs = exp_l / denom
+
+    tp = float(top_p)
+    mp = float(min_p)
+    if (0.0 < tp < 1.0) or (0.0 < mp < 1.0):
+        order = np.argsort(probs)[::-1]
+        cand_idx = cand_idx[order]
+        probs = probs[order]
+        if 0.0 < mp < 1.0:
+            thresh = mp * float(probs[0])
+            keep = probs >= thresh
+            if not bool(keep[0]):
+                keep[0] = True
+            cand_idx = cand_idx[keep]
+            probs = probs[keep]
+        if 0.0 < tp < 1.0:
+            csum = np.cumsum(probs)
+            cut = int(np.searchsorted(csum, tp, side="left")) + 1
+            cut = max(1, min(cut, probs.size))
+            cand_idx = cand_idx[:cut]
+            probs = probs[:cut]
+        psum = float(np.sum(probs))
+        if not np.isfinite(psum) or psum <= 0.0:
+            return int(cand_idx[0])
+        probs = probs / psum
+
+    gen = rng if rng is not None else np.random.default_rng()
+    draw = int(gen.choice(cand_idx.size, p=probs))
+    return int(cand_idx[draw])
+
+
+def _parse_use_gpu(use_gpu: str | bool) -> tuple[bool, bool]:
+    """Return `(attempt_gpu, required_gpu)`."""
+    if isinstance(use_gpu, bool):
+        return use_gpu, use_gpu
+    norm = str(use_gpu).strip().lower()
+    if norm in ("auto", ""):
+        return True, False
+    if norm in ("true", "1", "yes", "on", "gpu"):
+        return True, True
+    if norm in ("false", "0", "no", "off", "cpu", "none"):
+        return False, False
+    raise ValueError(f"Invalid use_gpu value: {use_gpu!r} (expected 'auto', True, or False)")
+
+
+def _longest_suffix_prefix_len(text: str, stops: Sequence[str]) -> int:
+    best = 0
+    for s in stops:
+        max_k = min(len(text), len(s) - 1)
+        for k in range(max_k, best, -1):
+            if text.endswith(s[:k]):
+                best = k
+                break
+    return best
+
+
+class _IncrementalTokenDecoder:
+    """Buffers split multi-byte UTF-8 token sequences while keeping O(1) steady-state decode."""
+
+    def __init__(self, tokenizer: NativeTokenizer) -> None:
+        self._tok = tokenizer
+        self._pending_ids: list[int] = []
+
+    def push(self, token_id: int) -> str:
+        self._pending_ids.append(int(token_id))
+        piece = self._tok.decode(self._pending_ids, skip_special=False)
+        if "\ufffd" in piece and len(self._pending_ids) < 6:
+            return ""
+        self._pending_ids.clear()
+        return piece
+
+    def flush(self) -> str:
+        if not self._pending_ids:
+            return ""
+        piece = self._tok.decode(self._pending_ids, skip_special=False)
+        self._pending_ids.clear()
+        return piece
+
+
+class NativeStreamingBackend:
+    """Async, thread-safe C++20 native streaming chat backend (`native_streaming_cpp20`)."""
+
+    def __init__(
+        self,
+        model_path: str | os.PathLike[str],
+        *,
+        tokenizer_path: str | os.PathLike[str] | None = None,
+        ram_budget_mb: int = 0,
+        vram_budget_mb: int = 0,
+        stream_vram_cap_mb: int = 256,
+        use_gpu: str | bool = "auto",
+        gpu_endpoint: str = "gpu://opencl:0",
+        max_seq_len: int = 4096,
+        ring_slots: int = 2,
+        prefill_chunk_size: int | None = None,
+        snapshot_dir: str | os.PathLike[str] | None = None,
+        prefix_ram_mb: float = 256.0,
+        max_disk_mb: float = 1024.0,
+        doc_storage_dir: str | os.PathLike[str] | None = None,
+        kv_mode: int = 0,
+        kv_codec_mode: int = 0,
+        kv_ram_cache_mb: int = 0,
+        kv_disk_dir: str | os.PathLike[str] | None = None,
+        pinned_hot_layers: int = 0,
+        head_tile_rows: int = 0,
+        enable_ngram_draft: bool = True,
+        eos_token_ids: Sequence[int] | None = None,
+        stop_strings: Sequence[str] | None = None,
+        use_guard: bool = True,
+        use_sanitizer: bool = True,
+        sanitizer_max_buffer_chars: int = 16384,
+        max_disk_snapshots: int = 32,
+        format_cache_dir: str | os.PathLike[str] | None = None,
+        first_read_max_tokens: int | None = None,
+    ) -> None:
+        self._closed = False
+        self._thread_lock = threading.Lock()
+        self._async_lock: Optional[asyncio.Lock] = None
+        self._async_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+        self.model_path = Path(model_path)
+        self.ram_budget_mb = max(0, int(ram_budget_mb))
+        self.vram_budget_mb = max(0, int(vram_budget_mb))
+        self.stream_vram_cap_mb = max(0, int(stream_vram_cap_mb))
+        self.max_seq_len = max(1, int(max_seq_len))
+        if prefill_chunk_size is None:
+            env_cs = os.environ.get("NEXUS_PREFILL_CHUNK_SIZE", "512").strip()
+            try:
+                raw_cs = int(env_cs) if env_cs else 512
+            except ValueError:
+                raw_cs = 512
+        else:
+            raw_cs = int(prefill_chunk_size)
+        if first_read_max_tokens is None:
+            env_fr = os.environ.get("NEXUS_FIRST_READ_MAX_TOKENS", "0").strip()
+            try:
+                self.first_read_max_tokens = max(0, int(env_fr) if env_fr else 0)
+            except ValueError:
+                self.first_read_max_tokens = 0
+        else:
+            self.first_read_max_tokens = max(0, int(first_read_max_tokens))
+        self.prefill_chunk_size = max(1, min(self.max_seq_len, raw_cs))
+        self.kv_mode = int(kv_mode)
+        self.kv_disk_dir = str(kv_disk_dir) if kv_disk_dir is not None else None
+        self.snapshot_dir: Optional[Path] = Path(snapshot_dir) if snapshot_dir is not None else None
+        self._max_disk_snapshots = max(1, int(max_disk_snapshots))
+        self._default_stops = _normalize_stop_list(stop_strings)
+        self.use_guard = bool(use_guard)
+        self.use_sanitizer = bool(use_sanitizer)
+        self.sanitizer_max_buffer_chars = max(16, int(sanitizer_max_buffer_chars))
+
+        self.has_degeneration_guard = self.use_guard
+        self.degeneration_guard: Optional[DegenerationGuard] = (
+            DegenerationGuard(recovery="stop") if self.use_guard else None
+        )
+
+        # Telemetry and prefix cache state
+        self._live_token_ids: list[int] = []
+        self._last_logits: Optional[np.ndarray] = None
+        self._live_hits: int = 0
+        self._disk_hits: int = 0
+        self._misses: int = 0
+        self._tokens_generated_total: int = 0
+        self._requests_total: int = 0
+        self._prefill_cancellations_total: int = 0
+        self._active_cancel_event: Optional[threading.Event] = None
+        self._last_ttft_ms: float = 0.0
+        self._last_tok_per_s: float = 0.0
+
+        self._gpu_v2_attached: bool = False
+        self._gpu_v1_attached: bool = False
+        self._uma_zero_copy: bool = False
+        self._gpu_flags: int = 0
+        self._min_gpu_m: int = 1
+        self._cloud: Optional[NexusCloudHandle] = None
+        self._rt: Optional[NativeStreamingRuntime] = None
+        self._tok: Optional[NativeTokenizer] = None
+
+        # Ensure native core library is probed before opening.
+        load_core_lib()
+
+        attempt_gpu, required_gpu = _parse_use_gpu(use_gpu)
+        resolved: ResolvedModelSource = resolve_native_model_source(
+            self.model_path,
+            cache_dir=format_cache_dir,
+        )
+        self._source_format: str = str(resolved.source_format)
+        self._native_format: str = str(resolved.native_format)
+        self._format_from_cache: bool = bool(resolved.from_cache)
+        model_kind = resolved.native_format
+        resolved_model = resolved.native_path
+        if tokenizer_path is not None:
+            tok_kind, tok_src = _resolve_tokenizer_source(
+                self.model_path, model_kind, resolved_model, tokenizer_path
+            )
+        elif model_kind == "gguf":
+            tok_kind, tok_src = "gguf", resolved_model
+        elif resolved.tokenizer_path is not None:
+            tok_kind, tok_src = "hf_json", resolved.tokenizer_path
+        else:
+            tok_kind, tok_src = _resolve_tokenizer_source(
+                self.model_path, model_kind, resolved_model, None
+            )
+        model_dir = self.model_path if self.model_path.is_dir() else self.model_path.parent
+
+        try:
+            open_kwargs: dict[str, Any] = {
+                "max_seq_len": self.max_seq_len,
+                "ring_slots": max(1, int(ring_slots)),
+                "kv_mode": self.kv_mode,
+                "kv_codec_mode": int(kv_codec_mode),
+                "ram_budget_bytes": self.ram_budget_mb * 1024 * 1024,
+                "kv_ram_cache_bytes": max(0, int(kv_ram_cache_mb)) * 1024 * 1024,
+                "kv_disk_dir": self.kv_disk_dir,
+                "pinned_hot_layers": max(0, int(pinned_hot_layers)),
+                "head_tile_rows": max(0, int(head_tile_rows)),
+                "enable_ngram_draft": bool(enable_ngram_draft),
+            }
+            if model_kind == "gguf":
+                self._rt = NativeStreamingRuntime.open_gguf(resolved_model, **open_kwargs)
+            else:
+                self._rt = NativeStreamingRuntime.open_safetensors(resolved_model, **open_kwargs)
+
+            if tok_kind == "gguf":
+                self._tok = NativeTokenizer.from_gguf(tok_src)
+            else:
+                self._tok = NativeTokenizer.load_hf_json(tok_src)
+
+            if attempt_gpu:
+                self._try_attach_gpu(
+                    endpoint=gpu_endpoint,
+                    vram_budget_bytes=self.vram_budget_mb * 1024 * 1024,
+                    stream_vram_cap_bytes=self.stream_vram_cap_mb * 1024 * 1024,
+                    required=required_gpu,
+                )
+        except Exception:
+            self.close()
+            raise
+
+        specials = self._tok.special_ids() if self._tok is not None else {}
+        eos_set: set[int] = set()
+        if eos_token_ids is not None:
+            eos_set.update(int(x) for x in eos_token_ids if int(x) >= 0)
+        elif int(specials.get("eos_id", -1)) >= 0:
+            eos_set.add(int(specials["eos_id"]))
+        for marker in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>"):
+            try:
+                ids = self._tok.encode(marker, add_bos=False, add_eos=False) if self._tok is not None else []
+                if len(ids) == 1 and ids[0] >= 0:
+                    eos_set.add(int(ids[0]))
+            except Exception:
+                pass
+        self._eos_token_ids: frozenset[int] = frozenset(eos_set)
+        self._bos_token_id: int = int(specials.get("bos_id", -1))
+
+        self._jinja_tmpl = _compile_chat_template(_load_jinja_template(model_dir))
+        self._has_chatml: bool = self._detect_chatml()
+
+        self._prefix_vault = PrefixRadixStateVault(
+            max_ram_mb=prefix_ram_mb,
+            max_disk_mb=max_disk_mb,
+            disk_dir=self.snapshot_dir,
+            block_size=64,
+        )
+        self._doc_memory = HierarchicalDocumentMemory(storage_dir=doc_storage_dir)
+        self._first_read = FirstReadDocumentIngestor(self._doc_memory)
+
+    def _detect_chatml(self) -> bool:
+        if self._tok is None:
+            return False
+        try:
+            a = self._tok.encode("<|im_start|>", add_bos=False, add_eos=False)
+            b = self._tok.encode("<|im_end|>", add_bos=False, add_eos=False)
+            return len(a) == 1 and len(b) == 1 and a[0] != b[0]
+        except Exception:
+            return False
+
+    def _try_attach_gpu(
+        self,
+        *,
+        endpoint: str,
+        vram_budget_bytes: int,
+        stream_vram_cap_bytes: int,
+        required: bool,
+    ) -> None:
+        if self._rt is None:
+            return
+        if not cloud_available and load_cloud_lib() is None:
+            if required:
+                raise RuntimeError("GPU offload requested but nexus_cloud library is unavailable")
+            return
+        cloud: Optional[NexusCloudHandle] = None
+        try:
+            cloud = NexusCloudHandle(endpoints=endpoint)
+            hooks_v2 = cloud.fill_stream_gpu_hooks_v2(vram_budget_bytes, stream_vram_cap_bytes)
+            if hooks_v2 is not None and self._rt._fn_attach_gpu_v2 is not None:
+                self._rt.attach_gpu_v2(hooks_v2, cloud_owner=cloud)
+                self._cloud = cloud
+                self._gpu_v2_attached = True
+                self._gpu_flags = int(hooks_v2.flags)
+                self._uma_zero_copy = bool(
+                    self._gpu_flags & NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR
+                )
+                self._min_gpu_m = max(1, int(hooks_v2.min_gpu_m))
+                return
+            hooks_v1 = cloud.fill_stream_gpu_hooks(vram_budget_bytes, stream_vram_cap_bytes)
+            if hooks_v1 is not None and self._rt._fn_attach_gpu is not None:
+                self._rt.attach_gpu(hooks_v1, cloud_owner=cloud)
+                self._cloud = cloud
+                self._gpu_v1_attached = True
+                return
+            cloud.close()
+            if required:
+                raise RuntimeError(f"GPU offload hooks unavailable for endpoint {endpoint!r}")
+        except Exception:
+            if cloud is not None:
+                try:
+                    cloud.close()
+                except Exception:
+                    pass
+            if required:
+                raise
+
+    def _get_async_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._async_lock is None or self._async_lock_loop is not loop:
+            self._async_lock = asyncio.Lock()
+            self._async_lock_loop = loop
+        return self._async_lock
+
+    def cancel_active(self) -> None:
+        """Lock-free cancellation hook for aborting an in-flight prefill/decode."""
+        ev = self._active_cancel_event
+        if ev is not None:
+            ev.set()
+        rt = self._rt
+        if rt is not None:
+            try:
+                rt.set_cancel(True)
+            except Exception:
+                pass
+
+    def format_messages(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        add_generation_prompt: bool = True,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        enable_thinking: bool | None = None,
+    ) -> str:
+        norm_msgs = [
+            {"role": str(m.get("role", "user")), "content": _flatten_content(m.get("content", ""))}
+            for m in messages
+        ]
+        if self._jinja_tmpl is not None:
+            render_kw: dict[str, Any] = {
+                "messages": norm_msgs,
+                "add_generation_prompt": bool(add_generation_prompt),
+            }
+            if tools is not None:
+                render_kw["tools"] = list(tools)
+            if enable_thinking is not None:
+                render_kw["enable_thinking"] = bool(enable_thinking)
+            try:
+                return str(self._jinja_tmpl.render(**render_kw))
+            except TypeError:
+                try:
+                    return str(
+                        self._jinja_tmpl.render(
+                            messages=norm_msgs,
+                            add_generation_prompt=bool(add_generation_prompt),
+                        )
+                    )
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        if self._has_chatml:
+            parts = [f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in norm_msgs]
+            if add_generation_prompt:
+                parts.append("<|im_start|>assistant\n")
+            return "".join(parts)
+        parts = [f"{m['role']}: {m['content']}\n" for m in norm_msgs]
+        if add_generation_prompt:
+            parts.append("assistant: ")
+        return "".join(parts)
+
+    def encode(self, text: str, *, add_bos: bool = False, add_eos: bool = False) -> list[int]:
+        if self._closed or self._tok is None:
+            raise RuntimeError("NativeStreamingBackend is closed")
+        return self._tok.encode(text, add_bos=add_bos, add_eos=add_eos)
+
+    def _checkpoint_live_state_locked(self, *, label: str = "") -> bool:
+        if self._closed or self._rt is None or not self._live_token_ids:
+            return False
+        if self._prefix_vault.has_exact(self._live_token_ids):
+            return False
+        rt = self._rt
+        if _rt_supports_save_mem(rt):
+            try:
+                blob = rt.save_state_mem()
+                if blob:
+                    return self._prefix_vault.put_snapshot(self._live_token_ids, blob, label=label)
+            except Exception:
+                pass
+        if self.snapshot_dir is not None and _rt_supports_save_file(rt):
+            try:
+                self.snapshot_dir.mkdir(parents=True, exist_ok=True)
+                _toks, _bc, _bd, key = self._prefix_vault._entry_identity(self._live_token_ids)
+                fpath = self.snapshot_dir / f"{key}.nxss"
+                tmp_path = self.snapshot_dir / f".{key}.{os.getpid()}.{threading.get_ident()}.tmp"
+                try:
+                    rt.save_state_file(tmp_path)
+                    os.replace(tmp_path, fpath)
+                except Exception:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    return False
+                return self._prefix_vault.put_disk_entry(self._live_token_ids, fpath, label=label)
+            except Exception:
+                return False
+        return False
+
+    def _restore_vault_entry_locked(
+        self,
+        vault_len: int,
+        vault_tier: str,
+        vault_payload: bytes | Path | None,
+        prompt_ids: Sequence[int],
+    ) -> bool:
+        if self._rt is None or vault_len <= 0 or vault_payload is None:
+            return False
+        rt = self._rt
+        t_restore = time.perf_counter()
+        try:
+            if vault_tier == "tier1_ram" and isinstance(vault_payload, (bytes, bytearray, memoryview)):
+                if not _rt_supports_load_mem(rt):
+                    return False
+                rt.load_state_mem(vault_payload)
+            elif vault_tier == "tier2_disk" and isinstance(vault_payload, Path):
+                if _rt_supports_load_file(rt):
+                    rt.load_state_file(str(vault_payload))
+                elif _rt_supports_load_mem(rt):
+                    rt.load_state_mem(vault_payload.read_bytes())
+                else:
+                    return False
+                self._disk_hits += 1
+            else:
+                return False
+        except Exception:
+            return False
+        elapsed_ms = (time.perf_counter() - t_restore) * 1000.0
+        self._live_token_ids = list(prompt_ids[:vault_len])
+        self._last_logits = None
+        self._prefix_vault.record_restore(vault_tier, vault_len, elapsed_ms)
+        return True
+
+    def _forward_chunked_no_logits_locked(
+        self,
+        tokens: Sequence[int],
+        pos_start: int,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        assert self._rt is not None
+        rt = self._rt
+        total = len(tokens)
+        if total == 0:
+            return
+        if _rt_supports_prefill_chunk(rt):
+            offset = 0
+            while offset < total:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise NexusCancelledError("prefill cancelled before chunk")
+                end = min(total, offset + self.prefill_chunk_size)
+                chunk = tokens[offset:end]
+                rt.prefill_chunk_f32(
+                    chunk,
+                    pos_start=pos_start + offset,
+                    update_kv=True,
+                    return_logits=False,
+                )
+                self._live_token_ids.extend(int(t) for t in chunk)
+                offset = end
+            return
+        if cancel_event is not None and cancel_event.is_set():
+            raise NexusCancelledError("prefill cancelled before forward_last")
+        if _rt_supports_forward_last(rt):
+            rt.forward_last_f32(tokens, pos_start=pos_start)
+            self._live_token_ids.extend(int(t) for t in tokens)
+            return
+        rt.forward_f32(tokens, update_kv=True)
+        self._live_token_ids.extend(int(t) for t in tokens)
+
+    def _forward_chunked_locked(
+        self,
+        tokens: Sequence[int],
+        pos_start: int,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> np.ndarray:
+        assert self._rt is not None
+        rt = self._rt
+        total = len(tokens)
+        if total == 0:
+            raise ValueError("Cannot prefill empty token slice")
+        if _rt_supports_prefill_chunk(rt):
+            offset = 0
+            last_logits: Optional[np.ndarray] = None
+            while offset < total:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise NexusCancelledError("prefill cancelled before chunk")
+                end = min(total, offset + self.prefill_chunk_size)
+                chunk = tokens[offset:end]
+                is_final = end == total
+                res = rt.prefill_chunk_f32(
+                    chunk,
+                    pos_start=pos_start + offset,
+                    update_kv=True,
+                    return_logits=is_final,
+                )
+                self._live_token_ids.extend(int(t) for t in chunk)
+                if is_final:
+                    last_logits = res
+                offset = end
+            assert last_logits is not None
+            return last_logits
+        if cancel_event is not None and cancel_event.is_set():
+            raise NexusCancelledError("prefill cancelled before forward_last")
+        if _rt_supports_forward_last(rt):
+            last_logits = rt.forward_last_f32(tokens, pos_start=pos_start)
+            self._live_token_ids.extend(int(t) for t in tokens)
+            return last_logits
+        logits_2d = rt.forward_f32(tokens, update_kv=True)
+        self._live_token_ids.extend(int(t) for t in tokens)
+        return np.ascontiguousarray(logits_2d[-1], dtype=np.float32)
+
+    def _prefill_tail_with_checkpoints_locked(
+        self,
+        prompt_ids: Sequence[int],
+        *,
+        pos_start: int,
+        instruction_prefix_len: int = 0,
+        checkpoint_boundaries: Sequence[tuple[int, str]] = (),
+        cancel_event: Optional[threading.Event] = None,
+    ) -> np.ndarray:
+        total = len(prompt_ids)
+        merged: dict[int, str] = {}
+        if _MIN_CHECKPOINT_TOKENS <= instruction_prefix_len < total:
+            merged[int(instruction_prefix_len)] = "instruction_prefix"
+        for b_pos, b_label in checkpoint_boundaries:
+            bp = int(b_pos)
+            if _MIN_CHECKPOINT_TOKENS <= bp < total:
+                merged[bp] = str(b_label)
+        for b_pos in sorted(merged.keys()):
+            if pos_start < b_pos < total:
+                self._forward_chunked_no_logits_locked(
+                    prompt_ids[pos_start:b_pos],
+                    pos_start,
+                    cancel_event=cancel_event,
+                )
+                if cancel_event is None or not cancel_event.is_set():
+                    self._checkpoint_live_state_locked(label=merged[b_pos])
+                pos_start = b_pos
+        return self._forward_chunked_locked(
+            prompt_ids[pos_start:],
+            pos_start,
+            cancel_event=cancel_event,
+        )
+
+    def _forward_one_locked(self, token_id: int, pos: int) -> np.ndarray:
+        assert self._rt is not None
+        rt = self._rt
+        tok_list = [int(token_id)]
+        if _rt_supports_forward_last(rt):
+            logits = rt.forward_last_f32(tok_list, pos_start=pos)
+        elif _rt_supports_prefill_chunk(rt):
+            logits = rt.prefill_chunk_f32(tok_list, pos_start=pos, update_kv=True, return_logits=True)
+            assert logits is not None
+        else:
+            logits = np.ascontiguousarray(rt.forward_f32(tok_list, update_kv=True)[-1], dtype=np.float32)
+        self._live_token_ids.append(int(token_id))
+        self._last_logits = logits
+        return logits
+
+    def _prefill_with_recall(
+        self,
+        prompt_ids: list[int],
+        *,
+        instruction_prefix_len: int = 0,
+        checkpoint_boundaries: Sequence[tuple[int, str]] = (),
+        cancel_event: Optional[threading.Event] = None,
+    ) -> np.ndarray:
+        with self._thread_lock:
+            if self._closed or self._rt is None:
+                raise RuntimeError("NativeStreamingBackend is closed")
+            if not prompt_ids:
+                raise ValueError("Prompt tokenized to empty sequence")
+            if len(prompt_ids) > self.max_seq_len:
+                raise ValueError(
+                    f"Prompt length {len(prompt_ids)} exceeds max_seq_len {self.max_seq_len}"
+                )
+
+            rt = self._rt
+            if cancel_event is not None and cancel_event.is_set():
+                self._prefill_cancellations_total += 1
+                raise NexusCancelledError("prefill cancelled before start")
+            rt.set_cancel(False)
+
+            live = self._live_token_ids
+            live_len = len(live)
+            p_len = len(prompt_ids)
+            has_near_pre_gen = any(
+                lbl == "pre_generation" and 0 <= (p_len - int(bp)) <= 32
+                for bp, lbl in checkpoint_boundaries
+            )
+            try:
+                # 1. Tier 0 Live Extend (0.0 ms restore).
+                if live_len > 0 and p_len >= live_len and prompt_ids[:live_len] == live:
+                    if p_len == live_len and self._last_logits is not None:
+                        self._live_hits += 1
+                        self._prefix_vault.record_tier0_live(live_len)
+                        return self._last_logits.copy()
+                    if p_len > live_len:
+                        self._live_hits += 1
+                        self._prefix_vault.record_tier0_live(live_len)
+                        logits = self._prefill_tail_with_checkpoints_locked(
+                            prompt_ids,
+                            pos_start=live_len,
+                            instruction_prefix_len=instruction_prefix_len,
+                            checkpoint_boundaries=checkpoint_boundaries,
+                            cancel_event=cancel_event,
+                        )
+                        self._last_logits = logits
+                        if p_len >= _MIN_CHECKPOINT_TOKENS and not has_near_pre_gen:
+                            self._checkpoint_live_state_locked(label="prompt_end")
+                        return logits.copy()
+                    if p_len == live_len and p_len > 1 and _rt_supports_rewind(rt):
+                        try:
+                            rc_rw = int(rt.rewind_to_pos(p_len - 1))
+                        except Exception:
+                            rc_rw = 0
+                        if rc_rw == 1:
+                            self._live_token_ids = list(prompt_ids[: p_len - 1])
+                            self._last_logits = None
+                            self._live_hits += 1
+                            self._prefix_vault.record_tier0_rewind(p_len - 1)
+                            logits = self._forward_chunked_locked(
+                                prompt_ids[p_len - 1 :],
+                                p_len - 1,
+                                cancel_event=cancel_event,
+                            )
+                            self._last_logits = logits
+                            if p_len >= _MIN_CHECKPOINT_TOKENS and not has_near_pre_gen:
+                                self._checkpoint_live_state_locked(label="prompt_end")
+                            return logits.copy()
+
+                # 2. Tier 1 / Tier 2 PrefixRadixStateVault lookup.
+                vault_len, vault_tier, vault_payload = self._prefix_vault.lookup_longest_prefix(prompt_ids)
+                restored = False
+
+                # 3. Tier 0 O(1) Live KV Rewind when live LCP beats or matches vault hit.
+                lcp = common_prefix_len(live, prompt_ids)
+                rewind_pos = lcp if lcp < p_len else max(0, p_len - 1)
+                can_rewind = (
+                    rewind_pos > 0
+                    and ((lcp == p_len and p_len >= 2) or lcp >= 16 or (lcp > vault_len and lcp >= 8))
+                    and lcp >= vault_len
+                    and _rt_supports_rewind(rt)
+                )
+                if can_rewind:
+                    try:
+                        rc_rw = int(rt.rewind_to_pos(rewind_pos))
+                    except Exception:
+                        rc_rw = 0
+                    if rc_rw == 1:
+                        self._live_token_ids = list(prompt_ids[:rewind_pos])
+                        self._last_logits = None
+                        self._live_hits += 1
+                        self._prefix_vault.record_tier0_rewind(rewind_pos)
+                        restored = True
+
+                # 4. Tier 1 RAM / Tier 2 Disk snapshot restore.
+                if not restored and vault_len > 0 and vault_payload is not None:
+                    if vault_len < p_len:
+                        restored = self._restore_vault_entry_locked(
+                            vault_len, vault_tier, vault_payload, prompt_ids
+                        )
+                    elif p_len > 1:
+                        if _rt_supports_rewind(rt):
+                            t_restore = time.perf_counter()
+                            try:
+                                if vault_tier == "tier1_ram" and isinstance(vault_payload, (bytes, bytearray, memoryview)) and _rt_supports_load_mem(rt):
+                                    rt.load_state_mem(vault_payload)
+                                    loaded_ok = True
+                                elif vault_tier == "tier2_disk" and isinstance(vault_payload, Path):
+                                    if _rt_supports_load_file(rt):
+                                        rt.load_state_file(str(vault_payload))
+                                        loaded_ok = True
+                                    elif _rt_supports_load_mem(rt):
+                                        rt.load_state_mem(vault_payload.read_bytes())
+                                        loaded_ok = True
+                                    else:
+                                        loaded_ok = False
+                                else:
+                                    loaded_ok = False
+                                if loaded_ok and int(rt.rewind_to_pos(p_len - 1)) == 1:
+                                    elapsed_ms = (time.perf_counter() - t_restore) * 1000.0
+                                    self._live_token_ids = list(prompt_ids[: p_len - 1])
+                                    self._last_logits = None
+                                    if vault_tier == "tier2_disk":
+                                        self._disk_hits += 1
+                                    self._prefix_vault.record_restore(vault_tier, p_len - 1, elapsed_ms)
+                                    restored = True
+                            except Exception:
+                                restored = False
+                        if not restored:
+                            s_len, s_tier, s_payload = self._prefix_vault.lookup_longest_prefix(
+                                prompt_ids[:-1]
+                            )
+                            if 0 < s_len < p_len and s_payload is not None:
+                                restored = self._restore_vault_entry_locked(
+                                    s_len, s_tier, s_payload, prompt_ids
+                                )
+
+                # 5. Full prefill on miss.
+                if not restored:
+                    self._misses += 1
+                    self._prefix_vault.record_miss()
+                    rt.reset()
+                    self._live_token_ids = []
+                    self._last_logits = None
+
+                pos_start = len(self._live_token_ids)
+                logits = self._prefill_tail_with_checkpoints_locked(
+                    prompt_ids,
+                    pos_start=pos_start,
+                    instruction_prefix_len=instruction_prefix_len,
+                    checkpoint_boundaries=checkpoint_boundaries,
+                    cancel_event=cancel_event,
+                )
+                self._last_logits = logits
+                if p_len >= _MIN_CHECKPOINT_TOKENS and not has_near_pre_gen:
+                    self._checkpoint_live_state_locked(label="prompt_end")
+                return logits.copy()
+            except NexusCancelledError:
+                self._prefill_cancellations_total += 1
+                self._live_token_ids = []
+                self._last_logits = None
+                try:
+                    rt.set_cancel(False)
+                    rt.reset()
+                except Exception:
+                    pass
+                raise
+            except Exception:
+                self._live_token_ids = []
+                self._last_logits = None
+                try:
+                    rt.set_cancel(False)
+                    rt.reset()
+                except Exception:
+                    pass
+                raise
+
+    def _prefill_sync(self, prompt_ids: list[int], instruction_prefix_len: int = 0) -> np.ndarray:
+        return self._prefill_with_recall(prompt_ids, instruction_prefix_len=instruction_prefix_len)
+
+    def _step_decode_sync(self, token_id: int) -> np.ndarray:
+        with self._thread_lock:
+            if self._closed or self._rt is None:
+                raise RuntimeError("NativeStreamingBackend is closed")
+            pos = len(self._live_token_ids)
+            try:
+                return self._forward_one_locked(token_id, pos).copy()
+            except Exception:
+                self._live_token_ids = []
+                self._last_logits = None
+                try:
+                    self._rt.reset()
+                except Exception:
+                    pass
+                raise
+
+    def _prepare_prompt_ids(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        enable_thinking: bool | None = None,
+    ) -> list[int]:
+        prompt_text = self.format_messages(
+            messages,
+            add_generation_prompt=True,
+            tools=tools,
+            enable_thinking=enable_thinking,
+        )
+        add_bos = self._bos_token_id >= 0 and not prompt_text.startswith("<|")
+        ids = self.encode(prompt_text, add_bos=add_bos, add_eos=False)
+        if not ids and self._bos_token_id >= 0:
+            ids = [self._bos_token_id]
+        return ids
+
+    def _detect_stable_boundaries(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        prompt_ids: Sequence[int],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        enable_thinking: bool | None = None,
+    ) -> list[tuple[int, str]]:
+        """Detect stable checkpoint offsets immune to `<think>` / generation-prompt drift."""
+        boundaries: list[tuple[int, str]] = []
+        p_len = len(prompt_ids)
+        last_pos = 0
+
+        def _encode_prefix_lcp(sub_msgs: Sequence[Mapping[str, Any]]) -> int:
+            txt = self.format_messages(
+                sub_msgs,
+                add_generation_prompt=False,
+                tools=tools,
+                enable_thinking=enable_thinking,
+            )
+            add_bos = self._bos_token_id >= 0 and not txt.startswith("<|")
+            cand = self.encode(txt, add_bos=add_bos, add_eos=False)
+            return common_prefix_len(cand, prompt_ids)
+
+        lead: list[Mapping[str, Any]] = []
+        for m in messages:
+            role = str(m.get("role", "")).strip().lower()
+            has_tools = bool(m.get("tools"))
+            if role in _INSTRUCTION_ROLES or has_tools:
+                lead.append(m)
+            else:
+                break
+        if 0 < len(lead) < len(messages):
+            n_sys = _encode_prefix_lcp(lead)
+            if _MIN_CHECKPOINT_TOKENS <= n_sys < p_len:
+                boundaries.append((n_sys, "system_tools"))
+                last_pos = n_sys
+
+        if len(messages) >= 3:
+            n_hist = _encode_prefix_lcp(messages[:-1])
+            if _MIN_CHECKPOINT_TOKENS <= n_hist < p_len and n_hist > last_pos:
+                boundaries.append((n_hist, "history_prefix"))
+                last_pos = n_hist
+
+        n_pre = _encode_prefix_lcp(messages)
+        if _MIN_CHECKPOINT_TOKENS <= n_pre < p_len and n_pre > last_pos:
+            boundaries.append((n_pre, "pre_generation"))
+
+        return boundaries
+
+    def _detect_instruction_prefix_ids(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        prompt_ids: Sequence[int],
+    ) -> list[int]:
+        lead: list[Mapping[str, Any]] = []
+        for m in messages:
+            role = str(m.get("role", "")).strip().lower()
+            has_tools = bool(m.get("tools"))
+            if role in _INSTRUCTION_ROLES or has_tools:
+                lead.append(m)
+            else:
+                break
+        if not lead or len(lead) >= len(messages):
+            return []
+        inst_text = self.format_messages(lead, add_generation_prompt=False)
+        add_bos = self._bos_token_id >= 0 and not inst_text.startswith("<|")
+        inst_ids = self.encode(inst_text, add_bos=add_bos, add_eos=False)
+        n = len(inst_ids)
+        if 0 < n < len(prompt_ids) and list(prompt_ids[:n]) == inst_ids:
+            return inst_ids
+        return []
+
+    def _prepare_prompt_and_boundary(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        enable_thinking: bool | None = None,
+    ) -> tuple[list[int], list[tuple[int, str]]]:
+        eff_msgs: Sequence[Mapping[str, Any]] = messages
+        if self.first_read_max_tokens > 0:
+            eff_msgs, _fr = self._first_read.condense_messages(
+                messages,
+                threshold_tokens=max(self.first_read_max_tokens, int(self.first_read_max_tokens * 1.5)),
+                target_tokens=self.first_read_max_tokens,
+            )
+        prompt_ids = self._prepare_prompt_ids(
+            eff_msgs,
+            tools=tools,
+            enable_thinking=enable_thinking,
+        )
+        boundaries = self._detect_stable_boundaries(
+            eff_msgs,
+            prompt_ids,
+            tools=tools,
+            enable_thinking=enable_thinking,
+        )
+        return prompt_ids, boundaries
+
+    def ingest_large_document(
+        self,
+        text: str,
+        query: str = "",
+        *,
+        doc_id: str | None = None,
+        target_tokens: int = 900,
+    ) -> dict[str, Any]:
+        """Losslessly index a large file and return a budget-bounded structural view."""
+        if self._closed:
+            raise RuntimeError("NativeStreamingBackend is closed")
+        return self._first_read.ingest_and_condense(
+            text,
+            query=query,
+            doc_id=doc_id,
+            target_tokens=target_tokens,
+        )
+
+    def read_document_lines(
+        self,
+        doc_id: str,
+        start_line: int = 1,
+        end_line: int | None = None,
+    ) -> str:
+        """Return exact lossless 1-indexed inclusive line span from an indexed document."""
+        if self._closed:
+            raise RuntimeError("NativeStreamingBackend is closed")
+        return self._doc_memory.get_lines(doc_id, start_line=start_line, end_line=end_line)
+
+    def _warm_prefix_sync(
+        self,
+        messages_or_text: str | Sequence[Mapping[str, Any]],
+        label: str = "",
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        with self._thread_lock:
+            if self._closed or self._rt is None:
+                raise RuntimeError("NativeStreamingBackend is closed")
+            if isinstance(messages_or_text, str):
+                add_bos = self._bos_token_id >= 0 and not messages_or_text.startswith("<|")
+                prompt_ids = self.encode(messages_or_text, add_bos=add_bos, add_eos=False)
+            else:
+                prompt_text = self.format_messages(messages_or_text, add_generation_prompt=False)
+                add_bos = self._bos_token_id >= 0 and not prompt_text.startswith("<|")
+                prompt_ids = self.encode(prompt_text, add_bos=add_bos, add_eos=False)
+            if not prompt_ids:
+                raise ValueError("warm_prefix input tokenized to empty sequence")
+            if len(prompt_ids) > self.max_seq_len:
+                raise ValueError(
+                    f"warm_prefix length {len(prompt_ids)} exceeds max_seq_len {self.max_seq_len}"
+                )
+
+            rt = self._rt
+            live = self._live_token_ids
+            live_len = len(live)
+            p_len = len(prompt_ids)
+            cached_tokens = 0
+            tier = "miss"
+
+            try:
+                if live_len > 0 and p_len >= live_len and prompt_ids[:live_len] == live:
+                    cached_tokens = live_len
+                    tier = "tier0_live"
+                    self._live_hits += 1
+                    self._prefix_vault.record_tier0_live(live_len)
+                else:
+                    vault_len, vault_tier, vault_payload = self._prefix_vault.lookup_longest_prefix(
+                        prompt_ids
+                    )
+                    lcp = common_prefix_len(live, prompt_ids)
+                    restored = False
+                    if (
+                        lcp > 0
+                        and (lcp >= 16 or (lcp > vault_len and lcp >= 8))
+                        and lcp >= vault_len
+                        and _rt_supports_rewind(rt)
+                    ):
+                        try:
+                            rc_rw = int(rt.rewind_to_pos(lcp))
+                        except Exception:
+                            rc_rw = 0
+                        if rc_rw == 1:
+                            self._live_token_ids = list(prompt_ids[:lcp])
+                            self._last_logits = None
+                            self._live_hits += 1
+                            self._prefix_vault.record_tier0_rewind(lcp)
+                            cached_tokens = lcp
+                            tier = "tier0_rewind"
+                            restored = True
+                    if not restored and vault_len > 0 and vault_payload is not None:
+                        if self._restore_vault_entry_locked(
+                            vault_len, vault_tier, vault_payload, prompt_ids
+                        ):
+                            cached_tokens = vault_len
+                            tier = vault_tier
+                            restored = True
+                    if not restored:
+                        self._misses += 1
+                        self._prefix_vault.record_miss()
+                        rt.reset()
+                        self._live_token_ids = []
+                        self._last_logits = None
+
+                pos_start = len(self._live_token_ids)
+                if pos_start < p_len:
+                    self._forward_chunked_no_logits_locked(prompt_ids[pos_start:], pos_start)
+                    self._last_logits = None
+                self._checkpoint_live_state_locked(label=label or "warm_prefix")
+            except Exception:
+                self._live_token_ids = []
+                self._last_logits = None
+                try:
+                    rt.reset()
+                except Exception:
+                    pass
+                raise
+
+            vstats = self._prefix_vault.stats()
+            return {
+                "ok": True,
+                "tokens": p_len,
+                "cached_tokens": int(cached_tokens),
+                "tier": tier,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                "l1_bytes": int(vstats["l1_bytes"]),
+            }
+
+    async def warm_prefix(
+        self,
+        messages_or_text: str | Sequence[Mapping[str, Any]],
+        *,
+        label: str = "",
+    ) -> dict[str, Any]:
+        """Pre-warm a prompt or instruction prefix into live KV and `PrefixRadixStateVault`."""
+        if self._closed:
+            raise RuntimeError("NativeStreamingBackend is closed")
+        async with self._get_async_lock():
+            if self._closed:
+                raise RuntimeError("NativeStreamingBackend is closed")
+            return await asyncio.to_thread(self._warm_prefix_sync, messages_or_text, label)
+
+    def index_document(
+        self,
+        doc_id: str,
+        text: str,
+        chunk_chars: int = 1200,
+        overlap: int = 160,
+    ) -> int:
+        """Index a reference document in `HierarchicalDocumentMemory`."""
+        if self._closed:
+            raise RuntimeError("NativeStreamingBackend is closed")
+        return self._doc_memory.index_document(
+            doc_id,
+            text,
+            chunk_chars=chunk_chars,
+            overlap=overlap,
+        )
+
+    def recall_documents(
+        self,
+        query: str,
+        top_k: int = 4,
+    ) -> list[dict[str, Any]]:
+        """Recall top-`top_k` relevant chunks from `HierarchicalDocumentMemory`."""
+        if self._closed:
+            raise RuntimeError("NativeStreamingBackend is closed")
+        return self._doc_memory.recall(query, top_k=top_k)
+
+    async def _generate_stream_impl(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        min_p: float = 0.0,
+        repetition_penalty: float = 1.0,
+        seed: Optional[int] = None,
+        stop: str | Sequence[str] | None = None,
+        cancel_event: Optional[threading.Event] = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        enable_thinking: bool | None = None,
+        meta_out: Optional[dict[str, Any]] = None,
+    ) -> AsyncIterator[str]:
+        if self._closed:
+            raise RuntimeError("NativeStreamingBackend is closed")
+
+        eff_cancel = cancel_event if cancel_event is not None else threading.Event()
+        async with self._get_async_lock():
+            if self._closed or self._rt is None or self._tok is None:
+                raise RuntimeError("NativeStreamingBackend is closed")
+
+            self._active_cancel_event = eff_cancel
+            t0 = time.perf_counter()
+            self._requests_total += 1
+            try:
+                prompt_ids, checkpoint_boundaries = await asyncio.to_thread(
+                    self._prepare_prompt_and_boundary,
+                    messages,
+                    tools=tools,
+                    enable_thinking=enable_thinking,
+                )
+                eff_max_new = max(0, min(int(max_tokens), self.max_seq_len - len(prompt_ids)))
+                generated_ids: list[int] = []
+                finish_reason = "length" if eff_max_new <= 0 else "stop"
+                if meta_out is not None:
+                    meta_out["prompt_tokens"] = len(prompt_ids)
+                    meta_out["token_ids"] = generated_ids
+                    meta_out["finish_reason"] = finish_reason
+                if eff_max_new <= 0:
+                    return
+
+                stops = _normalize_stop_list(stop) or self._default_stops
+                rng = np.random.default_rng(int(seed) & 0xFFFFFFFFFFFFFFFF) if seed is not None else np.random.default_rng()
+                decoder = _IncrementalTokenDecoder(self._tok)
+                sanitizer = (
+                    StreamingTokenSanitizer(self.sanitizer_max_buffer_chars)
+                    if self.use_sanitizer
+                    else None
+                )
+                guard = self.degeneration_guard
+                if guard is not None:
+                    guard.reset(reset_stats=False)
+
+                try:
+                    last_logits = await asyncio.to_thread(
+                        self._prefill_with_recall,
+                        prompt_ids,
+                        checkpoint_boundaries=checkpoint_boundaries,
+                        cancel_event=eff_cancel,
+                    )
+                except (asyncio.CancelledError, GeneratorExit):
+                    eff_cancel.set()
+                    if self._rt is not None:
+                        try:
+                            self._rt.set_cancel(True)
+                        except Exception:
+                            pass
+                    raise
+                except NexusCancelledError:
+                    if meta_out is not None:
+                        meta_out["finish_reason"] = "cancelled"
+                    return
+                ttft_ms = (time.perf_counter() - t0) * 1000.0
+                self._last_ttft_ms = ttft_ms
+                t_decode_start = time.perf_counter()
+
+                pending_stop_buf = ""
+                max_stop_len = max((len(s) for s in stops), default=0)
+                stopped_early = False
+                finish_reason = "length"
+
+                for step in range(eff_max_new):
+                    if eff_cancel.is_set():
+                        stopped_early = True
+                        finish_reason = "cancelled"
+                        break
+                    if guard is not None:
+                        gv = guard.check_logits(last_logits)
+                        if not gv.ok:
+                            stopped_early = True
+                            finish_reason = "guard"
+                            break
+                    next_tok = _sample_next_token(
+                        last_logits,
+                        temperature=temperature,
+                        top_k=top_k,
+                        top_p=top_p,
+                        min_p=min_p,
+                        repetition_penalty=repetition_penalty,
+                        seen_tokens=generated_ids,
+                        rng=rng,
+                    )
+                    if next_tok in self._eos_token_ids:
+                        finish_reason = "stop"
+                        break
+
+                    generated_ids.append(next_tok)
+                    self._tokens_generated_total += 1
+
+                    raw_piece = decoder.push(next_tok)
+                    clean_piece = sanitizer.feed(raw_piece) if (sanitizer is not None and raw_piece) else raw_piece
+
+                    if guard is not None:
+                        gv = guard.observe(next_tok, clean_piece)
+                        if not gv.ok:
+                            stopped_early = True
+                            finish_reason = "guard"
+                            break
+
+                    if stops and clean_piece:
+                        pending_stop_buf += clean_piece
+                        stop_hit = -1
+                        for s in stops:
+                            pos = pending_stop_buf.find(s)
+                            if pos >= 0 and (stop_hit < 0 or pos < stop_hit):
+                                stop_hit = pos
+                        if stop_hit >= 0:
+                            emit = pending_stop_buf[:stop_hit]
+                            pending_stop_buf = ""
+                            stopped_early = True
+                            finish_reason = "stop"
+                            if emit:
+                                yield emit
+                            break
+                        hold = _longest_suffix_prefix_len(pending_stop_buf, stops)
+                        if max_stop_len > 1 and hold > 0:
+                            emit = pending_stop_buf[:-hold]
+                            pending_stop_buf = pending_stop_buf[-hold:]
+                        else:
+                            emit = pending_stop_buf
+                            pending_stop_buf = ""
+                        if emit:
+                            yield emit
+                    elif clean_piece:
+                        yield clean_piece
+
+                    if step + 1 >= eff_max_new:
+                        finish_reason = "length"
+                        break
+                    if len(prompt_ids) + len(generated_ids) >= self.max_seq_len:
+                        finish_reason = "length"
+                        break
+                    try:
+                        last_logits = await asyncio.to_thread(self._step_decode_sync, next_tok)
+                    except (asyncio.CancelledError, GeneratorExit):
+                        eff_cancel.set()
+                        if self._rt is not None:
+                            try:
+                                self._rt.set_cancel(True)
+                            except Exception:
+                                pass
+                        raise
+
+                if not stopped_early:
+                    tail_raw = decoder.flush()
+                    tail_clean = sanitizer.feed(tail_raw) if (sanitizer is not None and tail_raw) else tail_raw
+                    if sanitizer is not None:
+                        tail_clean += sanitizer.flush()
+                    if stops:
+                        pending_stop_buf += tail_clean
+                        stop_hit = -1
+                        for s in stops:
+                            pos = pending_stop_buf.find(s)
+                            if pos >= 0 and (stop_hit < 0 or pos < stop_hit):
+                                stop_hit = pos
+                        final_emit = pending_stop_buf[:stop_hit] if stop_hit >= 0 else pending_stop_buf
+                        if stop_hit >= 0:
+                            finish_reason = "stop"
+                    else:
+                        final_emit = tail_clean
+                    if final_emit:
+                        yield final_emit
+
+                decode_s = max(1e-9, time.perf_counter() - t_decode_start)
+                if generated_ids:
+                    self._last_tok_per_s = len(generated_ids) / decode_s
+                if meta_out is not None:
+                    meta_out["finish_reason"] = finish_reason
+                    meta_out["tokens_generated"] = len(generated_ids)
+            finally:
+                if self._active_cancel_event is eff_cancel:
+                    self._active_cancel_event = None
+
+    async def generate_stream(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        min_p: float = 0.0,
+        repetition_penalty: float = 1.0,
+        seed: Optional[int] = None,
+        stop: str | Sequence[str] | None = None,
+        cancel_event: Optional[threading.Event] = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        enable_thinking: bool | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[str]:
+        """Yield sanitized token deltas incrementally without blocking the event loop."""
+        del kwargs
+        async for delta in self._generate_stream_impl(
+            messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            seed=seed,
+            stop=stop,
+            cancel_event=cancel_event,
+            tools=tools,
+            enable_thinking=enable_thinking,
+        ):
+            yield delta
+
+    async def generate_chat(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        min_p: float = 0.0,
+        repetition_penalty: float = 1.0,
+        seed: Optional[int] = None,
+        stop: str | Sequence[str] | None = None,
+        cancel_event: Optional[threading.Event] = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        enable_thinking: bool | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Generate a complete chat response by consuming `_generate_stream_impl`."""
+        del kwargs
+        parts: list[str] = []
+        meta: dict[str, Any] = {}
+        async for delta in self._generate_stream_impl(
+            messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            seed=seed,
+            stop=stop,
+            cancel_event=cancel_event,
+            tools=tools,
+            enable_thinking=enable_thinking,
+            meta_out=meta,
+        ):
+            parts.append(delta)
+        tok_ids = list(meta.get("token_ids", ()))
+        return {
+            "text": "".join(parts),
+            "token_ids": tok_ids,
+            "tokens_generated": int(meta.get("tokens_generated", len(tok_ids))),
+            "prompt_tokens": int(meta.get("prompt_tokens", 0)),
+            "finish_reason": str(meta.get("finish_reason", "stop")),
+            "tool_calls": [],
+            "stats": self.stats(),
+        }
+
+    def reset_prefix_cache(self, *, clear_disk: bool = False) -> None:
+        with self._thread_lock:
+            self._live_token_ids = []
+            self._last_logits = None
+            if self._rt is not None:
+                self._rt.reset()
+            if clear_disk:
+                self._prefix_vault.clear(clear_disk=True)
+
+    def stats(self) -> dict[str, Any]:
+        with self._thread_lock:
+            rt_stats: dict[str, Any] = {}
+            gpu_v2: dict[str, int] = _stream_gpu_stats_v2_to_dict(None)
+            if not self._closed and self._rt is not None:
+                try:
+                    rt_stats = self._rt.get_stats()
+                except Exception:
+                    rt_stats = {}
+                try:
+                    gpu_v2 = self._rt.get_gpu_stats_v2()
+                except Exception:
+                    gpu_v2 = _stream_gpu_stats_v2_to_dict(None)
+
+            dm_stats = self._doc_memory.stats()
+            vault_stats = self._prefix_vault.stats(
+                docs_indexed=dm_stats["docs_indexed"],
+                chunks_indexed=dm_stats["chunks_indexed"],
+            )
+            prefix_hits_total = (
+                int(vault_stats["tier0_live_hits"])
+                + int(vault_stats["tier0_rewind_hits"])
+                + int(vault_stats["tier1_ram_hits"])
+                + int(vault_stats["tier2_disk_hits"])
+            )
+
+            out: dict[str, Any] = {}
+            out.update(rt_stats)
+            out.update(gpu_v2)
+            out.update(
+                {
+                    "backend": "native_streaming_cpp20",
+                    "source_format": self._source_format,
+                    "native_format": self._native_format,
+                    "format_from_cache": bool(self._format_from_cache),
+                    "gpu_v2_attached": bool(self._gpu_v2_attached),
+                    "gpu_v1_attached": bool(self._gpu_v1_attached),
+                    "uma_zero_copy": bool(self._uma_zero_copy),
+                    "gpu_flags": int(self._gpu_flags),
+                    "min_gpu_m": int(self._min_gpu_m),
+                    "chunk_size": int(self.prefill_chunk_size),
+                    "live_hits": int(self._live_hits),
+                    "disk_hits": int(self._disk_hits),
+                    "misses": int(self._misses),
+                    "prefix_hits": prefix_hits_total,
+                    "live_prefix_len": len(self._live_token_ids),
+                    "disk_snapshots": int(vault_stats["l2_entries"]),
+                    "tokens_generated_total": int(self._tokens_generated_total),
+                    "requests_total": int(self._requests_total),
+                    "prefill_cancellations_total": int(self._prefill_cancellations_total),
+                    "last_ttft_ms": round(self._last_ttft_ms, 3),
+                    "last_tok_per_s": round(self._last_tok_per_s, 3),
+                    "gpu_stats_v2": dict(gpu_v2),
+                    "prefix_vault": vault_stats,
+                    "first_read": self._first_read.stats(),
+                }
+            )
+            if self.degeneration_guard is not None:
+                dg = self.degeneration_guard.stats()
+                dg["enabled"] = True
+                dg["events_total"] = int(dg.get("degeneration_events", 0))
+                dg["nan_inf_logits_total"] = int(dg.get("nan_inf_events", 0))
+                out["degeneration_guard"] = dg
+            return out
+
+    def close(self) -> None:
+        with self._thread_lock:
+            if self._closed:
+                return
+            self._closed = True
+            rt = self._rt
+            cloud = self._cloud
+            tok = self._tok
+            guard = self.degeneration_guard
+            self._rt = None
+            self._cloud = None
+            self._tok = None
+            self.degeneration_guard = None
+            self._live_token_ids.clear()
+            self._last_logits = None
+            self._gpu_v2_attached = False
+            self._gpu_v1_attached = False
+
+        # Destroy runtime BEFORE cloud handle so GPU hooks detach cleanly.
+        if rt is not None:
+            rt.close()
+        if cloud is not None:
+            cloud.close()
+        if tok is not None:
+            tok.close()
+        if guard is not None:
+            guard.close()
+
+    def __enter__(self) -> "NativeStreamingBackend":
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+__all__ = ["NativeStreamingBackend"]

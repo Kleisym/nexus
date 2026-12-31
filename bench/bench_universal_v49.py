@@ -1177,12 +1177,29 @@ def _s4_l1d_nxq_wire_nxarq(quick: bool) -> dict[str, Any]:
         def _m1_sp50() -> None:
             ffi.nxq_ffn_swiglu_f32(bg, bu, inter, hidden, qtype, x1, gate_threshold=thr_m1)
 
-        sep_ms = _median_ms(_sep_ffn, warmup=2, iters=7 if quick else 15)
-        fus_ms = _median_ms(_fus_ffn, warmup=2, iters=7 if quick else 15)
-        sep_qkv_ms = _median_ms(_sep_qkv, warmup=2, iters=7 if quick else 15)
-        fus_qkv_ms = _median_ms(_fus_qkv, warmup=2, iters=7 if quick else 15)
-        m1_d_ms = _median_ms(_m1_dense, warmup=5, iters=15 if quick else 31)
-        m1_s_ms = _median_ms(_m1_sp50, warmup=5, iters=15 if quick else 31)
+        def _paired_median_ms(fn_a: Any, fn_b: Any, *, inner: int = 10, samples: int = 10) -> tuple[float, float]:
+            for _ in range(2):
+                fn_a()
+                fn_b()
+            sa: list[float] = []
+            sb: list[float] = []
+            for _ in range(samples):
+                t0 = time.perf_counter()
+                for _ in range(inner):
+                    fn_a()
+                sa.append((time.perf_counter() - t0) * 1e3 / float(inner))
+                t1 = time.perf_counter()
+                for _ in range(inner):
+                    fn_b()
+                sb.append((time.perf_counter() - t1) * 1e3 / float(inner))
+            sa.sort()
+            sb.sort()
+            return sa[len(sa) // 2], sb[len(sb) // 2]
+
+        eff_inner = 10 if quick else 15
+        sep_ms, fus_ms = _paired_median_ms(_sep_ffn, _fus_ffn, inner=eff_inner, samples=10)
+        sep_qkv_ms, fus_qkv_ms = _paired_median_ms(_sep_qkv, _fus_qkv, inner=eff_inner, samples=10)
+        m1_d_ms, m1_s_ms = _paired_median_ms(_m1_dense, _m1_sp50, inner=eff_inner, samples=10)
         fmt_res[fname] = {
             "separate_ms": round(sep_ms, 4),
             "fused_ms": round(fus_ms, 4),

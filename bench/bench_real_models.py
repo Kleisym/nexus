@@ -1,4 +1,4 @@
-"""NEXUS v52.0 OMNIVERSAL — Universal real-model benchmark & inspection harness.
+"""NEXUS v53.0 HYPERION — Universal real-model benchmark & inspection harness.
 
 Evaluates any local model checkpoint honestly without hardcoded model names,
 brand strings, synthetic mocks, or blocking waits:
@@ -7,7 +7,10 @@ brand strings, synthetic mocks, or blocking waits:
   - `.safetensors` (single or `*.safetensors.index.json` sharded) & HF-style
     model directories via native C++20 `nexus_streaming_runtime_open_safetensors`
     + `nexus_tokenizer_load_hf_json` (with fallback to `SafetensorsStreamingRunner`)
-  - Optional OpenCL GPU offload via `NexusStreamGpuHooks` (`--gpu off|auto|on`)
+  - Optional OpenCL GPU offload via `NexusStreamGpuHooksV2` (falling back to
+    `NexusStreamGpuHooks` on older DLLs) (`--gpu off|auto|on`)
+  - `forward_last_f32` / chunked `prefill_chunk_f32` prefill + optional `M=64`
+    prefill sweep (`--prefill-sweep`, default on for `streamed_layers == 0`)
   - `.onnx`, `.pt`/`.pth`/`.bin`, `.nxls` (`NXLS4300`), `.nxar`
 
 When `--anonymize` is passed, strips ALL filesystem paths, filenames, hostnames,
@@ -39,10 +42,15 @@ if str(_ROOT) not in sys.path:
 
 
 # ---------------------------------------------------------------------------
-# C-ABI Struct Mirrors (native/nexus_c_api.h v49..v52)
+# C-ABI Struct Mirrors (native/nexus_c_api.h v49..v53)
 # ---------------------------------------------------------------------------
 NEXUS_RT_KV_FP32 = 0
 NEXUS_RT_KV_DISK_PAGED = 3
+NEXUS_STREAM_GPU_FLAG_UNIFIED_MEMORY = 1 << 0
+NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR = 1 << 1
+_PREFILL_CHUNK_TOKENS = 64
+_NEXUS_VERSION = "53.0.0"
+_NEXUS_CODENAME = "HYPERION"
 _NXLS_MAGIC = b"NXLS4300"
 _SAFE_READ_CHUNK = 4 * 1024 * 1024
 _DEFAULT_PROMPT = "Explain in two concise sentences how paged virtual memory works."
@@ -193,7 +201,7 @@ class _NexusStreamingStatsC(ctypes.Structure):
 
 
 class _NexusStreamGpuHooksC(ctypes.Structure):
-    """Exact ABI mirror of NexusStreamGpuHooks (native/nexus_c_api.h:4334-4373)."""
+    """Exact ABI mirror of NexusStreamGpuHooks (56 B, native/nexus_c_api.h)."""
 
     _fields_ = [
         ("user_ctx", ctypes.c_void_p),
@@ -203,6 +211,41 @@ class _NexusStreamGpuHooksC(ctypes.Structure):
         ("remove_tensor", ctypes.c_void_p),
         ("vram_budget_bytes", ctypes.c_uint64),
         ("stream_vram_cap_bytes", ctypes.c_uint64),
+    ]
+
+
+class _NexusStreamGpuHooksV2C(ctypes.Structure):
+    """Exact ABI mirror of NexusStreamGpuHooksV2 (96 B, native/nexus_c_api.h)."""
+
+    _fields_ = [
+        ("base", _NexusStreamGpuHooksC),
+        ("multi_linear_shared_x_f32", ctypes.c_void_p),
+        ("ffn_act_down_f32", ctypes.c_void_p),
+        ("argmax_linear_f32", ctypes.c_void_p),
+        ("flags", ctypes.c_uint32),
+        ("min_gpu_m", ctypes.c_uint32),
+        ("put_tensor_zerocopy", ctypes.c_void_p),
+    ]
+
+
+class _NexusStreamGpuStatsV2C(ctypes.Structure):
+    """Exact ABI mirror of NexusStreamGpuStatsV2 (112 B, 14 uint64 fields)."""
+
+    _fields_ = [
+        ("vram_layers", ctypes.c_uint64),
+        ("vram_bytes_used", ctypes.c_uint64),
+        ("gpu_calls", ctypes.c_uint64),
+        ("cpu_calls", ctypes.c_uint64),
+        ("fused_gpu_calls", ctypes.c_uint64),
+        ("fused_projections_saved", ctypes.c_uint64),
+        ("ram_reclaimed_bytes", ctypes.c_uint64),
+        ("ple_cached_bytes", ctypes.c_uint64),
+        ("promoted_layers", ctypes.c_uint64),
+        ("gpu_argmax_calls", ctypes.c_uint64),
+        ("zero_copy_bytes", ctypes.c_uint64),
+        ("uma_cpu_routed_calls", ctypes.c_uint64),
+        ("moe_hot_cache_hits", ctypes.c_uint64),
+        ("moe_prefetch_calls", ctypes.c_uint64),
     ]
 
 
@@ -413,6 +456,7 @@ def _bind_core_runtime(lib: ctypes.CDLL) -> dict[str, Any]:
     _b("nexus_streaming_runtime_open_gguf", ctypes.c_void_p, [ctypes.c_char_p, ctypes.POINTER(_NexusStreamingConfigC)])
     _b("nexus_streaming_runtime_open_safetensors", ctypes.c_void_p, [ctypes.c_char_p, ctypes.POINTER(_NexusStreamingConfigC)])
     _b("nexus_streaming_runtime_attach_gpu", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamGpuHooksC)])
+    _b("nexus_streaming_runtime_attach_gpu_v2", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamGpuHooksV2C)])
     _b(
         "nexus_streaming_runtime_get_gpu_stats",
         ctypes.c_int32,
@@ -424,6 +468,7 @@ def _bind_core_runtime(lib: ctypes.CDLL) -> dict[str, Any]:
             ctypes.POINTER(ctypes.c_uint64),
         ],
     )
+    _b("nexus_streaming_runtime_get_gpu_stats_v2", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamGpuStatsV2C)])
     _b("nexus_streaming_runtime_destroy", None, [ctypes.c_void_p])
     _b("nexus_streaming_runtime_reset", None, [ctypes.c_void_p])
     _b("nexus_streaming_runtime_get_stats", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamingStatsC)])
@@ -432,6 +477,28 @@ def _bind_core_runtime(lib: ctypes.CDLL) -> dict[str, Any]:
         ctypes.c_int32,
         [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int32, ctypes.c_void_p],
     )
+    _b(
+        "nexus_streaming_runtime_forward_last_f32",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p],
+    )
+    _b(
+        "nexus_streaming_runtime_prefill_chunk_f32",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_void_p],
+    )
+    if getattr(lib, "nexus_streaming_runtime_save_state_mem", None) is not None:
+        _b(
+            "nexus_streaming_runtime_save_state_mem",
+            ctypes.c_int32,
+            [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)],
+        )
+    if getattr(lib, "nexus_streaming_runtime_load_state_mem", None) is not None:
+        _b(
+            "nexus_streaming_runtime_load_state_mem",
+            ctypes.c_int32,
+            [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64],
+        )
     _b(
         "nexus_streaming_runtime_generate_wave",
         ctypes.c_int32,
@@ -462,8 +529,21 @@ def _bind_cloud_hooks(lib: ctypes.CDLL) -> Any:
     )((name, lib))
 
 
+def _bind_cloud_hooks_v2(lib: ctypes.CDLL) -> Any:
+    name = "nexus_cloud_fill_stream_gpu_hooks_v2"
+    if not hasattr(lib, name):
+        return None
+    return ctypes.CFUNCTYPE(
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.POINTER(_NexusStreamGpuHooksV2C),
+    )((name, lib))
+
+
 # ---------------------------------------------------------------------------
-# Optional OpenCL GPU Offload Lifecycle
+# Optional OpenCL GPU Offload Lifecycle (v53 V2 with v52 V1 fallback)
 # ---------------------------------------------------------------------------
 def _attach_stream_gpu(
     fns: dict[str, Any],
@@ -472,22 +552,25 @@ def _attach_stream_gpu(
     gpu_mode: str,
     vram_mb: int,
     stream_vram_mb: int,
-) -> tuple[Any, bool, float, str, str]:
-    """Attach optional OpenCL GPU offload hooks to a streaming runtime.
+) -> tuple[Any, bool, float, str, str, bool]:
+    """Attach optional OpenCL GPU offload hooks (V2 preferred, V1 fallback).
 
-    Returns `(cloud_handle, gpu_attached, attach_gpu_ms, backend_mode, error_detail)`.
-    Caller MUST detach (`attach_gpu(rt_stream, None)`) and close `cloud_handle`.
+    Returns `(cloud_handle, gpu_attached, attach_gpu_ms, backend_mode, error_detail, is_v2)`.
+    Caller MUST detach (`_detach_and_close_gpu(..., is_v2=is_v2)`) and close `cloud_handle`.
     """
     mode = str(gpu_mode or "off").strip().lower()
     if mode == "off":
-        return None, False, 0.0, "cpu_streaming", ""
-    if "nexus_streaming_runtime_attach_gpu" not in fns:
-        return None, False, 0.0, "cpu_streaming_no_gpu_abi", "missing nexus_streaming_runtime_attach_gpu"
+        return None, False, 0.0, "cpu_streaming", "", False
+    has_v2_rt = "nexus_streaming_runtime_attach_gpu_v2" in fns
+    has_v1_rt = "nexus_streaming_runtime_attach_gpu" in fns
+    if not has_v2_rt and not has_v1_rt:
+        return None, False, 0.0, "cpu_streaming_no_gpu_abi", "missing nexus_streaming_runtime_attach_gpu[_v2]", False
 
     cloud_lib = _get_cloud_lib()
-    fill_fn = _bind_cloud_hooks(cloud_lib) if cloud_lib is not None else None
-    if cloud_lib is None or fill_fn is None:
-        return None, False, 0.0, "cpu_streaming_gpu_unavailable", "nexus_cloud_fill_stream_gpu_hooks unavailable"
+    fill_v2 = _bind_cloud_hooks_v2(cloud_lib) if cloud_lib is not None else None
+    fill_v1 = _bind_cloud_hooks(cloud_lib) if cloud_lib is not None else None
+    if cloud_lib is None or (fill_v2 is None and fill_v1 is None):
+        return None, False, 0.0, "cpu_streaming_gpu_unavailable", "nexus_cloud_fill_stream_gpu_hooks[_v2] unavailable", False
 
     handle_obj = None
     raw_h = None
@@ -505,12 +588,12 @@ def _attach_stream_gpu(
             else:
                 cand.close()
     except Exception as exc:
-        return None, False, 0.0, "cpu_streaming_gpu_unavailable", str(exc)
+        return None, False, 0.0, "cpu_streaming_gpu_unavailable", str(exc), False
 
     if handle_obj is None or not raw_h:
         if handle_obj is not None:
             handle_obj.close()
-        return None, False, 0.0, "cpu_streaming_gpu_unavailable", "OpenCL GPU device unavailable"
+        return None, False, 0.0, "cpu_streaming_gpu_unavailable", "OpenCL GPU device unavailable", False
 
     if int(vram_mb) > 0:
         vram_budget_bytes = int(vram_mb) * 1024 * 1024
@@ -520,26 +603,44 @@ def _attach_stream_gpu(
         vram_budget_bytes = 0
     stream_cap_bytes = max(0, int(stream_vram_mb)) * 1024 * 1024
 
-    hooks = _NexusStreamGpuHooksC()
-    rc_fill = int(fill_fn(ctypes.c_void_p(int(raw_h)), vram_budget_bytes, stream_cap_bytes, ctypes.byref(hooks)))
-    if rc_fill != 1:
-        handle_obj.close()
-        return None, False, 0.0, "cpu_streaming_gpu_unavailable", f"fill_stream_gpu_hooks failed rc={rc_fill}"
+    if has_v2_rt and fill_v2 is not None:
+        hooks_v2 = _NexusStreamGpuHooksV2C()
+        rc_fill = int(fill_v2(ctypes.c_void_p(int(raw_h)), vram_budget_bytes, stream_cap_bytes, ctypes.byref(hooks_v2)))
+        if rc_fill == 1:
+            t0 = time.perf_counter()
+            rc_att = int(fns["nexus_streaming_runtime_attach_gpu_v2"](rt_stream, ctypes.byref(hooks_v2)))
+            attach_ms = (time.perf_counter() - t0) * 1e3
+            if rc_att != 0:
+                handle_obj.close()
+                return None, False, round(attach_ms, 3), "cpu_streaming_gpu_attach_failed", f"attach_gpu_v2 failed rc={rc_att}", False
+            return handle_obj, True, round(attach_ms, 3), "opencl_gpu_streaming_v2", "", True
 
-    t0 = time.perf_counter()
-    rc_att = int(fns["nexus_streaming_runtime_attach_gpu"](rt_stream, ctypes.byref(hooks)))
-    attach_ms = (time.perf_counter() - t0) * 1e3
-    if rc_att != 0:
-        handle_obj.close()
-        return None, False, round(attach_ms, 3), "cpu_streaming_gpu_attach_failed", f"attach_gpu failed rc={rc_att}"
+    if has_v1_rt and fill_v1 is not None:
+        hooks = _NexusStreamGpuHooksC()
+        rc_fill = int(fill_v1(ctypes.c_void_p(int(raw_h)), vram_budget_bytes, stream_cap_bytes, ctypes.byref(hooks)))
+        if rc_fill != 1:
+            handle_obj.close()
+            return None, False, 0.0, "cpu_streaming_gpu_unavailable", f"fill_stream_gpu_hooks failed rc={rc_fill}", False
 
-    return handle_obj, True, round(attach_ms, 3), "opencl_gpu_streaming", ""
+        t0 = time.perf_counter()
+        rc_att = int(fns["nexus_streaming_runtime_attach_gpu"](rt_stream, ctypes.byref(hooks)))
+        attach_ms = (time.perf_counter() - t0) * 1e3
+        if rc_att != 0:
+            handle_obj.close()
+            return None, False, round(attach_ms, 3), "cpu_streaming_gpu_attach_failed", f"attach_gpu failed rc={rc_att}", False
+        return handle_obj, True, round(attach_ms, 3), "opencl_gpu_streaming", "", False
+
+    handle_obj.close()
+    return None, False, 0.0, "cpu_streaming_gpu_unavailable", "no compatible GPU hook ABI available", False
 
 
-def _detach_and_close_gpu(fns: dict[str, Any], rt_stream: Any, cloud_handle: Any) -> None:
-    if rt_stream is not None and "nexus_streaming_runtime_attach_gpu" in fns:
+def _detach_and_close_gpu(fns: dict[str, Any], rt_stream: Any, cloud_handle: Any, *, is_v2: bool = False) -> None:
+    if rt_stream is not None:
         try:
-            fns["nexus_streaming_runtime_attach_gpu"](rt_stream, None)
+            if is_v2 and "nexus_streaming_runtime_attach_gpu_v2" in fns:
+                fns["nexus_streaming_runtime_attach_gpu_v2"](rt_stream, None)
+            elif "nexus_streaming_runtime_attach_gpu" in fns:
+                fns["nexus_streaming_runtime_attach_gpu"](rt_stream, None)
         except Exception:
             pass
     if cloud_handle is not None:
@@ -547,6 +648,42 @@ def _detach_and_close_gpu(fns: dict[str, Any], rt_stream: Any, cloud_handle: Any
             cloud_handle.close()
         except Exception:
             pass
+
+
+def _prefill_last_logits(
+    fns: dict[str, Any],
+    rt_stream: Any,
+    p_arr: np.ndarray,
+    vocab: int,
+    *,
+    chunk_size: int = _PREFILL_CHUNK_TOKENS,
+) -> tuple[int, np.ndarray]:
+    """Run prefill returning only the final-token logits [vocab]."""
+    n_tok = int(p_arr.size)
+    last_logits = np.empty(max(1, vocab), dtype=np.float32)
+    if n_tok > chunk_size and "nexus_streaming_runtime_prefill_chunk_f32" in fns:
+        pos = 0
+        while pos < n_tok:
+            take = min(chunk_size, n_tok - pos)
+            is_last = (pos + take) >= n_tok
+            sub = np.ascontiguousarray(p_arr[pos : pos + take], dtype=np.int32)
+            out_ptr = last_logits.ctypes.data if is_last else None
+            rc = int(fns["nexus_streaming_runtime_prefill_chunk_f32"](rt_stream, sub.ctypes.data, take, pos, 1, out_ptr))
+            if rc != 0:
+                return rc, last_logits
+            pos += take
+        return 0, last_logits
+    if "nexus_streaming_runtime_forward_last_f32" in fns:
+        rc = int(fns["nexus_streaming_runtime_forward_last_f32"](rt_stream, p_arr.ctypes.data, n_tok, 0, last_logits.ctypes.data))
+        return rc, last_logits
+    if "nexus_streaming_runtime_prefill_chunk_f32" in fns:
+        rc = int(fns["nexus_streaming_runtime_prefill_chunk_f32"](rt_stream, p_arr.ctypes.data, n_tok, 0, 1, last_logits.ctypes.data))
+        return rc, last_logits
+    full_logits = np.empty((n_tok, max(1, vocab)), dtype=np.float32)
+    rc = int(fns["nexus_streaming_runtime_forward_f32"](rt_stream, p_arr.ctypes.data, n_tok, 1, full_logits.ctypes.data))
+    if rc == 0:
+        last_logits[:] = full_logits[-1]
+    return rc, last_logits
 
 
 # ---------------------------------------------------------------------------
@@ -1122,12 +1259,14 @@ def _execute_streaming_probe(
     anonymize: bool,
     tokenizer_mode: str,
     mode_label: str,
+    prefill_sweep: bool = True,
 ) -> dict[str, Any]:
     from nexus.guard import DegenerationGuard
 
     cloud_handle = None
+    is_v2 = False
     try:
-        cloud_handle, gpu_attached, attach_gpu_ms, gpu_backend_mode, gpu_err = _attach_stream_gpu(
+        cloud_handle, gpu_attached, attach_gpu_ms, gpu_backend_mode, gpu_err, is_v2 = _attach_stream_gpu(
             fns,
             rt_stream,
             gpu_mode=gpu_mode,
@@ -1137,6 +1276,8 @@ def _execute_streaming_probe(
         if gpu_mode == "on" and not gpu_attached:
             return {
                 "status": "gpu_unavailable",
+                "version": _NEXUS_VERSION,
+                "codename": _NEXUS_CODENAME,
                 "backend_mode": gpu_backend_mode,
                 "open_ms": round(open_ms, 3),
                 "load_ms": round(open_ms, 3),
@@ -1148,14 +1289,15 @@ def _execute_streaming_probe(
         fns["nexus_streaming_runtime_get_stats"](rt_stream, ctypes.byref(st0))
         vocab = int(st0.vocab_size) or int(info.get("vocab_size", 0))
         p_arr = np.ascontiguousarray(prompt_ids, dtype=np.int32)
-        logits = np.empty((len(prompt_ids), max(1, vocab)), dtype=np.float32)
 
         t_pf0 = time.perf_counter()
-        rc_pf = int(fns["nexus_streaming_runtime_forward_f32"](rt_stream, p_arr.ctypes.data, len(prompt_ids), 1, logits.ctypes.data))
+        rc_pf, last_logits = _prefill_last_logits(fns, rt_stream, p_arr, vocab)
         ttft_ms = (time.perf_counter() - t_pf0) * 1e3
         if rc_pf != 0:
             return {
                 "status": "unsupported_arch_op",
+                "version": _NEXUS_VERSION,
+                "codename": _NEXUS_CODENAME,
                 "mode": mode_label,
                 "backend_mode": gpu_backend_mode if gpu_attached else mode_label,
                 "open_ms": round(open_ms, 3),
@@ -1165,11 +1307,13 @@ def _execute_streaming_probe(
             }
 
         guard = DegenerationGuard()
-        l_verdict = guard.check_logits(logits[-1])
-        finite_logits = bool(np.all(np.isfinite(logits)))
+        l_verdict = guard.check_logits(last_logits)
+        finite_logits = bool(np.all(np.isfinite(last_logits)))
 
         out_buf = np.empty(max(1, max_tokens), dtype=np.int32)
         n_gen = ctypes.c_uint32(0)
+        # Keep C guard off so greedy decode can invoke GPU argmax_linear_f32;
+        # DegenerationGuard runs directly on prefill logits and generated output below.
         gp = _NexusGenerateParamsC(
             max_new_tokens=max_tokens,
             temperature=0.0,
@@ -1179,7 +1323,7 @@ def _execute_streaming_probe(
             repetition_penalty=1.0,
             eos_token_id=eos_id,
             seed=42,
-            enable_guard=1,
+            enable_guard=0,
             enable_spec_ngram=1,
             max_draft_len=8,
         )
@@ -1203,6 +1347,8 @@ def _execute_streaming_probe(
         if rc_g != 0:
             return {
                 "status": "unsupported_arch_op",
+                "version": _NEXUS_VERSION,
+                "codename": _NEXUS_CODENAME,
                 "mode": mode_label,
                 "backend_mode": gpu_backend_mode if gpu_attached else mode_label,
                 "open_ms": round(open_ms, 3),
@@ -1211,18 +1357,99 @@ def _execute_streaming_probe(
                 "detail": f"generate_wave failed rc={rc_g}",
             }
 
-        vram_layers = ctypes.c_uint64(0)
-        vram_bytes_used = ctypes.c_uint64(0)
-        gpu_calls = ctypes.c_uint64(0)
-        cpu_calls = ctypes.c_uint64(0)
-        if gpu_attached and "nexus_streaming_runtime_get_gpu_stats" in fns:
+        gs2 = _NexusStreamGpuStatsV2C()
+        have_v2_stats = False
+        if "nexus_streaming_runtime_get_gpu_stats_v2" in fns:
+            rc_gs2 = int(fns["nexus_streaming_runtime_get_gpu_stats_v2"](rt_stream, ctypes.byref(gs2)))
+            have_v2_stats = rc_gs2 == 0
+        if not have_v2_stats and gpu_attached and "nexus_streaming_runtime_get_gpu_stats" in fns:
+            vl_c, vb_c, gc_c, cc_c = ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0)
             fns["nexus_streaming_runtime_get_gpu_stats"](
                 rt_stream,
-                ctypes.byref(vram_layers),
-                ctypes.byref(vram_bytes_used),
-                ctypes.byref(gpu_calls),
-                ctypes.byref(cpu_calls),
+                ctypes.byref(vl_c),
+                ctypes.byref(vb_c),
+                ctypes.byref(gc_c),
+                ctypes.byref(cc_c),
             )
+            gs2.vram_layers = vl_c.value
+            gs2.vram_bytes_used = vb_c.value
+            gs2.gpu_calls = gc_c.value
+            gs2.cpu_calls = cc_c.value
+
+        instant_recall_metrics: dict[str, Any] = {}
+        save_mem_fn = fns.get("nexus_streaming_runtime_save_state_mem")
+        load_mem_fn = fns.get("nexus_streaming_runtime_load_state_mem")
+        if (
+            int(st_after.streamed_layers) == 0
+            and len(prompt_ids) >= 3
+            and save_mem_fn is not None
+            and load_mem_fn is not None
+        ):
+            n_pref = len(prompt_ids) - 2
+            pref_arr = np.ascontiguousarray(p_arr[:n_pref], dtype=np.int32)
+            delta_arr = np.ascontiguousarray(p_arr[n_pref:], dtype=np.int32)
+            fns["nexus_streaming_runtime_reset"](rt_stream)
+            if "nexus_streaming_runtime_prefill_chunk_f32" in fns:
+                rc_ir_p = int(fns["nexus_streaming_runtime_prefill_chunk_f32"](rt_stream, pref_arr.ctypes.data, n_pref, 0, 1, None))
+            else:
+                tmp_l = np.empty(max(1, vocab), dtype=np.float32)
+                rc_ir_p = int(fns["nexus_streaming_runtime_forward_last_f32"](rt_stream, pref_arr.ctypes.data, n_pref, 0, tmp_l.ctypes.data))
+            sz_c = ctypes.c_uint64(0)
+            rc_ir_q = int(save_mem_fn(rt_stream, None, 0, ctypes.byref(sz_c))) if rc_ir_p == 0 else -1
+            if rc_ir_q in (0, -2) and int(sz_c.value) > 0:
+                ir_buf = (ctypes.c_uint8 * int(sz_c.value))()
+                ir_written = ctypes.c_uint64(0)
+                rc_ir_s = int(save_mem_fn(rt_stream, ir_buf, int(sz_c.value), ctypes.byref(ir_written)))
+                if rc_ir_s == 0 and int(ir_written.value) > 0:
+                    ref_delta = np.empty(max(1, vocab), dtype=np.float32)
+                    if "nexus_streaming_runtime_forward_last_f32" in fns:
+                        rc_ir_ref = int(fns["nexus_streaming_runtime_forward_last_f32"](rt_stream, delta_arr.ctypes.data, 2, n_pref, ref_delta.ctypes.data))
+                    elif "nexus_streaming_runtime_prefill_chunk_f32" in fns:
+                        rc_ir_ref = int(fns["nexus_streaming_runtime_prefill_chunk_f32"](rt_stream, delta_arr.ctypes.data, 2, n_pref, 1, ref_delta.ctypes.data))
+                    else:
+                        rc_ir_ref = -1
+                    fns["nexus_streaming_runtime_reset"](rt_stream)
+                    t_ir_r0 = time.perf_counter()
+                    rc_ir_l = int(load_mem_fn(rt_stream, ir_buf, int(ir_written.value)))
+                    ir_restore_ms = (time.perf_counter() - t_ir_r0) * 1e3
+                    warm_delta = np.empty(max(1, vocab), dtype=np.float32)
+                    t_ir_d0 = time.perf_counter()
+                    if "nexus_streaming_runtime_forward_last_f32" in fns:
+                        rc_ir_d = int(fns["nexus_streaming_runtime_forward_last_f32"](rt_stream, delta_arr.ctypes.data, 2, n_pref, warm_delta.ctypes.data))
+                    elif "nexus_streaming_runtime_prefill_chunk_f32" in fns:
+                        rc_ir_d = int(fns["nexus_streaming_runtime_prefill_chunk_f32"](rt_stream, delta_arr.ctypes.data, 2, n_pref, 1, warm_delta.ctypes.data))
+                    else:
+                        rc_ir_d = -1
+                    ir_delta_ms = (time.perf_counter() - t_ir_d0) * 1e3
+                    ir_ttft_ms = ir_restore_ms + ir_delta_ms
+                    ir_speedup = ttft_ms / max(ir_ttft_ms, 1e-6)
+                    ir_parity = bool(
+                        rc_ir_ref == 0
+                        and rc_ir_l == 0
+                        and rc_ir_d == 0
+                        and np.all(np.isfinite(warm_delta))
+                        and float(np.max(np.abs(warm_delta - ref_delta))) < 1e-3
+                    )
+                    instant_recall_metrics = {
+                        "instant_recall_restore_ms": round(ir_restore_ms, 3),
+                        "instant_recall_ttft_ms": round(ir_ttft_ms, 3),
+                        "instant_recall_speedup_x": round(ir_speedup, 2),
+                        "instant_recall_exact_parity": ir_parity,
+                        "instant_recall_blob_mb": round(float(ir_written.value) / (1024.0 * 1024.0), 3),
+                    }
+
+        prefill_64_tok_s: float | None = None
+        prefill_64_ms: float | None = None
+        if prefill_sweep and int(st_after.streamed_layers) == 0 and len(prompt_ids) > 0:
+            rep = (64 + len(prompt_ids) - 1) // len(prompt_ids)
+            p64 = np.ascontiguousarray((prompt_ids * rep)[:64], dtype=np.int32)
+            fns["nexus_streaming_runtime_reset"](rt_stream)
+            t64 = time.perf_counter()
+            rc_64, _l64 = _prefill_last_logits(fns, rt_stream, p64, vocab)
+            dt64_ms = (time.perf_counter() - t64) * 1e3
+            if rc_64 == 0 and dt64_ms > 0.0:
+                prefill_64_ms = round(dt64_ms, 3)
+                prefill_64_tok_s = round(64.0 / max(dt64_ms * 1e-3, 1e-6), 3)
 
         gen_ids = out_buf[: int(n_gen.value)].tolist()
         text = _tok_decode(fns, tok_h, gen_ids) if tok_h is not None else ""
@@ -1235,13 +1462,13 @@ def _execute_streaming_probe(
         decode_tok_s = float(len(gen_ids)) / max(decode_ms * 1e-3, 1e-6) if gen_ids else 0.0
         ram_peak_mb = float(st_after.ram_bytes_peak) / (1024.0 * 1024.0)
         ram_budget_mb = float(st_after.ram_budget_bytes) / (1024.0 * 1024.0)
-        vram_used_mb = float(vram_bytes_used.value) / (1024.0 * 1024.0)
+        vram_used_mb = float(gs2.vram_bytes_used) / (1024.0 * 1024.0)
 
         if gpu_attached:
-            if int(gpu_calls.value) > 0 and int(cpu_calls.value) > 0:
-                backend_mode = "opencl_gpu_hybrid"
-            elif int(gpu_calls.value) > 0:
-                backend_mode = "opencl_gpu"
+            if int(gs2.gpu_calls) > 0 and int(gs2.cpu_calls) > 0:
+                backend_mode = "opencl_gpu_hybrid_v2" if is_v2 else "opencl_gpu_hybrid"
+            elif int(gs2.gpu_calls) > 0:
+                backend_mode = "opencl_gpu_v2" if is_v2 else "opencl_gpu"
             else:
                 backend_mode = "opencl_gpu_cpu_fallback"
         else:
@@ -1249,9 +1476,12 @@ def _execute_streaming_probe(
 
         res: dict[str, Any] = {
             "status": "ok",
+            "version": _NEXUS_VERSION,
+            "codename": _NEXUS_CODENAME,
             "mode": mode_label,
             "backend_mode": backend_mode,
             "tokenizer_mode": tokenizer_mode,
+            "gpu_hooks_v2": bool(is_v2),
             "open_ms": round(open_ms, 3),
             "load_ms": round(open_ms, 3),
             "attach_gpu_ms": round(attach_gpu_ms, 3),
@@ -1265,10 +1495,20 @@ def _execute_streaming_probe(
             "ram_budget_mb": round(ram_budget_mb, 3),
             "ram_bytes_peak": int(st_after.ram_bytes_peak),
             "ram_budget_bytes": int(st_after.ram_budget_bytes),
-            "vram_layers": int(vram_layers.value),
+            "vram_layers": int(gs2.vram_layers),
             "vram_mb": round(vram_used_mb, 3),
-            "gpu_calls": int(gpu_calls.value),
-            "cpu_calls": int(cpu_calls.value),
+            "gpu_calls": int(gs2.gpu_calls),
+            "cpu_calls": int(gs2.cpu_calls),
+            "fused_gpu_calls": int(gs2.fused_gpu_calls),
+            "fused_projections_saved": int(gs2.fused_projections_saved),
+            "ram_reclaimed_mb": round(float(gs2.ram_reclaimed_bytes) / (1024.0 * 1024.0), 3),
+            "ple_cached_mb": round(float(gs2.ple_cached_bytes) / (1024.0 * 1024.0), 3),
+            "promoted_layers": int(gs2.promoted_layers),
+            "gpu_argmax_calls": int(gs2.gpu_argmax_calls),
+            "zero_copy_mb": round(float(gs2.zero_copy_bytes) / (1024.0 * 1024.0), 3),
+            "uma_cpu_routed_calls": int(gs2.uma_cpu_routed_calls),
+            "moe_hot_cache_hits": int(gs2.moe_hot_cache_hits),
+            "moe_prefetch_calls": int(gs2.moe_prefetch_calls),
             "streamed_layers": int(st_after.streamed_layers),
             "pinned_layers": int(st_after.pinned_layers),
             "disk_bytes_read": int(st_after.disk_bytes_read),
@@ -1287,13 +1527,18 @@ def _execute_streaming_probe(
                 "decoded_chars": len(text),
             },
         }
+        if instant_recall_metrics:
+            res.update(instant_recall_metrics)
+        if prefill_64_tok_s is not None:
+            res["prefill_64_tok_s"] = prefill_64_tok_s
+            res["prefill_64_ms"] = prefill_64_ms
         if not anonymize and tok_h is not None:
             preview = text[:240]
             res["generated_preview"] = preview
             res["sample_text"] = preview
         return res
     finally:
-        _detach_and_close_gpu(fns, rt_stream, cloud_handle)
+        _detach_and_close_gpu(fns, rt_stream, cloud_handle, is_v2=is_v2)
 
 
 def _run_gguf_native(
@@ -1307,6 +1552,7 @@ def _run_gguf_native(
     max_tokens: int,
     prompt: str,
     anonymize: bool,
+    prefill_sweep: bool = True,
 ) -> dict[str, Any]:
     from nexus.guard import DegenerationGuard
 
@@ -1315,7 +1561,7 @@ def _run_gguf_native(
         return {"status": "native_core_unavailable", "detail": "native core library could not be loaded"}
     fns = _bind_core_runtime(lib)
     if "nexus_tokenizer_load_gguf" not in fns or "nexus_streaming_runtime_open_gguf" not in fns:
-        return {"status": "missing_v52_abi", "detail": "native core missing tokenizer or streaming runtime exports"}
+        return {"status": "missing_v53_abi", "detail": "native core missing tokenizer or streaming runtime exports"}
 
     shard_b = str(first_shard).encode("utf-8")
     tok_h = fns["nexus_tokenizer_load_gguf"](shard_b)
@@ -1399,6 +1645,7 @@ def _run_gguf_native(
                 anonymize=anonymize,
                 tokenizer_mode="gguf_native",
                 mode_label=mode,
+                prefill_sweep=prefill_sweep,
             )
 
         # Dense RAM path (CPU)
@@ -1462,9 +1709,12 @@ def _run_gguf_native(
         peak_rss = round(get_peak_rss_mb(), 2)
         res: dict[str, Any] = {
             "status": "ok",
+            "version": _NEXUS_VERSION,
+            "codename": _NEXUS_CODENAME,
             "mode": mode,
             "backend_mode": "cpu_dense_ram",
             "tokenizer_mode": "gguf_native",
+            "gpu_hooks_v2": False,
             "open_ms": round(open_ms, 3),
             "load_ms": round(open_ms, 3),
             "attach_gpu_ms": 0.0,
@@ -1482,6 +1732,16 @@ def _run_gguf_native(
             "vram_mb": 0.0,
             "gpu_calls": 0,
             "cpu_calls": 0,
+            "fused_gpu_calls": 0,
+            "fused_projections_saved": 0,
+            "ram_reclaimed_mb": 0.0,
+            "ple_cached_mb": 0.0,
+            "promoted_layers": 0,
+            "gpu_argmax_calls": 0,
+            "zero_copy_mb": 0.0,
+            "uma_cpu_routed_calls": 0,
+            "moe_hot_cache_hits": 0,
+            "moe_prefetch_calls": 0,
             "streamed_layers": 0,
             "pinned_layers": int(info.get("layers", 0)),
             "disk_bytes_read": 0,
@@ -1500,6 +1760,17 @@ def _run_gguf_native(
                 "decoded_chars": len(text),
             },
         }
+        if prefill_sweep and len(prompt_ids) > 0:
+            rep = (64 + len(prompt_ids) - 1) // len(prompt_ids)
+            p64 = np.ascontiguousarray((prompt_ids * rep)[:64], dtype=np.int32)
+            l64 = np.empty((1, max(1, vocab)), dtype=np.float32)
+            fns["nexus_runtime_reset_cache"](rt_dense)
+            t64 = time.perf_counter()
+            rc_64 = int(fns["nexus_runtime_forward_f32"](rt_dense, p64.ctypes.data, 64, 0, 1, 1, l64.ctypes.data))
+            dt64_ms = (time.perf_counter() - t64) * 1e3
+            if rc_64 == 0 and dt64_ms > 0.0:
+                res["prefill_64_ms"] = round(dt64_ms, 3)
+                res["prefill_64_tok_s"] = round(64.0 / max(dt64_ms * 1e-3, 1e-6), 3)
         if not anonymize:
             preview = text[:240]
             res["generated_preview"] = preview
@@ -1526,6 +1797,7 @@ def _run_safetensors_native(
     max_tokens: int,
     prompt: str,
     anonymize: bool,
+    prefill_sweep: bool = True,
 ) -> dict[str, Any] | None:
     lib = _get_core_lib()
     if lib is None:
@@ -1604,6 +1876,7 @@ def _run_safetensors_native(
             anonymize=anonymize,
             tokenizer_mode=tokenizer_mode,
             mode_label="cpu_safetensors_streaming",
+            prefill_sweep=prefill_sweep,
         )
     finally:
         if rt_stream is not None and "nexus_streaming_runtime_destroy" in fns:
@@ -1716,6 +1989,7 @@ def benchmark_model(
     prompt: str = _DEFAULT_PROMPT,
     n_threads: int = 6,
     anonymize: bool = False,
+    prefill_sweep: bool = True,
 ) -> dict[str, Any]:
     raw_path = pathlib.Path(model_path)
     if not raw_path.exists():
@@ -1774,6 +2048,8 @@ def benchmark_model(
     )
 
     report: dict[str, Any] = {
+        "version": _NEXUS_VERSION,
+        "codename": _NEXUS_CODENAME,
         "anonymized": bool(anonymize),
         "manifest": manifest,
         "tier_plan": tier_plan,
@@ -1793,6 +2069,7 @@ def benchmark_model(
             max_tokens=max_tokens,
             prompt=prompt,
             anonymize=anonymize,
+            prefill_sweep=prefill_sweep,
         )
         if anonymize and "detail" in nexus_res:
             nexus_res["detail"] = _scrub_sensitive(str(nexus_res["detail"]))
@@ -1820,6 +2097,7 @@ def benchmark_model(
             max_tokens=max_tokens,
             prompt=prompt,
             anonymize=anonymize,
+            prefill_sweep=prefill_sweep,
         )
         if native_st is not None:
             if anonymize and "detail" in native_st:
@@ -1921,7 +2199,7 @@ def benchmark_model(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="NEXUS v52.0 OMNIVERSAL Real-Model Benchmark Harness")
+    parser = argparse.ArgumentParser(description="NEXUS v53.0 HYPERION Real-Model Benchmark Harness")
     parser.add_argument("--model", required=True, type=str, help="Path to model file or HF directory")
     parser.add_argument("--baseline-bench", default="", type=str, help="Optional external benchmark CLI executable")
     parser.add_argument("--baseline-cli", default="", type=str, help="Optional external generation CLI executable")
@@ -1932,6 +2210,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-tokens", default=32, type=int, help="Max new tokens to generate")
     parser.add_argument("--prompt", default=_DEFAULT_PROMPT, type=str, help="Prompt text for TTFT/sanity check")
     parser.add_argument("--n-threads", default=6, type=int, help="Thread count for optional baseline CLI")
+    parser.add_argument("--prefill-sweep", dest="prefill_sweep", action="store_true", default=True, help="Run M=64 prefill sweep when streamed_layers == 0 (default: on)")
+    parser.add_argument("--no-prefill-sweep", dest="prefill_sweep", action="store_false", help="Disable M=64 prefill sweep")
     parser.add_argument("--anonymize", action="store_true", help="Strip paths, filenames, hostnames, URLs, and model brand strings from JSON output")
     parser.add_argument("--out", default="", type=str, help="Optional JSON output path")
     args = parser.parse_args(argv)
@@ -1948,6 +2228,7 @@ def main(argv: list[str] | None = None) -> int:
         prompt=args.prompt,
         n_threads=args.n_threads,
         anonymize=args.anonymize,
+        prefill_sweep=args.prefill_sweep,
     )
     payload = json.dumps(report, indent=2)
     if args.out:

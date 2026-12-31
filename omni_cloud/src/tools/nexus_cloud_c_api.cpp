@@ -877,6 +877,7 @@ static inline uint64_t nexus_quant_row_bytes(int32_t qtype, uint32_t cols) noexc
     if (qtype == 2 || qtype == 40) return static_cast<uint64_t>(cols / 32u) * 18ull;
     if (qtype == 8) return static_cast<uint64_t>(cols / 32u) * 34ull;
     if (qtype == 41 || qtype == 43) return static_cast<uint64_t>(cols / 32u) * 10ull;
+    if (qtype == 10) return static_cast<uint64_t>(cols / 256u) * 84ull;
     if (qtype == 11) return static_cast<uint64_t>(cols / 256u) * 110ull;
     if (qtype == 12) return static_cast<uint64_t>(cols / 256u) * 144ull;
     if (qtype == 13) return static_cast<uint64_t>(cols / 256u) * 176ull;
@@ -894,7 +895,7 @@ static inline bool nexus_quant_valid_shape(int32_t qtype, uint32_t cols) noexcep
     if (cols == 0u) return false;
     if (qtype == 30) return true;
     if (qtype == 2 || qtype == 8 || qtype == 20 || qtype == 40 || qtype == 41 || qtype == 43) return (cols % 32u) == 0u;
-    if (qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 16 || qtype == 21 || qtype == 22 || qtype == 23) return (cols % 256u) == 0u;
+    if (qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 16 || qtype == 21 || qtype == 22 || qtype == 23) return (cols % 256u) == 0u;
     return false;
 }
 
@@ -5330,6 +5331,233 @@ NEXUS_CLOUD_API int32_t nexus_cloud_fill_stream_gpu_hooks(
     out->remove_tensor = &nexus_stream_hook_remove_tensor;
     out->vram_budget_bytes = vram_budget_bytes;
     out->stream_vram_cap_bytes = stream_vram_cap_bytes;
+    return 1;
+}
+
+#ifndef NEXUS_STREAM_GPU_FLAG_UNIFIED_MEMORY
+#define NEXUS_STREAM_GPU_FLAG_UNIFIED_MEMORY (1u << 0)
+#endif
+#ifndef NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR
+#define NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR (1u << 1)
+#endif
+
+// Local ABI-compatible mirror of NexusStreamGpuHooksV2 (native/nexus_c_api.h).
+struct NexusStreamGpuHooksV2Abi {
+    NexusStreamGpuHooksAbi base;
+    int32_t (*multi_linear_shared_x_f32)(
+        void* ctx,
+        uint32_t count,
+        const uint64_t* tids,
+        const int32_t* qtypes,
+        const uint32_t* rows_arr,
+        uint32_t cols,
+        const float* x,
+        uint32_t M,
+        float* const* y_ptrs);
+    int32_t (*ffn_act_down_f32)(
+        void* ctx,
+        uint64_t gate_tid,
+        uint64_t up_tid,
+        uint64_t down_tid,
+        int32_t gate_qtype,
+        int32_t up_qtype,
+        int32_t down_qtype,
+        int32_t act_kind,
+        const float* x,
+        uint32_t M,
+        uint32_t H,
+        uint32_t F,
+        float* y);
+    int32_t (*argmax_linear_f32)(
+        void* ctx,
+        uint64_t tid,
+        int32_t qtype,
+        const float* x_row,
+        uint32_t rows,
+        uint32_t cols,
+        int32_t* out_id,
+        float* out_max_val);
+    uint32_t flags;
+    uint32_t min_gpu_m;
+    int32_t (*put_tensor_zerocopy)(
+        void* ctx,
+        uint64_t tid,
+        int32_t qtype,
+        const void* persistent_host_ptr,
+        uint64_t nbytes,
+        uint32_t rows,
+        uint32_t cols);
+};
+static_assert(sizeof(NexusStreamGpuHooksAbi) == 56u, "NexusStreamGpuHooksAbi size mismatch");
+static_assert(offsetof(NexusStreamGpuHooksV2Abi, multi_linear_shared_x_f32) == 56u, "V2 offset mismatch");
+static_assert(offsetof(NexusStreamGpuHooksV2Abi, ffn_act_down_f32) == 64u, "V2 ffn_act_down_f32 offset mismatch");
+static_assert(offsetof(NexusStreamGpuHooksV2Abi, argmax_linear_f32) == 72u, "V2 argmax_linear_f32 offset mismatch");
+static_assert(offsetof(NexusStreamGpuHooksV2Abi, flags) == 80u, "V2 flags offset mismatch");
+static_assert(offsetof(NexusStreamGpuHooksV2Abi, min_gpu_m) == 84u, "V2 min_gpu_m offset mismatch");
+static_assert(offsetof(NexusStreamGpuHooksV2Abi, put_tensor_zerocopy) == 88u, "V2 put_tensor_zerocopy offset mismatch");
+static_assert(sizeof(NexusStreamGpuHooksV2Abi) == 96u, "NexusStreamGpuHooksV2Abi size mismatch");
+
+static uint32_t read_uma_min_gpu_m_env() noexcept {
+    uint32_t val = 32u;
+    auto parse = [&](const char* s) {
+        if (!s || s[0] == '\0') return;
+        uint64_t acc = 0ull;
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') return;
+            acc = acc * 10ull + static_cast<uint64_t>(*p - '0');
+            if (acc > 0xFFFFFFFFull) {
+                val = 0xFFFFFFFFu;
+                return;
+            }
+        }
+        val = (acc >= 1ull) ? static_cast<uint32_t>(acc) : 1u;
+    };
+#ifdef _WIN32
+    char* buf = nullptr;
+    size_t len = 0u;
+    if (_dupenv_s(&buf, &len, "NEXUS_UMA_MIN_GPU_M") == 0 && buf) {
+        parse(buf);
+        std::free(buf);
+    }
+#else
+    parse(std::getenv("NEXUS_UMA_MIN_GPU_M"));
+#endif
+    return (val >= 1u) ? val : 1u;
+}
+
+static int32_t nexus_stream_hook_v2_put_tensor_zerocopy(
+    void* ctx,
+    uint64_t tid,
+    int32_t qtype,
+    const void* persistent_host_ptr,
+    uint64_t nbytes,
+    uint32_t rows,
+    uint32_t cols) {
+    if (!ctx || !persistent_host_ptr || nbytes == 0ull || rows == 0u || cols == 0u) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready() || !ocl->is_unified_memory()) return 0;
+    if (!ocl->put_tensor_quant_zerocopy(
+            tid, qtype, static_cast<const uint8_t*>(persistent_host_ptr), nbytes, rows, cols, &h->last_error)) {
+        return 0;
+    }
+    erase_existing_tensor(h, tid, true);
+    h->gpu_quant_tids.insert(tid);
+    return 1;
+}
+
+static int32_t nexus_stream_hook_v2_multi_linear_shared_x_f32(
+    void* ctx,
+    uint32_t count,
+    const uint64_t* tids,
+    const int32_t* /*qtypes*/,
+    const uint32_t* rows_arr,
+    uint32_t cols,
+    const float* x,
+    uint32_t M,
+    float* const* y_ptrs) {
+    if (!ctx || count == 0u || !tids || !rows_arr || !x || !y_ptrs || M == 0u || cols == 0u) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (h->gpu_quant_tids.count(tids[i]) == 0u) return 0;
+    }
+    if (!ocl->multi_linear_quant_shared_x_host(count, tids, rows_arr, cols, x, M, y_ptrs, &h->last_error)) {
+        return 0;
+    }
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls += count;
+    return 1;
+}
+
+static int32_t nexus_stream_hook_v2_ffn_act_down_f32(
+    void* ctx,
+    uint64_t gate_tid,
+    uint64_t up_tid,
+    uint64_t down_tid,
+    int32_t /*gate_qtype*/,
+    int32_t /*up_qtype*/,
+    int32_t /*down_qtype*/,
+    int32_t act_kind,
+    const float* x,
+    uint32_t M,
+    uint32_t H,
+    uint32_t F,
+    float* y) {
+    if (!ctx || !x || !y || M == 0u || H == 0u || F == 0u || (act_kind != 0 && act_kind != 1)) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    if (h->gpu_quant_tids.count(gate_tid) == 0u ||
+        h->gpu_quant_tids.count(up_tid) == 0u ||
+        h->gpu_quant_tids.count(down_tid) == 0u) {
+        return 0;
+    }
+    if (!ocl->ffn_act_down_quant_host(gate_tid, up_tid, down_tid, act_kind, x, M, H, F, y, &h->last_error)) {
+        return 0;
+    }
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls += 3ull;
+    return 1;
+}
+
+static int32_t nexus_stream_hook_v2_argmax_linear_f32(
+    void* ctx,
+    uint64_t tid,
+    int32_t /*qtype*/,
+    const float* x_row,
+    uint32_t rows,
+    uint32_t cols,
+    int32_t* out_id,
+    float* out_max_val) {
+    if (!ctx || !x_row || !out_id || !out_max_val || rows == 0u || cols == 0u) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    if (h->gpu_quant_tids.count(tid) == 0u) return 0;
+    if (!ocl->argmax_linear_quant_host(tid, x_row, rows, cols, out_id, out_max_val, &h->last_error)) {
+        return 0;
+    }
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls++;
+    return 1;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_fill_stream_gpu_hooks_v2(
+    void* cloud_handle,
+    uint64_t vram_budget_bytes,
+    uint64_t stream_vram_cap_bytes,
+    void* out_hooks_v2_struct) {
+    if (!cloud_handle || !out_hooks_v2_struct) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(cloud_handle);
+    auto* pg = h->primary_gpu();
+    if (!pg || !pg->is_ready()) return 0;
+    auto* out = static_cast<NexusStreamGpuHooksV2Abi*>(out_hooks_v2_struct);
+    out->base.user_ctx = cloud_handle;
+    out->base.put_tensor = &nexus_stream_hook_put_tensor;
+    out->base.linear_f32 = &nexus_stream_hook_linear_f32;
+    out->base.stream_linear_f32 = &nexus_stream_hook_stream_linear_f32;
+    out->base.remove_tensor = &nexus_stream_hook_remove_tensor;
+    out->base.vram_budget_bytes = vram_budget_bytes;
+    out->base.stream_vram_cap_bytes = stream_vram_cap_bytes;
+    out->multi_linear_shared_x_f32 = &nexus_stream_hook_v2_multi_linear_shared_x_f32;
+    out->ffn_act_down_f32 = &nexus_stream_hook_v2_ffn_act_down_f32;
+    out->argmax_linear_f32 = &nexus_stream_hook_v2_argmax_linear_f32;
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(pg);
+    if (ocl && ocl->is_unified_memory()) {
+        out->flags = NEXUS_STREAM_GPU_FLAG_UNIFIED_MEMORY | NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR;
+        out->min_gpu_m = read_uma_min_gpu_m_env();
+        out->put_tensor_zerocopy = &nexus_stream_hook_v2_put_tensor_zerocopy;
+    } else {
+        out->flags = 0u;
+        out->min_gpu_m = 1u;
+        out->put_tensor_zerocopy = nullptr;
+    }
     return 1;
 }
 

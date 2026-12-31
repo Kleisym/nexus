@@ -1586,7 +1586,7 @@ def bench_24_refutation_15proof_summary(quick: bool = False) -> dict[str, Any]:
         "bench_24_refutation_15proof_summary",
     ]
     zs = _verify_zero_sleep_ast(pathlib.Path(__file__), b_names)
-    ok = bool(ref.get("all_passed") and num_proofs == 15 and bit_flips == 0 and zs["verified"] and zs["functions_checked"] == 10)
+    ok = bool(ref.get("all_passed") and num_proofs >= 15 and bit_flips == 0 and zs["verified"] and zs["functions_checked"] == 10)
     return {
         "status": "ok" if ok else "failed",
         "ok": ok,

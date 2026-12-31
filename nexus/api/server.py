@@ -53,6 +53,80 @@ _FIDELITY_MODE_MAP = {
     "LOSSLESS_BIT_EXACT": 2,
 }
 
+_NATIVE_STREAM_TELEMETRY_SPEC: tuple[tuple[str, str, str, str], ...] = (
+    ("fused_gpu_calls", "nexus_fused_gpu_calls_total", "counter", "Total fused GPU hook calls in native streaming runtime."),
+    ("fused_projections_saved", "nexus_fused_projections_saved_total", "counter", "Total linear projections fused into single GPU syncs."),
+    ("ram_reclaimed_bytes", "nexus_ram_reclaimed_bytes", "gauge", "Host RAM bytes reclaimed after GPU promotion."),
+    ("ple_cached_bytes", "nexus_ple_cached_bytes", "gauge", "Per-layer embedding cache bytes in native streaming runtime."),
+    ("promoted_layers", "nexus_promoted_layers", "gauge", "Number of layers promoted to VRAM."),
+    ("gpu_argmax_calls", "nexus_gpu_argmax_calls_total", "counter", "Total GPU argmax LM-head calls."),
+    ("zero_copy_bytes", "nexus_zero_copy_bytes", "gauge", "Zero-copy host-pointer bytes registered with UMA GPU."),
+    ("uma_cpu_routed_calls", "nexus_uma_cpu_routed_calls_total", "counter", "Total UMA decode calls routed directly to CPU."),
+    ("moe_hot_cache_hits", "nexus_moe_hot_cache_hits_total", "counter", "Total MoE hot-expert LRU cache hits."),
+    ("moe_prefetch_calls", "nexus_moe_prefetch_calls_total", "counter", "Total MoE expert prefetch calls."),
+    ("live_hits", "nexus_kv_live_hits_total", "counter", "Total live in-memory KV/SSM prefix cache hits."),
+    ("disk_hits", "nexus_kv_disk_hits_total", "counter", "Total disk snapshot (NXSS0001) prefix cache hits."),
+    ("tier0_live_hits", "nexus_prefix_tier0_live_hits_total", "counter", "Total Tier-0 live KV/SSM prefix cache hits."),
+    ("tier0_rewind_hits", "nexus_prefix_tier0_rewind_hits_total", "counter", "Total Tier-0 O(1) KV prefix rewind hits."),
+    ("tier1_ram_hits", "nexus_prefix_tier1_ram_hits_total", "counter", "Total Tier-1 L1 RAM NXSS0001 snapshot prefix hits."),
+    ("tier2_disk_hits", "nexus_prefix_tier2_disk_hits_total", "counter", "Total Tier-2 L2 disk NXSS0001 snapshot prefix hits."),
+    ("tokens_skipped_total", "nexus_prefix_tokens_skipped_total", "counter", "Total prompt tokens skipped via Instant Pre-Thinking Recall."),
+)
+_NATIVE_STREAM_SUBDICTS: tuple[str, ...] = (
+    "gpu_stats_v2",
+    "gpu_stats",
+    "gpu",
+    "native_streaming",
+    "kv_stats",
+    "kv",
+    "prefix_cache",
+    "prefix_vault",
+    "state_cache",
+)
+
+_DEFAULT_PREFIX_VAULT_STATS: dict[str, Any] = {
+    "tier0_live_hits": 0,
+    "tier0_rewind_hits": 0,
+    "tier1_ram_hits": 0,
+    "tier2_disk_hits": 0,
+    "tokens_skipped_total": 0,
+    "docs_indexed": 0,
+    "chunks_indexed": 0,
+    "restore_ms_avg": 0.0,
+}
+
+
+def _extract_prefix_vault_stats(bs: Mapping[str, Any] | None) -> dict[str, Any]:
+    out: dict[str, Any] = dict(_DEFAULT_PREFIX_VAULT_STATS)
+    if not isinstance(bs, Mapping):
+        return out
+    sub = bs.get("prefix_vault")
+    if isinstance(sub, Mapping):
+        out.update(dict(sub))
+    return out
+
+
+def _extract_native_stream_telemetry(bs: Mapping[str, Any] | None) -> dict[str, int]:
+    if not isinstance(bs, Mapping):
+        return {}
+    found: dict[str, int] = {}
+    for key, _prom_name, _prom_type, _prom_help in _NATIVE_STREAM_TELEMETRY_SPEC:
+        val: Any = None
+        if key in bs and bs[key] is not None:
+            val = bs[key]
+        else:
+            for sub_k in _NATIVE_STREAM_SUBDICTS:
+                sub = bs.get(sub_k)
+                if isinstance(sub, Mapping) and key in sub and sub[key] is not None:
+                    val = sub[key]
+                    break
+        if val is not None:
+            try:
+                found[key] = int(val)
+            except (TypeError, ValueError):
+                pass
+    return found
+
 
 def _prom_escape(value: str) -> str:
     return str(value).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
@@ -1042,6 +1116,7 @@ def _extract_handle_telemetry(handle: Any) -> dict[str, Any]:
     else:
         out["backend_degen_events"] = int(bs.get("degeneration_events_total", bs.get("degeneration_events", 0)))
         out["nan_inf_logits_total"] = int(bs.get("nan_inf_logits_total", bs.get("nan_inf_events", 0)))
+    out.update(_extract_native_stream_telemetry(bs))
     return out
 
 
@@ -2250,7 +2325,8 @@ def create_app(
     prefix_vault: Any = None,
     nexter_runtime: Any = None,
     api_key: str | None = None,
-    ping_interval_s: float = 15.0,
+    ping_interval_s: float = 5.0,
+    first_read_max_tokens: int = 0,
     pool: NexusModelPool | None = None,
     lifespan: Any = None,
     prefill_engine: Any = None,
@@ -2269,9 +2345,42 @@ def create_app(
         has_cjk_bleed,
     )
 
-    app_kwargs: dict[str, Any] = {"title": f"{VERSION_LABEL} API", "version": __version__}
-    if lifespan is not None:
-        app_kwargs["lifespan"] = lifespan
+    async def _safe_close_backend(_app: FastAPI) -> None:
+        be = getattr(_app.state, "backend", None)
+        if be is None:
+            return
+        if bool(getattr(be, "_closed", False)) or bool(getattr(be, "closed", False)):
+            return
+        close_fn = getattr(be, "close", None)
+        if not callable(close_fn):
+            return
+        try:
+            if inspect.iscoroutinefunction(close_fn):
+                await close_fn()
+            else:
+                close_fn()
+        except Exception:
+            pass
+
+    @asynccontextmanager
+    async def _server_lifespan(_app: FastAPI):
+        if lifespan is not None:
+            try:
+                async with lifespan(_app):
+                    yield
+            finally:
+                await _safe_close_backend(_app)
+        else:
+            try:
+                yield
+            finally:
+                await _safe_close_backend(_app)
+
+    app_kwargs: dict[str, Any] = {
+        "title": f"{VERSION_LABEL} API",
+        "version": __version__,
+        "lifespan": _server_lifespan,
+    }
     app = FastAPI(**app_kwargs)
     started_at = time.time()
     effective_api_key = os.environ.get("NEXUS_API_KEY", "") if api_key is None else str(api_key)
@@ -2305,6 +2414,11 @@ def create_app(
         "cross_turn_loops_broken_total": 0,
         "cjk_bleed_detected_total": 0,
         "sse_heartbeats_total": 0,
+        "prefill_cancellations_total": 0,
+        "first_read_ingests_total": 0,
+        "first_read_tokens_saved_total": 0,
+        "multimodal_ingests_total": 0,
+        "multimodal_units_saved_total": 0,
     }
     ttft_samples_s: deque[float] = deque(maxlen=512)
     itl_samples_s: deque[float] = deque(maxlen=2048)
@@ -2325,6 +2439,41 @@ def create_app(
     app.state.supercluster = supercluster
     app.state.active_resource_preset = None
     app.state.active_resource_budget = None
+    from ..core.prefix_vault import (
+        FirstReadDocumentIngestor,
+        UniversalFirstReadPipeline,
+        compute_effective_bandwidth_report,
+    )
+    existing_fr = getattr(backend, "_first_read", None) if backend is not None else None
+    existing_dm = getattr(backend, "_doc_memory", None) if backend is not None else None
+    app.state.doc_ingestor = (
+        existing_fr
+        if existing_fr is not None
+        else FirstReadDocumentIngestor(doc_memory=existing_dm)
+    )
+    app.state.multimodal_ingestor = UniversalFirstReadPipeline(doc_ingestor=app.state.doc_ingestor)
+    try:
+        _env_fr = int(os.environ.get("NEXUS_FIRST_READ_MAX_TOKENS", "0") or "0")
+    except ValueError:
+        _env_fr = 0
+    effective_first_read_tokens = max(0, int(first_read_max_tokens or _env_fr))
+
+    def _maybe_condense_first_read(request: Request, in_msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        hdr_raw = request.headers.get("x-nexus-first-read-budget")
+        try:
+            eff_b = int(hdr_raw) if hdr_raw is not None and str(hdr_raw).strip() else effective_first_read_tokens
+        except ValueError:
+            eff_b = effective_first_read_tokens
+        if eff_b <= 0:
+            return in_msgs
+        new_msgs, fr_info = app.state.doc_ingestor.condense_messages(
+            in_msgs,
+            threshold_tokens=max(eff_b, int(eff_b * 1.5)),
+            target_tokens=eff_b,
+        )
+        counters["first_read_ingests_total"] += int(fr_info.get("condensed_count", 0))
+        counters["first_read_tokens_saved_total"] += int(fr_info.get("tokens_saved", 0))
+        return new_msgs
     app.state.active_resource_report = None
     app.state.telemetry_history = deque(maxlen=120)
 
@@ -2360,17 +2509,20 @@ def create_app(
         fidelity_mode = "QUANTIZED_FAST"
         kv_crc32_failures = 0
         backend_degen_events = 0
+        backend_prefill_cancellations = 0
         nan_inf_logits = 0
         moe_cache_hit_rate = 0.0
         mla_kv_compression_ratio = 1.0
         selfspec_tokens_per_verify = 1.0
         e2e_speedup_vs_ar = 1.0
+        native_stream_tel: dict[str, int] = {}
 
         be = app.state.backend
         if be is not None and hasattr(be, "stats") and callable(be.stats):
             try:
                 bs = be.stats()
                 if isinstance(bs, dict):
+                    native_stream_tel = _extract_native_stream_telemetry(bs)
                     spec_acc = float(bs.get("spec_acceptance_ratio", bs.get("acceptance_rate", spec_acc)))
                     kv_bytes = int(bs.get("kv_memory_bytes", kv_bytes))
                     nxar_bytes = int(bs.get("nxar_vault_bytes", nxar_bytes))
@@ -2405,6 +2557,9 @@ def create_app(
                         )
                     nan_inf_logits = int(
                         bs.get("nan_inf_logits_total", bs.get("nan_inf_events", nan_inf_logits))
+                    )
+                    backend_prefill_cancellations = int(
+                        bs.get("prefill_cancellations_total", backend_prefill_cancellations)
                     )
                     moe_cache_hit_rate = float(bs.get("moe_cache_hit_rate", moe_cache_hit_rate))
                     mla_kv_compression_ratio = float(
@@ -2493,7 +2648,7 @@ def create_app(
             except Exception:
                 pass
 
-        return {
+        rt_out: dict[str, Any] = {
             "spec_acceptance_ratio": spec_acc,
             "kv_memory_bytes": kv_bytes,
             "nxar_vault_bytes": nxar_bytes,
@@ -2506,6 +2661,14 @@ def create_app(
             "fidelity_mode_num": _FIDELITY_MODE_MAP.get(fidelity_mode.upper(), 0),
             "kv_crc32_failures_total": kv_crc32_failures,
             "degeneration_events_total": backend_degen_events + counters["degeneration_events_total"],
+            "prefill_cancellations_total": backend_prefill_cancellations + counters["prefill_cancellations_total"],
+            "first_read_ingests_total": counters["first_read_ingests_total"],
+            "first_read_tokens_saved_total": counters["first_read_tokens_saved_total"],
+            "multimodal_ingests_total": counters["multimodal_ingests_total"],
+            "multimodal_units_saved_total": counters["multimodal_units_saved_total"],
+            "effective_input_multiplier": float(
+                app.state.multimodal_ingestor.stats().get("effective_input_multiplier", 1.0)
+            ),
             "cross_turn_loops_broken_total": counters["cross_turn_loops_broken_total"],
             "cjk_bleed_detected_total": counters["cjk_bleed_detected_total"],
             "nan_inf_logits_total": nan_inf_logits,
@@ -2514,6 +2677,9 @@ def create_app(
             "selfspec_tokens_per_verify": selfspec_tokens_per_verify,
             "e2e_speedup_vs_ar": e2e_speedup_vs_ar,
         }
+        if native_stream_tel:
+            rt_out.update(native_stream_tel)
+        return rt_out
 
     def _collect_prefill_stats() -> dict[str, Any]:
         default_stats: dict[str, Any] = {
@@ -2664,6 +2830,13 @@ def create_app(
             "# TYPE nexus_e2e_speedup_vs_ar gauge",
             f"nexus_e2e_speedup_vs_ar {rt['e2e_speedup_vs_ar']:.6f}",
         ]
+        for ns_key, ns_prom, ns_type, ns_help in _NATIVE_STREAM_TELEMETRY_SPEC:
+            if ns_key in rt:
+                lines.extend([
+                    f"# HELP {ns_prom} {ns_help}",
+                    f"# TYPE {ns_prom} {ns_type}",
+                    f"{ns_prom} {int(rt[ns_key])}",
+                ])
         active_pool: NexusModelPool | None = app.state.pool
         sched_running = 0
         sched_waiting = 0
@@ -2814,6 +2987,24 @@ def create_app(
             "# HELP nexus_sse_heartbeats_total Total JSON SSE idle heartbeat chunks emitted.",
             "# TYPE nexus_sse_heartbeats_total counter",
             f"nexus_sse_heartbeats_total {counters['sse_heartbeats_total']}",
+            "# HELP nexus_prefill_cancellations_total Total prefill requests aborted on client disconnect.",
+            "# TYPE nexus_prefill_cancellations_total counter",
+            f"nexus_prefill_cancellations_total {int(rt.get('prefill_cancellations_total', counters['prefill_cancellations_total']))}",
+            "# HELP nexus_first_read_ingests_total Total oversized documents condensed via first-read ingestor.",
+            "# TYPE nexus_first_read_ingests_total counter",
+            f"nexus_first_read_ingests_total {counters['first_read_ingests_total']}",
+            "# HELP nexus_first_read_tokens_saved_total Total estimated prompt tokens avoided via first-read indexing.",
+            "# TYPE nexus_first_read_tokens_saved_total counter",
+            f"nexus_first_read_tokens_saved_total {counters['first_read_tokens_saved_total']}",
+            "# HELP nexus_multimodal_ingests_total Total multimodal artifacts ingested via universal first-read pipeline.",
+            "# TYPE nexus_multimodal_ingests_total counter",
+            f"nexus_multimodal_ingests_total {counters['multimodal_ingests_total']}",
+            "# HELP nexus_multimodal_units_saved_total Total multimodal patch/frame/token units avoided via lossless dedup & compression.",
+            "# TYPE nexus_multimodal_units_saved_total counter",
+            f"nexus_multimodal_units_saved_total {counters['multimodal_units_saved_total']}",
+            "# HELP nexus_effective_input_multiplier Effective input work-avoidance multiplier across multimodal and prefix pipelines.",
+            "# TYPE nexus_effective_input_multiplier gauge",
+            f"nexus_effective_input_multiplier {float(rt.get('effective_input_multiplier', 1.0)):.6f}",
             "# HELP nexus_responses_requests_total Total OpenAI /v1/responses requests handled.",
             "# TYPE nexus_responses_requests_total counter",
             f"nexus_responses_requests_total {counters['responses_requests']}",
@@ -2973,6 +3164,13 @@ def create_app(
             "selfspec_tokens_per_verify": rt_stats["selfspec_tokens_per_verify"],
             "e2e_speedup_vs_ar": rt_stats["e2e_speedup_vs_ar"],
         }
+        ns_snapshot = {
+            ns_key: rt_stats[ns_key]
+            for ns_key, _prom, _ptype, _help in _NATIVE_STREAM_TELEMETRY_SPEC
+            if ns_key in rt_stats
+        }
+        if ns_snapshot:
+            out["native_streaming"] = ns_snapshot
         for label, obj in (
             ("text_backend", app.state.backend),
             ("diffusion", app.state.diffusion_backend),
@@ -2999,11 +3197,19 @@ def create_app(
                 out["nexter"] = ns_fn() if callable(ns_fn) else {"attached": True}
             except Exception as exc:
                 out["nexter"] = {"error": str(exc)}
+        be_stats = out.get("text_backend") if isinstance(out.get("text_backend"), dict) else {}
+        be_pv = be_stats.get("prefix_vault") if isinstance(be_stats.get("prefix_vault"), Mapping) else None
         if app.state.prefix_vault is not None and hasattr(app.state.prefix_vault, "stats") and callable(app.state.prefix_vault.stats):
             try:
-                out["prefix_vault"] = app.state.prefix_vault.stats()
+                pv_merged = dict(app.state.prefix_vault.stats())
+                if be_pv is not None:
+                    for pv_k, pv_v in be_pv.items():
+                        pv_merged.setdefault(pv_k, pv_v)
+                out["prefix_vault"] = pv_merged
             except Exception as exc:
                 out["prefix_vault"] = {"error": str(exc)}
+        elif be_pv is not None:
+            out["prefix_vault"] = _extract_prefix_vault_stats(be_stats)
         else:
             out["prefix_vault"] = {"available": False}
         if app.state.cloud_cube is not None and hasattr(app.state.cloud_cube, "snapshot"):
@@ -3017,7 +3223,6 @@ def create_app(
             except Exception as exc:
                 out["mesh"] = {"error": str(exc)}
 
-        be_stats = out.get("text_backend") if isinstance(out.get("text_backend"), dict) else {}
         fc_out = be_stats.get("fidelity_certificate")
         if fc_out is None:
             state_fc = getattr(app.state, "fidelity_certificate", None) or getattr(app.state.backend, "fidelity_certificate", None)
@@ -3101,6 +3306,208 @@ def create_app(
             status_code=501,
             content={"error": {"type": "not_implemented", "message": "PrefixSlotVault is not configured."}},
         )
+
+    @app.post("/v1/nexus/prefix/warm")
+    async def nexus_prefix_warm(request: Request) -> Any:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "error": {"type": "invalid_request_error", "message": "Invalid JSON body."}},
+            )
+        if not isinstance(body, Mapping):
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "error": {"type": "invalid_request_error", "message": "Request body must be a JSON object."}},
+            )
+        target: Any = None
+        if body.get("messages") is not None:
+            msgs = body.get("messages")
+            if not isinstance(msgs, list) or len(msgs) == 0:
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": {"type": "invalid_request_error", "message": "'messages' must be a non-empty list."}},
+                )
+            target = msgs
+        elif body.get("text") is not None:
+            txt = body.get("text")
+            if not isinstance(txt, str) or not txt:
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": {"type": "invalid_request_error", "message": "'text' must be a non-empty string."}},
+                )
+            target = txt
+        else:
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "error": {"type": "invalid_request_error", "message": "Provide 'messages' or 'text'."}},
+            )
+        label = str(body.get("label") or "")
+        be = app.state.backend
+        warm_fn = getattr(be, "warm_prefix", None) if be is not None else None
+        if not callable(warm_fn):
+            return JSONResponse(
+                status_code=501,
+                content={"ok": False, "reason": "backend_does_not_support_prefix_warm"},
+            )
+        res = warm_fn(target, label=label)
+        if inspect.isawaitable(res):
+            res = await res
+        if isinstance(res, dict):
+            return res
+        return {"ok": True, "result": res}
+
+    @app.get("/v1/nexus/prefix/stats")
+    async def nexus_prefix_stats() -> dict[str, Any]:
+        be = app.state.backend
+        if be is not None and hasattr(be, "stats") and callable(be.stats):
+            try:
+                bs = be.stats()
+                if isinstance(bs, Mapping):
+                    return _extract_prefix_vault_stats(bs)
+            except Exception:
+                pass
+        return dict(_DEFAULT_PREFIX_VAULT_STATS)
+
+    @app.post("/v1/nexus/documents/ingest")
+    async def nexus_documents_ingest(request: Request) -> Any:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"ok": False, "error": {"type": "invalid_request_error", "message": "Invalid JSON body."}})
+        if not isinstance(body, Mapping) or not isinstance(body.get("text"), str):
+            return JSONResponse(status_code=400, content={"ok": False, "error": {"type": "invalid_request_error", "message": "Provide string field 'text'."}})
+        res = app.state.doc_ingestor.ingest_and_condense(
+            str(body["text"]),
+            query=str(body.get("query") or ""),
+            doc_id=(str(body["doc_id"]) if body.get("doc_id") is not None else None),
+            target_tokens=max(128, int(body.get("target_tokens") or 900)),
+        )
+        if res.get("condensed"):
+            counters["first_read_ingests_total"] += 1
+            counters["first_read_tokens_saved_total"] += max(0, int(res["raw_tokens_est"]) - int(res["condensed_tokens_est"]))
+        return res
+
+    @app.post("/v1/nexus/documents/recall")
+    async def nexus_documents_recall(request: Request) -> Any:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"ok": False, "error": {"type": "invalid_request_error", "message": "Invalid JSON body."}})
+        if not isinstance(body, Mapping):
+            return JSONResponse(status_code=400, content={"ok": False, "error": {"type": "invalid_request_error", "message": "Request body must be a JSON object."}})
+        if body.get("doc_id") and body.get("start_line") is not None:
+            doc_id = str(body["doc_id"])
+            s_line = max(1, int(body.get("start_line") or 1))
+            e_line = int(body["end_line"]) if body.get("end_line") is not None else None
+            txt = app.state.doc_ingestor.doc_memory.get_lines(doc_id, start_line=s_line, end_line=e_line)
+            return {"ok": bool(txt), "doc_id": doc_id, "start_line": s_line, "end_line": e_line, "text": txt}
+        q = str(body.get("query") or "")
+        top_k = max(1, min(32, int(body.get("top_k") or 4)))
+        hits = app.state.doc_ingestor.doc_memory.recall(q, top_k=top_k)
+        return {"ok": True, "query": q, "hits": hits}
+
+    @app.get("/v1/nexus/documents/stats")
+    async def nexus_documents_stats() -> dict[str, Any]:
+        return app.state.doc_ingestor.stats()
+
+    @app.post("/v1/nexus/multimodal/ingest")
+    async def nexus_multimodal_ingest(request: Request) -> Any:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"ok": False, "error": {"type": "invalid_request_error", "message": "Invalid JSON body."}})
+        if not isinstance(body, Mapping):
+            return JSONResponse(status_code=400, content={"ok": False, "error": {"type": "invalid_request_error", "message": "Request body must be a JSON object."}})
+        modality = str(body.get("modality") or "").strip().lower()
+        aid = str(body["artifact_id"]) if body.get("artifact_id") is not None else None
+        mm = app.state.multimodal_ingestor
+        try:
+            if modality == "text":
+                if not isinstance(body.get("text"), str):
+                    return JSONResponse(status_code=400, content={"ok": False, "error": {"type": "invalid_request_error", "message": "Provide string field 'text'."}})
+                res = mm.ingest_text(
+                    str(body["text"]),
+                    query=str(body.get("query") or ""),
+                    doc_id=aid or (str(body["doc_id"]) if body.get("doc_id") is not None else None),
+                    target_tokens=max(128, int(body.get("target_tokens") or 900)),
+                )
+            elif modality == "image":
+                src = body.get("data") if "data" in body else body.get("image")
+                if src is None:
+                    return JSONResponse(status_code=400, content={"ok": False, "error": {"type": "invalid_request_error", "message": "Provide 'data' or 'image'."}})
+                res = mm.ingest_image(
+                    src,
+                    artifact_id=aid,
+                    patch_size=max(1, int(body.get("patch_size") or 16)),
+                    target_tokens=max(1, int(body.get("target_tokens") or 64)),
+                )
+            elif modality == "video":
+                src = body.get("frames") if "frames" in body else body.get("data")
+                if src is None:
+                    return JSONResponse(status_code=400, content={"ok": False, "error": {"type": "invalid_request_error", "message": "Provide 'frames' or 'data'."}})
+                tpf = body.get("target_tokens_per_frame", 32)
+                res = mm.ingest_video(
+                    src,
+                    artifact_id=aid,
+                    sim_thresh=float(body.get("sim_thresh", 0.95)),
+                    max_skip=max(1, int(body.get("max_skip", 16))),
+                    target_tokens_per_frame=(None if tpf is None else max(1, int(tpf))),
+                    patch_size=max(1, int(body.get("patch_size") or 16)),
+                )
+            elif modality == "audio":
+                src = body.get("samples") if "samples" in body else body.get("data")
+                if src is None:
+                    return JSONResponse(status_code=400, content={"ok": False, "error": {"type": "invalid_request_error", "message": "Provide 'samples' or 'data'."}})
+                res = mm.ingest_audio(
+                    src,
+                    sample_rate=max(1, int(body.get("sample_rate") or 16000)),
+                    artifact_id=aid,
+                    frame_ms=float(body.get("frame_ms", 25.0)),
+                    hop_ms=float(body.get("hop_ms", 10.0)),
+                    energy_ratio=float(body.get("energy_ratio", 0.05)),
+                    flux_thresh=float(body.get("flux_thresh", 0.15)),
+                    min_rms=float(body.get("min_rms", 1e-3)),
+                )
+            else:
+                return JSONResponse(status_code=400, content={"ok": False, "error": {"type": "invalid_request_error", "message": "modality must be one of: text, image, video, audio."}})
+        except (ValueError, TypeError) as exc:
+            return JSONResponse(status_code=400, content={"ok": False, "error": {"type": "invalid_request_error", "message": str(exc)}})
+
+        counters["multimodal_ingests_total"] += 1
+        counters["multimodal_units_saved_total"] += int(res.get("units_saved", 0))
+        if modality == "text" and res.get("condensed"):
+            counters["first_read_ingests_total"] += 1
+            counters["first_read_tokens_saved_total"] += int(res.get("units_saved", 0))
+        # Omit large nested ndarray payload from JSON HTTP response.
+        json_out: dict[str, Any] = {}
+        for k, v in res.items():
+            if k in ("condensed_tokens", "condensed_features"):
+                if v is not None and hasattr(v, "shape"):
+                    json_out[f"{k}_shape"] = [int(s) for s in v.shape]
+                continue
+            json_out[k] = v
+        return json_out
+
+    @app.get("/v1/nexus/bandwidth/report")
+    async def nexus_bandwidth_report() -> dict[str, Any]:
+        rt_stats = _collect_runtime_telemetry()
+        pf_stats = _collect_prefill_stats()
+        mm_stats = app.state.multimodal_ingestor.stats()
+        report = compute_effective_bandwidth_report(
+            rt_stats,
+            prefix_stats={
+                "prefill_tokens_total": int(pf_stats.get("tokens_total", 0)),
+                "tokens_skipped_total": max(
+                    int(rt_stats.get("tokens_skipped_total", 0)),
+                    int(pf_stats.get("tokens_reused_total", 0)),
+                ),
+            },
+            multimodal_stats=mm_stats,
+        )
+        report["multimodal"] = mm_stats
+        return report
 
     @app.get("/v1/nexus/prefix_slots/stats")
     async def prefix_slots_stats() -> Any:
@@ -3401,6 +3808,7 @@ def create_app(
                 else:
                     msgs.append({"role": "user", "content": str(item)})
         req_max = int(body.get("max_output_tokens") or body.get("max_tokens") or 256)
+        msgs = _maybe_condense_first_read(request, msgs)
         r_cfg = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else None
         ct_kw = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else None
         norm_r = normalize_reasoning_params(
@@ -3436,7 +3844,9 @@ def create_app(
                     "response": {"id": resp_id, "object": "response", "status": "in_progress", "model": model_id},
                 }
                 yield f"event: response.created\ndata: {json.dumps(created_ev)}\n\n"
-                stream_it = _stream_backend_tokens(app.state.backend, msgs, options=options).__aiter__()
+                resp_cancel_ev = threading.Event()
+                resp_opts = {**options, "cancel_event": resp_cancel_ev}
+                stream_it = _stream_backend_tokens(app.state.backend, msgs, options=resp_opts).__aiter__()
                 acc_text = ""
                 _END = object()
 
@@ -3448,19 +3858,36 @@ def create_app(
 
                 ntask: asyncio.Task[Any] | None = None
                 ping_wait = max(0.05, float(ping_interval_s))
+                poll_s = min(0.25, ping_wait)
+                last_hb_t = time.perf_counter()
                 try:
                     while True:
                         if await request.is_disconnected():
+                            resp_cancel_ev.set()
+                            ca = getattr(app.state.backend, "cancel_active", None)
+                            if callable(ca):
+                                ca()
+                            if not acc_text:
+                                counters["prefill_cancellations_total"] += 1
                             break
                         if ntask is None:
                             ntask = asyncio.create_task(_nx())
-                        done_s, _ = await asyncio.wait({ntask}, timeout=ping_wait)
+                        done_s, _ = await asyncio.wait({ntask}, timeout=poll_s)
                         if not done_s:
                             if await request.is_disconnected():
+                                resp_cancel_ev.set()
+                                ca = getattr(app.state.backend, "cancel_active", None)
+                                if callable(ca):
+                                    ca()
+                                if not acc_text:
+                                    counters["prefill_cancellations_total"] += 1
                                 break
-                            counters["sse_heartbeats_total"] += 1
-                            hb = {"type": "response.heartbeat", "response_id": resp_id}
-                            yield f"event: response.heartbeat\ndata: {json.dumps(hb)}\n\n"
+                            if (time.perf_counter() - last_hb_t) >= ping_wait:
+                                last_hb_t = time.perf_counter()
+                                counters["sse_heartbeats_total"] += 1
+                                hb = {"type": "response.heartbeat", "response_id": resp_id}
+                                yield ": keepalive\n\n"
+                                yield f"event: response.heartbeat\ndata: {json.dumps(hb)}\n\n"
                             continue
                         ev = ntask.result()
                         ntask = None
@@ -3474,10 +3901,20 @@ def create_app(
                             yield f"event: response.output_text.delta\ndata: {json.dumps(dev)}\n\n"
                 finally:
                     if ntask is not None and not ntask.done():
+                        resp_cancel_ev.set()
+                        ca = getattr(app.state.backend, "cancel_active", None)
+                        if callable(ca):
+                            ca()
                         ntask.cancel()
                         try:
                             await ntask
                         except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                            pass
+                    aclose = getattr(stream_it, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            await aclose()
+                        except Exception:
                             pass
                 _persist(msgs + [{"role": "assistant", "content": acc_text}])
                 done_ev = {
@@ -3528,6 +3965,7 @@ def create_app(
             model_id = req.model or app.state.model_name
         counters["chat_requests"] += 1
         msgs = [m.model_dump(exclude_none=True) for m in req.messages]
+        msgs = _maybe_condense_first_read(request, msgs)
         created = int(time.time())
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         prompt_flat_text = " ".join(_flatten_content(m.get("content", "")) for m in msgs)
@@ -3597,7 +4035,12 @@ def create_app(
                 _END = object()
                 next_task: asyncio.Task[Any] | None = None
                 ping_wait_s = max(0.05, float(ping_interval_s))
+                poll_s = min(0.25, ping_wait_s)
+                last_hb_t = time.perf_counter()
+                oai_cancel_ev = threading.Event()
+                stream_opts = {**options, "cancel_event": oai_cancel_ev}
                 token_iter = None
+                eff_be = None
 
                 try:
                     eff_be = lease.handle if lease is not None else app.state.backend
@@ -3615,9 +4058,9 @@ def create_app(
 
                     eff_sched = lease.slot.scheduler if lease is not None else None
                     token_iter = (
-                        eff_sched.stream(msgs, options=options)
+                        eff_sched.stream(msgs, options=stream_opts)
                         if eff_sched is not None
-                        else _stream_backend_tokens(eff_be, msgs, options=options)
+                        else _stream_backend_tokens(eff_be, msgs, options=stream_opts)
                     ).__aiter__()
 
                     async def _next_ev() -> Any:
@@ -3628,25 +4071,40 @@ def create_app(
 
                     while True:
                         if await request.is_disconnected():
+                            oai_cancel_ev.set()
+                            ca = getattr(eff_be, "cancel_active", None)
+                            if callable(ca):
+                                ca()
+                            if t_prev is None:
+                                counters["prefill_cancellations_total"] += 1
                             finish_reason = "cancelled"
                             break
                         if next_task is None:
                             next_task = asyncio.create_task(_next_ev())
-                        done_set, _ = await asyncio.wait({next_task}, timeout=ping_wait_s)
+                        done_set, _ = await asyncio.wait({next_task}, timeout=poll_s)
                         if not done_set:
                             if await request.is_disconnected():
+                                oai_cancel_ev.set()
+                                ca = getattr(eff_be, "cancel_active", None)
+                                if callable(ca):
+                                    ca()
+                                if t_prev is None:
+                                    counters["prefill_cancellations_total"] += 1
                                 finish_reason = "cancelled"
                                 break
-                            # Emit valid OpenAI JSON heartbeat chunk (resets IDE stream_idle_timeout).
-                            counters["sse_heartbeats_total"] += 1
-                            hb_chunk = {
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model_id,
-                                "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
-                            }
-                            yield f"data: {json.dumps(hb_chunk)}\n\n"
+                            if (time.perf_counter() - last_hb_t) >= ping_wait_s:
+                                last_hb_t = time.perf_counter()
+                                # Emit SSE comment + valid OpenAI JSON heartbeat chunk (resets idle timers).
+                                counters["sse_heartbeats_total"] += 1
+                                hb_chunk = {
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_id,
+                                    "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+                                }
+                                yield ": keepalive\n\n"
+                                yield f"data: {json.dumps(hb_chunk)}\n\n"
                             continue
                         ev = next_task.result()
                         next_task = None
@@ -3801,6 +4259,10 @@ def create_app(
                         yield "data: [DONE]\n\n"
                 finally:
                     if next_task is not None and not next_task.done():
+                        oai_cancel_ev.set()
+                        ca = getattr(eff_be, "cancel_active", None)
+                        if callable(ca):
+                            ca()
                         next_task.cancel()
                         try:
                             await next_task
@@ -3914,6 +4376,7 @@ def create_app(
         if req.system:
             msgs.append({"role": "system", "content": _flatten_content(req.system)})
         msgs.extend(req.messages)
+        msgs = _maybe_condense_first_read(request, msgs)
         msg_id = f"msg_{uuid.uuid4().hex[:16]}"
         prompt_tok = _estimate_tokens(" ".join(_flatten_content(m.get("content", "")) for m in msgs))
         options: dict[str, Any] = {
@@ -3963,10 +4426,12 @@ def create_app(
 
                 eff_be = lease.handle if lease is not None else app.state.backend
                 eff_sched = lease.slot.scheduler if lease is not None else None
+                ant_cancel_ev = threading.Event()
+                ant_opts = {**options, "cancel_event": ant_cancel_ev}
                 stream_iter = (
-                    eff_sched.stream(msgs, options=options)
+                    eff_sched.stream(msgs, options=ant_opts)
                     if eff_sched is not None
-                    else _stream_backend_tokens(eff_be, msgs, options=options)
+                    else _stream_backend_tokens(eff_be, msgs, options=ant_opts)
                 ).__aiter__()
                 emitted_text = ""
                 tool_calls_acc: list[dict[str, Any]] = []
@@ -3979,6 +4444,7 @@ def create_app(
                 backend_finish_reason: str | None = None
                 stop_seq_hit: str | None = None
                 pending = ""
+                ant_cancelled = False
 
                 _END = object()
 
@@ -3989,19 +4455,38 @@ def create_app(
                         return _END
 
                 next_task: asyncio.Task[Any] | None = None
-                ping_wait_s = max(0.1, float(ping_interval_s))
+                ping_wait_s = max(0.05, float(ping_interval_s))
+                poll_s = min(0.25, ping_wait_s)
+                last_hb_t = time.perf_counter()
                 try:
                     while True:
                         if await request.is_disconnected():
+                            ant_cancel_ev.set()
+                            ca = getattr(eff_be, "cancel_active", None)
+                            if callable(ca):
+                                ca()
+                            if t_prev is None:
+                                counters["prefill_cancellations_total"] += 1
+                            ant_cancelled = True
                             break
                         if next_task is None:
                             next_task = asyncio.create_task(_next_ev())
-                        done_set, _ = await asyncio.wait({next_task}, timeout=ping_wait_s)
+                        done_set, _ = await asyncio.wait({next_task}, timeout=poll_s)
                         if not done_set:
                             if await request.is_disconnected():
+                                ant_cancel_ev.set()
+                                ca = getattr(eff_be, "cancel_active", None)
+                                if callable(ca):
+                                    ca()
+                                if t_prev is None:
+                                    counters["prefill_cancellations_total"] += 1
+                                ant_cancelled = True
                                 break
-                            counters["sse_heartbeats_total"] += 1
-                            yield f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
+                            if (time.perf_counter() - last_hb_t) >= ping_wait_s:
+                                last_hb_t = time.perf_counter()
+                                counters["sse_heartbeats_total"] += 1
+                                yield ": keepalive\n\n"
+                                yield f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
                             continue
                         ev = next_task.result()
                         next_task = None
@@ -4101,6 +4586,10 @@ def create_app(
                         yield f"event: content_block_delta\ndata: {json.dumps(cb_delta)}\n\n"
                 finally:
                     if next_task is not None and not next_task.done():
+                        ant_cancel_ev.set()
+                        ca = getattr(eff_be, "cancel_active", None)
+                        if callable(ca):
+                            ca()
                         next_task.cancel()
                         try:
                             await next_task
@@ -4114,6 +4603,9 @@ def create_app(
                             pass
                     if lease_cm is not None:
                         await lease_cm.__aexit__(None, None, None)
+
+                if ant_cancelled:
+                    return
 
                 if text_block_open:
                     yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': blk_idx})}\n\n"

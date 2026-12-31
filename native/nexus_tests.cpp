@@ -10218,6 +10218,229 @@ static int test_v52_omniversal() {
     return 0;
 }
 
+static int test_v53_hyperion() {
+    auto sm_next = [](uint64_t& st) -> uint64_t {
+        st += 0x9E3779B97F4A7C15ull;
+        uint64_t z = st;
+        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31u);
+    };
+    auto sm_gauss = [&](uint64_t& st, float std_dev) -> float {
+        const double u1 = (std::max)((static_cast<double>(sm_next(st) >> 11u) + 0.5) * (1.0 / 9007199254740992.0), 1e-12);
+        const double u2 = (static_cast<double>(sm_next(st) >> 11u) + 0.5) * (1.0 / 9007199254740992.0);
+        return static_cast<float>(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.28318530717958647692 * u2) * std_dev);
+    };
+    auto fp16_ref_to_f32 = [](uint16_t h) -> float {
+        const uint32_t sign = (static_cast<uint32_t>(h) >> 15) & 1u;
+        uint32_t exp = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+        uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
+        uint32_t bits = 0u;
+        if (exp == 0u) {
+            if (mant == 0u) {
+                bits = sign << 31;
+            } else {
+                uint32_t e32 = 127u - 14u;
+                while ((mant & 0x0400u) == 0u) {
+                    mant <<= 1;
+                    --e32;
+                }
+                mant &= 0x03FFu;
+                bits = (sign << 31) | (e32 << 23) | (mant << 13);
+            }
+        } else if (exp == 31u) {
+            bits = (sign << 31) | 0x7F800000u | (mant << 13);
+        } else {
+            bits = (sign << 31) | ((exp + (127u - 15u)) << 23) | (mant << 13);
+        }
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(float));
+        return f;
+    };
+    auto f32_to_fp16_ref = [](float v) -> uint16_t {
+        uint32_t u = 0u;
+        std::memcpy(&u, &v, sizeof(float));
+        const uint32_t sign = (u >> 16) & 0x8000u;
+        const uint32_t abs_u = u & 0x7FFFFFFFu;
+        if (abs_u >= 0x47800000u) {
+            if (abs_u > 0x7F800000u) {
+                return static_cast<uint16_t>(sign | 0x7E00u | ((abs_u >> 13) & 0x01FFu));
+            }
+            return static_cast<uint16_t>(sign | 0x7C00u);
+        }
+        if (abs_u < 0x38800000u) {
+            if (abs_u < 0x33000000u) {
+                return static_cast<uint16_t>(sign);
+            }
+            const uint32_t shift = 126u - (abs_u >> 23);
+            uint32_t mant = (abs_u & 0x007FFFFFu) | 0x00800000u;
+            const uint32_t half_lsb = 1u << (shift - 1u);
+            const uint32_t lsb = (mant >> shift) & 1u;
+            mant = (mant + half_lsb - 1u + lsb) >> shift;
+            return static_cast<uint16_t>(sign | mant);
+        }
+        const uint32_t mant_raw = abs_u & 0x007FFFFFu;
+        const uint32_t lsb = (mant_raw >> 13) & 1u;
+        const uint32_t rounded = (abs_u - (112u << 23)) + 0x0FFFu + lsb;
+        return static_cast<uint16_t>(sign | (rounded >> 13));
+    };
+    auto bf16_ref_to_f32 = [](uint16_t b) -> float {
+        const uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, sizeof(float));
+        return f;
+    };
+    auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        const size_t n = (std::min)(a.size(), b.size());
+        float md = 0.0f;
+        for (size_t i = 0u; i < n; ++i) {
+            const float d = std::fabs(a[i] - b[i]);
+            if (d > md) md = d;
+        }
+        return md;
+    };
+    auto all_finite = [](const std::vector<float>& v) -> bool {
+        for (float x : v) if (!std::isfinite(x)) return false;
+        return true;
+    };
+
+    if (NEXUS_GGML_TYPE_F16 != 1 || nexus_ggml_supports_type(NEXUS_GGML_TYPE_F16) != 1) {
+        std::printf("FAIL v53 NEXUS_GGML_TYPE_F16 enum or supports_type mismatch\n");
+        return 1;
+    }
+
+    // 1. Exact IEEE-754 F16 edge values: +0, -0, subnormals (0x0001, 0x03FF, neg), normals, neg normals, +/-inf, NaN
+    {
+        const uint16_t edge_vals[] = {
+            0x0000u, 0x8000u, // +0.0, -0.0
+            0x0001u, 0x03FFu, // smallest & largest positive subnormal
+            0x8001u, 0x83FFu, // smallest & largest negative subnormal
+            0x0400u, 0x3C00u, // smallest normal, +1.0
+            0xBC00u, 0x4500u, // -1.0, +5.0
+            0xC500u           // -5.0
+        };
+        const float one = 1.0f;
+        for (uint16_t hv : edge_vals) {
+            float y = 0.0f;
+            const int32_t rc = nexus_ggml_try_mul_mat_f32(NEXUS_GGML_TYPE_F16, &hv, 1u, 1u, &one, 1u, &y);
+            const float ref = fp16_ref_to_f32(hv);
+            if (rc != 1 || y != ref || !std::isfinite(y)) {
+                std::printf("FAIL v53 F16 edge h=0x%04x rc=%d got=%g ref=%g\n", hv, rc, y, ref);
+                return 1;
+            }
+        }
+        // Check +/-inf and NaN conversion in 1x1 F16 bridge
+        {
+            const uint16_t h_pinf = 0x7C00u, h_ninf = 0xFC00u, h_nan = 0x7E00u;
+            float y_pinf = 0.0f, y_ninf = 0.0f, y_nan = 0.0f;
+            if (nexus_ggml_try_mul_mat_f32(NEXUS_GGML_TYPE_F16, &h_pinf, 1u, 1u, &one, 1u, &y_pinf) != 1 ||
+                !std::isinf(y_pinf) || !(y_pinf > 0.0f) ||
+                nexus_ggml_try_mul_mat_f32(NEXUS_GGML_TYPE_F16, &h_ninf, 1u, 1u, &one, 1u, &y_ninf) != 1 ||
+                !std::isinf(y_ninf) || !(y_ninf < 0.0f) ||
+                nexus_ggml_try_mul_mat_f32(NEXUS_GGML_TYPE_F16, &h_nan, 1u, 1u, &one, 1u, &y_nan) != 1 ||
+                !std::isnan(y_nan)) {
+                std::printf("FAIL v53 F16 inf/nan edge conversion\n");
+                return 1;
+            }
+        }
+        // Multi-row odd edge matrix (N=5, K=11) with M=1, 4, 9
+        const uint32_t EN = 5u, EK = 11u;
+        std::vector<uint16_t> ew_f16(static_cast<size_t>(EN) * EK);
+        std::vector<float> ew_f32(static_cast<size_t>(EN) * EK);
+        for (size_t i = 0u; i < ew_f16.size(); ++i) {
+            ew_f16[i] = edge_vals[i % (sizeof(edge_vals) / sizeof(edge_vals[0]))];
+            ew_f32[i] = fp16_ref_to_f32(ew_f16[i]);
+        }
+        std::vector<float> ex9(static_cast<size_t>(9u) * EK);
+        for (size_t i = 0u; i < ex9.size(); ++i) {
+            ex9[i] = 0.25f * static_cast<float>(static_cast<int>(i % 7u) - 3) + 0.125f;
+        }
+        for (uint32_t M : {1u, 4u, 9u}) {
+            std::vector<float> y_ref(static_cast<size_t>(M) * EN);
+            std::vector<float> y_got(static_cast<size_t>(M) * EN);
+            ref_gemm_f32(ew_f32.data(), EN, EK, ex9.data(), y_ref.data(), M);
+            const int32_t rc = nexus_ggml_try_mul_mat_f32(
+                NEXUS_GGML_TYPE_F16, ew_f16.data(), EN, EK, ex9.data(), M, y_got.data());
+            const float err = max_diff(y_ref, y_got);
+            if (rc != 1 || !all_finite(y_got) || err >= 1e-5f) {
+                std::printf("FAIL v53 F16 edge matrix M=%u rc=%d err=%g\n", M, rc, err);
+                return 1;
+            }
+        }
+    }
+
+    uint64_t rng = 0x5635334859504552ull;
+
+    // 2. NEXUS_GGML_TYPE_F16 random odd/non-multiple K & N (both single-thread & parallel >=65536), M=1, 4, 9
+    {
+        const uint32_t shapes[2][2] = {{131u, 211u}, {257u, 389u}};
+        const uint16_t inject_edges[] = {0x0000u, 0x8000u, 0x0001u, 0x03FFu, 0x8001u, 0x83FFu, 0x3C00u, 0xBC00u};
+        for (int si = 0; si < 2; ++si) {
+            const uint32_t N = shapes[si][0], K = shapes[si][1];
+            std::vector<uint16_t> w_f16(static_cast<size_t>(N) * K);
+            std::vector<float> w_f32(static_cast<size_t>(N) * K);
+            std::vector<float> x9(static_cast<size_t>(9u) * K);
+            for (size_t i = 0u; i < w_f16.size(); ++i) {
+                w_f16[i] = f32_to_fp16_ref(sm_gauss(rng, 0.04f));
+            }
+            for (size_t e = 0u; e < sizeof(inject_edges) / sizeof(inject_edges[0]); ++e) {
+                w_f16[e * 17u % w_f16.size()] = inject_edges[e];
+            }
+            for (size_t i = 0u; i < w_f16.size(); ++i) {
+                w_f32[i] = fp16_ref_to_f32(w_f16[i]);
+            }
+            for (auto& v : x9) v = sm_gauss(rng, 0.5f);
+            for (uint32_t M : {1u, 4u, 9u}) {
+                std::vector<float> y_ref(static_cast<size_t>(M) * N);
+                std::vector<float> y_got(static_cast<size_t>(M) * N);
+                ref_gemm_f32(w_f32.data(), N, K, x9.data(), y_ref.data(), M);
+                const int32_t rc = nexus_ggml_try_mul_mat_f32(
+                    NEXUS_GGML_TYPE_F16, w_f16.data(), N, K, x9.data(), M, y_got.data());
+                const float err = max_diff(y_ref, y_got);
+                const double cos = cosine_sim(y_ref, y_got);
+                if (rc != 1 || !all_finite(y_got) || err >= 1e-4f || cos <= 0.999999) {
+                    std::printf("FAIL v53 F16 bridge N=%u K=%u M=%u rc=%d err=%g cos=%.8f\n",
+                                N, K, M, rc, err, cos);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    // 3. NEXUS_GGML_TYPE_BF16 MR=4 fast path + tail rows (M=1, 4, 7, 13) on odd/non-multiple & parallel shapes
+    {
+        const uint32_t shapes[2][2] = {{131u, 211u}, {257u, 389u}};
+        for (int si = 0; si < 2; ++si) {
+            const uint32_t N = shapes[si][0], K = shapes[si][1];
+            std::vector<uint16_t> w_bf16(static_cast<size_t>(N) * K);
+            std::vector<float> w_f32(static_cast<size_t>(N) * K);
+            std::vector<float> x13(static_cast<size_t>(13u) * K);
+            for (size_t i = 0u; i < w_bf16.size(); ++i) {
+                w_bf16[i] = f32_to_bf16(sm_gauss(rng, 0.04f));
+                w_f32[i] = bf16_ref_to_f32(w_bf16[i]);
+            }
+            for (auto& v : x13) v = sm_gauss(rng, 0.5f);
+            for (uint32_t M : {1u, 4u, 7u, 13u}) {
+                std::vector<float> y_ref(static_cast<size_t>(M) * N);
+                std::vector<float> y_got(static_cast<size_t>(M) * N);
+                ref_gemm_f32(w_f32.data(), N, K, x13.data(), y_ref.data(), M);
+                const int32_t rc = nexus_ggml_try_mul_mat_f32(
+                    NEXUS_GGML_TYPE_BF16, w_bf16.data(), N, K, x13.data(), M, y_got.data());
+                const float err = max_diff(y_ref, y_got);
+                const double cos = cosine_sim(y_ref, y_got);
+                if (rc != 1 || !all_finite(y_got) || err >= 1e-4f || cos <= 0.999999) {
+                    std::printf("FAIL v53 BF16 MR=4 bridge N=%u K=%u M=%u rc=%d err=%g cos=%.8f\n",
+                                N, K, M, rc, err, cos);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    std::printf("[PASS] v53 HYPERION (F16 bridge IEEE-754 edge/subnormal/odd K,N M=1,4,9 + BF16 MR=4 M=1,4,7,13)\n");
+    return 0;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("NEXUS v49.0 SOVEREIGN Native Test Suite\n");
@@ -10266,6 +10489,7 @@ int main() {
     if (test_v50_apex() != 0) return 1;
     if (test_v51_infinity() != 0) return 1;
     if (test_v52_omniversal() != 0) return 1;
+    if (test_v53_hyperion() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");

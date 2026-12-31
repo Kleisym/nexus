@@ -173,6 +173,15 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "NEXUS_LAYER_DTYPE_Q3_K": (".native_ffi", "NEXUS_LAYER_DTYPE_Q3_K"),
     "NEXUS_GPU_CAP_RAW_BF16_KQUANTS": (".native_ffi", "NEXUS_GPU_CAP_RAW_BF16_KQUANTS"),
     "NexusStreamGpuHooksC": (".native_ffi", "NexusStreamGpuHooksC"),
+    # v53.0 HYPERION lazy exports
+    "NativeStreamingBackend": (".core.native_backend", "NativeStreamingBackend"),
+    "PrefixRadixStateVault": (".core.prefix_vault", "PrefixRadixStateVault"),
+    "HierarchicalDocumentMemory": (".core.prefix_vault", "HierarchicalDocumentMemory"),
+    "FirstReadDocumentIngestor": (".core.prefix_vault", "FirstReadDocumentIngestor"),
+    "UniversalFirstReadPipeline": (".core.prefix_vault", "UniversalFirstReadPipeline"),
+    "compute_effective_bandwidth_report": (".core.prefix_vault", "compute_effective_bandwidth_report"),
+    "resolve_native_model_source": (".core.format_bridge", "resolve_native_model_source"),
+    "ResolvedModelSource": (".core.format_bridge", "ResolvedModelSource"),
 }
 
 
@@ -364,4 +373,13 @@ __all__ = [
     "NEXUS_LAYER_DTYPE_Q3_K",
     "NEXUS_GPU_CAP_RAW_BF16_KQUANTS",
     "NexusStreamGpuHooksC",
+    # v53.0 HYPERION exports
+    "NativeStreamingBackend",
+    "PrefixRadixStateVault",
+    "HierarchicalDocumentMemory",
+    "FirstReadDocumentIngestor",
+    "UniversalFirstReadPipeline",
+    "compute_effective_bandwidth_report",
+    "resolve_native_model_source",
+    "ResolvedModelSource",
 ]

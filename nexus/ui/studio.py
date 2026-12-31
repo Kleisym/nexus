@@ -602,7 +602,7 @@ details.think-box pre {{
           <span>NEXUS STUDIO</span>
           <span class="pill accent" id="version-badge">v{ver_esc} {code_esc}</span>
         </div>
-        <div class="brand-sub">Offline Control Plane &amp; Live Kernel Telemetry</div>
+        <div class="brand-sub">NEXUS v53.0 HYPERION &bull; Offline Control Plane, 45 OpenCL Parts, 64x64 Prefill, Zero-Copy UMA &amp; NativeStreamingBackend</div>
       </div>
     </div>
     <div class="pill-row">
@@ -969,7 +969,7 @@ details.think-box pre {{
   <section id="tab-ceiling" class="tab-panel" role="tabpanel">
     <div class="card">
       <div class="card-head">
-        <span class="card-title">NEXUS v52.0 OMNIVERSAL &mdash; Live 15-Proof Ceiling-Breaker Lab</span>
+        <span class="card-title">NEXUS v53.0 HYPERION &mdash; Live 16-Proof Ceiling-Breaker Lab</span>
         <span class="pill" id="cb-verdict-pill">ready</span>
       </div>
       <div class="row-end">
@@ -981,10 +981,10 @@ details.think-box pre {{
           <span>Quick mode (&lt;1s target)</span>
         </label>
         <button type="button" class="btn" id="btn-run-selected">Run Selected</button>
-        <button type="button" class="btn primary" id="btn-run-refutation">Run All 15</button>
+        <button type="button" class="btn primary" id="btn-run-refutation">Run All 16</button>
       </div>
       <div class="row mt-14" id="cb-proof-checks"></div>
-      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 15 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, and Safetensors BF16, Q2_K/Q3_K &amp; GPU Offload Hooks proofs.</div>
+      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 16 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, Safetensors BF16/Q2_K/Q3_K &amp; GPU Hooks, and HYPERION Coalesced Fused GPU (45 OpenCL parts, 64x64 prefill, zero-copy UMA, F16/BF16 MR=4, NXSS0001 &amp; NativeStreamingBackend) proofs.</div>
     </div>
 
     <div class="card mt-14">
@@ -1178,6 +1178,17 @@ details.think-box pre {{
         <div class="kpi-sub" id="cb-sub-omni15">Direct BF16 safetensors streaming, Q2_K/Q3_K kernels &amp; OpenCL GPU hooks</div>
         <div class="mt-14" id="cb-chart-omni15"></div>
         <div class="kv-list mt-14" id="cb-kv-omni15"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">16. HYPERION Coalesced Fused GPU &amp; Native Server</span>
+          <span class="pill" id="cb-pill-hyp16">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-hyp16">-- <span class="hint">OpenCL parts</span></div>
+        <div class="kpi-sub" id="cb-sub-hyp16">45 OpenCL parts, 64x64 prefill, F16/BF16 MR=4, NXSS0001, zero-copy UMA &amp; NativeStreamingBackend</div>
+        <div class="mt-14" id="cb-chart-hyp16"></div>
+        <div class="kv-list mt-14" id="cb-kv-hyp16"></div>
       </div>
     </div>
 
@@ -2149,7 +2160,7 @@ details.think-box pre {{
 
   $("btn-refresh-vault").addEventListener("click", loadOverviewOnce);
 
-  // ---------------- Ceiling-Breaker Refutation Lab (15 Proofs) ----------------
+  // ---------------- Ceiling-Breaker Refutation Lab (16 Proofs) ----------------
   const REFUTATION_PROOFS = [
     ["e8_vs_panter_dite", "1. E8 vs Panter-Dite"],
     ["parseval_nxq_kv", "2. Parseval KV & Disk-Ctx"],
@@ -2166,6 +2177,7 @@ details.think-box pre {{
     ["oversize_direct_gguf_streaming_wave_kl0", "13. Direct GGUF Stream Wave KL=0"],
     ["demand_paged_3d_moe_and_opencl_part41_zero_oom", "14. Demand-Paged 3D MoE & OpenCL Part41"],
     ["omniversal_native_st_gpu_kquants", "15. Safetensors BF16, Q2_K/Q3_K & GPU Hooks"],
+    ["hyperion_coalesced_fused_gpu_and_native_server", "16. HYPERION 45-Part GPU, UMA & Native Server"],
   ];
   $("cb-proof-checks").replaceChildren(...REFUTATION_PROOFS.map(([id, label]) =>
     el("label", {{ class: "chk" }},
@@ -2652,6 +2664,29 @@ details.think-box pre {{
           ["Q2_K / Q3_K", `${{String(Boolean(omni15.kquants_ok))}} (${{q2db}} / ${{q3db}} dB)`],
           ["GPU / CPU Calls", `${{omni15.gpu_calls ?? 0}} / ${{omni15.cpu_calls ?? 0}}`],
           ["Hook Export", String(Boolean(omni15.gpu_hook_export_present))],
+        ]);
+      }}
+
+      const hyp16 = proofs.hyperion_coalesced_fused_gpu_and_native_server;
+      if (hyp16) {{
+        setProofPill("cb-pill-hyp16", Boolean(hyp16.passed));
+        $("cb-kpi-hyp16").replaceChildren(
+          document.createTextNode(String(hyp16.kernel_parts_count ?? 0) + " "),
+          el("span", {{ class: "hint" }}, "OpenCL parts")
+        );
+        $("cb-sub-hyp16").textContent = `mode=${{hyp16.mode || "--"}} | F16/BF16 err=${{Number(hyp16.bridge_max_abs_err || 0).toExponential(1)}} | UMA=${{String(Boolean(hyp16.uma_routing_ok))}} | server=${{String(Boolean(hyp16.native_backend_ok))}}`;
+        renderCeilingChart("cb-chart-hyp16", [
+          {{ label: "OpenCL Parts", value: hyp16.kernel_parts_count || 0, color: "#22d3ee" }},
+          {{ label: "UMA M=1 CPU Calls", value: hyp16.uma_m1_cpu_routed_calls || 0, color: "#f59e0b" }},
+          {{ label: "UMA M=4 GPU Calls", value: hyp16.uma_m4_gpu_calls || 0, color: "#34d399" }},
+        ], (v) => String(Math.round(v)));
+        fillKv("cb-kv-hyp16", [
+          ["Mode / Spill / VRAM", `${{hyp16.mode || "--"}} | ${{hyp16.gpu_max_spill ?? 0}} B | ${{hyp16.vram_after_mb ?? 0}} MiB`],
+          ["Part44/45 & V2 Hooks", `${{String(Boolean(hyp16.part44_present && hyp16.part45_present))}} / ${{String(Boolean(hyp16.fill_hooks_v2_export_present))}}`],
+          ["F16 / BF16 MR=4", `${{String(Boolean(hyp16.bridge_f16_ok))}} / ${{String(Boolean(hyp16.bridge_bf16_ok))}} (err=${{Number(hyp16.bridge_max_abs_err || 0).toExponential(1)}})`],
+          ["Chunk / Embeds / NXSS", `${{String(Boolean(hyp16.prefill_chunk_ok))}} / ${{String(Boolean(hyp16.embeds_forward_ok))}} / ${{String(Boolean(hyp16.snapshot_nxss_ok))}}`],
+          ["UMA Zero-Copy Route", `${{String(Boolean(hyp16.uma_routing_ok))}} (M1_cpu=${{hyp16.uma_m1_cpu_routed_calls ?? 0}}, M4_gpu=${{hyp16.uma_m4_gpu_calls ?? 0}})`],
+          ["NativeStreamingBackend", `${{String(Boolean(hyp16.native_backend_ok))}} | ${{Number(hyp16.elapsed_ms || 0).toFixed(1)}} ms`],
         ]);
       }}
 

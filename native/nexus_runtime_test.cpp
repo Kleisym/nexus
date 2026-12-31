@@ -26,6 +26,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -3035,6 +3036,2028 @@ void test_hybrid_hc_arch_all_gaps() {
     std::printf("[INFO] Test 16 (hybrid_hc_arch: Fused HC, Fused DeltaNet, Indexer, Conv-PLE, 3D MoE, NextN) complete\n");
 }
 
+// ============================================================================
+// Test 17: NEXUS v53.0 HYPERION — GPU V2 Fused Hooks, forward_last_f32,
+//          PLE Cache, Host RAM Reclamation, Layer Promotion, Safe Detach
+// ============================================================================
+struct MockGpuCtxV2 {
+    MockGpuCtx base;
+    uint64_t multi_linear_calls = 0ull;
+    uint64_t ffn_swiglu_calls = 0ull;
+    uint64_t ffn_geglu_calls = 0ull;
+    uint64_t argmax_calls = 0ull;
+    bool force_nan_argmax = false;
+    bool force_fail_multi = false;
+    bool force_fail_ffn = false;
+
+    static int32_t put_wrap(void* ctx, uint64_t tid, int32_t qtype, const void* raw, uint64_t nbytes, uint32_t rows, uint32_t cols) {
+        return MockGpuCtx::put_fn(&static_cast<MockGpuCtxV2*>(ctx)->base, tid, qtype, raw, nbytes, rows, cols);
+    }
+    static int32_t linear_wrap(void* ctx, uint64_t tid, int32_t qtype, const float* x, uint32_t M, uint32_t rows, uint32_t cols, float* y) {
+        return MockGpuCtx::linear_fn(&static_cast<MockGpuCtxV2*>(ctx)->base, tid, qtype, x, M, rows, cols, y);
+    }
+    static int32_t stream_wrap(void* ctx, int32_t qtype, const void* raw, uint64_t nbytes, const float* x, uint32_t M, uint32_t rows, uint32_t cols, uint64_t vram_cap_bytes, float* y) {
+        return MockGpuCtx::stream_fn(&static_cast<MockGpuCtxV2*>(ctx)->base, qtype, raw, nbytes, x, M, rows, cols, vram_cap_bytes, y);
+    }
+    static void remove_wrap(void* ctx, uint64_t tid) {
+        MockGpuCtx::remove_fn(&static_cast<MockGpuCtxV2*>(ctx)->base, tid);
+    }
+
+    static int32_t multi_linear_fn(
+        void* ctx,
+        uint32_t count,
+        const uint64_t* tids,
+        const int32_t* qtypes,
+        const uint32_t* rows_arr,
+        uint32_t cols,
+        const float* x,
+        uint32_t M,
+        float* const* y_ptrs
+    ) {
+        auto* self = static_cast<MockGpuCtxV2*>(ctx);
+        if (!self || self->force_fail_multi || count == 0u || !tids || !qtypes || !rows_arr || !x || !y_ptrs) {
+            return 0;
+        }
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (qtypes[i] != 0 || !y_ptrs[i]) return 0;
+            MockGpuTensor* t = self->base.find(tids[i]);
+            if (!t || t->rows != rows_arr[i] || t->cols != cols) return 0;
+        }
+        for (uint32_t i = 0u; i < count; ++i) {
+            MockGpuTensor* t = self->base.find(tids[i]);
+            ref_linear(reinterpret_cast<const float*>(t->raw.data()), nullptr, rows_arr[i], cols, x, M, y_ptrs[i]);
+        }
+        self->multi_linear_calls += 1ull;
+        return 1;
+    }
+
+    static int32_t ffn_act_down_fn(
+        void* ctx,
+        uint64_t gate_tid,
+        uint64_t up_tid,
+        uint64_t down_tid,
+        int32_t gate_qtype,
+        int32_t up_qtype,
+        int32_t down_qtype,
+        int32_t act_kind,
+        const float* x,
+        uint32_t M,
+        uint32_t H,
+        uint32_t F,
+        float* y
+    ) {
+        auto* self = static_cast<MockGpuCtxV2*>(ctx);
+        if (!self || self->force_fail_ffn || gate_qtype != 0 || up_qtype != 0 || down_qtype != 0 || !x || !y) {
+            return 0;
+        }
+        if (act_kind != 0 && act_kind != 1) return 0;
+        MockGpuTensor* tg = self->base.find(gate_tid);
+        MockGpuTensor* tu = self->base.find(up_tid);
+        MockGpuTensor* td = self->base.find(down_tid);
+        if (!tg || !tu || !td ||
+            tg->rows != F || tg->cols != H ||
+            tu->rows != F || tu->cols != H ||
+            td->rows != H || td->cols != F) {
+            return 0;
+        }
+        std::vector<float> g(static_cast<size_t>(M) * F);
+        std::vector<float> u(static_cast<size_t>(M) * F);
+        std::vector<float> mid(static_cast<size_t>(M) * F);
+        ref_linear(reinterpret_cast<const float*>(tg->raw.data()), nullptr, F, H, x, M, g.data());
+        ref_linear(reinterpret_cast<const float*>(tu->raw.data()), nullptr, F, H, x, M, u.data());
+        constexpr float kSqrt2OverPi = 0.7978845608028654f;
+        for (size_t i = 0u; i < mid.size(); ++i) {
+            if (act_kind == 0) {
+                const float xc = std::max(-60.0f, std::min(60.0f, g[i]));
+                mid[i] = (g[i] / (1.0f + std::exp(-xc))) * u[i];
+            } else {
+                const float inner = kSqrt2OverPi * (g[i] + 0.044715f * g[i] * g[i] * g[i]);
+                mid[i] = 0.5f * g[i] * (1.0f + std::tanh(inner)) * u[i];
+            }
+        }
+        ref_linear(reinterpret_cast<const float*>(td->raw.data()), nullptr, H, F, mid.data(), M, y);
+        if (act_kind == 0) self->ffn_swiglu_calls += 1ull;
+        else self->ffn_geglu_calls += 1ull;
+        return 1;
+    }
+
+    static int32_t argmax_linear_fn(
+        void* ctx,
+        uint64_t tid,
+        int32_t qtype,
+        const float* x_row,
+        uint32_t rows,
+        uint32_t cols,
+        int32_t* out_id,
+        float* out_max_val
+    ) {
+        auto* self = static_cast<MockGpuCtxV2*>(ctx);
+        if (!self || qtype != 0 || !x_row || !out_id || !out_max_val || rows == 0u) return 0;
+        MockGpuTensor* t = self->base.find(tid);
+        if (!t || t->rows != rows || t->cols != cols) return 0;
+        self->argmax_calls += 1ull;
+        if (self->force_nan_argmax) {
+            *out_id = 0;
+            *out_max_val = std::numeric_limits<float>::quiet_NaN();
+            return 1;
+        }
+        std::vector<float> logits(rows);
+        ref_linear(reinterpret_cast<const float*>(t->raw.data()), nullptr, rows, cols, x_row, 1u, logits.data());
+        int32_t best = 0;
+        float best_v = logits[0];
+        for (uint32_t r = 1u; r < rows; ++r) {
+            if (logits[r] > best_v) {
+                best_v = logits[r];
+                best = static_cast<int32_t>(r);
+            }
+        }
+        *out_id = best;
+        *out_max_val = best_v;
+        return 1;
+    }
+};
+
+static NexusStreamGpuHooksV2 make_mock_v2_hooks(MockGpuCtxV2& mock, uint64_t vram_cap) {
+    mock.base.max_bytes = vram_cap;
+    NexusStreamGpuHooksV2 h{};
+    h.base.user_ctx = &mock;
+    h.base.put_tensor = &MockGpuCtxV2::put_wrap;
+    h.base.linear_f32 = &MockGpuCtxV2::linear_wrap;
+    h.base.stream_linear_f32 = &MockGpuCtxV2::stream_wrap;
+    h.base.remove_tensor = &MockGpuCtxV2::remove_wrap;
+    h.base.vram_budget_bytes = vram_cap;
+    h.base.stream_vram_cap_bytes = 512u * 1024u;
+    h.multi_linear_shared_x_f32 = &MockGpuCtxV2::multi_linear_fn;
+    h.ffn_act_down_f32 = &MockGpuCtxV2::ffn_act_down_fn;
+    h.argmax_linear_f32 = &MockGpuCtxV2::argmax_linear_fn;
+    return h;
+}
+
+void test_v53_hyperion_gpu_v2_fused_forward_last_reclaim() {
+    std::mt19937 rng(53017u);
+
+    // Part A: Standard SwiGLU dense model (partial-pinned + full-pinned tests)
+    const uint32_t V = 32u, H = 128u, I = 256u, L = 4u, NH = 4u, NKV = 2u, HD = 32u;
+    const uint32_t QDIM = NH * HD, KVDIM = NKV * HD;
+    std::vector<StreamTestTensor> tensors_a;
+    auto add_f32 = [](std::vector<StreamTestTensor>& dst, const std::string& name,
+                      std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * 4u);
+        std::memcpy(b.data(), vals.data(), b.size());
+        dst.push_back({name, std::move(dims), 0u, std::move(b)});
+    };
+    add_f32(tensors_a, "token_embd.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.1f));
+    add_f32(tensors_a, "output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32(tensors_a, "output.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.1f));
+    for (uint32_t l = 0u; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32(tensors_a, p + "attn_norm.weight",   {H},        std::vector<float>(H, 1.0f));
+        add_f32(tensors_a, p + "ffn_norm.weight",    {H},        std::vector<float>(H, 1.0f));
+        add_f32(tensors_a, p + "attn_q.weight",      {H, QDIM},  make_rand(rng, static_cast<size_t>(QDIM) * H, 0.05f));
+        add_f32(tensors_a, p + "attn_k.weight",      {H, KVDIM}, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.05f));
+        add_f32(tensors_a, p + "attn_v.weight",      {H, KVDIM}, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.05f));
+        add_f32(tensors_a, p + "attn_output.weight", {QDIM, H},  make_rand(rng, static_cast<size_t>(H) * QDIM, 0.05f));
+        add_f32(tensors_a, p + "ffn_gate.weight",    {H, I},     make_rand(rng, static_cast<size_t>(I) * H, 0.05f));
+        add_f32(tensors_a, p + "ffn_up.weight",      {H, I},     make_rand(rng, static_cast<size_t>(I) * H, 0.05f));
+        add_f32(tensors_a, p + "ffn_down.weight",    {I, H},     make_rand(rng, static_cast<size_t>(H) * I, 0.05f));
+    }
+    const auto path_a = std::filesystem::temp_directory_path() / "nexus_v53_swiglu_t17.gguf";
+    write_stream_gguf_file(path_a, tensors_a, true, L, NH, NKV, HD, I);
+
+    NexusStreamingConfig cfg_a{};
+    cfg_a.max_seq_len = 32u;
+    cfg_a.ring_slots = 2u;
+    cfg_a.kv_mode = NEXUS_RT_KV_FP32;
+    cfg_a.ram_budget_bytes = 2048u * 1024u; // pins layer 0, streams 1..3
+    cfg_a.enable_ngram_draft = 0u;
+
+    NexusStreamingRuntime* srt = nexus_streaming_runtime_open_gguf(path_a.string().c_str(), &cfg_a);
+    check_ok(srt != nullptr, "t17 open SwiGLU streaming runtime");
+    if (srt) {
+        const int32_t prompt[5] = {2, 7, 13, 19, 25};
+        std::vector<float> full_cpu(5u * V), last_cpu(V), last_split(V), gpu_fwd(5u * V), cpu_after_detach(5u * V);
+        check_ok(nexus_streaming_runtime_forward_f32(srt, prompt, 5u, 1, full_cpu.data()) == 0,
+                 "t17 CPU forward_f32");
+
+        // forward_last_f32 parity (full prefill pos_start=0)
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt, prompt, 5u, 0u, last_cpu.data()) == 0,
+                 "t17 CPU forward_last_f32 pos_start=0");
+        const std::vector<float> full_last_row(full_cpu.begin() + static_cast<ptrdiff_t>(4u * V), full_cpu.end());
+        check_ok(max_abs_diff(full_last_row, last_cpu) < 1e-5f,
+                 "t17 forward_last_f32 matches last row of forward_f32");
+
+        // forward_last_f32 parity (split prefill pos_start=3)
+        nexus_streaming_runtime_reset(srt);
+        std::vector<float> p3_tmp(3u * V);
+        check_ok(nexus_streaming_runtime_forward_f32(srt, prompt, 3u, 1, p3_tmp.data()) == 0 &&
+                 nexus_streaming_runtime_forward_last_f32(srt, prompt + 3, 2u, 3u, last_split.data()) == 0 &&
+                 max_abs_diff(full_last_row, last_split) < 1e-5f,
+                 "t17 forward_last_f32 matches with pos_start > 0");
+
+        // CPU greedy generation reference
+        std::vector<int32_t> gen_cpu(6, -1), gen_gpu(6, -1), gen_nan(6, -1);
+        uint32_t n_cpu = 0u, n_gpu = 0u, n_nan = 0u;
+        check_ok(nexus_streaming_runtime_generate_wave(srt, prompt, 5u, 6u, nullptr, 0u, gen_cpu.data(), &n_cpu) == 0 &&
+                 n_cpu == 6u,
+                 "t17 CPU greedy generate_wave");
+
+        // Attach GPU V2 with VRAM budget large enough for ALL 4 layers + lm_head (~2.4 MB < 4 MB)
+        MockGpuCtxV2 mock;
+        const NexusStreamGpuHooksV2 hooks_v2 = make_mock_v2_hooks(mock, 4u * 1024u * 1024u);
+        check_ok(nexus_streaming_runtime_attach_gpu_v2(srt, &hooks_v2) == 0,
+                 "t17 attach_gpu_v2 SwiGLU");
+
+        NexusStreamGpuStatsV2 gs{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt, &gs) == 0, "t17 get_gpu_stats_v2");
+        check_ok(gs.vram_layers == L && gs.ram_reclaimed_bytes > 0ull && gs.promoted_layers > 0ull,
+                 "t17 VRAM resident + RAM reclaimed + streamed layers promoted");
+        NexusStreamingStats ss{};
+        check_ok(nexus_streaming_runtime_get_stats(srt, &ss) == 0 &&
+                 ss.ram_bytes_current <= ss.ram_budget_bytes &&
+                 ss.ram_bytes_peak <= ss.ram_budget_bytes,
+                 "t17 RAM budget strictly respected after reclaim + promote");
+
+        // Fused forward parity (multi_linear_shared_x Q+K+V + ffn_act_down SwiGLU)
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_forward_f32(srt, prompt, 5u, 1, gpu_fwd.data()) == 0,
+                 "t17 GPU V2 fused forward_f32");
+        check_ok(max_abs_diff(full_cpu, gpu_fwd) < 1e-4f,
+                 "t17 GPU V2 fused SwiGLU vs CPU exact parity");
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt, &gs) == 0 &&
+                 gs.fused_gpu_calls > 0ull &&
+                 gs.fused_projections_saved > 0ull &&
+                 mock.multi_linear_calls == L &&
+                 mock.ffn_swiglu_calls == L,
+                 "t17 multi_linear_shared_x (Q+K+V) and ffn_act_down (SwiGLU) invoked");
+
+        // GPU V2 forward_last_f32 parity
+        std::vector<float> last_gpu(V);
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt, prompt, 5u, 0u, last_gpu.data()) == 0 &&
+                 max_abs_diff(full_last_row, last_gpu) < 1e-4f,
+                 "t17 GPU V2 forward_last_f32 parity");
+
+        // V2 fallback when multi_linear_shared_x & ffn_act_down return 0
+        mock.force_fail_multi = true;
+        mock.force_fail_ffn = true;
+        std::vector<float> gpu_fb(5u * V);
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_forward_f32(srt, prompt, 5u, 1, gpu_fb.data()) == 0 &&
+                 max_abs_diff(full_cpu, gpu_fb) < 1e-4f,
+                 "t17 V2 hook failure cleanly falls back to v1/CPU with exact parity");
+        mock.force_fail_multi = false;
+        mock.force_fail_ffn = false;
+
+        // Greedy decode with argmax_linear_f32
+        check_ok(nexus_streaming_runtime_generate_wave(srt, prompt, 5u, 6u, nullptr, 0u, gen_gpu.data(), &n_gpu) == 0 &&
+                 n_gpu == 6u &&
+                 gen_gpu == gen_cpu,
+                 "t17 argmax_linear_f32 greedy matches CPU exactly");
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt, &gs) == 0 &&
+                 gs.gpu_argmax_calls == 6ull &&
+                 mock.argmax_calls == 6ull,
+                 "t17 gpu_argmax_calls == 6");
+
+        // Greedy decode fallback when argmax_linear_f32 returns NaN
+        mock.force_nan_argmax = true;
+        const uint64_t prev_ok_argmax = gs.gpu_argmax_calls;
+        check_ok(nexus_streaming_runtime_generate_wave(srt, prompt, 5u, 6u, nullptr, 0u, gen_nan.data(), &n_nan) == 0 &&
+                 n_nan == 6u &&
+                 gen_nan == gen_cpu,
+                 "t17 NaN argmax cleanly falls back and matches CPU greedy");
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt, &gs) == 0 &&
+                 gs.gpu_argmax_calls == prev_ok_argmax &&
+                 prev_ok_argmax == 6ull &&
+                 mock.argmax_calls == 12ull,
+                 "t17 NaN argmax did not increment gpu_argmax_calls");
+        mock.force_nan_argmax = false;
+
+        // Clean detach (compacted layers must demote to streamed-from-disk with zero crash)
+        check_ok(nexus_streaming_runtime_attach_gpu_v2(srt, nullptr) == 0,
+                 "t17 detach_gpu_v2");
+        check_ok(mock.base.slots.empty() &&
+                 mock.base.bytes_resident == 0ull &&
+                 mock.base.put_ok == mock.base.remove_calls,
+                 "t17 detach freed all VRAM tensors");
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_forward_f32(srt, prompt, 5u, 1, cpu_after_detach.data()) == 0 &&
+                 max_abs_diff(full_cpu, cpu_after_detach) < 1e-5f,
+                 "t17 CPU forward after detach matches exact baseline");
+
+        // Null/bad-arg checks for v53 ABI
+        check_ok(nexus_streaming_runtime_attach_gpu_v2(nullptr, nullptr) != 0, "t17 attach_gpu_v2 null rt");
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(nullptr, nullptr) != 0, "t17 get_gpu_stats_v2 null rt");
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt, nullptr) != 0, "t17 get_gpu_stats_v2 null out");
+        check_ok(nexus_streaming_runtime_forward_last_f32(nullptr, prompt, 1u, 0u, last_cpu.data()) != 0, "t17 forward_last null rt");
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt, nullptr, 1u, 0u, last_cpu.data()) != 0, "t17 forward_last null tokens");
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt, prompt, 0u, 0u, last_cpu.data()) != 0, "t17 forward_last n_tokens==0");
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt, prompt, 1u, 0u, nullptr) != 0, "t17 forward_last null out");
+
+        nexus_streaming_runtime_destroy(srt);
+    }
+
+    // Part A2: ALL layers initially pinned (eff_ring_slots == 0) -> reclaim -> detach -> CPU forward
+    {
+        NexusStreamingConfig cfg_all = cfg_a;
+        cfg_all.ram_budget_bytes = 8u * 1024u * 1024u;
+        NexusStreamingRuntime* srt_all = nexus_streaming_runtime_open_gguf(path_a.string().c_str(), &cfg_all);
+        check_ok(srt_all != nullptr, "t17 open all-pinned runtime");
+        if (srt_all) {
+            const int32_t p3[3] = {1, 5, 9};
+            std::vector<float> ref_out(3u * V), det_out(3u * V);
+            check_ok(nexus_streaming_runtime_forward_f32(srt_all, p3, 3u, 1, ref_out.data()) == 0,
+                     "t17 all-pinned CPU baseline");
+            MockGpuCtxV2 mock_all;
+            const NexusStreamGpuHooksV2 hv2 = make_mock_v2_hooks(mock_all, 4u * 1024u * 1024u);
+            check_ok(nexus_streaming_runtime_attach_gpu_v2(srt_all, &hv2) == 0, "t17 all-pinned attach_gpu_v2");
+            NexusStreamGpuStatsV2 gs_all{};
+            check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt_all, &gs_all) == 0 &&
+                     gs_all.ram_reclaimed_bytes > 0ull,
+                     "t17 all-pinned ram_reclaimed_bytes > 0");
+            check_ok(nexus_streaming_runtime_attach_gpu_v2(srt_all, nullptr) == 0, "t17 all-pinned detach");
+            nexus_streaming_runtime_reset(srt_all);
+            check_ok(nexus_streaming_runtime_forward_f32(srt_all, p3, 3u, 1, det_out.data()) == 0 &&
+                     max_abs_diff(ref_out, det_out) < 1e-5f,
+                     "t17 all-pinned CPU forward after detach exact parity (no eff_ring_slots==0 hang)");
+            nexus_streaming_runtime_destroy(srt_all);
+        }
+    }
+
+    // Part B: GeGLU + Pattern C PLE caching (act_kind == 1 + ple_cached_bytes > 0)
+    const uint32_t GH = 64u, GI = 128u, GL = 2u, GNH = 2u, GNKV = 1u, GHD = 32u, PLE_DIM = 16u;
+    const uint32_t total_ple = GL * PLE_DIM;
+    std::vector<StreamTestTensor> tensors_b;
+    add_f32(tensors_b, "token_embd.weight", {GH, V}, make_rand(rng, static_cast<size_t>(V) * GH, 0.1f));
+    add_f32(tensors_b, "output_norm.weight", {GH}, std::vector<float>(GH, 1.0f));
+    add_f32(tensors_b, "output.weight", {GH, V}, make_rand(rng, static_cast<size_t>(V) * GH, 0.2f));
+    add_f32(tensors_b, "per_layer_token_embd.weight", {total_ple, V}, make_rand(rng, static_cast<size_t>(V) * total_ple, 0.1f));
+    add_f32(tensors_b, "per_layer_model_proj.weight", {GH, total_ple}, make_rand(rng, static_cast<size_t>(total_ple) * GH, 0.08f));
+    add_f32(tensors_b, "per_layer_proj_norm.weight",  {PLE_DIM}, std::vector<float>(PLE_DIM, 1.0f));
+    for (uint32_t l = 0u; l < GL; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32(tensors_b, p + "attn_norm.weight",           {GH}, std::vector<float>(GH, 1.0f));
+        add_f32(tensors_b, p + "post_attention_norm.weight", {GH}, std::vector<float>(GH, 1.0f));
+        add_f32(tensors_b, p + "ffn_norm.weight",            {GH}, std::vector<float>(GH, 1.0f));
+        add_f32(tensors_b, p + "post_ffw_norm.weight",       {GH}, std::vector<float>(GH, 1.0f));
+        add_f32(tensors_b, p + "attn_q.weight",      {GH, GNH * GHD},  make_rand(rng, static_cast<size_t>(GNH * GHD) * GH, 0.06f));
+        add_f32(tensors_b, p + "attn_k.weight",      {GH, GNKV * GHD}, make_rand(rng, static_cast<size_t>(GNKV * GHD) * GH, 0.06f));
+        add_f32(tensors_b, p + "attn_v.weight",      {GH, GNKV * GHD}, make_rand(rng, static_cast<size_t>(GNKV * GHD) * GH, 0.06f));
+        add_f32(tensors_b, p + "attn_output.weight", {GNH * GHD, GH},  make_rand(rng, static_cast<size_t>(GH) * (GNH * GHD), 0.06f));
+        add_f32(tensors_b, p + "ffn_gate.weight",    {GH, GI},         make_rand(rng, static_cast<size_t>(GI) * GH, 0.06f));
+        add_f32(tensors_b, p + "ffn_up.weight",      {GH, GI},         make_rand(rng, static_cast<size_t>(GI) * GH, 0.06f));
+        add_f32(tensors_b, p + "ffn_down.weight",    {GI, GH},         make_rand(rng, static_cast<size_t>(GH) * GI, 0.06f));
+        add_f32(tensors_b, p + "inp_gate.weight",    {GH, PLE_DIM},    make_rand(rng, static_cast<size_t>(PLE_DIM) * GH, 0.06f));
+        add_f32(tensors_b, p + "proj.weight",        {PLE_DIM, GH},    make_rand(rng, static_cast<size_t>(GH) * PLE_DIM, 0.06f));
+        add_f32(tensors_b, p + "post_norm.weight",   {GH},             std::vector<float>(GH, 1.0f));
+    }
+
+    GgufBuf gb;
+    gb.data.insert(gb.data.end(), {'G', 'G', 'U', 'F'});
+    gb.u32(3u);
+    gb.u64(tensors_b.size());
+    gb.u64(11u);
+    gb.kv_str("general.architecture", "geglu_ple_v53");
+    gb.kv_u32("geglu_ple_v53.block_count", GL);
+    gb.kv_u32("geglu_ple_v53.attention.head_count", GNH);
+    gb.kv_u32("geglu_ple_v53.attention.head_count_kv", GNKV);
+    gb.kv_u32("geglu_ple_v53.attention.key_length", GHD);
+    gb.kv_u32("geglu_ple_v53.feed_forward_length", GI);
+    gb.kv_u32("geglu_ple_v53.embedding_length_per_layer_input", PLE_DIM);
+    gb.kv_f32("geglu_ple_v53.final_logit_softcapping", 12.0f);
+    gb.kv_f32("geglu_ple_v53.rope.freq_base", 10000.0f);
+    gb.kv_u32("geglu_ple_v53.rope.dimension_count", GHD);
+    gb.kv_f32("geglu_ple_v53.attention.layer_norm_rms_epsilon", 1e-5f);
+    uint64_t rel_off = 0ull;
+    for (const auto& t : tensors_b) {
+        gb.str(t.name);
+        gb.u32(static_cast<uint32_t>(t.dims.size()));
+        for (uint64_t d : t.dims) gb.u64(d);
+        gb.u32(t.ggml_type);
+        gb.u64(rel_off);
+        rel_off += ((t.bytes.size() + 31u) / 32u) * 32u;
+    }
+    gb.pad_align(32u);
+    for (const auto& t : tensors_b) {
+        gb.data.insert(gb.data.end(), t.bytes.begin(), t.bytes.end());
+        gb.pad_align(32u);
+    }
+    const auto path_b = std::filesystem::temp_directory_path() / "nexus_v53_geglu_ple_t17.gguf";
+    {
+        std::ofstream ofs(path_b, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(gb.data.data()), static_cast<std::streamsize>(gb.data.size()));
+    }
+
+    NexusStreamingConfig cfg_b{};
+    cfg_b.max_seq_len = 32u;
+    cfg_b.ring_slots = 2u;
+    cfg_b.kv_mode = NEXUS_RT_KV_FP32;
+    cfg_b.ram_budget_bytes = 2u * 1024u * 1024u;
+    cfg_b.enable_ngram_draft = 0u;
+    NexusStreamingRuntime* srt_b = nexus_streaming_runtime_open_gguf(path_b.string().c_str(), &cfg_b);
+    check_ok(srt_b != nullptr, "t17 open GeGLU+PLE runtime");
+    if (srt_b) {
+        const int32_t pb[4] = {3, 8, 12, 17};
+        std::vector<float> b_cpu(4u * V), b_gpu(4u * V), b_det(4u * V);
+        check_ok(nexus_streaming_runtime_forward_f32(srt_b, pb, 4u, 1, b_cpu.data()) == 0,
+                 "t17 GeGLU+PLE CPU forward");
+        NexusStreamGpuStatsV2 gsb{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt_b, &gsb) == 0 &&
+                 gsb.ple_cached_bytes == static_cast<uint64_t>(total_ple) * GH * 4ull,
+                 "t17 Pattern C PLE cached in host RAM before GPU attach");
+
+        MockGpuCtxV2 mock_b;
+        const NexusStreamGpuHooksV2 hv2_b = make_mock_v2_hooks(mock_b, 2u * 1024u * 1024u);
+        check_ok(nexus_streaming_runtime_attach_gpu_v2(srt_b, &hv2_b) == 0,
+                 "t17 attach_gpu_v2 GeGLU+PLE");
+        nexus_streaming_runtime_reset(srt_b);
+        check_ok(nexus_streaming_runtime_forward_f32(srt_b, pb, 4u, 1, b_gpu.data()) == 0 &&
+                 max_abs_diff(b_cpu, b_gpu) < 1e-4f,
+                 "t17 GPU V2 fused GeGLU+PLE vs CPU exact parity");
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt_b, &gsb) == 0 &&
+                 gsb.ple_cached_bytes == static_cast<uint64_t>(total_ple) * GH * 4ull &&
+                 gsb.ram_reclaimed_bytes > 0ull &&
+                 mock_b.ffn_geglu_calls == GL &&
+                 mock_b.multi_linear_calls == GL,
+                 "t17 GeGLU act_kind=1 invoked and PLE promoted to VRAM");
+
+        // Detach frees PLE VRAM tensor cleanly and keeps CPU forward exact
+        check_ok(nexus_streaming_runtime_attach_gpu_v2(srt_b, nullptr) == 0 &&
+                 mock_b.base.slots.empty() &&
+                 mock_b.base.bytes_resident == 0ull &&
+                 mock_b.base.put_ok == mock_b.base.remove_calls,
+                 "t17 GeGLU+PLE detach freed all VRAM tensors");
+        nexus_streaming_runtime_reset(srt_b);
+        check_ok(nexus_streaming_runtime_forward_f32(srt_b, pb, 4u, 1, b_det.data()) == 0 &&
+                 max_abs_diff(b_cpu, b_det) < 1e-5f,
+                 "t17 GeGLU+PLE CPU forward after detach exact parity");
+        nexus_streaming_runtime_destroy(srt_b);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(path_a, ec);
+    std::filesystem::remove(path_b, ec);
+    std::printf("[INFO] Test 17 (v53.0 HYPERION: GPU V2 fused hooks, forward_last, PLE cache, RAM reclaim, safe detach) complete\n");
+}
+
+void test_v53_prefill_chunk_embeds_mmap_snapshot() {
+    std::mt19937 rng(53018u);
+    const int32_t saved_threads = nexus_get_num_threads();
+    nexus_set_num_threads(4);
+
+    auto add_f32 = [](std::vector<StreamTestTensor>& dst, const std::string& name,
+                      std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * 4u);
+        std::memcpy(b.data(), vals.data(), b.size());
+        dst.push_back({name, std::move(dims), 0u, std::move(b)});
+    };
+    auto set_env_var = [](const char* key, const char* val) {
+#if defined(_WIN32)
+        _putenv_s(key, val ? val : "");
+#else
+        if (val) setenv(key, val, 1);
+        else unsetenv(key);
+#endif
+    };
+    auto get_env_var = [](const char* key, bool& existed) -> std::string {
+#if defined(_WIN32)
+        char* buf = nullptr;
+        size_t len = 0u;
+        if (_dupenv_s(&buf, &len, key) != 0 || !buf) {
+            existed = false;
+            return {};
+        }
+        existed = true;
+        std::string out(buf);
+        std::free(buf);
+        return out;
+#else
+        const char* v = std::getenv(key);
+        if (!v) { existed = false; return {}; }
+        existed = true;
+        return std::string(v);
+#endif
+    };
+
+    bool had_mmap_env = false;
+    const std::string prev_mmap_env = get_env_var("NEXUS_STREAM_MMAP", had_mmap_env);
+
+    // Part A: Dense SwiGLU (prefill_chunk, embed_tokens + forward_embeds_last, mmap fallback, FP32/disk snapshots)
+    const uint32_t V = 32u, H = 128u, I = 256u, L = 4u, NH = 4u, NKV = 2u, HD = 32u;
+    const uint32_t QDIM = NH * HD, KVDIM = NKV * HD;
+    std::vector<StreamTestTensor> tensors_a;
+    add_f32(tensors_a, "token_embd.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.1f));
+    add_f32(tensors_a, "output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32(tensors_a, "output.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.1f));
+    for (uint32_t l = 0u; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32(tensors_a, p + "attn_norm.weight",   {H},        std::vector<float>(H, 1.0f));
+        add_f32(tensors_a, p + "ffn_norm.weight",    {H},        std::vector<float>(H, 1.0f));
+        add_f32(tensors_a, p + "attn_q.weight",      {H, QDIM},  make_rand(rng, static_cast<size_t>(QDIM) * H, 0.05f));
+        add_f32(tensors_a, p + "attn_k.weight",      {H, KVDIM}, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.05f));
+        add_f32(tensors_a, p + "attn_v.weight",      {H, KVDIM}, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.05f));
+        add_f32(tensors_a, p + "attn_output.weight", {QDIM, H},  make_rand(rng, static_cast<size_t>(H) * QDIM, 0.05f));
+        add_f32(tensors_a, p + "ffn_gate.weight",    {H, I},     make_rand(rng, static_cast<size_t>(I) * H, 0.05f));
+        add_f32(tensors_a, p + "ffn_up.weight",      {H, I},     make_rand(rng, static_cast<size_t>(I) * H, 0.05f));
+        add_f32(tensors_a, p + "ffn_down.weight",    {I, H},     make_rand(rng, static_cast<size_t>(H) * I, 0.05f));
+    }
+
+    const auto tmp = std::filesystem::temp_directory_path();
+    const auto path_a = tmp / "nexus_v53_swiglu_t18.gguf";
+    const auto snap_fp32 = tmp / "nexus_v53_snap_fp32_t18.nxss";
+    const auto snap_disk = tmp / "nexus_v53_snap_disk_t18.nxss";
+    const auto snap_bad = tmp / "nexus_v53_snap_bad_t18.nxss";
+    const auto snap_ssm = tmp / "nexus_v53_snap_ssm_t18.nxss";
+    const auto path_ssm = tmp / "nexus_v53_ssm_t18.gguf";
+    const auto path_swa = tmp / "nexus_v53_swa_t18.gguf";
+    write_stream_gguf_file(path_a, tensors_a, true, L, NH, NKV, HD, I);
+
+    const int32_t prompt[16] = {1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 3, 6, 9, 12, 15, 18};
+
+    NexusStreamingConfig cfg_fp32{};
+    cfg_fp32.max_seq_len = 64u;
+    cfg_fp32.ring_slots = 2u;
+    cfg_fp32.kv_mode = NEXUS_RT_KV_FP32;
+    cfg_fp32.ram_budget_bytes = 2048u * 1024u;
+    cfg_fp32.enable_ngram_draft = 0u;
+
+    set_env_var("NEXUS_STREAM_MMAP", "1");
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(path_a.string().c_str(), &cfg_fp32);
+    check_ok(rt != nullptr, "t18 open dense FP32 runtime (mmap on)");
+    if (rt) {
+        std::vector<float> full_last(V), chunk_last(V), split_last(V), full_all(12u * V);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, prompt, 12u, 0u, full_last.data()) == 0 &&
+                 all_finite(full_last),
+                 "t18 forward_last_f32 M=12 (flash causal prefill path)");
+        NexusStreamingStats st_mmap{};
+        check_ok(nexus_streaming_runtime_get_stats(rt, &st_mmap) == 0 &&
+                 st_mmap.disk_bytes_read > 0ull && st_mmap.disk_reads > 0ull && st_mmap.cur_pos == 12u,
+                 "t18 mmap read stats accounted accurately");
+
+        // Chunked prefill: two NULL-logit chunks + final chunk with logits
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_prefill_chunk_f32(rt, prompt, 4u, 0u, 1, nullptr) == 0 &&
+                 nexus_streaming_runtime_prefill_chunk_f32(rt, prompt + 4, 4u, 4u, 1, nullptr) == 0 &&
+                 nexus_streaming_runtime_prefill_chunk_f32(rt, prompt + 8, 4u, 8u, 1, chunk_last.data()) == 0 &&
+                 max_abs_diff(full_last, chunk_last) < 1e-4f,
+                 "t18 prefill_chunk_f32 (2 null chunks + final logits) matches forward_last_f32");
+
+        // Split prefill M=12 across pos_start=0 and pos_start=6 (exercises pos_offset > 0 parallel steal path)
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_prefill_chunk_f32(rt, prompt, 6u, 0u, 1, nullptr) == 0 &&
+                 nexus_streaming_runtime_forward_last_f32(rt, prompt + 6, 6u, 6u, split_last.data()) == 0 &&
+                 max_abs_diff(full_last, split_last) < 1e-4f,
+                 "t18 split prefill matches flash causal prefill");
+
+        // forward_f32 consistency
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_forward_f32(rt, prompt, 12u, 1, full_all.data()) == 0,
+                 "t18 forward_f32 M=12");
+        const std::vector<float> all_last(full_all.begin() + static_cast<ptrdiff_t>(11u * V), full_all.end());
+        check_ok(max_abs_diff(full_last, all_last) < 1e-4f,
+                 "t18 forward_last_f32 matches last row of forward_f32");
+
+        // embed_tokens_f32 + forward_embeds_last_f32 (full and chunked)
+        std::vector<float> embeds(12u * H), emb_last(V), emb_split(V);
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_embed_tokens_f32(rt, prompt, 12u, embeds.data()) == 0 &&
+                 all_finite(embeds) &&
+                 nexus_streaming_runtime_forward_embeds_last_f32(rt, embeds.data(), 12u, 0u, 1, emb_last.data()) == 0 &&
+                 max_abs_diff(full_last, emb_last) < 1e-4f,
+                 "t18 embed_tokens_f32 + forward_embeds_last_f32 matches forward_last_f32");
+
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_forward_embeds_last_f32(rt, embeds.data(), 6u, 0u, 1, nullptr) == 0 &&
+                 nexus_streaming_runtime_forward_embeds_last_f32(rt, embeds.data() + 6u * H, 6u, 6u, 1, emb_split.data()) == 0 &&
+                 max_abs_diff(full_last, emb_split) < 1e-4f,
+                 "t18 chunked forward_embeds_last_f32 matches forward_last_f32");
+
+        // Snapshot save + reset + load + continuation (FP32 KV)
+        std::vector<float> ref_cont(V), loaded_cont(V);
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_prefill_chunk_f32(rt, prompt, 8u, 0u, 1, nullptr) == 0 &&
+                 nexus_streaming_runtime_save_state_file(rt, snap_fp32.string().c_str()) == 0,
+                 "t18 save_state_file FP32 KV");
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, prompt + 8, 4u, 8u, ref_cont.data()) == 0,
+                 "t18 uninterrupted continuation FP32 KV");
+
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_load_state_file(rt, snap_fp32.string().c_str()) == 0,
+                 "t18 load_state_file FP32 KV");
+        NexusStreamingStats st_ld{};
+        check_ok(nexus_streaming_runtime_get_stats(rt, &st_ld) == 0 && st_ld.cur_pos == 8u,
+                 "t18 loaded snapshot restored cur_pos == 8");
+
+        // Corrupt CRC / bad magic / truncated / missing / null checks without corrupting live state
+        std::vector<uint8_t> snap_bytes;
+        {
+            std::ifstream ifs(snap_fp32, std::ios::binary | std::ios::ate);
+            const auto sz = static_cast<size_t>(ifs.tellg());
+            ifs.seekg(0, std::ios::beg);
+            snap_bytes.resize(sz);
+            ifs.read(reinterpret_cast<char*>(snap_bytes.data()), static_cast<std::streamsize>(sz));
+        }
+        auto write_bytes_file = [](const std::filesystem::path& p, const uint8_t* ptr, size_t n) {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(ptr), static_cast<std::streamsize>(n));
+        };
+        if (snap_bytes.size() > 80u) {
+            auto bad_crc = snap_bytes;
+            bad_crc[72u] ^= 0x5Au;
+            write_bytes_file(snap_bad, bad_crc.data(), bad_crc.size());
+            check_ok(nexus_streaming_runtime_load_state_file(rt, snap_bad.string().c_str()) != 0,
+                     "t18 corrupt payload CRC rejected");
+
+            auto bad_magic = snap_bytes;
+            bad_magic[0u] = 'X';
+            write_bytes_file(snap_bad, bad_magic.data(), bad_magic.size());
+            check_ok(nexus_streaming_runtime_load_state_file(rt, snap_bad.string().c_str()) != 0,
+                     "t18 bad snapshot magic rejected");
+
+            write_bytes_file(snap_bad, snap_bytes.data(), snap_bytes.size() - 5u);
+            check_ok(nexus_streaming_runtime_load_state_file(rt, snap_bad.string().c_str()) != 0,
+                     "t18 truncated snapshot rejected");
+        }
+        check_ok(nexus_streaming_runtime_load_state_file(rt, (tmp / "does_not_exist_t18.nxss").string().c_str()) != 0,
+                 "t18 missing snapshot rejected");
+        check_ok(nexus_streaming_runtime_get_stats(rt, &st_ld) == 0 && st_ld.cur_pos == 8u,
+                 "t18 rejected loads did not corrupt live cur_pos");
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, prompt + 8, 4u, 8u, loaded_cont.data()) == 0 &&
+                 max_abs_diff(ref_cont, loaded_cont) < 1e-5f,
+                 "t18 FP32 snapshot continuation matches uninterrupted generation");
+
+        // Verify bad-arg rejections for all 5 new C-ABI functions
+        check_ok(nexus_streaming_runtime_prefill_chunk_f32(nullptr, prompt, 1u, 0u, 1, nullptr) != 0 &&
+                 nexus_streaming_runtime_prefill_chunk_f32(rt, nullptr, 1u, 0u, 1, nullptr) != 0 &&
+                 nexus_streaming_runtime_prefill_chunk_f32(rt, prompt, 0u, 0u, 1, nullptr) != 0 &&
+                 nexus_streaming_runtime_prefill_chunk_f32(rt, prompt, 2u, 63u, 1, nullptr) != 0,
+                 "t18 prefill_chunk_f32 bad args rejected");
+        check_ok(nexus_streaming_runtime_embed_tokens_f32(nullptr, prompt, 1u, embeds.data()) != 0 &&
+                 nexus_streaming_runtime_embed_tokens_f32(rt, nullptr, 1u, embeds.data()) != 0 &&
+                 nexus_streaming_runtime_embed_tokens_f32(rt, prompt, 0u, embeds.data()) != 0 &&
+                 nexus_streaming_runtime_embed_tokens_f32(rt, prompt, 1u, nullptr) != 0,
+                 "t18 embed_tokens_f32 bad args rejected");
+        check_ok(nexus_streaming_runtime_forward_embeds_last_f32(nullptr, embeds.data(), 1u, 0u, 1, nullptr) != 0 &&
+                 nexus_streaming_runtime_forward_embeds_last_f32(rt, nullptr, 1u, 0u, 1, nullptr) != 0 &&
+                 nexus_streaming_runtime_forward_embeds_last_f32(rt, embeds.data(), 0u, 0u, 1, nullptr) != 0 &&
+                 nexus_streaming_runtime_forward_embeds_last_f32(rt, embeds.data(), 2u, 63u, 1, nullptr) != 0,
+                 "t18 forward_embeds_last_f32 bad args rejected");
+        check_ok(nexus_streaming_runtime_save_state_file(nullptr, snap_bad.string().c_str()) != 0 &&
+                 nexus_streaming_runtime_save_state_file(rt, nullptr) != 0 &&
+                 nexus_streaming_runtime_save_state_file(rt, "") != 0 &&
+                 nexus_streaming_runtime_load_state_file(nullptr, snap_bad.string().c_str()) != 0 &&
+                 nexus_streaming_runtime_load_state_file(rt, nullptr) != 0 &&
+                 nexus_streaming_runtime_load_state_file(rt, "") != 0,
+                 "t18 save/load_state_file bad args rejected");
+
+        // Zero-copy mmap disabled fallback parity check (NEXUS_STREAM_MMAP=0)
+        set_env_var("NEXUS_STREAM_MMAP", "0");
+        NexusStreamingRuntime* rt_nommap = nexus_streaming_runtime_open_gguf(path_a.string().c_str(), &cfg_fp32);
+        check_ok(rt_nommap != nullptr, "t18 open dense FP32 runtime (NEXUS_STREAM_MMAP=0)");
+        if (rt_nommap) {
+            std::vector<float> nommap_last(V);
+            check_ok(nexus_streaming_runtime_forward_last_f32(rt_nommap, prompt, 12u, 0u, nommap_last.data()) == 0 &&
+                     max_abs_diff(full_last, nommap_last) < 1e-5f,
+                     "t18 NEXUS_STREAM_MMAP=0 read_slice_counted fallback exact parity");
+            NexusStreamingStats st_fb{};
+            check_ok(nexus_streaming_runtime_get_stats(rt_nommap, &st_fb) == 0 &&
+                     st_fb.disk_bytes_read == st_mmap.disk_bytes_read &&
+                     st_fb.disk_reads == st_mmap.disk_reads,
+                     "t18 mmap vs fallback read counters match exactly");
+            nexus_streaming_runtime_destroy(rt_nommap);
+        }
+        set_env_var("NEXUS_STREAM_MMAP", had_mmap_env ? prev_mmap_env.c_str() : nullptr);
+
+        // Disk-Paged KV snapshot save + reset + load + continuation
+        NexusStreamingConfig cfg_disk = cfg_fp32;
+        cfg_disk.kv_mode = NEXUS_RT_KV_DISK_PAGED;
+        cfg_disk.kv_codec_mode = 0;
+        NexusStreamingRuntime* rt_dkv = nexus_streaming_runtime_open_gguf(path_a.string().c_str(), &cfg_disk);
+        check_ok(rt_dkv != nullptr, "t18 open dense disk-paged KV runtime");
+        if (rt_dkv) {
+            std::vector<float> dkv_ref(V), dkv_ld(V);
+            check_ok(nexus_streaming_runtime_prefill_chunk_f32(rt_dkv, prompt, 8u, 0u, 1, nullptr) == 0 &&
+                     nexus_streaming_runtime_save_state_file(rt_dkv, snap_disk.string().c_str()) == 0,
+                     "t18 save_state_file disk-paged KV");
+            check_ok(nexus_streaming_runtime_forward_last_f32(rt_dkv, prompt + 8, 4u, 8u, dkv_ref.data()) == 0,
+                     "t18 uninterrupted continuation disk-paged KV");
+            nexus_streaming_runtime_reset(rt_dkv);
+            check_ok(nexus_streaming_runtime_load_state_file(rt_dkv, snap_disk.string().c_str()) == 0 &&
+                     nexus_streaming_runtime_forward_last_f32(rt_dkv, prompt + 8, 4u, 8u, dkv_ld.data()) == 0 &&
+                     max_abs_diff(dkv_ref, dkv_ld) < 1e-5f,
+                     "t18 disk-paged KV snapshot continuation matches uninterrupted generation");
+            nexus_streaming_runtime_destroy(rt_dkv);
+        }
+
+        // Part B: Parallelized DeltaNet-SSM (M=16 conv+heads parallel, update_state=0/1, snapshot, wrong-dim reject)
+        {
+            const uint32_t SH = 64u, SI = 96u, SNH = 2u, SNKV = 1u, SHD = 32u;
+            const uint32_t CW = 4u, NQK = 2u, NV = 4u, DK = 16u, DV = 16u;
+            const uint32_t INNER = NV * DV;
+            const uint32_t CDIM = 2u * NQK * DK + INNER;
+            std::vector<StreamTestTensor> tensors_s;
+            add_f32(tensors_s, "token_embd.weight", {SH, V}, make_rand(rng, static_cast<size_t>(V) * SH, 0.12f));
+            add_f32(tensors_s, "output_norm.weight", {SH}, std::vector<float>(SH, 1.0f));
+            add_f32(tensors_s, "output.weight", {SH, V}, make_rand(rng, static_cast<size_t>(V) * SH, 0.12f));
+            {
+                const std::string p = "blk.0.";
+                add_f32(tensors_s, p + "attn_norm.weight",           {SH},        std::vector<float>(SH, 1.0f));
+                add_f32(tensors_s, p + "post_attention_norm.weight", {SH},        std::vector<float>(SH, 1.0f));
+                add_f32(tensors_s, p + "attn_qkv.weight",            {SH, CDIM},  make_rand(rng, static_cast<size_t>(CDIM) * SH, 0.08f));
+                add_f32(tensors_s, p + "attn_gate.weight",           {SH, INNER}, make_rand(rng, static_cast<size_t>(INNER) * SH, 0.08f));
+                add_f32(tensors_s, p + "ssm_alpha.weight",           {SH, NV},    make_rand(rng, static_cast<size_t>(NV) * SH, 0.1f));
+                add_f32(tensors_s, p + "ssm_beta.weight",            {SH, NV},    make_rand(rng, static_cast<size_t>(NV) * SH, 0.1f));
+                add_f32(tensors_s, p + "ssm_a",                      {NV},        std::vector<float>{-0.2f, -0.5f, -0.8f, -1.2f});
+                add_f32(tensors_s, p + "ssm_dt.bias",                {NV},        std::vector<float>{0.1f, -0.1f, 0.2f, 0.0f});
+                add_f32(tensors_s, p + "ssm_conv1d.weight",          {CW, CDIM},  make_rand(rng, static_cast<size_t>(CDIM) * CW, 0.2f));
+                add_f32(tensors_s, p + "ssm_norm.weight",            {DV},        std::vector<float>(DV, 1.0f));
+                add_f32(tensors_s, p + "ssm_out.weight",             {INNER, SH}, make_rand(rng, static_cast<size_t>(SH) * INNER, 0.08f));
+                add_f32(tensors_s, p + "ffn_gate.weight",            {SH, SI},    make_rand(rng, static_cast<size_t>(SI) * SH, 0.08f));
+                add_f32(tensors_s, p + "ffn_up.weight",              {SH, SI},    make_rand(rng, static_cast<size_t>(SI) * SH, 0.08f));
+                add_f32(tensors_s, p + "ffn_down.weight",            {SI, SH},    make_rand(rng, static_cast<size_t>(SH) * SI, 0.08f));
+            }
+            {
+                const std::string p = "blk.1.";
+                add_f32(tensors_s, p + "attn_norm.weight",           {SH},               std::vector<float>(SH, 1.0f));
+                add_f32(tensors_s, p + "post_attention_norm.weight", {SH},               std::vector<float>(SH, 1.0f));
+                add_f32(tensors_s, p + "attn_q.weight",              {SH, 2u * SNH * SHD}, make_rand(rng, static_cast<size_t>(2u * SNH * SHD) * SH, 0.08f));
+                add_f32(tensors_s, p + "attn_k.weight",              {SH, SNKV * SHD},   make_rand(rng, static_cast<size_t>(SNKV * SHD) * SH, 0.08f));
+                add_f32(tensors_s, p + "attn_v.weight",              {SH, SNKV * SHD},   make_rand(rng, static_cast<size_t>(SNKV * SHD) * SH, 0.08f));
+                add_f32(tensors_s, p + "attn_q_norm.weight",         {SHD},              std::vector<float>(SHD, 1.0f));
+                add_f32(tensors_s, p + "attn_k_norm.weight",         {SHD},              std::vector<float>(SHD, 1.0f));
+                add_f32(tensors_s, p + "attn_output.weight",         {SNH * SHD, SH},    make_rand(rng, static_cast<size_t>(SH) * (SNH * SHD), 0.08f));
+                add_f32(tensors_s, p + "ffn_gate.weight",            {SH, SI},           make_rand(rng, static_cast<size_t>(SI) * SH, 0.08f));
+                add_f32(tensors_s, p + "ffn_up.weight",              {SH, SI},           make_rand(rng, static_cast<size_t>(SI) * SH, 0.08f));
+                add_f32(tensors_s, p + "ffn_down.weight",            {SI, SH},           make_rand(rng, static_cast<size_t>(SH) * SI, 0.08f));
+            }
+            GgufBuf gs;
+            gs.data.insert(gs.data.end(), {'G', 'G', 'U', 'F'});
+            gs.u32(3u);
+            gs.u64(tensors_s.size());
+            gs.u64(16u);
+            gs.kv_str("general.architecture", "hybrid_ssm_t18");
+            gs.kv_u32("hybrid_ssm_t18.block_count", 2u);
+            gs.kv_u32("hybrid_ssm_t18.full_attention_interval", 2u);
+            gs.kv_u32("hybrid_ssm_t18.attention.head_count", SNH);
+            gs.kv_u32("hybrid_ssm_t18.attention.head_count_kv", SNKV);
+            gs.kv_u32("hybrid_ssm_t18.attention.key_length", SHD);
+            gs.kv_u32("hybrid_ssm_t18.attention.value_length", SHD);
+            gs.kv_u32("hybrid_ssm_t18.feed_forward_length", SI);
+            gs.kv_u32("hybrid_ssm_t18.rope.dimension_count", SHD / 2u);
+            gs.kv_f32("hybrid_ssm_t18.rope.freq_base", 10000.0f);
+            gs.kv_f32("hybrid_ssm_t18.attention.layer_norm_rms_epsilon", 1e-5f);
+            gs.kv_u32("hybrid_ssm_t18.ssm.conv_kernel", CW);
+            gs.kv_u32("hybrid_ssm_t18.ssm.group_count", NQK);
+            gs.kv_u32("hybrid_ssm_t18.ssm.inner_size", INNER);
+            gs.kv_u32("hybrid_ssm_t18.ssm.state_size", DK);
+            gs.kv_u32("hybrid_ssm_t18.ssm.time_step_rank", NV);
+            uint64_t rel_off = 0ull;
+            for (const auto& t : tensors_s) {
+                gs.str(t.name);
+                gs.u32(static_cast<uint32_t>(t.dims.size()));
+                for (uint64_t d : t.dims) gs.u64(d);
+                gs.u32(t.ggml_type);
+                gs.u64(rel_off);
+                rel_off += ((t.bytes.size() + 31u) / 32u) * 32u;
+            }
+            gs.pad_align(32u);
+            for (const auto& t : tensors_s) {
+                gs.data.insert(gs.data.end(), t.bytes.begin(), t.bytes.end());
+                gs.pad_align(32u);
+            }
+            {
+                std::ofstream ofs(path_ssm, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(gs.data.data()), static_cast<std::streamsize>(gs.data.size()));
+            }
+
+            NexusStreamingConfig cfg_ssm = cfg_fp32;
+            cfg_ssm.ram_budget_bytes = 2u * 1024u * 1024u;
+            NexusStreamingRuntime* rt_ssm = nexus_streaming_runtime_open_gguf(path_ssm.string().c_str(), &cfg_ssm);
+            check_ok(rt_ssm != nullptr, "t18 open DeltaNet-SSM runtime");
+            if (rt_ssm) {
+                std::vector<float> ssm_par(V), ssm_seq(V), ssm_probe(V), ssm_after_probe(V), ssm_direct(V);
+                // M=16 exercises both parallel conv1d (M>=16) and single-barrier parallel heads (nv=4)
+                check_ok(nexus_streaming_runtime_forward_last_f32(rt_ssm, prompt, 16u, 0u, ssm_par.data()) == 0,
+                         "t18 DeltaNet parallel M=16 prefill");
+                nexus_streaming_runtime_reset(rt_ssm);
+                for (uint32_t m = 0u; m < 16u; ++m) {
+                    check_ok(nexus_streaming_runtime_forward_last_f32(rt_ssm, prompt + m, 1u, m, ssm_seq.data()) == 0,
+                             "t18 DeltaNet sequential step");
+                }
+                check_ok(max_abs_diff(ssm_par, ssm_seq) < 1e-5f,
+                         "t18 DeltaNet parallel M=16 exact parity vs sequential");
+
+                // update_state == 0 probe must restore conv_state and s_state
+                nexus_streaming_runtime_reset(rt_ssm);
+                check_ok(nexus_streaming_runtime_prefill_chunk_f32(rt_ssm, prompt, 4u, 0u, 1, nullptr) == 0 &&
+                         nexus_streaming_runtime_prefill_chunk_f32(rt_ssm, prompt + 4, 10u, 4u, 0, ssm_probe.data()) == 0 &&
+                         nexus_streaming_runtime_forward_last_f32(rt_ssm, prompt + 4, 1u, 4u, ssm_after_probe.data()) == 0,
+                         "t18 DeltaNet update_state=0 probe");
+                nexus_streaming_runtime_reset(rt_ssm);
+                check_ok(nexus_streaming_runtime_prefill_chunk_f32(rt_ssm, prompt, 4u, 0u, 1, nullptr) == 0 &&
+                         nexus_streaming_runtime_forward_last_f32(rt_ssm, prompt + 4, 1u, 4u, ssm_direct.data()) == 0 &&
+                         max_abs_diff(ssm_direct, ssm_after_probe) < 1e-5f,
+                         "t18 DeltaNet update_state=0 did not mutate state");
+
+                // DeltaNet snapshot save + reset + load + continuation
+                std::vector<float> ssm_ref(V), ssm_ld(V);
+                nexus_streaming_runtime_reset(rt_ssm);
+                check_ok(nexus_streaming_runtime_prefill_chunk_f32(rt_ssm, prompt, 8u, 0u, 1, nullptr) == 0 &&
+                         nexus_streaming_runtime_save_state_file(rt_ssm, snap_ssm.string().c_str()) == 0,
+                         "t18 save_state_file DeltaNet-SSM");
+                check_ok(nexus_streaming_runtime_forward_last_f32(rt_ssm, prompt + 8, 4u, 8u, ssm_ref.data()) == 0,
+                         "t18 uninterrupted DeltaNet continuation");
+                nexus_streaming_runtime_reset(rt_ssm);
+                check_ok(nexus_streaming_runtime_load_state_file(rt_ssm, snap_ssm.string().c_str()) == 0 &&
+                         nexus_streaming_runtime_forward_last_f32(rt_ssm, prompt + 8, 4u, 8u, ssm_ld.data()) == 0 &&
+                         max_abs_diff(ssm_ref, ssm_ld) < 1e-5f,
+                         "t18 DeltaNet snapshot continuation matches uninterrupted generation");
+
+                // Cross-architecture / wrong-dim snapshot rejected cleanly by dense runtime
+                check_ok(nexus_streaming_runtime_load_state_file(rt, snap_ssm.string().c_str()) != 0,
+                         "t18 wrong-dim/arch snapshot rejected cleanly");
+                nexus_streaming_runtime_destroy(rt_ssm);
+            }
+        }
+
+        // Part C: SWA sliding_window > 0 parallel_for_steal_min parity
+        {
+            const uint32_t WH = 64u, WI = 128u, WL = 2u, WNH = 4u, WNKV = 2u, WHD = 32u;
+            std::vector<StreamTestTensor> tensors_w;
+            add_f32(tensors_w, "token_embd.weight", {WH, V}, make_rand(rng, static_cast<size_t>(V) * WH, 0.1f));
+            add_f32(tensors_w, "output_norm.weight", {WH}, std::vector<float>(WH, 1.0f));
+            add_f32(tensors_w, "output.weight", {WH, V}, make_rand(rng, static_cast<size_t>(V) * WH, 0.1f));
+            for (uint32_t l = 0u; l < WL; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                add_f32(tensors_w, p + "attn_norm.weight",   {WH},            std::vector<float>(WH, 1.0f));
+                add_f32(tensors_w, p + "ffn_norm.weight",    {WH},            std::vector<float>(WH, 1.0f));
+                add_f32(tensors_w, p + "attn_q.weight",      {WH, WNH * WHD}, make_rand(rng, static_cast<size_t>(WNH * WHD) * WH, 0.06f));
+                add_f32(tensors_w, p + "attn_k.weight",      {WH, WNKV * WHD}, make_rand(rng, static_cast<size_t>(WNKV * WHD) * WH, 0.06f));
+                add_f32(tensors_w, p + "attn_v.weight",      {WH, WNKV * WHD}, make_rand(rng, static_cast<size_t>(WNKV * WHD) * WH, 0.06f));
+                add_f32(tensors_w, p + "attn_output.weight", {WNH * WHD, WH}, make_rand(rng, static_cast<size_t>(WH) * (WNH * WHD), 0.06f));
+                add_f32(tensors_w, p + "ffn_gate.weight",    {WH, WI},        make_rand(rng, static_cast<size_t>(WI) * WH, 0.06f));
+                add_f32(tensors_w, p + "ffn_up.weight",      {WH, WI},        make_rand(rng, static_cast<size_t>(WI) * WH, 0.06f));
+                add_f32(tensors_w, p + "ffn_down.weight",    {WI, WH},        make_rand(rng, static_cast<size_t>(WH) * WI, 0.06f));
+            }
+            GgufBuf gw;
+            gw.data.insert(gw.data.end(), {'G', 'G', 'U', 'F'});
+            gw.u32(3u);
+            gw.u64(tensors_w.size());
+            gw.u64(10u);
+            gw.kv_str("general.architecture", "swa_t18");
+            gw.kv_u32("swa_t18.block_count", WL);
+            gw.kv_u32("swa_t18.attention.head_count", WNH);
+            gw.kv_u32("swa_t18.attention.head_count_kv", WNKV);
+            gw.kv_u32("swa_t18.attention.key_length", WHD);
+            gw.kv_u32("swa_t18.feed_forward_length", WI);
+            gw.kv_u32("swa_t18.attention.sliding_window", 4u);
+            gw.kv_f32("swa_t18.rope.freq_base", 10000.0f);
+            gw.kv_u32("swa_t18.rope.dimension_count", WHD);
+            gw.kv_f32("swa_t18.attention.layer_norm_rms_epsilon", 1e-5f);
+            uint64_t rel_off = 0ull;
+            for (const auto& t : tensors_w) {
+                gw.str(t.name);
+                gw.u32(static_cast<uint32_t>(t.dims.size()));
+                for (uint64_t d : t.dims) gw.u64(d);
+                gw.u32(t.ggml_type);
+                gw.u64(rel_off);
+                rel_off += ((t.bytes.size() + 31u) / 32u) * 32u;
+            }
+            gw.pad_align(32u);
+            for (const auto& t : tensors_w) {
+                gw.data.insert(gw.data.end(), t.bytes.begin(), t.bytes.end());
+                gw.pad_align(32u);
+            }
+            {
+                std::ofstream ofs(path_swa, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(gw.data.data()), static_cast<std::streamsize>(gw.data.size()));
+            }
+            NexusStreamingConfig cfg_swa = cfg_fp32;
+            cfg_swa.max_seq_len = 32u;
+            NexusStreamingRuntime* rt_swa = nexus_streaming_runtime_open_gguf(path_swa.string().c_str(), &cfg_swa);
+            check_ok(rt_swa != nullptr, "t18 open SWA runtime");
+            if (rt_swa) {
+                std::vector<float> swa_par(V), swa_seq(V);
+                check_ok(nexus_streaming_runtime_prefill_chunk_f32(rt_swa, prompt, 6u, 0u, 1, nullptr) == 0 &&
+                         nexus_streaming_runtime_forward_last_f32(rt_swa, prompt + 6, 10u, 6u, swa_par.data()) == 0,
+                         "t18 SWA parallel prefill pos_start=6 M=10");
+                nexus_streaming_runtime_reset(rt_swa);
+                for (uint32_t m = 0u; m < 16u; ++m) {
+                    check_ok(nexus_streaming_runtime_forward_last_f32(rt_swa, prompt + m, 1u, m, swa_seq.data()) == 0,
+                             "t18 SWA sequential step");
+                }
+                check_ok(max_abs_diff(swa_par, swa_seq) < 1e-4f,
+                         "t18 SWA parallel_for_steal_min matches sequential");
+                nexus_streaming_runtime_destroy(rt_swa);
+            }
+        }
+
+        nexus_streaming_runtime_destroy(rt);
+    }
+
+    nexus_set_num_threads(saved_threads);
+    set_env_var("NEXUS_STREAM_MMAP", had_mmap_env ? prev_mmap_env.c_str() : nullptr);
+    std::error_code ec;
+    std::filesystem::remove(path_a, ec);
+    std::filesystem::remove(snap_fp32, ec);
+    std::filesystem::remove(snap_disk, ec);
+    std::filesystem::remove(snap_bad, ec);
+    std::filesystem::remove(snap_ssm, ec);
+    std::filesystem::remove(path_ssm, ec);
+    std::filesystem::remove(path_swa, ec);
+    std::printf("[INFO] Test 18 (v53.0 HYPERION: prefill_chunk, embeds, zero-copy mmap, NXSS0001 snapshot, parallel DeltaNet/GQA) complete\n");
+}
+
+// ============================================================================
+// Test 19: NEXUS v53.0 HYPERION — UMA Zero-Copy, Adaptive min_gpu_m Router,
+//          Batched OS Prefetch & Bounded MoE Hot-Expert LRU Cache
+// ============================================================================
+struct MockGpuCtxUma {
+    struct ZeroCopySlot {
+        uint64_t tid = 0ull;
+        const void* host_ptr = nullptr;
+        uint64_t nbytes = 0ull;
+        int32_t qtype = 0;
+        uint32_t rows = 0u;
+        uint32_t cols = 0u;
+    };
+    std::vector<ZeroCopySlot> slots;
+    uint64_t copy_put_calls = 0ull;
+    uint64_t zerocopy_puts = 0ull;
+    uint64_t remove_calls = 0ull;
+    uint64_t linear_calls = 0ull;
+    uint64_t stream_calls = 0ull;
+    uint64_t multi_linear_calls = 0ull;
+    uint64_t ffn_swiglu_calls = 0ull;
+    uint64_t argmax_calls = 0ull;
+
+    const ZeroCopySlot* find(uint64_t tid) const noexcept {
+        for (const auto& s : slots) {
+            if (s.tid == tid) return &s;
+        }
+        return nullptr;
+    }
+
+    static int32_t put_copy_forbidden(void* ctx, uint64_t, int32_t, const void*, uint64_t, uint32_t, uint32_t) {
+        if (ctx) static_cast<MockGpuCtxUma*>(ctx)->copy_put_calls += 1ull;
+        check_ok(false, "t19 UMA path must never call copy put_tensor");
+        return 0;
+    }
+    static int32_t put_zerocopy_fn(
+        void* ctx, uint64_t tid, int32_t qtype, const void* persistent_host_ptr,
+        uint64_t nbytes, uint32_t rows, uint32_t cols
+    ) {
+        auto* self = static_cast<MockGpuCtxUma*>(ctx);
+        if (!self || !persistent_host_ptr || nbytes == 0ull) return 0;
+        self->slots.push_back({tid, persistent_host_ptr, nbytes, qtype, rows, cols});
+        self->zerocopy_puts += 1ull;
+        return 1;
+    }
+    static void remove_fn(void* ctx, uint64_t tid) {
+        auto* self = static_cast<MockGpuCtxUma*>(ctx);
+        if (!self) return;
+        self->remove_calls += 1ull;
+        for (size_t i = 0u; i < self->slots.size(); ++i) {
+            if (self->slots[i].tid == tid) {
+                self->slots.erase(self->slots.begin() + static_cast<ptrdiff_t>(i));
+                return;
+            }
+        }
+    }
+    static int32_t linear_fn(
+        void* ctx, uint64_t tid, int32_t qtype, const float* x,
+        uint32_t M, uint32_t rows, uint32_t cols, float* y
+    ) {
+        auto* self = static_cast<MockGpuCtxUma*>(ctx);
+        if (!self || qtype != 0 || !x || !y) return 0;
+        const ZeroCopySlot* s = self->find(tid);
+        if (!s || !s->host_ptr || s->rows != rows || s->cols != cols) return 0;
+        ref_linear(static_cast<const float*>(s->host_ptr), nullptr, rows, cols, x, M, y);
+        self->linear_calls += 1ull;
+        return 1;
+    }
+    static int32_t stream_forbidden(
+        void* ctx, int32_t, const void*, uint64_t, const float*,
+        uint32_t, uint32_t, uint32_t, uint64_t, float*
+    ) {
+        if (ctx) static_cast<MockGpuCtxUma*>(ctx)->stream_calls += 1ull;
+        return 0;
+    }
+    static int32_t multi_linear_fn(
+        void* ctx, uint32_t count, const uint64_t* tids, const int32_t* qtypes,
+        const uint32_t* rows_arr, uint32_t cols, const float* x, uint32_t M, float* const* y_ptrs
+    ) {
+        auto* self = static_cast<MockGpuCtxUma*>(ctx);
+        if (!self || count == 0u || !tids || !qtypes || !rows_arr || !x || !y_ptrs) return 0;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (qtypes[i] != 0 || !y_ptrs[i]) return 0;
+            const ZeroCopySlot* s = self->find(tids[i]);
+            if (!s || !s->host_ptr || s->rows != rows_arr[i] || s->cols != cols) return 0;
+        }
+        for (uint32_t i = 0u; i < count; ++i) {
+            const ZeroCopySlot* s = self->find(tids[i]);
+            ref_linear(static_cast<const float*>(s->host_ptr), nullptr, rows_arr[i], cols, x, M, y_ptrs[i]);
+        }
+        self->multi_linear_calls += 1ull;
+        return 1;
+    }
+    static int32_t ffn_act_down_fn(
+        void* ctx, uint64_t gate_tid, uint64_t up_tid, uint64_t down_tid,
+        int32_t gate_qtype, int32_t up_qtype, int32_t down_qtype, int32_t act_kind,
+        const float* x, uint32_t M, uint32_t H, uint32_t F, float* y
+    ) {
+        auto* self = static_cast<MockGpuCtxUma*>(ctx);
+        if (!self || act_kind != 0 || gate_qtype != 0 || up_qtype != 0 || down_qtype != 0 || !x || !y) return 0;
+        const ZeroCopySlot* tg = self->find(gate_tid);
+        const ZeroCopySlot* tu = self->find(up_tid);
+        const ZeroCopySlot* td = self->find(down_tid);
+        if (!tg || !tu || !td ||
+            tg->rows != F || tg->cols != H ||
+            tu->rows != F || tu->cols != H ||
+            td->rows != H || td->cols != F) {
+            return 0;
+        }
+        std::vector<float> g(static_cast<size_t>(M) * F);
+        std::vector<float> u(static_cast<size_t>(M) * F);
+        std::vector<float> mid(static_cast<size_t>(M) * F);
+        ref_linear(static_cast<const float*>(tg->host_ptr), nullptr, F, H, x, M, g.data());
+        ref_linear(static_cast<const float*>(tu->host_ptr), nullptr, F, H, x, M, u.data());
+        for (size_t i = 0u; i < mid.size(); ++i) {
+            const float xc = std::max(-60.0f, std::min(60.0f, g[i]));
+            mid[i] = (g[i] / (1.0f + std::exp(-xc))) * u[i];
+        }
+        ref_linear(static_cast<const float*>(td->host_ptr), nullptr, H, F, mid.data(), M, y);
+        self->ffn_swiglu_calls += 1ull;
+        return 1;
+    }
+    static int32_t argmax_linear_fn(
+        void* ctx, uint64_t, int32_t, const float*, uint32_t, uint32_t, int32_t*, float*
+    ) {
+        if (ctx) static_cast<MockGpuCtxUma*>(ctx)->argmax_calls += 1ull;
+        return 0;
+    }
+};
+
+void test_v53_uma_zerocopy_adaptive_router_and_moe_hotcache() {
+    std::mt19937 rng(53019u);
+    auto add_f32 = [](std::vector<StreamTestTensor>& dst, const std::string& name,
+                      std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * 4u);
+        std::memcpy(b.data(), vals.data(), b.size());
+        dst.push_back({name, std::move(dims), 0u, std::move(b)});
+    };
+
+    // Part A: UMA zero-copy host pointer + adaptive min_gpu_m router + stream_linear bypass
+    const uint32_t V = 32u, H = 128u, I = 256u, L = 4u, NH = 4u, NKV = 2u, HD = 32u;
+    const uint32_t QDIM = NH * HD, KVDIM = NKV * HD;
+    std::vector<StreamTestTensor> tensors_uma;
+    add_f32(tensors_uma, "token_embd.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.1f));
+    add_f32(tensors_uma, "output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32(tensors_uma, "output.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.1f));
+    for (uint32_t l = 0u; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32(tensors_uma, p + "attn_norm.weight",   {H},        std::vector<float>(H, 1.0f));
+        add_f32(tensors_uma, p + "ffn_norm.weight",    {H},        std::vector<float>(H, 1.0f));
+        add_f32(tensors_uma, p + "attn_q.weight",      {H, QDIM},  make_rand(rng, static_cast<size_t>(QDIM) * H, 0.05f));
+        add_f32(tensors_uma, p + "attn_k.weight",      {H, KVDIM}, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.05f));
+        add_f32(tensors_uma, p + "attn_v.weight",      {H, KVDIM}, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.05f));
+        add_f32(tensors_uma, p + "attn_output.weight", {QDIM, H},  make_rand(rng, static_cast<size_t>(H) * QDIM, 0.05f));
+        add_f32(tensors_uma, p + "ffn_gate.weight",    {H, I},     make_rand(rng, static_cast<size_t>(I) * H, 0.05f));
+        add_f32(tensors_uma, p + "ffn_up.weight",      {H, I},     make_rand(rng, static_cast<size_t>(I) * H, 0.05f));
+        add_f32(tensors_uma, p + "ffn_down.weight",    {I, H},     make_rand(rng, static_cast<size_t>(H) * I, 0.05f));
+    }
+    const auto path_uma = std::filesystem::temp_directory_path() / "nexus_v53_uma_t19.gguf";
+    write_stream_gguf_file(path_uma, tensors_uma, true, L, NH, NKV, HD, I);
+
+    NexusStreamingConfig cfg_uma{};
+    cfg_uma.max_seq_len = 32u;
+    cfg_uma.ring_slots = 2u;
+    cfg_uma.kv_mode = NEXUS_RT_KV_FP32;
+    cfg_uma.ram_budget_bytes = 2048u * 1024u; // pins layer 0, streams layers 1..3
+    cfg_uma.enable_ngram_draft = 0u;
+
+    NexusStreamingRuntime* srt = nexus_streaming_runtime_open_gguf(path_uma.string().c_str(), &cfg_uma);
+    check_ok(srt != nullptr, "t19 open UMA dense streaming runtime");
+    if (srt) {
+        const int32_t tok1[1] = {7};
+        const int32_t tok4[4] = {2, 7, 13, 19};
+        const int32_t tok8[8] = {1, 3, 5, 7, 9, 11, 13, 15};
+        std::vector<float> ref_m1(V), ref_m4(V), ref_m8(V), uma_m1(V), uma_m4(V), det_m4(V);
+
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt, tok1, 1u, 0u, ref_m1.data()) == 0,
+                 "t19 CPU baseline M=1");
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt, tok4, 4u, 0u, ref_m4.data()) == 0,
+                 "t19 CPU baseline M=4");
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt, tok8, 8u, 0u, ref_m8.data()) == 0 &&
+                 all_finite(ref_m8),
+                 "t19 CPU forward M=8 exercises batched embedding prefetch");
+
+        MockGpuCtxUma uma;
+        NexusStreamGpuHooksV2 hv2{};
+        hv2.base.user_ctx = &uma;
+        hv2.base.put_tensor = &MockGpuCtxUma::put_copy_forbidden;
+        hv2.base.linear_f32 = &MockGpuCtxUma::linear_fn;
+        hv2.base.stream_linear_f32 = &MockGpuCtxUma::stream_forbidden;
+        hv2.base.remove_tensor = &MockGpuCtxUma::remove_fn;
+        hv2.base.vram_budget_bytes = 4u * 1024u * 1024u;
+        hv2.base.stream_vram_cap_bytes = 512u * 1024u;
+        hv2.multi_linear_shared_x_f32 = &MockGpuCtxUma::multi_linear_fn;
+        hv2.ffn_act_down_f32 = &MockGpuCtxUma::ffn_act_down_fn;
+        hv2.argmax_linear_f32 = &MockGpuCtxUma::argmax_linear_fn;
+        hv2.flags = NEXUS_STREAM_GPU_FLAG_UNIFIED_MEMORY | NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR;
+        hv2.min_gpu_m = 4u;
+        hv2.put_tensor_zerocopy = &MockGpuCtxUma::put_zerocopy_fn;
+
+        check_ok(nexus_streaming_runtime_attach_gpu_v2(srt, &hv2) == 0,
+                 "t19 attach_gpu_v2 UMA zero-copy");
+
+        NexusStreamGpuStatsV2 gs{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt, &gs) == 0 &&
+                 gs.zero_copy_bytes > 0ull &&
+                 gs.vram_bytes_used == 0ull &&
+                 gs.ram_reclaimed_bytes == 0ull &&
+                 gs.promoted_layers == 0ull &&
+                 gs.vram_layers == 1ull &&
+                 uma.copy_put_calls == 0ull &&
+                 uma.zerocopy_puts == 7ull,
+                 "t19 UMA registered pinned layer via zero-copy only (0 VRAM copy, 0 reclaim)");
+
+        // M=1 < min_gpu_m=4 -> route straight to CPU
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt, tok1, 1u, 0u, uma_m1.data()) == 0 &&
+                 max_abs_diff(ref_m1, uma_m1) < 1e-5f,
+                 "t19 UMA M=1 matches CPU exactly");
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt, &gs) == 0 &&
+                 gs.uma_cpu_routed_calls > 0ull &&
+                 gs.gpu_calls == 0ull &&
+                 gs.fused_gpu_calls == 0ull &&
+                 uma.stream_calls == 0ull &&
+                 uma.linear_calls == 0ull &&
+                 uma.multi_linear_calls == 0ull &&
+                 uma.ffn_swiglu_calls == 0ull,
+                 "t19 UMA M=1 routed to CPU with 0 GPU calls and stream_linear bypassed");
+
+        // M=4 >= min_gpu_m=4 -> dispatch fused GPU over zero-copy host pointers
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt, tok4, 4u, 0u, uma_m4.data()) == 0 &&
+                 max_abs_diff(ref_m4, uma_m4) < 1e-4f,
+                 "t19 UMA M=4 matches CPU exactly");
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt, &gs) == 0 &&
+                 gs.gpu_calls > 0ull &&
+                 gs.fused_gpu_calls > 0ull &&
+                 gs.uma_cpu_routed_calls == 0ull &&
+                 uma.multi_linear_calls == 1ull &&
+                 uma.ffn_swiglu_calls == 1ull &&
+                 uma.linear_calls == 1ull &&
+                 uma.stream_calls == 0ull,
+                 "t19 UMA M=4 dispatched fused GPU hooks over zero-copy pointers");
+
+        // Detach cleanly releases zero-copy registrations and clears zero_copy_bytes
+        check_ok(nexus_streaming_runtime_attach_gpu_v2(srt, nullptr) == 0,
+                 "t19 UMA detach_gpu_v2");
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt, &gs) == 0 &&
+                 gs.zero_copy_bytes == 0ull &&
+                 uma.slots.empty() &&
+                 uma.zerocopy_puts == uma.remove_calls,
+                 "t19 UMA detach cleared zero_copy_bytes and released all host-ptr slots");
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt, tok4, 4u, 0u, det_m4.data()) == 0 &&
+                 max_abs_diff(ref_m4, det_m4) < 1e-5f,
+                 "t19 CPU forward after UMA detach exact parity");
+
+        nexus_streaming_runtime_destroy(srt);
+    }
+
+    // Part B: 3D MoE (separate + fused gate_up) hot-expert LRU cache & batched OS prefetch
+    const uint32_t MV = 16u, MH = 32u, ML = 2u, MNH = 2u, MNKV = 1u, MHD = 16u;
+    const uint32_t MQDIM = MNH * MHD, MKVDIM = MNKV * MHD, ME = 4u, MTOPK = 2u, MMI = 32u;
+    std::vector<StreamTestTensor> tensors_moe;
+    add_f32(tensors_moe, "token_embd.weight", {MH, MV}, make_rand(rng, static_cast<size_t>(MV) * MH, 0.1f));
+    add_f32(tensors_moe, "output_norm.weight", {MH}, std::vector<float>(MH, 1.0f));
+    add_f32(tensors_moe, "output.weight", {MH, MV}, make_rand(rng, static_cast<size_t>(MV) * MH, 0.1f));
+    for (uint32_t l = 0u; l < ML; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32(tensors_moe, p + "attn_norm.weight",   {MH},          std::vector<float>(MH, 1.0f));
+        add_f32(tensors_moe, p + "ffn_norm.weight",    {MH},          std::vector<float>(MH, 1.0f));
+        add_f32(tensors_moe, p + "attn_q.weight",      {MH, MQDIM},   make_rand(rng, static_cast<size_t>(MQDIM) * MH, 0.06f));
+        add_f32(tensors_moe, p + "attn_k.weight",      {MH, MKVDIM},  make_rand(rng, static_cast<size_t>(MKVDIM) * MH, 0.06f));
+        add_f32(tensors_moe, p + "attn_v.weight",      {MH, MKVDIM},  make_rand(rng, static_cast<size_t>(MKVDIM) * MH, 0.06f));
+        add_f32(tensors_moe, p + "attn_output.weight", {MQDIM, MH},   make_rand(rng, static_cast<size_t>(MH) * MQDIM, 0.06f));
+        add_f32(tensors_moe, p + "ffn_gate_inp.weight", {MH, ME},     make_rand(rng, static_cast<size_t>(ME) * MH, 0.1f));
+        if (l == 0u) {
+            add_f32(tensors_moe, p + "ffn_gate_exps.weight", {MH, MMI, ME},
+                    make_rand(rng, static_cast<size_t>(ME) * MMI * MH, 0.05f));
+            add_f32(tensors_moe, p + "ffn_up_exps.weight", {MH, MMI, ME},
+                    make_rand(rng, static_cast<size_t>(ME) * MMI * MH, 0.05f));
+        } else {
+            add_f32(tensors_moe, p + "ffn_gate_up_exps.weight", {MH, 2u * MMI, ME},
+                    make_rand(rng, static_cast<size_t>(ME) * (2u * MMI) * MH, 0.05f));
+        }
+        add_f32(tensors_moe, p + "ffn_down_exps.weight", {MMI, MH, ME},
+                make_rand(rng, static_cast<size_t>(ME) * MH * MMI, 0.05f));
+    }
+
+    GgufBuf gmoe;
+    gmoe.data.insert(gmoe.data.end(), {'G', 'G', 'U', 'F'});
+    gmoe.u32(3u);
+    gmoe.u64(tensors_moe.size());
+    gmoe.u64(11u);
+    gmoe.kv_str("general.architecture", "moe_v53");
+    gmoe.kv_u32("moe_v53.block_count", ML);
+    gmoe.kv_u32("moe_v53.attention.head_count", MNH);
+    gmoe.kv_u32("moe_v53.attention.head_count_kv", MNKV);
+    gmoe.kv_u32("moe_v53.attention.key_length", MHD);
+    gmoe.kv_u32("moe_v53.feed_forward_length", MMI);
+    gmoe.kv_u32("moe_v53.expert_count", ME);
+    gmoe.kv_u32("moe_v53.expert_used_count", MTOPK);
+    gmoe.kv_f32("moe_v53.rope.freq_base", 10000.0f);
+    gmoe.kv_u32("moe_v53.rope.dimension_count", MHD);
+    gmoe.kv_f32("moe_v53.attention.layer_norm_rms_epsilon", 1e-5f);
+    uint64_t rel_off = 0ull;
+    for (const auto& t : tensors_moe) {
+        gmoe.str(t.name);
+        gmoe.u32(static_cast<uint32_t>(t.dims.size()));
+        for (uint64_t d : t.dims) gmoe.u64(d);
+        gmoe.u32(t.ggml_type);
+        gmoe.u64(rel_off);
+        rel_off += ((t.bytes.size() + 31u) / 32u) * 32u;
+    }
+    gmoe.pad_align(32u);
+    for (const auto& t : tensors_moe) {
+        gmoe.data.insert(gmoe.data.end(), t.bytes.begin(), t.bytes.end());
+        gmoe.pad_align(32u);
+    }
+    const auto path_moe = std::filesystem::temp_directory_path() / "nexus_v53_moe_t19.gguf";
+    {
+        std::ofstream ofs(path_moe, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(gmoe.data.data()), static_cast<std::streamsize>(gmoe.data.size()));
+    }
+
+    NexusStreamingConfig cfg_moe{};
+    cfg_moe.max_seq_len = 32u;
+    cfg_moe.ring_slots = 2u;
+    cfg_moe.kv_mode = NEXUS_RT_KV_FP32;
+    cfg_moe.ram_budget_bytes = 512u * 1024u;
+    cfg_moe.enable_ngram_draft = 0u;
+    NexusStreamingRuntime* srt_moe = nexus_streaming_runtime_open_gguf(path_moe.string().c_str(), &cfg_moe);
+    check_ok(srt_moe != nullptr, "t19 open 3D MoE streaming runtime");
+    if (srt_moe) {
+        const int32_t tok = 3;
+        std::vector<float> cold_out(MV), warm_out(MV), seq2_out(MV);
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt_moe, &tok, 1u, 0u, cold_out.data()) == 0 &&
+                 all_finite(cold_out),
+                 "t19 MoE cold forward");
+        NexusStreamGpuStatsV2 ms{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt_moe, &ms) == 0 &&
+                 ms.moe_prefetch_calls == ML &&
+                 ms.moe_hot_cache_hits == 0ull,
+                 "t19 MoE cold run issued batched prefetch per layer with 0 cache hits");
+
+        // Advance one more step with repeated token (hot cache remains valid & bounded)
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt_moe, &tok, 1u, 1u, seq2_out.data()) == 0 &&
+                 all_finite(seq2_out),
+                 "t19 MoE second forward");
+
+        // Reset clears call counters while retaining warm hot-expert cache
+        nexus_streaming_runtime_reset(srt_moe);
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt_moe, &ms) == 0 &&
+                 ms.moe_hot_cache_hits == 0ull &&
+                 ms.moe_prefetch_calls == 0ull,
+                 "t19 reset clears moe_hot_cache_hits and moe_prefetch_calls");
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt_moe, &tok, 1u, 0u, warm_out.data()) == 0 &&
+                 max_abs_diff(cold_out, warm_out) < 1e-5f,
+                 "t19 MoE warm forward matches cold forward exactly");
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt_moe, &ms) == 0 &&
+                 ms.moe_hot_cache_hits == 10ull &&
+                 ms.moe_prefetch_calls == 0ull,
+                 "t19 MoE warm run hit all cached experts (10 hits, 0 prefetches)");
+
+        NexusStreamingStats ss{};
+        check_ok(nexus_streaming_runtime_get_stats(srt_moe, &ss) == 0 &&
+                 ss.ram_bytes_current <= ss.ram_budget_bytes &&
+                 ss.ram_bytes_peak <= ss.ram_budget_bytes,
+                 "t19 MoE hot-expert cache strictly bounded by ram_budget_bytes");
+
+        nexus_streaming_runtime_destroy(srt_moe);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(path_uma, ec);
+    std::filesystem::remove(path_moe, ec);
+    std::printf("[INFO] Test 19 (v53.0 HYPERION: UMA zero-copy, adaptive min_gpu_m router, OS prefetch, MoE hot LRU) complete\n");
+}
+
+void test_v53_instant_recall_mem_snapshot_and_kv_rewind() {
+    std::mt19937 rng(53020u);
+    const int32_t saved_threads = nexus_get_num_threads();
+    nexus_set_num_threads(4);
+
+    auto add_f32 = [](std::vector<StreamTestTensor>& dst, const std::string& name,
+                      std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * 4u);
+        std::memcpy(b.data(), vals.data(), b.size());
+        dst.push_back({name, std::move(dims), 0u, std::move(b)});
+    };
+
+    const uint32_t V = 32u, H = 128u, I = 256u, L = 4u, NH = 4u, NKV = 2u, HD = 32u;
+    const uint32_t QDIM = NH * HD, KVDIM = NKV * HD;
+    std::vector<StreamTestTensor> tensors_a;
+    add_f32(tensors_a, "token_embd.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.1f));
+    add_f32(tensors_a, "output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32(tensors_a, "output.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.1f));
+    for (uint32_t l = 0u; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32(tensors_a, p + "attn_norm.weight",   {H},        std::vector<float>(H, 1.0f));
+        add_f32(tensors_a, p + "ffn_norm.weight",    {H},        std::vector<float>(H, 1.0f));
+        add_f32(tensors_a, p + "attn_q.weight",      {H, QDIM},  make_rand(rng, static_cast<size_t>(QDIM) * H, 0.05f));
+        add_f32(tensors_a, p + "attn_k.weight",      {H, KVDIM}, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.05f));
+        add_f32(tensors_a, p + "attn_v.weight",      {H, KVDIM}, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.05f));
+        add_f32(tensors_a, p + "attn_output.weight", {QDIM, H},  make_rand(rng, static_cast<size_t>(H) * QDIM, 0.05f));
+        add_f32(tensors_a, p + "ffn_gate.weight",    {H, I},     make_rand(rng, static_cast<size_t>(I) * H, 0.05f));
+        add_f32(tensors_a, p + "ffn_up.weight",      {H, I},     make_rand(rng, static_cast<size_t>(I) * H, 0.05f));
+        add_f32(tensors_a, p + "ffn_down.weight",    {I, H},     make_rand(rng, static_cast<size_t>(H) * I, 0.05f));
+    }
+
+    const auto tmp = std::filesystem::temp_directory_path();
+    const auto path_a = tmp / "nexus_v53_swiglu_t20.gguf";
+    const auto snap_fp32 = tmp / "nexus_v53_snap_fp32_t20.nxss";
+    const auto path_ssm = tmp / "nexus_v53_ssm_t20.gguf";
+    write_stream_gguf_file(path_a, tensors_a, true, L, NH, NKV, HD, I);
+
+    const int32_t prompt[15] = {1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 3, 6, 9, 12, 15};
+    const int32_t alt_tail[3] = {29, 2, 14};
+
+    NexusStreamingConfig cfg_fp32{};
+    cfg_fp32.max_seq_len = 64u;
+    cfg_fp32.ring_slots = 2u;
+    cfg_fp32.kv_mode = NEXUS_RT_KV_FP32;
+    cfg_fp32.ram_budget_bytes = 2048u * 1024u;
+    cfg_fp32.enable_ngram_draft = 0u;
+
+    // Part A: Dense FP32 KV — in-memory NXSS0001 snapshot, byte-for-byte parity, corruption safety, O(1) KV rewind
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(path_a.string().c_str(), &cfg_fp32);
+    check_ok(rt != nullptr, "t20 open dense FP32 runtime");
+    if (rt) {
+        check_ok(nexus_streaming_runtime_prefill_chunk_f32(rt, prompt, 12u, 0u, 1, nullptr) == 0,
+                 "t20 FP32 prefill [0..12)");
+
+        uint64_t need_bytes = 0ull, q2_bytes = 0ull, small_bytes = 0ull, exact_bytes = 0ull;
+        uint8_t dummy = 0u;
+        check_ok(nexus_streaming_runtime_save_state_mem(nullptr, nullptr, 0ull, &need_bytes) < 0 &&
+                 nexus_streaming_runtime_save_state_mem(rt, nullptr, 0ull, nullptr) < 0 &&
+                 nexus_streaming_runtime_load_state_mem(nullptr, &dummy, 1ull) < 0 &&
+                 nexus_streaming_runtime_load_state_mem(rt, nullptr, 64ull) < 0 &&
+                 nexus_streaming_runtime_load_state_mem(rt, &dummy, 0ull) < 0,
+                 "t20 save/load_state_mem bad args rejected");
+
+        check_ok(nexus_streaming_runtime_save_state_mem(rt, nullptr, 0ull, &need_bytes) == 0 && need_bytes > 64ull,
+                 "t20 save_state_mem size query (null buf)");
+        check_ok(nexus_streaming_runtime_save_state_mem(rt, &dummy, 0ull, &q2_bytes) == 0 && q2_bytes == need_bytes,
+                 "t20 save_state_mem size query (zero cap)");
+
+        std::vector<uint8_t> mem_blob(static_cast<size_t>(need_bytes));
+        check_ok(nexus_streaming_runtime_save_state_mem(rt, mem_blob.data(), need_bytes - 1ull, &small_bytes) == -2 &&
+                 small_bytes == need_bytes,
+                 "t20 save_state_mem buffer-too-small returns -2 with required size");
+        check_ok(nexus_streaming_runtime_save_state_mem(rt, mem_blob.data(), need_bytes, &exact_bytes) == 0 &&
+                 exact_bytes == need_bytes,
+                 "t20 save_state_mem exact serialize succeeds");
+
+        // Compare byte-for-byte with save_state_file
+        check_ok(nexus_streaming_runtime_save_state_file(rt, snap_fp32.string().c_str()) == 0,
+                 "t20 save_state_file FP32 KV");
+        std::vector<uint8_t> file_blob;
+        {
+            std::ifstream ifs(snap_fp32, std::ios::binary | std::ios::ate);
+            const auto sz = static_cast<size_t>(ifs.tellg());
+            ifs.seekg(0, std::ios::beg);
+            file_blob.resize(sz);
+            ifs.read(reinterpret_cast<char*>(file_blob.data()), static_cast<std::streamsize>(sz));
+        }
+        check_ok(mem_blob.size() == file_blob.size() &&
+                 std::memcmp(mem_blob.data(), file_blob.data(), mem_blob.size()) == 0,
+                 "t20 save_state_mem matches save_state_file byte-for-byte");
+
+        std::vector<float> ref_cont(V), mem_cont(V);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, prompt + 12, 3u, 12u, ref_cont.data()) == 0,
+                 "t20 FP32 uninterrupted continuation [12..15)");
+
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_load_state_mem(rt, mem_blob.data(), mem_blob.size()) == 0,
+                 "t20 load_state_mem FP32 KV");
+        NexusStreamingStats st{};
+        check_ok(nexus_streaming_runtime_get_stats(rt, &st) == 0 && st.cur_pos == 12u,
+                 "t20 load_state_mem restored cur_pos == 12");
+
+        // Corrupt payload byte, bad magic, and truncated memory snapshots must fail without mutating live state
+        if (mem_blob.size() > 80u) {
+            std::vector<uint8_t> bad_crc = mem_blob;
+            bad_crc[72u] ^= 0x5Au;
+            std::vector<uint8_t> bad_magic = mem_blob;
+            bad_magic[0u] = 'X';
+            check_ok(nexus_streaming_runtime_load_state_mem(rt, bad_crc.data(), bad_crc.size()) < 0 &&
+                     nexus_streaming_runtime_load_state_mem(rt, bad_magic.data(), bad_magic.size()) < 0 &&
+                     nexus_streaming_runtime_load_state_mem(rt, mem_blob.data(), mem_blob.size() - 5u) < 0,
+                     "t20 corrupt/bad-magic/truncated mem snapshots rejected");
+        }
+        check_ok(nexus_streaming_runtime_get_stats(rt, &st) == 0 && st.cur_pos == 12u,
+                 "t20 rejected mem snapshots preserved live cur_pos == 12");
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, prompt + 12, 3u, 12u, mem_cont.data()) == 0 &&
+                 max_abs_diff(ref_cont, mem_cont) < 1e-5f,
+                 "t20 FP32 load_state_mem continuation matches uninterrupted (and unaffected by corrupt loads)");
+
+        // O(1) KV rewind tests on Dense FP32 KV
+        check_ok(nexus_streaming_runtime_rewind_to_pos(nullptr, 0u) == -1 &&
+                 nexus_streaming_runtime_rewind_to_pos(rt, 16u) == -1 &&
+                 nexus_streaming_runtime_rewind_to_pos(rt, 15u) == 1,
+                 "t20 rewind_to_pos boundary checks (null, >cur_pos, ==cur_pos)");
+        check_ok(nexus_streaming_runtime_rewind_to_pos(rt, 8u) == 1 &&
+                 nexus_streaming_runtime_get_stats(rt, &st) == 0 && st.cur_pos == 8u,
+                 "t20 FP32 rewind_to_pos(8) succeeded");
+        std::vector<float> fp32_rew_alt(V), fp32_clean_alt(V);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, alt_tail, 3u, 8u, fp32_rew_alt.data()) == 0,
+                 "t20 FP32 alternate continuation after rewind(8)");
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_prefill_chunk_f32(rt, prompt, 8u, 0u, 1, nullptr) == 0 &&
+                 nexus_streaming_runtime_forward_last_f32(rt, alt_tail, 3u, 8u, fp32_clean_alt.data()) == 0 &&
+                 max_abs_diff(fp32_rew_alt, fp32_clean_alt) < 1e-5f,
+                 "t20 FP32 rewind_to_pos(8) alternate continuation matches clean run");
+        nexus_streaming_runtime_destroy(rt);
+    }
+
+    // Part B: Dense Disk-Paged KV (kv_codec_mode=0) — mem snapshot + rewind_to_pos(8)
+    NexusStreamingConfig cfg_disk = cfg_fp32;
+    cfg_disk.kv_mode = NEXUS_RT_KV_DISK_PAGED;
+    cfg_disk.kv_codec_mode = 0;
+    NexusStreamingRuntime* rt_dkv = nexus_streaming_runtime_open_gguf(path_a.string().c_str(), &cfg_disk);
+    check_ok(rt_dkv != nullptr, "t20 open dense disk-paged KV runtime");
+    if (rt_dkv) {
+        uint64_t need_bytes = 0ull, written_bytes = 0ull;
+        check_ok(nexus_streaming_runtime_prefill_chunk_f32(rt_dkv, prompt, 12u, 0u, 1, nullptr) == 0 &&
+                 nexus_streaming_runtime_save_state_mem(rt_dkv, nullptr, 0ull, &need_bytes) == 0 &&
+                 need_bytes > 64ull,
+                 "t20 disk-paged KV save_state_mem size query");
+        std::vector<uint8_t> dkv_blob(static_cast<size_t>(need_bytes));
+        check_ok(nexus_streaming_runtime_save_state_mem(rt_dkv, dkv_blob.data(), need_bytes, &written_bytes) == 0 &&
+                 written_bytes == need_bytes,
+                 "t20 disk-paged KV save_state_mem serialize");
+        std::vector<float> dkv_ref(V), dkv_ld(V), dkv_rew_alt(V), dkv_clean_alt(V);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt_dkv, prompt + 12, 3u, 12u, dkv_ref.data()) == 0,
+                 "t20 disk-paged KV uninterrupted continuation [12..15)");
+        nexus_streaming_runtime_reset(rt_dkv);
+        check_ok(nexus_streaming_runtime_load_state_mem(rt_dkv, dkv_blob.data(), dkv_blob.size()) == 0 &&
+                 nexus_streaming_runtime_forward_last_f32(rt_dkv, prompt + 12, 3u, 12u, dkv_ld.data()) == 0 &&
+                 max_abs_diff(dkv_ref, dkv_ld) < 1e-5f,
+                 "t20 disk-paged KV load_state_mem continuation matches uninterrupted");
+
+        NexusStreamingStats st{};
+        check_ok(nexus_streaming_runtime_rewind_to_pos(rt_dkv, 8u) == 1 &&
+                 nexus_streaming_runtime_get_stats(rt_dkv, &st) == 0 && st.cur_pos == 8u,
+                 "t20 disk-paged KV rewind_to_pos(8) succeeded");
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt_dkv, alt_tail, 3u, 8u, dkv_rew_alt.data()) == 0,
+                 "t20 disk-paged KV alternate continuation after rewind(8)");
+        nexus_streaming_runtime_reset(rt_dkv);
+        check_ok(nexus_streaming_runtime_prefill_chunk_f32(rt_dkv, prompt, 8u, 0u, 1, nullptr) == 0 &&
+                 nexus_streaming_runtime_forward_last_f32(rt_dkv, alt_tail, 3u, 8u, dkv_clean_alt.data()) == 0 &&
+                 max_abs_diff(dkv_rew_alt, dkv_clean_alt) < 1e-5f,
+                 "t20 disk-paged KV rewind_to_pos(8) alternate continuation matches clean run");
+        nexus_streaming_runtime_destroy(rt_dkv);
+    }
+
+    // Part C: DeltaNet-SSM — mem snapshot parity + clean rewind refusal (returns 0 without mutating state)
+    {
+        const uint32_t SH = 64u, SI = 96u, SNH = 2u, SNKV = 1u, SHD = 32u;
+        const uint32_t CW = 4u, NQK = 2u, NV = 4u, DK = 16u, DV = 16u;
+        const uint32_t INNER = NV * DV;
+        const uint32_t CDIM = 2u * NQK * DK + INNER;
+        std::vector<StreamTestTensor> tensors_s;
+        add_f32(tensors_s, "token_embd.weight", {SH, V}, make_rand(rng, static_cast<size_t>(V) * SH, 0.12f));
+        add_f32(tensors_s, "output_norm.weight", {SH}, std::vector<float>(SH, 1.0f));
+        add_f32(tensors_s, "output.weight", {SH, V}, make_rand(rng, static_cast<size_t>(V) * SH, 0.12f));
+        {
+            const std::string p = "blk.0.";
+            add_f32(tensors_s, p + "attn_norm.weight",           {SH},        std::vector<float>(SH, 1.0f));
+            add_f32(tensors_s, p + "post_attention_norm.weight", {SH},        std::vector<float>(SH, 1.0f));
+            add_f32(tensors_s, p + "attn_qkv.weight",            {SH, CDIM},  make_rand(rng, static_cast<size_t>(CDIM) * SH, 0.08f));
+            add_f32(tensors_s, p + "attn_gate.weight",           {SH, INNER}, make_rand(rng, static_cast<size_t>(INNER) * SH, 0.08f));
+            add_f32(tensors_s, p + "ssm_alpha.weight",           {SH, NV},    make_rand(rng, static_cast<size_t>(NV) * SH, 0.1f));
+            add_f32(tensors_s, p + "ssm_beta.weight",            {SH, NV},    make_rand(rng, static_cast<size_t>(NV) * SH, 0.1f));
+            add_f32(tensors_s, p + "ssm_a",                      {NV},        std::vector<float>{-0.2f, -0.5f, -0.8f, -1.2f});
+            add_f32(tensors_s, p + "ssm_dt.bias",                {NV},        std::vector<float>{0.1f, -0.1f, 0.2f, 0.0f});
+            add_f32(tensors_s, p + "ssm_conv1d.weight",          {CW, CDIM},  make_rand(rng, static_cast<size_t>(CDIM) * CW, 0.2f));
+            add_f32(tensors_s, p + "ssm_norm.weight",            {DV},        std::vector<float>(DV, 1.0f));
+            add_f32(tensors_s, p + "ssm_out.weight",             {INNER, SH}, make_rand(rng, static_cast<size_t>(SH) * INNER, 0.08f));
+            add_f32(tensors_s, p + "ffn_gate.weight",            {SH, SI},    make_rand(rng, static_cast<size_t>(SI) * SH, 0.08f));
+            add_f32(tensors_s, p + "ffn_up.weight",              {SH, SI},    make_rand(rng, static_cast<size_t>(SI) * SH, 0.08f));
+            add_f32(tensors_s, p + "ffn_down.weight",            {SI, SH},    make_rand(rng, static_cast<size_t>(SH) * SI, 0.08f));
+        }
+        {
+            const std::string p = "blk.1.";
+            add_f32(tensors_s, p + "attn_norm.weight",           {SH},               std::vector<float>(SH, 1.0f));
+            add_f32(tensors_s, p + "post_attention_norm.weight", {SH},               std::vector<float>(SH, 1.0f));
+            add_f32(tensors_s, p + "attn_q.weight",              {SH, 2u * SNH * SHD}, make_rand(rng, static_cast<size_t>(2u * SNH * SHD) * SH, 0.08f));
+            add_f32(tensors_s, p + "attn_k.weight",              {SH, SNKV * SHD},   make_rand(rng, static_cast<size_t>(SNKV * SHD) * SH, 0.08f));
+            add_f32(tensors_s, p + "attn_v.weight",              {SH, SNKV * SHD},   make_rand(rng, static_cast<size_t>(SNKV * SHD) * SH, 0.08f));
+            add_f32(tensors_s, p + "attn_q_norm.weight",         {SHD},              std::vector<float>(SHD, 1.0f));
+            add_f32(tensors_s, p + "attn_k_norm.weight",         {SHD},              std::vector<float>(SHD, 1.0f));
+            add_f32(tensors_s, p + "attn_output.weight",         {SNH * SHD, SH},    make_rand(rng, static_cast<size_t>(SH) * (SNH * SHD), 0.08f));
+            add_f32(tensors_s, p + "ffn_gate.weight",            {SH, SI},           make_rand(rng, static_cast<size_t>(SI) * SH, 0.08f));
+            add_f32(tensors_s, p + "ffn_up.weight",              {SH, SI},           make_rand(rng, static_cast<size_t>(SI) * SH, 0.08f));
+            add_f32(tensors_s, p + "ffn_down.weight",            {SI, SH},           make_rand(rng, static_cast<size_t>(SH) * SI, 0.08f));
+        }
+        GgufBuf gs;
+        gs.data.insert(gs.data.end(), {'G', 'G', 'U', 'F'});
+        gs.u32(3u);
+        gs.u64(tensors_s.size());
+        gs.u64(16u);
+        gs.kv_str("general.architecture", "hybrid_ssm_t20");
+        gs.kv_u32("hybrid_ssm_t20.block_count", 2u);
+        gs.kv_u32("hybrid_ssm_t20.full_attention_interval", 2u);
+        gs.kv_u32("hybrid_ssm_t20.attention.head_count", SNH);
+        gs.kv_u32("hybrid_ssm_t20.attention.head_count_kv", SNKV);
+        gs.kv_u32("hybrid_ssm_t20.attention.key_length", SHD);
+        gs.kv_u32("hybrid_ssm_t20.attention.value_length", SHD);
+        gs.kv_u32("hybrid_ssm_t20.feed_forward_length", SI);
+        gs.kv_u32("hybrid_ssm_t20.rope.dimension_count", SHD / 2u);
+        gs.kv_f32("hybrid_ssm_t20.rope.freq_base", 10000.0f);
+        gs.kv_f32("hybrid_ssm_t20.attention.layer_norm_rms_epsilon", 1e-5f);
+        gs.kv_u32("hybrid_ssm_t20.ssm.conv_kernel", CW);
+        gs.kv_u32("hybrid_ssm_t20.ssm.group_count", NQK);
+        gs.kv_u32("hybrid_ssm_t20.ssm.inner_size", INNER);
+        gs.kv_u32("hybrid_ssm_t20.ssm.state_size", DK);
+        gs.kv_u32("hybrid_ssm_t20.ssm.time_step_rank", NV);
+        uint64_t rel_off = 0ull;
+        for (const auto& t : tensors_s) {
+            gs.str(t.name);
+            gs.u32(static_cast<uint32_t>(t.dims.size()));
+            for (uint64_t d : t.dims) gs.u64(d);
+            gs.u32(t.ggml_type);
+            gs.u64(rel_off);
+            rel_off += ((t.bytes.size() + 31u) / 32u) * 32u;
+        }
+        gs.pad_align(32u);
+        for (const auto& t : tensors_s) {
+            gs.data.insert(gs.data.end(), t.bytes.begin(), t.bytes.end());
+            gs.pad_align(32u);
+        }
+        {
+            std::ofstream ofs(path_ssm, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(gs.data.data()), static_cast<std::streamsize>(gs.data.size()));
+        }
+
+        NexusStreamingConfig cfg_ssm = cfg_fp32;
+        cfg_ssm.ram_budget_bytes = 2u * 1024u * 1024u;
+        NexusStreamingRuntime* rt_ssm = nexus_streaming_runtime_open_gguf(path_ssm.string().c_str(), &cfg_ssm);
+        check_ok(rt_ssm != nullptr, "t20 open DeltaNet-SSM runtime");
+        if (rt_ssm) {
+            uint64_t need_bytes = 0ull, written_bytes = 0ull;
+            check_ok(nexus_streaming_runtime_prefill_chunk_f32(rt_ssm, prompt, 12u, 0u, 1, nullptr) == 0 &&
+                     nexus_streaming_runtime_save_state_mem(rt_ssm, nullptr, 0ull, &need_bytes) == 0 &&
+                     need_bytes > 64ull,
+                     "t20 DeltaNet-SSM save_state_mem size query");
+            std::vector<uint8_t> ssm_blob(static_cast<size_t>(need_bytes));
+            check_ok(nexus_streaming_runtime_save_state_mem(rt_ssm, ssm_blob.data(), need_bytes, &written_bytes) == 0 &&
+                     written_bytes == need_bytes,
+                     "t20 DeltaNet-SSM save_state_mem serialize");
+
+            std::vector<float> ssm_ref(V), ssm_ld(V), ssm_after_refusal(V);
+            check_ok(nexus_streaming_runtime_forward_last_f32(rt_ssm, prompt + 12, 3u, 12u, ssm_ref.data()) == 0,
+                     "t20 DeltaNet-SSM uninterrupted continuation [12..15)");
+
+            nexus_streaming_runtime_reset(rt_ssm);
+            check_ok(nexus_streaming_runtime_load_state_mem(rt_ssm, ssm_blob.data(), ssm_blob.size()) == 0 &&
+                     nexus_streaming_runtime_forward_last_f32(rt_ssm, prompt + 12, 3u, 12u, ssm_ld.data()) == 0 &&
+                     max_abs_diff(ssm_ref, ssm_ld) < 1e-5f,
+                     "t20 DeltaNet-SSM load_state_mem continuation matches uninterrupted");
+
+            nexus_streaming_runtime_reset(rt_ssm);
+            check_ok(nexus_streaming_runtime_load_state_mem(rt_ssm, ssm_blob.data(), ssm_blob.size()) == 0,
+                     "t20 DeltaNet-SSM reload mem snapshot at pos=12");
+            NexusStreamingStats st{};
+            check_ok(nexus_streaming_runtime_rewind_to_pos(rt_ssm, 8u) == 0 &&
+                     nexus_streaming_runtime_rewind_to_pos(rt_ssm, 12u) == 1 &&
+                     nexus_streaming_runtime_rewind_to_pos(rt_ssm, 13u) == -1 &&
+                     nexus_streaming_runtime_get_stats(rt_ssm, &st) == 0 && st.cur_pos == 12u,
+                     "t20 DeltaNet-SSM rewind returns 0 cleanly without mutating live state");
+            check_ok(nexus_streaming_runtime_forward_last_f32(rt_ssm, prompt + 12, 3u, 12u, ssm_after_refusal.data()) == 0 &&
+                     max_abs_diff(ssm_ref, ssm_after_refusal) < 1e-5f,
+                     "t20 DeltaNet-SSM continuation intact after rewind refusal");
+            nexus_streaming_runtime_destroy(rt_ssm);
+        }
+    }
+
+    nexus_set_num_threads(saved_threads);
+    std::error_code ec;
+    std::filesystem::remove(path_a, ec);
+    std::filesystem::remove(snap_fp32, ec);
+    std::filesystem::remove(path_ssm, ec);
+    std::printf("[INFO] Test 20 (v53.0 HYPERION: in-memory NXSS0001 snapshot & O(1) KV rewind) complete\n");
+}
+
+// ============================================================================
+// Test 21: NEXUS v53.0 HYPERION — Multi-Format F16 Safetensors, Nested VLM
+//          text_config, Multimodal Prefixes & Zero-Copy Fused QKV/GateUp Slicing
+// ============================================================================
+static float fp16_bits_to_f32_ref(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
+    const uint32_t exp = (h >> 10u) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t out = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            out = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0u) { m <<= 1u; --e; }
+            m &= 0x03FFu;
+            out = sign | (static_cast<uint32_t>(e + 127) << 23u) | (m << 13u);
+        }
+    } else if (exp == 31u) {
+        out = sign | 0x7F800000u | (mant << 13u);
+    } else {
+        out = sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &out, 4u);
+    return f;
+}
+
+void test_v53_multiformat_safetensors_f16_vlm_prefix_fused_qkv_gateup() {
+    std::mt19937 rng(53021u);
+    const uint32_t V = 32u, H = 64u, I = 128u, L = 2u, NH = 4u, NKV = 2u, HD = 16u, M = 4u;
+    const uint32_t QDIM = NH * HD, KVDIM = NKV * HD;
+    const float eps = 1e-5f, theta = 10000.0f;
+
+    struct RefLayer {
+        std::vector<float> an, fn, wq, wk, wv, wo, bq, bk, bv, bo, qn, kn, wg, wu, wd;
+    };
+    std::vector<float> emb = make_rand(rng, static_cast<size_t>(V) * H, 0.2f);
+    std::vector<float> head = make_rand(rng, static_cast<size_t>(V) * H, 0.15f);
+    std::vector<float> out_norm(H, 1.0f);
+    for (uint32_t d = 0u; d < H; ++d) out_norm[d] = 0.85f + 0.3f * (static_cast<float>(d) / static_cast<float>(H));
+    std::vector<RefLayer> layers(L);
+
+    std::vector<StWriteTensor> tensors;
+    auto push_f16_st = [&](const std::string& name, std::vector<uint64_t> shape, std::vector<float>& vals) {
+        std::vector<uint8_t> b = to_fp16_bytes(vals);
+        for (size_t i = 0u; i < vals.size(); ++i) {
+            uint16_t h16 = 0u;
+            std::memcpy(&h16, b.data() + i * 2u, 2u);
+            vals[i] = fp16_bits_to_f32_ref(h16);
+        }
+        tensors.push_back(StWriteTensor{name, "F16", std::move(shape), std::move(b)});
+    };
+
+    push_f16_st("language_model.model.embed_tokens.weight", {V, H}, emb);
+    push_f16_st("language_model.model.norm.weight", {H}, out_norm);
+    push_f16_st("language_model.lm_head.weight", {V, H}, head);
+
+    for (uint32_t l = 0u; l < L; ++l) {
+        auto& rl = layers[l];
+        rl.an.assign(H, 1.0f);
+        rl.fn.assign(H, 1.0f);
+        rl.wq = make_rand(rng, static_cast<size_t>(QDIM) * H, 0.1f);
+        rl.wk = make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.1f);
+        rl.wv = make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.1f);
+        rl.wo = make_rand(rng, static_cast<size_t>(H) * QDIM, 0.1f);
+        rl.bq = make_rand(rng, QDIM, 0.05f);
+        rl.bk = make_rand(rng, KVDIM, 0.05f);
+        rl.bv = make_rand(rng, KVDIM, 0.05f);
+        rl.bo = make_rand(rng, H, 0.05f);
+        rl.qn.assign(HD, 1.0f);
+        rl.kn.assign(HD, 1.0f);
+        rl.wg = make_rand(rng, static_cast<size_t>(I) * H, 0.08f);
+        rl.wu = make_rand(rng, static_cast<size_t>(I) * H, 0.08f);
+        rl.wd = make_rand(rng, static_cast<size_t>(H) * I, 0.08f);
+
+        // Concatenate fused QKV weight/bias and GateUp weight before F16 quantization
+        std::vector<float> qkv_w;
+        qkv_w.reserve(rl.wq.size() + rl.wk.size() + rl.wv.size());
+        qkv_w.insert(qkv_w.end(), rl.wq.begin(), rl.wq.end());
+        qkv_w.insert(qkv_w.end(), rl.wk.begin(), rl.wk.end());
+        qkv_w.insert(qkv_w.end(), rl.wv.begin(), rl.wv.end());
+
+        std::vector<float> qkv_b;
+        qkv_b.reserve(rl.bq.size() + rl.bk.size() + rl.bv.size());
+        qkv_b.insert(qkv_b.end(), rl.bq.begin(), rl.bq.end());
+        qkv_b.insert(qkv_b.end(), rl.bk.begin(), rl.bk.end());
+        qkv_b.insert(qkv_b.end(), rl.bv.begin(), rl.bv.end());
+
+        std::vector<float> gu_w;
+        gu_w.reserve(rl.wg.size() + rl.wu.size());
+        gu_w.insert(gu_w.end(), rl.wg.begin(), rl.wg.end());
+        gu_w.insert(gu_w.end(), rl.wu.begin(), rl.wu.end());
+
+        const std::string p = "language_model.model.layers." + std::to_string(l) + ".";
+        push_f16_st(p + "input_layernorm.weight",          {H},                 rl.an);
+        push_f16_st(p + "post_attention_layernorm.weight", {H},                 rl.fn);
+        push_f16_st(p + "self_attn.qkv_proj.weight",       {QDIM + 2u * KVDIM, H}, qkv_w);
+        push_f16_st(p + "self_attn.qkv_proj.bias",         {QDIM + 2u * KVDIM}, qkv_b);
+        push_f16_st(p + "self_attn.o_proj.weight",         {H, QDIM},           rl.wo);
+        push_f16_st(p + "self_attn.o_proj.bias",           {H},                 rl.bo);
+        push_f16_st(p + "self_attn.q_norm.weight",         {HD},                rl.qn);
+        push_f16_st(p + "self_attn.k_norm.weight",         {HD},                rl.kn);
+        push_f16_st(p + "mlp.gate_up_proj.weight",         {2u * I, H},         gu_w);
+        push_f16_st(p + "mlp.down_proj.weight",            {H, I},              rl.wd);
+
+        // Slice back the exact F16-decoded values for the FP32 reference check
+        std::copy(qkv_w.begin(), qkv_w.begin() + rl.wq.size(), rl.wq.begin());
+        std::copy(qkv_w.begin() + rl.wq.size(), qkv_w.begin() + rl.wq.size() + rl.wk.size(), rl.wk.begin());
+        std::copy(qkv_w.begin() + rl.wq.size() + rl.wk.size(), qkv_w.end(), rl.wv.begin());
+        std::copy(qkv_b.begin(), qkv_b.begin() + rl.bq.size(), rl.bq.begin());
+        std::copy(qkv_b.begin() + rl.bq.size(), qkv_b.begin() + rl.bq.size() + rl.bk.size(), rl.bk.begin());
+        std::copy(qkv_b.begin() + rl.bq.size() + rl.bk.size(), qkv_b.end(), rl.bv.begin());
+        std::copy(gu_w.begin(), gu_w.begin() + rl.wg.size(), rl.wg.begin());
+        std::copy(gu_w.begin() + rl.wg.size(), gu_w.end(), rl.wu.begin());
+    }
+
+    const int32_t prompt[M] = {2, 9, 17, 25};
+    std::vector<float> x(static_cast<size_t>(M) * H), h(static_cast<size_t>(M) * H);
+    for (uint32_t m = 0u; m < M; ++m) {
+        std::memcpy(x.data() + static_cast<size_t>(m) * H, emb.data() + static_cast<size_t>(prompt[m]) * H, H * sizeof(float));
+    }
+    for (uint32_t l = 0u; l < L; ++l) {
+        const auto& rl = layers[l];
+        ref_rmsnorm(x.data(), rl.an.data(), M, H, eps, h.data());
+        std::vector<float> q(M * QDIM), k(M * KVDIM), v(M * KVDIM), ao(M * QDIM, 0.0f), fo(M * H);
+        ref_linear(rl.wq.data(), rl.bq.data(), QDIM, H, h.data(), M, q.data());
+        ref_linear(rl.wk.data(), rl.bk.data(), KVDIM, H, h.data(), M, k.data());
+        ref_linear(rl.wv.data(), rl.bv.data(), KVDIM, H, h.data(), M, v.data());
+        for (uint32_t m = 0u; m < M; ++m) {
+            for (uint32_t qh = 0u; qh < NH; ++qh) {
+                ref_rmsnorm(q.data() + (m * NH + qh) * HD, rl.qn.data(), 1u, HD, eps, q.data() + (m * NH + qh) * HD);
+            }
+            for (uint32_t kvh = 0u; kvh < NKV; ++kvh) {
+                ref_rmsnorm(k.data() + (m * NKV + kvh) * HD, rl.kn.data(), 1u, HD, eps, k.data() + (m * NKV + kvh) * HD);
+            }
+        }
+        ref_rope_half_split(q.data(), M, NH, HD, theta);
+        ref_rope_half_split(k.data(), M, NKV, HD, theta);
+        const float inv_sq = 1.0f / std::sqrt(static_cast<float>(HD));
+        for (uint32_t m = 0u; m < M; ++m) {
+            for (uint32_t qh = 0u; qh < NH; ++qh) {
+                const uint32_t kvh = (qh * NKV) / NH;
+                const float* qv = q.data() + (m * NH + qh) * HD;
+                std::vector<float> sc(m + 1u);
+                float mx = -1e30f;
+                for (uint32_t t = 0u; t <= m; ++t) {
+                    const float* kv = k.data() + (t * NKV + kvh) * HD;
+                    float d = 0.0f;
+                    for (uint32_t i = 0u; i < HD; ++i) d += qv[i] * kv[i];
+                    sc[t] = d * inv_sq;
+                    if (sc[t] > mx) mx = sc[t];
+                }
+                float sum = 0.0f;
+                for (uint32_t t = 0u; t <= m; ++t) { sc[t] = std::exp(sc[t] - mx); sum += sc[t]; }
+                float* dst = ao.data() + (m * NH + qh) * HD;
+                for (uint32_t t = 0u; t <= m; ++t) {
+                    const float* vv = v.data() + (t * NKV + kvh) * HD;
+                    const float wt = sc[t] / sum;
+                    for (uint32_t i = 0u; i < HD; ++i) dst[i] += wt * vv[i];
+                }
+            }
+        }
+        ref_linear(rl.wo.data(), rl.bo.data(), H, QDIM, ao.data(), M, fo.data());
+        for (size_t i = 0u; i < x.size(); ++i) x[i] += fo[i];
+        ref_rmsnorm(x.data(), rl.fn.data(), M, H, eps, h.data());
+        std::vector<float> g(M * I), u(M * I), mid(M * I);
+        ref_linear(rl.wg.data(), nullptr, I, H, h.data(), M, g.data());
+        ref_linear(rl.wu.data(), nullptr, I, H, h.data(), M, u.data());
+        for (size_t i = 0u; i < mid.size(); ++i) mid[i] = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
+        ref_linear(rl.wd.data(), nullptr, H, I, mid.data(), M, fo.data());
+        for (size_t i = 0u; i < x.size(); ++i) x[i] += fo[i];
+    }
+    ref_rmsnorm(x.data(), out_norm.data(), M, H, eps, h.data());
+    std::vector<float> ref_logits(M * V, 0.0f);
+    ref_linear(head.data(), nullptr, V, H, h.data(), M, ref_logits.data());
+    std::vector<float> ref_last(ref_logits.begin() + static_cast<ptrdiff_t>((M - 1u) * V), ref_logits.end());
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "nexus_v53_st_t21";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    // Nested text_config overrides top-level rms_norm_eps while falling back to top-level rope_theta
+    const std::string cfg_json =
+        "{\"architectures\":[\"VisionTextModel\"],"
+        "\"rms_norm_eps\":1e-4,\"rope_theta\":10000.0,\"tie_word_embeddings\":true,"
+        "\"text_config\":{"
+        "\"num_hidden_layers\":2,\"hidden_size\":64,\"intermediate_size\":128,"
+        "\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":16,"
+        "\"vocab_size\":32,\"max_position_embeddings\":64,\"rms_norm_eps\":1e-5,"
+        "\"tie_word_embeddings\":false,\"eos_token_id\":[2,3]}}";
+    {
+        std::ofstream ofs(tmp_dir / "config.json", std::ios::binary | std::ios::trunc);
+        ofs << cfg_json;
+    }
+    write_safetensors_file(tmp_dir / "model.safetensors", tensors);
+
+    NexusStreamingConfig scfg{};
+    scfg.max_seq_len = 64u;
+    scfg.ring_slots = 2u;
+    scfg.kv_mode = NEXUS_RT_KV_FP32;
+    scfg.ram_budget_bytes = 512u * 1024u;
+    scfg.head_tile_rows = 16u;
+    scfg.enable_ngram_draft = 1u;
+
+    const std::string dir_s = tmp_dir.string();
+    float err_full = 1e30f, err_last = 1e30f, err_snap = 1e30f, err_rewind = 1e30f;
+
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_safetensors(dir_s.c_str(), &scfg);
+    check_ok(rt != nullptr, "t21 open F16 VLM-prefixed fused QKV/GateUp safetensors");
+    if (rt) {
+        std::vector<float> got(M * V, 0.0f);
+        check_ok(nexus_streaming_runtime_forward_f32(rt, prompt, M, 1, got.data()) == 0, "t21 forward_f32");
+        check_ok(all_finite(got), "t21 forward_f32 logits finite");
+        err_full = max_abs_diff(ref_logits, got);
+        check_ok(err_full < 1e-3f, "t21 F16 safetensors vs F16-decoded FP32 ref max_abs_err < 1e-3");
+
+        NexusStreamingStats st{};
+        check_ok(nexus_streaming_runtime_get_stats(rt, &st) == 0 &&
+                 st.num_layers == L && st.hidden_dim == H && st.vocab_size == V &&
+                 st.ram_bytes_peak <= st.ram_budget_bytes,
+                 "t21 stats & bounded RAM");
+
+        // Incremental forward_last_f32 + save_state_mem / load_state_mem round-trip
+        nexus_streaming_runtime_reset(rt);
+        std::vector<float> mid_logits(V, 0.0f), last_logits(V, 0.0f);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, prompt, 2u, 0u, mid_logits.data()) == 0,
+                 "t21 forward_last_f32 prefix [0..2)");
+        uint64_t need_bytes = 0ull, written_bytes = 0ull;
+        check_ok(nexus_streaming_runtime_save_state_mem(rt, nullptr, 0ull, &need_bytes) == 0 &&
+                 need_bytes > 64ull,
+                 "t21 save_state_mem size query");
+        std::vector<uint8_t> blob(static_cast<size_t>(need_bytes));
+        check_ok(nexus_streaming_runtime_save_state_mem(rt, blob.data(), need_bytes, &written_bytes) == 0 &&
+                 written_bytes == need_bytes,
+                 "t21 save_state_mem serialize");
+
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, prompt + 2, 2u, 2u, last_logits.data()) == 0,
+                 "t21 forward_last_f32 suffix [2..4)");
+        err_last = max_abs_diff(ref_last, last_logits);
+        check_ok(err_last < 1e-3f, "t21 forward_last_f32 matches ref last token < 1e-3");
+
+        // O(1) KV rewind to target < cur_pos
+        check_ok(nexus_streaming_runtime_rewind_to_pos(rt, 2u) == 1 &&
+                 nexus_streaming_runtime_get_stats(rt, &st) == 0 && st.cur_pos == 2u,
+                 "t21 rewind_to_pos(2 < 4) returns 1 and updates cur_pos");
+        std::vector<float> rw_logits(V, 0.0f);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, prompt + 2, 2u, 2u, rw_logits.data()) == 0,
+                 "t21 replay suffix after rewind");
+        err_rewind = max_abs_diff(last_logits, rw_logits);
+        check_ok(err_rewind < 1e-5f, "t21 rewind suffix matches uninterrupted < 1e-5");
+
+        // Reload in-memory snapshot and verify continuation
+        nexus_streaming_runtime_reset(rt);
+        std::vector<float> snap_logits(V, 0.0f);
+        check_ok(nexus_streaming_runtime_load_state_mem(rt, blob.data(), blob.size()) == 0 &&
+                 nexus_streaming_runtime_forward_last_f32(rt, prompt + 2, 2u, 2u, snap_logits.data()) == 0,
+                 "t21 load_state_mem & replay suffix");
+        err_snap = max_abs_diff(last_logits, snap_logits);
+        check_ok(err_snap < 1e-5f, "t21 save/load_state_mem matches uninterrupted < 1e-5");
+
+        nexus_streaming_runtime_destroy(rt);
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::printf("[INFO] Test 21 (v53.0 HYPERION: F16 VLM safetensors fused QKV/GateUp, err=%.3e last=%.3e rw=%.3e snap=%.3e) complete\n",
+                err_full, err_last, err_rewind, err_snap);
+}
+
+void test_v53_moe_prefill_zerocopy_and_cancel() {
+    std::mt19937 rng(53022u);
+    auto add_f32 = [](std::vector<StreamTestTensor>& dst, const std::string& name,
+                      std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * 4u);
+        std::memcpy(b.data(), vals.data(), b.size());
+        dst.push_back({name, std::move(dims), 0u, std::move(b)});
+    };
+
+    const uint32_t MV = 16u, MH = 32u, ML = 2u, MNH = 2u, MNKV = 1u, MHD = 16u;
+    const uint32_t MQDIM = MNH * MHD, MKVDIM = MNKV * MHD, ME = 4u, MTOPK = 2u, MMI = 32u;
+    std::vector<StreamTestTensor> tensors;
+    add_f32(tensors, "token_embd.weight", {MH, MV}, make_rand(rng, static_cast<size_t>(MV) * MH, 0.1f));
+    add_f32(tensors, "output_norm.weight", {MH}, std::vector<float>(MH, 1.0f));
+    add_f32(tensors, "output.weight", {MH, MV}, make_rand(rng, static_cast<size_t>(MV) * MH, 0.1f));
+    for (uint32_t l = 0u; l < ML; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32(tensors, p + "attn_norm.weight",   {MH},          std::vector<float>(MH, 1.0f));
+        add_f32(tensors, p + "ffn_norm.weight",    {MH},          std::vector<float>(MH, 1.0f));
+        add_f32(tensors, p + "attn_q.weight",      {MH, MQDIM},   make_rand(rng, static_cast<size_t>(MQDIM) * MH, 0.06f));
+        add_f32(tensors, p + "attn_k.weight",      {MH, MKVDIM},  make_rand(rng, static_cast<size_t>(MKVDIM) * MH, 0.06f));
+        add_f32(tensors, p + "attn_v.weight",      {MH, MKVDIM},  make_rand(rng, static_cast<size_t>(MKVDIM) * MH, 0.06f));
+        add_f32(tensors, p + "attn_output.weight", {MQDIM, MH},   make_rand(rng, static_cast<size_t>(MH) * MQDIM, 0.06f));
+        add_f32(tensors, p + "ffn_gate_inp.weight", {MH, ME},     make_rand(rng, static_cast<size_t>(ME) * MH, 0.1f));
+        add_f32(tensors, p + "ffn_gate_exps.weight", {MH, MMI, ME},
+                make_rand(rng, static_cast<size_t>(ME) * MMI * MH, 0.05f));
+        add_f32(tensors, p + "ffn_up_exps.weight", {MH, MMI, ME},
+                make_rand(rng, static_cast<size_t>(ME) * MMI * MH, 0.05f));
+        add_f32(tensors, p + "ffn_down_exps.weight", {MMI, MH, ME},
+                make_rand(rng, static_cast<size_t>(ME) * MH * MMI, 0.05f));
+    }
+
+    GgufBuf gmoe;
+    gmoe.data.insert(gmoe.data.end(), {'G', 'G', 'U', 'F'});
+    gmoe.u32(3u);
+    gmoe.u64(tensors.size());
+    gmoe.u64(11u);
+    gmoe.kv_str("general.architecture", "moe_zc_v53");
+    gmoe.kv_u32("moe_zc_v53.block_count", ML);
+    gmoe.kv_u32("moe_zc_v53.attention.head_count", MNH);
+    gmoe.kv_u32("moe_zc_v53.attention.head_count_kv", MNKV);
+    gmoe.kv_u32("moe_zc_v53.attention.key_length", MHD);
+    gmoe.kv_u32("moe_zc_v53.feed_forward_length", MMI);
+    gmoe.kv_u32("moe_zc_v53.expert_count", ME);
+    gmoe.kv_u32("moe_zc_v53.expert_used_count", MTOPK);
+    gmoe.kv_f32("moe_zc_v53.rope.freq_base", 10000.0f);
+    gmoe.kv_u32("moe_zc_v53.rope.dimension_count", MHD);
+    gmoe.kv_f32("moe_zc_v53.attention.layer_norm_rms_epsilon", 1e-5f);
+    uint64_t rel_off = 0ull;
+    for (const auto& t : tensors) {
+        gmoe.str(t.name);
+        gmoe.u32(static_cast<uint32_t>(t.dims.size()));
+        for (uint64_t d : t.dims) gmoe.u64(d);
+        gmoe.u32(t.ggml_type);
+        gmoe.u64(rel_off);
+        rel_off += ((t.bytes.size() + 31u) / 32u) * 32u;
+    }
+    gmoe.pad_align(32u);
+    for (const auto& t : tensors) {
+        gmoe.data.insert(gmoe.data.end(), t.bytes.begin(), t.bytes.end());
+        gmoe.pad_align(32u);
+    }
+    const auto path_moe = std::filesystem::temp_directory_path() / "nexus_v53_moe_zc_t22.gguf";
+    {
+        std::ofstream ofs(path_moe, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(gmoe.data.data()), static_cast<std::streamsize>(gmoe.data.size()));
+    }
+
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 32u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 512u * 1024u;
+    cfg.enable_ngram_draft = 0u;
+    NexusStreamingRuntime* srt = nexus_streaming_runtime_open_gguf(path_moe.string().c_str(), &cfg);
+    check_ok(srt != nullptr, "t22 open 3D MoE runtime for zero-copy prefill & cancel");
+    float parity_err = -1.0f;
+    if (srt) {
+        const int32_t prompt[8] = {1, 4, 7, 2, 9, 12, 3, 6};
+        std::vector<float> prefill_out(MV, 0.0f), seq_out(MV, 0.0f), after_cancel_out(MV, 0.0f);
+
+        // Zero-copy M=8 prefill should NOT populate or churn the heap MoE LRU cache.
+        check_ok(nexus_streaming_runtime_prefill_chunk_f32(srt, prompt, 8u, 0u, 1, prefill_out.data()) == 0 &&
+                 all_finite(prefill_out),
+                 "t22 MoE M=8 zero-copy prefill rc==0");
+        NexusStreamGpuStatsV2 ms{};
+        NexusStreamingStats ss{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v2(srt, &ms) == 0 &&
+                 ms.moe_hot_cache_hits == 0ull &&
+                 ms.moe_prefetch_calls == ML,
+                 "t22 MoE M=8 prefill avoids heap-LRU hits while prefetching");
+        check_ok(nexus_streaming_runtime_get_stats(srt, &ss) == 0 &&
+                 ss.ram_bytes_current <= ss.ram_budget_bytes,
+                 "t22 MoE M=8 prefill respects ram_budget_bytes");
+
+        // Compare against step-by-step M=1 decode parity.
+        nexus_streaming_runtime_reset(srt);
+        bool seq_ok = true;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            if (nexus_streaming_runtime_forward_last_f32(srt, &prompt[i], 1u, i, seq_out.data()) != 0) {
+                seq_ok = false;
+                break;
+            }
+        }
+        parity_err = max_abs_diff(prefill_out, seq_out);
+        check_ok(seq_ok && parity_err < 1e-4f,
+                 "t22 MoE M=8 zero-copy prefill matches M=1 step-by-step < 1e-4");
+
+        // Cancellation returns -2 immediately; clearing + reset restores exact parity.
+        nexus_streaming_runtime_reset(srt);
+        nexus_streaming_runtime_set_cancel(srt, 1);
+        const int32_t rc_cancel = nexus_streaming_runtime_prefill_chunk_f32(
+            srt, prompt, 8u, 0u, 1, after_cancel_out.data());
+        check_ok(rc_cancel == -2, "t22 set_cancel(1) aborts prefill_chunk_f32 with rc==-2");
+
+        nexus_streaming_runtime_set_cancel(srt, 0);
+        nexus_streaming_runtime_reset(srt);
+        const int32_t rc_recover = nexus_streaming_runtime_prefill_chunk_f32(
+            srt, prompt, 8u, 0u, 1, after_cancel_out.data());
+        check_ok(rc_recover == 0 && max_abs_diff(prefill_out, after_cancel_out) < 1e-6f,
+                 "t22 set_cancel(0) + reset restores exact prefill output");
+
+        nexus_streaming_runtime_destroy(srt);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(path_moe, ec);
+    std::printf("[INFO] Test 22 (v53.0 HYPERION: MoE zero-copy M>1 prefill & atomic cancel, err=%.3e) complete\n",
+                parity_err);
+}
+
 } // namespace
 
 int main() {
@@ -3062,6 +5085,12 @@ int main() {
     test_swa_shared_kv_geglu_ple_softcap();
     test_gpu_offload_hooks();
     test_hybrid_hc_arch_all_gaps();
+    test_v53_hyperion_gpu_v2_fused_forward_last_reclaim();
+    test_v53_prefill_chunk_embeds_mmap_snapshot();
+    test_v53_uma_zerocopy_adaptive_router_and_moe_hotcache();
+    test_v53_instant_recall_mem_snapshot_and_kv_rewind();
+    test_v53_multiformat_safetensors_f16_vlm_prefix_fused_qkv_gateup();
+    test_v53_moe_prefill_zerocopy_and_cancel();
     std::printf("=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

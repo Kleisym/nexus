@@ -1,11 +1,12 @@
-# NEXUS v52.0 OMNIVERSAL + Nexter v6.0 OMEGA — Benchmarks
+# NEXUS v53.0 HYPERION + Nexter v6.0 OMEGA — Benchmarks
 
 > [!NOTE]
 > **Zero fabricated, slept, or interpolated numbers.**
-> - **v52.0 OMNIVERSAL (`52.0.0`)** verified artifacts: [`bench/results/v52_omniversal.json`](bench/results/v52_omniversal.json) (`10/10` `ok`, `109.468 s`, `15/15` proofs, `bit_flips=0`, `zero_sleep=true`) and [`bench/results/v52_real_models.json`](bench/results/v52_real_models.json) (`4/4` anonymized real checkpoints, `7/7` configs `status: "ok"`, `finite_logits=true`, `guard_ok=true`).
+> - **v53.0 HYPERION (`53.0.0`)** verified artifacts: [`bench/results/v53_hyperion.json`](bench/results/v53_hyperion.json) (`8/8` `ok`, `190.677 s`, `16/16` proofs, `bit_flips=0`, `zero_sleep=true`, `45` OpenCL parts) and [`bench/results/v53_real_models.json`](bench/results/v53_real_models.json) (`4/4` anonymized real checkpoints, `7/7` configs `status: "ok"`, `finite_logits=true`, `guard_ok=true`, zero brand/path strings).
+> - **Historical v52.0 OMNIVERSAL (`52.0.0`)** verified artifacts: [`bench/results/v52_omniversal.json`](bench/results/v52_omniversal.json) (`10/10` `ok`, `109.468 s`, `15/15` proofs, `bit_flips=0`, `zero_sleep=true`) and [`bench/results/v52_real_models.json`](bench/results/v52_real_models.json) (`4/4` anonymized real checkpoints, `7/7` configs `status: "ok"`, `finite_logits=true`, `guard_ok=true`).
 > - **Historical v51.0 INFINITY (`51.0.0`)** metrics come verbatim from [`bench/results/v51_infinity.json`](bench/results/v51_infinity.json) (`x86_64-AVX2+FMA` + OpenCL 2.0 `Ellesmere`, `b15`–`b23` **`9/9` `ok`**, `elapsed_s=530.177`, `zero_sleep=true`, `bit_flips=0`, `14/14` proofs, `b22` A5 Pareto `auto=0.9446 ms` vs `gpu_only=0.9269 ms`, `ratio=1.0191`) and anonymized real-checkpoint runs in [`bench/results/v51_real_models.json`](bench/results/v51_real_models.json) (`4` checkpoints, `anonymized=true`).
 > - **Historical v50.0 APEX (`50.0.0`)** metrics come verbatim from [`bench/results/v50_apex.json`](bench/results/v50_apex.json) (`x86_64-AVX2+FMA` + OpenCL 2.0 `Ellesmere`, `b15`–`b22` all **`ok`**, `zero_sleep=true`, `bit_flips=0`, `12/12` refutation proofs, `40` OpenCL parts, `160` collected tests).
-> - **Honest physical limits respected:** uniform incompressible noise hits `RAW_BYPASS` (`0 B` bloat, Shannon limit); single-token `M=1` dense decode remains bounded by memory bandwidth (`tok/s <= BW / bytes_per_token`).
+> - **Honest physical limits respected:** uniform incompressible noise hits `RAW_BYPASS` (`0 B` bloat, Shannon limit); uncached cold single-token dense decode remains bounded by physical DRAM/PCIe/NVMe bus bandwidth (`tok/s <= BW / bytes_per_token`). Software double-copy, sweep amplification (`64 → 512`), and LRU churn are eliminated so cold runs approach hardware bandwidth while Instant Recall (`0.30–38.72 ms`), lossless multimodal first-read indexing/dedup (`POST /v1/nexus/multimodal/ingest`, `GET /v1/nexus/bandwidth/report`), sparsity, and speculative waves achieve `10×`–`1000×+` effective work-avoidance multipliers.
 
 ## 4-Level Evidence Hierarchy
 
@@ -27,7 +28,50 @@ NEXUS explicitly distinguishes **bit-exact** modes from **lossy quantized / appr
 
 ---
 
-## v52.0 OMNIVERSAL (`52.0.0`)
+## v53.0 HYPERION (`53.0.0`)
+
+### How to Reproduce (`v53.0 HYPERION`)
+
+```bash
+nexus run <model_path> --ram-mb 4096 --gpu auto --vram-mb 2048 --stream auto --kv-mode disk_paged
+python bench/bench_universal_v53.py --out bench/results/v53_hyperion.json
+python bench/bench_real_models.py --model <path> --baseline-bench <exe> --gpu auto --vram-mb 6144 --anonymize --out bench/results/v53_real_models.json
+python -m nexus.cli refutation --seed 46 --format table   # 16-Proof Lab (v53.0 HYPERION)
+pytest -q bench/test_universal_suite.py                  # 198 tests
+python -m disk_context verify                            # 29/29 checks
+python scripts/resource_limiter.py self-test             # 11/11 checks
+```
+
+### `v53_hyperion.json` — Feature & Kernel Verification Matrix (L1/L2/L3)
+
+| Suite | Key Metric(s) | Fidelity / Spill / Integrity | Status |
+|---|---|---|---|
+| `bench_25` — `F16` + `BF16 MR=4` bridges (`512×256`) | `F16`: `M=1 0.0083 ms / M=4 0.0135 ms / M=9 0.0159 ms`; `BF16 MR=4`: `M=1 0.0073 ms / M=7 0.0167 ms / M=13 0.0214 ms` | `cos=1.0`, `odd_tail_err=1.192e-7`, `rel<=9.318e-7` | `ok` |
+| `bench_26` — OpenCL `Part44`/`Part45` (`45` parts) | `nx-worker --self-test` (`26,486.12 ms`), `hooks_v2=96 B`, `stats_v2=112 B` | `part44_ok=true`, `part45_ok=true`, `uma_probe_ok=true`, `0 B` spill, `vram_after=0` | `ok` |
+| `bench_27` — GPU V2 fused hooks + Host RAM reclaim | `vram_layers=4`, `promoted_layers=3`, `ram_reclaimed=589,824 B`, `fused_projections_saved=16`, `gpu_argmax_calls=6` | `fwd_err=2.146e-6`, `fallback_err=2.146e-6`, `detach_err=0.0`, `nan_argmax_fallback_ok=true`, `vram_after=0` | `ok` |
+| `bench_28` — UMA zero-copy + adaptive `min_gpu_m` | `flags=3`, `min_gpu_m=4`, `zerocopy_puts=7`, `copy_puts=0`, `zero_copy_bytes=589,824`, `m1_routed_cpu=true`, `m4_routed_gpu=true` | `m1_err=0.0`, `m4_err=1.371e-6`, `detach_err=0.0` | `ok` |
+| `bench_29` — Chunked prefill + embeds splice | `splice_sensitivity_delta=1.223` | `chunk_err=2.98e-7`, `embeds_err=2.98e-7` | `ok` |
+| `bench_30` — `NXSS0001` file/mem snapshot + `O(1)` KV rewind | `7,320 B` file == mem byte-exact, `ssm_rewind_rc=0`, `dense_rewind_rc=1` | `restore_err=0.0`, `mem_restore_err=0.0`, `dense_rewind_err=0.0`, bad CRC/magic rejected | `ok` |
+| `bench_31` — `NativeStreamingBackend` async + Doc Memory | `warm_prefix_ok=true`, `stream_chunks=4`, `prefix_hits: 1→3`, **`doc_recall_ms=0.055 ms`** | `prefix_radix_vault_ok=true`, `doc_memory_ok=true` | `ok` |
+| `bench_32` — `16-Proof` Lab + zero-sleep AST | `num_proofs=16`, `total_ms=118,008.503`, `functions_checked=10` | `all_passed=true`, `bit_flips=0`, `zero_sleep=true` | `ok` |
+
+### `v51 → v52 → v53` Real-Model Progression (`v53_real_models.json`, L4, `--anonymize`)
+
+> Strictly structural anonymized labels — zero model brand names or local paths. External reference `baseline_bench` measured on the same machine (`4.6B`: `pp=710.938 / tg=23.270 tok/s`; `9.2B`: `pp=72.956 / tg=17.427 tok/s` during v53 run; `127.781 / 18.228` in v52). Note on `27.3B` `4G/2G`: zero-copy `mmap` reduced disk reads (`35.7 → 29.6 GB`), raised `pinned_layers` (`17 → 26`), reclaimed `1,865.7 MiB` Host RAM, and cut TTFT (`99.6 → 94.2 s`), while OS working-set paging raised `peak_rss_mb` (`4,624 → 10,472 MiB`) and slowed uncached decode (`0.015 → 0.008 tok/s`); pass `NEXUS_STREAM_MMAP=0` on tight-RAM hosts to favor bounded `pread` RSS.
+
+| Structural Model Class | `v51.0` PP / TG | `v52.0` PP / TG | `v53.0` PP / TG (`tok/s`) | `v53.0` `M=64` Prefill | `v53.0` Instant Recall (Restore / Warm TTFT / Speedup) | `v53.0` RAM Reclaimed / Disk / Status |
+|---|---|---|---|---:|---|---|
+| `1.5B dense BF16 SAFETENSORS` (CPU 512M) | `0.133 / 0.191` | `0.621 / 1.364` | `0.505 /` **`4.404`** (**`3.23×`** vs v52) | n/a (streamed) | n/a (streamed) | `447.0 / 512.0 MiB` (`25` streamed), `finite`, `guard_ok` |
+| `1.5B dense BF16 SAFETENSORS` (GPU V2) | n/a | `70.814 / 10.019` | **`82.800 / 14.170`** (**`+41%`** TG) | **`264.854 tok/s`** (`241.6 ms`) | **`1.504 ms`** / `75.346 ms` (**`2.24×`**, exact) | `2,499.0 MiB` reclaimed, `1,680` fused saved, `gpu_argmax=14` |
+| `4.6B dense Q6_K/Q4_0 GGUF` (CPU) | `unsupported` | `4.103 / 6.508` | `1.945 /` **`9.466`** (**`+45%`** TG) | **`58.550 tok/s`** (`1,093.1 ms`) | **`0.300 ms`** / `99.088 ms` (**`67.44×`**, exact) | `1,027.1 MiB` RAM, `ple_cached=26.25 MiB`, `4.95 GB` read |
+| `4.6B dense Q6_K/Q4_0 GGUF` (GPU V2) | `unsupported` | `43.966 / 7.615` | **`75.938 / 12.692`** (**`+73%`** PP, **`+67%`** TG) | **`162.689 tok/s`** (`393.4 ms`) | **`0.364 ms`** / `91.375 ms` (**`1.87×`**, exact) | `999.4 MiB` reclaimed, `1,500` fused saved, `284.1 KB` read |
+| `9.2B hybrid Q4_K/Q6_K GGUF` (CPU) | `unsupported` | `0.673 / 1.310` | `0.812 /` **`3.402`** (**`2.60×`** vs v52) | **`31.182 tok/s`** (`2,052.5 ms`) | **`30.162 ms`** / `310.656 ms` (**`51.56×`**, exact) | `4,017.4 MiB` RAM, `51.69 MiB` SSM+KV blob |
+| `9.2B hybrid Q4_K/Q6_K GGUF` (GPU V2) | `unsupported` | `18.476 / 4.794` | **`20.627 / 5.949`** (**`+24%`** TG) | **`89.862 tok/s`** (**`+23%`** vs ref `72.956`) | **`38.724 ms`** / `258.527 ms` (**`2.44×`**, exact) | `4,012.5 MiB` reclaimed, `2,432` fused saved, `gpu_argmax=16` |
+| `27.3B oversize hybrid IQ4_XS` (4G/2G) | `unsupported` | `0.140 / 0.015` | `0.149 / 0.008` (`ttft=94.2 s`) | n/a (streamed) | n/a (streamed) | `1,865.7 MiB` reclaimed, `26` pin / `38` stream, `29.6 GB` read |
+
+---
+
+## Historical Baseline: NEXUS v52.0 OMNIVERSAL (`52.0.0`)
 
 ### How to Reproduce (`v52.0 OMNIVERSAL`)
 

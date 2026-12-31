@@ -3083,11 +3083,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "52.0.0"
-    assert ver.CODENAME == "OMNIVERSAL"
-    assert ver.VERSION_LABEL == "NEXUS v52.0 OMNIVERSAL"
-    assert nexus.__version__ == "52.0.0"
-    assert cli_mod.__CLI_VERSION__ == "52.0.0"
+    assert ver.__version__ == "53.0.0"
+    assert ver.CODENAME == "HYPERION"
+    assert ver.VERSION_LABEL == "NEXUS v53.0 HYPERION"
+    assert nexus.__version__ == "53.0.0"
+    assert cli_mod.__CLI_VERSION__ == "53.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3095,8 +3095,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "52.0.0" and rh["codename"] == "OMNIVERSAL"
-        assert rs["version"] == "52.0.0" and rs["codename"] == "OMNIVERSAL"
+        assert rh["version"] == "53.0.0" and rh["codename"] == "HYPERION"
+        assert rs["version"] == "53.0.0" and rs["codename"] == "HYPERION"
     except ImportError:
         pass
 
@@ -3673,8 +3673,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "52.0.0" and CODENAME == "OMNIVERSAL"
-    assert nexus.__version__ == "52.0.0"
+    assert __version__ == "53.0.0" and CODENAME == "HYPERION"
+    assert nexus.__version__ == "53.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -8644,8 +8644,8 @@ def test_110_v45_embedded_studio_ui_zero_cdn_and_sse_telemetry() -> None:
     from nexus import render_studio_html
     from nexus.api.server import create_app
 
-    html_doc = render_studio_html(version="52.0.0", codename="OMNIVERSAL", model_name="nexus-test", auth_enabled=False)
-    assert "NEXUS v52.0.0 OMNIVERSAL" in html_doc
+    html_doc = render_studio_html(version="53.0.0", codename="HYPERION", model_name="nexus-test", auth_enabled=False)
+    assert "NEXUS v53.0.0 HYPERION" in html_doc
     html_no_svg_ns = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg_ns and "https://" not in html_no_svg_ns
     assert "innerHTML" not in html_doc
@@ -8662,7 +8662,7 @@ def test_110_v45_embedded_studio_ui_zero_cdn_and_sse_telemetry() -> None:
     r_ov = client.get("/v1/nexus/studio/overview")
     assert r_ov.status_code == 200
     ov = r_ov.json()
-    assert ov["version"] == "52.0.0" and ov["codename"] == "OMNIVERSAL"
+    assert ov["version"] == "53.0.0" and ov["codename"] == "HYPERION"
     assert "hardware" in ov and "latency" in ov and "resources" in ov
 
     r_sse = client.get("/v1/nexus/events?max_events=2&interval_ms=80")
@@ -8743,15 +8743,15 @@ def test_112_v45_hypernova_bench_zero_sleep_and_packaging() -> None:
     import nexus
     import nexus._version as ver
 
-    assert ver.__version__ == "52.0.0"
-    assert ver.CODENAME == "OMNIVERSAL"
-    assert ver.VERSION_LABEL == "NEXUS v52.0 OMNIVERSAL"
+    assert ver.__version__ == "53.0.0"
+    assert ver.CODENAME == "HYPERION"
+    assert ver.VERSION_LABEL == "NEXUS v53.0 HYPERION"
     for sym in ("NxqMatrix", "QuantDraftConfig", "QuantShadowGraph", "NexusLosslessQuantDrafter", "render_studio_html", "run_quant_comparison"):
         assert hasattr(nexus, sym), f"Missing lazy export {sym} on nexus package"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "52.0.0"' in pyproject_txt
+    assert 'version = "53.0.0"' in pyproject_txt
     assert '"nexus.ui"' in pyproject_txt
     assert "*.nxq" in (repo_root / ".gitignore").read_text(encoding="utf-8")
 
@@ -9481,7 +9481,7 @@ def test_121_v46_studio_ceiling_breaker_lab_quant9_and_cli_refutation(capsys: py
     qres = quant_lab.run_quant_comparison(rows=64, cols=256, gemm_iters=1)
     assert len(qres["formats"]) == 9
 
-    html_doc = render_studio_html(version="52.0.0", codename="OMNIVERSAL", model_name="nexus-test", auth_enabled=False)
+    html_doc = render_studio_html(version="53.0.0", codename="HYPERION", model_name="nexus-test", auth_enabled=False)
     assert "Ceiling-Breaker Lab" in html_doc
     assert "innerHTML" not in html_doc
     html_no_svg_ns = html_doc.replace("http://www.w3.org/2000/svg", "")
@@ -9522,10 +9522,10 @@ def test_122_v46_transcendence_bench_zero_sleep_and_packaging() -> None:
     import nexus._version as ver
     from disk_context import cli as dc_cli
 
-    assert ver.__version__ == "52.0.0"
-    assert ver.CODENAME == "OMNIVERSAL"
-    assert ver.VERSION_LABEL == "NEXUS v52.0 OMNIVERSAL"
-    assert nexus.__version__ == "52.0.0"
+    assert ver.__version__ == "53.0.0"
+    assert ver.CODENAME == "HYPERION"
+    assert ver.VERSION_LABEL == "NEXUS v53.0 HYPERION"
+    assert nexus.__version__ == "53.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     for sym in (
@@ -9543,7 +9543,7 @@ def test_122_v46_transcendence_bench_zero_sleep_and_packaging() -> None:
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "52.0.0"' in pyproject_txt
+    assert 'version = "53.0.0"' in pyproject_txt
 
     b46_path = repo_root / "bench" / "bench_universal_v46.py"
     spec = importlib.util.spec_from_file_location("bench_universal_v46", b46_path)
@@ -10134,8 +10134,8 @@ def test_129_v47_supercluster_fwht_e8_delta_failover_and_studio_5proofs(capsys: 
     from nexus import cli as cli_mod
     from nexus import render_studio_html
 
-    html_doc = render_studio_html(version="52.0.0", codename="OMNIVERSAL", model_name="nexus-test", auth_enabled=False)
-    assert ("15-Proof" in html_doc) or ("14-Proof" in html_doc) or ("12-Proof" in html_doc) or ("10-Proof" in html_doc) or ("8-Proof" in html_doc)
+    html_doc = render_studio_html(version="53.0.0", codename="HYPERION", model_name="nexus-test", auth_enabled=False)
+    assert ("16-Proof" in html_doc) or ("15-Proof" in html_doc) or ("14-Proof" in html_doc) or ("12-Proof" in html_doc) or ("10-Proof" in html_doc) or ("8-Proof" in html_doc)
     assert "innerHTML" not in html_doc
     html_no_svg_ns = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg_ns and "https://" not in html_no_svg_ns
@@ -10156,10 +10156,10 @@ def test_130_v47_apotheosis_bench_zero_sleep_and_packaging() -> None:
     import nexus._version as ver
     from disk_context import cli as dc_cli
 
-    assert ver.__version__ == "52.0.0"
-    assert ver.CODENAME == "OMNIVERSAL"
-    assert ver.VERSION_LABEL == "NEXUS v52.0 OMNIVERSAL"
-    assert nexus.__version__ == "52.0.0"
+    assert ver.__version__ == "53.0.0"
+    assert ver.CODENAME == "HYPERION"
+    assert ver.VERSION_LABEL == "NEXUS v53.0 HYPERION"
+    assert nexus.__version__ == "53.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     for sym in (
@@ -10173,12 +10173,11 @@ def test_130_v47_apotheosis_bench_zero_sleep_and_packaging() -> None:
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "52.0.0"' in pyproject_txt
+    assert 'version = "53.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "43 OpenCL" in ci_txt
+    assert "45 OpenCL" in ci_txt
     assert "len(set(lib_tus)) < 20" in ci_txt
-    assert "182 Tests" in ci_txt
-
+    assert "198 Tests" in ci_txt
     b47_path = repo_root / "bench" / "bench_universal_v47.py"
     spec = importlib.util.spec_from_file_location("bench_universal_v47", b47_path)
     assert spec is not None and spec.loader is not None
@@ -10481,23 +10480,23 @@ def test_140_v48_omniscience_8proofs_bench_and_packaging() -> None:
     from disk_context import cli as dc_cli
     from nexus.ui import render_studio_html, run_refutation_suite
 
-    assert ver.__version__ == "52.0.0"
-    assert ver.CODENAME == "OMNIVERSAL"
-    assert ver.VERSION_LABEL == "NEXUS v52.0 OMNIVERSAL"
-    assert nexus.__version__ == "52.0.0"
+    assert ver.__version__ == "53.0.0"
+    assert ver.CODENAME == "HYPERION"
+    assert ver.VERSION_LABEL == "NEXUS v53.0 HYPERION"
+    assert nexus.__version__ == "53.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
     for sym in ("NxqShadowRunner", "nxar_quant_encode", "nxar_quant_decode", "wire_pack_f32", "wire_unpack_f32", "CODEC_NXAR_QUANT"):
         assert hasattr(nexus, sym), f"Missing lazy export {sym}"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
-    assert 'version = "52.0.0"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "53.0.0"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v52.0 OMNIVERSAL CI" in ci_txt and "182 Tests" in ci_txt and "bench_20_v48_omniscience_breakthroughs" in ci_txt
+    assert "NEXUS v53.0 HYPERION CI" in ci_txt and "198 Tests" in ci_txt and "bench_20_v48_omniscience_breakthroughs" in ci_txt
 
     ref = run_refutation_suite(seed=46, quick=True)
     assert ref["all_passed"] is True and len(ref["proofs"]) >= 8
-    html_doc = render_studio_html(version="52.0.0", codename="OMNIVERSAL", model_name="nexus-test", auth_enabled=False)
-    assert ("15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc or "10-Proof" in html_doc or "8-Proof" in html_doc) and "innerHTML" not in html_doc
+    html_doc = render_studio_html(version="53.0.0", codename="HYPERION", model_name="nexus-test", auth_enabled=False)
+    assert ("16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc or "10-Proof" in html_doc or "8-Proof" in html_doc) and "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
 
@@ -11064,8 +11063,8 @@ def test_149_v49_10proof_refutation_studio_zero_cdn() -> None:
 
     ref = run_refutation_suite(seed=46, quick=True)
     assert ref["all_passed"] is True and len(ref["proofs"]) >= 10
-    html_doc = render_studio_html(version="52.0.0", codename="OMNIVERSAL", model_name="nexus-test", auth_enabled=False)
-    assert ("15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc or "10-Proof" in html_doc) and "innerHTML" not in html_doc
+    html_doc = render_studio_html(version="53.0.0", codename="HYPERION", model_name="nexus-test", auth_enabled=False)
+    assert ("16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc or "10-Proof" in html_doc) and "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
 
@@ -11078,18 +11077,18 @@ def test_150_v49_legacy_eradication_and_bench21_zero_sleep() -> None:
     import nexus
     import nexus._version as ver
 
-    assert ver.__version__ == "52.0.0"
-    assert ver.CODENAME == "OMNIVERSAL"
-    assert ver.VERSION_LABEL == "NEXUS v52.0 OMNIVERSAL"
-    assert nexus.__version__ == "52.0.0"
+    assert ver.__version__ == "53.0.0"
+    assert ver.CODENAME == "HYPERION"
+    assert ver.VERSION_LABEL == "NEXUS v53.0 HYPERION"
+    assert nexus.__version__ == "53.0.0"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "52.0.0"' in pyproject_txt
+    assert 'version = "53.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v52.0 OMNIVERSAL CI" in ci_txt
-    assert "182 Tests" in ci_txt
-    assert "len(parts) < 43" in ci_txt
+    assert "NEXUS v53.0 HYPERION CI" in ci_txt
+    assert "198 Tests" in ci_txt
+    assert "len(parts) < 45" in ci_txt
     assert "nexus_runtime_test" in ci_txt
     assert "bench_21_v49_sovereign_standalone_and_10x" in ci_txt
 
@@ -11532,26 +11531,26 @@ def test_160_v50_apex_12proof_bench22_zero_sleep_and_packaging() -> None:
     from disk_context import cli as dc_cli
     from nexus.ui import render_studio_html, run_refutation_suite
 
-    assert ver.__version__ == "52.0.0"
-    assert ver.CODENAME == "OMNIVERSAL"
-    assert ver.VERSION_LABEL == "NEXUS v52.0 OMNIVERSAL"
-    assert nexus.__version__ == "52.0.0"
+    assert ver.__version__ == "53.0.0"
+    assert ver.CODENAME == "HYPERION"
+    assert ver.VERSION_LABEL == "NEXUS v53.0 HYPERION"
+    assert nexus.__version__ == "53.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "52.0.0"' in pyproject_txt
+    assert 'version = "53.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v52.0 OMNIVERSAL CI" in ci_txt
-    assert "182 Tests" in ci_txt
-    assert "len(parts) < 43" in ci_txt
-    assert "43 OpenCL parts" in ci_txt
+    assert "NEXUS v53.0 HYPERION CI" in ci_txt
+    assert "198 Tests" in ci_txt
+    assert "len(parts) < 45" in ci_txt
+    assert "45 OpenCL parts" in ci_txt
     assert "bench_22_v50_apex_universal_and_ceiling_breakers" in ci_txt
 
     ref = run_refutation_suite(seed=46, quick=True)
     assert ref["all_passed"] is True and len(ref["proofs"]) >= 12
-    html_doc = render_studio_html(version="52.0.0", codename="OMNIVERSAL", model_name="nexus-test", auth_enabled=False)
-    assert ("15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc) and "innerHTML" not in html_doc
+    html_doc = render_studio_html(version="53.0.0", codename="HYPERION", model_name="nexus-test", auth_enabled=False)
+    assert ("16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc) and "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
 
@@ -12814,26 +12813,26 @@ def test_170_v51_infinity_14proof_bench23_zero_sleep_and_packaging() -> None:
     from disk_context import cli as dc_cli
     from nexus.ui import render_studio_html, run_refutation_suite
 
-    assert ver.__version__ == "52.0.0"
-    assert ver.CODENAME == "OMNIVERSAL"
-    assert ver.VERSION_LABEL == "NEXUS v52.0 OMNIVERSAL"
-    assert nexus.__version__ == "52.0.0"
+    assert ver.__version__ == "53.0.0"
+    assert ver.CODENAME == "HYPERION"
+    assert ver.VERSION_LABEL == "NEXUS v53.0 HYPERION"
+    assert nexus.__version__ == "53.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "52.0.0"' in pyproject_txt
+    assert 'version = "53.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v52.0 OMNIVERSAL CI" in ci_txt
-    assert "43 OpenCL parts" in ci_txt
-    assert "len(parts) < 43" in ci_txt
-    assert "182 Tests" in ci_txt
+    assert "NEXUS v53.0 HYPERION CI" in ci_txt
+    assert "45 OpenCL parts" in ci_txt
+    assert "len(parts) < 45" in ci_txt
+    assert "198 Tests" in ci_txt
     assert "bench_23_v51_infinity_giant_on_small_hw" in ci_txt
 
     ref = run_refutation_suite(seed=46, quick=True)
     assert ref["all_passed"] is True and len(ref["proofs"]) >= 14
-    html_doc = render_studio_html(version="52.0.0", codename="OMNIVERSAL", model_name="nexus-test", auth_enabled=False)
-    assert ("15-Proof" in html_doc or "14-Proof" in html_doc) and "innerHTML" not in html_doc
+    html_doc = render_studio_html(version="53.0.0", codename="HYPERION", model_name="nexus-test", auth_enabled=False)
+    assert ("16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc) and "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
 
@@ -13873,7 +13872,7 @@ def test_177_refutation_15_proofs_zero_sleep() -> None:
         res = run_fn(seed=46)
     assert isinstance(res, dict)
     proofs = res.get("proofs")
-    assert isinstance(proofs, dict) and len(proofs) == 15, f"Expected 15 proofs, got {len(proofs) if isinstance(proofs, dict) else type(proofs)}"
+    assert isinstance(proofs, dict) and len(proofs) >= 15, f"Expected >= 15 proofs, got {len(proofs) if isinstance(proofs, dict) else type(proofs)}"
     assert "omniversal_native_st_gpu_kquants" in proofs
     assert bool(res.get("all_passed", res.get("ok", False))) is True
     for pid, pdata in proofs.items():
@@ -13902,9 +13901,9 @@ def test_178_cli_run_gpu_flags_and_studio_v52(capsys: pytest.CaptureFixture[str]
     for flag in ("--gpu", "--vram-mb", "--stream-vram-mb"):
         assert flag in help_txt, f"Missing CLI run flag {flag}"
 
-    html_doc = render_studio_html(version="52.0.0", codename="OMNIVERSAL", model_name="nexus-test", auth_enabled=False)
-    assert "v52.0 OMNIVERSAL" in html_doc or "v52.0.0 OMNIVERSAL" in html_doc
-    assert "15-Proof" in html_doc
+    html_doc = render_studio_html(version="53.0.0", codename="HYPERION", model_name="nexus-test", auth_enabled=False)
+    assert "v53.0 HYPERION" in html_doc or "v53.0.0 HYPERION" in html_doc
+    assert "16-Proof" in html_doc or "15-Proof" in html_doc
     assert "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
@@ -13994,20 +13993,20 @@ def test_180_v52_metadata_and_opencl_43_parts() -> None:
     import nexus._version as ver
     from disk_context import cli as dc_cli
 
-    assert ver.__version__ == "52.0.0"
-    assert ver.CODENAME == "OMNIVERSAL"
-    assert ver.VERSION_LABEL == "NEXUS v52.0 OMNIVERSAL"
-    assert nexus.__version__ == "52.0.0"
+    assert ver.__version__ == "53.0.0"
+    assert ver.CODENAME == "HYPERION"
+    assert ver.VERSION_LABEL == "NEXUS v53.0 HYPERION"
+    assert nexus.__version__ == "53.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "52.0.0"' in pyproject_txt
+    assert 'version = "53.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v52.0 OMNIVERSAL CI" in ci_txt
-    assert "43" in ci_txt
-    assert "len(parts) < 43" in ci_txt
-    assert "182" in ci_txt
+    assert "NEXUS v53.0 HYPERION CI" in ci_txt
+    assert "45" in ci_txt
+    assert "len(parts) < 45" in ci_txt
+    assert "198" in ci_txt
     assert "bench_universal_v52.py" in ci_txt
 
     ocl_txt = (repo_root / "omni_cloud" / "src" / "cloud" / "nexus_opencl_gpu.cpp").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -14016,7 +14015,7 @@ def test_180_v52_metadata_and_opencl_43_parts() -> None:
         ocl_txt,
         re.S,
     )
-    assert len(parts) >= 43, f"Expected >= 43 OpenCL parts, found {len(parts)}"
+    assert len(parts) >= 45, f"Expected >= 45 OpenCL parts, found {len(parts)}"
     part2_sha = None
     for pname, pbody in parts:
         crlf_bytes = len(pbody.replace("\n", "\r\n").encode("utf-8"))
@@ -14463,5 +14462,2650 @@ def test_182_gateway_prefix_stable_compaction_cjk_loop_breaker_cli_pct() -> None
     assert _walk_format_help(dc_cli.build_parser()) >= 2
     assert _walk_format_help(_capture_root(nx_cli.main)) >= 5
     assert _walk_format_help(_capture_root(rl_mod.main)) >= 2
+
+
+# ---------------------------------------------------------------------------
+# 183..194. v53.0 HYPERION — ABI V2, F16 & BF16 MR=4 Bridge, OpenCL Part44/45
+#   & UMA Probe, GPU V2 Fused Hooks/Reclaim/Detach, UMA Adaptive Router,
+#   Chunked Prefill/Embeds/NXSS0001 Snapshot, NativeStreamingBackend & Server,
+#   16-Proof Refutation Lab & Studio Hygiene
+# ---------------------------------------------------------------------------
+def _v53_stream_gpu_v2_ctypes(cb_hooks_v1: Any) -> tuple[Any, Any]:
+    import ctypes
+
+    class _NexusStreamGpuHooksV2Cb(ctypes.Structure):
+        _fields_ = [
+            ("base", cb_hooks_v1),
+            (
+                "multi_linear_shared_x_f32",
+                ctypes.CFUNCTYPE(
+                    ctypes.c_int32,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.POINTER(ctypes.c_uint64),
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.POINTER(ctypes.c_void_p),
+                ),
+            ),
+            (
+                "ffn_act_down_f32",
+                ctypes.CFUNCTYPE(
+                    ctypes.c_int32,
+                    ctypes.c_void_p,
+                    ctypes.c_uint64,
+                    ctypes.c_uint64,
+                    ctypes.c_uint64,
+                    ctypes.c_int32,
+                    ctypes.c_int32,
+                    ctypes.c_int32,
+                    ctypes.c_int32,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.c_uint32,
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                ),
+            ),
+            (
+                "argmax_linear_f32",
+                ctypes.CFUNCTYPE(
+                    ctypes.c_int32,
+                    ctypes.c_void_p,
+                    ctypes.c_uint64,
+                    ctypes.c_int32,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.c_uint32,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_float),
+                ),
+            ),
+            ("flags", ctypes.c_uint32),
+            ("min_gpu_m", ctypes.c_uint32),
+            (
+                "put_tensor_zerocopy",
+                ctypes.CFUNCTYPE(
+                    ctypes.c_int32,
+                    ctypes.c_void_p,
+                    ctypes.c_uint64,
+                    ctypes.c_int32,
+                    ctypes.c_void_p,
+                    ctypes.c_uint64,
+                    ctypes.c_uint32,
+                    ctypes.c_uint32,
+                ),
+            ),
+        ]
+
+    class _NexusStreamGpuStatsV2Local(ctypes.Structure):
+        _fields_ = [
+            ("vram_layers", ctypes.c_uint64),
+            ("vram_bytes_used", ctypes.c_uint64),
+            ("gpu_calls", ctypes.c_uint64),
+            ("cpu_calls", ctypes.c_uint64),
+            ("fused_gpu_calls", ctypes.c_uint64),
+            ("fused_projections_saved", ctypes.c_uint64),
+            ("ram_reclaimed_bytes", ctypes.c_uint64),
+            ("ple_cached_bytes", ctypes.c_uint64),
+            ("promoted_layers", ctypes.c_uint64),
+            ("gpu_argmax_calls", ctypes.c_uint64),
+            ("zero_copy_bytes", ctypes.c_uint64),
+            ("uma_cpu_routed_calls", ctypes.c_uint64),
+            ("moe_hot_cache_hits", ctypes.c_uint64),
+            ("moe_prefetch_calls", ctypes.c_uint64),
+        ]
+
+    assert ctypes.sizeof(cb_hooks_v1) == 56
+    assert ctypes.sizeof(_NexusStreamGpuHooksV2Cb) == 96
+    assert ctypes.sizeof(_NexusStreamGpuStatsV2Local) == 112
+    return _NexusStreamGpuHooksV2Cb, _NexusStreamGpuStatsV2Local
+
+
+def _v53_bind_core_v2(
+    core_lib: Any,
+    cb_hooks_v1: Any,
+    cb_hooks_v2: Any,
+    stats_v2_cls: Any,
+    st_t: dict[str, Any],
+) -> dict[str, Any]:
+    import ctypes
+
+    fns = _v52_bind_core_extra(core_lib, cb_hooks_v1, st=st_t)
+
+    def _b(name: str, res: Any, args: list[Any]) -> None:
+        if hasattr(core_lib, name):
+            fns[name] = ctypes.CFUNCTYPE(res, *args)((name, core_lib))
+
+    _b(
+        "nexus_ggml_try_mul_mat_f32",
+        ctypes.c_int32,
+        [
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ],
+    )
+    _b(
+        "nexus_streaming_runtime_attach_gpu_v2",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.POINTER(cb_hooks_v2)],
+    )
+    _b(
+        "nexus_streaming_runtime_get_gpu_stats_v2",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.POINTER(stats_v2_cls)],
+    )
+    _b(
+        "nexus_streaming_runtime_forward_last_f32",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p],
+    )
+    _b(
+        "nexus_streaming_runtime_prefill_chunk_f32",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_void_p],
+    )
+    _b(
+        "nexus_streaming_runtime_embed_tokens_f32",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p],
+    )
+    _b(
+        "nexus_streaming_runtime_forward_embeds_last_f32",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_void_p],
+    )
+    _b(
+        "nexus_streaming_runtime_save_state_file",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_char_p],
+    )
+    _b(
+        "nexus_streaming_runtime_load_state_file",
+        ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.c_char_p],
+    )
+    return fns
+
+
+def _v53_build_dense_swiglu_gguf(
+    out_path: pathlib.Path,
+    seed: int = 53186,
+    *,
+    n_l: int = 4,
+    with_tokenizer: bool = False,
+) -> tuple[pathlib.Path, dict[str, int]]:
+    v, h, inter, nh, nkv, hd = 32, 128, 256, 4, 2, 32
+    qdim, kvdim = nh * hd, nkv * hd
+    rng = np.random.default_rng(seed)
+    tensors: list[tuple[str, list[int], int, bytes]] = []
+
+    def _f32(name: str, dims: list[int], arr: np.ndarray) -> None:
+        tensors.append((name, dims, 0, np.ascontiguousarray(arr, dtype=np.float32).tobytes()))
+
+    _f32("token_embd.weight", [h, v], rng.standard_normal((v, h)) * 0.1)
+    _f32("output_norm.weight", [h], np.ones(h, dtype=np.float32))
+    _f32("output.weight", [h, v], rng.standard_normal((v, h)) * 0.1)
+    for li in range(n_l):
+        p = f"blk.{li}."
+        _f32(p + "attn_norm.weight", [h], np.ones(h, dtype=np.float32))
+        _f32(p + "ffn_norm.weight", [h], np.ones(h, dtype=np.float32))
+        _f32(p + "attn_q.weight", [h, qdim], rng.standard_normal((qdim, h)) * 0.05)
+        _f32(p + "attn_k.weight", [h, kvdim], rng.standard_normal((kvdim, h)) * 0.05)
+        _f32(p + "attn_v.weight", [h, kvdim], rng.standard_normal((kvdim, h)) * 0.05)
+        _f32(p + "attn_output.weight", [qdim, h], rng.standard_normal((h, qdim)) * 0.05)
+        _f32(p + "ffn_gate.weight", [h, inter], rng.standard_normal((inter, h)) * 0.05)
+        _f32(p + "ffn_up.weight", [h, inter], rng.standard_normal((inter, h)) * 0.05)
+        _f32(p + "ffn_down.weight", [inter, h], rng.standard_normal((h, inter)) * 0.05)
+
+    kvs: list[tuple[str, int, Any]] = [
+        ("general.architecture", 8, "dense_arch"),
+        ("dense_arch.block_count", 4, n_l),
+        ("dense_arch.attention.head_count", 4, nh),
+        ("dense_arch.attention.head_count_kv", 4, nkv),
+        ("dense_arch.attention.key_length", 4, hd),
+        ("dense_arch.attention.value_length", 4, hd),
+        ("dense_arch.feed_forward_length", 4, inter),
+        ("dense_arch.rope.freq_base", 6, 10000.0),
+        ("dense_arch.attention.layer_norm_rms_epsilon", 6, 1e-5),
+    ]
+    if with_tokenizer:
+        base_toks = [
+            "<bos>", "<eos>", "hello", "world", "hi", "nexus", " ", "test",
+            "user", "assistant", "system", ":", "\n", ".", ",", "!",
+        ]
+        while len(base_toks) < v:
+            base_toks.append(f"t{len(base_toks)}")
+        kvs.extend([
+            ("tokenizer.ggml.model", 8, "gpt2"),
+            ("tokenizer.ggml.tokens", 9, (8, base_toks)),
+            ("tokenizer.ggml.merges", 9, (8, [])),
+            ("tokenizer.ggml.bos_token_id", 4, 0),
+            ("tokenizer.ggml.eos_token_id", 4, 1),
+        ])
+
+    _v51_write_gguf_v3(out_path, tensors, kvs)
+    return out_path, {"v": v, "h": h, "inter": inter, "n_l": n_l, "nh": nh, "nkv": nkv, "hd": hd}
+
+
+def test_183_v53_version_and_abi_structs() -> None:
+    import ctypes
+    import nexus
+    import nexus._version as ver
+    from disk_context import cli as dc_cli
+    from nexus import native_ffi as ffi
+
+    assert nexus.__version__ == "53.0.0"
+    assert ver.__version__ == "53.0.0"
+    assert ver.CODENAME == "HYPERION"
+    assert ver.VERSION_LABEL == "NEXUS v53.0 HYPERION"
+    assert dc_cli.PACKAGE_VERSION == "48.0.0"
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "53.0.0"' in pyproject_txt
+
+    hooks_v1_cls = ffi.NexusStreamGpuHooksC
+    hooks_v2_cls = ffi.NexusStreamGpuHooksV2C
+    stats_v2_cls = ffi.NexusStreamGpuStatsV2C
+    assert ctypes.sizeof(hooks_v1_cls) == 56
+    assert ctypes.sizeof(hooks_v2_cls) == 96
+    assert ctypes.sizeof(stats_v2_cls) == 112
+
+    assert hooks_v2_cls.multi_linear_shared_x_f32.offset == 56
+    assert hooks_v2_cls.ffn_act_down_f32.offset == 64
+    assert hooks_v2_cls.argmax_linear_f32.offset == 72
+    assert hooks_v2_cls.flags.offset == 80
+    assert hooks_v2_cls.min_gpu_m.offset == 84
+    assert hooks_v2_cls.put_tensor_zerocopy.offset == 88
+
+    expected_stats_fields = [
+        "vram_layers",
+        "vram_bytes_used",
+        "gpu_calls",
+        "cpu_calls",
+        "fused_gpu_calls",
+        "fused_projections_saved",
+        "ram_reclaimed_bytes",
+        "ple_cached_bytes",
+        "promoted_layers",
+        "gpu_argmax_calls",
+        "zero_copy_bytes",
+        "uma_cpu_routed_calls",
+        "moe_hot_cache_hits",
+        "moe_prefetch_calls",
+    ]
+    assert [f[0] for f in stats_v2_cls._fields_] == expected_stats_fields
+
+    assert int(ffi.NEXUS_STREAM_GPU_FLAG_UNIFIED_MEMORY) == 1
+    assert int(ffi.NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR) == 2
+
+    rt_cls = ffi.NativeStreamingRuntime
+    for method_name in (
+        "attach_gpu_v2",
+        "get_gpu_stats_v2",
+        "forward_last_f32",
+        "prefill_chunk_f32",
+        "embed_tokens_f32",
+        "forward_embeds_last_f32",
+        "save_state_file",
+        "load_state_file",
+    ):
+        assert callable(getattr(rt_cls, method_name, None)), f"Missing NativeStreamingRuntime.{method_name}"
+
+    assert callable(getattr(ffi.NexusCloudHandle, "fill_stream_gpu_hooks_v2", None))
+
+
+def test_184_v53_f16_and_bf16_mr4_bridge() -> None:
+    import ctypes
+    from nexus import native_ffi as ffi
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    core_lib = ffi._get_core_lib()
+    if core_lib is None or not hasattr(core_lib, "nexus_ggml_try_mul_mat_f32"):
+        pytest.skip("nexus_ggml_try_mul_mat_f32 unavailable")
+
+    fn_mul = ctypes.CFUNCTYPE(
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    )(("nexus_ggml_try_mul_mat_f32", core_lib))
+
+    rng = np.random.default_rng(53184)
+    rows, cols = 67, 131
+
+    # 1. NEXUS_GGML_TYPE_F16 (1) including subnormals & signed zeros.
+    w_f32 = (rng.standard_normal((rows, cols)) * 0.25).astype(np.float32)
+    edge_vals = np.array(
+        [
+            0.0,
+            -0.0,
+            5.9604645e-8,   # smallest positive F16 subnormal
+            -5.9604645e-8,  # smallest negative F16 subnormal
+            1.0e-6,         # mid F16 subnormal
+            -1.0e-6,
+            6.1035156e-5,   # smallest positive F16 normal (2**-14)
+            -6.1035156e-5,
+            10.5,
+            -10.5,
+        ],
+        dtype=np.float32,
+    )
+    w_f32[0, : len(edge_vals)] = edge_vals
+    w_f16 = np.ascontiguousarray(w_f32.astype(np.float16))
+    w_f16_ref = w_f16.astype(np.float32)
+
+    for m_val in (1, 4, 7, 13):
+        x = np.ascontiguousarray(rng.standard_normal((m_val, cols)) * 0.5, dtype=np.float32)
+        y_out = np.zeros((m_val, rows), dtype=np.float32)
+        rc = int(fn_mul(1, w_f16.ctypes.data, rows, cols, x.ctypes.data, m_val, y_out.ctypes.data))
+        assert rc == 1, f"F16 try_mul_mat_f32 failed for M={m_val}: rc={rc}"
+        y_ref = (x @ w_f16_ref.T).astype(np.float32)
+        err = float(np.max(np.abs(y_out - y_ref)))
+        assert err < 1e-4, f"F16 parity mismatch M={m_val}: max_abs={err:.3e}"
+
+    # 2. NEXUS_GGML_TYPE_BF16 (30) MR=4 path across aligned & tail shapes.
+    for r_cur, c_cur in ((67, 131), (64, 128)):
+        wb_u16 = np.ascontiguousarray(_v52_f32_to_bf16_u16(rng.standard_normal((r_cur, c_cur)) * 0.25))
+        wb_ref = _v52_bf16_u16_to_f32(wb_u16)
+        for m_val in (1, 4, 7, 13):
+            x = np.ascontiguousarray(rng.standard_normal((m_val, c_cur)) * 0.5, dtype=np.float32)
+            y_out = np.zeros((m_val, r_cur), dtype=np.float32)
+            rc = int(fn_mul(30, wb_u16.ctypes.data, r_cur, c_cur, x.ctypes.data, m_val, y_out.ctypes.data))
+            assert rc == 1, f"BF16 try_mul_mat_f32 failed for ({r_cur},{c_cur}) M={m_val}: rc={rc}"
+            y_ref = (x @ wb_ref.T).astype(np.float32)
+            err = float(np.max(np.abs(y_out - y_ref)))
+            assert err < 1e-4, f"BF16 MR=4 parity mismatch ({r_cur},{c_cur}) M={m_val}: max_abs={err:.3e}"
+
+
+def test_185_v53_opencl_part44_45_and_uma_probe() -> None:
+    import hashlib
+    import re
+    import subprocess
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    ocl_txt = (repo_root / "omni_cloud" / "src" / "cloud" / "nexus_opencl_gpu.cpp").read_text(encoding="utf-8").replace("\r\n", "\n")
+    parts = re.findall(
+        r'static const char\* (kNexusOpenClKernelsPart\d+)\s*=\s*R"CL\((.*?)\)CL";',
+        ocl_txt,
+        re.S,
+    )
+    assert len(parts) == 45, f"Expected 45 OpenCL kernel parts, found {len(parts)}"
+    by_name = dict(parts)
+    for pname, pbody in parts:
+        crlf_bytes = len(pbody.replace("\n", "\r\n").encode("utf-8"))
+        assert crlf_bytes < 16380, f"{pname} CRLF-equiv size {crlf_bytes} >= 16380"
+        assert "fma(" not in pbody, f"{pname} contains forbidden fma("
+        assert "volatile __local" not in pbody, f"{pname} contains forbidden volatile __local"
+
+    expected_p2_sha = "25ed050a82118ed7048cb57a61e0c06c82d8109e232e7f41db4c882a5f6a39c0"
+    assert hashlib.sha256(by_name["kNexusOpenClKernelsPart2"].encode("utf-8")).hexdigest() == expected_p2_sha
+
+    p44, p45 = by_name["kNexusOpenClKernelsPart44"], by_name["kNexusOpenClKernelsPart45"]
+    for kn in (
+        "nx_q2_k_gemv_m1_wave64",
+        "nx_q2_k_gemv_smallm_wave64",
+        "nx_iq4_xs_gemm_db32x64_splitk",
+        "nx_q3_k_gemm_db32x64_splitk",
+        "nx_geglu_mul_f32",
+        "nx_row_argmax_f32",
+    ):
+        assert kn in p44, f"Missing Part44 kernel {kn}"
+    for kn in (
+        "nx_q4_k_gemm_prefill_64x64",
+        "nx_q6_k_gemm_prefill_64x64",
+        "nx_iq4_xs_gemm_prefill_64x64",
+        "nx_q3_k_gemm_prefill_64x64",
+        "nx_q5_k_gemm_prefill_64x64",
+        "nx_iq4_nl_gemm_prefill_64x64",
+        "nx_q2_k_gemm_prefill_64x64",
+        "nx_bf16_raw_gemm_prefill_64x64",
+    ):
+        assert kn in p45, f"Missing Part45 kernel {kn}"
+
+    c_api_txt = (repo_root / "omni_cloud" / "src" / "tools" / "nexus_cloud_c_api.cpp").read_text(encoding="utf-8")
+    assert "nexus_cloud_fill_stream_gpu_hooks_v2" in c_api_txt
+
+    worker_bin = None
+    for cand in (
+        repo_root / "omni_cloud" / "build" / "Release" / "nexus-worker.exe",
+        repo_root / "omni_cloud" / "build" / "nexus-worker.exe",
+        repo_root / "omni_cloud" / "build" / "nexus-worker",
+    ):
+        if cand.is_file():
+            worker_bin = cand
+            break
+    if worker_bin is None:
+        return
+
+    proc = subprocess.run(
+        [str(worker_bin), "--self-test"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    out = proc.stdout + "\n" + proc.stderr
+    if "opencl_v53_part44_" not in out:
+        return
+
+    assert proc.returncode == 0, f"nexus-worker --self-test failed (rc={proc.returncode}):\n{out[-2000:]}"
+    lines = out.splitlines()
+    for tag in (
+        "opencl_v53_part44_q2k_geglu_fused_v2_zero_spill",
+        "opencl_v53_part45_prefill_64x64_zero_spill",
+        "opencl_v53_uma_zerocopy_probe",
+    ):
+        matched = [ln for ln in lines if tag in ln]
+        assert matched, f"Missing self-test check {tag}"
+        line = matched[-1]
+        assert "FAIL" not in line, f"OpenCL check failed: {line}"
+        if "all_spill=" in line:
+            assert "all_spill=0" in line, f"Non-zero all_spill: {line}"
+        if "quant_spill=" in line:
+            assert "quant_spill=0" in line, f"Non-zero quant_spill: {line}"
+    acct = [ln for ln in lines if "opencl_quant_remove_accounting" in ln]
+    if acct:
+        assert "vram_after=0" in acct[-1], f"VRAM leak detected: {acct[-1]}"
+
+
+def test_186_v53_gpu_v2_hooks_reclaim_and_detach(tmp_path: pathlib.Path) -> None:
+    import ctypes
+    from nexus import native_ffi as ffi
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    core_lib = ffi._get_core_lib()
+    if core_lib is None:
+        pytest.skip("native core unavailable")
+
+    st_t = _v51_stream_ctypes()
+    cb_hooks_v1 = _v52_stream_gpu_hooks_ctype()
+    cb_hooks_v2, stats_v2_cls = _v53_stream_gpu_v2_ctypes(cb_hooks_v1)
+    fns = _v53_bind_core_v2(core_lib, cb_hooks_v1, cb_hooks_v2, stats_v2_cls, st_t)
+    if "nexus_streaming_runtime_attach_gpu_v2" not in fns or "nexus_streaming_runtime_get_gpu_stats_v2" not in fns:
+        pytest.skip("v53 attach_gpu_v2/get_gpu_stats_v2 unavailable in native binary")
+
+    gguf_p, dims = _v53_build_dense_swiglu_gguf(tmp_path / "gpu_v2_hooks.gguf", seed=53186, n_l=4)
+    v, n_l = dims["v"], dims["n_l"]
+    cfg = st_t["StreamingConfig"](
+        max_seq_len=32,
+        ring_slots=2,
+        kv_mode=0,
+        kv_codec_mode=0,
+        ram_budget_bytes=2048 * 1024,
+        kv_ram_cache_bytes=0,
+        kv_disk_dir_utf8=None,
+        pinned_hot_layers=0,
+        head_tile_rows=0,
+        enable_ngram_draft=0,
+        reserved=0,
+    )
+    rt = fns["nexus_streaming_runtime_open_gguf"](str(gguf_p).encode("utf-8"), ctypes.byref(cfg))
+    assert rt
+    try:
+        prompt = np.ascontiguousarray([2, 7, 13, 19, 25], dtype=np.int32)
+        l_cpu = np.empty((5, v), dtype=np.float32)
+        l_gpu = np.empty((5, v), dtype=np.float32)
+        assert int(fns["nexus_streaming_runtime_forward_f32"](rt, prompt.ctypes.data, 5, 1, l_cpu.ctypes.data)) == 0
+
+        gen_cpu = np.full(4, -1, dtype=np.int32)
+        n_cpu = ctypes.c_uint32(0)
+        assert int(fns["nexus_streaming_runtime_generate_wave"](rt, prompt.ctypes.data, 5, 4, None, 0, gen_cpu.ctypes.data, ctypes.byref(n_cpu))) == 0
+        assert int(n_cpu.value) == 4
+
+        state: dict[str, Any] = {
+            "slots": {},
+            "bytes": 0,
+            "max_bytes": 4 * 1024 * 1024,
+            "put_ok": 0,
+            "rem": 0,
+            "multi_calls": 0,
+            "ffn_calls": 0,
+            "argmax_calls": 0,
+            "force_nan": False,
+        }
+
+        def _put(_ctx: Any, tid: int, qt: int, raw: Any, nb: int, rows: int, cols: int) -> int:
+            if int(qt) != 0 or not raw or state["bytes"] + int(nb) > state["max_bytes"]:
+                return 0
+            arr = np.frombuffer(ctypes.string_at(raw, int(nb)), dtype=np.float32).copy().reshape(int(rows), int(cols))
+            state["slots"][int(tid)] = (arr, int(nb))
+            state["bytes"] += int(nb)
+            state["put_ok"] += 1
+            return 1
+
+        def _lin(_ctx: Any, tid: int, _qt: int, xp: Any, m_val: int, _rows: int, cols: int, yp: Any) -> int:
+            item = state["slots"].get(int(tid))
+            if item is None:
+                return 0
+            w_arr = item[0]
+            x_arr = np.frombuffer(ctypes.string_at(xp, int(m_val) * int(cols) * 4), dtype=np.float32).reshape(int(m_val), int(cols))
+            y_arr = np.ascontiguousarray(x_arr @ w_arr.T, dtype=np.float32)
+            ctypes.memmove(yp, y_arr.ctypes.data, y_arr.nbytes)
+            return 1
+
+        def _str(_ctx: Any, qt: int, raw: Any, nb: int, xp: Any, m_val: int, rows: int, cols: int, _cap: int, yp: Any) -> int:
+            if int(qt) != 0 or not raw:
+                return 0
+            w_arr = np.frombuffer(ctypes.string_at(raw, int(nb)), dtype=np.float32).reshape(int(rows), int(cols))
+            x_arr = np.frombuffer(ctypes.string_at(xp, int(m_val) * int(cols) * 4), dtype=np.float32).reshape(int(m_val), int(cols))
+            y_arr = np.ascontiguousarray(x_arr @ w_arr.T, dtype=np.float32)
+            ctypes.memmove(yp, y_arr.ctypes.data, y_arr.nbytes)
+            return 1
+
+        def _rem(_ctx: Any, tid: int) -> None:
+            item = state["slots"].pop(int(tid), None)
+            if item is not None:
+                state["bytes"] -= item[1]
+                state["rem"] += 1
+
+        def _multi(_ctx: Any, count: int, tids: Any, qtypes: Any, _rows_arr: Any, cols: int, xp: Any, m_val: int, y_ptrs: Any) -> int:
+            x_arr = np.frombuffer(ctypes.string_at(xp, int(m_val) * int(cols) * 4), dtype=np.float32).reshape(int(m_val), int(cols))
+            for i in range(int(count)):
+                if int(qtypes[i]) != 0:
+                    return 0
+                item = state["slots"].get(int(tids[i]))
+                if item is None:
+                    return 0
+                y_arr = np.ascontiguousarray(x_arr @ item[0].T, dtype=np.float32)
+                ctypes.memmove(y_ptrs[i], y_arr.ctypes.data, y_arr.nbytes)
+            state["multi_calls"] += 1
+            return 1
+
+        def _ffn(
+            _ctx: Any,
+            gate_tid: int,
+            up_tid: int,
+            down_tid: int,
+            gate_qt: int,
+            up_qt: int,
+            down_qt: int,
+            act_kind: int,
+            xp: Any,
+            m_val: int,
+            h_val: int,
+            _f_val: int,
+            yp: Any,
+        ) -> int:
+            if int(gate_qt) != 0 or int(up_qt) != 0 or int(down_qt) != 0:
+                return 0
+            ig = state["slots"].get(int(gate_tid))
+            iu = state["slots"].get(int(up_tid))
+            idn = state["slots"].get(int(down_tid))
+            if ig is None or iu is None or idn is None:
+                return 0
+            x_arr = np.frombuffer(ctypes.string_at(xp, int(m_val) * int(h_val) * 4), dtype=np.float32).reshape(int(m_val), int(h_val))
+            g = x_arr @ ig[0].T
+            u = x_arr @ iu[0].T
+            if int(act_kind) == 0:
+                mid = (g / (np.float32(1.0) + np.exp(-np.clip(g, -88.0, 88.0)))) * u
+            else:
+                gc = np.clip(g, -10.0, 10.0)
+                t = np.clip(np.float32(0.7978845608) * (gc + np.float32(0.044715) * gc * gc * gc), -10.0, 10.0)
+                mid = np.float32(0.5) * g * (np.float32(1.0) + np.tanh(t)) * u
+            y_arr = np.ascontiguousarray(mid @ idn[0].T, dtype=np.float32)
+            ctypes.memmove(yp, y_arr.ctypes.data, y_arr.nbytes)
+            state["ffn_calls"] += 1
+            return 1
+
+        def _argmax(_ctx: Any, tid: int, qt: int, xp: Any, _rows: int, cols: int, out_id: Any, out_max: Any) -> int:
+            state["argmax_calls"] += 1
+            if state["force_nan"]:
+                out_id[0] = -1
+                out_max[0] = float("nan")
+                return 1
+            if int(qt) != 0:
+                return 0
+            item = state["slots"].get(int(tid))
+            if item is None:
+                return 0
+            x_row = np.frombuffer(ctypes.string_at(xp, int(cols) * 4), dtype=np.float32)
+            logits = item[0] @ x_row
+            best = int(np.argmax(logits))
+            out_id[0] = best
+            out_max[0] = float(logits[best])
+            return 1
+
+        base_hooks = cb_hooks_v1(
+            None,
+            cb_hooks_v1._fields_[1][1](_put),
+            cb_hooks_v1._fields_[2][1](_lin),
+            cb_hooks_v1._fields_[3][1](_str),
+            cb_hooks_v1._fields_[4][1](_rem),
+            4 * 1024 * 1024,
+            512 * 1024,
+        )
+        zero_fn_t = cb_hooks_v2._fields_[6][1]
+        hooks_v2 = cb_hooks_v2(
+            base_hooks,
+            cb_hooks_v2._fields_[1][1](_multi),
+            cb_hooks_v2._fields_[2][1](_ffn),
+            cb_hooks_v2._fields_[3][1](_argmax),
+            0,
+            0,
+            zero_fn_t(),
+        )
+
+        assert int(fns["nexus_streaming_runtime_attach_gpu_v2"](rt, ctypes.byref(hooks_v2))) == 0
+        gs = stats_v2_cls()
+        assert int(fns["nexus_streaming_runtime_get_gpu_stats_v2"](rt, ctypes.byref(gs))) == 0
+        assert int(gs.vram_layers) == n_l
+        assert int(gs.ram_reclaimed_bytes) > 0
+        assert int(gs.promoted_layers) > 0
+
+        ss = st_t["StreamingStats"]()
+        assert int(fns["nexus_streaming_runtime_get_stats"](rt, ctypes.byref(ss))) == 0
+        assert int(ss.ram_bytes_current) <= int(ss.ram_budget_bytes)
+        assert int(ss.ram_bytes_peak) <= int(ss.ram_budget_bytes)
+
+        fns["nexus_streaming_runtime_reset"](rt)
+        assert int(fns["nexus_streaming_runtime_forward_f32"](rt, prompt.ctypes.data, 5, 1, l_gpu.ctypes.data)) == 0
+        assert float(np.max(np.abs(l_cpu - l_gpu))) < 1e-4
+        assert state["multi_calls"] == n_l and state["ffn_calls"] == n_l
+        assert int(fns["nexus_streaming_runtime_get_gpu_stats_v2"](rt, ctypes.byref(gs))) == 0
+        assert int(gs.fused_gpu_calls) > 0 and int(gs.fused_projections_saved) > 0
+
+        gen_gpu = np.full(4, -1, dtype=np.int32)
+        n_gpu = ctypes.c_uint32(0)
+        assert int(fns["nexus_streaming_runtime_generate_wave"](rt, prompt.ctypes.data, 5, 4, None, 0, gen_gpu.ctypes.data, ctypes.byref(n_gpu))) == 0
+        assert int(n_gpu.value) == 4 and np.array_equal(gen_gpu, gen_cpu)
+        assert int(fns["nexus_streaming_runtime_get_gpu_stats_v2"](rt, ctypes.byref(gs))) == 0
+        assert int(gs.gpu_argmax_calls) == 4
+
+        state["force_nan"] = True
+        prev_ok = int(gs.gpu_argmax_calls)
+        prev_cb = state["argmax_calls"]
+        gen_nan = np.full(4, -1, dtype=np.int32)
+        n_nan = ctypes.c_uint32(0)
+        assert int(fns["nexus_streaming_runtime_generate_wave"](rt, prompt.ctypes.data, 5, 4, None, 0, gen_nan.ctypes.data, ctypes.byref(n_nan))) == 0
+        assert int(n_nan.value) == 4 and np.array_equal(gen_nan, gen_cpu)
+        assert int(fns["nexus_streaming_runtime_get_gpu_stats_v2"](rt, ctypes.byref(gs))) == 0
+        assert int(gs.gpu_argmax_calls) == prev_ok and state["argmax_calls"] > prev_cb
+        state["force_nan"] = False
+
+        assert int(fns["nexus_streaming_runtime_attach_gpu_v2"](rt, None)) == 0
+        assert len(state["slots"]) == 0 and state["bytes"] == 0 and state["put_ok"] == state["rem"]
+        l_post = np.empty((5, v), dtype=np.float32)
+        fns["nexus_streaming_runtime_reset"](rt)
+        assert int(fns["nexus_streaming_runtime_forward_f32"](rt, prompt.ctypes.data, 5, 1, l_post.ctypes.data)) == 0
+        assert float(np.max(np.abs(l_cpu - l_post))) < 1e-5
+    finally:
+        fns["nexus_streaming_runtime_destroy"](rt)
+
+
+def test_187_v53_uma_zerocopy_and_adaptive_router(tmp_path: pathlib.Path) -> None:
+    import ctypes
+    from nexus import native_ffi as ffi
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    core_lib = ffi._get_core_lib()
+    if core_lib is None:
+        pytest.skip("native core unavailable")
+
+    st_t = _v51_stream_ctypes()
+    cb_hooks_v1 = _v52_stream_gpu_hooks_ctype()
+    cb_hooks_v2, stats_v2_cls = _v53_stream_gpu_v2_ctypes(cb_hooks_v1)
+    fns = _v53_bind_core_v2(core_lib, cb_hooks_v1, cb_hooks_v2, stats_v2_cls, st_t)
+    if "nexus_streaming_runtime_attach_gpu_v2" not in fns or "nexus_streaming_runtime_get_gpu_stats_v2" not in fns:
+        pytest.skip("v53 attach_gpu_v2/get_gpu_stats_v2 unavailable in native binary")
+
+    gguf_p, dims = _v53_build_dense_swiglu_gguf(tmp_path / "uma_zc_v53.gguf", seed=53187, n_l=4)
+    v = dims["v"]
+    cfg = st_t["StreamingConfig"](
+        max_seq_len=32,
+        ring_slots=2,
+        kv_mode=0,
+        kv_codec_mode=0,
+        ram_budget_bytes=8 * 1024 * 1024,
+        kv_ram_cache_bytes=0,
+        kv_disk_dir_utf8=None,
+        pinned_hot_layers=0,
+        head_tile_rows=0,
+        enable_ngram_draft=0,
+        reserved=0,
+    )
+    rt = fns["nexus_streaming_runtime_open_gguf"](str(gguf_p).encode("utf-8"), ctypes.byref(cfg))
+    assert rt
+    try:
+        p1 = np.ascontiguousarray([5], dtype=np.int32)
+        p4 = np.ascontiguousarray([2, 7, 13, 19], dtype=np.int32)
+        cpu_m1 = np.empty((1, v), dtype=np.float32)
+        cpu_m4 = np.empty((4, v), dtype=np.float32)
+        assert int(fns["nexus_streaming_runtime_forward_f32"](rt, p1.ctypes.data, 1, 1, cpu_m1.ctypes.data)) == 0
+        fns["nexus_streaming_runtime_reset"](rt)
+        assert int(fns["nexus_streaming_runtime_forward_f32"](rt, p4.ctypes.data, 4, 1, cpu_m4.ctypes.data)) == 0
+
+        state: dict[str, Any] = {"slots": {}, "copy_puts": 0, "zc_puts": 0, "rem": 0}
+
+        def _view_w(tid: int) -> np.ndarray | None:
+            item = state["slots"].get(int(tid))
+            if item is None:
+                return None
+            ptr, nb, rows, cols = item
+            return np.frombuffer(ctypes.string_at(ptr, nb), dtype=np.float32).reshape(rows, cols)
+
+        def _put_forbidden(*_args: Any) -> int:
+            state["copy_puts"] += 1
+            return 0
+
+        def _put_zc(_ctx: Any, tid: int, qt: int, host_ptr: Any, nb: int, rows: int, cols: int) -> int:
+            if int(qt) != 0 or not host_ptr:
+                return 0
+            state["slots"][int(tid)] = (int(host_ptr), int(nb), int(rows), int(cols))
+            state["zc_puts"] += 1
+            return 1
+
+        def _lin(_ctx: Any, tid: int, _qt: int, xp: Any, m_val: int, _rows: int, cols: int, yp: Any) -> int:
+            w_arr = _view_w(tid)
+            if w_arr is None:
+                return 0
+            x_arr = np.frombuffer(ctypes.string_at(xp, int(m_val) * int(cols) * 4), dtype=np.float32).reshape(int(m_val), int(cols))
+            y_arr = np.ascontiguousarray(x_arr @ w_arr.T, dtype=np.float32)
+            ctypes.memmove(yp, y_arr.ctypes.data, y_arr.nbytes)
+            return 1
+
+        def _str(*_args: Any) -> int:
+            return 0
+
+        def _rem(_ctx: Any, tid: int) -> None:
+            if state["slots"].pop(int(tid), None) is not None:
+                state["rem"] += 1
+
+        def _multi(_ctx: Any, count: int, tids: Any, qtypes: Any, _rows_arr: Any, cols: int, xp: Any, m_val: int, y_ptrs: Any) -> int:
+            x_arr = np.frombuffer(ctypes.string_at(xp, int(m_val) * int(cols) * 4), dtype=np.float32).reshape(int(m_val), int(cols))
+            for i in range(int(count)):
+                if int(qtypes[i]) != 0:
+                    return 0
+                w_arr = _view_w(int(tids[i]))
+                if w_arr is None:
+                    return 0
+                y_arr = np.ascontiguousarray(x_arr @ w_arr.T, dtype=np.float32)
+                ctypes.memmove(y_ptrs[i], y_arr.ctypes.data, y_arr.nbytes)
+            return 1
+
+        def _ffn(
+            _ctx: Any,
+            gate_tid: int,
+            up_tid: int,
+            down_tid: int,
+            gate_qt: int,
+            up_qt: int,
+            down_qt: int,
+            act_kind: int,
+            xp: Any,
+            m_val: int,
+            h_val: int,
+            _f_val: int,
+            yp: Any,
+        ) -> int:
+            if int(gate_qt) != 0 or int(up_qt) != 0 or int(down_qt) != 0:
+                return 0
+            wg = _view_w(gate_tid)
+            wu = _view_w(up_tid)
+            wd = _view_w(down_tid)
+            if wg is None or wu is None or wd is None:
+                return 0
+            x_arr = np.frombuffer(ctypes.string_at(xp, int(m_val) * int(h_val) * 4), dtype=np.float32).reshape(int(m_val), int(h_val))
+            g = x_arr @ wg.T
+            u = x_arr @ wu.T
+            if int(act_kind) == 0:
+                mid = (g / (np.float32(1.0) + np.exp(-np.clip(g, -88.0, 88.0)))) * u
+            else:
+                return 0
+            y_arr = np.ascontiguousarray(mid @ wd.T, dtype=np.float32)
+            ctypes.memmove(yp, y_arr.ctypes.data, y_arr.nbytes)
+            return 1
+
+        base_hooks = cb_hooks_v1(
+            None,
+            cb_hooks_v1._fields_[1][1](_put_forbidden),
+            cb_hooks_v1._fields_[2][1](_lin),
+            cb_hooks_v1._fields_[3][1](_str),
+            cb_hooks_v1._fields_[4][1](_rem),
+            8 * 1024 * 1024,
+            0,
+        )
+        arg_fn_t = cb_hooks_v2._fields_[3][1]
+        hooks_uma = cb_hooks_v2(
+            base_hooks,
+            cb_hooks_v2._fields_[1][1](_multi),
+            cb_hooks_v2._fields_[2][1](_ffn),
+            arg_fn_t(),
+            3,  # NEXUS_STREAM_GPU_FLAG_UNIFIED_MEMORY | NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR
+            4,  # min_gpu_m = 4
+            cb_hooks_v2._fields_[6][1](_put_zc),
+        )
+
+        assert int(fns["nexus_streaming_runtime_attach_gpu_v2"](rt, ctypes.byref(hooks_uma))) == 0
+        gs = stats_v2_cls()
+        assert int(fns["nexus_streaming_runtime_get_gpu_stats_v2"](rt, ctypes.byref(gs))) == 0
+        assert state["copy_puts"] == 0
+        assert state["zc_puts"] > 0
+        assert int(gs.zero_copy_bytes) > 0
+        assert int(gs.vram_bytes_used) == 0
+
+        # M=1 must route to CPU under min_gpu_m=4.
+        uma_m1 = np.empty((1, v), dtype=np.float32)
+        fns["nexus_streaming_runtime_reset"](rt)
+        assert int(fns["nexus_streaming_runtime_forward_f32"](rt, p1.ctypes.data, 1, 1, uma_m1.ctypes.data)) == 0
+        assert float(np.max(np.abs(cpu_m1 - uma_m1))) < 1e-4
+        assert int(fns["nexus_streaming_runtime_get_gpu_stats_v2"](rt, ctypes.byref(gs))) == 0
+        assert int(gs.uma_cpu_routed_calls) > 0
+        assert int(gs.gpu_calls) == 0
+
+        # M=4 must route to GPU under min_gpu_m=4.
+        uma_m4 = np.empty((4, v), dtype=np.float32)
+        fns["nexus_streaming_runtime_reset"](rt)
+        assert int(fns["nexus_streaming_runtime_forward_f32"](rt, p4.ctypes.data, 4, 1, uma_m4.ctypes.data)) == 0
+        assert float(np.max(np.abs(cpu_m4 - uma_m4))) < 1e-4
+        assert int(fns["nexus_streaming_runtime_get_gpu_stats_v2"](rt, ctypes.byref(gs))) == 0
+        assert int(gs.gpu_calls) > 0
+
+        assert int(fns["nexus_streaming_runtime_attach_gpu_v2"](rt, None)) == 0
+        assert len(state["slots"]) == 0 and state["zc_puts"] == state["rem"]
+    finally:
+        fns["nexus_streaming_runtime_destroy"](rt)
+
+
+def test_188_v53_chunked_prefill_embeds_and_nxss0001_snapshot(tmp_path: pathlib.Path) -> None:
+    import ctypes
+    from nexus import native_ffi as ffi
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    core_lib = ffi._get_core_lib()
+    if core_lib is None:
+        pytest.skip("native core unavailable")
+
+    st_t = _v51_stream_ctypes()
+    cb_hooks_v1 = _v52_stream_gpu_hooks_ctype()
+    cb_hooks_v2, stats_v2_cls = _v53_stream_gpu_v2_ctypes(cb_hooks_v1)
+    fns = _v53_bind_core_v2(core_lib, cb_hooks_v1, cb_hooks_v2, stats_v2_cls, st_t)
+    req_fns = (
+        "nexus_streaming_runtime_prefill_chunk_f32",
+        "nexus_streaming_runtime_embed_tokens_f32",
+        "nexus_streaming_runtime_forward_embeds_last_f32",
+        "nexus_streaming_runtime_save_state_file",
+        "nexus_streaming_runtime_load_state_file",
+    )
+    if any(name not in fns for name in req_fns):
+        pytest.skip("v53 chunked/embeds/snapshot symbols unavailable in native binary")
+
+    gguf_p, dims = _v53_build_dense_swiglu_gguf(tmp_path / "prefill_snap_v53.gguf", seed=53188, n_l=4)
+    v, h = dims["v"], dims["h"]
+    cfg = st_t["StreamingConfig"](
+        max_seq_len=32,
+        ring_slots=2,
+        kv_mode=0,
+        kv_codec_mode=0,
+        ram_budget_bytes=4 * 1024 * 1024,
+        kv_ram_cache_bytes=0,
+        kv_disk_dir_utf8=None,
+        pinned_hot_layers=0,
+        head_tile_rows=0,
+        enable_ngram_draft=0,
+        reserved=0,
+    )
+    rt = fns["nexus_streaming_runtime_open_gguf"](str(gguf_p).encode("utf-8"), ctypes.byref(cfg))
+    assert rt
+    try:
+        prompt = np.ascontiguousarray([2, 7, 13, 19, 25, 31], dtype=np.int32)
+        full_cpu = np.empty((6, v), dtype=np.float32)
+        assert int(fns["nexus_streaming_runtime_forward_f32"](rt, prompt.ctypes.data, 6, 1, full_cpu.ctypes.data)) == 0
+        last_ref = full_cpu[-1].copy()
+
+        # 1. Chunked prefill: NULL intermediate logits + final logits.
+        fns["nexus_streaming_runtime_reset"](rt)
+        p0 = np.ascontiguousarray(prompt[:2])
+        p1 = np.ascontiguousarray(prompt[2:4])
+        p2 = np.ascontiguousarray(prompt[4:])
+        last_chunk = np.empty(v, dtype=np.float32)
+        assert int(fns["nexus_streaming_runtime_prefill_chunk_f32"](rt, p0.ctypes.data, 2, 0, 1, None)) == 0
+        assert int(fns["nexus_streaming_runtime_prefill_chunk_f32"](rt, p1.ctypes.data, 2, 2, 1, None)) == 0
+        assert int(fns["nexus_streaming_runtime_prefill_chunk_f32"](rt, p2.ctypes.data, 2, 4, 1, last_chunk.ctypes.data)) == 0
+        assert float(np.max(np.abs(last_chunk - last_ref))) < 1e-5
+
+        # 2. embed_tokens_f32 + forward_embeds_last_f32 (chunked with NULL intermediate logits).
+        fns["nexus_streaming_runtime_reset"](rt)
+        embeds = np.empty((6, h), dtype=np.float32)
+        assert int(fns["nexus_streaming_runtime_embed_tokens_f32"](rt, prompt.ctypes.data, 6, embeds.ctypes.data)) == 0
+        assert np.all(np.isfinite(embeds))
+        e0 = np.ascontiguousarray(embeds[:3])
+        e1 = np.ascontiguousarray(embeds[3:])
+        last_emb = np.empty(v, dtype=np.float32)
+        assert int(fns["nexus_streaming_runtime_forward_embeds_last_f32"](rt, e0.ctypes.data, 3, 0, 1, None)) == 0
+        assert int(fns["nexus_streaming_runtime_forward_embeds_last_f32"](rt, e1.ctypes.data, 3, 3, 1, last_emb.ctypes.data)) == 0
+        assert float(np.max(np.abs(last_emb - last_ref))) < 1e-5
+
+        # 3. NXSS0001 binary snapshot save + reset + load parity + tampered CRC rejection.
+        snap_path = tmp_path / "prefix_state.nxss"
+        bad_snap_path = tmp_path / "prefix_state_bad.nxss"
+        fns["nexus_streaming_runtime_reset"](rt)
+        pref4 = np.ascontiguousarray(prompt[:4])
+        assert int(fns["nexus_streaming_runtime_prefill_chunk_f32"](rt, pref4.ctypes.data, 4, 0, 1, None)) == 0
+        assert int(fns["nexus_streaming_runtime_save_state_file"](rt, str(snap_path).encode("utf-8"))) == 0
+        raw_snap = bytearray(snap_path.read_bytes())
+        assert raw_snap[:8] == b"NXSS0001"
+
+        cont_ref = np.empty(v, dtype=np.float32)
+        assert int(fns["nexus_streaming_runtime_prefill_chunk_f32"](rt, p2.ctypes.data, 2, 4, 1, cont_ref.ctypes.data)) == 0
+
+        fns["nexus_streaming_runtime_reset"](rt)
+        assert int(fns["nexus_streaming_runtime_load_state_file"](rt, str(snap_path).encode("utf-8"))) == 0
+        cont_loaded = np.empty(v, dtype=np.float32)
+        assert int(fns["nexus_streaming_runtime_prefill_chunk_f32"](rt, p2.ctypes.data, 2, 4, 1, cont_loaded.ctypes.data)) == 0
+        assert float(np.max(np.abs(cont_loaded - cont_ref))) < 1e-5
+
+        assert len(raw_snap) > 68
+        raw_snap[68] ^= 0x01
+        bad_snap_path.write_bytes(bytes(raw_snap))
+        assert int(fns["nexus_streaming_runtime_load_state_file"](rt, str(bad_snap_path).encode("utf-8"))) != 0
+    finally:
+        fns["nexus_streaming_runtime_destroy"](rt)
+
+
+def test_189_v53_native_streaming_backend_and_server(tmp_path: pathlib.Path) -> None:
+    import asyncio
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from nexus import native_ffi as ffi
+    from nexus.api.server import create_app
+    from nexus.core.native_backend import NativeStreamingBackend
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+
+    gguf_p, _ = _v53_build_dense_swiglu_gguf(
+        tmp_path / "backend_v53.gguf",
+        seed=53189,
+        n_l=2,
+        with_tokenizer=True,
+    )
+    backend = NativeStreamingBackend(gguf_p, max_seq_len=32, ram_budget_mb=4, use_gpu="off")
+    try:
+        msgs = [{"role": "user", "content": "hello world nexus"}]
+
+        async def _run() -> tuple[Any, list[str]]:
+            out = await backend.generate_chat(msgs, max_tokens=4, temperature=0.0)
+            cks: list[str] = []
+            async for ck in backend.generate_stream(msgs, max_tokens=4, temperature=0.0):
+                cks.append(ck)
+            return out, cks
+
+        out1, chunks = asyncio.run(_run())
+        assert isinstance(out1, (str, dict))
+        assert len(chunks) > 0
+
+        st = backend.stats()
+        assert isinstance(st, dict)
+        pv = st.get("prefix_vault") if isinstance(st.get("prefix_vault"), dict) else {}
+        prefix_val = int(
+            st.get("prefix_hits", st.get("prefix_cache_hits", st.get("kv_prefix_hits", st.get("live_hits", pv.get("tier0_live_hits", 0)))))
+        )
+        assert prefix_val >= 1, f"Expected live prefix hit >= 1, got {st}"
+
+        app = create_app(backend=backend)
+        client = TestClient(app)
+        r_stats = client.get("/v1/nexus/stats")
+        assert r_stats.status_code == 200
+        body = r_stats.json()
+        body_dump = json.dumps(body).lower()
+        for token in ("fused_gpu_calls", "zero_copy_bytes", "uma_cpu_routed_calls", "moe_hot_cache_hits"):
+            assert token in body_dump, f"Missing V2/UMA/MoE field '{token}' in /v1/nexus/stats"
+
+        r_metrics = client.get("/metrics")
+        assert r_metrics.status_code == 200
+        m_txt = r_metrics.text.lower()
+        for token in ("gpu", "uma", "moe"):
+            assert token in m_txt, f"Missing '{token}' metric in /metrics"
+    finally:
+        backend.close()
+
+
+def test_190_v53_refutation_16proof_and_studio_hygiene() -> None:
+    import ast
+    from nexus.ui import render_studio_html, run_refutation_suite
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+
+    # 1. 16-Proof Refutation Lab execution.
+    res = run_refutation_suite(seed=46, quick=True)
+    assert isinstance(res, dict)
+    proofs = res.get("proofs")
+    assert isinstance(proofs, dict) and len(proofs) == 16, f"Expected 16 proofs, got {len(proofs) if isinstance(proofs, dict) else type(proofs)}"
+    assert int(res.get("num_proofs", len(proofs))) == 16
+    assert bool(res.get("all_passed", False)) is True
+    for pid, pdata in proofs.items():
+        assert bool(pdata.get("passed", pdata.get("ok", False))) is True, f"Proof failed: {pid} -> {pdata}"
+        if "bit_flips" in pdata:
+            assert int(pdata["bit_flips"]) == 0, f"Bit flips detected in {pid}: {pdata['bit_flips']}"
+        metrics = pdata.get("metrics")
+        if isinstance(metrics, dict) and "bit_flips" in metrics:
+            assert int(metrics["bit_flips"]) == 0, f"Bit flips detected in {pid}.metrics: {metrics['bit_flips']}"
+
+    # 2. AST zero-sleep check on bench_universal_v53.py and refutation.py.
+    def _assert_zero_sleep_file(py_path: pathlib.Path, prefix: str) -> int:
+        assert py_path.is_file(), f"Missing {py_path}"
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        top_fns = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        entries = [nm for nm in top_fns if (not prefix or nm.startswith(prefix))]
+        assert entries, f"No entry functions found in {py_path}"
+        for entry in entries:
+            seen: set[str] = set()
+            stack = [entry]
+            while stack:
+                cur = stack.pop()
+                if cur in seen or cur not in top_fns:
+                    continue
+                seen.add(cur)
+                for node in ast.walk(top_fns[cur]):
+                    if isinstance(node, ast.Call):
+                        callee = node.func
+                        if isinstance(callee, ast.Attribute) and callee.attr == "sleep":
+                            raise AssertionError(f"sleep() detected in {py_path}:{cur}:L{node.lineno}")
+                        if isinstance(callee, ast.Name):
+                            if callee.id == "sleep":
+                                raise AssertionError(f"sleep() detected in {py_path}:{cur}:L{node.lineno}")
+                            if callee.id in top_fns and callee.id not in seen:
+                                stack.append(callee.id)
+        return len(entries)
+
+    assert _assert_zero_sleep_file(repo_root / "bench" / "bench_universal_v53.py", "bench_") >= 1
+    assert _assert_zero_sleep_file(repo_root / "nexus" / "ui" / "refutation.py", "") >= 1
+
+    # 3. Studio UI hygiene: v53.0 HYPERION, 16-Proof, zero innerHTML, zero external URLs.
+    html_doc = render_studio_html(version="53.0.0", codename="HYPERION", model_name="nexus-test", auth_enabled=False)
+    assert "v53.0 HYPERION" in html_doc or "v53.0.0 HYPERION" in html_doc
+    assert "16-Proof" in html_doc
+    assert "innerHTML" not in html_doc
+    html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
+    assert "http://" not in html_no_svg and "https://" not in html_no_svg
+
+
+def test_191_v53_instant_recall_prefix_radix_vault_and_rewind(tmp_path: pathlib.Path) -> None:
+    import ctypes
+    from nexus import native_ffi as ffi
+    from nexus.core.prefix_vault import HierarchicalDocumentMemory, PrefixRadixStateVault
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    core_lib = ffi._get_core_lib()
+    if core_lib is None:
+        pytest.skip("native core unavailable")
+
+    st_t = _v51_stream_ctypes()
+    cb_hooks_v1 = _v52_stream_gpu_hooks_ctype()
+    cb_hooks_v2, stats_v2_cls = _v53_stream_gpu_v2_ctypes(cb_hooks_v1)
+    fns = _v53_bind_core_v2(core_lib, cb_hooks_v1, cb_hooks_v2, stats_v2_cls, st_t)
+    c_save_mem = (
+        ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64))(
+            ("nexus_streaming_runtime_save_state_mem", core_lib)
+        )
+        if getattr(core_lib, "nexus_streaming_runtime_save_state_mem", None) is not None
+        else None
+    )
+    c_load_mem = (
+        ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64)(
+            ("nexus_streaming_runtime_load_state_mem", core_lib)
+        )
+        if getattr(core_lib, "nexus_streaming_runtime_load_state_mem", None) is not None
+        else None
+    )
+    c_rewind = (
+        ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32)(
+            ("nexus_streaming_runtime_rewind_to_pos", core_lib)
+        )
+        if getattr(core_lib, "nexus_streaming_runtime_rewind_to_pos", None) is not None
+        else None
+    )
+    if c_save_mem is None or c_load_mem is None or c_rewind is None:
+        pytest.skip("v53 instant recall symbols unavailable in native binary")
+
+    # 1. Dense FP32 KV: save_state_mem, load_state_mem, CRC rejection, rewind_to_pos == 1 parity.
+    dense_p, dims = _v53_build_dense_swiglu_gguf(tmp_path / "ir_dense.gguf", seed=53191, n_l=2)
+    v = dims["v"]
+    cfg = st_t["StreamingConfig"](
+        max_seq_len=64,
+        ring_slots=2,
+        kv_mode=0,
+        kv_codec_mode=0,
+        ram_budget_bytes=4 * 1024 * 1024,
+        kv_ram_cache_bytes=0,
+        kv_disk_dir_utf8=None,
+        pinned_hot_layers=0,
+        head_tile_rows=0,
+        enable_ngram_draft=0,
+        reserved=0,
+    )
+    rt = fns["nexus_streaming_runtime_open_gguf"](str(dense_p).encode("utf-8"), ctypes.byref(cfg))
+    assert rt
+    try:
+        pref = np.ascontiguousarray([2, 7, 13, 19], dtype=np.int32)
+        t_a = np.ascontiguousarray([5], dtype=np.int32)
+        t_b = np.ascontiguousarray([11], dtype=np.int32)
+        ref_a = np.empty(v, dtype=np.float32)
+        ref_b = np.empty(v, dtype=np.float32)
+        out_mem = np.empty(v, dtype=np.float32)
+        out_rw = np.empty(v, dtype=np.float32)
+
+        assert int(fns["nexus_streaming_runtime_prefill_chunk_f32"](rt, pref.ctypes.data, 4, 0, 1, None)) == 0
+        mem_sz = ctypes.c_uint64(0)
+        assert int(c_save_mem(rt, None, 0, ctypes.byref(mem_sz))) in (0, -2)
+        assert int(mem_sz.value) > 64
+        buf = (ctypes.c_uint8 * int(mem_sz.value))()
+        written = ctypes.c_uint64(0)
+        assert int(c_save_mem(rt, buf, int(mem_sz.value), ctypes.byref(written))) == 0
+        raw_blob = bytes(buf[: int(written.value)])
+        assert raw_blob[:8] == b"NXSS0001"
+
+        assert int(fns["nexus_streaming_runtime_forward_last_f32"](rt, t_a.ctypes.data, 1, 4, ref_a.ctypes.data)) == 0
+        assert int(c_rewind(rt, 4)) == 1
+        assert int(fns["nexus_streaming_runtime_forward_last_f32"](rt, t_b.ctypes.data, 1, 4, out_rw.ctypes.data)) == 0
+
+        fns["nexus_streaming_runtime_reset"](rt)
+        assert int(fns["nexus_streaming_runtime_prefill_chunk_f32"](rt, pref.ctypes.data, 4, 0, 1, None)) == 0
+        assert int(fns["nexus_streaming_runtime_forward_last_f32"](rt, t_b.ctypes.data, 1, 4, ref_b.ctypes.data)) == 0
+        assert float(np.max(np.abs(out_rw - ref_b))) < 1e-5
+
+        fns["nexus_streaming_runtime_reset"](rt)
+        assert int(c_load_mem(rt, buf, int(written.value))) == 0
+        assert int(fns["nexus_streaming_runtime_forward_last_f32"](rt, t_a.ctypes.data, 1, 4, out_mem.ctypes.data)) == 0
+        assert float(np.max(np.abs(out_mem - ref_a))) < 1e-5
+
+        bad_blob = bytearray(raw_blob)
+        bad_blob[-1] ^= 0x5A
+        bad_buf = (ctypes.c_uint8 * len(bad_blob)).from_buffer_copy(bytes(bad_blob))
+        assert int(c_load_mem(rt, bad_buf, len(bad_blob))) != 0
+    finally:
+        fns["nexus_streaming_runtime_destroy"](rt)
+
+    # 2. DeltaNet-SSM runtime: rewind_to_pos MUST return 0 cleanly.
+    rng = np.random.default_rng(531912)
+    h, inter, nh, nkv, hd = 64, 96, 2, 1, 32
+    cw, nqk, nv, dk, dv = 4, 2, 4, 16, 16
+    inner = nv * dv
+    cdim = 2 * nqk * dk + inner
+    qdim, kvdim = nh * hd, nkv * hd
+    ssm_tensors: list[tuple[str, list[int], int, bytes]] = []
+
+    def _sf32(name: str, dims_l: list[int], arr: np.ndarray) -> None:
+        ssm_tensors.append((name, dims_l, 0, np.ascontiguousarray(arr, dtype=np.float32).tobytes()))
+
+    _sf32("token_embd.weight", [h, v], rng.standard_normal((v, h)) * 0.1)
+    _sf32("output_norm.weight", [h], np.ones(h, dtype=np.float32))
+    _sf32("output.weight", [h, v], rng.standard_normal((v, h)) * 0.1)
+    _sf32("blk.0.attn_norm.weight", [h], np.ones(h, dtype=np.float32))
+    _sf32("blk.0.post_attention_norm.weight", [h], np.ones(h, dtype=np.float32))
+    _sf32("blk.0.attn_qkv.weight", [h, cdim], rng.standard_normal((cdim, h)) * 0.08)
+    _sf32("blk.0.attn_gate.weight", [h, inner], rng.standard_normal((inner, h)) * 0.08)
+    _sf32("blk.0.ssm_alpha.weight", [h, nv], rng.standard_normal((nv, h)) * 0.1)
+    _sf32("blk.0.ssm_beta.weight", [h, nv], rng.standard_normal((nv, h)) * 0.1)
+    _sf32("blk.0.ssm_a", [nv], np.array([-0.2, -0.5, -0.8, -1.2], dtype=np.float32))
+    _sf32("blk.0.ssm_dt.bias", [nv], np.array([0.1, -0.1, 0.2, 0.0], dtype=np.float32))
+    _sf32("blk.0.ssm_conv1d.weight", [cw, cdim], rng.standard_normal((cdim, cw)) * 0.2)
+    _sf32("blk.0.ssm_norm.weight", [dv], np.ones(dv, dtype=np.float32))
+    _sf32("blk.0.ssm_out.weight", [inner, h], rng.standard_normal((h, inner)) * 0.08)
+    _sf32("blk.0.ffn_gate.weight", [h, inter], rng.standard_normal((inter, h)) * 0.08)
+    _sf32("blk.0.ffn_up.weight", [h, inter], rng.standard_normal((inter, h)) * 0.08)
+    _sf32("blk.0.ffn_down.weight", [inter, h], rng.standard_normal((h, inter)) * 0.08)
+    _sf32("blk.1.attn_norm.weight", [h], np.ones(h, dtype=np.float32))
+    _sf32("blk.1.post_attention_norm.weight", [h], np.ones(h, dtype=np.float32))
+    _sf32("blk.1.attn_q.weight", [h, 2 * qdim], rng.standard_normal((2 * qdim, h)) * 0.08)
+    _sf32("blk.1.attn_k.weight", [h, kvdim], rng.standard_normal((kvdim, h)) * 0.08)
+    _sf32("blk.1.attn_v.weight", [h, kvdim], rng.standard_normal((kvdim, h)) * 0.08)
+    _sf32("blk.1.attn_q_norm.weight", [hd], np.ones(hd, dtype=np.float32))
+    _sf32("blk.1.attn_k_norm.weight", [hd], np.ones(hd, dtype=np.float32))
+    _sf32("blk.1.attn_output.weight", [qdim, h], rng.standard_normal((h, qdim)) * 0.08)
+    _sf32("blk.1.ffn_gate.weight", [h, inter], rng.standard_normal((inter, h)) * 0.08)
+    _sf32("blk.1.ffn_up.weight", [h, inter], rng.standard_normal((inter, h)) * 0.08)
+    _sf32("blk.1.ffn_down.weight", [inter, h], rng.standard_normal((h, inter)) * 0.08)
+    ssm_kvs = [
+        ("general.architecture", 8, "hybrid_ssm"),
+        ("hybrid_ssm.block_count", 4, 2),
+        ("hybrid_ssm.full_attention_interval", 4, 2),
+        ("hybrid_ssm.attention.head_count", 4, nh),
+        ("hybrid_ssm.attention.head_count_kv", 4, nkv),
+        ("hybrid_ssm.attention.key_length", 4, hd),
+        ("hybrid_ssm.attention.value_length", 4, hd),
+        ("hybrid_ssm.feed_forward_length", 4, inter),
+        ("hybrid_ssm.rope.dimension_count", 4, hd // 2),
+        ("hybrid_ssm.rope.freq_base", 6, 10000.0),
+        ("hybrid_ssm.attention.layer_norm_rms_epsilon", 6, 1e-5),
+        ("hybrid_ssm.ssm.conv_kernel", 4, cw),
+        ("hybrid_ssm.ssm.group_count", 4, nqk),
+        ("hybrid_ssm.ssm.inner_size", 4, inner),
+        ("hybrid_ssm.ssm.state_size", 4, dk),
+        ("hybrid_ssm.ssm.time_step_rank", 4, nv),
+    ]
+    ssm_p = tmp_path / "ir_ssm.gguf"
+    _v51_write_gguf_v3(ssm_p, ssm_tensors, ssm_kvs)
+    rt_ssm = fns["nexus_streaming_runtime_open_gguf"](str(ssm_p).encode("utf-8"), ctypes.byref(cfg))
+    assert rt_ssm
+    try:
+        pref_s = np.ascontiguousarray([1, 3, 5, 7], dtype=np.int32)
+        assert int(fns["nexus_streaming_runtime_prefill_chunk_f32"](rt_ssm, pref_s.ctypes.data, 4, 0, 1, None)) == 0
+        assert int(c_rewind(rt_ssm, 2)) == 0
+    finally:
+        fns["nexus_streaming_runtime_destroy"](rt_ssm)
+
+    # 3. PrefixRadixStateVault (L1 RAM + L2 disk promotion + exact token verification).
+    vdir = tmp_path / "radix_vault"
+    vault = PrefixRadixStateVault(disk_dir=vdir)
+    assert vault.put_snapshot([10, 20, 30, 40], raw_blob)
+    m1, t1, p1 = vault.lookup_longest_prefix([10, 20, 30, 40, 99])
+    assert m1 == 4 and t1 == "tier1_ram" and p1 == raw_blob
+    m_miss, t_miss, p_miss = vault.lookup_longest_prefix([10, 20, 30, 41, 99])
+    assert m_miss == 0 and t_miss == "miss" and p_miss is None
+    # Reload fresh instance backed by the same disk dir to verify Tier-2 L2 promotion.
+    vault2 = PrefixRadixStateVault(disk_dir=vdir)
+    m2, t2, p2 = vault2.lookup_longest_prefix([10, 20, 30, 40, 77])
+    assert m2 == 4 and t2 == "tier2_disk" and isinstance(p2, pathlib.Path) and p2.read_bytes() == raw_blob
+    vault2.record_restore(t2, m2, 0.5)
+    vst2 = vault2.stats()
+    assert int(vst2.get("tier2_disk_hits", 0)) >= 1
+
+    # 4. HierarchicalDocumentMemory (index_document + recall < 5 ms).
+    doc_mem = HierarchicalDocumentMemory()
+    doc_mem.index_document("doc-alpha", "Paged virtual memory maps virtual pages to physical frames efficiently.")
+    doc_mem.index_document("doc-beta", "Instant pre-thinking recall restores NXSS0001 snapshots from RAM in under one millisecond.")
+    t0 = time.perf_counter()
+    hits = doc_mem.recall("NXSS0001 snapshots RAM", top_k=2)
+    recall_ms = (time.perf_counter() - t0) * 1e3
+    assert len(hits) >= 1
+    assert recall_ms < 5.0
+
+
+def test_192_v53_instant_recall_api_endpoints() -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from nexus.api.server import create_app
+
+    class _UnsupportedBackend:
+        async def generate_chat(self, messages: Any, **_kw: Any) -> dict[str, Any]:
+            return {"text": "ok", "prompt_tokens": 1, "tokens_generated": 1}
+
+        def stats(self) -> dict[str, Any]:
+            return {"backend": "mock_no_warm"}
+
+    class _InstantRecallBackend:
+        def __init__(self) -> None:
+            self.warm_calls: list[tuple[Any, str]] = []
+            self._pv: dict[str, Any] = {
+                "tier0_live_hits": 2,
+                "tier0_rewind_hits": 1,
+                "tier1_ram_hits": 3,
+                "tier2_disk_hits": 4,
+                "tokens_skipped_total": 128,
+                "docs_indexed": 5,
+                "chunks_indexed": 17,
+                "restore_ms_avg": 0.42,
+            }
+
+        async def warm_prefix(self, messages_or_text: Any, *, label: str = "") -> dict[str, Any]:
+            self.warm_calls.append((messages_or_text, label))
+            self._pv["tokens_skipped_total"] = int(self._pv["tokens_skipped_total"]) + 16
+            return {"ok": True, "label": label, "tokens_warmed": 16}
+
+        async def generate_chat(self, messages: Any, **_kw: Any) -> dict[str, Any]:
+            return {"text": "warmed", "prompt_tokens": 4, "tokens_generated": 1}
+
+        def stats(self) -> dict[str, Any]:
+            return {"backend": "mock_instant_recall", "prefix_vault": dict(self._pv)}
+
+    # 1. Unsupported backend: /warm -> 501, /prefix/stats -> zeroed defaults, 400 on bad payload.
+    c_unsup = TestClient(create_app(backend=_UnsupportedBackend()))
+    r_501 = c_unsup.post("/v1/nexus/prefix/warm", json={"text": "system prompt"})
+    assert r_501.status_code == 501
+    assert r_501.json().get("ok") is False
+    assert r_501.json().get("reason") == "backend_does_not_support_prefix_warm"
+
+    r_400_empty = c_unsup.post("/v1/nexus/prefix/warm", json={})
+    assert r_400_empty.status_code == 400
+    r_400_bad_msgs = c_unsup.post("/v1/nexus/prefix/warm", json={"messages": []})
+    assert r_400_bad_msgs.status_code == 400
+    r_400_bad_txt = c_unsup.post("/v1/nexus/prefix/warm", json={"text": ""})
+    assert r_400_bad_txt.status_code == 400
+    r_400_bad_json = c_unsup.post(
+        "/v1/nexus/prefix/warm",
+        content=b"{not-json",
+        headers={"Content-Type": "application/json"},
+    )
+    assert r_400_bad_json.status_code == 400
+
+    r_def = c_unsup.get("/v1/nexus/prefix/stats")
+    assert r_def.status_code == 200
+    def_body = r_def.json()
+    for k in (
+        "tier0_live_hits",
+        "tier0_rewind_hits",
+        "tier1_ram_hits",
+        "tier2_disk_hits",
+        "tokens_skipped_total",
+        "docs_indexed",
+        "chunks_indexed",
+        "restore_ms_avg",
+    ):
+        assert k in def_body
+        assert float(def_body[k]) == 0.0
+
+    # 2. Supported backend: valid messages & text warm calls, /prefix/stats, /stats, /metrics.
+    be = _InstantRecallBackend()
+    client = TestClient(create_app(backend=be))
+    msgs = [{"role": "system", "content": "You are concise."}, {"role": "user", "content": "Hi"}]
+    r_wm = client.post("/v1/nexus/prefix/warm", json={"messages": msgs, "label": "sys_v1"})
+    assert r_wm.status_code == 200 and r_wm.json().get("ok") is True and r_wm.json().get("label") == "sys_v1"
+    r_wt = client.post("/v1/nexus/prefix/warm", json={"text": "Knowledge base preamble", "label": "kb"})
+    assert r_wt.status_code == 200 and r_wt.json().get("ok") is True and r_wt.json().get("label") == "kb"
+    assert len(be.warm_calls) == 2
+    assert be.warm_calls[0] == (msgs, "sys_v1")
+    assert be.warm_calls[1] == ("Knowledge base preamble", "kb")
+
+    r_ps = client.get("/v1/nexus/prefix/stats")
+    assert r_ps.status_code == 200
+    ps = r_ps.json()
+    assert ps["tier0_live_hits"] == 2
+    assert ps["tier0_rewind_hits"] == 1
+    assert ps["tier1_ram_hits"] == 3
+    assert ps["tier2_disk_hits"] == 4
+    assert ps["tokens_skipped_total"] == 160
+    assert ps["docs_indexed"] == 5
+    assert ps["chunks_indexed"] == 17
+    assert ps["restore_ms_avg"] == pytest.approx(0.42)
+
+    r_st = client.get("/v1/nexus/stats")
+    assert r_st.status_code == 200
+    st_body = r_st.json()
+    for sec in ("prefix_vault", "runtime"):
+        assert st_body[sec]["tier0_live_hits"] == 2
+        assert st_body[sec]["tier0_rewind_hits"] == 1
+        assert st_body[sec]["tier1_ram_hits"] == 3
+        assert st_body[sec]["tier2_disk_hits"] == 4
+        assert st_body[sec]["tokens_skipped_total"] == 160
+
+    r_met = client.get("/metrics")
+    assert r_met.status_code == 200
+    mt = r_met.text
+    assert "nexus_prefix_tier0_live_hits_total 2" in mt
+    assert "nexus_prefix_tier0_rewind_hits_total 1" in mt
+    assert "nexus_prefix_tier1_ram_hits_total 3" in mt
+    assert "nexus_prefix_tier2_disk_hits_total 4" in mt
+    assert "nexus_prefix_tokens_skipped_total 160" in mt
+
+
+def _v53_f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+    lsb = (u32 >> 16) & np.uint32(1)
+    u32_r = u32 + np.uint32(0x7FFF) + lsb
+    return (u32_r >> 16).astype("<u2")
+
+
+def _v53_bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
+    return (np.ascontiguousarray(u16, dtype="<u2").astype(np.uint32) << 16).view(np.float32)
+
+
+def _v53_swi_ref_forward(
+    emb_f32: np.ndarray,
+    out_norm_f32: np.ndarray,
+    lm_head_f32: np.ndarray,
+    layers: list[dict[str, np.ndarray]],
+    prompt: np.ndarray,
+    *,
+    nh: int,
+    nkv: int,
+    hd: int,
+    eps: float = 1e-5,
+    theta: float = 10000.0,
+) -> np.ndarray:
+    m = int(prompt.shape[0])
+    x = emb_f32[prompt].astype(np.float32, copy=True)
+    inv_sq = np.float32(1.0 / np.sqrt(float(hd)))
+    for lay in layers:
+        hn = _v52_rmsnorm(x, lay["an"], eps)
+        q = (hn @ lay["wq"].T).reshape(m, nh, hd)
+        k = (hn @ lay["wk"].T).reshape(m, nkv, hd)
+        v = (hn @ lay["wv"].T).reshape(m, nkv, hd)
+        if "qn" in lay:
+            q = _v52_rmsnorm(q, lay["qn"], eps)
+        if "kn" in lay:
+            k = _v52_rmsnorm(k, lay["kn"], eps)
+        q = _v52_rope_half_split(q, theta)
+        k = _v52_rope_half_split(k, theta)
+        ao = np.zeros((m, nh, hd), dtype=np.float32)
+        for t_q in range(m):
+            for qh in range(nh):
+                kvh = (qh * nkv) // nh
+                sc = (k[: t_q + 1, kvh, :] @ q[t_q, qh, :]) * inv_sq
+                sc = sc - np.max(sc)
+                wt = np.exp(sc)
+                wt = wt / np.sum(wt)
+                ao[t_q, qh, :] = wt @ v[: t_q + 1, kvh, :]
+        x = x + (ao.reshape(m, nh * hd) @ lay["wo"].T)
+        h2 = _v52_rmsnorm(x, lay["fn"], eps)
+        g = h2 @ lay["wg"].T
+        u = h2 @ lay["wu"].T
+        mid = (g / (np.float32(1.0) + np.exp(-np.clip(g, -88.0, 88.0)))) * u
+        x = x + (mid @ lay["wd"].T)
+    final_h = _v52_rmsnorm(x, out_norm_f32, eps)
+    return (final_h @ lm_head_f32.T).astype(np.float32)
+
+
+def _v53_tiny_vocab_and_merges() -> tuple[dict[str, int], list[str]]:
+    vocab = {
+        "<unk>": 0,
+        "<s>": 1,
+        "</s>": 2,
+        "h": 3,
+        "e": 4,
+        "l": 5,
+        "o": 6,
+        "he": 7,
+        "ll": 8,
+        "\u0120": 9,
+        "w": 10,
+        "r": 11,
+        "d": 12,
+        "a": 13,
+        "b": 14,
+        "c": 15,
+    }
+    merges = ["h e", "l l"]
+    return vocab, merges
+
+
+def _v53_pb_varint(val: int) -> bytes:
+    out = bytearray()
+    v = int(val)
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _v53_pb_bytes(field_num: int, data: bytes) -> bytes:
+    return _v53_pb_varint((field_num << 3) | 2) + _v53_pb_varint(len(data)) + data
+
+
+def _v53_pb_uvarint(field_num: int, val: int) -> bytes:
+    return _v53_pb_varint((field_num << 3) | 0) + _v53_pb_varint(val)
+
+
+def _v53_write_onnx_initializers(
+    path: pathlib.Path,
+    entries: list[tuple[str, int, tuple[int, ...], bytes, bool]],
+) -> None:
+    """Write a minimal pure-Python ONNX ModelProto with TensorProto initializers."""
+    graph_parts = [_v53_pb_bytes(2, b"tiny_v53_graph")]
+    for name, onnx_dt, shape, raw, use_float_data in entries:
+        tp = bytearray()
+        for d in shape:
+            tp.extend(_v53_pb_uvarint(1, int(d)))
+        tp.extend(_v53_pb_uvarint(2, int(onnx_dt)))
+        tp.extend(_v53_pb_bytes(8, name.encode("utf-8")))
+        if use_float_data and onnx_dt == 1:
+            tp.extend(_v53_pb_bytes(4, raw))
+        else:
+            tp.extend(_v53_pb_bytes(9, raw))
+        graph_parts.append(_v53_pb_bytes(5, bytes(tp)))
+    model_proto = _v53_pb_uvarint(1, 8) + _v53_pb_bytes(7, b"".join(graph_parts))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(model_proto)
+
+
+def _v53_write_pytorch_zip(
+    path: pathlib.Path,
+    tensors: dict[str, tuple[str, tuple[int, ...], bytes]],
+    *,
+    wrap_state_dict: bool = False,
+) -> None:
+    """Write a pure-Python PyTorch zip checkpoint (protocol 2, zero torch import)."""
+    import math
+    import struct
+    import zipfile
+
+    storage_blobs: dict[str, bytes] = {}
+    st_name_map = {"F32": "FloatStorage", "F16": "HalfStorage", "BF16": "BFloat16Storage"}
+    bpe_map = {"F32": 4, "F16": 2, "BF16": 2}
+
+    def _emit_global(buf: bytearray, module: str, name: str) -> None:
+        buf.extend(b"c" + module.encode("ascii") + b"\n" + name.encode("ascii") + b"\n")
+
+    def _emit_int(buf: bytearray, v: int) -> None:
+        if 0 <= v <= 255:
+            buf.extend(bytes([0x4B, v]))  # BININT1
+        elif 0 <= v <= 65535:
+            buf.extend(b"M" + struct.pack("<H", v))  # BININT2
+        else:
+            buf.extend(b"J" + struct.pack("<i", v))  # BININT
+
+    def _emit_str(buf: bytearray, s: str) -> None:
+        b = s.encode("utf-8")
+        buf.extend(b"X" + struct.pack("<I", len(b)) + b)  # BINUNICODE
+
+    def _emit_tuple(buf: bytearray, emit_items: list[Any]) -> None:
+        n = len(emit_items)
+        if n == 0:
+            buf.append(0x29)  # EMPTY_TUPLE
+            return
+        for fn in emit_items:
+            fn(buf)
+        if n == 1:
+            buf.append(0x85)  # TUPLE1
+        elif n == 2:
+            buf.append(0x86)  # TUPLE2
+        elif n == 3:
+            buf.append(0x87)  # TUPLE3
+        else:
+            buf.extend(b"(")
+            raise AssertionError("Use _emit_mark_tuple for n > 3")
+
+    def _emit_mark_tuple(buf: bytearray, emit_items: list[Any]) -> None:
+        buf.append(0x28)  # MARK
+        for fn in emit_items:
+            fn(buf)
+        buf.append(0x74)  # TUPLE
+
+    def _emit_storage(b: bytearray, _k: str, _dt: str, _n: int) -> None:
+        _emit_mark_tuple(
+            b,
+            [
+                lambda bb: _emit_str(bb, "storage"),
+                lambda bb: _emit_global(bb, "torch", st_name_map[_dt]),
+                lambda bb: _emit_str(bb, _k),
+                lambda bb: _emit_str(bb, "cpu"),
+                lambda bb: _emit_int(bb, _n),
+            ],
+        )
+        b.append(0x51)  # BINPERSID
+
+    # Build clean protocol-2 pickle directly for OrderedDict of _rebuild_tensor_v2 calls.
+    pkl = bytearray(b"\x80\x02")  # PROTO 2
+    if wrap_state_dict:
+        pkl.append(0x7D)  # EMPTY_DICT
+        _emit_str(pkl, "state_dict")
+    _emit_global(pkl, "collections", "OrderedDict")
+    pkl.append(0x29)  # EMPTY_TUPLE
+    pkl.append(0x52)  # REDUCE -> OrderedDict()
+    pkl.append(0x28)  # MARK for SETITEMS
+    for idx, (name, (dt, shape, raw)) in enumerate(sorted(tensors.items())):
+        key = str(idx)
+        numel = int(math.prod(shape)) if shape else 1
+        assert len(raw) == numel * bpe_map[dt]
+        storage_blobs[key] = raw
+        strides: list[int] = [1] * len(shape)
+        acc = 1
+        for i in range(len(shape) - 1, -1, -1):
+            strides[i] = acc
+            acc *= shape[i]
+
+        _emit_str(pkl, name)
+        _emit_global(pkl, "torch._utils", "_rebuild_tensor_v2")
+        _emit_mark_tuple(
+            pkl,
+            [
+                lambda b, _k=key, _dt=dt, _n=numel: _emit_storage(b, _k, _dt, _n),
+                lambda b: _emit_int(b, 0),
+                lambda b, _sh=shape: _emit_tuple(b, [lambda bb, d=d: _emit_int(bb, d) for d in _sh]) if len(_sh) <= 3 else _emit_mark_tuple(b, [lambda bb, d=d: _emit_int(bb, d) for d in _sh]),
+                lambda b, _sr=tuple(strides): _emit_tuple(b, [lambda bb, s=s: _emit_int(bb, s) for s in _sr]) if len(_sr) <= 3 else _emit_mark_tuple(b, [lambda bb, s=s: _emit_int(bb, s) for s in _sr]),
+                lambda b: b.append(0x89),  # NEWFALSE
+                lambda b: (_emit_global(b, "collections", "OrderedDict"), b.append(0x29), b.append(0x52)),
+            ],
+        )
+        pkl.append(0x52)  # REDUCE -> _rebuild_tensor_v2(...)
+    pkl.append(0x75)  # SETITEMS
+    if wrap_state_dict:
+        pkl.append(0x73)  # SETITEM on outer dict
+    pkl.append(0x2E)  # STOP
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("archive/byteorder", b"little")
+        zf.writestr("archive/data.pkl", bytes(pkl))
+        for k, blob in storage_blobs.items():
+            zf.writestr(f"archive/data/{k}", blob)
+
+
+def _v53_load_core_or_skip() -> Any:
+    from nexus import native_ffi as ffi
+
+    if not getattr(ffi, "native_available", False):
+        pytest.skip("native core unavailable")
+    core_lib = ffi._get_core_lib()
+    if core_lib is None:
+        pytest.skip("native core unavailable")
+    return core_lib
+
+
+def test_193_v53_multiformat_zero_gguf_safetensors_f16_vlm_fused(tmp_path: pathlib.Path) -> None:
+    import asyncio
+    from nexus import native_ffi as ffi
+    from nexus.core.native_backend import NativeStreamingBackend
+
+    core_lib = _v53_load_core_or_skip()
+    if core_lib is None or getattr(core_lib, "nexus_streaming_runtime_open_safetensors", None) is None:
+        pytest.skip("nexus_streaming_runtime_open_safetensors unavailable")
+
+    rng = np.random.default_rng(53193)
+    v, h, inter, nh, nkv, hd = 16, 32, 48, 2, 1, 16
+    eps, theta = 1e-5, 10000.0
+    n_layers = 2
+    q_rows = nh * hd
+    kv_rows = nkv * hd
+
+    model_dir = tmp_path / "vlm_fused_f16_zero_gguf"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    vocab, merges = _v53_tiny_vocab_and_merges()
+    tok_json = {
+        "version": "1.0",
+        "added_tokens": [
+            {"id": 0, "content": "<unk>", "special": True},
+            {"id": 1, "content": "<s>", "special": True},
+            {"id": 2, "content": "</s>", "special": True},
+        ],
+        "model": {"type": "BPE", "vocab": vocab, "merges": merges},
+    }
+    (model_dir / "tokenizer.json").write_text(json.dumps(tok_json), encoding="utf-8")
+
+    # Nested text_config inside a VLM-style config.json.
+    cfg_json = {
+        "model_type": "vlm_synthetic",
+        "text_config": {
+            "num_hidden_layers": n_layers,
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_attention_heads": nh,
+            "num_key_value_heads": nkv,
+            "head_dim": hd,
+            "vocab_size": v,
+            "rms_norm_eps": eps,
+            "rope_theta": theta,
+            "tie_word_embeddings": False,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+        },
+    }
+    (model_dir / "config.json").write_text(json.dumps(cfg_json, indent=2), encoding="utf-8")
+
+    def _mk_f16(arr: np.ndarray) -> tuple[np.ndarray, bytes]:
+        f16 = np.ascontiguousarray(arr, dtype="<f2")
+        return f16.astype(np.float32), f16.tobytes()
+
+    emb_f32, emb_b = _mk_f16(rng.standard_normal((v, h)) * 0.08)
+    on_f32, on_b = _mk_f16(np.ones(h, dtype=np.float32))
+    lm_f32, lm_b = _mk_f16(rng.standard_normal((v, h)) * 0.08)
+
+    st_entries: list[tuple[str, str, list[int], bytes]] = [
+        ("language_model.model.embed_tokens.weight", "F16", [v, h], emb_b),
+        ("language_model.model.norm.weight", "F16", [h], on_b),
+        ("language_model.lm_head.weight", "F16", [v, h], lm_b),
+    ]
+    ref_layers: list[dict[str, np.ndarray]] = []
+    for l_idx in range(n_layers):
+        pfx = f"language_model.model.layers.{l_idx}."
+        an_f32, an_b = _mk_f16(np.ones(h, dtype=np.float32))
+        fn_f32, fn_b = _mk_f16(np.ones(h, dtype=np.float32))
+        q_f32, q_b = _mk_f16(rng.standard_normal((q_rows, h)) * 0.08)
+        k_f32, k_b = _mk_f16(rng.standard_normal((kv_rows, h)) * 0.08)
+        v_f32, v_b = _mk_f16(rng.standard_normal((kv_rows, h)) * 0.08)
+        qn_f32, qn_b = _mk_f16(np.ones(hd, dtype=np.float32))
+        kn_f32, kn_b = _mk_f16(np.ones(hd, dtype=np.float32))
+        o_f32, o_b = _mk_f16(rng.standard_normal((h, q_rows)) * 0.08)
+        g_f32, g_b = _mk_f16(rng.standard_normal((inter, h)) * 0.08)
+        u_f32, u_b = _mk_f16(rng.standard_normal((inter, h)) * 0.08)
+        d_f32, d_b = _mk_f16(rng.standard_normal((h, inter)) * 0.08)
+
+        st_entries.extend([
+            (pfx + "input_layernorm.weight", "F16", [h], an_b),
+            (pfx + "post_attention_layernorm.weight", "F16", [h], fn_b),
+            (pfx + "self_attn.qkv_proj.weight", "F16", [q_rows + 2 * kv_rows, h], q_b + k_b + v_b),
+            (pfx + "self_attn.q_norm.weight", "F16", [hd], qn_b),
+            (pfx + "self_attn.k_norm.weight", "F16", [hd], kn_b),
+            (pfx + "self_attn.o_proj.weight", "F16", [h, q_rows], o_b),
+            (pfx + "mlp.gate_up_proj.weight", "F16", [2 * inter, h], g_b + u_b),
+            (pfx + "mlp.down_proj.weight", "F16", [h, inter], d_b),
+        ])
+        ref_layers.append({
+            "an": an_f32, "fn": fn_f32,
+            "wq": q_f32, "wk": k_f32, "wv": v_f32,
+            "qn": qn_f32, "kn": kn_f32, "wo": o_f32,
+            "wg": g_f32, "wu": u_f32, "wd": d_f32,
+        })
+
+    _v52_write_safetensors(model_dir / "model.safetensors", st_entries)
+    assert list(model_dir.rglob("*.gguf")) == []
+
+    # 1. Exact C++20 forward_last_f32 parity vs F16-decoded FP32 reference.
+    prompt_ids = np.array([1, 7, 8, 6], dtype=np.int32)
+    ref_logits = _v53_swi_ref_forward(
+        emb_f32, on_f32, lm_f32, ref_layers, prompt_ids,
+        nh=nh, nkv=nkv, hd=hd, eps=eps, theta=theta,
+    )[-1]
+    rt = ffi.NativeStreamingRuntime.open_safetensors(
+        model_dir,
+        max_seq_len=64,
+        kv_mode=0,
+        ram_budget_bytes=4 * 1024 * 1024,
+        enable_ngram_draft=False,
+    )
+    try:
+        got_logits = rt.forward_last_f32(prompt_ids.tolist(), pos_start=0)
+    finally:
+        rt.close()
+    max_abs = float(np.max(np.abs(got_logits - ref_logits)))
+    assert max_abs < 1e-3, f"F16 VLM fused safetensors parity mismatch: max_abs={max_abs}"
+
+    # 2. Full NativeStreamingBackend async warm_prefix + generate_chat + generate_stream.
+    be = NativeStreamingBackend(
+        model_dir,
+        use_gpu=False,
+        max_seq_len=64,
+        prefill_chunk_size=4,
+        snapshot_dir=tmp_path / "st_snaps",
+        enable_ngram_draft=False,
+    )
+    try:
+        st0 = be.stats()
+        assert st0["source_format"] == "safetensors"
+        assert st0["native_format"] == "safetensors"
+        assert st0["format_from_cache"] is False
+
+        async def _exercise_async() -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+            warm = await be.warm_prefix("hello", label="vlm_f16")
+            chat = await be.generate_chat([{"role": "user", "content": "hello"}], max_tokens=3, temperature=0.0)
+            chunks: list[str] = []
+            async for delta in be.generate_stream([{"role": "user", "content": "hello"}], max_tokens=3, temperature=0.0):
+                chunks.append(delta)
+            return warm, chat, chunks
+
+        warm_res, chat_res, stream_chunks = asyncio.run(_exercise_async())
+        assert warm_res.get("ok") is True and int(warm_res.get("tokens", 0)) > 0
+        assert int(chat_res.get("tokens_generated", 0)) >= 1
+        assert isinstance(stream_chunks, list)
+    finally:
+        be.close()
+
+
+def test_194_v53_multiformat_bridge_pytorch_onnx_npz_to_native(tmp_path: pathlib.Path) -> None:
+    import pickle
+    import zipfile
+    from nexus import native_ffi as ffi
+    from nexus.core.format_bridge import (
+        _load_pytorch_zip_pure_python,
+        resolve_native_model_source,
+    )
+
+    core_lib = _v53_load_core_or_skip()
+    if core_lib is None or getattr(core_lib, "nexus_streaming_runtime_open_safetensors", None) is None:
+        pytest.skip("nexus_streaming_runtime_open_safetensors unavailable")
+    if getattr(core_lib, "nexus_tokenizer_load_hf_json", None) is None:
+        pytest.skip("nexus_tokenizer_load_hf_json unavailable")
+
+    rng = np.random.default_rng(53194)
+    v, h, inter, nh, nkv, hd = 16, 32, 48, 2, 1, 16
+    eps, theta = 1e-5, 10000.0
+    q_rows, kv_rows = nh * hd, nkv * hd
+    vocab, merges = _v53_tiny_vocab_and_merges()
+
+    def _write_vocab_merges_only(d: pathlib.Path, *, include_config: bool) -> None:
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "vocab.json").write_text(json.dumps(vocab), encoding="utf-8")
+        (d / "merges.txt").write_text("#version: 0.2\n" + "\n".join(merges) + "\n", encoding="utf-8")
+        if include_config:
+            cfg = {
+                "num_hidden_layers": 1,
+                "hidden_size": h,
+                "intermediate_size": inter,
+                "num_attention_heads": nh,
+                "num_key_value_heads": nkv,
+                "head_dim": hd,
+                "vocab_size": v,
+                "rms_norm_eps": eps,
+                "rope_theta": theta,
+                "tie_word_embeddings": False,
+                "bos_token_id": 1,
+                "eos_token_id": 2,
+            }
+            (d / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        assert not (d / "tokenizer.json").exists()
+
+    base_weights: dict[str, np.ndarray] = {
+        "model.embed_tokens.weight": (rng.standard_normal((v, h)) * 0.08).astype(np.float32),
+        "model.norm.weight": np.ones(h, dtype=np.float32),
+        "lm_head.weight": (rng.standard_normal((v, h)) * 0.08).astype(np.float32),
+        "model.layers.0.input_layernorm.weight": np.ones(h, dtype=np.float32),
+        "model.layers.0.post_attention_layernorm.weight": np.ones(h, dtype=np.float32),
+        "model.layers.0.self_attn.q_proj.weight": (rng.standard_normal((q_rows, h)) * 0.08).astype(np.float32),
+        "model.layers.0.self_attn.k_proj.weight": (rng.standard_normal((kv_rows, h)) * 0.08).astype(np.float32),
+        "model.layers.0.self_attn.v_proj.weight": (rng.standard_normal((kv_rows, h)) * 0.08).astype(np.float32),
+        "model.layers.0.self_attn.o_proj.weight": (rng.standard_normal((h, q_rows)) * 0.08).astype(np.float32),
+        "model.layers.0.mlp.gate_proj.weight": (rng.standard_normal((inter, h)) * 0.08).astype(np.float32),
+        "model.layers.0.mlp.up_proj.weight": (rng.standard_normal((inter, h)) * 0.08).astype(np.float32),
+        "model.layers.0.mlp.down_proj.weight": (rng.standard_normal((h, inter)) * 0.08).astype(np.float32),
+    }
+
+    def _ref_from_decoded(dec: dict[str, np.ndarray], prompt_ids: np.ndarray) -> np.ndarray:
+        lay = {
+            "an": dec["model.layers.0.input_layernorm.weight"],
+            "fn": dec["model.layers.0.post_attention_layernorm.weight"],
+            "wq": dec["model.layers.0.self_attn.q_proj.weight"],
+            "wk": dec["model.layers.0.self_attn.k_proj.weight"],
+            "wv": dec["model.layers.0.self_attn.v_proj.weight"],
+            "wo": dec["model.layers.0.self_attn.o_proj.weight"],
+            "wg": dec["model.layers.0.mlp.gate_proj.weight"],
+            "wu": dec["model.layers.0.mlp.up_proj.weight"],
+            "wd": dec["model.layers.0.mlp.down_proj.weight"],
+        }
+        return _v53_swi_ref_forward(
+            dec["model.embed_tokens.weight"],
+            dec["model.norm.weight"],
+            dec["lm_head.weight"],
+            [lay],
+            prompt_ids,
+            nh=nh,
+            nkv=nkv,
+            hd=hd,
+            eps=eps,
+            theta=theta,
+        )[-1]
+
+    # 1. PyTorch (.pt) with mixed F32 / F16 / BF16 wrapped in {"state_dict": ...}.
+    pt_dir = tmp_path / "pt_model"
+    _write_vocab_merges_only(pt_dir, include_config=True)
+    pt_entries: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
+    pt_dec: dict[str, np.ndarray] = {}
+    for k, arr in base_weights.items():
+        if k.endswith("q_proj.weight"):
+            f16 = arr.astype("<f2")
+            pt_entries[k] = ("F16", arr.shape, f16.tobytes())
+            pt_dec[k] = f16.astype(np.float32)
+        elif k.endswith("k_proj.weight"):
+            bf16 = _v53_f32_to_bf16_u16(arr)
+            pt_entries[k] = ("BF16", arr.shape, bf16.tobytes())
+            pt_dec[k] = _v53_bf16_u16_to_f32(bf16)
+        else:
+            f32 = np.ascontiguousarray(arr, dtype="<f4")
+            pt_entries[k] = ("F32", arr.shape, f32.tobytes())
+            pt_dec[k] = f32
+    pt_path = pt_dir / "model.pt"
+    _v53_write_pytorch_zip(pt_path, pt_entries, wrap_state_dict=True)
+
+    # Confirm pure-Python safe reader works directly and blocks unsafe globals.
+    pp_loaded = _load_pytorch_zip_pure_python(pt_path)
+    assert len(pp_loaded) == len(pt_entries)
+    assert pp_loaded["model.layers.0.self_attn.q_proj.weight"][0] == "F16"
+    assert pp_loaded["model.layers.0.self_attn.k_proj.weight"][0] == "BF16"
+    evil_pt = tmp_path / "evil.pt"
+    evil_pkl = b"\x80\x02cos\nsystem\nX\x04\x00\x00\x00echo\x85R."
+    with zipfile.ZipFile(evil_pt, "w") as zf:
+        zf.writestr("archive/data.pkl", evil_pkl)
+    with pytest.raises(pickle.UnpicklingError):
+        _load_pytorch_zip_pure_python(evil_pt)
+
+    # 2. ONNX (.onnx) with FLOAT (raw_data + inline float_data), FLOAT16, BFLOAT16, and NO config.json.
+    onnx_dir = tmp_path / "onnx_model"
+    _write_vocab_merges_only(onnx_dir, include_config=False)
+    onnx_entries: list[tuple[str, int, tuple[int, ...], bytes, bool]] = []
+    onnx_dec: dict[str, np.ndarray] = {}
+    for k, arr in base_weights.items():
+        if k.endswith("v_proj.weight"):
+            f16 = arr.astype("<f2")
+            onnx_entries.append((k, 10, arr.shape, f16.tobytes(), False))
+            onnx_dec[k] = f16.astype(np.float32)
+        elif k.endswith("o_proj.weight"):
+            bf16 = _v53_f32_to_bf16_u16(arr)
+            onnx_entries.append((k, 16, arr.shape, bf16.tobytes(), False))
+            onnx_dec[k] = _v53_bf16_u16_to_f32(bf16)
+        else:
+            f32 = np.ascontiguousarray(arr, dtype="<f4")
+            use_fd = k == "model.norm.weight"
+            onnx_entries.append((k, 1, arr.shape, f32.tobytes(), use_fd))
+            onnx_dec[k] = f32
+    onnx_path = onnx_dir / "model.onnx"
+    _v53_write_onnx_initializers(onnx_path, onnx_entries)
+
+    # 3. NumPy/MLX (.npz) with float32, float16, uint16 BF16 hint, and skipped int64 metadata.
+    npz_dir = tmp_path / "npz_model"
+    _write_vocab_merges_only(npz_dir, include_config=True)
+    npz_arrays: dict[str, np.ndarray] = {}
+    npz_dec: dict[str, np.ndarray] = {}
+    for k, arr in base_weights.items():
+        if k.endswith("gate_proj.weight"):
+            f16 = arr.astype("<f2")
+            npz_arrays[k] = f16
+            npz_dec[k] = f16.astype(np.float32)
+        else:
+            f32 = np.ascontiguousarray(arr, dtype="<f4")
+            npz_arrays[k] = f32
+            npz_dec[k] = f32
+    npz_arrays["extra.bf16_scale"] = _v53_f32_to_bf16_u16(np.array([1.0, 0.5], dtype=np.float32))
+    npz_arrays["meta.step"] = np.array([42], dtype=np.int64)
+    npz_path = npz_dir / "model.npz"
+    np.savez(npz_path, **npz_arrays)
+
+    # Verify ZERO .gguf files across all three synthetic model dirs.
+    for d in (pt_dir, onnx_dir, npz_dir):
+        assert list(d.rglob("*.gguf")) == []
+
+    cache_dir = tmp_path / "bridge_cache"
+    prompt_ids = np.array([1, 7, 8, 6], dtype=np.int32)
+    cases = [
+        ("pytorch", pt_path, pt_dec),
+        ("onnx", onnx_path, onnx_dec),
+        ("npz", npz_path, npz_dec),
+    ]
+    for exp_fmt, src_path, dec_map in cases:
+        r1 = resolve_native_model_source(src_path, cache_dir=cache_dir)
+        assert r1.source_format == exp_fmt
+        assert r1.native_format == "safetensors"
+        assert r1.from_cache is False
+        assert r1.converted_bytes > 0
+        assert r1.native_path.is_file()
+        assert r1.tokenizer_path is not None and r1.tokenizer_path.is_file()
+
+        r2 = resolve_native_model_source(src_path, cache_dir=cache_dir)
+        assert r2.from_cache is True
+        assert r2.native_path == r1.native_path
+
+        if exp_fmt == "npz":
+            hdr_len = struct.unpack("<Q", r1.native_path.read_bytes()[:8])[0]
+            hdr = json.loads(r1.native_path.read_bytes()[8 : 8 + hdr_len].decode("utf-8"))
+            assert hdr["extra.bf16_scale"]["dtype"] == "BF16"
+            assert "meta.step" not in hdr
+
+        tok = ffi.NativeTokenizer.load_hf_json(r1.tokenizer_path)
+        try:
+            enc = tok.encode("hello", add_bos=False, add_eos=False)
+            assert enc == [7, 8, 6], f"{exp_fmt} synth tokenizer encode mismatch: {enc}"
+            assert tok.decode(enc, skip_special=True) == "hello"
+        finally:
+            tok.close()
+
+        ref_logits = _ref_from_decoded(dec_map, prompt_ids)
+        rt = ffi.NativeStreamingRuntime.open_safetensors(
+            r1.native_path,
+            max_seq_len=32,
+            kv_mode=0,
+            ram_budget_bytes=4 * 1024 * 1024,
+            enable_ngram_draft=False,
+        )
+        try:
+            got_logits = rt.forward_last_f32(prompt_ids.tolist(), pos_start=0)
+        finally:
+            rt.close()
+        max_abs = float(np.max(np.abs(got_logits - ref_logits)))
+        assert max_abs < 1e-3, f"{exp_fmt} bridged parity mismatch: max_abs={max_abs}"
+
+
+def test_195_v53_stable_multiboundary_prefix_cache(tmp_path: pathlib.Path) -> None:
+    import asyncio
+    from nexus.core.native_backend import NativeStreamingBackend
+
+    core_lib = _v53_load_core_or_skip()
+    if core_lib is None or getattr(core_lib, "nexus_streaming_runtime_open_safetensors", None) is None:
+        pytest.skip("nexus_streaming_runtime_open_safetensors unavailable")
+    if getattr(core_lib, "nexus_tokenizer_load_hf_json", None) is None:
+        pytest.skip("nexus_tokenizer_load_hf_json unavailable")
+
+    chars = list("abcdefghijklmnopqrstuvwxyz0123456789 :/<>\n")
+    vocab: dict[str, int] = {"<unk>": 0, "<s>": 1, "</s>": 2}
+    for idx, ch in enumerate(chars, start=3):
+        vocab[ch] = idx
+    v = len(vocab)
+    h, inter, nh, nkv, hd = 32, 48, 2, 1, 16
+    eps, theta = 1e-5, 10000.0
+    q_rows, kv_rows = nh * hd, nkv * hd
+
+    model_dir = tmp_path / "stable_prefix_st"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    tok_json = {
+        "version": "1.0",
+        "added_tokens": [
+            {"id": 0, "content": "<unk>", "special": True},
+            {"id": 1, "content": "<s>", "special": True},
+            {"id": 2, "content": "</s>", "special": True},
+        ],
+        "model": {"type": "BPE", "vocab": vocab, "merges": []},
+    }
+    (model_dir / "tokenizer.json").write_text(json.dumps(tok_json), encoding="utf-8")
+    (model_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "chat_template": (
+                    "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"
+                    "{% if add_generation_prompt %}assistant: <think>\n{% endif %}"
+                )
+            }
+        ),
+        encoding="utf-8",
+    )
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "num_hidden_layers": 1,
+                "hidden_size": h,
+                "intermediate_size": inter,
+                "num_attention_heads": nh,
+                "num_key_value_heads": nkv,
+                "head_dim": hd,
+                "vocab_size": v,
+                "rms_norm_eps": eps,
+                "rope_theta": theta,
+                "tie_word_embeddings": False,
+                "bos_token_id": 1,
+                "eos_token_id": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rng = np.random.default_rng(53195)
+
+    def _f32(arr: np.ndarray) -> bytes:
+        return np.ascontiguousarray(arr, dtype="<f4").tobytes()
+
+    entries = [
+        ("model.embed_tokens.weight", "F32", [v, h], _f32(rng.standard_normal((v, h)) * 0.05)),
+        ("model.norm.weight", "F32", [h], _f32(np.ones(h, dtype=np.float32))),
+        ("lm_head.weight", "F32", [v, h], _f32(rng.standard_normal((v, h)) * 0.05)),
+        ("model.layers.0.input_layernorm.weight", "F32", [h], _f32(np.ones(h, dtype=np.float32))),
+        ("model.layers.0.post_attention_layernorm.weight", "F32", [h], _f32(np.ones(h, dtype=np.float32))),
+        ("model.layers.0.self_attn.q_proj.weight", "F32", [q_rows, h], _f32(rng.standard_normal((q_rows, h)) * 0.05)),
+        ("model.layers.0.self_attn.k_proj.weight", "F32", [kv_rows, h], _f32(rng.standard_normal((kv_rows, h)) * 0.05)),
+        ("model.layers.0.self_attn.v_proj.weight", "F32", [kv_rows, h], _f32(rng.standard_normal((kv_rows, h)) * 0.05)),
+        ("model.layers.0.self_attn.o_proj.weight", "F32", [h, q_rows], _f32(rng.standard_normal((h, q_rows)) * 0.05)),
+        ("model.layers.0.mlp.gate_proj.weight", "F32", [inter, h], _f32(rng.standard_normal((inter, h)) * 0.05)),
+        ("model.layers.0.mlp.up_proj.weight", "F32", [inter, h], _f32(rng.standard_normal((inter, h)) * 0.05)),
+        ("model.layers.0.mlp.down_proj.weight", "F32", [h, inter], _f32(rng.standard_normal((h, inter)) * 0.05)),
+    ]
+    _v52_write_safetensors(model_dir / "model.safetensors", entries)
+
+    be = NativeStreamingBackend(
+        model_dir,
+        use_gpu=False,
+        max_seq_len=1024,
+        snapshot_dir=tmp_path / "prefix_snaps",
+        enable_ngram_draft=False,
+    )
+    try:
+        # Default prefill chunk size raised to 512 (clamped to max_seq_len).
+        assert be.prefill_chunk_size == 512
+
+        sys_msg = {"role": "system", "content": "always follow concise rules and verify outputs carefully 12345"}
+        user1_msg = {"role": "user", "content": "first task summarize this alpha beta gamma delta paragraph"}
+        turn1_msgs = [sys_msg, user1_msg]
+
+        # Expected stable boundary lengths (excluding assistant <think> tail).
+        sys_txt = be.format_messages([sys_msg], add_generation_prompt=False)
+        pre_txt = be.format_messages(turn1_msgs, add_generation_prompt=False)
+        sys_ids = be.encode(sys_txt, add_bos=(be._bos_token_id >= 0 and not sys_txt.startswith("<|")), add_eos=False)
+        pre_ids = be.encode(pre_txt, add_bos=(be._bos_token_id >= 0 and not pre_txt.startswith("<|")), add_eos=False)
+        assert len(sys_ids) >= 16 and len(pre_ids) > len(sys_ids)
+
+        async def _run_turns() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+            r1 = await be.generate_chat(turn1_msgs, max_tokens=2, temperature=0.0)
+            labels = {e.label for e in be._prefix_vault._l1.values()}
+            assert "system_tools" in labels, f"missing system_tools checkpoint in {labels}"
+            assert "pre_generation" in labels, f"missing pre_generation checkpoint in {labels}"
+            assert "prompt_end" not in labels, f"unstable prompt_end should be skipped near pre_generation: {labels}"
+
+            # Clear live KV state to simulate non-rewindable SSM or new HTTP request.
+            be._live_token_ids.clear()
+            assert be._rt is not None
+            be._rt.reset()
+            turn2_msgs = [
+                sys_msg,
+                user1_msg,
+                {"role": "assistant", "content": "done"},  # <think> stripped in turn 2 history!
+                {"role": "user", "content": "second question follow up"},
+            ]
+            r2 = await be.generate_chat(turn2_msgs, max_tokens=2, temperature=0.0)
+            s2 = be.stats()["prefix_vault"]
+            assert int(s2["tier1_ram_hits"]) == 1, f"expected Tier-1 hit on pre_generation, got {s2}"
+            assert int(s2["tokens_skipped_total"]) >= len(pre_ids), (
+                f"expected >= {len(pre_ids)} skipped tokens on turn 2, got {s2}"
+            )
+
+            # Brand-new chat sharing only system prompt hits system_tools after clearing live KV.
+            be._live_token_ids.clear()
+            be._rt.reset()
+            new_chat_msgs = [
+                sys_msg,
+                {"role": "user", "content": "completely different fresh chat topic xyz"},
+            ]
+            r3 = await be.generate_chat(new_chat_msgs, max_tokens=2, temperature=0.0)
+            s3 = be.stats()["prefix_vault"]
+            assert int(s3["tier1_ram_hits"]) == 2, f"expected Tier-1 hit on system_tools, got {s3}"
+            return r1, r2, r3
+
+        r1, r2, r3 = asyncio.run(_run_turns())
+        assert int(r1["tokens_generated"]) >= 1
+        assert int(r2["tokens_generated"]) >= 1
+        assert int(r3["tokens_generated"]) >= 1
+    finally:
+        be.close()
+
+
+def test_196_v53_sse_prefill_keepalive_and_cancel(tmp_path: pathlib.Path) -> None:
+    import asyncio
+    import threading
+    import time
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from nexus import native_ffi as ffi
+    from nexus.api.server import create_app
+
+    # 1. Native lock-free set_cancel(True) aborts prefill_chunk_f32 with NexusCancelledError (rc=-2).
+    core_lib = _v53_load_core_or_skip()
+    if core_lib is not None and getattr(core_lib, "nexus_streaming_runtime_open_safetensors", None) is not None:
+        v, h, inter, nh, nkv, hd = 16, 32, 48, 2, 1, 16
+        model_dir = tmp_path / "cancel_native_st"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "num_hidden_layers": 1,
+                    "hidden_size": h,
+                    "intermediate_size": inter,
+                    "num_attention_heads": nh,
+                    "num_key_value_heads": nkv,
+                    "head_dim": hd,
+                    "vocab_size": v,
+                    "rms_norm_eps": 1e-5,
+                    "rope_theta": 10000.0,
+                    "tie_word_embeddings": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        rng = np.random.default_rng(53196)
+
+        def _f32(arr: np.ndarray) -> bytes:
+            return np.ascontiguousarray(arr, dtype="<f4").tobytes()
+
+        _v52_write_safetensors(
+            model_dir / "model.safetensors",
+            [
+                ("model.embed_tokens.weight", "F32", [v, h], _f32(rng.standard_normal((v, h)) * 0.05)),
+                ("model.norm.weight", "F32", [h], _f32(np.ones(h, dtype=np.float32))),
+                ("lm_head.weight", "F32", [v, h], _f32(rng.standard_normal((v, h)) * 0.05)),
+                ("model.layers.0.input_layernorm.weight", "F32", [h], _f32(np.ones(h, dtype=np.float32))),
+                ("model.layers.0.post_attention_layernorm.weight", "F32", [h], _f32(np.ones(h, dtype=np.float32))),
+                ("model.layers.0.self_attn.q_proj.weight", "F32", [nh * hd, h], _f32(rng.standard_normal((nh * hd, h)) * 0.05)),
+                ("model.layers.0.self_attn.k_proj.weight", "F32", [nkv * hd, h], _f32(rng.standard_normal((nkv * hd, h)) * 0.05)),
+                ("model.layers.0.self_attn.v_proj.weight", "F32", [nkv * hd, h], _f32(rng.standard_normal((nkv * hd, h)) * 0.05)),
+                ("model.layers.0.self_attn.o_proj.weight", "F32", [h, nh * hd], _f32(rng.standard_normal((h, nh * hd)) * 0.05)),
+                ("model.layers.0.mlp.gate_proj.weight", "F32", [inter, h], _f32(rng.standard_normal((inter, h)) * 0.05)),
+                ("model.layers.0.mlp.up_proj.weight", "F32", [inter, h], _f32(rng.standard_normal((inter, h)) * 0.05)),
+                ("model.layers.0.mlp.down_proj.weight", "F32", [h, inter], _f32(rng.standard_normal((h, inter)) * 0.05)),
+            ],
+        )
+        rt = ffi.NativeStreamingRuntime.open_safetensors(
+            model_dir,
+            max_seq_len=64,
+            kv_mode=0,
+            ram_budget_bytes=4 * 1024 * 1024,
+            enable_ngram_draft=False,
+        )
+        try:
+            rt.set_cancel(True)
+            with pytest.raises(ffi.NexusCancelledError):
+                rt.prefill_chunk_f32([1, 2, 3, 4], pos_start=0, update_kv=True, return_logits=True)
+            rt.set_cancel(False)
+            rt.reset()
+            out = rt.prefill_chunk_f32([1, 2, 3, 4], pos_start=0, update_kv=True, return_logits=True)
+            assert out is not None and out.shape == (v,) and bool(np.all(np.isfinite(out)))
+        finally:
+            rt.close()
+
+    # 2. SSE keepalive comments + JSON heartbeats during slow prefill across all 3 endpoints.
+    class _SlowPrefillBackend:
+        def __init__(self, delay_s: float) -> None:
+            self.delay_s = delay_s
+            self.events: list[threading.Event] = []
+            self.cancel_active_calls = 0
+
+        def cancel_active(self) -> None:
+            self.cancel_active_calls += 1
+            for ev in list(self.events):
+                ev.set()
+
+        async def generate_stream(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            cancel_event: threading.Event | None = None,
+            **kwargs: Any,
+        ):
+            ev = cancel_event if cancel_event is not None else threading.Event()
+            self.events.append(ev)
+            t_end = time.perf_counter() + self.delay_s
+            while time.perf_counter() < t_end:
+                if ev.is_set():
+                    return
+                await asyncio.sleep(0.01)
+            yield "ok"
+
+    slow_be = _SlowPrefillBackend(delay_s=0.18)
+    app_hb = create_app(backend=slow_be, ping_interval_s=0.05)
+    client = TestClient(app_hb)
+
+    r_oai = client.post(
+        "/v1/chat/completions",
+        json={"model": "nexus", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+    )
+    assert r_oai.status_code == 200
+    assert ": keepalive" in r_oai.text and '"delta": {}' in r_oai.text and "ok" in r_oai.text
+
+    r_ant = client.post(
+        "/v1/messages",
+        json={"model": "nexus", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+    )
+    assert r_ant.status_code == 200
+    assert ": keepalive" in r_ant.text and "event: ping" in r_ant.text and "ok" in r_ant.text
+
+    r_rsp = client.post(
+        "/v1/responses",
+        json={"model": "nexus", "input": "hi", "stream": True},
+    )
+    assert r_rsp.status_code == 200
+    assert ": keepalive" in r_rsp.text and "event: response.heartbeat" in r_rsp.text and "ok" in r_rsp.text
+
+    met = client.get("/metrics")
+    assert met.status_code == 200
+    assert "nexus_sse_heartbeats_total" in met.text
+    assert "nexus_prefill_cancellations_total" in met.text
+
+    # 3. Real ASGI disconnect cancels slow prefill in < 0.5s across all 3 SSE endpoints.
+    async def _run_cancel_endpoint(path: str, payload: dict[str, Any]) -> None:
+        hang_be = _SlowPrefillBackend(delay_s=5.0)
+        app_c = create_app(backend=hang_be, ping_interval_s=0.05)
+        body = json.dumps(payload).encode("utf-8")
+        req_sent = False
+        disc_sent = False
+        t_start = time.perf_counter()
+
+        async def _receive() -> dict[str, Any]:
+            nonlocal req_sent, disc_sent
+            if not req_sent:
+                req_sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            if not disc_sent:
+                await asyncio.sleep(0.08)
+                disc_sent = True
+                return {"type": "http.disconnect"}
+            await asyncio.sleep(5.0)
+            return {"type": "http.disconnect"}
+
+        async def _send(_msg: dict[str, Any]) -> None:
+            return None
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+            "server": ("127.0.0.1", 8000),
+        }
+        await asyncio.wait_for(app_c(scope, _receive, _send), timeout=1.0)
+        elapsed = time.perf_counter() - t_start
+        assert elapsed < 0.5, f"{path} took {elapsed:.3f}s to cancel"
+        assert hang_be.events and hang_be.events[0].is_set() is True, f"{path} did not set cancel_event"
+        assert hang_be.cancel_active_calls >= 1, f"{path} did not call cancel_active()"
+
+    asyncio.run(
+        _run_cancel_endpoint(
+            "/v1/chat/completions",
+            {"model": "nexus", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+        )
+    )
+    asyncio.run(
+        _run_cancel_endpoint(
+            "/v1/messages",
+            {"model": "nexus", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+        )
+    )
+    asyncio.run(
+        _run_cancel_endpoint(
+            "/v1/responses",
+            {"model": "nexus", "input": "hi", "stream": True},
+        )
+    )
+
+
+def test_197_v53_first_read_instant_big_file_ingestion() -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from nexus import FirstReadDocumentIngestor
+    from nexus.api.server import create_app
+
+    # Build a ~50 KB (~12,500-token) multi-function source file with a unique target at ~line 900.
+    blocks: list[str] = ["# Synthetic Large Module Header", ""]
+    target_line_hint = 0
+    cur_line = 3
+    for i in range(260):
+        if i == 210:
+            target_line_hint = cur_line
+            blocks.extend([
+                "def compute_exact_checksum_v53(payload: bytes, salt: int = 1337) -> int:",
+                '    """Compute deterministic salted FNV-1a checksum for large-file recall verification."""',
+                "    acc = (0x811C9DC5 ^ salt) & 0xFFFFFFFF",
+                "    for b in payload:",
+                "        acc = ((acc ^ b) * 0x01000193) & 0xFFFFFFFF",
+                "    return acc",
+                "",
+            ])
+            cur_line += 7
+        else:
+            blocks.extend([
+                f"def helper_worker_{i:03d}(value: int) -> int:",
+                f'    """Routine synthetic transform worker number {i:03d}."""',
+                f"    step_a = value + {i * 3}",
+                f"    step_b = (step_a * 7) ^ {i + 11}",
+                "    return step_b & 0xFFFF",
+                "",
+            ])
+            cur_line += 6
+    big_text = "\n".join(blocks)
+    assert len(big_text) >= 40_000, f"expected >=40KB synthetic source, got {len(big_text)}"
+
+    ing = FirstReadDocumentIngestor()
+    res = ing.ingest_and_condense(
+        big_text,
+        query="where is compute_exact_checksum_v53 and what salt constant does it use",
+        doc_id="big_mod.py",
+        target_tokens=900,
+    )
+    assert res["ok"] is True
+    assert res["condensed"] is True
+    assert float(res["ingest_ms"]) < 200.0, f"ingest too slow: {res['ingest_ms']} ms"
+    assert float(res["compression_ratio"]) >= 8.0, f"ratio too low: {res['compression_ratio']}"
+    cond = str(res["condensed_text"])
+    assert "compute_exact_checksum_v53" in cond
+    assert "0x01000193" in cond
+    assert "salt: int = 1337" in cond
+    assert "[L" in cond
+
+    # Lossless 1-indexed line recall matches exact original lines.
+    exact_span = ing.doc_memory.get_lines("big_mod.py", start_line=target_line_hint, end_line=target_line_hint + 5)
+    orig_span = "\n".join(big_text.splitlines()[target_line_hint - 1 : target_line_hint + 5])
+    assert exact_span == orig_span
+
+    # Re-ingest hits SHA-256 content cache cleanly.
+    res_hit = ing.ingest_and_condense(
+        big_text,
+        query="compute_exact_checksum_v53",
+        doc_id="big_mod.py",
+        target_tokens=900,
+    )
+    assert res_hit["ok"] is True and int(ing.stats()["cache_hits_total"]) >= 1
+
+    # condense_messages preserves system prompt byte-for-byte.
+    sys_content = "You are a precise systems assistant. Preserve all invariants."
+    msgs_in = [
+        {"role": "system", "content": sys_content},
+        {
+            "role": "user",
+            "content": big_text + "\n\nExplain compute_exact_checksum_v53 salt constant.",
+        },
+    ]
+    msgs_out, c_info = ing.condense_messages(msgs_in, threshold_tokens=1500, target_tokens=900)
+    assert msgs_out[0]["content"] == sys_content
+    assert int(c_info["condensed_count"]) == 1
+    assert "0x01000193" in msgs_out[1]["content"]
+    assert "Explain compute_exact_checksum_v53" in msgs_out[1]["content"]
+
+    # FastAPI endpoints + X-Nexus-First-Read-Budget header integration.
+    seen_msgs: list[list[dict[str, Any]]] = []
+
+    class _EchoBackend:
+        async def generate_chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+            seen_msgs.append(list(messages))
+            return {"text": "verified"}
+
+    app = create_app(backend=_EchoBackend())
+    client = TestClient(app)
+
+    r_ing = client.post(
+        "/v1/nexus/documents/ingest",
+        json={
+            "doc_id": "api_big.py",
+            "text": big_text,
+            "query": "compute_exact_checksum_v53",
+            "target_tokens": 900,
+        },
+    )
+    assert r_ing.status_code == 200 and r_ing.json()["condensed"] is True
+    assert "0x01000193" in r_ing.json()["condensed_text"]
+
+    r_rec = client.post(
+        "/v1/nexus/documents/recall",
+        json={"doc_id": "api_big.py", "start_line": target_line_hint, "end_line": target_line_hint + 5},
+    )
+    assert r_rec.status_code == 200 and r_rec.json()["text"] == orig_span
+
+    r_rec_q = client.post(
+        "/v1/nexus/documents/recall",
+        json={"query": "compute_exact_checksum_v53", "top_k": 2},
+    )
+    assert r_rec_q.status_code == 200 and len(r_rec_q.json()["hits"]) >= 1
+
+    r_st = client.get("/v1/nexus/documents/stats")
+    assert r_st.status_code == 200 and int(r_st.json()["docs_indexed"]) >= 1
+
+    r_chat = client.post(
+        "/v1/chat/completions",
+        headers={"X-Nexus-First-Read-Budget": "900"},
+        json={
+            "model": "nexus",
+            "messages": [
+                {"role": "system", "content": sys_content},
+                {"role": "user", "content": big_text + "\n\nFind compute_exact_checksum_v53"},
+            ],
+        },
+    )
+    assert r_chat.status_code == 200
+    assert seen_msgs and seen_msgs[-1][0]["content"] == sys_content
+    assert len(seen_msgs[-1][1]["content"]) < 6000
+    assert "0x01000193" in seen_msgs[-1][1]["content"]
+
+    r_met = client.get("/metrics")
+    assert r_met.status_code == 200
+    assert "nexus_first_read_ingests_total" in r_met.text
+    assert "nexus_first_read_tokens_saved_total" in r_met.text
+
+
+def test_198_v53_universal_multimodal_first_read_and_bandwidth() -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from nexus import UniversalFirstReadPipeline, compute_effective_bandwidth_report
+    from nexus.api.server import create_app
+
+    mm = UniversalFirstReadPipeline()
+    rng = np.random.default_rng(53198)
+
+    # 1. Text (~50 KB synthetic module) with lossless line recall.
+    t_blocks: list[str] = ["# Multimodal Pipeline Test Module", ""]
+    t_line = 3
+    target_line = 0
+    for i in range(180):
+        if i == 140:
+            target_line = t_line
+            t_blocks.extend([
+                "def verify_pipe_width_marker_v53(seed: int = 99) -> int:",
+                "    magic_key = 0x5A3C9E17",
+                "    return (seed ^ magic_key) & 0xFFFFFFFF",
+                "",
+            ])
+            t_line += 4
+        else:
+            t_blocks.extend([
+                f"def worker_fn_{i:03d}(x: int) -> int:",
+                f"    return (x * {i + 3} + 17) & 0xFFFF",
+                f"    # padding comment line for worker_fn_{i:03d} to reach realistic module size",
+                "",
+            ])
+            t_line += 4
+    big_txt = "\n".join(t_blocks)
+    tr = mm.ingest_text(big_txt, query="verify_pipe_width_marker_v53 magic_key", doc_id="mm_doc.py", target_tokens=800)
+    assert tr["ok"] is True and tr["modality"] == "text"
+    assert float(tr["compression_ratio"]) >= 4.0
+    assert "0x5A3C9E17" in tr["condensed_text"]
+    assert mm.doc_ingestor.doc_memory.get_lines("mm_doc.py", target_line, target_line + 2) == "\n".join(
+        big_txt.splitlines()[target_line - 1 : target_line + 2]
+    )
+
+    # 2. Image patch embeddings [1024, 64] -> <=64 tokens + pixel image [128, 128, 3] lossless crop recall.
+    patches = rng.standard_normal((1024, 64)).astype(np.float32)
+    ir_p = mm.ingest_image(patches, artifact_id="img_patch", target_tokens=64)
+    assert ir_p["ok"] is True and ir_p["kept_units"] == 64
+    assert float(ir_p["compression_ratio"]) >= 16.0
+    assert ir_p["condensed_tokens"].shape == (64, 64)
+    assert np.array_equal(mm.recall_artifact("img_patch"), patches)
+
+    pix = rng.integers(0, 255, size=(128, 128, 3), dtype=np.uint8)
+    ir_x = mm.ingest_image(pix, artifact_id="img_pix", patch_size=16, target_tokens=16)
+    assert ir_x["ok"] is True and ir_x["raw_units"] == 64 and ir_x["kept_units"] == 16
+    assert float(ir_x["compression_ratio"]) == 4.0
+    crop = mm.recall_image_crop("img_pix", y0=20, y1=50, x0=10, x1=44)
+    assert crop is not None and np.array_equal(crop, pix[20:50, 10:44])
+
+    # SHA-256 cache hit on identical image.
+    ir_hit = mm.ingest_image(pix, artifact_id="img_pix", patch_size=16, target_tokens=16)
+    assert ir_hit["cache_hit"] is True
+
+    # 3. Video [40, 256, 32] mostly static with 2 scene changes -> >= 10x compression + exact frame recall.
+    base_frame = rng.standard_normal((256, 32)).astype(np.float32)
+    vid = np.repeat(base_frame[None, :, :], 40, axis=0).copy()
+    vid[15] = rng.standard_normal((256, 32)).astype(np.float32)
+    vid[28] = rng.standard_normal((256, 32)).astype(np.float32)
+    vr = mm.ingest_video(vid, artifact_id="vid_clip", sim_thresh=0.95, max_skip=16, target_tokens_per_frame=32)
+    assert vr["ok"] is True and vr["raw_units"] == 40 * 256
+    assert float(vr["compression_ratio"]) >= 10.0, f"video ratio={vr['compression_ratio']} < 10.0"
+    assert 0 in vr["kept_frame_indices"] and 15 in vr["kept_frame_indices"] and 28 in vr["kept_frame_indices"]
+    f15 = mm.recall_video_frame("vid_clip", 15)
+    assert f15 is not None and np.array_equal(f15, vid[15])
+
+    # 4. Audio 4s @ 16 kHz (1s modulated speech-like burst + 3s silence) -> >= 2.5x compression + exact segment recall.
+    sr = 16000
+    t_axis = np.arange(sr, dtype=np.float32) / float(sr)
+    speech_seg = (0.6 * np.sin(2.0 * np.pi * 440.0 * t_axis) * (0.5 + 0.5 * np.sin(2.0 * np.pi * 5.0 * t_axis))).astype(np.float32)
+    silence_seg = np.zeros(sr * 3, dtype=np.float32)
+    audio = np.concatenate([silence_seg[:sr], speech_seg, silence_seg[sr:]])
+    ar = mm.ingest_audio(audio, sample_rate=sr, artifact_id="aud_clip")
+    assert ar["ok"] is True and ar["duration_s"] == 4.0
+    assert float(ar["compression_ratio"]) >= 2.5, f"audio ratio={ar['compression_ratio']} < 2.5"
+    seg = mm.recall_audio_segment("aud_clip", start_s=1.0, end_s=2.0)
+    assert seg is not None and np.array_equal(seg, audio[sr : 2 * sr])
+
+    # 5. Repeated base64 media dedup leaves system message byte-for-byte untouched.
+    fake_b64 = "data:image/png;base64," + ("QUJDRA==" * 40)
+    sys_msg = "Preserve all system invariants verbatim."
+    m_out, m_info = mm.condense_multimodal_messages([
+        {"role": "system", "content": sys_msg},
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": fake_b64}},
+                {"type": "image_url", "image_url": {"url": fake_b64}},
+                {"type": "text", "text": "compare"},
+            ],
+        },
+    ])
+    assert m_out[0]["content"] == sys_msg
+    assert int(m_info["media_dedup_count"]) == 1
+
+    # 6. compute_effective_bandwidth_report honest multipliers & physical ceiling note.
+    mm_stats = mm.stats()
+    assert float(mm_stats["effective_input_multiplier"]) > 2.0
+    rep = compute_effective_bandwidth_report(
+        {
+            "ram_reclaimed_bytes": 1024 * 1024 * 64,
+            "zero_copy_bytes": 1024 * 1024 * 32,
+            "disk_bytes_read": 1000,
+            "disk_bytes_saved_vs_naive": 4000,
+        },
+        prefix_stats={"prefill_tokens_total": 100, "tokens_skipped_total": 900},
+        multimodal_stats=mm_stats,
+    )
+    assert float(rep["effective_input_multiplier"]) > 2.0
+    assert float(rep["prefix_reuse_multiplier"]) == 10.0
+    assert float(rep["effective_io_avoidance_multiplier"]) == 5.0
+    assert "DRAM/PCIe/NVMe" in rep["physical_ceiling_note"]
+
+    # 7. FastAPI endpoints + Prometheus metrics + /v1/nexus/stats bugfix check.
+    app = create_app()
+    client = TestClient(app)
+
+    r_txt = client.post(
+        "/v1/nexus/multimodal/ingest",
+        json={"modality": "text", "artifact_id": "api_t", "text": big_txt, "query": "magic_key", "target_tokens": 800},
+    )
+    assert r_txt.status_code == 200 and r_txt.json()["modality"] == "text"
+
+    r_img = client.post(
+        "/v1/nexus/multimodal/ingest",
+        json={"modality": "image", "artifact_id": "api_i", "data": patches[:128, :16].tolist(), "target_tokens": 16},
+    )
+    assert r_img.status_code == 200 and r_img.json()["kept_units"] == 16
+    assert r_img.json()["condensed_tokens_shape"] == [16, 16]
+
+    small_vid = np.repeat(rng.standard_normal((16, 8)).astype(np.float32)[None, :, :], 12, axis=0)
+    r_vid = client.post(
+        "/v1/nexus/multimodal/ingest",
+        json={"modality": "video", "artifact_id": "api_v", "frames": small_vid.tolist(), "target_tokens_per_frame": 4},
+    )
+    assert r_vid.status_code == 200 and float(r_vid.json()["compression_ratio"]) >= 10.0
+
+    r_aud = client.post(
+        "/v1/nexus/multimodal/ingest",
+        json={"modality": "audio", "artifact_id": "api_a", "samples": audio[::16].tolist(), "sample_rate": 1000},
+    )
+    assert r_aud.status_code == 200 and float(r_aud.json()["compression_ratio"]) >= 2.5
+
+    r_bw = client.get("/v1/nexus/bandwidth/report")
+    assert r_bw.status_code == 200
+    bw_j = r_bw.json()
+    assert float(bw_j["effective_input_multiplier"]) > 2.0
+    assert "physical_ceiling_note" in bw_j
+
+    r_st = client.get("/v1/nexus/stats")
+    assert r_st.status_code == 200
+
+    r_met = client.get("/metrics")
+    assert r_met.status_code == 200
+    assert "nexus_multimodal_ingests_total" in r_met.text
+    assert "nexus_multimodal_units_saved_total" in r_met.text
+    assert "nexus_effective_input_multiplier" in r_met.text
+
+
+
 
 

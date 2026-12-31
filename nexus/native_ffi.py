@@ -5150,6 +5150,13 @@ def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
         [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p],
         ctypes.c_int32,
     )
+    # v53.0 HYPERION fused GPU hooks v2 bridge
+    _bind_opt(
+        lib,
+        "nexus_cloud_fill_stream_gpu_hooks_v2",
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p],
+        ctypes.c_int32,
+    )
 
 
 def load_core_lib(
@@ -13476,6 +13483,39 @@ class NexusCloudHandle:
         hooks._owner = self  # type: ignore[attr-defined]
         return hooks
 
+    def fill_stream_gpu_hooks_v2(
+        self,
+        vram_budget_bytes: int,
+        stream_vram_cap_bytes: int,
+    ) -> Optional["NexusStreamGpuHooksV2C"]:
+        """Populate a `NexusStreamGpuHooksV2C` struct bound to this cloud handle's primary GPU."""
+        if not self._handle:
+            return None
+        fn = _cfunc(
+            self._lib,
+            "nexus_cloud_fill_stream_gpu_hooks_v2",
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+        )
+        if fn is None:
+            return None
+        hooks = NexusStreamGpuHooksV2C()
+        rc = int(
+            fn(
+                ctypes.c_void_p(_extract_raw_ptr(self._handle)),
+                max(0, int(vram_budget_bytes)),
+                max(0, int(stream_vram_cap_bytes)),
+                ctypes.byref(hooks),
+            )
+        )
+        if rc != 1:
+            return None
+        hooks._owner = self  # type: ignore[attr-defined]
+        return hooks
+
     def close(self) -> None:
         handle = getattr(self, "_handle", None)
         if handle and hasattr(self._lib, "nexus_cloud_destroy"):
@@ -20417,6 +20457,14 @@ class NexusStreamingConfigC(ctypes.Structure):
     ]
 
 
+# v53.0 HYPERION streaming GPU offload constants
+NEXUS_STREAM_GPU_FLAG_UNIFIED_MEMORY = 1
+NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR = 2
+NEXUS_GPU_CAP_COALESCED_FUSED_STREAM = 1 << 27
+NEXUS_GPU_CAP_UNIFIED_MEMORY = 1 << 28
+NEXUS_GGML_TYPE_F16 = 1
+
+
 class NexusStreamGpuHooksC(ctypes.Structure):
     """Exact ABI mirror of C `NexusStreamGpuHooks` (v52.0 OMNIVERSAL)."""
 
@@ -20429,6 +20477,58 @@ class NexusStreamGpuHooksC(ctypes.Structure):
         ("vram_budget_bytes", ctypes.c_uint64),
         ("stream_vram_cap_bytes", ctypes.c_uint64),
     ]
+
+
+class NexusStreamGpuHooksV2C(ctypes.Structure):
+    """Exact 96 B 64-bit ABI mirror of C `NexusStreamGpuHooksV2` (v53.0 HYPERION)."""
+
+    _fields_ = [
+        ("base", NexusStreamGpuHooksC),
+        ("multi_linear_shared_x_f32", ctypes.c_void_p),
+        ("ffn_act_down_f32", ctypes.c_void_p),
+        ("argmax_linear_f32", ctypes.c_void_p),
+        ("flags", ctypes.c_uint32),
+        ("min_gpu_m", ctypes.c_uint32),
+        ("put_tensor_zerocopy", ctypes.c_void_p),
+    ]
+
+
+class NexusStreamGpuStatsV2C(ctypes.Structure):
+    """Exact 112 B ABI mirror of C `NexusStreamGpuStatsV2` (v53.0 HYPERION)."""
+
+    _fields_ = [
+        ("vram_layers", ctypes.c_uint64),
+        ("vram_bytes_used", ctypes.c_uint64),
+        ("gpu_calls", ctypes.c_uint64),
+        ("cpu_calls", ctypes.c_uint64),
+        ("fused_gpu_calls", ctypes.c_uint64),
+        ("fused_projections_saved", ctypes.c_uint64),
+        ("ram_reclaimed_bytes", ctypes.c_uint64),
+        ("ple_cached_bytes", ctypes.c_uint64),
+        ("promoted_layers", ctypes.c_uint64),
+        ("gpu_argmax_calls", ctypes.c_uint64),
+        ("zero_copy_bytes", ctypes.c_uint64),
+        ("uma_cpu_routed_calls", ctypes.c_uint64),
+        ("moe_hot_cache_hits", ctypes.c_uint64),
+        ("moe_prefetch_calls", ctypes.c_uint64),
+    ]
+
+
+if ctypes.sizeof(ctypes.c_void_p) == 8:
+    assert ctypes.sizeof(NexusStreamGpuHooksC) == 56, "NexusStreamGpuHooksC must be 56 B"
+    assert ctypes.sizeof(NexusStreamGpuHooksV2C) == 96, "NexusStreamGpuHooksV2C must be 96 B"
+assert ctypes.sizeof(NexusStreamGpuStatsV2C) == 112, "NexusStreamGpuStatsV2C must be 112 B"
+
+
+_STREAM_GPU_STATS_V2_FIELDS: tuple[str, ...] = tuple(
+    name for name, _ctype in NexusStreamGpuStatsV2C._fields_
+)
+
+
+def _stream_gpu_stats_v2_to_dict(st: Optional[NexusStreamGpuStatsV2C] = None) -> dict[str, int]:
+    if st is None:
+        return {name: 0 for name in _STREAM_GPU_STATS_V2_FIELDS}
+    return {name: int(getattr(st, name)) for name in _STREAM_GPU_STATS_V2_FIELDS}
 
 
 class NexusStreamingStatsC(ctypes.Structure):
@@ -20578,6 +20678,10 @@ def _build_moe_disk_layer_desc_c(
     )
 
 
+class NexusCancelledError(RuntimeError):
+    """Raised when a native streaming runtime call is aborted via set_cancel(1) (rc=-2)."""
+
+
 class NativeStreamingRuntime:
     """Bounded-RAM C++20 sharded GGUF streaming runtime (`NexusStreamingRuntime`)."""
 
@@ -20593,6 +20697,7 @@ class NativeStreamingRuntime:
         self._vocab_size: int = int(vocab_size)
         self._hidden_dim: int = int(hidden_dim)
         self._attached_hooks: Optional[NexusStreamGpuHooksC] = None
+        self._attached_hooks_v2: Optional[NexusStreamGpuHooksV2C] = None
         self._attached_cloud: Any = None
         self._fn_destroy = _cfunc(lib, "nexus_streaming_runtime_destroy", None, ctypes.c_void_p)
         self._fn_reset = _cfunc(lib, "nexus_streaming_runtime_reset", None, ctypes.c_void_p)
@@ -20642,6 +20747,155 @@ class NativeStreamingRuntime:
             ctypes.POINTER(ctypes.c_uint64),
             ctypes.POINTER(ctypes.c_uint64),
             ctypes.POINTER(ctypes.c_uint64),
+        )
+        # v53.0 HYPERION optional C-ABI bindings (degrade cleanly on older DLLs)
+        self._fn_attach_gpu_v2 = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_attach_gpu_v2",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.POINTER(NexusStreamGpuHooksV2C),
+            )
+            if getattr(lib, "nexus_streaming_runtime_attach_gpu_v2", None) is not None
+            else None
+        )
+        self._fn_get_gpu_stats_v2 = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_get_gpu_stats_v2",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.POINTER(NexusStreamGpuStatsV2C),
+            )
+            if getattr(lib, "nexus_streaming_runtime_get_gpu_stats_v2", None) is not None
+            else None
+        )
+        self._fn_forward_last = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_forward_last_f32",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+            )
+            if getattr(lib, "nexus_streaming_runtime_forward_last_f32", None) is not None
+            else None
+        )
+        self._fn_prefill_chunk = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_prefill_chunk_f32",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            )
+            if getattr(lib, "nexus_streaming_runtime_prefill_chunk_f32", None) is not None
+            else None
+        )
+        self._fn_embed_tokens = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_embed_tokens_f32",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+            )
+            if getattr(lib, "nexus_streaming_runtime_embed_tokens_f32", None) is not None
+            else None
+        )
+        self._fn_forward_embeds_last = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_forward_embeds_last_f32",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            )
+            if getattr(lib, "nexus_streaming_runtime_forward_embeds_last_f32", None) is not None
+            else None
+        )
+        self._fn_save_state_file = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_save_state_file",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+            )
+            if getattr(lib, "nexus_streaming_runtime_save_state_file", None) is not None
+            else None
+        )
+        self._fn_load_state_file = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_load_state_file",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+            )
+            if getattr(lib, "nexus_streaming_runtime_load_state_file", None) is not None
+            else None
+        )
+        self._fn_save_state_mem = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_save_state_mem",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint64,
+                ctypes.POINTER(ctypes.c_uint64),
+            )
+            if getattr(lib, "nexus_streaming_runtime_save_state_mem", None) is not None
+            else None
+        )
+        self._fn_load_state_mem = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_load_state_mem",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint64,
+            )
+            if getattr(lib, "nexus_streaming_runtime_load_state_mem", None) is not None
+            else None
+        )
+        self._fn_rewind_to_pos = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_rewind_to_pos",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            )
+            if getattr(lib, "nexus_streaming_runtime_rewind_to_pos", None) is not None
+            else None
+        )
+        self._fn_set_cancel = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_set_cancel",
+                None,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+            )
+            if getattr(lib, "nexus_streaming_runtime_set_cancel", None) is not None
+            else None
         )
 
     @classmethod
@@ -20816,6 +21070,273 @@ class NativeStreamingRuntime:
             "cpu_calls": int(cpu_calls.value),
         }
 
+    def attach_gpu_v2(
+        self,
+        hooks_or_none: Optional[NexusStreamGpuHooksV2C],
+        *,
+        cloud_owner: Any = None,
+    ) -> int:
+        """Attach or detach v53.0 fused GPU V2 offload hooks."""
+        if not self._handle or self._fn_attach_gpu_v2 is None:
+            raise RuntimeError("NativeStreamingRuntime is closed or attach_gpu_v2 is unavailable")
+        prev_hooks = self._attached_hooks
+        prev_hooks_v2 = self._attached_hooks_v2
+        prev_cloud = self._attached_cloud
+        try:
+            if hooks_or_none is None:
+                rc = int(self._fn_attach_gpu_v2(ctypes.c_void_p(self._handle), None))
+                if rc != 0:
+                    raise RuntimeError(f"nexus_streaming_runtime_attach_gpu_v2(detach) failed rc={rc}")
+                self._attached_hooks = None
+                self._attached_hooks_v2 = None
+                self._attached_cloud = None
+                return rc
+            if not isinstance(hooks_or_none, NexusStreamGpuHooksV2C):
+                raise TypeError(f"Expected NexusStreamGpuHooksV2C or None, got {type(hooks_or_none).__name__}")
+            rc = int(self._fn_attach_gpu_v2(ctypes.c_void_p(self._handle), ctypes.byref(hooks_or_none)))
+            if rc != 0:
+                self._attached_hooks = None
+                self._attached_hooks_v2 = None
+                self._attached_cloud = None
+                raise RuntimeError(f"nexus_streaming_runtime_attach_gpu_v2 failed rc={rc}")
+            self._attached_hooks = None
+            self._attached_hooks_v2 = hooks_or_none
+            self._attached_cloud = cloud_owner if cloud_owner is not None else getattr(hooks_or_none, "_owner", None)
+            return rc
+        finally:
+            del prev_hooks, prev_hooks_v2, prev_cloud
+
+    def get_gpu_stats_v2(self) -> dict[str, int]:
+        """Query all 14 v53.0 GPU V2 offload counters."""
+        if not self._handle:
+            raise RuntimeError("NativeStreamingRuntime is closed")
+        if self._fn_get_gpu_stats_v2 is None:
+            return _stream_gpu_stats_v2_to_dict(None)
+        st = NexusStreamGpuStatsV2C()
+        rc = int(self._fn_get_gpu_stats_v2(ctypes.c_void_p(self._handle), ctypes.byref(st)))
+        if rc != 0:
+            raise RuntimeError(f"nexus_streaming_runtime_get_gpu_stats_v2 failed rc={rc}")
+        return _stream_gpu_stats_v2_to_dict(st)
+
+    def forward_last_f32(
+        self,
+        tokens: Sequence[int] | np.ndarray,
+        pos_start: int = 0,
+        out_last_logits: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """Run forward pass and compute only the last-token logits `[vocab_size]`."""
+        if not self._handle or self._fn_forward_last is None:
+            raise RuntimeError("NativeStreamingRuntime is closed or forward_last_f32 is unavailable")
+        ids = np.ascontiguousarray(tokens, dtype=np.int32).ravel()
+        n_tok = int(ids.size)
+        if n_tok == 0:
+            raise ValueError("tokens must be non-empty")
+        vsz = self._vocab_size or int(self.get_stats()["vocab_size"])
+        if vsz <= 0:
+            raise RuntimeError("Invalid vocab_size from NativeStreamingRuntime")
+        if (
+            out_last_logits is not None
+            and isinstance(out_last_logits, np.ndarray)
+            and out_last_logits.dtype == np.float32
+            and out_last_logits.flags.c_contiguous
+            and out_last_logits.size >= vsz
+        ):
+            out = out_last_logits
+        else:
+            out = np.empty(vsz, dtype=np.float32)
+        rc = int(
+            self._fn_forward_last(
+                ctypes.c_void_p(self._handle),
+                ids.ctypes.data,
+                n_tok,
+                max(0, int(pos_start)),
+                out.ctypes.data,
+            )
+        )
+        if rc == -2:
+            raise NexusCancelledError("nexus_streaming_runtime_forward_last_f32 cancelled (rc=-2)")
+        if rc != 0:
+            raise RuntimeError(f"nexus_streaming_runtime_forward_last_f32 failed rc={rc}")
+        return out
+
+    def prefill_chunk_f32(
+        self,
+        tokens: Sequence[int] | np.ndarray,
+        pos_start: int = 0,
+        *,
+        update_kv: bool = True,
+        return_logits: bool = False,
+        out_last_logits: Optional[np.ndarray] = None,
+    ) -> Optional[np.ndarray]:
+        """Run chunked prefill; skips final RMSNorm & LM head when logits are not requested."""
+        if not self._handle or self._fn_prefill_chunk is None:
+            raise RuntimeError("NativeStreamingRuntime is closed or prefill_chunk_f32 is unavailable")
+        ids = np.ascontiguousarray(tokens, dtype=np.int32).ravel()
+        n_tok = int(ids.size)
+        if n_tok == 0:
+            raise ValueError("tokens must be non-empty")
+        want_logits = bool(return_logits or out_last_logits is not None)
+        out: Optional[np.ndarray] = None
+        out_ptr: int = 0
+        if want_logits:
+            vsz = self._vocab_size or int(self.get_stats()["vocab_size"])
+            if vsz <= 0:
+                raise RuntimeError("Invalid vocab_size from NativeStreamingRuntime")
+            if (
+                out_last_logits is not None
+                and isinstance(out_last_logits, np.ndarray)
+                and out_last_logits.dtype == np.float32
+                and out_last_logits.flags.c_contiguous
+                and out_last_logits.size >= vsz
+            ):
+                out = out_last_logits
+            else:
+                out = np.empty(vsz, dtype=np.float32)
+            out_ptr = int(out.ctypes.data)
+        rc = int(
+            self._fn_prefill_chunk(
+                ctypes.c_void_p(self._handle),
+                ids.ctypes.data,
+                n_tok,
+                max(0, int(pos_start)),
+                1 if update_kv else 0,
+                ctypes.c_void_p(out_ptr) if out_ptr else None,
+            )
+        )
+        if rc == -2:
+            raise NexusCancelledError("nexus_streaming_runtime_prefill_chunk_f32 cancelled (rc=-2)")
+        if rc != 0:
+            raise RuntimeError(f"nexus_streaming_runtime_prefill_chunk_f32 failed rc={rc}")
+        return out
+
+    def embed_tokens_f32(
+        self,
+        tokens: Sequence[int] | np.ndarray,
+        out_embeds_f32: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """Gather raw token embeddings `[n_tokens, hidden_dim]` without running layers."""
+        if not self._handle or self._fn_embed_tokens is None:
+            raise RuntimeError("NativeStreamingRuntime is closed or embed_tokens_f32 is unavailable")
+        ids = np.ascontiguousarray(tokens, dtype=np.int32).ravel()
+        n_tok = int(ids.size)
+        if n_tok == 0:
+            raise ValueError("tokens must be non-empty")
+        hsz = self._hidden_dim or int(self.get_stats()["hidden_dim"])
+        if hsz <= 0:
+            raise RuntimeError("Invalid hidden_dim from NativeStreamingRuntime")
+        if (
+            out_embeds_f32 is not None
+            and isinstance(out_embeds_f32, np.ndarray)
+            and out_embeds_f32.dtype == np.float32
+            and out_embeds_f32.flags.c_contiguous
+            and out_embeds_f32.size >= n_tok * hsz
+        ):
+            out = out_embeds_f32
+        else:
+            out = np.empty((n_tok, hsz), dtype=np.float32)
+        rc = int(
+            self._fn_embed_tokens(
+                ctypes.c_void_p(self._handle),
+                ids.ctypes.data,
+                n_tok,
+                out.ctypes.data,
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nexus_streaming_runtime_embed_tokens_f32 failed rc={rc}")
+        return out
+
+    def forward_embeds_last_f32(
+        self,
+        embeds_f32: np.ndarray,
+        pos_start: int = 0,
+        *,
+        update_kv: bool = True,
+        return_logits: bool = False,
+        out_last_logits: Optional[np.ndarray] = None,
+    ) -> Optional[np.ndarray]:
+        """Run transformer layers on `[n_tokens, hidden_dim]` embeddings (optional last-token logits)."""
+        if not self._handle or self._fn_forward_embeds_last is None:
+            raise RuntimeError("NativeStreamingRuntime is closed or forward_embeds_last_f32 is unavailable")
+        emb = _ensure_f32_c(embeds_f32)
+        if emb.ndim != 2 or emb.shape[0] == 0:
+            raise ValueError(f"Expected embeds_f32 shape [n_tokens, hidden_dim] with n_tokens > 0, got {emb.shape}")
+        n_tok = int(emb.shape[0])
+        want_logits = bool(return_logits or out_last_logits is not None)
+        out: Optional[np.ndarray] = None
+        out_ptr: int = 0
+        if want_logits:
+            vsz = self._vocab_size or int(self.get_stats()["vocab_size"])
+            if vsz <= 0:
+                raise RuntimeError("Invalid vocab_size from NativeStreamingRuntime")
+            if (
+                out_last_logits is not None
+                and isinstance(out_last_logits, np.ndarray)
+                and out_last_logits.dtype == np.float32
+                and out_last_logits.flags.c_contiguous
+                and out_last_logits.size >= vsz
+            ):
+                out = out_last_logits
+            else:
+                out = np.empty(vsz, dtype=np.float32)
+            out_ptr = int(out.ctypes.data)
+        rc = int(
+            self._fn_forward_embeds_last(
+                ctypes.c_void_p(self._handle),
+                emb.ctypes.data,
+                n_tok,
+                max(0, int(pos_start)),
+                1 if update_kv else 0,
+                ctypes.c_void_p(out_ptr) if out_ptr else None,
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nexus_streaming_runtime_forward_embeds_last_f32 failed rc={rc}")
+        return out
+
+    def save_state_file(self, path: str | os.PathLike[str]) -> int:
+        """Persist binary KV/SSM snapshot (`NXSS0001`) to `path`."""
+        if not self._handle or self._fn_save_state_file is None:
+            raise RuntimeError("NativeStreamingRuntime is closed or save_state_file is unavailable")
+        rc = int(self._fn_save_state_file(ctypes.c_void_p(self._handle), os.fspath(path).encode("utf-8")))
+        if rc != 0:
+            raise RuntimeError(f"nexus_streaming_runtime_save_state_file failed rc={rc} for {path!r}")
+        return rc
+
+    def load_state_file(self, path: str | os.PathLike[str]) -> int:
+        """Restore binary KV/SSM snapshot (`NXSS0001`) from `path`."""
+        if not self._handle or self._fn_load_state_file is None:
+            raise RuntimeError("NativeStreamingRuntime is closed or load_state_file is unavailable")
+        rc = int(self._fn_load_state_file(ctypes.c_void_p(self._handle), os.fspath(path).encode("utf-8")))
+        if rc != 0:
+            raise RuntimeError(f"nexus_streaming_runtime_load_state_file failed rc={rc} for {path!r}")
+        return rc
+
+    def save_state_mem(self) -> bytes:
+        """Serialize binary KV/SSM snapshot (`NXSS0001`) directly into memory."""
+        if not self._handle or self._fn_save_state_mem is None:
+            raise RuntimeError("NativeStreamingRuntime is closed or save_state_mem is unavailable")
+        return _streaming_save_state_mem_call(self._fn_save_state_mem, self._handle)
+
+    def load_state_mem(self, blob: bytes | bytearray | memoryview) -> None:
+        """Restore binary KV/SSM snapshot (`NXSS0001`) directly from memory."""
+        if not self._handle or self._fn_load_state_mem is None:
+            raise RuntimeError("NativeStreamingRuntime is closed or load_state_mem is unavailable")
+        _streaming_load_state_mem_call(self._fn_load_state_mem, self._handle, blob)
+
+    def rewind_to_pos(self, target_pos: int) -> int:
+        """O(1) KV prefix rewind to `target_pos`; returns 1 rewound, 0 non-rewindable."""
+        if not self._handle or self._fn_rewind_to_pos is None:
+            raise RuntimeError("NativeStreamingRuntime is closed or rewind_to_pos is unavailable")
+        return _streaming_rewind_to_pos_call(self._fn_rewind_to_pos, self._handle, target_pos)
+
+    def set_cancel(self, cancel: bool = True) -> None:
+        """Lock-free prefill/decode cancellation toggle checked at layer/expert boundaries."""
+        h = self._handle
+        fn = self._fn_set_cancel
+        if h and fn is not None:
+            fn(ctypes.c_void_p(h), 1 if cancel else 0)
+
     def get_stats(self) -> dict[str, Any]:
         if not self._handle or self._fn_stats is None:
             raise RuntimeError("NativeStreamingRuntime is closed")
@@ -20943,8 +21464,9 @@ class NativeStreamingRuntime:
                 if self._fn_destroy is not None:
                     self._fn_destroy(ctypes.c_void_p(h))
             finally:
-                # Release retained hook/cloud refs only after native detach_gpu completes.
+                # Release retained hook/cloud refs only after native detach completes.
                 self._attached_hooks = None
+                self._attached_hooks_v2 = None
                 self._attached_cloud = None
 
     def __enter__(self) -> "NativeStreamingRuntime":
@@ -21251,3 +21773,527 @@ def cloud_gpu_compute_tier_plan(
         "use_disk_kv": bool(disk_kv.value != 0),
         "ok": bool(rc == 1),
     }
+
+
+# ---------------------------------------------------------------------------
+# NEXUS v53.0 HYPERION Streaming GPU V2 & Prefix Snapshot Thin Wrappers
+# ---------------------------------------------------------------------------
+def _raw_streaming_stats_dims(raw_h: int) -> tuple[int, int]:
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_get_stats",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(NexusStreamingStatsC),
+    )
+    if fn is None or not raw_h:
+        return 0, 0
+    st = NexusStreamingStatsC()
+    if int(fn(ctypes.c_void_p(raw_h), ctypes.byref(st))) != 0:
+        return 0, 0
+    return int(st.vocab_size), int(st.hidden_dim)
+
+
+def cloud_fill_stream_gpu_hooks_v2(
+    cloud_handle: int | ctypes.c_void_p | Any,
+    vram_budget_bytes: int,
+    stream_vram_cap_bytes: int,
+) -> Optional[NexusStreamGpuHooksV2C]:
+    """Populate a `NexusStreamGpuHooksV2C` struct from a `NexusCloudHandle` or raw handle."""
+    if isinstance(cloud_handle, NexusCloudHandle):
+        return cloud_handle.fill_stream_gpu_hooks_v2(vram_budget_bytes, stream_vram_cap_bytes)
+    lib = _get_cloud_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_cloud_fill_stream_gpu_hooks_v2",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+    )
+    raw_h = _extract_raw_ptr(cloud_handle)
+    if fn is None or not raw_h:
+        return None
+    hooks = NexusStreamGpuHooksV2C()
+    rc = int(
+        fn(
+            ctypes.c_void_p(raw_h),
+            max(0, int(vram_budget_bytes)),
+            max(0, int(stream_vram_cap_bytes)),
+            ctypes.byref(hooks),
+        )
+    )
+    if rc != 1:
+        return None
+    hooks._owner = cloud_handle  # type: ignore[attr-defined]
+    return hooks
+
+
+def streaming_attach_gpu_v2(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    hooks_v2_or_null: Optional[NexusStreamGpuHooksV2C],
+    *,
+    cloud_owner: Any = None,
+) -> int:
+    """Thin wrapper over `nexus_streaming_runtime_attach_gpu_v2`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.attach_gpu_v2(hooks_v2_or_null, cloud_owner=cloud_owner)
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_attach_gpu_v2",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(NexusStreamGpuHooksV2C),
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        raise RuntimeError("nexus_streaming_runtime_attach_gpu_v2 is unavailable or handle is null")
+    ptr = None if hooks_v2_or_null is None else ctypes.byref(hooks_v2_or_null)
+    rc = int(fn(ctypes.c_void_p(raw_h), ptr))
+    if rc != 0:
+        raise RuntimeError(f"nexus_streaming_runtime_attach_gpu_v2 failed rc={rc}")
+    return rc
+
+
+def streaming_get_gpu_stats_v2(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+) -> dict[str, int]:
+    """Thin wrapper over `nexus_streaming_runtime_get_gpu_stats_v2`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.get_gpu_stats_v2()
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_get_gpu_stats_v2",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(NexusStreamGpuStatsV2C),
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        return _stream_gpu_stats_v2_to_dict(None)
+    st = NexusStreamGpuStatsV2C()
+    rc = int(fn(ctypes.c_void_p(raw_h), ctypes.byref(st)))
+    if rc != 0:
+        raise RuntimeError(f"nexus_streaming_runtime_get_gpu_stats_v2 failed rc={rc}")
+    return _stream_gpu_stats_v2_to_dict(st)
+
+
+def streaming_forward_last_f32(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    tokens: Sequence[int] | np.ndarray,
+    pos_start: int = 0,
+    out_last_logits: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Thin wrapper over `nexus_streaming_runtime_forward_last_f32`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.forward_last_f32(tokens, pos_start=pos_start, out_last_logits=out_last_logits)
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_forward_last_f32",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        raise RuntimeError("nexus_streaming_runtime_forward_last_f32 is unavailable or handle is null")
+    ids = np.ascontiguousarray(tokens, dtype=np.int32).ravel()
+    if ids.size == 0:
+        raise ValueError("tokens must be non-empty")
+    if (
+        out_last_logits is not None
+        and isinstance(out_last_logits, np.ndarray)
+        and out_last_logits.dtype == np.float32
+        and out_last_logits.flags.c_contiguous
+    ):
+        out = out_last_logits
+    else:
+        vsz, _ = _raw_streaming_stats_dims(raw_h)
+        if vsz <= 0:
+            raise RuntimeError("Could not determine vocab_size for streaming_forward_last_f32")
+        out = np.empty(vsz, dtype=np.float32)
+    rc = int(fn(ctypes.c_void_p(raw_h), ids.ctypes.data, int(ids.size), max(0, int(pos_start)), out.ctypes.data))
+    if rc == -2:
+        raise NexusCancelledError("nexus_streaming_runtime_forward_last_f32 cancelled (rc=-2)")
+    if rc != 0:
+        raise RuntimeError(f"nexus_streaming_runtime_forward_last_f32 failed rc={rc}")
+    return out
+
+
+def streaming_prefill_chunk_f32(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    tokens: Sequence[int] | np.ndarray,
+    pos_start: int = 0,
+    update_kv: bool = True,
+    out_last_logits: Optional[np.ndarray] = None,
+    *,
+    return_logits: bool = False,
+) -> Optional[np.ndarray]:
+    """Thin wrapper over `nexus_streaming_runtime_prefill_chunk_f32`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.prefill_chunk_f32(
+            tokens,
+            pos_start=pos_start,
+            update_kv=update_kv,
+            return_logits=return_logits,
+            out_last_logits=out_last_logits,
+        )
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_prefill_chunk_f32",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        raise RuntimeError("nexus_streaming_runtime_prefill_chunk_f32 is unavailable or handle is null")
+    ids = np.ascontiguousarray(tokens, dtype=np.int32).ravel()
+    if ids.size == 0:
+        raise ValueError("tokens must be non-empty")
+    out: Optional[np.ndarray] = None
+    out_ptr = 0
+    if return_logits or out_last_logits is not None:
+        if (
+            out_last_logits is not None
+            and isinstance(out_last_logits, np.ndarray)
+            and out_last_logits.dtype == np.float32
+            and out_last_logits.flags.c_contiguous
+        ):
+            out = out_last_logits
+        else:
+            vsz, _ = _raw_streaming_stats_dims(raw_h)
+            if vsz <= 0:
+                raise RuntimeError("Could not determine vocab_size for streaming_prefill_chunk_f32")
+            out = np.empty(vsz, dtype=np.float32)
+        out_ptr = int(out.ctypes.data)
+    rc = int(
+        fn(
+            ctypes.c_void_p(raw_h),
+            ids.ctypes.data,
+            int(ids.size),
+            max(0, int(pos_start)),
+            1 if update_kv else 0,
+            ctypes.c_void_p(out_ptr) if out_ptr else None,
+        )
+    )
+    if rc == -2:
+        raise NexusCancelledError("nexus_streaming_runtime_prefill_chunk_f32 cancelled (rc=-2)")
+    if rc != 0:
+        raise RuntimeError(f"nexus_streaming_runtime_prefill_chunk_f32 failed rc={rc}")
+    return out
+
+
+def streaming_embed_tokens_f32(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    tokens: Sequence[int] | np.ndarray,
+    out_embeds_f32: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Thin wrapper over `nexus_streaming_runtime_embed_tokens_f32`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.embed_tokens_f32(tokens, out_embeds_f32=out_embeds_f32)
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_embed_tokens_f32",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        raise RuntimeError("nexus_streaming_runtime_embed_tokens_f32 is unavailable or handle is null")
+    ids = np.ascontiguousarray(tokens, dtype=np.int32).ravel()
+    if ids.size == 0:
+        raise ValueError("tokens must be non-empty")
+    if (
+        out_embeds_f32 is not None
+        and isinstance(out_embeds_f32, np.ndarray)
+        and out_embeds_f32.dtype == np.float32
+        and out_embeds_f32.flags.c_contiguous
+    ):
+        out = out_embeds_f32
+    else:
+        _, hsz = _raw_streaming_stats_dims(raw_h)
+        if hsz <= 0:
+            raise RuntimeError("Could not determine hidden_dim for streaming_embed_tokens_f32")
+        out = np.empty((int(ids.size), hsz), dtype=np.float32)
+    rc = int(fn(ctypes.c_void_p(raw_h), ids.ctypes.data, int(ids.size), out.ctypes.data))
+    if rc != 0:
+        raise RuntimeError(f"nexus_streaming_runtime_embed_tokens_f32 failed rc={rc}")
+    return out
+
+
+def streaming_forward_embeds_last_f32(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    embeds_f32: np.ndarray,
+    pos_start: int = 0,
+    update_kv: bool = True,
+    out_last_logits: Optional[np.ndarray] = None,
+    *,
+    return_logits: bool = False,
+) -> Optional[np.ndarray]:
+    """Thin wrapper over `nexus_streaming_runtime_forward_embeds_last_f32`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.forward_embeds_last_f32(
+            embeds_f32,
+            pos_start=pos_start,
+            update_kv=update_kv,
+            return_logits=return_logits,
+            out_last_logits=out_last_logits,
+        )
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_forward_embeds_last_f32",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        raise RuntimeError("nexus_streaming_runtime_forward_embeds_last_f32 is unavailable or handle is null")
+    emb = _ensure_f32_c(embeds_f32)
+    if emb.ndim != 2 or emb.shape[0] == 0:
+        raise ValueError(f"Expected embeds_f32 shape [n_tokens, hidden_dim] with n_tokens > 0, got {emb.shape}")
+    out: Optional[np.ndarray] = None
+    out_ptr = 0
+    if return_logits or out_last_logits is not None:
+        if (
+            out_last_logits is not None
+            and isinstance(out_last_logits, np.ndarray)
+            and out_last_logits.dtype == np.float32
+            and out_last_logits.flags.c_contiguous
+        ):
+            out = out_last_logits
+        else:
+            vsz, _ = _raw_streaming_stats_dims(raw_h)
+            if vsz <= 0:
+                raise RuntimeError("Could not determine vocab_size for streaming_forward_embeds_last_f32")
+            out = np.empty(vsz, dtype=np.float32)
+        out_ptr = int(out.ctypes.data)
+    rc = int(
+        fn(
+            ctypes.c_void_p(raw_h),
+            emb.ctypes.data,
+            int(emb.shape[0]),
+            max(0, int(pos_start)),
+            1 if update_kv else 0,
+            ctypes.c_void_p(out_ptr) if out_ptr else None,
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"nexus_streaming_runtime_forward_embeds_last_f32 failed rc={rc}")
+    return out
+
+
+def streaming_save_state_file(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    path_utf8: str | os.PathLike[str],
+) -> int:
+    """Thin wrapper over `nexus_streaming_runtime_save_state_file`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.save_state_file(path_utf8)
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_save_state_file",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        raise RuntimeError("nexus_streaming_runtime_save_state_file is unavailable or handle is null")
+    rc = int(fn(ctypes.c_void_p(raw_h), os.fspath(path_utf8).encode("utf-8")))
+    if rc != 0:
+        raise RuntimeError(f"nexus_streaming_runtime_save_state_file failed rc={rc} for {path_utf8!r}")
+    return rc
+
+
+def streaming_load_state_file(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    path_utf8: str | os.PathLike[str],
+) -> int:
+    """Thin wrapper over `nexus_streaming_runtime_load_state_file`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.load_state_file(path_utf8)
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_load_state_file",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        raise RuntimeError("nexus_streaming_runtime_load_state_file is unavailable or handle is null")
+    rc = int(fn(ctypes.c_void_p(raw_h), os.fspath(path_utf8).encode("utf-8")))
+    if rc != 0:
+        raise RuntimeError(f"nexus_streaming_runtime_load_state_file failed rc={rc} for {path_utf8!r}")
+    return rc
+
+
+def _streaming_save_state_mem_call(fn: Any, raw_h: int) -> bytes:
+    need = ctypes.c_uint64(0)
+    rc = int(fn(ctypes.c_void_p(raw_h), None, 0, ctypes.byref(need)))
+    if rc not in (0, -2):
+        raise RuntimeError(f"nexus_streaming_runtime_save_state_mem size query failed rc={rc}")
+    cap = int(need.value)
+    for _ in range(3):
+        if cap == 0:
+            if rc == 0:
+                return b""
+            raise RuntimeError(f"nexus_streaming_runtime_save_state_mem returned empty size rc={rc}")
+        buf = (ctypes.c_uint8 * cap)()
+        written = ctypes.c_uint64(0)
+        rc = int(
+            fn(
+                ctypes.c_void_p(raw_h),
+                ctypes.cast(buf, ctypes.c_void_p),
+                ctypes.c_uint64(cap),
+                ctypes.byref(written),
+            )
+        )
+        if rc == 0:
+            n = int(written.value)
+            if n < 0 or n > cap:
+                raise RuntimeError(f"nexus_streaming_runtime_save_state_mem invalid size {n} > cap {cap}")
+            return ctypes.string_at(buf, n) if n > 0 else b""
+        if rc == -2:
+            new_cap = int(written.value)
+            if new_cap <= cap:
+                raise RuntimeError(
+                    f"nexus_streaming_runtime_save_state_mem buffer too small without growth ({new_cap} <= {cap})"
+                )
+            cap = new_cap
+            continue
+        raise RuntimeError(f"nexus_streaming_runtime_save_state_mem failed rc={rc}")
+    raise RuntimeError("nexus_streaming_runtime_save_state_mem failed after -2 retries")
+
+
+def _streaming_load_state_mem_call(
+    fn: Any,
+    raw_h: int,
+    blob: bytes | bytearray | memoryview,
+) -> None:
+    if isinstance(blob, bytes):
+        n = len(blob)
+        if n <= 0:
+            raise RuntimeError("nexus_streaming_runtime_load_state_mem failed: empty state blob")
+        rc = int(fn(ctypes.c_void_p(raw_h), ctypes.c_char_p(blob), ctypes.c_uint64(n)))
+    elif isinstance(blob, bytearray):
+        n = len(blob)
+        if n <= 0:
+            raise RuntimeError("nexus_streaming_runtime_load_state_mem failed: empty state blob")
+        c_arr = (ctypes.c_uint8 * n).from_buffer(blob)
+        rc = int(fn(ctypes.c_void_p(raw_h), ctypes.cast(c_arr, ctypes.c_void_p), ctypes.c_uint64(n)))
+    else:
+        mv = memoryview(blob)
+        n = int(mv.nbytes)
+        if n <= 0:
+            raise RuntimeError("nexus_streaming_runtime_load_state_mem failed: empty state blob")
+        if mv.readonly or not mv.c_contiguous:
+            raw = mv.tobytes()
+            rc = int(fn(ctypes.c_void_p(raw_h), ctypes.c_char_p(raw), ctypes.c_uint64(n)))
+        else:
+            c_arr = (ctypes.c_uint8 * n).from_buffer(mv.cast("B"))
+            rc = int(fn(ctypes.c_void_p(raw_h), ctypes.cast(c_arr, ctypes.c_void_p), ctypes.c_uint64(n)))
+    if rc != 0:
+        raise RuntimeError(f"nexus_streaming_runtime_load_state_mem failed rc={rc}")
+
+
+def _streaming_rewind_to_pos_call(fn: Any, raw_h: int, target_pos: int) -> int:
+    pos = int(target_pos)
+    if pos < 0 or pos > 0xFFFFFFFF:
+        raise ValueError(f"target_pos out of uint32 range: {target_pos}")
+    rc = int(fn(ctypes.c_void_p(raw_h), ctypes.c_uint32(pos)))
+    if rc < 0:
+        raise RuntimeError(f"nexus_streaming_runtime_rewind_to_pos failed rc={rc} for target_pos={pos}")
+    return rc
+
+
+def streaming_save_state_mem(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+) -> bytes:
+    """Thin wrapper over `nexus_streaming_runtime_save_state_mem`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.save_state_mem()
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_save_state_mem",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_uint64),
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        raise RuntimeError("nexus_streaming_runtime_save_state_mem is unavailable or handle is null")
+    return _streaming_save_state_mem_call(fn, raw_h)
+
+
+def streaming_load_state_mem(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    blob: bytes | bytearray | memoryview,
+) -> None:
+    """Thin wrapper over `nexus_streaming_runtime_load_state_mem`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        rt.load_state_mem(blob)
+        return
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_load_state_mem",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        raise RuntimeError("nexus_streaming_runtime_load_state_mem is unavailable or handle is null")
+    _streaming_load_state_mem_call(fn, raw_h, blob)
+
+
+def streaming_rewind_to_pos(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    target_pos: int,
+) -> int:
+    """Thin wrapper over `nexus_streaming_runtime_rewind_to_pos`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.rewind_to_pos(target_pos)
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_rewind_to_pos",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        raise RuntimeError("nexus_streaming_runtime_rewind_to_pos is unavailable or handle is null")
+    return _streaming_rewind_to_pos_call(fn, raw_h, target_pos)

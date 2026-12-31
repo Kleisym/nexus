@@ -38,6 +38,7 @@ public:
     bool is_ready() const noexcept override;
 
     OpenClDeviceSummary summary() const override;
+    bool is_unified_memory() const noexcept;
     uint64_t capabilities() const noexcept override {
         return kCapQuant | kCapBf16Io | kCapFusedFfn | kCapFfnChain | kCapAsyncSplit |
                NEXUS_GPU_CAP_U32_BUF | NEXUS_GPU_CAP_BATCH_DECODE | NEXUS_GPU_CAP_TREE_MASK |
@@ -47,7 +48,8 @@ public:
                NEXUS_GPU_CAP_NXQ_FUSED_SWIGLU |
                NEXUS_GPU_CAP_Q5_K | NEXUS_GPU_CAP_IQ2_S | NEXUS_GPU_CAP_STREAM_QUANT |
                NEXUS_GPU_CAP_IQ4_NL | NEXUS_GPU_CAP_FUSED_Q5K_IQ2S_FFN | NEXUS_GPU_CAP_STREAM_FFN |
-               NEXUS_GPU_CAP_RAW_BF16_KQUANTS;
+               NEXUS_GPU_CAP_RAW_BF16_KQUANTS | NEXUS_GPU_CAP_COALESCED_FUSED_STREAM |
+               (is_unified_memory() ? NEXUS_GPU_CAP_UNIFIED_MEMORY : 0ull);
     }
 
     // Pre-decompose CSR escapes from a compact NX12 blob off the hot path (returns true if valid).
@@ -574,6 +576,40 @@ public:
                                       std::string* err_out = nullptr) override;
 
     bool fwht32_f32_host(const float* x_f32, float* out_f32, uint32_t M, uint32_t K, std::string* err_out = nullptr);
+
+    // v53.0 HYPERION: Single-sync fused host entrypoints for NexusStreamingRuntime GPU V2 hooks.
+    bool multi_linear_quant_shared_x_host(uint32_t count,
+                                          const uint64_t* tids,
+                                          const uint32_t* rows_arr,
+                                          uint32_t cols,
+                                          const float* x_f32,
+                                          uint32_t M,
+                                          float* const* y_ptrs,
+                                          std::string* err_out = nullptr);
+    bool ffn_act_down_quant_host(uint64_t gate_tid,
+                                 uint64_t up_tid,
+                                 uint64_t down_tid,
+                                 int32_t act_kind,
+                                 const float* x_f32,
+                                 uint32_t M,
+                                 uint32_t H,
+                                 uint32_t F,
+                                 float* y_f32,
+                                 std::string* err_out = nullptr);
+    bool argmax_linear_quant_host(uint64_t tid,
+                                  const float* x_row_f32,
+                                  uint32_t rows,
+                                  uint32_t cols,
+                                  int32_t* out_id,
+                                  float* out_max_val,
+                                  std::string* err_out = nullptr);
+    bool put_tensor_quant_zerocopy(uint64_t tensor_id,
+                                   int32_t qtype,
+                                   const uint8_t* persistent_host_ptr,
+                                   uint64_t data_bytes,
+                                   uint32_t rows,
+                                   uint32_t cols,
+                                   std::string* err_out = nullptr);
 
     void flush() noexcept override;
     void finish() noexcept override;

@@ -871,6 +871,7 @@ NEXUS_API void nexus_nexter_trim_scratch(void);
 /* NEXUS Native GGUF Tensor-Format Dispatchers (standard ggml_type IDs). */
 typedef enum NexusGgmlType {
     NEXUS_GGML_TYPE_F32      = 0,
+    NEXUS_GGML_TYPE_F16      = 1,
     NEXUS_GGML_TYPE_Q4_0     = 2,
     NEXUS_GGML_TYPE_Q8_0     = 8,
     NEXUS_GGML_TYPE_Q4_K     = 12,
@@ -4395,6 +4396,194 @@ NEXUS_API NexusTokenizer* nexus_tokenizer_load_hf_json(
 );
 
 #endif /* NEXUS_V52_OMNIVERSAL_ABI_DEFINED */
+
+/* ============================================================================
+ * NEXUS v53.0 HYPERION ABI — Fused GPU Hooks V2, Last-Row Forward,
+ * and Direct Native Streaming Telemetry
+ * ============================================================================ */
+#ifndef NEXUS_V53_HYPERION_ABI_DEFINED
+#define NEXUS_V53_HYPERION_ABI_DEFINED 1
+
+#define NEXUS_STREAM_GPU_FLAG_UNIFIED_MEMORY     (1u << 0)
+#define NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR (1u << 1)
+
+typedef struct NexusStreamGpuHooksV2 {
+    NexusStreamGpuHooks base; /* 56 B exact v52 prefix */
+    /* Computes up to count shared-input linear projections in a single GPU sync:
+     * y_ptrs[i] has shape [M, rows_arr[i]], tids[i] identifies resident weights.
+     * Returns 1 if ALL projections succeeded on GPU, 0 otherwise. */
+    int32_t (*multi_linear_shared_x_f32)(
+        void* ctx,
+        uint32_t count,
+        const uint64_t* tids,
+        const int32_t* qtypes,
+        const uint32_t* rows_arr,
+        uint32_t cols,
+        const float* x,
+        uint32_t M,
+        float* const* y_ptrs
+    );
+    /* Computes fused FFN block down(act(gate(x), up(x))) in a single GPU sync:
+     * act_kind: 0 = SwiGLU (silu(g)*u), 1 = GeGLU (gelu_tanh(g)*u).
+     * x[M, H], gate[F, H], up[F, H], down[H, F], y[M, H].
+     * Returns 1 on success, 0 otherwise. */
+    int32_t (*ffn_act_down_f32)(
+        void* ctx,
+        uint64_t gate_tid,
+        uint64_t up_tid,
+        uint64_t down_tid,
+        int32_t gate_qtype,
+        int32_t up_qtype,
+        int32_t down_qtype,
+        int32_t act_kind,
+        const float* x,
+        uint32_t M,
+        uint32_t H,
+        uint32_t F,
+        float* y
+    );
+    /* Computes argmax_v (x_row @ W[v]) on GPU in a single sync.
+     * Writes best token id and its logit value.
+     * Returns 1 on success, 0 otherwise. */
+    int32_t (*argmax_linear_f32)(
+        void* ctx,
+        uint64_t tid,
+        int32_t qtype,
+        const float* x_row,
+        uint32_t rows,
+        uint32_t cols,
+        int32_t* out_id,
+        float* out_max_val
+    );
+    uint32_t flags;
+    uint32_t min_gpu_m;
+    int32_t (*put_tensor_zerocopy)(
+        void* ctx,
+        uint64_t tid,
+        int32_t qtype,
+        const void* persistent_host_ptr,
+        uint64_t nbytes,
+        uint32_t rows,
+        uint32_t cols
+    );
+} NexusStreamGpuHooksV2;
+
+typedef struct NexusStreamGpuStatsV2 {
+    uint64_t vram_layers;
+    uint64_t vram_bytes_used;
+    uint64_t gpu_calls;
+    uint64_t cpu_calls;
+    uint64_t fused_gpu_calls;
+    uint64_t fused_projections_saved;
+    uint64_t ram_reclaimed_bytes;
+    uint64_t ple_cached_bytes;
+    uint64_t promoted_layers;
+    uint64_t gpu_argmax_calls;
+    uint64_t zero_copy_bytes;
+    uint64_t uma_cpu_routed_calls;
+    uint64_t moe_hot_cache_hits;
+    uint64_t moe_prefetch_calls;
+} NexusStreamGpuStatsV2;
+
+NEXUS_API int32_t nexus_streaming_runtime_attach_gpu_v2(
+    NexusStreamingRuntime* rt,
+    const NexusStreamGpuHooksV2* hooks_or_null
+);
+
+NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v2(
+    const NexusStreamingRuntime* rt,
+    NexusStreamGpuStatsV2* out_stats
+);
+
+/* Runs forward pass over tokens[0..n_tokens) starting at pos_start and writes
+ * ONLY the final token logits [vocab_size] into out_last_logits.
+ * Avoids computing full [n_tokens, vocab_size] LM head during prefill. */
+NEXUS_API int32_t nexus_streaming_runtime_forward_last_f32(
+    NexusStreamingRuntime* rt,
+    const int32_t* tokens,
+    uint32_t n_tokens,
+    uint32_t pos_start,
+    float* out_last_logits
+);
+
+/* Chunked prefill fast path: runs layers 0..L-1 and updates KV/SSM state
+ * without computing final RMSNorm or LM head when out_last_logits_or_null == NULL.
+ * Pass non-NULL out_last_logits_or_null on the final chunk to get last-token logits. */
+NEXUS_API int32_t nexus_streaming_runtime_prefill_chunk_f32(
+    NexusStreamingRuntime* rt,
+    const int32_t* tokens,
+    uint32_t n_tokens,
+    uint32_t pos_start,
+    int32_t update_kv,
+    float* out_last_logits_or_null
+);
+
+/* Gathers token embeddings [n_tokens, hidden_dim] without running transformer layers. */
+NEXUS_API int32_t nexus_streaming_runtime_embed_tokens_f32(
+    NexusStreamingRuntime* rt,
+    const int32_t* tokens,
+    uint32_t n_tokens,
+    float* out_embeds_f32
+);
+
+/* Runs transformer layers starting from arbitrary [n_tokens, hidden_dim] embeddings
+ * (supports multimodal vision/audio embedding splicing). If out_last_logits_or_null
+ * is NULL, skips final RMSNorm & LM head for chunked prefill. */
+NEXUS_API int32_t nexus_streaming_runtime_forward_embeds_last_f32(
+    NexusStreamingRuntime* rt,
+    const float* embeds_f32,
+    uint32_t n_tokens,
+    uint32_t pos_start,
+    int32_t update_kv,
+    float* out_last_logits_or_null
+);
+
+/* Versioned binary snapshot (magic "NXSS0001") of KV cache + DeltaNet-SSM state
+ * for instant multi-turn prefix restore across requests and restarts. */
+NEXUS_API int32_t nexus_streaming_runtime_save_state_file(
+    const NexusStreamingRuntime* rt,
+    const char* path_utf8
+);
+
+NEXUS_API int32_t nexus_streaming_runtime_load_state_file(
+    NexusStreamingRuntime* rt,
+    const char* path_utf8
+);
+
+/* Zero-disk in-memory NXSS0001 snapshot serialization for <1 ms L1 RAM prefix recall.
+ * Pass out_buf_or_null == NULL (or cap == 0) to query exact required byte size in *out_size_bytes.
+ * Returns 0 on success, -2 if buffer too small (still writes required size to *out_size_bytes), <0 on error. */
+NEXUS_API int32_t nexus_streaming_runtime_save_state_mem(
+    const NexusStreamingRuntime* rt,
+    uint8_t* out_buf_or_null,
+    uint64_t out_cap_bytes,
+    uint64_t* out_size_bytes
+);
+
+NEXUS_API int32_t nexus_streaming_runtime_load_state_mem(
+    NexusStreamingRuntime* rt,
+    const uint8_t* in_buf,
+    uint64_t in_size_bytes
+);
+
+/* O(1) live KV prefix rewind to target_pos <= cur_pos without recomputing [0..target_pos).
+ * Succeeds (returns 1) for pure KV-cache models (FP32, Disk-Paged, NXQ Parseval).
+ * Returns 0 cleanly if runtime has non-rewindable recurrent SSM/DeltaNet/conv-PLE layers
+ * (caller should restore nearest NXSS0001 snapshot instead); <0 on invalid args. */
+NEXUS_API int32_t nexus_streaming_runtime_rewind_to_pos(
+    NexusStreamingRuntime* rt,
+    uint32_t target_pos
+);
+
+/* Lock-free prefill/decode cancellation flag checked at layer and MoE-expert
+ * boundaries inside NexusStreamingRuntime. Pass 1 to request abort (returns -2),
+ * 0 to clear before the next request. Safe to call concurrently from another thread. */
+NEXUS_API void nexus_streaming_runtime_set_cancel(
+    NexusStreamingRuntime* rt,
+    int32_t cancel_flag
+);
+
+#endif /* NEXUS_V53_HYPERION_ABI_DEFINED */
 
 #ifdef __cplusplus
 }
