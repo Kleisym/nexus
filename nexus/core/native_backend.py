@@ -1,12 +1,16 @@
-"""NEXUS v53.0 HYPERION — Direct C++20 Native Streaming Chat Backend.
+"""NEXUS v54.0 AETHER — Direct C++20 Native Streaming Chat Backend.
 
-Wraps `NativeStreamingRuntime` + `NativeTokenizer` + optional GPU V2 fused
-hooks (`NexusStreamGpuHooksV2C`) behind an async, thread-safe interface matching
-`nexus.api.server` (`generate_chat`, `generate_stream`, `stats`, `close`).
+Wraps `NativeStreamingRuntime` + `NativeTokenizer` + optional GPU V3/V2/V1
+hooks (`NexusStreamGpuHooksV3C` / `V2C` / `C`) behind an async, thread-safe
+interface matching `nexus.api.server` (`generate_chat`, `generate_stream`,
+`embed`, `rerank`, `stats`, `close`).
 
 Key features:
   - Opens `.gguf`, `.safetensors`, `.safetensors.index.json`, or HF directories.
-  - Attaches fused GPU V2 offload hooks via `nexus_cloud` when available.
+  - Auto-attaches GPU hooks via the `V3 -> V2 -> V1 -> CPU` ladder when available.
+  - Direct hidden-state embeddings (`embed` skipping `lm_head`) and cosine `rerank`.
+  - Optional structural JSON logit masking for `response_format={"type": "json_object"}`.
+  - Optional companion `draft_model_path` wired through `SpeculativePairRunner`.
   - Live multi-turn KV/SSM prefix reuse with two-tier `PrefixRadixStateVault`
     (L1 RAM `NXSS0001` via `save_state_mem`/`load_state_mem`, Tier-0 O(1) KV
     rewind via `rewind_to_pos`, and L2 disk `.nxss` persistence) plus
@@ -23,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import queue
 import threading
 import time
 from pathlib import Path
@@ -41,10 +46,13 @@ from ..native_ffi import (
     NativeTokenizer,
     NexusCancelledError,
     NexusCloudHandle,
+    _resolve_embed_pooling_mode,
     _stream_gpu_stats_v2_to_dict,
+    _stream_gpu_stats_v3_to_dict,
     cloud_available,
     load_cloud_lib,
     load_core_lib,
+    streaming_runtime_extract_embedding_f32,
 )
 from .format_bridge import ResolvedModelSource, resolve_native_model_source
 from .prefix_vault import (
@@ -53,6 +61,7 @@ from .prefix_vault import (
     PrefixRadixStateVault,
     common_prefix_len,
 )
+from .spec_runner import SpeculativePairRunner
 
 
 def _rt_has_callable(rt: Any, method_name: str, fn_attr: str | None = None) -> bool:
@@ -327,6 +336,169 @@ class _IncrementalTokenDecoder:
         return piece
 
 
+def _wants_json_object_mask(response_format: Any) -> bool:
+    if not isinstance(response_format, Mapping):
+        return False
+    return str(response_format.get("type", "")).strip().lower() == "json_object"
+
+
+def _build_json_mask_vocab_cache(tokenizer: Any) -> Optional[dict[str, Any]]:
+    """Lazily scan tokenizer vocab into cached leading/whitespace token index arrays."""
+    if tokenizer is None:
+        return None
+    decode_fn = getattr(tokenizer, "decode", None)
+    if not callable(decode_fn):
+        return None
+    raw_vsz = getattr(tokenizer, "vocab_size", 0)
+    try:
+        vocab_size = int(raw_vsz() if callable(raw_vsz) else raw_vsz)
+    except Exception:
+        return None
+    if vocab_size <= 0:
+        return None
+    token_texts: list[str] = []
+    leading_ids: list[int] = []
+    ws_ids: list[int] = []
+    for tid in range(vocab_size):
+        try:
+            txt = str(decode_fn([tid], skip_special=False))
+        except Exception:
+            try:
+                txt = str(decode_fn([tid]))
+            except Exception:
+                return None
+        token_texts.append(txt)
+        if not txt:
+            continue
+        if txt.isspace():
+            ws_ids.append(tid)
+            leading_ids.append(tid)
+        elif txt.lstrip().startswith("{"):
+            leading_ids.append(tid)
+    return {
+        "vocab_size": vocab_size,
+        "token_texts": token_texts,
+        "leading_ids": np.asarray(leading_ids, dtype=np.int64),
+        "ws_ids": np.asarray(ws_ids, dtype=np.int64),
+    }
+
+
+_JSON_MASK_NEG_INF = np.float32(-1e30)
+
+
+class _JsonObjectLogitMask:
+    """Lightweight structural logit mask for `response_format={"type": "json_object"}`.
+
+    Lazily caches decoded token strings from the tokenizer vocabulary and tracks
+    JSON start (`{`/`[`), nesting depth, string-literal, and escape state.
+    Degrades to a safe no-op if the tokenizer does not expose vocab decoding.
+    """
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        eos_token_ids: Sequence[int] | frozenset[int] = (),
+        *,
+        vocab_cache: Optional[dict[str, Any]] = None,
+    ) -> None:
+        self._tokenizer = tokenizer
+        self._eos_ids = np.asarray(
+            sorted({int(x) for x in eos_token_ids if int(x) >= 0}),
+            dtype=np.int64,
+        )
+        self._cache: Optional[dict[str, Any]] = vocab_cache
+        self._cache_attempted: bool = vocab_cache is not None
+        self.started: bool = False
+        self.complete: bool = False
+        self.depth: int = 0
+        self.in_string: bool = False
+        self.escape: bool = False
+
+    def _ensure_cache(self) -> Optional[dict[str, Any]]:
+        if not self._cache_attempted:
+            self._cache_attempted = True
+            self._cache = _build_json_mask_vocab_cache(self._tokenizer)
+        return self._cache
+
+    @property
+    def enabled(self) -> bool:
+        return self._ensure_cache() is not None
+
+    def get_vocab_cache(self) -> Optional[dict[str, Any]]:
+        return self._ensure_cache()
+
+    def reset(self) -> None:
+        self.started = False
+        self.complete = False
+        self.depth = 0
+        self.in_string = False
+        self.escape = False
+
+    def advance_text(self, text: str) -> None:
+        for ch in text:
+            if self.in_string:
+                if self.escape:
+                    self.escape = False
+                elif ch == "\\":
+                    self.escape = True
+                elif ch == '"':
+                    self.in_string = False
+                continue
+            if ch == '"':
+                self.in_string = True
+            elif ch == "{" or ch == "[":
+                self.started = True
+                self.depth += 1
+            elif ch == "}" or ch == "]":
+                if self.depth > 0:
+                    self.depth -= 1
+                    if self.started and self.depth == 0:
+                        self.complete = True
+
+    def advance(self, token_id: int) -> None:
+        cache = self._ensure_cache()
+        if cache is None:
+            return
+        texts: list[str] = cache["token_texts"]
+        idx = int(token_id)
+        if 0 <= idx < len(texts):
+            self.advance_text(texts[idx])
+
+    def apply(self, logits: np.ndarray) -> np.ndarray:
+        cache = self._ensure_cache()
+        if cache is None:
+            return logits
+        if self.started and not self.complete:
+            return logits
+        arr = np.asarray(logits, dtype=np.float32)
+        flat_size = int(arr.size)
+        if flat_size <= 0:
+            return arr
+        if not self.started:
+            allowed = cache["leading_ids"]
+            if allowed.size == 0:
+                return arr
+            valid = allowed[(allowed >= 0) & (allowed < flat_size)]
+        else:
+            ws = cache["ws_ids"]
+            eos = self._eos_ids
+            if eos.size > 0 and ws.size > 0:
+                allowed = np.concatenate((ws, eos))
+            elif eos.size > 0:
+                allowed = eos
+            else:
+                allowed = ws
+            if allowed.size == 0:
+                return arr
+            valid = allowed[(allowed >= 0) & (allowed < flat_size)]
+        if valid.size == 0:
+            return arr
+        masked = np.full(flat_size, _JSON_MASK_NEG_INF, dtype=np.float32)
+        src_flat = arr.ravel()
+        masked[valid] = src_flat[valid]
+        return masked.reshape(arr.shape)
+
+
 class NativeStreamingBackend:
     """Async, thread-safe C++20 native streaming chat backend (`native_streaming_cpp20`)."""
 
@@ -362,6 +534,7 @@ class NativeStreamingBackend:
         max_disk_snapshots: int = 32,
         format_cache_dir: str | os.PathLike[str] | None = None,
         first_read_max_tokens: int | None = None,
+        draft_model_path: str | os.PathLike[str] | None = None,
     ) -> None:
         self._closed = False
         self._thread_lock = threading.Lock()
@@ -417,19 +590,42 @@ class NativeStreamingBackend:
         self._last_ttft_ms: float = 0.0
         self._last_tok_per_s: float = 0.0
 
+        self._gpu_v3_attached: bool = False
         self._gpu_v2_attached: bool = False
         self._gpu_v1_attached: bool = False
+        self._gpu_hook_tier: str = "cpu"
         self._uma_zero_copy: bool = False
         self._gpu_flags: int = 0
         self._min_gpu_m: int = 1
         self._cloud: Optional[NexusCloudHandle] = None
         self._rt: Optional[NativeStreamingRuntime] = None
         self._tok: Optional[NativeTokenizer] = None
+        self._json_vocab_cache: Optional[dict[str, Any]] = None
+        self._json_vocab_cache_ready: bool = False
+        self.draft_model_path: Optional[str] = (
+            str(draft_model_path) if draft_model_path is not None else None
+        )
+        self._draft_backend: Optional["NativeStreamingBackend"] = None
+        self._spec_runner: Optional[SpeculativePairRunner] = None
 
         # Ensure native core library is probed before opening.
         load_core_lib()
 
         attempt_gpu, required_gpu = _parse_use_gpu(use_gpu)
+        draft_path_obj = Path(self.draft_model_path) if self.draft_model_path else None
+        use_draft_pair = draft_path_obj is not None and draft_path_obj.exists()
+        if use_draft_pair and self.vram_budget_mb > 0:
+            draft_vram_mb = max(1, int(self.vram_budget_mb * 0.30))
+            target_vram_mb = max(1, self.vram_budget_mb - draft_vram_mb)
+        else:
+            draft_vram_mb = 0
+            target_vram_mb = self.vram_budget_mb
+        if use_draft_pair and self.stream_vram_cap_mb > 0:
+            draft_stream_cap_mb = max(1, int(self.stream_vram_cap_mb * 0.30))
+            target_stream_cap_mb = max(1, self.stream_vram_cap_mb - draft_stream_cap_mb)
+        else:
+            draft_stream_cap_mb = 0
+            target_stream_cap_mb = self.stream_vram_cap_mb
         resolved: ResolvedModelSource = resolve_native_model_source(
             self.model_path,
             cache_dir=format_cache_dir,
@@ -479,10 +675,43 @@ class NativeStreamingBackend:
             if attempt_gpu:
                 self._try_attach_gpu(
                     endpoint=gpu_endpoint,
-                    vram_budget_bytes=self.vram_budget_mb * 1024 * 1024,
-                    stream_vram_cap_bytes=self.stream_vram_cap_mb * 1024 * 1024,
+                    vram_budget_bytes=target_vram_mb * 1024 * 1024,
+                    stream_vram_cap_bytes=target_stream_cap_mb * 1024 * 1024,
                     required=required_gpu,
                 )
+
+            if use_draft_pair and draft_path_obj is not None:
+                try:
+                    self._draft_backend = NativeStreamingBackend(
+                        draft_path_obj,
+                        tokenizer_path=tokenizer_path,
+                        ram_budget_mb=max(0, int(self.ram_budget_mb * 0.30)) if self.ram_budget_mb > 0 else 0,
+                        vram_budget_mb=draft_vram_mb,
+                        stream_vram_cap_mb=draft_stream_cap_mb,
+                        use_gpu=use_gpu,
+                        gpu_endpoint=gpu_endpoint,
+                        max_seq_len=self.max_seq_len,
+                        ring_slots=max(1, int(ring_slots)),
+                        kv_mode=self.kv_mode,
+                        kv_codec_mode=int(kv_codec_mode),
+                        enable_ngram_draft=False,
+                        use_guard=False,
+                        use_sanitizer=False,
+                        format_cache_dir=format_cache_dir,
+                        draft_model_path=None,
+                    )
+                    self._spec_runner = SpeculativePairRunner(
+                        target_backend=self,
+                        draft_backend=self._draft_backend,
+                    )
+                except Exception:
+                    if self._draft_backend is not None:
+                        try:
+                            self._draft_backend.close()
+                        except Exception:
+                            pass
+                    self._draft_backend = None
+                    self._spec_runner = None
         except Exception:
             self.close()
             raise
@@ -542,22 +771,50 @@ class NativeStreamingBackend:
         cloud: Optional[NexusCloudHandle] = None
         try:
             cloud = NexusCloudHandle(endpoints=endpoint)
-            hooks_v2 = cloud.fill_stream_gpu_hooks_v2(vram_budget_bytes, stream_vram_cap_bytes)
-            if hooks_v2 is not None and self._rt._fn_attach_gpu_v2 is not None:
-                self._rt.attach_gpu_v2(hooks_v2, cloud_owner=cloud)
-                self._cloud = cloud
-                self._gpu_v2_attached = True
-                self._gpu_flags = int(hooks_v2.flags)
-                self._uma_zero_copy = bool(
-                    self._gpu_flags & NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR
-                )
-                self._min_gpu_m = max(1, int(hooks_v2.min_gpu_m))
-                return
+            if hasattr(cloud, "fill_stream_gpu_hooks_v3") and getattr(self._rt, "_fn_attach_gpu_v3", None) is not None:
+                try:
+                    hooks_v3 = cloud.fill_stream_gpu_hooks_v3(vram_budget_bytes, stream_vram_cap_bytes)
+                    if hooks_v3 is not None:
+                        self._rt.attach_gpu_v3(hooks_v3, cloud_owner=cloud)
+                        self._cloud = cloud
+                        self._gpu_v3_attached = True
+                        self._gpu_v2_attached = False
+                        self._gpu_v1_attached = False
+                        self._gpu_hook_tier = "v3"
+                        self._gpu_flags = int(hooks_v3.v2.flags)
+                        self._uma_zero_copy = bool(
+                            self._gpu_flags & NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR
+                        )
+                        self._min_gpu_m = max(1, int(hooks_v3.v2.min_gpu_m))
+                        return
+                except Exception:
+                    pass
+            if getattr(self._rt, "_fn_attach_gpu_v2", None) is not None:
+                try:
+                    hooks_v2 = cloud.fill_stream_gpu_hooks_v2(vram_budget_bytes, stream_vram_cap_bytes)
+                    if hooks_v2 is not None:
+                        self._rt.attach_gpu_v2(hooks_v2, cloud_owner=cloud)
+                        self._cloud = cloud
+                        self._gpu_v3_attached = False
+                        self._gpu_v2_attached = True
+                        self._gpu_v1_attached = False
+                        self._gpu_hook_tier = "v2"
+                        self._gpu_flags = int(hooks_v2.flags)
+                        self._uma_zero_copy = bool(
+                            self._gpu_flags & NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR
+                        )
+                        self._min_gpu_m = max(1, int(hooks_v2.min_gpu_m))
+                        return
+                except Exception:
+                    pass
             hooks_v1 = cloud.fill_stream_gpu_hooks(vram_budget_bytes, stream_vram_cap_bytes)
-            if hooks_v1 is not None and self._rt._fn_attach_gpu is not None:
+            if hooks_v1 is not None and getattr(self._rt, "_fn_attach_gpu", None) is not None:
                 self._rt.attach_gpu(hooks_v1, cloud_owner=cloud)
                 self._cloud = cloud
+                self._gpu_v3_attached = False
+                self._gpu_v2_attached = False
                 self._gpu_v1_attached = True
+                self._gpu_hook_tier = "v1"
                 return
             cloud.close()
             if required:
@@ -639,6 +896,125 @@ class NativeStreamingBackend:
         if self._closed or self._tok is None:
             raise RuntimeError("NativeStreamingBackend is closed")
         return self._tok.encode(text, add_bos=add_bos, add_eos=add_eos)
+
+    def _make_json_object_mask(self) -> Optional[_JsonObjectLogitMask]:
+        if self._tok is None:
+            return None
+        if not self._json_vocab_cache_ready:
+            self._json_vocab_cache_ready = True
+            self._json_vocab_cache = _build_json_mask_vocab_cache(self._tok)
+        if self._json_vocab_cache is None:
+            return None
+        return _JsonObjectLogitMask(
+            self._tok,
+            self._eos_token_ids,
+            vocab_cache=self._json_vocab_cache,
+        )
+
+    def embed(
+        self,
+        texts: str | Sequence[str],
+        pooling: str | int = "mean",
+        normalize: bool = True,
+    ) -> list[list[float]]:
+        """Extract hidden-state embeddings directly (skipping `lm_head` when supported)."""
+        items = [texts] if isinstance(texts, str) else [str(t) for t in texts]
+        if not items:
+            return []
+        pm = _resolve_embed_pooling_mode(pooling)
+        with self._thread_lock:
+            if self._closed or self._rt is None or self._tok is None:
+                raise RuntimeError("NativeStreamingBackend is closed")
+            rt = self._rt
+            tok = self._tok
+            has_direct = getattr(rt, "_fn_extract_embedding", None) is not None
+            has_raw_embed = callable(getattr(rt, "embed_tokens_f32", None)) and (
+                getattr(rt, "_fn_embed_tokens", None) is not None
+            )
+            if not has_direct and not has_raw_embed:
+                raise RuntimeError(
+                    "NativeStreamingRuntime does not expose extract_embedding_f32 or embed_tokens_f32"
+                )
+            hsz = int(getattr(rt, "_hidden_dim", 0) or 0)
+            if hsz <= 0:
+                try:
+                    hsz = int(rt.get_stats().get("hidden_dim", 0))
+                except Exception:
+                    hsz = 0
+            out: list[list[float]] = []
+            try:
+                for text in items:
+                    ids = tok.encode(str(text), add_bos=self._bos_token_id >= 0, add_eos=False)
+                    if not ids:
+                        if hsz <= 0:
+                            ids = [self._bos_token_id if self._bos_token_id >= 0 else 0]
+                        else:
+                            out.append([0.0] * hsz)
+                            continue
+                    if has_direct:
+                        vec = streaming_runtime_extract_embedding_f32(
+                            rt,
+                            ids,
+                            pooling_mode=pm,
+                            l2_normalize=bool(normalize),
+                        )
+                        arr = np.asarray(vec, dtype=np.float32).ravel()
+                    else:
+                        tok_emb = np.asarray(rt.embed_tokens_f32(ids), dtype=np.float32)
+                        if tok_emb.ndim != 2 or tok_emb.shape[0] == 0:
+                            raise RuntimeError(f"Unexpected embed_tokens_f32 shape {tok_emb.shape}")
+                        if pm == 1:
+                            arr = tok_emb[-1].copy()
+                        elif pm == 2:
+                            arr = tok_emb[0].copy()
+                        else:
+                            arr = np.mean(tok_emb, axis=0, dtype=np.float32)
+                        if normalize:
+                            norm = float(np.linalg.norm(arr))
+                            if np.isfinite(norm) and norm > 1e-12:
+                                arr = arr / np.float32(norm)
+                    if normalize and has_direct:
+                        norm = float(np.linalg.norm(arr))
+                        if np.isfinite(norm) and norm > 1e-12 and abs(norm - 1.0) > 1e-3:
+                            arr = arr / np.float32(norm)
+                    if hsz <= 0:
+                        hsz = int(arr.size)
+                    out.append([float(x) for x in arr.tolist()])
+            finally:
+                self._live_token_ids = []
+                self._last_logits = None
+            return out
+
+    def rerank(
+        self,
+        query: str,
+        documents: Sequence[str],
+        top_n: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Score and rank `documents` against `query` via cosine similarity of embeddings."""
+        docs = [str(d) for d in documents]
+        if not docs:
+            return []
+        if top_n is not None and int(top_n) <= 0:
+            return []
+        vecs = self.embed([str(query), *docs], pooling="mean", normalize=True)
+        q = np.asarray(vecs[0], dtype=np.float32)
+        scored: list[tuple[int, float, str]] = []
+        for orig_idx, doc in enumerate(docs):
+            d = np.asarray(vecs[orig_idx + 1], dtype=np.float32)
+            score = float(np.dot(q, d)) if (q.size == d.size and q.size > 0) else 0.0
+            scored.append((orig_idx, score, doc))
+        scored.sort(key=lambda item: item[1], reverse=True)
+        if top_n is not None:
+            scored = scored[: int(top_n)]
+        return [
+            {
+                "index": orig_idx,
+                "relevance_score": float(score),
+                "document": {"text": doc},
+            }
+            for orig_idx, score, doc in scored
+        ]
 
     def _checkpoint_live_state_locked(self, *, label: str = "") -> bool:
         if self._closed or self._rt is None or not self._live_token_ids:
@@ -1336,6 +1712,7 @@ class NativeStreamingBackend:
         cancel_event: Optional[threading.Event] = None,
         tools: Sequence[Mapping[str, Any]] | None = None,
         enable_thinking: bool | None = None,
+        response_format: Mapping[str, Any] | None = None,
         meta_out: Optional[dict[str, Any]] = None,
     ) -> AsyncIterator[str]:
         if self._closed:
@@ -1377,6 +1754,172 @@ class NativeStreamingBackend:
                 guard = self.degeneration_guard
                 if guard is not None:
                     guard.reset(reset_stats=False)
+                json_mask = (
+                    self._make_json_object_mask()
+                    if _wants_json_object_mask(response_format)
+                    else None
+                )
+
+                use_spec_pair = (
+                    self._spec_runner is not None
+                    and not tools
+                    and json_mask is None
+                    and int(top_k) <= 0
+                    and float(min_p) <= 0.0
+                    and (float(repetition_penalty) <= 0.0 or float(repetition_penalty) == 1.0)
+                    and (float(top_p) <= 0.0 or float(top_p) >= 1.0)
+                )
+
+                pending_stop_buf = ""
+                max_stop_len = max((len(s) for s in stops), default=0)
+                stopped_early = False
+                finish_reason = "length"
+
+                if use_spec_pair and self._spec_runner is not None:
+                    runner = self._spec_runner
+                    tok_q: queue.Queue[tuple[Optional[int], Optional[BaseException]]] = queue.Queue()
+                    spec_stop_reason = {"hit": ""}
+
+                    def _spec_stop_fn(tok_id: int) -> bool:
+                        if eff_cancel.is_set():
+                            spec_stop_reason["hit"] = "cancelled"
+                            return True
+                        if tok_id in self._eos_token_ids:
+                            spec_stop_reason["hit"] = "stop"
+                            return True
+                        return False
+
+                    def _run_spec_worker() -> None:
+                        try:
+                            for tid in runner.generate_stream(
+                                prompt_ids,
+                                eff_max_new,
+                                eos_token_id=None,
+                                temperature=temperature,
+                                stop_fn=_spec_stop_fn,
+                            ):
+                                tok_q.put((int(tid), None))
+                                if eff_cancel.is_set():
+                                    break
+                        except BaseException as exc:
+                            tok_q.put((None, exc))
+                        finally:
+                            tok_q.put((None, None))
+
+                    worker = threading.Thread(
+                        target=_run_spec_worker,
+                        name="nexus-spec-pair",
+                        daemon=True,
+                    )
+                    worker.start()
+                    t_decode_start = 0.0
+                    first_tok_seen = False
+                    try:
+                        while True:
+                            try:
+                                tid, err = await asyncio.to_thread(tok_q.get, True, 0.05)
+                            except queue.Empty:
+                                if eff_cancel.is_set():
+                                    stopped_early = True
+                                    finish_reason = "cancelled"
+                                    break
+                                continue
+                            if err is not None:
+                                raise err
+                            if tid is None:
+                                break
+                            if not first_tok_seen:
+                                first_tok_seen = True
+                                self._last_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                                t_decode_start = time.perf_counter()
+                            if eff_cancel.is_set():
+                                stopped_early = True
+                                finish_reason = "cancelled"
+                                break
+                            generated_ids.append(tid)
+                            self._tokens_generated_total += 1
+                            raw_piece = decoder.push(tid)
+                            clean_piece = (
+                                sanitizer.feed(raw_piece)
+                                if (sanitizer is not None and raw_piece)
+                                else raw_piece
+                            )
+                            if guard is not None:
+                                gv = guard.observe(tid, clean_piece)
+                                if not gv.ok:
+                                    eff_cancel.set()
+                                    stopped_early = True
+                                    finish_reason = "guard"
+                                    break
+                            if stops and clean_piece:
+                                pending_stop_buf += clean_piece
+                                stop_hit = -1
+                                for s in stops:
+                                    pos = pending_stop_buf.find(s)
+                                    if pos >= 0 and (stop_hit < 0 or pos < stop_hit):
+                                        stop_hit = pos
+                                if stop_hit >= 0:
+                                    emit = pending_stop_buf[:stop_hit]
+                                    pending_stop_buf = ""
+                                    eff_cancel.set()
+                                    stopped_early = True
+                                    finish_reason = "stop"
+                                    if emit:
+                                        yield emit
+                                    break
+                                hold = _longest_suffix_prefix_len(pending_stop_buf, stops)
+                                if max_stop_len > 1 and hold > 0:
+                                    emit = pending_stop_buf[:-hold]
+                                    pending_stop_buf = pending_stop_buf[-hold:]
+                                else:
+                                    emit = pending_stop_buf
+                                    pending_stop_buf = ""
+                                if emit:
+                                    yield emit
+                            elif clean_piece:
+                                yield clean_piece
+                    except (asyncio.CancelledError, GeneratorExit):
+                        eff_cancel.set()
+                        raise
+                    finally:
+                        if not first_tok_seen:
+                            self._last_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                            t_decode_start = time.perf_counter()
+                        worker.join(timeout=1.0)
+                    if not stopped_early and spec_stop_reason["hit"]:
+                        finish_reason = spec_stop_reason["hit"]
+                    if not stopped_early:
+                        tail_raw = decoder.flush()
+                        tail_clean = (
+                            sanitizer.feed(tail_raw)
+                            if (sanitizer is not None and tail_raw)
+                            else tail_raw
+                        )
+                        if sanitizer is not None:
+                            tail_clean += sanitizer.flush()
+                        if stops:
+                            pending_stop_buf += tail_clean
+                            stop_hit = -1
+                            for s in stops:
+                                pos = pending_stop_buf.find(s)
+                                if pos >= 0 and (stop_hit < 0 or pos < stop_hit):
+                                    stop_hit = pos
+                            final_emit = (
+                                pending_stop_buf[:stop_hit] if stop_hit >= 0 else pending_stop_buf
+                            )
+                            if stop_hit >= 0:
+                                finish_reason = "stop"
+                        else:
+                            final_emit = tail_clean
+                        if final_emit:
+                            yield final_emit
+                    decode_s = max(1e-9, time.perf_counter() - t_decode_start)
+                    if generated_ids:
+                        self._last_tok_per_s = len(generated_ids) / decode_s
+                    if meta_out is not None:
+                        meta_out["finish_reason"] = finish_reason
+                        meta_out["tokens_generated"] = len(generated_ids)
+                    return
 
                 try:
                     last_logits = await asyncio.to_thread(
@@ -1401,11 +1944,6 @@ class NativeStreamingBackend:
                 self._last_ttft_ms = ttft_ms
                 t_decode_start = time.perf_counter()
 
-                pending_stop_buf = ""
-                max_stop_len = max((len(s) for s in stops), default=0)
-                stopped_early = False
-                finish_reason = "length"
-
                 for step in range(eff_max_new):
                     if eff_cancel.is_set():
                         stopped_early = True
@@ -1417,8 +1955,9 @@ class NativeStreamingBackend:
                             stopped_early = True
                             finish_reason = "guard"
                             break
+                    sample_logits = json_mask.apply(last_logits) if json_mask is not None else last_logits
                     next_tok = _sample_next_token(
-                        last_logits,
+                        sample_logits,
                         temperature=temperature,
                         top_k=top_k,
                         top_p=top_p,
@@ -1430,6 +1969,9 @@ class NativeStreamingBackend:
                     if next_tok in self._eos_token_ids:
                         finish_reason = "stop"
                         break
+
+                    if json_mask is not None:
+                        json_mask.advance(next_tok)
 
                     generated_ids.append(next_tok)
                     self._tokens_generated_total += 1
@@ -1533,6 +2075,7 @@ class NativeStreamingBackend:
         cancel_event: Optional[threading.Event] = None,
         tools: Sequence[Mapping[str, Any]] | None = None,
         enable_thinking: bool | None = None,
+        response_format: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[str]:
         """Yield sanitized token deltas incrementally without blocking the event loop."""
@@ -1550,6 +2093,7 @@ class NativeStreamingBackend:
             cancel_event=cancel_event,
             tools=tools,
             enable_thinking=enable_thinking,
+            response_format=response_format,
         ):
             yield delta
 
@@ -1568,6 +2112,7 @@ class NativeStreamingBackend:
         cancel_event: Optional[threading.Event] = None,
         tools: Sequence[Mapping[str, Any]] | None = None,
         enable_thinking: bool | None = None,
+        response_format: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Generate a complete chat response by consuming `_generate_stream_impl`."""
@@ -1587,6 +2132,7 @@ class NativeStreamingBackend:
             cancel_event=cancel_event,
             tools=tools,
             enable_thinking=enable_thinking,
+            response_format=response_format,
             meta_out=meta,
         ):
             parts.append(delta)
@@ -1614,6 +2160,7 @@ class NativeStreamingBackend:
         with self._thread_lock:
             rt_stats: dict[str, Any] = {}
             gpu_v2: dict[str, int] = _stream_gpu_stats_v2_to_dict(None)
+            gpu_v3: dict[str, int] = _stream_gpu_stats_v3_to_dict(None)
             if not self._closed and self._rt is not None:
                 try:
                     rt_stats = self._rt.get_stats()
@@ -1623,6 +2170,15 @@ class NativeStreamingBackend:
                     gpu_v2 = self._rt.get_gpu_stats_v2()
                 except Exception:
                     gpu_v2 = _stream_gpu_stats_v2_to_dict(None)
+                if callable(getattr(self._rt, "get_gpu_stats_v3", None)):
+                    try:
+                        gpu_v3 = self._rt.get_gpu_stats_v3()
+                    except Exception:
+                        gpu_v3 = _stream_gpu_stats_v3_to_dict(None, v2_base=gpu_v2)
+                else:
+                    gpu_v3 = _stream_gpu_stats_v3_to_dict(None, v2_base=gpu_v2)
+                if self._gpu_v3_attached:
+                    gpu_v2 = {k: int(gpu_v3.get(k, 0)) for k in gpu_v2}
 
             dm_stats = self._doc_memory.stats()
             vault_stats = self._prefix_vault.stats(
@@ -1636,20 +2192,77 @@ class NativeStreamingBackend:
                 + int(vault_stats["tier2_disk_hits"])
             )
 
+            resident_graph = {
+                "enabled": self._gpu_hook_tier == "v3",
+                "layers": int(gpu_v3.get("resident_graph_layers", 0)),
+                "calls": int(gpu_v3.get("resident_graph_calls", 0)),
+                "syncs_saved": int(gpu_v3.get("resident_syncs_saved", 0)),
+                "mmap_sliding_unmaps": int(gpu_v3.get("mmap_sliding_unmaps", 0)),
+            }
+            vram_moe = {
+                "hits": int(gpu_v3.get("vram_moe_hits", 0)),
+                "misses": int(gpu_v3.get("vram_moe_misses", 0)),
+                "evictions": int(gpu_v3.get("vram_moe_evictions", 0)),
+                "slots_used": int(gpu_v3.get("vram_moe_slots_used", 0)),
+            }
+            engram = {
+                "direct_io_bytes": int(gpu_v3.get("engram_direct_io_bytes", 0)),
+                "ram_saved_bytes": int(gpu_v3.get("engram_ram_saved_bytes", 0)),
+            }
+
+            if self._spec_runner is not None:
+                try:
+                    spec_runner_stats = dict(self._spec_runner.stats())
+                    spec_runner_stats["available"] = True
+                    spec_runner_stats["enabled"] = True
+                    spec_runner_stats["draft_model_path"] = self.draft_model_path
+                except Exception:
+                    spec_runner_stats = {
+                        "available": True,
+                        "enabled": False,
+                        "mode": "disabled",
+                        "kl_mode": "EXACT_ZERO",
+                        "draft_model_path": self.draft_model_path,
+                        "waves": 0,
+                        "proposed": 0,
+                        "accepted": 0,
+                        "acceptance_rate": 0.0,
+                        "effective_tokens_per_wave": 0.0,
+                    }
+            else:
+                spec_runner_stats = {
+                    "available": True,
+                    "enabled": False,
+                    "mode": "disabled",
+                    "kl_mode": "EXACT_ZERO",
+                    "waves": 0,
+                    "proposed": 0,
+                    "accepted": 0,
+                    "acceptance_rate": 0.0,
+                    "effective_tokens_per_wave": 0.0,
+                }
+
             out: dict[str, Any] = {}
             out.update(rt_stats)
             out.update(gpu_v2)
+            out.update(gpu_v3)
             out.update(
                 {
                     "backend": "native_streaming_cpp20",
                     "source_format": self._source_format,
                     "native_format": self._native_format,
                     "format_from_cache": bool(self._format_from_cache),
+                    "gpu_hook_tier": self._gpu_hook_tier,
+                    "gpu_v3_attached": bool(self._gpu_v3_attached),
                     "gpu_v2_attached": bool(self._gpu_v2_attached),
                     "gpu_v1_attached": bool(self._gpu_v1_attached),
                     "uma_zero_copy": bool(self._uma_zero_copy),
                     "gpu_flags": int(self._gpu_flags),
                     "min_gpu_m": int(self._min_gpu_m),
+                    "resident_graph_layers": resident_graph["layers"],
+                    "resident_graph_calls": resident_graph["calls"],
+                    "resident_syncs_saved": resident_graph["syncs_saved"],
+                    "mmap_sliding_unmaps": resident_graph["mmap_sliding_unmaps"],
                     "chunk_size": int(self.prefill_chunk_size),
                     "live_hits": int(self._live_hits),
                     "disk_hits": int(self._disk_hits),
@@ -1663,6 +2276,11 @@ class NativeStreamingBackend:
                     "last_ttft_ms": round(self._last_ttft_ms, 3),
                     "last_tok_per_s": round(self._last_tok_per_s, 3),
                     "gpu_stats_v2": dict(gpu_v2),
+                    "gpu_stats_v3": dict(gpu_v3),
+                    "resident_graph": resident_graph,
+                    "vram_moe": vram_moe,
+                    "engram": engram,
+                    "spec_runner": spec_runner_stats,
                     "prefix_vault": vault_stats,
                     "first_read": self._first_read.stats(),
                 }
@@ -1680,19 +2298,32 @@ class NativeStreamingBackend:
             if self._closed:
                 return
             self._closed = True
+            spec = self._spec_runner
+            draft = self._draft_backend
             rt = self._rt
             cloud = self._cloud
             tok = self._tok
             guard = self.degeneration_guard
+            self._spec_runner = None
+            self._draft_backend = None
             self._rt = None
             self._cloud = None
             self._tok = None
             self.degeneration_guard = None
             self._live_token_ids.clear()
             self._last_logits = None
+            self._gpu_v3_attached = False
             self._gpu_v2_attached = False
             self._gpu_v1_attached = False
+            self._gpu_hook_tier = "cpu"
 
+        if spec is not None:
+            try:
+                spec.close()
+            except Exception:
+                pass
+        if draft is not None:
+            draft.close()
         # Destroy runtime BEFORE cloud handle so GPU hooks detach cleanly.
         if rt is not None:
             rt.close()

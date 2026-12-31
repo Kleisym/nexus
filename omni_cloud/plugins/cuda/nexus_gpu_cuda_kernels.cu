@@ -1,7 +1,10 @@
-// NEXUS v48.0 OMEGA Portable CUDA / AMD HIP-ROCm compute kernels.
-// Supports Q4_0 (2), Q8_0 (8), IQ2_XXS (16), IQ3_S (21), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43),
-// FWHT-32 rotation, warp-cooperative GEMV (M<=8), shared-mem tiled GEMM (M>=16),
-// single-pass online softmax GQA/MLA attention, and parallel 256-thread row argmax.
+// NEXUS v54.0 AETHER Portable CUDA / AMD HIP-ROCm compute kernels.
+// Full 19/19 weight format parity:
+//   F16 (1), Q4_0 (2), Q8_0 (8), Q2_K (10), Q3_K (11), Q4_K (12), Q5_K (13), Q6_K (14),
+//   IQ2_XXS (16), IQ1_S (19), IQ4_NL (20), IQ3_S (21), IQ2_S (22), IQ4_XS (23), IQ1_M (29),
+//   BF16 (30), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43).
+// Includes FWHT-32 rotation, warp-cooperative GEMV (M<=8), shared-mem tiled GEMM (M>=9),
+// fused SwiGLU/GeGLU + down-projection, online softmax GQA/MLA attention, and NaN-safe argmax.
 
 #include "nexus_cuda_hip_compat.hpp"
 #include "nexus_gpu_cuda_kernels.hpp"
@@ -18,15 +21,66 @@ namespace {
 static uint64_t* g_d_iq2_grid = nullptr;
 static uint8_t* g_d_iq2_signs = nullptr;
 static uint32_t* g_d_iq3_grid = nullptr;
+static uint64_t* g_d_iq2s_grid = nullptr;
+static uint64_t* g_d_iq1_grid = nullptr;
 static int8_t* g_d_e8_lut = nullptr;
 static float* g_d_nxq4_lut = nullptr;
 static std::mutex g_tbl_mu;
+
+__constant__ int8_t kCuIq4NlValues[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
+struct IqTablesDev {
+    const uint64_t* iq2_grid;
+    const uint8_t* iq2_signs;
+    const uint32_t* iq3_grid;
+    const uint64_t* iq2s_grid;
+    const uint64_t* iq1_grid;
+    const float* nxq4_lut;
+    const int8_t* e8_lut;
+};
 
 #if defined(NEXUS_USE_HIP) && NEXUS_USE_HIP
 #define NEXUS_SHFL_DOWN(mask, val, delta) __shfl_down(val, delta)
 #else
 #define NEXUS_SHFL_DOWN(mask, val, delta) __shfl_down_sync(mask, val, delta)
 #endif
+
+static inline bool cu_quant_valid_host(int32_t qtype, uint32_t cols) noexcept {
+    if (cols == 0u) return false;
+    switch (qtype) {
+        case 1:
+        case 30:
+            return true;
+        case 2:
+        case 8:
+        case 20:
+        case 40:
+        case 41:
+        case 43:
+            return (cols % 32u) == 0u;
+        case 10:
+        case 11:
+        case 12:
+        case 13:
+        case 14:
+        case 16:
+        case 19:
+        case 21:
+        case 22:
+        case 23:
+        case 29:
+            return (cols % 256u) == 0u;
+        default:
+            return false;
+    }
+}
+
+static inline bool cu_is_nxq_host(int32_t qtype) noexcept {
+    return qtype == 40 || qtype == 41 || qtype == 43;
+}
 
 __device__ __forceinline__ float cu_f16_to_f32(uint16_t h) {
     const uint32_t s = (static_cast<uint32_t>(h) & 0x8000u) << 16u;
@@ -82,6 +136,16 @@ __device__ __forceinline__ void cu_store_act(void* y, size_t idx, float v, bool 
     }
 }
 
+__device__ __forceinline__ float cu_act_mul(float g, float u, int32_t act_kind) {
+    if (act_kind == 1) {
+        const float gc = fminf(10.0f, fmaxf(-10.0f, g));
+        const float t = fminf(10.0f, fmaxf(-10.0f, 0.7978845608f * (gc + 0.044715f * gc * gc * gc)));
+        return 0.5f * g * (1.0f + tanhf(t)) * u;
+    }
+    const float ng = fminf(88.0f, fmaxf(-88.0f, -g));
+    return (g / (1.0f + expf(ng))) * u;
+}
+
 __device__ __forceinline__ float cu_nxq2_val(uint32_t c) {
     const uint32_t q = c & 3u;
     const float m = (((q ^ (q >> 1u)) & 1u) != 0u) ? 30.0f : 100.0f;
@@ -95,12 +159,75 @@ __device__ __forceinline__ float cu_warp_reduce_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ bool cu_is_block32_dev(int32_t qtype) {
+    return qtype == 2 || qtype == 8 || qtype == 20 || qtype == 40 || qtype == 41 || qtype == 43;
+}
+
+__device__ __forceinline__ size_t cu_blk_bytes_32_dev(int32_t qtype) {
+    switch (qtype) {
+        case 2:
+        case 20:
+        case 40:
+            return 18u;
+        case 8:
+            return 34u;
+        case 41:
+        case 43:
+            return 10u;
+        default:
+            return 0u;
+    }
+}
+
+__device__ __forceinline__ size_t cu_sb_bytes_256_dev(int32_t qtype) {
+    switch (qtype) {
+        case 10: return 84u;   // Q2_K
+        case 11: return 110u;  // Q3_K
+        case 12: return 144u;  // Q4_K
+        case 13: return 176u;  // Q5_K
+        case 14: return 210u;  // Q6_K
+        case 16: return 66u;   // IQ2_XXS
+        case 19: return 50u;   // IQ1_S
+        case 21: return 110u;  // IQ3_S
+        case 22: return 82u;   // IQ2_S
+        case 23: return 136u;  // IQ4_XS
+        case 29: return 56u;   // IQ1_M
+        default: return 0u;
+    }
+}
+
 __device__ __forceinline__ size_t cu_quant_row_bytes_dev(int32_t qtype, uint32_t K) {
-    if (qtype == 2 || qtype == 40) return static_cast<size_t>(K / 32u) * 18u;
-    if (qtype == 8) return static_cast<size_t>(K / 32u) * 34u;
-    if (qtype == 16) return static_cast<size_t>(K / 256u) * 66u;
-    if (qtype == 21) return static_cast<size_t>(K / 256u) * 110u;
-    return static_cast<size_t>(K / 32u) * 10u;  // 41, 43
+    switch (qtype) {
+        case 1:
+        case 30:
+            return static_cast<size_t>(K) * 2u;
+        case 2:
+        case 20:
+        case 40:
+            return static_cast<size_t>(K / 32u) * 18u;
+        case 8:
+            return static_cast<size_t>(K / 32u) * 34u;
+        case 41:
+        case 43:
+            return static_cast<size_t>(K / 32u) * 10u;
+        case 10: return static_cast<size_t>(K / 256u) * 84u;
+        case 11: return static_cast<size_t>(K / 256u) * 110u;
+        case 12: return static_cast<size_t>(K / 256u) * 144u;
+        case 13: return static_cast<size_t>(K / 256u) * 176u;
+        case 14: return static_cast<size_t>(K / 256u) * 210u;
+        case 16: return static_cast<size_t>(K / 256u) * 66u;
+        case 19: return static_cast<size_t>(K / 256u) * 50u;
+        case 21: return static_cast<size_t>(K / 256u) * 110u;
+        case 22: return static_cast<size_t>(K / 256u) * 82u;
+        case 23: return static_cast<size_t>(K / 256u) * 136u;
+        case 29: return static_cast<size_t>(K / 256u) * 56u;
+        default: return 0u;
+    }
+}
+
+__device__ __forceinline__ float cu_dequant_raw16(int32_t qtype, const uint8_t* rp, uint32_t col) {
+    const uint16_t u = cu_rd_u16(rp + static_cast<size_t>(col) * 2u);
+    return (qtype == 1) ? cu_f16_to_f32(u) : cu_bf16_to_f32(u);
 }
 
 __device__ __forceinline__ float cu_dot_block32(int32_t qtype, const uint8_t* bp,
@@ -121,6 +248,14 @@ __device__ __forceinline__ float cu_dot_block32(int32_t qtype, const uint8_t* bp
         for (uint32_t j = 0u; j < 32u; ++j) blk += static_cast<float>(qs[j]) * x32[j];
         return d * blk;
     }
+    if (qtype == 20) {
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const uint8_t q = bp[2u + j];
+            blk += static_cast<float>(kCuIq4NlValues[q & 0x0Fu]) * x32[j];
+            blk += static_cast<float>(kCuIq4NlValues[q >> 4u]) * x32[j + 16u];
+        }
+        return d * blk;
+    }
     if (qtype == 40) {
         for (uint32_t j = 0u; j < 16u; ++j) {
             const uint8_t q = bp[2u + j];
@@ -139,18 +274,20 @@ __device__ __forceinline__ float cu_dot_block32(int32_t qtype, const uint8_t* bp
         }
         return (d * nexus::nxq::kNxq2InvScale) * blk;
     }
-    // qtype == 43 (NXQ2_E8)
-    for (uint32_t sub = 0u; sub < 4u; ++sub) {
-        const uint32_t idx1 = bp[2u + sub * 2u];
-        const uint32_t idx2 = bp[3u + sub * 2u];
-        const int8_t* c1 = e8_lut + idx1 * 8u;
-        const int8_t* c2 = e8_lut + (256u + idx2) * 8u;
-        const uint32_t c0 = sub * 8u;
-        for (uint32_t j = 0u; j < 8u; ++j) {
-            blk += static_cast<float>(static_cast<int>(c1[j]) + static_cast<int>(c2[j])) * x32[c0 + j];
+    if (qtype == 43) {
+        for (uint32_t sub = 0u; sub < 4u; ++sub) {
+            const uint32_t idx1 = bp[2u + sub * 2u];
+            const uint32_t idx2 = bp[3u + sub * 2u];
+            const int8_t* c1 = e8_lut + idx1 * 8u;
+            const int8_t* c2 = e8_lut + (256u + idx2) * 8u;
+            const uint32_t c0 = sub * 8u;
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                blk += static_cast<float>(static_cast<int>(c1[j]) + static_cast<int>(c2[j])) * x32[c0 + j];
+            }
         }
+        return (d * nexus::nxq::kNxq2E8InvScale) * blk;
     }
-    return (d * nexus::nxq::kNxq2E8InvScale) * blk;
+    return 0.0f;
 }
 
 __device__ __forceinline__ void cu_dequant_block32(int32_t qtype, const uint8_t* bp,
@@ -166,6 +303,12 @@ __device__ __forceinline__ void cu_dequant_block32(int32_t qtype, const uint8_t*
     } else if (qtype == 8) {
         const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2u);
         for (uint32_t j = 0u; j < 32u; ++j) out32[j] = d * static_cast<float>(qs[j]);
+    } else if (qtype == 20) {
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const uint8_t q = bp[2u + j];
+            out32[j] = d * static_cast<float>(kCuIq4NlValues[q & 0x0Fu]);
+            out32[j + 16u] = d * static_cast<float>(kCuIq4NlValues[q >> 4u]);
+        }
     } else if (qtype == 40) {
         const float ds = d * nexus::nxq::kNxq4InvScale;
         for (uint32_t j = 0u; j < 16u; ++j) {
@@ -182,7 +325,7 @@ __device__ __forceinline__ void cu_dequant_block32(int32_t qtype, const uint8_t*
             out32[j + 16u] = ds * cu_nxq2_val(q >> 4u);
             out32[j + 24u] = ds * cu_nxq2_val(q >> 6u);
         }
-    } else {
+    } else if (qtype == 43) {
         const float ds = d * nexus::nxq::kNxq2E8InvScale;
         for (uint32_t sub = 0u; sub < 4u; ++sub) {
             const uint32_t idx1 = bp[2u + sub * 2u];
@@ -193,6 +336,293 @@ __device__ __forceinline__ void cu_dequant_block32(int32_t qtype, const uint8_t*
                 out32[sub * 8u + j] = ds * static_cast<float>(static_cast<int>(c1[j]) + static_cast<int>(c2[j]));
             }
         }
+    } else {
+        for (uint32_t j = 0u; j < 32u; ++j) out32[j] = 0.0f;
+    }
+}
+
+__device__ __forceinline__ void cu_unpack_k4_scale_min(const uint8_t* scales, uint32_t ib,
+                                                       uint32_t& out_sc, uint32_t& out_mn) {
+    const uint32_t s0 = cu_rd_u32(scales + 0u);
+    const uint32_t s1 = cu_rd_u32(scales + 4u);
+    const uint32_t s2 = cu_rd_u32(scales + 8u);
+    const uint32_t sc_w = (ib < 4u) ? (s0 & 0x3F3F3F3Fu)
+                                    : ((s2 & 0x0F0F0F0Fu) | ((s0 >> 2u) & 0x30303030u));
+    const uint32_t mn_w = (ib < 4u) ? (s1 & 0x3F3F3F3Fu)
+                                    : (((s2 >> 4u) & 0x0F0F0F0Fu) | ((s1 >> 2u) & 0x30303030u));
+    const uint32_t sh = (ib & 3u) * 8u;
+    out_sc = (sc_w >> sh) & 0xFFu;
+    out_mn = (mn_w >> sh) & 0xFFu;
+}
+
+// Dequantizes 32 weights (sub-block ib in [0, 7]) from any 256-weight superblock format.
+__device__ __forceinline__ void cu_dequant_subblock32_256(int32_t qtype, const uint8_t* bp,
+                                                          uint32_t ib, const IqTablesDev& tbl,
+                                                          float out32[32]) {
+    if (qtype == 10) {
+        // Q2_K: scales[16] @0, qs[64] @16, d @80, dmin @82
+        const float d = cu_f16_to_f32(cu_rd_u16(bp + 80u));
+        const float dmin = cu_f16_to_f32(cu_rd_u16(bp + 82u));
+        const uint32_t n = ib >> 2u;
+        const uint32_t shift = (ib & 3u) * 2u;
+        const uint8_t* q = bp + 16u + n * 32u;
+        const uint8_t sc0 = bp[ib * 2u];
+        const uint8_t sc1 = bp[ib * 2u + 1u];
+        const float dl0 = d * static_cast<float>(sc0 & 0x0Fu);
+        const float ml0 = dmin * static_cast<float>(sc0 >> 4u);
+        const float dl1 = d * static_cast<float>(sc1 & 0x0Fu);
+        const float ml1 = dmin * static_cast<float>(sc1 >> 4u);
+        for (uint32_t l = 0u; l < 16u; ++l) {
+            out32[l] = dl0 * static_cast<float>((q[l] >> shift) & 3u) - ml0;
+            out32[l + 16u] = dl1 * static_cast<float>((q[l + 16u] >> shift) & 3u) - ml1;
+        }
+        return;
+    }
+    if (qtype == 11) {
+        // Q3_K: hmask[32] @0, qs[64] @32, scales[12] @96, d @108
+        const float d = cu_f16_to_f32(cu_rd_u16(bp + 108u));
+        const uint32_t a0 = cu_rd_u32(bp + 96u);
+        const uint32_t a1 = cu_rd_u32(bp + 100u);
+        const uint32_t tmp = cu_rd_u32(bp + 104u);
+        uint32_t sw = 0u;
+        if (ib < 2u) {
+            sw = (a0 & 0x0F0F0F0Fu) | (((tmp >> 0u) & 0x03030303u) << 4u);
+        } else if (ib < 4u) {
+            sw = (a1 & 0x0F0F0F0Fu) | (((tmp >> 2u) & 0x03030303u) << 4u);
+        } else if (ib < 6u) {
+            sw = ((a0 >> 4u) & 0x0F0F0F0Fu) | (((tmp >> 4u) & 0x03030303u) << 4u);
+        } else {
+            sw = ((a1 >> 4u) & 0x0F0F0F0Fu) | (((tmp >> 6u) & 0x03030303u) << 4u);
+        }
+        const uint32_t sh = (ib & 1u) * 16u;
+        const float dl0 = d * static_cast<float>(static_cast<int>((sw >> sh) & 0xFFu) - 32);
+        const float dl1 = d * static_cast<float>(static_cast<int>((sw >> (sh + 8u)) & 0xFFu) - 32);
+        const uint32_t n = ib >> 2u;
+        const uint32_t shift = (ib & 3u) * 2u;
+        const uint8_t m = static_cast<uint8_t>(1u << ib);
+        const uint8_t* q = bp + 32u + n * 32u;
+        const uint8_t* hm = bp;
+        for (uint32_t l = 0u; l < 16u; ++l) {
+            const int q0 = static_cast<int>((q[l] >> shift) & 3u) - ((hm[l] & m) ? 0 : 4);
+            const int q1 = static_cast<int>((q[l + 16u] >> shift) & 3u) - ((hm[l + 16u] & m) ? 0 : 4);
+            out32[l] = dl0 * static_cast<float>(q0);
+            out32[l + 16u] = dl1 * static_cast<float>(q1);
+        }
+        return;
+    }
+    if (qtype == 12) {
+        // Q4_K: d @0, dmin @2, scales[12] @4, qs[128] @16
+        const float d = cu_f16_to_f32(cu_rd_u16(bp + 0u));
+        const float dmin = cu_f16_to_f32(cu_rd_u16(bp + 2u));
+        uint32_t sc = 0u, mn = 0u;
+        cu_unpack_k4_scale_min(bp + 4u, ib, sc, mn);
+        const float dl = d * static_cast<float>(sc);
+        const float ml = dmin * static_cast<float>(mn);
+        const uint8_t* q = bp + 16u + (ib >> 1u) * 32u;
+        const bool hi = (ib & 1u) != 0u;
+        for (uint32_t l = 0u; l < 32u; ++l) {
+            const uint32_t qv = hi ? (q[l] >> 4u) : (q[l] & 0x0Fu);
+            out32[l] = dl * static_cast<float>(qv) - ml;
+        }
+        return;
+    }
+    if (qtype == 13) {
+        // Q5_K: d @0, dmin @2, scales[12] @4, qh[32] @16, qs[128] @48
+        const float d = cu_f16_to_f32(cu_rd_u16(bp + 0u));
+        const float dmin = cu_f16_to_f32(cu_rd_u16(bp + 2u));
+        uint32_t sc = 0u, mn = 0u;
+        cu_unpack_k4_scale_min(bp + 4u, ib, sc, mn);
+        const float dl = d * static_cast<float>(sc);
+        const float ml = dmin * static_cast<float>(mn);
+        const uint8_t* qh = bp + 16u;
+        const uint8_t* ql = bp + 48u + (ib >> 1u) * 32u;
+        const bool hi = (ib & 1u) != 0u;
+        const uint8_t u = static_cast<uint8_t>(1u << ib);
+        for (uint32_t l = 0u; l < 32u; ++l) {
+            const uint32_t qv = (hi ? (ql[l] >> 4u) : (ql[l] & 0x0Fu)) + ((qh[l] & u) ? 16u : 0u);
+            out32[l] = dl * static_cast<float>(qv) - ml;
+        }
+        return;
+    }
+    if (qtype == 14) {
+        // Q6_K: ql[128] @0, qh[64] @128, scales[16] @192, d @208
+        const float d = cu_f16_to_f32(cu_rd_u16(bp + 208u));
+        const uint32_t half = ib >> 2u;
+        const uint32_t part = ib & 3u;
+        const uint8_t* ql = bp + half * 64u + ((part & 1u) ? 32u : 0u);
+        const uint8_t* qh = bp + 128u + half * 32u;
+        const int8_t* sc_h = reinterpret_cast<const int8_t*>(bp + 192u + half * 8u + part * 2u);
+        const bool hi_nib = (part >= 2u);
+        const uint32_t qh_sh = part * 2u;
+        const float ds0 = d * static_cast<float>(sc_h[0]);
+        const float ds1 = d * static_cast<float>(sc_h[1]);
+        for (uint32_t l = 0u; l < 32u; ++l) {
+            const uint32_t qlv = hi_nib ? (ql[l] >> 4u) : (ql[l] & 0x0Fu);
+            const uint32_t qhv = (qh[l] >> qh_sh) & 3u;
+            const int q6 = static_cast<int>(qlv | (qhv << 4u)) - 32;
+            out32[l] = static_cast<float>(q6) * ((l < 16u) ? ds0 : ds1);
+        }
+        return;
+    }
+    if (qtype == 16) {
+        // IQ2_XXS: d @0, qs[64] @2
+        const float d = cu_f16_to_f32(cu_rd_u16(bp));
+        const uint32_t aux0 = cu_rd_u32(bp + 2u + ib * 8u);
+        const uint32_t aux1 = cu_rd_u32(bp + 6u + ib * 8u);
+        const float db = d * (0.5f + static_cast<float>(aux1 >> 28u)) * 0.25f;
+        for (uint32_t l = 0u; l < 4u; ++l) {
+            const uint64_t g64 = tbl.iq2_grid[(aux0 >> (l * 8u)) & 0xFFu];
+            const uint8_t sgn = tbl.iq2_signs[(aux1 >> (l * 7u)) & 127u];
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const float gv = static_cast<float>((g64 >> (j * 8u)) & 0xFFu);
+                out32[l * 8u + j] = (((sgn >> j) & 1u) ? -gv : gv) * db;
+            }
+        }
+        return;
+    }
+    if (qtype == 19) {
+        // IQ1_S: d @0, qs[32] @2, qh[8] u16 @34
+        const float d = cu_f16_to_f32(cu_rd_u16(bp));
+        const uint16_t qh = cu_rd_u16(bp + 34u + ib * 2u);
+        const float dl = d * (1.0f + 2.0f * static_cast<float>((qh >> 12u) & 7u));
+        const float delta = ((qh & 0x8000u) != 0u) ? -nexus::iq::kIq1sDelta : nexus::iq::kIq1sDelta;
+        for (uint32_t l = 0u; l < 4u; ++l) {
+            const uint32_t idx = static_cast<uint32_t>(bp[2u + ib * 4u + l]) |
+                                 (static_cast<uint32_t>((qh >> (3u * l)) & 7u) << 8u);
+            const uint64_t g64 = tbl.iq1_grid[idx];
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const float gv = static_cast<float>(static_cast<int8_t>((g64 >> (j * 8u)) & 0xFFu));
+                out32[l * 8u + j] = dl * (gv + delta);
+            }
+        }
+        return;
+    }
+    if (qtype == 21) {
+        // IQ3_S: d @0, qs[64] @2, qh[8] @66, signs[32] @74, scales[4] @106
+        const float d = cu_f16_to_f32(cu_rd_u16(bp));
+        const uint8_t sc_b = bp[106u + (ib >> 1u)];
+        const uint32_t sc4 = (ib & 1u) ? (sc_b >> 4u) : (sc_b & 0x0Fu);
+        const float db = d * static_cast<float>(1u + 2u * sc4);
+        const uint32_t qh_s = static_cast<uint32_t>(bp[66u + ib]);
+        const uint8_t* qs_s = bp + 2u + ib * 8u;
+        const uint8_t* sg_s = bp + 74u + ib * 4u;
+        for (uint32_t l = 0u; l < 4u; ++l) {
+            const uint32_t idx1 = static_cast<uint32_t>(qs_s[2u * l + 0u]) | ((qh_s << (8u - 2u * l)) & 256u);
+            const uint32_t idx2 = static_cast<uint32_t>(qs_s[2u * l + 1u]) | ((qh_s << (7u - 2u * l)) & 256u);
+            const uint32_t g1 = tbl.iq3_grid[idx1];
+            const uint32_t g2 = tbl.iq3_grid[idx2];
+            const uint8_t sgn = sg_s[l];
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const float v1 = static_cast<float>((g1 >> (j * 8u)) & 0xFFu);
+                const float v2 = static_cast<float>((g2 >> (j * 8u)) & 0xFFu);
+                out32[l * 8u + j] = (((sgn >> j) & 1u) ? -v1 : v1) * db;
+                out32[l * 8u + j + 4u] = (((sgn >> (j + 4u)) & 1u) ? -v2 : v2) * db;
+            }
+        }
+        return;
+    }
+    if (qtype == 22) {
+        // IQ2_S: d @0, qs[64] @2 (grid lo @2, signs @34), qh[8] @66, scales[8] @74
+        const float d = cu_f16_to_f32(cu_rd_u16(bp));
+        const uint8_t sc_b = bp[74u + ib];
+        const float db0 = d * (0.5f + static_cast<float>(sc_b & 0x0Fu)) * 0.25f;
+        const float db1 = d * (0.5f + static_cast<float>(sc_b >> 4u)) * 0.25f;
+        const uint32_t qh_b = static_cast<uint32_t>(bp[66u + ib]);
+        for (uint32_t l = 0u; l < 4u; ++l) {
+            const uint32_t g_idx = ib * 4u + l;
+            const uint32_t grid_i = static_cast<uint32_t>(bp[2u + g_idx]) |
+                                    ((qh_b << (8u - 2u * l)) & 0x300u);
+            const uint64_t g64 = tbl.iq2s_grid[grid_i];
+            const uint8_t s8 = bp[34u + g_idx];
+            const float dl = (l < 2u) ? db0 : db1;
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const float gv = static_cast<float>((g64 >> (j * 8u)) & 0xFFu);
+                out32[l * 8u + j] = (((s8 >> j) & 1u) ? -gv : gv) * dl;
+            }
+        }
+        return;
+    }
+    if (qtype == 23) {
+        // IQ4_XS: d @0, scales_h u16 @2, scales_l[4] @4, qs[128] @8
+        const float d = cu_f16_to_f32(cu_rd_u16(bp));
+        const uint16_t sh = cu_rd_u16(bp + 2u);
+        const uint32_t low4 = (bp[4u + (ib >> 1u)] >> (4u * (ib & 1u))) & 0x0Fu;
+        const uint32_t high2 = (sh >> (2u * ib)) & 0x03u;
+        const float dl = d * static_cast<float>(static_cast<int>(low4 | (high2 << 4u)) - 32);
+        const uint8_t* q = bp + 8u + ib * 16u;
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            out32[j] = dl * static_cast<float>(kCuIq4NlValues[q[j] & 0x0Fu]);
+            out32[j + 16u] = dl * static_cast<float>(kCuIq4NlValues[q[j] >> 4u]);
+        }
+        return;
+    }
+    if (qtype == 29) {
+        // IQ1_M: qs[32] @0, qh[16] @32, scales[8] (4x u16) @48
+        const uint16_t sc0 = cu_rd_u16(bp + 48u);
+        const uint16_t sc1 = cu_rd_u16(bp + 50u);
+        const uint16_t sc2 = cu_rd_u16(bp + 52u);
+        const uint16_t sc3 = cu_rd_u16(bp + 54u);
+        const uint16_t d_bits = static_cast<uint16_t>(
+            (sc0 >> 12u) | ((sc1 >> 8u) & 0x00F0u) | ((sc2 >> 4u) & 0x0F00u) | (sc3 & 0xF000u));
+        const float d = cu_f16_to_f32(d_bits);
+        const uint16_t scw = (ib < 2u) ? sc0 : ((ib < 4u) ? sc1 : ((ib < 6u) ? sc2 : sc3));
+        const uint32_t s_sh = 6u * (ib & 1u);
+        const float dl0 = d * static_cast<float>(2u * ((scw >> s_sh) & 7u) + 1u);
+        const float dl1 = d * static_cast<float>(2u * ((scw >> (s_sh + 3u)) & 7u) + 1u);
+        const uint8_t qhb0 = bp[32u + ib * 2u];
+        const uint8_t qhb1 = bp[33u + ib * 2u];
+        for (uint32_t l = 0u; l < 4u; ++l) {
+            const uint8_t qhb = (l < 2u) ? qhb0 : qhb1;
+            const uint32_t nib = (l & 1u) ? (qhb >> 4u) : (qhb & 0x0Fu);
+            const uint32_t idx = static_cast<uint32_t>(bp[ib * 4u + l]) | ((nib & 7u) << 8u);
+            const float delta = ((nib & 8u) != 0u) ? -nexus::iq::kIq1sDelta : nexus::iq::kIq1sDelta;
+            const float dl = (l < 2u) ? dl0 : dl1;
+            const uint64_t g64 = tbl.iq1_grid[idx];
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const float gv = static_cast<float>(static_cast<int8_t>((g64 >> (j * 8u)) & 0xFFu));
+                out32[l * 8u + j] = dl * (gv + delta);
+            }
+        }
+        return;
+    }
+    for (uint32_t j = 0u; j < 32u; ++j) out32[j] = 0.0f;
+}
+
+__device__ __forceinline__ void cu_load_bs_tile32(
+    int32_t qtype, const uint8_t* W, const IqTablesDev& tbl,
+    uint32_t N, uint32_t K, size_t row_bytes,
+    uint32_t b, uint32_t n, uint32_t tx, uint32_t ty,
+    float Bs[16][33]) {
+    const uint32_t col0 = b << 5u;
+    if (qtype == 1 || qtype == 30) {
+        if (n < N) {
+            const uint8_t* rp = W + static_cast<size_t>(n) * row_bytes;
+            const uint32_t c0 = col0 + ty;
+            const uint32_t c1 = c0 + 16u;
+            Bs[tx][ty] = (c0 < K) ? cu_dequant_raw16(qtype, rp, c0) : 0.0f;
+            Bs[tx][ty + 16u] = (c1 < K) ? cu_dequant_raw16(qtype, rp, c1) : 0.0f;
+        } else {
+            Bs[tx][ty] = 0.0f;
+            Bs[tx][ty + 16u] = 0.0f;
+        }
+        return;
+    }
+    if (ty == 0u) {
+        if (n < N) {
+            const uint8_t* rp = W + static_cast<size_t>(n) * row_bytes;
+            float w32[32];
+            if (cu_is_block32_dev(qtype)) {
+                cu_dequant_block32(qtype, rp + static_cast<size_t>(b) * cu_blk_bytes_32_dev(qtype),
+                                   tbl.nxq4_lut, tbl.e8_lut, w32);
+            } else {
+                cu_dequant_subblock32_256(qtype,
+                                          rp + static_cast<size_t>(b >> 3u) * cu_sb_bytes_256_dev(qtype),
+                                          b & 7u, tbl, w32);
+            }
+            for (uint32_t k = 0u; k < 32u; ++k) Bs[tx][k] = w32[k];
+        } else {
+            for (uint32_t k = 0u; k < 32u; ++k) Bs[tx][k] = 0.0f;
+        }
     }
 }
 
@@ -200,11 +630,12 @@ __global__ void k_fwht32(const void* __restrict__ X, float* __restrict__ Out,
                          uint32_t total_blocks, int input_bf16) {
     const uint32_t blk = blockIdx.x * blockDim.y + threadIdx.y;
     const uint32_t tid = threadIdx.x;  // 0..31
-    if (blk >= total_blocks) return;
     __shared__ float sm[4][32];
+    const bool active = (blk < total_blocks);
     const size_t idx = static_cast<size_t>(blk) * 32u + tid;
-    float v = input_bf16 ? cu_bf16_to_f32(static_cast<const uint16_t*>(X)[idx])
-                         : static_cast<const float*>(X)[idx];
+    float v = active ? (input_bf16 ? cu_bf16_to_f32(static_cast<const uint16_t*>(X)[idx])
+                                   : static_cast<const float*>(X)[idx])
+                     : 0.0f;
     for (uint32_t h = 1u; h < 32u; h <<= 1u) {
         sm[threadIdx.y][tid] = v;
         __syncthreads();
@@ -212,16 +643,30 @@ __global__ void k_fwht32(const void* __restrict__ X, float* __restrict__ Out,
         v = ((tid & h) != 0u) ? (other - v) : (v + other);
         __syncthreads();
     }
-    Out[idx] = v * nexus::nxq::kFwht32InvSqrt32;
+    if (active) Out[idx] = v * nexus::nxq::kFwht32InvSqrt32;
 }
 
-// Warp-cooperative GEMV for M <= 8 (1 warp = 1 output row per batch token).
+__global__ void k_act_mul_fwht32(const float* __restrict__ G, const float* __restrict__ U,
+                                 float* __restrict__ Out, uint32_t total_blocks, int32_t act_kind) {
+    const uint32_t blk = blockIdx.x * blockDim.y + threadIdx.y;
+    const uint32_t tid = threadIdx.x;  // 0..31
+    __shared__ float sm[4][32];
+    const bool active = (blk < total_blocks);
+    const size_t idx = static_cast<size_t>(blk) * 32u + tid;
+    float v = active ? cu_act_mul(G[idx], U[idx], act_kind) : 0.0f;
+    for (uint32_t h = 1u; h < 32u; h <<= 1u) {
+        sm[threadIdx.y][tid] = v;
+        __syncthreads();
+        const float other = sm[threadIdx.y][tid ^ h];
+        v = ((tid & h) != 0u) ? (other - v) : (v + other);
+        __syncthreads();
+    }
+    if (active) Out[idx] = v * nexus::nxq::kFwht32InvSqrt32;
+}
+
+// Warp-cooperative GEMV for M <= 8 across all 19 formats (1 warp = 1 output row per batch token).
 __global__ void k_quant_gemv_warp(int32_t qtype, const uint8_t* __restrict__ W,
-                                  const uint64_t* __restrict__ iq2_grid,
-                                  const uint8_t* __restrict__ iq2_signs,
-                                  const uint32_t* __restrict__ iq3_grid,
-                                  const float* __restrict__ nxq4_lut,
-                                  const int8_t* __restrict__ e8_lut,
+                                  IqTablesDev tbl,
                                   const void* __restrict__ X, void* __restrict__ Y,
                                   uint32_t M, uint32_t N, uint32_t K,
                                   const float* __restrict__ bias, int add_to_y, int io_bf16) {
@@ -237,70 +682,33 @@ __global__ void k_quant_gemv_warp(int32_t qtype, const uint8_t* __restrict__ W,
     const size_t xbase = static_cast<size_t>(m) * K;
     float acc = 0.0f;
 
-    if (qtype == 2 || qtype == 8 || is_nxq) {
+    if (qtype == 1 || qtype == 30) {
+        for (uint32_t c = lane; c < K; c += 32u) {
+            acc += cu_dequant_raw16(qtype, rp, c) * cu_load_act(X, xbase + c, b16);
+        }
+    } else if (cu_is_block32_dev(qtype)) {
         const uint32_t nb = K >> 5u;
-        const size_t blk_b = (qtype == 2 || qtype == 40) ? 18u : (qtype == 8 ? 34u : 10u);
+        const size_t blk_b = cu_blk_bytes_32_dev(qtype);
         for (uint32_t b = lane; b < nb; b += 32u) {
-            float x32[32];
             const uint32_t col0 = b << 5u;
             if (b16) {
+                float x32[32];
                 for (uint32_t j = 0u; j < 32u; ++j) x32[j] = cu_load_act(X, xbase + col0 + j, true);
-                acc += cu_dot_block32(qtype, rp + static_cast<size_t>(b) * blk_b, x32, nxq4_lut, e8_lut);
+                acc += cu_dot_block32(qtype, rp + static_cast<size_t>(b) * blk_b, x32, tbl.nxq4_lut, tbl.e8_lut);
             } else {
                 const float* xr = static_cast<const float*>(X) + xbase + col0;
-                acc += cu_dot_block32(qtype, rp + static_cast<size_t>(b) * blk_b, xr, nxq4_lut, e8_lut);
-            }
-        }
-    } else if (qtype == 16) {
-        const uint32_t nsb = K / 256u;
-        for (uint32_t sb = lane; sb < nsb; sb += 32u) {
-            const uint8_t* bp = rp + static_cast<size_t>(sb) * 66u;
-            const float d = cu_f16_to_f32(cu_rd_u16(bp));
-            for (uint32_t ib = 0u; ib < 8u; ++ib) {
-                const uint32_t aux0 = cu_rd_u32(bp + 2u + ib * 8u);
-                const uint32_t aux1 = cu_rd_u32(bp + 6u + ib * 8u);
-                const float db = d * (0.5f + static_cast<float>(aux1 >> 28u)) * 0.25f;
-                const uint32_t col0 = sb * 256u + ib * 32u;
-                float blk = 0.0f;
-                for (uint32_t l = 0u; l < 4u; ++l) {
-                    const uint64_t g64 = iq2_grid[(aux0 >> (l * 8u)) & 0xFFu];
-                    const uint8_t sgn = iq2_signs[(aux1 >> (l * 7u)) & 127u];
-                    for (uint32_t j = 0u; j < 8u; ++j) {
-                        const float gv = static_cast<float>((g64 >> (j * 8u)) & 0xFFu);
-                        blk += (((sgn >> j) & 1u) ? -gv : gv) * cu_load_act(X, xbase + col0 + l * 8u + j, b16);
-                    }
-                }
-                acc += db * blk;
+                acc += cu_dot_block32(qtype, rp + static_cast<size_t>(b) * blk_b, xr, tbl.nxq4_lut, tbl.e8_lut);
             }
         }
     } else {
-        const uint32_t nsb = K / 256u;
-        for (uint32_t sb = lane; sb < nsb; sb += 32u) {
-            const uint8_t* bp = rp + static_cast<size_t>(sb) * 110u;
-            const float d = cu_f16_to_f32(cu_rd_u16(bp));
-            const uint8_t* qs = bp + 2u;
-            const uint8_t* qh = bp + 66u;
-            const uint8_t* sg = bp + 74u;
-            const uint8_t* sc = bp + 106u;
-            for (uint32_t ib = 0u; ib < 8u; ++ib) {
-                const uint32_t sc4 = (ib & 1u) ? (sc[ib >> 1u] >> 4u) : (sc[ib >> 1u] & 0x0Fu);
-                const float db = d * static_cast<float>(1u + 2u * sc4);
-                const uint32_t col0 = sb * 256u + ib * 32u;
-                float blk = 0.0f;
-                for (uint32_t l = 0u; l < 4u; ++l) {
-                    const uint32_t idx1 = static_cast<uint32_t>(qs[ib * 8u + 2u * l + 0u]) | ((static_cast<uint32_t>(qh[ib]) << (8u - 2u * l)) & 256u);
-                    const uint32_t idx2 = static_cast<uint32_t>(qs[ib * 8u + 2u * l + 1u]) | ((static_cast<uint32_t>(qh[ib]) << (7u - 2u * l)) & 256u);
-                    const uint32_t g1 = iq3_grid[idx1];
-                    const uint32_t g2 = iq3_grid[idx2];
-                    const uint8_t sgn = sg[ib * 4u + l];
-                    for (uint32_t j = 0u; j < 4u; ++j) {
-                        const float v1 = static_cast<float>((g1 >> (j * 8u)) & 0xFFu);
-                        const float v2 = static_cast<float>((g2 >> (j * 8u)) & 0xFFu);
-                        blk += (((sgn >> j) & 1u) ? -v1 : v1) * cu_load_act(X, xbase + col0 + l * 8u + j, b16)
-                             + (((sgn >> (j + 4u)) & 1u) ? -v2 : v2) * cu_load_act(X, xbase + col0 + l * 8u + j + 4u, b16);
-                    }
-                }
-                acc += db * blk;
+        const uint32_t nb32 = K >> 5u;
+        const size_t sb_b = cu_sb_bytes_256_dev(qtype);
+        for (uint32_t b = lane; b < nb32; b += 32u) {
+            float w32[32];
+            cu_dequant_subblock32_256(qtype, rp + static_cast<size_t>(b >> 3u) * sb_b, b & 7u, tbl, w32);
+            const uint32_t col0 = b << 5u;
+            for (uint32_t j = 0u; j < 32u; ++j) {
+                acc += w32[j] * cu_load_act(X, xbase + col0 + j, b16);
             }
         }
     }
@@ -312,10 +720,9 @@ __global__ void k_quant_gemv_warp(int32_t qtype, const uint8_t* __restrict__ W,
     }
 }
 
-// Shared-memory 16x16 tiled GEMM for M >= 16 (block-32 formats: Q4_0, Q8_0, NXQ4_H, NXQ2_H, NXQ2_E8).
+// Shared-memory 16x16 tiled GEMM for M >= 9 across all 19 formats.
 __global__ void k_quant_gemm_tiled32(int32_t qtype, const uint8_t* __restrict__ W,
-                                     const float* __restrict__ nxq4_lut,
-                                     const int8_t* __restrict__ e8_lut,
+                                     IqTablesDev tbl,
                                      const void* __restrict__ X, void* __restrict__ Y,
                                      uint32_t M, uint32_t N, uint32_t K,
                                      const float* __restrict__ bias, int add_to_y, int io_bf16) {
@@ -325,33 +732,26 @@ __global__ void k_quant_gemm_tiled32(int32_t qtype, const uint8_t* __restrict__ 
     const uint32_t n = blockIdx.x * 16u + tx;
     const bool is_nxq = (qtype == 40 || qtype == 41 || qtype == 43);
     const bool b16 = (io_bf16 != 0) && !is_nxq;
-    const uint32_t nb = K >> 5u;
-    const size_t blk_b = (qtype == 2 || qtype == 40) ? 18u : (qtype == 8 ? 34u : 10u);
-    const size_t row_bytes = static_cast<size_t>(nb) * blk_b;
+    const uint32_t nb = (qtype == 1 || qtype == 30) ? ((K + 31u) >> 5u) : (K >> 5u);
+    const size_t row_bytes = cu_quant_row_bytes_dev(qtype, K);
 
     __shared__ float As[16][32];
     __shared__ float Bs[16][33];
     float acc = 0.0f;
 
     for (uint32_t b = 0u; b < nb; ++b) {
-        if (m < M) {
-            const size_t xb = static_cast<size_t>(m) * K + (b << 5u);
-            As[ty][tx] = cu_load_act(X, xb + tx, b16);
-            As[ty][tx + 16u] = cu_load_act(X, xb + tx + 16u, b16);
+        const uint32_t col0 = b << 5u;
+        if (m < M && col0 + tx < K) {
+            As[ty][tx] = cu_load_act(X, static_cast<size_t>(m) * K + col0 + tx, b16);
         } else {
             As[ty][tx] = 0.0f;
+        }
+        if (m < M && col0 + tx + 16u < K) {
+            As[ty][tx + 16u] = cu_load_act(X, static_cast<size_t>(m) * K + col0 + tx + 16u, b16);
+        } else {
             As[ty][tx + 16u] = 0.0f;
         }
-        if (ty == 0u) {
-            if (n < N) {
-                float w32[32];
-                cu_dequant_block32(qtype, W + static_cast<size_t>(n) * row_bytes + static_cast<size_t>(b) * blk_b,
-                                   nxq4_lut, e8_lut, w32);
-                for (uint32_t k = 0u; k < 32u; ++k) Bs[tx][k] = w32[k];
-            } else {
-                for (uint32_t k = 0u; k < 32u; ++k) Bs[tx][k] = 0.0f;
-            }
-        }
+        cu_load_bs_tile32(qtype, W, tbl, N, K, row_bytes, b, n, tx, ty, Bs);
         __syncthreads();
         for (uint32_t k = 0u; k < 32u; ++k) {
             acc += As[ty][k] * Bs[tx][k];
@@ -362,6 +762,108 @@ __global__ void k_quant_gemm_tiled32(int32_t qtype, const uint8_t* __restrict__ 
     if (m < M && n < N) {
         if (bias) acc += bias[n];
         cu_store_act(Y, static_cast<size_t>(m) * N + n, acc, io_bf16 != 0, add_to_y != 0);
+    }
+}
+
+// Fused activation (SwiGLU / GeGLU) + down-projection GEMV for M <= 8 across non-NXQ formats.
+__global__ void k_ffn_act_down_gemv_warp(int32_t qtype, const uint8_t* __restrict__ W,
+                                         IqTablesDev tbl,
+                                         const float* __restrict__ G, const float* __restrict__ U,
+                                         float* __restrict__ Y,
+                                         uint32_t M, uint32_t N, uint32_t K,
+                                         int32_t act_kind,
+                                         const float* __restrict__ bias, int add_to_y) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp_in_blk = threadIdx.x >> 5u;
+    const uint32_t r = blockIdx.x * (blockDim.x >> 5u) + warp_in_blk;
+    const uint32_t m = blockIdx.y;
+    if (r >= N || m >= M) return;
+    const size_t row_bytes = cu_quant_row_bytes_dev(qtype, K);
+    const uint8_t* rp = W + static_cast<size_t>(r) * row_bytes;
+    const size_t xbase = static_cast<size_t>(m) * K;
+    float acc = 0.0f;
+
+    if (qtype == 1 || qtype == 30) {
+        for (uint32_t c = lane; c < K; c += 32u) {
+            acc += cu_dequant_raw16(qtype, rp, c) * cu_act_mul(G[xbase + c], U[xbase + c], act_kind);
+        }
+    } else if (cu_is_block32_dev(qtype)) {
+        const uint32_t nb = K >> 5u;
+        const size_t blk_b = cu_blk_bytes_32_dev(qtype);
+        for (uint32_t b = lane; b < nb; b += 32u) {
+            float x32[32];
+            const uint32_t col0 = b << 5u;
+            for (uint32_t j = 0u; j < 32u; ++j) {
+                x32[j] = cu_act_mul(G[xbase + col0 + j], U[xbase + col0 + j], act_kind);
+            }
+            acc += cu_dot_block32(qtype, rp + static_cast<size_t>(b) * blk_b, x32, tbl.nxq4_lut, tbl.e8_lut);
+        }
+    } else {
+        const uint32_t nb32 = K >> 5u;
+        const size_t sb_b = cu_sb_bytes_256_dev(qtype);
+        for (uint32_t b = lane; b < nb32; b += 32u) {
+            float w32[32];
+            cu_dequant_subblock32_256(qtype, rp + static_cast<size_t>(b >> 3u) * sb_b, b & 7u, tbl, w32);
+            const uint32_t col0 = b << 5u;
+            for (uint32_t j = 0u; j < 32u; ++j) {
+                acc += w32[j] * cu_act_mul(G[xbase + col0 + j], U[xbase + col0 + j], act_kind);
+            }
+        }
+    }
+
+    acc = cu_warp_reduce_sum(acc);
+    if (lane == 0u) {
+        if (bias) acc += bias[r];
+        const size_t yi = static_cast<size_t>(m) * N + r;
+        if (add_to_y) Y[yi] += acc; else Y[yi] = acc;
+    }
+}
+
+// Fused activation (SwiGLU / GeGLU) + down-projection tiled GEMM for M >= 9 across non-NXQ formats.
+__global__ void k_ffn_act_down_tiled32(int32_t qtype, const uint8_t* __restrict__ W,
+                                       IqTablesDev tbl,
+                                       const float* __restrict__ G, const float* __restrict__ U,
+                                       float* __restrict__ Y,
+                                       uint32_t M, uint32_t N, uint32_t K,
+                                       int32_t act_kind,
+                                       const float* __restrict__ bias, int add_to_y) {
+    const uint32_t tx = threadIdx.x;  // 0..15 (N col)
+    const uint32_t ty = threadIdx.y;  // 0..15 (M row)
+    const uint32_t m = blockIdx.y * 16u + ty;
+    const uint32_t n = blockIdx.x * 16u + tx;
+    const uint32_t nb = (qtype == 1 || qtype == 30) ? ((K + 31u) >> 5u) : (K >> 5u);
+    const size_t row_bytes = cu_quant_row_bytes_dev(qtype, K);
+
+    __shared__ float As[16][32];
+    __shared__ float Bs[16][33];
+    float acc = 0.0f;
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const uint32_t col0 = b << 5u;
+        if (m < M && col0 + tx < K) {
+            const size_t xb = static_cast<size_t>(m) * K + col0 + tx;
+            As[ty][tx] = cu_act_mul(G[xb], U[xb], act_kind);
+        } else {
+            As[ty][tx] = 0.0f;
+        }
+        if (m < M && col0 + tx + 16u < K) {
+            const size_t xb = static_cast<size_t>(m) * K + col0 + tx + 16u;
+            As[ty][tx + 16u] = cu_act_mul(G[xb], U[xb], act_kind);
+        } else {
+            As[ty][tx + 16u] = 0.0f;
+        }
+        cu_load_bs_tile32(qtype, W, tbl, N, K, row_bytes, b, n, tx, ty, Bs);
+        __syncthreads();
+        for (uint32_t k = 0u; k < 32u; ++k) {
+            acc += As[ty][k] * Bs[tx][k];
+        }
+        __syncthreads();
+    }
+
+    if (m < M && n < N) {
+        if (bias) acc += bias[n];
+        const size_t yi = static_cast<size_t>(m) * N + n;
+        if (add_to_y) Y[yi] += acc; else Y[yi] = acc;
     }
 }
 
@@ -389,9 +891,7 @@ __global__ void k_silu_mul(const float* __restrict__ G, const float* __restrict_
                            float* __restrict__ Out, uint32_t total) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
-    const float g = G[i];
-    const float ng = fminf(88.0f, fmaxf(-88.0f, -g));
-    Out[i] = (g / (1.0f + expf(ng))) * U[i];
+    Out[i] = cu_act_mul(G[i], U[i], 0);
 }
 
 __global__ void k_add_inplace(float* __restrict__ Dst, const float* __restrict__ Src, uint32_t total) {
@@ -557,7 +1057,48 @@ __global__ void k_mla_attn(const float* __restrict__ QN, const float* __restrict
     }
 }
 
-// Parallel 256-thread row argmax (deterministic lowest index on ties).
+// Parallel 256-thread single-row argmax returning (best_id, best_val), NaN-safe (!isnan(v)).
+// Deterministic lowest index on ties; emits (-1, qNaN) when every element is NaN.
+__global__ void k_row_argmax_f32(const float* __restrict__ L, uint32_t V,
+                                 int32_t* __restrict__ out_id, float* __restrict__ out_val) {
+    const uint32_t tid = threadIdx.x;
+    __shared__ float s_val[256];
+    __shared__ int32_t s_idx[256];
+
+    float bv = -3.402823466e+38f;
+    int32_t bi = -1;
+    for (uint32_t v = tid; v < V; v += 256u) {
+        const float x = L[v];
+        if (!isnan(x) && (bi < 0 || x > bv || (x == bv && static_cast<int32_t>(v) < bi))) {
+            bv = x;
+            bi = static_cast<int32_t>(v);
+        }
+    }
+    s_val[tid] = bv;
+    s_idx[tid] = bi;
+    __syncthreads();
+
+    for (uint32_t s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            const int32_t oi = s_idx[tid + s];
+            const float ov = s_val[tid + s];
+            const int32_t mi = s_idx[tid];
+            const float mv = s_val[tid];
+            if (oi >= 0 && (mi < 0 || ov > mv || (ov == mv && oi < mi))) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        const int32_t final_id = s_idx[0];
+        if (out_id) *out_id = final_id;
+        if (out_val) *out_val = (final_id >= 0) ? s_val[0] : __uint_as_float(0x7FC00000u);
+    }
+}
+
+// Parallel 256-thread multi-row argmax (deterministic lowest index on ties, NaN-safe).
 __global__ void k_argmax_rows(const float* __restrict__ L, uint32_t M, uint32_t V, int32_t* __restrict__ Out) {
     const uint32_t m = blockIdx.x;
     if (m >= M || V == 0u) return;
@@ -567,10 +1108,13 @@ __global__ void k_argmax_rows(const float* __restrict__ L, uint32_t M, uint32_t 
     __shared__ int32_t s_idx[256];
 
     float bv = -3.402823466e+38f;
-    int32_t bi = 0;
+    int32_t bi = -1;
     for (uint32_t v = tid; v < V; v += 256u) {
         const float x = row[v];
-        if (x > bv) { bv = x; bi = static_cast<int32_t>(v); }
+        if (!isnan(x) && (bi < 0 || x > bv || (x == bv && static_cast<int32_t>(v) < bi))) {
+            bv = x;
+            bi = static_cast<int32_t>(v);
+        }
     }
     s_val[tid] = bv;
     s_idx[tid] = bi;
@@ -578,9 +1122,11 @@ __global__ void k_argmax_rows(const float* __restrict__ L, uint32_t M, uint32_t 
 
     for (uint32_t s = 128u; s > 0u; s >>= 1u) {
         if (tid < s) {
-            const float ov = s_val[tid + s];
             const int32_t oi = s_idx[tid + s];
-            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+            const float ov = s_val[tid + s];
+            const int32_t mi = s_idx[tid];
+            const float mv = s_val[tid];
+            if (oi >= 0 && (mi < 0 || ov > mv || (ov == mv && oi < mi))) {
                 s_val[tid] = ov;
                 s_idx[tid] = oi;
             }
@@ -590,47 +1136,78 @@ __global__ void k_argmax_rows(const float* __restrict__ L, uint32_t M, uint32_t 
     if (tid == 0u) Out[m] = s_idx[0];
 }
 
-}  // namespace
-
-int upload_iq_tables(void* stream_raw) noexcept {
-    std::lock_guard<std::mutex> lk(g_tbl_mu);
-    if (g_d_iq2_grid && g_d_iq2_signs && g_d_iq3_grid && g_d_e8_lut && g_d_nxq4_lut) return 0;
-    auto st = static_cast<nexus_gpu_stream_t>(stream_raw);
-    if (!g_d_iq2_grid && nexus_malloc(&g_d_iq2_grid, sizeof(nexus::iq::kIq2XxsGrid)) != nexus_gpu_success) {
-        release_iq_tables(); return -1;
-    }
-    if (!g_d_iq2_signs && nexus_malloc(&g_d_iq2_signs, sizeof(nexus::iq::kSignsIq2Xs)) != nexus_gpu_success) {
-        release_iq_tables(); return -1;
-    }
-    if (!g_d_iq3_grid && nexus_malloc(&g_d_iq3_grid, sizeof(nexus::iq::kIq3SGrid)) != nexus_gpu_success) {
-        release_iq_tables(); return -1;
-    }
-    if (!g_d_e8_lut && nexus_malloc(&g_d_e8_lut, sizeof(nexus::nxq::kNxq2E8Lut512.e8)) != nexus_gpu_success) {
-        release_iq_tables(); return -1;
-    }
-    if (!g_d_nxq4_lut && nexus_malloc(&g_d_nxq4_lut, sizeof(nexus::nxq::kNxq4LutF32)) != nexus_gpu_success) {
-        release_iq_tables(); return -1;
-    }
-    nexus_gpu_error_t rc = nexus_memcpy_async(g_d_iq2_grid, nexus::iq::kIq2XxsGrid, sizeof(nexus::iq::kIq2XxsGrid), nexus_gpu_memcpy_h2d, st);
-    if (rc == nexus_gpu_success) rc = nexus_memcpy_async(g_d_iq2_signs, nexus::iq::kSignsIq2Xs, sizeof(nexus::iq::kSignsIq2Xs), nexus_gpu_memcpy_h2d, st);
-    if (rc == nexus_gpu_success) rc = nexus_memcpy_async(g_d_iq3_grid, nexus::iq::kIq3SGrid, sizeof(nexus::iq::kIq3SGrid), nexus_gpu_memcpy_h2d, st);
-    if (rc == nexus_gpu_success) rc = nexus_memcpy_async(g_d_e8_lut, nexus::nxq::kNxq2E8Lut512.e8, sizeof(nexus::nxq::kNxq2E8Lut512.e8), nexus_gpu_memcpy_h2d, st);
-    if (rc == nexus_gpu_success) rc = nexus_memcpy_async(g_d_nxq4_lut, nexus::nxq::kNxq4LutF32, sizeof(nexus::nxq::kNxq4LutF32), nexus_gpu_memcpy_h2d, st);
-    if (rc == nexus_gpu_success) rc = nexus_stream_synchronize(st);
-    return (rc == nexus_gpu_success) ? 0 : -1;
-}
-
-void release_iq_tables() noexcept {
+static void release_iq_tables_unlocked() noexcept {
     if (g_d_iq2_grid) { (void)nexus_free(g_d_iq2_grid); g_d_iq2_grid = nullptr; }
     if (g_d_iq2_signs) { (void)nexus_free(g_d_iq2_signs); g_d_iq2_signs = nullptr; }
     if (g_d_iq3_grid) { (void)nexus_free(g_d_iq3_grid); g_d_iq3_grid = nullptr; }
+    if (g_d_iq2s_grid) { (void)nexus_free(g_d_iq2s_grid); g_d_iq2s_grid = nullptr; }
+    if (g_d_iq1_grid) { (void)nexus_free(g_d_iq1_grid); g_d_iq1_grid = nullptr; }
     if (g_d_e8_lut) { (void)nexus_free(g_d_e8_lut); g_d_e8_lut = nullptr; }
     if (g_d_nxq4_lut) { (void)nexus_free(g_d_nxq4_lut); g_d_nxq4_lut = nullptr; }
 }
 
+static bool iq_tables_ready() noexcept {
+    return g_d_iq2_grid && g_d_iq2_signs && g_d_iq3_grid &&
+           g_d_iq2s_grid && g_d_iq1_grid && g_d_e8_lut && g_d_nxq4_lut;
+}
+
+static IqTablesDev make_iq_tables_dev() noexcept {
+    return IqTablesDev{
+        g_d_iq2_grid, g_d_iq2_signs, g_d_iq3_grid,
+        g_d_iq2s_grid, g_d_iq1_grid, g_d_nxq4_lut, g_d_e8_lut
+    };
+}
+
+}  // namespace
+
+int upload_iq_tables(void* stream_raw) noexcept {
+    std::lock_guard<std::mutex> lk(g_tbl_mu);
+    if (iq_tables_ready()) return 0;
+    auto st = static_cast<nexus_gpu_stream_t>(stream_raw);
+    if (!g_d_iq2_grid && nexus_malloc(&g_d_iq2_grid, sizeof(nexus::iq::kIq2XxsGrid)) != nexus_gpu_success) {
+        release_iq_tables_unlocked(); return -1;
+    }
+    if (!g_d_iq2_signs && nexus_malloc(&g_d_iq2_signs, sizeof(nexus::iq::kSignsIq2Xs)) != nexus_gpu_success) {
+        release_iq_tables_unlocked(); return -1;
+    }
+    if (!g_d_iq3_grid && nexus_malloc(&g_d_iq3_grid, sizeof(nexus::iq::kIq3SGrid)) != nexus_gpu_success) {
+        release_iq_tables_unlocked(); return -1;
+    }
+    if (!g_d_iq2s_grid && nexus_malloc(&g_d_iq2s_grid, sizeof(nexus::iq::kIq2SGrid)) != nexus_gpu_success) {
+        release_iq_tables_unlocked(); return -1;
+    }
+    if (!g_d_iq1_grid && nexus_malloc(&g_d_iq1_grid, sizeof(nexus::iq::kIq1SGrid)) != nexus_gpu_success) {
+        release_iq_tables_unlocked(); return -1;
+    }
+    if (!g_d_e8_lut && nexus_malloc(&g_d_e8_lut, sizeof(nexus::nxq::kNxq2E8Lut512.e8)) != nexus_gpu_success) {
+        release_iq_tables_unlocked(); return -1;
+    }
+    if (!g_d_nxq4_lut && nexus_malloc(&g_d_nxq4_lut, sizeof(nexus::nxq::kNxq4LutF32)) != nexus_gpu_success) {
+        release_iq_tables_unlocked(); return -1;
+    }
+    nexus_gpu_error_t rc = nexus_memcpy_async(g_d_iq2_grid, nexus::iq::kIq2XxsGrid, sizeof(nexus::iq::kIq2XxsGrid), nexus_gpu_memcpy_h2d, st);
+    if (rc == nexus_gpu_success) rc = nexus_memcpy_async(g_d_iq2_signs, nexus::iq::kSignsIq2Xs, sizeof(nexus::iq::kSignsIq2Xs), nexus_gpu_memcpy_h2d, st);
+    if (rc == nexus_gpu_success) rc = nexus_memcpy_async(g_d_iq3_grid, nexus::iq::kIq3SGrid, sizeof(nexus::iq::kIq3SGrid), nexus_gpu_memcpy_h2d, st);
+    if (rc == nexus_gpu_success) rc = nexus_memcpy_async(g_d_iq2s_grid, nexus::iq::kIq2SGrid, sizeof(nexus::iq::kIq2SGrid), nexus_gpu_memcpy_h2d, st);
+    if (rc == nexus_gpu_success) rc = nexus_memcpy_async(g_d_iq1_grid, nexus::iq::kIq1SGrid, sizeof(nexus::iq::kIq1SGrid), nexus_gpu_memcpy_h2d, st);
+    if (rc == nexus_gpu_success) rc = nexus_memcpy_async(g_d_e8_lut, nexus::nxq::kNxq2E8Lut512.e8, sizeof(nexus::nxq::kNxq2E8Lut512.e8), nexus_gpu_memcpy_h2d, st);
+    if (rc == nexus_gpu_success) rc = nexus_memcpy_async(g_d_nxq4_lut, nexus::nxq::kNxq4LutF32, sizeof(nexus::nxq::kNxq4LutF32), nexus_gpu_memcpy_h2d, st);
+    if (rc == nexus_gpu_success) rc = nexus_stream_synchronize(st);
+    if (rc != nexus_gpu_success) {
+        release_iq_tables_unlocked();
+        return -1;
+    }
+    return 0;
+}
+
+void release_iq_tables() noexcept {
+    std::lock_guard<std::mutex> lk(g_tbl_mu);
+    release_iq_tables_unlocked();
+}
+
 int launch_fwht32(const void* d_x, float* d_out, uint32_t M, uint32_t K,
                   bool input_bf16, void* stream_raw) noexcept {
-    if (!d_x || !d_out || M == 0u || (K & 31u) != 0u) return -1;
+    if (!d_x || !d_out || M == 0u || K == 0u || (K & 31u) != 0u) return -1;
     const uint32_t total_blocks = M * (K >> 5u);
     dim3 block(32u, 4u, 1u);
     dim3 grid((total_blocks + 3u) / 4u, 1u, 1u);
@@ -642,27 +1219,61 @@ int launch_fwht32(const void* d_x, float* d_out, uint32_t M, uint32_t K,
 int launch_quant_gemm(int32_t qtype, const void* d_w, const void* d_x, void* d_y,
                       uint32_t M, uint32_t N, uint32_t K, const float* d_bias,
                       bool add_to_y, bool io_bf16, void* stream_raw) noexcept {
-    if (!d_w || !d_x || !d_y || M == 0u || N == 0u || K == 0u) return -1;
-    if (!g_d_iq2_grid || !g_d_iq2_signs || !g_d_iq3_grid || !g_d_e8_lut || !g_d_nxq4_lut) {
-        if (upload_iq_tables(stream_raw) != 0) return -1;
-    }
+    if (!d_w || !d_x || !d_y || M == 0u || N == 0u || !cu_quant_valid_host(qtype, K)) return -1;
+    if (!iq_tables_ready() && upload_iq_tables(stream_raw) != 0) return -1;
+    const IqTablesDev tbl = make_iq_tables_dev();
     auto st = static_cast<nexus_gpu_stream_t>(stream_raw);
-    const bool is_block32 = (qtype == 2 || qtype == 8 || qtype == 40 || qtype == 41 || qtype == 43);
-    if (M >= 16u && is_block32) {
+    if (M >= 9u) {
         dim3 block(16u, 16u, 1u);
         dim3 grid((N + 15u) / 16u, (M + 15u) / 16u, 1u);
         k_quant_gemm_tiled32<<<grid, block, 0, st>>>(
-            qtype, static_cast<const uint8_t*>(d_w), g_d_nxq4_lut, g_d_e8_lut,
+            qtype, static_cast<const uint8_t*>(d_w), tbl,
             d_x, d_y, M, N, K, d_bias, add_to_y ? 1 : 0, io_bf16 ? 1 : 0);
     } else {
         dim3 block(128u, 1u, 1u);  // 4 warps = 4 output rows / block
         dim3 grid((N + 3u) / 4u, M, 1u);
         k_quant_gemv_warp<<<grid, block, 0, st>>>(
-            qtype, static_cast<const uint8_t*>(d_w),
-            g_d_iq2_grid, g_d_iq2_signs, g_d_iq3_grid,
-            g_d_nxq4_lut, g_d_e8_lut,
+            qtype, static_cast<const uint8_t*>(d_w), tbl,
             d_x, d_y, M, N, K, d_bias,
             add_to_y ? 1 : 0, io_bf16 ? 1 : 0);
+    }
+    return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
+}
+
+int launch_ffn_act_down_quant_f32(int32_t qtype_down, const void* d_w_down,
+                                  const float* d_gate, const float* d_up, float* d_y,
+                                  uint32_t M, uint32_t N, uint32_t K, int32_t act_kind,
+                                  const float* d_bias, bool add_to_y,
+                                  float* d_rot_scratch, void* stream_raw) noexcept {
+    if (!d_w_down || !d_gate || !d_up || !d_y || M == 0u || N == 0u ||
+        (act_kind != 0 && act_kind != 1) || !cu_quant_valid_host(qtype_down, K)) {
+        return -1;
+    }
+    if (!iq_tables_ready() && upload_iq_tables(stream_raw) != 0) return -1;
+    auto st = static_cast<nexus_gpu_stream_t>(stream_raw);
+    if (cu_is_nxq_host(qtype_down)) {
+        if (!d_rot_scratch) return -1;
+        const uint32_t total_blocks = M * (K >> 5u);
+        dim3 block(32u, 4u, 1u);
+        dim3 grid((total_blocks + 3u) / 4u, 1u, 1u);
+        k_act_mul_fwht32<<<grid, block, 0, st>>>(d_gate, d_up, d_rot_scratch, total_blocks, act_kind);
+        if (nexus_get_last_error() != nexus_gpu_success) return -1;
+        return launch_quant_gemm(qtype_down, d_w_down, d_rot_scratch, d_y,
+                                 M, N, K, d_bias, add_to_y, false, stream_raw);
+    }
+    const IqTablesDev tbl = make_iq_tables_dev();
+    if (M >= 9u) {
+        dim3 block(16u, 16u, 1u);
+        dim3 grid((N + 15u) / 16u, (M + 15u) / 16u, 1u);
+        k_ffn_act_down_tiled32<<<grid, block, 0, st>>>(
+            qtype_down, static_cast<const uint8_t*>(d_w_down), tbl,
+            d_gate, d_up, d_y, M, N, K, act_kind, d_bias, add_to_y ? 1 : 0);
+    } else {
+        dim3 block(128u, 1u, 1u);
+        dim3 grid((N + 3u) / 4u, M, 1u);
+        k_ffn_act_down_gemv_warp<<<grid, block, 0, st>>>(
+            qtype_down, static_cast<const uint8_t*>(d_w_down), tbl,
+            d_gate, d_up, d_y, M, N, K, act_kind, d_bias, add_to_y ? 1 : 0);
     }
     return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
 }
@@ -720,8 +1331,18 @@ int launch_mla_attn_f32(const float* d_q_nope, const float* d_q_pe,
     return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
 }
 
+int launch_row_argmax_f32(const float* d_logits, uint32_t V,
+                          int32_t* d_best_id, float* d_best_val,
+                          void* stream_raw) noexcept {
+    if (!d_logits || V == 0u || (!d_best_id && !d_best_val)) return -1;
+    k_row_argmax_f32<<<1u, 256u, 0, static_cast<nexus_gpu_stream_t>(stream_raw)>>>(
+        d_logits, V, d_best_id, d_best_val);
+    return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
+}
+
 int launch_argmax_rows_f32(const float* d_logits, uint32_t M, uint32_t V,
                            int32_t* d_out_ids, void* stream_raw) noexcept {
+    if (!d_logits || !d_out_ids || M == 0u || V == 0u) return -1;
     k_argmax_rows<<<M, 256u, 0, static_cast<nexus_gpu_stream_t>(stream_raw)>>>(d_logits, M, V, d_out_ids);
     return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
 }

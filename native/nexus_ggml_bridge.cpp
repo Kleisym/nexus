@@ -1253,6 +1253,307 @@ void bridge_gemm_raw_bf16_mr4_range(
 #endif
 }
 
+#if defined(NEXUS_BRIDGE_AVX2) && (defined(__FMA__) || defined(_MSC_VER))
+void bridge_gemm_raw_bf16_mr8_range(
+    const uint16_t* __restrict w_bf16,
+    uint32_t rows,
+    uint32_t cols,
+    const float* __restrict x_f32,
+    uint32_t M,
+    float* __restrict y_f32,
+    uint32_t r_beg,
+    uint32_t r_end
+) noexcept {
+    const uint32_t cols8 = cols & ~7u;
+    uint32_t r = r_beg;
+    for (; r + 2u <= r_end; r += 2u) {
+        const uint16_t* w0 = w_bf16 + static_cast<size_t>(r + 0u) * cols;
+        const uint16_t* w1 = w0 + cols;
+        uint32_t m0 = 0u;
+        for (; m0 + 8u <= M; m0 += 8u) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0 + 0u) * cols;
+            const float* x1 = x0 + cols;
+            const float* x2 = x1 + cols;
+            const float* x3 = x2 + cols;
+            const float* x4 = x3 + cols;
+            const float* x5 = x4 + cols;
+            const float* x6 = x5 + cols;
+            const float* x7 = x6 + cols;
+            __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps();
+            __m256 acc02 = _mm256_setzero_ps(), acc03 = _mm256_setzero_ps();
+            __m256 acc04 = _mm256_setzero_ps(), acc05 = _mm256_setzero_ps();
+            __m256 acc06 = _mm256_setzero_ps(), acc07 = _mm256_setzero_ps();
+            __m256 acc10 = _mm256_setzero_ps(), acc11 = _mm256_setzero_ps();
+            __m256 acc12 = _mm256_setzero_ps(), acc13 = _mm256_setzero_ps();
+            __m256 acc14 = _mm256_setzero_ps(), acc15 = _mm256_setzero_ps();
+            __m256 acc16 = _mm256_setzero_ps(), acc17 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                {
+                    const __m256 rw0 = bridge_load_bf16x8_ps(w0 + c);
+                    acc00 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x0 + c), acc00);
+                    acc01 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x1 + c), acc01);
+                    acc02 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x2 + c), acc02);
+                    acc03 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x3 + c), acc03);
+                    acc04 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x4 + c), acc04);
+                    acc05 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x5 + c), acc05);
+                    acc06 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x6 + c), acc06);
+                    acc07 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x7 + c), acc07);
+                }
+                {
+                    const __m256 rw1 = bridge_load_bf16x8_ps(w1 + c);
+                    acc10 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x0 + c), acc10);
+                    acc11 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x1 + c), acc11);
+                    acc12 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x2 + c), acc12);
+                    acc13 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x3 + c), acc13);
+                    acc14 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x4 + c), acc14);
+                    acc15 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x5 + c), acc15);
+                    acc16 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x6 + c), acc16);
+                    acc17 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x7 + c), acc17);
+                }
+            }
+            float s00 = bridge_hsum256_ps(acc00), s10 = bridge_hsum256_ps(acc10);
+            float s01 = bridge_hsum256_ps(acc01), s11 = bridge_hsum256_ps(acc11);
+            float s02 = bridge_hsum256_ps(acc02), s12 = bridge_hsum256_ps(acc12);
+            float s03 = bridge_hsum256_ps(acc03), s13 = bridge_hsum256_ps(acc13);
+            float s04 = bridge_hsum256_ps(acc04), s14 = bridge_hsum256_ps(acc14);
+            float s05 = bridge_hsum256_ps(acc05), s15 = bridge_hsum256_ps(acc15);
+            float s06 = bridge_hsum256_ps(acc06), s16 = bridge_hsum256_ps(acc16);
+            float s07 = bridge_hsum256_ps(acc07), s17 = bridge_hsum256_ps(acc17);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                const float fw0 = bridge_bf16_to_f32(w0[c]);
+                const float fw1 = bridge_bf16_to_f32(w1[c]);
+                const float fx0 = x0[c], fx1 = x1[c], fx2 = x2[c], fx3 = x3[c];
+                const float fx4 = x4[c], fx5 = x5[c], fx6 = x6[c], fx7 = x7[c];
+                s00 += fw0 * fx0; s10 += fw1 * fx0;
+                s01 += fw0 * fx1; s11 += fw1 * fx1;
+                s02 += fw0 * fx2; s12 += fw1 * fx2;
+                s03 += fw0 * fx3; s13 += fw1 * fx3;
+                s04 += fw0 * fx4; s14 += fw1 * fx4;
+                s05 += fw0 * fx5; s15 += fw1 * fx5;
+                s06 += fw0 * fx6; s16 += fw1 * fx6;
+                s07 += fw0 * fx7; s17 += fw1 * fx7;
+            }
+            float* y0 = y_f32 + static_cast<size_t>(m0 + 0u) * rows + r;
+            float* y1 = y0 + rows;
+            float* y2 = y1 + rows;
+            float* y3 = y2 + rows;
+            float* y4 = y3 + rows;
+            float* y5 = y4 + rows;
+            float* y6 = y5 + rows;
+            float* y7 = y6 + rows;
+            y0[0] = s00; y0[1] = s10;
+            y1[0] = s01; y1[1] = s11;
+            y2[0] = s02; y2[1] = s12;
+            y3[0] = s03; y3[1] = s13;
+            y4[0] = s04; y4[1] = s14;
+            y5[0] = s05; y5[1] = s15;
+            y6[0] = s06; y6[1] = s16;
+            y7[0] = s07; y7[1] = s17;
+        }
+        if (m0 + 4u <= M) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0 + 0u) * cols;
+            const float* x1 = x0 + cols;
+            const float* x2 = x1 + cols;
+            const float* x3 = x2 + cols;
+            __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps();
+            __m256 acc02 = _mm256_setzero_ps(), acc03 = _mm256_setzero_ps();
+            __m256 acc10 = _mm256_setzero_ps(), acc11 = _mm256_setzero_ps();
+            __m256 acc12 = _mm256_setzero_ps(), acc13 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                const __m256 rw0 = bridge_load_bf16x8_ps(w0 + c);
+                const __m256 rw1 = bridge_load_bf16x8_ps(w1 + c);
+                const __m256 xv0 = _mm256_loadu_ps(x0 + c);
+                acc00 = bridge_fmadd_ps(rw0, xv0, acc00);
+                acc10 = bridge_fmadd_ps(rw1, xv0, acc10);
+                const __m256 xv1 = _mm256_loadu_ps(x1 + c);
+                acc01 = bridge_fmadd_ps(rw0, xv1, acc01);
+                acc11 = bridge_fmadd_ps(rw1, xv1, acc11);
+                const __m256 xv2 = _mm256_loadu_ps(x2 + c);
+                acc02 = bridge_fmadd_ps(rw0, xv2, acc02);
+                acc12 = bridge_fmadd_ps(rw1, xv2, acc12);
+                const __m256 xv3 = _mm256_loadu_ps(x3 + c);
+                acc03 = bridge_fmadd_ps(rw0, xv3, acc03);
+                acc13 = bridge_fmadd_ps(rw1, xv3, acc13);
+            }
+            float s00 = bridge_hsum256_ps(acc00), s10 = bridge_hsum256_ps(acc10);
+            float s01 = bridge_hsum256_ps(acc01), s11 = bridge_hsum256_ps(acc11);
+            float s02 = bridge_hsum256_ps(acc02), s12 = bridge_hsum256_ps(acc12);
+            float s03 = bridge_hsum256_ps(acc03), s13 = bridge_hsum256_ps(acc13);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                const float fw0 = bridge_bf16_to_f32(w0[c]);
+                const float fw1 = bridge_bf16_to_f32(w1[c]);
+                const float fx0 = x0[c], fx1 = x1[c], fx2 = x2[c], fx3 = x3[c];
+                s00 += fw0 * fx0; s10 += fw1 * fx0;
+                s01 += fw0 * fx1; s11 += fw1 * fx1;
+                s02 += fw0 * fx2; s12 += fw1 * fx2;
+                s03 += fw0 * fx3; s13 += fw1 * fx3;
+            }
+            float* y0 = y_f32 + static_cast<size_t>(m0 + 0u) * rows + r;
+            float* y1 = y0 + rows;
+            float* y2 = y1 + rows;
+            float* y3 = y2 + rows;
+            y0[0] = s00; y0[1] = s10;
+            y1[0] = s01; y1[1] = s11;
+            y2[0] = s02; y2[1] = s12;
+            y3[0] = s03; y3[1] = s13;
+            m0 += 4u;
+        }
+        if (m0 + 2u <= M) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0 + 0u) * cols;
+            const float* x1 = x0 + cols;
+            __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps();
+            __m256 acc10 = _mm256_setzero_ps(), acc11 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                const __m256 rw0 = bridge_load_bf16x8_ps(w0 + c);
+                const __m256 rw1 = bridge_load_bf16x8_ps(w1 + c);
+                const __m256 xv0 = _mm256_loadu_ps(x0 + c);
+                acc00 = bridge_fmadd_ps(rw0, xv0, acc00);
+                acc10 = bridge_fmadd_ps(rw1, xv0, acc10);
+                const __m256 xv1 = _mm256_loadu_ps(x1 + c);
+                acc01 = bridge_fmadd_ps(rw0, xv1, acc01);
+                acc11 = bridge_fmadd_ps(rw1, xv1, acc11);
+            }
+            float s00 = bridge_hsum256_ps(acc00), s10 = bridge_hsum256_ps(acc10);
+            float s01 = bridge_hsum256_ps(acc01), s11 = bridge_hsum256_ps(acc11);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                const float fw0 = bridge_bf16_to_f32(w0[c]);
+                const float fw1 = bridge_bf16_to_f32(w1[c]);
+                const float fx0 = x0[c], fx1 = x1[c];
+                s00 += fw0 * fx0; s10 += fw1 * fx0;
+                s01 += fw0 * fx1; s11 += fw1 * fx1;
+            }
+            float* y0 = y_f32 + static_cast<size_t>(m0 + 0u) * rows + r;
+            float* y1 = y0 + rows;
+            y0[0] = s00; y0[1] = s10;
+            y1[0] = s01; y1[1] = s11;
+            m0 += 2u;
+        }
+        if (m0 < M) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0) * cols;
+            __m256 acc00 = _mm256_setzero_ps(), acc10 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                const __m256 xv0 = _mm256_loadu_ps(x0 + c);
+                acc00 = bridge_fmadd_ps(bridge_load_bf16x8_ps(w0 + c), xv0, acc00);
+                acc10 = bridge_fmadd_ps(bridge_load_bf16x8_ps(w1 + c), xv0, acc10);
+            }
+            float s00 = bridge_hsum256_ps(acc00), s10 = bridge_hsum256_ps(acc10);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                const float fx0 = x0[c];
+                s00 += bridge_bf16_to_f32(w0[c]) * fx0;
+                s10 += bridge_bf16_to_f32(w1[c]) * fx0;
+            }
+            float* y0 = y_f32 + static_cast<size_t>(m0) * rows + r;
+            y0[0] = s00; y0[1] = s10;
+        }
+    }
+    for (; r < r_end; ++r) {
+        const uint16_t* w0 = w_bf16 + static_cast<size_t>(r) * cols;
+        uint32_t m0 = 0u;
+        for (; m0 + 8u <= M; m0 += 8u) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0 + 0u) * cols;
+            const float* x1 = x0 + cols;
+            const float* x2 = x1 + cols;
+            const float* x3 = x2 + cols;
+            const float* x4 = x3 + cols;
+            const float* x5 = x4 + cols;
+            const float* x6 = x5 + cols;
+            const float* x7 = x6 + cols;
+            __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps();
+            __m256 acc02 = _mm256_setzero_ps(), acc03 = _mm256_setzero_ps();
+            __m256 acc04 = _mm256_setzero_ps(), acc05 = _mm256_setzero_ps();
+            __m256 acc06 = _mm256_setzero_ps(), acc07 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                const __m256 rw0 = bridge_load_bf16x8_ps(w0 + c);
+                acc00 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x0 + c), acc00);
+                acc01 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x1 + c), acc01);
+                acc02 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x2 + c), acc02);
+                acc03 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x3 + c), acc03);
+                acc04 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x4 + c), acc04);
+                acc05 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x5 + c), acc05);
+                acc06 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x6 + c), acc06);
+                acc07 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x7 + c), acc07);
+            }
+            float s00 = bridge_hsum256_ps(acc00), s01 = bridge_hsum256_ps(acc01);
+            float s02 = bridge_hsum256_ps(acc02), s03 = bridge_hsum256_ps(acc03);
+            float s04 = bridge_hsum256_ps(acc04), s05 = bridge_hsum256_ps(acc05);
+            float s06 = bridge_hsum256_ps(acc06), s07 = bridge_hsum256_ps(acc07);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                const float fw0 = bridge_bf16_to_f32(w0[c]);
+                s00 += fw0 * x0[c]; s01 += fw0 * x1[c];
+                s02 += fw0 * x2[c]; s03 += fw0 * x3[c];
+                s04 += fw0 * x4[c]; s05 += fw0 * x5[c];
+                s06 += fw0 * x6[c]; s07 += fw0 * x7[c];
+            }
+            y_f32[static_cast<size_t>(m0 + 0u) * rows + r] = s00;
+            y_f32[static_cast<size_t>(m0 + 1u) * rows + r] = s01;
+            y_f32[static_cast<size_t>(m0 + 2u) * rows + r] = s02;
+            y_f32[static_cast<size_t>(m0 + 3u) * rows + r] = s03;
+            y_f32[static_cast<size_t>(m0 + 4u) * rows + r] = s04;
+            y_f32[static_cast<size_t>(m0 + 5u) * rows + r] = s05;
+            y_f32[static_cast<size_t>(m0 + 6u) * rows + r] = s06;
+            y_f32[static_cast<size_t>(m0 + 7u) * rows + r] = s07;
+        }
+        if (m0 + 4u <= M) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0 + 0u) * cols;
+            const float* x1 = x0 + cols;
+            const float* x2 = x1 + cols;
+            const float* x3 = x2 + cols;
+            __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps();
+            __m256 acc02 = _mm256_setzero_ps(), acc03 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                const __m256 rw0 = bridge_load_bf16x8_ps(w0 + c);
+                acc00 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x0 + c), acc00);
+                acc01 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x1 + c), acc01);
+                acc02 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x2 + c), acc02);
+                acc03 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x3 + c), acc03);
+            }
+            float s00 = bridge_hsum256_ps(acc00), s01 = bridge_hsum256_ps(acc01);
+            float s02 = bridge_hsum256_ps(acc02), s03 = bridge_hsum256_ps(acc03);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                const float fw0 = bridge_bf16_to_f32(w0[c]);
+                s00 += fw0 * x0[c]; s01 += fw0 * x1[c];
+                s02 += fw0 * x2[c]; s03 += fw0 * x3[c];
+            }
+            y_f32[static_cast<size_t>(m0 + 0u) * rows + r] = s00;
+            y_f32[static_cast<size_t>(m0 + 1u) * rows + r] = s01;
+            y_f32[static_cast<size_t>(m0 + 2u) * rows + r] = s02;
+            y_f32[static_cast<size_t>(m0 + 3u) * rows + r] = s03;
+            m0 += 4u;
+        }
+        if (m0 + 2u <= M) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0 + 0u) * cols;
+            const float* x1 = x0 + cols;
+            __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                const __m256 rw0 = bridge_load_bf16x8_ps(w0 + c);
+                acc00 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x0 + c), acc00);
+                acc01 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x1 + c), acc01);
+            }
+            float s00 = bridge_hsum256_ps(acc00), s01 = bridge_hsum256_ps(acc01);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                const float fw0 = bridge_bf16_to_f32(w0[c]);
+                s00 += fw0 * x0[c]; s01 += fw0 * x1[c];
+            }
+            y_f32[static_cast<size_t>(m0 + 0u) * rows + r] = s00;
+            y_f32[static_cast<size_t>(m0 + 1u) * rows + r] = s01;
+            m0 += 2u;
+        }
+        if (m0 < M) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0) * cols;
+            __m256 acc00 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                acc00 = bridge_fmadd_ps(bridge_load_bf16x8_ps(w0 + c), _mm256_loadu_ps(x0 + c), acc00);
+            }
+            float s00 = bridge_hsum256_ps(acc00);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                s00 += bridge_bf16_to_f32(w0[c]) * x0[c];
+            }
+            y_f32[static_cast<size_t>(m0) * rows + r] = s00;
+        }
+    }
+}
+#endif
+
 int32_t bridge_gemm_raw_bf16_f32(
     const uint16_t* w_bf16,
     uint32_t rows,
@@ -1278,6 +1579,19 @@ int32_t bridge_gemm_raw_bf16_f32(
         }
         return 0;
     }
+#if defined(NEXUS_BRIDGE_AVX2) && (defined(__FMA__) || defined(_MSC_VER))
+    if (M >= 8u) {
+        if (use_par) {
+            pool.parallel_for_steal_min(rows, 16u, 4u,
+                [w_bf16, rows, cols, x_f32, M, y_f32](uint32_t r_beg, uint32_t r_end) noexcept {
+                    bridge_gemm_raw_bf16_mr8_range(w_bf16, rows, cols, x_f32, M, y_f32, r_beg, r_end);
+                });
+        } else {
+            bridge_gemm_raw_bf16_mr8_range(w_bf16, rows, cols, x_f32, M, y_f32, 0u, rows);
+        }
+        return 0;
+    }
+#endif
     if (M >= 4u) {
         if (use_par) {
             pool.parallel_for_steal_min(rows, 16u, 4u,
@@ -1734,6 +2048,307 @@ void bridge_gemm_raw_f16_mr4_range(
 #endif
 }
 
+#if defined(NEXUS_BRIDGE_AVX2) && (defined(__FMA__) || defined(_MSC_VER))
+void bridge_gemm_raw_f16_mr8_range(
+    const uint16_t* __restrict w_f16,
+    uint32_t rows,
+    uint32_t cols,
+    const float* __restrict x_f32,
+    uint32_t M,
+    float* __restrict y_f32,
+    uint32_t r_beg,
+    uint32_t r_end
+) noexcept {
+    const uint32_t cols8 = cols & ~7u;
+    uint32_t r = r_beg;
+    for (; r + 2u <= r_end; r += 2u) {
+        const uint16_t* w0 = w_f16 + static_cast<size_t>(r + 0u) * cols;
+        const uint16_t* w1 = w0 + cols;
+        uint32_t m0 = 0u;
+        for (; m0 + 8u <= M; m0 += 8u) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0 + 0u) * cols;
+            const float* x1 = x0 + cols;
+            const float* x2 = x1 + cols;
+            const float* x3 = x2 + cols;
+            const float* x4 = x3 + cols;
+            const float* x5 = x4 + cols;
+            const float* x6 = x5 + cols;
+            const float* x7 = x6 + cols;
+            __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps();
+            __m256 acc02 = _mm256_setzero_ps(), acc03 = _mm256_setzero_ps();
+            __m256 acc04 = _mm256_setzero_ps(), acc05 = _mm256_setzero_ps();
+            __m256 acc06 = _mm256_setzero_ps(), acc07 = _mm256_setzero_ps();
+            __m256 acc10 = _mm256_setzero_ps(), acc11 = _mm256_setzero_ps();
+            __m256 acc12 = _mm256_setzero_ps(), acc13 = _mm256_setzero_ps();
+            __m256 acc14 = _mm256_setzero_ps(), acc15 = _mm256_setzero_ps();
+            __m256 acc16 = _mm256_setzero_ps(), acc17 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                {
+                    const __m256 rw0 = bridge_load_f16x8_ps(w0 + c);
+                    acc00 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x0 + c), acc00);
+                    acc01 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x1 + c), acc01);
+                    acc02 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x2 + c), acc02);
+                    acc03 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x3 + c), acc03);
+                    acc04 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x4 + c), acc04);
+                    acc05 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x5 + c), acc05);
+                    acc06 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x6 + c), acc06);
+                    acc07 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x7 + c), acc07);
+                }
+                {
+                    const __m256 rw1 = bridge_load_f16x8_ps(w1 + c);
+                    acc10 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x0 + c), acc10);
+                    acc11 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x1 + c), acc11);
+                    acc12 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x2 + c), acc12);
+                    acc13 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x3 + c), acc13);
+                    acc14 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x4 + c), acc14);
+                    acc15 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x5 + c), acc15);
+                    acc16 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x6 + c), acc16);
+                    acc17 = bridge_fmadd_ps(rw1, _mm256_loadu_ps(x7 + c), acc17);
+                }
+            }
+            float s00 = bridge_hsum256_ps(acc00), s10 = bridge_hsum256_ps(acc10);
+            float s01 = bridge_hsum256_ps(acc01), s11 = bridge_hsum256_ps(acc11);
+            float s02 = bridge_hsum256_ps(acc02), s12 = bridge_hsum256_ps(acc12);
+            float s03 = bridge_hsum256_ps(acc03), s13 = bridge_hsum256_ps(acc13);
+            float s04 = bridge_hsum256_ps(acc04), s14 = bridge_hsum256_ps(acc14);
+            float s05 = bridge_hsum256_ps(acc05), s15 = bridge_hsum256_ps(acc15);
+            float s06 = bridge_hsum256_ps(acc06), s16 = bridge_hsum256_ps(acc16);
+            float s07 = bridge_hsum256_ps(acc07), s17 = bridge_hsum256_ps(acc17);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                const float fw0 = bridge_f16_to_f32(w0[c]);
+                const float fw1 = bridge_f16_to_f32(w1[c]);
+                const float fx0 = x0[c], fx1 = x1[c], fx2 = x2[c], fx3 = x3[c];
+                const float fx4 = x4[c], fx5 = x5[c], fx6 = x6[c], fx7 = x7[c];
+                s00 += fw0 * fx0; s10 += fw1 * fx0;
+                s01 += fw0 * fx1; s11 += fw1 * fx1;
+                s02 += fw0 * fx2; s12 += fw1 * fx2;
+                s03 += fw0 * fx3; s13 += fw1 * fx3;
+                s04 += fw0 * fx4; s14 += fw1 * fx4;
+                s05 += fw0 * fx5; s15 += fw1 * fx5;
+                s06 += fw0 * fx6; s16 += fw1 * fx6;
+                s07 += fw0 * fx7; s17 += fw1 * fx7;
+            }
+            float* y0 = y_f32 + static_cast<size_t>(m0 + 0u) * rows + r;
+            float* y1 = y0 + rows;
+            float* y2 = y1 + rows;
+            float* y3 = y2 + rows;
+            float* y4 = y3 + rows;
+            float* y5 = y4 + rows;
+            float* y6 = y5 + rows;
+            float* y7 = y6 + rows;
+            y0[0] = s00; y0[1] = s10;
+            y1[0] = s01; y1[1] = s11;
+            y2[0] = s02; y2[1] = s12;
+            y3[0] = s03; y3[1] = s13;
+            y4[0] = s04; y4[1] = s14;
+            y5[0] = s05; y5[1] = s15;
+            y6[0] = s06; y6[1] = s16;
+            y7[0] = s07; y7[1] = s17;
+        }
+        if (m0 + 4u <= M) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0 + 0u) * cols;
+            const float* x1 = x0 + cols;
+            const float* x2 = x1 + cols;
+            const float* x3 = x2 + cols;
+            __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps();
+            __m256 acc02 = _mm256_setzero_ps(), acc03 = _mm256_setzero_ps();
+            __m256 acc10 = _mm256_setzero_ps(), acc11 = _mm256_setzero_ps();
+            __m256 acc12 = _mm256_setzero_ps(), acc13 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                const __m256 rw0 = bridge_load_f16x8_ps(w0 + c);
+                const __m256 rw1 = bridge_load_f16x8_ps(w1 + c);
+                const __m256 xv0 = _mm256_loadu_ps(x0 + c);
+                acc00 = bridge_fmadd_ps(rw0, xv0, acc00);
+                acc10 = bridge_fmadd_ps(rw1, xv0, acc10);
+                const __m256 xv1 = _mm256_loadu_ps(x1 + c);
+                acc01 = bridge_fmadd_ps(rw0, xv1, acc01);
+                acc11 = bridge_fmadd_ps(rw1, xv1, acc11);
+                const __m256 xv2 = _mm256_loadu_ps(x2 + c);
+                acc02 = bridge_fmadd_ps(rw0, xv2, acc02);
+                acc12 = bridge_fmadd_ps(rw1, xv2, acc12);
+                const __m256 xv3 = _mm256_loadu_ps(x3 + c);
+                acc03 = bridge_fmadd_ps(rw0, xv3, acc03);
+                acc13 = bridge_fmadd_ps(rw1, xv3, acc13);
+            }
+            float s00 = bridge_hsum256_ps(acc00), s10 = bridge_hsum256_ps(acc10);
+            float s01 = bridge_hsum256_ps(acc01), s11 = bridge_hsum256_ps(acc11);
+            float s02 = bridge_hsum256_ps(acc02), s12 = bridge_hsum256_ps(acc12);
+            float s03 = bridge_hsum256_ps(acc03), s13 = bridge_hsum256_ps(acc13);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                const float fw0 = bridge_f16_to_f32(w0[c]);
+                const float fw1 = bridge_f16_to_f32(w1[c]);
+                const float fx0 = x0[c], fx1 = x1[c], fx2 = x2[c], fx3 = x3[c];
+                s00 += fw0 * fx0; s10 += fw1 * fx0;
+                s01 += fw0 * fx1; s11 += fw1 * fx1;
+                s02 += fw0 * fx2; s12 += fw1 * fx2;
+                s03 += fw0 * fx3; s13 += fw1 * fx3;
+            }
+            float* y0 = y_f32 + static_cast<size_t>(m0 + 0u) * rows + r;
+            float* y1 = y0 + rows;
+            float* y2 = y1 + rows;
+            float* y3 = y2 + rows;
+            y0[0] = s00; y0[1] = s10;
+            y1[0] = s01; y1[1] = s11;
+            y2[0] = s02; y2[1] = s12;
+            y3[0] = s03; y3[1] = s13;
+            m0 += 4u;
+        }
+        if (m0 + 2u <= M) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0 + 0u) * cols;
+            const float* x1 = x0 + cols;
+            __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps();
+            __m256 acc10 = _mm256_setzero_ps(), acc11 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                const __m256 rw0 = bridge_load_f16x8_ps(w0 + c);
+                const __m256 rw1 = bridge_load_f16x8_ps(w1 + c);
+                const __m256 xv0 = _mm256_loadu_ps(x0 + c);
+                acc00 = bridge_fmadd_ps(rw0, xv0, acc00);
+                acc10 = bridge_fmadd_ps(rw1, xv0, acc10);
+                const __m256 xv1 = _mm256_loadu_ps(x1 + c);
+                acc01 = bridge_fmadd_ps(rw0, xv1, acc01);
+                acc11 = bridge_fmadd_ps(rw1, xv1, acc11);
+            }
+            float s00 = bridge_hsum256_ps(acc00), s10 = bridge_hsum256_ps(acc10);
+            float s01 = bridge_hsum256_ps(acc01), s11 = bridge_hsum256_ps(acc11);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                const float fw0 = bridge_f16_to_f32(w0[c]);
+                const float fw1 = bridge_f16_to_f32(w1[c]);
+                const float fx0 = x0[c], fx1 = x1[c];
+                s00 += fw0 * fx0; s10 += fw1 * fx0;
+                s01 += fw0 * fx1; s11 += fw1 * fx1;
+            }
+            float* y0 = y_f32 + static_cast<size_t>(m0 + 0u) * rows + r;
+            float* y1 = y0 + rows;
+            y0[0] = s00; y0[1] = s10;
+            y1[0] = s01; y1[1] = s11;
+            m0 += 2u;
+        }
+        if (m0 < M) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0) * cols;
+            __m256 acc00 = _mm256_setzero_ps(), acc10 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                const __m256 xv0 = _mm256_loadu_ps(x0 + c);
+                acc00 = bridge_fmadd_ps(bridge_load_f16x8_ps(w0 + c), xv0, acc00);
+                acc10 = bridge_fmadd_ps(bridge_load_f16x8_ps(w1 + c), xv0, acc10);
+            }
+            float s00 = bridge_hsum256_ps(acc00), s10 = bridge_hsum256_ps(acc10);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                const float fx0 = x0[c];
+                s00 += bridge_f16_to_f32(w0[c]) * fx0;
+                s10 += bridge_f16_to_f32(w1[c]) * fx0;
+            }
+            float* y0 = y_f32 + static_cast<size_t>(m0) * rows + r;
+            y0[0] = s00; y0[1] = s10;
+        }
+    }
+    for (; r < r_end; ++r) {
+        const uint16_t* w0 = w_f16 + static_cast<size_t>(r) * cols;
+        uint32_t m0 = 0u;
+        for (; m0 + 8u <= M; m0 += 8u) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0 + 0u) * cols;
+            const float* x1 = x0 + cols;
+            const float* x2 = x1 + cols;
+            const float* x3 = x2 + cols;
+            const float* x4 = x3 + cols;
+            const float* x5 = x4 + cols;
+            const float* x6 = x5 + cols;
+            const float* x7 = x6 + cols;
+            __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps();
+            __m256 acc02 = _mm256_setzero_ps(), acc03 = _mm256_setzero_ps();
+            __m256 acc04 = _mm256_setzero_ps(), acc05 = _mm256_setzero_ps();
+            __m256 acc06 = _mm256_setzero_ps(), acc07 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                const __m256 rw0 = bridge_load_f16x8_ps(w0 + c);
+                acc00 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x0 + c), acc00);
+                acc01 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x1 + c), acc01);
+                acc02 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x2 + c), acc02);
+                acc03 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x3 + c), acc03);
+                acc04 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x4 + c), acc04);
+                acc05 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x5 + c), acc05);
+                acc06 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x6 + c), acc06);
+                acc07 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x7 + c), acc07);
+            }
+            float s00 = bridge_hsum256_ps(acc00), s01 = bridge_hsum256_ps(acc01);
+            float s02 = bridge_hsum256_ps(acc02), s03 = bridge_hsum256_ps(acc03);
+            float s04 = bridge_hsum256_ps(acc04), s05 = bridge_hsum256_ps(acc05);
+            float s06 = bridge_hsum256_ps(acc06), s07 = bridge_hsum256_ps(acc07);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                const float fw0 = bridge_f16_to_f32(w0[c]);
+                s00 += fw0 * x0[c]; s01 += fw0 * x1[c];
+                s02 += fw0 * x2[c]; s03 += fw0 * x3[c];
+                s04 += fw0 * x4[c]; s05 += fw0 * x5[c];
+                s06 += fw0 * x6[c]; s07 += fw0 * x7[c];
+            }
+            y_f32[static_cast<size_t>(m0 + 0u) * rows + r] = s00;
+            y_f32[static_cast<size_t>(m0 + 1u) * rows + r] = s01;
+            y_f32[static_cast<size_t>(m0 + 2u) * rows + r] = s02;
+            y_f32[static_cast<size_t>(m0 + 3u) * rows + r] = s03;
+            y_f32[static_cast<size_t>(m0 + 4u) * rows + r] = s04;
+            y_f32[static_cast<size_t>(m0 + 5u) * rows + r] = s05;
+            y_f32[static_cast<size_t>(m0 + 6u) * rows + r] = s06;
+            y_f32[static_cast<size_t>(m0 + 7u) * rows + r] = s07;
+        }
+        if (m0 + 4u <= M) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0 + 0u) * cols;
+            const float* x1 = x0 + cols;
+            const float* x2 = x1 + cols;
+            const float* x3 = x2 + cols;
+            __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps();
+            __m256 acc02 = _mm256_setzero_ps(), acc03 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                const __m256 rw0 = bridge_load_f16x8_ps(w0 + c);
+                acc00 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x0 + c), acc00);
+                acc01 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x1 + c), acc01);
+                acc02 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x2 + c), acc02);
+                acc03 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x3 + c), acc03);
+            }
+            float s00 = bridge_hsum256_ps(acc00), s01 = bridge_hsum256_ps(acc01);
+            float s02 = bridge_hsum256_ps(acc02), s03 = bridge_hsum256_ps(acc03);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                const float fw0 = bridge_f16_to_f32(w0[c]);
+                s00 += fw0 * x0[c]; s01 += fw0 * x1[c];
+                s02 += fw0 * x2[c]; s03 += fw0 * x3[c];
+            }
+            y_f32[static_cast<size_t>(m0 + 0u) * rows + r] = s00;
+            y_f32[static_cast<size_t>(m0 + 1u) * rows + r] = s01;
+            y_f32[static_cast<size_t>(m0 + 2u) * rows + r] = s02;
+            y_f32[static_cast<size_t>(m0 + 3u) * rows + r] = s03;
+            m0 += 4u;
+        }
+        if (m0 + 2u <= M) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0 + 0u) * cols;
+            const float* x1 = x0 + cols;
+            __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                const __m256 rw0 = bridge_load_f16x8_ps(w0 + c);
+                acc00 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x0 + c), acc00);
+                acc01 = bridge_fmadd_ps(rw0, _mm256_loadu_ps(x1 + c), acc01);
+            }
+            float s00 = bridge_hsum256_ps(acc00), s01 = bridge_hsum256_ps(acc01);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                const float fw0 = bridge_f16_to_f32(w0[c]);
+                s00 += fw0 * x0[c]; s01 += fw0 * x1[c];
+            }
+            y_f32[static_cast<size_t>(m0 + 0u) * rows + r] = s00;
+            y_f32[static_cast<size_t>(m0 + 1u) * rows + r] = s01;
+            m0 += 2u;
+        }
+        if (m0 < M) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0) * cols;
+            __m256 acc00 = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                acc00 = bridge_fmadd_ps(bridge_load_f16x8_ps(w0 + c), _mm256_loadu_ps(x0 + c), acc00);
+            }
+            float s00 = bridge_hsum256_ps(acc00);
+            for (uint32_t c = cols8; c < cols; ++c) {
+                s00 += bridge_f16_to_f32(w0[c]) * x0[c];
+            }
+            y_f32[static_cast<size_t>(m0) * rows + r] = s00;
+        }
+    }
+}
+#endif
+
 int32_t bridge_gemm_raw_f16_f32(
     const uint16_t* w_f16,
     uint32_t rows,
@@ -1759,6 +2374,19 @@ int32_t bridge_gemm_raw_f16_f32(
         }
         return 0;
     }
+#if defined(NEXUS_BRIDGE_AVX2) && (defined(__FMA__) || defined(_MSC_VER))
+    if (M >= 8u) {
+        if (use_par) {
+            pool.parallel_for_steal_min(rows, 16u, 4u,
+                [w_f16, rows, cols, x_f32, M, y_f32](uint32_t r_beg, uint32_t r_end) noexcept {
+                    bridge_gemm_raw_f16_mr8_range(w_f16, rows, cols, x_f32, M, y_f32, r_beg, r_end);
+                });
+        } else {
+            bridge_gemm_raw_f16_mr8_range(w_f16, rows, cols, x_f32, M, y_f32, 0u, rows);
+        }
+        return 0;
+    }
+#endif
     if (use_par) {
         pool.parallel_for_steal_min(rows, 16u, 4u,
             [w_f16, rows, cols, x_f32, M, y_f32](uint32_t r_beg, uint32_t r_end) noexcept {

@@ -4585,6 +4585,190 @@ NEXUS_API void nexus_streaming_runtime_set_cancel(
 
 #endif /* NEXUS_V53_HYPERION_ABI_DEFINED */
 
+/* ============================================================================
+ * NEXUS v54.0 AETHER ABI — Full-Graph GPU-Resident V3 Hooks, Extended Quant
+ * IDs, Sliding-Window mmap Telemetry, 3-Tier MoE Cache, and Native Embeddings
+ * ============================================================================ */
+#ifndef NEXUS_V54_AETHER_ABI_DEFINED
+#define NEXUS_V54_AETHER_ABI_DEFINED 1
+
+#ifndef NEXUS_QTYPE_IQ1_M
+#define NEXUS_QTYPE_IQ1_M 29
+#endif
+#ifndef NEXUS_QTYPE_FP8_E4M3
+#define NEXUS_QTYPE_FP8_E4M3 38
+#endif
+
+typedef struct NexusGpuResidentLayerDescC {
+    uint32_t is_ssm;
+    uint32_t is_swa;
+    uint32_t is_gated_q;
+    uint32_t use_v_norm;
+    uint32_t has_fused_qkv;
+    uint32_t ssm_fused_qkv_gate;
+    uint32_t ssm_fused_beta_alpha;
+    uint32_t ssm_a_is_log;
+    int32_t  kv_src_layer;
+    uint32_t layer_hd;
+    uint32_t layer_inter_dim;
+    uint32_t layer_rope_dim;
+    uint32_t sliding_window;
+    uint32_t use_geglu;
+    uint32_t has_ple_layer;
+    float    attn_inv_sqrt_d;
+    float    layer_output_scale;
+    uint32_t has_layer_output_scale;
+    uint32_t reserved0;
+    uint64_t tid_q;
+    uint64_t tid_k;
+    uint64_t tid_v;
+    uint64_t tid_o;
+    uint64_t tid_gate;
+    uint64_t tid_up;
+    uint64_t tid_down;
+    uint64_t tid_ple_inp_gate;
+    uint64_t tid_ple_proj_l;
+    uint64_t tid_ssm_qkv;
+    uint64_t tid_ssm_gate;
+    uint64_t tid_ssm_alpha;
+    uint64_t tid_ssm_beta;
+    uint64_t tid_ssm_qkv_gate;
+    uint64_t tid_ssm_beta_alpha;
+    uint64_t tid_ssm_out;
+    const float* attn_norm_f32;
+    const float* post_attn_norm_f32;
+    const float* ffn_norm_f32;
+    const float* post_ffw_norm_f32;
+    const float* q_bias_f32;
+    const float* k_bias_f32;
+    const float* v_bias_f32;
+    const float* o_bias_f32;
+    const float* q_norm_f32;
+    const float* k_norm_f32;
+    const float* ple_post_norm_f32;
+    const float* ssm_conv_w_f32;
+    const float* ssm_a_f32;
+    const float* ssm_dt_bias_f32;
+    const float* ssm_norm_f32;
+    uint32_t q_bias_len;
+    uint32_t k_bias_len;
+    uint32_t v_bias_len;
+    uint32_t o_bias_len;
+} NexusGpuResidentLayerDescC;
+
+typedef struct NexusGpuResidentModelDescC {
+    uint32_t num_resident_layers;
+    uint32_t hidden_dim;
+    uint32_t vocab_size;
+    uint32_t num_heads;
+    uint32_t num_kv_heads;
+    uint32_t max_hd;
+    uint32_t max_inter_dim;
+    uint32_t max_seq_len;
+    uint32_t max_batch_m;
+    uint32_t rope_interleaved;
+    uint32_t rope_table_elems;
+    uint32_t swa_rope_table_elems;
+    uint32_t has_ple;
+    uint32_t ple_dim;
+    uint32_t has_ssm;
+    uint32_t ssm_conv_w;
+    uint32_t ssm_n_qk_heads;
+    uint32_t ssm_n_v_heads;
+    uint32_t ssm_d_k;
+    uint32_t ssm_d_v;
+    float    rms_eps;
+    float    final_logit_softcapping;
+    uint64_t tid_lm_head;
+    const float* cos_tbl_f32;
+    const float* sin_tbl_f32;
+    const float* swa_cos_tbl_f32;
+    const float* swa_sin_tbl_f32;
+    const float* final_norm_f32;
+    uint64_t rope_stride;
+    uint64_t swa_rope_stride;
+} NexusGpuResidentModelDescC;
+
+typedef struct NexusStreamGpuHooksV3 {
+    NexusStreamGpuHooksV2 v2;
+    uint64_t (*create_resident_session)(
+        void* ctx,
+        const NexusGpuResidentModelDescC* model_desc,
+        const NexusGpuResidentLayerDescC* layers
+    );
+    void (*destroy_resident_session)(void* ctx, uint64_t session_id);
+    int32_t (*run_resident_graph_f32)(
+        void* ctx,
+        uint64_t session_id,
+        float* x_in_out,
+        const float* ple_inputs_or_null,
+        uint32_t M,
+        uint32_t pos_offset,
+        int32_t update_kv,
+        int32_t run_head_mode,
+        int32_t only_last_logits,
+        float* out_logits_or_null,
+        int32_t* out_argmax_id,
+        float* out_argmax_val
+    );
+    int32_t (*sync_resident_state_to_host)(
+        void* ctx,
+        uint64_t session_id,
+        uint32_t cur_pos,
+        float* const* k_cache_ptrs,
+        float* const* v_cache_ptrs,
+        float* const* ssm_conv_ptrs,
+        float* const* ssm_s_ptrs
+    );
+    int32_t (*sync_resident_state_from_host)(
+        void* ctx,
+        uint64_t session_id,
+        uint32_t cur_pos,
+        const float* const* k_cache_ptrs,
+        const float* const* v_cache_ptrs,
+        const float* const* ssm_conv_ptrs,
+        const float* const* ssm_s_ptrs
+    );
+    void (*reset_resident_state)(void* ctx, uint64_t session_id);
+    int32_t (*snapshot_resident_ssm)(void* ctx, uint64_t session_id);
+    int32_t (*restore_resident_ssm)(void* ctx, uint64_t session_id);
+} NexusStreamGpuHooksV3;
+
+typedef struct NexusStreamGpuStatsV3 {
+    NexusStreamGpuStatsV2 v2;
+    uint64_t resident_graph_layers;
+    uint64_t resident_graph_calls;
+    uint64_t resident_syncs_saved;
+    uint64_t mmap_sliding_unmaps;
+    uint64_t vram_moe_hits;
+    uint64_t vram_moe_misses;
+    uint64_t vram_moe_evictions;
+    uint64_t vram_moe_slots_used;
+    uint64_t engram_direct_io_bytes;
+    uint64_t engram_ram_saved_bytes;
+} NexusStreamGpuStatsV3;
+
+NEXUS_API int32_t nexus_streaming_runtime_attach_gpu_v3(
+    NexusStreamingRuntime* rt,
+    const NexusStreamGpuHooksV3* hooks_or_null
+);
+
+NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v3(
+    const NexusStreamingRuntime* rt,
+    NexusStreamGpuStatsV3* out_stats
+);
+
+NEXUS_API int32_t nexus_streaming_runtime_extract_embedding_f32(
+    NexusStreamingRuntime* rt,
+    const int32_t* tokens,
+    uint32_t n_tokens,
+    int32_t pooling_mode,
+    int32_t l2_normalize,
+    float* out_embed_f32
+);
+
+#endif /* NEXUS_V54_AETHER_ABI_DEFINED */
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,0 +1,186 @@
+{
+  "version": "54.0.0",
+  "codename": "AETHER",
+  "isa": "x86_64-AVX2+FMA",
+  "native_available": true,
+  "zero_sleep": true,
+  "zero_sleep_detail": {
+    "verified": true,
+    "functions_checked": 10,
+    "hits": []
+  },
+  "bit_flips": 0,
+  "num_proofs": 17,
+  "elapsed_s": 177.719,
+  "summary": {
+    "ok": 8,
+    "total": 8
+  },
+  "b33": "ok",
+  "b34": "ok",
+  "b35": "ok",
+  "b36": "ok",
+  "b37": "ok",
+  "b38": "ok",
+  "b39": "ok",
+  "b40": "ok",
+  "suites": {
+    "bench_33_cpu_mr8_bf16_f16": {
+      "status": "ok",
+      "ok": true,
+      "odd_shape": [
+        19,
+        37
+      ],
+      "bench_shape": [
+        2048,
+        2048
+      ],
+      "max_abs_err_bf16": 9.5367431640625e-07,
+      "max_abs_err_f16": 7.152557373046875e-07,
+      "min_cosine": 0.9999999999999907,
+      "perf": {
+        "bf16": {
+          "m1_ms": 0.5477,
+          "m1_gflops": 15.32,
+          "m1_weight_gbps": 15.32,
+          "m8_ms": 1.2977,
+          "m8_gflops": 51.71,
+          "m8_weight_gbps": 6.46,
+          "m32_ms": 11.3988,
+          "m32_gflops": 23.55,
+          "m32_weight_gbps": 0.74
+        },
+        "f16": {
+          "m1_ms": 0.7042,
+          "m1_gflops": 11.91,
+          "m1_weight_gbps": 11.91,
+          "m8_ms": 1.9449,
+          "m8_gflops": 34.51,
+          "m8_weight_gbps": 4.31,
+          "m32_ms": 7.7112,
+          "m32_gflops": 34.81,
+          "m32_weight_gbps": 1.09
+        }
+      }
+    },
+    "bench_34_opencl_47parts_v3_selftest": {
+      "status": "ok",
+      "ok": true,
+      "returncode": 0,
+      "result_pass": true,
+      "vram_after_zero": true,
+      "zero_spill": true,
+      "checks": {
+        "opencl_v52_part42_43_bf16_kquants_iq4xs_q3k_zero_spill": true,
+        "opencl_v53_part44_q2k_geglu_fused_v2_zero_spill": true,
+        "opencl_v53_part45_prefill_64x64_zero_spill": true,
+        "opencl_v54_part46_f16_and_fused_kquant_ffn_zero_spill": true,
+        "opencl_v54_part47_resident_full_graph_dense_swa_deltanet": true,
+        "opencl_quant_remove_accounting": true
+      }
+    },
+    "bench_35_iq1m_and_fp8_ple_reader": {
+      "status": "ok",
+      "ok": true,
+      "iq1m_bpw": 1.75,
+      "iq1m_max_rel_l2": 0.00777,
+      "iq1m_min_cosine": 0.99997,
+      "iq1m_gemm_ms": {
+        "m1_ms": 0.0124,
+        "m4_ms": 0.0144,
+        "m9_ms": 0.0262
+      },
+      "fp8_sparse_48row_bytes": 12288,
+      "fp8_sparse_lookup_ms": 0.7798,
+      "fp8_max_abs_err": 0.0
+    },
+    "bench_36_native_extract_embedding": {
+      "status": "ok",
+      "ok": true,
+      "norms": {
+        "last": 1.0,
+        "mean": 1.0,
+        "cls": 1.0
+      },
+      "distinct_pooling": true,
+      "cur_pos_after": 0,
+      "median_ms": 0.0164
+    },
+    "bench_37_spec_pair_runner_kl0": {
+      "status": "ok",
+      "ok": true,
+      "paired_exact_parity": true,
+      "self_exact_parity": true,
+      "paired_tpw": 3.5555555555555554,
+      "self_tpw": 5.333333333333333,
+      "stochastic_empirical_kl": 0.00023,
+      "kl_mode": "EXACT_ZERO"
+    },
+    "bench_38_universal_6family_and_f16_bridge": {
+      "status": "ok",
+      "ok": true,
+      "num_families": 6,
+      "classification": {
+        "causal_hybrid_llm": "causal_hybrid_llm",
+        "vision_language": "vision_language",
+        "embedding_reranker": "embedding_reranker",
+        "diffusion_image_video": "diffusion_image_video",
+        "audio_speech": "audio_speech",
+        "generic_tensor_graph": "generic_tensor_graph"
+      },
+      "f16_route": {
+        "dtype": "F16",
+        "qtype": 1,
+        "bytes_per_elem": 2,
+        "direct_native": true,
+        "upcast_fp32": false,
+        "cpu_kernel": "mr8_avx2_f16",
+        "gpu_kernel": "part46_vload_half4"
+      },
+      "f16_direct_stream_eligible": true
+    },
+    "bench_39_fastapi_v54_endpoints": {
+      "status": "ok",
+      "ok": true,
+      "embeddings_status": 200,
+      "rerank_status": 200,
+      "ingest_status": 200,
+      "recall_status": 200,
+      "capabilities_version": "54.0.0",
+      "metrics_ok": true
+    },
+    "bench_40_refutation_17proof_summary": {
+      "status": "ok",
+      "ok": true,
+      "all_passed": true,
+      "num_proofs": 17,
+      "bit_flips": 0,
+      "total_ms": 131060.056,
+      "proofs_passed": {
+        "e8_vs_panter_dite": true,
+        "parseval_nxq_kv": true,
+        "fused_nxq_speedup": true,
+        "tree_spec_kl0": true,
+        "supercluster_fwht_e8": true,
+        "nxar_q_lossless_quant": true,
+        "hybrid_engine_sub1ms": true,
+        "multimodal_simd_accel": true,
+        "sovereign_native_runtime": true,
+        "gpu_resident_zero_pcie": true,
+        "universal_hybrid_q5k_iq2s_3dmoe_ple": true,
+        "disk_kv_1m_and_zero_oom_gpu_stream": true,
+        "oversize_direct_gguf_streaming_wave_kl0": true,
+        "demand_paged_3d_moe_and_opencl_part41_zero_oom": true,
+        "omniversal_native_st_gpu_kquants": true,
+        "hyperion_coalesced_fused_gpu_and_native_server": true,
+        "aether_gpu_resident_superblock_and_spec_pair": true
+      },
+      "zero_sleep_ast": {
+        "verified": true,
+        "functions_checked": 10,
+        "hits": []
+      }
+    }
+  }
+}

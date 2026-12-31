@@ -1,11 +1,12 @@
-"""NEXUS v53.0 HYPERION Command-Line Interface.
+"""NEXUS v54.0 AETHER Command-Line Interface.
 
 Subcommands:
   info                  Print runtime, ISA, and native library status.
   inspect <path>        Safely inspect a GGUF, Safetensors, ONNX, or PT checkpoint.
   run <model_path>      Run standalone native C++20 inference (GGUF, safetensors, HF dir).
+  embed <model_path>    Compute embeddings using NativeStreamingBackend.embed().
   bench                 Run synthetic native/KV/speculative micro-benchmarks.
-  plan [model_path]     Auto-plan multi-format VRAM/RAM/disk tiering or OmniPlanner estimate.
+  plan [model_path]     Auto-plan multi-format VRAM/RAM/disk tiering and structural family.
   pack                  Pack safetensors/random weights into a GGUF v3 file.
   serve [--model <p>]   Launch HTTP/OpenAI-compatible server (via nexus.api).
   studio [--model <p>]  Launch server with embedded Studio UI (optional browser/preset).
@@ -167,6 +168,28 @@ def _invoke_auto_tuner_plan(
     return out
 
 
+def _classify_model_path_safe(target: Path) -> dict[str, Any] | None:
+    """Classify a model path into a brand-free structural family without loading weights."""
+    try:
+        from .core.universal_loader import (
+            UniversalLazyReader,
+            classify_model_family,
+            inspect_model_any_format,
+        )
+    except Exception:
+        return None
+    try:
+        with UniversalLazyReader(str(target)) as reader:
+            return classify_model_family(reader)
+    except Exception:
+        pass
+    try:
+        manifest = inspect_model_any_format(str(target))
+        return classify_model_family(manifest)
+    except Exception:
+        return None
+
+
 def _cmd_plan(args: argparse.Namespace) -> None:
     model_arg = str(getattr(args, "model_path", "") or "").strip()
     out_fmt = str(getattr(args, "format", "json")).lower()
@@ -175,6 +198,7 @@ def _cmd_plan(args: argparse.Namespace) -> None:
         if not target.exists():
             print(json.dumps({"ok": False, "error": f"Model path not found: {target}"}, indent=2))
             sys.exit(1)
+        family_info = _classify_model_path_safe(target)
         try:
             plan = _invoke_auto_tuner_plan(
                 target,
@@ -190,23 +214,38 @@ def _cmd_plan(args: argparse.Namespace) -> None:
                 info = inspect_model_any_format(str(target))
             except Exception:
                 info = inspect_model_file(str(target)) if target.is_file() else {"path": str(target), "is_dir": True}
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "error": f"UniversalHardwareAutoTuner unavailable: {exc}",
-                        "model_info": info,
-                    },
-                    indent=2,
-                )
-            )
+            err_payload: dict[str, Any] = {
+                "ok": False,
+                "error": f"UniversalHardwareAutoTuner unavailable: {exc}",
+                "model_info": info,
+            }
+            if family_info is not None:
+                err_payload["model_family"] = family_info
+                err_payload["family"] = family_info.get("family")
+                err_payload["subfeatures"] = family_info.get("subfeatures", [])
+                err_payload["recommended_route"] = family_info.get("recommended_route")
+                err_payload["dtype_routing"] = family_info.get("dtype_summary", {})
+            print(json.dumps(err_payload, indent=2))
             sys.exit(1)
 
-        payload = {"ok": True, "model_path": str(target), **plan}
+        payload: dict[str, Any] = {"ok": True, "model_path": str(target), **plan}
+        if family_info is not None:
+            payload["model_family"] = family_info
+            payload["family"] = family_info.get("family")
+            payload["subfeatures"] = family_info.get("subfeatures", [])
+            payload["recommended_route"] = family_info.get("recommended_route")
+            payload["dtype_routing"] = family_info.get("dtype_summary", {})
         if out_fmt == "table":
+            dt_info = payload.get("dtype_routing") if isinstance(payload.get("dtype_routing"), dict) else {}
+            dt_seen = ", ".join(str(x) for x in dt_info.get("direct_native_dtypes") or dt_info.get("dtypes_seen") or []) or "--"
+            subf = ", ".join(str(x) for x in (payload.get("subfeatures") or [])) or "--"
             rows = [
                 ("Model Path", str(target)),
                 ("Format", str(payload.get("format", "--"))),
+                ("Model Family", str(payload.get("family", "--"))),
+                ("Subfeatures", subf),
+                ("Recommended Route", str(payload.get("recommended_route", "--"))),
+                ("Native DType Route", dt_seen),
                 ("Total Bytes", str(payload.get("total_model_bytes", "--"))),
                 ("Use Streaming", str(payload.get("use_streaming", "--"))),
                 ("KV Mode", str(payload.get("kv_mode", "--"))),
@@ -428,18 +467,28 @@ def _build_server_app(args: argparse.Namespace) -> Any:
                     if kv_str in kv_mode_int_map
                     else (3 if kv_disk_str else 0)
                 )
-                backend = NativeStreamingBackend(
-                    args.model,
-                    ram_budget_mb=ram_mb_arg,
-                    vram_budget_mb=vram_mb_arg,
-                    stream_vram_cap_mb=(stream_vram_mb_arg if stream_vram_mb_arg > 0 else 256),
-                    use_gpu=use_gpu_arg,
-                    max_seq_len=int(getattr(args, "max_seq_len", 4096) or 4096),
-                    prefill_chunk_size=int(os.environ.get("NEXUS_PREFILL_CHUNK_SIZE", "512") or "512"),
-                    snapshot_dir=None,
-                    kv_mode=kv_mode_int,
-                    kv_disk_dir=kv_disk_str,
-                )
+                backend_kw: dict[str, Any] = {
+                    "ram_budget_mb": ram_mb_arg,
+                    "vram_budget_mb": vram_mb_arg,
+                    "stream_vram_cap_mb": (stream_vram_mb_arg if stream_vram_mb_arg > 0 else 256),
+                    "use_gpu": use_gpu_arg,
+                    "max_seq_len": int(getattr(args, "max_seq_len", 4096) or 4096),
+                    "prefill_chunk_size": int(os.environ.get("NEXUS_PREFILL_CHUNK_SIZE", "512") or "512"),
+                    "snapshot_dir": None,
+                    "kv_mode": kv_mode_int,
+                    "kv_disk_dir": kv_disk_str,
+                }
+                draft_model_arg = str(getattr(args, "draft_model", "") or "").strip() or None
+                if draft_model_arg is not None:
+                    try:
+                        nb_params = inspect.signature(NativeStreamingBackend.__init__).parameters
+                        if "draft_model_path" in nb_params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in nb_params.values()
+                        ):
+                            backend_kw["draft_model_path"] = draft_model_arg
+                    except (TypeError, ValueError):
+                        pass
+                backend = NativeStreamingBackend(args.model, **backend_kw)
                 model_name = str(getattr(backend, "model_name", "") or Path(args.model).name)
             except Exception as exc:
                 sys.stderr.write(
@@ -741,6 +790,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
     from . import native_ffi as _ffi
     from .core.format_bridge import resolve_native_model_source
 
+    draft_model_arg = str(getattr(args, "draft_model", "") or "").strip() or None
     source_model_path = Path(args.model_path).expanduser().resolve(strict=False)
     if not source_model_path.exists():
         print(json.dumps({"ok": False, "error": f"Model path not found: {source_model_path}"}, indent=2))
@@ -889,6 +939,8 @@ def _cmd_run(args: argparse.Namespace) -> None:
             "guard_stopped": int(guard_stopped),
             "spec_ngram": spec_ngram,
         }
+        if draft_model_arg is not None:
+            payload["draft_model"] = draft_model_arg
         if extra_stats:
             payload.update(extra_stats)
         if args.as_json:
@@ -1863,6 +1915,87 @@ def _cmd_run(args: argparse.Namespace) -> None:
         c_tok_free(tok_h)
 
 
+def _cmd_embed(args: argparse.Namespace) -> None:
+    """Compute embeddings using NativeStreamingBackend.embed() (no fake fallback)."""
+    as_json = bool(getattr(args, "as_json", False))
+    target = Path(args.model_path).expanduser().resolve(strict=False)
+    pooling = str(getattr(args, "pooling", "mean") or "mean").strip().lower()
+    normalize = not bool(getattr(args, "no_normalize", False))
+    text = str(getattr(args, "text", ""))
+
+    def _fail(msg: str) -> None:
+        if as_json:
+            print(json.dumps({"ok": False, "error": msg, "model": str(target)}, indent=2))
+        else:
+            sys.stderr.write(f"[{VERSION_LABEL}] embed error: {msg}\n")
+        sys.exit(1)
+
+    if not target.exists():
+        _fail(f"Model path not found: {target}")
+
+    be: Any = None
+    try:
+        from .core.native_backend import NativeStreamingBackend  # type: ignore[import-not-found]
+
+        be = NativeStreamingBackend(str(target))
+        embed_fn = getattr(be, "embed", None)
+        if not callable(embed_fn):
+            _fail("NativeStreamingBackend does not expose embed() in this build.")
+        kw: dict[str, Any] = {}
+        try:
+            ep = inspect.signature(embed_fn).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ep.values())
+            if has_var_kw or "pooling" in ep:
+                kw["pooling"] = pooling
+            if has_var_kw or "normalize" in ep:
+                kw["normalize"] = normalize
+        except (TypeError, ValueError):
+            kw = {"pooling": pooling, "normalize": normalize}
+        raw = embed_fn([text], **kw)
+        if inspect.isawaitable(raw):
+            import asyncio
+
+            raw = asyncio.run(raw)
+        if isinstance(raw, dict) and "embeddings" in raw:
+            raw = raw["embeddings"]
+        if hasattr(raw, "tolist") and callable(raw.tolist):
+            raw = raw.tolist()
+        vec = raw[0] if isinstance(raw, (list, tuple)) and raw and isinstance(raw[0], (list, tuple)) else raw
+        vec_list = [float(x) for x in vec]
+    except SystemExit:
+        raise
+    except Exception as exc:
+        _fail(f"Native embedding backend unavailable: {exc}")
+        return
+    finally:
+        if be is not None and callable(getattr(be, "close", None)):
+            try:
+                be.close()
+            except Exception:
+                pass
+
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "version": __version__,
+                    "codename": CODENAME,
+                    "model": str(target),
+                    "pooling": pooling,
+                    "normalize": normalize,
+                    "dim": len(vec_list),
+                    "embedding": vec_list,
+                },
+                indent=2,
+            )
+        )
+    else:
+        preview = ", ".join(f"{x:.6f}" for x in vec_list[:8])
+        suffix = ", ..." if len(vec_list) > 8 else ""
+        print(f"dim={len(vec_list)} pooling={pooling} normalize={normalize} [{preview}{suffix}]")
+
+
 def _add_server_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8080)
@@ -1885,6 +2018,7 @@ def _add_server_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--ram-mb", type=int, default=0, help="Host RAM budget cap in MiB (0 means auto)")
     p.add_argument("--vram-mb", type=int, default=0, help="Device VRAM budget cap in MiB (0 means auto)")
     p.add_argument("--stream-vram-mb", type=int, default=0, help="Per-tensor streaming VRAM scratch cap in MiB (0 means auto)")
+    p.add_argument("--draft-model", default="", help="Optional paired draft model path for SpeculativePairRunner")
 
 
 def _cmd_worker(extra_argv: list[str]) -> None:
@@ -2126,6 +2260,7 @@ def main(argv: list[str] | None = None) -> None:
     p_run.add_argument("--max-seq-len", type=int, default=2048)
     p_run.add_argument("--seed", type=int, default=0)
     p_run.add_argument("--spec-ngram", action="store_true", help="Enable exact KL=0 inline N-gram speculative decode")
+    p_run.add_argument("--draft-model", default="", help="Optional paired draft model path for SpeculativePairRunner")
     p_run.add_argument("--max-draft-len", type=int, default=4)
     p_run.add_argument("--no-guard", action="store_true", help="Disable DegenerationGuard")
     p_run.add_argument(
@@ -2160,6 +2295,13 @@ def main(argv: list[str] | None = None) -> None:
         help="Optional directory for cross-platform disk-paged KV slab files",
     )
     p_run.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output with stats")
+
+    p_em = sub.add_parser("embed", help="Compute embeddings via NativeStreamingBackend")
+    p_em.add_argument("model_path", help="Path to local model file or directory")
+    p_em.add_argument("--text", required=True, help="Input text to embed")
+    p_em.add_argument("--pooling", default="mean", choices=["mean", "last", "cls"], help="Pooling mode")
+    p_em.add_argument("--no-normalize", action="store_true", help="Disable L2 normalization")
+    p_em.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     p_b = sub.add_parser("bench", help="Run micro-benchmarks")
     p_b.add_argument("--rows", type=int, default=256)
@@ -2239,6 +2381,8 @@ def main(argv: list[str] | None = None) -> None:
         _cmd_inspect(args.path)
     elif args.cmd == "run":
         _cmd_run(args)
+    elif args.cmd == "embed":
+        _cmd_embed(args)
     elif args.cmd == "bench":
         _cmd_bench(args)
     elif args.cmd == "plan":

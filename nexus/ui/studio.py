@@ -602,7 +602,7 @@ details.think-box pre {{
           <span>NEXUS STUDIO</span>
           <span class="pill accent" id="version-badge">v{ver_esc} {code_esc}</span>
         </div>
-        <div class="brand-sub">NEXUS v53.0 HYPERION &bull; Offline Control Plane, 45 OpenCL Parts, 64x64 Prefill, Zero-Copy UMA &amp; NativeStreamingBackend</div>
+        <div class="brand-sub">NEXUS v54.0 AETHER &bull; Offline Control Plane, GPU-Resident Full-Graph V3, Superblock-Coalesced 32-Lane Kernels, SpeculativePairRunner (KL=0) &amp; extract_embedding_f32</div>
       </div>
     </div>
     <div class="pill-row">
@@ -969,7 +969,7 @@ details.think-box pre {{
   <section id="tab-ceiling" class="tab-panel" role="tabpanel">
     <div class="card">
       <div class="card-head">
-        <span class="card-title">NEXUS v53.0 HYPERION &mdash; Live 16-Proof Ceiling-Breaker Lab</span>
+        <span class="card-title">NEXUS v54.0 AETHER &mdash; Live 17-Proof Ceiling-Breaker Lab</span>
         <span class="pill" id="cb-verdict-pill">ready</span>
       </div>
       <div class="row-end">
@@ -981,10 +981,10 @@ details.think-box pre {{
           <span>Quick mode (&lt;1s target)</span>
         </label>
         <button type="button" class="btn" id="btn-run-selected">Run Selected</button>
-        <button type="button" class="btn primary" id="btn-run-refutation">Run All 16</button>
+        <button type="button" class="btn primary" id="btn-run-refutation">Run All 17</button>
       </div>
       <div class="row mt-14" id="cb-proof-checks"></div>
-      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 16 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, Safetensors BF16/Q2_K/Q3_K &amp; GPU Hooks, and HYPERION Coalesced Fused GPU (45 OpenCL parts, 64x64 prefill, zero-copy UMA, F16/BF16 MR=4, NXSS0001 &amp; NativeStreamingBackend) proofs.</div>
+      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 17 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, Safetensors BF16/Q2_K/Q3_K &amp; GPU Hooks, HYPERION Coalesced Fused GPU (45 OpenCL parts, 64x64 prefill, zero-copy UMA, F16/BF16 MR=4, NXSS0001 &amp; NativeStreamingBackend), and AETHER GPU-Resident Full-Graph V3, Superblock-Coalesced 32-Lane Kernels, SpeculativePairRunner (KL=0) &amp; extract_embedding_f32 proofs.</div>
     </div>
 
     <div class="card mt-14">
@@ -1189,6 +1189,17 @@ details.think-box pre {{
         <div class="kpi-sub" id="cb-sub-hyp16">45 OpenCL parts, 64x64 prefill, F16/BF16 MR=4, NXSS0001, zero-copy UMA &amp; NativeStreamingBackend</div>
         <div class="mt-14" id="cb-chart-hyp16"></div>
         <div class="kv-list mt-14" id="cb-kv-hyp16"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">17. AETHER GPU-Resident, Superblock &amp; SpecPair</span>
+          <span class="pill" id="cb-pill-aether17">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-aether17">-- <span class="hint">x sync cut</span></div>
+        <div class="kpi-sub" id="cb-sub-aether17">Full-graph V3 (1 sync/tok, 8 B), 32-lane superblock coalescing, KL=0 SpeculativePairRunner &amp; lm_head-skip embeddings</div>
+        <div class="mt-14" id="cb-chart-aether17"></div>
+        <div class="kv-list mt-14" id="cb-kv-aether17"></div>
       </div>
     </div>
 
@@ -2160,7 +2171,7 @@ details.think-box pre {{
 
   $("btn-refresh-vault").addEventListener("click", loadOverviewOnce);
 
-  // ---------------- Ceiling-Breaker Refutation Lab (16 Proofs) ----------------
+  // ---------------- Ceiling-Breaker Refutation Lab (17 Proofs) ----------------
   const REFUTATION_PROOFS = [
     ["e8_vs_panter_dite", "1. E8 vs Panter-Dite"],
     ["parseval_nxq_kv", "2. Parseval KV & Disk-Ctx"],
@@ -2178,6 +2189,7 @@ details.think-box pre {{
     ["demand_paged_3d_moe_and_opencl_part41_zero_oom", "14. Demand-Paged 3D MoE & OpenCL Part41"],
     ["omniversal_native_st_gpu_kquants", "15. Safetensors BF16, Q2_K/Q3_K & GPU Hooks"],
     ["hyperion_coalesced_fused_gpu_and_native_server", "16. HYPERION 45-Part GPU, UMA & Native Server"],
+    ["aether_gpu_resident_superblock_and_spec_pair", "17. AETHER GPU-Resident, Superblock & SpecPair"],
   ];
   $("cb-proof-checks").replaceChildren(...REFUTATION_PROOFS.map(([id, label]) =>
     el("label", {{ class: "chk" }},
@@ -2687,6 +2699,33 @@ details.think-box pre {{
           ["Chunk / Embeds / NXSS", `${{String(Boolean(hyp16.prefill_chunk_ok))}} / ${{String(Boolean(hyp16.embeds_forward_ok))}} / ${{String(Boolean(hyp16.snapshot_nxss_ok))}}`],
           ["UMA Zero-Copy Route", `${{String(Boolean(hyp16.uma_routing_ok))}} (M1_cpu=${{hyp16.uma_m1_cpu_routed_calls ?? 0}}, M4_gpu=${{hyp16.uma_m4_gpu_calls ?? 0}})`],
           ["NativeStreamingBackend", `${{String(Boolean(hyp16.native_backend_ok))}} | ${{Number(hyp16.elapsed_ms || 0).toFixed(1)}} ms`],
+        ]);
+      }}
+
+      const aether17 = proofs.aether_gpu_resident_superblock_and_spec_pair;
+      if (aether17) {{
+        setProofPill("cb-pill-aether17", Boolean(aether17.passed));
+        $("cb-kpi-aether17").replaceChildren(
+          document.createTextNode(Number(aether17.min_sync_reduction_x || 0).toFixed(0) + " "),
+          el("span", {{ class: "hint" }}, "x sync cut")
+        );
+        $("cb-sub-aether17").textContent = `sync=${{aether17.resident_syncs_per_tok ?? 1}}/tok (${{aether17.resident_return_bytes ?? 8}} B) | KL=${{Number(aether17.greedy_kl_div || 0).toFixed(1)}} | tpw=${{Number(aether17.self_effective_tokens_per_wave || 0).toFixed(2)}} | saved=${{Number(aether17.lm_head_mb_avoided_151k_bf16 || 0).toFixed(1)}} MB`;
+        const sbRes = aether17.superblock_results || {{}};
+        renderCeilingChart("cb-chart-aether17", [
+          {{ label: "Q4_K tx cut", value: sbRes.Q4_K ? sbRes.Q4_K.tx_reduction_x : 0, color: "#22d3ee" }},
+          {{ label: "Q6_K tx cut", value: sbRes.Q6_K ? sbRes.Q6_K.tx_reduction_x : 0, color: "#818cf8" }},
+          {{ label: "Q3_K tx cut", value: sbRes.Q3_K ? sbRes.Q3_K.tx_reduction_x : 0, color: "#a78bfa" }},
+          {{ label: "IQ4_XS tx cut", value: sbRes.IQ4_XS ? sbRes.IQ4_XS.tx_reduction_x : 0, color: "#34d399" }},
+          {{ label: "Q2_K tx cut", value: sbRes.Q2_K ? sbRes.Q2_K.tx_reduction_x : 0, color: "#fbbf24" }},
+          {{ label: "BF16 uint4 tx cut", value: sbRes.BF16_uint4 ? sbRes.BF16_uint4.tx_reduction_x : 0, color: "#fb7185" }},
+        ], (v) => v.toFixed(2) + "x");
+        fillKv("cb-kv-aether17", [
+          ["Sync Collapse", `${{String(Boolean(aether17.sync_collapse_ok))}} (${{Number(aether17.min_sync_reduction_x || 0).toFixed(0)}}x-${{Number(aether17.max_sync_reduction_x || 0).toFixed(0)}}x -> ${{aether17.resident_syncs_per_tok ?? 1}} sync/${{aether17.resident_return_bytes ?? 8}}B)`],
+          ["Superblock Min / Geo", `${{Number(aether17.superblock_min_tx_reduction_x || 0).toFixed(2)}}x / ${{Number(aether17.superblock_geomean_tx_reduction_x || 0).toFixed(2)}}x tx | meta=${{Number(aether17.superblock_min_meta_load_reduction_x || 0).toFixed(2)}}x`],
+          ["SpecPair Greedy", `flips=${{aether17.bit_flips ?? "--"}} | KL=${{Number(aether17.greedy_kl_div || 0).toFixed(1)}} | self=${{Number(aether17.self_effective_tokens_per_wave || 0).toFixed(2)}} / pair=${{Number(aether17.paired_effective_tokens_per_wave || 0).toFixed(2)}} tpw`],
+          ["Stochastic Verify", `KL_an=${{Number(aether17.stochastic_analytical_kl || 0).toExponential(1)}} | TV=${{Number(aether17.stochastic_empirical_tv || 0).toFixed(4)}} (N=${{aether17.stochastic_draws ?? 0}})`],
+          ["Embed lm_head Skip", `${{Number(aether17.lm_head_mb_avoided_151k_bf16 || 0).toFixed(2)}} MB avoided | 0 B vocab GEMV`],
+          ["Elapsed", `${{Number(aether17.elapsed_ms || 0).toFixed(1)}} ms`],
         ]);
       }}
 

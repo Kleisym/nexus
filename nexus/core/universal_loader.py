@@ -126,6 +126,1020 @@ _GGML_QUANT_ID_TO_QTYPE: dict[int, int] = {
 _LAYER_IDX_RE = re.compile(r"(?:^|\.)(?:layers|h|block|blocks|blk)\.(\d+)(?:\.|$)")
 _EXPERT_IDX_RE = re.compile(r"(?:experts|exps)\.(\d+)(?:\.|$)")
 
+# ---------------------------------------------------------------------------
+# Universal Structural Model Family Taxonomy & Native F16/BF16 Routing
+# ---------------------------------------------------------------------------
+MODEL_FAMILIES: tuple[str, ...] = (
+    "causal_hybrid_llm",
+    "vision_language",
+    "embedding_reranker",
+    "diffusion_image_video",
+    "audio_speech",
+    "generic_tensor_graph",
+)
+
+_NEXUS_QTYPE_F32 = int(GGMLType.F32)  # 0
+_NEXUS_QTYPE_F16 = int(_ffi.NEXUS_GGML_TYPE_F16)  # 1
+_NEXUS_QTYPE_BF16 = int(_ffi.NEXUS_GGML_BF16)  # 30
+
+_DIRECT_NATIVE_DTYPE_ALIASES: dict[str, tuple[str, int]] = {
+    "F32": ("F32", _NEXUS_QTYPE_F32),
+    "FP32": ("F32", _NEXUS_QTYPE_F32),
+    "FLOAT32": ("F32", _NEXUS_QTYPE_F32),
+    "TORCH.FLOAT32": ("F32", _NEXUS_QTYPE_F32),
+    "NP.FLOAT32": ("F32", _NEXUS_QTYPE_F32),
+    "FLOAT": ("F32", _NEXUS_QTYPE_F32),
+    "F16": ("F16", _NEXUS_QTYPE_F16),
+    "FP16": ("F16", _NEXUS_QTYPE_F16),
+    "FLOAT16": ("F16", _NEXUS_QTYPE_F16),
+    "TORCH.FLOAT16": ("F16", _NEXUS_QTYPE_F16),
+    "NP.FLOAT16": ("F16", _NEXUS_QTYPE_F16),
+    "HALF": ("F16", _NEXUS_QTYPE_F16),
+    "BF16": ("BF16", _NEXUS_QTYPE_BF16),
+    "BFLOAT16": ("BF16", _NEXUS_QTYPE_BF16),
+    "TORCH.BFLOAT16": ("BF16", _NEXUS_QTYPE_BF16),
+    "NP.BFLOAT16": ("BF16", _NEXUS_QTYPE_BF16),
+}
+
+_GGML_ID_TO_NAME: dict[int, str] = {int(m.value): m.name for m in GGMLType}
+_NAME_TO_GGML_ID: dict[str, int] = {m.name.upper(): int(m.value) for m in GGMLType}
+_DIRECT_NATIVE_QTYPES: frozenset[int] = frozenset({_NEXUS_QTYPE_F16, _NEXUS_QTYPE_BF16})
+_SAFETENSORS_NATIVE_QTYPES: frozenset[int] = frozenset(
+    {_NEXUS_QTYPE_F32, _NEXUS_QTYPE_F16, _NEXUS_QTYPE_BF16}
+)
+
+# Purely structural, brand-free regexes for tensor/metadata classification.
+_RE_TOK_EMBED = re.compile(
+    r"(?:embed_tokens|tok_embeddings|token_embd|word_embeddings|(?:^|\.)wte(?:\.|$)|(?:^|\.)shared\.weight$)"
+)
+_RE_LM_HEAD = re.compile(r"(?:^|\.)(?:lm_head|output)(?:\.|$)")
+_RE_ATTN_PROJ = re.compile(
+    r"(?:q_proj|k_proj|v_proj|qkv_proj|attn_q|attn_k|attn_v|self_attn\.|attention\.self\.|"
+    r"\.wq\.|\.wk\.|\.wv\.|\.wqkv\.|attn\.qkv|to_q\.|to_k\.|to_v\.)"
+)
+_RE_DENSE_FFN = re.compile(
+    r"(?:gate_proj|up_proj|down_proj|ffn_gate|ffn_up|ffn_down|mlp\.w1|mlp\.w2|mlp\.w3|"
+    r"feed_forward\.w1|mlp\.gate_up_proj|fc1\.|fc2\.)"
+)
+_RE_MOE = re.compile(
+    r"(?:(?:^|\.)(?:experts|exps)(?:\.|$)|block_sparse_moe|ffn_gate_inp|"
+    r"(?:^|\.)router(?:\.|$)|shared_experts?|moe_layer|mlp\.gate\.weight$)"
+)
+_RE_DELTANET_SSM = re.compile(
+    r"(?:linear_attn|deltanet|in_proj_qkv|in_proj_a|in_proj_b|in_proj_z|"
+    r"(?:^|\.)a_log(?:\.|$)|dt_bias|ssm_a|ssm_conv1d|ssm_dt|ssm_out|ssm_norm|"
+    r"gated_delta|short_conv|recurrent_state)"
+)
+_RE_MLA = re.compile(
+    r"(?:kv_a_proj|kv_b_proj|q_a_proj|q_b_proj|kv_a_layernorm|attn_kv_a|attn_kv_b|"
+    r"kv_lora|q_lora|(?:^|\.)mla(?:\.|$))"
+)
+_RE_PLE = re.compile(
+    r"(?:per_layer_model_proj|per_layer_input|per_layer_token_embd|per_layer_projection|"
+    r"ple_proj|ple_embed|ple_gate|inp_gate)"
+)
+_RE_SWA = re.compile(
+    r"(?:^|\.|_)(?:swa|sliding_window|sliding_attn|sliding_attention|local_attn)(?:\.|_|$)"
+)
+_RE_HC = re.compile(
+    r"(?:^|\.|_)(?:hc_weight|hc_alpha|hc_beta|hc_pre|hc_post|hc_res|hc_norm|"
+    r"attn_hc|ffn_hc|hyper_conn|hyper_connection|mhc)(?:\.|_|$)"
+)
+_RE_VISION_ENC = re.compile(
+    r"(?:patch_embed|vision_tower|vision_model|vision_encoder|visual_encoder|"
+    r"image_encoder|vision_blocks|image_embed|(?:^|\.)(?:visual|vit)(?:\.|$))"
+)
+_RE_VISION_PROJ = re.compile(
+    r"(?:mm_projector|multi_modal_projector|multimodal_projector|patch_merger|"
+    r"vision_projector|image_projector|visual_projection|modality_projection|"
+    r"vision_aligner|(?:^|\.)(?:merger|connector)(?:\.|$))"
+)
+_RE_EMBED_HEAD = re.compile(
+    r"(?:^|\.)(?:score|classifier|pre_classifier|pooler|cls_head|rerank_head|"
+    r"reranker_head|seq_relationship|pooling_proj|embedding_head)(?:\.|$)"
+)
+_RE_DIFFUSION_UNET = re.compile(r"(?:down_blocks|up_blocks|mid_block)")
+_RE_DIFFUSION_DIT = re.compile(r"(?:t_embedder|y_embedder|x_embedder|adaln|ada_ln|ada_norm)")
+_RE_DIFFUSION_MMDIT = re.compile(
+    r"(?:double_blocks|single_blocks|joint_blocks|img_in\.|txt_in\.|guidance_in\.)"
+)
+_RE_DIFFUSION_TIME = re.compile(
+    r"(?:time_embed|time_embedding|timestep_embed|timestep_embedding|time_in\.|temb_proj|"
+    r"noise_pred|patchify|unpatchify|temporal_transformer|video_embed|frame_embed)"
+)
+_RE_VAE = re.compile(r"(?:^|\.)vae\.(?:encoder|decoder)(?:\.|$)")
+_RE_AUDIO_STRONG = re.compile(
+    r"(?:(?:^|\.|_)(?:mel|fbank|spectrogram|log_mel|acoustic|speech|audio|vocoder|"
+    r"waveform|stft|ctc_head|mel_proj)(?:\.|_|$)|conv_pos|pos_conv_embed|"
+    r"feature_extractor|feature_projection|conv_subsampling|subsampling\.conv|"
+    r"audio_tower|audio_encoder|speech_encoder|acoustic_model)"
+)
+_RE_ENCODER_LAYER = re.compile(r"(?:^|\.)encoder\.(?:layer|layers|block|blocks)\.")
+_RE_DECODER_LAYER = re.compile(r"(?:^|\.)decoder\.(?:layer|layers|block|blocks)\.")
+_RE_CONV_NAME = re.compile(r"(?:^|\.|_)(?:conv|conv1d|conv2d|conv3d|conv_in|conv_out)(?:\d*|_|\.)")
+_RE_LINEAR_MLP = re.compile(r"(?:^|\.|_)(?:fc|linear|dense|mlp|net)(?:\d*|_|\.)")
+
+
+def normalize_native_dtype(dtype_or_qtype: Any) -> tuple[str, Optional[int]]:
+    """Normalize a dtype string, numpy dtype, torch dtype, or GGML qtype int.
+
+    Returns `(canonical_name, qtype_id_or_none)`. Preserves `F16` (`qtype=1`) and
+    `BF16` (`qtype=30`) without any FP32 upcast.
+    """
+    if isinstance(dtype_or_qtype, bool):
+        return "UNKNOWN", None
+    if isinstance(dtype_or_qtype, int):
+        if dtype_or_qtype == _NEXUS_QTYPE_F16:
+            return "F16", _NEXUS_QTYPE_F16
+        if dtype_or_qtype == _NEXUS_QTYPE_BF16:
+            return "BF16", _NEXUS_QTYPE_BF16
+        if dtype_or_qtype == _NEXUS_QTYPE_F32:
+            return "F32", _NEXUS_QTYPE_F32
+        nm = _GGML_ID_TO_NAME.get(dtype_or_qtype)
+        if nm is not None:
+            return nm.upper(), int(dtype_or_qtype)
+        return f"QTYPE_{dtype_or_qtype}", int(dtype_or_qtype)
+
+    if isinstance(dtype_or_qtype, np.dtype):
+        raw = str(dtype_or_qtype.name).strip().upper()
+    else:
+        raw = str(dtype_or_qtype).strip().upper()
+
+    if raw in _DIRECT_NATIVE_DTYPE_ALIASES:
+        return _DIRECT_NATIVE_DTYPE_ALIASES[raw]
+    if raw.startswith("<") or raw.startswith(">") or raw.startswith("="):
+        stripped = raw[1:]
+        np_aliases = {"F2": ("F16", _NEXUS_QTYPE_F16), "F4": ("F32", _NEXUS_QTYPE_F32)}
+        if stripped in np_aliases:
+            return np_aliases[stripped]
+    if raw in _NAME_TO_GGML_ID:
+        return raw, _NAME_TO_GGML_ID[raw]
+    return raw or "UNKNOWN", None
+
+
+def resolve_native_qtype(dtype_or_qtype: Any) -> Optional[int]:
+    """Return the native runtime qtype id (`1` for F16, `30` for BF16, `0` for F32, ...)."""
+    _name, qt = normalize_native_dtype(dtype_or_qtype)
+    return qt
+
+
+def is_direct_native_dtype(dtype_or_qtype: Any) -> bool:
+    """True when `F16` (`qtype=1`) or `BF16` (`qtype=30`) routes directly with no FP32 upcast."""
+    qt = resolve_native_qtype(dtype_or_qtype)
+    return qt in _DIRECT_NATIVE_QTYPES
+
+
+def _extract_dtype_counts(obj: Any) -> tuple[dict[str, int], dict[str, int]]:
+    counts: Counter[str] = Counter()
+    byte_map: Counter[str] = Counter()
+
+    def _add(dt_val: Any, nbytes: int = 0) -> None:
+        canon, _qt = normalize_native_dtype(dt_val)
+        if canon and canon != "UNKNOWN":
+            counts[canon] += 1
+            if nbytes > 0:
+                byte_map[canon] += int(nbytes)
+
+    if isinstance(obj, ModelManifest):
+        for k, v in (obj.quant_summary or {}).items():
+            canon, _qt = normalize_native_dtype(k)
+            if isinstance(v, Mapping):
+                counts[canon] += int(v.get("tensors", 0))
+                byte_map[canon] += int(v.get("bytes", 0))
+            elif isinstance(v, int):
+                counts[canon] += int(v)
+        return dict(counts), dict(byte_map)
+
+    if isinstance(obj, UniversalLazyReader):
+        for tm in obj._tensors.values():
+            _add(tm.dtype, tm.nbytes)
+        return dict(counts), dict(byte_map)
+
+    if isinstance(obj, Mapping):
+        if "quant_summary" in obj and isinstance(obj["quant_summary"], Mapping):
+            for k, v in obj["quant_summary"].items():
+                canon, _qt = normalize_native_dtype(k)
+                if isinstance(v, Mapping):
+                    counts[canon] += int(v.get("tensors", 0))
+                    byte_map[canon] += int(v.get("bytes", 0))
+                elif isinstance(v, int):
+                    counts[canon] += int(v)
+        if "dtype" in obj and not isinstance(obj["dtype"], Mapping):
+            _add(obj["dtype"])
+        if "dtypes" in obj and isinstance(obj["dtypes"], (list, tuple, set)):
+            for d in obj["dtypes"]:
+                _add(d)
+        if "tensors" in obj and isinstance(obj["tensors"], Mapping):
+            c2, b2 = _extract_dtype_counts(obj["tensors"])
+            for k, v in c2.items():
+                counts[k] += v
+            for k, v in b2.items():
+                byte_map[k] += v
+        for k, v in obj.items():
+            if k in ("quant_summary", "metadata", "config", "tensors", "dtypes"):
+                continue
+            if isinstance(v, TensorMeta):
+                _add(v.dtype, v.nbytes)
+            elif isinstance(v, Mapping) and "dtype" in v:
+                nb = 0
+                if "nbytes" in v:
+                    nb = int(v["nbytes"] or 0)
+                elif isinstance(v.get("data_offsets"), (list, tuple)) and len(v["data_offsets"]) == 2:
+                    nb = max(0, int(v["data_offsets"][1]) - int(v["data_offsets"][0]))
+                _add(v["dtype"], nb)
+            elif isinstance(v, tuple) and len(v) >= 2 and isinstance(v[0], str):
+                canon, qt = normalize_native_dtype(v[0])
+                if qt is not None or canon in _ST_DTYPE_MAP:
+                    nb = len(v[2]) if len(v) >= 3 and isinstance(v[2], (bytes, bytearray)) else 0
+                    _add(v[0], nb)
+            elif hasattr(v, "dtype") and hasattr(v, "shape"):
+                nb = int(getattr(v, "nbytes", 0) or 0)
+                _add(v.dtype, nb)
+    return dict(counts), dict(byte_map)
+
+
+def assess_safetensors_direct_stream(source: Any) -> dict[str, Any]:
+    """Evaluate zero-upcast direct native routing eligibility for `.safetensors` tensors.
+
+    `F16` (`qtype=1`) routes natively to CPU (`MR=8` AVX2) and GPU (`Part46`
+    `vload_half4`); `BF16` (`qtype=30`) routes natively with zero FP32 upcast.
+    """
+    fmt = ""
+    if isinstance(source, ModelManifest):
+        fmt = str(source.format).lower()
+    elif isinstance(source, UniversalLazyReader):
+        fmt = str(source.format).lower()
+    elif isinstance(source, Mapping):
+        fmt = str(source.get("format", "")).lower()
+
+    counts, byte_map = _extract_dtype_counts(source)
+    qtypes_set: set[int] = set()
+    unsupported: list[str] = []
+    for dt_name in counts:
+        canon, qt = normalize_native_dtype(dt_name)
+        if qt in _SAFETENSORS_NATIVE_QTYPES:
+            qtypes_set.add(int(qt))
+        elif canon not in ("ZIP_STORAGE", "STORAGE", "UNKNOWN"):
+            unsupported.append(canon)
+
+    has_f16 = _NEXUS_QTYPE_F16 in qtypes_set
+    has_bf16 = _NEXUS_QTYPE_BF16 in qtypes_set
+    has_f32 = _NEXUS_QTYPE_F32 in qtypes_set
+    fmt_ok = fmt in ("", "safetensors", "safetensors_sharded", "hf_dir")
+    eligible = bool(fmt_ok and qtypes_set and not unsupported)
+
+    if not eligible:
+        route = "ineligible"
+        cpu_hint = "none"
+        gpu_hint = "none"
+    elif has_f16 and has_bf16:
+        route = "native_mixed_f16_bf16_direct"
+        cpu_hint = "mr8_avx2_f16_and_bf16"
+        gpu_hint = "part46_vload_half4_and_bf16"
+    elif has_f16:
+        route = "native_f16_direct"
+        cpu_hint = "mr8_avx2_f16"
+        gpu_hint = "part46_vload_half4"
+    elif has_bf16:
+        route = "native_bf16_direct"
+        cpu_hint = "avx2_bf16"
+        gpu_hint = "bf16_native"
+    else:
+        route = "native_f32_direct"
+        cpu_hint = "avx2_f32"
+        gpu_hint = "f32_native"
+
+    return {
+        "eligible": eligible,
+        "native_route": route,
+        "upcast_fp32": False,
+        "qtypes": sorted(qtypes_set),
+        "has_f16": has_f16,
+        "has_bf16": has_bf16,
+        "has_f32": has_f32,
+        "cpu_kernel_hint": cpu_hint,
+        "gpu_kernel_hint": gpu_hint,
+        "dtype_bytes": {k: int(byte_map.get(k, 0)) for k in sorted(counts)},
+        "unsupported_dtypes": sorted(set(unsupported)),
+    }
+
+
+def _collect_classification_inputs(
+    metadata_or_tensors: Any,
+) -> tuple[dict[str, Any], list[str], dict[str, tuple[int, ...]], str, dict[str, int]]:
+    meta: dict[str, Any] = {}
+    tensor_names: list[str] = []
+    tensor_shapes: dict[str, tuple[int, ...]] = {}
+    fmt = ""
+    dtype_counts, _byte_map = _extract_dtype_counts(metadata_or_tensors)
+
+    def _merge_meta(src: Mapping[str, Any]) -> None:
+        for k, v in src.items():
+            kl = str(k).lower()
+            if kl in ("metadata", "config", "text_config") and isinstance(v, Mapping):
+                _merge_meta(v)
+            elif kl in ("vision_config", "visual_config", "audio_config") and isinstance(v, Mapping):
+                meta[kl] = True
+                for sk, sv in v.items():
+                    meta.setdefault(f"{kl}.{str(sk).lower()}", sv)
+            else:
+                meta[kl] = v
+
+    def _record_tensor(name: str, val: Any) -> None:
+        nl = str(name).lower()
+        tensor_names.append(nl)
+        if isinstance(val, TensorMeta):
+            tensor_shapes[nl] = tuple(int(x) for x in val.shape)
+        elif isinstance(val, Mapping):
+            shp = val.get("shape") or val.get("dims")
+            if isinstance(shp, (list, tuple)) and all(isinstance(x, (int, np.integer)) for x in shp):
+                tensor_shapes[nl] = tuple(int(x) for x in shp)
+        elif isinstance(val, (list, tuple)):
+            if val and all(isinstance(x, (int, np.integer)) and not isinstance(x, bool) for x in val):
+                tensor_shapes[nl] = tuple(int(x) for x in val)
+            elif len(val) >= 2 and isinstance(val[0], str) and isinstance(val[1], (list, tuple)):
+                if all(isinstance(x, (int, np.integer)) for x in val[1]):
+                    tensor_shapes[nl] = tuple(int(x) for x in val[1])
+        elif hasattr(val, "shape"):
+            try:
+                tensor_shapes[nl] = tuple(int(x) for x in val.shape)
+            except Exception:
+                pass
+
+    if isinstance(metadata_or_tensors, ModelManifest):
+        fmt = str(metadata_or_tensors.format).lower()
+        _merge_meta(metadata_or_tensors.metadata or {})
+        meta.setdefault("architecture", metadata_or_tensors.architecture)
+        meta.setdefault("num_layers", metadata_or_tensors.num_layers)
+        meta.setdefault("hidden_dim", metadata_or_tensors.hidden_dim)
+        meta.setdefault("inter_dim", metadata_or_tensors.inter_dim)
+        meta.setdefault("vocab_size", metadata_or_tensors.vocab_size)
+        meta.setdefault("num_heads", metadata_or_tensors.num_heads)
+        meta.setdefault("num_kv_heads", metadata_or_tensors.num_kv_heads)
+        meta.setdefault("head_dim", metadata_or_tensors.head_dim)
+        meta.setdefault("num_experts", metadata_or_tensors.num_experts)
+        meta.setdefault("top_k_experts", metadata_or_tensors.top_k_experts)
+        return meta, tensor_names, tensor_shapes, fmt, dtype_counts
+
+    if isinstance(metadata_or_tensors, UniversalLazyReader):
+        m = metadata_or_tensors.manifest
+        fmt = str(m.format).lower()
+        _merge_meta(m.metadata or {})
+        meta.setdefault("architecture", m.architecture)
+        meta.setdefault("num_layers", m.num_layers)
+        meta.setdefault("hidden_dim", m.hidden_dim)
+        meta.setdefault("num_heads", m.num_heads)
+        meta.setdefault("num_kv_heads", m.num_kv_heads)
+        meta.setdefault("head_dim", m.head_dim)
+        meta.setdefault("num_experts", m.num_experts)
+        meta.setdefault("top_k_experts", m.top_k_experts)
+        for nm, tm in metadata_or_tensors._tensors.items():
+            _record_tensor(nm, tm)
+        return meta, tensor_names, tensor_shapes, fmt, dtype_counts
+
+    if isinstance(metadata_or_tensors, Mapping):
+        if isinstance(metadata_or_tensors.get("manifest"), ModelManifest):
+            mm = metadata_or_tensors["manifest"]
+            fmt = str(mm.format).lower()
+            _merge_meta(mm.metadata or {})
+            meta.setdefault("architecture", mm.architecture)
+            meta.setdefault("num_layers", mm.num_layers)
+            meta.setdefault("hidden_dim", mm.hidden_dim)
+            meta.setdefault("num_heads", mm.num_heads)
+            meta.setdefault("num_kv_heads", mm.num_kv_heads)
+            meta.setdefault("head_dim", mm.head_dim)
+            meta.setdefault("num_experts", mm.num_experts)
+            meta.setdefault("top_k_experts", mm.top_k_experts)
+
+        if "format" in metadata_or_tensors and isinstance(metadata_or_tensors["format"], str):
+            fmt = metadata_or_tensors["format"].lower()
+
+        # Check explicit nested containers first.
+        for meta_key in ("metadata", "config"):
+            sub = metadata_or_tensors.get(meta_key)
+            if isinstance(sub, Mapping):
+                _merge_meta(sub)
+        for t_key in ("tensors", "state_dict", "weight_map", "initializers"):
+            sub = metadata_or_tensors.get(t_key)
+            if isinstance(sub, Mapping):
+                for nm, val in sub.items():
+                    _record_tensor(str(nm), val)
+            elif isinstance(sub, (list, tuple, set)):
+                for item in sub:
+                    if isinstance(item, str):
+                        _record_tensor(item, None)
+        tn_list = metadata_or_tensors.get("tensor_names")
+        if isinstance(tn_list, (list, tuple, set)):
+            for item in tn_list:
+                if isinstance(item, str):
+                    _record_tensor(item, None)
+
+        reserved = {
+            "manifest", "metadata", "config", "tensors", "tensor_names",
+            "state_dict", "weight_map", "initializers", "quant_summary", "dtypes",
+        }
+        known_meta_prefixes = (
+            "general.", "tokenizer.", "split.", "vision_config", "visual_config",
+            "audio_config", "text_config", "num_", "n_", "hidden_", "intermediate_",
+            "head_dim", "vocab_size", "tie_word_", "sliding_", "rope_", "rms_",
+            "pooling", "is_embedding", "normalize_embeddings", "sentence_embedding",
+            "problem_type", "id2label", "label2id", "classifier_", "sampling_rate",
+            "sample_rate", "hop_length", "mel_bins", "acoustic_", "in_channels",
+            "out_channels", "block_out_channels", "down_block_types", "up_block_types",
+            "cross_attention_dim", "guidance_embeds", "guidance_scale", "axes_dims_rope", "pooled_projection_dim",
+            "joint_attention_dim", "temporal_compression", "patch_size", "spatial_merge",
+            "image_token", "mm_vision", "mm_projector", "kv_lora", "q_lora", "qk_rope",
+            "qk_nope", "v_head_dim", "hc_rate", "hc_streams", "mhc_rate", "hyper_conn", "expansion_rate",
+            "linear_attention", "linear_conv", "state_size", "ssm_cfg", "deltanet",
+            "layer_types", "architectures", "architecture", "model_type", "task",
+            "pipeline_tag", "format", "ir_version", "producer_", "opsets", "node_count",
+            "inputs", "outputs", "is_zip", "has_data_pkl", "max_source_positions",
+            "max_position_embeddings", "encoder_layers", "decoder_layers", "d_model",
+            "ple_dim", "swa_layers", "ffn_dim", "top_k", "scheduler", "diffusion_steps",
+        )
+        for k, v in metadata_or_tensors.items():
+            kl = str(k).lower()
+            if kl in reserved:
+                continue
+            looks_like_tensor = (
+                isinstance(v, TensorMeta)
+                or (isinstance(v, Mapping) and ("shape" in v or "dtype" in v or "data_offsets" in v))
+                or (hasattr(v, "shape") and hasattr(v, "dtype"))
+                or (
+                    isinstance(v, tuple)
+                    and (
+                        (len(v) >= 2 and isinstance(v[0], str) and isinstance(v[1], (list, tuple)))
+                        or (
+                            "." in kl
+                            and (
+                                kl.endswith((".weight", ".bias", ".scale"))
+                                or not any(kl.startswith(p) for p in known_meta_prefixes)
+                            )
+                            and all(isinstance(x, (int, np.integer)) and not isinstance(x, bool) for x in v)
+                        )
+                    )
+                )
+            )
+            if looks_like_tensor:
+                _record_tensor(str(k), v)
+            elif any(kl.startswith(p) for p in known_meta_prefixes):
+                if kl in ("vision_config", "visual_config", "audio_config") and isinstance(v, Mapping):
+                    meta[kl] = True
+                    for sk, sv in v.items():
+                        meta.setdefault(f"{kl}.{str(sk).lower()}", sv)
+                elif kl == "text_config" and isinstance(v, Mapping):
+                    _merge_meta(v)
+                else:
+                    meta[kl] = v
+            elif isinstance(v, (list, tuple)) and v and all(
+                isinstance(x, (int, np.integer)) and not isinstance(x, bool) for x in v
+            ):
+                _record_tensor(str(k), v)
+            else:
+                meta[kl] = v
+        return meta, tensor_names, tensor_shapes, fmt, dtype_counts
+
+    if isinstance(metadata_or_tensors, (list, tuple, set)):
+        for item in metadata_or_tensors:
+            if isinstance(item, str):
+                _record_tensor(item, None)
+        return meta, tensor_names, tensor_shapes, fmt, dtype_counts
+
+    raise TypeError(
+        f"classify_model_family expects mapping, sequence of tensor names, ModelManifest, "
+        f"or UniversalLazyReader; got {type(metadata_or_tensors).__name__}"
+    )
+
+
+def _meta_int(meta: Mapping[str, Any], *keys: str) -> int:
+    for k in keys:
+        if k in meta:
+            v = meta[k]
+            if isinstance(v, (int, np.integer)) and not isinstance(v, bool):
+                return int(v)
+    return 0
+
+
+def _meta_bool(meta: Mapping[str, Any], key: str) -> Optional[bool]:
+    if key in meta and isinstance(meta[key], bool):
+        return meta[key]
+    return None
+
+
+def classify_model_family(metadata_or_tensors: Any) -> dict[str, Any]:
+    """Classify a checkpoint into one of 6 brand-free universal structural families.
+
+    Accepts a `ModelManifest`, `UniversalLazyReader`, metadata/config mapping,
+    tensor-name->shape/metadata mapping, combined `{"metadata": ..., "tensors": ...}`,
+    or sequence of tensor names. Returns:
+    `{"family", "subfeatures", "recommended_route", "confidence", "evidence", "dtype_summary"}`.
+    """
+    meta, tensor_names, tensor_shapes, fmt, dtype_counts = _collect_classification_inputs(
+        metadata_or_tensors
+    )
+    has_tensors = len(tensor_names) > 0
+
+    # Collect lower-cased structural architecture/task hints (zero brand matching).
+    arch_parts: list[str] = []
+    for k in ("architecture", "model_type", "general.architecture", "task", "pipeline_tag"):
+        v = meta.get(k)
+        if isinstance(v, str) and v:
+            arch_parts.append(v.lower())
+    archs_list = meta.get("architectures")
+    if isinstance(archs_list, (list, tuple)):
+        arch_parts.extend(str(x).lower() for x in archs_list if isinstance(x, str))
+    arch_text = " ".join(arch_parts)
+
+    # Check dtype summary (native F16 qtype=1 and BF16 qtype=30 direct routing).
+    norm_dtypes: set[str] = set()
+    for dk in dtype_counts:
+        canon, _qt = normalize_native_dtype(dk)
+        if canon and canon != "UNKNOWN":
+            norm_dtypes.add(canon)
+    has_f16 = "F16" in norm_dtypes
+    has_bf16 = "BF16" in norm_dtypes
+    has_quant = any(
+        d.startswith("Q") or d.startswith("IQ") or d.startswith("NXQ") or d.startswith("F8")
+        for d in norm_dtypes
+    )
+    direct_native_dtypes = [d for d in ("F16", "BF16") if d in norm_dtypes]
+
+    # Pre-scan tensor names once.
+    tok_embed_hits = [n for n in tensor_names if _RE_TOK_EMBED.search(n)]
+    lm_head_hits = [n for n in tensor_names if _RE_LM_HEAD.search(n)]
+    attn_hits = [n for n in tensor_names if _RE_ATTN_PROJ.search(n)]
+    ffn_hits = [n for n in tensor_names if _RE_DENSE_FFN.search(n)]
+    moe_hits = [n for n in tensor_names if _RE_MOE.search(n)]
+    ssm_hits = [n for n in tensor_names if _RE_DELTANET_SSM.search(n)]
+    mla_hits = [n for n in tensor_names if _RE_MLA.search(n)]
+    ple_hits = [n for n in tensor_names if _RE_PLE.search(n)]
+    swa_hits = [n for n in tensor_names if _RE_SWA.search(n)]
+    hc_hits = [n for n in tensor_names if _RE_HC.search(n)]
+    vis_enc_hits = [n for n in tensor_names if _RE_VISION_ENC.search(n)]
+    vis_proj_hits = [n for n in tensor_names if _RE_VISION_PROJ.search(n)]
+    embed_head_hits = [n for n in tensor_names if _RE_EMBED_HEAD.search(n)]
+    diff_unet_hits = [n for n in tensor_names if _RE_DIFFUSION_UNET.search(n)]
+    diff_dit_hits = [n for n in tensor_names if _RE_DIFFUSION_DIT.search(n)]
+    diff_mmdit_hits = [n for n in tensor_names if _RE_DIFFUSION_MMDIT.search(n)]
+    diff_time_hits = [n for n in tensor_names if _RE_DIFFUSION_TIME.search(n)]
+    vae_hits = [n for n in tensor_names if _RE_VAE.search(n)]
+    audio_hits = [n for n in tensor_names if _RE_AUDIO_STRONG.search(n)]
+    enc_layer_hits = [n for n in tensor_names if _RE_ENCODER_LAYER.search(n)]
+    dec_layer_hits = [n for n in tensor_names if _RE_DECODER_LAYER.search(n)]
+    non_ssm_conv_hits = [
+        n
+        for n in tensor_names
+        if _RE_CONV_NAME.search(n)
+        and not _RE_DELTANET_SSM.search(n)
+        and not _RE_VISION_ENC.search(n)
+        and not _RE_DIFFUSION_UNET.search(n)
+        and not _RE_VAE.search(n)
+    ]
+    any_conv_hits = [n for n in tensor_names if _RE_CONV_NAME.search(n)]
+    conv1d_shape_hits = [
+        n
+        for n in non_ssm_conv_hits
+        if len(tensor_shapes.get(n, ())) == 3
+    ]
+    conv_spatial_hits = [
+        n
+        for n in any_conv_hits
+        if len(tensor_shapes.get(n, ())) in (4, 5)
+    ]
+    linear_mlp_hits = [n for n in tensor_names if _RE_LINEAR_MLP.search(n)]
+
+    # Extract geometry/metadata cues.
+    num_heads = _meta_int(meta, "num_attention_heads", "n_head", "num_heads")
+    num_kv_heads = _meta_int(meta, "num_key_value_heads", "num_kv_heads")
+    if num_heads == 0 or num_kv_heads == 0:
+        for k, v in meta.items():
+            if k.endswith(".attention.head_count") and isinstance(v, int):
+                num_heads = num_heads or v
+            elif k.endswith(".attention.head_count_kv") and isinstance(v, int):
+                num_kv_heads = num_kv_heads or v
+    head_dim = _meta_int(meta, "head_dim")
+    num_layers = _meta_int(meta, "num_hidden_layers", "n_layer", "num_layers")
+    if num_layers == 0:
+        for k, v in meta.items():
+            if k.endswith(".block_count") and isinstance(v, int):
+                num_layers = v
+                break
+    num_experts = _meta_int(meta, "num_local_experts", "num_experts", "n_routed_experts")
+    if num_experts == 0:
+        for k, v in meta.items():
+            if k.endswith(".expert_count") and isinstance(v, int):
+                num_experts = v
+                break
+    top_k_experts = _meta_int(meta, "num_experts_per_tok", "top_k", "num_selected_experts", "top_k_experts")
+    vocab_size = _meta_int(meta, "vocab_size")
+    hidden_dim = _meta_int(meta, "hidden_size", "n_embd", "d_model", "hidden_dim")
+    tie_emb = _meta_bool(meta, "tie_word_embeddings")
+
+    # Infer attention grouping from tensor shapes when metadata is absent.
+    q_rows = 0
+    k_rows = 0
+    for nm, shp in tensor_shapes.items():
+        if len(shp) == 2:
+            if q_rows == 0 and any(t in nm for t in ("q_proj", "attn_q", ".wq.")):
+                q_rows = int(shp[0])
+            elif k_rows == 0 and any(t in nm for t in ("k_proj", "attn_k", ".wk.")):
+                k_rows = int(shp[0])
+
+    # Layer-type metadata flags (SWA / DeltaNet-SSM).
+    layer_types = meta.get("layer_types")
+    lt_set = {str(x).lower() for x in layer_types} if isinstance(layer_types, (list, tuple)) else set()
+
+    has_meta_swa = bool(
+        meta.get("sliding_window")
+        or meta.get("attention_sliding_window")
+        or meta.get("swa_layers")
+        or any("sliding" in lt for lt in lt_set)
+    )
+    has_meta_ple = bool(
+        meta.get("hidden_size_per_layer_input")
+        or meta.get("per_layer_input")
+        or meta.get("ple_dim")
+    )
+    has_meta_ssm = bool(
+        meta.get("linear_attention")
+        or meta.get("ssm_cfg")
+        or meta.get("deltanet")
+        or meta.get("state_size")
+        or meta.get("linear_conv_kernel_dim")
+        or any(("linear" in lt or "ssm" in lt) for lt in lt_set)
+        or any(t in arch_text for t in ("deltanet", "ssm", "linear_attn"))
+    )
+    has_meta_mla = bool(
+        meta.get("kv_lora_rank")
+        or meta.get("q_lora_rank")
+        or meta.get("qk_rope_head_dim")
+        or meta.get("qk_nope_head_dim")
+        or meta.get("v_head_dim")
+        or "mla" in arch_text
+    )
+    has_meta_hc = bool(
+        meta.get("hc_rate")
+        or meta.get("num_hc_streams")
+        or meta.get("hyper_connections")
+        or meta.get("mhc")
+        or meta.get("expansion_rate")
+    )
+    has_meta_moe = bool(
+        num_experts > 1
+        or top_k_experts > 0
+        or "moe" in arch_text
+        or "mixture_of_experts" in arch_text
+    )
+
+    llm_subfeatures: set[str] = set()
+    if num_heads > 0 and num_kv_heads > 0:
+        if num_kv_heads == 1 and num_heads > 1:
+            llm_subfeatures.add("mqa")
+        elif num_heads > num_kv_heads:
+            llm_subfeatures.add("gqa")
+        else:
+            llm_subfeatures.add("mha")
+    elif q_rows > 0 and k_rows > 0:
+        if q_rows == k_rows:
+            llm_subfeatures.add("mha")
+        elif head_dim > 0 and k_rows == head_dim:
+            llm_subfeatures.add("mqa")
+        else:
+            llm_subfeatures.add("gqa")
+    if swa_hits or has_meta_swa:
+        llm_subfeatures.add("swa")
+    if ple_hits or has_meta_ple:
+        llm_subfeatures.add("ple")
+    if ssm_hits or has_meta_ssm:
+        llm_subfeatures.add("deltanet_ssm")
+    if moe_hits or has_meta_moe:
+        llm_subfeatures.add("moe")
+    if mla_hits or has_meta_mla:
+        llm_subfeatures.add("mla")
+    if hc_hits or has_meta_hc:
+        llm_subfeatures.add("hc")
+    if ffn_hits and "moe" not in llm_subfeatures:
+        llm_subfeatures.add("dense_ffn")
+    if tie_emb is True:
+        llm_subfeatures.add("tied_embeddings")
+
+    has_hybrid_llm_feature = bool(
+        {"swa", "ple", "deltanet_ssm", "moe", "mla", "hc"} & llm_subfeatures
+    )
+
+    # Family-specific metadata markers.
+    has_meta_vision = bool(
+        meta.get("vision_config")
+        or meta.get("visual_config")
+        or meta.get("image_token_id") is not None
+        or meta.get("image_token_index") is not None
+        or meta.get("vision_start_token_id") is not None
+        or meta.get("spatial_merge_size")
+        or meta.get("mm_vision_tower")
+        or meta.get("mm_projector_type")
+        or any(t in arch_text for t in ("vision_language", "multimodal", "vlm", "conditionalgeneration"))
+    )
+    has_meta_diff = bool(
+        meta.get("num_train_timesteps")
+        or meta.get("sample_size")
+        or meta.get("guidance_embeds") is not None
+        or meta.get("axes_dims_rope")
+        or meta.get("num_single_layers")
+        or meta.get("num_double_layers")
+        or meta.get("pooled_projection_dim")
+        or meta.get("joint_attention_dim")
+        or meta.get("temporal_compression_ratio")
+        or (
+            meta.get("in_channels") is not None
+            and meta.get("out_channels") is not None
+            and (
+                meta.get("block_out_channels")
+                or meta.get("down_block_types")
+                or meta.get("up_block_types")
+                or meta.get("cross_attention_dim")
+            )
+        )
+        or any(t in arch_text for t in ("diffusion", "unet", "mmdit", "flow_matching"))
+        or re.search(r"(?:^|[^a-z])dit(?:$|[^a-z])", arch_text) is not None
+    )
+    has_meta_audio = bool(
+        meta.get("audio_config")
+        or meta.get("num_mel_bins")
+        or meta.get("n_mels")
+        or meta.get("mel_bins")
+        or meta.get("fbank_dim")
+        or meta.get("acoustic_dim")
+        or meta.get("sampling_rate")
+        or meta.get("sample_rate")
+        or meta.get("hop_length")
+        or meta.get("n_fft")
+        or meta.get("num_speech_tokens")
+        or (meta.get("max_source_positions") and meta.get("encoder_layers") and meta.get("decoder_layers"))
+        or any(t in arch_text for t in ("audio", "speech", "acoustic", "asr", "tts", "vocoder", "spectrogram"))
+    )
+    has_meta_embed = bool(
+        meta.get("pooling")
+        or meta.get("pooling_mode")
+        or meta.get("pooling_type")
+        or meta.get("pooling_head")
+        or meta.get("is_embedding") is True
+        or meta.get("sentence_embedding") is True
+        or meta.get("normalize_embeddings") is True
+        or meta.get("classifier_dropout") is not None
+        or meta.get("problem_type")
+        or meta.get("bi_encoder") is True
+        or meta.get("cross_encoder") is True
+        or meta.get("reranker") is True
+        or (meta.get("num_labels") and not lm_head_hits)
+        or any(
+            t in arch_text
+            for t in (
+                "embedding", "reranker", "rerank", "sequenceclassification",
+                "forclassification", "biencoder", "crossencoder", "bi_encoder",
+                "cross_encoder", "maskedlm", "encoderonly", "retrieval",
+                "sentencetransformer", "feature-extraction", "text-classification",
+            )
+        )
+    )
+    has_explicit_causal_arch = any(
+        t in arch_text
+        for t in ("causallm", "for_causal_lm", "causal_lm", "causal_hybrid_llm", "causal")
+    )
+
+    evidence: list[str] = []
+    subfeatures: set[str] = set()
+    family = "generic_tensor_graph"
+    confidence = 0.55
+
+    # 1. Diffusion (UNet / DiT / MMDiT) — checked before VLM/LLM because DiT has patch_embed & attention.
+    diff_signal = bool(
+        diff_unet_hits or diff_dit_hits or diff_mmdit_hits or diff_time_hits or vae_hits or has_meta_diff
+    )
+    if diff_signal and not (vis_proj_hits and not (diff_unet_hits or diff_mmdit_hits or diff_time_hits or has_meta_diff)):
+        family = "diffusion_image_video"
+        if diff_unet_hits or "unet" in arch_text or meta.get("block_out_channels") or meta.get("down_block_types"):
+            subfeatures.add("unet")
+            evidence.append("unet_blocks")
+        if diff_mmdit_hits or meta.get("num_double_layers") or meta.get("num_single_layers") or "mmdit" in arch_text:
+            subfeatures.add("mmdit")
+            evidence.append("mmdit_joint_blocks")
+        if diff_dit_hits or re.search(r"(?:^|[^a-z])dit(?:$|[^a-z])", arch_text):
+            subfeatures.add("dit")
+            evidence.append("dit_adaln_embedder")
+        if any("adaln" in n or "ada_ln" in n or "ada_norm" in n for n in diff_dit_hits):
+            subfeatures.add("adaln")
+        if diff_time_hits or meta.get("num_train_timesteps") or any("t_embedder" in n for n in diff_dit_hits):
+            subfeatures.add("time_conditioning")
+            evidence.append("time_conditioning")
+        if any("guidance" in n for n in tensor_names) or meta.get("guidance_embeds") is not None:
+            subfeatures.add("guidance_embed")
+        if any(("temporal" in n or "video_embed" in n or "frame_embed" in n) for n in tensor_names) or meta.get("temporal_compression_ratio"):
+            subfeatures.add("video_temporal")
+            evidence.append("temporal_video_layers")
+        if vae_hits:
+            subfeatures.add("vae_autoencoder")
+            evidence.append("vae_encoder_decoder")
+        if conv_spatial_hits:
+            subfeatures.add("conv2d_3d")
+        if attn_hits or meta.get("cross_attention_dim"):
+            subfeatures.add("cross_attention")
+        confidence = min(0.97, 0.76 + 0.06 * len(evidence))
+
+    # 2. Vision-Language (VLM): vision encoder + spatial/linear projector (or multimodal config).
+    elif (
+        (vis_enc_hits and vis_proj_hits)
+        or (vis_enc_hits and (lm_head_hits or tok_embed_hits or has_meta_vision))
+        or (vis_proj_hits and (lm_head_hits or attn_hits or has_meta_vision))
+        or has_meta_vision
+    ):
+        family = "vision_language"
+        if vis_enc_hits or meta.get("vision_config") or meta.get("visual_config"):
+            subfeatures.add("vision_encoder")
+            evidence.append("vision_encoder")
+        if any("patch_embed" in n for n in vis_enc_hits) or meta.get("patch_size"):
+            subfeatures.add("patch_embed")
+            evidence.append("patch_embed")
+        if any("merger" in n for n in vis_proj_hits) or meta.get("spatial_merge_size"):
+            subfeatures.add("spatial_merger")
+            evidence.append("spatial_merger")
+        if any(("mm_projector" in n or "multi_modal_projector" in n or "multimodal_projector" in n or "vision_projector" in n) for n in vis_proj_hits) or meta.get("mm_projector_type"):
+            subfeatures.add("mm_projector")
+            evidence.append("mm_projector")
+        elif vis_proj_hits:
+            subfeatures.add("vision_projector")
+            evidence.append("vision_projector")
+        if lm_head_hits or tok_embed_hits or attn_hits or meta.get("num_hidden_layers"):
+            subfeatures.add("multimodal_backbone")
+            subfeatures.update(llm_subfeatures)
+        confidence = min(0.97, 0.78 + 0.05 * len(evidence))
+
+    # 3. Audio / Speech: Conv1d + Encoder-Decoder ASR/TTS or acoustic/mel/speech cues (excluding SSM conv1d).
+    elif (
+        audio_hits
+        or has_meta_audio
+        or (enc_layer_hits and dec_layer_hits and (non_ssm_conv_hits or conv1d_shape_hits))
+    ):
+        family = "audio_speech"
+        if audio_hits:
+            evidence.append("audio_acoustic_tensors")
+        if has_meta_audio:
+            evidence.append("audio_metadata")
+        if non_ssm_conv_hits or conv1d_shape_hits:
+            subfeatures.add("conv1d_frontend")
+            evidence.append("conv1d_frontend")
+        if any(("mel" in n or "fbank" in n or "spectrogram" in n) for n in audio_hits) or meta.get("num_mel_bins") or meta.get("n_mels") or meta.get("mel_bins"):
+            subfeatures.add("mel_spectrogram")
+        if any("conv_pos" in n or "pos_conv_embed" in n for n in audio_hits):
+            subfeatures.add("conv_pos_embed")
+        if any("feature_extractor" in n or "feature_projection" in n for n in audio_hits):
+            subfeatures.add("feature_extractor")
+        if enc_layer_hits and dec_layer_hits:
+            subfeatures.add("encoder_decoder")
+            evidence.append("encoder_decoder")
+        elif enc_layer_hits and meta.get("decoder_layers"):
+            subfeatures.add("encoder_decoder")
+        if any("encoder_attn" in n or "cross_attn" in n for n in tensor_names):
+            subfeatures.add("cross_attention")
+        if any("ctc_head" in n for n in audio_hits) or "asr" in arch_text:
+            subfeatures.add("asr_ctc")
+        if any("vocoder" in n for n in audio_hits) or "tts" in arch_text:
+            subfeatures.add("tts_vocoder")
+        confidence = min(0.96, 0.78 + 0.05 * len(evidence))
+
+    # 4. Embedding / Reranker: bi-encoder, cross-encoder, pooling/classifier/score head, or causal embedding (no lm_head).
+    elif (
+        embed_head_hits
+        or has_meta_embed
+        or (enc_layer_hits and not dec_layer_hits and not lm_head_hits)
+        or (
+            has_tensors
+            and tok_embed_hits
+            and (attn_hits or ffn_hits)
+            and not lm_head_hits
+            and tie_emb is not True
+            and not has_explicit_causal_arch
+            and not has_hybrid_llm_feature
+        )
+    ):
+        family = "embedding_reranker"
+        if embed_head_hits:
+            evidence.append("scoring_or_pooling_head")
+            if any(("classifier" in n or "rerank" in n or "seq_relationship" in n) for n in embed_head_hits):
+                subfeatures.add("classifier_head")
+            if any("score" in n for n in embed_head_hits):
+                subfeatures.add("scoring_head")
+            if any("pooler" in n or "pooling" in n for n in embed_head_hits):
+                subfeatures.add("pooling_head")
+        if has_meta_embed:
+            evidence.append("embedding_or_pooling_metadata")
+            if meta.get("bi_encoder") or "biencoder" in arch_text or "bi_encoder" in arch_text:
+                subfeatures.add("bi_encoder")
+            if meta.get("cross_encoder") or "crossencoder" in arch_text or "cross_encoder" in arch_text or meta.get("reranker") or "rerank" in arch_text:
+                subfeatures.add("cross_encoder")
+            if meta.get("pooling") or meta.get("pooling_mode") or meta.get("pooling_type"):
+                subfeatures.add("pooling_head")
+        if enc_layer_hits and not dec_layer_hits:
+            evidence.append("encoder_only_stack")
+            if "cross_encoder" not in subfeatures and not any("classifier" in n for n in embed_head_hits):
+                subfeatures.add("bi_encoder")
+            else:
+                subfeatures.add("cross_encoder")
+        elif tok_embed_hits and not lm_head_hits:
+            subfeatures.add("causal_embedding")
+            evidence.append("causal_backbone_without_lm_head")
+        confidence = min(0.96, 0.72 + 0.08 * len(evidence))
+
+    # 5. Causal Hybrid LLM: Dense GQA/MHA/MQA, SWA+PLE, DeltaNet-SSM, MoE, MLA, HC.
+    elif (
+        has_hybrid_llm_feature
+        or lm_head_hits
+        or has_explicit_causal_arch
+        or (tok_embed_hits and (attn_hits or ffn_hits))
+        or (not has_tensors and (num_layers > 0 and (num_heads > 0 or hidden_dim > 0) and (vocab_size > 0 or num_kv_heads > 0 or "general.architecture" in meta)))
+    ):
+        family = "causal_hybrid_llm"
+        subfeatures.update(llm_subfeatures)
+        if lm_head_hits:
+            evidence.append("lm_head")
+        if tok_embed_hits:
+            evidence.append("token_embeddings")
+        if attn_hits or num_heads > 0:
+            evidence.append("causal_attention")
+        for sf in ("deltanet_ssm", "swa", "ple", "moe", "mla", "hc"):
+            if sf in llm_subfeatures:
+                evidence.append(sf)
+        if not evidence and num_layers > 0:
+            evidence.append("transformer_layer_metadata")
+        confidence = min(0.97, 0.76 + 0.05 * len(evidence))
+
+    # 6. Generic Tensor Graph fallback (PyTorch, ONNX, NPZ, Safetensors arbitrary MLP/CNN/Transformer).
+    else:
+        family = "generic_tensor_graph"
+        if fmt == "onnx":
+            subfeatures.add("onnx_graph")
+            evidence.append("onnx_format")
+        elif fmt == "pytorch":
+            subfeatures.add("pytorch_checkpoint")
+            evidence.append("pytorch_format")
+        elif fmt == "npz":
+            subfeatures.add("npz_archive")
+            evidence.append("npz_format")
+        elif fmt in ("safetensors", "safetensors_sharded", "hf_dir"):
+            subfeatures.add("safetensors_graph")
+            evidence.append("safetensors_format")
+        if any_conv_hits or conv_spatial_hits:
+            subfeatures.add("cnn_conv")
+            evidence.append("conv_layers")
+        if attn_hits:
+            subfeatures.add("generic_attention")
+            evidence.append("attention_layers")
+        if linear_mlp_hits or (has_tensors and any(len(s) == 2 for s in tensor_shapes.values())):
+            subfeatures.add("mlp")
+            evidence.append("dense_linear_layers")
+        if not evidence:
+            evidence.append("generic_fallback")
+        confidence = 0.65 if (subfeatures - {"onnx_graph", "pytorch_checkpoint", "npz_archive", "safetensors_graph"}) else 0.5
+
+    # Choose brand-free recommended native execution route.
+    is_st_fmt = fmt in ("safetensors", "safetensors_sharded", "hf_dir")
+    if family == "causal_hybrid_llm":
+        if is_st_fmt and has_f16:
+            route = "native_safetensors_f16_direct"
+        elif is_st_fmt and has_bf16:
+            route = "native_safetensors_bf16_direct"
+        elif has_f16 and not has_quant:
+            route = "native_causal_stream_f16"
+        elif has_bf16 and not has_quant:
+            route = "native_causal_stream_bf16"
+        elif has_quant:
+            route = "native_causal_stream_quantized"
+        else:
+            route = "native_causal_stream"
+    elif family == "vision_language":
+        route = "multimodal_vision_bridge"
+    elif family == "embedding_reranker":
+        route = "embedding_pool_direct"
+    elif family == "diffusion_image_video":
+        route = "diffusion_graph_stream"
+    elif family == "audio_speech":
+        route = "audio_enc_dec_stream"
+    else:
+        route = "generic_tensor_bridge"
+
+    return {
+        "family": family,
+        "subfeatures": sorted(subfeatures),
+        "recommended_route": route,
+        "confidence": round(float(confidence), 3),
+        "evidence": evidence,
+        "dtype_summary": {
+            "native_f16": has_f16,
+            "native_bf16": has_bf16,
+            "direct_native_dtypes": direct_native_dtypes,
+            "dtypes_seen": sorted(norm_dtypes),
+        },
+    }
+
 
 @dataclass(frozen=True)
 class TensorMeta:
@@ -170,6 +1184,14 @@ class ModelManifest:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def classify_family(self) -> dict[str, Any]:
+        """Classify this manifest into one of the 6 universal structural model families."""
+        return classify_model_family(self)
+
+    def direct_stream_info(self) -> dict[str, Any]:
+        """Evaluate direct zero-upcast F16/BF16 native streaming eligibility."""
+        return assess_safetensors_direct_stream(self)
 
 
 def _find_safetensors_in_dir(d: Path) -> tuple[Optional[Path], list[Path]]:
@@ -1236,6 +2258,80 @@ class UniversalLazyReader:
         self._torch_state = dict(obj)
         return self._torch_state
 
+    def read_tensor_native(self, name: str) -> tuple[np.ndarray, int, str]:
+        """Read a single tensor in its native dtype with ZERO FP32 upcast for F16/BF16.
+
+        Returns `(array, qtype_id, dtype_name)`:
+          - `F16` (`qtype=1`): `<f2` (`np.float16`), no upcast
+          - `BF16` (`qtype=30`): `<u2` (raw BF16 bits), no upcast
+          - `F32` (`qtype=0`): `<f4` (`np.float32`)
+          - Quantized GGML types: raw `<u1` bytes with exact GGML qtype id
+        """
+        if self._closed:
+            raise RuntimeError("UniversalLazyReader is closed")
+        if self.format == "pytorch":
+            import torch
+
+            st = self._ensure_torch_state()
+            if name not in st:
+                raise KeyError(f"Tensor {name!r} not found in PyTorch state_dict")
+            t = st[name].detach().cpu().contiguous()
+            if t.dtype == torch.float16:
+                return t.numpy().astype("<f2", copy=False).copy(), _NEXUS_QTYPE_F16, "F16"
+            if t.dtype == torch.bfloat16:
+                raw_u16 = (
+                    t.view(torch.uint16).numpy().astype("<u2", copy=False).copy()
+                    if hasattr(torch, "uint16")
+                    else t.view(torch.int16).numpy().astype("<u2", copy=False).copy()
+                )
+                return raw_u16, _NEXUS_QTYPE_BF16, "BF16"
+            if t.dtype == torch.float32:
+                return t.numpy().astype("<f4", copy=False).copy(), _NEXUS_QTYPE_F32, "F32"
+            return t.numpy().copy(), -1, normalize_native_dtype(t.dtype)[0]
+
+        tm = self.get_meta(name)
+        raw = self.read_tensor_slice_bytes(name, 0, tm.nbytes)
+
+        if self._gguf is not None:
+            gtype = int(tm.extra["ggml_type"])
+            if gtype == int(GGMLType.F16):
+                return np.frombuffer(raw, dtype="<f2").copy().reshape(tm.shape), _NEXUS_QTYPE_F16, "F16"
+            if gtype == int(GGMLType.BF16):
+                return np.frombuffer(raw, dtype="<u2").copy().reshape(tm.shape), _NEXUS_QTYPE_BF16, "BF16"
+            if gtype == int(GGMLType.F32):
+                return np.frombuffer(raw, dtype="<f4").copy().reshape(tm.shape), _NEXUS_QTYPE_F32, "F32"
+            qt = _GGML_QUANT_ID_TO_QTYPE.get(gtype, gtype)
+            return np.frombuffer(raw, dtype=np.uint8).copy(), int(qt), tm.dtype
+
+        if self.format in ("safetensors", "safetensors_sharded", "hf_dir"):
+            canon, qt = normalize_native_dtype(tm.dtype)
+            if canon not in _ST_DTYPE_MAP:
+                raise ValueError(f"Unsupported safetensors dtype {tm.dtype!r} for {name!r}")
+            np_dt, _ = _ST_DTYPE_MAP[canon]
+            arr = np.frombuffer(raw, dtype=np_dt).copy().reshape(tm.shape)
+            return arr, (-1 if qt is None else int(qt)), canon
+
+        if self.format == "onnx":
+            dt_id = int(tm.extra.get("onnx_dtype_id", 0))
+            _nm, _bpe, np_dt = _ONNX_DTYPE_MAP.get(dt_id, ("", 0, None))
+            canon, qt = normalize_native_dtype(tm.dtype)
+            if np_dt is None:
+                return np.frombuffer(raw, dtype=np.uint8).copy(), (-1 if qt is None else int(qt)), canon
+            arr = np.frombuffer(raw, dtype=np_dt).copy().reshape(tm.shape)
+            return arr, (-1 if qt is None else int(qt)), canon
+
+        if self.format == "nxls":
+            dtag = int(tm.extra.get("dtype_tag", 11))
+            if int(tm.extra.get("codec", 0)) != 0:
+                raise ValueError("Compressed NXLS records require NativeLayerStreamer")
+            if dtag == 0:
+                return np.frombuffer(raw, dtype="<f4").copy().reshape(tm.shape), _NEXUS_QTYPE_F32, "F32"
+            if dtag == 1:
+                return np.frombuffer(raw, dtype="<u2").copy().reshape(tm.shape), _NEXUS_QTYPE_BF16, "BF16"
+            return np.frombuffer(raw, dtype=np.uint8).copy(), -1, tm.dtype
+
+        raise ValueError(f"Native tensor read not supported for format {self.format!r}")
+
     def read_tensor_f32(self, name: str) -> np.ndarray:
         """Decode a single tensor lazily to contiguous float32."""
         if self._closed:
@@ -1384,6 +2480,10 @@ class SafetensorsStreamingRunner:
                 f"SafetensorsStreamingRunner expects .safetensors or HF dir, got {self.reader.format!r}"
             )
         self.manifest = self.reader.manifest
+        self.direct_stream_info = assess_safetensors_direct_stream(self.reader)
+        self.native_qtypes: tuple[int, ...] = tuple(self.direct_stream_info["qtypes"])
+        self.upcast_fp32: bool = bool(self.direct_stream_info["upcast_fp32"])
+        self.model_family: dict[str, Any] = classify_model_family(self.reader)
         self.ram_budget_bytes = max(4096, int(ram_budget_bytes))
         self.head_tile_rows = max(0, int(head_tile_rows))
         cfg = self.manifest.metadata.get("config") or {}
@@ -2017,10 +3117,16 @@ class SafetensorsStreamingRunner:
 
 
 __all__ = [
+    "MODEL_FAMILIES",
     "ModelManifest",
     "SafetensorsStreamingRunner",
     "TensorMeta",
     "UniversalLazyReader",
+    "assess_safetensors_direct_stream",
+    "classify_model_family",
     "detect_model_format",
     "inspect_model_any_format",
+    "is_direct_native_dtype",
+    "normalize_native_dtype",
+    "resolve_native_qtype",
 ]

@@ -50,6 +50,9 @@ extern "C" {
 #define NEXUS_GPU_CAP_RAW_BF16_KQUANTS (1ull << 26)
 #define NEXUS_GPU_CAP_COALESCED_FUSED_STREAM (1ull << 27)
 #define NEXUS_GPU_CAP_UNIFIED_MEMORY         (1ull << 28)
+#define NEXUS_GPU_CAP_F16_RAW                (1ull << 29)
+#define NEXUS_GPU_CAP_FUSED_KQUANT_FFN       (1ull << 30)
+#define NEXUS_GPU_CAP_RESIDENT_FULL_GRAPH    (1ull << 31)
 
 typedef struct NexusGpuDeviceSummaryC {
     uint32_t available;

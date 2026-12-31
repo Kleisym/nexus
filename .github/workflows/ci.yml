@@ -1,4 +1,4 @@
-name: NEXUS v53.0 HYPERION CI
+name: NEXUS v54.0 AETHER CI
 
 on:
   push:
@@ -111,7 +111,7 @@ jobs:
                   print("  -", item)
               sys.exit(1)
 
-          # Verify immutable OpenCL Part2 kernel checksum (LF-normalized) and all Part1..Part45 invariants.
+          # Verify immutable OpenCL Part2 kernel checksum (LF-normalized) and all Part1..Part47 invariants.
           import ast
           import hashlib
 
@@ -122,8 +122,8 @@ jobs:
               ocl_txt,
               re.S,
           )
-          if len(parts) < 45:
-              print(f"Hygiene audit failed: expected >= 45 OpenCL kernel parts, found {len(parts)}")
+          if len(parts) < 47:
+              print(f"Hygiene audit failed: expected >= 47 OpenCL kernel parts, found {len(parts)}")
               sys.exit(1)
           part2_sha = None
           for pname, pbody in parts:
@@ -331,6 +331,7 @@ jobs:
           _check_zero_sleep("bench/bench_universal_v52.py", _v52_entries)
           for _zs_path, _zs_prefix in (
               ("bench/bench_universal_v53.py", "bench_"),
+              ("bench/bench_universal_v54.py", "bench_"),
               ("nexus/ui/refutation.py", ""),
           ):
               _zp = pathlib.Path(_zs_path)
@@ -345,7 +346,7 @@ jobs:
                   print(f"Hygiene audit failed: no entry functions found in {_zs_path}")
                   sys.exit(1)
               _check_zero_sleep(_zs_path, _z_entries)
-          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (45 OpenCL parts, Part2 SHA-256, 4 plugin defaults OFF, legacy wrapper eradicated, zero .py BOM, bench_13..24 + bench_universal_v53.py + refutation.py AST zero-sleep).")
+          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (47 OpenCL parts, Part2 SHA-256, 4 plugin defaults OFF, legacy wrapper eradicated, zero .py BOM, bench_13..24 + bench_universal_v53.py + bench_universal_v54.py + refutation.py AST zero-sleep).")
 
   build-linux:
     name: Build & Test (Linux x86-64, 17 base native TUs + ISA TUs)
@@ -474,7 +475,7 @@ jobs:
           readelf -h "$RT_TEST_PATH" | grep -q "AArch64"
 
   python-tests:
-    name: Python Universal Verification Suite (198 Tests)
+    name: Python Universal Verification Suite (208 Tests)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [build-linux]
@@ -502,7 +503,7 @@ jobs:
         run: python -m disk_context verify
       - name: Verify optional resource_limiter CLI
         run: python scripts/resource_limiter.py self-test
-      - name: Verify collected pytest count (>= 198 tests)
+      - name: Verify collected pytest count (>= 208 tests)
         shell: python3 {0}
         run: |
           import re, subprocess, sys
@@ -513,11 +514,11 @@ jobs:
           lines = [ln.strip() for ln in out.splitlines() if "::test_" in ln]
           count = len(lines)
           print(f"Collected {count} tests from bench/test_universal_suite.py")
-          if count < 198:
+          if count < 208:
               m = re.search(r"(\d+)\s+tests?\s+collected", out)
               alt = int(m.group(1)) if m else count
-              if alt < 198:
-                  print(f"Expected >= 198 collected tests, found {alt}")
+              if alt < 208:
+                  print(f"Expected >= 208 collected tests, found {alt}")
                   sys.exit(1)
       - name: Run universal pytest suite
         run: pytest -v bench/test_universal_suite.py

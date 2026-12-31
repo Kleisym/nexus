@@ -1,8 +1,8 @@
 """Single source of truth for NEXUS runtime version metadata."""
 from __future__ import annotations
 
-__version__ = "53.0.0"
-CODENAME = "HYPERION"
-VERSION_LABEL = "NEXUS v53.0 HYPERION"
+__version__ = "54.0.0"
+CODENAME = "AETHER"
+VERSION_LABEL = "NEXUS v54.0 AETHER"
 
 __all__ = ["__version__", "CODENAME", "VERSION_LABEL"]

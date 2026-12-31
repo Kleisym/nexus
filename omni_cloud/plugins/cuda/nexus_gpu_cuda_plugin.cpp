@@ -35,19 +35,62 @@ static inline bool cu_is_nxq(int32_t qtype) noexcept {
 }
 
 static inline uint64_t cu_quant_row_bytes(int32_t qtype, uint32_t cols) noexcept {
-    if (qtype == 2 || qtype == 40) return static_cast<uint64_t>(cols / 32u) * 18ull;
-    if (qtype == 8) return static_cast<uint64_t>(cols / 32u) * 34ull;
-    if (qtype == 16) return static_cast<uint64_t>(cols / 256u) * 66ull;
-    if (qtype == 21) return static_cast<uint64_t>(cols / 256u) * 110ull;
-    if (qtype == 41 || qtype == 43) return static_cast<uint64_t>(cols / 32u) * 10ull;
-    return 0ull;
+    switch (qtype) {
+        case 1:
+        case 30:
+            return static_cast<uint64_t>(cols) * 2ull;
+        case 2:
+        case 20:
+        case 40:
+            return static_cast<uint64_t>(cols / 32u) * 18ull;
+        case 8:
+            return static_cast<uint64_t>(cols / 32u) * 34ull;
+        case 41:
+        case 43:
+            return static_cast<uint64_t>(cols / 32u) * 10ull;
+        case 10: return static_cast<uint64_t>(cols / 256u) * 84ull;
+        case 11: return static_cast<uint64_t>(cols / 256u) * 110ull;
+        case 12: return static_cast<uint64_t>(cols / 256u) * 144ull;
+        case 13: return static_cast<uint64_t>(cols / 256u) * 176ull;
+        case 14: return static_cast<uint64_t>(cols / 256u) * 210ull;
+        case 16: return static_cast<uint64_t>(cols / 256u) * 66ull;
+        case 19: return static_cast<uint64_t>(cols / 256u) * 50ull;
+        case 21: return static_cast<uint64_t>(cols / 256u) * 110ull;
+        case 22: return static_cast<uint64_t>(cols / 256u) * 82ull;
+        case 23: return static_cast<uint64_t>(cols / 256u) * 136ull;
+        case 29: return static_cast<uint64_t>(cols / 256u) * 56ull;
+        default: return 0ull;
+    }
 }
 
 static inline bool cu_quant_valid(int32_t qtype, uint32_t cols) noexcept {
     if (cols == 0u) return false;
-    if (qtype == 2 || qtype == 8 || qtype == 40 || qtype == 41 || qtype == 43) return (cols % 32u) == 0u;
-    if (qtype == 16 || qtype == 21) return (cols % 256u) == 0u;
-    return false;
+    switch (qtype) {
+        case 1:
+        case 30:
+            return true;
+        case 2:
+        case 8:
+        case 20:
+        case 40:
+        case 41:
+        case 43:
+            return (cols % 32u) == 0u;
+        case 10:
+        case 11:
+        case 12:
+        case 13:
+        case 14:
+        case 16:
+        case 19:
+        case 21:
+        case 22:
+        case 23:
+        case 29:
+            return (cols % 256u) == 0u;
+        default:
+            return false;
+    }
 }
 
 struct CudaTensor {
@@ -206,7 +249,11 @@ static uint64_t cu_caps() noexcept {
     caps |= NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_BF16_IO | NEXUS_GPU_CAP_FUSED_FFN |
             NEXUS_GPU_CAP_IQ2_XXS | NEXUS_GPU_CAP_IQ3_S | NEXUS_GPU_CAP_BATCH_DECODE |
             NEXUS_GPU_CAP_TREE_MASK | NEXUS_GPU_CAP_MLA |
-            NEXUS_GPU_CAP_NXQ4_H | NEXUS_GPU_CAP_NXQ2_H | NEXUS_GPU_CAP_NXQ2_E8;
+            NEXUS_GPU_CAP_NXQ4_H | NEXUS_GPU_CAP_NXQ2_H | NEXUS_GPU_CAP_NXQ2_E8 |
+            NEXUS_GPU_CAP_Q5_K | NEXUS_GPU_CAP_IQ2_S | NEXUS_GPU_CAP_IQ4_NL |
+            NEXUS_GPU_CAP_RAW_BF16_KQUANTS | NEXUS_GPU_CAP_F16_RAW |
+            NEXUS_GPU_CAP_FUSED_KQUANT_FFN | NEXUS_GPU_CAP_STREAM_QUANT |
+            NEXUS_GPU_CAP_STREAM_FFN;
 #endif
     return caps;
 }
@@ -970,9 +1017,18 @@ static int32_t cu_argmax_rows_dev(void* raw, uint64_t dlogits, uint32_t M, uint3
     if (!c->ready || il == c->f32_bufs.end()) return 0;
     (void)nexus_set_device(static_cast<int>(c->device_index));
     const size_t ib = static_cast<size_t>(M) * sizeof(int32_t);
-    if (!c->ensure_scratch_locked(c->scratch_ids, c->scratch_ids_bytes, ib, nullptr, 0u)) return 0;
-    if (nexus::gpu_plugin_cu::launch_argmax_rows_f32(static_cast<const float*>(il->second.d_ptr), M, V,
-                                                     static_cast<int32_t*>(c->scratch_ids), c->stream) != 0) return 0;
+    if (M == 1u) {
+        const size_t need_b = sizeof(int32_t) + sizeof(float);
+        if (!c->ensure_scratch_locked(c->scratch_ids, c->scratch_ids_bytes, need_b, nullptr, 0u)) return 0;
+        auto* d_id = static_cast<int32_t*>(c->scratch_ids);
+        auto* d_val = reinterpret_cast<float*>(d_id + 1);
+        if (nexus::gpu_plugin_cu::launch_row_argmax_f32(static_cast<const float*>(il->second.d_ptr), V,
+                                                        d_id, d_val, c->stream) != 0) return 0;
+    } else {
+        if (!c->ensure_scratch_locked(c->scratch_ids, c->scratch_ids_bytes, ib, nullptr, 0u)) return 0;
+        if (nexus::gpu_plugin_cu::launch_argmax_rows_f32(static_cast<const float*>(il->second.d_ptr), M, V,
+                                                         static_cast<int32_t*>(c->scratch_ids), c->stream) != 0) return 0;
+    }
     if (nexus_memcpy_async(out_ids, c->scratch_ids, ib, nexus_gpu_memcpy_d2h, c->stream) != nexus_gpu_success ||
         nexus_stream_synchronize(c->stream) != nexus_gpu_success) return 0;
     return 1;
@@ -994,34 +1050,52 @@ static int32_t cu_ffn_block_quant_dev(void* raw, uint64_t dnw, uint64_t gt, uint
         set_err(e, ec, "ffn_block_quant_dev: missing tensor or buffer");
         return -2;
     }
+    const auto& gq = c->quant_tensors[gt];
+    const auto& dq = c->quant_tensors[dt];
+    if (gq.cols != H || dq.cols != F || dq.rows < H ||
+        (ut != 0ull && (c->quant_tensors[ut].cols != H || c->quant_tensors[ut].rows < F)) ||
+        (ut == 0ull && gq.rows < 2u * F)) {
+        set_err(e, ec, "ffn_block_quant_dev: shape mismatch");
+        return -2;
+    }
     (void)nexus_set_device(static_cast<int>(c->device_index));
     const size_t x_b = static_cast<size_t>(M) * H * sizeof(float);
     const size_t f_b = static_cast<size_t>(M) * F * sizeof(float);
     if (!c->ensure_scratch_locked(c->scratch_norm, c->scratch_norm_bytes, x_b, e, ec) ||
         !c->ensure_scratch_locked(c->scratch_gate, c->scratch_gate_bytes, f_b, e, ec) ||
         !c->ensure_scratch_locked(c->scratch_up, c->scratch_up_bytes, f_b, e, ec)) return -3;
+    float* rot_ptr = nullptr;
+    if (cu_is_nxq(dq.qtype)) {
+        if (!c->ensure_scratch_locked(c->scratch_x_rot, c->scratch_x_rot_bytes, f_b, e, ec)) return -3;
+        rot_ptr = static_cast<float*>(c->scratch_x_rot);
+    }
     const float* d_nw = (dnw != 0ull && c->f32_bufs.count(dnw)) ? static_cast<const float*>(c->f32_bufs[dnw].d_ptr) : nullptr;
     if (nexus::gpu_plugin_cu::launch_rmsnorm_f32(static_cast<const float*>(c->f32_bufs[dx].d_ptr), d_nw,
                                                    static_cast<float*>(c->scratch_norm), M, H, eps, c->stream) != 0) return -4;
     if (ut != 0ull) {
-        if (!cu_lin_quant_dev_locked(c, c->quant_tensors[gt], c->scratch_norm, c->scratch_gate, M, F, H, nullptr, 0, e, ec) ||
+        if (!cu_lin_quant_dev_locked(c, gq, c->scratch_norm, c->scratch_gate, M, F, H, nullptr, 0, e, ec) ||
             !cu_lin_quant_dev_locked(c, c->quant_tensors[ut], c->scratch_norm, c->scratch_up, M, F, H, nullptr, 0, e, ec)) return -4;
     } else {
-        const auto& gq = c->quant_tensors[gt];
         const size_t row_b = static_cast<size_t>(cu_quant_row_bytes(gq.qtype, H));
+        if (row_b == 0u) { set_err(e, ec, "ffn_block_quant_dev: unsupported gate_up qtype"); return -2; }
         CudaQuantTensor up_view = gq;
         up_view.d_raw = static_cast<uint8_t*>(gq.d_raw) + static_cast<size_t>(F) * row_b;
         up_view.rows = F;
         if (!cu_lin_quant_dev_locked(c, gq, c->scratch_norm, c->scratch_gate, M, F, H, nullptr, 0, e, ec) ||
             !cu_lin_quant_dev_locked(c, up_view, c->scratch_norm, c->scratch_up, M, F, H, nullptr, 0, e, ec)) return -4;
     }
-    if (nexus::gpu_plugin_cu::launch_silu_mul_f32(static_cast<const float*>(c->scratch_gate),
-                                                    static_cast<const float*>(c->scratch_up),
-                                                    static_cast<float*>(c->scratch_gate), M * F, c->stream) != 0) return -4;
     if (dx != dy) {
         if (nexus_memcpy_async(c->f32_bufs[dy].d_ptr, c->f32_bufs[dx].d_ptr, x_b, nexus_gpu_memcpy_d2d, c->stream) != nexus_gpu_success) return -4;
     }
-    if (!cu_lin_quant_dev_locked(c, c->quant_tensors[dt], c->scratch_gate, c->f32_bufs[dy].d_ptr, M, H, F, nullptr, 1, e, ec)) return -4;
+    if (nexus::gpu_plugin_cu::launch_ffn_act_down_quant_f32(
+            dq.qtype, dq.d_raw,
+            static_cast<const float*>(c->scratch_gate), static_cast<const float*>(c->scratch_up),
+            static_cast<float*>(c->f32_bufs[dy].d_ptr),
+            M, H, F, /*act_kind=*/0, nullptr, /*add_to_y=*/true, rot_ptr, c->stream) != 0) {
+        set_err(e, ec, "ffn_block_quant_dev fused act+down launch failed");
+        return -4;
+    }
+    c->gemm_calls++;
     return 0;
 #else
     (void)raw; (void)dnw; (void)gt; (void)ut; (void)dt; (void)dx; (void)dy; (void)M; (void)H; (void)F; (void)eps;
@@ -1099,11 +1173,24 @@ static int32_t cu_decode_layers_batch_dev(void* raw, const NexusGpuTransformerLa
             : (lin_any(ld.gate_tid, ws->d_norm, ws->d_gate, ws->F, ws->H, 0u, 0ull, 0) &&
                lin_any(ld.up_tid, ws->d_norm, ws->d_up, ws->F, ws->H, 0u, 0ull, 0));
         if (!ok_ffn) return 0;
-        if (nexus::gpu_plugin_cu::launch_silu_mul_f32(
+        auto idn = c->quant_tensors.find(ld.down_tid);
+        if (idn == c->quant_tensors.end()) return 0;
+        float* rot_ptr = nullptr;
+        if (cu_is_nxq(idn->second.qtype)) {
+            const size_t f_b = static_cast<size_t>(M) * ws->F * sizeof(float);
+            if (!c->ensure_scratch_locked(c->scratch_x_rot, c->scratch_x_rot_bytes, f_b, e, ec)) return 0;
+            rot_ptr = static_cast<float*>(c->scratch_x_rot);
+        }
+        if (nexus::gpu_plugin_cu::launch_ffn_act_down_quant_f32(
+                idn->second.qtype, idn->second.d_raw,
                 static_cast<const float*>(c->f32_bufs[ws->d_gate].d_ptr),
                 static_cast<const float*>(c->f32_bufs[ws->d_up].d_ptr),
-                static_cast<float*>(c->f32_bufs[ws->d_gate].d_ptr), M * ws->F, c->stream) != 0) return 0;
-        if (!lin_any(ld.down_tid, ws->d_gate, ws->d_x, ws->H, ws->F, 0u, 0ull, 1)) return 0;
+                static_cast<float*>(c->f32_bufs[ws->d_x].d_ptr),
+                M, ws->H, ws->F, /*act_kind=*/0, nullptr, /*add_to_y=*/true, rot_ptr, c->stream) != 0) {
+            set_err(e, ec, "decode_layers_batch_dev fused act+down launch failed");
+            return 0;
+        }
+        c->gemm_calls++;
     }
     return 1;
 #else

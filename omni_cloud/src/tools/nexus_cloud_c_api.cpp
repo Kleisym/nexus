@@ -887,13 +887,13 @@ static inline uint64_t nexus_quant_row_bytes(int32_t qtype, uint32_t cols) noexc
     if (qtype == 21) return static_cast<uint64_t>(cols / 256u) * 110ull;
     if (qtype == 22) return static_cast<uint64_t>(cols / 256u) * 82ull;
     if (qtype == 23) return static_cast<uint64_t>(cols / 256u) * 136ull;
-    if (qtype == 30) return static_cast<uint64_t>(cols) * 2ull;
+    if (qtype == 1 || qtype == 30) return static_cast<uint64_t>(cols) * 2ull;
     return 0ull;
 }
 
 static inline bool nexus_quant_valid_shape(int32_t qtype, uint32_t cols) noexcept {
     if (cols == 0u) return false;
-    if (qtype == 30) return true;
+    if (qtype == 1 || qtype == 30) return true;
     if (qtype == 2 || qtype == 8 || qtype == 20 || qtype == 40 || qtype == 41 || qtype == 43) return (cols % 32u) == 0u;
     if (qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 16 || qtype == 21 || qtype == 22 || qtype == 23) return (cols % 256u) == 0u;
     return false;
@@ -1895,6 +1895,16 @@ void run_cpu_quant_gemm_strided(OmniCpuPoolView& pool,
                             }
                         }
                         for (uint32_t k = 0u; k < mc; ++k) acc[k] += d * blk[k];
+                    }
+                } else if (qtype == 1) {
+                    for (uint32_t c = 0u; c < K; ++c) {
+                        const size_t boff = static_cast<size_t>(c) * 2u;
+                        const uint16_t fh = static_cast<uint16_t>(rp[boff]) |
+                                            (static_cast<uint16_t>(rp[boff + 1u]) << 8u);
+                        const float w = nexus::kernels::fp16_bits_to_f32(fh);
+                        for (uint32_t k = 0u; k < mc; ++k) {
+                            acc[k] += w * x_f32[static_cast<size_t>(m0 + k) * K + c];
+                        }
                     }
                 } else if (qtype == 30) {
                     for (uint32_t c = 0u; c < K; ++c) {
@@ -5193,7 +5203,7 @@ NEXUS_CLOUD_API int32_t nexus_gpu_stream_linear_quant_f32(
     auto* h = static_cast<NexusCloudHandle*>(handle);
     auto* pg = h ? h->primary_gpu() : nullptr;
     if (!pg || !pg->is_ready()) return 0;
-    if (qtype != 2 && qtype != 8 && qtype != 11 && qtype != 12 && qtype != 13 && qtype != 14 &&
+    if (qtype != 1 && qtype != 2 && qtype != 8 && qtype != 11 && qtype != 12 && qtype != 13 && qtype != 14 &&
         qtype != 16 && qtype != 20 && qtype != 21 && qtype != 22 && qtype != 23 && qtype != 30 &&
         qtype != 40 && qtype != 41 && qtype != 43) {
         return 0;
@@ -5561,6 +5571,192 @@ NEXUS_CLOUD_API int32_t nexus_cloud_fill_stream_gpu_hooks_v2(
     return 1;
 }
 
+// Local ABI-compatible mirror of NexusStreamGpuHooksV3 (native/nexus_c_api.h).
+struct NexusStreamGpuHooksV3Abi {
+    NexusStreamGpuHooksV2Abi v2;
+    uint64_t (*create_resident_session)(
+        void* ctx,
+        const NexusGpuResidentModelDescC* model_desc,
+        const NexusGpuResidentLayerDescC* layers);
+    void (*destroy_resident_session)(void* ctx, uint64_t session_id);
+    int32_t (*run_resident_graph_f32)(
+        void* ctx,
+        uint64_t session_id,
+        float* x_in_out,
+        const float* ple_inputs_or_null,
+        uint32_t M,
+        uint32_t pos_offset,
+        int32_t update_kv,
+        int32_t run_head_mode,
+        int32_t only_last_logits,
+        float* out_logits_or_null,
+        int32_t* out_argmax_id,
+        float* out_argmax_val);
+    int32_t (*sync_resident_state_to_host)(
+        void* ctx,
+        uint64_t session_id,
+        uint32_t cur_pos,
+        float* const* k_cache_ptrs,
+        float* const* v_cache_ptrs,
+        float* const* ssm_conv_ptrs,
+        float* const* ssm_s_ptrs);
+    int32_t (*sync_resident_state_from_host)(
+        void* ctx,
+        uint64_t session_id,
+        uint32_t cur_pos,
+        const float* const* k_cache_ptrs,
+        const float* const* v_cache_ptrs,
+        const float* const* ssm_conv_ptrs,
+        const float* const* ssm_s_ptrs);
+    void (*reset_resident_state)(void* ctx, uint64_t session_id);
+    int32_t (*snapshot_resident_ssm)(void* ctx, uint64_t session_id);
+    int32_t (*restore_resident_ssm)(void* ctx, uint64_t session_id);
+};
+static_assert(offsetof(NexusStreamGpuHooksV3Abi, v2) == 0u, "V3 v2 offset mismatch");
+static_assert(offsetof(NexusStreamGpuHooksV3Abi, create_resident_session) == 96u, "V3 create offset mismatch");
+static_assert(offsetof(NexusStreamGpuHooksV3Abi, destroy_resident_session) == 104u, "V3 destroy offset mismatch");
+static_assert(offsetof(NexusStreamGpuHooksV3Abi, run_resident_graph_f32) == 112u, "V3 run offset mismatch");
+static_assert(offsetof(NexusStreamGpuHooksV3Abi, sync_resident_state_to_host) == 120u, "V3 sync_to offset mismatch");
+static_assert(offsetof(NexusStreamGpuHooksV3Abi, sync_resident_state_from_host) == 128u, "V3 sync_from offset mismatch");
+static_assert(offsetof(NexusStreamGpuHooksV3Abi, reset_resident_state) == 136u, "V3 reset offset mismatch");
+static_assert(offsetof(NexusStreamGpuHooksV3Abi, snapshot_resident_ssm) == 144u, "V3 snap offset mismatch");
+static_assert(offsetof(NexusStreamGpuHooksV3Abi, restore_resident_ssm) == 152u, "V3 restore offset mismatch");
+static_assert(sizeof(NexusStreamGpuHooksV3Abi) == 160u, "NexusStreamGpuHooksV3Abi size mismatch");
+
+static uint64_t nexus_stream_hook_v3_create_resident_session(
+    void* ctx,
+    const NexusGpuResidentModelDescC* model_desc,
+    const NexusGpuResidentLayerDescC* layers) {
+    if (!ctx || !model_desc || !layers) return 0ull;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0ull;
+    return ocl->create_resident_session(model_desc, layers, &h->last_error);
+}
+
+static void nexus_stream_hook_v3_destroy_resident_session(void* ctx, uint64_t session_id) {
+    if (!ctx || session_id == 0ull) return;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (ocl) ocl->destroy_resident_session(session_id);
+}
+
+static int32_t nexus_stream_hook_v3_run_resident_graph_f32(
+    void* ctx,
+    uint64_t session_id,
+    float* x_in_out,
+    const float* ple_inputs_or_null,
+    uint32_t M,
+    uint32_t pos_offset,
+    int32_t update_kv,
+    int32_t run_head_mode,
+    int32_t only_last_logits,
+    float* out_logits_or_null,
+    int32_t* out_argmax_id,
+    float* out_argmax_val) {
+    if (!ctx || session_id == 0ull || M == 0u) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    if (!ocl->run_resident_graph_f32(
+            session_id, x_in_out, ple_inputs_or_null, M, pos_offset,
+            update_kv != 0, run_head_mode, only_last_logits != 0,
+            out_logits_or_null, out_argmax_id, out_argmax_val, &h->last_error)) {
+        return 0;
+    }
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls++;
+    return 1;
+}
+
+static int32_t nexus_stream_hook_v3_sync_resident_state_to_host(
+    void* ctx,
+    uint64_t session_id,
+    uint32_t cur_pos,
+    float* const* k_cache_ptrs,
+    float* const* v_cache_ptrs,
+    float* const* ssm_conv_ptrs,
+    float* const* ssm_s_ptrs) {
+    if (!ctx || session_id == 0ull) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    return ocl->sync_resident_state_to_host(
+               session_id, cur_pos, k_cache_ptrs, v_cache_ptrs, ssm_conv_ptrs, ssm_s_ptrs, &h->last_error) ? 1 : 0;
+}
+
+static int32_t nexus_stream_hook_v3_sync_resident_state_from_host(
+    void* ctx,
+    uint64_t session_id,
+    uint32_t cur_pos,
+    const float* const* k_cache_ptrs,
+    const float* const* v_cache_ptrs,
+    const float* const* ssm_conv_ptrs,
+    const float* const* ssm_s_ptrs) {
+    if (!ctx || session_id == 0ull) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    return ocl->sync_resident_state_from_host(
+               session_id, cur_pos, k_cache_ptrs, v_cache_ptrs, ssm_conv_ptrs, ssm_s_ptrs, &h->last_error) ? 1 : 0;
+}
+
+static void nexus_stream_hook_v3_reset_resident_state(void* ctx, uint64_t session_id) {
+    if (!ctx || session_id == 0ull) return;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (ocl && ocl->is_ready()) ocl->reset_resident_state(session_id);
+}
+
+static int32_t nexus_stream_hook_v3_snapshot_resident_ssm(void* ctx, uint64_t session_id) {
+    if (!ctx || session_id == 0ull) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    return ocl->snapshot_resident_ssm(session_id) ? 1 : 0;
+}
+
+static int32_t nexus_stream_hook_v3_restore_resident_ssm(void* ctx, uint64_t session_id) {
+    if (!ctx || session_id == 0ull) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    return ocl->restore_resident_ssm(session_id) ? 1 : 0;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_fill_stream_gpu_hooks_v3(
+    void* cloud_handle,
+    uint64_t vram_budget_bytes,
+    uint64_t stream_vram_cap_bytes,
+    void* out_hooks_v3_struct) {
+    if (!cloud_handle || !out_hooks_v3_struct) return 0;
+    auto* out = static_cast<NexusStreamGpuHooksV3Abi*>(out_hooks_v3_struct);
+    if (nexus_cloud_fill_stream_gpu_hooks_v2(
+            cloud_handle, vram_budget_bytes, stream_vram_cap_bytes, &out->v2) != 1) {
+        return 0;
+    }
+    auto* h = static_cast<NexusCloudHandle*>(cloud_handle);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    out->create_resident_session = &nexus_stream_hook_v3_create_resident_session;
+    out->destroy_resident_session = &nexus_stream_hook_v3_destroy_resident_session;
+    out->run_resident_graph_f32 = &nexus_stream_hook_v3_run_resident_graph_f32;
+    out->sync_resident_state_to_host = &nexus_stream_hook_v3_sync_resident_state_to_host;
+    out->sync_resident_state_from_host = &nexus_stream_hook_v3_sync_resident_state_from_host;
+    out->reset_resident_state = &nexus_stream_hook_v3_reset_resident_state;
+    out->snapshot_resident_ssm = &nexus_stream_hook_v3_snapshot_resident_ssm;
+    out->restore_resident_ssm = &nexus_stream_hook_v3_restore_resident_ssm;
+    return 1;
+}
+
 static bool cpu_quant_gemm_fallback_f32(int32_t qtype,
                                         const uint8_t* w_data,
                                         uint32_t N,
@@ -5638,6 +5834,13 @@ static bool cpu_quant_gemm_fallback_f32(int32_t qtype,
                             }
                         }
                     }
+                }
+            } else if (qtype == 1) {
+                for (uint32_t c = 0u; c < K; ++c) {
+                    const size_t boff = static_cast<size_t>(c) * 2u;
+                    const uint16_t fh = static_cast<uint16_t>(rp[boff]) |
+                                        (static_cast<uint16_t>(rp[boff + 1u]) << 8u);
+                    acc += static_cast<double>(nexus::kernels::fp16_bits_to_f32(fh)) * xr[c];
                 }
             } else {
                 return false;

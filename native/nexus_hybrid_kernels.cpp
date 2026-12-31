@@ -18,6 +18,13 @@
 #include "nexus_c_api.h"
 #include "nexus_io_portable.hpp"
 
+#ifndef NEXUS_QTYPE_IQ1_M
+  #define NEXUS_QTYPE_IQ1_M 29
+#endif
+#ifndef NEXUS_QTYPE_FP8_E4M3
+  #define NEXUS_QTYPE_FP8_E4M3 38
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -79,6 +86,29 @@ inline float fp16_bits_to_f32(uint16_t h) noexcept {
 
 inline float bf16_bits_to_f32(uint16_t b) noexcept {
     const uint32_t bits = static_cast<uint32_t>(b) << 16u;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline float fp8_e4m3_to_f32(uint8_t b) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(b >> 7u);
+    const uint32_t exp = static_cast<uint32_t>((b >> 3u) & 0x0Fu);
+    const uint32_t mant = static_cast<uint32_t>(b & 0x07u);
+    if (exp == 0u) {
+        if (mant == 0u) {
+            const uint32_t bits = sign << 31u;
+            float out = 0.0f;
+            std::memcpy(&out, &bits, sizeof(out));
+            return out;
+        }
+        const float mag = static_cast<float>(mant) * (1.0f / 512.0f);
+        return (sign != 0u) ? -mag : mag;
+    }
+    if (exp == 15u && mant == 7u) {
+        return 0.0f;
+    }
+    const uint32_t bits = (sign << 31u) | ((exp + 120u) << 23u) | (mant << 20u);
     float out = 0.0f;
     std::memcpy(&out, &bits, sizeof(out));
     return out;
@@ -404,6 +434,64 @@ inline int32_t gemm_nt_f16_or_bf16_hybrid(
     return err.load(std::memory_order_relaxed);
 }
 
+inline int32_t gemm_nt_fp8_e4m3_hybrid(
+    const float* x, uint32_t M, uint32_t K,
+    const uint8_t* w, uint32_t N,
+    float* y, bool parallel_ok
+) {
+    std::atomic<int32_t> err{NEXUS_HYBRID_OK};
+    auto decode_row = [](const uint8_t* src, float* dst, uint32_t k_len) noexcept {
+        for (uint32_t k = 0u; k < k_len; ++k) {
+            dst[k] = fp8_e4m3_to_f32(src[k]);
+        }
+    };
+    auto run_rows = [x, M, K, w, N, y, &err, decode_row](uint32_t n_beg, uint32_t n_end) {
+        std::vector<float>& w4 = tl_hybrid_w4();
+        const size_t need = static_cast<size_t>(4u) * K;
+        if (w4.size() < need) {
+            try {
+                w4.resize(need);
+            } catch (...) {
+                err.store(NEXUS_HYBRID_ERR_OOM, std::memory_order_relaxed);
+                return;
+            }
+        }
+        float* w0 = w4.data();
+        float* w1 = w0 + K;
+        float* w2 = w1 + K;
+        float* w3 = w2 + K;
+        uint32_t n = n_beg;
+        for (; n + 4u <= n_end; n += 4u) {
+            decode_row(w + static_cast<size_t>(n + 0u) * K, w0, K);
+            decode_row(w + static_cast<size_t>(n + 1u) * K, w1, K);
+            decode_row(w + static_cast<size_t>(n + 2u) * K, w2, K);
+            decode_row(w + static_cast<size_t>(n + 3u) * K, w3, K);
+            for (uint32_t m = 0u; m < M; ++m) {
+                float d4[4];
+                dot_4x1_hybrid_f32(w0, w1, w2, w3, x + static_cast<size_t>(m) * K, K, d4);
+                float* ym = y + static_cast<size_t>(m) * N;
+                ym[n + 0u] = d4[0];
+                ym[n + 1u] = d4[1];
+                ym[n + 2u] = d4[2];
+                ym[n + 3u] = d4[3];
+            }
+        }
+        for (; n < n_end; ++n) {
+            decode_row(w + static_cast<size_t>(n) * K, w0, K);
+            for (uint32_t m = 0u; m < M; ++m) {
+                y[static_cast<size_t>(m) * N + n] = dot_f32(w0, x + static_cast<size_t>(m) * K, K);
+            }
+        }
+    };
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    if (parallel_ok && static_cast<size_t>(M) * N * K >= 131072u && N >= 16u && pool.num_threads() > 1) {
+        pool.parallel_for_min(N, 8u, run_rows);
+    } else {
+        run_rows(0u, N);
+    }
+    return err.load(std::memory_order_relaxed);
+}
+
 inline bool ple_type_geom(uint32_t gtype, uint32_t& blk_elems, uint32_t& blk_bytes) noexcept {
     switch (gtype) {
         case 0u:  blk_elems = 1u;   blk_bytes = 4u;   return true; // F32
@@ -422,7 +510,9 @@ inline bool ple_type_geom(uint32_t gtype, uint32_t& blk_elems, uint32_t& blk_byt
         case 21u: blk_elems = 256u; blk_bytes = 110u; return true; // IQ3_S
         case 22u: blk_elems = 256u; blk_bytes = 82u;  return true; // IQ2_S
         case 23u: blk_elems = 256u; blk_bytes = 136u; return true; // IQ4_XS
+        case 29u: blk_elems = 256u; blk_bytes = 56u;  return true; // IQ1_M
         case 30u: blk_elems = 1u;   blk_bytes = 2u;   return true; // BF16
+        case 38u: blk_elems = 1u;   blk_bytes = 1u;   return true; // FP8_E4M3
         case 40u: blk_elems = 32u;  blk_bytes = 18u;  return true; // NXQ4_H
         case 41u: blk_elems = 32u;  blk_bytes = 10u;  return true; // NXQ2_H
         case 43u: blk_elems = 32u;  blk_bytes = 10u;  return true; // NXQ2_E8
@@ -436,6 +526,8 @@ inline uint64_t weight_view_row_bytes_hybrid(int32_t qtype, uint32_t cols) noexc
         case 0:  return static_cast<uint64_t>(cols) * 4ull;
         case 1:
         case 30: return static_cast<uint64_t>(cols) * 2ull;
+        case NEXUS_QTYPE_FP8_E4M3:
+            return static_cast<uint64_t>(cols);
         case NEXUS_QTYPE_IQ4_NL:
             return ((cols % 32u) == 0u) ? (static_cast<uint64_t>(cols / 32u) * 18ull) : 0ull;
         case NEXUS_QTYPE_Q4_0:
@@ -448,6 +540,7 @@ inline uint64_t weight_view_row_bytes_hybrid(int32_t qtype, uint32_t cols) noexc
         case NEXUS_QTYPE_IQ2_XXS:
         case NEXUS_QTYPE_IQ2_XS:
         case NEXUS_QTYPE_IQ1_S:
+        case NEXUS_QTYPE_IQ1_M:
         case NEXUS_QTYPE_IQ3_S:
         case NEXUS_QTYPE_IQ2_S:
         case NEXUS_QTYPE_IQ4_XS:
@@ -497,6 +590,9 @@ inline int32_t apply_weight_view_hybrid_f32(
         case 30:
             return gemm_nt_f16_or_bf16_hybrid<true>(
                 x_f32, M, w.cols, static_cast<const uint16_t*>(w.data), w.rows, out_f32, true);
+        case NEXUS_QTYPE_FP8_E4M3:
+            return gemm_nt_fp8_e4m3_hybrid(
+                x_f32, M, w.cols, static_cast<const uint8_t*>(w.data), w.rows, out_f32, true);
         case NEXUS_QTYPE_NXQ4_H:
             return nexus_nxq4_h_gemm_f32(
                 static_cast<const uint8_t*>(w.data), w.rows, w.cols, x_f32, M, 0, w.outliers_or_null, nullptr, out_f32);
@@ -516,6 +612,7 @@ inline int32_t apply_weight_view_hybrid_f32(
         case NEXUS_QTYPE_IQ2_XXS:
         case NEXUS_QTYPE_IQ2_XS:
         case NEXUS_QTYPE_IQ1_S:
+        case NEXUS_QTYPE_IQ1_M:
         case NEXUS_QTYPE_IQ4_NL:
         case NEXUS_QTYPE_IQ3_S:
         case NEXUS_QTYPE_IQ2_S:
@@ -548,6 +645,12 @@ inline int32_t decode_ple_row_f32(
             uint16_t bits = 0u;
             std::memcpy(&bits, raw_ptr + static_cast<size_t>(j) * 2u, 2u);
             dst[j] = bf16_bits_to_f32(bits);
+        }
+        return NEXUS_HYBRID_OK;
+    }
+    if (gt == NEXUS_QTYPE_FP8_E4M3) {
+        for (uint32_t j = 0u; j < re; ++j) {
+            dst[j] = fp8_e4m3_to_f32(raw_ptr[j]);
         }
         return NEXUS_HYBRID_OK;
     }

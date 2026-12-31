@@ -21,6 +21,104 @@
 #include <string>
 #include <vector>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct NexusGpuResidentLayerDescC {
+    uint32_t is_ssm;
+    uint32_t is_swa;
+    uint32_t is_gated_q;
+    uint32_t use_v_norm;
+    uint32_t has_fused_qkv;
+    uint32_t ssm_fused_qkv_gate;
+    uint32_t ssm_fused_beta_alpha;
+    uint32_t ssm_a_is_log;
+    int32_t  kv_src_layer;
+    uint32_t layer_hd;
+    uint32_t layer_inter_dim;
+    uint32_t layer_rope_dim;
+    uint32_t sliding_window;
+    uint32_t use_geglu;
+    uint32_t has_ple_layer;
+    float    attn_inv_sqrt_d;
+    float    layer_output_scale;
+    uint32_t has_layer_output_scale;
+    uint32_t reserved0;
+    uint64_t tid_q;
+    uint64_t tid_k;
+    uint64_t tid_v;
+    uint64_t tid_o;
+    uint64_t tid_gate;
+    uint64_t tid_up;
+    uint64_t tid_down;
+    uint64_t tid_ple_inp_gate;
+    uint64_t tid_ple_proj_l;
+    uint64_t tid_ssm_qkv;
+    uint64_t tid_ssm_gate;
+    uint64_t tid_ssm_alpha;
+    uint64_t tid_ssm_beta;
+    uint64_t tid_ssm_qkv_gate;
+    uint64_t tid_ssm_beta_alpha;
+    uint64_t tid_ssm_out;
+    const float* attn_norm_f32;
+    const float* post_attn_norm_f32;
+    const float* ffn_norm_f32;
+    const float* post_ffw_norm_f32;
+    const float* q_bias_f32;
+    const float* k_bias_f32;
+    const float* v_bias_f32;
+    const float* o_bias_f32;
+    const float* q_norm_f32;
+    const float* k_norm_f32;
+    const float* ple_post_norm_f32;
+    const float* ssm_conv_w_f32;
+    const float* ssm_a_f32;
+    const float* ssm_dt_bias_f32;
+    const float* ssm_norm_f32;
+    uint32_t q_bias_len;
+    uint32_t k_bias_len;
+    uint32_t v_bias_len;
+    uint32_t o_bias_len;
+} NexusGpuResidentLayerDescC;
+
+typedef struct NexusGpuResidentModelDescC {
+    uint32_t num_resident_layers;
+    uint32_t hidden_dim;
+    uint32_t vocab_size;
+    uint32_t num_heads;
+    uint32_t num_kv_heads;
+    uint32_t max_hd;
+    uint32_t max_inter_dim;
+    uint32_t max_seq_len;
+    uint32_t max_batch_m;
+    uint32_t rope_interleaved;
+    uint32_t rope_table_elems;
+    uint32_t swa_rope_table_elems;
+    uint32_t has_ple;
+    uint32_t ple_dim;
+    uint32_t has_ssm;
+    uint32_t ssm_conv_w;
+    uint32_t ssm_n_qk_heads;
+    uint32_t ssm_n_v_heads;
+    uint32_t ssm_d_k;
+    uint32_t ssm_d_v;
+    float    rms_eps;
+    float    final_logit_softcapping;
+    uint64_t tid_lm_head;
+    const float* cos_tbl_f32;
+    const float* sin_tbl_f32;
+    const float* swa_cos_tbl_f32;
+    const float* swa_sin_tbl_f32;
+    const float* final_norm_f32;
+    uint64_t rope_stride;
+    uint64_t swa_rope_stride;
+} NexusGpuResidentModelDescC;
+
+#ifdef __cplusplus
+}
+#endif
+
 namespace nexus::cloud {
 
 class NexusOpenClGpu : public IGpuBackend {
@@ -49,7 +147,9 @@ public:
                NEXUS_GPU_CAP_Q5_K | NEXUS_GPU_CAP_IQ2_S | NEXUS_GPU_CAP_STREAM_QUANT |
                NEXUS_GPU_CAP_IQ4_NL | NEXUS_GPU_CAP_FUSED_Q5K_IQ2S_FFN | NEXUS_GPU_CAP_STREAM_FFN |
                NEXUS_GPU_CAP_RAW_BF16_KQUANTS | NEXUS_GPU_CAP_COALESCED_FUSED_STREAM |
-               (is_unified_memory() ? NEXUS_GPU_CAP_UNIFIED_MEMORY : 0ull);
+               (is_unified_memory() ? NEXUS_GPU_CAP_UNIFIED_MEMORY : 0ull) |
+               NEXUS_GPU_CAP_F16_RAW | NEXUS_GPU_CAP_FUSED_KQUANT_FFN |
+               NEXUS_GPU_CAP_RESIDENT_FULL_GRAPH;
     }
 
     // Pre-decompose CSR escapes from a compact NX12 blob off the hot path (returns true if valid).
@@ -610,6 +710,41 @@ public:
                                    uint32_t rows,
                                    uint32_t cols,
                                    std::string* err_out = nullptr);
+
+    // v54.0 AETHER: Full-graph GPU-resident session (1 sync/token across all resident layers + head + argmax).
+    uint64_t create_resident_session(const struct NexusGpuResidentModelDescC* model_desc,
+                                     const struct NexusGpuResidentLayerDescC* layers,
+                                     std::string* err_out = nullptr);
+    void destroy_resident_session(uint64_t session_id) noexcept;
+    bool run_resident_graph_f32(uint64_t session_id,
+                                float* x_in_out,
+                                const float* ple_inputs_or_null,
+                                uint32_t M,
+                                uint32_t pos_offset,
+                                bool update_kv,
+                                int32_t run_head_mode,
+                                bool only_last_logits,
+                                float* out_logits_or_null,
+                                int32_t* out_argmax_id,
+                                float* out_argmax_val,
+                                std::string* err_out = nullptr);
+    bool sync_resident_state_to_host(uint64_t session_id,
+                                     uint32_t cur_pos,
+                                     float* const* k_cache_ptrs,
+                                     float* const* v_cache_ptrs,
+                                     float* const* ssm_conv_ptrs,
+                                     float* const* ssm_s_ptrs,
+                                     std::string* err_out = nullptr);
+    bool sync_resident_state_from_host(uint64_t session_id,
+                                       uint32_t cur_pos,
+                                       const float* const* k_cache_ptrs,
+                                       const float* const* v_cache_ptrs,
+                                       const float* const* ssm_conv_ptrs,
+                                       const float* const* ssm_s_ptrs,
+                                       std::string* err_out = nullptr);
+    void reset_resident_state(uint64_t session_id) noexcept;
+    bool snapshot_resident_ssm(uint64_t session_id) noexcept;
+    bool restore_resident_ssm(uint64_t session_id) noexcept;
 
     void flush() noexcept override;
     void finish() noexcept override;

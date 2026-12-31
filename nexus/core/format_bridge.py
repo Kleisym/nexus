@@ -27,15 +27,23 @@ from typing import Any, BinaryIO, Mapping, Optional, Sequence
 import numpy as np
 
 from .universal_loader import (
+    MODEL_FAMILIES,
     _ONNX_DTYPE_MAP,
     TensorMeta,
     _decode_varint_bytes,
+    _find_safetensors_in_dir,
     _infer_geom_from_tensors,
     _parse_onnx_string_pair,
     _read_len_delim_small,
     _read_st_header_only,
     _read_varint_stream,
+    _scan_gguf_file,
     _skip_proto_field,
+    assess_safetensors_direct_stream,
+    classify_model_family,
+    is_direct_native_dtype,
+    normalize_native_dtype,
+    resolve_native_qtype,
 )
 
 _BRIDGE_FINGERPRINT_TAG = b"NEXUS_FMT_BRIDGE_V1\0"
@@ -89,6 +97,199 @@ class ResolvedModelSource:
     from_cache: bool
     tensor_count: int
     converted_bytes: int
+    upcast_fp32: bool = False
+    native_qtypes: tuple[int, ...] = ()
+    direct_stream_eligible: bool = False
+    model_family: str = ""
+
+
+def route_dtype_native(dtype_or_qtype: Any) -> dict[str, Any]:
+    """Describe direct native runtime routing for a dtype or qtype (no FP32 upcast).
+
+    - `F16` (`qtype=1`, `"F16"`, `"float16"`, `"torch.float16"`): CPU `MR=8` AVX2 /
+      GPU `Part46` `vload_half4`, 2 B/elem, `upcast_fp32=False`
+    - `BF16` (`qtype=30`, `"BF16"`, `"bfloat16"`, `"torch.bfloat16"`): native BF16,
+      2 B/elem, `upcast_fp32=False`
+    - `F32` (`qtype=0`, `"F32"`, `"float32"`, `"torch.float32"`): native F32, 4 B/elem
+    """
+    canon, qt = normalize_native_dtype(dtype_or_qtype)
+    if qt == 1:
+        return {
+            "dtype": "F16",
+            "qtype": 1,
+            "bytes_per_elem": 2,
+            "direct_native": True,
+            "upcast_fp32": False,
+            "cpu_kernel": "mr8_avx2_f16",
+            "gpu_kernel": "part46_vload_half4",
+        }
+    if qt == 30:
+        return {
+            "dtype": "BF16",
+            "qtype": 30,
+            "bytes_per_elem": 2,
+            "direct_native": True,
+            "upcast_fp32": False,
+            "cpu_kernel": "avx2_bf16",
+            "gpu_kernel": "bf16_native",
+        }
+    if qt == 0:
+        return {
+            "dtype": "F32",
+            "qtype": 0,
+            "bytes_per_elem": 4,
+            "direct_native": True,
+            "upcast_fp32": False,
+            "cpu_kernel": "avx2_f32",
+            "gpu_kernel": "f32_native",
+        }
+    return {
+        "dtype": canon,
+        "qtype": qt,
+        "bytes_per_elem": 0,
+        "direct_native": qt is not None,
+        "upcast_fp32": False,
+        "cpu_kernel": "native_quant" if qt is not None else "unsupported",
+        "gpu_kernel": "native_quant" if qt is not None else "unsupported",
+    }
+
+
+def is_safetensors_direct_stream_eligible(source: Any) -> bool:
+    """Return True when safetensors F16/BF16/F32 tensors stream natively without FP32 upcast."""
+    if isinstance(source, (str, os.PathLike)):
+        p = Path(source)
+        if not p.exists():
+            return False
+        info = _inspect_safetensors_header_brief(p)
+        return bool(info.get("direct_stream_eligible", False))
+    return bool(assess_safetensors_direct_stream(source).get("eligible", False))
+
+
+def _inspect_safetensors_header_brief(src: Path) -> dict[str, Any]:
+    """Header-only inspection of safetensors source for native F16/BF16 routing & family."""
+    shard_paths: list[Path] = []
+    tensor_metas: dict[str, TensorMeta] = {}
+    meta: dict[str, Any] = {}
+    hf_dir: Optional[Path] = None
+
+    try:
+        if src.is_dir():
+            hf_dir = src
+            idx_file, st_files = _find_safetensors_in_dir(src)
+            if idx_file is not None:
+                idx_obj = json.loads(idx_file.read_text(encoding="utf-8"))
+                wm = idx_obj.get("weight_map", {})
+                if isinstance(wm, Mapping):
+                    for k in wm:
+                        tensor_metas[str(k)] = TensorMeta(name=str(k), dtype="UNKNOWN", shape=(), nbytes=0)
+                    seen: set[str] = set()
+                    for rel in wm.values():
+                        sp = (idx_file.parent / str(rel)).resolve(strict=False)
+                        s = str(sp)
+                        if s not in seen and sp.is_file():
+                            seen.add(s)
+                            shard_paths.append(sp)
+                            if len(shard_paths) >= 4:
+                                break
+            else:
+                shard_paths = st_files[:4]
+        elif src.name.lower().endswith(".safetensors.index.json"):
+            hf_dir = src.parent
+            idx_obj = json.loads(src.read_text(encoding="utf-8"))
+            wm = idx_obj.get("weight_map", {})
+            if isinstance(wm, Mapping):
+                for k in wm:
+                    tensor_metas[str(k)] = TensorMeta(name=str(k), dtype="UNKNOWN", shape=(), nbytes=0)
+                seen = set()
+                for rel in wm.values():
+                    sp = (src.parent / str(rel)).resolve(strict=False)
+                    s = str(sp)
+                    if s not in seen and sp.is_file():
+                        seen.add(s)
+                        shard_paths.append(sp)
+                        if len(shard_paths) >= 4:
+                            break
+        else:
+            hf_dir = src.parent
+            shard_paths = [src]
+
+        if hf_dir is not None and (hf_dir / "config.json").is_file():
+            try:
+                cfg = json.loads((hf_dir / "config.json").read_text(encoding="utf-8"))
+                if isinstance(cfg, Mapping):
+                    meta["config"] = dict(cfg)
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+
+        for sp in shard_paths:
+            if not sp.is_file():
+                continue
+            s_meta, s_hdr, _off = _read_st_header_only(sp)
+            if not meta.get("format") and isinstance(s_meta, Mapping):
+                meta.update(s_meta)
+            for name, entry in s_hdr.items():
+                if not isinstance(entry, Mapping):
+                    continue
+                canon, _qt = normalize_native_dtype(entry.get("dtype", "UNKNOWN"))
+                shp = tuple(int(x) for x in entry.get("shape", ()))
+                offs = entry.get("data_offsets", [0, 0])
+                nb = max(0, int(offs[1]) - int(offs[0])) if isinstance(offs, list) and len(offs) == 2 else 0
+                tensor_metas[str(name)] = TensorMeta(name=str(name), dtype=canon, shape=shp, nbytes=nb)
+
+        stream_info = assess_safetensors_direct_stream({"format": "safetensors", "tensors": tensor_metas})
+        fam_info = classify_model_family({"format": "safetensors", "metadata": meta, "tensors": tensor_metas})
+        return {
+            "direct_stream_eligible": bool(stream_info["eligible"]),
+            "native_qtypes": tuple(stream_info["qtypes"]),
+            "upcast_fp32": bool(stream_info["upcast_fp32"]),
+            "model_family": str(fam_info["family"]),
+        }
+    except Exception:
+        return {
+            "direct_stream_eligible": False,
+            "native_qtypes": (),
+            "upcast_fp32": False,
+            "model_family": "",
+        }
+
+
+def _inspect_gguf_brief(src: Path) -> dict[str, Any]:
+    """Header-only GGUF inspection for native qtypes & structural model family."""
+    try:
+        manifest = _scan_gguf_file(src)
+        qtypes: set[int] = set()
+        for dt_name in (manifest.quant_summary or {}):
+            qt = resolve_native_qtype(dt_name)
+            if qt is not None:
+                qtypes.add(int(qt))
+        fam_info = classify_model_family(manifest)
+        return {
+            "native_qtypes": tuple(sorted(qtypes)),
+            "upcast_fp32": False,
+            "direct_stream_eligible": False,
+            "model_family": str(fam_info["family"]),
+        }
+    except Exception:
+        return {
+            "native_qtypes": (),
+            "upcast_fp32": False,
+            "direct_stream_eligible": False,
+            "model_family": "",
+        }
+
+
+def _summarize_bridge_tensors_routing(
+    src_fmt: str,
+    tensor_metas: Mapping[str, TensorMeta],
+) -> dict[str, Any]:
+    stream_info = assess_safetensors_direct_stream({"format": "safetensors", "tensors": tensor_metas})
+    fam_info = classify_model_family({"format": src_fmt, "tensors": tensor_metas})
+    return {
+        "direct_stream_eligible": bool(stream_info["eligible"]),
+        "native_qtypes": tuple(stream_info["qtypes"]),
+        "upcast_fp32": bool(stream_info["upcast_fp32"]),
+        "model_family": str(fam_info["family"]),
+    }
 
 
 def _atomic_write_bytes(dest: Path, data: bytes) -> None:
@@ -143,8 +344,10 @@ def _write_safetensors_atomic(
     payload_parts: list[bytes] = []
     offset = 0
     for name, dt, shape, raw in items:
-        if dt not in _ST_ALLOWED_DTYPES:
+        canon_dt, _qt = normalize_native_dtype(dt)
+        if canon_dt not in _ST_ALLOWED_DTYPES:
             raise ValueError(f"Unsupported safetensors dtype {dt!r} for tensor {name!r}")
+        dt = canon_dt
         bpe, _np_dt = _ST_ALLOWED_DTYPES[dt]
         if any(d < 0 for d in shape):
             raise ValueError(f"Negative dimension in shape {shape} for tensor {name!r}")
@@ -930,6 +1133,7 @@ def resolve_native_model_source(
 
     # 1. Native GGUF passthrough
     if src.is_file() and src.suffix.lower() == ".gguf":
+        brief = _inspect_gguf_brief(src)
         return ResolvedModelSource(
             source_path=src,
             source_format="gguf",
@@ -939,6 +1143,10 @@ def resolve_native_model_source(
             from_cache=False,
             tensor_count=0,
             converted_bytes=0,
+            upcast_fp32=bool(brief["upcast_fp32"]),
+            native_qtypes=tuple(brief["native_qtypes"]),
+            direct_stream_eligible=bool(brief["direct_stream_eligible"]),
+            model_family=str(brief["model_family"]),
         )
 
     # 2. Native Safetensors / index passthrough
@@ -946,6 +1154,7 @@ def resolve_native_model_source(
         src.suffix.lower() == ".safetensors" or low_name.endswith(".safetensors.index.json")
     ):
         tok_p = _resolve_passthrough_tokenizer(src, cache_root)
+        brief = _inspect_safetensors_header_brief(src)
         return ResolvedModelSource(
             source_path=src,
             source_format="safetensors",
@@ -955,6 +1164,10 @@ def resolve_native_model_source(
             from_cache=False,
             tensor_count=0,
             converted_bytes=0,
+            upcast_fp32=bool(brief["upcast_fp32"]),
+            native_qtypes=tuple(brief["native_qtypes"]),
+            direct_stream_eligible=bool(brief["direct_stream_eligible"]),
+            model_family=str(brief["model_family"]),
         )
 
     # 3. Directory routing
@@ -963,6 +1176,7 @@ def resolve_native_model_source(
         st_files = sorted(src.glob("*.safetensors"))
         if st_idx or st_files:
             tok_p = _resolve_passthrough_tokenizer(src, cache_root)
+            brief = _inspect_safetensors_header_brief(src)
             return ResolvedModelSource(
                 source_path=src,
                 source_format="safetensors",
@@ -972,9 +1186,14 @@ def resolve_native_model_source(
                 from_cache=False,
                 tensor_count=0,
                 converted_bytes=0,
+                upcast_fp32=bool(brief["upcast_fp32"]),
+                native_qtypes=tuple(brief["native_qtypes"]),
+                direct_stream_eligible=bool(brief["direct_stream_eligible"]),
+                model_family=str(brief["model_family"]),
             )
         ggufs = sorted(src.glob("*.gguf"))
         if ggufs:
+            brief = _inspect_gguf_brief(ggufs[0])
             return ResolvedModelSource(
                 source_path=src,
                 source_format="gguf",
@@ -984,6 +1203,10 @@ def resolve_native_model_source(
                 from_cache=False,
                 tensor_count=0,
                 converted_bytes=0,
+                upcast_fp32=bool(brief["upcast_fp32"]),
+                native_qtypes=tuple(brief["native_qtypes"]),
+                direct_stream_eligible=bool(brief["direct_stream_eligible"]),
+                model_family=str(brief["model_family"]),
             )
         if (src / "pytorch_model.bin.index.json").is_file() or any(
             (*src.glob("*.pt"), *src.glob("*.pth"), *src.glob("*.bin"))
@@ -1026,6 +1249,7 @@ def resolve_native_model_source(
     if valid_hit:
         _copy_sidecar_files(model_dir, target_dir)
         tok_p = resolve_or_build_tokenizer_json(model_dir, target_dir)
+        brief = _inspect_safetensors_header_brief(target_dir)
         return ResolvedModelSource(
             source_path=src,
             source_format=src_fmt,
@@ -1035,6 +1259,10 @@ def resolve_native_model_source(
             from_cache=True,
             tensor_count=hit_count,
             converted_bytes=int(cached_st.stat().st_size),
+            upcast_fp32=bool(brief["upcast_fp32"]),
+            native_qtypes=tuple(brief["native_qtypes"]),
+            direct_stream_eligible=bool(brief["direct_stream_eligible"]),
+            model_family=str(brief["model_family"]),
         )
 
     tensors = loader()
@@ -1043,8 +1271,10 @@ def resolve_native_model_source(
     target_dir.mkdir(parents=True, exist_ok=True)
     written_bytes = _write_safetensors_atomic(cached_st, tensors)
     _copy_sidecar_files(model_dir, target_dir)
-    _write_inferred_config_if_missing(model_dir, target_dir, _tensors_to_meta(tensors))
+    t_metas = _tensors_to_meta(tensors)
+    _write_inferred_config_if_missing(model_dir, target_dir, t_metas)
     tok_p = resolve_or_build_tokenizer_json(model_dir, target_dir)
+    brief = _summarize_bridge_tensors_routing(src_fmt, t_metas)
     return ResolvedModelSource(
         source_path=src,
         source_format=src_fmt,
@@ -1054,11 +1284,23 @@ def resolve_native_model_source(
         from_cache=False,
         tensor_count=len(tensors),
         converted_bytes=int(written_bytes),
+        upcast_fp32=bool(brief["upcast_fp32"]),
+        native_qtypes=tuple(brief["native_qtypes"]),
+        direct_stream_eligible=bool(brief["direct_stream_eligible"]),
+        model_family=str(brief["model_family"]),
     )
 
 
 __all__ = [
+    "MODEL_FAMILIES",
     "ResolvedModelSource",
+    "assess_safetensors_direct_stream",
+    "classify_model_family",
+    "is_direct_native_dtype",
+    "is_safetensors_direct_stream_eligible",
+    "normalize_native_dtype",
     "resolve_native_model_source",
+    "resolve_native_qtype",
     "resolve_or_build_tokenizer_json",
+    "route_dtype_native",
 ]

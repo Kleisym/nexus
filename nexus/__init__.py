@@ -1,4 +1,4 @@
-"""NEXUS v50.0 APEX — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v54.0 AETHER — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -182,6 +182,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "compute_effective_bandwidth_report": (".core.prefix_vault", "compute_effective_bandwidth_report"),
     "resolve_native_model_source": (".core.format_bridge", "resolve_native_model_source"),
     "ResolvedModelSource": (".core.format_bridge", "ResolvedModelSource"),
+    # v54.0 AETHER lazy exports
+    "SpeculativePairRunner": (".core.spec_runner", "SpeculativePairRunner"),
+    "classify_model_family": (".core.universal_loader", "classify_model_family"),
 }
 
 
@@ -382,4 +385,7 @@ __all__ = [
     "compute_effective_bandwidth_report",
     "resolve_native_model_source",
     "ResolvedModelSource",
+    # v54.0 AETHER exports
+    "SpeculativePairRunner",
+    "classify_model_family",
 ]

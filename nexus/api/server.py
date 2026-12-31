@@ -1,4 +1,4 @@
-"""NEXUS v44.0 SINGULARITY — Production Universal FastAPI Server.
+"""NEXUS v54.0 AETHER — Production Universal FastAPI Server.
 
 OpenAI- and Anthropic-compatible inference server with true token-by-token async
 streaming, JSON idle heartbeats, client-disconnect cancellation, tool calling,
@@ -18,6 +18,7 @@ import inspect
 import json
 import math
 import os
+import struct
 import threading
 import time
 import uuid
@@ -73,9 +74,12 @@ _NATIVE_STREAM_TELEMETRY_SPEC: tuple[tuple[str, str, str, str], ...] = (
     ("tokens_skipped_total", "nexus_prefix_tokens_skipped_total", "counter", "Total prompt tokens skipped via Instant Pre-Thinking Recall."),
 )
 _NATIVE_STREAM_SUBDICTS: tuple[str, ...] = (
+    "gpu_stats_v3",
     "gpu_stats_v2",
     "gpu_stats",
     "gpu",
+    "resident_graph",
+    "spec_runner",
     "native_streaming",
     "kv_stats",
     "kv",
@@ -83,6 +87,181 @@ _NATIVE_STREAM_SUBDICTS: tuple[str, ...] = (
     "prefix_vault",
     "state_cache",
 )
+
+_V54_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
+    "gpu_resident_graph_calls": ("gpu_resident_graph_calls", "gpu_resident_graph_calls_total", "resident_graph_calls", "graph_calls"),
+    "gpu_resident_syncs_saved": ("gpu_resident_syncs_saved", "gpu_resident_syncs_saved_total", "resident_syncs_saved", "syncs_saved"),
+    "mmap_sliding_unmaps": ("mmap_sliding_unmaps", "mmap_sliding_unmaps_total", "sliding_unmaps"),
+    "spec_pair_accepted": ("spec_pair_accepted", "spec_pair_accepted_total", "accepted"),
+}
+
+_DEFAULT_MODEL_FAMILIES: tuple[str, ...] = (
+    "causal_hybrid_llm",
+    "vision_language",
+    "embedding_reranker",
+    "diffusion_image_video",
+    "audio_speech",
+    "generic_tensor_graph",
+)
+
+_MULTIMODAL_BLOCK_TYPES: frozenset[str] = frozenset(
+    {
+        "image_url",
+        "input_image",
+        "image",
+        "video_url",
+        "input_video",
+        "video",
+        "input_audio",
+        "audio",
+    }
+)
+
+
+def _is_data_uri(val: Any) -> bool:
+    if not isinstance(val, str):
+        return False
+    s = val.lstrip()
+    return s.startswith("data:") and (";" in s[:96] or "," in s[:96])
+
+
+def _messages_have_multimodal_content(messages: Sequence[Mapping[str, Any]]) -> bool:
+    for m in messages:
+        content = m.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, Mapping):
+                continue
+            ptype = str(part.get("type", "")).strip().lower()
+            if ptype in _MULTIMODAL_BLOCK_TYPES:
+                return True
+            for k in ("url", "data", "text", "image", "video", "audio"):
+                if _is_data_uri(part.get(k)):
+                    return True
+            for sub_k in ("image_url", "video_url", "input_audio", "image", "video", "audio"):
+                sub = part.get(sub_k)
+                if isinstance(sub, Mapping):
+                    if _is_data_uri(sub.get("url")) or _is_data_uri(sub.get("data")):
+                        return True
+    return False
+
+
+def _f32_round(val: float) -> float:
+    return float(struct.unpack("<f", struct.pack("<f", float(val)))[0])
+
+
+def _sha256_expand_f32(seed_bytes: bytes, dim: int) -> list[float]:
+    raw = bytearray()
+    ctr = 0
+    while len(raw) < dim:
+        raw.extend(hashlib.sha256(seed_bytes + ctr.to_bytes(4, "little")).digest())
+        ctr += 1
+    return [(float(raw[i]) - 127.5) / 127.5 for i in range(dim)]
+
+
+def _hash_embed_texts(texts: Sequence[str], *, dim: int = 64, normalize: bool = True) -> list[list[float]]:
+    out: list[list[float]] = []
+    for text in texts:
+        s = str(text)
+        raw_utf8 = s.encode("utf-8", errors="replace")
+        tokens = re.findall(r"\w+", s.lower())
+        if tokens:
+            acc = [0.0] * dim
+            counts: dict[str, int] = {}
+            for tok in tokens:
+                counts[tok] = counts.get(tok, 0) + 1
+            for tok, cnt in counts.items():
+                w = math.sqrt(float(cnt))
+                basis = _sha256_expand_f32(b"tok:" + tok.encode("utf-8", errors="replace"), dim)
+                for i in range(dim):
+                    acc[i] += w * basis[i]
+            norm_sq = sum(v * v for v in acc)
+            if norm_sq <= 1e-18:
+                acc = _sha256_expand_f32(b"txt:" + raw_utf8, dim)
+        else:
+            acc = _sha256_expand_f32(b"txt:" + raw_utf8, dim)
+        if normalize:
+            norm = math.sqrt(sum(v * v for v in acc))
+            if norm > 1e-12:
+                acc = [v / norm for v in acc]
+        out.append([_f32_round(v) for v in acc])
+    return out
+
+
+def _coerce_embedding_rows(raw: Any, expected_count: int) -> list[list[float]]:
+    if isinstance(raw, Mapping):
+        if "embeddings" in raw:
+            raw = raw["embeddings"]
+        elif "data" in raw and isinstance(raw["data"], list):
+            rows_from_data: list[list[float]] = []
+            for item in raw["data"]:
+                if isinstance(item, Mapping) and "embedding" in item:
+                    emb = item["embedding"]
+                    rows_from_data.append([_f32_round(float(x)) for x in (emb.tolist() if hasattr(emb, "tolist") else emb)])
+            if rows_from_data:
+                return rows_from_data
+    if hasattr(raw, "tolist") and callable(raw.tolist):
+        raw = raw.tolist()
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"Unsupported embeddings return type: {type(raw).__name__}")
+    if expected_count == 1 and raw and isinstance(raw[0], (int, float)):
+        return [[_f32_round(float(x)) for x in raw]]
+    rows: list[list[float]] = []
+    for row in raw:
+        if hasattr(row, "tolist") and callable(row.tolist):
+            row = row.tolist()
+        rows.append([_f32_round(float(x)) for x in row])
+    return rows
+
+
+def _encode_vec_base64_f32(vec: Sequence[float]) -> str:
+    return base64.b64encode(struct.pack(f"<{len(vec)}f", *(float(x) for x in vec))).decode("ascii")
+
+
+def _cosine_sim_f32(a: Sequence[float], b: Sequence[float]) -> float:
+    n = min(len(a), len(b))
+    if n <= 0:
+        return 0.0
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for i in range(n):
+        va = float(a[i])
+        vb = float(b[i])
+        dot += va * vb
+        na += va * va
+        nb += vb * vb
+    denom = math.sqrt(na) * math.sqrt(nb)
+    return float(dot / denom) if denom > 1e-12 else 0.0
+
+
+def _serialize_bounded_value(val: Any, max_chars: int) -> tuple[Any, bool]:
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        raw_b = bytes(val)
+        b64 = base64.b64encode(raw_b).decode("ascii")
+        if len(b64) > max_chars:
+            return {"encoding": "base64", "raw_bytes": len(raw_b), "data": b64[:max_chars]}, True
+        return {"encoding": "base64", "raw_bytes": len(raw_b), "data": b64}, False
+    if hasattr(val, "tolist") and callable(val.tolist):
+        shape = [int(s) for s in getattr(val, "shape", ())]
+        dtype_s = str(getattr(val, "dtype", ""))
+        flat_list = val.tolist()
+        txt = json.dumps(flat_list, separators=(",", ":"))
+        if len(txt) <= max_chars:
+            return {"shape": shape, "dtype": dtype_s, "data": flat_list}, False
+        try:
+            flat_1d = val.reshape(-1)
+            est_item = max(4, len(txt) // max(1, int(flat_1d.size)))
+            keep_n = max(1, min(int(flat_1d.size), max_chars // est_item))
+            preview = [float(x) if isinstance(x, (float,)) or "float" in dtype_s else x for x in flat_1d[:keep_n].tolist()]
+        except Exception:
+            preview = []
+        return {"shape": shape, "dtype": dtype_s, "data_preview": preview, "preview_count": len(preview)}, True
+    txt = json.dumps(val, default=str, separators=(",", ":"))
+    if len(txt) > max_chars:
+        return txt[:max_chars], True
+    return val, False
 
 _DEFAULT_PREFIX_VAULT_STATS: dict[str, Any] = {
     "tier0_live_hits": 0,
@@ -123,6 +302,30 @@ def _extract_native_stream_telemetry(bs: Mapping[str, Any] | None) -> dict[str, 
         if val is not None:
             try:
                 found[key] = int(val)
+            except (TypeError, ValueError):
+                pass
+    for canon_k, aliases in _V54_METRIC_ALIASES.items():
+        if canon_k in found:
+            continue
+        val = None
+        for ak in aliases:
+            if ak in bs and bs[ak] is not None:
+                val = bs[ak]
+                break
+        if val is None:
+            for sub_k in _NATIVE_STREAM_SUBDICTS:
+                sub = bs.get(sub_k)
+                if not isinstance(sub, Mapping):
+                    continue
+                for ak in aliases:
+                    if ak in sub and sub[ak] is not None:
+                        val = sub[ak]
+                        break
+                if val is not None:
+                    break
+        if val is not None:
+            try:
+                found[canon_k] = int(val)
             except (TypeError, ValueError):
                 pass
     return found
@@ -1732,6 +1935,21 @@ class OnnxInferRequest(BaseModel):
     providers: list[str] | None = None
 
 
+class EmbeddingsRequest(BaseModel):
+    input: str | list[str]
+    model: str = "nexus"
+    encoding_format: str = "float"
+    pooling: str = "mean"
+    normalize: bool = True
+
+
+class RerankRequest(BaseModel):
+    query: str
+    documents: list[str]
+    top_n: int | None = None
+    model: str = "nexus"
+
+
 # ---------------------------------------------------------------------------
 # Prefix-Stable Compaction & Reasoning Normalization Helpers
 # ---------------------------------------------------------------------------
@@ -2419,6 +2637,7 @@ def create_app(
         "first_read_tokens_saved_total": 0,
         "multimodal_ingests_total": 0,
         "multimodal_units_saved_total": 0,
+        "embeddings_requests_total": 0,
     }
     ttft_samples_s: deque[float] = deque(maxlen=512)
     itl_samples_s: deque[float] = deque(maxlen=2048)
@@ -2464,6 +2683,22 @@ def create_app(
             eff_b = int(hdr_raw) if hdr_raw is not None and str(hdr_raw).strip() else effective_first_read_tokens
         except ValueError:
             eff_b = effective_first_read_tokens
+        if _messages_have_multimodal_content(in_msgs):
+            mm_thresh = max(eff_b, int(eff_b * 1.5)) if eff_b > 0 else 1_000_000_000
+            mm_target = eff_b if eff_b > 0 else 1_000_000_000
+            new_msgs, fr_info = app.state.multimodal_ingestor.condense_multimodal_messages(
+                in_msgs,
+                threshold_tokens=mm_thresh,
+                target_tokens=mm_target,
+            )
+            counters["first_read_ingests_total"] += int(fr_info.get("condensed_count", 0))
+            counters["first_read_tokens_saved_total"] += int(fr_info.get("tokens_saved", 0))
+            dedup_cnt = int(fr_info.get("media_dedup_count", 0))
+            dedup_saved = int(fr_info.get("media_dedup_units_saved", 0))
+            if dedup_cnt > 0:
+                counters["multimodal_ingests_total"] += dedup_cnt
+                counters["multimodal_units_saved_total"] += dedup_saved
+            return new_msgs
         if eff_b <= 0:
             return in_msgs
         new_msgs, fr_info = app.state.doc_ingestor.condense_messages(
@@ -3011,6 +3246,21 @@ def create_app(
             "# HELP nexus_compact_requests_total Total /v1/compact requests handled.",
             "# TYPE nexus_compact_requests_total counter",
             f"nexus_compact_requests_total {counters['compact_requests']}",
+            "# HELP nexus_gpu_resident_graph_calls_total Total GPU resident-graph execution calls.",
+            "# TYPE nexus_gpu_resident_graph_calls_total counter",
+            f"nexus_gpu_resident_graph_calls_total {int(rt.get('gpu_resident_graph_calls', 0))}",
+            "# HELP nexus_gpu_resident_syncs_saved_total Total host-device syncs saved by GPU resident graphs.",
+            "# TYPE nexus_gpu_resident_syncs_saved_total counter",
+            f"nexus_gpu_resident_syncs_saved_total {int(rt.get('gpu_resident_syncs_saved', 0))}",
+            "# HELP nexus_mmap_sliding_unmaps_total Total sliding-window mmap unmap operations.",
+            "# TYPE nexus_mmap_sliding_unmaps_total counter",
+            f"nexus_mmap_sliding_unmaps_total {int(rt.get('mmap_sliding_unmaps', 0))}",
+            "# HELP nexus_spec_pair_accepted_total Total draft tokens accepted by SpeculativePairRunner.",
+            "# TYPE nexus_spec_pair_accepted_total counter",
+            f"nexus_spec_pair_accepted_total {int(rt.get('spec_pair_accepted', 0))}",
+            "# HELP nexus_embeddings_requests_total Total /v1/embeddings requests handled.",
+            "# TYPE nexus_embeddings_requests_total counter",
+            f"nexus_embeddings_requests_total {counters['embeddings_requests_total']}",
         ])
         nr = getattr(app.state, "nexter_runtime", None)
         if nr is not None and callable(getattr(nr, "prometheus_metrics", None)):
@@ -3489,6 +3739,434 @@ def create_app(
                 continue
             json_out[k] = v
         return json_out
+
+    async def _embed_texts_with_fallback(
+        texts: list[str],
+        *,
+        pooling: str = "mean",
+        normalize: bool = True,
+        model: str = "nexus",
+    ) -> tuple[list[list[float]], bool]:
+        be = getattr(app.state, "backend", None)
+        if be is not None and callable(getattr(be, "embed", None)):
+            fn = be.embed
+            kw = _filter_kwargs(fn, {"pooling": pooling, "normalize": normalize, "model": model})
+            if inspect.iscoroutinefunction(fn):
+                raw = await fn(texts, **kw)
+            else:
+                raw = await asyncio.to_thread(fn, texts, **kw)
+            if inspect.isawaitable(raw):
+                raw = await raw
+            return _coerce_embedding_rows(raw, len(texts)), True
+        return _hash_embed_texts(texts, dim=64, normalize=normalize), False
+
+    @app.post("/v1/embeddings")
+    async def create_embeddings(req: EmbeddingsRequest) -> Any:
+        enc_fmt = str(req.encoding_format or "float").strip().lower()
+        if enc_fmt not in ("float", "base64"):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "encoding_format must be 'float' or 'base64'.",
+                    }
+                },
+            )
+        texts = [req.input] if isinstance(req.input, str) else [str(x) for x in req.input]
+        counters["embeddings_requests_total"] += 1
+        eff_model = str(req.model or app.state.model_name or "nexus")
+        pooling = str(req.pooling or "mean").strip().lower()
+        normalize = bool(req.normalize)
+        try:
+            vectors, _used_backend = await _embed_texts_with_fallback(
+                texts,
+                pooling=pooling,
+                normalize=normalize,
+                model=eff_model,
+            )
+        except Exception as exc:
+            return JSONResponse(
+                status_code=500,
+                content={"error": {"type": "backend_error", "message": f"Embedding failed: {exc}"}},
+            )
+        data: list[dict[str, Any]] = []
+        for i, vec in enumerate(vectors):
+            emb_val: Any = _encode_vec_base64_f32(vec) if enc_fmt == "base64" else vec
+            data.append({"object": "embedding", "index": i, "embedding": emb_val})
+        n_toks = sum(max(1, len(t.split())) if t.strip() else 0 for t in texts)
+        return {
+            "object": "list",
+            "data": data,
+            "model": eff_model,
+            "usage": {"prompt_tokens": n_toks, "total_tokens": n_toks},
+        }
+
+    @app.post("/v1/rerank")
+    async def create_rerank(req: RerankRequest) -> Any:
+        if req.top_n is not None and int(req.top_n) < 0:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "top_n must be >= 0 when specified.",
+                    }
+                },
+            )
+        eff_model = str(req.model or app.state.model_name or "nexus")
+        docs = [str(d) for d in req.documents]
+        if not docs:
+            return {"model": eff_model, "results": []}
+        be = getattr(app.state, "backend", None)
+        if be is not None and callable(getattr(be, "rerank", None)):
+            fn = be.rerank
+            kw = _filter_kwargs(fn, {"top_n": req.top_n, "model": eff_model})
+            try:
+                if inspect.iscoroutinefunction(fn):
+                    raw = await fn(req.query, docs, **kw)
+                else:
+                    raw = await asyncio.to_thread(fn, req.query, docs, **kw)
+                if inspect.isawaitable(raw):
+                    raw = await raw
+            except Exception as exc:
+                return JSONResponse(
+                    status_code=500,
+                    content={"error": {"type": "backend_error", "message": f"Rerank failed: {exc}"}},
+                )
+            if isinstance(raw, Mapping) and "results" in raw:
+                out_res = dict(raw)
+                out_res.setdefault("model", eff_model)
+                return out_res
+            results_list: list[dict[str, Any]] = []
+            for item in (raw or []):
+                if isinstance(item, Mapping):
+                    idx = int(item.get("index", 0))
+                    score = float(item.get("relevance_score", item.get("score", 0.0)))
+                    doc_field = item.get("document")
+                    if isinstance(doc_field, Mapping):
+                        doc_obj = dict(doc_field)
+                    elif doc_field is not None:
+                        doc_obj = {"text": str(doc_field)}
+                    else:
+                        doc_obj = {"text": docs[idx] if 0 <= idx < len(docs) else ""}
+                    results_list.append({"index": idx, "relevance_score": score, "document": doc_obj})
+                elif isinstance(item, (tuple, list)) and len(item) >= 2:
+                    idx = int(item[0])
+                    score = float(item[1])
+                    results_list.append({
+                        "index": idx,
+                        "relevance_score": score,
+                        "document": {"text": docs[idx] if 0 <= idx < len(docs) else ""},
+                    })
+            return {"model": eff_model, "results": results_list}
+
+        try:
+            vectors, _used_backend = await _embed_texts_with_fallback(
+                [str(req.query), *docs],
+                pooling="mean",
+                normalize=True,
+                model=eff_model,
+            )
+        except Exception as exc:
+            return JSONResponse(
+                status_code=500,
+                content={"error": {"type": "backend_error", "message": f"Rerank embedding failed: {exc}"}},
+            )
+        q_vec = vectors[0]
+        scored = [
+            (orig_idx, _cosine_sim_f32(q_vec, vectors[orig_idx + 1]), doc)
+            for orig_idx, doc in enumerate(docs)
+        ]
+        scored.sort(key=lambda item: (-item[1], item[0]))
+        if req.top_n is not None:
+            scored = scored[: int(req.top_n)]
+        return {
+            "model": eff_model,
+            "results": [
+                {
+                    "index": int(orig_idx),
+                    "relevance_score": float(score),
+                    "document": {"text": doc},
+                }
+                for orig_idx, score, doc in scored
+            ],
+        }
+
+    @app.post("/v1/nexus/multimodal/recall")
+    async def nexus_multimodal_recall(request: Request) -> Any:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"ok": False, "error": {"type": "invalid_request_error", "message": "Invalid JSON body."}})
+        if not isinstance(body, Mapping) or not str(body.get("artifact_id") or "").strip():
+            return JSONResponse(status_code=400, content={"ok": False, "error": {"type": "invalid_request_error", "message": "Provide non-empty string field 'artifact_id'."}})
+        aid = str(body["artifact_id"]).strip()
+        query = body.get("query")
+        start_line = body.get("start_line")
+        end_line = body.get("end_line")
+        region = body.get("region")
+        frame_range = body.get("frame_range")
+        time_range = body.get("time_range")
+        max_chars = max(64, int(body.get("max_chars", 4000) or 4000))
+
+        mm = app.state.multimodal_ingestor
+        dm = mm.doc_ingestor.doc_memory
+
+        media_modality: str | None = None
+        media_meta: dict[str, Any] = {}
+        with mm._lock:
+            entry = mm._artifacts.get(aid)
+            if entry is not None:
+                media_modality = str(entry[0])
+                media_meta = dict(entry[2]) if isinstance(entry[2], Mapping) else {}
+
+        if media_modality is None:
+            with dm._lock:
+                has_doc = aid in dm._docs
+            if not has_doc:
+                return JSONResponse(
+                    status_code=404,
+                    content={"ok": False, "error": {"type": "not_found", "message": f"Unknown artifact_id: {aid}"}},
+                )
+            if query is not None and str(query).strip():
+                q_str = str(query).strip()
+                raw_hits = dm.recall(q_str, top_k=16)
+                doc_hits = [h for h in raw_hits if h.get("doc_id") == aid]
+                joined = "\n\n".join(str(h.get("text", "")) for h in doc_hits)
+                truncated = len(joined) > max_chars
+                content_out = joined[:max_chars] if truncated else joined
+                return {
+                    "ok": True,
+                    "artifact_id": aid,
+                    "modality": "text",
+                    "query": q_str,
+                    "content": content_out,
+                    "hits": doc_hits,
+                    "truncated": truncated,
+                    "metadata": {"match_count": len(doc_hits), "max_chars": max_chars},
+                }
+            s_line = max(1, int(start_line)) if start_line is not None else 1
+            e_line = int(end_line) if end_line is not None else None
+            txt = dm.get_lines(aid, start_line=s_line, end_line=e_line)
+            truncated = len(txt) > max_chars
+            return {
+                "ok": True,
+                "artifact_id": aid,
+                "modality": "text",
+                "content": (txt[:max_chars] if truncated else txt),
+                "truncated": truncated,
+                "metadata": {"start_line": s_line, "end_line": e_line, "max_chars": max_chars},
+            }
+
+        try:
+            if media_modality == "image":
+                if isinstance(region, Mapping):
+                    payload = mm.recall_image_crop(
+                        aid,
+                        y0=int(region.get("y0", 0) or 0),
+                        y1=(int(region["y1"]) if region.get("y1") is not None else None),
+                        x0=int(region.get("x0", 0) or 0),
+                        x1=(int(region["x1"]) if region.get("x1") is not None else None),
+                    )
+                elif isinstance(region, (list, tuple)) and len(region) >= 2:
+                    y0 = int(region[0])
+                    y1 = int(region[1]) if region[1] is not None else None
+                    x0 = int(region[2]) if len(region) >= 3 and region[2] is not None else 0
+                    x1 = int(region[3]) if len(region) >= 4 and region[3] is not None else None
+                    payload = mm.recall_image_crop(aid, y0=y0, y1=y1, x0=x0, x1=x1)
+                else:
+                    payload = mm.recall_artifact(aid)
+                ser, trunc = _serialize_bounded_value(payload, max_chars)
+                return {
+                    "ok": True,
+                    "artifact_id": aid,
+                    "modality": "image",
+                    "content": ser,
+                    "truncated": trunc,
+                    "metadata": {**media_meta, "region": region, "max_chars": max_chars},
+                }
+
+            if media_modality == "video":
+                total_frames = int(media_meta.get("num_frames", 0) or 0)
+                if isinstance(frame_range, (list, tuple)) and len(frame_range) >= 1:
+                    f0 = max(0, int(frame_range[0]))
+                    if len(frame_range) >= 2 and frame_range[1] is not None:
+                        f1_raw = int(frame_range[1])
+                        f1 = (f0 + 1) if f1_raw == f0 else f1_raw
+                    else:
+                        f1 = f0 + 1
+                    f1 = min(total_frames, f1) if total_frames > 0 else f1
+                    frames_out: list[Any] = []
+                    indices_out: list[int] = []
+                    for fi in range(f0, max(f0, f1)):
+                        fr = mm.recall_video_frame(aid, fi)
+                        if fr is not None:
+                            frames_out.append(fr.tolist() if hasattr(fr, "tolist") else fr)
+                            indices_out.append(fi)
+                    ser, trunc = _serialize_bounded_value(frames_out, max_chars)
+                    return {
+                        "ok": True,
+                        "artifact_id": aid,
+                        "modality": "video",
+                        "content": ser,
+                        "truncated": trunc,
+                        "metadata": {**media_meta, "frame_indices": indices_out, "max_chars": max_chars},
+                    }
+                payload = mm.recall_artifact(aid)
+                ser, trunc = _serialize_bounded_value(payload, max_chars)
+                return {
+                    "ok": True,
+                    "artifact_id": aid,
+                    "modality": "video",
+                    "content": ser,
+                    "truncated": trunc,
+                    "metadata": {**media_meta, "max_chars": max_chars},
+                }
+
+            if media_modality == "audio":
+                if isinstance(time_range, (list, tuple)) and len(time_range) >= 1:
+                    t0 = float(time_range[0] or 0.0)
+                    t1 = float(time_range[1]) if len(time_range) >= 2 and time_range[1] is not None else None
+                    payload = mm.recall_audio_segment(aid, start_s=t0, end_s=t1)
+                else:
+                    payload = mm.recall_artifact(aid)
+                ser, trunc = _serialize_bounded_value(payload, max_chars)
+                return {
+                    "ok": True,
+                    "artifact_id": aid,
+                    "modality": "audio",
+                    "content": ser,
+                    "truncated": trunc,
+                    "metadata": {**media_meta, "time_range": time_range, "max_chars": max_chars},
+                }
+
+            payload = mm.recall_artifact(aid)
+            ser, trunc = _serialize_bounded_value(payload, max_chars)
+            return {
+                "ok": True,
+                "artifact_id": aid,
+                "modality": media_modality,
+                "content": ser,
+                "truncated": trunc,
+                "metadata": {**media_meta, "max_chars": max_chars},
+            }
+        except (ValueError, TypeError) as exc:
+            return JSONResponse(status_code=400, content={"ok": False, "error": {"type": "invalid_request_error", "message": str(exc)}})
+
+    @app.get("/v1/nexus/capabilities")
+    async def nexus_capabilities() -> dict[str, Any]:
+        try:
+            from ..core.universal_loader import MODEL_FAMILIES
+
+            model_families = list(MODEL_FAMILIES)
+        except Exception:
+            model_families = list(_DEFAULT_MODEL_FAMILIES)
+
+        bs: dict[str, Any] = {}
+        be = getattr(app.state, "backend", None)
+        if be is not None and callable(getattr(be, "stats", None)):
+            try:
+                raw_bs = be.stats()
+                if isinstance(raw_bs, Mapping):
+                    bs = dict(raw_bs)
+            except Exception:
+                bs = {}
+
+        tel = _extract_native_stream_telemetry(bs)
+        raw_tier = bs.get("gpu_hook_tier")
+        if isinstance(raw_tier, str) and raw_tier.strip():
+            gpu_hook_tier = raw_tier.strip().lower()
+        elif bs.get("gpu_v3_attached") or int(bs.get("gpu_hooks_version", 0) or 0) >= 3:
+            gpu_hook_tier = "v3"
+        elif bs.get("gpu_v2_attached") or int(bs.get("gpu_hooks_version", 0) or 0) == 2:
+            gpu_hook_tier = "v2"
+        elif bs.get("gpu_v1_attached") or int(bs.get("gpu_hooks_version", 0) or 0) == 1:
+            gpu_hook_tier = "v1"
+        else:
+            gpu_hook_tier = "cpu"
+
+        rg_raw = bs.get("resident_graph")
+        if isinstance(rg_raw, Mapping):
+            resident_graph = dict(rg_raw)
+        else:
+            resident_graph = {
+                "enabled": gpu_hook_tier == "v3",
+                "calls_total": int(tel.get("gpu_resident_graph_calls", 0)),
+                "syncs_saved_total": int(tel.get("gpu_resident_syncs_saved", 0)),
+                "mmap_sliding_unmaps_total": int(tel.get("mmap_sliding_unmaps", 0)),
+            }
+
+        sr_raw = bs.get("spec_runner")
+        if isinstance(sr_raw, Mapping):
+            spec_runner_info = dict(sr_raw)
+        else:
+            spec_runner_info = {
+                "available": True,
+                "class": "SpeculativePairRunner",
+                "kl_mode": "EXACT_ZERO",
+                "modes": ["paired_draft_target", "self_ngram"],
+                "accepted_total": int(tel.get("spec_pair_accepted", 0)),
+            }
+
+        return {
+            "version": __version__,
+            "codename": CODENAME,
+            "version_label": VERSION_LABEL,
+            "model_families": model_families,
+            "supported_formats": [".gguf", ".safetensors", ".pt", ".pth", ".onnx", ".npz"],
+            "native_dtypes": {
+                "direct": ["F16", "BF16", "F32"],
+                "quantized_families": [
+                    "Q2_K",
+                    "Q3_K",
+                    "Q4_0",
+                    "Q4_K",
+                    "Q5_K",
+                    "Q6_K",
+                    "Q8_0",
+                    "IQ1_S",
+                    "IQ2_XXS",
+                    "IQ2_XS",
+                    "IQ2_S",
+                    "IQ3_S",
+                    "IQ4_NL",
+                    "IQ4_XS",
+                    "NXQ2_H",
+                    "NXQ4_H",
+                    "NXQ2_E8",
+                    "NXQ_MIX",
+                ],
+            },
+            "gpu_hook_tier": gpu_hook_tier,
+            "resident_graph": resident_graph,
+            "spec_runner": spec_runner_info,
+            "endpoints": [
+                "/health",
+                "/metrics",
+                "/v1/models",
+                "/v1/chat/completions",
+                "/v1/messages",
+                "/v1/responses",
+                "/v1/embeddings",
+                "/v1/rerank",
+                "/v1/compact",
+                "/v1/images/generations",
+                "/v1/audio/transcriptions",
+                "/v1/video/analyze",
+                "/v1/onnx/infer",
+                "/v1/nexus/stats",
+                "/v1/nexus/capabilities",
+                "/v1/nexus/bandwidth/report",
+                "/v1/nexus/documents/ingest",
+                "/v1/nexus/documents/recall",
+                "/v1/nexus/documents/stats",
+                "/v1/nexus/multimodal/ingest",
+                "/v1/nexus/multimodal/recall",
+                "/v1/nexus/prefix/warm",
+                "/v1/nexus/prefix/stats",
+            ],
+        }
 
     @app.get("/v1/nexus/bandwidth/report")
     async def nexus_bandwidth_report() -> dict[str, Any]:

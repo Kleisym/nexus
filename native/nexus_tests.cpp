@@ -10441,6 +10441,219 @@ static int test_v53_hyperion() {
     return 0;
 }
 
+static int test_v54_aether() {
+    auto sm_next = [](uint64_t& st) -> uint64_t {
+        st += 0x9E3779B97F4A7C15ull;
+        uint64_t z = st;
+        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31u);
+    };
+    auto sm_gauss = [&](uint64_t& st, float std_dev) -> float {
+        const double u1 = (std::max)((static_cast<double>(sm_next(st) >> 11u) + 0.5) * (1.0 / 9007199254740992.0), 1e-12);
+        const double u2 = (static_cast<double>(sm_next(st) >> 11u) + 0.5) * (1.0 / 9007199254740992.0);
+        return static_cast<float>(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.28318530717958647692 * u2) * std_dev);
+    };
+    auto fp16_ref_to_f32 = [](uint16_t h) -> float {
+        const uint32_t sign = (static_cast<uint32_t>(h) >> 15) & 1u;
+        uint32_t exp = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+        uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
+        uint32_t bits = 0u;
+        if (exp == 0u) {
+            if (mant == 0u) {
+                bits = sign << 31;
+            } else {
+                uint32_t e32 = 127u - 14u;
+                while ((mant & 0x0400u) == 0u) {
+                    mant <<= 1;
+                    --e32;
+                }
+                mant &= 0x03FFu;
+                bits = (sign << 31) | (e32 << 23) | (mant << 13);
+            }
+        } else if (exp == 31u) {
+            bits = (sign << 31) | 0x7F800000u | (mant << 13);
+        } else {
+            bits = (sign << 31) | ((exp + (127u - 15u)) << 23) | (mant << 13);
+        }
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(float));
+        return f;
+    };
+    auto f32_to_fp16_ref = [](float v) -> uint16_t {
+        uint32_t u = 0u;
+        std::memcpy(&u, &v, sizeof(float));
+        const uint32_t sign = (u >> 16) & 0x8000u;
+        const uint32_t abs_u = u & 0x7FFFFFFFu;
+        if (abs_u >= 0x47800000u) {
+            if (abs_u > 0x7F800000u) {
+                return static_cast<uint16_t>(sign | 0x7E00u | ((abs_u >> 13) & 0x01FFu));
+            }
+            return static_cast<uint16_t>(sign | 0x7C00u);
+        }
+        if (abs_u < 0x38800000u) {
+            if (abs_u < 0x33000000u) {
+                return static_cast<uint16_t>(sign);
+            }
+            const uint32_t shift = 126u - (abs_u >> 23);
+            uint32_t mant = (abs_u & 0x007FFFFFu) | 0x00800000u;
+            const uint32_t half_lsb = 1u << (shift - 1u);
+            const uint32_t lsb = (mant >> shift) & 1u;
+            mant = (mant + half_lsb - 1u + lsb) >> shift;
+            return static_cast<uint16_t>(sign | mant);
+        }
+        const uint32_t mant_raw = abs_u & 0x007FFFFFu;
+        const uint32_t lsb = (mant_raw >> 13) & 1u;
+        const uint32_t rounded = (abs_u - (112u << 23)) + 0x0FFFu + lsb;
+        return static_cast<uint16_t>(sign | (rounded >> 13));
+    };
+    auto bf16_ref_to_f32 = [](uint16_t b) -> float {
+        const uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, sizeof(float));
+        return f;
+    };
+    auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        const size_t n = (std::min)(a.size(), b.size());
+        float md = 0.0f;
+        for (size_t i = 0u; i < n; ++i) {
+            const float d = std::fabs(a[i] - b[i]);
+            if (d > md) md = d;
+        }
+        return md;
+    };
+    auto l2_rel_err = [](const std::vector<float>& ref, const std::vector<float>& got) -> double {
+        double num = 0.0, den = 0.0;
+        const size_t n = (std::min)(ref.size(), got.size());
+        for (size_t i = 0u; i < n; ++i) {
+            const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+            num += d * d;
+            den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+        }
+        return std::sqrt(num) / (std::max)(1e-6, std::sqrt(den));
+    };
+    auto all_finite = [](const std::vector<float>& v) -> bool {
+        for (float x : v) if (!std::isfinite(x)) return false;
+        return true;
+    };
+
+    uint64_t rng = 0x5635344145544852ull;
+
+    // 1. bridge_gemm_raw_bf16_f32 & bridge_gemm_raw_f16_f32 MR=8 AVX2 + odd tails via public bridge API
+    {
+        const uint32_t shapes[2][2] = {{19u, 37u}, {259u, 269u}};
+        const uint32_t Ms[7] = {1u, 3u, 7u, 8u, 13u, 16u, 25u};
+        for (int si = 0; si < 2; ++si) {
+            const uint32_t R = shapes[si][0];
+            const uint32_t C = shapes[si][1];
+            std::vector<uint16_t> w_bf16(static_cast<size_t>(R) * C);
+            std::vector<float> w_bf16_f32(static_cast<size_t>(R) * C);
+            std::vector<uint16_t> w_f16(static_cast<size_t>(R) * C);
+            std::vector<float> w_f16_f32(static_cast<size_t>(R) * C);
+            std::vector<float> x25(static_cast<size_t>(25u) * C);
+            for (size_t i = 0u; i < w_bf16.size(); ++i) {
+                const float v = sm_gauss(rng, 0.04f);
+                w_bf16[i] = f32_to_bf16(v);
+                w_bf16_f32[i] = bf16_ref_to_f32(w_bf16[i]);
+                w_f16[i] = f32_to_fp16_ref(v);
+                w_f16_f32[i] = fp16_ref_to_f32(w_f16[i]);
+            }
+            for (auto& v : x25) v = sm_gauss(rng, 0.5f);
+
+            for (uint32_t M : Ms) {
+                std::vector<float> y_ref_bf(static_cast<size_t>(M) * R);
+                std::vector<float> y_got_bf(static_cast<size_t>(M) * R);
+                ref_gemm_f32(w_bf16_f32.data(), R, C, x25.data(), y_ref_bf.data(), M);
+                const int32_t brc_bf = nexus_ggml_try_mul_mat_f32(
+                    NEXUS_GGML_TYPE_BF16, w_bf16.data(), R, C, x25.data(), M, y_got_bf.data());
+                const float err_bf = max_diff(y_ref_bf, y_got_bf);
+                const double cos_bf = cosine_sim(y_ref_bf, y_got_bf);
+                if (brc_bf != 1 || !all_finite(y_got_bf) || err_bf >= 1e-4f || cos_bf <= 0.999999) {
+                    std::printf("FAIL v54 BF16 MR=8 bridge R=%u C=%u M=%u rc=%d err=%g cos=%.8f\n",
+                                R, C, M, brc_bf, err_bf, cos_bf);
+                    return 1;
+                }
+
+                std::vector<float> y_ref_f16(static_cast<size_t>(M) * R);
+                std::vector<float> y_got_f16(static_cast<size_t>(M) * R);
+                ref_gemm_f32(w_f16_f32.data(), R, C, x25.data(), y_ref_f16.data(), M);
+                const int32_t brc_f16 = nexus_ggml_try_mul_mat_f32(
+                    NEXUS_GGML_TYPE_F16, w_f16.data(), R, C, x25.data(), M, y_got_f16.data());
+                const float err_f16 = max_diff(y_ref_f16, y_got_f16);
+                const double cos_f16 = cosine_sim(y_ref_f16, y_got_f16);
+                if (brc_f16 != 1 || !all_finite(y_got_f16) || err_f16 >= 1e-4f || cos_f16 <= 0.999999) {
+                    std::printf("FAIL v54 F16 MR=8 bridge R=%u C=%u M=%u rc=%d err=%g cos=%.8f\n",
+                                R, C, M, brc_f16, err_f16, cos_f16);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    // 2. NEXUS_QTYPE_IQ1_M (29) geometry (56 B / 256 elems) + pack/dequant/GEMM parity (M=1,4,9)
+    {
+        if (NEXUS_QTYPE_IQ1_M != 29) {
+            std::printf("FAIL v54 NEXUS_QTYPE_IQ1_M != 29 (got %d)\n", static_cast<int>(NEXUS_QTYPE_IQ1_M));
+            return 1;
+        }
+        for (uint32_t C : {256u, 512u, 1024u}) {
+            const uint64_t nb = static_cast<uint64_t>(C / 256u);
+            if (nexus_quant_row_bytes(NEXUS_QTYPE_IQ1_M, C) != nb * 56ull ||
+                nexus_quant_mat_bytes(NEXUS_QTYPE_IQ1_M, 7u, C) != static_cast<size_t>(7ull * nb * 56ull)) {
+                std::printf("FAIL v54 IQ1_M geometry mismatch C=%u\n", C);
+                return 1;
+            }
+        }
+        if (nexus_quant_row_bytes(NEXUS_QTYPE_IQ1_M, 128u) != 0ull) {
+            std::printf("FAIL v54 IQ1_M accepted unaligned C=128\n");
+            return 1;
+        }
+
+        const uint32_t qshapes[2][2] = {{64u, 512u}, {37u, 256u}};
+        for (int si = 0; si < 2; ++si) {
+            const uint32_t R = qshapes[si][0];
+            const uint32_t C = qshapes[si][1];
+            std::vector<float> w_f32(static_cast<size_t>(R) * C);
+            std::vector<float> x9(static_cast<size_t>(9u) * C);
+            for (auto& v : w_f32) v = sm_gauss(rng, 0.05f);
+            for (auto& v : x9) v = sm_gauss(rng, 0.5f);
+
+            const size_t nbytes = nexus_quant_mat_bytes(NEXUS_QTYPE_IQ1_M, R, C);
+            std::vector<uint8_t> w_q(nbytes, 0u);
+            std::vector<float> w_dq(static_cast<size_t>(R) * C, 0.0f);
+            if (nexus_quant_pack_f32(NEXUS_QTYPE_IQ1_M, w_f32.data(), R, C, w_q.data()) != 0 ||
+                nexus_quant_dequant_f32(NEXUS_QTYPE_IQ1_M, w_q.data(), R, C, w_dq.data()) != 0 ||
+                !all_finite(w_dq)) {
+                std::printf("FAIL v54 IQ1_M pack/dequant R=%u C=%u\n", R, C);
+                return 1;
+            }
+            if (nexus_quant_pack_f32(NEXUS_QTYPE_IQ1_M, w_f32.data(), 4u, 128u, w_q.data()) == 0) {
+                std::printf("FAIL v54 IQ1_M unaligned K pack accepted\n");
+                return 1;
+            }
+            for (uint32_t M : {1u, 4u, 9u}) {
+                std::vector<float> y_ref(static_cast<size_t>(M) * R, 0.0f);
+                std::vector<float> y_q(static_cast<size_t>(M) * R, 0.0f);
+                ref_gemm_f32(w_dq.data(), R, C, x9.data(), y_ref.data(), M);
+                if (nexus_quant_gemm_f32(NEXUS_QTYPE_IQ1_M, w_q.data(), R, C, x9.data(), y_q.data(), M) != 0) {
+                    std::printf("FAIL v54 IQ1_M gemm R=%u C=%u M=%u\n", R, C, M);
+                    return 1;
+                }
+                const double rel = l2_rel_err(y_ref, y_q);
+                const double cos = cosine_sim(y_ref, y_q);
+                if (!all_finite(y_q) || rel >= 1e-2 || cos < 0.999) {
+                    std::printf("FAIL v54 IQ1_M gemm parity R=%u C=%u M=%u rel=%.5f cos=%.6f\n",
+                                R, C, M, rel, cos);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    std::printf("[PASS] v54 AETHER (BF16/F16 MR=8 AVX2+tails M=1,3,7,8,13,16,25 + IQ1_M 56B/256 pack/dequant/GEMM M=1,4,9)\n");
+    return 0;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("NEXUS v49.0 SOVEREIGN Native Test Suite\n");
@@ -10490,6 +10703,7 @@ int main() {
     if (test_v51_infinity() != 0) return 1;
     if (test_v52_omniversal() != 0) return 1;
     if (test_v53_hyperion() != 0) return 1;
+    if (test_v54_aether() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");
