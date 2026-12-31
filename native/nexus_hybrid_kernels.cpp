@@ -410,6 +410,8 @@ inline bool ple_type_geom(uint32_t gtype, uint32_t& blk_elems, uint32_t& blk_byt
         case 1u:  blk_elems = 1u;   blk_bytes = 2u;   return true; // F16
         case 2u:  blk_elems = 32u;  blk_bytes = 18u;  return true; // Q4_0
         case 8u:  blk_elems = 32u;  blk_bytes = 34u;  return true; // Q8_0
+        case 10u: blk_elems = 256u; blk_bytes = 84u;  return true; // Q2_K
+        case 11u: blk_elems = 256u; blk_bytes = 110u; return true; // Q3_K
         case 12u: blk_elems = 256u; blk_bytes = 144u; return true; // Q4_K
         case 13u: blk_elems = 256u; blk_bytes = 176u; return true; // Q5_K
         case 14u: blk_elems = 256u; blk_bytes = 210u; return true; // Q6_K
@@ -438,6 +440,8 @@ inline uint64_t weight_view_row_bytes_hybrid(int32_t qtype, uint32_t cols) noexc
             return ((cols % 32u) == 0u) ? (static_cast<uint64_t>(cols / 32u) * 18ull) : 0ull;
         case NEXUS_QTYPE_Q4_0:
         case NEXUS_QTYPE_Q8_0:
+        case NEXUS_QTYPE_Q2_K:
+        case NEXUS_QTYPE_Q3_K:
         case NEXUS_QTYPE_Q4_K:
         case NEXUS_QTYPE_Q5_K:
         case NEXUS_QTYPE_Q6_K:
@@ -504,6 +508,8 @@ inline int32_t apply_weight_view_hybrid_f32(
                 static_cast<const uint8_t*>(w.data), w.rows, w.cols, x_f32, M, 0, w.outliers_or_null, nullptr, out_f32);
         case NEXUS_QTYPE_Q4_0:
         case NEXUS_QTYPE_Q8_0:
+        case NEXUS_QTYPE_Q2_K:
+        case NEXUS_QTYPE_Q3_K:
         case NEXUS_QTYPE_Q4_K:
         case NEXUS_QTYPE_Q5_K:
         case NEXUS_QTYPE_Q6_K:

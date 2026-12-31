@@ -21,9 +21,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -1260,6 +1261,290 @@ class DegenerationGuard:
         }
 
 
+# ---------------------------------------------------------------------------
+# Cross-Turn Tool Loop Breaker, CJK Bleed Check & Streaming Token Sanitizer
+# ---------------------------------------------------------------------------
+_CJK_IDEOGRAPH_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_LOOP_TOKEN_RE = re.compile(r"[a-z0-9_]+")
+
+_GUARD_SPECIAL_TOKENS: tuple[str, ...] = (
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|audio_start|>",
+    "<|audio_end|>",
+    "<|image_pad|>",
+    "<|video_pad|>",
+    "<|audio_pad|>",
+    "<|eot_id|>",
+    "<|begin_of_text|>",
+    "<|end_of_text|>",
+)
+
+_GUARD_BLOCK_TAGS: tuple[tuple[str, str], ...] = (
+    ("<tool_call>", "</tool_call>"),
+    ("<think>", "</think>"),
+    ("<atem:function_calls>", "</atem:function_calls>"),
+    ("<function_calls>", "</function_calls>"),
+)
+
+
+def _canonicalize_tool_call(name: str, raw_args: Any) -> tuple[str, str, frozenset[str]]:
+    parsed: Any = raw_args
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if stripped:
+            try:
+                parsed = json.loads(stripped)
+            except Exception:
+                parsed = stripped
+        else:
+            parsed = {}
+    elif raw_args is None:
+        parsed = {}
+    canon_args = json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    sig = f"{name}\x00{canon_args}"
+    tokens = frozenset(_LOOP_TOKEN_RE.findall(canon_args.lower()))
+    return name, sig, tokens
+
+
+def _extract_message_tool_calls(msg: Mapping[str, Any]) -> list[tuple[str, str, frozenset[str]]]:
+    extracted: list[tuple[str, str, frozenset[str]]] = []
+    raw_tcs = msg.get("tool_calls")
+    if isinstance(raw_tcs, Sequence) and not isinstance(raw_tcs, (str, bytes)):
+        for tc in raw_tcs:
+            if not isinstance(tc, Mapping):
+                continue
+            fn = tc.get("function")
+            if isinstance(fn, Mapping):
+                name = str(fn.get("name") or "").strip()
+                args = fn.get("arguments")
+            else:
+                name = str(tc.get("name") or "").strip()
+                args = tc.get("arguments", tc.get("input"))
+            if name:
+                extracted.append(_canonicalize_tool_call(name, args))
+
+    content = msg.get("content")
+    if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
+        for block in content:
+            if isinstance(block, Mapping) and block.get("type") == "tool_use":
+                name = str(block.get("name") or "").strip()
+                args = block.get("input", block.get("arguments"))
+                if name:
+                    extracted.append(_canonicalize_tool_call(name, args))
+    return extracted
+
+
+def _jaccard_similarity(a: frozenset[str], b: frozenset[str]) -> float:
+    if not a and not b:
+        return 1.0
+    union = len(a | b)
+    return float(len(a & b)) / float(union) if union else 0.0
+
+
+def detect_cross_turn_tool_loop(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    exact_streak: int = 2,
+    similar_streak: int = 3,
+    jaccard_threshold: float = 0.55,
+) -> dict[str, Any] | None:
+    """Detect repeated identical or near-identical trailing assistant tool calls."""
+    trailing_rev: list[tuple[str, str, frozenset[str]]] = []
+    for msg in reversed(messages):
+        if not isinstance(msg, Mapping):
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        if role == "user":
+            break
+        if role in ("tool", "system"):
+            continue
+        if role == "assistant":
+            calls = _extract_message_tool_calls(msg)
+            if not calls:
+                break
+            trailing_rev.extend(reversed(calls))
+        else:
+            break
+
+    if not trailing_rev:
+        return None
+
+    last_name, last_sig, last_tokens = trailing_rev[0]
+    exact_count = 0
+    for name, sig, _toks in trailing_rev:
+        if name == last_name and sig == last_sig:
+            exact_count += 1
+        else:
+            break
+    if exact_count >= max(1, int(exact_streak)):
+        return {
+            "detected": True,
+            "tool": last_name,
+            "streak": exact_count,
+            "reason": "exact",
+        }
+
+    threshold = float(jaccard_threshold)
+    similar_count = 0
+    for name, _sig, toks in trailing_rev:
+        if name == last_name and _jaccard_similarity(toks, last_tokens) >= threshold:
+            similar_count += 1
+        else:
+            break
+    if similar_count >= max(1, int(similar_streak)):
+        return {
+            "detected": True,
+            "tool": last_name,
+            "streak": similar_count,
+            "reason": "similar",
+        }
+    return None
+
+
+def apply_cross_turn_loop_breaker(
+    messages: list[dict[str, Any]],
+    loop_info: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """Prefix-safely append a loop-breaking directive to a shallow copy of the last message."""
+    floors: dict[str, float] = {
+        "temperature_floor": 0.55,
+        "dry_multiplier_floor": 0.85,
+        "presence_penalty_floor": 0.35,
+    }
+    if not messages:
+        return [], floors
+
+    tool = str(loop_info.get("tool") or "unknown")
+    streak = int(loop_info.get("streak") or 2)
+    reason = str(loop_info.get("reason") or "repeat")
+    directive = (
+        f"[LOOP-BREAKER] Detected {streak} consecutive {reason} calls to tool '{tool}'. "
+        "Do not repeat the same call; inspect prior outputs and choose a different strategy "
+        "or arguments, or answer directly."
+    )
+
+    patched = list(messages)
+    last = dict(messages[-1])
+    content = last.get("content")
+    if content is None:
+        last["content"] = directive
+    elif isinstance(content, str):
+        last["content"] = f"{content}\n\n{directive}" if content else directive
+    elif isinstance(content, list):
+        last["content"] = list(content) + [{"type": "text", "text": directive}]
+    else:
+        last["content"] = f"{content}\n\n{directive}"
+    patched[-1] = last
+    return patched, floors
+
+
+def has_cjk_bleed(prompt_text: str, output_text: str) -> bool:
+    """Return True iff output_text contains CJK unified ideographs absent from prompt_text."""
+    if not output_text or _CJK_IDEOGRAPH_RE.search(output_text) is None:
+        return False
+    if prompt_text and _CJK_IDEOGRAPH_RE.search(prompt_text) is not None:
+        return False
+    return True
+
+
+class StreamingTokenSanitizer:
+    """Incremental string sanitizer stripping special tokens and bounded unclosed tag blocks."""
+
+    def __init__(self, max_tag_buffer_chars: int = 16384) -> None:
+        self.max_tag_buffer_chars = max(16, int(max_tag_buffer_chars))
+        self._buf: str = ""
+        self._active_close: str = ""
+        self._max_prefix_len: int = max(
+            max(len(tok) for tok in _GUARD_SPECIAL_TOKENS),
+            max(len(open_tag) for open_tag, _ in _GUARD_BLOCK_TAGS),
+        )
+        self.overflow_flushes: int = 0
+
+    @staticmethod
+    def _strip_specials(text: str) -> str:
+        if not text:
+            return text
+        for tok in _GUARD_SPECIAL_TOKENS:
+            if tok in text:
+                text = text.replace(tok, "")
+        return text
+
+    def _partial_tag_cut(self, text: str) -> int:
+        lt = text.rfind("<")
+        if lt < 0:
+            return len(text)
+        tail = text[lt:]
+        if len(tail) > self._max_prefix_len:
+            return len(text)
+        for tok in _GUARD_SPECIAL_TOKENS:
+            if tok.startswith(tail) and len(tail) < len(tok):
+                return lt
+        for open_tag, _close_tag in _GUARD_BLOCK_TAGS:
+            if open_tag.startswith(tail) and len(tail) < len(open_tag):
+                return lt
+        return len(text)
+
+    def feed(self, chunk: str) -> str:
+        if chunk:
+            self._buf += chunk
+        out: list[str] = []
+
+        while self._buf:
+            if not self._active_close:
+                self._buf = self._strip_specials(self._buf)
+                best_pos = -1
+                best_open = ""
+                best_close = ""
+                for open_tag, close_tag in _GUARD_BLOCK_TAGS:
+                    pos = self._buf.find(open_tag)
+                    if pos >= 0 and (best_pos < 0 or pos < best_pos):
+                        best_pos = pos
+                        best_open = open_tag
+                        best_close = close_tag
+                if best_pos >= 0:
+                    if best_pos > 0:
+                        out.append(self._buf[:best_pos])
+                    self._buf = self._buf[best_pos + len(best_open) :]
+                    self._active_close = best_close
+                    continue
+                cut = self._partial_tag_cut(self._buf)
+                if cut > 0:
+                    out.append(self._buf[:cut])
+                    self._buf = self._buf[cut:]
+                if len(self._buf) > self.max_tag_buffer_chars:
+                    out.append(self._strip_specials(self._buf))
+                    self._buf = ""
+                    self.overflow_flushes += 1
+                break
+
+            close_pos = self._buf.find(self._active_close)
+            if close_pos >= 0:
+                self._buf = self._buf[close_pos + len(self._active_close) :]
+                self._active_close = ""
+                continue
+            if len(self._buf) > self.max_tag_buffer_chars:
+                out.append(self._strip_specials(self._buf))
+                self._buf = ""
+                self._active_close = ""
+                self.overflow_flushes += 1
+            break
+
+        return "".join(out)
+
+    def flush(self) -> str:
+        if not self._buf:
+            self._active_close = ""
+            return ""
+        rem = self._strip_specials(self._buf)
+        self._buf = ""
+        self._active_close = ""
+        return rem
+
+
 __all__ = [
     "DegenerationDetectedError",
     "DegenerationGuard",
@@ -1268,5 +1553,9 @@ __all__ = [
     "KVCacheCorruptionError",
     "NaNLogitsError",
     "NexusIntegrityError",
+    "StreamingTokenSanitizer",
+    "apply_cross_turn_loop_breaker",
+    "detect_cross_turn_tool_loop",
+    "has_cjk_bleed",
     "verify_runtime_bijection",
 ]

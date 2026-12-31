@@ -11,6 +11,7 @@
  */
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -551,6 +552,133 @@ public:
             return false;
         }
         out = val;
+        return true;
+    }
+
+    bool parse_i64(int64_t& out, std::string* err) noexcept {
+        skip_ws();
+        if (pos_ >= src_.size()) {
+            if (err) *err = "Expected JSON integer";
+            return false;
+        }
+        bool neg = false;
+        if (src_[pos_] == '-') {
+            neg = true;
+            ++pos_;
+            if (pos_ >= src_.size()) {
+                if (err) *err = "Truncated negative JSON integer";
+                return false;
+            }
+        }
+        uint64_t mag = 0u;
+        if (!parse_u64(mag, err)) return false;
+        if (neg) {
+            constexpr uint64_t kAbsMin = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1u;
+            if (mag > kAbsMin) {
+                if (err) *err = "JSON int64 underflow";
+                return false;
+            }
+            if (mag == kAbsMin) {
+                out = std::numeric_limits<int64_t>::min();
+            } else {
+                out = -static_cast<int64_t>(mag);
+            }
+        } else {
+            if (mag > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                if (err) *err = "JSON int64 overflow";
+                return false;
+            }
+            out = static_cast<int64_t>(mag);
+        }
+        return true;
+    }
+
+    bool parse_bool(bool& out, std::string* err) noexcept {
+        skip_ws();
+        if (match_literal("true")) {
+            out = true;
+            return true;
+        }
+        if (match_literal("false")) {
+            out = false;
+            return true;
+        }
+        if (err) *err = "Expected JSON boolean";
+        return false;
+    }
+
+    bool consume_null() noexcept {
+        skip_ws();
+        return match_literal("null");
+    }
+
+    bool parse_f64(double& out, std::string* err) noexcept {
+        skip_ws();
+        const size_t start = pos_;
+        if (!skip_number(err)) return false;
+        const std::string_view tok(src_.data() + start, pos_ - start);
+        size_t i = 0u;
+        bool neg = false;
+        if (i < tok.size() && tok[i] == '-') {
+            neg = true;
+            ++i;
+        }
+        double val = 0.0;
+        while (i < tok.size() && tok[i] >= '0' && tok[i] <= '9') {
+            val = val * 10.0 + static_cast<double>(tok[i] - '0');
+            ++i;
+        }
+        int64_t frac_digits = 0;
+        if (i < tok.size() && tok[i] == '.') {
+            ++i;
+            while (i < tok.size() && tok[i] >= '0' && tok[i] <= '9') {
+                if (frac_digits < 400) {
+                    val = val * 10.0 + static_cast<double>(tok[i] - '0');
+                    ++frac_digits;
+                }
+                ++i;
+            }
+        }
+        int64_t exp_val = 0;
+        if (i < tok.size() && (tok[i] == 'e' || tok[i] == 'E')) {
+            ++i;
+            bool exp_neg = false;
+            if (i < tok.size() && (tok[i] == '+' || tok[i] == '-')) {
+                exp_neg = (tok[i] == '-');
+                ++i;
+            }
+            while (i < tok.size() && tok[i] >= '0' && tok[i] <= '9') {
+                if (exp_val < 10000) {
+                    exp_val = exp_val * 10 + static_cast<int64_t>(tok[i] - '0');
+                }
+                ++i;
+            }
+            if (exp_neg) exp_val = -exp_val;
+        }
+        if (val != 0.0) {
+            int64_t net_exp = exp_val - frac_digits;
+            if (net_exp < -350) {
+                val = 0.0;
+            } else if (net_exp > 350) {
+                if (err) *err = "JSON floating-point overflow";
+                return false;
+            } else if (net_exp != 0) {
+                uint64_t abs_exp = static_cast<uint64_t>(net_exp < 0 ? -net_exp : net_exp);
+                double scale = 1.0;
+                double base = 10.0;
+                while (abs_exp > 0u) {
+                    if (abs_exp & 1u) scale *= base;
+                    abs_exp >>= 1u;
+                    if (abs_exp > 0u) base *= base;
+                }
+                val = (net_exp > 0) ? (val * scale) : (val / scale);
+            }
+        }
+        if (!std::isfinite(val)) {
+            if (err) *err = "Non-finite JSON number";
+            return false;
+        }
+        out = neg ? -val : val;
         return true;
     }
 
@@ -1271,5 +1399,180 @@ private:
     std::unordered_map<std::string, std::string> metadata_;
     uint64_t total_tensor_bytes_ = 0u;
 };
+
+struct HfConfigJson {
+    uint32_t num_hidden_layers = 0u;
+    uint32_t hidden_size = 0u;
+    uint32_t intermediate_size = 0u;
+    uint32_t num_attention_heads = 0u;
+    uint32_t num_key_value_heads = 0u;
+    uint32_t head_dim = 0u;
+    uint32_t vocab_size = 0u;
+    uint32_t max_position_embeddings = 0u;
+    uint32_t sliding_window = 0u;
+    float rms_norm_eps = 1e-6f;
+    float rope_theta = 10000.0f;
+    bool tie_word_embeddings = false;
+    bool has_tie_word_embeddings = false;
+    int32_t bos_token_id = -1;
+    int32_t eos_token_id = -1;
+    std::string hidden_act = "silu";
+    std::vector<int32_t> eos_token_ids;
+};
+
+inline bool parse_hf_config_json(const std::string& path_utf8, HfConfigJson& out) {
+    out = HfConfigJson{};
+    if (path_utf8.empty()) return false;
+
+    detail::SafetensorsFile file;
+    if (!file.open(path_utf8, nullptr)) return false;
+    const uint64_t fsz = file.file_size();
+    constexpr uint64_t kMaxConfigBytes = 64u << 20; // 64 MiB
+    if (fsz == 0u || fsz > kMaxConfigBytes) return false;
+    if (fsz > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return false;
+
+    std::string buf(static_cast<size_t>(fsz), '\0');
+    if (!file.read_at(0u, buf.data(), static_cast<size_t>(fsz), nullptr)) return false;
+    file.close();
+
+    std::string_view src(buf);
+    if (src.size() >= 3u &&
+        static_cast<uint8_t>(src[0]) == 0xEFu &&
+        static_cast<uint8_t>(src[1]) == 0xBBu &&
+        static_cast<uint8_t>(src[2]) == 0xBFu) {
+        src.remove_prefix(3u);
+    }
+
+    detail::JsonParser jp(src);
+    if (!jp.consume('{')) return false;
+    if (jp.consume('}')) {
+        jp.skip_ws();
+        return jp.at_end();
+    }
+
+    auto parse_opt_u32 = [&](uint32_t& dst) -> bool {
+        if (jp.consume_null()) return true;
+        uint64_t v = 0u;
+        if (!jp.parse_u64(v, nullptr)) return false;
+        if (v > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) return false;
+        dst = static_cast<uint32_t>(v);
+        return true;
+    };
+
+    auto parse_opt_i32 = [&](int32_t& dst) -> bool {
+        if (jp.consume_null()) return true;
+        int64_t v = 0;
+        if (!jp.parse_i64(v, nullptr)) return false;
+        if (v < static_cast<int64_t>(std::numeric_limits<int32_t>::min()) ||
+            v > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+            return false;
+        }
+        dst = static_cast<int32_t>(v);
+        return true;
+    };
+
+    auto parse_opt_f32 = [&](float& dst) -> bool {
+        if (jp.consume_null()) return true;
+        double v = 0.0;
+        if (!jp.parse_f64(v, nullptr)) return false;
+        const float fv = static_cast<float>(v);
+        if (!std::isfinite(fv)) return false;
+        dst = fv;
+        return true;
+    };
+
+    bool has_hidden_act = false;
+    std::string key;
+    for (;;) {
+        if (!jp.parse_string(key, nullptr) || !jp.consume(':')) return false;
+
+        if (key == "num_hidden_layers") {
+            if (!parse_opt_u32(out.num_hidden_layers)) return false;
+        } else if (key == "hidden_size") {
+            if (!parse_opt_u32(out.hidden_size)) return false;
+        } else if (key == "intermediate_size") {
+            if (!parse_opt_u32(out.intermediate_size)) return false;
+        } else if (key == "num_attention_heads") {
+            if (!parse_opt_u32(out.num_attention_heads)) return false;
+        } else if (key == "num_key_value_heads") {
+            if (!parse_opt_u32(out.num_key_value_heads)) return false;
+        } else if (key == "head_dim") {
+            if (!parse_opt_u32(out.head_dim)) return false;
+        } else if (key == "vocab_size") {
+            if (!parse_opt_u32(out.vocab_size)) return false;
+        } else if (key == "max_position_embeddings") {
+            if (!parse_opt_u32(out.max_position_embeddings)) return false;
+        } else if (key == "sliding_window") {
+            if (!parse_opt_u32(out.sliding_window)) return false;
+        } else if (key == "rms_norm_eps") {
+            if (!parse_opt_f32(out.rms_norm_eps)) return false;
+        } else if (key == "rope_theta") {
+            if (!parse_opt_f32(out.rope_theta)) return false;
+        } else if (key == "tie_word_embeddings") {
+            if (!jp.consume_null()) {
+                bool b = false;
+                if (!jp.parse_bool(b, nullptr)) return false;
+                out.tie_word_embeddings = b;
+                out.has_tie_word_embeddings = true;
+            }
+        } else if (key == "bos_token_id") {
+            if (!parse_opt_i32(out.bos_token_id)) return false;
+        } else if (key == "eos_token_id") {
+            out.eos_token_ids.clear();
+            out.eos_token_id = -1;
+            const char nc = jp.peek();
+            if (nc == '[') {
+                jp.consume('[');
+                if (!jp.consume(']')) {
+                    for (;;) {
+                        if (!jp.consume_null()) {
+                            int64_t ev = -1;
+                            if (!jp.parse_i64(ev, nullptr)) return false;
+                            if (ev >= 0 && ev <= static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+                                const int32_t eid = static_cast<int32_t>(ev);
+                                out.eos_token_ids.push_back(eid);
+                                if (out.eos_token_id < 0) out.eos_token_id = eid;
+                            }
+                        }
+                        if (jp.consume(',')) continue;
+                        if (jp.consume(']')) break;
+                        return false;
+                    }
+                }
+            } else if (!jp.consume_null()) {
+                int32_t eid = -1;
+                if (!parse_opt_i32(eid)) return false;
+                out.eos_token_id = eid;
+                if (eid >= 0) out.eos_token_ids.push_back(eid);
+            }
+        } else if (key == "hidden_act") {
+            if (!jp.consume_null()) {
+                std::string act;
+                if (!jp.parse_string(act, nullptr)) return false;
+                if (!act.empty()) {
+                    out.hidden_act = std::move(act);
+                    has_hidden_act = true;
+                }
+            }
+        } else if (key == "hidden_activation") {
+            if (!jp.consume_null()) {
+                std::string act;
+                if (!jp.parse_string(act, nullptr)) return false;
+                if (!has_hidden_act && !act.empty()) {
+                    out.hidden_act = std::move(act);
+                }
+            }
+        } else {
+            if (!jp.skip_value(1u, nullptr)) return false;
+        }
+
+        if (jp.consume(',')) continue;
+        if (jp.consume('}')) break;
+        return false;
+    }
+
+    jp.skip_ws();
+    return jp.at_end();
+}
 
 } // namespace nexus::safetensors

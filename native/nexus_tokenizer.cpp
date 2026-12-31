@@ -17,6 +17,7 @@
 
 #include "nexus_c_api.h"
 #include "nexus_gguf_reader.hpp"
+#include "nexus_safetensors_reader.hpp"
 
 #include <algorithm>
 #include <array>
@@ -209,6 +210,8 @@ struct NexusTokenizer {
     std::unordered_map<uint64_t, BpeMergeInfo> merges;
     std::vector<TrieNode> unigram_trie_nodes;
     std::vector<TrieEdge> unigram_trie_edges;
+    std::vector<TrieNode> added_tok_trie_nodes;
+    std::vector<TrieEdge> added_tok_trie_edges;
     std::array<int32_t, 256> byte_tok_ids{};
     std::array<std::string, 256> byte_to_cp_utf8{};
     std::unordered_map<uint32_t, uint8_t> cp_to_byte;
@@ -219,6 +222,8 @@ struct NexusTokenizer {
     int32_t pad_id = -1;
     size_t max_tok_len = 0u;
     bool has_token_types = false;
+    bool has_explicit_byte_types = false;
+    bool has_nonzero_scores = false;
     bool has_spm_space = false;
     bool use_spm_space = false;
     bool add_space_prefix = false;
@@ -271,7 +276,17 @@ struct NexusTokenizer {
 
     bool is_byte_tok(int32_t id, uint8_t& out_byte) const noexcept {
         if (id < 0 || static_cast<size_t>(id) >= id_to_tok.size()) return false;
-        if (has_token_types && token_type_of(id) != kTokTypeByte) {
+        if (has_token_types) {
+            const int32_t tt = token_type_of(id);
+            if (has_explicit_byte_types) {
+                if (tt != kTokTypeByte) return false;
+            } else {
+                if (mode == NEXUS_TOK_MODE_BYTE_BPE) return false;
+                if (tt == kTokTypeControl || tt == kTokTypeUnused || tt == kTokTypeUserDefined || tt == kTokTypeUnknown) {
+                    return false;
+                }
+            }
+        } else if (mode == NEXUS_TOK_MODE_BYTE_BPE) {
             return false;
         }
         return parse_byte_token(id_to_tok[static_cast<size_t>(id)], out_byte);
@@ -446,24 +461,156 @@ struct NexusTokenizer {
         return run_bpe_merges(seq);
     }
 
-    uint32_t find_trie_child(uint32_t node_idx, uint8_t byte) const noexcept {
-        const TrieNode& nd = unigram_trie_nodes[node_idx];
+    static uint32_t find_trie_child_in(
+        const std::vector<TrieNode>& nodes,
+        const std::vector<TrieEdge>& edges,
+        uint32_t node_idx,
+        uint8_t byte
+    ) noexcept {
+        const TrieNode& nd = nodes[node_idx];
         uint32_t lo = nd.edge_start;
         uint32_t hi = lo + nd.edge_count;
         if (nd.edge_count <= 8u) {
             for (uint32_t i = lo; i < hi; ++i) {
-                if (unigram_trie_edges[i].byte == byte) return unigram_trie_edges[i].child;
+                if (edges[i].byte == byte) return edges[i].child;
             }
             return 0u;
         }
         while (lo < hi) {
             const uint32_t mid = lo + ((hi - lo) >> 1u);
-            const uint8_t mb = unigram_trie_edges[mid].byte;
-            if (mb == byte) return unigram_trie_edges[mid].child;
+            const uint8_t mb = edges[mid].byte;
+            if (mb == byte) return edges[mid].child;
             if (mb < byte) lo = mid + 1u;
             else hi = mid;
         }
         return 0u;
+    }
+
+    uint32_t find_trie_child(uint32_t node_idx, uint8_t byte) const noexcept {
+        return find_trie_child_in(unigram_trie_nodes, unigram_trie_edges, node_idx, byte);
+    }
+
+    void build_added_tok_trie(const std::vector<std::pair<std::string, int32_t>>& entries) {
+        added_tok_trie_nodes.clear();
+        added_tok_trie_edges.clear();
+        if (entries.empty()) return;
+
+        struct BuildNode {
+            std::vector<std::pair<uint8_t, uint32_t>> children;
+            int32_t tok_id = -1;
+        };
+        std::vector<BuildNode> build;
+        build.reserve(std::min<size_t>(entries.size() * 4u + 16u, 1u << 20));
+        build.emplace_back();
+
+        for (const auto& entry : entries) {
+            if (entry.first.empty() || entry.second < 0) continue;
+            uint32_t cur = 0u;
+            for (unsigned char ch : entry.first) {
+                const uint8_t b = static_cast<uint8_t>(ch);
+                uint32_t next = 0u;
+                for (const auto& c : build[cur].children) {
+                    if (c.first == b) {
+                        next = c.second;
+                        break;
+                    }
+                }
+                if (next == 0u) {
+                    next = static_cast<uint32_t>(build.size());
+                    build[cur].children.emplace_back(b, next);
+                    build.emplace_back();
+                }
+                cur = next;
+            }
+            if (build[cur].tok_id < 0) {
+                build[cur].tok_id = entry.second;
+            }
+        }
+
+        if (build.size() <= 1u) return;
+        added_tok_trie_nodes.resize(build.size());
+        size_t total_edges = 0u;
+        for (const auto& bn : build) total_edges += bn.children.size();
+        added_tok_trie_edges.reserve(total_edges);
+
+        for (size_t i = 0u; i < build.size(); ++i) {
+            auto& ch = build[i].children;
+            if (ch.size() > 8u) {
+                std::sort(ch.begin(), ch.end(),
+                          [](const auto& a, const auto& b) { return a.first < b.first; });
+            }
+            TrieNode& dst = added_tok_trie_nodes[i];
+            dst.edge_start = static_cast<uint32_t>(added_tok_trie_edges.size());
+            dst.edge_count = static_cast<uint32_t>(ch.size());
+            dst.tok_id = build[i].tok_id;
+            for (const auto& e : ch) {
+                added_tok_trie_edges.push_back(TrieEdge{e.first, 0u, 0u, e.second});
+            }
+        }
+    }
+
+    bool encode_segment(const char* text, size_t text_len, std::vector<int32_t>& seq) const {
+        if (text_len == 0u) return true;
+        if (mode == NEXUS_TOK_MODE_BYTE_BPE) {
+            return encode_byte_bpe(text, text_len, seq);
+        }
+        if (mode == NEXUS_TOK_MODE_UNIGRAM) {
+            return encode_unigram(text, text_len, seq);
+        }
+        return encode_bpe(text, text_len, seq);
+    }
+
+    bool encode_text(const char* text, size_t text_len, std::vector<int32_t>& out_ids) const {
+        if (text_len == 0u) return true;
+        std::vector<int32_t> seg_ids;
+        if (added_tok_trie_nodes.empty()) {
+            if (out_ids.empty()) {
+                return encode_segment(text, text_len, out_ids);
+            }
+            if (!encode_segment(text, text_len, seg_ids)) return false;
+            out_ids.insert(out_ids.end(), seg_ids.begin(), seg_ids.end());
+            return true;
+        }
+
+        size_t pos = 0u;
+        size_t seg_start = 0u;
+        while (pos < text_len) {
+            uint32_t node_idx = 0u;
+            size_t best_len = 0u;
+            int32_t best_id = -1;
+            for (size_t cur = pos; cur < text_len; ++cur) {
+                node_idx = find_trie_child_in(
+                    added_tok_trie_nodes,
+                    added_tok_trie_edges,
+                    node_idx,
+                    static_cast<uint8_t>(text[cur])
+                );
+                if (node_idx == 0u) break;
+                const int32_t tid = added_tok_trie_nodes[node_idx].tok_id;
+                if (tid >= 0) {
+                    best_len = (cur - pos) + 1u;
+                    best_id = tid;
+                }
+            }
+            if (best_len > 0u) {
+                if (pos > seg_start) {
+                    seg_ids.clear();
+                    if (!encode_segment(text + seg_start, pos - seg_start, seg_ids)) return false;
+                    out_ids.insert(out_ids.end(), seg_ids.begin(), seg_ids.end());
+                }
+                out_ids.push_back(best_id);
+                pos += best_len;
+                seg_start = pos;
+            } else {
+                pos += 1u;
+            }
+        }
+        if (text_len > seg_start) {
+            seg_ids.clear();
+            if (!encode_segment(text + seg_start, text_len - seg_start, seg_ids)) return false;
+            out_ids.insert(out_ids.end(), seg_ids.begin(), seg_ids.end());
+        }
+        return true;
     }
 
     void build_unigram_trie() {
@@ -563,9 +710,11 @@ struct NexusTokenizer {
                     const int32_t tid = unigram_trie_nodes[node_idx].tok_id;
                     if (tid < 0) continue;
                     const size_t l = (pos - i) + 1u;
-                    const double sc = (static_cast<size_t>(tid) < scores.size())
-                        ? static_cast<double>(scores[static_cast<size_t>(tid)])
-                        : 0.0;
+                    const double sc = has_nonzero_scores
+                        ? ((static_cast<size_t>(tid) < scores.size())
+                            ? static_cast<double>(scores[static_cast<size_t>(tid)])
+                            : 0.0)
+                        : -1.0;
                     if (!std::isfinite(sc)) continue;
                     const double cand = dp[i] + sc;
                     if (cand > dp[i + l]) {
@@ -641,6 +790,17 @@ struct NexusTokenizer {
         byte_tok_ids.fill(-1);
         max_tok_len = 0u;
         has_spm_space = false;
+        has_explicit_byte_types = false;
+        has_nonzero_scores = false;
+
+        if (has_token_types) {
+            for (size_t i = 0u; i < token_types.size(); ++i) {
+                if (token_types[i] == kTokTypeByte) {
+                    has_explicit_byte_types = true;
+                    break;
+                }
+            }
+        }
 
         for (size_t i = 0u; i < id_to_tok.size(); ++i) {
             const std::string& t = id_to_tok[i];
@@ -694,6 +854,7 @@ struct NexusTokenizer {
         bool has_neg = false;
         for (size_t i = 0u; i < scores.size(); ++i) {
             if (std::isfinite(scores[i])) {
+                if (scores[i] != 0.0f) has_nonzero_scores = true;
                 if (!has_neg || scores[i] < min_sc) {
                     min_sc = scores[i];
                     has_neg = true;
@@ -716,46 +877,71 @@ struct NexusTokenizer {
             add_space_prefix = (add_space_prefix_override > 0) && use_spm_space;
         }
 
-        merges.clear();
-        if (!merges_list.empty()) {
-            merges.reserve(merges_list.size());
-            std::string combined;
-            for (size_t r = 0u; r < merges_list.size(); ++r) {
-                if (r > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) break;
-                const std::string& line = merges_list[r];
-                if (line.size() < 3u) continue;
-                bool added = false;
-                auto try_split = [&](size_t sp) -> bool {
-                    if (sp == 0u || sp + 1u >= line.size()) return false;
-                    const std::string_view lv(line.data(), sp);
-                    const std::string_view rv(line.data() + sp + 1u, line.size() - sp - 1u);
-                    auto lit = tok_to_id.find(lv);
-                    auto rit = tok_to_id.find(rv);
-                    if (lit == tok_to_id.end() || rit == tok_to_id.end()) return false;
-                    combined.assign(lv.data(), lv.size());
-                    combined.append(rv.data(), rv.size());
-                    auto mit = tok_to_id.find(std::string_view(combined));
-                    if (mit == tok_to_id.end()) return false;
-                    const uint64_t key = pack_pair(lit->second, rit->second);
-                    merges.emplace(key, BpeMergeInfo{static_cast<uint32_t>(r), mit->second});
-                    return true;
-                };
-                const size_t first_sp = line.find(' ');
-                if (first_sp != std::string::npos) {
-                    added = try_split(first_sp);
-                    if (!added) {
-                        for (size_t sp = line.find(' ', first_sp + 1u);
-                             sp != std::string::npos && !added;
-                             sp = line.find(' ', sp + 1u)) {
-                            added = try_split(sp);
-                        }
-                    }
-                }
-                (void)added;
+        build_merges_from_lines(merges_list);
+        build_unigram_trie();
+    }
+
+    bool insert_merge_pair(
+        std::string_view lv,
+        std::string_view rv,
+        uint32_t rank,
+        std::string& combined_scratch
+    ) {
+        if (lv.empty() || rv.empty()) return false;
+        auto lit = tok_to_id.find(lv);
+        auto rit = tok_to_id.find(rv);
+        if (lit == tok_to_id.end() || rit == tok_to_id.end()) return false;
+        combined_scratch.assign(lv.data(), lv.size());
+        combined_scratch.append(rv.data(), rv.size());
+        auto mit = tok_to_id.find(std::string_view(combined_scratch));
+        if (mit == tok_to_id.end()) return false;
+        const uint64_t key = pack_pair(lit->second, rit->second);
+        merges.emplace(key, BpeMergeInfo{rank, mit->second});
+        return true;
+    }
+
+    bool insert_merge_line(
+        std::string_view line,
+        uint32_t rank,
+        std::string& combined_scratch
+    ) {
+        if (line.size() < 3u) return false;
+        const size_t first_sp = line.find(' ');
+        if (first_sp == std::string_view::npos) return false;
+        if (first_sp > 0u && first_sp + 1u < line.size()) {
+            if (insert_merge_pair(
+                    line.substr(0u, first_sp),
+                    line.substr(first_sp + 1u),
+                    rank,
+                    combined_scratch)) {
+                return true;
             }
         }
+        for (size_t sp = line.find(' ', first_sp + 1u);
+             sp != std::string_view::npos;
+             sp = line.find(' ', sp + 1u)) {
+            if (sp > 0u && sp + 1u < line.size()) {
+                if (insert_merge_pair(
+                        line.substr(0u, sp),
+                        line.substr(sp + 1u),
+                        rank,
+                        combined_scratch)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
-        build_unigram_trie();
+    void build_merges_from_lines(const std::vector<std::string>& merges_list) {
+        merges.clear();
+        if (merges_list.empty()) return;
+        merges.reserve(merges_list.size());
+        std::string combined;
+        for (size_t r = 0u; r < merges_list.size(); ++r) {
+            if (r > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) break;
+            (void)insert_merge_line(merges_list[r], static_cast<uint32_t>(r), combined);
+        }
     }
 };
 
@@ -794,15 +980,24 @@ NexusTokenizer* build_tokenizer_from_reader(const nexus::gguf::NexusGgufReader& 
 
     const std::string tok_model = to_lower_ascii(reader.get_str("tokenizer.ggml.model"));
     const std::string tok_pre = to_lower_ascii(reader.get_str("tokenizer.ggml.pre"));
+    bool vocab_has_spm_space = false;
+    if (merges.empty()) {
+        for (const std::string& t : vocab) {
+            if (t.find(kSpmSpace) != std::string::npos) {
+                vocab_has_spm_space = true;
+                break;
+            }
+        }
+    }
     uint32_t mode = NEXUS_TOK_MODE_BPE;
     if (tok_model == "gpt2" || tok_model == "byte_bpe") {
         mode = NEXUS_TOK_MODE_BYTE_BPE;
     } else if (tok_model == "unigram" || tok_model == "spm") {
         mode = NEXUS_TOK_MODE_UNIGRAM;
+    } else if (merges.empty() && (!scores.empty() || vocab_has_spm_space)) {
+        mode = NEXUS_TOK_MODE_UNIGRAM;
     } else if (tok_model == "bpe") {
         mode = NEXUS_TOK_MODE_BPE;
-    } else if (merges.empty() && !scores.empty() && scores.size() == vocab.size()) {
-        mode = NEXUS_TOK_MODE_UNIGRAM;
     } else {
         mode = NEXUS_TOK_MODE_BPE;
     }
@@ -848,6 +1043,763 @@ NexusTokenizer* build_tokenizer_from_reader(const nexus::gguf::NexusGgufReader& 
     tok->id_to_tok = std::move(vocab);
     tok->scores = std::move(scores);
     tok->build_indexes(merges, add_sp_override, /*allow_byte_bpe_autodetect=*/true);
+    return tok;
+}
+
+bool is_directory_utf8(const std::string& path_utf8) noexcept {
+    if (path_utf8.empty()) return false;
+#if defined(_WIN32)
+    if (path_utf8.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) return false;
+    const int req = ::MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, path_utf8.data(), static_cast<int>(path_utf8.size()), nullptr, 0);
+    if (req <= 0) return false;
+    std::wstring wpath(static_cast<size_t>(req), L'\0');
+    if (::MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, path_utf8.data(), static_cast<int>(path_utf8.size()),
+            wpath.data(), req) <= 0) {
+        return false;
+    }
+    const DWORD attrs = ::GetFileAttributesW(wpath.c_str());
+    return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u);
+#else
+    struct stat st{};
+    if (::stat(path_utf8.c_str(), &st) != 0) return false;
+    return S_ISDIR(st.st_mode);
+#endif
+}
+
+struct HfAddedToken {
+    int32_t id = -1;
+    std::string content;
+    bool special = false;
+};
+
+struct HfMergeSpan {
+    uint64_t l_off = 0u;
+    uint32_t l_len = 0u;
+    uint64_t r_off = 0u;
+    uint32_t r_len = 0u; // UINT32_MAX marks a space-separated merge line in l_off/l_len.
+};
+
+class HfJsonCursor {
+public:
+    static constexpr uint32_t kMaxDepth = 128u;
+
+    explicit HfJsonCursor(std::string_view src) noexcept : src_(src) {}
+
+    void skip_ws() noexcept {
+        const char* p = src_.data() + pos_;
+        const char* end = src_.data() + src_.size();
+        while (p < end) {
+            const char c = *p;
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                ++p;
+            } else {
+                break;
+            }
+        }
+        pos_ = static_cast<size_t>(p - src_.data());
+    }
+
+    char peek() noexcept {
+        skip_ws();
+        return (pos_ < src_.size()) ? src_[pos_] : '\0';
+    }
+
+    bool at_end() const noexcept { return pos_ >= src_.size(); }
+
+    bool consume(char expected) noexcept {
+        skip_ws();
+        if (pos_ >= src_.size() || src_[pos_] != expected) return false;
+        ++pos_;
+        return true;
+    }
+
+    bool consume_null() noexcept {
+        skip_ws();
+        return match_literal("null");
+    }
+
+    bool parse_bool(bool& out) noexcept {
+        skip_ws();
+        if (match_literal("true")) {
+            out = true;
+            return true;
+        }
+        if (match_literal("false")) {
+            out = false;
+            return true;
+        }
+        return false;
+    }
+
+    bool parse_i64(int64_t& out) noexcept {
+        skip_ws();
+        if (pos_ >= src_.size()) return false;
+        bool neg = false;
+        if (src_[pos_] == '-') {
+            neg = true;
+            ++pos_;
+            if (pos_ >= src_.size()) return false;
+        }
+        if (src_[pos_] == '0') {
+            ++pos_;
+            if (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') return false;
+            if (pos_ < src_.size() && (src_[pos_] == '.' || src_[pos_] == 'e' || src_[pos_] == 'E')) return false;
+            out = 0;
+            return true;
+        }
+        if (src_[pos_] < '1' || src_[pos_] > '9') return false;
+        uint64_t val = 0u;
+        constexpr uint64_t kMaxAbs = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1u;
+        constexpr uint64_t kMaxPos = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') {
+            const uint64_t d = static_cast<uint64_t>(src_[pos_++] - '0');
+            if (val > ((neg ? kMaxAbs : kMaxPos) - d) / 10u) return false;
+            val = val * 10u + d;
+        }
+        if (pos_ < src_.size() && (src_[pos_] == '.' || src_[pos_] == 'e' || src_[pos_] == 'E')) return false;
+        if (neg) {
+            out = (val == kMaxAbs) ? std::numeric_limits<int64_t>::min() : -static_cast<int64_t>(val);
+        } else {
+            out = static_cast<int64_t>(val);
+        }
+        return true;
+    }
+
+    bool parse_f64(double& out) noexcept {
+        skip_ws();
+        if (pos_ >= src_.size()) return false;
+        bool neg = false;
+        if (src_[pos_] == '-') {
+            neg = true;
+            ++pos_;
+            if (pos_ >= src_.size()) return false;
+        }
+        double val = 0.0;
+        if (src_[pos_] == '0') {
+            ++pos_;
+        } else if (src_[pos_] >= '1' && src_[pos_] <= '9') {
+            while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') {
+                val = val * 10.0 + static_cast<double>(src_[pos_++] - '0');
+            }
+        } else {
+            return false;
+        }
+        int64_t frac_digits = 0;
+        if (pos_ < src_.size() && src_[pos_] == '.') {
+            ++pos_;
+            if (pos_ >= src_.size() || src_[pos_] < '0' || src_[pos_] > '9') return false;
+            while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') {
+                if (frac_digits < 400) {
+                    val = val * 10.0 + static_cast<double>(src_[pos_] - '0');
+                    ++frac_digits;
+                }
+                ++pos_;
+            }
+        }
+        int64_t exp_val = 0;
+        if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
+            ++pos_;
+            bool exp_neg = false;
+            if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-')) {
+                exp_neg = (src_[pos_++] == '-');
+            }
+            if (pos_ >= src_.size() || src_[pos_] < '0' || src_[pos_] > '9') return false;
+            while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') {
+                if (exp_val < 10000) {
+                    exp_val = exp_val * 10 + static_cast<int64_t>(src_[pos_] - '0');
+                }
+                ++pos_;
+            }
+            if (exp_neg) exp_val = -exp_val;
+        }
+        if (val != 0.0) {
+            const int64_t net_exp = exp_val - frac_digits;
+            if (net_exp < -350) {
+                val = 0.0;
+            } else if (net_exp > 350) {
+                return false;
+            } else if (net_exp != 0) {
+                uint64_t abs_exp = static_cast<uint64_t>(net_exp < 0 ? -net_exp : net_exp);
+                double scale = 1.0;
+                double base = 10.0;
+                while (abs_exp > 0u) {
+                    if (abs_exp & 1u) scale *= base;
+                    abs_exp >>= 1u;
+                    if (abs_exp > 0u) base *= base;
+                }
+                val = (net_exp > 0) ? (val * scale) : (val / scale);
+            }
+        }
+        if (!std::isfinite(val)) return false;
+        out = neg ? -val : val;
+        return true;
+    }
+
+    // Zero-allocation fast path: returns a view into src_ when no backslash escapes appear,
+    // otherwise unescapes into scratch (including \uXXXX and UTF-16 surrogate pairs).
+    bool parse_string_view(std::string_view& out, std::string& scratch) {
+        skip_ws();
+        const size_t n = src_.size();
+        const char* data = src_.data();
+        if (pos_ >= n || data[pos_] != '"') return false;
+        const size_t start = ++pos_;
+        size_t p = start;
+        while (p < n) {
+            const unsigned char ch = static_cast<unsigned char>(data[p]);
+            if (ch == '"') {
+                out = std::string_view(data + start, p - start);
+                pos_ = p + 1u;
+                return true;
+            }
+            if (ch == '\\') break;
+            if (ch < 0x20u) return false;
+            ++p;
+        }
+        if (p >= n) return false;
+
+        scratch.assign(data + start, p - start);
+        pos_ = p;
+        while (pos_ < n) {
+            const size_t run_start = pos_;
+            while (pos_ < n) {
+                const unsigned char ch = static_cast<unsigned char>(data[pos_]);
+                if (ch == '"' || ch == '\\') break;
+                if (ch < 0x20u) return false;
+                ++pos_;
+            }
+            if (pos_ > run_start) {
+                scratch.append(data + run_start, pos_ - run_start);
+            }
+            if (pos_ >= n) return false;
+            if (data[pos_] == '"') {
+                ++pos_;
+                out = std::string_view(scratch);
+                return true;
+            }
+            ++pos_;
+            if (pos_ >= n) return false;
+            const char esc = data[pos_++];
+            switch (esc) {
+                case '"':  scratch.push_back('"');  break;
+                case '\\': scratch.push_back('\\'); break;
+                case '/':  scratch.push_back('/');  break;
+                case 'b':  scratch.push_back('\b'); break;
+                case 'f':  scratch.push_back('\f'); break;
+                case 'n':  scratch.push_back('\n'); break;
+                case 'r':  scratch.push_back('\r'); break;
+                case 't':  scratch.push_back('\t'); break;
+                case 'u': {
+                    uint32_t cp = 0u;
+                    if (!parse_hex4(cp)) return false;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        if (pos_ + 6u > n || data[pos_] != '\\' || data[pos_ + 1u] != 'u') {
+                            return false;
+                        }
+                        pos_ += 2u;
+                        uint32_t low = 0u;
+                        if (!parse_hex4(low) || low < 0xDC00u || low > 0xDFFFu) {
+                            return false;
+                        }
+                        cp = 0x10000u + (((cp - 0xD800u) << 10u) | (low - 0xDC00u));
+                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                        return false;
+                    }
+                    append_utf8_cp(cp, scratch);
+                    break;
+                }
+                default:
+                    return false;
+            }
+        }
+        return false;
+    }
+
+    bool parse_string(std::string& out) {
+        std::string_view sv;
+        std::string scratch;
+        if (!parse_string_view(sv, scratch)) return false;
+        if (sv.data() == scratch.data()) {
+            out = std::move(scratch);
+        } else {
+            out.assign(sv.data(), sv.size());
+        }
+        return true;
+    }
+
+    bool skip_value(uint32_t depth = 0u) noexcept {
+        if (depth >= kMaxDepth) return false;
+        const char c = peek();
+        if (c == '"') return skip_string();
+        if (c == '{') {
+            ++pos_;
+            if (consume('}')) return true;
+            for (;;) {
+                if (!skip_string() || !consume(':')) return false;
+                if (!skip_value(depth + 1u)) return false;
+                if (consume(',')) continue;
+                if (consume('}')) return true;
+                return false;
+            }
+        }
+        if (c == '[') {
+            ++pos_;
+            if (consume(']')) return true;
+            for (;;) {
+                if (!skip_value(depth + 1u)) return false;
+                if (consume(',')) continue;
+                if (consume(']')) return true;
+                return false;
+            }
+        }
+        if (c == 't') return match_literal("true");
+        if (c == 'f') return match_literal("false");
+        if (c == 'n') return match_literal("null");
+        if (c == '-' || (c >= '0' && c <= '9')) return skip_number();
+        return false;
+    }
+
+private:
+    bool skip_string() noexcept {
+        skip_ws();
+        const size_t n = src_.size();
+        const char* data = src_.data();
+        if (pos_ >= n || data[pos_] != '"') return false;
+        ++pos_;
+        while (pos_ < n) {
+            const unsigned char ch = static_cast<unsigned char>(data[pos_++]);
+            if (ch == '"') return true;
+            if (ch == '\\') {
+                if (pos_ >= n) return false;
+                const char esc = data[pos_++];
+                switch (esc) {
+                    case '"': case '\\': case '/': case 'b':
+                    case 'f': case 'n':  case 'r': case 't':
+                        break;
+                    case 'u': {
+                        uint32_t cp = 0u;
+                        if (!parse_hex4(cp)) return false;
+                        break;
+                    }
+                    default:
+                        return false;
+                }
+            } else if (ch < 0x20u) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    bool skip_number() noexcept {
+        if (pos_ < src_.size() && src_[pos_] == '-') ++pos_;
+        if (pos_ >= src_.size()) return false;
+        if (src_[pos_] == '0') {
+            ++pos_;
+        } else if (src_[pos_] >= '1' && src_[pos_] <= '9') {
+            while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') ++pos_;
+        } else {
+            return false;
+        }
+        if (pos_ < src_.size() && src_[pos_] == '.') {
+            ++pos_;
+            if (pos_ >= src_.size() || src_[pos_] < '0' || src_[pos_] > '9') return false;
+            while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') ++pos_;
+        }
+        if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
+            ++pos_;
+            if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-')) ++pos_;
+            if (pos_ >= src_.size() || src_[pos_] < '0' || src_[pos_] > '9') return false;
+            while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') ++pos_;
+        }
+        return true;
+    }
+
+    bool match_literal(std::string_view lit) noexcept {
+        if (pos_ + lit.size() > src_.size()) return false;
+        if (src_.substr(pos_, lit.size()) != lit) return false;
+        pos_ += lit.size();
+        return true;
+    }
+
+    bool parse_hex4(uint32_t& out) noexcept {
+        if (pos_ + 4u > src_.size()) return false;
+        uint32_t v = 0u;
+        for (size_t i = 0u; i < 4u; ++i) {
+            const char c = src_[pos_++];
+            const int d = hex_digit_val(c);
+            if (d < 0) return false;
+            v = (v << 4u) | static_cast<uint32_t>(d);
+        }
+        out = v;
+        return true;
+    }
+
+    std::string_view src_;
+    size_t pos_ = 0u;
+};
+
+bool is_generic_bos_marker(std::string_view s) noexcept {
+    return s == "<s>" || s == "<bos>" || s == "<|begin_of_text|>" || s == "<|startoftext|>";
+}
+
+bool is_generic_eos_marker(std::string_view s) noexcept {
+    return s == "</s>" || s == "<eos>" || s == "<|end_of_text|>" || s == "<|endoftext|>";
+}
+
+bool is_generic_unk_marker(std::string_view s) noexcept {
+    return s == "<unk>";
+}
+
+bool is_generic_pad_marker(std::string_view s) noexcept {
+    return s == "<pad>" || s == "<|pad|>";
+}
+
+NexusTokenizer* load_tokenizer_hf_json_file(const std::string& tok_path) {
+    constexpr uint64_t kMaxTokenizerJsonBytes = 256u << 20; // 256 MiB
+    constexpr size_t kMaxHfVocabId = 4u * 1024u * 1024u;
+
+    nexus::safetensors::detail::SafetensorsFile file;
+    if (!file.open(tok_path, nullptr)) return nullptr;
+    const uint64_t fsz = file.file_size();
+    if (fsz == 0u || fsz > kMaxTokenizerJsonBytes) return nullptr;
+    if (fsz > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return nullptr;
+
+    std::string json_buf(static_cast<size_t>(fsz), '\0');
+    if (!file.read_at(0u, json_buf.data(), static_cast<size_t>(fsz), nullptr)) return nullptr;
+    file.close();
+
+    std::string_view src(json_buf);
+    if (src.size() >= 3u &&
+        static_cast<uint8_t>(src[0]) == 0xEFu &&
+        static_cast<uint8_t>(src[1]) == 0xBBu &&
+        static_cast<uint8_t>(src[2]) == 0xBFu) {
+        src.remove_prefix(3u);
+    }
+
+    HfJsonCursor jc(src);
+    if (!jc.consume('{')) return nullptr;
+
+    std::string model_type;
+    std::string model_unk_token;
+    int32_t model_unk_id = -1;
+    bool vocab_is_array = false;
+    std::vector<std::string> vocab;
+    std::vector<uint8_t> in_base_vocab;
+    std::vector<float> scores;
+    std::string merge_arena;
+    std::vector<HfMergeSpan> merge_spans;
+    std::vector<HfAddedToken> added_tokens;
+    std::string scratch_k;
+    std::string scratch_v;
+    std::string_view sv_k;
+    std::string_view sv_v;
+
+    if (!jc.consume('}')) {
+        for (;;) {
+            if (!jc.parse_string_view(sv_k, scratch_k) || !jc.consume(':')) return nullptr;
+            if (sv_k == "model") {
+                if (!jc.consume('{')) return nullptr;
+                if (!jc.consume('}')) {
+                    for (;;) {
+                        if (!jc.parse_string_view(sv_k, scratch_k) || !jc.consume(':')) return nullptr;
+                        if (sv_k == "type") {
+                            if (!jc.parse_string(model_type)) return nullptr;
+                        } else if (sv_k == "unk_id") {
+                            if (!jc.consume_null()) {
+                                int64_t uv = -1;
+                                if (!jc.parse_i64(uv)) return nullptr;
+                                if (uv >= 0 && uv <= static_cast<int64_t>(kMaxHfVocabId)) {
+                                    model_unk_id = static_cast<int32_t>(uv);
+                                }
+                            }
+                        } else if (sv_k == "unk_token") {
+                            if (!jc.consume_null()) {
+                                if (!jc.parse_string(model_unk_token)) return nullptr;
+                            }
+                        } else if (sv_k == "vocab") {
+                            const char vc = jc.peek();
+                            if (vc == '{') {
+                                jc.consume('{');
+                                vocab.reserve(65536u);
+                                in_base_vocab.reserve(65536u);
+                                if (!jc.consume('}')) {
+                                    for (;;) {
+                                        if (!jc.parse_string_view(sv_k, scratch_k) || !jc.consume(':')) {
+                                            return nullptr;
+                                        }
+                                        int64_t id64 = -1;
+                                        if (!jc.parse_i64(id64) || id64 < 0 ||
+                                            static_cast<size_t>(id64) > kMaxHfVocabId) {
+                                            return nullptr;
+                                        }
+                                        const size_t idx = static_cast<size_t>(id64);
+                                        if (idx >= vocab.size()) {
+                                            vocab.resize(idx + 1u);
+                                            in_base_vocab.resize(idx + 1u, 0u);
+                                        }
+                                        vocab[idx].assign(sv_k.data(), sv_k.size());
+                                        in_base_vocab[idx] = 1u;
+                                        if (jc.consume(',')) continue;
+                                        if (jc.consume('}')) break;
+                                        return nullptr;
+                                    }
+                                }
+                            } else if (vc == '[') {
+                                vocab_is_array = true;
+                                jc.consume('[');
+                                vocab.reserve(65536u);
+                                in_base_vocab.reserve(65536u);
+                                scores.reserve(65536u);
+                                if (!jc.consume(']')) {
+                                    for (;;) {
+                                        if (!jc.consume('[')) return nullptr;
+                                        if (!jc.parse_string_view(sv_k, scratch_k) || !jc.consume(',')) {
+                                            return nullptr;
+                                        }
+                                        double sc = 0.0;
+                                        if (!jc.parse_f64(sc) || !jc.consume(']')) return nullptr;
+                                        if (vocab.size() > kMaxHfVocabId) return nullptr;
+                                        vocab.emplace_back(sv_k.data(), sv_k.size());
+                                        in_base_vocab.push_back(1u);
+                                        scores.push_back(static_cast<float>(sc));
+                                        if (jc.consume(',')) continue;
+                                        if (jc.consume(']')) break;
+                                        return nullptr;
+                                    }
+                                }
+                            } else {
+                                return nullptr;
+                            }
+                        } else if (sv_k == "merges") {
+                            if (!jc.consume('[')) return nullptr;
+                            merge_spans.reserve(65536u);
+                            merge_arena.reserve(std::min<size_t>(src.size() / 2u, 32u << 20));
+                            if (!jc.consume(']')) {
+                                for (;;) {
+                                    const char mc = jc.peek();
+                                    if (mc == '"') {
+                                        if (!jc.parse_string_view(sv_v, scratch_v)) return nullptr;
+                                        if (sv_v.size() <= static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 1u)) {
+                                            const uint64_t off = static_cast<uint64_t>(merge_arena.size());
+                                            merge_arena.append(sv_v.data(), sv_v.size());
+                                            merge_spans.push_back(HfMergeSpan{
+                                                off,
+                                                static_cast<uint32_t>(sv_v.size()),
+                                                0u,
+                                                std::numeric_limits<uint32_t>::max()
+                                            });
+                                        }
+                                    } else if (mc == '[') {
+                                        jc.consume('[');
+                                        if (!jc.parse_string_view(sv_k, scratch_k) || !jc.consume(',') ||
+                                            !jc.parse_string_view(sv_v, scratch_v) || !jc.consume(']')) {
+                                            return nullptr;
+                                        }
+                                        if (sv_k.size() <= static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 1u) &&
+                                            sv_v.size() <= static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 1u)) {
+                                            const uint64_t loff = static_cast<uint64_t>(merge_arena.size());
+                                            merge_arena.append(sv_k.data(), sv_k.size());
+                                            const uint64_t roff = static_cast<uint64_t>(merge_arena.size());
+                                            merge_arena.append(sv_v.data(), sv_v.size());
+                                            merge_spans.push_back(HfMergeSpan{
+                                                loff,
+                                                static_cast<uint32_t>(sv_k.size()),
+                                                roff,
+                                                static_cast<uint32_t>(sv_v.size())
+                                            });
+                                        }
+                                    } else {
+                                        return nullptr;
+                                    }
+                                    if (jc.consume(',')) continue;
+                                    if (jc.consume(']')) break;
+                                    return nullptr;
+                                }
+                            }
+                        } else {
+                            if (!jc.skip_value()) return nullptr;
+                        }
+                        if (jc.consume(',')) continue;
+                        if (jc.consume('}')) break;
+                        return nullptr;
+                    }
+                }
+            } else if (sv_k == "added_tokens") {
+                if (!jc.consume('[')) return nullptr;
+                if (!jc.consume(']')) {
+                    for (;;) {
+                        if (!jc.consume('{')) return nullptr;
+                        HfAddedToken at;
+                        if (!jc.consume('}')) {
+                            for (;;) {
+                                if (!jc.parse_string_view(sv_k, scratch_k) || !jc.consume(':')) {
+                                    return nullptr;
+                                }
+                                if (sv_k == "id") {
+                                    int64_t aid = -1;
+                                    if (!jc.parse_i64(aid)) return nullptr;
+                                    if (aid >= 0 && static_cast<size_t>(aid) <= kMaxHfVocabId) {
+                                        at.id = static_cast<int32_t>(aid);
+                                    }
+                                } else if (sv_k == "content") {
+                                    if (!jc.parse_string(at.content)) return nullptr;
+                                } else if (sv_k == "special") {
+                                    if (!jc.parse_bool(at.special)) return nullptr;
+                                } else {
+                                    if (!jc.skip_value()) return nullptr;
+                                }
+                                if (jc.consume(',')) continue;
+                                if (jc.consume('}')) break;
+                                return nullptr;
+                            }
+                        }
+                        if (at.id >= 0 && !at.content.empty()) {
+                            added_tokens.push_back(std::move(at));
+                        }
+                        if (jc.consume(',')) continue;
+                        if (jc.consume(']')) break;
+                        return nullptr;
+                    }
+                }
+            } else {
+                if (!jc.skip_value()) return nullptr;
+            }
+            if (jc.consume(',')) continue;
+            if (jc.consume('}')) break;
+            return nullptr;
+        }
+    }
+
+    jc.skip_ws();
+    if (!jc.at_end()) return nullptr;
+    if (vocab.empty()) return nullptr;
+
+    // Release raw JSON text memory before allocating hash maps and tries.
+    json_buf.clear();
+    json_buf.shrink_to_fit();
+
+    const std::string mt_lower = to_lower_ascii(model_type);
+    uint32_t mode = NEXUS_TOK_MODE_BYTE_BPE;
+    if (mt_lower == "bpe") {
+        mode = NEXUS_TOK_MODE_BYTE_BPE;
+    } else if (mt_lower == "unigram") {
+        mode = NEXUS_TOK_MODE_UNIGRAM;
+    } else if (vocab_is_array) {
+        mode = NEXUS_TOK_MODE_UNIGRAM;
+    } else if (!merge_spans.empty()) {
+        mode = NEXUS_TOK_MODE_BYTE_BPE;
+    }
+
+    auto* tok = new (std::nothrow) NexusTokenizer();
+    if (!tok) return nullptr;
+    tok->mode = mode;
+
+    std::vector<std::pair<std::string, int32_t>> split_candidates;
+    if (!added_tokens.empty()) {
+        size_t max_size = vocab.size();
+        for (const auto& at : added_tokens) {
+            if (at.id >= 0 && static_cast<size_t>(at.id) + 1u > max_size) {
+                max_size = static_cast<size_t>(at.id) + 1u;
+            }
+        }
+        if (max_size > kMaxHfVocabId + 1u) {
+            delete tok;
+            return nullptr;
+        }
+        vocab.resize(max_size);
+        in_base_vocab.resize(max_size, 0u);
+        tok->token_types.assign(max_size, kTokTypeUndefined);
+        for (size_t i = 0u; i < max_size; ++i) {
+            if (in_base_vocab[i] != 0u) {
+                tok->token_types[i] = kTokTypeNormal;
+            }
+        }
+        tok->has_token_types = true;
+
+        split_candidates.reserve(added_tokens.size());
+        for (const auto& at : added_tokens) {
+            const size_t idx = static_cast<size_t>(at.id);
+            if (vocab[idx].empty()) {
+                vocab[idx] = at.content;
+                tok->token_types[idx] = at.special ? kTokTypeControl : kTokTypeUserDefined;
+                split_candidates.emplace_back(at.content, at.id);
+            } else if (vocab[idx] == at.content) {
+                if (at.special) {
+                    tok->token_types[idx] = kTokTypeControl;
+                    split_candidates.emplace_back(at.content, at.id);
+                } else if (in_base_vocab[idx] == 0u) {
+                    tok->token_types[idx] = kTokTypeUserDefined;
+                    split_candidates.emplace_back(at.content, at.id);
+                }
+            }
+            // Do not overwrite an existing differing regular vocabulary token.
+
+            if (at.special || in_base_vocab[idx] == 0u) {
+                if (vocab[idx] == at.content) {
+                    if (tok->bos_id < 0 && is_generic_bos_marker(at.content)) tok->bos_id = at.id;
+                    if (tok->eos_id < 0 && is_generic_eos_marker(at.content)) tok->eos_id = at.id;
+                    if (tok->unk_id < 0 && is_generic_unk_marker(at.content)) tok->unk_id = at.id;
+                    if (tok->pad_id < 0 && is_generic_pad_marker(at.content)) tok->pad_id = at.id;
+                }
+            }
+        }
+    }
+
+    const int32_t vsz = static_cast<int32_t>(vocab.size());
+    if (tok->unk_id < 0 && model_unk_id >= 0 && model_unk_id < vsz) {
+        tok->unk_id = model_unk_id;
+    }
+    if (tok->unk_id < 0 && !model_unk_token.empty()) {
+        for (size_t i = 0u; i < vocab.size(); ++i) {
+            if (vocab[i] == model_unk_token) {
+                tok->unk_id = static_cast<int32_t>(i);
+                break;
+            }
+        }
+    }
+
+    // Prefer explicit sibling config.json bos/eos IDs over heuristic added_tokens markers.
+    {
+        const std::string parent = nexus::safetensors::detail::parent_directory(tok_path);
+        const std::string cfg_path = nexus::safetensors::detail::join_path(parent, "config.json");
+        nexus::safetensors::HfConfigJson cfg;
+        if (nexus::safetensors::parse_hf_config_json(cfg_path, cfg)) {
+            if (cfg.bos_token_id >= 0 && cfg.bos_token_id < vsz) {
+                tok->bos_id = cfg.bos_token_id;
+            }
+            if (cfg.eos_token_id >= 0 && cfg.eos_token_id < vsz) {
+                tok->eos_id = cfg.eos_token_id;
+            }
+        }
+    }
+
+    tok->id_to_tok = std::move(vocab);
+    tok->scores = std::move(scores);
+    const std::vector<std::string> no_lines;
+    tok->build_indexes(no_lines, -1, /*allow_byte_bpe_autodetect=*/false);
+
+    if (!merge_spans.empty()) {
+        tok->merges.reserve(merge_spans.size());
+        std::string combined;
+        for (size_t r = 0u; r < merge_spans.size(); ++r) {
+            if (r > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) break;
+            const HfMergeSpan& ms = merge_spans[r];
+            if (ms.r_len == std::numeric_limits<uint32_t>::max()) {
+                const std::string_view line(merge_arena.data() + ms.l_off, ms.l_len);
+                (void)tok->insert_merge_line(line, static_cast<uint32_t>(r), combined);
+            } else {
+                const std::string_view lv(merge_arena.data() + ms.l_off, ms.l_len);
+                const std::string_view rv(merge_arena.data() + ms.r_off, ms.r_len);
+                (void)tok->insert_merge_pair(lv, rv, static_cast<uint32_t>(r), combined);
+            }
+        }
+    }
+
+    if (!split_candidates.empty()) {
+        tok->build_added_tok_trie(split_candidates);
+    }
     return tok;
 }
 
@@ -956,6 +1908,19 @@ NEXUS_API NexusTokenizer* nexus_tokenizer_load_gguf(const char* gguf_path_utf8) 
     }
 }
 
+NEXUS_API NexusTokenizer* nexus_tokenizer_load_hf_json(const char* path_utf8) {
+    if (!path_utf8 || path_utf8[0] == '\0') return nullptr;
+    try {
+        std::string path(path_utf8);
+        if (is_directory_utf8(path)) {
+            path = nexus::safetensors::detail::join_path(path, "tokenizer.json");
+        }
+        return load_tokenizer_hf_json_file(path);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 NEXUS_API void nexus_tokenizer_destroy(NexusTokenizer* tok) {
     delete tok;
 }
@@ -1005,15 +1970,7 @@ NEXUS_API int32_t nexus_tokenizer_encode(
             ids.push_back(tok->bos_id);
         }
         if (text_len > 0u) {
-            bool ok = false;
-            if (tok->mode == NEXUS_TOK_MODE_BYTE_BPE) {
-                ok = tok->encode_byte_bpe(text_utf8, text_len, ids);
-            } else if (tok->mode == NEXUS_TOK_MODE_UNIGRAM) {
-                ok = tok->encode_unigram(text_utf8, text_len, ids);
-            } else {
-                ok = tok->encode_bpe(text_utf8, text_len, ids);
-            }
-            if (!ok) return -1;
+            if (!tok->encode_text(text_utf8, text_len, ids)) return -1;
         }
         if (do_eos && tok->eos_id >= 0) {
             ids.push_back(tok->eos_id);
@@ -1074,8 +2031,17 @@ NEXUS_API int32_t nexus_tokenizer_decode(
             const std::string& piece = tok->id_to_tok[static_cast<size_t>(id)];
             if (piece.empty()) continue;
 
-            // Keep raw unmapped pieces intact, and skip empty strings.
-            if (tok->mode == NEXUS_TOK_MODE_BYTE_BPE) {
+            const int32_t tt = tok->token_type_of(id);
+            const bool is_literal_added = tok->has_token_types &&
+                (tt == kTokTypeControl ||
+                 (tt == kTokTypeUserDefined &&
+                  (!tok->use_spm_space || piece.find(kSpmSpace) == std::string::npos)));
+
+            // Keep raw unmapped pieces and control/user-defined added tokens intact.
+            if (is_literal_added) {
+                out.append(piece);
+                stripped_prefix_space = true;
+            } else if (tok->mode == NEXUS_TOK_MODE_BYTE_BPE) {
                 size_t p = 0u;
                 while (p < piece.size()) {
                     const size_t st = p;

@@ -35,6 +35,8 @@ NEXUS_MODE_X12 = 12
 # GGML quantization type IDs
 NEXUS_QTYPE_Q4_0 = 2
 NEXUS_QTYPE_Q8_0 = 8
+NEXUS_QTYPE_Q2_K = 10
+NEXUS_QTYPE_Q3_K = 11
 NEXUS_QTYPE_Q4_K = 12
 NEXUS_QTYPE_Q5_K = 13
 NEXUS_QTYPE_Q6_K = 14
@@ -577,6 +579,8 @@ NEXUS_SPEC_REGIME_FULL_TREE = 2
 
 NEXUS_MOE_FMT_Q4_0 = 2
 NEXUS_MOE_FMT_Q8_0 = 8
+NEXUS_MOE_FMT_Q2_K = 10
+NEXUS_MOE_FMT_Q3_K = 11
 NEXUS_MOE_FMT_Q4_K = 12
 NEXUS_MOE_FMT_Q5_K = 13
 NEXUS_MOE_FMT_Q6_K = 14
@@ -597,6 +601,10 @@ NEXUS_MOE_FMT_BF16_X12 = 112
 NEXUS_GPU_CAP_IQ4_NL = 1 << 23
 NEXUS_GPU_CAP_FUSED_Q5K_IQ2S_FFN = 1 << 24
 NEXUS_GPU_CAP_STREAM_FFN = 1 << 25
+# v52.0 OMNIVERSAL GPU plugin capability flags & streaming layer dtype tags
+NEXUS_GPU_CAP_RAW_BF16_KQUANTS = 1 << 26
+NEXUS_LAYER_DTYPE_Q2_K = 24
+NEXUS_LAYER_DTYPE_Q3_K = 25
 
 NEXUS_MOE_TIER_VRAM = 0
 NEXUS_MOE_TIER_RAM = 1
@@ -4423,6 +4431,7 @@ def _bind_core_symbols(lib: ctypes.CDLL) -> None:
         ctypes.c_void_p,
     )
     _bind_opt(lib, "nexus_tokenizer_load_gguf", [ctypes.c_char_p], ctypes.c_void_p)
+    _bind_opt(lib, "nexus_tokenizer_load_hf_json", [ctypes.c_char_p], ctypes.c_void_p)
     _bind_opt(lib, "nexus_tokenizer_destroy", [ctypes.c_void_p], None)
     _bind_opt(lib, "nexus_tokenizer_vocab_size", [ctypes.c_void_p], ctypes.c_uint32)
     _bind_opt(
@@ -5132,6 +5141,13 @@ def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_uint32),
         ],
+        ctypes.c_int32,
+    )
+    # v52.0 OMNIVERSAL runtime GPU offload hooks bridge
+    _bind_opt(
+        lib,
+        "nexus_cloud_fill_stream_gpu_hooks",
+        [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p],
         ctypes.c_int32,
     )
 
@@ -13427,6 +13443,39 @@ class NexusCloudHandle:
         except json.JSONDecodeError:
             return {"raw": raw}
 
+    def fill_stream_gpu_hooks(
+        self,
+        vram_budget_bytes: int,
+        stream_vram_cap_bytes: int,
+    ) -> Optional["NexusStreamGpuHooksC"]:
+        """Populate a `NexusStreamGpuHooksC` struct bound to this cloud handle's primary GPU."""
+        if not self._handle:
+            return None
+        fn = _cfunc(
+            self._lib,
+            "nexus_cloud_fill_stream_gpu_hooks",
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+        )
+        if fn is None:
+            return None
+        hooks = NexusStreamGpuHooksC()
+        rc = int(
+            fn(
+                ctypes.c_void_p(_extract_raw_ptr(self._handle)),
+                max(0, int(vram_budget_bytes)),
+                max(0, int(stream_vram_cap_bytes)),
+                ctypes.byref(hooks),
+            )
+        )
+        if rc != 1:
+            return None
+        hooks._owner = self  # type: ignore[attr-defined]
+        return hooks
+
     def close(self) -> None:
         handle = getattr(self, "_handle", None)
         if handle and hasattr(self._lib, "nexus_cloud_destroy"):
@@ -18646,6 +18695,19 @@ class NativeTokenizer:
             raise RuntimeError(f"nexus_tokenizer_load_gguf failed for {path!r}")
         return cls(int(h), lib)
 
+    @classmethod
+    def load_hf_json(cls, path: str | os.PathLike[str]) -> "NativeTokenizer":
+        """Load a tokenizer directly from a HuggingFace `tokenizer.json` file or directory."""
+        lib = _get_core_lib()
+        fn = _cfunc(lib, "nexus_tokenizer_load_hf_json", ctypes.c_void_p, ctypes.c_char_p)
+        if lib is None or fn is None:
+            raise RuntimeError("nexus_tokenizer_load_hf_json is unavailable")
+        p_b = os.fspath(path).encode("utf-8")
+        h = fn(p_b)
+        if not h:
+            raise RuntimeError(f"nexus_tokenizer_load_hf_json failed for {path!r}")
+        return cls(int(h), lib)
+
     @property
     def vocab_size(self) -> int:
         if not self._handle or self._fn_vocab_size is None:
@@ -20355,6 +20417,20 @@ class NexusStreamingConfigC(ctypes.Structure):
     ]
 
 
+class NexusStreamGpuHooksC(ctypes.Structure):
+    """Exact ABI mirror of C `NexusStreamGpuHooks` (v52.0 OMNIVERSAL)."""
+
+    _fields_ = [
+        ("user_ctx", ctypes.c_void_p),
+        ("put_tensor", ctypes.c_void_p),
+        ("linear_f32", ctypes.c_void_p),
+        ("stream_linear_f32", ctypes.c_void_p),
+        ("remove_tensor", ctypes.c_void_p),
+        ("vram_budget_bytes", ctypes.c_uint64),
+        ("stream_vram_cap_bytes", ctypes.c_uint64),
+    ]
+
+
 class NexusStreamingStatsC(ctypes.Structure):
     """Exact ABI mirror of C `NexusStreamingStats` (v51.0 INFINITY)."""
 
@@ -20516,6 +20592,8 @@ class NativeStreamingRuntime:
         self._lib: ctypes.CDLL = lib
         self._vocab_size: int = int(vocab_size)
         self._hidden_dim: int = int(hidden_dim)
+        self._attached_hooks: Optional[NexusStreamGpuHooksC] = None
+        self._attached_cloud: Any = None
         self._fn_destroy = _cfunc(lib, "nexus_streaming_runtime_destroy", None, ctypes.c_void_p)
         self._fn_reset = _cfunc(lib, "nexus_streaming_runtime_reset", None, ctypes.c_void_p)
         self._fn_stats = _cfunc(
@@ -20547,6 +20625,23 @@ class NativeStreamingRuntime:
             ctypes.c_uint32,
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_uint32),
+        )
+        self._fn_attach_gpu = _cfunc(
+            lib,
+            "nexus_streaming_runtime_attach_gpu",
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.POINTER(NexusStreamGpuHooksC),
+        )
+        self._fn_get_gpu_stats = _cfunc(
+            lib,
+            "nexus_streaming_runtime_get_gpu_stats",
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
         )
 
     @classmethod
@@ -20600,6 +20695,126 @@ class NativeStreamingRuntime:
         except Exception:
             pass
         return rt
+
+    @classmethod
+    def open_safetensors(
+        cls,
+        path: str | os.PathLike[str],
+        cfg: Optional[NexusStreamingConfigC] = None,
+        *,
+        max_seq_len: int = 4096,
+        ring_slots: int = 2,
+        kv_mode: int = NEXUS_RT_KV_DISK_PAGED,
+        kv_codec_mode: int = 0,
+        ram_budget_bytes: int = 0,
+        kv_ram_cache_bytes: int = 0,
+        kv_disk_dir: Optional[str | os.PathLike[str]] = None,
+        pinned_hot_layers: int = 0,
+        head_tile_rows: int = 0,
+        enable_ngram_draft: bool = True,
+    ) -> "NativeStreamingRuntime":
+        """Open a `.safetensors` file, `.safetensors.index.json`, or HF directory natively."""
+        lib = _get_core_lib()
+        fn_open = _cfunc(
+            lib,
+            "nexus_streaming_runtime_open_safetensors",
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(NexusStreamingConfigC),
+        )
+        if lib is None or fn_open is None:
+            raise RuntimeError("nexus_streaming_runtime_open_safetensors is unavailable")
+        kv_dir_bytes: Optional[bytes] = None
+        if cfg is not None:
+            if not isinstance(cfg, NexusStreamingConfigC):
+                raise TypeError(f"Expected NexusStreamingConfigC or None, got {type(cfg).__name__}")
+            c_cfg = cfg
+        else:
+            kv_dir_bytes = os.fspath(kv_disk_dir).encode("utf-8") if kv_disk_dir is not None else None
+            c_cfg = NexusStreamingConfigC(
+                max_seq_len=max(1, int(max_seq_len)),
+                ring_slots=max(1, int(ring_slots)),
+                kv_mode=int(kv_mode),
+                kv_codec_mode=int(kv_codec_mode),
+                ram_budget_bytes=max(0, int(ram_budget_bytes)),
+                kv_ram_cache_bytes=max(0, int(kv_ram_cache_bytes)),
+                kv_disk_dir_utf8=kv_dir_bytes,
+                pinned_hot_layers=max(0, int(pinned_hot_layers)),
+                head_tile_rows=max(0, int(head_tile_rows)),
+                enable_ngram_draft=1 if enable_ngram_draft else 0,
+                reserved=0,
+            )
+        h = fn_open(os.fspath(path).encode("utf-8"), ctypes.byref(c_cfg))
+        if not h:
+            raise RuntimeError(f"nexus_streaming_runtime_open_safetensors failed for {path!r}")
+        rt = cls(int(h), lib)
+        try:
+            st = rt.get_stats()
+            rt._vocab_size = int(st["vocab_size"])
+            rt._hidden_dim = int(st["hidden_dim"])
+        except Exception:
+            pass
+        return rt
+
+    def attach_gpu(
+        self,
+        hooks_or_none: Optional[NexusStreamGpuHooksC],
+        *,
+        cloud_owner: Any = None,
+    ) -> int:
+        """Attach or detach GPU offload hooks. Retains hook and cloud owner references until detach/close."""
+        if not self._handle or self._fn_attach_gpu is None:
+            raise RuntimeError("NativeStreamingRuntime is closed or attach_gpu is unavailable")
+        prev_hooks = self._attached_hooks
+        prev_cloud = self._attached_cloud
+        try:
+            if hooks_or_none is None:
+                rc = int(self._fn_attach_gpu(ctypes.c_void_p(self._handle), None))
+                if rc != 0:
+                    raise RuntimeError(f"nexus_streaming_runtime_attach_gpu(detach) failed rc={rc}")
+                self._attached_hooks = None
+                self._attached_cloud = None
+                return rc
+            if not isinstance(hooks_or_none, NexusStreamGpuHooksC):
+                raise TypeError(f"Expected NexusStreamGpuHooksC or None, got {type(hooks_or_none).__name__}")
+            rc = int(self._fn_attach_gpu(ctypes.c_void_p(self._handle), ctypes.byref(hooks_or_none)))
+            if rc != 0:
+                self._attached_hooks = None
+                self._attached_cloud = None
+                raise RuntimeError(f"nexus_streaming_runtime_attach_gpu failed rc={rc}")
+            self._attached_hooks = hooks_or_none
+            self._attached_cloud = cloud_owner if cloud_owner is not None else getattr(hooks_or_none, "_owner", None)
+            return rc
+        finally:
+            del prev_hooks, prev_cloud
+
+    def get_gpu_stats(self) -> dict[str, int]:
+        """Query attached GPU offload counters."""
+        if not self._handle:
+            raise RuntimeError("NativeStreamingRuntime is closed")
+        if self._fn_get_gpu_stats is None:
+            return {"vram_layers": 0, "vram_bytes_used": 0, "gpu_calls": 0, "cpu_calls": 0}
+        vram_layers = ctypes.c_uint64(0)
+        vram_bytes_used = ctypes.c_uint64(0)
+        gpu_calls = ctypes.c_uint64(0)
+        cpu_calls = ctypes.c_uint64(0)
+        rc = int(
+            self._fn_get_gpu_stats(
+                ctypes.c_void_p(self._handle),
+                ctypes.byref(vram_layers),
+                ctypes.byref(vram_bytes_used),
+                ctypes.byref(gpu_calls),
+                ctypes.byref(cpu_calls),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"nexus_streaming_runtime_get_gpu_stats failed rc={rc}")
+        return {
+            "vram_layers": int(vram_layers.value),
+            "vram_bytes_used": int(vram_bytes_used.value),
+            "gpu_calls": int(gpu_calls.value),
+            "cpu_calls": int(cpu_calls.value),
+        }
 
     def get_stats(self) -> dict[str, Any]:
         if not self._handle or self._fn_stats is None:
@@ -20724,8 +20939,13 @@ class NativeStreamingRuntime:
         h = self._handle
         if h:
             self._handle = 0
-            if self._fn_destroy is not None:
-                self._fn_destroy(ctypes.c_void_p(h))
+            try:
+                if self._fn_destroy is not None:
+                    self._fn_destroy(ctypes.c_void_p(h))
+            finally:
+                # Release retained hook/cloud refs only after native detach_gpu completes.
+                self._attached_hooks = None
+                self._attached_cloud = None
 
     def __enter__(self) -> "NativeStreamingRuntime":
         return self

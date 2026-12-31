@@ -1739,10 +1739,1306 @@ void test_streaming_reset_tiled_probe_safety() {
     std::printf("[INFO] Test 11 (Reset, Tiled lm_head, update_kv=0 & Null safety) complete\n");
 }
 
+// ============================================================================
+// Helpers for Tests 12-15 (Safetensors writer + extended GGUF KV helpers)
+// ============================================================================
+void gguf_kv_bool(GgufBuf& g, const std::string& k, bool v) {
+    g.str(k);
+    g.u32(7u);
+    g.data.push_back(v ? 1u : 0u);
+}
+void gguf_kv_bool_arr(GgufBuf& g, const std::string& k, const std::vector<bool>& vals) {
+    g.str(k);
+    g.u32(9u);
+    g.u32(7u);
+    g.u64(vals.size());
+    for (bool b : vals) g.data.push_back(b ? 1u : 0u);
+}
+void gguf_kv_u32_arr(GgufBuf& g, const std::string& k, const std::vector<uint32_t>& vals) {
+    g.str(k);
+    g.u32(9u);
+    g.u32(4u);
+    g.u64(vals.size());
+    for (uint32_t v : vals) g.u32(v);
+}
+
+std::vector<uint8_t> to_bf16_bytes(const std::vector<float>& vals) {
+    std::vector<uint16_t> u16(vals.size());
+    (void)nexus_f32_to_bf16_u16(vals.data(), static_cast<uint64_t>(vals.size()), u16.data());
+    std::vector<uint8_t> out(u16.size() * 2u);
+    std::memcpy(out.data(), u16.data(), out.size());
+    return out;
+}
+
+struct StWriteTensor {
+    std::string name;
+    std::string dtype; // "BF16" or "F32"
+    std::vector<uint64_t> shape;
+    std::vector<uint8_t> bytes;
+};
+
+void write_safetensors_file(const std::filesystem::path& path, const std::vector<StWriteTensor>& tensors) {
+    std::string hdr = "{";
+    uint64_t off = 0ull;
+    for (size_t i = 0u; i < tensors.size(); ++i) {
+        const auto& t = tensors[i];
+        if (i > 0u) hdr += ",";
+        hdr += "\"" + t.name + "\":{\"dtype\":\"" + t.dtype + "\",\"shape\":[";
+        for (size_t d = 0u; d < t.shape.size(); ++d) {
+            if (d > 0u) hdr += ",";
+            hdr += std::to_string(t.shape[d]);
+        }
+        const uint64_t end_off = off + static_cast<uint64_t>(t.bytes.size());
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(end_off) + "]}";
+        off = end_off;
+    }
+    hdr += "}";
+    const uint64_t hdr_len = static_cast<uint64_t>(hdr.size());
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    uint8_t len_le[8] = {};
+    for (int i = 0; i < 8; ++i) len_le[i] = static_cast<uint8_t>((hdr_len >> (i * 8)) & 0xFFu);
+    ofs.write(reinterpret_cast<const char*>(len_le), 8);
+    ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    for (const auto& t : tensors) {
+        ofs.write(reinterpret_cast<const char*>(t.bytes.data()), static_cast<std::streamsize>(t.bytes.size()));
+    }
+}
+
+void ref_rmsnorm(const float* x, const float* w, uint32_t M, uint32_t D, float eps, float* y) {
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float* xr = x + static_cast<size_t>(m) * D;
+        float* yr = y + static_cast<size_t>(m) * D;
+        double ss = 0.0;
+        for (uint32_t d = 0u; d < D; ++d) ss += static_cast<double>(xr[d]) * static_cast<double>(xr[d]);
+        const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(D) + eps));
+        for (uint32_t d = 0u; d < D; ++d) yr[d] = xr[d] * inv * (w ? w[d] : 1.0f);
+    }
+}
+
+void ref_linear(const float* w, const float* b, uint32_t rows, uint32_t cols, const float* x, uint32_t M, float* y) {
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float* xr = x + static_cast<size_t>(m) * cols;
+        float* yr = y + static_cast<size_t>(m) * rows;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const float* wr = w + static_cast<size_t>(r) * cols;
+            double acc = b ? static_cast<double>(b[r]) : 0.0;
+            for (uint32_t c = 0u; c < cols; ++c) acc += static_cast<double>(wr[c]) * static_cast<double>(xr[c]);
+            yr[r] = static_cast<float>(acc);
+        }
+    }
+}
+
+void ref_rope_half_split(float* x, uint32_t M, uint32_t n_heads, uint32_t hd, float theta) {
+    const uint32_t half = hd / 2u;
+    for (uint32_t m = 0u; m < M; ++m) {
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            float* r = x + (static_cast<size_t>(m) * n_heads + h) * hd;
+            for (uint32_t k = 0u; k < half; ++k) {
+                const float inv_f = 1.0f / std::pow(theta, (2.0f * static_cast<float>(k)) / static_cast<float>(hd));
+                const float ang = static_cast<float>(m) * inv_f;
+                const float c = std::cos(ang), s = std::sin(ang);
+                const float x0 = r[k], x1 = r[k + half];
+                r[k] = x0 * c - x1 * s;
+                r[k + half] = x0 * s + x1 * c;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 12: Direct Safetensors Streaming (BF16 HF Dir + Sharded + QKV/O Bias)
+// ============================================================================
+void test_safetensors_bf16_streaming() {
+    std::mt19937 rng(52012u);
+    const uint32_t V = 32u, H = 64u, I = 128u, L = 2u, NH = 2u, NKV = 1u, HD = 32u, M = 4u;
+    const uint32_t QDIM = NH * HD, KVDIM = NKV * HD;
+    const float eps = 1e-5f, theta = 10000.0f;
+
+    struct RefLayer {
+        std::vector<float> an, fn, wq, wk, wv, wo, bq, bk, bv, bo, qn, kn, wg, wu, wd;
+    };
+    std::vector<float> emb = make_rand(rng, static_cast<size_t>(V) * H, 0.2f);
+    std::vector<float> out_norm(H, 1.0f);
+    for (uint32_t d = 0u; d < H; ++d) out_norm[d] = 0.8f + 0.4f * (static_cast<float>(d) / static_cast<float>(H));
+    std::vector<RefLayer> layers(L);
+
+    std::vector<StWriteTensor> all, sh0, sh1;
+    auto push_st = [&](std::vector<StWriteTensor>& shard, const std::string& name,
+                       std::vector<uint64_t> shape, std::vector<float>& vals) {
+        std::vector<uint8_t> b = to_bf16_bytes(vals);
+        for (size_t i = 0u; i < vals.size(); ++i) {
+            uint16_t u16 = 0u;
+            std::memcpy(&u16, b.data() + i * 2u, 2u);
+            const uint32_t u32 = static_cast<uint32_t>(u16) << 16u;
+            std::memcpy(&vals[i], &u32, 4u);
+        }
+        StWriteTensor t{name, "BF16", std::move(shape), std::move(b)};
+        all.push_back(t);
+        shard.push_back(std::move(t));
+    };
+
+    push_st(sh0, "model.embed_tokens.weight", {V, H}, emb);
+    push_st(sh1, "model.norm.weight", {H}, out_norm);
+
+    for (uint32_t l = 0u; l < L; ++l) {
+        auto& rl = layers[l];
+        rl.an.assign(H, 1.0f);
+        rl.fn.assign(H, 1.0f);
+        rl.wq = make_rand(rng, static_cast<size_t>(QDIM) * H, 0.1f);
+        rl.wk = make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.1f);
+        rl.wv = make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.1f);
+        rl.wo = make_rand(rng, static_cast<size_t>(H) * QDIM, 0.1f);
+        rl.bq = make_rand(rng, QDIM, 0.05f);
+        rl.bk = make_rand(rng, KVDIM, 0.05f);
+        rl.bv = make_rand(rng, KVDIM, 0.05f);
+        rl.bo = make_rand(rng, H, 0.05f);
+        rl.qn.assign(HD, 1.0f);
+        rl.kn.assign(HD, 1.0f);
+        rl.wg = make_rand(rng, static_cast<size_t>(I) * H, 0.08f);
+        rl.wu = make_rand(rng, static_cast<size_t>(I) * H, 0.08f);
+        rl.wd = make_rand(rng, static_cast<size_t>(H) * I, 0.08f);
+
+        auto& sd = (l == 0u) ? sh0 : sh1;
+        const std::string p = "model.layers." + std::to_string(l) + ".";
+        push_st(sd, p + "input_layernorm.weight",          {H},       rl.an);
+        push_st(sd, p + "post_attention_layernorm.weight", {H},       rl.fn);
+        push_st(sd, p + "self_attn.q_proj.weight",         {QDIM, H}, rl.wq);
+        push_st(sd, p + "self_attn.k_proj.weight",         {KVDIM, H},rl.wk);
+        push_st(sd, p + "self_attn.v_proj.weight",         {KVDIM, H},rl.wv);
+        push_st(sd, p + "self_attn.o_proj.weight",         {H, QDIM}, rl.wo);
+        push_st(sd, p + "self_attn.q_proj.bias",           {QDIM},    rl.bq);
+        push_st(sd, p + "self_attn.k_proj.bias",           {KVDIM},   rl.bk);
+        push_st(sd, p + "self_attn.v_proj.bias",           {KVDIM},   rl.bv);
+        push_st(sd, p + "self_attn.o_proj.bias",           {H},       rl.bo);
+        push_st(sd, p + "self_attn.q_norm.weight",         {HD},      rl.qn);
+        push_st(sd, p + "self_attn.k_norm.weight",         {HD},      rl.kn);
+        push_st(sd, p + "mlp.gate_proj.weight",            {I, H},    rl.wg);
+        push_st(sd, p + "mlp.up_proj.weight",              {I, H},    rl.wu);
+        push_st(sd, p + "mlp.down_proj.weight",            {H, I},    rl.wd);
+    }
+
+    // Compute exact FP32 reference forward (tied lm_head)
+    const int32_t prompt[M] = {1, 7, 15, 29};
+    std::vector<float> x(static_cast<size_t>(M) * H), h(static_cast<size_t>(M) * H);
+    for (uint32_t m = 0u; m < M; ++m) {
+        std::memcpy(x.data() + static_cast<size_t>(m) * H, emb.data() + static_cast<size_t>(prompt[m]) * H, H * sizeof(float));
+    }
+    for (uint32_t l = 0u; l < L; ++l) {
+        const auto& rl = layers[l];
+        ref_rmsnorm(x.data(), rl.an.data(), M, H, eps, h.data());
+        std::vector<float> q(M * QDIM), k(M * KVDIM), v(M * KVDIM), ao(M * QDIM, 0.0f), fo(M * H);
+        ref_linear(rl.wq.data(), rl.bq.data(), QDIM, H, h.data(), M, q.data());
+        ref_linear(rl.wk.data(), rl.bk.data(), KVDIM, H, h.data(), M, k.data());
+        ref_linear(rl.wv.data(), rl.bv.data(), KVDIM, H, h.data(), M, v.data());
+        for (uint32_t m = 0u; m < M; ++m) {
+            for (uint32_t qh = 0u; qh < NH; ++qh) {
+                ref_rmsnorm(q.data() + (m * NH + qh) * HD, rl.qn.data(), 1u, HD, eps, q.data() + (m * NH + qh) * HD);
+            }
+            for (uint32_t kvh = 0u; kvh < NKV; ++kvh) {
+                ref_rmsnorm(k.data() + (m * NKV + kvh) * HD, rl.kn.data(), 1u, HD, eps, k.data() + (m * NKV + kvh) * HD);
+            }
+        }
+        ref_rope_half_split(q.data(), M, NH, HD, theta);
+        ref_rope_half_split(k.data(), M, NKV, HD, theta);
+        const float inv_sq = 1.0f / std::sqrt(static_cast<float>(HD));
+        for (uint32_t m = 0u; m < M; ++m) {
+            for (uint32_t qh = 0u; qh < NH; ++qh) {
+                const uint32_t kvh = (qh * NKV) / NH;
+                const float* qv = q.data() + (m * NH + qh) * HD;
+                std::vector<float> sc(m + 1u);
+                float mx = -1e30f;
+                for (uint32_t t = 0u; t <= m; ++t) {
+                    const float* kv = k.data() + (t * NKV + kvh) * HD;
+                    float d = 0.0f;
+                    for (uint32_t i = 0u; i < HD; ++i) d += qv[i] * kv[i];
+                    sc[t] = d * inv_sq;
+                    if (sc[t] > mx) mx = sc[t];
+                }
+                float sum = 0.0f;
+                for (uint32_t t = 0u; t <= m; ++t) { sc[t] = std::exp(sc[t] - mx); sum += sc[t]; }
+                float* dst = ao.data() + (m * NH + qh) * HD;
+                for (uint32_t t = 0u; t <= m; ++t) {
+                    const float* vv = v.data() + (t * NKV + kvh) * HD;
+                    const float wt = sc[t] / sum;
+                    for (uint32_t i = 0u; i < HD; ++i) dst[i] += wt * vv[i];
+                }
+            }
+        }
+        ref_linear(rl.wo.data(), rl.bo.data(), H, QDIM, ao.data(), M, fo.data());
+        for (size_t i = 0u; i < x.size(); ++i) x[i] += fo[i];
+        ref_rmsnorm(x.data(), rl.fn.data(), M, H, eps, h.data());
+        std::vector<float> g(M * I), u(M * I), mid(M * I);
+        ref_linear(rl.wg.data(), nullptr, I, H, h.data(), M, g.data());
+        ref_linear(rl.wu.data(), nullptr, I, H, h.data(), M, u.data());
+        for (size_t i = 0u; i < mid.size(); ++i) mid[i] = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
+        ref_linear(rl.wd.data(), nullptr, H, I, mid.data(), M, fo.data());
+        for (size_t i = 0u; i < x.size(); ++i) x[i] += fo[i];
+    }
+    ref_rmsnorm(x.data(), out_norm.data(), M, H, eps, h.data());
+    std::vector<float> ref_logits(M * V, 0.0f);
+    ref_linear(emb.data(), nullptr, V, H, h.data(), M, ref_logits.data());
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "nexus_v52_st_t12";
+    const auto sh_dir = std::filesystem::temp_directory_path() / "nexus_v52_st_t12_sharded";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::remove_all(sh_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    std::filesystem::create_directories(sh_dir, ec);
+
+    const std::string cfg_json =
+        "{\"num_hidden_layers\":2,\"hidden_size\":64,\"intermediate_size\":128,"
+        "\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":32,"
+        "\"vocab_size\":32,\"max_position_embeddings\":64,\"rms_norm_eps\":1e-5,"
+        "\"rope_theta\":10000.0,\"tie_word_embeddings\":true,\"eos_token_id\":[1,2]}";
+    {
+        std::ofstream ofs(tmp_dir / "config.json", std::ios::binary | std::ios::trunc);
+        ofs << cfg_json;
+    }
+    const auto st_single = tmp_dir / "model.safetensors";
+    write_safetensors_file(st_single, all);
+
+    // Also build 2-shard safetensors directory with index JSON
+    {
+        std::ofstream ofs(sh_dir / "config.json", std::ios::binary | std::ios::trunc);
+        ofs << cfg_json;
+    }
+    write_safetensors_file(sh_dir / "model-00001-of-00002.safetensors", sh0);
+    write_safetensors_file(sh_dir / "model-00002-of-00002.safetensors", sh1);
+    {
+        std::string idx = "{\"metadata\":{\"total_size\":0},\"weight_map\":{";
+        bool first = true;
+        for (const auto& t : sh0) {
+            if (!first) idx += ",";
+            idx += "\"" + t.name + "\":\"model-00001-of-00002.safetensors\"";
+            first = false;
+        }
+        for (const auto& t : sh1) {
+            if (!first) idx += ",";
+            idx += "\"" + t.name + "\":\"model-00002-of-00002.safetensors\"";
+            first = false;
+        }
+        idx += "}}";
+        std::ofstream ofs(sh_dir / "model.safetensors.index.json", std::ios::binary | std::ios::trunc);
+        ofs << idx;
+    }
+
+    // Layer 0 bytes (~82 KB BF16) + 128 KB budget forces streaming (< total 2-layer bytes!)
+    NexusStreamingConfig scfg{};
+    scfg.max_seq_len = 64u;
+    scfg.ring_slots = 2u;
+    scfg.kv_mode = NEXUS_RT_KV_FP32;
+    scfg.ram_budget_bytes = 128u * 1024u;
+    scfg.head_tile_rows = 16u;
+    scfg.enable_ngram_draft = 1u;
+
+    const std::string dir_s = tmp_dir.string();
+    const std::string single_s = st_single.string();
+    const std::string sh_dir_s = sh_dir.string();
+    float err_dir = 1e30f, err_sh = 1e30f;
+
+    NexusStreamingRuntime* rt_dir = nexus_streaming_runtime_open_safetensors(dir_s.c_str(), &scfg);
+    check_ok(rt_dir != nullptr, "t12 open HF dir safetensors");
+    if (rt_dir) {
+        std::vector<float> got(M * V, 0.0f);
+        check_ok(nexus_streaming_runtime_forward_f32(rt_dir, prompt, M, 1, got.data()) == 0, "t12 HF dir forward");
+        check_ok(all_finite(got), "t12 HF dir logits finite");
+        err_dir = max_abs_diff(ref_logits, got);
+        check_ok(err_dir < 1e-2f, "t12 BF16 safetensors vs FP32 ref max_abs_err < 1e-2");
+        NexusStreamingStats st{};
+        check_ok(nexus_streaming_runtime_get_stats(rt_dir, &st) == 0 &&
+                 st.ram_bytes_peak <= st.ram_budget_bytes &&
+                 st.streamed_layers > 0u &&
+                 st.num_layers == L,
+                 "t12 HF dir bounded RAM & streaming stats");
+        nexus_streaming_runtime_destroy(rt_dir);
+    }
+
+    NexusStreamingRuntime* rt_file = nexus_streaming_runtime_open_safetensors(single_s.c_str(), &scfg);
+    check_ok(rt_file != nullptr, "t12 open direct .safetensors file");
+    if (rt_file) {
+        std::vector<float> got(M * V, 0.0f);
+        check_ok(nexus_streaming_runtime_forward_f32(rt_file, prompt, M, 1, got.data()) == 0 &&
+                 max_abs_diff(ref_logits, got) < 1e-2f,
+                 "t12 direct file matches FP32 ref");
+        nexus_streaming_runtime_destroy(rt_file);
+    }
+
+    NexusStreamingRuntime* rt_sh = nexus_streaming_runtime_open_safetensors(sh_dir_s.c_str(), &scfg);
+    check_ok(rt_sh != nullptr, "t12 open sharded safetensors dir");
+    if (rt_sh) {
+        std::vector<float> got(M * V, 0.0f);
+        check_ok(nexus_streaming_runtime_forward_f32(rt_sh, prompt, M, 1, got.data()) == 0, "t12 sharded forward");
+        err_sh = max_abs_diff(ref_logits, got);
+        check_ok(err_sh < 1e-2f, "t12 sharded safetensors vs FP32 ref max_abs_err < 1e-2");
+        nexus_streaming_runtime_destroy(rt_sh);
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::remove_all(sh_dir, ec);
+    std::printf("[INFO] Test 12 (BF16 Safetensors HF dir & sharded, err_dir=%.3e err_sh=%.3e) complete\n",
+                err_dir, err_sh);
+}
+
+// ============================================================================
+// Test 13: Structural DeltaNet-SSM + Gated-Q + Partial RoPE + Trailing NextN
+// ============================================================================
+void test_hybrid_deltanet_gated_q_nextn() {
+    std::mt19937 rng(52013u);
+    const uint32_t V = 32u, H = 64u, I = 96u, NH = 2u, NKV = 1u, HD = 32u;
+    const uint32_t CW = 4u, NQK = 2u, NV = 4u, DK = 16u, DV = 16u;
+    const uint32_t INNER = NV * DV; // 64
+    const uint32_t CDIM = 2u * NQK * DK + INNER; // 128
+
+    std::vector<StreamTestTensor> tensors;
+    auto add_f32 = [&](const std::string& name, std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * 4u);
+        std::memcpy(b.data(), vals.data(), b.size());
+        tensors.push_back({name, std::move(dims), 0u, std::move(b)});
+    };
+
+    add_f32("token_embd.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.15f));
+    add_f32("output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32("output.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.15f));
+
+    // Layer 0: DeltaNet-SSM (post_attention_norm acts as pre-FFN norm; no ffn_norm)
+    {
+        const std::string p = "blk.0.";
+        add_f32(p + "attn_norm.weight",           {H},         std::vector<float>(H, 1.0f));
+        add_f32(p + "post_attention_norm.weight", {H},         std::vector<float>(H, 1.0f));
+        add_f32(p + "attn_qkv.weight",            {H, CDIM},   make_rand(rng, static_cast<size_t>(CDIM) * H, 0.08f));
+        add_f32(p + "attn_gate.weight",           {H, INNER},  make_rand(rng, static_cast<size_t>(INNER) * H, 0.08f));
+        add_f32(p + "ssm_alpha.weight",           {H, NV},     make_rand(rng, static_cast<size_t>(NV) * H, 0.1f));
+        add_f32(p + "ssm_beta.weight",            {H, NV},     make_rand(rng, static_cast<size_t>(NV) * H, 0.1f));
+        add_f32(p + "ssm_a",                      {NV},        std::vector<float>{-0.2f, -0.5f, -0.8f, -1.2f});
+        add_f32(p + "ssm_dt.bias",                {NV},        std::vector<float>{0.1f, -0.1f, 0.2f, 0.0f});
+        add_f32(p + "ssm_conv1d.weight",          {CW, CDIM},  make_rand(rng, static_cast<size_t>(CDIM) * CW, 0.2f));
+        add_f32(p + "ssm_norm.weight",            {DV},        std::vector<float>(DV, 1.0f));
+        add_f32(p + "ssm_out.weight",             {INNER, H},  make_rand(rng, static_cast<size_t>(H) * INNER, 0.08f));
+        add_f32(p + "ffn_gate.weight",            {H, I},      make_rand(rng, static_cast<size_t>(I) * H, 0.08f));
+        add_f32(p + "ffn_up.weight",              {H, I},      make_rand(rng, static_cast<size_t>(I) * H, 0.08f));
+        add_f32(p + "ffn_down.weight",            {I, H},      make_rand(rng, static_cast<size_t>(H) * I, 0.08f));
+    }
+
+    // Layer 1: Gated-Q Full Attention (attn_q rows == 2 * NH * HD)
+    {
+        const std::string p = "blk.1.";
+        const uint32_t QDIM = NH * HD, KVDIM = NKV * HD;
+        add_f32(p + "attn_norm.weight",           {H},          std::vector<float>(H, 1.0f));
+        add_f32(p + "post_attention_norm.weight", {H},          std::vector<float>(H, 1.0f));
+        add_f32(p + "attn_q.weight",              {H, 2u * QDIM}, make_rand(rng, static_cast<size_t>(2u * QDIM) * H, 0.08f));
+        add_f32(p + "attn_k.weight",              {H, KVDIM},   make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.08f));
+        add_f32(p + "attn_v.weight",              {H, KVDIM},   make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.08f));
+        add_f32(p + "attn_q_norm.weight",         {HD},         std::vector<float>(HD, 1.0f));
+        add_f32(p + "attn_k_norm.weight",         {HD},         std::vector<float>(HD, 1.0f));
+        add_f32(p + "attn_output.weight",         {QDIM, H},    make_rand(rng, static_cast<size_t>(H) * QDIM, 0.08f));
+        add_f32(p + "ffn_gate.weight",            {H, I},       make_rand(rng, static_cast<size_t>(I) * H, 0.08f));
+        add_f32(p + "ffn_up.weight",              {H, I},       make_rand(rng, static_cast<size_t>(I) * H, 0.08f));
+        add_f32(p + "ffn_down.weight",            {I, H},       make_rand(rng, static_cast<size_t>(H) * I, 0.08f));
+    }
+
+    // Layer 2: Trailing NextN/MTP block (must be ignored!)
+    add_f32("blk.2.nextn.eh_proj.weight", {H, H}, make_rand(rng, static_cast<size_t>(H) * H, 0.05f));
+
+    GgufBuf g;
+    g.data.insert(g.data.end(), {'G', 'G', 'U', 'F'});
+    g.u32(3u);
+    g.u64(tensors.size());
+    g.u64(17u);
+    g.kv_str("general.architecture", "hybrid_ssm");
+    g.kv_u32("hybrid_ssm.block_count", 3u);
+    g.kv_u32("hybrid_ssm.nextn_predict_layers", 1u);
+    g.kv_u32("hybrid_ssm.full_attention_interval", 2u);
+    g.kv_u32("hybrid_ssm.attention.head_count", NH);
+    g.kv_u32("hybrid_ssm.attention.head_count_kv", NKV);
+    g.kv_u32("hybrid_ssm.attention.key_length", HD);
+    g.kv_u32("hybrid_ssm.attention.value_length", HD);
+    g.kv_u32("hybrid_ssm.feed_forward_length", I);
+    g.kv_u32("hybrid_ssm.rope.dimension_count", HD / 2u); // partial RoPE
+    g.kv_f32("hybrid_ssm.rope.freq_base", 10000.0f);
+    g.kv_f32("hybrid_ssm.attention.layer_norm_rms_epsilon", 1e-5f);
+    g.kv_u32("hybrid_ssm.ssm.conv_kernel", CW);
+    g.kv_u32("hybrid_ssm.ssm.group_count", NQK);
+    g.kv_u32("hybrid_ssm.ssm.inner_size", INNER);
+    g.kv_u32("hybrid_ssm.ssm.state_size", DK);
+    g.kv_u32("hybrid_ssm.ssm.time_step_rank", NV);
+
+    uint64_t rel_off = 0ull;
+    for (const auto& t : tensors) {
+        g.str(t.name);
+        g.u32(static_cast<uint32_t>(t.dims.size()));
+        for (uint64_t d : t.dims) g.u64(d);
+        g.u32(t.ggml_type);
+        g.u64(rel_off);
+        rel_off += ((t.bytes.size() + 31u) / 32u) * 32u;
+    }
+    g.pad_align(32u);
+    for (const auto& t : tensors) {
+        g.data.insert(g.data.end(), t.bytes.begin(), t.bytes.end());
+        g.pad_align(32u);
+    }
+
+    const auto tmp_path = std::filesystem::temp_directory_path() / "nexus_v52_ssm_t13.gguf";
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(g.data.data()), static_cast<std::streamsize>(g.data.size()));
+    }
+
+    const std::string p_str = tmp_path.string();
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 64u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 280u * 1024u;
+    cfg.enable_ngram_draft = 1u;
+
+    NexusStreamingRuntime* srt = nexus_streaming_runtime_open_gguf(p_str.c_str(), &cfg);
+    check_ok(srt != nullptr, "t13 DeltaNet-SSM + Gated-Q + NextN open");
+    if (srt) {
+        NexusStreamingStats st{};
+        check_ok(nexus_streaming_runtime_get_stats(srt, &st) == 0 && st.num_layers == 2u,
+                 "t13 trailing NextN layer ignored (num_layers == 2)");
+        const int32_t p0[4] = {1, 4, 9, 16};
+        const int32_t p1[2] = {3, 12};
+        std::vector<float> a0(4u * V), b0(4u * V), pr0(2u * V), pr1(2u * V);
+        check_ok(nexus_streaming_runtime_forward_f32(srt, p0, 4u, 1, a0.data()) == 0 && all_finite(a0),
+                 "t13 forward finite");
+        check_ok(nexus_streaming_runtime_forward_f32(srt, p1, 2u, 0, pr0.data()) == 0,
+                 "t13 update_kv=0 probe");
+        check_ok(nexus_streaming_runtime_forward_f32(srt, p1, 2u, 1, pr1.data()) == 0,
+                 "t13 follow-up commit");
+        check_ok(max_abs_diff(pr0, pr1) < 1e-5f,
+                 "t13 update_kv=0 snapshots & restores SSM + KV state exactly");
+
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_forward_f32(srt, p0, 4u, 1, b0.data()) == 0 &&
+                 max_abs_diff(a0, b0) < 1e-5f,
+                 "t13 reset() clears SSM states deterministically");
+
+        const int32_t rp[6] = {1, 2, 3, 1, 2, 3};
+        std::vector<int32_t> g_out(8, -1);
+        uint32_t ng = 0u;
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_generate_wave(srt, rp, 6u, 8u, nullptr, 4u, g_out.data(), &ng) == 0 && ng == 8u,
+                 "t13 generate_wave succeeds on SSM hybrid");
+        check_ok(nexus_streaming_runtime_get_stats(srt, &st) == 0 && st.draft_proposed == 0ull,
+                 "t13 SSM auto-disables speculative drafting");
+        nexus_streaming_runtime_destroy(srt);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+    std::printf("[INFO] Test 13 (DeltaNet-SSM + Gated-Q + Partial RoPE + NextN) complete\n");
+}
+
+// ============================================================================
+// Test 14: Dual-Geometry SWA + Shared-KV + Variable FFN + V-Norm + Post-Norms
+//          + GeGLU + rope_freqs + Streamed PLE + Softcapping
+// ============================================================================
+void test_swa_shared_kv_geglu_ple_softcap() {
+    std::mt19937 rng(52014u);
+    const uint32_t V = 32u, H = 64u, L = 4u, NH = 2u, NKV = 1u;
+    const uint32_t FULL_HD = 32u, SWA_HD = 16u, PLE_DIM = 16u;
+    const std::vector<bool> swa_pat = {true, false, true, false};
+    const std::vector<uint32_t> ffn_lens = {64u, 96u, 80u, 112u};
+    const float softcap = 10.0f;
+
+    std::vector<StreamTestTensor> tensors;
+    auto add_f32 = [&](const std::string& name, std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * 4u);
+        std::memcpy(b.data(), vals.data(), b.size());
+        tensors.push_back({name, std::move(dims), 0u, std::move(b)});
+    };
+
+    add_f32("token_embd.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.1f));
+    add_f32("output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32("output.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.3f));
+
+    // Global rope_freqs with one huge entry (exercises inv_freq = 0.0f skip)
+    std::vector<float> rfreqs(FULL_HD / 2u, 1.0f);
+    rfreqs.back() = 1e30f;
+    add_f32("rope_freqs.weight", {FULL_HD / 2u}, rfreqs);
+
+    // Global streamed PLE tensors
+    const uint32_t total_ple = L * PLE_DIM;
+    add_f32("per_layer_token_embd.weight", {total_ple, V}, make_rand(rng, static_cast<size_t>(V) * total_ple, 0.1f));
+    add_f32("per_layer_model_proj.weight", {H, total_ple}, make_rand(rng, static_cast<size_t>(total_ple) * H, 0.08f));
+    add_f32("per_layer_proj_norm.weight",  {PLE_DIM},      std::vector<float>(PLE_DIM, 1.0f));
+
+    for (uint32_t l = 0u; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const uint32_t hd = swa_pat[l] ? SWA_HD : FULL_HD;
+        const uint32_t q_dim = NH * hd;
+        const uint32_t kv_dim = NKV * hd;
+        const uint32_t inter = ffn_lens[l];
+        const bool own_kv = (l < 2u); // last 2 layers share KV from l=0 (SWA) and l=1 (Full)
+
+        add_f32(p + "attn_norm.weight",           {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "post_attention_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "ffn_norm.weight",            {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "post_ffw_norm.weight",       {H}, std::vector<float>(H, 1.0f));
+
+        add_f32(p + "attn_q.weight",      {H, q_dim}, make_rand(rng, static_cast<size_t>(q_dim) * H, 0.08f));
+        if (own_kv) {
+            add_f32(p + "attn_k.weight",  {H, kv_dim}, make_rand(rng, static_cast<size_t>(kv_dim) * H, 0.08f));
+            add_f32(p + "attn_v.weight",  {H, kv_dim}, make_rand(rng, static_cast<size_t>(kv_dim) * H, 0.08f));
+        }
+        add_f32(p + "attn_q_norm.weight", {hd}, std::vector<float>(hd, 1.0f));
+        add_f32(p + "attn_k_norm.weight", {hd}, std::vector<float>(hd, 1.0f));
+        add_f32(p + "attn_output.weight", {q_dim, H}, make_rand(rng, static_cast<size_t>(H) * q_dim, 0.08f));
+
+        add_f32(p + "ffn_gate.weight", {H, inter}, make_rand(rng, static_cast<size_t>(inter) * H, 0.08f));
+        add_f32(p + "ffn_up.weight",   {H, inter}, make_rand(rng, static_cast<size_t>(inter) * H, 0.08f));
+        add_f32(p + "ffn_down.weight", {inter, H}, make_rand(rng, static_cast<size_t>(H) * inter, 0.08f));
+
+        add_f32(p + "inp_gate.weight",           {H, PLE_DIM}, make_rand(rng, static_cast<size_t>(PLE_DIM) * H, 0.08f));
+        add_f32(p + "proj.weight",               {PLE_DIM, H}, make_rand(rng, static_cast<size_t>(H) * PLE_DIM, 0.08f));
+        add_f32(p + "post_norm.weight",          {H},          std::vector<float>(H, 1.0f));
+        add_f32(p + "layer_output_scale.weight", {1},          std::vector<float>{0.95f});
+    }
+
+    GgufBuf g;
+    g.data.insert(g.data.end(), {'G', 'G', 'U', 'F'});
+    g.u32(3u);
+    g.u64(tensors.size());
+    g.u64(17u);
+    g.kv_str("general.architecture", "dual_geom");
+    g.kv_u32("dual_geom.block_count", L);
+    g.kv_u32("dual_geom.attention.head_count", NH);
+    g.kv_u32("dual_geom.attention.head_count_kv", NKV);
+    g.kv_u32("dual_geom.attention.key_length", FULL_HD);
+    g.kv_u32("dual_geom.attention.key_length_swa", SWA_HD);
+    g.kv_u32("dual_geom.attention.sliding_window", 3u);
+    gguf_kv_bool_arr(g, "dual_geom.attention.sliding_window_pattern", swa_pat);
+    g.kv_u32("dual_geom.attention.shared_kv_layers", 2u);
+    gguf_kv_u32_arr(g, "dual_geom.feed_forward_length", ffn_lens);
+    g.kv_u32("dual_geom.embedding_length_per_layer_input", PLE_DIM);
+    g.kv_f32("dual_geom.final_logit_softcapping", softcap);
+    g.kv_f32("dual_geom.rope.freq_base", 100000.0f);
+    g.kv_f32("dual_geom.rope.freq_base_swa", 10000.0f);
+    g.kv_u32("dual_geom.rope.dimension_count", FULL_HD);
+    g.kv_u32("dual_geom.rope.dimension_count_swa", SWA_HD);
+    g.kv_f32("dual_geom.attention.layer_norm_rms_epsilon", 1e-5f);
+
+    uint64_t rel_off = 0ull;
+    for (const auto& t : tensors) {
+        g.str(t.name);
+        g.u32(static_cast<uint32_t>(t.dims.size()));
+        for (uint64_t d : t.dims) g.u64(d);
+        g.u32(t.ggml_type);
+        g.u64(rel_off);
+        rel_off += ((t.bytes.size() + 31u) / 32u) * 32u;
+    }
+    g.pad_align(32u);
+    for (const auto& t : tensors) {
+        g.data.insert(g.data.end(), t.bytes.begin(), t.bytes.end());
+        g.pad_align(32u);
+    }
+
+    const auto tmp_path = std::filesystem::temp_directory_path() / "nexus_v52_dualg_t14.gguf";
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(g.data.data()), static_cast<std::streamsize>(g.data.size()));
+    }
+
+    const std::string p_str = tmp_path.string();
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 64u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 360u * 1024u;
+    cfg.head_tile_rows = 16u;
+    cfg.enable_ngram_draft = 1u;
+
+    const int32_t p0[6] = {2, 5, 11, 18, 25, 7};
+    const int32_t p1[2] = {3, 14};
+    std::vector<float> fp32_out(6u * V);
+
+    NexusStreamingRuntime* srt = nexus_streaming_runtime_open_gguf(p_str.c_str(), &cfg);
+    check_ok(srt != nullptr, "t14 SWA + shared-KV + GeGLU + PLE + softcap open");
+    if (srt) {
+        std::vector<float> b0(6u * V), pr0(2u * V), pr1(2u * V);
+        check_ok(nexus_streaming_runtime_forward_f32(srt, p0, 6u, 1, fp32_out.data()) == 0 && all_finite(fp32_out),
+                 "t14 FP32-KV forward finite");
+        bool cap_ok = true;
+        for (float v : fp32_out) {
+            if (std::fabs(v) > softcap + 1e-5f) { cap_ok = false; break; }
+        }
+        check_ok(cap_ok, "t14 final_logit_softcapping bounded");
+
+        check_ok(nexus_streaming_runtime_forward_f32(srt, p1, 2u, 0, pr0.data()) == 0, "t14 update_kv=0 probe");
+        check_ok(nexus_streaming_runtime_forward_f32(srt, p1, 2u, 1, pr1.data()) == 0, "t14 follow-up commit");
+        check_ok(max_abs_diff(pr0, pr1) < 1e-5f, "t14 shared-KV update_kv=0 exact parity");
+
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_forward_f32(srt, p0, 6u, 1, b0.data()) == 0 &&
+                 max_abs_diff(fp32_out, b0) < 1e-5f,
+                 "t14 reset() determinism");
+
+        NexusStreamingStats st{};
+        check_ok(nexus_streaming_runtime_get_stats(srt, &st) == 0 &&
+                 st.ram_bytes_peak <= st.ram_budget_bytes &&
+                 st.num_layers == L,
+                 "t14 bounded RAM");
+        nexus_streaming_runtime_destroy(srt);
+    }
+
+    // Disk-Paged KV parity with variable head_dim & sliding window
+    NexusStreamingConfig dcfg = cfg;
+    dcfg.kv_mode = NEXUS_RT_KV_DISK_PAGED;
+    dcfg.kv_codec_mode = 0;
+    NexusStreamingRuntime* drt = nexus_streaming_runtime_open_gguf(p_str.c_str(), &dcfg);
+    check_ok(drt != nullptr, "t14 Disk-KV dual-geometry open");
+    if (drt) {
+        std::vector<float> d_out(6u * V);
+        check_ok(nexus_streaming_runtime_forward_f32(drt, p0, 6u, 1, d_out.data()) == 0 &&
+                 max_abs_diff(fp32_out, d_out) < 1e-5f,
+                 "t14 Disk-KV vs FP32-KV exact parity");
+        nexus_streaming_runtime_destroy(drt);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+    std::printf("[INFO] Test 14 (SWA + Shared-KV + Var-FFN + V-Norm + GeGLU + PLE + Softcap) complete\n");
+}
+
+// ============================================================================
+// Test 15: Mock GPU Offload Hooks (attach / VRAM cap / detach / re-attach)
+// ============================================================================
+struct MockGpuTensor {
+    int32_t qtype = 0;
+    uint32_t rows = 0u;
+    uint32_t cols = 0u;
+    std::vector<uint8_t> raw;
+};
+
+struct MockGpuCtx {
+    uint64_t put_ok = 0ull;
+    uint64_t remove_calls = 0ull;
+    uint64_t linear_calls = 0ull;
+    uint64_t stream_calls = 0ull;
+    uint64_t bytes_resident = 0ull;
+    uint64_t max_bytes = 0ull;
+    std::vector<std::pair<uint64_t, MockGpuTensor>> slots;
+
+    MockGpuTensor* find(uint64_t tid) {
+        for (auto& kv : slots) {
+            if (kv.first == tid) return &kv.second;
+        }
+        return nullptr;
+    }
+
+    static int32_t put_fn(void* ctx, uint64_t tid, int32_t qtype, const void* raw, uint64_t nbytes, uint32_t rows, uint32_t cols) {
+        auto* self = static_cast<MockGpuCtx*>(ctx);
+        if (!self || !raw || qtype != 0 || nbytes == 0ull) return 0;
+        if (self->max_bytes > 0ull && self->bytes_resident + nbytes > self->max_bytes) return 0;
+        MockGpuTensor t;
+        t.qtype = qtype;
+        t.rows = rows;
+        t.cols = cols;
+        const auto* p = static_cast<const uint8_t*>(raw);
+        t.raw.assign(p, p + static_cast<size_t>(nbytes));
+        self->slots.emplace_back(tid, std::move(t));
+        self->bytes_resident += nbytes;
+        self->put_ok += 1ull;
+        return 1;
+    }
+
+    static int32_t linear_fn(void* ctx, uint64_t tid, int32_t qtype, const float* x, uint32_t M, uint32_t rows, uint32_t cols, float* y) {
+        auto* self = static_cast<MockGpuCtx*>(ctx);
+        if (!self || qtype != 0 || !x || !y) return 0;
+        MockGpuTensor* t = self->find(tid);
+        if (!t || t->rows != rows || t->cols != cols) return 0;
+        ref_linear(reinterpret_cast<const float*>(t->raw.data()), nullptr, rows, cols, x, M, y);
+        self->linear_calls += 1ull;
+        return 1;
+    }
+
+    static int32_t stream_fn(void* ctx, int32_t qtype, const void* raw, uint64_t nbytes, const float* x, uint32_t M, uint32_t rows, uint32_t cols, uint64_t vram_cap_bytes, float* y) {
+        auto* self = static_cast<MockGpuCtx*>(ctx);
+        if (!self || qtype != 0 || !raw || !x || !y || nbytes > vram_cap_bytes) return 0;
+        ref_linear(static_cast<const float*>(raw), nullptr, rows, cols, x, M, y);
+        self->stream_calls += 1ull;
+        return 1;
+    }
+
+    static void remove_fn(void* ctx, uint64_t tid) {
+        auto* self = static_cast<MockGpuCtx*>(ctx);
+        if (!self) return;
+        for (size_t i = 0u; i < self->slots.size(); ++i) {
+            if (self->slots[i].first == tid) {
+                self->bytes_resident -= static_cast<uint64_t>(self->slots[i].second.raw.size());
+                self->slots.erase(self->slots.begin() + static_cast<ptrdiff_t>(i));
+                self->remove_calls += 1ull;
+                return;
+            }
+        }
+    }
+};
+
+void test_gpu_offload_hooks() {
+    std::mt19937 rng(52015u);
+    const uint32_t V = 32u, H = 128u, I = 256u, L = 4u, NH = 4u, NKV = 2u, HD = 32u;
+    const uint32_t QDIM = NH * HD, KVDIM = NKV * HD;
+    std::vector<StreamTestTensor> tensors;
+    auto add_f32 = [&](const std::string& name, std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * 4u);
+        std::memcpy(b.data(), vals.data(), b.size());
+        tensors.push_back({name, std::move(dims), 0u, std::move(b)});
+    };
+    add_f32("token_embd.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.1f));
+    add_f32("output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32("output.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.1f));
+    for (uint32_t l = 0u; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32(p + "attn_norm.weight",   {H},        std::vector<float>(H, 1.0f));
+        add_f32(p + "ffn_norm.weight",    {H},        std::vector<float>(H, 1.0f));
+        add_f32(p + "attn_q.weight",      {H, QDIM},  make_rand(rng, static_cast<size_t>(QDIM) * H, 0.05f));
+        add_f32(p + "attn_k.weight",      {H, KVDIM}, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.05f));
+        add_f32(p + "attn_v.weight",      {H, KVDIM}, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.05f));
+        add_f32(p + "attn_output.weight", {QDIM, H},  make_rand(rng, static_cast<size_t>(H) * QDIM, 0.05f));
+        add_f32(p + "ffn_gate.weight",    {H, I},     make_rand(rng, static_cast<size_t>(I) * H, 0.05f));
+        add_f32(p + "ffn_up.weight",      {H, I},     make_rand(rng, static_cast<size_t>(I) * H, 0.05f));
+        add_f32(p + "ffn_down.weight",    {I, H},     make_rand(rng, static_cast<size_t>(H) * I, 0.05f));
+    }
+
+    const auto tmp_path = std::filesystem::temp_directory_path() / "nexus_v52_gpu_t15.gguf";
+    write_stream_gguf_file(tmp_path, tensors, true, L, NH, NKV, HD, I);
+    const std::string p_str = tmp_path.string();
+
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 32u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 2048u * 1024u;
+    cfg.enable_ngram_draft = 0u;
+
+    NexusStreamingRuntime* srt = nexus_streaming_runtime_open_gguf(p_str.c_str(), &cfg);
+    check_ok(srt != nullptr, "t15 open streaming runtime");
+    MockGpuCtx mock;
+    if (srt) {
+        const int32_t prompt[3] = {2, 9, 17};
+        std::vector<float> l_cpu(3u * V), l_gpu(3u * V);
+        check_ok(nexus_streaming_runtime_forward_f32(srt, prompt, 3u, 1, l_cpu.data()) == 0, "t15 CPU baseline fwd");
+
+        // Each layer 2D weights ~= 590 KB (Q=64KB, K=32KB, V=32KB, O=64KB, G/U/D=128KB each).
+        // Budget 1.0 MB fits ~1 full layer + partial 2nd layer.
+        const uint64_t vram_cap = 1024u * 1024u;
+        mock.max_bytes = vram_cap;
+        NexusStreamGpuHooks hooks{};
+        hooks.user_ctx = &mock;
+        hooks.put_tensor = &MockGpuCtx::put_fn;
+        hooks.linear_f32 = &MockGpuCtx::linear_fn;
+        hooks.stream_linear_f32 = &MockGpuCtx::stream_fn;
+        hooks.remove_tensor = &MockGpuCtx::remove_fn;
+        hooks.vram_budget_bytes = vram_cap;
+        hooks.stream_vram_cap_bytes = 512u * 1024u;
+
+        check_ok(nexus_streaming_runtime_attach_gpu(srt, &hooks) == 0, "t15 attach GPU hooks");
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_forward_f32(srt, prompt, 3u, 1, l_gpu.data()) == 0, "t15 GPU forward");
+        check_ok(max_abs_diff(l_cpu, l_gpu) < 1e-4f, "t15 GPU vs CPU exact numerical parity");
+
+        uint64_t vl = 0ull, vb = 0ull, gc = 0ull, cc = 0ull;
+        check_ok(nexus_streaming_runtime_get_gpu_stats(srt, &vl, &vb, &gc, &cc) == 0, "t15 get_gpu_stats");
+        check_ok(vl > 0ull && vl < L, "t15 partial VRAM layers resident");
+        check_ok(vb > 0ull && vb <= vram_cap && vb == mock.bytes_resident, "t15 VRAM cap strictly respected");
+        check_ok(gc > 0ull && mock.linear_calls > 0ull && mock.stream_calls > 0ull, "t15 GPU linear + stream calls > 0");
+        check_ok(cc > 0ull, "t15 small non-resident tensors fell back to CPU");
+
+        // Re-attach with tighter budget (checks old tensors freed cleanly)
+        hooks.vram_budget_bytes = 300u * 1024u;
+        mock.max_bytes = hooks.vram_budget_bytes;
+        check_ok(nexus_streaming_runtime_attach_gpu(srt, &hooks) == 0, "t15 re-attach GPU hooks");
+        check_ok(nexus_streaming_runtime_get_gpu_stats(srt, &vl, &vb, &gc, &cc) == 0 &&
+                 vb <= hooks.vram_budget_bytes &&
+                 vb == mock.bytes_resident &&
+                 (mock.put_ok - mock.remove_calls) == mock.slots.size(),
+                 "t15 re-attach freed old VRAM tensors (zero leak)");
+
+        // Detach cleanly
+        check_ok(nexus_streaming_runtime_attach_gpu(srt, nullptr) == 0, "t15 detach GPU hooks");
+        check_ok(mock.slots.empty() && mock.bytes_resident == 0ull && mock.put_ok == mock.remove_calls,
+                 "t15 detach freed all tensors");
+
+        // Re-attach and rely on destroy() to release VRAM
+        hooks.vram_budget_bytes = 400u * 1024u;
+        mock.max_bytes = hooks.vram_budget_bytes;
+        check_ok(nexus_streaming_runtime_attach_gpu(srt, &hooks) == 0 && !mock.slots.empty(), "t15 re-attach before destroy");
+        nexus_streaming_runtime_destroy(srt);
+        check_ok(mock.slots.empty() && mock.bytes_resident == 0ull && mock.put_ok == mock.remove_calls,
+                 "t15 destroy freed all GPU tensors (zero leak)");
+    }
+
+    // Null/bad-arg checks for v52 ABI
+    check_ok(nexus_streaming_runtime_open_safetensors(nullptr, nullptr) == nullptr, "t15 open_st null");
+    check_ok(nexus_streaming_runtime_open_safetensors("", nullptr) == nullptr, "t15 open_st empty");
+    check_ok(nexus_streaming_runtime_open_safetensors("missing_nexus_v52_dir", nullptr) == nullptr, "t15 open_st missing");
+    check_ok(nexus_streaming_runtime_attach_gpu(nullptr, nullptr) != 0, "t15 attach_gpu null rt");
+    check_ok(nexus_streaming_runtime_get_gpu_stats(nullptr, nullptr, nullptr, nullptr, nullptr) != 0, "t15 get_gpu_stats null rt");
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+    std::printf("[INFO] Test 15 (GPU Offload Hooks attach/re-attach/detach/destroy) complete\n");
+}
+
+// ============================================================================
+// Test 16: Real-World Hybrid 2-Shard GGUF Gaps (hybrid_hc_arch)
+//   - Fused HC (hc_*_down_inject / hc_*_up / hc_*_norm) + output_hc_* (NO output_norm.weight!)
+//   - Fused DeltaNet (attn_qkv_gate + ssm_beta_alpha + ssm_a / ssm_a_log)
+//   - Lightning Indexer (indexer.{q_proj,k_proj,q_norm,k_norm}, no idx_w) + attn_q_norm/attn_k_norm
+//   - Conv1d + Key/Value Lazy PLE from Shard-2 per_layer_token_embd.weight (poly ngram hash)
+//   - Quantized 3D MoE (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S, Q2_K, Q3_K) + ffn_gate_inp_shexp
+//   - Trailing NextN/MTP blk.3 truncated via nextn_predict_layers (and via .nextn. scan)
+//   - Default cfg (nullptr) auto-disables enable_ngram_draft on recurrent/SSM models
+// ============================================================================
+static uint16_t f32_to_fp16_bits(float v) noexcept {
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &v, 4u);
+    const uint32_t sign = (bits >> 16u) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((bits >> 23u) & 0xFFu) - 127 + 15;
+    uint32_t mant = bits & 0x007FFFFFu;
+    if (exp <= 0) return static_cast<uint16_t>(sign);
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | (mant >> 13u));
+}
+
+static std::vector<uint8_t> to_fp16_bytes(const std::vector<float>& vals) {
+    std::vector<uint8_t> out(vals.size() * 2u);
+    for (size_t i = 0u; i < vals.size(); ++i) {
+        const uint16_t h = f32_to_fp16_bits(vals[i]);
+        std::memcpy(out.data() + i * 2u, &h, 2u);
+    }
+    return out;
+}
+
+static void gguf_kv_u64_arr(GgufBuf& g, const std::string& k, const std::vector<uint64_t>& vals) {
+    g.str(k);
+    g.u32(9u);
+    g.u32(10u);
+    g.u64(vals.size());
+    for (uint64_t v : vals) g.u64(v);
+}
+
+static void write_hybrid_hc_gguf_shard(
+    const std::filesystem::path& path,
+    const std::vector<StreamTestTensor>& tensors,
+    bool with_meta,
+    bool include_nextn_kv,
+    uint32_t num_layers_kv,
+    uint32_t nh,
+    uint32_t nkv,
+    uint32_t hd,
+    uint32_t hc_c,
+    uint32_t hc_r,
+    uint32_t nqk_ssm,
+    uint32_t nv_ssm,
+    uint32_t dk_ssm,
+    uint32_t dv_ssm,
+    uint32_t cw_ssm,
+    uint32_t idx_h,
+    uint32_t idx_d,
+    uint32_t idx_topk,
+    uint32_t num_experts,
+    uint32_t top_k_exp,
+    uint32_t inter_exp,
+    uint32_t shared_inter,
+    uint32_t ple_dim
+) {
+    GgufBuf g;
+    g.data.insert(g.data.end(), {'G', 'G', 'U', 'F'});
+    g.u32(3u);
+    g.u64(tensors.size());
+    uint64_t n_kv = 1u;
+    if (with_meta) {
+        n_kv += 29u + (include_nextn_kv ? 1u : 0u);
+    }
+    g.u64(n_kv);
+    g.kv_str("general.architecture", "hybrid_hc_arch");
+    if (with_meta) {
+        g.kv_u32("hybrid_hc_arch.block_count", num_layers_kv);
+        if (include_nextn_kv) {
+            g.kv_u32("hybrid_hc_arch.nextn_predict_layers", 1u);
+        }
+        g.kv_u32("hybrid_hc_arch.context_length", 64u);
+        g.kv_u32("hybrid_hc_arch.attention.head_count", nh);
+        g.kv_u32("hybrid_hc_arch.attention.head_count_kv", nkv);
+        g.kv_u32("hybrid_hc_arch.attention.key_length", hd);
+        g.kv_f32("hybrid_hc_arch.attention.layer_norm_rms_epsilon", 1e-5f);
+        g.kv_f32("hybrid_hc_arch.rope.freq_base", 10000.0f);
+        g.kv_u32("hybrid_hc_arch.hyper_connection.count", hc_c);
+        g.kv_u32("hybrid_hc_arch.hyper_connection.low_rank", hc_r);
+        g.kv_u32("hybrid_hc_arch.ssm.conv_kernel", cw_ssm);
+        g.kv_u32("hybrid_hc_arch.ssm.group_count", nqk_ssm);
+        g.kv_u32("hybrid_hc_arch.ssm.time_step_rank", nv_ssm);
+        g.kv_u32("hybrid_hc_arch.ssm.state_size", dk_ssm);
+        g.kv_u32("hybrid_hc_arch.ssm.inner_size", nv_ssm * dv_ssm);
+        g.kv_u32("hybrid_hc_arch.attention.indexer.head_count", idx_h);
+        g.kv_u32("hybrid_hc_arch.attention.indexer.key_length", idx_d);
+        g.kv_u32("hybrid_hc_arch.attention.indexer.top_k", idx_topk);
+        g.kv_u32("hybrid_hc_arch.expert_count", num_experts);
+        g.kv_u32("hybrid_hc_arch.expert_used_count", top_k_exp);
+        g.kv_u32("hybrid_hc_arch.expert_feed_forward_length", inter_exp);
+        g.kv_u32("hybrid_hc_arch.expert_shared_feed_forward_length", shared_inter);
+        g.kv_u32("hybrid_hc_arch.embedding_length_per_layer_input", ple_dim);
+        g.kv_u32("hybrid_hc_arch.ple.ngram_size", 2u);
+        g.kv_u32("hybrid_hc_arch.ple.heads_per_ngram", 2u);
+        g.kv_u32("hybrid_hc_arch.ple.conv_kernel", 4u);
+        gguf_kv_u64_arr(g, "hybrid_hc_arch.ple.head_offsets", {0ull, 32ull, 64ull, 96ull});
+        gguf_kv_u64_arr(g, "hybrid_hc_arch.ple.head_vocab_sizes", {32ull, 32ull, 32ull, 32ull});
+        gguf_kv_u64_arr(g, "hybrid_hc_arch.ple.layer_multipliers", {131ull, 257ull});
+        gguf_kv_u32_arr(g, "hybrid_hc_arch.ple.layers", {1u});
+    }
+    uint64_t rel_off = 0ull;
+    for (const auto& t : tensors) {
+        g.str(t.name);
+        g.u32(static_cast<uint32_t>(t.dims.size()));
+        for (uint64_t d : t.dims) g.u64(d);
+        g.u32(t.ggml_type);
+        g.u64(rel_off);
+        rel_off += ((t.bytes.size() + 31u) / 32u) * 32u;
+    }
+    g.pad_align(32u);
+    for (const auto& t : tensors) {
+        g.data.insert(g.data.end(), t.bytes.begin(), t.bytes.end());
+        g.pad_align(32u);
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(g.data.data()), static_cast<std::streamsize>(g.data.size()));
+}
+
+static float vec_variance(const std::vector<float>& v) {
+    if (v.empty()) return 0.0f;
+    double mean = 0.0;
+    for (float x : v) mean += static_cast<double>(x);
+    mean /= static_cast<double>(v.size());
+    double var = 0.0;
+    for (float x : v) {
+        const double d = static_cast<double>(x) - mean;
+        var += d * d;
+    }
+    return static_cast<float>(var / static_cast<double>(v.size()));
+}
+
+void test_hybrid_hc_arch_all_gaps() {
+    std::mt19937 rng(53016u);
+    const uint32_t V = 32u, H = 256u, C = 4u, CH = C * H, R = 16u;
+    const uint32_t NH = 4u, NKV = 2u, HD = 64u, QDIM = NH * HD, KVDIM = NKV * HD;
+    const uint32_t NQK = 2u, NV = 4u, DK = 32u, DV = 64u, INNER = NV * DV, CW = 4u;
+    const uint32_t CDIM = 2u * NQK * DK + INNER; // 384
+    const uint32_t IDX_H = 4u, IDX_D = 32u, IDX_TOPK = 2u;
+    const uint32_t E = 4u, TOPK_E = 2u, INTER = 256u, SH_INTER = 64u;
+    const uint32_t PLE_ROW = 256u, PLE_ROWS = 128u, PLE_IN = 4u * PLE_ROW, PLE_K = 4u;
+
+    std::vector<StreamTestTensor> s1, s2;
+    auto add_f32 = [](std::vector<StreamTestTensor>& dst, const std::string& nm,
+                      std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * 4u);
+        std::memcpy(b.data(), vals.data(), b.size());
+        dst.push_back({nm, std::move(dims), 0u, std::move(b)});
+    };
+    auto add_f16 = [](std::vector<StreamTestTensor>& dst, const std::string& nm,
+                      std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        dst.push_back({nm, std::move(dims), 1u, to_fp16_bytes(vals)});
+    };
+    auto add_bf16 = [](std::vector<StreamTestTensor>& dst, const std::string& nm,
+                       std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        dst.push_back({nm, std::move(dims), 30u, to_bf16_bytes(vals)});
+    };
+    auto add_q = [&](std::vector<StreamTestTensor>& dst, const std::string& nm,
+                     std::vector<uint64_t> dims, int32_t qt, const std::vector<float>& vals) {
+        const uint32_t cols = static_cast<uint32_t>(dims[0]);
+        uint64_t rows = 1ull;
+        for (size_t i = 1u; i < dims.size(); ++i) rows *= dims[i];
+        auto qb = pack_weight(qt, vals, static_cast<uint32_t>(rows), cols);
+        check_ok(!qb.empty(), ("t16 pack " + nm).c_str());
+        dst.push_back({nm, std::move(dims), static_cast<uint32_t>(qt), std::move(qb)});
+    };
+    auto add_hc = [&](std::vector<StreamTestTensor>& dst, const std::string& pfx) {
+        for (const char* kind : {"hc_attn", "hc_ffn"}) {
+            const std::string base = pfx + kind;
+            add_f32(dst, base + "_norm.weight", {CH}, std::vector<float>(CH, 1.0f));
+            add_q(dst, base + "_down_inject.weight", {CH, R + C}, NEXUS_QTYPE_Q5_K,
+                  make_rand(rng, static_cast<size_t>(R + C) * CH, 0.04f));
+            add_bf16(dst, base + "_up.weight", {R, CH},
+                     make_rand(rng, static_cast<size_t>(CH) * R, 0.04f));
+        }
+    };
+    auto add_dn = [&](std::vector<StreamTestTensor>& dst, const std::string& pfx, bool use_a_log) {
+        add_q(dst, pfx + "attn_qkv_gate.weight", {H, CDIM + INNER}, NEXUS_QTYPE_Q4_K,
+              make_rand(rng, static_cast<size_t>(CDIM + INNER) * H, 0.04f));
+        add_bf16(dst, pfx + "ssm_beta_alpha.weight", {H, 2u * NV},
+                 make_rand(rng, static_cast<size_t>(2u * NV) * H, 0.04f));
+        add_f32(dst, pfx + "ssm_conv1d.weight", {CW, CDIM},
+                make_rand(rng, static_cast<size_t>(CDIM) * CW, 0.2f));
+        if (use_a_log) {
+            add_f32(dst, pfx + "ssm_a_log", {NV}, std::vector<float>(NV, -0.5f));
+        } else {
+            add_f32(dst, pfx + "ssm_a", {NV}, std::vector<float>(NV, -0.3f));
+        }
+        add_f32(dst, pfx + "ssm_dt.bias", {NV}, std::vector<float>(NV, 0.1f));
+        add_f32(dst, pfx + "ssm_norm.weight", {DV}, std::vector<float>(DV, 1.0f));
+        add_q(dst, pfx + "ssm_out.weight", {INNER, H}, NEXUS_QTYPE_Q6_K,
+              make_rand(rng, static_cast<size_t>(H) * INNER, 0.04f));
+    };
+
+    // Shard 1: token_embd + output_hc_* (NO output_norm.weight!) + blk.0..blk.3
+    add_bf16(s1, "token_embd.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.15f));
+    add_q(s1, "output.weight", {H, V}, NEXUS_QTYPE_Q8_0, make_rand(rng, static_cast<size_t>(V) * H, 0.12f));
+    add_f32(s1, "output_hc_norm.weight", {CH}, std::vector<float>(CH, 1.0f));
+    add_q(s1, "output_hc_down.weight", {CH, R}, NEXUS_QTYPE_Q5_K,
+          make_rand(rng, static_cast<size_t>(R) * CH, 0.04f));
+    add_bf16(s1, "output_hc_up.weight", {R, CH},
+             make_rand(rng, static_cast<size_t>(CH) * R, 0.04f));
+
+    // blk.0: DeltaNet (fused) + fused HC + 3D MoE (IQ2_XS/IQ2_S) + shared expert + ffn_gate_inp_shexp
+    {
+        const std::string p = "blk.0.";
+        add_f32(s1, p + "attn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(s1, p + "ffn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_hc(s1, p);
+        add_dn(s1, p, false);
+        add_f32(s1, p + "ffn_gate_inp.weight", {H, E}, make_rand(rng, static_cast<size_t>(E) * H, 0.1f));
+        add_q(s1, p + "ffn_gate_exps.weight", {H, INTER, E}, NEXUS_QTYPE_IQ2_XS,
+              make_rand(rng, static_cast<size_t>(E) * INTER * H, 0.04f));
+        add_q(s1, p + "ffn_up_exps.weight", {H, INTER, E}, NEXUS_QTYPE_IQ2_S,
+              make_rand(rng, static_cast<size_t>(E) * INTER * H, 0.04f));
+        add_q(s1, p + "ffn_down_exps.weight", {INTER, H, E}, NEXUS_QTYPE_IQ2_S,
+              make_rand(rng, static_cast<size_t>(E) * H * INTER, 0.04f));
+        add_q(s1, p + "ffn_gate_shexp.weight", {H, SH_INTER}, NEXUS_QTYPE_Q4_0,
+              make_rand(rng, static_cast<size_t>(SH_INTER) * H, 0.05f));
+        add_q(s1, p + "ffn_up_shexp.weight", {H, SH_INTER}, NEXUS_QTYPE_Q4_0,
+              make_rand(rng, static_cast<size_t>(SH_INTER) * H, 0.05f));
+        add_q(s1, p + "ffn_down_shexp.weight", {SH_INTER, H}, NEXUS_QTYPE_Q4_0,
+              make_rand(rng, static_cast<size_t>(H) * SH_INTER, 0.05f));
+        add_f32(s1, p + "ffn_gate_inp_shexp.weight", {H}, make_rand(rng, H, 0.2f));
+    }
+
+    // blk.1: DeltaNet (fused, ssm_a_log) + fused HC + Conv1d/KV Lazy PLE + fused 3D MoE (IQ2_XXS/IQ2_XS)
+    {
+        const std::string p = "blk.1.";
+        add_f32(s1, p + "attn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(s1, p + "ffn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_hc(s1, p);
+        add_dn(s1, p, true);
+        add_f32(s1, p + "ple_conv1d.weight", {PLE_K, CH}, make_rand(rng, static_cast<size_t>(CH) * PLE_K, 0.2f));
+        add_q(s1, p + "ple_key.weight", {PLE_IN, CH}, NEXUS_QTYPE_Q5_K,
+              make_rand(rng, static_cast<size_t>(CH) * PLE_IN, 0.04f));
+        add_q(s1, p + "ple_value.weight", {PLE_IN, H}, NEXUS_QTYPE_Q4_K,
+              make_rand(rng, static_cast<size_t>(H) * PLE_IN, 0.04f));
+        add_f32(s1, p + "ple_norm_conv.weight", {CH}, std::vector<float>(CH, 1.0f));
+        add_f32(s1, p + "ple_norm_key.weight", {CH}, std::vector<float>(CH, 1.0f));
+        add_f32(s1, p + "ple_norm_query.weight", {CH}, std::vector<float>(CH, 1.0f));
+        add_f32(s1, p + "ffn_gate_inp.weight", {H, E}, make_rand(rng, static_cast<size_t>(E) * H, 0.1f));
+        add_q(s1, p + "ffn_gate_up_exps.weight", {H, 2u * INTER, E}, NEXUS_QTYPE_IQ2_XXS,
+              make_rand(rng, static_cast<size_t>(E) * (2u * INTER) * H, 0.04f));
+        add_q(s1, p + "ffn_down_exps.weight", {INTER, H, E}, NEXUS_QTYPE_IQ2_XS,
+              make_rand(rng, static_cast<size_t>(E) * H * INTER, 0.04f));
+    }
+
+    // blk.2: Full attention (IQ4_NL/Q8_0/F16/IQ4_XS) + attn_q_norm/k_norm + Lightning Indexer + fused HC + 3D MoE (Q2_K/Q3_K/IQ3_S) + shexp gate
+    {
+        const std::string p = "blk.2.";
+        add_f32(s1, p + "attn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(s1, p + "ffn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_hc(s1, p);
+        add_q(s1, p + "attn_q.weight", {H, QDIM}, NEXUS_QTYPE_IQ4_NL,
+              make_rand(rng, static_cast<size_t>(QDIM) * H, 0.05f));
+        add_q(s1, p + "attn_k.weight", {H, KVDIM}, NEXUS_QTYPE_Q8_0,
+              make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.05f));
+        add_f16(s1, p + "attn_v.weight", {H, KVDIM},
+                make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.05f));
+        add_q(s1, p + "attn_output.weight", {QDIM, H}, NEXUS_QTYPE_IQ4_XS,
+              make_rand(rng, static_cast<size_t>(H) * QDIM, 0.05f));
+        add_f32(s1, p + "attn_q_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+        add_f32(s1, p + "attn_k_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+        add_bf16(s1, p + "indexer.q_proj.weight", {H, IDX_H * IDX_D},
+                 make_rand(rng, static_cast<size_t>(IDX_H * IDX_D) * H, 0.08f));
+        add_bf16(s1, p + "indexer.k_proj.weight", {H, IDX_D},
+                 make_rand(rng, static_cast<size_t>(IDX_D) * H, 0.08f));
+        add_f32(s1, p + "indexer.q_norm.weight", {IDX_D}, std::vector<float>(IDX_D, 1.0f));
+        add_f32(s1, p + "indexer.k_norm.weight", {IDX_D}, std::vector<float>(IDX_D, 1.0f));
+        add_f32(s1, p + "ffn_gate_inp.weight", {H, E}, make_rand(rng, static_cast<size_t>(E) * H, 0.1f));
+        add_q(s1, p + "ffn_gate_exps.weight", {H, INTER, E}, NEXUS_QTYPE_Q2_K,
+              make_rand(rng, static_cast<size_t>(E) * INTER * H, 0.04f));
+        add_q(s1, p + "ffn_up_exps.weight", {H, INTER, E}, NEXUS_QTYPE_Q3_K,
+              make_rand(rng, static_cast<size_t>(E) * INTER * H, 0.04f));
+        add_q(s1, p + "ffn_down_exps.weight", {INTER, H, E}, NEXUS_QTYPE_IQ3_S,
+              make_rand(rng, static_cast<size_t>(E) * H * INTER, 0.04f));
+        add_q(s1, p + "ffn_gate_shexp.weight", {H, SH_INTER}, NEXUS_QTYPE_Q4_0,
+              make_rand(rng, static_cast<size_t>(SH_INTER) * H, 0.05f));
+        add_q(s1, p + "ffn_up_shexp.weight", {H, SH_INTER}, NEXUS_QTYPE_Q4_0,
+              make_rand(rng, static_cast<size_t>(SH_INTER) * H, 0.05f));
+        add_q(s1, p + "ffn_down_shexp.weight", {SH_INTER, H}, NEXUS_QTYPE_Q4_0,
+              make_rand(rng, static_cast<size_t>(H) * SH_INTER, 0.05f));
+        add_f32(s1, p + "ffn_gate_inp_shexp.weight", {H}, make_rand(rng, H, 0.2f));
+    }
+
+    // blk.3: trailing speculative NextN/MTP block (MUST be truncated cleanly!)
+    add_f32(s1, "blk.3.nextn.eh_proj.weight", {2u * H, H}, make_rand(rng, static_cast<size_t>(H) * 2u * H, 0.01f));
+    add_f32(s1, "blk.3.nextn.enorm.weight", {H}, std::vector<float>(H, 1.0f));
+
+    // Shard 2: lazy PLE embedding table (`per_layer_token_embd.weight`)
+    add_q(s2, "per_layer_token_embd.weight", {PLE_ROW, PLE_ROWS}, NEXUS_QTYPE_IQ4_NL,
+          make_rand(rng, static_cast<size_t>(PLE_ROWS) * PLE_ROW, 0.1f));
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "nexus_t16_hybrid_hc";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    const auto shard1 = tmp_dir / "hybrid-00001-of-00002.gguf";
+    const auto shard2 = tmp_dir / "hybrid-00002-of-00002.gguf";
+    write_hybrid_hc_gguf_shard(shard1, s1, true, true, 4u, NH, NKV, HD, C, R, NQK, NV, DK, DV, CW,
+                               IDX_H, IDX_D, IDX_TOPK, E, TOPK_E, INTER, SH_INTER, PLE_ROW);
+    write_hybrid_hc_gguf_shard(shard2, s2, false, false, 0u, NH, NKV, HD, C, R, NQK, NV, DK, DV, CW,
+                               IDX_H, IDX_D, IDX_TOPK, E, TOPK_E, INTER, SH_INTER, PLE_ROW);
+
+    const int32_t prompt[5] = {1, 7, 13, 21, 5};
+    std::vector<float> h_prefill(5u * V), h_step(5u * V);
+    std::vector<float> s_prefill(5u * V), s_step(5u * V);
+
+    // 1. NexusHybridRuntime (`nexus_universal_runtime_load_gguf`)
+    bool hrt_ok = false;
+    NexusHybridRuntime* hrt = nexus_universal_runtime_load_gguf(shard1.string().c_str(), 32u, 32ull * 1024ull);
+    check_ok(hrt != nullptr, "t16 universal hybrid_hc_arch load");
+    if (hrt) {
+        hrt_ok = true;
+        check_ok(nexus_hybrid_runtime_forward_f32(
+                     hrt, prompt, 5u, 0u, 1, nullptr, 0u, 0u, 0u, nullptr, h_prefill.data()) == 0,
+                 "t16 hybrid prefill(5)");
+        check_ok(all_finite(h_prefill) && vec_variance(h_prefill) > 1e-6f,
+                 "t16 hybrid logits finite & non-zero variance");
+
+        // update_state=0 non-mutating probe check
+        std::vector<float> hp0(V), hp1(V);
+        const int32_t probe_tok = 9;
+        check_ok(nexus_hybrid_runtime_forward_f32(
+                     hrt, &probe_tok, 1u, 5u, 0, nullptr, 0u, 0u, 0u, nullptr, hp0.data()) == 0 &&
+                 nexus_hybrid_runtime_forward_f32(
+                     hrt, &probe_tok, 1u, 5u, 1, nullptr, 0u, 0u, 0u, nullptr, hp1.data()) == 0 &&
+                 max_abs_diff(hp0, hp1) < 1e-5f,
+                 "t16 hybrid update_state=0 exact parity");
+
+        // Token-by-token decode parity (checks rolling ple_conv1d + ple_tok_history + SSM + indexer)
+        nexus_hybrid_runtime_reset(hrt);
+        for (uint32_t t = 0u; t < 5u; ++t) {
+            check_ok(nexus_hybrid_runtime_forward_f32(
+                         hrt, &prompt[t], 1u, t, 1, nullptr, 0u, 0u, 0u, nullptr, h_step.data() + static_cast<size_t>(t) * V) == 0,
+                     "t16 hybrid step(1)");
+        }
+        check_ok(max_abs_diff(h_prefill, h_step) < 1e-3f, "t16 hybrid prefill(5) vs step(1)*5 parity");
+        nexus_hybrid_runtime_destroy(hrt);
+    }
+
+    // 2. NexusStreamingRuntime (`nexus_streaming_runtime_open_gguf`) with explicit bounded budget
+    NexusStreamingConfig scfg{};
+    scfg.max_seq_len = 32u;
+    scfg.ring_slots = 2u;
+    scfg.kv_mode = NEXUS_RT_KV_FP32;
+    scfg.ram_budget_bytes = 1536ull * 1024ull; // tighter than total layers + experts + shard-2 PLE
+    scfg.head_tile_rows = 16u;
+    scfg.enable_ngram_draft = 0u;
+    NexusStreamingRuntime* srt = nexus_streaming_runtime_open_gguf(shard1.string().c_str(), &scfg);
+    check_ok(srt != nullptr, "t16 streaming hybrid_hc_arch open");
+    if (srt) {
+        check_ok(nexus_streaming_runtime_forward_f32(srt, prompt, 5u, 1, s_prefill.data()) == 0,
+                 "t16 streaming prefill(5)");
+        check_ok(all_finite(s_prefill) && vec_variance(s_prefill) > 1e-6f,
+                 "t16 streaming logits finite & non-zero variance");
+
+        if (!hrt_ok) {
+            check_ok(false, "t16 cross-runtime parity skipped because hrt was null");
+        } else {
+            check_ok(max_abs_diff(h_prefill, s_prefill) < 1e-3f,
+                     "t16 streaming vs universal hybrid exact parity");
+        }
+
+        // update_kv=0 non-mutating probe check
+        std::vector<float> sp0(V), sp1(V);
+        const int32_t probe_tok = 9;
+        check_ok(nexus_streaming_runtime_forward_f32(srt, &probe_tok, 1u, 0, sp0.data()) == 0 &&
+                 nexus_streaming_runtime_forward_f32(srt, &probe_tok, 1u, 1, sp1.data()) == 0 &&
+                 max_abs_diff(sp0, sp1) < 1e-5f,
+                 "t16 streaming update_kv=0 exact parity");
+
+        // Token-by-token decode parity
+        nexus_streaming_runtime_reset(srt);
+        for (uint32_t t = 0u; t < 5u; ++t) {
+            check_ok(nexus_streaming_runtime_forward_f32(
+                         srt, &prompt[t], 1u, 1, s_step.data() + static_cast<size_t>(t) * V) == 0,
+                     "t16 streaming step(1)");
+        }
+        check_ok(max_abs_diff(s_prefill, s_step) < 1e-3f, "t16 streaming prefill(5) vs step(1)*5 parity");
+
+        NexusStreamingStats st{};
+        check_ok(nexus_streaming_runtime_get_stats(srt, &st) == 0 &&
+                 st.num_layers == 3u &&
+                 st.ram_bytes_peak <= st.ram_budget_bytes &&
+                 st.streamed_layers > 0u,
+                 "t16 streaming truncated NextN (3 layers), streamed & bounded RAM");
+        nexus_streaming_runtime_destroy(srt);
+    }
+
+    // 2b. Disk-Paged KV parity with Lightning Indexer + hybrid_hc_arch
+    NexusStreamingConfig dcfg = scfg;
+    dcfg.kv_mode = NEXUS_RT_KV_DISK_PAGED;
+    dcfg.kv_codec_mode = 0;
+    NexusStreamingRuntime* srt_disk = nexus_streaming_runtime_open_gguf(shard1.string().c_str(), &dcfg);
+    check_ok(srt_disk != nullptr, "t16 disk-kv streaming open");
+    if (srt_disk) {
+        std::vector<float> s_disk(5u * V);
+        check_ok(nexus_streaming_runtime_forward_f32(srt_disk, prompt, 5u, 1, s_disk.data()) == 0 &&
+                 all_finite(s_disk) &&
+                 max_abs_diff(s_prefill, s_disk) < 1e-4f,
+                 "t16 disk-kv vs fp32-kv exact parity");
+        nexus_streaming_runtime_destroy(srt_disk);
+    }
+
+    // 3. Streaming open with cfg_or_null == nullptr (verifies SSM auto-disables enable_ngram_draft)
+    NexusStreamingRuntime* srt_def = nexus_streaming_runtime_open_gguf(shard1.string().c_str(), nullptr);
+    check_ok(srt_def != nullptr, "t16 streaming open with default cfg=nullptr");
+    if (srt_def) {
+        std::vector<int32_t> gen(6, -1);
+        uint32_t n_gen = 0u;
+        const int32_t rp[6] = {1, 2, 3, 1, 2, 3};
+        check_ok(nexus_streaming_runtime_generate_wave(srt_def, rp, 6u, 6u, nullptr, 4u, gen.data(), &n_gen) == 0 &&
+                 n_gen == 6u,
+                 "t16 default cfg generate_wave succeeds");
+        NexusStreamingStats dst{};
+        check_ok(nexus_streaming_runtime_get_stats(srt_def, &dst) == 0 &&
+                 dst.num_layers == 3u &&
+                 dst.draft_proposed == 0ull,
+                 "t16 default cfg auto-disabled ngram draft on SSM model");
+        nexus_streaming_runtime_destroy(srt_def);
+    }
+
+    // 4. Truncation via `.nextn.` scan when nextn_predict_layers metadata is absent
+    const auto shard1_nonextn = tmp_dir / "nonextn-00001-of-00002.gguf";
+    const auto shard2_nonextn = tmp_dir / "nonextn-00002-of-00002.gguf";
+    write_hybrid_hc_gguf_shard(shard1_nonextn, s1, true, false, 4u, NH, NKV, HD, C, R, NQK, NV, DK, DV, CW,
+                               IDX_H, IDX_D, IDX_TOPK, E, TOPK_E, INTER, SH_INTER, PLE_ROW);
+    write_hybrid_hc_gguf_shard(shard2_nonextn, s2, false, false, 0u, NH, NKV, HD, C, R, NQK, NV, DK, DV, CW,
+                               IDX_H, IDX_D, IDX_TOPK, E, TOPK_E, INTER, SH_INTER, PLE_ROW);
+    NexusHybridRuntime* hrt2 = nexus_universal_runtime_load_gguf(shard1_nonextn.string().c_str(), 16u, 32ull * 1024ull);
+    check_ok(hrt2 != nullptr, "t16 universal truncates .nextn. block without nextn_predict_layers");
+    if (hrt2) nexus_hybrid_runtime_destroy(hrt2);
+    NexusStreamingRuntime* srt2 = nexus_streaming_runtime_open_gguf(shard1_nonextn.string().c_str(), &scfg);
+    check_ok(srt2 != nullptr, "t16 streaming truncates .nextn. block without nextn_predict_layers");
+    if (srt2) {
+        NexusStreamingStats st2{};
+        check_ok(nexus_streaming_runtime_get_stats(srt2, &st2) == 0 && st2.num_layers == 3u,
+                 "t16 streaming num_layers==3 without nextn_predict_layers");
+        nexus_streaming_runtime_destroy(srt2);
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::printf("[INFO] Test 16 (hybrid_hc_arch: Fused HC, Fused DeltaNet, Indexer, Conv-PLE, 3D MoE, NextN) complete\n");
+}
+
 } // namespace
 
 int main() {
-    std::printf("=== NEXUS v51.0 INFINITY Native Runtime Tests ===\n");
+    std::printf("=== NEXUS v52.0 OMNIVERSAL Native Runtime Tests ===\n");
     test_tokenizers();
     test_dense_runtime_qtype(0,                   "Dense F32 / FP32 KV",       1e-4f, NEXUS_RT_KV_FP32);
     test_dense_runtime_qtype(NEXUS_QTYPE_Q4_0,    "Dense Q4_0 / FP32 KV",      1e-3f, NEXUS_RT_KV_FP32);
@@ -1761,6 +3057,11 @@ int main() {
     test_streaming_sharded_q5k_iq2s();
     test_streaming_wave_disk_kv();
     test_streaming_reset_tiled_probe_safety();
+    test_safetensors_bf16_streaming();
+    test_hybrid_deltanet_gated_q_nextn();
+    test_swa_shared_kv_geglu_ple_softcap();
+    test_gpu_offload_hooks();
+    test_hybrid_hc_arch_all_gaps();
     std::printf("=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

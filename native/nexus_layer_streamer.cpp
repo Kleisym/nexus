@@ -523,6 +523,8 @@ inline bool is_valid_dtype_tag(uint32_t tag) noexcept {
            tag == NEXUS_LAYER_DTYPE_IQ4_NL ||
            tag == NEXUS_LAYER_DTYPE_IQ2_S ||
            tag == NEXUS_LAYER_DTYPE_IQ4_XS ||
+           tag == NEXUS_LAYER_DTYPE_Q2_K ||
+           tag == NEXUS_LAYER_DTYPE_Q3_K ||
            tag == NEXUS_LAYER_DTYPE_NXQ4_H ||
            tag == NEXUS_LAYER_DTYPE_NXQ2_H ||
            tag == NEXUS_LAYER_DTYPE_NXQ2_E8 ||

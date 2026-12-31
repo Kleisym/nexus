@@ -1,4 +1,4 @@
-name: NEXUS v51.0 INFINITY CI
+name: NEXUS v52.0 OMNIVERSAL CI
 
 on:
   push:
@@ -111,7 +111,7 @@ jobs:
                   print("  -", item)
               sys.exit(1)
 
-          # Verify immutable OpenCL Part2 kernel checksum (LF-normalized) and all Part1..Part41 invariants.
+          # Verify immutable OpenCL Part2 kernel checksum (LF-normalized) and all Part1..Part43 invariants.
           import ast
           import hashlib
 
@@ -122,8 +122,8 @@ jobs:
               ocl_txt,
               re.S,
           )
-          if len(parts) < 41:
-              print(f"Hygiene audit failed: expected >= 41 OpenCL kernel parts, found {len(parts)}")
+          if len(parts) < 43:
+              print(f"Hygiene audit failed: expected >= 43 OpenCL kernel parts, found {len(parts)}")
               sys.exit(1)
           part2_sha = None
           for pname, pbody in parts:
@@ -316,7 +316,20 @@ jobs:
                   "bench_23_v51_infinity_giant_on_small_hw",
               ],
           )
-          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (41 OpenCL parts, Part2 SHA-256, 4 plugin defaults OFF, legacy wrapper eradicated, zero .py BOM, bench_13..23 AST zero-sleep).")
+          _v52_entries = [
+              "bench_15_q2k_q3k_native_parity",
+              "bench_16_raw_bf16_bridge_gemm",
+              "bench_17_bf16_safetensors_streaming",
+              "bench_18_hf_tokenizer_json_roundtrip",
+              "bench_19_pattern_b_deltanet_ssm_gguf",
+              "bench_20_pattern_c_swa_shared_kv_ple_gguf",
+              "bench_21_stream_gpu_hooks_opencl_part42_43",
+              "bench_22_nxls_moe_q2k_q3k_support",
+              "bench_23_safetensors_runner_native",
+              "bench_24_refutation_15proof_summary",
+          ]
+          _check_zero_sleep("bench/bench_universal_v52.py", _v52_entries)
+          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (43 OpenCL parts, Part2 SHA-256, 4 plugin defaults OFF, legacy wrapper eradicated, zero .py BOM, bench_13..24 AST zero-sleep).")
 
   build-linux:
     name: Build & Test (Linux x86-64, 17 base native TUs + ISA TUs)
@@ -445,7 +458,7 @@ jobs:
           readelf -h "$RT_TEST_PATH" | grep -q "AArch64"
 
   python-tests:
-    name: Python Universal Verification Suite (170 Tests)
+    name: Python Universal Verification Suite (182 Tests)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [build-linux]
@@ -473,7 +486,7 @@ jobs:
         run: python -m disk_context verify
       - name: Verify optional resource_limiter CLI
         run: python scripts/resource_limiter.py self-test
-      - name: Verify collected pytest count (>= 170 tests)
+      - name: Verify collected pytest count (>= 182 tests)
         shell: python3 {0}
         run: |
           import re, subprocess, sys
@@ -484,11 +497,11 @@ jobs:
           lines = [ln.strip() for ln in out.splitlines() if "::test_" in ln]
           count = len(lines)
           print(f"Collected {count} tests from bench/test_universal_suite.py")
-          if count < 170:
+          if count < 182:
               m = re.search(r"(\d+)\s+tests?\s+collected", out)
               alt = int(m.group(1)) if m else count
-              if alt < 170:
-                  print(f"Expected >= 170 collected tests, found {alt}")
+              if alt < 182:
+                  print(f"Expected >= 182 collected tests, found {alt}")
                   sys.exit(1)
       - name: Run universal pytest suite
         run: pytest -v bench/test_universal_suite.py

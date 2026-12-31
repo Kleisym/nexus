@@ -21,6 +21,14 @@
 #include "nexus_c_api.h"
 #include "nexus_io_portable.hpp"
 
+#if defined(__AVX2__)
+  #define NEXUS_BRIDGE_AVX2 1
+  #include <immintrin.h>
+#elif defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
+  #define NEXUS_BRIDGE_NEON 1
+  #include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -541,6 +549,8 @@ inline uint32_t ggml_type_k_align(int32_t ggml_w_type) noexcept {
         case NEXUS_GGML_TYPE_NXQ2_H:
         case NEXUS_GGML_TYPE_NXQ2_E8:
             return 32u;
+        case NEXUS_QTYPE_Q2_K:
+        case NEXUS_QTYPE_Q3_K:
         case NEXUS_GGML_TYPE_Q4_K:
         case NEXUS_GGML_TYPE_Q5_K:
         case NEXUS_GGML_TYPE_Q6_K:
@@ -554,6 +564,354 @@ inline uint32_t ggml_type_k_align(int32_t ggml_w_type) noexcept {
         default:
             return 0u;
     }
+}
+
+inline float bridge_bf16_to_f32(uint16_t b) noexcept {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+#if defined(NEXUS_BRIDGE_AVX2)
+inline __m256 bridge_fmadd_ps(__m256 a, __m256 b, __m256 c) noexcept {
+#if defined(__FMA__) || defined(_MSC_VER)
+    return _mm256_fmadd_ps(a, b, c);
+#else
+    return _mm256_add_ps(_mm256_mul_ps(a, b), c);
+#endif
+}
+
+inline __m256 bridge_load_bf16x8_ps(const uint16_t* p) noexcept {
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16));
+}
+
+inline float bridge_hsum256_ps(__m256 v) noexcept {
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+#elif defined(NEXUS_BRIDGE_NEON)
+inline float32x4_t bridge_load_bf16x4_ps(const uint16_t* p) noexcept {
+    const uint16x4_t raw = vld1_u16(p);
+    return vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(raw), 16));
+}
+#endif
+
+void bridge_gemv_raw_bf16_range(
+    const uint16_t* __restrict w_bf16,
+    uint32_t cols,
+    const float* __restrict x_f32,
+    float* __restrict y_f32,
+    uint32_t r_beg,
+    uint32_t r_end
+) noexcept {
+    uint32_t r = r_beg;
+#if defined(NEXUS_BRIDGE_AVX2)
+    const uint32_t cols8 = cols & ~7u;
+    for (; r + 4u <= r_end; r += 4u) {
+        const uint16_t* w0 = w_bf16 + static_cast<size_t>(r + 0u) * cols;
+        const uint16_t* w1 = w0 + cols;
+        const uint16_t* w2 = w1 + cols;
+        const uint16_t* w3 = w2 + cols;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        for (uint32_t c = 0u; c < cols8; c += 8u) {
+            const __m256 xv = _mm256_loadu_ps(x_f32 + c);
+            a0 = bridge_fmadd_ps(bridge_load_bf16x8_ps(w0 + c), xv, a0);
+            a1 = bridge_fmadd_ps(bridge_load_bf16x8_ps(w1 + c), xv, a1);
+            a2 = bridge_fmadd_ps(bridge_load_bf16x8_ps(w2 + c), xv, a2);
+            a3 = bridge_fmadd_ps(bridge_load_bf16x8_ps(w3 + c), xv, a3);
+        }
+        float s0 = bridge_hsum256_ps(a0);
+        float s1 = bridge_hsum256_ps(a1);
+        float s2 = bridge_hsum256_ps(a2);
+        float s3 = bridge_hsum256_ps(a3);
+        for (uint32_t c = cols8; c < cols; ++c) {
+            const float xv = x_f32[c];
+            s0 += bridge_bf16_to_f32(w0[c]) * xv;
+            s1 += bridge_bf16_to_f32(w1[c]) * xv;
+            s2 += bridge_bf16_to_f32(w2[c]) * xv;
+            s3 += bridge_bf16_to_f32(w3[c]) * xv;
+        }
+        y_f32[r + 0u] = s0;
+        y_f32[r + 1u] = s1;
+        y_f32[r + 2u] = s2;
+        y_f32[r + 3u] = s3;
+    }
+    for (; r < r_end; ++r) {
+        const uint16_t* w0 = w_bf16 + static_cast<size_t>(r) * cols;
+        __m256 a0 = _mm256_setzero_ps();
+        for (uint32_t c = 0u; c < cols8; c += 8u) {
+            a0 = bridge_fmadd_ps(bridge_load_bf16x8_ps(w0 + c), _mm256_loadu_ps(x_f32 + c), a0);
+        }
+        float s0 = bridge_hsum256_ps(a0);
+        for (uint32_t c = cols8; c < cols; ++c) {
+            s0 += bridge_bf16_to_f32(w0[c]) * x_f32[c];
+        }
+        y_f32[r] = s0;
+    }
+#elif defined(NEXUS_BRIDGE_NEON)
+    const uint32_t cols4 = cols & ~3u;
+    for (; r + 4u <= r_end; r += 4u) {
+        const uint16_t* w0 = w_bf16 + static_cast<size_t>(r + 0u) * cols;
+        const uint16_t* w1 = w0 + cols;
+        const uint16_t* w2 = w1 + cols;
+        const uint16_t* w3 = w2 + cols;
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        float32x4_t a1 = vdupq_n_f32(0.0f);
+        float32x4_t a2 = vdupq_n_f32(0.0f);
+        float32x4_t a3 = vdupq_n_f32(0.0f);
+        for (uint32_t c = 0u; c < cols4; c += 4u) {
+            const float32x4_t xv = vld1q_f32(x_f32 + c);
+            a0 = vfmaq_f32(a0, bridge_load_bf16x4_ps(w0 + c), xv);
+            a1 = vfmaq_f32(a1, bridge_load_bf16x4_ps(w1 + c), xv);
+            a2 = vfmaq_f32(a2, bridge_load_bf16x4_ps(w2 + c), xv);
+            a3 = vfmaq_f32(a3, bridge_load_bf16x4_ps(w3 + c), xv);
+        }
+        float s0 = vaddvq_f32(a0);
+        float s1 = vaddvq_f32(a1);
+        float s2 = vaddvq_f32(a2);
+        float s3 = vaddvq_f32(a3);
+        for (uint32_t c = cols4; c < cols; ++c) {
+            const float xv = x_f32[c];
+            s0 += bridge_bf16_to_f32(w0[c]) * xv;
+            s1 += bridge_bf16_to_f32(w1[c]) * xv;
+            s2 += bridge_bf16_to_f32(w2[c]) * xv;
+            s3 += bridge_bf16_to_f32(w3[c]) * xv;
+        }
+        y_f32[r + 0u] = s0;
+        y_f32[r + 1u] = s1;
+        y_f32[r + 2u] = s2;
+        y_f32[r + 3u] = s3;
+    }
+    for (; r < r_end; ++r) {
+        const uint16_t* w0 = w_bf16 + static_cast<size_t>(r) * cols;
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        for (uint32_t c = 0u; c < cols4; c += 4u) {
+            a0 = vfmaq_f32(a0, bridge_load_bf16x4_ps(w0 + c), vld1q_f32(x_f32 + c));
+        }
+        float s0 = vaddvq_f32(a0);
+        for (uint32_t c = cols4; c < cols; ++c) {
+            s0 += bridge_bf16_to_f32(w0[c]) * x_f32[c];
+        }
+        y_f32[r] = s0;
+    }
+#else
+    for (; r + 4u <= r_end; r += 4u) {
+        const uint16_t* w0 = w_bf16 + static_cast<size_t>(r + 0u) * cols;
+        const uint16_t* w1 = w0 + cols;
+        const uint16_t* w2 = w1 + cols;
+        const uint16_t* w3 = w2 + cols;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (uint32_t c = 0u; c < cols; ++c) {
+            const float xv = x_f32[c];
+            s0 += bridge_bf16_to_f32(w0[c]) * xv;
+            s1 += bridge_bf16_to_f32(w1[c]) * xv;
+            s2 += bridge_bf16_to_f32(w2[c]) * xv;
+            s3 += bridge_bf16_to_f32(w3[c]) * xv;
+        }
+        y_f32[r + 0u] = s0;
+        y_f32[r + 1u] = s1;
+        y_f32[r + 2u] = s2;
+        y_f32[r + 3u] = s3;
+    }
+    for (; r < r_end; ++r) {
+        const uint16_t* w0 = w_bf16 + static_cast<size_t>(r) * cols;
+        float s0 = 0.0f;
+        for (uint32_t c = 0u; c < cols; ++c) {
+            s0 += bridge_bf16_to_f32(w0[c]) * x_f32[c];
+        }
+        y_f32[r] = s0;
+    }
+#endif
+}
+
+void bridge_gemm_raw_bf16_tiled_range(
+    const uint16_t* __restrict w_bf16,
+    uint32_t rows,
+    uint32_t cols,
+    const float* __restrict x_f32,
+    uint32_t M,
+    float* __restrict y_f32,
+    uint32_t r_beg,
+    uint32_t r_end
+) noexcept {
+#if defined(NEXUS_BRIDGE_AVX2)
+    const uint32_t cols8 = cols & ~7u;
+    uint32_t r = r_beg;
+    for (; r + 2u <= r_end; r += 2u) {
+        const uint16_t* w0 = w_bf16 + static_cast<size_t>(r + 0u) * cols;
+        const uint16_t* w1 = w0 + cols;
+        for (uint32_t m0 = 0u; m0 < M; m0 += 4u) {
+            const uint32_t mc = (std::min)(4u, M - m0);
+            __m256 a0[4], a1[4];
+            for (uint32_t j = 0u; j < mc; ++j) {
+                a0[j] = _mm256_setzero_ps();
+                a1[j] = _mm256_setzero_ps();
+            }
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                const __m256 rw0 = bridge_load_bf16x8_ps(w0 + c);
+                const __m256 rw1 = bridge_load_bf16x8_ps(w1 + c);
+                for (uint32_t j = 0u; j < mc; ++j) {
+                    const __m256 xv = _mm256_loadu_ps(x_f32 + static_cast<size_t>(m0 + j) * cols + c);
+                    a0[j] = bridge_fmadd_ps(rw0, xv, a0[j]);
+                    a1[j] = bridge_fmadd_ps(rw1, xv, a1[j]);
+                }
+            }
+            for (uint32_t j = 0u; j < mc; ++j) {
+                float s0 = bridge_hsum256_ps(a0[j]);
+                float s1 = bridge_hsum256_ps(a1[j]);
+                const float* xm = x_f32 + static_cast<size_t>(m0 + j) * cols;
+                for (uint32_t c = cols8; c < cols; ++c) {
+                    const float xv = xm[c];
+                    s0 += bridge_bf16_to_f32(w0[c]) * xv;
+                    s1 += bridge_bf16_to_f32(w1[c]) * xv;
+                }
+                float* yd = y_f32 + static_cast<size_t>(m0 + j) * rows + r;
+                yd[0] = s0;
+                yd[1] = s1;
+            }
+        }
+    }
+    for (; r < r_end; ++r) {
+        const uint16_t* w0 = w_bf16 + static_cast<size_t>(r) * cols;
+        for (uint32_t m0 = 0u; m0 < M; m0 += 4u) {
+            const uint32_t mc = (std::min)(4u, M - m0);
+            __m256 a0[4];
+            for (uint32_t j = 0u; j < mc; ++j) a0[j] = _mm256_setzero_ps();
+            for (uint32_t c = 0u; c < cols8; c += 8u) {
+                const __m256 rw0 = bridge_load_bf16x8_ps(w0 + c);
+                for (uint32_t j = 0u; j < mc; ++j) {
+                    const __m256 xv = _mm256_loadu_ps(x_f32 + static_cast<size_t>(m0 + j) * cols + c);
+                    a0[j] = bridge_fmadd_ps(rw0, xv, a0[j]);
+                }
+            }
+            for (uint32_t j = 0u; j < mc; ++j) {
+                float s0 = bridge_hsum256_ps(a0[j]);
+                const float* xm = x_f32 + static_cast<size_t>(m0 + j) * cols;
+                for (uint32_t c = cols8; c < cols; ++c) {
+                    s0 += bridge_bf16_to_f32(w0[c]) * xm[c];
+                }
+                y_f32[static_cast<size_t>(m0 + j) * rows + r] = s0;
+            }
+        }
+    }
+#elif defined(NEXUS_BRIDGE_NEON)
+    const uint32_t cols4 = cols & ~3u;
+    uint32_t r = r_beg;
+    for (; r + 2u <= r_end; r += 2u) {
+        const uint16_t* w0 = w_bf16 + static_cast<size_t>(r + 0u) * cols;
+        const uint16_t* w1 = w0 + cols;
+        for (uint32_t m0 = 0u; m0 < M; m0 += 4u) {
+            const uint32_t mc = (std::min)(4u, M - m0);
+            float32x4_t a0[4], a1[4];
+            for (uint32_t j = 0u; j < mc; ++j) {
+                a0[j] = vdupq_n_f32(0.0f);
+                a1[j] = vdupq_n_f32(0.0f);
+            }
+            for (uint32_t c = 0u; c < cols4; c += 4u) {
+                const float32x4_t rw0 = bridge_load_bf16x4_ps(w0 + c);
+                const float32x4_t rw1 = bridge_load_bf16x4_ps(w1 + c);
+                for (uint32_t j = 0u; j < mc; ++j) {
+                    const float32x4_t xv = vld1q_f32(x_f32 + static_cast<size_t>(m0 + j) * cols + c);
+                    a0[j] = vfmaq_f32(a0[j], rw0, xv);
+                    a1[j] = vfmaq_f32(a1[j], rw1, xv);
+                }
+            }
+            for (uint32_t j = 0u; j < mc; ++j) {
+                float s0 = vaddvq_f32(a0[j]);
+                float s1 = vaddvq_f32(a1[j]);
+                const float* xm = x_f32 + static_cast<size_t>(m0 + j) * cols;
+                for (uint32_t c = cols4; c < cols; ++c) {
+                    const float xv = xm[c];
+                    s0 += bridge_bf16_to_f32(w0[c]) * xv;
+                    s1 += bridge_bf16_to_f32(w1[c]) * xv;
+                }
+                float* yd = y_f32 + static_cast<size_t>(m0 + j) * rows + r;
+                yd[0] = s0;
+                yd[1] = s1;
+            }
+        }
+    }
+    for (; r < r_end; ++r) {
+        const uint16_t* w0 = w_bf16 + static_cast<size_t>(r) * cols;
+        for (uint32_t m0 = 0u; m0 < M; m0 += 4u) {
+            const uint32_t mc = (std::min)(4u, M - m0);
+            float32x4_t a0[4];
+            for (uint32_t j = 0u; j < mc; ++j) a0[j] = vdupq_n_f32(0.0f);
+            for (uint32_t c = 0u; c < cols4; c += 4u) {
+                const float32x4_t rw0 = bridge_load_bf16x4_ps(w0 + c);
+                for (uint32_t j = 0u; j < mc; ++j) {
+                    const float32x4_t xv = vld1q_f32(x_f32 + static_cast<size_t>(m0 + j) * cols + c);
+                    a0[j] = vfmaq_f32(a0[j], rw0, xv);
+                }
+            }
+            for (uint32_t j = 0u; j < mc; ++j) {
+                float s0 = vaddvq_f32(a0[j]);
+                const float* xm = x_f32 + static_cast<size_t>(m0 + j) * cols;
+                for (uint32_t c = cols4; c < cols; ++c) {
+                    s0 += bridge_bf16_to_f32(w0[c]) * xm[c];
+                }
+                y_f32[static_cast<size_t>(m0 + j) * rows + r] = s0;
+            }
+        }
+    }
+#else
+    for (uint32_t r = r_beg; r < r_end; ++r) {
+        const uint16_t* w0 = w_bf16 + static_cast<size_t>(r) * cols;
+        for (uint32_t m = 0u; m < M; ++m) {
+            const float* xm = x_f32 + static_cast<size_t>(m) * cols;
+            float s0 = 0.0f;
+            for (uint32_t c = 0u; c < cols; ++c) {
+                s0 += bridge_bf16_to_f32(w0[c]) * xm[c];
+            }
+            y_f32[static_cast<size_t>(m) * rows + r] = s0;
+        }
+    }
+#endif
+}
+
+int32_t bridge_gemm_raw_bf16_f32(
+    const uint16_t* w_bf16,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M
+) noexcept {
+    if (!w_bf16 || !x_f32 || !y_f32 || rows == 0u || cols == 0u || M == 0u) {
+        return -1;
+    }
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    const uint64_t work = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols);
+    const bool use_par = (work >= 65536ull && pool.num_threads() > 1);
+    if (M == 1u) {
+        if (use_par) {
+            pool.parallel_for_decode_steal_min(rows, 16u, 4u,
+                [w_bf16, cols, x_f32, y_f32](uint32_t r_beg, uint32_t r_end) noexcept {
+                    bridge_gemv_raw_bf16_range(w_bf16, cols, x_f32, y_f32, r_beg, r_end);
+                });
+        } else {
+            bridge_gemv_raw_bf16_range(w_bf16, cols, x_f32, y_f32, 0u, rows);
+        }
+        return 0;
+    }
+    if (use_par) {
+        pool.parallel_for_steal_min(rows, 16u, 4u,
+            [w_bf16, rows, cols, x_f32, M, y_f32](uint32_t r_beg, uint32_t r_end) noexcept {
+                bridge_gemm_raw_bf16_tiled_range(w_bf16, rows, cols, x_f32, M, y_f32, r_beg, r_end);
+            });
+    } else {
+        bridge_gemm_raw_bf16_tiled_range(w_bf16, rows, cols, x_f32, M, y_f32, 0u, rows);
+    }
+    return 0;
 }
 
 inline uint64_t ggml_mat_min_bytes(int32_t ggml_w_type, uint32_t rows, uint32_t cols) noexcept {
@@ -930,6 +1288,40 @@ struct NexusAsyncVaultHandle {
     }
 };
 
+struct BridgeMoePtrsTls {
+    std::vector<const void*> g, u, d;
+};
+
+static BridgeMoePtrsTls& tls_bridge_moe_ptrs() {
+    static thread_local BridgeMoePtrsTls s;
+    return s;
+}
+
+struct BridgeMulMatIdTls {
+    std::vector<uint32_t> counts, offsets, cursor, slot_m, slot_k, active;
+    std::vector<float> x_buf, y_buf;
+};
+
+static BridgeMulMatIdTls& tls_bridge_mul_mat_id() {
+    static thread_local BridgeMulMatIdTls s;
+    return s;
+}
+
+static std::vector<float>& tls_bridge_fa_tmp_disk_kv() {
+    static thread_local std::vector<float> s;
+    return s;
+}
+
+static std::vector<float>& tls_bridge_fa_tmp_disk_mla() {
+    static thread_local std::vector<float> s;
+    return s;
+}
+
+static std::vector<float>& tls_bridge_fa_tmp_paged() {
+    static thread_local std::vector<float> s;
+    return s;
+}
+
 /* ============================================================================
  * C-ABI: ggml Tensor Compute Bridge
  * ============================================================================ */
@@ -967,12 +1359,14 @@ NEXUS_API int32_t nexus_ggml_try_mul_mat_f32(
                 static_cast<const float*>(w_data), N, K, x_f32, M, y_f32);
             break;
         case NEXUS_GGML_TYPE_BF16:
-            rc = nexus_gemm_raw_bf16_f32(
+            rc = bridge_gemm_raw_bf16_f32(
                 static_cast<const uint16_t*>(w_data), N, K, x_f32, y_f32, M);
             break;
         case NEXUS_GGML_TYPE_Q4_0:
         case NEXUS_GGML_TYPE_Q4_0_4X4:
         case NEXUS_GGML_TYPE_Q8_0:
+        case NEXUS_QTYPE_Q2_K:
+        case NEXUS_QTYPE_Q3_K:
         case NEXUS_GGML_TYPE_Q4_K:
         case NEXUS_GGML_TYPE_Q5_K:
         case NEXUS_GGML_TYPE_Q6_K:
@@ -1535,7 +1929,10 @@ NEXUS_API int32_t nexus_ggml_try_moe_grouped_f32(
     const void* stack_g[256];
     const void* stack_u[256];
     const void* stack_d[256];
-    thread_local std::vector<const void*> tl_g, tl_u, tl_d;
+    auto& tls_mp = tls_bridge_moe_ptrs();
+    auto& tl_g = tls_mp.g;
+    auto& tl_u = tls_mp.u;
+    auto& tl_d = tls_mp.d;
     const void** g_ptrs = stack_g;
     const void** u_ptrs = stack_u;
     const void** d_ptrs = stack_d;
@@ -1650,8 +2047,15 @@ NEXUS_API int32_t nexus_ggml_try_mul_mat_id_f32(
         return -1;
     }
 
-    thread_local std::vector<uint32_t> tl_counts, tl_offsets, tl_cursor, tl_slot_m, tl_slot_k, tl_active;
-    thread_local std::vector<float> tl_x_buf, tl_y_buf;
+    auto& tls_mm = tls_bridge_mul_mat_id();
+    auto& tl_counts = tls_mm.counts;
+    auto& tl_offsets = tls_mm.offsets;
+    auto& tl_cursor = tls_mm.cursor;
+    auto& tl_slot_m = tls_mm.slot_m;
+    auto& tl_slot_k = tls_mm.slot_k;
+    auto& tl_active = tls_mm.active;
+    auto& tl_x_buf = tls_mm.x_buf;
+    auto& tl_y_buf = tls_mm.y_buf;
 
     if (tl_counts.size() < num_experts) tl_counts.resize(num_experts);
     std::memset(tl_counts.data(), 0, static_cast<size_t>(num_experts) * sizeof(uint32_t));
@@ -1787,7 +2191,7 @@ NEXUS_API int32_t nexus_ggml_try_flash_attn_disk_kv_f32(
     const bool need_transpose =
         (out_layout == NEXUS_FA_OUT_LAYOUT_NQ_HQ_D && num_q_tokens > 1u && num_q_heads > 1u);
     float* dst = out_f32;
-    thread_local std::vector<float> tl_fa_tmp;
+    auto& tl_fa_tmp = tls_bridge_fa_tmp_disk_kv();
     if (need_transpose) {
         const size_t total = static_cast<size_t>(num_q_heads) * num_q_tokens * head_dim;
         if (tl_fa_tmp.size() < total) tl_fa_tmp.resize(total);
@@ -1843,7 +2247,7 @@ NEXUS_API int32_t nexus_ggml_try_flash_attn_disk_mla_f32(
     const bool need_transpose =
         (out_layout == NEXUS_FA_OUT_LAYOUT_NQ_HQ_D && num_q_tokens > 1u && num_q_heads > 1u);
     float* dst = out_lat_f32;
-    thread_local std::vector<float> tl_fa_tmp;
+    auto& tl_fa_tmp = tls_bridge_fa_tmp_disk_mla();
     if (need_transpose) {
         const size_t total = static_cast<size_t>(num_q_heads) * num_q_tokens * d_c;
         if (tl_fa_tmp.size() < total) tl_fa_tmp.resize(total);
@@ -1910,7 +2314,7 @@ NEXUS_API int32_t nexus_ggml_try_flash_attn_paged_f32(
     const bool need_transpose =
         (out_layout == NEXUS_FA_OUT_LAYOUT_NQ_HQ_D && num_q_tokens > 1u && num_q_heads > 1u);
     float* dst = out_f32;
-    thread_local std::vector<float> tl_fa_tmp;
+    auto& tl_fa_tmp = tls_bridge_fa_tmp_paged();
     if (need_transpose) {
         const size_t total = static_cast<size_t>(num_q_heads) * num_q_tokens * head_dim;
         if (tl_fa_tmp.size() < total) tl_fa_tmp.resize(total);

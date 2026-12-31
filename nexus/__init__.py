@@ -164,6 +164,15 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "detect_model_format": (".core.universal_loader", "detect_model_format"),
     "UniversalLazyReader": (".core.universal_loader", "UniversalLazyReader"),
     "SafetensorsStreamingRunner": (".core.universal_loader", "SafetensorsStreamingRunner"),
+    # v52.0 OMNIVERSAL lazy exports
+    "NEXUS_QTYPE_Q2_K": (".native_ffi", "NEXUS_QTYPE_Q2_K"),
+    "NEXUS_QTYPE_Q3_K": (".native_ffi", "NEXUS_QTYPE_Q3_K"),
+    "NEXUS_MOE_FMT_Q2_K": (".native_ffi", "NEXUS_MOE_FMT_Q2_K"),
+    "NEXUS_MOE_FMT_Q3_K": (".native_ffi", "NEXUS_MOE_FMT_Q3_K"),
+    "NEXUS_LAYER_DTYPE_Q2_K": (".native_ffi", "NEXUS_LAYER_DTYPE_Q2_K"),
+    "NEXUS_LAYER_DTYPE_Q3_K": (".native_ffi", "NEXUS_LAYER_DTYPE_Q3_K"),
+    "NEXUS_GPU_CAP_RAW_BF16_KQUANTS": (".native_ffi", "NEXUS_GPU_CAP_RAW_BF16_KQUANTS"),
+    "NexusStreamGpuHooksC": (".native_ffi", "NexusStreamGpuHooksC"),
 }
 
 
@@ -346,4 +355,13 @@ __all__ = [
     "detect_model_format",
     "UniversalLazyReader",
     "SafetensorsStreamingRunner",
+    # v52.0 OMNIVERSAL exports
+    "NEXUS_QTYPE_Q2_K",
+    "NEXUS_QTYPE_Q3_K",
+    "NEXUS_MOE_FMT_Q2_K",
+    "NEXUS_MOE_FMT_Q3_K",
+    "NEXUS_LAYER_DTYPE_Q2_K",
+    "NEXUS_LAYER_DTYPE_Q3_K",
+    "NEXUS_GPU_CAP_RAW_BF16_KQUANTS",
+    "NexusStreamGpuHooksC",
 ]

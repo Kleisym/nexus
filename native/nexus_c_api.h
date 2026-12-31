@@ -54,6 +54,8 @@ typedef enum NexusMode {
 typedef enum NexusQuantType {
     NEXUS_QTYPE_Q4_0     = 2,
     NEXUS_QTYPE_Q8_0     = 8,
+    NEXUS_QTYPE_Q2_K     = 10,
+    NEXUS_QTYPE_Q3_K     = 11,
     NEXUS_QTYPE_Q4_K     = 12,
     NEXUS_QTYPE_Q5_K     = 13,
     NEXUS_QTYPE_Q6_K     = 14,
@@ -1893,6 +1895,8 @@ NEXUS_API int32_t nexus_spec_recommend_regime_v2(
 typedef enum NexusMoeExpertFmt {
     NEXUS_MOE_FMT_Q4_0     = 2,
     NEXUS_MOE_FMT_Q8_0     = 8,
+    NEXUS_MOE_FMT_Q2_K     = 10,
+    NEXUS_MOE_FMT_Q3_K     = 11,
     NEXUS_MOE_FMT_Q4_K     = 12,
     NEXUS_MOE_FMT_Q5_K     = 13,
     NEXUS_MOE_FMT_Q6_K     = 14,
@@ -2623,6 +2627,8 @@ NEXUS_API int32_t nexus_ggml_try_flash_attn_prefill_f32(
 #define NEXUS_LAYER_DTYPE_IQ4_NL     20u
 #define NEXUS_LAYER_DTYPE_IQ2_S      22u
 #define NEXUS_LAYER_DTYPE_IQ4_XS     23u
+#define NEXUS_LAYER_DTYPE_Q2_K       24u
+#define NEXUS_LAYER_DTYPE_Q3_K       25u
 #define NEXUS_LAYER_DTYPE_NXQ4_H     40u
 #define NEXUS_LAYER_DTYPE_NXQ2_H     41u
 #define NEXUS_LAYER_DTYPE_NXQ2_E8    43u
@@ -4317,6 +4323,78 @@ NEXUS_API int32_t nexus_moe_disk_streamer_stats(
 );
 
 #endif /* NEXUS_V51_INFINITY_ABI_DEFINED */
+
+/* ============================================================================
+ * NEXUS v52.0 OMNIVERSAL ABI — Direct Safetensors Streaming Runtime,
+ * HF tokenizer.json Loader, and Runtime GPU Offload Hooks
+ * ============================================================================ */
+#ifndef NEXUS_V52_OMNIVERSAL_ABI_DEFINED
+#define NEXUS_V52_OMNIVERSAL_ABI_DEFINED 1
+
+typedef struct NexusStreamGpuHooks {
+    void* user_ctx;
+    /* Returns 1 on success, 0 on failure/unsupported. */
+    int32_t (*put_tensor)(
+        void* ctx,
+        uint64_t tid,
+        int32_t qtype,
+        const void* raw,
+        uint64_t nbytes,
+        uint32_t rows,
+        uint32_t cols
+    );
+    /* Returns 1 on success, 0 on failure. */
+    int32_t (*linear_f32)(
+        void* ctx,
+        uint64_t tid,
+        int32_t qtype,
+        const float* x,
+        uint32_t M,
+        uint32_t rows,
+        uint32_t cols,
+        float* y
+    );
+    /* Returns 1 on success, 0 on failure. */
+    int32_t (*stream_linear_f32)(
+        void* ctx,
+        int32_t qtype,
+        const void* raw,
+        uint64_t nbytes,
+        const float* x,
+        uint32_t M,
+        uint32_t rows,
+        uint32_t cols,
+        uint64_t vram_cap_bytes,
+        float* y
+    );
+    void (*remove_tensor)(void* ctx, uint64_t tid);
+    uint64_t vram_budget_bytes;
+    uint64_t stream_vram_cap_bytes;
+} NexusStreamGpuHooks;
+
+NEXUS_API NexusStreamingRuntime* nexus_streaming_runtime_open_safetensors(
+    const char* path_utf8,
+    const NexusStreamingConfig* cfg_or_null
+);
+
+NEXUS_API int32_t nexus_streaming_runtime_attach_gpu(
+    NexusStreamingRuntime* rt,
+    const NexusStreamGpuHooks* hooks_or_null
+);
+
+NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats(
+    const NexusStreamingRuntime* rt,
+    uint64_t* out_vram_layers,
+    uint64_t* out_vram_bytes_used,
+    uint64_t* out_gpu_calls,
+    uint64_t* out_cpu_calls
+);
+
+NEXUS_API NexusTokenizer* nexus_tokenizer_load_hf_json(
+    const char* path_utf8
+);
+
+#endif /* NEXUS_V52_OMNIVERSAL_ABI_DEFINED */
 
 #ifdef __cplusplus
 }

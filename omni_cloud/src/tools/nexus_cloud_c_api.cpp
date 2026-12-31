@@ -877,18 +877,24 @@ static inline uint64_t nexus_quant_row_bytes(int32_t qtype, uint32_t cols) noexc
     if (qtype == 2 || qtype == 40) return static_cast<uint64_t>(cols / 32u) * 18ull;
     if (qtype == 8) return static_cast<uint64_t>(cols / 32u) * 34ull;
     if (qtype == 41 || qtype == 43) return static_cast<uint64_t>(cols / 32u) * 10ull;
+    if (qtype == 11) return static_cast<uint64_t>(cols / 256u) * 110ull;
+    if (qtype == 12) return static_cast<uint64_t>(cols / 256u) * 144ull;
     if (qtype == 13) return static_cast<uint64_t>(cols / 256u) * 176ull;
+    if (qtype == 14) return static_cast<uint64_t>(cols / 256u) * 210ull;
     if (qtype == 16) return static_cast<uint64_t>(cols / 256u) * 66ull;
     if (qtype == 20) return static_cast<uint64_t>(cols / 32u) * 18ull;
     if (qtype == 21) return static_cast<uint64_t>(cols / 256u) * 110ull;
     if (qtype == 22) return static_cast<uint64_t>(cols / 256u) * 82ull;
+    if (qtype == 23) return static_cast<uint64_t>(cols / 256u) * 136ull;
+    if (qtype == 30) return static_cast<uint64_t>(cols) * 2ull;
     return 0ull;
 }
 
 static inline bool nexus_quant_valid_shape(int32_t qtype, uint32_t cols) noexcept {
     if (cols == 0u) return false;
+    if (qtype == 30) return true;
     if (qtype == 2 || qtype == 8 || qtype == 20 || qtype == 40 || qtype == 41 || qtype == 43) return (cols % 32u) == 0u;
-    if (qtype == 13 || qtype == 16 || qtype == 21 || qtype == 22) return (cols % 256u) == 0u;
+    if (qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 16 || qtype == 21 || qtype == 22 || qtype == 23) return (cols % 256u) == 0u;
     return false;
 }
 
@@ -1889,6 +1895,132 @@ void run_cpu_quant_gemm_strided(OmniCpuPoolView& pool,
                         }
                         for (uint32_t k = 0u; k < mc; ++k) acc[k] += d * blk[k];
                     }
+                } else if (qtype == 30) {
+                    for (uint32_t c = 0u; c < K; ++c) {
+                        const size_t boff = static_cast<size_t>(c) * 2u;
+                        const uint16_t bh = static_cast<uint16_t>(rp[boff]) |
+                                            (static_cast<uint16_t>(rp[boff + 1u]) << 8u);
+                        const uint32_t bits = static_cast<uint32_t>(bh) << 16u;
+                        float w = 0.0f;
+                        std::memcpy(&w, &bits, sizeof(float));
+                        for (uint32_t k = 0u; k < mc; ++k) {
+                            acc[k] += w * x_f32[static_cast<size_t>(m0 + k) * K + c];
+                        }
+                    }
+                } else if (qtype == 12) {
+                    for (uint32_t sb = 0u; sb < nsb; ++sb) {
+                        const uint8_t* bp = rp + static_cast<size_t>(sb) * 144u;
+                        const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
+                        const uint16_t dmh = static_cast<uint16_t>(bp[2]) | (static_cast<uint16_t>(bp[3]) << 8u);
+                        const float d = nexus::kernels::fp16_bits_to_f32(dh);
+                        const float dm = nexus::kernels::fp16_bits_to_f32(dmh);
+                        const uint8_t* sc = bp + 4u;
+                        const uint8_t* qs = bp + 16u;
+                        for (uint32_t c = 0u; c < 4u; ++c) {
+                            const uint32_t j0 = c * 2u, j1 = c * 2u + 1u;
+                            const uint8_t s0 = (j0 < 4u) ? (sc[j0] & 63u) : ((sc[j0 + 4u] & 15u) | ((sc[j0 - 4u] >> 6u) << 4u));
+                            const uint8_t m0v = (j0 < 4u) ? (sc[j0 + 4u] & 63u) : ((sc[j0 + 4u] >> 4u) | ((sc[j0] >> 6u) << 4u));
+                            const uint8_t s1 = (j1 < 4u) ? (sc[j1] & 63u) : ((sc[j1 + 4u] & 15u) | ((sc[j1 - 4u] >> 6u) << 4u));
+                            const uint8_t m1v = (j1 < 4u) ? (sc[j1 + 4u] & 63u) : ((sc[j1 + 4u] >> 4u) | ((sc[j1] >> 6u) << 4u));
+                            const uint32_t col0 = sb * 256u + c * 64u;
+                            for (uint32_t l = 0u; l < 32u; ++l) {
+                                const uint8_t ql = qs[c * 32u + l];
+                                const float w0 = (d * static_cast<float>(s0)) * static_cast<float>(ql & 15u) - dm * static_cast<float>(m0v);
+                                const float w1 = (d * static_cast<float>(s1)) * static_cast<float>(ql >> 4u) - dm * static_cast<float>(m1v);
+                                for (uint32_t k = 0u; k < mc; ++k) {
+                                    const float* xr = x_f32 + static_cast<size_t>(m0 + k) * K + col0 + l;
+                                    acc[k] += w0 * xr[0] + w1 * xr[32];
+                                }
+                            }
+                        }
+                    }
+                } else if (qtype == 14) {
+                    for (uint32_t sb = 0u; sb < nsb; ++sb) {
+                        const uint8_t* bp = rp + static_cast<size_t>(sb) * 210u;
+                        const uint16_t dh = static_cast<uint16_t>(bp[208]) | (static_cast<uint16_t>(bp[209]) << 8u);
+                        const float d = nexus::kernels::fp16_bits_to_f32(dh);
+                        for (uint32_t n = 0u; n < 2u; ++n) {
+                            const uint8_t* ql = bp + n * 64u;
+                            const uint8_t* qh = bp + 128u + n * 32u;
+                            const int8_t* sc = reinterpret_cast<const int8_t*>(bp + 192u + n * 8u);
+                            const uint32_t col0 = sb * 256u + n * 128u;
+                            for (uint32_t l = 0u; l < 32u; ++l) {
+                                const uint32_t is = l / 16u;
+                                const float w1 = d * static_cast<float>(sc[is + 0u]) * static_cast<float>(static_cast<int>((ql[l] & 0xFu) | (((qh[l] >> 0u) & 3u) << 4u)) - 32);
+                                const float w2 = d * static_cast<float>(sc[is + 2u]) * static_cast<float>(static_cast<int>((ql[l + 32u] & 0xFu) | (((qh[l] >> 2u) & 3u) << 4u)) - 32);
+                                const float w3 = d * static_cast<float>(sc[is + 4u]) * static_cast<float>(static_cast<int>((ql[l] >> 4u) | (((qh[l] >> 4u) & 3u) << 4u)) - 32);
+                                const float w4 = d * static_cast<float>(sc[is + 6u]) * static_cast<float>(static_cast<int>((ql[l + 32u] >> 4u) | (((qh[l] >> 6u) & 3u) << 4u)) - 32);
+                                for (uint32_t k = 0u; k < mc; ++k) {
+                                    const float* xr = x_f32 + static_cast<size_t>(m0 + k) * K + col0 + l;
+                                    acc[k] += w1 * xr[0] + w2 * xr[32] + w3 * xr[64] + w4 * xr[96];
+                                }
+                            }
+                        }
+                    }
+                } else if (qtype == 23) {
+                    static constexpr int8_t kIq4NlTab[16] = {
+                        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+                    };
+                    for (uint32_t sb = 0u; sb < nsb; ++sb) {
+                        const uint8_t* bp = rp + static_cast<size_t>(sb) * 136u;
+                        const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8u);
+                        const uint16_t sh_all = static_cast<uint16_t>(bp[2]) | (static_cast<uint16_t>(bp[3]) << 8u);
+                        const float d = nexus::kernels::fp16_bits_to_f32(dh);
+                        const uint8_t* slp = bp + 4u;
+                        const uint8_t* qs = bp + 8u;
+                        for (uint32_t ib = 0u; ib < 8u; ++ib) {
+                            const int ls = static_cast<int>(((slp[ib / 2u] >> (4u * (ib & 1u))) & 0xFu) |
+                                                            (((sh_all >> (2u * ib)) & 3u) << 4u)) - 32;
+                            const float dl = d * static_cast<float>(ls);
+                            const uint32_t col0 = sb * 256u + ib * 32u;
+                            for (uint32_t j = 0u; j < 16u; ++j) {
+                                const uint8_t q = qs[ib * 16u + j];
+                                const float w0 = dl * static_cast<float>(kIq4NlTab[q & 0xFu]);
+                                const float w1 = dl * static_cast<float>(kIq4NlTab[q >> 4u]);
+                                for (uint32_t k = 0u; k < mc; ++k) {
+                                    const float* xr = x_f32 + static_cast<size_t>(m0 + k) * K + col0 + j;
+                                    acc[k] += w0 * xr[0] + w1 * xr[16];
+                                }
+                            }
+                        }
+                    }
+                } else if (qtype == 11) {
+                    for (uint32_t sb = 0u; sb < nsb; ++sb) {
+                        const uint8_t* bp = rp + static_cast<size_t>(sb) * 110u;
+                        const uint16_t dh = static_cast<uint16_t>(bp[108]) | (static_cast<uint16_t>(bp[109]) << 8u);
+                        const float d = nexus::kernels::fp16_bits_to_f32(dh);
+                        uint32_t aux[4]{};
+                        std::memcpy(aux, bp + 96u, 12u);
+                        const uint32_t tmp = aux[2];
+                        aux[2] = ((aux[0] >> 4u) & 0x0F0F0F0Fu) | (((tmp >> 4u) & 0x03030303u) << 4u);
+                        aux[3] = ((aux[1] >> 4u) & 0x0F0F0F0Fu) | (((tmp >> 6u) & 0x03030303u) << 4u);
+                        aux[0] = (aux[0] & 0x0F0F0F0Fu) | (((tmp >> 0u) & 0x03030303u) << 4u);
+                        aux[1] = (aux[1] & 0x0F0F0F0Fu) | (((tmp >> 2u) & 0x03030303u) << 4u);
+                        uint8_t scb[16]{};
+                        std::memcpy(scb, aux, 16u);
+                        const uint8_t* hm = bp;
+                        const uint8_t* q = bp + 32u;
+                        uint8_t mbit = 1u;
+                        uint32_t si = 0u;
+                        for (uint32_t n = 0u; n < 2u; ++n) {
+                            uint32_t sh = 0u;
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                const float dl0 = d * static_cast<float>(static_cast<int>(scb[si++]) - 32);
+                                const uint32_t col0 = sb * 256u + n * 128u + j * 32u;
+                                for (uint32_t l = 0u; l < 16u; ++l) {
+                                    const float w = dl0 * static_cast<float>(static_cast<int>((q[n * 32u + l] >> sh) & 3u) - ((hm[l] & mbit) ? 0 : 4));
+                                    for (uint32_t k = 0u; k < mc; ++k) acc[k] += w * x_f32[static_cast<size_t>(m0 + k) * K + col0 + l];
+                                }
+                                const float dl1 = d * static_cast<float>(static_cast<int>(scb[si++]) - 32);
+                                for (uint32_t l = 0u; l < 16u; ++l) {
+                                    const float w = dl1 * static_cast<float>(static_cast<int>((q[n * 32u + l + 16u] >> sh) & 3u) - ((hm[l + 16u] & mbit) ? 0 : 4));
+                                    for (uint32_t k = 0u; k < mc; ++k) acc[k] += w * x_f32[static_cast<size_t>(m0 + k) * K + col0 + l + 16u];
+                                }
+                                sh += 2u;
+                                mbit = static_cast<uint8_t>(mbit << 1u);
+                            }
+                        }
+                    }
                 } else if (qtype == 13) {
                     const auto* blks = reinterpret_cast<const nexus::kernels::BlockQ5_K*>(rp);
                     float w_tmp[256];
@@ -2153,6 +2285,7 @@ struct NexusCloudHandle {
     bool disk_unbuffered = false;
     std::string disk_vault_path;
     NexusDiskHandle disk_handle = kInvalidDiskHandle;
+    std::recursive_mutex tensor_mu; // Guards tensor maps, split cache ptrs, and cpu_ram_used (ordered before disk_mu & GPU mu).
     std::mutex disk_mu;       // Protects disk_tensors map & append cursor only (NOT ReadFile!)
     uint64_t disk_cursor = 0ull;
     uint64_t disk_bytes_used = 0ull;
@@ -3522,6 +3655,8 @@ NEXUS_CLOUD_API int32_t nexus_cloud_workers_alive(void* handle) {
 }
 
 static void erase_existing_tensor(NexusCloudHandle* h, uint64_t tensor_id, bool keep_gpu_direct = false) {
+    if (!h) return;
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
     if (h->last_split_tid == tensor_id) {
         h->last_split_tid = 0ull;
         h->last_split_ptr = nullptr;
@@ -4366,10 +4501,12 @@ NEXUS_CLOUD_API int32_t nexus_cloud_put_tensor_omni_quant(
     uint32_t rows, uint32_t cols, uint32_t split_pct) {
     if (!handle || !data || rows == 0u || !nexus_quant_valid_shape(qtype, cols)) return 0;
     const uint64_t row_bytes = nexus_quant_row_bytes(qtype, cols);
+    if (row_bytes == 0ull || static_cast<uint64_t>(rows) > (~0ull / row_bytes)) return 0;
     const uint64_t expected = static_cast<uint64_t>(rows) * row_bytes;
-    if (row_bytes == 0ull || nbytes < expected) return 0;
+    if (nbytes < expected) return 0;
 
     auto* h = static_cast<NexusCloudHandle*>(handle);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
     auto* pg = h->primary_gpu();
     const bool has_gpu = (pg != nullptr);
     const bool has_cpu = h->cpu_enabled;
@@ -4585,8 +4722,9 @@ NEXUS_CLOUD_API int32_t nexus_cloud_linear_quant_f32(void* handle,
                                                      uint32_t M,
                                                      uint32_t N,
                                                      uint32_t K) {
-    if (!handle || !x_f32 || !y_f32 || M == 0u || N == 0u || K == 0u || (K % 32u) != 0u) return 0;
+    if (!handle || !x_f32 || !y_f32 || M == 0u || N == 0u || K == 0u) return 0;
     auto* h = static_cast<NexusCloudHandle*>(handle);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
     auto* pg = h->primary_gpu();
 
     OmniSplitQuantTensor* sq_ptr = (h->last_split_q_tid == tensor_id) ? h->last_split_q_ptr : nullptr;
@@ -5054,8 +5192,9 @@ NEXUS_CLOUD_API int32_t nexus_gpu_stream_linear_quant_f32(
     auto* h = static_cast<NexusCloudHandle*>(handle);
     auto* pg = h ? h->primary_gpu() : nullptr;
     if (!pg || !pg->is_ready()) return 0;
-    if (qtype != 2 && qtype != 8 && qtype != 13 && qtype != 16 && qtype != 20 && qtype != 21 &&
-        qtype != 22 && qtype != 40 && qtype != 41 && qtype != 43) {
+    if (qtype != 2 && qtype != 8 && qtype != 11 && qtype != 12 && qtype != 13 && qtype != 14 &&
+        qtype != 16 && qtype != 20 && qtype != 21 && qtype != 22 && qtype != 23 && qtype != 30 &&
+        qtype != 40 && qtype != 41 && qtype != 43) {
         return 0;
     }
     if (!pg->stream_linear_quant_host(qtype,
@@ -5071,6 +5210,126 @@ NEXUS_CLOUD_API int32_t nexus_gpu_stream_linear_quant_f32(
     }
     h->note_pure_gpu_call();
     h->stat_gpu_calls++;
+    return 1;
+}
+
+// Local ABI-compatible mirror of NexusStreamGpuHooks (native/nexus_c_api.h).
+struct NexusStreamGpuHooksAbi {
+    void* user_ctx;
+    int32_t (*put_tensor)(
+        void* ctx,
+        uint64_t tid,
+        int32_t qtype,
+        const void* raw,
+        uint64_t nbytes,
+        uint32_t rows,
+        uint32_t cols);
+    int32_t (*linear_f32)(
+        void* ctx,
+        uint64_t tid,
+        int32_t qtype,
+        const float* x,
+        uint32_t M,
+        uint32_t rows,
+        uint32_t cols,
+        float* y);
+    int32_t (*stream_linear_f32)(
+        void* ctx,
+        int32_t qtype,
+        const void* raw,
+        uint64_t nbytes,
+        const float* x,
+        uint32_t M,
+        uint32_t rows,
+        uint32_t cols,
+        uint64_t vram_cap_bytes,
+        float* y);
+    void (*remove_tensor)(void* ctx, uint64_t tid);
+    uint64_t vram_budget_bytes;
+    uint64_t stream_vram_cap_bytes;
+};
+
+static int32_t nexus_stream_hook_put_tensor(
+    void* ctx,
+    uint64_t tid,
+    int32_t qtype,
+    const void* raw,
+    uint64_t nbytes,
+    uint32_t rows,
+    uint32_t cols) {
+    if (!ctx || !raw) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    if (nexus_cloud_put_tensor_quant(
+            ctx, tid, qtype, static_cast<const uint8_t*>(raw), nbytes, rows, cols) != 1) {
+        return 0;
+    }
+    if (h->cpu_quant_tensors.count(tid) != 0u) {
+        erase_existing_tensor(h, tid);
+        return 0;
+    }
+    return 1;
+}
+
+static int32_t nexus_stream_hook_linear_f32(
+    void* ctx,
+    uint64_t tid,
+    int32_t /*qtype*/,
+    const float* x,
+    uint32_t M,
+    uint32_t rows,
+    uint32_t cols,
+    float* y) {
+    if (!ctx || !x || !y) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    return nexus_cloud_linear_quant_f32(ctx, tid, x, y, M, rows, cols) == 1 ? 1 : 0;
+}
+
+static int32_t nexus_stream_hook_stream_linear_f32(
+    void* ctx,
+    int32_t qtype,
+    const void* raw,
+    uint64_t nbytes,
+    const float* x,
+    uint32_t M,
+    uint32_t rows,
+    uint32_t cols,
+    uint64_t vram_cap_bytes,
+    float* y) {
+    if (!ctx || !raw || !x || !y) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    return nexus_gpu_stream_linear_quant_f32(
+               ctx, qtype, raw, nbytes, x, y, M, rows, cols, vram_cap_bytes, nullptr) == 1
+               ? 1
+               : 0;
+}
+
+static void nexus_stream_hook_remove_tensor(void* ctx, uint64_t tid) {
+    if (!ctx) return;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    erase_existing_tensor(h, tid);
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_fill_stream_gpu_hooks(
+    void* cloud_handle,
+    uint64_t vram_budget_bytes,
+    uint64_t stream_vram_cap_bytes,
+    void* out_hooks_struct) {
+    if (!cloud_handle || !out_hooks_struct) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(cloud_handle);
+    auto* pg = h->primary_gpu();
+    if (!pg || !pg->is_ready()) return 0;
+    auto* out = static_cast<NexusStreamGpuHooksAbi*>(out_hooks_struct);
+    out->user_ctx = cloud_handle;
+    out->put_tensor = &nexus_stream_hook_put_tensor;
+    out->linear_f32 = &nexus_stream_hook_linear_f32;
+    out->stream_linear_f32 = &nexus_stream_hook_stream_linear_f32;
+    out->remove_tensor = &nexus_stream_hook_remove_tensor;
+    out->vram_budget_bytes = vram_budget_bytes;
+    out->stream_vram_cap_bytes = stream_vram_cap_bytes;
     return 1;
 }
 

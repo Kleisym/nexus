@@ -50,6 +50,8 @@ _NXLS_DTYPE_NAMES: dict[int, str] = {
     20: "IQ4_NL",
     22: "IQ2_S",
     23: "IQ4_XS",
+    24: "Q2_K",
+    25: "Q3_K",
     40: "NXQ4_H",
     41: "NXQ2_H",
     43: "NXQ2_E8",
@@ -104,6 +106,8 @@ _GGML_QUANT_ID_TO_QTYPE: dict[int, int] = {
     int(GGMLType.Q2_0): _ffi.NEXUS_QTYPE_Q2_0,
     int(GGMLType.Q4_0): _ffi.NEXUS_QTYPE_Q4_0,
     int(GGMLType.Q8_0): _ffi.NEXUS_QTYPE_Q8_0,
+    int(GGMLType.Q2_K): _ffi.NEXUS_QTYPE_Q2_K,
+    int(GGMLType.Q3_K): _ffi.NEXUS_QTYPE_Q3_K,
     int(GGMLType.Q4_K): _ffi.NEXUS_QTYPE_Q4_K,
     int(GGMLType.Q5_K): _ffi.NEXUS_QTYPE_Q5_K,
     int(GGMLType.Q6_K): _ffi.NEXUS_QTYPE_Q6_K,
@@ -1360,6 +1364,18 @@ class SafetensorsStreamingRunner:
         head_tile_rows: int = 0,
         rms_eps: Optional[float] = None,
         rope_theta: Optional[float] = None,
+        prefer_native: bool = True,
+        gpu_backend: Optional[Any] = None,
+        vram_budget_bytes: int = 0,
+        stream_vram_cap_bytes: int = 256 * 1024 * 1024,
+        max_seq_len: int = 4096,
+        ring_slots: int = 2,
+        kv_mode: int = _ffi.NEXUS_RT_KV_DISK_PAGED,
+        kv_codec_mode: int = 0,
+        kv_ram_cache_bytes: int = 0,
+        kv_disk_dir: Optional[str | os.PathLike[str]] = None,
+        pinned_hot_layers: int = 0,
+        enable_ngram_draft: bool = True,
     ) -> None:
         self.reader = UniversalLazyReader(path)
         if self.reader.format not in ("safetensors", "safetensors_sharded", "hf_dir"):
@@ -1409,6 +1425,112 @@ class SafetensorsStreamingRunner:
         self._lm_head_name = self._find_first("lm_head.weight", "output.weight")
         if self._lm_head_name is None:
             self._lm_head_name = self._embed_name
+
+        self._native_rt: Optional[_ffi.NativeStreamingRuntime] = None
+        self._owned_cloud: Any = None
+        self._attached_cloud: Any = None
+        self._native_pos: int = -1
+        self._native_kv_id: Optional[int] = None
+        self.backend_mode: str = "python_numpy_fallback"
+
+        if prefer_native:
+            self._try_init_native(
+                path,
+                gpu_backend=gpu_backend,
+                vram_budget_bytes=vram_budget_bytes,
+                stream_vram_cap_bytes=stream_vram_cap_bytes,
+                max_seq_len=max_seq_len,
+                ring_slots=ring_slots,
+                kv_mode=kv_mode,
+                kv_codec_mode=kv_codec_mode,
+                kv_ram_cache_bytes=kv_ram_cache_bytes,
+                kv_disk_dir=kv_disk_dir,
+                pinned_hot_layers=pinned_hot_layers,
+                enable_ngram_draft=enable_ngram_draft,
+            )
+
+    def _try_init_native(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        gpu_backend: Optional[Any],
+        vram_budget_bytes: int,
+        stream_vram_cap_bytes: int,
+        max_seq_len: int,
+        ring_slots: int,
+        kv_mode: int,
+        kv_codec_mode: int,
+        kv_ram_cache_bytes: int,
+        kv_disk_dir: Optional[str | os.PathLike[str]],
+        pinned_hot_layers: int,
+        enable_ngram_draft: bool,
+    ) -> None:
+        try:
+            rt = _ffi.NativeStreamingRuntime.open_safetensors(
+                path,
+                max_seq_len=max_seq_len,
+                ring_slots=ring_slots,
+                kv_mode=kv_mode,
+                kv_codec_mode=kv_codec_mode,
+                ram_budget_bytes=self.ram_budget_bytes,
+                kv_ram_cache_bytes=kv_ram_cache_bytes,
+                kv_disk_dir=kv_disk_dir,
+                pinned_hot_layers=pinned_hot_layers,
+                head_tile_rows=self.head_tile_rows,
+                enable_ngram_draft=enable_ngram_draft,
+            )
+        except Exception:
+            return
+        self._native_rt = rt
+        self.backend_mode = "native_cpp_cpu"
+        self._native_pos = 0
+        self._native_kv_id = None
+
+        if gpu_backend is None or gpu_backend is False:
+            return
+        if isinstance(gpu_backend, str) and gpu_backend.strip().lower() in ("", "cpu", "none"):
+            return
+
+        owned_cloud: Any = None
+        cloud_owner: Any = None
+        hooks: Optional[_ffi.NexusStreamGpuHooksC] = None
+        try:
+            if isinstance(gpu_backend, _ffi.NexusStreamGpuHooksC):
+                hooks = gpu_backend
+                cloud_owner = getattr(gpu_backend, "_owner", None)
+            elif hasattr(gpu_backend, "fill_stream_gpu_hooks"):
+                cloud_owner = gpu_backend
+                hooks = gpu_backend.fill_stream_gpu_hooks(
+                    max(0, int(vram_budget_bytes)),
+                    max(0, int(stream_vram_cap_bytes)),
+                )
+            else:
+                if gpu_backend is True or (
+                    isinstance(gpu_backend, str) and gpu_backend.strip().lower() in ("auto", "gpu")
+                ):
+                    endpoint = "gpu://opencl:0"
+                else:
+                    endpoint = str(gpu_backend).strip()
+                owned_cloud = _ffi.NexusCloudHandle(endpoint)
+                cloud_owner = owned_cloud
+                hooks = owned_cloud.fill_stream_gpu_hooks(
+                    max(0, int(vram_budget_bytes)),
+                    max(0, int(stream_vram_cap_bytes)),
+                )
+            if hooks is not None:
+                rt.attach_gpu(hooks, cloud_owner=cloud_owner)
+                self._owned_cloud = owned_cloud
+                self._attached_cloud = cloud_owner
+                self.backend_mode = "native_cpp_gpu"
+                owned_cloud = None
+        except Exception:
+            self.backend_mode = "native_cpp_cpu"
+        finally:
+            if owned_cloud is not None:
+                try:
+                    owned_cloud.close()
+                except Exception:
+                    pass
 
     def _find_first(self, *candidates: str) -> Optional[str]:
         for c in candidates:
@@ -1600,6 +1722,29 @@ class SafetensorsStreamingRunner:
         tids = [int(t) for t in token_ids]
         if not tids:
             raise ValueError("token_ids must be non-empty")
+        if self._native_rt is not None:
+            try:
+                if kv_cache is None and pos_offset == 0:
+                    self._native_rt.reset()
+                    logits = self._native_rt.forward_f32(tids, update_kv=False)
+                    self._native_pos = 0
+                    self._native_kv_id = None
+                    return logits if return_all_logits else logits[-1:]
+                if kv_cache is not None:
+                    kv_empty = all(int(kp.shape[1]) == 0 for kp, _ in kv_cache)
+                    if pos_offset == 0 and kv_empty:
+                        self._native_rt.reset()
+                        logits = self._native_rt.forward_f32(tids, update_kv=True)
+                        self._native_pos = len(tids)
+                        self._native_kv_id = id(kv_cache)
+                        return logits if return_all_logits else logits[-1:]
+                    if id(kv_cache) == self._native_kv_id and pos_offset == self._native_pos:
+                        logits = self._native_rt.forward_f32(tids, update_kv=True)
+                        self._native_pos += len(tids)
+                        return logits if return_all_logits else logits[-1:]
+            except Exception:
+                self._native_pos = -1
+                self._native_kv_id = None
         cur = self._embed_lookup(tids)
         M = int(cur.shape[0])
         q_dim = self.num_heads * self.head_dim
@@ -1736,12 +1881,32 @@ class SafetensorsStreamingRunner:
     ) -> list[int]:
         if not prompt_ids:
             raise ValueError("prompt_ids must be non-empty")
+        n_new = max(0, int(max_new_tokens))
+        if n_new == 0:
+            return []
+        if self._native_rt is not None:
+            try:
+                self._native_rt.reset()
+                toks, _st = self._native_rt.generate_wave(
+                    prompt_ids,
+                    max_new_tokens=n_new,
+                    temperature=0.0,
+                    eos_token_id=int(eos_token_id),
+                    enable_guard=False,
+                    enable_spec_ngram=True,
+                )
+                self._native_pos = -1
+                self._native_kv_id = None
+                return toks
+            except Exception:
+                self._native_pos = -1
+                self._native_kv_id = None
         empty_k = np.empty((self.num_kv_heads, 0, self.head_dim), dtype=np.float32)
         kv = [(empty_k, empty_k) for _ in self._layer_prefixes]
         logits = self.forward_f32(prompt_ids, pos_offset=0, kv_cache=kv, return_all_logits=False)
         pos = len(prompt_ids)
         out: list[int] = []
-        for _ in range(max(0, int(max_new_tokens))):
+        for _ in range(n_new):
             nxt = int(np.argmax(logits[-1]))
             out.append(nxt)
             if eos_token_id >= 0 and nxt == int(eos_token_id):
@@ -1750,10 +1915,57 @@ class SafetensorsStreamingRunner:
             pos += 1
         return out
 
+    def gpu_stats(self) -> dict[str, int]:
+        """Return attached native GPU offload counters (zeros on CPU or fallback)."""
+        if self._native_rt is not None and not self._closed:
+            try:
+                return self._native_rt.get_gpu_stats()
+            except Exception:
+                pass
+        return {
+            "vram_layers": 0,
+            "vram_bytes_used": 0,
+            "gpu_calls": 0,
+            "cpu_calls": 0,
+        }
+
     def stats(self) -> dict[str, Any]:
+        gstats = self.gpu_stats()
+        if self._native_rt is not None and not self._closed:
+            try:
+                nst = self._native_rt.get_stats()
+                disk_reads = int(nst["disk_reads"])
+                cache_hits = int(nst["cache_hits"])
+                return {
+                    "format": self.manifest.format,
+                    "path": self.manifest.path,
+                    "backend_mode": self.backend_mode,
+                    "ram_budget_bytes": int(nst["ram_budget_bytes"]),
+                    "ram_bytes_current": int(nst["ram_bytes_current"]),
+                    "ram_bytes_peak": int(nst["ram_bytes_peak"]),
+                    "lru_bytes": 0,
+                    "lru_entries": int(nst["pinned_layers"]),
+                    "disk_bytes_read": int(nst["disk_bytes_read"]),
+                    "disk_reads": disk_reads,
+                    "lru_hits": cache_hits,
+                    "lru_misses": max(0, disk_reads - cache_hits),
+                    "lm_head_tiled": int(self._lm_head_tiled),
+                    "pinned_layers": int(nst["pinned_layers"]),
+                    "streamed_layers": int(nst["streamed_layers"]),
+                    "prefetch_hits": int(nst["prefetch_hits"]),
+                    "cur_pos": int(nst["cur_pos"]),
+                    "tokens_emitted": int(nst["tokens_emitted"]),
+                    "verify_waves": int(nst["verify_waves"]),
+                    "draft_proposed": int(nst["draft_proposed"]),
+                    "draft_accepted": int(nst["draft_accepted"]),
+                    "gpu": gstats,
+                }
+            except Exception:
+                pass
         return {
             "format": self.manifest.format,
             "path": self.manifest.path,
+            "backend_mode": self.backend_mode,
             "ram_budget_bytes": int(self.ram_budget_bytes),
             "ram_bytes_current": int(self._ram_current),
             "ram_bytes_peak": int(self._ram_peak),
@@ -1764,12 +1976,28 @@ class SafetensorsStreamingRunner:
             "lru_hits": int(self._lru_hits),
             "lru_misses": int(self._lru_misses),
             "lm_head_tiled": int(self._lm_head_tiled),
+            "gpu": gstats,
         }
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        rt = self._native_rt
+        self._native_rt = None
+        if rt is not None:
+            try:
+                rt.close()
+            except Exception:
+                pass
+        owned_cloud = self._owned_cloud
+        self._owned_cloud = None
+        self._attached_cloud = None
+        if owned_cloud is not None:
+            try:
+                owned_cloud.close()
+            except Exception:
+                pass
         self._lru.clear()
         self._lru_bytes = 0
         self._ram_current = 0

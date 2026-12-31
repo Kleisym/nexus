@@ -469,6 +469,24 @@ struct BlockQ8_0 {
     int8_t qs[32];
 };
 
+struct BlockQ2_K {
+    static constexpr uint32_t kElems = 256;
+    static constexpr uint32_t kBytes = 84;
+    uint8_t scales[16];
+    uint8_t qs[64];
+    uint16_t d;
+    uint16_t dmin;
+};
+
+struct BlockQ3_K {
+    static constexpr uint32_t kElems = 256;
+    static constexpr uint32_t kBytes = 110;
+    uint8_t hmask[32];
+    uint8_t qs[64];
+    uint8_t scales[12];
+    uint16_t d;
+};
+
 struct BlockQ4_K {
     static constexpr uint32_t kElems = 256;
     static constexpr uint32_t kBytes = 144;
@@ -571,6 +589,11 @@ struct BlockTmacQ2Tile32 {
 
 static_assert(sizeof(BlockQ4_0) == 18, "BlockQ4_0 size mismatch");
 static_assert(sizeof(BlockQ8_0) == 34, "BlockQ8_0 size mismatch");
+static_assert(sizeof(BlockQ2_K) == 84, "BlockQ2_K size mismatch");
+static_assert(offsetof(BlockQ2_K, d) == 80, "BlockQ2_K d offset mismatch");
+static_assert(offsetof(BlockQ2_K, dmin) == 82, "BlockQ2_K dmin offset mismatch");
+static_assert(sizeof(BlockQ3_K) == 110, "BlockQ3_K size mismatch");
+static_assert(offsetof(BlockQ3_K, d) == 108, "BlockQ3_K d offset mismatch");
 static_assert(sizeof(BlockQ4_K) == 144, "BlockQ4_K size mismatch");
 static_assert(sizeof(BlockQ5_K) == 176, "BlockQ5_K size mismatch");
 static_assert(sizeof(BlockIq4Nl) == 18, "BlockIq4Nl size mismatch");
@@ -637,6 +660,8 @@ inline bool qtype_info(int32_t qtype, uint32_t& block_elems, uint32_t& block_byt
         case NEXUS_QTYPE_Q4_0:     block_elems = 32;  block_bytes = 18;  return true;
         case NEXUS_QTYPE_Q4_0_4X4: block_elems = 32;  block_bytes = 18;  return true;
         case NEXUS_QTYPE_Q8_0:     block_elems = 32;  block_bytes = 34;  return true;
+        case NEXUS_QTYPE_Q2_K:     block_elems = 256; block_bytes = 84;  return true;
+        case NEXUS_QTYPE_Q3_K:     block_elems = 256; block_bytes = 110; return true;
         case NEXUS_QTYPE_Q4_K:     block_elems = 256; block_bytes = 144; return true;
         case NEXUS_QTYPE_Q5_K:     block_elems = 256; block_bytes = 176; return true;
         case NEXUS_QTYPE_Q6_K:     block_elems = 256; block_bytes = 210; return true;
@@ -1307,6 +1332,182 @@ inline void dequant_blk_iq4_nl(const BlockIq4Nl& blk, float out[32]) noexcept {
         const uint8_t b = blk.qs[j];
         out[j]      = d * static_cast<float>(kValuesIq4Nl[b & 0x0Fu]);
         out[j + 16] = d * static_cast<float>(kValuesIq4Nl[b >> 4]);
+    }
+}
+
+inline void unpack_q3_k_scales_u8(const uint8_t scales[12], uint8_t out[16]) noexcept {
+    uint32_t aux[4] = {};
+    std::memcpy(aux, scales, 12u);
+    const uint32_t tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & 0x0F0F0F0Fu) | (((tmp >> 4) & 0x03030303u) << 4);
+    aux[3] = ((aux[1] >> 4) & 0x0F0F0F0Fu) | (((tmp >> 6) & 0x03030303u) << 4);
+    aux[0] = (aux[0] & 0x0F0F0F0Fu) | (((tmp >> 0) & 0x03030303u) << 4);
+    aux[1] = (aux[1] & 0x0F0F0F0Fu) | (((tmp >> 2) & 0x03030303u) << 4);
+    std::memcpy(out, aux, 16u);
+}
+
+inline void pack_q3_k_scales_u8(const uint8_t sc[16], uint8_t out[12]) noexcept {
+    std::memset(out, 0, 12u);
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t s0 = sc[i] & 63u;
+        const uint8_t s4 = sc[i + 4] & 63u;
+        const uint8_t s8 = sc[i + 8] & 63u;
+        const uint8_t s12 = sc[i + 12] & 63u;
+        out[i]     = static_cast<uint8_t>((s0 & 0x0Fu) | ((s8 & 0x0Fu) << 4));
+        out[i + 4] = static_cast<uint8_t>((s4 & 0x0Fu) | ((s12 & 0x0Fu) << 4));
+        out[i + 8] = static_cast<uint8_t>(
+            ((s0 >> 4) & 3u) |
+            (((s4 >> 4) & 3u) << 2) |
+            (((s8 >> 4) & 3u) << 4) |
+            (((s12 >> 4) & 3u) << 6));
+    }
+}
+
+inline void quant_blk_q2_k(const float src[256], BlockQ2_K& dst) noexcept {
+    std::memset(&dst, 0, sizeof(dst));
+    float g_sc[16], g_mn[16];
+    float max_sc = 0.0f, max_mn = 0.0f;
+    for (int g = 0; g < 16; ++g) {
+        float vmin = src[g * 16], vmax = src[g * 16];
+        for (int l = 1; l < 16; ++l) {
+            const float x = src[g * 16 + l];
+            if (x < vmin) vmin = x;
+            if (x > vmax) vmax = x;
+        }
+        if (vmin > 0.0f) vmin = 0.0f;
+        g_mn[g] = -vmin;
+        g_sc[g] = (vmax - vmin) / 3.0f;
+        max_sc = (std::max)(max_sc, g_sc[g]);
+        max_mn = (std::max)(max_mn, g_mn[g]);
+    }
+    dst.d = f32_to_fp16(max_sc / 15.0f);
+    dst.dmin = f32_to_fp16(max_mn / 15.0f);
+    const float d_real = fp16_to_f32(dst.d);
+    const float dm_real = fp16_to_f32(dst.dmin);
+
+    for (int g = 0; g < 16; ++g) {
+        const uint8_t sc = static_cast<uint8_t>(d_real > 0.0f ? clamp_int(static_cast<int>(std::lrintf(g_sc[g] / d_real)), 0, 15) : 0);
+        const uint8_t mn = static_cast<uint8_t>(dm_real > 0.0f ? clamp_int(static_cast<int>(std::lrintf(g_mn[g] / dm_real)), 0, 15) : 0);
+        dst.scales[g] = static_cast<uint8_t>(sc | (mn << 4));
+        const float dl = d_real * static_cast<float>(sc);
+        const float ml = dm_real * static_cast<float>(mn);
+        const float inv_dl = (dl > 0.0f) ? (1.0f / dl) : 0.0f;
+        const int n = g >> 3;
+        const int j = (g >> 1) & 3;
+        const int half16 = g & 1;
+        const int shift = j * 2;
+        uint8_t* qp = dst.qs + n * 32 + half16 * 16;
+        for (int l = 0; l < 16; ++l) {
+            const uint8_t q = static_cast<uint8_t>(clamp_int(static_cast<int>(std::lrintf((src[g * 16 + l] + ml) * inv_dl)), 0, 3));
+            qp[l] = static_cast<uint8_t>(qp[l] | (q << shift));
+        }
+    }
+}
+
+inline void dequant_blk_q2_k(const BlockQ2_K& blk, float out[256]) noexcept {
+    const float d = fp16_to_f32(blk.d);
+    const float dmin = fp16_to_f32(blk.dmin);
+    const uint8_t* q = blk.qs;
+    float* y = out;
+    int is = 0;
+    for (int n = 0; n < 2; ++n) {
+        int shift = 0;
+        for (int j = 0; j < 4; ++j) {
+            uint8_t sc = blk.scales[is++];
+            float dl = d * static_cast<float>(sc & 0x0Fu);
+            float ml = dmin * static_cast<float>(sc >> 4);
+            for (int l = 0; l < 16; ++l) {
+                *y++ = dl * static_cast<float>((q[l] >> shift) & 3u) - ml;
+            }
+            sc = blk.scales[is++];
+            dl = d * static_cast<float>(sc & 0x0Fu);
+            ml = dmin * static_cast<float>(sc >> 4);
+            for (int l = 0; l < 16; ++l) {
+                *y++ = dl * static_cast<float>((q[l + 16] >> shift) & 3u) - ml;
+            }
+            shift += 2;
+        }
+        q += 32;
+    }
+}
+
+inline void quant_blk_q3_k(const float src[256], BlockQ3_K& dst) noexcept {
+    std::memset(&dst, 0, sizeof(dst));
+    float g_sc[16];
+    float max_abs_sc = 0.0f;
+    for (int g = 0; g < 16; ++g) {
+        float vmin = src[g * 16], vmax = src[g * 16];
+        for (int l = 1; l < 16; ++l) {
+            const float x = src[g * 16 + l];
+            if (x < vmin) vmin = x;
+            if (x > vmax) vmax = x;
+        }
+        const float s_pos = (std::max)(vmax / 3.0f, (-vmin) / 4.0f);
+        const float s_neg = (std::max)((-vmin) / 3.0f, vmax / 4.0f);
+        if (s_pos <= 0.0f && s_neg <= 0.0f) {
+            g_sc[g] = 0.0f;
+        } else if (s_pos <= s_neg) {
+            g_sc[g] = s_pos;
+        } else {
+            g_sc[g] = -s_neg;
+        }
+        max_abs_sc = (std::max)(max_abs_sc, std::fabs(g_sc[g]));
+    }
+    dst.d = f32_to_fp16(max_abs_sc / 31.0f);
+    const float d_real = fp16_to_f32(dst.d);
+    uint8_t sc_u8[16];
+    for (int g = 0; g < 16; ++g) {
+        const int qi = (d_real != 0.0f) ? clamp_int(static_cast<int>(std::lrintf(g_sc[g] / d_real)), -31, 31) : 0;
+        sc_u8[g] = static_cast<uint8_t>(qi + 32);
+    }
+    pack_q3_k_scales_u8(sc_u8, dst.scales);
+
+    for (int g = 0; g < 16; ++g) {
+        const int s_int = static_cast<int>(sc_u8[g]) - 32;
+        const float dl = d_real * static_cast<float>(s_int);
+        const float inv_dl = (dl != 0.0f) ? (1.0f / dl) : 0.0f;
+        const int n = g >> 3;
+        const int j = (g >> 1) & 3;
+        const int half16 = g & 1;
+        const int shift = j * 2;
+        const uint8_t m = static_cast<uint8_t>(1u << (n * 4 + j));
+        uint8_t* qp = dst.qs + n * 32 + half16 * 16;
+        uint8_t* hp = dst.hmask + half16 * 16;
+        for (int l = 0; l < 16; ++l) {
+            const int q3 = (dl != 0.0f) ? clamp_int(static_cast<int>(std::lrintf(src[g * 16 + l] * inv_dl)), -4, 3) : 0;
+            const uint8_t qu3 = static_cast<uint8_t>(q3 + 4);
+            qp[l] = static_cast<uint8_t>(qp[l] | ((qu3 & 3u) << shift));
+            if ((qu3 & 4u) != 0u) hp[l] |= m;
+        }
+    }
+}
+
+inline void dequant_blk_q3_k(const BlockQ3_K& blk, float out[256]) noexcept {
+    uint8_t sc_u8[16];
+    unpack_q3_k_scales_u8(blk.scales, sc_u8);
+    const float d_all = fp16_to_f32(blk.d);
+    const uint8_t* q = blk.qs;
+    const uint8_t* hm = blk.hmask;
+    float* y = out;
+    uint8_t m = 1u;
+    int is = 0;
+    for (int n = 0; n < 2; ++n) {
+        int shift = 0;
+        for (int j = 0; j < 4; ++j) {
+            float dl = d_all * static_cast<float>(static_cast<int>(sc_u8[is++]) - 32);
+            for (int l = 0; l < 16; ++l) {
+                const int q3 = static_cast<int>((q[l] >> shift) & 3u) - ((hm[l] & m) ? 0 : 4);
+                *y++ = dl * static_cast<float>(q3);
+            }
+            dl = d_all * static_cast<float>(static_cast<int>(sc_u8[is++]) - 32);
+            for (int l = 0; l < 16; ++l) {
+                const int q3 = static_cast<int>((q[l + 16] >> shift) & 3u) - ((hm[l + 16] & m) ? 0 : 4);
+                *y++ = dl * static_cast<float>(q3);
+            }
+            shift += 2;
+            m = static_cast<uint8_t>(m << 1);
+        }
+        q += 32;
     }
 }
 
@@ -3992,6 +4193,106 @@ static inline void tile_iq4_nl_4r_kmaj_avx2(
 }
 
 template <int MR>
+static inline void tile_q2_k_kmaj_row_avx2(
+    const BlockQ2_K* __restrict rp, uint32_t nb, const ActQ8KKMaj& x_kmaj, float out_m[MR]
+) noexcept {
+    const __m256i m03 = _mm256_set1_epi8(0x03);
+    const uint32_t ms = static_cast<uint32_t>(MR);
+    float facc[MR] = {};
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b + 2u < nb) _mm_prefetch(reinterpret_cast<const char*>(&rp[b + 2u]), _MM_HINT_T0);
+        const BlockQ2_K& blk = rp[b];
+        const float wd = fp16_to_f32(blk.d);
+        const float wdm = fp16_to_f32(blk.dmin);
+        alignas(32) int16_t mn16[16];
+        for (int k = 0; k < 16; ++k) mn16[k] = static_cast<int16_t>(blk.scales[k] >> 4);
+        __m256i isum[MR];
+        for (int m = 0; m < MR; ++m) isum[m] = _mm256_setzero_si256();
+        const size_t bg_base = static_cast<size_t>(b) * 8u;
+        for (int n = 0; n < 2; ++n) {
+            __m256i q_cur = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk.qs + n * 32));
+            for (int j = 0; j < 4; ++j) {
+                const int g = n * 4 + j;
+                const __m256i q2 = _mm256_and_si256(q_cur, m03);
+                q_cur = _mm256_srli_epi16(q_cur, 2);
+                const __m256i vsc = _mm256_set_m128i(
+                    _mm_set1_epi16(static_cast<int16_t>(blk.scales[2 * g + 1] & 0x0Fu)),
+                    _mm_set1_epi16(static_cast<int16_t>(blk.scales[2 * g] & 0x0Fu)));
+                const int8_t* x_blk = x_kmaj.qs + ((bg_base + static_cast<size_t>(g)) * ms) * 32u;
+                for (int m = 0; m < MR; ++m) {
+                    const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(x_blk + static_cast<size_t>(m) * 32u));
+                    isum[m] = _mm256_add_epi32(isum[m], _mm256_madd_epi16(_mm256_maddubs_epi16(q2, xv), vsc));
+                }
+            }
+        }
+        const __m256i vmn = _mm256_load_si256(reinterpret_cast<const __m256i*>(mn16));
+        const size_t bm_base = static_cast<size_t>(b) * ms;
+        const float* xd_blk = x_kmaj.d + bm_base;
+        const int16_t* bs_blk = x_kmaj.bsum16 + bm_base * 16u;
+        for (int m = 0; m < MR; ++m) {
+            const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bs_blk + m * 16));
+            const int32_t min_dot = hsum256_epi32(_mm256_madd_epi16(vmn, vb));
+            const int32_t tot_q = hsum256_epi32(isum[m]);
+            facc[m] += xd_blk[m] * (wd * static_cast<float>(tot_q) - wdm * static_cast<float>(min_dot));
+        }
+    }
+    for (int m = 0; m < MR; ++m) out_m[m] = facc[m];
+}
+
+template <int MR>
+static inline void tile_q3_k_kmaj_row_avx2(
+    const BlockQ3_K* __restrict rp, uint32_t nb, const ActQ8KKMaj& x_kmaj, float out_m[MR]
+) noexcept {
+    const __m256i m03 = _mm256_set1_epi8(0x03);
+    const __m256i m01 = _mm256_set1_epi8(0x01);
+    const uint32_t ms = static_cast<uint32_t>(MR);
+    float facc[MR] = {};
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b + 2u < nb) _mm_prefetch(reinterpret_cast<const char*>(&rp[b + 2u]), _MM_HINT_T0);
+        const BlockQ3_K& blk = rp[b];
+        const float wd = fp16_to_f32(blk.d);
+        uint8_t sc_u8[16];
+        unpack_q3_k_scales_u8(blk.scales, sc_u8);
+        alignas(32) int16_t sc16[16];
+        for (int k = 0; k < 16; ++k) sc16[k] = static_cast<int16_t>(static_cast<int>(sc_u8[k]) - 32);
+        __m256i hm_cur = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk.hmask));
+        __m256i isum[MR];
+        for (int m = 0; m < MR; ++m) isum[m] = _mm256_setzero_si256();
+        const size_t bg_base = static_cast<size_t>(b) * 8u;
+        for (int n = 0; n < 2; ++n) {
+            __m256i q_cur = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk.qs + n * 32));
+            for (int j = 0; j < 4; ++j) {
+                const int g = n * 4 + j;
+                const __m256i q2 = _mm256_and_si256(q_cur, m03);
+                const __m256i hbit = _mm256_slli_epi16(_mm256_and_si256(hm_cur, m01), 2);
+                const __m256i qu3 = _mm256_or_si256(q2, hbit);
+                q_cur = _mm256_srli_epi16(q_cur, 2);
+                hm_cur = _mm256_srli_epi16(hm_cur, 1);
+                const __m256i vsc = _mm256_set_m128i(
+                    _mm_set1_epi16(sc16[2 * g + 1]),
+                    _mm_set1_epi16(sc16[2 * g]));
+                const int8_t* x_blk = x_kmaj.qs + ((bg_base + static_cast<size_t>(g)) * ms) * 32u;
+                for (int m = 0; m < MR; ++m) {
+                    const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(x_blk + static_cast<size_t>(m) * 32u));
+                    isum[m] = _mm256_add_epi32(isum[m], _mm256_madd_epi16(_mm256_maddubs_epi16(qu3, xv), vsc));
+                }
+            }
+        }
+        const __m256i vsc_all = _mm256_load_si256(reinterpret_cast<const __m256i*>(sc16));
+        const size_t bm_base = static_cast<size_t>(b) * ms;
+        const float* xd_blk = x_kmaj.d + bm_base;
+        const int16_t* bs_blk = x_kmaj.bsum16 + bm_base * 16u;
+        for (int m = 0; m < MR; ++m) {
+            const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bs_blk + m * 16));
+            const int32_t bias_dot = hsum256_epi32(_mm256_madd_epi16(vsc_all, vb));
+            const int32_t tot_q = hsum256_epi32(isum[m]) - 4 * bias_dot;
+            facc[m] += (wd * xd_blk[m]) * static_cast<float>(tot_q);
+        }
+    }
+    for (int m = 0; m < MR; ++m) out_m[m] = facc[m];
+}
+
+template <int MR>
 static inline void tile_q5_k_kmaj_row_avx2(
     const BlockQ5_K* __restrict rp, uint32_t nb, const ActQ8KKMaj& x_kmaj, float out_m[MR]
 ) noexcept {
@@ -5089,6 +5390,118 @@ void tile_iq4_nl_neon(
             out[r][m] = acc[r][m];
 }
 
+inline int32_t dot_u8_s8_16_neon(uint8x16_t qu, int8x16_t xs) noexcept {
+    const int8x16_t qs = vreinterpretq_s8_u8(qu);
+    const int16x8_t p0 = vmull_s8(vget_low_s8(qs), vget_low_s8(xs));
+    const int16x8_t p1 = vmull_s8(vget_high_s8(qs), vget_high_s8(xs));
+    return vaddvq_s32(vpaddlq_s16(vaddq_s16(p0, p1)));
+}
+
+template <int NR, int MR>
+void tile_q2_k_neon(
+    const BlockQ2_K* const* row_ptrs, uint32_t nb, const ActQ8KSoA& x_q8k, const uint32_t* x_rows, float out[NR][MR]
+) noexcept {
+    const uint8x16_t m03 = vdupq_n_u8(0x03);
+    float facc[NR][MR] = {};
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b + 1u < nb) {
+            for (int r = 0; r < NR; ++r) prefetch_stream_ro(&row_ptrs[r][b + 1u]);
+        }
+        for (int r = 0; r < NR; ++r) {
+            const BlockQ2_K& blk = row_ptrs[r][b];
+            const float wd = fp16_to_f32(blk.d);
+            const float wdm = fp16_to_f32(blk.dmin);
+            int32_t isum[MR] = {};
+            for (int n = 0; n < 2; ++n) {
+                const uint8x16_t raw0 = vld1q_u8(blk.qs + n * 32 + 0);
+                const uint8x16_t raw1 = vld1q_u8(blk.qs + n * 32 + 16);
+                for (int j = 0; j < 4; ++j) {
+                    const int g = n * 4 + j;
+                    const int8_t sh = static_cast<int8_t>(-2 * j);
+                    const uint8x16_t q0 = vandq_u8(vshlq_u8(raw0, vdupq_n_s8(sh)), m03);
+                    const uint8x16_t q1 = vandq_u8(vshlq_u8(raw1, vdupq_n_s8(sh)), m03);
+                    const int32_t s0 = static_cast<int32_t>(blk.scales[2 * g] & 0x0Fu);
+                    const int32_t s1 = static_cast<int32_t>(blk.scales[2 * g + 1] & 0x0Fu);
+                    for (int m = 0; m < MR; ++m) {
+                        const size_t bi = static_cast<size_t>(x_rows[m]) * x_q8k.nb + b;
+                        const int8_t* xp = x_q8k.qs + bi * 256u + g * 32;
+                        isum[m] += s0 * dot_u8_s8_16_neon(q0, vld1q_s8(xp));
+                        isum[m] += s1 * dot_u8_s8_16_neon(q1, vld1q_s8(xp + 16));
+                    }
+                }
+            }
+            for (int m = 0; m < MR; ++m) {
+                const size_t bi = static_cast<size_t>(x_rows[m]) * x_q8k.nb + b;
+                const int16_t* bs = x_q8k.bsum16 + bi * 16u;
+                int32_t min_dot = 0;
+                for (int k = 0; k < 16; ++k) min_dot += static_cast<int32_t>(blk.scales[k] >> 4) * static_cast<int32_t>(bs[k]);
+                facc[r][m] += x_q8k.d[bi] * (wd * static_cast<float>(isum[m]) - wdm * static_cast<float>(min_dot));
+            }
+        }
+    }
+    for (int r = 0; r < NR; ++r)
+        for (int m = 0; m < MR; ++m)
+            out[r][m] = facc[r][m];
+}
+
+template <int NR, int MR>
+void tile_q3_k_neon(
+    const BlockQ3_K* const* row_ptrs, uint32_t nb, const ActQ8KSoA& x_q8k, const uint32_t* x_rows, float out[NR][MR]
+) noexcept {
+    const uint8x16_t m03 = vdupq_n_u8(0x03);
+    const uint8x16_t m01 = vdupq_n_u8(0x01);
+    float facc[NR][MR] = {};
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b + 1u < nb) {
+            for (int r = 0; r < NR; ++r) prefetch_stream_ro(&row_ptrs[r][b + 1u]);
+        }
+        for (int r = 0; r < NR; ++r) {
+            const BlockQ3_K& blk = row_ptrs[r][b];
+            const float wd = fp16_to_f32(blk.d);
+            uint8_t sc_u8[16];
+            unpack_q3_k_scales_u8(blk.scales, sc_u8);
+            int32_t sc_s[16];
+            for (int k = 0; k < 16; ++k) sc_s[k] = static_cast<int32_t>(sc_u8[k]) - 32;
+            const uint8x16_t hm0_base = vld1q_u8(blk.hmask + 0);
+            const uint8x16_t hm1_base = vld1q_u8(blk.hmask + 16);
+            int32_t isum[MR] = {};
+            for (int n = 0; n < 2; ++n) {
+                const uint8x16_t raw0 = vld1q_u8(blk.qs + n * 32 + 0);
+                const uint8x16_t raw1 = vld1q_u8(blk.qs + n * 32 + 16);
+                for (int j = 0; j < 4; ++j) {
+                    const int g = n * 4 + j;
+                    const int8_t qsh = static_cast<int8_t>(-2 * j);
+                    const int8_t hsh = static_cast<int8_t>(-g);
+                    const uint8x16_t q0 = vorrq_u8(
+                        vandq_u8(vshlq_u8(raw0, vdupq_n_s8(qsh)), m03),
+                        vshlq_n_u8(vandq_u8(vshlq_u8(hm0_base, vdupq_n_s8(hsh)), m01), 2));
+                    const uint8x16_t q1 = vorrq_u8(
+                        vandq_u8(vshlq_u8(raw1, vdupq_n_s8(qsh)), m03),
+                        vshlq_n_u8(vandq_u8(vshlq_u8(hm1_base, vdupq_n_s8(hsh)), m01), 2));
+                    const int32_t s0 = sc_s[2 * g];
+                    const int32_t s1 = sc_s[2 * g + 1];
+                    for (int m = 0; m < MR; ++m) {
+                        const size_t bi = static_cast<size_t>(x_rows[m]) * x_q8k.nb + b;
+                        const int8_t* xp = x_q8k.qs + bi * 256u + g * 32;
+                        isum[m] += s0 * dot_u8_s8_16_neon(q0, vld1q_s8(xp));
+                        isum[m] += s1 * dot_u8_s8_16_neon(q1, vld1q_s8(xp + 16));
+                    }
+                }
+            }
+            for (int m = 0; m < MR; ++m) {
+                const size_t bi = static_cast<size_t>(x_rows[m]) * x_q8k.nb + b;
+                const int16_t* bs = x_q8k.bsum16 + bi * 16u;
+                int32_t bias_dot = 0;
+                for (int k = 0; k < 16; ++k) bias_dot += sc_s[k] * static_cast<int32_t>(bs[k]);
+                facc[r][m] += (wd * x_q8k.d[bi]) * static_cast<float>(isum[m] - 4 * bias_dot);
+            }
+        }
+    }
+    for (int r = 0; r < NR; ++r)
+        for (int m = 0; m < MR; ++m)
+            out[r][m] = facc[r][m];
+}
+
 template <int NR, int MR>
 void tile_q5_k_neon(
     const BlockQ5_K* const* row_ptrs, uint32_t nb, const ActQ8KSoA& x_q8k, const uint32_t* x_rows, float out[NR][MR]
@@ -5522,6 +5935,87 @@ void tile_iq4_nl_scalar(const BlockIq4Nl* const* row_ptrs, uint32_t nb, const Ac
 }
 
 template <int NR, int MR>
+void tile_q2_k_scalar(const BlockQ2_K* const* row_ptrs, uint32_t nb, const ActQ8KSoA& x_q8k, const uint32_t* x_rows, float out[NR][MR]) noexcept {
+    float acc[NR][MR] = {};
+    for (uint32_t b = 0u; b < nb; ++b) {
+        for (int r = 0; r < NR; ++r) {
+            const BlockQ2_K& blk = row_ptrs[r][b];
+            const float wd = fp16_to_f32(blk.d);
+            const float wdm = fp16_to_f32(blk.dmin);
+            for (int m = 0; m < MR; ++m) {
+                const size_t bi = static_cast<size_t>(x_rows[m]) * x_q8k.nb + b;
+                const int8_t* xbase = x_q8k.qs + bi * 256u;
+                const int16_t* bs = x_q8k.bsum16 + bi * 16u;
+                int32_t isum = 0, min_dot = 0;
+                for (int n = 0; n < 2; ++n) {
+                    const uint8_t* qp = blk.qs + n * 32;
+                    for (int j = 0; j < 4; ++j) {
+                        const int g = n * 4 + j;
+                        const int shift = j * 2;
+                        const int8_t* xp = xbase + g * 32;
+                        int32_t s0 = 0, s1 = 0;
+                        for (int l = 0; l < 16; ++l) {
+                            s0 += static_cast<int32_t>((qp[l] >> shift) & 3u) * static_cast<int32_t>(xp[l]);
+                            s1 += static_cast<int32_t>((qp[l + 16] >> shift) & 3u) * static_cast<int32_t>(xp[l + 16]);
+                        }
+                        const uint8_t sc0 = blk.scales[2 * g];
+                        const uint8_t sc1 = blk.scales[2 * g + 1];
+                        isum += static_cast<int32_t>(sc0 & 0x0Fu) * s0 + static_cast<int32_t>(sc1 & 0x0Fu) * s1;
+                        min_dot += static_cast<int32_t>(sc0 >> 4) * static_cast<int32_t>(bs[2 * g]) +
+                                   static_cast<int32_t>(sc1 >> 4) * static_cast<int32_t>(bs[2 * g + 1]);
+                    }
+                }
+                acc[r][m] += x_q8k.d[bi] * (wd * static_cast<float>(isum) - wdm * static_cast<float>(min_dot));
+            }
+        }
+    }
+    for (int r = 0; r < NR; ++r)
+        for (int m = 0; m < MR; ++m)
+            out[r][m] = acc[r][m];
+}
+
+template <int NR, int MR>
+void tile_q3_k_scalar(const BlockQ3_K* const* row_ptrs, uint32_t nb, const ActQ8KSoA& x_q8k, const uint32_t* x_rows, float out[NR][MR]) noexcept {
+    float acc[NR][MR] = {};
+    for (uint32_t b = 0u; b < nb; ++b) {
+        for (int r = 0; r < NR; ++r) {
+            const BlockQ3_K& blk = row_ptrs[r][b];
+            const float wd = fp16_to_f32(blk.d);
+            uint8_t sc_u8[16];
+            unpack_q3_k_scales_u8(blk.scales, sc_u8);
+            for (int m = 0; m < MR; ++m) {
+                const size_t bi = static_cast<size_t>(x_rows[m]) * x_q8k.nb + b;
+                const int8_t* xbase = x_q8k.qs + bi * 256u;
+                int32_t isum = 0;
+                uint8_t hm_bit = 1u;
+                int is = 0;
+                for (int n = 0; n < 2; ++n) {
+                    const uint8_t* qp = blk.qs + n * 32;
+                    for (int j = 0; j < 4; ++j) {
+                        const int shift = j * 2;
+                        const int8_t* xp = xbase + (n * 4 + j) * 32;
+                        int32_t s0 = 0, s1 = 0;
+                        for (int l = 0; l < 16; ++l) {
+                            const int q0 = static_cast<int>((qp[l] >> shift) & 3u) - ((blk.hmask[l] & hm_bit) ? 0 : 4);
+                            const int q1 = static_cast<int>((qp[l + 16] >> shift) & 3u) - ((blk.hmask[l + 16] & hm_bit) ? 0 : 4);
+                            s0 += q0 * static_cast<int32_t>(xp[l]);
+                            s1 += q1 * static_cast<int32_t>(xp[l + 16]);
+                        }
+                        isum += (static_cast<int32_t>(sc_u8[is++]) - 32) * s0;
+                        isum += (static_cast<int32_t>(sc_u8[is++]) - 32) * s1;
+                        hm_bit = static_cast<uint8_t>(hm_bit << 1);
+                    }
+                }
+                acc[r][m] += (wd * x_q8k.d[bi]) * static_cast<float>(isum);
+            }
+        }
+    }
+    for (int r = 0; r < NR; ++r)
+        for (int m = 0; m < MR; ++m)
+            out[r][m] = acc[r][m];
+}
+
+template <int NR, int MR>
 void tile_q5_k_scalar(const BlockQ5_K* const* row_ptrs, uint32_t nb, const ActQ8KSoA& x_q8k, const uint32_t* x_rows, float out[NR][MR]) noexcept {
     float acc[NR][MR] = {};
     for (uint32_t b = 0u; b < nb; ++b) {
@@ -5767,6 +6261,8 @@ NEXUS_DEF_RUNNER_AVX2(run_iq4_xs_rows, BlockIq4Xs,  ActQ8KSoA, tile_iq4_xs_avx2)
 #elif defined(NEXUS_Q_NEON)
 NEXUS_DEF_RUNNER_NEON(run_q4_0_rows,   BlockQ4_0,   ActQ8SoA,  tile_q4_0_neon)
 NEXUS_DEF_RUNNER_NEON(run_q8_0_rows,   BlockQ8_0,   ActQ8SoA,  tile_q8_0_neon)
+NEXUS_DEF_RUNNER_NEON(run_q2_k_rows,   BlockQ2_K,   ActQ8KSoA, tile_q2_k_neon)
+NEXUS_DEF_RUNNER_NEON(run_q3_k_rows,   BlockQ3_K,   ActQ8KSoA, tile_q3_k_neon)
 NEXUS_DEF_RUNNER_NEON(run_q4_k_rows,   BlockQ4_K,   ActQ8KSoA, tile_q4_k_neon)
 NEXUS_DEF_RUNNER_NEON(run_q5_k_rows,   BlockQ5_K,   ActQ8KSoA, tile_q5_k_neon)
 NEXUS_DEF_RUNNER_NEON(run_q6_k_rows,   BlockQ6_K,   ActQ8KSoA, tile_q6_k_neon)
@@ -5780,6 +6276,8 @@ NEXUS_DEF_RUNNER_NEON(run_iq4_xs_rows, BlockIq4Xs,  ActQ8KSoA, tile_iq4_xs_neon)
 #else
 NEXUS_DEF_RUNNER_SCALAR(run_q4_0_rows,   BlockQ4_0,   ActQ8SoA,  tile_q4_0_scalar)
 NEXUS_DEF_RUNNER_SCALAR(run_q8_0_rows,   BlockQ8_0,   ActQ8SoA,  tile_q8_0_scalar)
+NEXUS_DEF_RUNNER_SCALAR(run_q2_k_rows,   BlockQ2_K,   ActQ8KSoA, tile_q2_k_scalar)
+NEXUS_DEF_RUNNER_SCALAR(run_q3_k_rows,   BlockQ3_K,   ActQ8KSoA, tile_q3_k_scalar)
 NEXUS_DEF_RUNNER_SCALAR(run_q4_k_rows,   BlockQ4_K,   ActQ8KSoA, tile_q4_k_scalar)
 NEXUS_DEF_RUNNER_SCALAR(run_q5_k_rows,   BlockQ5_K,   ActQ8KSoA, tile_q5_k_scalar)
 NEXUS_DEF_RUNNER_SCALAR(run_q6_k_rows,   BlockQ6_K,   ActQ8KSoA, tile_q6_k_scalar)
@@ -7457,7 +7955,14 @@ NEXUS_API uint64_t nexus_quant_row_bytes(int32_t qtype, uint32_t cols) {
 NEXUS_API size_t nexus_quant_mat_bytes(int32_t qtype, uint32_t rows, uint32_t cols) {
     uint32_t be = 0u, bb = 0u;
     if (!qtype_info(qtype, be, bb) || rows == 0u || cols == 0u || (cols % be) != 0u) return 0u;
-    return static_cast<size_t>(rows) * static_cast<size_t>(cols / be) * static_cast<size_t>(bb);
+    const size_t r = static_cast<size_t>(rows);
+    const size_t nb = static_cast<size_t>(cols / be);
+    const size_t bsz = static_cast<size_t>(bb);
+    const size_t max_sz = (std::numeric_limits<size_t>::max)();
+    if (r > max_sz / nb) return 0u;
+    const size_t rnb = r * nb;
+    if (rnb > max_sz / bsz) return 0u;
+    return rnb * bsz;
 }
 
 NEXUS_API int32_t nexus_quant_repack_q4_0_to_4x4_inplace(void* buf, uint32_t rows, uint32_t cols) {
@@ -7752,6 +8257,12 @@ NEXUS_API int32_t nexus_quant_pack_f32(
             } else if (qtype == NEXUS_QTYPE_Q8_0) {
                 auto* blks = reinterpret_cast<BlockQ8_0*>(dst);
                 for (uint32_t b = 0u; b < nb; ++b) quant_blk_q8_0(src + b * 32u, blks[b]);
+            } else if (qtype == NEXUS_QTYPE_Q2_K) {
+                auto* blks = reinterpret_cast<BlockQ2_K*>(dst);
+                for (uint32_t b = 0u; b < nb; ++b) quant_blk_q2_k(src + b * 256u, blks[b]);
+            } else if (qtype == NEXUS_QTYPE_Q3_K) {
+                auto* blks = reinterpret_cast<BlockQ3_K*>(dst);
+                for (uint32_t b = 0u; b < nb; ++b) quant_blk_q3_k(src + b * 256u, blks[b]);
             } else if (qtype == NEXUS_QTYPE_Q4_K) {
                 auto* blks = reinterpret_cast<BlockQ4_K*>(dst);
                 for (uint32_t b = 0u; b < nb; ++b) quant_blk_q4_k(src + b * 256u, blks[b]);
@@ -7849,6 +8360,12 @@ NEXUS_API int32_t nexus_quant_dequant_f32(
             } else if (qtype == NEXUS_QTYPE_Q8_0) {
                 const auto* blks = reinterpret_cast<const BlockQ8_0*>(src);
                 for (uint32_t b = 0u; b < nb; ++b) dequant_blk_q8_0(blks[b], dst + b * 32u);
+            } else if (qtype == NEXUS_QTYPE_Q2_K) {
+                const auto* blks = reinterpret_cast<const BlockQ2_K*>(src);
+                for (uint32_t b = 0u; b < nb; ++b) dequant_blk_q2_k(blks[b], dst + b * 256u);
+            } else if (qtype == NEXUS_QTYPE_Q3_K) {
+                const auto* blks = reinterpret_cast<const BlockQ3_K*>(src);
+                for (uint32_t b = 0u; b < nb; ++b) dequant_blk_q3_k(blks[b], dst + b * 256u);
             } else if (qtype == NEXUS_QTYPE_Q4_K) {
                 const auto* blks = reinterpret_cast<const BlockQ4_K*>(src);
                 for (uint32_t b = 0u; b < nb; ++b) dequant_blk_q4_k(blks[b], dst + b * 256u);
@@ -8949,7 +9466,7 @@ NEXUS_API int32_t nexus_quant_gemm_f32(
 #endif
     }
 
-    const bool need_bsum = (qtype == NEXUS_QTYPE_Q4_K || qtype == NEXUS_QTYPE_Q5_K || qtype == NEXUS_QTYPE_Q6_K || qtype == NEXUS_QTYPE_IQ1_S);
+    const bool need_bsum = (qtype == NEXUS_QTYPE_Q2_K || qtype == NEXUS_QTYPE_Q3_K || qtype == NEXUS_QTYPE_Q4_K || qtype == NEXUS_QTYPE_Q5_K || qtype == NEXUS_QTYPE_Q6_K || qtype == NEXUS_QTYPE_IQ1_S);
 #if defined(NEXUS_Q_AVX2)
     // K-major Q8_K packed activations: qs[nb][8][m_pad][32], bsum16[nb][m_pad][16], d[nb][m_pad]
     auto& tls_gk = tls_quant_gemm();
@@ -8960,7 +9477,7 @@ NEXUS_API int32_t nexus_quant_gemm_f32(
         const ActQ8KKMaj& x_p, uint32_t m0, uint32_t mb, uint32_t m_pad, uint32_t r_beg, uint32_t r_end
     ) noexcept {
 #if defined(NEXUS_ENABLE_AVX512VNNI_KERNELS)
-        if (use_avx512vnni) {
+        if (use_avx512vnni && qtype != NEXUS_QTYPE_Q2_K && qtype != NEXUS_QTYPE_Q3_K) {
             switch (qtype) {
                 case NEXUS_QTYPE_Q4_K:    nexus::qisa::gemm_q4_k_kmaj_range_avx512vnni(w_q, row_bytes, nb, x_p.qs, x_p.d, x_p.bsum16, m0, mb, m_pad, rows, y_f32, r_beg, r_end); return;
                 case NEXUS_QTYPE_Q5_K:    nexus::qisa::gemm_q5_k_kmaj_range_avx512vnni(w_q, row_bytes, nb, x_p.qs, x_p.d, x_p.bsum16, m0, mb, m_pad, rows, y_f32, r_beg, r_end); return;
@@ -8977,7 +9494,7 @@ NEXUS_API int32_t nexus_quant_gemm_f32(
         (void)use_avx512vnni;
 #endif
 #if defined(NEXUS_ENABLE_AVXVNNI_KERNELS)
-        if (use_avxvnni) {
+        if (use_avxvnni && qtype != NEXUS_QTYPE_Q2_K && qtype != NEXUS_QTYPE_Q3_K) {
             switch (qtype) {
                 case NEXUS_QTYPE_Q4_K:    nexus::qisa::gemm_q4_k_kmaj_range_avxvnni(w_q, row_bytes, nb, x_p.qs, x_p.d, x_p.bsum16, m0, mb, m_pad, rows, y_f32, r_beg, r_end); return;
                 case NEXUS_QTYPE_Q5_K:    nexus::qisa::gemm_q5_k_kmaj_range_avxvnni(w_q, row_bytes, nb, x_p.qs, x_p.d, x_p.bsum16, m0, mb, m_pad, rows, y_f32, r_beg, r_end); return;
@@ -8996,6 +9513,22 @@ NEXUS_API int32_t nexus_quant_gemm_f32(
         auto run_row = [&](uint32_t rr) noexcept {
             float vals[8] = {};
             switch (qtype) {
+                case NEXUS_QTYPE_Q2_K: {
+                    const auto* rp = reinterpret_cast<const BlockQ2_K*>(w_q + static_cast<size_t>(rr) * row_bytes);
+                    if (m_pad == 1u)      tile_q2_k_kmaj_row_avx2<1>(rp, nb, x_p, vals);
+                    else if (m_pad == 2u) tile_q2_k_kmaj_row_avx2<2>(rp, nb, x_p, vals);
+                    else if (m_pad == 4u) tile_q2_k_kmaj_row_avx2<4>(rp, nb, x_p, vals);
+                    else                  tile_q2_k_kmaj_row_avx2<8>(rp, nb, x_p, vals);
+                    break;
+                }
+                case NEXUS_QTYPE_Q3_K: {
+                    const auto* rp = reinterpret_cast<const BlockQ3_K*>(w_q + static_cast<size_t>(rr) * row_bytes);
+                    if (m_pad == 1u)      tile_q3_k_kmaj_row_avx2<1>(rp, nb, x_p, vals);
+                    else if (m_pad == 2u) tile_q3_k_kmaj_row_avx2<2>(rp, nb, x_p, vals);
+                    else if (m_pad == 4u) tile_q3_k_kmaj_row_avx2<4>(rp, nb, x_p, vals);
+                    else                  tile_q3_k_kmaj_row_avx2<8>(rp, nb, x_p, vals);
+                    break;
+                }
                 case NEXUS_QTYPE_Q4_K: {
                     const auto* rp = reinterpret_cast<const BlockQ4_K*>(w_q + static_cast<size_t>(rr) * row_bytes);
                     if (m_pad == 1u)      tile_q4_k_kmaj_row_avx2<1>(rp, nb, x_p, vals);
@@ -9224,7 +9757,7 @@ NEXUS_API int32_t nexus_quant_gemm_f32(
 #endif
         x_q8k, y_f32](uint32_t r_beg, uint32_t r_end) {
 #if defined(NEXUS_ENABLE_I8MM_KERNELS) && defined(NEXUS_Q_NEON)
-        if (use_i8mm) {
+        if (use_i8mm && qtype != NEXUS_QTYPE_Q2_K && qtype != NEXUS_QTYPE_Q3_K) {
             switch (qtype) {
                 case NEXUS_QTYPE_Q4_K:    nexus::qisa::gemm_q4_k_packed_range_i8mm(w_q, row_bytes, nb, i8mm_k_b, i8mm_k_d, i8mm_k_bs, M, rows, y_f32, r_beg, r_end); return;
                 case NEXUS_QTYPE_Q5_K:    nexus::qisa::gemm_q5_k_packed_range_i8mm(w_q, row_bytes, nb, i8mm_k_b, i8mm_k_d, i8mm_k_bs, M, rows, y_f32, r_beg, r_end); return;
@@ -9249,7 +9782,29 @@ NEXUS_API int32_t nexus_quant_gemm_f32(
             else if (nr >= 2) nr = 2;
             else nr = 1;
 
-            if (qtype == NEXUS_QTYPE_Q4_K) {
+            if (qtype == NEXUS_QTYPE_Q2_K) {
+                const BlockQ2_K* rp[4];
+                for (int i = 0; i < nr; ++i) rp[i] = reinterpret_cast<const BlockQ2_K*>(w_q + static_cast<size_t>(r + i) * row_bytes);
+                for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+                    const uint32_t mb = (std::min)(8u, M - m0);
+                    for (uint32_t j = 0u; j < mb; ++j) x_rows[j] = m0 + j;
+                    run_q2_k_rows(rp, nr, nb, x_q8k, x_rows, mb, vals);
+                    for (int i = 0; i < nr; ++i)
+                        for (uint32_t j = 0u; j < mb; ++j)
+                            y_f32[static_cast<size_t>(m0 + j) * rows + (r + i)] = vals[i * 8 + j];
+                }
+            } else if (qtype == NEXUS_QTYPE_Q3_K) {
+                const BlockQ3_K* rp[4];
+                for (int i = 0; i < nr; ++i) rp[i] = reinterpret_cast<const BlockQ3_K*>(w_q + static_cast<size_t>(r + i) * row_bytes);
+                for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+                    const uint32_t mb = (std::min)(8u, M - m0);
+                    for (uint32_t j = 0u; j < mb; ++j) x_rows[j] = m0 + j;
+                    run_q3_k_rows(rp, nr, nb, x_q8k, x_rows, mb, vals);
+                    for (int i = 0; i < nr; ++i)
+                        for (uint32_t j = 0u; j < mb; ++j)
+                            y_f32[static_cast<size_t>(m0 + j) * rows + (r + i)] = vals[i * 8 + j];
+                }
+            } else if (qtype == NEXUS_QTYPE_Q4_K) {
                 const BlockQ4_K* rp[4];
                 for (int i = 0; i < nr; ++i) rp[i] = reinterpret_cast<const BlockQ4_K*>(w_q + static_cast<size_t>(r + i) * row_bytes);
                 for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
@@ -16974,6 +17529,106 @@ static void moe_eval_quant_row_range(
         }
         return;
     }
+    if (qtype == NEXUS_QTYPE_Q2_K) {
+#if defined(NEXUS_Q_AVX2)
+        for (uint32_t r = r_beg; r < r_end; ++r) {
+            const auto* rp = reinterpret_cast<const BlockQ2_K*>(w_q + static_cast<size_t>(r) * row_bytes);
+            float vals[8] = {};
+            if (m_pad == 1u)      tile_q2_k_kmaj_row_avx2<1>(rp, nb, *x_q8k, vals);
+            else if (m_pad == 2u) tile_q2_k_kmaj_row_avx2<2>(rp, nb, *x_q8k, vals);
+            else if (m_pad == 4u) tile_q2_k_kmaj_row_avx2<4>(rp, nb, *x_q8k, vals);
+            else                  tile_q2_k_kmaj_row_avx2<8>(rp, nb, *x_q8k, vals);
+            for (uint32_t j = 0u; j < mb; ++j) out_y[static_cast<size_t>(j) * rows + r] = vals[j];
+        }
+        return;
+#else
+        for (uint32_t r = r_beg; r < r_end; ++r) {
+            const auto* wrow = reinterpret_cast<const BlockQ2_K*>(w_q + static_cast<size_t>(r) * row_bytes);
+            for (uint32_t j = 0u; j < mb; ++j) {
+                float acc = 0.0f;
+                for (uint32_t b = 0u; b < nb; ++b) {
+                    const BlockQ2_K& blk = wrow[b];
+                    const float wd = fp16_to_f32(blk.d);
+                    const float wdm = fp16_to_f32(blk.dmin);
+                    const size_t bm = static_cast<size_t>(b) * m_pad + j;
+                    int32_t isum = 0, md = 0;
+                    for (int n = 0; n < 2; ++n) {
+                        const uint8_t* qp = blk.qs + n * 32;
+                        for (int k4 = 0; k4 < 4; ++k4) {
+                            const int g = n * 4 + k4;
+                            const int shift = k4 * 2;
+                            const int8_t* xp = x_q8k->qs + (static_cast<size_t>(b) * 8u + g) * m_pad * 32u + static_cast<size_t>(j) * 32u;
+                            int32_t s0 = 0, s1 = 0;
+                            for (int l = 0; l < 16; ++l) {
+                                s0 += static_cast<int32_t>((qp[l] >> shift) & 3u) * static_cast<int32_t>(xp[l]);
+                                s1 += static_cast<int32_t>((qp[l + 16] >> shift) & 3u) * static_cast<int32_t>(xp[l + 16]);
+                            }
+                            const uint8_t sc0 = blk.scales[2 * g];
+                            const uint8_t sc1 = blk.scales[2 * g + 1];
+                            isum += static_cast<int32_t>(sc0 & 0x0Fu) * s0 + static_cast<int32_t>(sc1 & 0x0Fu) * s1;
+                            md += static_cast<int32_t>(sc0 >> 4) * static_cast<int32_t>(x_q8k->bsum16[bm * 16u + 2 * g]) +
+                                  static_cast<int32_t>(sc1 >> 4) * static_cast<int32_t>(x_q8k->bsum16[bm * 16u + 2 * g + 1]);
+                        }
+                    }
+                    acc += x_q8k->d[bm] * (wd * static_cast<float>(isum) - wdm * static_cast<float>(md));
+                }
+                out_y[static_cast<size_t>(j) * rows + r] = acc;
+            }
+        }
+        return;
+#endif
+    }
+    if (qtype == NEXUS_QTYPE_Q3_K) {
+#if defined(NEXUS_Q_AVX2)
+        for (uint32_t r = r_beg; r < r_end; ++r) {
+            const auto* rp = reinterpret_cast<const BlockQ3_K*>(w_q + static_cast<size_t>(r) * row_bytes);
+            float vals[8] = {};
+            if (m_pad == 1u)      tile_q3_k_kmaj_row_avx2<1>(rp, nb, *x_q8k, vals);
+            else if (m_pad == 2u) tile_q3_k_kmaj_row_avx2<2>(rp, nb, *x_q8k, vals);
+            else if (m_pad == 4u) tile_q3_k_kmaj_row_avx2<4>(rp, nb, *x_q8k, vals);
+            else                  tile_q3_k_kmaj_row_avx2<8>(rp, nb, *x_q8k, vals);
+            for (uint32_t j = 0u; j < mb; ++j) out_y[static_cast<size_t>(j) * rows + r] = vals[j];
+        }
+        return;
+#else
+        for (uint32_t r = r_beg; r < r_end; ++r) {
+            const auto* wrow = reinterpret_cast<const BlockQ3_K*>(w_q + static_cast<size_t>(r) * row_bytes);
+            for (uint32_t j = 0u; j < mb; ++j) {
+                float acc = 0.0f;
+                for (uint32_t b = 0u; b < nb; ++b) {
+                    const BlockQ3_K& blk = wrow[b];
+                    uint8_t sc_u8[16];
+                    unpack_q3_k_scales_u8(blk.scales, sc_u8);
+                    const float wd = fp16_to_f32(blk.d);
+                    const size_t bm = static_cast<size_t>(b) * m_pad + j;
+                    int32_t isum = 0;
+                    uint8_t hm_bit = 1u;
+                    int is = 0;
+                    for (int n = 0; n < 2; ++n) {
+                        const uint8_t* qp = blk.qs + n * 32;
+                        for (int k4 = 0; k4 < 4; ++k4) {
+                            const int shift = k4 * 2;
+                            const int8_t* xp = x_q8k->qs + (static_cast<size_t>(b) * 8u + n * 4 + k4) * m_pad * 32u + static_cast<size_t>(j) * 32u;
+                            int32_t s0 = 0, s1 = 0;
+                            for (int l = 0; l < 16; ++l) {
+                                const int q0 = static_cast<int>((qp[l] >> shift) & 3u) - ((blk.hmask[l] & hm_bit) ? 0 : 4);
+                                const int q1 = static_cast<int>((qp[l + 16] >> shift) & 3u) - ((blk.hmask[l + 16] & hm_bit) ? 0 : 4);
+                                s0 += q0 * static_cast<int32_t>(xp[l]);
+                                s1 += q1 * static_cast<int32_t>(xp[l + 16]);
+                            }
+                            isum += (static_cast<int32_t>(sc_u8[is++]) - 32) * s0;
+                            isum += (static_cast<int32_t>(sc_u8[is++]) - 32) * s1;
+                            hm_bit = static_cast<uint8_t>(hm_bit << 1);
+                        }
+                    }
+                    acc += (wd * x_q8k->d[bm]) * static_cast<float>(isum);
+                }
+                out_y[static_cast<size_t>(j) * rows + r] = acc;
+            }
+        }
+        return;
+#endif
+    }
     if (qtype == NEXUS_QTYPE_Q4_K) {
 #if defined(NEXUS_ENABLE_AVX512VNNI_KERNELS) && defined(NEXUS_Q_AVX2)
         if (use_avx512vnni) {
@@ -17903,7 +18558,7 @@ NEXUS_API int32_t nexus_moe_grouped_gemm_quant_f32(
     const bool accumulate = (flags & NEXUS_MOE_FLAG_ACCUMULATE) != 0u;
     const bool fast_silu = (flags & NEXUS_MOE_FLAG_FAST_SILU) != 0u;
     const bool is_k = (be == 256u);
-    const bool need_bsum = (qtype == NEXUS_QTYPE_Q4_K || qtype == NEXUS_QTYPE_Q5_K || qtype == NEXUS_QTYPE_Q6_K || qtype == NEXUS_QTYPE_IQ1_S);
+    const bool need_bsum = (qtype == NEXUS_QTYPE_Q2_K || qtype == NEXUS_QTYPE_Q3_K || qtype == NEXUS_QTYPE_Q4_K || qtype == NEXUS_QTYPE_Q5_K || qtype == NEXUS_QTYPE_Q6_K || qtype == NEXUS_QTYPE_IQ1_S);
     const uint32_t nb_h = hidden / be;
     const uint32_t nb_i = inter / be;
     const uint64_t rb_h = static_cast<uint64_t>(nb_h) * bb;

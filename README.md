@@ -1,6 +1,6 @@
-# NEXUS v51.0 INFINITY + Nexter v6.0 OMEGA
+# NEXUS v52.0 OMNIVERSAL + Nexter v6.0 OMEGA
 
-**Run models that exceed your RAM, VRAM, or disk budget from a single standalone, zero-dependency C++20 inference engine — loading `.gguf`, `.safetensors`, `.onnx`, `.pt`/`.pth`/`.bin`, and `.nxls`/`.nxar` checkpoints directly with automatic hardware tiering, disk-paged KV cache, and demand-paged MoE streaming.**
+**Run models that exceed your RAM, VRAM, or disk budget from a single standalone, zero-dependency C++20 inference engine — streaming `.gguf`, `.safetensors`/HF directories, `.onnx`, `.pt`/`.pth`/`.bin`, and `.nxls`/`.nxar` checkpoints directly with automatic hardware tiering, optional GPU-assisted streaming, disk-paged KV cache, and demand-paged MoE streaming.**
 
 ---
 
@@ -20,13 +20,13 @@ pip install -e .
 # 2. Inspect & auto-plan ANY model format (single/sharded .gguf, .safetensors, HF dir, .onnx, .pt/.pth/.bin, .nxls/.nxar)
 nexus plan <model_path>
 
-# 3. Run directly with automatic tiering, streaming & RAM/VRAM caps
-nexus run <model.gguf> --ram-mb 4096 --vram-mb 2048 --stream auto --kv-mode disk_paged
+# 3. Run ANY .gguf or .safetensors/HF directory directly (optional --gpu auto --vram-mb)
+nexus run <model_path> --ram-mb 4096 --gpu auto --vram-mb 2048 --stream auto --kv-mode disk_paged
 
 # 4. Benchmark real models side-by-side against any external reference binary (anonymized structural labels)
 python bench/bench_real_models.py --model <path> --baseline-bench <exe> --anonymize
 
-# 5. Embedded zero-CDN Studio UI & 14-Proof Ceiling-Breaker Lab
+# 5. Embedded zero-CDN Studio UI & 15-Proof Ceiling-Breaker Lab
 nexus studio
 nexus refutation
 ```
@@ -39,10 +39,10 @@ NEXUS binds models by **structural tensor topology and metadata** — zero model
 
 | Dimension | Supported Inputs & Structures |
 |---|---|
-| **Model & Container Formats** | `.gguf` v2/v3 (single & multi-shard) · `.safetensors` (single & `.safetensors.index.json` sharded, plus HF checkpoint directories via zero-dependency C++20 `nexus_safetensors_reader.hpp` & `universal_loader.py`) · `.onnx` (+ external `.onnx.data`) · `.pt`/`.pth`/`.bin` (safe `weights_only` loading) · `.nxls` (streaming layer slabs) / `.nxar` (lossless archives) |
-| **Attention & Dense Layouts** | Dense MHA/GQA · QKV bias · QK-Norm · explicit `key_length` / `value_length` overrides · tied `lm_head` · non-F32 `token_embd` · pre-RMSNorm / LayerNorm · RoPE (standard & half-split) |
-| **Hybrid, Sparse & Multimodal** | MoE with split (`w_gate_exps`/`w_up_exps`) or fused (`gate_up_exps`) 3D quantized experts + shared experts · Low-Rank Dynamic Hyper-Connections (HC) with Sinkhorn projection · DeltaNet SSM (`3:1` hybrid linear/full + sparse indexer + O(1) ring-slot rollback) · 64-bit N-gram Lazy Shard PLE (bounded-RAM LRU) · Vision-Language `2×2` spatial merger + native C++20 SIMD ViT block + video temporal dedup |
-| **Quantization Formats (14+)** | `FP32`, `BF16`, `BF16-X12` (lossless exponent split), `Q4_0`, `Q4_0_4X4` (zero-extra-RAM SoA), `Q8_0`, `Q4_K`, `Q5_K` (`13`), `Q6_K`, `IQ4_NL` (`20`), `IQ4_XS`, `IQ3_S`, `IQ2_S` (`22`), `IQ2_XS`, `IQ2_XXS`, `IQ1_S`, `T-MAC Q2_0`, `NXQ4_H` (`40`), `NXQ2_H` (`41`), `NXQ2_E8` (`43`), `NXQ_MIX` (`44`) |
+| **Model & Container Formats** | `.gguf` v2/v3 (single & multi-shard) · `.safetensors` (single & `.safetensors.index.json` sharded, plus HF checkpoint directories via direct C++20 `nexus_streaming_runtime_open_safetensors`, `nexus_safetensors_reader.hpp` & `universal_loader.py`) · streaming HF `tokenizer.json` (`nexus_tokenizer_load_hf_json`, sibling `config.json` `bos`/`eos` precedence) · `.onnx` (+ external `.onnx.data`) · `.pt`/`.pth`/`.bin` (safe `weights_only` loading) · `.nxls` (streaming layer slabs) / `.nxar` (lossless archives) |
+| **Attention & Dense Layouts** | Dense MHA/GQA · QKV bias · QK-Norm · explicit `key_length` / `value_length` overrides · tied `lm_head` · non-F32 `token_embd` · pre-RMSNorm / LayerNorm · RoPE (standard, half-split, partial, `rope_freqs`) · fast AVX2/NEON zero-expansion raw `BF16` GEMV/GEMM · **Pattern A** (trailing NextN/MTP truncation) · **Pattern B** (DeltaNet-SSM + tiled `hv % nqk` head mapping + Gated-Q + partial RoPE) · **Pattern C** (dual-geometry SWA + Shared-KV + variable FFN + V-Norm + post-norms + GeGLU + `rope_freqs` + streamed PLE + `final_logit_softcapping` + `scale = 1.0`) |
+| **Hybrid, Sparse & Multimodal** | MoE with split (`w_gate_exps`/`w_up_exps`) or fused (`gate_up_exps`) 3D quantized experts + shared experts · Low-Rank Dynamic Hyper-Connections (HC) with Sinkhorn projection · DeltaNet SSM (`3:1` hybrid linear/full + tiled `hv % nqk` + Gated-Q + sparse indexer + O(1) ring-slot rollback) · 64-bit N-gram Lazy Shard PLE (bounded-RAM LRU) · Vision-Language `2×2` spatial merger + native C++20 SIMD ViT block + video temporal dedup |
+| **Quantization Formats (16+)** | `FP32`, `BF16` (zero-expansion AVX2/NEON raw GEMV/GEMM), `BF16-X12` (lossless exponent split), `Q4_0`, `Q4_0_4X4` (zero-extra-RAM SoA), `Q8_0`, **`Q2_K` (`10`, `84 B`)**, **`Q3_K` (`11`, `110 B`)**, `Q4_K`, `Q5_K` (`13`), `Q6_K`, `IQ4_NL` (`20`), `IQ4_XS`, `IQ3_S`, `IQ2_S` (`22`), `IQ2_XS`, `IQ2_XXS`, `IQ1_S`, `T-MAC Q2_0`, `NXQ4_H` (`40`), `NXQ2_H` (`41`), `NXQ2_E8` (`43`), `NXQ_MIX` (`44`) |
 
 ---
 
@@ -51,8 +51,8 @@ NEXUS binds models by **structural tensor topology and metadata** — zero model
 | Tier | Typical Hardware | Recommended Flags / Mode | Execution Path |
 |---|---|---|---|
 | **Edge / Phone** | CPU-only ARM64 (`NEON+DotProd`) or weak x86_64, `2–6 GB` free RAM, flash/SSD | `--ram-mb 1024..4096 --stream auto --kv-mode disk_paged` (`NEXUS_CORE_POLICY_AUTO`) | `NexusStreamingRuntime` (`ring_slots=2`), demand-paged `NexusMoeDiskStreamer`, `0 MB` extra repack RAM, `PRFM PLDL1STRM` prefetch, big.LITTLE affinity, `tANS-10b` (`NXAR v7`) storage |
-| **Laptop** | x86_64 `AVX2+FMA` or ARM64 + iGPU / small dGPU (`2–6 GB` VRAM), `8–16 GB` RAM | `--ram-mb 4096 --vram-mb 2048 --stream auto --kv-mode disk_paged` | Hybrid CPU + OpenCL `Part41` (`stream_ffn_swiglu_quant_host`, `nexus_gpu_compute_tier_plan`), bounded-VRAM chunked streaming, Pareto `M`-split prefill, Parseval/Disk-Paged KV |
-| **Desktop / Workstation** | Multi-core CPU + `8+ GB` dGPU (or `16–64+ GB` RAM) | `nexus run <model> --stream auto` (pins hot layers when budget allows) | GPU-resident zero-PCIe greedy decode (`Part39`–`Part41`), fused `Q5_K`/`IQ2_S`/`NXQ*` SwiGLU, `BF16-X12` SoA (`1.5 B/w`), L2-blocked prefill, inline N-gram/SAM speculative waves |
+| **Laptop** | x86_64 `AVX2+FMA` or ARM64 + iGPU / small dGPU (`2–6 GB` VRAM), `8–16 GB` RAM | `--ram-mb 4096 --gpu auto --vram-mb 2048 --stream auto --kv-mode disk_paged` | Hybrid CPU + OpenCL `Part41`–`Part43` (`43` parts, `BF16`/`Q4_K`/`Q6_K`/`IQ4_XS`/`Q3_K`, `NexusStreamGpuHooks` / `nexus_streaming_runtime_attach_gpu`, `stream_ffn_swiglu_quant_host`, `nexus_gpu_compute_tier_plan`), bounded-VRAM chunked streaming, Pareto `M`-split prefill, Parseval/Disk-Paged KV |
+| **Desktop / Workstation** | Multi-core CPU + `8+ GB` dGPU (or `16–64+ GB` RAM) | `nexus run <model_path> --gpu auto --stream auto` (pins hot layers when budget allows) | GPU-resident zero-PCIe greedy decode (`Part39`–`Part43`), native `Q2_K`/`Q3_K` SIMD & zero-expansion raw `BF16` GEMV/GEMM, fused `Q5_K`/`IQ2_S`/`NXQ*` SwiGLU, `BF16-X12` SoA (`1.5 B/w`), L2-blocked prefill, inline N-gram/SAM speculative waves |
 | **Zero-Trust LAN Cluster** | 2+ heterogeneous weak PCs / laptops / nodes over LAN (`<20 Mbps` to `10 GbE`) | `LocalCloudSuperCluster` (`R=2` standbys, `nvme_stream=True`) | `Ed25519` mutual auth + `BLAKE2b-128` MAC, `NXAC` native wire codecs (`int8_g32` `3.63×`, `fwht_nxq4` `7.05×`, `fwht_e8` `12.60×`, `fwht_e8_delta` `431.16×`), `Delta-CRDT` state gossip, live EOF failover |
 
 ---
@@ -64,9 +64,9 @@ All numbers in this repo are strictly labeled by what they actually measure:
 | Level | Scope | What It Proves (and Does Not Prove) | Repo Artifacts |
 |---|---|---|---|
 | **L1 — Kernel Micro-Bench** | Single operator (`GEMV`/`GEMM`, FWHT, codec, CRC32, BPE, attention tile) | Isolates SIMD/OpenCL efficiency, spill (`0 B`), and numerical error vs reference. Does **not** predict full-model `tok/s`. | `bench_01`–`bench_11`, `bench_22` A1–A3/A5, `nexus_tests.exe`, `nexus-worker --self-test` |
-| **L2 — Synthetic Multi-Layer Operator Bench** | Small/medium multi-layer graphs (`4–48L`, synthetic weights) | Validates graph fusion, KV paging, MoE routing, speculative verify logic, and memory caps deterministically. Untrained random weights do **not** reflect real acceptance rates. | `bench_13`–`bench_22`, `bench_23` ([`v51_infinity.json`](bench/results/v51_infinity.json) — `9/9` `ok`, `530.177 s`) |
-| **L3 — Standalone End-to-End Runtime** | Full tokenizer → streaming loader → forward → KV → sampler loop inside C++20 `NexusRuntime` / `NexusStreamingRuntime` | Proves standalone independence, `reset()` determinism, peak-RAM caps, and parity between streaming and full-RAM execution. | `nexus_runtime_test.exe` (`480/480`), `bench_21` S1–S5, `bench_23` I1–I3 ([`v51_infinity.json`](bench/results/v51_infinity.json)) |
-| **L4 — Real Model Checkpoints vs External Baseline** | Multi-billion-parameter real checkpoints measured side-by-side against an external reference binary on identical hardware | Honest end-to-end prefill/decode `tok/s`, peak RAM/VRAM, and parity / unsupported-op rejection on real weights. | `bench/bench_real_models.py` → [`bench/results/v51_real_models.json`](bench/results/v51_real_models.json) (`4` anonymized checkpoints) |
+| **L2 — Synthetic Multi-Layer Operator Bench** | Small/medium multi-layer graphs (`4–48L`, synthetic weights) | Validates graph fusion, KV paging, MoE routing, speculative verify logic, and memory caps deterministically. Untrained random weights do **not** reflect real acceptance rates. | `bench_13`–`bench_22`, `bench_23` (v51: [`v51_infinity.json`](bench/results/v51_infinity.json) — `9/9` `ok`, `530.177 s`), v52: [`v52_omniversal.json`](bench/results/v52_omniversal.json) (`10/10` `ok`, `109.468 s`, `zero_sleep=true`, `bit_flips=0`) |
+| **L3 — Standalone End-to-End Runtime** | Full tokenizer → streaming loader → forward → KV → sampler loop inside C++20 `NexusRuntime` / `NexusStreamingRuntime` | Proves standalone independence, `reset()` determinism, peak-RAM caps, and parity between streaming and full-RAM execution. | `nexus_runtime_test.exe` (`592/592`, Tests 1–16), `bench_17`–`bench_20`, `bench_23` (v52: [`v52_omniversal.json`](bench/results/v52_omniversal.json) — `err=9.537e-7` ST, `0.0` snapshot/reset/Disk-KV) |
+| **L4 — Real Model Checkpoints vs External Baseline** | Multi-billion-parameter real checkpoints measured side-by-side against an external reference binary on identical hardware | Honest end-to-end prefill/decode `tok/s`, peak RAM/VRAM, and parity on real weights. | `bench/bench_real_models.py` → v51: [`bench/results/v51_real_models.json`](bench/results/v51_real_models.json); v52: [`bench/results/v52_real_models.json`](bench/results/v52_real_models.json) (`4/4` models, `7/7` configs `status: "ok"`) |
 
 ---
 
@@ -87,7 +87,30 @@ NEXUS does **not** claim blanket `KL == 0` across every mode. Fidelity depends e
 
 ---
 
-## What's New in NEXUS v51.0 INFINITY (`51.0.0`)
+## What's New in NEXUS v52.0 OMNIVERSAL (`52.0.0`)
+
+- **Direct C++20 `.safetensors`/HF Directory Streaming & Fast Raw `BF16`:** `nexus_streaming_runtime_open_safetensors` streams single or `.safetensors.index.json`-sharded HF directories directly inside `NexusStreamingRuntime` under `ram_budget_bytes`, paired with the streaming HF `tokenizer.json` loader (`nexus_tokenizer_load_hf_json`, sibling `config.json` `bos`/`eos` precedence) and fast AVX2/NEON zero-expansion raw `BF16` GEMV/GEMM.
+- **Universal Structural Hybrid Patterns (100% Brand-Free):** **Pattern A** (trailing NextN/MTP truncation), **Pattern B** (DeltaNet-SSM + tiled `hv % nqk` head mapping + Gated-Q + partial RoPE), and **Pattern C** (dual-geometry SWA + Shared-KV + variable FFN + V-Norm + post-norms + GeGLU + `rope_freqs` + streamed PLE + `final_logit_softcapping` + `scale = 1.0`).
+- **Native `Q2_K (10)` & `Q3_K (11)` SIMD Kernels + `NXLS`/`MoE` Hypervisor Support:** Adds native SIMD kernels for `Q2_K (10)` (`84 B`) and `Q3_K (11)` (`110 B`), integrated into `NXLS4300` slabs and `NexusMoeDiskStreamer` / 3-tier MoE hypervisor execution.
+- **OpenCL `Part42`–`Part43` (`43` Parts) & GPU-Assisted Streaming:** Adds `Part42` (`BF16`, `Q4_K`) and `Part43` (`Q6_K`, `IQ4_XS`, `Q3_K`) for **`43` OpenCL parts** (`0 B` spill, `< 16,380 B` CRLF each, immutable `Part2` SHA-256), plus `NexusStreamGpuHooks` / `nexus_streaming_runtime_attach_gpu` wired to `nexus run --gpu auto --vram-mb ...`.
+- **`15-Proof` Studio Refutation Lab & Verification Targets:** Extends `nexus refutation` to the **`15-Proof` zero-sleep Studio Refutation Lab (`v52.0 OMNIVERSAL`)**, **`592/592`** `nexus_runtime_test` (Tests 1–16), **`182`** pytest tests, **`29/29`** `disk_context`, and **`11/11`** `resource_limiter`.
+- **Structural Fused Hybrid & Prefix-Stable Gateway Hardening:** Adds structural `hybrid_hc_arch` support in both `NexusHybridRuntime` and `NexusStreamingRuntime` (complete GGML `IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_S`/`Q2_K`/`Q3_K`/`Q5_K`/`Q6_K` mapping, NextN truncation, fused low-rank Hyper-Connections `hc_*_down_inject`/`up`/`norm` + `output_hc_*`, fused DeltaNet `attn_qkv_gate`/`ssm_beta_alpha`, Lightning Indexer `indexer.{q_proj,k_proj,q_norm,k_norm}`, Conv1d/Key/Value Lazy PLE, demand-paged 3D MoE + shared-expert gate, and SSM-safe default N-gram drafting), plus prefix-stable 3-tier tool compaction, per-block `<system-reminder>` SHA-256 dedup, cross-turn tool loop-breaker, CJK bleed guard, 16 KiB `StreamingTokenSanitizer`, and Python 3.14 `argparse` `%`-safety across all 3 CLIs.
+
+| `v52.0 OMNIVERSAL` Live Verification Table | Status / Value | Artifact |
+|---|---|---|
+| Full `v52.0 OMNIVERSAL` suite (`v52_omniversal.json`) | **`10/10` `ok`** (`109.468 s`, `zero_sleep=true`, `bit_flips=0`, `15/15` proofs) | [`bench/results/v52_omniversal.json`](bench/results/v52_omniversal.json) |
+| Real-model side-by-side (`--anonymize`, `4` structural classes) | **`4/4` models, `7/7` configs `status: "ok"`**, `finite_logits=true`, `guard_ok=true` | [`bench/results/v52_real_models.json`](bench/results/v52_real_models.json) |
+| `1.5B` dense BF16 `.safetensors` (direct C++20 stream) | CPU 512 MiB: `0.621 / 1.364 tok/s` (`447.0 / 512.0 MiB`); GPU: **`70.814 / 10.019 tok/s`** (`ttft=197.702 ms`, `2944.1 MiB` VRAM, **52.5×** v51) | [`bench/results/v52_real_models.json`](bench/results/v52_real_models.json) |
+| `4.6B` SWA+PLE `.gguf` (Pattern C) | CPU: `4.103 / 6.508 tok/s`; GPU: **`43.966 / 7.615 tok/s`** (`ttft=295.681 ms`, `1314.4 MiB` VRAM; exact parity vs reference) | [`bench/results/v52_real_models.json`](bench/results/v52_real_models.json) |
+| `9.2B` DeltaNet-SSM + Gated-Q `.gguf` (Pattern B) | CPU: `0.673 / 1.310 tok/s`; GPU: **`18.476 / 4.794 tok/s`** (`ttft=703.602 ms`, `4808.2 MiB` VRAM; exact CPU==GPU) | [`bench/results/v52_real_models.json`](bench/results/v52_real_models.json) |
+| `27.3B` hybrid `IQ4_XS` `.gguf` (Pattern B + GPU stream) | 4G/2G: `0.140 / 0.015 tok/s` (`3972.4 / 4096.0 MiB` RAM, `9` VRAM layers `2047.9 / 2048.0 MiB`, `47` streamed, `gpu_calls=1488`) | [`bench/results/v52_real_models.json`](bench/results/v52_real_models.json) |
+| `15-Proof` Lab (`v52.0 OMNIVERSAL`) / `pytest` / `disk_context` / `resource_limiter` | `15/15` proofs (`73958.4 ms`, `bit_flips=0`), `nexus_runtime_test` `592/592`, `182` pytest, `29/29` `disk_context`, `11/11` `resource_limiter` | `nexus refutation` / CI |
+
+---
+
+## Historical Summaries (`v51.0 INFINITY` / `v50.0 APEX` / `v49.0 SOVEREIGN` / `v48.0 OMNISCIENCE`)
+
+### NEXUS v51.0 INFINITY (`51.0.0`)
 
 - **Oversized-Model Streaming Runtime (`NexusStreamingRuntime`) & Demand-Paged 3D MoE (`NexusMoeDiskStreamer`):** Streams sharded GGUF v2/v3 models strictly within `ram_budget_bytes` using `2..4` async prefetch ring slots, pinned hot layers, tiled `lm_head`, disk-paged KV (`NEXUS_RT_KV_DISK_PAGED`), inline N-gram/SAM speculative waves, and per-expert demand-paged disk reads with LRU eviction and coalesced shard reads.
 - **Zero-Dependency C++20 Safetensors Reader & Multi-Format Auto-Tuner:** Header-only `native/nexus_safetensors_reader.hpp` (single & `.safetensors.index.json` sharded checkpoints), paired with `universal_loader.py` and `auto_tuner.py` powering `nexus plan <model_path>` and `nexus run --ram-mb --vram-mb --stream auto --kv-mode disk_paged`.
@@ -95,14 +118,10 @@ NEXUS does **not** claim blanket `KL == 0` across every mode. Fidelity depends e
 - **Wave 1.5 Portability, Concurrency & Overflow Audit Fixes:** Portable `nx_bzhi_u32` fallback, hoisted `thread_local` state out of `NEXUS_API` boundaries, prefetch thread drain on `reset()`, checked byte-size overflow guards, and structural multi-architecture GGUF handling.
 - **14-Proof Studio Refutation Lab & `170`-Test Suite:** Expands `nexus refutation` to `14` live proofs and CI coverage to `170` tests, plus side-by-side real-model harness [`bench/bench_real_models.py`](bench/bench_real_models.py).
 
-| `v51.0 INFINITY` Live Verification Table | Status / Value | Artifact |
+| `v51.0 INFINITY` Historical Verification Table | Status / Value | Artifact |
 |---|---|---|
 | `bench_23` (`I1`–`I6`, giant-on-small-HW streaming, MoE paging, `Part41`, `14` proofs) | **`ok`** (`83.097 s`, `b15..b23` `9/9` `ok`, `zero_sleep=true`, `bit_flips=0`, I1 `max_abs_err=0.0` / `2.664×` mem ratio, I2 `7.652×` disk B/tok saved, I3 `8.0×` MoE BW saved, I5 `48 KiB` stream FFN `0 B` spill / `vram_after_mb=0`, I6 `14/14`) | [`bench/results/v51_infinity.json`](bench/results/v51_infinity.json) |
 | Real-model side-by-side comparison (`--anonymize`, `4` real checkpoints) | **`1.5B` BF16 Safetensors streamed OK** (`3.09 GB` under `512 MiB` cap, `peak=483.1 MiB`, `load=3.777 ms`, `finite_logits=true`, `guard_ok=true`, `ttft=30.15 s`, `decode=0.191 tok/s`); `4.6B`/`9.2B`/`27.3B` GGUF inspect `2.5–5.1 s` (`440–516 MiB` RSS), `27.3B` tier plan `7/13/45` (`use_disk_kv=true`), non-uniform SWA+PLE & SSM cleanly report `unsupported_arch_op` vs baseline (`4.6B`: `723.6/23.9 tok/s`, `9.2B`: `86.3/17.2 tok/s`) | [`bench/results/v51_real_models.json`](bench/results/v51_real_models.json) |
-
----
-
-## Historical Summaries (`v50.0 APEX` / `v49.0 SOVEREIGN` / `v48.0 OMNISCIENCE`)
 
 ### NEXUS v50.0 APEX (`50.0.0`)
 
@@ -226,21 +245,23 @@ See [scripts/README.md](scripts/README.md) for all 5 presets (`ultra_low`, `back
 ## Verification & Testing (Full Commands)
 
 ```bash
-# Run standalone native streaming / runtime test + 170-test Python suite
+# Run standalone native streaming / runtime test + 182-test Python suite
 pytest -v bench/test_universal_suite.py
 python -m disk_context verify
 python scripts/resource_limiter.py self-test
+nexus run <model_path> --ram-mb 4096 --gpu auto --vram-mb 2048 --stream auto --kv-mode disk_paged
+python bench/bench_real_models.py --model <path> --baseline-bench <exe> --anonymize --output bench/results/v52_real_models.json
+# Historical v51 reproduction:
 python bench/bench_universal_v51.py --output bench/results/v51_infinity.json
-python bench/bench_real_models.py --model <path> --baseline-bench <exe> --anonymize
 ```
 
 ---
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — **NEXUS v51.0 INFINITY + Nexter v6.0 OMEGA** modular 5-layer architecture: `NexusStreamingRuntime`, `NexusMoeDiskStreamer`, `nexus_safetensors_reader.hpp`, OpenCL `Part41`, `universal_loader.py` + `auto_tuner.py`, Wave 1.5 audit fixes, and historical `v32`–`v50` evolution.
-- [BENCHMARKS.md](BENCHMARKS.md) — **4-Level Evidence Hierarchy**, **Honest Fidelity & KL Note**, `v51.0 INFINITY` ([`v51_infinity.json`](bench/results/v51_infinity.json) `9/9` `ok` + anonymized [`v51_real_models.json`](bench/results/v51_real_models.json)), and verbatim historical `v34`–`v50.0 APEX` results.
-- [android/README.md](android/README.md) — Standalone Android ARM64 NDK build (`v51.0 INFINITY`, extended `NEXUS_LAYER_DTYPE_*` / `NEXUS_MOE_FMT_*`, `NexusStreamingRuntime` & `NexusMoeDiskStreamer` portability, realistic LPDDR4X notes).
+- [ARCHITECTURE.md](ARCHITECTURE.md) — **NEXUS v52.0 OMNIVERSAL + Nexter v6.0 OMEGA** modular 5-layer architecture: direct C++20 `.safetensors`/HF streaming (`nexus_streaming_runtime_open_safetensors`, `nexus_tokenizer_load_hf_json`), zero-expansion raw `BF16` GEMV/GEMM, Structural Patterns A/B/C, `Q2_K`/`Q3_K` SIMD + `NXLS`/`MoE` hypervisor, OpenCL `Part42`–`Part43` (`43` parts) + `NexusStreamGpuHooks`, `15-Proof` Lab, and historical `v32`–`v51` evolution.
+- [BENCHMARKS.md](BENCHMARKS.md) — **4-Level Evidence Hierarchy**, **Honest Fidelity & KL Note**, `v52.0 OMNIVERSAL` ([`v52_omniversal.json`](bench/results/v52_omniversal.json) `10/10` `ok` + anonymized [`v52_real_models.json`](bench/results/v52_real_models.json) `7/7` `ok`), historical `v51.0 INFINITY` ([`v51_infinity.json`](bench/results/v51_infinity.json) `9/9` `ok` + anonymized [`v51_real_models.json`](bench/results/v51_real_models.json)), and verbatim `v34`–`v50.0 APEX` results.
+- [android/README.md](android/README.md) — Standalone Android ARM64 NDK build (`v52.0 OMNIVERSAL`, direct `.safetensors`/HF streaming, `nexus_tokenizer_load_hf_json`, zero-expansion NEON `BF16`, `Q2_K`/`Q3_K`, Structural Patterns A/B/C, optional `NexusStreamGpuHooks`, realistic LPDDR4X notes).
 - [disk_context/README.md](disk_context/README.md) — Standalone Zero-RAM & 1M-token hierarchical SSD-KV offloader (`PrefixSlotVault` `NXPS4200`, `DELTA_BP_P5`, `NxarVault` v6).
 - [scripts/README.md](scripts/README.md) — Optional OS & runtime resource limiter (`resource_limiter.py`, `--core-policy`).
 

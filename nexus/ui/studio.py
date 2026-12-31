@@ -969,7 +969,7 @@ details.think-box pre {{
   <section id="tab-ceiling" class="tab-panel" role="tabpanel">
     <div class="card">
       <div class="card-head">
-        <span class="card-title">NEXUS v51.0 INFINITY &mdash; Live 14-Proof Ceiling-Breaker Lab</span>
+        <span class="card-title">NEXUS v52.0 OMNIVERSAL &mdash; Live 15-Proof Ceiling-Breaker Lab</span>
         <span class="pill" id="cb-verdict-pill">ready</span>
       </div>
       <div class="row-end">
@@ -981,10 +981,10 @@ details.think-box pre {{
           <span>Quick mode (&lt;1s target)</span>
         </label>
         <button type="button" class="btn" id="btn-run-selected">Run Selected</button>
-        <button type="button" class="btn primary" id="btn-run-refutation">Run All 14</button>
+        <button type="button" class="btn primary" id="btn-run-refutation">Run All 15</button>
       </div>
       <div class="row mt-14" id="cb-proof-checks"></div>
-      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 14 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, and Demand-Paged 3D MoE &amp; OpenCL Part41 proofs.</div>
+      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 15 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, and Safetensors BF16, Q2_K/Q3_K &amp; GPU Offload Hooks proofs.</div>
     </div>
 
     <div class="card mt-14">
@@ -1167,6 +1167,17 @@ details.think-box pre {{
         <div class="kpi-sub" id="cb-sub-moe14">32-expert Q5_K disk MoE + Part41 IQ4_NL &amp; streaming SwiGLU zero-OOM</div>
         <div class="mt-14" id="cb-chart-moe14"></div>
         <div class="kv-list mt-14" id="cb-kv-moe14"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">15. Safetensors BF16, Q2_K/Q3_K &amp; GPU Hooks</span>
+          <span class="pill" id="cb-pill-omni15">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-omni15">-- <span class="hint">GPU calls</span></div>
+        <div class="kpi-sub" id="cb-sub-omni15">Direct BF16 safetensors streaming, Q2_K/Q3_K kernels &amp; OpenCL GPU hooks</div>
+        <div class="mt-14" id="cb-chart-omni15"></div>
+        <div class="kv-list mt-14" id="cb-kv-omni15"></div>
       </div>
     </div>
 
@@ -2138,7 +2149,7 @@ details.think-box pre {{
 
   $("btn-refresh-vault").addEventListener("click", loadOverviewOnce);
 
-  // ---------------- Ceiling-Breaker Refutation Lab (14 Proofs) ----------------
+  // ---------------- Ceiling-Breaker Refutation Lab (15 Proofs) ----------------
   const REFUTATION_PROOFS = [
     ["e8_vs_panter_dite", "1. E8 vs Panter-Dite"],
     ["parseval_nxq_kv", "2. Parseval KV & Disk-Ctx"],
@@ -2154,6 +2165,7 @@ details.think-box pre {{
     ["disk_kv_1m_and_zero_oom_gpu_stream", "12. Disk-KV 1M & Zero-OOM GPU Stream"],
     ["oversize_direct_gguf_streaming_wave_kl0", "13. Direct GGUF Stream Wave KL=0"],
     ["demand_paged_3d_moe_and_opencl_part41_zero_oom", "14. Demand-Paged 3D MoE & OpenCL Part41"],
+    ["omniversal_native_st_gpu_kquants", "15. Safetensors BF16, Q2_K/Q3_K & GPU Hooks"],
   ];
   $("cb-proof-checks").replaceChildren(...REFUTATION_PROOFS.map(([id, label]) =>
     el("label", {{ class: "chk" }},
@@ -2614,6 +2626,32 @@ details.think-box pre {{
           ["IQ4_NL Lin rc/err", `${{moe14.iq4_nl_lin_rc ?? "--"}} / ${{Number(moe14.iq4_nl_lin_max_err || 0).toExponential(2)}}`],
           ["SwiGLU rc/err", `${{moe14.ffn_swiglu_rc ?? "--"}} / ${{Number(moe14.ffn_swiglu_max_err || 0).toExponential(2)}}`],
           ["Spill / VRAM After", `${{moe14.gpu_max_spill ?? "--"}} B / ${{moe14.vram_after_mb ?? "--"}} MiB`],
+        ]);
+      }}
+
+      const omni15 = proofs.omniversal_native_st_gpu_kquants;
+      if (omni15) {{
+        setProofPill("cb-pill-omni15", Boolean(omni15.passed));
+        $("cb-kpi-omni15").replaceChildren(
+          document.createTextNode(String(omni15.gpu_calls ?? 0) + " "),
+          el("span", {{ class: "hint" }}, "GPU calls")
+        );
+        const kq = omni15.kquants_results || {{}};
+        const q2db = kq.Q2_K ? Number(kq.Q2_K.sqnr_db || 0).toFixed(2) : "--";
+        const q3db = kq.Q3_K ? Number(kq.Q3_K.sqnr_db || 0).toFixed(2) : "--";
+        $("cb-sub-omni15").textContent = `mode=${{omni15.mode || "--"}} | Q2_K=${{q2db}}dB | Q3_K=${{q3db}}dB | st=${{omni15.st_streamed_layers ?? 0}}/${{omni15.st_num_layers ?? 0}}`;
+        renderCeilingChart("cb-chart-omni15", [
+          {{ label: "ST RAM Budget", value: omni15.st_ram_budget_bytes, color: "#64748b" }},
+          {{ label: "ST Peak RAM", value: omni15.st_ram_bytes_peak, color: "#22d3ee" }},
+          {{ label: "GPU VRAM Used", value: omni15.gpu_vram_bytes_used, color: "#a78bfa" }},
+        ], (v) => fmtBytes(v));
+        fillKv("cb-kv-omni15", [
+          ["Mode", omni15.mode || "--"],
+          ["Safetensors OK", `${{String(Boolean(omni15.safetensors_ok))}} (finite=${{String(Boolean(omni15.st_logits_finite))}})`],
+          ["HF Tokenizer", `${{String(Boolean(omni15.tokenizer_hf_json_ok))}} (rt=${{String(Boolean(omni15.tokenizer_roundtrip_ok))}})`],
+          ["Q2_K / Q3_K", `${{String(Boolean(omni15.kquants_ok))}} (${{q2db}} / ${{q3db}} dB)`],
+          ["GPU / CPU Calls", `${{omni15.gpu_calls ?? 0}} / ${{omni15.cpu_calls ?? 0}}`],
+          ["Hook Export", String(Boolean(omni15.gpu_hook_export_present))],
         ]);
       }}
 

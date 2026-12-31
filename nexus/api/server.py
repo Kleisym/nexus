@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import hmac
 import importlib.util
 import inspect
 import json
+import math
 import os
 import threading
 import time
@@ -25,7 +27,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
-from typing import Any, AsyncIterator, Sequence
+from typing import Any, AsyncIterator, Mapping, Sequence
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
@@ -1619,6 +1621,8 @@ class ChatCompletionRequest(BaseModel):
     reasoning_effort: str | None = None
     enable_thinking: bool | None = None
     reasoning_budget: int | None = Field(default=None, ge=1)
+    reasoning: dict[str, Any] | None = None
+    chat_template_kwargs: dict[str, Any] | None = None
     stream: bool = False
     stream_options: dict[str, Any] | None = None
 
@@ -1651,6 +1655,289 @@ class OnnxInferRequest(BaseModel):
     inputs: dict[str, Any] = Field(default_factory=dict)
     output_names: list[str] | None = None
     providers: list[str] | None = None
+
+
+# ---------------------------------------------------------------------------
+# Prefix-Stable Compaction & Reasoning Normalization Helpers
+# ---------------------------------------------------------------------------
+_ESSENTIAL_CODING_TOOLS: frozenset[str] = frozenset(
+    {
+        "bash",
+        "read",
+        "write",
+        "edit",
+        "multiedit",
+        "glob",
+        "grep",
+        "agent",
+        "skill",
+        "webfetch",
+        "websearch",
+        "todowrite",
+    }
+)
+_STRIP_SCHEMA_KEYS: frozenset[str] = frozenset({"$schema", "examples", "$comment", "title"})
+_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder>(.*?)</system-reminder>", re.DOTALL | re.IGNORECASE)
+
+
+def _tool_def_name(tool: Mapping[str, Any]) -> str:
+    fn = tool.get("function")
+    if isinstance(fn, Mapping) and fn.get("name"):
+        return str(fn["name"])
+    return str(tool.get("name") or "")
+
+
+def _estimate_tools_budget_tokens(tools: Sequence[Mapping[str, Any]]) -> int:
+    if not tools:
+        return 0
+    raw = json.dumps(list(tools), ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="replace")
+    return int(math.ceil(len(raw) / 2.2)) + 48 * len(tools)
+
+
+def _trim_schema_text(val: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(val) <= limit:
+        return val
+    return val[: max(0, limit - 3)] + "..."
+
+
+def _prune_tool_schema(
+    node: Any,
+    *,
+    top_desc: int,
+    nested_desc: int,
+    drop_nested_desc: bool,
+    depth: int = 0,
+) -> Any:
+    if isinstance(node, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in node.items():
+            if k in _STRIP_SCHEMA_KEYS:
+                continue
+            if k == "additionalProperties" and v is False:
+                continue
+            if k == "description" and isinstance(v, str):
+                if depth <= 1:
+                    if top_desc > 0:
+                        out[k] = _trim_schema_text(v, top_desc)
+                elif not drop_nested_desc and nested_desc > 0:
+                    out[k] = _trim_schema_text(v, nested_desc)
+                continue
+            out[k] = _prune_tool_schema(
+                v,
+                top_desc=top_desc,
+                nested_desc=nested_desc,
+                drop_nested_desc=drop_nested_desc,
+                depth=depth + 1,
+            )
+        return out
+    if isinstance(node, list):
+        return [
+            _prune_tool_schema(
+                item,
+                top_desc=top_desc,
+                nested_desc=nested_desc,
+                drop_nested_desc=drop_nested_desc,
+                depth=depth,
+            )
+            for item in node
+        ]
+    return node
+
+
+def compact_tools_for_budget(
+    tools: Sequence[Mapping[str, Any]],
+    max_tokens: int,
+    *,
+    required_tools: Sequence[str] = (),
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Prefix-stable 3-tier tool schema compactor with zero query dependence."""
+    if not tools:
+        return [], {
+            "tier": 0,
+            "before_count": 0,
+            "after_count": 0,
+            "before_tokens": 0,
+            "after_tokens": 0,
+        }
+    budget = max(1, int(max_tokens))
+    raw_tools = [dict(t) for t in tools]
+    before_count = len(raw_tools)
+    before_tokens = _estimate_tools_budget_tokens(raw_tools)
+
+    if before_tokens <= budget:
+        return raw_tools, {
+            "tier": 0,
+            "before_count": before_count,
+            "after_count": before_count,
+            "before_tokens": before_tokens,
+            "after_tokens": before_tokens,
+        }
+
+    tier1 = [
+        _prune_tool_schema(t, top_desc=160, nested_desc=64, drop_nested_desc=False)
+        for t in raw_tools
+    ]
+    tier1_tokens = _estimate_tools_budget_tokens(tier1)
+    if tier1_tokens <= budget:
+        return tier1, {
+            "tier": 1,
+            "before_count": before_count,
+            "after_count": len(tier1),
+            "before_tokens": before_tokens,
+            "after_tokens": tier1_tokens,
+        }
+
+    tier2 = [
+        _prune_tool_schema(t, top_desc=64, nested_desc=0, drop_nested_desc=True)
+        for t in raw_tools
+    ]
+    tier2_tokens = _estimate_tools_budget_tokens(tier2)
+    if tier2_tokens <= budget:
+        return tier2, {
+            "tier": 2,
+            "before_count": before_count,
+            "after_count": len(tier2),
+            "before_tokens": before_tokens,
+            "after_tokens": tier2_tokens,
+        }
+
+    req_set = {str(r).strip().lower() for r in required_tools if r}
+    ranked: list[tuple[int, int, int, dict[str, Any], int]] = []
+    for idx, t in enumerate(tier2):
+        nm_low = _tool_def_name(t).strip().lower()
+        is_req = nm_low in req_set
+        is_essential = is_req or (nm_low in _ESSENTIAL_CODING_TOOLS)
+        priority = 0 if is_essential else 1
+        sub_priority = 0 if is_req else 1
+        t_bytes = len(json.dumps(t, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="replace"))
+        ranked.append((priority, sub_priority, idx, t, t_bytes))
+    ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    selected: list[tuple[int, dict[str, Any]]] = []
+    used_bytes = 2  # JSON array brackets
+    for _prio, _sub, idx, t, t_bytes in ranked:
+        add_bytes = t_bytes + (1 if selected else 0)
+        cand_tokens = int(math.ceil((used_bytes + add_bytes) / 2.2)) + 48 * (len(selected) + 1)
+        if cand_tokens <= budget:
+            selected.append((idx, t))
+            used_bytes += add_bytes
+
+    selected.sort(key=lambda item: item[0])
+    tier3 = [t for _, t in selected]
+    tier3_tokens = _estimate_tools_budget_tokens(tier3)
+    return tier3, {
+        "tier": 3,
+        "before_count": before_count,
+        "after_count": len(tier3),
+        "before_tokens": before_tokens,
+        "after_tokens": tier3_tokens,
+    }
+
+
+def compact_system_reminders(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    per_block_max_chars: int = 1200,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Prefix-stable per-block SHA-256 deduplication of `<system-reminder>` blocks."""
+    cap = max(1, int(per_block_max_chars))
+    seen_hashes: set[str] = set()
+    archived_hashes: list[str] = []
+    blocks_seen = 0
+    blocks_deduped = 0
+    blocks_trimmed = 0
+
+    def _replace_match(m: re.Match[str]) -> str:
+        nonlocal blocks_seen, blocks_deduped, blocks_trimmed
+        blocks_seen += 1
+        body = m.group(1)
+        sha14 = hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()[:14]
+        if sha14 in seen_hashes:
+            blocks_deduped += 1
+            archived_hashes.append(sha14)
+            return f"[archived-reminder:{sha14}]"
+        seen_hashes.add(sha14)
+        if len(body) > cap:
+            blocks_trimmed += 1
+            archived_hashes.append(sha14)
+            head = (body[: cap - 3].rstrip() + "...") if cap > 3 else body[:cap]
+            return f"<system-reminder>{head}</system-reminder>"
+        return m.group(0)
+
+    patched: list[dict[str, Any]] = []
+    for msg in messages:
+        mcopy = dict(msg)
+        content = mcopy.get("content")
+        if isinstance(content, str) and "<system-reminder>" in content.lower():
+            mcopy["content"] = _SYSTEM_REMINDER_RE.sub(_replace_match, content)
+        elif isinstance(content, list):
+            new_blocks: list[Any] = []
+            changed = False
+            for block in content:
+                if (
+                    isinstance(block, Mapping)
+                    and block.get("type") == "text"
+                    and isinstance(block.get("text"), str)
+                    and "<system-reminder>" in block["text"].lower()
+                ):
+                    bcopy = dict(block)
+                    bcopy["text"] = _SYSTEM_REMINDER_RE.sub(_replace_match, block["text"])
+                    new_blocks.append(bcopy)
+                    changed = True
+                else:
+                    new_blocks.append(block)
+            if changed:
+                mcopy["content"] = new_blocks
+        patched.append(mcopy)
+
+    return patched, {
+        "blocks_seen": blocks_seen,
+        "blocks_deduped": blocks_deduped,
+        "blocks_trimmed": blocks_trimmed,
+        "archived_hashes": archived_hashes,
+    }
+
+
+def normalize_reasoning_params(
+    reasoning_effort: str | None = None,
+    enable_thinking: bool | None = None,
+    *,
+    reasoning: Mapping[str, Any] | None = None,
+    chat_template_kwargs: Mapping[str, Any] | None = None,
+    messages: Sequence[Mapping[str, Any]] | None = None,
+    allowed_efforts: Sequence[str] = ("off", "low", "high", "xhigh"),
+) -> dict[str, Any]:
+    """Normalize reasoning effort and thinking flags across OpenAI/template shapes."""
+    from ..core.tool_parser import normalize_reasoning_params as _core_normalize_reasoning_params
+
+    eff_raw = reasoning_effort
+    if eff_raw is None and isinstance(reasoning, Mapping):
+        eff_raw = reasoning.get("effort")
+    if eff_raw is None and isinstance(chat_template_kwargs, Mapping):
+        eff_raw = chat_template_kwargs.get("reasoning_effort")
+
+    eth_raw = enable_thinking
+    if eth_raw is None and isinstance(chat_template_kwargs, Mapping) and "enable_thinking" in chat_template_kwargs:
+        eth_raw = chat_template_kwargs.get("enable_thinking")
+
+    allowed = tuple(str(x).strip().lower() for x in allowed_efforts if str(x).strip())
+    eff_norm: str | None = str(eff_raw).strip().lower() if eff_raw is not None else None
+    eth_norm: bool | None = bool(eth_raw) if eth_raw is not None else None
+
+    if eff_norm in ("balanced", "default", "auto"):
+        eff_norm = "medium" if "medium" in allowed else ("low" if "low" in allowed else (allowed[0] if allowed else "low"))
+    elif eff_norm is None and eth_norm is not False and messages:
+        last = messages[-1]
+        if isinstance(last, Mapping) and str(last.get("role") or "").strip().lower() == "tool":
+            eff_norm = "low"
+
+    return _core_normalize_reasoning_params(
+        eff_norm,
+        eth_norm,
+        allowed_efforts=allowed_efforts,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1975,7 +2262,12 @@ def create_app(
     """Create a production model-agnostic FastAPI application for NEXUS (single or multi-model pool)."""
     from collections import OrderedDict
     from ..core.context_compactor import PrefixStableCompactor
-    from ..core.tool_parser import PegToolCallParser, StreamingTokenSanitizer, normalize_reasoning_params
+    from ..core.tool_parser import PegToolCallParser, StreamingTokenSanitizer
+    from ..guard import (
+        apply_cross_turn_loop_breaker,
+        detect_cross_turn_tool_loop,
+        has_cjk_bleed,
+    )
 
     app_kwargs: dict[str, Any] = {"title": f"{VERSION_LABEL} API", "version": __version__}
     if lifespan is not None:
@@ -2010,6 +2302,8 @@ def create_app(
         "onnx_requests": 0,
         "tokens_generated_total": 0,
         "degeneration_events_total": 0,
+        "cross_turn_loops_broken_total": 0,
+        "cjk_bleed_detected_total": 0,
         "sse_heartbeats_total": 0,
     }
     ttft_samples_s: deque[float] = deque(maxlen=512)
@@ -2212,6 +2506,8 @@ def create_app(
             "fidelity_mode_num": _FIDELITY_MODE_MAP.get(fidelity_mode.upper(), 0),
             "kv_crc32_failures_total": kv_crc32_failures,
             "degeneration_events_total": backend_degen_events + counters["degeneration_events_total"],
+            "cross_turn_loops_broken_total": counters["cross_turn_loops_broken_total"],
+            "cjk_bleed_detected_total": counters["cjk_bleed_detected_total"],
             "nan_inf_logits_total": nan_inf_logits,
             "moe_cache_hit_rate": moe_cache_hit_rate,
             "mla_kv_compression_ratio": mla_kv_compression_ratio,
@@ -2346,6 +2642,12 @@ def create_app(
             "# HELP nexus_degeneration_events_total Total degeneration guard termination events.",
             "# TYPE nexus_degeneration_events_total counter",
             f"nexus_degeneration_events_total {rt['degeneration_events_total']}",
+            "# HELP nexus_cross_turn_loops_broken_total Total cross-turn tool loops broken by guard.",
+            "# TYPE nexus_cross_turn_loops_broken_total counter",
+            f"nexus_cross_turn_loops_broken_total {counters['cross_turn_loops_broken_total']}",
+            "# HELP nexus_cjk_bleed_detected_total Total CJK bleed detections on non-CJK prompts.",
+            "# TYPE nexus_cjk_bleed_detected_total counter",
+            f"nexus_cjk_bleed_detected_total {counters['cjk_bleed_detected_total']}",
             "# HELP nexus_nan_inf_logits_total Total non-finite NaN/Inf logit detections.",
             "# TYPE nexus_nan_inf_logits_total counter",
             f"nexus_nan_inf_logits_total {rt['nan_inf_logits_total']}",
@@ -3099,8 +3401,15 @@ def create_app(
                 else:
                     msgs.append({"role": "user", "content": str(item)})
         req_max = int(body.get("max_output_tokens") or body.get("max_tokens") or 256)
-        r_cfg = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
-        norm_r = normalize_reasoning_params(r_cfg.get("effort"), None)
+        r_cfg = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else None
+        ct_kw = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else None
+        norm_r = normalize_reasoning_params(
+            body.get("reasoning_effort"),
+            body.get("enable_thinking"),
+            reasoning=r_cfg,
+            chat_template_kwargs=ct_kw,
+            messages=msgs,
+        )
         options: dict[str, Any] = {
             "max_tokens": _clamp_max_tokens(req_max),
             "temperature": float(body.get("temperature", 0.0)),
@@ -3221,9 +3530,16 @@ def create_app(
         msgs = [m.model_dump(exclude_none=True) for m in req.messages]
         created = int(time.time())
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
-        prompt_tok = _estimate_tokens(" ".join(_flatten_content(m.get("content", "")) for m in msgs))
+        prompt_flat_text = " ".join(_flatten_content(m.get("content", "")) for m in msgs)
+        prompt_tok = _estimate_tokens(prompt_flat_text)
         eff_max_tok = _clamp_max_tokens(req.max_completion_tokens or req.max_tokens)
-        norm_r = normalize_reasoning_params(req.reasoning_effort, req.enable_thinking)
+        norm_r = normalize_reasoning_params(
+            req.reasoning_effort,
+            req.enable_thinking,
+            reasoning=req.reasoning,
+            chat_template_kwargs=req.chat_template_kwargs,
+            messages=msgs,
+        )
         options: dict[str, Any] = {
             "max_tokens": eff_max_tok,
             "temperature": req.temperature,
@@ -3237,6 +3553,13 @@ def create_app(
             "reasoning_budget": req.reasoning_budget,
             **norm_r,
         }
+        loop_info = detect_cross_turn_tool_loop(msgs)
+        if loop_info is not None:
+            msgs, loop_floors = apply_cross_turn_loop_breaker(msgs, loop_info)
+            counters["cross_turn_loops_broken_total"] += 1
+            options["temperature"] = max(float(options.get("temperature") or 0.0), loop_floors["temperature_floor"])
+            options["dry_multiplier"] = max(float(options.get("dry_multiplier") or 0.0), loop_floors["dry_multiplier_floor"])
+            options["presence_penalty"] = max(float(options.get("presence_penalty") or 0.0), loop_floors["presence_penalty_floor"])
         include_usage = bool((req.stream_options or {}).get("include_usage", False))
 
         if req.stream:
@@ -3439,6 +3762,8 @@ def create_app(
                         }
                         yield f"data: {json.dumps(payload)}\n\n"
 
+                    if emitted_text and has_cjk_bleed(prompt_flat_text, emitted_text):
+                        counters["cjk_bleed_detected_total"] += 1
                     counters["tokens_generated_total"] += comp_tok
                     if lease is not None:
                         lease.slot.counters["tokens_generated_total"] += comp_tok
@@ -3550,6 +3875,8 @@ def create_app(
             if not finish_reason.startswith("degeneration_guard:"):
                 finish_reason = "tool_calls"
 
+        if text and has_cjk_bleed(prompt_flat_text, text):
+            counters["cjk_bleed_detected_total"] += 1
         counters["tokens_generated_total"] += comp_tok
         return {
             "id": req_id,
@@ -4196,5 +4523,8 @@ __all__ = [
     "PagedKvBlockPool",
     "PoolExhaustedError",
     "SeqState",
+    "compact_system_reminders",
+    "compact_tools_for_budget",
     "create_app",
+    "normalize_reasoning_params",
 ]

@@ -46,7 +46,8 @@ public:
                NEXUS_GPU_CAP_NXQ4_H | NEXUS_GPU_CAP_NXQ2_H | NEXUS_GPU_CAP_NXQ2_E8 |
                NEXUS_GPU_CAP_NXQ_FUSED_SWIGLU |
                NEXUS_GPU_CAP_Q5_K | NEXUS_GPU_CAP_IQ2_S | NEXUS_GPU_CAP_STREAM_QUANT |
-               NEXUS_GPU_CAP_IQ4_NL | NEXUS_GPU_CAP_FUSED_Q5K_IQ2S_FFN | NEXUS_GPU_CAP_STREAM_FFN;
+               NEXUS_GPU_CAP_IQ4_NL | NEXUS_GPU_CAP_FUSED_Q5K_IQ2S_FFN | NEXUS_GPU_CAP_STREAM_FFN |
+               NEXUS_GPU_CAP_RAW_BF16_KQUANTS;
     }
 
     // Pre-decompose CSR escapes from a compact NX12 blob off the hot path (returns true if valid).

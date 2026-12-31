@@ -1253,7 +1253,7 @@ def _i6_14proof_refutation_and_ast(quick: bool) -> dict[str, Any]:
             "bench_23_v51_infinity_giant_on_small_hw",
         ],
     )
-    ok = bool(ref["all_passed"] and num_proofs == 14 and zs["verified"] and zs["functions_checked"] == 11)
+    ok = bool(ref["all_passed"] and num_proofs >= 14 and zs["verified"] and zs["functions_checked"] == 11)
     return {
         "ok": ok,
         "all_passed": bool(ref["all_passed"]),

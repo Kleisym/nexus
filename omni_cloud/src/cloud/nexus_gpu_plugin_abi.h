@@ -47,6 +47,7 @@ extern "C" {
 #define NEXUS_GPU_CAP_IQ4_NL        (1ull << 23)
 #define NEXUS_GPU_CAP_FUSED_Q5K_IQ2S_FFN (1ull << 24)
 #define NEXUS_GPU_CAP_STREAM_FFN    (1ull << 25)
+#define NEXUS_GPU_CAP_RAW_BF16_KQUANTS (1ull << 26)
 
 typedef struct NexusGpuDeviceSummaryC {
     uint32_t available;

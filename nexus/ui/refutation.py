@@ -1,6 +1,6 @@
-"""NEXUS v51.0 INFINITY Ceiling-Breaker Live Refutation Suite.
+"""NEXUS v52.0 OMNIVERSAL Ceiling-Breaker Live Refutation Suite.
 
-Executes 14 real, zero-sleep, live-measured mathematical and kernel proofs:
+Executes 15 real, zero-sleep, live-measured mathematical and kernel proofs:
   1. `e8_vs_panter_dite`: 8D E8 2-shell lattice (`NXQ2_E8`, 2.50 bpw) vs global
      2-bit Lloyd-Max and scalar `NXQ2_H` (2.50 bpw) on Gaussian weights.
   2. `parseval_nxq_kv`: Parseval-domain paged KV attention (`nxq4_parseval`,
@@ -76,8 +76,18 @@ Executes 14 real, zero-sleep, live-measured mathematical and kernel proofs:
      (`peak <= cap`, `rc == 1`, `max_abs_err < 1e-3` vs exact FP32 `x @ dq.T`,
      `gpu_max_spill == 0`, `vram_after_mb == 0`; cleanly falls back to CPU
      `nexus_gpu_stream_ffn_swiglu_quant_f32` on headless CI hosts).
+ 15. `omniversal_native_st_gpu_kquants`: Builds a synthetic BF16 `.safetensors`
+     HF directory (`config.json`, `model.safetensors`, BPE `tokenizer.json`),
+     streams via `nexus_streaming_runtime_open_safetensors` under bounded RAM
+     (`streamed_layers > 0`, `ram_bytes_peak <= ram_budget_bytes`, finite
+     logits, optional `nexus_tokenizer_load_hf_json` round-trip), verifies
+     native `Q2_K (10)` and `Q3_K (11)` pack/dequant/GEMM (+ `try_mul_mat_f32`),
+     and probes OpenCL `nexus_cloud_fill_stream_gpu_hooks` (`gpu://opencl:0`)
+     for `BF16` / `Q4_K` / `Q6_K` / `IQ4_XS` / `Q3_K` with `attach_gpu` +
+     `get_gpu_stats` (`gpu_calls > 0` on GPU hosts, clean
+     `mode: "headless_cpu_verified"` fallback on CPU-only CI).
 
-Accesses newly added v48/v49/v50/v51 exports lazily (`getattr` + direct ctypes
+Accesses newly added v48/v49/v50/v51/v52 exports lazily (`getattr` + direct ctypes
 fallback against `nexus_core.dll` / `nexus_cloud.dll`) so the suite works
 cleanly during concurrent module updates.
 """
@@ -88,6 +98,7 @@ import hashlib
 import hmac
 import importlib
 import inspect
+import json
 import math
 import struct
 import tempfile
@@ -122,6 +133,7 @@ _PROOF_ORDER: tuple[str, ...] = (
     "disk_kv_1m_and_zero_oom_gpu_stream",
     "oversize_direct_gguf_streaming_wave_kl0",
     "demand_paged_3d_moe_and_opencl_part41_zero_oom",
+    "omniversal_native_st_gpu_kquants",
 )
 
 PROOF_METADATA: tuple[dict[str, str], ...] = (
@@ -139,6 +151,7 @@ PROOF_METADATA: tuple[dict[str, str], ...] = (
     {"id": "disk_kv_1m_and_zero_oom_gpu_stream", "label": "12. Disk-KV 1M & Zero-OOM GPU Stream"},
     {"id": "oversize_direct_gguf_streaming_wave_kl0", "label": "13. Direct GGUF Stream Wave KL=0"},
     {"id": "demand_paged_3d_moe_and_opencl_part41_zero_oom", "label": "14. Demand-Paged 3D MoE & OpenCL Part41"},
+    {"id": "omniversal_native_st_gpu_kquants", "label": "15. Safetensors BF16, Q2_K/Q3_K & GPU Hooks"},
 )
 
 _LLOYD_MAX_2BIT_UNIT = np.array(
@@ -486,6 +499,18 @@ class _MoeDiskStatsC(ctypes.Structure):
         ("expert_misses", ctypes.c_uint64),
         ("expert_evictions", ctypes.c_uint64),
         ("coalesced_reads", ctypes.c_uint64),
+    ]
+
+
+class _StreamGpuHooksC(ctypes.Structure):
+    _fields_ = [
+        ("user_ctx", ctypes.c_void_p),
+        ("put_tensor", ctypes.c_void_p),
+        ("linear_f32", ctypes.c_void_p),
+        ("stream_linear_f32", ctypes.c_void_p),
+        ("remove_tensor", ctypes.c_void_p),
+        ("vram_budget_bytes", ctypes.c_uint64),
+        ("stream_vram_cap_bytes", ctypes.c_uint64),
     ]
 
 
@@ -4919,12 +4944,587 @@ def _proof_14_demand_paged_3d_moe_and_opencl_part41_zero_oom(seed: int, quick: b
     }
 
 
+def _write_safetensors_bf16(
+    path: Path,
+    tensors: list[tuple[str, tuple[int, ...], np.ndarray]],
+) -> None:
+    """Write a minimal single-file BF16 safetensors archive with zero extra deps."""
+    header: dict[str, Any] = {}
+    blobs: list[bytes] = []
+    offset = 0
+    for name, shape, arr_f32 in tensors:
+        u16 = _f32_to_bf16_u16_local(np.ascontiguousarray(arr_f32, dtype=np.float32))
+        raw = u16.tobytes()
+        end = offset + len(raw)
+        header[name] = {
+            "dtype": "BF16",
+            "shape": [int(d) for d in shape],
+            "data_offsets": [offset, end],
+        }
+        blobs.append(raw)
+        offset = end
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (-len(hdr_bytes)) & 7
+    if pad:
+        hdr_bytes += b" " * pad
+    with path.open("wb") as fh:
+        fh.write(struct.pack("<Q", len(hdr_bytes)))
+        fh.write(hdr_bytes)
+        for chunk in blobs:
+            fh.write(chunk)
+
+
+# ---------------------------------------------------------------------------
+# Proof #15: Direct BF16 Safetensors Streaming, Q2_K/Q3_K & OpenCL GPU Hooks
+# ---------------------------------------------------------------------------
+def _proof_15_omniversal_native_st_gpu_kquants(seed: int, quick: bool) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    core_lib = _get_core_lib_direct()
+    c_sr_open_st = _get_cfn(
+        core_lib, "nexus_streaming_runtime_open_safetensors", ctypes.c_void_p,
+        [ctypes.c_char_p, ctypes.POINTER(_StreamingConfigC)],
+    )
+    c_sr_destroy = _get_cfn(
+        core_lib, "nexus_streaming_runtime_destroy", None, [ctypes.c_void_p],
+    )
+    c_sr_reset = _get_cfn(
+        core_lib, "nexus_streaming_runtime_reset", None, [ctypes.c_void_p],
+    )
+    c_sr_stats = _get_cfn(
+        core_lib, "nexus_streaming_runtime_get_stats", ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.POINTER(_StreamingStatsC)],
+    )
+    c_sr_fwd = _get_cfn(
+        core_lib, "nexus_streaming_runtime_forward_f32", ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_uint32, ctypes.c_int32, ctypes.c_void_p],
+    )
+    c_sr_attach_gpu = _get_cfn(
+        core_lib, "nexus_streaming_runtime_attach_gpu", ctypes.c_int32,
+        [ctypes.c_void_p, ctypes.POINTER(_StreamGpuHooksC)],
+    )
+    c_sr_gpu_stats = _get_cfn(
+        core_lib, "nexus_streaming_runtime_get_gpu_stats", ctypes.c_int32,
+        [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+        ],
+    )
+    c_tok_hf = _get_cfn(
+        core_lib, "nexus_tokenizer_load_hf_json", ctypes.c_void_p, [ctypes.c_char_p],
+    )
+    c_tok_free = _get_cfn(
+        core_lib, "nexus_tokenizer_destroy", None, [ctypes.c_void_p],
+    )
+    c_tok_enc = _get_cfn(
+        core_lib, "nexus_tokenizer_encode", ctypes.c_int32,
+        [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32,
+            ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+        ],
+    )
+    c_tok_dec = _get_cfn(
+        core_lib, "nexus_tokenizer_decode", ctypes.c_int32,
+        [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_uint32,
+            ctypes.c_int32, ctypes.c_char_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+        ],
+    )
+    c_mat_bytes = _get_cfn(
+        core_lib, "nexus_quant_mat_bytes", ctypes.c_size_t,
+        [ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32],
+    )
+    c_pack = _get_cfn(
+        core_lib, "nexus_quant_pack_f32", ctypes.c_int32,
+        [ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p],
+    )
+    c_deq = _get_cfn(
+        core_lib, "nexus_quant_dequant_f32", ctypes.c_int32,
+        [ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p],
+    )
+    c_gemm = _get_cfn(
+        core_lib, "nexus_quant_gemm_f32", ctypes.c_int32,
+        [ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32],
+    )
+    c_try_mm = _get_cfn(
+        core_lib, "nexus_ggml_try_mul_mat_f32", ctypes.c_int32,
+        [ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p],
+    )
+
+    req_core = (c_sr_open_st, c_sr_destroy, c_sr_stats, c_sr_fwd, c_mat_bytes, c_pack, c_deq, c_gemm)
+    if any(fn is None for fn in req_core):
+        elapsed_ms = round((time.perf_counter() - t0) * 1e3, 3)
+        return {
+            "name": "omniversal_native_st_gpu_kquants",
+            "status": "error",
+            "mode": "unavailable",
+            "summary": "One or more v52 safetensors/quant native C-ABI symbols unavailable",
+            "metrics": {"native_available": bool(core_lib is not None)},
+            "native_available": bool(core_lib is not None),
+            "elapsed_ms": elapsed_ms,
+            "passed": False,
+            "error": "One or more v52 safetensors/quant native C-ABI symbols unavailable",
+        }
+
+    rng = np.random.default_rng(int(seed) + 1501)
+
+    # (1) Native Q2_K (10) & Q3_K (11) pack / dequant / GEMM (+ try_mul_mat_f32)
+    kq_rows = 128 if quick else 256
+    kq_cols = 256
+    kquants_results: dict[str, dict[str, Any]] = {}
+    kquants_ok = True
+    for qlabel, qid, min_sqnr_db in (("Q2_K", 10, 4.0), ("Q3_K", 11, 8.0)):
+        wf = np.ascontiguousarray(rng.standard_normal((kq_rows, kq_cols)) * np.float32(0.06), dtype=np.float32)
+        nb = int(c_mat_bytes(qid, kq_rows, kq_cols))
+        qb = np.empty(nb, dtype=np.uint8)
+        dq = np.empty((kq_rows, kq_cols), dtype=np.float32)
+        rc_p = int(c_pack(qid, wf.ctypes.data, kq_rows, kq_cols, qb.ctypes.data))
+        rc_d = int(c_deq(qid, qb.ctypes.data, kq_rows, kq_cols, dq.ctypes.data))
+        sqnr_db = _sqnr_db(wf, dq) if (rc_p == 0 and rc_d == 0 and np.all(np.isfinite(dq))) else 0.0
+
+        m_checks: dict[str, dict[str, Any]] = {}
+        fmt_ok = bool(nb > 0 and rc_p == 0 and rc_d == 0 and np.all(np.isfinite(dq)) and sqnr_db >= min_sqnr_db)
+        for m_val in (1, 4):
+            xm = np.ascontiguousarray(rng.standard_normal((m_val, kq_cols)) * np.float32(0.5), dtype=np.float32)
+            y_ref = (xm @ dq.T).astype(np.float32)
+            y_got = np.empty((m_val, kq_rows), dtype=np.float32)
+            rc_g = int(c_gemm(qid, qb.ctypes.data, kq_rows, kq_cols, xm.ctypes.data, y_got.ctypes.data, m_val))
+            g_fin = bool(rc_g == 0 and np.all(np.isfinite(y_got)))
+            g_err = float(np.max(np.abs(y_got - y_ref))) if g_fin else 999.0
+            g_cos = _cosine(y_got, y_ref) if g_fin else 0.0
+            try_rc = None
+            try_ok = True
+            if c_try_mm is not None:
+                y_tm = np.empty((m_val, kq_rows), dtype=np.float32)
+                try_rc = int(c_try_mm(qid, qb.ctypes.data, kq_rows, kq_cols, xm.ctypes.data, m_val, y_tm.ctypes.data))
+                t_fin = bool(try_rc == 1 and np.all(np.isfinite(y_tm)))
+                t_err = float(np.max(np.abs(y_tm - y_ref))) if t_fin else 999.0
+                try_ok = bool(t_fin and t_err < 5e-2)
+            row_ok = bool(g_fin and g_cos >= 0.995 and g_err < 5e-2 and try_ok)
+            fmt_ok = fmt_ok and row_ok
+            m_checks[f"m{m_val}"] = {
+                "rc": rc_g,
+                "try_mul_mat_rc": try_rc,
+                "max_abs_err": float(f"{g_err:.3e}"),
+                "cosine": round(g_cos, 6),
+                "ok": row_ok,
+            }
+        kquants_results[qlabel] = {
+            "qtype": qid,
+            "nbytes": nb,
+            "sqnr_db": round(sqnr_db, 2),
+            "checks": m_checks,
+            "ok": fmt_ok,
+        }
+        kquants_ok = kquants_ok and fmt_ok
+
+    # (2) Synthetic BF16 .safetensors HF directory + streaming runtime + optional HF tokenizer.json
+    # (3) OpenCL GPU offload hooks probe (BF16, Q4_K, Q6_K, IQ4_XS, Q3_K) + attach_gpu + get_gpu_stats
+    num_layers = 2
+    hidden_dim = 64
+    inter_dim = 128
+    num_heads = 2
+    num_kv_heads = 1
+    head_dim = hidden_dim // num_heads
+    q_dim = num_heads * head_dim
+    kv_dim = num_kv_heads * head_dim
+    vocab_size = 32
+    max_seq_len = 64
+    ram_budget_bytes = 128 * 1024  # Forces streaming on 2-layer BF16 weights (~150+ KiB)
+    prompt = [1, 7, 15, 29]
+    m_prompt = len(prompt)
+    p_arr = (ctypes.c_int32 * m_prompt)(*prompt)
+
+    st_tensors: list[tuple[str, tuple[int, ...], np.ndarray]] = [
+        ("model.embed_tokens.weight", (vocab_size, hidden_dim), rng.standard_normal((vocab_size, hidden_dim)).astype(np.float32) * np.float32(0.1)),
+        ("model.norm.weight", (hidden_dim,), np.ones(hidden_dim, dtype=np.float32)),
+    ]
+    for li in range(num_layers):
+        pfx = f"model.layers.{li}."
+        st_tensors.extend([
+            (pfx + "input_layernorm.weight", (hidden_dim,), np.ones(hidden_dim, dtype=np.float32)),
+            (pfx + "post_attention_layernorm.weight", (hidden_dim,), np.ones(hidden_dim, dtype=np.float32)),
+            (pfx + "self_attn.q_proj.weight", (q_dim, hidden_dim), rng.standard_normal((q_dim, hidden_dim)).astype(np.float32) * np.float32(0.08)),
+            (pfx + "self_attn.k_proj.weight", (kv_dim, hidden_dim), rng.standard_normal((kv_dim, hidden_dim)).astype(np.float32) * np.float32(0.08)),
+            (pfx + "self_attn.v_proj.weight", (kv_dim, hidden_dim), rng.standard_normal((kv_dim, hidden_dim)).astype(np.float32) * np.float32(0.08)),
+            (pfx + "self_attn.o_proj.weight", (hidden_dim, q_dim), rng.standard_normal((hidden_dim, q_dim)).astype(np.float32) * np.float32(0.08)),
+            (pfx + "self_attn.q_proj.bias", (q_dim,), rng.standard_normal(q_dim).astype(np.float32) * np.float32(0.02)),
+            (pfx + "self_attn.k_proj.bias", (kv_dim,), rng.standard_normal(kv_dim).astype(np.float32) * np.float32(0.02)),
+            (pfx + "self_attn.v_proj.bias", (kv_dim,), rng.standard_normal(kv_dim).astype(np.float32) * np.float32(0.02)),
+            (pfx + "self_attn.o_proj.bias", (hidden_dim,), rng.standard_normal(hidden_dim).astype(np.float32) * np.float32(0.02)),
+            (pfx + "self_attn.q_norm.weight", (head_dim,), np.ones(head_dim, dtype=np.float32)),
+            (pfx + "self_attn.k_norm.weight", (head_dim,), np.ones(head_dim, dtype=np.float32)),
+            (pfx + "mlp.gate_proj.weight", (inter_dim, hidden_dim), rng.standard_normal((inter_dim, hidden_dim)).astype(np.float32) * np.float32(0.06)),
+            (pfx + "mlp.up_proj.weight", (inter_dim, hidden_dim), rng.standard_normal((inter_dim, hidden_dim)).astype(np.float32) * np.float32(0.06)),
+            (pfx + "mlp.down_proj.weight", (hidden_dim, inter_dim), rng.standard_normal((hidden_dim, inter_dim)).astype(np.float32) * np.float32(0.06)),
+        ])
+
+    cfg_obj = {
+        "num_hidden_layers": num_layers,
+        "hidden_size": hidden_dim,
+        "intermediate_size": inter_dim,
+        "num_attention_heads": num_heads,
+        "num_key_value_heads": num_kv_heads,
+        "head_dim": head_dim,
+        "vocab_size": vocab_size,
+        "max_position_embeddings": max_seq_len,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": True,
+        "eos_token_id": [1, 2],
+    }
+    tok_vocab = {
+        "<s>": 0, "</s>": 1, "<unk>": 2, " ": 3,
+        "a": 4, "b": 5, "c": 6, "d": 7, "e": 8, "h": 9, "i": 10, "l": 11,
+        "n": 12, "o": 13, "s": 14, "t": 15, "u": 16, "x": 17, "ab": 18,
+        "he": 19, "lo": 20, "hi": 21, "ne": 22, "xu": 23, "nx": 24,
+        "0": 25, "1": 26, "2": 27, "3": 28, "4": 29, "5": 30, "6": 31,
+    }
+    tok_obj = {
+        "version": "1.0",
+        "model": {
+            "type": "BPE",
+            "unk_token": "<unk>",
+            "vocab": tok_vocab,
+            "merges": ["a b", "h e", "l o", "n e", "x u"],
+        },
+        "added_tokens": [
+            {"id": 0, "content": "<s>", "special": True},
+            {"id": 1, "content": "</s>", "special": True},
+            {"id": 2, "content": "<unk>", "special": True},
+        ],
+    }
+
+    safetensors_ok = False
+    st_num_layers = 0
+    st_streamed_layers = 0
+    st_ram_peak = -1
+    st_ram_budget = ram_budget_bytes
+    st_logits_finite = False
+    tok_hf_present = bool(c_tok_hf is not None and c_tok_free is not None)
+    tok_hf_ok = True
+    tok_rt_ok = True
+
+    gpu_mode = "headless_cpu_verified"
+    gpu_hook_export_present = False
+    gpu_attach_rc: int | None = None
+    gpu_vram_layers = 0
+    gpu_vram_bytes_used = 0
+    gpu_calls = 0
+    cpu_calls = 0
+    gpu_max_abs_diff = 0.0
+    gpu_qtype_probes: dict[str, dict[str, Any]] = {}
+    gpu_ok = False
+
+    probe_formats = (
+        ("BF16", 30),
+        ("Q4_K", 12),
+        ("Q6_K", 14),
+        ("IQ4_XS", 23),
+        ("Q3_K", 11),
+    )
+
+    rt = None
+    tok_h = None
+    cloud_handle = None
+    hooks_attached = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="nexus_v52_p15_") as td:
+            td_path = Path(td)
+            (td_path / "config.json").write_text(json.dumps(cfg_obj), encoding="utf-8")
+            (td_path / "tokenizer.json").write_text(json.dumps(tok_obj), encoding="utf-8")
+            _write_safetensors_bf16(td_path / "model.safetensors", st_tensors)
+
+            if tok_hf_present:
+                tok_h = c_tok_hf(str(td_path).encode("utf-8"))
+                tok_hf_ok = bool(tok_h)
+                if tok_h and c_tok_enc is not None and c_tok_dec is not None:
+                    sample_b = b"ab"
+                    need_n = ctypes.c_uint32(0)
+                    rc_e1 = int(c_tok_enc(tok_h, sample_b, len(sample_b), 0, 0, None, 0, ctypes.byref(need_n)))
+                    if rc_e1 == 0 and need_n.value > 0:
+                        id_buf = (ctypes.c_int32 * int(need_n.value))()
+                        got_n = ctypes.c_uint32(0)
+                        rc_e2 = int(c_tok_enc(tok_h, sample_b, len(sample_b), 0, 0, id_buf, need_n.value, ctypes.byref(got_n)))
+                        need_t = ctypes.c_uint32(0)
+                        if rc_e2 == 0 and got_n.value > 0:
+                            c_tok_dec(tok_h, id_buf, got_n.value, 1, None, 0, ctypes.byref(need_t))
+                            if need_t.value > 0:
+                                txt_buf = ctypes.create_string_buffer(int(need_t.value) + 1)
+                                got_t = ctypes.c_uint32(0)
+                                rc_d1 = int(c_tok_dec(tok_h, id_buf, got_n.value, 1, txt_buf, need_t.value, ctypes.byref(got_t)))
+                                dec_s = txt_buf.raw[: int(got_t.value)].decode("utf-8", errors="replace") if rc_d1 == 0 else ""
+                                tok_rt_ok = bool(rc_d1 == 0 and dec_s == "ab")
+                            else:
+                                tok_rt_ok = False
+                        else:
+                            tok_rt_ok = False
+                    else:
+                        tok_rt_ok = False
+
+            scfg = _StreamingConfigC(
+                max_seq_len=max_seq_len,
+                ring_slots=2,
+                kv_mode=0,
+                kv_codec_mode=0,
+                ram_budget_bytes=ram_budget_bytes,
+                kv_ram_cache_bytes=0,
+                kv_disk_dir_utf8=None,
+                pinned_hot_layers=0,
+                head_tile_rows=16,
+                enable_ngram_draft=0,
+                reserved=0,
+            )
+            rt = c_sr_open_st(str(td_path).encode("utf-8"), ctypes.byref(scfg))
+            if not rt:
+                elapsed_ms = round((time.perf_counter() - t0) * 1e3, 3)
+                return {
+                    "name": "omniversal_native_st_gpu_kquants",
+                    "status": "failed",
+                    "mode": gpu_mode,
+                    "summary": "nexus_streaming_runtime_open_safetensors returned null",
+                    "metrics": {"kquants_ok": kquants_ok},
+                    "elapsed_ms": elapsed_ms,
+                    "passed": False,
+                    "error": "nexus_streaming_runtime_open_safetensors returned null",
+                }
+
+            logits_cpu = np.empty((m_prompt, vocab_size), dtype=np.float32)
+            rc_fwd = int(c_sr_fwd(rt, p_arr, m_prompt, 1, logits_cpu.ctypes.data))
+            st_stats = _StreamingStatsC()
+            rc_st = int(c_sr_stats(rt, ctypes.byref(st_stats)))
+            st_num_layers = int(st_stats.num_layers)
+            st_streamed_layers = int(st_stats.streamed_layers)
+            st_ram_peak = int(st_stats.ram_bytes_peak)
+            st_ram_budget = int(st_stats.ram_budget_bytes)
+            st_logits_finite = bool(rc_fwd == 0 and np.all(np.isfinite(logits_cpu)))
+            safetensors_ok = bool(
+                rc_fwd == 0
+                and rc_st == 0
+                and st_logits_finite
+                and st_num_layers == num_layers
+                and st_streamed_layers > 0
+                and st_ram_peak <= st_ram_budget
+            )
+
+            # Probe OpenCL GPU hooks (optional nexus_cloud.dll)
+            cloud_lib = _get_cloud_lib_direct()
+            c_fill_hooks = _get_cfn(
+                cloud_lib, "nexus_cloud_fill_stream_gpu_hooks", ctypes.c_int32,
+                [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.POINTER(_StreamGpuHooksC)],
+            )
+            c_gpu_stream_lin = _get_cfn(
+                cloud_lib, "nexus_gpu_stream_linear_quant_f32", ctypes.c_int32,
+                [
+                    ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64,
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+                    ctypes.c_uint32, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64),
+                ],
+            )
+            gpu_hook_export_present = bool(c_fill_hooks is not None)
+            cloud_cls = getattr(_ffi, "NexusCloudHandle", None)
+            ran_live_gpu = False
+
+            if (
+                cloud_lib is not None
+                and c_fill_hooks is not None
+                and c_sr_attach_gpu is not None
+                and c_sr_gpu_stats is not None
+                and cloud_cls is not None
+            ):
+                try:
+                    cloud_handle = cloud_cls(endpoints="gpu://opencl:0")
+                    g_cnt = int(cloud_handle.get_device_count()) if hasattr(cloud_handle, "get_device_count") else 0
+                    g_info = cloud_handle.gpu_info() if (g_cnt > 0 and hasattr(cloud_handle, "gpu_info")) else {}
+                    if g_cnt > 0 and bool(g_info.get("available", False)):
+                        hooks = _StreamGpuHooksC()
+                        fill_rc = int(c_fill_hooks(
+                            cloud_handle._handle,
+                            512 * 1024,
+                            256 * 1024,
+                            ctypes.byref(hooks),
+                        ))
+                        if fill_rc == 1:
+                            gpu_attach_rc = int(c_sr_attach_gpu(rt, ctypes.byref(hooks)))
+                            if gpu_attach_rc == 0:
+                                hooks_attached = True
+                                ran_live_gpu = True
+                                gpu_mode = "live_opencl_gpu"
+                                if c_sr_reset is not None:
+                                    c_sr_reset(rt)
+                                logits_gpu = np.empty((m_prompt, vocab_size), dtype=np.float32)
+                                rc_gfwd = int(c_sr_fwd(rt, p_arr, m_prompt, 1, logits_gpu.ctypes.data))
+                                vl = ctypes.c_uint64(0)
+                                vb = ctypes.c_uint64(0)
+                                gc = ctypes.c_uint64(0)
+                                cc = ctypes.c_uint64(0)
+                                rc_gs = int(c_sr_gpu_stats(rt, ctypes.byref(vl), ctypes.byref(vb), ctypes.byref(gc), ctypes.byref(cc)))
+                                gpu_vram_layers = int(vl.value)
+                                gpu_vram_bytes_used = int(vb.value)
+                                gpu_calls = int(gc.value)
+                                cpu_calls = int(cc.value)
+                                gpu_fin = bool(rc_gfwd == 0 and np.all(np.isfinite(logits_gpu)))
+                                gpu_max_abs_diff = float(np.max(np.abs(logits_gpu - logits_cpu))) if gpu_fin else 999.0
+
+                                if c_gpu_stream_lin is not None:
+                                    pr_n, pr_k, pr_m = 256, 256, 2
+                                    pr_x = np.ascontiguousarray(rng.standard_normal((pr_m, pr_k)) * np.float32(0.5), dtype=np.float32)
+                                    for pname, pqid in probe_formats:
+                                        pr_w = np.ascontiguousarray(rng.standard_normal((pr_n, pr_k)) * np.float32(0.06), dtype=np.float32)
+                                        if pqid == 30:
+                                            raw_arr = _f32_to_bf16_u16_local(pr_w).view(np.uint8)
+                                        else:
+                                            p_nb = int(c_mat_bytes(pqid, pr_n, pr_k))
+                                            raw_arr = np.empty(p_nb, dtype=np.uint8)
+                                            c_pack(pqid, pr_w.ctypes.data, pr_n, pr_k, raw_arr.ctypes.data)
+                                        pr_y = np.empty((pr_m, pr_n), dtype=np.float32)
+                                        pk = ctypes.c_uint64(0)
+                                        pr_rc = int(c_gpu_stream_lin(
+                                            cloud_handle._handle, pqid, raw_arr.ctypes.data, raw_arr.nbytes,
+                                            pr_x.ctypes.data, pr_y.ctypes.data, pr_m, pr_n, pr_k,
+                                            1024 * 1024, ctypes.byref(pk),
+                                        ))
+                                        gpu_qtype_probes[pname] = {
+                                            "qtype": pqid,
+                                            "rc": pr_rc,
+                                            "peak_bytes": int(pk.value),
+                                            "finite": bool(pr_rc == 1 and np.all(np.isfinite(pr_y))),
+                                        }
+
+                                gpu_ok = bool(
+                                    rc_gfwd == 0
+                                    and rc_gs == 0
+                                    and gpu_fin
+                                    and gpu_max_abs_diff < 5e-2
+                                    and gpu_calls > 0
+                                    and gpu_vram_bytes_used <= 512 * 1024
+                                )
+                except (RuntimeError, OSError, ValueError):
+                    ran_live_gpu = False
+                    gpu_mode = "headless_cpu_verified"
+
+            if not ran_live_gpu:
+                gpu_mode = "headless_cpu_verified"
+                # Verify detach/stats ABI lifecycle & CPU kernel coverage for all 5 probe qtypes
+                lifecycle_ok = True
+                if c_sr_attach_gpu is not None and c_sr_gpu_stats is not None:
+                    gpu_attach_rc = int(c_sr_attach_gpu(rt, None))
+                    vl = ctypes.c_uint64(0)
+                    vb = ctypes.c_uint64(0)
+                    gc = ctypes.c_uint64(0)
+                    cc = ctypes.c_uint64(0)
+                    rc_gs = int(c_sr_gpu_stats(rt, ctypes.byref(vl), ctypes.byref(vb), ctypes.byref(gc), ctypes.byref(cc)))
+                    gpu_vram_layers = int(vl.value)
+                    gpu_vram_bytes_used = int(vb.value)
+                    gpu_calls = int(gc.value)
+                    cpu_calls = int(cc.value)
+                    lifecycle_ok = bool(gpu_attach_rc == 0 and rc_gs == 0 and gpu_vram_layers == 0 and gpu_vram_bytes_used == 0 and gpu_calls == 0)
+
+                pr_n, pr_k, pr_m = 64, 256, 2
+                pr_x = np.ascontiguousarray(rng.standard_normal((pr_m, pr_k)) * np.float32(0.5), dtype=np.float32)
+                cpu_probes_ok = True
+                for pname, pqid in probe_formats:
+                    pr_w = np.ascontiguousarray(rng.standard_normal((pr_n, pr_k)) * np.float32(0.06), dtype=np.float32)
+                    pr_y = np.empty((pr_m, pr_n), dtype=np.float32)
+                    if pqid == 30:
+                        raw_arr = _f32_to_bf16_u16_local(pr_w).view(np.uint8)
+                        if c_try_mm is not None:
+                            pr_rc = int(c_try_mm(pqid, raw_arr.ctypes.data, pr_n, pr_k, pr_x.ctypes.data, pr_m, pr_y.ctypes.data))
+                            fin = bool(pr_rc == 1 and np.all(np.isfinite(pr_y)))
+                        else:
+                            pr_rc = 0
+                            fin = True
+                    else:
+                        p_nb = int(c_mat_bytes(pqid, pr_n, pr_k))
+                        raw_arr = np.empty(p_nb, dtype=np.uint8)
+                        c_pack(pqid, pr_w.ctypes.data, pr_n, pr_k, raw_arr.ctypes.data)
+                        rc_cg = int(c_gemm(pqid, raw_arr.ctypes.data, pr_n, pr_k, pr_x.ctypes.data, pr_y.ctypes.data, pr_m))
+                        pr_rc = 1 if rc_cg == 0 else rc_cg
+                        fin = bool(rc_cg == 0 and np.all(np.isfinite(pr_y)))
+                    gpu_qtype_probes[pname] = {
+                        "qtype": pqid,
+                        "backend": "cpu_fallback",
+                        "rc": pr_rc,
+                        "finite": fin,
+                    }
+                    cpu_probes_ok = cpu_probes_ok and fin
+                gpu_ok = bool(lifecycle_ok and cpu_probes_ok)
+    finally:
+        if rt is not None and hooks_attached and c_sr_attach_gpu is not None:
+            try:
+                c_sr_attach_gpu(rt, None)
+            except Exception:
+                pass
+        if rt is not None:
+            c_sr_destroy(rt)
+        if tok_h is not None and c_tok_free is not None:
+            c_tok_free(tok_h)
+        if cloud_handle is not None:
+            try:
+                cloud_handle.close()
+            except Exception:
+                pass
+
+    tok_ok = bool((not tok_hf_present) or (tok_hf_ok and tok_rt_ok))
+    passed = bool(safetensors_ok and tok_ok and kquants_ok and gpu_ok)
+    elapsed_ms = round((time.perf_counter() - t0) * 1e3, 3)
+    summary = (
+        f"mode={gpu_mode}, st_layers={st_streamed_layers}/{st_num_layers}, "
+        f"ram={st_ram_peak}/{st_ram_budget}B, tok={tok_ok}, "
+        f"Q2_K/Q3_K={kquants_ok}, gpu_calls={gpu_calls}"
+    )
+    metrics = {
+        "st_streamed_layers": st_streamed_layers,
+        "st_num_layers": st_num_layers,
+        "st_ram_bytes_peak": st_ram_peak,
+        "st_ram_budget_bytes": st_ram_budget,
+        "tokenizer_roundtrip_ok": tok_rt_ok,
+        "q2_k_sqnr_db": kquants_results["Q2_K"]["sqnr_db"],
+        "q3_k_sqnr_db": kquants_results["Q3_K"]["sqnr_db"],
+        "gpu_calls": gpu_calls,
+        "cpu_calls": cpu_calls,
+        "gpu_vram_bytes_used": gpu_vram_bytes_used,
+    }
+    return {
+        "name": "omniversal_native_st_gpu_kquants",
+        "status": "ok" if passed else "failed",
+        "mode": gpu_mode,
+        "summary": summary,
+        "metrics": metrics,
+        "safetensors_ok": safetensors_ok,
+        "st_num_layers": st_num_layers,
+        "st_streamed_layers": st_streamed_layers,
+        "st_ram_bytes_peak": st_ram_peak,
+        "st_ram_budget_bytes": st_ram_budget,
+        "st_logits_finite": st_logits_finite,
+        "tokenizer_hf_json_present": tok_hf_present,
+        "tokenizer_hf_json_ok": tok_hf_ok,
+        "tokenizer_roundtrip_ok": tok_rt_ok,
+        "kquants_ok": kquants_ok,
+        "kquants_results": kquants_results,
+        "gpu_ok": gpu_ok,
+        "gpu_hook_export_present": gpu_hook_export_present,
+        "gpu_attach_rc": gpu_attach_rc,
+        "gpu_vram_layers": gpu_vram_layers,
+        "gpu_vram_bytes_used": gpu_vram_bytes_used,
+        "gpu_calls": gpu_calls,
+        "cpu_calls": cpu_calls,
+        "gpu_max_abs_diff": float(f"{gpu_max_abs_diff:.3e}"),
+        "gpu_qtype_probes": gpu_qtype_probes,
+        "elapsed_ms": elapsed_ms,
+        "passed": passed,
+    }
+
+
 def run_refutation_suite(
     seed: int = 46,
     quick: bool = True,
     proofs: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Run the 14 live NEXUS v51.0 INFINITY Ceiling-Breaker refutation proofs."""
+    """Run the 15 live NEXUS v52.0 OMNIVERSAL Ceiling-Breaker refutation proofs."""
     t_suite = time.perf_counter()
     if proofs is None or len(proofs) == 0:
         selected = list(_PROOF_ORDER)
@@ -4956,6 +5556,7 @@ def run_refutation_suite(
         "disk_kv_1m_and_zero_oom_gpu_stream": _proof_12_disk_kv_1m_and_zero_oom_gpu_stream,
         "oversize_direct_gguf_streaming_wave_kl0": _proof_13_oversize_direct_gguf_streaming_wave_kl0,
         "demand_paged_3d_moe_and_opencl_part41_zero_oom": _proof_14_demand_paged_3d_moe_and_opencl_part41_zero_oom,
+        "omniversal_native_st_gpu_kquants": _proof_15_omniversal_native_st_gpu_kquants,
     }
     results: dict[str, dict[str, Any]] = {}
     for key in selected:
