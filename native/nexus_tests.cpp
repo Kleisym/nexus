@@ -9510,7 +9510,7 @@ static int test_v51_infinity() {
                         (unsigned long long)st1.expert_misses, (unsigned long long)st1.coalesced_reads);
             return 1;
         }
-        q5k_ratio = static_cast<double>(st1.full_layer_equiv_bytes) / static_cast<double>((std::max)(1ull, st1.disk_bytes_read));
+        q5k_ratio = static_cast<double>(st1.full_layer_equiv_bytes) / static_cast<double>((std::max)(uint64_t(1), st1.disk_bytes_read));
 
         // Second pass on same layer -> 100% cache hits, zero extra disk bytes.
         std::vector<float> got_out2(static_cast<size_t>(T) * H, 0.0f);
@@ -9634,7 +9634,7 @@ static int test_v51_infinity() {
                         (unsigned long long)st.disk_bytes_read, (unsigned long long)st.full_layer_equiv_bytes);
             return 1;
         }
-        iq2s_ratio = static_cast<double>(st.full_layer_equiv_bytes) / static_cast<double>((std::max)(1ull, st.disk_bytes_read));
+        iq2s_ratio = static_cast<double>(st.full_layer_equiv_bytes) / static_cast<double>((std::max)(uint64_t(1), st.disk_bytes_read));
 
         // Force LRU eviction by prefetching 8 experts into a 5-expert budget.
         const uint32_t ev_ids[8] = { 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u };

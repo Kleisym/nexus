@@ -1617,10 +1617,10 @@ inline bool tans10_v8_encode_8lanes(
 }
 
 #if defined(NEXUS_NX_X64) && defined(NEXUS_NX_AVX2)
-#if (defined(_MSC_VER) && !defined(__clang__)) || (defined(__clang__) && defined(__BMI2__)) || (defined(__GNUC__) && defined(__BMI2__))
+#if defined(_MSC_VER) && !defined(__clang__)
   #define NEXUS_V8_SHRX64(v, s) _shrx_u64((v), (s))
 #else
-  #define NEXUS_V8_SHRX64(v, s) ((v) >> (s))
+  #define NEXUS_V8_SHRX64(v, s) (static_cast<uint64_t>(v) >> (static_cast<uint32_t>(s) & 63u))
 #endif
 template <bool UseBmi2, bool DoCrcSm>
 NEXUS_TARGET_BMI2_PCLMUL_AVX2
