@@ -1,4 +1,4 @@
-"""NEXUS v57.0 HYPERBUS — Production Universal FastAPI Server.
+"""NEXUS v58.0 SUPERNOVA — Production Universal FastAPI Server.
 
 OpenAI- and Anthropic-compatible inference server with true token-by-token async
 streaming, JSON idle heartbeats, client-disconnect cancellation, tool calling,
@@ -38,6 +38,7 @@ from .._version import CODENAME, VERSION_LABEL, __version__
 from ..native_ffi import (
     _stream_gpu_stats_v5_to_dict,
     _stream_gpu_stats_v6_to_dict,
+    _stream_gpu_stats_v7_to_dict,
     isa_name,
     native_available,
 )
@@ -90,6 +91,11 @@ _NATIVE_STREAM_TELEMETRY_SPEC: tuple[tuple[str, str, str, str], ...] = (
     ("dual_bus_argmax_pcie_saved_bytes", "nexus_dual_bus_argmax_pcie_saved_bytes_total", "counter", "Total PCIe logits download bytes saved by zero-logits dual-bus argmax."),
     ("gpu_mtp_calls", "nexus_gpu_mtp_calls_total", "counter", "Total 100% GPU-resident NextN/MTP speculative draft proposal calls."),
     ("kquant_soa_tensors_uploaded", "nexus_kquant_soa_tensors_total", "gauge", "Total K-quant SoA tensors uploaded to GPU VRAM."),
+    ("mtp_chain_proposals", "nexus_mtp_chain_proposals_total", "counter", "Total multi-step GPU NextN/MTP speculative chain proposals."),
+    ("mtp_chain_accepted", "nexus_mtp_chain_accepted_total", "counter", "Total multi-step GPU NextN/MTP speculative chain draft tokens accepted."),
+    ("kv_vram_saved_bytes", "nexus_kv_vram_saved_bytes", "gauge", "VRAM bytes saved by GPU compressed or streaming KV modes."),
+    ("moe_dual_bus_parallel_calls", "nexus_moe_dual_bus_parallel_calls_total", "counter", "Total concurrent dual-bus MoE expert dispatch calls."),
+    ("kv_stream_prefetch_pages", "nexus_kv_stream_prefetch_pages_total", "counter", "Total streaming KV pages prefetched asynchronously."),
 )
 _ALWAYS_EXPORT_V56_TELEMETRY_KEYS: frozenset[str] = frozenset(
     {
@@ -102,9 +108,15 @@ _ALWAYS_EXPORT_V56_TELEMETRY_KEYS: frozenset[str] = frozenset(
         "dual_bus_argmax_pcie_saved_bytes",
         "gpu_mtp_calls",
         "kquant_soa_tensors_uploaded",
+        "mtp_chain_proposals",
+        "mtp_chain_accepted",
+        "kv_vram_saved_bytes",
+        "moe_dual_bus_parallel_calls",
+        "kv_stream_prefetch_pages",
     }
 )
 _NATIVE_STREAM_SUBDICTS: tuple[str, ...] = (
+    "gpu_stats_v7",
     "gpu_stats_v6",
     "gpu_stats_v5",
     "gpu_stats_v4",
@@ -2785,6 +2797,7 @@ def create_app(
         selfspec_tokens_per_verify = 1.0
         e2e_speedup_vs_ar = 1.0
         native_stream_tel: dict[str, int] = {}
+        eff_bus_mult_x = 0.0
 
         be = app.state.backend
         if be is not None and hasattr(be, "stats") and callable(be.stats):
@@ -2792,6 +2805,15 @@ def create_app(
                 bs = be.stats()
                 if isinstance(bs, dict):
                     native_stream_tel = _extract_native_stream_telemetry(bs)
+                    gv7_sub = bs.get("gpu_stats_v7") if isinstance(bs.get("gpu_stats_v7"), Mapping) else {}
+                    if bs.get("effective_bus_multiplier_x") is not None:
+                        eff_bus_mult_x = float(bs["effective_bus_multiplier_x"])
+                    elif gv7_sub.get("effective_bus_multiplier_x") is not None:
+                        eff_bus_mult_x = float(gv7_sub["effective_bus_multiplier_x"])
+                    elif bs.get("effective_bus_multiplier_x100") is not None:
+                        eff_bus_mult_x = float(bs["effective_bus_multiplier_x100"]) / 100.0
+                    elif gv7_sub.get("effective_bus_multiplier_x100") is not None:
+                        eff_bus_mult_x = float(gv7_sub["effective_bus_multiplier_x100"]) / 100.0
                     spec_acc = float(bs.get("spec_acceptance_ratio", bs.get("acceptance_rate", spec_acc)))
                     kv_bytes = int(bs.get("kv_memory_bytes", kv_bytes))
                     nxar_bytes = int(bs.get("nxar_vault_bytes", nxar_bytes))
@@ -2945,6 +2967,7 @@ def create_app(
             "mla_kv_compression_ratio": mla_kv_compression_ratio,
             "selfspec_tokens_per_verify": selfspec_tokens_per_verify,
             "e2e_speedup_vs_ar": e2e_speedup_vs_ar,
+            "effective_bus_multiplier_x": eff_bus_mult_x,
         }
         if native_stream_tel:
             rt_out.update(native_stream_tel)
@@ -3106,6 +3129,11 @@ def create_app(
                     f"# TYPE {ns_prom} {ns_type}",
                     f"{ns_prom} {int(rt.get(ns_key, 0))}",
                 ])
+        lines.extend([
+            "# HELP nexus_effective_bus_multiplier Effective speculative bus multiplier ratio (NOT physical wire widening).",
+            "# TYPE nexus_effective_bus_multiplier gauge",
+            f"nexus_effective_bus_multiplier {float(rt.get('effective_bus_multiplier_x', 0.0)):.2f}",
+        ])
         active_pool: NexusModelPool | None = app.state.pool
         sched_running = 0
         sched_waiting = 0
@@ -3492,6 +3520,17 @@ def create_app(
             out["gpu_stats_v6"] = dict(be_stats["gpu_stats_v6"])
         else:
             out["gpu_stats_v6"] = _stream_gpu_stats_v6_to_dict(None, v5_base=out["gpu_stats_v5"])
+        if isinstance(be_stats.get("gpu_stats_v7"), Mapping):
+            out["gpu_stats_v7"] = dict(be_stats["gpu_stats_v7"])
+        else:
+            out["gpu_stats_v7"] = _stream_gpu_stats_v7_to_dict(None, v6_base=out["gpu_stats_v6"])
+        out["effective_bus_multiplier_x"] = float(
+            be_stats.get(
+                "effective_bus_multiplier_x",
+                out["gpu_stats_v7"].get("effective_bus_multiplier_x", 0.0),
+            )
+            or 0.0
+        )
         be_pv = be_stats.get("prefix_vault") if isinstance(be_stats.get("prefix_vault"), Mapping) else None
         if app.state.prefix_vault is not None and hasattr(app.state.prefix_vault, "stats") and callable(app.state.prefix_vault.stats):
             try:
@@ -4202,6 +4241,7 @@ def create_app(
                 "/v1/nexus/stats",
                 "/v1/nexus/capabilities",
                 "/v1/nexus/bus-probe",
+                "/v1/nexus/auto-profile",
                 "/v1/nexus/bandwidth/report",
                 "/v1/nexus/documents/ingest",
                 "/v1/nexus/documents/recall",
@@ -4253,6 +4293,47 @@ def create_app(
             "bus_partition_plan": partition_plan.to_dict(),
             "honest_note": agg.honest_note,
         }
+
+    @app.get("/v1/nexus/auto-profile")
+    async def nexus_auto_profile(
+        ctx: int = 4096,
+        ram_mb: int = 0,
+        vram_mb: int = 0,
+        model_path: str | None = None,
+    ) -> dict[str, Any]:
+        from ..core.bus_probe import compute_auto_launch_profile
+
+        be = getattr(app.state, "backend", None)
+        target_manifest: Any = None
+        cand_path_raw = model_path or getattr(be, "model_path", None)
+        if cand_path_raw:
+            cand_p = Path(str(cand_path_raw))
+            if cand_p.exists():
+                target_manifest = cand_p
+        if target_manifest is None:
+            be_stats: dict[str, Any] = {}
+            if be is not None and callable(getattr(be, "stats", None)):
+                try:
+                    raw_bs = be.stats()
+                    if isinstance(raw_bs, Mapping):
+                        be_stats = dict(raw_bs)
+                except Exception:
+                    be_stats = {}
+            target_manifest = {
+                "format": str(be_stats.get("source_format") or be_stats.get("native_format") or "unknown"),
+                "structural_kind": "dense",
+                "total_model_bytes": int(be_stats.get("total_model_bytes") or 0),
+                "num_layers": int(be_stats.get("num_layers") or 0),
+                "hidden_dim": int(be_stats.get("hidden_dim") or 0),
+                "vocab_size": int(be_stats.get("vocab_size") or 0),
+            }
+        prof = compute_auto_launch_profile(
+            target_manifest,
+            ram_budget_bytes=(int(ram_mb) * 1024 * 1024 if int(ram_mb) > 0 else None),
+            vram_budget_bytes=(int(vram_mb) * 1024 * 1024 if int(vram_mb) > 0 else None),
+            context_tokens=max(128, int(ctx)),
+        )
+        return prof.to_dict()
 
     @app.get("/v1/nexus/bandwidth/report")
     async def nexus_bandwidth_report() -> dict[str, Any]:

@@ -1,0 +1,165 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint pos_offset;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint max_seq;
+    uint win;
+    float inv_sqrt_d;
+    uint is_gated_q;
+} pc;
+
+// Causal GQA/SWA attention reading K8V4_ROT KV caches:
+//   - Dequantizes symmetric per-32 int8 K and FWHT-32 rotated 4-bit signed V on the fly
+//   - Accumulates rotated V in FP32 via numerically stable online softmax
+//   - Applies exact inverse orthonormal FWHT-32 (* 1/sqrt(32)) per 32-element block
+//   - Applies optional sigmoid(q_gate) output gating when is_gated_q != 0
+// Supports head_dim % 32 == 0 and 32 <= head_dim <= 512.
+layout(std430, binding = 0) readonly buffer QBuf  { float q_vals[]; };
+layout(std430, binding = 1) readonly buffer KQ    { uint k_q[]; };
+layout(std430, binding = 2) readonly buffer KS    { float k_s[]; };
+layout(std430, binding = 3) readonly buffer VQ    { uint v_q[]; };
+layout(std430, binding = 4) readonly buffer VS    { float v_s[]; };
+layout(std430, binding = 5) readonly buffer QGate { float q_gate[]; };
+layout(std430, binding = 6) writeonly buffer Out  { float o_vals[]; };
+
+shared float q_sh[512];
+shared float s_red[64];
+
+float safe_exp_neg(float d) {
+    return (d < -88.0) ? 0.0 : exp(min(d, 0.0));
+}
+
+float load_k8(uint blk_base, uint d) {
+    uint b = d >> 5u;
+    uint e = d & 31u;
+    uint word = k_q[(blk_base + b) * 8u + (e >> 2u)];
+    int q8 = int((word >> ((e & 3u) << 3u)) & 0xFFu);
+    if (q8 >= 128) q8 -= 256;
+    return float(q8) * k_s[blk_base + b];
+}
+
+float load_v4_rot(uint blk_base, uint d) {
+    uint b = d >> 5u;
+    uint e = d & 31u;
+    uint word = v_q[(blk_base + b) * 4u + (e >> 3u)];
+    int q4 = int((word >> ((e & 7u) << 2u)) & 0xFu);
+    if (q4 >= 8) q4 -= 16;
+    return float(q4) * v_s[blk_base + b];
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= pc.n_heads || m >= pc.M || pc.n_kv_heads == 0u ||
+        pc.head_dim == 0u || pc.head_dim > 512u || (pc.head_dim & 31u) != 0u) {
+        return;
+    }
+
+    uint t_end = pc.pos_offset + m;
+    if (t_end < pc.pos_offset || t_end >= pc.max_seq) return;
+    uint t_beg = (pc.win > 0u && (t_end + 1u) > pc.win) ? (t_end + 1u - pc.win) : 0u;
+
+    uint n_blk = pc.head_dim >> 5u;
+    uint kv = (h * pc.n_kv_heads) / pc.n_heads;
+    uint q_base = (m * pc.n_heads + h) * pc.head_dim;
+    float inv_sd = (pc.inv_sqrt_d > 0.0) ? pc.inv_sqrt_d : inversesqrt(float(pc.head_dim));
+
+    for (uint d = tid; d < pc.head_dim; d += 64u) {
+        q_sh[d] = q_vals[q_base + d] * inv_sd;
+    }
+    barrier();
+
+    float m_max = -3.402823466e+38;
+    float l_sum = 0.0;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    float acc2 = 0.0;
+    float acc3 = 0.0;
+    float acc4 = 0.0;
+    float acc5 = 0.0;
+    float acc6 = 0.0;
+    float acc7 = 0.0;
+
+    uint kv_row_stride = pc.max_seq * n_blk;
+    uint kv_blk_base = kv * kv_row_stride;
+
+    for (uint t = t_beg; t <= t_end; ++t) {
+        uint blk_base = kv_blk_base + t * n_blk;
+        float dot = 0.0;
+        for (uint d = tid; d < pc.head_dim; d += 64u) {
+            dot += q_sh[d] * load_k8(blk_base, d);
+        }
+        s_red[tid] = dot;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            barrier();
+        }
+        float sc = s_red[0];
+        float nm = max(m_max, sc);
+        float corr = (l_sum > 0.0) ? safe_exp_neg(m_max - nm) : 0.0;
+        float p = safe_exp_neg(sc - nm);
+        l_sum = l_sum * corr + p;
+        m_max = nm;
+
+        if (tid < pc.head_dim)        acc0 = acc0 * corr + p * load_v4_rot(blk_base, tid);
+        if (tid + 64u < pc.head_dim)  acc1 = acc1 * corr + p * load_v4_rot(blk_base, tid + 64u);
+        if (tid + 128u < pc.head_dim) acc2 = acc2 * corr + p * load_v4_rot(blk_base, tid + 128u);
+        if (tid + 192u < pc.head_dim) acc3 = acc3 * corr + p * load_v4_rot(blk_base, tid + 192u);
+        if (tid + 256u < pc.head_dim) acc4 = acc4 * corr + p * load_v4_rot(blk_base, tid + 256u);
+        if (tid + 320u < pc.head_dim) acc5 = acc5 * corr + p * load_v4_rot(blk_base, tid + 320u);
+        if (tid + 384u < pc.head_dim) acc6 = acc6 * corr + p * load_v4_rot(blk_base, tid + 384u);
+        if (tid + 448u < pc.head_dim) acc7 = acc7 * corr + p * load_v4_rot(blk_base, tid + 448u);
+        barrier();
+    }
+
+    float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+    if (tid < pc.head_dim)        q_sh[tid]        = acc0 * inv_l;
+    if (tid + 64u < pc.head_dim)  q_sh[tid + 64u]  = acc1 * inv_l;
+    if (tid + 128u < pc.head_dim) q_sh[tid + 128u] = acc2 * inv_l;
+    if (tid + 192u < pc.head_dim) q_sh[tid + 192u] = acc3 * inv_l;
+    if (tid + 256u < pc.head_dim) q_sh[tid + 256u] = acc4 * inv_l;
+    if (tid + 320u < pc.head_dim) q_sh[tid + 320u] = acc5 * inv_l;
+    if (tid + 384u < pc.head_dim) q_sh[tid + 384u] = acc6 * inv_l;
+    if (tid + 448u < pc.head_dim) q_sh[tid + 448u] = acc7 * inv_l;
+    barrier();
+
+    // Exact inverse orthonormal FWHT-32 (* 1/sqrt(32)) per 32-element block (2 blocks/iteration).
+    const float kInvSqrt32 = 0.17677669529663688;
+    uint half_wg = tid >> 5u;
+    uint e = tid & 31u;
+    for (uint b0 = 0u; b0 < n_blk; b0 += 2u) {
+        uint b = b0 + half_wg;
+        bool active = (b < n_blk);
+        uint blk_off = b << 5u;
+        uint idx = blk_off + e;
+        for (uint step = 1u; step < 32u; step <<= 1u) {
+            float vr = 0.0;
+            if (active) {
+                uint p = blk_off + (e ^ step);
+                float sg = ((e & step) != 0u) ? -1.0 : 1.0;
+                vr = sg * q_sh[idx] + q_sh[p];
+            }
+            barrier();
+            if (active) {
+                q_sh[idx] = vr;
+            }
+            barrier();
+        }
+        if (active) {
+            float ov = q_sh[idx] * kInvSqrt32;
+            if (pc.is_gated_q != 0u) {
+                float gv = q_gate[q_base + idx];
+                ov *= 1.0 / (1.0 + exp(clamp(-gv, -88.0, 88.0)));
+            }
+            o_vals[q_base + idx] = ov;
+        }
+        barrier();
+    }
+}

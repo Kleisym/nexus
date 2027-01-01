@@ -1,19 +1,22 @@
-"""NEXUS v57.0 HYPERBUS — Startup Hardware Bus Probe & Strict 4-Lane Partitioner.
+"""NEXUS v58.0 SUPERNOVA — Startup Hardware Bus Probe, 4-Lane Partitioner & Auto-Launch Profiler.
 
 Measures actual host RAM, sequential disk, and optional GPU RO-VRAM / D2D-VRAM /
 PCIe bandwidth via the native C-ABI probes, exposes honest roofline utilization
-calculations (`tok/s <= BW / active_bytes_per_token`), and partitions whole
-layers and dual-bus head/FFN slices across GDDR5_RESIDENT, DUAL_BUS_CONCURRENT,
-DDR4_HOST_LOCAL, and PCIE_ASYNC_PREFILL_DMA without partial-layer PCIe ping-pong.
+calculations (`tok/s <= BW / active_bytes_per_token`), partitions whole layers
+and dual-bus head/FFN slices across GDDR5_RESIDENT, DUAL_BUS_CONCURRENT,
+DDR4_HOST_LOCAL, and PCIE_ASYNC_PREFILL_DMA without partial-layer PCIe ping-pong,
+and computes `SupernovaAutoProfile` launch configurations across any checkpoint format.
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Mapping
 
 from .. import native_ffi
+from .._version import CODENAME, __version__
 
 HONEST_CEILING_NOTE = (
     "Software cannot widen physical DDR, PCIe, or NVMe lanes "
@@ -35,6 +38,20 @@ HONEST_PARTITION_NOTE = (
     "DDR4 concurrently row-split lm_head / FFN weighted by BW_gpu / (BW_gpu + BW_ram). "
     "Oversize layers stay in PCIE_ASYNC_PREFILL_DMA. Physical bus lanes cannot be widened."
 )
+
+HONEST_AUTO_PROFILE_NOTE = (
+    "honest_single_tok_ceiling_tok_s is the physical single-token roofline "
+    "(effective_local_bw_gbps * 1e9 / active_bytes_per_token). "
+    "projected_spec_tok_s_range is a speculative-verification multiplier estimate "
+    "(depends on acceptance rate), NOT physical DRAM/VRAM/PCIe wire widening."
+)
+
+_KV_MODE_BYTES_RATIO: dict[str, float] = {
+    "fp32": 1.0,
+    "q8": 0.25,
+    "k8v4": 0.1875,
+    "stream": 0.1875,
+}
 
 
 @dataclass
@@ -504,13 +521,431 @@ def probe_aggregate_buses(
     return agg
 
 
+@dataclass
+class SupernovaAutoProfile:
+    """Zero-config NEXUS v58.0 SUPERNOVA launch & memory/KV/MTP auto-profile."""
+
+    version: str = __version__
+    codename: str = CODENAME
+    format: str = "unknown"
+    structural_kind: str = "dense"
+    total_model_bytes: int = 0
+    num_layers: int = 0
+    hidden_dim: int = 0
+    vocab_size: int = 0
+    context_tokens: int = 4096
+    ram_budget_bytes: int = 0
+    vram_budget_bytes: int = 0
+    vram_layers: int = 0
+    ram_layers: int = 0
+    disk_layers: int = 0
+    bus_partition_plan: dict[str, Any] = field(default_factory=dict)
+    kv_mode: str = "fp32"
+    kv_stream_window_tokens: int = 4096
+    kv_estimated_bytes_fp32: int = 0
+    kv_estimated_bytes_selected: int = 0
+    kv_estimated_saved_bytes: int = 0
+    moe_vram_pool_mb: int = 0
+    mtp_max_k: int = 0
+    mtp_min_p: float = 0.5
+    active_bytes_per_token: int = 0
+    honest_single_tok_ceiling_tok_s: float = 0.0
+    projected_spec_tok_s_range: list[float] = field(default_factory=lambda: [0.0, 0.0])
+    spec_estimate_label: str = "speculative_multiplier_estimate_not_physical_wire_widening"
+    bus_profile: dict[str, Any] = field(default_factory=dict)
+    recommended_env: dict[str, str] = field(default_factory=dict)
+    honest_note: str = HONEST_AUTO_PROFILE_NOTE
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": str(self.version),
+            "codename": str(self.codename),
+            "format": str(self.format),
+            "structural_kind": str(self.structural_kind),
+            "total_model_bytes": int(self.total_model_bytes),
+            "num_layers": int(self.num_layers),
+            "hidden_dim": int(self.hidden_dim),
+            "vocab_size": int(self.vocab_size),
+            "context_tokens": int(self.context_tokens),
+            "ram_budget_bytes": int(self.ram_budget_bytes),
+            "vram_budget_bytes": int(self.vram_budget_bytes),
+            "vram_layers": int(self.vram_layers),
+            "ram_layers": int(self.ram_layers),
+            "disk_layers": int(self.disk_layers),
+            "bus_partition_plan": dict(self.bus_partition_plan),
+            "kv_mode": str(self.kv_mode),
+            "kv_stream_window_tokens": int(self.kv_stream_window_tokens),
+            "kv_estimated_bytes_fp32": int(self.kv_estimated_bytes_fp32),
+            "kv_estimated_bytes_selected": int(self.kv_estimated_bytes_selected),
+            "kv_estimated_saved_bytes": int(self.kv_estimated_saved_bytes),
+            "moe_vram_pool_mb": int(self.moe_vram_pool_mb),
+            "mtp_max_k": int(self.mtp_max_k),
+            "mtp_min_p": round(float(self.mtp_min_p), 3),
+            "active_bytes_per_token": int(self.active_bytes_per_token),
+            "honest_single_tok_ceiling_tok_s": round(float(self.honest_single_tok_ceiling_tok_s), 3),
+            "projected_spec_tok_s_range": [round(float(x), 3) for x in self.projected_spec_tok_s_range],
+            "spec_estimate_label": str(self.spec_estimate_label),
+            "bus_profile": dict(self.bus_profile),
+            "recommended_env": dict(self.recommended_env),
+            "honest_note": str(self.honest_note),
+        }
+
+
+def _coerce_manifest_dict(model_path_or_manifest: Any) -> dict[str, Any]:
+    """Extract normalized manifest fields from a dict, dataclass, or any checkpoint path."""
+    if isinstance(model_path_or_manifest, Mapping):
+        raw = dict(model_path_or_manifest)
+    elif dataclasses.is_dataclass(model_path_or_manifest) and not isinstance(model_path_or_manifest, type):
+        raw = (
+            dict(model_path_or_manifest.to_dict())
+            if callable(getattr(model_path_or_manifest, "to_dict", None))
+            else dict(dataclasses.asdict(model_path_or_manifest))
+        )
+    elif isinstance(model_path_or_manifest, (str, os.PathLike)):
+        from .universal_loader import inspect_model_any_format
+
+        inspected = inspect_model_any_format(model_path_or_manifest)
+        if hasattr(inspected, "to_dict") and callable(inspected.to_dict):
+            raw = dict(inspected.to_dict())
+        elif dataclasses.is_dataclass(inspected) and not isinstance(inspected, type):
+            raw = dict(dataclasses.asdict(inspected))
+        else:
+            raw = dict(inspected) if isinstance(inspected, Mapping) else {}
+    else:
+        raise TypeError(
+            "model_path_or_manifest must be a path, ModelManifest, or mapping"
+        )
+
+    arch_prof = raw.get("architecture_profile")
+    arch_d = dict(arch_prof) if isinstance(arch_prof, Mapping) else {}
+    total_bytes = int(
+        raw.get("total_model_bytes")
+        or raw.get("total_bytes")
+        or raw.get("file_size_bytes")
+        or raw.get("total_param_bytes")
+        or 0
+    )
+    num_layers = int(
+        raw.get("num_layers")
+        or raw.get("layers")
+        or arch_d.get("num_layers")
+        or 0
+    )
+    hidden_dim = int(raw.get("hidden_dim") or raw.get("hidden_size") or arch_d.get("hidden_dim") or 0)
+    vocab_size = int(raw.get("vocab_size") or arch_d.get("vocab_size") or 0)
+    num_heads = int(raw.get("num_heads") or raw.get("num_attention_heads") or arch_d.get("num_heads") or 0)
+    num_kv_heads = int(raw.get("num_kv_heads") or raw.get("num_key_value_heads") or arch_d.get("num_kv_heads") or 0)
+    head_dim = int(raw.get("head_dim") or arch_d.get("head_dim") or 0)
+    num_experts = int(raw.get("num_experts") or raw.get("num_local_experts") or arch_d.get("num_experts") or 0)
+    experts_per_tok = int(
+        raw.get("experts_per_token")
+        or raw.get("num_experts_per_tok")
+        or arch_d.get("experts_per_token")
+        or 0
+    )
+    has_moe = bool(
+        raw.get("has_moe")
+        or raw.get("has_quant_3d_moe")
+        or arch_d.get("has_moe")
+        or arch_d.get("has_quant_3d_moe")
+        or num_experts > 1
+        or "moe" in str(raw.get("structural_kind") or raw.get("architecture") or "").lower()
+    )
+    has_ssm = bool(
+        raw.get("has_ssm")
+        or arch_d.get("has_ssm")
+        or "ssm" in str(raw.get("structural_kind") or raw.get("architecture") or "").lower()
+        or "deltanet" in str(raw.get("structural_kind") or raw.get("architecture") or "").lower()
+    )
+    has_mtp = bool(
+        raw.get("has_mtp")
+        or raw.get("has_nextn")
+        or arch_d.get("has_mtp")
+        or arch_d.get("has_nextn")
+        or int(raw.get("mtp_layers", 0) or 0) > 0
+    )
+    lm_head_bytes = int(raw.get("lm_head_bytes") or 0)
+    if lm_head_bytes <= 0 and vocab_size > 0 and hidden_dim > 0:
+        est_bpw = float(raw.get("estimated_bpw") or 0.0)
+        if est_bpw <= 0.0 and total_bytes > 0 and num_layers > 0:
+            est_bpw = 6.5 if "gguf" in str(raw.get("format", "")).lower() else 16.0
+        bytes_per_elem = max(0.5, min(4.0, (est_bpw if est_bpw > 0.0 else 8.0) / 8.0))
+        lm_head_bytes = int(vocab_size * hidden_dim * bytes_per_elem)
+
+    fmt = str(raw.get("format") or "unknown").lower()
+    kind_parts: list[str] = []
+    explicit_kind = str(raw.get("structural_kind") or raw.get("family") or "").strip()
+    if has_ssm:
+        kind_parts.append("hybrid")
+    if has_moe:
+        kind_parts.append("moe")
+    if explicit_kind and explicit_kind.lower() not in ("unknown", "generic", ""):
+        struct_kind = explicit_kind
+    elif kind_parts:
+        struct_kind = " ".join(kind_parts)
+    else:
+        struct_kind = "dense" if num_layers > 0 else "generic"
+
+    return {
+        "format": fmt,
+        "structural_kind": struct_kind,
+        "total_model_bytes": max(0, total_bytes),
+        "num_layers": max(0, num_layers),
+        "hidden_dim": max(0, hidden_dim),
+        "vocab_size": max(0, vocab_size),
+        "num_heads": max(0, num_heads),
+        "num_kv_heads": max(0, num_kv_heads),
+        "head_dim": max(0, head_dim),
+        "num_experts": max(0, num_experts),
+        "experts_per_token": max(0, experts_per_tok),
+        "has_moe": has_moe,
+        "has_ssm": has_ssm,
+        "has_mtp": has_mtp,
+        "lm_head_bytes": max(0, lm_head_bytes),
+    }
+
+
+def _coerce_bus_profile_dict(bus_profile: Any) -> dict[str, Any]:
+    if bus_profile is None:
+        agg = probe_aggregate_buses(include_gpu=(os.environ.get("NEXUS_PROBE_OPENCL", "").strip() == "1"))
+        return agg.to_dict()
+    if hasattr(bus_profile, "to_dict") and callable(bus_profile.to_dict):
+        d = dict(bus_profile.to_dict())
+    elif isinstance(bus_profile, Mapping):
+        d = dict(bus_profile)
+    else:
+        raise TypeError("bus_profile must be AggregateBusProfile, HardwareBusProbe, mapping, or None")
+
+    ram_bw = float(d.get("ram_bw_gbps", 0.0) or 0.0)
+    ro_bw = float(d.get("gpu_ro_vram_gbps", 0.0) or 0.0)
+    d2d_bw = float(d.get("gpu_d2d_vram_gbps", 0.0) or 0.0)
+    vram_bw = float(d.get("gpu_vram_bw_gbps", 0.0) or 0.0)
+    pcie_bw = float(d.get("gpu_pcie_bw_gbps", 0.0) or 0.0)
+    disk_bw = float(d.get("disk_seq_bw_gbps", 0.0) or 0.0)
+    eff_gpu = ro_bw if ro_bw > 0.0 else (d2d_bw if d2d_bw > 0.0 else vram_bw)
+    d.setdefault("ram_bw_gbps", ram_bw)
+    d.setdefault("disk_seq_bw_gbps", disk_bw)
+    d.setdefault("gpu_ro_vram_gbps", ro_bw if ro_bw > 0.0 else eff_gpu)
+    d.setdefault("gpu_d2d_vram_gbps", d2d_bw if d2d_bw > 0.0 else eff_gpu)
+    d.setdefault("gpu_pcie_bw_gbps", pcie_bw)
+    d.setdefault("aggregate_local_bw_gbps", eff_gpu + ram_bw)
+    return d
+
+
+def compute_auto_launch_profile(
+    model_path_or_manifest: Any,
+    *,
+    ram_budget_bytes: int | None = None,
+    vram_budget_bytes: int | None = None,
+    bus_profile: Any = None,
+    context_tokens: int = 4096,
+) -> SupernovaAutoProfile:
+    """Compute a complete NEXUS v58.0 SUPERNOVA launch profile for any model format.
+
+    Accepts a filesystem path (`.gguf`, `.safetensors`, HF dir, `.onnx`, `.pt`/`.bin`,
+    `.nxls`, `.nxar`), a `ModelManifest`, or a manifest dictionary. Probes hardware
+    buses automatically when `bus_profile` is omitted (avoiding unintended GPU
+    context initialization unless `NEXUS_PROBE_OPENCL=1` is set).
+    """
+    m = _coerce_manifest_dict(model_path_or_manifest)
+    bp = _coerce_bus_profile_dict(bus_profile)
+
+    ctx = max(128, int(context_tokens))
+    mib = 1024 * 1024
+    if ram_budget_bytes is None:
+        try:
+            from .auto_tuner import _detect_available_ram_mb
+
+            avail_ram_b = int(max(256.0, float(_detect_available_ram_mb())) * 0.75 * mib)
+        except Exception:
+            avail_ram_b = 4 * 1024 * mib
+        eff_ram_b = avail_ram_b
+    else:
+        eff_ram_b = max(0, int(ram_budget_bytes))
+
+    if vram_budget_bytes is None:
+        eff_vram_b = max(0, int(bp.get("vram_budget_bytes") or bp.get("vram_total_bytes") or 0))
+    else:
+        eff_vram_b = max(0, int(vram_budget_bytes))
+
+    gpu_bw = float(bp.get("gpu_ro_vram_gbps") or bp.get("gpu_d2d_vram_gbps") or bp.get("gpu_vram_bw_gbps") or 0.0)
+    ram_bw = float(bp.get("ram_bw_gbps") or 0.0)
+    pcie_bw = float(bp.get("gpu_pcie_bw_gbps") or 0.0)
+    disk_bw = float(bp.get("disk_seq_bw_gbps") or 0.0)
+
+    total_b = int(m["total_model_bytes"])
+    n_layers = int(m["num_layers"])
+    hidden = int(m["hidden_dim"])
+    vocab = int(m["vocab_size"])
+    lm_head_b = min(total_b, int(m["lm_head_bytes"])) if total_b > 0 else int(m["lm_head_bytes"])
+    layer_pool_b = max(0, total_b - lm_head_b) if (total_b > lm_head_b and n_layers > 0) else total_b
+
+    # Reserve a modest KV/workspace slice before whole-layer GPU placement when VRAM is tight.
+    num_heads = int(m["num_heads"]) or (max(1, hidden // 128) if hidden >= 128 else 8)
+    num_kv_heads = int(m["num_kv_heads"]) or max(1, num_heads // 4)
+    head_dim = int(m["head_dim"]) or (max(32, hidden // max(1, num_heads)) if hidden >= 32 else 64)
+    eff_layers_kv = max(1, n_layers)
+    kv_per_tok_fp32 = 2 * eff_layers_kv * num_kv_heads * head_dim * 4
+    kv_fp32_b = kv_per_tok_fp32 * ctx if n_layers > 0 else 0
+
+    partition = compute_bus_partition_plan(
+        total_layer_bytes=layer_pool_b,
+        num_layers=n_layers,
+        vram_budget_bytes=eff_vram_b,
+        ram_budget_bytes=eff_ram_b,
+        gpu_ro_vram_gbps=gpu_bw,
+        ram_bw_gbps=ram_bw,
+        pcie_gbps=pcie_bw,
+        lm_head_bytes=lm_head_b,
+    )
+
+    spare_vram_b = max(0, eff_vram_b - partition.gddr5_resident_bytes - partition.dual_bus_gpu_bytes)
+    spare_ram_b = max(0, eff_ram_b - partition.ddr4_host_local_bytes - partition.dual_bus_ram_bytes)
+    kv_budget_b = spare_vram_b if (eff_vram_b > 0 and gpu_bw > 0.0) else spare_ram_b
+
+    if kv_fp32_b <= 0:
+        kv_mode = "fp32"
+        kv_window = ctx
+    elif eff_vram_b > 0 and gpu_bw > 0.0:
+        if kv_fp32_b <= max(128 * mib, int(kv_budget_b * 0.25)):
+            kv_mode = "fp32"
+            kv_window = ctx
+        elif int(kv_fp32_b * 0.25) <= max(128 * mib, int(kv_budget_b * 0.45)):
+            kv_mode = "q8"
+            kv_window = ctx
+        elif int(kv_fp32_b * 0.1875) <= max(128 * mib, int(kv_budget_b * 0.65)) and ctx < 32768:
+            kv_mode = "k8v4"
+            kv_window = ctx
+        else:
+            kv_mode = "stream"
+            fit_toks = max(512, int((max(64 * mib, kv_budget_b * 0.50)) // max(1, int(kv_per_tok_fp32 * 0.1875))))
+            kv_window = min(ctx, max(512, min(4096, (fit_toks // 256) * 256 or 512)))
+    else:
+        if kv_fp32_b <= min(512 * mib, max(64 * mib, int(kv_budget_b * 0.20))):
+            kv_mode = "fp32"
+            kv_window = ctx
+        elif int(kv_fp32_b * 0.25) <= max(128 * mib, int(kv_budget_b * 0.25)):
+            kv_mode = "q8"
+            kv_window = ctx
+        elif int(kv_fp32_b * 0.1875) <= max(128 * mib, int(kv_budget_b * 0.35)) and ctx < 32768:
+            kv_mode = "k8v4"
+            kv_window = ctx
+        else:
+            kv_mode = "stream"
+            kv_window = min(ctx, 2048)
+
+    ratio = _KV_MODE_BYTES_RATIO.get(kv_mode, 1.0)
+    kv_selected_b = int(round(kv_per_tok_fp32 * kv_window * ratio)) if n_layers > 0 else 0
+    kv_saved_b = max(0, kv_fp32_b - kv_selected_b)
+
+    moe_vram_pool_mb = 0
+    if m["has_moe"] and eff_vram_b > 0 and gpu_bw > 0.0:
+        avail_after_kv = max(0, spare_vram_b - (kv_selected_b if kv_mode != "stream" else min(kv_selected_b, spare_vram_b // 2)))
+        moe_vram_pool_mb = int((avail_after_kv * 0.50) // mib)
+
+    kind_low = str(m["structural_kind"]).lower()
+    is_non_lm = any(tag in kind_low for tag in ("embed", "rerank", "vision_only", "diffusion", "audio"))
+    all_local = partition.pcie_async_prefill_dma_layers == 0
+    if is_non_lm:
+        mtp_max_k = 0
+        mtp_min_p = 1.0
+    elif m["has_mtp"] and eff_vram_b > 0 and gpu_bw > 0.0 and all_local:
+        mtp_max_k = 5 if spare_vram_b >= 1536 * mib else 4
+        mtp_min_p = 0.45 if spare_vram_b >= 1536 * mib else 0.50
+    elif m["has_mtp"]:
+        mtp_max_k = 4 if all_local else 2
+        mtp_min_p = 0.55 if all_local else 0.65
+    elif eff_vram_b > 0 and gpu_bw > 0.0 and all_local:
+        mtp_max_k = 4
+        mtp_min_p = 0.50
+    elif all_local:
+        mtp_max_k = 3
+        mtp_min_p = 0.60
+    else:
+        mtp_max_k = 2
+        mtp_min_p = 0.65
+
+    if m["has_moe"] and m["num_experts"] > 1 and m["experts_per_token"] > 0:
+        active_frac = min(1.0, max(0.05, float(m["experts_per_token"]) / float(m["num_experts"])))
+        active_bytes = int(round(layer_pool_b * active_frac)) + lm_head_b
+    else:
+        active_bytes = total_b
+
+    if partition.pcie_async_prefill_dma_layers > 0 and disk_bw > 0.0 and total_b > 0:
+        local_frac = float(partition.gddr5_resident_bytes + partition.ddr4_host_local_bytes + partition.dual_bus_concurrent_bytes) / float(total_b)
+        local_frac = min(1.0, max(0.0, local_frac))
+        local_bw = max(1e-6, partition.honest_aggregate_roofline_gbps)
+        # Time-weighted harmonic mean of local bus + sequential storage reads
+        time_per_byte = (local_frac / (local_bw * 1e9)) + ((1.0 - local_frac) / (disk_bw * 1e9))
+        eff_bw_gbps = (1.0 / time_per_byte) / 1e9 if time_per_byte > 0.0 else disk_bw
+    else:
+        eff_bw_gbps = partition.honest_aggregate_roofline_gbps
+
+    if active_bytes > 0 and eff_bw_gbps > 0.0:
+        single_ceiling = (eff_bw_gbps * 1e9) / float(active_bytes)
+    else:
+        single_ceiling = 0.0
+
+    if single_ceiling > 0.0 and mtp_max_k > 0:
+        spec_low = round(single_ceiling * 1.15, 3)
+        spec_high = round(single_ceiling * min(2.8, 1.0 + 0.35 * float(mtp_max_k)), 3)
+        spec_range = [spec_low, spec_high]
+    else:
+        spec_range = [round(single_ceiling, 3), round(single_ceiling, 3)]
+
+    rec_env: dict[str, str] = {
+        "NEXUS_GPU_KV_MODE": kv_mode,
+        "NEXUS_GPU_KV_WINDOW": str(kv_window),
+        "NEXUS_MTP_MAX_K": str(mtp_max_k),
+        "NEXUS_MTP_MIN_P": f"{mtp_min_p:.2f}",
+        "NEXUS_BUS_PARTITION_ATOMIC": "1",
+        "NEXUS_MOE_VRAM_POOL_MB": str(moe_vram_pool_mb),
+        "NEXUS_DUAL_BUS_PARALLEL": "1" if partition.bus_partition_mode == 2 else "0",
+    }
+
+    return SupernovaAutoProfile(
+        version=__version__,
+        codename=CODENAME,
+        format=str(m["format"]),
+        structural_kind=str(m["structural_kind"]),
+        total_model_bytes=total_b,
+        num_layers=n_layers,
+        hidden_dim=hidden,
+        vocab_size=vocab,
+        context_tokens=ctx,
+        ram_budget_bytes=eff_ram_b,
+        vram_budget_bytes=eff_vram_b,
+        vram_layers=int(partition.gddr5_resident_layers),
+        ram_layers=int(partition.ddr4_host_local_layers),
+        disk_layers=int(partition.pcie_async_prefill_dma_layers),
+        bus_partition_plan=partition.to_dict(),
+        kv_mode=kv_mode,
+        kv_stream_window_tokens=int(kv_window),
+        kv_estimated_bytes_fp32=int(kv_fp32_b),
+        kv_estimated_bytes_selected=int(kv_selected_b),
+        kv_estimated_saved_bytes=int(kv_saved_b),
+        moe_vram_pool_mb=int(moe_vram_pool_mb),
+        mtp_max_k=int(mtp_max_k),
+        mtp_min_p=float(mtp_min_p),
+        active_bytes_per_token=int(active_bytes),
+        honest_single_tok_ceiling_tok_s=float(single_ceiling),
+        projected_spec_tok_s_range=spec_range,
+        bus_profile=bp,
+        recommended_env=rec_env,
+        honest_note=HONEST_AUTO_PROFILE_NOTE,
+    )
+
+
 __all__ = [
     "AggregateBusProfile",
     "BusPartitionPlan",
     "HONEST_AGGREGATE_NOTE",
+    "HONEST_AUTO_PROFILE_NOTE",
     "HONEST_CEILING_NOTE",
     "HONEST_PARTITION_NOTE",
     "HardwareBusProbe",
+    "SupernovaAutoProfile",
+    "compute_auto_launch_profile",
     "compute_bus_partition_plan",
     "compute_bus_utilization_pct",
     "compute_ro_bus_utilization_pct",

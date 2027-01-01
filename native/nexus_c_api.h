@@ -4908,6 +4908,86 @@ NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v6(
 
 #endif /* NEXUS_V57_HYPERBUS_ABI_DEFINED */
 
+/* ============================================================================
+ * NEXUS v58.0 SUPERNOVA ABI — Full-Block NextN/MTP Multi-Step Chain,
+ * GPU Compressed/Streaming KV Modes, Concurrent Dual-Bus MoE & Persistent
+ * Worker Telemetry
+ * ============================================================================ */
+#ifndef NEXUS_V58_SUPERNOVA_ABI_DEFINED
+#define NEXUS_V58_SUPERNOVA_ABI_DEFINED 1
+
+typedef struct NexusStreamGpuHooksV5 {
+    int32_t (*set_resident_mtp_block)(
+        void* ctx,
+        uint64_t sid,
+        const float* enorm_f32,
+        const float* hnorm_f32,
+        const float* shared_head_norm_f32,
+        uint64_t tid_eh_proj,
+        uint64_t tid_lm_head,
+        uint32_t hidden_dim,
+        uint32_t concat_order,
+        const NexusGpuResidentLayerDescC* mtp_blk_or_null);
+    int32_t (*sync_mtp_kv_gpu)(
+        void* ctx,
+        uint64_t sid,
+        const float* tok_embs_f32,
+        uint32_t count,
+        uint32_t start_pos,
+        uint32_t h_offset);
+    int32_t (*propose_mtp_chain_gpu)(
+        void* ctx,
+        uint64_t sid,
+        const float* first_tok_emb_f32,
+        uint32_t pos,
+        uint32_t max_k,
+        float min_prob,
+        int32_t (*embed_lookup_cb)(void* cb_ctx, int32_t tok_id, float* out_emb_f32),
+        void* embed_cb_ctx,
+        int32_t* out_ids,
+        float* out_probs,
+        uint32_t* out_k);
+    int32_t (*set_resident_kv_mode)(
+        void* ctx,
+        uint64_t sid,
+        uint32_t kv_mode,
+        uint32_t stream_window_tokens);
+} NexusStreamGpuHooksV5;
+
+typedef struct NexusStreamGpuStatsV7 {
+    NexusStreamGpuStatsV6 v6;                 /* 368 B exact prefix */
+    /* v58.0 SUPERNOVA additions (11 x uint64_t = 88 B, total 456 B) */
+    uint64_t mtp_full_block_loaded;
+    uint64_t mtp_chain_proposals;
+    uint64_t mtp_chain_accepted;
+    uint64_t mtp_early_stops_conf;
+    uint64_t kv_gpu_mode;
+    uint64_t kv_vram_saved_bytes;
+    uint64_t kv_stream_prefetch_pages;
+    uint64_t moe_dual_bus_parallel_calls;
+    uint64_t moe_lookahead_prefetch_hits;
+    uint64_t dual_bus_pool_dispatches;
+    uint64_t effective_bus_multiplier_x100;
+} NexusStreamGpuStatsV7;
+
+#if defined(__cplusplus)
+static_assert(sizeof(NexusStreamGpuStatsV7) == 368 + 11 * 8, "NexusStreamGpuStatsV7 ABI size mismatch");
+#endif
+
+NEXUS_API int32_t nexus_streaming_runtime_attach_gpu_v5(
+    NexusStreamingRuntime* rt,
+    const NexusStreamGpuHooks* base_hooks,
+    const NexusStreamGpuHooksV2* v2_hooks,
+    const NexusStreamGpuHooksV3* v3_hooks,
+    const NexusStreamGpuHooksV4* v4_hooks,
+    const NexusStreamGpuHooksV5* v5_hooks);
+
+NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v7(
+    const NexusStreamingRuntime* rt,
+    NexusStreamGpuStatsV7* out_stats);
+
+#endif /* NEXUS_V58_SUPERNOVA_ABI_DEFINED */
+
 #ifdef __cplusplus
 }
 #endif

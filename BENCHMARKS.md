@@ -1,8 +1,9 @@
-# NEXUS v57.0 HYPERBUS + Nexter v6.0 OMEGA — Benchmarks
+# NEXUS v58.0 SUPERNOVA + Nexter v6.0 OMEGA — Benchmarks
 
 > [!NOTE]
 > **Zero fabricated, slept, or interpolated numbers.**
-> - **v57.0 HYPERBUS (`57.0.0`, standalone `disk_context` at `48.0.0`)** verified artifacts: [`bench/results/v57_universal.json`](bench/results/v57_universal.json) (`6/6` `ok`, `b53`–`b58`, `199.292 s`, `20/20` proofs, `bit_flips=0`, `zero_sleep=true`, `57` OpenCL parts) and [`bench/results/v57_real_models.json`](bench/results/v57_real_models.json) (`7/7` anonymized real-checkpoint configs `status: "ok"`, `finite_logits=true`, `guard_ok=true`, `instant_recall_exact_parity=true`, zero brand/path strings).
+> - **v58.0 SUPERNOVA (`58.0.0`, standalone `disk_context` at `48.0.0`)** verified artifacts: [`bench/results/v58_universal.json`](bench/results/v58_universal.json) (`6/6` `ok`, `b59`–`b64`, `165.296 s`, `21/21` proofs, `bit_flips=0`, `zero_sleep=true`, `60` OpenCL parts) and [`bench/results/v58_real_models.json`](bench/results/v58_real_models.json) (`7/7` anonymized real-checkpoint configs `status: "ok"`, `finite_logits=true`, `guard_ok=true`, `instant_recall_exact_parity=true`, zero brand/path strings).
+> - **Historical v57.0 HYPERBUS (`57.0.0`, standalone `disk_context` at `48.0.0`)** verified artifacts: [`bench/results/v57_universal.json`](bench/results/v57_universal.json) (`6/6` `ok`, `b53`–`b58`, `199.292 s`, `20/20` proofs, `bit_flips=0`, `zero_sleep=true`, `57` OpenCL parts) and [`bench/results/v57_real_models.json`](bench/results/v57_real_models.json) (`7/7` anonymized real-checkpoint configs `status: "ok"`, `finite_logits=true`, `guard_ok=true`, `instant_recall_exact_parity=true`, zero brand/path strings).
 > - **Historical v56.0 OLYMPUS (`56.0.0`)** verified artifacts: [`bench/results/v56_universal.json`](bench/results/v56_universal.json) (`6/6` `ok`, `b47`–`b52`, `230.36 s`, `19/19` proofs, `bit_flips=0`, `zero_sleep=true`, `53` OpenCL parts) and [`bench/results/v56_real_models.json`](bench/results/v56_real_models.json) (`7/7` configs `status: "ok"`).
 > - **Historical v55.0 TITAN (`55.0.0`)** verified artifacts: [`bench/results/v55_universal.json`](bench/results/v55_universal.json) (`6/6` `ok`, `b41`–`b46`, `144.865 s`, `18/18` proofs, `bit_flips=0`, `zero_sleep=true`, `50` OpenCL parts) and [`bench/results/v55_real_models.json`](bench/results/v55_real_models.json) (`7/7` configs `status: "ok"`).
 > - **Historical v54.0 AETHER (`54.0.0`)** verified artifacts: [`bench/results/v54_aether.json`](bench/results/v54_aether.json) (`8/8` `ok`, `b33`–`b40`, `177.719 s`, `17/17` proofs, `bit_flips=0`, `zero_sleep=true`, `47` OpenCL parts) and [`bench/results/v54_real_models.json`](bench/results/v54_real_models.json) (`4/4` anonymized real checkpoints, `7/7` configs `status: "ok"`, `finite_logits=true`, `guard_ok=true`, zero brand/path strings).
@@ -29,6 +30,63 @@ NEXUS explicitly distinguishes **bit-exact** modes from **lossy quantized / appr
   - `elastic_hypervisor_q4x4` (`Q4_0_4X4` wave vs FP32 ref, `v50_apex.json` `bench_15` M): **`kl_divergence = 2.949e-05`** (`2.9491193648115107e-05`, `exact_match_rate = 1.0`).
   - `nxq2_e8` (`ElasticModelHypervisor` slab vs FP32 ref, `v50_apex.json` `bench_19` Y4): **`kl_divergence = 2.280e-06`** (`2.279898180491807e-06`, `exact_match_rate = 1.0`; `nxq_mix` slab measured `0.0`).
   - Parseval quantized KV (`v50_apex.json` `bench_18` V / `bench_19` Y2): `nxq4_parseval` `attn_cos=0.995958` (`7.111×` BW), `nxq2_parseval` `attn_cos=0.956263` (`12.8×` BW), `nxq2_e8_parseval` `attn_cos=0.962726` (`12.8×` BW), `disk_context` `nxq2_e8_kv` `attn_cos=0.953464` vs `nxq2_kv` `0.945739` (`nxq4_kv` `0.99638`).
+
+---
+
+## v58.0 SUPERNOVA (`58.0.0`)
+
+### How to Reproduce (`v58.0 SUPERNOVA`)
+
+```bash
+nexus auto-profile <model_path>
+nexus launch <model_path>
+nexus bus-probe
+python bench/bench_universal_v58.py --out bench/results/v58_universal.json --anonymize
+python bench/bench_real_models.py --model <path> --gpu on --vram-mb 6656 --max-tokens 32 --anonymize --out <out.json>
+python -m nexus.cli refutation --seed 46 --format table   # 21-Proof Lab (v58.0 SUPERNOVA)
+pytest -v bench/test_universal_suite.py                  # 248 tests
+python -m disk_context verify                            # 29/29 checks (disk_context 48.0.0)
+python scripts/resource_limiter.py self-test             # 11/11 checks
+```
+
+### `v58_universal.json` — Feature & Kernel Verification Matrix (L1/L2/L3)
+
+> Verbatim from [`bench/results/v58_universal.json`](bench/results/v58_universal.json) (`version="58.0.0"`, `codename="SUPERNOVA"`, `all_passed=true`, `summary=6/6 ok`, `num_proofs=21`, `zero_sleep=true`, `elapsed_s=165.296`, `60` OpenCL parts, `27`-shader Vulkan parity `OFF` default). Native & Python verification: `nexus_runtime_test` **`42/42` (`1192/1192`)**, `nexus-worker` **`160/160` (`0 B` spill across all kernels)**, **`248`** pytest tests, **`29/29`** `disk_context` (`48.0.0`), **`11/11`** `resource_limiter`.
+
+| Suite | Key Metric(s) | Fidelity / Spill / Integrity | Status |
+|---|---|---|---|
+| `b59_supernova_auto_profile_and_q6k_shuffle_free` (L1/L3) | `stats_v7_sizeof=456`, `hooks_v5_present=true`, `attach_v5_export_present=true`, `get_stats_v7_export_present=true`, `test37_present=true`, `test38_present=true`, `elapsed_ms=2586.17` | `auto_profile_keys=30`, `runtime_test_ok=true` | `ok` |
+| `b60_opencl_v58_part58_60_and_zero_spill` (L1/L3) | `4096×12288` SoA M=1: **`q4k_soa=98.72`** (`aos=82.36`, `8r=80.7`, **`+22.3%`** vs `8r`), **`q6k_soa=170.3`** (`aos=135.16`, `8r=133.37`, **`+27.7%`** vs `8r`), **`iq4xs_soa=151.48`** (`aos=100.96`, `8r=104.31`, **`+45.2%`** vs `8r`); `4096×2048 M=13`: `q4k=19.1` (`aos=12.16`), **`q6k=24.97`** (`aos=10.09`, **`2.47×`**), `iq4xs=19.93` (`aos=11.29`); `M=64`: `q4k=11.29`, `q6k=14.21`, `iq4xs=10.46`; `elapsed_ms=30352.94` | `returncode=0`, `result_pass=true`, `fail_count=0`, `non_zero_spill=0`, `all_spill_zero=true`, `vram_after_zero=true`, all `4/4` `[PASS] opencl_v58_*` markers | `ok` |
+| `b61_full_block_mtp_and_prompt_lookup_kl0` (L2/L3) | `mtp_full_block_loaded=1`, `cpu_mtp_chain_proposals=10`, `gpu_mtp_chain_proposals=10`, `gpu_mtp_chain_accepted=6`, `mtp_early_stops_conf=4`, `sync_mtp_kv_calls=4`, **`mtp_effective_bus_multiplier_x100=240`**, `pl_verify_waves=4`, `pl_draft_accepted=19`, **`pl_effective_bus_multiplier_x100=600`** | `bit_flips=0`, `kl_divergence=0.0`, `vram_leak_bytes=0` | `ok` |
+| `b62_kv_q8_k8v4_rot_and_streaming_savings` (L1/L3) | `fp32_kv_bytes=65536`; saved: `fp32=0`, `q8=49152` (`75%`), `k8v4=53248` (`81.25%`), `stream=49152` (`kv_stream_prefetch_pages=1`) | `k8v4_payload_ratio_x=5.3333`, `k8v4_k_cosine_sim=0.999985`, `k8v4_v_cosine_sim=0.995658` | `ok` |
+| `b63_concurrent_dual_bus_moe_and_api_auto_profile` (L2/L3) | `moe_split` & `moe_fused`: `vram_moe_hits=18`, `moe_dual_bus_parallel_calls=14`, `dual_bus_pool_dispatches=14`, `moe_lookahead_prefetch_hits=3`, `ram_t0=300032 → ram_t1=103424`; `/v1/nexus/auto-profile=200`, `/v1/nexus/bus-probe=200` (`58.0.0`/`SUPERNOVA`), `/v1/nexus/stats=200` (`gpu_stats_v7`), `/metrics=200` (`6` v58 metrics) | `rel_err=2.119e-07 / 1.788e-07`, `vram_leak_bytes=0`, `studio_inner_html_present=false`, `studio_external_cdn_count=0`, `studio_card21_present=true` | `ok` |
+| `b64_refutation_21_proofs_and_zero_sleep` (L2/L3) | `num_proofs=21` (incl. Proof #21 `supernova_full_block_mtp_bus_multiplier_k8v4_and_dual_bus_moe`), `total_ms=128994.437` | `all_passed=true`, `zero_sleep_bench={verified: true, functions_checked: 23}`, `zero_sleep_refutation={verified: true, functions_checked: 62}` | `ok` |
+
+### `v57 → v58` Real-Model Progression (`v58_real_models.json`, L4, `--anonymize`, Default Flags)
+
+> Hardware: `x86_64-AVX2+FMA` (`6` threads, MT RO DDR4 **`32.096 GB/s`**) + OpenCL 2.0 discrete GPU (`8 GiB` VRAM, nominal `256 GB/s` GDDR5, measured RO-VRAM **`162.8619 GB/s`**, D2D copy **`155.0933 GB/s`**, PCIe H2D `5.5983 GB/s`, **aggregate local multi-bus ceiling `194.958 GB/s`** = `162.862 + 32.096`). Default flags used with **no** `NEXUS_MTP_*` / `NEXUS_GPU_KV_MODE` overrides (`ORDER=0 [e,h]`, `MAX_K=2`, `MIN_P=0.35`).
+> - **Honest physics & timing disclosure:** Software **cannot** widen physical DDR/GDDR5/PCIe/SATA traces (`M=1` single-token decode obeys `tok/s <= BW / active_bytes_per_token`). `effective_bus_multiplier_x` (`2.46×` GPU / `2.67×` CPU on `9.2B`) and `effective_bus_gbps_with_spec` (**`247.970 GB/s`** on `9.2B` GPU) come from **`KL == 0.0` speculative acceptance multiplication** across `M=K+1` verify passes, NOT raw single-token wire speed. Also, `v58` measures decode using an independent warm `generate_wave(1)` timer (`decode_timing_mode="warm_wave_delta"`) rather than subtracting cold first-launch `ttft_ms` from `total_gen_ms` as in `v57`; this explains why raw `9.2B` GPU `decode_tok_s` (`19.412`) reads lower than `v57` (`23.161`) even though `e2e_tok_s` surged **`+49.8%` (`11.347 → 17.003`)**. Checkpoint storage volume is a **SATA HDD (~140 MB/s seq)**.
+> - **External Vulkan reference (same hardware):** `4.6B`: `tg=19.618 / p64=156.156` (v58 GPU V5 **`32.971 / 380.111`** is **`1.68×` TG / `2.43×` `M=64`**); `9.2B`: `tg=16.859 / p64=75.373` (v58 GPU V5 **`19.412 / 109.172`** is **`1.15×` TG / `1.45×` `M=64`**).
+
+| Run ID | `v57.0` PP / TG / E2E (`tok/s`) | `v58.0` PP / TG / E2E (`tok/s`) | `e2e` Δ (`v58 / v57`) | `M=64` (`v57 → v58`) | `eff_gbps` / `spec_gbps` | MTP / Bus Telemetry |
+|---|---|---|---|---:|---|---|
+| `1.5B_bf16_st_cpu_512m` | `0.612 / 2.900 / 2.900` | **`0.626 / 3.355 / 3.355`** | **`+15.7%`** | n/a | n/a (streamed) | `ram_peak=447.0 / 512.0 MiB`, `waves=14/16`, `mult=1.14×` |
+| `1.5B_bf16_st_gpu_auto` | `141.699 / 36.296 / 29.650` | `137.957 / 33.266 / 28.965` | `-2.3%` (`warm_wave_delta`) | `410.288 →` **`414.441`** | `102.697` / `117.075` | `gc=15`, `4,254,152 B` logits saved, Recall `1.94×` |
+| `4.6B_swa_ple_gguf_cpu` | `4.294 / 9.156 / 9.156` | **`58.616 / 11.167 / 10.224`** | **`+11.7%`** (`TG +22.0%`) | `58.384 →` **`71.221`** | n/a (excl. `1.93 GB` FP8) | `Q6_K` shuffle-free 4R, `Recall=4.21×`, `waves=14/16` |
+| `4.6B_swa_ple_gguf_gpu_auto` | `54.390 / 33.133 / 22.163` | **`136.841`** `/ 32.971 /` **`29.094`** | **`+31.3%`** (`PP 2.52×`) | `350.022 →` **`380.111`** | `46.35` / `52.839` | `gc=15`, `ple_fused=15`, `soa=1`, `7,339,976 B` saved, vs Vulkan **`1.68×` TG / `2.43×` `M=64`** |
+| `9.2B_deltanet_gguf_cpu` | `2.040 / 29.562* / 2.314` | **`21.742 / 4.918 / 4.386`** | **`+89.5%` (`1.90×`!)** | `31.331 →` **`33.855`** | n/a | **`mtp=8/8 (100%!)`**, **`waves=6/16`**, **`mult=2.67×`** |
+| `9.2B_deltanet_gguf_gpu_auto` | `18.076 / 23.161 / 11.347` | **`45.605`** `/ 19.412* /` **`17.003`** | **`+49.8%` (`1.50×`!)** | `95.184 →` **`109.172`** | `100.801` / **`247.97`** | **`mtp=18/22 (81.8%!)`**, `es=2`, **`waves=13/32`**, **`mult=2.46×`**, `soa=257`, **`33,771,248 B` saved**, vs Vulkan **`1.15×` TG / `1.45×` `M=64`** |
+| `9.2B_deltanet_gguf_multibus_6g_2g` | `2.123 / 3.210 / 3.210` | **`26.496 / 3.948 / 3.534`** | **`+10.1%`** (`TG +23.0%`) | n/a | `8.478` / `9.665` | `gc=16`, `pp_prev=124`, `db_split=8`, `arg_saved=416,704 B`, `16.83 GB` PCIe avoided, `soa=125` |
+
+### NEXUS v58.0 SUPERNOVA vs Strata vs External Vulkan
+
+| Dimension | NEXUS v58.0 SUPERNOVA | Strata (`Niko1221/Strata`) | External Vulkan Reference |
+|---|---|---|---|
+| **Model/architecture scope** | Universal (dense, hybrid DeltaNet-SSM, SWA+PLE, MoE, VLM; `.safetensors`/`.gguf`/`.pt`/`.onnx`/`.npz`) | MoE-centric (`Qwen3.8-Flash-Next`) | GGUF transformer/hybrid |
+| **GPU KV compression & streaming** | `FP32`, `Q8_0` (`75%`), `K8V4_ROT` FWHT-32 (`81.25%`, `5.3333×`), `HOST_RAM_STREAMING` + `disk_context` (`48.0.0`) | `int8`/`q4_0`/`k8v4` Hadamard + `--kv-streaming` | Standard KV cache |
+| **Bus-wall multiplier (`KL == 0.0`)** | Full-block native `NextN`/`MTP` (`2.46×` GPU / `2.67×` CPU) + adaptive Prompt-Lookup (`K<=5`) | `--mtp` + prompt-lookup | Optional external draft |
+| **Multi-bus MoE & memory** | Disjoint RAM/VRAM ownership + persistent `DualBusWorker` + lookahead prefetch + `4`-lane atomic partitioner | `mmap`/`resident-budget` + `STRATA_DISJOINT_ADAPT` + `STRATA_KV_PREFETCH` | Layer offload |
+| **`4.6B` / `9.2B` GPU real-model** | **`32.971 / 380.111`** and **`19.412 / 109.172`** (`e2e=17.003`, `247.97 GB/s` spec) | n/a | `19.618 / 156.156` and `16.859 / 75.373` |
 
 ---
 

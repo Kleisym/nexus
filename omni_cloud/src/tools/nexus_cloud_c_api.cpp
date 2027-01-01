@@ -7534,3 +7534,86 @@ NEXUS_CLOUD_API uint64_t nexus_cloud_get_kquant_soa_count(void* ctx) {
     if (!ocl || !ocl->is_ready()) return 0ull;
     return ocl->get_kquant_soa_count();
 }
+
+// v58.0 SUPERNOVA exports
+NEXUS_CLOUD_API int32_t nexus_cloud_set_resident_mtp_block(
+    void* handle,
+    uint64_t sid,
+    const float* enorm_f32,
+    const float* hnorm_f32,
+    const float* shared_head_norm_f32,
+    uint64_t tid_eh_proj,
+    uint64_t tid_lm_head,
+    uint32_t hidden_dim,
+    uint32_t concat_order,
+    const NexusGpuResidentLayerDescC* mtp_blk_desc_or_null
+) {
+    if (!handle || sid == 0ull || !enorm_f32 || !hnorm_f32 || !shared_head_norm_f32 ||
+        tid_eh_proj == 0ull || tid_lm_head == 0ull || hidden_dim == 0u) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    return ocl->set_resident_mtp_block(sid, enorm_f32, hnorm_f32, shared_head_norm_f32,
+                                       tid_eh_proj, tid_lm_head, hidden_dim,
+                                       concat_order, mtp_blk_desc_or_null, &h->last_error) ? 1 : 0;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_sync_mtp_kv_gpu(
+    void* handle,
+    uint64_t sid,
+    const float* tok_embs_f32,
+    uint32_t count,
+    uint32_t start_pos,
+    uint32_t h_offset
+) {
+    if (!handle || sid == 0ull || (!tok_embs_f32 && count > 0u)) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    if (!ocl->sync_mtp_kv_gpu(sid, tok_embs_f32, count, start_pos, h_offset, &h->last_error)) return 0;
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls++;
+    return 1;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_propose_mtp_chain_gpu(
+    void* handle,
+    uint64_t sid,
+    const float* first_tok_emb_f32,
+    uint32_t pos,
+    uint32_t max_k,
+    float min_prob,
+    int32_t (*embed_lookup_cb)(void* cb_ctx, int32_t tok_id, float* out_emb_f32),
+    void* embed_cb_ctx,
+    int32_t* out_ids,
+    float* out_probs,
+    uint32_t* out_k
+) {
+    if (!handle || sid == 0ull || !first_tok_emb_f32 || !out_ids || !out_probs || !out_k || max_k == 0u) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    if (!ocl->propose_mtp_chain_gpu(sid, first_tok_emb_f32, pos, max_k, min_prob,
+                                    embed_lookup_cb, embed_cb_ctx,
+                                    out_ids, out_probs, out_k, &h->last_error)) return 0;
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls++;
+    return 1;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_set_resident_kv_mode(
+    void* handle,
+    uint64_t sid,
+    uint32_t kv_mode,
+    uint32_t stream_window_tokens
+) {
+    if (!handle || sid == 0ull) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    return ocl->set_resident_kv_mode(sid, kv_mode, stream_window_tokens, &h->last_error) ? 1 : 0;
+}

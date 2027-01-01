@@ -781,6 +781,44 @@ public:
                          std::string* err_out = nullptr);
     uint64_t get_kquant_soa_count() const;
 
+    // v58.0 SUPERNOVA: Full-block GPU-resident multi-step NextN/MTP + compressed KV & host-RAM streaming.
+    bool set_resident_mtp_block(uint64_t session_id,
+                                const float* enorm_f32,
+                                const float* hnorm_f32,
+                                const float* shared_head_norm_f32,
+                                uint64_t tid_eh_proj,
+                                uint64_t tid_lm_head,
+                                uint32_t hidden_dim,
+                                uint32_t concat_order,
+                                const NexusGpuResidentLayerDescC* mtp_blk_or_null,
+                                std::string* err_out = nullptr);
+    bool sync_mtp_kv_gpu(uint64_t session_id,
+                         const float* tok_embs_f32,
+                         uint32_t count,
+                         uint32_t start_pos,
+                         uint32_t h_offset,
+                         std::string* err_out = nullptr);
+    // `embed_lookup_cb` returns non-zero on success, 0 to stop chain early.
+    bool propose_mtp_chain_gpu(uint64_t session_id,
+                               const float* first_tok_emb_f32,
+                               uint32_t pos,
+                               uint32_t max_k,
+                               float min_prob,
+                               int32_t (*embed_lookup_cb)(void* cb_ctx, int32_t tok_id, float* out_emb_f32),
+                               void* embed_cb_ctx,
+                               int32_t* out_ids,
+                               float* out_probs,
+                               uint32_t* out_k,
+                               std::string* err_out = nullptr);
+    // `kv_mode`: 0=FP32, 1=Q8_0, 2=K8V4_ROT (FWHT-32 V4), 3=HOST_RAM_STREAMING (DMA-prefetched ring).
+    bool set_resident_kv_mode(uint64_t session_id,
+                              uint32_t kv_mode,
+                              uint32_t stream_window_tokens,
+                              std::string* err_out = nullptr);
+    bool get_resident_kv_stats(uint64_t session_id,
+                               uint64_t* out_vram_saved_bytes,
+                               uint64_t* out_stream_prefetch_pages) const noexcept;
+
     void flush() noexcept override;
     void finish() noexcept override;
 

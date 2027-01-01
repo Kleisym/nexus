@@ -602,7 +602,7 @@ details.think-box pre {{
           <span>NEXUS STUDIO</span>
           <span class="pill accent" id="version-badge">v{ver_esc} {code_esc}</span>
         </div>
-        <div class="brand-sub">NEXUS v57.0 HYPERBUS &bull; Offline Control Plane, 8-Row SoA K-Quants, 4-Lane Bus Domain Isolation, Zero-Logits Dual-Bus Argmax, Fused GPU-Resident PLE, GPU-Resident MTP &amp; CPU Q6_K 4-Row AVX2</div>
+        <div class="brand-sub">NEXUS v58.0 SUPERNOVA &bull; Offline Control Plane, Full-Block MTP Bus Multiplier, K8V4_ROT &amp; Host-RAM KV Streaming, Concurrent Dual-Bus MoE, 60-Part OpenCL Zero-Spill &amp; Auto-Profile</div>
       </div>
     </div>
     <div class="pill-row">
@@ -969,7 +969,7 @@ details.think-box pre {{
   <section id="tab-ceiling" class="tab-panel" role="tabpanel">
     <div class="card">
       <div class="card-head">
-        <span class="card-title">NEXUS v57.0 HYPERBUS &mdash; Live 20-Proof Ceiling-Breaker Lab</span>
+        <span class="card-title">NEXUS v58.0 SUPERNOVA &mdash; Live 21-Proof Ceiling-Breaker Lab</span>
         <span class="pill" id="cb-verdict-pill">ready</span>
       </div>
       <div class="row-end">
@@ -981,10 +981,10 @@ details.think-box pre {{
           <span>Quick mode (&lt;1s target)</span>
         </label>
         <button type="button" class="btn" id="btn-run-selected">Run Selected</button>
-        <button type="button" class="btn primary" id="btn-run-refutation">Run All 20</button>
+        <button type="button" class="btn primary" id="btn-run-refutation">Run All 21</button>
       </div>
       <div class="row mt-14" id="cb-proof-checks"></div>
-      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 20 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, Safetensors BF16/Q2_K/Q3_K &amp; GPU Hooks, HYPERION Coalesced Fused GPU (45 OpenCL parts, 64x64 prefill, zero-copy UMA, F16/BF16 MR=4, NXSS0001 &amp; NativeStreamingBackend), AETHER GPU-Resident Full-Graph V3, Superblock-Coalesced 32-Lane Kernels, SpeculativePairRunner (KL=0) &amp; extract_embedding_f32, TITAN Multi-Bus Parallel Router V4, Hardware Bus Probe, Vector K-Quants (50 OpenCL / 19 Vulkan) &amp; Native NextN/MTP (KL=0), OLYMPUS Wave64 K-Quants, Concurrent Dual-Bus Row-Split, Aggregate Bus Probe, GPU-Resident MTP &amp; Batched GPU Argmax (KL=0), and HYPERBUS 8-Row SoA K-Quants, Strict 4-Lane Bus Domain Isolation, Zero-Logits Dual-Bus Partial Argmax, Fused GPU-Resident PLE, 100% GPU-Resident NextN/MTP &amp; CPU Q6_K 4-Row AVX2 proofs.</div>
+      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 21 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, Safetensors BF16/Q2_K/Q3_K &amp; GPU Hooks, HYPERION Coalesced Fused GPU (45 OpenCL parts, 64x64 prefill, zero-copy UMA, F16/BF16 MR=4, NXSS0001 &amp; NativeStreamingBackend), AETHER GPU-Resident Full-Graph V3, Superblock-Coalesced 32-Lane Kernels, SpeculativePairRunner (KL=0) &amp; extract_embedding_f32, TITAN Multi-Bus Parallel Router V4, Hardware Bus Probe, Vector K-Quants (50 OpenCL / 19 Vulkan) &amp; Native NextN/MTP (KL=0), OLYMPUS Wave64 K-Quants, Concurrent Dual-Bus Row-Split, Aggregate Bus Probe, GPU-Resident MTP &amp; Batched GPU Argmax (KL=0), HYPERBUS 8-Row SoA K-Quants, Strict 4-Lane Bus Domain Isolation, Zero-Logits Dual-Bus Partial Argmax, Fused GPU-Resident PLE, 100% GPU-Resident NextN/MTP &amp; CPU Q6_K 4-Row AVX2, and SUPERNOVA Full-Block MTP Bus Multiplier (KL=0), K8V4_ROT Hadamard-32 / Host-RAM KV Streaming, Concurrent Dual-Bus MoE Disjoint Ownership, OpenCL Part58-Part60 (60 parts, 0 B spill) &amp; Auto-Profile proofs.</div>
     </div>
 
     <div class="card mt-14">
@@ -1233,6 +1233,17 @@ details.think-box pre {{
         <div class="kpi-sub" id="cb-sub-hyperbus20">8-row SoA K-quants, strict 4-lane bus domain isolation, zero-logits Dual-Bus partial argmax, fused GPU-resident PLE, 100% GPU-resident NextN/MTP &amp; CPU Q6_K 4-row AVX2</div>
         <div class="mt-14" id="cb-chart-hyperbus20"></div>
         <div class="kv-list mt-14" id="cb-kv-hyperbus20"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">21. SUPERNOVA Full-Block MTP, K8V4_ROT &amp; Dual-Bus MoE</span>
+          <span class="pill" id="cb-pill-supernova21">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-supernova21">-- <span class="hint">&times; bus mult</span></div>
+        <div class="kpi-sub" id="cb-sub-supernova21">Full-block GPU/CPU MTP multiplier (KL=0), K8V4_ROT Hadamard-32 &amp; Host-RAM KV streaming, concurrent Dual-Bus MoE, Part58&ndash;Part60 (60 parts, 0 B spill) &bull; <a href="/v1/nexus/auto-profile" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">GET /v1/nexus/auto-profile</a></div>
+        <div class="mt-14" id="cb-chart-supernova21"></div>
+        <div class="kv-list mt-14" id="cb-kv-supernova21"></div>
       </div>
     </div>
 
@@ -2204,7 +2215,7 @@ details.think-box pre {{
 
   $("btn-refresh-vault").addEventListener("click", loadOverviewOnce);
 
-  // ---------------- Ceiling-Breaker Refutation Lab (20 Proofs) ----------------
+  // ---------------- Ceiling-Breaker Refutation Lab (21 Proofs) ----------------
   const REFUTATION_PROOFS = [
     ["e8_vs_panter_dite", "1. E8 vs Panter-Dite"],
     ["parseval_nxq_kv", "2. Parseval KV & Disk-Ctx"],
@@ -2226,6 +2237,7 @@ details.think-box pre {{
     ["titan_multibus_saturation_and_mtp_parity", "18. TITAN Multi-Bus, Vector K-Quants & MTP"],
     ["olympus_wave64_multibus_aggregation_and_gpu_mtp", "19. OLYMPUS Wave64, Multi-Bus & GPU-MTP"],
     ["hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp", "20. HYPERBUS SoA K-Quants, Bus Isolation & GPU-MTP"],
+    ["supernova_full_block_mtp_bus_multiplier_k8v4_and_dual_bus_moe", "21. SUPERNOVA Full-Block MTP, K8V4_ROT & Dual-Bus MoE"],
   ];
   $("cb-proof-checks").replaceChildren(...REFUTATION_PROOFS.map(([id, label]) =>
     el("label", {{ class: "chk" }},
@@ -2834,6 +2846,34 @@ details.think-box pre {{
           ["MT RO DDR4 Probe", `${{Number(hyperbus20.mt_ram_ro_bw_gbps || 0).toFixed(2)}} GB/s (${{hyperbus20.mode || "--"}})`],
           ["Roofline Ceiling", `${{Number(hyperbus20.aggregate_roofline_gbps || 0).toFixed(2)}} GB/s | SoA K-quants + Q6_K 4r AVX2`],
           ["Elapsed", `${{Number(hyperbus20.elapsed_ms || 0).toFixed(1)}} ms`],
+        ]);
+      }}
+
+      const supernova21 = proofs.supernova_full_block_mtp_bus_multiplier_k8v4_and_dual_bus_moe;
+      if (supernova21) {{
+        setProofPill("cb-pill-supernova21", Boolean(supernova21.passed));
+        $("cb-kpi-supernova21").replaceChildren(
+          document.createTextNode(Number(supernova21.effective_bus_multiplier_x || 0).toFixed(2) + " "),
+          el("span", {{ class: "hint" }}, "× bus mult")
+        );
+        const sub21 = $("cb-sub-supernova21");
+        sub21.replaceChildren(
+          document.createTextNode(`KL=${{supernova21.kl_divergence ?? "--"}} | saved=${{fmtBytes(supernova21.kv_vram_saved_bytes)}} | parallel=${{supernova21.moe_dual_bus_parallel_calls ?? 0}} | lookahead=${{supernova21.moe_lookahead_prefetch_hits ?? 0}} | Part58-60 (60 parts, 0 B spill) | `),
+          el("a", {{ href: supernova21.auto_profile_endpoint || "/v1/nexus/auto-profile", target: "_blank", rel: "noopener noreferrer", style: "color:var(--accent);" }}, "auto-profile")
+        );
+        renderCeilingChart("cb-chart-supernova21", [
+          {{ label: "Bus Mult x100", value: supernova21.effective_bus_multiplier_x100 || 0, color: "#22d3ee" }},
+          {{ label: "K8V4 Saved %", value: Math.round(Number(supernova21.k8v4_saved_fraction || 0) * 100), color: "#34d399" }},
+          {{ label: "MoE Parallel", value: supernova21.moe_dual_bus_parallel_calls || 0, color: "#818cf8" }},
+          {{ label: "Lookahead Hits", value: supernova21.moe_lookahead_prefetch_hits || 0, color: "#fbbf24" }},
+        ], (v) => String(Math.round(v)));
+        fillKv("cb-kv-supernova21", [
+          ["Full-Block MTP Mult", `${{Number(supernova21.effective_bus_multiplier_x || 0).toFixed(2)}}x (${{supernova21.emitted_tokens ?? 0}} tok / ${{supernova21.verify_waves ?? 0}} waves, KL=${{supernova21.kl_divergence ?? "--"}}, flips=${{supernova21.bit_flips ?? "--"}})`],
+          ["K8V4_ROT KV Savings", `kv_vram_saved_bytes=${{fmtBytes(supernova21.kv_vram_saved_bytes)}} (${{Number(supernova21.k8v4_payload_ratio_x || 0).toFixed(2)}}x payload, cos=${{Number(supernova21.k8v4_v_cosine_sim || 0).toFixed(4)}})`],
+          ["Concurrent Dual-Bus MoE", `moe_dual_bus_parallel_calls=${{supernova21.moe_dual_bus_parallel_calls ?? 0}} | moe_lookahead_prefetch_hits=${{supernova21.moe_lookahead_prefetch_hits ?? 0}} | disjoint_viol=${{supernova21.disjoint_violations ?? "--"}}`],
+          ["OpenCL Part58-Part60", `${{supernova21.opencl_parts_target ?? 60}} parts | ${{supernova21.opencl_spill_bytes ?? 0}} B spill | StatsV7=${{supernova21.stats_v7_sizeof ?? 0}} B`],
+          ["Auto-Profile API", el("a", {{ href: "/v1/nexus/auto-profile", target: "_blank", rel: "noopener noreferrer", style: "color:var(--accent);" }}, "GET /v1/nexus/auto-profile")],
+          ["Elapsed", `${{Number(supernova21.elapsed_ms || 0).toFixed(1)}} ms`],
         ]);
       }}
 

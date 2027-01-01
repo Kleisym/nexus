@@ -1,4 +1,4 @@
-"""NEXUS v57.0 HYPERBUS — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v58.0 SUPERNOVA — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -198,6 +198,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "NexusStreamGpuHooksV4C": (".native_ffi", "NexusStreamGpuHooksV4C"),
     "NexusStreamGpuStatsV6C": (".native_ffi", "NexusStreamGpuStatsV6C"),
     "make_stream_gpu_hooks_v4": (".native_ffi", "make_stream_gpu_hooks_v4"),
+    # v58.0 SUPERNOVA lazy exports
+    "SupernovaAutoProfile": (".core.bus_probe", "SupernovaAutoProfile"),
+    "compute_auto_launch_profile": (".core.bus_probe", "compute_auto_launch_profile"),
+    "NexusStreamGpuHooksV5C": (".native_ffi", "NexusStreamGpuHooksV5C"),
+    "NexusStreamGpuStatsV7C": (".native_ffi", "NexusStreamGpuStatsV7C"),
+    "NexusStreamGpuHooksV5": (".native_ffi", "NexusStreamGpuHooksV5"),
+    "NexusStreamGpuStatsV7": (".native_ffi", "NexusStreamGpuStatsV7"),
+    "make_stream_gpu_hooks_v5": (".native_ffi", "make_stream_gpu_hooks_v5"),
 }
 
 
@@ -414,4 +422,12 @@ __all__ = [
     "NexusStreamGpuHooksV4C",
     "NexusStreamGpuStatsV6C",
     "make_stream_gpu_hooks_v4",
+    # v58.0 SUPERNOVA exports
+    "SupernovaAutoProfile",
+    "compute_auto_launch_profile",
+    "NexusStreamGpuHooksV5C",
+    "NexusStreamGpuStatsV7C",
+    "NexusStreamGpuHooksV5",
+    "NexusStreamGpuStatsV7",
+    "make_stream_gpu_hooks_v5",
 ]

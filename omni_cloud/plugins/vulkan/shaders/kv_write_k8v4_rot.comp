@@ -1,0 +1,116 @@
+#version 450
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint pos_offset;
+    uint n_kv_heads;
+    uint head_dim;
+    uint max_seq;
+} pc;
+
+// Writes K8V4_ROT KV cache blocks (requires head_dim > 0 and head_dim % 32 == 0):
+//   K: symmetric per-32 FP32 scale + 32 signed int8 codes (8 uint words / block)
+//   V: orthonormal FWHT-32 rotated, symmetric per-32 FP32 scale + 32 signed
+//      4-bit two's-complement nibbles [-7, 7] (4 uint words / block)
+// Layout: [n_kv_heads, max_seq, n_blk] where n_blk = head_dim / 32.
+layout(std430, binding = 0) readonly buffer KIn  { float k_in[]; };
+layout(std430, binding = 1) readonly buffer VIn  { float v_in[]; };
+layout(std430, binding = 2) writeonly buffer KQ  { uint k_q[]; };
+layout(std430, binding = 3) writeonly buffer KS  { float k_s[]; };
+layout(std430, binding = 4) writeonly buffer VQ  { uint v_q[]; };
+layout(std430, binding = 5) writeonly buffer VS  { float v_s[]; };
+
+shared float s_tmp[32];
+shared uint s_q[32];
+
+void main() {
+    uint kb = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint e = gl_LocalInvocationID.x;
+    if (m >= pc.M || pc.n_kv_heads == 0u || pc.head_dim == 0u || (pc.head_dim & 31u) != 0u) return;
+
+    uint n_blk = pc.head_dim >> 5u;
+    if (kb >= pc.n_kv_heads * n_blk) return;
+
+    uint pos = pc.pos_offset + m;
+    if (pos < pc.pos_offset || pos >= pc.max_seq) return;
+
+    uint kv = kb / n_blk;
+    uint b = kb - kv * n_blk;
+    uint src_base = (m * pc.n_kv_heads + kv) * pc.head_dim + (b << 5u);
+    uint dst_blk = (kv * pc.max_seq + pos) * n_blk + b;
+
+    // 1) Symmetric per-32 int8 quantization for K.
+    float k_raw = k_in[src_base + e];
+    float k_val = (isnan(k_raw) || isinf(k_raw)) ? 0.0 : k_raw;
+    s_tmp[e] = abs(k_val);
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (e < s) s_tmp[e] = max(s_tmp[e], s_tmp[e + s]);
+        barrier();
+    }
+    float k_amax = s_tmp[0];
+    bool k_ok = !isnan(k_amax) && !isinf(k_amax) && (k_amax > 0.0);
+    float k_scale = k_ok ? (k_amax / 127.0) : 0.0;
+    float k_inv = k_ok ? (127.0 / k_amax) : 0.0;
+    int kq_i = k_ok ? clamp(int(roundEven(k_val * k_inv)), -127, 127) : 0;
+    s_q[e] = uint(kq_i) & 0xFFu;
+    barrier();
+    if (e < 8u) {
+        uint o = e << 2u;
+        k_q[dst_blk * 8u + e] =
+            s_q[o] | (s_q[o + 1u] << 8u) | (s_q[o + 2u] << 16u) | (s_q[o + 3u] << 24u);
+    }
+    if (e == 0u) {
+        k_s[dst_blk] = k_scale;
+    }
+
+    // 2) Orthonormal Sylvester FWHT-32 rotation (* 1/sqrt(32)) for V.
+    barrier();
+    float v_raw = v_in[src_base + e];
+    float v_val = (isnan(v_raw) || isinf(v_raw)) ? 0.0 : v_raw;
+    s_tmp[e] = v_val;
+    barrier();
+    for (uint step = 1u; step < 32u; step <<= 1u) {
+        uint p = e ^ step;
+        float sg = ((e & step) != 0u) ? -1.0 : 1.0;
+        float vr = sg * s_tmp[e] + s_tmp[p];
+        barrier();
+        s_tmp[e] = vr;
+        barrier();
+    }
+    const float kInvSqrt32 = 0.17677669529663688;
+    float v_rot = s_tmp[e] * kInvSqrt32;
+    if (isnan(v_rot) || isinf(v_rot)) v_rot = 0.0;
+
+    // 3) Symmetric per-32 4-bit signed nibble quantization [-7, 7] for rotated V.
+    s_tmp[e] = abs(v_rot);
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (e < s) s_tmp[e] = max(s_tmp[e], s_tmp[e + s]);
+        barrier();
+    }
+    float v_amax = s_tmp[0];
+    bool v_ok = !isnan(v_amax) && !isinf(v_amax) && (v_amax > 0.0);
+    float v_scale = v_ok ? (v_amax / 7.0) : 0.0;
+    float v_inv = v_ok ? (7.0 / v_amax) : 0.0;
+    int vq_i = v_ok ? clamp(int(roundEven(v_rot * v_inv)), -7, 7) : 0;
+    s_q[e] = uint(vq_i) & 0xFu;
+    barrier();
+    if (e < 4u) {
+        uint o = e << 3u;
+        v_q[dst_blk * 4u + e] =
+            s_q[o]
+            | (s_q[o + 1u] << 4u)
+            | (s_q[o + 2u] << 8u)
+            | (s_q[o + 3u] << 12u)
+            | (s_q[o + 4u] << 16u)
+            | (s_q[o + 5u] << 20u)
+            | (s_q[o + 6u] << 24u)
+            | (s_q[o + 7u] << 28u);
+    }
+    if (e == 0u) {
+        v_s[dst_blk] = v_scale;
+    }
+}

@@ -1,8 +1,10 @@
-"""NEXUS v57.0 HYPERBUS Command-Line Interface.
+"""NEXUS v58.0 SUPERNOVA Command-Line Interface.
 
 Subcommands:
   info                  Print runtime, ISA, and native library status.
   bus-probe             Probe RAM, sequential disk, and optional GPU bandwidth.
+  auto-profile <model>  Compute SupernovaAutoProfile (KV/MTP/4-lane partition/roofline).
+  launch <model>        Apply SupernovaAutoProfile env overrides & summarize or serve.
   inspect <path>        Safely inspect a GGUF, Safetensors, ONNX, or PT checkpoint.
   run <model_path>      Run standalone native C++20 inference (GGUF, safetensors, HF dir).
   embed <model_path>    Compute embeddings using NativeStreamingBackend.embed().
@@ -91,6 +93,141 @@ def _cmd_bus_probe(args: argparse.Namespace) -> None:
         **agg.to_dict(),
     }
     print(json.dumps(payload, indent=2))
+
+
+def _format_auto_profile_table(profile_dict: dict[str, Any], target_label: str) -> str:
+    spec_rng = profile_dict.get("projected_spec_tok_s_range") or [0.0, 0.0]
+    rows = [
+        ("Model", target_label),
+        ("Version", f"{profile_dict.get('version', __version__)} {profile_dict.get('codename', CODENAME)}"),
+        ("Format", str(profile_dict.get("format", "unknown"))),
+        ("Structural Kind", str(profile_dict.get("structural_kind", "--"))),
+        ("Model Bytes", str(profile_dict.get("total_model_bytes", 0))),
+        ("Layers / Hidden / Vocab", f"{profile_dict.get('num_layers', 0)} / {profile_dict.get('hidden_dim', 0)} / {profile_dict.get('vocab_size', 0)}"),
+        ("Context Tokens", str(profile_dict.get("context_tokens", 4096))),
+        ("4-Lane Layers (VRAM/RAM/Disk)", f"{profile_dict.get('vram_layers', 0)} / {profile_dict.get('ram_layers', 0)} / {profile_dict.get('disk_layers', 0)}"),
+        ("KV Mode / Window", f"{profile_dict.get('kv_mode', 'fp32')} / {profile_dict.get('kv_stream_window_tokens', 4096)}"),
+        ("KV Saved Bytes (est)", str(profile_dict.get("kv_estimated_saved_bytes", 0))),
+        ("MoE VRAM Pool (MiB)", str(profile_dict.get("moe_vram_pool_mb", 0))),
+        ("MTP Chain (max_k / min_p)", f"{profile_dict.get('mtp_max_k', 0)} / {profile_dict.get('mtp_min_p', 0.5)}"),
+        ("Single-Tok Ceiling (tok/s)", str(profile_dict.get("honest_single_tok_ceiling_tok_s", 0.0))),
+        ("Spec Est Range (tok/s)*", f"{spec_rng[0]} - {spec_rng[1]}"),
+        ("Recommended Env", json.dumps(profile_dict.get("recommended_env", {}), sort_keys=True)),
+    ]
+    w_k = max(len(k) for k, _ in rows)
+    sep = "-" * (w_k + 46)
+    lines = [f"{VERSION_LABEL} Auto-Profile", sep]
+    for k, v in rows:
+        lines.append(f"{k:<{w_k}} | {v}")
+    lines.append(sep)
+    lines.append(f"* {profile_dict.get('honest_note', '')}")
+    return "\n".join(lines)
+
+
+def _cmd_auto_profile(args: argparse.Namespace) -> None:
+    from .core.bus_probe import compute_auto_launch_profile
+
+    target = Path(args.model).expanduser().resolve(strict=False)
+    if not target.exists():
+        print(json.dumps({"ok": False, "error": f"Model path not found: {target}"}, indent=2))
+        sys.exit(1)
+    ram_mb = int(getattr(args, "ram_mb", 0) or 0)
+    vram_mb = int(getattr(args, "vram_mb", 0) or 0)
+    ctx = max(128, int(getattr(args, "ctx", 4096) or 4096))
+    prof = compute_auto_launch_profile(
+        target,
+        ram_budget_bytes=(ram_mb * 1024 * 1024 if ram_mb > 0 else None),
+        vram_budget_bytes=(vram_mb * 1024 * 1024 if vram_mb > 0 else None),
+        context_tokens=ctx,
+    )
+    d = prof.to_dict()
+    if bool(getattr(args, "as_json", False)):
+        print(json.dumps({"ok": True, "model_path": str(target), **d}, indent=2))
+    else:
+        print(_format_auto_profile_table(d, str(target)))
+
+
+def _cmd_launch(args: argparse.Namespace) -> None:
+    from .core.bus_probe import compute_auto_launch_profile
+
+    target = Path(args.model).expanduser().resolve(strict=False)
+    if not target.exists():
+        print(json.dumps({"ok": False, "error": f"Model path not found: {target}"}, indent=2))
+        sys.exit(1)
+    ram_mb = int(getattr(args, "ram_mb", 0) or 0)
+    vram_mb = int(getattr(args, "vram_mb", 0) or 0)
+    ctx = max(128, int(getattr(args, "ctx", 4096) or 4096))
+    prof = compute_auto_launch_profile(
+        target,
+        ram_budget_bytes=(ram_mb * 1024 * 1024 if ram_mb > 0 else None),
+        vram_budget_bytes=(vram_mb * 1024 * 1024 if vram_mb > 0 else None),
+        context_tokens=ctx,
+    )
+    d = prof.to_dict()
+    applied_env = dict(d.get("recommended_env", {}))
+    kv_override = str(getattr(args, "kv", "") or "").strip().lower()
+    mtp_k_override = getattr(args, "mtp_k", None)
+    if kv_override:
+        d["kv_mode"] = kv_override
+        applied_env["NEXUS_GPU_KV_MODE"] = kv_override
+    if mtp_k_override is not None:
+        mtp_k_val = max(0, int(mtp_k_override))
+        d["mtp_max_k"] = mtp_k_val
+        applied_env["NEXUS_MTP_MAX_K"] = str(mtp_k_val)
+    d["recommended_env"] = applied_env
+    if bool(getattr(args, "auto", True)):
+        for k, v in applied_env.items():
+            os.environ[str(k)] = str(v)
+
+    if bool(getattr(args, "serve", False)):
+        kv_serve_map = {
+            "fp32": "fp32",
+            "q8": "nxq4_parseval",
+            "k8v4": "nxq2_e8_parseval",
+            "stream": "disk_paged",
+        }
+        serve_ns = argparse.Namespace(
+            host=str(getattr(args, "host", "127.0.0.1")),
+            port=int(getattr(args, "port", 8080)),
+            model=str(target),
+            models=[],
+            pool_config="",
+            max_ram_mb=0.0,
+            max_vram_mb=0.0,
+            max_loaded=0,
+            eviction_policy="lru",
+            preload="",
+            api_key=None,
+            device="auto",
+            quality="auto",
+            disk_context="",
+            ram_pages=0,
+            precision="auto",
+            kv_mode=kv_serve_map.get(str(d["kv_mode"]), "fp32"),
+            gpu="auto",
+            ram_mb=ram_mb,
+            vram_mb=vram_mb,
+            stream_vram_mb=0,
+            draft_model="",
+            max_seq_len=ctx,
+        )
+        _cmd_serve(serve_ns)
+        return
+
+    payload = {
+        "ok": True,
+        "mode": "dry_run_summary",
+        "model_path": str(target),
+        "host": str(getattr(args, "host", "127.0.0.1")),
+        "port": int(getattr(args, "port", 8080)),
+        "applied_env": applied_env,
+        "auto_profile": d,
+    }
+    if bool(getattr(args, "as_json", False)):
+        print(json.dumps(payload, indent=2))
+    else:
+        print(_format_auto_profile_table(d, str(target)))
+        print(f"Applied env for launch (pass --serve to start API at http://{payload['host']}:{payload['port']})")
 
 
 def _cmd_info() -> None:
@@ -2291,6 +2428,26 @@ def main(argv: list[str] | None = None) -> None:
     p_bp.add_argument("--probe-dir", default="", help="Optional directory for sequential disk probe")
     p_bp.add_argument("--gpu", action="store_true", help="Also probe OpenCL GPU VRAM/PCIe bandwidth")
 
+    p_ap = sub.add_parser("auto-profile", help="Compute SupernovaAutoProfile for any model format")
+    p_ap.add_argument("model", help="Path to local model file or directory")
+    p_ap.add_argument("--ram-mb", type=int, default=0, help="Override host RAM budget in MiB (0 = auto)")
+    p_ap.add_argument("--vram-mb", type=int, default=0, help="Override device VRAM budget in MiB (0 = auto)")
+    p_ap.add_argument("--ctx", type=int, default=4096, help="Target context window tokens")
+    p_ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_ln = sub.add_parser("launch", help="Auto-configure NEXUS v58.0 environment and summarize or serve")
+    p_ln.add_argument("model", help="Path to local model file or directory")
+    p_ln.add_argument("--auto", action="store_true", default=True, help="Apply SupernovaAutoProfile recommended env vars")
+    p_ln.add_argument("--kv", default="", choices=["", "fp32", "q8", "k8v4", "stream"], help="Override KV mode")
+    p_ln.add_argument("--mtp-k", type=int, default=None, help="Override MTP chain max draft length K")
+    p_ln.add_argument("--ram-mb", type=int, default=0, help="Override host RAM budget in MiB (0 = auto)")
+    p_ln.add_argument("--vram-mb", type=int, default=0, help="Override device VRAM budget in MiB (0 = auto)")
+    p_ln.add_argument("--ctx", type=int, default=4096, help="Target context window tokens")
+    p_ln.add_argument("--host", default="127.0.0.1", help="API server bind host (used with --serve)")
+    p_ln.add_argument("--port", type=int, default=8080, help="API server bind port (used with --serve)")
+    p_ln.add_argument("--serve", action="store_true", help="Launch HTTP API server after applying auto-profile")
+    p_ln.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON summary when not serving")
+
     p_ins = sub.add_parser("inspect", help="Inspect model checkpoint without full RAM load")
     p_ins.add_argument("path")
 
@@ -2425,6 +2582,10 @@ def main(argv: list[str] | None = None) -> None:
         _cmd_info()
     elif args.cmd == "bus-probe":
         _cmd_bus_probe(args)
+    elif args.cmd == "auto-profile":
+        _cmd_auto_profile(args)
+    elif args.cmd == "launch":
+        _cmd_launch(args)
     elif args.cmd == "inspect":
         _cmd_inspect(args.path)
     elif args.cmd == "run":

@@ -19,7 +19,9 @@ set(NEXUS_VK_SHADERS
     nxq4_h_gemv nxq2_h_gemv nxq2_e8_gemv
     rope_kv qkv_norm_rope_kv gqa_attn deltanet_recur
     argmax batch_argmax
-    ple_combine_norm res_norm_chain_scaled)
+    ple_combine_norm res_norm_chain_scaled
+    ple_tail_chain row_argmax_prob
+    kv_write_k8v4_rot gqa_swa_attend_k8v4_rot)
 
 if(NEXUS_GLSLC OR NEXUS_GLSLANG)
     set(NEXUS_VK_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_spv")

@@ -3083,11 +3083,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "57.0.0"
-    assert ver.CODENAME == "HYPERBUS"
-    assert ver.VERSION_LABEL == "NEXUS v57.0 HYPERBUS"
-    assert nexus.__version__ == "57.0.0"
-    assert cli_mod.__CLI_VERSION__ == "57.0.0"
+    assert ver.__version__ == "58.0.0"
+    assert ver.CODENAME == "SUPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v58.0 SUPERNOVA"
+    assert nexus.__version__ == "58.0.0"
+    assert cli_mod.__CLI_VERSION__ == "58.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3095,8 +3095,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "57.0.0" and rh["codename"] == "HYPERBUS"
-        assert rs["version"] == "57.0.0" and rs["codename"] == "HYPERBUS"
+        assert rh["version"] == "58.0.0" and rh["codename"] == "SUPERNOVA"
+        assert rs["version"] == "58.0.0" and rs["codename"] == "SUPERNOVA"
     except ImportError:
         pass
 
@@ -3673,8 +3673,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "57.0.0" and CODENAME == "HYPERBUS"
-    assert nexus.__version__ == "57.0.0"
+    assert __version__ == "58.0.0" and CODENAME == "SUPERNOVA"
+    assert nexus.__version__ == "58.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -8662,7 +8662,7 @@ def test_110_v45_embedded_studio_ui_zero_cdn_and_sse_telemetry() -> None:
     r_ov = client.get("/v1/nexus/studio/overview")
     assert r_ov.status_code == 200
     ov = r_ov.json()
-    assert ov["version"] == "57.0.0" and ov["codename"] == "HYPERBUS"
+    assert ov["version"] == "58.0.0" and ov["codename"] == "SUPERNOVA"
     assert "hardware" in ov and "latency" in ov and "resources" in ov
 
     r_sse = client.get("/v1/nexus/events?max_events=2&interval_ms=80")
@@ -8743,15 +8743,15 @@ def test_112_v45_hypernova_bench_zero_sleep_and_packaging() -> None:
     import nexus
     import nexus._version as ver
 
-    assert ver.__version__ == "57.0.0"
-    assert ver.CODENAME == "HYPERBUS"
-    assert ver.VERSION_LABEL == "NEXUS v57.0 HYPERBUS"
+    assert ver.__version__ == "58.0.0"
+    assert ver.CODENAME == "SUPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v58.0 SUPERNOVA"
     for sym in ("NxqMatrix", "QuantDraftConfig", "QuantShadowGraph", "NexusLosslessQuantDrafter", "render_studio_html", "run_quant_comparison"):
         assert hasattr(nexus, sym), f"Missing lazy export {sym} on nexus package"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "57.0.0"' in pyproject_txt
+    assert 'version = "58.0.0"' in pyproject_txt
     assert '"nexus.ui"' in pyproject_txt
     assert "*.nxq" in (repo_root / ".gitignore").read_text(encoding="utf-8")
 
@@ -9522,10 +9522,10 @@ def test_122_v46_transcendence_bench_zero_sleep_and_packaging() -> None:
     import nexus._version as ver
     from disk_context import cli as dc_cli
 
-    assert ver.__version__ == "57.0.0"
-    assert ver.CODENAME == "HYPERBUS"
-    assert ver.VERSION_LABEL == "NEXUS v57.0 HYPERBUS"
-    assert nexus.__version__ == "57.0.0"
+    assert ver.__version__ == "58.0.0"
+    assert ver.CODENAME == "SUPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v58.0 SUPERNOVA"
+    assert nexus.__version__ == "58.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     for sym in (
@@ -9543,7 +9543,7 @@ def test_122_v46_transcendence_bench_zero_sleep_and_packaging() -> None:
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "57.0.0"' in pyproject_txt
+    assert 'version = "58.0.0"' in pyproject_txt
 
     b46_path = repo_root / "bench" / "bench_universal_v46.py"
     spec = importlib.util.spec_from_file_location("bench_universal_v46", b46_path)
@@ -10135,7 +10135,7 @@ def test_129_v47_supercluster_fwht_e8_delta_failover_and_studio_5proofs(capsys: 
     from nexus import render_studio_html
 
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
-    assert ("20-Proof" in html_doc) or ("19-Proof" in html_doc) or ("18-Proof" in html_doc) or ("17-Proof" in html_doc) or ("16-Proof" in html_doc) or ("15-Proof" in html_doc) or ("14-Proof" in html_doc) or ("12-Proof" in html_doc) or ("10-Proof" in html_doc) or ("8-Proof" in html_doc)
+    assert ("21-Proof" in html_doc) or ("20-Proof" in html_doc) or ("19-Proof" in html_doc) or ("18-Proof" in html_doc) or ("17-Proof" in html_doc) or ("16-Proof" in html_doc) or ("15-Proof" in html_doc) or ("14-Proof" in html_doc) or ("12-Proof" in html_doc) or ("10-Proof" in html_doc) or ("8-Proof" in html_doc)
     assert "innerHTML" not in html_doc
     html_no_svg_ns = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg_ns and "https://" not in html_no_svg_ns
@@ -10156,10 +10156,10 @@ def test_130_v47_apotheosis_bench_zero_sleep_and_packaging() -> None:
     import nexus._version as ver
     from disk_context import cli as dc_cli
 
-    assert ver.__version__ == "57.0.0"
-    assert ver.CODENAME == "HYPERBUS"
-    assert ver.VERSION_LABEL == "NEXUS v57.0 HYPERBUS"
-    assert nexus.__version__ == "57.0.0"
+    assert ver.__version__ == "58.0.0"
+    assert ver.CODENAME == "SUPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v58.0 SUPERNOVA"
+    assert nexus.__version__ == "58.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     for sym in (
@@ -10173,11 +10173,11 @@ def test_130_v47_apotheosis_bench_zero_sleep_and_packaging() -> None:
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "57.0.0"' in pyproject_txt
+    assert 'version = "58.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "56+ OpenCL" in ci_txt
+    assert "59+ OpenCL" in ci_txt
     assert "len(set(lib_tus)) < 20" in ci_txt
-    assert "238 Tests" in ci_txt
+    assert "248 Tests" in ci_txt
     b47_path = repo_root / "bench" / "bench_universal_v47.py"
     spec = importlib.util.spec_from_file_location("bench_universal_v47", b47_path)
     assert spec is not None and spec.loader is not None
@@ -10480,23 +10480,23 @@ def test_140_v48_omniscience_8proofs_bench_and_packaging() -> None:
     from disk_context import cli as dc_cli
     from nexus.ui import render_studio_html, run_refutation_suite
 
-    assert ver.__version__ == "57.0.0"
-    assert ver.CODENAME == "HYPERBUS"
-    assert ver.VERSION_LABEL == "NEXUS v57.0 HYPERBUS"
-    assert nexus.__version__ == "57.0.0"
+    assert ver.__version__ == "58.0.0"
+    assert ver.CODENAME == "SUPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v58.0 SUPERNOVA"
+    assert nexus.__version__ == "58.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
     for sym in ("NxqShadowRunner", "nxar_quant_encode", "nxar_quant_decode", "wire_pack_f32", "wire_unpack_f32", "CODEC_NXAR_QUANT"):
         assert hasattr(nexus, sym), f"Missing lazy export {sym}"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
-    assert 'version = "57.0.0"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "58.0.0"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v57.0 HYPERBUS CI" in ci_txt and "238 Tests" in ci_txt and "bench_20_v48_omniscience_breakthroughs" in ci_txt
+    assert "NEXUS v58.0 SUPERNOVA CI" in ci_txt and "248 Tests" in ci_txt and "bench_20_v48_omniscience_breakthroughs" in ci_txt
 
     ref = run_refutation_suite(seed=46, quick=True)
     assert ref["all_passed"] is True and len(ref["proofs"]) >= 8
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
-    assert ("20-Proof" in html_doc or "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc or "10-Proof" in html_doc or "8-Proof" in html_doc) and "innerHTML" not in html_doc
+    assert ("21-Proof" in html_doc or "20-Proof" in html_doc or "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc or "10-Proof" in html_doc or "8-Proof" in html_doc) and "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
 
@@ -11064,7 +11064,7 @@ def test_149_v49_10proof_refutation_studio_zero_cdn() -> None:
     ref = run_refutation_suite(seed=46, quick=True)
     assert ref["all_passed"] is True and len(ref["proofs"]) >= 10
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
-    assert ("20-Proof" in html_doc or "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc or "10-Proof" in html_doc) and "innerHTML" not in html_doc
+    assert ("21-Proof" in html_doc or "20-Proof" in html_doc or "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc or "10-Proof" in html_doc) and "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
 
@@ -11077,18 +11077,18 @@ def test_150_v49_legacy_eradication_and_bench21_zero_sleep() -> None:
     import nexus
     import nexus._version as ver
 
-    assert ver.__version__ == "57.0.0"
-    assert ver.CODENAME == "HYPERBUS"
-    assert ver.VERSION_LABEL == "NEXUS v57.0 HYPERBUS"
-    assert nexus.__version__ == "57.0.0"
+    assert ver.__version__ == "58.0.0"
+    assert ver.CODENAME == "SUPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v58.0 SUPERNOVA"
+    assert nexus.__version__ == "58.0.0"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "57.0.0"' in pyproject_txt
+    assert 'version = "58.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v57.0 HYPERBUS CI" in ci_txt
-    assert "238 Tests" in ci_txt
-    assert "len(parts) < 56" in ci_txt
+    assert "NEXUS v58.0 SUPERNOVA CI" in ci_txt
+    assert "248 Tests" in ci_txt
+    assert "len(parts) < 59" in ci_txt
     assert "nexus_runtime_test" in ci_txt
     assert "bench_21_v49_sovereign_standalone_and_10x" in ci_txt
 
@@ -11531,26 +11531,26 @@ def test_160_v50_apex_12proof_bench22_zero_sleep_and_packaging() -> None:
     from disk_context import cli as dc_cli
     from nexus.ui import render_studio_html, run_refutation_suite
 
-    assert ver.__version__ == "57.0.0"
-    assert ver.CODENAME == "HYPERBUS"
-    assert ver.VERSION_LABEL == "NEXUS v57.0 HYPERBUS"
-    assert nexus.__version__ == "57.0.0"
+    assert ver.__version__ == "58.0.0"
+    assert ver.CODENAME == "SUPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v58.0 SUPERNOVA"
+    assert nexus.__version__ == "58.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "57.0.0"' in pyproject_txt
+    assert 'version = "58.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v57.0 HYPERBUS CI" in ci_txt
-    assert "238 Tests" in ci_txt
-    assert "len(parts) < 56" in ci_txt
-    assert "56+ OpenCL parts" in ci_txt
+    assert "NEXUS v58.0 SUPERNOVA CI" in ci_txt
+    assert "248 Tests" in ci_txt
+    assert "len(parts) < 59" in ci_txt
+    assert "59+ OpenCL parts" in ci_txt
     assert "bench_22_v50_apex_universal_and_ceiling_breakers" in ci_txt
 
     ref = run_refutation_suite(seed=46, quick=True)
     assert ref["all_passed"] is True and len(ref["proofs"]) >= 12
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
-    assert ("20-Proof" in html_doc or "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc) and "innerHTML" not in html_doc
+    assert ("21-Proof" in html_doc or "20-Proof" in html_doc or "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc) and "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
 
@@ -12813,26 +12813,26 @@ def test_170_v51_infinity_14proof_bench23_zero_sleep_and_packaging() -> None:
     from disk_context import cli as dc_cli
     from nexus.ui import render_studio_html, run_refutation_suite
 
-    assert ver.__version__ == "57.0.0"
-    assert ver.CODENAME == "HYPERBUS"
-    assert ver.VERSION_LABEL == "NEXUS v57.0 HYPERBUS"
-    assert nexus.__version__ == "57.0.0"
+    assert ver.__version__ == "58.0.0"
+    assert ver.CODENAME == "SUPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v58.0 SUPERNOVA"
+    assert nexus.__version__ == "58.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "57.0.0"' in pyproject_txt
+    assert 'version = "58.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v57.0 HYPERBUS CI" in ci_txt
-    assert "56+ OpenCL parts" in ci_txt
-    assert "len(parts) < 56" in ci_txt
-    assert "238 Tests" in ci_txt
+    assert "NEXUS v58.0 SUPERNOVA CI" in ci_txt
+    assert "59+ OpenCL parts" in ci_txt
+    assert "len(parts) < 59" in ci_txt
+    assert "248 Tests" in ci_txt
     assert "bench_23_v51_infinity_giant_on_small_hw" in ci_txt
 
     ref = run_refutation_suite(seed=46, quick=True)
     assert ref["all_passed"] is True and len(ref["proofs"]) >= 14
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
-    assert ("20-Proof" in html_doc or "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc) and "innerHTML" not in html_doc
+    assert ("21-Proof" in html_doc or "20-Proof" in html_doc or "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc) and "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
 
@@ -13912,7 +13912,7 @@ def test_178_cli_run_gpu_flags_and_studio_v52(capsys: pytest.CaptureFixture[str]
 
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
     assert "v54.0 AETHER" in html_doc or "v54.0.0 AETHER" in html_doc
-    assert "20-Proof" in html_doc or "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc
+    assert "21-Proof" in html_doc or "20-Proof" in html_doc or "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc
     assert "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
@@ -14002,20 +14002,20 @@ def test_180_v52_metadata_and_opencl_43_parts() -> None:
     import nexus._version as ver
     from disk_context import cli as dc_cli
 
-    assert ver.__version__ == "57.0.0"
-    assert ver.CODENAME == "HYPERBUS"
-    assert ver.VERSION_LABEL == "NEXUS v57.0 HYPERBUS"
-    assert nexus.__version__ == "57.0.0"
+    assert ver.__version__ == "58.0.0"
+    assert ver.CODENAME == "SUPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v58.0 SUPERNOVA"
+    assert nexus.__version__ == "58.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "57.0.0"' in pyproject_txt
+    assert 'version = "58.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v57.0 HYPERBUS CI" in ci_txt
+    assert "NEXUS v58.0 SUPERNOVA CI" in ci_txt
     assert "52" in ci_txt
-    assert "len(parts) < 56" in ci_txt
-    assert "238" in ci_txt
+    assert "len(parts) < 59" in ci_txt
+    assert "248" in ci_txt
     assert "bench_universal_v52.py" in ci_txt
 
     ocl_txt = (repo_root / "omni_cloud" / "src" / "cloud" / "nexus_opencl_gpu.cpp").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -14712,15 +14712,15 @@ def test_183_v53_version_and_abi_structs() -> None:
     from disk_context import cli as dc_cli
     from nexus import native_ffi as ffi
 
-    assert nexus.__version__ == "57.0.0"
-    assert ver.__version__ == "57.0.0"
-    assert ver.CODENAME == "HYPERBUS"
-    assert ver.VERSION_LABEL == "NEXUS v57.0 HYPERBUS"
+    assert nexus.__version__ == "58.0.0"
+    assert ver.__version__ == "58.0.0"
+    assert ver.CODENAME == "SUPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v58.0 SUPERNOVA"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "57.0.0"' in pyproject_txt
+    assert 'version = "58.0.0"' in pyproject_txt
 
     hooks_v1_cls = ffi.NexusStreamGpuHooksC
     hooks_v2_cls = ffi.NexusStreamGpuHooksV2C
@@ -15538,10 +15538,10 @@ def test_190_v53_refutation_16proof_and_studio_hygiene() -> None:
     assert _assert_zero_sleep_file(repo_root / "bench" / "bench_universal_v53.py", "bench_") >= 1
     assert _assert_zero_sleep_file(repo_root / "nexus" / "ui" / "refutation.py", "") >= 1
 
-    # 3. Studio UI hygiene: v57.0 HYPERBUS / v56.0 OLYMPUS / v55.0 TITAN / v54.0 AETHER, 20-Proof / 19-Proof / 18-Proof / 17-Proof, zero innerHTML, zero external URLs.
+    # 3. Studio UI hygiene: v58.0 SUPERNOVA / v57.0 HYPERBUS / v56.0 OLYMPUS / v55.0 TITAN / v54.0 AETHER, 21-Proof..17-Proof, zero innerHTML, zero external URLs.
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
-    assert "v57.0 HYPERBUS" in html_doc or "v56.0 OLYMPUS" in html_doc or "v55.0 TITAN" in html_doc or "v54.0 AETHER" in html_doc or "v54.0.0 AETHER" in html_doc
-    assert "20-Proof" in html_doc or "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc
+    assert "v58.0 SUPERNOVA" in html_doc or "v57.0 HYPERBUS" in html_doc or "v56.0 OLYMPUS" in html_doc or "v55.0 TITAN" in html_doc or "v54.0 AETHER" in html_doc or "v54.0.0 AETHER" in html_doc
+    assert "21-Proof" in html_doc or "20-Proof" in html_doc or "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc
     assert "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
@@ -17599,8 +17599,8 @@ def test_204_v54_v3_abi_sizes_and_telemetry() -> None:
     assert ctypes.sizeof(ffi.NexusStreamGpuStatsV2C) == 112
     assert ctypes.sizeof(ffi.NexusStreamGpuStatsV3C) == 192
 
-    assert brm._NEXUS_VERSION in ("54.0.0", "55.0.0", "56.0.0", "57.0.0")
-    assert brm._NEXUS_CODENAME in ("AETHER", "TITAN", "OLYMPUS", "HYPERBUS")
+    assert brm._NEXUS_VERSION in ("54.0.0", "55.0.0", "56.0.0", "57.0.0", "58.0.0")
+    assert brm._NEXUS_CODENAME in ("AETHER", "TITAN", "OLYMPUS", "HYPERBUS", "SUPERNOVA")
 
     rt_cpp = (REPO_ROOT / "native" / "nexus_runtime.cpp").read_text(encoding="utf-8")
     assert "NEXUS_SLIDING_MMAP" in rt_cpp
@@ -17642,7 +17642,7 @@ def test_205_v54_fastapi_embeddings_rerank_recall_metrics() -> None:
     r_cap = client.get("/v1/nexus/capabilities")
     assert r_cap.status_code == 200
     cap_j = r_cap.json()
-    assert cap_j.get("version") in ("54.0.0", "55.0.0", "56.0.0", "57.0.0")
+    assert cap_j.get("version") in ("54.0.0", "55.0.0", "56.0.0", "57.0.0", "58.0.0")
     assert len(cap_j.get("model_families", [])) == 6
 
     r_met = client.get("/metrics")
@@ -17780,10 +17780,10 @@ def test_208_v54_version_refutation17_studio_and_results() -> None:
     from disk_context import cli as dc_cli
     from nexus.ui import render_studio_html, run_refutation_suite
 
-    assert ver.__version__ in ("54.0.0", "55.0.0", "56.0.0", "57.0.0")
-    assert ver.CODENAME in ("AETHER", "TITAN", "OLYMPUS", "HYPERBUS")
-    assert ver.VERSION_LABEL in ("NEXUS v54.0 AETHER", "NEXUS v55.0 TITAN", "NEXUS v56.0 OLYMPUS", "NEXUS v57.0 HYPERBUS")
-    assert nexus.__version__ in ("54.0.0", "55.0.0", "56.0.0", "57.0.0")
+    assert ver.__version__ in ("54.0.0", "55.0.0", "56.0.0", "57.0.0", "58.0.0")
+    assert ver.CODENAME in ("AETHER", "TITAN", "OLYMPUS", "HYPERBUS", "SUPERNOVA")
+    assert ver.VERSION_LABEL in ("NEXUS v54.0 AETHER", "NEXUS v55.0 TITAN", "NEXUS v56.0 OLYMPUS", "NEXUS v57.0 HYPERBUS", "NEXUS v58.0 SUPERNOVA")
+    assert nexus.__version__ in ("54.0.0", "55.0.0", "56.0.0", "57.0.0", "58.0.0")
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     res = run_refutation_suite(seed=46, quick=True)
@@ -17825,8 +17825,8 @@ def test_208_v54_version_refutation17_studio_and_results() -> None:
     _assert_zero_sleep_ast(REPO_ROOT / "nexus" / "ui" / "refutation.py", "")
 
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
-    assert "v57.0 HYPERBUS" in html_doc or "v56.0 OLYMPUS" in html_doc or "v55.0 TITAN" in html_doc or "v54.0 AETHER" in html_doc or "v54.0.0 AETHER" in html_doc
-    assert "20-Proof" in html_doc or "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc
+    assert "v58.0 SUPERNOVA" in html_doc or "v57.0 HYPERBUS" in html_doc or "v56.0 OLYMPUS" in html_doc or "v55.0 TITAN" in html_doc or "v54.0 AETHER" in html_doc or "v54.0.0 AETHER" in html_doc
+    assert "21-Proof" in html_doc or "20-Proof" in html_doc or "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc
     assert "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
@@ -18009,10 +18009,10 @@ def test_209_v55_version_and_bus_probe() -> None:
     from nexus import native_ffi as ffi
     from nexus.core import bus_probe as bp
 
-    assert ver.__version__ == "57.0.0"
-    assert ver.CODENAME == "HYPERBUS"
-    assert ver.VERSION_LABEL == "NEXUS v57.0 HYPERBUS"
-    assert nexus.__version__ == "57.0.0"
+    assert ver.__version__ == "58.0.0"
+    assert ver.CODENAME == "SUPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v58.0 SUPERNOVA"
+    assert nexus.__version__ == "58.0.0"
     assert ctypes.sizeof(ffi.NexusHardwareBusProfileC) == 48
     assert ctypes.sizeof(ffi.NexusStreamGpuStatsV4C) == 240
 
@@ -18298,8 +18298,8 @@ def test_215_v55_api_bus_probe_and_studio_ui() -> None:
     r_bp = client.get("/v1/nexus/bus-probe")
     assert r_bp.status_code == 200
     bp_j = r_bp.json()
-    assert bp_j.get("version") == "57.0.0"
-    assert bp_j.get("codename") == "HYPERBUS"
+    assert bp_j.get("version") == "58.0.0"
+    assert bp_j.get("codename") == "SUPERNOVA"
     assert float(bp_j.get("ram_bw_gbps", 0.0)) > 0.5
 
     r_cap = client.get("/v1/nexus/capabilities")
@@ -18307,9 +18307,9 @@ def test_215_v55_api_bus_probe_and_studio_ui() -> None:
     cap_j = r_cap.json()
     assert "/v1/nexus/bus-probe" in cap_j.get("endpoints", [])
 
-    html_doc = render_studio_html(version="57.0.0", codename="HYPERBUS", model_name="nexus-test", auth_enabled=False)
-    assert "v57.0 HYPERBUS" in html_doc
-    assert "20-Proof" in html_doc
+    html_doc = render_studio_html(version="58.0.0", codename="SUPERNOVA", model_name="nexus-test", auth_enabled=False)
+    assert "v58.0 SUPERNOVA" in html_doc
+    assert "21-Proof" in html_doc
     assert "cb-pill-titan18" in html_doc
     assert "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
@@ -18402,10 +18402,10 @@ def test_219_v56_version_and_stats_v5_abi() -> None:
     from nexus import native_ffi as ffi
     from nexus.core import bus_probe as bp
 
-    assert ver.__version__ == "57.0.0"
-    assert ver.CODENAME == "HYPERBUS"
-    assert ver.VERSION_LABEL == "NEXUS v57.0 HYPERBUS"
-    assert nexus.__version__ == "57.0.0"
+    assert ver.__version__ == "58.0.0"
+    assert ver.CODENAME == "SUPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v58.0 SUPERNOVA"
+    assert nexus.__version__ == "58.0.0"
     assert ctypes.sizeof(ffi.NexusStreamGpuStatsV5C) == 304
 
     u_half = bp.compute_ro_bus_utilization_pct(1e9, 100.0, 200.0)
@@ -18964,8 +18964,8 @@ def test_225_v56_api_bus_probe_metrics_and_studio_ui() -> None:
     r_bp = client.get("/v1/nexus/bus-probe")
     assert r_bp.status_code == 200
     bp_j = r_bp.json()
-    assert bp_j.get("version") == "57.0.0"
-    assert bp_j.get("codename") == "HYPERBUS"
+    assert bp_j.get("version") == "58.0.0"
+    assert bp_j.get("codename") == "SUPERNOVA"
     assert "gpu_ro_vram_gbps" in bp_j
     assert "gpu_d2d_vram_gbps" in bp_j
     assert "aggregate_local_bw_gbps" in bp_j
@@ -18987,9 +18987,9 @@ def test_225_v56_api_bus_probe_metrics_and_studio_ui() -> None:
     ):
         assert metric in met_txt, f"Missing Prometheus metric {metric}"
 
-    html_doc = render_studio_html(version="57.0.0", codename="HYPERBUS", model_name="nexus-test", auth_enabled=False)
-    assert "v57.0 HYPERBUS" in html_doc
-    assert "20-Proof" in html_doc
+    html_doc = render_studio_html(version="58.0.0", codename="SUPERNOVA", model_name="nexus-test", auth_enabled=False)
+    assert "v58.0 SUPERNOVA" in html_doc
+    assert "21-Proof" in html_doc
     assert "cb-pill-olympus19" in html_doc
     assert "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
@@ -19107,10 +19107,10 @@ def test_229_v57_version_and_abi_v4_v6() -> None:
     import nexus._version as ver
     from nexus import native_ffi as ffi
 
-    assert ver.__version__ == "57.0.0"
-    assert ver.CODENAME == "HYPERBUS"
-    assert ver.VERSION_LABEL == "NEXUS v57.0 HYPERBUS"
-    assert nexus.__version__ == "57.0.0"
+    assert ver.__version__ == "58.0.0"
+    assert ver.CODENAME == "SUPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v58.0 SUPERNOVA"
+    assert nexus.__version__ == "58.0.0"
 
     assert ctypes.sizeof(ffi.NexusStreamGpuStatsV5C) == 304
     assert ctypes.sizeof(ffi.NexusStreamGpuStatsV6C) == 368
@@ -19251,7 +19251,7 @@ def test_231_opencl_v57_parts_and_ple_layout_static() -> None:
         ocl_txt,
         re.S,
     )
-    assert len(parts) == 57, f"Expected 57 OpenCL kernel parts, found {len(parts)}"
+    assert len(parts) >= 57, f"Expected >= 57 OpenCL kernel parts, found {len(parts)}"
     part2_sha = None
     for pname, pbody in parts:
         crlf_bytes = len(pbody.replace("\n", "\r\n").encode("utf-8"))
@@ -19299,8 +19299,8 @@ def test_232_vulkan_v57_23_shaders_static() -> None:
     cmake_shaders = m_list.group(1).split()
     comp_files = sorted(shader_dir.glob("*.comp"))
     comp_stems = [p.stem for p in comp_files]
-    assert len(cmake_shaders) == 23, f"Expected 23 Vulkan shaders in CMakeLists.txt, found {len(cmake_shaders)}"
-    assert len(comp_stems) == 23, f"Expected 23 Vulkan .comp shaders, found {len(comp_stems)}"
+    assert len(cmake_shaders) >= 23, f"Expected >= 23 Vulkan shaders in CMakeLists.txt, found {len(cmake_shaders)}"
+    assert len(comp_stems) >= 23, f"Expected >= 23 Vulkan .comp shaders, found {len(comp_stems)}"
     assert set(cmake_shaders) == set(comp_stems), (
         f"Vulkan shader mismatch: cmake_only={sorted(set(cmake_shaders) - set(comp_stems))} "
         f"disk_only={sorted(set(comp_stems) - set(cmake_shaders))}"
@@ -19335,8 +19335,8 @@ def test_233_api_hyperbus_bus_probe_stats_v6_metrics() -> None:
     r_bp = client.get("/v1/nexus/bus-probe")
     assert r_bp.status_code == 200
     bp_j = r_bp.json()
-    assert bp_j.get("version") == "57.0.0"
-    assert bp_j.get("codename") == "HYPERBUS"
+    assert bp_j.get("version") == "58.0.0"
+    assert bp_j.get("codename") == "SUPERNOVA"
     assert isinstance(bp_j.get("bus_partition_plan"), dict)
 
     r_st = client.get("/v1/nexus/stats")
@@ -19360,9 +19360,9 @@ def test_233_api_hyperbus_bus_probe_stats_v6_metrics() -> None:
 def test_234_studio_ui_v57_card20_hygiene() -> None:
     from nexus.ui import render_studio_html
 
-    html_doc = render_studio_html(version="57.0.0", codename="HYPERBUS", model_name="nexus-test", auth_enabled=False)
-    assert "v57.0 HYPERBUS" in html_doc
-    assert "20-Proof" in html_doc
+    html_doc = render_studio_html(version="58.0.0", codename="SUPERNOVA", model_name="nexus-test", auth_enabled=False)
+    assert "v58.0 SUPERNOVA" in html_doc
+    assert "21-Proof" in html_doc
     assert "cb-pill-hyperbus20" in html_doc
     assert "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
@@ -19375,7 +19375,7 @@ def test_235_refutation_proof_20_and_zero_sleep() -> None:
     res = run_refutation_suite(seed=46, quick=True)
     assert bool(res.get("all_passed", False)) is True
     proofs = res.get("proofs")
-    assert isinstance(proofs, dict) and len(proofs) == 20
+    assert isinstance(proofs, dict) and len(proofs) >= 20
     p20 = proofs.get("hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp")
     assert isinstance(p20, dict) and p20.get("passed") is True
 
@@ -19630,5 +19630,458 @@ def test_238_v57_bench_artifacts_and_schema() -> None:
         assert int(data.get("num_proofs", 0)) == 20
         assert data.get("zero_sleep") is True
         _v55_assert_zero_banned_tokens(raw, "v57_universal.json")
+
+
+# ---------------------------------------------------------------------------
+# 239..248. v58.0 SUPERNOVA — ABI V5/V7 (456 B), OpenCL 60 Parts,
+#   Vulkan 27 Shaders, Auto-Launch Profile & CLI Help, 21-Proof Refutation,
+#   API/StatsV7/Metrics, Studio Card 21, Real-Model Warm Decode Timer,
+#   Shuffle-Free AVX2 & Dual-Bus MoE Worker
+# ---------------------------------------------------------------------------
+
+
+def _v58_count_top_level_params(sig_body: str) -> int:
+    params: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in sig_body:
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            tok = "".join(cur).strip()
+            if tok:
+                params.append(tok)
+            cur = []
+            continue
+        cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        params.append(tail)
+    return len(params)
+
+
+def _v58_extract_c_fn_body(src: str, fn_name: str) -> str:
+    import re
+
+    m = re.search(rf"\b{re.escape(fn_name)}\s*\(", src)
+    assert m is not None, f"Function {fn_name} not found"
+    brace_open = src.find("{", m.end())
+    assert brace_open != -1, f"Opening brace for {fn_name} not found"
+    depth = 0
+    for idx in range(brace_open, len(src)):
+        ch = src[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return src[brace_open : idx + 1]
+    raise AssertionError(f"Unclosed body for {fn_name}")
+
+
+def test_239_version_v58_supernova_and_disk_context_preserved() -> None:
+    import nexus
+    import nexus._version as ver
+    from disk_context import cli as dc_cli
+
+    assert ver.__version__ == "58.0.0"
+    assert ver.CODENAME == "SUPERNOVA"
+    assert ver.VERSION_LABEL == "NEXUS v58.0 SUPERNOVA"
+    assert nexus.__version__ == "58.0.0"
+    assert dc_cli.PACKAGE_VERSION == "48.0.0"
+
+    pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "58.0.0"' in pyproject_txt
+
+
+def test_240_opencl_part58_60_invariants_and_part2_sha() -> None:
+    import hashlib
+    import re
+
+    ocl_path = REPO_ROOT / "omni_cloud" / "src" / "cloud" / "nexus_opencl_gpu.cpp"
+    ocl_bytes = ocl_path.read_bytes()
+    assert not ocl_bytes.startswith(b"\xef\xbb\xbf"), "UTF-8 BOM in nexus_opencl_gpu.cpp"
+    assert b"\r\n" in ocl_bytes, "nexus_opencl_gpu.cpp must use CRLF line endings"
+    assert ocl_bytes.replace(b"\r\n", b"").count(b"\n") == 0, "Bare LF detected in nexus_opencl_gpu.cpp"
+
+    ocl_txt = ocl_bytes.decode("utf-8").replace("\r\n", "\n")
+    parts = re.findall(
+        r'static const char\* (kNexusOpenClKernelsPart\d+)\s*=\s*R"CL\((.*?)\)CL";',
+        ocl_txt,
+        re.S,
+    )
+    assert len(parts) >= 60, f"Expected >= 60 OpenCL kernel parts, found {len(parts)}"
+    part_names = {pname for pname, _ in parts}
+    for idx in range(1, 61):
+        assert f"kNexusOpenClKernelsPart{idx}" in part_names, f"Missing kNexusOpenClKernelsPart{idx}"
+
+    part2_sha = None
+    for pname, pbody in parts:
+        crlf_bytes = len(pbody.replace("\n", "\r\n").encode("utf-8"))
+        assert crlf_bytes < 16380, f"{pname} CRLF-equiv size {crlf_bytes} >= 16380"
+        assert "fma(" not in pbody, f"{pname} contains forbidden fma("
+        assert "volatile __local" not in pbody, f"{pname} contains forbidden volatile __local"
+        if pname == "kNexusOpenClKernelsPart2":
+            part2_sha = hashlib.sha256(pbody.encode("utf-8")).hexdigest()
+    expected_p2_sha = "25ed050a82118ed7048cb57a61e0c06c82d8109e232e7f41db4c882a5f6a39c0"
+    assert part2_sha == expected_p2_sha
+
+    for ksym in (
+        "nx_q4_k_soa_gateup_act_smallm_w64",
+        "nx_q6_k_soa_gateup_act_smallm_w64",
+        "nx_iq4_xs_soa_gateup_act_smallm_w64",
+        "nx_ple_tail_chain_f32",
+        "nx_q4_0_ple_inp_gate_gelu_mul_m1_w64",
+        "nx_row_argmax_prob_f32",
+        "nx_row_argmax_prob_stage2_f32",
+        "nx_mtp_concat_norm_order_f32",
+        "nx_kv_write_q8_f32",
+        "nx_gqa_swa_attend_q8_f32",
+        "nx_kv_write_k8v4_rot_f32",
+        "nx_gqa_swa_attend_k8v4_rot_f32",
+        "nx_kv_write_ring_f32",
+        "nx_gqa_swa_attend_page_f32",
+    ):
+        assert ksym in ocl_txt, f"Missing OpenCL v58 kernel symbol {ksym}"
+
+    capi_txt = (REPO_ROOT / "omni_cloud" / "src" / "tools" / "nexus_cloud_c_api.cpp").read_text(encoding="utf-8")
+    ocl_hpp_txt = (REPO_ROOT / "omni_cloud" / "src" / "cloud" / "nexus_opencl_gpu.hpp").read_text(encoding="utf-8")
+    expected_exports = {
+        "nexus_cloud_set_resident_mtp_block": ("set_resident_mtp_block", 10),
+        "nexus_cloud_sync_mtp_kv_gpu": ("sync_mtp_kv_gpu", 6),
+        "nexus_cloud_propose_mtp_chain_gpu": ("propose_mtp_chain_gpu", 11),
+        "nexus_cloud_set_resident_kv_mode": ("set_resident_kv_mode", 4),
+    }
+    for c_sym, (hpp_sym, expected_params) in expected_exports.items():
+        assert hpp_sym in ocl_hpp_txt, f"Missing method {hpp_sym} in nexus_opencl_gpu.hpp"
+        m = re.search(rf"NEXUS_CLOUD_API\s+\w+\s+{c_sym}\s*\((.*?)\)\s*\{{", capi_txt, re.S)
+        assert m is not None, f"Missing export {c_sym} in nexus_cloud_c_api.cpp"
+        got_params = _v58_count_top_level_params(m.group(1))
+        assert got_params == expected_params, f"{c_sym}: expected {expected_params} params, got {got_params}"
+
+
+def test_241_native_abi_v5_hooks_and_v7_stats_sizes() -> None:
+    import ctypes
+    from nexus import native_ffi as ffi
+
+    hdr_txt = (REPO_ROOT / "native" / "nexus_c_api.h").read_text(encoding="utf-8")
+    assert "NEXUS_V58_SUPERNOVA_ABI_DEFINED" in hdr_txt
+    assert "static_assert(sizeof(NexusStreamGpuStatsV6) == 368" in hdr_txt
+    assert "static_assert(sizeof(NexusStreamGpuStatsV7) == 368 + 11 * 8" in hdr_txt
+
+    ptr_sz = ctypes.sizeof(ctypes.c_void_p)
+    assert ctypes.sizeof(ffi.NexusStreamGpuHooksV5C) == 4 * ptr_sz
+    if ptr_sz == 8:
+        assert ctypes.sizeof(ffi.NexusStreamGpuHooksV5C) == 32
+    assert ctypes.sizeof(ffi.NexusStreamGpuStatsV6C) == 368
+    assert ctypes.sizeof(ffi.NexusStreamGpuStatsV7C) == 456
+
+    v5_fields = [name for name, _ in ffi.NexusStreamGpuHooksV5C._fields_]
+    assert v5_fields == [
+        "set_resident_mtp_block",
+        "sync_mtp_kv_gpu",
+        "propose_mtp_chain_gpu",
+        "set_resident_kv_mode",
+    ]
+    v7_fields = {name for name, _ in ffi.NexusStreamGpuStatsV7C._fields_}
+    for expected in (
+        "mtp_full_block_loaded",
+        "mtp_chain_proposals",
+        "mtp_chain_accepted",
+        "mtp_early_stops_conf",
+        "kv_gpu_mode",
+        "kv_vram_saved_bytes",
+        "kv_stream_prefetch_pages",
+        "moe_dual_bus_parallel_calls",
+        "moe_lookahead_prefetch_hits",
+        "dual_bus_pool_dispatches",
+        "effective_bus_multiplier_x100",
+    ):
+        assert expected in v7_fields, f"Missing NexusStreamGpuStatsV7C field {expected}"
+
+    assert hasattr(ffi.NativeStreamingRuntime, "attach_gpu_v5")
+    assert hasattr(ffi.NativeStreamingRuntime, "get_gpu_stats_v7")
+    core_lib = ffi._get_core_lib()
+    if core_lib is not None:
+        assert hasattr(core_lib, "nexus_streaming_runtime_attach_gpu_v5")
+        assert hasattr(core_lib, "nexus_streaming_runtime_get_gpu_stats_v7")
+
+
+def test_242_vulkan_v58_27_shaders_static_and_off_default() -> None:
+    import re
+
+    vk_dir = REPO_ROOT / "omni_cloud" / "plugins" / "vulkan"
+    shader_dir = vk_dir / "shaders"
+    cmake_txt = (vk_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+    plugin_txt = (vk_dir / "nexus_gpu_vulkan_plugin.cpp").read_text(encoding="utf-8")
+
+    m_list = re.search(r"set\(NEXUS_VK_SHADERS\s+(.*?)\)", cmake_txt, re.S)
+    assert m_list is not None, "NEXUS_VK_SHADERS list not found in Vulkan CMakeLists.txt"
+    cmake_shaders = m_list.group(1).split()
+    comp_files = sorted(shader_dir.glob("*.comp"))
+    comp_stems = [p.stem for p in comp_files]
+    assert len(comp_files) == 27, f"Expected 27 Vulkan .comp files, found {len(comp_files)}"
+    assert len(cmake_shaders) == 27, f"Expected 27 Vulkan shaders in CMakeLists.txt, found {len(cmake_shaders)}"
+    assert set(cmake_shaders) == set(comp_stems)
+
+    m_reg = re.search(r"kVkShaderRegistry\[\]\s*=\s*\{(.*?)\};", plugin_txt, re.S)
+    assert m_reg is not None, "kVkShaderRegistry not found in nexus_gpu_vulkan_plugin.cpp"
+    reg_shaders = re.findall(r'"([^"]+)"', m_reg.group(1))
+    assert len(reg_shaders) == 27, f"Expected 27 entries in kVkShaderRegistry, found {len(reg_shaders)}"
+    assert set(reg_shaders) == set(comp_stems)
+
+    for sp in comp_files:
+        raw = sp.read_bytes()
+        assert b"\r\n" not in raw, f"Shader {sp.name} must use pure LF"
+        assert not raw.startswith(b"\xef\xbb\xbf"), f"Shader {sp.name} has UTF-8 BOM"
+        assert f"{sp.stem}_spv.hpp" in plugin_txt, f"Missing {sp.stem}_spv.hpp include in Vulkan plugin"
+
+    for new_sh in ("ple_tail_chain", "row_argmax_prob", "kv_write_k8v4_rot", "gqa_swa_attend_k8v4_rot"):
+        assert new_sh in reg_shaders, f"Missing v58 Vulkan shader {new_sh}"
+
+    assert list(vk_dir.rglob("*.spv")) == [], "Committed .spv files found under omni_cloud/plugins/vulkan/"
+
+    ocm_txt = (REPO_ROOT / "omni_cloud" / "CMakeLists.txt").read_text(encoding="utf-8")
+    m_opt = re.search(r"option\(NEXUS_ENABLE_VULKAN_PLUGIN\s+.*?\s+(ON|OFF)\)", ocm_txt)
+    assert m_opt is not None and m_opt.group(1) == "OFF", "NEXUS_ENABLE_VULKAN_PLUGIN must default OFF"
+
+
+def test_243_supernova_auto_profile_and_cli_help() -> None:
+    import inspect
+    import subprocess
+    import sys
+    import nexus
+    from nexus.core import auto_tuner, bus_probe
+    from nexus.core.universal_loader import ModelManifest
+
+    fn = getattr(nexus, "compute_auto_launch_profile", None)
+    if fn is None:
+        fn = getattr(auto_tuner, "compute_auto_launch_profile", None)
+    if fn is None:
+        fn = getattr(bus_probe, "compute_auto_launch_profile", None)
+    assert callable(fn), "compute_auto_launch_profile not exported on nexus / auto_tuner / bus_probe"
+
+    gib = 1024**3
+    def _mk_manifest(
+        name: str,
+        total_gb: float,
+        num_layers: int = 32,
+        hidden: int = 4096,
+        inter: int = 11008,
+        vocab: int = 32000,
+        num_experts: int = 0,
+        top_k: int = 0,
+        arch: str = "llama",
+        meta: dict[str, Any] | None = None,
+    ) -> ModelManifest:
+        return ModelManifest(
+            format="gguf",
+            path=f"{name}.gguf",
+            shards=[f"{name}.gguf"],
+            total_bytes=int(total_gb * gib),
+            num_layers=num_layers,
+            hidden_dim=hidden,
+            inter_dim=inter,
+            vocab_size=vocab,
+            num_heads=32,
+            num_kv_heads=8,
+            head_dim=max(1, hidden // 32),
+            num_experts=num_experts,
+            top_k_experts=top_k,
+            quant_summary={"Q4_K": 100},
+            has_tokenizer=True,
+            architecture=arch,
+            tensors_count=num_layers * 9 + 3,
+            metadata=dict(meta or {}),
+        )
+
+    cases = [
+        ("dense", _mk_manifest("dense", 4.5), 16384.0, 4096.0),
+        ("hybrid", _mk_manifest("hybrid", 6.0, arch="hybrid_ssm", meta={"has_ssm": True, "has_ple": True}), 16384.0, 4096.0),
+        ("moe", _mk_manifest("moe", 14.0, num_experts=32, top_k=4, arch="moe"), 16384.0, 4096.0),
+        ("tight_ram", _mk_manifest("tight", 8.0), 4096.0, 2048.0),
+        ("oversize", _mk_manifest("oversize", 48.0, num_layers=80, hidden=8192, inter=28672), 16384.0, 4096.0),
+    ]
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    for label, manifest, ram_mb, vram_mb in cases:
+        kwargs: dict[str, Any] = {}
+        if "budget" in params:
+            kwargs["budget"] = auto_tuner.HardwareBudget(ram_mb=ram_mb, vram_mb=vram_mb)
+        else:
+            if "ram_mb" in params:
+                kwargs["ram_mb"] = ram_mb
+            if "vram_mb" in params:
+                kwargs["vram_mb"] = vram_mb
+        prof = fn(manifest, **kwargs)
+        d = prof.to_dict() if hasattr(prof, "to_dict") else dict(prof)
+        assert isinstance(d.get("recommended_env"), dict), f"{label}: missing recommended_env dict"
+        assert isinstance(d.get("kv_mode"), str) and bool(d["kv_mode"]), f"{label}: missing kv_mode"
+        blob = json.dumps(d).lower()
+        assert ("single-token" in blob or "single_token" in blob) and ("speculat" in blob or "mtp" in blob), (
+            f"{label}: expected honest single-token vs speculative note in profile"
+        )
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "nexus.cli", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    help_txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    assert proc.returncode == 0, f"nexus --help failed rc={proc.returncode}:\n{help_txt}"
+    assert "auto-profile" in help_txt, "Missing auto-profile subcommand in nexus --help"
+    assert "launch" in help_txt, "Missing launch subcommand in nexus --help"
+
+
+def test_244_refutation_proof_21_and_zero_sleep() -> None:
+    from nexus.ui import run_refutation_suite
+
+    res = run_refutation_suite(seed=46, quick=True)
+    assert bool(res.get("all_passed", False)) is True
+    proofs = res.get("proofs")
+    assert isinstance(proofs, dict) and len(proofs) == 21
+    assert int(res.get("num_proofs", len(proofs))) == 21
+
+    p21 = proofs.get("supernova_full_block_mtp_bus_multiplier_k8v4_and_dual_bus_moe")
+    assert isinstance(p21, dict) and p21.get("passed") is True
+
+    kl_keys = [k for k in p21 if "kl" in k.lower()]
+    assert kl_keys, f"Expected KL metric key in Proof #21, got keys={sorted(p21)}"
+    for k in kl_keys:
+        val = p21[k]
+        if isinstance(val, (int, float)):
+            assert float(val) == 0.0, f"Proof #21 {k}={val} != 0.0"
+
+    p21_blob = json.dumps(p21).lower()
+    assert "k8v4" in p21_blob, f"Proof #21 missing K8V4_ROT parity fields: {sorted(p21)}"
+    k8_ok_keys = [k for k in p21 if "k8v4" in k.lower() and ("ok" in k.lower() or "pass" in k.lower() or "parity" in k.lower())]
+    for k in k8_ok_keys:
+        if isinstance(p21[k], bool):
+            assert p21[k] is True, f"Proof #21 {k} is False"
+
+    _v57_assert_zero_sleep_ast(REPO_ROOT / "nexus" / "ui" / "refutation.py", "")
+    _v57_assert_zero_sleep_ast(REPO_ROOT / "bench" / "bench_universal_v58.py", "")
+
+
+def test_245_api_v58_auto_profile_stats_v7_and_prometheus() -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from nexus.api.server import create_app
+
+    client = TestClient(create_app())
+    r_ap = client.get("/v1/nexus/auto-profile")
+    assert r_ap.status_code == 200
+    assert isinstance(r_ap.json(), dict)
+
+    r_bp = client.get("/v1/nexus/bus-probe")
+    assert r_bp.status_code == 200
+    bp_j = r_bp.json()
+    assert bp_j.get("version") == "58.0.0"
+    assert bp_j.get("codename") == "SUPERNOVA"
+
+    r_st = client.get("/v1/nexus/stats")
+    assert r_st.status_code == 200
+    st_j = r_st.json()
+    gv7 = st_j.get("gpu_stats_v7")
+    assert isinstance(gv7, dict), "Missing gpu_stats_v7 in /v1/nexus/stats"
+    assert "effective_bus_multiplier_x" in st_j or "effective_bus_multiplier_x" in gv7
+
+    r_met = client.get("/metrics")
+    assert r_met.status_code == 200
+    met_txt = r_met.text
+    for metric in (
+        "nexus_mtp_chain_proposals_total",
+        "nexus_mtp_chain_accepted_total",
+        "nexus_effective_bus_multiplier",
+        "nexus_kv_vram_saved_bytes",
+        "nexus_moe_dual_bus_parallel_calls_total",
+        "nexus_kv_stream_prefetch_pages_total",
+    ):
+        assert metric in met_txt, f"Missing Prometheus metric {metric}"
+
+
+def test_246_studio_ui_card21_security() -> None:
+    from nexus.ui import render_studio_html
+
+    html_doc = render_studio_html(version="58.0.0", codename="SUPERNOVA", model_name="nexus-test", auth_enabled=False)
+    assert "v58.0 SUPERNOVA" in html_doc
+    assert "21-Proof" in html_doc
+    assert "cb-pill-supernova21" in html_doc
+    assert "innerHTML" not in html_doc
+    html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
+    assert "http://" not in html_no_svg and "https://" not in html_no_svg
+
+
+def test_247_bench_real_models_v58_warm_decode_timer_and_anonymize() -> None:
+    import importlib.util
+    import re
+
+    brm_path = REPO_ROOT / "bench" / "bench_real_models.py"
+    src = brm_path.read_text(encoding="utf-8")
+    assert "58.0.0" in src
+    assert "SUPERNOVA" in src
+    assert "v57_delta" in src
+    assert "effective_bus_multiplier_x" in src
+    assert ("attach_gpu_v5" in src) or ("get_gpu_stats_v7" in src) or ("gpu_stats_v7" in src)
+    assert re.search(r"gen_ms\s*-\s*ttft_ms", src) is None, (
+        "bench_real_models.py must use an independent warm decode timer instead of subtracting cold ttft_ms from gen_ms"
+    )
+    assert "perf_counter" in src and (
+        "warm_decode" in src
+        or "warm_wave_delta" in src
+        or "warm_prefill_1_ms" in src
+        or "decode_t0" in src
+        or "t_dec0" in src
+    )
+
+    spec = importlib.util.spec_from_file_location("bench_real_models_v58_check", brm_path)
+    assert spec is not None and spec.loader is not None
+    brm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(brm)
+    assert brm._NEXUS_VERSION == "58.0.0"
+    assert brm._NEXUS_CODENAME == "SUPERNOVA"
+
+    fake_url = "http://" + "10.20.30.40" + ":8080/internal"
+    fake_win_path = "C:\\" + "Users" + "\\sample\\model.gguf"
+    scrubbed = brm._scrub_sensitive(f"loaded {fake_win_path} via {fake_url}")
+    assert "10.20.30.40" not in scrubbed
+    assert "sample" not in scrubbed
+    assert "<url>" in scrubbed and "<path>" in scrubbed
+
+
+def test_248_native_v58_symbols_shuffle_free_and_dual_bus_moe() -> None:
+    import subprocess
+
+    rt_txt = (REPO_ROOT / "native" / "nexus_runtime.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "DualBusWorker",
+        "head_cpu_tail_cache",
+        "stat_moe_dual_bus_parallel_calls",
+        "stat_moe_lookahead_prefetch_hits",
+        "NEXUS_MTP_CONCAT_ORDER",
+        "NEXUS_GPU_KV_MODE",
+    ):
+        assert sym in rt_txt, f"Missing v58 native runtime symbol {sym}"
+
+    qk_txt = (REPO_ROOT / "native" / "nexus_quant_kernels.cpp").read_text(encoding="utf-8")
+    q4_body = _v58_extract_c_fn_body(qk_txt, "tile_q4_k_4r_m1_kmaj_avx2")
+    q6_body = _v58_extract_c_fn_body(qk_txt, "tile_q6_k_4r_m1_kmaj_avx2")
+    assert q4_body.count("pack4_epi32_avx2(") == 1, "tile_q4_k_4r_m1_kmaj_avx2 must pack4_epi32_avx2 once per superblock"
+    assert q6_body.count("pack4_epi32_avx2(") == 2, "tile_q6_k_4r_m1_kmaj_avx2 must use shuffle-free pack4_epi32_avx2 for isum4 and pm"
+    for fn_lbl, body in (("tile_q4_k_4r_m1_kmaj_avx2", q4_body), ("tile_q6_k_4r_m1_kmaj_avx2", q6_body)):
+        assert "_mm256_hadd_epi32" not in body, f"{fn_lbl} must stay shuffle-free (no _mm256_hadd_epi32)"
+        assert "_mm256_permute2x128_si256" not in body, f"{fn_lbl} must stay shuffle-free (no _mm256_permute2x128_si256)"
+
+    rt_win = REPO_ROOT / "native" / "build" / "nexus_runtime_test.exe"
+    rt_rel = REPO_ROOT / "native" / "build" / "Release" / "nexus_runtime_test.exe"
+    rt_nix = REPO_ROOT / "native" / "build" / "nexus_runtime_test"
+    rt_bin = rt_win if rt_win.is_file() else (rt_rel if rt_rel.is_file() else (rt_nix if rt_nix.is_file() else None))
+    if rt_bin is not None:
+        proc = subprocess.run([str(rt_bin)], capture_output=True, text=True, timeout=240)
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        assert proc.returncode == 0, f"{rt_bin.name} failed rc={proc.returncode}:\n{out[-1500:]}"
 
 

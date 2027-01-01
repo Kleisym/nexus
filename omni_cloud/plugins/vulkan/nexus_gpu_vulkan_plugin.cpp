@@ -1,13 +1,14 @@
-// NEXUS v57.0 HYPERBUS Vulkan Compute Backend Plugin (ABI v3 + v2, default OFF).
-// Uses build-time compiled GLSL subgroup compute shaders via cmake/embed_spv.cmake (zero committed .spv).
+// NEXUS v58.0 SUPERNOVA Vulkan Compute Backend Plugin (ABI v3 + v2, default OFF).
+// Uses 27 build-time compiled GLSL subgroup compute shaders via cmake/embed_spv.cmake (zero committed .spv).
 // Features:
-//   - Persistent scratch buffers (scratch_x, scratch_y, scratch_x_rot, d_e8_lut)
+//   - Persistent scratch buffers (scratch_x, scratch_y, scratch_x_rot, scratch_ids, scratch_argmax_parts, d_e8_lut)
 //   - Reusable command buffer + fence (replaces per-dispatch alloc/free + vkQueueWaitIdle)
 //   - DEVICE_LOCAL weight staging buffers with host-visible staging fallback
 //   - Quantized & dense formats: F16 (1), Q4_0 (2), Q8_0 (8), Q3_K (11), Q4_K (12), Q6_K (14),
 //     IQ4_XS (23), BF16 (30), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43) + FWHT-32
 //   - Device primitives: rmsnorm, silu_mul, add_inplace, rope_and_kv_write, qkv_norm_rope_kv,
-//     gqa_attention, deltanet_recur, argmax_rows, batch_argmax, ple_combine_norm, res_norm_chain_scaled
+//     gqa_attention, deltanet_recur, argmax_rows, batch_argmax, ple_combine_norm, res_norm_chain_scaled,
+//     ple_tail_chain, row_argmax_prob, kv_write_k8v4_rot, gqa_swa_attend_k8v4_rot
 
 #include "cloud/nexus_gpu_plugin_abi.h"
 #include "kernels/nexus_nxq_tables.hpp"
@@ -38,9 +39,14 @@
 #include "batch_argmax_spv.hpp"
 #include "ple_combine_norm_spv.hpp"
 #include "res_norm_chain_scaled_spv.hpp"
+#include "ple_tail_chain_spv.hpp"
+#include "row_argmax_prob_spv.hpp"
+#include "kv_write_k8v4_rot_spv.hpp"
+#include "gqa_swa_attend_k8v4_rot_spv.hpp"
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -56,6 +62,21 @@
 #endif
 
 namespace {
+
+// v58.0 SUPERNOVA compute shader registry (27 shaders total; compiled at build time, zero committed .spv).
+[[maybe_unused]] constexpr const char* kVkShaderRegistry[] = {
+    "q4_0_gemv", "q8_0_gemv", "bf16_gemv", "f16_gemv",
+    "q4_k_gemv", "q6_k_gemv", "iq4_xs_gemv", "q3_k_gemv",
+    "rmsnorm", "silu_mul", "add_inplace", "fwht32",
+    "nxq4_h_gemv", "nxq2_h_gemv", "nxq2_e8_gemv",
+    "rope_kv", "qkv_norm_rope_kv", "gqa_attn", "deltanet_recur",
+    "argmax", "batch_argmax",
+    "ple_combine_norm", "res_norm_chain_scaled",
+    "ple_tail_chain", "row_argmax_prob",
+    "kv_write_k8v4_rot", "gqa_swa_attend_k8v4_rot"
+};
+static_assert(sizeof(kVkShaderRegistry) / sizeof(kVkShaderRegistry[0]) == 27u,
+              "NEXUS v58.0 SUPERNOVA Vulkan plugin must register 27 shaders");
 
 static void set_err(char* err_buf, uint32_t err_cap, const std::string& msg) noexcept {
     if (!err_buf || err_cap == 0u) return;
@@ -138,7 +159,9 @@ struct VulkanCtx {
     VkPipe p_bf16{}, p_f16{}, p_q4k{}, p_q6k{}, p_iq4xs{}, p_q3k{}, p_deltanet{};
     VkPipe p_qkv_norm_rope_kv{}, p_batch_argmax{};
     VkPipe p_ple_combine_norm{}, p_res_norm_chain_scaled{};
-    VkBuf scratch_x{}, scratch_y{}, scratch_x_rot{}, scratch_ids{}, d_e8_lut{};
+    VkPipe p_ple_tail_chain{}, p_row_argmax_prob{};
+    VkPipe p_kv_write_k8v4_rot{}, p_gqa_swa_attend_k8v4_rot{};
+    VkBuf scratch_x{}, scratch_y{}, scratch_x_rot{}, scratch_ids{}, scratch_argmax_parts{}, d_e8_lut{};
     std::unordered_map<uint64_t, VkQuantTensor> quant_tensors;
     std::unordered_map<uint64_t, VkBuf> f32_bufs;
     std::unordered_map<uint64_t, VkBuf> bf16_bufs;
@@ -501,6 +524,153 @@ struct VulkanCtx {
         return dispatch_n(p_res_norm_chain_scaled, bs, 5u, &pc, sizeof(pc), M, 1u, 1u);
     }
 
+    bool dispatch_ple_tail_chain(const VkBuf& dst_x, const VkBuf& ple_p,
+                                 const VkBuf* ple_post_w, const VkBuf* next_attn_w,
+                                 const VkBuf& out_h, uint32_t M, uint32_t H,
+                                 float rms_eps, float layer_output_scale,
+                                 bool has_ple_post_norm, bool has_next_attn_norm) noexcept {
+        if (p_ple_tail_chain.pipe == VK_NULL_HANDLE || M == 0u || H == 0u ||
+            M > props.limits.maxComputeWorkGroupCount[0]) {
+            return false;
+        }
+        if (static_cast<uint64_t>(M) > (UINT32_MAX / static_cast<uint64_t>(H))) return false;
+        const uint64_t total_bytes = static_cast<uint64_t>(M) * static_cast<uint64_t>(H) * sizeof(float);
+        const bool use_post_w = has_ple_post_norm && (ple_post_w != nullptr);
+        const bool use_next_w = has_next_attn_norm && (next_attn_w != nullptr);
+        if (static_cast<uint64_t>(dst_x.bytes) < total_bytes ||
+            static_cast<uint64_t>(ple_p.bytes) < total_bytes ||
+            (has_next_attn_norm && static_cast<uint64_t>(out_h.bytes) < total_bytes) ||
+            (use_post_w && static_cast<uint64_t>(ple_post_w->bytes) < static_cast<uint64_t>(H) * sizeof(float)) ||
+            (use_next_w && static_cast<uint64_t>(next_attn_w->bytes) < static_cast<uint64_t>(H) * sizeof(float))) {
+            return false;
+        }
+        const VkBuf& wp = use_post_w ? *ple_post_w : ple_p;
+        const VkBuf& wn = use_next_w ? *next_attn_w : ple_p;
+        struct PushParams {
+            uint32_t M, H;
+            float rms_eps, layer_output_scale;
+            uint32_t has_ple_post_norm, has_ple_post_w, has_next_attn_norm, has_next_attn_w;
+        } pc{
+            M, H, rms_eps, layer_output_scale,
+            has_ple_post_norm ? 1u : 0u, use_post_w ? 1u : 0u,
+            has_next_attn_norm ? 1u : 0u, use_next_w ? 1u : 0u
+        };
+        static_assert(sizeof(PushParams) == 32u, "ple_tail_chain push constants must be 32 bytes");
+        const VkBuf* bs[5]{&dst_x, &ple_p, &wp, &wn, &out_h};
+        return dispatch_n(p_ple_tail_chain, bs, 5u, &pc, sizeof(pc), M, 1u, 1u);
+    }
+
+    bool dispatch_row_argmax_prob(const VkBuf& logits, const VkBuf& out_results,
+                                  uint32_t M, uint32_t V) noexcept {
+        if (p_row_argmax_prob.pipe == VK_NULL_HANDLE || M == 0u || V == 0u ||
+            V > 0x7FFFFFFEu || M > props.limits.maxComputeWorkGroupCount[1]) {
+            return false;
+        }
+        const uint64_t logits_bytes = static_cast<uint64_t>(M) * static_cast<uint64_t>(V) * sizeof(float);
+        const uint64_t out_bytes = static_cast<uint64_t>(M) * 12ull;
+        if (static_cast<uint64_t>(logits.bytes) < logits_bytes ||
+            static_cast<uint64_t>(out_results.bytes) < out_bytes) {
+            return false;
+        }
+        const uint32_t n_parts = std::min<uint32_t>(64u, (V + 255u) / 256u);
+        if (n_parts == 0u || n_parts > props.limits.maxComputeWorkGroupCount[0]) return false;
+        const size_t part_bytes = static_cast<size_t>(M) * static_cast<size_t>(n_parts) * 16u;
+        if (!ensure_scratch(scratch_argmax_parts, part_bytes)) return false;
+        struct PushParams {
+            uint32_t M, V, n_parts, stage;
+        } pc0{M, V, n_parts, 0u};
+        static_assert(sizeof(PushParams) == 16u, "row_argmax_prob push constants must be 16 bytes");
+        const VkBuf* bs[3]{&logits, &scratch_argmax_parts, &out_results};
+        if (!dispatch_n(p_row_argmax_prob, bs, 3u, &pc0, sizeof(pc0), n_parts, M, 1u)) return false;
+        if (n_parts > 1u) {
+            const PushParams pc1{M, V, n_parts, 1u};
+            return dispatch_n(p_row_argmax_prob, bs, 3u, &pc1, sizeof(pc1), 1u, M, 1u);
+        }
+        return true;
+    }
+
+    bool dispatch_kv_write_k8v4_rot(const VkBuf& k_in, const VkBuf& v_in,
+                                    const VkBuf& k_q, const VkBuf& k_s,
+                                    const VkBuf& v_q, const VkBuf& v_s,
+                                    uint32_t M, uint32_t pos_offset,
+                                    uint32_t n_kv_heads, uint32_t head_dim,
+                                    uint32_t max_seq) noexcept {
+        if (p_kv_write_k8v4_rot.pipe == VK_NULL_HANDLE || M == 0u || n_kv_heads == 0u ||
+            max_seq == 0u || head_dim == 0u || (head_dim & 31u) != 0u ||
+            pos_offset > max_seq || M > (max_seq - pos_offset)) {
+            return false;
+        }
+        const uint32_t n_blk = head_dim >> 5u;
+        if (n_kv_heads > (UINT32_MAX / n_blk)) return false;
+        const uint32_t gx = n_kv_heads * n_blk;
+        if (gx > props.limits.maxComputeWorkGroupCount[0] ||
+            M > props.limits.maxComputeWorkGroupCount[1]) {
+            return false;
+        }
+        const uint64_t in_bytes = static_cast<uint64_t>(M) * static_cast<uint64_t>(n_kv_heads) *
+                                  static_cast<uint64_t>(head_dim) * sizeof(float);
+        const uint64_t cache_blks = static_cast<uint64_t>(n_kv_heads) *
+                                    static_cast<uint64_t>(max_seq) * static_cast<uint64_t>(n_blk);
+        if (static_cast<uint64_t>(k_in.bytes) < in_bytes ||
+            static_cast<uint64_t>(v_in.bytes) < in_bytes ||
+            static_cast<uint64_t>(k_q.bytes) < cache_blks * 32ull ||
+            static_cast<uint64_t>(k_s.bytes) < cache_blks * 4ull ||
+            static_cast<uint64_t>(v_q.bytes) < cache_blks * 16ull ||
+            static_cast<uint64_t>(v_s.bytes) < cache_blks * 4ull) {
+            return false;
+        }
+        struct PushParams {
+            uint32_t M, pos_offset, n_kv_heads, head_dim, max_seq;
+        } pc{M, pos_offset, n_kv_heads, head_dim, max_seq};
+        static_assert(sizeof(PushParams) == 20u, "kv_write_k8v4_rot push constants must be 20 bytes");
+        const VkBuf* bs[6]{&k_in, &v_in, &k_q, &k_s, &v_q, &v_s};
+        return dispatch_n(p_kv_write_k8v4_rot, bs, 6u, &pc, sizeof(pc), gx, M, 1u);
+    }
+
+    bool dispatch_gqa_swa_attend_k8v4_rot(const VkBuf& q,
+                                          const VkBuf& k_q, const VkBuf& k_s,
+                                          const VkBuf& v_q, const VkBuf& v_s,
+                                          const VkBuf* q_gate, const VkBuf& out,
+                                          uint32_t M, uint32_t pos_offset,
+                                          uint32_t n_heads, uint32_t n_kv_heads,
+                                          uint32_t head_dim, uint32_t max_seq,
+                                          uint32_t win, float inv_sqrt_d,
+                                          bool is_gated_q) noexcept {
+        if (p_gqa_swa_attend_k8v4_rot.pipe == VK_NULL_HANDLE || M == 0u ||
+            n_heads == 0u || n_kv_heads == 0u || max_seq == 0u ||
+            head_dim == 0u || head_dim > 512u || (head_dim & 31u) != 0u ||
+            pos_offset > max_seq || M > (max_seq - pos_offset) ||
+            n_heads > props.limits.maxComputeWorkGroupCount[0] ||
+            M > props.limits.maxComputeWorkGroupCount[1]) {
+            return false;
+        }
+        if (is_gated_q && q_gate == nullptr) return false;
+        const uint64_t q_bytes = static_cast<uint64_t>(M) * static_cast<uint64_t>(n_heads) *
+                                 static_cast<uint64_t>(head_dim) * sizeof(float);
+        const uint64_t cache_blks = static_cast<uint64_t>(n_kv_heads) *
+                                    static_cast<uint64_t>(max_seq) *
+                                    static_cast<uint64_t>(head_dim >> 5u);
+        if (static_cast<uint64_t>(q.bytes) < q_bytes ||
+            static_cast<uint64_t>(out.bytes) < q_bytes ||
+            static_cast<uint64_t>(k_q.bytes) < cache_blks * 32ull ||
+            static_cast<uint64_t>(k_s.bytes) < cache_blks * 4ull ||
+            static_cast<uint64_t>(v_q.bytes) < cache_blks * 16ull ||
+            static_cast<uint64_t>(v_s.bytes) < cache_blks * 4ull ||
+            (is_gated_q && static_cast<uint64_t>(q_gate->bytes) < q_bytes)) {
+            return false;
+        }
+        const VkBuf& qg = is_gated_q ? *q_gate : q;
+        const float eff_inv_sd = (inv_sqrt_d > 0.0f) ? inv_sqrt_d : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+        struct PushParams {
+            uint32_t M, pos_offset, n_heads, n_kv_heads, head_dim, max_seq, win;
+            float inv_sqrt_d;
+            uint32_t is_gated_q;
+        } pc{M, pos_offset, n_heads, n_kv_heads, head_dim, max_seq, win, eff_inv_sd, is_gated_q ? 1u : 0u};
+        static_assert(sizeof(PushParams) == 36u, "gqa_swa_attend_k8v4_rot push constants must be 36 bytes");
+        const VkBuf* bs[7]{&q, &k_q, &k_s, &v_q, &v_s, &qg, &out};
+        return dispatch_n(p_gqa_swa_attend_k8v4_rot, bs, 7u, &pc, sizeof(pc), n_heads, M, 1u);
+    }
+
     void release_locked() noexcept {
         if (device != VK_NULL_HANDLE) {
             (void)vkDeviceWaitIdle(device);
@@ -516,6 +686,7 @@ struct VulkanCtx {
             destroy_buf(scratch_y);
             destroy_buf(scratch_x_rot);
             destroy_buf(scratch_ids);
+            destroy_buf(scratch_argmax_parts);
             destroy_buf(d_e8_lut);
             destroy_pipe(p_q4); destroy_pipe(p_q8); destroy_pipe(p_rms); destroy_pipe(p_silu);
             destroy_pipe(p_add); destroy_pipe(p_fwht); destroy_pipe(p_nxq4); destroy_pipe(p_nxq2);
@@ -524,6 +695,8 @@ struct VulkanCtx {
             destroy_pipe(p_iq4xs); destroy_pipe(p_q3k); destroy_pipe(p_deltanet);
             destroy_pipe(p_qkv_norm_rope_kv); destroy_pipe(p_batch_argmax);
             destroy_pipe(p_ple_combine_norm); destroy_pipe(p_res_norm_chain_scaled);
+            destroy_pipe(p_ple_tail_chain); destroy_pipe(p_row_argmax_prob);
+            destroy_pipe(p_kv_write_k8v4_rot); destroy_pipe(p_gqa_swa_attend_k8v4_rot);
             if (cmd_fence != VK_NULL_HANDLE) { vkDestroyFence(device, cmd_fence, nullptr); cmd_fence = VK_NULL_HANDLE; }
             if (cmd_buf != VK_NULL_HANDLE && cmd_pool != VK_NULL_HANDLE) {
                 vkFreeCommandBuffers(device, cmd_pool, 1u, &cmd_buf);
@@ -663,6 +836,10 @@ static int32_t vk_init(void* raw, uint32_t device_index, uint64_t vram_budget_by
     (void)c->create_pipe(nexus::vk_spv::k_batch_argmax_spv, sizeof(nexus::vk_spv::k_batch_argmax_spv), 2u, 8u, c->p_batch_argmax);
     (void)c->create_pipe(nexus::vk_spv::k_ple_combine_norm_spv, sizeof(nexus::vk_spv::k_ple_combine_norm_spv), 4u, 20u, c->p_ple_combine_norm);
     (void)c->create_pipe(nexus::vk_spv::k_res_norm_chain_scaled_spv, sizeof(nexus::vk_spv::k_res_norm_chain_scaled_spv), 5u, 28u, c->p_res_norm_chain_scaled);
+    (void)c->create_pipe(nexus::vk_spv::k_ple_tail_chain_spv, sizeof(nexus::vk_spv::k_ple_tail_chain_spv), 5u, 32u, c->p_ple_tail_chain);
+    (void)c->create_pipe(nexus::vk_spv::k_row_argmax_prob_spv, sizeof(nexus::vk_spv::k_row_argmax_prob_spv), 3u, 16u, c->p_row_argmax_prob);
+    (void)c->create_pipe(nexus::vk_spv::k_kv_write_k8v4_rot_spv, sizeof(nexus::vk_spv::k_kv_write_k8v4_rot_spv), 6u, 20u, c->p_kv_write_k8v4_rot);
+    (void)c->create_pipe(nexus::vk_spv::k_gqa_swa_attend_k8v4_rot_spv, sizeof(nexus::vk_spv::k_gqa_swa_attend_k8v4_rot_spv), 7u, 36u, c->p_gqa_swa_attend_k8v4_rot);
 #endif
     uint64_t dev_local = 0ull;
     for (uint32_t i = 0u; i < c->mem_props.memoryHeapCount; ++i) {

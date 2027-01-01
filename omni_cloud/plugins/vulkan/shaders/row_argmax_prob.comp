@@ -1,0 +1,144 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint V;
+    uint n_parts;
+    uint stage;
+} pc;
+
+struct ArgmaxProbPartial {
+    float best_v;
+    int best_i;
+    float sum_exp;
+    int bad;
+};
+
+struct ArgmaxProbOut {
+    int best_id;
+    float best_logit;
+    float top1_prob;
+};
+
+// 2-stage reduction outputting (best_id, best_logit, top1_softmax_prob)
+// with numerically stable online (max, sum_exp) tracking.
+//   stage == 0: reduce chunk gl_WorkGroupID.x of row gl_WorkGroupID.y into partials[];
+//               if n_parts == 1, also emits final out_results[m].
+//   stage != 0: reduce n_parts partial states per row into out_results[m].
+layout(std430, binding = 0) readonly buffer Logits   { float logits[]; };
+layout(std430, binding = 1) buffer Partials          { ArgmaxProbPartial partials[]; };
+layout(std430, binding = 2) writeonly buffer OutRes  { ArgmaxProbOut out_results[]; };
+
+shared float s_val[256];
+shared int s_idx[256];
+shared float s_sum[256];
+shared int s_bad[256];
+
+float safe_exp_neg(float d) {
+    return (d < -88.0) ? 0.0 : exp(min(d, 0.0));
+}
+
+void merge_online(inout float va, inout int ia, inout float sa, inout int ba,
+                  float vb, int ib, float sb, int bb) {
+    if (ba == 0 && bb == 0) {
+        if (ib == 0x7FFFFFFF) return;
+        if (ia == 0x7FFFFFFF) {
+            va = vb;
+            ia = ib;
+            sa = sb;
+            return;
+        }
+        if (vb > va) {
+            sa = sb + sa * safe_exp_neg(va - vb);
+            va = vb;
+            ia = ib;
+        } else {
+            sa = sa + sb * safe_exp_neg(vb - va);
+            if (vb == va && ib < ia) {
+                ia = ib;
+            }
+        }
+    } else if (bb > ba) {
+        va = vb;
+        ia = -1;
+        sa = 0.0;
+        ba = bb;
+    }
+}
+
+void main() {
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (m >= pc.M || pc.V == 0u || pc.n_parts == 0u) return;
+
+    float best_v = 0.0;
+    int best_i = 0x7FFFFFFF;
+    float sum_exp = 0.0;
+    int bad = 0;
+
+    if (pc.stage == 0u) {
+        uint wg = gl_WorkGroupID.x;
+        if (wg >= pc.n_parts) return;
+        uint base = m * pc.V;
+        uint stride = pc.n_parts * 256u;
+        for (uint i = wg * 256u + tid; i < pc.V; i += stride) {
+            float v = logits[base + i];
+            if (isnan(v) || isinf(v)) {
+                int cur = isnan(v) ? 2 : 1;
+                merge_online(best_v, best_i, sum_exp, bad, v, -1, 0.0, cur);
+            } else {
+                merge_online(best_v, best_i, sum_exp, bad, v, int(i), 1.0, 0);
+            }
+        }
+    } else {
+        if (gl_WorkGroupID.x != 0u) return;
+        uint pbase = m * pc.n_parts;
+        for (uint p = tid; p < pc.n_parts; p += 256u) {
+            ArgmaxProbPartial ps = partials[pbase + p];
+            if (ps.bad != 0) {
+                merge_online(best_v, best_i, sum_exp, bad, ps.best_v, -1, 0.0, ps.bad);
+            } else if (ps.best_i != 0x7FFFFFFF && ps.best_i >= 0) {
+                merge_online(best_v, best_i, sum_exp, bad, ps.best_v, ps.best_i, ps.sum_exp, 0);
+            }
+        }
+    }
+
+    s_val[tid] = best_v;
+    s_idx[tid] = (bad != 0) ? -1 : best_i;
+    s_sum[tid] = (bad != 0) ? 0.0 : sum_exp;
+    s_bad[tid] = bad;
+    barrier();
+
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) {
+            float va = s_val[tid];
+            int ia = s_idx[tid];
+            float sa = s_sum[tid];
+            int ba = s_bad[tid];
+            merge_online(va, ia, sa, ba,
+                         s_val[tid + off], s_idx[tid + off], s_sum[tid + off], s_bad[tid + off]);
+            s_val[tid] = va;
+            s_idx[tid] = ia;
+            s_sum[tid] = sa;
+            s_bad[tid] = ba;
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        if (pc.stage == 0u) {
+            uint dst_p = m * pc.n_parts + gl_WorkGroupID.x;
+            partials[dst_p].best_v = s_val[0];
+            partials[dst_p].best_i = (s_bad[0] != 0) ? -1 : s_idx[0];
+            partials[dst_p].sum_exp = (s_bad[0] != 0) ? 0.0 : s_sum[0];
+            partials[dst_p].bad = s_bad[0];
+        }
+        if (pc.stage != 0u || pc.n_parts == 1u) {
+            bool is_bad = (s_bad[0] != 0) || (s_idx[0] == 0x7FFFFFFF) || (s_idx[0] < 0);
+            out_results[m].best_id = is_bad ? -1 : s_idx[0];
+            out_results[m].best_logit = (s_bad[0] == 0 && (s_idx[0] == 0x7FFFFFFF || s_idx[0] < 0)) ? 0.0 : s_val[0];
+            out_results[m].top1_prob = (is_bad || !(s_sum[0] > 0.0)) ? 0.0 : clamp(1.0 / s_sum[0], 0.0, 1.0);
+        }
+    }
+}
